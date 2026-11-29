@@ -219,6 +219,8 @@ type G:
   kbind: {Str: [Str]} = {}  # copy -> "param=sym" for each known parameter
   known: {Int: Str} = {}    # variable index -> the C function it's known to hold (in the function being generated)
   cur_kbase: Str = ""       # the function whose copy is being generated, or ""
+  ety_on: Bool = false      # record every expression's type in ety (for the struct-of-arrays rewrite)
+  ety: {Int: Str} = {}
   split_views: {Int: Bool} = {} # split call node id -> its pieces may point into the text (stmts)
   # interfaces: each implementing function is an ordinary function named <interface fn>__impl__<type's
   # mg> (geo__area__impl__S_Circle); a value of the interface's type is a D_<name>: the value on the heap and the

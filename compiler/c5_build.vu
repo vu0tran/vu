@@ -1538,7 +1538,7 @@ fn copy_names(m: {Str: Str}) -> {Str: Str}:
 # links: the libraries extern blocks need; has_ext: whether the program has extern blocks at all.
 # versions: loops may be generated in several copies (see "loop versioning" in c4_stmt.vu); off
 # with VU_NO_VERSIONING=1, which tests use to compare the two.
-fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool) -> Str:
+fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str) -> Str:
   # Panic locations pack the line into 24 bits (the file into the rest).
   # (a final newline doesn't start another line)
   var nlines = ctx.lines.len
@@ -1552,12 +1552,15 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   if not versions: g.vdepth = 1000   # (versioned() then makes one copy)
   g.rep_on = check_report == "on"
   g.index_on = check_report == "index"
+  g.ety_on = (soa and soa_any(items)) or check_report == "on"
   collect(&g, items)
   var csrc = build(&g, items)
   # lists of plain structs kept as a list per field (c4b_soa.vu): the program as written has passed
   # every check above; the rewritten one is checked and generated again
   if soa and check_report == "":
-    let items2 = soa_rewrite(items, copy_strs(g.jtypes))
+    var ety: {Int: Str} = {}
+    swap(&ety, &g.ety)
+    let items2 = soa_rewrite(items, ety, copy_strs(g.jtypes), inst_args(g), soa_mode)
     if items2.len > 0:
       var files2: [Ctx] = []
       for f in g.files: files2.push(Ctx(f.path + "", copy_strs(f.lines), f.json))
@@ -1568,13 +1571,25 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       csrc = build(&g2, items2)
       swap(&g, &g2)
   if one_thread(fs, g, csrc): csrc = "#define VU_ONE_THREAD 1   /* Vu code runs on one thread: VU_TL state is static */\n" + csrc
-  if g.rep_on: check_report = rep_text(g, stdd) + soa_report(items, copy_strs(g.jtypes), ctx.path)
+  if g.rep_on:
+    var ety: {Int: Str} = {}
+    swap(&ety, &g.ety)
+    check_report = rep_text(g, stdd) + soa_report(items, ety, copy_strs(g.jtypes), inst_args(g), ctx.path)
   if g.index_on: check_report = index_text(g, items)
   if check_report == "caps": check_report = caps_text(g, ctx.path)
   uses_par = g.uses_par
   links = copy_strs(g.links)
   has_ext = g.has_extern
   return csrc
+
+# Every generic instance's type arguments (the struct-of-arrays rewrite leaves out structs in them).
+fn inst_args(g: G) -> [Str]:
+  var out: [Str] = []
+  for n, i in g.fn_inst:
+    for a in i.args: out.push(a + "")
+  for n, i in g.inst_of:
+    for a in i.args: out.push(a + "")
+  return out
 
 # Whether the program runs its Vu code on one thread only, so the runtime's per-thread state
 # (VU_TL: free lists, drop depth, shadow stack) can be plain statics: no tasks or par loops, no
@@ -2383,7 +2398,7 @@ fn main(fs: Fs, os: Os):
   if checks: report = "on"
   if index: report = "index"
   if caps: report = "caps"
-  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, os.env("VU_NO_VERSIONING") != "1", &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off")
+  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, os.env("VU_NO_VERSIONING") != "1", &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"))
   let t1 = os.clock()
   if cmd == "check":
     # Every error comes from the front end, so stopping here gives the full answer without gcc.

@@ -1,0 +1,36 @@
+# A branchy, compute-bound loop over 3 of 8 fields of 2M rows (as a rule engine or a classifier
+# would): the work per row is branches and arithmetic, not memory, so the layout should matter little.
+type Row:
+  kind, qty, price, region, flags, day, src, dst: Int
+
+fn score(rows: [Row]) -> Int:
+  var s = 0
+  for r in rows:
+    var v = 0
+    if r.kind == 0:
+      if r.qty > 50: v = r.qty * 3
+      else: v = r.qty + 7
+    elif r.kind == 1:
+      v = r.price % 97
+      if v > 40: v -= 13
+    elif r.kind == 2:
+      v = (r.qty * r.price) % 1009
+    else:
+      v = r.price / 7 + r.qty / 3
+      if v % 2 == 0: v += 1
+    s += v
+  return s
+
+fn main():
+  let n = arg(1, 2000000)
+  let reps = arg(2, 20)
+  var rows: [Row] = []
+  var seed = 1
+  for i in 0..n:
+    seed = seed *% 6364136223846793005 +% 1442695040888963407
+    let r = seed >>> 20
+    rows.push(Row(r % 4, (r >> 3) % 100, (r >> 10) % 1000, (r >> 20) % 9, 0, i % 365, i, i))
+  var total = 0
+  for k in 0..reps:
+    total += score(rows) % 1000003
+  print("{total}")

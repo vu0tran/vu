@@ -3659,3 +3659,37 @@ found nothing.
 - *Compile-time evaluation of pure functions*: Vu functions without capabilities are pure (no
   global state), so calls on constants could be folded, but the benchmarks and most programs read
   their inputs; Rust's `const fn` covers the table-building case. Not measured.
+
+**Struct-of-arrays, second version: one value, hot and cold fields, chosen by measuring.** The first
+version split each list into several variables, so a list couldn't be returned, kept in a map or a
+list, or passed across modules, and it split all fields or none. Now the first pass records every
+expression's type, and the rewrite replaces the type `[P]` everywhere with `P_soa`, a struct holding
+a list per hot field and one `[P_cold]` of the rest: a split list is one value again, so whatever a
+value can do (returned, moved, stored in structs, lists, maps, optionals, closures) needs no rewriting
+at all, and only the places that look at elements are rewritten. A for loop's `x.f` reads go straight
+to the part (`e.f[i]`), with no index check where the loop's counter runs over the list's own length
+(the parts' lengths are equal by construction, and the program can't name them). Which layout: each
+loop costs, per element, the bytes of the parts it reads plus 4 bytes for each further stream of
+memory (from `soa_all`), a loop is weighted 4x per level of nesting, and a loop with branches costs
+the whole struct in any layout (the memory branch's finding, measured again here). The cheapest of a
+list per field and hot/cold (hot: the fields of the loops that read at most half of them) is kept
+when it is under 85% of one list's cost. `bench/design/layouts.sh` builds every layout of a program:
+
+| (1M elements unless noted) | one list | per field | hot/cold | chosen | Rust `Vec<P>` | Rust by hand |
+|---|---|---|---|---|---|---|
+| `soa_hc` (16 fields, 500k; a loop on 2, a pass on all) | 0.79 s | 0.21 s | 0.12 s | **0.12 s** (hot/cold) | 0.66 s | 0.12 s (hot/cold) |
+| `soa_branchy` (3 of 8 fields, 2M, branches) | 0.26 s | 0.28 s | 0.26 s | **0.26 s** (one list) | 0.23 s | |
+| `soa2` (particles) | 0.44 s | 0.23 s | 0.27 s | **0.23 s** (per field) | 0.47 s | 0.25 s |
+| `soa_all` (8 of 8 fields) | 0.36 s | 0.42 s | 0.36 s | **0.36 s** (one list) | 0.30 s | |
+
+The first pass recording types costs 25-50 ms of front end on the compiler's own 26,000 lines (it has
+plain structs; programs without one record nothing), against 40 s of C compiling. Attack rounds: (1)
+all 837 targeted tests built with `VU_SOA=full` (every list that can be split is, whether it pays or
+not): 837 passed; (2) values (targeted 1017: returned, in a map, a list of lists, an optional, moved,
+by var, a closure) and hot/cold (1018: cold Bool and Byte fields, writes through elements, whole
+elements stored, push/pop/truncate) under each forced layout: found that a par loop's elements were
+generated without recording their list's type, so the rewrite changed the list's type and missed the
+access (a compile error, never a wrong program); the par path records it now, and any variable of a
+`[P]` type used where the first pass recorded no type rules `P` out. A par loop indexing a `[P]` now
+keeps `P` as one list (the rewritten `ps.x[i]` isn't a variable's element, which is what rule 6 lets
+a par iteration own).

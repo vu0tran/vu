@@ -16,6 +16,11 @@ fn has_frozen(g: G, v: Int, mode: Str) -> Bool:
   return false
 
 fn place(var g: G, e: Node) -> Place:
+  let p = place_at(&g, e)
+  if g.ety_on and p.ok: g.ety[e.id] = p.ty + ""
+  return p
+
+fn place_at(var g: G, e: Node) -> Place:
   if e.k == "try" and e.id in g.hoisted:
     let hv = lookup(g, g.hoisted[e.id])
     return Place(true, hv, var_lv(g, hv), g.vars[hv].ty + "", true, false)
@@ -33,10 +38,18 @@ fn place(var g: G, e: Node) -> Place:
     if bk == "shared" and e.name == "unique": return Place(true, b.root, "(VU_SHUNIQ(" + b.code + ", {e.line}))->v", ft, false, b.ro)
     if bk == "shared": return Place(true, b.root, "(" + b.code + ")->v", ft, false, true)   # read-only, from any thread
     return Place(true, b.root, b.code + "." + cf(e.name), ft, false, b.ro, n32_name(g, bk, b.ty, e.name))
+  if e.k == "uindex":
+    # (only the struct-of-arrays rewrite makes one, for a loop's counter over the list's own length)
+    let b = place(&g, e.kids[0])
+    if not b.ok or tkind(g, b.ty) != "list": return die_place(g, e.line)
+    let i = value(&g, e.kids[1], "Int")
+    return Place(true, b.root, "(" + b.code + ").data[" + i.code + "]", inner_of(b.ty), false, b.ro)
   if e.k == "index":
     if g.par_on and e.kids[0].k == "name" and e.kids[1].k == "name" and e.kids[1].name == g.par_var:
       let v = lookup(g, e.kids[0].name)
-      if v >= 0 and has_frozen(g, v, "part"): return par_elem(&g, v, e)
+      if v >= 0 and has_frozen(g, v, "part"):
+        if g.ety_on: g.ety[e.kids[0].id] = g.vars[v].ty + ""
+        return par_elem(&g, v, e)
     pure_index(&g, e.kids[1])
     let b = place(&g, e.kids[0])
     if not b.ok or b.ty == "Str": return no_place()
@@ -49,6 +62,10 @@ fn place(var g: G, e: Node) -> Place:
     let i = value(&g, e.kids[1], "Int")
     let ep = elem_ptr(&g, e, b.ty, b.code, i.code)
     return Place(true, b.root, "(*" + ep + ")", inner_of(b.ty), false, b.ro)
+  return no_place()
+
+fn die_place(g: G, line: Int) -> Place:
+  err(g, line, "internal: an unchecked index of something that isn't a list (the struct-of-arrays rewrite)")
   return no_place()
 
 # A pointer to a map key, written inline (inside m[k], no temporaries can be made); "" if impossible.
@@ -219,6 +236,7 @@ fn gen(var g: G, e: Node, expect: Str) -> GR:
     return GR(p.code, p.ty, p)
   let r = gen_kind(&g, e, expect)
   if expect == "": g.tcache[e.id] = r.ty + ""
+  if g.ety_on: g.ety[e.id] = r.ty + ""
   return GR(r.code, r.ty, no_place())
 
 fn gen_kind(var g: G, e: Node, expect: Str) -> CT:
