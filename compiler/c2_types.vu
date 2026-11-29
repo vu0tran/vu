@@ -165,6 +165,7 @@ type G:
   par_var: Str = ""
   par_line: Int = 0
   par_elems: {Int: Int} = {}
+  par_omp: Bool = false     # par loops as OpenMP regions (VU_PAR_OMP=1), not Vu's pool
   npar: Int = 0             # par loop bodies made functions so far (fn_vu_par<n>)
   par_ok: Str = ""          # the C flag: every owned list holds every index the loop gives
   par_owned: {Int: Int} = {} # in a par loop's body: list variable -> the line of its first xs[i] (checked once, before the loop)
@@ -224,6 +225,12 @@ type G:
   # closures: each is a C function vu_lam<n> (n by first use) with its captured variables in vu_env<n>
   lam_ids: {Int: Int} = {}  # closure node id -> n
   lam_sigs: {Int: Str} = {}
+  # closures a tried loop may inline (an expression body, no captures, can't fail): their node, the
+  # parameter types, the return type, and n for vu_lam<n> (lam_inline in c3_expr.vu)
+  lam_nodes: {Int: Node} = {}
+  lam_ptys: {Int: [Str]} = {}
+  lam_rets: {Int: Str} = {}
+  lam_syms: {Str: Int} = {}
   lam_bodies: {Int: Str} = {}
   lam_envs: {Int: Str} = {} # n -> its env typedef ("" when it captures nothing)
   lam_drops: {Int: Str} = {} # n -> its env's drop function (own closures)
@@ -240,6 +247,11 @@ type G:
   ety_on: Bool = false      # record every expression's type in ety (for the struct-of-arrays rewrite)
   ety: {Int: Str} = {}
   split_views: {Int: Bool} = {}
+  stack_lets: {Int: Bool} = {}  # let/var node id -> its list lives on the stack (stack_list_ok)
+  stack_vars: {Int: Bool} = {}
+  stack_bytes: Int = 0          # the stack lists' bytes in the function being generated
+  stack_budget: Int = 1024      # ... at most (256 in a function that calls itself)
+  const_int: {Str: Int} = {}    # const NAME = <int literal>: its value (a stack list's length)  # variable index -> a list on the stack: never dropped
   slice_views: {Int: Bool} = {} # s[a..b] node id -> read where it is (slice_view_ok) # split call node id -> its pieces may point into the text (stmts)
   # interfaces: each implementing function is an ordinary function named <interface fn>__impl__<type's
   # mg> (geo__area__impl__S_Circle); a value of the interface's type is a D_<name>: the value on the heap and the
@@ -272,6 +284,7 @@ type G:
   len_val: {Str: Int} = {}     # and that length
   const_len: {Str: Int} = {}   # generating such a copy: parameter -> its length
   elem_iv: {Str: IV} = {}      # the function being generated: Int lists whose every element's range is known
+  field_rng: {Str: [Int]} = {} # "Type.field" -> [lo, hi]: every value an Int field ever holds (field_ranges, c5_build.vu)
   fn_lets: {Str: Node} = {}    # and its lets (declared once): name -> the value
   str_consts: {Str: Node} = {} # const NAME = "text": the literal it stands for, inlined where it's used
   # vu check --checks: the checks left on every pass of each loop (rep_check, in c4_stmt.vu)
@@ -1781,7 +1794,7 @@ fn emit_drops_from(var g: G, first: Int):
     var j = order.len - 1
     while j >= 0:
       let v = order[j]
-      if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes":
+      if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes" and not (v in g.stack_vars):
         emit(&g, local_drop(g, v))
       j -= 1
     i -= 1
@@ -1790,7 +1803,7 @@ fn emit_drops_scope(var g: G, sc: Scope):
   var j = sc.order.len - 1
   while j >= 0:
     let v = sc.order[j]
-    if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes":
+    if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes" and not (v in g.stack_vars):
       emit(&g, local_drop(g, v))
     j -= 1
 

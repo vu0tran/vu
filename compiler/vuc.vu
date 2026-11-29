@@ -2043,6 +2043,7 @@ type G:
   par_var: Str = ""
   par_line: Int = 0
   par_elems: {Int: Int} = {}
+  par_omp: Bool = false     # par loops as OpenMP regions (VU_PAR_OMP=1), not Vu's pool
   npar: Int = 0             # par loop bodies made functions so far (fn_vu_par<n>)
   par_ok: Str = ""          # the C flag: every owned list holds every index the loop gives
   par_owned: {Int: Int} = {} # in a par loop's body: list variable -> the line of its first xs[i] (checked once, before the loop)
@@ -2102,6 +2103,12 @@ type G:
   # closures: each is a C function vu_lam<n> (n by first use) with its captured variables in vu_env<n>
   lam_ids: {Int: Int} = {}  # closure node id -> n
   lam_sigs: {Int: Str} = {}
+  # closures a tried loop may inline (an expression body, no captures, can't fail): their node, the
+  # parameter types, the return type, and n for vu_lam<n> (lam_inline in c3_expr.vu)
+  lam_nodes: {Int: Node} = {}
+  lam_ptys: {Int: [Str]} = {}
+  lam_rets: {Int: Str} = {}
+  lam_syms: {Str: Int} = {}
   lam_bodies: {Int: Str} = {}
   lam_envs: {Int: Str} = {} # n -> its env typedef ("" when it captures nothing)
   lam_drops: {Int: Str} = {} # n -> its env's drop function (own closures)
@@ -2118,6 +2125,11 @@ type G:
   ety_on: Bool = false      # record every expression's type in ety (for the struct-of-arrays rewrite)
   ety: {Int: Str} = {}
   split_views: {Int: Bool} = {}
+  stack_lets: {Int: Bool} = {}  # let/var node id -> its list lives on the stack (stack_list_ok)
+  stack_vars: {Int: Bool} = {}
+  stack_bytes: Int = 0          # the stack lists' bytes in the function being generated
+  stack_budget: Int = 1024      # ... at most (256 in a function that calls itself)
+  const_int: {Str: Int} = {}    # const NAME = <int literal>: its value (a stack list's length)  # variable index -> a list on the stack: never dropped
   slice_views: {Int: Bool} = {} # s[a..b] node id -> read where it is (slice_view_ok) # split call node id -> its pieces may point into the text (stmts)
   # interfaces: each implementing function is an ordinary function named <interface fn>__impl__<type's
   # mg> (geo__area__impl__S_Circle); a value of the interface's type is a D_<name>: the value on the heap and the
@@ -2150,6 +2162,7 @@ type G:
   len_val: {Str: Int} = {}     # and that length
   const_len: {Str: Int} = {}   # generating such a copy: parameter -> its length
   elem_iv: {Str: IV} = {}      # the function being generated: Int lists whose every element's range is known
+  field_rng: {Str: [Int]} = {} # "Type.field" -> [lo, hi]: every value an Int field ever holds (field_ranges, c5_build.vu)
   fn_lets: {Str: Node} = {}    # and its lets (declared once): name -> the value
   str_consts: {Str: Node} = {} # const NAME = "text": the literal it stands for, inlined where it's used
   # vu check --checks: the checks left on every pass of each loop (rep_check, in c4_stmt.vu)
@@ -3659,7 +3672,7 @@ fn emit_drops_from(var g: G, first: Int):
     var j = order.len - 1
     while j >= 0:
       let v = order[j]
-      if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes":
+      if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes" and not (v in g.stack_vars):
         emit(&g, local_drop(g, v))
       j -= 1
     i -= 1
@@ -3668,7 +3681,7 @@ fn emit_drops_scope(var g: G, sc: Scope):
   var j = sc.order.len - 1
   while j >= 0:
     let v = sc.order[j]
-    if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes":
+    if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes" and not (v in g.stack_vars):
       emit(&g, local_drop(g, v))
     j -= 1
 
@@ -5460,6 +5473,22 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   var head = "    (void)vu_envp;"
   if caps.len > 0: head = "    vu_env{num} *env = (vu_env{num} *)vu_envp;"
   g.lam_sigs[num] = "static " + ct(g, rett) + " vu_lam{num}(void *vu_envp" + cps + ")"
+  # (and only one whose names are all top-level where it's written: a closure parameter known there
+  # (kspec) isn't a capture, but the body can't be pasted where that name means something else)
+  var inl = not e.is_par and not lfails and caps.len == 0 and ret != "~void"
+  if inl:
+    var free: {Str: Bool} = {}
+    collect_names(e.kids[1], &free)
+    for nm, _ in free:
+      var is_param = false
+      for p in e.kids[0].kids:
+        if p.name == nm: is_param = true
+      if not is_param and lookup(g, nm) >= 0: inl = false
+  if inl:
+    g.lam_nodes[num] = copy_node(e)
+    g.lam_ptys[num] = copy_strs(ptys)
+    g.lam_rets[num] = ret + ""
+    g.lam_syms["vu_lam{num}"] = num
   for pc in pcopies: head += "\n" + pc
   g.lam_bodies[num] = head + "\n" + join(lines, "\n")
   let ft = fn_type(&g, ptys, ret, lfails)
@@ -5558,9 +5587,74 @@ fn fn_value_type(var g: G, e: Node) -> Str:
       if k == "fn" or k == "lfn": return t
   return ""
 
+# The closure a call through a parameter known to hold it (kspec) can be inlined as, in a tried
+# loop: its number, or -1. (Only one with an expression body that captures nothing and can't fail,
+# whose parameters are numbers or small plain structs, named unlike anything visible here.)
+fn lam_inline(g: G, e: Node) -> Int:
+  if e.kids[0].k != "name": return -1
+  let v = lookup(g, e.kids[0].name)
+  if v < 0 or not (v in g.known): return -1
+  let sym = g.known[v]
+  if not (sym in g.lam_syms): return -1
+  let num = g.lam_syms[sym]
+  let ln = g.lam_nodes[num]
+  let np = ln.kids[0].kids.len
+  if np != e.kids.len - 1 or g.lam_ptys[num].len != np: return -1
+  for i in 0..np:
+    let pk = ln.kids[0].kids[i]
+    if pk.flag or pk.flag2 or lookup(g, pk.name) >= 0: return -1
+    let a = e.kids[i + 1]
+    if a.flag or a.kids.len != 1: return -1
+    let t = g.lam_ptys[num][i]
+    if not (t == "Int" or t == "Float" or t == "Bool" or vf_plain(g, t)): return -1
+  for i in 0..np:
+    for j in 0..i:
+      if ln.kids[0].kids[i].name == ln.kids[0].kids[j].name: return -1
+  # (the body's other names are top-level ones where it was written: here a local could hide one)
+  var names: {Str: Bool} = {}
+  collect_names(ln.kids[1], &names)
+  for nm, _ in names:
+    var is_param = false
+    for i in 0..np:
+      if ln.kids[0].kids[i].name == nm: is_param = true
+    if not is_param and lookup(g, nm) >= 0: return -1
+  return num
+
+fn vf_plain(g: G, t: Str) -> Bool:
+  return t in g.structs and tkind(g, t) == "struct" and is_copy(g, t) and g.structs[t].fields.len <= 8
+
+# lam_inline's closure num, its body computed in place with the arguments in consts.
+fn lam_inline_code(var g: G, e: Node, num: Int) -> CT:
+  let ln = copy_node(g.lam_nodes[num])
+  var decls = ""
+  var vals: [Str] = []
+  for i in 0..ln.kids[0].kids.len:
+    let t = g.lam_ptys[num][i]
+    let a = e.kids[i + 1].kids[0]
+    if vf_plain(g, t):
+      let r = gen(&g, a, "")
+      if r.ty != t: err(g, e.line, "internal: an inlined closure's argument is a " + tn(r.ty))
+      vals.push(r.code + "")
+    else: vals.push(value(&g, a, t).code)
+  push_scope(&g, false)
+  for i in 0..ln.kids[0].kids.len:
+    let t = g.lam_ptys[num][i]
+    let cn = tmp(&g)
+    decls += "const " + ct(g, t) + " " + cn + " = " + vals[i] + "; "
+    let pv = new_var(&g, ln.kids[0].kids[i].name + "", t, cn, "param", false, false, ln.line)
+    declare(&g, pv)
+  let ret = g.lam_rets[num] + ""
+  let b = value(&g, ln.kids[1], ret)
+  g.scopes.pop()
+  let rv = tmp(&g)
+  return CT("({{ " + decls + ct(g, ret) + " " + rv + " = " + b.code + "; " + rv + "; }})", ret)
+
 # A call through a function value: vu_call_<type>(f, args...).
 fn call_value(var g: G, e: Node, allow_throw: Bool) -> CT:
   let f = e.kids[0]
+  if g.spec or g.plain_idx.get(e.id, "") == "@":
+    let num = lam_inline(g, e)
+    if num >= 0: return lam_inline_code(&g, e, num)
   let r = gen(&g, f, "")
   let fk = tkind(g, r.ty)
   if fk != "fn" and fk != "lfn": err(g, e.line, "a " + tn(r.ty) + " can't be called")
@@ -7965,7 +8059,7 @@ fn run_block(var g: G, b: Node) -> Bool:
     var j = order.len - 1
     while j >= 0:
       let v = order[j]
-      if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes":
+      if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes" and not (v in g.stack_vars):
         emit(&g, local_drop(g, v))
       j -= 1
   let sc = g.scopes.pop()
@@ -8137,6 +8231,7 @@ fn stmts(var g: G, b: Node) -> Bool:
       if tail: break
       err(g, st.line, "unreachable code (the code before it always returns, breaks, or continues)")
     g.rest[g.rest.len - 1].idx = i
+    if stack_list_ok(&g, b, i): g.stack_lets[st.id] = true
     if need:
       var counts: {Str: Int} = {}
       count_names(st, &counts)
@@ -8601,6 +8696,7 @@ fn s_let(var g: G, n: Node) -> Bool:
   var ty = ""
   if n.ty != "": ty = resolve(&g, n.ty, n.line)
   let e = n.kids[0]
+  if n.id in g.stack_lets and stack_let(&g, n, ty): return false
   if e.k == "lambda":
     var lc = g_lambda(&g, e, ty)
     if tkind(g, lc.ty) == "lfn":
@@ -9312,6 +9408,7 @@ fn s_range(var g: G, n: Node) -> Bool:
   var cnt_of_par = ""
   var par_marks: [Int] = []
   var ck_of_par = ""
+  var top_of_par = ""
   if n.is_par:
     let cnt = tmp(&g)
     let k = tmp(&g)
@@ -9337,10 +9434,12 @@ fn s_range(var g: G, n: Node) -> Bool:
     let ck = tmp(&g)
     emit(&g, "int64_t " + ck + " = (int64_t)(" + cnt + " / ((uint64_t)vu_par_threads() * 16)); if (" + ck + " < 1) " + ck + " = 1;")
     emit(&g, "__atomic_add_fetch(&vu_par_live, 1, __ATOMIC_SEQ_CST);")
-    emit(&g, "#pragma omp parallel")
-    open(&g, "{{")
-    emit(&g, "vu_thread_guard();")
-    emit(&g, "VU_PAR_JOIN(" + top + ");")
+    if g.par_omp:
+      emit(&g, "#pragma omp parallel")
+      open(&g, "{{")
+      emit(&g, "vu_thread_guard();")
+      emit(&g, "VU_PAR_JOIN(" + top + ");")
+    top_of_par = top + ""
     k_of_par = k + ""
     cnt_of_par = cnt + ""
     ck_of_par = ck + ""
@@ -9365,6 +9464,24 @@ fn s_range(var g: G, n: Node) -> Bool:
       let wlo = tmp(&g)
       let whi = tmp(&g)
       emit(&g, "int64_t " + wlo + " = (int64_t)((uint64_t)" + ta + " + " + lo + "); int64_t " + whi + " = (int64_t)((uint64_t)" + ta + " + " + hi + ");")
+      # What the function around the loop knew of its counter, said again here (the chunk's bounds
+      # arrive as parameters): from a start that is a literal >= 0 to a list's length (at most 2^56,
+      # vu_len), so the C compiler can drop overflow checks on the counter's arithmetic as it did
+      # there (bench/design/snt: 3 G instructions, flag arithmetic in the vector loop)
+      # A range up to xs.len (xs a variable): the chunk's end is clamped to vu_len(xs.len) here, a
+      # value LLVM knows is a length (under 2^56), as the sequential loop's bound was; since xs's
+      # length can't change in a par loop, the clamp changes nothing but what LLVM can prove (j + i
+      # without an overflow check: bench/design/snt). Otherwise the bounds are restated as facts.
+      let endv = n.kids[1]
+      var clamped = false
+      if endv.k == "field" and endv.name == "len" and endv.kids[0].k == "name":
+        let lv = lookup(g, endv.kids[0].name)
+        if lv >= 0 and tkind(g, g.vars[lv].ty) == "list":
+          emit(&g, "{{ int64_t vu_n = vu_len((" + var_lv(g, lv) + ").len); if (" + whi + " > vu_n) " + whi + " = vu_n; }}")
+          clamped = true
+      if is_lit(n.kids[0]) and n.kids[0].k == "int":
+        if clamped: emit(&g, "if (" + wlo + " < 0) __builtin_unreachable();")
+        elif find_sub(b.code, "vu_len(", 0) >= 0: emit(&g, "if (" + wlo + " < 0 || " + whi + " > ((int64_t)1 << 56)) __builtin_unreachable();")
       div = versioned(&g, n, "for (int64_t " + cn + " = " + wlo + "; " + cn + " < " + whi + "; " + cn + "++) {{", cn, wlo, whi, "1", before, &lp)
     else: div = loop_copy(&g, n, "for (uint64_t " + k_of_par + " = " + lo + "; " + k_of_par + " < " + hi + "; " + k_of_par + "++) {{", cn, decl_in_body, &lp)
     var wlines: [Str] = []
@@ -9375,6 +9492,7 @@ fn s_range(var g: G, n: Node) -> Bool:
     g.npar += 1
     let wf = "fn_vu_par{g.npar}"
     var ps: [Str] = []
+    var tys: [Str] = []
     var args: [Str] = []
     var seen: {Str: Bool} = {}
     for si in 0..g.scopes.len:
@@ -9382,34 +9500,59 @@ fn s_range(var g: G, n: Node) -> Bool:
         let c = g.vars[v].cname + ""
         if c == "" or c in seen or c == cn or not has_word(text, c): continue
         seen[c] = true
-        if g.vars[v].ptr: ps.push(ct(g, g.vars[v].ty) + " *" + c)
-        else: ps.push(ct(g, g.vars[v].ty) + " " + c)
+        var cty = ct(g, g.vars[v].ty)
+        if g.vars[v].ptr: cty = cty + " *"
+        # (restrict as in the function around it: distinct Vu variables never share what they point
+        # at while one of them changes it)
+        if g.vars[v].ptr: ps.push(cty + "restrict " + c)
+        else: ps.push(cty + " " + c)
+        tys.push(cty + "")
         args.push(c + "")
     for c in [ta, step, g.par_ok]:
       if c != "" and is_name_start(c[0]) and not (c in seen) and has_word(text, c):
         seen[c] = true
-        if c == g.par_ok: ps.push("bool " + c)
-        else: ps.push("int64_t " + c)
+        var cty = "int64_t"
+        if c == g.par_ok: cty = "bool"
+        ps.push(cty + " " + c)
+        tys.push(cty + "")
         args.push(c + "")
     ps.push("uint64_t " + lo)
     ps.push("uint64_t " + hi)
     g.sigs.push("static __attribute__((noinline)) void " + wf + "(" + join(ps, ", ") + ")")
     g.bodies.push(text)
-    let nch = tmp(&g)
-    let c = tmp(&g)
-    emit(&g, "uint64_t " + nch + " = " + cnt_of_par + " / (uint64_t)" + ck_of_par + " + (" + cnt_of_par + " % (uint64_t)" + ck_of_par + " != 0);")
-    emit(&g, "#pragma omp for schedule(dynamic, 1)")
-    open(&g, "for (uint64_t " + c + " = 0; " + c + " < " + nch + "; " + c + "++) {{")
-    var call_args = copy_strs(args)
-    call_args.push(c + " * (uint64_t)" + ck_of_par)
-    call_args.push("(" + cnt_of_par + " - " + c + " * (uint64_t)" + ck_of_par + " > (uint64_t)" + ck_of_par + " ? " + c + " * (uint64_t)" + ck_of_par + " + (uint64_t)" + ck_of_par + " : " + cnt_of_par + ")")
-    emit(&g, wf + "(" + join(call_args, ", ") + ");")
-    close(&g)
+    if g.par_omp:
+      let nch = tmp(&g)
+      let c = tmp(&g)
+      emit(&g, "uint64_t " + nch + " = " + cnt_of_par + " / (uint64_t)" + ck_of_par + " + (" + cnt_of_par + " % (uint64_t)" + ck_of_par + " != 0);")
+      emit(&g, "#pragma omp for schedule(dynamic, 1)")
+      open(&g, "for (uint64_t " + c + " = 0; " + c + " < " + nch + "; " + c + "++) {{")
+      var call_args = copy_strs(args)
+      call_args.push(c + " * (uint64_t)" + ck_of_par)
+      call_args.push("(" + cnt_of_par + " - " + c + " * (uint64_t)" + ck_of_par + " > (uint64_t)" + ck_of_par + " ? " + c + " * (uint64_t)" + ck_of_par + " + (uint64_t)" + ck_of_par + " : " + cnt_of_par + ")")
+      emit(&g, wf + "(" + join(call_args, ", ") + ");")
+      close(&g)
+    else:
+      # Vu's pool (vu_par_run, in the runtime): the body's function through a trampoline that takes
+      # its arguments from an array of their addresses, run a chunk at a time by every thread
+      var unpack: [Str] = []
+      for i in 0..tys.len: unpack.push("*(" + tys[i] + " *)vu_a[{i}]")
+      unpack.push("vu_lo")
+      unpack.push("vu_hi")
+      g.sigs.push("static void " + wf + "_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi)")
+      g.bodies.push("    void **vu_a = (void **)vu_ctx; (void)vu_a;\n    " + wf + "(" + join(unpack, ", ") + ");")
+      let av = tmp(&g)
+      var addrs: [Str] = []
+      for ar in args: addrs.push("(void *)&" + ar)
+      if addrs.len == 0: addrs.push("NULL")
+      emit(&g, "void *" + av + "[] = {{" + join(addrs, ", ") + "}};")
+      # (par_roots, for the par loops' reach of C calls, reads the block after this line)
+      emit(&g, "/* #pragma omp parallel: Vu's pool */")
+      emit(&g, "{{ vu_par_run(" + wf + "_t, " + av + ", " + cnt_of_par + ", (uint64_t)" + ck_of_par + ", VU_PAR_TOPP(" + top_of_par + ")); }}")
     g.lines[par_marks[0]] = "bool " + g.par_ok + " = " + par_check_owned(g, ta, cnt_of_par, step) + ";"
     g.par_owned = {}
     for v in frozen: g.vars[v].frozen.pop()
     g.par_on = false
-    close(&g)
+    if g.par_omp: close(&g)
     emit(&g, "__atomic_sub_fetch(&vu_par_live, 1, __ATOMIC_SEQ_CST);")
   else:
     var header = ""
@@ -9855,7 +9998,9 @@ fn vaccum(g: G, n: Node, ta: Str, tb: Str, s: VScan, var plan: VPlan):
     if not progress: break
   if conds.len == 0: return
   for a in s.accs:
-    if a.name in ranges: plan.ids[a.id] = "+"   # (s_assign: add without a check)
+    if a.name in ranges:
+      plan.ids[a.id] = "+"   # (s_assign: add without a check)
+      vmark(g, s, n.kids[n.kids.len - 1], a.rhs, 0, &plan)
   var c = trips + " <= 2147483648 && " + join(conds, " && ")
   if plan.pre == "": plan.pre = c
   else: plan.pre = plan.pre + " && " + c
@@ -9885,9 +10030,26 @@ fn vrange(g: G, n: Node, ta: Str, tb: Str, s: VScan, cands: {Str: Bool}, ranges:
   if e.k == "call" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == "int" and lookup(g, "int") < 0:
     if is_byte_read(g, e.kids[1].kids[0]): return VRange(true, false, "(__int128)0", "(__int128)255")
     return vr_fail()
+  if e.k == "field" or e.k == "bin":
+    let st = vstatic(g, s, e, 0)
+    if st.len == 2: return VRange(true, false, "(__int128){st[0]}", "(__int128){st[1]}")
+    if e.k == "field": return vr_fail()
+  if e.k == "call" and e.kids.len >= 1 and e.kids[0].k == "name" and lookup(g, e.kids[0].name) >= 0:
+    # a known closure computed in place (lam_inline): the range of its body, with each parameter
+    # standing for its argument
+    let num = lam_inline(g, e)
+    if num < 0: return vr_fail()
+    let ln = g.lam_nodes[num]
+    var args: {Str: Node} = {}
+    for i in 0..ln.kids[0].kids.len: args[ln.kids[0].kids[i].name] = copy_node(e.kids[i + 1].kids[0])
+    return vrange(g, n, ta, tb, s, cands, ranges, subst_args(ln.kids[1], args), depth + 1)
   if e.k == "bin" and e.kids.len == 2:
     let m = mask_of(e)
     if m >= 0: return VRange(true, false, "(__int128)0", "(__int128){m}")
+    if e.op == "%" and e.kids[1].k == "int" and not e.kids[1].big and e.kids[1].ival > 0 and e.kids[1].ival <= VMAX_OFF:
+      # (the remainder takes the dividend's sign and is smaller than the divisor)
+      let d = e.kids[1].ival - 1
+      return VRange(true, false, "(__int128)-{d}", "(__int128){d}")
     if e.op == "+" or e.op == "-":
       let a = vrange(g, n, ta, tb, s, cands, ranges, e.kids[0], depth + 1)
       let b = vrange(g, n, ta, tb, s, cands, ranges, e.kids[1], depth + 1)
@@ -9906,6 +10068,82 @@ fn vrange(g: G, n: Node, ta: Str, tb: Str, s: VScan, cands: {Str: Bool}, ranges:
       if not a.ok: return vr_fail()
       return VRange(true, false, "(" + a.lo + " * {lit.ival})", "(" + a.hi + " * {lit.ival})")
   return vr_fail()
+
+# The operations of a term whose ranges are known at compile time (vstatic) can't overflow: they're
+# made plain ("#", as rprove's). Through a known closure computed in place only when the loop calls
+# it once: its body's nodes are the same at every call, and the proof holds for these arguments.
+fn vmark(g: G, s: VScan, body: Node, e: Node, depth: Int, var plan: VPlan):
+  if depth > 6: return
+  if e.k == "bin" and (e.op == "+" or e.op == "-" or e.op == "*") and vstatic(g, s, e, 0).len == 2:
+    plan.ids[e.id] = "#"
+  if e.k == "call" and e.kids.len >= 1 and e.kids[0].k == "name" and lookup(g, e.kids[0].name) >= 0:
+    let num = lam_inline(g, e)
+    if num < 0 or count_calls(body, e.kids[0].name) != 1: return
+    plan.ids[e.id] = "@"   # (computed in place here too, not only in a tried copy: call_value)
+    let ln = g.lam_nodes[num]
+    var args: {Str: Node} = {}
+    for i in 0..ln.kids[0].kids.len: args[ln.kids[0].kids[i].name] = copy_node(e.kids[i + 1].kids[0])
+    vmark(g, s, body, subst_args(ln.kids[1], args), depth + 1, &plan)
+    return
+  for c in e.kids: vmark(g, s, body, c, depth + 1, &plan)
+
+fn count_calls(n: Node, name: Str) -> Int:
+  var k = 0
+  if n.k == "call" and n.kids.len > 0 and n.kids[0].k == "name" and n.kids[0].name == name: k = 1
+  for c in n.kids: k += count_calls(c, name)
+  return k
+
+# A range of e known at compile time, from the ranges of struct fields (field_ranges in c5_build.vu):
+# it.price * it.qty with price in 0..999 and qty in 0..49. [] when unknown.
+fn vstatic(g: G, s: VScan, e: Node, depth: Int) -> [Int]:
+  if depth > 6: return []
+  if e.k == "int":
+    if e.big or e.ival > VMAX_OFF or e.ival < -VMAX_OFF: return []
+    return [e.ival, e.ival]
+  if e.k == "field" and e.kids.len == 1:
+    let t = vr_struct(g, s, e.kids[0])
+    let key = t + "." + e.name
+    if t == "" or not (key in g.field_rng): return []
+    return copy_ints(g.field_rng[key])
+  if e.k != "bin" or e.kids.len != 2: return []
+  if e.op != "+" and e.op != "-" and e.op != "*": return []
+  let a = vstatic(g, s, e.kids[0], depth + 1)
+  if a.len == 0: return []
+  let b = vstatic(g, s, e.kids[1], depth + 1)
+  if b.len == 0: return []
+  let big = 2147483648   # (ranges within 2^31 each: their products stay within 2^62)
+  if a[0] < -big or a[1] > big or b[0] < -big or b[1] > big: return []
+  if e.op == "+": return [a[0] + b[0], a[1] + b[1]]
+  if e.op == "-": return [a[0] - b[1], a[1] - b[0]]
+  let ps = [a[0] * b[0], a[0] * b[1], a[1] * b[0], a[1] * b[1]]
+  var lo = ps[0]
+  var hi = ps[0]
+  for x in ps:
+    lo = min(lo, x)
+    hi = max(hi, x)
+  return [lo, hi]
+
+# The struct type a name in the loop has: a let of an element (for x in xs: let x = xs[$x]), or a
+# variable from outside the loop. "" when unknown.
+fn vr_struct(g: G, s: VScan, e: Node) -> Str:
+  if e.k != "name": return ""
+  if e.name in s.decl:
+    if not (e.name in g.fn_lets) or e.name in s.changed: return ""
+    let ini = g.fn_lets[e.name]
+    if ini.k != "index" or ini.kids.len != 2 or ini.kids[0].k != "name": return ""
+    let v = lookup(g, ini.kids[0].name)
+    if v < 0 or tkind(g, g.vars[v].ty) != "list": return ""
+    return inner_of(g.vars[v].ty)
+  let v = lookup(g, e.name)
+  if v < 0: return ""
+  return g.vars[v].ty + ""
+
+# e with each name in args replaced by its node (an inlined closure's parameters by its arguments).
+fn subst_args(e: Node, args: {Str: Node}) -> Node:
+  if e.k == "name" and e.name in args: return copy_node(args[e.name])
+  var c = copy_node(e)
+  for i in 0..c.kids.len: c.kids[i] = subst_args(e.kids[i], args)
+  return c
 
 # Whether e is a Byte: s[i] of a Str or an element of a [Byte] list, or a Byte variable.
 fn is_byte_read(g: G, e: Node) -> Bool:
@@ -11106,6 +11344,10 @@ fn vf_stmt(g: G, st: Node, var env: {Str: Str}, var sets: {Str: Bool}, ret: Str,
   if k == "let":
     if st.name in env or (scoped and lookup(g, st.name) >= 0): return false
     let t = vf_ty(g, st.kids[0], env, scoped)
+    if vf_plain(g, t) and st.ty == "" and st.kids[0].k == "index" and not st.flag:
+      # (let x = xs[i] of a small plain struct: a copy, read by its fields or passed to a closure)
+      env[st.name] = t + ""
+      return true
     if not vf_scalar(t): return false
     var want = t + ""
     if st.ty != "":
@@ -11170,6 +11412,7 @@ fn vf_ty(g: G, e: Node, env: {Str: Str}, scoped: Bool) -> Str:
       let v = lookup(g, e.name)
       if v >= 0:
         if vf_scalar(g.vars[v].ty): return g.vars[v].ty + ""
+        if vf_plain(g, g.vars[v].ty) and not g.vars[v].mutable: return g.vars[v].ty + ""
         return ""
     if e.name in g.consts and vf_scalar(g.consts[e.name]): return g.consts[e.name] + ""
     return ""
@@ -11190,7 +11433,7 @@ fn vf_ty(g: G, e: Node, env: {Str: Str}, scoped: Bool) -> Str:
     if a == b: t = a + ""
     elif a == "Float" and b == "Int" and e.kids[1].k == "int": t = "Float"
     elif a == "Int" and b == "Float" and e.kids[0].k == "int": t = "Float"
-    if t == "": return ""
+    if t == "" or not vf_scalar(t): return ""
     if op == "==" or op == "!=": return "Bool"
     if t == "Bool": return ""
     if op == "<" or op == ">" or op == "<=" or op == ">=": return "Bool"
@@ -11206,8 +11449,14 @@ fn vf_ty(g: G, e: Node, env: {Str: Str}, scoped: Bool) -> Str:
     if g.vars[v].ty != "Str":
       if tkind(g, g.vars[v].ty) != "list": return ""
       et = inner_of(g.vars[v].ty)
-    if not (vf_scalar(et) or et == "Byte") or vf_ty(g, e.kids[1], env, scoped) != "Int": return ""
+    if not (vf_scalar(et) or et == "Byte" or vf_plain(g, et)) or vf_ty(g, e.kids[1], env, scoped) != "Int": return ""
     return et
+  if k == "field" and e.kids.len == 1 and e.kids[0].k == "name":
+    let bt = vf_ty(g, e.kids[0], env, scoped)
+    if vf_plain(g, bt):
+      let ft = struct_field(g, bt, e.name)
+      if ft == "Int" or ft == "Float" or ft == "Bool": return ft + ""
+      return ""
   if k == "field":
     if scoped and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name" and not (e.kids[0].name in env):
       let v = lookup(g, e.kids[0].name)
@@ -11219,6 +11468,19 @@ fn vf_ty(g: G, e: Node, env: {Str: Str}, scoped: Bool) -> Str:
 fn vf_call(g: G, e: Node, env: {Str: Str}, scoped: Bool) -> Str:
   if e.kids[0].k != "name": return ""
   let f = e.kids[0].name
+  if scoped and not (f in env):
+    # a parameter known to hold a closure the tried copy computes in place (lam_inline)
+    let num = lam_inline(g, e)
+    if num >= 0:
+      for i in 0..e.kids.len - 1:
+        let at = vf_ty(g, e.kids[i + 1].kids[0], env, scoped)
+        if at == "" or not vf_fits(at, g.lam_ptys[num][i], e.kids[i + 1].kids[0]): return ""
+      let ln = g.lam_nodes[num]
+      var inner: {Str: Str} = {}
+      for i in 0..ln.kids[0].kids.len: inner[ln.kids[0].kids[i].name] = g.lam_ptys[num][i] + ""
+      let rt = vf_ty(g, ln.kids[1], inner, false)
+      if rt == "" or not vf_fits(rt, g.lam_rets[num], ln.kids[1]): return ""
+      return g.lam_rets[num] + ""
   if f in env or (scoped and lookup(g, f) >= 0): return ""
   var ts: [Str] = []
   for ai in 1..e.kids.len:
@@ -11636,6 +11898,132 @@ fn has_word(t: Str, w: Str) -> Bool:
     if before and after: return true
     i = t.find(w, i + 1)
   return false
+
+# ---- lists on the stack
+# `var w = [v] * N` or `let w = [a, b, ...]` (N a literal, plain elements, at most 4 KB) whose name the
+# rest of its block uses only as w[i] (read, written, &w[i]), w.len, for x in w, w.sort/swap, an
+# argument to a read-only parameter of a named function, and inside borrowing closures: nothing can
+# change its length, move it, keep it or outlive the block, so its elements live in a C array on the
+# stack (the list's header points at them) and it is never freed. C compilers then keep such a list
+# in registers (bench/design/tmplist: a list made per pass of a loop), as LLVM does with Rust's
+# vec![...] whose allocation it can see through; Vu's own allocator it can't.
+fn stack_list_ok(var g: G, b: Node, i: Int) -> Bool:
+  let st = b.kids[i]
+  if st.k != "let" or st.kids.len != 1: return false
+  let e = st.kids[0]
+  let n = stack_count(g, e)
+  if n <= 0 or n > 512: return false
+  var elems: [Node] = []
+  if e.k == "bin": elems.push(copy_node(e.kids[0].kids[0]))
+  else:
+    for x in e.kids: elems.push(copy_node(x))
+  let et = stack_elem_type(&g, st.ty, elems)
+  if et == "": return false
+  # (each list at most 1 KB, and the function's together within its budget)
+  let bytes = n * csize(g, et)
+  if bytes > 1024 or g.stack_bytes + bytes > g.stack_budget: return false
+  for j in i + 1..b.kids.len:
+    if not stack_uses_ok(g, b.kids[j], st.name): return false
+  return true
+
+# How many elements a list literal or [v] * N makes (N a literal or an Int const), or 0.
+fn stack_count(g: G, e: Node) -> Int:
+  if e.k == "bin" and e.op == "*" and e.kids[0].k == "list" and e.kids[0].kids.len == 1:
+    let c = e.kids[1]
+    if c.k == "int" and not c.big: return c.ival
+    if c.k == "name" and c.name in g.const_int and lookup(g, c.name) < 0: return g.const_int[c.name]
+    return 0
+  if e.k == "list": return e.kids.len
+  return 0
+
+# The element type (Int, Float, Byte, Bool or a plain struct), from the type written or from the
+# elements, or "". (Elements that are themselves lists, maps or closures: "" without looking.)
+fn stack_elem_type(var g: G, ty: Str, elems: [Node]) -> Str:
+  for x in elems:
+    if x.k == "list" or x.k == "map" or x.k == "lambda" or x.k == "nil": return ""
+  var et = ""
+  if ty != "":
+    if not (ty.len > 2 and ty[0] == '[' and ty[ty.len - 1] == ']'): return ""
+    et = resolve(&g, ty[1..ty.len - 1], 0)
+  else:
+    for x in elems:
+      var t = ""
+      if x.k == "int" and not x.big: t = "Int"
+      elif x.k == "float": t = "Float"
+      elif x.k == "bool": t = "Bool"
+      elif x.k == "char": t = "Byte"
+      else: t = probe_type(&g, x)
+      if et != "" and et != t: return ""
+      et = t
+  if et == "Int" or et == "Float" or et == "Byte" or et == "Bool": return et
+  if tkind(g, et) == "struct" and is_copy(g, et): return et
+  return ""
+
+fn stack_uses_ok(g: G, e: Node, w: Str) -> Bool:
+  if e.k == "name" and e.name == w: return false
+  if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "param") and (e.name == w or e.name2 == w): return false
+  if e.k == "lambda" and e.flag2 and mentions_name(e, w): return false
+  if (e.k == "fnstmt" or e.k == "spawn") and mentions_name(e, w): return false
+  if e.k == "index" and e.kids[0].k == "name" and e.kids[0].name == w: return stack_uses_ok(g, e.kids[1], w)
+  if e.k == "field" and e.name == "len" and e.kids[0].k == "name" and e.kids[0].name == w: return true
+  if e.k == "each" and e.kids[0].k == "name" and e.kids[0].name == w:
+    for k in 1..e.kids.len:
+      if not stack_uses_ok(g, e.kids[k], w): return false
+    return true
+  if e.k == "call" and e.kids[0].k == "field" and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name == w:
+    let m = e.kids[0].name
+    if m != "sort" and m != "swap" and m != "copy_within": return false
+    for k in 1..e.kids.len:
+      if not stack_uses_ok(g, e.kids[k], w): return false
+    return true
+  if e.k == "call" and e.kids[0].k == "name" and e.kids[0].name in g.fns and not (e.kids[0].name in g.gfn_nodes):
+    let ps = g.fns[e.kids[0].name].params
+    for k in 1..e.kids.len:
+      let a = e.kids[k]
+      if a.kids.len == 1 and a.kids[0].k == "name" and a.kids[0].name == w:
+        if k - 1 >= ps.len or ps[k - 1].is_var or ps[k - 1].is_own: return false
+        continue
+      if not stack_uses_ok(g, a, w): return false
+    return true
+  for k in e.kids:
+    if not stack_uses_ok(g, k, w): return false
+  return true
+
+# The stack form of such a let (false: not this time, the ordinary path makes it).
+fn stack_let(var g: G, n: Node, ty: Str) -> Bool:
+  let e = n.kids[0]
+  var elems: [Node] = []
+  if e.k == "bin": elems.push(copy_node(e.kids[0].kids[0]))
+  else:
+    for x in e.kids: elems.push(copy_node(x))
+  let et = stack_elem_type(&g, n.ty, elems)
+  if et == "": return false
+  let cnt = stack_count(g, e)
+  let bytes = cnt * csize(g, et)
+  if cnt <= 0 or bytes > 1024 or g.stack_bytes + bytes > g.stack_budget: return false
+  g.stack_bytes += bytes
+  let lt = reg(&g, "[" + et + "]")
+  let ec = ct(g, et)
+  let sb = tmp(&g)
+  emit(&g, ec + " " + sb + "[{cnt}];")
+  if e.k == "bin":
+    let v = value(&g, elems[0], et)
+    let tv = tmp(&g)
+    emit(&g, ec + " " + tv + " = " + v.code + "; for (int64_t vu_k = 0; vu_k < {cnt}; vu_k++) " + sb + "[vu_k] = " + tv + ";")
+  else:
+    # (one by one, in order: a C initializer list doesn't say in which order its parts run)
+    for k in 0..elems.len:
+      let c = value(&g, elems[k], et)
+      emit(&g, sb + "[{k}] = " + c.code + ";")
+  n_stack_decl(&g, n, lt, sb, cnt)
+  return true
+
+fn n_stack_decl(var g: G, n: Node, lt: Str, sb: Str, cnt: Int):
+  let cname = var_cname(&g, n.name)
+  let v = new_var(&g, n.name, lt, cname, "local", n.flag, false, n.line)
+  declare(&g, v)
+  g.stack_vars[v] = true
+  emit(&g, ct(g, lt) + " " + cname + " = {{ " + sb + ", {cnt}, {cnt} }};")
 # ============================================================================ struct-of-arrays lists
 #
 # A list of a plain struct (`type P: x, y: Float`, only Int, Float, Bool and Byte fields) may be kept
@@ -12869,6 +13257,11 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   var cps: [Str] = []
   g.const_vars = {}
   g.known = {}
+  # (stack lists: a frame's share; a function that calls itself keeps its frames small, since a deep
+  # recursion that fit before must still fit, on main's stack or a task's 8 MB)
+  g.stack_bytes = 0
+  g.stack_budget = 1024
+  if node.kids.len > 1 and mentions_name(node.kids[1], node.name): g.stack_budget = 256
   g.cur_kbase = g.kbase.get(name, "")
   if g.cur_kbase != "": g.rep_mute += 1   # (vu check --checks reports the function once)
   var kb: [Str] = []
@@ -13388,6 +13781,7 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
     g.consts[it.name] = c.ty + ""
     let ce = it.kids[0]
     if c.ty == "Int" and ce.k == "int" and not ce.big: g.const_ival[it.name] = ce.ival
+    if it.kids[0].k == "int" and not it.kids[0].big: g.const_int[it.name] = it.kids[0].ival
     out.push("#define C_" + it.name + " (" + c.code + ")")
   # fields' defaults: constants (checked here, once; each construction that leaves the field out
   # evaluates its own copy)
@@ -13798,6 +14192,7 @@ fn build(var g: G, items: [Node]) -> Str:
   let consts = gen_consts(&g, items)
   vf_prepare(&g, items)
   len_prepare(&g, items)
+  field_ranges(&g, items)
   var qi = 0
   while qi < g.fn_queue.len:   # registers types as it goes, and generic instances as they're used
     let name = g.fn_queue[qi] + ""
@@ -14635,7 +15030,7 @@ fn copy_names(m: {Str: Str}) -> {Str: Str}:
 # links: the libraries extern blocks need; has_ext: whether the program has extern blocks at all.
 # versions: loops may be generated in several copies (see "loop versioning" in c4_stmt.vu); off
 # with VU_NO_VERSIONING=1, which tests use to compare the two.
-fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str) -> Str:
+fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str, par_omp: Bool) -> Str:
   # Panic locations pack the line into 24 bits (the file into the rest).
   # (a final newline doesn't start another line)
   var nlines = ctx.lines.len
@@ -14650,6 +15045,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   g.rep_on = check_report == "on"
   g.index_on = check_report == "index"
   g.ety_on = (soa and soa_any(items)) or check_report == "on"
+  g.par_omp = par_omp
   collect(&g, items)
   var csrc = build(&g, items)
   # lists of plain structs kept as a list per field (c4b_soa.vu): the program as written has passed
@@ -15632,7 +16028,7 @@ fn main(fs: Fs, os: Os):
   if checks: report = "on"
   if index: report = "index"
   if caps: report = "caps"
-  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, os.env("VU_NO_VERSIONING") != "1", &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"))
+  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, os.env("VU_NO_VERSIONING") != "1", &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1")
   let t1 = os.clock()
   if cmd == "check":
     # Every error comes from the front end, so stopping here gives the full answer without gcc.
@@ -15783,7 +16179,9 @@ fn main(fs: Fs, os: Os):
   if os.env("VU_BITS") == "0": bits = false
   if bits: argl.push("-DVU_BITS")
   if uses_par:
-    for f in openmp_flags(fs, os): argl.push(f)
+    if os.env("VU_PAR_OMP") == "1":
+      for f in openmp_flags(fs, os): argl.push(f)
+    else: argl.push("-pthread")
     argl.push("-DVU_PAR")
   if has_ext:
     # extern C files are named relative to the current directory
@@ -16030,6 +16428,161 @@ fn clean_up(fs: Fs, work: Str, files: [Str]):
   for f in files:
     if f != "": fs.remove(f) else 0
   fs.remove(work) else 0
+
+
+# Field ranges: the values an Int field of a struct can ever hold, from every place the program
+# makes one (Item(i, r % 1000, ...)) when each argument for that field has a range that can be seen
+# in the source (a literal, x % lit, x & lit, x >>> lit, x >> lit of a value >= 0, sums and products of
+# small ranges, and lets declared once with such a value). The tried loops' sums use them as term
+# bounds (hof2's s += it.price * it.qty). A field gets none when anything else could write it: an
+# assignment, a & reference or a method call through a field of that name (in any struct), the type's
+# constructor used as a value, a generic struct, from_json or extern C code anywhere in the program.
+# Every range includes 0 (a zeroed value).
+fn field_ranges(var g: G, items: [Node]):
+  g.field_rng = {}
+  var dead: {Str: Bool} = {}    # field names written some other way
+  var dead_t: {Str: Bool} = {}  # types made some other way
+  var rng: {Str: [Int]} = {}
+  var any_ext = false
+  for it in items:
+    if it.k == "extern" or it.op == "extern": any_ext = true
+  if any_ext or g.extern_fns.len > 0: return
+  for it in items:
+    if fr_from_json(it): return
+  for it in items:
+    var lets: {Str: Node} = {}
+    var seen: {Str: Int} = {}
+    fr_lets(it, &lets, &seen)
+    for nm, _ in seen:
+      if (nm in g.consts or nm in g.fns) and nm in lets: lets.remove(nm)
+    fr_walk(g, it, lets, false, &rng, &dead, &dead_t)
+  for key, r in rng:
+    let dot = find_byte(key, '.', 0)
+    let t = key[0..dot]
+    let f = key[dot + 1..key.len]
+    if t in dead_t or f in dead or r[0] > r[1]: continue
+    g.field_rng[key] = [min(r[0], 0), max(r[1], 0)]
+
+fn fr_from_json(n: Node) -> Bool:
+  if n.k == "typearg": return true
+  if n.k == "name" and n.name == "from_json": return true
+  for c in n.kids:
+    if fr_from_json(c): return true
+  return false
+
+# lets (not vars) declared once in the item, by name
+fn fr_lets(n: Node, var lets: {Str: Node}, var seen: {Str: Int}):
+  if n.k == "let" or n.k == "param" or n.k == "each" or n.k == "range" or n.k == "lambda" or n.k == "fnstmt":
+    if n.name != "":
+      seen[n.name] = seen.get(n.name, 0) + 1
+      if n.k == "let" and not n.flag and n.kids.len == 1 and seen[n.name] == 1: lets[n.name] = copy_node(n.kids[0])
+      elif n.name in lets: lets.remove(n.name)
+  if n.k == "lambda" and n.kids.len > 0:
+    for p in n.kids[0].kids:
+      if p.name in lets: lets.remove(p.name)
+      seen[p.name] = seen.get(p.name, 0) + 1
+  for c in n.kids: fr_lets(c, &lets, &seen)
+
+# the field names an lvalue writes through (xs[i].f = v, a.b.f += v, xs.f[i] = v after SoA)
+fn fr_kill(n: Node, var dead: {Str: Bool}):
+  if n.k == "field": dead[n.name] = true
+  for c in n.kids: fr_kill(c, &dead)
+
+fn fr_walk(g: G, n: Node, lets: {Str: Node}, head: Bool, var rng: {Str: [Int]}, var dead: {Str: Bool}, var dead_t: {Str: Bool}):
+  if n.k == "assign" and n.kids.len > 0: fr_kill(n.kids[0], &dead)
+  if n.k == "ref": fr_kill(n, &dead)
+  if n.k == "call" and n.kids.len > 0 and n.kids[0].k == "field" and n.kids[0].kids.len > 0:
+    # a method call on a field (xs.f.push(v), a.f.set(...)): written for all we know
+    fr_kill(n.kids[0].kids[0], &dead)
+  if n.k == "name" and n.name in g.structs and not head: dead_t[n.name] = true
+  if n.k == "name" and not head:
+    for t, _ in g.structs:
+      if t.startswith(n.name + "["): dead_t[t] = true
+  if n.k == "call" and n.kids.len > 0 and n.kids[0].k == "name" and n.kids[0].name in g.structs:
+    let t = n.kids[0].name
+    let fs = g.structs[t].fields
+    var named = false
+    for i in 1..n.kids.len:
+      if n.kids[i].flag: named = true
+    if n.kids.len - 1 != fs.len: dead_t[t] = true
+    else:
+      for i in 1..n.kids.len:
+        var fi = i - 1
+        if named:
+          fi = -1
+          for j in 0..fs.len:
+            if fs[j].name == n.kids[i].name: fi = j
+        if fi < 0:
+          dead_t[t] = true
+          continue
+        if fs[fi].ty != "Int" or n.kids[i].kids.len != 1: continue
+        let key = t + "." + fs[fi].name
+        let r = fr_range(n.kids[i].kids[0], lets, 0)
+        if r.len == 0: rng[key] = [1, 0]   # (no range: an empty one, which stays empty)
+        elif key in rng:
+          if rng[key][0] <= rng[key][1]: rng[key] = [min(rng[key][0], r[0]), max(rng[key][1], r[1])]
+        else: rng[key] = r
+  for i in 0..n.kids.len:
+    fr_walk(g, n.kids[i], lets, n.k == "call" and i == 0, &rng, &dead, &dead_t)
+
+# [lo, hi] of an Int expression from what the source shows, or [] (within +-2^62, so sums and
+# products of these are computed without overflow)
+fn fr_range(e: Node, lets: {Str: Node}, depth: Int) -> [Int]:
+  let r = fr_range1(e, lets, depth)
+  let lim = 2305843009213693952   # (2^61: a sum of two stays an Int)
+  if r.len == 2 and r[0] >= -lim and r[1] <= lim: return r
+  return []
+
+fn fr_range1(e: Node, lets: {Str: Node}, depth: Int) -> [Int]:
+  if depth > 8: return []
+  if e.k == "int":
+    if e.big: return []
+    return [e.ival, e.ival]
+  if e.k == "name" and e.name in lets: return fr_range(lets[e.name], lets, depth + 1)
+  if e.k == "un" and e.op == "-" and e.kids.len == 1:
+    let a = fr_range(e.kids[0], lets, depth + 1)
+    if a.len == 0: return []
+    return [-a[1], -a[0]]
+  if e.k != "bin" or e.kids.len != 2: return []
+  let l = e.kids[0]
+  let r = e.kids[1]
+  if e.op == "%" and r.k == "int" and not r.big and r.ival > 0:
+    let a = fr_range(l, lets, depth + 1)
+    if a.len > 0 and a[0] >= 0: return [0, min(a[1], r.ival - 1)]
+    return [-(r.ival - 1), r.ival - 1]
+  if e.op == "&":
+    if r.k == "int" and not r.big and r.ival >= 0: return [0, r.ival]
+    if l.k == "int" and not l.big and l.ival >= 0: return [0, l.ival]
+    return []
+  if e.op == ">>>" and r.k == "int" and not r.big and r.ival >= 2 and r.ival <= 63:
+    return [0, (1 << (64 - r.ival)) - 1]
+  if e.op == ">>" and r.k == "int" and not r.big and r.ival >= 0 and r.ival <= 63:
+    let a = fr_range(l, lets, depth + 1)
+    if a.len == 0 or a[0] < 0: return []
+    return [a[0] >> r.ival, a[1] >> r.ival]
+  if e.op == "+" or e.op == "-" or e.op == "*":
+    let a = fr_range(l, lets, depth + 1)
+    let b = fr_range(r, lets, depth + 1)
+    if a.len == 0 or b.len == 0: return []
+    var lo = 0
+    var hi = 0
+    if e.op == "+":
+      lo = a[0] + b[0]
+      hi = a[1] + b[1]
+    elif e.op == "-":
+      lo = a[0] - b[1]
+      hi = a[1] - b[0]
+    else:
+      let big = 2147483648
+      if a[0] < -big or a[1] > big or b[0] < -big or b[1] > big: return []
+      let ps = [a[0] * b[0], a[0] * b[1], a[1] * b[0], a[1] * b[1]]
+      lo = ps[0]
+      hi = ps[0]
+      for x in ps:
+        lo = min(lo, x)
+        hi = max(hi, x)
+    return [lo, hi]
+  return []
 # ============================================================================ packages
 # A program's packages are listed in vu.pkg, next to its main file or in a folder above it:
 #   need github.com/vu0tran/pg v0.2.0 net          # source, version (a git tag), the capabilities it may get
@@ -17409,6 +17962,11 @@ fn rt_runtime() -> Str:
   s += "#define VU_PAR_TOP(t) ((void)0)\n"
   s += "#define VU_PAR_JOIN(t) ((void)0)\n"
   s += "#endif\n"
+  s += "#if defined(VU_TRACE)\n"
+  s += "#define VU_PAR_TOPP(t) ((void *)(t))   /* the frame a par loop's threads chain their calls to */\n"
+  s += "#else\n"
+  s += "#define VU_PAR_TOPP(t) NULL\n"
+  s += "#endif\n"
   s += "/* Standard output: print and write go into vu_obuf, 64 KB, which goes to stdio (fwrite) when full\n"
   s += "   and wherever stdout was flushed before (exit, a panic, running a program, stdio.flush()); stdio's\n"
   s += "   fwrite costs a few hundred instructions a call (on macOS), the copy a few. A terminal gets every\n"
@@ -17460,9 +18018,26 @@ fn rt_runtime() -> Str:
   s += "/* par loops running in the process now (the C runtime's check that an extern call isn't inside one\n"
   s += "   asks OpenMP only while one is) */\n"
   s += "VU_G int64_t vu_par_live;\n"
-  s += "#ifdef VU_PAR\n"
+  s += "#if defined(VU_PAR) && defined(_OPENMP)\n"
   s += "int omp_get_max_threads(void);\n"
   s += "static inline int vu_par_threads(void) {{ int t = omp_get_max_threads(); return t > 0 ? t : 1; }}\n"
+  s += "#elif defined(VU_PAR)\n"
+  s += "/* Vu's pool for par loops (vu_par_run, below): how many threads, the caller's included, from\n"
+  s += "   OMP_NUM_THREADS (as with OpenMP), else VU_THREADS, else the cores online */\n"
+  s += "VU_G int vu_par_n;\n"
+  s += "VU_G __thread int vu_par_inside;   /* this thread is running a par loop's chunk */\n"
+  s += "static int vu_par_threads(void) {{\n"
+  s += "    int n = __atomic_load_n(&vu_par_n, __ATOMIC_RELAXED);\n"
+  s += "    if (n) return n;\n"
+  s += "    const char *e = getenv(\"OMP_NUM_THREADS\");\n"
+  s += "    if (!e || !*e) e = getenv(\"VU_THREADS\");\n"
+  s += "    long v = e ? atol(e) : 0;\n"
+  s += "    if (v <= 0) v = sysconf(_SC_NPROCESSORS_ONLN);\n"
+  s += "    if (v <= 0) v = 1;\n"
+  s += "    if (v > 256) v = 256;\n"
+  s += "    __atomic_store_n(&vu_par_n, (int)v, __ATOMIC_RELAXED);\n"
+  s += "    return (int)v;\n"
+  s += "}}\n"
   s += "#else\n"
   s += "static inline int vu_par_threads(void) {{ return 1; }}\n"
   s += "#endif\n"
@@ -19173,6 +19748,91 @@ fn rt_runtime() -> Str:
   s += "    vu_share_free();\n"
   s += "#endif\n"
   s += "}}\n"
+  s += "/* ---- par loops on Vu's own pool of threads (a program built with OpenMP, VU_PAR_OMP=1, uses its\n"
+  s += "   runtime instead). A par loop hands the pool a function that runs a chunk of passes (lo to hi) and\n"
+  s += "   the chunk size; every thread, the caller's included, takes the next chunk from one counter until\n"
+  s += "   none are left, and the pool's threads park on a condition variable between loops (no spinning:\n"
+  s += "   clang's OpenMP runtime spun its way to 70 times the instructions on a fine-grained loop). One par\n"
+  s += "   loop uses the pool at a time; another one started meanwhile (from a task on another thread) runs\n"
+  s += "   on its own thread, chunk by chunk, which is one of the orders a par loop may run in. */\n"
+  s += "#if defined(VU_PAR) && !defined(_OPENMP)\n"
+  s += "typedef void (*vu_par_fn)(void *, uint64_t, uint64_t);\n"
+  s += "typedef struct {{ vu_par_fn fn; void *ctx; uint64_t cnt, ck, nch, next; int64_t working; uint64_t gen; void *top; }} vu_par_job;\n"
+  s += "VU_G pthread_mutex_t vu_par_mu VU_GI(PTHREAD_MUTEX_INITIALIZER);\n"
+  s += "VU_G pthread_cond_t vu_par_go VU_GI(PTHREAD_COND_INITIALIZER);\n"
+  s += "VU_G pthread_cond_t vu_par_done VU_GI(PTHREAD_COND_INITIALIZER);\n"
+  s += "VU_G pthread_mutex_t vu_par_busy VU_GI(PTHREAD_MUTEX_INITIALIZER);\n"
+  s += "VU_G vu_par_job vu_pj;\n"
+  s += "VU_G int vu_par_started;\n"
+  s += "static void vu_par_chunks(vu_par_job *j) {{\n"
+  s += "    vu_thread_guard();\n"
+  s += "#if defined(VU_TRACE)\n"
+  s += "    vu_top = (vu_frame *)j->top;\n"
+  s += "#endif\n"
+  s += "    vu_par_inside = 1;\n"
+  s += "    for (;;) {{\n"
+  s += "        uint64_t c = __atomic_fetch_add(&j->next, 1, __ATOMIC_RELAXED);\n"
+  s += "        if (c >= j->nch) break;\n"
+  s += "        uint64_t lo = c * j->ck;\n"
+  s += "        uint64_t hi = j->cnt - lo > j->ck ? lo + j->ck : j->cnt;\n"
+  s += "        j->fn(j->ctx, lo, hi);\n"
+  s += "    }}\n"
+  s += "    vu_par_inside = 0;\n"
+  s += "}}\n"
+  s += "static void *vu_par_worker(void *arg) {{\n"
+  s += "    (void)arg;\n"
+  s += "    uint64_t seen = 0;\n"
+  s += "    for (;;) {{\n"
+  s += "        pthread_mutex_lock(&vu_par_mu);\n"
+  s += "        while (vu_pj.gen == seen) pthread_cond_wait(&vu_par_go, &vu_par_mu);\n"
+  s += "        seen = vu_pj.gen;\n"
+  s += "        pthread_mutex_unlock(&vu_par_mu);\n"
+  s += "        vu_par_chunks(&vu_pj);\n"
+  s += "        pthread_mutex_lock(&vu_par_mu);\n"
+  s += "        if (--vu_pj.working == 0) pthread_cond_signal(&vu_par_done);\n"
+  s += "        pthread_mutex_unlock(&vu_par_mu);\n"
+  s += "    }}\n"
+  s += "    return NULL;\n"
+  s += "}}\n"
+  s += "static void vu_par_start(void) {{\n"
+  s += "    pthread_attr_t at;\n"
+  s += "    pthread_attr_init(&at);\n"
+  s += "    pthread_attr_setstacksize(&at, (size_t)64 << 20);   /* address space; used as it grows */\n"
+  s += "    int n = vu_par_threads();\n"
+  s += "    for (int i = 1; i < n; i++) {{\n"
+  s += "        pthread_t t;\n"
+  s += "        if (pthread_create(&t, &at, vu_par_worker, NULL) != 0) {{ __atomic_store_n(&vu_par_n, i, __ATOMIC_RELAXED); break; }}\n"
+  s += "        pthread_detach(t);\n"
+  s += "    }}\n"
+  s += "    pthread_attr_destroy(&at);\n"
+  s += "    vu_par_started = 1;\n"
+  s += "}}\n"
+  s += "static void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top) {{\n"
+  s += "    if (cnt == 0) return;\n"
+  s += "    uint64_t nch = cnt / ck + (cnt % ck != 0);\n"
+  s += "    int n = vu_par_threads();\n"
+  s += "    if (n == 1 || nch == 1 || vu_par_inside || pthread_mutex_trylock(&vu_par_busy) != 0) {{\n"
+  s += "        vu_par_job j = {{fn, ctx, cnt, ck, nch, 0, 0, 0, top}};\n"
+  s += "        int was = vu_par_inside;\n"
+  s += "        vu_par_chunks(&j);\n"
+  s += "        vu_par_inside = was;\n"
+  s += "        return;\n"
+  s += "    }}\n"
+  s += "    if (!vu_par_started) vu_par_start();\n"
+  s += "    pthread_mutex_lock(&vu_par_mu);\n"
+  s += "    vu_pj.fn = fn; vu_pj.ctx = ctx; vu_pj.cnt = cnt; vu_pj.ck = ck; vu_pj.nch = nch; vu_pj.top = top;\n"
+  s += "    __atomic_store_n(&vu_pj.next, 0, __ATOMIC_RELAXED);\n"
+  s += "    vu_pj.working = __atomic_load_n(&vu_par_n, __ATOMIC_RELAXED) - 1;\n"
+  s += "    vu_pj.gen++;\n"
+  s += "    pthread_cond_broadcast(&vu_par_go);\n"
+  s += "    pthread_mutex_unlock(&vu_par_mu);\n"
+  s += "    vu_par_chunks(&vu_pj);\n"
+  s += "    pthread_mutex_lock(&vu_par_mu);\n"
+  s += "    while (vu_pj.working > 0) pthread_cond_wait(&vu_par_done, &vu_par_mu);\n"
+  s += "    pthread_mutex_unlock(&vu_par_mu);\n"
+  s += "    pthread_mutex_unlock(&vu_par_busy);\n"
+  s += "}}\n"
+  s += "#endif\n"
   s += "#ifdef VU_WASI\n"
   s += "static void vu_guard_init(void *top) {{ vu_stack_top = (uintptr_t)top; }}\n"
   s += "#else\n"
@@ -25413,6 +26073,8 @@ fn rt_tasks() -> Str:
   s += "#if defined(VU_PAR) && defined(_OPENMP)\n"
   s += "#include <omp.h>\n"
   s += "#define vu_in_par() omp_in_parallel()\n"
+  s += "#elif defined(VU_PAR)\n"
+  s += "#define vu_in_par() vu_par_inside   /* (Vu's pool) */\n"
   s += "#else\n"
   s += "#define vu_in_par() 0\n"
   s += "#endif\n"
@@ -27873,6 +28535,8 @@ fn rt_ffi() -> Str:
   s += "#if defined(VU_PAR) && defined(_OPENMP)\n"
   s += "#include <omp.h>\n"
   s += "#define vu_in_par() omp_in_parallel()\n"
+  s += "#elif defined(VU_PAR)\n"
+  s += "#define vu_in_par() vu_par_inside   /* (Vu's pool) */\n"
   s += "#else\n"
   s += "#define vu_in_par() 0\n"
   s += "#endif\n"

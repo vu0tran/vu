@@ -1,0 +1,33 @@
+# attack: closure bodies inlined into specialized copies: swapped parameter names, a parameter used twice, a non-variable argument (not inlined), a closure naming a function that the callee hides with a local, a const, and several call sites per copy
+# expect: output 7 -7 30 338350 16 23 7 120
+const K = 3
+
+fn g(x: Int) -> Int:
+  return x + 100
+
+fn apply2(a: Int, b: Int, f: fn(Int, Int) -> Int) -> Int:
+  return f(a, b)
+
+fn swap_apply(a: Int, b: Int, f: fn(Int, Int) -> Int) -> Int:
+  return f(b, a)
+
+fn sum_sq(n: Int, f: fn(Int) -> Int) -> Int:
+  var s = 0
+  for x in 1..n + 1:
+    s += f(x)
+  return s
+
+fn shift(n: Int, f: fn(Int) -> Int) -> Int:
+  return f(n + 1) + f(n * 2)
+
+fn hides(n: Int, f: fn(Int) -> Int) -> Int:
+  let g = 5
+  return f(n) + g
+
+fn twice(n: Int, f: fn(Int) -> Int) -> Int:
+  let a = f(n)
+  let b = f(a)
+  return b
+
+fn main():
+  print("{apply2(10, 3, fn(a, b) => a - b)} {swap_apply(10, 3, fn(a, b) => a - b)} {sum_sq(4, fn(x) => x * x)} {sum_sq(100, fn(x) => x * x)} {shift(3, fn(x) => x + K)} {hides(1, fn(x) => g(x) - 83)} {twice(1, fn(x) => x * 2 + K - 3 + 1)} {sum_sq(15, fn(s) => s)}")

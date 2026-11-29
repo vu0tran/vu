@@ -4334,3 +4334,151 @@ the call of versioned()); in c2_types.vu, the counter `npar`. Attack round (targ
 reading outer locals of every kind, an inner loop, `continue`, a closure capturing a local, a start
 that isn't 0, a par loop inside a for loop: found only my own test mistake (the list read at other
 indexes was also indexed by the counter, which the language refuses).
+
+**Par loops on Vu's own pool of threads.** OpenMP was the par loops' runtime: on Linux the build
+branch found clang's (libomp) spinning to 1,081 G instructions on `soa_par` against 15.8 G, the region
+itself cost spectral-norm 3 G instructions here, and macOS needs Homebrew's libomp (Apple's clang has
+none). Now a par loop hands `vu_par_run` (runtime.c) the body's chunk function (through a trampoline
+that takes the body's arguments from an array of their addresses), the pass count and the chunk
+size; every thread, the caller's included, takes the next chunk from one atomic counter until none
+are left, and the pool's threads, started at the first par loop, park on a condition variable between
+loops instead of spinning. The thread count is `OMP_NUM_THREADS` (as before), else `VU_THREADS`, else
+the cores online; the chunk rule is unchanged. One par loop uses the pool at a time: one started
+meanwhile (from a task on another thread) runs on its own thread, chunk by chunk, which is one of the
+orders a par loop may run in. `VU_PAR_OMP=1` builds with OpenMP as before (the fallback, until the
+pool is measured everywhere). On this Mac (median of 3; pool / OpenMP / Rust with scoped threads):
+
+| | 1 thread | 2 | 4 | 8 |
+|---|---|---|---|---|
+| par_map | 0.12 / 0.12 / 0.13 s | 0.11 / 0.12 / 0.11 | 0.08 / 0.08 / 0.08 | 0.08 / 0.08 / 0.08 |
+| soa_par | 0.42 / 0.40 / 0.39 | 0.30 / 0.32 / 0.35 | 0.24 / 0.26 / 0.28 | 0.22 / 0.24 / 0.25 |
+| mandelbrot 8000 | 3.38 / 3.39 / 3.34 | 1.67 / 1.70 / 1.65 | 0.88 / 0.90 / 0.86 | 0.49 / 0.50 / 0.49 |
+| spectral-norm 4000 | 1.00 / 1.00 / 0.62 | 0.51 / 0.51 / 0.32 | 0.26 / 0.26 / 0.16 | 0.14 / 0.15 / 0.12 |
+
+So on macOS (libomp, already chunked) the pool matches OpenMP or is slightly ahead; the spinning the
+build branch measured is Linux's, and its numbers come from the Linux bench CI. Spectral-norm keeps
+its 3 G instructions over the same loop written without par with the pool too, so they weren't the
+OpenMP region's: they come with the body being a function over a chunk (a noinline worker or not,
+restrict or not, the same); not found yet. Tests: the 36 targeted tests with par loops that expect
+output, built with `--tsan` (CC=clang) and run 3 times each on 4 threads: all clean; tests/run_mt.sh
+under TSan found a race in the pool (the thread count, read plainly while another thread set it
+atomically), fixed: 779 and 781 then ran clean 8 times each (754_http_ssrf doesn't build with CC=clang
+on this Mac, which then gets no OpenSSL flags: not the pool's). In rt/runtime.c: `vu_par_threads` for
+the pool, `vu_par_n`, `vu_par_inside`, `VU_PAR_TOPP`, and the pool (`vu_par_run`, `vu_par_chunks`,
+`vu_par_worker`, `vu_par_start`) just before `vu_guard_init`; in rt/tasks.c and rt/ffi.c, `vu_in_par()`
+reads `vu_par_inside` for the pool. In c4_stmt.vu only the par branch of s_range; in c5_build.vu the
+OpenMP flags only for `VU_PAR_OMP=1` (else `-pthread`).
+
+**Spectral-norm's chunk function, read in LLVM IR.** `-Rpass=loop-vectorize` and its missed and
+analysis remarks say the same for the sequential loop and the chunk function: the inner tried loop is
+vectorized (width 2, interleaved 4) in both, so countability and runtime alias checks aren't it (the
+lists already arrive as separate restrict parameters, not through the array: only the trampoline
+reads the array). The vector loop's IR differs in its overflow flags: 107 instructions a pass against
+138 (+16 `xor`, +8 `or`, +8 `and`). In the sequential loop `j + i` is `add nuw nsw`, since `i` runs to
+a bound LLVM knows is a list's length (`vu_len`: at most 2^56); in the chunk function `i` runs to a
+parameter, so `j + i` is checked for signed overflow on every pass. Saying the chunk's range again in
+the chunk function (a start that is a literal >= 0 up to a length: `__builtin_unreachable` on the
+bounds) takes 13.1 G to 12.7 G instructions; `__builtin_assume`, `vu_len()` on the bounds or on the
+loop condition reach no further (LLVM doesn't carry the bound from the parameter to the inner loop's
+`i`). The rest (12.7 G against 10.3 G) stays until LLVM sees that range, e.g. if the chunk function
+were specialized for the loop's known bounds, or Vu's own range proofs dropped the check on `i + j`
+before C. Kept: the bound restated (bench/design/snt, 1 thread: 1.00 s -> 0.94 s; Rust 0.60 s).
+
+**Par loops meeting on the pool (targeted 1028):** a par body calling a function with its own par loop
+(it runs on the calling thread, chunk by chunk, as SPEC allows: a par loop's iterations may run in any
+order and on any of its threads), four tasks running par loops at once (one gets the pool, the others
+run on their own threads), and 2,000 short par loops in a row: the same results as with OpenMP, clean
+under TSan five times on 4 threads. The promises in SPEC about tasks and par loops (task operations
+refused inside a par loop, 353; par loops inside tasks, 363 and 781; a Memo's computation running par
+loops, 769 and 779) pass on the pool, under TSan too.
+
+**Par chunks bounded by the list's length.** For `par for i in 0..xs.len` (a literal start, the end a
+list variable's length), the chunk function now clamps its end to `vu_len(xs.len)`, read there: a
+value LLVM knows is under 2^56, as the sequential loop's bound was (the clamp itself changes nothing,
+since `xs`'s length can't change in a par loop). Spectral-norm's vector loop: 138 -> 127 IR
+instructions a pass (sequential: 107), and `bench/design/snt` 4000 (median of 3; before / now / Rust
+with scoped threads): 1 thread 1.00 / **0.83** / 0.60 s, 2 threads 0.51 / **0.43** / 0.31, 4 threads
+0.26 / **0.22** / 0.16, 8 threads 0.14 / **0.11** / 0.08; 13.1 G -> 11.8 G instructions (sequential
+Vu 10.3 G, Rust 7.1 G). What's left of the chunk function's extra checks (the other lanes' `j + i`
+still have their signed-overflow flags) and the gap to Rust are the overflow checks on `a(i, j)`'s
+arithmetic, for range proofs at the Vu level. par_map and soa_par unchanged. Touches only the par
+branch of s_range in c4_stmt.vu.
+
+**The next multiplier, weighed (design round 4).** Four candidates, measured where it was cheap:
+
+- *Compile-time evaluation of pure functions on constant arguments.* Vu functions without
+  capabilities, prints or panics are pure, so `let table = crc_table()` could be computed at compile
+  time. But the benchmarks and most programs read their inputs, a table built once at startup costs
+  microseconds, and Rust's `const fn` covers the table case. Small; not built.
+- *Fusing list building with its consumer.* Vu has no comprehensions, and Rust's iterator chains
+  already fuse, so this is parity at best (the split loops were the case where Vu materialized and
+  Rust didn't, and they're done).
+- *Memoizing a pure recursive function the programmer marks.* It changes the algorithm, not the
+  constant factor, so it doesn't compare fairly with Rust; and a hand-written HashMap memo in Rust is a
+  few lines. Vu's `Memo` already covers the shared case.
+- *Escape analysis: short-lived lists on the stack.* Measured first (`bench/design/tmplist`: a list
+  of 8 made, filled and read on every pass of a loop): Vu 2.43 G instructions, 0.11 s; Rust with
+  `vec![0; 8]` 0.54 G, 0.04 s, the same as Rust with a stack array (0.53 G): LLVM sees through Rust's
+  allocator and keeps the vector in registers, but not through Vu's (its free lists). Hoisting the
+  list out of the loop by hand gives 0.67 G, so the allocation, the copy-in and the free cost 180
+  instructions a pass. Built:
+
+**Lists on the stack.** `var w = [v] * N` or `let w = [a, b, ...]` (N a literal up to 512, elements
+literals of Int, Float, Byte or Bool) whose name the rest of its block uses only as `w[i]` (read,
+written, `&w[i]`), `w.len`, `for x in w`, `w.sort()`/`w.swap()`/`w.copy_within()`, an argument to a
+read-only parameter of a named function, or inside a borrowing closure: nothing can change its length,
+move it, keep it or outlive the block, so its elements are a C array on the stack (the list's header
+points at them) and it is never freed. Anything else (a push, `&w`, a move into a list or a field, a
+return, an own closure, a slice, an assignment of the whole list) keeps the list on the heap as
+before. tmplist: 2.43 G, 0.11 s -> **0.49 G, 0.03 s**; Rust `vec!` 0.54 G, 0.04 s; Rust array 0.53 G.
+Attack rounds (targeted 1029, 1030): stack lists read and written, `&w[i]`, loops, sort and swap, a
+read-only argument, a borrowing closure, a recursion, a list per loop pass, beside each use that
+keeps a list on the heap; and a read past the end (the same message): found only my own test's
+mistakes. Touches s_let and the block loop in stmts (c4_stmt.vu, not loop code) and the three drop
+emitters (`emit_drops_from`, `emit_drops_scope`, run_block), which skip stack lists.
+
+**Stack lists, widened, with a frame budget.** A recursive function with a 512-Int stack list would
+have used 4 KB more stack per frame, so a recursion that fit before could overflow, on main's stack or
+a task's 8 MB. Now each stack list is at most 1 KB, a function's stack lists together at most 1 KB,
+and 256 bytes in a function that calls itself; past that a list stays on the heap. Within that: the
+elements may be any plain values (`[n, n, n]`, `[x] * N`, calls, struct constructions; evaluated one
+by one in order, not in a C initializer, whose order C leaves open), lists of plain structs
+(`[Pt(1, 2)] * 3`, then `ps[i].x = ...`), and N may be an Int const (`const W = 6`). `bench/design/
+tmpstruct` (a list of 8 plain structs per pass): 3.29 G instructions, 0.18 s -> **0.67 G, 0.04 s**;
+Rust `vec![P {..}; 8]` 0.71 G, 0.04 s. Attack round (targeted 1031): plain values, calls whose order
+matters, a const length, struct lists by field and whole, a recursive function whose list is past its
+budget (heap) and one within it run 20,000 deep inside a task, a list past 1 KB (heap), a [Str] list
+(heap): found only my own arithmetic in the expected line. In c5_build.vu: gen_fn_node sets the
+budget, gen_consts records Int consts' values.
+
+**Known closures computed in place, and field ranges.** The codegen agent's inlining of known closures
+in tried loops (`lam_inline`: an expression body that captures nothing and can't fail) is now kept,
+with two additions. A closure is recorded only when every name in its body is top-level where it's
+written: a closure parameter known there (kspec) is no capture, but names something else in another
+function (targeted 1036). And the tried sums' term bound (`vrange`) sees through the inlined body,
+with `x % lit` bounded by the divisor: `bench/design/hof3` (`sum_by(xs, fn(x) => x % 1000)` and
+`x & 255`): 2.83 G instructions, 0.19 s -> **1.73 G, 0.10 s**; Rust 1.73 G, 0.12 s.
+
+Field ranges (`field_ranges`, c5_build.vu): the values an Int field of a struct can hold, from every
+`T(...)` in the program, when each argument has a range the source shows (a literal, `x % lit`,
+`x & lit`, `x >>> lit`, `x >> lit` of a value >= 0, sums and products of small ranges, lets declared
+once). A field gets none when anything else could write it: an assignment, a `&` reference or a
+method call through a field of that name in any struct, the constructor used as a value, a generic
+struct, `from_json` or extern C code anywhere in the program; every range includes 0. A tried sum
+uses them as its term bound (`vstatic`), and the operations of a term whose range is known become
+plain C (`vmark`, through a known closure only when the loop calls it once). `bench/design/hof2`'s
+`sum_by(items, fn(it) => it.price * it.qty)` now adds `price * qty` with no check at all: 1.867 G ->
+**1.482 G** instructions (Rust 1.456 G); wall 0.32 s against Rust's 0.31 s (the other closures,
+count_if and best_by, are unchanged). Attack rounds (targeted 1032-1043): closure bodies with swapped
+parameters, a parameter used twice, a function hidden by the copy's local, a const; an overflow in an
+inlined body (stops, at the closure's line); a remainder of negative and huge dividends, an
+accumulator starting near the top (the bound fails; the checked loop runs, and stops when it
+overflows); a field written by a method through `var self`, by `xs[i].f +=`, through `&xs[i].f`, and
+by `from_json`, each of which must still stop on overflow (a control without the write makes the
+multiply plain); named arguments out of order, two types sharing a field name. Found: my first
+version of the inlining pasted a closure that named a known parameter of the function it was written
+in (`vu_env1` undeclared in 1001 and 1003), now ruled out at record time; and an unbounded argument
+for one type's field killed the same-named field of every type (too cautious, fixed: per type). A
+panic inside an inlined closure now names the function the loop is in, not "closure". Touches, in
+the codegen agent's loop code (c4_stmt.vu): `vaccum` (calls `vmark`) and `vrange` (closures, `%`,
+static ranges); call_value inlines where `vmark` marked the call ("@" in plain_idx).

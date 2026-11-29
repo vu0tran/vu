@@ -1,0 +1,19 @@
+# attack: field ranges: every Item is made with price < 1000, but a method assigns a huge price through var self afterwards, so the price has no range and the sum of price * qty still stops on overflow
+# expect: panic integer overflow
+type Item:
+  price, qty: Int
+
+fn raise(var self: Item, v: Int):
+  self.price = v
+
+fn total(xs: [Item]) -> Int:
+  var s = 0
+  for x in xs:
+    s += x.price * x.qty
+  return s
+
+fn main():
+  var xs: [Item] = []
+  for i in 0..100: xs.push(Item(i % 1000, i % 50))
+  xs[7].raise(4000000000000000000)
+  print("{total(xs)}")

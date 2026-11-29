@@ -1,0 +1,16 @@
+# attack: a known closure computed in place in a tried loop overflows partway: the checked rerun calls the closure and stops at its multiply, with its line
+# expect: panic integer overflow
+type P:
+  a, b: Int
+
+fn sum_by[T](xs: [T], f: fn(T) -> Int) -> Int:
+  var s = 0
+  for x in xs:
+    s += f(x)
+  return s
+
+fn main():
+  var ps: [P] = []
+  for i in 0..100: ps.push(P(i, 7))
+  ps[70] = P(4611686018427387904, 3)
+  print("{sum_by(ps, fn(p) => p.a * p.b)}")

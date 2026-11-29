@@ -1,0 +1,19 @@
+# attack: a closure that names a closure parameter of the function it's written in (known there, so not a capture) reaches a tried loop in another function, where the same name is a top-level function: it must call the parameter, not the function
+# expect: output 5150 14950 30
+fn f(x: Int) -> Int:
+  return x * 1000
+
+fn total(xs: [Int], h: fn(Int) -> Int) -> Int:
+  var s = 0
+  for x in xs:
+    s += h(x)
+  return s
+
+fn outer(xs: [Int], f: fn(Int) -> Int) -> Int:
+  return total(xs, fn(x) => f(x) + 1)
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..100: xs.push(i)
+  let small: [Int] = [1, 2, 3, 4]
+  print("{outer(xs, fn(x) => x + 1)} {outer(xs, fn(x) => x * 3)} {total(small, fn(x) => x * 3)}")

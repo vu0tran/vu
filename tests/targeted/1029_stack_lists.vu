@@ -1,0 +1,52 @@
+# attack: short-lived fixed-size lists kept on the stack (never freed): read and written by index, &w[i] to a var parameter, for loops over them, sort and swap, passed to a read-only parameter, read by a borrowing closure, made in every frame of a recursion and in every pass of a loop, beside lists that must stay on the heap (pushed to, passed with &, moved into another list, returned, captured by an own closure, sliced, assigned whole): every result as before, and no allocator error
+# expect: output 98 29 5 2 126 18 9 7 5 69 4
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs:
+    s += x
+  return s
+
+fn bump(var x: Int):
+  x += 1
+
+fn depth(n: Int) -> Int:
+  if n == 0: return 0
+  var w = [n, n, n]
+  w[1] += 1
+  return total(w) + depth(n - 1)
+
+fn grow(var xs: [Int]):
+  xs.push(9)
+
+fn make() -> [Int]:
+  let w = [1, 2, 3]
+  return w
+
+fn main():
+  var a = 0
+  for i in 0..10:
+    var w = [0] * 6
+    for k in 0..w.len:
+      w[k] = (i + k) % 4
+    bump(&w[0])
+    a += total(w)
+  var b = [5, 3, 9, 1, 7, 2]
+  b.sort()
+  b.swap(0, 5)
+  let peek = fn(i: Int) -> Int => b[i] * 10
+  let c = depth(3)
+  var h = [1, 2]
+  h.push(3)
+  var g = [4, 5]
+  grow(&g)
+  var lists: [[Int]] = []
+  let m = [7, 8]
+  lists.push(m)
+  let r = make()
+  let o = [6, 6, 6]
+  let f = own fn() => o.len
+  let s = [1, 2, 3, 4]
+  let part = s[1..3]
+  var z = [0, 0]
+  z = [6, 9]
+  print("{a} {peek(1) + b[0]} {h.len + g.len - 1} {b[1]} {c * 6 + 0} {total(g) + total(h) - 6} {b[0] + 0} {lists[0][0]} {r.len + f() - 1} {z[0]}{z[1]} {total(part) - 1}")

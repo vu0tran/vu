@@ -1662,6 +1662,22 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   var head = "    (void)vu_envp;"
   if caps.len > 0: head = "    vu_env{num} *env = (vu_env{num} *)vu_envp;"
   g.lam_sigs[num] = "static " + ct(g, rett) + " vu_lam{num}(void *vu_envp" + cps + ")"
+  # (and only one whose names are all top-level where it's written: a closure parameter known there
+  # (kspec) isn't a capture, but the body can't be pasted where that name means something else)
+  var inl = not e.is_par and not lfails and caps.len == 0 and ret != "~void"
+  if inl:
+    var free: {Str: Bool} = {}
+    collect_names(e.kids[1], &free)
+    for nm, _ in free:
+      var is_param = false
+      for p in e.kids[0].kids:
+        if p.name == nm: is_param = true
+      if not is_param and lookup(g, nm) >= 0: inl = false
+  if inl:
+    g.lam_nodes[num] = copy_node(e)
+    g.lam_ptys[num] = copy_strs(ptys)
+    g.lam_rets[num] = ret + ""
+    g.lam_syms["vu_lam{num}"] = num
   for pc in pcopies: head += "\n" + pc
   g.lam_bodies[num] = head + "\n" + join(lines, "\n")
   let ft = fn_type(&g, ptys, ret, lfails)
@@ -1760,9 +1776,74 @@ fn fn_value_type(var g: G, e: Node) -> Str:
       if k == "fn" or k == "lfn": return t
   return ""
 
+# The closure a call through a parameter known to hold it (kspec) can be inlined as, in a tried
+# loop: its number, or -1. (Only one with an expression body that captures nothing and can't fail,
+# whose parameters are numbers or small plain structs, named unlike anything visible here.)
+fn lam_inline(g: G, e: Node) -> Int:
+  if e.kids[0].k != "name": return -1
+  let v = lookup(g, e.kids[0].name)
+  if v < 0 or not (v in g.known): return -1
+  let sym = g.known[v]
+  if not (sym in g.lam_syms): return -1
+  let num = g.lam_syms[sym]
+  let ln = g.lam_nodes[num]
+  let np = ln.kids[0].kids.len
+  if np != e.kids.len - 1 or g.lam_ptys[num].len != np: return -1
+  for i in 0..np:
+    let pk = ln.kids[0].kids[i]
+    if pk.flag or pk.flag2 or lookup(g, pk.name) >= 0: return -1
+    let a = e.kids[i + 1]
+    if a.flag or a.kids.len != 1: return -1
+    let t = g.lam_ptys[num][i]
+    if not (t == "Int" or t == "Float" or t == "Bool" or vf_plain(g, t)): return -1
+  for i in 0..np:
+    for j in 0..i:
+      if ln.kids[0].kids[i].name == ln.kids[0].kids[j].name: return -1
+  # (the body's other names are top-level ones where it was written: here a local could hide one)
+  var names: {Str: Bool} = {}
+  collect_names(ln.kids[1], &names)
+  for nm, _ in names:
+    var is_param = false
+    for i in 0..np:
+      if ln.kids[0].kids[i].name == nm: is_param = true
+    if not is_param and lookup(g, nm) >= 0: return -1
+  return num
+
+fn vf_plain(g: G, t: Str) -> Bool:
+  return t in g.structs and tkind(g, t) == "struct" and is_copy(g, t) and g.structs[t].fields.len <= 8
+
+# lam_inline's closure num, its body computed in place with the arguments in consts.
+fn lam_inline_code(var g: G, e: Node, num: Int) -> CT:
+  let ln = copy_node(g.lam_nodes[num])
+  var decls = ""
+  var vals: [Str] = []
+  for i in 0..ln.kids[0].kids.len:
+    let t = g.lam_ptys[num][i]
+    let a = e.kids[i + 1].kids[0]
+    if vf_plain(g, t):
+      let r = gen(&g, a, "")
+      if r.ty != t: err(g, e.line, "internal: an inlined closure's argument is a " + tn(r.ty))
+      vals.push(r.code + "")
+    else: vals.push(value(&g, a, t).code)
+  push_scope(&g, false)
+  for i in 0..ln.kids[0].kids.len:
+    let t = g.lam_ptys[num][i]
+    let cn = tmp(&g)
+    decls += "const " + ct(g, t) + " " + cn + " = " + vals[i] + "; "
+    let pv = new_var(&g, ln.kids[0].kids[i].name + "", t, cn, "param", false, false, ln.line)
+    declare(&g, pv)
+  let ret = g.lam_rets[num] + ""
+  let b = value(&g, ln.kids[1], ret)
+  g.scopes.pop()
+  let rv = tmp(&g)
+  return CT("({{ " + decls + ct(g, ret) + " " + rv + " = " + b.code + "; " + rv + "; }})", ret)
+
 # A call through a function value: vu_call_<type>(f, args...).
 fn call_value(var g: G, e: Node, allow_throw: Bool) -> CT:
   let f = e.kids[0]
+  if g.spec or g.plain_idx.get(e.id, "") == "@":
+    let num = lam_inline(g, e)
+    if num >= 0: return lam_inline_code(&g, e, num)
   let r = gen(&g, f, "")
   let fk = tkind(g, r.ty)
   if fk != "fn" and fk != "lfn": err(g, e.line, "a " + tn(r.ty) + " can't be called")

@@ -1,0 +1,12 @@
+# attack: field ranges: the only Item made in the source has small fields, but from_json makes others with any values, so the sum of price * qty is checked and overflows
+# expect: panic integer overflow
+type Item:
+  price, qty: Int
+
+fn main():
+  var xs = from_json("[{{\"price\": 4000000000000000000, \"qty\": 3}}]", [Item]) else []
+  xs.push(Item(5 % 10, 7 & 3))
+  var s = 0
+  for x in xs:
+    s += x.price * x.qty
+  print("{s}")

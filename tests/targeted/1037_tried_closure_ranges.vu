@@ -1,0 +1,17 @@
+# attack: a tried sum bounded through a known closure's body: remainders of negative and huge dividends (the remainder takes the dividend's sign), a mask, a closure adding its unbounded argument (no bound: checked as before), and an accumulator starting near the top so the bound fails and the checked loop runs
+# expect: output -27 1405 16655 9223372036854775 9223372036854775807
+fn total(xs: [Int], start: Int, h: fn(Int) -> Int) -> Int:
+  var s = start
+  for x in xs:
+    s += h(x)
+  return s
+
+fn main():
+  let neg: [Int] = [-1, -2, -3, -4, -5, -6, -9223372036854775807, -9223372036854775806]
+  var xs: [Int] = []
+  for i in 0..90: xs.push(i * 104729 - 3000000)
+  let big = 9223372036854775807 - 2000
+  var six: [Int] = []
+  for i in 0..6: six.push(neg[i])
+  let one: [Int] = [xs[0]]
+  print("{total(neg, 0, fn(x) => x % 7)} {total(xs, 0, fn(x) => x & 31)} {total(xs, 0, fn(x) => x % 1000 + 3000000) - 270000000 + 10} {total(six, 9223372036854775, fn(x) => x % 1 + 0)} {total(one, big, fn(x) => x % 1000 + 2000)}")

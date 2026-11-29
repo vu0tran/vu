@@ -1105,7 +1105,7 @@ for i in 0..n: ...       # 0 to n-1
 for i in 1..=n by 2: ... # inclusive, step 2
 for x in xs: ...         # read each element
 for var x in xs: ...     # modify each element
-par for i in 0..n: ...   # iterations run in parallel on all cores (see rule 6)
+par for i in 0..n: ...   # iterations run in parallel, on every core (OMP_NUM_THREADS or VU_THREADS: fewer) (see rule 6)
 break / continue / return
 ```
 

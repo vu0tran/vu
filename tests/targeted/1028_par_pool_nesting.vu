@@ -1,0 +1,43 @@
+# attack: par loops on Vu's pool when they meet: a par body calling a function that has its own par loop (it runs on the calling thread, as one of the orders a par loop may run in), four tasks running par loops at the same time (one gets the pool, the others run on their own threads), and 2,000 short par loops in a row (the pool's threads parked and woken each time)
+# expect: output 332833500 4 400000 2000000
+fn sq_sum(n: Int) -> Int:
+  var xs = [0] * n
+  par for i in 0..n:
+    xs[i] = i * i
+  var s = 0
+  for v in xs:
+    s += v
+  return s
+
+fn job(own out: Chan[Int], k: Int):
+  var ys = [0] * 100000
+  par for i in 0..ys.len:
+    ys[i] = k
+  var s = 0
+  for v in ys:
+    s += v
+  out.send(s)
+
+fn main() throws:
+  var outer = [0] * 1000
+  par for i in 0..outer.len:
+    outer[i] = sq_sum(i % 7 + 1) * 0 + i * i
+  var a = 0
+  for v in outer:
+    a += v
+  let out: Chan[Int] = chan(4)
+  for k in 1..=4:
+    spawn job(out, 1)
+  var b = 0
+  var seen = 0
+  for k in 0..4:
+    b += out.recv()?
+    seen += 1
+  var zs = [0] * 1000
+  for r in 0..2000:
+    par for i in 0..zs.len:
+      zs[i] += 1
+  var c = 0
+  for v in zs:
+    c += v
+  print("{a} {seen} {b} {c}")

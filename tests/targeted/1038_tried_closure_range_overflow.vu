@@ -1,0 +1,12 @@
+# attack: a tried sum whose bound comes from a known closure's remainder fails its bound (the accumulator starts near the top), so the checked loop runs and stops at the add that overflows
+# expect: panic integer overflow
+fn total(xs: [Int], start: Int, h: fn(Int) -> Int) -> Int:
+  var s = start
+  for x in xs:
+    s += h(x)
+  return s
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..1000: xs.push(i + 1)
+  print("{total(xs, 9223372036854775807 - 400000, fn(x) => x % 1000)}")
