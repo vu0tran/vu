@@ -1,0 +1,31 @@
+# attack: proven-unchecked arithmetic must compute exactly what the checked arithmetic does: negative steady values, truncating / and %, shifts, masks, lets, a callee with two call sites
+# expect: output 1073741826 -19 -15 3669 1 2 4 -1 -1 0 1 1 2 2 1 1 0 14464091 89975
+fn mix(a: Int, b: Int) -> Int:
+  let p = a * 7 - b
+  return p / 3 + p % 5
+
+fn main():
+  var t = 0
+  let base = 536870912
+  for j in 0..4:
+    t += (base + j) / 2
+  let neg = -40
+  var u = 0
+  for j in 0..5:
+    u += (neg + j) / 7 - (neg - j) % 3
+  var w = 0
+  for b in 0..8:
+    w += (0x80 >> b) & 0x55 | (b << 7) % 1000
+  var out = "{t} {u} {mix(-5, 3)} {w}"
+  for d in 1..4: out += " {(neg + 37) % d + 3 * d / 2}"
+  for j in -2..3: out += " {j / 2 + (j % 2)}"
+  for j in -2..3: out += " {(j - 3) / -2}"
+  var bs: [Byte] = [200, 17, 255, 3]
+  var acc = 0
+  for i in 0..bs.len:
+    let x = int(bs[i]) * 31 + i
+    acc += x * x / 7
+  var m = 0
+  for i in 0..300:
+    m += mix(i, 300 - i)
+  print(out + " {acc} {m}")

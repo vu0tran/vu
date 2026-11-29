@@ -1333,7 +1333,8 @@ fn vscan(e: Node, lv: Str, depth: Int, var s: VScan):
 
 type VPlan:
   pre: Str             # C: every hoisted index is in range on every pass ("" for none)
-  ids: {Int: Str}      # hoisted index node -> its index in C
+  ids: {Int: Str}      # hoisted index node -> its index in C (and arithmetic proven: see rprove)
+  always: {Int: Str} = {}   # arithmetic proven without a check before the loop: unchecked in every copy
 
 # Whether list name can't change length in the loop scanned into s (so its length can be read once).
 fn stable_list(g: G, s: VScan, name: Str) -> Bool:
@@ -1562,6 +1563,383 @@ fn while_hoist(var g: G, n: Node) -> VPlan:
   if conds.len > 0: plan.pre = join(dedup(conds), " && ")
   return plan
 
+# ============================================================================ range proofs
+# In a range loop, Int arithmetic whose operands' ranges are known can't overflow, and is generated
+# unchecked (a plain C operation). The ranges come from literals, Byte reads (0..255), `x & c`, and
+# the loop's leaves: its counter, the Int variables it doesn't change and the lengths of lists it
+# doesn't resize. A leaf whose range isn't fixed by the program is boxed: the hoisted copy runs only
+# when, checked once before the loop, every leaf a proof needs is in [0, B] (or [-B, B]); the box B is
+# the widest that proves the most operations. Ranges flow through `let`s and into the functions a
+# loop calls (those with a tried copy): a call whose callee's arithmetic is proven for its arguments'
+# ranges calls a copy of it made for those ranges (fn_<name>__nc<n>). A proof needing no box holds in
+# every copy of the loop. Ranges are kept within +-2^61, so the proofs' own sums can't overflow.
+
+const RLIM = 2305843009213693952   # 2^61
+const RLEN = 72057594037927936     # 2^56: the most a length can be (vu_len)
+
+type IV:
+  ok: Bool
+  lo, hi: Int
+  deps: [Str]   # the boxed leaves the range relies on
+
+type RCall:
+  id: Int
+  name, key: Str
+  marks: {Int: Str}
+  boxed: Bool
+
+type RCtx:
+  b: Int
+  signed: Bool
+  lv: Str
+  clo, chi: Int
+  cdeps: [Str]
+  marks: {Int: Str}
+  boxed: {Int: Bool}     # marks that rely on a box (valid only in the hoisted copy)
+  used: {Str: Bool}      # boxed leaves the proofs rely on
+  guards: {Str: Str}     # boxed leaf -> its check in C
+  calls: [RCall]
+  score: Int
+  depth: Int             # 0: the loop's body; 1: a callee's
+  rets: [IV]
+  skip: {Int: Bool}      # hoisted indexes computed as the plan says (their expression isn't generated)
+
+fn iv_top() -> IV:
+  return IV(false, 0, 0, [])
+
+fn iv_mk(lo: Int, hi: Int, a: [Str], b: [Str]) -> IV:
+  if lo < 0 - RLIM or hi > RLIM: return iv_top()
+  var d = copy_strs(a)
+  for x in b:
+    if not has_str(d, x): d.push(x + "")
+  return IV(true, lo, hi, d)
+
+fn iv_copy(a: IV) -> IV:
+  return IV(a.ok, a.lo, a.hi, copy_strs(a.deps))
+
+fn iv_use(var c: RCtx, a: IV):
+  for x in a.deps: c.used[x] = true
+
+# x * y for bounds within +-RLIM, or ok false when the product leaves that range
+type RMul:
+  ok: Bool
+  v: Int
+
+fn rmul(x: Int, y: Int) -> RMul:
+  if x == 0 or y == 0: return RMul(true, 0)
+  if abs(x) > RLIM / abs(y): return RMul(false, 0)
+  return RMul(true, x * y)
+
+fn iv_mul(a: IV, b: IV) -> IV:
+  let p1 = rmul(a.lo, b.lo)
+  let p2 = rmul(a.lo, b.hi)
+  let p3 = rmul(a.hi, b.lo)
+  let p4 = rmul(a.hi, b.hi)
+  if not (p1.ok and p2.ok and p3.ok and p4.ok): return iv_top()
+  return iv_mk(min(min(p1.v, p2.v), min(p3.v, p4.v)), max(max(p1.v, p2.v), max(p3.v, p4.v)), a.deps, b.deps)
+
+# the smallest 2^k - 1 at or above x (x >= 0)
+fn ones_above(x: Int) -> Int:
+  var m = 0
+  while m < x and m < RLIM: m = m * 2 + 1
+  return m
+
+fn rp_mark(var c: RCtx, id: Int, a: IV, b: IV):
+  c.marks[id] = "#"
+  c.score += 1
+  if a.deps.len > 0 or b.deps.len > 0: c.boxed[id] = true
+  iv_use(&c, a)
+  iv_use(&c, b)
+
+# A boxed leaf: its range, and the check the hoisted copy makes.
+fn rp_leaf(var c: RCtx, key: Str, cv: Str, nonneg: Bool) -> IV:
+  var lo = 0 - c.b
+  if nonneg or not c.signed: lo = 0
+  c.guards[key] = cv + " >= {lo} && " + cv + " <= {c.b}"
+  return IV(true, lo, c.b, [key])
+
+fn rp_name(g: G, var c: RCtx, s: VScan, e: Node, env: {Str: IV}) -> IV:
+  let x = e.name
+  if x in env: return iv_copy(env[x])
+  if c.depth == 0 and x == c.lv and not (x in s.decl) and not (x in s.changed): return IV(true, c.clo, c.chi, copy_strs(c.cdeps))
+  if x in g.const_ival and (c.depth > 0 or lookup(g, x) < 0):
+    let v = g.const_ival[x]
+    return iv_mk(v, v, [], [])
+  if c.depth > 0: return iv_top()
+  let cv = steady_int(g, s, x)
+  if cv == "": return iv_top()
+  return rp_leaf(&c, "v:" + x, cv, false)
+
+fn rp_exprs(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}):
+  for k in e.kids: rp_expr(g, &c, s, k, &env)
+
+# The range of Int expression e (not ok when unknown, or not an Int), marking what it proves.
+fn rp_expr(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
+  let k = e.k
+  if k == "int":
+    if e.big: return iv_top()
+    return iv_mk(e.ival, e.ival, [], [])
+  if k == "name": return rp_name(g, &c, s, e, env)
+  if k == "un" and e.op == "-" and e.kids.len == 1:
+    let a = rp_expr(g, &c, s, e.kids[0], &env)
+    if not a.ok: return iv_top()
+    rp_mark(&c, e.id, a, iv_top())
+    return iv_mk(0 - a.hi, 0 - a.lo, a.deps, [])
+  if k == "field" and e.name == "len" and e.kids.len == 1:
+    let o = e.kids[0]
+    if c.depth == 0 and o.k == "name" and not (o.name in env) and stable_list(g, s, o.name) and c.b < RLEN:
+      return rp_leaf(&c, "len:" + o.name, "(" + var_lv(g, lookup(g, o.name)) + ").len", true)
+    rp_exprs(g, &c, s, e, &env)
+    return iv_mk(0, RLEN, [], [])
+  if k == "call": return rp_call(g, &c, s, e, &env)
+  if k == "index" and e.id in c.skip and e.kids.len == 2:
+    rp_expr(g, &c, s, e.kids[0], &env)
+    return iv_top()
+  if k == "bin" and e.kids.len == 2:
+    let op = e.op
+    let a = rp_expr(g, &c, s, e.kids[0], &env)
+    let b = rp_expr(g, &c, s, e.kids[1], &env)
+    if not a.ok or not b.ok:
+      # x & c (c >= 0) is in [0, c] whatever x is
+      if op == "&" and a.ok and a.lo >= 0: return iv_mk(0, a.hi, a.deps, [])
+      if op == "&" and b.ok and b.lo >= 0: return iv_mk(0, b.hi, b.deps, [])
+      return iv_top()
+    if op == "+":
+      let r = iv_mk(a.lo + b.lo, a.hi + b.hi, a.deps, b.deps)
+      if r.ok: rp_mark(&c, e.id, a, b)
+      return r
+    if op == "-":
+      let r = iv_mk(a.lo - b.hi, a.hi - b.lo, a.deps, b.deps)
+      if r.ok: rp_mark(&c, e.id, a, b)
+      return r
+    if op == "*":
+      let r = iv_mul(a, b)
+      if r.ok: rp_mark(&c, e.id, a, b)
+      return r
+    if op == "/" or op == "%":
+      if b.lo <= 0 and b.hi >= 0: return iv_top()
+      rp_mark(&c, e.id, a, b)
+      if op == "/":
+        let q1 = a.lo / b.lo
+        let q2 = a.lo / b.hi
+        let q3 = a.hi / b.lo
+        let q4 = a.hi / b.hi
+        return iv_mk(min(min(q1, q2), min(q3, q4)), max(max(q1, q2), max(q3, q4)), a.deps, b.deps)
+      let m = max(abs(b.lo), abs(b.hi)) - 1
+      if a.lo >= 0: return iv_mk(0, min(a.hi, m), a.deps, b.deps)
+      if a.hi <= 0: return iv_mk(max(a.lo, 0 - m), 0, a.deps, b.deps)
+      return iv_mk(0 - m, m, a.deps, b.deps)
+    if op == "<<" or op == ">>":
+      if b.lo < 0 or b.hi > 63: return iv_top()
+      rp_mark(&c, e.id, iv_top(), b)
+      if op == ">>":
+        return iv_mk(min(a.lo >> b.lo, a.lo >> b.hi), max(a.hi >> b.lo, a.hi >> b.hi), a.deps, b.deps)
+      if b.hi > 60: return iv_top()
+      let lo = rmul(a.lo, 1 << b.hi)
+      let hi = rmul(a.hi, 1 << b.hi)
+      let lo2 = rmul(a.lo, 1 << b.lo)
+      let hi2 = rmul(a.hi, 1 << b.lo)
+      if not (lo.ok and hi.ok and lo2.ok and hi2.ok): return iv_top()
+      return iv_mk(min(lo.v, lo2.v), max(hi.v, hi2.v), a.deps, b.deps)
+    if op == "&":
+      if a.lo >= 0 and b.lo >= 0: return iv_mk(0, min(a.hi, b.hi), a.deps, b.deps)
+      if a.lo >= 0: return iv_mk(0, a.hi, a.deps, [])
+      if b.lo >= 0: return iv_mk(0, b.hi, b.deps, [])
+      return iv_top()
+    if (op == "|" or op == "^") and a.lo >= 0 and b.lo >= 0:
+      return iv_mk(0, ones_above(max(a.hi, b.hi)), a.deps, b.deps)
+    return iv_top()
+  rp_exprs(g, &c, s, e, &env)
+  return iv_top()
+
+fn rp_call(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
+  var args: [IV] = []
+  for ai in 1..e.kids.len:
+    let a = e.kids[ai]
+    if a.kids.len == 1: args.push(rp_expr(g, &c, s, a.kids[0], &env))
+    else:
+      rp_exprs(g, &c, s, a, &env)
+      args.push(iv_top())
+  if e.kids[0].k != "name":
+    rp_expr(g, &c, s, e.kids[0], &env)
+    return iv_top()
+  let f = e.kids[0].name
+  if f in env or (c.depth == 0 and lookup(g, f) >= 0): return iv_top()
+  let na = args.len
+  if f == "int" and na == 1 and e.kids[1].kids.len == 1:
+    if c.depth == 0 and is_byte_read(g, e.kids[1].kids[0]): return iv_mk(0, 255, [], [])
+    return iv_top()
+  if (f == "min" or f == "max") and na == 2 and args[0].ok and args[1].ok:
+    if f == "min": return iv_mk(min(args[0].lo, args[1].lo), min(args[0].hi, args[1].hi), args[0].deps, args[1].deps)
+    return iv_mk(max(args[0].lo, args[1].lo), max(args[0].hi, args[1].hi), args[0].deps, args[1].deps)
+  if is_builtin(f) or not (f in g.fn_nodes) or c.depth > 0: return iv_top()
+  let ps = g.fns[f].params
+  if ps.len != na: return iv_top()
+  # the callee's body, with its parameters' ranges
+  var cenv: {Str: IV} = {}
+  var key = f + ""
+  var boxed = false
+  for i in 0..na:
+    if ps[i].ty == "Int" and args[i].ok:
+      cenv[ps[i].name] = iv_copy(args[i])
+      key += "|{args[i].lo},{args[i].hi}"
+      if args[i].deps.len > 0: boxed = true
+    else:
+      cenv[ps[i].name] = iv_top()
+      key += "|"
+  var outer: {Int: Str} = {}
+  swap(&outer, &c.marks)
+  var orets: [IV] = []
+  swap(&orets, &c.rets)
+  c.depth += 1
+  let fnode = g.fn_nodes[f]
+  var assigned: {Str: Bool} = {}
+  rp_assigned(fnode.kids[1], &assigned)
+  for pn, _ in assigned: cenv[pn] = iv_top()
+  rp_block(g, &c, s, fnode.kids[1], &cenv, assigned)
+  c.depth -= 1
+  swap(&outer, &c.marks)
+  swap(&orets, &c.rets)
+  if outer.len > 0: c.calls.push(RCall(e.id, f + "", key, outer, boxed))
+  if g.fns[f].ret != "Int" or orets.len == 0: return iv_top()
+  var r = iv_copy(orets[0])
+  for ri in 1..orets.len:
+    let o = orets[ri]
+    if not r.ok or not o.ok: return iv_top()
+    r = iv_mk(min(r.lo, o.lo), max(r.hi, o.hi), r.deps, o.deps)
+  return r
+
+# names assigned anywhere in b (their ranges aren't followed)
+fn rp_assigned(b: Node, var out: {Str: Bool}):
+  if b.k == "assign" and b.kids.len > 0 and b.kids[0].k == "name": out[b.kids[0].name] = true
+  for k in b.kids: rp_assigned(k, &out)
+
+fn rp_block(g: G, var c: RCtx, s: VScan, b: Node, var env: {Str: IV}, assigned: {Str: Bool}):
+  var inner: {Str: IV} = {}
+  for x, v in env: inner[x] = iv_copy(v)
+  for st in b.kids: rp_stmt(g, &c, s, st, &inner, assigned)
+
+fn rp_stmt(g: G, var c: RCtx, s: VScan, st: Node, var env: {Str: IV}, assigned: {Str: Bool}):
+  let k = st.k
+  if k == "let":
+    let r = rp_expr(g, &c, s, st.kids[0], &env)
+    if (st.flag and (st.name in assigned or st.name in s.changed or st.name in s.inc or st.name in s.dec)) or (st.ty != "" and st.ty != "Int"): env[st.name] = iv_top()
+    else: env[st.name] = r
+    return
+  if k == "if":
+    rp_expr(g, &c, s, st.kids[0], &env)
+    var benv: {Str: IV} = {}
+    for x, v in env: benv[x] = iv_copy(v)
+    if st.flag2: benv[st.name] = iv_top()
+    for bi in 1..st.kids.len:
+      if bi == 1: rp_block(g, &c, s, st.kids[bi], &benv, assigned)
+      else: rp_block(g, &c, s, st.kids[bi], &env, assigned)
+    return
+  if k == "range":
+    let a = rp_expr(g, &c, s, st.kids[0], &env)
+    let b = rp_expr(g, &c, s, st.kids[1], &env)
+    for i in 2..st.kids.len - 1: rp_expr(g, &c, s, st.kids[i], &env)
+    var benv: {Str: IV} = {}
+    for x, v in env: benv[x] = iv_copy(v)
+    var cr = iv_top()
+    if a.ok and b.ok and not (st.name in assigned) and not (st.name in s.changed):
+      var hi = b.hi - 1
+      if st.flag: hi = b.hi
+      if a.lo <= hi: cr = iv_mk(a.lo, hi, a.deps, b.deps)
+    benv[st.name] = cr
+    rp_block(g, &c, s, st.kids[st.kids.len - 1], &benv, assigned)
+    return
+  if k == "each":
+    for i in 0..st.kids.len - 1: rp_expr(g, &c, s, st.kids[i], &env)
+    var benv: {Str: IV} = {}
+    for x, v in env: benv[x] = iv_copy(v)
+    benv[st.name] = iv_top()
+    if st.name2 != "": benv[st.name2] = iv_top()
+    rp_block(g, &c, s, st.kids[st.kids.len - 1], &benv, assigned)
+    return
+  if k == "while":
+    rp_expr(g, &c, s, st.kids[0], &env)
+    rp_block(g, &c, s, st.kids[1], &env, assigned)
+    return
+  if k == "return":
+    if st.kids.len == 1:
+      let r = rp_expr(g, &c, s, st.kids[0], &env)
+      c.rets.push(r)
+    return
+  if k == "block":
+    rp_block(g, &c, s, st, &env, assigned)
+    return
+  for kid in st.kids: rp_expr(g, &c, s, kid, &env)
+
+# The proofs for range loop n, with box b: what rp_* found.
+fn rp_try(g: G, n: Node, ta: Str, tb: Str, s: VScan, b: Int, signed: Bool, plan: VPlan) -> RCtx:
+  var c = RCtx(b, signed, n.name + "", 0, 0, [], {}, {}, {}, {}, [], 0, 0, [], {})
+  for id, x in plan.ids:
+    if x != "*" and x != "+": c.skip[id] = true
+  # the counter: from its first value to its last (literal bounds are exact; others are boxed)
+  let sa = n.kids[0]
+  let sb = n.kids[1]
+  if sa.k == "int" and not sa.big and sa.ival <= RLIM and sa.ival >= 0 - RLIM: c.clo = sa.ival
+  else:
+    var lo = 0 - b
+    if not signed: lo = 0
+    c.clo = lo
+    c.guards["lo"] = ta + " >= {lo}"
+    c.cdeps.push("lo")
+  if sb.k == "int" and not sb.big and sb.ival <= RLIM and sb.ival >= 0 - RLIM:
+    c.chi = sb.ival - 1
+    if n.flag: c.chi = sb.ival
+  elif sb.k == "field" and sb.name == "len" and b >= RLEN: c.chi = RLEN
+  else:
+    c.chi = b
+    c.guards["hi"] = tb + " <= {b}"
+    c.cdeps.push("hi")
+  let assigned: {Str: Bool} = {}
+  var env: {Str: IV} = {}
+  if c.clo > c.chi: return c
+  rp_block(g, &c, s, n.kids[n.kids.len - 1], &env, assigned)
+  return c
+
+# Range proofs for range loop n (see above): the marks that need no box go in plan.always, the others
+# in plan.ids with their boxes' checks added to plan.pre.
+fn rprove(var g: G, n: Node, ta: Str, tb: Str, s: VScan, var plan: VPlan):
+  # (the widest box that proves the most; boxes under 2^20 would fail too often to be worth it)
+  var best = rp_try(g, n, ta, tb, s, 1 << 56, true, plan)
+  for signed in [true, false]:
+    for k in [56, 48, 40, 32, 31, 30, 29, 28, 27, 26, 24, 22, 20]:
+      let c = rp_try(g, n, ta, tb, s, 1 << k, signed, plan)
+      if c.score > best.score: best = c
+  if best.score == 0: return
+  var conds: [Str] = []
+  for key, cv in best.guards:
+    if key in best.used: conds.push(cv + "")
+  var nboxed = 0
+  for id, m in best.marks:
+    if id in best.boxed:
+      if conds.len > 0:
+        plan.ids[id] = m + ""
+        nboxed += 1
+    else: plan.always[id] = m + ""
+  for rc in best.calls:
+    if rc.boxed and conds.len == 0: continue
+    var ki = -1
+    if rc.key in g.nc_keys: ki = g.nc_keys[rc.key]
+    else:
+      ki = g.nc_fns.len
+      var mk: {Int: Str} = {}
+      for id, m in rc.marks: mk[id] = m + ""
+      g.nc_fns.push(NcFn(rc.name + "", rc.name + "__nc{ki}", mk, 0, 0))
+      g.nc_keys[rc.key] = ki
+    let m = "@{ki}"
+    if rc.boxed:
+      plan.ids[rc.id] = m
+      nboxed += 1
+    else: plan.always[rc.id] = m
+  if nboxed == 0: return
+  let c = "(" + join(conds, " && ") + ")"
+  if plan.pre == "": plan.pre = c
+  else: plan.pre = plan.pre + " && " + c
+
 fn plain_on(var g: G, plan: VPlan):
   for id, c in plan.ids: g.plain_idx[id] = c + ""
 
@@ -1580,6 +1958,14 @@ fn versioned(var g: G, n: Node, header: Str, cn: Str, ta: Str, tb: Str, step: St
   var plan = VPlan("", {})
   plan = vhoist(&g, n, cn, ta, tb, step, s)
   if not g.spec: vaccum(g, n, ta, tb, s, &plan)
+  rprove(&g, n, ta, tb, s, &plan)
+  for id, c in plan.always: g.plain_idx[id] = c + ""
+  let d = vcopies(&g, n, header, cn, before, plan, &lp)
+  for id, _ in plan.always: g.plain_idx.remove(id)
+  return d
+
+# versioned's copies of loop n, for plan
+fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, var lp: Loop) -> Bool:
   if g.spec:
     # part of a tried copy: a failed hoisting check is a failure like any other, and so is one
     # recorded before the loop (its bounds may be garbage then)
@@ -1891,6 +2277,7 @@ fn vf_prepare(var g: G, items: [Node]):
       var sets: {Str: Bool} = {}
       if vf_body(g, f.kids[1], &env, &sets, g.fns[name].ret, false):
         g.vf_state[name] = 1
+        g.fn_nodes[name] = copy_node(f)
         changed = true
 
 # for x in xs[a..b]: over a view of the elements (read-only; xs is frozen during the loop).

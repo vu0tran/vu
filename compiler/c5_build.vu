@@ -481,6 +481,36 @@ fn gen_vf_fn(var g: G, items: [Node], name: Str):
   g.sigs.push(sig)
   g.bodies.push(body)
 
+# fn_<cname>: a copy of a function whose arithmetic in its marks is unchecked (proven for the ranges of
+# the arguments it's called with: rprove in c4_stmt.vu); tried: its tried form (fn_<cname>__vf).
+fn gen_nc_fn(var g: G, items: [Node], ni: Int, tried: Bool):
+  let name = g.nc_fns[ni].fname + ""
+  let cname = g.nc_fns[ni].cname + ""
+  var marks: {Int: Str} = {}
+  for id, m in g.nc_fns[ni].marks: marks[id] = m + ""
+  for id, m in marks: g.plain_idx[id] = m + ""
+  if tried:
+    g.spec = true
+    g.spec_flag = "vu_vf"
+  gen_fn(&g, items, name)
+  g.spec = false
+  g.spec_flag = ""
+  for id, _ in marks: g.plain_idx.remove(id)
+  var sig = g.sigs.pop()
+  var body = g.bodies.pop()
+  let head = " fn_" + name + "("
+  let at = sig.find(head)
+  var to = cname + ""
+  if tried: to += "__vf"
+  sig = sig[0..at] + " fn_" + to + "(" + sig[at + head.len..sig.len]
+  if tried:
+    if sig.endswith("(void)"): sig = sig[0..sig.len - 6] + "(uint64_t *vu_vf)"
+    else: sig = sig[0..sig.len - 1] + ", uint64_t *vu_vf)"
+    if spec_clean(body.split("\n"), 0) < 0: body = "    *vu_vf = 1;\n    return 0;"
+  if sig.startswith("static "): sig = "static inline " + sig[7..sig.len]
+  g.sigs.push(sig)
+  g.bodies.push(body)
+
 # The C type of a parameter as a function receives it.
 fn param_c(g: G, pa: Param, name: Str) -> Str:
   if pa.is_own: return ct(g, pa.ty) + " " + name
@@ -576,6 +606,8 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
     if has_call(it.kids[0]): err(g, it.line, "a const must be a number, true/false, text (a string literal, or literals and other text consts joined with +), or arithmetic on other consts")
     let c = value(&g, it.kids[0], "")
     g.consts[it.name] = c.ty + ""
+    let ce = it.kids[0]
+    if c.ty == "Int" and ce.k == "int" and not ce.big: g.const_ival[it.name] = ce.ival
     out.push("#define C_" + it.name + " (" + c.code + ")")
   # fields' defaults: constants (checked here, once; each construction that leaves the field out
   # evaluates its own copy)
@@ -741,11 +773,23 @@ fn build(var g: G, items: [Node]) -> Str:
       swap(&saved, &g.tenv)
     else: gen_fn(&g, items, name)
   # the tried copies of functions that tried loops call (they may call more)
+  # and the copies with proven arithmetic unchecked (rprove in c4_stmt.vu), which may need more of either
   var vi = 0
-  while vi < g.vf_fns.len:
-    let name = g.vf_fns[vi] + ""
-    vi += 1
-    gen_vf_fn(&g, items, name)
+  var more = true
+  while more:
+    more = false
+    while vi < g.vf_fns.len:
+      let name = g.vf_fns[vi] + ""
+      vi += 1
+      gen_vf_fn(&g, items, name)
+      more = true
+    for ni in 0..g.nc_fns.len:
+      let want = g.nc_fns[ni].need & (3 ^ g.nc_fns[ni].done)
+      if (want & 1) != 0: gen_nc_fn(&g, items, ni, false)
+      if (want & 2) != 0: gen_nc_fn(&g, items, ni, true)
+      if want != 0:
+        g.nc_fns[ni].done = g.nc_fns[ni].done | want
+        more = true
   check_grants(g, items)
   var out: [Str] = []
   if g.uses_tasks: out.push("#define VU_MT 1   /* tasks run on several threads */")

@@ -901,6 +901,17 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
     var all = ["{spawn_line}"]
     for c in codes: all.push(c)
     return wrap(&g, pre, "vu_spawn_" + name + "(" + join(all, ", ") + ")", post, "~void")
+  let pm = g.plain_idx.get(e.id, "")
+  if pm.startswith("@"):
+    # a copy of the function with the arithmetic proven for these arguments' ranges unchecked (rprove)
+    let ki = int(pm[1..pm.len]) else 0
+    let cname = g.nc_fns[ki].cname + ""
+    if g.spec:
+      g.nc_fns[ki].need = g.nc_fns[ki].need | 2
+      codes.push(g.spec_flag + "")
+      return wrap(&g, pre, "fn_" + cname + "__vf(" + join(codes, ", ") + ")", post, ret)
+    g.nc_fns[ki].need = g.nc_fns[ki].need | 1
+    return wrap(&g, pre, "fn_" + cname + "(" + join(codes, ", ") + ")", post, ret)
   if g.spec and g.vf_state.get(name, 0) == 1:
     # in a tried loop: the function's tried copy (made in build), which records failures in the flag
     if not (name in g.vf_set):
