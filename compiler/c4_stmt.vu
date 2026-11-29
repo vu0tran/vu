@@ -931,19 +931,26 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
   let t = r.ty
   if tkind(g, t) != "opt": err(g, n.line, "'if " + n.name + " = ...' needs an optional value (T?), but this is " + tn(t))
   var subj = ""
+  let inl = opt_inline(t)
   if not r.p.ok:
     let cname = tmp(&g)
     let hv = new_var(&g, "$", t, cname, "local", false, false, n.line)
     emit(&g, ct(g, t) + " " + cname + " = " + r.code + ";")
     order_push(&g, hv)
     subj = cname
+    if inl:
+      subj = tmp(&g)
+      emit(&g, ct(g, t) + " *" + subj + " = &" + cname + ";")
   else:
     if n.flag: write_check(&g, r.p, n.line, false)
     subj = tmp(&g)
-    emit(&g, ct(g, t) + " " + subj + " = " + r.p.code + ";")
+    # (kept in place: the binding points into the optional itself, so 'if var' changes it)
+    if inl: emit(&g, ct(g, t) + " *" + subj + " = &" + r.p.code + ";")
+    else: emit(&g, ct(g, t) + " " + subj + " = " + r.p.code + ";")
   let bt = inner_of(t)
   let snap = snapshot(g)
-  open(&g, "if (" + subj + ") {{")
+  if inl: open(&g, "if (" + subj + "->has) {{")
+  else: open(&g, "if (" + subj + ") {{")
   if r.p.ok:
     var mode = "read"
     if n.flag: mode = "lock"
@@ -952,7 +959,8 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
   let vc = var_cname(&g, n.name)
   let v = new_var(&g, n.name, bt, vc, "ref", n.flag, true, n.line)
   declare(&g, v)
-  emit(&g, ct(g, bt) + " *" + vc + " = " + subj + ";")
+  if inl: emit(&g, ct(g, bt) + " *" + vc + " = &" + subj + "->v;")
+  else: emit(&g, ct(g, bt) + " *" + vc + " = " + subj + ";")
   let div = run_block(&g, n.kids[1])
   if r.p.ok: g.vars[r.p.root].frozen.pop()
   if not div: ends.push(snapshot(g))

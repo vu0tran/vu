@@ -684,6 +684,7 @@ fn visit_const(var g: G, items: [Node], idx: Int, consts: {Str: Int}, var state:
 fn c_align(g: G, t: Str) -> Int:
   let k = tkind(g, t)
   if k == "bool" or k == "byte" or k == "cap": return 1
+  if k == "opt" and opt_inline(t): return c_align(g, inner_of(t))
   if k == "struct":
     var a = 1
     for f in g.structs[t].fields:
@@ -829,7 +830,9 @@ fn build(var g: G, items: [Node]) -> Str:
     out.push("typedef struct T_{k}_" + n + " T_{k}_" + n + ";")
   for t in g.types:
     let tk = tkind(g, t)
-    if tk == "list":
+    if tk == "opt" and opt_inline(t):
+      out.push("typedef struct {{ " + ct(g, inner_of(t)) + " v; bool has; }} " + ct(g, t) + ";")
+    elif tk == "list":
       out.push("typedef struct {{ " + ct(g, inner_of(t)) + " *data; int64_t len, cap; }} " + ct(g, t) + ";")
     elif tk == "shared":
       let sm = mg(g, inner_of(t))
@@ -962,6 +965,7 @@ fn build(var g: G, items: [Node]) -> Str:
     out.push(box_code(bx, "T_" + bx))
   for t in g.types:
     let tk = tkind(g, t)
+    if tk == "opt" and opt_inline(t): continue
     if tk == "opt": out.push(box_code(box_name(g, inner_of(t)), ct(g, inner_of(t))))
     elif tk == "list": out.push(list_code(mg(g, t), ct(g, t), ct(g, inner_of(t))))
     elif tk == "map":
@@ -1024,7 +1028,9 @@ fn build(var g: G, items: [Node]) -> Str:
       out.push("static void vu_memo_dropv_" + m + "(void *p) {{ vu_sh_" + svm + " *q = (vu_sh_" + svm + " *)p; drop_" + mg(g, "Shared[" + mv + "]") + "(&q); }}")
       out.push("static void drop_" + m + "(vu_memo **p) {{ vu_memo_release(p); }}")
       continue
-    if tk == "opt":
+    if tk == "opt" and opt_inline(t):
+      out.push("static void drop_" + m + "(" + m + " *p) {{ (void)p; }}")
+    elif tk == "opt":
       let it = inner_of(t)
       let x = box_name(g, it)
       let tx = ct(g, it)
