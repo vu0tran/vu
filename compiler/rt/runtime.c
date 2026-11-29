@@ -512,9 +512,11 @@ static inline double vu_nan_plain(double v) { return isnan(v) ? __builtin_nan(""
 static void *vu_malloc(size_t n) { void *p = malloc(n); if (!p) vu_oom(); return p; }
 /* Each thread carves tree nodes from its own blocks and keeps its own free lists, so no locking is needed. */
 VU_G VU_TL char *vu_cur, *vu_end;
-static void *vu_bump(size_t n) {
-    n = (n + 15) & ~(size_t)15;
-    if (!vu_cur || (size_t)(vu_end - vu_cur) < n) {
+/* n bytes aligned to al (a power of two, at least 8): a node of 24 bytes takes 24, not 32 */
+static void *vu_bump(size_t n, size_t al) {
+    n = (n + al - 1) & ~(al - 1);
+    if (vu_cur) vu_cur = (char *)(((uintptr_t)vu_cur + al - 1) & ~(uintptr_t)(al - 1));
+    if (!vu_cur || vu_cur > vu_end || (size_t)(vu_end - vu_cur) < n) {
         size_t c = n > ((size_t)1 << 20) ? n : ((size_t)1 << 20);
         vu_cur = (char *)vu_malloc(c);
         vu_end = vu_cur + c;

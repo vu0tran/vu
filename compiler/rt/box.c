@@ -70,7 +70,7 @@ static inline @@T@@ *vu_box_@@X@@(@@T@@ v) {
         vu_nfree_@@X@@--;
 #endif
     }
-    else p = (@@T@@ *)vu_bump(VU_NODE_@@X@@);
+    else p = (@@T@@ *)vu_bump(VU_NODE_@@X@@, _Alignof(@@T@@) > 8 ? _Alignof(@@T@@) : 8);
 #endif
     *p = v;
     return p;
