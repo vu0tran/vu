@@ -1,0 +1,10 @@
+import re
+
+# std/re's finditer on the pattern in argument 2; prints the match count and the total matched length.
+fn main(fs: Fs) throws:
+  let text = fs.read(args()[1])?
+  let r = re.compile(args()[2])?
+  let ms = re.finditer(r, text)
+  var tot = 0
+  for m in ms: tot += m.end - m.start
+  print("{ms.len} {tot}")

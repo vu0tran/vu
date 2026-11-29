@@ -1,0 +1,71 @@
+# attack: dense maps made in one task and changed in another (some turned back into hashed maps there), Byte and Bool keys (always dense), and maps of dense maps
+# expect: output 60 -8716699085819763921 138 -7995222220713527135 2 2000013000024 49 -2700656045390545762
+type Bag:
+  id: Int
+  m: {Int: Int}
+  names: {Int: Str}
+
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn make(id: Int) -> Bag:
+  var m: {Int: Int} = {}
+  var names: {Int: Str} = {}
+  for i in 0..400 + id:
+    m[i] = id + i
+    names[i] = "n{i}"
+  for i in 0..100: m.remove(i * 2)
+  return Bag(id, m, names)
+
+# takes dense maps made on another thread, changes them (one becomes hashed), sends them back
+fn worker(own inp: Chan[Bag], own out: Chan[Bag], count: Int):
+  for i in 0..count:
+    var b = inp.recv() else return
+    for j in 0..50: b.m[j * 2] = j
+    if b.id % 3 == 0:
+      b.m[b.id << 40] = 1
+      b.names[-(b.id << 40)] = "far"
+    for j in 0..20: b.names.remove(j)
+    out.send(b)
+
+fn main():
+  let n = 60
+  let inp: Chan[Bag] = chan(8)
+  let out: Chan[Bag] = chan(8)
+  spawn worker(inp, out, n)
+  var h = 0
+  var got = 0
+  for i in 0..n:
+    inp.send(make(i))
+    let b = out.recv() else break
+    got += 1
+    for k, v in b.m: h = mix(mix(h, k), v)
+    for k, s in b.names: h = mix(mix(h, k), s.len)
+  # Byte and Bool keys: always in range, so dense
+  var bm: {Byte: Int} = {}
+  for i in 0..256: bm[byte((i * 77) % 256)] = i
+  for i in 0..128: bm.remove(byte(i * 2))
+  for i in 0..10: bm[byte(i * 2)] = -i
+  var bh = 0
+  for k, v in bm: bh = mix(mix(bh, int(k)), v)
+  var fm: {Bool: Int} = {}
+  fm[true] = 1
+  fm[false] = 2
+  fm.remove(true)
+  fm[true] = 3
+  var fh = 0
+  for k, v in fm:
+    var kv = 0
+    if k: kv = 1
+    fh = mix(mix(fh, kv), v)
+  # maps of dense maps
+  var mm: {Int: {Int: Int}} = {}
+  for i in 0..50:
+    var inner: {Int: Int} = {}
+    for j in 0..i * 10: inner[j] = i * j
+    mm[i] = inner
+  mm.remove(7)
+  var mh = 0
+  for k, inner in mm:
+    for a, b in inner: mh = mix(mix(mh, k + a), b)
+  print("{got} {h} {bm.len} {bh} {fm.len} {fh} {mm.len} {mh}")

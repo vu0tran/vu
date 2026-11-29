@@ -23,7 +23,10 @@ from scan import K_BREAK, K_CONTINUE, K_GOTO, K_FALLTHROUGH, K_VAR
 fn codes() -> [Str]:
   return ["SA5009", "SA5012", "SA6001", "SA9005", "SA5010", "SA5000", "SA5005", "SA5007", "SA6000", "SA9007", "SA5002", "SA5003", "SA5004", "SA6005", "SA9001", "SA9002", "SA9006", "SA9009", "SA9010"]
 
-fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue], gover: Int, nodes: [Int]):
+# (w's lists are lent to x for build_all and the checks after it, and given back as they were)
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue], gover: Int, var w: vet.Walk):
+  var nodes: [Int] = []
+  swap(&nodes, &w.nodes)
   var c = sc.C(pi, [], {})
   var fors: [Int] = []
   var ranges: [Int] = []
@@ -44,7 +47,8 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue], gov
   sa9006(&g, fs, &c, nodes)
   sa9009(&c, p)
   sa9010(&g, fs, &c, defers)
-  var x = new_x(g, pi, nodes, p.test)
+  swap(&nodes, &w.nodes)
+  var x = new_x(g, pi, &w, p.test)
   build_all(&g, fs, &x)
   sa5000(&g, fs, &c, &x)
   sa5005(&g, fs, &c, &x, p, calls)
@@ -56,6 +60,8 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue], gov
   sa9005(&g, fs, &c, &x, calls)
   sa5012(&g, fs, &c, &x, calls)
   sa5009(&g, fs, &c, &x, calls)
+  swap(&w.nodes, &x.nodes)
+  if x.lent_par: swap(&w.parent, &x.par)
   var seen: {Str: Bool} = {}
   for is in c.out:
     # (the same diagnostic twice, as nested loops give SA5003, is one issue)
@@ -474,20 +480,29 @@ type X:
   locals: {Int: Bool}
   nodes: [Int]
   done: Bool = false
+  lent_par: Bool = false   # par is the Walk's (given back at the end of run)
 
-fn new_x(g: tc.Prog, pi: Int, nodes: [Int], tests: [Bool]) -> X:
-  var par = [-1] * g.pk[pi].t.k.len
-  var kids: [Int] = []
-  for n in nodes:
-    kids.truncate(0)
-    vet.push_kids(g.pk[pi].t, n, &kids)
-    for ch in kids: par[ch] = n
+# par is walk_pkg's parent array (the same push_kids over the same preorder), lent while the tree is
+# the size it was walked at; nodes is w.nodes, lent
+fn new_x(g: tc.Prog, pi: Int, var w: vet.Walk, tests: [Bool]) -> X:
+  var par: [Int] = []
+  let lent = w.parent.len == g.pk[pi].t.k.len
+  if lent: swap(&par, &w.parent)
+  else:
+    par = [-1] * g.pk[pi].t.k.len
+    var kids: [Int] = []
+    for n in w.nodes:
+      kids.truncate(0)
+      vet.push_kids(g.pk[pi].t, n, &kids)
+      for ch in kids: par[ch] = n
   var fnof = [-1] * g.pk[pi].t.k.len
   var locals: {Int: Bool} = {}
   for o in g.locals: locals[o] = true
   var ns: [Int] = []
-  for n in nodes: ns.push(n)
-  return X(pi, par, fnof, {}, {}, {}, {}, [], {}, {}, {}, {}, 0, [], [], [], [], [], [], [], {}, ssa.new_e(pi, tests), locals, ns)
+  swap(&ns, &w.nodes)
+  var x = X(pi, par, fnof, {}, {}, {}, {}, [], {}, {}, {}, {}, 0, [], [], [], [], [], [], [], {}, ssa.new_e(pi, tests), locals, ns)
+  x.lent_par = lent
+  return x
 
 fn is_local(g: tc.Prog, x: X, o: Int) -> Bool:
   return o >= 0 and g.ok[o] == tc.O_VAR and o in x.locals

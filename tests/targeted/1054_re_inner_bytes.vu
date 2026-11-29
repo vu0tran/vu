@@ -1,0 +1,30 @@
+# attack: the inner literal over bytes that aren't UTF-8 (truncated and stray lead bytes, lone continuation bytes next to the literal) and over text where the literal is everywhere (the search gives up on it and runs the forward DFA): every finditer span and sub must be what the same pattern gives with the literal written as @{1}, which doesn't use it
+# expect: output @ @ @ @@ ms 14 of 14 agree
+import re
+
+fn spans(r: re.Regex, s: Str) -> Str:
+  var it: [Str] = []
+  for m in re.finditer(r, s): it.push("{m.start}:{m.end}")
+  return ",".join(it) + " " + re.sub(r, s, "<>").hex()
+
+fn main() throws:
+  let pairs = ["[^ @]+@\\w+", "[^ @]+@{{1}}\\w+", "[^\\w@]*@.", "[^\\w@]*@{{1}}.", "[^a@]+@[^a]", "[^a@]+@{{1}}[^a]", "[^@]*@@", "[^@]*@{{1}}@", "[a-z]+ ms", "[a-z]+ {{1}}ms"]
+  let texts = ["e2 82 40 61 20 c3 40 62 80 40 63", "ff 40 ff 40 40 c3 a9 40 e2 82 ac 40 40 f0 9f 98", "40 80 80 40 c2 40 61 e2 40 40 62", "61 62 20 6d 73 20 63 20 6d 73 20 64 64 20 6d 73 20 6d 73 6d 73", "20 6d 73 61 20 6d 73 62 20 6d 73 63 20 6d 73 64 20 6d 73 65 20 6d 73 66 20 6d 73 67 20 6d 73"]
+  var used: [Str] = []
+  var ok = 0
+  var n = 0
+  var k = 0
+  while k < pairs.len:
+    let a = re.compile(pairs[k])?
+    let b = re.compile(pairs[k + 1])?
+    if b.inner != "": used.push("(@{{1}} used it)")
+    used.push(a.inner.replace(" ", ""))
+    for t in texts:
+      let s = from_hex(t.replace(" ", ""))?
+      if k < 8 and t.find("6d 73") >= 0: continue
+      if k == 8 and t.find("6d 73") < 0: continue
+      n += 1
+      if spans(a, s) == spans(b, s): ok += 1
+      else: print("differ: {pairs[k]} on {t}: {spans(a, s)} / {spans(b, s)}")
+    k += 2
+  print(" ".join(used) + " {ok} of {n} agree")

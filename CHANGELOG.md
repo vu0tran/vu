@@ -4784,6 +4784,170 @@ are loaded and stored once a step). It works, but it needs both compilers and a 
 the C compiler per part; not built.
 
 
+## Dense {Int: V} maps (branch dense-intmap)
+
+A map with Int, Byte or Bool keys now has two layouts behind the same template API
+(`compiler/rt/map_ic.c`, and `map_io.c` for owned values, made from it): the SwissTable it had, and
+a dense one where key k's entry is bucket `k - dbase`, so a lookup is a subtraction, a bounds check
+and a bit test. It follows `bench/design/repr/NOTES.md` (branch idea-repr-collections), whose
+hand-edited C took intmap from 0.451G to 0.145G instructions; that prototype iterated in key order
+and kept values only, and this one keeps everything the map promises, so it lands between the two.
+No codegen changes: the generated C still calls `vu_mfind`, `vu_mslot`, `vu_ment` and reads
+`ents[e].val`; the Int-key map struct gained six fields.
+
+- **When.** A hashed map becomes dense once it holds at least 8 keys and their range is less than
+  4 times their count. The check costs a sparse map nothing per insert: a rebuild of the table reads
+  every key anyway, 16 of them spread over the order list bound the range from below, and from that
+  the insert countdown that already exists (`grow`) stops at the count where density first becomes
+  possible; only there are all the keys read (and again no sooner than a quarter more keys later).
+- **Leaving.** A dense map grows its range by half again for a key outside it (downward by a multiple
+  of 64 buckets, so the bits move by whole words; not below 0 for keys that are all >= 0). The first
+  key that would make its range 4 times the most keys it has held turns it back into a hashed map,
+  for good: memory stays near what the table would need (16-byte buckets plus 2 bits each, against
+  the table's 17 bytes a bucket at 2-4 buckets a key).
+- **Order.** `ord` lists buckets in insertion order as before. A removed key leaves its entry there
+  and clears its bucket's bit; a key put back gets a new entry, and from the first time that happens
+  an index (`idx`, 4 bytes a bucket) says which entry is the live one. The order list is compacted
+  in place when half of it is removed entries. Iteration, `to_json` and drops go through `vu_ment`,
+  which handles both layouts.
+- The dense hit and the common insert (in range, a bucket never used, room in the order list) are
+  inline; everything else is one out-of-line call.
+
+Measured on the shared Apple-silicon Mac (median of 7 alternated runs, instructions from
+`/usr/bin/time -l`, outputs identical; Rust binaries from bench.py's cache):
+
+| | Vu before | Vu after | Rust FxHash | Rust std (SipHash) |
+|---|---|---|---|---|
+| intmap 2000000, instructions | 0.450G | 0.299G | 0.348G | 0.922G |
+| wall | 104.2 ms | 66.9 ms | 101.1 ms | 245.2 ms |
+| max RSS | 55.2 MB | 44.4 MB | 69.8 MB | 69.9 MB |
+
+So intmap goes from 1.29x FxHash's instructions to 0.86x, and from about FxHash's wall time to 0.66x
+of it. With the threshold at 8 instead of 4 (`VU_CDEFS=VU_DSPARSE=8`) intmap converts sooner:
+0.262G, 53 ms, 33 MB; not taken, because keys spread 1 in 8 could then use about twice the
+memory of the table. Every other bench/lib program (wordfreq, knucleotide, revcomp, lines, sort,
+strings, numfmt, json, fasta, textops) and all of bench/mem are unchanged (none has an Int-key map;
+wordfreq's C is identical, and one run showed 3.60G against 4.13G, which a rerun of the same two
+binaries put back at 4.13G for both). Two microbenchmarks: 2M sequential inserts 0.437G, 90 ms,
+149 MB -> 0.193G, 16 ms, 35 MB; 1M random 40-bit keys (never dense) plus 2M lookups 0.339G ->
+0.335G. In instructions retired, page faults count: on this machine about 1 instruction a byte of
+memory first touched, which is part of why the dense layout's smaller footprint shows there.
+
+The rounds, honestly:
+- Measurement 1: the first version (every dense operation through the out-of-line hash functions)
+  made intmap 0.389G, 72 MB: the dense lookups paid a call each, and growth put half its range of
+  slack below key 0 for random keys starting at 1. Inlining the dense fast paths and anchoring the
+  range at 0 for keys near it: 0.29G, 41 MB.
+- Measurement 2: tracking each hashed insert's min and max cost a sparse map 24% (the random-key
+  microbenchmark, 0.339G -> 0.420G), then 3% after the obvious trims; folding the check into
+  the `grow` countdown and sampling the range at rebuilds made it 0.335G.
+- Attacks (`tests/targeted/1044`-`1050`, expected values from Python dict models, all under
+  `tests/try.sh`'s sanitizers, the tasks one also under ThreadSanitizer): negative keys and
+  downward growth past 0; 1 << 62 after the map went dense; i << 32 keys (the flood check); dense
+  ranges at the largest and smallest Int and spanning both; remove everything then reinsert in
+  reverse, one key out and back in 5000 times; owned values replaced, removed, changed in place and
+  carried through the switch back; dense maps changed in another task; Byte and Bool keys; the order
+  index in place while the range grows both ways; and a fuzzer over six key shapes, 72 runs against
+  the model plus 450 more built with other thresholds (`VU_DSPARSE` 2, 4, 64, `VU_DMIN` 1, 2).
+  Found nothing wrong. `tests/memory/int_map_sparse.vu` checks a sliding window of keys, a dense
+  map given far keys, and keys 64 apart stay near a hash table's memory (it reads /proc, so it
+  means something only on Linux; on the Mac the whole program peaks at 32 MB).
+- Not done: values-only buckets (8 bytes instead of 16) would need codegen to stop reading
+  `ents[e].val` and `&e->key`; value ranges (the field-range work) could start a map dense and drop
+  the bounds checks where every key is proven in range; and a loop over a map that isn't resized in
+  it could test "is dense" once. Wall times move 10-20% with the machine's load; the instruction
+  counts are the steady numbers.
+
+## std/re: the inner literal (branch re-inner-literal)
+
+The probe on `idea-stage-regex` (`attic/idea-stage-regex/NOTES.md` there) found `\w+@\w+\.com` costing
+std/re about 67 instructions a byte: no text its matches start with, and a first character (`\w`)
+that is most of the text, so the forward DFA read nearly every byte. Hand-written C that looks for the
+`@` first was about 100 times cheaper above the process floor. Now `re.compile` does that for any
+pattern, at runtime (no compiler change), as Rust's regex does ("reverse inner"):
+
+- **The literal**: the pattern's top-level sequence (groups opened up) is searched for runs of
+  literal characters after something, whose first byte is ASCII and accepted by nothing before it
+  (`@` after `\w+`, ` ms` after `[0-9]+`, `\n` after `[a-z]+`). Of those, the one whose rarest byte
+  (by the runtime's `vu_byte_rank`, which its memmem searches by) is rarest, then the longest.
+  Literals inside `|` or a repeat, patterns that already start with a literal (they use `lead` and
+  memmem as before), and patterns the VM runs (empty loops, too-big DFAs) don't use it. std/re has
+  no case-insensitive flags, so there's nothing to handle there.
+- **The search**: memmem finds the literal at q; the reversed DFA of the part before it runs
+  backwards from q (never before where the search began) to the leftmost place it can start; the
+  forward DFA runs from there, and stops where nothing is in progress any more past q, the search
+  then going on from that place. Because the part before can't contain the literal's first byte, a
+  match starting at or before q has its literal at q, so no match is missed or found early (the
+  argument is in `std/re.vu`). A match contains the literal, so it's never empty, and Python's
+  empty-match rules can't come up. When the literal keeps turning up within 16 bytes of where the
+  last try stopped (three times running: a space in ordinary text), the forward DFA goes on alone,
+  so a common literal costs no more than before.
+
+Measured on the probe's 4 MB of log text (`gen.py`, seed 7), macOS arm64, a loaded machine (other
+sessions running): instructions retired (`/usr/bin/time -l`, one run; the Vu floor, reading the file
+and printing its length, is 18.2-21.3M across runs, the C floor 14.0-14.4M), and wall time (best of
+10, whole process). All three engines give the same count and total length on every pattern. Python
+3.12 `re.ASCII`, wall in-process (finditer only, best of 5) to leave out its 20 ms start-up.
+
+| pattern | matches | before | after | wall before / after | hand-written C | Python finditer |
+|---|---|---|---|---|---|---|
+| `\w+@\w+\.com` | 3620 | 283.0M | 31.1M | 23.5 / 4.6 ms | 16.3M, 3.8 ms | 95 ms |
+| `ERROR [a-z]+` (leads with a literal) | 3620 | 28.2M | 28.1M | 4.6 / 4.8 ms | 38.1M, 6.2 ms | 2.3 ms |
+| `[0-9]+ ms` | 18416 | 93.6M | 55.8M | 8.8 / 8.8 ms | 57.9M, 11.0 ms | 45 ms |
+| `(\w+)@(\w+)\.com` | 3620 | 306.7M | 55.3M | 24.8 / 6.5 ms | | |
+| `[a-z]+ failed` | 3620 | 257.4M | 32.1M | 19.3 / 5.3 ms | | |
+| `\b[a-z]+\d+@` | 3620 | 285.8M | 27.7M | 23.5 / 4.7 ms | | |
+| `[a-z]+\n` | 73645 | 311.1M | 127.4M | 25.8 / 12.2 ms | | |
+| `\d+ ms$` (no match) | 0 | 82.4M | 46.0M | 8.1 / 8.5 ms | | |
+| no literal: `[a-z]+[0-9]+` | 3620 | 264.0M | 252.5M | 22.3 / 22.6 ms | | 157 ms |
+| `\w+` | 673962 | 688.9M | 676.0M | 47.3 / 48.1 ms | | |
+| `[0-9]{3,}` | 38681 | 100.6M | 100.0M | 9.4 / 9.3 ms | | |
+| `\b\w{10}\b` | 0 | 278.8M | 266.7M | 23.3 / 24.2 ms | | |
+| `[a-z]+y\b` (y is in `[a-z]`) | 0 | 261.1M | 250.2M | 22.7 / 21.9 ms | | |
+| a space as the literal: `[a-z]+ [a-z]+[0-9]` | 3620 | 256.5M | 247.5M | 19.5 / 20.0 ms | | |
+| `[a-z]+ [0-9]` | 18416 | 265.9M | 265.9M | 20.1 / 21.1 ms | | |
+| `\w+ \w+ \w+ \w+ \w+ \w+X` | 0 | 269.6M | 257.5M | 20.6 / 20.7 ms | | |
+
+- `\w+@\w+\.com`: 265M above the Vu floor before, 13M after (the C: 2.2M above its floor). What's
+  left is per candidate: the three DFA runs over each address and the Match. `[0-9]+ ms` gains less:
+  finding ` ms` is itself 12M (memmem looks for its rarest byte, `m`, which is in many words, and
+  then hands over to the C library's memmem), and 18416 matches cost about 1,400 instructions each.
+- Before the fallback for common literals, the space patterns were 8-11% worse (`[a-z]+ [0-9]`
+  266M -> 295M): each candidate's part was read twice, and skipping to the next space skips nothing.
+- The patterns with no literal are 1-4% fewer instructions after; nothing on their path changed but
+  one test a loop (`stop`), so that is probably noise or layout, not a gain. Their wall times are
+  within the noise. Compiling a pattern costs one more small DFA: `re.compile` on an empty text,
+  14.2M -> 14.3M for `(\w+)@(\w+)\.com`.
+
+Tests: `tests/run_re_inner.py` (in `run_re_inner.sh`, added to the gate) generates patterns as a
+part before the literal (mostly of pieces that can't match its first character), the literal (one
+character, several, overlapping ones like `aa` and `@a@`, a non-ASCII one, `\n`) and a part after it
+(sometimes the literal again, `$`, `\Z`, `\b`), with `^`, `\A`, `\b`, groups, `|` and repeats around
+it, and texts full of the literal's characters with it inserted at the very start and end; and six
+long texts with thousands of candidates. It compares search, match, fullmatch, every finditer span,
+findall, sub and split with Python, checks that the literal is in every match Python finds, and
+fails if fewer than half the patterns used it (about 53% do). `run_re.sh` passes unchanged (3102 of
+3102). Targeted: 1044 (overlapping candidates, the literal repeated and at the text's ends),
+1045 (anchors), 1046 (patterns that must not use it), 1047 (text that isn't UTF-8, against the
+same pattern written with `@{1}`, which doesn't use it), 1048 (common literals and the fallback).
+
+The attack rounds:
+
+1. The generator at 3006 cases, then six seeds at 6006: all agreed with Python. To see that the test
+   can fail, three mutations: accepting a literal whose first byte the part before it can match
+   (3 failures, `\W@@` on `@@@`), going on from q + the literal's length instead of q + 1 (7, `\w*?é*?\b m`),
+   and stopping at q instead of past it (hangs: with a part that can match nothing, the search would
+   stay at q). Found nothing in the code itself.
+2. Common literals: the space patterns above were slower (the finding; fixed by the fallback). The
+   targeted tests found nothing in the code; two of my own expectations were wrong (`\w+\b@` may use
+   the literal: `\b` is part of what comes before it; and `{1}` in a Vu string is interpolation).
+3. After the fallback: `run_re.sh`, `run_re_inner.sh` (optimized and under the sanitizers) and three
+   more seeds at 5006, `tests/try.sh` on the benchmark (sanitizers clean, no C warnings), the
+   targeted tests (sanitizers clean): nothing.
+
+Not done: the inner literal for patterns the VM runs, for literals inside `|` (every branch would
+need the same structure around it) or for a part before it that can contain its first byte (`.*@x`:
+Rust has a quadratic guard for that; here it's simply not used). Not measured on Linux.
 ## Round 39 (prototype): adaptive memoization (branch adaptive-memo)
 
 `vu build FILE --memo-train "ARGS"` (repeatable; `--memo-use`/`--memo-save PROFILE`, `--memo-force f,g`

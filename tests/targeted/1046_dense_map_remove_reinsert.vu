@@ -1,0 +1,50 @@
+# attack: remove every key of a dense map and put them back in reverse (the order is the new one), one key out and back in thousands of times (it moves to the end each time; the order list must not grow without bound), and random inserts, updates and removes over 300 keys
+# expect: output 0 999,998,997,996, 4344052070623309840 0,1,2,3, -5622355575247991376 174 14259 40,51,260,246,234, 9171789935558277861
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn digest(m: {Int: Int}) -> Int:
+  var h = 0
+  for k, v in m:
+    h = mix(mix(h, k), v)
+  return h
+
+fn first(m: {Int: Int}, n: Int) -> Str:
+  var out = ""
+  var c = 0
+  for k in m:
+    if c < n: out += "{k},"
+    c += 1
+  return out
+
+fn next(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s >>> 33
+
+fn main():
+  # remove everything, then put it back in reverse: the order is the new one
+  var m: {Int: Int} = {}
+  for i in 0..1000: m[i] = i
+  for i in 0..1000: m.remove(i)
+  let empty = m.len
+  for i in 0..1000: m[999 - i] = i
+  let a = first(m, 4)
+  let da = digest(m)
+  # one key out and back in, again and again: it moves to the end each time
+  for r in 0..5000:
+    m.remove(r % 1000)
+    m[r % 1000] = r
+  let b = first(m, 4)
+  let db = digest(m)
+  # random inserts, updates and removes over 300 keys
+  var seed = 11
+  var c: {Int: Int} = {}
+  var removes = 0
+  for i in 0..60000:
+    let op = next(&seed) % 10
+    let k = next(&seed) % 300
+    if op < 4:
+      if c.remove(k): removes += 1
+    elif op < 7: c[k] = i
+    else: c[k] = c.get(k, 0) + 1
+  print("{empty} {a} {da} {b} {db} {c.len} {removes} {first(c, 5)} {digest(c)}")

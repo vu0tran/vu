@@ -1,0 +1,35 @@
+# {Int: V} maps that a dense layout (rt/map_ic.c) would make huge: a sliding window of keys (a few live
+# at a time over a range that keeps growing), a dense map that then takes keys far apart, and keys
+# spread too thin to be dense from the start. Each must stay near what a hash table of its keys needs.
+fn rss_kb(fs: Fs) -> Int:
+  let st = fs.read("/proc/self/status") else ""
+  for line in st.split("\n"):
+    if line.startswith("VmRSS:"):
+      let parts = line.split()
+      return int(parts[1]) else 0
+  return 0
+
+fn main(fs: Fs):
+  let first = rss_kb(fs)
+  var bad = ""
+  # 1000 keys live at once, over 0..5000000: 80 MB of buckets if it stayed dense
+  var w: {Int: Int} = {}
+  for i in 0..5000000:
+    w[i] = i
+    if i >= 1000: w.remove(i - 1000)
+  let a = rss_kb(fs)
+  if a > first + 20000: bad += "window: grew from {first} KB to {a} KB; "
+  # dense over 0..200000, then 200000 keys 1000 apart: hashed, not 3 GB of buckets
+  var d: {Int: Int} = {}
+  for i in 0..200000: d[i] = i
+  for i in 0..200000: d[(1 << 40) + i * 1000] = i
+  let b = rss_kb(fs)
+  if b > a + 60000: bad += "dense then far: grew from {a} KB to {b} KB; "
+  # 400000 keys 64 apart: never dense (25 million buckets, 400 MB, if it were)
+  var s: {Int: Int} = {}
+  for i in 0..400000: s[i * 64] = i
+  let c = rss_kb(fs)
+  if c > b + 60000: bad += "sparse: grew from {b} KB to {c} KB; "
+  if w.len != 1000 or d.len != 400000 or s.len != 400000: bad += "wrong lengths; "
+  if bad == "": print("ok")
+  else: print(bad)
