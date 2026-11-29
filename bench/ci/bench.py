@@ -245,7 +245,7 @@ def suite_profile():
         return
     d = os.path.join(SRC, "bench/mem")
     table = dict(re.findall(r'^\s+(\w+)\) args="([^"]*)" ;;', open(os.path.join(d, "run.sh")).read(), re.M))
-    for name in os.environ.get("PROFILE", "rows recs grid").split():
+    for name in os.environ.get("PROFILE", "recs grid expr memo clos points bt").split():
         if name not in table: continue
         args = table[name].split()
         o = os.path.join(OUT, "pr_" + name)
@@ -254,9 +254,10 @@ def suite_profile():
         # (the runtime's options, by VU_CDEFS: main on a thread as before; no list-buffer pools)
         sh([VU, "build", os.path.join(d, name + ".vu"), "-o", o + "_vut"], env=dict(os.environ, VU_CDEFS="VU_NO_MAIN_STACK"))
         sh([VU, "build", os.path.join(d, name + ".vu"), "-o", o + "_vul"], env=dict(os.environ, VU_CDEFS="VU_LMAX=0"))
+        sh([VU, "build", os.path.join(d, name + ".vu"), "-o", o + "_vur"], env=dict(os.environ, VU_CDEFS="VU_LGROW_REALLOC"))
         _rs(os.path.join(d, name + ".rs"), o + "_rs", False)
         measure("profile", name, [("vu", o + "_vu", []), ("vu --malloc", o + "_vum", []), ("vu main thread", o + "_vut", []),
-                                  ("vu no list pool", o + "_vul", []), ("rust", o + "_rs", [])], args)
+                                  ("vu no list pool", o + "_vul", []), ("vu grow by realloc", o + "_vur", []), ("rust", o + "_rs", [])], args)
         for label, b in [("vu", o + "_vu"), ("rust", o + "_rs")]:
             data = b + ".perf"
             sh(["perf", "record", "-q", "-o", data, "--", b] + args)
