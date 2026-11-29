@@ -3606,3 +3606,24 @@ the free lists don't keep, so malloc and free each time; `[i, 2]` then pushed re
 a loop making `[i, 2]` (then a push), `["a", "b"]` and `[true]` took 1.23 G before, 2.03 G with
 that, and 0.53 G now (-57%); the compiler checking itself 2.049 -> 1.985 G (-3.1%).
 
+### Release builds without stack canaries; C compiler flags measured on Linux
+
+`bench/cflags.py` (run on CI's Linux runners by bench-cflags.yml: Ubuntu 24.04, gcc 13.3, clang 18.1,
+4 vCPUs, `perf stat -e instructions:u`, median of 5 alternated runs) built the six benchmarks' C and
+the compiler's own with each flag alone. On ARM64 (Neoverse-N2), against the current flags:
+`-fno-stack-protector` (Ubuntu's gcc defaults to `-fstack-protector-strong`): the compiler checking
+itself 2.171 -> 2.061 G (-5.1%), 0.418 -> 0.402 s; checking vlint.vu -4.4%, -2.9% time; the six
+benchmarks within 1% (instructions unchanged). `-fno-stack-clash-protection` alone: nothing;
+`-U_FORTIFY_SOURCE`: -2.2% but a 7% bigger binary; `-fno-plt`, `-no-pie`: -1 to -1.5% (PIE kept:
+Rust's binaries are PIE too). So release builds pass `-fno-stack-protector` (Vu checks every index;
+Rust's release builds have no canaries either) and keep the stack-clash probes (Rust has those).
+`-fno-wrapv`: nsieve -22 to -29% instructions with gcc (its `for j in a..m by i` loop: with wrapping
+defined, gcc keeps the overflow check of every step), the rest unchanged; not taken (the same can be
+had in the loop's C, and dropping -fwrapv would make any signed overflow in the runtime undefined).
+
+clang against gcc on Linux, the same C: the compiler checking itself -14.6% time (ARM) and -10.6%
+(x86), n-body -24% / -8%, spectral-norm -14% (ARM) but +91% (x86), binary-trees +45% / +48% (gcc
+inlines the recursion), fannkuch +9% (ARM). No default changes. Profile-guided, the compiler: gcc
+-10.5% time, clang -23.1% (ARM); vlint on ts/probes (one thread): gcc -11.5%, clang +1.4%; vjq
+man.test: gcc -19.6%, clang -19.0%. The shipped tools stay on gcc.
+

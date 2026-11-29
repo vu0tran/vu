@@ -42,7 +42,7 @@ out=$($VU run "$work/ok.vu" 5 2>&1)
 [ "$out" = "30" ]; check "run: arguments after the file go to the program" $? "out=[$out]"
 
 : > "$work/cc.log"; $VU build "$work/ok.vu" -o "$work/b" >/dev/null 2>&1
-grep -q -- '-O3' "$work/cc.log"; check "build: builds with -O3 by default" $? "cc=$(cat "$work/cc.log")"
+grep -q -- '-O3' "$work/cc.log" && grep -q -- '-fno-stack-protector' "$work/cc.log"; check "build: builds with -O3 (and no stack canaries) by default" $? "cc=$(cat "$work/cc.log")"
 
 : > "$work/cc.log"; $VU build "$work/ok.vu" --debug -o "$work/b" >/dev/null 2>&1
 grep -q -- '-O0' "$work/cc.log" && ! grep -q -- '-O3' "$work/cc.log"; check "build --debug: builds with -O0" $? "cc=$(cat "$work/cc.log")"

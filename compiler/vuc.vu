@@ -12034,6 +12034,11 @@ fn main(fs: Fs, os: Os):
     argl.push("-DVU_TRACE")
   else:
     argl.push("-O3")
+    # No stack canaries (Ubuntu's gcc puts them in every function with a local array or a local whose
+    # address is taken): Vu checks every index, and Rust's release builds have none either. Measured on
+    # Linux ARM64 (bench/cflags.py): the compiler checking itself 5.1% fewer instructions, 3.9% less
+    # time; the six benchmarks unchanged. (Stack-clash probes stay: Rust has those.)
+    argl.push("-fno-stack-protector")
     # gcc copies out every pass of a short loop of up to 200 instructions; at 100 it compiled a
     # 20,000-line program 16% faster, and none of the benchmarks' binaries changed but mandelbrot's
     # (bench/rebuild, bench/compare.sh)
