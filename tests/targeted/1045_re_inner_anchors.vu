@@ -1,0 +1,21 @@
+# attack: the inner literal with anchors: ^ and \A before it, $ and \Z after it, word boundaries on both sides, a newline literal before the end
+# expect: output [@x] 0:3 <> b@x | b@x / [@] 0:2 <>2@ |2@ / [@x] 4:7 a@x <> a@x | / [@x] 0:3 <>~ |~ / [ ms] 0:4,12:16 <> 22 msx <> | 22 msx | / [@] 1:3,8:11 a<> 2@ b<> a| 2@ b| / [~] 0:3,3:6 <><>~ ||~ / [@] 3:5 1@ <> 1@ |
+import re
+
+fn one(pat: Str, s: Str) -> Str:
+  let r = re.compile(pat) else return "error"
+  var it: [Str] = []
+  for m in re.finditer(r, s): it.push("{m.start}:{m.end}")
+  return "[" + r.inner + "] " + ",".join(it) + " " + re.sub(r, s, "<>") + " " + "|".join(re.split(r, s))
+
+fn main():
+  var out: [Str] = []
+  out.push(one("^\\w+@x", "a@x b@x"))
+  out.push(one("\\A\\d+@", "1@2@"))
+  out.push(one("\\w+@x$", "a@x b@x"))
+  out.push(one("\\w+@x$", "a@x\n"))
+  out.push(one("\\b\\d+ ms\\b", "1 ms 22 msx 3 ms"))
+  out.push(one("\\B\\d+@", "a1@ 2@ b33@"))
+  out.push(one("\\w+\\n", "ab\ncd\n\n"))
+  out.push(one("\\d+@\\Z", "1@ 2@"))
+  print(" / ".join(out).replace("\n", "~"))
