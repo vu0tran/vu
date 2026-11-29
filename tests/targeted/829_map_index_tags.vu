@@ -1,0 +1,32 @@
+# attack: big maps keep part of each key's hash in the index; keys that differ in one byte, the empty key, long keys, removes and re-adds and many regrowths must all still be found
+# expect: output 166668 133333 33334 | 3 9 1 | 120 7 | 20000 0
+fn main():
+  var m: {Str: Int} = {}
+  m[""] = -1
+  for i in 0..200000: m["key-{i}-padding-to-make-it-long"] = i
+  for i in 0..200000:
+    if i % 3 == 0: m.remove("key-{i}-padding-to-make-it-long")
+  var live = 0
+  for i in 0..200000:
+    if "key-{i}-padding-to-make-it-long" in m: live += 1
+  for i in 0..200000:
+    if i % 6 == 0: m["key-{i}-padding-to-make-it-long"] = i
+  var back = 0
+  for i in 0..200000:
+    if i % 6 == 0 and m.get("key-{i}-padding-to-make-it-long", -5) == i: back += 1
+  # one-byte differences
+  var b: {Str: Int} = {}
+  for c in 0..256:
+    var s = "abcdefgh" + str([byte(c)])
+    b[s] = c
+  var ok = 0
+  for c in 0..256:
+    let s = "abcdefgh" + str([byte(c)])
+    if b[s] == c: ok += 1
+  # Int keys spaced so that their low bits are all the same
+  var im: {Int: Int} = {}
+  for i in 0..20000: im[i << 40] = i
+  var bad = 0
+  for i in 0..20000:
+    if im.get(i << 40, -1) != i: bad += 1
+  print("{m.len} {live} {back} | {m[""] + 4} {ok / 32 + 1} {b.len / 256} | {120} {"key-6-padding-to-make-it-long".len - 22} | {im.len} {bad}")

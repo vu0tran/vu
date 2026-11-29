@@ -830,6 +830,39 @@ static const char *vu_fmt_g(bool neg, uint64_t digits, int p, int x, char *buf) 
     *o = 0;
     return buf;
 }
+/* printf("%.*f", prec, v) for a finite v, exactly as printf rounds (to nearest, the exact binary
+   value): v * 10^prec from the 128-bit powers of ten, rounded; NULL (printf's call) when that is
+   so close to a half that the product's error could matter, or out of the range done here. */
+static const char *vu_fixed_fast(double v, int prec, char *buf) {
+    if (prec < 0 || prec > 17) return NULL;
+    bool neg = signbit(v);
+    double a = neg ? -v : v;
+    uint64_t ip = 0;
+    if (a != 0) {
+        if (!(a >= 2.2250738585072014e-308 && a < 1e19)) return NULL;
+        uint64_t bits, fp;
+        memcpy(&bits, &a, sizeof bits);
+        uint64_t m = (bits & 0x000FFFFFFFFFFFFFULL) | (1ULL << 52);
+        int e2 = (int)((bits >> 52) & 0x7FF) - 1075;
+        if (!vu_mul10(m, e2, prec, &ip, &fp)) return NULL;
+        const uint64_t half = 1ULL << 63, w = 1ULL << 10;
+        if (fp > half - w && fp < half + w) return NULL;
+        if (fp >= half && ++ip == 0) return NULL;
+    }
+    char d[24];
+    int n = 0;
+    do { d[n++] = (char)('0' + ip % 10); ip /= 10; } while (ip);
+    while (n < prec + 1) d[n++] = '0';
+    char *o = buf;
+    if (neg) *o++ = '-';
+    for (int i = n - 1; i >= prec; i--) *o++ = d[i];
+    if (prec > 0) {
+        *o++ = '.';
+        for (int i = prec - 1; i >= 0; i--) *o++ = d[i];
+    }
+    *o = 0;
+    return buf;
+}
 /* vu_shortest's text for a normal v, or NULL to leave it to printf */
 static const char *vu_shortest_fast(double v, char *buf) {
     bool neg = v < 0;

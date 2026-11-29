@@ -51,4 +51,4 @@ static bool vin_line(vu_str *out, vu_str *err) {
     }
 }
 
-static void vin_flush(void) { fflush(stdout); }
+static void vin_flush(void) { vu_oflush(); }

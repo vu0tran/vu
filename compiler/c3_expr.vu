@@ -431,9 +431,17 @@ fn str_build(var g: G, e: Node) -> CT:
   if all_text(e):
     let text = text_of(e)
     return CT("vu_str_lit(" + cstr(text) + ", {text.len})", "Str")
+  return str_build_to(&g, e, false)
+
+# print=true: the string is built in a buffer on the stack (a Str that grows onto the heap only past
+# VU_PRINT_BUF bytes) and printed (vu_print_tmp), and the code is a statement
+fn str_build_to(var g: G, e: Node, print: Bool) -> CT:
   let tv = tmp(&g)
   var sl: [Str] = []
-  sl.push("vu_str " + tv + " = {{0}};")
+  if print:
+    let sb = tmp(&g)
+    sl.push("uint8_t " + sb + "[VU_PRINT_BUF]; vu_str " + tv + " = {{" + sb + ", 0, -VU_PRINT_BUF - 1}};")
+  else: sl.push("vu_str " + tv + " = {{0}};")
   for part in e.kids:
     if part.k == "text":
       sl.push("vu_str_cat_bytes(&" + tv + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
@@ -447,11 +455,8 @@ fn str_build(var g: G, e: Node) -> CT:
       sl.push(r.code + ";")
     else:
       let fo = fmt_one(&g, x, part)
-      if fo.code == "%lld":
-        # a plain {n}: digits without printf
-        sl.push("vu_str_cat_int(&" + tv + ", " + fo.ty + ");")
-      else:
-        sl.push("vu_str_catf(&" + tv + ", " + cstr(fo.code) + ", " + fo.ty + ");")
+      sl.push(fmt_cat(tv, fo.code, fo.ty))
+  if print: return CT("({{ " + join(sl, " ") + " vu_print_tmp(&" + tv + "); }})", "~void")
   return CT("({{ " + join(sl, " ") + " " + tv + "; }})", "Str")
 
 # a + b + c + ...: the operands of a chain of Str +, left to right, when every one is a Str (else
@@ -650,7 +655,12 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
       if et == "Str":
         test = "vu_str_eq(&" + lv + "->data[" + iv + "], " + xv + ")"
         xdecl = "const vu_str *" + xv + " = &(" + xb.code + ");"
-      let scan = "({{ const " + ct(g, bm.ty) + " *" + lv + " = &(" + bm.code + "); " + xdecl + " bool " + fv + " = false; for (int64_t " + iv + " = 0; " + iv + " < " + lv + "->len; " + iv + "++) if (" + test + ") {{ " + fv + " = true; break; }} " + fv + "; }})"
+      var scan = "({{ const " + ct(g, bm.ty) + " *" + lv + " = &(" + bm.code + "); " + xdecl + " bool " + fv + " = false; for (int64_t " + iv + " = 0; " + iv + " < " + lv + "->len; " + iv + "++) if (" + test + ") {{ " + fv + " = true; break; }} " + fv + "; }})"
+      # (numbers: a scan the C compiler vectorizes, vu_has_i64 / vu_has_f64)
+      if et == "Int" or et == "Float":
+        var f = "vu_has_i64"
+        if et == "Float": f = "vu_has_f64"
+        scan = "({{ const " + ct(g, bm.ty) + " *" + lv + " = &(" + bm.code + "); " + xdecl + " " + f + "(" + lv + "->data, " + lv + "->len, " + xv + "); }})"
       let li = bw_end(&g, e.kids[0], xb, scan, "Bool")
       return bw_end(&g, e.kids[1], bm, li.code, li.ty)
     if tkind(g, bm.ty) != "map": err(g, e.line, "'in' checks whether a key is in a map, an element in a list, or a Str inside a Str; this is " + tn(bm.ty))
@@ -1020,7 +1030,7 @@ fn throw_code(var g: G, call: Node, expect: Str) -> CT:
       if a.kids[0].name == "rstrip": l = "0"
       if a.kids[0].name == "lstrip": rr = "0"
       let sv = tmp(&g)
-      let code = "({{ vu_str " + sv + " = vu_strip_view(&" + b.code + ", " + l + ", " + rr + "); " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "(&" + sv + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
+      let code = "({{ vu_str " + sv + " = vu_strip_view(&" + b.code + ", NULL, " + l + ", " + rr + "); " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "(&" + sv + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
       return bw_end(&g, recv, b, code, rt)
     let b = bw_begin(&g, a, "")
     let code = "({{ " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "(&" + b.code + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"

@@ -1,0 +1,24 @@
+# attack: index slots are 32 bits (an entry's number below the slot count, the hash's top bits above it); heavy churn of adds and removes, regrowth at every size, Int and Str keys and order after compaction must match a Python dict
+# expect: output 86667 24000 -1534468286267760812 283990
+fn main():
+  var m: {Int: Int} = {}
+  var s: {Str: Int} = {}
+  var h = 0
+  for round in 0..6:
+    let base = round * 40000
+    for i in 0..60000:
+      m[base + i] = i
+      if i % 5 == round % 5: s["k{base + i}"] = i
+    for i in 0..60000:
+      if (i * 7 + round) % 3 != 0:
+        m.remove(base + i)
+        s.remove("k{base + i}")
+    var t = 0
+    for k, v in m: t = t *% 31 +% k *% 3 +% v
+    for k, v in s: t = t *% 17 +% k.len +% v
+    h = h *% 1000003 +% t +% m.len *% 7 +% s.len
+  var probe = 0
+  for i in 0..300000:
+    if i in m: probe += m[i] % 7
+    if "k{i}" in s: probe += 1
+  print("{m.len} {s.len} {h} {probe}")

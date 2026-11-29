@@ -1,0 +1,30 @@
+# intmap: a {Int: Int} map: count N pseudo-random keys, look N others up, remove some, add more,
+# and total what's left (in any order).
+#   intmap 2000000
+fn next(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s >>> 33
+
+fn main():
+  let n = arg(1, 2000000)
+  var seed = 7
+  var counts: {Int: Int} = {}
+  for i in 0..n:
+    let k = next(&seed) % (n / 2)
+    counts[k] = counts.get(k, 0) + 1
+  var hits = 0
+  for i in 0..n:
+    let k = next(&seed) % n
+    if k in counts: hits += counts[k]
+  var removed = 0
+  for i in 0..n / 2:
+    if counts.get(i, 0) % 2 == 1:
+      counts.remove(i)
+      removed += 1
+  for i in 0..n / 4: counts[n + i] = i
+  var total = 0
+  var keys = 0
+  for k, v in counts:
+    total += v
+    keys = keys ^ k
+  print("{counts.len} keys, {hits} hits, {removed} removed, total {total}, xor {keys}")

@@ -1,0 +1,26 @@
+# wordfreq: count the words of a text file (lowercased, commas stripped) in a {Str: Int}, then
+# list the most common. Hash-map heavy with short string keys.
+#   wordfreq words.txt
+type WC:
+  w: Str
+  n: Int
+
+fn main(fs: Fs) throws:
+  let text = fs.read(arg(1, "words.txt"))?
+  var counts: {Str: Int} = {}
+  var total = 0
+  for w in text.split():
+    let k = w.lower().strip(",")
+    counts[k] = counts.get(k, 0) + 1
+    total += 1
+  var list: [WC] = []
+  for k, n in counts: list.push(WC(k + "", n))
+  list.sort(by: fn(a, b) => a.n > b.n or (a.n == b.n and a.w < b.w))
+  print("{total} words, {counts.len} distinct")
+  var i = 0
+  while i < 15 and i < list.len:
+    print("{list[i].w} {list[i].n}")
+    i += 1
+  var h = 0
+  for e in list: h = h *% 31 +% e.n
+  print("checksum {h}")

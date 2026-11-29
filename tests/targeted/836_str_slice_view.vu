@@ -1,0 +1,75 @@
+# attack: let k = s[a..b] is a view of s's bytes; s changed, reassigned, moved, swapped, a field rewritten, a view of a view, a closure, a return, a map key, an own parameter and a loop must all see exactly the bytes k had when made
+# expect: output abc abcdefXYZ | ellzz | movedmoved-away | xy | lerightleft | fieldother | nestedest0 | clos!x | a2b1c1 | own.own | k1=v1,k2=v2 | []0 de
+type P:
+  name: Str
+  n: Int
+
+fn mid(s: Str) -> Str:
+  let k = s[1..3]
+  return k
+
+# (k + "" must copy the view: the text it views is freed when the call returns)
+fn tail2(s: Str) -> Str:
+  let k = s[s.len - 2..s.len]
+  return k + ""
+
+fn keep(own x: Str) -> Str:
+  return x + "."
+
+fn main():
+  var out = ""
+  var s = "abcdef"
+  let k = s[0..3]
+  s += "XYZ"
+  out += k + " " + s + " | "
+  var t = "hello"
+  let h = t[1..4]
+  t = "zz"
+  out += h + t + " | "
+  var xs: [Str] = []
+  let w = "moved-away"
+  let m = w[0..5]
+  xs.push(w)
+  out += m + xs[0] + " | "
+  out += mid("wxyz") + " | "
+  var a = "left"
+  var b = "right"
+  let l = a[0..2]
+  swap(&a, &b)
+  out += l + a + b + " | "
+  var p = P("field-name", 1)
+  let f = p.name[0..5]
+  p.name = "other"
+  out += f + p.name + " | "
+  var u = "nested-view"
+  let v1 = u[0..6]
+  let v2 = v1[1..4]
+  u = ""
+  out += v1 + v2 + "{u.len} | "
+  var c = "closure"
+  let cv = c[0..4]
+  let g = fn() => cv + "!"
+  c = "x"
+  out += g() + c + " | "
+  var counts: {Str: Int} = {}
+  let text = "aXbXaXcX"
+  for i in 0..4:
+    let key = text[i * 2..i * 2 + 1]
+    counts[key] = counts.get(key, 0) + 1
+  var ks = ""
+  for kk, n in counts: ks += kk + "{n}"
+  out += ks + " | "
+  let o = "ownership"
+  let ov = o[0..3]
+  out += keep(ov) + ov + " | "
+  var parts: [Str] = []
+  let line = "k1=v1;k2=v2"
+  for i in 0..2:
+    let piece = line[i * 6..i * 6 + 5]
+    parts.push(piece)
+  out += ",".join(parts) + " | "
+  var e = "e"
+  let ev = e[1..1]
+  e += "more"
+  out += "[" + ev + "]{ev.len} " + tail2("abc" + "de")
+  print(out)
