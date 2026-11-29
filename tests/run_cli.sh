@@ -42,7 +42,7 @@ out=$($VU run "$work/ok.vu" 5 2>&1)
 [ "$out" = "30" ]; check "run: arguments after the file go to the program" $? "out=[$out]"
 
 : > "$work/cc.log"; $VU build "$work/ok.vu" -o "$work/b" >/dev/null 2>&1
-grep -q -- '-O3' "$work/cc.log"; check "build: builds with -O3 by default" $? "cc=$(cat "$work/cc.log")"
+grep -q -- '-O3' "$work/cc.log" && grep -q -- '-fno-stack-protector' "$work/cc.log"; check "build: builds with -O3 (and no stack canaries) by default" $? "cc=$(cat "$work/cc.log")"
 
 : > "$work/cc.log"; $VU build "$work/ok.vu" --debug -o "$work/b" >/dev/null 2>&1
 grep -q -- '-O0' "$work/cc.log" && ! grep -q -- '-O3' "$work/cc.log"; check "build --debug: builds with -O0" $? "cc=$(cat "$work/cc.log")"
@@ -193,6 +193,26 @@ done
 for p in spawn par export glue_threads; do
   [ -s "$work/ot/$p.c" ] && ! grep -q '^#define VU_ONE_THREAD' "$work/ot/$p.c"; check "one thread: not for $p.vu" $? "$(head -1 "$work/ot/$p.c")"
 done
+
+# --pgo ARGS: built with counters, each training run (through sh: its own redirections win over the
+# discarded output), then built with the profile; the binary does what a plain build does
+mkdir -p "$work/pgo"
+printf 'fn main():\n  var t = 0\n  for i in 0..arg(1, 10) * 1000:\n    if i %% 3 == 0: t += i\n  print("{t}")\n' > "$work/pgo/p.vu"
+: > "$work/cc.log"; out=$(cd "$work/pgo" && $VU build p.vu -o p --pgo "5 > trained.txt" --pgo "7 >> trained.txt" 2>&1); rc=$?
+[ $rc -eq 0 ] && [ "$("$work/pgo/p" 4)" = 2667333 ] \
+  && [ "$(tr '\n' ' ' < "$work/pgo/trained.txt")" = "4165833 8167833 " ] \
+  && grep -q -- '-fprofile-generate=' "$work/cc.log" && grep -q -- '-fprofile-use=' "$work/cc.log" && grep -q -- '-O3' "$work/cc.log" \
+  && [ "$(ls "$work/pgo")" = "$(printf 'p\np.vu\ntrained.txt')" ]
+check "build --pgo: two training runs, then a binary built with their profile (and nothing left behind)" $? "rc=$rc out=[$out] trained=[$(cat "$work/pgo/trained.txt" 2>/dev/null)] files=[$(ls "$work/pgo" | tr '\n' ' ')] cc=$(cat "$work/cc.log")"
+out=$(cd "$work/pgo" && $VU build p.vu -o q --pgo "5; exit 127" 2>&1); rc=$?
+[ $rc -eq 3 ] && [ "$out" = 'vu: the training run --pgo "5; exit 127" failed (exit status 127)' ] && [ ! -e "$work/pgo/q" ]; check "build --pgo: a training run that fails stops the build" $? "rc=$rc out=[$out]"
+out=$(cd "$work/pgo" && $VU build p.vu -o q --pgo 5 --debug 2>&1); rc=$?
+[ $rc -eq 2 ] && case "$out" in "vu: --pgo makes an optimized binary"*) true ;; *) false ;; esac; check "build --pgo --debug: refused" $? "rc=$rc out=[$out]"
+# clang, where it's there with llvm-profdata (Linux; macOS's cc is clang, checked above)
+if [ "$(uname -s)" = Linux ] && command -v clang >/dev/null && { command -v llvm-profdata >/dev/null || command -v "llvm-profdata-$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -1)" >/dev/null; }; then
+  out=$(cd "$work/pgo" && CC=clang $VU build p.vu -o pc --pgo 5 2>&1); rc=$?
+  [ $rc -eq 0 ] && [ "$("$work/pgo/pc" 4)" = "$("$work/pgo/p" 4)" ]; check "build --pgo with clang (llvm-profdata)" $? "rc=$rc out=[$out]"
+fi
 
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]

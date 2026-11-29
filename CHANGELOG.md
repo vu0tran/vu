@@ -3728,3 +3728,107 @@ trees while main frees others), 836 (closures): nothing. tests/memory's programs
 RSS on macOS (they read /proc), stayed flat. Each round ran the matching targeted tests (under ASan,
 UBSan and the pool allocator) and CI on the branch; the full gate wasn't run (Linux only, shared
 machine). Linux speed not measured.
+
+### `vu build --pgo`: profile-guided builds
+
+`vu build FILE.vu --pgo "ARGS"` (repeatable) builds the program with counters
+(`-fprofile-generate`, `-fprofile-update=atomic` for threads), runs it once per `--pgo` with those
+arguments (through `sh` in the current folder, standard output discarded, so the arguments may hold
+their own redirections), and builds it again with the profile: clang's merged by `llvm-profdata`
+(the one clang names, Xcode's, `llvm-profdata-NN` or `llvm-profdata`), gcc's with
+`-fprofile-partial-training` (code the runs didn't reach stays optimized as usual). The C is the
+same, so the program behaves the same. A training run killed by a signal, or not found (status 126
+and up), stops the build; any other status is fine (a linter's 1). Not with `--debug`, `--profile`,
+the sanitizers, `--wasm` or `--lib`; the build is one C file (not split) and isn't kept in VU_CACHE.
+
+Measured (macOS arm64, Apple clang 21, instructions retired by `/usr/bin/time -l`, median of 5-7
+alternated runs on a machine other sessions loaded; wall is the median too), on inputs that weren't
+trained on: the compiler built with `--pgo "check ts/vlint.vu" --pgo "check knip/vknip.vu"`,
+checking itself 2.048 -> 1.665 G (-18.7%), 0.220 -> 0.191 s; checking golint/main.vu 4.556 -> 3.718 G
+(-18.4%), 0.511 -> 0.458 s; emitting vtsc's C 7.49 -> 6.26 G (-16.4%), 0.84 -> 0.75 s; binary 3.41 ->
+2.79 MB. vlint trained on ts/vtests, on ts/probes with one thread: 0.810 -> 0.718 G (-11.4%), 0.089 ->
+0.085 s; 14.2 -> 11.9 MB. Every output identical. Building takes longer: the compiler 83 s against
+37 s for one C file (two compiles and the runs), vlint 215 s against 167 s. On the six benchmark
+programs PGO doesn't pay: trained on smaller inputs, binary-trees +8.2% instructions, nsieve +18%,
+spectral-norm -8.7%, mandelbrot -4.1%, the rest within 1% (and the same when trained on the measured
+inputs), so it stays a choice, not the default. Also measured, not changed: `-fno-stack-protector`,
+`-fomit-frame-pointer`, `-fno-asynchronous-unwind-tables`, `-funroll-loops` and `-O2` change the
+benchmarks by under 1% (instructions) on this Mac, except -O2 fannkuch +1.6% and
+`-fomit-frame-pointer` binary-trees -4.5% instructions at the same time; gcc-14 instead of clang:
+binary-trees -39% (it inlines the recursion), spectral-norm +69%, nsieve +21%, fannkuch +10%, the
+compiler +14%.
+
+The releases use it: `packaging/release.sh` builds the compiler again with `--pgo` (checking vlint,
+vknip and vgolint's sources), keeps it only if its C is the seed's, and checks it runs a program;
+`packaging/tools/build.sh` builds vlint trained on ts/vtests. A macOS run of release.sh (armv8-a):
+the released compiler checking itself 2.041 -> 1.654 G (-18.9%), 0.202 -> 0.176 s, checking vtsc
+7.44 -> 6.22 G (-16.3%); the script took 162 s. Linux not run here (CI's release job runs it).
+`VU_PGO=1 compiler/build.sh` installs a profile-guided compiler (trained on checking vuc.vu alone:
+golint/main.vu checked with 17.9% fewer instructions, vtsc 15.5%); it isn't the default because the
+build took 102 s against 59 s (one run each, loaded machine).
+vjq is released profile-guided too, trained on jq's jq.test: man.test 7.44 -> 5.48 G (-26.4%), 0.54 ->
+0.41 s; `.` on 22 MB of generated JSON 4.47 -> 3.59 G (-19.7%), 0.35 -> 0.30 s; a select and join over
+it -13.8%; the five suites' results the same, and the packaged binary passes smoke.sh. Its build
+takes 17 s against 6 s.
+vsc too, trained on checking tests/*.sh (macOS: Homebrew's gcc-14, as its release build uses): the
+other scripts in the repository 0.264 -> 0.231 G (-12.5%), same output; smoke.sh passes. Its build
+takes 92 s against 9 s for the split one.
+And vgolint, trained on linting golint/tools: on a copy of Go 1.x's encoding packages 3.08 -> 2.62 G
+(-15.0%), 0.219 -> 0.187 s; with one job 2.64 -> 2.27 G (-13.8%); smoke.sh passes; 86 s to build
+against 11 s split. (On this Mac the packaging check that macOS binaries link only libSystem fails
+for vlint and vgolint before and after: Homebrew's libomp is installed here, so par loops link it.)
+
+### List literals: one reservation, the length set last
+
+A list literal `[a, b, c]` was a push per element; it's now room for all of them at once
+(`vu_litres`: the capacity the pushes would have reached, 4 elements at first and doubled, so the
+same buffer sizes come from the free lists), the elements stored in order, and the length set at the
+end. The C compiler then knows
+the list's length: in n-body, clang (macOS) didn't inline the five pushes (cost 340 against a
+threshold of 325), so it never learned there were five bodies; now it unrolls advance's loops over
+them. n-body 50M: 17.47 -> 15.17 G instructions (-13.2%), 2.09 -> 1.84 s; the other five benchmarks
+within 0.1%. gcc-14 on the same C: -4.1%. (Raising clang's inline threshold to 400 did the same for
+n-body, but only by accident, and made the compiler's binary 8% bigger.) Test 827 (Str, nested lists,
+structs owning Strs, Bools, optionals, calls that build lists inside a literal, pushes past the exact
+capacity, a literal in a loop): passes, ASan/UBSan/LSan clean, C audit clean.
+
+Found by measuring the compiler: the first version reserved exactly the literal's length, and the
+compiler then checked itself with 13% more instructions (a one-Bool list is a 1-byte buffer, which
+the free lists don't keep, so malloc and free each time; `[i, 2]` then pushed reallocated at once):
+a loop making `[i, 2]` (then a push), `["a", "b"]` and `[true]` took 1.23 G before, 2.03 G with
+that, and 0.53 G now (-57%); the compiler checking itself 2.049 -> 1.985 G (-3.1%).
+
+### Release builds without stack canaries; C compiler flags measured on Linux
+
+`bench/cflags.py` (run on CI's Linux runners by bench-cflags.yml: Ubuntu 24.04, gcc 13.3, clang 18.1,
+4 vCPUs, `perf stat -e instructions:u`, median of 5 alternated runs) built the six benchmarks' C and
+the compiler's own with each flag alone. On ARM64 (Neoverse-N2), against the current flags:
+`-fno-stack-protector` (Ubuntu's gcc defaults to `-fstack-protector-strong`): the compiler checking
+itself 2.171 -> 2.061 G (-5.1%), 0.418 -> 0.402 s; checking vlint.vu -4.4%, -2.9% time; the six
+benchmarks within 1% (instructions unchanged). `-fno-stack-clash-protection` alone: nothing;
+`-U_FORTIFY_SOURCE`: -2.2% but a 7% bigger binary; `-fno-plt`, `-no-pie`: -1 to -1.5% (PIE kept:
+Rust's binaries are PIE too). So release builds pass `-fno-stack-protector` (Vu checks every index;
+Rust's release builds have no canaries either) and keep the stack-clash probes (Rust has those).
+`-fno-wrapv`: nsieve -22 to -29% instructions with gcc (its `for j in a..m by i` loop: with wrapping
+defined, gcc keeps the overflow check of every step), the rest unchanged; not taken (the same can be
+had in the loop's C, and dropping -fwrapv would make any signed overflow in the runtime undefined).
+
+clang against gcc on Linux, the same C: the compiler checking itself -14.6% time (ARM) and -10.6%
+(x86), n-body -24% / -8%, spectral-norm -14% (ARM) but +91% (x86), binary-trees +45% / +48% (gcc
+inlines the recursion), fannkuch +9% (ARM). No default changes. Profile-guided, the compiler: gcc
+-10.5% time, clang -23.1% (ARM); vlint on ts/probes (one thread): gcc -11.5%, clang +1.4%; vjq
+man.test: gcc -19.6%, clang -19.0%. The shipped tools stay on gcc.
+The released compiler on Linux is built profile-guided with clang (the release workflow installs
+clang and llvm in its Ubuntu 22.04 container and sets VU_PGO_CC=clang; release.sh falls back to gcc
+if that fails). Checked here only on macOS (with Homebrew's clang 19 as VU_PGO_CC: built, C equal
+to the seed, runs a program); the Linux job runs at the next release. vknip isn't profile-guided:
+-7.7% instructions on a generated monorepo, but a training run under packaging/tools/build.sh hung
+(its Node.js host waiting) and `--pgo` has no time limit, so it was left out.
+
+Like with like, PGO on both (macOS, trained on the same smaller inputs; Rust with -C lto=fat,
+codegen-units=1, target-cpu=native; instructions): Vu plain / Vu PGO / Rust plain / Rust PGO,
+binary-trees 20.6 / 22.3 / 130.9 / 130.9 G, n-body 15.2 / 17.5 / 8.3 / 18.1 G, spectral-norm 53.1 /
+48.6 / 28.2 / 46.2 G, nsieve 4.12 / 4.88 / 3.59 / 4.01 G, fannkuch 15.1 / 14.9 / 13.3 / 12.5 G,
+mandelbrot 15.2 / 14.6 / 14.6 / 15.0 G. PGO hurts both languages' n-body (it undoes the unrolling)
+and Vu's nsieve and binary-trees; the benchmarks are compared without it.
+

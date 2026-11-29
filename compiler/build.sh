@@ -14,7 +14,15 @@ work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 ./vuc run ../tools/gen_runtime.vu || exit 1
 cat c1_front.vu c2_types.vu c3_expr.vu c3b_calls.vu c4_stmt.vu c5_build.vu c6_pkg.vu c7_fmt.vu runtime_gen.vu > vuc.vu
 ./vuc build vuc.vu --debug -o "$work/s1" || { echo "FAIL: the current compiler can't build vuc.vu"; exit 1; }
-"$work/s1" build vuc.vu -o "$work/s2" --emit-c "$work/2.c" || { echo "FAIL: stage 1 can't build vuc.vu"; exit 1; }
+# (VU_PGO=1: stage 2, the installed compiler, profile-guided, trained on checking vuc.vu: it checks
+# 16-19% faster, and the build takes about 40 s more (CHANGELOG.md, "vu build --pgo"). A C compiler
+# that can't do it gets the plain build. The releases' compiler is built that way.)
+pgo=""
+[ "${VU_PGO:-0}" = 1 ] && pgo="--pgo"
+"$work/s1" build vuc.vu -o "$work/s2" --emit-c "$work/2.c" ${pgo:+--pgo "check vuc.vu"} \
+  || { [ -n "$pgo" ] && echo "build.sh: the profile-guided build failed; building without it" \
+       && "$work/s1" build vuc.vu -o "$work/s2" --emit-c "$work/2.c"; } \
+  || { echo "FAIL: stage 1 can't build vuc.vu"; exit 1; }
 "$work/s2" build vuc.vu --debug -o "$work/s3" --emit-c "$work/3.c" || { echo "FAIL: stage 2 can't build vuc.vu"; exit 1; }
 if ! cmp -s "$work/2.c" "$work/3.c"; then echo "FAIL: no fixed point (stage 2 and stage 3 make different C)"; exit 1; fi
 cp "$work/s2" vuc.new && mv vuc.new vuc
