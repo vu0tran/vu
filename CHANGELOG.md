@@ -4362,3 +4362,22 @@ one thread (+33%); it wins n-body (-25% / -13%), csv (-18% / -22%), hof2 (-36% /
 (-35% / -17%), strbuild2 (-29% / -35%), grid (-18% / -49%), rays (-17%). A 3% mean with 40-50%
 losses on the allocation benchmarks: gcc stays the default on Linux, on both machines.
 
+### gcc and n-body's length copy (measured, nothing changed)
+
+gcc-14 (macOS ARM64, Vu's n-body C, 50M steps, instructions): 16.57 G, 1.94-1.99 s. Full peeling made
+bigger (`--param=max-completely-peeled-insns=2000 --param=max-completely-peel-times=16`, with or
+without `-funroll-loops`): 15.72 G but 2.47 s, the same as `#pragma GCC unroll` (-2.1%, 27% slower).
+`-fopt-info-loop-all`: gcc peels the j loops whose pass count it knows (3 and 4) but not the i loop
+around them ("inner-loop count not invariant"), and SLP vectorizes only pieces ("unsupported grouped
+load", "more than one data ref"); main's time loop is "multiple nested loops". The bodies stay in memory
+between steps: with the copy called directly (no length test in the loop) the same 16.57 G. Plain C
+written by hand (an array of structs on the heap or the stack) does no better with gcc-14: 15.31-15.56 G,
+1.70-1.77 s, against clang's 15.16 G before unrolling. So an optimize attribute can't get gcc there:
+no setting made it keep the five bodies in registers.
+
+The other way, by hand: the program built by gcc, but the length copy (fn_advance__len) in its own C
+file built by clang, linked together: 1.94 -> 1.55 s, 16.57 -> 13.57 G (clang for everything: 1.18 s,
+8.61 G; the copy is then called once a step instead of being inlined into main's loop, so the bodies
+are loaded and stored once a step). It works, but it needs both compilers and a split build that picks
+the C compiler per part; not built.
+
