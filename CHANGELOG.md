@@ -3588,9 +3588,12 @@ one gets every runtime check. Measured (1M elements, median of 5 alternated runs
 
 So 1.9-2.0 times idiomatic Rust, tied with Rust written by hand in the other layout, every check on.
 Memory is higher (121 MB against 79 for `soa2`): each field's list grows by doubling on its own, as
-the hand-written Rust's `Vec`s do. `VU_SOA=off` builds without it. Not yet: lists kept in struct
-fields (`World(ps: [P])`, the common case in larger programs), lists returned by functions, and
-programs whose modules call the main file's functions with such a list. Attack rounds: (1) every
+the hand-written Rust's `Vec`s do. `VU_SOA=off` builds without it. Lists kept in struct fields (`World(ps: [P])`, the common case in
+larger programs) are split too when the field's name is no other field's (so `w.ps` means that
+field wherever it's written), the struct isn't converted to JSON (its fields are seen by name), and
+`w` is written without calls: `soa3`, `soa2` with the particles in a World passed by `var`: 0.52 s,
+2.88 G -> **0.26 s**, 1.94 G; Rust, a `Vec<Particle>` in a struct, 0.51 s, 2.40 G. Not yet: lists
+returned by functions, and programs whose modules call the main file's functions with such a list. Attack rounds: (1) every
 rewritten use with every field type (targeted 1004), a gathered element read past the end (1005: the
 same message and line), a push while a for loop borrows the list (1006: still rejected), slices,
 sort, returned lists, struct fields, literals and function values keeping their structs as they are
@@ -3599,7 +3602,12 @@ functions reading the list, two split parameters, own parameters (1008): only my
 (3) a list indexed by its own field, stores between elements, pushing its own element, named
 arguments with defaults, early returns of elements (1009): the outputs were right, but the
 profitability rule counted a `return p` inside a loop as reading every field on every pass and
-didn't split; returns are no longer counted.
+didn't split; returns are no longer counted; (4) struct fields: built by position, by name and by
+default, through a var parameter and a list of the structs, passed on to a split parameter, stored
+whole, a JSON struct beside them (1013), through a Shared value, a local of the same name, a struct
+returned by a function, own parameters and swap (1014): found that a struct's own field declarations
+were counted as uses (nothing was split), fixed; and that one struct in JSON keeps every list of its
+element struct as it is (a struct is split everywhere or nowhere), kept so.
 
 **Splitting without the list (fusion), and without copies.** `for line in text.split("\n")` used
 to make a list of copies of every line before the loop started (Rust's `split` is a lazy iterator of

@@ -1,0 +1,47 @@
+# soa2 with the particles kept in a struct field (World), as larger programs keep them. Each step integrates positions (6 of the 10 fields), then sums kinetic energy (3 fields)
+# and counts the live ones (1 field). The list is split per field by the compiler.
+type Particle:
+  x, y, vx, vy, ax, ay, mass, charge: Float
+  alive: Bool
+  id: Int
+
+type World:
+  ps: [Particle]
+  time: Float
+
+fn integrate(var w: World, dt: Float):
+  for i in 0..w.ps.len:
+    w.ps[i].vx += w.ps[i].ax * dt
+    w.ps[i].vy += w.ps[i].ay * dt
+    w.ps[i].x += w.ps[i].vx * dt
+    w.ps[i].y += w.ps[i].vy * dt
+  w.time += dt
+
+fn energy(w: World) -> Float:
+  var e = 0.0
+  for p in w.ps:
+    e += 0.5 * p.mass * (p.vx * p.vx + p.vy * p.vy)
+  return e
+
+fn live(w: World) -> Int:
+  var n = 0
+  for i in 0..w.ps.len:
+    if w.ps[i].alive: n += 1
+  return n
+
+fn main():
+  let n = arg(1, 1000000)
+  let steps = arg(2, 100)
+  var w = World([], 0.0)
+  var seed = 42
+  for i in 0..n:
+    seed = seed *% 6364136223846793005 +% 1442695040888963407
+    let r = float((seed >>> 11) % 1000000) / 1000000.0
+    w.ps.push(Particle(r, 1.0 - r, 0.0, 0.0, r * 0.01, -r * 0.01, 1.0 + r, r - 0.5, i % 3 != 0, i))
+  var e = 0.0
+  var alive = 0
+  for s in 0..steps:
+    integrate(&w, 0.01)
+    e += energy(w)
+    alive += live(w)
+  print("{e:.6} {alive}")

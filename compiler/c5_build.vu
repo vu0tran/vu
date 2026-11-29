@@ -1557,7 +1557,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   # lists of plain structs kept as a list per field (c4b_soa.vu): the program as written has passed
   # every check above; the rewritten one is checked and generated again
   if soa and check_report == "":
-    let items2 = soa_rewrite(items)
+    let items2 = soa_rewrite(items, copy_strs(g.jtypes))
     if items2.len > 0:
       var files2: [Ctx] = []
       for f in g.files: files2.push(Ctx(f.path + "", copy_strs(f.lines), f.json))

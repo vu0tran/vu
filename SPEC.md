@@ -63,7 +63,9 @@ fields, a list of it (`var ps: [P] = []`, or a parameter `ps: [P]`) is stored as
 when every use of it is one of: `ps[i].x` (read, assigned, `+=`...), `ps[i]` read whole or assigned
 whole, `ps.len`, `ps.push(p)`, `ps.pop()`, `ps.reserve(n)` and `ps.truncate(n)` as statements,
 `for p in ps`, and passing `ps` (or `&ps`) to a function of the main file whose parameter is such a
-list. A loop over `ps[i].x` then reads only the `x` values, one after another (the layout C and Rust
+list, and when no loop reads most of each element's fields (then one list is faster). A struct field
+`ps: [P]` (whose name no other field has, in a struct not converted to JSON) can be split the same
+way, used as `w.ps` in those forms, with `World(ps: [])` or a split list to build it. A loop over `ps[i].x` then reads only the `x` values, one after another (the layout C and Rust
 programs write by hand as "struct of arrays"). The program behaves the same either way: the same
 checks and messages, the same results. Any other use (a slice, a sort, `in`, JSON, a list returned
 or kept in a struct field, a closure value taking it) keeps that struct's lists as they are.
