@@ -1,0 +1,47 @@
+# attack: a key put back in a dense map (its bucket gets a second order entry and the index of live entries starts), then the range grows down and up with that index in place, then hashed for good; and a map flooded with colliding keys, emptied, then given dense keys
+# expect: output 658950229537629183 1001,1002,1003, 3101 3252674939302441100 1002,1003,1004, -1 3009 1769236631368158457 0,1,2,
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn digest(m: {Int: Int}) -> Int:
+  var h = 0
+  for k, v in m:
+    h = mix(mix(h, k), v)
+  return h
+
+fn first(m: {Int: Int}, n: Int) -> Str:
+  var out = ""
+  var c = 0
+  for k in m:
+    if c < n: out += "{k},"
+    c += 1
+  return out
+
+fn main():
+  # a key put back (the order list gets a second entry for its bucket), then the range grows down and
+  # up with that in place, then more keys put back, then hashed for good
+  var m: {Int: Int} = {}
+  for i in 1000..2000: m[i] = i
+  m.remove(1500)
+  m[1500] = -1
+  for i in 0..1000: m[999 - i] = i
+  for i in 0..500: m[-1 - i] = i
+  for i in 2000..2600: m[i] = i
+  for i in 0..300:
+    m.remove(i * 7 - 400)
+    m[i * 7 - 400] = i
+  let a = digest(m)
+  let fa = first(m, 3)
+  m[1 << 50] = 5
+  for i in 0..100:
+    m.remove(i * 11)
+    m[i * 11] = -i
+  # keys that collide in the fast hash first (hashed with the stronger mix from then on), all
+  # removed, then dense keys: the map becomes dense, then hashed again
+  var s: {Int: Int} = {}
+  for i in 0..5000: s[i << 32] = i
+  for i in 0..5000: s.remove(i << 32)
+  for i in 0..3000: s[i] = i
+  for i in 0..10: s[(i + 1) << 33] = i
+  s.remove(17)
+  print("{a} {fa} {m.len} {digest(m)} {first(m, 3)} {m[1500]} {s.len} {digest(s)} {first(s, 3)}")
