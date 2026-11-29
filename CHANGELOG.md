@@ -3536,3 +3536,91 @@ DYLD_INSERT_LIBRARIES; 300 us): the job 172.9 -> 131.0 s. The JS host's 67 ms be
 (`node --version` for the snapshot, then the host) is on the critical path only of the smallest
 invocations and wasn't cut (ts/NOTES.md says why). The job's 176 outputs and 88 exit codes, --batch's,
 the probes, vtest and batch_test as before.
+
+## Round 35: the library against Rust (speed-runtime)
+
+A benchmark set beyond bench/'s six, for the runtime: `bench/lib/NAME.vu` with an idiomatic Rust
+twin `NAME.rs` (std only), run by `bench/lib/bench.py`, which checks that the outputs are the same
+bytes, then alternates runs and prints the median wall time and instructions retired (macOS
+`/usr/bin/time -l`). Every Rust program with a HashMap is also built with FxHash written inline
+(`fxhash.rs.in`, the `fx` column), since that's what a performance-minded Rust program uses.
+Inputs come from `gen.py` (60 MB of words, a 2M-line CSV, 25M bases of FASTA). Measured on an
+Apple-silicon Mac shared with three other agents' builds: instructions are the steady number, wall
+times are medians of 3 to 5 alternated runs and moved by 10-20% with the load. Instruction counts
+also moved by up to 13% between builds of the same source for wordfreq (code layout, and the
+per-run hash key); the numbers below are single builds.
+
+| benchmark | Vu before | Vu after | Rust (SipHash) | Rust FxHash | after/Rust | wall after/Rust |
+|---|---|---|---|---|---|---|
+| wordfreq | 11.23G | 4.07G | 7.95G | 7.01G | 0.51 | 0.62 |
+| knucleotide | 49.52G | 16.63G | 20.91G | 16.70G | 0.80 | 0.82 |
+| revcomp | 1.29G | 0.86G | 0.65G | | 1.32 | 1.71 |
+| lines | 3.40G | 2.38G | 7.05G | 6.84G | 0.34 | 0.41 |
+| sort | 5.41G | 2.77G | 5.51G | | 0.50 | 0.66 |
+| strings | 2.08G | 1.43G | 2.79G | | 0.51 | 0.62 |
+| numfmt | 12.59G | 5.34G | 15.36G | | 0.35 | 0.33 |
+| json | 4.54G | 2.61G | 5.13G | | 0.51 | 0.52 |
+| fasta | 2.87G | 1.93G | 2.38G | | 0.81 | 0.97 |
+| intmap | 0.53G | 0.51G | 0.92G | 0.35G | 0.55 | 0.78 |
+| textops | 5.70G | 4.14G | 10.18G | 9.94G | 0.41 | 0.55 |
+
+(intmap and textops were added later; their "before" is the first measurement, after the map
+change.) Against FxHash Rust, Vu still loses intmap (1.46x the instructions, about 2x the wall
+time: an insertion-ordered map reads an index slot and then an entry, hashbrown one group and
+one bucket) and ties knucleotide; revcomp's and fasta's remaining gap is the loops' bounds and
+overflow checks (another round's area).
+
+What changed, each measured alone (commit messages have the details):
+- Maps: index slots carry part of the hash, so a probe reads an entry only when it matches; one
+  hash per insert; `m[k] = m.get(k, d) + x` is one lookup (`vu_mslot`); Str keys hash with a keyed
+  multiply-mix (`vu_fhash`) and a map switches to SipHash for good when an insert probes past 96
+  slots (flooding still can't slow a map; SPEC says so); slots are 4 bytes (the entry number in
+  log2(slots) bits); maps hash from 9 entries (scanned up to 16 before). knucleotide 49.5G ->
+  16.6G.
+- Sorting: radix sorts for Int, Float, Byte, Bool and Str lists and for `sort(key:)` (the key
+  computed once per element), all stable; `sort(by:)` written out per element type so the
+  comparison inlines, with insertion runs, cache-sized blocks and a branchless merge. Each sort of
+  1M, timed alone: Ints 6.3 ms (Rust sort_unstable 12.3), Strs 23 ms (Rust 145), key 20 ms (Rust
+  29), by about 255 ms (Rust 200-250).
+- Strings without copies: `for w in s.split()`, `s.chars()` and `s.codes()` loops take one piece
+  at a time, each a view of s; `let x = s[a..b]`, `let x = s.strip()` and `let parts = s.split(sep)`
+  are views of s, copied only if s changes or (the list) is moved, through the soft views `let x =
+  s` already had. A view has cap -1 (cap 0 is static text, which `s + ""` returns as it is).
+  `x.strip()` of a temporary strips in its own buffer. wordfreq 414 MB -> 69 MB resident.
+- Text: upper()/lower() 8 ASCII bytes at a time, count() of one byte, join, char_count, short
+  strings compared with overlapping loads, short slices copied without memcpy calls, SipHash's
+  tail without a byte loop.
+- Output: every interpolation is written by the runtime's own writers (`{x:.N}` exactly as printf
+  rounds, from the 128-bit powers of ten, printf for the cases too close to call); print builds its
+  line on the stack and stdout goes through a 64 KB buffer of Vu's own (macOS's fwrite is about 420
+  instructions a call). 4M `print("{i}")`: 3.38G -> 0.84G instructions (Rust's BufWriter 1.26G).
+- JSON: field names read as views, pieces appended inline, Ints without snprintf, and up to 18
+  digits read without a check per digit.
+- Lists: push inlined, its growth out of line (revcomp 1.30G -> 0.86G, fasta 2.88G -> 1.93G).
+
+Tried and not kept: vu_str_cat_bytes inlined everywhere (wordfreq +6%, lines +12%, textops +6%,
+the compiler's own C compile much slower); a map remembering its last lookup's entry (intmap +30%
+instructions, textops +8%); reserving an interpolation's estimated size up front (numfmt +2%);
+a map design with values in the index slots (a C model was 25-40% slower: bigger slots); a 0.5 load factor
+(7% faster in the C model, at twice the index memory); `vu_grow` marked cold (nsieve 7% slower:
+clang stopped inlining the function that builds `[true] * n`).
+
+Attack rounds. 1: targeted 827-829 (the counting idiom against two lookups, its overflow, index
+tags with removes and re-adds): nothing. 2: 830 (radix sorts against Python's sorted: extreme Ints,
+-0.0 against 0.0 and NaNs both ways, zero bytes, prefixes past 8, 16 and 256 bytes, all-equal
+keys): nothing. 3: 831, 835 (lazy split/chars/codes: break, continue, return, loops that change
+their string, bad UTF-8): nothing then; 836 (slice views) found the real bug: views were cap 0, and
+`s + ""` returns static text as it is, so the compiler, built by itself with slice views, lost
+generic instances (`n + ""` keys); the chars() views and JSON field names had the same hole. Views
+are cap -1 since, and 835, 836 and 838 keep a view past its source under ASan. 4: 833 (formatting
+against printf and Python: ties, values a hair from a half, every precision to 17, 20,000 random
+values, widths, zero padding), 834 (every short slice at every offset), 837 (split lists moved,
+returned, sorted, s changed), 838 (strip views), 839 (SWAR case mapping at every offset), 840 (Int
+digits), 841 (map churn across every regrowth), all against Python: nothing. 5: CI (Linux x86-64)
+found LeakSanitizer reporting `[v]` leaked when `[v] * n` panicked, once push was inlined; it's
+freed before the panic now. The forced-SipHash path was checked by building the map tests' C with
+VU_MPROBE 0, 1 and 3 under ASan and UBSan. On this Mac: targeted 835 of 835, run_text 6000,
+run_json 97 (leak checks off), run_mcp 3 x 986 answers, run_mt 37 of 44 (the 7 need OpenMP in
+clang, which Apple's lacks), run_cli 46 of 47 (`--static`), run_tools 30 of 31 (vu-* dirs left in
+a TMPDIR other builds share). bench/'s six against main's compiler: the same output, instructions
+within 1.5%, nsieve 3% fewer. Not run here: the full gate.
