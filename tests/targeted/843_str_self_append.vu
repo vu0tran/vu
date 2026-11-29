@@ -1,0 +1,20 @@
+# attack: s = s + a + b is compiled as s += a + b (no copy of s each time); s on both sides, prepending, interpolations that read s, var parameters, a loop of 100000 appends and chains of literals must give the same strings as before
+# expect: output 200000 ababab <xx-xx>7!?2 q012345678901 cdd
+fn grow(var t: Str, n: Int):
+  for i in 0..n: t = t + "{i % 10}"
+
+fn main():
+  var s = ""
+  for i in 0..100000: s = s + "ab"
+  var a = "x"
+  a = a + a
+  a = a + "-" + a
+  a = "<" + a + ">"
+  a = a + "{a.len}"
+  a = a + "!" + "?" + "{1 + 1}"
+  var b = "q"
+  grow(&b, 12)
+  var c = "c"
+  let d = "d"
+  c = c + d + d
+  print("{s.len} " + s[0..6] + " " + a + " " + b + " " + c)
