@@ -226,6 +226,8 @@ type G:
   ety_on: Bool = false      # record every expression's type in ety (for the struct-of-arrays rewrite)
   ety: {Int: Str} = {}
   split_views: {Int: Bool} = {}
+  stack_lets: {Int: Bool} = {}  # let/var node id -> its list lives on the stack (stack_list_ok)
+  stack_vars: {Int: Bool} = {}  # variable index -> a list on the stack: never dropped
   slice_views: {Int: Bool} = {} # s[a..b] node id -> read where it is (slice_view_ok) # split call node id -> its pieces may point into the text (stmts)
   # interfaces: each implementing function is an ordinary function named <interface fn>__impl__<type's
   # mg> (geo__area__impl__S_Circle); a value of the interface's type is a D_<name>: the value on the heap and the
@@ -1734,7 +1736,7 @@ fn emit_drops_from(var g: G, first: Int):
     var j = order.len - 1
     while j >= 0:
       let v = order[j]
-      if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes":
+      if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes" and not (v in g.stack_vars):
         emit(&g, drop_code(g, g.vars[v].ty, g.vars[v].cname))
       j -= 1
     i -= 1
@@ -1743,7 +1745,7 @@ fn emit_drops_scope(var g: G, sc: Scope):
   var j = sc.order.len - 1
   while j >= 0:
     let v = sc.order[j]
-    if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes":
+    if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes" and not (v in g.stack_vars):
       emit(&g, drop_code(g, g.vars[v].ty, g.vars[v].cname))
     j -= 1
 

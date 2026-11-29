@@ -2104,6 +2104,8 @@ type G:
   ety_on: Bool = false      # record every expression's type in ety (for the struct-of-arrays rewrite)
   ety: {Int: Str} = {}
   split_views: {Int: Bool} = {}
+  stack_lets: {Int: Bool} = {}  # let/var node id -> its list lives on the stack (stack_list_ok)
+  stack_vars: {Int: Bool} = {}  # variable index -> a list on the stack: never dropped
   slice_views: {Int: Bool} = {} # s[a..b] node id -> read where it is (slice_view_ok) # split call node id -> its pieces may point into the text (stmts)
   # interfaces: each implementing function is an ordinary function named <interface fn>__impl__<type's
   # mg> (geo__area__impl__S_Circle); a value of the interface's type is a D_<name>: the value on the heap and the
@@ -3612,7 +3614,7 @@ fn emit_drops_from(var g: G, first: Int):
     var j = order.len - 1
     while j >= 0:
       let v = order[j]
-      if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes":
+      if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes" and not (v in g.stack_vars):
         emit(&g, drop_code(g, g.vars[v].ty, g.vars[v].cname))
       j -= 1
     i -= 1
@@ -3621,7 +3623,7 @@ fn emit_drops_scope(var g: G, sc: Scope):
   var j = sc.order.len - 1
   while j >= 0:
     let v = sc.order[j]
-    if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes":
+    if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes" and not (v in g.stack_vars):
       emit(&g, drop_code(g, g.vars[v].ty, g.vars[v].cname))
     j -= 1
 
@@ -7763,7 +7765,7 @@ fn run_block(var g: G, b: Node) -> Bool:
     var j = order.len - 1
     while j >= 0:
       let v = order[j]
-      if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes":
+      if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes" and not (v in g.stack_vars):
         emit(&g, drop_code(g, g.vars[v].ty, g.vars[v].cname))
       j -= 1
   let sc = g.scopes.pop()
@@ -7871,6 +7873,7 @@ fn stmts(var g: G, b: Node) -> Bool:
       if tail: break
       err(g, st.line, "unreachable code (the code before it always returns, breaks, or continues)")
     g.rest[g.rest.len - 1].idx = i
+    if stack_list_ok(&g, b, i): g.stack_lets[st.id] = true
     if need:
       var counts: {Str: Int} = {}
       count_names(st, &counts)
@@ -8335,6 +8338,7 @@ fn s_let(var g: G, n: Node) -> Bool:
   var ty = ""
   if n.ty != "": ty = resolve(&g, n.ty, n.line)
   let e = n.kids[0]
+  if n.id in g.stack_lets and stack_let(&g, n, ty): return false
   if e.k == "lambda":
     var lc = g_lambda(&g, e, ty)
     if tkind(g, lc.ty) == "lfn":
@@ -10223,6 +10227,116 @@ fn has_word(t: Str, w: Str) -> Bool:
     if before and after: return true
     i = t.find(w, i + 1)
   return false
+
+# ---- lists on the stack
+# `var w = [v] * N` or `let w = [a, b, ...]` (N a literal, plain elements, at most 4 KB) whose name the
+# rest of its block uses only as w[i] (read, written, &w[i]), w.len, for x in w, w.sort/swap, an
+# argument to a read-only parameter of a named function, and inside borrowing closures: nothing can
+# change its length, move it, keep it or outlive the block, so its elements live in a C array on the
+# stack (the list's header points at them) and it is never freed. C compilers then keep such a list
+# in registers (bench/design/tmplist: a list made per pass of a loop), as LLVM does with Rust's
+# vec![...] whose allocation it can see through; Vu's own allocator it can't.
+fn stack_list_ok(var g: G, b: Node, i: Int) -> Bool:
+  let st = b.kids[i]
+  if st.k != "let" or st.kids.len != 1: return false
+  let e = st.kids[0]
+  var n = 0
+  if e.k == "bin" and e.op == "*" and e.kids[0].k == "list" and e.kids[0].kids.len == 1 and e.kids[1].k == "int":
+    n = e.kids[1].ival
+  elif e.k == "list" and e.kids.len > 0: n = e.kids.len
+  else: return false
+  if n <= 0 or n > 512: return false
+  # (the elements literals, so the type is known without generating anything)
+  var elems: [Node] = []
+  if e.k == "bin": elems.push(copy_node(e.kids[0].kids[0]))
+  else:
+    for x in e.kids: elems.push(copy_node(x))
+  let et = stack_elem_type(st.ty, elems)
+  if et == "": return false
+  for j in i + 1..b.kids.len:
+    if not stack_uses_ok(g, b.kids[j], st.name): return false
+  return true
+
+# The element type of a list of literals (or the one written: let w: [Float] = [0] * 8), or "".
+fn stack_elem_type(ty: Str, elems: [Node]) -> Str:
+  if ty != "":
+    if ty == "[Int]" or ty == "[Float]" or ty == "[Byte]" or ty == "[Bool]": return ty[1..ty.len - 1]
+    return ""
+  var et = ""
+  for x in elems:
+    var t = ""
+    if x.k == "int" and not x.big: t = "Int"
+    elif x.k == "float": t = "Float"
+    elif x.k == "bool": t = "Bool"
+    elif x.k == "char": t = "Byte"
+    else: return ""
+    if et != "" and et != t: return ""
+    et = t
+  return et
+
+fn stack_uses_ok(g: G, e: Node, w: Str) -> Bool:
+  if e.k == "name" and e.name == w: return false
+  if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "param") and (e.name == w or e.name2 == w): return false
+  if e.k == "lambda" and e.flag2 and mentions_name(e, w): return false
+  if (e.k == "fnstmt" or e.k == "spawn") and mentions_name(e, w): return false
+  if e.k == "index" and e.kids[0].k == "name" and e.kids[0].name == w: return stack_uses_ok(g, e.kids[1], w)
+  if e.k == "field" and e.name == "len" and e.kids[0].k == "name" and e.kids[0].name == w: return true
+  if e.k == "each" and e.kids[0].k == "name" and e.kids[0].name == w:
+    for k in 1..e.kids.len:
+      if not stack_uses_ok(g, e.kids[k], w): return false
+    return true
+  if e.k == "call" and e.kids[0].k == "field" and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name == w:
+    let m = e.kids[0].name
+    if m != "sort" and m != "swap" and m != "copy_within": return false
+    for k in 1..e.kids.len:
+      if not stack_uses_ok(g, e.kids[k], w): return false
+    return true
+  if e.k == "call" and e.kids[0].k == "name" and e.kids[0].name in g.fns and not (e.kids[0].name in g.gfn_nodes):
+    let ps = g.fns[e.kids[0].name].params
+    for k in 1..e.kids.len:
+      let a = e.kids[k]
+      if a.kids.len == 1 and a.kids[0].k == "name" and a.kids[0].name == w:
+        if k - 1 >= ps.len or ps[k - 1].is_var or ps[k - 1].is_own: return false
+        continue
+      if not stack_uses_ok(g, a, w): return false
+    return true
+  for k in e.kids:
+    if not stack_uses_ok(g, k, w): return false
+  return true
+
+# The stack form of such a let (false: not this time, the ordinary path makes it).
+fn stack_let(var g: G, n: Node, ty: Str) -> Bool:
+  let e = n.kids[0]
+  var elems: [Node] = []
+  if e.k == "bin": elems.push(copy_node(e.kids[0].kids[0]))
+  else:
+    for x in e.kids: elems.push(copy_node(x))
+  let et = stack_elem_type(n.ty, elems)
+  if et == "": return false
+  let lt = reg(&g, "[" + et + "]")
+  let ec = ct(g, et)
+  let sb = tmp(&g)
+  if e.k == "bin":
+    let cnt = e.kids[1].ival
+    let v = value(&g, e.kids[0].kids[0], et)
+    let tv = tmp(&g)
+    emit(&g, ec + " " + tv + " = " + v.code + "; " + ec + " " + sb + "[{cnt}]; for (int64_t vu_k = 0; vu_k < {cnt}; vu_k++) " + sb + "[vu_k] = " + tv + ";")
+    n_stack_decl(&g, n, lt, sb, cnt)
+    return true
+  var codes: [Str] = []
+  for x in e.kids:
+    let c = value(&g, x, et)
+    codes.push(c.code + "")
+  emit(&g, ec + " " + sb + "[{codes.len}] = {{" + join(codes, ", ") + "}};")
+  n_stack_decl(&g, n, lt, sb, codes.len)
+  return true
+
+fn n_stack_decl(var g: G, n: Node, lt: Str, sb: Str, cnt: Int):
+  let cname = var_cname(&g, n.name)
+  let v = new_var(&g, n.name, lt, cname, "local", n.flag, false, n.line)
+  declare(&g, v)
+  g.stack_vars[v] = true
+  emit(&g, ct(g, lt) + " " + cname + " = {{ " + sb + ", {cnt}, {cnt} }};")
 # ============================================================================ struct-of-arrays lists
 #
 # A list of a plain struct (`type P: x, y: Float`, only Int, Float, Bool and Byte fields) may be kept

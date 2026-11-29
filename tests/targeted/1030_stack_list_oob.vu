@@ -1,0 +1,9 @@
+# attack: a list on the stack read past its end: the same bounds check and message as a list on the heap
+# expect: panic index 8 out of bounds for a list of length 8
+fn main():
+  var t = 0
+  for i in 0..3:
+    var w = [1] * 8
+    w[i] = 5
+    t += w[i + arg(1, 6) + 0 * i]
+  print("{t}")

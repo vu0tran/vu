@@ -4052,3 +4052,36 @@ Vu 10.3 G, Rust 7.1 G). What's left of the chunk function's extra checks (the ot
 still have their signed-overflow flags) and the gap to Rust are the overflow checks on `a(i, j)`'s
 arithmetic, for range proofs at the Vu level. par_map and soa_par unchanged. Touches only the par
 branch of s_range in c4_stmt.vu.
+
+**The next multiplier, weighed (design round 4).** Four candidates, measured where it was cheap:
+
+- *Compile-time evaluation of pure functions on constant arguments.* Vu functions without
+  capabilities, prints or panics are pure, so `let table = crc_table()` could be computed at compile
+  time. But the benchmarks and most programs read their inputs, a table built once at startup costs
+  microseconds, and Rust's `const fn` covers the table case. Small; not built.
+- *Fusing list building with its consumer.* Vu has no comprehensions, and Rust's iterator chains
+  already fuse, so this is parity at best (the split loops were the case where Vu materialized and
+  Rust didn't, and they're done).
+- *Memoizing a pure recursive function the programmer marks.* It changes the algorithm, not the
+  constant factor, so it doesn't compare fairly with Rust; and a hand-written HashMap memo in Rust is a
+  few lines. Vu's `Memo` already covers the shared case.
+- *Escape analysis: short-lived lists on the stack.* Measured first (`bench/design/tmplist`: a list
+  of 8 made, filled and read on every pass of a loop): Vu 2.43 G instructions, 0.11 s; Rust with
+  `vec![0; 8]` 0.54 G, 0.04 s, the same as Rust with a stack array (0.53 G): LLVM sees through Rust's
+  allocator and keeps the vector in registers, but not through Vu's (its free lists). Hoisting the
+  list out of the loop by hand gives 0.67 G, so the allocation, the copy-in and the free cost 180
+  instructions a pass. Built:
+
+**Lists on the stack.** `var w = [v] * N` or `let w = [a, b, ...]` (N a literal up to 512, elements
+literals of Int, Float, Byte or Bool) whose name the rest of its block uses only as `w[i]` (read,
+written, `&w[i]`), `w.len`, `for x in w`, `w.sort()`/`w.swap()`/`w.copy_within()`, an argument to a
+read-only parameter of a named function, or inside a borrowing closure: nothing can change its length,
+move it, keep it or outlive the block, so its elements are a C array on the stack (the list's header
+points at them) and it is never freed. Anything else (a push, `&w`, a move into a list or a field, a
+return, an own closure, a slice, an assignment of the whole list) keeps the list on the heap as
+before. tmplist: 2.43 G, 0.11 s -> **0.49 G, 0.03 s**; Rust `vec!` 0.54 G, 0.04 s; Rust array 0.53 G.
+Attack rounds (targeted 1029, 1030): stack lists read and written, `&w[i]`, loops, sort and swap, a
+read-only argument, a borrowing closure, a recursion, a list per loop pass, beside each use that
+keeps a list on the heap; and a read past the end (the same message): found only my own test's
+mistakes. Touches s_let and the block loop in stmts (c4_stmt.vu, not loop code) and the three drop
+emitters (`emit_drops_from`, `emit_drops_scope`, run_block), which skip stack lists.

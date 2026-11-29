@@ -1,0 +1,14 @@
+# A short-lived list per pass: made, filled, read and dropped inside the loop (a window, a small
+# buffer); the question is what allocating it costs.
+fn main():
+  let n = arg(1, 10000000)
+  var total = 0
+  for i in 0..n:
+    var w = [0] * 8
+    for k in 0..8:
+      w[k] = (i + k) % 13
+    var s = 0
+    for k in 0..8:
+      s += w[k] * w[7 - k]
+    total += s % 7
+  print("{total}")
