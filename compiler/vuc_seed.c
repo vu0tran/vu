@@ -1761,7 +1761,7 @@ static void vu_guard_init(void *top) {
 #endif
 }
 #endif
-#define VU_SMALL_MAP 16
+#define VU_SMALL_MAP 8
 /* main runs on a thread with a 256 MB stack (reserved, not committed), so deeply recursive code such
    as parsers and compilers works; recursion past that still stops cleanly with "stack overflow". */
 #define VU_MAIN_STACK ((size_t)256 << 20)
@@ -114389,7 +114389,7 @@ VU_FN vu_str fn_rt_runtime(void) {
     #line 15440 "vuc.vu"
     VU_AT(15440);
     #line 15440 "vuc.vu"
-    ({ vu_str _t5289 = vu_str_lit("#define VU_SMALL_MAP 16\n", 24); vu_str_cat(&v_s, &_t5289); drop_Str(&_t5289); });
+    ({ vu_str _t5289 = vu_str_lit("#define VU_SMALL_MAP 8\n", 23); vu_str_cat(&v_s, &_t5289); drop_Str(&_t5289); });
     #line 15441 "vuc.vu"
     VU_AT(15441);
     #line 15441 "vuc.vu"
