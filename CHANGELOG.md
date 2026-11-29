@@ -3684,3 +3684,16 @@ to bodies of 60 lines. Test 830 (a 200,000-long chain past the drop depth limit,
 holding a Str, a tree rebuilt in a loop, a box swapped out of its owner): passes, sanitizers clean,
 C audit clean; tests/run_quick.sh over drop, tree, box, linked, recursion and optional tests: 73 of 73.
 
+### gcc or clang on Linux: every benchmark set
+
+`bench/cflags_sets.py` (run by bench-sets.yml) builds every program of examples/ (the six),
+bench/mem (speed-memory's 13) and bench/design (speed-design's 16) with vu build's release flags
+and gcc 13.3 or clang 18.1, and times them alternated (median of 5, outputs checked equal). Before the
+drop twins: on ARM64 (Neoverse-N2, perf) the geometric mean of clang's time over gcc's is 1.003 across
+35 programs; clang wins n-body (-25%), points (-32%), hof2 (-36%), spectral-norm (-17%), rays (-17%), and
+loses binary-trees and bt (+43-44%: the recursion), llist (+58%), fannkuch (+13%), slice_cmp (+14%),
+and soa_par +129% (1,081 G instructions against 15.8 G: LLVM's OpenMP runtime spins on the 4 vCPUs).
+On x86-64 (AMD EPYC, no counters) the mean is 0.972 over 34, with soa_par +683%. So no default
+changes: gcc stays the C compiler for optimized builds on Linux, and clang only builds the released
+compiler (which has no par loops).
+
