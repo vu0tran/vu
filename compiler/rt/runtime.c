@@ -539,7 +539,9 @@ static void *vu_bump(size_t n) {
 #define VU_MV(x) ({ __typeof__(x) vu_mv_ = (x); memset(&(x), 0, sizeof(x)); vu_mv_; })
 
 /* Str: an owned byte string. cap == 0 means the bytes are static text that is never freed;
-   the first change copies them into an owned buffer. */
+   the first change copies them into an owned buffer. cap == -1 (vu_split_view's pieces) means bytes
+   owned by another string that outlives this one: never freed here either, but not immortal, so
+   anything kept past that string (s + "" included) is a copy. */
 typedef struct { uint8_t *data; int64_t len, cap; } vu_str;
 /* Short strings' buffers (up to 256 bytes) are kept on per-thread free lists by size class
    (16, 32, ... 256 bytes) and reused, so building and dropping many short strings rarely calls
@@ -1097,7 +1099,7 @@ static bool vu_split_next(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
     *pos = hit ? end + sep->len : -1;
     return true;
 }
-/* for x in s.split(sep): the same pieces as vu_split_next, each a view into s (cap 0: never freed),
+/* for x in s.split(sep): the same pieces as vu_split_next, each a view into s (cap -1: never freed),
    so no list and no copies are made. The loop's body can't change s (the compiler checks). */
 static inline bool vu_split_view(const vu_str *s, const vu_str *sep, int64_t *pos, vu_str *out, int line) {
     int64_t i = *pos;
@@ -1108,7 +1110,7 @@ static inline bool vu_split_view(const vu_str *s, const vu_str *sep, int64_t *po
         if (i >= s->len) { *pos = -1; return false; }
         int64_t j = i;
         while (j < s->len && !vu_is_ws(base[j])) j++;
-        *out = (vu_str){base + i, j - i, 0};
+        *out = (vu_str){base + i, j - i, -1};
         *pos = j;
         return true;
     }
@@ -1124,7 +1126,7 @@ static inline bool vu_split_view(const vu_str *s, const vu_str *sep, int64_t *po
         j++;
     }
     int64_t end = hit ? j : s->len;
-    *out = (vu_str){base + i, end - i, 0};
+    *out = (vu_str){base + i, end - i, -1};
     *pos = hit ? end + sep->len : -1;
     return true;
 }

@@ -3625,4 +3625,9 @@ overlapping separators, whitespace, and `float()` of a view that is followed by 
 (targeted 1010): found nothing; (2) pieces pushed to lists, used as map keys and captured by own
 closures that outlive their text, a body that changes the text (split as it was), a list kept while
 its text is reassigned, a piece returned from inside the loop (1011), and pieces kept in variables
-declared outside the block whose text is freed (1012): found nothing (ASan clean).
+declared outside the block whose text is freed (1012): found nothing (ASan clean); (3) CI's MCP
+servers, whose `vu.pkg` the compiler reads with `let words = line.split()` and `words[1] + ""`:
+garbage package names. The pieces had cap 0, which the runtime reads as static text that lives
+forever, and `s + ""` of static text shares it instead of copying, so the "copy" pointed into a line
+freed at the end of the loop's pass. Pieces now have cap -1 (bytes another string owns: never freed
+by the piece, never assumed immortal); targeted 1015 does what the reader did.
