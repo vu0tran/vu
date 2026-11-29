@@ -3536,3 +3536,65 @@ DYLD_INSERT_LIBRARIES; 300 us): the job 172.9 -> 131.0 s. The JS host's 67 ms be
 (`node --version` for the snapshot, then the host) is on the critical path only of the smallest
 invocations and wasn't cut (ts/NOTES.md says why). The job's 176 outputs and 88 exit codes, --batch's,
 the probes, vtest and batch_test as before.
+
+## Round 35: memory, ownership and layout (branch speed-memory)
+
+Measured on a shared 10-core M1 Mac (four agents at work, so wall times are medians of 5 to 9
+alternated runs and instructions retired, from `/usr/bin/time -l`, are the steadier number; max RSS
+from the same). `bench/mem/run.sh` runs each Vu program against a Rust twin (std only: Box,
+Option<Box>, Vec, Box<dyn Trait>), checks the outputs match, and prints all three.
+
+| benchmark | Vu before | Vu after | Rust |
+|---|---|---|---|
+| bt (binary-trees 18) | 0.61 s, 4.61G, 17.5 MB | 0.42 s, 4.34G, 17.4 MB | 1.74 s, 30.3G, 17.7 MB (arena: 0.23 s, 2.90G) |
+| btp (the same, depths in a par loop) | 0.26 s, 9.47G | 0.11-0.14 s, 6.63G | 0.44-0.63 s, 30.4G (thread per depth) |
+| bst (200,000 keys, 5 rounds) | 0.42G, 7.0 MB | 0.41G, 5.6 MB | 0.78G, 7.1 MB (wall equal: memory latency) |
+| rows (2,000,000 mixed-field records) | 0.496G, 79.0 MB | 0.441G, 48.8 MB | 0.392G, 48.9 MB (wall equal) |
+| memo (3,000,000-slot [Int?]) | 0.07 s, 0.386G, 70.4 MB | 0.05 s, 0.314G, 49.3 MB | 0.04-0.05 s, 0.281G, 49.4 MB |
+| rays (nearest hit as Hit?) | 0.31 s, 5.24G | 0.28 s, 4.51G | 0.28-0.29 s, 4.84G |
+| shapes ([Shape] interface values) | 0.12 s, 1.91G | 0.04-0.06 s, 0.555G | 0.12-0.13 s, 1.92G |
+| clos (own fn closures in a list) | 0.11 s, 1.88G | 0.09 s, 1.54G | 0.10 s, 1.87G |
+| expr, llist, recs | 1.52G, 0.43G, 2.97G | 1.48G, 0.41G, 2.99G | 6.71G, 1.76G, 7.06G |
+| grid ([[Int]] rebuilt) | 7.26G | 7.27G | 7.24G (wall equal within noise) |
+| points (plain structs, sort by key) | 0.20 s, 1.25G, 94.6 MB | the same | 0.10 s, 0.92G, 71.9 MB |
+
+Kept, each its own commit:
+- **Drops nest by the stack pointer.** Freeing a node, a list of owned values or an interface value
+  counted its nesting in a thread-local, a store and a reload on every level; now the outermost drop
+  notes how far the stack may go (64 KB) and nested ones compare the stack pointer (asm on x86-64
+  and ARM64; WebAssembly and other CPUs keep the counter). bt 0.61 -> 0.42 s.
+- **Nodes carved at 8-byte alignment**, not 16: a 24-byte node takes 24 (bst's RSS 7.0 -> 5.5 MB).
+- **Struct and variant fields laid out by alignment** (8, 4, 1), as Rust does; read, built, printed
+  and decoded by name as before (from_json's decoders built structs by position: now by name).
+- **Optionals of plain values kept in place** (`{v, has}`): Int, Float, Bool, Byte first, then plain
+  structs and enums (defined first in the C, each followed by its optional). `if var` binds a pointer
+  into the optional itself.
+- **Interface values' and owning closures' contents from the free lists by size** (vu_lalloc), freed
+  by their drop, instead of malloc and free.
+- **Par workers keep the nodes they made and freed.** A thread gave its free list to the shared pool
+  every 4,096 frees, so a worker dropping its own tree gave it away and took it back 1,024 nodes at a
+  time under a mutex; now it gives only what it holds beyond what it owns (counted on slow paths).
+  And all free lists and the drop floor are one thread-local (one `_tlv_get_addr` per level on macOS).
+
+Tried and not kept: freeing a tree by rotation instead of recursion (-16% instructions, +25% wall);
+threading the free-list head through the drop's recursion (-8% instructions, wall the same); a free
+stack (an array of pointers) instead of a linked free list (+18% instructions, slower); carving every
+node fresh (page faults: slower). Counting own nodes including the ones taken from the pool made RSS
+creep in tests/memory/node_par (4.8 -> 5.3 MB over 6,000 rounds); counting net (taken less given)
+doesn't (4.82 MB, as before).
+
+Not mine to change, found while measuring: `sort(key:)` on a list of structs (a bottom-up merge sort
+moving elements with memcpy and comparing through a function pointer) is most of points' gap to
+Rust; and on macOS the clos benchmark's max RSS is 100 MB against Rust's 12 (not the closures: a
+malloc counter shows nothing outstanding; at 150,000 closures it doesn't happen; cause not found).
+
+Attack rounds. 1: targeted 827-830 (a 2,000,000-node chain freed on a task's 8 MB stack, a chain
+freed 200,000 calls deep, a list of long chains, a left-leaning tree), 831 (mixed-field layout through
+every way a struct is built and read): found nothing; my mistakes were in expected values (computed
+again with the main branch's compiler). 2: 832 and 834 (in-place optionals through if var on fields,
+elements, map values and var parameters; else; moves; swap; JSON; generics; channels; Shared; par):
+nothing. 3: 833 (interface payloads of 8 to 88 bytes across tasks), 835 (par workers keeping their
+trees while main frees others), 836 (closures): nothing. tests/memory's programs, made to print max
+RSS on macOS (they read /proc), stayed flat. Each round ran the matching targeted tests (under ASan,
+UBSan and the pool allocator) and CI on the branch; the full gate wasn't run (Linux only, shared
+machine). Linux speed not measured.

@@ -586,8 +586,16 @@ a compiler walking a deep tree) has room before it reaches that limit.
 
 Freed tree nodes go to a per-thread, per-type free list and are reused by later
 allocations; at the start of each `par` loop the threads pool their free lists, so nodes freed
-on one thread are reused by others. Short strings (up to 256 bytes) are reused the same way.
+on one thread are reused by others (a thread also hands nodes back when it holds more than it made
+or took itself, as one that frees values received from other tasks does). Short strings (up to 256
+bytes) are reused the same way, and so are interface values' and owning closures' contents, by size.
 Building with `--malloc` uses plain `malloc`/`free` instead.
+
+An optional of a plain value (`Int?`, `Float?`, `Bool?`, `Byte?`, a struct or enum of plain data) is
+kept in place, as the value and whether there is one (as Rust's `Option`): a `[Int?]` or a result of
+`Hit?` allocates nothing. Other optionals (`Tree?`, `Str?`, a list) point to a node, so a recursive
+type's link is one word and `nil` is a null pointer. A struct's fields are laid out by size in C
+(8-byte ones, then `Int32`, then `Bool` and `Byte`), so none is padded; only the size shows.
 
 ## Capabilities
 
