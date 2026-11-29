@@ -1,0 +1,68 @@
+# Vu against its Rust (and C) twins on Linux x86-64 and ARM64, on demand (bench/ci/bench.py): builds
+# the Vu tree at `ref` and the twins with the agreed flags, checks every output against Vu's, and
+# reports instructions retired (perf stat when the runner allows it, else cachegrind) and the median
+# wall time of several alternated runs. Shared runners make wall time noisy: read the instructions.
+#   gh workflow run bench.yml --ref speed-bench-ci -f ref=speed-memory
+name: bench
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: the Vu branch (or tag, or commit) to measure
+        required: true
+        default: main
+      suites:
+        description: suites to run (bench mem design lib proto), space separated; empty for all
+        required: false
+        default: ""
+      runs:
+        description: alternated runs for the wall-time median
+        required: false
+        default: "5"
+      counter:
+        description: auto, perf, cachegrind or none
+        required: false
+        default: auto
+permissions:
+  contents: read
+jobs:
+  bench:
+    name: bench ${{ inputs.ref }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: ci
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+          path: src
+      - name: Tools (perf, valgrind, Rust)
+        run: |
+          sudo apt-get update -q >/dev/null
+          sudo apt-get install -y -q valgrind linux-tools-common "linux-tools-$(uname -r)" >/dev/null 2>&1 \
+            || sudo apt-get install -y -q valgrind linux-tools-common linux-tools-generic >/dev/null 2>&1 || true
+          # perf from linux-tools-generic is named for another kernel: use whichever is installed
+          if ! perf --version >/dev/null 2>&1; then p=$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | head -1); [ -n "$p" ] && sudo ln -sf "$p" /usr/local/bin/perf; fi
+          sudo sysctl -w kernel.perf_event_paranoid=-1 || true
+          command -v rustc >/dev/null || { curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; }
+      - name: What counts here
+        run: |
+          uname -a; nproc; lscpu | head -20
+          rustc --version || "$HOME/.cargo/bin/rustc" --version; gcc --version | head -1
+          echo "-- perf stat -e instructions:u true"; perf stat -e instructions:u true 2>&1 | tail -8 || echo "no perf"
+          echo "-- valgrind"; valgrind --version || echo "no valgrind"
+      - name: Build Vu (from its seed)
+        run: cd src && ./vu version
+      - name: Measure
+        run: python3 ci/bench/ci/bench.py --src src --runs "${{ inputs.runs }}" --counter "${{ inputs.counter }}" --json bench-${{ matrix.os }}.json ${{ inputs.suites }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ matrix.os }}
+          path: bench-${{ matrix.os }}.json

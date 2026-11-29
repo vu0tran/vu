@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+# Vu against its Rust (and C) twins on Linux, for CI (.github/workflows/bench.yml): every suite the
+# checked-out tree has, built with the agreed flags, each program's output checked against Vu's,
+# then measured two ways:
+#   - instructions retired: `perf stat -e instructions:u` when the runner's kernel lets us count
+#     them, else `valgrind --tool=cachegrind --cache-sim=no` (I refs; slower, so it runs once on the
+#     same arguments); the counter used is printed with every number;
+#   - wall time: the median of RUNS alternated runs (shared runners: noisy, read with care).
+# Suites (each only if the tree has it): bench/ (nsieve, fannkuch, spectral-norm against the Rust in
+# bench/), bench/mem (bench/mem/run.sh's table), bench/design (NAME.vu with NAME.rs and NAME_*.rs, run
+# with no arguments), bench/lib (bench/lib/bench.py's table and inputs), and the C layout prototypes
+# in bench/ci/proto (the same program two ways).
+#   python3 bench/ci/bench.py --src TREE [--runs 5] [--counter auto|perf|cachegrind|none] [SUITE...]
+import argparse, ast, glob, hashlib, json, os, re, shutil, statistics, subprocess, sys, time
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--src", required=True, help="the checked-out Vu tree to measure")
+ap.add_argument("--runs", type=int, default=5)
+ap.add_argument("--counter", default="auto")
+ap.add_argument("--out", default="bench-out")
+ap.add_argument("--json", default="bench.json")
+ap.add_argument("suites", nargs="*")
+a = ap.parse_args()
+SRC = os.path.abspath(a.src)
+OUT = os.path.abspath(a.out)
+os.makedirs(OUT, exist_ok=True)
+VU = os.path.join(SRC, "vu")
+HERE = os.path.dirname(os.path.abspath(__file__))
+RFLAGS = ["-C", "opt-level=3", "-C", "target-cpu=native", "-C", "codegen-units=1", "--edition", "2021"]
+CFLAGS = ["-O3", "-march=native"] if os.uname().machine == "x86_64" else ["-O3", "-mcpu=native"]
+
+def sh(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, **kw)
+
+# ---- which counter works here
+def perf_ok():
+    if not shutil.which("perf"): return False
+    p = sh(["perf", "stat", "-x,", "-e", "instructions:u", "true"])
+    return p.returncode == 0 and re.search(rb"^\d+,", p.stderr, re.M) is not None
+
+COUNTER = a.counter
+if COUNTER == "auto":
+    COUNTER = "perf" if perf_ok() else ("cachegrind" if shutil.which("valgrind") else "none")
+print(f"counter: {COUNTER}", flush=True)
+
+def count(cmd, stdin):
+    """instructions retired by cmd (user space), or None"""
+    fin = open(stdin, "rb") if stdin else subprocess.DEVNULL
+    if COUNTER == "perf":
+        p = subprocess.run(["perf", "stat", "-x,", "-e", "instructions:u"] + cmd, stdin=fin, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        m = re.search(rb"^(\d+),", p.stderr, re.M)
+        return int(m.group(1)) if m else None
+    if COUNTER == "cachegrind":
+        cg = os.path.join(OUT, "cg.out")
+        p = subprocess.run(["valgrind", "--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=" + cg] + cmd, stdin=fin, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        m = re.search(rb"I\s+refs:\s+([\d,]+)", p.stderr)
+        return int(m.group(1).replace(b",", b"")) if m else None
+    return None
+
+def wall(cmd, stdin):
+    fin = open(stdin, "rb") if stdin else subprocess.DEVNULL
+    t = time.perf_counter()
+    p = subprocess.run(cmd, stdin=fin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return time.perf_counter() - t, p
+
+results = []
+def measure(suite, name, bins, args, stdin=None):
+    """bins: [(label, path, extra args)]; the first is the reference output"""
+    outs = {}
+    for label, b, extra in bins:
+        _, p = wall([b] + args + extra, stdin)
+        if p.returncode != 0:
+            print(f"  {name} {label}: exit {p.returncode}: {p.stderr[-300:].decode(errors='replace')}", flush=True)
+            return
+        outs[label] = hashlib.md5(p.stdout).hexdigest()
+    ref = bins[0][0]
+    same = {l: outs[l] == outs[ref] for l in outs}
+    times = {l: [] for l, _, _ in bins}
+    for _ in range(a.runs):
+        for label, b, extra in bins:
+            w, _ = wall([b] + args + extra, stdin)
+            times[label].append(w)
+    for label, b, extra in bins:
+        ins = count([b] + args + extra, stdin)
+        r = {"suite": suite, "name": name, "bin": label, "args": " ".join(args + extra), "same_output": same[label],
+             "wall_median": statistics.median(times[label]), "instructions": ins, "counter": COUNTER}
+        results.append(r)
+        i = f"{ins/1e9:8.3f}G" if ins else "       ?"
+        print(f"  {suite:6s} {name:14s} {label:10s} {r['wall_median']:7.3f}s  {i} ({COUNTER})  {'ok' if same[label] else 'OUTPUT DIFFERS'}", flush=True)
+
+def vu_build(src, out):
+    p = sh([VU, "build", src, "-o", out])
+    if p.returncode != 0: print(p.stderr.decode(errors="replace")[-800:]); return False
+    return True
+
+def rs_build(src, out):
+    p = sh(["rustc"] + RFLAGS + [src, "-o", out])
+    if p.returncode != 0: print(p.stderr.decode(errors="replace")[-800:]); return False
+    return True
+
+def c_build(src, out, extra=()):
+    p = sh(["gcc"] + CFLAGS + list(extra) + [src, "-o", out, "-lm"])
+    if p.returncode != 0: print(p.stderr.decode(errors="replace")[-800:]); return False
+    return True
+
+def suite_bench():
+    b = os.path.join(SRC, "bench")
+    # (name, vu program, rust twin, C twin, args, threads note)
+    for name, vu, rs, c, args in [("nsieve", "examples/nsieve.vu", "bench/ns.rs", "bench/ns.c", ["13"]),
+                                  ("fannkuch", "examples/fannkuch.vu", "bench/fk.rs", "bench/fk.c", ["11"]),
+                                  ("binarytrees", "examples/binarytrees.vu", None, "bench/bt.c", ["20"])]:
+        bins = []
+        o = os.path.join(OUT, "b_" + name)
+        if not vu_build(os.path.join(SRC, vu), o + "_vu"): continue
+        bins.append(("vu", o + "_vu", []))
+        if rs and rs_build(os.path.join(SRC, rs), o + "_rs"): bins.append(("rust", o + "_rs", []))
+        if name == "binarytrees":
+            for rsn in ["bt", "bt_arena"]:
+                f = os.path.join(SRC, "bench/mem", rsn + ".rs")
+                if os.path.exists(f) and rs_build(f, o + "_" + rsn): bins.append(("rust:" + rsn, o + "_" + rsn, []))
+        if c and c_build(os.path.join(SRC, c), o + "_c"): bins.append(("c", o + "_c", []))
+        measure("bench", name, bins, args)
+
+def suite_mem():
+    d = os.path.join(SRC, "bench/mem")
+    run = os.path.join(d, "run.sh")
+    if not os.path.exists(run): return
+    table = re.findall(r'^\s+(\w+)\) args="([^"]*)" ;;', open(run).read(), re.M)
+    for name, args in table:
+        o = os.path.join(OUT, "m_" + name)
+        if not vu_build(os.path.join(d, name + ".vu"), o + "_vu"): continue
+        bins = [("vu", o + "_vu", [])]
+        if rs_build(os.path.join(d, name + ".rs"), o + "_rs"): bins.append(("rust", o + "_rs", []))
+        measure("mem", name, bins, args.split())
+
+def suite_design():
+    d = os.path.join(SRC, "bench/design")
+    if not os.path.isdir(d): return
+    for v in sorted(glob.glob(os.path.join(d, "*.vu"))):
+        name = os.path.basename(v)[:-3]
+        o = os.path.join(OUT, "d_" + name)
+        if not vu_build(v, o + "_vu"): continue
+        bins = [("vu", o + "_vu", [])]
+        for rs in [os.path.join(d, name + ".rs")] + sorted(glob.glob(os.path.join(d, name + "_*.rs"))):
+            if not os.path.exists(rs): continue
+            rn = os.path.basename(rs)[:-3]
+            # (NAME_x.rs belongs to NAME_x.vu when that exists)
+            if rn != name and os.path.exists(os.path.join(d, rn + ".vu")): continue
+            if rs_build(rs, os.path.join(OUT, "d_" + rn + "_rs")): bins.append(("rust:" + rn, os.path.join(OUT, "d_" + rn + "_rs"), []))
+        measure("design", name, bins, [])
+
+def suite_lib():
+    d = os.path.join(SRC, "bench/lib")
+    bp = os.path.join(d, "bench.py")
+    if not os.path.exists(bp): return
+    src = open(bp).read()
+    m = re.search(r"^BENCH = (\{.*?^\})", src, re.M | re.S)
+    if not m: return
+    table = ast.literal_eval(m.group(1))
+    IN = os.path.join(OUT, "lib-in")
+    subprocess.run([sys.executable, os.path.join(d, "gen.py"), IN], check=True)
+    for name, (args, stdin) in table.items():
+        args = [x.format(IN=IN) for x in args]
+        stdin = stdin.format(IN=IN) if stdin else None
+        o = os.path.join(OUT, "l_" + name)
+        if not vu_build(os.path.join(d, name + ".vu"), o + "_vu"): continue
+        bins = [("vu", o + "_vu", [])]
+        if rs_build(os.path.join(d, name + ".rs"), o + "_rs"): bins.append(("rust", o + "_rs", []))
+        measure("lib", name, bins, args, stdin)
+
+def suite_proto():
+    # the layout prototypes: the same C program two ways (its output must match itself)
+    for src, args, alt, label in [("nsb.c", ["13"], ["bits"], "bits per [Bool]"),
+                                  ("rows_soa.c", [], ["soa"], "columns per field"),
+                                  ("bt_idx.c", ["20"], ["idx"], "32-bit index nodes")]:
+        o = os.path.join(OUT, "p_" + src[:-2])
+        if not c_build(os.path.join(HERE, "proto", src), o): continue
+        measure("proto", src[:-2], [("as Vu lays it out", o, []), (label, o, alt)], args)
+
+SUITES = {"bench": suite_bench, "mem": suite_mem, "design": suite_design, "lib": suite_lib, "proto": suite_proto}
+p = sh([VU, "version"])
+print("vu:", p.stdout.decode().strip(), "tree:", SRC, flush=True)
+for s in a.suites or list(SUITES):
+    print(f"== {s}", flush=True)
+    SUITES[s]()
+json.dump(results, open(a.json, "w"), indent=1)
+# a markdown summary (GitHub's step summary when set)
+lines = [f"counter: **{COUNTER}** (instructions retired, user space); wall: median of {a.runs} alternated runs on a shared runner", "",
+         "| suite | benchmark | binary | wall (s) | instructions | output |", "|---|---|---|---|---|---|"]
+for r in results:
+    i = f"{r['instructions']/1e9:.3f}G" if r["instructions"] else "?"
+    lines.append(f"| {r['suite']} | {r['name']} | {r['bin']} | {r['wall_median']:.3f} | {i} | {'same' if r['same_output'] else 'DIFFERS'} |")
+summ = os.environ.get("GITHUB_STEP_SUMMARY")
+if summ:
+    with open(summ, "a") as f: f.write("\n".join(lines) + "\n")
+print("\n".join(lines))
+bad = [r for r in results if not r["same_output"]]
+sys.exit(1 if bad else 0)
