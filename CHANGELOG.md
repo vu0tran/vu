@@ -3899,6 +3899,54 @@ clang, which Apple's lacks), run_cli 46 of 47 (`--static`), run_tools 30 of 31 (
 a TMPDIR other builds share). bench/'s six against main's compiler: the same output, instructions
 within 1.5%, nsieve 3% fewer. Not run here: the full gate.
 
+**Later in the round (after merging speed-design's closure copies).** Measured the same way
+(macOS, a shared machine, bench.py -n 5):
+
+| benchmark | Vu then | Vu now | Rust (SipHash) | Rust FxHash | now/Rust | now/FxHash | wall now/FxHash |
+|---|---|---|---|---|---|---|---|
+| wordfreq | 3.55G | 4.14G | 7.96G | 7.01G | 0.52 | 0.59 | 0.73 |
+| knucleotide | 16.27G | 13.09G | 20.87G | 16.65G | 0.63 | 0.79 | 0.65 |
+| intmap | 0.51G | 0.45G | 0.92G | 0.35G | 0.49 | 1.29 | 1.01 |
+| textops | 4.12G | 3.84G | 10.18G | 9.94G | 0.38 | 0.39 | 0.55 |
+| json | 2.61G | 2.55G | 5.12G | | 0.50 | | |
+
+(wordfreq's instructions move by up to 13% between builds, as said above; its wall time didn't
+change.) The rest are as before. What changed:
+- Int-key maps are a SwissTable: a control byte a bucket (7 bits of the hash), read 8 at a time,
+  the key and value in the bucket, and an order list for insertion order (a removed bucket isn't
+  reused until the table is rebuilt, so the order list never names a reused bucket). An insert
+  takes the empty bucket its failed lookup stopped at. Int keys hash with one keyed
+  multiplication, the bucket from the product's top bits (Fibonacci hashing: runs of keys with
+  any stride spread evenly), and a map whose insert probes past 32 groups switches to the
+  two-multiplication keyed mix for good (random keys at the 7/8 load were seen to probe 17 to 23
+  groups, never 32 in 8M-key runs; a limit of 16 made intmap switch). intmap 0.141 s -> 0.093 s
+  (FxHash Rust 0.092). Every key pattern tried (dense, strides 8, 64 and 1024, random, i << 32,
+  negative; 1M keys) is faster than with the mix. FxHash's way (the low bits of the product) was
+  faster still on intmap (0.079 s) but made i << 32 keys quadratic, and the product's bytes
+  reversed made intmap's inserts probe past 16 groups.
+- Str-key maps keep their keys' bytes in chunks of their own (compacted when most are dead), so
+  a new key is one copy into a chunk, not a malloc. knucleotide 16.39G -> 13.09G.
+- `if k in m: ... m[k] ...` finds the entry once when the block names `m` only as `m[k]` and `k`
+  can't change.
+- heap.pop takes the last element to the bottom along the children that go first, then back up
+  (one comparison a level going down), with index arithmetic that can't overflow left
+  unchecked: a 1M-job heap 0.137 s, 746M instructions -> 0.12 s, 634M; Rust's BinaryHeap 0.10-0.11
+  s, 496M. The rest is the comparison closure branching on data (it reads its struct arguments
+  through pointers, so clang can't load them unconditionally: loading them first in the C by hand
+  is 5% faster) and swap writing two elements a level where BinaryHeap moves one into a hole.
+- chars(), codes() and char_count() decode 2- and 3-byte characters inline.
+
+Tried and not kept: a SwissTable for Str keys too (knucleotide 20% slower: the entries in
+insertion order are what the loops read); a one-multiply-and-fold Int hash, twice (no gain while
+collisions were random either way). Attack rounds: targeted 845 (every UTF-8 lead byte with
+second and third bytes on both sides of each boundary), 846 (heap pops against heapq, many equal
+keys), 847 (a sliding window filling the Int table with removed buckets, Byte and Bool keys),
+848 (Str keys kept past the map, churn through the key chunks, long and empty keys), 849 (`in`
+then index with += and =, adds and removes in the block, elif/else, a var key, list values) and 850 (Int keys that collide at
+first, removes and re-adds across the hash switch, owned values moved by the rehash, Byte keys,
+extreme keys), against Python; the switch forced (VU_IPROBE 0, 1 and 3) under ASan and UBSan on
+841, 849 and 850: nothing found. 870 targeted tests pass. Not run here: the full gate.
+
 **Weighed, not built (design round 3):**
 
 - *Overflow checks in closure-folded reductions.* On speed-all (the codegen branch's index loops
