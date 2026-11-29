@@ -4,8 +4,8 @@ static inline bool vu_mlive_@@M@@(const ME_@@M@@ *en) { return en->key.len >= 0;
 /* The ix-th entry in insertion order, or NULL if it was removed (for loops and to_json) */
 static inline ME_@@M@@ *vu_ment_@@M@@(const @@M@@ *m, int64_t ix) { return vu_mlive_@@M@@(&m->ents[ix]) ? &m->ents[ix] : NULL; }
 /* Small maps (up to VU_SMALL_MAP entries) have no index: a scan comparing keys beats hashing them.
-   Bigger maps hash with a keyed multiply-mix (vu_fhash; SipHash once an insert's probe runs past
-   VU_MPROBE slots, see vu_msip) and probe an index into the entries (linear probing). An index slot is 0
+   Bigger maps hash with a keyed multiply-mix (vu_fhash; SipHash once an insert's probe runs far,
+   see vu_msip) and probe an index into the entries (linear probing). An index slot is 0
    when empty, else 32 bits: the entry's number + 1 in the low log2(slots) bits (it's below the
    number of slots), and the top bits of the key's hash above them, so a probe passes over most other
    keys without reading their entries. (4 bytes a slot, not 8: a big map's index stays in the cache
@@ -107,7 +107,8 @@ static int64_t vu_madd_@@M@@(@@M@@ *m, @@KC@@ *k, uint64_t h, uint64_t at, bool 
         uint64_t mask = (uint64_t)m->nidx - 1;
         if (probe) { at = h & mask; while (m->idx[at]) at = (at + 1) & mask; }
         m->idx[at] = vu_mslot_bits_@@M@@(m, h, e);
-        if (!m->sip && ((at - (h & mask)) & mask) > VU_MPROBE) { vu_msip_@@M@@(m); e = m->nents - 1; }   /* (the new entry is the last) */
+        uint64_t d = (at - (h & mask)) & mask;
+        if (!m->sip && d > VU_MPROBE && (d > VU_MPROBE_FULL || m->nents * 2 <= m->nidx)) { vu_msip_@@M@@(m); e = m->nents - 1; }   /* (the new entry is the last) */
     }
     return e;
 }

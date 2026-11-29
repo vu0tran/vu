@@ -2441,10 +2441,17 @@ static inline uint64_t vu_hash_int_fast(int64_t v, int64_t nidx) {
 /* Str keys of maps: a keyed multiply-mix in the style of wyhash, a few multiplications for a short
    key (SipHash is about 80 instructions). Both operands of every multiplication carry a part of the
    per-run secret key, so no input zeroes one of them without knowing it. It isn't a cryptographic
-   PRF: a map whose inserts start to probe far (VU_MPROBE slots, which random keys essentially never
-   reach) switches to SipHash for good, so keys chosen to collide still can't make a map slow. */
+   PRF: a map whose inserts start to probe far switches to SipHash for good, so keys chosen to collide
+   still can't make a map slow. Far is past VU_MPROBE slots while the index is at most half full, or
+   past VU_MPROBE_FULL at any load. (Linear probing's longest probe grows with the load and the map:
+   random keys pass 96 slots in most maps of 40,000 keys or more once the index is over half full,
+   up to 274 measured in 4M- to 16M-key maps, which made every big map switch to SipHash, a fifth of
+   k-nucleotide's time; at most half full the longest was 57.) */
 #ifndef VU_MPROBE
 #define VU_MPROBE 96
+#endif
+#ifndef VU_MPROBE_FULL
+#define VU_MPROBE_FULL 1024
 #endif
 #ifdef __SIZEOF_INT128__
 static inline uint64_t vu_r64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
