@@ -3665,3 +3665,22 @@ a training run of it had once hung under packaging/tools/build.sh, which I could
 packaging runs since, and runs of the instrumented binary by hand, all finished in seconds; the time
 limit is the guard.)
 
+### Drop twins: one level of a tree's drop recursion written out for clang
+
+gcc beats clang by 39% on binary-trees (macOS, instructions) because it inlines recursion a few
+levels deep: its drop of a tree node inlines four levels (`drop_O_S_Tree.isra`), and its `make`
+two. clang never inlines along a cycle, and no attribute changes that (`flatten` on make, check
+and the drops: no change). Measured by hand on Vu's C with clang: a second copy of the drop pair
+(drop_O_S_Tree calls drop_S_Tree__r, whose fields go through drop_O_S_Tree__r, which calls
+drop_S_Tree) 20.63 -> 17.63 G (-14.5%); twins of make and check as well, -22.1% and 2.76 -> 1.92 s;
+gcc with the same twins +7.8% against gcc without them.
+
+Kept: the drop twins, emitted for every type whose struct drop and optional-box drop call each
+other (twin_drops in c5_build.vu). binary-trees 20: 20.63 -> 17.63 G, 2.76 -> 2.25 s; the compiler's
+own C has no such pair (unchanged). Not kept: twins of a program's own functions that call
+themselves twice or more (make, check): binary-trees -7.6% more, but the compiler checking itself
++1.2% (two of its functions got twins: node_desc and str_const_expr), even with the twins limited
+to bodies of 60 lines. Test 830 (a 200,000-long chain past the drop depth limit, trees of nodes
+holding a Str, a tree rebuilt in a loop, a box swapped out of its owner): passes, sanitizers clean,
+C audit clean; tests/run_quick.sh over drop, tree, box, linked, recursion and optional tests: 73 of 73.
+
