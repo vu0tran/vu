@@ -3897,3 +3897,24 @@ run_json 97 (leak checks off), run_mcp 3 x 986 answers, run_mt 37 of 44 (the 7 n
 clang, which Apple's lacks), run_cli 46 of 47 (`--static`), run_tools 30 of 31 (vu-* dirs left in
 a TMPDIR other builds share). bench/'s six against main's compiler: the same output, instructions
 within 1.5%, nsieve 3% fewer. Not run here: the full gate.
+
+**Weighed, not built (design round 3):**
+
+- *Overflow checks in closure-folded reductions.* On speed-all (the codegen branch's index loops
+  and accumulator ranges with this branch's closure copies), `count_if`'s `n += 1` already has no
+  check on each pass (`vu check --checks bench/design/hof2.vu`: "no checks"), since `n` changes by 1
+  at most once a pass. What's left is `s += f(x)` with `f` a closure: its result's range is the
+  closure body's (`it.price * it.qty`), which is a product of two struct fields with no known range,
+  so no proof exists; the way to drop that check on each pass is the tried copy (run the loop with
+  failures recorded, again checked only if one failed), which needs a tried copy of the known
+  closure's body. That is the loop-versioning code's (c4_stmt.vu, the codegen branch), so it's
+  proposed there rather than built here. hof2 on speed-all: 2.16 G instructions, 0.44 s; Rust 1.46 G,
+  0.32 s.
+- *A layout chosen per machine (`[Bool]` as bits where bits win).* Sound (the layout never changes
+  what a program does), but not reproducible enough to build on the evidence: a calibration run in
+  `vu build --release` would pick differently on a busy machine than on a quiet one (the timing this
+  round was taken next to four other agents' builds), and a fixed table by target needs measurements
+  on more than the two CPUs here (on the M1 bytes win, 0.67 s against C++ `vector<bool>`'s 0.80 s; on
+  the Xeon VM C++'s bits were ahead, but that comparison is also C++ against C, not bits against
+  bytes alone). Worth doing as a table once nsieve is measured with Vu's own bits on three CPU
+  families.
