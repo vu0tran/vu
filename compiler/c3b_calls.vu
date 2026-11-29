@@ -890,6 +890,7 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
       if pa.name == "who" and pa.ty.endswith("Who") and n == params.len - 1:
         hint = ". Every route says who may call it, before the handler: web.Anyone, web.SignedIn(\"/login\") (or \"\" for 401) or web.Only(check)"
     err(g, e.line, disp(name) + "() takes {params.len} argument(s) (" + join(pl, ", ") + ") but got {n}" + hint)
+  if spawn_line == 0: split_args(&g, e, params)
   var args = call_args(&g, e, params, -1, 0)
   var pre: [Str] = []
   var post: [Str] = []
@@ -2059,3 +2060,25 @@ fn ginfer(var g: G, e: Node, n: Str, fields: [Fld], what: Str, expect: Str) -> S
 fn a_an(name: Str) -> Str:
   if name.len > 0 and (name[0] == 'A' or name[0] == 'E' or name[0] == 'I' or name[0] == 'O' or name[0] == 'U' or name[0] == 'a' or name[0] == 'e' or name[0] == 'i' or name[0] == 'o' or name[0] == 'u'): return "an " + name
   return "a " + name
+
+# f(..., s.split(sep), ...) where f's parameter is read-only: the list lives only for the call and f
+# can't keep it, so its pieces can point into s (see split_views) when nothing else in the call names
+# s's variable (another argument could change it, passed with &).
+fn split_args(var g: G, e: Node, params: [Param]):
+  if e.kids[0].k != "name": return
+  for i in 1..e.kids.len:
+    if i - 1 >= params.len: break
+    let pa = params[i - 1]
+    if pa.is_var or pa.is_own or pa.is_const or pa.ty != "[Str]": continue
+    if e.kids[i].name != "" or e.kids[i].kids.len != 1: continue
+    let c = e.kids[i].kids[0]
+    if c.k != "call" or c.kids[0].k != "field" or c.kids[0].name != "split" or c.kids.len > 2: continue
+    if c.kids.len == 2:
+      let a = c.kids[1]
+      if a.name != "" or a.kids.len != 1 or a.kids[0].k != "str" or not all_text(a.kids[0]): continue
+    let root = root_name_node(c.kids[0].kids[0])
+    if root == "": continue
+    var other = false
+    for j in 1..e.kids.len:
+      if j != i and mentions_name(e.kids[j], root): other = true
+    if not other: g.split_views[c.id] = true

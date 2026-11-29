@@ -3704,3 +3704,12 @@ the cost), Rust pushing each piece with `push_str`/`push` 0.42 G. Attack round (
 side reading `s` itself, a struct field appended from its other field, `?` inside a function
 changing a var parameter (left unchanged on failure), format specs and literal braces: found nothing.
 Touches s_assign in c4_stmt.vu (the `+=` of a Str), not its loop code.
+
+**Split pieces as views when passed to a read-only parameter.** `row(line.split(","))`, where `row`
+takes a read-only `[Str]`, makes the list of views (no copies of the pieces): the list lives only for
+the call and the callee can't keep it, and nothing else in the call may name `line` (another
+argument could change it, passed with `&`). `bench/design/csv_args` (csv with each line's fields
+handed to a function; per pass, from 1 and 11 passes): Vu 1.14 G instructions, 81 ms -> 0.68 G, 50 ms;
+Rust collecting a `Vec<&str>` per line and passing `&f` 1.30 G, 89 ms. Attack round (targeted 1020):
+the callee keeping copies of pieces past the call in a list it was given and in its result (`+ ""`),
+the text freed before they're read, and a call that also passes the text with `&`: found nothing.
