@@ -3634,7 +3634,9 @@ servers, whose `vu.pkg` the compiler reads with `let words = line.split()` and `
 garbage package names. The pieces had cap 0, which the runtime reads as static text that lives
 forever, and `s + ""` of static text shares it instead of copying, so the "copy" pointed into a line
 freed at the end of the loop's pass. Pieces now have cap -1 (bytes another string owns: never freed
-by the piece, never assumed immortal); targeted 1015 does what the reader did.
+by the piece, never assumed immortal); targeted 1015 does what the reader did; (4) a temporary text freed when the loop ends, with a
+piece returned from inside, break and continue leaving owned values, nested fused loops (1016):
+found nothing.
 
 **The directions weighed and not built this round**, with why:
 
