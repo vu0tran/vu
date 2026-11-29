@@ -30,6 +30,7 @@ BENCH = {
     "numfmt": (["2000000"], None),
     "json": (["100000"], None),
     "fasta": (["5000000"], None),
+    "intmap": (["2000000"], None),
 }
 names = a.names or list(BENCH)
 subprocess.run([sys.executable, os.path.join(here, "gen.py"), IN], check=True)
