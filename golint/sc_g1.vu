@@ -27,13 +27,15 @@ type X:
   esc: {Int: Bool}       # locals the IR keeps in memory: address taken, captured, a part assigned
   nodes: [Int]
   gover: Int
+  lent_par: Bool         # par is the Walk's (given back at the end of run)
 
-fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue], gover: Int, nodes: [Int]):
+# (w's lists are lent to x for the run and given back as they were)
+fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue], gover: Int, var w: vet.Walk):
   var c = sc.C(pi, [], {})
-  var x = new_x(g, pi, nodes, gover)
+  var x = new_x(g, pi, &w, gover)
   var calls: [Int] = []
   var idx: [Int] = []
-  for n in nodes:
+  for n in x.nodes:
     let kn = g.pk[pi].t.k[n]
     if kn == ast.N_CALL: calls.push(n)
     elif kn == ast.N_INDEX: idx.push(n)
@@ -44,24 +46,32 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue], gov
   sa1012(&g, fs, &c, calls)
   sa1013(&g, fs, &c, calls)
   sa1016(&g, fs, &c, calls)
-  sa1023(&g, fs, &c, x, nodes)
+  sa1023(&g, fs, &c, x, x.nodes)
   sa1015(&g, fs, &c, x, p, calls)
   sa1025(&g, fs, &c, &x, calls)
   for is in c.out: issues.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank))
+  swap(&w.nodes, &x.nodes)
+  if x.lent_par: swap(&w.parent, &x.par)
 
-fn new_x(g: tc.Prog, pi: Int, nodes: [Int], gover: Int) -> X:
+# x.par is walk_pkg's parent array (the same push_kids over the same preorder), lent while the tree
+# is the size it was walked at; x.nodes is w.nodes, lent after escapes (which ran with it empty)
+fn new_x(g: tc.Prog, pi: Int, var w: vet.Walk, gover: Int) -> X:
   let t = g.pk[pi].t
-  var par = [-1] * t.k.len
-  var kids: [Int] = []
-  for n in nodes:
-    kids.truncate(0)
-    vet.push_kids(t, n, &kids)
-    for ch in kids: par[ch] = n
+  var par: [Int] = []
+  let lent = w.parent.len == t.k.len
+  if lent: swap(&par, &w.parent)
+  else:
+    par = [-1] * t.k.len
+    var kids: [Int] = []
+    for n in w.nodes:
+      kids.truncate(0)
+      vet.push_kids(t, n, &kids)
+      for ch in kids: par[ch] = n
   var locals: {Int: Bool} = {}
   for o in g.locals: locals[o] = true
-  var x = X(par, locals, {}, [], gover)
-  escapes(g, pi, &x, nodes)
-  for n in nodes: x.nodes.push(n)
+  var x = X(par, locals, {}, [], gover, lent)
+  escapes(g, pi, &x, w.nodes)
+  swap(&x.nodes, &w.nodes)
   return x
 
 fn k(g: tc.Prog, pi: Int, n: Int) -> Int:

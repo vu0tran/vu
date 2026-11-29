@@ -1438,7 +1438,8 @@ fn plus_build_lines(var e: CE, x0: Int, var err: Str) -> [Str]:
 
 # The module's go directive as types.Config.GoVersion has it ("go1.21.3"), the toolchain's if none.
 fn module_go(fs: Fs, g: tc.Prog) -> Str:
-  let src = fs.read(g.mod_dir + "/go.mod") else ""
+  var src = g.mod_go + ""
+  if not g.mod_go_read: src = fs.read(g.mod_dir + "/go.mod") else ""
   for line0 in src.split("\n"):
     let line = line0.strip(" \t\r")
     if line.startswith("go ") or line.startswith("go\t"):
