@@ -1,0 +1,48 @@
+# attack: a dense {Int: Int} given 1 << 62 (hashed for good, keys and order kept), i << 32 keys that collide in the fast hash (never dense), and dense ranges next to the largest and smallest Int (growth must not wrap) and spanning both
+# expect: output 6768 -3800376335297006841 70 80 99 -1 15099 550406376985788736 29998 220 4627164686195440444 0 220 3537832069023387864 199 52 -2591733172380602028 49
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn digest(m: {Int: Int}) -> Int:
+  var h = 0
+  for k, v in m:
+    h = mix(mix(h, k), v)
+  return h
+
+fn main():
+  # dense, then one huge key: hashed for good, every key and the order kept
+  var m: {Int: Int} = {}
+  for i in 0..10000: m[i] = i * 2
+  for i in 0..10000:
+    if i % 3 == 0: m.remove(i)
+  m.remove(7)
+  m[7] = 1
+  let big = 1 << 62
+  m[big] = 70
+  m[-big] = 80
+  m[5] = 99
+  for i in 10000..10100: m[i] = -i
+  m.remove(8)
+  m[8] = 2
+  let a = digest(m)
+  # i << 32 keys: never dense, and they collide in the fast hash's low bits (the flood check)
+  var s: {Int: Int} = {}
+  for i in 0..30000: s[i << 32] = i
+  for i in 0..30000:
+    if i % 2 == 1: s.remove(i << 32)
+  for i in 0..100: s[i] = i
+  let b = digest(s)
+  # next to the largest and the smallest Int
+  let mx = 9223372036854775807
+  let mn = -9223372036854775807 - 1
+  var hi: {Int: Int} = {}
+  for i in 0..200: hi[mx - i] = i
+  for i in 0..20: hi[mx - 400 + i] = i
+  var lo: {Int: Int} = {}
+  for i in 0..200: lo[mn + 199 - i] = i
+  for i in 0..20: lo[mn + 300 + i] = i
+  var both: {Int: Int} = {}
+  for i in 0..50: both[mn + i] = i
+  both[mx] = 1
+  both[0] = 2
+  print("{m.len} {a} {m.get(big, 0)} {m.get(-big, 0)} {m[5]} {m.get(9, -1)} {s.len} {b} {s.get(29998 << 32, -1)} {hi.len} {digest(hi)} {hi[mx]} {lo.len} {digest(lo)} {lo[mn]} {both.len} {digest(both)} {both[mn + 49]}")

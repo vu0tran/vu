@@ -1,0 +1,21 @@
+# attack: patterns where the inner literal must not be used (the part before it can contain its first byte, | at the top, a repeat around it, a non-ASCII first character, a literal the match starts with) still match as Python does; two that may use it ([^@]+@b, and a word boundary just before the literal) do
+# expect: output [] 0:6 <> | / [] 0:3,4:7 <> <> | | / [] 0:5 <> | / [] 0:4 <> | / [@b] 2:5 x@<> x@| / [] 0:5 <> b@ | b@ / [] 0:4,5:9 <> <> | | / [@] 0:2,3:5 <> <> | |
+import re
+
+fn one(pat: Str, s: Str) -> Str:
+  let r = re.compile(pat) else return "error"
+  var it: [Str] = []
+  for m in re.finditer(r, s): it.push("{m.start}:{m.end}")
+  return "[" + r.inner + "] " + ",".join(it) + " " + re.sub(r, s, "<>") + " " + "|".join(re.split(r, s))
+
+fn main():
+  var out: [Str] = []
+  out.push(one("(?:x...|z)@b", "xz@c@b"))
+  out.push(one("a\\d@|b\\d@", "b1@ a2@"))
+  out.push(one(".*@x", "a@x@x"))
+  out.push(one("é@\\w", "é@a"))
+  out.push(one("[^@]+@b", "x@y@b"))
+  out.push(one("\\w+(?:@x)+", "a@x@x b@"))
+  out.push(one("\\w+é@", "aé@ bé@"))
+  out.push(one("\\w+\\b@", "a@ b@"))
+  print(" / ".join(out).replace("\n", "~"))

@@ -562,6 +562,10 @@ let squares = {1: 1, 2: 4, 3: 9}
   so runs of keys spread evenly), strings with a keyed multiply-mix, and a map whose inserts
   start probing far (keys chosen to collide, or very bad luck) hashes its keys again from then
   on, Ints with a stronger keyed mix (as Go's maps hash integers), strings with SipHash.
+- A map whose Int, Byte or Bool keys are dense (their range less than 4 times their count, from 8
+  keys) is kept as an array indexed by key instead of a hash table, until a key would make it
+  sparse; then it's hashed for good. That changes speed and memory, never what the map does
+  (order, `in`, `.get`, `.remove`, `.len`).
 - While a loop or binding borrows a map, the map can't be changed. In `for k, var v in m`
   the loop has exclusive access: values change only through `v`, and keys never change.
 - A key built by an expression (`m["k{i}"] = v`, `m[s[0..2]]`) works for inserting and for

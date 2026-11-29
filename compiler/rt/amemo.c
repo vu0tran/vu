@@ -126,17 +126,47 @@ typedef struct vu_at_stat {
     const char *name;
     int sret;             /* it returns a Str (a hit copies it) */
     pthread_mutex_t mu;
-    uint64_t calls, hits, t_all, t_hit, t_hash, kbytes, kmax, seen_n;
-    uint64_t *sim;        /* VU_AT_SETS * 4 key hashes */
-    uint8_t *ref, *hand;
+    uint64_t calls, hits, t_hash, kbytes, kmax, seen_n;
+    int64_t s_incl;       /* the calls' inclusive time, summed (signed: each a small error either way) */
+    uint64_t s_cnt, h_cnt;   /* the calls they made (their own and those inside), all and the would-be hits' */
+    void *started;        /* set once its counters are ready */
+    int id;               /* its simulated caches' index in every thread's vu_at_sims */
     uint64_t *seen;       /* a sample of the distinct keys (1 in 16), for the entry budget */
     struct vu_at_stat *next;
 } vu_at_stat;
-typedef struct { uint64_t t1, own, over0; bool hit, on; } vu_at_frame;
+typedef struct { uint64_t t1, own, over0, n0; bool hit, on; } vu_at_frame;
+/* The cache a function would have had, simulated: one per thread, as the real ones are (a shared one
+   made what hit depend on how the threads interleaved: one task's top-level call hit what another
+   had computed, and the measured saving of the same program varied twelvefold run to run). Kept until
+   the program ends (a training build only). */
+typedef struct { uint64_t *e; uint8_t *ref, *hand; } vu_at_sim;
+static VU_TL vu_at_sim *vu_at_sims;
+static VU_TL int vu_at_nsims;
+static int vu_at_nids;
+static vu_at_sim *vu_at_mysim(int id) {
+    if (id >= vu_at_nsims) {
+        int n = vu_at_nsims ? vu_at_nsims : 8;
+        while (n <= id) n *= 2;
+        vu_at_sim *a = (vu_at_sim *)realloc(vu_at_sims, (size_t)n * sizeof *a);
+        if (!a) vu_oom();
+        memset(a + vu_at_nsims, 0, (size_t)(n - vu_at_nsims) * sizeof *a);
+        vu_at_sims = a;
+        vu_at_nsims = n;
+    }
+    vu_at_sim *m = &vu_at_sims[id];
+    if (!m->e) {
+        m->e = (uint64_t *)calloc(VU_AT_SETS * 4, 8);
+        m->ref = (uint8_t *)calloc(VU_AT_SETS * 4, 1);
+        m->hand = (uint8_t *)calloc(VU_AT_SETS, 1);
+        if (!m->e || !m->ref || !m->hand) vu_oom();
+    }
+    return m;
+}
 static pthread_mutex_t vu_at_lock = PTHREAD_MUTEX_INITIALIZER;
 static vu_at_stat *vu_at_all;
 static uint64_t vu_at_tick;   /* what reading the clock costs */
 static VU_TL uint64_t vu_at_over;   /* this thread's time spent instrumenting, so far */
+static VU_TL uint64_t vu_at_ncall;  /* this thread's instrumented calls, so far */
 static void vu_at_dump(void) {
     const char *path = getenv("VU_MEMO_PROFILE");
     if (!path || !*path) path = "vu-memo.profile";
@@ -145,10 +175,18 @@ static void vu_at_dump(void) {
     pthread_mutex_lock(&vu_at_lock);
     for (vu_at_stat *t = vu_at_all; t; t = t->next) {
         pthread_mutex_lock(&t->mu);
+        /* What a would-be hit saved: the calls it made, counted (exact), times what a call of this
+           function takes on average (its calls' inclusive time over the calls they made). Not each
+           call's own measured time: a call of a few ns, timed with a clock that costs about as much,
+           left most recursive calls at 0 or not, depending on the core the clock was calibrated on,
+           and the same training run saved 270 ns a hit or 10. */
+        double per = t->s_cnt && t->s_incl > 0 ? (double)t->s_incl / (double)t->s_cnt : 0.0;
+        uint64_t t_all = t->s_incl > 0 ? (uint64_t)t->s_incl : 0;
+        uint64_t t_hit = (uint64_t)(per * (double)t->h_cnt);
         char line[512];
         int n = snprintf(line, sizeof line, "%s %d %llu %llu %llu %llu %llu %llu %llu %llu\n", t->name, t->sret,
-            (unsigned long long)t->calls, (unsigned long long)t->hits, (unsigned long long)t->t_all,
-            (unsigned long long)t->t_hit, (unsigned long long)t->t_hash, (unsigned long long)t->kbytes,
+            (unsigned long long)t->calls, (unsigned long long)t->hits, (unsigned long long)t_all,
+            (unsigned long long)t_hit, (unsigned long long)t->t_hash, (unsigned long long)t->kbytes,
             (unsigned long long)t->kmax, (unsigned long long)(t->seen_n * 16));
         uint64_t calls = t->calls;
         pthread_mutex_unlock(&t->mu);
@@ -159,22 +197,27 @@ static void vu_at_dump(void) {
 }
 static void vu_at_start(vu_at_stat *t) {
     pthread_mutex_lock(&vu_at_lock);
-    if (!t->sim) {
+    if (!t->started) {
         if (!vu_at_all) {
             atexit(vu_at_dump);
-            uint64_t a = vu_at_now(), b = a;
-            for (int i = 0; i < 1000; i++) b = vu_at_now();
-            vu_at_tick = (b - a) / 1000;
+            /* (the least of 50 batches: one batch's mean, taken while the thread was descheduled,
+               made the clock's cost seem large, and subtracting it from every call made the
+               training's savings tenfold too small on a loaded machine, run to run) */
+            uint64_t best = UINT64_MAX;
+            for (int k = 0; k < 50; k++) {
+                uint64_t a = vu_at_now(), b = a;
+                for (int i = 0; i < 100; i++) b = vu_at_now();
+                if ((b - a) / 100 < best) best = (b - a) / 100;
+            }
+            vu_at_tick = best;
         }
         pthread_mutex_init(&t->mu, NULL);
-        t->ref = (uint8_t *)calloc(VU_AT_SETS * 4, 1);
-        t->hand = (uint8_t *)calloc(VU_AT_SETS, 1);
         t->seen = (uint64_t *)calloc(VU_AT_SEEN, 8);
+        if (!t->seen) vu_oom();
+        t->id = vu_at_nids++;
         t->next = vu_at_all;
         vu_at_all = t;
-        uint64_t *sim = (uint64_t *)calloc(VU_AT_SETS * 4, 8);
-        if (!sim || !t->ref || !t->hand || !t->seen) vu_oom();
-        __atomic_store_n(&t->sim, sim, __ATOMIC_RELEASE);
+        __atomic_store_n(&t->started, (void *)t->seen, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&vu_at_lock);
 }
@@ -183,7 +226,7 @@ static void vu_at_start(vu_at_stat *t) {
    don't count toward the most a key had, so the cached build doesn't look such keys up either. */
 #define VU_AT_BIG 65536
 static void vu_at_big(vu_at_stat *t, int64_t kb) {
-    if (!__atomic_load_n(&t->sim, __ATOMIC_ACQUIRE)) vu_at_start(t);
+    if (!__atomic_load_n(&t->started, __ATOMIC_ACQUIRE)) vu_at_start(t);
     pthread_mutex_lock(&t->mu);
     t->calls++;
     t->t_hash += (uint64_t)kb / 4;
@@ -192,7 +235,7 @@ static void vu_at_big(vu_at_stat *t, int64_t kb) {
 }
 /* t0: before the key was hashed */
 static void vu_at_begin(vu_at_stat *t, uint64_t h, int64_t kb, uint64_t t0, vu_at_frame *f) {
-    if (!__atomic_load_n(&t->sim, __ATOMIC_ACQUIRE)) vu_at_start(t);
+    if (!__atomic_load_n(&t->started, __ATOMIC_ACQUIRE)) vu_at_start(t);
     uint64_t t1 = vu_at_now();
     pthread_mutex_lock(&t->mu);
     t->calls++;
@@ -201,8 +244,9 @@ static void vu_at_begin(vu_at_stat *t, uint64_t h, int64_t kb, uint64_t t0, vu_a
     t->kbytes += (uint64_t)kb;
     if ((uint64_t)kb > t->kmax) t->kmax = (uint64_t)kb;
     uint64_t s = (h >> 1) & (VU_AT_SETS - 1);
-    uint64_t *e = t->sim + s * 4;
-    uint8_t *ref = t->ref + s * 4;
+    vu_at_sim *m = vu_at_mysim(t->id);
+    uint64_t *e = m->e + s * 4;
+    uint8_t *ref = m->ref + s * 4;
     f->hit = false;
     f->on = true;
     for (int w = 0; w < 4; w++)
@@ -211,9 +255,9 @@ static void vu_at_begin(vu_at_stat *t, uint64_t h, int64_t kb, uint64_t t0, vu_a
         int w = 0;
         while (w < 4 && e[w]) w++;
         if (w == 4) {
-            w = t->hand[s];
+            w = m->hand[s];
             while (ref[w]) { ref[w] = 0; w = (w + 1) & 3; }
-            t->hand[s] = (uint8_t)((w + 1) & 3);
+            m->hand[s] = (uint8_t)((w + 1) & 3);
         }
         e[w] = h;
         ref[w] = 0;
@@ -228,6 +272,7 @@ static void vu_at_begin(vu_at_stat *t, uint64_t h, int64_t kb, uint64_t t0, vu_a
     f->own = f->t1 - t0 + vu_at_tick;   /* this call's own instrumentation before its body */
     f->over0 = vu_at_over;
     vu_at_over += f->own;
+    f->n0 = vu_at_ncall++;
 }
 static void vu_at_end(vu_at_stat *t, vu_at_frame *f) {
     uint64_t t2 = vu_at_now();
@@ -235,10 +280,12 @@ static void vu_at_end(vu_at_stat *t, vu_at_frame *f) {
     /* (less instrumenting the calls inside the body, and the clock's own cost: what reading it twice
        around nothing measures. Without that a function that costs a nanosecond measured 31.) */
     uint64_t nested = vu_at_over - f->over0 - f->own + vu_at_tick;
-    uint64_t incl = span > nested ? span - nested : 0;
+    int64_t incl = (int64_t)span - (int64_t)nested;
+    uint64_t made = vu_at_ncall - f->n0;   /* this call and the instrumented calls inside it */
     pthread_mutex_lock(&t->mu);
-    t->t_all += incl;
-    if (f->hit) t->t_hit += incl;
+    t->s_incl += incl;
+    t->s_cnt += made;
+    if (f->hit) t->h_cnt += made;
     pthread_mutex_unlock(&t->mu);
     vu_at_over += vu_at_now() - t2 + vu_at_tick;
 }

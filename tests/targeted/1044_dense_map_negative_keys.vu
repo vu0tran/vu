@@ -1,0 +1,31 @@
+# attack: {Int: Int} keys that turn the map dense, then keys below its range (negative, past 0, far below) and above it, and a range that only grows downward: every lookup, remove and the insertion order must match a hashed map's
+# expect: output 2101 -3035909697930374615 0 299 true false 1858 28334 6667 7417373250510807544 -9 5
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn digest(m: {Int: Int}) -> Int:
+  var h = 0
+  for k, v in m:
+    h = mix(mix(h, k), v)
+  return h
+
+fn main():
+  # keys in [-1000, 1000], dense; values replaced in place
+  var m: {Int: Int} = {}
+  for i in 0..3000: m[(i * 7) % 2001 - 1000] = i
+  for i in 0..500: m.remove(i * 3 - 700)
+  # below the range: it grows downward, past 0 and far from it
+  for i in 0..300: m[-1001 - i * 5] = i
+  # and above it
+  for i in 0..300: m[1001 + i * 3] = -i
+  let a = digest(m)
+  # descending from 100000 to -5000: every key below the last
+  var d: {Int: Int} = {}
+  var k = 100000
+  while k >= -5000:
+    d[k] = k % 7
+    k -= 3
+  var removed = 0
+  for i in 0..20000:
+    if d.remove(i * 5 - 4000): removed += 1
+  print("{m.len} {a} {m.get(-1001, -9)} {m.get(-2496, -9)} {-1006 in m} {-1007 in m} {m.get(0, -9)} {d.len} {removed} {digest(d)} {d.get(-4999, -9)} {d.get(100000, -9)}")

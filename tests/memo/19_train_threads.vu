@@ -3,10 +3,14 @@
 # memo: --memo-train "2"
 # cached: part
 # tsan: yes
+# (each call does some work of its own, about 100 ns: a call of a few ns is timed by the training with
+# a clock that costs about as much, and whether it's cached then depends on the machine's load)
 fn part(n: Int, k: Int) -> Int:
   if n == 0: return 1
   if n < 0 or k == 0: return 0
-  return (part(n, k - 1) + part(n - k, k)) % 1000000007
+  var w = n
+  for i in 0..60: w = (w * 31 + i + k) % 1000003
+  return (part(n, k - 1) + part(n - k, k) + w % 2) % 1000000007
 
 fn work(own c: Chan[Int], n: Int):
   c.send(part(n, n))

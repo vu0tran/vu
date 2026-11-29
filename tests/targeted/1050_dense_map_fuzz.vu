@@ -1,0 +1,50 @@
+# attack: random inserts, updates, slot increments, removes, lookups and get-with-default on {Int: Int} over six key shapes (small, negative, small with rare huge keys, a sliding window, mostly small with random 64-bit keys, descending), with the insertion order checked every 1000 operations; the expected value is from a Python dict model
+# expect: output 6392152294163203840
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn digest(m: {Int: Int}) -> Int:
+  var h = 0
+  for k, v in m:
+    h = mix(mix(h, k), v)
+  return h
+
+fn next(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s >>> 1
+
+fn key(mode: Int, i: Int, r: Int) -> Int:
+  if mode == 0: return r % 500
+  if mode == 1: return r % 600 - 300
+  if mode == 2:
+    if r % 1000 == 0: return (1 << 45) + r % 7
+    return r % 2000
+  if mode == 3: return i / 3 + r % 50
+  if mode == 4:
+    if r % 10 == 0: return r *% 2654435761
+    return r % 100
+  return 100000 - i + r % 5
+
+fn run(seed: Int, n: Int, mode: Int) -> Int:
+  var s = seed
+  var m: {Int: Int} = {}
+  var acc = 0
+  for i in 0..n:
+    let r = next(&s)
+    let k = key(mode, i, next(&s))
+    let op = r % 10
+    if op < 3:
+      if m.remove(k): acc = mix(acc, 1)
+    elif op < 6: m[k] = i
+    elif op < 8: m[k] = m.get(k, 0) + 1
+    elif op == 8:
+      if k in m: acc = mix(acc, m[k])
+    else: acc = mix(acc, m.get(k, -7))
+    if i % 1000 == 999: acc = mix(acc, digest(m))
+  return mix(mix(acc, m.len), digest(m))
+
+fn main():
+  var h = 0
+  for mode in 0..6:
+    for seed in 1..5: h = mix(h, run(seed, 8000, mode))
+  print("{h}")

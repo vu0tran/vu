@@ -1,0 +1,39 @@
+# attack: owned values (Str, [Int]) in dense maps: replaced (the old freed), removed, put back, changed in place by for k, var v, and the map hashed again with them in it: no leak, no double free
+# expect: output 2801 6770640064916045468 far late3099 again2 again1 433 8014440061679022948 8740888123767145296
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn main():
+  # owned values in a dense map: replaced (the old one freed), removed, put back, and the map turned
+  # back into a hashed one with them in it
+  var m: {Int: Str} = {}
+  for i in 0..3000: m[i] = "v{i}"
+  for i in 0..3000:
+    if i % 4 == 0: m[i] = "w{i * 2}"
+  for i in 0..3000:
+    if i % 5 == 0: m.remove(i)
+  for i in 0..300: m[i * 5] = "again{i}"
+  m[1 << 40] = "far"
+  for i in 3000..3100: m[i] = "late{i}"
+  var h = 0
+  for k, v in m:
+    h = mix(mix(h, k), v.len)
+  # lists as values, changed in place through the loop
+  var g: {Int: [Int]} = {}
+  for i in 0..2000: g[i % 500] = [i]
+  for i in 0..500:
+    if i % 3 == 0: g.remove(i)
+  for i in 0..100: g[i * 3] = [i, i]
+  for k, var xs in g:
+    xs.push(k)
+    xs.push(xs.len)
+  var t = 0
+  for k, xs in g:
+    for x in xs: t = mix(t, x)
+  # a plain-data map changed in place through the loop while dense
+  var c: {Int: Int} = {}
+  for i in 0..1000: c[i] = i
+  for k, var v in c: v += k * 3
+  var ct = 0
+  for k, v in c: ct = mix(ct, v)
+  print("{m.len} {h} {m[1 << 40]} {m[3099]} {m[10]} {m.get(5, "?")} {g.len} {t} {ct}")

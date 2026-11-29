@@ -174,6 +174,21 @@ What's left is flat: type-checking the linted packages and the imported declarat
 worker for itself) about a third, staticcheck a quarter (its IR 9%), parsing the linted files 14%,
 vet 9%, ineffassign 7%, unused 6%.
 
+**go.mod read once, the walk's lists lent (2026-11-29): 2.3 to 2.5% fewer instructions.** A profile
+(`vu build --profile`, x/text v0.16.0 and x/tools v0.24.0, standard linters, `--no-cache`, 7,916
+samples) put 3.4% of CPU in stdversion reading the module's go.mod for every package (it now keeps
+the text `read_gomod` read once per worker), and 1.1% in sc_g1's and sc_g4's copies of the
+package's preorder; their parent arrays were the same push_kids over the same nodes as
+`vet.walk_pkg`'s, so both now borrow the Walk's lists and give them back (recomputed only if the
+tree grew after the walk). The checks that loop over the whole preorder skipping other kinds,
+which `docs/fusion.md` on idea-pure-fusion estimated at 650 instructions per node, took about 1%
+there (the loop line and the kind test after it), so they were left as they are. Median of 9
+alternating runs, instructions retired: x/text 14.63 G to 14.30 G, x/tools 9.75 G to 9.51 G; wall
+time the same within noise (0.30/0.29 s, 0.23/0.23 s, a shared machine). Output byte for byte the
+same on those two, `tools/synth`, `tools/fmtcases`, `tools/impcases` (the default, `opt_a`..`opt_c`,
+gofmt+goimports and `default: all` configs, text and JSON: 60 runs) and a go 1.21 module stdversion
+reports on.
+
 ## goimports, ST1000 and ST1003, a whole monorepo (2026-11-24)
 
 goimports (`goimports.vu`), on the printer: x/tools' own import sorting (not go/ast's: grouping by

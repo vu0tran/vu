@@ -1,0 +1,18 @@
+# attack: a literal that turns up everywhere (a space): after three candidates close together the search goes on with the forward DFA alone, from where the last try stopped; matches before, after and across that point
+# expect: output [ ] 9:14,17:21,40:44 ab cd ef <> x <> q r s t u v w x y <> ab cd ef | x | q r s t u v w x y | / [ ] 14:17,28:31 a b c d e f g <> a b c d e <> a b c d e f g | a b c d e | / [ ms] 16:20,24:29  ms ms ms ms ms <> ms <>  ms ms ms ms ms | ms | / [ ] 8:14,15:21 a b c d <> <> a b c d | | / [ x] 0:4,65:68 <> a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a <> | a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a |
+import re
+
+fn one(pat: Str, s: Str) -> Str:
+  let r = re.compile(pat) else return "error"
+  var it: [Str] = []
+  for m in re.finditer(r, s): it.push("{m.start}:{m.end}")
+  return "[" + r.inner + "] " + ",".join(it) + " " + re.sub(r, s, "<>") + " " + "|".join(re.split(r, s))
+
+fn main():
+  var out: [Str] = []
+  out.push(one("[a-z]+ [a-z]+[0-9]", "ab cd ef gh i1 x y z9 q r s t u v w x y z a1"))
+  out.push(one("[a-z]+ [0-9]", "a b c d e f g h 1 a b c d e f 2"))
+  out.push(one("\\d+ ms", " ms ms ms ms ms 1 ms ms 22 ms"))
+  out.push(one("\\w+ \\w+ \\w+X", "a b c d e f gX h i jX"))
+  out.push(one("[a-z]+ x", "ab x a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a b x"))
+  print(" / ".join(out).replace("\n", "~"))
