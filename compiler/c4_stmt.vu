@@ -2142,18 +2142,30 @@ fn append_fused(var g: G, n: Node, target: Str) -> Bool:
   if rhs.k == "bin" and rhs.op == "+":
     let ops = str_chain(&g, rhs)
     if ops.len < 2: return false
+    # (a literal piece is put with its length known to the C compiler, with no temporary)
     var bs: [Bw] = []
-    for x in ops: bs.push(bw_begin(&g, x, ""))
+    var lit: [Bool] = []
+    for x in ops:
+      let is_lit = x.k == "str" and all_text(x)
+      lit.push(is_lit)
+      if is_lit: bs.push(Bw(0, "", "Str", "", "", no_place()))
+      else: bs.push(bw_begin(&g, x, ""))
     var lens: [Str] = []
     var cats: [Str] = []
-    for b in bs:
-      lens.push("(" + b.code + ").len")
-      cats.push("vu_str_cat(&" + target + ", &" + b.code + ");")
-    var rc = "({{ vu_str_reserve(&" + target + ", " + join(lens, " + ") + "); " + join(cats, " ") + " }})"
+    for i in 0..bs.len:
+      if lit[i]:
+        let text = text_of(ops[i])
+        lens.push("{text.len}")
+        cats.push("vu_str_put(&" + target + ", (const uint8_t *)" + cstr(text) + ", {text.len});")
+      else:
+        lens.push("(" + bs[i].code + ").len")
+        cats.push("vu_str_put(&" + target + ", (" + bs[i].code + ").data, (" + bs[i].code + ").len);")
+    var rc = "({{ vu_str_room(&" + target + ", " + join(lens, " + ") + "); " + join(cats, " ") + " }})"
     var k = ops.len - 1
     while k >= 0:
-      let r = bw_end(&g, ops[k], bs[k], rc, "~void")
-      rc = r.code
+      if not lit[k]:
+        let r = bw_end(&g, ops[k], bs[k], rc, "~void")
+        rc = r.code
       k -= 1
     emit(&g, rc + ";")
     return true
@@ -2161,14 +2173,14 @@ fn append_fused(var g: G, n: Node, target: Str) -> Bool:
     var sl: [Str] = []
     for part in rhs.kids:
       if part.k == "text":
-        sl.push("vu_str_cat_bytes(&" + target + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
+        sl.push("vu_str_room(&" + target + ", {part.v.len}); vu_str_put(&" + target + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
         continue
       let x = part.kids[0]
       if probe_type(&g, x) == "Str":
         if part.name != "" or part.name2 != "" or part.op != "" or part.prec != -1:
           err(g, x.line, "format specs like :8 apply to numbers, not strings")
         let b = bw_begin(&g, x, "")
-        let r = bw_end(&g, x, b, "vu_str_cat(&" + target + ", &" + b.code + ")", "~void")
+        let r = bw_end(&g, x, b, "({{ vu_str_room(&" + target + ", (" + b.code + ").len); vu_str_put(&" + target + ", (" + b.code + ").data, (" + b.code + ").len); }})", "~void")
         sl.push(r.code + ";")
       else:
         let fo = fmt_one(&g, x, part)

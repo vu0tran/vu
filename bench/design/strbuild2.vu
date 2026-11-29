@@ -1,0 +1,11 @@
+# Building text in a loop by interpolation: s += "{name},{i};{n}\n" (Ints formatted too).
+fn main():
+  let n = arg(1, 2000000)
+  var names: [Str] = []
+  for i in 0..100:
+    names.push("item{i}")
+  var out = ""
+  for i in 0..n:
+    let name = names[i % 100]
+    out += "{name},{i};{i * 7 % 1000}\n"
+  print("{out.len} {out[out.len - 9..out.len - 1]}")

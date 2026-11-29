@@ -3755,3 +3755,16 @@ comparison whose other side changes the string with `&` (copied as before): foun
   pattern needs the list to be used nowhere else, which is rare in the programs here.
 - *`lines()`:* Vu has none; `split("\n")` is the idiom and is covered.
 - *A par loop indexing a struct list:* kept as one list (above).
+
+**Appends at `push_str` speed.** Where `strbuild`'s 0.70 G instructions went (C and disassembly): each
+piece called `vu_str_cat`, which tested `s == t` and then called `vu_str_reserve` (not inlined) and
+`memcpy` of a length the C compiler didn't know, and each literal piece was a temporary `vu_str`. Now
+the fused append checks room once inline (`vu_str_room`: an owned buffer with room returns at once,
+anything else takes the old path) and puts each piece with `vu_str_put` (a `memcpy` and a length
+update); a literal piece's length is a constant, so its `memcpy` becomes a store. Interpolation
+appends put their text and Str parts the same way. `strbuild`: 0.70 G -> **0.37 G**, 0.03 s; Rust
+`push_str`/`push` 0.42 G, 0.03 s; Rust `format!` 5.18 G. `strbuild2` (interpolation with Ints):
+1.28 G before this round -> 0.72 G, 0.04 s; Rust `write!` into the String 1.40 G, 0.08 s. Ints are
+still formatted into a buffer and copied (`vu_str_cat_int`); that is most of what's left in
+`strbuild2`. Attack round (targeted 1023): a string that starts as a literal (static, copied on its
+first change), only empty pieces, split views as pieces, growth past many doublings: found nothing.

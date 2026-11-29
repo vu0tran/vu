@@ -1,0 +1,16 @@
+# attack: appends put straight into the string after one room check: a string that starts as a literal (static text, copied on its first change), empty pieces only, pieces that are views of a split, growth past many doublings, and an interpolation of Str pieces and Ints
+# expect: output lit 3 abc 200000 x=1,y=-22;
+fn main():
+  var s = "lit"
+  s += "" + ""
+  let a = s + ""
+  var t = ""
+  for p in "a,b,c".split(","):
+    t += p + "" + ""
+  var big = ""
+  for i in 0..100000:
+    big += "a" + "b"
+  var u = ""
+  let x = "x"
+  u += "{x}={1},y={-22};"
+  print(a + " {s.len} " + t + " {big.len} " + u)

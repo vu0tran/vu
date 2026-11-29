@@ -705,6 +705,16 @@ static void vu_str_cat_bytes(vu_str *s, const uint8_t *p, int64_t n) {
     if (n) memcpy(s->data + s->len, p, (size_t)n);
     s->len += n;
 }
+/* s += a + b + ... (append_fused): room for extra more bytes, with the common case (an owned buffer
+   with room) inline; then each piece is put with no check of its own. */
+static inline void vu_str_room(vu_str *s, int64_t extra) {
+    if (__builtin_expect(s->cap > 0 && extra >= 0 && s->len <= s->cap - extra, 1)) return;
+    vu_str_reserve(s, extra);
+}
+static inline void vu_str_put(vu_str *s, const uint8_t *p, int64_t n) {
+    if (n) memcpy(s->data + s->len, p, (size_t)n);
+    s->len += n;
+}
 static void vu_str_cat(vu_str *s, const vu_str *t) {
     if (s == t) {  /* s += s: copy the length first, since growing s moves its bytes */
         int64_t n = s->len;
