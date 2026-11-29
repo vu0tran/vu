@@ -3697,3 +3697,21 @@ On x86-64 (AMD EPYC, no counters) the mean is 0.972 over 34, with soa_par +683%.
 changes: gcc stays the C compiler for optimized builds on Linux, and clang only builds the released
 compiler (which has no par loops).
 
+### n-body against Rust with LTO: what the gap is (measured, nothing changed)
+
+Rust's n-body with `-C lto=fat` takes 8.27 G instructions (macOS) against Vu's 15.17 G; without LTO
+it takes 15.18 G, the same as Vu. Its hot loop is one fully unrolled step of 165 instructions with no
+load or store: all five bodies live in registers, and pairs of them are computed two at a time
+(fmla.2d, fsub.2d). Vu's C, hand-edited, on Apple clang 21: the elements through a restrict pointer
+and the length in a local, or a restrict data parameter: no change (15.17 G); the length made the
+constant 5: no change; no drop at the end (so nothing captures the list): no change; the allocator
+marked malloc and alloc_size, or inlined to malloc and free: no change. The real difference is the
+unrolling: clang leaves advance's four inner loops rolled (25 instructions each); with
+`#pragma clang loop unroll(full)` on them, or `-mllvm -unroll-threshold=450`, 13.02 G and 1.84 ->
+1.48 s, the bodies then in registers too (the 56 memory operations left are spills); with
+`-mllvm -slp-threshold=-6` as well, 11.97 G. The same program written as plain C (an array of
+structs on the heap or the stack, the same fma calls) takes 15.17-15.37 G with Apple clang and with
+LLVM 19's clang (rustc 1.85's LLVM), so Vu's C is as fast as C written by hand here; what rustc
+gives LLVM after LTO unrolls and vectorizes further. Not taken: the unroll threshold for everything
+(the compiler 2.5% slower); a per-loop pragma needs a loop count known only once the C is inlined.
+
