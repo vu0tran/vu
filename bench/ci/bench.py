@@ -54,7 +54,10 @@ def count(cmd, stdin):
         cg = os.path.join(OUT, "cg.out")
         p = subprocess.run(["valgrind", "--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=" + cg] + cmd, stdin=fin, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         m = re.search(rb"I\s+refs:\s+([\d,]+)", p.stderr)
-        return int(m.group(1).replace(b",", b"")) if m else None
+        n = int(m.group(1).replace(b",", b"")) if m else None
+        if p.returncode != 0 or not n or n < 10000000:
+            print(f"  (cachegrind on {os.path.basename(cmd[0])}: exit {p.returncode}, I refs {n}: {p.stderr[-600:].decode(errors='replace')})", flush=True)
+        return n
     return None
 
 def wall(cmd, stdin):

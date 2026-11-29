@@ -77,7 +77,8 @@ jobs:
       - name: Build Vu (from its seed)
         run: cd src && ./vu version
       - name: Measure
-        run: python3 ci/bench/ci/bench.py --src src --runs "${{ inputs.runs || '5' }}" --counter "${{ inputs.counter || 'auto' }}" --json "bench-${{ matrix.os }}-$(echo '${{ matrix.ref }}' | tr / -).json" ${{ inputs.suites }}
+        # (bench/ci/options: extra arguments for a push-triggered run, e.g. --counter cachegrind proto)
+        run: python3 ci/bench/ci/bench.py --src src --runs "${{ inputs.runs || '5' }}" --counter "${{ inputs.counter || 'auto' }}" $(grep -v '^#' ci/bench/ci/options 2>/dev/null) --json "bench-${{ matrix.os }}-$(echo '${{ matrix.ref }}' | tr / -).json" ${{ inputs.suites }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
