@@ -2198,7 +2198,7 @@ fn s_each(var g: G, n: Node) -> Bool:
   emit(&g, ct(g, t) + " *" + lp + " = &" + lst + "; int64_t " + ln + " = " + lp + "->" + cnt + ";")
   let before = snapshot(g)
   open(&g, "for (int64_t " + ix + " = 0; " + ix + " < " + ln + "; " + ix + "++) {{")
-  if is_map: emit(&g, "if (!" + lp + "->ents[" + ix + "].live) continue;   /* removed entry */")
+  if is_map: emit(&g, "if (!vu_mlive_" + mg(g, t) + "(&" + lp + "->ents[" + ix + "])) continue;   /* removed entry */")
   if root >= 0:
     var mode = "read"
     if n.flag: mode = "lock"

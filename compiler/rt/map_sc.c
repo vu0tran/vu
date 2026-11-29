@@ -1,4 +1,6 @@
-struct ME_@@M@@ { @@KC@@ key; @@VC@@ val; uint64_t hash; bool live; };
+/* (a removed entry's key has len -1: no flag of its own, so an entry is 40 bytes for {Str: Int}, was 48) */
+struct ME_@@M@@ { @@KC@@ key; @@VC@@ val; uint64_t hash; };
+static inline bool vu_mlive_@@M@@(const ME_@@M@@ *en) { return en->key.len >= 0; }
 /* Small maps (up to VU_SMALL_MAP entries) have no index: a scan comparing keys beats hashing them.
    Bigger maps hash with a keyed multiply-mix (vu_fhash; SipHash once an insert's probe runs past
    VU_MPROBE slots, see vu_msip) and probe an index into the entries (linear probing). An index slot is 0
@@ -20,14 +22,14 @@ static inline int64_t vu_mfindh_@@M@@(const @@M@@ *m, const @@KC@@ *k, uint64_t 
         if ((s & ~em) != tag) continue;
         int64_t e = (int64_t)(s & em) - 1;
         const ME_@@M@@ *en = &m->ents[e];
-        if (en->live && en->hash == h && vu_str_eq(&en->key, k)) return e;
+        if (vu_mlive_@@M@@(en) && en->hash == h && vu_str_eq(&en->key, k)) return e;
     }
 }
 static int64_t vu_mfind_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
     if (!m->nidx) {
         for (int64_t i = 0; i < m->nents; i++) {
             const ME_@@M@@ *en = &m->ents[i];
-            if (en->live && (vu_str_eq(&en->key, k))) return i;
+            if (vu_mlive_@@M@@(en) && (vu_str_eq(&en->key, k))) return i;
         }
         return -1;
     }
@@ -36,7 +38,7 @@ static int64_t vu_mfind_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
 }
 static void vu_mindex_@@M@@(@@M@@ *m, int64_t want) {
     int64_t j = 0;
-    for (int64_t i = 0; i < m->nents; i++) if (m->ents[i].live) m->ents[j++] = m->ents[i];
+    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_@@M@@(&m->ents[i])) m->ents[j++] = m->ents[i];
     m->nents = j;
     int64_t n = 8;
     while (n < want) { if (n >= ((int64_t)1 << 32)) vu_oom(); n *= 2; }   /* (a slot holds an entry's number in 32 bits) */
@@ -55,7 +57,7 @@ static void vu_mindex_@@M@@(@@M@@ *m, int64_t want) {
 static void vu_mbig_@@M@@(@@M@@ *m) {
     for (int64_t i = 0; i < m->nents; i++) {
         ME_@@M@@ *en = &m->ents[i];
-        if (!en->live) continue;
+        if (!vu_mlive_@@M@@(en)) continue;
         en->hash = vu_mhash_@@M@@(m, &en->key);
     }
     vu_mindex_@@M@@(m, (m->live + 1) * 2);
@@ -66,7 +68,7 @@ static void vu_msip_@@M@@(@@M@@ *m) {
     m->sip = true;
     for (int64_t i = 0; i < m->nents; i++) {
         ME_@@M@@ *en = &m->ents[i];
-        if (en->live) en->hash = vu_siphash(en->key.data, (size_t)en->key.len);
+        if (vu_mlive_@@M@@(en)) en->hash = vu_siphash(en->key.data, (size_t)en->key.len);
     }
     vu_mindex_@@M@@(m, (m->live + 1) * 2);
 }
@@ -88,7 +90,7 @@ static int64_t vu_madd_@@M@@(@@M@@ *m, @@KC@@ *k, uint64_t h, uint64_t at, bool 
     }
     int64_t e = m->nents;
     ME_@@M@@ *en = &m->ents[e];
-    en->key = take ? *k : vu_str_dup(k); en->hash = m->nidx ? h : 0;en->live = true;
+    en->key = take ? *k : vu_str_dup(k); en->hash = m->nidx ? h : 0;
     m->nents++;
     m->live++;
     if (m->nidx) {
@@ -122,7 +124,7 @@ static bool vu_mremove_@@M@@(@@M@@ *m, const @@KC@@ *k) {
     if (e < 0) return false;
     ME_@@M@@ *en = &m->ents[e];
     drop_Str(&en->key);
-    en->live = false;
+    en->key = (vu_str){NULL, -1, 0};
     m->live--;
     return true;
 }
@@ -143,7 +145,7 @@ static @@VC@@ *vu_mslot_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ d, bool take) {
     return &m->ents[e].val;
 }
 static void vu_dropents_@@M@@(ME_@@M@@ *ents, int64_t n) {
-    for (int64_t i = 0; i < n; i++) { ME_@@M@@ *en = &ents[i]; if (!en->live) continue; drop_Str(&en->key);}
+    for (int64_t i = 0; i < n; i++) { ME_@@M@@ *en = &ents[i]; if (!vu_mlive_@@M@@(en)) continue; drop_Str(&en->key);}
 }
 static void vu_freeents_@@M@@(void *v, int64_t n) { vu_dropents_@@M@@((ME_@@M@@ *)v, n); free(v); }
 static void drop_@@M@@(@@M@@ *p) {
