@@ -1365,11 +1365,14 @@ fn sort_by(var g: G, e: Node, p: Place, by_at: Int) -> CT:
   let fv = tmp(&g)
   var drop = ""
   if not r.p.ok and tkind(g, r.ty) == "fn": drop = " vu_fn_drop(&" + fv + ");"
-  return CT("({{ vu_fn " + fv + " = " + r.code + "; vu_sort_by((" + p.code + ").data, (" + p.code + ").len, sizeof(" + ct(g, et) + "), vu_less_" + mg(g, ft) + ", &" + fv + ", " + rev + ");" + drop + " }})", "~void")
+  # (the sort is written out here, VU_SORT_BY in the runtime, so the comparison can be inlined)
+  var deref = ""
+  if by_value(g, et): deref = "*"
+  return CT("({{ vu_fn " + fv + " = " + r.code + "; VU_SORT_BY(" + ct(g, et) + ", (" + p.code + ").data, (" + p.code + ").len, " + rev + ", vu_call_" + mg(g, ft) + ", " + fv + ", " + deref + ");" + drop + " }})", "~void")
 
 # xs.sort(key: fn(x) => x.age): sorted by what the function gives for each element (an Int, Float,
-# Byte, Bool or Str), stable, any element type; reverse: true as well. The key is computed for each
-# comparison (twice): keep it cheap.
+# Byte, Bool or Str), stable, any element type; reverse: true as well. The key is computed once for
+# each element (vu_sort_key_num and vu_sort_key_str in the runtime).
 fn sort_key(var g: G, e: Node, p: Place, key_at: Int) -> CT:
   var rev = "0"
   for i in 1..e.kids.len:
@@ -1407,7 +1410,9 @@ fn sort_key(var g: G, e: Node, p: Place, key_at: Int) -> CT:
   let fv = tmp(&g)
   var drop = ""
   if temp and k == "fn": drop = " vu_fn_drop(&" + fv + ");"
-  return CT("({{ vu_fn " + fv + " = " + code + "; vu_sort_by((" + p.code + ").data, (" + p.code + ").len, sizeof(" + ct(g, et) + "), vu_keyless_" + mg(g, ft) + ", &" + fv + ", " + rev + ");" + drop + " }})", "~void")
+  var sorter = "vu_sort_key_num"
+  if f.ret == "Str": sorter = "vu_sort_key_str"
+  return CT("({{ vu_fn " + fv + " = " + code + "; " + sorter + "((" + p.code + ").data, (" + p.code + ").len, sizeof(" + ct(g, et) + "), vu_keyof_" + mg(g, ft) + ", &" + fv + ", " + rev + ");" + drop + " }})", "~void")
 
 fn mentions_name(e: Node, name: Str) -> Bool:
   if e.k == "name" and e.name == name: return true

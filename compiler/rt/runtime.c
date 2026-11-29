@@ -743,12 +743,28 @@ __attribute__((noinline)) static vu_str vu_str_concat(const vu_str *a, const vu_
     vu_str_cat_bytes(&r, b->data, b->len);
     return r;
 }
-static bool vu_str_eq(const vu_str *a, const vu_str *b) {
-    return a->len == b->len && (a->len == 0 || memcmp(a->data, b->data, (size_t)a->len) == 0);
+/* The first 8 bytes of an owned string's buffer (cap > 0 is the buffer's size: when it's 8 or more, all
+   8 can be read, past len too), as a big-endian number with the bytes from n on cleared. */
+static inline uint64_t vu_str_head8(const vu_str *s, int64_t n) {
+    uint64_t v;
+    memcpy(&v, s->data, 8);
+    v = __builtin_bswap64(v);
+    return n >= 8 ? v : v & ~(UINT64_MAX >> (8 * n));
 }
-static int vu_str_cmp(const vu_str *a, const vu_str *b) {
+/* Short strings (up to 8 bytes, in buffers of 8 or more) compare as one number each, without memcmp. */
+static inline bool vu_str_eq(const vu_str *a, const vu_str *b) {
+    if (a->len != b->len) return false;
+    if (a->len <= 8 && a->cap >= 8 && b->cap >= 8) return a->len == 0 || vu_str_head8(a, a->len) == vu_str_head8(b, b->len);
+    return a->len == 0 || memcmp(a->data, b->data, (size_t)a->len) == 0;
+}
+static inline int vu_str_cmp(const vu_str *a, const vu_str *b) {
     int64_t n = a->len < b->len ? a->len : b->len;
-    int c = n ? memcmp(a->data, b->data, (size_t)n) : 0;
+    int c;
+    if (n > 0 && a->cap >= 8 && b->cap >= 8) {
+        uint64_t x = vu_str_head8(a, n), y = vu_str_head8(b, n);
+        if (x != y) return x < y ? -1 : 1;
+        c = n > 8 ? memcmp(a->data + 8, b->data + 8, (size_t)(n - 8)) : 0;
+    } else c = n ? memcmp(a->data, b->data, (size_t)n) : 0;
     return c ? c : (a->len > b->len) - (a->len < b->len);
 }
 /* s.read_le(at, n) / s.read_be(at, n): n bytes (1..8) at at as an Int, checked once. */
@@ -1113,58 +1129,273 @@ static vu_str vu_join(const vu_str *sep, const vu_str *items, int64_t n) {
     }
     return r;
 }
-/* ---- sorting: a stable merge sort. Floats sort NaN after every number. With rev the order is
-   reversed but still stable (equal elements keep their order), as in Python's sorted(reverse=True). */
+/* ---- sorting. Every sort is stable (equal elements keep their order, with rev too, as in Python's
+   sorted(reverse=True)); Floats sort NaN after every number (before them with rev).
+   Numbers (and sort(key:) by a number) sort by a radix sort: each value becomes a 64-bit key that
+   compares as an unsigned integer (rev: its complement), and an LSD pass a byte at a time moves the
+   elements by it, skipping the bytes every key shares (a list of Ints below 2^32 takes four passes;
+   bytes and bools, one). Short lists are sorted by insertion, and a list already in order is found by
+   one look and left alone.
+   Strings sort by an 8-byte radix too: each string's first 8 bytes (big-endian, zero-padded) are its
+   key; strings with the same 8 are then sorted by their next 8, and so on, and small groups by
+   insertion comparing from where they differ. What moves is a key and an index (16 bytes), and the
+   strings are put in order once, at the end.
+   sort(by:) is a merge sort (runs of 16 by insertion, then merges back and forth between the list and
+   one buffer). */
 #define VU_LT_NUM(x, y) ((x) < (y))
 #define VU_LT_F64(x, y) (!isnan(x) && (isnan(y) || (x) < (y)))
 #define VU_LT_STR(x, y) (vu_str_cmp(&(x), &(y)) < 0)
-#define VU_SORT_FN(NAME, T, LT) \
+static inline uint64_t vu_key_i64(int64_t x) { return (uint64_t)x ^ ((uint64_t)1 << 63); }
+static inline uint64_t vu_key_u8(uint8_t x) { return x; }
+static inline uint64_t vu_key_bool(bool x) { return x; }
+static inline uint64_t vu_key_f64(double x) {
+    if (isnan(x)) return UINT64_MAX;
+    if (x == 0) x = 0;   /* -0.0 and 0.0 are equal: one key, so they keep their order */
+    uint64_t b;
+    memcpy(&b, &x, 8);
+    return b >> 63 ? ~b : b | ((uint64_t)1 << 63);
+}
+/* An LSD radix sort of a (n elements of T) by KEY, through buf (room for n): stable. NB is how many
+   low bytes of the keys can differ (sizeof the key's type). */
+#define VU_RADIX_FN(NAME, T, KEY, NB) \
+static void NAME(T *a, T *buf, int64_t n, bool rev) { \
+    int64_t (*cnt)[256] = (int64_t (*)[256])calloc(NB, sizeof *cnt); \
+    if (!cnt) vu_oom(); \
+    uint64_t flip = rev ? UINT64_MAX : 0; \
+    for (int64_t i = 0; i < n; i++) { \
+        uint64_t k = KEY(a[i]) ^ flip; \
+        for (int b = 0; b < NB; b++) cnt[b][(k >> (8 * b)) & 255]++; \
+    } \
+    T *src = a, *dst = buf; \
+    uint64_t k0 = KEY(a[0]) ^ flip; \
+    for (int b = 0; b < NB; b++) { \
+        if (cnt[b][(k0 >> (8 * b)) & 255] == n) continue;   /* every key has this byte */ \
+        int64_t at = 0; \
+        for (int v = 0; v < 256; v++) { int64_t c = cnt[b][v]; cnt[b][v] = at; at += c; } \
+        for (int64_t i = 0; i < n; i++) { \
+            uint64_t k = KEY(src[i]) ^ flip; \
+            dst[cnt[b][(k >> (8 * b)) & 255]++] = src[i]; \
+        } \
+        T *t = src; src = dst; dst = t; \
+    } \
+    if (src != a) memcpy(a, src, (size_t)n * sizeof(T)); \
+    free(cnt); \
+}
+#define VU_SORT_FN(NAME, T, LT, KEY, NB) \
+VU_RADIX_FN(NAME##_radix, T, KEY, NB) \
 static void NAME(T *a, int64_t n, bool rev) { \
     if (n < 2) return; \
     if (n > (int64_t)(PTRDIFF_MAX / sizeof(T))) vu_oom(); \
-    T *buf = (T *)vu_malloc((size_t)n * sizeof(T)); \
-    for (int64_t w = 1; w < n; w = w > n / 2 ? n : w * 2) { \
-        for (int64_t lo = 0; lo < n - w; lo += 2 * w) { \
-            int64_t mid = lo + w, hi = mid + w < n ? mid + w : n, i = lo, j = mid, k = lo; \
-            while (i < mid && j < hi) { \
-                bool take_right = rev ? LT(a[i], a[j]) : LT(a[j], a[i]); \
-                buf[k++] = take_right ? a[j++] : a[i++]; \
-            } \
-            while (i < mid) buf[k++] = a[i++]; \
-            while (j < hi) buf[k++] = a[j++]; \
-            memcpy(a + lo, buf + lo, (size_t)(hi - lo) * sizeof(T)); \
+    int64_t s = 1; \
+    while (s < n && !(rev ? LT(a[s - 1], a[s]) : LT(a[s], a[s - 1]))) s++; \
+    if (s == n) return;   /* already in order */ \
+    if (n <= 32) { \
+        for (int64_t i = s; i < n; i++) { \
+            T x = a[i]; \
+            int64_t j = i; \
+            while (j > 0 && (rev ? LT(a[j - 1], x) : LT(x, a[j - 1]))) { a[j] = a[j - 1]; j--; } \
+            a[j] = x; \
         } \
+        return; \
     } \
+    T *buf = (T *)vu_malloc((size_t)n * sizeof(T)); \
+    NAME##_radix(a, buf, n, rev); \
     free(buf); \
 }
-VU_SORT_FN(vu_sort_i64, int64_t, VU_LT_NUM)
-VU_SORT_FN(vu_sort_u8, uint8_t, VU_LT_NUM)
-VU_SORT_FN(vu_sort_bool, bool, VU_LT_NUM)
-VU_SORT_FN(vu_sort_f64, double, VU_LT_F64)
-VU_SORT_FN(vu_sort_str, vu_str, VU_LT_STR)
-/* xs.sort(by: before): the same merge sort, elements of size sz compared by a function value through
-   less(ctx, x, y), which says whether x goes before y. Elements are moved as bytes (Vu values don't
-   point into themselves), so any element type sorts. */
-static void vu_sort_by(void *base, int64_t n, size_t sz, bool (*less)(void *, const void *, const void *), void *ctx, bool rev) {
-    if (n < 2) return;
-    if (n > (int64_t)(PTRDIFF_MAX / (int64_t)sz)) vu_oom();
-    char *a = (char *)base;
-    char *buf = (char *)vu_malloc((size_t)n * sz);
-    for (int64_t w = 1; w < n; w = w > n / 2 ? n : w * 2) {
-        for (int64_t lo = 0; lo < n - w; lo += 2 * w) {
-            int64_t mid = lo + w, hi = mid + w < n ? mid + w : n, i = lo, j = mid, k = lo;
-            while (i < mid && j < hi) {
-                bool take_right = rev ? less(ctx, a + i * sz, a + j * sz) : less(ctx, a + j * sz, a + i * sz);
-                if (take_right) memcpy(buf + (k++) * sz, a + (j++) * sz, sz);
-                else memcpy(buf + (k++) * sz, a + (i++) * sz, sz);
+VU_SORT_FN(vu_sort_i64, int64_t, VU_LT_NUM, vu_key_i64, 8)
+VU_SORT_FN(vu_sort_u8, uint8_t, VU_LT_NUM, vu_key_u8, 1)
+VU_SORT_FN(vu_sort_bool, bool, VU_LT_NUM, vu_key_bool, 1)
+VU_SORT_FN(vu_sort_f64, double, VU_LT_F64, vu_key_f64, 8)
+/* A key and the index of its element (sorting strings and sort(key:)). */
+typedef struct { uint64_t k; int64_t i; } vu_kix;
+static inline uint64_t vu_kix_key(vu_kix x) { return x.k; }
+VU_RADIX_FN(vu_radix_kix, vu_kix, vu_kix_key, 8)
+/* Bytes [d, d+8) of s as a big-endian number, zero past its end. */
+static inline uint64_t vu_chunk8(const vu_str *s, int64_t d) {
+    uint64_t v = 0;
+    int64_t n = s->len - d;
+    if (n >= 8) { memcpy(&v, s->data + d, 8); return __builtin_bswap64(v); }
+    for (int64_t j = 0; j < n; j++) v |= (uint64_t)s->data[d + j] << (56 - 8 * j);
+    return v;
+}
+/* a vs b, knowing their first d bytes (or all of the shorter one, if shorter) are equal */
+static inline int vu_str_cmp_from(const vu_str *a, const vu_str *b, int64_t d) {
+    int64_t n = a->len < b->len ? a->len : b->len;
+    if (d > n) d = n;
+    int c = n > d ? memcmp(a->data + d, b->data + d, (size_t)(n - d)) : 0;
+    return c ? c : (a->len > b->len) - (a->len < b->len);
+}
+/* p[0..n) (their .i index keys) put in the stable order of those strings, whose first d bytes are
+   the same; t: room for n. */
+static void vu_order_str(const vu_str *keys, vu_kix *p, vu_kix *t, int64_t n, int64_t d, int depth) {
+    if (n <= 16 || depth > 32) {
+        /* insertion, or a merge sort for a big group of long strings alike for 256+ bytes */
+        if (n > 16) {
+            for (int64_t w = 1; w < n; w *= 2) {
+                for (int64_t lo = 0; lo < n; lo += 2 * w) {
+                    int64_t mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n, i = lo, j = mid, k = lo;
+                    while (i < mid && j < hi) t[k++] = vu_str_cmp_from(&keys[p[j].i], &keys[p[i].i], d) < 0 ? p[j++] : p[i++];
+                    while (i < mid) t[k++] = p[i++];
+                    while (j < hi) t[k++] = p[j++];
+                }
+                memcpy(p, t, (size_t)n * sizeof *p);
             }
-            if (i < mid) { memcpy(buf + k * sz, a + i * sz, (size_t)(mid - i) * sz); k += mid - i; }
-            if (j < hi) { memcpy(buf + k * sz, a + j * sz, (size_t)(hi - j) * sz); k += hi - j; }
-            memcpy(a + lo * sz, buf + lo * sz, (size_t)(hi - lo) * sz);
+            return;
+        }
+        for (int64_t i = 1; i < n; i++) {
+            vu_kix x = p[i];
+            int64_t j = i;
+            while (j > 0 && vu_str_cmp_from(&keys[x.i], &keys[p[j - 1].i], d) < 0) { p[j] = p[j - 1]; j--; }
+            p[j] = x;
+        }
+        return;
+    }
+    bool more = false;   /* does any string go on past these 8 bytes? */
+    for (int64_t i = 0; i < n; i++) {
+        const vu_str *s = &keys[p[i].i];
+        p[i].k = vu_chunk8(s, d);
+        more |= s->len > d + 8;
+    }
+    vu_radix_kix(p, t, n, false);
+    for (int64_t a = 0; a < n;) {
+        int64_t b = a + 1;
+        while (b < n && p[b].k == p[a].k) b++;
+        if (b - a > 1) {
+            if (more) vu_order_str(keys, p + a, t, b - a, d + 8, depth + 1);
+            else {
+                /* all end within these 8 bytes, the same up to the shorter's end: the shorter goes first */
+                for (int64_t i = a; i < b; i++) p[i].k = (uint64_t)keys[p[i].i].len;
+                vu_radix_kix(p + a, t, b - a, false);
+            }
+        }
+        a = b;
+    }
+}
+/* The order (indices) that sorts keys[0..n) stably (rev: reversed, equal ones still in order). */
+static int64_t *vu_order_strs(const vu_str *keys, int64_t n, bool rev) {
+    vu_kix *p = (vu_kix *)vu_malloc((size_t)n * 2 * sizeof(vu_kix));
+    for (int64_t i = 0; i < n; i++) p[i].i = i;
+    vu_order_str(keys, p, p + n, n, 0, 0);
+    int64_t *ix = (int64_t *)p;   /* (written over p from the front: ix[i] is 8 bytes, p[i] 16) */
+    if (!rev) { for (int64_t i = 0; i < n; i++) ix[i] = p[i].i; }
+    else {
+        /* groups of equal strings from the last to the first, each in its order */
+        vu_kix *q = p + n;
+        memcpy(q, p, (size_t)n * sizeof *p);
+        int64_t o = 0;
+        for (int64_t b = n; b > 0;) {
+            int64_t a = b - 1;
+            while (a > 0 && vu_str_eq(&keys[q[a - 1].i], &keys[q[b - 1].i])) a--;
+            for (int64_t i = a; i < b; i++) ix[o++] = q[i].i;
+            b = a;
         }
     }
+    return ix;
+}
+/* Moves the elements (sz bytes each) into the order ix gives. */
+static void vu_apply_order(void *base, int64_t n, size_t sz, const int64_t *ix) {
+    char *a = (char *)base;
+    char *buf = (char *)vu_malloc((size_t)n * sz);
+    for (int64_t i = 0; i < n; i++) memcpy(buf + (size_t)i * sz, a + (size_t)ix[i] * sz, sz);
+    memcpy(a, buf, (size_t)n * sz);
     free(buf);
 }
+static void vu_sort_str(vu_str *a, int64_t n, bool rev) {
+    if (n < 2) return;
+    if (n > (int64_t)(PTRDIFF_MAX / (2 * (int64_t)sizeof(vu_kix)))) vu_oom();
+    int64_t s = 1;
+    while (s < n && !(rev ? VU_LT_STR(a[s - 1], a[s]) : VU_LT_STR(a[s], a[s - 1]))) s++;
+    if (s == n) return;   /* already in order */
+    int64_t *ix = vu_order_strs(a, n, rev);
+    vu_apply_order(a, n, sizeof(vu_str), ix);
+    free(ix);
+}
+/* xs.sort(key: f): f called once per element; then the elements are put in the keys' order. */
+static void vu_sort_key_num(void *base, int64_t n, size_t sz, uint64_t (*key)(void *, const void *), void *ctx, bool rev) {
+    if (n < 2) return;
+    if (n > (int64_t)(PTRDIFF_MAX / (2 * (int64_t)sizeof(vu_kix))) || n > (int64_t)(PTRDIFF_MAX / (int64_t)sz)) vu_oom();
+    vu_kix *p = (vu_kix *)vu_malloc((size_t)n * 2 * sizeof(vu_kix));
+    char *a = (char *)base;
+    bool sorted = true;
+    for (int64_t i = 0; i < n; i++) {
+        p[i].k = key(ctx, a + (size_t)i * sz) ^ (rev ? UINT64_MAX : 0);
+        p[i].i = i;
+        if (i && p[i].k < p[i - 1].k) sorted = false;
+    }
+    if (!sorted) {
+        vu_radix_kix(p, p + n, n, false);
+        int64_t *ix = (int64_t *)p;
+        for (int64_t i = 0; i < n; i++) ix[i] = p[i].i;
+        vu_apply_order(base, n, sz, ix);
+    }
+    free(p);
+}
+static void vu_sort_key_str(void *base, int64_t n, size_t sz, vu_str (*key)(void *, const void *), void *ctx, bool rev) {
+    if (n < 2) return;
+    if (n > (int64_t)(PTRDIFF_MAX / (2 * (int64_t)sizeof(vu_kix))) || n > (int64_t)(PTRDIFF_MAX / (int64_t)sz)) vu_oom();
+    vu_str *keys = (vu_str *)vu_malloc((size_t)n * sizeof(vu_str));
+    char *a = (char *)base;
+    for (int64_t i = 0; i < n; i++) keys[i] = key(ctx, a + (size_t)i * sz);
+    int64_t *ix = vu_order_strs(keys, n, rev);
+    vu_apply_order(base, n, sz, ix);
+    free(ix);
+    for (int64_t i = 0; i < n; i++) drop_Str(&keys[i]);
+    free(keys);
+}
+/* xs.sort(by: before), written out where it's called for the element type T: whether the element at
+   x goes before the one at y is CALL(F, x, y) (of *x and *y for a type passed by value: DEREF is *
+   then), so the C compiler sees which function the comparison calls and can inline it, and elements
+   move as T. A merge sort: runs of 16 by insertion, then merges back and forth between the list and
+   one buffer, skipping the merge of two runs already in order. Blocks of 2048 are sorted through first,
+   while they (and what their elements point to, when the comparison reads strings) are in the cache;
+   then the merges across blocks. Stable: an element goes before one that was ahead of it only when the
+   comparison says so (with rev, when it says the other goes first). */
+#define VU_SBEFORE(CALL, F, DEREF, X, Y) (vu_rev ? CALL(F, DEREF(Y), DEREF(X)) : CALL(F, DEREF(X), DEREF(Y)))
+/* one pass merging runs of w over [LO, HI) from vu_src to vu_dst */
+#define VU_SMERGE(CALL, F, DEREF, T, LO, HI, W) \
+    for (int64_t vu_lo = (LO); vu_lo < (HI); vu_lo += 2 * (W)) { \
+        int64_t vu_mid = vu_lo + (W) < (HI) ? vu_lo + (W) : (HI), vu_hi = vu_lo + 2 * (W) < (HI) ? vu_lo + 2 * (W) : (HI); \
+        int64_t vu_i = vu_lo, vu_j = vu_mid, vu_k = vu_lo; \
+        if (vu_mid < vu_hi && VU_SBEFORE(CALL, F, DEREF, &vu_src[vu_mid], &vu_src[vu_mid - 1])) \
+            while (vu_i < vu_mid && vu_j < vu_hi) { \
+                if (VU_SBEFORE(CALL, F, DEREF, &vu_src[vu_j], &vu_src[vu_i])) vu_dst[vu_k++] = vu_src[vu_j++]; \
+                else vu_dst[vu_k++] = vu_src[vu_i++]; \
+            } \
+        if (vu_i < vu_mid) { memcpy(vu_dst + vu_k, vu_src + vu_i, (size_t)(vu_mid - vu_i) * sizeof(T)); vu_k += vu_mid - vu_i; } \
+        if (vu_j < vu_hi) memcpy(vu_dst + vu_k, vu_src + vu_j, (size_t)(vu_hi - vu_j) * sizeof(T)); \
+    }
+#define VU_SORT_BY(T, DATA, LEN, REV, CALL, F, DEREF) do { \
+    T *vu_a = (DATA); int64_t vu_n = (LEN); bool vu_rev = (REV); \
+    if (vu_n > (int64_t)(PTRDIFF_MAX / sizeof(T))) vu_oom(); \
+    for (int64_t vu_lo = 0; vu_lo < vu_n; vu_lo += 16) { \
+        int64_t vu_hi = vu_lo + 16 < vu_n ? vu_lo + 16 : vu_n; \
+        for (int64_t vu_i = vu_lo + 1; vu_i < vu_hi; vu_i++) { \
+            T vu_x = vu_a[vu_i]; \
+            int64_t vu_j = vu_i; \
+            while (vu_j > vu_lo && VU_SBEFORE(CALL, F, DEREF, &vu_x, &vu_a[vu_j - 1])) { vu_a[vu_j] = vu_a[vu_j - 1]; vu_j--; } \
+            vu_a[vu_j] = vu_x; \
+        } \
+    } \
+    if (vu_n > 16) { \
+        T *vu_buf = (T *)vu_malloc((size_t)vu_n * sizeof(T)); \
+        T *vu_src = vu_a, *vu_dst = vu_buf, *vu_t; \
+        /* (7 passes in each block, the same for a short last one, so every block ends in vu_buf) */ \
+        for (int64_t vu_bl = 0; vu_bl < vu_n; vu_bl += 2048) { \
+            int64_t vu_bh = vu_bl + 2048 < vu_n ? vu_bl + 2048 : vu_n; \
+            vu_src = vu_a; vu_dst = vu_buf; \
+            for (int64_t vu_w = 16; vu_w < 2048; vu_w *= 2) { \
+                VU_SMERGE(CALL, F, DEREF, T, vu_bl, vu_bh, vu_w) \
+                vu_t = vu_src; vu_src = vu_dst; vu_dst = vu_t; \
+            } \
+        } \
+        for (int64_t vu_w = 2048; vu_w < vu_n; vu_w *= 2) { \
+            VU_SMERGE(CALL, F, DEREF, T, 0, vu_n, vu_w) \
+            vu_t = vu_src; vu_src = vu_dst; vu_dst = vu_t; \
+        } \
+        if (vu_src != vu_a) memcpy(vu_a, vu_src, (size_t)vu_n * sizeof(T)); \
+        free(vu_buf); \
+    } \
+} while (0)
 /* min(xs) / max(xs): the first smallest (largest) element, in the same order as sorting. */
 #define VU_PICK_FN(NAME, T, LT) \
 static int64_t NAME(const T *a, int64_t n, bool want_max, int line) { \
