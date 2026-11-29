@@ -1,0 +1,42 @@
+# attack: a fused push anywhere in the body (statements before and after it, a var, an inner loop), and the loops that must not be fused: a continue or break that skips it, a push inside an if, a ? that leaves with elements pushed, a second push
+# expect: output 50 9419 13 1 19 12 10 20 10 -1 91 90
+fn pick(x: Int) -> Int throws:
+  if x > 90: fail "big"
+  return x * 2
+
+fn tried(n: Int, var out: [Int]) -> Int throws:
+  for i in 0..n:
+    let v = pick(i)?
+    out.push(v)
+  return out.len
+
+fn main():
+  let cum = [3, 7, 12, 20]
+  var a: [Int] = []
+  var k = 0
+  for j in 0..50:
+    var i = 0
+    while i < cum.len - 1 and (j * 7) % 20 >= cum[i]: i += 1
+    a.push(i * 100 + k)
+    k += 3
+    if k >= 10: k = 0
+  var b: [Int] = []
+  for j in 0..20:
+    if j % 3 == 0: continue
+    b.push(j)
+  var c: [Int] = []
+  for j in 0..20:
+    if j == 12: break
+    c.push(j)
+  var d: [Int] = []
+  for j in 0..20:
+    if j % 2 == 0: d.push(j)
+  var e: [Int] = []
+  for j in 0..10:
+    e.push(j)
+    e.push(j * 10)
+  var f: [Int] = []
+  let r = tried(100, &f) else -1
+  var sa = 0
+  for x in a: sa += x
+  print("{a.len} {sa} {b.len} {b[0]} {b[b.len - 1]} {c.len} {d.len} {e.len} {e[3]} {r} {f.len} {f[45]}")

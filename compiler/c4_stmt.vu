@@ -1493,7 +1493,7 @@ fn s_range(var g: G, n: Node) -> Bool:
       emit(&g, "if ((uint64_t)((" + lv + ").cap - (" + lv + ").len) < " + trips + ") vu_reserve_" + mg(g, lt) + "(&" + lv + ", (int64_t)" + trips + " > (" + lv + ").cap ? (int64_t)" + trips + " : (" + lv + ").cap, {n.line});")
       emit(&g, ct(g, inner_of(lt)) + " *" + dv + " = (" + lv + ").data + (" + lv + ").len;")
       let pb = n.kids[n.kids.len - 1]
-      let pid = pb.kids[pb.kids.len - 1].kids[0].id
+      let pid = pb.kids[push_at(pb)].kids[0].id
       g.plain_idx[pid] = "^" + dv + "[" + cn + " - " + ta + "]"
       versioned(&g, n, header, cn, ta, tb, step, before, &lp)
       g.plain_idx.remove(pid)
@@ -1697,19 +1697,20 @@ fn vscan(e: Node, lv: Str, depth: Int, var s: VScan):
     if rn != "":
       s.changed[rn] = true
       s.refd[rn] = true
-  if k == "index" and e.kids.len == 2 and e.kids[0].k == "name":
+  if k == "index" and e.kids.len == 2 and list_key(e.kids[0]) != "":
+    let ln = list_key(e.kids[0])
     let ix = e.kids[1]
     var t = VSum(0, 0, "", 0, 0, lv != "")
     if lv != "": lv_sum(ix, lv, 1, &t)
     let m = mask_of(ix)
-    if t.ok and t.lvs == 1: s.idx.push(VIdx(e.id, e.kids[0].name + "", 0, t.off, t.name + "", t.sign))
-    elif ix.k == "int" and not ix.big and ix.ival <= VMAX_OFF: s.idx.push(VIdx(e.id, e.kids[0].name + "", 1, ix.ival, "", 0))
-    elif ix.k == "name": s.idx.push(VIdx(e.id, e.kids[0].name + "", 2, 0, ix.name + "", 0))
-    elif m >= 0: s.idx.push(VIdx(e.id, e.kids[0].name + "", 3, m, "", 0))
+    if t.ok and t.lvs == 1: s.idx.push(VIdx(e.id, ln + "", 0, t.off, t.name + "", t.sign))
+    elif ix.k == "int" and not ix.big and ix.ival <= VMAX_OFF: s.idx.push(VIdx(e.id, ln + "", 1, ix.ival, "", 0))
+    elif ix.k == "name": s.idx.push(VIdx(e.id, ln + "", 2, 0, ix.name + "", 0))
+    elif m >= 0: s.idx.push(VIdx(e.id, ln + "", 3, m, "", 0))
     # (other indexes stay checked)
     vscan(ix, lv, depth, &s)
     return
-  if k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name": return
+  if k == "field" and e.name == "len" and e.kids.len == 1 and list_key(e.kids[0]) != "": return
   var d = depth
   if k == "range" or k == "while" or k == "each": d += 1
   if k == "each" and e.kids[0].k == "name":
@@ -1723,8 +1724,31 @@ type VPlan:
   ids: {Int: Str}      # hoisted index node -> its index in C (and arithmetic proven: see rprove)
   always: {Int: Str} = {}   # arithmetic proven without a check before the loop: unchecked in every copy
 
+# The list an index reads, as versioning names it: xs, or p.xs for a list field of a variable (the
+# struct-of-arrays rewrite's ps.x[i]); "" for anything else.
+fn list_key(e: Node) -> Str:
+  if e.k == "name": return e.name + ""
+  if e.k == "field" and e.kids.len == 1 and e.kids[0].k == "name" and e.name != "len": return e.kids[0].name + "." + e.name
+  return ""
+
+# The C of a list_key.
+fn list_lv(g: G, key: Str) -> Str:
+  let d = key.find(".")
+  if d < 0: return var_lv(g, lookup(g, key))
+  return "(" + var_lv(g, lookup(g, key[0..d])) + ")." + cf(key[d + 1..key.len])
+
 # Whether list name can't change length in the loop scanned into s (so its length can be read once).
+# p.xs: when p is a struct variable the loop names only as p.xs[...] and p.xs.len (any other use of p
+# is in s.other).
 fn stable_list(g: G, s: VScan, name: Str) -> Bool:
+  let d = name.find(".")
+  if d >= 0:
+    let base = name[0..d]
+    if base in s.other or base in s.decl or base in s.changed: return false
+    let bv = lookup(g, base)
+    if bv < 0 or tkind(g, g.vars[bv].ty) != "struct" or not (g.vars[bv].ty in g.structs) or has_frozen(g, bv, "part"): return false
+    let ft = struct_field(g, g.vars[bv].ty, name[d + 1..name.len])
+    return ft != "" and tkind(g, ft) == "list"
   if name in s.other or name in s.decl: return false
   let v = lookup(g, name)
   return v >= 0 and (tkind(g, g.vars[v].ty) == "list" or g.vars[v].ty == "Str") and not has_frozen(g, v, "part")
@@ -1746,7 +1770,7 @@ fn vhoist(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> 
     if x.kind == 2 or not stable_list(g, s, x.list): continue
     # (already unchecked in every copy: for x in xs's own index, each_as_range)
     if g.plain_idx.get(x.id, "") == "*": continue
-    let llv = var_lv(g, lookup(g, x.list))
+    let llv = list_lv(g, x.list)
     if x.kind == 1 or x.kind == 3:
       if x.kind == 1: plan.ids[x.id] = "{x.off}"
       else: plan.ids[x.id] = "*"   # (the index is computed as written; only its range check goes)
@@ -1782,7 +1806,7 @@ fn vhoist(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> 
     for a in s.accs:
       if a.name == x.name and (a.op != "=" or a.rhs.k != "name" or a.rhs.name != n.name): only = false
     if not only: continue
-    let llv = var_lv(g, lookup(g, x.list))
+    let llv = list_lv(g, x.list)
     plan.ids[x.id] = "*"
     let key = x.list + "|=" + x.name
     if not (key in held):
@@ -1978,7 +2002,7 @@ fn while_hoist(var g: G, n: Node) -> VPlan:
   var lists: [Str] = []
   for x in s.idx:
     if not stable_list(g, s, x.list): continue
-    let lv = var_lv(g, lookup(g, x.list))
+    let lv = list_lv(g, x.list)
     if x.kind == 1 or x.kind == 3:
       if x.kind == 1: plan.ids[x.id] = "{x.off}"
       else: plan.ids[x.id] = "*"
@@ -1987,7 +2011,7 @@ fn while_hoist(var g: G, n: Node) -> VPlan:
       plan.ids[x.id] = var_lv(g, lookup(g, x.name))
       lists.push(x.list + "")
   for name in dedup(lists):
-    let lv = var_lv(g, lookup(g, name))
+    let lv = list_lv(g, name)
     let ca = var_lv(g, lookup(g, a))
     let cb = var_lv(g, lookup(g, b))
     conds.push("(" + ca + " >= " + cb + " || (" + ca + " >= 0 && " + cb + " < (" + lv + ").len))")
@@ -2865,23 +2889,33 @@ fn plain_off(var g: G, plan: VPlan):
 # statement, after at most three lets; neither names xs; xs is a list of plain values.
 fn push_fusable(g: G, n: Node) -> Str:
   let b = n.kids[n.kids.len - 1]
-  if n.is_par or b.kids.len == 0 or b.kids.len > 4: return ""
-  let last = b.kids.len - 1
-  if b.kids[last].k != "exprstmt" or b.kids[last].kids.len != 1: return ""
-  let c = b.kids[last].kids[0]
-  if c.k != "call" or c.kids.len != 2 or c.kids[0].k != "field" or c.kids[0].name != "push": return ""
-  if c.kids[0].kids.len != 1 or c.kids[0].kids[0].k != "name" or c.kids[1].flag or c.kids[1].kids.len != 1: return ""
+  if n.is_par or b.kids.len == 0 or b.kids.len > 16: return ""
+  let at = push_at(b)
+  if at < 0: return ""
+  let c = b.kids[at].kids[0]
   let x = c.kids[0].kids[0].name
   let v = lookup(g, x)
   if v < 0 or tkind(g, g.vars[v].ty) != "list" or not is_copy(g, inner_of(g.vars[v].ty)): return ""
   if has_frozen(g, v, "part") or g.vars[v].frozen.len > 0 or g.vars[v].bits: return ""
-  # (and nothing that could leave the loop early: a ? would return with pushed elements uncounted)
-  if names_node(c.kids[1], x) or ef_bad(c.kids[1]) or has_kind(c.kids[1], "try") or has_kind(c.kids[1], "lambda"): return ""
-  # (lets may come first: let f = float(i) then xs.push(P(f, f * 0.5)))
-  for i in 0..last:
+  # (once a pass, and nothing that could skip it or leave the loop: a ? would return with pushed
+  # elements uncounted, a continue would leave a hole; random's `while ...: i += 1` then
+  # out.push(syms[i]) in fasta, repeat's push then `k += 1`)
+  for i in 0..b.kids.len:
     let st = b.kids[i]
-    if st.k != "let" or st.flag or names_node(st, x) or ef_bad(st) or has_kind(st, "try") or has_kind(st, "lambda"): return ""
+    if (i != at and names_node(st, x)) or ef_bad(st) or has_kind(st, "lambda") or has_kind(st, "try") or has_kind(st, "fail") or has_kind(st, "break") or has_kind(st, "continue") or has_kind(st, "return"): return ""
+  if names_node(c.kids[1], x): return ""
   return x + ""
+
+# The index in block b of its statement xs.push(e) (xs a name, one argument), or -1: the first such.
+fn push_at(b: Node) -> Int:
+  for i in 0..b.kids.len:
+    let st = b.kids[i]
+    if st.k != "exprstmt" or st.kids.len != 1: continue
+    let c = st.kids[0]
+    if c.k != "call" or c.kids.len != 2 or c.kids[0].k != "field" or c.kids[0].name != "push": continue
+    if c.kids[0].kids.len != 1 or c.kids[0].kids[0].k != "name" or c.kids[1].flag or c.kids[1].kids.len != 1: continue
+    return i
+  return -1
 
 fn has_kind(e: Node, k: Str) -> Bool:
   if e.k == k: return true
@@ -2928,7 +2962,8 @@ fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s
   # unvectorized the deferred checks cost more than checks that stop: grid's blur with `% n`,
   # 5.29G -> 6.42G instructions tried)
   let pb = n.kids[n.kids.len - 1]
-  if spec and pb.kids.len > 0 and pb.kids[pb.kids.len - 1].kids.len == 1 and g.plain_idx.get(pb.kids[pb.kids.len - 1].kids[0].id, "").startswith("^") and var_div(pb): spec = false
+  let pa = push_at(pb)
+  if spec and pa >= 0 and g.plain_idx.get(pb.kids[pa].kids[0].id, "").startswith("^") and var_div(pb): spec = false
   # Deferred checks on an Int carried from pass to pass (s += x) can't be vectorized (the flag depends
   # on each partial sum), and unvectorized they cost more than checks that stop. An Int changed only by
   # += and -= (once or more a pass, not in an inner loop) is a sum instead: its tried copy adds without

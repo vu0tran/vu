@@ -3711,12 +3711,34 @@ Left open:
   `vu_push_L_Float` meeting design's struct-of-arrays lists: the C of `vu_main` is identical on
   speed-design and speed-all, and with only `always_inline` removed from the speed-all C, clang
   vectorizes the steps loop again (2.04G -> 0.785G). fasta's rise from 1.93G to 2.40G has two steps:
-  the first (1.915G -> 2.240G) comes with runtime's merge (efe388f4 -> 0e6521d5), and the second
+  the first (1.915G -> 2.240G) is runtime's e517f110 (see below), and the second
   (+0.16G) with this branch's 3606dff7, which only changed the copies of one small loop. That second
   step is a clang code-layout effect, and wall time is the same or better.
 - **rows needs no codegen work.** In the machine code (clang, arm64), the build loop's `byte()`, `%`
   and shift checks are folded away. In the scan loop, `p % 8` is a single `and`, and the Int32 check
   on `hits += 1` costs three instructions on a path taken one pass in 16.
+- **The double path truncates.** A division on the double path is `__builtin_trunc(x * (1.0 / 2^k))`
+  of x >= 0, so it gives the Int quotient (floor, since x >= 0), not the exact fraction: `(a + b) / 2`
+  with an odd sum gives 3.0, not 3.5. Targeted 982 now checks odd sums halved and quartered in a
+  function that takes the double path (when the proof's box is wide enough, at least 2^24; a
+  narrower box keeps the Int arithmetic, unchecked).
+- **fasta, runtime's regression.** fasta rose from 1.91G to 2.24G at runtime's e517f110 (the push's
+  grow left to the C compiler, for bench/mem recs). Rather than undo that, push fusion now takes a
+  push anywhere in the loop's body, with any statements around it, as long as it's the only thing
+  naming the list, runs once a pass (not inside an `if`), and nothing in the body can skip it or
+  leave (no `break`, `continue`, `return`, `?` or `fail`). fasta's two inner loops (random's
+  `while` then `out.push(syms[i])`, repeat's push then `k += 1`) are now fused: 2.28G -> 1.68G
+  (efe388f4 measured 1.96G in the same run), identical output.
+- **design's soa, runtime's regression.** With the pushes forced inline, clang no longer
+  vectorized soa's steps loop, which kept a check on every `ps.x[i]`: loop versioning only knew
+  lists held in variables. It now also takes a list field of a variable (`s.xs[i]`, which is what
+  the struct-of-arrays rewrite makes) when the loop names the variable only that way.
+  soa 2.04G -> 0.637G (design alone 0.785G), keeping always_inline: without it, soa is 0.78G,
+  revcomp 0.64G -> 0.79G and memo 3% worse; soa2 and soa3 are also better with it (1.80G against
+  1.94G).
+- Attack tests 989 (pushes in the middle of the body; continue, break, an `if`, `?` and two pushes
+  are not fused) and 990 (field lists of different lengths, a field pushed to and the struct
+  replaced inside the loop, a field shorter than the loop).
 
 ## Round 35: memory, ownership and layout (branch speed-memory)
 
