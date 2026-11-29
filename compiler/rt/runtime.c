@@ -1849,7 +1849,15 @@ static uint64_t vu_siphash(const uint8_t *in, size_t len) {
     uint64_t b = ((uint64_t)len) << 56;
     size_t full = len - (len % 8);
     for (size_t i = 0; i < full; i += 8) { uint64_t m; memcpy(&m, in + i, 8); v3 ^= m; VU_SIPROUND; v0 ^= m; }
-    for (size_t i = 0; i < len % 8; i++) b |= ((uint64_t)in[full + i]) << (8 * i);
+    size_t r = len % 8;
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    /* the last r bytes without a loop: overlapping loads, as the byte loop below reads them */
+    if (r && len >= 8) { uint64_t t; memcpy(&t, in + len - 8, 8); b |= t >> (8 * (8 - r)); }
+    else if (r >= 4) { uint32_t lo, hi; memcpy(&lo, in, 4); memcpy(&hi, in + r - 4, 4); b |= (uint64_t)lo | ((uint64_t)hi << (8 * (r - 4))); }
+    else if (r) b |= (uint64_t)in[0] | ((uint64_t)in[r / 2] << (8 * (r / 2))) | ((uint64_t)in[r - 1] << (8 * (r - 1)));
+#else
+    for (size_t i = 0; i < r; i++) b |= ((uint64_t)in[full + i]) << (8 * i);
+#endif
     v3 ^= b; VU_SIPROUND; v0 ^= b;
     v2 ^= 0xff; VU_SIPROUND; VU_SIPROUND; VU_SIPROUND;
     return v0 ^ v1 ^ v2 ^ v3;
