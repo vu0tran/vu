@@ -1,0 +1,44 @@
+# attack: list literals built with one reservation and their length set last: Str, nested lists, structs owning Strs, Bools, optionals, elements made by calls that build lists themselves, then pushes past the exact capacity, pops, and a literal in a loop (freed each pass)
+# expect: output 3 abc|de|f 2 [1,2][3] 5 x7 true,false,true 2 nil 9 6 4950 4 ok
+type P:
+  name: Str
+  tags: [Str]
+
+fn mk(n: Int) -> [Int]:
+  return [n, n + 1, n + 2]
+
+fn join_ints(xs: [Int]) -> Str:
+  var s = "["
+  for i in 0..xs.len:
+    if i > 0: s += ","
+    s += "{xs[i]}"
+  return s + "]"
+
+fn main():
+  let ss = ["abc", "de", "f"]
+  var out = "{ss.len} {ss[0]}|{ss[1]}|{ss[2]}"
+  let nested = [[1, 2], [3]]
+  out += " {nested.len} " + join_ints(nested[0]) + join_ints(nested[1])
+  var ps = [P("x" + "7", ["a", "b"]), P("y", []), P("z", ["c"]), P("w", []), P("v", ["d", "e", "f"])]
+  out += " {ps.len} {ps[0].name}"
+  let bs = [true, false, true]
+  out += " {bs[0]},{bs[1]},{bs[2]}"
+  let os: [Int?] = [nil, 4]
+  var shown = "?"
+  if v = os[0]: shown = "{v}"
+  else: shown = "nil"
+  out += " {os.len} " + shown
+  var grown = [mk(1)[0], mk(2)[1], mk(3)[2]]
+  for k in 0..6: grown.push(k)
+  out += " {grown.len}"
+  let popped = grown.pop()
+  ps.push(P("u", ["g"]))
+  out += " {ps.len}"
+  var total = 0
+  for i in 0..100:
+    let row = [i, 0, 0]
+    total += row[0] + row[1] + row[2]
+  out += " {total} {popped - 1}"
+  let one: [Int] = [5]
+  if one.len == 1 and one[0] == 5: out += " ok"
+  print(out)

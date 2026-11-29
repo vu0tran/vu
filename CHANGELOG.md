@@ -3586,3 +3586,15 @@ And vgolint, trained on linting golint/tools: on a copy of Go 1.x's encoding pac
 against 11 s split. (On this Mac the packaging check that macOS binaries link only libSystem fails
 for vlint and vgolint before and after: Homebrew's libomp is installed here, so par loops link it.)
 
+### List literals: one reservation, the length set last
+
+A list literal `[a, b, c]` was a push per element; it's now room for all of them at once
+(`vu_reserve`), the elements stored in order, and the length set at the end. The C compiler then knows
+the list's length: in n-body, clang (macOS) didn't inline the five pushes (cost 340 against a
+threshold of 325), so it never learned there were five bodies; now it unrolls advance's loops over
+them. n-body 50M: 17.47 -> 15.17 G instructions (-13.2%), 2.09 -> 1.84 s; the other five benchmarks
+within 0.1%. gcc-14 on the same C: -4.1%. (Raising clang's inline threshold to 400 did the same for
+n-body, but only by accident, and made the compiler's binary 8% bigger.) Test 827 (Str, nested lists,
+structs owning Strs, Bools, optionals, calls that build lists inside a literal, pushes past the exact
+capacity, a literal in a loop): passes, ASan/UBSan/LSan clean, C audit clean.
+
