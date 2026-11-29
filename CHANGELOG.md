@@ -3608,11 +3608,12 @@ Rust; and on macOS the clos benchmark's max RSS is 100 MB against Rust's 12 (not
 malloc counter shows nothing outstanding; at 150,000 closures it doesn't happen; cause not found).
 
 Attack round 4 (regions): 837 (nested regions, a builder that frees and lends its own trees, a
-borrower building the same type meanwhile, optional and enum results, a 3,000,000-long chain), 838
+borrower building the same type meanwhile, optional and enum results, a 300,000-long chain), 838
 (own, var, closure, generic and failing builders get none), 839 (let regions left by return, break,
 continue; lets moved on some path, returned, captured), 840 (regions on par workers at once, builders
 with a par loop inside or a function value get none): nothing found, under ASan with the pool
-allocator (released chunks poisoned) and plain builds; TSan runs in CI.
+allocator (released chunks poisoned) and plain builds; TSan runs in CI. My own mistake, found by CI: 837
+first had a 3,000,000-long chain, whose recursive count overflowed the stack under ASan on Linux.
 
 Attack rounds. 1: targeted 827-830 (a 2,000,000-node chain freed on a task's 8 MB stack, a chain
 freed 200,000 calls deep, a list of long chains, a left-leaning tree), 831 (mixed-field layout through
