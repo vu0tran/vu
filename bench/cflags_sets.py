@@ -55,7 +55,8 @@ for d in dirs:
             print(f"skip {os.path.basename(d)}/{n}: doesn't build ({r.stderr.decode(errors='replace').strip()[:100]})", flush=True); continue
         src = open(c).read()
         # (par loops: as vu build compiles them, on Vu's thread pool; OpenMP only with VU_PAR_OMP=1)
-        par = "VU_PAR_JOIN(" in src.split("/* vu-parts */")[-1] or "#pragma omp parallel" in src.split("/* vu-parts */")[-1]
+        body = src.split("/* vu-parts */")[-1]
+        par = "vu_par_run(" in body or "#pragma omp parallel" in body
         omp = (" -fopenmp -DVU_PAR" if os.environ.get("VU_PAR_OMP") == "1" else " -pthread -DVU_PAR") if par else ""
         ok = True
         for cn, cmd in ccs:
