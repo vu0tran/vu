@@ -5193,3 +5193,69 @@ The rounds, honestly:
 - Not done: a map could start values-only from its first key instead of at 8; a loop over a
   values-only map still tests `dmode` and a bit for each bucket rather than skipping empty words.
   Not measured on Linux.
+
+## Round 39b: `vu check --pure` and read-only `Shared` values (branch pure-readonly-shared)
+
+The rule: a `Shared[T]` is a read-only, deterministic handle when T holds no handle of its own. Its
+`.value` can't be changed (assignments, `push`, `&`, `var` bindings and moves out of it are compile
+errors), and `.unique`, the only way to write it, stops the program while another handle exists, so a
+reader holding a handle sees the same value throughout. So `vu check --pure` no longer counts `Shared`
+as a handle by itself (`pure_bad_type` looks inside it), and judges the rest:
+
+- `.unique` anywhere in a function makes it impure ("writes a Shared value"), also through a `var`
+  parameter or an own handle: whether it stops the program depends on which handles other tasks still
+  hold, which is timing. (Matched by the field's name: a struct's own field called `unique` counts too,
+  which is conservative.) A non-`var` parameter's `.unique` is already a compile error.
+- A `Shared` of something holding a handle stays impure: `Shared[SharedMap[..]]` (added to through
+  `.value`, and its reads race the adds), `Shared[Chan[..]]`, `Shared[Memo[..]]`, a shared closure
+  (called through `.value`), and the same a struct level down (`Shared[Leaf]`, Leaf holding a
+  SharedMap).
+- `var` parameters are unchanged: a function writing the state through `var c` is "deterministic but
+  writes a var parameter", not pure, and isn't a memo candidate.
+- Found on the way: a function value inside a list, map or optional (`fs: [fn(Int) -> Int]`, called as
+  `m.fs[0](x)`) wasn't seen as a function value at all, so the function calling it was pure. Now any
+  type text with a function type inside counts as a handle.
+- The memo's C check also refuses `VU_SHUNIQ` (the C of `.unique`).
+
+Counts (`vu check --pure`, functions outside std):
+
+| program | pure before | pure after | var before | var after |
+|---|---|---|---|---|
+| ts/vlint.vu | 2,312 of 6,219 | 2,396 | 1,456 | 1,697 |
+| ts/vtsc.vu | 354 of 2,606 | 354 | 269 | 269 |
+| compiler/vuc.vu | 416 of 866 | 417 of 867 (pure_close, new) | 379 | 379 |
+
+The 1,842 functions taking `types__C` (vlint and vtsc) are all still impure: the checker state holds
+`ffi: Ffi`, `SharedMap`s and C tables (`Tab`, `Lst`, ... from ctab.h), and `pure_why` reported only the
+first thing it held, the `Shared`. Its report now says "takes types__C (holds Ffi)". A probe build
+that also ignored Ffi and SharedMap (not committed) made 557 of vtsc's functions pure, not 1,842+354:
+252 call C directly (172 of them `types.ct*`: `sty` is `ct4_acq` on a column other workers publish
+into, so the same call can give -1 now and a type later), and 1,283 call those, or `bind.touch` (`var
+c`, which `chk.check_expr` and `rel.assignable` reach), or `types.name_id`, which interns names into
+the tree through `c.t.unique`. vlint's gains are `rc_env__Env`, `rc_imae__St` and `rc_shapes`
+functions (they hold `Shared[Base]` and `Shared[[Int]]`); most of them take `var` state.
+
+What the memo caches: unchanged, by construction. Candidates take only plain values, so a function
+taking a `Shared` (or `types__C`) is never one, and a candidate can reach a `Shared` only by making
+one (`share()`, a field default), which isn't pure. Measured: the instrumented builds have the same
+candidates as before (vtsc 173, vlint 635, the same names). vtsc trained on the 815 vtests (815 ok with
+the training build): 85 called, none cached (`ast.name_hash` the best at a net 22.7 ms over all 815
+runs, under the 2x margin), the memo build's C byte-identical to the plain one, 815/815 vtests. vlint
+trained on stage_vlint/corp (7,794 files, `--threads 1`, a fresh XDG_CACHE_HOME): 92 called, one cached,
+`lout.compact` (52,314 calls, 98.7% would hit, net 2.6 ms predicted), which was a candidate before
+this change too. Its effect (macOS ARM64, `/usr/bin/time -l`, 10 runs each, alternating, fresh
+cache each run): plain 5.218-5.235 G instructions, median 5.226 G; with the cache 5.196-5.211 G (one
+run 5.103 G), median 5.203 G: -0.45%; 0.43 s wall either way; output identical every run.
+
+Tests: `tests/run_pure.sh` (new; in CI's core job with run_memo.sh, and the gate): `tests/pure/*.vu`
+mark functions `# pure:`, `# var:` or `# impure:`; 01_shared (a read-only Shared in a struct, as a
+parameter, an own handle, a list of them; `.unique` through var and own; a caller of a writer; a
+reader taking var; SharedMap, Chan and closure inside a Shared; a list of function values), 02 (a
+Shared in a Shared, in a map and an optional, a handle a struct level down, Ffi next to a Shared, a
+Memo in a Shared, `.unique` on a local). Both fail on the compiler before this change.
+run_memo.sh 20/20; all 955 targeted tests (`run_quick.sh ""`) passed but 327_net_send_order, whose
+pool-mode run once got "Invalid argument" from connect under load and passed alone.
+
+Not done: `share()` is still impure (deterministic, but a candidate making one would show `vu_sh*` in
+its C anyway); making vtsc's checker state cacheable needs its reads to stop going through tables that
+are written while checking, which this doesn't attempt.

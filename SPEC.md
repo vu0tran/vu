@@ -1085,6 +1085,13 @@ has without the option, and a program with nothing worth caching is built exactl
   task or channel, anywhere below it), takes only `Int`, `Float`, `Bool`, `Byte`, `Str`, `[Int]`,
   `[Float]` and `[Byte]` (not `own`), and returns one of the first five without `throws`. A panic
   never returns, so nothing of it is kept.
+- A `Shared` value read through `.value` is no handle there: it can't change while it's read, so a
+  function that takes one (or a struct holding one) and only reads it is pure. It stays impure when
+  it uses `.unique` (even a `var` parameter's: whether that stops the program depends on the handles
+  other tasks hold), or when what's shared holds a handle itself (`Shared[SharedMap[K, V]]` is still
+  added to, a `Chan` inside still sends, a closure inside is a function value). What the memo caches
+  doesn't change: a function taking a `Shared` isn't a candidate (its key would be a handle), and one
+  taking only plain values can reach a `Shared` only by making one with `share()`, which isn't pure.
 - The key is the arguments, compared in full (Floats by their bits: `0.0` and `-0.0` are two keys); a
   Str or list is hashed and copied into the cache. A key bigger than four times the biggest the
   training saw (at least 256 bytes) isn't looked up.
