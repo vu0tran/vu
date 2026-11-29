@@ -3665,6 +3665,9 @@ round:
 - **Closure calls.** Loops that call function values are now versioned, and `for p in ps` over
   plain structs became an index loop. With design's closure copies: hof 0.24 s -> 0.09 s (Rust
   0.09 s), hof2 0.50 s -> 0.43 s (Rust 0.32 s).
+- **Struct arguments of closures.** A closure taking a small plain struct (at most 8 fields) copies
+  it into a const local at entry instead of reading its fields through a pointer:
+  hof2 0.42 s -> 0.32 s (Rust 0.30 s).
 - **Push fusion.** `for i in a..b: xs.push(e)` (after at most three lets) reserves once and stores
   in place: revcomp 0.843G -> 0.623G instructions (Rust 0.65G).
 
@@ -3673,7 +3676,10 @@ Left open:
   64-bit integer multiply, and clang works around that with scalar multiplies. Measured on the M1
   with Homebrew gcc 14: the same C takes 15.76G instructions with gcc and 12.59G with clang.
 - design's own soa regression (2.04G on speed-design against 1.07G on main).
-- hof2's closure that returns a product, which needs a tried copy of a known closure.
+- hof2's sum over a closure that returns a product, which needs a tried copy of a known closure.
+- par loops need nothing more: the counter of design's chunk function is the counter of a
+  versioned loop, so the range proofs reach the inner loop. On the M1 with clang, spectral-norm
+  takes 12.59G par and 12.58G sequential; the gap measured on Linux is gcc's vectorization.
 
 ## Round 35: memory, ownership and layout (branch speed-memory)
 
