@@ -42,6 +42,14 @@ static void vu_mindex_@@M@@(@@M@@ *m, int64_t want) {
     int64_t j = 0;
     for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_@@M@@(&m->ents[i])) m->ents[j++] = m->ents[i];
     m->nents = j;
+    if (m->adead > 4096 && m->adead * 2 > m->aused) {
+        /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
+        void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
+        for (int64_t i = 0; i < m->nents; i++)
+            if (m->ents[i].key.cap < 0) m->ents[i].key = vu_akey(&ak, &ap, &aleft, &aused, &m->ents[i].key);
+        vu_afree(m->ak);
+        m->ak = ak; m->ap = ap; m->aleft = aleft; m->aused = aused; m->adead = 0;
+    }
     int64_t n = 8;
     while (n < want) { if (n >= ((int64_t)1 << 32)) vu_oom(); n *= 2; }   /* (a slot holds an entry's number in 32 bits) */
     vu_lfree(m->idx, (size_t)m->nidx * sizeof(uint32_t));
@@ -92,7 +100,7 @@ static int64_t vu_madd_@@M@@(@@M@@ *m, @@KC@@ *k, uint64_t h, uint64_t at, bool 
     }
     int64_t e = m->nents;
     ME_@@M@@ *en = &m->ents[e];
-    en->key = take ? *k : vu_str_dup(k); en->hash = m->nidx ? h : 0;
+    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;
     m->nents++;
     m->live++;
     if (m->nidx) {
@@ -125,6 +133,7 @@ static bool vu_mremove_@@M@@(@@M@@ *m, const @@KC@@ *k) {
     int64_t e = vu_mfind_@@M@@(m, k);
     if (e < 0) return false;
     ME_@@M@@ *en = &m->ents[e];
+    if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);
     en->key = (vu_str){NULL, -1, 0};
     m->live--;
@@ -150,9 +159,10 @@ static void vu_dropents_@@M@@(ME_@@M@@ *ents, int64_t n) {
     for (int64_t i = 0; i < n; i++) { ME_@@M@@ *en = &ents[i]; if (!vu_mlive_@@M@@(en)) continue; drop_Str(&en->key);}
 }
 static void vu_freeents_@@M@@(void *v, int64_t n) { vu_dropents_@@M@@((ME_@@M@@ *)v, n); free(v); }
+static void vu_freeak_@@M@@(void *v, int64_t n) { (void)n; vu_afree(v); }
 static void drop_@@M@@(@@M@@ *p) {
     vu_lfree(p->idx, (size_t)p->nidx * sizeof(uint32_t));
     if (!p->ents) return;
-    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) { vu_drop_depth++; vu_dropents_@@M@@(p->ents, p->nents); vu_lfree(p->ents, (size_t)p->cap * sizeof(ME_@@M@@)); vu_drop_depth--; }
-    else vu_defer(vu_freeents_@@M@@, p->ents, p->nents);
+    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) { vu_drop_depth++; vu_dropents_@@M@@(p->ents, p->nents); vu_lfree(p->ents, (size_t)p->cap * sizeof(ME_@@M@@)); vu_afree(p->ak); vu_drop_depth--; }
+    else { vu_defer(vu_freeents_@@M@@, p->ents, p->nents); vu_defer(vu_freeak_@@M@@, p->ak, 0); }
 }

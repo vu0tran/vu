@@ -2120,6 +2120,31 @@ static inline uint64_t vu_fhash(const uint8_t *p, size_t n) {
 static inline uint64_t vu_fhash(const uint8_t *p, size_t n) { return vu_siphash(p, n); }
 #endif
 
+/* A Str-key map keeps its keys' bytes in chunks of its own (a key is then a view, cap -1): one
+   allocation per chunk instead of one per key, and the chunks freed together. A removed key's
+   bytes stay until the map is reindexed with more than half its chunks' bytes dead, when the live
+   keys are copied into new chunks. */
+typedef struct vu_achunk { struct vu_achunk *next; } vu_achunk;
+static vu_str vu_akey(void **chunks, uint8_t **ap, int64_t *aleft, int64_t *aused, const vu_str *k) {
+    int64_t n = k->len;
+    if (n == 0) return vu_str_lit("", 0);
+    if (n > 256) return vu_str_dup(k);
+    if (*aleft < n) {
+        int64_t sz = *aused < 4096 ? 4096 : *aused > (1 << 20) ? (1 << 20) : *aused;
+        vu_achunk *c = (vu_achunk *)vu_malloc(sizeof(vu_achunk) + (size_t)sz);
+        c->next = (vu_achunk *)*chunks;
+        *chunks = c;
+        *ap = (uint8_t *)(c + 1);
+        *aleft = sz;
+    }
+    vu_str r = {*ap, n, -1};
+    memcpy(*ap, k->data, (size_t)n);
+    *ap += n; *aleft -= n; *aused += n;
+    return r;
+}
+static void vu_afree(void *chunks) {
+    for (vu_achunk *c = (vu_achunk *)chunks; c;) { vu_achunk *nx = c->next; free(c); c = nx; }
+}
 /* A map's control bytes, 8 at a time (the map templates): each is 0x80 (empty), 0xFE (removed) or
    a hash's top 7 bits. vu_mg_match marks the bytes equal to tag (and rarely, after a match, one
    that isn't: the key is compared anyway), vu_mg_empty the empty ones; vu_mg_first gives the first
