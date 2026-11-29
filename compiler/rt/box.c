@@ -1,6 +1,6 @@
 #define VU_NODE_@@X@@ (sizeof(@@T@@) < 2 * sizeof(void *) ? 2 * sizeof(void *) : sizeof(@@T@@))
-VU_G __thread @@T@@ *vu_free_@@X@@;
-VU_G __thread int64_t vu_nfree_@@X@@;   /* how many are on it (counted with several threads) */
+VU_G VU_TL @@T@@ *vu_free_@@X@@;
+VU_G VU_TL int64_t vu_nfree_@@X@@;   /* how many are on it (counted with several threads) */
 /* Free nodes shared between threads (see vu_share_free): chunks, each a whole free list whose first
    node links the next chunk in its second word. */
 VU_G void *vu_chunks_@@X@@;

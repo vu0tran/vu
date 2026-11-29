@@ -3455,3 +3455,68 @@ pattern (176 outputs, 2 at a time) the outputs are identical and the job's peak 
 vlint's process: max RSS 3.78 -> 3.25 GB, instructions 150.75 -> 150.95 G (the stores' checks). The
 next largest: 3.66 -> 3.15 GB, 2.77 -> 2.29 GB, 87.50 -> 88.02 G. vtsc's probes and vtests are
 unchanged (one measurement each, on a loaded machine).
+
+**Shared costs: thread-locals, printing Floats, find (2026-11-28).** Profiled (macOS `sample`, 1 ms)
+release builds of the compiler (`vuc check` of vlint.vu and of itself), vlint (plain lint of a 154 MB
+JavaScript tree, one job; a type-aware run on a TypeScript package), vgolint (a 1,060-file Go module,
+one worker, no caches), vjq (a select/group_by filter on a 30 MB array) and examples/json.vu (printing
+that array back) and binarytrees. What they share, by busy samples: `_tlv_get_addr` (each
+thread-local's address is a call on macOS: the free lists, the drop depth) 10.9% of the compiler,
+3.7% of vgolint and vjq, 5.4% of json, 1.4% of vlint; printing Floats (`vu_shortest`: up to three
+snprintf and strtod calls a number) about half of json's printing and 30% of vjq; libc's `memmem`
+(every find, count, replace and `in`) 14.5% of the compiler, 4.3% of vlint, 4.0% of vgolint.
+Three changes:
+- **One-thread programs keep that state static.** A program without tasks, par loops, exported
+  functions, or C glue that mentions threads (`pthread`, `thrd_`, OpenMP, `dispatch_`, `fork`,
+  signals) gets `#define VU_ONE_THREAD` (`one_thread` in c5_build.vu), and the runtime's hot
+  per-thread state (`VU_TL`: string and list free lists, node pools, the drop depth and its to-do
+  list, the shadow stack) is plain statics there: main's own thread only waits for the one that runs
+  main. `--profile` builds keep thread-locals (the timer signal can land on either thread), and so does
+  the state the stack guard and panics use. On Linux a thread-local in an executable is already a
+  register plus an offset, so this is for macOS.
+- **Floats printed without printf.** `vu_shortest_fast` (pow10.c, with Eisel-Lemire moved there)
+  works out the same text: v times a power of ten from the 128-bit table (each within one unit of
+  its last bit, checked in Python against exact powers), rounded to p digits as printf rounds, unless
+  the product lies within 2^-54 of a half (then printf, as before); the text reads back as v when its
+  decimal value converts to v (Clinger's exact case, else Eisel-Lemire, else the old loop); then
+  formatted as `%.{p}g` would. Zero, infinities, NaN and subnormals take the old loop. Compared with
+  the old function on 180 million doubles (random bit patterns, random decimals at every scale,
+  arithmetic results, powers of two and ten and their neighbours): no difference, 0.17% left to
+  printf; 39 ns a number against 397.
+- **find without libc's memmem.** `vu_memmem` asks memchr for the places the needle's rarest byte
+  could be (a 256-entry ranking of how common each byte is in Vu, C, Go, JavaScript and Markdown
+  sources) and compares the needle there; needles over 32 bytes, and text where those places keep
+  failing (more than 8 + 1/16 of the bytes scanned), go to memmem, so the comparisons cost at most
+  about twice the text. 3 million random cases against memmem agreed. On 1 MB of C-like text a rare
+  needle is found 27 times faster; one whose rarest byte is everywhere is up to 40% slower.
+
+Measured (instructions retired, min of 7 alternating runs, macOS arm64, a machine other sessions
+load; wall is the min too): the compiler checking vlint.vu 18.61 -> 16.18 G (-13.1%), 1.83 -> 1.60 s;
+checking itself 2.22 -> 2.01 G (-9.4%), 0.20 -> 0.18 s; vlint plain 16.20 -> 15.65 G (-3.3%), 1.54 ->
+1.47 s; vlint type-aware 1.87 -> 1.82 G (-2.7%); vgolint 8.79 -> 8.50 G (-3.2%), 0.83 -> 0.81 s; vjq
+5.90 -> 4.50 G (-23.8%), 0.45 -> 0.34 s; json printing 6.07 -> 4.01 G (-33.9%), 0.45 -> 0.28 s;
+binarytrees 18 6.84 -> 4.60 G (-32.7%) but no faster (0.59 -> 0.60 s: its time is memory, and the
+thread-local calls it lost were cheap). Every output identical. Attributed separately: one-thread
+statics alone gave the compiler -6.6% and json -3%; the rest of the compiler's and all of vlint's and
+vgolint's gain is find.
+
+Tried and not kept: hashing a new key once in a Str map's insert (it hashed twice): -0.1%. Measured,
+not changed: `-march=armv8-a` against `-mcpu=native` on this M1, no difference; PGO (clang
+`-fprofile-instr-generate`/`-use`, trained on checking vlint.vu and building vjq) on the compiler:
+-15% instructions checking vlint.vu (a training input), -12% and 0.21 -> 0.20 s checking itself
+(not one): a build-system change for the shipped tools, left for later. LTO doesn't apply: a release
+build is one C file.
+
+Attack rounds. 1: targeted 824 (83,094 Floats through interpolation and to_json against Python's
+`'%.{p}g'` model of the old printer: 15-17 digits, both ends of the normal range, subnormals,
+carries to the next power of ten), 825 (find, find with a start, count, replace and `in` on 6,000
+random texts over small alphabets against Python, needles to 40 bytes, and the rarest byte
+everywhere with the needle nowhere), run_cli.sh's six one-thread checks (a plain program and calm
+glue get the define; spawn, par, export fn and glue that includes pthread.h don't): found nothing.
+2: targeted 826 (60,000 values read back through float() and from_json, widths): found only my own
+mistake (from_json's arguments). ASan/UBSan runs and the C audit (Apple clang and gcc-14, the gate's
+warning flags) clean. On this Mac: targeted 818 of 818 before the new tests, run_cli 46 of 47 (`--static`,
+as before), split 19, debug 37, tests 34, fmt 1617, text 6000, json 97 and modules 54 and ffi 52 (leak
+checks off), selfhost but the 20,000-term expression that crashes Apple's clang, profile 11 of 12
+(burn's share in tasks.vu, failing before too). Not run here: the full gate (Linux), the arm64 and wasm
+suites; Linux speed not measured.

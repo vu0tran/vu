@@ -753,9 +753,9 @@ fn build(var g: G, items: [Node]) -> Str:
   if g.uses_case: out.push(rt_case())
   if g.uses_norm: out.push(rt_norm())
   if g.uses_crypto: out.push(rt_crypto())
-  if g.uses_float_parse:
-    out.push(rt_pow10())
-    out.push(rt_float())
+  # (the powers of ten print Floats too: vu_shortest_fast)
+  out.push(rt_pow10())
+  if g.uses_float_parse: out.push(rt_float())
   if g.uses_tls:
     out.push("#define VU_TLS 1")
     for lib in ["ssl", "crypto"]:
@@ -1540,7 +1540,8 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   g.rep_on = check_report == "on"
   g.index_on = check_report == "index"
   collect(&g, items)
-  let csrc = build(&g, items)
+  var csrc = build(&g, items)
+  if one_thread(fs, g, csrc): csrc = "#define VU_ONE_THREAD 1   /* Vu code runs on one thread: VU_TL state is static */\n" + csrc
   if g.rep_on: check_report = rep_text(g, stdd)
   if g.index_on: check_report = index_text(g, items)
   if check_report == "caps": check_report = caps_text(g, ctx.path)
@@ -1548,6 +1549,19 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   links = copy_strs(g.links)
   has_ext = g.has_extern
   return csrc
+
+# Whether the program runs its Vu code on one thread only, so the runtime's per-thread state
+# (VU_TL: free lists, drop depth, shadow stack) can be plain statics: no tasks or par loops, no
+# exported functions (C code could call them from any thread), and no C glue that starts threads
+# (it could call the runtime from them).
+fn one_thread(fs: Fs, g: G, csrc: Str) -> Bool:
+  if g.uses_tasks or g.uses_par: return false
+  if csrc.find("\n#line 1 \"(exported functions)\"\n", 0) >= 0: return false
+  if g.has_extern:
+    let glue = glue_text(fs, csrc)
+    for w in ["pthread", "thrd_", "#pragma omp", "omp_", "dispatch_", "fork", "signal", "sigaction"]:
+      if glue.find(w, 0) >= 0: return false
+  return true
 
 # vu check --caps: what the program can reach outside itself, which is what main asks for (nothing
 # else can make a capability).

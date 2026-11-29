@@ -695,3 +695,156 @@ static const uint64_t vu_pow10_128[696][2] = {
 {0xf2d80e0c0c0b4e11ULL, 0x85eab0e41a6940e5ULL},
 {0x6f8e118f0f0e2195ULL, 0xa7655d1d2103911fULL},
 {0x4b7195f2d2d1a9fbULL, 0xd13eb46469447567ULL}};
+static bool vu_eisel_lemire(uint64_t man, int64_t e10, bool neg, double *out) {
+    if (man == 0) { *out = neg ? -0.0 : 0.0; return true; }
+    if (e10 < -348 || e10 > 347) return false;
+    int clz = __builtin_clzll(man);
+    man <<= clz;
+    uint64_t ret_exp2 = (uint64_t)(((217706 * e10) >> 16) + 64 + 1023) - (uint64_t)clz;
+    const uint64_t *pw = vu_pow10_128[e10 + 348];
+    unsigned __int128 x = (unsigned __int128)man * pw[1];
+    uint64_t x_hi = (uint64_t)(x >> 64), x_lo = (uint64_t)x;
+    if ((x_hi & 0x1FF) == 0x1FF && x_lo + man < man) {
+        unsigned __int128 y = (unsigned __int128)man * pw[0];
+        uint64_t y_hi = (uint64_t)(y >> 64), y_lo = (uint64_t)y;
+        uint64_t merged_hi = x_hi, merged_lo = x_lo + y_hi;
+        if (merged_lo < x_lo) merged_hi++;
+        if ((merged_hi & 0x1FF) == 0x1FF && merged_lo + 1 == 0 && y_lo + man < man) return false;
+        x_hi = merged_hi;
+        x_lo = merged_lo;
+    }
+    uint64_t msb = x_hi >> 63;
+    uint64_t ret_man = x_hi >> (msb + 9);
+    ret_exp2 -= 1 ^ msb;
+    if (x_lo == 0 && (x_hi & 0x1FF) == 0 && (ret_man & 3) == 1) return false;
+    ret_man += ret_man & 1;
+    ret_man >>= 1;
+    if (ret_man >> 53 > 0) { ret_man >>= 1; ret_exp2 += 1; }
+    if (ret_exp2 - 1 >= 0x7FF - 1) return false;
+    uint64_t bits = ret_exp2 << 52 | (ret_man & 0x000FFFFFFFFFFFFFULL);
+    if (neg) bits |= 0x8000000000000000ULL;
+    memcpy(out, &bits, sizeof *out);
+    return true;
+}
+/* Printing floats without printf. vu_shortest's text is what printf("%.*g", p, v) writes for the
+   first p of 15, 16, 17 whose text reads back as v. For a normal v that is computed here exactly:
+   v * 10^q (q chosen so that it has p digits before the point) from the 128-bit powers of ten,
+   rounded to the nearest integer as printf does, unless the product is so close to a half that
+   its error could matter (then printf decides, as before); the text reads back as v when the
+   decimal number it stands for converts to v (Clinger's exact case, else Eisel-Lemire, else
+   strtod as before). */
+static const uint64_t vu_p10u[18] = {1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL,
+    10000000ULL, 100000000ULL, 1000000000ULL, 10000000000ULL, 100000000000ULL, 1000000000000ULL,
+    10000000000000ULL, 100000000000000ULL, 1000000000000000ULL, 10000000000000000ULL,
+    100000000000000000ULL};
+/* floor(v * 10^q) and the fraction's top 64 bits, for v = m * 2^e2 (m < 2^53); false when out of
+   the range this handles */
+static bool vu_mul10(uint64_t m, int e2, int q, uint64_t *ip, uint64_t *fp) {
+    if (q < -348 || q > 347) return false;
+    const uint64_t *pw = vu_pow10_128[q + 348];
+    /* 10^q = T * 2^(L - 127), T = pw[1]:pw[0] in [2^127, 2^128) (exact or within 1 of the last bit) */
+    int L = (int)((217706 * (int64_t)q) >> 16);
+    unsigned __int128 lo = (unsigned __int128)m * pw[0], hi = (unsigned __int128)m * pw[1];
+    uint64_t p0 = (uint64_t)lo;
+    unsigned __int128 t = (lo >> 64) + (uint64_t)hi;
+    uint64_t p1 = (uint64_t)t, p2 = (uint64_t)(hi >> 64) + (uint64_t)(t >> 64);
+    int r = 127 - e2 - L - 64;   /* the product >> r: integer part above bit 64, fraction below */
+    uint64_t qh, ql;
+    if (r <= 0 || r >= 128) return false;
+    if (r < 64) {
+        if (p2 >> r) return false;
+        qh = (p1 >> r) | (p2 << (64 - r));
+        ql = (p0 >> r) | (p1 << (64 - r));
+    } else if (r == 64) {
+        qh = p2;
+        ql = p1;
+    } else {
+        int s = r - 64;
+        qh = p2 >> s;
+        ql = (p1 >> s) | (p2 << (64 - s));
+    }
+    *ip = qh;
+    *fp = ql;
+    return true;
+}
+/* The p significant digits printf rounds v (positive, normal) to: *digits (< 10^p) and the
+   exponent of the first; false when the rounding is too close to call. */
+static bool vu_round_digits(double v, int p, uint64_t *digits, int *x10) {
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof bits);
+    int be = (int)(bits >> 52) & 0x7FF;
+    uint64_t m = (bits & 0x000FFFFFFFFFFFFFULL) | (1ULL << 52);
+    int e2 = be - 1075;
+    int x = (int)(((int64_t)(e2 + 52) * 78913) >> 18);   /* floor(log10(2^(e2+52))): x or x - 1 */
+    uint64_t ip, fp;
+    if (!vu_mul10(m, e2, p - 1 - x, &ip, &fp)) return false;
+    if (ip >= vu_p10u[p]) {
+        x++;
+        if (!vu_mul10(m, e2, p - 1 - x, &ip, &fp)) return false;
+        if (ip >= vu_p10u[p]) return false;
+    }
+    if (ip < vu_p10u[p - 1]) return false;
+    /* the product's error is far below 2^10 parts in 2^64: anything nearer a half is printf's call */
+    const uint64_t half = 1ULL << 63, w = 1ULL << 10;
+    if (fp > half - w && fp < half + w) return false;
+    if (fp >= half) ip++;
+    if (ip == vu_p10u[p]) { ip = vu_p10u[p - 1]; x++; }
+    *digits = ip;
+    *x10 = x;
+    return true;
+}
+/* Whether the decimal d * 10^e reads back as exactly v; -1 when that can't be told here. */
+static int vu_reads_back(uint64_t d, int e, double v) {
+    static const double p10[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+                                 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+    double r;
+    if (d <= (1ULL << 53) && e >= -22 && e <= 22) r = e < 0 ? (double)d / p10[-e] : (double)d * p10[e];
+    else if (!vu_eisel_lemire(d, e, false, &r)) return -1;
+    return r == v;
+}
+/* printf("%.*g", p, v) for v = digits * 10^(x - p + 1) (digits has p digits; trailing zeros dropped) */
+static const char *vu_fmt_g(bool neg, uint64_t digits, int p, int x, char *buf) {
+    char d[20];
+    int k = 0;
+    while (digits % 10 == 0 && k < p - 1) { digits /= 10; k++; }
+    int n = p - k;   /* significant digits left */
+    for (int i = n - 1; i >= 0; i--) { d[i] = (char)('0' + digits % 10); digits /= 10; }
+    char *o = buf;
+    if (neg) *o++ = '-';
+    if (x < -4 || x >= p) {
+        *o++ = d[0];
+        if (n > 1) { *o++ = '.'; memcpy(o, d + 1, (size_t)(n - 1)); o += n - 1; }
+        *o++ = 'e';
+        int ax = x;
+        if (x < 0) { *o++ = '-'; ax = -x; } else *o++ = '+';
+        if (ax >= 100) { *o++ = (char)('0' + ax / 100); ax %= 100; *o++ = (char)('0' + ax / 10); *o++ = (char)('0' + ax % 10); }
+        else { *o++ = (char)('0' + ax / 10); *o++ = (char)('0' + ax % 10); }
+    } else if (x >= 0) {
+        for (int i = 0; i <= x; i++) *o++ = i < n ? d[i] : '0';
+        if (n > x + 1) { *o++ = '.'; memcpy(o, d + x + 1, (size_t)(n - x - 1)); o += n - x - 1; }
+    } else {
+        *o++ = '0'; *o++ = '.';
+        for (int i = 0; i < -x - 1; i++) *o++ = '0';
+        memcpy(o, d, (size_t)n); o += n;
+    }
+    *o = 0;
+    return buf;
+}
+/* vu_shortest's text for a normal v, or NULL to leave it to printf */
+static const char *vu_shortest_fast(double v, char *buf) {
+    bool neg = v < 0;
+    double a = neg ? -v : v;
+    if (!(a >= 2.2250738585072014e-308 && a <= 1.7976931348623157e308)) return NULL;
+    for (int p = 15; p <= 17; p++) {
+        uint64_t digits;
+        int x;
+        if (!vu_round_digits(a, p, &digits, &x)) return NULL;
+        uint64_t d = digits;
+        int e = x - p + 1;
+        while (d % 10 == 0) { d /= 10; e++; }
+        int rb = vu_reads_back(d, e, a);
+        if (rb < 0) return NULL;
+        if (rb) return vu_fmt_g(neg, digits, p, x, buf);
+    }
+    return NULL;
+}

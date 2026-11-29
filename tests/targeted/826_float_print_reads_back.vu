@@ -1,0 +1,17 @@
+# attack: every Float printed by the fast path reads back as the same Float (float() on its text, and from_json on to_json), with widths around it; values from products, quotients, square roots and halvings that need 15, 16 and 17 digits
+# expect: output 60000 60000 [    0.1|-1e+100|0.30000000000000004]
+fn main():
+  var ok = 0
+  var ok_json = 0
+  var v = 0.7
+  for i in 1..20001:
+    let f = float(i)
+    for x in [f * v, sqrt(f) / 3.0, 0.0 - f * 1e-200 / 7.0]:
+      let back = float("{x}") else 0.0
+      if back == x: ok += 1
+      let j = from_json(to_json(x), Float) else 0.0
+      if j == x: ok_json += 1
+    v = v * 1.0001
+  let a = 0.1
+  let b = -1e100
+  print("{ok} {ok_json} [{a:7}|{b}|{0.1 + 0.2}]")

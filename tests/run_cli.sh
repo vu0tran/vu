@@ -172,5 +172,27 @@ out=$($VU def missing "$work/defs/main.vu" 2>&1); rc=$?
 out=$($VU check --dups "$work/defs/main.vu" 2>/dev/null); rc=$?
 [ $rc -eq 0 ] && echo "$out" | grep -q "^pick: " && ! echo "$out" | grep -q "only_here"; check "check --dups: lists names defined in more than one module" $? "rc=$rc [$out]"
 
+# VU_ONE_THREAD (the runtime's per-thread state as plain statics): only for a program that runs its Vu
+# code on one thread: not with tasks, par loops, exported functions, or C glue that mentions threads
+mkdir -p "$work/ot"
+printf 'fn main():\n  print("{1.5}")\n' > "$work/ot/plain.vu"
+printf 'fn show(own xs: [Int]):\n  print("{xs.len}")\n\nfn main():\n  spawn show([1, 2])\n' > "$work/ot/spawn.vu"
+printf 'fn main():\n  var out = [0] * 100\n  par for i in 0..100:\n    out[i] = i\n  print("{out[99]}")\n' > "$work/ot/par.vu"
+printf 'export fn add(a: Int, b: Int) -> Int:\n  return a + b\n\nfn main():\n  print("{add(1, 2)}")\n' > "$work/ot/export.vu"
+printf 'static int64_t seven(void) { return 7; }\n' > "$work/ot/calm.c"
+printf '#include <pthread.h>\nstatic int64_t seven(void) { return 7; }\n' > "$work/ot/threads.c"
+for g in calm threads; do
+  printf 'extern "%s.c":\n  fn seven(ffi: Ffi) -> Int\n\nfn main(ffi: Ffi):\n  print("{seven(ffi)}")\n' "$g" > "$work/ot/glue_$g.vu"
+done
+for p in plain spawn par export glue_calm glue_threads; do
+  (cd "$work/ot" && $VU build $p.vu -o $p --emit-c $p.c >/dev/null 2>&1)
+done
+for p in plain glue_calm; do
+  grep -q '^#define VU_ONE_THREAD 1' "$work/ot/$p.c" && [ "$("$work/ot/$p")" != "" ]; check "one thread: $p.vu keeps its per-thread state static" $? "$(head -1 "$work/ot/$p.c")"
+done
+for p in spawn par export glue_threads; do
+  [ -s "$work/ot/$p.c" ] && ! grep -q '^#define VU_ONE_THREAD' "$work/ot/$p.c"; check "one thread: not for $p.vu" $? "$(head -1 "$work/ot/$p.c")"
+done
+
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]

@@ -1,0 +1,44 @@
+# attack: Floats printed without printf (vu_shortest_fast): 15-, 16- and 17-digit values, exact decimals, powers of two and ten, both ends of the normal range, subnormals (still printf), carries to a new power of ten, through interpolation and to_json, checked against Python's '%.{p}g' for the first p of 15, 16, 17 that reads back
+# expect: output 83094 1373342 785602424 [0.1,1e+300,-2.5e-308,123456789012345.67]
+fn mix(h: Int, s: Str) -> Int:
+  var x = h
+  for c in bytes(s): x = (x * 131 + int(c)) % 1000000007
+  return (x * 131 + 32) % 1000000007
+fn main():
+  var h = 0
+  var n = 0
+  var total = 0
+  var vals: [Float] = []
+  for i in 1..20001:
+    let f = float(i)
+    vals.push(f * 0.1)
+    vals.push(1.0 / f)
+    vals.push(f / 7.0 * 1e-300)
+    vals.push(0.0 - f * 1.1e290)
+  var p = 1.0
+  var q = 1.0
+  for k in 0..1080:
+    vals.push(p)
+    vals.push(q)
+    p = p * 2.0
+    q = q / 2.0
+  var t = 1.0
+  for k in 0..309:
+    vals.push(t)
+    vals.push(t * 9.999999999999999)
+    vals.push(t * 0.9999999999999999)
+    t = t * 10.0
+  vals.push(1.7976931348623157e308)
+  vals.push(2.2250738585072014e-308)
+  vals.push(2.225073858507201e-308)
+  vals.push(5e-324)
+  vals.push(9.999999999999999e22)
+  vals.push(123456789012345680.0)
+  vals.push(0.0 * (0.0 - 1.0))
+  for v in vals:
+    let s = "{v}"
+    h = mix(h, s)
+    h = mix(h, to_json(v))
+    n += 1
+    total += s.len
+  print("{n} {total} {h} {to_json([0.1, 1e300, -2.5e-308, 123456789012345.67])}")

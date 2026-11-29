@@ -1,0 +1,41 @@
+# attack: find, find with a start, count, replace and in (vu_memmem: memchr on the needle's rarest byte, the C library's memmem past 32 bytes or after many failed places) on random text over small alphabets, needles of 1 to 40 bytes cut from the text or made up, and text where the rarest byte is everywhere but the needle nowhere; checked against Python's str methods
+# expect: output 555641811
+fn main():
+  var seed = 12345
+  var h = 0
+  let alpha = ["ab", "ab \n", "b", "ba_", "xyzzy."]
+  for t in 0..6000:
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    let a = alpha[seed % alpha.len]
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    let n = seed % 400
+    var s = ""
+    for i in 0..n:
+      seed = (seed * 1103515245 + 12345) % 2147483648
+      let k = (seed >> 8) % a.len
+      s += a[k..k + 1]
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    let m = 1 + seed % 40
+    var sub = ""
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    if seed % 2 == 0 and m <= s.len:
+      seed = (seed * 1103515245 + 12345) % 2147483648
+      let at = seed % (s.len - m + 1)
+      sub = s[at..at + m]
+    else:
+      for i in 0..m:
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let k = (seed >> 8) % a.len
+        sub += a[k..k + 1]
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    let st = seed % (s.len + 3) - 1
+    let r = s.replace(sub, "<>")
+    var inn = 0
+    if sub in s: inn = 1
+    h = (h * 31 + s.find(sub) + 7 * s.find(sub, st) + 13 * s.count(sub) + 17 * r.len + inn) % 1000000007
+  # the rarest byte everywhere, the needle nowhere: past the misses vu_memmem hands over to memmem
+  var big = ""
+  for i in 0..20000: big += "b"
+  big += "ab"
+  h = (h * 31 + big.find("ab") + big.count("ab") + big.find("aab") + big.count("bbbbbbbbba")) % 1000000007
+  print("{h}")

@@ -68,6 +68,17 @@ extern char **environ;
 #endif
 VU_G int vu_argc;
 VU_G char **vu_argv;
+/* VU_TL: the per-thread state that every allocation, free and nested drop touches (the free lists,
+   the drop depth, the shadow stack). On macOS each thread-local's address is a call (_tlv_get_addr),
+   so a program that runs its Vu code on one thread only keeps that state in plain statics: the
+   compiler defines VU_ONE_THREAD for a program without tasks, par loops, exported functions or C glue
+   that starts threads, and main's own thread only waits for the thread that runs main. (--profile
+   builds keep thread-locals: the timer signal can land on either thread.) */
+#if defined(VU_ONE_THREAD) && !defined(VU_MT) && !defined(_OPENMP) && !defined(VU_PROF)
+#define VU_TL
+#else
+#define VU_TL __thread
+#endif
 /* Where a panic happened. A location is (file index << 24) | line; vu_files names the files.
    Quick builds (vu run, --debug) define VU_TRACE: every function then keeps a frame on a per-thread
    shadow stack holding the line it is running, so a panic can print the whole chain of calls.
@@ -77,7 +88,7 @@ VU_G bool vu_json;   /* report panics as JSON (vu run --json, or VU_PANIC=json a
 /* (tp: where vu_top is, for --profile builds: a thread-local's address is a function call on macOS,
    so a frame looks it up once, on entry, and leaves through it) */
 typedef struct vu_frame { const char *name; int loc; struct vu_frame *prev; struct vu_frame **tp; } vu_frame;
-VU_G __thread vu_frame *vu_top;
+VU_G VU_TL vu_frame *vu_top;
 static inline void vu_leave(vu_frame *f) { vu_top = f->prev; }
 /* x.sin(), y.atan2(x), x.pow(y)...: the C math library's functions, called through pointers the
    compiler can't see through. Otherwise it computes some itself (pow(x, 2.0) as x * x, constant
@@ -481,10 +492,14 @@ static int64_t vu_arg(int64_t i, int64_t d, int line) {
     return v;
 }
 /* The shortest text that reads back as exactly the same Float (0.1 -> "0.1", not 0.10000000000000001). */
+static const char *vu_shortest_fast(double v, char *buf);   /* (pow10.c) */
 static const char *vu_shortest(double v, char *buf) {
     /* 15 digits always read back exactly for normal numbers, so start there; subnormals have less
-       precision and can need fewer digits (5e-324), so search them from 1. */
+       precision and can need fewer digits (5e-324), so search them from 1. A normal number's text is
+       usually worked out without printf (vu_shortest_fast); this loop is the definition it follows. */
     if (isnan(v)) return strcpy(buf, "nan");   /* as Python prints it, whatever the sign bit */
+    const char *f = vu_shortest_fast(v, buf);
+    if (f) return f;
     int first = (v != 0 && fabs(v) < 2.2250738585072014e-308) ? 1 : 15;
     for (int p = first; p <= 17; p++) {
         snprintf(buf, 40, "%.*g", p, v);
@@ -496,7 +511,7 @@ static const char *vu_shortest(double v, char *buf) {
 static inline double vu_nan_plain(double v) { return isnan(v) ? __builtin_nan("") : v; }
 static void *vu_malloc(size_t n) { void *p = malloc(n); if (!p) vu_oom(); return p; }
 /* Each thread carves tree nodes from its own blocks and keeps its own free lists, so no locking is needed. */
-VU_G __thread char *vu_cur, *vu_end;
+VU_G VU_TL char *vu_cur, *vu_end;
 static void *vu_bump(size_t n) {
     n = (n + 15) & ~(size_t)15;
     if (!vu_cur || (size_t)(vu_end - vu_cur) < n) {
@@ -537,7 +552,7 @@ typedef struct { uint8_t *data; int64_t len, cap; } vu_str;
 /* (one thread-local: on macOS each thread-local's address is a call to _tlv_get_addr, so the lists
    and their counts are found with one per allocation or free, not two) */
 typedef struct { void *free[5]; int32_t num[5]; } vu_spool;
-VU_G __thread vu_spool vu_sp;
+VU_G VU_TL vu_spool vu_sp;
 static inline int vu_sclass(int64_t c) { return c <= 16 ? 0 : c <= 32 ? 1 : c <= 64 ? 2 : c <= 128 ? 3 : c <= 256 ? 4 : -1; }
 /* A buffer of at least *cap bytes; *cap becomes its real size. */
 static inline uint8_t *vu_salloc(int64_t *cap) {
@@ -599,7 +614,7 @@ static inline void drop_Str(vu_str *s) { if (s->cap > 0) vu_sfree_(s->data, s->c
 #endif
 #endif
 typedef struct { void *free[VU_LMAX / 8 + 1]; uint32_t num[VU_LMAX / 8 + 1]; } vu_lpool;
-VU_G __thread vu_lpool vu_lp;
+VU_G VU_TL vu_lpool vu_lp;
 /* (b - 8 < VU_LMAX: 8 <= b <= VU_LMAX, as unsigned) */
 #define VU_LSIZE(b) ((((b) & 7) == 0) & ((size_t)(b) - 8 < (size_t)VU_LMAX))
 __attribute__((noinline)) static void *vu_lalloc(size_t b) {
@@ -820,13 +835,13 @@ static void vu_print_ln(const uint8_t *p, int64_t n) {
 /* Freeing nested values (nodes that own nodes, lists that own lists) goes through a per-thread
    to-do list worked by a loop, so however deep the nesting, the C stack stays shallow. */
 typedef struct { void (*fn)(void *, int64_t); void *p; int64_t n; } vu_job;
-VU_G __thread vu_job vu_jobs_small[64];
-VU_G __thread vu_job *vu_jobs;
-VU_G __thread int64_t vu_njobs, vu_capjobs;
-VU_G __thread int vu_draining;
+VU_G VU_TL vu_job vu_jobs_small[64];
+VU_G VU_TL vu_job *vu_jobs;
+VU_G VU_TL int64_t vu_njobs, vu_capjobs;
+VU_G VU_TL int vu_draining;
 /* Shallow nesting is freed by direct calls (fast); past this depth the to-do list takes over. */
 #define VU_MAX_DROP_DEPTH 1000
-VU_G __thread int vu_drop_depth;
+VU_G VU_TL int vu_drop_depth;
 __attribute__((noinline, cold)) static void vu_defer(void (*fn)(void *, int64_t), void *p, int64_t n) {
     if (!vu_jobs) { vu_jobs = vu_jobs_small; vu_capjobs = 64; }
     if (vu_njobs == vu_capjobs) {
@@ -928,11 +943,56 @@ static vu_str vu_chr(int64_t n, int line) {
     vu_str_cat_bytes(&r, b, k);
     return r;
 }
+/* How common each byte is in text and code, 0 the rarest (counted over Vu, C, Go, JavaScript and
+   Markdown sources): vu_memmem looks for a needle's rarest byte. */
+static const uint8_t vu_byte_rank[256] = {
+    73, 0, 1, 2, 3, 4, 5, 6, 7, 217, 246, 8, 9, 104, 10, 11,
+    12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+    255, 175, 244, 181, 168, 164, 196, 207, 243, 232, 182, 191, 242, 221, 239, 208,
+    225, 228, 223, 210, 209, 204, 206, 201, 199, 198, 237, 213, 183, 233, 195, 170,
+    163, 197, 180, 192, 186, 203, 184, 173, 169, 205, 165, 174, 190, 185, 200, 187,
+    194, 162, 193, 212, 211, 178, 172, 171, 166, 167, 160, 220, 202, 219, 161, 229,
+    188, 248, 227, 241, 238, 254, 235, 231, 230, 250, 189, 222, 245, 234, 252, 247,
+    240, 179, 251, 249, 253, 236, 224, 214, 218, 226, 177, 216, 176, 215, 158, 28,
+    157, 137, 138, 93, 29, 88, 74, 94, 30, 136, 155, 120, 130, 100, 128, 148,
+    75, 105, 106, 121, 149, 134, 115, 116, 110, 154, 145, 95, 117, 89, 101, 152,
+    147, 122, 90, 111, 109, 133, 141, 118, 91, 142, 84, 126, 96, 123, 76, 135,
+    97, 98, 99, 77, 85, 144, 102, 86, 150, 107, 108, 124, 113, 129, 156, 112,
+    31, 32, 114, 153, 87, 78, 33, 79, 34, 35, 36, 37, 80, 38, 127, 119,
+    140, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53,
+    54, 103, 159, 143, 131, 125, 139, 92, 132, 55, 81, 56, 82, 83, 57, 151,
+    146, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72,
+};
+/* memmem, faster on the needles programs search for: memchr (vectorized in every C library) finds
+   each place the needle's rarest byte (by vu_byte_rank) could be, and one comparison checks the
+   needle there. Text where those places keep failing, and needles over 32 bytes, go to the C
+   library's memmem, which is linear: up to then the comparisons cost at most twice the text scanned. */
+static const void *vu_memmem(const void *hay, size_t n, const void *nd, size_t m) {
+    const uint8_t *h = (const uint8_t *)hay, *s = (const uint8_t *)nd;
+    if (m == 0) return hay;
+    if (m > n) return NULL;
+    if (m == 1) return memchr(h, s[0], n);
+    if (m > 32) return memmem(hay, n, nd, m);
+    size_t j = 0;
+    for (size_t i = 1; i < m; i++) if (vu_byte_rank[s[i]] < vu_byte_rank[s[j]]) j = i;
+    const uint8_t rare = s[j];
+    const uint8_t *p = h + j, *last = h + (n - m) + j;   /* where the rare byte can be */
+    size_t misses = 0;
+    while (p <= last) {
+        p = (const uint8_t *)memchr(p, rare, (size_t)(last - p) + 1);
+        if (!p) return NULL;
+        const uint8_t *at = p - j;
+        if (at[0] == s[0] && memcmp(at, s, m) == 0) return at;
+        p++;
+        if (++misses > 8 + (size_t)(p - h) / 16) return memmem(at + 1, n - (size_t)(at + 1 - h), nd, m);
+    }
+    return NULL;
+}
 /* s.find(sub): the byte index of the first sub in s, or -1 (sub "" is at 0). */
 static int64_t vu_str_find(const vu_str *s, const vu_str *sub) {
     if (sub->len == 0) return 0;
     if (sub->len > s->len) return -1;
-    const void *p = memmem(s->data, (size_t)s->len, sub->data, (size_t)sub->len);
+    const void *p = vu_memmem(s->data, (size_t)s->len, sub->data, (size_t)sub->len);
     return p ? (int64_t)((const uint8_t *)p - s->data) : -1;
 }
 /* s.find(sub, start): Python's str.find with a start. */
@@ -941,7 +1001,7 @@ static int64_t vu_str_find_from(const vu_str *s, const vu_str *sub, int64_t star
     if (start > s->len) return -1;
     if (sub->len == 0) return start;
     if (sub->len > s->len - start) return -1;
-    const void *p = memmem(s->data + start, (size_t)(s->len - start), sub->data, (size_t)sub->len);
+    const void *p = vu_memmem(s->data + start, (size_t)(s->len - start), sub->data, (size_t)sub->len);
     return p ? (int64_t)((const uint8_t *)p - s->data) : -1;
 }
 /* s.count(sub): how many times sub appears, not overlapping; for "" one more than the characters,
@@ -950,7 +1010,7 @@ static int64_t vu_str_count(const vu_str *s, const vu_str *sub) {
     if (sub->len == 0) return vu_char_count(s) + 1;
     int64_t n = 0;
     for (int64_t i = 0; i + sub->len <= s->len;) {
-        const void *p = memmem(s->data + i, (size_t)(s->len - i), sub->data, (size_t)sub->len);
+        const void *p = vu_memmem(s->data + i, (size_t)(s->len - i), sub->data, (size_t)sub->len);
         if (!p) break;
         n++;
         i = (int64_t)((const uint8_t *)p - s->data) + sub->len;
@@ -974,7 +1034,7 @@ static vu_str vu_str_replace(const vu_str *s, const vu_str *old, const vu_str *n
     }
     int64_t i = 0;
     while (i < s->len) {
-        const void *p = i + old->len <= s->len ? memmem(s->data + i, (size_t)(s->len - i), old->data, (size_t)old->len) : NULL;
+        const void *p = i + old->len <= s->len ? vu_memmem(s->data + i, (size_t)(s->len - i), old->data, (size_t)old->len) : NULL;
         if (!p) break;
         int64_t at = (int64_t)((const uint8_t *)p - s->data);
         vu_str_cat_bytes(&r, s->data + i, at - i);
