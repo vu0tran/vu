@@ -37,6 +37,9 @@ extern "lcache_glue.c":
   fn vl_poll_exit(ffi: Ffi, pid: Int) -> Int
   fn vl_exit_now(ffi: Ffi, code: Int)
   fn vl_kind(ffi: Ffi, path: Str) -> Int
+  fn vl_skind(ffi: Ffi, path: Str) -> Int
+  fn vl_sis_link(ffi: Ffi, path: Str) -> Bool
+  fn vl_srealpath(ffi: Ffi, path: Str) -> Str
   fn vl_read_text(ffi: Ffi, path: Str, var ok: [Int]) -> Str
   fn vl_lkind(ffi: Ffi, path: Str) -> Int
   fn vl_llink(ffi: Ffi, path: Str) -> Int
@@ -334,6 +337,27 @@ fn realpath_memo_l(ffi: Ffi, var dirs: {Str: Str}, p: Str, listed: Bool) -> Str:
   if link == 1 or (link < 0 and vl_is_link(ffi, c)): return vl_realpath(ffi, c)
   return c
 
+# realpath_memo with each lstat and realpath remembered for the process too (lcache_glue.c
+# vl_sis_link, vl_srealpath): vtsc's real paths of packages' files, the same answers
+fn realpath_memo_s(ffi: Ffi, var dirs: {Str: Str}, p: Str) -> Str:
+  if p.find("/./") >= 0 or p.find("/../") >= 0 or p.endswith("/.") or p.endswith("/..") or not p.startswith("/"): return vl_srealpath(ffi, p)
+  var i = p.len - 1
+  while i > 0 and p[i] != '/': i -= 1
+  var d = "/"
+  if i > 0:
+    d = p[0..i]
+    let hit = dirs.get(d, "\0")
+    if hit != "\0": d = hit
+    else:
+      let r = realpath_memo_s(ffi, &dirs, d)
+      dirs[d] = r + ""
+      d = r
+  if d == "": return ""
+  var c = d + "/" + p[i + 1..p.len]
+  if d == "/": c = "/" + p[i + 1..p.len]
+  if vl_sis_link(ffi, c): return vl_srealpath(ffi, c)
+  return c
+
 fn real_dir(ffi: Ffi, var dirs: {Str: Str}, d: Str, listed: Bool) -> Str:
   if d == "" or d == "/": return "/"
   let hit = dirs.get(d, "\0")
@@ -360,6 +384,10 @@ fn listed_kind(ffi: Ffi, path: Str) -> Int:
 
 fn kind(ffi: Ffi, path: Str) -> Int:
   return vl_kind(ffi, path)
+
+# lresolve.stat_kind's answer from one stat, remembered for the process (lcache_glue.c vl_skind)
+fn stat_kind(ffi: Ffi, path: Str) -> Int:
+  return vl_skind(ffi, path)
 
 # A file's text, read through ffi (for code with no Fs); "\0" when it can't be read.
 fn read_text(ffi: Ffi, path: Str) -> Str:

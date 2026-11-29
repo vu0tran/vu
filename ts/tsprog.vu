@@ -126,13 +126,20 @@ fn collect_targets(js: lconf.Json, v: Int, var out: [Str]):
     for x in js.v[v].kids: collect_targets(js, x, &out)
 
 # The lib files a root lib references (/// <reference lib="x" />), each once, references first.
-fn lib_files(fs: Fs, dir: Str, name0: Str, var seen: {Str: Bool}, var out: [Str]):
+fn lib_files(fs: Fs, fm: Memo[Str, FSrc], dir: Str, name0: Str, var seen: {Str: Bool}, var out: [Str]):
   # (lib names are case-insensitive: "DOM.Iterable" is dom.iterable)
   let name = name0.lower()
   if name in seen: return
   seen[name] = true
   let path = dir + "/lib." + name + ".d.ts"
-  let src = fs.read(path) else ""
+  # (the text through the run's reads, which the parse reads too: it was read twice)
+  let v = fm.get(path, fn(k) => read_fsrc(fs, k))
+  for r in lib_refs(v.value.text): lib_files(fs, fm, dir, tsconf.lib_alias(r), &seen, &out)
+  out.push(path)
+
+# The libs a lib file's leading /// <reference lib="x" /> name (lower case), in order
+fn lib_refs(src: Str) -> [Str]:
+  var refs: [Str] = []
   # (the directives come first: only the comments and blank lines at the top are read)
   var pos = 0
   var in_block = false
@@ -155,8 +162,8 @@ fn lib_files(fs: Fs, dir: Str, name0: Str, var seen: {Str: Bool}, var out: [Str]
     if at < 0: continue
     let rest = l[at + 6..l.len]
     let q = rest.find("\"")
-    if q > 0: lib_files(fs, dir, tsconf.lib_alias(rest[0..q].lower()), &seen, &out)
-  out.push(path)
+    if q > 0: refs.push(rest[0..q].lower())
+  return refs
 
 # TypeScript 7's lib names in the order of its lib list (tsoptions.Libs, as `tsc --listFiles`
 # prints them): the lib files are merged in this order, whatever references them first.
@@ -198,7 +205,7 @@ fn sort_libs(libs: [Str]) -> [Str]:
 
 fn real_or(ffi: Ffi, var dirs: {Str: Str}, p: Str) -> Str:
   if p == "" or p.find("/node_modules/") < 0: return p
-  let r = lcache.realpath_memo(ffi, &dirs, p)
+  let r = lcache.realpath_memo_s(ffi, &dirs, p)
   if r == "": return p
   return r
 
@@ -894,20 +901,74 @@ fn file_facts(var f: ast.Ast, src: Str, fi: Int, path: Str, in_pkg: Bool, var kw
   return fx
 
 # The merging task (run_libs): the files' trees, in order, added to t, which it sends back at the end.
-fn pmerge(own t0: ast.Ast, own inq: Chan[PRes], own outq: Chan[ast.Ast], own fm: Memo[Str, FSrc]):
+fn pmerge(own t0: ast.Ast, own inq: Chan[[PRes]], own outq: Chan[ast.Ast], own fm: Memo[Str, FSrc]):
   var t = t0
   while true:
-    var r = inq.recv() else break
-    if r.lib != "":
-      let lv = fm.get(r.lib, fn(k) => FSrc(false, ""))
-      ast.append_file(&t, lv.value.t)
-    elif r.pkg != "":
-      let pv = fm.get(r.pkg, fn(k) => FSrc(false, ""))
-      ast.append_file_as(&t, pv.value.t, r.fi)
-    else: ast.append_file_own(&t, &r.t)
+    var rs = inq.recv() else break
+    for ri in 0..rs.len:
+      if rs[ri].lib != "":
+        let lv = fm.get(rs[ri].lib, fn(k) => FSrc(false, ""))
+        ast.append_file(&t, lv.value.t)
+      elif rs[ri].pkg != "":
+        let pv = fm.get(rs[ri].pkg, fn(k) => FSrc(false, ""))
+        ast.append_file_as(&t, pv.value.t, rs[ri].fi)
+      else: ast.append_file_own(&t, &rs[ri].t)
   outq.send(t)
 
-fn pparse(fs: Fs, own fm: Memo[Str, FSrc], own jobs: Chan[PJob], own res: Chan[PRes], pkgc: Bool):
+fn mq_flush(mq: Chan[[PRes]], var buf: [PRes]):
+  if buf.len == 0: return
+  var b: [PRes] = []
+  swap(&b, &buf)
+  mq.send(b)
+
+# What run_libs will ask the file system to resolve a file's imports, asked ahead by the warming
+# tasks (VTSC_WARM=N of them, 4; 0 none) as soon as a parse task has the file's specifiers: its
+# relative specifiers' candidates up to the first there, its package imports' lookups (resolve_types,
+# package_js), real paths and package.json files, as run_libs makes them, through what the process
+# remembers (lcache.stat_kind, realpath_memo_s; package.json texts in fm). The answers stay there for
+# run_libs to find; nothing else is kept, so whatever this misses or adds changes no result, only which
+# thread asks first. (On a disk that answers in 300 us, ts/iodelay.c, a 1,800-file program's reading
+# 5.9 -> 2.1-2.5 s.)
+fn warm_specs(var rv: lresolve.Rv, fs: Fs, ffi: Ffi, var rdirs: {Str: Str}, cwd: Str, path: Str, specs: [Str]):
+  var abs = path + ""
+  if not abs.startswith("/"): abs = bind.norm_path(cwd + "/" + path)
+  var pids: {Str: Str} = {}
+  for sp in specs:
+    if bind.is_relative(sp):
+      for cand in bind.module_candidates(path, sp):
+        if lresolve.kind_of(&rv, fs, cand) > 0: break
+    elif tsres.is_bare(sp):
+      let tt = tsres.resolve_types(&rv, fs, abs, sp)
+      if tt == "": let _p = package_js(fs, &rv, cwd, path, sp)
+      else:
+        # (its real path, and its package's package.json, as dedup_pkg reads it)
+        let rp = real_or(ffi, &rdirs, tt)
+        let _i = package_id(&rv, fs, &pids, rp)
+
+# A file's specifiers for the warming tasks (warm_task)
+type WJob:
+  path: Str
+  specs: [Str]
+
+# Warms what the files' imports ask of the file system (warm_specs), the files as the parse tasks
+# finish them, until run_libs has read every file (stop closed) or the queue ends.
+fn warm_task(fs: Fs, ffi: Ffi, own fm: Memo[Str, FSrc], own wq: Chan[WJob], own stop: Chan[Int], own cwd: Str):
+  var rv = lresolve.new_rv()
+  rv.kt.push(own fn(p: Str) -> Int => lcache.stat_kind(ffi, p))
+  rv.rt.push(own fn(p: Str) -> Str => read_shared(fs, fm, p))
+  var rdirs: {Str: Str} = {}
+  while not stop.closed():
+    let j = wq.recv() else return
+    warm_specs(&rv, fs, ffi, &rdirs, cwd, j.path, j.specs)
+
+fn warm_list(fx: FFacts, src: Str) -> [Str]:
+  var out: [Str] = []
+  for x in fx.imps: out.push(x + "")
+  for x in fx.req: out.push(x + "")
+  for x in import_type_specs(src): out.push(x)
+  return out
+
+fn pparse(fs: Fs, own fm: Memo[Str, FSrc], own jobs: Chan[PJob], own res: Chan[PRes], pkgc: Bool, own wq: Chan[WJob], warm: Bool):
   var kw = scan.keywords()
   while true:
     let j = jobs.recv() else return
@@ -931,6 +992,7 @@ fn pparse(fs: Fs, own fm: Memo[Str, FSrc], own jobs: Chan[PJob], own res: Chan[P
       for d in pv.value.ds: ds1.push(parse.Diag(d.file + j.fi - 1, d.pos, d.end, d.code, d.msg + ""))
       var pr = PRes(j.fi, true, ast.blank(), ds1, src1, copy_facts(pv.value.fx))
       pr.pkg = pk
+      if warm: wq.send(WJob(j.path + "", warm_list(pr.fx, src1)), timeout: 0.0) else 0
       res.send(pr)
       continue
     var src = read_shared(fs, fm, j.path)
@@ -942,6 +1004,9 @@ fn pparse(fs: Fs, own fm: Memo[Str, FSrc], own jobs: Chan[PJob], own res: Chan[P
     let ds = parse.parse_file_x(&t, src + "", j.fi, &kw, false, j.jsx)
     var fx = FFacts()
     if j.facts: fx = file_facts(&t, src, j.fi, j.path, j.in_pkg, &kw)
+    # (the warming tasks told before run_libs is: it may be waiting for this file; a full queue
+    # drops the file's)
+    if warm and j.facts: wq.send(WJob(j.path + "", warm_list(fx, src)), timeout: 0.0) else 0
     res.send(PRes(j.fi, true, t, ds, src, fx))
 
 # The parse of file fi, from the tasks parsing ahead: received (in any order) until fi's is in got.
@@ -1388,6 +1453,31 @@ fn graft_lmap(m: {Int: [Int]}) -> Str:
     out += ","
   return out
 
+# run_libs' tables once the program is checked (drop_rest frees them)
+type Rest:
+  srcs: [Str] = []
+  names: [Str] = []
+  abs: [Str] = []
+  queue: [Str] = []
+  queued: {Str: Bool} = {}
+  deps: [[Str]] = []
+  odeps: [[Str]] = []
+  imps: [[Str]] = []
+  pkg_present: {Str: Bool} = {}
+  pkgset: {Str: Bool} = {}
+  js_imps: {Str: Bool} = {}
+  pkg_js: {Str: Str} = {}
+  pkg_res: {Str: Str} = {}
+  rdirs: {Str: Str} = {}
+  res_memo: {Str: Str} = {}
+  pid_pkg: {Str: Str} = {}
+  pid_first: {Str: Str} = {}
+  redirects: {Str: Str} = {}
+  rv: lresolve.Rv
+
+fn drop_rest(own r: Rest):
+  let _n = r.srcs.len
+
 fn run_libs(fs: Fs, os: Os, ffi: Ffi, files: [Str], dir: Str, target: Str, pg: Prog, shard0: Int, nshards0: Int, own wq: Chan[Int], cap: Int, fm: Memo[Str, FSrc], km: Memo[Str, Int], xlibs: [Str], own prev: Graft) -> Out throws:
   var shard = shard0
   var nshards = nshards0
@@ -1408,10 +1498,10 @@ fn run_libs(fs: Fs, os: Os, ffi: Ffi, files: [Str], dir: Str, target: Str, pg: P
   let keys_only = dir == "-"
   if keys_only: libs = []
   elif pg.libs.len > 0:
-    for l in pg.libs: lib_files(fs, dir, l, &seen, &libs)
-  else: lib_files(fs, dir, libroot, &seen, &libs)
+    for l in pg.libs: lib_files(fs, fm, dir, l, &seen, &libs)
+  else: lib_files(fs, fm, dir, libroot, &seen, &libs)
   if not keys_only:
-    for l in xlibs: lib_files(fs, dir, l, &seen, &libs)
+    for l in xlibs: lib_files(fs, fm, dir, l, &seen, &libs)
   libs = sort_libs(libs)
   var ref_libs: [Str] = []
   var kw = scan.keywords()
@@ -1447,6 +1537,8 @@ fn run_libs(fs: Fs, os: Os, ffi: Ffi, files: [Str], dir: Str, target: Str, pg: P
   let pp_chk = pp_on and ppe == "check" and not grafting
   let pp_w = int(os.env("VTSC_PPW")) else 256
   let pjq: Chan[PJob] = chan(1024)
+  let wjq: Chan[WJob] = chan(1 << 14)
+  let wstop: Chan[Int] = chan(1)
   let prq: Chan[PRes] = chan(1024)
   var pgot: [PRes] = []
   var phave: [Bool] = []
@@ -1456,13 +1548,24 @@ fn run_libs(fs: Fs, os: Os, ffi: Ffi, files: [Str], dir: Str, target: Str, pg: P
   if pp_chk: tsh = ast.new_ast()
   if pp_on:
     let pkgc = os.env("VTSC_PKG_TREES") == "1"
-    for _k in 0..pp_n: spawn pparse(fs, fm.share(), pjq.share(), prq.share(), pkgc)
+    # (the cwd run_libs resolves from, as below)
+    var pcwd = os.env("PWD")
+    if pg.cwd != "": pcwd = pg.cwd + ""
+    # (VTSC_WARM=N: N warming tasks, 0 none)
+    var nwarm = int(os.env("VTSC_WARM")) else 4
+    if os.env("VTSC_SKIND") == "0" or os.env("VTSC_NO_PACKAGES") != "": nwarm = 0
+    for _k in 0..nwarm: spawn warm_task(fs, ffi, fm.share(), wjq.share(), wstop.share(), pcwd + "")
+    for _k in 0..pp_n: spawn pparse(fs, fm.share(), pjq.share(), prq.share(), pkgc, wjq.share(), nwarm > 0)
   # (each file parsed on a tree of its own (here or ahead), what run_libs reads of it found there
   # (file_facts), and the trees added to t in order by a task of their own (pmerge), which has t
   # until the files are read; nn and nl: t's nodes and list items by then. A grafting pass adds
   # its lib files to t here: the graft needs t)
   let mg_on = not grafting and nshards0 <= 1
-  let mq: Chan[PRes] = chan(int(os.env("VTSC_MQ")) else 1024)
+  # (the files sent MB at a time: a send that wakes the merging task costs about what appending a
+  # small file does)
+  let mq: Chan[[PRes]] = chan(int(os.env("VTSC_MQ")) else 1024)
+  let mb_n = int(os.env("VTSC_MB")) else 16
+  var mbuf: [PRes] = []
   let mback: Chan[ast.Ast] = chan(1)
   var nn = t.nd.len
   var nl = t.L.len
@@ -1503,7 +1606,9 @@ fn run_libs(fs: Fs, os: Os, ffi: Ffi, files: [Str], dir: Str, target: Str, pg: P
     srcs.push(src)
     names.push(path + "")
     roots.push(nn - 1)
-    if mg_on: mq.send(pr)
+    if mg_on:
+      mbuf.push(pr)
+      if mbuf.len >= mb_n: mq_flush(mq, &mbuf)
   let tlib = os.clock() - t0
   if lm: lmi.push(types.ct_ins(ffi, 0))
   let user_from = srcs.len
@@ -1527,6 +1632,12 @@ fn run_libs(fs: Fs, os: Os, ffi: Ffi, files: [Str], dir: Str, target: Str, pg: P
   # packages' types (tsres): the files loaded for them, and what each import resolved to
   var rv = lresolve.new_rv()
   rv.km.push(km.share())
+  # (what stat says of a path from one stat, remembered for the process, in place of km's two
+  # fs.exists under the memo's lock; VTSC_SKIND=0: km)
+  if os.env("VTSC_SKIND") != "0":
+    rv.kt.push(own fn(p: Str) -> Int => lcache.stat_kind(ffi, p))
+    let fmr = fm.share()
+    rv.rt.push(own fn(p: Str) -> Str => read_shared(fs, fmr, p))
   for x in pg.redir_out: rv.redir_out.push(x + "")
   for x in pg.redir_src: rv.redir_src.push(x + "")
   for k, v in pg.redir_files: rv.redir_files[k] = v
@@ -1564,7 +1675,7 @@ fn run_libs(fs: Fs, os: Os, ffi: Ffi, files: [Str], dir: Str, target: Str, pg: P
         if ref[0] != "lib": continue
         let l = tsconf.lib_alias(ref[1].lower())
         var got: [Str] = []
-        lib_files(fs, dir, l, &seen3, &got)
+        lib_files(fs, fm, dir, l, &seen3, &got)
         var any_new = false
         for g in got:
           if fs.exists(g): any_new = true
@@ -1575,6 +1686,8 @@ fn run_libs(fs: Fs, os: Os, ffi: Ffi, files: [Str], dir: Str, target: Str, pg: P
       for l in xlibs: xl.push(l + "")
       for l in early: xl.push(l + "")
       if pp_on: pjq.close()
+      wstop.close()
+      wjq.close()
       mq.close()
       return run_libs(fs, os, ffi, files, dir, target, pg, shard, nshards, wq, cap, fm, km, xl, Graft())?
   # (packages' files by their real paths, as tsc has them: a package reached through two links
@@ -1729,7 +1842,9 @@ fn run_libs(fs: Fs, os: Os, ffi: Ffi, files: [Str], dir: Str, target: Str, pg: P
       nn += pr.t.nd.len - 1
       nl += pr.t.L.len
     let tm0 = os.clock()
-    if mg_on: mq.send(pr)
+    if mg_on:
+      mbuf.push(pr)
+      if mbuf.len >= mb_n: mq_flush(mq, &mbuf)
     elif pr.pkg == "": ast.append_file(&t, pr.t)
     tmg += os.clock() - tm0
     tparse += os.clock() - tp0
@@ -2010,7 +2125,10 @@ fn run_libs(fs: Fs, os: Os, ffi: Ffi, files: [Str], dir: Str, target: Str, pg: P
     imps.push(my_imps)
   if pf_on: pfq.close()
   if pp_on: pjq.close()
+  wstop.close()
+  wjq.close()
   if mg_on:
+    mq_flush(mq, &mbuf)
     mq.close()
     t = mback.recv()?
   if pp_chk: pp_check(t, tsh)
@@ -2021,7 +2139,7 @@ fn run_libs(fs: Fs, os: Os, ffi: Ffi, files: [Str], dir: Str, target: Str, pg: P
     for k, v in seen: seen2[k + ""] = v
     for l in ref_libs:
       var got: [Str] = []
-      lib_files(fs, dir, l, &seen2, &got)
+      lib_files(fs, fm, dir, l, &seen2, &got)
       var any_new = false
       for g in got:
         if fs.exists(g): any_new = true
@@ -3065,6 +3183,31 @@ fn run_libs(fs: Fs, os: Os, ffi: Ffi, files: [Str], dir: Str, target: Str, pg: P
   out.timing = "vtsc: parse {(t1 - t0) * 1000.0:.1} ms, bind {(t2 - t1) * 1000.0:.1} ms, check {(t3 - t2) * 1000.0:.1} ms; {types.ct_len(c.ffi, c.htk)} types, {types.cl_rows(c.ffi, c.ho_order)} objects, {types.ct_len(c.ffi, c.hs_node)} signatures, {types.mp_count(c)} mappers, {types.ct_len(c.ffi, c.hsk)} symbols; memo hit {c.stats[6]} epoch {c.stats[7]} ctx {c.pcount[0]} rm {c.pcount[1]} loop {c.pcount[2]} narrow {c.pcount[3]}; not kept: diags {c.pcount[4]} bodies {c.pcount[5]}; stats {c.stats[0]} {c.stats[1]} {c.stats[2]} {c.stats[3]} {c.stats[4]} {c.stats[5]} sred {c.stats[8]} {c.stats[9]}"
   out.ok = true
   out.keep.push(c)
+  # (what's left of the reading freed by a task of its own, while the run goes on: the files' texts
+  # and the resolution's tables, thousands of strings, were 6 ms of a small program's 150 on the
+  # thread the run waits for. VTSC_DROP_BG=0: here)
+  if os.env("VTSC_DROP_BG") != "0":
+    var rest = Rest(rv: lresolve.new_rv())
+    swap(&rest.srcs, &srcs)
+    swap(&rest.names, &names)
+    swap(&rest.abs, &abs)
+    swap(&rest.queue, &queue)
+    swap(&rest.queued, &queued)
+    swap(&rest.deps, &deps)
+    swap(&rest.odeps, &odeps)
+    swap(&rest.imps, &imps)
+    swap(&rest.pkg_present, &pkg_present)
+    swap(&rest.pkgset, &pkgset)
+    swap(&rest.js_imps, &js_imps)
+    swap(&rest.pkg_js, &pkg_js)
+    swap(&rest.pkg_res, &pkg_res)
+    swap(&rest.rdirs, &rdirs)
+    swap(&rest.res_memo, &res_memo)
+    swap(&rest.pid_pkg, &pid_pkg)
+    swap(&rest.pid_first, &pid_first)
+    swap(&rest.redirects, &redirects)
+    swap(&rest.rv, &rv)
+    spawn drop_rest(rest)
   return out
 
 
