@@ -11603,7 +11603,10 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
       # (the header stays next to it: clang checks the file a precompiled header was made from)
       let ph = slot + "/head-" + hkey[0..24] + ".h"
       fs.write(ph, head) else 0
-      var pc = copy_strs(cflags)
+      # (without libraries: macOS's OpenMP flags name -lomp, which clang would take as a second input)
+      var pc: [Str] = []
+      for a in cflags:
+        if not a.startswith("-l") and not a.startswith("-L"): pc.push(a + "")
       for a in ["-DVU_PART", "-x", "c-header", ph, "-o", pch + "." + tag]: pc.push(a)
       if (os.run(pc) else 1) == 0: fs.rename(pch + "." + tag, pch) else 0
       else:
