@@ -1,0 +1,16 @@
+# attack: an index whose range is known ([0, 6] for i % 7, [0, 255] for a Byte) is unchecked only when the list is longer than its top: a shorter list stops at the first index past its end
+# expect: panic index 250 out of bounds for a list of length 200
+fn main():
+  var hist = [0] * 256
+  let data: [Byte] = [3, 250, 17, 199, 255, 0, 3]
+  for i in 0..data.len:
+    hist[int(data[i])] += 1
+  let xs = [10, 20, 30, 40, 50, 60, 70]
+  var s = 0
+  for i in 0..30:
+    s += xs[i % 7] + hist[(i * 37) & 255]
+  print("{s} {hist[3]} {hist[255]}")
+  var small = [0] * 200
+  for i in 0..data.len:
+    small[int(data[i])] += 1
+  print("unreachable {small[3]}")

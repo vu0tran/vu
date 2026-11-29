@@ -503,7 +503,7 @@ fn g_un(var g: G, e: Node, expect: Str) -> CT:
     let c = value(&g, e.kids[0], ex)
     if c.ty != "Int" and c.ty != "Float": err(g, e.line, "can't negate a " + tn(c.ty))
     if c.ty == "Int":
-      if g.plain_idx.get(e.id, "") == "#": return CT("(-" + c.code + ")", c.ty)
+      if g.plain_idx.get(e.id, "") == "#": return CT("(-(int64_t)" + c.code + ")", c.ty)
       if g.spec: return CT("vu_vf_neg(" + c.code + ", " + g.spec_flag + ")", c.ty)
       rep_check(&g, e.line, "'-' overflow")
       return CT("vu_neg(" + c.code + ", {e.line})", c.ty)
@@ -708,8 +708,9 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     fname = "-"
   if fname != "" and fname != "-" and lt == "Int" and res == "Int" and g.plain_idx.get(e.id, "") == "#":
     # can't overflow (rprove in c4_stmt.vu): a plain C operation
+    # (an operand may be a C int literal: the operation is made in 64 bits)
     if op == "<<": x = "((int64_t)((uint64_t)" + l + " << " + r + "))"
-    else: x = "(" + l + " " + op + " " + r + ")"
+    else: x = "((int64_t)" + l + " " + op + " " + r + ")"
     fname = "-"
   if fname == "-": fname = ""
   elif fname != "": x = int_call(&g, fname, l, r, e.line)

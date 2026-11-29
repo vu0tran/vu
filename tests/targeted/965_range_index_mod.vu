@@ -1,0 +1,11 @@
+# attack: xs[i % 7] on a list of 5: the known range [0, 6] is past the end, so the index stays checked and stops at 5
+# expect: panic index 5 out of bounds for a list of length 5
+fn main():
+  let xs = [1, 2, 3, 4, 5]
+  var s = 0
+  for i in 0..5:
+    s += xs[i % 5]
+  print("{s}")
+  for i in 0..30:
+    s += xs[i % 7]
+  print("unreachable {s}")
