@@ -1,0 +1,11 @@
+# Building text in a loop: + chains appended to a string, as a report or a CSV writer does.
+fn main():
+  let n = arg(1, 2000000)
+  var names: [Str] = []
+  for i in 0..100:
+    names.push("item{i}")
+  var out = ""
+  for i in 0..n:
+    let name = names[i % 100]
+    out += name + "," + name + ";" + name + "\n"
+  print("{out.len} {out[out.len - 9..out.len - 1]}")

@@ -1,0 +1,31 @@
+# attack: s += a + b + ... and s += "...{x}..." appended to s in place: a right side that reads s itself (s += s + "|" and an interpolation of s: must use s as it was), a field of a struct appended to from its other field, a right side that can fail inside a function changing a var parameter (the parameter must stay as it was when the call fails), format specs, and literal braces
+# expect: output n0,n0;n1,n1;n2,n2;n0,n0;n1,n1;n2,n2;| ab{7}-2.50-ab w:hi! unchanged:start 3 0=0;1.51=2;1.52=4;1.5
+type W:
+  name, log: Str
+
+fn add(var out: Str, s: Str) throws:
+  out += "x" + (int(s)? + 1).str_of() + "y"
+
+fn str_of(n: Int) -> Str:
+  return "{n}"
+
+fn add2(var out: Str, s: Str) throws:
+  out += "[{int(s)?}]"
+
+fn main():
+  var out = ""
+  for i in 0..3:
+    let name = "n{i}"
+    out += name + "," + name + ";"
+  out += out + "|"
+  var s = "ab"
+  s += "{{{7}}}-{2.5:.2}-{s}"
+  var w = W("hi", "w:")
+  w.log += w.name + "!"
+  var keep = "start"
+  add(&keep, "nope") else keep += ""
+  add2(&keep, "nope") else keep += ""
+  var t = ""
+  for i in 0..3:
+    t += "{i}={i * 2};{1.5:.1}"
+  print(out + " " + s + " " + w.log + " unchanged:" + keep + " 3 " + t)

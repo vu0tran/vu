@@ -3693,3 +3693,14 @@ access (a compile error, never a wrong program); the par path records it now, an
 `[P]` type used where the first pass recorded no type rules `P` out. A par loop indexing a `[P]` now
 keeps `P` as one list (the rewritten `ps.x[i]` isn't a variable's element, which is what rule 6 lets
 a par iteration own).
+
+**Appending without a temporary (`s += a + b + c`, `s += "...{x}..."`).** A `+` chain was already one
+new string with its length reserved once; appended with `+=`, that string was then copied onto `s`
+and freed. Now each piece goes onto `s` itself, after one reserve, when the right side doesn't name
+`s`'s variable (it would see `s` change while it's read) and has no `?` or `else` (a failure would
+leave `s` with part of it appended). `bench/design/strbuild` (2M lines of three names and three
+separators): 0.95 G instructions -> 0.70 G; Rust with `out += &format!(...)` 5.18 G (format! is
+the cost), Rust pushing each piece with `push_str`/`push` 0.42 G. Attack round (targeted 1019): a right
+side reading `s` itself, a struct field appended from its other field, `?` inside a function
+changing a var parameter (left unchanged on failure), format specs and literal braces: found nothing.
+Touches s_assign in c4_stmt.vu (the `+=` of a Str), not its loop code.

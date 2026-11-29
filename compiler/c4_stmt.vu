@@ -799,6 +799,7 @@ fn s_assign(var g: G, n: Node) -> Bool:
       let r = bw_end(&g, rhs.kids[0], b, "vu_str_cat_slice(&" + p.code + ", &" + b.code + ", " + lo.code + ", " + hi.code + ", {n.line})", "~void")
       emit(&g, r.code + ";")
       return false
+    if append_fused(&g, n, p.code): return false
     let b = bw_begin(&g, rhs, "")
     if b.ty != "Str": err(g, n.line, "can only append a Str to a string; to add a " + tn(b.ty) + " x, write s += \"{{x}}\"")
     let r = bw_end(&g, rhs, b, "vu_str_cat(&" + p.code + ", &" + b.code + ")", "~void")
@@ -2129,3 +2130,56 @@ fn view_uses_ok(e: Node, f: Str) -> Bool:
   for k in e.kids:
     if not view_uses_ok(k, f): return false
   return true
+
+# s += a + b + c and s += "...{x}...": each piece appended to s itself, with its length reserved once,
+# instead of a new string made and then appended (and freed). Only when the right side doesn't name
+# s's variable (it would see s change while it's read) and can't fail (? would leave s with part of
+# the right side appended, where it was unchanged before).
+fn append_fused(var g: G, n: Node, target: Str) -> Bool:
+  let rhs = n.kids[1]
+  let root = root_name_node(n.kids[0])
+  if root == "" or mentions_name(rhs, root) or has_try(rhs) or has_orelse(rhs): return false
+  if rhs.k == "bin" and rhs.op == "+":
+    let ops = str_chain(&g, rhs)
+    if ops.len < 2: return false
+    var bs: [Bw] = []
+    for x in ops: bs.push(bw_begin(&g, x, ""))
+    var lens: [Str] = []
+    var cats: [Str] = []
+    for b in bs:
+      lens.push("(" + b.code + ").len")
+      cats.push("vu_str_cat(&" + target + ", &" + b.code + ");")
+    var rc = "({{ vu_str_reserve(&" + target + ", " + join(lens, " + ") + "); " + join(cats, " ") + " }})"
+    var k = ops.len - 1
+    while k >= 0:
+      let r = bw_end(&g, ops[k], bs[k], rc, "~void")
+      rc = r.code
+      k -= 1
+    emit(&g, rc + ";")
+    return true
+  if rhs.k == "str" and not all_text(rhs):
+    var sl: [Str] = []
+    for part in rhs.kids:
+      if part.k == "text":
+        sl.push("vu_str_cat_bytes(&" + target + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
+        continue
+      let x = part.kids[0]
+      if probe_type(&g, x) == "Str":
+        if part.name != "" or part.name2 != "" or part.op != "" or part.prec != -1:
+          err(g, x.line, "format specs like :8 apply to numbers, not strings")
+        let b = bw_begin(&g, x, "")
+        let r = bw_end(&g, x, b, "vu_str_cat(&" + target + ", &" + b.code + ")", "~void")
+        sl.push(r.code + ";")
+      else:
+        let fo = fmt_one(&g, x, part)
+        if fo.code == "%lld": sl.push("vu_str_cat_int(&" + target + ", " + fo.ty + ");")
+        else: sl.push("vu_str_catf(&" + target + ", " + cstr(fo.code) + ", " + fo.ty + ");")
+    emit(&g, "{{ " + join(sl, " ") + " }}")
+    return true
+  return false
+
+fn has_orelse(e: Node) -> Bool:
+  if e.k == "orelse": return true
+  for k in e.kids:
+    if has_orelse(k): return true
+  return false
