@@ -193,10 +193,10 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
       vet_g6.run(&g, fs, pi, p, &issues, gover, w.nodes, ip)
     if want_sc:
       sc.run(&g, fs, pi, p, &issues, gover, &w, sc_dotw(c))
-      sc_g1.run(&g, fs, pi, p, &issues, gover, w.nodes)
+      sc_g1.run(&g, fs, pi, p, &issues, gover, &w)
       sc_g2.run(&g, fs, pi, p, &issues, gover, w.nodes)
       sc_g3.run(&g, fs, pi, p, &issues, gover, w.nodes)
-      sc_g4.run(&g, fs, pi, p, &issues, gover, w.nodes)
+      sc_g4.run(&g, fs, pi, p, &issues, gover, &w)
       sc_g5.run(&g, fs, pi, p, &issues, gover, w.nodes)
       sc_g7.run(&g, fs, pi, p, &issues, gover, w.nodes, sc_inits(c))
   if any_lints(c):
