@@ -1597,8 +1597,11 @@ static void vu_sort_key_str(void *base, int64_t n, size_t sz, vu_str (*key)(void
         int64_t vu_i = vu_lo, vu_j = vu_mid, vu_k = vu_lo; \
         if (vu_mid < vu_hi && VU_SBEFORE(CALL, F, DEREF, &vu_src[vu_mid], &vu_src[vu_mid - 1])) \
             while (vu_i < vu_mid && vu_j < vu_hi) { \
-                if (VU_SBEFORE(CALL, F, DEREF, &vu_src[vu_j], &vu_src[vu_i])) vu_dst[vu_k++] = vu_src[vu_j++]; \
-                else vu_dst[vu_k++] = vu_src[vu_i++]; \
+                /* (without a branch on the comparison, which is a coin toss on random data) */ \
+                bool vu_t = VU_SBEFORE(CALL, F, DEREF, &vu_src[vu_j], &vu_src[vu_i]); \
+                vu_dst[vu_k++] = *(vu_t ? &vu_src[vu_j] : &vu_src[vu_i]); \
+                vu_j += vu_t; \
+                vu_i += !vu_t; \
             } \
         if (vu_i < vu_mid) { memcpy(vu_dst + vu_k, vu_src + vu_i, (size_t)(vu_mid - vu_i) * sizeof(T)); vu_k += vu_mid - vu_i; } \
         if (vu_j < vu_hi) memcpy(vu_dst + vu_k, vu_src + vu_j, (size_t)(vu_hi - vu_j) * sizeof(T)); \
