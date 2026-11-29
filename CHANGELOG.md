@@ -3633,3 +3633,10 @@ to the seed, runs a program); the Linux job runs at the next release. vknip isn'
 -7.7% instructions on a generated monorepo, but a training run under packaging/tools/build.sh hung
 (its Node.js host waiting) and `--pgo` has no time limit, so it was left out.
 
+Like with like, PGO on both (macOS, trained on the same smaller inputs; Rust with -C lto=fat,
+codegen-units=1, target-cpu=native; instructions): Vu plain / Vu PGO / Rust plain / Rust PGO,
+binary-trees 20.6 / 22.3 / 130.9 / 130.9 G, n-body 15.2 / 17.5 / 8.3 / 18.1 G, spectral-norm 53.1 /
+48.6 / 28.2 / 46.2 G, nsieve 4.12 / 4.88 / 3.59 / 4.01 G, fannkuch 15.1 / 14.9 / 13.3 / 12.5 G,
+mandelbrot 15.2 / 14.6 / 14.6 / 15.0 G. PGO hurts both languages' n-body (it undoes the unrolling)
+and Vu's nsieve and binary-trees; the benchmarks are compared without it.
+
