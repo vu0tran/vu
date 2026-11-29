@@ -5934,8 +5934,13 @@ static inline __attribute__((always_inline)) void vu_push_L_Str(L_Str *l, vu_str
 static L_Str vu_rep_L_Str(L_Str src, int64_t n, int line) {
     L_Str r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(vu_str)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(vu_str))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(vu_str));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (vu_str *)vu_lalloc((size_t)total * sizeof(vu_str));
         r.len = r.cap = total;
@@ -6007,8 +6012,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_Node(L_S_Node *l, 
 static L_S_Node vu_rep_L_S_Node(L_S_Node src, int64_t n, int line) {
     L_S_Node r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Node)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Node))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_Node));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_Node *)vu_lalloc((size_t)total * sizeof(T_Node));
         r.len = r.cap = total;
@@ -6080,8 +6090,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_Tok(L_S_Tok *l, T_
 static L_S_Tok vu_rep_L_S_Tok(L_S_Tok src, int64_t n, int line) {
     L_S_Tok r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Tok)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Tok))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_Tok));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_Tok *)vu_lalloc((size_t)total * sizeof(T_Tok));
         r.len = r.cap = total;
@@ -6153,8 +6168,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_Frz(L_S_Frz *l, T_
 static L_S_Frz vu_rep_L_S_Frz(L_S_Frz src, int64_t n, int line) {
     L_S_Frz r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Frz)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Frz))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_Frz));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_Frz *)vu_lalloc((size_t)total * sizeof(T_Frz));
         r.len = r.cap = total;
@@ -6374,8 +6394,13 @@ static inline __attribute__((always_inline)) void vu_push_L_Int(L_Int *l, int64_
 static L_Int vu_rep_L_Int(L_Int src, int64_t n, int line) {
     L_Int r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(int64_t)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(int64_t))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(int64_t));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (int64_t *)vu_lalloc((size_t)total * sizeof(int64_t));
         r.len = r.cap = total;
@@ -6447,8 +6472,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_Fld(L_S_Fld *l, T_
 static L_S_Fld vu_rep_L_S_Fld(L_S_Fld src, int64_t n, int line) {
     L_S_Fld r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Fld)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Fld))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_Fld));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_Fld *)vu_lalloc((size_t)total * sizeof(T_Fld));
         r.len = r.cap = total;
@@ -6520,8 +6550,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_Variant(L_S_Varian
 static L_S_Variant vu_rep_L_S_Variant(L_S_Variant src, int64_t n, int line) {
     L_S_Variant r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Variant)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Variant))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_Variant));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_Variant *)vu_lalloc((size_t)total * sizeof(T_Variant));
         r.len = r.cap = total;
@@ -6593,8 +6628,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_Param(L_S_Param *l
 static L_S_Param vu_rep_L_S_Param(L_S_Param src, int64_t n, int line) {
     L_S_Param r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Param)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Param))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_Param));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_Param *)vu_lalloc((size_t)total * sizeof(T_Param));
         r.len = r.cap = total;
@@ -6914,8 +6954,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_Snap(L_S_Snap *l, 
 static L_S_Snap vu_rep_L_S_Snap(L_S_Snap src, int64_t n, int line) {
     L_S_Snap r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Snap)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Snap))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_Snap));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_Snap *)vu_lalloc((size_t)total * sizeof(T_Snap));
         r.len = r.cap = total;
@@ -7795,8 +7840,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_Scope(L_S_Scope *l
 static L_S_Scope vu_rep_L_S_Scope(L_S_Scope src, int64_t n, int line) {
     L_S_Scope r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Scope)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Scope))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_Scope));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_Scope *)vu_lalloc((size_t)total * sizeof(T_Scope));
         r.len = r.cap = total;
@@ -7868,8 +7918,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_Loop(L_S_Loop *l, 
 static L_S_Loop vu_rep_L_S_Loop(L_S_Loop src, int64_t n, int line) {
     L_S_Loop r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Loop)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Loop))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_Loop));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_Loop *)vu_lalloc((size_t)total * sizeof(T_Loop));
         r.len = r.cap = total;
@@ -7941,8 +7996,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_Rest(L_S_Rest *l, 
 static L_S_Rest vu_rep_L_S_Rest(L_S_Rest src, int64_t n, int line) {
     L_S_Rest r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Rest)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Rest))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_Rest));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_Rest *)vu_lalloc((size_t)total * sizeof(T_Rest));
         r.len = r.cap = total;
@@ -8014,8 +8074,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_Var(L_S_Var *l, T_
 static L_S_Var vu_rep_L_S_Var(L_S_Var src, int64_t n, int line) {
     L_S_Var r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Var)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Var))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_Var));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_Var *)vu_lalloc((size_t)total * sizeof(T_Var));
         r.len = r.cap = total;
@@ -8087,8 +8152,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_Ctx(L_S_Ctx *l, T_
 static L_S_Ctx vu_rep_L_S_Ctx(L_S_Ctx src, int64_t n, int line) {
     L_S_Ctx r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Ctx)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Ctx))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_Ctx));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_Ctx *)vu_lalloc((size_t)total * sizeof(T_Ctx));
         r.len = r.cap = total;
@@ -8804,8 +8874,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_RepLoop(L_S_RepLoo
 static L_S_RepLoop vu_rep_L_S_RepLoop(L_S_RepLoop src, int64_t n, int line) {
     L_S_RepLoop r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_RepLoop)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_RepLoop))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_RepLoop));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_RepLoop *)vu_lalloc((size_t)total * sizeof(T_RepLoop));
         r.len = r.cap = total;
@@ -8877,8 +8952,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_IndexEntry(L_S_Ind
 static L_S_IndexEntry vu_rep_L_S_IndexEntry(L_S_IndexEntry src, int64_t n, int line) {
     L_S_IndexEntry r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_IndexEntry)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_IndexEntry))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_IndexEntry));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_IndexEntry *)vu_lalloc((size_t)total * sizeof(T_IndexEntry));
         r.len = r.cap = total;
@@ -8950,8 +9030,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_VIdx(L_S_VIdx *l, 
 static L_S_VIdx vu_rep_L_S_VIdx(L_S_VIdx src, int64_t n, int line) {
     L_S_VIdx r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_VIdx)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_VIdx))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_VIdx));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_VIdx *)vu_lalloc((size_t)total * sizeof(T_VIdx));
         r.len = r.cap = total;
@@ -9023,8 +9108,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_VAcc(L_S_VAcc *l, 
 static L_S_VAcc vu_rep_L_S_VAcc(L_S_VAcc src, int64_t n, int line) {
     L_S_VAcc r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_VAcc)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_VAcc))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_VAcc));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_VAcc *)vu_lalloc((size_t)total * sizeof(T_VAcc));
         r.len = r.cap = total;
@@ -9096,8 +9186,13 @@ static inline __attribute__((always_inline)) void vu_push_L_M3_StrBool(L_M3_StrB
 static L_M3_StrBool vu_rep_L_M3_StrBool(L_M3_StrBool src, int64_t n, int line) {
     L_M3_StrBool r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(M3_StrBool)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(M3_StrBool))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(M3_StrBool));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (M3_StrBool *)vu_lalloc((size_t)total * sizeof(M3_StrBool));
         r.len = r.cap = total;
@@ -9169,8 +9264,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_Need(L_S_Need *l, 
 static L_S_Need vu_rep_L_S_Need(L_S_Need src, int64_t n, int line) {
     L_S_Need r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Need)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Need))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_Need));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_Need *)vu_lalloc((size_t)total * sizeof(T_Need));
         r.len = r.cap = total;
@@ -9242,8 +9342,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_RegVersion(L_S_Reg
 static L_S_RegVersion vu_rep_L_S_RegVersion(L_S_RegVersion src, int64_t n, int line) {
     L_S_RegVersion r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_RegVersion)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_RegVersion))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_RegVersion));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_RegVersion *)vu_lalloc((size_t)total * sizeof(T_RegVersion));
         r.len = r.cap = total;
@@ -9497,8 +9602,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_LspChange(L_S_LspC
 static L_S_LspChange vu_rep_L_S_LspChange(L_S_LspChange src, int64_t n, int line) {
     L_S_LspChange r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_LspChange)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_LspChange))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_LspChange));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_LspChange *)vu_lalloc((size_t)total * sizeof(T_LspChange));
         r.len = r.cap = total;
@@ -9934,8 +10044,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_LspDiag(L_S_LspDia
 static L_S_LspDiag vu_rep_L_S_LspDiag(L_S_LspDiag src, int64_t n, int line) {
     L_S_LspDiag r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_LspDiag)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_LspDiag))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_LspDiag));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_LspDiag *)vu_lalloc((size_t)total * sizeof(T_LspDiag));
         r.len = r.cap = total;
@@ -10230,8 +10345,13 @@ static inline __attribute__((always_inline)) void vu_push_L_M3_StrStr(L_M3_StrSt
 static L_M3_StrStr vu_rep_L_M3_StrStr(L_M3_StrStr src, int64_t n, int line) {
     L_M3_StrStr r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(M3_StrStr)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(M3_StrStr))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(M3_StrStr));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (M3_StrStr *)vu_lalloc((size_t)total * sizeof(M3_StrStr));
         r.len = r.cap = total;
@@ -10303,8 +10423,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_Pkg(L_S_Pkg *l, T_
 static L_S_Pkg vu_rep_L_S_Pkg(L_S_Pkg src, int64_t n, int line) {
     L_S_Pkg r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Pkg)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Pkg))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_Pkg));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_Pkg *)vu_lalloc((size_t)total * sizeof(T_Pkg));
         r.len = r.cap = total;
@@ -10376,8 +10501,13 @@ static inline __attribute__((always_inline)) void vu_push_L_L_Int(L_L_Int *l, L_
 static L_L_Int vu_rep_L_L_Int(L_L_Int src, int64_t n, int line) {
     L_L_Int r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(L_Int)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(L_Int))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(L_Int));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (L_Int *)vu_lalloc((size_t)total * sizeof(L_Int));
         r.len = r.cap = total;
@@ -10449,8 +10579,13 @@ static inline __attribute__((always_inline)) void vu_push_L_Bool(L_Bool *l, bool
 static L_Bool vu_rep_L_Bool(L_Bool src, int64_t n, int line) {
     L_Bool r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(bool)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(bool))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(bool));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (bool *)vu_lalloc((size_t)total * sizeof(bool));
         r.len = r.cap = total;
@@ -10522,8 +10657,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_Locked(L_S_Locked 
 static L_S_Locked vu_rep_L_S_Locked(L_S_Locked src, int64_t n, int line) {
     L_S_Locked r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Locked)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Locked))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_Locked));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_Locked *)vu_lalloc((size_t)total * sizeof(T_Locked));
         r.len = r.cap = total;
@@ -10595,8 +10735,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_RegPkg(L_S_RegPkg 
 static L_S_RegPkg vu_rep_L_S_RegPkg(L_S_RegPkg src, int64_t n, int line) {
     L_S_RegPkg r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_RegPkg)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_RegPkg))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_RegPkg));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_RegPkg *)vu_lalloc((size_t)total * sizeof(T_RegPkg));
         r.len = r.cap = total;
@@ -10668,8 +10813,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_FTok(L_S_FTok *l, 
 static L_S_FTok vu_rep_L_S_FTok(L_S_FTok src, int64_t n, int line) {
     L_S_FTok r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_FTok)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_FTok))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_FTok));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_FTok *)vu_lalloc((size_t)total * sizeof(T_FTok));
         r.len = r.cap = total;
@@ -10741,8 +10891,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_TestFn(L_S_TestFn 
 static L_S_TestFn vu_rep_L_S_TestFn(L_S_TestFn src, int64_t n, int line) {
     L_S_TestFn r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_TestFn)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_TestFn))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_TestFn));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_TestFn *)vu_lalloc((size_t)total * sizeof(T_TestFn));
         r.len = r.cap = total;
@@ -10946,8 +11101,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_LspItem(L_S_LspIte
 static L_S_LspItem vu_rep_L_S_LspItem(L_S_LspItem src, int64_t n, int line) {
     L_S_LspItem r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_LspItem)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_LspItem))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_LspItem));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_LspItem *)vu_lalloc((size_t)total * sizeof(T_LspItem));
         r.len = r.cap = total;
@@ -11019,8 +11179,13 @@ static inline __attribute__((always_inline)) void vu_push_L_Byte(L_Byte *l, uint
 static L_Byte vu_rep_L_Byte(L_Byte src, int64_t n, int line) {
     L_Byte r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(uint8_t)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(uint8_t))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(uint8_t));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (uint8_t *)vu_lalloc((size_t)total * sizeof(uint8_t));
         r.len = r.cap = total;
@@ -11092,8 +11257,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_Bw(L_S_Bw *l, T_Bw
 static L_S_Bw vu_rep_L_S_Bw(L_S_Bw src, int64_t n, int line) {
     L_S_Bw r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Bw)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Bw))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_Bw));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_Bw *)vu_lalloc((size_t)total * sizeof(T_Bw));
         r.len = r.cap = total;
@@ -11165,8 +11335,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_Place(L_S_Place *l
 static L_S_Place vu_rep_L_S_Place(L_S_Place src, int64_t n, int line) {
     L_S_Place r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Place)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_Place))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_Place));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_Place *)vu_lalloc((size_t)total * sizeof(T_Place));
         r.len = r.cap = total;
@@ -11238,8 +11413,13 @@ static inline __attribute__((always_inline)) void vu_push_L_L_S_Node(L_L_S_Node 
 static L_L_S_Node vu_rep_L_L_S_Node(L_L_S_Node src, int64_t n, int line) {
     L_L_S_Node r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(L_S_Node)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(L_S_Node))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(L_S_Node));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (L_S_Node *)vu_lalloc((size_t)total * sizeof(L_S_Node));
         r.len = r.cap = total;
@@ -11311,8 +11491,13 @@ static inline __attribute__((always_inline)) void vu_push_L_M3_StrInt(L_M3_StrIn
 static L_M3_StrInt vu_rep_L_M3_StrInt(L_M3_StrInt src, int64_t n, int line) {
     L_M3_StrInt r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(M3_StrInt)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(M3_StrInt))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(M3_StrInt));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (M3_StrInt *)vu_lalloc((size_t)total * sizeof(M3_StrInt));
         r.len = r.cap = total;
@@ -11516,8 +11701,13 @@ static inline __attribute__((always_inline)) void vu_push_L_Float(L_Float *l, do
 static L_Float vu_rep_L_Float(L_Float src, int64_t n, int line) {
     L_Float r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(double)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(double))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(double));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (double *)vu_lalloc((size_t)total * sizeof(double));
         r.len = r.cap = total;
@@ -11589,8 +11779,13 @@ static inline __attribute__((always_inline)) void vu_push_L_L_Str(L_L_Str *l, L_
 static L_L_Str vu_rep_L_L_Str(L_L_Str src, int64_t n, int line) {
     L_L_Str r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(L_Str)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(L_Str))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(L_Str));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (L_Str *)vu_lalloc((size_t)total * sizeof(L_Str));
         r.len = r.cap = total;
@@ -11662,8 +11857,13 @@ static inline __attribute__((always_inline)) void vu_push_L_S_LspEdit(L_S_LspEdi
 static L_S_LspEdit vu_rep_L_S_LspEdit(L_S_LspEdit src, int64_t n, int line) {
     L_S_LspEdit r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_LspEdit)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(T_LspEdit))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(T_LspEdit));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (T_LspEdit *)vu_lalloc((size_t)total * sizeof(T_LspEdit));
         r.len = r.cap = total;
@@ -158043,2322 +158243,2342 @@ VU_FN vu_str fn_list_code(vu_str *restrict v_m, vu_str *restrict v_lt, vu_str *r
     #line 26381 "vuc.vu"
     VU_AT(26381);
     #line 26381 "vuc.vu"
-    ({ vu_str _t260 = ({ vu_str _t258 = {0}; vu_str_cat_bytes(&_t258, (const uint8_t *)"        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(", 84); ({ vu_str *_t259 = &(*v_et); vu_str_cat(&_t258, &(*_t259)); }); vu_str_cat_bytes(&_t258, (const uint8_t *)")))\n", 4); _t258; }); vu_str_cat(&v_s, &_t260); drop_Str(&_t260); });
+    ({ vu_str _t260 = ({ vu_str _t258 = {0}; vu_str_cat_bytes(&_t258, (const uint8_t *)"        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(", 84); ({ vu_str *_t259 = &(*v_et); vu_str_cat(&_t258, &(*_t259)); }); vu_str_cat_bytes(&_t258, (const uint8_t *)"))) {\n", 6); _t258; }); vu_str_cat(&v_s, &_t260); drop_Str(&_t260); });
     #line 26382 "vuc.vu"
     VU_AT(26382);
     #line 26382 "vuc.vu"
-    ({ vu_str _t263 = vu_str_lit("            vu_fail(line, \"list of %lld x %lld elements is too large\", (long long)src.len, (long long)n);\n", 106); vu_str_cat(&v_s, &_t263); drop_Str(&_t263); });
+    ({ vu_str _t263 = vu_str_lit("            /* (src freed first: with the push that built it inlined, nothing else may point to it\n", 99); vu_str_cat(&v_s, &_t263); drop_Str(&_t263); });
     #line 26383 "vuc.vu"
     VU_AT(26383);
     #line 26383 "vuc.vu"
-    ({ vu_str _t266 = vu_str_lit("        int64_t total = src.len * n;\n", 37); vu_str_cat(&v_s, &_t266); drop_Str(&_t266); });
+    ({ vu_str _t266 = vu_str_lit("               when the program stops, and LeakSanitizer would call it a leak) */\n", 82); vu_str_cat(&v_s, &_t266); drop_Str(&_t266); });
     #line 26384 "vuc.vu"
     VU_AT(26384);
     #line 26384 "vuc.vu"
-    ({ vu_str _t272 = ({ vu_str _t269 = {0}; vu_str_cat_bytes(&_t269, (const uint8_t *)"        r.data = (", 18); ({ vu_str *_t270 = &(*v_et); vu_str_cat(&_t269, &(*_t270)); }); vu_str_cat_bytes(&_t269, (const uint8_t *)" *)vu_lalloc((size_t)total * sizeof(", 36); ({ vu_str *_t271 = &(*v_et); vu_str_cat(&_t269, &(*_t271)); }); vu_str_cat_bytes(&_t269, (const uint8_t *)"));\n", 4); _t269; }); vu_str_cat(&v_s, &_t272); drop_Str(&_t272); });
+    ({ vu_str _t269 = vu_str_lit("            int64_t sl = src.len;\n", 34); vu_str_cat(&v_s, &_t269); drop_Str(&_t269); });
     #line 26385 "vuc.vu"
     VU_AT(26385);
     #line 26385 "vuc.vu"
-    ({ vu_str _t275 = vu_str_lit("        r.len = r.cap = total;\n", 31); vu_str_cat(&v_s, &_t275); drop_Str(&_t275); });
+    ({ vu_str _t274 = ({ vu_str _t272 = {0}; vu_str_cat_bytes(&_t272, (const uint8_t *)"            vu_lfree(src.data, (size_t)src.cap * sizeof(", 56); ({ vu_str *_t273 = &(*v_et); vu_str_cat(&_t272, &(*_t273)); }); vu_str_cat_bytes(&_t272, (const uint8_t *)"));\n", 4); _t272; }); vu_str_cat(&v_s, &_t274); drop_Str(&_t274); });
     #line 26386 "vuc.vu"
     VU_AT(26386);
     #line 26386 "vuc.vu"
-    ({ vu_str _t280 = ({ vu_str _t278 = {0}; vu_str_cat_bytes(&_t278, (const uint8_t *)"        if (src.len == 1) { ", 28); ({ vu_str *_t279 = &(*v_et); vu_str_cat(&_t278, &(*_t279)); }); vu_str_cat_bytes(&_t278, (const uint8_t *)" v = src.data[0]; for (int64_t k = 0; k < total; k++) r.data[k] = v; }\n", 71); _t278; }); vu_str_cat(&v_s, &_t280); drop_Str(&_t280); });
+    ({ vu_str _t277 = vu_str_lit("            vu_fail(line, \"list of %lld x %lld elements is too large\", (long long)sl, (long long)n);\n", 101); vu_str_cat(&v_s, &_t277); drop_Str(&_t277); });
     #line 26387 "vuc.vu"
     VU_AT(26387);
     #line 26387 "vuc.vu"
-    ({ vu_str _t285 = ({ vu_str _t283 = {0}; vu_str_cat_bytes(&_t283, (const uint8_t *)"        else for (int64_t k = 0; k < n; k++) memcpy(r.data + k * src.len, src.data, (size_t)src.len * sizeof(", 109); ({ vu_str *_t284 = &(*v_et); vu_str_cat(&_t283, &(*_t284)); }); vu_str_cat_bytes(&_t283, (const uint8_t *)"));\n", 4); _t283; }); vu_str_cat(&v_s, &_t285); drop_Str(&_t285); });
+    ({ vu_str _t280 = vu_str_lit("        }\n", 10); vu_str_cat(&v_s, &_t280); drop_Str(&_t280); });
     #line 26388 "vuc.vu"
     VU_AT(26388);
     #line 26388 "vuc.vu"
-    ({ vu_str _t288 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t288); drop_Str(&_t288); });
+    ({ vu_str _t283 = vu_str_lit("        int64_t total = src.len * n;\n", 37); vu_str_cat(&v_s, &_t283); drop_Str(&_t283); });
     #line 26389 "vuc.vu"
     VU_AT(26389);
     #line 26389 "vuc.vu"
-    ({ vu_str _t293 = ({ vu_str _t291 = {0}; vu_str_cat_bytes(&_t291, (const uint8_t *)"    vu_lfree(src.data, (size_t)src.cap * sizeof(", 48); ({ vu_str *_t292 = &(*v_et); vu_str_cat(&_t291, &(*_t292)); }); vu_str_cat_bytes(&_t291, (const uint8_t *)"));\n", 4); _t291; }); vu_str_cat(&v_s, &_t293); drop_Str(&_t293); });
+    ({ vu_str _t289 = ({ vu_str _t286 = {0}; vu_str_cat_bytes(&_t286, (const uint8_t *)"        r.data = (", 18); ({ vu_str *_t287 = &(*v_et); vu_str_cat(&_t286, &(*_t287)); }); vu_str_cat_bytes(&_t286, (const uint8_t *)" *)vu_lalloc((size_t)total * sizeof(", 36); ({ vu_str *_t288 = &(*v_et); vu_str_cat(&_t286, &(*_t288)); }); vu_str_cat_bytes(&_t286, (const uint8_t *)"));\n", 4); _t286; }); vu_str_cat(&v_s, &_t289); drop_Str(&_t289); });
     #line 26390 "vuc.vu"
     VU_AT(26390);
     #line 26390 "vuc.vu"
-    ({ vu_str _t296 = vu_str_lit("    return r;\n", 14); vu_str_cat(&v_s, &_t296); drop_Str(&_t296); });
+    ({ vu_str _t292 = vu_str_lit("        r.len = r.cap = total;\n", 31); vu_str_cat(&v_s, &_t292); drop_Str(&_t292); });
     #line 26391 "vuc.vu"
     VU_AT(26391);
     #line 26391 "vuc.vu"
-    ({ vu_str _t299 = vu_str_lit("}", 1); vu_str_cat(&v_s, &_t299); drop_Str(&_t299); });
+    ({ vu_str _t297 = ({ vu_str _t295 = {0}; vu_str_cat_bytes(&_t295, (const uint8_t *)"        if (src.len == 1) { ", 28); ({ vu_str *_t296 = &(*v_et); vu_str_cat(&_t295, &(*_t296)); }); vu_str_cat_bytes(&_t295, (const uint8_t *)" v = src.data[0]; for (int64_t k = 0; k < total; k++) r.data[k] = v; }\n", 71); _t295; }); vu_str_cat(&v_s, &_t297); drop_Str(&_t297); });
     #line 26392 "vuc.vu"
     VU_AT(26392);
     #line 26392 "vuc.vu"
+    ({ vu_str _t302 = ({ vu_str _t300 = {0}; vu_str_cat_bytes(&_t300, (const uint8_t *)"        else for (int64_t k = 0; k < n; k++) memcpy(r.data + k * src.len, src.data, (size_t)src.len * sizeof(", 109); ({ vu_str *_t301 = &(*v_et); vu_str_cat(&_t300, &(*_t301)); }); vu_str_cat_bytes(&_t300, (const uint8_t *)"));\n", 4); _t300; }); vu_str_cat(&v_s, &_t302); drop_Str(&_t302); });
+    #line 26393 "vuc.vu"
+    VU_AT(26393);
+    #line 26393 "vuc.vu"
+    ({ vu_str _t305 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t305); drop_Str(&_t305); });
+    #line 26394 "vuc.vu"
+    VU_AT(26394);
+    #line 26394 "vuc.vu"
+    ({ vu_str _t310 = ({ vu_str _t308 = {0}; vu_str_cat_bytes(&_t308, (const uint8_t *)"    vu_lfree(src.data, (size_t)src.cap * sizeof(", 48); ({ vu_str *_t309 = &(*v_et); vu_str_cat(&_t308, &(*_t309)); }); vu_str_cat_bytes(&_t308, (const uint8_t *)"));\n", 4); _t308; }); vu_str_cat(&v_s, &_t310); drop_Str(&_t310); });
+    #line 26395 "vuc.vu"
+    VU_AT(26395);
+    #line 26395 "vuc.vu"
+    ({ vu_str _t313 = vu_str_lit("    return r;\n", 14); vu_str_cat(&v_s, &_t313); drop_Str(&_t313); });
+    #line 26396 "vuc.vu"
+    VU_AT(26396);
+    #line 26396 "vuc.vu"
+    ({ vu_str _t316 = vu_str_lit("}", 1); vu_str_cat(&v_s, &_t316); drop_Str(&_t316); });
+    #line 26397 "vuc.vu"
+    VU_AT(26397);
+    #line 26397 "vuc.vu"
     {
-        #line 26392 "vuc.vu"
-        vu_str _t300 = VU_MV(v_s);
-        #line 26392 "vuc.vu"
-        return _t300;
-    #line 26392 "vuc.vu"
+        #line 26397 "vuc.vu"
+        vu_str _t317 = VU_MV(v_s);
+        #line 26397 "vuc.vu"
+        return _t317;
+    #line 26397 "vuc.vu"
     }
 }
 /* vu-part */
 VU_FN vu_str fn_map_code_sc(vu_str *restrict v_m, vu_str *restrict v_kc, vu_str *restrict v_vc, vu_str *restrict v_vm) {
-    #line 26394 "vuc.vu"
+    #line 26399 "vuc.vu"
     VU_ENTER("map_code_sc");
-    #line 26395 "vuc.vu"
-    VU_AT(26395);
-    #line 26395 "vuc.vu"
-    vu_str v_s = vu_str_lit("", 0);
-    #line 26396 "vuc.vu"
-    VU_AT(26396);
-    #line 26396 "vuc.vu"
-    ({ vu_str _t7 = ({ vu_str _t3 = {0}; vu_str_cat_bytes(&_t3, (const uint8_t *)"struct ME_", 10); ({ vu_str *_t4 = &(*v_m); vu_str_cat(&_t3, &(*_t4)); }); vu_str_cat_bytes(&_t3, (const uint8_t *)" { ", 3); ({ vu_str *_t5 = &(*v_kc); vu_str_cat(&_t3, &(*_t5)); }); vu_str_cat_bytes(&_t3, (const uint8_t *)" key; ", 6); ({ vu_str *_t6 = &(*v_vc); vu_str_cat(&_t3, &(*_t6)); }); vu_str_cat_bytes(&_t3, (const uint8_t *)" val; uint64_t hash; bool live; };\n", 35); _t3; }); vu_str_cat(&v_s, &_t7); drop_Str(&_t7); });
-    #line 26397 "vuc.vu"
-    VU_AT(26397);
-    #line 26397 "vuc.vu"
-    ({ vu_str _t10 = vu_str_lit("/* Small maps (up to VU_SMALL_MAP entries) have no index: a scan comparing keys beats hashing them.\n", 100); vu_str_cat(&v_s, &_t10); drop_Str(&_t10); });
-    #line 26398 "vuc.vu"
-    VU_AT(26398);
-    #line 26398 "vuc.vu"
-    ({ vu_str _t13 = vu_str_lit("   Bigger maps hash with a keyed multiply-mix (vu_fhash; SipHash once an insert's probe runs past\n", 98); vu_str_cat(&v_s, &_t13); drop_Str(&_t13); });
-    #line 26399 "vuc.vu"
-    VU_AT(26399);
-    #line 26399 "vuc.vu"
-    ({ vu_str _t16 = vu_str_lit("   VU_MPROBE slots, see vu_msip) and probe an index into the entries (linear probing). An index slot is 0\n", 106); vu_str_cat(&v_s, &_t16); drop_Str(&_t16); });
     #line 26400 "vuc.vu"
     VU_AT(26400);
     #line 26400 "vuc.vu"
-    ({ vu_str _t19 = vu_str_lit("   when empty, else the entry's number + 1 in its low 32 bits and the top 32 bits of the key's hash\n", 100); vu_str_cat(&v_s, &_t19); drop_Str(&_t19); });
+    vu_str v_s = vu_str_lit("", 0);
     #line 26401 "vuc.vu"
     VU_AT(26401);
     #line 26401 "vuc.vu"
-    ({ vu_str _t22 = vu_str_lit("   above them, so a probe passes over other keys without reading their entries. */\n", 83); vu_str_cat(&v_s, &_t22); drop_Str(&_t22); });
+    ({ vu_str _t7 = ({ vu_str _t3 = {0}; vu_str_cat_bytes(&_t3, (const uint8_t *)"struct ME_", 10); ({ vu_str *_t4 = &(*v_m); vu_str_cat(&_t3, &(*_t4)); }); vu_str_cat_bytes(&_t3, (const uint8_t *)" { ", 3); ({ vu_str *_t5 = &(*v_kc); vu_str_cat(&_t3, &(*_t5)); }); vu_str_cat_bytes(&_t3, (const uint8_t *)" key; ", 6); ({ vu_str *_t6 = &(*v_vc); vu_str_cat(&_t3, &(*_t6)); }); vu_str_cat_bytes(&_t3, (const uint8_t *)" val; uint64_t hash; bool live; };\n", 35); _t3; }); vu_str_cat(&v_s, &_t7); drop_Str(&_t7); });
     #line 26402 "vuc.vu"
     VU_AT(26402);
     #line 26402 "vuc.vu"
-    ({ vu_str _t29 = ({ vu_str _t25 = {0}; vu_str_cat_bytes(&_t25, (const uint8_t *)"static inline uint64_t vu_mhash_", 32); ({ vu_str *_t26 = &(*v_m); vu_str_cat(&_t25, &(*_t26)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)"(const ", 7); ({ vu_str *_t27 = &(*v_m); vu_str_cat(&_t25, &(*_t27)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t28 = &(*v_kc); vu_str_cat(&_t25, &(*_t28)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)" *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}\n", 97); _t25; }); vu_str_cat(&v_s, &_t29); drop_Str(&_t29); });
+    ({ vu_str _t10 = vu_str_lit("/* Small maps (up to VU_SMALL_MAP entries) have no index: a scan comparing keys beats hashing them.\n", 100); vu_str_cat(&v_s, &_t10); drop_Str(&_t10); });
     #line 26403 "vuc.vu"
     VU_AT(26403);
     #line 26403 "vuc.vu"
-    ({ vu_str _t32 = vu_str_lit("/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */\n", 93); vu_str_cat(&v_s, &_t32); drop_Str(&_t32); });
+    ({ vu_str _t13 = vu_str_lit("   Bigger maps hash with a keyed multiply-mix (vu_fhash; SipHash once an insert's probe runs past\n", 98); vu_str_cat(&v_s, &_t13); drop_Str(&_t13); });
     #line 26404 "vuc.vu"
     VU_AT(26404);
     #line 26404 "vuc.vu"
-    ({ vu_str _t39 = ({ vu_str _t35 = {0}; vu_str_cat_bytes(&_t35, (const uint8_t *)"static inline int64_t vu_mfindh_", 32); ({ vu_str *_t36 = &(*v_m); vu_str_cat(&_t35, &(*_t36)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)"(const ", 7); ({ vu_str *_t37 = &(*v_m); vu_str_cat(&_t35, &(*_t37)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t38 = &(*v_kc); vu_str_cat(&_t35, &(*_t38)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)" *k, uint64_t h, uint64_t *at) {\n", 33); _t35; }); vu_str_cat(&v_s, &_t39); drop_Str(&_t39); });
+    ({ vu_str _t16 = vu_str_lit("   VU_MPROBE slots, see vu_msip) and probe an index into the entries (linear probing). An index slot is 0\n", 106); vu_str_cat(&v_s, &_t16); drop_Str(&_t16); });
     #line 26405 "vuc.vu"
     VU_AT(26405);
     #line 26405 "vuc.vu"
-    ({ vu_str _t42 = vu_str_lit("    uint64_t mask = (uint64_t)m->nidx - 1, tag = h & 0xFFFFFFFF00000000ULL;\n", 76); vu_str_cat(&v_s, &_t42); drop_Str(&_t42); });
+    ({ vu_str _t19 = vu_str_lit("   when empty, else the entry's number + 1 in its low 32 bits and the top 32 bits of the key's hash\n", 100); vu_str_cat(&v_s, &_t19); drop_Str(&_t19); });
     #line 26406 "vuc.vu"
     VU_AT(26406);
     #line 26406 "vuc.vu"
-    ({ vu_str _t45 = vu_str_lit("    for (uint64_t i = h & mask;; i = (i + 1) & mask) {\n", 55); vu_str_cat(&v_s, &_t45); drop_Str(&_t45); });
+    ({ vu_str _t22 = vu_str_lit("   above them, so a probe passes over other keys without reading their entries. */\n", 83); vu_str_cat(&v_s, &_t22); drop_Str(&_t22); });
     #line 26407 "vuc.vu"
     VU_AT(26407);
     #line 26407 "vuc.vu"
-    ({ vu_str _t48 = vu_str_lit("        uint64_t s = m->idx[i];\n", 32); vu_str_cat(&v_s, &_t48); drop_Str(&_t48); });
+    ({ vu_str _t29 = ({ vu_str _t25 = {0}; vu_str_cat_bytes(&_t25, (const uint8_t *)"static inline uint64_t vu_mhash_", 32); ({ vu_str *_t26 = &(*v_m); vu_str_cat(&_t25, &(*_t26)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)"(const ", 7); ({ vu_str *_t27 = &(*v_m); vu_str_cat(&_t25, &(*_t27)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t28 = &(*v_kc); vu_str_cat(&_t25, &(*_t28)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)" *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}\n", 97); _t25; }); vu_str_cat(&v_s, &_t29); drop_Str(&_t29); });
     #line 26408 "vuc.vu"
     VU_AT(26408);
     #line 26408 "vuc.vu"
-    ({ vu_str _t51 = vu_str_lit("        if (s == 0) { *at = i; return -1; }\n", 44); vu_str_cat(&v_s, &_t51); drop_Str(&_t51); });
+    ({ vu_str _t32 = vu_str_lit("/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */\n", 93); vu_str_cat(&v_s, &_t32); drop_Str(&_t32); });
     #line 26409 "vuc.vu"
     VU_AT(26409);
     #line 26409 "vuc.vu"
-    ({ vu_str _t54 = vu_str_lit("        if ((s & 0xFFFFFFFF00000000ULL) != tag) continue;\n", 58); vu_str_cat(&v_s, &_t54); drop_Str(&_t54); });
+    ({ vu_str _t39 = ({ vu_str _t35 = {0}; vu_str_cat_bytes(&_t35, (const uint8_t *)"static inline int64_t vu_mfindh_", 32); ({ vu_str *_t36 = &(*v_m); vu_str_cat(&_t35, &(*_t36)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)"(const ", 7); ({ vu_str *_t37 = &(*v_m); vu_str_cat(&_t35, &(*_t37)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t38 = &(*v_kc); vu_str_cat(&_t35, &(*_t38)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)" *k, uint64_t h, uint64_t *at) {\n", 33); _t35; }); vu_str_cat(&v_s, &_t39); drop_Str(&_t39); });
     #line 26410 "vuc.vu"
     VU_AT(26410);
     #line 26410 "vuc.vu"
-    ({ vu_str _t57 = vu_str_lit("        int64_t e = (int64_t)(uint32_t)s - 1;\n", 46); vu_str_cat(&v_s, &_t57); drop_Str(&_t57); });
+    ({ vu_str _t42 = vu_str_lit("    uint64_t mask = (uint64_t)m->nidx - 1, tag = h & 0xFFFFFFFF00000000ULL;\n", 76); vu_str_cat(&v_s, &_t42); drop_Str(&_t42); });
     #line 26411 "vuc.vu"
     VU_AT(26411);
     #line 26411 "vuc.vu"
-    ({ vu_str _t62 = ({ vu_str _t60 = {0}; vu_str_cat_bytes(&_t60, (const uint8_t *)"        const ME_", 17); ({ vu_str *_t61 = &(*v_m); vu_str_cat(&_t60, &(*_t61)); }); vu_str_cat_bytes(&_t60, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t60; }); vu_str_cat(&v_s, &_t62); drop_Str(&_t62); });
+    ({ vu_str _t45 = vu_str_lit("    for (uint64_t i = h & mask;; i = (i + 1) & mask) {\n", 55); vu_str_cat(&v_s, &_t45); drop_Str(&_t45); });
     #line 26412 "vuc.vu"
     VU_AT(26412);
     #line 26412 "vuc.vu"
-    ({ vu_str _t65 = vu_str_lit("        if (en->live && en->hash == h && vu_str_eq(&en->key, k)) return e;\n", 75); vu_str_cat(&v_s, &_t65); drop_Str(&_t65); });
+    ({ vu_str _t48 = vu_str_lit("        uint64_t s = m->idx[i];\n", 32); vu_str_cat(&v_s, &_t48); drop_Str(&_t48); });
     #line 26413 "vuc.vu"
     VU_AT(26413);
     #line 26413 "vuc.vu"
-    ({ vu_str _t68 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t68); drop_Str(&_t68); });
+    ({ vu_str _t51 = vu_str_lit("        if (s == 0) { *at = i; return -1; }\n", 44); vu_str_cat(&v_s, &_t51); drop_Str(&_t51); });
     #line 26414 "vuc.vu"
     VU_AT(26414);
     #line 26414 "vuc.vu"
-    ({ vu_str _t71 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t71); drop_Str(&_t71); });
+    ({ vu_str _t54 = vu_str_lit("        if ((s & 0xFFFFFFFF00000000ULL) != tag) continue;\n", 58); vu_str_cat(&v_s, &_t54); drop_Str(&_t54); });
     #line 26415 "vuc.vu"
     VU_AT(26415);
     #line 26415 "vuc.vu"
-    ({ vu_str _t78 = ({ vu_str _t74 = {0}; vu_str_cat_bytes(&_t74, (const uint8_t *)"static int64_t vu_mfind_", 24); ({ vu_str *_t75 = &(*v_m); vu_str_cat(&_t74, &(*_t75)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)"(const ", 7); ({ vu_str *_t76 = &(*v_m); vu_str_cat(&_t74, &(*_t76)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t77 = &(*v_kc); vu_str_cat(&_t74, &(*_t77)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)" *k) {\n", 7); _t74; }); vu_str_cat(&v_s, &_t78); drop_Str(&_t78); });
+    ({ vu_str _t57 = vu_str_lit("        int64_t e = (int64_t)(uint32_t)s - 1;\n", 46); vu_str_cat(&v_s, &_t57); drop_Str(&_t57); });
     #line 26416 "vuc.vu"
     VU_AT(26416);
     #line 26416 "vuc.vu"
-    ({ vu_str _t81 = vu_str_lit("    if (!m->nidx) {\n", 20); vu_str_cat(&v_s, &_t81); drop_Str(&_t81); });
+    ({ vu_str _t62 = ({ vu_str _t60 = {0}; vu_str_cat_bytes(&_t60, (const uint8_t *)"        const ME_", 17); ({ vu_str *_t61 = &(*v_m); vu_str_cat(&_t60, &(*_t61)); }); vu_str_cat_bytes(&_t60, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t60; }); vu_str_cat(&v_s, &_t62); drop_Str(&_t62); });
     #line 26417 "vuc.vu"
     VU_AT(26417);
     #line 26417 "vuc.vu"
-    ({ vu_str _t84 = vu_str_lit("        for (int64_t i = 0; i < m->nents; i++) {\n", 49); vu_str_cat(&v_s, &_t84); drop_Str(&_t84); });
+    ({ vu_str _t65 = vu_str_lit("        if (en->live && en->hash == h && vu_str_eq(&en->key, k)) return e;\n", 75); vu_str_cat(&v_s, &_t65); drop_Str(&_t65); });
     #line 26418 "vuc.vu"
     VU_AT(26418);
     #line 26418 "vuc.vu"
-    ({ vu_str _t89 = ({ vu_str _t87 = {0}; vu_str_cat_bytes(&_t87, (const uint8_t *)"            const ME_", 21); ({ vu_str *_t88 = &(*v_m); vu_str_cat(&_t87, &(*_t88)); }); vu_str_cat_bytes(&_t87, (const uint8_t *)" *en = &m->ents[i];\n", 20); _t87; }); vu_str_cat(&v_s, &_t89); drop_Str(&_t89); });
+    ({ vu_str _t68 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t68); drop_Str(&_t68); });
     #line 26419 "vuc.vu"
     VU_AT(26419);
     #line 26419 "vuc.vu"
-    ({ vu_str _t92 = vu_str_lit("            if (en->live && (vu_str_eq(&en->key, k))) return i;\n", 64); vu_str_cat(&v_s, &_t92); drop_Str(&_t92); });
+    ({ vu_str _t71 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t71); drop_Str(&_t71); });
     #line 26420 "vuc.vu"
     VU_AT(26420);
     #line 26420 "vuc.vu"
-    ({ vu_str _t95 = vu_str_lit("        }\n", 10); vu_str_cat(&v_s, &_t95); drop_Str(&_t95); });
+    ({ vu_str _t78 = ({ vu_str _t74 = {0}; vu_str_cat_bytes(&_t74, (const uint8_t *)"static int64_t vu_mfind_", 24); ({ vu_str *_t75 = &(*v_m); vu_str_cat(&_t74, &(*_t75)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)"(const ", 7); ({ vu_str *_t76 = &(*v_m); vu_str_cat(&_t74, &(*_t76)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t77 = &(*v_kc); vu_str_cat(&_t74, &(*_t77)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)" *k) {\n", 7); _t74; }); vu_str_cat(&v_s, &_t78); drop_Str(&_t78); });
     #line 26421 "vuc.vu"
     VU_AT(26421);
     #line 26421 "vuc.vu"
-    ({ vu_str _t98 = vu_str_lit("        return -1;\n", 19); vu_str_cat(&v_s, &_t98); drop_Str(&_t98); });
+    ({ vu_str _t81 = vu_str_lit("    if (!m->nidx) {\n", 20); vu_str_cat(&v_s, &_t81); drop_Str(&_t81); });
     #line 26422 "vuc.vu"
     VU_AT(26422);
     #line 26422 "vuc.vu"
-    ({ vu_str _t101 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t101); drop_Str(&_t101); });
+    ({ vu_str _t84 = vu_str_lit("        for (int64_t i = 0; i < m->nents; i++) {\n", 49); vu_str_cat(&v_s, &_t84); drop_Str(&_t84); });
     #line 26423 "vuc.vu"
     VU_AT(26423);
     #line 26423 "vuc.vu"
-    ({ vu_str _t104 = vu_str_lit("    uint64_t at;\n", 17); vu_str_cat(&v_s, &_t104); drop_Str(&_t104); });
+    ({ vu_str _t89 = ({ vu_str _t87 = {0}; vu_str_cat_bytes(&_t87, (const uint8_t *)"            const ME_", 21); ({ vu_str *_t88 = &(*v_m); vu_str_cat(&_t87, &(*_t88)); }); vu_str_cat_bytes(&_t87, (const uint8_t *)" *en = &m->ents[i];\n", 20); _t87; }); vu_str_cat(&v_s, &_t89); drop_Str(&_t89); });
     #line 26424 "vuc.vu"
     VU_AT(26424);
     #line 26424 "vuc.vu"
-    ({ vu_str _t110 = ({ vu_str _t107 = {0}; vu_str_cat_bytes(&_t107, (const uint8_t *)"    return vu_mfindh_", 21); ({ vu_str *_t108 = &(*v_m); vu_str_cat(&_t107, &(*_t108)); }); vu_str_cat_bytes(&_t107, (const uint8_t *)"(m, k, vu_mhash_", 16); ({ vu_str *_t109 = &(*v_m); vu_str_cat(&_t107, &(*_t109)); }); vu_str_cat_bytes(&_t107, (const uint8_t *)"(m, k), &at);\n", 14); _t107; }); vu_str_cat(&v_s, &_t110); drop_Str(&_t110); });
+    ({ vu_str _t92 = vu_str_lit("            if (en->live && (vu_str_eq(&en->key, k))) return i;\n", 64); vu_str_cat(&v_s, &_t92); drop_Str(&_t92); });
     #line 26425 "vuc.vu"
     VU_AT(26425);
     #line 26425 "vuc.vu"
-    ({ vu_str _t113 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t113); drop_Str(&_t113); });
+    ({ vu_str _t95 = vu_str_lit("        }\n", 10); vu_str_cat(&v_s, &_t95); drop_Str(&_t95); });
     #line 26426 "vuc.vu"
     VU_AT(26426);
     #line 26426 "vuc.vu"
-    ({ vu_str _t119 = ({ vu_str _t116 = {0}; vu_str_cat_bytes(&_t116, (const uint8_t *)"static void vu_mindex_", 22); ({ vu_str *_t117 = &(*v_m); vu_str_cat(&_t116, &(*_t117)); }); vu_str_cat_bytes(&_t116, (const uint8_t *)"(", 1); ({ vu_str *_t118 = &(*v_m); vu_str_cat(&_t116, &(*_t118)); }); vu_str_cat_bytes(&_t116, (const uint8_t *)" *m, int64_t want) {\n", 21); _t116; }); vu_str_cat(&v_s, &_t119); drop_Str(&_t119); });
+    ({ vu_str _t98 = vu_str_lit("        return -1;\n", 19); vu_str_cat(&v_s, &_t98); drop_Str(&_t98); });
     #line 26427 "vuc.vu"
     VU_AT(26427);
     #line 26427 "vuc.vu"
-    ({ vu_str _t122 = vu_str_lit("    int64_t j = 0;\n", 19); vu_str_cat(&v_s, &_t122); drop_Str(&_t122); });
+    ({ vu_str _t101 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t101); drop_Str(&_t101); });
     #line 26428 "vuc.vu"
     VU_AT(26428);
     #line 26428 "vuc.vu"
-    ({ vu_str _t125 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) if (m->ents[i].live) m->ents[j++] = m->ents[i];\n", 91); vu_str_cat(&v_s, &_t125); drop_Str(&_t125); });
+    ({ vu_str _t104 = vu_str_lit("    uint64_t at;\n", 17); vu_str_cat(&v_s, &_t104); drop_Str(&_t104); });
     #line 26429 "vuc.vu"
     VU_AT(26429);
     #line 26429 "vuc.vu"
-    ({ vu_str _t128 = vu_str_lit("    m->nents = j;\n", 18); vu_str_cat(&v_s, &_t128); drop_Str(&_t128); });
+    ({ vu_str _t110 = ({ vu_str _t107 = {0}; vu_str_cat_bytes(&_t107, (const uint8_t *)"    return vu_mfindh_", 21); ({ vu_str *_t108 = &(*v_m); vu_str_cat(&_t107, &(*_t108)); }); vu_str_cat_bytes(&_t107, (const uint8_t *)"(m, k, vu_mhash_", 16); ({ vu_str *_t109 = &(*v_m); vu_str_cat(&_t107, &(*_t109)); }); vu_str_cat_bytes(&_t107, (const uint8_t *)"(m, k), &at);\n", 14); _t107; }); vu_str_cat(&v_s, &_t110); drop_Str(&_t110); });
     #line 26430 "vuc.vu"
     VU_AT(26430);
     #line 26430 "vuc.vu"
-    ({ vu_str _t131 = vu_str_lit("    int64_t n = 8;\n", 19); vu_str_cat(&v_s, &_t131); drop_Str(&_t131); });
+    ({ vu_str _t113 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t113); drop_Str(&_t113); });
     #line 26431 "vuc.vu"
     VU_AT(26431);
     #line 26431 "vuc.vu"
-    ({ vu_str _t134 = vu_str_lit("    while (n < want) { if (n > INT64_MAX / 16) vu_oom(); n *= 2; }\n", 67); vu_str_cat(&v_s, &_t134); drop_Str(&_t134); });
+    ({ vu_str _t119 = ({ vu_str _t116 = {0}; vu_str_cat_bytes(&_t116, (const uint8_t *)"static void vu_mindex_", 22); ({ vu_str *_t117 = &(*v_m); vu_str_cat(&_t116, &(*_t117)); }); vu_str_cat_bytes(&_t116, (const uint8_t *)"(", 1); ({ vu_str *_t118 = &(*v_m); vu_str_cat(&_t116, &(*_t118)); }); vu_str_cat_bytes(&_t116, (const uint8_t *)" *m, int64_t want) {\n", 21); _t116; }); vu_str_cat(&v_s, &_t119); drop_Str(&_t119); });
     #line 26432 "vuc.vu"
     VU_AT(26432);
     #line 26432 "vuc.vu"
-    ({ vu_str _t137 = vu_str_lit("    vu_lfree(m->idx, (size_t)m->nidx * sizeof(uint64_t));\n", 58); vu_str_cat(&v_s, &_t137); drop_Str(&_t137); });
+    ({ vu_str _t122 = vu_str_lit("    int64_t j = 0;\n", 19); vu_str_cat(&v_s, &_t122); drop_Str(&_t122); });
     #line 26433 "vuc.vu"
     VU_AT(26433);
     #line 26433 "vuc.vu"
-    ({ vu_str _t140 = vu_str_lit("    m->idx = (uint64_t *)vu_lalloc((size_t)n * sizeof(uint64_t));\n", 66); vu_str_cat(&v_s, &_t140); drop_Str(&_t140); });
+    ({ vu_str _t125 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) if (m->ents[i].live) m->ents[j++] = m->ents[i];\n", 91); vu_str_cat(&v_s, &_t125); drop_Str(&_t125); });
     #line 26434 "vuc.vu"
     VU_AT(26434);
     #line 26434 "vuc.vu"
-    ({ vu_str _t143 = vu_str_lit("    memset(m->idx, 0, (size_t)n * sizeof(uint64_t));\n", 53); vu_str_cat(&v_s, &_t143); drop_Str(&_t143); });
+    ({ vu_str _t128 = vu_str_lit("    m->nents = j;\n", 18); vu_str_cat(&v_s, &_t128); drop_Str(&_t128); });
     #line 26435 "vuc.vu"
     VU_AT(26435);
     #line 26435 "vuc.vu"
-    ({ vu_str _t146 = vu_str_lit("    m->nidx = n;\n", 17); vu_str_cat(&v_s, &_t146); drop_Str(&_t146); });
+    ({ vu_str _t131 = vu_str_lit("    int64_t n = 8;\n", 19); vu_str_cat(&v_s, &_t131); drop_Str(&_t131); });
     #line 26436 "vuc.vu"
     VU_AT(26436);
     #line 26436 "vuc.vu"
-    ({ vu_str _t149 = vu_str_lit("    uint64_t mask = (uint64_t)n - 1;\n", 37); vu_str_cat(&v_s, &_t149); drop_Str(&_t149); });
+    ({ vu_str _t134 = vu_str_lit("    while (n < want) { if (n > INT64_MAX / 16) vu_oom(); n *= 2; }\n", 67); vu_str_cat(&v_s, &_t134); drop_Str(&_t134); });
     #line 26437 "vuc.vu"
     VU_AT(26437);
     #line 26437 "vuc.vu"
-    ({ vu_str _t152 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) {\n", 45); vu_str_cat(&v_s, &_t152); drop_Str(&_t152); });
+    ({ vu_str _t137 = vu_str_lit("    vu_lfree(m->idx, (size_t)m->nidx * sizeof(uint64_t));\n", 58); vu_str_cat(&v_s, &_t137); drop_Str(&_t137); });
     #line 26438 "vuc.vu"
     VU_AT(26438);
     #line 26438 "vuc.vu"
-    ({ vu_str _t155 = vu_str_lit("        uint64_t h = m->ents[i].hash;\n", 38); vu_str_cat(&v_s, &_t155); drop_Str(&_t155); });
+    ({ vu_str _t140 = vu_str_lit("    m->idx = (uint64_t *)vu_lalloc((size_t)n * sizeof(uint64_t));\n", 66); vu_str_cat(&v_s, &_t140); drop_Str(&_t140); });
     #line 26439 "vuc.vu"
     VU_AT(26439);
     #line 26439 "vuc.vu"
-    ({ vu_str _t158 = vu_str_lit("        uint64_t s = h & mask;\n", 31); vu_str_cat(&v_s, &_t158); drop_Str(&_t158); });
+    ({ vu_str _t143 = vu_str_lit("    memset(m->idx, 0, (size_t)n * sizeof(uint64_t));\n", 53); vu_str_cat(&v_s, &_t143); drop_Str(&_t143); });
     #line 26440 "vuc.vu"
     VU_AT(26440);
     #line 26440 "vuc.vu"
-    ({ vu_str _t161 = vu_str_lit("        while (m->idx[s]) s = (s + 1) & mask;\n", 46); vu_str_cat(&v_s, &_t161); drop_Str(&_t161); });
+    ({ vu_str _t146 = vu_str_lit("    m->nidx = n;\n", 17); vu_str_cat(&v_s, &_t146); drop_Str(&_t146); });
     #line 26441 "vuc.vu"
     VU_AT(26441);
     #line 26441 "vuc.vu"
-    ({ vu_str _t164 = vu_str_lit("        m->idx[s] = (h & 0xFFFFFFFF00000000ULL) | (uint64_t)(i + 1);\n", 69); vu_str_cat(&v_s, &_t164); drop_Str(&_t164); });
+    ({ vu_str _t149 = vu_str_lit("    uint64_t mask = (uint64_t)n - 1;\n", 37); vu_str_cat(&v_s, &_t149); drop_Str(&_t149); });
     #line 26442 "vuc.vu"
     VU_AT(26442);
     #line 26442 "vuc.vu"
-    ({ vu_str _t167 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t167); drop_Str(&_t167); });
+    ({ vu_str _t152 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) {\n", 45); vu_str_cat(&v_s, &_t152); drop_Str(&_t152); });
     #line 26443 "vuc.vu"
     VU_AT(26443);
     #line 26443 "vuc.vu"
-    ({ vu_str _t170 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t170); drop_Str(&_t170); });
+    ({ vu_str _t155 = vu_str_lit("        uint64_t h = m->ents[i].hash;\n", 38); vu_str_cat(&v_s, &_t155); drop_Str(&_t155); });
     #line 26444 "vuc.vu"
     VU_AT(26444);
     #line 26444 "vuc.vu"
-    ({ vu_str _t176 = ({ vu_str _t173 = {0}; vu_str_cat_bytes(&_t173, (const uint8_t *)"static void vu_mbig_", 20); ({ vu_str *_t174 = &(*v_m); vu_str_cat(&_t173, &(*_t174)); }); vu_str_cat_bytes(&_t173, (const uint8_t *)"(", 1); ({ vu_str *_t175 = &(*v_m); vu_str_cat(&_t173, &(*_t175)); }); vu_str_cat_bytes(&_t173, (const uint8_t *)" *m) {\n", 7); _t173; }); vu_str_cat(&v_s, &_t176); drop_Str(&_t176); });
+    ({ vu_str _t158 = vu_str_lit("        uint64_t s = h & mask;\n", 31); vu_str_cat(&v_s, &_t158); drop_Str(&_t158); });
     #line 26445 "vuc.vu"
     VU_AT(26445);
     #line 26445 "vuc.vu"
-    ({ vu_str _t179 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) {\n", 45); vu_str_cat(&v_s, &_t179); drop_Str(&_t179); });
+    ({ vu_str _t161 = vu_str_lit("        while (m->idx[s]) s = (s + 1) & mask;\n", 46); vu_str_cat(&v_s, &_t161); drop_Str(&_t161); });
     #line 26446 "vuc.vu"
     VU_AT(26446);
     #line 26446 "vuc.vu"
-    ({ vu_str _t184 = ({ vu_str _t182 = {0}; vu_str_cat_bytes(&_t182, (const uint8_t *)"        ME_", 11); ({ vu_str *_t183 = &(*v_m); vu_str_cat(&_t182, &(*_t183)); }); vu_str_cat_bytes(&_t182, (const uint8_t *)" *en = &m->ents[i];\n", 20); _t182; }); vu_str_cat(&v_s, &_t184); drop_Str(&_t184); });
+    ({ vu_str _t164 = vu_str_lit("        m->idx[s] = (h & 0xFFFFFFFF00000000ULL) | (uint64_t)(i + 1);\n", 69); vu_str_cat(&v_s, &_t164); drop_Str(&_t164); });
     #line 26447 "vuc.vu"
     VU_AT(26447);
     #line 26447 "vuc.vu"
-    ({ vu_str _t187 = vu_str_lit("        if (!en->live) continue;\n", 33); vu_str_cat(&v_s, &_t187); drop_Str(&_t187); });
+    ({ vu_str _t167 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t167); drop_Str(&_t167); });
     #line 26448 "vuc.vu"
     VU_AT(26448);
     #line 26448 "vuc.vu"
-    ({ vu_str _t192 = ({ vu_str _t190 = {0}; vu_str_cat_bytes(&_t190, (const uint8_t *)"        en->hash = vu_mhash_", 28); ({ vu_str *_t191 = &(*v_m); vu_str_cat(&_t190, &(*_t191)); }); vu_str_cat_bytes(&_t190, (const uint8_t *)"(m, &en->key);\n", 15); _t190; }); vu_str_cat(&v_s, &_t192); drop_Str(&_t192); });
+    ({ vu_str _t170 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t170); drop_Str(&_t170); });
     #line 26449 "vuc.vu"
     VU_AT(26449);
     #line 26449 "vuc.vu"
-    ({ vu_str _t195 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t195); drop_Str(&_t195); });
+    ({ vu_str _t176 = ({ vu_str _t173 = {0}; vu_str_cat_bytes(&_t173, (const uint8_t *)"static void vu_mbig_", 20); ({ vu_str *_t174 = &(*v_m); vu_str_cat(&_t173, &(*_t174)); }); vu_str_cat_bytes(&_t173, (const uint8_t *)"(", 1); ({ vu_str *_t175 = &(*v_m); vu_str_cat(&_t173, &(*_t175)); }); vu_str_cat_bytes(&_t173, (const uint8_t *)" *m) {\n", 7); _t173; }); vu_str_cat(&v_s, &_t176); drop_Str(&_t176); });
     #line 26450 "vuc.vu"
     VU_AT(26450);
     #line 26450 "vuc.vu"
-    ({ vu_str _t200 = ({ vu_str _t198 = {0}; vu_str_cat_bytes(&_t198, (const uint8_t *)"    vu_mindex_", 14); ({ vu_str *_t199 = &(*v_m); vu_str_cat(&_t198, &(*_t199)); }); vu_str_cat_bytes(&_t198, (const uint8_t *)"(m, (m->live + 1) * 2);\n", 24); _t198; }); vu_str_cat(&v_s, &_t200); drop_Str(&_t200); });
+    ({ vu_str _t179 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) {\n", 45); vu_str_cat(&v_s, &_t179); drop_Str(&_t179); });
     #line 26451 "vuc.vu"
     VU_AT(26451);
     #line 26451 "vuc.vu"
-    ({ vu_str _t203 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t203); drop_Str(&_t203); });
+    ({ vu_str _t184 = ({ vu_str _t182 = {0}; vu_str_cat_bytes(&_t182, (const uint8_t *)"        ME_", 11); ({ vu_str *_t183 = &(*v_m); vu_str_cat(&_t182, &(*_t183)); }); vu_str_cat_bytes(&_t182, (const uint8_t *)" *en = &m->ents[i];\n", 20); _t182; }); vu_str_cat(&v_s, &_t184); drop_Str(&_t184); });
     #line 26452 "vuc.vu"
     VU_AT(26452);
     #line 26452 "vuc.vu"
-    ({ vu_str _t206 = vu_str_lit("/* A probe that long means keys chosen to collide under vu_fhash (or very bad luck): the map\n", 93); vu_str_cat(&v_s, &_t206); drop_Str(&_t206); });
+    ({ vu_str _t187 = vu_str_lit("        if (!en->live) continue;\n", 33); vu_str_cat(&v_s, &_t187); drop_Str(&_t187); });
     #line 26453 "vuc.vu"
     VU_AT(26453);
     #line 26453 "vuc.vu"
-    ({ vu_str _t209 = vu_str_lit("   hashes every key again with SipHash, keyed and made for this, from then on. */\n", 82); vu_str_cat(&v_s, &_t209); drop_Str(&_t209); });
+    ({ vu_str _t192 = ({ vu_str _t190 = {0}; vu_str_cat_bytes(&_t190, (const uint8_t *)"        en->hash = vu_mhash_", 28); ({ vu_str *_t191 = &(*v_m); vu_str_cat(&_t190, &(*_t191)); }); vu_str_cat_bytes(&_t190, (const uint8_t *)"(m, &en->key);\n", 15); _t190; }); vu_str_cat(&v_s, &_t192); drop_Str(&_t192); });
     #line 26454 "vuc.vu"
     VU_AT(26454);
     #line 26454 "vuc.vu"
-    ({ vu_str _t215 = ({ vu_str _t212 = {0}; vu_str_cat_bytes(&_t212, (const uint8_t *)"static void vu_msip_", 20); ({ vu_str *_t213 = &(*v_m); vu_str_cat(&_t212, &(*_t213)); }); vu_str_cat_bytes(&_t212, (const uint8_t *)"(", 1); ({ vu_str *_t214 = &(*v_m); vu_str_cat(&_t212, &(*_t214)); }); vu_str_cat_bytes(&_t212, (const uint8_t *)" *m) {\n", 7); _t212; }); vu_str_cat(&v_s, &_t215); drop_Str(&_t215); });
+    ({ vu_str _t195 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t195); drop_Str(&_t195); });
     #line 26455 "vuc.vu"
     VU_AT(26455);
     #line 26455 "vuc.vu"
-    ({ vu_str _t218 = vu_str_lit("    m->sip = true;\n", 19); vu_str_cat(&v_s, &_t218); drop_Str(&_t218); });
+    ({ vu_str _t200 = ({ vu_str _t198 = {0}; vu_str_cat_bytes(&_t198, (const uint8_t *)"    vu_mindex_", 14); ({ vu_str *_t199 = &(*v_m); vu_str_cat(&_t198, &(*_t199)); }); vu_str_cat_bytes(&_t198, (const uint8_t *)"(m, (m->live + 1) * 2);\n", 24); _t198; }); vu_str_cat(&v_s, &_t200); drop_Str(&_t200); });
     #line 26456 "vuc.vu"
     VU_AT(26456);
     #line 26456 "vuc.vu"
-    ({ vu_str _t221 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) {\n", 45); vu_str_cat(&v_s, &_t221); drop_Str(&_t221); });
+    ({ vu_str _t203 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t203); drop_Str(&_t203); });
     #line 26457 "vuc.vu"
     VU_AT(26457);
     #line 26457 "vuc.vu"
-    ({ vu_str _t226 = ({ vu_str _t224 = {0}; vu_str_cat_bytes(&_t224, (const uint8_t *)"        ME_", 11); ({ vu_str *_t225 = &(*v_m); vu_str_cat(&_t224, &(*_t225)); }); vu_str_cat_bytes(&_t224, (const uint8_t *)" *en = &m->ents[i];\n", 20); _t224; }); vu_str_cat(&v_s, &_t226); drop_Str(&_t226); });
+    ({ vu_str _t206 = vu_str_lit("/* A probe that long means keys chosen to collide under vu_fhash (or very bad luck): the map\n", 93); vu_str_cat(&v_s, &_t206); drop_Str(&_t206); });
     #line 26458 "vuc.vu"
     VU_AT(26458);
     #line 26458 "vuc.vu"
-    ({ vu_str _t229 = vu_str_lit("        if (en->live) en->hash = vu_siphash(en->key.data, (size_t)en->key.len);\n", 80); vu_str_cat(&v_s, &_t229); drop_Str(&_t229); });
+    ({ vu_str _t209 = vu_str_lit("   hashes every key again with SipHash, keyed and made for this, from then on. */\n", 82); vu_str_cat(&v_s, &_t209); drop_Str(&_t209); });
     #line 26459 "vuc.vu"
     VU_AT(26459);
     #line 26459 "vuc.vu"
-    ({ vu_str _t232 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t232); drop_Str(&_t232); });
+    ({ vu_str _t215 = ({ vu_str _t212 = {0}; vu_str_cat_bytes(&_t212, (const uint8_t *)"static void vu_msip_", 20); ({ vu_str *_t213 = &(*v_m); vu_str_cat(&_t212, &(*_t213)); }); vu_str_cat_bytes(&_t212, (const uint8_t *)"(", 1); ({ vu_str *_t214 = &(*v_m); vu_str_cat(&_t212, &(*_t214)); }); vu_str_cat_bytes(&_t212, (const uint8_t *)" *m) {\n", 7); _t212; }); vu_str_cat(&v_s, &_t215); drop_Str(&_t215); });
     #line 26460 "vuc.vu"
     VU_AT(26460);
     #line 26460 "vuc.vu"
-    ({ vu_str _t237 = ({ vu_str _t235 = {0}; vu_str_cat_bytes(&_t235, (const uint8_t *)"    vu_mindex_", 14); ({ vu_str *_t236 = &(*v_m); vu_str_cat(&_t235, &(*_t236)); }); vu_str_cat_bytes(&_t235, (const uint8_t *)"(m, (m->live + 1) * 2);\n", 24); _t235; }); vu_str_cat(&v_s, &_t237); drop_Str(&_t237); });
+    ({ vu_str _t218 = vu_str_lit("    m->sip = true;\n", 19); vu_str_cat(&v_s, &_t218); drop_Str(&_t218); });
     #line 26461 "vuc.vu"
     VU_AT(26461);
     #line 26461 "vuc.vu"
-    ({ vu_str _t240 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t240); drop_Str(&_t240); });
+    ({ vu_str _t221 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) {\n", 45); vu_str_cat(&v_s, &_t221); drop_Str(&_t221); });
     #line 26462 "vuc.vu"
     VU_AT(26462);
     #line 26462 "vuc.vu"
-    ({ vu_str _t243 = vu_str_lit("/* A new entry for k (not in the map; hash h, and *at the empty slot its probe ended on when the map\n", 101); vu_str_cat(&v_s, &_t243); drop_Str(&_t243); });
+    ({ vu_str _t226 = ({ vu_str _t224 = {0}; vu_str_cat_bytes(&_t224, (const uint8_t *)"        ME_", 11); ({ vu_str *_t225 = &(*v_m); vu_str_cat(&_t224, &(*_t225)); }); vu_str_cat_bytes(&_t224, (const uint8_t *)" *en = &m->ents[i];\n", 20); _t224; }); vu_str_cat(&v_s, &_t226); drop_Str(&_t226); });
     #line 26463 "vuc.vu"
     VU_AT(26463);
     #line 26463 "vuc.vu"
-    ({ vu_str _t246 = vu_str_lit("   has an index), its key copied or (take) taken; returns its number. */\n", 73); vu_str_cat(&v_s, &_t246); drop_Str(&_t246); });
+    ({ vu_str _t229 = vu_str_lit("        if (en->live) en->hash = vu_siphash(en->key.data, (size_t)en->key.len);\n", 80); vu_str_cat(&v_s, &_t229); drop_Str(&_t229); });
     #line 26464 "vuc.vu"
     VU_AT(26464);
     #line 26464 "vuc.vu"
-    ({ vu_str _t253 = ({ vu_str _t249 = {0}; vu_str_cat_bytes(&_t249, (const uint8_t *)"static int64_t vu_madd_", 23); ({ vu_str *_t250 = &(*v_m); vu_str_cat(&_t249, &(*_t250)); }); vu_str_cat_bytes(&_t249, (const uint8_t *)"(", 1); ({ vu_str *_t251 = &(*v_m); vu_str_cat(&_t249, &(*_t251)); }); vu_str_cat_bytes(&_t249, (const uint8_t *)" *m, ", 5); ({ vu_str *_t252 = &(*v_kc); vu_str_cat(&_t249, &(*_t252)); }); vu_str_cat_bytes(&_t249, (const uint8_t *)" *k, uint64_t h, uint64_t at, bool take) {\n", 43); _t249; }); vu_str_cat(&v_s, &_t253); drop_Str(&_t253); });
+    ({ vu_str _t232 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t232); drop_Str(&_t232); });
     #line 26465 "vuc.vu"
     VU_AT(26465);
     #line 26465 "vuc.vu"
-    ({ vu_str _t256 = vu_str_lit("    bool probe = false;\n", 24); vu_str_cat(&v_s, &_t256); drop_Str(&_t256); });
+    ({ vu_str _t237 = ({ vu_str _t235 = {0}; vu_str_cat_bytes(&_t235, (const uint8_t *)"    vu_mindex_", 14); ({ vu_str *_t236 = &(*v_m); vu_str_cat(&_t235, &(*_t236)); }); vu_str_cat_bytes(&_t235, (const uint8_t *)"(m, (m->live + 1) * 2);\n", 24); _t235; }); vu_str_cat(&v_s, &_t237); drop_Str(&_t237); });
     #line 26466 "vuc.vu"
     VU_AT(26466);
     #line 26466 "vuc.vu"
-    ({ vu_str _t259 = vu_str_lit("    if (!m->nidx) {\n", 20); vu_str_cat(&v_s, &_t259); drop_Str(&_t259); });
+    ({ vu_str _t240 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t240); drop_Str(&_t240); });
     #line 26467 "vuc.vu"
     VU_AT(26467);
     #line 26467 "vuc.vu"
-    ({ vu_str _t265 = ({ vu_str _t262 = {0}; vu_str_cat_bytes(&_t262, (const uint8_t *)"        if (m->nents >= VU_SMALL_MAP) { vu_mbig_", 48); ({ vu_str *_t263 = &(*v_m); vu_str_cat(&_t262, &(*_t263)); }); vu_str_cat_bytes(&_t262, (const uint8_t *)"(m); h = vu_mhash_", 18); ({ vu_str *_t264 = &(*v_m); vu_str_cat(&_t262, &(*_t264)); }); vu_str_cat_bytes(&_t262, (const uint8_t *)"(m, k); probe = true; }\n", 24); _t262; }); vu_str_cat(&v_s, &_t265); drop_Str(&_t265); });
+    ({ vu_str _t243 = vu_str_lit("/* A new entry for k (not in the map; hash h, and *at the empty slot its probe ended on when the map\n", 101); vu_str_cat(&v_s, &_t243); drop_Str(&_t243); });
     #line 26468 "vuc.vu"
     VU_AT(26468);
     #line 26468 "vuc.vu"
-    ({ vu_str _t270 = ({ vu_str _t268 = {0}; vu_str_cat_bytes(&_t268, (const uint8_t *)"    } else if ((m->nents + 1) * 4 > m->nidx * 3) { vu_mindex_", 61); ({ vu_str *_t269 = &(*v_m); vu_str_cat(&_t268, &(*_t269)); }); vu_str_cat_bytes(&_t268, (const uint8_t *)"(m, (m->live + 1) * 2); probe = true; }\n", 40); _t268; }); vu_str_cat(&v_s, &_t270); drop_Str(&_t270); });
+    ({ vu_str _t246 = vu_str_lit("   has an index), its key copied or (take) taken; returns its number. */\n", 73); vu_str_cat(&v_s, &_t246); drop_Str(&_t246); });
     #line 26469 "vuc.vu"
     VU_AT(26469);
     #line 26469 "vuc.vu"
-    ({ vu_str _t273 = vu_str_lit("    if (m->nents >= (int64_t)UINT32_MAX - 1) vu_oom();   /* (the index holds an entry's number + 1 in 32 bits) */\n", 114); vu_str_cat(&v_s, &_t273); drop_Str(&_t273); });
+    ({ vu_str _t253 = ({ vu_str _t249 = {0}; vu_str_cat_bytes(&_t249, (const uint8_t *)"static int64_t vu_madd_", 23); ({ vu_str *_t250 = &(*v_m); vu_str_cat(&_t249, &(*_t250)); }); vu_str_cat_bytes(&_t249, (const uint8_t *)"(", 1); ({ vu_str *_t251 = &(*v_m); vu_str_cat(&_t249, &(*_t251)); }); vu_str_cat_bytes(&_t249, (const uint8_t *)" *m, ", 5); ({ vu_str *_t252 = &(*v_kc); vu_str_cat(&_t249, &(*_t252)); }); vu_str_cat_bytes(&_t249, (const uint8_t *)" *k, uint64_t h, uint64_t at, bool take) {\n", 43); _t249; }); vu_str_cat(&v_s, &_t253); drop_Str(&_t253); });
     #line 26470 "vuc.vu"
     VU_AT(26470);
     #line 26470 "vuc.vu"
-    ({ vu_str _t276 = vu_str_lit("    if (m->nents == m->cap) {\n", 30); vu_str_cat(&v_s, &_t276); drop_Str(&_t276); });
+    ({ vu_str _t256 = vu_str_lit("    bool probe = false;\n", 24); vu_str_cat(&v_s, &_t256); drop_Str(&_t256); });
     #line 26471 "vuc.vu"
     VU_AT(26471);
     #line 26471 "vuc.vu"
-    ({ vu_str _t281 = ({ vu_str _t279 = {0}; vu_str_cat_bytes(&_t279, (const uint8_t *)"        if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_", 55); ({ vu_str *_t280 = &(*v_m); vu_str_cat(&_t279, &(*_t280)); }); vu_str_cat_bytes(&_t279, (const uint8_t *)") / 2)) vu_oom();\n", 18); _t279; }); vu_str_cat(&v_s, &_t281); drop_Str(&_t281); });
+    ({ vu_str _t259 = vu_str_lit("    if (!m->nidx) {\n", 20); vu_str_cat(&v_s, &_t259); drop_Str(&_t259); });
     #line 26472 "vuc.vu"
     VU_AT(26472);
     #line 26472 "vuc.vu"
-    ({ vu_str _t284 = vu_str_lit("        /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */\n", 108); vu_str_cat(&v_s, &_t284); drop_Str(&_t284); });
+    ({ vu_str _t265 = ({ vu_str _t262 = {0}; vu_str_cat_bytes(&_t262, (const uint8_t *)"        if (m->nents >= VU_SMALL_MAP) { vu_mbig_", 48); ({ vu_str *_t263 = &(*v_m); vu_str_cat(&_t262, &(*_t263)); }); vu_str_cat_bytes(&_t262, (const uint8_t *)"(m); h = vu_mhash_", 18); ({ vu_str *_t264 = &(*v_m); vu_str_cat(&_t262, &(*_t264)); }); vu_str_cat_bytes(&_t262, (const uint8_t *)"(m, k); probe = true; }\n", 24); _t262; }); vu_str_cat(&v_s, &_t265); drop_Str(&_t265); });
     #line 26473 "vuc.vu"
     VU_AT(26473);
     #line 26473 "vuc.vu"
-    ({ vu_str _t287 = vu_str_lit("        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;\n", 78); vu_str_cat(&v_s, &_t287); drop_Str(&_t287); });
+    ({ vu_str _t270 = ({ vu_str _t268 = {0}; vu_str_cat_bytes(&_t268, (const uint8_t *)"    } else if ((m->nents + 1) * 4 > m->nidx * 3) { vu_mindex_", 61); ({ vu_str *_t269 = &(*v_m); vu_str_cat(&_t268, &(*_t269)); }); vu_str_cat_bytes(&_t268, (const uint8_t *)"(m, (m->live + 1) * 2); probe = true; }\n", 40); _t268; }); vu_str_cat(&v_s, &_t270); drop_Str(&_t270); });
     #line 26474 "vuc.vu"
     VU_AT(26474);
     #line 26474 "vuc.vu"
-    ({ vu_str _t296 = ({ vu_str _t290 = {0}; vu_str_cat_bytes(&_t290, (const uint8_t *)"        ME_", 11); ({ vu_str *_t291 = &(*v_m); vu_str_cat(&_t290, &(*_t291)); }); vu_str_cat_bytes(&_t290, (const uint8_t *)" *d = (ME_", 10); ({ vu_str *_t292 = &(*v_m); vu_str_cat(&_t290, &(*_t292)); }); vu_str_cat_bytes(&_t290, (const uint8_t *)" *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_", 48); ({ vu_str *_t293 = &(*v_m); vu_str_cat(&_t290, &(*_t293)); }); vu_str_cat_bytes(&_t290, (const uint8_t *)"), (size_t)c * sizeof(ME_", 25); ({ vu_str *_t294 = &(*v_m); vu_str_cat(&_t290, &(*_t294)); }); vu_str_cat_bytes(&_t290, (const uint8_t *)"), (size_t)m->nents * sizeof(ME_", 32); ({ vu_str *_t295 = &(*v_m); vu_str_cat(&_t290, &(*_t295)); }); vu_str_cat_bytes(&_t290, (const uint8_t *)"));\n", 4); _t290; }); vu_str_cat(&v_s, &_t296); drop_Str(&_t296); });
+    ({ vu_str _t273 = vu_str_lit("    if (m->nents >= (int64_t)UINT32_MAX - 1) vu_oom();   /* (the index holds an entry's number + 1 in 32 bits) */\n", 114); vu_str_cat(&v_s, &_t273); drop_Str(&_t273); });
     #line 26475 "vuc.vu"
     VU_AT(26475);
     #line 26475 "vuc.vu"
-    ({ vu_str _t299 = vu_str_lit("        m->ents = d;\n", 21); vu_str_cat(&v_s, &_t299); drop_Str(&_t299); });
+    ({ vu_str _t276 = vu_str_lit("    if (m->nents == m->cap) {\n", 30); vu_str_cat(&v_s, &_t276); drop_Str(&_t276); });
     #line 26476 "vuc.vu"
     VU_AT(26476);
     #line 26476 "vuc.vu"
-    ({ vu_str _t302 = vu_str_lit("        m->cap = c;\n", 20); vu_str_cat(&v_s, &_t302); drop_Str(&_t302); });
+    ({ vu_str _t281 = ({ vu_str _t279 = {0}; vu_str_cat_bytes(&_t279, (const uint8_t *)"        if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_", 55); ({ vu_str *_t280 = &(*v_m); vu_str_cat(&_t279, &(*_t280)); }); vu_str_cat_bytes(&_t279, (const uint8_t *)") / 2)) vu_oom();\n", 18); _t279; }); vu_str_cat(&v_s, &_t281); drop_Str(&_t281); });
     #line 26477 "vuc.vu"
     VU_AT(26477);
     #line 26477 "vuc.vu"
-    ({ vu_str _t305 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t305); drop_Str(&_t305); });
+    ({ vu_str _t284 = vu_str_lit("        /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */\n", 108); vu_str_cat(&v_s, &_t284); drop_Str(&_t284); });
     #line 26478 "vuc.vu"
     VU_AT(26478);
     #line 26478 "vuc.vu"
-    ({ vu_str _t308 = vu_str_lit("    int64_t e = m->nents;\n", 26); vu_str_cat(&v_s, &_t308); drop_Str(&_t308); });
+    ({ vu_str _t287 = vu_str_lit("        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;\n", 78); vu_str_cat(&v_s, &_t287); drop_Str(&_t287); });
     #line 26479 "vuc.vu"
     VU_AT(26479);
     #line 26479 "vuc.vu"
-    ({ vu_str _t313 = ({ vu_str _t311 = {0}; vu_str_cat_bytes(&_t311, (const uint8_t *)"    ME_", 7); ({ vu_str *_t312 = &(*v_m); vu_str_cat(&_t311, &(*_t312)); }); vu_str_cat_bytes(&_t311, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t311; }); vu_str_cat(&v_s, &_t313); drop_Str(&_t313); });
+    ({ vu_str _t296 = ({ vu_str _t290 = {0}; vu_str_cat_bytes(&_t290, (const uint8_t *)"        ME_", 11); ({ vu_str *_t291 = &(*v_m); vu_str_cat(&_t290, &(*_t291)); }); vu_str_cat_bytes(&_t290, (const uint8_t *)" *d = (ME_", 10); ({ vu_str *_t292 = &(*v_m); vu_str_cat(&_t290, &(*_t292)); }); vu_str_cat_bytes(&_t290, (const uint8_t *)" *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_", 48); ({ vu_str *_t293 = &(*v_m); vu_str_cat(&_t290, &(*_t293)); }); vu_str_cat_bytes(&_t290, (const uint8_t *)"), (size_t)c * sizeof(ME_", 25); ({ vu_str *_t294 = &(*v_m); vu_str_cat(&_t290, &(*_t294)); }); vu_str_cat_bytes(&_t290, (const uint8_t *)"), (size_t)m->nents * sizeof(ME_", 32); ({ vu_str *_t295 = &(*v_m); vu_str_cat(&_t290, &(*_t295)); }); vu_str_cat_bytes(&_t290, (const uint8_t *)"));\n", 4); _t290; }); vu_str_cat(&v_s, &_t296); drop_Str(&_t296); });
     #line 26480 "vuc.vu"
     VU_AT(26480);
     #line 26480 "vuc.vu"
-    ({ vu_str _t316 = vu_str_lit("    en->key = take ? *k : vu_str_dup(k); en->hash = m->nidx ? h : 0;en->live = true;\n", 85); vu_str_cat(&v_s, &_t316); drop_Str(&_t316); });
+    ({ vu_str _t299 = vu_str_lit("        m->ents = d;\n", 21); vu_str_cat(&v_s, &_t299); drop_Str(&_t299); });
     #line 26481 "vuc.vu"
     VU_AT(26481);
     #line 26481 "vuc.vu"
-    ({ vu_str _t319 = vu_str_lit("    m->nents++;\n", 16); vu_str_cat(&v_s, &_t319); drop_Str(&_t319); });
+    ({ vu_str _t302 = vu_str_lit("        m->cap = c;\n", 20); vu_str_cat(&v_s, &_t302); drop_Str(&_t302); });
     #line 26482 "vuc.vu"
     VU_AT(26482);
     #line 26482 "vuc.vu"
-    ({ vu_str _t322 = vu_str_lit("    m->live++;\n", 15); vu_str_cat(&v_s, &_t322); drop_Str(&_t322); });
+    ({ vu_str _t305 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t305); drop_Str(&_t305); });
     #line 26483 "vuc.vu"
     VU_AT(26483);
     #line 26483 "vuc.vu"
-    ({ vu_str _t325 = vu_str_lit("    if (m->nidx) {\n", 19); vu_str_cat(&v_s, &_t325); drop_Str(&_t325); });
+    ({ vu_str _t308 = vu_str_lit("    int64_t e = m->nents;\n", 26); vu_str_cat(&v_s, &_t308); drop_Str(&_t308); });
     #line 26484 "vuc.vu"
     VU_AT(26484);
     #line 26484 "vuc.vu"
-    ({ vu_str _t328 = vu_str_lit("        uint64_t mask = (uint64_t)m->nidx - 1;\n", 47); vu_str_cat(&v_s, &_t328); drop_Str(&_t328); });
+    ({ vu_str _t313 = ({ vu_str _t311 = {0}; vu_str_cat_bytes(&_t311, (const uint8_t *)"    ME_", 7); ({ vu_str *_t312 = &(*v_m); vu_str_cat(&_t311, &(*_t312)); }); vu_str_cat_bytes(&_t311, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t311; }); vu_str_cat(&v_s, &_t313); drop_Str(&_t313); });
     #line 26485 "vuc.vu"
     VU_AT(26485);
     #line 26485 "vuc.vu"
-    ({ vu_str _t331 = vu_str_lit("        if (probe) { at = h & mask; while (m->idx[at]) at = (at + 1) & mask; }\n", 79); vu_str_cat(&v_s, &_t331); drop_Str(&_t331); });
+    ({ vu_str _t316 = vu_str_lit("    en->key = take ? *k : vu_str_dup(k); en->hash = m->nidx ? h : 0;en->live = true;\n", 85); vu_str_cat(&v_s, &_t316); drop_Str(&_t316); });
     #line 26486 "vuc.vu"
     VU_AT(26486);
     #line 26486 "vuc.vu"
-    ({ vu_str _t334 = vu_str_lit("        m->idx[at] = (h & 0xFFFFFFFF00000000ULL) | (uint64_t)(e + 1);\n", 70); vu_str_cat(&v_s, &_t334); drop_Str(&_t334); });
+    ({ vu_str _t319 = vu_str_lit("    m->nents++;\n", 16); vu_str_cat(&v_s, &_t319); drop_Str(&_t319); });
     #line 26487 "vuc.vu"
     VU_AT(26487);
     #line 26487 "vuc.vu"
-    ({ vu_str _t339 = ({ vu_str _t337 = {0}; vu_str_cat_bytes(&_t337, (const uint8_t *)"        if (!m->sip && ((at - (h & mask)) & mask) > VU_MPROBE) { vu_msip_", 73); ({ vu_str *_t338 = &(*v_m); vu_str_cat(&_t337, &(*_t338)); }); vu_str_cat_bytes(&_t337, (const uint8_t *)"(m); e = m->nents - 1; }   /* (the new entry is the last) */\n", 61); _t337; }); vu_str_cat(&v_s, &_t339); drop_Str(&_t339); });
+    ({ vu_str _t322 = vu_str_lit("    m->live++;\n", 15); vu_str_cat(&v_s, &_t322); drop_Str(&_t322); });
     #line 26488 "vuc.vu"
     VU_AT(26488);
     #line 26488 "vuc.vu"
-    ({ vu_str _t342 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t342); drop_Str(&_t342); });
+    ({ vu_str _t325 = vu_str_lit("    if (m->nidx) {\n", 19); vu_str_cat(&v_s, &_t325); drop_Str(&_t325); });
     #line 26489 "vuc.vu"
     VU_AT(26489);
     #line 26489 "vuc.vu"
-    ({ vu_str _t345 = vu_str_lit("    return e;\n", 14); vu_str_cat(&v_s, &_t345); drop_Str(&_t345); });
+    ({ vu_str _t328 = vu_str_lit("        uint64_t mask = (uint64_t)m->nidx - 1;\n", 47); vu_str_cat(&v_s, &_t328); drop_Str(&_t328); });
     #line 26490 "vuc.vu"
     VU_AT(26490);
     #line 26490 "vuc.vu"
-    ({ vu_str _t348 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t348); drop_Str(&_t348); });
+    ({ vu_str _t331 = vu_str_lit("        if (probe) { at = h & mask; while (m->idx[at]) at = (at + 1) & mask; }\n", 79); vu_str_cat(&v_s, &_t331); drop_Str(&_t331); });
     #line 26491 "vuc.vu"
     VU_AT(26491);
     #line 26491 "vuc.vu"
-    ({ vu_str _t356 = ({ vu_str _t351 = {0}; vu_str_cat_bytes(&_t351, (const uint8_t *)"static void vu_mput_", 20); ({ vu_str *_t352 = &(*v_m); vu_str_cat(&_t351, &(*_t352)); }); vu_str_cat_bytes(&_t351, (const uint8_t *)"(", 1); ({ vu_str *_t353 = &(*v_m); vu_str_cat(&_t351, &(*_t353)); }); vu_str_cat_bytes(&_t351, (const uint8_t *)" *m, ", 5); ({ vu_str *_t354 = &(*v_kc); vu_str_cat(&_t351, &(*_t354)); }); vu_str_cat_bytes(&_t351, (const uint8_t *)" *k, ", 5); ({ vu_str *_t355 = &(*v_vc); vu_str_cat(&_t351, &(*_t355)); }); vu_str_cat_bytes(&_t351, (const uint8_t *)" v, bool take) {\n", 17); _t351; }); vu_str_cat(&v_s, &_t356); drop_Str(&_t356); });
+    ({ vu_str _t334 = vu_str_lit("        m->idx[at] = (h & 0xFFFFFFFF00000000ULL) | (uint64_t)(e + 1);\n", 70); vu_str_cat(&v_s, &_t334); drop_Str(&_t334); });
     #line 26492 "vuc.vu"
     VU_AT(26492);
     #line 26492 "vuc.vu"
-    ({ vu_str _t359 = vu_str_lit("    uint64_t h = 0, at = 0;\n", 28); vu_str_cat(&v_s, &_t359); drop_Str(&_t359); });
+    ({ vu_str _t339 = ({ vu_str _t337 = {0}; vu_str_cat_bytes(&_t337, (const uint8_t *)"        if (!m->sip && ((at - (h & mask)) & mask) > VU_MPROBE) { vu_msip_", 73); ({ vu_str *_t338 = &(*v_m); vu_str_cat(&_t337, &(*_t338)); }); vu_str_cat_bytes(&_t337, (const uint8_t *)"(m); e = m->nents - 1; }   /* (the new entry is the last) */\n", 61); _t337; }); vu_str_cat(&v_s, &_t339); drop_Str(&_t339); });
     #line 26493 "vuc.vu"
     VU_AT(26493);
     #line 26493 "vuc.vu"
-    ({ vu_str _t362 = vu_str_lit("    int64_t e;\n", 15); vu_str_cat(&v_s, &_t362); drop_Str(&_t362); });
+    ({ vu_str _t342 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t342); drop_Str(&_t342); });
     #line 26494 "vuc.vu"
     VU_AT(26494);
     #line 26494 "vuc.vu"
-    ({ vu_str _t368 = ({ vu_str _t365 = {0}; vu_str_cat_bytes(&_t365, (const uint8_t *)"    if (m->nidx) { h = vu_mhash_", 32); ({ vu_str *_t366 = &(*v_m); vu_str_cat(&_t365, &(*_t366)); }); vu_str_cat_bytes(&_t365, (const uint8_t *)"(m, k); e = vu_mfindh_", 22); ({ vu_str *_t367 = &(*v_m); vu_str_cat(&_t365, &(*_t367)); }); vu_str_cat_bytes(&_t365, (const uint8_t *)"(m, k, h, &at); }\n", 18); _t365; }); vu_str_cat(&v_s, &_t368); drop_Str(&_t368); });
+    ({ vu_str _t345 = vu_str_lit("    return e;\n", 14); vu_str_cat(&v_s, &_t345); drop_Str(&_t345); });
     #line 26495 "vuc.vu"
     VU_AT(26495);
     #line 26495 "vuc.vu"
-    ({ vu_str _t373 = ({ vu_str _t371 = {0}; vu_str_cat_bytes(&_t371, (const uint8_t *)"    else e = vu_mfind_", 22); ({ vu_str *_t372 = &(*v_m); vu_str_cat(&_t371, &(*_t372)); }); vu_str_cat_bytes(&_t371, (const uint8_t *)"(m, k);\n", 8); _t371; }); vu_str_cat(&v_s, &_t373); drop_Str(&_t373); });
+    ({ vu_str _t348 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t348); drop_Str(&_t348); });
     #line 26496 "vuc.vu"
     VU_AT(26496);
     #line 26496 "vuc.vu"
-    ({ vu_str _t378 = ({ vu_str _t376 = {0}; vu_str_cat_bytes(&_t376, (const uint8_t *)"    if (e >= 0) { ME_", 21); ({ vu_str *_t377 = &(*v_m); vu_str_cat(&_t376, &(*_t377)); }); vu_str_cat_bytes(&_t376, (const uint8_t *)" *en = &m->ents[e]; en->val = v; if (take) drop_Str(k);(void)take; return; }\n", 77); _t376; }); vu_str_cat(&v_s, &_t378); drop_Str(&_t378); });
+    ({ vu_str _t356 = ({ vu_str _t351 = {0}; vu_str_cat_bytes(&_t351, (const uint8_t *)"static void vu_mput_", 20); ({ vu_str *_t352 = &(*v_m); vu_str_cat(&_t351, &(*_t352)); }); vu_str_cat_bytes(&_t351, (const uint8_t *)"(", 1); ({ vu_str *_t353 = &(*v_m); vu_str_cat(&_t351, &(*_t353)); }); vu_str_cat_bytes(&_t351, (const uint8_t *)" *m, ", 5); ({ vu_str *_t354 = &(*v_kc); vu_str_cat(&_t351, &(*_t354)); }); vu_str_cat_bytes(&_t351, (const uint8_t *)" *k, ", 5); ({ vu_str *_t355 = &(*v_vc); vu_str_cat(&_t351, &(*_t355)); }); vu_str_cat_bytes(&_t351, (const uint8_t *)" v, bool take) {\n", 17); _t351; }); vu_str_cat(&v_s, &_t356); drop_Str(&_t356); });
     #line 26497 "vuc.vu"
     VU_AT(26497);
     #line 26497 "vuc.vu"
-    ({ vu_str _t383 = ({ vu_str _t381 = {0}; vu_str_cat_bytes(&_t381, (const uint8_t *)"    e = vu_madd_", 16); ({ vu_str *_t382 = &(*v_m); vu_str_cat(&_t381, &(*_t382)); }); vu_str_cat_bytes(&_t381, (const uint8_t *)"(m, k, h, at, take);\n", 21); _t381; }); vu_str_cat(&v_s, &_t383); drop_Str(&_t383); });
+    ({ vu_str _t359 = vu_str_lit("    uint64_t h = 0, at = 0;\n", 28); vu_str_cat(&v_s, &_t359); drop_Str(&_t359); });
     #line 26498 "vuc.vu"
     VU_AT(26498);
     #line 26498 "vuc.vu"
-    ({ vu_str _t386 = vu_str_lit("    m->ents[e].val = v;\n", 24); vu_str_cat(&v_s, &_t386); drop_Str(&_t386); });
+    ({ vu_str _t362 = vu_str_lit("    int64_t e;\n", 15); vu_str_cat(&v_s, &_t362); drop_Str(&_t362); });
     #line 26499 "vuc.vu"
     VU_AT(26499);
     #line 26499 "vuc.vu"
-    ({ vu_str _t389 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t389); drop_Str(&_t389); });
+    ({ vu_str _t368 = ({ vu_str _t365 = {0}; vu_str_cat_bytes(&_t365, (const uint8_t *)"    if (m->nidx) { h = vu_mhash_", 32); ({ vu_str *_t366 = &(*v_m); vu_str_cat(&_t365, &(*_t366)); }); vu_str_cat_bytes(&_t365, (const uint8_t *)"(m, k); e = vu_mfindh_", 22); ({ vu_str *_t367 = &(*v_m); vu_str_cat(&_t365, &(*_t367)); }); vu_str_cat_bytes(&_t365, (const uint8_t *)"(m, k, h, &at); }\n", 18); _t365; }); vu_str_cat(&v_s, &_t368); drop_Str(&_t368); });
     #line 26500 "vuc.vu"
     VU_AT(26500);
     #line 26500 "vuc.vu"
-    ({ vu_str _t399 = ({ vu_str _t392 = {0}; vu_str_cat_bytes(&_t392, (const uint8_t *)"static void vu_mset_", 20); ({ vu_str *_t393 = &(*v_m); vu_str_cat(&_t392, &(*_t393)); }); vu_str_cat_bytes(&_t392, (const uint8_t *)"(", 1); ({ vu_str *_t394 = &(*v_m); vu_str_cat(&_t392, &(*_t394)); }); vu_str_cat_bytes(&_t392, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t395 = &(*v_kc); vu_str_cat(&_t392, &(*_t395)); }); vu_str_cat_bytes(&_t392, (const uint8_t *)" *k, ", 5); ({ vu_str *_t396 = &(*v_vc); vu_str_cat(&_t392, &(*_t396)); }); vu_str_cat_bytes(&_t392, (const uint8_t *)" v, int line) { (void)line; vu_mput_", 36); ({ vu_str *_t397 = &(*v_m); vu_str_cat(&_t392, &(*_t397)); }); vu_str_cat_bytes(&_t392, (const uint8_t *)"(m, (", 5); ({ vu_str *_t398 = &(*v_kc); vu_str_cat(&_t392, &(*_t398)); }); vu_str_cat_bytes(&_t392, (const uint8_t *)" *)k, v, false); }\n", 19); _t392; }); vu_str_cat(&v_s, &_t399); drop_Str(&_t399); });
+    ({ vu_str _t373 = ({ vu_str _t371 = {0}; vu_str_cat_bytes(&_t371, (const uint8_t *)"    else e = vu_mfind_", 22); ({ vu_str *_t372 = &(*v_m); vu_str_cat(&_t371, &(*_t372)); }); vu_str_cat_bytes(&_t371, (const uint8_t *)"(m, k);\n", 8); _t371; }); vu_str_cat(&v_s, &_t373); drop_Str(&_t373); });
     #line 26501 "vuc.vu"
     VU_AT(26501);
     #line 26501 "vuc.vu"
-    ({ vu_str _t402 = vu_str_lit("/* Takes ownership of *k: the map keeps it, or frees it if the key was already there. */\n", 89); vu_str_cat(&v_s, &_t402); drop_Str(&_t402); });
+    ({ vu_str _t378 = ({ vu_str _t376 = {0}; vu_str_cat_bytes(&_t376, (const uint8_t *)"    if (e >= 0) { ME_", 21); ({ vu_str *_t377 = &(*v_m); vu_str_cat(&_t376, &(*_t377)); }); vu_str_cat_bytes(&_t376, (const uint8_t *)" *en = &m->ents[e]; en->val = v; if (take) drop_Str(k);(void)take; return; }\n", 77); _t376; }); vu_str_cat(&v_s, &_t378); drop_Str(&_t378); });
     #line 26502 "vuc.vu"
     VU_AT(26502);
     #line 26502 "vuc.vu"
-    ({ vu_str _t411 = ({ vu_str _t405 = {0}; vu_str_cat_bytes(&_t405, (const uint8_t *)"static void vu_mtake_", 21); ({ vu_str *_t406 = &(*v_m); vu_str_cat(&_t405, &(*_t406)); }); vu_str_cat_bytes(&_t405, (const uint8_t *)"(", 1); ({ vu_str *_t407 = &(*v_m); vu_str_cat(&_t405, &(*_t407)); }); vu_str_cat_bytes(&_t405, (const uint8_t *)" *m, ", 5); ({ vu_str *_t408 = &(*v_kc); vu_str_cat(&_t405, &(*_t408)); }); vu_str_cat_bytes(&_t405, (const uint8_t *)" *k, ", 5); ({ vu_str *_t409 = &(*v_vc); vu_str_cat(&_t405, &(*_t409)); }); vu_str_cat_bytes(&_t405, (const uint8_t *)" v, int line) { (void)line; vu_mput_", 36); ({ vu_str *_t410 = &(*v_m); vu_str_cat(&_t405, &(*_t410)); }); vu_str_cat_bytes(&_t405, (const uint8_t *)"(m, k, v, true); }\n", 19); _t405; }); vu_str_cat(&v_s, &_t411); drop_Str(&_t411); });
+    ({ vu_str _t383 = ({ vu_str _t381 = {0}; vu_str_cat_bytes(&_t381, (const uint8_t *)"    e = vu_madd_", 16); ({ vu_str *_t382 = &(*v_m); vu_str_cat(&_t381, &(*_t382)); }); vu_str_cat_bytes(&_t381, (const uint8_t *)"(m, k, h, at, take);\n", 21); _t381; }); vu_str_cat(&v_s, &_t383); drop_Str(&_t383); });
     #line 26503 "vuc.vu"
     VU_AT(26503);
     #line 26503 "vuc.vu"
-    ({ vu_str _t419 = ({ vu_str _t414 = {0}; vu_str_cat_bytes(&_t414, (const uint8_t *)"static ", 7); ({ vu_str *_t415 = &(*v_vc); vu_str_cat(&_t414, &(*_t415)); }); vu_str_cat_bytes(&_t414, (const uint8_t *)" *vu_mget_", 10); ({ vu_str *_t416 = &(*v_m); vu_str_cat(&_t414, &(*_t416)); }); vu_str_cat_bytes(&_t414, (const uint8_t *)"(", 1); ({ vu_str *_t417 = &(*v_m); vu_str_cat(&_t414, &(*_t417)); }); vu_str_cat_bytes(&_t414, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t418 = &(*v_kc); vu_str_cat(&_t414, &(*_t418)); }); vu_str_cat_bytes(&_t414, (const uint8_t *)" *k, int line) {\n", 17); _t414; }); vu_str_cat(&v_s, &_t419); drop_Str(&_t419); });
+    ({ vu_str _t386 = vu_str_lit("    m->ents[e].val = v;\n", 24); vu_str_cat(&v_s, &_t386); drop_Str(&_t386); });
     #line 26504 "vuc.vu"
     VU_AT(26504);
     #line 26504 "vuc.vu"
-    ({ vu_str _t424 = ({ vu_str _t422 = {0}; vu_str_cat_bytes(&_t422, (const uint8_t *)"    int64_t e = vu_mfind_", 25); ({ vu_str *_t423 = &(*v_m); vu_str_cat(&_t422, &(*_t423)); }); vu_str_cat_bytes(&_t422, (const uint8_t *)"(m, k);\n", 8); _t422; }); vu_str_cat(&v_s, &_t424); drop_Str(&_t424); });
+    ({ vu_str _t389 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t389); drop_Str(&_t389); });
     #line 26505 "vuc.vu"
     VU_AT(26505);
     #line 26505 "vuc.vu"
-    ({ vu_str _t427 = vu_str_lit("    if (e < 0) vu_fail(line, \"key not found in map\");\n", 54); vu_str_cat(&v_s, &_t427); drop_Str(&_t427); });
+    ({ vu_str _t399 = ({ vu_str _t392 = {0}; vu_str_cat_bytes(&_t392, (const uint8_t *)"static void vu_mset_", 20); ({ vu_str *_t393 = &(*v_m); vu_str_cat(&_t392, &(*_t393)); }); vu_str_cat_bytes(&_t392, (const uint8_t *)"(", 1); ({ vu_str *_t394 = &(*v_m); vu_str_cat(&_t392, &(*_t394)); }); vu_str_cat_bytes(&_t392, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t395 = &(*v_kc); vu_str_cat(&_t392, &(*_t395)); }); vu_str_cat_bytes(&_t392, (const uint8_t *)" *k, ", 5); ({ vu_str *_t396 = &(*v_vc); vu_str_cat(&_t392, &(*_t396)); }); vu_str_cat_bytes(&_t392, (const uint8_t *)" v, int line) { (void)line; vu_mput_", 36); ({ vu_str *_t397 = &(*v_m); vu_str_cat(&_t392, &(*_t397)); }); vu_str_cat_bytes(&_t392, (const uint8_t *)"(m, (", 5); ({ vu_str *_t398 = &(*v_kc); vu_str_cat(&_t392, &(*_t398)); }); vu_str_cat_bytes(&_t392, (const uint8_t *)" *)k, v, false); }\n", 19); _t392; }); vu_str_cat(&v_s, &_t399); drop_Str(&_t399); });
     #line 26506 "vuc.vu"
     VU_AT(26506);
     #line 26506 "vuc.vu"
-    ({ vu_str _t430 = vu_str_lit("    return &m->ents[e].val;\n", 28); vu_str_cat(&v_s, &_t430); drop_Str(&_t430); });
+    ({ vu_str _t402 = vu_str_lit("/* Takes ownership of *k: the map keeps it, or frees it if the key was already there. */\n", 89); vu_str_cat(&v_s, &_t402); drop_Str(&_t402); });
     #line 26507 "vuc.vu"
     VU_AT(26507);
     #line 26507 "vuc.vu"
-    ({ vu_str _t433 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t433); drop_Str(&_t433); });
+    ({ vu_str _t411 = ({ vu_str _t405 = {0}; vu_str_cat_bytes(&_t405, (const uint8_t *)"static void vu_mtake_", 21); ({ vu_str *_t406 = &(*v_m); vu_str_cat(&_t405, &(*_t406)); }); vu_str_cat_bytes(&_t405, (const uint8_t *)"(", 1); ({ vu_str *_t407 = &(*v_m); vu_str_cat(&_t405, &(*_t407)); }); vu_str_cat_bytes(&_t405, (const uint8_t *)" *m, ", 5); ({ vu_str *_t408 = &(*v_kc); vu_str_cat(&_t405, &(*_t408)); }); vu_str_cat_bytes(&_t405, (const uint8_t *)" *k, ", 5); ({ vu_str *_t409 = &(*v_vc); vu_str_cat(&_t405, &(*_t409)); }); vu_str_cat_bytes(&_t405, (const uint8_t *)" v, int line) { (void)line; vu_mput_", 36); ({ vu_str *_t410 = &(*v_m); vu_str_cat(&_t405, &(*_t410)); }); vu_str_cat_bytes(&_t405, (const uint8_t *)"(m, k, v, true); }\n", 19); _t405; }); vu_str_cat(&v_s, &_t411); drop_Str(&_t411); });
     #line 26508 "vuc.vu"
     VU_AT(26508);
     #line 26508 "vuc.vu"
-    ({ vu_str _t441 = ({ vu_str _t436 = {0}; vu_str_cat_bytes(&_t436, (const uint8_t *)"static bool vu_mhas_", 20); ({ vu_str *_t437 = &(*v_m); vu_str_cat(&_t436, &(*_t437)); }); vu_str_cat_bytes(&_t436, (const uint8_t *)"(const ", 7); ({ vu_str *_t438 = &(*v_m); vu_str_cat(&_t436, &(*_t438)); }); vu_str_cat_bytes(&_t436, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t439 = &(*v_kc); vu_str_cat(&_t436, &(*_t439)); }); vu_str_cat_bytes(&_t436, (const uint8_t *)" *k) { return vu_mfind_", 23); ({ vu_str *_t440 = &(*v_m); vu_str_cat(&_t436, &(*_t440)); }); vu_str_cat_bytes(&_t436, (const uint8_t *)"(m, k) >= 0; }\n", 15); _t436; }); vu_str_cat(&v_s, &_t441); drop_Str(&_t441); });
+    ({ vu_str _t419 = ({ vu_str _t414 = {0}; vu_str_cat_bytes(&_t414, (const uint8_t *)"static ", 7); ({ vu_str *_t415 = &(*v_vc); vu_str_cat(&_t414, &(*_t415)); }); vu_str_cat_bytes(&_t414, (const uint8_t *)" *vu_mget_", 10); ({ vu_str *_t416 = &(*v_m); vu_str_cat(&_t414, &(*_t416)); }); vu_str_cat_bytes(&_t414, (const uint8_t *)"(", 1); ({ vu_str *_t417 = &(*v_m); vu_str_cat(&_t414, &(*_t417)); }); vu_str_cat_bytes(&_t414, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t418 = &(*v_kc); vu_str_cat(&_t414, &(*_t418)); }); vu_str_cat_bytes(&_t414, (const uint8_t *)" *k, int line) {\n", 17); _t414; }); vu_str_cat(&v_s, &_t419); drop_Str(&_t419); });
     #line 26509 "vuc.vu"
     VU_AT(26509);
     #line 26509 "vuc.vu"
-    ({ vu_str _t448 = ({ vu_str _t444 = {0}; vu_str_cat_bytes(&_t444, (const uint8_t *)"static bool vu_mremove_", 23); ({ vu_str *_t445 = &(*v_m); vu_str_cat(&_t444, &(*_t445)); }); vu_str_cat_bytes(&_t444, (const uint8_t *)"(", 1); ({ vu_str *_t446 = &(*v_m); vu_str_cat(&_t444, &(*_t446)); }); vu_str_cat_bytes(&_t444, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t447 = &(*v_kc); vu_str_cat(&_t444, &(*_t447)); }); vu_str_cat_bytes(&_t444, (const uint8_t *)" *k) {\n", 7); _t444; }); vu_str_cat(&v_s, &_t448); drop_Str(&_t448); });
+    ({ vu_str _t424 = ({ vu_str _t422 = {0}; vu_str_cat_bytes(&_t422, (const uint8_t *)"    int64_t e = vu_mfind_", 25); ({ vu_str *_t423 = &(*v_m); vu_str_cat(&_t422, &(*_t423)); }); vu_str_cat_bytes(&_t422, (const uint8_t *)"(m, k);\n", 8); _t422; }); vu_str_cat(&v_s, &_t424); drop_Str(&_t424); });
     #line 26510 "vuc.vu"
     VU_AT(26510);
     #line 26510 "vuc.vu"
-    ({ vu_str _t453 = ({ vu_str _t451 = {0}; vu_str_cat_bytes(&_t451, (const uint8_t *)"    int64_t e = vu_mfind_", 25); ({ vu_str *_t452 = &(*v_m); vu_str_cat(&_t451, &(*_t452)); }); vu_str_cat_bytes(&_t451, (const uint8_t *)"(m, k);\n", 8); _t451; }); vu_str_cat(&v_s, &_t453); drop_Str(&_t453); });
+    ({ vu_str _t427 = vu_str_lit("    if (e < 0) vu_fail(line, \"key not found in map\");\n", 54); vu_str_cat(&v_s, &_t427); drop_Str(&_t427); });
     #line 26511 "vuc.vu"
     VU_AT(26511);
     #line 26511 "vuc.vu"
-    ({ vu_str _t456 = vu_str_lit("    if (e < 0) return false;\n", 29); vu_str_cat(&v_s, &_t456); drop_Str(&_t456); });
+    ({ vu_str _t430 = vu_str_lit("    return &m->ents[e].val;\n", 28); vu_str_cat(&v_s, &_t430); drop_Str(&_t430); });
     #line 26512 "vuc.vu"
     VU_AT(26512);
     #line 26512 "vuc.vu"
-    ({ vu_str _t461 = ({ vu_str _t459 = {0}; vu_str_cat_bytes(&_t459, (const uint8_t *)"    ME_", 7); ({ vu_str *_t460 = &(*v_m); vu_str_cat(&_t459, &(*_t460)); }); vu_str_cat_bytes(&_t459, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t459; }); vu_str_cat(&v_s, &_t461); drop_Str(&_t461); });
+    ({ vu_str _t433 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t433); drop_Str(&_t433); });
     #line 26513 "vuc.vu"
     VU_AT(26513);
     #line 26513 "vuc.vu"
-    ({ vu_str _t464 = vu_str_lit("    drop_Str(&en->key);\n", 24); vu_str_cat(&v_s, &_t464); drop_Str(&_t464); });
+    ({ vu_str _t441 = ({ vu_str _t436 = {0}; vu_str_cat_bytes(&_t436, (const uint8_t *)"static bool vu_mhas_", 20); ({ vu_str *_t437 = &(*v_m); vu_str_cat(&_t436, &(*_t437)); }); vu_str_cat_bytes(&_t436, (const uint8_t *)"(const ", 7); ({ vu_str *_t438 = &(*v_m); vu_str_cat(&_t436, &(*_t438)); }); vu_str_cat_bytes(&_t436, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t439 = &(*v_kc); vu_str_cat(&_t436, &(*_t439)); }); vu_str_cat_bytes(&_t436, (const uint8_t *)" *k) { return vu_mfind_", 23); ({ vu_str *_t440 = &(*v_m); vu_str_cat(&_t436, &(*_t440)); }); vu_str_cat_bytes(&_t436, (const uint8_t *)"(m, k) >= 0; }\n", 15); _t436; }); vu_str_cat(&v_s, &_t441); drop_Str(&_t441); });
     #line 26514 "vuc.vu"
     VU_AT(26514);
     #line 26514 "vuc.vu"
-    ({ vu_str _t467 = vu_str_lit("    en->live = false;\n", 22); vu_str_cat(&v_s, &_t467); drop_Str(&_t467); });
+    ({ vu_str _t448 = ({ vu_str _t444 = {0}; vu_str_cat_bytes(&_t444, (const uint8_t *)"static bool vu_mremove_", 23); ({ vu_str *_t445 = &(*v_m); vu_str_cat(&_t444, &(*_t445)); }); vu_str_cat_bytes(&_t444, (const uint8_t *)"(", 1); ({ vu_str *_t446 = &(*v_m); vu_str_cat(&_t444, &(*_t446)); }); vu_str_cat_bytes(&_t444, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t447 = &(*v_kc); vu_str_cat(&_t444, &(*_t447)); }); vu_str_cat_bytes(&_t444, (const uint8_t *)" *k) {\n", 7); _t444; }); vu_str_cat(&v_s, &_t448); drop_Str(&_t448); });
     #line 26515 "vuc.vu"
     VU_AT(26515);
     #line 26515 "vuc.vu"
-    ({ vu_str _t470 = vu_str_lit("    m->live--;\n", 15); vu_str_cat(&v_s, &_t470); drop_Str(&_t470); });
+    ({ vu_str _t453 = ({ vu_str _t451 = {0}; vu_str_cat_bytes(&_t451, (const uint8_t *)"    int64_t e = vu_mfind_", 25); ({ vu_str *_t452 = &(*v_m); vu_str_cat(&_t451, &(*_t452)); }); vu_str_cat_bytes(&_t451, (const uint8_t *)"(m, k);\n", 8); _t451; }); vu_str_cat(&v_s, &_t453); drop_Str(&_t453); });
     #line 26516 "vuc.vu"
     VU_AT(26516);
     #line 26516 "vuc.vu"
-    ({ vu_str _t473 = vu_str_lit("    return true;\n", 17); vu_str_cat(&v_s, &_t473); drop_Str(&_t473); });
+    ({ vu_str _t456 = vu_str_lit("    if (e < 0) return false;\n", 29); vu_str_cat(&v_s, &_t456); drop_Str(&_t456); });
     #line 26517 "vuc.vu"
     VU_AT(26517);
     #line 26517 "vuc.vu"
-    ({ vu_str _t476 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t476); drop_Str(&_t476); });
+    ({ vu_str _t461 = ({ vu_str _t459 = {0}; vu_str_cat_bytes(&_t459, (const uint8_t *)"    ME_", 7); ({ vu_str *_t460 = &(*v_m); vu_str_cat(&_t459, &(*_t460)); }); vu_str_cat_bytes(&_t459, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t459; }); vu_str_cat(&v_s, &_t461); drop_Str(&_t461); });
     #line 26518 "vuc.vu"
     VU_AT(26518);
     #line 26518 "vuc.vu"
-    ({ vu_str _t485 = ({ vu_str _t479 = {0}; vu_str_cat_bytes(&_t479, (const uint8_t *)"static ", 7); ({ vu_str *_t480 = &(*v_vc); vu_str_cat(&_t479, &(*_t480)); }); vu_str_cat_bytes(&_t479, (const uint8_t *)" vu_mgetor_", 11); ({ vu_str *_t481 = &(*v_m); vu_str_cat(&_t479, &(*_t481)); }); vu_str_cat_bytes(&_t479, (const uint8_t *)"(const ", 7); ({ vu_str *_t482 = &(*v_m); vu_str_cat(&_t479, &(*_t482)); }); vu_str_cat_bytes(&_t479, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t483 = &(*v_kc); vu_str_cat(&_t479, &(*_t483)); }); vu_str_cat_bytes(&_t479, (const uint8_t *)" *k, ", 5); ({ vu_str *_t484 = &(*v_vc); vu_str_cat(&_t479, &(*_t484)); }); vu_str_cat_bytes(&_t479, (const uint8_t *)" d) {\n", 6); _t479; }); vu_str_cat(&v_s, &_t485); drop_Str(&_t485); });
+    ({ vu_str _t464 = vu_str_lit("    drop_Str(&en->key);\n", 24); vu_str_cat(&v_s, &_t464); drop_Str(&_t464); });
     #line 26519 "vuc.vu"
     VU_AT(26519);
     #line 26519 "vuc.vu"
-    ({ vu_str _t490 = ({ vu_str _t488 = {0}; vu_str_cat_bytes(&_t488, (const uint8_t *)"    int64_t e = vu_mfind_", 25); ({ vu_str *_t489 = &(*v_m); vu_str_cat(&_t488, &(*_t489)); }); vu_str_cat_bytes(&_t488, (const uint8_t *)"(m, k);\n", 8); _t488; }); vu_str_cat(&v_s, &_t490); drop_Str(&_t490); });
+    ({ vu_str _t467 = vu_str_lit("    en->live = false;\n", 22); vu_str_cat(&v_s, &_t467); drop_Str(&_t467); });
     #line 26520 "vuc.vu"
     VU_AT(26520);
     #line 26520 "vuc.vu"
-    ({ vu_str _t493 = vu_str_lit("    return e < 0 ? d : m->ents[e].val;\n", 39); vu_str_cat(&v_s, &_t493); drop_Str(&_t493); });
+    ({ vu_str _t470 = vu_str_lit("    m->live--;\n", 15); vu_str_cat(&v_s, &_t470); drop_Str(&_t470); });
     #line 26521 "vuc.vu"
     VU_AT(26521);
     #line 26521 "vuc.vu"
-    ({ vu_str _t496 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t496); drop_Str(&_t496); });
+    ({ vu_str _t473 = vu_str_lit("    return true;\n", 17); vu_str_cat(&v_s, &_t473); drop_Str(&_t473); });
     #line 26522 "vuc.vu"
     VU_AT(26522);
     #line 26522 "vuc.vu"
-    ({ vu_str _t499 = vu_str_lit("/* m[k] = m.get(k, d) + x and the like, with one lookup: the value's place, k added with d first when\n", 102); vu_str_cat(&v_s, &_t499); drop_Str(&_t499); });
+    ({ vu_str _t476 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t476); drop_Str(&_t476); });
     #line 26523 "vuc.vu"
     VU_AT(26523);
     #line 26523 "vuc.vu"
-    ({ vu_str _t502 = vu_str_lit("   it's missing (its key copied, or taken: then freed if the key was already there). */\n", 88); vu_str_cat(&v_s, &_t502); drop_Str(&_t502); });
+    ({ vu_str _t485 = ({ vu_str _t479 = {0}; vu_str_cat_bytes(&_t479, (const uint8_t *)"static ", 7); ({ vu_str *_t480 = &(*v_vc); vu_str_cat(&_t479, &(*_t480)); }); vu_str_cat_bytes(&_t479, (const uint8_t *)" vu_mgetor_", 11); ({ vu_str *_t481 = &(*v_m); vu_str_cat(&_t479, &(*_t481)); }); vu_str_cat_bytes(&_t479, (const uint8_t *)"(const ", 7); ({ vu_str *_t482 = &(*v_m); vu_str_cat(&_t479, &(*_t482)); }); vu_str_cat_bytes(&_t479, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t483 = &(*v_kc); vu_str_cat(&_t479, &(*_t483)); }); vu_str_cat_bytes(&_t479, (const uint8_t *)" *k, ", 5); ({ vu_str *_t484 = &(*v_vc); vu_str_cat(&_t479, &(*_t484)); }); vu_str_cat_bytes(&_t479, (const uint8_t *)" d) {\n", 6); _t479; }); vu_str_cat(&v_s, &_t485); drop_Str(&_t485); });
     #line 26524 "vuc.vu"
     VU_AT(26524);
     #line 26524 "vuc.vu"
-    ({ vu_str _t511 = ({ vu_str _t505 = {0}; vu_str_cat_bytes(&_t505, (const uint8_t *)"static ", 7); ({ vu_str *_t506 = &(*v_vc); vu_str_cat(&_t505, &(*_t506)); }); vu_str_cat_bytes(&_t505, (const uint8_t *)" *vu_mslot_", 11); ({ vu_str *_t507 = &(*v_m); vu_str_cat(&_t505, &(*_t507)); }); vu_str_cat_bytes(&_t505, (const uint8_t *)"(", 1); ({ vu_str *_t508 = &(*v_m); vu_str_cat(&_t505, &(*_t508)); }); vu_str_cat_bytes(&_t505, (const uint8_t *)" *m, ", 5); ({ vu_str *_t509 = &(*v_kc); vu_str_cat(&_t505, &(*_t509)); }); vu_str_cat_bytes(&_t505, (const uint8_t *)" *k, ", 5); ({ vu_str *_t510 = &(*v_vc); vu_str_cat(&_t505, &(*_t510)); }); vu_str_cat_bytes(&_t505, (const uint8_t *)" d, bool take) {\n", 17); _t505; }); vu_str_cat(&v_s, &_t511); drop_Str(&_t511); });
+    ({ vu_str _t490 = ({ vu_str _t488 = {0}; vu_str_cat_bytes(&_t488, (const uint8_t *)"    int64_t e = vu_mfind_", 25); ({ vu_str *_t489 = &(*v_m); vu_str_cat(&_t488, &(*_t489)); }); vu_str_cat_bytes(&_t488, (const uint8_t *)"(m, k);\n", 8); _t488; }); vu_str_cat(&v_s, &_t490); drop_Str(&_t490); });
     #line 26525 "vuc.vu"
     VU_AT(26525);
     #line 26525 "vuc.vu"
-    ({ vu_str _t514 = vu_str_lit("    uint64_t h = 0, at = 0;\n", 28); vu_str_cat(&v_s, &_t514); drop_Str(&_t514); });
+    ({ vu_str _t493 = vu_str_lit("    return e < 0 ? d : m->ents[e].val;\n", 39); vu_str_cat(&v_s, &_t493); drop_Str(&_t493); });
     #line 26526 "vuc.vu"
     VU_AT(26526);
     #line 26526 "vuc.vu"
-    ({ vu_str _t517 = vu_str_lit("    int64_t e;\n", 15); vu_str_cat(&v_s, &_t517); drop_Str(&_t517); });
+    ({ vu_str _t496 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t496); drop_Str(&_t496); });
     #line 26527 "vuc.vu"
     VU_AT(26527);
     #line 26527 "vuc.vu"
-    ({ vu_str _t523 = ({ vu_str _t520 = {0}; vu_str_cat_bytes(&_t520, (const uint8_t *)"    if (m->nidx) { h = vu_mhash_", 32); ({ vu_str *_t521 = &(*v_m); vu_str_cat(&_t520, &(*_t521)); }); vu_str_cat_bytes(&_t520, (const uint8_t *)"(m, k); e = vu_mfindh_", 22); ({ vu_str *_t522 = &(*v_m); vu_str_cat(&_t520, &(*_t522)); }); vu_str_cat_bytes(&_t520, (const uint8_t *)"(m, k, h, &at); }\n", 18); _t520; }); vu_str_cat(&v_s, &_t523); drop_Str(&_t523); });
+    ({ vu_str _t499 = vu_str_lit("/* m[k] = m.get(k, d) + x and the like, with one lookup: the value's place, k added with d first when\n", 102); vu_str_cat(&v_s, &_t499); drop_Str(&_t499); });
     #line 26528 "vuc.vu"
     VU_AT(26528);
     #line 26528 "vuc.vu"
-    ({ vu_str _t528 = ({ vu_str _t526 = {0}; vu_str_cat_bytes(&_t526, (const uint8_t *)"    else e = vu_mfind_", 22); ({ vu_str *_t527 = &(*v_m); vu_str_cat(&_t526, &(*_t527)); }); vu_str_cat_bytes(&_t526, (const uint8_t *)"(m, k);\n", 8); _t526; }); vu_str_cat(&v_s, &_t528); drop_Str(&_t528); });
+    ({ vu_str _t502 = vu_str_lit("   it's missing (its key copied, or taken: then freed if the key was already there). */\n", 88); vu_str_cat(&v_s, &_t502); drop_Str(&_t502); });
     #line 26529 "vuc.vu"
     VU_AT(26529);
     #line 26529 "vuc.vu"
-    ({ vu_str _t531 = vu_str_lit("    if (e >= 0) { if (take) drop_Str(k);(void)take; return &m->ents[e].val; }\n", 78); vu_str_cat(&v_s, &_t531); drop_Str(&_t531); });
+    ({ vu_str _t511 = ({ vu_str _t505 = {0}; vu_str_cat_bytes(&_t505, (const uint8_t *)"static ", 7); ({ vu_str *_t506 = &(*v_vc); vu_str_cat(&_t505, &(*_t506)); }); vu_str_cat_bytes(&_t505, (const uint8_t *)" *vu_mslot_", 11); ({ vu_str *_t507 = &(*v_m); vu_str_cat(&_t505, &(*_t507)); }); vu_str_cat_bytes(&_t505, (const uint8_t *)"(", 1); ({ vu_str *_t508 = &(*v_m); vu_str_cat(&_t505, &(*_t508)); }); vu_str_cat_bytes(&_t505, (const uint8_t *)" *m, ", 5); ({ vu_str *_t509 = &(*v_kc); vu_str_cat(&_t505, &(*_t509)); }); vu_str_cat_bytes(&_t505, (const uint8_t *)" *k, ", 5); ({ vu_str *_t510 = &(*v_vc); vu_str_cat(&_t505, &(*_t510)); }); vu_str_cat_bytes(&_t505, (const uint8_t *)" d, bool take) {\n", 17); _t505; }); vu_str_cat(&v_s, &_t511); drop_Str(&_t511); });
     #line 26530 "vuc.vu"
     VU_AT(26530);
     #line 26530 "vuc.vu"
-    ({ vu_str _t536 = ({ vu_str _t534 = {0}; vu_str_cat_bytes(&_t534, (const uint8_t *)"    e = vu_madd_", 16); ({ vu_str *_t535 = &(*v_m); vu_str_cat(&_t534, &(*_t535)); }); vu_str_cat_bytes(&_t534, (const uint8_t *)"(m, k, h, at, take);\n", 21); _t534; }); vu_str_cat(&v_s, &_t536); drop_Str(&_t536); });
+    ({ vu_str _t514 = vu_str_lit("    uint64_t h = 0, at = 0;\n", 28); vu_str_cat(&v_s, &_t514); drop_Str(&_t514); });
     #line 26531 "vuc.vu"
     VU_AT(26531);
     #line 26531 "vuc.vu"
-    ({ vu_str _t539 = vu_str_lit("    m->ents[e].val = d;\n", 24); vu_str_cat(&v_s, &_t539); drop_Str(&_t539); });
+    ({ vu_str _t517 = vu_str_lit("    int64_t e;\n", 15); vu_str_cat(&v_s, &_t517); drop_Str(&_t517); });
     #line 26532 "vuc.vu"
     VU_AT(26532);
     #line 26532 "vuc.vu"
-    ({ vu_str _t542 = vu_str_lit("    return &m->ents[e].val;\n", 28); vu_str_cat(&v_s, &_t542); drop_Str(&_t542); });
+    ({ vu_str _t523 = ({ vu_str _t520 = {0}; vu_str_cat_bytes(&_t520, (const uint8_t *)"    if (m->nidx) { h = vu_mhash_", 32); ({ vu_str *_t521 = &(*v_m); vu_str_cat(&_t520, &(*_t521)); }); vu_str_cat_bytes(&_t520, (const uint8_t *)"(m, k); e = vu_mfindh_", 22); ({ vu_str *_t522 = &(*v_m); vu_str_cat(&_t520, &(*_t522)); }); vu_str_cat_bytes(&_t520, (const uint8_t *)"(m, k, h, &at); }\n", 18); _t520; }); vu_str_cat(&v_s, &_t523); drop_Str(&_t523); });
     #line 26533 "vuc.vu"
     VU_AT(26533);
     #line 26533 "vuc.vu"
-    ({ vu_str _t545 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t545); drop_Str(&_t545); });
+    ({ vu_str _t528 = ({ vu_str _t526 = {0}; vu_str_cat_bytes(&_t526, (const uint8_t *)"    else e = vu_mfind_", 22); ({ vu_str *_t527 = &(*v_m); vu_str_cat(&_t526, &(*_t527)); }); vu_str_cat_bytes(&_t526, (const uint8_t *)"(m, k);\n", 8); _t526; }); vu_str_cat(&v_s, &_t528); drop_Str(&_t528); });
     #line 26534 "vuc.vu"
     VU_AT(26534);
     #line 26534 "vuc.vu"
-    ({ vu_str _t551 = ({ vu_str _t548 = {0}; vu_str_cat_bytes(&_t548, (const uint8_t *)"static void vu_dropents_", 24); ({ vu_str *_t549 = &(*v_m); vu_str_cat(&_t548, &(*_t549)); }); vu_str_cat_bytes(&_t548, (const uint8_t *)"(ME_", 4); ({ vu_str *_t550 = &(*v_m); vu_str_cat(&_t548, &(*_t550)); }); vu_str_cat_bytes(&_t548, (const uint8_t *)" *ents, int64_t n) {\n", 21); _t548; }); vu_str_cat(&v_s, &_t551); drop_Str(&_t551); });
+    ({ vu_str _t531 = vu_str_lit("    if (e >= 0) { if (take) drop_Str(k);(void)take; return &m->ents[e].val; }\n", 78); vu_str_cat(&v_s, &_t531); drop_Str(&_t531); });
     #line 26535 "vuc.vu"
     VU_AT(26535);
     #line 26535 "vuc.vu"
-    ({ vu_str _t556 = ({ vu_str _t554 = {0}; vu_str_cat_bytes(&_t554, (const uint8_t *)"    for (int64_t i = 0; i < n; i++) { ME_", 41); ({ vu_str *_t555 = &(*v_m); vu_str_cat(&_t554, &(*_t555)); }); vu_str_cat_bytes(&_t554, (const uint8_t *)" *en = &ents[i]; if (!en->live) continue; drop_Str(&en->key);}\n", 63); _t554; }); vu_str_cat(&v_s, &_t556); drop_Str(&_t556); });
+    ({ vu_str _t536 = ({ vu_str _t534 = {0}; vu_str_cat_bytes(&_t534, (const uint8_t *)"    e = vu_madd_", 16); ({ vu_str *_t535 = &(*v_m); vu_str_cat(&_t534, &(*_t535)); }); vu_str_cat_bytes(&_t534, (const uint8_t *)"(m, k, h, at, take);\n", 21); _t534; }); vu_str_cat(&v_s, &_t536); drop_Str(&_t536); });
     #line 26536 "vuc.vu"
     VU_AT(26536);
     #line 26536 "vuc.vu"
-    ({ vu_str _t559 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t559); drop_Str(&_t559); });
+    ({ vu_str _t539 = vu_str_lit("    m->ents[e].val = d;\n", 24); vu_str_cat(&v_s, &_t539); drop_Str(&_t539); });
     #line 26537 "vuc.vu"
     VU_AT(26537);
     #line 26537 "vuc.vu"
-    ({ vu_str _t566 = ({ vu_str _t562 = {0}; vu_str_cat_bytes(&_t562, (const uint8_t *)"static void vu_freeents_", 24); ({ vu_str *_t563 = &(*v_m); vu_str_cat(&_t562, &(*_t563)); }); vu_str_cat_bytes(&_t562, (const uint8_t *)"(void *v, int64_t n) { vu_dropents_", 35); ({ vu_str *_t564 = &(*v_m); vu_str_cat(&_t562, &(*_t564)); }); vu_str_cat_bytes(&_t562, (const uint8_t *)"((ME_", 5); ({ vu_str *_t565 = &(*v_m); vu_str_cat(&_t562, &(*_t565)); }); vu_str_cat_bytes(&_t562, (const uint8_t *)" *)v, n); free(v); }\n", 21); _t562; }); vu_str_cat(&v_s, &_t566); drop_Str(&_t566); });
+    ({ vu_str _t542 = vu_str_lit("    return &m->ents[e].val;\n", 28); vu_str_cat(&v_s, &_t542); drop_Str(&_t542); });
     #line 26538 "vuc.vu"
     VU_AT(26538);
     #line 26538 "vuc.vu"
-    ({ vu_str _t572 = ({ vu_str _t569 = {0}; vu_str_cat_bytes(&_t569, (const uint8_t *)"static void drop_", 17); ({ vu_str *_t570 = &(*v_m); vu_str_cat(&_t569, &(*_t570)); }); vu_str_cat_bytes(&_t569, (const uint8_t *)"(", 1); ({ vu_str *_t571 = &(*v_m); vu_str_cat(&_t569, &(*_t571)); }); vu_str_cat_bytes(&_t569, (const uint8_t *)" *p) {\n", 7); _t569; }); vu_str_cat(&v_s, &_t572); drop_Str(&_t572); });
+    ({ vu_str _t545 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t545); drop_Str(&_t545); });
     #line 26539 "vuc.vu"
     VU_AT(26539);
     #line 26539 "vuc.vu"
-    ({ vu_str _t575 = vu_str_lit("    vu_lfree(p->idx, (size_t)p->nidx * sizeof(uint64_t));\n", 58); vu_str_cat(&v_s, &_t575); drop_Str(&_t575); });
+    ({ vu_str _t551 = ({ vu_str _t548 = {0}; vu_str_cat_bytes(&_t548, (const uint8_t *)"static void vu_dropents_", 24); ({ vu_str *_t549 = &(*v_m); vu_str_cat(&_t548, &(*_t549)); }); vu_str_cat_bytes(&_t548, (const uint8_t *)"(ME_", 4); ({ vu_str *_t550 = &(*v_m); vu_str_cat(&_t548, &(*_t550)); }); vu_str_cat_bytes(&_t548, (const uint8_t *)" *ents, int64_t n) {\n", 21); _t548; }); vu_str_cat(&v_s, &_t551); drop_Str(&_t551); });
     #line 26540 "vuc.vu"
     VU_AT(26540);
     #line 26540 "vuc.vu"
-    ({ vu_str _t578 = vu_str_lit("    if (!p->ents) return;\n", 26); vu_str_cat(&v_s, &_t578); drop_Str(&_t578); });
+    ({ vu_str _t556 = ({ vu_str _t554 = {0}; vu_str_cat_bytes(&_t554, (const uint8_t *)"    for (int64_t i = 0; i < n; i++) { ME_", 41); ({ vu_str *_t555 = &(*v_m); vu_str_cat(&_t554, &(*_t555)); }); vu_str_cat_bytes(&_t554, (const uint8_t *)" *en = &ents[i]; if (!en->live) continue; drop_Str(&en->key);}\n", 63); _t554; }); vu_str_cat(&v_s, &_t556); drop_Str(&_t556); });
     #line 26541 "vuc.vu"
     VU_AT(26541);
     #line 26541 "vuc.vu"
-    ({ vu_str _t584 = ({ vu_str _t581 = {0}; vu_str_cat_bytes(&_t581, (const uint8_t *)"    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) { vu_drop_depth++; vu_dropents_", 95); ({ vu_str *_t582 = &(*v_m); vu_str_cat(&_t581, &(*_t582)); }); vu_str_cat_bytes(&_t581, (const uint8_t *)"(p->ents, p->nents); vu_lfree(p->ents, (size_t)p->cap * sizeof(ME_", 66); ({ vu_str *_t583 = &(*v_m); vu_str_cat(&_t581, &(*_t583)); }); vu_str_cat_bytes(&_t581, (const uint8_t *)")); vu_drop_depth--; }\n", 23); _t581; }); vu_str_cat(&v_s, &_t584); drop_Str(&_t584); });
+    ({ vu_str _t559 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t559); drop_Str(&_t559); });
     #line 26542 "vuc.vu"
     VU_AT(26542);
     #line 26542 "vuc.vu"
-    ({ vu_str _t589 = ({ vu_str _t587 = {0}; vu_str_cat_bytes(&_t587, (const uint8_t *)"    else vu_defer(vu_freeents_", 30); ({ vu_str *_t588 = &(*v_m); vu_str_cat(&_t587, &(*_t588)); }); vu_str_cat_bytes(&_t587, (const uint8_t *)", p->ents, p->nents);\n", 22); _t587; }); vu_str_cat(&v_s, &_t589); drop_Str(&_t589); });
+    ({ vu_str _t566 = ({ vu_str _t562 = {0}; vu_str_cat_bytes(&_t562, (const uint8_t *)"static void vu_freeents_", 24); ({ vu_str *_t563 = &(*v_m); vu_str_cat(&_t562, &(*_t563)); }); vu_str_cat_bytes(&_t562, (const uint8_t *)"(void *v, int64_t n) { vu_dropents_", 35); ({ vu_str *_t564 = &(*v_m); vu_str_cat(&_t562, &(*_t564)); }); vu_str_cat_bytes(&_t562, (const uint8_t *)"((ME_", 5); ({ vu_str *_t565 = &(*v_m); vu_str_cat(&_t562, &(*_t565)); }); vu_str_cat_bytes(&_t562, (const uint8_t *)" *)v, n); free(v); }\n", 21); _t562; }); vu_str_cat(&v_s, &_t566); drop_Str(&_t566); });
     #line 26543 "vuc.vu"
     VU_AT(26543);
     #line 26543 "vuc.vu"
-    ({ vu_str _t592 = vu_str_lit("}", 1); vu_str_cat(&v_s, &_t592); drop_Str(&_t592); });
+    ({ vu_str _t572 = ({ vu_str _t569 = {0}; vu_str_cat_bytes(&_t569, (const uint8_t *)"static void drop_", 17); ({ vu_str *_t570 = &(*v_m); vu_str_cat(&_t569, &(*_t570)); }); vu_str_cat_bytes(&_t569, (const uint8_t *)"(", 1); ({ vu_str *_t571 = &(*v_m); vu_str_cat(&_t569, &(*_t571)); }); vu_str_cat_bytes(&_t569, (const uint8_t *)" *p) {\n", 7); _t569; }); vu_str_cat(&v_s, &_t572); drop_Str(&_t572); });
     #line 26544 "vuc.vu"
     VU_AT(26544);
     #line 26544 "vuc.vu"
+    ({ vu_str _t575 = vu_str_lit("    vu_lfree(p->idx, (size_t)p->nidx * sizeof(uint64_t));\n", 58); vu_str_cat(&v_s, &_t575); drop_Str(&_t575); });
+    #line 26545 "vuc.vu"
+    VU_AT(26545);
+    #line 26545 "vuc.vu"
+    ({ vu_str _t578 = vu_str_lit("    if (!p->ents) return;\n", 26); vu_str_cat(&v_s, &_t578); drop_Str(&_t578); });
+    #line 26546 "vuc.vu"
+    VU_AT(26546);
+    #line 26546 "vuc.vu"
+    ({ vu_str _t584 = ({ vu_str _t581 = {0}; vu_str_cat_bytes(&_t581, (const uint8_t *)"    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) { vu_drop_depth++; vu_dropents_", 95); ({ vu_str *_t582 = &(*v_m); vu_str_cat(&_t581, &(*_t582)); }); vu_str_cat_bytes(&_t581, (const uint8_t *)"(p->ents, p->nents); vu_lfree(p->ents, (size_t)p->cap * sizeof(ME_", 66); ({ vu_str *_t583 = &(*v_m); vu_str_cat(&_t581, &(*_t583)); }); vu_str_cat_bytes(&_t581, (const uint8_t *)")); vu_drop_depth--; }\n", 23); _t581; }); vu_str_cat(&v_s, &_t584); drop_Str(&_t584); });
+    #line 26547 "vuc.vu"
+    VU_AT(26547);
+    #line 26547 "vuc.vu"
+    ({ vu_str _t589 = ({ vu_str _t587 = {0}; vu_str_cat_bytes(&_t587, (const uint8_t *)"    else vu_defer(vu_freeents_", 30); ({ vu_str *_t588 = &(*v_m); vu_str_cat(&_t587, &(*_t588)); }); vu_str_cat_bytes(&_t587, (const uint8_t *)", p->ents, p->nents);\n", 22); _t587; }); vu_str_cat(&v_s, &_t589); drop_Str(&_t589); });
+    #line 26548 "vuc.vu"
+    VU_AT(26548);
+    #line 26548 "vuc.vu"
+    ({ vu_str _t592 = vu_str_lit("}", 1); vu_str_cat(&v_s, &_t592); drop_Str(&_t592); });
+    #line 26549 "vuc.vu"
+    VU_AT(26549);
+    #line 26549 "vuc.vu"
     {
-        #line 26544 "vuc.vu"
+        #line 26549 "vuc.vu"
         vu_str _t593 = VU_MV(v_s);
-        #line 26544 "vuc.vu"
+        #line 26549 "vuc.vu"
         return _t593;
-    #line 26544 "vuc.vu"
+    #line 26549 "vuc.vu"
     }
 }
 /* vu-part */
 VU_FN vu_str fn_map_code_so(vu_str *restrict v_m, vu_str *restrict v_kc, vu_str *restrict v_vc, vu_str *restrict v_vm) {
-    #line 26546 "vuc.vu"
+    #line 26551 "vuc.vu"
     VU_ENTER("map_code_so");
-    #line 26547 "vuc.vu"
-    VU_AT(26547);
-    #line 26547 "vuc.vu"
-    vu_str v_s = vu_str_lit("", 0);
-    #line 26548 "vuc.vu"
-    VU_AT(26548);
-    #line 26548 "vuc.vu"
-    ({ vu_str _t7 = ({ vu_str _t3 = {0}; vu_str_cat_bytes(&_t3, (const uint8_t *)"struct ME_", 10); ({ vu_str *_t4 = &(*v_m); vu_str_cat(&_t3, &(*_t4)); }); vu_str_cat_bytes(&_t3, (const uint8_t *)" { ", 3); ({ vu_str *_t5 = &(*v_kc); vu_str_cat(&_t3, &(*_t5)); }); vu_str_cat_bytes(&_t3, (const uint8_t *)" key; ", 6); ({ vu_str *_t6 = &(*v_vc); vu_str_cat(&_t3, &(*_t6)); }); vu_str_cat_bytes(&_t3, (const uint8_t *)" val; uint64_t hash; bool live; };\n", 35); _t3; }); vu_str_cat(&v_s, &_t7); drop_Str(&_t7); });
-    #line 26549 "vuc.vu"
-    VU_AT(26549);
-    #line 26549 "vuc.vu"
-    ({ vu_str _t10 = vu_str_lit("/* Small maps (up to VU_SMALL_MAP entries) have no index: a scan comparing keys beats hashing them.\n", 100); vu_str_cat(&v_s, &_t10); drop_Str(&_t10); });
-    #line 26550 "vuc.vu"
-    VU_AT(26550);
-    #line 26550 "vuc.vu"
-    ({ vu_str _t13 = vu_str_lit("   Bigger maps hash with a keyed multiply-mix (vu_fhash; SipHash once an insert's probe runs past\n", 98); vu_str_cat(&v_s, &_t13); drop_Str(&_t13); });
-    #line 26551 "vuc.vu"
-    VU_AT(26551);
-    #line 26551 "vuc.vu"
-    ({ vu_str _t16 = vu_str_lit("   VU_MPROBE slots, see vu_msip) and probe an index into the entries (linear probing). An index slot is 0\n", 106); vu_str_cat(&v_s, &_t16); drop_Str(&_t16); });
     #line 26552 "vuc.vu"
     VU_AT(26552);
     #line 26552 "vuc.vu"
-    ({ vu_str _t19 = vu_str_lit("   when empty, else the entry's number + 1 in its low 32 bits and the top 32 bits of the key's hash\n", 100); vu_str_cat(&v_s, &_t19); drop_Str(&_t19); });
+    vu_str v_s = vu_str_lit("", 0);
     #line 26553 "vuc.vu"
     VU_AT(26553);
     #line 26553 "vuc.vu"
-    ({ vu_str _t22 = vu_str_lit("   above them, so a probe passes over other keys without reading their entries. */\n", 83); vu_str_cat(&v_s, &_t22); drop_Str(&_t22); });
+    ({ vu_str _t7 = ({ vu_str _t3 = {0}; vu_str_cat_bytes(&_t3, (const uint8_t *)"struct ME_", 10); ({ vu_str *_t4 = &(*v_m); vu_str_cat(&_t3, &(*_t4)); }); vu_str_cat_bytes(&_t3, (const uint8_t *)" { ", 3); ({ vu_str *_t5 = &(*v_kc); vu_str_cat(&_t3, &(*_t5)); }); vu_str_cat_bytes(&_t3, (const uint8_t *)" key; ", 6); ({ vu_str *_t6 = &(*v_vc); vu_str_cat(&_t3, &(*_t6)); }); vu_str_cat_bytes(&_t3, (const uint8_t *)" val; uint64_t hash; bool live; };\n", 35); _t3; }); vu_str_cat(&v_s, &_t7); drop_Str(&_t7); });
     #line 26554 "vuc.vu"
     VU_AT(26554);
     #line 26554 "vuc.vu"
-    ({ vu_str _t29 = ({ vu_str _t25 = {0}; vu_str_cat_bytes(&_t25, (const uint8_t *)"static inline uint64_t vu_mhash_", 32); ({ vu_str *_t26 = &(*v_m); vu_str_cat(&_t25, &(*_t26)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)"(const ", 7); ({ vu_str *_t27 = &(*v_m); vu_str_cat(&_t25, &(*_t27)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t28 = &(*v_kc); vu_str_cat(&_t25, &(*_t28)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)" *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}\n", 97); _t25; }); vu_str_cat(&v_s, &_t29); drop_Str(&_t29); });
+    ({ vu_str _t10 = vu_str_lit("/* Small maps (up to VU_SMALL_MAP entries) have no index: a scan comparing keys beats hashing them.\n", 100); vu_str_cat(&v_s, &_t10); drop_Str(&_t10); });
     #line 26555 "vuc.vu"
     VU_AT(26555);
     #line 26555 "vuc.vu"
-    ({ vu_str _t32 = vu_str_lit("/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */\n", 93); vu_str_cat(&v_s, &_t32); drop_Str(&_t32); });
+    ({ vu_str _t13 = vu_str_lit("   Bigger maps hash with a keyed multiply-mix (vu_fhash; SipHash once an insert's probe runs past\n", 98); vu_str_cat(&v_s, &_t13); drop_Str(&_t13); });
     #line 26556 "vuc.vu"
     VU_AT(26556);
     #line 26556 "vuc.vu"
-    ({ vu_str _t39 = ({ vu_str _t35 = {0}; vu_str_cat_bytes(&_t35, (const uint8_t *)"static inline int64_t vu_mfindh_", 32); ({ vu_str *_t36 = &(*v_m); vu_str_cat(&_t35, &(*_t36)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)"(const ", 7); ({ vu_str *_t37 = &(*v_m); vu_str_cat(&_t35, &(*_t37)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t38 = &(*v_kc); vu_str_cat(&_t35, &(*_t38)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)" *k, uint64_t h, uint64_t *at) {\n", 33); _t35; }); vu_str_cat(&v_s, &_t39); drop_Str(&_t39); });
+    ({ vu_str _t16 = vu_str_lit("   VU_MPROBE slots, see vu_msip) and probe an index into the entries (linear probing). An index slot is 0\n", 106); vu_str_cat(&v_s, &_t16); drop_Str(&_t16); });
     #line 26557 "vuc.vu"
     VU_AT(26557);
     #line 26557 "vuc.vu"
-    ({ vu_str _t42 = vu_str_lit("    uint64_t mask = (uint64_t)m->nidx - 1, tag = h & 0xFFFFFFFF00000000ULL;\n", 76); vu_str_cat(&v_s, &_t42); drop_Str(&_t42); });
+    ({ vu_str _t19 = vu_str_lit("   when empty, else the entry's number + 1 in its low 32 bits and the top 32 bits of the key's hash\n", 100); vu_str_cat(&v_s, &_t19); drop_Str(&_t19); });
     #line 26558 "vuc.vu"
     VU_AT(26558);
     #line 26558 "vuc.vu"
-    ({ vu_str _t45 = vu_str_lit("    for (uint64_t i = h & mask;; i = (i + 1) & mask) {\n", 55); vu_str_cat(&v_s, &_t45); drop_Str(&_t45); });
+    ({ vu_str _t22 = vu_str_lit("   above them, so a probe passes over other keys without reading their entries. */\n", 83); vu_str_cat(&v_s, &_t22); drop_Str(&_t22); });
     #line 26559 "vuc.vu"
     VU_AT(26559);
     #line 26559 "vuc.vu"
-    ({ vu_str _t48 = vu_str_lit("        uint64_t s = m->idx[i];\n", 32); vu_str_cat(&v_s, &_t48); drop_Str(&_t48); });
+    ({ vu_str _t29 = ({ vu_str _t25 = {0}; vu_str_cat_bytes(&_t25, (const uint8_t *)"static inline uint64_t vu_mhash_", 32); ({ vu_str *_t26 = &(*v_m); vu_str_cat(&_t25, &(*_t26)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)"(const ", 7); ({ vu_str *_t27 = &(*v_m); vu_str_cat(&_t25, &(*_t27)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t28 = &(*v_kc); vu_str_cat(&_t25, &(*_t28)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)" *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}\n", 97); _t25; }); vu_str_cat(&v_s, &_t29); drop_Str(&_t29); });
     #line 26560 "vuc.vu"
     VU_AT(26560);
     #line 26560 "vuc.vu"
-    ({ vu_str _t51 = vu_str_lit("        if (s == 0) { *at = i; return -1; }\n", 44); vu_str_cat(&v_s, &_t51); drop_Str(&_t51); });
+    ({ vu_str _t32 = vu_str_lit("/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */\n", 93); vu_str_cat(&v_s, &_t32); drop_Str(&_t32); });
     #line 26561 "vuc.vu"
     VU_AT(26561);
     #line 26561 "vuc.vu"
-    ({ vu_str _t54 = vu_str_lit("        if ((s & 0xFFFFFFFF00000000ULL) != tag) continue;\n", 58); vu_str_cat(&v_s, &_t54); drop_Str(&_t54); });
+    ({ vu_str _t39 = ({ vu_str _t35 = {0}; vu_str_cat_bytes(&_t35, (const uint8_t *)"static inline int64_t vu_mfindh_", 32); ({ vu_str *_t36 = &(*v_m); vu_str_cat(&_t35, &(*_t36)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)"(const ", 7); ({ vu_str *_t37 = &(*v_m); vu_str_cat(&_t35, &(*_t37)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t38 = &(*v_kc); vu_str_cat(&_t35, &(*_t38)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)" *k, uint64_t h, uint64_t *at) {\n", 33); _t35; }); vu_str_cat(&v_s, &_t39); drop_Str(&_t39); });
     #line 26562 "vuc.vu"
     VU_AT(26562);
     #line 26562 "vuc.vu"
-    ({ vu_str _t57 = vu_str_lit("        int64_t e = (int64_t)(uint32_t)s - 1;\n", 46); vu_str_cat(&v_s, &_t57); drop_Str(&_t57); });
+    ({ vu_str _t42 = vu_str_lit("    uint64_t mask = (uint64_t)m->nidx - 1, tag = h & 0xFFFFFFFF00000000ULL;\n", 76); vu_str_cat(&v_s, &_t42); drop_Str(&_t42); });
     #line 26563 "vuc.vu"
     VU_AT(26563);
     #line 26563 "vuc.vu"
-    ({ vu_str _t62 = ({ vu_str _t60 = {0}; vu_str_cat_bytes(&_t60, (const uint8_t *)"        const ME_", 17); ({ vu_str *_t61 = &(*v_m); vu_str_cat(&_t60, &(*_t61)); }); vu_str_cat_bytes(&_t60, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t60; }); vu_str_cat(&v_s, &_t62); drop_Str(&_t62); });
+    ({ vu_str _t45 = vu_str_lit("    for (uint64_t i = h & mask;; i = (i + 1) & mask) {\n", 55); vu_str_cat(&v_s, &_t45); drop_Str(&_t45); });
     #line 26564 "vuc.vu"
     VU_AT(26564);
     #line 26564 "vuc.vu"
-    ({ vu_str _t65 = vu_str_lit("        if (en->live && en->hash == h && vu_str_eq(&en->key, k)) return e;\n", 75); vu_str_cat(&v_s, &_t65); drop_Str(&_t65); });
+    ({ vu_str _t48 = vu_str_lit("        uint64_t s = m->idx[i];\n", 32); vu_str_cat(&v_s, &_t48); drop_Str(&_t48); });
     #line 26565 "vuc.vu"
     VU_AT(26565);
     #line 26565 "vuc.vu"
-    ({ vu_str _t68 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t68); drop_Str(&_t68); });
+    ({ vu_str _t51 = vu_str_lit("        if (s == 0) { *at = i; return -1; }\n", 44); vu_str_cat(&v_s, &_t51); drop_Str(&_t51); });
     #line 26566 "vuc.vu"
     VU_AT(26566);
     #line 26566 "vuc.vu"
-    ({ vu_str _t71 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t71); drop_Str(&_t71); });
+    ({ vu_str _t54 = vu_str_lit("        if ((s & 0xFFFFFFFF00000000ULL) != tag) continue;\n", 58); vu_str_cat(&v_s, &_t54); drop_Str(&_t54); });
     #line 26567 "vuc.vu"
     VU_AT(26567);
     #line 26567 "vuc.vu"
-    ({ vu_str _t78 = ({ vu_str _t74 = {0}; vu_str_cat_bytes(&_t74, (const uint8_t *)"static int64_t vu_mfind_", 24); ({ vu_str *_t75 = &(*v_m); vu_str_cat(&_t74, &(*_t75)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)"(const ", 7); ({ vu_str *_t76 = &(*v_m); vu_str_cat(&_t74, &(*_t76)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t77 = &(*v_kc); vu_str_cat(&_t74, &(*_t77)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)" *k) {\n", 7); _t74; }); vu_str_cat(&v_s, &_t78); drop_Str(&_t78); });
+    ({ vu_str _t57 = vu_str_lit("        int64_t e = (int64_t)(uint32_t)s - 1;\n", 46); vu_str_cat(&v_s, &_t57); drop_Str(&_t57); });
     #line 26568 "vuc.vu"
     VU_AT(26568);
     #line 26568 "vuc.vu"
-    ({ vu_str _t81 = vu_str_lit("    if (!m->nidx) {\n", 20); vu_str_cat(&v_s, &_t81); drop_Str(&_t81); });
+    ({ vu_str _t62 = ({ vu_str _t60 = {0}; vu_str_cat_bytes(&_t60, (const uint8_t *)"        const ME_", 17); ({ vu_str *_t61 = &(*v_m); vu_str_cat(&_t60, &(*_t61)); }); vu_str_cat_bytes(&_t60, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t60; }); vu_str_cat(&v_s, &_t62); drop_Str(&_t62); });
     #line 26569 "vuc.vu"
     VU_AT(26569);
     #line 26569 "vuc.vu"
-    ({ vu_str _t84 = vu_str_lit("        for (int64_t i = 0; i < m->nents; i++) {\n", 49); vu_str_cat(&v_s, &_t84); drop_Str(&_t84); });
+    ({ vu_str _t65 = vu_str_lit("        if (en->live && en->hash == h && vu_str_eq(&en->key, k)) return e;\n", 75); vu_str_cat(&v_s, &_t65); drop_Str(&_t65); });
     #line 26570 "vuc.vu"
     VU_AT(26570);
     #line 26570 "vuc.vu"
-    ({ vu_str _t89 = ({ vu_str _t87 = {0}; vu_str_cat_bytes(&_t87, (const uint8_t *)"            const ME_", 21); ({ vu_str *_t88 = &(*v_m); vu_str_cat(&_t87, &(*_t88)); }); vu_str_cat_bytes(&_t87, (const uint8_t *)" *en = &m->ents[i];\n", 20); _t87; }); vu_str_cat(&v_s, &_t89); drop_Str(&_t89); });
+    ({ vu_str _t68 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t68); drop_Str(&_t68); });
     #line 26571 "vuc.vu"
     VU_AT(26571);
     #line 26571 "vuc.vu"
-    ({ vu_str _t92 = vu_str_lit("            if (en->live && (vu_str_eq(&en->key, k))) return i;\n", 64); vu_str_cat(&v_s, &_t92); drop_Str(&_t92); });
+    ({ vu_str _t71 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t71); drop_Str(&_t71); });
     #line 26572 "vuc.vu"
     VU_AT(26572);
     #line 26572 "vuc.vu"
-    ({ vu_str _t95 = vu_str_lit("        }\n", 10); vu_str_cat(&v_s, &_t95); drop_Str(&_t95); });
+    ({ vu_str _t78 = ({ vu_str _t74 = {0}; vu_str_cat_bytes(&_t74, (const uint8_t *)"static int64_t vu_mfind_", 24); ({ vu_str *_t75 = &(*v_m); vu_str_cat(&_t74, &(*_t75)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)"(const ", 7); ({ vu_str *_t76 = &(*v_m); vu_str_cat(&_t74, &(*_t76)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t77 = &(*v_kc); vu_str_cat(&_t74, &(*_t77)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)" *k) {\n", 7); _t74; }); vu_str_cat(&v_s, &_t78); drop_Str(&_t78); });
     #line 26573 "vuc.vu"
     VU_AT(26573);
     #line 26573 "vuc.vu"
-    ({ vu_str _t98 = vu_str_lit("        return -1;\n", 19); vu_str_cat(&v_s, &_t98); drop_Str(&_t98); });
+    ({ vu_str _t81 = vu_str_lit("    if (!m->nidx) {\n", 20); vu_str_cat(&v_s, &_t81); drop_Str(&_t81); });
     #line 26574 "vuc.vu"
     VU_AT(26574);
     #line 26574 "vuc.vu"
-    ({ vu_str _t101 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t101); drop_Str(&_t101); });
+    ({ vu_str _t84 = vu_str_lit("        for (int64_t i = 0; i < m->nents; i++) {\n", 49); vu_str_cat(&v_s, &_t84); drop_Str(&_t84); });
     #line 26575 "vuc.vu"
     VU_AT(26575);
     #line 26575 "vuc.vu"
-    ({ vu_str _t104 = vu_str_lit("    uint64_t at;\n", 17); vu_str_cat(&v_s, &_t104); drop_Str(&_t104); });
+    ({ vu_str _t89 = ({ vu_str _t87 = {0}; vu_str_cat_bytes(&_t87, (const uint8_t *)"            const ME_", 21); ({ vu_str *_t88 = &(*v_m); vu_str_cat(&_t87, &(*_t88)); }); vu_str_cat_bytes(&_t87, (const uint8_t *)" *en = &m->ents[i];\n", 20); _t87; }); vu_str_cat(&v_s, &_t89); drop_Str(&_t89); });
     #line 26576 "vuc.vu"
     VU_AT(26576);
     #line 26576 "vuc.vu"
-    ({ vu_str _t110 = ({ vu_str _t107 = {0}; vu_str_cat_bytes(&_t107, (const uint8_t *)"    return vu_mfindh_", 21); ({ vu_str *_t108 = &(*v_m); vu_str_cat(&_t107, &(*_t108)); }); vu_str_cat_bytes(&_t107, (const uint8_t *)"(m, k, vu_mhash_", 16); ({ vu_str *_t109 = &(*v_m); vu_str_cat(&_t107, &(*_t109)); }); vu_str_cat_bytes(&_t107, (const uint8_t *)"(m, k), &at);\n", 14); _t107; }); vu_str_cat(&v_s, &_t110); drop_Str(&_t110); });
+    ({ vu_str _t92 = vu_str_lit("            if (en->live && (vu_str_eq(&en->key, k))) return i;\n", 64); vu_str_cat(&v_s, &_t92); drop_Str(&_t92); });
     #line 26577 "vuc.vu"
     VU_AT(26577);
     #line 26577 "vuc.vu"
-    ({ vu_str _t113 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t113); drop_Str(&_t113); });
+    ({ vu_str _t95 = vu_str_lit("        }\n", 10); vu_str_cat(&v_s, &_t95); drop_Str(&_t95); });
     #line 26578 "vuc.vu"
     VU_AT(26578);
     #line 26578 "vuc.vu"
-    ({ vu_str _t119 = ({ vu_str _t116 = {0}; vu_str_cat_bytes(&_t116, (const uint8_t *)"static void vu_mindex_", 22); ({ vu_str *_t117 = &(*v_m); vu_str_cat(&_t116, &(*_t117)); }); vu_str_cat_bytes(&_t116, (const uint8_t *)"(", 1); ({ vu_str *_t118 = &(*v_m); vu_str_cat(&_t116, &(*_t118)); }); vu_str_cat_bytes(&_t116, (const uint8_t *)" *m, int64_t want) {\n", 21); _t116; }); vu_str_cat(&v_s, &_t119); drop_Str(&_t119); });
+    ({ vu_str _t98 = vu_str_lit("        return -1;\n", 19); vu_str_cat(&v_s, &_t98); drop_Str(&_t98); });
     #line 26579 "vuc.vu"
     VU_AT(26579);
     #line 26579 "vuc.vu"
-    ({ vu_str _t122 = vu_str_lit("    int64_t j = 0;\n", 19); vu_str_cat(&v_s, &_t122); drop_Str(&_t122); });
+    ({ vu_str _t101 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t101); drop_Str(&_t101); });
     #line 26580 "vuc.vu"
     VU_AT(26580);
     #line 26580 "vuc.vu"
-    ({ vu_str _t125 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) if (m->ents[i].live) m->ents[j++] = m->ents[i];\n", 91); vu_str_cat(&v_s, &_t125); drop_Str(&_t125); });
+    ({ vu_str _t104 = vu_str_lit("    uint64_t at;\n", 17); vu_str_cat(&v_s, &_t104); drop_Str(&_t104); });
     #line 26581 "vuc.vu"
     VU_AT(26581);
     #line 26581 "vuc.vu"
-    ({ vu_str _t128 = vu_str_lit("    m->nents = j;\n", 18); vu_str_cat(&v_s, &_t128); drop_Str(&_t128); });
+    ({ vu_str _t110 = ({ vu_str _t107 = {0}; vu_str_cat_bytes(&_t107, (const uint8_t *)"    return vu_mfindh_", 21); ({ vu_str *_t108 = &(*v_m); vu_str_cat(&_t107, &(*_t108)); }); vu_str_cat_bytes(&_t107, (const uint8_t *)"(m, k, vu_mhash_", 16); ({ vu_str *_t109 = &(*v_m); vu_str_cat(&_t107, &(*_t109)); }); vu_str_cat_bytes(&_t107, (const uint8_t *)"(m, k), &at);\n", 14); _t107; }); vu_str_cat(&v_s, &_t110); drop_Str(&_t110); });
     #line 26582 "vuc.vu"
     VU_AT(26582);
     #line 26582 "vuc.vu"
-    ({ vu_str _t131 = vu_str_lit("    int64_t n = 8;\n", 19); vu_str_cat(&v_s, &_t131); drop_Str(&_t131); });
+    ({ vu_str _t113 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t113); drop_Str(&_t113); });
     #line 26583 "vuc.vu"
     VU_AT(26583);
     #line 26583 "vuc.vu"
-    ({ vu_str _t134 = vu_str_lit("    while (n < want) { if (n > INT64_MAX / 16) vu_oom(); n *= 2; }\n", 67); vu_str_cat(&v_s, &_t134); drop_Str(&_t134); });
+    ({ vu_str _t119 = ({ vu_str _t116 = {0}; vu_str_cat_bytes(&_t116, (const uint8_t *)"static void vu_mindex_", 22); ({ vu_str *_t117 = &(*v_m); vu_str_cat(&_t116, &(*_t117)); }); vu_str_cat_bytes(&_t116, (const uint8_t *)"(", 1); ({ vu_str *_t118 = &(*v_m); vu_str_cat(&_t116, &(*_t118)); }); vu_str_cat_bytes(&_t116, (const uint8_t *)" *m, int64_t want) {\n", 21); _t116; }); vu_str_cat(&v_s, &_t119); drop_Str(&_t119); });
     #line 26584 "vuc.vu"
     VU_AT(26584);
     #line 26584 "vuc.vu"
-    ({ vu_str _t137 = vu_str_lit("    vu_lfree(m->idx, (size_t)m->nidx * sizeof(uint64_t));\n", 58); vu_str_cat(&v_s, &_t137); drop_Str(&_t137); });
+    ({ vu_str _t122 = vu_str_lit("    int64_t j = 0;\n", 19); vu_str_cat(&v_s, &_t122); drop_Str(&_t122); });
     #line 26585 "vuc.vu"
     VU_AT(26585);
     #line 26585 "vuc.vu"
-    ({ vu_str _t140 = vu_str_lit("    m->idx = (uint64_t *)vu_lalloc((size_t)n * sizeof(uint64_t));\n", 66); vu_str_cat(&v_s, &_t140); drop_Str(&_t140); });
+    ({ vu_str _t125 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) if (m->ents[i].live) m->ents[j++] = m->ents[i];\n", 91); vu_str_cat(&v_s, &_t125); drop_Str(&_t125); });
     #line 26586 "vuc.vu"
     VU_AT(26586);
     #line 26586 "vuc.vu"
-    ({ vu_str _t143 = vu_str_lit("    memset(m->idx, 0, (size_t)n * sizeof(uint64_t));\n", 53); vu_str_cat(&v_s, &_t143); drop_Str(&_t143); });
+    ({ vu_str _t128 = vu_str_lit("    m->nents = j;\n", 18); vu_str_cat(&v_s, &_t128); drop_Str(&_t128); });
     #line 26587 "vuc.vu"
     VU_AT(26587);
     #line 26587 "vuc.vu"
-    ({ vu_str _t146 = vu_str_lit("    m->nidx = n;\n", 17); vu_str_cat(&v_s, &_t146); drop_Str(&_t146); });
+    ({ vu_str _t131 = vu_str_lit("    int64_t n = 8;\n", 19); vu_str_cat(&v_s, &_t131); drop_Str(&_t131); });
     #line 26588 "vuc.vu"
     VU_AT(26588);
     #line 26588 "vuc.vu"
-    ({ vu_str _t149 = vu_str_lit("    uint64_t mask = (uint64_t)n - 1;\n", 37); vu_str_cat(&v_s, &_t149); drop_Str(&_t149); });
+    ({ vu_str _t134 = vu_str_lit("    while (n < want) { if (n > INT64_MAX / 16) vu_oom(); n *= 2; }\n", 67); vu_str_cat(&v_s, &_t134); drop_Str(&_t134); });
     #line 26589 "vuc.vu"
     VU_AT(26589);
     #line 26589 "vuc.vu"
-    ({ vu_str _t152 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) {\n", 45); vu_str_cat(&v_s, &_t152); drop_Str(&_t152); });
+    ({ vu_str _t137 = vu_str_lit("    vu_lfree(m->idx, (size_t)m->nidx * sizeof(uint64_t));\n", 58); vu_str_cat(&v_s, &_t137); drop_Str(&_t137); });
     #line 26590 "vuc.vu"
     VU_AT(26590);
     #line 26590 "vuc.vu"
-    ({ vu_str _t155 = vu_str_lit("        uint64_t h = m->ents[i].hash;\n", 38); vu_str_cat(&v_s, &_t155); drop_Str(&_t155); });
+    ({ vu_str _t140 = vu_str_lit("    m->idx = (uint64_t *)vu_lalloc((size_t)n * sizeof(uint64_t));\n", 66); vu_str_cat(&v_s, &_t140); drop_Str(&_t140); });
     #line 26591 "vuc.vu"
     VU_AT(26591);
     #line 26591 "vuc.vu"
-    ({ vu_str _t158 = vu_str_lit("        uint64_t s = h & mask;\n", 31); vu_str_cat(&v_s, &_t158); drop_Str(&_t158); });
+    ({ vu_str _t143 = vu_str_lit("    memset(m->idx, 0, (size_t)n * sizeof(uint64_t));\n", 53); vu_str_cat(&v_s, &_t143); drop_Str(&_t143); });
     #line 26592 "vuc.vu"
     VU_AT(26592);
     #line 26592 "vuc.vu"
-    ({ vu_str _t161 = vu_str_lit("        while (m->idx[s]) s = (s + 1) & mask;\n", 46); vu_str_cat(&v_s, &_t161); drop_Str(&_t161); });
+    ({ vu_str _t146 = vu_str_lit("    m->nidx = n;\n", 17); vu_str_cat(&v_s, &_t146); drop_Str(&_t146); });
     #line 26593 "vuc.vu"
     VU_AT(26593);
     #line 26593 "vuc.vu"
-    ({ vu_str _t164 = vu_str_lit("        m->idx[s] = (h & 0xFFFFFFFF00000000ULL) | (uint64_t)(i + 1);\n", 69); vu_str_cat(&v_s, &_t164); drop_Str(&_t164); });
+    ({ vu_str _t149 = vu_str_lit("    uint64_t mask = (uint64_t)n - 1;\n", 37); vu_str_cat(&v_s, &_t149); drop_Str(&_t149); });
     #line 26594 "vuc.vu"
     VU_AT(26594);
     #line 26594 "vuc.vu"
-    ({ vu_str _t167 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t167); drop_Str(&_t167); });
+    ({ vu_str _t152 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) {\n", 45); vu_str_cat(&v_s, &_t152); drop_Str(&_t152); });
     #line 26595 "vuc.vu"
     VU_AT(26595);
     #line 26595 "vuc.vu"
-    ({ vu_str _t170 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t170); drop_Str(&_t170); });
+    ({ vu_str _t155 = vu_str_lit("        uint64_t h = m->ents[i].hash;\n", 38); vu_str_cat(&v_s, &_t155); drop_Str(&_t155); });
     #line 26596 "vuc.vu"
     VU_AT(26596);
     #line 26596 "vuc.vu"
-    ({ vu_str _t176 = ({ vu_str _t173 = {0}; vu_str_cat_bytes(&_t173, (const uint8_t *)"static void vu_mbig_", 20); ({ vu_str *_t174 = &(*v_m); vu_str_cat(&_t173, &(*_t174)); }); vu_str_cat_bytes(&_t173, (const uint8_t *)"(", 1); ({ vu_str *_t175 = &(*v_m); vu_str_cat(&_t173, &(*_t175)); }); vu_str_cat_bytes(&_t173, (const uint8_t *)" *m) {\n", 7); _t173; }); vu_str_cat(&v_s, &_t176); drop_Str(&_t176); });
+    ({ vu_str _t158 = vu_str_lit("        uint64_t s = h & mask;\n", 31); vu_str_cat(&v_s, &_t158); drop_Str(&_t158); });
     #line 26597 "vuc.vu"
     VU_AT(26597);
     #line 26597 "vuc.vu"
-    ({ vu_str _t179 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) {\n", 45); vu_str_cat(&v_s, &_t179); drop_Str(&_t179); });
+    ({ vu_str _t161 = vu_str_lit("        while (m->idx[s]) s = (s + 1) & mask;\n", 46); vu_str_cat(&v_s, &_t161); drop_Str(&_t161); });
     #line 26598 "vuc.vu"
     VU_AT(26598);
     #line 26598 "vuc.vu"
-    ({ vu_str _t184 = ({ vu_str _t182 = {0}; vu_str_cat_bytes(&_t182, (const uint8_t *)"        ME_", 11); ({ vu_str *_t183 = &(*v_m); vu_str_cat(&_t182, &(*_t183)); }); vu_str_cat_bytes(&_t182, (const uint8_t *)" *en = &m->ents[i];\n", 20); _t182; }); vu_str_cat(&v_s, &_t184); drop_Str(&_t184); });
+    ({ vu_str _t164 = vu_str_lit("        m->idx[s] = (h & 0xFFFFFFFF00000000ULL) | (uint64_t)(i + 1);\n", 69); vu_str_cat(&v_s, &_t164); drop_Str(&_t164); });
     #line 26599 "vuc.vu"
     VU_AT(26599);
     #line 26599 "vuc.vu"
-    ({ vu_str _t187 = vu_str_lit("        if (!en->live) continue;\n", 33); vu_str_cat(&v_s, &_t187); drop_Str(&_t187); });
+    ({ vu_str _t167 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t167); drop_Str(&_t167); });
     #line 26600 "vuc.vu"
     VU_AT(26600);
     #line 26600 "vuc.vu"
-    ({ vu_str _t192 = ({ vu_str _t190 = {0}; vu_str_cat_bytes(&_t190, (const uint8_t *)"        en->hash = vu_mhash_", 28); ({ vu_str *_t191 = &(*v_m); vu_str_cat(&_t190, &(*_t191)); }); vu_str_cat_bytes(&_t190, (const uint8_t *)"(m, &en->key);\n", 15); _t190; }); vu_str_cat(&v_s, &_t192); drop_Str(&_t192); });
+    ({ vu_str _t170 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t170); drop_Str(&_t170); });
     #line 26601 "vuc.vu"
     VU_AT(26601);
     #line 26601 "vuc.vu"
-    ({ vu_str _t195 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t195); drop_Str(&_t195); });
+    ({ vu_str _t176 = ({ vu_str _t173 = {0}; vu_str_cat_bytes(&_t173, (const uint8_t *)"static void vu_mbig_", 20); ({ vu_str *_t174 = &(*v_m); vu_str_cat(&_t173, &(*_t174)); }); vu_str_cat_bytes(&_t173, (const uint8_t *)"(", 1); ({ vu_str *_t175 = &(*v_m); vu_str_cat(&_t173, &(*_t175)); }); vu_str_cat_bytes(&_t173, (const uint8_t *)" *m) {\n", 7); _t173; }); vu_str_cat(&v_s, &_t176); drop_Str(&_t176); });
     #line 26602 "vuc.vu"
     VU_AT(26602);
     #line 26602 "vuc.vu"
-    ({ vu_str _t200 = ({ vu_str _t198 = {0}; vu_str_cat_bytes(&_t198, (const uint8_t *)"    vu_mindex_", 14); ({ vu_str *_t199 = &(*v_m); vu_str_cat(&_t198, &(*_t199)); }); vu_str_cat_bytes(&_t198, (const uint8_t *)"(m, (m->live + 1) * 2);\n", 24); _t198; }); vu_str_cat(&v_s, &_t200); drop_Str(&_t200); });
+    ({ vu_str _t179 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) {\n", 45); vu_str_cat(&v_s, &_t179); drop_Str(&_t179); });
     #line 26603 "vuc.vu"
     VU_AT(26603);
     #line 26603 "vuc.vu"
-    ({ vu_str _t203 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t203); drop_Str(&_t203); });
+    ({ vu_str _t184 = ({ vu_str _t182 = {0}; vu_str_cat_bytes(&_t182, (const uint8_t *)"        ME_", 11); ({ vu_str *_t183 = &(*v_m); vu_str_cat(&_t182, &(*_t183)); }); vu_str_cat_bytes(&_t182, (const uint8_t *)" *en = &m->ents[i];\n", 20); _t182; }); vu_str_cat(&v_s, &_t184); drop_Str(&_t184); });
     #line 26604 "vuc.vu"
     VU_AT(26604);
     #line 26604 "vuc.vu"
-    ({ vu_str _t206 = vu_str_lit("/* A probe that long means keys chosen to collide under vu_fhash (or very bad luck): the map\n", 93); vu_str_cat(&v_s, &_t206); drop_Str(&_t206); });
+    ({ vu_str _t187 = vu_str_lit("        if (!en->live) continue;\n", 33); vu_str_cat(&v_s, &_t187); drop_Str(&_t187); });
     #line 26605 "vuc.vu"
     VU_AT(26605);
     #line 26605 "vuc.vu"
-    ({ vu_str _t209 = vu_str_lit("   hashes every key again with SipHash, keyed and made for this, from then on. */\n", 82); vu_str_cat(&v_s, &_t209); drop_Str(&_t209); });
+    ({ vu_str _t192 = ({ vu_str _t190 = {0}; vu_str_cat_bytes(&_t190, (const uint8_t *)"        en->hash = vu_mhash_", 28); ({ vu_str *_t191 = &(*v_m); vu_str_cat(&_t190, &(*_t191)); }); vu_str_cat_bytes(&_t190, (const uint8_t *)"(m, &en->key);\n", 15); _t190; }); vu_str_cat(&v_s, &_t192); drop_Str(&_t192); });
     #line 26606 "vuc.vu"
     VU_AT(26606);
     #line 26606 "vuc.vu"
-    ({ vu_str _t215 = ({ vu_str _t212 = {0}; vu_str_cat_bytes(&_t212, (const uint8_t *)"static void vu_msip_", 20); ({ vu_str *_t213 = &(*v_m); vu_str_cat(&_t212, &(*_t213)); }); vu_str_cat_bytes(&_t212, (const uint8_t *)"(", 1); ({ vu_str *_t214 = &(*v_m); vu_str_cat(&_t212, &(*_t214)); }); vu_str_cat_bytes(&_t212, (const uint8_t *)" *m) {\n", 7); _t212; }); vu_str_cat(&v_s, &_t215); drop_Str(&_t215); });
+    ({ vu_str _t195 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t195); drop_Str(&_t195); });
     #line 26607 "vuc.vu"
     VU_AT(26607);
     #line 26607 "vuc.vu"
-    ({ vu_str _t218 = vu_str_lit("    m->sip = true;\n", 19); vu_str_cat(&v_s, &_t218); drop_Str(&_t218); });
+    ({ vu_str _t200 = ({ vu_str _t198 = {0}; vu_str_cat_bytes(&_t198, (const uint8_t *)"    vu_mindex_", 14); ({ vu_str *_t199 = &(*v_m); vu_str_cat(&_t198, &(*_t199)); }); vu_str_cat_bytes(&_t198, (const uint8_t *)"(m, (m->live + 1) * 2);\n", 24); _t198; }); vu_str_cat(&v_s, &_t200); drop_Str(&_t200); });
     #line 26608 "vuc.vu"
     VU_AT(26608);
     #line 26608 "vuc.vu"
-    ({ vu_str _t221 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) {\n", 45); vu_str_cat(&v_s, &_t221); drop_Str(&_t221); });
+    ({ vu_str _t203 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t203); drop_Str(&_t203); });
     #line 26609 "vuc.vu"
     VU_AT(26609);
     #line 26609 "vuc.vu"
-    ({ vu_str _t226 = ({ vu_str _t224 = {0}; vu_str_cat_bytes(&_t224, (const uint8_t *)"        ME_", 11); ({ vu_str *_t225 = &(*v_m); vu_str_cat(&_t224, &(*_t225)); }); vu_str_cat_bytes(&_t224, (const uint8_t *)" *en = &m->ents[i];\n", 20); _t224; }); vu_str_cat(&v_s, &_t226); drop_Str(&_t226); });
+    ({ vu_str _t206 = vu_str_lit("/* A probe that long means keys chosen to collide under vu_fhash (or very bad luck): the map\n", 93); vu_str_cat(&v_s, &_t206); drop_Str(&_t206); });
     #line 26610 "vuc.vu"
     VU_AT(26610);
     #line 26610 "vuc.vu"
-    ({ vu_str _t229 = vu_str_lit("        if (en->live) en->hash = vu_siphash(en->key.data, (size_t)en->key.len);\n", 80); vu_str_cat(&v_s, &_t229); drop_Str(&_t229); });
+    ({ vu_str _t209 = vu_str_lit("   hashes every key again with SipHash, keyed and made for this, from then on. */\n", 82); vu_str_cat(&v_s, &_t209); drop_Str(&_t209); });
     #line 26611 "vuc.vu"
     VU_AT(26611);
     #line 26611 "vuc.vu"
-    ({ vu_str _t232 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t232); drop_Str(&_t232); });
+    ({ vu_str _t215 = ({ vu_str _t212 = {0}; vu_str_cat_bytes(&_t212, (const uint8_t *)"static void vu_msip_", 20); ({ vu_str *_t213 = &(*v_m); vu_str_cat(&_t212, &(*_t213)); }); vu_str_cat_bytes(&_t212, (const uint8_t *)"(", 1); ({ vu_str *_t214 = &(*v_m); vu_str_cat(&_t212, &(*_t214)); }); vu_str_cat_bytes(&_t212, (const uint8_t *)" *m) {\n", 7); _t212; }); vu_str_cat(&v_s, &_t215); drop_Str(&_t215); });
     #line 26612 "vuc.vu"
     VU_AT(26612);
     #line 26612 "vuc.vu"
-    ({ vu_str _t237 = ({ vu_str _t235 = {0}; vu_str_cat_bytes(&_t235, (const uint8_t *)"    vu_mindex_", 14); ({ vu_str *_t236 = &(*v_m); vu_str_cat(&_t235, &(*_t236)); }); vu_str_cat_bytes(&_t235, (const uint8_t *)"(m, (m->live + 1) * 2);\n", 24); _t235; }); vu_str_cat(&v_s, &_t237); drop_Str(&_t237); });
+    ({ vu_str _t218 = vu_str_lit("    m->sip = true;\n", 19); vu_str_cat(&v_s, &_t218); drop_Str(&_t218); });
     #line 26613 "vuc.vu"
     VU_AT(26613);
     #line 26613 "vuc.vu"
-    ({ vu_str _t240 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t240); drop_Str(&_t240); });
+    ({ vu_str _t221 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) {\n", 45); vu_str_cat(&v_s, &_t221); drop_Str(&_t221); });
     #line 26614 "vuc.vu"
     VU_AT(26614);
     #line 26614 "vuc.vu"
-    ({ vu_str _t243 = vu_str_lit("/* A new entry for k (not in the map; hash h, and *at the empty slot its probe ended on when the map\n", 101); vu_str_cat(&v_s, &_t243); drop_Str(&_t243); });
+    ({ vu_str _t226 = ({ vu_str _t224 = {0}; vu_str_cat_bytes(&_t224, (const uint8_t *)"        ME_", 11); ({ vu_str *_t225 = &(*v_m); vu_str_cat(&_t224, &(*_t225)); }); vu_str_cat_bytes(&_t224, (const uint8_t *)" *en = &m->ents[i];\n", 20); _t224; }); vu_str_cat(&v_s, &_t226); drop_Str(&_t226); });
     #line 26615 "vuc.vu"
     VU_AT(26615);
     #line 26615 "vuc.vu"
-    ({ vu_str _t246 = vu_str_lit("   has an index), its key copied or (take) taken; returns its number. */\n", 73); vu_str_cat(&v_s, &_t246); drop_Str(&_t246); });
+    ({ vu_str _t229 = vu_str_lit("        if (en->live) en->hash = vu_siphash(en->key.data, (size_t)en->key.len);\n", 80); vu_str_cat(&v_s, &_t229); drop_Str(&_t229); });
     #line 26616 "vuc.vu"
     VU_AT(26616);
     #line 26616 "vuc.vu"
-    ({ vu_str _t253 = ({ vu_str _t249 = {0}; vu_str_cat_bytes(&_t249, (const uint8_t *)"static int64_t vu_madd_", 23); ({ vu_str *_t250 = &(*v_m); vu_str_cat(&_t249, &(*_t250)); }); vu_str_cat_bytes(&_t249, (const uint8_t *)"(", 1); ({ vu_str *_t251 = &(*v_m); vu_str_cat(&_t249, &(*_t251)); }); vu_str_cat_bytes(&_t249, (const uint8_t *)" *m, ", 5); ({ vu_str *_t252 = &(*v_kc); vu_str_cat(&_t249, &(*_t252)); }); vu_str_cat_bytes(&_t249, (const uint8_t *)" *k, uint64_t h, uint64_t at, bool take) {\n", 43); _t249; }); vu_str_cat(&v_s, &_t253); drop_Str(&_t253); });
+    ({ vu_str _t232 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t232); drop_Str(&_t232); });
     #line 26617 "vuc.vu"
     VU_AT(26617);
     #line 26617 "vuc.vu"
-    ({ vu_str _t256 = vu_str_lit("    bool probe = false;\n", 24); vu_str_cat(&v_s, &_t256); drop_Str(&_t256); });
+    ({ vu_str _t237 = ({ vu_str _t235 = {0}; vu_str_cat_bytes(&_t235, (const uint8_t *)"    vu_mindex_", 14); ({ vu_str *_t236 = &(*v_m); vu_str_cat(&_t235, &(*_t236)); }); vu_str_cat_bytes(&_t235, (const uint8_t *)"(m, (m->live + 1) * 2);\n", 24); _t235; }); vu_str_cat(&v_s, &_t237); drop_Str(&_t237); });
     #line 26618 "vuc.vu"
     VU_AT(26618);
     #line 26618 "vuc.vu"
-    ({ vu_str _t259 = vu_str_lit("    if (!m->nidx) {\n", 20); vu_str_cat(&v_s, &_t259); drop_Str(&_t259); });
+    ({ vu_str _t240 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t240); drop_Str(&_t240); });
     #line 26619 "vuc.vu"
     VU_AT(26619);
     #line 26619 "vuc.vu"
-    ({ vu_str _t265 = ({ vu_str _t262 = {0}; vu_str_cat_bytes(&_t262, (const uint8_t *)"        if (m->nents >= VU_SMALL_MAP) { vu_mbig_", 48); ({ vu_str *_t263 = &(*v_m); vu_str_cat(&_t262, &(*_t263)); }); vu_str_cat_bytes(&_t262, (const uint8_t *)"(m); h = vu_mhash_", 18); ({ vu_str *_t264 = &(*v_m); vu_str_cat(&_t262, &(*_t264)); }); vu_str_cat_bytes(&_t262, (const uint8_t *)"(m, k); probe = true; }\n", 24); _t262; }); vu_str_cat(&v_s, &_t265); drop_Str(&_t265); });
+    ({ vu_str _t243 = vu_str_lit("/* A new entry for k (not in the map; hash h, and *at the empty slot its probe ended on when the map\n", 101); vu_str_cat(&v_s, &_t243); drop_Str(&_t243); });
     #line 26620 "vuc.vu"
     VU_AT(26620);
     #line 26620 "vuc.vu"
-    ({ vu_str _t270 = ({ vu_str _t268 = {0}; vu_str_cat_bytes(&_t268, (const uint8_t *)"    } else if ((m->nents + 1) * 4 > m->nidx * 3) { vu_mindex_", 61); ({ vu_str *_t269 = &(*v_m); vu_str_cat(&_t268, &(*_t269)); }); vu_str_cat_bytes(&_t268, (const uint8_t *)"(m, (m->live + 1) * 2); probe = true; }\n", 40); _t268; }); vu_str_cat(&v_s, &_t270); drop_Str(&_t270); });
+    ({ vu_str _t246 = vu_str_lit("   has an index), its key copied or (take) taken; returns its number. */\n", 73); vu_str_cat(&v_s, &_t246); drop_Str(&_t246); });
     #line 26621 "vuc.vu"
     VU_AT(26621);
     #line 26621 "vuc.vu"
-    ({ vu_str _t273 = vu_str_lit("    if (m->nents >= (int64_t)UINT32_MAX - 1) vu_oom();   /* (the index holds an entry's number + 1 in 32 bits) */\n", 114); vu_str_cat(&v_s, &_t273); drop_Str(&_t273); });
+    ({ vu_str _t253 = ({ vu_str _t249 = {0}; vu_str_cat_bytes(&_t249, (const uint8_t *)"static int64_t vu_madd_", 23); ({ vu_str *_t250 = &(*v_m); vu_str_cat(&_t249, &(*_t250)); }); vu_str_cat_bytes(&_t249, (const uint8_t *)"(", 1); ({ vu_str *_t251 = &(*v_m); vu_str_cat(&_t249, &(*_t251)); }); vu_str_cat_bytes(&_t249, (const uint8_t *)" *m, ", 5); ({ vu_str *_t252 = &(*v_kc); vu_str_cat(&_t249, &(*_t252)); }); vu_str_cat_bytes(&_t249, (const uint8_t *)" *k, uint64_t h, uint64_t at, bool take) {\n", 43); _t249; }); vu_str_cat(&v_s, &_t253); drop_Str(&_t253); });
     #line 26622 "vuc.vu"
     VU_AT(26622);
     #line 26622 "vuc.vu"
-    ({ vu_str _t276 = vu_str_lit("    if (m->nents == m->cap) {\n", 30); vu_str_cat(&v_s, &_t276); drop_Str(&_t276); });
+    ({ vu_str _t256 = vu_str_lit("    bool probe = false;\n", 24); vu_str_cat(&v_s, &_t256); drop_Str(&_t256); });
     #line 26623 "vuc.vu"
     VU_AT(26623);
     #line 26623 "vuc.vu"
-    ({ vu_str _t281 = ({ vu_str _t279 = {0}; vu_str_cat_bytes(&_t279, (const uint8_t *)"        if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_", 55); ({ vu_str *_t280 = &(*v_m); vu_str_cat(&_t279, &(*_t280)); }); vu_str_cat_bytes(&_t279, (const uint8_t *)") / 2)) vu_oom();\n", 18); _t279; }); vu_str_cat(&v_s, &_t281); drop_Str(&_t281); });
+    ({ vu_str _t259 = vu_str_lit("    if (!m->nidx) {\n", 20); vu_str_cat(&v_s, &_t259); drop_Str(&_t259); });
     #line 26624 "vuc.vu"
     VU_AT(26624);
     #line 26624 "vuc.vu"
-    ({ vu_str _t284 = vu_str_lit("        /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */\n", 108); vu_str_cat(&v_s, &_t284); drop_Str(&_t284); });
+    ({ vu_str _t265 = ({ vu_str _t262 = {0}; vu_str_cat_bytes(&_t262, (const uint8_t *)"        if (m->nents >= VU_SMALL_MAP) { vu_mbig_", 48); ({ vu_str *_t263 = &(*v_m); vu_str_cat(&_t262, &(*_t263)); }); vu_str_cat_bytes(&_t262, (const uint8_t *)"(m); h = vu_mhash_", 18); ({ vu_str *_t264 = &(*v_m); vu_str_cat(&_t262, &(*_t264)); }); vu_str_cat_bytes(&_t262, (const uint8_t *)"(m, k); probe = true; }\n", 24); _t262; }); vu_str_cat(&v_s, &_t265); drop_Str(&_t265); });
     #line 26625 "vuc.vu"
     VU_AT(26625);
     #line 26625 "vuc.vu"
-    ({ vu_str _t287 = vu_str_lit("        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;\n", 78); vu_str_cat(&v_s, &_t287); drop_Str(&_t287); });
+    ({ vu_str _t270 = ({ vu_str _t268 = {0}; vu_str_cat_bytes(&_t268, (const uint8_t *)"    } else if ((m->nents + 1) * 4 > m->nidx * 3) { vu_mindex_", 61); ({ vu_str *_t269 = &(*v_m); vu_str_cat(&_t268, &(*_t269)); }); vu_str_cat_bytes(&_t268, (const uint8_t *)"(m, (m->live + 1) * 2); probe = true; }\n", 40); _t268; }); vu_str_cat(&v_s, &_t270); drop_Str(&_t270); });
     #line 26626 "vuc.vu"
     VU_AT(26626);
     #line 26626 "vuc.vu"
-    ({ vu_str _t296 = ({ vu_str _t290 = {0}; vu_str_cat_bytes(&_t290, (const uint8_t *)"        ME_", 11); ({ vu_str *_t291 = &(*v_m); vu_str_cat(&_t290, &(*_t291)); }); vu_str_cat_bytes(&_t290, (const uint8_t *)" *d = (ME_", 10); ({ vu_str *_t292 = &(*v_m); vu_str_cat(&_t290, &(*_t292)); }); vu_str_cat_bytes(&_t290, (const uint8_t *)" *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_", 48); ({ vu_str *_t293 = &(*v_m); vu_str_cat(&_t290, &(*_t293)); }); vu_str_cat_bytes(&_t290, (const uint8_t *)"), (size_t)c * sizeof(ME_", 25); ({ vu_str *_t294 = &(*v_m); vu_str_cat(&_t290, &(*_t294)); }); vu_str_cat_bytes(&_t290, (const uint8_t *)"), (size_t)m->nents * sizeof(ME_", 32); ({ vu_str *_t295 = &(*v_m); vu_str_cat(&_t290, &(*_t295)); }); vu_str_cat_bytes(&_t290, (const uint8_t *)"));\n", 4); _t290; }); vu_str_cat(&v_s, &_t296); drop_Str(&_t296); });
+    ({ vu_str _t273 = vu_str_lit("    if (m->nents >= (int64_t)UINT32_MAX - 1) vu_oom();   /* (the index holds an entry's number + 1 in 32 bits) */\n", 114); vu_str_cat(&v_s, &_t273); drop_Str(&_t273); });
     #line 26627 "vuc.vu"
     VU_AT(26627);
     #line 26627 "vuc.vu"
-    ({ vu_str _t299 = vu_str_lit("        m->ents = d;\n", 21); vu_str_cat(&v_s, &_t299); drop_Str(&_t299); });
+    ({ vu_str _t276 = vu_str_lit("    if (m->nents == m->cap) {\n", 30); vu_str_cat(&v_s, &_t276); drop_Str(&_t276); });
     #line 26628 "vuc.vu"
     VU_AT(26628);
     #line 26628 "vuc.vu"
-    ({ vu_str _t302 = vu_str_lit("        m->cap = c;\n", 20); vu_str_cat(&v_s, &_t302); drop_Str(&_t302); });
+    ({ vu_str _t281 = ({ vu_str _t279 = {0}; vu_str_cat_bytes(&_t279, (const uint8_t *)"        if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_", 55); ({ vu_str *_t280 = &(*v_m); vu_str_cat(&_t279, &(*_t280)); }); vu_str_cat_bytes(&_t279, (const uint8_t *)") / 2)) vu_oom();\n", 18); _t279; }); vu_str_cat(&v_s, &_t281); drop_Str(&_t281); });
     #line 26629 "vuc.vu"
     VU_AT(26629);
     #line 26629 "vuc.vu"
-    ({ vu_str _t305 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t305); drop_Str(&_t305); });
+    ({ vu_str _t284 = vu_str_lit("        /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */\n", 108); vu_str_cat(&v_s, &_t284); drop_Str(&_t284); });
     #line 26630 "vuc.vu"
     VU_AT(26630);
     #line 26630 "vuc.vu"
-    ({ vu_str _t308 = vu_str_lit("    int64_t e = m->nents;\n", 26); vu_str_cat(&v_s, &_t308); drop_Str(&_t308); });
+    ({ vu_str _t287 = vu_str_lit("        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;\n", 78); vu_str_cat(&v_s, &_t287); drop_Str(&_t287); });
     #line 26631 "vuc.vu"
     VU_AT(26631);
     #line 26631 "vuc.vu"
-    ({ vu_str _t313 = ({ vu_str _t311 = {0}; vu_str_cat_bytes(&_t311, (const uint8_t *)"    ME_", 7); ({ vu_str *_t312 = &(*v_m); vu_str_cat(&_t311, &(*_t312)); }); vu_str_cat_bytes(&_t311, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t311; }); vu_str_cat(&v_s, &_t313); drop_Str(&_t313); });
+    ({ vu_str _t296 = ({ vu_str _t290 = {0}; vu_str_cat_bytes(&_t290, (const uint8_t *)"        ME_", 11); ({ vu_str *_t291 = &(*v_m); vu_str_cat(&_t290, &(*_t291)); }); vu_str_cat_bytes(&_t290, (const uint8_t *)" *d = (ME_", 10); ({ vu_str *_t292 = &(*v_m); vu_str_cat(&_t290, &(*_t292)); }); vu_str_cat_bytes(&_t290, (const uint8_t *)" *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_", 48); ({ vu_str *_t293 = &(*v_m); vu_str_cat(&_t290, &(*_t293)); }); vu_str_cat_bytes(&_t290, (const uint8_t *)"), (size_t)c * sizeof(ME_", 25); ({ vu_str *_t294 = &(*v_m); vu_str_cat(&_t290, &(*_t294)); }); vu_str_cat_bytes(&_t290, (const uint8_t *)"), (size_t)m->nents * sizeof(ME_", 32); ({ vu_str *_t295 = &(*v_m); vu_str_cat(&_t290, &(*_t295)); }); vu_str_cat_bytes(&_t290, (const uint8_t *)"));\n", 4); _t290; }); vu_str_cat(&v_s, &_t296); drop_Str(&_t296); });
     #line 26632 "vuc.vu"
     VU_AT(26632);
     #line 26632 "vuc.vu"
-    ({ vu_str _t316 = vu_str_lit("    en->key = take ? *k : vu_str_dup(k); en->hash = m->nidx ? h : 0;en->live = true;\n", 85); vu_str_cat(&v_s, &_t316); drop_Str(&_t316); });
+    ({ vu_str _t299 = vu_str_lit("        m->ents = d;\n", 21); vu_str_cat(&v_s, &_t299); drop_Str(&_t299); });
     #line 26633 "vuc.vu"
     VU_AT(26633);
     #line 26633 "vuc.vu"
-    ({ vu_str _t319 = vu_str_lit("    m->nents++;\n", 16); vu_str_cat(&v_s, &_t319); drop_Str(&_t319); });
+    ({ vu_str _t302 = vu_str_lit("        m->cap = c;\n", 20); vu_str_cat(&v_s, &_t302); drop_Str(&_t302); });
     #line 26634 "vuc.vu"
     VU_AT(26634);
     #line 26634 "vuc.vu"
-    ({ vu_str _t322 = vu_str_lit("    m->live++;\n", 15); vu_str_cat(&v_s, &_t322); drop_Str(&_t322); });
+    ({ vu_str _t305 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t305); drop_Str(&_t305); });
     #line 26635 "vuc.vu"
     VU_AT(26635);
     #line 26635 "vuc.vu"
-    ({ vu_str _t325 = vu_str_lit("    if (m->nidx) {\n", 19); vu_str_cat(&v_s, &_t325); drop_Str(&_t325); });
+    ({ vu_str _t308 = vu_str_lit("    int64_t e = m->nents;\n", 26); vu_str_cat(&v_s, &_t308); drop_Str(&_t308); });
     #line 26636 "vuc.vu"
     VU_AT(26636);
     #line 26636 "vuc.vu"
-    ({ vu_str _t328 = vu_str_lit("        uint64_t mask = (uint64_t)m->nidx - 1;\n", 47); vu_str_cat(&v_s, &_t328); drop_Str(&_t328); });
+    ({ vu_str _t313 = ({ vu_str _t311 = {0}; vu_str_cat_bytes(&_t311, (const uint8_t *)"    ME_", 7); ({ vu_str *_t312 = &(*v_m); vu_str_cat(&_t311, &(*_t312)); }); vu_str_cat_bytes(&_t311, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t311; }); vu_str_cat(&v_s, &_t313); drop_Str(&_t313); });
     #line 26637 "vuc.vu"
     VU_AT(26637);
     #line 26637 "vuc.vu"
-    ({ vu_str _t331 = vu_str_lit("        if (probe) { at = h & mask; while (m->idx[at]) at = (at + 1) & mask; }\n", 79); vu_str_cat(&v_s, &_t331); drop_Str(&_t331); });
+    ({ vu_str _t316 = vu_str_lit("    en->key = take ? *k : vu_str_dup(k); en->hash = m->nidx ? h : 0;en->live = true;\n", 85); vu_str_cat(&v_s, &_t316); drop_Str(&_t316); });
     #line 26638 "vuc.vu"
     VU_AT(26638);
     #line 26638 "vuc.vu"
-    ({ vu_str _t334 = vu_str_lit("        m->idx[at] = (h & 0xFFFFFFFF00000000ULL) | (uint64_t)(e + 1);\n", 70); vu_str_cat(&v_s, &_t334); drop_Str(&_t334); });
+    ({ vu_str _t319 = vu_str_lit("    m->nents++;\n", 16); vu_str_cat(&v_s, &_t319); drop_Str(&_t319); });
     #line 26639 "vuc.vu"
     VU_AT(26639);
     #line 26639 "vuc.vu"
-    ({ vu_str _t339 = ({ vu_str _t337 = {0}; vu_str_cat_bytes(&_t337, (const uint8_t *)"        if (!m->sip && ((at - (h & mask)) & mask) > VU_MPROBE) { vu_msip_", 73); ({ vu_str *_t338 = &(*v_m); vu_str_cat(&_t337, &(*_t338)); }); vu_str_cat_bytes(&_t337, (const uint8_t *)"(m); e = m->nents - 1; }   /* (the new entry is the last) */\n", 61); _t337; }); vu_str_cat(&v_s, &_t339); drop_Str(&_t339); });
+    ({ vu_str _t322 = vu_str_lit("    m->live++;\n", 15); vu_str_cat(&v_s, &_t322); drop_Str(&_t322); });
     #line 26640 "vuc.vu"
     VU_AT(26640);
     #line 26640 "vuc.vu"
-    ({ vu_str _t342 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t342); drop_Str(&_t342); });
+    ({ vu_str _t325 = vu_str_lit("    if (m->nidx) {\n", 19); vu_str_cat(&v_s, &_t325); drop_Str(&_t325); });
     #line 26641 "vuc.vu"
     VU_AT(26641);
     #line 26641 "vuc.vu"
-    ({ vu_str _t345 = vu_str_lit("    return e;\n", 14); vu_str_cat(&v_s, &_t345); drop_Str(&_t345); });
+    ({ vu_str _t328 = vu_str_lit("        uint64_t mask = (uint64_t)m->nidx - 1;\n", 47); vu_str_cat(&v_s, &_t328); drop_Str(&_t328); });
     #line 26642 "vuc.vu"
     VU_AT(26642);
     #line 26642 "vuc.vu"
-    ({ vu_str _t348 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t348); drop_Str(&_t348); });
+    ({ vu_str _t331 = vu_str_lit("        if (probe) { at = h & mask; while (m->idx[at]) at = (at + 1) & mask; }\n", 79); vu_str_cat(&v_s, &_t331); drop_Str(&_t331); });
     #line 26643 "vuc.vu"
     VU_AT(26643);
     #line 26643 "vuc.vu"
-    ({ vu_str _t356 = ({ vu_str _t351 = {0}; vu_str_cat_bytes(&_t351, (const uint8_t *)"static void vu_mput_", 20); ({ vu_str *_t352 = &(*v_m); vu_str_cat(&_t351, &(*_t352)); }); vu_str_cat_bytes(&_t351, (const uint8_t *)"(", 1); ({ vu_str *_t353 = &(*v_m); vu_str_cat(&_t351, &(*_t353)); }); vu_str_cat_bytes(&_t351, (const uint8_t *)" *m, ", 5); ({ vu_str *_t354 = &(*v_kc); vu_str_cat(&_t351, &(*_t354)); }); vu_str_cat_bytes(&_t351, (const uint8_t *)" *k, ", 5); ({ vu_str *_t355 = &(*v_vc); vu_str_cat(&_t351, &(*_t355)); }); vu_str_cat_bytes(&_t351, (const uint8_t *)" v, bool take) {\n", 17); _t351; }); vu_str_cat(&v_s, &_t356); drop_Str(&_t356); });
+    ({ vu_str _t334 = vu_str_lit("        m->idx[at] = (h & 0xFFFFFFFF00000000ULL) | (uint64_t)(e + 1);\n", 70); vu_str_cat(&v_s, &_t334); drop_Str(&_t334); });
     #line 26644 "vuc.vu"
     VU_AT(26644);
     #line 26644 "vuc.vu"
-    ({ vu_str _t359 = vu_str_lit("    uint64_t h = 0, at = 0;\n", 28); vu_str_cat(&v_s, &_t359); drop_Str(&_t359); });
+    ({ vu_str _t339 = ({ vu_str _t337 = {0}; vu_str_cat_bytes(&_t337, (const uint8_t *)"        if (!m->sip && ((at - (h & mask)) & mask) > VU_MPROBE) { vu_msip_", 73); ({ vu_str *_t338 = &(*v_m); vu_str_cat(&_t337, &(*_t338)); }); vu_str_cat_bytes(&_t337, (const uint8_t *)"(m); e = m->nents - 1; }   /* (the new entry is the last) */\n", 61); _t337; }); vu_str_cat(&v_s, &_t339); drop_Str(&_t339); });
     #line 26645 "vuc.vu"
     VU_AT(26645);
     #line 26645 "vuc.vu"
-    ({ vu_str _t362 = vu_str_lit("    int64_t e;\n", 15); vu_str_cat(&v_s, &_t362); drop_Str(&_t362); });
+    ({ vu_str _t342 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t342); drop_Str(&_t342); });
     #line 26646 "vuc.vu"
     VU_AT(26646);
     #line 26646 "vuc.vu"
-    ({ vu_str _t368 = ({ vu_str _t365 = {0}; vu_str_cat_bytes(&_t365, (const uint8_t *)"    if (m->nidx) { h = vu_mhash_", 32); ({ vu_str *_t366 = &(*v_m); vu_str_cat(&_t365, &(*_t366)); }); vu_str_cat_bytes(&_t365, (const uint8_t *)"(m, k); e = vu_mfindh_", 22); ({ vu_str *_t367 = &(*v_m); vu_str_cat(&_t365, &(*_t367)); }); vu_str_cat_bytes(&_t365, (const uint8_t *)"(m, k, h, &at); }\n", 18); _t365; }); vu_str_cat(&v_s, &_t368); drop_Str(&_t368); });
+    ({ vu_str _t345 = vu_str_lit("    return e;\n", 14); vu_str_cat(&v_s, &_t345); drop_Str(&_t345); });
     #line 26647 "vuc.vu"
     VU_AT(26647);
     #line 26647 "vuc.vu"
-    ({ vu_str _t373 = ({ vu_str _t371 = {0}; vu_str_cat_bytes(&_t371, (const uint8_t *)"    else e = vu_mfind_", 22); ({ vu_str *_t372 = &(*v_m); vu_str_cat(&_t371, &(*_t372)); }); vu_str_cat_bytes(&_t371, (const uint8_t *)"(m, k);\n", 8); _t371; }); vu_str_cat(&v_s, &_t373); drop_Str(&_t373); });
+    ({ vu_str _t348 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t348); drop_Str(&_t348); });
     #line 26648 "vuc.vu"
     VU_AT(26648);
     #line 26648 "vuc.vu"
-    ({ vu_str _t379 = ({ vu_str _t376 = {0}; vu_str_cat_bytes(&_t376, (const uint8_t *)"    if (e >= 0) { ME_", 21); ({ vu_str *_t377 = &(*v_m); vu_str_cat(&_t376, &(*_t377)); }); vu_str_cat_bytes(&_t376, (const uint8_t *)" *en = &m->ents[e]; drop_", 25); ({ vu_str *_t378 = &(*v_vm); vu_str_cat(&_t376, &(*_t378)); }); vu_str_cat_bytes(&_t376, (const uint8_t *)"(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }\n", 68); _t376; }); vu_str_cat(&v_s, &_t379); drop_Str(&_t379); });
+    ({ vu_str _t356 = ({ vu_str _t351 = {0}; vu_str_cat_bytes(&_t351, (const uint8_t *)"static void vu_mput_", 20); ({ vu_str *_t352 = &(*v_m); vu_str_cat(&_t351, &(*_t352)); }); vu_str_cat_bytes(&_t351, (const uint8_t *)"(", 1); ({ vu_str *_t353 = &(*v_m); vu_str_cat(&_t351, &(*_t353)); }); vu_str_cat_bytes(&_t351, (const uint8_t *)" *m, ", 5); ({ vu_str *_t354 = &(*v_kc); vu_str_cat(&_t351, &(*_t354)); }); vu_str_cat_bytes(&_t351, (const uint8_t *)" *k, ", 5); ({ vu_str *_t355 = &(*v_vc); vu_str_cat(&_t351, &(*_t355)); }); vu_str_cat_bytes(&_t351, (const uint8_t *)" v, bool take) {\n", 17); _t351; }); vu_str_cat(&v_s, &_t356); drop_Str(&_t356); });
     #line 26649 "vuc.vu"
     VU_AT(26649);
     #line 26649 "vuc.vu"
-    ({ vu_str _t384 = ({ vu_str _t382 = {0}; vu_str_cat_bytes(&_t382, (const uint8_t *)"    e = vu_madd_", 16); ({ vu_str *_t383 = &(*v_m); vu_str_cat(&_t382, &(*_t383)); }); vu_str_cat_bytes(&_t382, (const uint8_t *)"(m, k, h, at, take);\n", 21); _t382; }); vu_str_cat(&v_s, &_t384); drop_Str(&_t384); });
+    ({ vu_str _t359 = vu_str_lit("    uint64_t h = 0, at = 0;\n", 28); vu_str_cat(&v_s, &_t359); drop_Str(&_t359); });
     #line 26650 "vuc.vu"
     VU_AT(26650);
     #line 26650 "vuc.vu"
-    ({ vu_str _t387 = vu_str_lit("    m->ents[e].val = v;\n", 24); vu_str_cat(&v_s, &_t387); drop_Str(&_t387); });
+    ({ vu_str _t362 = vu_str_lit("    int64_t e;\n", 15); vu_str_cat(&v_s, &_t362); drop_Str(&_t362); });
     #line 26651 "vuc.vu"
     VU_AT(26651);
     #line 26651 "vuc.vu"
-    ({ vu_str _t390 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t390); drop_Str(&_t390); });
+    ({ vu_str _t368 = ({ vu_str _t365 = {0}; vu_str_cat_bytes(&_t365, (const uint8_t *)"    if (m->nidx) { h = vu_mhash_", 32); ({ vu_str *_t366 = &(*v_m); vu_str_cat(&_t365, &(*_t366)); }); vu_str_cat_bytes(&_t365, (const uint8_t *)"(m, k); e = vu_mfindh_", 22); ({ vu_str *_t367 = &(*v_m); vu_str_cat(&_t365, &(*_t367)); }); vu_str_cat_bytes(&_t365, (const uint8_t *)"(m, k, h, &at); }\n", 18); _t365; }); vu_str_cat(&v_s, &_t368); drop_Str(&_t368); });
     #line 26652 "vuc.vu"
     VU_AT(26652);
     #line 26652 "vuc.vu"
-    ({ vu_str _t400 = ({ vu_str _t393 = {0}; vu_str_cat_bytes(&_t393, (const uint8_t *)"static void vu_mset_", 20); ({ vu_str *_t394 = &(*v_m); vu_str_cat(&_t393, &(*_t394)); }); vu_str_cat_bytes(&_t393, (const uint8_t *)"(", 1); ({ vu_str *_t395 = &(*v_m); vu_str_cat(&_t393, &(*_t395)); }); vu_str_cat_bytes(&_t393, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t396 = &(*v_kc); vu_str_cat(&_t393, &(*_t396)); }); vu_str_cat_bytes(&_t393, (const uint8_t *)" *k, ", 5); ({ vu_str *_t397 = &(*v_vc); vu_str_cat(&_t393, &(*_t397)); }); vu_str_cat_bytes(&_t393, (const uint8_t *)" v, int line) { (void)line; vu_mput_", 36); ({ vu_str *_t398 = &(*v_m); vu_str_cat(&_t393, &(*_t398)); }); vu_str_cat_bytes(&_t393, (const uint8_t *)"(m, (", 5); ({ vu_str *_t399 = &(*v_kc); vu_str_cat(&_t393, &(*_t399)); }); vu_str_cat_bytes(&_t393, (const uint8_t *)" *)k, v, false); }\n", 19); _t393; }); vu_str_cat(&v_s, &_t400); drop_Str(&_t400); });
+    ({ vu_str _t373 = ({ vu_str _t371 = {0}; vu_str_cat_bytes(&_t371, (const uint8_t *)"    else e = vu_mfind_", 22); ({ vu_str *_t372 = &(*v_m); vu_str_cat(&_t371, &(*_t372)); }); vu_str_cat_bytes(&_t371, (const uint8_t *)"(m, k);\n", 8); _t371; }); vu_str_cat(&v_s, &_t373); drop_Str(&_t373); });
     #line 26653 "vuc.vu"
     VU_AT(26653);
     #line 26653 "vuc.vu"
-    ({ vu_str _t403 = vu_str_lit("/* Takes ownership of *k: the map keeps it, or frees it if the key was already there. */\n", 89); vu_str_cat(&v_s, &_t403); drop_Str(&_t403); });
+    ({ vu_str _t379 = ({ vu_str _t376 = {0}; vu_str_cat_bytes(&_t376, (const uint8_t *)"    if (e >= 0) { ME_", 21); ({ vu_str *_t377 = &(*v_m); vu_str_cat(&_t376, &(*_t377)); }); vu_str_cat_bytes(&_t376, (const uint8_t *)" *en = &m->ents[e]; drop_", 25); ({ vu_str *_t378 = &(*v_vm); vu_str_cat(&_t376, &(*_t378)); }); vu_str_cat_bytes(&_t376, (const uint8_t *)"(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }\n", 68); _t376; }); vu_str_cat(&v_s, &_t379); drop_Str(&_t379); });
     #line 26654 "vuc.vu"
     VU_AT(26654);
     #line 26654 "vuc.vu"
-    ({ vu_str _t412 = ({ vu_str _t406 = {0}; vu_str_cat_bytes(&_t406, (const uint8_t *)"static void vu_mtake_", 21); ({ vu_str *_t407 = &(*v_m); vu_str_cat(&_t406, &(*_t407)); }); vu_str_cat_bytes(&_t406, (const uint8_t *)"(", 1); ({ vu_str *_t408 = &(*v_m); vu_str_cat(&_t406, &(*_t408)); }); vu_str_cat_bytes(&_t406, (const uint8_t *)" *m, ", 5); ({ vu_str *_t409 = &(*v_kc); vu_str_cat(&_t406, &(*_t409)); }); vu_str_cat_bytes(&_t406, (const uint8_t *)" *k, ", 5); ({ vu_str *_t410 = &(*v_vc); vu_str_cat(&_t406, &(*_t410)); }); vu_str_cat_bytes(&_t406, (const uint8_t *)" v, int line) { (void)line; vu_mput_", 36); ({ vu_str *_t411 = &(*v_m); vu_str_cat(&_t406, &(*_t411)); }); vu_str_cat_bytes(&_t406, (const uint8_t *)"(m, k, v, true); }\n", 19); _t406; }); vu_str_cat(&v_s, &_t412); drop_Str(&_t412); });
+    ({ vu_str _t384 = ({ vu_str _t382 = {0}; vu_str_cat_bytes(&_t382, (const uint8_t *)"    e = vu_madd_", 16); ({ vu_str *_t383 = &(*v_m); vu_str_cat(&_t382, &(*_t383)); }); vu_str_cat_bytes(&_t382, (const uint8_t *)"(m, k, h, at, take);\n", 21); _t382; }); vu_str_cat(&v_s, &_t384); drop_Str(&_t384); });
     #line 26655 "vuc.vu"
     VU_AT(26655);
     #line 26655 "vuc.vu"
-    ({ vu_str _t420 = ({ vu_str _t415 = {0}; vu_str_cat_bytes(&_t415, (const uint8_t *)"static ", 7); ({ vu_str *_t416 = &(*v_vc); vu_str_cat(&_t415, &(*_t416)); }); vu_str_cat_bytes(&_t415, (const uint8_t *)" *vu_mget_", 10); ({ vu_str *_t417 = &(*v_m); vu_str_cat(&_t415, &(*_t417)); }); vu_str_cat_bytes(&_t415, (const uint8_t *)"(", 1); ({ vu_str *_t418 = &(*v_m); vu_str_cat(&_t415, &(*_t418)); }); vu_str_cat_bytes(&_t415, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t419 = &(*v_kc); vu_str_cat(&_t415, &(*_t419)); }); vu_str_cat_bytes(&_t415, (const uint8_t *)" *k, int line) {\n", 17); _t415; }); vu_str_cat(&v_s, &_t420); drop_Str(&_t420); });
+    ({ vu_str _t387 = vu_str_lit("    m->ents[e].val = v;\n", 24); vu_str_cat(&v_s, &_t387); drop_Str(&_t387); });
     #line 26656 "vuc.vu"
     VU_AT(26656);
     #line 26656 "vuc.vu"
-    ({ vu_str _t425 = ({ vu_str _t423 = {0}; vu_str_cat_bytes(&_t423, (const uint8_t *)"    int64_t e = vu_mfind_", 25); ({ vu_str *_t424 = &(*v_m); vu_str_cat(&_t423, &(*_t424)); }); vu_str_cat_bytes(&_t423, (const uint8_t *)"(m, k);\n", 8); _t423; }); vu_str_cat(&v_s, &_t425); drop_Str(&_t425); });
+    ({ vu_str _t390 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t390); drop_Str(&_t390); });
     #line 26657 "vuc.vu"
     VU_AT(26657);
     #line 26657 "vuc.vu"
-    ({ vu_str _t428 = vu_str_lit("    if (e < 0) vu_fail(line, \"key not found in map\");\n", 54); vu_str_cat(&v_s, &_t428); drop_Str(&_t428); });
+    ({ vu_str _t400 = ({ vu_str _t393 = {0}; vu_str_cat_bytes(&_t393, (const uint8_t *)"static void vu_mset_", 20); ({ vu_str *_t394 = &(*v_m); vu_str_cat(&_t393, &(*_t394)); }); vu_str_cat_bytes(&_t393, (const uint8_t *)"(", 1); ({ vu_str *_t395 = &(*v_m); vu_str_cat(&_t393, &(*_t395)); }); vu_str_cat_bytes(&_t393, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t396 = &(*v_kc); vu_str_cat(&_t393, &(*_t396)); }); vu_str_cat_bytes(&_t393, (const uint8_t *)" *k, ", 5); ({ vu_str *_t397 = &(*v_vc); vu_str_cat(&_t393, &(*_t397)); }); vu_str_cat_bytes(&_t393, (const uint8_t *)" v, int line) { (void)line; vu_mput_", 36); ({ vu_str *_t398 = &(*v_m); vu_str_cat(&_t393, &(*_t398)); }); vu_str_cat_bytes(&_t393, (const uint8_t *)"(m, (", 5); ({ vu_str *_t399 = &(*v_kc); vu_str_cat(&_t393, &(*_t399)); }); vu_str_cat_bytes(&_t393, (const uint8_t *)" *)k, v, false); }\n", 19); _t393; }); vu_str_cat(&v_s, &_t400); drop_Str(&_t400); });
     #line 26658 "vuc.vu"
     VU_AT(26658);
     #line 26658 "vuc.vu"
-    ({ vu_str _t431 = vu_str_lit("    return &m->ents[e].val;\n", 28); vu_str_cat(&v_s, &_t431); drop_Str(&_t431); });
+    ({ vu_str _t403 = vu_str_lit("/* Takes ownership of *k: the map keeps it, or frees it if the key was already there. */\n", 89); vu_str_cat(&v_s, &_t403); drop_Str(&_t403); });
     #line 26659 "vuc.vu"
     VU_AT(26659);
     #line 26659 "vuc.vu"
-    ({ vu_str _t434 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t434); drop_Str(&_t434); });
+    ({ vu_str _t412 = ({ vu_str _t406 = {0}; vu_str_cat_bytes(&_t406, (const uint8_t *)"static void vu_mtake_", 21); ({ vu_str *_t407 = &(*v_m); vu_str_cat(&_t406, &(*_t407)); }); vu_str_cat_bytes(&_t406, (const uint8_t *)"(", 1); ({ vu_str *_t408 = &(*v_m); vu_str_cat(&_t406, &(*_t408)); }); vu_str_cat_bytes(&_t406, (const uint8_t *)" *m, ", 5); ({ vu_str *_t409 = &(*v_kc); vu_str_cat(&_t406, &(*_t409)); }); vu_str_cat_bytes(&_t406, (const uint8_t *)" *k, ", 5); ({ vu_str *_t410 = &(*v_vc); vu_str_cat(&_t406, &(*_t410)); }); vu_str_cat_bytes(&_t406, (const uint8_t *)" v, int line) { (void)line; vu_mput_", 36); ({ vu_str *_t411 = &(*v_m); vu_str_cat(&_t406, &(*_t411)); }); vu_str_cat_bytes(&_t406, (const uint8_t *)"(m, k, v, true); }\n", 19); _t406; }); vu_str_cat(&v_s, &_t412); drop_Str(&_t412); });
     #line 26660 "vuc.vu"
     VU_AT(26660);
     #line 26660 "vuc.vu"
-    ({ vu_str _t442 = ({ vu_str _t437 = {0}; vu_str_cat_bytes(&_t437, (const uint8_t *)"static bool vu_mhas_", 20); ({ vu_str *_t438 = &(*v_m); vu_str_cat(&_t437, &(*_t438)); }); vu_str_cat_bytes(&_t437, (const uint8_t *)"(const ", 7); ({ vu_str *_t439 = &(*v_m); vu_str_cat(&_t437, &(*_t439)); }); vu_str_cat_bytes(&_t437, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t440 = &(*v_kc); vu_str_cat(&_t437, &(*_t440)); }); vu_str_cat_bytes(&_t437, (const uint8_t *)" *k) { return vu_mfind_", 23); ({ vu_str *_t441 = &(*v_m); vu_str_cat(&_t437, &(*_t441)); }); vu_str_cat_bytes(&_t437, (const uint8_t *)"(m, k) >= 0; }\n", 15); _t437; }); vu_str_cat(&v_s, &_t442); drop_Str(&_t442); });
+    ({ vu_str _t420 = ({ vu_str _t415 = {0}; vu_str_cat_bytes(&_t415, (const uint8_t *)"static ", 7); ({ vu_str *_t416 = &(*v_vc); vu_str_cat(&_t415, &(*_t416)); }); vu_str_cat_bytes(&_t415, (const uint8_t *)" *vu_mget_", 10); ({ vu_str *_t417 = &(*v_m); vu_str_cat(&_t415, &(*_t417)); }); vu_str_cat_bytes(&_t415, (const uint8_t *)"(", 1); ({ vu_str *_t418 = &(*v_m); vu_str_cat(&_t415, &(*_t418)); }); vu_str_cat_bytes(&_t415, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t419 = &(*v_kc); vu_str_cat(&_t415, &(*_t419)); }); vu_str_cat_bytes(&_t415, (const uint8_t *)" *k, int line) {\n", 17); _t415; }); vu_str_cat(&v_s, &_t420); drop_Str(&_t420); });
     #line 26661 "vuc.vu"
     VU_AT(26661);
     #line 26661 "vuc.vu"
-    ({ vu_str _t449 = ({ vu_str _t445 = {0}; vu_str_cat_bytes(&_t445, (const uint8_t *)"static bool vu_mremove_", 23); ({ vu_str *_t446 = &(*v_m); vu_str_cat(&_t445, &(*_t446)); }); vu_str_cat_bytes(&_t445, (const uint8_t *)"(", 1); ({ vu_str *_t447 = &(*v_m); vu_str_cat(&_t445, &(*_t447)); }); vu_str_cat_bytes(&_t445, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t448 = &(*v_kc); vu_str_cat(&_t445, &(*_t448)); }); vu_str_cat_bytes(&_t445, (const uint8_t *)" *k) {\n", 7); _t445; }); vu_str_cat(&v_s, &_t449); drop_Str(&_t449); });
+    ({ vu_str _t425 = ({ vu_str _t423 = {0}; vu_str_cat_bytes(&_t423, (const uint8_t *)"    int64_t e = vu_mfind_", 25); ({ vu_str *_t424 = &(*v_m); vu_str_cat(&_t423, &(*_t424)); }); vu_str_cat_bytes(&_t423, (const uint8_t *)"(m, k);\n", 8); _t423; }); vu_str_cat(&v_s, &_t425); drop_Str(&_t425); });
     #line 26662 "vuc.vu"
     VU_AT(26662);
     #line 26662 "vuc.vu"
-    ({ vu_str _t454 = ({ vu_str _t452 = {0}; vu_str_cat_bytes(&_t452, (const uint8_t *)"    int64_t e = vu_mfind_", 25); ({ vu_str *_t453 = &(*v_m); vu_str_cat(&_t452, &(*_t453)); }); vu_str_cat_bytes(&_t452, (const uint8_t *)"(m, k);\n", 8); _t452; }); vu_str_cat(&v_s, &_t454); drop_Str(&_t454); });
+    ({ vu_str _t428 = vu_str_lit("    if (e < 0) vu_fail(line, \"key not found in map\");\n", 54); vu_str_cat(&v_s, &_t428); drop_Str(&_t428); });
     #line 26663 "vuc.vu"
     VU_AT(26663);
     #line 26663 "vuc.vu"
-    ({ vu_str _t457 = vu_str_lit("    if (e < 0) return false;\n", 29); vu_str_cat(&v_s, &_t457); drop_Str(&_t457); });
+    ({ vu_str _t431 = vu_str_lit("    return &m->ents[e].val;\n", 28); vu_str_cat(&v_s, &_t431); drop_Str(&_t431); });
     #line 26664 "vuc.vu"
     VU_AT(26664);
     #line 26664 "vuc.vu"
-    ({ vu_str _t462 = ({ vu_str _t460 = {0}; vu_str_cat_bytes(&_t460, (const uint8_t *)"    ME_", 7); ({ vu_str *_t461 = &(*v_m); vu_str_cat(&_t460, &(*_t461)); }); vu_str_cat_bytes(&_t460, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t460; }); vu_str_cat(&v_s, &_t462); drop_Str(&_t462); });
+    ({ vu_str _t434 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t434); drop_Str(&_t434); });
     #line 26665 "vuc.vu"
     VU_AT(26665);
     #line 26665 "vuc.vu"
-    ({ vu_str _t467 = ({ vu_str _t465 = {0}; vu_str_cat_bytes(&_t465, (const uint8_t *)"    drop_Str(&en->key);drop_", 28); ({ vu_str *_t466 = &(*v_vm); vu_str_cat(&_t465, &(*_t466)); }); vu_str_cat_bytes(&_t465, (const uint8_t *)"(&en->val);\n", 12); _t465; }); vu_str_cat(&v_s, &_t467); drop_Str(&_t467); });
+    ({ vu_str _t442 = ({ vu_str _t437 = {0}; vu_str_cat_bytes(&_t437, (const uint8_t *)"static bool vu_mhas_", 20); ({ vu_str *_t438 = &(*v_m); vu_str_cat(&_t437, &(*_t438)); }); vu_str_cat_bytes(&_t437, (const uint8_t *)"(const ", 7); ({ vu_str *_t439 = &(*v_m); vu_str_cat(&_t437, &(*_t439)); }); vu_str_cat_bytes(&_t437, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t440 = &(*v_kc); vu_str_cat(&_t437, &(*_t440)); }); vu_str_cat_bytes(&_t437, (const uint8_t *)" *k) { return vu_mfind_", 23); ({ vu_str *_t441 = &(*v_m); vu_str_cat(&_t437, &(*_t441)); }); vu_str_cat_bytes(&_t437, (const uint8_t *)"(m, k) >= 0; }\n", 15); _t437; }); vu_str_cat(&v_s, &_t442); drop_Str(&_t442); });
     #line 26666 "vuc.vu"
     VU_AT(26666);
     #line 26666 "vuc.vu"
-    ({ vu_str _t470 = vu_str_lit("    en->live = false;\n", 22); vu_str_cat(&v_s, &_t470); drop_Str(&_t470); });
+    ({ vu_str _t449 = ({ vu_str _t445 = {0}; vu_str_cat_bytes(&_t445, (const uint8_t *)"static bool vu_mremove_", 23); ({ vu_str *_t446 = &(*v_m); vu_str_cat(&_t445, &(*_t446)); }); vu_str_cat_bytes(&_t445, (const uint8_t *)"(", 1); ({ vu_str *_t447 = &(*v_m); vu_str_cat(&_t445, &(*_t447)); }); vu_str_cat_bytes(&_t445, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t448 = &(*v_kc); vu_str_cat(&_t445, &(*_t448)); }); vu_str_cat_bytes(&_t445, (const uint8_t *)" *k) {\n", 7); _t445; }); vu_str_cat(&v_s, &_t449); drop_Str(&_t449); });
     #line 26667 "vuc.vu"
     VU_AT(26667);
     #line 26667 "vuc.vu"
-    ({ vu_str _t473 = vu_str_lit("    m->live--;\n", 15); vu_str_cat(&v_s, &_t473); drop_Str(&_t473); });
+    ({ vu_str _t454 = ({ vu_str _t452 = {0}; vu_str_cat_bytes(&_t452, (const uint8_t *)"    int64_t e = vu_mfind_", 25); ({ vu_str *_t453 = &(*v_m); vu_str_cat(&_t452, &(*_t453)); }); vu_str_cat_bytes(&_t452, (const uint8_t *)"(m, k);\n", 8); _t452; }); vu_str_cat(&v_s, &_t454); drop_Str(&_t454); });
     #line 26668 "vuc.vu"
     VU_AT(26668);
     #line 26668 "vuc.vu"
-    ({ vu_str _t476 = vu_str_lit("    return true;\n", 17); vu_str_cat(&v_s, &_t476); drop_Str(&_t476); });
+    ({ vu_str _t457 = vu_str_lit("    if (e < 0) return false;\n", 29); vu_str_cat(&v_s, &_t457); drop_Str(&_t457); });
     #line 26669 "vuc.vu"
     VU_AT(26669);
     #line 26669 "vuc.vu"
-    ({ vu_str _t479 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t479); drop_Str(&_t479); });
+    ({ vu_str _t462 = ({ vu_str _t460 = {0}; vu_str_cat_bytes(&_t460, (const uint8_t *)"    ME_", 7); ({ vu_str *_t461 = &(*v_m); vu_str_cat(&_t460, &(*_t461)); }); vu_str_cat_bytes(&_t460, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t460; }); vu_str_cat(&v_s, &_t462); drop_Str(&_t462); });
     #line 26670 "vuc.vu"
     VU_AT(26670);
     #line 26670 "vuc.vu"
-    ({ vu_str _t485 = ({ vu_str _t482 = {0}; vu_str_cat_bytes(&_t482, (const uint8_t *)"static void vu_dropents_", 24); ({ vu_str *_t483 = &(*v_m); vu_str_cat(&_t482, &(*_t483)); }); vu_str_cat_bytes(&_t482, (const uint8_t *)"(ME_", 4); ({ vu_str *_t484 = &(*v_m); vu_str_cat(&_t482, &(*_t484)); }); vu_str_cat_bytes(&_t482, (const uint8_t *)" *ents, int64_t n) {\n", 21); _t482; }); vu_str_cat(&v_s, &_t485); drop_Str(&_t485); });
+    ({ vu_str _t467 = ({ vu_str _t465 = {0}; vu_str_cat_bytes(&_t465, (const uint8_t *)"    drop_Str(&en->key);drop_", 28); ({ vu_str *_t466 = &(*v_vm); vu_str_cat(&_t465, &(*_t466)); }); vu_str_cat_bytes(&_t465, (const uint8_t *)"(&en->val);\n", 12); _t465; }); vu_str_cat(&v_s, &_t467); drop_Str(&_t467); });
     #line 26671 "vuc.vu"
     VU_AT(26671);
     #line 26671 "vuc.vu"
-    ({ vu_str _t491 = ({ vu_str _t488 = {0}; vu_str_cat_bytes(&_t488, (const uint8_t *)"    for (int64_t i = 0; i < n; i++) { ME_", 41); ({ vu_str *_t489 = &(*v_m); vu_str_cat(&_t488, &(*_t489)); }); vu_str_cat_bytes(&_t488, (const uint8_t *)" *en = &ents[i]; if (!en->live) continue; drop_Str(&en->key);drop_", 66); ({ vu_str *_t490 = &(*v_vm); vu_str_cat(&_t488, &(*_t490)); }); vu_str_cat_bytes(&_t488, (const uint8_t *)"(&en->val);}\n", 13); _t488; }); vu_str_cat(&v_s, &_t491); drop_Str(&_t491); });
+    ({ vu_str _t470 = vu_str_lit("    en->live = false;\n", 22); vu_str_cat(&v_s, &_t470); drop_Str(&_t470); });
     #line 26672 "vuc.vu"
     VU_AT(26672);
     #line 26672 "vuc.vu"
-    ({ vu_str _t494 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t494); drop_Str(&_t494); });
+    ({ vu_str _t473 = vu_str_lit("    m->live--;\n", 15); vu_str_cat(&v_s, &_t473); drop_Str(&_t473); });
     #line 26673 "vuc.vu"
     VU_AT(26673);
     #line 26673 "vuc.vu"
-    ({ vu_str _t501 = ({ vu_str _t497 = {0}; vu_str_cat_bytes(&_t497, (const uint8_t *)"static void vu_freeents_", 24); ({ vu_str *_t498 = &(*v_m); vu_str_cat(&_t497, &(*_t498)); }); vu_str_cat_bytes(&_t497, (const uint8_t *)"(void *v, int64_t n) { vu_dropents_", 35); ({ vu_str *_t499 = &(*v_m); vu_str_cat(&_t497, &(*_t499)); }); vu_str_cat_bytes(&_t497, (const uint8_t *)"((ME_", 5); ({ vu_str *_t500 = &(*v_m); vu_str_cat(&_t497, &(*_t500)); }); vu_str_cat_bytes(&_t497, (const uint8_t *)" *)v, n); free(v); }\n", 21); _t497; }); vu_str_cat(&v_s, &_t501); drop_Str(&_t501); });
+    ({ vu_str _t476 = vu_str_lit("    return true;\n", 17); vu_str_cat(&v_s, &_t476); drop_Str(&_t476); });
     #line 26674 "vuc.vu"
     VU_AT(26674);
     #line 26674 "vuc.vu"
-    ({ vu_str _t507 = ({ vu_str _t504 = {0}; vu_str_cat_bytes(&_t504, (const uint8_t *)"static void drop_", 17); ({ vu_str *_t505 = &(*v_m); vu_str_cat(&_t504, &(*_t505)); }); vu_str_cat_bytes(&_t504, (const uint8_t *)"(", 1); ({ vu_str *_t506 = &(*v_m); vu_str_cat(&_t504, &(*_t506)); }); vu_str_cat_bytes(&_t504, (const uint8_t *)" *p) {\n", 7); _t504; }); vu_str_cat(&v_s, &_t507); drop_Str(&_t507); });
+    ({ vu_str _t479 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t479); drop_Str(&_t479); });
     #line 26675 "vuc.vu"
     VU_AT(26675);
     #line 26675 "vuc.vu"
-    ({ vu_str _t510 = vu_str_lit("    vu_lfree(p->idx, (size_t)p->nidx * sizeof(uint64_t));\n", 58); vu_str_cat(&v_s, &_t510); drop_Str(&_t510); });
+    ({ vu_str _t485 = ({ vu_str _t482 = {0}; vu_str_cat_bytes(&_t482, (const uint8_t *)"static void vu_dropents_", 24); ({ vu_str *_t483 = &(*v_m); vu_str_cat(&_t482, &(*_t483)); }); vu_str_cat_bytes(&_t482, (const uint8_t *)"(ME_", 4); ({ vu_str *_t484 = &(*v_m); vu_str_cat(&_t482, &(*_t484)); }); vu_str_cat_bytes(&_t482, (const uint8_t *)" *ents, int64_t n) {\n", 21); _t482; }); vu_str_cat(&v_s, &_t485); drop_Str(&_t485); });
     #line 26676 "vuc.vu"
     VU_AT(26676);
     #line 26676 "vuc.vu"
-    ({ vu_str _t513 = vu_str_lit("    if (!p->ents) return;\n", 26); vu_str_cat(&v_s, &_t513); drop_Str(&_t513); });
+    ({ vu_str _t491 = ({ vu_str _t488 = {0}; vu_str_cat_bytes(&_t488, (const uint8_t *)"    for (int64_t i = 0; i < n; i++) { ME_", 41); ({ vu_str *_t489 = &(*v_m); vu_str_cat(&_t488, &(*_t489)); }); vu_str_cat_bytes(&_t488, (const uint8_t *)" *en = &ents[i]; if (!en->live) continue; drop_Str(&en->key);drop_", 66); ({ vu_str *_t490 = &(*v_vm); vu_str_cat(&_t488, &(*_t490)); }); vu_str_cat_bytes(&_t488, (const uint8_t *)"(&en->val);}\n", 13); _t488; }); vu_str_cat(&v_s, &_t491); drop_Str(&_t491); });
     #line 26677 "vuc.vu"
     VU_AT(26677);
     #line 26677 "vuc.vu"
-    ({ vu_str _t519 = ({ vu_str _t516 = {0}; vu_str_cat_bytes(&_t516, (const uint8_t *)"    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) { vu_drop_depth++; vu_dropents_", 95); ({ vu_str *_t517 = &(*v_m); vu_str_cat(&_t516, &(*_t517)); }); vu_str_cat_bytes(&_t516, (const uint8_t *)"(p->ents, p->nents); vu_lfree(p->ents, (size_t)p->cap * sizeof(ME_", 66); ({ vu_str *_t518 = &(*v_m); vu_str_cat(&_t516, &(*_t518)); }); vu_str_cat_bytes(&_t516, (const uint8_t *)")); vu_drop_depth--; }\n", 23); _t516; }); vu_str_cat(&v_s, &_t519); drop_Str(&_t519); });
+    ({ vu_str _t494 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t494); drop_Str(&_t494); });
     #line 26678 "vuc.vu"
     VU_AT(26678);
     #line 26678 "vuc.vu"
-    ({ vu_str _t524 = ({ vu_str _t522 = {0}; vu_str_cat_bytes(&_t522, (const uint8_t *)"    else vu_defer(vu_freeents_", 30); ({ vu_str *_t523 = &(*v_m); vu_str_cat(&_t522, &(*_t523)); }); vu_str_cat_bytes(&_t522, (const uint8_t *)", p->ents, p->nents);\n", 22); _t522; }); vu_str_cat(&v_s, &_t524); drop_Str(&_t524); });
+    ({ vu_str _t501 = ({ vu_str _t497 = {0}; vu_str_cat_bytes(&_t497, (const uint8_t *)"static void vu_freeents_", 24); ({ vu_str *_t498 = &(*v_m); vu_str_cat(&_t497, &(*_t498)); }); vu_str_cat_bytes(&_t497, (const uint8_t *)"(void *v, int64_t n) { vu_dropents_", 35); ({ vu_str *_t499 = &(*v_m); vu_str_cat(&_t497, &(*_t499)); }); vu_str_cat_bytes(&_t497, (const uint8_t *)"((ME_", 5); ({ vu_str *_t500 = &(*v_m); vu_str_cat(&_t497, &(*_t500)); }); vu_str_cat_bytes(&_t497, (const uint8_t *)" *)v, n); free(v); }\n", 21); _t497; }); vu_str_cat(&v_s, &_t501); drop_Str(&_t501); });
     #line 26679 "vuc.vu"
     VU_AT(26679);
     #line 26679 "vuc.vu"
-    ({ vu_str _t527 = vu_str_lit("}", 1); vu_str_cat(&v_s, &_t527); drop_Str(&_t527); });
+    ({ vu_str _t507 = ({ vu_str _t504 = {0}; vu_str_cat_bytes(&_t504, (const uint8_t *)"static void drop_", 17); ({ vu_str *_t505 = &(*v_m); vu_str_cat(&_t504, &(*_t505)); }); vu_str_cat_bytes(&_t504, (const uint8_t *)"(", 1); ({ vu_str *_t506 = &(*v_m); vu_str_cat(&_t504, &(*_t506)); }); vu_str_cat_bytes(&_t504, (const uint8_t *)" *p) {\n", 7); _t504; }); vu_str_cat(&v_s, &_t507); drop_Str(&_t507); });
     #line 26680 "vuc.vu"
     VU_AT(26680);
     #line 26680 "vuc.vu"
+    ({ vu_str _t510 = vu_str_lit("    vu_lfree(p->idx, (size_t)p->nidx * sizeof(uint64_t));\n", 58); vu_str_cat(&v_s, &_t510); drop_Str(&_t510); });
+    #line 26681 "vuc.vu"
+    VU_AT(26681);
+    #line 26681 "vuc.vu"
+    ({ vu_str _t513 = vu_str_lit("    if (!p->ents) return;\n", 26); vu_str_cat(&v_s, &_t513); drop_Str(&_t513); });
+    #line 26682 "vuc.vu"
+    VU_AT(26682);
+    #line 26682 "vuc.vu"
+    ({ vu_str _t519 = ({ vu_str _t516 = {0}; vu_str_cat_bytes(&_t516, (const uint8_t *)"    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) { vu_drop_depth++; vu_dropents_", 95); ({ vu_str *_t517 = &(*v_m); vu_str_cat(&_t516, &(*_t517)); }); vu_str_cat_bytes(&_t516, (const uint8_t *)"(p->ents, p->nents); vu_lfree(p->ents, (size_t)p->cap * sizeof(ME_", 66); ({ vu_str *_t518 = &(*v_m); vu_str_cat(&_t516, &(*_t518)); }); vu_str_cat_bytes(&_t516, (const uint8_t *)")); vu_drop_depth--; }\n", 23); _t516; }); vu_str_cat(&v_s, &_t519); drop_Str(&_t519); });
+    #line 26683 "vuc.vu"
+    VU_AT(26683);
+    #line 26683 "vuc.vu"
+    ({ vu_str _t524 = ({ vu_str _t522 = {0}; vu_str_cat_bytes(&_t522, (const uint8_t *)"    else vu_defer(vu_freeents_", 30); ({ vu_str *_t523 = &(*v_m); vu_str_cat(&_t522, &(*_t523)); }); vu_str_cat_bytes(&_t522, (const uint8_t *)", p->ents, p->nents);\n", 22); _t522; }); vu_str_cat(&v_s, &_t524); drop_Str(&_t524); });
+    #line 26684 "vuc.vu"
+    VU_AT(26684);
+    #line 26684 "vuc.vu"
+    ({ vu_str _t527 = vu_str_lit("}", 1); vu_str_cat(&v_s, &_t527); drop_Str(&_t527); });
+    #line 26685 "vuc.vu"
+    VU_AT(26685);
+    #line 26685 "vuc.vu"
     {
-        #line 26680 "vuc.vu"
+        #line 26685 "vuc.vu"
         vu_str _t528 = VU_MV(v_s);
-        #line 26680 "vuc.vu"
+        #line 26685 "vuc.vu"
         return _t528;
-    #line 26680 "vuc.vu"
+    #line 26685 "vuc.vu"
     }
 }
 /* vu-part */
 VU_FN vu_str fn_map_code_ic(vu_str *restrict v_m, vu_str *restrict v_kc, vu_str *restrict v_vc, vu_str *restrict v_vm) {
-    #line 26682 "vuc.vu"
+    #line 26687 "vuc.vu"
     VU_ENTER("map_code_ic");
-    #line 26683 "vuc.vu"
-    VU_AT(26683);
-    #line 26683 "vuc.vu"
-    vu_str v_s = vu_str_lit("", 0);
-    #line 26684 "vuc.vu"
-    VU_AT(26684);
-    #line 26684 "vuc.vu"
-    ({ vu_str _t3 = vu_str_lit("/* (no hash kept: an Int key's is a few multiplications, and an entry is 24 bytes for {Int: Int}, was 32) */\n", 109); vu_str_cat(&v_s, &_t3); drop_Str(&_t3); });
-    #line 26685 "vuc.vu"
-    VU_AT(26685);
-    #line 26685 "vuc.vu"
-    ({ vu_str _t10 = ({ vu_str _t6 = {0}; vu_str_cat_bytes(&_t6, (const uint8_t *)"struct ME_", 10); ({ vu_str *_t7 = &(*v_m); vu_str_cat(&_t6, &(*_t7)); }); vu_str_cat_bytes(&_t6, (const uint8_t *)" { ", 3); ({ vu_str *_t8 = &(*v_kc); vu_str_cat(&_t6, &(*_t8)); }); vu_str_cat_bytes(&_t6, (const uint8_t *)" key; ", 6); ({ vu_str *_t9 = &(*v_vc); vu_str_cat(&_t6, &(*_t9)); }); vu_str_cat_bytes(&_t6, (const uint8_t *)" val; bool live; };\n", 20); _t6; }); vu_str_cat(&v_s, &_t10); drop_Str(&_t10); });
-    #line 26686 "vuc.vu"
-    VU_AT(26686);
-    #line 26686 "vuc.vu"
-    ({ vu_str _t13 = vu_str_lit("/* Small maps (up to VU_SMALL_MAP entries) have no index: a scan comparing keys beats hashing them.\n", 100); vu_str_cat(&v_s, &_t13); drop_Str(&_t13); });
-    #line 26687 "vuc.vu"
-    VU_AT(26687);
-    #line 26687 "vuc.vu"
-    ({ vu_str _t16 = vu_str_lit("   Bigger maps hash with a keyed multiply-mix and probe an index into the entries (linear probing). An index slot is 0\n", 119); vu_str_cat(&v_s, &_t16); drop_Str(&_t16); });
     #line 26688 "vuc.vu"
     VU_AT(26688);
     #line 26688 "vuc.vu"
-    ({ vu_str _t19 = vu_str_lit("   when empty, else the entry's number + 1 in its low 32 bits and the top 32 bits of the key's hash\n", 100); vu_str_cat(&v_s, &_t19); drop_Str(&_t19); });
+    vu_str v_s = vu_str_lit("", 0);
     #line 26689 "vuc.vu"
     VU_AT(26689);
     #line 26689 "vuc.vu"
-    ({ vu_str _t22 = vu_str_lit("   above them, so a probe passes over other keys without reading their entries. */\n", 83); vu_str_cat(&v_s, &_t22); drop_Str(&_t22); });
+    ({ vu_str _t3 = vu_str_lit("/* (no hash kept: an Int key's is a few multiplications, and an entry is 24 bytes for {Int: Int}, was 32) */\n", 109); vu_str_cat(&v_s, &_t3); drop_Str(&_t3); });
     #line 26690 "vuc.vu"
     VU_AT(26690);
     #line 26690 "vuc.vu"
-    ({ vu_str _t29 = ({ vu_str _t25 = {0}; vu_str_cat_bytes(&_t25, (const uint8_t *)"static inline uint64_t vu_mhash_", 32); ({ vu_str *_t26 = &(*v_m); vu_str_cat(&_t25, &(*_t26)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)"(const ", 7); ({ vu_str *_t27 = &(*v_m); vu_str_cat(&_t25, &(*_t27)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t28 = &(*v_kc); vu_str_cat(&_t25, &(*_t28)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)" *k) { (void)m; return vu_hash_int((int64_t)*k);}\n", 50); _t25; }); vu_str_cat(&v_s, &_t29); drop_Str(&_t29); });
+    ({ vu_str _t10 = ({ vu_str _t6 = {0}; vu_str_cat_bytes(&_t6, (const uint8_t *)"struct ME_", 10); ({ vu_str *_t7 = &(*v_m); vu_str_cat(&_t6, &(*_t7)); }); vu_str_cat_bytes(&_t6, (const uint8_t *)" { ", 3); ({ vu_str *_t8 = &(*v_kc); vu_str_cat(&_t6, &(*_t8)); }); vu_str_cat_bytes(&_t6, (const uint8_t *)" key; ", 6); ({ vu_str *_t9 = &(*v_vc); vu_str_cat(&_t6, &(*_t9)); }); vu_str_cat_bytes(&_t6, (const uint8_t *)" val; bool live; };\n", 20); _t6; }); vu_str_cat(&v_s, &_t10); drop_Str(&_t10); });
     #line 26691 "vuc.vu"
     VU_AT(26691);
     #line 26691 "vuc.vu"
-    ({ vu_str _t32 = vu_str_lit("/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */\n", 93); vu_str_cat(&v_s, &_t32); drop_Str(&_t32); });
+    ({ vu_str _t13 = vu_str_lit("/* Small maps (up to VU_SMALL_MAP entries) have no index: a scan comparing keys beats hashing them.\n", 100); vu_str_cat(&v_s, &_t13); drop_Str(&_t13); });
     #line 26692 "vuc.vu"
     VU_AT(26692);
     #line 26692 "vuc.vu"
-    ({ vu_str _t39 = ({ vu_str _t35 = {0}; vu_str_cat_bytes(&_t35, (const uint8_t *)"static inline int64_t vu_mfindh_", 32); ({ vu_str *_t36 = &(*v_m); vu_str_cat(&_t35, &(*_t36)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)"(const ", 7); ({ vu_str *_t37 = &(*v_m); vu_str_cat(&_t35, &(*_t37)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t38 = &(*v_kc); vu_str_cat(&_t35, &(*_t38)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)" *k, uint64_t h, uint64_t *at) {\n", 33); _t35; }); vu_str_cat(&v_s, &_t39); drop_Str(&_t39); });
+    ({ vu_str _t16 = vu_str_lit("   Bigger maps hash with a keyed multiply-mix and probe an index into the entries (linear probing). An index slot is 0\n", 119); vu_str_cat(&v_s, &_t16); drop_Str(&_t16); });
     #line 26693 "vuc.vu"
     VU_AT(26693);
     #line 26693 "vuc.vu"
-    ({ vu_str _t42 = vu_str_lit("    uint64_t mask = (uint64_t)m->nidx - 1, tag = h & 0xFFFFFFFF00000000ULL;\n", 76); vu_str_cat(&v_s, &_t42); drop_Str(&_t42); });
+    ({ vu_str _t19 = vu_str_lit("   when empty, else the entry's number + 1 in its low 32 bits and the top 32 bits of the key's hash\n", 100); vu_str_cat(&v_s, &_t19); drop_Str(&_t19); });
     #line 26694 "vuc.vu"
     VU_AT(26694);
     #line 26694 "vuc.vu"
-    ({ vu_str _t45 = vu_str_lit("    for (uint64_t i = h & mask;; i = (i + 1) & mask) {\n", 55); vu_str_cat(&v_s, &_t45); drop_Str(&_t45); });
+    ({ vu_str _t22 = vu_str_lit("   above them, so a probe passes over other keys without reading their entries. */\n", 83); vu_str_cat(&v_s, &_t22); drop_Str(&_t22); });
     #line 26695 "vuc.vu"
     VU_AT(26695);
     #line 26695 "vuc.vu"
-    ({ vu_str _t48 = vu_str_lit("        uint64_t s = m->idx[i];\n", 32); vu_str_cat(&v_s, &_t48); drop_Str(&_t48); });
+    ({ vu_str _t29 = ({ vu_str _t25 = {0}; vu_str_cat_bytes(&_t25, (const uint8_t *)"static inline uint64_t vu_mhash_", 32); ({ vu_str *_t26 = &(*v_m); vu_str_cat(&_t25, &(*_t26)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)"(const ", 7); ({ vu_str *_t27 = &(*v_m); vu_str_cat(&_t25, &(*_t27)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t28 = &(*v_kc); vu_str_cat(&_t25, &(*_t28)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)" *k) { (void)m; return vu_hash_int((int64_t)*k);}\n", 50); _t25; }); vu_str_cat(&v_s, &_t29); drop_Str(&_t29); });
     #line 26696 "vuc.vu"
     VU_AT(26696);
     #line 26696 "vuc.vu"
-    ({ vu_str _t51 = vu_str_lit("        if (s == 0) { *at = i; return -1; }\n", 44); vu_str_cat(&v_s, &_t51); drop_Str(&_t51); });
+    ({ vu_str _t32 = vu_str_lit("/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */\n", 93); vu_str_cat(&v_s, &_t32); drop_Str(&_t32); });
     #line 26697 "vuc.vu"
     VU_AT(26697);
     #line 26697 "vuc.vu"
-    ({ vu_str _t54 = vu_str_lit("        if ((s & 0xFFFFFFFF00000000ULL) != tag) continue;\n", 58); vu_str_cat(&v_s, &_t54); drop_Str(&_t54); });
+    ({ vu_str _t39 = ({ vu_str _t35 = {0}; vu_str_cat_bytes(&_t35, (const uint8_t *)"static inline int64_t vu_mfindh_", 32); ({ vu_str *_t36 = &(*v_m); vu_str_cat(&_t35, &(*_t36)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)"(const ", 7); ({ vu_str *_t37 = &(*v_m); vu_str_cat(&_t35, &(*_t37)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t38 = &(*v_kc); vu_str_cat(&_t35, &(*_t38)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)" *k, uint64_t h, uint64_t *at) {\n", 33); _t35; }); vu_str_cat(&v_s, &_t39); drop_Str(&_t39); });
     #line 26698 "vuc.vu"
     VU_AT(26698);
     #line 26698 "vuc.vu"
-    ({ vu_str _t57 = vu_str_lit("        int64_t e = (int64_t)(uint32_t)s - 1;\n", 46); vu_str_cat(&v_s, &_t57); drop_Str(&_t57); });
+    ({ vu_str _t42 = vu_str_lit("    uint64_t mask = (uint64_t)m->nidx - 1, tag = h & 0xFFFFFFFF00000000ULL;\n", 76); vu_str_cat(&v_s, &_t42); drop_Str(&_t42); });
     #line 26699 "vuc.vu"
     VU_AT(26699);
     #line 26699 "vuc.vu"
-    ({ vu_str _t62 = ({ vu_str _t60 = {0}; vu_str_cat_bytes(&_t60, (const uint8_t *)"        const ME_", 17); ({ vu_str *_t61 = &(*v_m); vu_str_cat(&_t60, &(*_t61)); }); vu_str_cat_bytes(&_t60, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t60; }); vu_str_cat(&v_s, &_t62); drop_Str(&_t62); });
+    ({ vu_str _t45 = vu_str_lit("    for (uint64_t i = h & mask;; i = (i + 1) & mask) {\n", 55); vu_str_cat(&v_s, &_t45); drop_Str(&_t45); });
     #line 26700 "vuc.vu"
     VU_AT(26700);
     #line 26700 "vuc.vu"
-    ({ vu_str _t65 = vu_str_lit("        if (en->live && en->key == *k) return e;\n", 49); vu_str_cat(&v_s, &_t65); drop_Str(&_t65); });
+    ({ vu_str _t48 = vu_str_lit("        uint64_t s = m->idx[i];\n", 32); vu_str_cat(&v_s, &_t48); drop_Str(&_t48); });
     #line 26701 "vuc.vu"
     VU_AT(26701);
     #line 26701 "vuc.vu"
-    ({ vu_str _t68 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t68); drop_Str(&_t68); });
+    ({ vu_str _t51 = vu_str_lit("        if (s == 0) { *at = i; return -1; }\n", 44); vu_str_cat(&v_s, &_t51); drop_Str(&_t51); });
     #line 26702 "vuc.vu"
     VU_AT(26702);
     #line 26702 "vuc.vu"
-    ({ vu_str _t71 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t71); drop_Str(&_t71); });
+    ({ vu_str _t54 = vu_str_lit("        if ((s & 0xFFFFFFFF00000000ULL) != tag) continue;\n", 58); vu_str_cat(&v_s, &_t54); drop_Str(&_t54); });
     #line 26703 "vuc.vu"
     VU_AT(26703);
     #line 26703 "vuc.vu"
-    ({ vu_str _t78 = ({ vu_str _t74 = {0}; vu_str_cat_bytes(&_t74, (const uint8_t *)"static int64_t vu_mfind_", 24); ({ vu_str *_t75 = &(*v_m); vu_str_cat(&_t74, &(*_t75)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)"(const ", 7); ({ vu_str *_t76 = &(*v_m); vu_str_cat(&_t74, &(*_t76)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t77 = &(*v_kc); vu_str_cat(&_t74, &(*_t77)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)" *k) {\n", 7); _t74; }); vu_str_cat(&v_s, &_t78); drop_Str(&_t78); });
+    ({ vu_str _t57 = vu_str_lit("        int64_t e = (int64_t)(uint32_t)s - 1;\n", 46); vu_str_cat(&v_s, &_t57); drop_Str(&_t57); });
     #line 26704 "vuc.vu"
     VU_AT(26704);
     #line 26704 "vuc.vu"
-    ({ vu_str _t81 = vu_str_lit("    if (!m->nidx) {\n", 20); vu_str_cat(&v_s, &_t81); drop_Str(&_t81); });
+    ({ vu_str _t62 = ({ vu_str _t60 = {0}; vu_str_cat_bytes(&_t60, (const uint8_t *)"        const ME_", 17); ({ vu_str *_t61 = &(*v_m); vu_str_cat(&_t60, &(*_t61)); }); vu_str_cat_bytes(&_t60, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t60; }); vu_str_cat(&v_s, &_t62); drop_Str(&_t62); });
     #line 26705 "vuc.vu"
     VU_AT(26705);
     #line 26705 "vuc.vu"
-    ({ vu_str _t84 = vu_str_lit("        for (int64_t i = 0; i < m->nents; i++) {\n", 49); vu_str_cat(&v_s, &_t84); drop_Str(&_t84); });
+    ({ vu_str _t65 = vu_str_lit("        if (en->live && en->key == *k) return e;\n", 49); vu_str_cat(&v_s, &_t65); drop_Str(&_t65); });
     #line 26706 "vuc.vu"
     VU_AT(26706);
     #line 26706 "vuc.vu"
-    ({ vu_str _t89 = ({ vu_str _t87 = {0}; vu_str_cat_bytes(&_t87, (const uint8_t *)"            const ME_", 21); ({ vu_str *_t88 = &(*v_m); vu_str_cat(&_t87, &(*_t88)); }); vu_str_cat_bytes(&_t87, (const uint8_t *)" *en = &m->ents[i];\n", 20); _t87; }); vu_str_cat(&v_s, &_t89); drop_Str(&_t89); });
+    ({ vu_str _t68 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t68); drop_Str(&_t68); });
     #line 26707 "vuc.vu"
     VU_AT(26707);
     #line 26707 "vuc.vu"
-    ({ vu_str _t92 = vu_str_lit("            if (en->live && (en->key == *k)) return i;\n", 55); vu_str_cat(&v_s, &_t92); drop_Str(&_t92); });
+    ({ vu_str _t71 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t71); drop_Str(&_t71); });
     #line 26708 "vuc.vu"
     VU_AT(26708);
     #line 26708 "vuc.vu"
-    ({ vu_str _t95 = vu_str_lit("        }\n", 10); vu_str_cat(&v_s, &_t95); drop_Str(&_t95); });
+    ({ vu_str _t78 = ({ vu_str _t74 = {0}; vu_str_cat_bytes(&_t74, (const uint8_t *)"static int64_t vu_mfind_", 24); ({ vu_str *_t75 = &(*v_m); vu_str_cat(&_t74, &(*_t75)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)"(const ", 7); ({ vu_str *_t76 = &(*v_m); vu_str_cat(&_t74, &(*_t76)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t77 = &(*v_kc); vu_str_cat(&_t74, &(*_t77)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)" *k) {\n", 7); _t74; }); vu_str_cat(&v_s, &_t78); drop_Str(&_t78); });
     #line 26709 "vuc.vu"
     VU_AT(26709);
     #line 26709 "vuc.vu"
-    ({ vu_str _t98 = vu_str_lit("        return -1;\n", 19); vu_str_cat(&v_s, &_t98); drop_Str(&_t98); });
+    ({ vu_str _t81 = vu_str_lit("    if (!m->nidx) {\n", 20); vu_str_cat(&v_s, &_t81); drop_Str(&_t81); });
     #line 26710 "vuc.vu"
     VU_AT(26710);
     #line 26710 "vuc.vu"
-    ({ vu_str _t101 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t101); drop_Str(&_t101); });
+    ({ vu_str _t84 = vu_str_lit("        for (int64_t i = 0; i < m->nents; i++) {\n", 49); vu_str_cat(&v_s, &_t84); drop_Str(&_t84); });
     #line 26711 "vuc.vu"
     VU_AT(26711);
     #line 26711 "vuc.vu"
-    ({ vu_str _t104 = vu_str_lit("    uint64_t at;\n", 17); vu_str_cat(&v_s, &_t104); drop_Str(&_t104); });
+    ({ vu_str _t89 = ({ vu_str _t87 = {0}; vu_str_cat_bytes(&_t87, (const uint8_t *)"            const ME_", 21); ({ vu_str *_t88 = &(*v_m); vu_str_cat(&_t87, &(*_t88)); }); vu_str_cat_bytes(&_t87, (const uint8_t *)" *en = &m->ents[i];\n", 20); _t87; }); vu_str_cat(&v_s, &_t89); drop_Str(&_t89); });
     #line 26712 "vuc.vu"
     VU_AT(26712);
     #line 26712 "vuc.vu"
-    ({ vu_str _t110 = ({ vu_str _t107 = {0}; vu_str_cat_bytes(&_t107, (const uint8_t *)"    return vu_mfindh_", 21); ({ vu_str *_t108 = &(*v_m); vu_str_cat(&_t107, &(*_t108)); }); vu_str_cat_bytes(&_t107, (const uint8_t *)"(m, k, vu_mhash_", 16); ({ vu_str *_t109 = &(*v_m); vu_str_cat(&_t107, &(*_t109)); }); vu_str_cat_bytes(&_t107, (const uint8_t *)"(m, k), &at);\n", 14); _t107; }); vu_str_cat(&v_s, &_t110); drop_Str(&_t110); });
+    ({ vu_str _t92 = vu_str_lit("            if (en->live && (en->key == *k)) return i;\n", 55); vu_str_cat(&v_s, &_t92); drop_Str(&_t92); });
     #line 26713 "vuc.vu"
     VU_AT(26713);
     #line 26713 "vuc.vu"
-    ({ vu_str _t113 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t113); drop_Str(&_t113); });
+    ({ vu_str _t95 = vu_str_lit("        }\n", 10); vu_str_cat(&v_s, &_t95); drop_Str(&_t95); });
     #line 26714 "vuc.vu"
     VU_AT(26714);
     #line 26714 "vuc.vu"
-    ({ vu_str _t119 = ({ vu_str _t116 = {0}; vu_str_cat_bytes(&_t116, (const uint8_t *)"static void vu_mindex_", 22); ({ vu_str *_t117 = &(*v_m); vu_str_cat(&_t116, &(*_t117)); }); vu_str_cat_bytes(&_t116, (const uint8_t *)"(", 1); ({ vu_str *_t118 = &(*v_m); vu_str_cat(&_t116, &(*_t118)); }); vu_str_cat_bytes(&_t116, (const uint8_t *)" *m, int64_t want) {\n", 21); _t116; }); vu_str_cat(&v_s, &_t119); drop_Str(&_t119); });
+    ({ vu_str _t98 = vu_str_lit("        return -1;\n", 19); vu_str_cat(&v_s, &_t98); drop_Str(&_t98); });
     #line 26715 "vuc.vu"
     VU_AT(26715);
     #line 26715 "vuc.vu"
-    ({ vu_str _t122 = vu_str_lit("    int64_t j = 0;\n", 19); vu_str_cat(&v_s, &_t122); drop_Str(&_t122); });
+    ({ vu_str _t101 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t101); drop_Str(&_t101); });
     #line 26716 "vuc.vu"
     VU_AT(26716);
     #line 26716 "vuc.vu"
-    ({ vu_str _t125 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) if (m->ents[i].live) m->ents[j++] = m->ents[i];\n", 91); vu_str_cat(&v_s, &_t125); drop_Str(&_t125); });
+    ({ vu_str _t104 = vu_str_lit("    uint64_t at;\n", 17); vu_str_cat(&v_s, &_t104); drop_Str(&_t104); });
     #line 26717 "vuc.vu"
     VU_AT(26717);
     #line 26717 "vuc.vu"
-    ({ vu_str _t128 = vu_str_lit("    m->nents = j;\n", 18); vu_str_cat(&v_s, &_t128); drop_Str(&_t128); });
+    ({ vu_str _t110 = ({ vu_str _t107 = {0}; vu_str_cat_bytes(&_t107, (const uint8_t *)"    return vu_mfindh_", 21); ({ vu_str *_t108 = &(*v_m); vu_str_cat(&_t107, &(*_t108)); }); vu_str_cat_bytes(&_t107, (const uint8_t *)"(m, k, vu_mhash_", 16); ({ vu_str *_t109 = &(*v_m); vu_str_cat(&_t107, &(*_t109)); }); vu_str_cat_bytes(&_t107, (const uint8_t *)"(m, k), &at);\n", 14); _t107; }); vu_str_cat(&v_s, &_t110); drop_Str(&_t110); });
     #line 26718 "vuc.vu"
     VU_AT(26718);
     #line 26718 "vuc.vu"
-    ({ vu_str _t131 = vu_str_lit("    int64_t n = 8;\n", 19); vu_str_cat(&v_s, &_t131); drop_Str(&_t131); });
+    ({ vu_str _t113 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t113); drop_Str(&_t113); });
     #line 26719 "vuc.vu"
     VU_AT(26719);
     #line 26719 "vuc.vu"
-    ({ vu_str _t134 = vu_str_lit("    while (n < want) { if (n > INT64_MAX / 16) vu_oom(); n *= 2; }\n", 67); vu_str_cat(&v_s, &_t134); drop_Str(&_t134); });
+    ({ vu_str _t119 = ({ vu_str _t116 = {0}; vu_str_cat_bytes(&_t116, (const uint8_t *)"static void vu_mindex_", 22); ({ vu_str *_t117 = &(*v_m); vu_str_cat(&_t116, &(*_t117)); }); vu_str_cat_bytes(&_t116, (const uint8_t *)"(", 1); ({ vu_str *_t118 = &(*v_m); vu_str_cat(&_t116, &(*_t118)); }); vu_str_cat_bytes(&_t116, (const uint8_t *)" *m, int64_t want) {\n", 21); _t116; }); vu_str_cat(&v_s, &_t119); drop_Str(&_t119); });
     #line 26720 "vuc.vu"
     VU_AT(26720);
     #line 26720 "vuc.vu"
-    ({ vu_str _t137 = vu_str_lit("    vu_lfree(m->idx, (size_t)m->nidx * sizeof(uint64_t));\n", 58); vu_str_cat(&v_s, &_t137); drop_Str(&_t137); });
+    ({ vu_str _t122 = vu_str_lit("    int64_t j = 0;\n", 19); vu_str_cat(&v_s, &_t122); drop_Str(&_t122); });
     #line 26721 "vuc.vu"
     VU_AT(26721);
     #line 26721 "vuc.vu"
-    ({ vu_str _t140 = vu_str_lit("    m->idx = (uint64_t *)vu_lalloc((size_t)n * sizeof(uint64_t));\n", 66); vu_str_cat(&v_s, &_t140); drop_Str(&_t140); });
+    ({ vu_str _t125 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) if (m->ents[i].live) m->ents[j++] = m->ents[i];\n", 91); vu_str_cat(&v_s, &_t125); drop_Str(&_t125); });
     #line 26722 "vuc.vu"
     VU_AT(26722);
     #line 26722 "vuc.vu"
-    ({ vu_str _t143 = vu_str_lit("    memset(m->idx, 0, (size_t)n * sizeof(uint64_t));\n", 53); vu_str_cat(&v_s, &_t143); drop_Str(&_t143); });
+    ({ vu_str _t128 = vu_str_lit("    m->nents = j;\n", 18); vu_str_cat(&v_s, &_t128); drop_Str(&_t128); });
     #line 26723 "vuc.vu"
     VU_AT(26723);
     #line 26723 "vuc.vu"
-    ({ vu_str _t146 = vu_str_lit("    m->nidx = n;\n", 17); vu_str_cat(&v_s, &_t146); drop_Str(&_t146); });
+    ({ vu_str _t131 = vu_str_lit("    int64_t n = 8;\n", 19); vu_str_cat(&v_s, &_t131); drop_Str(&_t131); });
     #line 26724 "vuc.vu"
     VU_AT(26724);
     #line 26724 "vuc.vu"
-    ({ vu_str _t149 = vu_str_lit("    uint64_t mask = (uint64_t)n - 1;\n", 37); vu_str_cat(&v_s, &_t149); drop_Str(&_t149); });
+    ({ vu_str _t134 = vu_str_lit("    while (n < want) { if (n > INT64_MAX / 16) vu_oom(); n *= 2; }\n", 67); vu_str_cat(&v_s, &_t134); drop_Str(&_t134); });
     #line 26725 "vuc.vu"
     VU_AT(26725);
     #line 26725 "vuc.vu"
-    ({ vu_str _t152 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) {\n", 45); vu_str_cat(&v_s, &_t152); drop_Str(&_t152); });
+    ({ vu_str _t137 = vu_str_lit("    vu_lfree(m->idx, (size_t)m->nidx * sizeof(uint64_t));\n", 58); vu_str_cat(&v_s, &_t137); drop_Str(&_t137); });
     #line 26726 "vuc.vu"
     VU_AT(26726);
     #line 26726 "vuc.vu"
-    ({ vu_str _t157 = ({ vu_str _t155 = {0}; vu_str_cat_bytes(&_t155, (const uint8_t *)"        uint64_t h = vu_mhash_", 30); ({ vu_str *_t156 = &(*v_m); vu_str_cat(&_t155, &(*_t156)); }); vu_str_cat_bytes(&_t155, (const uint8_t *)"(m, &m->ents[i].key);\n", 22); _t155; }); vu_str_cat(&v_s, &_t157); drop_Str(&_t157); });
+    ({ vu_str _t140 = vu_str_lit("    m->idx = (uint64_t *)vu_lalloc((size_t)n * sizeof(uint64_t));\n", 66); vu_str_cat(&v_s, &_t140); drop_Str(&_t140); });
     #line 26727 "vuc.vu"
     VU_AT(26727);
     #line 26727 "vuc.vu"
-    ({ vu_str _t160 = vu_str_lit("        uint64_t s = h & mask;\n", 31); vu_str_cat(&v_s, &_t160); drop_Str(&_t160); });
+    ({ vu_str _t143 = vu_str_lit("    memset(m->idx, 0, (size_t)n * sizeof(uint64_t));\n", 53); vu_str_cat(&v_s, &_t143); drop_Str(&_t143); });
     #line 26728 "vuc.vu"
     VU_AT(26728);
     #line 26728 "vuc.vu"
-    ({ vu_str _t163 = vu_str_lit("        while (m->idx[s]) s = (s + 1) & mask;\n", 46); vu_str_cat(&v_s, &_t163); drop_Str(&_t163); });
+    ({ vu_str _t146 = vu_str_lit("    m->nidx = n;\n", 17); vu_str_cat(&v_s, &_t146); drop_Str(&_t146); });
     #line 26729 "vuc.vu"
     VU_AT(26729);
     #line 26729 "vuc.vu"
-    ({ vu_str _t166 = vu_str_lit("        m->idx[s] = (h & 0xFFFFFFFF00000000ULL) | (uint64_t)(i + 1);\n", 69); vu_str_cat(&v_s, &_t166); drop_Str(&_t166); });
+    ({ vu_str _t149 = vu_str_lit("    uint64_t mask = (uint64_t)n - 1;\n", 37); vu_str_cat(&v_s, &_t149); drop_Str(&_t149); });
     #line 26730 "vuc.vu"
     VU_AT(26730);
     #line 26730 "vuc.vu"
-    ({ vu_str _t169 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t169); drop_Str(&_t169); });
+    ({ vu_str _t152 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) {\n", 45); vu_str_cat(&v_s, &_t152); drop_Str(&_t152); });
     #line 26731 "vuc.vu"
     VU_AT(26731);
     #line 26731 "vuc.vu"
-    ({ vu_str _t172 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t172); drop_Str(&_t172); });
+    ({ vu_str _t157 = ({ vu_str _t155 = {0}; vu_str_cat_bytes(&_t155, (const uint8_t *)"        uint64_t h = vu_mhash_", 30); ({ vu_str *_t156 = &(*v_m); vu_str_cat(&_t155, &(*_t156)); }); vu_str_cat_bytes(&_t155, (const uint8_t *)"(m, &m->ents[i].key);\n", 22); _t155; }); vu_str_cat(&v_s, &_t157); drop_Str(&_t157); });
     #line 26732 "vuc.vu"
     VU_AT(26732);
     #line 26732 "vuc.vu"
-    ({ vu_str _t178 = ({ vu_str _t175 = {0}; vu_str_cat_bytes(&_t175, (const uint8_t *)"static void vu_mbig_", 20); ({ vu_str *_t176 = &(*v_m); vu_str_cat(&_t175, &(*_t176)); }); vu_str_cat_bytes(&_t175, (const uint8_t *)"(", 1); ({ vu_str *_t177 = &(*v_m); vu_str_cat(&_t175, &(*_t177)); }); vu_str_cat_bytes(&_t175, (const uint8_t *)" *m) {\n", 7); _t175; }); vu_str_cat(&v_s, &_t178); drop_Str(&_t178); });
+    ({ vu_str _t160 = vu_str_lit("        uint64_t s = h & mask;\n", 31); vu_str_cat(&v_s, &_t160); drop_Str(&_t160); });
     #line 26733 "vuc.vu"
     VU_AT(26733);
     #line 26733 "vuc.vu"
-    ({ vu_str _t183 = ({ vu_str _t181 = {0}; vu_str_cat_bytes(&_t181, (const uint8_t *)"    vu_mindex_", 14); ({ vu_str *_t182 = &(*v_m); vu_str_cat(&_t181, &(*_t182)); }); vu_str_cat_bytes(&_t181, (const uint8_t *)"(m, (m->live + 1) * 2);\n", 24); _t181; }); vu_str_cat(&v_s, &_t183); drop_Str(&_t183); });
+    ({ vu_str _t163 = vu_str_lit("        while (m->idx[s]) s = (s + 1) & mask;\n", 46); vu_str_cat(&v_s, &_t163); drop_Str(&_t163); });
     #line 26734 "vuc.vu"
     VU_AT(26734);
     #line 26734 "vuc.vu"
-    ({ vu_str _t186 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t186); drop_Str(&_t186); });
+    ({ vu_str _t166 = vu_str_lit("        m->idx[s] = (h & 0xFFFFFFFF00000000ULL) | (uint64_t)(i + 1);\n", 69); vu_str_cat(&v_s, &_t166); drop_Str(&_t166); });
     #line 26735 "vuc.vu"
     VU_AT(26735);
     #line 26735 "vuc.vu"
-    ({ vu_str _t189 = vu_str_lit("/* A new entry for k (not in the map; hash h, and *at the empty slot its probe ended on when the map\n", 101); vu_str_cat(&v_s, &_t189); drop_Str(&_t189); });
+    ({ vu_str _t169 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t169); drop_Str(&_t169); });
     #line 26736 "vuc.vu"
     VU_AT(26736);
     #line 26736 "vuc.vu"
-    ({ vu_str _t192 = vu_str_lit("   has an index), its key copied or (take) taken; returns its number. */\n", 73); vu_str_cat(&v_s, &_t192); drop_Str(&_t192); });
+    ({ vu_str _t172 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t172); drop_Str(&_t172); });
     #line 26737 "vuc.vu"
     VU_AT(26737);
     #line 26737 "vuc.vu"
-    ({ vu_str _t199 = ({ vu_str _t195 = {0}; vu_str_cat_bytes(&_t195, (const uint8_t *)"static int64_t vu_madd_", 23); ({ vu_str *_t196 = &(*v_m); vu_str_cat(&_t195, &(*_t196)); }); vu_str_cat_bytes(&_t195, (const uint8_t *)"(", 1); ({ vu_str *_t197 = &(*v_m); vu_str_cat(&_t195, &(*_t197)); }); vu_str_cat_bytes(&_t195, (const uint8_t *)" *m, ", 5); ({ vu_str *_t198 = &(*v_kc); vu_str_cat(&_t195, &(*_t198)); }); vu_str_cat_bytes(&_t195, (const uint8_t *)" *k, uint64_t h, uint64_t at, bool take) {\n", 43); _t195; }); vu_str_cat(&v_s, &_t199); drop_Str(&_t199); });
+    ({ vu_str _t178 = ({ vu_str _t175 = {0}; vu_str_cat_bytes(&_t175, (const uint8_t *)"static void vu_mbig_", 20); ({ vu_str *_t176 = &(*v_m); vu_str_cat(&_t175, &(*_t176)); }); vu_str_cat_bytes(&_t175, (const uint8_t *)"(", 1); ({ vu_str *_t177 = &(*v_m); vu_str_cat(&_t175, &(*_t177)); }); vu_str_cat_bytes(&_t175, (const uint8_t *)" *m) {\n", 7); _t175; }); vu_str_cat(&v_s, &_t178); drop_Str(&_t178); });
     #line 26738 "vuc.vu"
     VU_AT(26738);
     #line 26738 "vuc.vu"
-    ({ vu_str _t202 = vu_str_lit("    bool probe = false;\n", 24); vu_str_cat(&v_s, &_t202); drop_Str(&_t202); });
+    ({ vu_str _t183 = ({ vu_str _t181 = {0}; vu_str_cat_bytes(&_t181, (const uint8_t *)"    vu_mindex_", 14); ({ vu_str *_t182 = &(*v_m); vu_str_cat(&_t181, &(*_t182)); }); vu_str_cat_bytes(&_t181, (const uint8_t *)"(m, (m->live + 1) * 2);\n", 24); _t181; }); vu_str_cat(&v_s, &_t183); drop_Str(&_t183); });
     #line 26739 "vuc.vu"
     VU_AT(26739);
     #line 26739 "vuc.vu"
-    ({ vu_str _t205 = vu_str_lit("    if (!m->nidx) {\n", 20); vu_str_cat(&v_s, &_t205); drop_Str(&_t205); });
+    ({ vu_str _t186 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t186); drop_Str(&_t186); });
     #line 26740 "vuc.vu"
     VU_AT(26740);
     #line 26740 "vuc.vu"
-    ({ vu_str _t211 = ({ vu_str _t208 = {0}; vu_str_cat_bytes(&_t208, (const uint8_t *)"        if (m->nents >= VU_SMALL_MAP) { vu_mbig_", 48); ({ vu_str *_t209 = &(*v_m); vu_str_cat(&_t208, &(*_t209)); }); vu_str_cat_bytes(&_t208, (const uint8_t *)"(m); h = vu_mhash_", 18); ({ vu_str *_t210 = &(*v_m); vu_str_cat(&_t208, &(*_t210)); }); vu_str_cat_bytes(&_t208, (const uint8_t *)"(m, k); probe = true; }\n", 24); _t208; }); vu_str_cat(&v_s, &_t211); drop_Str(&_t211); });
+    ({ vu_str _t189 = vu_str_lit("/* A new entry for k (not in the map; hash h, and *at the empty slot its probe ended on when the map\n", 101); vu_str_cat(&v_s, &_t189); drop_Str(&_t189); });
     #line 26741 "vuc.vu"
     VU_AT(26741);
     #line 26741 "vuc.vu"
-    ({ vu_str _t216 = ({ vu_str _t214 = {0}; vu_str_cat_bytes(&_t214, (const uint8_t *)"    } else if ((m->nents + 1) * 4 > m->nidx * 3) { vu_mindex_", 61); ({ vu_str *_t215 = &(*v_m); vu_str_cat(&_t214, &(*_t215)); }); vu_str_cat_bytes(&_t214, (const uint8_t *)"(m, (m->live + 1) * 2); probe = true; }\n", 40); _t214; }); vu_str_cat(&v_s, &_t216); drop_Str(&_t216); });
+    ({ vu_str _t192 = vu_str_lit("   has an index), its key copied or (take) taken; returns its number. */\n", 73); vu_str_cat(&v_s, &_t192); drop_Str(&_t192); });
     #line 26742 "vuc.vu"
     VU_AT(26742);
     #line 26742 "vuc.vu"
-    ({ vu_str _t219 = vu_str_lit("    if (m->nents >= (int64_t)UINT32_MAX - 1) vu_oom();   /* (the index holds an entry's number + 1 in 32 bits) */\n", 114); vu_str_cat(&v_s, &_t219); drop_Str(&_t219); });
+    ({ vu_str _t199 = ({ vu_str _t195 = {0}; vu_str_cat_bytes(&_t195, (const uint8_t *)"static int64_t vu_madd_", 23); ({ vu_str *_t196 = &(*v_m); vu_str_cat(&_t195, &(*_t196)); }); vu_str_cat_bytes(&_t195, (const uint8_t *)"(", 1); ({ vu_str *_t197 = &(*v_m); vu_str_cat(&_t195, &(*_t197)); }); vu_str_cat_bytes(&_t195, (const uint8_t *)" *m, ", 5); ({ vu_str *_t198 = &(*v_kc); vu_str_cat(&_t195, &(*_t198)); }); vu_str_cat_bytes(&_t195, (const uint8_t *)" *k, uint64_t h, uint64_t at, bool take) {\n", 43); _t195; }); vu_str_cat(&v_s, &_t199); drop_Str(&_t199); });
     #line 26743 "vuc.vu"
     VU_AT(26743);
     #line 26743 "vuc.vu"
-    ({ vu_str _t222 = vu_str_lit("    if (m->nents == m->cap) {\n", 30); vu_str_cat(&v_s, &_t222); drop_Str(&_t222); });
+    ({ vu_str _t202 = vu_str_lit("    bool probe = false;\n", 24); vu_str_cat(&v_s, &_t202); drop_Str(&_t202); });
     #line 26744 "vuc.vu"
     VU_AT(26744);
     #line 26744 "vuc.vu"
-    ({ vu_str _t227 = ({ vu_str _t225 = {0}; vu_str_cat_bytes(&_t225, (const uint8_t *)"        if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_", 55); ({ vu_str *_t226 = &(*v_m); vu_str_cat(&_t225, &(*_t226)); }); vu_str_cat_bytes(&_t225, (const uint8_t *)") / 2)) vu_oom();\n", 18); _t225; }); vu_str_cat(&v_s, &_t227); drop_Str(&_t227); });
+    ({ vu_str _t205 = vu_str_lit("    if (!m->nidx) {\n", 20); vu_str_cat(&v_s, &_t205); drop_Str(&_t205); });
     #line 26745 "vuc.vu"
     VU_AT(26745);
     #line 26745 "vuc.vu"
-    ({ vu_str _t230 = vu_str_lit("        /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */\n", 108); vu_str_cat(&v_s, &_t230); drop_Str(&_t230); });
+    ({ vu_str _t211 = ({ vu_str _t208 = {0}; vu_str_cat_bytes(&_t208, (const uint8_t *)"        if (m->nents >= VU_SMALL_MAP) { vu_mbig_", 48); ({ vu_str *_t209 = &(*v_m); vu_str_cat(&_t208, &(*_t209)); }); vu_str_cat_bytes(&_t208, (const uint8_t *)"(m); h = vu_mhash_", 18); ({ vu_str *_t210 = &(*v_m); vu_str_cat(&_t208, &(*_t210)); }); vu_str_cat_bytes(&_t208, (const uint8_t *)"(m, k); probe = true; }\n", 24); _t208; }); vu_str_cat(&v_s, &_t211); drop_Str(&_t211); });
     #line 26746 "vuc.vu"
     VU_AT(26746);
     #line 26746 "vuc.vu"
-    ({ vu_str _t233 = vu_str_lit("        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;\n", 78); vu_str_cat(&v_s, &_t233); drop_Str(&_t233); });
+    ({ vu_str _t216 = ({ vu_str _t214 = {0}; vu_str_cat_bytes(&_t214, (const uint8_t *)"    } else if ((m->nents + 1) * 4 > m->nidx * 3) { vu_mindex_", 61); ({ vu_str *_t215 = &(*v_m); vu_str_cat(&_t214, &(*_t215)); }); vu_str_cat_bytes(&_t214, (const uint8_t *)"(m, (m->live + 1) * 2); probe = true; }\n", 40); _t214; }); vu_str_cat(&v_s, &_t216); drop_Str(&_t216); });
     #line 26747 "vuc.vu"
     VU_AT(26747);
     #line 26747 "vuc.vu"
-    ({ vu_str _t242 = ({ vu_str _t236 = {0}; vu_str_cat_bytes(&_t236, (const uint8_t *)"        ME_", 11); ({ vu_str *_t237 = &(*v_m); vu_str_cat(&_t236, &(*_t237)); }); vu_str_cat_bytes(&_t236, (const uint8_t *)" *d = (ME_", 10); ({ vu_str *_t238 = &(*v_m); vu_str_cat(&_t236, &(*_t238)); }); vu_str_cat_bytes(&_t236, (const uint8_t *)" *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_", 48); ({ vu_str *_t239 = &(*v_m); vu_str_cat(&_t236, &(*_t239)); }); vu_str_cat_bytes(&_t236, (const uint8_t *)"), (size_t)c * sizeof(ME_", 25); ({ vu_str *_t240 = &(*v_m); vu_str_cat(&_t236, &(*_t240)); }); vu_str_cat_bytes(&_t236, (const uint8_t *)"), (size_t)m->nents * sizeof(ME_", 32); ({ vu_str *_t241 = &(*v_m); vu_str_cat(&_t236, &(*_t241)); }); vu_str_cat_bytes(&_t236, (const uint8_t *)"));\n", 4); _t236; }); vu_str_cat(&v_s, &_t242); drop_Str(&_t242); });
+    ({ vu_str _t219 = vu_str_lit("    if (m->nents >= (int64_t)UINT32_MAX - 1) vu_oom();   /* (the index holds an entry's number + 1 in 32 bits) */\n", 114); vu_str_cat(&v_s, &_t219); drop_Str(&_t219); });
     #line 26748 "vuc.vu"
     VU_AT(26748);
     #line 26748 "vuc.vu"
-    ({ vu_str _t245 = vu_str_lit("        m->ents = d;\n", 21); vu_str_cat(&v_s, &_t245); drop_Str(&_t245); });
+    ({ vu_str _t222 = vu_str_lit("    if (m->nents == m->cap) {\n", 30); vu_str_cat(&v_s, &_t222); drop_Str(&_t222); });
     #line 26749 "vuc.vu"
     VU_AT(26749);
     #line 26749 "vuc.vu"
-    ({ vu_str _t248 = vu_str_lit("        m->cap = c;\n", 20); vu_str_cat(&v_s, &_t248); drop_Str(&_t248); });
+    ({ vu_str _t227 = ({ vu_str _t225 = {0}; vu_str_cat_bytes(&_t225, (const uint8_t *)"        if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_", 55); ({ vu_str *_t226 = &(*v_m); vu_str_cat(&_t225, &(*_t226)); }); vu_str_cat_bytes(&_t225, (const uint8_t *)") / 2)) vu_oom();\n", 18); _t225; }); vu_str_cat(&v_s, &_t227); drop_Str(&_t227); });
     #line 26750 "vuc.vu"
     VU_AT(26750);
     #line 26750 "vuc.vu"
-    ({ vu_str _t251 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t251); drop_Str(&_t251); });
+    ({ vu_str _t230 = vu_str_lit("        /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */\n", 108); vu_str_cat(&v_s, &_t230); drop_Str(&_t230); });
     #line 26751 "vuc.vu"
     VU_AT(26751);
     #line 26751 "vuc.vu"
-    ({ vu_str _t254 = vu_str_lit("    int64_t e = m->nents;\n", 26); vu_str_cat(&v_s, &_t254); drop_Str(&_t254); });
+    ({ vu_str _t233 = vu_str_lit("        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;\n", 78); vu_str_cat(&v_s, &_t233); drop_Str(&_t233); });
     #line 26752 "vuc.vu"
     VU_AT(26752);
     #line 26752 "vuc.vu"
-    ({ vu_str _t259 = ({ vu_str _t257 = {0}; vu_str_cat_bytes(&_t257, (const uint8_t *)"    ME_", 7); ({ vu_str *_t258 = &(*v_m); vu_str_cat(&_t257, &(*_t258)); }); vu_str_cat_bytes(&_t257, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t257; }); vu_str_cat(&v_s, &_t259); drop_Str(&_t259); });
+    ({ vu_str _t242 = ({ vu_str _t236 = {0}; vu_str_cat_bytes(&_t236, (const uint8_t *)"        ME_", 11); ({ vu_str *_t237 = &(*v_m); vu_str_cat(&_t236, &(*_t237)); }); vu_str_cat_bytes(&_t236, (const uint8_t *)" *d = (ME_", 10); ({ vu_str *_t238 = &(*v_m); vu_str_cat(&_t236, &(*_t238)); }); vu_str_cat_bytes(&_t236, (const uint8_t *)" *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_", 48); ({ vu_str *_t239 = &(*v_m); vu_str_cat(&_t236, &(*_t239)); }); vu_str_cat_bytes(&_t236, (const uint8_t *)"), (size_t)c * sizeof(ME_", 25); ({ vu_str *_t240 = &(*v_m); vu_str_cat(&_t236, &(*_t240)); }); vu_str_cat_bytes(&_t236, (const uint8_t *)"), (size_t)m->nents * sizeof(ME_", 32); ({ vu_str *_t241 = &(*v_m); vu_str_cat(&_t236, &(*_t241)); }); vu_str_cat_bytes(&_t236, (const uint8_t *)"));\n", 4); _t236; }); vu_str_cat(&v_s, &_t242); drop_Str(&_t242); });
     #line 26753 "vuc.vu"
     VU_AT(26753);
     #line 26753 "vuc.vu"
-    ({ vu_str _t262 = vu_str_lit("    en->key = *k; en->live = true;\n", 35); vu_str_cat(&v_s, &_t262); drop_Str(&_t262); });
+    ({ vu_str _t245 = vu_str_lit("        m->ents = d;\n", 21); vu_str_cat(&v_s, &_t245); drop_Str(&_t245); });
     #line 26754 "vuc.vu"
     VU_AT(26754);
     #line 26754 "vuc.vu"
-    ({ vu_str _t265 = vu_str_lit("    m->nents++;\n", 16); vu_str_cat(&v_s, &_t265); drop_Str(&_t265); });
+    ({ vu_str _t248 = vu_str_lit("        m->cap = c;\n", 20); vu_str_cat(&v_s, &_t248); drop_Str(&_t248); });
     #line 26755 "vuc.vu"
     VU_AT(26755);
     #line 26755 "vuc.vu"
-    ({ vu_str _t268 = vu_str_lit("    m->live++;\n", 15); vu_str_cat(&v_s, &_t268); drop_Str(&_t268); });
+    ({ vu_str _t251 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t251); drop_Str(&_t251); });
     #line 26756 "vuc.vu"
     VU_AT(26756);
     #line 26756 "vuc.vu"
-    ({ vu_str _t271 = vu_str_lit("    if (m->nidx) {\n", 19); vu_str_cat(&v_s, &_t271); drop_Str(&_t271); });
+    ({ vu_str _t254 = vu_str_lit("    int64_t e = m->nents;\n", 26); vu_str_cat(&v_s, &_t254); drop_Str(&_t254); });
     #line 26757 "vuc.vu"
     VU_AT(26757);
     #line 26757 "vuc.vu"
-    ({ vu_str _t274 = vu_str_lit("        uint64_t mask = (uint64_t)m->nidx - 1;\n", 47); vu_str_cat(&v_s, &_t274); drop_Str(&_t274); });
+    ({ vu_str _t259 = ({ vu_str _t257 = {0}; vu_str_cat_bytes(&_t257, (const uint8_t *)"    ME_", 7); ({ vu_str *_t258 = &(*v_m); vu_str_cat(&_t257, &(*_t258)); }); vu_str_cat_bytes(&_t257, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t257; }); vu_str_cat(&v_s, &_t259); drop_Str(&_t259); });
     #line 26758 "vuc.vu"
     VU_AT(26758);
     #line 26758 "vuc.vu"
-    ({ vu_str _t277 = vu_str_lit("        if (probe) { at = h & mask; while (m->idx[at]) at = (at + 1) & mask; }\n", 79); vu_str_cat(&v_s, &_t277); drop_Str(&_t277); });
+    ({ vu_str _t262 = vu_str_lit("    en->key = *k; en->live = true;\n", 35); vu_str_cat(&v_s, &_t262); drop_Str(&_t262); });
     #line 26759 "vuc.vu"
     VU_AT(26759);
     #line 26759 "vuc.vu"
-    ({ vu_str _t280 = vu_str_lit("        m->idx[at] = (h & 0xFFFFFFFF00000000ULL) | (uint64_t)(e + 1);\n", 70); vu_str_cat(&v_s, &_t280); drop_Str(&_t280); });
+    ({ vu_str _t265 = vu_str_lit("    m->nents++;\n", 16); vu_str_cat(&v_s, &_t265); drop_Str(&_t265); });
     #line 26760 "vuc.vu"
     VU_AT(26760);
     #line 26760 "vuc.vu"
-    ({ vu_str _t283 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t283); drop_Str(&_t283); });
+    ({ vu_str _t268 = vu_str_lit("    m->live++;\n", 15); vu_str_cat(&v_s, &_t268); drop_Str(&_t268); });
     #line 26761 "vuc.vu"
     VU_AT(26761);
     #line 26761 "vuc.vu"
-    ({ vu_str _t286 = vu_str_lit("    return e;\n", 14); vu_str_cat(&v_s, &_t286); drop_Str(&_t286); });
+    ({ vu_str _t271 = vu_str_lit("    if (m->nidx) {\n", 19); vu_str_cat(&v_s, &_t271); drop_Str(&_t271); });
     #line 26762 "vuc.vu"
     VU_AT(26762);
     #line 26762 "vuc.vu"
-    ({ vu_str _t289 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t289); drop_Str(&_t289); });
+    ({ vu_str _t274 = vu_str_lit("        uint64_t mask = (uint64_t)m->nidx - 1;\n", 47); vu_str_cat(&v_s, &_t274); drop_Str(&_t274); });
     #line 26763 "vuc.vu"
     VU_AT(26763);
     #line 26763 "vuc.vu"
-    ({ vu_str _t297 = ({ vu_str _t292 = {0}; vu_str_cat_bytes(&_t292, (const uint8_t *)"static void vu_mput_", 20); ({ vu_str *_t293 = &(*v_m); vu_str_cat(&_t292, &(*_t293)); }); vu_str_cat_bytes(&_t292, (const uint8_t *)"(", 1); ({ vu_str *_t294 = &(*v_m); vu_str_cat(&_t292, &(*_t294)); }); vu_str_cat_bytes(&_t292, (const uint8_t *)" *m, ", 5); ({ vu_str *_t295 = &(*v_kc); vu_str_cat(&_t292, &(*_t295)); }); vu_str_cat_bytes(&_t292, (const uint8_t *)" *k, ", 5); ({ vu_str *_t296 = &(*v_vc); vu_str_cat(&_t292, &(*_t296)); }); vu_str_cat_bytes(&_t292, (const uint8_t *)" v, bool take) {\n", 17); _t292; }); vu_str_cat(&v_s, &_t297); drop_Str(&_t297); });
+    ({ vu_str _t277 = vu_str_lit("        if (probe) { at = h & mask; while (m->idx[at]) at = (at + 1) & mask; }\n", 79); vu_str_cat(&v_s, &_t277); drop_Str(&_t277); });
     #line 26764 "vuc.vu"
     VU_AT(26764);
     #line 26764 "vuc.vu"
-    ({ vu_str _t300 = vu_str_lit("    uint64_t h = 0, at = 0;\n", 28); vu_str_cat(&v_s, &_t300); drop_Str(&_t300); });
+    ({ vu_str _t280 = vu_str_lit("        m->idx[at] = (h & 0xFFFFFFFF00000000ULL) | (uint64_t)(e + 1);\n", 70); vu_str_cat(&v_s, &_t280); drop_Str(&_t280); });
     #line 26765 "vuc.vu"
     VU_AT(26765);
     #line 26765 "vuc.vu"
-    ({ vu_str _t303 = vu_str_lit("    int64_t e;\n", 15); vu_str_cat(&v_s, &_t303); drop_Str(&_t303); });
+    ({ vu_str _t283 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t283); drop_Str(&_t283); });
     #line 26766 "vuc.vu"
     VU_AT(26766);
     #line 26766 "vuc.vu"
-    ({ vu_str _t309 = ({ vu_str _t306 = {0}; vu_str_cat_bytes(&_t306, (const uint8_t *)"    if (m->nidx) { h = vu_mhash_", 32); ({ vu_str *_t307 = &(*v_m); vu_str_cat(&_t306, &(*_t307)); }); vu_str_cat_bytes(&_t306, (const uint8_t *)"(m, k); e = vu_mfindh_", 22); ({ vu_str *_t308 = &(*v_m); vu_str_cat(&_t306, &(*_t308)); }); vu_str_cat_bytes(&_t306, (const uint8_t *)"(m, k, h, &at); }\n", 18); _t306; }); vu_str_cat(&v_s, &_t309); drop_Str(&_t309); });
+    ({ vu_str _t286 = vu_str_lit("    return e;\n", 14); vu_str_cat(&v_s, &_t286); drop_Str(&_t286); });
     #line 26767 "vuc.vu"
     VU_AT(26767);
     #line 26767 "vuc.vu"
-    ({ vu_str _t314 = ({ vu_str _t312 = {0}; vu_str_cat_bytes(&_t312, (const uint8_t *)"    else e = vu_mfind_", 22); ({ vu_str *_t313 = &(*v_m); vu_str_cat(&_t312, &(*_t313)); }); vu_str_cat_bytes(&_t312, (const uint8_t *)"(m, k);\n", 8); _t312; }); vu_str_cat(&v_s, &_t314); drop_Str(&_t314); });
+    ({ vu_str _t289 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t289); drop_Str(&_t289); });
     #line 26768 "vuc.vu"
     VU_AT(26768);
     #line 26768 "vuc.vu"
-    ({ vu_str _t319 = ({ vu_str _t317 = {0}; vu_str_cat_bytes(&_t317, (const uint8_t *)"    if (e >= 0) { ME_", 21); ({ vu_str *_t318 = &(*v_m); vu_str_cat(&_t317, &(*_t318)); }); vu_str_cat_bytes(&_t317, (const uint8_t *)" *en = &m->ents[e]; en->val = v; (void)take; return; }\n", 55); _t317; }); vu_str_cat(&v_s, &_t319); drop_Str(&_t319); });
+    ({ vu_str _t297 = ({ vu_str _t292 = {0}; vu_str_cat_bytes(&_t292, (const uint8_t *)"static void vu_mput_", 20); ({ vu_str *_t293 = &(*v_m); vu_str_cat(&_t292, &(*_t293)); }); vu_str_cat_bytes(&_t292, (const uint8_t *)"(", 1); ({ vu_str *_t294 = &(*v_m); vu_str_cat(&_t292, &(*_t294)); }); vu_str_cat_bytes(&_t292, (const uint8_t *)" *m, ", 5); ({ vu_str *_t295 = &(*v_kc); vu_str_cat(&_t292, &(*_t295)); }); vu_str_cat_bytes(&_t292, (const uint8_t *)" *k, ", 5); ({ vu_str *_t296 = &(*v_vc); vu_str_cat(&_t292, &(*_t296)); }); vu_str_cat_bytes(&_t292, (const uint8_t *)" v, bool take) {\n", 17); _t292; }); vu_str_cat(&v_s, &_t297); drop_Str(&_t297); });
     #line 26769 "vuc.vu"
     VU_AT(26769);
     #line 26769 "vuc.vu"
-    ({ vu_str _t324 = ({ vu_str _t322 = {0}; vu_str_cat_bytes(&_t322, (const uint8_t *)"    e = vu_madd_", 16); ({ vu_str *_t323 = &(*v_m); vu_str_cat(&_t322, &(*_t323)); }); vu_str_cat_bytes(&_t322, (const uint8_t *)"(m, k, h, at, take);\n", 21); _t322; }); vu_str_cat(&v_s, &_t324); drop_Str(&_t324); });
+    ({ vu_str _t300 = vu_str_lit("    uint64_t h = 0, at = 0;\n", 28); vu_str_cat(&v_s, &_t300); drop_Str(&_t300); });
     #line 26770 "vuc.vu"
     VU_AT(26770);
     #line 26770 "vuc.vu"
-    ({ vu_str _t327 = vu_str_lit("    m->ents[e].val = v;\n", 24); vu_str_cat(&v_s, &_t327); drop_Str(&_t327); });
+    ({ vu_str _t303 = vu_str_lit("    int64_t e;\n", 15); vu_str_cat(&v_s, &_t303); drop_Str(&_t303); });
     #line 26771 "vuc.vu"
     VU_AT(26771);
     #line 26771 "vuc.vu"
-    ({ vu_str _t330 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t330); drop_Str(&_t330); });
+    ({ vu_str _t309 = ({ vu_str _t306 = {0}; vu_str_cat_bytes(&_t306, (const uint8_t *)"    if (m->nidx) { h = vu_mhash_", 32); ({ vu_str *_t307 = &(*v_m); vu_str_cat(&_t306, &(*_t307)); }); vu_str_cat_bytes(&_t306, (const uint8_t *)"(m, k); e = vu_mfindh_", 22); ({ vu_str *_t308 = &(*v_m); vu_str_cat(&_t306, &(*_t308)); }); vu_str_cat_bytes(&_t306, (const uint8_t *)"(m, k, h, &at); }\n", 18); _t306; }); vu_str_cat(&v_s, &_t309); drop_Str(&_t309); });
     #line 26772 "vuc.vu"
     VU_AT(26772);
     #line 26772 "vuc.vu"
-    ({ vu_str _t340 = ({ vu_str _t333 = {0}; vu_str_cat_bytes(&_t333, (const uint8_t *)"static void vu_mset_", 20); ({ vu_str *_t334 = &(*v_m); vu_str_cat(&_t333, &(*_t334)); }); vu_str_cat_bytes(&_t333, (const uint8_t *)"(", 1); ({ vu_str *_t335 = &(*v_m); vu_str_cat(&_t333, &(*_t335)); }); vu_str_cat_bytes(&_t333, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t336 = &(*v_kc); vu_str_cat(&_t333, &(*_t336)); }); vu_str_cat_bytes(&_t333, (const uint8_t *)" *k, ", 5); ({ vu_str *_t337 = &(*v_vc); vu_str_cat(&_t333, &(*_t337)); }); vu_str_cat_bytes(&_t333, (const uint8_t *)" v, int line) { (void)line; vu_mput_", 36); ({ vu_str *_t338 = &(*v_m); vu_str_cat(&_t333, &(*_t338)); }); vu_str_cat_bytes(&_t333, (const uint8_t *)"(m, (", 5); ({ vu_str *_t339 = &(*v_kc); vu_str_cat(&_t333, &(*_t339)); }); vu_str_cat_bytes(&_t333, (const uint8_t *)" *)k, v, false); }\n", 19); _t333; }); vu_str_cat(&v_s, &_t340); drop_Str(&_t340); });
+    ({ vu_str _t314 = ({ vu_str _t312 = {0}; vu_str_cat_bytes(&_t312, (const uint8_t *)"    else e = vu_mfind_", 22); ({ vu_str *_t313 = &(*v_m); vu_str_cat(&_t312, &(*_t313)); }); vu_str_cat_bytes(&_t312, (const uint8_t *)"(m, k);\n", 8); _t312; }); vu_str_cat(&v_s, &_t314); drop_Str(&_t314); });
     #line 26773 "vuc.vu"
     VU_AT(26773);
     #line 26773 "vuc.vu"
-    ({ vu_str _t343 = vu_str_lit("/* Takes ownership of *k: the map keeps it, or frees it if the key was already there. */\n", 89); vu_str_cat(&v_s, &_t343); drop_Str(&_t343); });
+    ({ vu_str _t319 = ({ vu_str _t317 = {0}; vu_str_cat_bytes(&_t317, (const uint8_t *)"    if (e >= 0) { ME_", 21); ({ vu_str *_t318 = &(*v_m); vu_str_cat(&_t317, &(*_t318)); }); vu_str_cat_bytes(&_t317, (const uint8_t *)" *en = &m->ents[e]; en->val = v; (void)take; return; }\n", 55); _t317; }); vu_str_cat(&v_s, &_t319); drop_Str(&_t319); });
     #line 26774 "vuc.vu"
     VU_AT(26774);
     #line 26774 "vuc.vu"
-    ({ vu_str _t352 = ({ vu_str _t346 = {0}; vu_str_cat_bytes(&_t346, (const uint8_t *)"static void vu_mtake_", 21); ({ vu_str *_t347 = &(*v_m); vu_str_cat(&_t346, &(*_t347)); }); vu_str_cat_bytes(&_t346, (const uint8_t *)"(", 1); ({ vu_str *_t348 = &(*v_m); vu_str_cat(&_t346, &(*_t348)); }); vu_str_cat_bytes(&_t346, (const uint8_t *)" *m, ", 5); ({ vu_str *_t349 = &(*v_kc); vu_str_cat(&_t346, &(*_t349)); }); vu_str_cat_bytes(&_t346, (const uint8_t *)" *k, ", 5); ({ vu_str *_t350 = &(*v_vc); vu_str_cat(&_t346, &(*_t350)); }); vu_str_cat_bytes(&_t346, (const uint8_t *)" v, int line) { (void)line; vu_mput_", 36); ({ vu_str *_t351 = &(*v_m); vu_str_cat(&_t346, &(*_t351)); }); vu_str_cat_bytes(&_t346, (const uint8_t *)"(m, k, v, true); }\n", 19); _t346; }); vu_str_cat(&v_s, &_t352); drop_Str(&_t352); });
+    ({ vu_str _t324 = ({ vu_str _t322 = {0}; vu_str_cat_bytes(&_t322, (const uint8_t *)"    e = vu_madd_", 16); ({ vu_str *_t323 = &(*v_m); vu_str_cat(&_t322, &(*_t323)); }); vu_str_cat_bytes(&_t322, (const uint8_t *)"(m, k, h, at, take);\n", 21); _t322; }); vu_str_cat(&v_s, &_t324); drop_Str(&_t324); });
     #line 26775 "vuc.vu"
     VU_AT(26775);
     #line 26775 "vuc.vu"
-    ({ vu_str _t360 = ({ vu_str _t355 = {0}; vu_str_cat_bytes(&_t355, (const uint8_t *)"static ", 7); ({ vu_str *_t356 = &(*v_vc); vu_str_cat(&_t355, &(*_t356)); }); vu_str_cat_bytes(&_t355, (const uint8_t *)" *vu_mget_", 10); ({ vu_str *_t357 = &(*v_m); vu_str_cat(&_t355, &(*_t357)); }); vu_str_cat_bytes(&_t355, (const uint8_t *)"(", 1); ({ vu_str *_t358 = &(*v_m); vu_str_cat(&_t355, &(*_t358)); }); vu_str_cat_bytes(&_t355, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t359 = &(*v_kc); vu_str_cat(&_t355, &(*_t359)); }); vu_str_cat_bytes(&_t355, (const uint8_t *)" *k, int line) {\n", 17); _t355; }); vu_str_cat(&v_s, &_t360); drop_Str(&_t360); });
+    ({ vu_str _t327 = vu_str_lit("    m->ents[e].val = v;\n", 24); vu_str_cat(&v_s, &_t327); drop_Str(&_t327); });
     #line 26776 "vuc.vu"
     VU_AT(26776);
     #line 26776 "vuc.vu"
-    ({ vu_str _t365 = ({ vu_str _t363 = {0}; vu_str_cat_bytes(&_t363, (const uint8_t *)"    int64_t e = vu_mfind_", 25); ({ vu_str *_t364 = &(*v_m); vu_str_cat(&_t363, &(*_t364)); }); vu_str_cat_bytes(&_t363, (const uint8_t *)"(m, k);\n", 8); _t363; }); vu_str_cat(&v_s, &_t365); drop_Str(&_t365); });
+    ({ vu_str _t330 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t330); drop_Str(&_t330); });
     #line 26777 "vuc.vu"
     VU_AT(26777);
     #line 26777 "vuc.vu"
-    ({ vu_str _t368 = vu_str_lit("    if (e < 0) vu_fail(line, \"key not found in map\");\n", 54); vu_str_cat(&v_s, &_t368); drop_Str(&_t368); });
+    ({ vu_str _t340 = ({ vu_str _t333 = {0}; vu_str_cat_bytes(&_t333, (const uint8_t *)"static void vu_mset_", 20); ({ vu_str *_t334 = &(*v_m); vu_str_cat(&_t333, &(*_t334)); }); vu_str_cat_bytes(&_t333, (const uint8_t *)"(", 1); ({ vu_str *_t335 = &(*v_m); vu_str_cat(&_t333, &(*_t335)); }); vu_str_cat_bytes(&_t333, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t336 = &(*v_kc); vu_str_cat(&_t333, &(*_t336)); }); vu_str_cat_bytes(&_t333, (const uint8_t *)" *k, ", 5); ({ vu_str *_t337 = &(*v_vc); vu_str_cat(&_t333, &(*_t337)); }); vu_str_cat_bytes(&_t333, (const uint8_t *)" v, int line) { (void)line; vu_mput_", 36); ({ vu_str *_t338 = &(*v_m); vu_str_cat(&_t333, &(*_t338)); }); vu_str_cat_bytes(&_t333, (const uint8_t *)"(m, (", 5); ({ vu_str *_t339 = &(*v_kc); vu_str_cat(&_t333, &(*_t339)); }); vu_str_cat_bytes(&_t333, (const uint8_t *)" *)k, v, false); }\n", 19); _t333; }); vu_str_cat(&v_s, &_t340); drop_Str(&_t340); });
     #line 26778 "vuc.vu"
     VU_AT(26778);
     #line 26778 "vuc.vu"
-    ({ vu_str _t371 = vu_str_lit("    return &m->ents[e].val;\n", 28); vu_str_cat(&v_s, &_t371); drop_Str(&_t371); });
+    ({ vu_str _t343 = vu_str_lit("/* Takes ownership of *k: the map keeps it, or frees it if the key was already there. */\n", 89); vu_str_cat(&v_s, &_t343); drop_Str(&_t343); });
     #line 26779 "vuc.vu"
     VU_AT(26779);
     #line 26779 "vuc.vu"
-    ({ vu_str _t374 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t374); drop_Str(&_t374); });
+    ({ vu_str _t352 = ({ vu_str _t346 = {0}; vu_str_cat_bytes(&_t346, (const uint8_t *)"static void vu_mtake_", 21); ({ vu_str *_t347 = &(*v_m); vu_str_cat(&_t346, &(*_t347)); }); vu_str_cat_bytes(&_t346, (const uint8_t *)"(", 1); ({ vu_str *_t348 = &(*v_m); vu_str_cat(&_t346, &(*_t348)); }); vu_str_cat_bytes(&_t346, (const uint8_t *)" *m, ", 5); ({ vu_str *_t349 = &(*v_kc); vu_str_cat(&_t346, &(*_t349)); }); vu_str_cat_bytes(&_t346, (const uint8_t *)" *k, ", 5); ({ vu_str *_t350 = &(*v_vc); vu_str_cat(&_t346, &(*_t350)); }); vu_str_cat_bytes(&_t346, (const uint8_t *)" v, int line) { (void)line; vu_mput_", 36); ({ vu_str *_t351 = &(*v_m); vu_str_cat(&_t346, &(*_t351)); }); vu_str_cat_bytes(&_t346, (const uint8_t *)"(m, k, v, true); }\n", 19); _t346; }); vu_str_cat(&v_s, &_t352); drop_Str(&_t352); });
     #line 26780 "vuc.vu"
     VU_AT(26780);
     #line 26780 "vuc.vu"
-    ({ vu_str _t382 = ({ vu_str _t377 = {0}; vu_str_cat_bytes(&_t377, (const uint8_t *)"static bool vu_mhas_", 20); ({ vu_str *_t378 = &(*v_m); vu_str_cat(&_t377, &(*_t378)); }); vu_str_cat_bytes(&_t377, (const uint8_t *)"(const ", 7); ({ vu_str *_t379 = &(*v_m); vu_str_cat(&_t377, &(*_t379)); }); vu_str_cat_bytes(&_t377, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t380 = &(*v_kc); vu_str_cat(&_t377, &(*_t380)); }); vu_str_cat_bytes(&_t377, (const uint8_t *)" *k) { return vu_mfind_", 23); ({ vu_str *_t381 = &(*v_m); vu_str_cat(&_t377, &(*_t381)); }); vu_str_cat_bytes(&_t377, (const uint8_t *)"(m, k) >= 0; }\n", 15); _t377; }); vu_str_cat(&v_s, &_t382); drop_Str(&_t382); });
+    ({ vu_str _t360 = ({ vu_str _t355 = {0}; vu_str_cat_bytes(&_t355, (const uint8_t *)"static ", 7); ({ vu_str *_t356 = &(*v_vc); vu_str_cat(&_t355, &(*_t356)); }); vu_str_cat_bytes(&_t355, (const uint8_t *)" *vu_mget_", 10); ({ vu_str *_t357 = &(*v_m); vu_str_cat(&_t355, &(*_t357)); }); vu_str_cat_bytes(&_t355, (const uint8_t *)"(", 1); ({ vu_str *_t358 = &(*v_m); vu_str_cat(&_t355, &(*_t358)); }); vu_str_cat_bytes(&_t355, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t359 = &(*v_kc); vu_str_cat(&_t355, &(*_t359)); }); vu_str_cat_bytes(&_t355, (const uint8_t *)" *k, int line) {\n", 17); _t355; }); vu_str_cat(&v_s, &_t360); drop_Str(&_t360); });
     #line 26781 "vuc.vu"
     VU_AT(26781);
     #line 26781 "vuc.vu"
-    ({ vu_str _t389 = ({ vu_str _t385 = {0}; vu_str_cat_bytes(&_t385, (const uint8_t *)"static bool vu_mremove_", 23); ({ vu_str *_t386 = &(*v_m); vu_str_cat(&_t385, &(*_t386)); }); vu_str_cat_bytes(&_t385, (const uint8_t *)"(", 1); ({ vu_str *_t387 = &(*v_m); vu_str_cat(&_t385, &(*_t387)); }); vu_str_cat_bytes(&_t385, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t388 = &(*v_kc); vu_str_cat(&_t385, &(*_t388)); }); vu_str_cat_bytes(&_t385, (const uint8_t *)" *k) {\n", 7); _t385; }); vu_str_cat(&v_s, &_t389); drop_Str(&_t389); });
+    ({ vu_str _t365 = ({ vu_str _t363 = {0}; vu_str_cat_bytes(&_t363, (const uint8_t *)"    int64_t e = vu_mfind_", 25); ({ vu_str *_t364 = &(*v_m); vu_str_cat(&_t363, &(*_t364)); }); vu_str_cat_bytes(&_t363, (const uint8_t *)"(m, k);\n", 8); _t363; }); vu_str_cat(&v_s, &_t365); drop_Str(&_t365); });
     #line 26782 "vuc.vu"
     VU_AT(26782);
     #line 26782 "vuc.vu"
-    ({ vu_str _t394 = ({ vu_str _t392 = {0}; vu_str_cat_bytes(&_t392, (const uint8_t *)"    int64_t e = vu_mfind_", 25); ({ vu_str *_t393 = &(*v_m); vu_str_cat(&_t392, &(*_t393)); }); vu_str_cat_bytes(&_t392, (const uint8_t *)"(m, k);\n", 8); _t392; }); vu_str_cat(&v_s, &_t394); drop_Str(&_t394); });
+    ({ vu_str _t368 = vu_str_lit("    if (e < 0) vu_fail(line, \"key not found in map\");\n", 54); vu_str_cat(&v_s, &_t368); drop_Str(&_t368); });
     #line 26783 "vuc.vu"
     VU_AT(26783);
     #line 26783 "vuc.vu"
-    ({ vu_str _t397 = vu_str_lit("    if (e < 0) return false;\n", 29); vu_str_cat(&v_s, &_t397); drop_Str(&_t397); });
+    ({ vu_str _t371 = vu_str_lit("    return &m->ents[e].val;\n", 28); vu_str_cat(&v_s, &_t371); drop_Str(&_t371); });
     #line 26784 "vuc.vu"
     VU_AT(26784);
     #line 26784 "vuc.vu"
-    ({ vu_str _t402 = ({ vu_str _t400 = {0}; vu_str_cat_bytes(&_t400, (const uint8_t *)"    ME_", 7); ({ vu_str *_t401 = &(*v_m); vu_str_cat(&_t400, &(*_t401)); }); vu_str_cat_bytes(&_t400, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t400; }); vu_str_cat(&v_s, &_t402); drop_Str(&_t402); });
+    ({ vu_str _t374 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t374); drop_Str(&_t374); });
     #line 26785 "vuc.vu"
     VU_AT(26785);
     #line 26785 "vuc.vu"
-    ({ vu_str _t405 = vu_str_lit("    \n", 5); vu_str_cat(&v_s, &_t405); drop_Str(&_t405); });
+    ({ vu_str _t382 = ({ vu_str _t377 = {0}; vu_str_cat_bytes(&_t377, (const uint8_t *)"static bool vu_mhas_", 20); ({ vu_str *_t378 = &(*v_m); vu_str_cat(&_t377, &(*_t378)); }); vu_str_cat_bytes(&_t377, (const uint8_t *)"(const ", 7); ({ vu_str *_t379 = &(*v_m); vu_str_cat(&_t377, &(*_t379)); }); vu_str_cat_bytes(&_t377, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t380 = &(*v_kc); vu_str_cat(&_t377, &(*_t380)); }); vu_str_cat_bytes(&_t377, (const uint8_t *)" *k) { return vu_mfind_", 23); ({ vu_str *_t381 = &(*v_m); vu_str_cat(&_t377, &(*_t381)); }); vu_str_cat_bytes(&_t377, (const uint8_t *)"(m, k) >= 0; }\n", 15); _t377; }); vu_str_cat(&v_s, &_t382); drop_Str(&_t382); });
     #line 26786 "vuc.vu"
     VU_AT(26786);
     #line 26786 "vuc.vu"
-    ({ vu_str _t408 = vu_str_lit("    en->live = false;\n", 22); vu_str_cat(&v_s, &_t408); drop_Str(&_t408); });
+    ({ vu_str _t389 = ({ vu_str _t385 = {0}; vu_str_cat_bytes(&_t385, (const uint8_t *)"static bool vu_mremove_", 23); ({ vu_str *_t386 = &(*v_m); vu_str_cat(&_t385, &(*_t386)); }); vu_str_cat_bytes(&_t385, (const uint8_t *)"(", 1); ({ vu_str *_t387 = &(*v_m); vu_str_cat(&_t385, &(*_t387)); }); vu_str_cat_bytes(&_t385, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t388 = &(*v_kc); vu_str_cat(&_t385, &(*_t388)); }); vu_str_cat_bytes(&_t385, (const uint8_t *)" *k) {\n", 7); _t385; }); vu_str_cat(&v_s, &_t389); drop_Str(&_t389); });
     #line 26787 "vuc.vu"
     VU_AT(26787);
     #line 26787 "vuc.vu"
-    ({ vu_str _t411 = vu_str_lit("    m->live--;\n", 15); vu_str_cat(&v_s, &_t411); drop_Str(&_t411); });
+    ({ vu_str _t394 = ({ vu_str _t392 = {0}; vu_str_cat_bytes(&_t392, (const uint8_t *)"    int64_t e = vu_mfind_", 25); ({ vu_str *_t393 = &(*v_m); vu_str_cat(&_t392, &(*_t393)); }); vu_str_cat_bytes(&_t392, (const uint8_t *)"(m, k);\n", 8); _t392; }); vu_str_cat(&v_s, &_t394); drop_Str(&_t394); });
     #line 26788 "vuc.vu"
     VU_AT(26788);
     #line 26788 "vuc.vu"
-    ({ vu_str _t414 = vu_str_lit("    return true;\n", 17); vu_str_cat(&v_s, &_t414); drop_Str(&_t414); });
+    ({ vu_str _t397 = vu_str_lit("    if (e < 0) return false;\n", 29); vu_str_cat(&v_s, &_t397); drop_Str(&_t397); });
     #line 26789 "vuc.vu"
     VU_AT(26789);
     #line 26789 "vuc.vu"
-    ({ vu_str _t417 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t417); drop_Str(&_t417); });
+    ({ vu_str _t402 = ({ vu_str _t400 = {0}; vu_str_cat_bytes(&_t400, (const uint8_t *)"    ME_", 7); ({ vu_str *_t401 = &(*v_m); vu_str_cat(&_t400, &(*_t401)); }); vu_str_cat_bytes(&_t400, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t400; }); vu_str_cat(&v_s, &_t402); drop_Str(&_t402); });
     #line 26790 "vuc.vu"
     VU_AT(26790);
     #line 26790 "vuc.vu"
-    ({ vu_str _t426 = ({ vu_str _t420 = {0}; vu_str_cat_bytes(&_t420, (const uint8_t *)"static ", 7); ({ vu_str *_t421 = &(*v_vc); vu_str_cat(&_t420, &(*_t421)); }); vu_str_cat_bytes(&_t420, (const uint8_t *)" vu_mgetor_", 11); ({ vu_str *_t422 = &(*v_m); vu_str_cat(&_t420, &(*_t422)); }); vu_str_cat_bytes(&_t420, (const uint8_t *)"(const ", 7); ({ vu_str *_t423 = &(*v_m); vu_str_cat(&_t420, &(*_t423)); }); vu_str_cat_bytes(&_t420, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t424 = &(*v_kc); vu_str_cat(&_t420, &(*_t424)); }); vu_str_cat_bytes(&_t420, (const uint8_t *)" *k, ", 5); ({ vu_str *_t425 = &(*v_vc); vu_str_cat(&_t420, &(*_t425)); }); vu_str_cat_bytes(&_t420, (const uint8_t *)" d) {\n", 6); _t420; }); vu_str_cat(&v_s, &_t426); drop_Str(&_t426); });
+    ({ vu_str _t405 = vu_str_lit("    \n", 5); vu_str_cat(&v_s, &_t405); drop_Str(&_t405); });
     #line 26791 "vuc.vu"
     VU_AT(26791);
     #line 26791 "vuc.vu"
-    ({ vu_str _t431 = ({ vu_str _t429 = {0}; vu_str_cat_bytes(&_t429, (const uint8_t *)"    int64_t e = vu_mfind_", 25); ({ vu_str *_t430 = &(*v_m); vu_str_cat(&_t429, &(*_t430)); }); vu_str_cat_bytes(&_t429, (const uint8_t *)"(m, k);\n", 8); _t429; }); vu_str_cat(&v_s, &_t431); drop_Str(&_t431); });
+    ({ vu_str _t408 = vu_str_lit("    en->live = false;\n", 22); vu_str_cat(&v_s, &_t408); drop_Str(&_t408); });
     #line 26792 "vuc.vu"
     VU_AT(26792);
     #line 26792 "vuc.vu"
-    ({ vu_str _t434 = vu_str_lit("    return e < 0 ? d : m->ents[e].val;\n", 39); vu_str_cat(&v_s, &_t434); drop_Str(&_t434); });
+    ({ vu_str _t411 = vu_str_lit("    m->live--;\n", 15); vu_str_cat(&v_s, &_t411); drop_Str(&_t411); });
     #line 26793 "vuc.vu"
     VU_AT(26793);
     #line 26793 "vuc.vu"
-    ({ vu_str _t437 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t437); drop_Str(&_t437); });
+    ({ vu_str _t414 = vu_str_lit("    return true;\n", 17); vu_str_cat(&v_s, &_t414); drop_Str(&_t414); });
     #line 26794 "vuc.vu"
     VU_AT(26794);
     #line 26794 "vuc.vu"
-    ({ vu_str _t440 = vu_str_lit("/* m[k] = m.get(k, d) + x and the like, with one lookup: the value's place, k added with d first when\n", 102); vu_str_cat(&v_s, &_t440); drop_Str(&_t440); });
+    ({ vu_str _t417 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t417); drop_Str(&_t417); });
     #line 26795 "vuc.vu"
     VU_AT(26795);
     #line 26795 "vuc.vu"
-    ({ vu_str _t443 = vu_str_lit("   it's missing (its key copied, or taken: then freed if the key was already there). */\n", 88); vu_str_cat(&v_s, &_t443); drop_Str(&_t443); });
+    ({ vu_str _t426 = ({ vu_str _t420 = {0}; vu_str_cat_bytes(&_t420, (const uint8_t *)"static ", 7); ({ vu_str *_t421 = &(*v_vc); vu_str_cat(&_t420, &(*_t421)); }); vu_str_cat_bytes(&_t420, (const uint8_t *)" vu_mgetor_", 11); ({ vu_str *_t422 = &(*v_m); vu_str_cat(&_t420, &(*_t422)); }); vu_str_cat_bytes(&_t420, (const uint8_t *)"(const ", 7); ({ vu_str *_t423 = &(*v_m); vu_str_cat(&_t420, &(*_t423)); }); vu_str_cat_bytes(&_t420, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t424 = &(*v_kc); vu_str_cat(&_t420, &(*_t424)); }); vu_str_cat_bytes(&_t420, (const uint8_t *)" *k, ", 5); ({ vu_str *_t425 = &(*v_vc); vu_str_cat(&_t420, &(*_t425)); }); vu_str_cat_bytes(&_t420, (const uint8_t *)" d) {\n", 6); _t420; }); vu_str_cat(&v_s, &_t426); drop_Str(&_t426); });
     #line 26796 "vuc.vu"
     VU_AT(26796);
     #line 26796 "vuc.vu"
-    ({ vu_str _t452 = ({ vu_str _t446 = {0}; vu_str_cat_bytes(&_t446, (const uint8_t *)"static ", 7); ({ vu_str *_t447 = &(*v_vc); vu_str_cat(&_t446, &(*_t447)); }); vu_str_cat_bytes(&_t446, (const uint8_t *)" *vu_mslot_", 11); ({ vu_str *_t448 = &(*v_m); vu_str_cat(&_t446, &(*_t448)); }); vu_str_cat_bytes(&_t446, (const uint8_t *)"(", 1); ({ vu_str *_t449 = &(*v_m); vu_str_cat(&_t446, &(*_t449)); }); vu_str_cat_bytes(&_t446, (const uint8_t *)" *m, ", 5); ({ vu_str *_t450 = &(*v_kc); vu_str_cat(&_t446, &(*_t450)); }); vu_str_cat_bytes(&_t446, (const uint8_t *)" *k, ", 5); ({ vu_str *_t451 = &(*v_vc); vu_str_cat(&_t446, &(*_t451)); }); vu_str_cat_bytes(&_t446, (const uint8_t *)" d, bool take) {\n", 17); _t446; }); vu_str_cat(&v_s, &_t452); drop_Str(&_t452); });
+    ({ vu_str _t431 = ({ vu_str _t429 = {0}; vu_str_cat_bytes(&_t429, (const uint8_t *)"    int64_t e = vu_mfind_", 25); ({ vu_str *_t430 = &(*v_m); vu_str_cat(&_t429, &(*_t430)); }); vu_str_cat_bytes(&_t429, (const uint8_t *)"(m, k);\n", 8); _t429; }); vu_str_cat(&v_s, &_t431); drop_Str(&_t431); });
     #line 26797 "vuc.vu"
     VU_AT(26797);
     #line 26797 "vuc.vu"
-    ({ vu_str _t455 = vu_str_lit("    uint64_t h = 0, at = 0;\n", 28); vu_str_cat(&v_s, &_t455); drop_Str(&_t455); });
+    ({ vu_str _t434 = vu_str_lit("    return e < 0 ? d : m->ents[e].val;\n", 39); vu_str_cat(&v_s, &_t434); drop_Str(&_t434); });
     #line 26798 "vuc.vu"
     VU_AT(26798);
     #line 26798 "vuc.vu"
-    ({ vu_str _t458 = vu_str_lit("    int64_t e;\n", 15); vu_str_cat(&v_s, &_t458); drop_Str(&_t458); });
+    ({ vu_str _t437 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t437); drop_Str(&_t437); });
     #line 26799 "vuc.vu"
     VU_AT(26799);
     #line 26799 "vuc.vu"
-    ({ vu_str _t464 = ({ vu_str _t461 = {0}; vu_str_cat_bytes(&_t461, (const uint8_t *)"    if (m->nidx) { h = vu_mhash_", 32); ({ vu_str *_t462 = &(*v_m); vu_str_cat(&_t461, &(*_t462)); }); vu_str_cat_bytes(&_t461, (const uint8_t *)"(m, k); e = vu_mfindh_", 22); ({ vu_str *_t463 = &(*v_m); vu_str_cat(&_t461, &(*_t463)); }); vu_str_cat_bytes(&_t461, (const uint8_t *)"(m, k, h, &at); }\n", 18); _t461; }); vu_str_cat(&v_s, &_t464); drop_Str(&_t464); });
+    ({ vu_str _t440 = vu_str_lit("/* m[k] = m.get(k, d) + x and the like, with one lookup: the value's place, k added with d first when\n", 102); vu_str_cat(&v_s, &_t440); drop_Str(&_t440); });
     #line 26800 "vuc.vu"
     VU_AT(26800);
     #line 26800 "vuc.vu"
-    ({ vu_str _t469 = ({ vu_str _t467 = {0}; vu_str_cat_bytes(&_t467, (const uint8_t *)"    else e = vu_mfind_", 22); ({ vu_str *_t468 = &(*v_m); vu_str_cat(&_t467, &(*_t468)); }); vu_str_cat_bytes(&_t467, (const uint8_t *)"(m, k);\n", 8); _t467; }); vu_str_cat(&v_s, &_t469); drop_Str(&_t469); });
+    ({ vu_str _t443 = vu_str_lit("   it's missing (its key copied, or taken: then freed if the key was already there). */\n", 88); vu_str_cat(&v_s, &_t443); drop_Str(&_t443); });
     #line 26801 "vuc.vu"
     VU_AT(26801);
     #line 26801 "vuc.vu"
-    ({ vu_str _t472 = vu_str_lit("    if (e >= 0) { (void)take; return &m->ents[e].val; }\n", 56); vu_str_cat(&v_s, &_t472); drop_Str(&_t472); });
+    ({ vu_str _t452 = ({ vu_str _t446 = {0}; vu_str_cat_bytes(&_t446, (const uint8_t *)"static ", 7); ({ vu_str *_t447 = &(*v_vc); vu_str_cat(&_t446, &(*_t447)); }); vu_str_cat_bytes(&_t446, (const uint8_t *)" *vu_mslot_", 11); ({ vu_str *_t448 = &(*v_m); vu_str_cat(&_t446, &(*_t448)); }); vu_str_cat_bytes(&_t446, (const uint8_t *)"(", 1); ({ vu_str *_t449 = &(*v_m); vu_str_cat(&_t446, &(*_t449)); }); vu_str_cat_bytes(&_t446, (const uint8_t *)" *m, ", 5); ({ vu_str *_t450 = &(*v_kc); vu_str_cat(&_t446, &(*_t450)); }); vu_str_cat_bytes(&_t446, (const uint8_t *)" *k, ", 5); ({ vu_str *_t451 = &(*v_vc); vu_str_cat(&_t446, &(*_t451)); }); vu_str_cat_bytes(&_t446, (const uint8_t *)" d, bool take) {\n", 17); _t446; }); vu_str_cat(&v_s, &_t452); drop_Str(&_t452); });
     #line 26802 "vuc.vu"
     VU_AT(26802);
     #line 26802 "vuc.vu"
-    ({ vu_str _t477 = ({ vu_str _t475 = {0}; vu_str_cat_bytes(&_t475, (const uint8_t *)"    e = vu_madd_", 16); ({ vu_str *_t476 = &(*v_m); vu_str_cat(&_t475, &(*_t476)); }); vu_str_cat_bytes(&_t475, (const uint8_t *)"(m, k, h, at, take);\n", 21); _t475; }); vu_str_cat(&v_s, &_t477); drop_Str(&_t477); });
+    ({ vu_str _t455 = vu_str_lit("    uint64_t h = 0, at = 0;\n", 28); vu_str_cat(&v_s, &_t455); drop_Str(&_t455); });
     #line 26803 "vuc.vu"
     VU_AT(26803);
     #line 26803 "vuc.vu"
-    ({ vu_str _t480 = vu_str_lit("    m->ents[e].val = d;\n", 24); vu_str_cat(&v_s, &_t480); drop_Str(&_t480); });
+    ({ vu_str _t458 = vu_str_lit("    int64_t e;\n", 15); vu_str_cat(&v_s, &_t458); drop_Str(&_t458); });
     #line 26804 "vuc.vu"
     VU_AT(26804);
     #line 26804 "vuc.vu"
-    ({ vu_str _t483 = vu_str_lit("    return &m->ents[e].val;\n", 28); vu_str_cat(&v_s, &_t483); drop_Str(&_t483); });
+    ({ vu_str _t464 = ({ vu_str _t461 = {0}; vu_str_cat_bytes(&_t461, (const uint8_t *)"    if (m->nidx) { h = vu_mhash_", 32); ({ vu_str *_t462 = &(*v_m); vu_str_cat(&_t461, &(*_t462)); }); vu_str_cat_bytes(&_t461, (const uint8_t *)"(m, k); e = vu_mfindh_", 22); ({ vu_str *_t463 = &(*v_m); vu_str_cat(&_t461, &(*_t463)); }); vu_str_cat_bytes(&_t461, (const uint8_t *)"(m, k, h, &at); }\n", 18); _t461; }); vu_str_cat(&v_s, &_t464); drop_Str(&_t464); });
     #line 26805 "vuc.vu"
     VU_AT(26805);
     #line 26805 "vuc.vu"
-    ({ vu_str _t486 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t486); drop_Str(&_t486); });
+    ({ vu_str _t469 = ({ vu_str _t467 = {0}; vu_str_cat_bytes(&_t467, (const uint8_t *)"    else e = vu_mfind_", 22); ({ vu_str *_t468 = &(*v_m); vu_str_cat(&_t467, &(*_t468)); }); vu_str_cat_bytes(&_t467, (const uint8_t *)"(m, k);\n", 8); _t467; }); vu_str_cat(&v_s, &_t469); drop_Str(&_t469); });
     #line 26806 "vuc.vu"
     VU_AT(26806);
     #line 26806 "vuc.vu"
-    ({ vu_str _t492 = ({ vu_str _t489 = {0}; vu_str_cat_bytes(&_t489, (const uint8_t *)"static void vu_dropents_", 24); ({ vu_str *_t490 = &(*v_m); vu_str_cat(&_t489, &(*_t490)); }); vu_str_cat_bytes(&_t489, (const uint8_t *)"(ME_", 4); ({ vu_str *_t491 = &(*v_m); vu_str_cat(&_t489, &(*_t491)); }); vu_str_cat_bytes(&_t489, (const uint8_t *)" *ents, int64_t n) {\n", 21); _t489; }); vu_str_cat(&v_s, &_t492); drop_Str(&_t492); });
+    ({ vu_str _t472 = vu_str_lit("    if (e >= 0) { (void)take; return &m->ents[e].val; }\n", 56); vu_str_cat(&v_s, &_t472); drop_Str(&_t472); });
     #line 26807 "vuc.vu"
     VU_AT(26807);
     #line 26807 "vuc.vu"
-    ({ vu_str _t497 = ({ vu_str _t495 = {0}; vu_str_cat_bytes(&_t495, (const uint8_t *)"    for (int64_t i = 0; i < n; i++) { ME_", 41); ({ vu_str *_t496 = &(*v_m); vu_str_cat(&_t495, &(*_t496)); }); vu_str_cat_bytes(&_t495, (const uint8_t *)" *en = &ents[i]; if (!en->live) continue; }\n", 44); _t495; }); vu_str_cat(&v_s, &_t497); drop_Str(&_t497); });
+    ({ vu_str _t477 = ({ vu_str _t475 = {0}; vu_str_cat_bytes(&_t475, (const uint8_t *)"    e = vu_madd_", 16); ({ vu_str *_t476 = &(*v_m); vu_str_cat(&_t475, &(*_t476)); }); vu_str_cat_bytes(&_t475, (const uint8_t *)"(m, k, h, at, take);\n", 21); _t475; }); vu_str_cat(&v_s, &_t477); drop_Str(&_t477); });
     #line 26808 "vuc.vu"
     VU_AT(26808);
     #line 26808 "vuc.vu"
-    ({ vu_str _t500 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t500); drop_Str(&_t500); });
+    ({ vu_str _t480 = vu_str_lit("    m->ents[e].val = d;\n", 24); vu_str_cat(&v_s, &_t480); drop_Str(&_t480); });
     #line 26809 "vuc.vu"
     VU_AT(26809);
     #line 26809 "vuc.vu"
-    ({ vu_str _t507 = ({ vu_str _t503 = {0}; vu_str_cat_bytes(&_t503, (const uint8_t *)"static void vu_freeents_", 24); ({ vu_str *_t504 = &(*v_m); vu_str_cat(&_t503, &(*_t504)); }); vu_str_cat_bytes(&_t503, (const uint8_t *)"(void *v, int64_t n) { vu_dropents_", 35); ({ vu_str *_t505 = &(*v_m); vu_str_cat(&_t503, &(*_t505)); }); vu_str_cat_bytes(&_t503, (const uint8_t *)"((ME_", 5); ({ vu_str *_t506 = &(*v_m); vu_str_cat(&_t503, &(*_t506)); }); vu_str_cat_bytes(&_t503, (const uint8_t *)" *)v, n); free(v); }\n", 21); _t503; }); vu_str_cat(&v_s, &_t507); drop_Str(&_t507); });
+    ({ vu_str _t483 = vu_str_lit("    return &m->ents[e].val;\n", 28); vu_str_cat(&v_s, &_t483); drop_Str(&_t483); });
     #line 26810 "vuc.vu"
     VU_AT(26810);
     #line 26810 "vuc.vu"
-    ({ vu_str _t513 = ({ vu_str _t510 = {0}; vu_str_cat_bytes(&_t510, (const uint8_t *)"static void drop_", 17); ({ vu_str *_t511 = &(*v_m); vu_str_cat(&_t510, &(*_t511)); }); vu_str_cat_bytes(&_t510, (const uint8_t *)"(", 1); ({ vu_str *_t512 = &(*v_m); vu_str_cat(&_t510, &(*_t512)); }); vu_str_cat_bytes(&_t510, (const uint8_t *)" *p) {\n", 7); _t510; }); vu_str_cat(&v_s, &_t513); drop_Str(&_t513); });
+    ({ vu_str _t486 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t486); drop_Str(&_t486); });
     #line 26811 "vuc.vu"
     VU_AT(26811);
     #line 26811 "vuc.vu"
-    ({ vu_str _t516 = vu_str_lit("    vu_lfree(p->idx, (size_t)p->nidx * sizeof(uint64_t));\n", 58); vu_str_cat(&v_s, &_t516); drop_Str(&_t516); });
+    ({ vu_str _t492 = ({ vu_str _t489 = {0}; vu_str_cat_bytes(&_t489, (const uint8_t *)"static void vu_dropents_", 24); ({ vu_str *_t490 = &(*v_m); vu_str_cat(&_t489, &(*_t490)); }); vu_str_cat_bytes(&_t489, (const uint8_t *)"(ME_", 4); ({ vu_str *_t491 = &(*v_m); vu_str_cat(&_t489, &(*_t491)); }); vu_str_cat_bytes(&_t489, (const uint8_t *)" *ents, int64_t n) {\n", 21); _t489; }); vu_str_cat(&v_s, &_t492); drop_Str(&_t492); });
     #line 26812 "vuc.vu"
     VU_AT(26812);
     #line 26812 "vuc.vu"
-    ({ vu_str _t519 = vu_str_lit("    if (!p->ents) return;\n", 26); vu_str_cat(&v_s, &_t519); drop_Str(&_t519); });
+    ({ vu_str _t497 = ({ vu_str _t495 = {0}; vu_str_cat_bytes(&_t495, (const uint8_t *)"    for (int64_t i = 0; i < n; i++) { ME_", 41); ({ vu_str *_t496 = &(*v_m); vu_str_cat(&_t495, &(*_t496)); }); vu_str_cat_bytes(&_t495, (const uint8_t *)" *en = &ents[i]; if (!en->live) continue; }\n", 44); _t495; }); vu_str_cat(&v_s, &_t497); drop_Str(&_t497); });
     #line 26813 "vuc.vu"
     VU_AT(26813);
     #line 26813 "vuc.vu"
-    ({ vu_str _t525 = ({ vu_str _t522 = {0}; vu_str_cat_bytes(&_t522, (const uint8_t *)"    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) { vu_drop_depth++; vu_dropents_", 95); ({ vu_str *_t523 = &(*v_m); vu_str_cat(&_t522, &(*_t523)); }); vu_str_cat_bytes(&_t522, (const uint8_t *)"(p->ents, p->nents); vu_lfree(p->ents, (size_t)p->cap * sizeof(ME_", 66); ({ vu_str *_t524 = &(*v_m); vu_str_cat(&_t522, &(*_t524)); }); vu_str_cat_bytes(&_t522, (const uint8_t *)")); vu_drop_depth--; }\n", 23); _t522; }); vu_str_cat(&v_s, &_t525); drop_Str(&_t525); });
+    ({ vu_str _t500 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t500); drop_Str(&_t500); });
     #line 26814 "vuc.vu"
     VU_AT(26814);
     #line 26814 "vuc.vu"
-    ({ vu_str _t530 = ({ vu_str _t528 = {0}; vu_str_cat_bytes(&_t528, (const uint8_t *)"    else vu_defer(vu_freeents_", 30); ({ vu_str *_t529 = &(*v_m); vu_str_cat(&_t528, &(*_t529)); }); vu_str_cat_bytes(&_t528, (const uint8_t *)", p->ents, p->nents);\n", 22); _t528; }); vu_str_cat(&v_s, &_t530); drop_Str(&_t530); });
+    ({ vu_str _t507 = ({ vu_str _t503 = {0}; vu_str_cat_bytes(&_t503, (const uint8_t *)"static void vu_freeents_", 24); ({ vu_str *_t504 = &(*v_m); vu_str_cat(&_t503, &(*_t504)); }); vu_str_cat_bytes(&_t503, (const uint8_t *)"(void *v, int64_t n) { vu_dropents_", 35); ({ vu_str *_t505 = &(*v_m); vu_str_cat(&_t503, &(*_t505)); }); vu_str_cat_bytes(&_t503, (const uint8_t *)"((ME_", 5); ({ vu_str *_t506 = &(*v_m); vu_str_cat(&_t503, &(*_t506)); }); vu_str_cat_bytes(&_t503, (const uint8_t *)" *)v, n); free(v); }\n", 21); _t503; }); vu_str_cat(&v_s, &_t507); drop_Str(&_t507); });
     #line 26815 "vuc.vu"
     VU_AT(26815);
     #line 26815 "vuc.vu"
-    ({ vu_str _t533 = vu_str_lit("}", 1); vu_str_cat(&v_s, &_t533); drop_Str(&_t533); });
+    ({ vu_str _t513 = ({ vu_str _t510 = {0}; vu_str_cat_bytes(&_t510, (const uint8_t *)"static void drop_", 17); ({ vu_str *_t511 = &(*v_m); vu_str_cat(&_t510, &(*_t511)); }); vu_str_cat_bytes(&_t510, (const uint8_t *)"(", 1); ({ vu_str *_t512 = &(*v_m); vu_str_cat(&_t510, &(*_t512)); }); vu_str_cat_bytes(&_t510, (const uint8_t *)" *p) {\n", 7); _t510; }); vu_str_cat(&v_s, &_t513); drop_Str(&_t513); });
     #line 26816 "vuc.vu"
     VU_AT(26816);
     #line 26816 "vuc.vu"
+    ({ vu_str _t516 = vu_str_lit("    vu_lfree(p->idx, (size_t)p->nidx * sizeof(uint64_t));\n", 58); vu_str_cat(&v_s, &_t516); drop_Str(&_t516); });
+    #line 26817 "vuc.vu"
+    VU_AT(26817);
+    #line 26817 "vuc.vu"
+    ({ vu_str _t519 = vu_str_lit("    if (!p->ents) return;\n", 26); vu_str_cat(&v_s, &_t519); drop_Str(&_t519); });
+    #line 26818 "vuc.vu"
+    VU_AT(26818);
+    #line 26818 "vuc.vu"
+    ({ vu_str _t525 = ({ vu_str _t522 = {0}; vu_str_cat_bytes(&_t522, (const uint8_t *)"    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) { vu_drop_depth++; vu_dropents_", 95); ({ vu_str *_t523 = &(*v_m); vu_str_cat(&_t522, &(*_t523)); }); vu_str_cat_bytes(&_t522, (const uint8_t *)"(p->ents, p->nents); vu_lfree(p->ents, (size_t)p->cap * sizeof(ME_", 66); ({ vu_str *_t524 = &(*v_m); vu_str_cat(&_t522, &(*_t524)); }); vu_str_cat_bytes(&_t522, (const uint8_t *)")); vu_drop_depth--; }\n", 23); _t522; }); vu_str_cat(&v_s, &_t525); drop_Str(&_t525); });
+    #line 26819 "vuc.vu"
+    VU_AT(26819);
+    #line 26819 "vuc.vu"
+    ({ vu_str _t530 = ({ vu_str _t528 = {0}; vu_str_cat_bytes(&_t528, (const uint8_t *)"    else vu_defer(vu_freeents_", 30); ({ vu_str *_t529 = &(*v_m); vu_str_cat(&_t528, &(*_t529)); }); vu_str_cat_bytes(&_t528, (const uint8_t *)", p->ents, p->nents);\n", 22); _t528; }); vu_str_cat(&v_s, &_t530); drop_Str(&_t530); });
+    #line 26820 "vuc.vu"
+    VU_AT(26820);
+    #line 26820 "vuc.vu"
+    ({ vu_str _t533 = vu_str_lit("}", 1); vu_str_cat(&v_s, &_t533); drop_Str(&_t533); });
+    #line 26821 "vuc.vu"
+    VU_AT(26821);
+    #line 26821 "vuc.vu"
     {
-        #line 26816 "vuc.vu"
+        #line 26821 "vuc.vu"
         vu_str _t534 = VU_MV(v_s);
-        #line 26816 "vuc.vu"
+        #line 26821 "vuc.vu"
         return _t534;
-    #line 26816 "vuc.vu"
+    #line 26821 "vuc.vu"
     }
 }
 /* vu-part */
 VU_FN vu_str fn_map_code_io(vu_str *restrict v_m, vu_str *restrict v_kc, vu_str *restrict v_vc, vu_str *restrict v_vm) {
-    #line 26818 "vuc.vu"
+    #line 26823 "vuc.vu"
     VU_ENTER("map_code_io");
-    #line 26819 "vuc.vu"
-    VU_AT(26819);
-    #line 26819 "vuc.vu"
-    vu_str v_s = vu_str_lit("", 0);
-    #line 26820 "vuc.vu"
-    VU_AT(26820);
-    #line 26820 "vuc.vu"
-    ({ vu_str _t3 = vu_str_lit("/* (no hash kept: an Int key's is a few multiplications, and an entry is 24 bytes for {Int: Int}, was 32) */\n", 109); vu_str_cat(&v_s, &_t3); drop_Str(&_t3); });
-    #line 26821 "vuc.vu"
-    VU_AT(26821);
-    #line 26821 "vuc.vu"
-    ({ vu_str _t10 = ({ vu_str _t6 = {0}; vu_str_cat_bytes(&_t6, (const uint8_t *)"struct ME_", 10); ({ vu_str *_t7 = &(*v_m); vu_str_cat(&_t6, &(*_t7)); }); vu_str_cat_bytes(&_t6, (const uint8_t *)" { ", 3); ({ vu_str *_t8 = &(*v_kc); vu_str_cat(&_t6, &(*_t8)); }); vu_str_cat_bytes(&_t6, (const uint8_t *)" key; ", 6); ({ vu_str *_t9 = &(*v_vc); vu_str_cat(&_t6, &(*_t9)); }); vu_str_cat_bytes(&_t6, (const uint8_t *)" val; bool live; };\n", 20); _t6; }); vu_str_cat(&v_s, &_t10); drop_Str(&_t10); });
-    #line 26822 "vuc.vu"
-    VU_AT(26822);
-    #line 26822 "vuc.vu"
-    ({ vu_str _t13 = vu_str_lit("/* Small maps (up to VU_SMALL_MAP entries) have no index: a scan comparing keys beats hashing them.\n", 100); vu_str_cat(&v_s, &_t13); drop_Str(&_t13); });
-    #line 26823 "vuc.vu"
-    VU_AT(26823);
-    #line 26823 "vuc.vu"
-    ({ vu_str _t16 = vu_str_lit("   Bigger maps hash with a keyed multiply-mix and probe an index into the entries (linear probing). An index slot is 0\n", 119); vu_str_cat(&v_s, &_t16); drop_Str(&_t16); });
     #line 26824 "vuc.vu"
     VU_AT(26824);
     #line 26824 "vuc.vu"
-    ({ vu_str _t19 = vu_str_lit("   when empty, else the entry's number + 1 in its low 32 bits and the top 32 bits of the key's hash\n", 100); vu_str_cat(&v_s, &_t19); drop_Str(&_t19); });
+    vu_str v_s = vu_str_lit("", 0);
     #line 26825 "vuc.vu"
     VU_AT(26825);
     #line 26825 "vuc.vu"
-    ({ vu_str _t22 = vu_str_lit("   above them, so a probe passes over other keys without reading their entries. */\n", 83); vu_str_cat(&v_s, &_t22); drop_Str(&_t22); });
+    ({ vu_str _t3 = vu_str_lit("/* (no hash kept: an Int key's is a few multiplications, and an entry is 24 bytes for {Int: Int}, was 32) */\n", 109); vu_str_cat(&v_s, &_t3); drop_Str(&_t3); });
     #line 26826 "vuc.vu"
     VU_AT(26826);
     #line 26826 "vuc.vu"
-    ({ vu_str _t29 = ({ vu_str _t25 = {0}; vu_str_cat_bytes(&_t25, (const uint8_t *)"static inline uint64_t vu_mhash_", 32); ({ vu_str *_t26 = &(*v_m); vu_str_cat(&_t25, &(*_t26)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)"(const ", 7); ({ vu_str *_t27 = &(*v_m); vu_str_cat(&_t25, &(*_t27)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t28 = &(*v_kc); vu_str_cat(&_t25, &(*_t28)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)" *k) { (void)m; return vu_hash_int((int64_t)*k);}\n", 50); _t25; }); vu_str_cat(&v_s, &_t29); drop_Str(&_t29); });
+    ({ vu_str _t10 = ({ vu_str _t6 = {0}; vu_str_cat_bytes(&_t6, (const uint8_t *)"struct ME_", 10); ({ vu_str *_t7 = &(*v_m); vu_str_cat(&_t6, &(*_t7)); }); vu_str_cat_bytes(&_t6, (const uint8_t *)" { ", 3); ({ vu_str *_t8 = &(*v_kc); vu_str_cat(&_t6, &(*_t8)); }); vu_str_cat_bytes(&_t6, (const uint8_t *)" key; ", 6); ({ vu_str *_t9 = &(*v_vc); vu_str_cat(&_t6, &(*_t9)); }); vu_str_cat_bytes(&_t6, (const uint8_t *)" val; bool live; };\n", 20); _t6; }); vu_str_cat(&v_s, &_t10); drop_Str(&_t10); });
     #line 26827 "vuc.vu"
     VU_AT(26827);
     #line 26827 "vuc.vu"
-    ({ vu_str _t32 = vu_str_lit("/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */\n", 93); vu_str_cat(&v_s, &_t32); drop_Str(&_t32); });
+    ({ vu_str _t13 = vu_str_lit("/* Small maps (up to VU_SMALL_MAP entries) have no index: a scan comparing keys beats hashing them.\n", 100); vu_str_cat(&v_s, &_t13); drop_Str(&_t13); });
     #line 26828 "vuc.vu"
     VU_AT(26828);
     #line 26828 "vuc.vu"
-    ({ vu_str _t39 = ({ vu_str _t35 = {0}; vu_str_cat_bytes(&_t35, (const uint8_t *)"static inline int64_t vu_mfindh_", 32); ({ vu_str *_t36 = &(*v_m); vu_str_cat(&_t35, &(*_t36)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)"(const ", 7); ({ vu_str *_t37 = &(*v_m); vu_str_cat(&_t35, &(*_t37)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t38 = &(*v_kc); vu_str_cat(&_t35, &(*_t38)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)" *k, uint64_t h, uint64_t *at) {\n", 33); _t35; }); vu_str_cat(&v_s, &_t39); drop_Str(&_t39); });
+    ({ vu_str _t16 = vu_str_lit("   Bigger maps hash with a keyed multiply-mix and probe an index into the entries (linear probing). An index slot is 0\n", 119); vu_str_cat(&v_s, &_t16); drop_Str(&_t16); });
     #line 26829 "vuc.vu"
     VU_AT(26829);
     #line 26829 "vuc.vu"
-    ({ vu_str _t42 = vu_str_lit("    uint64_t mask = (uint64_t)m->nidx - 1, tag = h & 0xFFFFFFFF00000000ULL;\n", 76); vu_str_cat(&v_s, &_t42); drop_Str(&_t42); });
+    ({ vu_str _t19 = vu_str_lit("   when empty, else the entry's number + 1 in its low 32 bits and the top 32 bits of the key's hash\n", 100); vu_str_cat(&v_s, &_t19); drop_Str(&_t19); });
     #line 26830 "vuc.vu"
     VU_AT(26830);
     #line 26830 "vuc.vu"
-    ({ vu_str _t45 = vu_str_lit("    for (uint64_t i = h & mask;; i = (i + 1) & mask) {\n", 55); vu_str_cat(&v_s, &_t45); drop_Str(&_t45); });
+    ({ vu_str _t22 = vu_str_lit("   above them, so a probe passes over other keys without reading their entries. */\n", 83); vu_str_cat(&v_s, &_t22); drop_Str(&_t22); });
     #line 26831 "vuc.vu"
     VU_AT(26831);
     #line 26831 "vuc.vu"
-    ({ vu_str _t48 = vu_str_lit("        uint64_t s = m->idx[i];\n", 32); vu_str_cat(&v_s, &_t48); drop_Str(&_t48); });
+    ({ vu_str _t29 = ({ vu_str _t25 = {0}; vu_str_cat_bytes(&_t25, (const uint8_t *)"static inline uint64_t vu_mhash_", 32); ({ vu_str *_t26 = &(*v_m); vu_str_cat(&_t25, &(*_t26)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)"(const ", 7); ({ vu_str *_t27 = &(*v_m); vu_str_cat(&_t25, &(*_t27)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t28 = &(*v_kc); vu_str_cat(&_t25, &(*_t28)); }); vu_str_cat_bytes(&_t25, (const uint8_t *)" *k) { (void)m; return vu_hash_int((int64_t)*k);}\n", 50); _t25; }); vu_str_cat(&v_s, &_t29); drop_Str(&_t29); });
     #line 26832 "vuc.vu"
     VU_AT(26832);
     #line 26832 "vuc.vu"
-    ({ vu_str _t51 = vu_str_lit("        if (s == 0) { *at = i; return -1; }\n", 44); vu_str_cat(&v_s, &_t51); drop_Str(&_t51); });
+    ({ vu_str _t32 = vu_str_lit("/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */\n", 93); vu_str_cat(&v_s, &_t32); drop_Str(&_t32); });
     #line 26833 "vuc.vu"
     VU_AT(26833);
     #line 26833 "vuc.vu"
-    ({ vu_str _t54 = vu_str_lit("        if ((s & 0xFFFFFFFF00000000ULL) != tag) continue;\n", 58); vu_str_cat(&v_s, &_t54); drop_Str(&_t54); });
+    ({ vu_str _t39 = ({ vu_str _t35 = {0}; vu_str_cat_bytes(&_t35, (const uint8_t *)"static inline int64_t vu_mfindh_", 32); ({ vu_str *_t36 = &(*v_m); vu_str_cat(&_t35, &(*_t36)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)"(const ", 7); ({ vu_str *_t37 = &(*v_m); vu_str_cat(&_t35, &(*_t37)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t38 = &(*v_kc); vu_str_cat(&_t35, &(*_t38)); }); vu_str_cat_bytes(&_t35, (const uint8_t *)" *k, uint64_t h, uint64_t *at) {\n", 33); _t35; }); vu_str_cat(&v_s, &_t39); drop_Str(&_t39); });
     #line 26834 "vuc.vu"
     VU_AT(26834);
     #line 26834 "vuc.vu"
-    ({ vu_str _t57 = vu_str_lit("        int64_t e = (int64_t)(uint32_t)s - 1;\n", 46); vu_str_cat(&v_s, &_t57); drop_Str(&_t57); });
+    ({ vu_str _t42 = vu_str_lit("    uint64_t mask = (uint64_t)m->nidx - 1, tag = h & 0xFFFFFFFF00000000ULL;\n", 76); vu_str_cat(&v_s, &_t42); drop_Str(&_t42); });
     #line 26835 "vuc.vu"
     VU_AT(26835);
     #line 26835 "vuc.vu"
-    ({ vu_str _t62 = ({ vu_str _t60 = {0}; vu_str_cat_bytes(&_t60, (const uint8_t *)"        const ME_", 17); ({ vu_str *_t61 = &(*v_m); vu_str_cat(&_t60, &(*_t61)); }); vu_str_cat_bytes(&_t60, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t60; }); vu_str_cat(&v_s, &_t62); drop_Str(&_t62); });
+    ({ vu_str _t45 = vu_str_lit("    for (uint64_t i = h & mask;; i = (i + 1) & mask) {\n", 55); vu_str_cat(&v_s, &_t45); drop_Str(&_t45); });
     #line 26836 "vuc.vu"
     VU_AT(26836);
     #line 26836 "vuc.vu"
-    ({ vu_str _t65 = vu_str_lit("        if (en->live && en->key == *k) return e;\n", 49); vu_str_cat(&v_s, &_t65); drop_Str(&_t65); });
+    ({ vu_str _t48 = vu_str_lit("        uint64_t s = m->idx[i];\n", 32); vu_str_cat(&v_s, &_t48); drop_Str(&_t48); });
     #line 26837 "vuc.vu"
     VU_AT(26837);
     #line 26837 "vuc.vu"
-    ({ vu_str _t68 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t68); drop_Str(&_t68); });
+    ({ vu_str _t51 = vu_str_lit("        if (s == 0) { *at = i; return -1; }\n", 44); vu_str_cat(&v_s, &_t51); drop_Str(&_t51); });
     #line 26838 "vuc.vu"
     VU_AT(26838);
     #line 26838 "vuc.vu"
-    ({ vu_str _t71 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t71); drop_Str(&_t71); });
+    ({ vu_str _t54 = vu_str_lit("        if ((s & 0xFFFFFFFF00000000ULL) != tag) continue;\n", 58); vu_str_cat(&v_s, &_t54); drop_Str(&_t54); });
     #line 26839 "vuc.vu"
     VU_AT(26839);
     #line 26839 "vuc.vu"
-    ({ vu_str _t78 = ({ vu_str _t74 = {0}; vu_str_cat_bytes(&_t74, (const uint8_t *)"static int64_t vu_mfind_", 24); ({ vu_str *_t75 = &(*v_m); vu_str_cat(&_t74, &(*_t75)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)"(const ", 7); ({ vu_str *_t76 = &(*v_m); vu_str_cat(&_t74, &(*_t76)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t77 = &(*v_kc); vu_str_cat(&_t74, &(*_t77)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)" *k) {\n", 7); _t74; }); vu_str_cat(&v_s, &_t78); drop_Str(&_t78); });
+    ({ vu_str _t57 = vu_str_lit("        int64_t e = (int64_t)(uint32_t)s - 1;\n", 46); vu_str_cat(&v_s, &_t57); drop_Str(&_t57); });
     #line 26840 "vuc.vu"
     VU_AT(26840);
     #line 26840 "vuc.vu"
-    ({ vu_str _t81 = vu_str_lit("    if (!m->nidx) {\n", 20); vu_str_cat(&v_s, &_t81); drop_Str(&_t81); });
+    ({ vu_str _t62 = ({ vu_str _t60 = {0}; vu_str_cat_bytes(&_t60, (const uint8_t *)"        const ME_", 17); ({ vu_str *_t61 = &(*v_m); vu_str_cat(&_t60, &(*_t61)); }); vu_str_cat_bytes(&_t60, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t60; }); vu_str_cat(&v_s, &_t62); drop_Str(&_t62); });
     #line 26841 "vuc.vu"
     VU_AT(26841);
     #line 26841 "vuc.vu"
-    ({ vu_str _t84 = vu_str_lit("        for (int64_t i = 0; i < m->nents; i++) {\n", 49); vu_str_cat(&v_s, &_t84); drop_Str(&_t84); });
+    ({ vu_str _t65 = vu_str_lit("        if (en->live && en->key == *k) return e;\n", 49); vu_str_cat(&v_s, &_t65); drop_Str(&_t65); });
     #line 26842 "vuc.vu"
     VU_AT(26842);
     #line 26842 "vuc.vu"
-    ({ vu_str _t89 = ({ vu_str _t87 = {0}; vu_str_cat_bytes(&_t87, (const uint8_t *)"            const ME_", 21); ({ vu_str *_t88 = &(*v_m); vu_str_cat(&_t87, &(*_t88)); }); vu_str_cat_bytes(&_t87, (const uint8_t *)" *en = &m->ents[i];\n", 20); _t87; }); vu_str_cat(&v_s, &_t89); drop_Str(&_t89); });
+    ({ vu_str _t68 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t68); drop_Str(&_t68); });
     #line 26843 "vuc.vu"
     VU_AT(26843);
     #line 26843 "vuc.vu"
-    ({ vu_str _t92 = vu_str_lit("            if (en->live && (en->key == *k)) return i;\n", 55); vu_str_cat(&v_s, &_t92); drop_Str(&_t92); });
+    ({ vu_str _t71 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t71); drop_Str(&_t71); });
     #line 26844 "vuc.vu"
     VU_AT(26844);
     #line 26844 "vuc.vu"
-    ({ vu_str _t95 = vu_str_lit("        }\n", 10); vu_str_cat(&v_s, &_t95); drop_Str(&_t95); });
+    ({ vu_str _t78 = ({ vu_str _t74 = {0}; vu_str_cat_bytes(&_t74, (const uint8_t *)"static int64_t vu_mfind_", 24); ({ vu_str *_t75 = &(*v_m); vu_str_cat(&_t74, &(*_t75)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)"(const ", 7); ({ vu_str *_t76 = &(*v_m); vu_str_cat(&_t74, &(*_t76)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t77 = &(*v_kc); vu_str_cat(&_t74, &(*_t77)); }); vu_str_cat_bytes(&_t74, (const uint8_t *)" *k) {\n", 7); _t74; }); vu_str_cat(&v_s, &_t78); drop_Str(&_t78); });
     #line 26845 "vuc.vu"
     VU_AT(26845);
     #line 26845 "vuc.vu"
-    ({ vu_str _t98 = vu_str_lit("        return -1;\n", 19); vu_str_cat(&v_s, &_t98); drop_Str(&_t98); });
+    ({ vu_str _t81 = vu_str_lit("    if (!m->nidx) {\n", 20); vu_str_cat(&v_s, &_t81); drop_Str(&_t81); });
     #line 26846 "vuc.vu"
     VU_AT(26846);
     #line 26846 "vuc.vu"
-    ({ vu_str _t101 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t101); drop_Str(&_t101); });
+    ({ vu_str _t84 = vu_str_lit("        for (int64_t i = 0; i < m->nents; i++) {\n", 49); vu_str_cat(&v_s, &_t84); drop_Str(&_t84); });
     #line 26847 "vuc.vu"
     VU_AT(26847);
     #line 26847 "vuc.vu"
-    ({ vu_str _t104 = vu_str_lit("    uint64_t at;\n", 17); vu_str_cat(&v_s, &_t104); drop_Str(&_t104); });
+    ({ vu_str _t89 = ({ vu_str _t87 = {0}; vu_str_cat_bytes(&_t87, (const uint8_t *)"            const ME_", 21); ({ vu_str *_t88 = &(*v_m); vu_str_cat(&_t87, &(*_t88)); }); vu_str_cat_bytes(&_t87, (const uint8_t *)" *en = &m->ents[i];\n", 20); _t87; }); vu_str_cat(&v_s, &_t89); drop_Str(&_t89); });
     #line 26848 "vuc.vu"
     VU_AT(26848);
     #line 26848 "vuc.vu"
-    ({ vu_str _t110 = ({ vu_str _t107 = {0}; vu_str_cat_bytes(&_t107, (const uint8_t *)"    return vu_mfindh_", 21); ({ vu_str *_t108 = &(*v_m); vu_str_cat(&_t107, &(*_t108)); }); vu_str_cat_bytes(&_t107, (const uint8_t *)"(m, k, vu_mhash_", 16); ({ vu_str *_t109 = &(*v_m); vu_str_cat(&_t107, &(*_t109)); }); vu_str_cat_bytes(&_t107, (const uint8_t *)"(m, k), &at);\n", 14); _t107; }); vu_str_cat(&v_s, &_t110); drop_Str(&_t110); });
+    ({ vu_str _t92 = vu_str_lit("            if (en->live && (en->key == *k)) return i;\n", 55); vu_str_cat(&v_s, &_t92); drop_Str(&_t92); });
     #line 26849 "vuc.vu"
     VU_AT(26849);
     #line 26849 "vuc.vu"
-    ({ vu_str _t113 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t113); drop_Str(&_t113); });
+    ({ vu_str _t95 = vu_str_lit("        }\n", 10); vu_str_cat(&v_s, &_t95); drop_Str(&_t95); });
     #line 26850 "vuc.vu"
     VU_AT(26850);
     #line 26850 "vuc.vu"
-    ({ vu_str _t119 = ({ vu_str _t116 = {0}; vu_str_cat_bytes(&_t116, (const uint8_t *)"static void vu_mindex_", 22); ({ vu_str *_t117 = &(*v_m); vu_str_cat(&_t116, &(*_t117)); }); vu_str_cat_bytes(&_t116, (const uint8_t *)"(", 1); ({ vu_str *_t118 = &(*v_m); vu_str_cat(&_t116, &(*_t118)); }); vu_str_cat_bytes(&_t116, (const uint8_t *)" *m, int64_t want) {\n", 21); _t116; }); vu_str_cat(&v_s, &_t119); drop_Str(&_t119); });
+    ({ vu_str _t98 = vu_str_lit("        return -1;\n", 19); vu_str_cat(&v_s, &_t98); drop_Str(&_t98); });
     #line 26851 "vuc.vu"
     VU_AT(26851);
     #line 26851 "vuc.vu"
-    ({ vu_str _t122 = vu_str_lit("    int64_t j = 0;\n", 19); vu_str_cat(&v_s, &_t122); drop_Str(&_t122); });
+    ({ vu_str _t101 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t101); drop_Str(&_t101); });
     #line 26852 "vuc.vu"
     VU_AT(26852);
     #line 26852 "vuc.vu"
-    ({ vu_str _t125 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) if (m->ents[i].live) m->ents[j++] = m->ents[i];\n", 91); vu_str_cat(&v_s, &_t125); drop_Str(&_t125); });
+    ({ vu_str _t104 = vu_str_lit("    uint64_t at;\n", 17); vu_str_cat(&v_s, &_t104); drop_Str(&_t104); });
     #line 26853 "vuc.vu"
     VU_AT(26853);
     #line 26853 "vuc.vu"
-    ({ vu_str _t128 = vu_str_lit("    m->nents = j;\n", 18); vu_str_cat(&v_s, &_t128); drop_Str(&_t128); });
+    ({ vu_str _t110 = ({ vu_str _t107 = {0}; vu_str_cat_bytes(&_t107, (const uint8_t *)"    return vu_mfindh_", 21); ({ vu_str *_t108 = &(*v_m); vu_str_cat(&_t107, &(*_t108)); }); vu_str_cat_bytes(&_t107, (const uint8_t *)"(m, k, vu_mhash_", 16); ({ vu_str *_t109 = &(*v_m); vu_str_cat(&_t107, &(*_t109)); }); vu_str_cat_bytes(&_t107, (const uint8_t *)"(m, k), &at);\n", 14); _t107; }); vu_str_cat(&v_s, &_t110); drop_Str(&_t110); });
     #line 26854 "vuc.vu"
     VU_AT(26854);
     #line 26854 "vuc.vu"
-    ({ vu_str _t131 = vu_str_lit("    int64_t n = 8;\n", 19); vu_str_cat(&v_s, &_t131); drop_Str(&_t131); });
+    ({ vu_str _t113 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t113); drop_Str(&_t113); });
     #line 26855 "vuc.vu"
     VU_AT(26855);
     #line 26855 "vuc.vu"
-    ({ vu_str _t134 = vu_str_lit("    while (n < want) { if (n > INT64_MAX / 16) vu_oom(); n *= 2; }\n", 67); vu_str_cat(&v_s, &_t134); drop_Str(&_t134); });
+    ({ vu_str _t119 = ({ vu_str _t116 = {0}; vu_str_cat_bytes(&_t116, (const uint8_t *)"static void vu_mindex_", 22); ({ vu_str *_t117 = &(*v_m); vu_str_cat(&_t116, &(*_t117)); }); vu_str_cat_bytes(&_t116, (const uint8_t *)"(", 1); ({ vu_str *_t118 = &(*v_m); vu_str_cat(&_t116, &(*_t118)); }); vu_str_cat_bytes(&_t116, (const uint8_t *)" *m, int64_t want) {\n", 21); _t116; }); vu_str_cat(&v_s, &_t119); drop_Str(&_t119); });
     #line 26856 "vuc.vu"
     VU_AT(26856);
     #line 26856 "vuc.vu"
-    ({ vu_str _t137 = vu_str_lit("    vu_lfree(m->idx, (size_t)m->nidx * sizeof(uint64_t));\n", 58); vu_str_cat(&v_s, &_t137); drop_Str(&_t137); });
+    ({ vu_str _t122 = vu_str_lit("    int64_t j = 0;\n", 19); vu_str_cat(&v_s, &_t122); drop_Str(&_t122); });
     #line 26857 "vuc.vu"
     VU_AT(26857);
     #line 26857 "vuc.vu"
-    ({ vu_str _t140 = vu_str_lit("    m->idx = (uint64_t *)vu_lalloc((size_t)n * sizeof(uint64_t));\n", 66); vu_str_cat(&v_s, &_t140); drop_Str(&_t140); });
+    ({ vu_str _t125 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) if (m->ents[i].live) m->ents[j++] = m->ents[i];\n", 91); vu_str_cat(&v_s, &_t125); drop_Str(&_t125); });
     #line 26858 "vuc.vu"
     VU_AT(26858);
     #line 26858 "vuc.vu"
-    ({ vu_str _t143 = vu_str_lit("    memset(m->idx, 0, (size_t)n * sizeof(uint64_t));\n", 53); vu_str_cat(&v_s, &_t143); drop_Str(&_t143); });
+    ({ vu_str _t128 = vu_str_lit("    m->nents = j;\n", 18); vu_str_cat(&v_s, &_t128); drop_Str(&_t128); });
     #line 26859 "vuc.vu"
     VU_AT(26859);
     #line 26859 "vuc.vu"
-    ({ vu_str _t146 = vu_str_lit("    m->nidx = n;\n", 17); vu_str_cat(&v_s, &_t146); drop_Str(&_t146); });
+    ({ vu_str _t131 = vu_str_lit("    int64_t n = 8;\n", 19); vu_str_cat(&v_s, &_t131); drop_Str(&_t131); });
     #line 26860 "vuc.vu"
     VU_AT(26860);
     #line 26860 "vuc.vu"
-    ({ vu_str _t149 = vu_str_lit("    uint64_t mask = (uint64_t)n - 1;\n", 37); vu_str_cat(&v_s, &_t149); drop_Str(&_t149); });
+    ({ vu_str _t134 = vu_str_lit("    while (n < want) { if (n > INT64_MAX / 16) vu_oom(); n *= 2; }\n", 67); vu_str_cat(&v_s, &_t134); drop_Str(&_t134); });
     #line 26861 "vuc.vu"
     VU_AT(26861);
     #line 26861 "vuc.vu"
-    ({ vu_str _t152 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) {\n", 45); vu_str_cat(&v_s, &_t152); drop_Str(&_t152); });
+    ({ vu_str _t137 = vu_str_lit("    vu_lfree(m->idx, (size_t)m->nidx * sizeof(uint64_t));\n", 58); vu_str_cat(&v_s, &_t137); drop_Str(&_t137); });
     #line 26862 "vuc.vu"
     VU_AT(26862);
     #line 26862 "vuc.vu"
-    ({ vu_str _t157 = ({ vu_str _t155 = {0}; vu_str_cat_bytes(&_t155, (const uint8_t *)"        uint64_t h = vu_mhash_", 30); ({ vu_str *_t156 = &(*v_m); vu_str_cat(&_t155, &(*_t156)); }); vu_str_cat_bytes(&_t155, (const uint8_t *)"(m, &m->ents[i].key);\n", 22); _t155; }); vu_str_cat(&v_s, &_t157); drop_Str(&_t157); });
+    ({ vu_str _t140 = vu_str_lit("    m->idx = (uint64_t *)vu_lalloc((size_t)n * sizeof(uint64_t));\n", 66); vu_str_cat(&v_s, &_t140); drop_Str(&_t140); });
     #line 26863 "vuc.vu"
     VU_AT(26863);
     #line 26863 "vuc.vu"
-    ({ vu_str _t160 = vu_str_lit("        uint64_t s = h & mask;\n", 31); vu_str_cat(&v_s, &_t160); drop_Str(&_t160); });
+    ({ vu_str _t143 = vu_str_lit("    memset(m->idx, 0, (size_t)n * sizeof(uint64_t));\n", 53); vu_str_cat(&v_s, &_t143); drop_Str(&_t143); });
     #line 26864 "vuc.vu"
     VU_AT(26864);
     #line 26864 "vuc.vu"
-    ({ vu_str _t163 = vu_str_lit("        while (m->idx[s]) s = (s + 1) & mask;\n", 46); vu_str_cat(&v_s, &_t163); drop_Str(&_t163); });
+    ({ vu_str _t146 = vu_str_lit("    m->nidx = n;\n", 17); vu_str_cat(&v_s, &_t146); drop_Str(&_t146); });
     #line 26865 "vuc.vu"
     VU_AT(26865);
     #line 26865 "vuc.vu"
-    ({ vu_str _t166 = vu_str_lit("        m->idx[s] = (h & 0xFFFFFFFF00000000ULL) | (uint64_t)(i + 1);\n", 69); vu_str_cat(&v_s, &_t166); drop_Str(&_t166); });
+    ({ vu_str _t149 = vu_str_lit("    uint64_t mask = (uint64_t)n - 1;\n", 37); vu_str_cat(&v_s, &_t149); drop_Str(&_t149); });
     #line 26866 "vuc.vu"
     VU_AT(26866);
     #line 26866 "vuc.vu"
-    ({ vu_str _t169 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t169); drop_Str(&_t169); });
+    ({ vu_str _t152 = vu_str_lit("    for (int64_t i = 0; i < m->nents; i++) {\n", 45); vu_str_cat(&v_s, &_t152); drop_Str(&_t152); });
     #line 26867 "vuc.vu"
     VU_AT(26867);
     #line 26867 "vuc.vu"
-    ({ vu_str _t172 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t172); drop_Str(&_t172); });
+    ({ vu_str _t157 = ({ vu_str _t155 = {0}; vu_str_cat_bytes(&_t155, (const uint8_t *)"        uint64_t h = vu_mhash_", 30); ({ vu_str *_t156 = &(*v_m); vu_str_cat(&_t155, &(*_t156)); }); vu_str_cat_bytes(&_t155, (const uint8_t *)"(m, &m->ents[i].key);\n", 22); _t155; }); vu_str_cat(&v_s, &_t157); drop_Str(&_t157); });
     #line 26868 "vuc.vu"
     VU_AT(26868);
     #line 26868 "vuc.vu"
-    ({ vu_str _t178 = ({ vu_str _t175 = {0}; vu_str_cat_bytes(&_t175, (const uint8_t *)"static void vu_mbig_", 20); ({ vu_str *_t176 = &(*v_m); vu_str_cat(&_t175, &(*_t176)); }); vu_str_cat_bytes(&_t175, (const uint8_t *)"(", 1); ({ vu_str *_t177 = &(*v_m); vu_str_cat(&_t175, &(*_t177)); }); vu_str_cat_bytes(&_t175, (const uint8_t *)" *m) {\n", 7); _t175; }); vu_str_cat(&v_s, &_t178); drop_Str(&_t178); });
+    ({ vu_str _t160 = vu_str_lit("        uint64_t s = h & mask;\n", 31); vu_str_cat(&v_s, &_t160); drop_Str(&_t160); });
     #line 26869 "vuc.vu"
     VU_AT(26869);
     #line 26869 "vuc.vu"
-    ({ vu_str _t183 = ({ vu_str _t181 = {0}; vu_str_cat_bytes(&_t181, (const uint8_t *)"    vu_mindex_", 14); ({ vu_str *_t182 = &(*v_m); vu_str_cat(&_t181, &(*_t182)); }); vu_str_cat_bytes(&_t181, (const uint8_t *)"(m, (m->live + 1) * 2);\n", 24); _t181; }); vu_str_cat(&v_s, &_t183); drop_Str(&_t183); });
+    ({ vu_str _t163 = vu_str_lit("        while (m->idx[s]) s = (s + 1) & mask;\n", 46); vu_str_cat(&v_s, &_t163); drop_Str(&_t163); });
     #line 26870 "vuc.vu"
     VU_AT(26870);
     #line 26870 "vuc.vu"
-    ({ vu_str _t186 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t186); drop_Str(&_t186); });
+    ({ vu_str _t166 = vu_str_lit("        m->idx[s] = (h & 0xFFFFFFFF00000000ULL) | (uint64_t)(i + 1);\n", 69); vu_str_cat(&v_s, &_t166); drop_Str(&_t166); });
     #line 26871 "vuc.vu"
     VU_AT(26871);
     #line 26871 "vuc.vu"
-    ({ vu_str _t189 = vu_str_lit("/* A new entry for k (not in the map; hash h, and *at the empty slot its probe ended on when the map\n", 101); vu_str_cat(&v_s, &_t189); drop_Str(&_t189); });
+    ({ vu_str _t169 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t169); drop_Str(&_t169); });
     #line 26872 "vuc.vu"
     VU_AT(26872);
     #line 26872 "vuc.vu"
-    ({ vu_str _t192 = vu_str_lit("   has an index), its key copied or (take) taken; returns its number. */\n", 73); vu_str_cat(&v_s, &_t192); drop_Str(&_t192); });
+    ({ vu_str _t172 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t172); drop_Str(&_t172); });
     #line 26873 "vuc.vu"
     VU_AT(26873);
     #line 26873 "vuc.vu"
-    ({ vu_str _t199 = ({ vu_str _t195 = {0}; vu_str_cat_bytes(&_t195, (const uint8_t *)"static int64_t vu_madd_", 23); ({ vu_str *_t196 = &(*v_m); vu_str_cat(&_t195, &(*_t196)); }); vu_str_cat_bytes(&_t195, (const uint8_t *)"(", 1); ({ vu_str *_t197 = &(*v_m); vu_str_cat(&_t195, &(*_t197)); }); vu_str_cat_bytes(&_t195, (const uint8_t *)" *m, ", 5); ({ vu_str *_t198 = &(*v_kc); vu_str_cat(&_t195, &(*_t198)); }); vu_str_cat_bytes(&_t195, (const uint8_t *)" *k, uint64_t h, uint64_t at, bool take) {\n", 43); _t195; }); vu_str_cat(&v_s, &_t199); drop_Str(&_t199); });
+    ({ vu_str _t178 = ({ vu_str _t175 = {0}; vu_str_cat_bytes(&_t175, (const uint8_t *)"static void vu_mbig_", 20); ({ vu_str *_t176 = &(*v_m); vu_str_cat(&_t175, &(*_t176)); }); vu_str_cat_bytes(&_t175, (const uint8_t *)"(", 1); ({ vu_str *_t177 = &(*v_m); vu_str_cat(&_t175, &(*_t177)); }); vu_str_cat_bytes(&_t175, (const uint8_t *)" *m) {\n", 7); _t175; }); vu_str_cat(&v_s, &_t178); drop_Str(&_t178); });
     #line 26874 "vuc.vu"
     VU_AT(26874);
     #line 26874 "vuc.vu"
-    ({ vu_str _t202 = vu_str_lit("    bool probe = false;\n", 24); vu_str_cat(&v_s, &_t202); drop_Str(&_t202); });
+    ({ vu_str _t183 = ({ vu_str _t181 = {0}; vu_str_cat_bytes(&_t181, (const uint8_t *)"    vu_mindex_", 14); ({ vu_str *_t182 = &(*v_m); vu_str_cat(&_t181, &(*_t182)); }); vu_str_cat_bytes(&_t181, (const uint8_t *)"(m, (m->live + 1) * 2);\n", 24); _t181; }); vu_str_cat(&v_s, &_t183); drop_Str(&_t183); });
     #line 26875 "vuc.vu"
     VU_AT(26875);
     #line 26875 "vuc.vu"
-    ({ vu_str _t205 = vu_str_lit("    if (!m->nidx) {\n", 20); vu_str_cat(&v_s, &_t205); drop_Str(&_t205); });
+    ({ vu_str _t186 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t186); drop_Str(&_t186); });
     #line 26876 "vuc.vu"
     VU_AT(26876);
     #line 26876 "vuc.vu"
-    ({ vu_str _t211 = ({ vu_str _t208 = {0}; vu_str_cat_bytes(&_t208, (const uint8_t *)"        if (m->nents >= VU_SMALL_MAP) { vu_mbig_", 48); ({ vu_str *_t209 = &(*v_m); vu_str_cat(&_t208, &(*_t209)); }); vu_str_cat_bytes(&_t208, (const uint8_t *)"(m); h = vu_mhash_", 18); ({ vu_str *_t210 = &(*v_m); vu_str_cat(&_t208, &(*_t210)); }); vu_str_cat_bytes(&_t208, (const uint8_t *)"(m, k); probe = true; }\n", 24); _t208; }); vu_str_cat(&v_s, &_t211); drop_Str(&_t211); });
+    ({ vu_str _t189 = vu_str_lit("/* A new entry for k (not in the map; hash h, and *at the empty slot its probe ended on when the map\n", 101); vu_str_cat(&v_s, &_t189); drop_Str(&_t189); });
     #line 26877 "vuc.vu"
     VU_AT(26877);
     #line 26877 "vuc.vu"
-    ({ vu_str _t216 = ({ vu_str _t214 = {0}; vu_str_cat_bytes(&_t214, (const uint8_t *)"    } else if ((m->nents + 1) * 4 > m->nidx * 3) { vu_mindex_", 61); ({ vu_str *_t215 = &(*v_m); vu_str_cat(&_t214, &(*_t215)); }); vu_str_cat_bytes(&_t214, (const uint8_t *)"(m, (m->live + 1) * 2); probe = true; }\n", 40); _t214; }); vu_str_cat(&v_s, &_t216); drop_Str(&_t216); });
+    ({ vu_str _t192 = vu_str_lit("   has an index), its key copied or (take) taken; returns its number. */\n", 73); vu_str_cat(&v_s, &_t192); drop_Str(&_t192); });
     #line 26878 "vuc.vu"
     VU_AT(26878);
     #line 26878 "vuc.vu"
-    ({ vu_str _t219 = vu_str_lit("    if (m->nents >= (int64_t)UINT32_MAX - 1) vu_oom();   /* (the index holds an entry's number + 1 in 32 bits) */\n", 114); vu_str_cat(&v_s, &_t219); drop_Str(&_t219); });
+    ({ vu_str _t199 = ({ vu_str _t195 = {0}; vu_str_cat_bytes(&_t195, (const uint8_t *)"static int64_t vu_madd_", 23); ({ vu_str *_t196 = &(*v_m); vu_str_cat(&_t195, &(*_t196)); }); vu_str_cat_bytes(&_t195, (const uint8_t *)"(", 1); ({ vu_str *_t197 = &(*v_m); vu_str_cat(&_t195, &(*_t197)); }); vu_str_cat_bytes(&_t195, (const uint8_t *)" *m, ", 5); ({ vu_str *_t198 = &(*v_kc); vu_str_cat(&_t195, &(*_t198)); }); vu_str_cat_bytes(&_t195, (const uint8_t *)" *k, uint64_t h, uint64_t at, bool take) {\n", 43); _t195; }); vu_str_cat(&v_s, &_t199); drop_Str(&_t199); });
     #line 26879 "vuc.vu"
     VU_AT(26879);
     #line 26879 "vuc.vu"
-    ({ vu_str _t222 = vu_str_lit("    if (m->nents == m->cap) {\n", 30); vu_str_cat(&v_s, &_t222); drop_Str(&_t222); });
+    ({ vu_str _t202 = vu_str_lit("    bool probe = false;\n", 24); vu_str_cat(&v_s, &_t202); drop_Str(&_t202); });
     #line 26880 "vuc.vu"
     VU_AT(26880);
     #line 26880 "vuc.vu"
-    ({ vu_str _t227 = ({ vu_str _t225 = {0}; vu_str_cat_bytes(&_t225, (const uint8_t *)"        if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_", 55); ({ vu_str *_t226 = &(*v_m); vu_str_cat(&_t225, &(*_t226)); }); vu_str_cat_bytes(&_t225, (const uint8_t *)") / 2)) vu_oom();\n", 18); _t225; }); vu_str_cat(&v_s, &_t227); drop_Str(&_t227); });
+    ({ vu_str _t205 = vu_str_lit("    if (!m->nidx) {\n", 20); vu_str_cat(&v_s, &_t205); drop_Str(&_t205); });
     #line 26881 "vuc.vu"
     VU_AT(26881);
     #line 26881 "vuc.vu"
-    ({ vu_str _t230 = vu_str_lit("        /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */\n", 108); vu_str_cat(&v_s, &_t230); drop_Str(&_t230); });
+    ({ vu_str _t211 = ({ vu_str _t208 = {0}; vu_str_cat_bytes(&_t208, (const uint8_t *)"        if (m->nents >= VU_SMALL_MAP) { vu_mbig_", 48); ({ vu_str *_t209 = &(*v_m); vu_str_cat(&_t208, &(*_t209)); }); vu_str_cat_bytes(&_t208, (const uint8_t *)"(m); h = vu_mhash_", 18); ({ vu_str *_t210 = &(*v_m); vu_str_cat(&_t208, &(*_t210)); }); vu_str_cat_bytes(&_t208, (const uint8_t *)"(m, k); probe = true; }\n", 24); _t208; }); vu_str_cat(&v_s, &_t211); drop_Str(&_t211); });
     #line 26882 "vuc.vu"
     VU_AT(26882);
     #line 26882 "vuc.vu"
-    ({ vu_str _t233 = vu_str_lit("        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;\n", 78); vu_str_cat(&v_s, &_t233); drop_Str(&_t233); });
+    ({ vu_str _t216 = ({ vu_str _t214 = {0}; vu_str_cat_bytes(&_t214, (const uint8_t *)"    } else if ((m->nents + 1) * 4 > m->nidx * 3) { vu_mindex_", 61); ({ vu_str *_t215 = &(*v_m); vu_str_cat(&_t214, &(*_t215)); }); vu_str_cat_bytes(&_t214, (const uint8_t *)"(m, (m->live + 1) * 2); probe = true; }\n", 40); _t214; }); vu_str_cat(&v_s, &_t216); drop_Str(&_t216); });
     #line 26883 "vuc.vu"
     VU_AT(26883);
     #line 26883 "vuc.vu"
-    ({ vu_str _t242 = ({ vu_str _t236 = {0}; vu_str_cat_bytes(&_t236, (const uint8_t *)"        ME_", 11); ({ vu_str *_t237 = &(*v_m); vu_str_cat(&_t236, &(*_t237)); }); vu_str_cat_bytes(&_t236, (const uint8_t *)" *d = (ME_", 10); ({ vu_str *_t238 = &(*v_m); vu_str_cat(&_t236, &(*_t238)); }); vu_str_cat_bytes(&_t236, (const uint8_t *)" *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_", 48); ({ vu_str *_t239 = &(*v_m); vu_str_cat(&_t236, &(*_t239)); }); vu_str_cat_bytes(&_t236, (const uint8_t *)"), (size_t)c * sizeof(ME_", 25); ({ vu_str *_t240 = &(*v_m); vu_str_cat(&_t236, &(*_t240)); }); vu_str_cat_bytes(&_t236, (const uint8_t *)"), (size_t)m->nents * sizeof(ME_", 32); ({ vu_str *_t241 = &(*v_m); vu_str_cat(&_t236, &(*_t241)); }); vu_str_cat_bytes(&_t236, (const uint8_t *)"));\n", 4); _t236; }); vu_str_cat(&v_s, &_t242); drop_Str(&_t242); });
+    ({ vu_str _t219 = vu_str_lit("    if (m->nents >= (int64_t)UINT32_MAX - 1) vu_oom();   /* (the index holds an entry's number + 1 in 32 bits) */\n", 114); vu_str_cat(&v_s, &_t219); drop_Str(&_t219); });
     #line 26884 "vuc.vu"
     VU_AT(26884);
     #line 26884 "vuc.vu"
-    ({ vu_str _t245 = vu_str_lit("        m->ents = d;\n", 21); vu_str_cat(&v_s, &_t245); drop_Str(&_t245); });
+    ({ vu_str _t222 = vu_str_lit("    if (m->nents == m->cap) {\n", 30); vu_str_cat(&v_s, &_t222); drop_Str(&_t222); });
     #line 26885 "vuc.vu"
     VU_AT(26885);
     #line 26885 "vuc.vu"
-    ({ vu_str _t248 = vu_str_lit("        m->cap = c;\n", 20); vu_str_cat(&v_s, &_t248); drop_Str(&_t248); });
+    ({ vu_str _t227 = ({ vu_str _t225 = {0}; vu_str_cat_bytes(&_t225, (const uint8_t *)"        if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_", 55); ({ vu_str *_t226 = &(*v_m); vu_str_cat(&_t225, &(*_t226)); }); vu_str_cat_bytes(&_t225, (const uint8_t *)") / 2)) vu_oom();\n", 18); _t225; }); vu_str_cat(&v_s, &_t227); drop_Str(&_t227); });
     #line 26886 "vuc.vu"
     VU_AT(26886);
     #line 26886 "vuc.vu"
-    ({ vu_str _t251 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t251); drop_Str(&_t251); });
+    ({ vu_str _t230 = vu_str_lit("        /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */\n", 108); vu_str_cat(&v_s, &_t230); drop_Str(&_t230); });
     #line 26887 "vuc.vu"
     VU_AT(26887);
     #line 26887 "vuc.vu"
-    ({ vu_str _t254 = vu_str_lit("    int64_t e = m->nents;\n", 26); vu_str_cat(&v_s, &_t254); drop_Str(&_t254); });
+    ({ vu_str _t233 = vu_str_lit("        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;\n", 78); vu_str_cat(&v_s, &_t233); drop_Str(&_t233); });
     #line 26888 "vuc.vu"
     VU_AT(26888);
     #line 26888 "vuc.vu"
-    ({ vu_str _t259 = ({ vu_str _t257 = {0}; vu_str_cat_bytes(&_t257, (const uint8_t *)"    ME_", 7); ({ vu_str *_t258 = &(*v_m); vu_str_cat(&_t257, &(*_t258)); }); vu_str_cat_bytes(&_t257, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t257; }); vu_str_cat(&v_s, &_t259); drop_Str(&_t259); });
+    ({ vu_str _t242 = ({ vu_str _t236 = {0}; vu_str_cat_bytes(&_t236, (const uint8_t *)"        ME_", 11); ({ vu_str *_t237 = &(*v_m); vu_str_cat(&_t236, &(*_t237)); }); vu_str_cat_bytes(&_t236, (const uint8_t *)" *d = (ME_", 10); ({ vu_str *_t238 = &(*v_m); vu_str_cat(&_t236, &(*_t238)); }); vu_str_cat_bytes(&_t236, (const uint8_t *)" *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_", 48); ({ vu_str *_t239 = &(*v_m); vu_str_cat(&_t236, &(*_t239)); }); vu_str_cat_bytes(&_t236, (const uint8_t *)"), (size_t)c * sizeof(ME_", 25); ({ vu_str *_t240 = &(*v_m); vu_str_cat(&_t236, &(*_t240)); }); vu_str_cat_bytes(&_t236, (const uint8_t *)"), (size_t)m->nents * sizeof(ME_", 32); ({ vu_str *_t241 = &(*v_m); vu_str_cat(&_t236, &(*_t241)); }); vu_str_cat_bytes(&_t236, (const uint8_t *)"));\n", 4); _t236; }); vu_str_cat(&v_s, &_t242); drop_Str(&_t242); });
     #line 26889 "vuc.vu"
     VU_AT(26889);
     #line 26889 "vuc.vu"
-    ({ vu_str _t262 = vu_str_lit("    en->key = *k; en->live = true;\n", 35); vu_str_cat(&v_s, &_t262); drop_Str(&_t262); });
+    ({ vu_str _t245 = vu_str_lit("        m->ents = d;\n", 21); vu_str_cat(&v_s, &_t245); drop_Str(&_t245); });
     #line 26890 "vuc.vu"
     VU_AT(26890);
     #line 26890 "vuc.vu"
-    ({ vu_str _t265 = vu_str_lit("    m->nents++;\n", 16); vu_str_cat(&v_s, &_t265); drop_Str(&_t265); });
+    ({ vu_str _t248 = vu_str_lit("        m->cap = c;\n", 20); vu_str_cat(&v_s, &_t248); drop_Str(&_t248); });
     #line 26891 "vuc.vu"
     VU_AT(26891);
     #line 26891 "vuc.vu"
-    ({ vu_str _t268 = vu_str_lit("    m->live++;\n", 15); vu_str_cat(&v_s, &_t268); drop_Str(&_t268); });
+    ({ vu_str _t251 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t251); drop_Str(&_t251); });
     #line 26892 "vuc.vu"
     VU_AT(26892);
     #line 26892 "vuc.vu"
-    ({ vu_str _t271 = vu_str_lit("    if (m->nidx) {\n", 19); vu_str_cat(&v_s, &_t271); drop_Str(&_t271); });
+    ({ vu_str _t254 = vu_str_lit("    int64_t e = m->nents;\n", 26); vu_str_cat(&v_s, &_t254); drop_Str(&_t254); });
     #line 26893 "vuc.vu"
     VU_AT(26893);
     #line 26893 "vuc.vu"
-    ({ vu_str _t274 = vu_str_lit("        uint64_t mask = (uint64_t)m->nidx - 1;\n", 47); vu_str_cat(&v_s, &_t274); drop_Str(&_t274); });
+    ({ vu_str _t259 = ({ vu_str _t257 = {0}; vu_str_cat_bytes(&_t257, (const uint8_t *)"    ME_", 7); ({ vu_str *_t258 = &(*v_m); vu_str_cat(&_t257, &(*_t258)); }); vu_str_cat_bytes(&_t257, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t257; }); vu_str_cat(&v_s, &_t259); drop_Str(&_t259); });
     #line 26894 "vuc.vu"
     VU_AT(26894);
     #line 26894 "vuc.vu"
-    ({ vu_str _t277 = vu_str_lit("        if (probe) { at = h & mask; while (m->idx[at]) at = (at + 1) & mask; }\n", 79); vu_str_cat(&v_s, &_t277); drop_Str(&_t277); });
+    ({ vu_str _t262 = vu_str_lit("    en->key = *k; en->live = true;\n", 35); vu_str_cat(&v_s, &_t262); drop_Str(&_t262); });
     #line 26895 "vuc.vu"
     VU_AT(26895);
     #line 26895 "vuc.vu"
-    ({ vu_str _t280 = vu_str_lit("        m->idx[at] = (h & 0xFFFFFFFF00000000ULL) | (uint64_t)(e + 1);\n", 70); vu_str_cat(&v_s, &_t280); drop_Str(&_t280); });
+    ({ vu_str _t265 = vu_str_lit("    m->nents++;\n", 16); vu_str_cat(&v_s, &_t265); drop_Str(&_t265); });
     #line 26896 "vuc.vu"
     VU_AT(26896);
     #line 26896 "vuc.vu"
-    ({ vu_str _t283 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t283); drop_Str(&_t283); });
+    ({ vu_str _t268 = vu_str_lit("    m->live++;\n", 15); vu_str_cat(&v_s, &_t268); drop_Str(&_t268); });
     #line 26897 "vuc.vu"
     VU_AT(26897);
     #line 26897 "vuc.vu"
-    ({ vu_str _t286 = vu_str_lit("    return e;\n", 14); vu_str_cat(&v_s, &_t286); drop_Str(&_t286); });
+    ({ vu_str _t271 = vu_str_lit("    if (m->nidx) {\n", 19); vu_str_cat(&v_s, &_t271); drop_Str(&_t271); });
     #line 26898 "vuc.vu"
     VU_AT(26898);
     #line 26898 "vuc.vu"
-    ({ vu_str _t289 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t289); drop_Str(&_t289); });
+    ({ vu_str _t274 = vu_str_lit("        uint64_t mask = (uint64_t)m->nidx - 1;\n", 47); vu_str_cat(&v_s, &_t274); drop_Str(&_t274); });
     #line 26899 "vuc.vu"
     VU_AT(26899);
     #line 26899 "vuc.vu"
-    ({ vu_str _t297 = ({ vu_str _t292 = {0}; vu_str_cat_bytes(&_t292, (const uint8_t *)"static void vu_mput_", 20); ({ vu_str *_t293 = &(*v_m); vu_str_cat(&_t292, &(*_t293)); }); vu_str_cat_bytes(&_t292, (const uint8_t *)"(", 1); ({ vu_str *_t294 = &(*v_m); vu_str_cat(&_t292, &(*_t294)); }); vu_str_cat_bytes(&_t292, (const uint8_t *)" *m, ", 5); ({ vu_str *_t295 = &(*v_kc); vu_str_cat(&_t292, &(*_t295)); }); vu_str_cat_bytes(&_t292, (const uint8_t *)" *k, ", 5); ({ vu_str *_t296 = &(*v_vc); vu_str_cat(&_t292, &(*_t296)); }); vu_str_cat_bytes(&_t292, (const uint8_t *)" v, bool take) {\n", 17); _t292; }); vu_str_cat(&v_s, &_t297); drop_Str(&_t297); });
+    ({ vu_str _t277 = vu_str_lit("        if (probe) { at = h & mask; while (m->idx[at]) at = (at + 1) & mask; }\n", 79); vu_str_cat(&v_s, &_t277); drop_Str(&_t277); });
     #line 26900 "vuc.vu"
     VU_AT(26900);
     #line 26900 "vuc.vu"
-    ({ vu_str _t300 = vu_str_lit("    uint64_t h = 0, at = 0;\n", 28); vu_str_cat(&v_s, &_t300); drop_Str(&_t300); });
+    ({ vu_str _t280 = vu_str_lit("        m->idx[at] = (h & 0xFFFFFFFF00000000ULL) | (uint64_t)(e + 1);\n", 70); vu_str_cat(&v_s, &_t280); drop_Str(&_t280); });
     #line 26901 "vuc.vu"
     VU_AT(26901);
     #line 26901 "vuc.vu"
-    ({ vu_str _t303 = vu_str_lit("    int64_t e;\n", 15); vu_str_cat(&v_s, &_t303); drop_Str(&_t303); });
+    ({ vu_str _t283 = vu_str_lit("    }\n", 6); vu_str_cat(&v_s, &_t283); drop_Str(&_t283); });
     #line 26902 "vuc.vu"
     VU_AT(26902);
     #line 26902 "vuc.vu"
-    ({ vu_str _t309 = ({ vu_str _t306 = {0}; vu_str_cat_bytes(&_t306, (const uint8_t *)"    if (m->nidx) { h = vu_mhash_", 32); ({ vu_str *_t307 = &(*v_m); vu_str_cat(&_t306, &(*_t307)); }); vu_str_cat_bytes(&_t306, (const uint8_t *)"(m, k); e = vu_mfindh_", 22); ({ vu_str *_t308 = &(*v_m); vu_str_cat(&_t306, &(*_t308)); }); vu_str_cat_bytes(&_t306, (const uint8_t *)"(m, k, h, &at); }\n", 18); _t306; }); vu_str_cat(&v_s, &_t309); drop_Str(&_t309); });
+    ({ vu_str _t286 = vu_str_lit("    return e;\n", 14); vu_str_cat(&v_s, &_t286); drop_Str(&_t286); });
     #line 26903 "vuc.vu"
     VU_AT(26903);
     #line 26903 "vuc.vu"
-    ({ vu_str _t314 = ({ vu_str _t312 = {0}; vu_str_cat_bytes(&_t312, (const uint8_t *)"    else e = vu_mfind_", 22); ({ vu_str *_t313 = &(*v_m); vu_str_cat(&_t312, &(*_t313)); }); vu_str_cat_bytes(&_t312, (const uint8_t *)"(m, k);\n", 8); _t312; }); vu_str_cat(&v_s, &_t314); drop_Str(&_t314); });
+    ({ vu_str _t289 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t289); drop_Str(&_t289); });
     #line 26904 "vuc.vu"
     VU_AT(26904);
     #line 26904 "vuc.vu"
-    ({ vu_str _t320 = ({ vu_str _t317 = {0}; vu_str_cat_bytes(&_t317, (const uint8_t *)"    if (e >= 0) { ME_", 21); ({ vu_str *_t318 = &(*v_m); vu_str_cat(&_t317, &(*_t318)); }); vu_str_cat_bytes(&_t317, (const uint8_t *)" *en = &m->ents[e]; drop_", 25); ({ vu_str *_t319 = &(*v_vm); vu_str_cat(&_t317, &(*_t319)); }); vu_str_cat_bytes(&_t317, (const uint8_t *)"(&en->val);en->val = v; (void)take; return; }\n", 46); _t317; }); vu_str_cat(&v_s, &_t320); drop_Str(&_t320); });
+    ({ vu_str _t297 = ({ vu_str _t292 = {0}; vu_str_cat_bytes(&_t292, (const uint8_t *)"static void vu_mput_", 20); ({ vu_str *_t293 = &(*v_m); vu_str_cat(&_t292, &(*_t293)); }); vu_str_cat_bytes(&_t292, (const uint8_t *)"(", 1); ({ vu_str *_t294 = &(*v_m); vu_str_cat(&_t292, &(*_t294)); }); vu_str_cat_bytes(&_t292, (const uint8_t *)" *m, ", 5); ({ vu_str *_t295 = &(*v_kc); vu_str_cat(&_t292, &(*_t295)); }); vu_str_cat_bytes(&_t292, (const uint8_t *)" *k, ", 5); ({ vu_str *_t296 = &(*v_vc); vu_str_cat(&_t292, &(*_t296)); }); vu_str_cat_bytes(&_t292, (const uint8_t *)" v, bool take) {\n", 17); _t292; }); vu_str_cat(&v_s, &_t297); drop_Str(&_t297); });
     #line 26905 "vuc.vu"
     VU_AT(26905);
     #line 26905 "vuc.vu"
-    ({ vu_str _t325 = ({ vu_str _t323 = {0}; vu_str_cat_bytes(&_t323, (const uint8_t *)"    e = vu_madd_", 16); ({ vu_str *_t324 = &(*v_m); vu_str_cat(&_t323, &(*_t324)); }); vu_str_cat_bytes(&_t323, (const uint8_t *)"(m, k, h, at, take);\n", 21); _t323; }); vu_str_cat(&v_s, &_t325); drop_Str(&_t325); });
+    ({ vu_str _t300 = vu_str_lit("    uint64_t h = 0, at = 0;\n", 28); vu_str_cat(&v_s, &_t300); drop_Str(&_t300); });
     #line 26906 "vuc.vu"
     VU_AT(26906);
     #line 26906 "vuc.vu"
-    ({ vu_str _t328 = vu_str_lit("    m->ents[e].val = v;\n", 24); vu_str_cat(&v_s, &_t328); drop_Str(&_t328); });
+    ({ vu_str _t303 = vu_str_lit("    int64_t e;\n", 15); vu_str_cat(&v_s, &_t303); drop_Str(&_t303); });
     #line 26907 "vuc.vu"
     VU_AT(26907);
     #line 26907 "vuc.vu"
-    ({ vu_str _t331 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t331); drop_Str(&_t331); });
+    ({ vu_str _t309 = ({ vu_str _t306 = {0}; vu_str_cat_bytes(&_t306, (const uint8_t *)"    if (m->nidx) { h = vu_mhash_", 32); ({ vu_str *_t307 = &(*v_m); vu_str_cat(&_t306, &(*_t307)); }); vu_str_cat_bytes(&_t306, (const uint8_t *)"(m, k); e = vu_mfindh_", 22); ({ vu_str *_t308 = &(*v_m); vu_str_cat(&_t306, &(*_t308)); }); vu_str_cat_bytes(&_t306, (const uint8_t *)"(m, k, h, &at); }\n", 18); _t306; }); vu_str_cat(&v_s, &_t309); drop_Str(&_t309); });
     #line 26908 "vuc.vu"
     VU_AT(26908);
     #line 26908 "vuc.vu"
-    ({ vu_str _t341 = ({ vu_str _t334 = {0}; vu_str_cat_bytes(&_t334, (const uint8_t *)"static void vu_mset_", 20); ({ vu_str *_t335 = &(*v_m); vu_str_cat(&_t334, &(*_t335)); }); vu_str_cat_bytes(&_t334, (const uint8_t *)"(", 1); ({ vu_str *_t336 = &(*v_m); vu_str_cat(&_t334, &(*_t336)); }); vu_str_cat_bytes(&_t334, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t337 = &(*v_kc); vu_str_cat(&_t334, &(*_t337)); }); vu_str_cat_bytes(&_t334, (const uint8_t *)" *k, ", 5); ({ vu_str *_t338 = &(*v_vc); vu_str_cat(&_t334, &(*_t338)); }); vu_str_cat_bytes(&_t334, (const uint8_t *)" v, int line) { (void)line; vu_mput_", 36); ({ vu_str *_t339 = &(*v_m); vu_str_cat(&_t334, &(*_t339)); }); vu_str_cat_bytes(&_t334, (const uint8_t *)"(m, (", 5); ({ vu_str *_t340 = &(*v_kc); vu_str_cat(&_t334, &(*_t340)); }); vu_str_cat_bytes(&_t334, (const uint8_t *)" *)k, v, false); }\n", 19); _t334; }); vu_str_cat(&v_s, &_t341); drop_Str(&_t341); });
+    ({ vu_str _t314 = ({ vu_str _t312 = {0}; vu_str_cat_bytes(&_t312, (const uint8_t *)"    else e = vu_mfind_", 22); ({ vu_str *_t313 = &(*v_m); vu_str_cat(&_t312, &(*_t313)); }); vu_str_cat_bytes(&_t312, (const uint8_t *)"(m, k);\n", 8); _t312; }); vu_str_cat(&v_s, &_t314); drop_Str(&_t314); });
     #line 26909 "vuc.vu"
     VU_AT(26909);
     #line 26909 "vuc.vu"
-    ({ vu_str _t344 = vu_str_lit("/* Takes ownership of *k: the map keeps it, or frees it if the key was already there. */\n", 89); vu_str_cat(&v_s, &_t344); drop_Str(&_t344); });
+    ({ vu_str _t320 = ({ vu_str _t317 = {0}; vu_str_cat_bytes(&_t317, (const uint8_t *)"    if (e >= 0) { ME_", 21); ({ vu_str *_t318 = &(*v_m); vu_str_cat(&_t317, &(*_t318)); }); vu_str_cat_bytes(&_t317, (const uint8_t *)" *en = &m->ents[e]; drop_", 25); ({ vu_str *_t319 = &(*v_vm); vu_str_cat(&_t317, &(*_t319)); }); vu_str_cat_bytes(&_t317, (const uint8_t *)"(&en->val);en->val = v; (void)take; return; }\n", 46); _t317; }); vu_str_cat(&v_s, &_t320); drop_Str(&_t320); });
     #line 26910 "vuc.vu"
     VU_AT(26910);
     #line 26910 "vuc.vu"
-    ({ vu_str _t353 = ({ vu_str _t347 = {0}; vu_str_cat_bytes(&_t347, (const uint8_t *)"static void vu_mtake_", 21); ({ vu_str *_t348 = &(*v_m); vu_str_cat(&_t347, &(*_t348)); }); vu_str_cat_bytes(&_t347, (const uint8_t *)"(", 1); ({ vu_str *_t349 = &(*v_m); vu_str_cat(&_t347, &(*_t349)); }); vu_str_cat_bytes(&_t347, (const uint8_t *)" *m, ", 5); ({ vu_str *_t350 = &(*v_kc); vu_str_cat(&_t347, &(*_t350)); }); vu_str_cat_bytes(&_t347, (const uint8_t *)" *k, ", 5); ({ vu_str *_t351 = &(*v_vc); vu_str_cat(&_t347, &(*_t351)); }); vu_str_cat_bytes(&_t347, (const uint8_t *)" v, int line) { (void)line; vu_mput_", 36); ({ vu_str *_t352 = &(*v_m); vu_str_cat(&_t347, &(*_t352)); }); vu_str_cat_bytes(&_t347, (const uint8_t *)"(m, k, v, true); }\n", 19); _t347; }); vu_str_cat(&v_s, &_t353); drop_Str(&_t353); });
+    ({ vu_str _t325 = ({ vu_str _t323 = {0}; vu_str_cat_bytes(&_t323, (const uint8_t *)"    e = vu_madd_", 16); ({ vu_str *_t324 = &(*v_m); vu_str_cat(&_t323, &(*_t324)); }); vu_str_cat_bytes(&_t323, (const uint8_t *)"(m, k, h, at, take);\n", 21); _t323; }); vu_str_cat(&v_s, &_t325); drop_Str(&_t325); });
     #line 26911 "vuc.vu"
     VU_AT(26911);
     #line 26911 "vuc.vu"
-    ({ vu_str _t361 = ({ vu_str _t356 = {0}; vu_str_cat_bytes(&_t356, (const uint8_t *)"static ", 7); ({ vu_str *_t357 = &(*v_vc); vu_str_cat(&_t356, &(*_t357)); }); vu_str_cat_bytes(&_t356, (const uint8_t *)" *vu_mget_", 10); ({ vu_str *_t358 = &(*v_m); vu_str_cat(&_t356, &(*_t358)); }); vu_str_cat_bytes(&_t356, (const uint8_t *)"(", 1); ({ vu_str *_t359 = &(*v_m); vu_str_cat(&_t356, &(*_t359)); }); vu_str_cat_bytes(&_t356, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t360 = &(*v_kc); vu_str_cat(&_t356, &(*_t360)); }); vu_str_cat_bytes(&_t356, (const uint8_t *)" *k, int line) {\n", 17); _t356; }); vu_str_cat(&v_s, &_t361); drop_Str(&_t361); });
+    ({ vu_str _t328 = vu_str_lit("    m->ents[e].val = v;\n", 24); vu_str_cat(&v_s, &_t328); drop_Str(&_t328); });
     #line 26912 "vuc.vu"
     VU_AT(26912);
     #line 26912 "vuc.vu"
-    ({ vu_str _t366 = ({ vu_str _t364 = {0}; vu_str_cat_bytes(&_t364, (const uint8_t *)"    int64_t e = vu_mfind_", 25); ({ vu_str *_t365 = &(*v_m); vu_str_cat(&_t364, &(*_t365)); }); vu_str_cat_bytes(&_t364, (const uint8_t *)"(m, k);\n", 8); _t364; }); vu_str_cat(&v_s, &_t366); drop_Str(&_t366); });
+    ({ vu_str _t331 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t331); drop_Str(&_t331); });
     #line 26913 "vuc.vu"
     VU_AT(26913);
     #line 26913 "vuc.vu"
-    ({ vu_str _t369 = vu_str_lit("    if (e < 0) vu_fail(line, \"key not found in map\");\n", 54); vu_str_cat(&v_s, &_t369); drop_Str(&_t369); });
+    ({ vu_str _t341 = ({ vu_str _t334 = {0}; vu_str_cat_bytes(&_t334, (const uint8_t *)"static void vu_mset_", 20); ({ vu_str *_t335 = &(*v_m); vu_str_cat(&_t334, &(*_t335)); }); vu_str_cat_bytes(&_t334, (const uint8_t *)"(", 1); ({ vu_str *_t336 = &(*v_m); vu_str_cat(&_t334, &(*_t336)); }); vu_str_cat_bytes(&_t334, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t337 = &(*v_kc); vu_str_cat(&_t334, &(*_t337)); }); vu_str_cat_bytes(&_t334, (const uint8_t *)" *k, ", 5); ({ vu_str *_t338 = &(*v_vc); vu_str_cat(&_t334, &(*_t338)); }); vu_str_cat_bytes(&_t334, (const uint8_t *)" v, int line) { (void)line; vu_mput_", 36); ({ vu_str *_t339 = &(*v_m); vu_str_cat(&_t334, &(*_t339)); }); vu_str_cat_bytes(&_t334, (const uint8_t *)"(m, (", 5); ({ vu_str *_t340 = &(*v_kc); vu_str_cat(&_t334, &(*_t340)); }); vu_str_cat_bytes(&_t334, (const uint8_t *)" *)k, v, false); }\n", 19); _t334; }); vu_str_cat(&v_s, &_t341); drop_Str(&_t341); });
     #line 26914 "vuc.vu"
     VU_AT(26914);
     #line 26914 "vuc.vu"
-    ({ vu_str _t372 = vu_str_lit("    return &m->ents[e].val;\n", 28); vu_str_cat(&v_s, &_t372); drop_Str(&_t372); });
+    ({ vu_str _t344 = vu_str_lit("/* Takes ownership of *k: the map keeps it, or frees it if the key was already there. */\n", 89); vu_str_cat(&v_s, &_t344); drop_Str(&_t344); });
     #line 26915 "vuc.vu"
     VU_AT(26915);
     #line 26915 "vuc.vu"
-    ({ vu_str _t375 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t375); drop_Str(&_t375); });
+    ({ vu_str _t353 = ({ vu_str _t347 = {0}; vu_str_cat_bytes(&_t347, (const uint8_t *)"static void vu_mtake_", 21); ({ vu_str *_t348 = &(*v_m); vu_str_cat(&_t347, &(*_t348)); }); vu_str_cat_bytes(&_t347, (const uint8_t *)"(", 1); ({ vu_str *_t349 = &(*v_m); vu_str_cat(&_t347, &(*_t349)); }); vu_str_cat_bytes(&_t347, (const uint8_t *)" *m, ", 5); ({ vu_str *_t350 = &(*v_kc); vu_str_cat(&_t347, &(*_t350)); }); vu_str_cat_bytes(&_t347, (const uint8_t *)" *k, ", 5); ({ vu_str *_t351 = &(*v_vc); vu_str_cat(&_t347, &(*_t351)); }); vu_str_cat_bytes(&_t347, (const uint8_t *)" v, int line) { (void)line; vu_mput_", 36); ({ vu_str *_t352 = &(*v_m); vu_str_cat(&_t347, &(*_t352)); }); vu_str_cat_bytes(&_t347, (const uint8_t *)"(m, k, v, true); }\n", 19); _t347; }); vu_str_cat(&v_s, &_t353); drop_Str(&_t353); });
     #line 26916 "vuc.vu"
     VU_AT(26916);
     #line 26916 "vuc.vu"
-    ({ vu_str _t383 = ({ vu_str _t378 = {0}; vu_str_cat_bytes(&_t378, (const uint8_t *)"static bool vu_mhas_", 20); ({ vu_str *_t379 = &(*v_m); vu_str_cat(&_t378, &(*_t379)); }); vu_str_cat_bytes(&_t378, (const uint8_t *)"(const ", 7); ({ vu_str *_t380 = &(*v_m); vu_str_cat(&_t378, &(*_t380)); }); vu_str_cat_bytes(&_t378, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t381 = &(*v_kc); vu_str_cat(&_t378, &(*_t381)); }); vu_str_cat_bytes(&_t378, (const uint8_t *)" *k) { return vu_mfind_", 23); ({ vu_str *_t382 = &(*v_m); vu_str_cat(&_t378, &(*_t382)); }); vu_str_cat_bytes(&_t378, (const uint8_t *)"(m, k) >= 0; }\n", 15); _t378; }); vu_str_cat(&v_s, &_t383); drop_Str(&_t383); });
+    ({ vu_str _t361 = ({ vu_str _t356 = {0}; vu_str_cat_bytes(&_t356, (const uint8_t *)"static ", 7); ({ vu_str *_t357 = &(*v_vc); vu_str_cat(&_t356, &(*_t357)); }); vu_str_cat_bytes(&_t356, (const uint8_t *)" *vu_mget_", 10); ({ vu_str *_t358 = &(*v_m); vu_str_cat(&_t356, &(*_t358)); }); vu_str_cat_bytes(&_t356, (const uint8_t *)"(", 1); ({ vu_str *_t359 = &(*v_m); vu_str_cat(&_t356, &(*_t359)); }); vu_str_cat_bytes(&_t356, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t360 = &(*v_kc); vu_str_cat(&_t356, &(*_t360)); }); vu_str_cat_bytes(&_t356, (const uint8_t *)" *k, int line) {\n", 17); _t356; }); vu_str_cat(&v_s, &_t361); drop_Str(&_t361); });
     #line 26917 "vuc.vu"
     VU_AT(26917);
     #line 26917 "vuc.vu"
-    ({ vu_str _t390 = ({ vu_str _t386 = {0}; vu_str_cat_bytes(&_t386, (const uint8_t *)"static bool vu_mremove_", 23); ({ vu_str *_t387 = &(*v_m); vu_str_cat(&_t386, &(*_t387)); }); vu_str_cat_bytes(&_t386, (const uint8_t *)"(", 1); ({ vu_str *_t388 = &(*v_m); vu_str_cat(&_t386, &(*_t388)); }); vu_str_cat_bytes(&_t386, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t389 = &(*v_kc); vu_str_cat(&_t386, &(*_t389)); }); vu_str_cat_bytes(&_t386, (const uint8_t *)" *k) {\n", 7); _t386; }); vu_str_cat(&v_s, &_t390); drop_Str(&_t390); });
+    ({ vu_str _t366 = ({ vu_str _t364 = {0}; vu_str_cat_bytes(&_t364, (const uint8_t *)"    int64_t e = vu_mfind_", 25); ({ vu_str *_t365 = &(*v_m); vu_str_cat(&_t364, &(*_t365)); }); vu_str_cat_bytes(&_t364, (const uint8_t *)"(m, k);\n", 8); _t364; }); vu_str_cat(&v_s, &_t366); drop_Str(&_t366); });
     #line 26918 "vuc.vu"
     VU_AT(26918);
     #line 26918 "vuc.vu"
-    ({ vu_str _t395 = ({ vu_str _t393 = {0}; vu_str_cat_bytes(&_t393, (const uint8_t *)"    int64_t e = vu_mfind_", 25); ({ vu_str *_t394 = &(*v_m); vu_str_cat(&_t393, &(*_t394)); }); vu_str_cat_bytes(&_t393, (const uint8_t *)"(m, k);\n", 8); _t393; }); vu_str_cat(&v_s, &_t395); drop_Str(&_t395); });
+    ({ vu_str _t369 = vu_str_lit("    if (e < 0) vu_fail(line, \"key not found in map\");\n", 54); vu_str_cat(&v_s, &_t369); drop_Str(&_t369); });
     #line 26919 "vuc.vu"
     VU_AT(26919);
     #line 26919 "vuc.vu"
-    ({ vu_str _t398 = vu_str_lit("    if (e < 0) return false;\n", 29); vu_str_cat(&v_s, &_t398); drop_Str(&_t398); });
+    ({ vu_str _t372 = vu_str_lit("    return &m->ents[e].val;\n", 28); vu_str_cat(&v_s, &_t372); drop_Str(&_t372); });
     #line 26920 "vuc.vu"
     VU_AT(26920);
     #line 26920 "vuc.vu"
-    ({ vu_str _t403 = ({ vu_str _t401 = {0}; vu_str_cat_bytes(&_t401, (const uint8_t *)"    ME_", 7); ({ vu_str *_t402 = &(*v_m); vu_str_cat(&_t401, &(*_t402)); }); vu_str_cat_bytes(&_t401, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t401; }); vu_str_cat(&v_s, &_t403); drop_Str(&_t403); });
+    ({ vu_str _t375 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t375); drop_Str(&_t375); });
     #line 26921 "vuc.vu"
     VU_AT(26921);
     #line 26921 "vuc.vu"
-    ({ vu_str _t408 = ({ vu_str _t406 = {0}; vu_str_cat_bytes(&_t406, (const uint8_t *)"    drop_", 9); ({ vu_str *_t407 = &(*v_vm); vu_str_cat(&_t406, &(*_t407)); }); vu_str_cat_bytes(&_t406, (const uint8_t *)"(&en->val);\n", 12); _t406; }); vu_str_cat(&v_s, &_t408); drop_Str(&_t408); });
+    ({ vu_str _t383 = ({ vu_str _t378 = {0}; vu_str_cat_bytes(&_t378, (const uint8_t *)"static bool vu_mhas_", 20); ({ vu_str *_t379 = &(*v_m); vu_str_cat(&_t378, &(*_t379)); }); vu_str_cat_bytes(&_t378, (const uint8_t *)"(const ", 7); ({ vu_str *_t380 = &(*v_m); vu_str_cat(&_t378, &(*_t380)); }); vu_str_cat_bytes(&_t378, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t381 = &(*v_kc); vu_str_cat(&_t378, &(*_t381)); }); vu_str_cat_bytes(&_t378, (const uint8_t *)" *k) { return vu_mfind_", 23); ({ vu_str *_t382 = &(*v_m); vu_str_cat(&_t378, &(*_t382)); }); vu_str_cat_bytes(&_t378, (const uint8_t *)"(m, k) >= 0; }\n", 15); _t378; }); vu_str_cat(&v_s, &_t383); drop_Str(&_t383); });
     #line 26922 "vuc.vu"
     VU_AT(26922);
     #line 26922 "vuc.vu"
-    ({ vu_str _t411 = vu_str_lit("    en->live = false;\n", 22); vu_str_cat(&v_s, &_t411); drop_Str(&_t411); });
+    ({ vu_str _t390 = ({ vu_str _t386 = {0}; vu_str_cat_bytes(&_t386, (const uint8_t *)"static bool vu_mremove_", 23); ({ vu_str *_t387 = &(*v_m); vu_str_cat(&_t386, &(*_t387)); }); vu_str_cat_bytes(&_t386, (const uint8_t *)"(", 1); ({ vu_str *_t388 = &(*v_m); vu_str_cat(&_t386, &(*_t388)); }); vu_str_cat_bytes(&_t386, (const uint8_t *)" *m, const ", 11); ({ vu_str *_t389 = &(*v_kc); vu_str_cat(&_t386, &(*_t389)); }); vu_str_cat_bytes(&_t386, (const uint8_t *)" *k) {\n", 7); _t386; }); vu_str_cat(&v_s, &_t390); drop_Str(&_t390); });
     #line 26923 "vuc.vu"
     VU_AT(26923);
     #line 26923 "vuc.vu"
-    ({ vu_str _t414 = vu_str_lit("    m->live--;\n", 15); vu_str_cat(&v_s, &_t414); drop_Str(&_t414); });
+    ({ vu_str _t395 = ({ vu_str _t393 = {0}; vu_str_cat_bytes(&_t393, (const uint8_t *)"    int64_t e = vu_mfind_", 25); ({ vu_str *_t394 = &(*v_m); vu_str_cat(&_t393, &(*_t394)); }); vu_str_cat_bytes(&_t393, (const uint8_t *)"(m, k);\n", 8); _t393; }); vu_str_cat(&v_s, &_t395); drop_Str(&_t395); });
     #line 26924 "vuc.vu"
     VU_AT(26924);
     #line 26924 "vuc.vu"
-    ({ vu_str _t417 = vu_str_lit("    return true;\n", 17); vu_str_cat(&v_s, &_t417); drop_Str(&_t417); });
+    ({ vu_str _t398 = vu_str_lit("    if (e < 0) return false;\n", 29); vu_str_cat(&v_s, &_t398); drop_Str(&_t398); });
     #line 26925 "vuc.vu"
     VU_AT(26925);
     #line 26925 "vuc.vu"
-    ({ vu_str _t420 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t420); drop_Str(&_t420); });
+    ({ vu_str _t403 = ({ vu_str _t401 = {0}; vu_str_cat_bytes(&_t401, (const uint8_t *)"    ME_", 7); ({ vu_str *_t402 = &(*v_m); vu_str_cat(&_t401, &(*_t402)); }); vu_str_cat_bytes(&_t401, (const uint8_t *)" *en = &m->ents[e];\n", 20); _t401; }); vu_str_cat(&v_s, &_t403); drop_Str(&_t403); });
     #line 26926 "vuc.vu"
     VU_AT(26926);
     #line 26926 "vuc.vu"
-    ({ vu_str _t426 = ({ vu_str _t423 = {0}; vu_str_cat_bytes(&_t423, (const uint8_t *)"static void vu_dropents_", 24); ({ vu_str *_t424 = &(*v_m); vu_str_cat(&_t423, &(*_t424)); }); vu_str_cat_bytes(&_t423, (const uint8_t *)"(ME_", 4); ({ vu_str *_t425 = &(*v_m); vu_str_cat(&_t423, &(*_t425)); }); vu_str_cat_bytes(&_t423, (const uint8_t *)" *ents, int64_t n) {\n", 21); _t423; }); vu_str_cat(&v_s, &_t426); drop_Str(&_t426); });
+    ({ vu_str _t408 = ({ vu_str _t406 = {0}; vu_str_cat_bytes(&_t406, (const uint8_t *)"    drop_", 9); ({ vu_str *_t407 = &(*v_vm); vu_str_cat(&_t406, &(*_t407)); }); vu_str_cat_bytes(&_t406, (const uint8_t *)"(&en->val);\n", 12); _t406; }); vu_str_cat(&v_s, &_t408); drop_Str(&_t408); });
     #line 26927 "vuc.vu"
     VU_AT(26927);
     #line 26927 "vuc.vu"
-    ({ vu_str _t432 = ({ vu_str _t429 = {0}; vu_str_cat_bytes(&_t429, (const uint8_t *)"    for (int64_t i = 0; i < n; i++) { ME_", 41); ({ vu_str *_t430 = &(*v_m); vu_str_cat(&_t429, &(*_t430)); }); vu_str_cat_bytes(&_t429, (const uint8_t *)" *en = &ents[i]; if (!en->live) continue; drop_", 47); ({ vu_str *_t431 = &(*v_vm); vu_str_cat(&_t429, &(*_t431)); }); vu_str_cat_bytes(&_t429, (const uint8_t *)"(&en->val);}\n", 13); _t429; }); vu_str_cat(&v_s, &_t432); drop_Str(&_t432); });
+    ({ vu_str _t411 = vu_str_lit("    en->live = false;\n", 22); vu_str_cat(&v_s, &_t411); drop_Str(&_t411); });
     #line 26928 "vuc.vu"
     VU_AT(26928);
     #line 26928 "vuc.vu"
-    ({ vu_str _t435 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t435); drop_Str(&_t435); });
+    ({ vu_str _t414 = vu_str_lit("    m->live--;\n", 15); vu_str_cat(&v_s, &_t414); drop_Str(&_t414); });
     #line 26929 "vuc.vu"
     VU_AT(26929);
     #line 26929 "vuc.vu"
-    ({ vu_str _t442 = ({ vu_str _t438 = {0}; vu_str_cat_bytes(&_t438, (const uint8_t *)"static void vu_freeents_", 24); ({ vu_str *_t439 = &(*v_m); vu_str_cat(&_t438, &(*_t439)); }); vu_str_cat_bytes(&_t438, (const uint8_t *)"(void *v, int64_t n) { vu_dropents_", 35); ({ vu_str *_t440 = &(*v_m); vu_str_cat(&_t438, &(*_t440)); }); vu_str_cat_bytes(&_t438, (const uint8_t *)"((ME_", 5); ({ vu_str *_t441 = &(*v_m); vu_str_cat(&_t438, &(*_t441)); }); vu_str_cat_bytes(&_t438, (const uint8_t *)" *)v, n); free(v); }\n", 21); _t438; }); vu_str_cat(&v_s, &_t442); drop_Str(&_t442); });
+    ({ vu_str _t417 = vu_str_lit("    return true;\n", 17); vu_str_cat(&v_s, &_t417); drop_Str(&_t417); });
     #line 26930 "vuc.vu"
     VU_AT(26930);
     #line 26930 "vuc.vu"
-    ({ vu_str _t448 = ({ vu_str _t445 = {0}; vu_str_cat_bytes(&_t445, (const uint8_t *)"static void drop_", 17); ({ vu_str *_t446 = &(*v_m); vu_str_cat(&_t445, &(*_t446)); }); vu_str_cat_bytes(&_t445, (const uint8_t *)"(", 1); ({ vu_str *_t447 = &(*v_m); vu_str_cat(&_t445, &(*_t447)); }); vu_str_cat_bytes(&_t445, (const uint8_t *)" *p) {\n", 7); _t445; }); vu_str_cat(&v_s, &_t448); drop_Str(&_t448); });
+    ({ vu_str _t420 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t420); drop_Str(&_t420); });
     #line 26931 "vuc.vu"
     VU_AT(26931);
     #line 26931 "vuc.vu"
-    ({ vu_str _t451 = vu_str_lit("    vu_lfree(p->idx, (size_t)p->nidx * sizeof(uint64_t));\n", 58); vu_str_cat(&v_s, &_t451); drop_Str(&_t451); });
+    ({ vu_str _t426 = ({ vu_str _t423 = {0}; vu_str_cat_bytes(&_t423, (const uint8_t *)"static void vu_dropents_", 24); ({ vu_str *_t424 = &(*v_m); vu_str_cat(&_t423, &(*_t424)); }); vu_str_cat_bytes(&_t423, (const uint8_t *)"(ME_", 4); ({ vu_str *_t425 = &(*v_m); vu_str_cat(&_t423, &(*_t425)); }); vu_str_cat_bytes(&_t423, (const uint8_t *)" *ents, int64_t n) {\n", 21); _t423; }); vu_str_cat(&v_s, &_t426); drop_Str(&_t426); });
     #line 26932 "vuc.vu"
     VU_AT(26932);
     #line 26932 "vuc.vu"
-    ({ vu_str _t454 = vu_str_lit("    if (!p->ents) return;\n", 26); vu_str_cat(&v_s, &_t454); drop_Str(&_t454); });
+    ({ vu_str _t432 = ({ vu_str _t429 = {0}; vu_str_cat_bytes(&_t429, (const uint8_t *)"    for (int64_t i = 0; i < n; i++) { ME_", 41); ({ vu_str *_t430 = &(*v_m); vu_str_cat(&_t429, &(*_t430)); }); vu_str_cat_bytes(&_t429, (const uint8_t *)" *en = &ents[i]; if (!en->live) continue; drop_", 47); ({ vu_str *_t431 = &(*v_vm); vu_str_cat(&_t429, &(*_t431)); }); vu_str_cat_bytes(&_t429, (const uint8_t *)"(&en->val);}\n", 13); _t429; }); vu_str_cat(&v_s, &_t432); drop_Str(&_t432); });
     #line 26933 "vuc.vu"
     VU_AT(26933);
     #line 26933 "vuc.vu"
-    ({ vu_str _t460 = ({ vu_str _t457 = {0}; vu_str_cat_bytes(&_t457, (const uint8_t *)"    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) { vu_drop_depth++; vu_dropents_", 95); ({ vu_str *_t458 = &(*v_m); vu_str_cat(&_t457, &(*_t458)); }); vu_str_cat_bytes(&_t457, (const uint8_t *)"(p->ents, p->nents); vu_lfree(p->ents, (size_t)p->cap * sizeof(ME_", 66); ({ vu_str *_t459 = &(*v_m); vu_str_cat(&_t457, &(*_t459)); }); vu_str_cat_bytes(&_t457, (const uint8_t *)")); vu_drop_depth--; }\n", 23); _t457; }); vu_str_cat(&v_s, &_t460); drop_Str(&_t460); });
+    ({ vu_str _t435 = vu_str_lit("}\n", 2); vu_str_cat(&v_s, &_t435); drop_Str(&_t435); });
     #line 26934 "vuc.vu"
     VU_AT(26934);
     #line 26934 "vuc.vu"
-    ({ vu_str _t465 = ({ vu_str _t463 = {0}; vu_str_cat_bytes(&_t463, (const uint8_t *)"    else vu_defer(vu_freeents_", 30); ({ vu_str *_t464 = &(*v_m); vu_str_cat(&_t463, &(*_t464)); }); vu_str_cat_bytes(&_t463, (const uint8_t *)", p->ents, p->nents);\n", 22); _t463; }); vu_str_cat(&v_s, &_t465); drop_Str(&_t465); });
+    ({ vu_str _t442 = ({ vu_str _t438 = {0}; vu_str_cat_bytes(&_t438, (const uint8_t *)"static void vu_freeents_", 24); ({ vu_str *_t439 = &(*v_m); vu_str_cat(&_t438, &(*_t439)); }); vu_str_cat_bytes(&_t438, (const uint8_t *)"(void *v, int64_t n) { vu_dropents_", 35); ({ vu_str *_t440 = &(*v_m); vu_str_cat(&_t438, &(*_t440)); }); vu_str_cat_bytes(&_t438, (const uint8_t *)"((ME_", 5); ({ vu_str *_t441 = &(*v_m); vu_str_cat(&_t438, &(*_t441)); }); vu_str_cat_bytes(&_t438, (const uint8_t *)" *)v, n); free(v); }\n", 21); _t438; }); vu_str_cat(&v_s, &_t442); drop_Str(&_t442); });
     #line 26935 "vuc.vu"
     VU_AT(26935);
     #line 26935 "vuc.vu"
-    ({ vu_str _t468 = vu_str_lit("}", 1); vu_str_cat(&v_s, &_t468); drop_Str(&_t468); });
+    ({ vu_str _t448 = ({ vu_str _t445 = {0}; vu_str_cat_bytes(&_t445, (const uint8_t *)"static void drop_", 17); ({ vu_str *_t446 = &(*v_m); vu_str_cat(&_t445, &(*_t446)); }); vu_str_cat_bytes(&_t445, (const uint8_t *)"(", 1); ({ vu_str *_t447 = &(*v_m); vu_str_cat(&_t445, &(*_t447)); }); vu_str_cat_bytes(&_t445, (const uint8_t *)" *p) {\n", 7); _t445; }); vu_str_cat(&v_s, &_t448); drop_Str(&_t448); });
     #line 26936 "vuc.vu"
     VU_AT(26936);
     #line 26936 "vuc.vu"
+    ({ vu_str _t451 = vu_str_lit("    vu_lfree(p->idx, (size_t)p->nidx * sizeof(uint64_t));\n", 58); vu_str_cat(&v_s, &_t451); drop_Str(&_t451); });
+    #line 26937 "vuc.vu"
+    VU_AT(26937);
+    #line 26937 "vuc.vu"
+    ({ vu_str _t454 = vu_str_lit("    if (!p->ents) return;\n", 26); vu_str_cat(&v_s, &_t454); drop_Str(&_t454); });
+    #line 26938 "vuc.vu"
+    VU_AT(26938);
+    #line 26938 "vuc.vu"
+    ({ vu_str _t460 = ({ vu_str _t457 = {0}; vu_str_cat_bytes(&_t457, (const uint8_t *)"    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) { vu_drop_depth++; vu_dropents_", 95); ({ vu_str *_t458 = &(*v_m); vu_str_cat(&_t457, &(*_t458)); }); vu_str_cat_bytes(&_t457, (const uint8_t *)"(p->ents, p->nents); vu_lfree(p->ents, (size_t)p->cap * sizeof(ME_", 66); ({ vu_str *_t459 = &(*v_m); vu_str_cat(&_t457, &(*_t459)); }); vu_str_cat_bytes(&_t457, (const uint8_t *)")); vu_drop_depth--; }\n", 23); _t457; }); vu_str_cat(&v_s, &_t460); drop_Str(&_t460); });
+    #line 26939 "vuc.vu"
+    VU_AT(26939);
+    #line 26939 "vuc.vu"
+    ({ vu_str _t465 = ({ vu_str _t463 = {0}; vu_str_cat_bytes(&_t463, (const uint8_t *)"    else vu_defer(vu_freeents_", 30); ({ vu_str *_t464 = &(*v_m); vu_str_cat(&_t463, &(*_t464)); }); vu_str_cat_bytes(&_t463, (const uint8_t *)", p->ents, p->nents);\n", 22); _t463; }); vu_str_cat(&v_s, &_t465); drop_Str(&_t465); });
+    #line 26940 "vuc.vu"
+    VU_AT(26940);
+    #line 26940 "vuc.vu"
+    ({ vu_str _t468 = vu_str_lit("}", 1); vu_str_cat(&v_s, &_t468); drop_Str(&_t468); });
+    #line 26941 "vuc.vu"
+    VU_AT(26941);
+    #line 26941 "vuc.vu"
     {
-        #line 26936 "vuc.vu"
+        #line 26941 "vuc.vu"
         vu_str _t469 = VU_MV(v_s);
-        #line 26936 "vuc.vu"
+        #line 26941 "vuc.vu"
         return _t469;
-    #line 26936 "vuc.vu"
+    #line 26941 "vuc.vu"
     }
 }
 /* vu-part */
 VU_FN vu_str fn_map_code(vu_str *restrict v_m, vu_str *restrict v_kc, vu_str *restrict v_vc, vu_str *restrict v_vm, bool v_str_key, bool v_copy_val) {
-    #line 26938 "vuc.vu"
+    #line 26943 "vuc.vu"
     VU_ENTER("map_code");
-    #line 26939 "vuc.vu"
-    VU_AT(26939);
-    #line 26939 "vuc.vu"
+    #line 26944 "vuc.vu"
+    VU_AT(26944);
+    #line 26944 "vuc.vu"
     if ((v_str_key && v_copy_val)) {
-        #line 26939 "vuc.vu"
-        VU_AT(26939);
-        #line 26939 "vuc.vu"
+        #line 26944 "vuc.vu"
+        VU_AT(26944);
+        #line 26944 "vuc.vu"
         {
-            #line 26939 "vuc.vu"
+            #line 26944 "vuc.vu"
             vu_str _t6 = ({ vu_str* _t1 = &(*v_m); vu_str* _t2 = &(*v_kc); vu_str* _t3 = &(*v_vc); vu_str* _t4 = &(*v_vm); vu_str _t5 = fn_map_code_sc(_t1, _t2, _t3, _t4);  _t5; });
-            #line 26939 "vuc.vu"
+            #line 26944 "vuc.vu"
             return _t6;
-        #line 26939 "vuc.vu"
+        #line 26944 "vuc.vu"
         }
-    #line 26939 "vuc.vu"
+    #line 26944 "vuc.vu"
     }
-    #line 26940 "vuc.vu"
-    VU_AT(26940);
-    #line 26940 "vuc.vu"
+    #line 26945 "vuc.vu"
+    VU_AT(26945);
+    #line 26945 "vuc.vu"
     if ((v_str_key && (!v_copy_val))) {
-        #line 26940 "vuc.vu"
-        VU_AT(26940);
-        #line 26940 "vuc.vu"
+        #line 26945 "vuc.vu"
+        VU_AT(26945);
+        #line 26945 "vuc.vu"
         {
-            #line 26940 "vuc.vu"
+            #line 26945 "vuc.vu"
             vu_str _t12 = ({ vu_str* _t7 = &(*v_m); vu_str* _t8 = &(*v_kc); vu_str* _t9 = &(*v_vc); vu_str* _t10 = &(*v_vm); vu_str _t11 = fn_map_code_so(_t7, _t8, _t9, _t10);  _t11; });
-            #line 26940 "vuc.vu"
+            #line 26945 "vuc.vu"
             return _t12;
-        #line 26940 "vuc.vu"
+        #line 26945 "vuc.vu"
         }
-    #line 26940 "vuc.vu"
+    #line 26945 "vuc.vu"
     }
-    #line 26941 "vuc.vu"
-    VU_AT(26941);
-    #line 26941 "vuc.vu"
+    #line 26946 "vuc.vu"
+    VU_AT(26946);
+    #line 26946 "vuc.vu"
     if (((!v_str_key) && v_copy_val)) {
-        #line 26941 "vuc.vu"
-        VU_AT(26941);
-        #line 26941 "vuc.vu"
+        #line 26946 "vuc.vu"
+        VU_AT(26946);
+        #line 26946 "vuc.vu"
         {
-            #line 26941 "vuc.vu"
+            #line 26946 "vuc.vu"
             vu_str _t18 = ({ vu_str* _t13 = &(*v_m); vu_str* _t14 = &(*v_kc); vu_str* _t15 = &(*v_vc); vu_str* _t16 = &(*v_vm); vu_str _t17 = fn_map_code_ic(_t13, _t14, _t15, _t16);  _t17; });
-            #line 26941 "vuc.vu"
+            #line 26946 "vuc.vu"
             return _t18;
-        #line 26941 "vuc.vu"
+        #line 26946 "vuc.vu"
         }
-    #line 26941 "vuc.vu"
+    #line 26946 "vuc.vu"
     }
-    #line 26942 "vuc.vu"
-    VU_AT(26942);
-    #line 26942 "vuc.vu"
+    #line 26947 "vuc.vu"
+    VU_AT(26947);
+    #line 26947 "vuc.vu"
     if (((!v_str_key) && (!v_copy_val))) {
-        #line 26942 "vuc.vu"
-        VU_AT(26942);
-        #line 26942 "vuc.vu"
+        #line 26947 "vuc.vu"
+        VU_AT(26947);
+        #line 26947 "vuc.vu"
         {
-            #line 26942 "vuc.vu"
+            #line 26947 "vuc.vu"
             vu_str _t24 = ({ vu_str* _t19 = &(*v_m); vu_str* _t20 = &(*v_kc); vu_str* _t21 = &(*v_vc); vu_str* _t22 = &(*v_vm); vu_str _t23 = fn_map_code_io(_t19, _t20, _t21, _t22);  _t23; });
-            #line 26942 "vuc.vu"
+            #line 26947 "vuc.vu"
             return _t24;
-        #line 26942 "vuc.vu"
+        #line 26947 "vuc.vu"
         }
-    #line 26942 "vuc.vu"
+    #line 26947 "vuc.vu"
     }
-    #line 26943 "vuc.vu"
-    VU_AT(26943);
-    #line 26943 "vuc.vu"
+    #line 26948 "vuc.vu"
+    VU_AT(26948);
+    #line 26948 "vuc.vu"
     {
-        #line 26943 "vuc.vu"
+        #line 26948 "vuc.vu"
         vu_str _t25 = vu_str_lit("", 0);
-        #line 26943 "vuc.vu"
+        #line 26948 "vuc.vu"
         return _t25;
-    #line 26943 "vuc.vu"
+    #line 26948 "vuc.vu"
     }
 }

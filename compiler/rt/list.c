@@ -60,8 +60,13 @@ static inline __attribute__((always_inline)) void vu_push_@@M@@(@@L@@ *l, @@E@@ 
 static @@L@@ vu_rep_@@M@@(@@L@@ src, int64_t n, int line) {
     @@L@@ r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(@@E@@)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(@@E@@))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(@@E@@));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (@@E@@ *)vu_lalloc((size_t)total * sizeof(@@E@@));
         r.len = r.cap = total;
