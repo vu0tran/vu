@@ -2028,6 +2028,7 @@ type G:
   par_var: Str = ""
   par_line: Int = 0
   par_elems: {Int: Int} = {}
+  npar: Int = 0             # par loop bodies made functions so far (fn_vu_par<n>)
   par_ok: Str = ""          # the C flag: every owned list holds every index the loop gives
   par_owned: {Int: Int} = {} # in a par loop's body: list variable -> the line of its first xs[i] (checked once, before the loop)
   uses_par, uses_float_parse, uses_tasks, uses_memo, uses_smap: Bool = false
@@ -8992,6 +8993,7 @@ fn s_range(var g: G, n: Node) -> Bool:
   var k_of_par = ""
   var cnt_of_par = ""
   var par_marks: [Int] = []
+  var ck_of_par = ""
   if n.is_par:
     let cnt = tmp(&g)
     let k = tmp(&g)
@@ -9021,14 +9023,70 @@ fn s_range(var g: G, n: Node) -> Bool:
     open(&g, "{{")
     emit(&g, "vu_thread_guard();")
     emit(&g, "VU_PAR_JOIN(" + top + ");")
-    emit(&g, "#pragma omp for schedule(dynamic, " + ck + ")")
     k_of_par = k + ""
     cnt_of_par = cnt + ""
+    ck_of_par = ck + ""
     decl_in_body = "int64_t " + cn + " = (int64_t)((uint64_t)" + ta + " + " + k + " * (uint64_t)" + step + ");"
   var lp = Loop([], [], false)
   var div = false
   if n.is_par:
-    div = loop_copy(&g, n, "for (uint64_t " + k_of_par + " = 0; " + k_of_par + " < " + cnt_of_par + "; " + k_of_par + "++) {{", cn, decl_in_body, &lp)
+    # The body runs as a function of its own over a chunk of passes, lo to hi, which the region's
+    # threads call for one chunk at a time: compiled inside OpenMP's outlined region, the same loop
+    # did a quarter more work (bench/design/snt: 13.3 G instructions on one thread, against 10.3 G
+    # for the loop written without par).
+    let lo = tmp(&g)
+    let hi = tmp(&g)
+    var outer: [Str] = []
+    swap(&outer, &g.lines)
+    let sind = g.ind
+    g.ind = 1
+    if step == "1" and not n.flag:
+      # (a chunk is an ordinary range loop, so loop versioning applies to it: indexes of the lists it
+      # only reads, xs[i] with i the counter, are checked once a chunk, and so on. A par body always
+      # writes an owned element, so it is never a tried copy: those only compute numbers.)
+      let wlo = tmp(&g)
+      let whi = tmp(&g)
+      emit(&g, "int64_t " + wlo + " = (int64_t)((uint64_t)" + ta + " + " + lo + "); int64_t " + whi + " = (int64_t)((uint64_t)" + ta + " + " + hi + ");")
+      div = versioned(&g, n, "for (int64_t " + cn + " = " + wlo + "; " + cn + " < " + whi + "; " + cn + "++) {{", cn, wlo, whi, "1", before, &lp)
+    else: div = loop_copy(&g, n, "for (uint64_t " + k_of_par + " = " + lo + "; " + k_of_par + " < " + hi + "; " + k_of_par + "++) {{", cn, decl_in_body, &lp)
+    var wlines: [Str] = []
+    swap(&wlines, &g.lines)
+    swap(&outer, &g.lines)
+    g.ind = sind
+    let text = join(wlines, "\n")
+    g.npar += 1
+    let wf = "fn_vu_par{g.npar}"
+    var ps: [Str] = []
+    var args: [Str] = []
+    var seen: {Str: Bool} = {}
+    for si in 0..g.scopes.len:
+      for v in copy_ints(g.scopes[si].order):
+        let c = g.vars[v].cname + ""
+        if c == "" or c in seen or c == cn or not has_word(text, c): continue
+        seen[c] = true
+        if g.vars[v].ptr: ps.push(ct(g, g.vars[v].ty) + " *" + c)
+        else: ps.push(ct(g, g.vars[v].ty) + " " + c)
+        args.push(c + "")
+    for c in [ta, step, g.par_ok]:
+      if c != "" and is_name_start(c[0]) and not (c in seen) and has_word(text, c):
+        seen[c] = true
+        if c == g.par_ok: ps.push("bool " + c)
+        else: ps.push("int64_t " + c)
+        args.push(c + "")
+    ps.push("uint64_t " + lo)
+    ps.push("uint64_t " + hi)
+    g.sigs.push("static __attribute__((noinline)) void " + wf + "(" + join(ps, ", ") + ")")
+    g.bodies.push(text)
+    let nch = tmp(&g)
+    let c = tmp(&g)
+    emit(&g, "uint64_t " + nch + " = " + cnt_of_par + " / (uint64_t)" + ck_of_par + " + (" + cnt_of_par + " % (uint64_t)" + ck_of_par + " != 0);")
+    emit(&g, "#pragma omp for schedule(dynamic, 1)")
+    open(&g, "for (uint64_t " + c + " = 0; " + c + " < " + nch + "; " + c + "++) {{")
+    var call_args = copy_strs(args)
+    call_args.push(c + " * (uint64_t)" + ck_of_par)
+    call_args.push("(" + cnt_of_par + " - " + c + " * (uint64_t)" + ck_of_par + " > (uint64_t)" + ck_of_par + " ? " + c + " * (uint64_t)" + ck_of_par + " + (uint64_t)" + ck_of_par + " : " + cnt_of_par + ")")
+    emit(&g, wf + "(" + join(call_args, ", ") + ");")
+    close(&g)
     g.lines[par_marks[0]] = "bool " + g.par_ok + " = " + par_check_owned(g, ta, cnt_of_par, step) + ";"
     g.par_owned = {}
     for v in frozen: g.vars[v].frozen.pop()
@@ -10107,6 +10165,16 @@ fn par_check_owned(g: G, ta: Str, cnt: Str, step: Str) -> Str:
     let last = "((int64_t)((uint64_t)" + ta + " + (" + cnt + " - 1) * (uint64_t)" + step + "))"
     out.push("(" + cnt + " == 0 || (" + cnt + " <= (uint64_t)" + l + " && " + ta + " >= 0 && " + last + " < (int64_t)" + l + "))")
   return join(out, " && ")
+
+# Whether identifier w appears in C text t as a whole word.
+fn has_word(t: Str, w: Str) -> Bool:
+  var i = t.find(w)
+  while i >= 0:
+    let before = i == 0 or not is_name_char(t[i - 1])
+    let after = i + w.len >= t.len or not is_name_char(t[i + w.len])
+    if before and after: return true
+    i = t.find(w, i + 1)
+  return false
 # ============================================================================ struct-of-arrays lists
 #
 # A list of a plain struct (`type P: x, y: Float`, only Int, Float, Bool and Byte fields) may be kept

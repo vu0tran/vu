@@ -3953,3 +3953,33 @@ shared M1 Max; Linux numbers come from the bench CI. Attack round (targeted 1026
 indexes than the list holds touching `xs[i]` only in range, a step and an inclusive range, a negative
 start guarded by `if`, a 100,000-pass loop in chunks, and one that really goes past the end: found
 nothing (the same output and message as before).
+
+**Par bodies as functions over chunks, with loop versioning.** A par loop's body is now a function
+of its own (`fn_vu_par<n>`, not inlined) that runs one chunk of passes as an ordinary range loop, and
+the region's threads call it a chunk at a time (`schedule(dynamic, 1)` over the chunks, sized as
+before). The chunk loop goes through `versioned()`, the codegen branch's loop versioning, called as
+is: indexes of the lists the body only reads at the counter (`a[i]`) are checked once a chunk
+instead of on every pass, and so on. (A par body always writes an owned element, so it is never a
+tried copy: those only compute numbers.) The body reads the enclosing function's variables as
+parameters: copies of their values (a list is its pointer, length and capacity), which is safe since
+nothing outside the body may change in it but owned elements, written through the list's buffer.
+`bench/design/par_map` (`out[i] = a[i] * b[i] + c[i] * 0.5`, 4M, 50 times): 1 thread 0.29 s, 6.3 G
+instructions before this round -> 0.13 s, 0.84 G; 4 threads 0.64 s -> **0.08 s**; Rust with scoped
+threads 0.11 s and 0.08 s. `soa_par` 4.28 G -> 3.78 G instructions.
+
+**Why threaded spectral-norm is 1.6x behind Rust at one thread (1.02 s against 0.64 s).** Two parts:
+(1) 0.80 s of it is the same program written without `par` (10.3 G instructions; Rust 7.1 G): its
+inner loop is the tried copy of `a(i, j) * v[j]`, vectorized two lanes wide, and what's left over Rust
+is the deferred overflow checks of `(i + j) * (i + j + 1) / 2 + i + 1` (flags computed in the vector
+loop), which is the codegen branch's arithmetic; (2) the par version adds 0.2 s and 3 G instructions
+that only the OpenMP pragmas cause: the same C with `#pragma omp` lines deleted runs as the sequential
+one (10.4 G, 0.81 s), while giving the region local restrict copies of its pointers, `firstprivate`,
+and moving the body into a function of its own (above) each change nothing (13.2-13.3 G). The vector
+loop clang makes inside the region is 171 instructions a pass against 126 outside it; the cause in
+clang's OpenMP lowering isn't found yet. Not fixed.
+
+Touches, in c4_stmt.vu, only the `n.is_par` branch of s_range (the worker function, the chunk loop,
+the call of versioned()); in c2_types.vu, the counter `npar`. Attack round (targeted 1027): a body
+reading outer locals of every kind, an inner loop, `continue`, a closure capturing a local, a start
+that isn't 0, a par loop inside a for loop: found only my own test mistake (the list read at other
+indexes was also indexed by the counter, which the language refuses).
