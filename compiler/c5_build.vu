@@ -1568,7 +1568,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       csrc = build(&g2, items2)
       swap(&g, &g2)
   if one_thread(fs, g, csrc): csrc = "#define VU_ONE_THREAD 1   /* Vu code runs on one thread: VU_TL state is static */\n" + csrc
-  if g.rep_on: check_report = rep_text(g, stdd)
+  if g.rep_on: check_report = rep_text(g, stdd) + soa_report(items, copy_strs(g.jtypes), ctx.path)
   if g.index_on: check_report = index_text(g, items)
   if check_report == "caps": check_report = caps_text(g, ctx.path)
   uses_par = g.uses_par

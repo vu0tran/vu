@@ -3588,7 +3588,8 @@ one gets every runtime check. Measured (1M elements, median of 5 alternated runs
 
 So 1.9-2.0 times idiomatic Rust, tied with Rust written by hand in the other layout, every check on.
 Memory is higher (121 MB against 79 for `soa2`): each field's list grows by doubling on its own, as
-the hand-written Rust's `Vec`s do. `VU_SOA=off` builds without it. Lists kept in struct fields (`World(ps: [P])`, the common case in
+the hand-written Rust's `Vec`s do. `VU_SOA=off` builds without it, and `vu check --checks` names the structs whose lists are split
+(run_cli.sh checks one that is and one that isn't). Lists kept in struct fields (`World(ps: [P])`, the common case in
 larger programs) are split too when the field's name is no other field's (so `w.ps` means that
 field wherever it's written), the struct isn't converted to JSON (its fields are seen by name), and
 `w` is written without calls: `soa3`, `soa2` with the particles in a World passed by `var`: 0.52 s,

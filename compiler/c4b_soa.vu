@@ -123,6 +123,32 @@ fn soa_mark_name(var s: Soa, name: Str):
 
 fn soa_rewrite(items: [Node], json: [Str]) -> [Node]:
   var s = Soa({}, {}, {}, [], {}, {})
+  if not soa_analyze(&s, items, json): return []
+  var out: [Node] = []
+  for it in items:
+    if soa_main_item(it) and it.k == "type" and it.name in s.tflds:
+      out.push(soa_type(&s, it))
+      continue
+    if not soa_main_item(it) or it.k != "fn":
+      out.push(copy_node(it))
+      continue
+    var f = copy_node(it)
+    soa_fn(&s, &f)
+    out.push(f)
+  return out
+
+# vu check --checks: "file:line: [P] ..." for each struct whose lists are split.
+fn soa_report(items: [Node], json: [Str], path: Str) -> Str:
+  var s = Soa({}, {}, {}, [], {}, {})
+  if not soa_analyze(&s, items, json): return ""
+  var out = ""
+  for it in items:
+    if it.k == "type" and soa_main_item(it) and it.name in s.flds and not (it.name in s.bad):
+      out += path + ":{lnum(it.line)}: [" + it.name + "] lists: a list per field (struct-of-arrays)\n"
+  return out
+
+# Which candidates' lists are split (the rest are in s.bad); whether any is.
+fn soa_analyze(var s: Soa, items: [Node], json: [Str]) -> Bool:
   for j in json: s.nojson[j] = true
   for it in items:
     if it.k != "type" or not soa_main_item(it) or it.names.len > 0: continue
@@ -137,7 +163,7 @@ fn soa_rewrite(items: [Node], json: [Str]) -> [Node]:
       s.cands.push(it.name + "")
       s.flds[it.name] = fs
       s.ftys[it.name] = ts
-  if s.flds.len == 0: return []
+  if s.flds.len == 0: return false
   # (the rules out are found again until none is added: ruling out a struct unsplits parameters, which
   # changes what the calls passing them may be)
   var rounds = 0
@@ -159,19 +185,7 @@ fn soa_rewrite(items: [Node], json: [Str]) -> [Node]:
   var any = false
   for p in copy_strs(s.cands):
     if not (p in s.bad): any = true
-  if not any: return []
-  var out: [Node] = []
-  for it in items:
-    if soa_main_item(it) and it.k == "type" and it.name in s.tflds:
-      out.push(soa_type(&s, it))
-      continue
-    if not soa_main_item(it) or it.k != "fn":
-      out.push(copy_node(it))
-      continue
-    var f = copy_node(it)
-    soa_fn(&s, &f)
-    out.push(f)
-  return out
+  return any
 
 # One pass over the program: which functions split which parameters, and every use that rules a
 # struct out.

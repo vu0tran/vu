@@ -1192,7 +1192,8 @@ let k = from_hex("00ff")?          # fails on anything but hex digits in pairs; 
 
 ```
 vu check file.vu            # errors only: no binary, no C compiler (milliseconds)
-vu check --checks file.vu   # also: the index and overflow checks each loop still makes on every pass
+vu check --checks file.vu   # also: the index and overflow checks each loop still makes on every pass,
+                            # and the structs whose lists are kept as a list per field
 vu check --index file.vu    # also: what the language server knows (items, fields, variables' types), as JSON lines
 vu check --caps file.vu     # what the program can reach: the capabilities main asks for (fs, os, net, ffi)
 vu check --dups file.vu     # functions defined under the same name in more than one module
