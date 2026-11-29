@@ -3641,7 +3641,20 @@ fn soft_copy(var g: G, root: Int):
       if g.scopes[si].soft_roots[k] == root:
         let vc = g.vars[g.scopes[si].softs[k]].cname + ""
         let own = g.scopes[si].soft_owns[k] + ""
-        emit(&g, "if (" + vc + " != &" + own + ") {{ " + own + " = vu_str_dup(" + vc + "); " + vc + " = &" + own + "; }}")
+        if own.startswith("!"): emit(&g, own_views_code(vc, own))
+        else: emit(&g, "if (" + vc + " != &" + own + ") {{ " + own + " = vu_str_dup(" + vc + "); " + vc + " = &" + own + "; }}")
+
+# A [Str] list of views (let parts = s.split(...)): its pieces copied, once (own is "!" + its flag)
+fn own_views_code(lc: Str, own: Str) -> Str:
+  let fl = own[1..own.len]
+  return "if (" + fl + ") {{ vu_own_strs(" + lc + ".data, " + lc + ".len); " + fl + " = false; }}"
+
+# List v (a list of views) is about to be moved: its pieces are copied first
+fn own_list_views(var g: G, v: Int):
+  for si in 0..g.scopes.len:
+    for k in 0..g.scopes[si].softs.len:
+      if g.scopes[si].softs[k] == v and g.scopes[si].soft_owns[k].startswith("!"):
+        emit(&g, own_views_code(g.vars[v].cname, g.scopes[si].soft_owns[k]))
 
 # String view v takes its own copy now, if it hasn't yet (a closure that borrows it keeps its pointer,
 # which must not point into something that may change)
@@ -3651,7 +3664,8 @@ fn soft_own_now(var g: G, v: Int):
       if g.scopes[si].softs[k] == v:
         let vc = g.vars[v].cname + ""
         let own = g.scopes[si].soft_owns[k] + ""
-        emit(&g, "if (" + vc + " != &" + own + ") {{ " + own + " = vu_str_dup(" + vc + "); " + vc + " = &" + own + "; }}")
+        if own.startswith("!"): emit(&g, own_views_code(vc, own))
+        else: emit(&g, "if (" + vc + " != &" + own + ") {{ " + own + " = vu_str_dup(" + vc + "); " + vc + " = &" + own + "; }}")
 
 fn write_check(var g: G, p: Place, line: Int, whole_ok: Bool):
   let v = p.root
@@ -3716,6 +3730,7 @@ fn move_place(var g: G, p: Place, line: Int) -> Str:
   if nf > 0:
     err(g, line, "'" + g.vars[v].name + "' can't be moved while the loop/binding on line {lnum(g.vars[v].frozen[nf - 1].line)} is borrowing it")
   soft_copy(&g, v)
+  own_list_views(&g, v)
   g.vars[v].state = "yes"
   g.vars[v].moved_line = line
   return "VU_MV(" + g.vars[v].cname + ")"
@@ -8134,6 +8149,7 @@ fn s_let(var g: G, n: Node) -> Bool:
     let st0 = probe_type(&g, e.kids[0])
     if tkind(g, st0) == "list": return slice_let(&g, n)
     if st0 == "Str" and not n.flag and (ty == "" or ty == "Str") and place(&g, e.kids[0]).ok: return str_slice_let(&g, n)
+  if not n.flag and (ty == "" or ty == "[Str]") and e.k == "call" and e.kids[0].k == "field" and e.kids[0].name == "split" and split_call(&g, e) and place(&g, e.kids[0].kids[0]).ok: return split_let(&g, n)
   var c = CT("", "")
   if not n.flag and (e.k == "name" or e.k == "field" or e.k == "index"):
     let r = gen(&g, e, ty)
@@ -8207,6 +8223,39 @@ fn str_slice_let(var g: G, n: Node) -> Bool:
   g.scopes[si].softs.push(v)
   g.scopes[si].soft_roots.push(soft_root(g, b.root))
   g.scopes[si].soft_owns.push(ot)
+  return false
+
+# let parts = s.split(...) of a string in a variable: the pieces are views of s's bytes, copying
+# nothing; if s is about to change or be moved, or parts is moved, while parts is in scope, the
+# pieces are copied just before (soft_copy, own_list_views), once (a flag says whether it's done).
+fn split_let(var g: G, n: Node) -> Bool:
+  let e = n.kids[0]
+  let recv = e.kids[0].kids[0]
+  let b = place(&g, recv)
+  read_check(g, b, n.line)
+  var sep = "NULL"
+  if e.kids.len == 2:
+    let se = e.kids[1].kids[0]
+    let s = value(&g, se, "Str")
+    if s.ty != "Str": err(g, n.line, "s.split() splits on whitespace; s.split(sep) splits on a Str separator, not " + tn(s.ty))
+    let sname = tmp(&g)
+    let sv = new_var(&g, "$", "Str", sname, "local", true, false, n.line)
+    emit(&g, "vu_str " + sname + " = " + s.code + ";")
+    order_push(&g, sv)
+    sep = "&" + sname
+  let lt = reg(&g, "[Str]")
+  let fl = tmp(&g)
+  emit(&g, "bool " + fl + " = true;")
+  let cname = var_cname(&g, n.name)
+  let pos = tmp(&g)
+  let piece = tmp(&g)
+  emit(&g, ct(g, lt) + " " + cname + " = {{0}}; {{ int64_t " + pos + " = 0; vu_str " + piece + "; while (vu_split_view(&(" + b.code + "), " + sep + ", &" + pos + ", &" + piece + ", {n.line})) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
+  let v = new_var(&g, n.name, lt, cname, "local", false, false, n.line)
+  declare(&g, v)
+  let si = g.scopes.len - 1
+  g.scopes[si].softs.push(v)
+  g.scopes[si].soft_roots.push(soft_root(g, b.root))
+  g.scopes[si].soft_owns.push("!" + fl)
   return false
 
 # The view (or copy) of list slice e = xs[a..b]: the list's place, and C for an L_T value.
@@ -14817,6 +14866,39 @@ fn rt_runtime() -> Str:
   s += "    vu_str_cat_bytes(out, s->data ? s->data + i : NULL, end - i);\n"
   s += "    *pos = hit ? end + sep->len : -1;\n"
   s += "    return true;\n"
+  s += "}}\n"
+  s += "/* let parts = s.split(...): the same pieces as views of s's bytes (cap -1, never freed); the\n"
+  s += "   compiler has the list take copies of them (vu_own_strs) before s changes or the list is moved. */\n"
+  s += "static bool vu_split_view(const vu_str *s, const vu_str *sep, int64_t *pos, vu_str *out, int line) {{\n"
+  s += "    int64_t i = *pos;\n"
+  s += "    if (i < 0) return false;\n"
+  s += "    if (!sep) {{\n"
+  s += "        while (i < s->len && vu_is_ws(s->data[i])) i++;\n"
+  s += "        if (i >= s->len) {{ *pos = -1; return false; }}\n"
+  s += "        int64_t j = i;\n"
+  s += "        while (j < s->len && !vu_is_ws(s->data[j])) j++;\n"
+  s += "        *out = (vu_str){{s->data + i, j - i, -1}};\n"
+  s += "        *pos = j;\n"
+  s += "        return true;\n"
+  s += "    }}\n"
+  s += "    if (sep->len == 0) vu_fail(line, \"split() separator can't be empty\");\n"
+  s += "    int64_t j = i;\n"
+  s += "    const uint8_t *hit = NULL;\n"
+  s += "    while (j + sep->len <= s->len) {{\n"
+  s += "        hit = memchr(s->data + j, sep->data[0], (size_t)(s->len - sep->len - j + 1));\n"
+  s += "        if (!hit) break;\n"
+  s += "        j = hit - s->data;\n"
+  s += "        if (memcmp(hit, sep->data, (size_t)sep->len) == 0) break;\n"
+  s += "        hit = NULL;\n"
+  s += "        j++;\n"
+  s += "    }}\n"
+  s += "    int64_t end = hit ? j : s->len;\n"
+  s += "    *out = (vu_str){{s->data ? s->data + i : NULL, end - i, -1}};\n"
+  s += "    *pos = hit ? end + sep->len : -1;\n"
+  s += "    return true;\n"
+  s += "}}\n"
+  s += "static void vu_own_strs(vu_str *a, int64_t n) {{\n"
+  s += "    for (int64_t i = 0; i < n; i++) if (a[i].cap < 0) a[i] = vu_str_dup(&a[i]);\n"
   s += "}}\n"
   s += "static vu_str vu_join(const vu_str *sep, const vu_str *items, int64_t n) {{\n"
   s += "    vu_str r = {{0}};\n"

@@ -1231,6 +1231,39 @@ static bool vu_split_next(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
     *pos = hit ? end + sep->len : -1;
     return true;
 }
+/* let parts = s.split(...): the same pieces as views of s's bytes (cap -1, never freed); the
+   compiler has the list take copies of them (vu_own_strs) before s changes or the list is moved. */
+static bool vu_split_view(const vu_str *s, const vu_str *sep, int64_t *pos, vu_str *out, int line) {
+    int64_t i = *pos;
+    if (i < 0) return false;
+    if (!sep) {
+        while (i < s->len && vu_is_ws(s->data[i])) i++;
+        if (i >= s->len) { *pos = -1; return false; }
+        int64_t j = i;
+        while (j < s->len && !vu_is_ws(s->data[j])) j++;
+        *out = (vu_str){s->data + i, j - i, -1};
+        *pos = j;
+        return true;
+    }
+    if (sep->len == 0) vu_fail(line, "split() separator can't be empty");
+    int64_t j = i;
+    const uint8_t *hit = NULL;
+    while (j + sep->len <= s->len) {
+        hit = memchr(s->data + j, sep->data[0], (size_t)(s->len - sep->len - j + 1));
+        if (!hit) break;
+        j = hit - s->data;
+        if (memcmp(hit, sep->data, (size_t)sep->len) == 0) break;
+        hit = NULL;
+        j++;
+    }
+    int64_t end = hit ? j : s->len;
+    *out = (vu_str){s->data ? s->data + i : NULL, end - i, -1};
+    *pos = hit ? end + sep->len : -1;
+    return true;
+}
+static void vu_own_strs(vu_str *a, int64_t n) {
+    for (int64_t i = 0; i < n; i++) if (a[i].cap < 0) a[i] = vu_str_dup(&a[i]);
+}
 static vu_str vu_join(const vu_str *sep, const vu_str *items, int64_t n) {
     vu_str r = {0};
     int64_t total = 0;

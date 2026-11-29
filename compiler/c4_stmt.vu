@@ -598,6 +598,7 @@ fn s_let(var g: G, n: Node) -> Bool:
     let st0 = probe_type(&g, e.kids[0])
     if tkind(g, st0) == "list": return slice_let(&g, n)
     if st0 == "Str" and not n.flag and (ty == "" or ty == "Str") and place(&g, e.kids[0]).ok: return str_slice_let(&g, n)
+  if not n.flag and (ty == "" or ty == "[Str]") and e.k == "call" and e.kids[0].k == "field" and e.kids[0].name == "split" and split_call(&g, e) and place(&g, e.kids[0].kids[0]).ok: return split_let(&g, n)
   var c = CT("", "")
   if not n.flag and (e.k == "name" or e.k == "field" or e.k == "index"):
     let r = gen(&g, e, ty)
@@ -671,6 +672,39 @@ fn str_slice_let(var g: G, n: Node) -> Bool:
   g.scopes[si].softs.push(v)
   g.scopes[si].soft_roots.push(soft_root(g, b.root))
   g.scopes[si].soft_owns.push(ot)
+  return false
+
+# let parts = s.split(...) of a string in a variable: the pieces are views of s's bytes, copying
+# nothing; if s is about to change or be moved, or parts is moved, while parts is in scope, the
+# pieces are copied just before (soft_copy, own_list_views), once (a flag says whether it's done).
+fn split_let(var g: G, n: Node) -> Bool:
+  let e = n.kids[0]
+  let recv = e.kids[0].kids[0]
+  let b = place(&g, recv)
+  read_check(g, b, n.line)
+  var sep = "NULL"
+  if e.kids.len == 2:
+    let se = e.kids[1].kids[0]
+    let s = value(&g, se, "Str")
+    if s.ty != "Str": err(g, n.line, "s.split() splits on whitespace; s.split(sep) splits on a Str separator, not " + tn(s.ty))
+    let sname = tmp(&g)
+    let sv = new_var(&g, "$", "Str", sname, "local", true, false, n.line)
+    emit(&g, "vu_str " + sname + " = " + s.code + ";")
+    order_push(&g, sv)
+    sep = "&" + sname
+  let lt = reg(&g, "[Str]")
+  let fl = tmp(&g)
+  emit(&g, "bool " + fl + " = true;")
+  let cname = var_cname(&g, n.name)
+  let pos = tmp(&g)
+  let piece = tmp(&g)
+  emit(&g, ct(g, lt) + " " + cname + " = {{0}}; {{ int64_t " + pos + " = 0; vu_str " + piece + "; while (vu_split_view(&(" + b.code + "), " + sep + ", &" + pos + ", &" + piece + ", {n.line})) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
+  let v = new_var(&g, n.name, lt, cname, "local", false, false, n.line)
+  declare(&g, v)
+  let si = g.scopes.len - 1
+  g.scopes[si].softs.push(v)
+  g.scopes[si].soft_roots.push(soft_root(g, b.root))
+  g.scopes[si].soft_owns.push("!" + fl)
   return false
 
 # The view (or copy) of list slice e = xs[a..b]: the list's place, and C for an L_T value.
