@@ -2,9 +2,13 @@
 # the Vu tree at `ref` and the twins with the agreed flags, checks every output against Vu's, and
 # reports instructions retired (perf stat when the runner allows it, else cachegrind) and the median
 # wall time of several alternated runs. Shared runners make wall time noisy: read the instructions.
-#   gh workflow run bench.yml --ref speed-bench-ci -f ref=speed-memory
+#   gh workflow run bench.yml --ref speed-bench-ci -f ref=speed-memory   (once this file is on main)
+# Until then (a dispatch needs the workflow on the default branch), a push to speed-bench-ci runs it
+# for every ref listed in bench/ci/targets, one per line.
 name: bench
 on:
+  push:
+    branches: [speed-bench-ci]
   workflow_dispatch:
     inputs:
       ref:
@@ -26,12 +30,25 @@ on:
 permissions:
   contents: read
 jobs:
+  targets:
+    runs-on: ubuntu-24.04
+    outputs:
+      refs: ${{ steps.t.outputs.refs }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: t
+        run: |
+          if [ -n "${{ inputs.ref }}" ]; then refs='["${{ inputs.ref }}"]'
+          else refs=$(grep -v '^#' bench/ci/targets | grep . | python3 -c 'import json,sys; print(json.dumps([l.strip() for l in sys.stdin]))'); fi
+          echo "refs=$refs" >> "$GITHUB_OUTPUT"
   bench:
-    name: bench ${{ inputs.ref }} (${{ matrix.os }})
+    needs: targets
+    name: bench ${{ matrix.ref }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
+        ref: ${{ fromJSON(needs.targets.outputs.refs) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     steps:
@@ -40,7 +57,7 @@ jobs:
           path: ci
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ matrix.ref }}
           path: src
       - name: Tools (perf, valgrind, Rust)
         run: |
@@ -60,9 +77,9 @@ jobs:
       - name: Build Vu (from its seed)
         run: cd src && ./vu version
       - name: Measure
-        run: python3 ci/bench/ci/bench.py --src src --runs "${{ inputs.runs }}" --counter "${{ inputs.counter }}" --json bench-${{ matrix.os }}.json ${{ inputs.suites }}
+        run: python3 ci/bench/ci/bench.py --src src --runs "${{ inputs.runs || '5' }}" --counter "${{ inputs.counter || 'auto' }}" --json "bench-${{ matrix.os }}-$(echo '${{ matrix.ref }}' | tr / -).json" ${{ inputs.suites }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: bench-${{ matrix.os }}
-          path: bench-${{ matrix.os }}.json
+          name: bench-${{ matrix.os }}-${{ strategy.job-index }}
+          path: bench-*.json
