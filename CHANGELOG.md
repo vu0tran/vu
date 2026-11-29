@@ -3552,17 +3552,17 @@ per-run hash key); the numbers below are single builds.
 
 | benchmark | Vu before | Vu after | Rust (SipHash) | Rust FxHash | after/Rust | wall after/Rust |
 |---|---|---|---|---|---|---|
-| wordfreq | 11.23G | 4.07G | 7.95G | 7.01G | 0.51 | 0.62 |
-| knucleotide | 49.52G | 16.63G | 20.91G | 16.70G | 0.80 | 0.82 |
-| revcomp | 1.29G | 0.86G | 0.65G | | 1.32 | 1.71 |
-| lines | 3.40G | 2.38G | 7.05G | 6.84G | 0.34 | 0.41 |
-| sort | 5.41G | 2.77G | 5.51G | | 0.50 | 0.66 |
-| strings | 2.08G | 1.43G | 2.79G | | 0.51 | 0.62 |
-| numfmt | 12.59G | 5.34G | 15.36G | | 0.35 | 0.33 |
-| json | 4.54G | 2.61G | 5.13G | | 0.51 | 0.52 |
-| fasta | 2.87G | 1.93G | 2.38G | | 0.81 | 0.97 |
-| intmap | 0.53G | 0.51G | 0.92G | 0.35G | 0.55 | 0.78 |
-| textops | 5.70G | 4.14G | 10.18G | 9.94G | 0.41 | 0.55 |
+| wordfreq | 11.23G | 3.55G | 7.96G | 7.01G | 0.45 | 0.58 |
+| knucleotide | 49.52G | 16.27G | 20.87G | 16.66G | 0.78 | 0.73 |
+| revcomp | 1.29G | 0.86G | 0.65G | | 1.32 | 1.65 |
+| lines | 3.40G | 2.38G | 7.05G | 6.84G | 0.34 | 0.42 |
+| sort | 5.41G | 2.77G | 5.50G | | 0.50 | 0.66 |
+| strings | 2.08G | 1.43G | 2.80G | | 0.51 | 0.62 |
+| numfmt | 12.59G | 5.33G | 15.38G | | 0.35 | 0.33 |
+| json | 4.54G | 2.61G | 5.12G | | 0.51 | 0.52 |
+| fasta | 2.87G | 1.93G | 2.37G | | 0.82 | 0.99 |
+| intmap | 0.53G | 0.51G | 0.92G | 0.35G | 0.55 | 0.84 |
+| textops | 5.70G | 4.12G | 10.17G | 9.93G | 0.41 | 0.56 |
 
 (intmap and textops were added later; their "before" is the first measurement, after the map
 change.) Against FxHash Rust, Vu still loses intmap (1.46x the instructions, about 2x the wall
@@ -3597,13 +3597,22 @@ What changed, each measured alone (commit messages have the details):
 - JSON: field names read as views, pieces appended inline, Ints without snprintf, and up to 18
   digits read without a check per digit.
 - Lists: push inlined, its growth out of line (revcomp 1.30G -> 0.86G, fasta 2.88G -> 1.93G).
+- min/max of Ints and Bytes and `x in xs` of Ints and Floats as loops the C compiler vectorizes
+  (2M Ints: min and max 8.7 -> 2 ms, Rust 3.0; 200 lookups 32.7 -> 13.5 ms, Rust 11.2).
+- `s = s + a` (+ b ...) appends in place: a loop of it was quadratic (200,000 appends 1.15 s ->
+  0.5 ms).
+- Str-key map entries lost their live flag (a removed key has len -1): 48 -> 40 bytes for
+  {Str: Int}.
 
 Tried and not kept: vu_str_cat_bytes inlined everywhere (wordfreq +6%, lines +12%, textops +6%,
 the compiler's own C compile much slower); a map remembering its last lookup's entry (intmap +30%
 instructions, textops +8%); reserving an interpolation's estimated size up front (numfmt +2%);
 a map design with values in the index slots (a C model was 25-40% slower: bigger slots); a 0.5 load factor
 (7% faster in the C model, at twice the index memory); `vu_grow` marked cold (nsieve 7% slower:
-clang stopped inlining the function that builds `[true] * n`).
+clang stopped inlining the function that builds `[true] * n`); `s += "...{x}..."` and `s += a + b`
+appending each piece to s directly (no measured gain, and the compiler's own C grew from 161,000 to
+217,000 lines); heap.pop inlined where called (18% fewer instructions on a 1M-job heap, still 1.25x
+Rust's BinaryHeap: the comparison is a call through a function value, which is the compiler's job).
 
 Attack rounds. 1: targeted 827-829 (the counting idiom against two lookups, its overflow, index
 tags with removes and re-adds): nothing. 2: 830 (radix sorts against Python's sorted: extreme Ints,
@@ -3616,7 +3625,8 @@ are cap -1 since, and 835, 836 and 838 keep a view past its source under ASan. 4
 against printf and Python: ties, values a hair from a half, every precision to 17, 20,000 random
 values, widths, zero padding), 834 (every short slice at every offset), 837 (split lists moved,
 returned, sorted, s changed), 838 (strip views), 839 (SWAR case mapping at every offset), 840 (Int
-digits), 841 (map churn across every regrowth), all against Python: nothing. 5: CI (Linux x86-64)
+digits), 841 (map churn across every regrowth), 842 (vectorized min/max/in), 843 (`s = s + a`),
+844 (views escaping through closures, tasks, structs and maps), all against Python: nothing. 5: CI (Linux x86-64)
 found LeakSanitizer reporting `[v]` leaked when `[v] * n` panicked, once push was inlined; it's
 freed before the panic now. The forced-SipHash path was checked by building the map tests' C with
 VU_MPROBE 0, 1 and 3 under ASan and UBSan. On this Mac: targeted 835 of 835, run_text 6000,
