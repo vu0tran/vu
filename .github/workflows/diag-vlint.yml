@@ -1,0 +1,40 @@
+# Temporary (speed-build): why vlint built by gcc stops with "stack overflow" on ts/probes on Linux.
+name: diag-vlint
+on:
+  push:
+    branches: [speed-build]
+permissions:
+  contents: read
+jobs:
+  diag:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with: { fetch-depth: 0 }
+      - name: Build the compiler from the seed
+        run: ./vu version
+      - name: vlint three ways
+        run: |
+          export VU_STD=$PWD/std
+          git show d7ca76e2:compiler/vuc_seed.c > /tmp/prev.c
+          cc -std=gnu11 -fwrapv -fno-math-errno -fno-trapping-math -ffp-contract=off -w -O2 /tmp/prev.c -o /tmp/vuc_prev -lm
+          printf '#!/bin/sh\nexec gcc "$@" -fstack-protector-strong\n' > /tmp/gccsp; chmod +x /tmp/gccsp
+          cd ts
+          VU_SPLIT=off ../compiler/vuc build --release vlint.vu -o /tmp/vl_cur
+          CC=/tmp/gccsp VU_SPLIT=off ../compiler/vuc build --release vlint.vu -o /tmp/vl_sp
+          VU_SPLIT=off /tmp/vuc_prev build --release vlint.vu -o /tmp/vl_prev
+          cd ..
+          ulimit -s
+          for v in cur sp prev; do
+            /tmp/vl_$v --threads 1 ts/probes > /tmp/out_$v 2> /tmp/err_$v; echo "$v rc=$? $(wc -l < /tmp/out_$v) lines $(tail -c 300 /tmp/err_$v)"
+            /tmp/vl_$v ts/probes > /dev/null 2> /tmp/err2_$v; echo "$v threads rc=$? $(tail -c 200 /tmp/err2_$v)"
+          done
+          # which folder
+          for d in ts/probes/*/; do
+            /tmp/vl_cur --threads 1 "$d" > /dev/null 2>&1; rc=$?
+            [ $rc -gt 1 ] && echo "cur fails on $d rc=$rc"
+          done | head -20
