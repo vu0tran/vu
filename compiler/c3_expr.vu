@@ -632,7 +632,12 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
       if et == "Str":
         test = "vu_str_eq(&" + lv + "->data[" + iv + "], " + xv + ")"
         xdecl = "const vu_str *" + xv + " = &(" + xb.code + ");"
-      let scan = "({{ const " + ct(g, bm.ty) + " *" + lv + " = &(" + bm.code + "); " + xdecl + " bool " + fv + " = false; for (int64_t " + iv + " = 0; " + iv + " < " + lv + "->len; " + iv + "++) if (" + test + ") {{ " + fv + " = true; break; }} " + fv + "; }})"
+      var scan = "({{ const " + ct(g, bm.ty) + " *" + lv + " = &(" + bm.code + "); " + xdecl + " bool " + fv + " = false; for (int64_t " + iv + " = 0; " + iv + " < " + lv + "->len; " + iv + "++) if (" + test + ") {{ " + fv + " = true; break; }} " + fv + "; }})"
+      # (numbers: a scan the C compiler vectorizes, vu_has_i64 / vu_has_f64)
+      if et == "Int" or et == "Float":
+        var f = "vu_has_i64"
+        if et == "Float": f = "vu_has_f64"
+        scan = "({{ const " + ct(g, bm.ty) + " *" + lv + " = &(" + bm.code + "); " + xdecl + " " + f + "(" + lv + "->data, " + lv + "->len, " + xv + "); }})"
       let li = bw_end(&g, e.kids[0], xb, scan, "Bool")
       return bw_end(&g, e.kids[1], bm, li.code, li.ty)
     if tkind(g, bm.ty) != "map": err(g, e.line, "'in' checks whether a key is in a map, an element in a list, or a Str inside a Str; this is " + tn(bm.ty))

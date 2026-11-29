@@ -1646,8 +1646,33 @@ static int64_t NAME(const T *a, int64_t n, bool want_max, int line) { \
     for (int64_t i = 1; i < n; i++) if (want_max ? LT(a[best], a[i]) : LT(a[i], a[best])) best = i; \
     return best; \
 }
-VU_PICK_FN(vu_pick_i64, int64_t, VU_LT_NUM)
-VU_PICK_FN(vu_pick_u8, uint8_t, VU_LT_NUM)
+/* Ints and Bytes: equal ones are the same value, so the smallest (largest) value is found by a loop
+   the C compiler vectorizes, then its first place */
+#define VU_PICK_PLAIN(NAME, T) \
+static int64_t NAME(const T *a, int64_t n, bool want_max, int line) { \
+    if (n == 0) vu_fail(line, want_max ? "max() of an empty list" : "min() of an empty list"); \
+    T v = a[0]; \
+    if (want_max) { for (int64_t i = 1; i < n; i++) v = a[i] > v ? a[i] : v; } \
+    else { for (int64_t i = 1; i < n; i++) v = a[i] < v ? a[i] : v; } \
+    for (int64_t i = 0;; i++) if (a[i] == v) return i; \
+}
+VU_PICK_PLAIN(vu_pick_i64, int64_t)
+VU_PICK_PLAIN(vu_pick_u8, uint8_t)
+/* x in xs for Ints and Floats (==): blocks of 32 compared without a branch each (vectorized), then
+   the block with a hit looked through */
+#define VU_HAS_FN(NAME, T) \
+static bool NAME(const T *a, int64_t n, T x) { \
+    int64_t i = 0; \
+    for (; i + 32 <= n; i += 32) { \
+        int hit = 0; \
+        for (int j = 0; j < 32; j++) hit |= a[i + j] == x; \
+        if (hit) return true; \
+    } \
+    for (; i < n; i++) if (a[i] == x) return true; \
+    return false; \
+}
+VU_HAS_FN(vu_has_i64, int64_t)
+VU_HAS_FN(vu_has_f64, double)
 VU_PICK_FN(vu_pick_f64, double, VU_LT_F64)
 VU_PICK_FN(vu_pick_str, vu_str, VU_LT_STR)
 
