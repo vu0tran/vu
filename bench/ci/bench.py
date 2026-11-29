@@ -236,12 +236,41 @@ def suite_threads():
             measure("threads", f"{name} x{t}", bins, args)
         ENV = None
 
-SUITES = {"bench": suite_bench, "mem": suite_mem, "design": suite_design, "lib": suite_lib, "proto": suite_proto, "threads": suite_threads}
+def suite_profile():
+    # where the time goes in the bench/mem programs named in PROFILE (default rows recs grid), Vu and
+    # Rust: perf record's hottest symbols and the hottest instructions of the top one (perf only),
+    # and the same program built with --malloc (plain malloc and free for every buffer and node)
+    if COUNTER != "perf":
+        print("  (profile needs perf)")
+        return
+    d = os.path.join(SRC, "bench/mem")
+    table = dict(re.findall(r'^\s+(\w+)\) args="([^"]*)" ;;', open(os.path.join(d, "run.sh")).read(), re.M))
+    for name in os.environ.get("PROFILE", "rows recs grid").split():
+        if name not in table: continue
+        args = table[name].split()
+        o = os.path.join(OUT, "pr_" + name)
+        _vu(os.path.join(d, name + ".vu"), o + "_vu", False)
+        sh([VU, "build", "--malloc", os.path.join(d, name + ".vu"), "-o", o + "_vum"])
+        _rs(os.path.join(d, name + ".rs"), o + "_rs", False)
+        measure("profile", name, [("vu", o + "_vu", []), ("vu --malloc", o + "_vum", []), ("rust", o + "_rs", [])], args)
+        for label, b in [("vu", o + "_vu"), ("rust", o + "_rs")]:
+            data = b + ".perf"
+            sh(["perf", "record", "-q", "-o", data, "--", b] + args)
+            rep = sh(["perf", "report", "-i", data, "--stdio", "--sort", "symbol", "--percent-limit", "2"]).stdout.decode(errors="replace")
+            lines = [l for l in rep.splitlines() if l.strip() and not l.startswith("#")][:12]
+            print(f"  -- {name} {label}: hottest symbols\n    " + "\n    ".join(lines), flush=True)
+            top = re.search(r"\[\.\]\s+(\S+)", "\n".join(lines))
+            if top:
+                ann = sh(["perf", "annotate", "-i", data, "--stdio", "-s", top.group(1)]).stdout.decode(errors="replace").splitlines()
+                hot = sorted([l for l in ann if re.match(r"\s*\d+\.\d+\s*:", l)], key=lambda l: -float(l.split(":")[0]))[:25]
+                print(f"  -- {name} {label}: hottest instructions in {top.group(1)}\n    " + "\n    ".join(hot), flush=True)
+
+SUITES = {"bench": suite_bench, "mem": suite_mem, "design": suite_design, "lib": suite_lib, "proto": suite_proto, "threads": suite_threads, "profile": suite_profile}
 p = sh([VU, "version"])
 CPU = (re.search(r"model name\s*:\s*(.*)", open("/proc/cpuinfo").read()) or re.search(r"(.*)", "")).group(1) if os.path.exists("/proc/cpuinfo") else os.uname().machine
 if not CPU and shutil.which("lscpu"): CPU = (re.search(r"Model name:\s*(.*)", sh(["lscpu"]).stdout.decode()) or re.search(r"(.*)", "")).group(1)
 print("vu:", p.stdout.decode().strip(), "tree:", SRC, "cpu:", CPU, os.cpu_count(), "cpus", flush=True)
-for s in a.suites or list(SUITES):
+for s in a.suites or [k for k in SUITES if k != "profile"]:
     print(f"== {s}", flush=True)
     SUITES[s]()
 json.dump(results, open(a.json, "w"), indent=1)
