@@ -1,0 +1,35 @@
+# attack: par workers that free the trees they built keep those nodes on their own free lists, while nodes built on workers and freed on the main thread go back to the shared pool; round after round, every tree must still hold exactly its own values (a node reused while alive, or on two lists, would change a sum)
+# expect: output 999708848
+type T:
+  v: Int
+  l, r: T?
+
+fn make(d: Int, v: Int) -> T:
+  if d == 0: return T(v, nil, nil)
+  return T(v, make(d - 1, v * 2 % 1000), make(d - 1, (v * 2 + 1) % 1000))
+
+fn sum(t: T) -> Int:
+  var s = t.v
+  if a = t.l: s += sum(a)
+  if b = t.r: s += sum(b)
+  return s
+
+fn main():
+  var total = 0
+  for round in 0..6:
+    var kept: [T?] = []
+    var sums: [Int] = []
+    for i in 0..8:
+      kept.push(nil)
+      sums.push(0)
+    par for i in 0..8:
+      var s = 0
+      for k in 0..20:
+        let t = make(10, (round * 8 + i + k) % 1000)
+        s += sum(t)
+      kept[i] = make(9, (round + i) % 1000)
+      sums[i] = s
+    for i in 0..8:
+      total += sums[i]
+      if t = kept[i]: total += sum(t)
+  print("{total}")

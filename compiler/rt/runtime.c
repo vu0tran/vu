@@ -854,7 +854,8 @@ VU_G VU_TL int vu_drop_depth;
    the to-do list takes over as above. */
 #define VU_DROP_BYTES ((uintptr_t)64 << 10)
 #if (defined(__x86_64__) || defined(__aarch64__)) && !defined(VU_WASI)
-VU_G VU_TL uintptr_t vu_drop_floor;   /* 0 when no drop is running on this thread */
+/* vu_drop_floor: 0 when no drop is running on this thread; a field of vu_tl, the thread-local the
+   compiler declares with the node types' free lists (see box.c) */
 #if defined(__x86_64__)
 #define VU_SP(s) __asm__("mov %%rsp, %0" : "=r"(s))
 #else

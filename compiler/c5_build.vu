@@ -878,6 +878,21 @@ fn build(var g: G, items: [Node]) -> Str:
       out.push("struct T_" + n + " {{ int32_t tag; " + u + "}};")
       if n in plain_opts:
         for t in plain_opts[n]: out.push(opt_def(g, t))
+  # Every node type's free list (box.c) and the drops' stack floor (VU_NEST) in one thread-local: on
+  # macOS each thread-local's address is a call, and a drop needs both.
+  var tl = ["uintptr_t floor;"]
+  for key in boxed:
+    let bx = "{sk_index(key)}_" + sk_name(key)
+    out.push("struct vu_fls_" + bx + " {{ T_" + bx + " *head; int64_t n, own; }};")
+    tl.push("struct vu_fls_" + bx + " fl_" + bx + ";")
+  for t in g.types:
+    if tkind(g, t) == "opt" and not opt_inline(g, t):
+      let bx = box_name(g, inner_of(t))
+      out.push("struct vu_fls_" + bx + " {{ " + ct(g, inner_of(t)) + " *head; int64_t n, own; }};")
+      tl.push("struct vu_fls_" + bx + " fl_" + bx + ";")
+  out.push("struct vu_tl_s {{ " + join(tl, " ") + " }};")
+  out.push("VU_G VU_TL struct vu_tl_s vu_tl;")
+  out.push("#define vu_drop_floor (vu_tl.floor)")
   for t in g.types:
     if tkind(g, t) == "shared":
       # a Shared value: its reference count, then the value, which no one changes until the last handle goes

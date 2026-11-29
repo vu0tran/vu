@@ -11,10 +11,11 @@ VU=${VU:-../../vu}
 N=${N:-5}
 OUT=${OUT:-$(mktemp -d)}
 mkdir -p "$OUT"
-names=("$@"); [ ${#names[@]} -eq 0 ] && names=(bt bst expr llist recs grid points rows memo shapes rays)
+names=("$@"); [ ${#names[@]} -eq 0 ] && names=(bt btp bst expr llist recs grid points rows memo shapes rays)
 for b in "${names[@]}"; do
   case $b in
     bt) args="18" ;;
+    btp) args="18" ;;
     bst) args="200000 5" ;;
     expr) args="3000 14" ;;
     llist) args="4000 1000" ;;

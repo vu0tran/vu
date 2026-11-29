@@ -10461,6 +10461,21 @@ fn build(var g: G, items: [Node]) -> Str:
       out.push("struct T_" + n + " {{ int32_t tag; " + u + "}};")
       if n in plain_opts:
         for t in plain_opts[n]: out.push(opt_def(g, t))
+  # Every node type's free list (box.c) and the drops' stack floor (VU_NEST) in one thread-local: on
+  # macOS each thread-local's address is a call, and a drop needs both.
+  var tl = ["uintptr_t floor;"]
+  for key in boxed:
+    let bx = "{sk_index(key)}_" + sk_name(key)
+    out.push("struct vu_fls_" + bx + " {{ T_" + bx + " *head; int64_t n, own; }};")
+    tl.push("struct vu_fls_" + bx + " fl_" + bx + ";")
+  for t in g.types:
+    if tkind(g, t) == "opt" and not opt_inline(g, t):
+      let bx = box_name(g, inner_of(t))
+      out.push("struct vu_fls_" + bx + " {{ " + ct(g, inner_of(t)) + " *head; int64_t n, own; }};")
+      tl.push("struct vu_fls_" + bx + " fl_" + bx + ";")
+  out.push("struct vu_tl_s {{ " + join(tl, " ") + " }};")
+  out.push("VU_G VU_TL struct vu_tl_s vu_tl;")
+  out.push("#define vu_drop_floor (vu_tl.floor)")
   for t in g.types:
     if tkind(g, t) == "shared":
       # a Shared value: its reference count, then the value, which no one changes until the last handle goes
@@ -14371,7 +14386,8 @@ fn rt_runtime() -> Str:
   s += "   the to-do list takes over as above. */\n"
   s += "#define VU_DROP_BYTES ((uintptr_t)64 << 10)\n"
   s += "#if (defined(__x86_64__) || defined(__aarch64__)) && !defined(VU_WASI)\n"
-  s += "VU_G VU_TL uintptr_t vu_drop_floor;   /* 0 when no drop is running on this thread */\n"
+  s += "/* vu_drop_floor: 0 when no drop is running on this thread; a field of vu_tl, the thread-local the\n"
+  s += "   compiler declares with the node types' free lists (see box.c) */\n"
   s += "#if defined(__x86_64__)\n"
   s += "#define VU_SP(s) __asm__(\"mov %%rsp, %0\" : \"=r\"(s))\n"
   s += "#else\n"
@@ -25483,8 +25499,16 @@ fn new_app_readme(name: Str) -> Str:
 fn box_code(x: Str, t: Str) -> Str:
   var s = ""
   s += "#define VU_NODE_{x} (sizeof({t}) < 2 * sizeof(void *) ? 2 * sizeof(void *) : sizeof({t}))\n"
-  s += "VU_G VU_TL {t} *vu_free_{x};\n"
-  s += "VU_G VU_TL int64_t vu_nfree_{x};   /* how many are on it (counted with several threads) */\n"
+  s += "/* This thread's free list: its first node, how many are on it, and (with several threads) how many\n"
+  s += "   nodes this thread holds, alive or on the list: those it carved or took from the shared pool, less\n"
+  s += "   those it gave back (own). In one thread-local, as on macOS each one's address is a call. A thread\n"
+  s += "   gives its list to the shared pool once it holds more than 4 * VU_TAKE nodes and more than it owns:\n"
+  s += "   nodes made on other threads (a task that receives values) go back, while a thread that frees the\n"
+  s += "   trees it made (par workers building and dropping their own) keeps them for its next ones instead of\n"
+  s += "   handing them over and taking them back VU_TAKE at a time. (The counts change only on the slow paths.) */\n"
+  s += "/* (struct vu_fls_{x} {{ {t} *head; int64_t n, own; }}, a field of vu_tl: the compiler declares them\n"
+  s += "   all in that one thread-local, with the drops' stack floor, so a drop finds both with one lookup) */\n"
+  s += "#define vu_fl_{x} (vu_tl.fl_{x})\n"
   s += "/* Free nodes shared between threads (see vu_share_free): chunks, each a whole free list whose first\n"
   s += "   node links the next chunk in its second word. */\n"
   s += "VU_G void *vu_chunks_{x};\n"
@@ -25518,13 +25542,14 @@ fn box_code(x: Str, t: Str) -> Str:
   s += "            next_chunk = rest;\n"
   s += "        }}\n"
   s += "        __atomic_store_n(&vu_chunks_{x}, next_chunk, __ATOMIC_RELAXED);\n"
-  s += "        vu_free_{x} = ({t} *)c;\n"
-  s += "        vu_nfree_{x} = VU_TAKE;   /* (at most; it only decides when to give some back) */\n"
+  s += "        vu_fl_{x}.head = ({t} *)c;\n"
+  s += "        vu_fl_{x}.n = VU_TAKE;   /* (at most; it only decides when to give some back) */\n"
+  s += "        vu_fl_{x}.own += VU_TAKE;\n"
   s += "    }}\n"
   s += "    pthread_mutex_unlock(&vu_chunks_lock_{x});\n"
   s += "}}\n"
   s += "static void vu_give_chunk_{x}(void) {{\n"
-  s += "    char *c = (char *)vu_free_{x};\n"
+  s += "    char *c = (char *)vu_fl_{x}.head;\n"
   s += "    if (!c) return;\n"
   s += "    pthread_mutex_lock(&vu_chunks_lock_{x});\n"
   s += "    VU_UNPOISON(c + sizeof(void *), sizeof(void *));\n"
@@ -25532,8 +25557,9 @@ fn box_code(x: Str, t: Str) -> Str:
   s += "    VU_POISON(c + sizeof(void *), sizeof(void *));\n"
   s += "    __atomic_store_n(&vu_chunks_{x}, (void *)c, __ATOMIC_RELAXED);\n"
   s += "    pthread_mutex_unlock(&vu_chunks_lock_{x});\n"
-  s += "    vu_free_{x} = NULL;\n"
-  s += "    vu_nfree_{x} = 0;\n"
+  s += "    vu_fl_{x}.own -= vu_fl_{x}.n;\n"
+  s += "    vu_fl_{x}.head = NULL;\n"
+  s += "    vu_fl_{x}.n = 0;\n"
   s += "}}\n"
   s += "VU_G vu_pool vu_pool_{x} VU_GI({{ vu_give_chunk_{x}, NULL }});\n"
   s += "#ifndef VU_PART\n"
@@ -25543,18 +25569,24 @@ fn box_code(x: Str, t: Str) -> Str:
   s += "#ifdef VU_MALLOC\n"
   s += "    {t} *p = ({t} *)vu_malloc(sizeof({t}));\n"
   s += "#else\n"
+  s += "    struct vu_fls_{x} *fl = &vu_fl_{x};\n"
   s += "#if defined(_OPENMP) || defined(VU_MT)\n"
-  s += "    if (!vu_free_{x} && __atomic_load_n(&vu_chunks_{x}, __ATOMIC_RELAXED)) vu_take_chunk_{x}();\n"
+  s += "    if (!fl->head && __atomic_load_n(&vu_chunks_{x}, __ATOMIC_RELAXED)) vu_take_chunk_{x}();\n"
   s += "#endif\n"
-  s += "    {t} *p = vu_free_{x};\n"
+  s += "    {t} *p = fl->head;\n"
   s += "    if (p) {{\n"
   s += "        VU_UNPOISON(p, VU_NODE_{x});\n"
-  s += "        memcpy(&vu_free_{x}, p, sizeof(void *));\n"
+  s += "        memcpy(&fl->head, p, sizeof(void *));\n"
   s += "#if defined(_OPENMP) || defined(VU_MT)\n"
-  s += "        vu_nfree_{x}--;\n"
+  s += "        fl->n--;\n"
   s += "#endif\n"
   s += "    }}\n"
-  s += "    else p = ({t} *)vu_bump(VU_NODE_{x}, _Alignof({t}) > 8 ? _Alignof({t}) : 8);\n"
+  s += "    else {{\n"
+  s += "        p = ({t} *)vu_bump(VU_NODE_{x}, _Alignof({t}) > 8 ? _Alignof({t}) : 8);\n"
+  s += "#if defined(_OPENMP) || defined(VU_MT)\n"
+  s += "        fl->own++;\n"
+  s += "#endif\n"
+  s += "    }}\n"
   s += "#endif\n"
   s += "    *p = v;\n"
   s += "    return p;\n"
@@ -25563,13 +25595,14 @@ fn box_code(x: Str, t: Str) -> Str:
   s += "#ifdef VU_MALLOC\n"
   s += "    free(p);\n"
   s += "#else\n"
-  s += "    memcpy(p, &vu_free_{x}, sizeof(void *));\n"
-  s += "    vu_free_{x} = p;\n"
+  s += "    struct vu_fls_{x} *fl = &vu_fl_{x};\n"
+  s += "    memcpy(p, &fl->head, sizeof(void *));\n"
+  s += "    fl->head = p;\n"
   s += "    VU_POISON(p, VU_NODE_{x});   /* any later access to this freed node is reported */\n"
   s += "#if defined(_OPENMP) || defined(VU_MT)\n"
   s += "    /* nodes made on other threads and freed here (a task receiving values from another thread)\n"
   s += "       would pile up on this list: past a limit the list goes to the shared pool */\n"
-  s += "    if (++vu_nfree_{x} >= 4 * VU_TAKE) vu_give_chunk_{x}();\n"
+  s += "    if (++fl->n >= 4 * VU_TAKE && fl->n > fl->own) vu_give_chunk_{x}();\n"
   s += "#endif\n"
   s += "#endif\n"
   s += "}}"
