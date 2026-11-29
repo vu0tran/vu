@@ -47,9 +47,21 @@ fn place(var g: G, e: Node) -> Place:
     if tkind(g, b.ty) != "list":
       err(g, e.line, "can't index a " + tn(b.ty) + "; only lists, strings and maps can be indexed")
     let i = value(&g, e.kids[1], "Int")
+    if b.is_name and g.vars[b.root].bits: return bits_place(&g, e, b, i.code)
     let ep = elem_ptr(&g, e, b.ty, b.code, i.code)
     return Place(true, b.root, "(*" + ep + ")", inner_of(b.ty), false, b.ro)
   return no_place()
+
+# xs[i] of a [Bool] kept as bits: read with vu_bits_get, stored by s_assign through .bits; unchecked
+# where the loop around it checked the index once (plain_idx), as elem_ptr does.
+fn bits_place(var g: G, e: Node, b: Place, i: Str) -> Place:
+  if e.id in g.plain_idx:
+    var at = g.plain_idx[e.id] + ""
+    if at == "*": at = i + ""
+    return Place(true, b.root, "VU_BITS_GET(" + b.code + ", " + at + ")", "Bool", false, b.ro, "", "VU_BITS_SET(" + b.code + ", " + at + ", ")
+  if g.spec: return Place(true, b.root, "vu_vf_bits_get(&" + b.code + ", " + i + ", " + g.spec_flag + ")", "Bool", false, b.ro, "", "vu_bits_set(&" + b.code + ", " + i + ", {e.line}, ")
+  rep_check(&g, e.line, "index into " + node_desc(e.kids[0]))
+  return Place(true, b.root, "vu_bits_get(&" + b.code + ", " + i + ", {e.line})", "Bool", false, b.ro, "", "vu_bits_set(&" + b.code + ", " + i + ", {e.line}, ")
 
 # A pointer to a map key, written inline (inside m[k], no temporaries can be made); "" if impossible.
 fn key_ref(var g: G, e: Node, key: Str, line: Int) -> Str:
@@ -293,9 +305,12 @@ fn bw_end(var g: G, e: Node, b: Bw, rc: Str, rt: Str) -> CT:
   if b.mode == 1:
     if g.vars[b.p.root].state != "no":
       err(g, e.line, "'" + g.vars[b.p.root].name + "' is used here and moved by another part of the same expression")
-    if rt == "~void": return CT("({{ " + ct(g, b.ty) + " *" + b.tv + " = &" + b.gcode + "; " + rc + "; }})", "~void")
+    # (a [Bool] kept as bits is a vu_bits in C, whatever its type says)
+    var bc = ct(g, b.ty)
+    if b.p.ok and b.p.is_name and g.vars[b.p.root].bits: bc = "vu_bits"
+    if rt == "~void": return CT("({{ " + bc + " *" + b.tv + " = &" + b.gcode + "; " + rc + "; }})", "~void")
     let rv = tmp(&g)
-    return CT("({{ " + ct(g, b.ty) + " *" + b.tv + " = &" + b.gcode + "; " + ct(g, rt) + " " + rv + " = " + rc + "; " + rv + "; }})", rt)
+    return CT("({{ " + bc + " *" + b.tv + " = &" + b.gcode + "; " + ct(g, rt) + " " + rv + " = " + rc + "; " + rv + "; }})", rt)
   if b.mode == 2:
     if b.p.ok and g.vars[b.p.root].state != "no":
       err(g, e.line, "'" + g.vars[b.p.root].name + "' is used here and moved by another part of the same expression")

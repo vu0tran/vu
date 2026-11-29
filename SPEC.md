@@ -611,6 +611,12 @@ or start a par loop or task), when it's only lent to another call or bound by a 
 read, is built in a region: its nodes are carved in order and all freed at once when it's dropped
 (programs with tasks don't use regions).
 
+A `var xs = [true] * n` (or `false`) that the rest of its block only indexes (`xs[i]`, `xs[i] = b`,
+`xs.len`) and never hands anywhere, loops over or uses in a par loop or closure is kept as one bit an
+element on Linux (a sieve's flags in an eighth of the memory, 1.2 to 2.1 times as fast measured
+there), and as a byte an element on macOS, where bytes measured faster; `VU_BITS=1` or `0` at build
+time chooses. Indexes are checked either way.
+
 An optional of a plain value (`Int?`, `Float?`, `Bool?`, `Byte?`, a struct or enum of plain data) is
 kept in place, as the value and whether there is one (as Rust's `Option`): a `[Int?]` or a result of
 `Hit?` allocates nothing. Other optionals (`Tree?`, `Str?`, a list) point to a node, so a recursive

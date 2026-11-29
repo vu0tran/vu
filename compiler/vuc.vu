@@ -1893,6 +1893,7 @@ type Var:
   frozen: [Frz]
   base: Int
   rgn: Str = ""   # a let whose value was built in a region (rgn_box): the region's C variable
+  bits: Bool = false   # a [Bool] kept as bits (vu_bits: see bits_ok)
 
 # What the language server knows about a name: a top-level item (k: fn, type, enum, const, iface,
 # variant), or a variable (k: var; sig is its type; line its declaration).
@@ -1925,6 +1926,7 @@ type Place:
   is_name: Bool
   ro: Bool      # inside a Shared value: read-only, whatever the variable
   n32: Str = ""   # an Int32 field ("Node.pos"): int32_t in C, read as an Int, writes range-checked
+  bits: Str = ""  # an element of a [Bool] kept as bits (bits_ok): C that stores it, the value to follow
 
 type CT:
   code, ty: Str
@@ -2015,6 +2017,7 @@ type Bw:
 
 type G:
   ctx: Ctx
+  bits_ok: {Int: Bool} = {}   # var xs = [b] * n whose name the rest of its block only indexes (bits_scan)
   rgn_ok: {Int: Bool} = {}   # lets whose name the rest of their block only reads (rgn_reads)
   boxret: Str = ""   # compiling a function's boxing copy (box_variants): its node type's box name
   thr: {Str: Bool} = {}   # functions that may run code on other threads (par, spawn, or calls not known)
@@ -3612,6 +3615,7 @@ fn merge2(var g: G, a: Snap, b: Snap):
 
 # A local's drop; a let built in a region and never moved (on this path) gives the region back instead.
 fn local_drop(g: G, v: Int) -> Str:
+  if g.vars[v].bits: return "vu_bits_free(&" + g.vars[v].cname + ");"
   let dc = drop_code(g, g.vars[v].ty, g.vars[v].cname)
   if g.vars[v].rgn != "" and g.vars[v].state == "no": return "VU_RGN_DROP(" + g.vars[v].rgn + ", " + dc[0..dc.len - 1] + ");"
   return dc
@@ -3794,9 +3798,21 @@ fn place(var g: G, e: Node) -> Place:
     if tkind(g, b.ty) != "list":
       err(g, e.line, "can't index a " + tn(b.ty) + "; only lists, strings and maps can be indexed")
     let i = value(&g, e.kids[1], "Int")
+    if b.is_name and g.vars[b.root].bits: return bits_place(&g, e, b, i.code)
     let ep = elem_ptr(&g, e, b.ty, b.code, i.code)
     return Place(true, b.root, "(*" + ep + ")", inner_of(b.ty), false, b.ro)
   return no_place()
+
+# xs[i] of a [Bool] kept as bits: read with vu_bits_get, stored by s_assign through .bits; unchecked
+# where the loop around it checked the index once (plain_idx), as elem_ptr does.
+fn bits_place(var g: G, e: Node, b: Place, i: Str) -> Place:
+  if e.id in g.plain_idx:
+    var at = g.plain_idx[e.id] + ""
+    if at == "*": at = i + ""
+    return Place(true, b.root, "VU_BITS_GET(" + b.code + ", " + at + ")", "Bool", false, b.ro, "", "VU_BITS_SET(" + b.code + ", " + at + ", ")
+  if g.spec: return Place(true, b.root, "vu_vf_bits_get(&" + b.code + ", " + i + ", " + g.spec_flag + ")", "Bool", false, b.ro, "", "vu_bits_set(&" + b.code + ", " + i + ", {e.line}, ")
+  rep_check(&g, e.line, "index into " + node_desc(e.kids[0]))
+  return Place(true, b.root, "vu_bits_get(&" + b.code + ", " + i + ", {e.line})", "Bool", false, b.ro, "", "vu_bits_set(&" + b.code + ", " + i + ", {e.line}, ")
 
 # A pointer to a map key, written inline (inside m[k], no temporaries can be made); "" if impossible.
 fn key_ref(var g: G, e: Node, key: Str, line: Int) -> Str:
@@ -4040,9 +4056,12 @@ fn bw_end(var g: G, e: Node, b: Bw, rc: Str, rt: Str) -> CT:
   if b.mode == 1:
     if g.vars[b.p.root].state != "no":
       err(g, e.line, "'" + g.vars[b.p.root].name + "' is used here and moved by another part of the same expression")
-    if rt == "~void": return CT("({{ " + ct(g, b.ty) + " *" + b.tv + " = &" + b.gcode + "; " + rc + "; }})", "~void")
+    # (a [Bool] kept as bits is a vu_bits in C, whatever its type says)
+    var bc = ct(g, b.ty)
+    if b.p.ok and b.p.is_name and g.vars[b.p.root].bits: bc = "vu_bits"
+    if rt == "~void": return CT("({{ " + bc + " *" + b.tv + " = &" + b.gcode + "; " + rc + "; }})", "~void")
     let rv = tmp(&g)
-    return CT("({{ " + ct(g, b.ty) + " *" + b.tv + " = &" + b.gcode + "; " + ct(g, rt) + " " + rv + " = " + rc + "; " + rv + "; }})", rt)
+    return CT("({{ " + bc + " *" + b.tv + " = &" + b.gcode + "; " + ct(g, rt) + " " + rv + " = " + rc + "; " + rv + "; }})", rt)
   if b.mode == 2:
     if b.p.ok and g.vars[b.p.root].state != "no":
       err(g, e.line, "'" + g.vars[b.p.root].name + "' is used here and moved by another part of the same expression")
@@ -7738,6 +7757,27 @@ fn hoist_tries(var g: G, st: Node):
     s_let(&g, hl)
     g.hoisted[t.id] = name
 
+# A [Bool] kept as bits (vu_bits in the runtime: a bit an element where that's faster, a byte
+# elsewhere; see VU_BITS): var xs = [true] * n (or false) whose name the rest of its block uses only as
+# xs[i], xs[i] = b and xs.len, never in a par loop (iterations would write bits of the same word) or a
+# closure. Anything else, a move, a call taking xs, a loop over it, a slice, keeps the list as it is.
+fn bits_init(n: Node) -> Bool:
+  if n.kids.len == 0: return false
+  let e = n.kids[0]
+  return e.k == "bin" and e.op == "*" and e.kids.len == 2 and e.kids[0].k == "list" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "bool"
+
+fn bits_reads(e: Node, name: Str, in_par: Bool) -> Bool:
+  if e.k == "name": return e.name != name
+  if e.k == "lambda" or e.k == "fnstmt": return not mentions(e, name)
+  if e.k == "range" and e.is_par: return not mentions(e, name)
+  if (e.k == "let" or (e.k == "if" and e.flag2)) and e.name == name: return false
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == name: return bits_reads(e.kids[1], name, in_par)
+  if e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == name: return true
+  if e.k == "assign" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == name: return false
+  for k in e.kids:
+    if not bits_reads(k, name, in_par): return false
+  return true
+
 # Whether e only reads name: as the start of a field, or as an argument to a function's borrowed
 # parameter. Anything else (a move, &, a method call on it, a closure, an if or match on it) says no.
 fn rgn_reads(g: G, e: Node, name: Str) -> Bool:
@@ -7776,6 +7816,13 @@ fn stmts(var g: G, b: Node) -> Bool:
   if need:
     for i in 0..b.kids.len: last_names(b.kids[i], i, &r.last)
   g.rest.push(r)
+  # (a [b] * n the rest of the block only indexes may be kept as bits: see bits_reads and s_let)
+  for i in 0..b.kids.len:
+    if b.kids[i].k == "let" and b.kids[i].flag and b.kids[i].ty == "" and bits_init(b.kids[i]):
+      var ok = true
+      for j in i + 1..b.kids.len:
+        if ok and not bits_reads(b.kids[j], b.kids[i].name, false): ok = false
+      if ok: g.bits_ok[b.kids[i].id] = true
   # (a let the rest of the block only reads may be built in a region: see rgn_box and s_let)
   for i in 0..b.kids.len:
     if b.kids[i].k == "let" and not b.kids[i].flag and b.kids[i].kids.len > 0 and b.kids[i].kids[0].k == "call":
@@ -8271,6 +8318,17 @@ fn s_let(var g: G, n: Node) -> Bool:
   if e.k == "slice":
     let st0 = probe_type(&g, e.kids[0])
     if tkind(g, st0) == "list": return slice_let(&g, n)
+  if n.id in g.bits_ok:
+    # (var xs = [b] * n kept as bits: see bits_init)
+    let cnt = value(&g, e.kids[1], "Int")
+    let bname = var_cname(&g, n.name)
+    let bv = new_var(&g, n.name, "[Bool]", bname, "local", true, false, n.line)
+    declare(&g, bv)
+    g.vars[bv].bits = true
+    var bit = "false"
+    if e.kids[0].kids[0].flag: bit = "true"
+    emit(&g, "vu_bits " + bname + " = vu_bits_new(" + cnt.code + ", " + bit + ", {n.line});")
+    return false
   var c = CT("", "")
   if not n.flag and (e.k == "name" or e.k == "field" or e.k == "index"):
     let r = gen(&g, e, ty)
@@ -8443,6 +8501,11 @@ fn s_assign(var g: G, n: Node) -> Bool:
       err(g, n.line, "to change part of a map value, put the key in a variable first: let k = ...; m[k].x = ...")
     err(g, n.line, "can't assign to this (constants can't change)")
   write_check(&g, p, n.line, n.op == "=")
+  if p.bits != "":
+    if n.op != "=": err(g, n.line, "'" + n.op + "' needs a number on the left, not Bool")
+    let bc = stmt_value(&g, rhs, "Bool")
+    emit(&g, p.bits + bc.code + ");")
+    return false
   var ty = ct(g, p.ty)
   if p.n32 != "": ty = "int32_t"
   let tv = tmp(&g)
@@ -12515,6 +12578,13 @@ fn main(fs: Fs, os: Os):
     # sanitizer builds don't use AVX-512 (AVX2's 32-byte slots fit), and keep use-after-return checks.
     if (san or san_pool) and march != "" and x86_host(os): argl.push("-mno-avx512f")
   if json: argl.push("-DVU_JSON_PANIC")
+  # A [Bool] the compiler keeps as bits (vu_bits) is a bit an element where that measured faster: on
+  # Linux (x86-64 2.1x, ARM64 1.2-1.35x on a sieve, bench/ci), not on Apple's chips (slower there:
+  # 0.72 -> 0.84 s); VU_BITS=1 or 0 says which.
+  var bits = not fs.exists("/System/Library/CoreServices/SystemVersion.plist")
+  if os.env("VU_BITS") == "1": bits = true
+  if os.env("VU_BITS") == "0": bits = false
+  if bits: argl.push("-DVU_BITS")
   if uses_par:
     for f in openmp_flags(fs, os): argl.push(f)
     argl.push("-DVU_PAR")
@@ -14613,6 +14683,57 @@ fn rt_runtime() -> Str:
   s += "#define VU_RGN_OFF(X, r) ((void)0)\n"
   s += "#define VU_RGN_DROP(r, d) d\n"
   s += "#endif\n"
+  s += "/* A [Bool] the compiler keeps as bits (bits_ok in c4_stmt.vu: one only indexed, its length read, never\n"
+  s += "   handed anywhere): with VU_BITS, which vu build sets where it measured faster (Linux), one bit an\n"
+  s += "   element, in 64-bit words; without it, a byte an element as a list keeps them. len counts elements. */\n"
+  s += "#ifdef VU_BITS\n"
+  s += "typedef struct {{ uint64_t *data; int64_t len; }} vu_bits;\n"
+  s += "#define VU_BITS_GET(b, i) ((bool)(((b).data[(uint64_t)(i) >> 6] >> ((uint64_t)(i) & 63)) & 1))\n"
+  s += "#define VU_BITS_SET(b, i, v) vu_bits_put(&(b), (i), (v))\n"
+  s += "static inline void vu_bits_put(vu_bits *b, int64_t i, bool v) {{\n"
+  s += "    uint64_t m = (uint64_t)1 << ((uint64_t)i & 63);\n"
+  s += "    uint64_t *w = &b->data[(uint64_t)i >> 6];\n"
+  s += "    if (v) *w |= m; else *w &= ~m;\n"
+  s += "}}\n"
+  s += "static vu_bits vu_bits_new(int64_t n, bool v, int line) {{\n"
+  s += "    vu_bits b = {{NULL, 0}};\n"
+  s += "    if (n <= 0) return b;\n"
+  s += "    if (n > (int64_t)1 << 62) vu_fail(line, \"list of %lld x 1 elements is too large\", (long long)n);\n"
+  s += "    size_t words = (size_t)((n + 63) >> 6);\n"
+  s += "    b.data = (uint64_t *)vu_malloc(words * 8);\n"
+  s += "    memset(b.data, v ? 0xff : 0, words * 8);\n"
+  s += "    b.len = n;\n"
+  s += "    return b;\n"
+  s += "}}\n"
+  s += "#else\n"
+  s += "typedef struct {{ uint8_t *data; int64_t len; }} vu_bits;\n"
+  s += "#define VU_BITS_GET(b, i) ((bool)(b).data[i])\n"
+  s += "#define VU_BITS_SET(b, i, v) ((b).data[i] = (uint8_t)(v))\n"
+  s += "static vu_bits vu_bits_new(int64_t n, bool v, int line) {{\n"
+  s += "    vu_bits b = {{NULL, 0}};\n"
+  s += "    if (n <= 0) return b;\n"
+  s += "    if (n > PTRDIFF_MAX) vu_fail(line, \"list of %lld x 1 elements is too large\", (long long)n);\n"
+  s += "    b.data = (uint8_t *)vu_malloc((size_t)n);\n"
+  s += "    memset(b.data, v ? 1 : 0, (size_t)n);\n"
+  s += "    b.len = n;\n"
+  s += "    return b;\n"
+  s += "}}\n"
+  s += "#endif\n"
+  s += "static inline bool vu_bits_get(const vu_bits *b, int64_t i, int line) {{\n"
+  s += "    if (__builtin_expect((uint64_t)i >= (uint64_t)b->len, 0)) vu_oob(i, b->len, line);\n"
+  s += "    return VU_BITS_GET(*b, i);\n"
+  s += "}}\n"
+  s += "static inline void vu_bits_set(vu_bits *b, int64_t i, int line, bool v) {{\n"
+  s += "    if (__builtin_expect((uint64_t)i >= (uint64_t)b->len, 0)) vu_oob(i, b->len, line);\n"
+  s += "    VU_BITS_SET(*b, i, v);\n"
+  s += "}}\n"
+  s += "/* (a tried loop's read: out of range records a failure and reads false) */\n"
+  s += "static inline bool vu_vf_bits_get(const vu_bits *b, int64_t i, uint64_t *f) {{\n"
+  s += "    int in = (uint64_t)i < (uint64_t)b->len;\n"
+  s += "    *f |= (uint64_t)!in;\n"
+  s += "    return in ? VU_BITS_GET(*b, i) : false;\n"
+  s += "}}\n"
+  s += "static void vu_bits_free(vu_bits *b) {{ free(b->data); b->data = NULL; }}\n"
   s += "/* A boxing copy's node (box_variants in the compiler): taken first, or with malloc only at the return. */\n"
   s += "#ifdef VU_MALLOC\n"
   s += "#define VU_SLOT_EARLY(X) NULL\n"

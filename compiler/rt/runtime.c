@@ -715,6 +715,57 @@ static void vu_rgn_free(vu_rgn *r) {
 #define VU_RGN_OFF(X, r) ((void)0)
 #define VU_RGN_DROP(r, d) d
 #endif
+/* A [Bool] the compiler keeps as bits (bits_ok in c4_stmt.vu: one only indexed, its length read, never
+   handed anywhere): with VU_BITS, which vu build sets where it measured faster (Linux), one bit an
+   element, in 64-bit words; without it, a byte an element as a list keeps them. len counts elements. */
+#ifdef VU_BITS
+typedef struct { uint64_t *data; int64_t len; } vu_bits;
+#define VU_BITS_GET(b, i) ((bool)(((b).data[(uint64_t)(i) >> 6] >> ((uint64_t)(i) & 63)) & 1))
+#define VU_BITS_SET(b, i, v) vu_bits_put(&(b), (i), (v))
+static inline void vu_bits_put(vu_bits *b, int64_t i, bool v) {
+    uint64_t m = (uint64_t)1 << ((uint64_t)i & 63);
+    uint64_t *w = &b->data[(uint64_t)i >> 6];
+    if (v) *w |= m; else *w &= ~m;
+}
+static vu_bits vu_bits_new(int64_t n, bool v, int line) {
+    vu_bits b = {NULL, 0};
+    if (n <= 0) return b;
+    if (n > (int64_t)1 << 62) vu_fail(line, "list of %lld x 1 elements is too large", (long long)n);
+    size_t words = (size_t)((n + 63) >> 6);
+    b.data = (uint64_t *)vu_malloc(words * 8);
+    memset(b.data, v ? 0xff : 0, words * 8);
+    b.len = n;
+    return b;
+}
+#else
+typedef struct { uint8_t *data; int64_t len; } vu_bits;
+#define VU_BITS_GET(b, i) ((bool)(b).data[i])
+#define VU_BITS_SET(b, i, v) ((b).data[i] = (uint8_t)(v))
+static vu_bits vu_bits_new(int64_t n, bool v, int line) {
+    vu_bits b = {NULL, 0};
+    if (n <= 0) return b;
+    if (n > PTRDIFF_MAX) vu_fail(line, "list of %lld x 1 elements is too large", (long long)n);
+    b.data = (uint8_t *)vu_malloc((size_t)n);
+    memset(b.data, v ? 1 : 0, (size_t)n);
+    b.len = n;
+    return b;
+}
+#endif
+static inline bool vu_bits_get(const vu_bits *b, int64_t i, int line) {
+    if (__builtin_expect((uint64_t)i >= (uint64_t)b->len, 0)) vu_oob(i, b->len, line);
+    return VU_BITS_GET(*b, i);
+}
+static inline void vu_bits_set(vu_bits *b, int64_t i, int line, bool v) {
+    if (__builtin_expect((uint64_t)i >= (uint64_t)b->len, 0)) vu_oob(i, b->len, line);
+    VU_BITS_SET(*b, i, v);
+}
+/* (a tried loop's read: out of range records a failure and reads false) */
+static inline bool vu_vf_bits_get(const vu_bits *b, int64_t i, uint64_t *f) {
+    int in = (uint64_t)i < (uint64_t)b->len;
+    *f |= (uint64_t)!in;
+    return in ? VU_BITS_GET(*b, i) : false;
+}
+static void vu_bits_free(vu_bits *b) { free(b->data); b->data = NULL; }
 /* A boxing copy's node (box_variants in the compiler): taken first, or with malloc only at the return. */
 #ifdef VU_MALLOC
 #define VU_SLOT_EARLY(X) NULL

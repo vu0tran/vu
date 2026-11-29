@@ -1,0 +1,58 @@
+# attack: [Bool] lists kept as bits (var xs = [b] * n only indexed and measured): every bit around word edges (0, 63, 64, 65, 127, 128) set and cleared without touching neighbours, lengths 0, 1, 63, 64, 65, a count in a hoisted loop and a strided one, and lists that must stay as they are because they're passed, looped over, sliced, searched, sorted, written as JSON, swapped or written by a par loop
+# expect: output 0 1 63 64 65 | 63:true 64:false 65:true 127:false 128:true | 9592 | 2 | [true,false] 1 true 3 | 2 false 8 | 5
+fn count(xs: [Bool]) -> Int:
+  var n = 0
+  for x in xs:
+    if x: n += 1
+  return n
+
+fn main():
+  var lens: [Str] = []
+  for n in [0, 1, 63, 64, 65]:
+    var b = [false] * n
+    lens.push("{b.len}")
+  var w = [false] * 129
+  for i in [63, 65, 128, 0, 64, 127]: w[i] = true
+  w[64] = false
+  w[127] = false
+  w[0] = false
+  var marks: [Str] = []
+  for i in [63, 64, 65, 127, 128]: marks.push("{i}:{w[i]}")
+  # a sieve: hoisted reads and strided writes
+  var flags = [true] * 100000
+  var primes = 0
+  for i in 2..100000:
+    if flags[i]:
+      primes += 1
+      for j in i + i..100000 by i: flags[j] = false
+  # these stay byte lists (passed, looped over, sliced, searched, sorted, JSON, swapped, par)
+  var a = [true] * 4
+  a[1] = false
+  a[3] = false
+  let ca = count(a)
+  var j = [true] * 2
+  j[1] = false
+  var s = [false] * 3
+  s[2] = true
+  let sl = s[1..3]
+  var found = false
+  if true in sl: found = true
+  var srt = [true] * 3
+  srt[1] = false
+  srt.sort()
+  var sw = [true] * 2
+  sw.swap(0, 1)
+  var cnt = 0
+  for x in srt:
+    if x: cnt += 1
+  var p = [false] * 64
+  par for i in 0..64:
+    if i % 8 == 0: p[i] = true
+  var pc = 0
+  for i in 0..64:
+    if p[i]: pc += 1
+  let v = [true] * 5
+  var vc = 0
+  for i in 0..v.len:
+    if v[i]: vc += 1
+  print(" ".join(lens) + " | " + " ".join(marks) + " | {primes} | {ca} | " + to_json(j) + " {sl.len - 1} {found} {cnt + 1} | {cnt} {srt[0]} {pc} | {vc}")
