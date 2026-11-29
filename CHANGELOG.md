@@ -3598,7 +3598,17 @@ Kept, each its own commit:
   Rust's return slot: a tree is then laid out parent before children, the order it's read in. bt 20
   1.42 -> 1.17 s.
 
-What's left of bt 20's gap to the Rust arena (1.17 against 1.04 s), measured by editing the C: the
+- **The tree-sum rule.** A sum of small constants and a function's own results over a borrowed
+  tree's distinct links can't overflow: the tree is owned, so each node is counted once, and fewer
+  than 2^60 nodes fit in memory, so with constants of at most 7 the sum stays under 2^63. Such adds
+  (binary-trees' `n += check(l)`) aren't checked; a sum of the nodes' values, a child summed twice, a
+  constant of 8, a loop, or recursion into a node built in the call keeps the check (targeted 843
+  panics with an overflow as before; 844 checks the counts; 845: a node can't be in two places). The
+  proof is `tree_sum_unchecked` in c5_build.vu, called once per function; it marks the adds in
+  plain_idx, which s_assign already reads. bt 20: 1.17 -> 1.06 s, 13.96G -> 12.74G (Rust arena 1.04 s,
+  12.95G: 2% apart, at sizes up to 16 the same time); bt 18 0.26 -> 0.25 s (2.85G), btp 0.08 -> 0.07 s (3.79G).
+
+What was left of bt 20's gap to the Rust arena (1.17 against 1.04 s), measured by editing the C: the
 overflow check on `n += check(l)` (twice a node) is all of it (without it 1.06 s, 12.7G); the check on
 `d - 1` costs nothing measurable (13.95G -> 13.80G, the same time); the region tests in each allocation
 (is a region on, has it a freed node) are 1.8G instructions and no time (1.06 -> 1.05 s), so they stay.
