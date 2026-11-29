@@ -3554,13 +3554,13 @@ per-run hash key); the numbers below are single builds.
 |---|---|---|---|---|---|---|
 | wordfreq | 11.23G | 3.55G | 7.96G | 7.01G | 0.45 | 0.58 |
 | knucleotide | 49.52G | 16.27G | 20.87G | 16.66G | 0.78 | 0.73 |
-| revcomp | 1.29G | 0.86G | 0.65G | | 1.32 | 1.65 |
+| revcomp | 1.29G | 0.83G | 0.65G | | 1.28 | 1.65 |
 | lines | 3.40G | 2.38G | 7.05G | 6.84G | 0.34 | 0.42 |
 | sort | 5.41G | 2.77G | 5.50G | | 0.50 | 0.66 |
 | strings | 2.08G | 1.43G | 2.80G | | 0.51 | 0.62 |
 | numfmt | 12.59G | 5.33G | 15.38G | | 0.35 | 0.33 |
 | json | 4.54G | 2.61G | 5.12G | | 0.51 | 0.52 |
-| fasta | 2.87G | 1.93G | 2.37G | | 0.82 | 0.99 |
+| fasta | 2.87G | 2.26G | 2.37G | | 0.95 | 1.03 |
 | intmap | 0.53G | 0.51G | 0.92G | 0.35G | 0.55 | 0.84 |
 | textops | 5.70G | 4.12G | 10.17G | 9.93G | 0.41 | 0.56 |
 
@@ -3596,7 +3596,8 @@ What changed, each measured alone (commit messages have the details):
   instructions a call). 4M `print("{i}")`: 3.38G -> 0.84G instructions (Rust's BufWriter 1.26G).
 - JSON: field names read as views, pieces appended inline, Ints without snprintf, and up to 18
   digits read without a check per digit.
-- Lists: push inlined, its growth out of line (revcomp 1.30G -> 0.86G, fasta 2.88G -> 1.93G).
+- Lists: push always inlined (revcomp 1.30G -> 0.83G, fasta 2.88G -> 2.26G; with the growth forced
+  out of line fasta was 1.93G, but bench/mem recs, many short lists, 13% slower, so it is left to clang).
 - min/max of Ints and Bytes and `x in xs` of Ints and Floats as loops the C compiler vectorizes
   (2M Ints: min and max 8.7 -> 2 ms, Rust 3.0; 200 lookups 32.7 -> 13.5 ms, Rust 11.2).
 - `s = s + a` (+ b ...) appends in place: a loop of it was quadratic (200,000 appends 1.15 s ->

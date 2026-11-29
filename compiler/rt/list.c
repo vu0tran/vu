@@ -31,9 +31,11 @@ static @@L@@ vu_sub_@@M@@(const @@L@@ *l, int64_t a, int64_t b, int line) {
     }
     return r;
 }
-/* (out of line: the push below is then small enough to inline into every loop; not marked cold, which
-   measured nsieve 7% slower: clang then stopped inlining the function that builds [true] * n) */
-__attribute__((noinline)) static void vu_grow_@@M@@(@@L@@ *l) {
+/* (left to the C compiler to inline or not: forced out of line, marked cold, or with the push's
+   test marked unlikely, it measured 7% slower in nsieve and 8-13% in bench/mem recs, which makes
+   many short lists; fasta is 17% better with it out of line, but still 21% better than before the
+   push was inlined) */
+static void vu_grow_@@M@@(@@L@@ *l) {
     if (l->cap > (int64_t)(PTRDIFF_MAX / sizeof(@@E@@) / 2)) vu_oom();
     /* (4 elements first, at least 16 bytes: a size the free lists keep) */
     int64_t c = l->cap ? l->cap * 2 : sizeof(@@E@@) >= 4 ? 4 : (int64_t)(16 / (sizeof(@@E@@) ? sizeof(@@E@@) : 1));
@@ -55,7 +57,7 @@ static inline @@E@@ vu_pop_@@M@@(@@L@@ *l, int line) {
     return l->data[--l->len];
 }
 static inline __attribute__((always_inline)) void vu_push_@@M@@(@@L@@ *l, @@E@@ v) {
-    if (__builtin_expect(l->len == l->cap, 0)) vu_grow_@@M@@(l);
+    if (l->len == l->cap) vu_grow_@@M@@(l);
     l->data[l->len++] = v;
 }
 static @@L@@ vu_rep_@@M@@(@@L@@ src, int64_t n, int line) {
