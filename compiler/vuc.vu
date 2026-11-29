@@ -10078,7 +10078,7 @@ fn iface_code(g: G, i: Str) -> [Str]:
     out.push("__attribute__((unused)) static const VT_" + im + " " + vn + " = {{ " + join(entries, ", ") + " }};")
   # (past a depth, through the runtime's to-do list, so a long chain of them can't overflow the stack)
   out.push("static void vu_freedyn_" + im + "(void *v, int64_t vt) {{ ((const VT_" + im + " *)(intptr_t)vt)->drop(v); free(v); }}")
-  out.push("static void drop_" + im + "(" + im + " *p) {{ void *v = p->p; if (!v) return; p->p = NULL; int64_t vt = (int64_t)(intptr_t)p->vt; if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; vu_freedyn_" + im + "(v, vt); vu_drop_depth--; }} else vu_defer(vu_freedyn_" + im + ", v, vt); }}")
+  out.push("static void drop_" + im + "(" + im + " *p) {{ void *v = p->p; if (!v) return; p->p = NULL; int64_t vt = (int64_t)(intptr_t)p->vt; VU_NEST(vu_freedyn_" + im + "(v, vt), vu_freedyn_" + im + ", v, vt); }}")
   return out
 
 fn has_call(e: Node) -> Bool:
@@ -10544,7 +10544,7 @@ fn build(var g: G, items: [Node]) -> Str:
       var inner = ""
       if not is_copy(g, it): inner = "drop_" + mg(g, it) + "(q); "
       out.push("static void vu_freenode_" + m + "(void *v, int64_t n) {{ (void)n; " + tx + " *q = (" + tx + " *)v; " + inner + "vu_release_" + x + "(q); }}")
-      out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; " + inner + "vu_release_" + x + "(q); vu_drop_depth--; }} else vu_defer(vu_freenode_" + m + ", q, 0); }}")
+      out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; VU_NEST({{ " + inner + "vu_release_" + x + "(q); }}, vu_freenode_" + m + ", q, 0); }}")
     else:
       let et = inner_of(t)
       let ec = ct(g, et)
@@ -10554,7 +10554,7 @@ fn build(var g: G, items: [Node]) -> Str:
         continue
       out.push("static void vu_dropitems_" + m + "(" + ec + " *d, int64_t n) {{ for (int64_t i = 0; i < n; i++) " + drop_code(g, et, "d[i]") + " }}")
       out.push("static void vu_freeitems_" + m + "(void *v, int64_t n) {{ vu_dropitems_" + m + "((" + ec + " *)v, n); free(v); }}")
-      out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ if (!p->data) return; if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; vu_dropitems_" + m + "(p->data, p->len); vu_lfree(p->data, (size_t)p->cap * sizeof(" + ec + ")); vu_drop_depth--; }} else vu_defer(vu_freeitems_" + m + ", p->data, p->len); }}")
+      out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfree(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len); }}")
   for en in g.err_enums: out.push(etext(g, en))
   for jc in json_code(&g): out.push(jc)
   # Everything after the entry points is user code under #line directives, so they come first.
@@ -14263,6 +14263,31 @@ fn rt_runtime() -> Str:
   s += "/* Shallow nesting is freed by direct calls (fast); past this depth the to-do list takes over. */\n"
   s += "#define VU_MAX_DROP_DEPTH 1000\n"
   s += "VU_G VU_TL int vu_drop_depth;\n"
+  s += "/* The drops the compiler writes (tree nodes, lists of owned values, interface values) measure their\n"
+  s += "   nesting by the stack instead of counting it: the outermost one notes where the stack may go down to\n"
+  s += "   (VU_DROP_BYTES below it), and the nested ones only compare the stack pointer with that, so freeing a\n"
+  s += "   tree stores nothing per level (a counter kept in memory was a third of binary-trees' time). Past it,\n"
+  s += "   the to-do list takes over as above. */\n"
+  s += "#define VU_DROP_BYTES ((uintptr_t)64 << 10)\n"
+  s += "#if (defined(__x86_64__) || defined(__aarch64__)) && !defined(VU_WASI)\n"
+  s += "VU_G VU_TL uintptr_t vu_drop_floor;   /* 0 when no drop is running on this thread */\n"
+  s += "#if defined(__x86_64__)\n"
+  s += "#define VU_SP(s) __asm__(\"mov %%rsp, %0\" : \"=r\"(s))\n"
+  s += "#else\n"
+  s += "#define VU_SP(s) __asm__(\"mov %0, sp\" : \"=r\"(s))\n"
+  s += "#endif\n"
+  s += "#define VU_NEST(body, fn, p, n) do {{ \\\n"
+  s += "    uintptr_t vu_f_ = vu_drop_floor, vu_sp_; VU_SP(vu_sp_); \\\n"
+  s += "    if (__builtin_expect(vu_sp_ > vu_f_, 1)) {{ \\\n"
+  s += "        if (!vu_f_) vu_drop_floor = vu_sp_ - VU_DROP_BYTES; \\\n"
+  s += "        body; \\\n"
+  s += "        if (!vu_f_) vu_drop_floor = 0; \\\n"
+  s += "    }} else vu_defer(fn, p, n); }} while (0)\n"
+  s += "#else\n"
+  s += "#define VU_NEST(body, fn, p, n) do {{ \\\n"
+  s += "    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; body; vu_drop_depth--; }} \\\n"
+  s += "    else vu_defer(fn, p, n); }} while (0)\n"
+  s += "#endif\n"
   s += "__attribute__((noinline, cold)) static void vu_defer(void (*fn)(void *, int64_t), void *p, int64_t n) {{\n"
   s += "    if (!vu_jobs) {{ vu_jobs = vu_jobs_small; vu_capjobs = 64; }}\n"
   s += "    if (vu_njobs == vu_capjobs) {{\n"

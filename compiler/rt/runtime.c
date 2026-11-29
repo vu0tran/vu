@@ -844,6 +844,31 @@ VU_G VU_TL int vu_draining;
 /* Shallow nesting is freed by direct calls (fast); past this depth the to-do list takes over. */
 #define VU_MAX_DROP_DEPTH 1000
 VU_G VU_TL int vu_drop_depth;
+/* The drops the compiler writes (tree nodes, lists of owned values, interface values) measure their
+   nesting by the stack instead of counting it: the outermost one notes where the stack may go down to
+   (VU_DROP_BYTES below it), and the nested ones only compare the stack pointer with that, so freeing a
+   tree stores nothing per level (a counter kept in memory was a third of binary-trees' time). Past it,
+   the to-do list takes over as above. */
+#define VU_DROP_BYTES ((uintptr_t)64 << 10)
+#if (defined(__x86_64__) || defined(__aarch64__)) && !defined(VU_WASI)
+VU_G VU_TL uintptr_t vu_drop_floor;   /* 0 when no drop is running on this thread */
+#if defined(__x86_64__)
+#define VU_SP(s) __asm__("mov %%rsp, %0" : "=r"(s))
+#else
+#define VU_SP(s) __asm__("mov %0, sp" : "=r"(s))
+#endif
+#define VU_NEST(body, fn, p, n) do { \
+    uintptr_t vu_f_ = vu_drop_floor, vu_sp_; VU_SP(vu_sp_); \
+    if (__builtin_expect(vu_sp_ > vu_f_, 1)) { \
+        if (!vu_f_) vu_drop_floor = vu_sp_ - VU_DROP_BYTES; \
+        body; \
+        if (!vu_f_) vu_drop_floor = 0; \
+    } else vu_defer(fn, p, n); } while (0)
+#else
+#define VU_NEST(body, fn, p, n) do { \
+    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) { vu_drop_depth++; body; vu_drop_depth--; } \
+    else vu_defer(fn, p, n); } while (0)
+#endif
 __attribute__((noinline, cold)) static void vu_defer(void (*fn)(void *, int64_t), void *p, int64_t n) {
     if (!vu_jobs) { vu_jobs = vu_jobs_small; vu_capjobs = 64; }
     if (vu_njobs == vu_capjobs) {

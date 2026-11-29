@@ -1,0 +1,33 @@
+# attack: tasks run on 8 MB stacks of their own: a 2,000,000-long chain built and freed in a task, and one sent to main through a channel and freed there, must not overflow either stack
+# expect: output 2000000 1999999 3
+type Node:
+  v: Int
+  next: Node?
+
+fn worker(own out: Chan[Node], own done: Chan[Int]):
+  var head: Node? = nil
+  for i in 0..2000000:
+    head = Node(i, head)
+  var n = 0
+  if h = head: n = h.v + 1
+  head = nil
+  var other = Node(-1, nil)
+  for i in 0..2000000:
+    other = Node(i, other)
+  out.send(other)
+  done.send(n)
+
+fn depth3(n: Node) -> Int:
+  var d = 1
+  if a = n.next:
+    d += 1
+    if b = a.next: d += 1
+  return d
+
+fn main() throws:
+  let out: Chan[Node] = chan(1)
+  let done: Chan[Int] = chan(1)
+  spawn worker(out, done)
+  let n = done.recv()?
+  let last = out.recv()?
+  print("{n} {last.v} {depth3(last)}")

@@ -537,7 +537,7 @@ fn iface_code(g: G, i: Str) -> [Str]:
     out.push("__attribute__((unused)) static const VT_" + im + " " + vn + " = {{ " + join(entries, ", ") + " }};")
   # (past a depth, through the runtime's to-do list, so a long chain of them can't overflow the stack)
   out.push("static void vu_freedyn_" + im + "(void *v, int64_t vt) {{ ((const VT_" + im + " *)(intptr_t)vt)->drop(v); free(v); }}")
-  out.push("static void drop_" + im + "(" + im + " *p) {{ void *v = p->p; if (!v) return; p->p = NULL; int64_t vt = (int64_t)(intptr_t)p->vt; if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; vu_freedyn_" + im + "(v, vt); vu_drop_depth--; }} else vu_defer(vu_freedyn_" + im + ", v, vt); }}")
+  out.push("static void drop_" + im + "(" + im + " *p) {{ void *v = p->p; if (!v) return; p->p = NULL; int64_t vt = (int64_t)(intptr_t)p->vt; VU_NEST(vu_freedyn_" + im + "(v, vt), vu_freedyn_" + im + ", v, vt); }}")
   return out
 
 fn has_call(e: Node) -> Bool:
@@ -1003,7 +1003,7 @@ fn build(var g: G, items: [Node]) -> Str:
       var inner = ""
       if not is_copy(g, it): inner = "drop_" + mg(g, it) + "(q); "
       out.push("static void vu_freenode_" + m + "(void *v, int64_t n) {{ (void)n; " + tx + " *q = (" + tx + " *)v; " + inner + "vu_release_" + x + "(q); }}")
-      out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; " + inner + "vu_release_" + x + "(q); vu_drop_depth--; }} else vu_defer(vu_freenode_" + m + ", q, 0); }}")
+      out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; VU_NEST({{ " + inner + "vu_release_" + x + "(q); }}, vu_freenode_" + m + ", q, 0); }}")
     else:
       let et = inner_of(t)
       let ec = ct(g, et)
@@ -1013,7 +1013,7 @@ fn build(var g: G, items: [Node]) -> Str:
         continue
       out.push("static void vu_dropitems_" + m + "(" + ec + " *d, int64_t n) {{ for (int64_t i = 0; i < n; i++) " + drop_code(g, et, "d[i]") + " }}")
       out.push("static void vu_freeitems_" + m + "(void *v, int64_t n) {{ vu_dropitems_" + m + "((" + ec + " *)v, n); free(v); }}")
-      out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ if (!p->data) return; if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; vu_dropitems_" + m + "(p->data, p->len); vu_lfree(p->data, (size_t)p->cap * sizeof(" + ec + ")); vu_drop_depth--; }} else vu_defer(vu_freeitems_" + m + ", p->data, p->len); }}")
+      out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfree(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len); }}")
   for en in g.err_enums: out.push(etext(g, en))
   for jc in json_code(&g): out.push(jc)
   # Everything after the entry points is user code under #line directives, so they come first.

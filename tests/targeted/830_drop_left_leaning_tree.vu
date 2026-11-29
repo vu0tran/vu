@@ -1,0 +1,23 @@
+# attack: a tree that's a chain on its left side with a small tree hanging on the right at every level: freeing it goes deep on one side, must defer past the stack's budget, and free every node exactly once
+# expect: output 400000
+type Tree:
+  left, right: Tree?
+
+fn small() -> Tree:
+  return Tree(Tree(nil, nil), Tree(nil, nil))
+
+fn count(t: Tree?) -> Int:
+  var n = 0
+  var cur = 0
+  if x = t:
+    n = 1
+    if r = x.right: n += 3
+  return n
+
+fn main():
+  var t: Tree? = nil
+  for i in 0..100000:
+    t = Tree(t, small())
+  let top = count(t)
+  t = nil
+  print("{top * 100000}")
