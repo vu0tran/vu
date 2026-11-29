@@ -662,20 +662,43 @@ fn pdesc(pn: Str) -> Str:
   if pn.len > 0 and pn[0] == '#': return "argument " + pn[1..pn.len]
   return "parameter '" + pn + "'"
 
-# A region for a lent argument (see vu_rgn in the runtime): the node type's box name when argument a
-# is a call to a function taking only plain values (no var or own parameter, not one that fails) and
-# its result, of type t, is a tree of one node type: a struct or enum (or an optional of one) whose
-# fields are plain values or optionals of itself, with no boxed variants. Such a call can reach no
-# node made before it, so every node it makes is in its result or freed before it returns.
+# Whether a value of type t, lent to a call, gives it nowhere to keep a node: no channel, Memo or
+# SharedMap inside, and no interface value or function value (what's behind those could hold one).
+fn no_sink(g: G, t: Str, var seen: {Str: Bool}) -> Bool:
+  if t in seen: return true
+  seen[t] = true
+  let k = tkind(g, t)
+  if k == "chan" or k == "memo" or k == "smap" or k == "iface" or k == "fn" or k == "lfn" or k == "named" or k == "gapp": return false
+  if k == "struct":
+    for f in g.structs[t].fields:
+      if not no_sink(g, f.ty, &seen): return false
+    return true
+  if k == "enum":
+    for v in g.enums[t].variants:
+      for f in v.fields:
+        if not no_sink(g, f.ty, &seen): return false
+    return true
+  if k == "map": return no_sink(g, map_key(t), &seen) and no_sink(g, map_val(t), &seen)
+  if k == "list" or k == "opt" or k == "shared" or k == "res": return no_sink(g, inner_of(t), &seen)
+  return true
+
+# A region for a value (see vu_rgn in the runtime): the node type's box name when a is a call that can
+# reach no node made before it, and its result, of type t, is a tree of one node type: a struct or enum
+# (or an optional of one) whose fields are plain values or optionals of itself, with no boxed
+# variants. The call can't fail, its var and own parameters take plain values, and what it borrows
+# can't be changed, moved or given a node to keep (no_sink); so every node it makes is in its result
+# or freed before it returns.
 fn rgn_box(g: G, a: Node, t: Str) -> Str:
   if a.k != "call" or a.kids[0].k != "name": return ""
   let fname = a.kids[0].name
   if not (fname in g.fns) or fname in g.gfn_nodes or lookup(g, fname) >= 0: return ""
   if g.fns[fname].fails: return ""
   for pa in g.fns[fname].params:
-    if pa.is_var or pa.is_own: return ""
     let k = tkind(g, pa.ty)
-    if not is_scalar(pa.ty) and not ((k == "struct" or k == "enum") and is_copy(g, pa.ty)): return ""
+    let plain = is_scalar(pa.ty) or ((k == "struct" or k == "enum") and is_copy(g, pa.ty))
+    if (pa.is_var or pa.is_own) and not plain: return ""
+    var seen: {Str: Bool} = {}
+    if not plain and not no_sink(g, pa.ty, &seen): return ""
   var base = t + ""
   if tkind(g, t) == "opt":
     if opt_inline(g, t): return ""
@@ -856,6 +879,7 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
         if rb != "" and not lent:
           # built in a region of its own, freed all at once after this call (see rgn_box)
           let rv = tmp(&g)
+          g.rgn_used[rb] = true
           let dc = drop_code(g, pt, tv)
           pre.push("VU_RGN_ON(" + rb + ", " + rv + "); " + ct(g, pt) + " " + tv + " = " + code + "; VU_RGN_OFF(" + rb + ", " + rv + ");")
           post.push("VU_RGN_DROP(" + rv + ", " + dc[0..dc.len - 1] + ");")

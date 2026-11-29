@@ -997,6 +997,7 @@ fn build(var g: G, items: [Node]) -> Str:
     out.push("typedef struct {{ " + fl + " }} vu_sa_" + sname + ";")
     out.push("static void vu_se_" + sname + "(void *p) {{ vu_sa_" + sname + " a = *(vu_sa_" + sname + " *)p; free(p); (void)a; fn_" + sname + "(" + join(calls, ", ") + "); }}")
     out.push("static void vu_spawn_" + sname + "(int line" + decl + ") {{ vu_sa_" + sname + " *p = (vu_sa_" + sname + " *)vu_malloc(sizeof *p); " + join(sets, " ") + " vu_task_spawn(vu_se_" + sname + ", p, line); }}")
+  for bx, on in g.rgn_used: out.push("#define VU_RGNT_" + bx + " 1")
   for key in boxed:
     let bx = "{sk_index(key)}_" + sk_name(key)
     out.push(box_code(bx, "T_" + bx))

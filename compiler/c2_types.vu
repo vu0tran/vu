@@ -14,6 +14,7 @@ type Var:
   moved_line: Int
   frozen: [Frz]
   base: Int
+  rgn: Str = ""   # a let whose value was built in a region (rgn_box): the region's C variable
 
 # What the language server knows about a name: a top-level item (k: fn, type, enum, const, iface,
 # variant), or a variable (k: var; sig is its type; line its declaration).
@@ -136,6 +137,8 @@ type Bw:
 
 type G:
   ctx: Ctx
+  rgn_ok: {Int: Bool} = {}   # lets whose name the rest of their block only reads (rgn_reads)
+  rgn_used: {Str: Bool} = {}   # node types (box names) some region is for: only their boxes check
   structs: {Str: SInfo} = {}
   enums: {Str: EInfo} = {}
   variants: {Str: Str} = {}
@@ -1727,6 +1730,12 @@ fn merge2(var g: G, a: Snap, b: Snap):
   ss.push(snap_copy(b))
   merge(&g, ss)
 
+# A local's drop; a let built in a region and never moved (on this path) gives the region back instead.
+fn local_drop(g: G, v: Int) -> Str:
+  let dc = drop_code(g, g.vars[v].ty, g.vars[v].cname)
+  if g.vars[v].rgn != "" and g.vars[v].state == "no": return "VU_RGN_DROP(" + g.vars[v].rgn + ", " + dc[0..dc.len - 1] + ");"
+  return dc
+
 fn emit_drops_from(var g: G, first: Int):
   var i = g.scopes.len - 1
   while i >= first:
@@ -1735,7 +1744,7 @@ fn emit_drops_from(var g: G, first: Int):
     while j >= 0:
       let v = order[j]
       if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes":
-        emit(&g, drop_code(g, g.vars[v].ty, g.vars[v].cname))
+        emit(&g, local_drop(g, v))
       j -= 1
     i -= 1
 
@@ -1744,7 +1753,7 @@ fn emit_drops_scope(var g: G, sc: Scope):
   while j >= 0:
     let v = sc.order[j]
     if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes":
-      emit(&g, drop_code(g, g.vars[v].ty, g.vars[v].cname))
+      emit(&g, local_drop(g, v))
     j -= 1
 
 fn read_check(g: G, p: Place, line: Int):

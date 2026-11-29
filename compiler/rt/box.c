@@ -66,7 +66,7 @@ VU_G vu_pool vu_pool_@@X@@ VU_GI({ vu_give_chunk_@@X@@, NULL });
 __attribute__((constructor)) static void vu_pool_init_@@X@@(void) { vu_pool_@@X@@.next = vu_pools; vu_pools = &vu_pool_@@X@@; }
 #endif
 #define VU_RNODE_@@X@@ ((VU_NODE_@@X@@ + 7) & ~(size_t)7)
-#ifdef VU_RGN
+#if defined(VU_RGN) && defined(VU_RGNT_@@X@@)
 /* A region for this node type (see vu_rgn in the runtime): on, until the call it's for returns, the
    one it interrupts (a nested one) saved in r; then off again, its chunks kept in r for the drop. */
 static inline void vu_rgn_on_@@X@@(vu_rgn *r) {
@@ -88,7 +88,7 @@ static inline @@T@@ *vu_box_@@X@@(@@T@@ v) {
     @@T@@ *p = (@@T@@ *)vu_malloc(sizeof(@@T@@));
 #else
     struct vu_fls_@@X@@ *fl = &vu_fl_@@X@@;
-#ifdef VU_RGN
+#if defined(VU_RGN) && defined(VU_RGNT_@@X@@)
     if (fl->ron) {
         @@T@@ *q = (@@T@@ *)fl->rfree;
         if (q) { VU_UNPOISON(q, VU_NODE_@@X@@); memcpy(&fl->rfree, q, sizeof(void *)); }
@@ -127,7 +127,7 @@ static inline void vu_release_@@X@@(@@T@@ *p) {
     free(p);
 #else
     struct vu_fls_@@X@@ *fl = &vu_fl_@@X@@;
-#ifdef VU_RGN
+#if defined(VU_RGN) && defined(VU_RGNT_@@X@@)
     /* (freed while its region is on: made in it, since nothing older is reachable then) */
     if (fl->ron) { memcpy(p, &fl->rfree, sizeof(void *)); fl->rfree = p; VU_POISON(p, VU_NODE_@@X@@); return; }
 #endif
