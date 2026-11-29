@@ -82,13 +82,21 @@ if os.environ.get("TOOLS"):
             sh(f"cd {root}/jq && CC={cc} VU_SPLIT=off ../compiler/vuc build --release vjq.vu -o {work}/vjq.{cc}{pg} {vj}")
             print(f"compiled tools {cc}{pg}: {time.time() - t:.1f} s, vlint {os.path.getsize(work + '/vlint.' + cc + pg)}", flush=True)
             tools.append((cc + pg, cc, ""))
-perf = shutil.which("perf") is not None and subprocess.run("perf stat -e instructions:u -x, true", shell=True, capture_output=True, text=True).stderr.find("instructions") >= 0
+# (perf counts only where it prints a number: on some hosts it's there and counts nothing)
+def perf_works():
+    if shutil.which("perf") is None: return False
+    r = subprocess.run("perf stat -x, -e instructions:u true", shell=True, capture_output=True, text=True)
+    return r.returncode == 0 and any(l.split(",")[0].isdigit() for l in r.stderr.splitlines())
+perf = perf_works()
 print("perf:", perf, flush=True)
 def run(cmd):
     if perf: cmd = ["perf", "stat", "-x,", "-e", "instructions:u"] + cmd
     t = time.perf_counter()
     p = subprocess.run(cmd, capture_output=True, env=env, cwd=root)
     w = time.perf_counter() - t
+    if p.returncode not in (0, 1) or not p.stdout:
+        print("FAILED:", " ".join(cmd), "exit", p.returncode, p.stderr.decode(errors="replace")[-300:], flush=True)
+        sys.exit(1)
     ins = 0
     if perf:
         for l in p.stderr.decode(errors="replace").splitlines():
@@ -121,7 +129,7 @@ for label, (p,), args in cases:
     print(line, flush=True)
 # Rust twins, for reference (bench/*.rs, and bench/cflags/*.rs for the ones from $PLB)
 if shutil.which("rustc") and not os.environ.get("NORUST"):
-    rf = "-C opt-level=3 -C target-cpu=native -C codegen-units=1"
+    rf = "-C opt-level=3 -C target-cpu=native -C codegen-units=1 -C lto=fat"
     fd = root + "/bench/cflags"
     sh(f"rustc {rf} --crate-type rlib --crate-name md5 {fd}/md5.rs -o {work}/libmd5.rlib")
     srcs = {"binarytrees": fd + "/bt.rs", "nbody": fd + "/nbody.rs", "spectralnorm": root + "/bench/snt.rs",
