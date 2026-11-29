@@ -1769,6 +1769,33 @@ fn vhoist(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> 
     if x.off > hi[key]: hi[key] = x.off
     if x.off == 0 and sc == "": plan.ids[x.id] = cn + ""
     else: plan.ids[x.id] = "(" + cn + sc + " + ({x.off}))"
+  # xs[b] where the loop only ever sets b = lv (best_by's `if better(xs[i], xs[b]): b = i`): b is its
+  # value before the loop or a value the counter has had, so with both in range (and xs not resized)
+  # every read is
+  var held: {Str: Bool} = {}
+  for x in s.idx:
+    if x.kind != 2 or not stable_list(g, s, x.list) or g.plain_idx.get(x.id, "") == "*": continue
+    if not (x.name in s.changed) or x.name in s.refd or x.name in s.decl or x.name == n.name or x.name in s.inc or x.name in s.dec: continue
+    let v = lookup(g, x.name)
+    if v < 0 or g.vars[v].ty != "Int" or (g.vars[v].kind != "local" and g.vars[v].kind != "param"): continue
+    var only = true
+    for a in s.accs:
+      if a.name == x.name and (a.op != "=" or a.rhs.k != "name" or a.rhs.name != n.name): only = false
+    if not only: continue
+    let llv = var_lv(g, lookup(g, x.list))
+    plan.ids[x.id] = "*"
+    let key = x.list + "|=" + x.name
+    if not (key in held):
+      held[key] = true
+      consts.push("(uint64_t)" + var_lv(g, v) + " < (uint64_t)(" + llv + ").len")
+    # (and the counter's range, as for xs[lv])
+    let ck = x.list + "|"
+    if not (ck in lo):
+      lo[ck] = 0
+      hi[ck] = 0
+      sym[ck] = ""
+      lists[ck] = llv
+      order.push(ck)
   var conds: [Str] = []
   for key in order:
     let w = replace_all(sym[key], " + ", " + (__int128)")
@@ -2023,6 +2050,7 @@ type RCtx:
   idx: [RIdx]            # indexes into lists the loop doesn't resize, with known ranges
   facts: Bool            # elem_facts: no boxes, and the values written into lists are recorded
   ewrites: {Str: IV}     # list -> the range of the values written into it (not ok: unknown)
+  lmod: {Str: RIdx}      # let l = x % m (x >= 0, m steady): l -> m's C (cond) and what x >= 0 relies on
 
 fn iv_top() -> IV:
   return IV(false, 0, 0, [])
@@ -2138,6 +2166,11 @@ fn rp_expr(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
       if r.ok and r.lo >= 0 and r.hi < 4096:
         c.idx.push(RIdx(e.id, len + " > {r.hi}", copy_strs(r.deps)))
         c.score += 1
+      elif ix.k == "name" and ix.name in c.lmod and ix.name in env:
+        # (l from let l = x % m, as below)
+        let mv = c.lmod[ix.name].cond + ""
+        c.idx.push(RIdx(e.id, mv + " >= 1 && " + mv + " <= " + len, copy_strs(c.lmod[ix.name].deps)))
+        c.score += 1
       elif ix.k == "bin" and ix.op == "%" and ix.kids.len == 2 and ix.kids[1].k == "name" and not (ix.kids[1].name in env):
         # x % m (x >= 0, m the same on every pass) is in [0, m - 1] when it doesn't stop
         let mv = steady_int(g, s, ix.kids[1].name)
@@ -2150,6 +2183,8 @@ fn rp_expr(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
     let a = rp_expr(g, &c, s, e.kids[0], &env)
     let b = rp_expr(g, &c, s, e.kids[1], &env)
     let r = rp_bin(&c, e.id, "#", e.op, a, b)
+    # (x % m with x >= 0, for rp_stmt's let l = x % m)
+    if e.op == "%" and a.ok and a.lo >= 0: c.lmod["#{e.id}"] = RIdx(0, "", copy_strs(a.deps))
     # exact in double: + - * of exact parts within +-2^53, and x / 2^k of x >= 0 (trunc of an exact
     # quotient); float() of such an expression is then computed in double (rp_call)
     if r.ok and r.lo >= 0 - DEXACT and r.hi <= DEXACT and e.kids[0].id in c.dex:
@@ -2318,6 +2353,13 @@ fn rp_stmt(g: G, var c: RCtx, s: VScan, st: Node, var env: {Str: IV}, assigned: 
   let k = st.k
   if k == "let":
     let r = rp_expr(g, &c, s, st.kids[0], &env)
+    c.lmod.remove(st.name)
+    let x0 = st.kids[0]
+    if c.depth == 0 and not st.flag and (st.ty == "" or st.ty == "Int") and not (st.name in c.hyp) and x0.k == "bin" and x0.op == "%" and x0.kids.len == 2 and x0.kids[1].k == "name" and not (x0.kids[1].name in env):
+      # (an index xs[l] is then in [0, m - 1] like xs[x % m])
+      let mv = steady_int(g, s, x0.kids[1].name)
+      let xk = "#{x0.id}"
+      if mv != "" and xk in c.lmod: c.lmod[st.name] = RIdx(0, mv, copy_strs(c.lmod[xk].deps))
     if c.depth == 0 and st.name in c.hyp:
       if st.ty != "" and st.ty != "Int": c.viol[st.name] = true
       rp_hyp_set(&c, st.name, r)
@@ -2456,7 +2498,7 @@ fn elem_facts(var g: G, b: Node):
     g.fn_lets.remove(x)
   if inits.len == 0 or ef_bad(b): return
   var s = VScan(0, false, {}, {}, [], [], {}, {}, {}, [], {})
-  var c = RCtx(1, false, "", 0, 0, [], {}, {}, {}, [], 0, 0, [], {}, {}, {}, {}, {}, {}, {}, {}, [], true, {})
+  var c = RCtx(1, false, "", 0, 0, [], {}, {}, {}, [], 0, 0, [], {}, {}, {}, {}, {}, {}, {}, {}, [], true, {}, {})
   var assigned: {Str: Bool} = {}
   rp_assigned(b, &assigned)
   var env: {Str: IV} = {}
@@ -2539,7 +2581,7 @@ fn ef_root(e: Node) -> Str:
 # The proofs for range loop n, with box b: what rp_* found. broken: assigned variables not supposed to
 # stay in their box (a value outside it was found).
 fn rp_try(g: G, n: Node, ta: Str, tb: Str, s: VScan, b: Int, signed: Bool, plan: VPlan, divs: {Str: Bool}, broken: {Str: Bool}, boxes: {Str: IV}) -> RCtx:
-  var c = RCtx(b, signed, n.name + "", 0, 0, [], {}, {}, {}, [], 0, 0, [], {}, {}, {}, {}, {}, {}, {}, {}, [], false, {})
+  var c = RCtx(b, signed, n.name + "", 0, 0, [], {}, {}, {}, [], 0, 0, [], {}, {}, {}, {}, {}, {}, {}, {}, [], false, {}, {})
   for x, _ in divs: c.divs[x] = true
   for id, x in plan.ids:
     if x != "*" and x != "+": c.skip[id] = true
@@ -2796,14 +2838,13 @@ fn rprove(var g: G, n: Node, ta: Str, tb: Str, s: VScan, var plan: VPlan):
     for x in nd: need[x] = true
     if gd: plan.ids[rc.id] = "@{ki}"
     else: plan.always[rc.id] = "@{ki}"
-  # an index whose range needs no box is in range when the list is long enough
+  # an index is in range when the list is long enough (and the boxes its range relies on hold: grid's
+  # row[(j + n - 1) % n] needs n >= 1)
   var lens: [Str] = []
   for ri in best.idx:
     if not boxing: break
-    var gd = false
     for x, _ in rp_expand(best, ri.deps):
-      if x in best.guards: gd = true
-    if gd: continue
+      if x in best.guards: need[x] = true
     plan.ids[ri.id] = "*"
     lens.push(ri.cond + "")
   if need.len == 0 and lens.len == 0: return
@@ -2883,6 +2924,11 @@ fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s
   var env: {Str: Str} = {}
   env[n.name] = "Int"
   var spec = vf_body(g, n.kids[n.kids.len - 1], &env, &sets, "", true)
+  # (a fused push is tried for the vectorized stores; a division by a variable rules that out, and
+  # unvectorized the deferred checks cost more than checks that stop: grid's blur with `% n`,
+  # 5.29G -> 6.42G instructions tried)
+  let pb = n.kids[n.kids.len - 1]
+  if spec and pb.kids.len > 0 and pb.kids[pb.kids.len - 1].kids.len == 1 and g.plain_idx.get(pb.kids[pb.kids.len - 1].kids[0].id, "").startswith("^") and var_div(pb): spec = false
   # Deferred checks on an Int carried from pass to pass (s += x) can't be vectorized (the flag depends
   # on each partial sum), and unvectorized they cost more than checks that stop. An Int changed only by
   # += and -= (once or more a pass, not in an inner loop) is a sum instead: its tried copy adds without
@@ -2993,6 +3039,13 @@ fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s
   g.vdepth -= 1
   return div
 
+# Whether e divides by something other than an Int literal (/ or %).
+fn var_div(e: Node) -> Bool:
+  if e.k == "bin" and (e.op == "/" or e.op == "%") and e.kids.len == 2 and e.kids[1].k != "int": return true
+  for k in e.kids:
+    if var_div(k): return true
+  return false
+
 # Whether e holds a loop.
 fn has_loop(e: Node) -> Bool:
   if e.k == "range" or e.k == "while" or e.k == "each": return true
@@ -3102,6 +3155,16 @@ fn vf_stmt(g: G, st: Node, var env: {Str: Str}, var sets: {Str: Bool}, ret: Str,
     if ret == "" or st.kids.len == 0: return false
     let t = vf_ty(g, st.kids[0], env, scoped)
     return t != "" and vf_fits(t, ret, st.kids[0])
+  if k == "exprstmt" and scoped and st.kids.len == 1 and g.plain_idx.get(st.kids[0].id, "").startswith("^"):
+    # a push the loop made room for (push_fusable): it stores into the room, and the length grows only
+    # after the loop, so a rerun of a failed try stores the same elements in the same places again
+    let pc = st.kids[0]
+    let v = lookup(g, pc.kids[0].kids[0].name)
+    if v < 0: return false
+    let et = inner_of(g.vars[v].ty)
+    if not vf_scalar(et): return false
+    let t = vf_ty(g, pc.kids[1].kids[0], env, scoped)
+    return t != "" and vf_fits(t, et, pc.kids[1].kids[0])
   return false
 
 fn vf_ty(g: G, e: Node, env: {Str: Str}, scoped: Bool) -> Str:

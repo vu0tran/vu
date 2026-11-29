@@ -3691,6 +3691,22 @@ Left open:
   clang 12.59G -> 9.11G instructions (Rust 13.33G), Homebrew gcc 14 15.76G -> 10.92G. Targeted 982
   checks the boundary cases: a product just past 2^53 and a division by 3 stay in Int, and so does
   a dividend that may be negative.
+- **grid: `x % m` through a let, and indexes whose proof needs a box.** `let l = (j + n - 1) % n`
+  then `row[l]` is now proven like `row[(j + n - 1) % n]` (x >= 0 and m steady: l is in [0, m - 1],
+  checked once as `m >= 1 && m <= row.len`). Index proofs that relied on a box (here n >= 1) used to
+  be dropped; the box's check now joins the guard. grid (2000 x 2000, 40 steps): 6.09G -> 5.29G
+  instructions (Rust 7.25G); every index check in the step function is gone.
+- **Fused pushes are tried.** A push the loop made room for stores into that room and the length
+  grows after the loop, so a failed try can rerun checked and store the same elements again. An
+  elementwise `c.push(a[i] + b[i] * 3 + r)` over unknown values: 118.7M -> 103.6M instructions.
+  It isn't tried when the body divides by a variable (no vectorizing then, and unvectorized the
+  deferred checks cost more: grid's blur 5.29G -> 6.42G if tried).
+- **argmax indexes.** `xs[b]` where the loop only ever sets `b = i` (best_by's
+  `if better(xs[i], xs[b]): b = i`) is read unchecked when b's value before the loop and the
+  counter's range are both in range. hof2: 2.03G -> 1.87G instructions (Rust 1.46G).
+- Attack tests 983-986: the let form with a list longer and shorter than m, a negative x (not
+  proven), a fused push that overflows partway (the rerun stops at the first overflow), argmax with
+  a start past the end, b also set otherwise (not proven), a stepped loop and `..=`.
 - **Bisections.** design's soa going from 1.07G to 2.04G comes from runtime's `always_inline` on
   `vu_push_L_Float` meeting design's struct-of-arrays lists: the C of `vu_main` is identical on
   speed-design and speed-all, and with only `always_inline` removed from the speed-all C, clang
