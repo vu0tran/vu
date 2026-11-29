@@ -5038,3 +5038,19 @@ training numbers are wall time on a shared machine; a forked child's profile wou
 calls before the fork too (exit, not _exit); a recursion within 1/64 of the stack limit can overflow
 where it didn't; `--memo-train` doesn't combine with `--lib` or `--wasm`; Linux and TSan results are
 from CI, not run here.
+
+**Later** (merging with main): `tests/memo/19_train_threads` was flaky (part cached in some
+training runs and not in others, the same program: "a hit saves" 270 ns or 10-25 ns). Three causes,
+each found by repeating the training build 6-10 times: (a) the simulated cache was shared by the
+training's threads, so what hit depended on how the tasks interleaved; it's now one per thread, as
+the real caches are; (b) the clock's cost was the mean of one batch of reads, inflated when the
+thread was descheduled; now the least of 50 batches; (c) the main one: each call's own inclusive
+time, a few ns for `part`, less an estimate of the instrumentation inside it, was clamped at 0, and
+the estimate's error (about the clock's cost, which differs between the efficiency and performance
+cores the calibration may run on) is the size of the call. Now a would-be hit's saving is the calls
+it made (counted exactly) times the function's average cost per call (its calls' summed inclusive
+time over the calls they made, unclamped). That still varied for `part` itself (a hit saves 0 to 240
+ns in ten trainings): calls this small can't be timed this way, and the cost model doesn't catch it.
+The two training tests (11, 19) now give `part` about 100 ns of work a call; trained 8 times each,
+it was cached every time (a hit saves 1,610-3,433 ns). bench/memo's decisions are unchanged (ed,
+wb, part cached; mixer not).
