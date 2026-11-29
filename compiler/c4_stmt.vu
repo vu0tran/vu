@@ -2227,7 +2227,8 @@ fn s_each(var g: G, n: Node) -> Bool:
   emit(&g, ct(g, t) + " *" + lp + " = &" + lst + "; int64_t " + ln + " = " + lp + "->" + cnt + ";")
   let before = snapshot(g)
   open(&g, "for (int64_t " + ix + " = 0; " + ix + " < " + ln + "; " + ix + "++) {{")
-  if is_map: emit(&g, "if (!vu_mlive_" + mg(g, t) + "(&" + lp + "->ents[" + ix + "])) continue;   /* removed entry */")
+  let ep = tmp(&g)
+  if is_map: emit(&g, "ME_" + mg(g, t) + " *" + ep + " = vu_ment_" + mg(g, t) + "(" + lp + ", " + ix + "); if (!" + ep + ") continue;   /* removed entry */")
   if root >= 0:
     var mode = "read"
     if n.flag: mode = "lock"
@@ -2241,17 +2242,17 @@ fn s_each(var g: G, n: Node) -> Bool:
     let kc = var_cname(&g, n.name)
     let kv = new_var(&g, n.name, et, kc, "ref", false, true, n.line)
     declare(&g, kv)
-    emit(&g, ct(g, et) + " *" + kc + " = &" + lp + "->ents[" + ix + "].key;")
+    emit(&g, ct(g, et) + " *" + kc + " = &" + ep + "->key;")
     let val = map_val(t)
     let vc = var_cname(&g, n.name2)
     let vv = new_var(&g, n.name2, val, vc, "ref", n.flag, true, n.line)
     declare(&g, vv)
-    emit(&g, ct(g, val) + " *" + vc + " = &" + lp + "->ents[" + ix + "].val;")
+    emit(&g, ct(g, val) + " *" + vc + " = &" + ep + "->val;")
   else:
     let vc = var_cname(&g, n.name)
     let vv = new_var(&g, n.name, et, vc, "ref", n.flag, true, n.line)
     declare(&g, vv)
-    if is_map: emit(&g, ct(g, et) + " *" + vc + " = &" + lp + "->ents[" + ix + "].key;")
+    if is_map: emit(&g, ct(g, et) + " *" + vc + " = &" + ep + "->key;")
     else: emit(&g, ct(g, et) + " *" + vc + " = &" + lp + "->data[" + ix + "];")
   let div = run_block(&g, n.kids[1])
   let lpi = g.loops.pop()

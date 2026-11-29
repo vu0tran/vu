@@ -1839,7 +1839,7 @@ fn jenc(g: G, t: Str) -> Str:
   if k == "list":
     return head + "vu_jcat(o, \"[\", 1); for (int64_t i = 0; i < v->len; i++) {{ if (i) vu_jcat(o, \",\", 1); vu_jenc_" + mg(g, inner_of(t)) + "(o, &v->data[i]); }} vu_jcat(o, \"]\", 1); }}"
   if k == "map":
-    return head + "vu_jcat(o, \"{{\", 1); int64_t n = 0; for (int64_t i = 0; i < v->nents; i++) {{ if (!vu_mlive_" + mg(g, t) + "(&v->ents[i])) continue; if (n++) vu_jcat(o, \",\", 1); vu_jenc_Str(o, &v->ents[i].key); vu_jcat(o, \":\", 1); vu_jenc_" + mg(g, map_val(t)) + "(o, &v->ents[i].val); }} vu_jcat(o, \"}}\", 1); }}"
+    return head + "vu_jcat(o, \"{{\", 1); int64_t n = 0; for (int64_t i = 0; i < v->nents; i++) {{ const ME_" + mg(g, t) + " *e = vu_ment_" + mg(g, t) + "(v, i); if (!e) continue; if (n++) vu_jcat(o, \",\", 1); vu_jenc_Str(o, &e->key); vu_jcat(o, \":\", 1); vu_jenc_" + mg(g, map_val(t)) + "(o, &e->val); }} vu_jcat(o, \"}}\", 1); }}"
   if k == "opt":
     return head + "if (!*v) vu_jcat(o, \"null\", 4); else vu_jenc_" + mg(g, inner_of(t)) + "(o, *v); }}"
   if k == "struct":

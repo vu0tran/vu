@@ -2120,6 +2120,24 @@ static inline uint64_t vu_fhash(const uint8_t *p, size_t n) {
 static inline uint64_t vu_fhash(const uint8_t *p, size_t n) { return vu_siphash(p, n); }
 #endif
 
+/* A map's control bytes, 8 at a time (the map templates): each is 0x80 (empty), 0xFE (removed) or
+   a hash's top 7 bits. vu_mg_match marks the bytes equal to tag (and rarely, after a match, one
+   that isn't: the key is compared anyway), vu_mg_empty the empty ones; vu_mg_first gives the first
+   marked byte's place. */
+static inline uint64_t vu_mg_load(const uint8_t *c) {
+    uint64_t g;
+    memcpy(&g, c, 8);
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    g = __builtin_bswap64(g);
+#endif
+    return g;
+}
+static inline uint64_t vu_mg_match(uint64_t g, uint8_t tag) {
+    uint64_t x = g ^ (0x0101010101010101ULL * tag);
+    return (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
+}
+static inline uint64_t vu_mg_empty(uint64_t g) { return g & ~(g << 1) & 0x8080808080808080ULL; }
+static inline uint64_t vu_mg_first(uint64_t t) { return (uint64_t)__builtin_ctzll(t) >> 3; }
 /* Capabilities: zero-size tokens. Only main receives them, so only code handed one can use it. */
 typedef struct { char unused; } vu_cap;
 /* A function value: the C function, cast back to its real type at each call (vu_call_<type>), and the

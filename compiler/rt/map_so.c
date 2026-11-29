@@ -1,6 +1,8 @@
 /* (a removed entry's key has len -1: no flag of its own, so an entry is 40 bytes for {Str: Int}, was 48) */
 struct ME_@@M@@ { @@KC@@ key; @@VC@@ val; uint64_t hash; };
 static inline bool vu_mlive_@@M@@(const ME_@@M@@ *en) { return en->key.len >= 0; }
+/* The ix-th entry in insertion order, or NULL if it was removed (for loops and to_json) */
+static inline ME_@@M@@ *vu_ment_@@M@@(const @@M@@ *m, int64_t ix) { return vu_mlive_@@M@@(&m->ents[ix]) ? &m->ents[ix] : NULL; }
 /* Small maps (up to VU_SMALL_MAP entries) have no index: a scan comparing keys beats hashing them.
    Bigger maps hash with a keyed multiply-mix (vu_fhash; SipHash once an insert's probe runs past
    VU_MPROBE slots, see vu_msip) and probe an index into the entries (linear probing). An index slot is 0
