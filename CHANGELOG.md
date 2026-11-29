@@ -4948,3 +4948,48 @@ The attack rounds:
 Not done: the inner literal for patterns the VM runs, for literals inside `|` (every branch would
 need the same structure around it) or for a part before it that can contain its first byte (`.*@x`:
 Rust has a quadratic guard for that; here it's simply not used). Not measured on Linux.
+
+## Small strings inline: measured, not built (branch repr-small-str)
+
+The idea: a Str of up to 15 or 22 bytes kept inside its 24-byte `vu_str`, with no buffer to
+allocate, free or follow. Before changing the layout (every runtime function and template that reads
+`data`, views, moves, JSON, FFI, tasks), the opportunity was measured, and it is too small to pay for
+that. Nothing changed but a measuring build: `VU_CDEFS=VU_STRSTAT vu build ...` counts every string
+buffer made (by the size asked for), grown and freed (by the string's length then), and every drop of
+static text or a view, and prints them to stderr at exit (`compiler/rt/runtime.c`; compiled out
+otherwise, the C of every other build is unchanged).
+
+Buffers made, by size asked for, on macOS (M-series), one run each:
+
+| program | buffers made | <= 15 bytes | <= 22 bytes | drops: owned / static or view | instructions |
+|---|---|---|---|---|---|
+| vlint, 7,794 files, `--threads 1` | 1.72 M | 50.4% | 59.2% | 1.48 M / 33.3 M | 5.74 G |
+| vgolint, x/text | 7.57 M | 90.3% | 91.8% | 5.89 M / 21.9 M | 14.36 G |
+| vgolint, x/tools | 4.43 M | 71.7% | 78.0% | 3.91 M / 16.5 M | 9.63 G |
+| vtsc, the 815 vtests cases | 24.96 M (32.8 k in a typical case) | 64.5% | 78.4% | 9.0 M / 1,307 M | 0.26 G a case |
+| bench/lib wordfreq | 8.67 M | 100% | 100% | | 3.87 G |
+| bench/lib numfmt | 6.00 M | 62.8% | 95.4% | | 5.46 G |
+| bench/lib textops | 4.00 M | 100% | 100% | | 4.04 G |
+| bench/lib sort | 2.00 M | 100% | 100% | | 2.79 G |
+| bench/lib json | 1.52 M | 99.2% | 99.2% | | 2.55 G |
+| bench/lib strings | 1.37 M | 65.6% | 65.6% | | 1.47 G |
+| bench/lib lines | 2.00 M | 0% | 0% | | 2.55 G |
+
+(knucleotide, revcomp, fasta and intmap make almost none.) Most strings the tools handle are already
+views or static text, which an inline layout leaves as pointers: in vlint 22 strings are dropped
+as a view or static text for each owned one.
+
+What a short string costs today: a loop making a 9-byte slice and dropping it takes 39 instructions
+an iteration, the same loop with a view 10 (the difference of instructions retired at 10 M and 20 M
+iterations); so the size-class pools make and free a short buffer, with its copy, in about 29
+instructions. An inline copy still costs about 10 (the bounds check, the copy, the tag), so the most
+an inline layout saves is about 19 instructions per short string: 0.34% of vlint's instructions,
+0.9% and 0.66% of vgolint's, 0.18% of vtsc's, and in bench/lib 4.3% (wordfreq), 2.0% (numfmt),
+1.9% (textops), 1.4% (sort), 1.1% (json), 1.2% (strings). Against that, every read of a string's
+bytes (indexing, comparing, hashing, finding, every runtime function) would test the tag first, and
+the tools read strings far more often than they make them. Following the pointer has a cost the
+instruction counts don't show: sorting 2 M short strings in C (`qsort`, the same comparison) took
+about 390 ms as Vu's pointer-and-buffer layout and 320 ms with the bytes inline, 17% less, so
+programs that keep millions of short owned strings and visit them out of order would gain some wall
+time; the tools don't keep many (their identifiers are views). The wall-time effect on the tools
+themselves was not measured, since that needs the layout built.

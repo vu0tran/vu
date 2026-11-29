@@ -643,8 +643,27 @@ typedef struct { uint8_t *data; int64_t len, cap; } vu_str;
 typedef struct { void *free[5]; int32_t num[5]; } vu_spool;
 VU_G VU_TL vu_spool vu_sp;
 static inline int vu_sclass(int64_t c) { return c <= 16 ? 0 : c <= 32 ? 1 : c <= 64 ? 2 : c <= 128 ? 3 : c <= 256 ? 4 : -1; }
+#ifdef VU_STRSTAT
+/* (a measuring build, VU_CDEFS=VU_STRSTAT: string buffers made, by the size asked for, and strings
+   freed, by their length then; printed to stderr at exit) */
+VU_G uint64_t vu_ss_new[66], vu_ss_drop[66], vu_ss_grow, vu_ss_free, vu_ss_dropnop;
+#define VU_SS(a, i) __atomic_fetch_add(&(a)[(i) < 0 ? 0 : (i) > 64 ? 65 : (i)], 1, __ATOMIC_RELAXED)
+#ifndef VU_PART
+__attribute__((destructor)) static void vu_ss_report(void) {
+    uint64_t tn = 0, td = 0;
+    for (int i = 0; i < 66; i++) { tn += vu_ss_new[i]; td += vu_ss_drop[i]; }
+    fprintf(stderr, "strstat: buffers made %llu, grown %llu, freed %llu; drops of owned %llu, of static/views %llu\n",
+            (unsigned long long)tn, (unsigned long long)vu_ss_grow, (unsigned long long)vu_ss_free, (unsigned long long)td, (unsigned long long)vu_ss_dropnop);
+    for (int i = 0; i < 66; i++) if (vu_ss_new[i] || vu_ss_drop[i])
+        fprintf(stderr, "strstat %s%d\t%llu\t%llu\n", i == 65 ? ">" : "", i == 65 ? 64 : i, (unsigned long long)vu_ss_new[i], (unsigned long long)vu_ss_drop[i]);
+}
+#endif
+#else
+#define VU_SS(a, i) ((void)0)
+#endif
 /* A buffer of at least *cap bytes; *cap becomes its real size. */
 static inline uint8_t *vu_salloc(int64_t *cap) {
+    VU_SS(vu_ss_new, *cap);
 #ifndef VU_MALLOC
     int k = vu_sclass(*cap);
     if (k >= 0) {
@@ -666,6 +685,9 @@ static inline uint8_t *vu_salloc(int64_t *cap) {
 /* (not inlined: a program frees strings in many places, and the C compiler spent a third of its time on
    a string-building function's copies of this; the call costs a few instructions per free) */
 __attribute__((noinline)) static void vu_sfree_(uint8_t *p, int64_t cap) {
+#ifdef VU_STRSTAT
+    __atomic_fetch_add(&vu_ss_free, 1, __ATOMIC_RELAXED);
+#endif
 #ifndef VU_MALLOC
     int k = vu_sclass(cap);
     vu_spool *sp = &vu_sp;
@@ -683,7 +705,11 @@ __attribute__((noinline)) static void vu_sfree_(uint8_t *p, int64_t cap) {
 #endif
     free(p);
 }
+#ifdef VU_STRSTAT
+static inline void drop_Str(vu_str *s) { if (s->cap > 0) { VU_SS(vu_ss_drop, s->len); vu_sfree_(s->data, s->cap); } else __atomic_fetch_add(&vu_ss_dropnop, 1, __ATOMIC_RELAXED); }
+#else
 static inline void drop_Str(vu_str *s) { if (s->cap > 0) vu_sfree_(s->data, s->cap); }
+#endif
 /* Lists' and maps' buffers up to VU_LMAX bytes are kept on per-thread free lists by their exact size
    (a multiple of 8) and reused for a buffer of the same size. A buffer is freed knowing only its
    capacity, which never says more than it holds, so any malloc'd buffer can go on the list for the
@@ -890,6 +916,9 @@ static void vu_str_reserve(vu_str *s, int64_t extra) {
     bool small = false;
 #else
     bool small = vu_sclass(s->cap) >= 0;
+#endif
+#ifdef VU_STRSTAT
+    if (s->cap > 0) __atomic_fetch_add(&vu_ss_grow, 1, __ATOMIC_RELAXED);
 #endif
     if (s->cap > 0 && !small) {   /* a large buffer grows in place when it can */
         d = (uint8_t *)realloc(s->data, (size_t)c);
