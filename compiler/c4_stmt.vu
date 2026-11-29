@@ -1044,7 +1044,9 @@ fn s_range(var g: G, n: Node) -> Bool:
   let ta = tmp(&g)
   let tb = tmp(&g)
   emit(&g, "int64_t " + ta + " = " + a.code + "; int64_t " + tb + " = " + b.code + ";")
-  let pushed = rep_enter(&g, n.line, "for " + n.name)
+  var what = "for " + n.name
+  if n.name.startswith("$"): what = "for " + n.name[1..n.name.len] + " in ..."   # (each_as_range)
+  let pushed = rep_enter(&g, n.line, what)
   var step = "1"
   let body = n.kids[n.kids.len - 1]
   if n.flag2:
@@ -2684,7 +2686,52 @@ fn par_split(g: G, e: Node, counter: Str, var split: {Str: Bool}):
     if v >= 0 and tkind(g, g.vars[v].ty) == "list": split[e.kids[0].name] = true
   for k in e.kids: par_split(g, k, counter, &split)
 
+# for x in xs over a list of numbers that the body never names: the range loop
+# for $x in 0..xs.len: let x = xs[$x] ..., which loop versioning can work on (tried sums, range proofs).
+fn each_as_range(var g: G, n: Node) -> Bool:
+  if n.flag or n.name2 != "" or n.kids.len != 2 or n.kids[0].k != "name" or g.par_on: return false
+  let ln = n.kids[0].name
+  let v = lookup(g, ln)
+  if v < 0 or tkind(g, g.vars[v].ty) != "list": return false
+  let et = inner_of(g.vars[v].ty)
+  if not (et == "Int" or et == "Float" or et == "Bool" or et == "Byte"): return false
+  if names_node(n.kids[1], ln) or names_node(n.kids[1], "$" + n.name): return false
+  let cv = "$" + n.name
+  var r = synth_node(&g, "range", n.line)
+  r.name = cv
+  var zero = synth_node(&g, "int", n.line)
+  zero.ival = 0
+  var lnode = synth_node(&g, "name", n.line)
+  lnode.name = ln + ""
+  var len = synth_node(&g, "field", n.line)
+  len.name = "len"
+  len.kids.push(copy_node(lnode))
+  var cnode = synth_node(&g, "name", n.line)
+  cnode.name = cv + ""
+  var ix = synth_node(&g, "index", n.line)
+  ix.kids.push(lnode)
+  ix.kids.push(cnode)
+  var lt = synth_node(&g, "let", n.line)
+  lt.name = n.name + ""
+  lt.kids.push(ix)
+  var body = synth_node(&g, "block", n.kids[1].line)
+  body.kids.push(lt)
+  for st in n.kids[1].kids: body.kids.push(copy_node(st))
+  r.kids.push(zero)
+  r.kids.push(len)
+  r.kids.push(body)
+  s_range(&g, r)
+  return true
+
+# whether e uses name
+fn names_node(e: Node, name: Str) -> Bool:
+  if e.k == "name" and e.name == name: return true
+  for k in e.kids:
+    if names_node(k, name): return true
+  return false
+
 fn s_each(var g: G, n: Node) -> Bool:
+  if each_as_range(&g, n): return false
   if n.kids[0].k == "slice":
     let st0 = probe_type(&g, n.kids[0].kids[0])
     if tkind(g, st0) == "list": return each_slice(&g, n)
