@@ -11,7 +11,7 @@ fn run_block(var g: G, b: Node) -> Bool:
     while j >= 0:
       let v = order[j]
       if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes":
-        emit(&g, drop_code(g, g.vars[v].ty, g.vars[v].cname))
+        emit(&g, local_drop(g, v))
       j -= 1
   let sc = g.scopes.pop()
   var u = sc.unfreeze.len - 1
@@ -100,6 +100,35 @@ fn hoist_tries(var g: G, st: Node):
     s_let(&g, hl)
     g.hoisted[t.id] = name
 
+# Whether e only reads name: as the start of a field, or as an argument to a function's borrowed
+# parameter. Anything else (a move, &, a method call on it, a closure, an if or match on it) says no.
+fn rgn_reads(g: G, e: Node, name: Str) -> Bool:
+  if e.k == "name": return e.name != name
+  if e.k == "lambda": return not mentions(e, name)
+  if e.k == "field" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == name: return true
+  if e.k == "call" and e.kids.len > 0:
+    let callee = e.kids[0]
+    if callee.k == "field": return not mentions(e, name)
+    if callee.k != "name" or not (callee.name in g.fns) or callee.name in g.gfn_nodes: return not mentions(e, name)
+    let ps = g.fns[callee.name].params
+    for j in 1..e.kids.len:
+      let a = e.kids[j]
+      if a.kids.len == 0: return not mentions(e, name)
+      let x = a.kids[0]
+      if x.k == "name" and x.name == name:
+        if j - 1 >= ps.len or ps[j - 1].is_own or ps[j - 1].is_var or a.name != "": return false
+      elif not rgn_reads(g, x, name): return false
+    return true
+  for k in e.kids:
+    if not rgn_reads(g, k, name): return false
+  return true
+
+fn mentions(e: Node, name: Str) -> Bool:
+  if e.k == "name" and e.name == name: return true
+  for k in e.kids:
+    if mentions(k, name): return true
+  return false
+
 fn stmts(var g: G, b: Node) -> Bool:
   var div = false
   # (each name's last statement in the block, and its mentions in the current one: whether a Str
@@ -109,6 +138,13 @@ fn stmts(var g: G, b: Node) -> Bool:
   if need:
     for i in 0..b.kids.len: last_names(b.kids[i], i, &r.last)
   g.rest.push(r)
+  # (a let the rest of the block only reads may be built in a region: see rgn_box and s_let)
+  for i in 0..b.kids.len:
+    if b.kids[i].k == "let" and not b.kids[i].flag and b.kids[i].kids.len > 0 and b.kids[i].kids[0].k == "call":
+      var ok = true
+      for j in i + 1..b.kids.len:
+        if ok and not rgn_reads(g, b.kids[j], b.kids[i].name): ok = false
+      if ok: g.rgn_ok[b.kids[i].id] = true
   for i in 0..b.kids.len:
     let st = b.kids[i]
     if div:
@@ -641,7 +677,16 @@ fn s_let(var g: G, n: Node) -> Bool:
   let cname = var_cname(&g, n.name)
   let v = new_var(&g, n.name, c.ty, cname, "local", n.flag, false, n.line)
   declare(&g, v)
-  emit(&g, ct(g, c.ty) + " " + cname + " = " + c.code + ";")
+  # let t = make(d): built in a region when nothing older can reach it (rgn_box); a let can't be
+  # changed, so unless it's moved its drop gives the region back (local_drop)
+  var rb = ""
+  if not n.flag and n.id in g.rgn_ok: rb = rgn_box(g, e, c.ty)
+  if rb != "":
+    let rv = tmp(&g)
+    g.rgn_used[rb] = true
+    g.vars[v].rgn = rv
+    emit(&g, "VU_RGN_ON(" + rb + ", " + rv + "); " + ct(g, c.ty) + " " + cname + " = " + c.code + "; VU_RGN_OFF(" + rb + ", " + rv + ");")
+  else: emit(&g, ct(g, c.ty) + " " + cname + " = " + c.code + ";")
   return false
 
 # The view (or copy) of list slice e = xs[a..b]: the list's place, and C for an L_T value.
@@ -937,19 +982,26 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
   let t = r.ty
   if tkind(g, t) != "opt": err(g, n.line, "'if " + n.name + " = ...' needs an optional value (T?), but this is " + tn(t))
   var subj = ""
+  let inl = opt_inline(g, t)
   if not r.p.ok:
     let cname = tmp(&g)
     let hv = new_var(&g, "$", t, cname, "local", false, false, n.line)
     emit(&g, ct(g, t) + " " + cname + " = " + r.code + ";")
     order_push(&g, hv)
     subj = cname
+    if inl:
+      subj = tmp(&g)
+      emit(&g, ct(g, t) + " *" + subj + " = &" + cname + ";")
   else:
     if n.flag: write_check(&g, r.p, n.line, false)
     subj = tmp(&g)
-    emit(&g, ct(g, t) + " " + subj + " = " + r.p.code + ";")
+    # (kept in place: the binding points into the optional itself, so 'if var' changes it)
+    if inl: emit(&g, ct(g, t) + " *" + subj + " = &" + r.p.code + ";")
+    else: emit(&g, ct(g, t) + " " + subj + " = " + r.p.code + ";")
   let bt = inner_of(t)
   let snap = snapshot(g)
-  open(&g, "if (" + subj + ") {{")
+  if inl: open(&g, "if (" + subj + "->has) {{")
+  else: open(&g, "if (" + subj + ") {{")
   if r.p.ok:
     var mode = "read"
     if n.flag: mode = "lock"
@@ -958,7 +1010,8 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
   let vc = var_cname(&g, n.name)
   let v = new_var(&g, n.name, bt, vc, "ref", n.flag, true, n.line)
   declare(&g, v)
-  emit(&g, ct(g, bt) + " *" + vc + " = " + subj + ";")
+  if inl: emit(&g, ct(g, bt) + " *" + vc + " = &" + subj + "->v;")
+  else: emit(&g, ct(g, bt) + " *" + vc + " = " + subj + ";")
   let div = run_block(&g, n.kids[1])
   if r.p.ok: g.vars[r.p.root].frozen.pop()
   if not div: ends.push(snapshot(g))

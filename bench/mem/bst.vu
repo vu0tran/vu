@@ -1,0 +1,41 @@
+# Unbalanced binary search tree: insert n pseudo-random keys, look up n more, rebuild it rounds times.
+type Node:
+  key: Int
+  left, right: Node?
+
+fn insert(var t: Node?, key: Int):
+  if var n = t:
+    if key < n.key: insert(&n.left, key)
+    elif key > n.key: insert(&n.right, key)
+  else:
+    t = Node(key, nil, nil)
+
+fn has(t: Node?, key: Int) -> Bool:
+  var found = false
+  if n = t:
+    if key < n.key: found = has(n.left, key)
+    elif key > n.key: found = has(n.right, key)
+    else: found = true
+  return found
+
+fn depth(t: Node?) -> Int:
+  var d = 0
+  if n = t: d = 1 + max(depth(n.left), depth(n.right))
+  return d
+
+fn main():
+  let n = arg(1, 200000)
+  let rounds = arg(2, 5)
+  var total = 0
+  for r in 0..rounds:
+    var root: Node? = nil
+    var x = 12345 + r
+    for _ in 0..n:
+      x = (x *% 6364136223846793005 +% 1442695040888963407)
+      insert(&root, (x >>> 33) % 1000000)
+    var hits = 0
+    for _ in 0..n:
+      x = (x *% 6364136223846793005 +% 1442695040888963407)
+      if has(root, (x >>> 33) % 1000000): hits += 1
+    total += hits + depth(root)
+  print("{total}")

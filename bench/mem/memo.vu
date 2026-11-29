@@ -1,0 +1,26 @@
+# A memo table of optional Ints: collatz chain lengths for 1..n, memoized
+fn main():
+  let n = arg(1, 3000000)
+  var memo: [Int?] = []
+  for i in 0..n: memo.push(nil)
+  memo[1] = 1
+  var best = 0
+  var best_at = 0
+  for start in 1..n:
+    var x = start
+    var steps = 0
+    var known = 0
+    while true:
+      if x < n:
+        if m = memo[x]:
+          known = m
+          break
+      if x % 2 == 0: x = x / 2
+      else: x = 3 * x + 1
+      steps += 1
+    let total = steps + known
+    memo[start] = total
+    if total > best:
+      best = total
+      best_at = start
+  print("{best_at} {best}")

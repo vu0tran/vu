@@ -1,0 +1,43 @@
+# attack: structs and variants whose fields are laid out in C by alignment, not as written (Bool, Int, Byte, Int32, Str mixed): construction by position and by name, defaults, from_json, to_json order, field updates, copies in lists, sorting and matching must all still see each field as written
+# expect: output {"a":true,"n":-5,"b":7,"k":2147483647,"s":"x","f":1.5,"c":false} {"a":false,"n":9,"b":255,"k":-2147483648,"s":"yy","f":0.25,"c":true} 1 {"P":{"z":true,"w":3,"q":4,"y":false}} 7|9|true|z
+type Mix:
+  a: Bool
+  n: Int
+  b: Byte
+  k: Int32
+  s: Str
+  f: Float
+  c: Bool = false
+
+type Small:
+  p: Bool
+  q: Byte
+
+type Wrap:
+  t: Small
+  i: Int
+  u: Small
+
+type Sh:
+  P(z: Bool, w: Int, q: Byte, y: Bool)
+  O
+
+fn main() throws:
+  let m = Mix(true, -5, 7, 2147483647, "x", 1.5)
+  var n = from_json("{{\"c\":true,\"f\":0.25,\"s\":\"yy\",\"k\":-2147483648,\"b\":255,\"n\":9,\"a\":false}}", Mix)?
+  var xs: [Mix] = []
+  xs.push(Mix(c: true, f: 2.0, s: "zz", k: 3, b: 1, n: 4, a: false))
+  xs.push(Mix(a: true, n: 1, b: 2, k: 3, s: "q", f: 0.5))
+  xs.sort(key: fn(x) => x.n)
+  n.k += 0
+  let w = Wrap(Small(true, 3), 4, Small(false, 9))
+  let sh = from_json(to_json(P(true, 3, 4, false)), Sh)?
+  var parts: [Str] = []
+  match sh:
+    P(z, ww, q, y):
+      parts.push("{ww + int(q)}")
+    O: parts.push("O")
+  parts.push("{w.u.q}")
+  parts.push("{w.t.p and not w.u.p}")
+  parts.push(xs[1].s[0..1])
+  print(to_json(m) + " " + to_json(n) + " {xs[0].n} " + to_json(sh) + " " + "|".join(parts))

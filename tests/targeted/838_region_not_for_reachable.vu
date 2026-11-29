@@ -1,0 +1,44 @@
+# attack: calls that can reach trees made before them must not get a region (their results would hold old nodes, freed or leaked when the region goes): an own parameter handing a tree back, a var parameter that a tree is taken out of, a closure that builds from a captured tree, a generic, and a call that fails; all lent, all must free every node exactly once (LeakSanitizer, poisoned free lists)
+# expect: output 7 | 1 | 15 | 7 | 7 | 3
+type Tree:
+  v: Int
+  l, r: Tree?
+
+fn make(d: Int) -> Tree:
+  if d == 0: return Tree(1, nil, nil)
+  return Tree(1, make(d - 1), make(d - 1))
+
+fn count(t: Tree) -> Int:
+  var n = 1
+  if a = t.l: n += count(a)
+  if b = t.r: n += count(b)
+  return n
+
+fn back(own t: Tree) -> Tree:
+  return t
+
+fn take(var t: Tree) -> Tree:
+  var out = Tree(0, nil, nil)
+  swap(&out.l, &t.l)
+  return out
+
+fn via(f: fn() -> Tree) -> Tree:
+  return f()
+
+fn same[T](own x: T) -> T:
+  return x
+
+fn might(d: Int) -> Tree throws:
+  if d < 0: fail "no"
+  return make(d)
+
+fn main() throws:
+  let a = make(2)
+  var b = make(2)
+  let c = make(3)
+  let n1 = count(back(make(2)))
+  let n2 = count(take(&b))
+  let n3 = count(via(fn() => Tree(c.v, make(2), make(2))))
+  let n4 = count(same(make(2)))
+  let n5 = count(might(2)?)
+  print("{n1} | {n2 - count(b) + 1} | {n3} | {n4} | {n5} | {count(a) - 4}")

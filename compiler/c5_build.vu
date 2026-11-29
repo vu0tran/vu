@@ -680,7 +680,7 @@ fn iface_code(g: G, i: Str) -> [Str]:
     let tc = ct(g, t)
     var dbody = "(void)p;"
     if not is_copy(g, t): dbody = drop_code(g, t, "(*(" + tc + " *)p)")
-    out.push("static void " + vn + "_drop(void *p) {{ " + dbody + " }}")
+    out.push("static void " + vn + "_drop(void *p) {{ " + dbody + " vu_lfree(p, VU_DYNSZ(" + tc + ")); }}")
     var entries = [vn + "_drop"]
     let ikey = i + "|" + t
     let fnames = copy_strs(g.impls[ikey])
@@ -704,8 +704,8 @@ fn iface_code(g: G, i: Str) -> [Str]:
       entries.push(vn + "_f{k}")
     out.push("__attribute__((unused)) static const VT_" + im + " " + vn + " = {{ " + join(entries, ", ") + " }};")
   # (past a depth, through the runtime's to-do list, so a long chain of them can't overflow the stack)
-  out.push("static void vu_freedyn_" + im + "(void *v, int64_t vt) {{ ((const VT_" + im + " *)(intptr_t)vt)->drop(v); free(v); }}")
-  out.push("static void drop_" + im + "(" + im + " *p) {{ void *v = p->p; if (!v) return; p->p = NULL; int64_t vt = (int64_t)(intptr_t)p->vt; if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; vu_freedyn_" + im + "(v, vt); vu_drop_depth--; }} else vu_defer(vu_freedyn_" + im + ", v, vt); }}")
+  out.push("static void vu_freedyn_" + im + "(void *v, int64_t vt) {{ ((const VT_" + im + " *)(intptr_t)vt)->drop(v); }}")
+  out.push("static void drop_" + im + "(" + im + " *p) {{ void *v = p->p; if (!v) return; p->p = NULL; int64_t vt = (int64_t)(intptr_t)p->vt; VU_NEST(vu_freedyn_" + im + "(v, vt), vu_freedyn_" + im + ", v, vt); }}")
   return out
 
 fn has_call(e: Node) -> Bool:
@@ -848,11 +848,44 @@ fn visit_const(var g: G, items: [Node], idx: Int, consts: {Str: Int}, var state:
   state[idx] = 2
   order.push(idx)
 
+# An optional kept in place (opt_inline): the value, then whether there is one.
+fn opt_def(g: G, t: Str) -> Str:
+  return "struct " + ct(g, t) + " {{ " + ct(g, inner_of(t)) + " v; bool has; }};"
+
+# A field's alignment in C, for laying fields out: 8 for anything holding an Int, Float or pointer, 4 for
+# an Int32 field or an enum's tag, 1 for Bool and Byte. (Only the layout depends on it: fields are
+# always named in the C, so a wrong guess costs bytes, never correctness.)
+fn c_align(g: G, t: Str) -> Int:
+  let k = tkind(g, t)
+  if k == "bool" or k == "byte" or k == "cap": return 1
+  if k == "opt" and opt_inline(g, t): return c_align(g, inner_of(t))
+  if k == "struct":
+    var a = 1
+    for f in g.structs[t].fields:
+      if is_n32(g, t, f.name): a = max(a, 4)
+      else: a = max(a, c_align(g, f.ty))
+    return a
+  if k == "enum":
+    var a = 4
+    let nv = g.enums[t].variants.len
+    for i in 0..nv:
+      if boxed_key(t, i) in g.boxed: a = 8
+      else:
+        for f in g.enums[t].variants[i].fields: a = max(a, c_align(g, f.ty))
+    return a
+  return 8
+
+# A struct's (or variant's) fields in C: largest alignment first, in the order written within each, so no
+# padding is left between them (as Rust lays out its structs): Bool, Int, Bool, Int takes 24 bytes, not 32.
 fn field_decls(g: G, sn: Str, fs: [Fld]) -> Str:
   var parts: [Str] = []
-  for f in fs:
-    if sn != "" and is_n32(g, sn, f.name): parts.push("int32_t " + cf(f.name) + ";")
-    else: parts.push(ct(g, f.ty) + " " + cf(f.name) + ";")
+  for want in [8, 4, 1]:
+    for f in fs:
+      var a = 4
+      if not (sn != "" and is_n32(g, sn, f.name)): a = c_align(g, f.ty)
+      if a != want: continue
+      if sn != "" and is_n32(g, sn, f.name): parts.push("int32_t " + cf(f.name) + ";")
+      else: parts.push(ct(g, f.ty) + " " + cf(f.name) + ";")
   return join(parts, " ")
 
 # The boxed variants, sorted by (enum name, variant index) like Python's sorted() of the pairs.
@@ -889,7 +922,46 @@ fn sk_index(key: Str) -> Int:
   let z = find_byte(key, 0, 0)
   return int(key[z + 1..key.len]) else 0
 
+# Which functions may run code on another thread (a par loop or spawn in them or in what they call,
+# or a call whose target isn't known here: a function value, an interface, a generic): a region (see
+# rgn_box) is only for a call that can't, since a node it made on another thread would be outside it.
+fn thread_scan(var g: G, items: [Node]):
+  var calls: {Str: [Str]} = {}
+  var found: {Str: Bool} = {}
+  for name, f in g.fns:
+    var own = true
+    var cs: [Str] = []
+    if f.item >= 0 and f.item < items.len and items[f.item].op != "extern":
+      own = thr_walk(g, items[f.item], &cs)
+    found[name] = own
+    calls[name] = cs
+  swap(&found, &g.thr)
+  var changed = true
+  while changed:
+    changed = false
+    for name, cs in calls:
+      if g.thr[name]: continue
+      for c in cs:
+        if g.thr.get(c, true):
+          g.thr[name] = true
+          changed = true
+          break
+
+fn thr_walk(g: G, e: Node, var cs: [Str]) -> Bool:
+  if (e.is_par and e.k == "range") or e.k == "spawn": return true
+  if e.k == "call" and e.kids.len > 0:
+    let c = e.kids[0]
+    if c.k == "name":
+      if c.name in g.fns: cs.push(c.name + "")
+      elif c.name in g.gfn_nodes or c.name in g.ifns or c.name in g.gifn_owner: return true
+    elif c.k == "field" and c.name in g.fns: cs.push(c.name + "")
+    elif c.k != "field": return true
+  for k in e.kids:
+    if thr_walk(g, k, &cs): return true
+  return false
+
 fn build(var g: G, items: [Node]) -> Str:
+  thread_scan(&g, items)
   let consts = gen_consts(&g, items)
   vf_prepare(&g, items)
   len_prepare(&g, items)
@@ -986,7 +1058,10 @@ fn build(var g: G, items: [Node]) -> Str:
     out.push("typedef struct T_{k}_" + n + " T_{k}_" + n + ";")
   for t in g.types:
     let tk = tkind(g, t)
-    if tk == "list":
+    if tk == "opt" and opt_inline(g, t):
+      out.push("typedef struct " + ct(g, t) + " " + ct(g, t) + ";")
+      if is_scalar(inner_of(t)): out.push(opt_def(g, t))
+    elif tk == "list":
       out.push("typedef struct {{ " + ct(g, inner_of(t)) + " *data; int64_t len, cap; }} " + ct(g, t) + ";")
     elif tk == "shared":
       let sm = mg(g, inner_of(t))
@@ -994,9 +1069,24 @@ fn build(var g: G, items: [Node]) -> Str:
     elif tk == "map":
       let m = mg(g, t)
       out.push("typedef struct ME_" + m + " ME_" + m + "; typedef struct {{ ME_" + m + " *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; }} " + m + ";")
+  # Plain-data types first (they contain only each other), each followed by its optional when that's
+  # kept in place, which the other types may hold.
+  var plain_opts: {Str: [Str]} = {}
+  for t in g.types:
+    if tkind(g, t) == "opt" and opt_inline(g, t) and not is_scalar(inner_of(t)):
+      let pk = inner_of(t)
+      if not (pk in plain_opts): plain_opts[pk] = []
+      plain_opts[pk].push(t + "")
+  var tdefs: [Str] = []
   for n in g.struct_order:
+    if is_copy(g, n): tdefs.push(n + "")
+  for n in g.struct_order:
+    if not is_copy(g, n): tdefs.push(n + "")
+  for n in tdefs:
     if n in g.structs:
       out.push("struct T_" + n + " {{ " + field_decls(g, n, g.structs[n].fields) + " }};")
+      if n in plain_opts:
+        for t in plain_opts[n]: out.push(opt_def(g, t))
     else:
       let nv = g.enums[n].variants.len
       for k in 0..nv:
@@ -1010,6 +1100,23 @@ fn build(var g: G, items: [Node]) -> Str:
       var u = ""
       if parts.len > 0: u = "union {{ " + join(parts, " ") + " }} u; "
       out.push("struct T_" + n + " {{ int32_t tag; " + u + "}};")
+      if n in plain_opts:
+        for t in plain_opts[n]: out.push(opt_def(g, t))
+  # Every node type's free list (box.c) and the drops' stack floor (VU_NEST) in one thread-local: on
+  # macOS each thread-local's address is a call, and a drop needs both.
+  var tl = ["uintptr_t floor;"]
+  for key in boxed:
+    let bx = "{sk_index(key)}_" + sk_name(key)
+    out.push("struct vu_fls_" + bx + " {{ T_" + bx + " *head; int64_t n, own; char *rcur, *rend; void *rchunks, *rfree; int ron; }};")
+    tl.push("struct vu_fls_" + bx + " fl_" + bx + ";")
+  for t in g.types:
+    if tkind(g, t) == "opt" and not opt_inline(g, t):
+      let bx = box_name(g, inner_of(t))
+      out.push("struct vu_fls_" + bx + " {{ " + ct(g, inner_of(t)) + " *head; int64_t n, own; char *rcur, *rend; void *rchunks, *rfree; int ron; }};")
+      tl.push("struct vu_fls_" + bx + " fl_" + bx + ";")
+  out.push("struct vu_tl_s {{ " + join(tl, " ") + " }};")
+  out.push("VU_G VU_TL struct vu_tl_s vu_tl;")
+  out.push("#define vu_drop_floor (vu_tl.floor)")
   for t in g.types:
     if tkind(g, t) == "shared":
       # a Shared value: its reference count, then the value, which no one changes until the last handle goes
@@ -1114,11 +1221,13 @@ fn build(var g: G, items: [Node]) -> Str:
     out.push("typedef struct {{ " + fl + " }} vu_sa_" + sname + ";")
     out.push("static void vu_se_" + sname + "(void *p) {{ vu_sa_" + sname + " a = *(vu_sa_" + sname + " *)p; free(p); (void)a; fn_" + sname + "(" + join(calls, ", ") + "); }}")
     out.push("static void vu_spawn_" + sname + "(int line" + decl + ") {{ vu_sa_" + sname + " *p = (vu_sa_" + sname + " *)vu_malloc(sizeof *p); " + join(sets, " ") + " vu_task_spawn(vu_se_" + sname + ", p, line); }}")
+  for bx, on in g.rgn_used: out.push("#define VU_RGNT_" + bx + " 1")
   for key in boxed:
     let bx = "{sk_index(key)}_" + sk_name(key)
     out.push(box_code(bx, "T_" + bx))
   for t in g.types:
     let tk = tkind(g, t)
+    if tk == "opt" and opt_inline(g, t): continue
     if tk == "opt": out.push(box_code(box_name(g, inner_of(t)), ct(g, inner_of(t))))
     elif tk == "list": out.push(list_code(mg(g, t), ct(g, t), ct(g, inner_of(t))))
     elif tk == "map":
@@ -1181,14 +1290,16 @@ fn build(var g: G, items: [Node]) -> Str:
       out.push("static void vu_memo_dropv_" + m + "(void *p) {{ vu_sh_" + svm + " *q = (vu_sh_" + svm + " *)p; drop_" + mg(g, "Shared[" + mv + "]") + "(&q); }}")
       out.push("static void drop_" + m + "(vu_memo **p) {{ vu_memo_release(p); }}")
       continue
-    if tk == "opt":
+    if tk == "opt" and opt_inline(g, t):
+      out.push("static void drop_" + m + "(" + m + " *p) {{ (void)p; }}")
+    elif tk == "opt":
       let it = inner_of(t)
       let x = box_name(g, it)
       let tx = ct(g, it)
       var inner = ""
       if not is_copy(g, it): inner = "drop_" + mg(g, it) + "(q); "
       out.push("static void vu_freenode_" + m + "(void *v, int64_t n) {{ (void)n; " + tx + " *q = (" + tx + " *)v; " + inner + "vu_release_" + x + "(q); }}")
-      out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; " + inner + "vu_release_" + x + "(q); vu_drop_depth--; }} else vu_defer(vu_freenode_" + m + ", q, 0); }}")
+      out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; VU_NEST({{ " + inner + "vu_release_" + x + "(q); }}, vu_freenode_" + m + ", q, 0); }}")
     else:
       let et = inner_of(t)
       let ec = ct(g, et)
@@ -1198,7 +1309,7 @@ fn build(var g: G, items: [Node]) -> Str:
         continue
       out.push("static void vu_dropitems_" + m + "(" + ec + " *d, int64_t n) {{ for (int64_t i = 0; i < n; i++) " + drop_code(g, et, "d[i]") + " }}")
       out.push("static void vu_freeitems_" + m + "(void *v, int64_t n) {{ vu_dropitems_" + m + "((" + ec + " *)v, n); free(v); }}")
-      out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ if (!p->data) return; if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; vu_dropitems_" + m + "(p->data, p->len); vu_lfree(p->data, (size_t)p->cap * sizeof(" + ec + ")); vu_drop_depth--; }} else vu_defer(vu_freeitems_" + m + ", p->data, p->len); }}")
+      out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfree(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len); }}")
   for en in g.err_enums: out.push(etext(g, en))
   for jc in json_code(&g): out.push(jc)
   # Everything after the entry points is user code under #line directives, so they come first.

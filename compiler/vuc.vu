@@ -1899,6 +1899,7 @@ type Var:
   moved_line: Int
   frozen: [Frz]
   base: Int
+  rgn: Str = ""   # a let whose value was built in a region (rgn_box): the region's C variable
 
 # What the language server knows about a name: a top-level item (k: fn, type, enum, const, iface,
 # variant), or a variable (k: var; sig is its type; line its declaration).
@@ -2021,6 +2022,9 @@ type Bw:
 
 type G:
   ctx: Ctx
+  rgn_ok: {Int: Bool} = {}   # lets whose name the rest of their block only reads (rgn_reads)
+  thr: {Str: Bool} = {}   # functions that may run code on other threads (par, spawn, or calls not known)
+  rgn_used: {Str: Bool} = {}   # node types (box names) some region is for: only their boxes check
   structs: {Str: SInfo} = {}
   enums: {Str: EInfo} = {}
   variants: {Str: Str} = {}
@@ -2354,8 +2358,22 @@ fn is_copy(g: G, t: Str) -> Bool:
   if k == "enum": return g.enums[t].copy
   return k == "struct" and g.structs[t].copy
 
+# An optional plain value (Int, Float, Bool, Byte, or a struct or enum of plain data) is kept in place,
+# as the value and whether there is one (O_Int: {v, has}), not as a pointer to a box: a list of them, a
+# field or a result allocates nothing. (Others, which own something, are pointers to nodes: a tree's
+# links stay one word.)
+fn opt_inline(g: G, t: Str) -> Bool:
+  if t.len < 2 or t[t.len - 1] != '?': return false
+  let i = t[0..t.len - 1]
+  if i == "Int" or i == "Float" or i == "Bool" or i == "Byte": return true
+  let k = tkind(g, i)
+  if k == "struct": return g.structs[i].copy
+  if k == "enum": return g.enums[i].copy
+  return false
+
 fn ct(g: G, t: Str) -> Str:
   let k = tkind(g, t)
+  if k == "opt" and opt_inline(g, t): return mg(g, t)
   if k == "int": return "int64_t"
   if k == "float": return "double"
   if k == "bool": return "bool"
@@ -3405,6 +3423,7 @@ fn csize(g: G, t: Str) -> Int:
   if k == "int" or k == "float": return 8
   if k == "bool" or k == "byte" or k == "cap": return 1
   if k == "str" or k == "list" or k == "fn" or k == "lfn": return 24
+  if k == "opt" and opt_inline(g, t): return csize(g, inner_of(t)) + 8
   if k == "opt": return 8
   if k == "map": return 48
   if k == "iface": return 16
@@ -3608,6 +3627,12 @@ fn merge2(var g: G, a: Snap, b: Snap):
   ss.push(snap_copy(b))
   merge(&g, ss)
 
+# A local's drop; a let built in a region and never moved (on this path) gives the region back instead.
+fn local_drop(g: G, v: Int) -> Str:
+  let dc = drop_code(g, g.vars[v].ty, g.vars[v].cname)
+  if g.vars[v].rgn != "" and g.vars[v].state == "no": return "VU_RGN_DROP(" + g.vars[v].rgn + ", " + dc[0..dc.len - 1] + ");"
+  return dc
+
 fn emit_drops_from(var g: G, first: Int):
   var i = g.scopes.len - 1
   while i >= first:
@@ -3616,7 +3641,7 @@ fn emit_drops_from(var g: G, first: Int):
     while j >= 0:
       let v = order[j]
       if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes":
-        emit(&g, drop_code(g, g.vars[v].ty, g.vars[v].cname))
+        emit(&g, local_drop(g, v))
       j -= 1
     i -= 1
 
@@ -3625,7 +3650,7 @@ fn emit_drops_scope(var g: G, sc: Scope):
   while j >= 0:
     let v = sc.order[j]
     if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes":
-      emit(&g, drop_code(g, g.vars[v].ty, g.vars[v].cname))
+      emit(&g, local_drop(g, v))
     j -= 1
 
 fn read_check(g: G, p: Place, line: Int):
@@ -4003,7 +4028,9 @@ fn coerce(g: G, code: Str, t: Str, expect: Str, line: Int) -> CT:
   # a value of a type that implements an interface becomes a value of the interface's type
   if tkind(g, expect) == "iface" and implements(g, t, expect): return CT(box_iface(g, code, t, expect), expect)
   if tkind(g, expect) == "opt":
+    if t == "~nil" and opt_inline(g, expect): return CT("((" + mg(g, expect) + "){{0}})", expect)
     if t == "~nil": return CT("NULL", expect)
+    if t == inner_of(expect) and opt_inline(g, expect): return CT("((" + mg(g, expect) + "){{.v = " + code + ", .has = true}})", expect)
     if t == inner_of(expect): return CT("vu_box_" + box_name(g, t) + "(" + code + ")", expect)
     let ie = inner_of(expect)
     if tkind(g, ie) == "iface" and implements(g, t, ie): return CT("vu_box_" + box_name(g, ie) + "(" + box_iface(g, code, t, ie) + ")", expect)
@@ -4012,7 +4039,8 @@ fn coerce(g: G, code: Str, t: Str, expect: Str, line: Int) -> CT:
 # An owned value (code, of type t) moved to the heap as a value of interface i.
 fn box_iface(g: G, code: Str, t: Str, i: Str) -> Str:
   let c = ct(g, t)
-  return "({{ " + c + " *_vb = (" + c + " *)vu_malloc(sizeof(" + c + ")); *_vb = " + code + "; (" + mg(g, i) + "){{(void *)_vb, &" + vt_name(g, i, t) + "}}; }})"
+  # (from the runtime's free lists by size, as lists' buffers are; the type's drop in the table gives it back)
+  return "({{ " + c + " *_vb = (" + c + " *)vu_lalloc(VU_DYNSZ(" + c + ")); *_vb = " + code + "; (" + mg(g, i) + "){{(void *)_vb, &" + vt_name(g, i, t) + "}}; }})"
 
 # Read e without taking ownership (the first half of with_borrow).
 fn bw_begin(var g: G, e: Node, expect: Str) -> Bw:
@@ -4341,6 +4369,10 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     if e.kids[0].k == "nil": oi = 1
     let b = bw_begin(&g, e.kids[oi], "")
     if tkind(g, b.ty) != "opt": err(g, e.line, "only optional values can be compared with nil (this is " + tn(b.ty) + ")")
+    if opt_inline(g, b.ty):
+      var neg = ""
+      if op == "==": neg = "!"
+      return bw_end(&g, e.kids[oi], b, "(" + neg + "(" + b.code + ").has)", "Bool")
     return bw_end(&g, e.kids[oi], b, "(" + b.code + " " + op + " NULL)", "Bool")
   if op == "*" and e.kids[0].k == "list": return repeat(&g, e, expect)
   if op == "in":
@@ -4767,6 +4799,14 @@ fn g_opt_else(var g: G, e: Node, expect: Str) -> CT:
   elif r.p.ok:
     return die_ct(g, e.line, "'else' would have to move this " + tn(r.ty) + " out of where it's kept; unwrap it there instead: if x = ...:")
   else: free = "vu_release_" + box_name(g, bt) + "(" + pv + ");"
+  # (an optional kept in place: the value is in it, and nothing is freed)
+  var decl = cb + " *" + pv
+  var none = "!" + pv
+  if opt_inline(g, r.ty):
+    decl = mg(g, r.ty) + " " + pv
+    none = "!" + pv + ".has"
+    take = pv + ".v"
+    free = ""
   let snap = snapshot(g)
   if e.flag:
     var saved: [Str] = []
@@ -4781,17 +4821,17 @@ fn g_opt_else(var g: G, e: Node, expect: Str) -> CT:
     swap(&saved, &g.lines)
     g.ind = saved_ind
     restore(&g, snap)
-    return CT("({{ " + cb + " *" + pv + " = " + oc + "; if (!" + pv + ") {{ " + join(parts, " ") + " }} " + cb + " " + tv + " = " + take + "; " + free + " " + tv + "; }})", bt)
+    return CT("({{ " + decl + " = " + oc + "; if (" + none + ") {{ " + join(parts, " ") + " }} " + cb + " " + tv + " = " + take + "; " + free + " " + tv + "; }})", bt)
   let d = e.kids[1]
   if diverging_call(d):
     let dr = gen(&g, d, "")
     let now0 = snapshot(g)
     merge2(&g, snap, now0)
-    return CT("({{ " + cb + " *" + pv + " = " + oc + "; if (!" + pv + ") {{ " + dr.code + "; }} " + cb + " " + tv + " = " + take + "; " + free + " " + tv + "; }})", bt)
+    return CT("({{ " + decl + " = " + oc + "; if (" + none + ") {{ " + dr.code + "; }} " + cb + " " + tv + " = " + take + "; " + free + " " + tv + "; }})", bt)
   let dc = value(&g, d, bt).code
   let now = snapshot(g)
   merge2(&g, snap, now)
-  return CT("({{ " + cb + " *" + pv + " = " + oc + "; " + cb + " " + tv + "; if (" + pv + ") {{ " + tv + " = " + take + "; " + free + " }} else " + tv + " = " + dc + "; " + tv + "; }})", bt)
+  return CT("({{ " + decl + " = " + oc + "; " + cb + " " + tv + "; if (!(" + none + ")) {{ " + tv + " = " + take + "; " + free + " }} else " + tv + " = " + dc + "; " + tv + "; }})", bt)
 
 fn g_orelse(var g: G, e: Node, expect: Str) -> CT:
   let call = e.kids[0]
@@ -5332,11 +5372,11 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
     for i in 0..caps.len:
       let oty = g.vars[caps[i]].ty + ""
       if not is_copy(g, oty): drops += drop_code(g, oty, "e->c{i}") + " "
-    g.lam_drops[num] = "static void vu_envdrop{num}(void *p) {{ vu_env{num} *e = (vu_env{num} *)p; " + drops + "free(e); }}"
+    g.lam_drops[num] = "static void vu_envdrop{num}(void *p) {{ vu_env{num} *e = (vu_env{num} *)p; " + drops + "vu_lfree(e, VU_DYNSZ(vu_env{num})); }}"
     let tv = tmp(&g)
     var sets: [Str] = []
     for i in 0..inits.len: sets.push(tv + "->c{i} = " + inits[i] + ";")
-    return CT("({{ vu_env{num} *" + tv + " = (vu_env{num} *)vu_malloc(sizeof *" + tv + "); " + join(sets, " ") + " (vu_fn){{" + fnp + ", " + tv + ", vu_envdrop{num}}}; }})", ft)
+    return CT("({{ vu_env{num} *" + tv + " = (vu_env{num} *)vu_lalloc(VU_DYNSZ(vu_env{num})); " + join(sets, " ") + " (vu_fn){{" + fnp + ", " + tv + ", vu_envdrop{num}}}; }})", ft)
   g.lam_caps[e.id] = copy_ints(caps)
   return CT("((vu_fn){{" + fnp + ", &(vu_env{num}){{" + join(inits, ", ") + "}}, NULL}})", "<@" + ft[1..ft.len])
 
@@ -6225,6 +6265,65 @@ fn pdesc(pn: Str) -> Str:
   if pn.len > 0 and pn[0] == '#': return "argument " + pn[1..pn.len]
   return "parameter '" + pn + "'"
 
+# Whether a value of type t, lent to a call, gives it nowhere to keep a node: no channel, Memo or
+# SharedMap inside, and no interface value or function value (what's behind those could hold one).
+fn no_sink(g: G, t: Str, var seen: {Str: Bool}) -> Bool:
+  if t in seen: return true
+  seen[t] = true
+  let k = tkind(g, t)
+  if k == "chan" or k == "memo" or k == "smap" or k == "iface" or k == "fn" or k == "lfn" or k == "named" or k == "gapp": return false
+  if k == "struct":
+    for f in g.structs[t].fields:
+      if not no_sink(g, f.ty, &seen): return false
+    return true
+  if k == "enum":
+    for v in g.enums[t].variants:
+      for f in v.fields:
+        if not no_sink(g, f.ty, &seen): return false
+    return true
+  if k == "map": return no_sink(g, map_key(t), &seen) and no_sink(g, map_val(t), &seen)
+  if k == "list" or k == "opt" or k == "shared" or k == "res": return no_sink(g, inner_of(t), &seen)
+  return true
+
+# A region for a value (see vu_rgn in the runtime): the node type's box name when a is a call that can
+# reach no node made before it, and its result, of type t, is a tree of one node type: a struct or enum
+# (or an optional of one) whose fields are plain values or optionals of itself, with no boxed
+# variants. The call can't fail, its var and own parameters take plain values, and what it borrows
+# can't be changed, moved or given a node to keep (no_sink); so every node it makes is in its result
+# or freed before it returns.
+fn rgn_box(g: G, a: Node, t: Str) -> Str:
+  if a.k != "call" or a.kids[0].k != "name": return ""
+  let fname = a.kids[0].name
+  if not (fname in g.fns) or fname in g.gfn_nodes or lookup(g, fname) >= 0: return ""
+  if g.fns[fname].fails or g.thr.get(fname, true): return ""
+  for pa in g.fns[fname].params:
+    let k = tkind(g, pa.ty)
+    let plain = is_scalar(pa.ty) or ((k == "struct" or k == "enum") and is_copy(g, pa.ty))
+    if (pa.is_var or pa.is_own) and not plain: return ""
+    var seen: {Str: Bool} = {}
+    if not plain and not no_sink(g, pa.ty, &seen): return ""
+  var base = t + ""
+  if tkind(g, t) == "opt":
+    if opt_inline(g, t): return ""
+    base = inner_of(t)
+  let bk = tkind(g, base)
+  if bk != "struct" and bk != "enum": return ""
+  let link = base + "?"
+  var links = 0
+  if bk == "struct":
+    for f in g.structs[base].fields:
+      if f.ty == link: links += 1
+      elif not is_copy(g, f.ty): return ""
+  else:
+    let nv = g.enums[base].variants.len
+    for i in 0..nv:
+      if boxed_key(base, i) in g.boxed: return ""
+      for f in g.enums[base].variants[i].fields:
+        if f.ty == link: links += 1
+        elif not is_copy(g, f.ty): return ""
+  if links == 0 or csize(g, base) > 1024: return ""
+  return box_name(g, base)
+
 fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args:
   # A variable passed to an owned parameter is moved after the other arguments are evaluated (so
   # consume(items, items.len) works); to keep that order in C, such calls evaluate every argument
@@ -6379,8 +6478,17 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           let co = coerce(g, r.code, r.ty, pt, a.line)
           code = co.code + ""
         let tv = tmp(&g)
-        pre.push(ct(g, pt) + " " + tv + " = " + code + ";")
-        if not is_copy(g, pt) and not lent: post.push(drop_code(g, pt, tv))
+        let rb = rgn_box(g, a, pt)
+        if rb != "" and not lent:
+          # built in a region of its own, freed all at once after this call (see rgn_box)
+          let rv = tmp(&g)
+          g.rgn_used[rb] = true
+          let dc = drop_code(g, pt, tv)
+          pre.push("VU_RGN_ON(" + rb + ", " + rv + "); " + ct(g, pt) + " " + tv + " = " + code + "; VU_RGN_OFF(" + rb + ", " + rv + ");")
+          post.push("VU_RGN_DROP(" + rv + ", " + dc[0..dc.len - 1] + ");")
+        else:
+          pre.push(ct(g, pt) + " " + tv + " = " + code + ";")
+          if not is_copy(g, pt) and not lent: post.push(drop_code(g, pt, tv))
         if by_value(g, pt): codes.push(tv)
         else: codes.push("&" + tv)
         continue
@@ -7310,6 +7418,8 @@ fn jenc(g: G, t: Str) -> Str:
     return head + "vu_jcat(o, \"[\", 1); for (int64_t i = 0; i < v->len; i++) {{ if (i) vu_jcat(o, \",\", 1); vu_jenc_" + mg(g, inner_of(t)) + "(o, &v->data[i]); }} vu_jcat(o, \"]\", 1); }}"
   if k == "map":
     return head + "vu_jcat(o, \"{{\", 1); int64_t n = 0; for (int64_t i = 0; i < v->nents; i++) {{ if (!v->ents[i].live) continue; if (n++) vu_jcat(o, \",\", 1); vu_jenc_Str(o, &v->ents[i].key); vu_jcat(o, \":\", 1); vu_jenc_" + mg(g, map_val(t)) + "(o, &v->ents[i].val); }} vu_jcat(o, \"}}\", 1); }}"
+  if k == "opt" and opt_inline(g, t):
+    return head + "if (!v->has) vu_jcat(o, \"null\", 4); else vu_jenc_" + mg(g, inner_of(t)) + "(o, &v->v); }}"
   if k == "opt":
     return head + "if (!*v) vu_jcat(o, \"null\", 4); else vu_jenc_" + mg(g, inner_of(t)) + "(o, *v); }}"
   if k == "struct":
@@ -7337,9 +7447,10 @@ fn jenc_fields(g: G, sn: Str, fs: [Fld], ptr: Str) -> Str:
   parts.push("vu_jcat(o, \"}}\", 1);")
   return join(parts, " ")
 
-fn vlist(n: Int) -> Str:
+# (named: the C struct's fields aren't in the order written, see field_decls)
+fn vlist(fs: [Fld]) -> Str:
   var xs: [Str] = []
-  for i in 0..n: xs.push("v{i}")
+  for i in 0..fs.len: xs.push("." + cf(fs[i].name) + " = v{i}")
   return join(xs, ", ")
 
 fn jdec(g: G, t: Str) -> Str:
@@ -7355,10 +7466,11 @@ fn jdec(g: G, t: Str) -> Str:
     return head + c + " r = {{0}}; if (!vu_jobj_begin(j)) return false; for (bool first = true;; first = false) {{ vu_str key = {{0}}; int k = vu_jobj_next(j, first, &key); if (k == 0) break; if (k < 0) {{ " + drop_code(g, t, "r") + " return false; }} " + ct(g, vt) + " x = {{0}}; if (!vu_jdec_" + mg(g, vt) + "(j, &x)) {{ vu_jpath(j, (const char *)key.data, key.len, 0); drop_Str(&key); " + drop_code(g, t, "r") + " return false; }} vu_mtake_" + m + "(&r, &key, x, 0); }} *out = r; return true; }}"
   if k == "opt":
     let it = inner_of(t)
+    if opt_inline(g, t): return head + "if (vu_jnull(j)) {{ *out = (" + c + "){{0}}; return true; }} " + ct(g, it) + " x = {{0}}; if (!vu_jdec_" + mg(g, it) + "(j, &x)) return false; *out = (" + c + "){{.v = x, .has = true}}; return true; }}"
     return head + "if (vu_jnull(j)) {{ *out = NULL; return true; }} " + ct(g, it) + " x = {{0}}; if (!vu_jdec_" + mg(g, it) + "(j, &x)) return false; *out = vu_box_" + box_name(g, it) + "(x); return true; }}"
   if k == "struct":
     let fs = g.structs[t].fields
-    return head + jdec_fields(g, t, fs, "*out = (T_" + t + "){{" + vlist(fs.len) + "}};") + " }}"
+    return head + jdec_fields(g, t, fs, "*out = (T_" + t + "){{" + vlist(fs) + "}};") + " }}"
   let vs = g.enums[t].variants
   var plain: [Str] = []
   var names: [Str] = []
@@ -7388,9 +7500,9 @@ fn jdec(g: G, t: Str) -> Str:
     let name = jname(vs[kk].name)
     var build = ""
     if boxed_key(t, kk) in g.boxed:
-      build = "*out = (T_" + t + "){{.tag = {kk}, .u.b{kk} = vu_box_{kk}_" + t + "((T_{kk}_" + t + "){{" + vlist(fs.len) + "}})}};"
+      build = "*out = (T_" + t + "){{.tag = {kk}, .u.b{kk} = vu_box_{kk}_" + t + "((T_{kk}_" + t + "){{" + vlist(fs) + "}})}};"
     else:
-      build = "*out = (T_" + t + "){{.tag = {kk}, .u.v{kk} = {{" + vlist(fs.len) + "}}}};"
+      build = "*out = (T_" + t + "){{.tag = {kk}, .u.v{kk} = {{" + vlist(fs) + "}}}};"
     helpers += "static bool vu_jdec_" + m + "_{kk}(vu_jp *j, " + c + " *out) {{ " + jdec_fields(g, "", fs, build) + " }}\n"
     var dr = ""
     if not is_copy(g, t): dr = drop_code(g, t, "(*out)")
@@ -7570,7 +7682,7 @@ fn run_block(var g: G, b: Node) -> Bool:
     while j >= 0:
       let v = order[j]
       if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes":
-        emit(&g, drop_code(g, g.vars[v].ty, g.vars[v].cname))
+        emit(&g, local_drop(g, v))
       j -= 1
   let sc = g.scopes.pop()
   var u = sc.unfreeze.len - 1
@@ -7659,6 +7771,35 @@ fn hoist_tries(var g: G, st: Node):
     s_let(&g, hl)
     g.hoisted[t.id] = name
 
+# Whether e only reads name: as the start of a field, or as an argument to a function's borrowed
+# parameter. Anything else (a move, &, a method call on it, a closure, an if or match on it) says no.
+fn rgn_reads(g: G, e: Node, name: Str) -> Bool:
+  if e.k == "name": return e.name != name
+  if e.k == "lambda": return not mentions(e, name)
+  if e.k == "field" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == name: return true
+  if e.k == "call" and e.kids.len > 0:
+    let callee = e.kids[0]
+    if callee.k == "field": return not mentions(e, name)
+    if callee.k != "name" or not (callee.name in g.fns) or callee.name in g.gfn_nodes: return not mentions(e, name)
+    let ps = g.fns[callee.name].params
+    for j in 1..e.kids.len:
+      let a = e.kids[j]
+      if a.kids.len == 0: return not mentions(e, name)
+      let x = a.kids[0]
+      if x.k == "name" and x.name == name:
+        if j - 1 >= ps.len or ps[j - 1].is_own or ps[j - 1].is_var or a.name != "": return false
+      elif not rgn_reads(g, x, name): return false
+    return true
+  for k in e.kids:
+    if not rgn_reads(g, k, name): return false
+  return true
+
+fn mentions(e: Node, name: Str) -> Bool:
+  if e.k == "name" and e.name == name: return true
+  for k in e.kids:
+    if mentions(k, name): return true
+  return false
+
 fn stmts(var g: G, b: Node) -> Bool:
   var div = false
   # (each name's last statement in the block, and its mentions in the current one: whether a Str
@@ -7668,6 +7809,13 @@ fn stmts(var g: G, b: Node) -> Bool:
   if need:
     for i in 0..b.kids.len: last_names(b.kids[i], i, &r.last)
   g.rest.push(r)
+  # (a let the rest of the block only reads may be built in a region: see rgn_box and s_let)
+  for i in 0..b.kids.len:
+    if b.kids[i].k == "let" and not b.kids[i].flag and b.kids[i].kids.len > 0 and b.kids[i].kids[0].k == "call":
+      var ok = true
+      for j in i + 1..b.kids.len:
+        if ok and not rgn_reads(g, b.kids[j], b.kids[i].name): ok = false
+      if ok: g.rgn_ok[b.kids[i].id] = true
   for i in 0..b.kids.len:
     let st = b.kids[i]
     if div:
@@ -8200,7 +8348,16 @@ fn s_let(var g: G, n: Node) -> Bool:
   let cname = var_cname(&g, n.name)
   let v = new_var(&g, n.name, c.ty, cname, "local", n.flag, false, n.line)
   declare(&g, v)
-  emit(&g, ct(g, c.ty) + " " + cname + " = " + c.code + ";")
+  # let t = make(d): built in a region when nothing older can reach it (rgn_box); a let can't be
+  # changed, so unless it's moved its drop gives the region back (local_drop)
+  var rb = ""
+  if not n.flag and n.id in g.rgn_ok: rb = rgn_box(g, e, c.ty)
+  if rb != "":
+    let rv = tmp(&g)
+    g.rgn_used[rb] = true
+    g.vars[v].rgn = rv
+    emit(&g, "VU_RGN_ON(" + rb + ", " + rv + "); " + ct(g, c.ty) + " " + cname + " = " + c.code + "; VU_RGN_OFF(" + rb + ", " + rv + ");")
+  else: emit(&g, ct(g, c.ty) + " " + cname + " = " + c.code + ";")
   return false
 
 # The view (or copy) of list slice e = xs[a..b]: the list's place, and C for an L_T value.
@@ -8496,19 +8653,26 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
   let t = r.ty
   if tkind(g, t) != "opt": err(g, n.line, "'if " + n.name + " = ...' needs an optional value (T?), but this is " + tn(t))
   var subj = ""
+  let inl = opt_inline(g, t)
   if not r.p.ok:
     let cname = tmp(&g)
     let hv = new_var(&g, "$", t, cname, "local", false, false, n.line)
     emit(&g, ct(g, t) + " " + cname + " = " + r.code + ";")
     order_push(&g, hv)
     subj = cname
+    if inl:
+      subj = tmp(&g)
+      emit(&g, ct(g, t) + " *" + subj + " = &" + cname + ";")
   else:
     if n.flag: write_check(&g, r.p, n.line, false)
     subj = tmp(&g)
-    emit(&g, ct(g, t) + " " + subj + " = " + r.p.code + ";")
+    # (kept in place: the binding points into the optional itself, so 'if var' changes it)
+    if inl: emit(&g, ct(g, t) + " *" + subj + " = &" + r.p.code + ";")
+    else: emit(&g, ct(g, t) + " " + subj + " = " + r.p.code + ";")
   let bt = inner_of(t)
   let snap = snapshot(g)
-  open(&g, "if (" + subj + ") {{")
+  if inl: open(&g, "if (" + subj + "->has) {{")
+  else: open(&g, "if (" + subj + ") {{")
   if r.p.ok:
     var mode = "read"
     if n.flag: mode = "lock"
@@ -8517,7 +8681,8 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
   let vc = var_cname(&g, n.name)
   let v = new_var(&g, n.name, bt, vc, "ref", n.flag, true, n.line)
   declare(&g, v)
-  emit(&g, ct(g, bt) + " *" + vc + " = " + subj + ";")
+  if inl: emit(&g, ct(g, bt) + " *" + vc + " = &" + subj + "->v;")
+  else: emit(&g, ct(g, bt) + " *" + vc + " = " + subj + ";")
   let div = run_block(&g, n.kids[1])
   if r.p.ok: g.vars[r.p.root].frozen.pop()
   if not div: ends.push(snapshot(g))
@@ -11186,7 +11351,7 @@ fn iface_code(g: G, i: Str) -> [Str]:
     let tc = ct(g, t)
     var dbody = "(void)p;"
     if not is_copy(g, t): dbody = drop_code(g, t, "(*(" + tc + " *)p)")
-    out.push("static void " + vn + "_drop(void *p) {{ " + dbody + " }}")
+    out.push("static void " + vn + "_drop(void *p) {{ " + dbody + " vu_lfree(p, VU_DYNSZ(" + tc + ")); }}")
     var entries = [vn + "_drop"]
     let ikey = i + "|" + t
     let fnames = copy_strs(g.impls[ikey])
@@ -11210,8 +11375,8 @@ fn iface_code(g: G, i: Str) -> [Str]:
       entries.push(vn + "_f{k}")
     out.push("__attribute__((unused)) static const VT_" + im + " " + vn + " = {{ " + join(entries, ", ") + " }};")
   # (past a depth, through the runtime's to-do list, so a long chain of them can't overflow the stack)
-  out.push("static void vu_freedyn_" + im + "(void *v, int64_t vt) {{ ((const VT_" + im + " *)(intptr_t)vt)->drop(v); free(v); }}")
-  out.push("static void drop_" + im + "(" + im + " *p) {{ void *v = p->p; if (!v) return; p->p = NULL; int64_t vt = (int64_t)(intptr_t)p->vt; if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; vu_freedyn_" + im + "(v, vt); vu_drop_depth--; }} else vu_defer(vu_freedyn_" + im + ", v, vt); }}")
+  out.push("static void vu_freedyn_" + im + "(void *v, int64_t vt) {{ ((const VT_" + im + " *)(intptr_t)vt)->drop(v); }}")
+  out.push("static void drop_" + im + "(" + im + " *p) {{ void *v = p->p; if (!v) return; p->p = NULL; int64_t vt = (int64_t)(intptr_t)p->vt; VU_NEST(vu_freedyn_" + im + "(v, vt), vu_freedyn_" + im + ", v, vt); }}")
   return out
 
 fn has_call(e: Node) -> Bool:
@@ -11354,11 +11519,44 @@ fn visit_const(var g: G, items: [Node], idx: Int, consts: {Str: Int}, var state:
   state[idx] = 2
   order.push(idx)
 
+# An optional kept in place (opt_inline): the value, then whether there is one.
+fn opt_def(g: G, t: Str) -> Str:
+  return "struct " + ct(g, t) + " {{ " + ct(g, inner_of(t)) + " v; bool has; }};"
+
+# A field's alignment in C, for laying fields out: 8 for anything holding an Int, Float or pointer, 4 for
+# an Int32 field or an enum's tag, 1 for Bool and Byte. (Only the layout depends on it: fields are
+# always named in the C, so a wrong guess costs bytes, never correctness.)
+fn c_align(g: G, t: Str) -> Int:
+  let k = tkind(g, t)
+  if k == "bool" or k == "byte" or k == "cap": return 1
+  if k == "opt" and opt_inline(g, t): return c_align(g, inner_of(t))
+  if k == "struct":
+    var a = 1
+    for f in g.structs[t].fields:
+      if is_n32(g, t, f.name): a = max(a, 4)
+      else: a = max(a, c_align(g, f.ty))
+    return a
+  if k == "enum":
+    var a = 4
+    let nv = g.enums[t].variants.len
+    for i in 0..nv:
+      if boxed_key(t, i) in g.boxed: a = 8
+      else:
+        for f in g.enums[t].variants[i].fields: a = max(a, c_align(g, f.ty))
+    return a
+  return 8
+
+# A struct's (or variant's) fields in C: largest alignment first, in the order written within each, so no
+# padding is left between them (as Rust lays out its structs): Bool, Int, Bool, Int takes 24 bytes, not 32.
 fn field_decls(g: G, sn: Str, fs: [Fld]) -> Str:
   var parts: [Str] = []
-  for f in fs:
-    if sn != "" and is_n32(g, sn, f.name): parts.push("int32_t " + cf(f.name) + ";")
-    else: parts.push(ct(g, f.ty) + " " + cf(f.name) + ";")
+  for want in [8, 4, 1]:
+    for f in fs:
+      var a = 4
+      if not (sn != "" and is_n32(g, sn, f.name)): a = c_align(g, f.ty)
+      if a != want: continue
+      if sn != "" and is_n32(g, sn, f.name): parts.push("int32_t " + cf(f.name) + ";")
+      else: parts.push(ct(g, f.ty) + " " + cf(f.name) + ";")
   return join(parts, " ")
 
 # The boxed variants, sorted by (enum name, variant index) like Python's sorted() of the pairs.
@@ -11395,7 +11593,46 @@ fn sk_index(key: Str) -> Int:
   let z = find_byte(key, 0, 0)
   return int(key[z + 1..key.len]) else 0
 
+# Which functions may run code on another thread (a par loop or spawn in them or in what they call,
+# or a call whose target isn't known here: a function value, an interface, a generic): a region (see
+# rgn_box) is only for a call that can't, since a node it made on another thread would be outside it.
+fn thread_scan(var g: G, items: [Node]):
+  var calls: {Str: [Str]} = {}
+  var found: {Str: Bool} = {}
+  for name, f in g.fns:
+    var own = true
+    var cs: [Str] = []
+    if f.item >= 0 and f.item < items.len and items[f.item].op != "extern":
+      own = thr_walk(g, items[f.item], &cs)
+    found[name] = own
+    calls[name] = cs
+  swap(&found, &g.thr)
+  var changed = true
+  while changed:
+    changed = false
+    for name, cs in calls:
+      if g.thr[name]: continue
+      for c in cs:
+        if g.thr.get(c, true):
+          g.thr[name] = true
+          changed = true
+          break
+
+fn thr_walk(g: G, e: Node, var cs: [Str]) -> Bool:
+  if (e.is_par and e.k == "range") or e.k == "spawn": return true
+  if e.k == "call" and e.kids.len > 0:
+    let c = e.kids[0]
+    if c.k == "name":
+      if c.name in g.fns: cs.push(c.name + "")
+      elif c.name in g.gfn_nodes or c.name in g.ifns or c.name in g.gifn_owner: return true
+    elif c.k == "field" and c.name in g.fns: cs.push(c.name + "")
+    elif c.k != "field": return true
+  for k in e.kids:
+    if thr_walk(g, k, &cs): return true
+  return false
+
 fn build(var g: G, items: [Node]) -> Str:
+  thread_scan(&g, items)
   let consts = gen_consts(&g, items)
   vf_prepare(&g, items)
   len_prepare(&g, items)
@@ -11492,7 +11729,10 @@ fn build(var g: G, items: [Node]) -> Str:
     out.push("typedef struct T_{k}_" + n + " T_{k}_" + n + ";")
   for t in g.types:
     let tk = tkind(g, t)
-    if tk == "list":
+    if tk == "opt" and opt_inline(g, t):
+      out.push("typedef struct " + ct(g, t) + " " + ct(g, t) + ";")
+      if is_scalar(inner_of(t)): out.push(opt_def(g, t))
+    elif tk == "list":
       out.push("typedef struct {{ " + ct(g, inner_of(t)) + " *data; int64_t len, cap; }} " + ct(g, t) + ";")
     elif tk == "shared":
       let sm = mg(g, inner_of(t))
@@ -11500,9 +11740,24 @@ fn build(var g: G, items: [Node]) -> Str:
     elif tk == "map":
       let m = mg(g, t)
       out.push("typedef struct ME_" + m + " ME_" + m + "; typedef struct {{ ME_" + m + " *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; }} " + m + ";")
+  # Plain-data types first (they contain only each other), each followed by its optional when that's
+  # kept in place, which the other types may hold.
+  var plain_opts: {Str: [Str]} = {}
+  for t in g.types:
+    if tkind(g, t) == "opt" and opt_inline(g, t) and not is_scalar(inner_of(t)):
+      let pk = inner_of(t)
+      if not (pk in plain_opts): plain_opts[pk] = []
+      plain_opts[pk].push(t + "")
+  var tdefs: [Str] = []
   for n in g.struct_order:
+    if is_copy(g, n): tdefs.push(n + "")
+  for n in g.struct_order:
+    if not is_copy(g, n): tdefs.push(n + "")
+  for n in tdefs:
     if n in g.structs:
       out.push("struct T_" + n + " {{ " + field_decls(g, n, g.structs[n].fields) + " }};")
+      if n in plain_opts:
+        for t in plain_opts[n]: out.push(opt_def(g, t))
     else:
       let nv = g.enums[n].variants.len
       for k in 0..nv:
@@ -11516,6 +11771,23 @@ fn build(var g: G, items: [Node]) -> Str:
       var u = ""
       if parts.len > 0: u = "union {{ " + join(parts, " ") + " }} u; "
       out.push("struct T_" + n + " {{ int32_t tag; " + u + "}};")
+      if n in plain_opts:
+        for t in plain_opts[n]: out.push(opt_def(g, t))
+  # Every node type's free list (box.c) and the drops' stack floor (VU_NEST) in one thread-local: on
+  # macOS each thread-local's address is a call, and a drop needs both.
+  var tl = ["uintptr_t floor;"]
+  for key in boxed:
+    let bx = "{sk_index(key)}_" + sk_name(key)
+    out.push("struct vu_fls_" + bx + " {{ T_" + bx + " *head; int64_t n, own; char *rcur, *rend; void *rchunks, *rfree; int ron; }};")
+    tl.push("struct vu_fls_" + bx + " fl_" + bx + ";")
+  for t in g.types:
+    if tkind(g, t) == "opt" and not opt_inline(g, t):
+      let bx = box_name(g, inner_of(t))
+      out.push("struct vu_fls_" + bx + " {{ " + ct(g, inner_of(t)) + " *head; int64_t n, own; char *rcur, *rend; void *rchunks, *rfree; int ron; }};")
+      tl.push("struct vu_fls_" + bx + " fl_" + bx + ";")
+  out.push("struct vu_tl_s {{ " + join(tl, " ") + " }};")
+  out.push("VU_G VU_TL struct vu_tl_s vu_tl;")
+  out.push("#define vu_drop_floor (vu_tl.floor)")
   for t in g.types:
     if tkind(g, t) == "shared":
       # a Shared value: its reference count, then the value, which no one changes until the last handle goes
@@ -11620,11 +11892,13 @@ fn build(var g: G, items: [Node]) -> Str:
     out.push("typedef struct {{ " + fl + " }} vu_sa_" + sname + ";")
     out.push("static void vu_se_" + sname + "(void *p) {{ vu_sa_" + sname + " a = *(vu_sa_" + sname + " *)p; free(p); (void)a; fn_" + sname + "(" + join(calls, ", ") + "); }}")
     out.push("static void vu_spawn_" + sname + "(int line" + decl + ") {{ vu_sa_" + sname + " *p = (vu_sa_" + sname + " *)vu_malloc(sizeof *p); " + join(sets, " ") + " vu_task_spawn(vu_se_" + sname + ", p, line); }}")
+  for bx, on in g.rgn_used: out.push("#define VU_RGNT_" + bx + " 1")
   for key in boxed:
     let bx = "{sk_index(key)}_" + sk_name(key)
     out.push(box_code(bx, "T_" + bx))
   for t in g.types:
     let tk = tkind(g, t)
+    if tk == "opt" and opt_inline(g, t): continue
     if tk == "opt": out.push(box_code(box_name(g, inner_of(t)), ct(g, inner_of(t))))
     elif tk == "list": out.push(list_code(mg(g, t), ct(g, t), ct(g, inner_of(t))))
     elif tk == "map":
@@ -11687,14 +11961,16 @@ fn build(var g: G, items: [Node]) -> Str:
       out.push("static void vu_memo_dropv_" + m + "(void *p) {{ vu_sh_" + svm + " *q = (vu_sh_" + svm + " *)p; drop_" + mg(g, "Shared[" + mv + "]") + "(&q); }}")
       out.push("static void drop_" + m + "(vu_memo **p) {{ vu_memo_release(p); }}")
       continue
-    if tk == "opt":
+    if tk == "opt" and opt_inline(g, t):
+      out.push("static void drop_" + m + "(" + m + " *p) {{ (void)p; }}")
+    elif tk == "opt":
       let it = inner_of(t)
       let x = box_name(g, it)
       let tx = ct(g, it)
       var inner = ""
       if not is_copy(g, it): inner = "drop_" + mg(g, it) + "(q); "
       out.push("static void vu_freenode_" + m + "(void *v, int64_t n) {{ (void)n; " + tx + " *q = (" + tx + " *)v; " + inner + "vu_release_" + x + "(q); }}")
-      out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; " + inner + "vu_release_" + x + "(q); vu_drop_depth--; }} else vu_defer(vu_freenode_" + m + ", q, 0); }}")
+      out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; VU_NEST({{ " + inner + "vu_release_" + x + "(q); }}, vu_freenode_" + m + ", q, 0); }}")
     else:
       let et = inner_of(t)
       let ec = ct(g, et)
@@ -11704,7 +11980,7 @@ fn build(var g: G, items: [Node]) -> Str:
         continue
       out.push("static void vu_dropitems_" + m + "(" + ec + " *d, int64_t n) {{ for (int64_t i = 0; i < n; i++) " + drop_code(g, et, "d[i]") + " }}")
       out.push("static void vu_freeitems_" + m + "(void *v, int64_t n) {{ vu_dropitems_" + m + "((" + ec + " *)v, n); free(v); }}")
-      out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ if (!p->data) return; if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; vu_dropitems_" + m + "(p->data, p->len); vu_lfree(p->data, (size_t)p->cap * sizeof(" + ec + ")); vu_drop_depth--; }} else vu_defer(vu_freeitems_" + m + ", p->data, p->len); }}")
+      out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfree(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len); }}")
   for en in g.err_enums: out.push(etext(g, en))
   for jc in json_code(&g): out.push(jc)
   # Everything after the entry points is user code under #line directives, so they come first.
@@ -15079,19 +15355,6 @@ fn rt_runtime() -> Str:
   s += "/* printf prints a NaN with its sign bit set as \"-nan\"; Python prints every NaN as \"nan\". */\n"
   s += "static inline double vu_nan_plain(double v) {{ return isnan(v) ? __builtin_nan(\"\") : v; }}\n"
   s += "static void *vu_malloc(size_t n) {{ void *p = malloc(n); if (!p) vu_oom(); return p; }}\n"
-  s += "/* Each thread carves tree nodes from its own blocks and keeps its own free lists, so no locking is needed. */\n"
-  s += "VU_G VU_TL char *vu_cur, *vu_end;\n"
-  s += "static void *vu_bump(size_t n) {{\n"
-  s += "    n = (n + 15) & ~(size_t)15;\n"
-  s += "    if (!vu_cur || (size_t)(vu_end - vu_cur) < n) {{\n"
-  s += "        size_t c = n > ((size_t)1 << 20) ? n : ((size_t)1 << 20);\n"
-  s += "        vu_cur = (char *)vu_malloc(c);\n"
-  s += "        vu_end = vu_cur + c;\n"
-  s += "    }}\n"
-  s += "    void *p = vu_cur;\n"
-  s += "    vu_cur += n;\n"
-  s += "    return p;\n"
-  s += "}}\n"
   s += "#if defined(__SANITIZE_ADDRESS__) && !defined(VU_MALLOC)\n"
   s += "#include <sanitizer/asan_interface.h>\n"
   s += "#define VU_POISON(p, n) ASAN_POISON_MEMORY_REGION((p), (n))\n"
@@ -15100,6 +15363,31 @@ fn rt_runtime() -> Str:
   s += "#define VU_POISON(p, n) ((void)0)\n"
   s += "#define VU_UNPOISON(p, n) ((void)0)\n"
   s += "#endif\n"
+  s += "/* Each thread carves tree nodes from its own blocks and keeps its own free lists, so no locking is needed. */\n"
+  s += "VU_G VU_TL char *vu_cur, *vu_end;\n"
+  s += "VU_G VU_TL void *vu_rspare;   /* regions' chunks no region uses (see vu_rgn below): carved here first */\n"
+  s += "#define VU_RCHUNK ((size_t)1 << 16)\n"
+  s += "/* n bytes aligned to al (a power of two, at least 8): a node of 24 bytes takes 24, not 32 */\n"
+  s += "static void *vu_bump(size_t n, size_t al) {{\n"
+  s += "    n = (n + al - 1) & ~(al - 1);\n"
+  s += "    if (vu_cur) vu_cur = (char *)(((uintptr_t)vu_cur + al - 1) & ~(uintptr_t)(al - 1));\n"
+  s += "    if (!vu_cur || vu_cur > vu_end || (size_t)(vu_end - vu_cur) < n) {{\n"
+  s += "        if (vu_rspare && n <= VU_RCHUNK - 16) {{\n"
+  s += "            char *s = (char *)vu_rspare;\n"
+  s += "            VU_UNPOISON(s, VU_RCHUNK);\n"
+  s += "            memcpy(&vu_rspare, s, sizeof(void *));\n"
+  s += "            vu_cur = s + 16;\n"
+  s += "            vu_end = s + VU_RCHUNK;\n"
+  s += "        }} else {{\n"
+  s += "            size_t c = n > ((size_t)1 << 20) ? n : ((size_t)1 << 20);\n"
+  s += "            vu_cur = (char *)vu_malloc(c);\n"
+  s += "            vu_end = vu_cur + c;\n"
+  s += "        }}\n"
+  s += "    }}\n"
+  s += "    void *p = vu_cur;\n"
+  s += "    vu_cur += n;\n"
+  s += "    return p;\n"
+  s += "}}\n"
   s += "/* another handle to a Shared value (its count is atomic: handles live on any thread) */\n"
   s += "#define VU_SHUP(p) ({{ __typeof__(p) vu_shq_ = (p); __atomic_add_fetch(&vu_shq_->refs, 1, __ATOMIC_RELAXED); vu_shq_; }})\n"
   s += "/* a Shared value's value, writable: only while this is its only handle (no other task can see it) */\n"
@@ -15221,6 +15509,60 @@ fn rt_runtime() -> Str:
   s += "#endif\n"
   s += "    free(p);\n"
   s += "}}\n"
+  s += "/* Regions. A call whose arguments are plain values and whose result, a tree of one node type, is\n"
+  s += "   only lent to another call (check(make(d))) builds that whole tree while a region is on for its node\n"
+  s += "   type: its nodes are carved in order from chunks of their own, and when the lent value's drop comes,\n"
+  s += "   the chunks go back at once instead of every node being visited and freed. That is sound because such\n"
+  s += "   a call can reach no node made before it (no argument holds one, and Vu has no globals): every node\n"
+  s += "   it makes is in its result or freed before it returns (onto the region's own free list), and a lent\n"
+  s += "   value isn't changed. The call can't start a par loop or a task (the compiler checks what it calls),\n"
+  s += "   and programs with tasks don't use regions at all (a task waiting inside such a call would let another\n"
+  s += "   task on its thread allocate into the region); --malloc and --profile builds don't either. Each thread\n"
+  s += "   has its own regions and spare chunks. */\n"
+  s += "#if !defined(VU_MT) && !defined(VU_PROF) && !defined(VU_MALLOC)\n"
+  s += "#define VU_RGN 1\n"
+  s += "#endif\n"
+  s += "typedef struct {{ char *cur, *end; void *chunks, *free; int on; }} vu_rgn;\n"
+  s += "/* A chunk with room for at least need bytes: its first word links the region's chunks, its second\n"
+  s += "   says its size, and nodes start 16 bytes in. */\n"
+  s += "__attribute__((noinline)) static void vu_rgn_more(char **cur, char **end, void **chunks, size_t need) {{\n"
+  s += "    char *c;\n"
+  s += "    size_t sz = VU_RCHUNK;\n"
+  s += "    if (need + 16 > sz) {{ sz = need + 16; c = (char *)vu_malloc(sz); }}\n"
+  s += "    else if (vu_rspare) {{ c = (char *)vu_rspare; VU_UNPOISON(c, sz); memcpy(&vu_rspare, c, sizeof(void *)); }}\n"
+  s += "    else c = (char *)vu_malloc(sz);\n"
+  s += "    memcpy(c, chunks, sizeof(void *));\n"
+  s += "    memcpy(c + sizeof(void *), &sz, sizeof(size_t));\n"
+  s += "    *chunks = c;\n"
+  s += "    *cur = c + 16;\n"
+  s += "    *end = c + sz;\n"
+  s += "}}\n"
+  s += "/* The lent value's drop: its region's chunks back to the spare list (bigger ones to free). */\n"
+  s += "static void vu_rgn_free(vu_rgn *r) {{\n"
+  s += "    char *c = (char *)r->chunks;\n"
+  s += "    while (c) {{\n"
+  s += "        char *next;\n"
+  s += "        size_t sz;\n"
+  s += "        memcpy(&next, c, sizeof(void *));\n"
+  s += "        memcpy(&sz, c + sizeof(void *), sizeof(size_t));\n"
+  s += "        if (sz == VU_RCHUNK) {{ memcpy(c, &vu_rspare, sizeof(void *)); vu_rspare = c; VU_POISON(c + sizeof(void *), sz - sizeof(void *)); }}\n"
+  s += "        else free(c);\n"
+  s += "        c = next;\n"
+  s += "    }}\n"
+  s += "    r->chunks = NULL;\n"
+  s += "}}\n"
+  s += "#ifdef VU_RGN\n"
+  s += "#define VU_RGN_ON(X, r) vu_rgn r; vu_rgn_on_##X(&r)\n"
+  s += "#define VU_RGN_OFF(X, r) vu_rgn_off_##X(&r)\n"
+  s += "#define VU_RGN_DROP(r, d) vu_rgn_free(&r)\n"
+  s += "#else\n"
+  s += "#define VU_RGN_ON(X, r) ((void)0)\n"
+  s += "#define VU_RGN_OFF(X, r) ((void)0)\n"
+  s += "#define VU_RGN_DROP(r, d) d\n"
+  s += "#endif\n"
+  s += "/* An interface value's payload of type T: a buffer of its size rounded up to 8 bytes, which the free\n"
+  s += "   lists above keep (a value's drop, in its type's table, frees it with vu_lfree). */\n"
+  s += "#define VU_DYNSZ(T) ((sizeof(T) + 7) & ~(size_t)7)\n"
   s += "/* A buffer of nb bytes in place of p (ob bytes, used of them in use, kept): realloc when neither is\n"
   s += "   a size the free lists keep. */\n"
   s += "static void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {{\n"
@@ -15411,6 +15753,32 @@ fn rt_runtime() -> Str:
   s += "/* Shallow nesting is freed by direct calls (fast); past this depth the to-do list takes over. */\n"
   s += "#define VU_MAX_DROP_DEPTH 1000\n"
   s += "VU_G VU_TL int vu_drop_depth;\n"
+  s += "/* The drops the compiler writes (tree nodes, lists of owned values, interface values) measure their\n"
+  s += "   nesting by the stack instead of counting it: the outermost one notes where the stack may go down to\n"
+  s += "   (VU_DROP_BYTES below it), and the nested ones only compare the stack pointer with that, so freeing a\n"
+  s += "   tree stores nothing per level (a counter kept in memory was a third of binary-trees' time). Past it,\n"
+  s += "   the to-do list takes over as above. */\n"
+  s += "#define VU_DROP_BYTES ((uintptr_t)64 << 10)\n"
+  s += "#if (defined(__x86_64__) || defined(__aarch64__)) && !defined(VU_WASI)\n"
+  s += "/* vu_drop_floor: 0 when no drop is running on this thread; a field of vu_tl, the thread-local the\n"
+  s += "   compiler declares with the node types' free lists (see box.c) */\n"
+  s += "#if defined(__x86_64__)\n"
+  s += "#define VU_SP(s) __asm__(\"mov %%rsp, %0\" : \"=r\"(s))\n"
+  s += "#else\n"
+  s += "#define VU_SP(s) __asm__(\"mov %0, sp\" : \"=r\"(s))\n"
+  s += "#endif\n"
+  s += "#define VU_NEST(body, fn, p, n) do {{ \\\n"
+  s += "    uintptr_t vu_f_ = vu_drop_floor, vu_sp_; VU_SP(vu_sp_); \\\n"
+  s += "    if (__builtin_expect(vu_sp_ > vu_f_, 1)) {{ \\\n"
+  s += "        if (!vu_f_) vu_drop_floor = vu_sp_ - VU_DROP_BYTES; \\\n"
+  s += "        body; \\\n"
+  s += "        if (!vu_f_) vu_drop_floor = 0; \\\n"
+  s += "    }} else vu_defer(fn, p, n); }} while (0)\n"
+  s += "#else\n"
+  s += "#define VU_NEST(body, fn, p, n) do {{ \\\n"
+  s += "    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; body; vu_drop_depth--; }} \\\n"
+  s += "    else vu_defer(fn, p, n); }} while (0)\n"
+  s += "#endif\n"
   s += "__attribute__((noinline, cold)) static void vu_defer(void (*fn)(void *, int64_t), void *p, int64_t n) {{\n"
   s += "    if (!vu_jobs) {{ vu_jobs = vu_jobs_small; vu_capjobs = 64; }}\n"
   s += "    if (vu_njobs == vu_capjobs) {{\n"
@@ -26505,8 +26873,16 @@ fn new_app_readme(name: Str) -> Str:
 fn box_code(x: Str, t: Str) -> Str:
   var s = ""
   s += "#define VU_NODE_{x} (sizeof({t}) < 2 * sizeof(void *) ? 2 * sizeof(void *) : sizeof({t}))\n"
-  s += "VU_G VU_TL {t} *vu_free_{x};\n"
-  s += "VU_G VU_TL int64_t vu_nfree_{x};   /* how many are on it (counted with several threads) */\n"
+  s += "/* This thread's free list: its first node, how many are on it, and (with several threads) how many\n"
+  s += "   nodes this thread holds, alive or on the list: those it carved or took from the shared pool, less\n"
+  s += "   those it gave back (own). In one thread-local, as on macOS each one's address is a call. A thread\n"
+  s += "   gives its list to the shared pool once it holds more than 4 * VU_TAKE nodes and more than it owns:\n"
+  s += "   nodes made on other threads (a task that receives values) go back, while a thread that frees the\n"
+  s += "   trees it made (par workers building and dropping their own) keeps them for its next ones instead of\n"
+  s += "   handing them over and taking them back VU_TAKE at a time. (The counts change only on the slow paths.) */\n"
+  s += "/* (struct vu_fls_{x} {{ {t} *head; int64_t n, own; }}, a field of vu_tl: the compiler declares them\n"
+  s += "   all in that one thread-local, with the drops' stack floor, so a drop finds both with one lookup) */\n"
+  s += "#define vu_fl_{x} (vu_tl.fl_{x})\n"
   s += "/* Free nodes shared between threads (see vu_share_free): chunks, each a whole free list whose first\n"
   s += "   node links the next chunk in its second word. */\n"
   s += "VU_G void *vu_chunks_{x};\n"
@@ -26540,13 +26916,14 @@ fn box_code(x: Str, t: Str) -> Str:
   s += "            next_chunk = rest;\n"
   s += "        }}\n"
   s += "        __atomic_store_n(&vu_chunks_{x}, next_chunk, __ATOMIC_RELAXED);\n"
-  s += "        vu_free_{x} = ({t} *)c;\n"
-  s += "        vu_nfree_{x} = VU_TAKE;   /* (at most; it only decides when to give some back) */\n"
+  s += "        vu_fl_{x}.head = ({t} *)c;\n"
+  s += "        vu_fl_{x}.n = VU_TAKE;   /* (at most; it only decides when to give some back) */\n"
+  s += "        vu_fl_{x}.own += VU_TAKE;\n"
   s += "    }}\n"
   s += "    pthread_mutex_unlock(&vu_chunks_lock_{x});\n"
   s += "}}\n"
   s += "static void vu_give_chunk_{x}(void) {{\n"
-  s += "    char *c = (char *)vu_free_{x};\n"
+  s += "    char *c = (char *)vu_fl_{x}.head;\n"
   s += "    if (!c) return;\n"
   s += "    pthread_mutex_lock(&vu_chunks_lock_{x});\n"
   s += "    VU_UNPOISON(c + sizeof(void *), sizeof(void *));\n"
@@ -26554,29 +26931,67 @@ fn box_code(x: Str, t: Str) -> Str:
   s += "    VU_POISON(c + sizeof(void *), sizeof(void *));\n"
   s += "    __atomic_store_n(&vu_chunks_{x}, (void *)c, __ATOMIC_RELAXED);\n"
   s += "    pthread_mutex_unlock(&vu_chunks_lock_{x});\n"
-  s += "    vu_free_{x} = NULL;\n"
-  s += "    vu_nfree_{x} = 0;\n"
+  s += "    vu_fl_{x}.own -= vu_fl_{x}.n;\n"
+  s += "    vu_fl_{x}.head = NULL;\n"
+  s += "    vu_fl_{x}.n = 0;\n"
   s += "}}\n"
   s += "VU_G vu_pool vu_pool_{x} VU_GI({{ vu_give_chunk_{x}, NULL }});\n"
   s += "#ifndef VU_PART\n"
   s += "__attribute__((constructor)) static void vu_pool_init_{x}(void) {{ vu_pool_{x}.next = vu_pools; vu_pools = &vu_pool_{x}; }}\n"
   s += "#endif\n"
+  s += "#define VU_RNODE_{x} ((VU_NODE_{x} + 7) & ~(size_t)7)\n"
+  s += "#if defined(VU_RGN) && defined(VU_RGNT_{x})\n"
+  s += "/* A region for this node type (see vu_rgn in the runtime): on, until the call it's for returns, the\n"
+  s += "   one it interrupts (a nested one) saved in r; then off again, its chunks kept in r for the drop. */\n"
+  s += "static inline void vu_rgn_on_{x}(vu_rgn *r) {{\n"
+  s += "    struct vu_fls_{x} *fl = &vu_fl_{x};\n"
+  s += "    *r = (vu_rgn){{fl->rcur, fl->rend, fl->rchunks, fl->rfree, fl->ron}};\n"
+  s += "    fl->rcur = fl->rend = NULL;\n"
+  s += "    fl->rchunks = fl->rfree = NULL;\n"
+  s += "    fl->ron = 1;\n"
+  s += "}}\n"
+  s += "static inline void vu_rgn_off_{x}(vu_rgn *r) {{\n"
+  s += "    struct vu_fls_{x} *fl = &vu_fl_{x};\n"
+  s += "    void *mine = fl->rchunks;\n"
+  s += "    fl->rcur = r->cur; fl->rend = r->end; fl->rchunks = r->chunks; fl->rfree = r->free; fl->ron = r->on;\n"
+  s += "    r->chunks = mine;\n"
+  s += "}}\n"
+  s += "#endif\n"
   s += "static inline {t} *vu_box_{x}({t} v) {{\n"
   s += "#ifdef VU_MALLOC\n"
   s += "    {t} *p = ({t} *)vu_malloc(sizeof({t}));\n"
   s += "#else\n"
-  s += "#if defined(_OPENMP) || defined(VU_MT)\n"
-  s += "    if (!vu_free_{x} && __atomic_load_n(&vu_chunks_{x}, __ATOMIC_RELAXED)) vu_take_chunk_{x}();\n"
+  s += "    struct vu_fls_{x} *fl = &vu_fl_{x};\n"
+  s += "#if defined(VU_RGN) && defined(VU_RGNT_{x})\n"
+  s += "    if (fl->ron) {{\n"
+  s += "        {t} *q = ({t} *)fl->rfree;\n"
+  s += "        if (q) {{ VU_UNPOISON(q, VU_NODE_{x}); memcpy(&fl->rfree, q, sizeof(void *)); }}\n"
+  s += "        else {{\n"
+  s += "            if ((size_t)(fl->rend - fl->rcur) < VU_RNODE_{x}) vu_rgn_more(&fl->rcur, &fl->rend, &fl->rchunks, VU_RNODE_{x});\n"
+  s += "            q = ({t} *)fl->rcur;\n"
+  s += "            fl->rcur += VU_RNODE_{x};\n"
+  s += "        }}\n"
+  s += "        *q = v;\n"
+  s += "        return q;\n"
+  s += "    }}\n"
   s += "#endif\n"
-  s += "    {t} *p = vu_free_{x};\n"
+  s += "#if defined(_OPENMP) || defined(VU_MT)\n"
+  s += "    if (!fl->head && __atomic_load_n(&vu_chunks_{x}, __ATOMIC_RELAXED)) vu_take_chunk_{x}();\n"
+  s += "#endif\n"
+  s += "    {t} *p = fl->head;\n"
   s += "    if (p) {{\n"
   s += "        VU_UNPOISON(p, VU_NODE_{x});\n"
-  s += "        memcpy(&vu_free_{x}, p, sizeof(void *));\n"
+  s += "        memcpy(&fl->head, p, sizeof(void *));\n"
   s += "#if defined(_OPENMP) || defined(VU_MT)\n"
-  s += "        vu_nfree_{x}--;\n"
+  s += "        fl->n--;\n"
   s += "#endif\n"
   s += "    }}\n"
-  s += "    else p = ({t} *)vu_bump(VU_NODE_{x});\n"
+  s += "    else {{\n"
+  s += "        p = ({t} *)vu_bump(VU_NODE_{x}, _Alignof({t}) > 8 ? _Alignof({t}) : 8);\n"
+  s += "#if defined(_OPENMP) || defined(VU_MT)\n"
+  s += "        fl->own++;\n"
+  s += "#endif\n"
+  s += "    }}\n"
   s += "#endif\n"
   s += "    *p = v;\n"
   s += "    return p;\n"
@@ -26585,13 +27000,18 @@ fn box_code(x: Str, t: Str) -> Str:
   s += "#ifdef VU_MALLOC\n"
   s += "    free(p);\n"
   s += "#else\n"
-  s += "    memcpy(p, &vu_free_{x}, sizeof(void *));\n"
-  s += "    vu_free_{x} = p;\n"
+  s += "    struct vu_fls_{x} *fl = &vu_fl_{x};\n"
+  s += "#if defined(VU_RGN) && defined(VU_RGNT_{x})\n"
+  s += "    /* (freed while its region is on: made in it, since nothing older is reachable then) */\n"
+  s += "    if (fl->ron) {{ memcpy(p, &fl->rfree, sizeof(void *)); fl->rfree = p; VU_POISON(p, VU_NODE_{x}); return; }}\n"
+  s += "#endif\n"
+  s += "    memcpy(p, &fl->head, sizeof(void *));\n"
+  s += "    fl->head = p;\n"
   s += "    VU_POISON(p, VU_NODE_{x});   /* any later access to this freed node is reported */\n"
   s += "#if defined(_OPENMP) || defined(VU_MT)\n"
   s += "    /* nodes made on other threads and freed here (a task receiving values from another thread)\n"
   s += "       would pile up on this list: past a limit the list goes to the shared pool */\n"
-  s += "    if (++vu_nfree_{x} >= 4 * VU_TAKE) vu_give_chunk_{x}();\n"
+  s += "    if (++fl->n >= 4 * VU_TAKE && fl->n > fl->own) vu_give_chunk_{x}();\n"
   s += "#endif\n"
   s += "#endif\n"
   s += "}}"

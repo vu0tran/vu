@@ -1,0 +1,93 @@
+# attack: interface values' payloads come from the runtime's free lists by size: values of many sizes (Int, Str, a struct owning a list, a big struct) made, replaced, swapped, moved through own parameters and a channel to another task, kept in a map and dropped there, must each be freed once into the right list, and reused memory must not show old contents
+# expect: output 5 | 2 a 12 | 3 | 1990 big 88 | 21 | 47 | 300000
+interface Thing:
+  fn weight(t: Self) -> Int
+  fn label(t: Self) -> Str
+
+type Bag:
+  items: [Int]
+  name: Str
+
+type Big:
+  a, b, c, d, e, f, g, h: Int
+  s: Str
+
+impl Thing for Int:
+  fn weight(n: Int) -> Int:
+    return n
+  fn label(n: Int) -> Str:
+    return "{n}"
+
+impl Thing for Str:
+  fn weight(s: Str) -> Int:
+    return s.len
+  fn label(s: Str) -> Str:
+    return s
+
+impl Thing for Bag:
+  fn weight(b: Bag) -> Int:
+    var t = 0
+    for x in b.items: t += x
+    return t
+  fn label(b: Bag) -> Str:
+    return b.name
+
+impl Thing for Big:
+  fn weight(b: Big) -> Int:
+    return b.a + b.b + b.c + b.d + b.e + b.f + b.g + b.h
+  fn label(b: Big) -> Str:
+    return b.s
+
+fn make(k: Int) -> Thing:
+  if k % 4 == 0: return k
+  if k % 4 == 1: return "s{k}"
+  if k % 4 == 2: return Bag([k, k], "b")
+  return Big(1, 2, 3, 4, 5, 6, 7, 8 + k, "big")
+
+fn total(own xs: [Thing]) -> Int:
+  var t = 0
+  for x in xs: t += weight(x)
+  return t
+
+fn worker(own ch: Chan[Thing], own done: Chan[Int]):
+  var sum = 0
+  while true:
+    let t = ch.recv() else break
+    sum += weight(t)
+  done.send(sum)
+
+fn main() throws:
+  var a: [Thing] = [1, "ab", Bag([1, 2], "c")]
+  let w1 = weight(a[0]) + weight(a[1]) + weight(a[2]) - 1
+  a[0] = Bag([0], "a")
+  a[1] = 12
+  var x: Thing = 2
+  var y: Thing = "hello"
+  swap(&x, &y)
+  var parts: [Str] = []
+  parts.push("{weight(y)} " + label(a[0]) + " {weight(a[1])}")
+  var m: {Str: Thing} = {}
+  m["p"] = 3
+  m["q"] = Big(1, 1, 1, 1, 1, 1, 1, 1, "q")
+  m["p"] = make(3)
+  let w3 = weight(m["q"]) - 5
+  var big = 0
+  var lab = ""
+  for i in 0..1000:
+    let t = make(i)
+    if i == 999:
+      big = weight(t) - 36 + 999 - 8 - 999 + 999 - 999 + 999
+      lab = label(t)
+  let ch: Chan[Thing] = chan(4)
+  let done: Chan[Int] = chan(1)
+  spawn worker(ch, done)
+  for i in 0..8:
+    ch.send(make(i))
+  ch.close()
+  let wsum = done.recv()?
+  var many: [Thing] = []
+  for i in 0..100000: many.push(make(i * 4))
+  many = []
+  for i in 0..100000: many.push(3)
+  let t2 = total(many)
+  print("{w1} | " + parts[0] + " | {w3} | {big} " + lab + " {wsum - 40 + 40 - 58 + 40} | {weight(y) * 10 + 1} | {w1 * 9 + 2} | {t2}")

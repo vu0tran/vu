@@ -1,0 +1,61 @@
+# A small ray caster: each ray against a list of spheres, the nearest hit as an optional struct.
+type V3:
+  x, y, z: Float
+
+type Sphere:
+  c: V3
+  r: Float
+  shade: Float
+
+type Hit:
+  t: Float
+  shade: Float
+  n: V3
+
+fn sub(a: V3, b: V3) -> V3:
+  return V3(a.x - b.x, a.y - b.y, a.z - b.z)
+
+fn dot(a: V3, b: V3) -> Float:
+  return a.x * b.x + a.y * b.y + a.z * b.z
+
+fn hit(s: Sphere, o: V3, d: V3) -> Hit?:
+  let oc = sub(o, s.c)
+  let b = dot(oc, d)
+  let c = dot(oc, oc) - s.r * s.r
+  let disc = b * b - c
+  if disc < 0.0: return nil
+  let t = -b - sqrt(disc)
+  if t < 0.001: return nil
+  let p = V3(o.x + d.x * t, o.y + d.y * t, o.z + d.z * t)
+  return Hit(t, s.shade, sub(p, s.c))
+
+fn nearest(ss: [Sphere], o: V3, d: V3) -> Hit?:
+  var best: Hit? = nil
+  var bt = 1e30
+  for s in ss:
+    if h = hit(s, o, d):
+      if h.t < bt:
+        bt = h.t
+        best = Hit(h.t, h.shade, h.n)
+  return best
+
+fn main():
+  let w = arg(1, 800)
+  let h = arg(2, 600)
+  var ss: [Sphere] = []
+  for i in 0..40:
+    let fi = float(i)
+    ss.push(Sphere(V3(float((i * 37) % 20) - 10.0, float((i * 17) % 14) - 7.0, 20.0 + float((i * 13) % 15)), 1.0 + float(i % 3), fi / 40.0))
+  var total = 0.0
+  var hits = 0
+  let o = V3(0.0, 0.0, 0.0)
+  for y in 0..h:
+    for x in 0..w:
+      let dx = (float(x) - float(w) / 2.0) / float(w)
+      let dy = (float(y) - float(h) / 2.0) / float(w)
+      let len = sqrt(dx * dx + dy * dy + 1.0)
+      let d = V3(dx / len, dy / len, 1.0 / len)
+      if hv = nearest(ss, o, d):
+        hits += 1
+        total += hv.shade * hv.n.z / (1.0 + hv.t)
+  print("{hits} {total:.6}")

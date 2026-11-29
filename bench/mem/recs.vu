@@ -1,0 +1,51 @@
+# Lists of records that own a list: build, transform into new lists (moving or rebuilding records), filter, sum.
+type Rec:
+  id: Int
+  score: Float
+  tags: [Int]
+
+fn make(n: Int, seed: Int) -> [Rec]:
+  var out: [Rec] = []
+  var x = seed
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    var tags: [Int] = []
+    for t in 0..(x >>> 60) + 1: tags.push((x >>> (t * 3)) & 1023)
+    out.push(Rec(i, float((x >>> 40) % 1000) / 10.0, tags))
+  return out
+
+# a new list of new records: every tag doubled, the score scaled
+fn bump(rs: [Rec]) -> [Rec]:
+  var out: [Rec] = []
+  for r in rs:
+    var tags: [Int] = []
+    for t in r.tags: tags.push(t * 2)
+    out.push(Rec(r.id, r.score * 1.5, tags))
+  return out
+
+# keep the records with an even first tag (moving them)
+fn keep_even(own rs: [Rec]) -> [Rec]:
+  var out: [Rec] = []
+  var all = rs
+  while all.len > 0:
+    let r = all.pop()
+    if r.tags[0] % 4 == 0: out.push(r)
+  return out
+
+fn total(rs: [Rec]) -> Int:
+  var s = 0
+  for r in rs:
+    s += r.id + int(r.score)
+    for t in r.tags: s += t
+  return s
+
+fn main():
+  let n = arg(1, 200000)
+  let rounds = arg(2, 10)
+  var sum = 0
+  for k in 0..rounds:
+    let a = make(n, k)
+    let b = bump(a)
+    let c = keep_even(b)
+    sum += total(a) + total(c) + c.len
+  print("{sum}")
