@@ -129,6 +129,11 @@ static bool vu_jdec_Int(vu_jp *j, int64_t *out) {
     if (!whole) { j->p = a; return vu_jfail(j, "expected a whole number"); }
     bool neg = *a == '-';
     uint64_t v = 0, lim = neg ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX;
+    if (j->p - (a + neg) <= 18) {   /* (18 digits can't overflow: no check per digit) */
+        for (const uint8_t *q = a + neg; q < j->p; q++) v = v * 10 + (uint64_t)(*q - '0');
+        *out = neg ? (int64_t)(0 - v) : (int64_t)v;
+        return true;
+    }
     for (const uint8_t *q = a + neg; q < j->p; q++) {
         uint64_t d = (uint64_t)(*q - '0');
         if (v > (lim - d) / 10) { j->p = a; return vu_jfail(j, "number too large for an Int"); }
