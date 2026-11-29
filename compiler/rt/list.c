@@ -31,7 +31,9 @@ static @@L@@ vu_sub_@@M@@(const @@L@@ *l, int64_t a, int64_t b, int line) {
     }
     return r;
 }
-static void vu_grow_@@M@@(@@L@@ *l) {
+/* (out of line: the push below is then small enough to inline into every loop; not marked cold, which
+   measured nsieve 7% slower: clang then stopped inlining the function that builds [true] * n) */
+__attribute__((noinline)) static void vu_grow_@@M@@(@@L@@ *l) {
     if (l->cap > (int64_t)(PTRDIFF_MAX / sizeof(@@E@@) / 2)) vu_oom();
     /* (4 elements first, at least 16 bytes: a size the free lists keep) */
     int64_t c = l->cap ? l->cap * 2 : sizeof(@@E@@) >= 4 ? 4 : (int64_t)(16 / (sizeof(@@E@@) ? sizeof(@@E@@) : 1));
@@ -60,15 +62,20 @@ static inline @@E@@ vu_pop_@@M@@(@@L@@ *l, int line) {
     if (__builtin_expect(l->len == 0, 0)) vu_fail(line, "pop() from an empty list");
     return l->data[--l->len];
 }
-static inline void vu_push_@@M@@(@@L@@ *l, @@E@@ v) {
-    if (l->len == l->cap) vu_grow_@@M@@(l);
+static inline __attribute__((always_inline)) void vu_push_@@M@@(@@L@@ *l, @@E@@ v) {
+    if (__builtin_expect(l->len == l->cap, 0)) vu_grow_@@M@@(l);
     l->data[l->len++] = v;
 }
 static @@L@@ vu_rep_@@M@@(@@L@@ src, int64_t n, int line) {
     @@L@@ r = {0};
     if (n > 0 && src.len > 0) {
-        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(@@E@@)))
-            vu_fail(line, "list of %lld x %lld elements is too large", (long long)src.len, (long long)n);
+        if (n > INT64_MAX / src.len || src.len * n > (int64_t)(PTRDIFF_MAX / sizeof(@@E@@))) {
+            /* (src freed first: with the push that built it inlined, nothing else may point to it
+               when the program stops, and LeakSanitizer would call it a leak) */
+            int64_t sl = src.len;
+            vu_lfree(src.data, (size_t)src.cap * sizeof(@@E@@));
+            vu_fail(line, "list of %lld x %lld elements is too large", (long long)sl, (long long)n);
+        }
         int64_t total = src.len * n;
         r.data = (@@E@@ *)vu_lalloc((size_t)total * sizeof(@@E@@));
         r.len = r.cap = total;

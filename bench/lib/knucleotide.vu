@@ -1,0 +1,33 @@
+# k-nucleotide (the Benchmarks Game's, single-threaded): count every k-length piece of the third
+# sequence of a FASTA file in a {Str: Int}, for k = 1, 2, 3, 4, 6, 12 and 18.
+#   knucleotide dna.fa
+type Freq:
+  k: Str
+  n: Int
+
+fn count(seq: Str, k: Int) -> {Str: Int}:
+  var m: {Str: Int} = {}
+  for i in 0..seq.len - k + 1:
+    let key = seq[i..i + k]
+    m[key] = m.get(key, 0) + 1
+  return m
+
+fn main(fs: Fs) throws:
+  let text = fs.read(arg(1, "dna.fa"))?
+  let at = text.find(">THREE")
+  let start = text.find("\n", at) + 1
+  var seq = ""
+  seq.reserve(text.len - start)
+  for line in text[start..text.len].split("\n"): seq += line
+  seq = seq.upper()
+  for k in 1..=2:
+    let m = count(seq, k)
+    var fq: [Freq] = []
+    for key, n in m: fq.push(Freq(key + "", n))
+    fq.sort(by: fn(a, b) => a.n > b.n or (a.n == b.n and a.k < b.k))
+    let total = float(seq.len - k + 1)
+    for f in fq: print("{f.k} {100.0 * float(f.n) / total:.3}")
+    print("")
+  for s in ["GGT", "GGTA", "GGTATT", "GGTATTTTAATT", "GGTATTTTAATTTATAGT"]:
+    let m = count(seq, s.len)
+    print("{m.get(s, 0)}\t{s}")

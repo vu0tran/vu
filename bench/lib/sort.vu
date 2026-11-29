@@ -1,0 +1,47 @@
+# sort: sort N pseudo-random Ints, N Strs and N structs (by a key, and by a comparison), plus an
+# already-sorted and a reversed list; print checksums.
+#   sort 1000000
+type Rec:
+  id: Int
+  score: Int
+  name: Str
+
+fn next(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s >>> 33
+
+fn sum_ints(xs: [Int]) -> Int:
+  var h = 0
+  for i in 0..xs.len: h = h *% 31 +% xs[i] *% (i + 1)
+  return h
+
+fn main():
+  let n = arg(1, 1000000)
+  var seed = 42
+  var ints: [Int] = []
+  for i in 0..n: ints.push(next(&seed) % 1000000000)
+  var a = ints[0..ints.len]
+  a.sort()
+  print("ints {sum_ints(a)} {a[0]} {a[n - 1]}")
+  a.sort(reverse: true)
+  print("reversed {sum_ints(a)}")
+  a.sort()
+  print("again {sum_ints(a)}")
+  var strs: [Str] = []
+  for i in 0..n: strs.push("k{next(&seed) % 100000000}")
+  strs.sort()
+  var h = 0
+  for i in 0..strs.len: h = h *% 31 +% strs[i].len *% (i + 1) +% int(strs[i][strs[i].len - 1])
+  print("strs {h} {strs[0]} {strs[n - 1]}")
+  var recs: [Rec] = []
+  for i in 0..n:
+    let sc = next(&seed) % 1000
+    recs.push(Rec(i, sc, "n{next(&seed) % 50000}"))
+  recs.sort(key: fn(r) => r.score)
+  h = 0
+  for i in 0..recs.len: h = h *% 31 +% recs[i].id
+  print("by score {h}")
+  recs.sort(by: fn(x, y) => x.name < y.name or (x.name == y.name and x.score > y.score))
+  h = 0
+  for i in 0..recs.len: h = h *% 31 +% recs[i].id
+  print("by name {h} {recs[0].name} {recs[n - 1].name}")

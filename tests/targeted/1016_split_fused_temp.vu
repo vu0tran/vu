@@ -1,0 +1,30 @@
+# attack: a fused split loop over a temporary text (a call's result, freed when the loop ends): a piece returned from inside it, a break and a continue that leave owned values in the body, and nested fused loops over the outer piece
+# expect: output gamma 2 6 ab|cd|ef
+fn text(n: Int) -> Str:
+  var parts: [Str] = []
+  for i in 0..n:
+    parts.push(["alpha", "beta", "gamma", "delta"][i % 4])
+  return ",".join(parts)
+
+fn find_g(n: Int) -> Str:
+  for x in text(n).split(","):
+    let owned = x + "!"
+    if owned.startswith("g"): return x
+  return "none"
+
+fn main():
+  var count = 0
+  for x in text(8).split(","):
+    let tmp = [x + "1", x + "2"]
+    if x == "beta": continue
+    if x == "delta": break
+    count += tmp.len / 2
+  var cells = 0
+  var joined: [Str] = []
+  for row in "a b;c d;e f".split(";"):
+    var r = ""
+    for cell in row.split():
+      cells += 1
+      r += cell
+    joined.push(r)
+  print("{find_g(5)} {count} {cells} {"|".join(joined)}")

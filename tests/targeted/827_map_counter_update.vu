@@ -1,0 +1,81 @@
+# attack: m[k] = m.get(k, d) + x is one lookup that adds k first; counts, order, removes, the switch to an index and regrowth must match two lookups
+# expect: output 4178 -531254 | 7 | 3 2 2 | 50:-49 | 2 | -7 | 4 | 1/1/1 | 61 3270 3
+fn main():
+  # Str keys through the 16-entry switch and several regrowths, with removes in between
+  var m: {Str: Int} = {}
+  var total = 0
+  for i in 0..30000:
+    let k = "w{(i * 7919) % 4200}"
+    m[k] = m.get(k, 0) + 1
+    if i % 97 == 0: m.remove("w{(i * 31) % 4200}")
+  var h = 0
+  for k, n in m:
+    h = h *% 31 +% n
+    total += n
+  print("{m.len} {h % 1000003} | " + "{m["w1"]} | " + "{inner()} | {neg()} | {fl()} | {lit()} | {idx()} | {fld()} | {ints()}")
+
+# a key that was removed starts again from the default, at the end of the order
+fn inner() -> Str:
+  var m: {Str: Int} = {}
+  m["a"] = m.get("a", 0) + 1
+  m["b"] = m.get("b", 0) + 1
+  m["a"] = m.get("a", 0) + 2
+  m.remove("b")
+  m["b"] = m.get("b", 1) + 1
+  m["c"] = m.get("c", 0) + 1
+  m["c"] = m.get("c", 0) + 1
+  var s = ""
+  for k, n in m: s += "{n} "
+  return s.strip()
+
+fn neg() -> Str:
+  var m: {Int: Int} = {}
+  let d = 49
+  let x = 1
+  m[50] = m.get(50, d) - x
+  m[50] = m.get(50, d) - x
+  m[50] = m.get(50, d) - x
+  m[50] = m.get(50, d) - x
+  m[50] = m.get(50, d) - 50
+  return "{50}:{m[50] - 44}"
+
+fn fl() -> Float:
+  var m: {Str: Float} = {}
+  let k = "x"
+  m[k] = m.get(k, 0.5) + 1.0
+  m[k] = m.get(k, 0.5) + 1.0
+  return m[k] - 0.5
+
+fn lit() -> Int:
+  var m: {Str: Int} = {}
+  m["k"] = m.get("k", -10) + 3
+  return m["k"]
+
+# list elements as keys
+fn idx() -> Int:
+  let f = ["a", "b", "a", "c"]
+  var m: {Str: Int} = {}
+  for i in 0..f.len:
+    m[f[i]] = m.get(f[i], 0) + i
+  return m["a"] + m["b"] * 0 + m.len - 1
+
+type P:
+  name: Str
+  n: Int
+
+fn fld() -> Str:
+  let ps = [P("a", 1), P("b", 2), P("a", 3)]
+  var m: {Str: Int} = {}
+  for p in ps: m[p.name] = m.get(p.name, 0) + 1
+  return "{m["a"] - 1}/{m["b"]}/{m.len - 1}"
+
+# Int keys, many of them, including ones far apart (2^40 steps) and negative ones
+fn ints() -> Str:
+  var m: {Int: Int} = {}
+  for i in 0..3000:
+    let k = (i % 61) * 1099511627776 - 30 * 1099511627776
+    m[k] = m.get(k, 0) + i
+  var mx = 0
+  for k, v in m:
+    if v > mx: mx = v
+  return "{m.len} {mx / 23} {m[-30 * 1099511627776] / 22000}"

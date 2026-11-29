@@ -890,6 +890,7 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
       if pa.name == "who" and pa.ty.endswith("Who") and n == params.len - 1:
         hint = ". Every route says who may call it, before the handler: web.Anyone, web.SignedIn(\"/login\") (or \"\" for 401) or web.Only(check)"
     err(g, e.line, disp(name) + "() takes {params.len} argument(s) (" + join(pl, ", ") + ") but got {n}" + hint)
+  if spawn_line == 0: split_args(&g, e, params)
   var args = call_args(&g, e, params, -1, 0)
   var pre: [Str] = []
   var post: [Str] = []
@@ -927,7 +928,81 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
     if g.par_on: ck = "vu_ffi_here("
     else: g.ffi_ck += 1
     return wrap(&g, pre, "(" + ck + g.extern_where[name] + "), fn_" + name + "(" + join(codes, ", ") + "))", post, ret)
+  let ks = kspec(&g, name, params, codes, pre)
+  if ks != "": return wrap(&g, pre, "fn_" + ks + "(" + join(codes, ", ") + ")", post, ret)
   return wrap(&g, pre, "fn_" + name + "(" + join(codes, ", ") + ")", post, ret)
+
+# Closure specialization. A call that passes a known C function to a read-only parameter of function
+# type (a closure written in the call, a named function, a `let` bound to one, or such a parameter of
+# the copy being generated) calls a copy of the function made for it, name__K<n>, in which a call
+# through that parameter names the known function, so the C compiler can inline it, as Rust's
+# compiler does by making a copy of a generic function for each closure's type. The value is passed
+# as before (its env is what the known function reads), so nothing else about the parameter changes.
+# Copies of a function aren't made from inside a copy of the same function (closures written in its
+# body are new in each copy, which would make copies without end), and there are at most 400.
+fn kspec(var g: G, name: Str, params: [Param], codes: [Str], pre: [Str]) -> Str:
+  if not (name in g.fns) or name == "main" or g.spec or g.index_on: return ""
+  var key = ""
+  var binds: [Str] = []
+  for i in 0..params.len:
+    if i >= codes.len: break
+    let pa = params[i]
+    if pa.is_var or pa.is_own or pa.is_const: continue
+    let k = tkind(g, pa.ty)
+    if k != "fn" and k != "lfn": continue
+    let sym = known_sym(g, codes[i], pre)
+    if sym == "": continue
+    key += "|{i}=" + sym
+    binds.push(pa.name + "=" + sym)
+  if key == "": return ""
+  let full = name + key
+  if full in g.kspecs: return g.kspecs[full] + ""
+  if g.cur_kbase == name or g.kspecs.len >= 400: return ""
+  let ks = name + "__K{g.kspecs.len + 1}"
+  g.kspecs[full] = ks + ""
+  g.kbase[ks] = name + ""
+  g.kbind[ks] = binds
+  let nf = FnInfo(copy_params(g.fns[name].params), g.fns[name].ret + "", g.fns[name].fails, g.fns[name].line, g.fns[name].item)
+  g.fns[ks] = nf
+  if name in g.fn_err: g.fn_err[ks] = g.fn_err[name] + ""
+  if name in g.fn_inst:
+    g.fn_inst[ks] = Inst(g.fn_inst[name].tmpl + "", copy_strs(g.fn_inst[name].args))
+    g.inst_line[ks] = g.inst_line.get(name, 0)
+  g.fn_queue.push(ks + "")
+  return ks
+
+# The C function a function value's code is known to hold, or "": a closure or named function written
+# there, a temporary in pre holding one, or a variable known to hold one.
+fn known_sym(g: G, code: Str, pre: [Str]) -> Str:
+  var c = code
+  let head = "vu_fn " + code + " = "
+  for p in pre:
+    if starts_with(p, head) and ends_with(p, ";"):
+      c = p[head.len..p.len - 1]
+      break
+  for v, sym in g.known:
+    if c == g.vars[v].cname and lookup(g, g.vars[v].name) == v: return sym + ""
+  return fn_sym(c)
+
+# The C function in a function value's code: ((vu_fn){(void (*)(void))SYM, env, drop}) as lambda_code
+# and fn_value write it, or an own closure's ({ ...; (vu_fn){(void (*)(void))SYM, ...}; }).
+fn fn_sym(c: Str) -> Str:
+  let mark = "(vu_fn){{(void (*)(void))"
+  var at = -1
+  if starts_with(c, "((vu_fn){{"): at = 1
+  elif starts_with(c, "({{ vu_env") and ends_with(c, "}}; }})"):
+    var i = find_sub(c, mark, 0)
+    while i >= 0:
+      at = i
+      i = find_sub(c, mark, i + 1)
+  if at < 0 or find_sub(c, mark, at) != at: return ""
+  var j = at + mark.len
+  let s0 = j
+  while j < c.len and is_name_char(c[j]): j += 1
+  if j >= c.len or c[j] != ',': return ""
+  let sym = c[s0..j]
+  if not (starts_with(sym, "vu_lam") or starts_with(sym, "vu_th_")): return ""
+  return sym
 
 # ---- built-ins
 
@@ -988,6 +1063,25 @@ fn fmt_one(var g: G, x: Node, spec: Node) -> CT:
     return CT("%" + width + "s", "vu_shortest(" + r.code + ", (char[40]){{0}})")
   if t == "Bool": return CT("%" + width + "s", "((" + r.code + ") ? \"true\" : \"false\")")
   return die_ct(g, x.line, "only numbers, Bool and Str can be put in a string, not " + tn(t))
+
+# The statement appending one interpolation to the Str tv, given fmt_one's printf conversion (spec)
+# and value: the runtime's writers, which write what printf would (vu_str_cat_intw and the rest).
+fn fmt_cat(tv: Str, spec: Str, val: Str) -> Str:
+  let kind = spec[spec.len - 1]
+  var i = 1
+  var zero = "false"
+  if spec[i] == '0':
+    zero = "true"
+    i += 1
+  let ws = i
+  while spec[i] >= '0' and spec[i] <= '9': i += 1
+  var w = spec[ws..i]
+  if w == "": w = "0"
+  if kind == 'f': return "vu_str_cat_fixed(&" + tv + ", " + val + ", " + spec[i + 1..spec.len - 1] + ", " + w + ", " + zero + ");"
+  if kind == 'x': return "vu_str_cat_hexw(&" + tv + ", " + val + ", " + w + ", " + zero + ");"
+  if kind == 's': return "vu_str_cat_padded(&" + tv + ", " + val + ", " + w + ");"
+  if spec == "%lld": return "vu_str_cat_int(&" + tv + ", " + val + ");"
+  return "vu_str_cat_intw(&" + tv + ", " + val + ", " + w + ", " + zero + ");"
 
 fn has_str_parts(var g: G, s: Node) -> Bool:
   for part in s.kids:
@@ -1192,13 +1286,8 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
 fn b_print(var g: G, e: Node) -> CT:
   nargs(g, e, 1, "print")
   let a = e.kids[1].kids[0]
-  var plain = a.k == "str"
-  if plain:
-    for part in a.kids:
-      if part.k == "text" and find_byte(part.v, 0, 0) >= 0: plain = false
-  if plain and not has_str_parts(&g, a):
-    let fp = fmt_parts(&g, e, "print")
-    return wrap(&g, fp.pre, "printf(" + cstr(fp.fmt + "\n") + prefixed(fp.vals, ", ") + ")", [], "~void")
+  # (an interpolation is built as a Str, without printf, on the stack, and written with its newline)
+  if a.k == "str" and not all_text(a): return str_build_to(&g, a, true)
   let b = bw_begin(&g, a, "")
   if b.ty != "Str": err(g, e.line, "print() takes a string; to show " + a_an(tn(b.ty)) + " x, write print(\"{{x}}\")")
   return bw_end(&g, a, b, "vu_print_ln((" + b.code + ").data, (" + b.code + ").len)", "~void")
@@ -1376,11 +1465,14 @@ fn sort_by(var g: G, e: Node, p: Place, by_at: Int) -> CT:
   let fv = tmp(&g)
   var drop = ""
   if not r.p.ok and tkind(g, r.ty) == "fn": drop = " vu_fn_drop(&" + fv + ");"
-  return CT("({{ vu_fn " + fv + " = " + r.code + "; vu_sort_by((" + p.code + ").data, (" + p.code + ").len, sizeof(" + ct(g, et) + "), vu_less_" + mg(g, ft) + ", &" + fv + ", " + rev + ");" + drop + " }})", "~void")
+  # (the sort is written out here, VU_SORT_BY in the runtime, so the comparison can be inlined)
+  var deref = ""
+  if by_value(g, et): deref = "*"
+  return CT("({{ vu_fn " + fv + " = " + r.code + "; VU_SORT_BY(" + ct(g, et) + ", (" + p.code + ").data, (" + p.code + ").len, " + rev + ", vu_call_" + mg(g, ft) + ", " + fv + ", " + deref + ");" + drop + " }})", "~void")
 
 # xs.sort(key: fn(x) => x.age): sorted by what the function gives for each element (an Int, Float,
-# Byte, Bool or Str), stable, any element type; reverse: true as well. The key is computed for each
-# comparison (twice): keep it cheap.
+# Byte, Bool or Str), stable, any element type; reverse: true as well. The key is computed once for
+# each element (vu_sort_key_num and vu_sort_key_str in the runtime).
 fn sort_key(var g: G, e: Node, p: Place, key_at: Int) -> CT:
   var rev = "0"
   for i in 1..e.kids.len:
@@ -1418,7 +1510,9 @@ fn sort_key(var g: G, e: Node, p: Place, key_at: Int) -> CT:
   let fv = tmp(&g)
   var drop = ""
   if temp and k == "fn": drop = " vu_fn_drop(&" + fv + ");"
-  return CT("({{ vu_fn " + fv + " = " + code + "; vu_sort_by((" + p.code + ").data, (" + p.code + ").len, sizeof(" + ct(g, et) + "), vu_keyless_" + mg(g, ft) + ", &" + fv + ", " + rev + ");" + drop + " }})", "~void")
+  var sorter = "vu_sort_key_num"
+  if f.ret == "Str": sorter = "vu_sort_key_str"
+  return CT("({{ vu_fn " + fv + " = " + code + "; " + sorter + "((" + p.code + ").data, (" + p.code + ").len, sizeof(" + ct(g, et) + "), vu_keyof_" + mg(g, ft) + ", &" + fv + ", " + rev + ");" + drop + " }})", "~void")
 
 fn mentions_name(e: Node, name: Str) -> Bool:
   if e.k == "name" and e.name == name: return true
@@ -1520,6 +1614,8 @@ fn text_method(var g: G, e: Node) -> CT:
     if want == 1: err(g, e.line, "s." + name + "(sub) takes one Str")
     err(g, e.line, "s.replace(old, new) takes two Str values")
   let recv = e.kids[0].kids[0]
+  let tm = e.kids[0].name
+  if tm == "find" or tm == "count" or tm == "is_alpha" or tm == "is_digit" or tm == "is_space" or tm == "is_alnum" or tm == "is_upper" or tm == "is_lower" or tm == "is_decimal" or tm == "char_count" or tm == "is_utf8": slice_view_ok(&g, recv, e)
   let b = bw_begin(&g, recv, "")
   if b.ty != "Str": err(g, e.line, "." + name + "() is a Str method; this is " + tn(b.ty))
   let rc = b.code
@@ -1578,12 +1674,14 @@ fn text_method(var g: G, e: Node) -> CT:
   let inner1 = bw_end(&g, a1, ab, inner2.code, inner2.ty)
   return bw_end(&g, recv, b, inner1.code, inner1.ty)
 
-fn split_code(var g: G, rc: Str, sep: Str, line: Int) -> CT:
+fn split_code(var g: G, rc: Str, sep: Str, line: Int, view: Bool) -> CT:
   let lt = reg(&g, "[Str]")
+  var next = "vu_split_next"
+  if view: next = "vu_split_view"   # (pieces pointing into the text: see split_views in stmts)
   let r = tmp(&g)
   let pos = tmp(&g)
   let piece = tmp(&g)
-  return CT("({{ " + ct(g, lt) + " " + r + " = {{0}}; int64_t " + pos + " = 0; vu_str " + piece + "; while (vu_split_next(&(" + rc + "), " + sep + ", &" + pos + ", &" + piece + ", {line})) vu_push_" + mg(g, lt) + "(&" + r + ", " + piece + "); " + r + "; }})", lt)
+  return CT("({{ " + ct(g, lt) + " " + r + " = {{0}}; int64_t " + pos + " = 0; vu_str " + piece + "; while (" + next + "(&(" + rc + "), " + sep + ", &" + pos + ", &" + piece + ", {line})) vu_push_" + mg(g, lt) + "(&" + r + ", " + piece + "); " + r + "; }})", lt)
 
 fn strip_code(name: Str, rc: Str, chars: Str) -> Str:
   var l = "1"
@@ -1608,6 +1706,7 @@ fn str_method(var g: G, e: Node) -> CT:
   let na = nargs_of(e)
   if na > 1 or (na == 0 and not optional): err(g, e.line, usage)
   let recv = e.kids[0].kids[0]
+  if name == "startswith" or name == "endswith": slice_view_ok(&g, recv, e)
   let b = bw_begin(&g, recv, "")
   if b.ty != "Str":
     if name == "join" and b.ty == "[Str]": err(g, e.line, "join is called on the separator, as in Python: \", \".join(items)")
@@ -1615,10 +1714,15 @@ fn str_method(var g: G, e: Node) -> CT:
   let rc = b.code
   if na == 0:
     if name == "split":
-      let sc = split_code(&g, rc, "NULL", e.line)
+      let sc = split_code(&g, rc, "NULL", e.line, e.id in g.split_views)
       return bw_end(&g, recv, b, sc.code, sc.ty)
+    # (a temporary is stripped in its own buffer)
+    if b.mode == 3: return CT(strip_code(name, rc, "NULL").replace("vu_strip(&(" + rc + ")", "vu_strip_take(" + b.gcode), "Str")
     return bw_end(&g, recv, b, strip_code(name, rc, "NULL"), "Str")
   let an = e.kids[1].kids[0]
+  if b.mode == 3 and (name == "strip" or name == "lstrip" or name == "rstrip") and an.k == "str" and all_text(an):
+    let lit = "&(vu_str){{(uint8_t *)" + cstr(text_of(an)) + ", {text_of(an).len}, 0}}"
+    return CT(strip_code(name, rc, lit).replace("vu_strip(&(" + rc + ")", "vu_strip_take(" + b.gcode), "Str")
   let ab = bw_begin(&g, an, "")
   let ac = ab.code
   var inner = CT("", "")
@@ -1628,7 +1732,7 @@ fn str_method(var g: G, e: Node) -> CT:
   else:
     if ab.ty != "Str": err(g, e.line, usage + ", not " + tn(ab.ty))
     if name == "split":
-      let sc = split_code(&g, rc, "&(" + ac + ")", e.line)
+      let sc = split_code(&g, rc, "&(" + ac + ")", e.line, e.id in g.split_views)
       inner = bw_end(&g, an, ab, sc.code, sc.ty)
     elif name == "startswith" or name == "endswith": inner = bw_end(&g, an, ab, "vu_" + name + "(&(" + rc + "), &(" + ac + "))", "Bool")
     else: inner = bw_end(&g, an, ab, strip_code(name, rc, "&(" + ac + ")"), "Str")
@@ -1746,7 +1850,7 @@ fn jenc(g: G, t: Str) -> Str:
   if k == "list":
     return head + "vu_jcat(o, \"[\", 1); for (int64_t i = 0; i < v->len; i++) {{ if (i) vu_jcat(o, \",\", 1); vu_jenc_" + mg(g, inner_of(t)) + "(o, &v->data[i]); }} vu_jcat(o, \"]\", 1); }}"
   if k == "map":
-    return head + "vu_jcat(o, \"{{\", 1); int64_t n = 0; for (int64_t i = 0; i < v->nents; i++) {{ if (!v->ents[i].live) continue; if (n++) vu_jcat(o, \",\", 1); vu_jenc_Str(o, &v->ents[i].key); vu_jcat(o, \":\", 1); vu_jenc_" + mg(g, map_val(t)) + "(o, &v->ents[i].val); }} vu_jcat(o, \"}}\", 1); }}"
+    return head + "vu_jcat(o, \"{{\", 1); int64_t n = 0; for (int64_t i = 0; i < v->nents; i++) {{ if (!vu_mlive_" + mg(g, t) + "(&v->ents[i])) continue; if (n++) vu_jcat(o, \",\", 1); vu_jenc_Str(o, &v->ents[i].key); vu_jcat(o, \":\", 1); vu_jenc_" + mg(g, map_val(t)) + "(o, &v->ents[i].val); }} vu_jcat(o, \"}}\", 1); }}"
   if k == "opt":
     return head + "if (!*v) vu_jcat(o, \"null\", 4); else vu_jenc_" + mg(g, inner_of(t)) + "(o, *v); }}"
   if k == "struct":
@@ -1818,7 +1922,7 @@ fn jdec(g: G, t: Str) -> Str:
     if wf.len == 1: verb = "is"
     plain_msg += " (" + with_fs + " " + verb + " written as an object, like {{\"" + wf[0] + "\": {{...}}}})"
   var helpers = ""
-  var body = "vu_jws(j); const uint8_t *a = j->p; (void)a; if (j->p < j->end && *j->p == '\"') {{ vu_str s = {{0}}; if (!vu_jdec_Str(j, &s)) return false; " + join(plain, " ") + " drop_Str(&s); j->p = a; return vu_jfail(j, " + cstr(plain_msg) + "); }} if (j->p >= j->end || *j->p != '{{') return vu_jfail(j, " + cstr("expected a variant of " + disp(t) + " (" + all_names + ")") + "); if (!vu_jobj_begin(j)) return false; vu_str key = {{0}}; int k = vu_jobj_next(j, true, &key); if (k <= 0) {{ if (k == 0) vu_jfail(j, \"expected a variant name\"); return false; }} "
+  var body = "vu_jws(j); const uint8_t *a = j->p; (void)a; if (j->p < j->end && *j->p == '\"') {{ vu_str s = {{0}}; if (!vu_jdec_Str(j, &s)) return false; " + join(plain, " ") + " drop_Str(&s); j->p = a; return vu_jfail(j, " + cstr(plain_msg) + "); }} if (j->p >= j->end || *j->p != '{{') return vu_jfail(j, " + cstr("expected a variant of " + disp(t) + " (" + all_names + ")") + "); if (!vu_jobj_begin(j)) return false; vu_str key = {{0}}; int k = vu_jobj_key(j, true, &key); if (k <= 0) {{ if (k == 0) vu_jfail(j, \"expected a variant name\"); return false; }} "
   for kk in 0..vs.len:
     let fs = vs[kk].fields
     if fs.len == 0: continue
@@ -1831,7 +1935,7 @@ fn jdec(g: G, t: Str) -> Str:
     helpers += "static bool vu_jdec_" + m + "_{kk}(vu_jp *j, " + c + " *out) {{ " + jdec_fields(g, "", fs, build) + " }}\n"
     var dr = ""
     if not is_copy(g, t): dr = drop_code(g, t, "(*out)")
-    body += "if (vu_jkey(&key, " + jlit(name) + ")) {{ drop_Str(&key); bool ok = vu_jdec_" + m + "_{kk}(j, out); if (!ok) {{ vu_jpath(j, " + jlit(name) + ", 0); return false; }} vu_str k2 = {{0}}; int e = vu_jobj_next(j, false, &k2); if (e != 0) {{ if (e > 0) {{ drop_Str(&k2); vu_jfail(j, \"expected one variant\"); }} " + dr + " *out = (T_" + t + "){{0}}; return false; }} return true; }} "
+    body += "if (vu_jkey(&key, " + jlit(name) + ")) {{ drop_Str(&key); bool ok = vu_jdec_" + m + "_{kk}(j, out); if (!ok) {{ vu_jpath(j, " + jlit(name) + ", 0); return false; }} vu_str k2 = {{0}}; int e = vu_jobj_key(j, false, &k2); if (e != 0) {{ if (e > 0) {{ drop_Str(&k2); vu_jfail(j, \"expected one variant\"); }} " + dr + " *out = (T_" + t + "){{0}}; return false; }} return true; }} "
   var last = "expected one of: " + all_names + ", as a string"
   if wf.len > 0: last = "expected one of: " + with_fs
   body += "drop_Str(&key); return vu_jfail(j, " + cstr(last) + "); }}"
@@ -1857,7 +1961,7 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str) -> Str:
     arms.push("if (vu_jkey(&key, " + jlit(f) + ")) {{ " + again + "if (!" + dec + "(j, &v{i})) {{ vu_jpath(j, " + jlit(f) + ", 0); drop_Str(&key); goto fail; }} s{i} = true; }}")
     if tkind(g, ft) != "opt": need.push("if (!s{i}) {{ vu_jfail(j, " + cstr("missing field '" + f + "'") + "); goto fail; }}")
   arms.push("if (!vu_jskip(j)) {{ drop_Str(&key); goto fail; }}")
-  return join(decl, " ") + " if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) {{ vu_str key = {{0}}; int k = vu_jobj_next(j, first, &key); if (k == 0) break; if (k < 0) goto fail; " + join(arms, " else ") + " drop_Str(&key); }} " + join(need, " ") + " " + build + " return true; fail: " + join(drops, " ") + " return false;"
+  return join(decl, " ") + " if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) {{ vu_str key = {{0}}; int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; " + join(arms, " else ") + " drop_Str(&key); }} " + join(need, " ") + " " + build + " return true; fail: " + join(drops, " ") + " return false;"
 
 
 # ============================================================================ generic calls
@@ -1994,3 +2098,44 @@ fn ginfer(var g: G, e: Node, n: Str, fields: [Fld], what: Str, expect: Str) -> S
 fn a_an(name: Str) -> Str:
   if name.len > 0 and (name[0] == 'A' or name[0] == 'E' or name[0] == 'I' or name[0] == 'O' or name[0] == 'U' or name[0] == 'a' or name[0] == 'e' or name[0] == 'i' or name[0] == 'o' or name[0] == 'u'): return "an " + name
   return "a " + name
+
+# f(..., s.split(sep), ...) where f's parameter is read-only: the list lives only for the call and f
+# can't keep it, so its pieces can point into s (see split_views) when nothing else in the call names
+# s's variable (another argument could change it, passed with &).
+fn split_args(var g: G, e: Node, params: [Param]):
+  if e.kids[0].k != "name": return
+  for i in 1..e.kids.len:
+    if i - 1 >= params.len: break
+    let pa = params[i - 1]
+    if pa.is_var or pa.is_own or pa.is_const or pa.ty != "[Str]": continue
+    if e.kids[i].name != "" or e.kids[i].kids.len != 1: continue
+    let c = e.kids[i].kids[0]
+    if c.k != "call" or c.kids[0].k != "field" or c.kids[0].name != "split" or c.kids.len > 2: continue
+    if c.kids.len == 2:
+      let a = c.kids[1]
+      if a.name != "" or a.kids.len != 1 or a.kids[0].k != "str" or not all_text(a.kids[0]): continue
+    let root = root_name_node(c.kids[0].kids[0])
+    if root == "": continue
+    var other = false
+    for j in 1..e.kids.len:
+      if j != i and mentions_name(e.kids[j], root): other = true
+    if not other: g.split_views[c.id] = true
+
+# s[a..b] as the receiver of a method that only reads it (find, count, startswith...) or a side of
+# ==, < or in: the slice can be read where it is in s, when s is a variable (or a field or element of
+# one) and nothing else in the expression names it (an argument passing it with & could change it
+# while the view points in).
+fn slice_view_ok(var g: G, x: Node, whole: Node):
+  if x.k != "slice": return
+  let root = root_name_node(x.kids[0])
+  if root == "": return
+  if mentions_except(whole, x.id, root): return
+  g.slice_views[x.id] = true
+
+# Whether e names `name` anywhere outside the node with id skip.
+fn mentions_except(e: Node, skip: Int, name: Str) -> Bool:
+  if e.id == skip: return false
+  if e.k == "name" and e.name == name: return true
+  for k in e.kids:
+    if mentions_except(k, skip, name): return true
+  return false

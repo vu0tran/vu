@@ -1,0 +1,28 @@
+# attack: min/max of Ints and Bytes and x in xs for Ints and Floats are vectorized scans; extremes, hits at every position of a 32-block and in the tail, empty lists, NaN (never in a list), -0.0 against 0.0 must match Python
+# expect: output 9223372036854775807 9223372036854775807 1 -9223372036854775808 9223372036854775807 31 -9223372036854775808 9223372036854775807 32 -9223372036854775808 9223372036854775807 33 -9223372036854775808 9223372036854775807 64 -9223372036854775808 9223372036854775807 65 -9223372036854775808 9223372036854775807 100 | 0 252 | zt
+fn main():
+  var out = ""
+  for n in [1, 31, 32, 33, 64, 65, 100]:
+    var xs: [Int] = []
+    for i in 0..n: xs.push((i * 7919) % 1009 - 500)
+    xs[n / 2] = -9223372036854775807 - 1
+    xs[n - 1] = 9223372036854775807
+    out += "{min(xs)} {max(xs)} "
+    var hits = 0
+    for i in 0..n:
+      if xs[i] in xs: hits += 1
+    if 12345678 in xs: hits += 100
+    out += "{hits} "
+  var bs: [Byte] = []
+  for i in 0..77: bs.push(byte((i * 37) % 256))
+  out += "| {min(bs)} {max(bs)} "
+  let fs = [1.5, -0.0, 2.5, 0.0 / 0.0, 1.0e308 * 10.0]
+  var f = ""
+  if 0.0 in fs: f += "z"
+  if (0.0 / 0.0) in fs: f += "n"
+  if 2.5 in fs: f += "t"
+  if -1.0 in fs: f += "m"
+  let empty: [Int] = []
+  if 3 in empty: f += "e"
+  out += "| " + f
+  print(out)

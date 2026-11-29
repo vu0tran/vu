@@ -1,0 +1,19 @@
+# attack: short slices are copied with overlapping 4- and 8-byte moves; every length from 0 to 40 at every offset of a 48-byte string, at its very end too, must hold exactly its bytes
+# expect: output 1189 652043518440523086 | ab|b||
+fn main():
+  var s = ""
+  for i in 0..48: s += str([byte(33 + (i * 37) % 90)])
+  var bad = 0
+  var count = 0
+  var h = 0
+  for a in 0..s.len + 1:
+    for b in a..s.len + 1:
+      if b - a > 40: continue
+      let t = s[a..b]
+      count += 1
+      if t.len != b - a: bad += 1
+      for i in 0..t.len:
+        if t[i] != s[a + i]: bad += 1
+        h = h *% 31 +% int(t[i])
+      h = h *% 7 +% t.len
+  print("{count - bad} {h} | " + "ab"[0..2] + "|" + "ab"[1..2] + "|" + "ab"[2..2] + "|")

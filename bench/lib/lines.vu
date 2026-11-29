@@ -1,0 +1,26 @@
+# lines: read a CSV file from standard input a line at a time, split each line, parse its numbers,
+# and total them by city.
+#   lines < rows.csv
+import stdio
+
+fn main():
+  var header = true
+  var n = 0
+  var amount = 0
+  var score = 0.0
+  var by_city: {Str: Int} = {}
+  var longest = ""
+  while true:
+    let line = stdio.line() else break
+    if header:
+      header = false
+      continue
+    let f = line.split(",")
+    n += 1
+    let a = int(f[3]) else 0
+    amount += a
+    score += float(f[4]) else 0.0
+    by_city[f[2]] = by_city.get(f[2], 0) + a
+    if f[1].len > longest.len: longest = f[1]
+  print("{n} rows, amount {amount}, score {score:.2}, longest name {longest}")
+  for c, v in by_city: print("{c} {v}")

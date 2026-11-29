@@ -1,0 +1,46 @@
+# attack: a list of a plain struct kept as a list per field: push, len, field reads, writes and op-assigns, whole elements read and stored, pop, truncate, reserve, a for loop over it, and passing it to read-only, var and recursive functions, with Int, Float, Byte and Bool fields
+# expect: output 79.5 4 769 734 8 105 4.0
+type P:
+  x, y: Float
+  n: Int
+  b: Byte
+  ok: Bool
+
+fn total(ps: [P]) -> Float:
+  var t = 0.0
+  for p in ps:
+    t += p.x + p.y
+  return t
+
+fn bump(var ps: [P]):
+  for i in 0..ps.len:
+    ps[i].n += 100
+
+fn count_ok(ps: [P]) -> Int:
+  var c = 0
+  for i in 0..ps.len:
+    if ps[i].ok: c += 1
+  return c
+
+fn rec(ps: [P], i: Int) -> Int:
+  if i == ps.len: return 0
+  return ps[i].n + rec(ps, i + 1)
+
+fn main():
+  var ps: [P] = []
+  ps.reserve(10)
+  for i in 0..10:
+    ps.push(P(float(i) * 0.5, float(i) * 2.0, i, byte(i % 256), i % 2 == 0))
+  bump(&ps)
+  ps[3] = P(7.0, 8.0, 9, 10, false)
+  ps[4].x *= 2.0
+  var q = ps[5]
+  q.n = 0
+  ps.push(q)
+  ps.pop()
+  ps.push(P(1.0, 1.0, 1, 1, true))
+  ps.truncate(8)
+  var s = 0
+  for p in ps:
+    s += p.n + int(p.b)
+  print("{total(ps):.1} {count_ok(ps)} {s} {rec(ps, 0)} {ps.len} {ps[5].n} {ps[4].x:.1}")

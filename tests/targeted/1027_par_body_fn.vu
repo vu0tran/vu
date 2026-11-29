@@ -1,0 +1,36 @@
+# attack: par loop bodies compiled as functions of their own over chunks of passes: the body reads outer locals of every kind (an Int, a Str, a map, a struct, a list read at the counter and at other indexes, the variable of an enclosing for loop), runs an inner loop, continues early, calls a closure capturing a local, and runs with a start that isn't 0
+# expect: output 1387440 1472 22
+type Cfg:
+  scale, bias: Int
+
+fn work(xs: [Int], cfg: Cfg, name: Str, m: {Str: Int}) -> Int:
+  var out = [0] * xs.len
+  let k = m["k"]
+  let f = fn(v: Int) -> Int => v * k + name.len
+  par for i in 3..xs.len:
+    if xs[i % xs.len] % 5 == 0: continue
+    var acc = 0
+    for j in 0..3:
+      acc += xs[(i + j) % xs.len]
+    out[i] = f(acc) * cfg.scale + cfg.bias
+  var t = 0
+  for v in out:
+    t += v
+  return t
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..1000:
+    xs.push(i * 7 % 97)
+  var total = 0
+  for name in ["ab", "cde"]:
+    total += work(xs, Cfg(2, 1), name, {"k": 3})
+  var ys = [0] * 50
+  for r in 0..2:
+    let off = r * 10
+    par for i in 0..ys.len:
+      ys[i] += i + off
+  var s2 = 0
+  for v in ys:
+    s2 += v
+  print("{total} {s2 - 1478} {ys[1] + ys[0]}")

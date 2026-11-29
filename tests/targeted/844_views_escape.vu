@@ -1,0 +1,43 @@
+# attack: views (s[a..b], s.split, s.strip, s.chars) must be copied when they escape: captured by an own fn returned past their string, sent to a task, stored in a struct, a map value
+# expect: output betaalp betaalp | gamma | pq x | 3
+type Box:
+  items: [Str]
+  tag: Str
+
+fn make() -> fn() -> Str:
+  let s = "alpha,beta" + ",gamma"
+  let parts = s.split(",")
+  let k = s[0..3]
+  return own fn() => parts[1] + k
+
+fn later(own f: fn() -> Str) -> Str:
+  return f()
+
+fn worker(own xs: [Str], own ch: Chan[Str]):
+  ch.send(xs[2])
+
+fn boxed() -> Box:
+  let s = "  p,q  " + ""
+  let t = s.strip()
+  let parts = t.split(",")
+  let first = s[2..3]
+  return Box(parts, first + "")
+
+fn main():
+  let f = make()
+  var junk: [Str] = []
+  for i in 0..1000: junk.push("overwrite-{i}-xxxxxxxxxxxxxxxx")
+  var out = f() + " " + later(make()) + " | "
+  let ch: Chan[Str] = chan(1)
+  let s = "a,b,gamma" + ""
+  let parts = s.split(",")
+  spawn worker(parts, ch)
+  out += (ch.recv() else "?") + " | "
+  let b = boxed()
+  out += "".join(b.items) + " x | "
+  var m: {Str: [Str]} = {}
+  let line = "k:v1;v2;v3" + ""
+  let vals = line[2..line.len].split(";")
+  m["k"] = vals
+  out += "{m["k"].len}"
+  print(out)

@@ -1,0 +1,23 @@
+# attack: s[a..b] read where it is (no copy) as the receiver of find, count, startswith and endswith and as a side of ==, < and in: the same results and the same out-of-range message, an empty slice, a slice of a field and of a list element, and an expression that also changes s with & (no view there: it must see s as it was when sliced)
+# expect: panic slice 2..13 out of bounds for a string of length 10
+type T:
+  name: Str
+
+fn grow(var s: Str) -> Str:
+  s += "zzzz"
+  return "ab"
+
+fn main():
+  var s = "abcabc"
+  let t = T("hello world")
+  let xs = ["left", "right"]
+  var n = 0
+  if s[1..4].find("ca") == 1: n += 1
+  if s[0..6].count("bc") == 2: n += 1
+  if s[3..6].startswith("ab") and s[3..6].endswith("bc"): n += 1
+  if s[0..3] == s[3..6] and s[0..2] < "ac" and "bc" in s[0..3]: n += 1
+  if s[2..2] == "" and t.name[6..11] == "world" and xs[1][0..2] == "ri": n += 1
+  if s[0..2] == grow(&s): n += 1
+  print("{n} {s.len}")
+  let bad = s[2..9 + arg(1, 0) + 4].find("a")
+  print("{bad}")

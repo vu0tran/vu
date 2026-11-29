@@ -1,0 +1,149 @@
+# attack: radix sorts must give exactly a stable comparison sort's order: extreme Ints, -0.0 against 0.0 and NaNs (stable, reversed too), strings with zero bytes, shared prefixes past 8, 16 and 256 bytes, and keys that are all equal
+# expect: output 0 true true 0 true true -5870845882229010146 true true 2643394187539431290 true true 472147984271568209 true true -1794506188227599680 true true 473911609903470086 true true -314557032161657653 true true | 4268253101625419696 -4067896305884111080 | -4296400520215287828 | -6592138645000807650 2180775331283829278 | 4990209963120014804 1247785695099678380 -3348708707657377542 7908359370574800274 -179617915196484106 -179617915196484106 1483277521648459920 1188419837052762278 8415764769945063480
+type R:
+  id: Int
+  k: Int
+  f: Float
+  s: Str
+  b: Bool
+  y: Byte
+
+fn next(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s >>> 33
+
+fn hi(xs: [Int]) -> Int:
+  var h = 0
+  for i in 0..xs.len: h = h *% 1000003 +% xs[i]
+  return h
+
+fn hs(xs: [Str]) -> Int:
+  var h = 0
+  for s in xs:
+    h = h *% 1000003 +% s.len
+    for i in 0..s.len: h = h *% 31 +% int(s[i])
+  return h
+
+fn ids(rs: [R]) -> Int:
+  var h = 0
+  for r in rs: h = h *% 1000003 +% r.id
+  return h
+
+# a Float list's order as text: each value's sign (via 1/x for zeros) and the index it came from
+fn fsig(xs: [Float]) -> Int:
+  var h = 0
+  for x in xs:
+    var c = 0
+    if x != x: c = 1
+    elif x == 0.0 and 1.0 / x < 0.0: c = 2
+    elif x == 0.0: c = 3
+    elif x > 1.0e300: c = 4
+    elif x < -1.0e300: c = 5
+    else: c = int(x * 4.0) + 10
+    h = h *% 1000003 +% c
+  return h
+
+fn rep(s: Str, n: Int) -> Str:
+  var r = ""
+  for i in 0..n: r += s
+  return r
+
+fn main():
+  var seed = 7
+  var out = ""
+  # Ints: random of every size, extremes, duplicates; sorted, reversed and almost sorted inputs
+  for n in [0, 1, 2, 31, 32, 33, 100, 5000]:
+    var xs: [Int] = []
+    for i in 0..n:
+      let r = next(&seed)
+      var v = r *% r *% (r % 7 - 3)
+      if r % 11 == 0: v = 9223372036854775807
+      if r % 13 == 0: v = -9223372036854775807 - 1
+      if r % 5 == 0: v = r % 10
+      xs.push(v)
+    var a = xs[0..xs.len]
+    a.sort()
+    var b = xs[0..xs.len]
+    b.sort(reverse: true)
+    var c = a[0..a.len]
+    c.sort(reverse: true)
+    var d = b[0..b.len]
+    d.sort()
+    out += "{hi(a)} {hi(b) == hi(c)} {hi(d) == hi(a)} "
+  # Floats: zeros of both signs, NaN, infinities, stable both ways
+  var fs: [Float] = []
+  for i in 0..300:
+    let r = next(&seed) % 9
+    var v = float(next(&seed) % 40) / 4.0 - 5.0
+    if r == 0: v = 0.0
+    if r == 1: v = -0.0
+    if r == 2: v = 0.0 / 0.0
+    if r == 3: v = 1.0e308 * 10.0
+    if r == 4: v = -1.0e308 * 10.0
+    fs.push(v)
+  var fa = fs[0..fs.len]
+  fa.sort()
+  var fb = fs[0..fs.len]
+  fb.sort(reverse: true)
+  out += "| {fsig(fa)} {fsig(fb)} "
+  # Bytes and Bools
+  var bs: [Byte] = []
+  var bo: [Bool] = []
+  for i in 0..1000:
+    bs.push(byte(next(&seed) % 256))
+    bo.push(next(&seed) % 3 == 0)
+  bs.sort()
+  bo.sort(reverse: true)
+  var hb = 0
+  for x in bs: hb = hb *% 31 +% int(x)
+  for x in bo:
+    if x: hb = hb *% 7 +% 1
+    else: hb = hb *% 7
+  out += "| {hb} "
+  # Strs: zero bytes, prefixes, long equal strings, unicode
+  var ss: [Str] = []
+  let long = rep("x", 300)
+  for i in 0..3000:
+    let r = next(&seed)
+    let m = r % 8
+    if m == 0: ss.push("a" + rep("\0", r % 4))
+    elif m == 1: ss.push("prefix-shared-past-16-bytes-{r % 50}")
+    elif m == 2: ss.push(long + "{r % 3}")
+    elif m == 3: ss.push(long)
+    elif m == 4: ss.push("")
+    elif m == 5: ss.push("é{r % 20}中")
+    else: ss.push("k{r % 1000}")
+  var sa: [Str] = []
+  var sb: [Str] = []
+  for x in ss:
+    sa.push(x + "")
+    sb.push(x + "")
+  sa.sort()
+  sb.sort(reverse: true)
+  out += "| {hs(sa)} {hs(sb)} "
+  # sort(key:) and sort(by:): stable, reversed too, all keys equal
+  var rs: [R] = []
+  for i in 0..2000:
+    let r = next(&seed)
+    rs.push(R(i, r % 17 - 8, float(r % 5) - 2.0, "s{r % 23}", r % 2 == 0, byte(r % 4)))
+  var r1: [R] = []
+  for x in rs: r1.push(R(x.id, x.k, x.f, x.s + "", x.b, x.y))
+  r1.sort(key: fn(x) => x.k)
+  out += "| {ids(r1)} "
+  r1.sort(key: fn(x) => x.s, reverse: true)
+  out += "{ids(r1)} "
+  r1.sort(key: fn(x) => x.f)
+  out += "{ids(r1)} "
+  r1.sort(key: fn(x) => x.b, reverse: true)
+  out += "{ids(r1)} "
+  r1.sort(key: fn(x) => x.y)
+  out += "{ids(r1)} "
+  r1.sort(key: fn(x) => 5)
+  out += "{ids(r1)} "
+  r1.sort(by: fn(x, y) => x.k < y.k)
+  out += "{ids(r1)} "
+  r1.sort(by: fn(x, y) => x.s < y.s, reverse: true)
+  out += "{ids(r1)} "
+  r1.sort(by: fn(x, y) => x.id > y.id)
+  out += "{ids(r1)}"
+  print(out)

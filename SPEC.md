@@ -57,6 +57,21 @@ A list slice `xs[a..b]` (bounds-checked) reads part of a list without copying it
 is a read-only view (the list can't change while it lives, as with `let` of a field), and
 `for x in xs[2..n]` loops over the range. `var v = xs[1..4]` makes a copy that's yours to change.
 
+**A list of a plain struct may be kept as lists of its fields.** Nothing in Vu points into a list,
+so how a `[P]` is laid out is the compiler's choice. When `P` has only `Int`, `Float`, `Bool` and
+`Byte` fields, the compiler may keep every `[P]` of the program as one list per hot field plus one
+list of the other fields together (the layout C and Rust programs write by hand as "struct of
+arrays", or hot/cold splitting), so a loop over `ps[i].x` reads only the `x` values, one after
+another. It does when that's cheaper for the program's loops, counted in bytes read per element and
+streams of memory (a loop that reads every field stays fastest as one list; a loop full of branches
+doesn't gain), and when no use of a `[P]` looks at it as a list: a slice, a sort, `in`, `==`, JSON, a
+built-in function given one, a generic function with `P` in its type arguments, or a `par` loop
+indexing one keeps `P`'s lists as they are. Everything else a list value does works the same either
+way (being returned, moved, kept in a struct, a list, a map or an optional, captured), and so do the
+checks and their messages. Optimized builds only (`vu build`, `vu run --release`); `vu check
+--checks` says which structs are split, and `VU_SOA=off` builds without it (`VU_SOA=full` and
+`VU_SOA=hotcold` force a layout, for measuring).
+
 Structs are built with positional or named arguments: `Body(1, 2)` or `Body(x: 1, y: 2)`.
 A field can have a default, used when a construction leaves it out:
 
@@ -367,6 +382,12 @@ fn main():
 - Function values can't be compared, printed or converted to JSON. A call through one is an
   indirect C call; a closure's captured variables live in an env (on the stack for a borrowing
   closure, on the heap for an own one).
+- **Known closures are called directly.** When a call passes a closure written right there, a named
+  function, or a `let` bound to one, to a read-only parameter of function type, the compiler makes a
+  copy of the called function for it in which calls through that parameter call the closure's code
+  directly, so the C compiler can inline it (as Rust copies a generic function for each closure's
+  type). The copy passes the parameter on the same way to the functions it calls. Nothing you can
+  observe changes: the value is still passed, and a panic's trace names the function as written.
 
 ## Methods
 
@@ -537,8 +558,9 @@ let squares = {1: 1, 2: 4, 3: 9}
   that isn't used again in its block is moved into the map instead of copied.
 - Iteration follows insertion order, like Python, so output is deterministic.
 - Hashing is keyed with a random key per run, so input that an attacker controls can't be
-  chosen to collide (hash flooding): SipHash for strings, a keyed multiply-mix for Int keys (as
-  Go's maps hash integers).
+  chosen to collide (hash flooding): a keyed multiply-mix for Int keys (as Go's maps hash
+  integers) and for strings, and a map whose inserts start probing far (keys chosen to collide,
+  or very bad luck) hashes its strings again with SipHash from then on.
 - While a loop or binding borrows a map, the map can't be changed. In `for k, var v in m`
   the loop has exclusive access: values change only through `v`, and keys never change.
 - A key built by an expression (`m["k{i}"] = v`, `m[s[0..2]]`) works for inserting and for
@@ -1049,7 +1071,7 @@ for i in 0..n: ...       # 0 to n-1
 for i in 1..=n by 2: ... # inclusive, step 2
 for x in xs: ...         # read each element
 for var x in xs: ...     # modify each element
-par for i in 0..n: ...   # iterations run in parallel on all cores (see rule 6)
+par for i in 0..n: ...   # iterations run in parallel, on every core (OMP_NUM_THREADS or VU_THREADS: fewer) (see rule 6)
 break / continue / return
 ```
 
@@ -1158,6 +1180,11 @@ let k = from_hex("00ff")?          # fails on anything but hex digits in pairs; 
 - Whitespace means ASCII whitespace (space, tab, newline, carriage return, vertical tab, form
   feed). `strip(chars)` removes bytes, which is the same as Python's characters for ASCII.
 - `s.split(sep)` with an empty `sep` stops the program, as Python raises an error.
+- **Splitting doesn't copy when it needn't.** `for x in s.split(sep)` (and `s.split()`, `s.chars()`)
+  makes no list: each piece is read where it is in `s`. `let parts = s.split(sep)` keeps the pieces
+  where they are too, and they become copies of their own before `s` changes or the list is moved;
+  `row(line.split(","))` given to a read-only `[Str]` parameter does the same for the call. Either way
+  the pieces behave as list elements do: read-only, and copied when stored or kept.
 - `sorted`, `.sort`, `min(xs)` and `max(xs)` work on lists of Int, Float, Byte and Str (and
   sorting also on Bool). Sorting is stable, including with `reverse: true`. Strings compare
   byte by byte, which for UTF-8 is the same as Python's order. A NaN sorts after every number
@@ -1167,7 +1194,8 @@ let k = from_hex("00ff")?          # fails on anything but hex digits in pairs; 
 
 ```
 vu check file.vu            # errors only: no binary, no C compiler (milliseconds)
-vu check --checks file.vu   # also: the index and overflow checks each loop still makes on every pass
+vu check --checks file.vu   # also: the index and overflow checks each loop still makes on every pass,
+                            # and the structs whose lists are kept as a list per field
 vu check --index file.vu    # also: what the language server knows (items, fields, variables' types), as JSON lines
 vu check --caps file.vu     # what the program can reach: the capabilities main asks for (fs, os, net, ffi)
 vu check --dups file.vu     # functions defined under the same name in more than one module

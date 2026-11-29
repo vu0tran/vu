@@ -157,6 +157,10 @@ type G:
   par_var: Str = ""
   par_line: Int = 0
   par_elems: {Int: Int} = {}
+  par_omp: Bool = false     # par loops as OpenMP regions (VU_PAR_OMP=1), not Vu's pool
+  npar: Int = 0             # par loop bodies made functions so far (fn_vu_par<n>)
+  par_ok: Str = ""          # the C flag: every owned list holds every index the loop gives
+  par_owned: {Int: Int} = {} # in a par loop's body: list variable -> the line of its first xs[i] (checked once, before the loop)
   uses_par, uses_float_parse, uses_tasks, uses_memo, uses_smap: Bool = false
   tcache: {Int: Str} = {}
   scache: {Int: Str} = {}
@@ -219,6 +223,17 @@ type G:
   lam_caps: {Int: [Int]} = {} # closure node id -> the variables a borrowing closure points to
   lam_names: [Str] = []     # the nested functions being generated, innermost last ("" for a closure)
   thunks: [Str] = []        # named functions used as values: each gets vu_th_<name>
+  # closure specialization (kspec, in c3b_calls.vu): copies of a function for the C functions known to
+  # be passed to its read-only function parameters
+  kspecs: {Str: Str} = {}   # "name|i=sym|..." -> the copy (name__K<n>)
+  kbase: {Str: Str} = {}    # copy -> the function it copies
+  kbind: {Str: [Str]} = {}  # copy -> "param=sym" for each known parameter
+  known: {Int: Str} = {}    # variable index -> the C function it's known to hold (in the function being generated)
+  cur_kbase: Str = ""       # the function whose copy is being generated, or ""
+  ety_on: Bool = false      # record every expression's type in ety (for the struct-of-arrays rewrite)
+  ety: {Int: Str} = {}
+  split_views: {Int: Bool} = {}
+  slice_views: {Int: Bool} = {} # s[a..b] node id -> read where it is (slice_view_ok) # split call node id -> its pieces may point into the text (stmts)
   # interfaces: each implementing function is an ordinary function named <interface fn>__impl__<type's
   # mg> (geo__area__impl__S_Circle); a value of the interface's type is a D_<name>: the value on the heap and the
   # table of its type's functions (VT_<name>)
@@ -1781,7 +1796,20 @@ fn soft_copy(var g: G, root: Int):
       if g.scopes[si].soft_roots[k] == root:
         let vc = g.vars[g.scopes[si].softs[k]].cname + ""
         let own = g.scopes[si].soft_owns[k] + ""
-        emit(&g, "if (" + vc + " != &" + own + ") {{ " + own + " = vu_str_dup(" + vc + "); " + vc + " = &" + own + "; }}")
+        if own.startswith("!"): emit(&g, own_views_code(vc, own))
+        else: emit(&g, "if (" + vc + " != &" + own + ") {{ " + own + " = vu_str_dup(" + vc + "); " + vc + " = &" + own + "; }}")
+
+# A [Str] list of views (let parts = s.split(...)): its pieces copied, once (own is "!" + its flag)
+fn own_views_code(lc: Str, own: Str) -> Str:
+  let fl = own[1..own.len]
+  return "if (" + fl + ") {{ vu_own_strs(" + lc + ".data, " + lc + ".len); " + fl + " = false; }}"
+
+# List v (a list of views) is about to be moved: its pieces are copied first
+fn own_list_views(var g: G, v: Int):
+  for si in 0..g.scopes.len:
+    for k in 0..g.scopes[si].softs.len:
+      if g.scopes[si].softs[k] == v and g.scopes[si].soft_owns[k].startswith("!"):
+        emit(&g, own_views_code(g.vars[v].cname, g.scopes[si].soft_owns[k]))
 
 # String view v takes its own copy now, if it hasn't yet (a closure that borrows it keeps its pointer,
 # which must not point into something that may change)
@@ -1791,7 +1819,8 @@ fn soft_own_now(var g: G, v: Int):
       if g.scopes[si].softs[k] == v:
         let vc = g.vars[v].cname + ""
         let own = g.scopes[si].soft_owns[k] + ""
-        emit(&g, "if (" + vc + " != &" + own + ") {{ " + own + " = vu_str_dup(" + vc + "); " + vc + " = &" + own + "; }}")
+        if own.startswith("!"): emit(&g, own_views_code(vc, own))
+        else: emit(&g, "if (" + vc + " != &" + own + ") {{ " + own + " = vu_str_dup(" + vc + "); " + vc + " = &" + own + "; }}")
 
 fn write_check(var g: G, p: Place, line: Int, whole_ok: Bool):
   let v = p.root
@@ -1856,6 +1885,7 @@ fn move_place(var g: G, p: Place, line: Int) -> Str:
   if nf > 0:
     err(g, line, "'" + g.vars[v].name + "' can't be moved while the loop/binding on line {lnum(g.vars[v].frozen[nf - 1].line)} is borrowing it")
   soft_copy(&g, v)
+  own_list_views(&g, v)
   g.vars[v].state = "yes"
   g.vars[v].moved_line = line
   return "VU_MV(" + g.vars[v].cname + ")"

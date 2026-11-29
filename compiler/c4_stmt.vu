@@ -573,6 +573,8 @@ fn s_fnstmt(var g: G, n: Node) -> Bool:
   let v = new_var(&g, lam.name, c.ty, cname, "local", false, false, n.line)
   declare(&g, v)
   emit(&g, "vu_fn " + cname + " = " + c.code + ";")
+  let sym = fn_sym(c.code)
+  if sym != "": g.known[v] = sym   # (calls through it, and calls passing it, name the function: kspec)
   freeze_caps(&g, lam, n.line)
   return false
 
@@ -592,11 +594,17 @@ fn s_let(var g: G, n: Node) -> Bool:
     let lv = new_var(&g, n.name, lc.ty, lname, "local", n.flag, false, n.line)
     declare(&g, lv)
     emit(&g, ct(g, lc.ty) + " " + lname + " = " + lc.code + ";")
+    if not n.flag:
+      let sym = fn_sym(lc.code)
+      if sym != "": g.known[lv] = sym   # (see kspec)
     freeze_caps(&g, e, n.line)
     return false
   if e.k == "slice":
     let st0 = probe_type(&g, e.kids[0])
     if tkind(g, st0) == "list": return slice_let(&g, n)
+    if st0 == "Str" and not n.flag and (ty == "" or ty == "Str") and place(&g, e.kids[0]).ok: return str_slice_let(&g, n)
+  if not n.flag and (ty == "" or ty == "[Str]") and e.k == "call" and e.kids[0].k == "field" and e.kids[0].name == "split" and split_call(&g, e) and place(&g, e.kids[0].kids[0]).ok: return split_let(&g, n)
+  if not n.flag and (ty == "" or ty == "Str") and strip_view_call(&g, e): return str_slice_let(&g, n)
   var c = CT("", "")
   if not n.flag and (e.k == "name" or e.k == "field" or e.k == "index"):
     let r = gen(&g, e, ty)
@@ -642,6 +650,92 @@ fn s_let(var g: G, n: Node) -> Bool:
   let v = new_var(&g, n.name, c.ty, cname, "local", n.flag, false, n.line)
   declare(&g, v)
   emit(&g, ct(g, c.ty) + " " + cname + " = " + c.code + ";")
+  return false
+
+# let x = s[a..b] of a string in a variable (or a field, an element): x is a view of those bytes in s,
+# copying nothing, like let x = s (above). If s is about to change or be moved while x is in scope,
+# x takes its own copy just before (soft_copy).
+fn str_slice_let(var g: G, n: Node) -> Bool:
+  let e = n.kids[0]
+  let hv = tmp(&g)
+  var b = no_place()
+  if e.k == "call":
+    # let t = s.strip() / lstrip() / rstrip() (chars as text): a view the same way
+    b = place(&g, e.kids[0].kids[0])
+    read_check(g, b, n.line)
+    var chars = "NULL"
+    if e.kids.len == 2:
+      let t = text_of(e.kids[1].kids[0])
+      chars = "&(vu_str){{(uint8_t *)" + cstr(t) + ", {t.len}, 0}}"
+    let name = e.kids[0].name
+    emit(&g, "vu_str " + hv + " = vu_strip_view(&" + b.code + ", " + chars + ", " + bool_c(name != "rstrip") + ", " + bool_c(name != "lstrip") + ");")
+  else:
+    b = place(&g, e.kids[0])
+    read_check(g, b, n.line)
+    pure_index(&g, e.kids[1])
+    pure_index(&g, e.kids[2])
+    let lo = value(&g, e.kids[1], "Int")
+    let hi = value(&g, e.kids[2], "Int")
+    if lo.ty != "Int" or hi.ty != "Int": err(g, e.line, "a slice's bounds are Ints")
+    emit(&g, "vu_str " + hv + " = vu_str_view(&" + b.code + ", " + lo.code + ", " + hi.code + ", {e.line});")
+  let ot = tmp(&g)
+  let ov = new_var(&g, "$" + ot, "Str", ot, "local", true, false, n.line)
+  declare(&g, ov)
+  emit(&g, "vu_str " + ot + " = {{0}};")
+  let vc = var_cname(&g, n.name)
+  let v = new_var(&g, n.name, "Str", vc, "view", false, true, n.line)
+  declare(&g, v)
+  emit(&g, "vu_str *" + vc + " = &" + hv + ";")
+  let si = g.scopes.len - 1
+  g.scopes[si].softs.push(v)
+  g.scopes[si].soft_roots.push(soft_root(g, b.root))
+  g.scopes[si].soft_owns.push(ot)
+  return false
+
+fn bool_c(b: Bool) -> Str:
+  if b: return "1"
+  return "0"
+
+# s.strip(), s.lstrip(), s.rstrip(), with no argument or literal text, on a Str in a variable
+fn strip_view_call(var g: G, e: Node) -> Bool:
+  if e.k != "call" or e.kids[0].k != "field": return false
+  let name = e.kids[0].name
+  if name != "strip" and name != "lstrip" and name != "rstrip": return false
+  if e.kids.len > 2: return false
+  if e.kids.len == 2 and (e.kids[1].flag or e.kids[1].kids[0].k != "str" or not all_text(e.kids[1].kids[0])): return false
+  return probe_type(&g, e.kids[0].kids[0]) == "Str" and place(&g, e.kids[0].kids[0]).ok
+
+# let parts = s.split(...) of a string in a variable: the pieces are views of s's bytes, copying
+# nothing; if s is about to change or be moved, or parts is moved, while parts is in scope, the
+# pieces are copied just before (soft_copy, own_list_views), once (a flag says whether it's done).
+fn split_let(var g: G, n: Node) -> Bool:
+  let e = n.kids[0]
+  let recv = e.kids[0].kids[0]
+  let b = place(&g, recv)
+  read_check(g, b, n.line)
+  var sep = "NULL"
+  if e.kids.len == 2:
+    let se = e.kids[1].kids[0]
+    let s = value(&g, se, "Str")
+    if s.ty != "Str": err(g, n.line, "s.split() splits on whitespace; s.split(sep) splits on a Str separator, not " + tn(s.ty))
+    let sname = tmp(&g)
+    let sv = new_var(&g, "$", "Str", sname, "local", true, false, n.line)
+    emit(&g, "vu_str " + sname + " = " + s.code + ";")
+    order_push(&g, sv)
+    sep = "&" + sname
+  let lt = reg(&g, "[Str]")
+  let fl = tmp(&g)
+  emit(&g, "bool " + fl + " = true;")
+  let cname = var_cname(&g, n.name)
+  let pos = tmp(&g)
+  let piece = tmp(&g)
+  emit(&g, ct(g, lt) + " " + cname + " = {{0}}; {{ int64_t " + pos + " = 0; vu_str " + piece + "; while (vu_split_view(&(" + b.code + "), " + sep + ", &" + pos + ", &" + piece + ", {n.line})) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
+  let v = new_var(&g, n.name, lt, cname, "local", false, false, n.line)
+  declare(&g, v)
+  let si = g.scopes.len - 1
+  g.scopes[si].softs.push(v)
+  g.scopes[si].soft_roots.push(soft_root(g, b.root))
+  g.scopes[si].soft_owns.push("!" + fl)
   return false
 
 # The view (or copy) of list slice e = xs[a..b]: the list's place, and C for an L_T value.
@@ -744,6 +838,20 @@ fn s_exprstmt(var g: G, n: Node) -> Bool:
     emit(&g, "{{ " + ct(g, t) + " " + tv + " = " + code + "; " + drop_code(g, t, tv) + " }}")
   return diverging_call(e)
 
+# A chain name + a + b ... without its leftmost operand when that's the name (a + b ...), else a node
+# whose k is ""
+fn drop_leftmost(e: Node, name: Str) -> Node:
+  var none = copy_node(e)
+  none.k = ""
+  if e.k != "bin" or e.op != "+": return none
+  let l = e.kids[0]
+  if l.k == "name" and l.name == name: return copy_node(e.kids[1])
+  let inner = drop_leftmost(l, name)
+  if inner.k == "": return none
+  var r = copy_node(e)
+  r.kids[0] = inner
+  return r
+
 fn s_assign(var g: G, n: Node) -> Bool:
   let target = n.kids[0]
   let rhs = n.kids[1]
@@ -752,6 +860,15 @@ fn s_assign(var g: G, n: Node) -> Bool:
   if target.k == "index" and n.op == "=":
     let mt = probe_type(&g, target.kids[0])
     if mt != "" and tkind(g, mt) == "map": return map_insert(&g, n, mt)
+  if n.op == "=" and target.k == "name" and rhs.k == "bin" and rhs.op == "+" and probe_type(&g, target) == "Str":
+    # s = s + a (+ b ...): s += a (+ b ...), appending in place instead of copying s each time (a loop
+    # of s = s + x was quadratic); only when the rest doesn't mention s
+    let rest = drop_leftmost(rhs, target.name)
+    if rest.k != "" and not mentions_name(rest, target.name) and probe_type(&g, rest) == "Str":
+      var m = copy_node(n)
+      m.op = "+="
+      m.kids[1] = rest
+      return s_assign(&g, m)
   let p = place(&g, target)
   if not p.ok:
     if target.k == "index" and probe_type(&g, target.kids[0]) == "Str":
@@ -793,6 +910,7 @@ fn s_assign(var g: G, n: Node) -> Bool:
       let r = bw_end(&g, rhs.kids[0], b, "vu_str_cat_slice(&" + p.code + ", &" + b.code + ", " + lo.code + ", " + hi.code + ", {n.line})", "~void")
       emit(&g, r.code + ";")
       return false
+    if append_fused(&g, n, p.code): return false
     let b = bw_begin(&g, rhs, "")
     if b.ty != "Str": err(g, n.line, "can only append a Str to a string; to add a " + tn(b.ty) + " x, write s += \"{{x}}\"")
     let r = bw_end(&g, rhs, b, "vu_str_cat(&" + p.code + ", &" + b.code + ")", "~void")
@@ -849,19 +967,63 @@ fn n32_wrap(var g: G, p: Place, code: Str, line: Int) -> Str:
   rep_check(&g, line, "store into Int32 " + p.n32)
   return "vu_i32(" + code + ", {line}, " + cstr(p.n32) + ")"
 
+# Is n `m[k] = m.get(k, d) + x` (or `- x`) on a map variable of Int or Float values, with the same
+# key both times (a variable, text, a literal, or a list element or field of those) and d and x
+# literals or variables? (map_insert does it with one lookup.)
+fn counter_update(g: G, n: Node, val: Str) -> Bool:
+  if val != "Int" and val != "Float": return false
+  let rhs = n.kids[1]
+  if rhs.k != "bin" or (rhs.op != "+" and rhs.op != "-"): return false
+  let call = rhs.kids[0]
+  if call.k != "call" or call.kids.len != 3 or call.kids[1].flag or call.kids[2].flag: return false
+  let f = call.kids[0]
+  if f.k != "field" or f.name != "get": return false
+  let target = n.kids[0]
+  if target.kids[0].k != "name" or f.kids[0].k != "name" or f.kids[0].name != target.kids[0].name: return false
+  if not same_key(call.kids[1].kids[0], target.kids[1]): return false
+  return plain_operand(call.kids[2].kids[0], target.kids[0].name) and plain_operand(rhs.kids[1], target.kids[0].name)
+
+fn same_key(a: Node, b: Node) -> Bool:
+  if a.k == "name" and b.k == "name": return a.name == b.name
+  if a.k == "str" and b.k == "str" and all_text(a) and all_text(b): return text_of(a) == text_of(b)
+  if a.k == "int" and b.k == "int": return not a.big and not b.big and a.ival == b.ival
+  # a list element or field (f[2], p.name): a place, read twice the same
+  if a.k == "index" and b.k == "index": return same_key(a.kids[0], b.kids[0]) and same_key(a.kids[1], b.kids[1])
+  if a.k == "field" and b.k == "field": return a.name == b.name and same_key(a.kids[0], b.kids[0])
+  return false
+
+fn plain_operand(e: Node, map_name: Str) -> Bool:
+  if e.k == "int": return not e.big
+  if e.k == "float": return true
+  return e.k == "name" and e.name != map_name
+
 # m[k] = v: insert or replace. The map keeps its own copy of the key.
 fn map_insert(var g: G, n: Node, mt: Str) -> Bool:
   let target = n.kids[0]
   let mp = place(&g, target.kids[0])
   if not mp.ok: err(g, n.line, "can only insert into a map stored in a variable")
   write_check(&g, mp, n.line, false)
-  let c = stmt_value(&g, n.kids[1], map_val(mt))
-  read_check(g, mp, n.line)
-  pure_index(&g, target.kids[1])
-  let tv = tmp(&g)
   let ke = target.kids[1]
   let key = map_key(mt)
   let val = map_val(mt)
+  if counter_update(g, n, val):
+    # m[k] = m.get(k, d) + x: one lookup, which adds k with d when it's missing, then the sum in place
+    let rhs = n.kids[1]
+    let d = value(&g, rhs.kids[0].kids[2].kids[0], val)
+    let x = value(&g, rhs.kids[1], val)
+    let kr = key_ref(&g, ke, key, n.line)
+    read_check(g, mp, n.line)
+    let pv = tmp(&g)
+    let dv = tmp(&g)
+    let xv = tmp(&g)
+    var upd = "*" + pv + " " + rhs.op + " " + xv
+    if val == "Int": upd = int_call(&g, int_op(rhs.op), "*" + pv, xv, n.line)
+    emit(&g, "{{ " + ct(g, val) + " " + dv + " = " + d.code + "; " + ct(g, val) + " " + xv + " = " + x.code + "; " + ct(g, val) + " *" + pv + " = vu_mslot_" + mg(g, mt) + "(&" + mp.code + ", " + kr + ", " + dv + ", false); *" + pv + " = " + upd + "; }}")
+    return false
+  let c = stmt_value(&g, n.kids[1], val)
+  read_check(g, mp, n.line)
+  pure_index(&g, target.kids[1])
+  let tv = tmp(&g)
   if key == "Str" and not place(&g, ke).ok and not (ke.k == "str" and all_text(ke)):
     let kc = value(&g, ke, "Str")
     let kv = tmp(&g)
@@ -872,9 +1034,11 @@ fn map_insert(var g: G, n: Node, mt: Str) -> Bool:
     if kvar >= 0:
       let kp = place(&g, ke)
       let kc = move_place(&g, kp, n.line)
-      let kv = tmp(&g)
-      emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; vu_str " + kv + " = " + kc + "; vu_mtake_" + mg(g, mt) + "(&" + mp.code + ", &" + kv + ", " + tv + ", {n.line}); }}")
-      return false
+      # (a key that must be copied anyway is copied by the map, and only when it's new)
+      if not kc.startswith("vu_str_dup("):
+        let kv = tmp(&g)
+        emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; vu_str " + kv + " = " + kc + "; vu_mtake_" + mg(g, mt) + "(&" + mp.code + ", &" + kv + ", " + tv + ", {n.line}); }}")
+        return false
   let kr = key_ref(&g, ke, key, n.line)
   emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; vu_mset_" + mg(g, mt) + "(&" + mp.code + ", " + kr + ", " + tv + ", {n.line}); }}")
   return false
@@ -1092,6 +1256,9 @@ fn s_range(var g: G, n: Node) -> Bool:
   var decl_in_body = ""
   var k_of_par = ""
   var cnt_of_par = ""
+  var par_marks: [Int] = []
+  var ck_of_par = ""
+  var top_of_par = ""
   if n.is_par:
     let cnt = tmp(&g)
     let k = tmp(&g)
@@ -1106,22 +1273,118 @@ fn s_range(var g: G, n: Node) -> Bool:
     # backtrace to the frame of the function running the loop.
     let top = tmp(&g)
     emit(&g, "VU_PAR_TOP(" + top + ");")
+    # the lists the body owns an element of: their lengths checked here, once (par_check_owned)
+    g.par_owned = {}
+    g.par_ok = tmp(&g)
+    par_marks.push(g.lines.len)
+    emit(&g, "/* vu par checks */")
+    # Chunks: a thread takes ck passes at a time, so a fine-grained loop doesn't hand out one pass
+    # at a time (every thread fetching from one counter: bench/design/soa_par was slower on 4 threads
+    # than on 1), while about 16 chunks a thread keep uneven passes (mandelbrot's rows) balanced.
+    let ck = tmp(&g)
+    emit(&g, "int64_t " + ck + " = (int64_t)(" + cnt + " / ((uint64_t)vu_par_threads() * 16)); if (" + ck + " < 1) " + ck + " = 1;")
     emit(&g, "__atomic_add_fetch(&vu_par_live, 1, __ATOMIC_SEQ_CST);")
-    emit(&g, "#pragma omp parallel")
-    open(&g, "{{")
-    emit(&g, "vu_thread_guard();")
-    emit(&g, "VU_PAR_JOIN(" + top + ");")
-    emit(&g, "#pragma omp for schedule(dynamic)")
+    if g.par_omp:
+      emit(&g, "#pragma omp parallel")
+      open(&g, "{{")
+      emit(&g, "vu_thread_guard();")
+      emit(&g, "VU_PAR_JOIN(" + top + ");")
+    top_of_par = top + ""
     k_of_par = k + ""
     cnt_of_par = cnt + ""
+    ck_of_par = ck + ""
     decl_in_body = "int64_t " + cn + " = (int64_t)((uint64_t)" + ta + " + " + k + " * (uint64_t)" + step + ");"
   var lp = Loop([], [], false)
   var div = false
   if n.is_par:
-    div = loop_copy(&g, n, "for (uint64_t " + k_of_par + " = 0; " + k_of_par + " < " + cnt_of_par + "; " + k_of_par + "++) {{", cn, decl_in_body, &lp)
+    # The body runs as a function of its own over a chunk of passes, lo to hi, which the region's
+    # threads call for one chunk at a time: compiled inside OpenMP's outlined region, the same loop
+    # did a quarter more work (bench/design/snt: 13.3 G instructions on one thread, against 10.3 G
+    # for the loop written without par).
+    let lo = tmp(&g)
+    let hi = tmp(&g)
+    var outer: [Str] = []
+    swap(&outer, &g.lines)
+    let sind = g.ind
+    g.ind = 1
+    if step == "1" and not n.flag:
+      # (a chunk is an ordinary range loop, so loop versioning applies to it: indexes of the lists it
+      # only reads, xs[i] with i the counter, are checked once a chunk, and so on. A par body always
+      # writes an owned element, so it is never a tried copy: those only compute numbers.)
+      let wlo = tmp(&g)
+      let whi = tmp(&g)
+      emit(&g, "int64_t " + wlo + " = (int64_t)((uint64_t)" + ta + " + " + lo + "); int64_t " + whi + " = (int64_t)((uint64_t)" + ta + " + " + hi + ");")
+      div = versioned(&g, n, "for (int64_t " + cn + " = " + wlo + "; " + cn + " < " + whi + "; " + cn + "++) {{", cn, wlo, whi, "1", before, &lp)
+    else: div = loop_copy(&g, n, "for (uint64_t " + k_of_par + " = " + lo + "; " + k_of_par + " < " + hi + "; " + k_of_par + "++) {{", cn, decl_in_body, &lp)
+    var wlines: [Str] = []
+    swap(&wlines, &g.lines)
+    swap(&outer, &g.lines)
+    g.ind = sind
+    let text = join(wlines, "\n")
+    g.npar += 1
+    let wf = "fn_vu_par{g.npar}"
+    var ps: [Str] = []
+    var tys: [Str] = []
+    var args: [Str] = []
+    var seen: {Str: Bool} = {}
+    for si in 0..g.scopes.len:
+      for v in copy_ints(g.scopes[si].order):
+        let c = g.vars[v].cname + ""
+        if c == "" or c in seen or c == cn or not has_word(text, c): continue
+        seen[c] = true
+        var cty = ct(g, g.vars[v].ty)
+        if g.vars[v].ptr: cty = cty + " *"
+        # (restrict as in the function around it: distinct Vu variables never share what they point
+        # at while one of them changes it)
+        if g.vars[v].ptr: ps.push(cty + "restrict " + c)
+        else: ps.push(cty + " " + c)
+        tys.push(cty + "")
+        args.push(c + "")
+    for c in [ta, step, g.par_ok]:
+      if c != "" and is_name_start(c[0]) and not (c in seen) and has_word(text, c):
+        seen[c] = true
+        var cty = "int64_t"
+        if c == g.par_ok: cty = "bool"
+        ps.push(cty + " " + c)
+        tys.push(cty + "")
+        args.push(c + "")
+    ps.push("uint64_t " + lo)
+    ps.push("uint64_t " + hi)
+    g.sigs.push("static __attribute__((noinline)) void " + wf + "(" + join(ps, ", ") + ")")
+    g.bodies.push(text)
+    if g.par_omp:
+      let nch = tmp(&g)
+      let c = tmp(&g)
+      emit(&g, "uint64_t " + nch + " = " + cnt_of_par + " / (uint64_t)" + ck_of_par + " + (" + cnt_of_par + " % (uint64_t)" + ck_of_par + " != 0);")
+      emit(&g, "#pragma omp for schedule(dynamic, 1)")
+      open(&g, "for (uint64_t " + c + " = 0; " + c + " < " + nch + "; " + c + "++) {{")
+      var call_args = copy_strs(args)
+      call_args.push(c + " * (uint64_t)" + ck_of_par)
+      call_args.push("(" + cnt_of_par + " - " + c + " * (uint64_t)" + ck_of_par + " > (uint64_t)" + ck_of_par + " ? " + c + " * (uint64_t)" + ck_of_par + " + (uint64_t)" + ck_of_par + " : " + cnt_of_par + ")")
+      emit(&g, wf + "(" + join(call_args, ", ") + ");")
+      close(&g)
+    else:
+      # Vu's pool (vu_par_run, in the runtime): the body's function through a trampoline that takes
+      # its arguments from an array of their addresses, run a chunk at a time by every thread
+      var unpack: [Str] = []
+      for i in 0..tys.len: unpack.push("*(" + tys[i] + " *)vu_a[{i}]")
+      unpack.push("vu_lo")
+      unpack.push("vu_hi")
+      g.sigs.push("static void " + wf + "_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi)")
+      g.bodies.push("    void **vu_a = (void **)vu_ctx; (void)vu_a;\n    " + wf + "(" + join(unpack, ", ") + ");")
+      let av = tmp(&g)
+      var addrs: [Str] = []
+      for ar in args: addrs.push("(void *)&" + ar)
+      if addrs.len == 0: addrs.push("NULL")
+      emit(&g, "void *" + av + "[] = {{" + join(addrs, ", ") + "}};")
+      # (par_roots, for the par loops' reach of C calls, reads the block after this line)
+      emit(&g, "/* #pragma omp parallel: Vu's pool */")
+      emit(&g, "{{ vu_par_run(" + wf + "_t, " + av + ", " + cnt_of_par + ", (uint64_t)" + ck_of_par + ", VU_PAR_TOPP(" + top_of_par + ")); }}")
+    g.lines[par_marks[0]] = "bool " + g.par_ok + " = " + par_check_owned(g, ta, cnt_of_par, step) + ";"
+    g.par_owned = {}
     for v in frozen: g.vars[v].frozen.pop()
     g.par_on = false
-    close(&g)
+    if g.par_omp: close(&g)
     emit(&g, "__atomic_sub_fetch(&vu_par_live, 1, __ATOMIC_SEQ_CST);")
   else:
     var header = ""
@@ -2888,7 +3151,94 @@ fn names_node(e: Node, name: Str) -> Bool:
     if names_node(k, name): return true
   return false
 
+# s.split(...), s.chars() or s.codes() on a Str, which a for loop can take one at a time (each_split)
+fn split_call(var g: G, e: Node) -> Bool:
+  if e.k != "call" or e.kids[0].k != "field": return false
+  let name = e.kids[0].name
+  if name == "split":
+    if e.kids.len > 2 or (e.kids.len == 2 and e.kids[1].flag): return false
+  elif name == "chars" or name == "codes":
+    if e.kids.len != 1: return false
+  else: return false
+  return probe_type(&g, e.kids[0].kids[0]) == "Str"
+
+# for w in s.split() / s.split(sep): the pieces one at a time, each a view of its bytes in s
+# (vu_split_view), instead of a list of them all first; for c in s.chars(): each character, a view
+# too; for x in s.codes(): each code point. s is read in place when
+# the loop doesn't mention it (else a copy is used, as the list was made before the loop ran).
+fn each_split(var g: G, n: Node) -> Bool:
+  let call = n.kids[0]
+  let recv = call.kids[0].kids[0]
+  let pushed = rep_enter(&g, n.line, "for " + n.name + " in ...")
+  open(&g, "{{")
+  push_scope(&g, false)
+  var rc = ""
+  var root = -1
+  let rp = place(&g, recv)
+  let rroot = root_name_node(recv)
+  if rp.ok and rroot != "" and not mentions_name(n.kids[1], rroot):
+    read_check(g, rp, n.line)
+    rc = rp.code + ""
+    root = rp.root
+  else:
+    # (an owned value: a copy of a variable)
+    let r = value(&g, recv, "Str")
+    let cname = tmp(&g)
+    let hv = new_var(&g, "$", "Str", cname, "local", true, false, n.line)
+    emit(&g, "vu_str " + cname + " = " + r.code + ";")
+    order_push(&g, hv)
+    rc = cname
+  var sep = "NULL"
+  if call.kids.len == 2:
+    let se = call.kids[1].kids[0]
+    let s = value(&g, se, "Str")
+    if s.ty != "Str": err(g, n.line, "s.split() splits on whitespace; s.split(sep) splits on a Str separator, not " + tn(s.ty))
+    let sname = tmp(&g)
+    let sv = new_var(&g, "$", "Str", sname, "local", true, false, n.line)
+    emit(&g, "vu_str " + sname + " = " + s.code + ";")
+    order_push(&g, sv)
+    sep = "&" + sname
+  let pos = tmp(&g)
+  emit(&g, "int64_t " + pos + " = 0;")
+  let before = snapshot(g)
+  open(&g, "for (;;) {{")
+  if root >= 0: g.vars[root].frozen.push(Frz("read", n.line))
+  g.loops.push(Loop([], [], false))
+  push_scope(&g, true)
+  let pc = tmp(&g)
+  let kind = call.kids[0].name
+  var et = "Str"
+  if kind == "codes":
+    et = "Int"
+    emit(&g, "int64_t " + pc + "; if (!vu_code_next(&(" + rc + "), &" + pos + ", &" + pc + ")) break;")
+  else:
+    # (a piece is a view, which dropping leaves alone, unless a for var loop puts a new Str there)
+    if kind == "chars": emit(&g, "vu_str " + pc + "; if (!vu_char_view(&(" + rc + "), &" + pos + ", &" + pc + ")) break;")
+    else: emit(&g, "vu_str " + pc + "; if (!vu_split_view(&(" + rc + "), " + sep + ", &" + pos + ", &" + pc + ", {n.line})) break;")
+    let pv = new_var(&g, "$", "Str", pc, "local", true, false, n.line)
+    order_push(&g, pv)
+  let vc = var_cname(&g, n.name)
+  let vv = new_var(&g, n.name, et, vc, "ref", n.flag, true, n.line)
+  declare(&g, vv)
+  emit(&g, ct(g, et) + " *" + vc + " = &" + pc + ";")
+  let div = run_block(&g, n.kids[1])
+  let lpi = g.loops.pop()
+  if root >= 0: g.vars[root].frozen.pop()
+  close(&g)
+  let sc = g.scopes.pop()
+  emit_drops_scope(&g, sc)
+  close(&g)
+  let ends = ends_of(g, div, lpi.cont)
+  loop_check(&g, before, ends)
+  var ms: [Snap] = []
+  ms.push(snap_copy(before))
+  for s in lpi.brk: ms.push(snap_copy(s))
+  merge(&g, ms)
+  rep_leave(&g, pushed)
+  return false
+
 fn s_each(var g: G, n: Node) -> Bool:
+  if n.name2 == "" and split_call(&g, n.kids[0]): return each_split(&g, n)
   if each_as_range(&g, n): return false
   if n.kids[0].k == "slice":
     let st0 = probe_type(&g, n.kids[0].kids[0])
@@ -2926,7 +3276,7 @@ fn s_each(var g: G, n: Node) -> Bool:
   emit(&g, ct(g, t) + " *" + lp + " = &" + lst + "; int64_t " + ln + " = " + lp + "->" + cnt + ";")
   let before = snapshot(g)
   open(&g, "for (int64_t " + ix + " = 0; " + ix + " < " + ln + "; " + ix + "++) {{")
-  if is_map: emit(&g, "if (!" + lp + "->ents[" + ix + "].live) continue;   /* removed entry */")
+  if is_map: emit(&g, "if (!vu_mlive_" + mg(g, t) + "(&" + lp + "->ents[" + ix + "])) continue;   /* removed entry */")
   if root >= 0:
     var mode = "read"
     if n.flag: mode = "lock"
@@ -2966,4 +3316,89 @@ fn s_each(var g: G, n: Node) -> Bool:
   for s in lpi.brk: ms.push(snap_copy(s))
   merge(&g, ms)
   rep_leave(&g, pushed)
+  return false
+
+# s += a + b + c and s += "...{x}...": each piece appended to s itself, with its length reserved once,
+# instead of a new string made and then appended (and freed). Only when the right side doesn't name
+# s's variable (it would see s change while it's read) and can't fail (? would leave s with part of
+# the right side appended, where it was unchanged before).
+fn append_fused(var g: G, n: Node, target: Str) -> Bool:
+  let rhs = n.kids[1]
+  let root = root_name_node(n.kids[0])
+  if root == "" or mentions_name(rhs, root) or has_try(rhs) or has_orelse(rhs): return false
+  if rhs.k == "bin" and rhs.op == "+":
+    let ops = str_chain(&g, rhs)
+    if ops.len < 2: return false
+    # (a literal piece is put with its length known to the C compiler, with no temporary)
+    var bs: [Bw] = []
+    var lit: [Bool] = []
+    for x in ops:
+      let is_lit = x.k == "str" and all_text(x)
+      lit.push(is_lit)
+      if is_lit: bs.push(Bw(0, "", "Str", "", "", no_place()))
+      else: bs.push(bw_begin(&g, x, ""))
+    var lens: [Str] = []
+    var cats: [Str] = []
+    for i in 0..bs.len:
+      if lit[i]:
+        let text = text_of(ops[i])
+        lens.push("{text.len}")
+        cats.push("vu_str_put(&" + target + ", (const uint8_t *)" + cstr(text) + ", {text.len});")
+      else:
+        lens.push("(" + bs[i].code + ").len")
+        cats.push("vu_str_put(&" + target + ", (" + bs[i].code + ").data, (" + bs[i].code + ").len);")
+    var rc = "({{ vu_str_room(&" + target + ", " + join(lens, " + ") + "); " + join(cats, " ") + " }})"
+    var k = ops.len - 1
+    while k >= 0:
+      if not lit[k]:
+        let r = bw_end(&g, ops[k], bs[k], rc, "~void")
+        rc = r.code
+      k -= 1
+    emit(&g, rc + ";")
+    return true
+  if rhs.k == "str" and not all_text(rhs):
+    var sl: [Str] = []
+    for part in rhs.kids:
+      if part.k == "text":
+        sl.push("vu_str_room(&" + target + ", {part.v.len}); vu_str_put(&" + target + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
+        continue
+      let x = part.kids[0]
+      if probe_type(&g, x) == "Str":
+        if part.name != "" or part.name2 != "" or part.op != "" or part.prec != -1:
+          err(g, x.line, "format specs like :8 apply to numbers, not strings")
+        let b = bw_begin(&g, x, "")
+        let r = bw_end(&g, x, b, "({{ vu_str_room(&" + target + ", (" + b.code + ").len); vu_str_put(&" + target + ", (" + b.code + ").data, (" + b.code + ").len); }})", "~void")
+        sl.push(r.code + ";")
+      else:
+        let fo = fmt_one(&g, x, part)
+        if fo.code == "%lld": sl.push("vu_str_cat_int(&" + target + ", " + fo.ty + ");")
+        else: sl.push("vu_str_catf(&" + target + ", " + cstr(fo.code) + ", " + fo.ty + ");")
+    emit(&g, "{{ " + join(sl, " ") + " }}")
+    return true
+  return false
+
+fn has_orelse(e: Node) -> Bool:
+  if e.k == "orelse": return true
+  for k in e.kids:
+    if has_orelse(k): return true
+  return false
+
+# Before a par loop's threads start: whether each list the body owns an element of (xs[i], i the
+# counter) holds every index the loop gives (ta, ta + step, ..., cnt of them), as one C condition.
+fn par_check_owned(g: G, ta: Str, cnt: Str, step: Str) -> Str:
+  var out: [Str] = ["1"]
+  for v, line in g.par_owned:
+    let l = "(" + var_lv(g, v) + ").len"
+    let last = "((int64_t)((uint64_t)" + ta + " + (" + cnt + " - 1) * (uint64_t)" + step + "))"
+    out.push("(" + cnt + " == 0 || (" + cnt + " <= (uint64_t)" + l + " && " + ta + " >= 0 && " + last + " < (int64_t)" + l + "))")
+  return join(out, " && ")
+
+# Whether identifier w appears in C text t as a whole word.
+fn has_word(t: Str, w: Str) -> Bool:
+  var i = t.find(w)
+  while i >= 0:
+    let before = i == 0 or not is_name_char(t[i - 1])
+    let after = i + w.len >= t.len or not is_name_char(t[i + w.len])
+    if before and after: return true
+    i = t.find(w, i + 1)
   return false
