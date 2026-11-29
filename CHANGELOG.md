@@ -3640,6 +3640,41 @@ below 2^62 whose sum still overflows): found nothing. 2: 976 (a length-specializ
 longer, shorter and emptied lists): found nothing. All targeted tests (847 before 976), run_loops
 seeds 1300-1599 and 200 random range-proof programs pass.
 
+## Round 37 (codegen): what integration found (branch speed-all)
+
+speed-all merges main, speed-codegen, speed-memory, speed-runtime, speed-build and speed-design.
+Combining them turned up interactions that none of the branches showed on its own. Fixed in this
+round:
+
+- **Loop copies against inlining.** A loop copied for one proven addition doubled k-nucleotide's map
+  lookup, and clang stopped inlining it (17.4G -> 19.5G instructions). A loop that does heavier work
+  is now copied only when it's versioned for another reason.
+- **A false sanitizer report.** Under gcc's AddressSanitizer, a whole-unrolled loop (speed-build's
+  pragma) that inlines runtime's map lookup reported a stack-use-after-scope that isn't one:
+  targeted 148 failed in CI on Linux x86-64 only, which a bisection in CI, one job per merge, pinned
+  on the two together. The pragma is now `VU_UNROLL16`, off under AddressSanitizer.
+  `spec_clean` used to reject the pragma, which threw away every tried copy holding an unrolled
+  loop; with that fixed, mandelbrot 8000 went from 15.12G to 12.96G instructions (Rust 15.05G).
+- **Struct-of-arrays lost.** The `for x in xs` rewrite didn't record the list's type for design's
+  struct-of-arrays pass, which then didn't split the list: soa2 2.88G -> 1.80G.
+- **Compile time.** The range proofs' box search on every loop made vtsc's check 52% slower
+  (7.49G -> 11.37G instructions). The search now runs only when the narrowest box proves more than
+  the widest, and the rewritten for-in loops aren't copied for their own index: 7.72G.
+  `tests/run_cli.sh` checks that a 300-function program of loops takes at most 3 times its
+  unversioned front-end time (1.9x now; the slow version was 5.1x).
+- **Closure calls.** Loops that call function values are now versioned, and `for p in ps` over
+  plain structs became an index loop. With design's closure copies: hof 0.24 s -> 0.09 s (Rust
+  0.09 s), hof2 0.50 s -> 0.43 s (Rust 0.32 s).
+- **Push fusion.** `for i in a..b: xs.push(e)` (after at most three lets) reserves once and stores
+  in place: revcomp 0.843G -> 0.623G instructions (Rust 0.65G).
+
+Left open:
+- spectral-norm on Linux ARM64. On aarch64, gcc doesn't vectorize the proven loop: NEON has no
+  64-bit integer multiply, and clang works around that with scalar multiplies. Measured on the M1
+  with Homebrew gcc 14: the same C takes 15.76G instructions with gcc and 12.59G with clang.
+- design's own soa regression (2.04G on speed-design against 1.07G on main).
+- hof2's closure that returns a product, which needs a tried copy of a known closure.
+
 ## Round 35: memory, ownership and layout (branch speed-memory)
 
 Measured on a shared 10-core M1 Mac (four agents at work, so wall times are medians of 5 to 9
