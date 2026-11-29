@@ -3571,4 +3571,7 @@ vknip and vgolint's sources), keeps it only if its C is the seed's, and checks i
 `packaging/tools/build.sh` builds vlint trained on ts/vtests. A macOS run of release.sh (armv8-a):
 the released compiler checking itself 2.041 -> 1.654 G (-18.9%), 0.202 -> 0.176 s, checking vtsc
 7.44 -> 6.22 G (-16.3%); the script took 162 s. Linux not run here (CI's release job runs it).
+`VU_PGO=1 compiler/build.sh` installs a profile-guided compiler (trained on checking vuc.vu alone:
+golint/main.vu checked with 17.9% fewer instructions, vtsc 15.5%); it isn't the default because the
+build took 102 s against 59 s (one run each, loaded machine).
 
