@@ -3928,12 +3928,14 @@ change.) The rest are as before. What changed:
   a new key is one copy into a chunk, not a malloc. knucleotide 16.39G -> 13.09G.
 - `if k in m: ... m[k] ...` finds the entry once when the block names `m` only as `m[k]` and `k`
   can't change.
-- heap.pop takes the last element to the bottom along the children that go first, then back up
-  (one comparison a level going down), with index arithmetic that can't overflow left
-  unchecked: a 1M-job heap 0.137 s, 746M instructions -> 0.12 s, 634M; Rust's BinaryHeap 0.10-0.11
-  s, 496M. The rest is the comparison closure branching on data (it reads its struct arguments
-  through pointers, so clang can't load them unconditionally: loading them first in the C by hand
-  is 5% faster) and swap writing two elements a level where BinaryHeap moves one into a hole.
+- heap moves a hole, as Rust's BinaryHeap does: new list methods `xs.sift_up(i, by: f)` and
+  `xs.sift_down(i, by: f)`, written out per call in C (VU_SIFT_UP, VU_SIFT_DOWN, like `sort(by:)`,
+  so the comparison inlines), hold the element aside, move the elements it passes into its place
+  (one copy a level, not a swap) and write it once at the end; sift_down goes to the bottom along
+  the children that go first (one comparison a level), then back up. heap.push, pop and heapify are
+  each one call. A 1M-job heap: 0.137 s, 746M instructions -> 0.096 s, 402M; Rust's BinaryHeap
+  0.096 s, 496M (the same median of 15 alternated runs). The comparison closure still branches on
+  data (it reads its struct arguments through pointers; that's the codegen round's).
 - chars(), codes() and char_count() decode 2- and 3-byte characters inline.
 
 Tried and not kept: a SwissTable for Str keys too (knucleotide 20% slower: the entries in
@@ -3942,10 +3944,12 @@ collisions were random either way). Attack rounds: targeted 845 (every UTF-8 lea
 second and third bytes on both sides of each boundary), 846 (heap pops against heapq, many equal
 keys), 847 (a sliding window filling the Int table with removed buckets, Byte and Bool keys),
 848 (Str keys kept past the map, churn through the key chunks, long and empty keys), 849 (`in`
-then index with += and =, adds and removes in the block, elif/else, a var key, list values) and 850 (Int keys that collide at
-first, removes and re-adds across the hash switch, owned values moved by the rehash, Byte keys,
+then index with += and =, adds and removes in the block, elif/else, a var key, list values) 851-853 (sift_up/sift_down
+against heapq with Int, Str and owned struct elements under ASan, a capturing closure, a named
+function, one element, an index past the end, a comparison that reads the list: rejected) and 850
+(Int keys that collide at first, removes and re-adds across the hash switch, owned values moved by the rehash, Byte keys,
 extreme keys), against Python; the switch forced (VU_IPROBE 0, 1 and 3) under ASan and UBSan on
-841, 849 and 850: nothing found. 870 targeted tests pass. Not run here: the full gate.
+841, 849 and 850: nothing found. 873 targeted tests pass. Not run here: the full gate.
 
 **Weighed, not built (design round 3):**
 

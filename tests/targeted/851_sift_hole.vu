@@ -1,0 +1,62 @@
+# attack: xs.sift_up / xs.sift_down hold the element aside and move the others into its place; owned elements (lists, Str) must neither leak nor be freed twice, a closure capturing a variable, a named function, sift_down from the middle (heapify), one and two elements, every pop order against Python's heapq
+# expect: output -544 9223372036854775807 99 | 9 5 3 1 | b4 a3 c3 d1 | 7 | 0 1 2 3 4 5 6 7 8 9 10 11
+import heap
+
+type Task:
+  pri: Int
+  tags: [Str]
+
+fn later(a: Int, b: Int) -> Bool:
+  return a > b
+
+fn main():
+  var s = 7
+  var xs: [Int] = []
+  var check = 0
+  for i in 0..3000:
+    s = s *% 6364136223846793005 +% 1442695040888963407
+    xs.push((s >>> 40) % 500)
+    xs.sift_up(xs.len - 1, by: fn(a: Int, b: Int) -> Bool => a < b)
+    if i % 4 == 3:
+      xs.swap(0, xs.len - 1)
+      check = check *% 31 +% xs.pop()
+      if xs.len > 0: xs.sift_down(0, by: fn(a: Int, b: Int) -> Bool => a < b)
+  var prev = -1
+  var ok = true
+  while xs.len > 0:
+    xs.swap(0, xs.len - 1)
+    let v = xs.pop()
+    if xs.len > 0: xs.sift_down(0, by: fn(a: Int, b: Int) -> Bool => a < b)
+    if v < prev: ok = false
+    prev = v
+    check = check *% 7 +% v
+  var out = "{check % 10000} "
+  if ok: out += "9223372036854775807"
+  out += " {prev % 100}"
+  var ys = [1, 9, 3, 5]
+  heap.heapify(&ys, later)
+  var desc = ""
+  while ys.len > 0: desc += " {heap.pop(&ys, later)}"
+  out += " |" + desc
+  let bias = 1
+  var ts: [Task] = []
+  heap.push(&ts, Task(3, ["a", "x"]), fn(a: Task, b: Task) -> Bool => a.pri + bias > b.pri + bias or (a.pri == b.pri and a.tags[0] < b.tags[0]))
+  heap.push(&ts, Task(1, ["d"]), fn(a: Task, b: Task) -> Bool => a.pri + bias > b.pri + bias or (a.pri == b.pri and a.tags[0] < b.tags[0]))
+  heap.push(&ts, Task(4, ["b", "y", "z"]), fn(a: Task, b: Task) -> Bool => a.pri + bias > b.pri + bias or (a.pri == b.pri and a.tags[0] < b.tags[0]))
+  heap.push(&ts, Task(3, ["c"]), fn(a: Task, b: Task) -> Bool => a.pri + bias > b.pri + bias or (a.pri == b.pri and a.tags[0] < b.tags[0]))
+  out += " |"
+  while ts.len > 0:
+    let t = heap.pop(&ts, fn(a: Task, b: Task) -> Bool => a.pri + bias > b.pri + bias or (a.pri == b.pri and a.tags[0] < b.tags[0]))
+    out += " " + t.tags[0] + "{t.pri}"
+  var one = [7]
+  one.sift_down(0, by: later)
+  one.sift_up(0, by: later)
+  out += " | {one[0]}"
+  var names: [Str] = []
+  for i in 0..12: names.push("n{11 - i}")
+  heap.heapify(&names, fn(a: Str, b: Str) -> Bool => a.len < b.len or (a.len == b.len and a < b))
+  out += " |"
+  while names.len > 0:
+    let n = heap.pop(&names, fn(a: Str, b: Str) -> Bool => a.len < b.len or (a.len == b.len and a < b))
+    out += " " + n[1..n.len]
+  print(out)

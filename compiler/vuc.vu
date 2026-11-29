@@ -4932,7 +4932,7 @@ fn builtin_type_msg(n: Str) -> Str:
 # Whether name is one of the built-in methods of values of kind kd (those come first).
 fn builtin_method(kd: Str, name: Str) -> Bool:
   if kd == "str": return is_str_method(name) or name == "reserve" or name == "read_le" or name == "read_be"
-  if kd == "list": return name == "push" or name == "reserve" or name == "pop" or name == "truncate" or name == "copy_within" or name == "take_str" or name == "read_le" or name == "read_be" or name == "sort" or name == "swap"
+  if kd == "list": return name == "push" or name == "reserve" or name == "pop" or name == "truncate" or name == "copy_within" or name == "take_str" or name == "read_le" or name == "read_be" or name == "sort" or name == "swap" or name == "sift_up" or name == "sift_down"
   if kd == "map": return name == "get" or name == "remove"
   return false
 
@@ -5022,6 +5022,9 @@ fn g_call(var g: G, e: Node, expect: Str) -> CT:
     if fname == "read_le" or fname == "read_be": return read_int_call(&g, e, fname)
     if is_str_method(fname): return str_method(&g, e)
     if fname == "sort": return sort_method(&g, e)
+    if fname == "sift_up" or fname == "sift_down":
+      let sft = probe_type(&g, f.kids[0])
+      if tkind(g, sft) == "list": return sift_method(&g, e, fname == "sift_up")
     var recv_ty = ""
     if fname == "share": recv_ty = probe_type(&g, f.kids[0])
     if fname == "share" and tkind(g, recv_ty) == "shared":
@@ -6255,7 +6258,7 @@ fn mutated_roots(var g: G, e: Node, var out: {Int: Bool}):
     target = root_name_node(e.kids[0])
   elif e.k == "call" and e.kids[0].k == "field":
     let m = e.kids[0].name
-    if m == "push" or m == "remove" or m == "reserve" or m == "pop" or m == "truncate" or m == "copy_within" or m == "take_str" or m == "sort" or m == "swap": target = root_name_node(e.kids[0].kids[0])
+    if m == "push" or m == "remove" or m == "reserve" or m == "pop" or m == "truncate" or m == "copy_within" or m == "take_str" or m == "sort" or m == "swap" or m == "sift_up" or m == "sift_down": target = root_name_node(e.kids[0].kids[0])
     # a method whose first parameter is var changes its receiver
     if target == "":
       if mc = method_call(&g, e):
@@ -7075,6 +7078,40 @@ fn sort_by(var g: G, e: Node, p: Place, by_at: Int) -> CT:
   var deref = ""
   if by_value(g, et): deref = "*"
   return CT("({{ vu_fn " + fv + " = " + r.code + "; VU_SORT_BY(" + ct(g, et) + ", (" + p.code + ").data, (" + p.code + ").len, " + rev + ", vu_call_" + mg(g, ft) + ", " + fv + ", " + deref + ");" + drop + " }})", "~void")
+
+# xs.sift_up(i, by: f) and xs.sift_down(i, by: f): the moves of a heap kept in xs (std/heap.vu), where
+# by says whether a goes before b. sift_up moves the element at i up while it goes before its parent;
+# sift_down moves it down below the children that go before it. Written out per call (VU_SIFT_UP,
+# VU_SIFT_DOWN) so the comparison inlines, with the element held aside and the others moved into its
+# place one at a time instead of swapped.
+fn sift_method(var g: G, e: Node, up: Bool) -> CT:
+  var nm = "sift_down"
+  if up: nm = "sift_up"
+  if nargs_of(e) != 2 or e.kids[1].flag or not e.kids[2].flag or e.kids[2].name != "by":
+    err(g, e.line, "." + nm + "(i, by: f) takes an index and by: fn(a, b) -> Bool (whether a goes before b)")
+  let p = place(&g, e.kids[0].kids[0])
+  if not p.ok or tkind(g, p.ty) != "list": err(g, e.line, "." + nm + "() works on a list stored in a variable")
+  write_check(&g, p, e.line, false)
+  pure_index(&g, e.kids[1].kids[0])
+  let iv = value(&g, e.kids[1].kids[0], "Int")
+  if iv.ty != "Int": err(g, e.line, "." + nm + "(i, by: f) takes an Int index, not " + tn(iv.ty))
+  let et = inner_of(p.ty)
+  let ft = fn_type(&g, [et, et], "Bool", false)
+  let fe = e.kids[2].kids[0]
+  # the comparison runs while the list is being rearranged, so it can't see the list
+  let root = root_name_node(e.kids[0].kids[0])
+  if root != "" and mentions_name(fe, root): err(g, fe.line, "the comparison given to " + root + "." + nm + "(by: ...) can't use " + root + " itself: it's being rearranged while the comparison runs")
+  let r = gen(&g, fe, ft)
+  if owned_fn(r.ty) != ft: err(g, fe.line, "by: takes a " + tn(ft) + " (whether a goes before b), not " + tn(r.ty))
+  let fv = tmp(&g)
+  let ix = tmp(&g)
+  var drop = ""
+  if not r.p.ok and tkind(g, r.ty) == "fn": drop = " vu_fn_drop(&" + fv + ");"
+  var deref = ""
+  if by_value(g, et): deref = "*"
+  var mac = "VU_SIFT_DOWN"
+  if up: mac = "VU_SIFT_UP"
+  return CT("({{ int64_t " + ix + " = " + iv.code + "; vu_fn " + fv + " = " + r.code + "; " + mac + "(" + ct(g, et) + ", &" + p.code + ", " + ix + ", vu_call_" + mg(g, ft) + ", " + fv + ", " + deref + ", {e.line});" + drop + " }})", "~void")
 
 # xs.sort(key: fn(x) => x.age): sorted by what the function gives for each element (an Int, Float,
 # Byte, Bool or Str), stable, any element type; reverse: true as well. The key is computed once for
@@ -14935,7 +14972,7 @@ fn lsp_complete(ents: [IndexEntry], lines: [Str], pos: LspPos) -> Str:
         if e.k == "fn" and e.name.startswith(w.name) and first_param_is(e.sig, tp[1], t): add_item(&items, &seen, e.name, 2, e.sig)
       var builtin: [Str] = []
       if t == "Str": builtin = ["split", "join", "strip", "lstrip", "rstrip", "startswith", "endswith", "upper", "lower", "find", "count", "replace", "chars", "codes", "char_count", "is_utf8", "hex", "len"]
-      elif t.startswith("["): builtin = ["push", "pop", "truncate", "swap", "sort", "reserve", "copy_within", "len"]
+      elif t.startswith("["): builtin = ["push", "pop", "truncate", "swap", "sort", "sift_up", "sift_down", "reserve", "copy_within", "len"]
       elif t.startswith("{{"): builtin = ["get", "remove", "len"]
       for b in builtin:
         if b.startswith(w.name): add_item(&items, &seen, b, 2, t + "." + b)
@@ -16701,6 +16738,36 @@ fn rt_runtime() -> Str:
   s += "        if (vu_i < vu_mid) {{ memcpy(vu_dst + vu_k, vu_src + vu_i, (size_t)(vu_mid - vu_i) * sizeof(T)); vu_k += vu_mid - vu_i; }} \\\n"
   s += "        if (vu_j < vu_hi) memcpy(vu_dst + vu_k, vu_src + vu_j, (size_t)(vu_hi - vu_j) * sizeof(T)); \\\n"
   s += "    }}\n"
+  s += "/* xs.sift_up(i, by: f) and xs.sift_down(i, by: f) (std/heap.vu): the element at i is held in vu_x and\n"
+  s += "   the elements it passes move into the hole it leaves, one copy a level (as Rust's BinaryHeap), and it\n"
+  s += "   is written once at the end. sift_down goes to the bottom along the children that go first (one\n"
+  s += "   comparison a level), then back up, no higher than i. */\n"
+  s += "#define VU_SIFT_UPTO(CALL, F, DEREF, TOP) \\\n"
+  s += "    while (vu_i > (TOP)) {{ \\\n"
+  s += "        int64_t vu_p = (vu_i - 1) >> 1; \\\n"
+  s += "        if (!CALL(F, DEREF(&vu_x), DEREF(&vu_a[vu_p]))) break; \\\n"
+  s += "        vu_a[vu_i] = vu_a[vu_p]; vu_i = vu_p; \\\n"
+  s += "    }}\n"
+  s += "#define VU_SIFT_UP(T, L, I, CALL, F, DEREF, LINE) do {{ \\\n"
+  s += "    T *vu_a = (L)->data; int64_t vu_n = (L)->len, vu_i = (I); \\\n"
+  s += "    if ((uint64_t)vu_i >= (uint64_t)vu_n) vu_fail(LINE, \"sift_up(%lld) on a list of length %lld\", (long long)vu_i, (long long)vu_n); \\\n"
+  s += "    T vu_x = vu_a[vu_i]; \\\n"
+  s += "    VU_SIFT_UPTO(CALL, F, DEREF, 0) \\\n"
+  s += "    vu_a[vu_i] = vu_x; \\\n"
+  s += "}} while (0)\n"
+  s += "#define VU_SIFT_DOWN(T, L, I, CALL, F, DEREF, LINE) do {{ \\\n"
+  s += "    T *vu_a = (L)->data; int64_t vu_n = (L)->len, vu_i = (I), vu_s = vu_i; \\\n"
+  s += "    if ((uint64_t)vu_i >= (uint64_t)vu_n) vu_fail(LINE, \"sift_down(%lld) on a list of length %lld\", (long long)vu_i, (long long)vu_n); \\\n"
+  s += "    T vu_x = vu_a[vu_i]; \\\n"
+  s += "    int64_t vu_c = 2 * vu_i + 1;   /* (i < n, so no overflow) */ \\\n"
+  s += "    while (vu_c < vu_n - 1) {{ \\\n"
+  s += "        vu_c += (int64_t)CALL(F, DEREF(&vu_a[vu_c + 1]), DEREF(&vu_a[vu_c])); \\\n"
+  s += "        vu_a[vu_i] = vu_a[vu_c]; vu_i = vu_c; vu_c = 2 * vu_i + 1; \\\n"
+  s += "    }} \\\n"
+  s += "    if (vu_c == vu_n - 1) {{ vu_a[vu_i] = vu_a[vu_c]; vu_i = vu_c; }} \\\n"
+  s += "    VU_SIFT_UPTO(CALL, F, DEREF, vu_s) \\\n"
+  s += "    vu_a[vu_i] = vu_x; \\\n"
+  s += "}} while (0)\n"
   s += "#define VU_SORT_BY(T, DATA, LEN, REV, CALL, F, DEREF) do {{ \\\n"
   s += "    T *vu_a = (DATA); int64_t vu_n = (LEN); bool vu_rev = (REV); \\\n"
   s += "    if (vu_n > (int64_t)(PTRDIFF_MAX / sizeof(T))) vu_oom(); \\\n"

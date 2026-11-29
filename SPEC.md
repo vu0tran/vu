@@ -1131,6 +1131,8 @@ xs.sort()                               # in place; xs.sort(reverse: true)
 xs.sort(by: fn(a, b) => a.n > b.n)     # any element type: by says whether a goes first (stable)
 xs.sort(key: fn(p) => p.age)            # by what the function gives for each (Int, Float, Byte, Bool or Str)
 xs.swap(i, j)                           # exchange two elements in place
+xs.sift_up(i, by: f)                    # heap moves (std heap uses them): xs[i] up while f(it, parent);
+xs.sift_down(i, by: f)                  # down below the children f puts before it
 let lo = min(xs)                        # min/max of a list, or of two or more numbers: max(a, b, c)
 if 3 in xs: ...                         # whether an element == 3 (lists of Int, Float, Byte, Bool, Str)
 ```

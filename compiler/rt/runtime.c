@@ -1639,6 +1639,36 @@ static void vu_sort_key_str(void *base, int64_t n, size_t sz, vu_str (*key)(void
         if (vu_i < vu_mid) { memcpy(vu_dst + vu_k, vu_src + vu_i, (size_t)(vu_mid - vu_i) * sizeof(T)); vu_k += vu_mid - vu_i; } \
         if (vu_j < vu_hi) memcpy(vu_dst + vu_k, vu_src + vu_j, (size_t)(vu_hi - vu_j) * sizeof(T)); \
     }
+/* xs.sift_up(i, by: f) and xs.sift_down(i, by: f) (std/heap.vu): the element at i is held in vu_x and
+   the elements it passes move into the hole it leaves, one copy a level (as Rust's BinaryHeap), and it
+   is written once at the end. sift_down goes to the bottom along the children that go first (one
+   comparison a level), then back up, no higher than i. */
+#define VU_SIFT_UPTO(CALL, F, DEREF, TOP) \
+    while (vu_i > (TOP)) { \
+        int64_t vu_p = (vu_i - 1) >> 1; \
+        if (!CALL(F, DEREF(&vu_x), DEREF(&vu_a[vu_p]))) break; \
+        vu_a[vu_i] = vu_a[vu_p]; vu_i = vu_p; \
+    }
+#define VU_SIFT_UP(T, L, I, CALL, F, DEREF, LINE) do { \
+    T *vu_a = (L)->data; int64_t vu_n = (L)->len, vu_i = (I); \
+    if ((uint64_t)vu_i >= (uint64_t)vu_n) vu_fail(LINE, "sift_up(%lld) on a list of length %lld", (long long)vu_i, (long long)vu_n); \
+    T vu_x = vu_a[vu_i]; \
+    VU_SIFT_UPTO(CALL, F, DEREF, 0) \
+    vu_a[vu_i] = vu_x; \
+} while (0)
+#define VU_SIFT_DOWN(T, L, I, CALL, F, DEREF, LINE) do { \
+    T *vu_a = (L)->data; int64_t vu_n = (L)->len, vu_i = (I), vu_s = vu_i; \
+    if ((uint64_t)vu_i >= (uint64_t)vu_n) vu_fail(LINE, "sift_down(%lld) on a list of length %lld", (long long)vu_i, (long long)vu_n); \
+    T vu_x = vu_a[vu_i]; \
+    int64_t vu_c = 2 * vu_i + 1;   /* (i < n, so no overflow) */ \
+    while (vu_c < vu_n - 1) { \
+        vu_c += (int64_t)CALL(F, DEREF(&vu_a[vu_c + 1]), DEREF(&vu_a[vu_c])); \
+        vu_a[vu_i] = vu_a[vu_c]; vu_i = vu_c; vu_c = 2 * vu_i + 1; \
+    } \
+    if (vu_c == vu_n - 1) { vu_a[vu_i] = vu_a[vu_c]; vu_i = vu_c; } \
+    VU_SIFT_UPTO(CALL, F, DEREF, vu_s) \
+    vu_a[vu_i] = vu_x; \
+} while (0)
 #define VU_SORT_BY(T, DATA, LEN, REV, CALL, F, DEREF) do { \
     T *vu_a = (DATA); int64_t vu_n = (LEN); bool vu_rev = (REV); \
     if (vu_n > (int64_t)(PTRDIFF_MAX / sizeof(T))) vu_oom(); \

@@ -1,0 +1,6 @@
+# attack: the comparison given to sift_up can't read the list it rearranges
+# expect: reject can't use xs itself
+fn main():
+  var xs = [3, 1, 2]
+  xs.sift_up(2, by: fn(a: Int, b: Int) -> Bool => a < xs[0])
+  print("{xs[0]}")
