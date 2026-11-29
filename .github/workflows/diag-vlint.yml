@@ -28,7 +28,7 @@ jobs:
           CC=/tmp/gccsp VU_SPLIT=off ../compiler/vuc build --release vlint.vu -o /tmp/vl_sp
           VU_SPLIT=off /tmp/vuc_prev build --release vlint.vu -o /tmp/vl_prev
           cd ..
-          ulimit -s
+          ulimit -s; set +e
           for v in cur sp prev; do
             /tmp/vl_$v --threads 1 ts/probes > /tmp/out_$v 2> /tmp/err_$v; echo "$v rc=$? $(wc -l < /tmp/out_$v) lines $(tail -c 300 /tmp/err_$v)"
             /tmp/vl_$v ts/probes > /dev/null 2> /tmp/err2_$v; echo "$v threads rc=$? $(tail -c 200 /tmp/err2_$v)"
