@@ -3051,6 +3051,13 @@ fn main(fs: Fs, os: Os):
     # sanitizer builds don't use AVX-512 (AVX2's 32-byte slots fit), and keep use-after-return checks.
     if (san or san_pool) and march != "" and x86_host(os): argl.push("-mno-avx512f")
   if json: argl.push("-DVU_JSON_PANIC")
+  # A [Bool] the compiler keeps as bits (vu_bits) is a bit an element where that measured faster: on
+  # Linux (x86-64 2.1x, ARM64 1.2-1.35x on a sieve, bench/ci), not on Apple's chips (slower there:
+  # 0.72 -> 0.84 s); VU_BITS=1 or 0 says which.
+  var bits = not fs.exists("/System/Library/CoreServices/SystemVersion.plist")
+  if os.env("VU_BITS") == "1": bits = true
+  if os.env("VU_BITS") == "0": bits = false
+  if bits: argl.push("-DVU_BITS")
   if uses_par:
     for f in openmp_flags(fs, os): argl.push(f)
     argl.push("-DVU_PAR")

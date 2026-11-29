@@ -1,0 +1,11 @@
+# attack: a [Bool] kept as bits is still bounds-checked: index 64 of a 64-long list (the first bit of a word that isn't there) must stop the program, not read or write past the last word
+# expect: panic index 64 out of bounds
+fn main():
+  var b = [true] * 64
+  var n = 0
+  for i in 0..64:
+    if b[i]: n += 1
+  b[63] = false
+  let k = n
+  b[k] = true
+  print("{n}")

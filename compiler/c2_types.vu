@@ -22,6 +22,7 @@ type Var:
   frozen: [Frz]
   base: Int
   rgn: Str = ""   # a let whose value was built in a region (rgn_box): the region's C variable
+  bits: Bool = false   # a [Bool] kept as bits (vu_bits: see bits_ok)
 
 # What the language server knows about a name: a top-level item (k: fn, type, enum, const, iface,
 # variant), or a variable (k: var; sig is its type; line its declaration).
@@ -54,6 +55,7 @@ type Place:
   is_name: Bool
   ro: Bool      # inside a Shared value: read-only, whatever the variable
   n32: Str = ""   # an Int32 field ("Node.pos"): int32_t in C, read as an Int, writes range-checked
+  bits: Str = ""  # an element of a [Bool] kept as bits (bits_ok): C that stores it, the value to follow
 
 type CT:
   code, ty: Str
@@ -144,6 +146,7 @@ type Bw:
 
 type G:
   ctx: Ctx
+  bits_ok: {Int: Bool} = {}   # var xs = [b] * n whose name the rest of its block only indexes (bits_scan)
   rgn_ok: {Int: Bool} = {}   # lets whose name the rest of their block only reads (rgn_reads)
   boxret: Str = ""   # compiling a function's boxing copy (box_variants): its node type's box name
   thr: {Str: Bool} = {}   # functions that may run code on other threads (par, spawn, or calls not known)
@@ -1763,6 +1766,7 @@ fn merge2(var g: G, a: Snap, b: Snap):
 
 # A local's drop; a let built in a region and never moved (on this path) gives the region back instead.
 fn local_drop(g: G, v: Int) -> Str:
+  if g.vars[v].bits: return "vu_bits_free(&" + g.vars[v].cname + ");"
   let dc = drop_code(g, g.vars[v].ty, g.vars[v].cname)
   if g.vars[v].rgn != "" and g.vars[v].state == "no": return "VU_RGN_DROP(" + g.vars[v].rgn + ", " + dc[0..dc.len - 1] + ");"
   return dc
