@@ -670,9 +670,11 @@ __attribute__((noinline)) static void vu_lfree(void *p, size_t b) {
    the chunks go back at once instead of every node being visited and freed. That is sound because such
    a call can reach no node made before it (no argument holds one, and Vu has no globals): every node
    it makes is in its result or freed before it returns (onto the region's own free list), and a lent
-   value isn't changed. Only programs that run on one thread (no tasks or par loops: no node can be
-   sent away meanwhile) use them; --malloc and --profile builds don't. */
-#if defined(VU_ONE_THREAD) && !defined(VU_MT) && !defined(_OPENMP) && !defined(VU_PROF) && !defined(VU_MALLOC)
+   value isn't changed. The call can't start a par loop or a task (the compiler checks what it calls),
+   and programs with tasks don't use regions at all (a task waiting inside such a call would let another
+   task on its thread allocate into the region); --malloc and --profile builds don't either. Each thread
+   has its own regions and spare chunks. */
+#if !defined(VU_MT) && !defined(VU_PROF) && !defined(VU_MALLOC)
 #define VU_RGN 1
 #endif
 typedef struct { char *cur, *end; void *chunks, *free; int on; } vu_rgn;

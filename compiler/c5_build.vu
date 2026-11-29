@@ -752,7 +752,46 @@ fn sk_index(key: Str) -> Int:
   let z = find_byte(key, 0, 0)
   return int(key[z + 1..key.len]) else 0
 
+# Which functions may run code on another thread (a par loop or spawn in them or in what they call,
+# or a call whose target isn't known here: a function value, an interface, a generic): a region (see
+# rgn_box) is only for a call that can't, since a node it made on another thread would be outside it.
+fn thread_scan(var g: G, items: [Node]):
+  var calls: {Str: [Str]} = {}
+  var found: {Str: Bool} = {}
+  for name, f in g.fns:
+    var own = true
+    var cs: [Str] = []
+    if f.item >= 0 and f.item < items.len and items[f.item].op != "extern":
+      own = thr_walk(g, items[f.item], &cs)
+    found[name] = own
+    calls[name] = cs
+  swap(&found, &g.thr)
+  var changed = true
+  while changed:
+    changed = false
+    for name, cs in calls:
+      if g.thr[name]: continue
+      for c in cs:
+        if g.thr.get(c, true):
+          g.thr[name] = true
+          changed = true
+          break
+
+fn thr_walk(g: G, e: Node, var cs: [Str]) -> Bool:
+  if (e.is_par and e.k == "range") or e.k == "spawn": return true
+  if e.k == "call" and e.kids.len > 0:
+    let c = e.kids[0]
+    if c.k == "name":
+      if c.name in g.fns: cs.push(c.name + "")
+      elif c.name in g.gfn_nodes or c.name in g.ifns or c.name in g.gifn_owner: return true
+    elif c.k == "field" and c.name in g.fns: cs.push(c.name + "")
+    elif c.k != "field": return true
+  for k in e.kids:
+    if thr_walk(g, k, &cs): return true
+  return false
+
 fn build(var g: G, items: [Node]) -> Str:
+  thread_scan(&g, items)
   let consts = gen_consts(&g, items)
   vf_prepare(&g, items)
   var qi = 0

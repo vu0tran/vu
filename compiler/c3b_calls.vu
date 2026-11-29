@@ -692,7 +692,7 @@ fn rgn_box(g: G, a: Node, t: Str) -> Str:
   if a.k != "call" or a.kids[0].k != "name": return ""
   let fname = a.kids[0].name
   if not (fname in g.fns) or fname in g.gfn_nodes or lookup(g, fname) >= 0: return ""
-  if g.fns[fname].fails: return ""
+  if g.fns[fname].fails or g.thr.get(fname, true): return ""
   for pa in g.fns[fname].params:
     let k = tkind(g, pa.ty)
     let plain = is_scalar(pa.ty) or ((k == "struct" or k == "enum") and is_copy(g, pa.ty))

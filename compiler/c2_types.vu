@@ -138,6 +138,7 @@ type Bw:
 type G:
   ctx: Ctx
   rgn_ok: {Int: Bool} = {}   # lets whose name the rest of their block only reads (rgn_reads)
+  thr: {Str: Bool} = {}   # functions that may run code on other threads (par, spawn, or calls not known)
   rgn_used: {Str: Bool} = {}   # node types (box names) some region is for: only their boxes check
   structs: {Str: SInfo} = {}
   enums: {Str: EInfo} = {}

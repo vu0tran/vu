@@ -2016,6 +2016,7 @@ type Bw:
 type G:
   ctx: Ctx
   rgn_ok: {Int: Bool} = {}   # lets whose name the rest of their block only reads (rgn_reads)
+  thr: {Str: Bool} = {}   # functions that may run code on other threads (par, spawn, or calls not known)
   rgn_used: {Str: Bool} = {}   # node types (box names) some region is for: only their boxes check
   structs: {Str: SInfo} = {}
   enums: {Str: EInfo} = {}
@@ -6268,7 +6269,7 @@ fn rgn_box(g: G, a: Node, t: Str) -> Str:
   if a.k != "call" or a.kids[0].k != "name": return ""
   let fname = a.kids[0].name
   if not (fname in g.fns) or fname in g.gfn_nodes or lookup(g, fname) >= 0: return ""
-  if g.fns[fname].fails: return ""
+  if g.fns[fname].fails or g.thr.get(fname, true): return ""
   for pa in g.fns[fname].params:
     let k = tkind(g, pa.ty)
     let plain = is_scalar(pa.ty) or ((k == "struct" or k == "enum") and is_copy(g, pa.ty))
@@ -10457,7 +10458,46 @@ fn sk_index(key: Str) -> Int:
   let z = find_byte(key, 0, 0)
   return int(key[z + 1..key.len]) else 0
 
+# Which functions may run code on another thread (a par loop or spawn in them or in what they call,
+# or a call whose target isn't known here: a function value, an interface, a generic): a region (see
+# rgn_box) is only for a call that can't, since a node it made on another thread would be outside it.
+fn thread_scan(var g: G, items: [Node]):
+  var calls: {Str: [Str]} = {}
+  var found: {Str: Bool} = {}
+  for name, f in g.fns:
+    var own = true
+    var cs: [Str] = []
+    if f.item >= 0 and f.item < items.len and items[f.item].op != "extern":
+      own = thr_walk(g, items[f.item], &cs)
+    found[name] = own
+    calls[name] = cs
+  swap(&found, &g.thr)
+  var changed = true
+  while changed:
+    changed = false
+    for name, cs in calls:
+      if g.thr[name]: continue
+      for c in cs:
+        if g.thr.get(c, true):
+          g.thr[name] = true
+          changed = true
+          break
+
+fn thr_walk(g: G, e: Node, var cs: [Str]) -> Bool:
+  if (e.is_par and e.k == "range") or e.k == "spawn": return true
+  if e.k == "call" and e.kids.len > 0:
+    let c = e.kids[0]
+    if c.k == "name":
+      if c.name in g.fns: cs.push(c.name + "")
+      elif c.name in g.gfn_nodes or c.name in g.ifns or c.name in g.gifn_owner: return true
+    elif c.k == "field" and c.name in g.fns: cs.push(c.name + "")
+    elif c.k != "field": return true
+  for k in e.kids:
+    if thr_walk(g, k, &cs): return true
+  return false
+
 fn build(var g: G, items: [Node]) -> Str:
+  thread_scan(&g, items)
   let consts = gen_consts(&g, items)
   vf_prepare(&g, items)
   var qi = 0
@@ -14325,9 +14365,11 @@ fn rt_runtime() -> Str:
   s += "   the chunks go back at once instead of every node being visited and freed. That is sound because such\n"
   s += "   a call can reach no node made before it (no argument holds one, and Vu has no globals): every node\n"
   s += "   it makes is in its result or freed before it returns (onto the region's own free list), and a lent\n"
-  s += "   value isn't changed. Only programs that run on one thread (no tasks or par loops: no node can be\n"
-  s += "   sent away meanwhile) use them; --malloc and --profile builds don't. */\n"
-  s += "#if defined(VU_ONE_THREAD) && !defined(VU_MT) && !defined(_OPENMP) && !defined(VU_PROF) && !defined(VU_MALLOC)\n"
+  s += "   value isn't changed. The call can't start a par loop or a task (the compiler checks what it calls),\n"
+  s += "   and programs with tasks don't use regions at all (a task waiting inside such a call would let another\n"
+  s += "   task on its thread allocate into the region); --malloc and --profile builds don't either. Each thread\n"
+  s += "   has its own regions and spare chunks. */\n"
+  s += "#if !defined(VU_MT) && !defined(VU_PROF) && !defined(VU_MALLOC)\n"
   s += "#define VU_RGN 1\n"
   s += "#endif\n"
   s += "typedef struct {{ char *cur, *end; void *chunks, *free; int on; }} vu_rgn;\n"
