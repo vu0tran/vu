@@ -12232,7 +12232,8 @@ fn main(fs: Fs, os: Os):
   exit(0)
 
 # vu build --pgo ARGS: profile-guided optimization. The program is built with counters, run once per
-# --pgo with those arguments (through sh, in the current folder, its standard output discarded), and
+# --pgo with those arguments (through sh, in the current folder, its standard output discarded and its
+# input empty unless the arguments redirect them), and
 # built again with what the runs counted: which branches go which way, which calls and loops are hot.
 # The C is the same, so the program does exactly what it did; only the C compiler's choices change.
 # (gcc: -fprofile-partial-training keeps the code the runs didn't reach optimized as usual.)
@@ -12270,7 +12271,7 @@ fn pgo_build(fs: Fs, os: Os, argl: [Str], cfile: Str, out: Str, work: Str, runs:
   for r in runs:
     if why != "": break
     # (an exit status the program gives, 1 for a linter's findings, is fine; not found or a signal isn't)
-    let rc = os.run(["sh", "-c", "LLVM_PROFILE_FILE=" + shq(pdir + "/vu-%m.profraw") + " \"$0\" > /dev/null " + r, bin + ""]) else 127
+    let rc = os.run(["sh", "-c", "LLVM_PROFILE_FILE=" + shq(pdir + "/vu-%m.profraw") + " \"$0\" > /dev/null < /dev/null " + r, bin + ""]) else 127
     if rc >= 126: why = "the training run --pgo \"" + r + "\" failed (exit status {rc})"
   if why == "":
     # (gcc puts its profile in a folder named as the program's path, inside pdir, or in pdir with
@@ -23394,7 +23395,7 @@ fn rt_help() -> Str:
   s += "      (by function and line, on stderr; all of it in vu-profile.txt, stacks in vu-profile.folded);\n"
   s += "      a small function with no loop and no calls is counted in its caller, as if inlined\n"
   s += "      --pgo ARGS (repeatable): profile-guided: built with counters, run with ARGS (through sh, in\n"
-  s += "      this folder, output discarded), and built again for what those runs did (gcc, or clang with\n"
+  s += "      this folder, output discarded, input empty), and built again for what those runs did (gcc, or clang with\n"
   s += "      llvm-profdata); the program behaves the same, often faster (the compiler: 16-21% fewer instructions)\n"
   s += "      --lib: a shared library (libFILE.so, .dylib on macOS) of the functions marked 'export fn',\n"
   s += "      and a C header (FILE.h) declaring them, for C, or Python through ctypes\n"
