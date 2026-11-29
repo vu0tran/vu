@@ -178,8 +178,10 @@ def suite_design():
         for rs in [os.path.join(d, name + ".rs")] + sorted(glob.glob(os.path.join(d, name + "_*.rs"))):
             if not os.path.exists(rs): continue
             rn = os.path.basename(rs)[:-3]
-            # (NAME_x.rs belongs to NAME_x.vu when that exists)
-            if rn != name and os.path.exists(os.path.join(d, rn + ".vu")): continue
+            # (NAME_x_y.rs belongs to the longest NAME_x... that has a .vu: soa_hc_hand.rs to soa_hc)
+            owner = rn
+            while owner and not os.path.exists(os.path.join(d, owner + ".vu")): owner = owner.rsplit("_", 1)[0] if "_" in owner else ""
+            if owner != name: continue
             if rs_build(rs, os.path.join(OUT, "d_" + rn + "_rs")): bins.append(("rust:" + rn, os.path.join(OUT, "d_" + rn + "_rs"), []))
         measure("design", name, bins, [])
 
