@@ -17,6 +17,15 @@ bins=("${name}_vu")
 if [ -n "$BASE" ]; then "$BASE" build "$name.vu" -o "out/${name}_vubase" || exit 1; bins+=("${name}_vubase"); fi
 for rs in "$name".rs "$name"_*.rs; do
   [ -f "$rs" ] || continue
+  # (soa_all.rs and soa_hc_hand.rs belong to soa_all.vu and soa_hc.vu, not to soa: a file is another
+  # benchmark's when a longer benchmark name than NAME starts it)
+  other=0
+  for vu in "$name"_*.vu; do
+    [ -f "$vu" ] || continue
+    b=$(basename "$vu" .vu)
+    case "$(basename "$rs" .rs)" in "$b"|"$b"_*) other=1 ;; esac
+  done
+  [ $other = 1 ] && continue
   b=$(basename "$rs" .rs)_rs
   rustc $rflags --edition 2021 "$rs" -o "out/$b" || exit 1
   bins+=("$b")
