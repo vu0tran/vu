@@ -60,6 +60,7 @@ fn gen_extern(var g: G, items: [Node], name: Str):
 # pair gets twins: drop_O_S_Tree calls drop_S_Tree__r, whose fields go through drop_O_S_Tree__r, which
 # calls drop_S_Tree again. clang then inlines one twin into the other: one level of the recursion
 # written out (binary-trees with clang 20.6 -> 17.6 G instructions; CHANGELOG.md, "Drop twins").
+# gcc gets the plain pair.
 fn twin_drops(var out: [Str]):
   var at: {Str: Int} = {}   # a drop function's name -> its line
   for i in 0..out.len:
@@ -83,7 +84,8 @@ fn twin_drops(var out: [Str]):
     let o_new = replace_calls(ol, name, sr)
     let s_proto = sl[0..sl.find(")", 0) + 1].replace(name + "(", sr + "(") + ";"
     let o_proto = ol[0..ol.find(")", 0) + 1].replace(oname + "(", orr + "(") + ";"
-    out[oi] = s_proto + "\n" + o_proto + "\n" + o_new + "\n" + s_twin + "\n" + o_twin
+    # (clang only: gcc inlines the cycle by itself, and the twins made its binary-trees 7.2% slower)
+    out[oi] = "#if defined(__clang__)\n" + s_proto + "\n" + o_proto + "\n" + o_new + "\n" + s_twin + "\n" + o_twin + "\n#else\n" + ol + "\n#endif"
 
 # How many times C text calls (or names) the function name: name( not preceded by a name's character.
 fn calls_of(text: Str, name: Str) -> Int:
