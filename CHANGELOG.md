@@ -3542,8 +3542,8 @@ the probes, vtest and batch_test as before.
 What Vu's semantics allow that Rust's make hard, tried one at a time against Rust twins in
 `bench/design/` (`bench/design/run.sh NAME`: Rust with `-C opt-level=3 -C target-cpu=native -C
 codegen-units=1`, outputs checked equal, median of alternated runs, instructions retired from
-`/usr/bin/time -l`; on an Apple M-series Mac shared with other jobs, so the instruction counts are the
-steadier number).
+`/usr/bin/time -l`; on an Apple M1 Max shared with other jobs, so the instruction counts are the steadier number;
+not measured on Linux).
 
 **Closures called directly (closure specialization).** Rust makes a copy of a generic function for
 each closure type passed to it, so the closure's body is inlined into the loop that calls it. Vu
@@ -3631,3 +3631,25 @@ garbage package names. The pieces had cap 0, which the runtime reads as static t
 forever, and `s + ""` of static text shares it instead of copying, so the "copy" pointed into a line
 freed at the end of the loop's pass. Pieces now have cap -1 (bytes another string owns: never freed
 by the piece, never assumed immortal); targeted 1015 does what the reader did.
+
+**The directions weighed and not built this round**, with why:
+
+- *Reuse in place (Perceus, Lean 4's reset/reuse)*: what it buys, a node freed at its last use
+  recycled for the next allocation of its size, Vu already has from ownership: freed nodes go to a
+  per-type free list (binary-trees 2.7 times C's malloc and Rust's Box, README). The remaining case
+  is a list or string updated functionally (`xs = f(xs)`), which `own` parameters already make
+  in place, and Rust's `into_iter().map().collect()` also reuses the buffer. Nothing left to gain.
+- *Fusion of list pipelines in general*: Vu has no `map`/`filter` (loops are the idiom), and Rust's
+  iterator chains are already fused, so a comprehension syntax would bring parity, not a win; the
+  split loops above are the case where Vu materialized and Rust didn't.
+- *Ranges proving away overflow and bounds checks, narrower storage*: the loop checks are already
+  hoisted (round 11), and what remains (sums in closures, `hof2`: Vu 0.52 s against Rust 0.32 s) is
+  overflow checks Rust's release builds simply don't make. That is the loop/arithmetic work on
+  another branch; storing a `[Int]` as 32 bits would need every store to it proven in range, which
+  a list that is pushed to from anywhere rarely allows.
+- *Implicit parallelism*: `par for` is already safe by construction (rule 6); making it automatic
+  wins nothing against Rust with the same number of threads (the comparison's rule), and single-
+  threaded it changes nothing.
+- *Compile-time evaluation of pure functions*: Vu functions without capabilities are pure (no
+  global state), so calls on constants could be folded, but the benchmarks and most programs read
+  their inputs; Rust's `const fn` covers the table-building case. Not measured.
