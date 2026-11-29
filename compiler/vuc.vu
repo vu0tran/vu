@@ -8663,6 +8663,11 @@ fn s_range(var g: G, n: Node) -> Bool:
     var header = ""
     if not n.flag and step == "1":
       header = "for (int64_t " + cn + " = " + ta + "; " + cn + " < " + tb + "; " + cn + "++) {{"
+    elif not n.flag:
+      # a step: counted passes (the C compiler sees a plain loop; the counter never steps past b)
+      let k = tmp(&g)
+      let cnt = tmp(&g)
+      header = "for (uint64_t " + k + " = 0, " + cnt + " = " + ta + " < " + tb + " ? ((uint64_t)" + tb + " - (uint64_t)" + ta + " - 1) / (uint64_t)" + step + " + 1 : 0; " + k + " < " + cnt + "; " + k + "++) {{ int64_t " + cn + " = (int64_t)((uint64_t)" + ta + " + " + k + " * (uint64_t)" + step + ");"
     else:
       let ok = tmp(&g)
       var cmp = "<"
