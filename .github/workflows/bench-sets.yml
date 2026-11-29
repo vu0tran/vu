@@ -3,6 +3,8 @@
 # hold them. Run by hand (Actions > bench-sets > Run workflow).
 name: bench-sets
 on:
+  push:
+    branches: [speed-build]   # (temporary: to measure before it is on main)
   workflow_dispatch:
     inputs:
       rounds: { description: "alternated runs of each binary", default: "5" }
