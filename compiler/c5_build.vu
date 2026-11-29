@@ -298,7 +298,9 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     if g.boxret != "": sig = "static " + ct(g, g.rett) + " *fnb_" + name + "(" + plist + ")"
   emit(&g, "VU_ENTER(" + cstr(disp(name)) + ");")
   # (the boxing copy: its node first, so a tree is laid out parent before children, as it's read)
-  if g.boxret != "": emit(&g, ct(g, g.rett) + " *vu_bn = vu_slot_" + g.boxret + "();")
+  # (with --malloc and --san, at the return instead: a panic before it then leaves nothing for
+  # LeakSanitizer to report)
+  if g.boxret != "": emit(&g, ct(g, g.rett) + " *vu_bn = VU_SLOT_EARLY(" + g.boxret + ");")
   let div = stmts(&g, node.kids[1])
   if not div:
     if ret != "~void": err(g, node.line, "function '" + disp(name) + "' must end with a return (it returns " + tn(ret) + ")")

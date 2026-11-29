@@ -715,6 +715,14 @@ static void vu_rgn_free(vu_rgn *r) {
 #define VU_RGN_OFF(X, r) ((void)0)
 #define VU_RGN_DROP(r, d) d
 #endif
+/* A boxing copy's node (box_variants in the compiler): taken first, or with malloc only at the return. */
+#ifdef VU_MALLOC
+#define VU_SLOT_EARLY(X) NULL
+#define VU_SLOT_LATE(X, p) ((p) = vu_slot_##X())
+#else
+#define VU_SLOT_EARLY(X) vu_slot_##X()
+#define VU_SLOT_LATE(X, p) ((void)0)
+#endif
 /* An interface value's payload of type T: a buffer of its size rounded up to 8 bytes, which the free
    lists above keep (a value's drop, in its type's table, frees it with vu_lfree). */
 #define VU_DYNSZ(T) ((sizeof(T) + 7) & ~(size_t)7)

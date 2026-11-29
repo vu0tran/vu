@@ -8573,7 +8573,7 @@ fn s_return(var g: G, n: Node) -> Bool:
   emit(&g, ct(g, ret) + " " + rv + " = " + c.code + ";")
   emit_drops_from(&g, 0)
   if g.fails: emit(&g, "return (" + ct(g, g.rett) + "){{.bad = 0, .val = " + rv + "}};")
-  elif g.boxret != "": emit(&g, "*vu_bn = " + rv + "; return vu_bn;")
+  elif g.boxret != "": emit(&g, "VU_SLOT_LATE(" + g.boxret + ", vu_bn); *vu_bn = " + rv + "; return vu_bn;")
   else: emit(&g, "return " + rv + ";")
   close(&g)
   return true
@@ -10009,7 +10009,9 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     if g.boxret != "": sig = "static " + ct(g, g.rett) + " *fnb_" + name + "(" + plist + ")"
   emit(&g, "VU_ENTER(" + cstr(disp(name)) + ");")
   # (the boxing copy: its node first, so a tree is laid out parent before children, as it's read)
-  if g.boxret != "": emit(&g, ct(g, g.rett) + " *vu_bn = vu_slot_" + g.boxret + "();")
+  # (with --malloc and --san, at the return instead: a panic before it then leaves nothing for
+  # LeakSanitizer to report)
+  if g.boxret != "": emit(&g, ct(g, g.rett) + " *vu_bn = VU_SLOT_EARLY(" + g.boxret + ");")
   let div = stmts(&g, node.kids[1])
   if not div:
     if ret != "~void": err(g, node.line, "function '" + disp(name) + "' must end with a return (it returns " + tn(ret) + ")")
@@ -14482,6 +14484,14 @@ fn rt_runtime() -> Str:
   s += "#define VU_RGN_ON(X, r) ((void)0)\n"
   s += "#define VU_RGN_OFF(X, r) ((void)0)\n"
   s += "#define VU_RGN_DROP(r, d) d\n"
+  s += "#endif\n"
+  s += "/* A boxing copy's node (box_variants in the compiler): taken first, or with malloc only at the return. */\n"
+  s += "#ifdef VU_MALLOC\n"
+  s += "#define VU_SLOT_EARLY(X) NULL\n"
+  s += "#define VU_SLOT_LATE(X, p) ((p) = vu_slot_##X())\n"
+  s += "#else\n"
+  s += "#define VU_SLOT_EARLY(X) vu_slot_##X()\n"
+  s += "#define VU_SLOT_LATE(X, p) ((void)0)\n"
   s += "#endif\n"
   s += "/* An interface value's payload of type T: a buffer of its size rounded up to 8 bytes, which the free\n"
   s += "   lists above keep (a value's drop, in its type's table, frees it with vu_lfree). */\n"
