@@ -78,7 +78,11 @@ case "$tool" in
     (cd jq && ../vu build $static vjq.vu -o "$out/vjq" --pgo "-L tests/modules --run-tests tests/jq.test")
     name="vjq-$v-$jqname"; readme=jq/README.md; alias=jq; bare="jq-$jqname" ;;
   vknip)
-    ./vu build --release $static knip/vknip.vu -o "$out/vknip"
+    # profile-guided, trained on a generated 20-package monorepo (knip/test/genmono.py): on a
+    # 60-package one it then runs 7.7% fewer instructions (CHANGELOG.md, "vu build --pgo")
+    python3 knip/test/genmono.py "$out/train" 20 50 0
+    ./vu build $static knip/vknip.vu -o "$out/vknip" --pgo "--directory $out/train"
+    rm -rf "$out/train"
     name="vknip-$v-$platform"; readme=knip/README.md; alias=knip ;;
   *) echo "build.sh: unknown tool $tool (vlint, vgolint, vsc, vjq, vknip)" >&2; exit 2 ;;
 esac

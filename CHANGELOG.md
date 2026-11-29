@@ -3589,7 +3589,9 @@ for vlint and vgolint before and after: Homebrew's libomp is installed here, so 
 ### List literals: one reservation, the length set last
 
 A list literal `[a, b, c]` was a push per element; it's now room for all of them at once
-(`vu_reserve`), the elements stored in order, and the length set at the end. The C compiler then knows
+(`vu_litres`: the capacity the pushes would have reached, 4 elements at first and doubled, so the
+same buffer sizes come from the free lists), the elements stored in order, and the length set at the
+end. The C compiler then knows
 the list's length: in n-body, clang (macOS) didn't inline the five pushes (cost 340 against a
 threshold of 325), so it never learned there were five bodies; now it unrolls advance's loops over
 them. n-body 50M: 17.47 -> 15.17 G instructions (-13.2%), 2.09 -> 1.84 s; the other five benchmarks
@@ -3597,4 +3599,10 @@ within 0.1%. gcc-14 on the same C: -4.1%. (Raising clang's inline threshold to 4
 n-body, but only by accident, and made the compiler's binary 8% bigger.) Test 827 (Str, nested lists,
 structs owning Strs, Bools, optionals, calls that build lists inside a literal, pushes past the exact
 capacity, a literal in a loop): passes, ASan/UBSan/LSan clean, C audit clean.
+
+Found by measuring the compiler: the first version reserved exactly the literal's length, and the
+compiler then checked itself with 13% more instructions (a one-Bool list is a 1-byte buffer, which
+the free lists don't keep, so malloc and free each time; `[i, 2]` then pushed reallocated at once):
+a loop making `[i, 2]` (then a push), `["a", "b"]` and `[true]` took 1.23 G before, 2.03 G with
+that, and 0.53 G now (-57%); the compiler checking itself 2.049 -> 1.985 G (-3.1%).
 

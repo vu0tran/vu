@@ -825,11 +825,12 @@ fn g_list(var g: G, e: Node, expect0: Str) -> CT:
   let tv = tmp(&g)
   let m = mg(g, lt)
   if codes.len == 0: return CT("({{ " + ct(g, lt) + " " + tv + " = {{0}}; " + tv + "; }})", lt)
-  # room for all of them at once, the elements stored in order, then the length: the C compiler then
-  # knows the list's length (pushes hid it: n-body's five bodies, 13% fewer instructions with clang)
+  # room for all of them at once (the capacity the pushes would have reached), the elements stored in
+  # order, then the length: the C compiler then knows the list's length (pushes hid it: n-body's five
+  # bodies, 13% fewer instructions with clang)
   var stores: [Str] = []
   for i in 0..codes.len: stores.push(tv + ".data[{i}] = " + codes[i] + ";")
-  return CT("({{ " + ct(g, lt) + " " + tv + " = {{0}}; vu_reserve_" + m + "(&" + tv + ", {codes.len}, {e.line}); " + join(stores, " ") + " " + tv + ".len = {codes.len}; " + tv + "; }})", lt)
+  return CT("({{ " + ct(g, lt) + " " + tv + " = {{0}}; vu_litres_" + m + "(&" + tv + ", {codes.len}); " + join(stores, " ") + " " + tv + ".len = {codes.len}; " + tv + "; }})", lt)
 
 fn g_map(var g: G, e: Node, expect0: Str) -> CT:
   var expect = expect0 + ""
