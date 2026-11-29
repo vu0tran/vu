@@ -38,6 +38,11 @@ static int64_t vu_mfind_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
     uint64_t at;
     return vu_mfindh_@@M@@(m, k, vu_mhash_@@M@@(m, k), &at);
 }
+/* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
+static inline @@VC@@ *vu_mfindv_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
+    int64_t e = vu_mfind_@@M@@(m, k);
+    return e < 0 ? NULL : &m->ents[e].val;
+}
 static void vu_mindex_@@M@@(@@M@@ *m, int64_t want) {
     int64_t j = 0;
     for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_@@M@@(&m->ents[i])) m->ents[j++] = m->ents[i];

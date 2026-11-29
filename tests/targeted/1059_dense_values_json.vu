@@ -1,0 +1,46 @@
+# attack: records read with from_json put in {Int: Rec} maps by id in increasing order (values only), changed in place, some removed, one id put back out of order in the second map, then written back with to_json in the maps' order (as a list, and as a {Str: Int} map); checked against Python's json module on the same steps
+# expect: output 11610 -6289780875587766591 11654 3149829352972748770 [{"id":3,"name":"late","tags":[]},{"id":5,"name":"r2!","tags":["t2"]},{"id":7,"name":"r3","tags":["t0"]},{"id":9,"name":"r4","tags":["t1","x9"]}]|{"late":3,"r2!":5,"r3":7,"r4":9}
+type Rec:
+  id: Int
+  name: Str
+  tags: [Str]
+
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn hash(s: Str) -> Int:
+  var h = 0
+  for i in 0..s.len: h = mix(h, int(s[i]))
+  return h
+
+fn build(n: Int, late: Int) -> Str:
+  var parts: [Str] = []
+  for j in 0..n:
+    let i = n - 1 - j
+    parts.push("{{\"id\": {i * 2 + 1}, \"name\": \"r{i}\", \"tags\": [\"t{i % 3}\"]}}")
+  var recs = from_json("[" + ", ".join(parts) + "]", [Rec]) else []
+  var ids: {Int: Rec} = {}
+  while recs.len > 0:
+    let r = recs.pop()
+    let id = r.id
+    ids[id] = r
+  for k, var v in ids:
+    if k % 3 == 0: v.tags.push("x{k}")
+    if k % 5 == 0: v.name = v.name + "!"
+  for i in 0..n / 4: ids.remove(i * 8 + 1)
+  if late >= 0:
+    ids[late] = Rec(late, "late", [])
+  var out: [Rec] = []
+  var names: {Str: Int} = {}
+  for k, v in ids:
+    var tags: [Str] = []
+    for t in v.tags: tags.push(t + "")
+    out.push(Rec(k, v.name + "", tags))
+    names[v.name + ""] = k
+  return to_json(out) + "|" + to_json(names)
+
+fn main():
+  let a = build(300, -1)
+  let b = build(300, 17)
+  let c = build(5, 3)
+  print("{a.len} {hash(a)} {b.len} {hash(b)} " + c)

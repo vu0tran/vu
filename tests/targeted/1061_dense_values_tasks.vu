@@ -1,0 +1,60 @@
+# attack: values-only maps (keys added in increasing order) made in one task and changed in another: appended to, given an out-of-order key (some), a far key (hashed again: some), their largest key popped, owned Str values replaced there, and sent back; maps of them made in par loop iterations (built, freed and replaced on the workers) and read in a later par loop; checked against a Python model
+# expect: output -6484172606139664571
+type Bag:
+  id: Int
+  m: {Int: Int}
+  names: {Int: Str}
+
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn make(id: Int) -> Bag:
+  var m: {Int: Int} = {}
+  var names: {Int: Str} = {}
+  for i in 0..300 + id:
+    m[i] = id * i
+    names[i * 2] = "n{i}"
+  return Bag(id, m, names)
+
+fn worker(own inp: Chan[Bag], own out: Chan[Bag], count: Int):
+  for i in 0..count:
+    var b = inp.recv() else return
+    let top = 299 + b.id
+    for j in 0..40: b.m[top + 1 + j] = j
+    if b.id % 4 == 1: b.m[5] = -5
+    if b.id % 4 == 2: b.m[-(1 << 40)] = 1
+    b.m.remove(top + 40)
+    b.m[top + 40] = 0
+    for j in 0..20: b.names[j * 4] = "w{j}"
+    b.names.remove(top * 2)
+    b.names[top * 2 + 2] = "end"
+    out.send(b)
+
+fn main():
+  let n = 40
+  let inp: Chan[Bag] = chan(4)
+  let out: Chan[Bag] = chan(4)
+  spawn worker(inp, out, n)
+  var h = 0
+  for i in 0..n:
+    inp.send(make(i))
+    let b = out.recv() else break
+    for k, v in b.m: h = mix(mix(h, k), v)
+    for k, s in b.names: h = mix(mix(h, k), s.len)
+    h = mix(h, b.m.len + b.names.len)
+  var maps: [{Int: Int}] = []
+  for i in 0..32: maps.push({})
+  for round in 0..4:
+    par for i in 0..32:
+      var m: {Int: Int} = {}
+      for j in 0..(i * 13 + round * 7) % 200: m[j + round] = i + j
+      if i % 5 == round: m[round] = -1
+      maps[i] = m
+    var sums: [Int] = []
+    for i in 0..32: sums.push(0)
+    par for i in 0..32:
+      var s = 0
+      for k, v in maps[i]: s = mix(mix(s, k), v)
+      sums[i] = s
+    for s in sums: h = mix(h, s)
+  print("{h}")

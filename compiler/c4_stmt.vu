@@ -1203,9 +1203,9 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
     read_check(g, mp, n.line)
     read_check(g, kp, n.line)
     let ev = tmp(&g)
-    emit(&g, "int64_t " + ev + " = vu_mfind_" + mg(g, mp.ty) + "(&" + mp.code + ", &" + kp.code + ");")
+    emit(&g, ct(g, map_val(mp.ty)) + " *" + ev + " = vu_mfindv_" + mg(g, mp.ty) + "(&" + mp.code + ", &" + kp.code + ");")
     let snap = snapshot(g)
-    open(&g, "if (" + ev + " >= 0) {{")
+    open(&g, "if (" + ev + ") {{")
     g.known_ents.push("{mp.root}|" + c.kids[0].name + "|" + ev)
     let div = block(&g, n.kids[1], false)
     g.known_ents.pop()
@@ -3768,7 +3768,17 @@ fn s_each(var g: G, n: Node) -> Bool:
   let before = snapshot(g)
   open(&g, "for (int64_t " + ix + " = 0; " + ix + " < " + ln + "; " + ix + "++) {{")
   let ep = tmp(&g)
-  if is_map: emit(&g, "ME_" + mg(g, t) + " *" + ep + " = vu_ment_" + mg(g, t) + "(" + lp + ", " + ix + "); if (!" + ep + ") continue;   /* removed entry */")
+  # (an Int, Byte or Bool key: the entry's key copied out and its value's place, which every layout
+  # serves, the values-only one included, where a key is its bucket's number: rt/map_ic.c)
+  let ikey = is_map and map_key(t) != "Str"
+  var kref = ep + "->key"
+  var vref = ep + "->val"
+  if ikey:
+    let kb = tmp(&g)
+    emit(&g, ct(g, map_key(t)) + " " + kb + "; " + ct(g, map_val(t)) + " *" + ep + " = vu_mentkv_" + mg(g, t) + "(" + lp + ", " + ix + ", &" + kb + "); if (!" + ep + ") continue;   /* removed entry */")
+    kref = kb
+    vref = "*" + ep
+  elif is_map: emit(&g, "ME_" + mg(g, t) + " *" + ep + " = vu_ment_" + mg(g, t) + "(" + lp + ", " + ix + "); if (!" + ep + ") continue;   /* removed entry */")
   if root >= 0:
     var mode = "read"
     if n.flag: mode = "lock"
@@ -3782,17 +3792,17 @@ fn s_each(var g: G, n: Node) -> Bool:
     let kc = var_cname(&g, n.name)
     let kv = new_var(&g, n.name, et, kc, "ref", false, true, n.line)
     declare(&g, kv)
-    emit(&g, ct(g, et) + " *" + kc + " = &" + ep + "->key;")
+    emit(&g, ct(g, et) + " *" + kc + " = &" + kref + ";")
     let val = map_val(t)
     let vc = var_cname(&g, n.name2)
     let vv = new_var(&g, n.name2, val, vc, "ref", n.flag, true, n.line)
     declare(&g, vv)
-    emit(&g, ct(g, val) + " *" + vc + " = &" + ep + "->val;")
+    emit(&g, ct(g, val) + " *" + vc + " = &" + vref + ";")
   else:
     let vc = var_cname(&g, n.name)
     let vv = new_var(&g, n.name, et, vc, "ref", n.flag, true, n.line)
     declare(&g, vv)
-    if is_map: emit(&g, ct(g, et) + " *" + vc + " = &" + ep + "->key;")
+    if is_map: emit(&g, ct(g, et) + " *" + vc + " = &" + kref + ";")
     else: emit(&g, ct(g, et) + " *" + vc + " = &" + lp + "->data[" + ix + "];")
   let div = run_block(&g, n.kids[1])
   let lpi = g.loops.pop()

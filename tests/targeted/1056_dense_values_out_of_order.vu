@@ -1,0 +1,45 @@
+# attack: {Int: Int} maps whose keys come in increasing order (the values-only layout) given one key out of order at every point of their first 300 inserts (before they turn dense at 8 keys, right then, around each growth): between keys, under the lowest, below 0, just under the largest, far above (hashed again), right after the largest (still in order), the largest removed and put back, a middle one removed and put back; the order is checked against a Python dict model
+# expect: output 3171544790769858179
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn digest(m: {Int: Int}) -> Int:
+  var h = 0
+  for k, v in m:
+    h = mix(mix(h, k), v)
+  return h
+
+fn run(p: Int, kind: Int) -> Int:
+  var m: {Int: Int} = {}
+  var h = 0
+  for i in 0..300:
+    if i == p:
+      var k = 0
+      if kind == 0: k = 2 * i + 5
+      elif kind == 1: k = 0
+      elif kind == 2: k = -1000 - i
+      elif kind == 3: k = 7 + 2 * i
+      elif kind == 4: k = (1 << 40) + i
+      elif kind == 5: k = 9 + 2 * i
+      elif kind == 6:
+        k = 8 + 2 * i
+        if m.remove(k): h = mix(h, 1)
+      else:
+        k = 10 + 2 * (i / 2)
+        if m.remove(k): h = mix(h, 2)
+      m[k] = -i
+      h = mix(h, m.len)
+    m[10 + 2 * i] = i
+    if i % 50 == 49 or i == p + 1: h = mix(h, digest(m))
+  h = mix(h, m.get(10 + 2 * p, -1))
+  h = mix(h, m.get(11 + 2 * p, -1))
+  for k, var v in m:
+    if k % 7 == 0: v += 1
+  if 2 * p + 5 in m: h = mix(h, m[2 * p + 5])
+  return mix(mix(h, m.len), digest(m))
+
+fn main():
+  var h = 0
+  for kind in 0..8:
+    for p in 0..300: h = mix(h, run(p, kind))
+  print("{h}")

@@ -59,7 +59,7 @@ fn place_at(var g: G, e: Node) -> Place:
       if e.kids[0].k == "name" and e.kids[1].k == "name" and g.known_ents.len > 0:
         let want = "{b.root}|" + e.kids[1].name + "|"
         for ke in g.known_ents:
-          if ke.startswith(want): return Place(true, b.root, "((" + b.code + ").ents[" + ke[want.len..ke.len] + "].val)", map_val(b.ty), false, b.ro)
+          if ke.startswith(want): return Place(true, b.root, "(*" + ke[want.len..ke.len] + ")", map_val(b.ty), false, b.ro)
       return Place(true, b.root, "(*vu_mget_" + mg(g, b.ty) + "(&" + b.code + ", " + kr + ", {e.line}))", map_val(b.ty), false, b.ro)
     if tkind(g, b.ty) != "list":
       err(g, e.line, "can't index a " + tn(b.ty) + "; only lists, strings and maps can be indexed")
@@ -967,7 +967,7 @@ fn map_method(var g: G, e: Node) -> CT:
     # a copy of the value (the map keeps its own), or the default
     let dv = tmp(&g)
     let ev = tmp(&g)
-    let sc = "({{ vu_str " + dv + " = " + d.code + "; int64_t " + ev + " = vu_mfind_" + mg(g, mt) + "(&" + bm.code + ", " + key_ptr(g, kb, key) + "); if (" + ev + " >= 0) {{ drop_Str(&" + dv + "); " + dv + " = vu_str_dup(&(" + bm.code + ").ents[" + ev + "].val); }} " + dv + "; }})"
+    let sc = "({{ vu_str " + dv + " = " + d.code + "; vu_str *" + ev + " = vu_mfindv_" + mg(g, mt) + "(&" + bm.code + ", " + key_ptr(g, kb, key) + "); if (" + ev + ") {{ drop_Str(&" + dv + "); " + dv + " = vu_str_dup(" + ev + "); }} " + dv + "; }})"
     let sinner = bw_end(&g, e.kids[1].kids[0], kb, sc, "Str")
     return bw_end(&g, e.kids[0].kids[0], bm, sinner.code, sinner.ty)
   let inner = bw_end(&g, e.kids[1].kids[0], kb, "vu_mgetor_" + mg(g, mt) + "(&" + bm.code + ", " + key_ptr(g, kb, key) + ", " + d.code + ")", val)
