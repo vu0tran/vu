@@ -780,7 +780,7 @@ static void vu_bits_free(vu_bits *b) { free(b->data); b->data = NULL; }
 /* A buffer of nb bytes in place of p (ob bytes, used of them in use, kept): realloc when neither is
    a size the free lists keep. */
 static void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {
-#ifndef VU_MALLOC
+#if !defined(VU_MALLOC) && !defined(VU_LGROW_REALLOC)
     if (VU_LSIZE(nb) || (p && VU_LSIZE(ob))) {
         void *d = vu_lalloc(nb);
         if (used) memcpy(d, p, used);
@@ -789,6 +789,11 @@ static void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {
     }
 #endif
     (void)ob; (void)used;
+#if defined(VU_LGROW_REALLOC) && !defined(VU_MALLOC)
+    /* (VU_LGROW_REALLOC: a growing buffer is realloc'd, which may extend it in place; a fresh one
+       still comes from the free lists, and any freed one goes back to them) */
+    if (!p) return vu_lalloc(nb);
+#endif
     void *d = realloc(p, nb);
     if (!d) vu_oom();
     return d;
