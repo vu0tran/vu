@@ -1143,6 +1143,11 @@ static int64_t vu_str_find_from(const vu_str *s, const vu_str *sub, int64_t star
 static int64_t vu_str_count(const vu_str *s, const vu_str *sub) {
     if (sub->len == 0) return vu_char_count(s) + 1;
     int64_t n = 0;
+    if (sub->len == 1) {   /* one byte: a counting loop the C compiler vectorizes */
+        uint8_t c = sub->data[0];
+        for (int64_t i = 0; i < s->len; i++) n += s->data[i] == c;
+        return n;
+    }
     for (int64_t i = 0; i + sub->len <= s->len;) {
         const void *p = vu_memmem(s->data + i, (size_t)(s->len - i), sub->data, (size_t)sub->len);
         if (!p) break;
@@ -1292,10 +1297,13 @@ static vu_str vu_join(const vu_str *sep, const vu_str *items, int64_t n) {
     if (n > 1 && sep->len > 0 && (n - 1) > (INT64_MAX - total) / sep->len) vu_oom();
     total += n > 1 ? (n - 1) * sep->len : 0;
     vu_str_reserve(&r, total);
+    /* (room for all of it is there: copied straight in, short pieces without a memcpy call) */
+    uint8_t *o = r.data;
     for (int64_t i = 0; i < n; i++) {
-        if (i) vu_str_cat_bytes(&r, sep->data, sep->len);
-        vu_str_cat_bytes(&r, items[i].data, items[i].len);
+        if (i && sep->len) { vu_copy_small(o, sep->data, sep->len); o += sep->len; }
+        if (items[i].len) { vu_copy_small(o, items[i].data, items[i].len); o += items[i].len; }
     }
+    r.len = total;
     return r;
 }
 /* ---- sorting. Every sort is stable (equal elements keep their order, with rev too, as in Python's
