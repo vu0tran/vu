@@ -5054,3 +5054,67 @@ ns in ten trainings): calls this small can't be timed this way, and the cost mod
 The two training tests (11, 19) now give `part` about 100 ns of work a call; trained 8 times each,
 it was cached every time (a hit saves 1,610-3,433 ns). bench/memo's decisions are unchanged (ed,
 wb, part cached; mixer not).
+
+
+## Str-key maps: the flood check no longer fires on random keys (branch repr-str-maps)
+
+The plan was to choose a Str-key map's form from its use (cached hashes, a small-map form, frozen
+maps, interned keys). Profiling first said those wouldn't pay where they were aimed, and found
+something else.
+
+- **Profile.** Built with every Str-key map function and the hashes out of line (a CC wrapper adding
+  `noinline`, so the shares are a little high) and sampled with Instruments' Time Profiler. Share
+  of the samples in Str-key map code (hashing, probing and key compares, inserts and growth):
+  vlint `--threads 1` on the 7,794-file corpus 0.4% (open() is 35%); vgolint `run --no-cache`
+  0.6% (x/text) and 1.3% (x/tools); vtsc over the 25 largest ts/vtests cases 0.4% (its symbol
+  tables are its own hash tables, not Vu maps); wordfreq 25%; knucleotide 79%, of which 22% was
+  `vu_siphash`. The tools look identifiers up in their own structures, so cached hashes, interning
+  or frozen forms of `{Str: V}` couldn't win them more than about 1%. (The small-map form exists:
+  maps of up to 8 keys are scanned without hashing.)
+- **The SipHash in knucleotide.** A Str-key map switches to SipHash for good when an insert probes
+  past `VU_MPROBE` (96) slots, a defence against keys chosen to collide under the fast keyed mix.
+  The comment said random keys essentially never get there; they do, because linear probing's
+  longest probe grows with the load (up to 3/4 here) and with the map. A C model of the index
+  (scratch `probe.c`: the same hash and growth rule) put the longest probe for random 12-byte keys at
+  84 to 151 slots in 44,000-key maps (3 of 5 seeds past 96) and 161 to 274 in 1M- to 16M-key maps,
+  random ACGT k-mers the same; but at most half full the longest was 41 to 57 in every run of 3M to
+  16M keys. So every big map paid SipHash on every later lookup, and whether it did was decided by
+  the per-run key: wordfreq (43,367 words) switched in 10 of 15 runs measured (3.60G or 4.13G
+  instructions by run: the bimodal wordfreq noted under the dense Int-key maps above), and both of
+  knucleotide's big maps switched every time.
+- **The rule now.** An insert switches the map to SipHash when it probes past `VU_MPROBE` (96) slots
+  while the index is at most half full (counting removed entries, which keep their slots), or past
+  `VU_MPROBE_FULL` (1024) at any load. Keys that collide still trip it: a run of them longer than
+  96 is caught by the first insert after the index next grows (which leaves it at most half full),
+  and until then a probe is at most 1024 slots of 4 bytes. Nothing else changed: same layout, same
+  hash, same order.
+
+Measured on the shared Apple-silicon Mac (median of alternated runs, instructions from
+`/usr/bin/time -l`, outputs identical):
+
+| | before | after | Rust std | Rust FxHash |
+|---|---|---|---|---|
+| knucleotide, instructions (9 runs) | 13.18G | 11.72G (-11.1%) | 20.91G | 16.67G |
+| wall | 3060 ms | 2296 ms (-25%) | 3445 ms | 4211 ms |
+| wordfreq, instructions by run (15 runs) | 3.60G or 4.13G | 3.60G every run | 7.95G | 7.00G |
+| wall (11 runs) | 380 ms | 348 ms (-8.5%) | 690 ms | 588 ms |
+| 1M identifier keys, 2M lookups (scratch bigmap.vu) | 1.80G, 229 ms | 1.57G, 190 ms | | |
+
+lines, textops and json (the other bench/lib programs with Str-key maps), vlint, vgolint (x/text,
+x/tools) and vtsc: within 0.3% in instructions, outputs identical; `ts/vtest.sh` 815 of 815.
+knucleotide's peak memory is the same (1.26 to 1.28 GB; SipHash or not, the table is the same).
+
+The rounds, honestly:
+- Attacks (`tests/targeted/1056`, `1057`, expected values from Python dict models): 150,000 inserts
+  and updates over 90,000 keys, removes, re-adds at the end of the order, churn that leaves the
+  index mostly removed entries, keys of 0, 1, 16, 17, 256 and 257 bytes and with NUL bytes, owned
+  list values through every regrowth; big maps built and changed in a task and sent back, a 100,000-key
+  map read by a par loop on every thread, 30,000 keys to JSON and back in order, and a map read
+  200,000 times and then changed again. Both under `tests/try.sh`'s sanitizers, then rebuilt under
+  ASan and UBSan with the switch forced (`VU_CDEFS`: `VU_MPROBE=0`; `VU_MPROBE=0 VU_MPROBE_FULL=0`;
+  `VU_MPROBE=1 VU_MPROBE_FULL=3`) and never taken, with 104, 117, 127, 162-164, 80 and 841's map
+  churn: the same output every way. All 969 targeted tests pass (`run_quick.sh ""`). Found nothing.
+- Not done: keys of up to 16 or 24 bytes kept in the entry would save knucleotide's third cache miss
+  a lookup (index, entry, key bytes); vu_str getting inline small strings (branch repr-small-str)
+  would do that by itself, so it was left. Shared maps (`rt/smap.c`) still hash Str keys with SipHash
+  always. Not measured on Linux; the full gate wasn't run here (CI was).

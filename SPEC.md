@@ -561,7 +561,9 @@ let squares = {1: 1, 2: 4, 3: 9}
   chosen to collide (hash flooding): Int keys with one keyed multiplication (Fibonacci hashing,
   so runs of keys spread evenly), strings with a keyed multiply-mix, and a map whose inserts
   start probing far (keys chosen to collide, or very bad luck) hashes its keys again from then
-  on, Ints with a stronger keyed mix (as Go's maps hash integers), strings with SipHash.
+  on, Ints with a stronger keyed mix (as Go's maps hash integers), strings with SipHash. (For
+  strings, far depends on how full the table is: random keys in a big map that's over half full
+  probe a few hundred slots now and then, and that isn't taken for an attack.)
 - A map whose Int, Byte or Bool keys are dense (their range less than 4 times their count, from 8
   keys) is kept as an array indexed by key instead of a hash table, until a key would make it
   sparse; then it's hashed for good. That changes speed and memory, never what the map does

@@ -1,0 +1,76 @@
+# attack: big Str-key maps (past the long-probe rule's sizes) built in tasks and sent back, changed there and here, read by a par loop on every thread, written to JSON and read back in the same order, and a map built once, read many times, then changed again (removes, re-adds and growth after a long read-only stretch)
+# expect: output 174000 528066144 | 4999950000 | 433337 true | 4193632252 75000 741928367
+type Bag:
+  id: Int
+  m: {Str: Int}
+  tags: {Str: [Int]}
+
+fn mix(h: Int, x: Int) -> Int:
+  return (h * 31 + x) % 1000000007
+
+fn make(id: Int) -> Bag:
+  var m: {Str: Int} = {}
+  var tags: {Str: [Int]} = {}
+  for i in 0..30000 + id * 1000: m["b{id}-{i}"] = i
+  for i in 0..2000: tags["t{i * 13}"] = [id, i]
+  return Bag(id, m, tags)
+
+fn worker(own inp: Chan[Int], own out: Chan[Bag], count: Int):
+  for i in 0..count:
+    let id = inp.recv() else return
+    var b = make(id)
+    for j in 0..10000: b.m.remove("b{id}-{j * 3}")
+    for j in 0..500: b.tags.remove("t{j * 26}")
+    out.send(b)
+
+fn main() throws:
+  let n = 6
+  let inp: Chan[Int] = chan(4)
+  let out: Chan[Bag] = chan(4)
+  spawn worker(inp, out, n)
+  var h = 0
+  var total = 0
+  for i in 0..n:
+    inp.send(i)
+    var b = out.recv() else break
+    for j in 0..5000: b.m["new{j}"] = j
+    total += b.m.len + b.tags.len
+    for k, v in b.m: h = mix(mix(h, k.len), v)
+    for k, v in b.tags: h = mix(mix(h, k.len), v[0] + v[1])
+  var res = "{total} {h}"
+  # read by every thread at once
+  var big: {Str: Int} = {}
+  for i in 0..100000: big["p{i * 7}"] = i
+  var got = [0] * 100000
+  par for i in 0..100000:
+    got[i] = big.get("p{i * 7}", -1) + big.get("q{i}", 0)
+  var gs = 0
+  for g in got: gs += g
+  res += " | {gs}"
+  # JSON, in insertion order both ways
+  var jm: {Str: Int} = {}
+  for i in 0..40000: jm["j{(i * 7919) % 40000}"] = i
+  for i in 0..10000: jm.remove("j{i * 4}")
+  let text = to_json(jm)
+  let back = from_json(text, {Str: Int})?
+  var same = back.len == jm.len
+  var bi: [Str] = []
+  for k, v in back: bi.push(k)
+  var ji = 0
+  for k, v in jm:
+    if bi[ji] != k or back[k] != v: same = false
+    ji += 1
+  res += " | {text.len} {same}"
+  # built once, read many times, then changed again
+  var fz: {Str: Int} = {}
+  for i in 0..50000: fz["f{i}"] = i
+  var rs = 0
+  for r in 0..4:
+    for i in 0..50000: rs += fz.get("f{(i * 31) % 60000}", 1)
+  for i in 0..25000: fz.remove("f{i * 2}")
+  for i in 0..30000: fz["f{i * 2}"] = -i
+  for i in 0..20000: fz["g{i}"] = i
+  var fh = 0
+  for k, v in fz: fh = mix(mix(fh, k.len), v + 50000)
+  res += " | {rs} {fz.len} {fh}"
+  print(res)

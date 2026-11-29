@@ -1,0 +1,74 @@
+# attack: Str-key maps big enough that random keys probe past 96 slots (once the index is over half full), which no longer switches them to SipHash: 150,000 inserts and updates, removes, re-adds at the end of the order, churn that leaves the index full of removed entries, keys of 0, 1, 16, 17, 256 and 257 bytes and with NUL bytes, owned list values moved by every regrowth, and insertion order checked through a running hash
+# expect: output 72987 24341 53646 53646 328628167 | 40000 20000 20000 19999 242580977 | 7 1 257 256 17 16 0 | 2999 1499 13486503
+fn mix(h: Int, x: Int) -> Int:
+  return (h * 31 + x) % 1000000007
+
+fn rep(s: Str, n: Int) -> Str:
+  var r = ""
+  for i in 0..n: r += s
+  return r
+
+fn main():
+  var m: {Str: Int} = {}
+  var x = 1
+  for i in 0..150000:
+    x = (x * 1103515245 + 12345) % 2147483648
+    let k = "w{x % 90000}"
+    m[k] = m.get(k, 0) + i % 7
+  let n0 = m.len
+  var removed = 0
+  for i in 0..90000:
+    if i % 3 == 0:
+      if m.remove("w{i}"): removed += 1
+  for i in 0..30000:
+    if i % 6 == 0: m["w{i}"] = -i
+  var h = 0
+  for k, v in m: h = mix(mix(mix(h, k.len), int(k[k.len - 1])), v + 1000)
+  var hits = 0
+  for i in 0..90000:
+    if "w{i}" in m: hits += 1
+  var out = "{n0} {removed} {hits} {m.len} {h}"
+  # churn: the index fills with removed entries while few keys are live
+  var c: {Str: [Int]} = {}
+  var live = 0
+  for r in 0..40000:
+    c["c{r}-{r * 7}"] = [r, r * 2]
+    if r >= 20000:
+      let gone = r - 20000
+      if c.remove("c{gone}-{gone * 7}"): live += 1
+  var ch = 0
+  var cs = 0
+  for k, v in c:
+    ch = mix(mix(ch, k.len), v[0])
+    cs += v[1] % 3
+  out += " | 40000 {live} {c.len} {cs} {ch}"
+  # odd keys: empty, NUL bytes, at the edges of the hash's and the key store's cases
+  var o: {Str: Int} = {}
+  for i in 0..2000: o["pad{i}"] = i
+  o[""] = 1
+  o["a\0b"] = 2
+  o["a\0c"] = 3
+  o[rep("x", 257)] = 257
+  o[rep("x", 256)] = 256
+  o[rep("y", 17)] = 17
+  o[rep("y", 16)] = 16
+  for i in 0..2000: o.remove("pad{i}")
+  out += " | {o.len} {o[""]} {o[rep("x", 257)]} {o[rep("x", 256)]} {o[rep("y", 17)]} {o[rep("y", 16)]} {o.get(rep("y", 15), 0)}"
+  # owned values moved by every regrowth, some taken out and put back
+  var lv: {Str: [Str]} = {}
+  for i in 0..3000: lv["k{i}"] = ["v{i}", "{i * 3}"]
+  var back = 0
+  for i in 0..3000:
+    if i % 2 == 1:
+      let key = "k{i}"
+      var l: [Str] = []
+      for e in lv[key]: l.push(e + "")
+      lv.remove(key)
+      if i < 3000 - 1:
+        l.push("again")
+        lv[key] = l
+        back += 1
+  var ls = 0
+  for k, l in lv: ls += int(l[1]) else 0
+  out += " | {lv.len} {back} {ls}"
+  print(out)
