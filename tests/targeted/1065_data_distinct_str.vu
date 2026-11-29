@@ -1,0 +1,73 @@
+# attack: data.count_distinct down every path (empty, one key, dense bitmap with words at both ends, few small negative keys, few scattered keys, all distinct scattered past the partitioning threshold, half one key and half scattered, Int max and min (the range wraps), keys at Int max, 100,000 rows of 60,000 scattered keys) and the Str-key operations (sum_by_str, count_by_str, count_distinct_str, get_str, to_map_str) on empty and one-byte keys, prefixes of each other, UTF-8 and bytes over 127, a key with a NUL byte, in byte order, against Python
+# expect: output 0:0 1:1 2:17199 3:50 4:1000 5:20000 6:9955 7:1926 8:2996 9:48658 | str 30 30 -5012667362372188104 321 -1 26 true 0
+import data
+
+type Row:
+  key, val: Int
+
+type Word:
+  w: Str
+  n: Int
+
+fn next(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s >>> 16
+
+fn size(c: Int) -> Int:
+  if c == 0: return 0
+  if c == 9: return 100000
+  return 20000
+
+fn make(c: Int) -> [Row]:
+  var rows: [Row] = []
+  var seed = c + 101
+  for i in 0..size(c):
+    let r = next(&seed)
+    var k = 0
+    if c == 1: k = -5
+    elif c == 2:
+      k = r % 64000
+      if i == 0: k = 0
+      if i == 1: k = 63999
+    elif c == 3: k = (r % 50) - 25
+    elif c == 4: k = ((r % 1000) *% -7046029254386353131) >>> 8
+    elif c == 5: k = r
+    elif c == 6:
+      if r % 2 == 0: k = 0
+      else: k = r *% 3
+    elif c == 7:
+      if i % 3 == 0: k = 9223372036854775807
+      elif i % 3 == 1: k = -9223372036854775807 - 1
+      else: k = (r % 2000) - 1000
+    elif c == 8: k = 9223372036854775807 - (r % 3000) * 1000
+    elif c == 9: k = (r % 60000) * 7919 - 5000000000
+    rows.push(Row(k, 1))
+  return rows
+
+fn main():
+  var parts: [Str] = []
+  for c in 0..10:
+    let rows = make(c)
+    parts.push("{c}:{data.count_distinct(rows, fn(r) => r.key)}")
+  let base = ["", "a", "ab", "abc", "b", "é", "zz", "a\0b", "Z", "aa", "ÿ"]
+  var words: [Word] = []
+  var seed = 9
+  for i in 0..5000:
+    let r = next(&seed)
+    words.push(Word(base[r % base.len] + base[(r >> 8) % 3], (r >> 12) % 100 - 50))
+  let s = data.sum_by_str(words, fn(x) => x.w, fn(x) => x.n)
+  let c = data.count_by_str(words, fn(x) => x.w)
+  var h = 0
+  for i in 0..s.keys.len:
+    if i > 0 and not (s.keys[i - 1] < s.keys[i]): panic("Str keys out of order at {i}")
+    for b in bytes(s.keys[i]): h = h *% 131 +% int(b)
+    h = h *% 1000003 +% s.vals[i] +% c.vals[i] * 7
+  let m = c.to_map_str()
+  var mk: [Str] = []
+  for k in m: mk.push(k)
+  var same = mk.len == c.keys.len
+  for i in 0..mk.len:
+    if mk[i] != c.keys[i]: same = false
+  let empty: [Word] = []
+  let e = data.sum_by_str(empty, fn(x) => x.w, fn(x) => x.n)
+  print(" ".join(parts) + " | str {s.keys.len} {data.count_distinct_str(words, fn(x) => x.w)} {h} {c.get_str("ab", -1)} {c.get_str("abd", -1)} {s.get_str("", -1)} {same} {e.keys.len}")

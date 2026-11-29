@@ -1,0 +1,442 @@
+# data: operations on rows that say what result is wanted, not how to get it. Each call picks its
+# algorithm from what it finds in the rows (their number, the keys' range, a sample of how often
+# keys repeat), so the same call is a dense array on ids, a hash table on a few keys, and a
+# partitioned hash on many scattered keys.
+#
+#   import data
+#   let g = data.sum_by(rows, fn(r) => r.store, fn(r) => r.amount)   # sums per store, stores ascending
+#   for i in 0..g.keys.len: print("{g.keys[i]}: {g.vals[i]}")
+#   let total = g.get(7, 0)                                           # store 7's sum, 0 if none
+#   let c = data.count_by(rows, fn(r) => r.store)                    # rows per store, ascending
+#   let n = data.count_distinct(rows, fn(r) => r.user)               # how many different users
+#   let best = data.top_k(rows, 10, fn(r) => r.score)                # indices of the 10 highest scores
+#   let w = data.sum_by_str(rows, fn(r) => r.name, fn(r) => r.n)     # Str keys (byte order)
+#   let x = w.get_str("bob", 0)
+#
+# What each promises, whichever algorithm runs:
+# - sum_by and count_by give a Groups: keys (each different key once, in increasing order) and vals
+#   (vals[i] is keys[i]'s sum or count). A sum that overflows stops the program, as += does.
+#   g.get(k, d) finds a key by binary search; g.to_map() gives a {K: Int} map in key order (for Str
+#   keys: get_str, to_map_str). A Groups and not a map: building a hashed map of 2M scattered keys
+#   costs more than grouping 10M rows, and the two sorted lists cost nothing more to give.
+# - top_k(rows, k, key) gives the indices of the k rows with the largest keys, largest first; rows
+#   with equal keys come in their order in rows (stable). Fewer than k rows: all of them. bottom_k
+#   gives the smallest first.
+# - The key and value functions are called a few times for each row (once per pass), so they should
+#   be cheap and give the same answer each time: a field, or arithmetic on fields.
+#
+# How the algorithm is chosen (Int keys): one pass finds the keys' smallest and largest. When their
+# range is at most twice the number of rows (ids, small codes), the rows are summed into an array
+# indexed by key - min, which comes out in key order for free. Otherwise 1,024 rows spread over the
+# list are looked at: if their keys repeat enough that there are probably fewer than 32,768 groups,
+# one hash table (Vu's map) holds them and its keys are sorted at the end; if not, the rows are
+# partitioned by the top bits of key - min into parts of about 4,096 rows, each part summed in a
+# small hash table that stays in the cache, and each part's keys sorted before the next (the parts
+# are already in key order). count_distinct is the same with a bitmap for the dense case. top_k keeps
+# the k best in a heap whose worst is on top while k is at most a thousandth of the rows, so almost
+# every row costs one comparison; for larger k, 1,024 sampled keys say about where the k-th best is,
+# and only the rows at least that good are radix-sorted (all of them if the guess let too few by).
+# Str keys always hash (Vu's map) and sort the keys after.
+
+type Groups[K]:
+  keys: [K]
+  vals: [Int]
+
+const GOLD = -7046029254386353131    # 0x9E3779B97F4A7C15, Fibonacci hashing's multiplier
+const PART_ROWS = 4096               # rows per part when partitioning
+const FEW_GROUPS = 32768             # at most this many (estimated): one hash table
+const SAMPLE = 1024
+
+# The value for key k, or d when k isn't one of the keys.
+fn get(g: Groups[Int], k: Int, d: Int) -> Int:
+  var a = 0
+  var b = g.keys.len
+  while a < b:
+    let m = (a + b) / 2
+    if g.keys[m] < k: a = m + 1
+    else: b = m
+  if a < g.keys.len and g.keys[a] == k: return g.vals[a]
+  return d
+
+fn get_str(g: Groups[Str], k: Str, d: Int) -> Int:
+  var a = 0
+  var b = g.keys.len
+  while a < b:
+    let m = (a + b) / 2
+    if g.keys[m] < k: a = m + 1
+    else: b = m
+  if a < g.keys.len and g.keys[a] == k: return g.vals[a]
+  return d
+
+# The groups as a map, its keys in increasing order (for Int keys that are dense, the map keeps
+# only its values).
+fn to_map(g: Groups[Int]) -> {Int: Int}:
+  var m: {Int: Int} = {}
+  for i in 0..g.keys.len: m[g.keys[i]] = g.vals[i]
+  return m
+
+fn to_map_str(g: Groups[Str]) -> {Str: Int}:
+  var m: {Str: Int} = {}
+  for i in 0..g.keys.len: m[g.keys[i]] = g.vals[i]
+  return m
+
+# For each different key(row), the sum of val(row) over the rows with that key.
+fn sum_by[T](rows: [T], key: fn(T) -> Int, val: fn(T) -> Int) -> Groups[Int]:
+  var keys: [Int] = []
+  var vals: [Int] = []
+  let n = rows.len
+  if n == 0: return Groups(keys, vals)
+  var lo = key(rows[0])
+  var hi = lo
+  for r in rows:
+    let k = key(r)
+    if k < lo: lo = k
+    if k > hi: hi = k
+  let span = hi -% lo           # negative when the range doesn't fit in an Int
+  if span >= 0 and span <= 2 * n:
+    let m = span + 1
+    var sums = [0] * m
+    var seen = [false] * m
+    for r in rows:
+      let j = key(r) - lo
+      sums[j] += val(r)
+      seen[j] = true
+    var g = 0
+    for j in 0..m:
+      if seen[j]: g += 1
+    keys.reserve(g)
+    vals.reserve(g)
+    for j in 0..m:
+      if seen[j]:
+        keys.push(lo + j)
+        vals.push(sums[j])
+    return Groups(keys, vals)
+  if n <= PART_ROWS or span == -1 or few_groups(rows, key):    # (span -1: key - lo + 1 wraps to 0)
+    var t: {Int: Int} = {}
+    for r in rows:
+      let k = key(r)
+      t[k] = t.get(k, 0) + val(r)
+    for k in t: keys.push(k)
+    keys.sort()
+    vals.reserve(keys.len)
+    for k in keys: vals.push(t[k])
+    return Groups(keys, vals)
+  # many scattered keys: partition by the top bits of key - lo (unsigned: span may be negative)
+  let kbits = bit_len(span)
+  var bits = 0
+  while (1 << bits) * PART_ROWS < n and bits < kbits: bits += 1
+  let shift = kbits - bits
+  let np = 1 << bits
+  var off = [0] * (np + 1)
+  for r in rows: off[((key(r) -% lo) >>> shift) + 1] += 1
+  for p in 0..np: off[p + 1] += off[p]
+  var pos = [0] * np
+  for p in 0..np: pos[p] = off[p]
+  var pk = [0] * n
+  var pv = [0] * n
+  for r in rows:
+    let d = key(r) -% lo
+    let p = d >>> shift
+    let at = pos[p]
+    pk[at] = d +% 1            # 0 marks an empty slot below
+    pv[at] = val(r)
+    pos[p] = at + 1
+  sum_parts(pk, pv, off, lo, &keys, &vals)
+  return Groups(keys, vals)
+
+# For each different key(row), how many rows have it.
+fn count_by[T](rows: [T], key: fn(T) -> Int) -> Groups[Int]:
+  return sum_by(rows, key, fn(r: T) -> Int => 1)
+
+# Whether 1,024 rows spread over the list say there are probably at most FEW_GROUPS keys (Chao's
+# estimate: the different keys seen, plus f1^2 / 2 f2 for the ones seen once and twice).
+fn few_groups[T](rows: [T], key: fn(T) -> Int) -> Bool:
+  let n = rows.len
+  var seen: {Int: Int} = {}
+  for j in 0..SAMPLE:
+    let k = key(rows[j * (n / SAMPLE)])
+    seen[k] = seen.get(k, 0) + 1
+  var f1 = 0
+  var f2 = 0
+  for k, c in seen:
+    if c == 1: f1 += 1
+    if c == 2: f2 += 1
+  return seen.len + f1 * f1 / (2 * (f2 + 1)) <= FEW_GROUPS
+
+# How many bits x needs, taken as unsigned (0 for 0).
+fn bit_len(x: Int) -> Int:
+  if x < 0: return 64
+  var b = 0
+  while b < 63 and (1 << b) <= x: b += 1
+  return b
+
+# The parts pk[off[p]..off[p + 1]] (keys as key - lo + 1, unsigned, and their values in pv), each
+# summed in an open-addressing table, its keys sorted, appended to keys and vals.
+fn sum_parts(pk: [Int], pv: [Int], off: [Int], lo: Int, var keys: [Int], var vals: [Int]):
+  var lg = 10
+  var tk = [0] * (1 << lg)
+  var ts = [0] * (1 << lg)
+  var gk: [Int] = []
+  for p in 0..off.len - 1:
+    var sz = 1 << lg
+    for j in 0..sz:
+      tk[j] = 0
+      ts[j] = 0
+    var used = 0
+    for i in off[p]..off[p + 1]:
+      let k = pk[i]
+      var h = (k *% GOLD) >>> (64 - lg)
+      while tk[h] != 0 and tk[h] != k: h = (h + 1) & (sz - 1)
+      # no branch on a new key against a seen one: an empty slot's sum is 0
+      if tk[h] == 0: used += 1
+      tk[h] = k
+      ts[h] += pv[i]
+      if used * 4 > sz:          # past a quarter full (fewer probes): twice the size
+        grow(&tk, &ts, lg)
+        lg += 1
+        sz = 1 << lg
+    gk.truncate(0)
+    for j in 0..sz:
+      if tk[j] != 0: gk.push(tk[j])
+    gk.sort()
+    for k in gk:
+      var h = (k *% GOLD) >>> (64 - lg)
+      while tk[h] != k: h = (h + 1) & (sz - 1)
+      keys.push((k -% 1) +% lo)
+      vals.push(ts[h])
+    # the next part starts at about this one's size
+    while lg > 10 and (1 << (lg - 1)) > 4 * gk.len: lg -= 1
+
+# The table of 2^lg slots rehashed into 2^(lg + 1).
+fn grow(var tk: [Int], var ts: [Int], lg: Int):
+  let old = 1 << lg
+  var ok: [Int] = []
+  var os: [Int] = []
+  for j in 0..old:
+    if tk[j] != 0:
+      ok.push(tk[j])
+      os.push(ts[j])
+  let sz = old * 2
+  while tk.len < sz:
+    tk.push(0)
+    ts.push(0)
+  for j in 0..sz:
+    tk[j] = 0
+    ts[j] = 0
+  for i in 0..ok.len:
+    var h = (ok[i] *% GOLD) >>> (63 - lg)
+    while tk[h] != 0: h = (h + 1) & (sz - 1)
+    tk[h] = ok[i]
+    ts[h] = os[i]
+
+# How many different keys the rows have.
+fn count_distinct[T](rows: [T], key: fn(T) -> Int) -> Int:
+  let n = rows.len
+  if n == 0: return 0
+  var lo = key(rows[0])
+  var hi = lo
+  for r in rows:
+    let k = key(r)
+    if k < lo: lo = k
+    if k > hi: hi = k
+  let span = hi -% lo
+  if span >= 0 and span <= 8 * n:      # a bitmap no bigger than a byte a row
+    var bits = [0] * (span / 64 + 1)
+    for r in rows:
+      let j = key(r) - lo
+      bits[j >> 6] = bits[j >> 6] | (1 << (j & 63))
+    var d = 0
+    for w in bits: d += popcount(w)
+    return d
+  if n <= PART_ROWS or span == -1 or few_groups(rows, key):
+    var t: {Int: Bool} = {}
+    for r in rows: t[key(r)] = true
+    return t.len
+  let kbits = bit_len(span)
+  var nb = 0
+  while (1 << nb) * PART_ROWS < n and nb < kbits: nb += 1
+  let shift = kbits - nb
+  let np = 1 << nb
+  var off = [0] * (np + 1)
+  for r in rows: off[((key(r) -% lo) >>> shift) + 1] += 1
+  for p in 0..np: off[p + 1] += off[p]
+  var pos = [0] * np
+  for p in 0..np: pos[p] = off[p]
+  var pk = [0] * n
+  for r in rows:
+    let d = key(r) -% lo
+    let p = d >>> shift
+    pk[pos[p]] = d +% 1
+    pos[p] += 1
+  var maxc = 16
+  for p in 0..np:
+    if off[p + 1] - off[p] > maxc: maxc = off[p + 1] - off[p]
+  var lg = 4
+  while (1 << lg) < 2 * maxc: lg += 1
+  var tk = [0] * (1 << lg)
+  var d = 0
+  for p in 0..np:
+    var l = 4
+    while (1 << l) < 2 * (off[p + 1] - off[p]): l += 1
+    let sz = 1 << l
+    for j in 0..sz: tk[j] = 0
+    for i in off[p]..off[p + 1]:
+      let k = pk[i]
+      var h = (k *% GOLD) >>> (64 - l)
+      while tk[h] != 0 and tk[h] != k: h = (h + 1) & (sz - 1)
+      if tk[h] == 0:
+        d += 1
+        tk[h] = k
+  return d
+
+fn popcount(x: Int) -> Int:
+  var v = x
+  var c = 0
+  while v != 0:
+    v = v & (v -% 1)
+    c += 1
+  return c
+
+# The indices of the k rows with the largest keys, largest first; equal keys in row order.
+fn top_k[T](rows: [T], k: Int, key: fn(T) -> Int) -> [Int]:
+  return best_k(rows, k, key, true)
+
+# The indices of the k rows with the smallest keys, smallest first; equal keys in row order.
+fn bottom_k[T](rows: [T], k: Int, key: fn(T) -> Int) -> [Int]:
+  return best_k(rows, k, key, false)
+
+fn best_k[T](rows: [T], k: Int, key: fn(T) -> Int, top: Bool) -> [Int]:
+  if k < 0: panic("data.top_k: k is negative ({k})")
+  let n = rows.len
+  var m = k
+  if n < m: m = n
+  var out: [Int] = []
+  if m == 0: return out
+  if m * 1000 > n:
+    # a large share of the rows: a sample says about where the m-th best key is; the rows at least
+    # that good are sorted by key (radix, stable) and the first m kept. When the sample's guess lets
+    # fewer than m through, every row is sorted.
+    var idx = sorted_best(rows, m, key, top, true)
+    if idx.len < m: idx = sorted_best(rows, m, key, top, false)
+    return idx
+  # a heap of the m best so far, the worst on top: a row costs one comparison unless it's better
+  var hk = [0] * m
+  var hi = [0] * m
+  for i in 0..m:
+    var kk = key(rows[i])
+    if not top: kk = -1 - kk
+    hk[i] = kk
+    hi[i] = i
+    sift_up(&hk, &hi, i)
+  for i in m..n:
+    var kk = key(rows[i])
+    if not top: kk = -1 - kk
+    if kk > hk[0]:
+      hk[0] = kk
+      hi[0] = i
+      sift_down(&hk, &hi, m, 0)
+  # take the worst off the top, one at a time, to the end
+  var e = m
+  while e > 1:
+    swap_at(&hk, &hi, 0, e - 1)
+    e -= 1
+    sift_down(&hk, &hi, e, 0)
+  return hi
+
+# The indices of the rows whose keys are at least as good as a sample's guess at the m-th best (all of
+# them when guess is false or the sample can't tell), best first, the first m of them; fewer than m
+# when the guess was too high.
+fn sorted_best[T](rows: [T], m: Int, key: fn(T) -> Int, top: Bool, guess: Bool) -> [Int]:
+  let n = rows.len
+  var all = true
+  var t = 0
+  if guess and n >= 4 * SAMPLE and m * 2 < n:
+    var s = [0] * SAMPLE
+    for j in 0..SAMPLE: s[j] = goodness(key(rows[j * (n / SAMPLE)]), top)
+    s.sort(reverse: true)
+    let r = m * SAMPLE / n
+    let at = r + 3 * int(sqrt(float(r))) + 16
+    if at < SAMPLE:
+      t = s[at]
+      all = false
+  var idx: [Int] = []
+  var ks: [Int] = []
+  if all:
+    idx.reserve(n)
+    ks.reserve(n)
+  for i in 0..n:
+    let x = goodness(key(rows[i]), top)
+    if all or x >= t:
+      idx.push(i)
+      ks.push(-1 - x)            # ascending is best first (as ~x: no overflow)
+  var order = [0] * idx.len
+  for q in 0..idx.len: order[q] = q
+  order.sort(key: fn(q) => ks[q])
+  var out: [Int] = []
+  var c = m
+  if idx.len < c: c = idx.len
+  out.reserve(c)
+  for q in 0..c: out.push(idx[order[q]])
+  return out
+
+# A key made into one where bigger is better: itself for top_k, -1 - key (~key) for bottom_k.
+fn goodness(k: Int, top: Bool) -> Int:
+  if top: return k
+  return -1 - k
+
+# whether entry a is worse than entry b: a smaller key, or the same key and a later row
+fn worse(ak: Int, ai: Int, bk: Int, bi: Int) -> Bool:
+  return ak < bk or (ak == bk and ai > bi)
+
+fn swap_at(var hk: [Int], var hi: [Int], a: Int, b: Int):
+  let tk = hk[a]
+  hk[a] = hk[b]
+  hk[b] = tk
+  let ti = hi[a]
+  hi[a] = hi[b]
+  hi[b] = ti
+
+fn sift_up(var hk: [Int], var hi: [Int], at: Int):
+  var j = at
+  while j > 0:
+    let p = (j - 1) / 2
+    if not worse(hk[j], hi[j], hk[p], hi[p]): break
+    swap_at(&hk, &hi, j, p)
+    j = p
+
+fn sift_down(var hk: [Int], var hi: [Int], n: Int, at: Int):
+  let xk = hk[at]
+  let xi = hi[at]
+  var i = at
+  while true:
+    var c = 2 * i + 1
+    if c >= n: break
+    if c + 1 < n and worse(hk[c + 1], hi[c + 1], hk[c], hi[c]): c += 1
+    if not worse(hk[c], hi[c], xk, xi): break
+    hk[i] = hk[c]
+    hi[i] = hi[c]
+    i = c
+  hk[i] = xk
+  hi[i] = xi
+
+# Str keys: a hash table (Vu's map), its keys then sorted (byte order).
+fn sum_by_str[T](rows: [T], key: fn(T) -> Str, val: fn(T) -> Int) -> Groups[Str]:
+  var t: {Str: Int} = {}
+  for r in rows:
+    let k = key(r)
+    t[k] = t.get(k, 0) + val(r)
+  var keys: [Str] = []
+  for k in t: keys.push(k)
+  keys.sort()
+  var vals: [Int] = []
+  vals.reserve(keys.len)
+  for k in keys: vals.push(t[k])
+  return Groups(keys, vals)
+
+fn count_by_str[T](rows: [T], key: fn(T) -> Str) -> Groups[Str]:
+  return sum_by_str(rows, key, fn(r: T) -> Int => 1)
+
+fn count_distinct_str[T](rows: [T], key: fn(T) -> Str) -> Int:
+  var t: {Str: Bool} = {}
+  for r in rows: t[key(r)] = true
+  return t.len

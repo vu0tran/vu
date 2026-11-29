@@ -5327,3 +5327,37 @@ Attack rounds:
 
 All 12 new tests pass `tests/run_quick.sh unordered`, and `tests/try.sh` on the output tests: ASan/UBSan
 clean with the same output, no warnings in the C audit.
+
+## Intent operations: `std/data` (branch idea-intent-ops, a prototype)
+
+Operations that say what result is wanted and choose the algorithm per call from the rows: `data.sum_by`,
+`count_by`, `count_distinct`, `top_k`/`bottom_k`, and `_str` forms for Str keys. Int keys: one pass
+for min and max; a range of at most 2n rows is summed into an array indexed by key (a bitmap of at
+most 8n bits for count_distinct); otherwise 1,024 sampled keys and Chao's estimate pick one hash table
+(<= 32,768 groups) or a radix partition by the top bits of key - min into parts of ~4,096 rows, each
+summed in an open-addressing table a quarter full that stays in cache. Groups come back as two lists
+in key order (`data.Groups`: building a hashed map of 2M scattered keys costs 104 ms, more than the
+grouping). top_k: a heap with the worst on top while k <= n/1000, else a sampled threshold and a
+stable radix sort of what passes it. Written in Vu; closure specialization inlines the key functions.
+
+Measured (`bench/intent/run.py`: 10M rows, the rows' own cost subtracted, instructions; macOS M1 Max
+under a load average of 4-6), against idiomatic Rust (std HashMap, SipHash) and FxHash Rust:
+group-sum 1,000 keys 0.20 G (Rust 0.84, Fx 0.25); 2M ids 0.28 G, 0.057 s (Rust 1.35 G, 0.47 s; Fx 0.52 G,
+0.16 s); 2M scattered keys 1.29 G, 0.126 s (Rust 1.32 G, 0.47 s; Fx 0.54 G, 0.18 s). count distinct:
+0.16 / 0.17 / 0.63 G (Rust 0.82 / 1.23 / 1.24, Fx 0.27 / 0.49 / 0.50). top-100: 0.08 G (Rust sort
+2.37 G, BinaryHeap 0.07 G). So 2x or more over SipHash Rust everywhere but scattered group-sum
+instructions (wall 3.7x), and against FxHash 2x or more only on ids (wall); behind it on scattered keys
+in instructions. Hand-written C with the best algorithm (`bench/intent/*_best.c`) shows the same shape:
+2-12x over SipHash Rust, but 0.65x-1.7x FxHash on scattered keys, and nothing over a BinaryHeap
+top-k. A `data.join` (index pairs) and `data.lookup` were built and measured slower than the fused map
+loop (materializing the pairs costs what the probe saved; Vu can't prefetch), and left out.
+`docs/intent-ops.md` has the full tables and the design.
+
+Attack rounds. 1: targeted 1064 (sum_by/count_by down every path, including Int max with Int min,
+keys at Int max, skew, growth within parts), 1065 (count_distinct paths, Str keys with empty, NUL,
+UTF-8 and prefix keys), 1066 (top_k/bottom_k: heap, sampled threshold, full sort, the fallback when
+the sample guesses too high, ties, k = 0, k > n), 1067 (overflow on the partitioned path panics), 1068
+(negative k), every path confirmed by an instrumented copy of the module: found nothing. 2: 1069
+(full 64-bit random keys, keys 0 and Int max only, the dense limit exactly and one past, [Int] rows,
+rows with Str and list fields, a capturing closure, a named function): found nothing. All six pass
+tests/try.sh (ASan/UBSan clean, C audit clean) and run_quick.sh. Not run here: the full gate.
