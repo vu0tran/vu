@@ -3,8 +3,6 @@
 # profile-guided, and the Rust twins for reference. Run by hand (Actions > bench-cflags > Run workflow).
 name: bench-cflags
 on:
-  push:
-    branches: [speed-build]   # (temporary: to measure before it is on main)
   workflow_dispatch:
     inputs:
       rounds: { description: "alternated runs of each binary", default: "5" }
