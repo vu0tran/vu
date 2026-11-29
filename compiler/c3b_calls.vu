@@ -1200,7 +1200,8 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
 fn b_print(var g: G, e: Node) -> CT:
   nargs(g, e, 1, "print")
   let a = e.kids[1].kids[0]
-  # (an interpolation is built as a Str, without printf, and written with its newline)
+  # (an interpolation is built as a Str, without printf, on the stack, and written with its newline)
+  if a.k == "str" and not all_text(a): return str_build_to(&g, a, true)
   let b = bw_begin(&g, a, "")
   if b.ty != "Str": err(g, e.line, "print() takes a string; to show " + a_an(tn(b.ty)) + " x, write print(\"{{x}}\")")
   return bw_end(&g, a, b, "vu_print_ln((" + b.code + ").data, (" + b.code + ").len)", "~void")

@@ -152,6 +152,53 @@ static inline void vu_leave_prof(vu_frame *f) { __asm__ volatile("" ::: "memory"
 #define VU_PAR_TOP(t) ((void)0)
 #define VU_PAR_JOIN(t) ((void)0)
 #endif
+/* Standard output: print and write go into vu_obuf, 64 KB, which goes to stdio (fwrite) when full
+   and wherever stdout was flushed before (exit, a panic, running a program, stdio.flush()); stdio's
+   fwrite costs a few hundred instructions a call (on macOS), the copy a few. A terminal gets every
+   write as it comes (vu_ocap 0: stdio's line buffering, as before). With threads, stdout's lock
+   covers the buffer, so lines from different tasks never interleave. */
+#define VU_OBUF ((size_t)1 << 16)
+VU_G char vu_obuf[VU_OBUF];
+VU_G size_t vu_olen, vu_ocap;
+#if defined(VU_ONE_THREAD) && !defined(VU_MT) && !defined(_OPENMP) && !defined(VU_PROF)
+#define VU_OLOCK() ((void)0)
+#define VU_OUNLOCK() ((void)0)
+#else
+#define VU_OLOCK() flockfile(stdout)
+#define VU_OUNLOCK() funlockfile(stdout)
+#endif
+static void vu_oflush(void) {
+    VU_OLOCK();
+    if (vu_olen) { fwrite(vu_obuf, 1, vu_olen, stdout); vu_olen = 0; }
+    fflush(stdout);
+    VU_OUNLOCK();
+}
+static void vu_oflush_atexit(void) { vu_oflush(); }
+/* n bytes, then (nl) a newline, in one piece */
+static void vu_out(const void *p, size_t n, bool nl) {
+    if (!vu_ocap) {
+        flockfile(stdout);
+        if (n) fwrite(p, 1, n, stdout);
+        if (nl) putc_unlocked('\n', stdout);
+        funlockfile(stdout);
+        return;
+    }
+    VU_OLOCK();
+    size_t m = n + nl;
+    if (vu_olen + m > VU_OBUF) {
+        if (vu_olen) { fwrite(vu_obuf, 1, vu_olen, stdout); vu_olen = 0; }
+        if (m > VU_OBUF) {
+            if (n) fwrite(p, 1, n, stdout);
+            if (nl) putc_unlocked('\n', stdout);
+            VU_OUNLOCK();
+            return;
+        }
+    }
+    if (n) memcpy(vu_obuf + vu_olen, p, n);
+    if (nl) vu_obuf[vu_olen + n] = '\n';
+    vu_olen += m;
+    VU_OUNLOCK();
+}
 /* The report is built with write() only, so the stack-overflow signal handler can use it too. */
 /* par loops running in the process now (the C runtime's check that an extern call isn't inside one
    asks OpenMP only while one is) */
@@ -298,7 +345,7 @@ static void vu_report(const char *msg, size_t n, int loc) {
 __attribute__((noreturn, cold, noinline)) static void vu_fail(int line, const char *fmt, ...) {
     va_list ap;
     char small[512];
-    fflush(stdout);
+    vu_oflush();
     va_start(ap, fmt);
     int n = vsnprintf(small, sizeof small, fmt, ap);
     va_end(ap);
@@ -312,13 +359,13 @@ __attribute__((noreturn, cold, noinline)) static void vu_fail(int line, const ch
 }
 /* panic(msg): the message exactly, zero bytes included, up to 1,000,000 bytes. */
 __attribute__((noreturn, cold, noinline)) static void vu_panic(int line, const char *msg, int64_t n) {
-    fflush(stdout);
+    vu_oflush();
     vu_report(msg, (size_t)(n > 1000000 ? 1000000 : n), line);
     exit(101);
 }
 /* main returned an error instead of handling it. */
 static int vu_uncaught(const char *msg, size_t n) {
-    fflush(stdout);
+    vu_oflush();
     vu_report_lock();
     if (vu_json) { vu_pstr("{\"type\": \"error\", \"message\": "); vu_pjson(msg, n); vu_pstr("}\n"); }
     else { vu_pstr("error: "); vu_pput(msg, n); vu_pput("\n", 1); }
@@ -674,7 +721,8 @@ static vu_str vu_str_lit(const char *p, int64_t n) { vu_str s = { (uint8_t *)p, 
 static void vu_str_reserve(vu_str *s, int64_t extra) {
     if (extra < 0 || s->len > INT64_MAX / 2 - extra) vu_oom();
     int64_t need = s->len + extra;
-    if (need <= s->cap) return;
+    /* (cap below -1: a buffer of -cap - 1 bytes that isn't the string's to free, as print's on the stack) */
+    if (need <= (s->cap >= 0 ? s->cap : -s->cap - 1)) return;
     /* The first allocation is exactly what's needed: most strings are built once (a slice, a parsed
        token) and never grow. A string that does keep growing doubles from there. */
     int64_t c = need;
@@ -922,14 +970,16 @@ static void vu_str_cat_slice(vu_str *s, const vu_str *t, int64_t a, int64_t b, i
     if (n) memmove(s->data + s->len, t->data + a, (size_t)n);
     s->len += n;
 }
-static void vu_write(const uint8_t *p, int64_t n) { if (n) fwrite(p, 1, (size_t)n, stdout); }
+static void vu_write(const uint8_t *p, int64_t n) { if (n) vu_out(p, (size_t)n, false); }
 /* print(s): the line and its newline in one piece, so lines printed by tasks on different threads
    never interleave */
-static void vu_print_ln(const uint8_t *p, int64_t n) {
-    flockfile(stdout);
-    if (n) fwrite_unlocked(p, 1, (size_t)n, stdout);
-    putc_unlocked('\n', stdout);
-    funlockfile(stdout);
+static void vu_print_ln(const uint8_t *p, int64_t n) { vu_out(p, (size_t)n, true); }
+/* print("...{x}..."): the line built in s (on the stack at first, VU_PRINT_BUF) and written with its
+   newline in one write */
+#define VU_PRINT_BUF 256
+static void vu_print_tmp(vu_str *s) {
+    vu_out(s->data, (size_t)s->len, true);
+    drop_Str(s);
 }
 /* Freeing nested values (nodes that own nodes, lists that own lists) goes through a per-thread
    to-do list worked by a loop, so however deep the nesting, the C stack stays shallow. */
@@ -1807,7 +1857,7 @@ static void vu_prof_report(void) {
     struct timespec cpu;
     clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu);
     double secs = (double)cpu.tv_sec + cpu.tv_nsec / 1e9;
-    fflush(stdout);
+    vu_oflush();
     fprintf(stderr, "\nvu profile: %d samples of %.2f s of CPU time%s\n", n, secs,
             taken > n ? " (the samples after the first 65536 were dropped)" : "");
     if (n == 0) {
@@ -1871,7 +1921,7 @@ static void vu_prof_start(void) {
     setitimer(ITIMER_PROF, &it, NULL);
 }
 #endif
-static void *vu_main_thread(void *arg) { (void)arg; vu_thread_guard(); vu_main_rc = vu_main_fn(); vu_report_lock(); fflush(stdout); exit(vu_main_rc); }
+static void *vu_main_thread(void *arg) { (void)arg; vu_thread_guard(); vu_main_rc = vu_main_fn(); vu_report_lock(); vu_oflush(); exit(vu_main_rc); }
 static void vu_seed_init(void);
 static void vu_guard_init(void *top);
 static int vu_start(int argc, char **argv, int (*fn)(void), const char *const *files) {
@@ -1893,8 +1943,8 @@ static int vu_start(int argc, char **argv, int (*fn)(void), const char *const *f
 #endif
     vu_seed_init();
 #ifndef VU_WASI
-    /* Output to a file or a pipe goes out in 64 KB writes (stdio's default is a few KB). */
-    if (!isatty(1)) setvbuf(stdout, NULL, _IOFBF, (size_t)1 << 16);
+    /* Output to a file or a pipe is kept in vu_obuf, 64 KB at a time (see vu_out) */
+    if (!isatty(1)) { vu_ocap = VU_OBUF; atexit(vu_oflush_atexit); }
 #endif
     vu_guard_init(__builtin_frame_address(0));
     vu_main_fn = fn;
@@ -2016,9 +2066,9 @@ static vu_str vu_str_from_c(const char *p) {
 }
 /* exit() takes the report lock too: if a par worker panics at the same moment, one of them wins, and
    the output and the exit code agree. */
-__attribute__((noreturn)) static void vu_exit(int64_t code) { vu_report_lock(); fflush(stdout); exit((int)(code & 255)); }
+__attribute__((noreturn)) static void vu_exit(int64_t code) { vu_report_lock(); vu_oflush(); exit((int)(code & 255)); }
 static void vu_eprint(const uint8_t *p, int64_t n) {
-    fflush(stdout);
+    vu_oflush();
     flockfile(stderr);
     if (n) fwrite_unlocked(p, 1, (size_t)n, stderr);
     putc_unlocked('\n', stderr);
@@ -2252,7 +2302,7 @@ static bool vu_os_output(vu_cap os, const vu_str *items, int64_t n, vu_str *out,
     posix_spawn_file_actions_adddup2(&fa, fds[1], 2);
     posix_spawn_file_actions_addclose(&fa, fds[0]);
     posix_spawn_file_actions_addclose(&fa, fds[1]);
-    fflush(stdout);
+    vu_oflush();
     fflush(stderr);
     pid_t pid;
     int rc = posix_spawnp(&pid, argv[0], &fa, NULL, argv, environ);
@@ -2331,7 +2381,7 @@ static bool vu_os_run(vu_cap os, const vu_str *items, int64_t n, int64_t *out, v
     (void)out;
     return false;
 #else
-    fflush(stdout);
+    vu_oflush();
     fflush(stderr);
     pid_t pid;
     int rc = posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ);
