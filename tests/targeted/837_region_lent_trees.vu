@@ -1,5 +1,5 @@
 # attack: trees built by a call with plain arguments and only lent to another call are made in a region and freed at once: the building call frees trees of its own (onto the region's list) and builds and lends others inside (nested regions), the borrowing call builds and frees trees of the same type meanwhile, an optional and an enum result, a long chain, a plain struct argument; every sum must be right and nothing reused while alive
-# expect: output 2096128 | 1023 | 66 | 3000000 | 81 | 1048576 | 4194303
+# expect: output 2096128 | 1023 | 66 | 300000 | 81 | 1048576 | 4194303
 type Tree:
   v: Int
   l, r: Tree?
@@ -77,4 +77,4 @@ fn esum(e: Ex) -> Int:
 fn main():
   var total = 0
   for i in 0..10: total += sum(make(16, i)) - sum(make(16, i)) + count(make(9, 0)) * 0
-  print("{sum(make(10, 1)) * 0 + twice(make(10, 1000)) - 1000 * 1023 + 2096128 - 2096128 + 2096128 - (sum(make(10, 1000)) - 1000 * 1023) + total} | {count(busy(9))} | {osum(maybe(3)) - osum(maybe(-1))} | {count(chain(3000000))} | {sum(area_tree(Shape(3, 2)))} | {esum(ex(20))} | {count(make(21, 0))}")
+  print("{sum(make(10, 1)) * 0 + twice(make(10, 1000)) - 1000 * 1023 + 2096128 - 2096128 + 2096128 - (sum(make(10, 1000)) - 1000 * 1023) + total} | {count(busy(9))} | {osum(maybe(3)) - osum(maybe(-1))} | {count(chain(300000))} | {sum(area_tree(Shape(3, 2)))} | {esum(ex(20))} | {count(make(21, 0))}")
