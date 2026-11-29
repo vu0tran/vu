@@ -131,7 +131,14 @@ fn par_elem(var g: G, v: Int, e: Node) -> Place:
     g.vars[pv].moved_line = g.vars[v].moved_line
     g.par_elems[v] = pv
   let i = lookup(g, g.par_var)
-  return Place(true, pv, "(*vu_at_" + mg(g, vty) + "(&" + var_lv(g, v) + ", " + g.vars[i].cname + ", {e.line}))", inner_of(vty), false, false)
+  # (the loop checks once, before its threads start, whether every index it will give lies in the
+  # list, whose length can't change in the loop since only xs[i] may be touched there: if so, par_ok
+  # is true and no access checks again; if not, each checks as before, so a body that only reads
+  # xs[i] where i is in range still runs)
+  if not (v in g.par_owned): g.par_owned[v] = e.line
+  let l = var_lv(g, v)
+  let ix = g.vars[i].cname + ""
+  return Place(true, pv, "(*(" + g.par_ok + " ? &(" + l + ").data[" + ix + "] : vu_at_" + mg(g, vty) + "(&" + l + ", " + ix + ", {e.line})))", inner_of(vty), false, false)
 
 # The type of e, without keeping any ownership effects of generating it.
 fn probe_type(var g: G, e: Node) -> Str:

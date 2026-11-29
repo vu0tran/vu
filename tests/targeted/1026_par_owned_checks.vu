@@ -1,0 +1,25 @@
+# attack: par loops whose owned-element accesses (xs[i], i the counter) are checked once before the loop: a loop over more indexes than the list holds that only touches xs[i] when i is in range (must still run, each access checked), steps and an inclusive range, a negative start guarded, chunks of many passes, and then one that really goes past the end (the out-of-range message)
+# expect: panic index 100 out of bounds for a list of length 100
+fn main():
+  var xs = [0] * 100
+  par for i in 0..150:
+    if i < xs.len: xs[i] = i * 2
+  var ys = [0] * 101
+  par for i in 0..=100 by 5:
+    ys[i] = 1
+  var zs = [0] * 10
+  par for i in -5..10:
+    if i >= 0: zs[i] = i
+  var big = [0] * 100000
+  par for i in 0..big.len:
+    big[i] = i % 7
+  var t = 0
+  for i in 0..100:
+    t += xs[i] + ys[i]
+  for v in zs:
+    t += v
+  for v in big:
+    t += v
+  print("{t}")
+  par for i in 0..xs.len + arg(1, 1):
+    xs[i] = 0

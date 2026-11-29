@@ -1,0 +1,21 @@
+# A par loop of the map kind: out[i] from three lists read at i (OMP_NUM_THREADS threads).
+fn step(a: [Float], b: [Float], c: [Float], var out: [Float]):
+  par for i in 0..out.len:
+    out[i] = a[i] * b[i] + c[i] * 0.5
+
+fn main():
+  let n = arg(1, 4000000)
+  let reps = arg(2, 50)
+  var a: [Float] = []
+  var b: [Float] = []
+  var c: [Float] = []
+  for i in 0..n:
+    a.push(float(i % 1000) * 0.001)
+    b.push(1.0 - float(i % 7) * 0.1)
+    c.push(float(i % 13))
+  var out = [0.0] * n
+  var t = 0.0
+  for r in 0..reps:
+    step(a, b, c, &out)
+    t += out[r * 997 % n]
+  print("{t:.6}")

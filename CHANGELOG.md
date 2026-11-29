@@ -4169,3 +4169,68 @@ LLVM 19's clang (rustc 1.85's LLVM), so Vu's C is as fast as C written by hand h
 gives LLVM after LTO unrolls and vectorizes further. Not taken: the unroll threshold for everything
 (the compiler 2.5% slower); a per-loop pragma needs a loop count known only once the C is inlined.
 
+
+**Par loops: chunks, and owned elements checked once.** Every par loop was `schedule(dynamic)`, which
+hands out one pass at a time: each thread fetches the next index from one shared counter, so a loop
+with a light body spent its time on that counter's cache line. `bench/design/soa_par` (4M particles,
+50 steps) took 0.43 s on one thread, 1.30 s on two and 0.70 s on four. Two changes, both in the par
+loop's own code (the `n.is_par` branch of s_range in c4_stmt.vu, and par_elem in c3_expr.vu; the
+ordinary loops' code is untouched):
+
+- *Chunks:* a thread takes `cnt / (threads * 16)` passes at a time (at least one), still dynamic, so
+  uneven passes stay balanced (about 16 chunks a thread) and a fine-grained loop no longer contends.
+  (`--tsan` builds turn it into `schedule(static, chunk)`, as they turned dynamic into static.)
+- *Owned elements:* `xs[i]` with `i` the counter was checked on every access. Now the loop checks once,
+  before its threads start, whether every index it will give lies in each such list (whose length
+  can't change in the loop: only `xs[i]` may be touched there); when it does, the accesses read the
+  element directly, and when not (a body that only touches `xs[i]` under `if i < xs.len`), each
+  access checks as before. So nothing a program does changes, nor its message when it goes past the end.
+
+Thread counts by `OMP_NUM_THREADS`, which the Rust twins read too (`std::thread::scope`, chunks
+written by hand, no crates); median of 3, `bench/design/threads.sh`:
+
+| | 1 thread | 2 | 4 | 8 |
+|---|---|---|---|---|
+| `soa_par`: Vu before | 0.43 s | 1.30 s | 0.70 s | 0.42 s |
+| `soa_par`: Vu now | **0.40 s** | **0.24 s** | **0.24 s** | **0.21 s** |
+| `soa_par`: Rust | 0.34 s | 0.32 s | 0.30 s | 0.22 s |
+| mandelbrot 8000: Vu before / now / Rust | 3.36 / 3.33 / 3.25 s | 1.71 / 1.71 / 1.68 | 0.87 / 0.90 / 0.86 | 0.55 / 0.54 / 0.56 |
+| spectral-norm 4000: Vu before / now / Rust | 1.02 / 1.02 / 0.64 s | 0.51 / 0.51 / 0.32 | 0.26 / 0.26 / 0.17 | 0.16 / 0.17 / 0.13 |
+
+Mandelbrot and spectral-norm (heavy rows, uneven in mandelbrot) are unchanged within noise; the light
+loop is 5.4x faster on two threads and now ahead of Rust's at 2 to 8 (Rust spawns its threads on every
+step). Spectral-norm's single-thread gap to Rust is its inner loop's, not the par loop's. On the
+shared M1 Max; Linux numbers come from the bench CI. Attack round (targeted 1026): a loop over more
+indexes than the list holds touching `xs[i]` only in range, a step and an inclusive range, a negative
+start guarded by `if`, a 100,000-pass loop in chunks, and one that really goes past the end: found
+nothing (the same output and message as before).
+
+**Par bodies as functions over chunks, with loop versioning.** A par loop's body is now a function
+of its own (`fn_vu_par<n>`, not inlined) that runs one chunk of passes as an ordinary range loop, and
+the region's threads call it a chunk at a time (`schedule(dynamic, 1)` over the chunks, sized as
+before). The chunk loop goes through `versioned()`, the codegen branch's loop versioning, called as
+is: indexes of the lists the body only reads at the counter (`a[i]`) are checked once a chunk
+instead of on every pass, and so on. (A par body always writes an owned element, so it is never a
+tried copy: those only compute numbers.) The body reads the enclosing function's variables as
+parameters: copies of their values (a list is its pointer, length and capacity), which is safe since
+nothing outside the body may change in it but owned elements, written through the list's buffer.
+`bench/design/par_map` (`out[i] = a[i] * b[i] + c[i] * 0.5`, 4M, 50 times): 1 thread 0.29 s, 6.3 G
+instructions before this round -> 0.13 s, 0.84 G; 4 threads 0.64 s -> **0.08 s**; Rust with scoped
+threads 0.11 s and 0.08 s. `soa_par` 4.28 G -> 3.78 G instructions.
+
+**Why threaded spectral-norm is 1.6x behind Rust at one thread (1.02 s against 0.64 s).** Two parts:
+(1) 0.80 s of it is the same program written without `par` (10.3 G instructions; Rust 7.1 G): its
+inner loop is the tried copy of `a(i, j) * v[j]`, vectorized two lanes wide, and what's left over Rust
+is the deferred overflow checks of `(i + j) * (i + j + 1) / 2 + i + 1` (flags computed in the vector
+loop), which is the codegen branch's arithmetic; (2) the par version adds 0.2 s and 3 G instructions
+that only the OpenMP pragmas cause: the same C with `#pragma omp` lines deleted runs as the sequential
+one (10.4 G, 0.81 s), while giving the region local restrict copies of its pointers, `firstprivate`,
+and moving the body into a function of its own (above) each change nothing (13.2-13.3 G). The vector
+loop clang makes inside the region is 171 instructions a pass against 126 outside it; the cause in
+clang's OpenMP lowering isn't found yet. Not fixed.
+
+Touches, in c4_stmt.vu, only the `n.is_par` branch of s_range (the worker function, the chunk loop,
+the call of versioned()); in c2_types.vu, the counter `npar`. Attack round (targeted 1027): a body
+reading outer locals of every kind, an inner loop, `continue`, a closure capturing a local, a start
+that isn't 0, a par loop inside a for loop: found only my own test mistake (the list read at other
+indexes was also indexed by the counter, which the language refuses).

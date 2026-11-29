@@ -203,6 +203,12 @@ static void vu_out(const void *p, size_t n, bool nl) {
 /* par loops running in the process now (the C runtime's check that an extern call isn't inside one
    asks OpenMP only while one is) */
 VU_G int64_t vu_par_live;
+#ifdef VU_PAR
+int omp_get_max_threads(void);
+static inline int vu_par_threads(void) { int t = omp_get_max_threads(); return t > 0 ? t : 1; }
+#else
+static inline int vu_par_threads(void) { return 1; }
+#endif
 VU_G char vu_pbuf[4096];
 VU_G size_t vu_plen;
 static void vu_pflush(void) {
