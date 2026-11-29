@@ -3617,9 +3617,9 @@ so neither can change while a piece points into them; and `let f = line.split(",
 of views, not copies, when the rest of the block doesn't name `line` and uses `f` only as `f[i]`,
 `f.len` or `for x in f` (nothing can take the list out of the block, and an element read into a
 variable, a list or a map is copied, as any element is). `bench/design/csv` (1M lines of 4 fields,
-two parsed; per pass, from 1 and 11 passes, median of 5): Vu 1.11 G instructions, 98 ms -> 0.65 G,
-58 ms; Rust collecting each line's fields into a `Vec<&str>` 1.29 G, 219 ms; Rust taking them from
-the iterator (no `Vec`) 0.78 G, 119 ms. Peak memory 161 MB -> 53 MB (the lines are no longer copied).
+two parsed; per pass, from 1 and 11 passes, median of 5, on a quiet machine): Vu 1.11 G
+instructions, 80 ms -> 0.65 G, 48 ms; Rust collecting each line's fields into a `Vec<&str>` 1.37 G,
+91 ms; Rust taking them from the iterator (no `Vec`) 0.78 G, 54 ms. Peak memory 161 MB -> 53 MB (the lines are no longer copied).
 Attack rounds: (1) Python's pieces on the edge cases, empty text, separators at the ends, runs,
 overlapping separators, whitespace, and `float()` of a view that is followed by more digits
 (targeted 1010): found nothing; (2) pieces pushed to lists, used as map keys and captured by own
