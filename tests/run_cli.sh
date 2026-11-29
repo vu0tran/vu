@@ -105,9 +105,10 @@ out=$($VU version 2>&1); rc=$?
 [ $rc -eq 0 ] && [ "$out" = "vu 0.4.0" ]
 check "version: prints the release" $? "rc=$rc out=[$out]"
 
-printf 'fn f(xs: [Int]) -> Int:\n  var t = 0\n  for i in 0..xs.len: t += xs[i]\n  return t\nfn main():\n  print("{f([1, 2])}")\n' > "$work/ck.vu"
+# (t = t * 3 + xs[i]: a sum, t += xs[i], would be tried with its checks deferred and show none)
+printf 'fn f(xs: [Int]) -> Int:\n  var t = 0\n  for i in 0..xs.len: t = t * 3 + xs[i]\n  return t\nfn main():\n  print("{f([1, 2])}")\n' > "$work/ck.vu"
 : > "$work/cc.log"; out=$($VU check --checks "$work/ck.vu" 2>&1); rc=$?
-[ $rc -eq 0 ] && echo "$out" | grep -q "for i: 1 check on each pass" && echo "$out" | grep -q "'+' overflow" && [ ! -s "$work/cc.log" ]
+[ $rc -eq 0 ] && echo "$out" | grep -q "for i: 2 checks on each pass" && echo "$out" | grep -q "'+' overflow" && echo "$out" | grep -q "'\*' overflow" && [ ! -s "$work/cc.log" ]
 check "check --checks: lists the checks each loop makes on every pass, without the C compiler" $? "rc=$rc out=[$out]"
 
 # --checks also says which structs' lists are kept as a list per field (c4b_soa.vu), and which aren't
@@ -222,6 +223,22 @@ if [ "$(uname -s)" = Linux ] && command -v clang >/dev/null && { command -v llvm
   out=$(cd "$work/pgo" && CC=clang $VU build p.vu -o pc --pgo 5 2>&1); rc=$?
   [ $rc -eq 0 ] && [ "$("$work/pgo/pc" 4)" = "$("$work/pgo/p" 4)" ]; check "build --pgo with clang (llvm-profdata)" $? "rc=$rc out=[$out]"
 fi
+
+# Loop versioning's own cost (range proofs, copies of loops: c4_stmt.vu): a program of many loops
+# checks at most 3 times as long as with versioning off. (A box search on every loop once made it 5
+# times, and vtsc's check 55% slower, unseen by the timings of smaller programs.) Medians of 3.
+{
+  for f in $(seq 0 299); do
+    printf 'fn f%d(xs: [Int], k: Int) -> Int:\n  var s = 0\n  var ys: [Int] = []\n  for i in 0..xs.len:\n    let a = xs[i] * %d + k\n    if a > 10:\n      s += a %% 13\n    else:\n      s -= (a + i) / 3\n    for j in i..xs.len:\n      s += (xs[j] ^ a) & 255\n      if s > 100000: break\n  for x in xs:\n    ys.push(x * %d - k)\n  for y in ys: s += y %% 5\n  return s\n\n' $f $((f % 7 + 1)) $((f + 2))
+  done
+  printf 'fn main():\n  let xs = [1, 2, 3]\n  var t = 0\n'
+  for f in $(seq 0 299); do printf '  t += f%d(xs, %d)\n' $f $f; done
+  printf '  print("{t}")\n'
+} > "$work/loops.vu"
+fe() { for r in 1 2 3; do env "$@" $VU check "$work/loops.vu" --time 2>&1 | sed -n 's/^vu: front end \([0-9.]*\) ms.*/\1/p'; done | sort -n | sed -n 2p; }
+with=$(fe VU_NO_VERSIONING=0); without=$(fe VU_NO_VERSIONING=1)
+awk -v a="$with" -v b="$without" 'BEGIN { exit !(a != "" && b != "" && a <= 3 * b) }'
+check "check: loop versioning costs at most 3 times the front end of the same loops unversioned" $? "versioned ${with} ms, unversioned ${without} ms"
 
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]

@@ -9676,6 +9676,8 @@ fn vhoist(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> 
   var consts: [Str] = []
   for x in s.idx:
     if x.kind == 2 or not stable_list(g, s, x.list): continue
+    # (already unchecked in every copy: for x in xs's own index, each_as_range)
+    if g.plain_idx.get(x.id, "") == "*": continue
     let llv = var_lv(g, lookup(g, x.list))
     if x.kind == 1 or x.kind == 3:
       if x.kind == 1: plan.ids[x.id] = "{x.off}"
@@ -10657,18 +10659,24 @@ fn vaffine(g: G, n: Node, ta: Str, tb: Str, step: Str, s: VScan, var plan: VPlan
 fn rprove(var g: G, n: Node, ta: Str, tb: Str, s: VScan, var plan: VPlan):
   var divs: {Str: Bool} = {}
   rp_divisors(n.kids[n.kids.len - 1], &divs)
-  # (the widest box that proves the most; boxes under 2^20 would fail too often to be worth it)
-  var best = rp_settle(g, n, ta, tb, s, 1 << 56, true, plan, divs)
-  for signed in [true, false]:
-    for k in [56, 48, 40, 33, 32, 31, 30, 29, 28, 27, 26, 24, 22, 20]:
-      let c = rp_settle(g, n, ta, tb, s, 1 << k, signed, plan, divs)
-      if c.score > best.score: best = c
-  if best.score == 0: return
   # A loop not otherwise versioned whose body does heavier work (methods, maps, slices, calls) isn't
   # copied for proofs that need a box: the second copy of that work can cost the C compiler's inlining
   # more than the checks saved (k-nucleotide's map loop: 17.4G -> 19.5G instructions). Proofs that
   # need no box still apply.
   let boxing = plan.pre != "" or not rp_heavy(g, n.kids[n.kids.len - 1])
+  # (the widest box that proves the most; boxes under 2^20 would fail too often to be worth it). The
+  # search runs only when the narrowest box proves more than the widest (most loops prove nothing
+  # either way, and each try walks the whole body: vtsc's check went 7.5G -> 11.4G instructions
+  # with the search on every loop)
+  var best = rp_settle(g, n, ta, tb, s, 1 << 56, true, plan, divs)
+  if boxing:
+    let narrow = rp_settle(g, n, ta, tb, s, 1 << 20, false, plan, divs)
+    if narrow.score > best.score:
+      for signed in [true, false]:
+        for k in [48, 40, 33, 32, 31, 30, 29, 28, 27, 26, 24, 22, 20]:
+          let c = rp_settle(g, n, ta, tb, s, 1 << k, signed, plan, divs)
+          if c.score > best.score: best = c
+  if best.score == 0: return
   # each mark goes in every copy, or (when it relies on a box) in the hoisted one with its checks
   var need: {Str: Bool} = {}
   for id, m in best.marks:
