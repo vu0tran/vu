@@ -3536,3 +3536,78 @@ DYLD_INSERT_LIBRARIES; 300 us): the job 172.9 -> 131.0 s. The JS host's 67 ms be
 (`node --version` for the snapshot, then the host) is on the critical path only of the smallest
 invocations and wasn't cut (ts/NOTES.md says why). The job's 176 outputs and 88 exit codes, --batch's,
 the probes, vtest and batch_test as before.
+
+## Round 35: arithmetic and loops the compiler can prove
+
+Speed work on the C emitted for loops and arithmetic (compiler/c4_stmt.vu, "range proofs" and
+"loop versioning"), measured on an M1 Max shared with other jobs: instructions retired (minimum of
+5) and the median of 5 alternated wall runs, one thread (`OMP_NUM_THREADS=1`), against Rust 1.85 (Vu through Apple clang 21)
+`-C opt-level=3 -C target-cpu=native -C codegen-units=1` on the same algorithm (bench/*.rs; n-body's
+and mandelbrot's Rust written to match the Vu programs, mandelbrot with an inline MD5). Outputs
+identical in all three.
+
+| program | before | after | Rust |
+|---|---|---|---|
+| n-body 5e7 | 17.47G 2.11 s | 15.17G 1.86 s | 15.17G 1.86 s |
+| mandelbrot 8000 | 15.20G 3.43 s | 15.16G 3.43 s | 15.06G 3.38 s |
+| spectral-norm 5500 | 25.08G 1.97 s | 12.59G 1.24 s | 13.33G 1.21 s |
+| nsieve 13 | 4.11G 0.71 s | 3.00G 0.72 s | 3.59G 0.69 s |
+| fannkuch-redux 11 | 15.05G 2.09 s | 15.05G 2.08 s | 13.07G 2.18 s |
+| matrix multiply, flat lists, 1200 | 27.74G 1.45 s | 3.56G 0.31 s | 3.74G 0.30 s |
+| edit distance 10000 | 8.64G 0.60 s | 8.34G 0.59 s | 6.64G 0.55 s |
+| sums over an Int list | 2.82G 0.20 s | 2.05G 0.14 s | 1.03G 0.10 s |
+
+(the last two rows and the matrix multiply are new small programs, not in bench/; Collatz/trial
+division and byte transforms didn't change: 0.53 vs Rust 0.46 s, 0.46 vs 0.46 s.)
+
+- **Range proofs.** In a range loop, Int arithmetic whose operands' ranges are known is a plain C
+  operation (in 64 bits: an Int literal operand is cast first). Ranges come from literals, consts,
+  Byte reads, masks, the counter, Int variables the loop doesn't change and lengths of lists it
+  doesn't resize; a leaf whose range isn't fixed is boxed in [0, 2^k) or [-2^k, 2^k), checked once
+  before the loop (the hoisted copy; the box that proves the most, k from 56 down to 20). Ranges
+  flow through lets, if-branches (`if x < e` narrows x where the branch doesn't assign it), and into
+  functions with a tried copy, which get a copy for their arguments' ranges (fn_<name>__nc<n>).
+  Variables the loop assigns are supposed to stay in their box (checked on entry when declared
+  before the loop); a value outside it gives the variable up. spectral-norm's a(i, j) went from
+  25G to 12.6G instructions.
+- **Indexes.** xs[e] with e linear in the counter (i * n + j) is checked at its first and last
+  values, in 128 bits, inner parts first; xs[e] with e in [0, hi < 4096] or e = x % m (m steady)
+  is checked once against the length.
+- **Tried sums.** An Int changed only by += / -= in an innermost loop no longer stops the loop from
+  being tried: the tried copy adds without checks and keeps the largest |term|; |start| + terms *
+  largest past INT64_MAX reruns the loop checked, so an overflowing partial sum still stops at its
+  line. The C compiler vectorizes the sum.
+- **for x in xs** over a list of numbers that the body doesn't name runs as an index loop, so all
+  of the above apply.
+- **Steps.** `for i in a..b by s` counts its passes instead of testing an overflow on each step
+  (nsieve 3.09G -> 3.00G).
+- **Length specialization.** When every function returning [T] returns literals of one length L,
+  a function looping over a [T] parameter it doesn't resize starts with `if (p.len == L)` and calls a
+  copy where the length is the constant L, which the C compiler unrolls (n-body: what Rust gets
+  from seeing the Vec's length).
+
+Tried and dropped: an OR of the terms' sizes instead of a max in tried sums (one instruction less a
+term; the loop around it vectorized worse, 2.05G -> 2.63G); restrict-qualified data pointers in
+fannkuch's copy loop (no change); a function-level `__builtin_unreachable` length hint for n-body
+(clang merged the copies: no change; a real copy with the constant was needed).
+
+Where Rust and Vu now meet the machine: spectral-norm is bound by its divisions (both do one
+`fdiv` per element; Vu retires fewer instructions), mandelbrot by its multiply-add chain, nsieve by
+memory (80 MB of flags; a C sieve with one bit per flag ran 1.5 times as fast, which would take a
+bit-packed [Bool], a layout change). Vu still loses where list elements' ranges are unknown (edit
+distance's `prev[j] + 1`, sums: Rust's wrapping adds need no bound) and in while loops (Collatz).
+
+Attack rounds. 1: targeted 950-956 (boxes failing, negative and truncating / and %, shifts to 64,
+zero divisors, changed variables, nested counters near the Int limit); run_loops seeds 300-599 found
+**a real bug**: proven operations on two Int literals were done in C int (7 >> 35, 100000 * 100000;
+seed 426, now test 960). 2: targeted 957-968 (affine indexes past the end on the last pass, an
+overflowing product whose sum wraps back into range, carried PRNG and MD5 state, small and mod
+indexes on short lists): found an index proof whose imprecise top (g in [0, 63] where the branch
+only gives [0, 15]) made the hoisted copy never run (fixed by narrowing; small-range index proofs
+capped at 4096). 3: tests 969-973 (partial sums that overflow and wrap back, terms too large for
+the bound, for-in loops with break and continue, a specialized function on lists of other lengths):
+found the specialized copy adding a frame with line 0 to backtraces (the dispatch now comes before
+the function's frame). 4: 1,000 random range-proof programs (scratch generator: carried variables in
+masks and mods, affine indexes, literals near the limits; versioned vs `VU_NO_VERSIONING=1`) and
+run_loops seeds 0-1299: found nothing. All targeted tests (845), the profile (12) and debug (37)
+suites pass on this Mac; CI on the branch. The compiler's front end on itself: 241 -> 248 ms.
