@@ -31,8 +31,9 @@ static @@L@@ vu_sub_@@M@@(const @@L@@ *l, int64_t a, int64_t b, int line) {
     }
     return r;
 }
-/* (out of line and cold: the push below is then small enough to inline into every loop) */
-__attribute__((noinline, cold)) static void vu_grow_@@M@@(@@L@@ *l) {
+/* (out of line: the push below is then small enough to inline into every loop; not marked cold, which
+   measured nsieve 7% slower: clang then stopped inlining the function that builds [true] * n) */
+__attribute__((noinline)) static void vu_grow_@@M@@(@@L@@ *l) {
     if (l->cap > (int64_t)(PTRDIFF_MAX / sizeof(@@E@@) / 2)) vu_oom();
     /* (4 elements first, at least 16 bytes: a size the free lists keep) */
     int64_t c = l->cap ? l->cap * 2 : sizeof(@@E@@) >= 4 ? 4 : (int64_t)(16 / (sizeof(@@E@@) ? sizeof(@@E@@) : 1));
