@@ -1,0 +1,39 @@
+# gcc against clang, with vu build's release flags, on every program of the benchmark sets
+# (bench/cflags_sets.py): the six in examples/, and bench/mem and bench/design from the branches that
+# hold them. Run by hand (Actions > bench-sets > Run workflow).
+name: bench-sets
+on:
+  push:
+    branches: [speed-build]   # (temporary: to measure before it is on main)
+  workflow_dispatch:
+    inputs:
+      rounds: { description: "alternated runs of each binary", default: "5" }
+permissions:
+  contents: read
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: perf and OpenMP for clang
+        run: |
+          sudo apt-get install -y -q libomp-dev >/dev/null 2>&1 || true
+          sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" >/dev/null 2>&1 || true
+          sudo sysctl kernel.perf_event_paranoid=-1 || true
+      - name: Build the compiler from the seed
+        run: ./vu version
+      - name: The benchmark sets
+        run: |
+          for b in speed-memory:mem speed-design:design; do
+            br=${b%%:*}; d=${b##*:}
+            if git fetch -q --depth 1 origin "$br"; then
+              mkdir -p "$RUNNER_TEMP/$d" && git archive FETCH_HEAD "bench/$d" | tar -x -C "$RUNNER_TEMP/$d"
+            fi
+          done
+          ls "$RUNNER_TEMP"/*/bench
+      - name: Measure
+        run: python3 bench/cflags_sets.py "${{ inputs.rounds || '5' }}" examples "$RUNNER_TEMP/mem/bench/mem" "$RUNNER_TEMP/design/bench/design" | tee -a "$GITHUB_STEP_SUMMARY"
