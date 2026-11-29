@@ -868,10 +868,18 @@ static vu_str vu_case(const vu_str *s, bool upper) {
     while (i < s->len) {
         unsigned char c = d[i];
         if (c < 0x80) {
-            if (upper && c >= 'a' && c <= 'z') c -= 32;
-            else if (!upper && c >= 'A' && c <= 'Z') c += 32;
-            vu_str_cat_bytes(&r, &c, 1);
-            i++;
+            /* a run of ASCII, mapped a byte for a byte straight into r */
+            int64_t j = i;
+            while (j < s->len && d[j] < 0x80) j++;
+            vu_str_reserve(&r, j - i);
+            unsigned char *o = r.data + r.len;
+            unsigned char from = upper ? 'a' : 'A';
+            for (int64_t q = i; q < j; q++) {
+                unsigned char b = d[q];
+                o[q - i] = (unsigned char)(b - from) < 26 ? b ^ 0x20 : b;
+            }
+            r.len += j - i;
+            i = j;
             continue;
         }
         int32_t cp;
