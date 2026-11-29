@@ -978,6 +978,25 @@ fn fmt_one(var g: G, x: Node, spec: Node) -> CT:
   if t == "Bool": return CT("%" + width + "s", "((" + r.code + ") ? \"true\" : \"false\")")
   return die_ct(g, x.line, "only numbers, Bool and Str can be put in a string, not " + tn(t))
 
+# The statement appending one interpolation to the Str tv, given fmt_one's printf conversion (spec)
+# and value: the runtime's writers, which write what printf would (vu_str_cat_intw and the rest).
+fn fmt_cat(tv: Str, spec: Str, val: Str) -> Str:
+  let kind = spec[spec.len - 1]
+  var i = 1
+  var zero = "false"
+  if spec[i] == '0':
+    zero = "true"
+    i += 1
+  let ws = i
+  while spec[i] >= '0' and spec[i] <= '9': i += 1
+  var w = spec[ws..i]
+  if w == "": w = "0"
+  if kind == 'f': return "vu_str_cat_fixed(&" + tv + ", " + val + ", " + spec[i + 1..spec.len - 1] + ", " + w + ", " + zero + ");"
+  if kind == 'x': return "vu_str_cat_hexw(&" + tv + ", " + val + ", " + w + ", " + zero + ");"
+  if kind == 's': return "vu_str_cat_padded(&" + tv + ", " + val + ", " + w + ");"
+  if spec == "%lld": return "vu_str_cat_int(&" + tv + ", " + val + ");"
+  return "vu_str_cat_intw(&" + tv + ", " + val + ", " + w + ", " + zero + ");"
+
 fn has_str_parts(var g: G, s: Node) -> Bool:
   for part in s.kids:
     if part.k == "part":
@@ -1181,13 +1200,7 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
 fn b_print(var g: G, e: Node) -> CT:
   nargs(g, e, 1, "print")
   let a = e.kids[1].kids[0]
-  var plain = a.k == "str"
-  if plain:
-    for part in a.kids:
-      if part.k == "text" and find_byte(part.v, 0, 0) >= 0: plain = false
-  if plain and not has_str_parts(&g, a):
-    let fp = fmt_parts(&g, e, "print")
-    return wrap(&g, fp.pre, "printf(" + cstr(fp.fmt + "\n") + prefixed(fp.vals, ", ") + ")", [], "~void")
+  # (an interpolation is built as a Str, without printf, and written with its newline)
   let b = bw_begin(&g, a, "")
   if b.ty != "Str": err(g, e.line, "print() takes a string; to show " + a_an(tn(b.ty)) + " x, write print(\"{{x}}\")")
   return bw_end(&g, a, b, "vu_print_ln((" + b.code + ").data, (" + b.code + ").len)", "~void")

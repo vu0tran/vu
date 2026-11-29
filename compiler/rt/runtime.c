@@ -733,6 +733,44 @@ static void vu_str_cat_int(vu_str *s, long long v) {
     if (v < 0) *--p = '-';
     vu_str_cat_bytes(s, (const uint8_t *)p, (int64_t)(b + sizeof b - p));
 }
+/* Interpolations with a format spec ({n:8}, {n:04x}, {x:.3}, {b:6}), written as printf would write
+   them but without it. Text padded on the left to w: with spaces, or (zero) with zeros after any sign. */
+static void vu_str_cat_pad(vu_str *s, const char *t, int64_t n, int64_t w, bool zero) {
+    int64_t pad = w > n ? w - n : 0;
+    vu_str_reserve(s, n + pad);
+    uint8_t *o = s->data + s->len;
+    if (pad && zero && n && t[0] == '-') { *o++ = '-'; t++; n--; }
+    if (pad) { memset(o, zero ? '0' : ' ', (size_t)pad); o += pad; }
+    if (n) memcpy(o, t, (size_t)n);
+    o += n;
+    s->len = (int64_t)(o - s->data);
+}
+static void vu_str_cat_padded(vu_str *s, const char *t, int64_t w) { vu_str_cat_pad(s, t, (int64_t)strlen(t), w, false); }
+/* "%*lld" / "%0*lld" */
+static void vu_str_cat_intw(vu_str *s, long long v, int64_t w, bool zero) {
+    char b[24];
+    char *p = b + sizeof b;
+    unsigned long long u = v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v;
+    do { *--p = (char)('0' + u % 10); u /= 10; } while (u);
+    if (v < 0) *--p = '-';
+    vu_str_cat_pad(s, p, (int64_t)(b + sizeof b - p), w, zero);
+}
+/* "%*llx" / "%0*llx" (a negative Int as its 64 bits) */
+static void vu_str_cat_hexw(vu_str *s, unsigned long long u, int64_t w, bool zero) {
+    char b[24];
+    char *p = b + sizeof b;
+    do { *--p = "0123456789abcdef"[u & 15]; u >>= 4; } while (u);
+    vu_str_cat_pad(s, p, (int64_t)(b + sizeof b - p), w, zero);
+}
+static const char *vu_fixed_fast(double v, int prec, char *buf);   /* (pow10.c) */
+/* "%*.*f" / "%0*.*f" */
+static void vu_str_cat_fixed(vu_str *s, double v, int prec, int64_t w, bool zero) {
+    char b[48];
+    const char *t = isfinite(v) ? vu_fixed_fast(v, prec, b) : NULL;
+    if (t) vu_str_cat_pad(s, t, (int64_t)strlen(t), w, zero);
+    else if (zero) vu_str_catf(s, "%0*.*f", (int)w, prec, v);
+    else vu_str_catf(s, "%*.*f", (int)w, prec, v);
+}
 __attribute__((noinline)) static vu_str vu_str_concat(const vu_str *a, const vu_str *b) {
     /* static text (cap 0) plus nothing is the same static text: no copy (s + "" copies a Str) */
     if (b->len == 0 && a->cap == 0) return *a;
@@ -1715,6 +1753,10 @@ static int vu_start(int argc, char **argv, int (*fn)(void), const char *const *f
     vu_json = pj && strcmp(pj, "json") == 0;
 #endif
     vu_seed_init();
+#ifndef VU_WASI
+    /* Output to a file or a pipe goes out in 64 KB writes (stdio's default is a few KB). */
+    if (!isatty(1)) setvbuf(stdout, NULL, _IOFBF, (size_t)1 << 16);
+#endif
     vu_guard_init(__builtin_frame_address(0));
     vu_main_fn = fn;
 #ifdef VU_PROF

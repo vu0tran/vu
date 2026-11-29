@@ -4150,11 +4150,7 @@ fn str_build(var g: G, e: Node) -> CT:
       sl.push(r.code + ";")
     else:
       let fo = fmt_one(&g, x, part)
-      if fo.code == "%lld":
-        # a plain {n}: digits without printf
-        sl.push("vu_str_cat_int(&" + tv + ", " + fo.ty + ");")
-      else:
-        sl.push("vu_str_catf(&" + tv + ", " + cstr(fo.code) + ", " + fo.ty + ");")
+      sl.push(fmt_cat(tv, fo.code, fo.ty))
   return CT("({{ " + join(sl, " ") + " " + tv + "; }})", "Str")
 
 # a + b + c + ...: the operands of a chain of Str +, left to right, when every one is a Str (else
@@ -6515,6 +6511,25 @@ fn fmt_one(var g: G, x: Node, spec: Node) -> CT:
   if t == "Bool": return CT("%" + width + "s", "((" + r.code + ") ? \"true\" : \"false\")")
   return die_ct(g, x.line, "only numbers, Bool and Str can be put in a string, not " + tn(t))
 
+# The statement appending one interpolation to the Str tv, given fmt_one's printf conversion (spec)
+# and value: the runtime's writers, which write what printf would (vu_str_cat_intw and the rest).
+fn fmt_cat(tv: Str, spec: Str, val: Str) -> Str:
+  let kind = spec[spec.len - 1]
+  var i = 1
+  var zero = "false"
+  if spec[i] == '0':
+    zero = "true"
+    i += 1
+  let ws = i
+  while spec[i] >= '0' and spec[i] <= '9': i += 1
+  var w = spec[ws..i]
+  if w == "": w = "0"
+  if kind == 'f': return "vu_str_cat_fixed(&" + tv + ", " + val + ", " + spec[i + 1..spec.len - 1] + ", " + w + ", " + zero + ");"
+  if kind == 'x': return "vu_str_cat_hexw(&" + tv + ", " + val + ", " + w + ", " + zero + ");"
+  if kind == 's': return "vu_str_cat_padded(&" + tv + ", " + val + ", " + w + ");"
+  if spec == "%lld": return "vu_str_cat_int(&" + tv + ", " + val + ");"
+  return "vu_str_cat_intw(&" + tv + ", " + val + ", " + w + ", " + zero + ");"
+
 fn has_str_parts(var g: G, s: Node) -> Bool:
   for part in s.kids:
     if part.k == "part":
@@ -6718,13 +6733,7 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
 fn b_print(var g: G, e: Node) -> CT:
   nargs(g, e, 1, "print")
   let a = e.kids[1].kids[0]
-  var plain = a.k == "str"
-  if plain:
-    for part in a.kids:
-      if part.k == "text" and find_byte(part.v, 0, 0) >= 0: plain = false
-  if plain and not has_str_parts(&g, a):
-    let fp = fmt_parts(&g, e, "print")
-    return wrap(&g, fp.pre, "printf(" + cstr(fp.fmt + "\n") + prefixed(fp.vals, ", ") + ")", [], "~void")
+  # (an interpolation is built as a Str, without printf, and written with its newline)
   let b = bw_begin(&g, a, "")
   if b.ty != "Str": err(g, e.line, "print() takes a string; to show " + a_an(tn(b.ty)) + " x, write print(\"{{x}}\")")
   return bw_end(&g, a, b, "vu_print_ln((" + b.code + ").data, (" + b.code + ").len)", "~void")
@@ -14267,6 +14276,44 @@ fn rt_runtime() -> Str:
   s += "    if (v < 0) *--p = '-';\n"
   s += "    vu_str_cat_bytes(s, (const uint8_t *)p, (int64_t)(b + sizeof b - p));\n"
   s += "}}\n"
+  s += "/* Interpolations with a format spec ({{n:8}}, {{n:04x}}, {{x:.3}}, {{b:6}}), written as printf would write\n"
+  s += "   them but without it. Text padded on the left to w: with spaces, or (zero) with zeros after any sign. */\n"
+  s += "static void vu_str_cat_pad(vu_str *s, const char *t, int64_t n, int64_t w, bool zero) {{\n"
+  s += "    int64_t pad = w > n ? w - n : 0;\n"
+  s += "    vu_str_reserve(s, n + pad);\n"
+  s += "    uint8_t *o = s->data + s->len;\n"
+  s += "    if (pad && zero && n && t[0] == '-') {{ *o++ = '-'; t++; n--; }}\n"
+  s += "    if (pad) {{ memset(o, zero ? '0' : ' ', (size_t)pad); o += pad; }}\n"
+  s += "    if (n) memcpy(o, t, (size_t)n);\n"
+  s += "    o += n;\n"
+  s += "    s->len = (int64_t)(o - s->data);\n"
+  s += "}}\n"
+  s += "static void vu_str_cat_padded(vu_str *s, const char *t, int64_t w) {{ vu_str_cat_pad(s, t, (int64_t)strlen(t), w, false); }}\n"
+  s += "/* \"%*lld\" / \"%0*lld\" */\n"
+  s += "static void vu_str_cat_intw(vu_str *s, long long v, int64_t w, bool zero) {{\n"
+  s += "    char b[24];\n"
+  s += "    char *p = b + sizeof b;\n"
+  s += "    unsigned long long u = v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v;\n"
+  s += "    do {{ *--p = (char)('0' + u % 10); u /= 10; }} while (u);\n"
+  s += "    if (v < 0) *--p = '-';\n"
+  s += "    vu_str_cat_pad(s, p, (int64_t)(b + sizeof b - p), w, zero);\n"
+  s += "}}\n"
+  s += "/* \"%*llx\" / \"%0*llx\" (a negative Int as its 64 bits) */\n"
+  s += "static void vu_str_cat_hexw(vu_str *s, unsigned long long u, int64_t w, bool zero) {{\n"
+  s += "    char b[24];\n"
+  s += "    char *p = b + sizeof b;\n"
+  s += "    do {{ *--p = \"0123456789abcdef\"[u & 15]; u >>= 4; }} while (u);\n"
+  s += "    vu_str_cat_pad(s, p, (int64_t)(b + sizeof b - p), w, zero);\n"
+  s += "}}\n"
+  s += "static const char *vu_fixed_fast(double v, int prec, char *buf);   /* (pow10.c) */\n"
+  s += "/* \"%*.*f\" / \"%0*.*f\" */\n"
+  s += "static void vu_str_cat_fixed(vu_str *s, double v, int prec, int64_t w, bool zero) {{\n"
+  s += "    char b[48];\n"
+  s += "    const char *t = isfinite(v) ? vu_fixed_fast(v, prec, b) : NULL;\n"
+  s += "    if (t) vu_str_cat_pad(s, t, (int64_t)strlen(t), w, zero);\n"
+  s += "    else if (zero) vu_str_catf(s, \"%0*.*f\", (int)w, prec, v);\n"
+  s += "    else vu_str_catf(s, \"%*.*f\", (int)w, prec, v);\n"
+  s += "}}\n"
   s += "__attribute__((noinline)) static vu_str vu_str_concat(const vu_str *a, const vu_str *b) {{\n"
   s += "    /* static text (cap 0) plus nothing is the same static text: no copy (s + \"\" copies a Str) */\n"
   s += "    if (b->len == 0 && a->cap == 0) return *a;\n"
@@ -15249,6 +15296,10 @@ fn rt_runtime() -> Str:
   s += "    vu_json = pj && strcmp(pj, \"json\") == 0;\n"
   s += "#endif\n"
   s += "    vu_seed_init();\n"
+  s += "#ifndef VU_WASI\n"
+  s += "    /* Output to a file or a pipe goes out in 64 KB writes (stdio's default is a few KB). */\n"
+  s += "    if (!isatty(1)) setvbuf(stdout, NULL, _IOFBF, (size_t)1 << 16);\n"
+  s += "#endif\n"
   s += "    vu_guard_init(__builtin_frame_address(0));\n"
   s += "    vu_main_fn = fn;\n"
   s += "#ifdef VU_PROF\n"
@@ -16571,6 +16622,39 @@ fn rt_pow10() -> Str:
   s += "        *o++ = '0'; *o++ = '.';\n"
   s += "        for (int i = 0; i < -x - 1; i++) *o++ = '0';\n"
   s += "        memcpy(o, d, (size_t)n); o += n;\n"
+  s += "    }}\n"
+  s += "    *o = 0;\n"
+  s += "    return buf;\n"
+  s += "}}\n"
+  s += "/* printf(\"%.*f\", prec, v) for a finite v, exactly as printf rounds (to nearest, the exact binary\n"
+  s += "   value): v * 10^prec from the 128-bit powers of ten, rounded; NULL (printf's call) when that is\n"
+  s += "   so close to a half that the product's error could matter, or out of the range done here. */\n"
+  s += "static const char *vu_fixed_fast(double v, int prec, char *buf) {{\n"
+  s += "    if (prec < 0 || prec > 17) return NULL;\n"
+  s += "    bool neg = signbit(v);\n"
+  s += "    double a = neg ? -v : v;\n"
+  s += "    uint64_t ip = 0;\n"
+  s += "    if (a != 0) {{\n"
+  s += "        if (!(a >= 2.2250738585072014e-308 && a < 1e19)) return NULL;\n"
+  s += "        uint64_t bits, fp;\n"
+  s += "        memcpy(&bits, &a, sizeof bits);\n"
+  s += "        uint64_t m = (bits & 0x000FFFFFFFFFFFFFULL) | (1ULL << 52);\n"
+  s += "        int e2 = (int)((bits >> 52) & 0x7FF) - 1075;\n"
+  s += "        if (!vu_mul10(m, e2, prec, &ip, &fp)) return NULL;\n"
+  s += "        const uint64_t half = 1ULL << 63, w = 1ULL << 10;\n"
+  s += "        if (fp > half - w && fp < half + w) return NULL;\n"
+  s += "        if (fp >= half && ++ip == 0) return NULL;\n"
+  s += "    }}\n"
+  s += "    char d[24];\n"
+  s += "    int n = 0;\n"
+  s += "    do {{ d[n++] = (char)('0' + ip % 10); ip /= 10; }} while (ip);\n"
+  s += "    while (n < prec + 1) d[n++] = '0';\n"
+  s += "    char *o = buf;\n"
+  s += "    if (neg) *o++ = '-';\n"
+  s += "    for (int i = n - 1; i >= prec; i--) *o++ = d[i];\n"
+  s += "    if (prec > 0) {{\n"
+  s += "        *o++ = '.';\n"
+  s += "        for (int i = prec - 1; i >= 0; i--) *o++ = d[i];\n"
   s += "    }}\n"
   s += "    *o = 0;\n"
   s += "    return buf;\n"

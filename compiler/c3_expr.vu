@@ -429,11 +429,7 @@ fn str_build(var g: G, e: Node) -> CT:
       sl.push(r.code + ";")
     else:
       let fo = fmt_one(&g, x, part)
-      if fo.code == "%lld":
-        # a plain {n}: digits without printf
-        sl.push("vu_str_cat_int(&" + tv + ", " + fo.ty + ");")
-      else:
-        sl.push("vu_str_catf(&" + tv + ", " + cstr(fo.code) + ", " + fo.ty + ");")
+      sl.push(fmt_cat(tv, fo.code, fo.ty))
   return CT("({{ " + join(sl, " ") + " " + tv + "; }})", "Str")
 
 # a + b + c + ...: the operands of a chain of Str +, left to right, when every one is a Str (else
