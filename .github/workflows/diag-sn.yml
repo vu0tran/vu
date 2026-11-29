@@ -1,0 +1,41 @@
+# Temporary (speed-build): why clang loses spectral-norm to gcc on x86-64.
+name: diag-sn
+on:
+  push:
+    branches: [speed-build]
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo apt-get install -y -q libomp-dev >/dev/null 2>&1 || true
+          ./vu version
+          grep -m1 'model name' /proc/cpuinfo; grep -o 'avx512[a-z]*' /proc/cpuinfo | sort -u | tr '\n' ' '; echo
+      - run: |
+          export VU_STD=$PWD/std OMP_NUM_THREADS=4
+          compiler/vuc build examples/spectralnorm.vu -o /tmp/x --emit-c /tmp/sn.c
+          B="-std=gnu11 -fwrapv -fno-math-errno -fno-trapping-math -ffp-contract=off -w -O3 -fno-stack-protector -fopenmp -DVU_PAR"
+          gcc $B -march=native /tmp/sn.c -o /tmp/gcc -lm
+          clang $B -march=native /tmp/sn.c -o /tmp/clang -lm
+          clang $B -march=native -mprefer-vector-width=256 /tmp/sn.c -o /tmp/clang_256 -lm
+          clang $B -march=native -mno-avx512f /tmp/sn.c -o /tmp/clang_noavx512 -lm
+          clang $B -march=x86-64-v3 /tmp/sn.c -o /tmp/clang_v3 -lm
+          gcc $B -march=x86-64-v3 /tmp/sn.c -o /tmp/gcc_v3 -lm
+          clang $B -march=native -fno-vectorize -fno-slp-vectorize /tmp/sn.c -o /tmp/clang_novec -lm
+          clang $B -march=native -fopenmp-version=45 /tmp/sn.c -o /tmp/clang_omp -lm -fopenmp=libgomp || true
+          for b in gcc clang clang_256 clang_noavx512 clang_v3 gcc_v3 clang_novec clang_omp; do
+            [ -x /tmp/$b ] || continue
+            t=""
+            for i in 1 2 3; do s=$(date +%s.%N); /tmp/$b 4000 > /tmp/o_$b; e=$(date +%s.%N); t="$t $(echo "$e - $s" | bc)"; done
+            echo "$b:$t $(md5sum < /tmp/o_$b | cut -c1-8)"
+          done
+          # the hot loops: the outlined OpenMP bodies, instruction mix
+          for b in gcc clang clang_noavx512; do
+            objdump -d --no-show-raw-insn /tmp/$b | awk '/<fn_mul_av.*omp_outlined|<fn_mul_av._omp_fn|<.omp_outlined/{f=1} f&&/^$/{f=0} f' > /tmp/d_$b.s
+            echo "== $b: $(wc -l < /tmp/d_$b.s) lines"
+            awk '{print $2}' /tmp/d_$b.s | sort | uniq -c | sort -rn | head -25
+          done
+          sed -n '1,400p' /tmp/d_clang.s | grep -n "vdivpd\|vcvtqq2pd\|vcvtsi2sd\|kmov\|vpcmp\|vfmadd\|vaddsd" | head -40
