@@ -277,7 +277,8 @@ SUITES = {"bench": suite_bench, "mem": suite_mem, "design": suite_design, "lib":
 p = sh([VU, "version"])
 CPU = (re.search(r"model name\s*:\s*(.*)", open("/proc/cpuinfo").read()) or re.search(r"(.*)", "")).group(1) if os.path.exists("/proc/cpuinfo") else os.uname().machine
 if not CPU and shutil.which("lscpu"): CPU = (re.search(r"Model name:\s*(.*)", sh(["lscpu"]).stdout.decode()) or re.search(r"(.*)", "")).group(1)
-print("vu:", p.stdout.decode().strip(), "tree:", SRC, "cpu:", CPU, os.cpu_count(), "cpus", flush=True)
+HEAD = sh(["git", "log", "-1", "--format=%h %s"], cwd=SRC).stdout.decode().strip()[:80]
+print("vu:", p.stdout.decode().strip(), "commit:", HEAD, "tree:", SRC, "cpu:", CPU, os.cpu_count(), "cpus", flush=True)
 for s in a.suites or [k for k in SUITES if k != "profile"]:
     print(f"== {s}", flush=True)
     SUITES[s]()

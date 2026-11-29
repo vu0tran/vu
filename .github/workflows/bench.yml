@@ -81,6 +81,19 @@ jobs:
           echo "-- valgrind"; valgrind --version || echo "no valgrind"
       - name: Build Vu (from its seed)
         run: cd src && ./vu version
+      - name: Deep recursion stops with 'stack overflow' (main's own stack on Linux, quick and release builds)
+        run: |
+          cd src
+          f=tests/panic/stack_overflow_main.vu
+          [ -f "$f" ] || { echo "(no $f in this tree)"; exit 0; }
+          set +e
+          out=$(./vu run "$f" 2>&1); rc=$?
+          echo "vu run: exit $rc: $(echo "$out" | head -1)"
+          [ $rc -eq 101 ] && echo "$out" | grep -q "stack overflow" || exit 1
+          ./vu build "$f" -o /tmp/so || exit 1
+          /tmp/so > /tmp/so.out 2>&1; rc=$?
+          echo "release: exit $rc: $(head -1 /tmp/so.out)"
+          [ $rc -eq 101 ] && grep -q "stack overflow" /tmp/so.out
       - name: Measure
         # (bench/ci/options: extra arguments for a push-triggered run, e.g. --counter cachegrind proto)
         run: python3 ci/bench/ci/bench.py --src src --runs "${{ inputs.runs || '5' }}" --counter "${{ inputs.counter || 'auto' }}" $(grep -v '^#' ci/bench/ci/options 2>/dev/null) --json "bench-${{ matrix.os }}-$(echo '${{ matrix.ref }}' | tr / -).json" ${{ inputs.suites }}
