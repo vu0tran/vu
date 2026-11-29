@@ -3581,4 +3581,8 @@ takes 17 s against 6 s.
 vsc too, trained on checking tests/*.sh (macOS: Homebrew's gcc-14, as its release build uses): the
 other scripts in the repository 0.264 -> 0.231 G (-12.5%), same output; smoke.sh passes. Its build
 takes 92 s against 9 s for the split one.
+And vgolint, trained on linting golint/tools: on a copy of Go 1.x's encoding packages 3.08 -> 2.62 G
+(-15.0%), 0.219 -> 0.187 s; with one job 2.64 -> 2.27 G (-13.8%); smoke.sh passes; 86 s to build
+against 11 s split. (On this Mac the packaging check that macOS binaries link only libSystem fails
+for vlint and vgolint before and after: Homebrew's libomp is installed here, so par loops link it.)
 

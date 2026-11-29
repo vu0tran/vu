@@ -56,7 +56,9 @@ case "$tool" in
     (cd ts && ../vu build $static vlint.vu -o "$out/vlint" --pgo vtests)
     name="vlint-$v-$platform"; readme=packaging/npm/vlint/README.md ;;
   vgolint)
-    ./vu build --release $static golint/main.vu -o "$out/vgolint"
+    # profile-guided, trained on linting golint/tools (needs Go, as the smoke test does): on a copy
+    # of Go's encoding packages it then runs 14-15% fewer instructions (CHANGELOG.md, "vu build --pgo")
+    (cd golint/tools && ../../vu build $static ../main.vu -o "$out/vgolint" --pgo "run --no-cache ./...")
     name="vgolint-$v-$goname"; readme=golint/README.md ;;
   vsc)
     # Apple clang 17 crashes (a segfault in the compiler itself) on vsc's one big C file, on both
