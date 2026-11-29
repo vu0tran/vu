@@ -44,8 +44,13 @@ variants = [
     ("clang", "clang", clangb),
     ("clang-all", "clang", clangb + " " + hard + " -fno-plt -fno-pie -no-pie"),
 ]
-if not x86: variants = [v for v in variants if v[0] != "gcc-nocet"]
-only = os.environ.get("VARIANTS") or "gcc,gcc-hard,gcc-nosp,gcc-nocet,gcc-nosp-nocet,gcc-noclash,gcc-nofortify,clang"
+if not x86:
+    variants = [v for v in variants if v[0] != "gcc-nocet"]
+    # (on ARM, gcc's -march=native picks the instructions but not the tuning; -mcpu=native both)
+    variants += [("gcc-mcpu", "gcc", gccb.replace("-march=native", "-mcpu=native")),
+                 ("gcc-mcpu-nosp", "gcc", gccb.replace("-march=native", "-mcpu=native") + " " + nosp),
+                 ("clang-mcpu", "clang", clangb.replace("-march=native", "-mcpu=native"))]
+only = os.environ.get("VARIANTS") or "gcc,gcc-nosp,gcc-nocet,gcc-nosp-nocet,gcc-mcpu,gcc-mcpu-nosp,clang,clang-mcpu"
 if only != "all": variants = [v for v in variants if v[0] in only.split(",")]
 progs = [b for b, _ in benches] + ["vuc"]
 print("gcc:", subprocess.run("gcc --version | head -1", shell=True, capture_output=True, text=True).stdout.strip())
