@@ -1,4 +1,4 @@
-# Temporary (speed-build): why clang loses spectral-norm to gcc on x86-64.
+# Temporary (speed-build): clang's ordered reductions on x86-64; n-body's unroll threshold on ARM64.
 name: diag-sn
 on:
   push:
@@ -6,36 +6,52 @@ on:
 permissions:
   contents: read
 jobs:
-  diag:
+  sn:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
       - run: |
           sudo apt-get install -y -q libomp-dev >/dev/null 2>&1 || true
           ./vu version
-          grep -m1 'model name' /proc/cpuinfo; grep -o 'avx512[a-z]*' /proc/cpuinfo | sort -u | tr '\n' ' '; echo
+          grep -m1 'model name' /proc/cpuinfo
       - run: |
           export VU_STD=$PWD/std OMP_NUM_THREADS=4
-          compiler/vuc build examples/spectralnorm.vu -o /tmp/x --emit-c /tmp/sn.c
-          B="-std=gnu11 -fwrapv -fno-math-errno -fno-trapping-math -ffp-contract=off -w -O3 -fno-stack-protector -fopenmp -DVU_PAR"
-          gcc $B -march=native /tmp/sn.c -o /tmp/gcc -lm
-          clang $B -march=native /tmp/sn.c -o /tmp/clang -lm
-          clang $B -march=native -mprefer-vector-width=256 /tmp/sn.c -o /tmp/clang_256 -lm
-          clang $B -march=native -mno-avx512f /tmp/sn.c -o /tmp/clang_noavx512 -lm
-          clang $B -march=x86-64-v3 /tmp/sn.c -o /tmp/clang_v3 -lm
-          gcc $B -march=x86-64-v3 /tmp/sn.c -o /tmp/gcc_v3 -lm
-          clang $B -march=native -fno-vectorize -fno-slp-vectorize /tmp/sn.c -o /tmp/clang_novec -lm
-          clang $B -march=native -fopenmp-version=45 /tmp/sn.c -o /tmp/clang_omp -lm -fopenmp=libgomp || true
-          for b in gcc clang clang_256 clang_noavx512 clang_v3 gcc_v3 clang_novec clang_omp; do
-            [ -x /tmp/$b ] || continue
-            t=""
-            for i in 1 2 3; do s=$(date +%s.%N); /tmp/$b 4000 > /tmp/o_$b; e=$(date +%s.%N); t="$t $(echo "$e - $s" | bc)"; done
-            echo "$b:$t $(md5sum < /tmp/o_$b | cut -c1-8)"
+          B="-std=gnu11 -fwrapv -fno-math-errno -fno-trapping-math -ffp-contract=off -w -O3 -fno-stack-protector -march=native"
+          for p in spectralnorm nbody mandelbrot nsieve fannkuch binarytrees; do
+            compiler/vuc build examples/$p.vu -o /tmp/x --emit-c /tmp/$p.c
+            omp=""; grep -q "pragma omp" /tmp/$p.c && omp="-fopenmp -DVU_PAR"
+            gcc $B $omp /tmp/$p.c -o /tmp/$p.gcc -lm
+            clang $B $omp /tmp/$p.c -o /tmp/$p.clang -lm
+            clang $B $omp -mllvm -force-ordered-reductions /tmp/$p.c -o /tmp/$p.ford -lm
+            case $p in spectralnorm) a=4000;; nbody) a=20000000;; mandelbrot) a=4000;; nsieve) a=12;; fannkuch) a=10;; binarytrees) a=19;; esac
+            for b in gcc clang ford; do
+              t=""
+              for i in 1 2 3; do s=$(date +%s.%N); /tmp/$p.$b $a > /tmp/o_$b; e=$(date +%s.%N); t="$t $(echo "$e - $s" | bc)"; done
+              echo "$p $b:$t $(md5sum < /tmp/o_$b | cut -c1-8)"
+            done
           done
-          # the hot loops: the outlined OpenMP bodies, instruction mix
-          for b in gcc clang clang_noavx512; do
-            objdump -d --no-show-raw-insn /tmp/$b | awk '/<fn_mul_av.*omp_outlined|<fn_mul_av._omp_fn|<.omp_outlined/{f=1} f&&/^$/{f=0} f' > /tmp/d_$b.s
-            echo "== $b: $(wc -l < /tmp/d_$b.s) lines"
-            awk '{print $2}' /tmp/d_$b.s | sort | uniq -c | sort -rn | head -25
+  nb:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+      - run: ./vu version
+      - run: |
+          export VU_STD=$PWD/std
+          compiler/vuc build examples/nbody.vu -o /tmp/x --emit-c /tmp/nb.c
+          B="-std=gnu11 -fwrapv -fno-math-errno -fno-trapping-math -ffp-contract=off -w -O3 -fno-stack-protector -march=native"
+          clang $B -c /tmp/nb.c -o /dev/null -Rpass=loop-unroll 2>&1 | grep remark | sed 's/.*remark: //; s/ \[.*//' | sort | uniq -c > /tmp/r0
+          clang $B -mllvm -unroll-threshold=1000 -c /tmp/nb.c -o /dev/null -Rpass=loop-unroll 2>&1 | grep remark | sed 's/.*remark: //; s/ \[.*//' | sort | uniq -c > /tmp/r1
+          clang $B -c /tmp/nb.c -o /dev/null -Rpass=loop-unroll 2>&1 | grep remark | sed 's/ \[.*//' | sort | uniq -c > /tmp/rl0
+          clang $B -mllvm -unroll-threshold=1000 -c /tmp/nb.c -o /dev/null -Rpass=loop-unroll 2>&1 | grep remark | sed 's/ \[.*//' | sort | uniq -c > /tmp/rl1
+          diff /tmp/rl0 /tmp/rl1 || true
+          sed -n '1,5p' /tmp/r0
+          # the time loop in main, unrolled by 2 by hand (pragma) instead of the threshold
+          sed 's/for (int64_t u_t3 = _t1; u_t3 < _t2; u_t3++) {/_Pragma("clang loop unroll_count(2)") for (int64_t u_t3 = _t1; u_t3 < _t2; u_t3++) {/' /tmp/nb.c > /tmp/nb2.c
+          grep -c 'unroll_count(2)' /tmp/nb2.c || true
+          clang $B /tmp/nb.c -o /tmp/n0 -lm
+          clang $B -mllvm -unroll-threshold=1000 /tmp/nb.c -o /tmp/n1 -lm
+          clang $B /tmp/nb2.c -o /tmp/n2 -lm
+          for b in n0 n1 n2; do
+            t=""; for i in 1 2 3; do s=$(date +%s.%N); /tmp/$b 20000000 > /tmp/o; e=$(date +%s.%N); t="$t $(echo "$e - $s" | bc)"; done
+            echo "nbody $b:$t $(md5sum < /tmp/o | cut -c1-8)"
           done
-          sed -n '1,400p' /tmp/d_clang.s | grep -n "vdivpd\|vcvtqq2pd\|vcvtsi2sd\|kmov\|vpcmp\|vfmadd\|vaddsd" | head -40
