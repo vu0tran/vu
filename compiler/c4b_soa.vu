@@ -34,7 +34,7 @@
 const SOA_STREAM = 4
 
 type Soa:
-  cands: [Str]            # the candidates (main-file plain structs), in order
+  cands: [Str]            # the candidates (plain structs of any file), in order
   flds: {Str: [Str]}      # candidate -> its field names, in order
   ftys: {Str: [Str]}      # candidate -> its fields' types
   bad: {Str: Bool}        # candidates some use rules out
@@ -44,7 +44,7 @@ type Soa:
   sname: {Str: Str}       # P -> its list struct (P_soa)
   cname: {Str: Str}       # P -> its cold struct (P_cold)
   cpart: {Str: Str}       # P -> the list struct's field holding the cold part (soa_cold)
-  fns: {Str: Bool}        # the main file's functions, structs, variants: callees a [P] may go to
+  fns: {Str: Bool}        # the program's functions, structs, variants: callees a [P] may go to
   touch: {Str: Int}       # while measuring a loop: "P|field" -> 1
   cost_aos: {Str: Int}    # P -> what its loops cost as one list
   loops: {Str: [Str]}     # P -> each loop's weight and fields: "w|f1,f2"
@@ -59,8 +59,10 @@ type Soa:
   subb: {Str: Node} = {}  # ... -> the list it goes through
   subi: {Str: Str} = {}   # ... -> the index variable  # [P] nodes the statement around them makes allowed (e.push(v) as a statement)
 
+# Every file's items take part: load_program has already given every name and type its full name
+# (geo__P, [geo__P]) wherever it's written, so the rewrite sees one program.
 fn soa_main_item(it: Node) -> Bool:
-  return (it.line >> 24) == 0
+  return true
 
 fn soa_node(var s: Soa, k: Str, line: Int) -> Node:
   s.nid += 1
@@ -153,10 +155,12 @@ fn soa_report(items: [Node], own ety: {Int: Str}, json: [Str], targs: [Str], pat
     if it.k == "type" and soa_main_item(it) and it.name in s.flds and not (it.name in s.bad):
       var how = "a list per field"
       if s.cold[it.name].len > 0: how = "lists of " + join(s.hot[it.name], ", ") + " (hot) and one of " + join(s.cold[it.name], ", ")
-      out += path + ":{lnum(it.line)}: [" + it.name + "] lists: " + how + " (struct-of-arrays)\n"
+      var at = path + ":{lnum(it.line)}"
+      if (it.line >> 24) != 0: at = "module type"
+      out += at + ": [" + disp(it.name) + "] lists: " + how + " (struct-of-arrays)\n"
   return out
 
-# Whether the main file has a plain struct at all (else the first pass needn't record types).
+# Whether the program has a plain struct at all (else the first pass needn't record types).
 fn soa_any(items: [Node]) -> Bool:
   for it in items:
     if it.k != "type" or not soa_main_item(it) or it.names.len > 0 or it.kids.len == 0: continue

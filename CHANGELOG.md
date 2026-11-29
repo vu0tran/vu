@@ -3713,3 +3713,11 @@ handed to a function; per pass, from 1 and 11 passes): Vu 1.14 G instructions, 8
 Rust collecting a `Vec<&str>` per line and passing `&f` 1.30 G, 89 ms. Attack round (targeted 1020):
 the callee keeping copies of pieces past the call in a list it was given and in its result (`+ ""`),
 the text freed before they're read, and a call that also passes the text with `&`: found nothing.
+
+**Struct-of-arrays across modules.** load_program gives every name and type its full name before
+checking (`geo.Pt` is `geo__Pt` in every file), so the rewrite needn't know which file it is in: a
+module's plain structs are candidates too, and their lists are split in the module and in the files
+that use them (`P_soa` is `geo__Pt_soa`). Modules test 61: a module makes, returns and changes the
+list through a var parameter, the main file pushes with the module's constructor and keeps it in its
+own struct; the same output in every layout. All 841 targeted tests pass with `VU_SOA=full` again
+(standard library code is rewritten too now).
