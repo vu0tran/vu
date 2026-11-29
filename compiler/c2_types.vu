@@ -1,5 +1,12 @@
 # ============================================================================ checker + C codegen: state
 
+# A copy of function fname (fn_<cname>) whose arithmetic in marks is unchecked: valid when called with
+# arguments in the ranges it was made for. need/done: 1 the ordinary copy, 2 the tried one (__vf).
+type NcFn:
+  fname, cname: Str
+  marks: {Int: Str}
+  need, done: Int
+
 type Frz:
   mode: Str
   line: Int
@@ -233,6 +240,17 @@ type G:
   vf_state: {Str: Int} = {} # function -> 1 if a tried copy of it can be made, 2 if not (3: being checked)
   vf_fns: [Str] = []        # functions whose tried copy (fn_<name>__vf) is used, in order
   vf_set: {Str: Bool} = {}
+  # range proofs (rprove in c4_stmt.vu): Int arithmetic shown not to overflow is generated unchecked
+  fn_nodes: {Str: Node} = {}   # the functions that have a tried copy: their definitions, to look inside
+  nc_fns: [NcFn] = []          # copies of functions with some arithmetic unchecked (fn_<name>__nc<n>)
+  nc_keys: {Str: Int} = {}     # function and its arguments' ranges -> its copy in nc_fns
+  const_ival: {Str: Int} = {}  # const NAME = <Int literal>: its value
+  mag_acc: {Int: Str} = {}     # sums in a tried loop: assignment node -> its largest-term variable
+  len_spec: {Str: Str} = {}    # function -> the list parameter it has a copy for one length of (len_prepare)
+  len_val: {Str: Int} = {}     # and that length
+  const_len: {Str: Int} = {}   # generating such a copy: parameter -> its length
+  elem_iv: {Str: IV} = {}      # the function being generated: Int lists whose every element's range is known
+  fn_lets: {Str: Node} = {}    # and its lets (declared once): name -> the value
   str_consts: {Str: Node} = {} # const NAME = "text": the literal it stands for, inlined where it's used
   # vu check --checks: the checks left on every pass of each loop (rep_check, in c4_stmt.vu)
   rep_on: Bool = false

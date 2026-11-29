@@ -309,6 +309,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.prefix = module_prefix(name)
   g.scopes = []
   push_scope(&g, false)
+  elem_facts(&g, node.kids[1])
   g.loops = []
   g.par_on = false
   g.rest = []
@@ -534,6 +535,173 @@ fn gen_vf_fn(var g: G, items: [Node], name: Str):
   g.sigs.push(sig)
   g.bodies.push(body)
 
+# fn_<cname>: a copy of a function whose arithmetic in its marks is unchecked (proven for the ranges of
+# the arguments it's called with: rprove in c4_stmt.vu); tried: its tried form (fn_<cname>__vf).
+fn gen_nc_fn(var g: G, items: [Node], ni: Int, tried: Bool):
+  let name = g.nc_fns[ni].fname + ""
+  let cname = g.nc_fns[ni].cname + ""
+  var marks: {Int: Str} = {}
+  for id, m in g.nc_fns[ni].marks: marks[id] = m + ""
+  for id, m in marks: g.plain_idx[id] = m + ""
+  if tried:
+    g.spec = true
+    g.spec_flag = "vu_vf"
+  gen_fn(&g, items, name)
+  g.spec = false
+  g.spec_flag = ""
+  for id, _ in marks: g.plain_idx.remove(id)
+  var sig = g.sigs.pop()
+  var body = g.bodies.pop()
+  let head = " fn_" + name + "("
+  let at = sig.find(head)
+  var to = cname + ""
+  if tried: to += "__vf"
+  sig = sig[0..at] + " fn_" + to + "(" + sig[at + head.len..sig.len]
+  if tried:
+    if sig.endswith("(void)"): sig = sig[0..sig.len - 6] + "(uint64_t *vu_vf)"
+    else: sig = sig[0..sig.len - 1] + ", uint64_t *vu_vf)"
+    if spec_clean(body.split("\n"), 0) < 0: body = "    *vu_vf = 1;\n    return 0;"
+  if sig.startswith("static "): sig = "static inline " + sig[7..sig.len]
+  g.sigs.push(sig)
+  g.bodies.push(body)
+
+# Length specialization: when the program's only list literals of a type that functions return have
+# one length L (planets() -> [Body] of 5), a function looping over a parameter of that type, which it
+# doesn't resize, starts with: if (p.len == L) return fn_<name>__len(...); a copy where p.len is the
+# constant L, so the C compiler can unroll its loops (n-body: as Rust does, which sees the Vec's length).
+fn len_prepare(var g: G, items: [Node]):
+  var lens: {Str: Int} = {}
+  for name, f in g.fns:
+    if f.item < 0 or name in g.fn_inst or name in g.extern_fns: continue
+    if items[f.item].op == "extern" or items[f.item].k != "fn": continue
+    if not f.ret.startswith("["): continue
+    var rl: [Int] = []
+    len_returns(items[f.item].kids[1], &rl)
+    if rl.len == 0: continue
+    var one = rl[0]
+    for x in rl:
+      if x != one: one = -1
+    if one < 2 or one > 16: one = -1
+    if f.ret in lens and lens[f.ret] != one: lens[f.ret] = -1
+    else: lens[f.ret] = one
+  # and list literals of structs given to variables (var bodies = [Body(...), ...])
+  for name, f in g.fns:
+    if f.item < 0 or name in g.fn_inst or name in g.extern_fns: continue
+    if items[f.item].op == "extern" or items[f.item].k != "fn": continue
+    var tys: [Str] = []
+    var ls: [Int] = []
+    len_literals(g, items[f.item].kids[1], &tys, &ls)
+    for i in 0..tys.len:
+      var one = ls[i]
+      if one < 2 or one > 16: one = -1
+      if tys[i] in lens and lens[tys[i]] != one: lens[tys[i]] = -1
+      else: lens[tys[i]] = one
+  if lens.len == 0: return
+  var specs: [Str] = []
+  var sparams: [Str] = []
+  var svals: [Int] = []
+  for name, f in g.fns:
+    if name == "main" or f.item < 0 or f.fails or name in g.fn_inst or name in g.extern_fns: continue
+    if items[f.item].op == "extern" or items[f.item].k != "fn": continue
+    let body = items[f.item].kids[1]
+    if not has_loop(body): continue
+    var own = false
+    for pa in f.params:
+      if pa.is_own: own = true
+    if own: continue
+    for pa in f.params:
+      if pa.ty in lens and lens[pa.ty] > 0 and not len_resized(body, pa.name) and names_len(body, pa.name):
+        specs.push(name + "")
+        sparams.push(pa.name + "")
+        svals.push(lens[pa.ty])
+        break
+  for i in 0..specs.len:
+    g.len_spec[specs[i]] = sparams[i] + ""
+    g.len_val[specs[i]] = svals[i]
+
+# the list literals of a struct's values (all built by its name) that lets in e start variables with
+fn len_literals(g: G, e: Node, var tys: [Str], var ls: [Int]):
+  if e.k == "lambda" or e.k == "fnstmt": return
+  if e.k == "let" and e.kids.len == 1 and e.kids[0].k == "list" and e.kids[0].kids.len > 0:
+    let l = e.kids[0]
+    var sn = ""
+    var ok = true
+    for el in l.kids:
+      if el.k != "call" or el.kids.len == 0 or el.kids[0].k != "name": ok = false
+      elif sn == "": sn = el.kids[0].name + ""
+      elif el.kids[0].name != sn: ok = false
+    if ok and sn in g.structs and (e.ty == "" or e.ty == "[" + sn + "]"):
+      tys.push("[" + sn + "]")
+      ls.push(l.kids.len)
+  for k in e.kids: len_literals(g, k, &tys, &ls)
+
+# the lengths of the list literals body returns (-1 for a return of anything else)
+fn len_returns(e: Node, var out: [Int]):
+  if e.k == "lambda" or e.k == "fnstmt": return
+  if e.k == "return":
+    if e.kids.len == 1 and e.kids[0].k == "list": out.push(e.kids[0].kids.len)
+    else: out.push(-1)
+    return
+  for k in e.kids: len_returns(k, &out)
+
+# whether e may change list name's length: a method called on it, an assignment to it, & it, or a
+# nested function or closure (which might)
+fn len_resized(e: Node, name: Str) -> Bool:
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn": return true
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len > 0 and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name == name: return true
+  if e.k == "assign" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == name: return true
+  if e.k == "ref" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == name: return true
+  for k in e.kids:
+    if len_resized(k, name): return true
+  return false
+
+# whether e reads name.len
+fn names_len(e: Node, name: Str) -> Bool:
+  if e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == name: return true
+  for k in e.kids:
+    if names_len(k, name): return true
+  return false
+
+# The copy of name with its parameter's length constant (see len_prepare), and the dispatch to it at
+# the start of the function just generated.
+fn gen_len_fn(var g: G, items: [Node], name: Str):
+  let pn = g.len_spec[name] + ""
+  let lv = g.len_val[name]
+  var args: [Str] = []
+  var plv = ""
+  for pa in g.fns[name].params:
+    args.push("v_" + pa.name)
+    if pa.name == pn:
+      plv = "v_" + pa.name
+      if pa.is_var or not by_value(g, pa.ty): plv = "(*v_" + pa.name + ")"
+  var call = "fn_" + name + "__len(" + join(args, ", ") + ")"
+  if g.fns[name].ret == "" or g.fns[name].ret == "~void": call = "{{ " + call + "; return; }}"
+  else: call = "return " + call + ";"
+  var body = g.bodies.pop()
+  var lines = body.split("\n")
+  var done = false
+  var nb: [Str] = []
+  for ln in lines:
+    # (before the function's frame: the copy keeps its own)
+    if not done and ln.find("VU_ENTER(", 0) >= 0:
+      nb.push("    if ((" + plv + ").len == {lv}) " + call + "   /* (a copy for this length) */")
+      done = true
+    nb.push(ln + "")
+  if not done:
+    g.bodies.push(body)
+    return
+  g.bodies.push(join(nb, "\n"))
+  g.const_len[pn] = lv
+  gen_fn(&g, items, name)
+  g.const_len = {}
+  var sig = g.sigs.pop()
+  let cbody = g.bodies.pop()
+  let head = " fn_" + name + "("
+  let at = sig.find(head)
+  sig = sig[0..at] + " fn_" + name + "__len(" + sig[at + head.len..sig.len]
+  g.sigs.push(sig)
+  g.bodies.push(cbody)
+
 # The C type of a parameter as a function receives it.
 fn param_c(g: G, pa: Param, name: Str) -> Str:
   if pa.is_own: return ct(g, pa.ty) + " " + name
@@ -629,6 +797,8 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
     if has_call(it.kids[0]): err(g, it.line, "a const must be a number, true/false, text (a string literal, or literals and other text consts joined with +), or arithmetic on other consts")
     let c = value(&g, it.kids[0], "")
     g.consts[it.name] = c.ty + ""
+    let ce = it.kids[0]
+    if c.ty == "Int" and ce.k == "int" and not ce.big: g.const_ival[it.name] = ce.ival
     out.push("#define C_" + it.name + " (" + c.code + ")")
   # fields' defaults: constants (checked here, once; each construction that leaves the field out
   # evaluates its own copy)
@@ -775,6 +945,7 @@ fn sk_index(key: Str) -> Int:
 fn build(var g: G, items: [Node]) -> Str:
   let consts = gen_consts(&g, items)
   vf_prepare(&g, items)
+  len_prepare(&g, items)
   var qi = 0
   while qi < g.fn_queue.len:   # registers types as it goes, and generic instances as they're used
     let name = g.fn_queue[qi] + ""
@@ -792,13 +963,27 @@ fn build(var g: G, items: [Node]) -> Str:
       gen_fn(&g, items, name)
       g.note = ""
       swap(&saved, &g.tenv)
-    else: gen_fn(&g, items, name)
+    else:
+      gen_fn(&g, items, name)
+      if name in g.len_spec: gen_len_fn(&g, items, name)
   # the tried copies of functions that tried loops call (they may call more)
+  # and the copies with proven arithmetic unchecked (rprove in c4_stmt.vu), which may need more of either
   var vi = 0
-  while vi < g.vf_fns.len:
-    let name = g.vf_fns[vi] + ""
-    vi += 1
-    gen_vf_fn(&g, items, name)
+  var more = true
+  while more:
+    more = false
+    while vi < g.vf_fns.len:
+      let name = g.vf_fns[vi] + ""
+      vi += 1
+      gen_vf_fn(&g, items, name)
+      more = true
+    for ni in 0..g.nc_fns.len:
+      let want = g.nc_fns[ni].need & (3 ^ g.nc_fns[ni].done)
+      if (want & 1) != 0: gen_nc_fn(&g, items, ni, false)
+      if (want & 2) != 0: gen_nc_fn(&g, items, ni, true)
+      if want != 0:
+        g.nc_fns[ni].done = g.nc_fns[ni].done | want
+        more = true
   check_grants(g, items)
   var out: [Str] = []
   if g.uses_tasks: out.push("#define VU_MT 1   /* tasks run on several threads */")

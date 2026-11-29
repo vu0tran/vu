@@ -1,0 +1,36 @@
+# attack: a function with a copy for the one length its list type is built with (3, from start()) must still work on lists of other lengths, read-only and var, and out-of-range indexes must still stop
+# expect: panic index 3 out of bounds for a list of length 3
+type P:
+  x, y: Int
+
+fn start() -> [P]:
+  return [P(1, 2), P(3, 4), P(5, 6)]
+
+fn total(ps: [P]) -> Int:
+  var s = 0
+  for i in 0..ps.len:
+    s += ps[i].x * 10 + ps[i].y
+  return s
+
+fn shift(var ps: [P], d: Int):
+  let n = ps.len
+  for i in 0..n:
+    ps[i].x += d * i
+
+fn peek(ps: [P], k: Int) -> Int:
+  var s = 0
+  for i in 0..ps.len:
+    s += ps[(i + k) % 4].y
+  return s
+
+fn main():
+  var a = start()
+  shift(&a, 7)
+  var b = start()
+  b.push(P(9, 9))
+  b.push(P(0, 1))
+  shift(&b, 2)
+  var e: [P] = []
+  shift(&e, 1)
+  print("{total(a)} {total(b)} {total(e)} {peek(b, 1)}")
+  print("unreachable {peek(a, 1)}")

@@ -1,0 +1,25 @@
+# attack: sums tried without checks (s += xs[i], s -= ..., two at once, a break, terms too large for the bound so the checked rerun decides) must give the checked results
+# expect: output 8061 -14115 -5588 4611686018427387903 -9223372036854775804
+fn main():
+  var xs = [0] * 1000
+  for i in 0..xs.len:
+    xs[i] = (i * 7919) % 10007 - 5000
+  var s = 0
+  var t = 7
+  for i in 0..xs.len:
+    s += xs[i]
+    t -= xs[i] * 2
+    s += 1
+  var u = 0
+  for i in 0..xs.len:
+    if xs[i] > 4990: break
+    u += xs[i]
+  let half = 4611686018427387903
+  let big = [half, 0 - half, half, 0 - half, half]
+  var w = 0
+  for i in 0..big.len:
+    w += big[i]
+  var z = -9223372036854775807
+  for i in 0..3:
+    z += big[i * 0 + 1] * 0 + i
+  print("{s} {t} {u} {w} {z}")

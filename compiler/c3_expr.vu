@@ -503,6 +503,7 @@ fn g_un(var g: G, e: Node, expect: Str) -> CT:
     let c = value(&g, e.kids[0], ex)
     if c.ty != "Int" and c.ty != "Float": err(g, e.line, "can't negate a " + tn(c.ty))
     if c.ty == "Int":
+      if g.plain_idx.get(e.id, "") == "#": return CT("(-(int64_t)" + c.code + ")", c.ty)
       if g.spec: return CT("vu_vf_neg(" + c.code + ", " + g.spec_flag + ")", c.ty)
       rep_check(&g, e.line, "'-' overflow")
       return CT("vu_neg(" + c.code + ", {e.line})", c.ty)
@@ -705,6 +706,12 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     if sm >= 0 and sm < 64: x = "((int64_t)((uint64_t)" + l + " >> " + r + "))"
     else: x = int_call(&g, "vu_shru", l, r, e.line)
     fname = "-"
+  if fname != "" and fname != "-" and lt == "Int" and res == "Int" and g.plain_idx.get(e.id, "") == "#":
+    # can't overflow (rprove in c4_stmt.vu): a plain C operation
+    # (an operand may be a C int literal: the operation is made in 64 bits)
+    if op == "<<": x = "((int64_t)((uint64_t)" + l + " << " + r + "))"
+    else: x = "((int64_t)" + l + " " + op + " " + r + ")"
+    fname = "-"
   if fname == "-": fname = ""
   elif fname != "": x = int_call(&g, fname, l, r, e.line)
   elif res == "Byte": x = "((uint8_t)(" + l + " " + op + " " + r + "))"
@@ -724,6 +731,7 @@ fn repeat(var g: G, e: Node, expect: Str) -> CT:
 fn g_field(var g: G, e: Node) -> CT:
   if e.name == "len" and e.kids[0].k == "name":
     let v = lookup(g, e.kids[0].name)
+    if v >= 0 and g.vars[v].kind == "param" and e.kids[0].name in g.const_len: return CT("((int64_t){g.const_len[e.kids[0].name]})", "Int")
     if v >= 0 and tkind(g, g.vars[v].ty) == "list" and has_frozen(g, v, "part"):
       return CT("vu_len((" + var_lv(g, v) + ").len)", "Int")
   let b = bw_begin(&g, e.kids[0], "")

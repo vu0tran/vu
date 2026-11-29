@@ -1,0 +1,10 @@
+# attack: a shift whose amount's range reaches 64 is never proven: it still stops on the shift by 64
+# expect: panic shift by 64
+fn main():
+  var s = 0
+  for b in 0..64:
+    s = s ^ (1 << b) ^ (s >> b)
+  print("{s}")
+  for b in 0..70:
+    s = s ^ (3 << b)
+  print("unreachable {s}")

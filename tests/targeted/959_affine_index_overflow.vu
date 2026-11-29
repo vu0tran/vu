@@ -1,0 +1,15 @@
+# attack: an affine index whose product overflows (though the sum would wrap back into the list) must stop with integer overflow, not read an element
+# expect: panic integer overflow
+fn main():
+  var xs = [3] * 10
+  var s = 0
+  let big = 4611686018427387904
+  for i in 0..3:
+    s += xs[i * 2 + 1]
+  print("{s}")
+  for i in 0..2:
+    s += xs[i * big - i * big + i]
+  print("{s}")
+  for i in 1..3:
+    s += xs[i * big * 4 + 1]
+  print("unreachable {s}")

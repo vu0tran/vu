@@ -1,0 +1,33 @@
+# attack: a copy of a function for the length a variable's struct-list literal has (4) must still serve longer, shorter and emptied lists, and stop on an index past the end
+# expect: panic index 4 out of bounds for a list of length 4
+type Q:
+  a, b: Int
+
+fn weigh(qs: [Q]) -> Int:
+  var s = 0
+  for i in 0..qs.len:
+    s += qs[i].a * (i + 1) - qs[i].b
+  return s
+
+fn bump(var qs: [Q]):
+  for i in 0..qs.len:
+    qs[i].b += i
+
+fn main():
+  var qs = [Q(1, 2), Q(3, 4), Q(5, 6), Q(7, 8)]
+  bump(&qs)
+  var more: [Q] = []
+  more.push(Q(1, 1))
+  more.push(Q(2, 2))
+  more.push(Q(3, 3))
+  more.push(Q(4, 4))
+  more.push(Q(5, 5))
+  bump(&more)
+  var none: [Q] = []
+  none.push(Q(9, 9))
+  none.pop()
+  print("{weigh(qs)} {weigh(more)} {weigh(none)}")
+  var t = 0
+  for i in 0..5:
+    t += qs[i].a
+  print("unreachable {t}")

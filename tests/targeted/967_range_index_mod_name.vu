@@ -1,0 +1,12 @@
+# attack: xs[x % m] with m the same on every pass is unchecked only when 1 <= m <= xs.len: m larger than the list stops at the first index past its end, and m = 0 stops on the division
+# expect: panic index 7 out of bounds for a list of length 6
+fn ring(xs: [Int], m: Int, n: Int) -> Int:
+  var s = 0
+  for i in 0..n:
+    s += xs[(i * 7 + 3) % m] * (i % 3)
+  return s
+
+fn main():
+  let xs = [5, 1, 4, 1, 5, 9]
+  print("{ring(xs, 6, 100)} {ring(xs, 4, 50)} {ring(xs, 1, 9)}")
+  print("unreachable {ring(xs, 8, 100)}")

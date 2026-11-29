@@ -1,0 +1,38 @@
+# attack: variables a loop assigns, supposed to stay in a box (a PRNG's state, masked hash words, a var set in branches): unchecked arithmetic must give the checked results
+# expect: output 1603858065 526577 1327212685 1080226785 979376998 1393697667 -232
+const MASK = 0xFFFFFFFF
+
+fn rotl(x: Int, c: Int) -> Int:
+  return ((x << c) | (x >> (32 - c))) & MASK
+
+fn main():
+  var x = 12345
+  var acc = 0
+  for i in 0..1000:
+    x = (x * 1103515245 + 12345) % 2147483648
+    acc = (acc + x / 65536 % 7 * i) % 1000003
+  var a = 0x67452301
+  var b = 0xefcdab89
+  var c = 0x98badcfe
+  var d = 0x10325476
+  for i in 0..64:
+    var f = 0
+    var g = 0
+    if i < 16:
+      f = (b & c) | ((b ^ MASK) & d)
+      g = i
+    elif i < 32:
+      f = (d & b) | ((d ^ MASK) & c)
+      g = (5 * i + 1) % 16
+    else:
+      f = b ^ c ^ d
+      g = (3 * i + 5) % 16
+    f = (f + a + g * 0x5a827999) & MASK
+    a = d
+    d = c
+    c = b
+    b = (b + rotl(f, g % 31 + 1)) & MASK
+  var h = -7
+  for i in 0..50:
+    h = (h * 31 - i) % 1000
+  print("{x} {acc} {a} {b} {c} {d} {h}")

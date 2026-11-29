@@ -1,0 +1,25 @@
+# attack: affine indexes (i * n + j, 2 * (n - j) - 1, k * w - c, with steps and ..=) hoisted out of their loops must read and write the same elements as checked indexing
+# expect: output 22551 0 81 1 64 2 49 3 36 4 25 5 16 6 9 7 4 8 1 9 0
+fn main():
+  let n = 9
+  var xs = [0] * (n * n)
+  for i in 0..n:
+    for j in 0..n:
+      xs[i * n + j] = i * 100 + j
+  var s = 0
+  for j in 0..n:
+    s += xs[2 * (n - j) - 1] * (j + 1)
+  for j in 0..n by 3:
+    s += xs[2 * j + 1] - xs[n * n - 1 - j * 2]
+  for j in 1..=n - 1:
+    s += xs[j * n - 1] + xs[-j + n * 3]
+  let w = 7
+  for k in 1..10:
+    s += xs[k * w - 3] * k
+  var ys = [0] * 20
+  for t in 0..10:
+    ys[19 - 2 * t] = t * t
+    ys[t * 2] += t
+  var out = "{s}"
+  for y in ys: out += " {y}"
+  print(out)

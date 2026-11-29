@@ -1,0 +1,13 @@
+# attack: a list whose elements are known to be below 2^62 still overflows when summed: the sum's one check before the loop fails, and the checked loop stops at the overflow
+# expect: panic integer overflow
+fn main():
+  var xs = [0] * 4
+  for i in 0..xs.len:
+    xs[i] = 4611686018427387903 - i
+  var s = 0
+  for i in 0..2:
+    s += xs[i] / 2
+  print("{s}")
+  for i in 0..xs.len:
+    s += xs[i]
+  print("unreachable {s}")

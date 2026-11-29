@@ -1,0 +1,15 @@
+# attack: an affine index that leaves the list only on the loop's last pass: the hoisted check fails and the checked loop stops at that pass with the usual message
+# expect: panic index 25 out of bounds for a list of length 25
+fn main():
+  let n = 5
+  var xs = [1] * (n * n)
+  var s = 0
+  for i in 0..n:
+    for j in 0..n:
+      s += xs[i * n + j]
+  print("{s}")
+  for i in 0..n:
+    for j in 0..n + 1:
+      s += xs[i * n + j]
+      xs[j] = s
+  print("unreachable {s}")

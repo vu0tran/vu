@@ -1,0 +1,23 @@
+# attack: ranges at the edges: literal counters near the Int limits, a let chain that outgrows 2^61, a const near 2^62; each must still stop at the overflow
+# expect: panic integer overflow
+const BIG = 4611686018427387904
+
+fn main():
+  var s = 0
+  for i in 0..1000:
+    let a = i * 3
+    let b = a * a
+    let c = b * b
+    s += c % 1000
+  print("{s}")
+  for i in 9223372036854775800..9223372036854775807:
+    s = (i - 9223372036854775800) + s % 7
+  print("{s}")
+  for i in 0..4:
+    s += BIG / 4 + i
+  print("{s}")
+  for i in 100000..100010:
+    let a = i * 3
+    let b = a * a
+    s = b * b + i
+  print("unreachable {s}")

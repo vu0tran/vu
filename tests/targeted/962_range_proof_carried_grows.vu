@@ -1,0 +1,11 @@
+# attack: a variable the loop assigns that leaves any box (doubling), or that enters the loop outside the box, keeps its checks: the overflow still stops the program
+# expect: panic integer overflow
+fn main():
+  var x = 3
+  for i in 0..20:
+    x = (x * 1103515245 + 12345) % 2147483648
+  print("{x}")
+  var y = 4611686018427387904
+  for i in 0..3:
+    y = (y * 3 + i) % 2147483648
+  print("unreachable {y}")
