@@ -20,6 +20,7 @@ ap.add_argument("--runs", type=int, default=5)
 ap.add_argument("--counter", default="auto")
 ap.add_argument("--out", default="bench-out")
 ap.add_argument("--json", default="bench.json")
+ap.add_argument("--clang", action="store_true", help="also build every Vu program with CC=clang (label 'vu clang')")
 ap.add_argument("suites", nargs="*")
 a = ap.parse_args()
 SRC = os.path.abspath(a.src)
@@ -70,8 +71,13 @@ def wall(cmd, stdin):
     return time.perf_counter() - t, p
 
 results = []
+CLANG_SRC = {}   # Vu binary path -> its source, for --clang
 def measure(suite, name, bins, args, stdin=None):
     """bins: [(label, path, extra args)]; the first is the reference output"""
+    if a.clang and bins and bins[0][0] == "vu" and bins[0][1] in CLANG_SRC and not any(l == "vu clang" for l, _, _ in bins):
+        cb = bins[0][1] + "_clang"
+        if sh([VU, "build", CLANG_SRC[bins[0][1]], "-o", cb], env=dict(os.environ, CC="clang")).returncode == 0:
+            bins = bins[:1] + [("vu clang", cb, [])] + bins[1:]
     outs = {}
     for label, b, extra in bins:
         _, p = wall([b] + args + extra, stdin)
@@ -104,6 +110,7 @@ def both(build, src, out):
     return True
 
 def _vu(src, out, port):
+    if not port: CLANG_SRC[out] = src
     env = dict(os.environ)
     if port: env["VU_MARCH"] = PORT
     p = sh([VU, "build", src, "-o", out], env=env)
