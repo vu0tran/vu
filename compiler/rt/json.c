@@ -35,7 +35,7 @@ static void vu_jenc_Str(vu_str *o, const vu_str *v) { vu_jenc_bytes(o, v->data, 
 static void vu_jenc_Int(vu_str *o, const int64_t *v) {
     char b[24], *p = b + sizeof b;
     unsigned long long u = *v < 0 ? 0ULL - (unsigned long long)*v : (unsigned long long)*v;
-    do { *--p = (char)('0' + u % 10); u /= 10; } while (u);
+    p = vu_utoa(p, u);
     if (*v < 0) *--p = '-';
     vu_jcat(o, p, (int64_t)(b + sizeof b - p));
 }

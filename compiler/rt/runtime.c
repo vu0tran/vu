@@ -774,12 +774,24 @@ __attribute__((format(printf, 2, 3))) static void vu_str_catf(vu_str *s, const c
     va_start(ap, fmt); vsnprintf((char *)s->data + s->len, (size_t)n + 1, fmt, ap); va_end(ap);
     s->len += n;
 }
+/* u's decimal digits written backwards ending at end, two at a time from a table; returns the first */
+static inline char *vu_utoa(char *end, unsigned long long u) {
+    static const char d2[201] =
+        "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+        "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    char *p = end;
+    while (u >= 100) { unsigned r = (unsigned)(u % 100); u /= 100; p -= 2; memcpy(p, d2 + 2 * r, 2); }
+    if (u >= 10) { p -= 2; memcpy(p, d2 + 2 * u, 2); }
+    else *--p = (char)('0' + u);
+    return p;
+}
 /* An integer in decimal, as "%lld" would write it. */
 static void vu_str_cat_int(vu_str *s, long long v) {
     char b[24];
     char *p = b + sizeof b;
     unsigned long long u = v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v;
-    do { *--p = (char)('0' + u % 10); u /= 10; } while (u);
+    p = vu_utoa(p, u);
     if (v < 0) *--p = '-';
     vu_str_cat_bytes(s, (const uint8_t *)p, (int64_t)(b + sizeof b - p));
 }
@@ -801,7 +813,7 @@ static void vu_str_cat_intw(vu_str *s, long long v, int64_t w, bool zero) {
     char b[24];
     char *p = b + sizeof b;
     unsigned long long u = v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v;
-    do { *--p = (char)('0' + u % 10); u /= 10; } while (u);
+    p = vu_utoa(p, u);
     if (v < 0) *--p = '-';
     vu_str_cat_pad(s, p, (int64_t)(b + sizeof b - p), w, zero);
 }
