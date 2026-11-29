@@ -138,6 +138,8 @@ const char *__asan_default_options(void) { return "detect_stack_use_after_return
 #if defined(VU_PAR) && defined(_OPENMP)
 #include <omp.h>
 #define vu_in_par() omp_in_parallel()
+#elif defined(VU_PAR)
+#define vu_in_par() vu_par_inside   /* (Vu's pool) */
 #else
 #define vu_in_par() 0
 #endif

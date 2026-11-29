@@ -2028,6 +2028,7 @@ type G:
   par_var: Str = ""
   par_line: Int = 0
   par_elems: {Int: Int} = {}
+  par_omp: Bool = false     # par loops as OpenMP regions (VU_PAR_OMP=1), not Vu's pool
   npar: Int = 0             # par loop bodies made functions so far (fn_vu_par<n>)
   par_ok: Str = ""          # the C flag: every owned list holds every index the loop gives
   par_owned: {Int: Int} = {} # in a par loop's body: list variable -> the line of its first xs[i] (checked once, before the loop)
@@ -8994,6 +8995,7 @@ fn s_range(var g: G, n: Node) -> Bool:
   var cnt_of_par = ""
   var par_marks: [Int] = []
   var ck_of_par = ""
+  var top_of_par = ""
   if n.is_par:
     let cnt = tmp(&g)
     let k = tmp(&g)
@@ -9019,10 +9021,12 @@ fn s_range(var g: G, n: Node) -> Bool:
     let ck = tmp(&g)
     emit(&g, "int64_t " + ck + " = (int64_t)(" + cnt + " / ((uint64_t)vu_par_threads() * 16)); if (" + ck + " < 1) " + ck + " = 1;")
     emit(&g, "__atomic_add_fetch(&vu_par_live, 1, __ATOMIC_SEQ_CST);")
-    emit(&g, "#pragma omp parallel")
-    open(&g, "{{")
-    emit(&g, "vu_thread_guard();")
-    emit(&g, "VU_PAR_JOIN(" + top + ");")
+    if g.par_omp:
+      emit(&g, "#pragma omp parallel")
+      open(&g, "{{")
+      emit(&g, "vu_thread_guard();")
+      emit(&g, "VU_PAR_JOIN(" + top + ");")
+    top_of_par = top + ""
     k_of_par = k + ""
     cnt_of_par = cnt + ""
     ck_of_par = ck + ""
@@ -9057,6 +9061,7 @@ fn s_range(var g: G, n: Node) -> Bool:
     g.npar += 1
     let wf = "fn_vu_par{g.npar}"
     var ps: [Str] = []
+    var tys: [Str] = []
     var args: [Str] = []
     var seen: {Str: Bool} = {}
     for si in 0..g.scopes.len:
@@ -9064,34 +9069,59 @@ fn s_range(var g: G, n: Node) -> Bool:
         let c = g.vars[v].cname + ""
         if c == "" or c in seen or c == cn or not has_word(text, c): continue
         seen[c] = true
-        if g.vars[v].ptr: ps.push(ct(g, g.vars[v].ty) + " *" + c)
-        else: ps.push(ct(g, g.vars[v].ty) + " " + c)
+        var cty = ct(g, g.vars[v].ty)
+        if g.vars[v].ptr: cty = cty + " *"
+        # (restrict as in the function around it: distinct Vu variables never share what they point
+        # at while one of them changes it)
+        if g.vars[v].ptr: ps.push(cty + "restrict " + c)
+        else: ps.push(cty + " " + c)
+        tys.push(cty + "")
         args.push(c + "")
     for c in [ta, step, g.par_ok]:
       if c != "" and is_name_start(c[0]) and not (c in seen) and has_word(text, c):
         seen[c] = true
-        if c == g.par_ok: ps.push("bool " + c)
-        else: ps.push("int64_t " + c)
+        var cty = "int64_t"
+        if c == g.par_ok: cty = "bool"
+        ps.push(cty + " " + c)
+        tys.push(cty + "")
         args.push(c + "")
     ps.push("uint64_t " + lo)
     ps.push("uint64_t " + hi)
     g.sigs.push("static __attribute__((noinline)) void " + wf + "(" + join(ps, ", ") + ")")
     g.bodies.push(text)
-    let nch = tmp(&g)
-    let c = tmp(&g)
-    emit(&g, "uint64_t " + nch + " = " + cnt_of_par + " / (uint64_t)" + ck_of_par + " + (" + cnt_of_par + " % (uint64_t)" + ck_of_par + " != 0);")
-    emit(&g, "#pragma omp for schedule(dynamic, 1)")
-    open(&g, "for (uint64_t " + c + " = 0; " + c + " < " + nch + "; " + c + "++) {{")
-    var call_args = copy_strs(args)
-    call_args.push(c + " * (uint64_t)" + ck_of_par)
-    call_args.push("(" + cnt_of_par + " - " + c + " * (uint64_t)" + ck_of_par + " > (uint64_t)" + ck_of_par + " ? " + c + " * (uint64_t)" + ck_of_par + " + (uint64_t)" + ck_of_par + " : " + cnt_of_par + ")")
-    emit(&g, wf + "(" + join(call_args, ", ") + ");")
-    close(&g)
+    if g.par_omp:
+      let nch = tmp(&g)
+      let c = tmp(&g)
+      emit(&g, "uint64_t " + nch + " = " + cnt_of_par + " / (uint64_t)" + ck_of_par + " + (" + cnt_of_par + " % (uint64_t)" + ck_of_par + " != 0);")
+      emit(&g, "#pragma omp for schedule(dynamic, 1)")
+      open(&g, "for (uint64_t " + c + " = 0; " + c + " < " + nch + "; " + c + "++) {{")
+      var call_args = copy_strs(args)
+      call_args.push(c + " * (uint64_t)" + ck_of_par)
+      call_args.push("(" + cnt_of_par + " - " + c + " * (uint64_t)" + ck_of_par + " > (uint64_t)" + ck_of_par + " ? " + c + " * (uint64_t)" + ck_of_par + " + (uint64_t)" + ck_of_par + " : " + cnt_of_par + ")")
+      emit(&g, wf + "(" + join(call_args, ", ") + ");")
+      close(&g)
+    else:
+      # Vu's pool (vu_par_run, in the runtime): the body's function through a trampoline that takes
+      # its arguments from an array of their addresses, run a chunk at a time by every thread
+      var unpack: [Str] = []
+      for i in 0..tys.len: unpack.push("*(" + tys[i] + " *)vu_a[{i}]")
+      unpack.push("vu_lo")
+      unpack.push("vu_hi")
+      g.sigs.push("static void " + wf + "_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi)")
+      g.bodies.push("    void **vu_a = (void **)vu_ctx; (void)vu_a;\n    " + wf + "(" + join(unpack, ", ") + ");")
+      let av = tmp(&g)
+      var addrs: [Str] = []
+      for ar in args: addrs.push("(void *)&" + ar)
+      if addrs.len == 0: addrs.push("NULL")
+      emit(&g, "void *" + av + "[] = {{" + join(addrs, ", ") + "}};")
+      # (par_roots, for the par loops' reach of C calls, reads the block after this line)
+      emit(&g, "/* #pragma omp parallel: Vu's pool */")
+      emit(&g, "{{ vu_par_run(" + wf + "_t, " + av + ", " + cnt_of_par + ", (uint64_t)" + ck_of_par + ", VU_PAR_TOPP(" + top_of_par + ")); }}")
     g.lines[par_marks[0]] = "bool " + g.par_ok + " = " + par_check_owned(g, ta, cnt_of_par, step) + ";"
     g.par_owned = {}
     for v in frozen: g.vars[v].frozen.pop()
     g.par_on = false
-    close(&g)
+    if g.par_omp: close(&g)
     emit(&g, "__atomic_sub_fetch(&vu_par_live, 1, __ATOMIC_SEQ_CST);")
   else:
     var header = ""
@@ -12617,7 +12647,7 @@ fn copy_names(m: {Str: Str}) -> {Str: Str}:
 # links: the libraries extern blocks need; has_ext: whether the program has extern blocks at all.
 # versions: loops may be generated in several copies (see "loop versioning" in c4_stmt.vu); off
 # with VU_NO_VERSIONING=1, which tests use to compare the two.
-fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str) -> Str:
+fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str, par_omp: Bool) -> Str:
   # Panic locations pack the line into 24 bits (the file into the rest).
   # (a final newline doesn't start another line)
   var nlines = ctx.lines.len
@@ -12632,6 +12662,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   g.rep_on = check_report == "on"
   g.index_on = check_report == "index"
   g.ety_on = (soa and soa_any(items)) or check_report == "on"
+  g.par_omp = par_omp
   collect(&g, items)
   var csrc = build(&g, items)
   # lists of plain structs kept as a list per field (c4b_soa.vu): the program as written has passed
@@ -13599,7 +13630,7 @@ fn main(fs: Fs, os: Os):
   if checks: report = "on"
   if index: report = "index"
   if caps: report = "caps"
-  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, os.env("VU_NO_VERSIONING") != "1", &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"))
+  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, os.env("VU_NO_VERSIONING") != "1", &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1")
   let t1 = os.clock()
   if cmd == "check":
     # Every error comes from the front end, so stopping here gives the full answer without gcc.
@@ -13738,7 +13769,9 @@ fn main(fs: Fs, os: Os):
     if (san or san_pool) and march != "" and x86_host(os): argl.push("-mno-avx512f")
   if json: argl.push("-DVU_JSON_PANIC")
   if uses_par:
-    for f in openmp_flags(fs, os): argl.push(f)
+    if os.env("VU_PAR_OMP") == "1":
+      for f in openmp_flags(fs, os): argl.push(f)
+    else: argl.push("-pthread")
     argl.push("-DVU_PAR")
   if has_ext:
     # extern C files are named relative to the current directory
@@ -15272,6 +15305,11 @@ fn rt_runtime() -> Str:
   s += "#define VU_PAR_TOP(t) ((void)0)\n"
   s += "#define VU_PAR_JOIN(t) ((void)0)\n"
   s += "#endif\n"
+  s += "#if defined(VU_TRACE)\n"
+  s += "#define VU_PAR_TOPP(t) ((void *)(t))   /* the frame a par loop's threads chain their calls to */\n"
+  s += "#else\n"
+  s += "#define VU_PAR_TOPP(t) NULL\n"
+  s += "#endif\n"
   s += "/* Standard output: print and write go into vu_obuf, 64 KB, which goes to stdio (fwrite) when full\n"
   s += "   and wherever stdout was flushed before (exit, a panic, running a program, stdio.flush()); stdio's\n"
   s += "   fwrite costs a few hundred instructions a call (on macOS), the copy a few. A terminal gets every\n"
@@ -15323,9 +15361,26 @@ fn rt_runtime() -> Str:
   s += "/* par loops running in the process now (the C runtime's check that an extern call isn't inside one\n"
   s += "   asks OpenMP only while one is) */\n"
   s += "VU_G int64_t vu_par_live;\n"
-  s += "#ifdef VU_PAR\n"
+  s += "#if defined(VU_PAR) && defined(_OPENMP)\n"
   s += "int omp_get_max_threads(void);\n"
   s += "static inline int vu_par_threads(void) {{ int t = omp_get_max_threads(); return t > 0 ? t : 1; }}\n"
+  s += "#elif defined(VU_PAR)\n"
+  s += "/* Vu's pool for par loops (vu_par_run, below): how many threads, the caller's included, from\n"
+  s += "   OMP_NUM_THREADS (as with OpenMP), else VU_THREADS, else the cores online */\n"
+  s += "VU_G int vu_par_n;\n"
+  s += "VU_G __thread int vu_par_inside;   /* this thread is running a par loop's chunk */\n"
+  s += "static int vu_par_threads(void) {{\n"
+  s += "    int n = __atomic_load_n(&vu_par_n, __ATOMIC_RELAXED);\n"
+  s += "    if (n) return n;\n"
+  s += "    const char *e = getenv(\"OMP_NUM_THREADS\");\n"
+  s += "    if (!e || !*e) e = getenv(\"VU_THREADS\");\n"
+  s += "    long v = e ? atol(e) : 0;\n"
+  s += "    if (v <= 0) v = sysconf(_SC_NPROCESSORS_ONLN);\n"
+  s += "    if (v <= 0) v = 1;\n"
+  s += "    if (v > 256) v = 256;\n"
+  s += "    __atomic_store_n(&vu_par_n, (int)v, __ATOMIC_RELAXED);\n"
+  s += "    return (int)v;\n"
+  s += "}}\n"
   s += "#else\n"
   s += "static inline int vu_par_threads(void) {{ return 1; }}\n"
   s += "#endif\n"
@@ -16869,6 +16924,91 @@ fn rt_runtime() -> Str:
   s += "    vu_share_free();\n"
   s += "#endif\n"
   s += "}}\n"
+  s += "/* ---- par loops on Vu's own pool of threads (a program built with OpenMP, VU_PAR_OMP=1, uses its\n"
+  s += "   runtime instead). A par loop hands the pool a function that runs a chunk of passes (lo to hi) and\n"
+  s += "   the chunk size; every thread, the caller's included, takes the next chunk from one counter until\n"
+  s += "   none are left, and the pool's threads park on a condition variable between loops (no spinning:\n"
+  s += "   clang's OpenMP runtime spun its way to 70 times the instructions on a fine-grained loop). One par\n"
+  s += "   loop uses the pool at a time; another one started meanwhile (from a task on another thread) runs\n"
+  s += "   on its own thread, chunk by chunk, which is one of the orders a par loop may run in. */\n"
+  s += "#if defined(VU_PAR) && !defined(_OPENMP)\n"
+  s += "typedef void (*vu_par_fn)(void *, uint64_t, uint64_t);\n"
+  s += "typedef struct {{ vu_par_fn fn; void *ctx; uint64_t cnt, ck, nch, next; int64_t working; uint64_t gen; void *top; }} vu_par_job;\n"
+  s += "VU_G pthread_mutex_t vu_par_mu VU_GI(PTHREAD_MUTEX_INITIALIZER);\n"
+  s += "VU_G pthread_cond_t vu_par_go VU_GI(PTHREAD_COND_INITIALIZER);\n"
+  s += "VU_G pthread_cond_t vu_par_done VU_GI(PTHREAD_COND_INITIALIZER);\n"
+  s += "VU_G pthread_mutex_t vu_par_busy VU_GI(PTHREAD_MUTEX_INITIALIZER);\n"
+  s += "VU_G vu_par_job vu_pj;\n"
+  s += "VU_G int vu_par_started;\n"
+  s += "static void vu_par_chunks(vu_par_job *j) {{\n"
+  s += "    vu_thread_guard();\n"
+  s += "#if defined(VU_TRACE)\n"
+  s += "    vu_top = (vu_frame *)j->top;\n"
+  s += "#endif\n"
+  s += "    vu_par_inside = 1;\n"
+  s += "    for (;;) {{\n"
+  s += "        uint64_t c = __atomic_fetch_add(&j->next, 1, __ATOMIC_RELAXED);\n"
+  s += "        if (c >= j->nch) break;\n"
+  s += "        uint64_t lo = c * j->ck;\n"
+  s += "        uint64_t hi = j->cnt - lo > j->ck ? lo + j->ck : j->cnt;\n"
+  s += "        j->fn(j->ctx, lo, hi);\n"
+  s += "    }}\n"
+  s += "    vu_par_inside = 0;\n"
+  s += "}}\n"
+  s += "static void *vu_par_worker(void *arg) {{\n"
+  s += "    (void)arg;\n"
+  s += "    uint64_t seen = 0;\n"
+  s += "    for (;;) {{\n"
+  s += "        pthread_mutex_lock(&vu_par_mu);\n"
+  s += "        while (vu_pj.gen == seen) pthread_cond_wait(&vu_par_go, &vu_par_mu);\n"
+  s += "        seen = vu_pj.gen;\n"
+  s += "        pthread_mutex_unlock(&vu_par_mu);\n"
+  s += "        vu_par_chunks(&vu_pj);\n"
+  s += "        pthread_mutex_lock(&vu_par_mu);\n"
+  s += "        if (--vu_pj.working == 0) pthread_cond_signal(&vu_par_done);\n"
+  s += "        pthread_mutex_unlock(&vu_par_mu);\n"
+  s += "    }}\n"
+  s += "    return NULL;\n"
+  s += "}}\n"
+  s += "static void vu_par_start(void) {{\n"
+  s += "    pthread_attr_t at;\n"
+  s += "    pthread_attr_init(&at);\n"
+  s += "    pthread_attr_setstacksize(&at, (size_t)64 << 20);   /* address space; used as it grows */\n"
+  s += "    int n = vu_par_threads();\n"
+  s += "    for (int i = 1; i < n; i++) {{\n"
+  s += "        pthread_t t;\n"
+  s += "        if (pthread_create(&t, &at, vu_par_worker, NULL) != 0) {{ __atomic_store_n(&vu_par_n, i, __ATOMIC_RELAXED); break; }}\n"
+  s += "        pthread_detach(t);\n"
+  s += "    }}\n"
+  s += "    pthread_attr_destroy(&at);\n"
+  s += "    vu_par_started = 1;\n"
+  s += "}}\n"
+  s += "static void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top) {{\n"
+  s += "    if (cnt == 0) return;\n"
+  s += "    uint64_t nch = cnt / ck + (cnt % ck != 0);\n"
+  s += "    int n = vu_par_threads();\n"
+  s += "    if (n == 1 || nch == 1 || vu_par_inside || pthread_mutex_trylock(&vu_par_busy) != 0) {{\n"
+  s += "        vu_par_job j = {{fn, ctx, cnt, ck, nch, 0, 0, 0, top}};\n"
+  s += "        int was = vu_par_inside;\n"
+  s += "        vu_par_chunks(&j);\n"
+  s += "        vu_par_inside = was;\n"
+  s += "        return;\n"
+  s += "    }}\n"
+  s += "    if (!vu_par_started) vu_par_start();\n"
+  s += "    pthread_mutex_lock(&vu_par_mu);\n"
+  s += "    vu_pj.fn = fn; vu_pj.ctx = ctx; vu_pj.cnt = cnt; vu_pj.ck = ck; vu_pj.nch = nch; vu_pj.top = top;\n"
+  s += "    __atomic_store_n(&vu_pj.next, 0, __ATOMIC_RELAXED);\n"
+  s += "    vu_pj.working = __atomic_load_n(&vu_par_n, __ATOMIC_RELAXED) - 1;\n"
+  s += "    vu_pj.gen++;\n"
+  s += "    pthread_cond_broadcast(&vu_par_go);\n"
+  s += "    pthread_mutex_unlock(&vu_par_mu);\n"
+  s += "    vu_par_chunks(&vu_pj);\n"
+  s += "    pthread_mutex_lock(&vu_par_mu);\n"
+  s += "    while (vu_pj.working > 0) pthread_cond_wait(&vu_par_done, &vu_par_mu);\n"
+  s += "    pthread_mutex_unlock(&vu_par_mu);\n"
+  s += "    pthread_mutex_unlock(&vu_par_busy);\n"
+  s += "}}\n"
+  s += "#endif\n"
   s += "#ifdef VU_WASI\n"
   s += "static void vu_guard_init(void *top) {{ vu_stack_top = (uintptr_t)top; }}\n"
   s += "#else\n"
@@ -23102,6 +23242,8 @@ fn rt_tasks() -> Str:
   s += "#if defined(VU_PAR) && defined(_OPENMP)\n"
   s += "#include <omp.h>\n"
   s += "#define vu_in_par() omp_in_parallel()\n"
+  s += "#elif defined(VU_PAR)\n"
+  s += "#define vu_in_par() vu_par_inside   /* (Vu's pool) */\n"
   s += "#else\n"
   s += "#define vu_in_par() 0\n"
   s += "#endif\n"
@@ -25562,6 +25704,8 @@ fn rt_ffi() -> Str:
   s += "#if defined(VU_PAR) && defined(_OPENMP)\n"
   s += "#include <omp.h>\n"
   s += "#define vu_in_par() omp_in_parallel()\n"
+  s += "#elif defined(VU_PAR)\n"
+  s += "#define vu_in_par() vu_par_inside   /* (Vu's pool) */\n"
   s += "#else\n"
   s += "#define vu_in_par() 0\n"
   s += "#endif\n"

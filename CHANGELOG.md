@@ -3983,3 +3983,37 @@ the call of versioned()); in c2_types.vu, the counter `npar`. Attack round (targ
 reading outer locals of every kind, an inner loop, `continue`, a closure capturing a local, a start
 that isn't 0, a par loop inside a for loop: found only my own test mistake (the list read at other
 indexes was also indexed by the counter, which the language refuses).
+
+**Par loops on Vu's own pool of threads.** OpenMP was the par loops' runtime: on Linux the build
+branch found clang's (libomp) spinning to 1,081 G instructions on `soa_par` against 15.8 G, the region
+itself cost spectral-norm 3 G instructions here, and macOS needs Homebrew's libomp (Apple's clang has
+none). Now a par loop hands `vu_par_run` (runtime.c) the body's chunk function (through a trampoline
+that takes the body's arguments from an array of their addresses), the pass count and the chunk
+size; every thread, the caller's included, takes the next chunk from one atomic counter until none
+are left, and the pool's threads, started at the first par loop, park on a condition variable between
+loops instead of spinning. The thread count is `OMP_NUM_THREADS` (as before), else `VU_THREADS`, else
+the cores online; the chunk rule is unchanged. One par loop uses the pool at a time: one started
+meanwhile (from a task on another thread) runs on its own thread, chunk by chunk, which is one of the
+orders a par loop may run in. `VU_PAR_OMP=1` builds with OpenMP as before (the fallback, until the
+pool is measured everywhere). On this Mac (median of 3; pool / OpenMP / Rust with scoped threads):
+
+| | 1 thread | 2 | 4 | 8 |
+|---|---|---|---|---|
+| par_map | 0.12 / 0.12 / 0.13 s | 0.11 / 0.12 / 0.11 | 0.08 / 0.08 / 0.08 | 0.08 / 0.08 / 0.08 |
+| soa_par | 0.42 / 0.40 / 0.39 | 0.30 / 0.32 / 0.35 | 0.24 / 0.26 / 0.28 | 0.22 / 0.24 / 0.25 |
+| mandelbrot 8000 | 3.38 / 3.39 / 3.34 | 1.67 / 1.70 / 1.65 | 0.88 / 0.90 / 0.86 | 0.49 / 0.50 / 0.49 |
+| spectral-norm 4000 | 1.00 / 1.00 / 0.62 | 0.51 / 0.51 / 0.32 | 0.26 / 0.26 / 0.16 | 0.14 / 0.15 / 0.12 |
+
+So on macOS (libomp, already chunked) the pool matches OpenMP or is slightly ahead; the spinning the
+build branch measured is Linux's, and its numbers come from the Linux bench CI. Spectral-norm keeps
+its 3 G instructions over the same loop written without par with the pool too, so they weren't the
+OpenMP region's: they come with the body being a function over a chunk (a noinline worker or not,
+restrict or not, the same); not found yet. Tests: the 36 targeted tests with par loops that expect
+output, built with `--tsan` (CC=clang) and run 3 times each on 4 threads: all clean; tests/run_mt.sh
+under TSan found a race in the pool (the thread count, read plainly while another thread set it
+atomically), fixed: 779 and 781 then ran clean 8 times each (754_http_ssrf doesn't build with CC=clang
+on this Mac, which then gets no OpenSSL flags: not the pool's). In rt/runtime.c: `vu_par_threads` for
+the pool, `vu_par_n`, `vu_par_inside`, `VU_PAR_TOPP`, and the pool (`vu_par_run`, `vu_par_chunks`,
+`vu_par_worker`, `vu_par_start`) just before `vu_guard_init`; in rt/tasks.c and rt/ffi.c, `vu_in_par()`
+reads `vu_par_inside` for the pool. In c4_stmt.vu only the par branch of s_range; in c5_build.vu the
+OpenMP flags only for `VU_PAR_OMP=1` (else `-pthread`).

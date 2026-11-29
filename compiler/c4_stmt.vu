@@ -1242,6 +1242,7 @@ fn s_range(var g: G, n: Node) -> Bool:
   var cnt_of_par = ""
   var par_marks: [Int] = []
   var ck_of_par = ""
+  var top_of_par = ""
   if n.is_par:
     let cnt = tmp(&g)
     let k = tmp(&g)
@@ -1267,10 +1268,12 @@ fn s_range(var g: G, n: Node) -> Bool:
     let ck = tmp(&g)
     emit(&g, "int64_t " + ck + " = (int64_t)(" + cnt + " / ((uint64_t)vu_par_threads() * 16)); if (" + ck + " < 1) " + ck + " = 1;")
     emit(&g, "__atomic_add_fetch(&vu_par_live, 1, __ATOMIC_SEQ_CST);")
-    emit(&g, "#pragma omp parallel")
-    open(&g, "{{")
-    emit(&g, "vu_thread_guard();")
-    emit(&g, "VU_PAR_JOIN(" + top + ");")
+    if g.par_omp:
+      emit(&g, "#pragma omp parallel")
+      open(&g, "{{")
+      emit(&g, "vu_thread_guard();")
+      emit(&g, "VU_PAR_JOIN(" + top + ");")
+    top_of_par = top + ""
     k_of_par = k + ""
     cnt_of_par = cnt + ""
     ck_of_par = ck + ""
@@ -1305,6 +1308,7 @@ fn s_range(var g: G, n: Node) -> Bool:
     g.npar += 1
     let wf = "fn_vu_par{g.npar}"
     var ps: [Str] = []
+    var tys: [Str] = []
     var args: [Str] = []
     var seen: {Str: Bool} = {}
     for si in 0..g.scopes.len:
@@ -1312,34 +1316,59 @@ fn s_range(var g: G, n: Node) -> Bool:
         let c = g.vars[v].cname + ""
         if c == "" or c in seen or c == cn or not has_word(text, c): continue
         seen[c] = true
-        if g.vars[v].ptr: ps.push(ct(g, g.vars[v].ty) + " *" + c)
-        else: ps.push(ct(g, g.vars[v].ty) + " " + c)
+        var cty = ct(g, g.vars[v].ty)
+        if g.vars[v].ptr: cty = cty + " *"
+        # (restrict as in the function around it: distinct Vu variables never share what they point
+        # at while one of them changes it)
+        if g.vars[v].ptr: ps.push(cty + "restrict " + c)
+        else: ps.push(cty + " " + c)
+        tys.push(cty + "")
         args.push(c + "")
     for c in [ta, step, g.par_ok]:
       if c != "" and is_name_start(c[0]) and not (c in seen) and has_word(text, c):
         seen[c] = true
-        if c == g.par_ok: ps.push("bool " + c)
-        else: ps.push("int64_t " + c)
+        var cty = "int64_t"
+        if c == g.par_ok: cty = "bool"
+        ps.push(cty + " " + c)
+        tys.push(cty + "")
         args.push(c + "")
     ps.push("uint64_t " + lo)
     ps.push("uint64_t " + hi)
     g.sigs.push("static __attribute__((noinline)) void " + wf + "(" + join(ps, ", ") + ")")
     g.bodies.push(text)
-    let nch = tmp(&g)
-    let c = tmp(&g)
-    emit(&g, "uint64_t " + nch + " = " + cnt_of_par + " / (uint64_t)" + ck_of_par + " + (" + cnt_of_par + " % (uint64_t)" + ck_of_par + " != 0);")
-    emit(&g, "#pragma omp for schedule(dynamic, 1)")
-    open(&g, "for (uint64_t " + c + " = 0; " + c + " < " + nch + "; " + c + "++) {{")
-    var call_args = copy_strs(args)
-    call_args.push(c + " * (uint64_t)" + ck_of_par)
-    call_args.push("(" + cnt_of_par + " - " + c + " * (uint64_t)" + ck_of_par + " > (uint64_t)" + ck_of_par + " ? " + c + " * (uint64_t)" + ck_of_par + " + (uint64_t)" + ck_of_par + " : " + cnt_of_par + ")")
-    emit(&g, wf + "(" + join(call_args, ", ") + ");")
-    close(&g)
+    if g.par_omp:
+      let nch = tmp(&g)
+      let c = tmp(&g)
+      emit(&g, "uint64_t " + nch + " = " + cnt_of_par + " / (uint64_t)" + ck_of_par + " + (" + cnt_of_par + " % (uint64_t)" + ck_of_par + " != 0);")
+      emit(&g, "#pragma omp for schedule(dynamic, 1)")
+      open(&g, "for (uint64_t " + c + " = 0; " + c + " < " + nch + "; " + c + "++) {{")
+      var call_args = copy_strs(args)
+      call_args.push(c + " * (uint64_t)" + ck_of_par)
+      call_args.push("(" + cnt_of_par + " - " + c + " * (uint64_t)" + ck_of_par + " > (uint64_t)" + ck_of_par + " ? " + c + " * (uint64_t)" + ck_of_par + " + (uint64_t)" + ck_of_par + " : " + cnt_of_par + ")")
+      emit(&g, wf + "(" + join(call_args, ", ") + ");")
+      close(&g)
+    else:
+      # Vu's pool (vu_par_run, in the runtime): the body's function through a trampoline that takes
+      # its arguments from an array of their addresses, run a chunk at a time by every thread
+      var unpack: [Str] = []
+      for i in 0..tys.len: unpack.push("*(" + tys[i] + " *)vu_a[{i}]")
+      unpack.push("vu_lo")
+      unpack.push("vu_hi")
+      g.sigs.push("static void " + wf + "_t(void *vu_ctx, uint64_t vu_lo, uint64_t vu_hi)")
+      g.bodies.push("    void **vu_a = (void **)vu_ctx; (void)vu_a;\n    " + wf + "(" + join(unpack, ", ") + ");")
+      let av = tmp(&g)
+      var addrs: [Str] = []
+      for ar in args: addrs.push("(void *)&" + ar)
+      if addrs.len == 0: addrs.push("NULL")
+      emit(&g, "void *" + av + "[] = {{" + join(addrs, ", ") + "}};")
+      # (par_roots, for the par loops' reach of C calls, reads the block after this line)
+      emit(&g, "/* #pragma omp parallel: Vu's pool */")
+      emit(&g, "{{ vu_par_run(" + wf + "_t, " + av + ", " + cnt_of_par + ", (uint64_t)" + ck_of_par + ", VU_PAR_TOPP(" + top_of_par + ")); }}")
     g.lines[par_marks[0]] = "bool " + g.par_ok + " = " + par_check_owned(g, ta, cnt_of_par, step) + ";"
     g.par_owned = {}
     for v in frozen: g.vars[v].frozen.pop()
     g.par_on = false
-    close(&g)
+    if g.par_omp: close(&g)
     emit(&g, "__atomic_sub_fetch(&vu_par_live, 1, __ATOMIC_SEQ_CST);")
   else:
     var header = ""

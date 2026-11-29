@@ -152,6 +152,11 @@ static inline void vu_leave_prof(vu_frame *f) { __asm__ volatile("" ::: "memory"
 #define VU_PAR_TOP(t) ((void)0)
 #define VU_PAR_JOIN(t) ((void)0)
 #endif
+#if defined(VU_TRACE)
+#define VU_PAR_TOPP(t) ((void *)(t))   /* the frame a par loop's threads chain their calls to */
+#else
+#define VU_PAR_TOPP(t) NULL
+#endif
 /* Standard output: print and write go into vu_obuf, 64 KB, which goes to stdio (fwrite) when full
    and wherever stdout was flushed before (exit, a panic, running a program, stdio.flush()); stdio's
    fwrite costs a few hundred instructions a call (on macOS), the copy a few. A terminal gets every
@@ -203,9 +208,26 @@ static void vu_out(const void *p, size_t n, bool nl) {
 /* par loops running in the process now (the C runtime's check that an extern call isn't inside one
    asks OpenMP only while one is) */
 VU_G int64_t vu_par_live;
-#ifdef VU_PAR
+#if defined(VU_PAR) && defined(_OPENMP)
 int omp_get_max_threads(void);
 static inline int vu_par_threads(void) { int t = omp_get_max_threads(); return t > 0 ? t : 1; }
+#elif defined(VU_PAR)
+/* Vu's pool for par loops (vu_par_run, below): how many threads, the caller's included, from
+   OMP_NUM_THREADS (as with OpenMP), else VU_THREADS, else the cores online */
+VU_G int vu_par_n;
+VU_G __thread int vu_par_inside;   /* this thread is running a par loop's chunk */
+static int vu_par_threads(void) {
+    int n = __atomic_load_n(&vu_par_n, __ATOMIC_RELAXED);
+    if (n) return n;
+    const char *e = getenv("OMP_NUM_THREADS");
+    if (!e || !*e) e = getenv("VU_THREADS");
+    long v = e ? atol(e) : 0;
+    if (v <= 0) v = sysconf(_SC_NPROCESSORS_ONLN);
+    if (v <= 0) v = 1;
+    if (v > 256) v = 256;
+    __atomic_store_n(&vu_par_n, (int)v, __ATOMIC_RELAXED);
+    return (int)v;
+}
 #else
 static inline int vu_par_threads(void) { return 1; }
 #endif
@@ -1749,6 +1771,91 @@ static inline void vu_thread_guard(void) {
     vu_share_free();
 #endif
 }
+/* ---- par loops on Vu's own pool of threads (a program built with OpenMP, VU_PAR_OMP=1, uses its
+   runtime instead). A par loop hands the pool a function that runs a chunk of passes (lo to hi) and
+   the chunk size; every thread, the caller's included, takes the next chunk from one counter until
+   none are left, and the pool's threads park on a condition variable between loops (no spinning:
+   clang's OpenMP runtime spun its way to 70 times the instructions on a fine-grained loop). One par
+   loop uses the pool at a time; another one started meanwhile (from a task on another thread) runs
+   on its own thread, chunk by chunk, which is one of the orders a par loop may run in. */
+#if defined(VU_PAR) && !defined(_OPENMP)
+typedef void (*vu_par_fn)(void *, uint64_t, uint64_t);
+typedef struct { vu_par_fn fn; void *ctx; uint64_t cnt, ck, nch, next; int64_t working; uint64_t gen; void *top; } vu_par_job;
+VU_G pthread_mutex_t vu_par_mu VU_GI(PTHREAD_MUTEX_INITIALIZER);
+VU_G pthread_cond_t vu_par_go VU_GI(PTHREAD_COND_INITIALIZER);
+VU_G pthread_cond_t vu_par_done VU_GI(PTHREAD_COND_INITIALIZER);
+VU_G pthread_mutex_t vu_par_busy VU_GI(PTHREAD_MUTEX_INITIALIZER);
+VU_G vu_par_job vu_pj;
+VU_G int vu_par_started;
+static void vu_par_chunks(vu_par_job *j) {
+    vu_thread_guard();
+#if defined(VU_TRACE)
+    vu_top = (vu_frame *)j->top;
+#endif
+    vu_par_inside = 1;
+    for (;;) {
+        uint64_t c = __atomic_fetch_add(&j->next, 1, __ATOMIC_RELAXED);
+        if (c >= j->nch) break;
+        uint64_t lo = c * j->ck;
+        uint64_t hi = j->cnt - lo > j->ck ? lo + j->ck : j->cnt;
+        j->fn(j->ctx, lo, hi);
+    }
+    vu_par_inside = 0;
+}
+static void *vu_par_worker(void *arg) {
+    (void)arg;
+    uint64_t seen = 0;
+    for (;;) {
+        pthread_mutex_lock(&vu_par_mu);
+        while (vu_pj.gen == seen) pthread_cond_wait(&vu_par_go, &vu_par_mu);
+        seen = vu_pj.gen;
+        pthread_mutex_unlock(&vu_par_mu);
+        vu_par_chunks(&vu_pj);
+        pthread_mutex_lock(&vu_par_mu);
+        if (--vu_pj.working == 0) pthread_cond_signal(&vu_par_done);
+        pthread_mutex_unlock(&vu_par_mu);
+    }
+    return NULL;
+}
+static void vu_par_start(void) {
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, (size_t)64 << 20);   /* address space; used as it grows */
+    int n = vu_par_threads();
+    for (int i = 1; i < n; i++) {
+        pthread_t t;
+        if (pthread_create(&t, &at, vu_par_worker, NULL) != 0) { __atomic_store_n(&vu_par_n, i, __ATOMIC_RELAXED); break; }
+        pthread_detach(t);
+    }
+    pthread_attr_destroy(&at);
+    vu_par_started = 1;
+}
+static void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top) {
+    if (cnt == 0) return;
+    uint64_t nch = cnt / ck + (cnt % ck != 0);
+    int n = vu_par_threads();
+    if (n == 1 || nch == 1 || vu_par_inside || pthread_mutex_trylock(&vu_par_busy) != 0) {
+        vu_par_job j = {fn, ctx, cnt, ck, nch, 0, 0, 0, top};
+        int was = vu_par_inside;
+        vu_par_chunks(&j);
+        vu_par_inside = was;
+        return;
+    }
+    if (!vu_par_started) vu_par_start();
+    pthread_mutex_lock(&vu_par_mu);
+    vu_pj.fn = fn; vu_pj.ctx = ctx; vu_pj.cnt = cnt; vu_pj.ck = ck; vu_pj.nch = nch; vu_pj.top = top;
+    __atomic_store_n(&vu_pj.next, 0, __ATOMIC_RELAXED);
+    vu_pj.working = __atomic_load_n(&vu_par_n, __ATOMIC_RELAXED) - 1;
+    vu_pj.gen++;
+    pthread_cond_broadcast(&vu_par_go);
+    pthread_mutex_unlock(&vu_par_mu);
+    vu_par_chunks(&vu_pj);
+    pthread_mutex_lock(&vu_par_mu);
+    while (vu_pj.working > 0) pthread_cond_wait(&vu_par_done, &vu_par_mu);
+    pthread_mutex_unlock(&vu_par_mu);
+    pthread_mutex_unlock(&vu_par_busy);
+}
+#endif
 #ifdef VU_WASI
 static void vu_guard_init(void *top) { vu_stack_top = (uintptr_t)top; }
 #else
