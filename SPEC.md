@@ -1179,6 +1179,8 @@ vu run --release file.vu    # optimized build, then run (options go before the f
 vu build file.vu [-o out]   # optimized native binary
 vu build --lib file.vu      # a shared library of its export fn functions, and a C header
   --profile  report where the CPU time went, at exit (also for run)
+  --pgo ARGS profile-guided: build with counters, run with ARGS (repeatable; through sh, in this
+             folder, output discarded), build again for what the runs did (gcc, or clang with llvm-profdata)
   --debug    -O0 build for fast iteration
   --malloc   use malloc/free instead of the node free list
   --san      build with AddressSanitizer + UBSan (implies --malloc)

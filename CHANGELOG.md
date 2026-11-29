@@ -3536,3 +3536,33 @@ DYLD_INSERT_LIBRARIES; 300 us): the job 172.9 -> 131.0 s. The JS host's 67 ms be
 (`node --version` for the snapshot, then the host) is on the critical path only of the smallest
 invocations and wasn't cut (ts/NOTES.md says why). The job's 176 outputs and 88 exit codes, --batch's,
 the probes, vtest and batch_test as before.
+
+### `vu build --pgo`: profile-guided builds
+
+`vu build FILE.vu --pgo "ARGS"` (repeatable) builds the program with counters
+(`-fprofile-generate`, `-fprofile-update=atomic` for threads), runs it once per `--pgo` with those
+arguments (through `sh` in the current folder, standard output discarded, so the arguments may hold
+their own redirections), and builds it again with the profile: clang's merged by `llvm-profdata`
+(the one clang names, Xcode's, `llvm-profdata-NN` or `llvm-profdata`), gcc's with
+`-fprofile-partial-training` (code the runs didn't reach stays optimized as usual). The C is the
+same, so the program behaves the same. A training run killed by a signal, or not found (status 126
+and up), stops the build; any other status is fine (a linter's 1). Not with `--debug`, `--profile`,
+the sanitizers, `--wasm` or `--lib`; the build is one C file (not split) and isn't kept in VU_CACHE.
+
+Measured (macOS arm64, Apple clang 21, instructions retired by `/usr/bin/time -l`, median of 5-7
+alternated runs on a machine other sessions loaded; wall is the median too), on inputs that weren't
+trained on: the compiler built with `--pgo "check ts/vlint.vu" --pgo "check knip/vknip.vu"`,
+checking itself 2.048 -> 1.665 G (-18.7%), 0.220 -> 0.191 s; checking golint/main.vu 4.556 -> 3.718 G
+(-18.4%), 0.511 -> 0.458 s; emitting vtsc's C 7.49 -> 6.26 G (-16.4%), 0.84 -> 0.75 s; binary 3.41 ->
+2.79 MB. vlint trained on ts/vtests, on ts/probes with one thread: 0.810 -> 0.718 G (-11.4%), 0.089 ->
+0.085 s; 14.2 -> 11.9 MB. Every output identical. Building takes longer: the compiler 83 s against
+37 s for one C file (two compiles and the runs), vlint 215 s against 167 s. On the six benchmark
+programs PGO doesn't pay: trained on smaller inputs, binary-trees +8.2% instructions, nsieve +18%,
+spectral-norm -8.7%, mandelbrot -4.1%, the rest within 1% (and the same when trained on the measured
+inputs), so it stays a choice, not the default. Also measured, not changed: `-fno-stack-protector`,
+`-fomit-frame-pointer`, `-fno-asynchronous-unwind-tables`, `-funroll-loops` and `-O2` change the
+benchmarks by under 1% (instructions) on this Mac, except -O2 fannkuch +1.6% and
+`-fomit-frame-pointer` binary-trees -4.5% instructions at the same time; gcc-14 instead of clang:
+binary-trees -39% (it inlines the recursion), spectral-norm +69%, nsieve +21%, fannkuch +10%, the
+compiler +14%.
+
