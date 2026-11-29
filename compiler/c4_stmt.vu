@@ -1925,7 +1925,9 @@ fn vaccum(g: G, n: Node, ta: Str, tb: Str, s: VScan, var plan: VPlan):
     if not progress: break
   if conds.len == 0: return
   for a in s.accs:
-    if a.name in ranges: plan.ids[a.id] = "+"   # (s_assign: add without a check)
+    if a.name in ranges:
+      plan.ids[a.id] = "+"   # (s_assign: add without a check)
+      vmark(g, s, n.kids[n.kids.len - 1], a.rhs, 0, &plan)
   var c = trips + " <= 2147483648 && " + join(conds, " && ")
   if plan.pre == "": plan.pre = c
   else: plan.pre = plan.pre + " && " + c
@@ -1955,6 +1957,10 @@ fn vrange(g: G, n: Node, ta: Str, tb: Str, s: VScan, cands: {Str: Bool}, ranges:
   if e.k == "call" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == "int" and lookup(g, "int") < 0:
     if is_byte_read(g, e.kids[1].kids[0]): return VRange(true, false, "(__int128)0", "(__int128)255")
     return vr_fail()
+  if e.k == "field" or e.k == "bin":
+    let st = vstatic(g, s, e, 0)
+    if st.len == 2: return VRange(true, false, "(__int128){st[0]}", "(__int128){st[1]}")
+    if e.k == "field": return vr_fail()
   if e.k == "call" and e.kids.len >= 1 and e.kids[0].k == "name" and lookup(g, e.kids[0].name) >= 0:
     # a known closure computed in place (lam_inline): the range of its body, with each parameter
     # standing for its argument
@@ -1989,6 +1995,75 @@ fn vrange(g: G, n: Node, ta: Str, tb: Str, s: VScan, cands: {Str: Bool}, ranges:
       if not a.ok: return vr_fail()
       return VRange(true, false, "(" + a.lo + " * {lit.ival})", "(" + a.hi + " * {lit.ival})")
   return vr_fail()
+
+# The operations of a term whose ranges are known at compile time (vstatic) can't overflow: they're
+# made plain ("#", as rprove's). Through a known closure computed in place only when the loop calls
+# it once: its body's nodes are the same at every call, and the proof holds for these arguments.
+fn vmark(g: G, s: VScan, body: Node, e: Node, depth: Int, var plan: VPlan):
+  if depth > 6: return
+  if e.k == "bin" and (e.op == "+" or e.op == "-" or e.op == "*") and vstatic(g, s, e, 0).len == 2:
+    plan.ids[e.id] = "#"
+  if e.k == "call" and e.kids.len >= 1 and e.kids[0].k == "name" and lookup(g, e.kids[0].name) >= 0:
+    let num = lam_inline(g, e)
+    if num < 0 or count_calls(body, e.kids[0].name) != 1: return
+    plan.ids[e.id] = "@"   # (computed in place here too, not only in a tried copy: call_value)
+    let ln = g.lam_nodes[num]
+    var args: {Str: Node} = {}
+    for i in 0..ln.kids[0].kids.len: args[ln.kids[0].kids[i].name] = copy_node(e.kids[i + 1].kids[0])
+    vmark(g, s, body, subst_args(ln.kids[1], args), depth + 1, &plan)
+    return
+  for c in e.kids: vmark(g, s, body, c, depth + 1, &plan)
+
+fn count_calls(n: Node, name: Str) -> Int:
+  var k = 0
+  if n.k == "call" and n.kids.len > 0 and n.kids[0].k == "name" and n.kids[0].name == name: k = 1
+  for c in n.kids: k += count_calls(c, name)
+  return k
+
+# A range of e known at compile time, from the ranges of struct fields (field_ranges in c5_build.vu):
+# it.price * it.qty with price in 0..999 and qty in 0..49. [] when unknown.
+fn vstatic(g: G, s: VScan, e: Node, depth: Int) -> [Int]:
+  if depth > 6: return []
+  if e.k == "int":
+    if e.big or e.ival > VMAX_OFF or e.ival < -VMAX_OFF: return []
+    return [e.ival, e.ival]
+  if e.k == "field" and e.kids.len == 1:
+    let t = vr_struct(g, s, e.kids[0])
+    let key = t + "." + e.name
+    if t == "" or not (key in g.field_rng): return []
+    return copy_ints(g.field_rng[key])
+  if e.k != "bin" or e.kids.len != 2: return []
+  if e.op != "+" and e.op != "-" and e.op != "*": return []
+  let a = vstatic(g, s, e.kids[0], depth + 1)
+  if a.len == 0: return []
+  let b = vstatic(g, s, e.kids[1], depth + 1)
+  if b.len == 0: return []
+  let big = 2147483648   # (ranges within 2^31 each: their products stay within 2^62)
+  if a[0] < -big or a[1] > big or b[0] < -big or b[1] > big: return []
+  if e.op == "+": return [a[0] + b[0], a[1] + b[1]]
+  if e.op == "-": return [a[0] - b[1], a[1] - b[0]]
+  let ps = [a[0] * b[0], a[0] * b[1], a[1] * b[0], a[1] * b[1]]
+  var lo = ps[0]
+  var hi = ps[0]
+  for x in ps:
+    lo = min(lo, x)
+    hi = max(hi, x)
+  return [lo, hi]
+
+# The struct type a name in the loop has: a let of an element (for x in xs: let x = xs[$x]), or a
+# variable from outside the loop. "" when unknown.
+fn vr_struct(g: G, s: VScan, e: Node) -> Str:
+  if e.k != "name": return ""
+  if e.name in s.decl:
+    if not (e.name in g.fn_lets) or e.name in s.changed: return ""
+    let ini = g.fn_lets[e.name]
+    if ini.k != "index" or ini.kids.len != 2 or ini.kids[0].k != "name": return ""
+    let v = lookup(g, ini.kids[0].name)
+    if v < 0 or tkind(g, g.vars[v].ty) != "list": return ""
+    return inner_of(g.vars[v].ty)
+  let v = lookup(g, e.name)
+  if v < 0: return ""
+  return g.vars[v].ty + ""
 
 # e with each name in args replaced by its node (an inlined closure's parameters by its arguments).
 fn subst_args(e: Node, args: {Str: Node}) -> Node:

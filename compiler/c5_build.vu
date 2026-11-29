@@ -1256,6 +1256,7 @@ fn build(var g: G, items: [Node]) -> Str:
   let consts = gen_consts(&g, items)
   vf_prepare(&g, items)
   len_prepare(&g, items)
+  field_ranges(&g, items)
   var qi = 0
   while qi < g.fn_queue.len:   # registers types as it goes, and generic instances as they're used
     let name = g.fn_queue[qi] + ""
@@ -3492,3 +3493,157 @@ fn clean_up(fs: Fs, work: Str, files: [Str]):
     if f != "": fs.remove(f) else 0
   fs.remove(work) else 0
 
+
+# Field ranges: the values an Int field of a struct can ever hold, from every place the program
+# makes one (Item(i, r % 1000, ...)) when each argument for that field has a range that can be seen
+# in the source (a literal, x % lit, x & lit, x >>> lit, x >> lit of a value >= 0, sums and products of
+# small ranges, and lets declared once with such a value). The tried loops' sums use them as term
+# bounds (hof2's s += it.price * it.qty). A field gets none when anything else could write it: an
+# assignment, a & reference or a method call through a field of that name (in any struct), the type's
+# constructor used as a value, a generic struct, from_json or extern C code anywhere in the program.
+# Every range includes 0 (a zeroed value).
+fn field_ranges(var g: G, items: [Node]):
+  g.field_rng = {}
+  var dead: {Str: Bool} = {}    # field names written some other way
+  var dead_t: {Str: Bool} = {}  # types made some other way
+  var rng: {Str: [Int]} = {}
+  var any_ext = false
+  for it in items:
+    if it.k == "extern" or it.op == "extern": any_ext = true
+  if any_ext or g.extern_fns.len > 0: return
+  for it in items:
+    if fr_from_json(it): return
+  for it in items:
+    var lets: {Str: Node} = {}
+    var seen: {Str: Int} = {}
+    fr_lets(it, &lets, &seen)
+    for nm, _ in seen:
+      if (nm in g.consts or nm in g.fns) and nm in lets: lets.remove(nm)
+    fr_walk(g, it, lets, false, &rng, &dead, &dead_t)
+  for key, r in rng:
+    let dot = find_byte(key, '.', 0)
+    let t = key[0..dot]
+    let f = key[dot + 1..key.len]
+    if t in dead_t or f in dead or r[0] > r[1]: continue
+    g.field_rng[key] = [min(r[0], 0), max(r[1], 0)]
+
+fn fr_from_json(n: Node) -> Bool:
+  if n.k == "typearg": return true
+  if n.k == "name" and n.name == "from_json": return true
+  for c in n.kids:
+    if fr_from_json(c): return true
+  return false
+
+# lets (not vars) declared once in the item, by name
+fn fr_lets(n: Node, var lets: {Str: Node}, var seen: {Str: Int}):
+  if n.k == "let" or n.k == "param" or n.k == "each" or n.k == "range" or n.k == "lambda" or n.k == "fnstmt":
+    if n.name != "":
+      seen[n.name] = seen.get(n.name, 0) + 1
+      if n.k == "let" and not n.flag and n.kids.len == 1 and seen[n.name] == 1: lets[n.name] = copy_node(n.kids[0])
+      elif n.name in lets: lets.remove(n.name)
+  if n.k == "lambda" and n.kids.len > 0:
+    for p in n.kids[0].kids:
+      if p.name in lets: lets.remove(p.name)
+      seen[p.name] = seen.get(p.name, 0) + 1
+  for c in n.kids: fr_lets(c, &lets, &seen)
+
+# the field names an lvalue writes through (xs[i].f = v, a.b.f += v, xs.f[i] = v after SoA)
+fn fr_kill(n: Node, var dead: {Str: Bool}):
+  if n.k == "field": dead[n.name] = true
+  for c in n.kids: fr_kill(c, &dead)
+
+fn fr_walk(g: G, n: Node, lets: {Str: Node}, head: Bool, var rng: {Str: [Int]}, var dead: {Str: Bool}, var dead_t: {Str: Bool}):
+  if n.k == "assign" and n.kids.len > 0: fr_kill(n.kids[0], &dead)
+  if n.k == "ref": fr_kill(n, &dead)
+  if n.k == "call" and n.kids.len > 0 and n.kids[0].k == "field" and n.kids[0].kids.len > 0:
+    # a method call on a field (xs.f.push(v), a.f.set(...)): written for all we know
+    fr_kill(n.kids[0].kids[0], &dead)
+  if n.k == "name" and n.name in g.structs and not head: dead_t[n.name] = true
+  if n.k == "name" and not head:
+    for t, _ in g.structs:
+      if t.startswith(n.name + "["): dead_t[t] = true
+  if n.k == "call" and n.kids.len > 0 and n.kids[0].k == "name" and n.kids[0].name in g.structs:
+    let t = n.kids[0].name
+    let fs = g.structs[t].fields
+    var named = false
+    for i in 1..n.kids.len:
+      if n.kids[i].flag: named = true
+    if n.kids.len - 1 != fs.len: dead_t[t] = true
+    else:
+      for i in 1..n.kids.len:
+        var fi = i - 1
+        if named:
+          fi = -1
+          for j in 0..fs.len:
+            if fs[j].name == n.kids[i].name: fi = j
+        if fi < 0:
+          dead_t[t] = true
+          continue
+        if fs[fi].ty != "Int" or n.kids[i].kids.len != 1: continue
+        let key = t + "." + fs[fi].name
+        let r = fr_range(n.kids[i].kids[0], lets, 0)
+        if r.len == 0: rng[key] = [1, 0]   # (no range: an empty one, which stays empty)
+        elif key in rng:
+          if rng[key][0] <= rng[key][1]: rng[key] = [min(rng[key][0], r[0]), max(rng[key][1], r[1])]
+        else: rng[key] = r
+  for i in 0..n.kids.len:
+    fr_walk(g, n.kids[i], lets, n.k == "call" and i == 0, &rng, &dead, &dead_t)
+
+# [lo, hi] of an Int expression from what the source shows, or [] (within +-2^62, so sums and
+# products of these are computed without overflow)
+fn fr_range(e: Node, lets: {Str: Node}, depth: Int) -> [Int]:
+  let r = fr_range1(e, lets, depth)
+  let lim = 2305843009213693952   # (2^61: a sum of two stays an Int)
+  if r.len == 2 and r[0] >= -lim and r[1] <= lim: return r
+  return []
+
+fn fr_range1(e: Node, lets: {Str: Node}, depth: Int) -> [Int]:
+  if depth > 8: return []
+  if e.k == "int":
+    if e.big: return []
+    return [e.ival, e.ival]
+  if e.k == "name" and e.name in lets: return fr_range(lets[e.name], lets, depth + 1)
+  if e.k == "un" and e.op == "-" and e.kids.len == 1:
+    let a = fr_range(e.kids[0], lets, depth + 1)
+    if a.len == 0: return []
+    return [-a[1], -a[0]]
+  if e.k != "bin" or e.kids.len != 2: return []
+  let l = e.kids[0]
+  let r = e.kids[1]
+  if e.op == "%" and r.k == "int" and not r.big and r.ival > 0:
+    let a = fr_range(l, lets, depth + 1)
+    if a.len > 0 and a[0] >= 0: return [0, min(a[1], r.ival - 1)]
+    return [-(r.ival - 1), r.ival - 1]
+  if e.op == "&":
+    if r.k == "int" and not r.big and r.ival >= 0: return [0, r.ival]
+    if l.k == "int" and not l.big and l.ival >= 0: return [0, l.ival]
+    return []
+  if e.op == ">>>" and r.k == "int" and not r.big and r.ival >= 2 and r.ival <= 63:
+    return [0, (1 << (64 - r.ival)) - 1]
+  if e.op == ">>" and r.k == "int" and not r.big and r.ival >= 0 and r.ival <= 63:
+    let a = fr_range(l, lets, depth + 1)
+    if a.len == 0 or a[0] < 0: return []
+    return [a[0] >> r.ival, a[1] >> r.ival]
+  if e.op == "+" or e.op == "-" or e.op == "*":
+    let a = fr_range(l, lets, depth + 1)
+    let b = fr_range(r, lets, depth + 1)
+    if a.len == 0 or b.len == 0: return []
+    var lo = 0
+    var hi = 0
+    if e.op == "+":
+      lo = a[0] + b[0]
+      hi = a[1] + b[1]
+    elif e.op == "-":
+      lo = a[0] - b[1]
+      hi = a[1] - b[0]
+    else:
+      let big = 2147483648
+      if a[0] < -big or a[1] > big or b[0] < -big or b[1] > big: return []
+      let ps = [a[0] * b[0], a[0] * b[1], a[1] * b[0], a[1] * b[1]]
+      lo = ps[0]
+      hi = ps[0]
+      for x in ps:
+        lo = min(lo, x)
+        hi = max(hi, x)
+    return [lo, hi]
+  return []

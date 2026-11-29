@@ -1841,7 +1841,7 @@ fn lam_inline_code(var g: G, e: Node, num: Int) -> CT:
 # A call through a function value: vu_call_<type>(f, args...).
 fn call_value(var g: G, e: Node, allow_throw: Bool) -> CT:
   let f = e.kids[0]
-  if g.spec:
+  if g.spec or g.plain_idx.get(e.id, "") == "@":
     let num = lam_inline(g, e)
     if num >= 0: return lam_inline_code(&g, e, num)
   let r = gen(&g, f, "")

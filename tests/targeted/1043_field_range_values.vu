@@ -1,0 +1,33 @@
+# attack: field ranges: negative remainders, named arguments out of order, a let used for a field, two types sharing a field name, a closure and a hand-written loop over the same fields, and a sum starting near the top whose bound fails though nothing overflows (the checked loop runs)
+# expect: output 6700 6700 2500 9850 9223372036854775807 4950
+type Item:
+  price, qty: Int
+
+type Box:
+  price: Int
+
+fn sum_by(xs: [Item], f: fn(Item) -> Int) -> Int:
+  var s = 0
+  for x in xs:
+    s += f(x)
+  return s
+
+fn total(xs: [Item], start: Int) -> Int:
+  var s = start
+  for x in xs:
+    s += x.price * x.qty
+  return s
+
+fn main():
+  var xs: [Item] = []
+  for i in 0..100:
+    let p = (i * 37 - 2000) % 1000
+    xs.push(Item(qty: i % 50, price: p))
+  var bs: [Box] = []
+  for i in 0..100: bs.push(Box(i * 1000000000000))
+  var b = 0
+  for x in bs: b += x.price / 1000000000000
+  let near = 9223372036854775807 - 2500
+  var ys: [Item] = []
+  for i in 0..100: ys.push(Item(i & 1, i % 100))
+  print("{sum_by(xs, fn(it) => it.price * it.qty)} {total(xs, 0)} {total(ys, 0)} {sum_by(ys, fn(it) => it.qty * 2 - it.price)} {total(ys, near)} {b}")

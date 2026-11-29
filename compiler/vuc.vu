@@ -2162,6 +2162,7 @@ type G:
   len_val: {Str: Int} = {}     # and that length
   const_len: {Str: Int} = {}   # generating such a copy: parameter -> its length
   elem_iv: {Str: IV} = {}      # the function being generated: Int lists whose every element's range is known
+  field_rng: {Str: [Int]} = {} # "Type.field" -> [lo, hi]: every value an Int field ever holds (field_ranges, c5_build.vu)
   fn_lets: {Str: Node} = {}    # and its lets (declared once): name -> the value
   str_consts: {Str: Node} = {} # const NAME = "text": the literal it stands for, inlined where it's used
   # vu check --checks: the checks left on every pass of each loop (rep_check, in c4_stmt.vu)
@@ -5651,7 +5652,7 @@ fn lam_inline_code(var g: G, e: Node, num: Int) -> CT:
 # A call through a function value: vu_call_<type>(f, args...).
 fn call_value(var g: G, e: Node, allow_throw: Bool) -> CT:
   let f = e.kids[0]
-  if g.spec:
+  if g.spec or g.plain_idx.get(e.id, "") == "@":
     let num = lam_inline(g, e)
     if num >= 0: return lam_inline_code(&g, e, num)
   let r = gen(&g, f, "")
@@ -9973,7 +9974,9 @@ fn vaccum(g: G, n: Node, ta: Str, tb: Str, s: VScan, var plan: VPlan):
     if not progress: break
   if conds.len == 0: return
   for a in s.accs:
-    if a.name in ranges: plan.ids[a.id] = "+"   # (s_assign: add without a check)
+    if a.name in ranges:
+      plan.ids[a.id] = "+"   # (s_assign: add without a check)
+      vmark(g, s, n.kids[n.kids.len - 1], a.rhs, 0, &plan)
   var c = trips + " <= 2147483648 && " + join(conds, " && ")
   if plan.pre == "": plan.pre = c
   else: plan.pre = plan.pre + " && " + c
@@ -10003,6 +10006,10 @@ fn vrange(g: G, n: Node, ta: Str, tb: Str, s: VScan, cands: {Str: Bool}, ranges:
   if e.k == "call" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == "int" and lookup(g, "int") < 0:
     if is_byte_read(g, e.kids[1].kids[0]): return VRange(true, false, "(__int128)0", "(__int128)255")
     return vr_fail()
+  if e.k == "field" or e.k == "bin":
+    let st = vstatic(g, s, e, 0)
+    if st.len == 2: return VRange(true, false, "(__int128){st[0]}", "(__int128){st[1]}")
+    if e.k == "field": return vr_fail()
   if e.k == "call" and e.kids.len >= 1 and e.kids[0].k == "name" and lookup(g, e.kids[0].name) >= 0:
     # a known closure computed in place (lam_inline): the range of its body, with each parameter
     # standing for its argument
@@ -10037,6 +10044,75 @@ fn vrange(g: G, n: Node, ta: Str, tb: Str, s: VScan, cands: {Str: Bool}, ranges:
       if not a.ok: return vr_fail()
       return VRange(true, false, "(" + a.lo + " * {lit.ival})", "(" + a.hi + " * {lit.ival})")
   return vr_fail()
+
+# The operations of a term whose ranges are known at compile time (vstatic) can't overflow: they're
+# made plain ("#", as rprove's). Through a known closure computed in place only when the loop calls
+# it once: its body's nodes are the same at every call, and the proof holds for these arguments.
+fn vmark(g: G, s: VScan, body: Node, e: Node, depth: Int, var plan: VPlan):
+  if depth > 6: return
+  if e.k == "bin" and (e.op == "+" or e.op == "-" or e.op == "*") and vstatic(g, s, e, 0).len == 2:
+    plan.ids[e.id] = "#"
+  if e.k == "call" and e.kids.len >= 1 and e.kids[0].k == "name" and lookup(g, e.kids[0].name) >= 0:
+    let num = lam_inline(g, e)
+    if num < 0 or count_calls(body, e.kids[0].name) != 1: return
+    plan.ids[e.id] = "@"   # (computed in place here too, not only in a tried copy: call_value)
+    let ln = g.lam_nodes[num]
+    var args: {Str: Node} = {}
+    for i in 0..ln.kids[0].kids.len: args[ln.kids[0].kids[i].name] = copy_node(e.kids[i + 1].kids[0])
+    vmark(g, s, body, subst_args(ln.kids[1], args), depth + 1, &plan)
+    return
+  for c in e.kids: vmark(g, s, body, c, depth + 1, &plan)
+
+fn count_calls(n: Node, name: Str) -> Int:
+  var k = 0
+  if n.k == "call" and n.kids.len > 0 and n.kids[0].k == "name" and n.kids[0].name == name: k = 1
+  for c in n.kids: k += count_calls(c, name)
+  return k
+
+# A range of e known at compile time, from the ranges of struct fields (field_ranges in c5_build.vu):
+# it.price * it.qty with price in 0..999 and qty in 0..49. [] when unknown.
+fn vstatic(g: G, s: VScan, e: Node, depth: Int) -> [Int]:
+  if depth > 6: return []
+  if e.k == "int":
+    if e.big or e.ival > VMAX_OFF or e.ival < -VMAX_OFF: return []
+    return [e.ival, e.ival]
+  if e.k == "field" and e.kids.len == 1:
+    let t = vr_struct(g, s, e.kids[0])
+    let key = t + "." + e.name
+    if t == "" or not (key in g.field_rng): return []
+    return copy_ints(g.field_rng[key])
+  if e.k != "bin" or e.kids.len != 2: return []
+  if e.op != "+" and e.op != "-" and e.op != "*": return []
+  let a = vstatic(g, s, e.kids[0], depth + 1)
+  if a.len == 0: return []
+  let b = vstatic(g, s, e.kids[1], depth + 1)
+  if b.len == 0: return []
+  let big = 2147483648   # (ranges within 2^31 each: their products stay within 2^62)
+  if a[0] < -big or a[1] > big or b[0] < -big or b[1] > big: return []
+  if e.op == "+": return [a[0] + b[0], a[1] + b[1]]
+  if e.op == "-": return [a[0] - b[1], a[1] - b[0]]
+  let ps = [a[0] * b[0], a[0] * b[1], a[1] * b[0], a[1] * b[1]]
+  var lo = ps[0]
+  var hi = ps[0]
+  for x in ps:
+    lo = min(lo, x)
+    hi = max(hi, x)
+  return [lo, hi]
+
+# The struct type a name in the loop has: a let of an element (for x in xs: let x = xs[$x]), or a
+# variable from outside the loop. "" when unknown.
+fn vr_struct(g: G, s: VScan, e: Node) -> Str:
+  if e.k != "name": return ""
+  if e.name in s.decl:
+    if not (e.name in g.fn_lets) or e.name in s.changed: return ""
+    let ini = g.fn_lets[e.name]
+    if ini.k != "index" or ini.kids.len != 2 or ini.kids[0].k != "name": return ""
+    let v = lookup(g, ini.kids[0].name)
+    if v < 0 or tkind(g, g.vars[v].ty) != "list": return ""
+    return inner_of(g.vars[v].ty)
+  let v = lookup(g, e.name)
+  if v < 0: return ""
+  return g.vars[v].ty + ""
 
 # e with each name in args replaced by its node (an inlined closure's parameters by its arguments).
 fn subst_args(e: Node, args: {Str: Node}) -> Node:
@@ -14081,6 +14157,7 @@ fn build(var g: G, items: [Node]) -> Str:
   let consts = gen_consts(&g, items)
   vf_prepare(&g, items)
   len_prepare(&g, items)
+  field_ranges(&g, items)
   var qi = 0
   while qi < g.fn_queue.len:   # registers types as it goes, and generic instances as they're used
     let name = g.fn_queue[qi] + ""
@@ -16317,6 +16394,160 @@ fn clean_up(fs: Fs, work: Str, files: [Str]):
     if f != "": fs.remove(f) else 0
   fs.remove(work) else 0
 
+
+# Field ranges: the values an Int field of a struct can ever hold, from every place the program
+# makes one (Item(i, r % 1000, ...)) when each argument for that field has a range that can be seen
+# in the source (a literal, x % lit, x & lit, x >>> lit, x >> lit of a value >= 0, sums and products of
+# small ranges, and lets declared once with such a value). The tried loops' sums use them as term
+# bounds (hof2's s += it.price * it.qty). A field gets none when anything else could write it: an
+# assignment, a & reference or a method call through a field of that name (in any struct), the type's
+# constructor used as a value, a generic struct, from_json or extern C code anywhere in the program.
+# Every range includes 0 (a zeroed value).
+fn field_ranges(var g: G, items: [Node]):
+  g.field_rng = {}
+  var dead: {Str: Bool} = {}    # field names written some other way
+  var dead_t: {Str: Bool} = {}  # types made some other way
+  var rng: {Str: [Int]} = {}
+  var any_ext = false
+  for it in items:
+    if it.k == "extern" or it.op == "extern": any_ext = true
+  if any_ext or g.extern_fns.len > 0: return
+  for it in items:
+    if fr_from_json(it): return
+  for it in items:
+    var lets: {Str: Node} = {}
+    var seen: {Str: Int} = {}
+    fr_lets(it, &lets, &seen)
+    for nm, _ in seen:
+      if (nm in g.consts or nm in g.fns) and nm in lets: lets.remove(nm)
+    fr_walk(g, it, lets, false, &rng, &dead, &dead_t)
+  for key, r in rng:
+    let dot = find_byte(key, '.', 0)
+    let t = key[0..dot]
+    let f = key[dot + 1..key.len]
+    if t in dead_t or f in dead or r[0] > r[1]: continue
+    g.field_rng[key] = [min(r[0], 0), max(r[1], 0)]
+
+fn fr_from_json(n: Node) -> Bool:
+  if n.k == "typearg": return true
+  if n.k == "name" and n.name == "from_json": return true
+  for c in n.kids:
+    if fr_from_json(c): return true
+  return false
+
+# lets (not vars) declared once in the item, by name
+fn fr_lets(n: Node, var lets: {Str: Node}, var seen: {Str: Int}):
+  if n.k == "let" or n.k == "param" or n.k == "each" or n.k == "range" or n.k == "lambda" or n.k == "fnstmt":
+    if n.name != "":
+      seen[n.name] = seen.get(n.name, 0) + 1
+      if n.k == "let" and not n.flag and n.kids.len == 1 and seen[n.name] == 1: lets[n.name] = copy_node(n.kids[0])
+      elif n.name in lets: lets.remove(n.name)
+  if n.k == "lambda" and n.kids.len > 0:
+    for p in n.kids[0].kids:
+      if p.name in lets: lets.remove(p.name)
+      seen[p.name] = seen.get(p.name, 0) + 1
+  for c in n.kids: fr_lets(c, &lets, &seen)
+
+# the field names an lvalue writes through (xs[i].f = v, a.b.f += v, xs.f[i] = v after SoA)
+fn fr_kill(n: Node, var dead: {Str: Bool}):
+  if n.k == "field": dead[n.name] = true
+  for c in n.kids: fr_kill(c, &dead)
+
+fn fr_walk(g: G, n: Node, lets: {Str: Node}, head: Bool, var rng: {Str: [Int]}, var dead: {Str: Bool}, var dead_t: {Str: Bool}):
+  if n.k == "assign" and n.kids.len > 0: fr_kill(n.kids[0], &dead)
+  if n.k == "ref": fr_kill(n, &dead)
+  if n.k == "call" and n.kids.len > 0 and n.kids[0].k == "field" and n.kids[0].kids.len > 0:
+    # a method call on a field (xs.f.push(v), a.f.set(...)): written for all we know
+    fr_kill(n.kids[0].kids[0], &dead)
+  if n.k == "name" and n.name in g.structs and not head: dead_t[n.name] = true
+  if n.k == "name" and not head:
+    for t, _ in g.structs:
+      if t.startswith(n.name + "["): dead_t[t] = true
+  if n.k == "call" and n.kids.len > 0 and n.kids[0].k == "name" and n.kids[0].name in g.structs:
+    let t = n.kids[0].name
+    let fs = g.structs[t].fields
+    var named = false
+    for i in 1..n.kids.len:
+      if n.kids[i].flag: named = true
+    if n.kids.len - 1 != fs.len: dead_t[t] = true
+    else:
+      for i in 1..n.kids.len:
+        var fi = i - 1
+        if named:
+          fi = -1
+          for j in 0..fs.len:
+            if fs[j].name == n.kids[i].name: fi = j
+        if fi < 0:
+          dead_t[t] = true
+          continue
+        if fs[fi].ty != "Int" or n.kids[i].kids.len != 1: continue
+        let key = t + "." + fs[fi].name
+        let r = fr_range(n.kids[i].kids[0], lets, 0)
+        if r.len == 0: rng[key] = [1, 0]   # (no range: an empty one, which stays empty)
+        elif key in rng:
+          if rng[key][0] <= rng[key][1]: rng[key] = [min(rng[key][0], r[0]), max(rng[key][1], r[1])]
+        else: rng[key] = r
+  for i in 0..n.kids.len:
+    fr_walk(g, n.kids[i], lets, n.k == "call" and i == 0, &rng, &dead, &dead_t)
+
+# [lo, hi] of an Int expression from what the source shows, or [] (within +-2^62, so sums and
+# products of these are computed without overflow)
+fn fr_range(e: Node, lets: {Str: Node}, depth: Int) -> [Int]:
+  let r = fr_range1(e, lets, depth)
+  let lim = 2305843009213693952   # (2^61: a sum of two stays an Int)
+  if r.len == 2 and r[0] >= -lim and r[1] <= lim: return r
+  return []
+
+fn fr_range1(e: Node, lets: {Str: Node}, depth: Int) -> [Int]:
+  if depth > 8: return []
+  if e.k == "int":
+    if e.big: return []
+    return [e.ival, e.ival]
+  if e.k == "name" and e.name in lets: return fr_range(lets[e.name], lets, depth + 1)
+  if e.k == "un" and e.op == "-" and e.kids.len == 1:
+    let a = fr_range(e.kids[0], lets, depth + 1)
+    if a.len == 0: return []
+    return [-a[1], -a[0]]
+  if e.k != "bin" or e.kids.len != 2: return []
+  let l = e.kids[0]
+  let r = e.kids[1]
+  if e.op == "%" and r.k == "int" and not r.big and r.ival > 0:
+    let a = fr_range(l, lets, depth + 1)
+    if a.len > 0 and a[0] >= 0: return [0, min(a[1], r.ival - 1)]
+    return [-(r.ival - 1), r.ival - 1]
+  if e.op == "&":
+    if r.k == "int" and not r.big and r.ival >= 0: return [0, r.ival]
+    if l.k == "int" and not l.big and l.ival >= 0: return [0, l.ival]
+    return []
+  if e.op == ">>>" and r.k == "int" and not r.big and r.ival >= 2 and r.ival <= 63:
+    return [0, (1 << (64 - r.ival)) - 1]
+  if e.op == ">>" and r.k == "int" and not r.big and r.ival >= 0 and r.ival <= 63:
+    let a = fr_range(l, lets, depth + 1)
+    if a.len == 0 or a[0] < 0: return []
+    return [a[0] >> r.ival, a[1] >> r.ival]
+  if e.op == "+" or e.op == "-" or e.op == "*":
+    let a = fr_range(l, lets, depth + 1)
+    let b = fr_range(r, lets, depth + 1)
+    if a.len == 0 or b.len == 0: return []
+    var lo = 0
+    var hi = 0
+    if e.op == "+":
+      lo = a[0] + b[0]
+      hi = a[1] + b[1]
+    elif e.op == "-":
+      lo = a[0] - b[1]
+      hi = a[1] - b[0]
+    else:
+      let big = 2147483648
+      if a[0] < -big or a[1] > big or b[0] < -big or b[1] > big: return []
+      let ps = [a[0] * b[0], a[0] * b[1], a[1] * b[0], a[1] * b[1]]
+      lo = ps[0]
+      hi = ps[0]
+      for x in ps:
+        lo = min(lo, x)
+        hi = max(hi, x)
+    return [lo, hi]
+  return []
 # ============================================================================ packages
 # A program's packages are listed in vu.pkg, next to its main file or in a folder above it:
 #   need github.com/vu0tran/pg v0.2.0 net          # source, version (a git tag), the capabilities it may get

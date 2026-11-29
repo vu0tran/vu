@@ -1,0 +1,19 @@
+# attack: field ranges: every Item is made with qty < 50, but one qty is changed through a & reference given to a function, so the closure's price * qty in the sum is checked and overflows
+# expect: panic integer overflow
+type Item:
+  price, qty: Int
+
+fn set(var q: Int):
+  q = 3000000000000000000
+
+fn sum_by(xs: [Item], f: fn(Item) -> Int) -> Int:
+  var s = 0
+  for x in xs:
+    s += f(x)
+  return s
+
+fn main():
+  var xs: [Item] = []
+  for i in 0..100: xs.push(Item(i % 1000, i % 50))
+  set(&xs[5].qty)
+  print("{sum_by(xs, fn(it) => it.price * it.qty)}")

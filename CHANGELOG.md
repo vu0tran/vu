@@ -4428,3 +4428,35 @@ matters, a const length, struct lists by field and whole, a recursive function w
 budget (heap) and one within it run 20,000 deep inside a task, a list past 1 KB (heap), a [Str] list
 (heap): found only my own arithmetic in the expected line. In c5_build.vu: gen_fn_node sets the
 budget, gen_consts records Int consts' values.
+
+**Known closures computed in place, and field ranges.** The codegen agent's inlining of known closures
+in tried loops (`lam_inline`: an expression body that captures nothing and can't fail) is now kept,
+with two additions. A closure is recorded only when every name in its body is top-level where it's
+written: a closure parameter known there (kspec) is no capture, but names something else in another
+function (targeted 1036). And the tried sums' term bound (`vrange`) sees through the inlined body,
+with `x % lit` bounded by the divisor: `bench/design/hof3` (`sum_by(xs, fn(x) => x % 1000)` and
+`x & 255`): 2.83 G instructions, 0.19 s -> **1.73 G, 0.10 s**; Rust 1.73 G, 0.12 s.
+
+Field ranges (`field_ranges`, c5_build.vu): the values an Int field of a struct can hold, from every
+`T(...)` in the program, when each argument has a range the source shows (a literal, `x % lit`,
+`x & lit`, `x >>> lit`, `x >> lit` of a value >= 0, sums and products of small ranges, lets declared
+once). A field gets none when anything else could write it: an assignment, a `&` reference or a
+method call through a field of that name in any struct, the constructor used as a value, a generic
+struct, `from_json` or extern C code anywhere in the program; every range includes 0. A tried sum
+uses them as its term bound (`vstatic`), and the operations of a term whose range is known become
+plain C (`vmark`, through a known closure only when the loop calls it once). `bench/design/hof2`'s
+`sum_by(items, fn(it) => it.price * it.qty)` now adds `price * qty` with no check at all: 1.867 G ->
+**1.482 G** instructions (Rust 1.456 G); wall 0.32 s against Rust's 0.31 s (the other closures,
+count_if and best_by, are unchanged). Attack rounds (targeted 1032-1043): closure bodies with swapped
+parameters, a parameter used twice, a function hidden by the copy's local, a const; an overflow in an
+inlined body (stops, at the closure's line); a remainder of negative and huge dividends, an
+accumulator starting near the top (the bound fails; the checked loop runs, and stops when it
+overflows); a field written by a method through `var self`, by `xs[i].f +=`, through `&xs[i].f`, and
+by `from_json`, each of which must still stop on overflow (a control without the write makes the
+multiply plain); named arguments out of order, two types sharing a field name. Found: my first
+version of the inlining pasted a closure that named a known parameter of the function it was written
+in (`vu_env1` undeclared in 1001 and 1003), now ruled out at record time; and an unbounded argument
+for one type's field killed the same-named field of every type (too cautious, fixed: per type). A
+panic inside an inlined closure now names the function the loop is in, not "closure". Touches, in
+the codegen agent's loop code (c4_stmt.vu): `vaccum` (calls `vmark`) and `vrange` (closures, `%`,
+static ranges); call_value inlines where `vmark` marked the call ("@" in plain_idx).
