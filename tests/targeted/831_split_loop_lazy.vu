@@ -1,0 +1,56 @@
+# attack: for w in s.split(...) takes the pieces one at a time; break, continue, return, a loop that changes s or the separator, a temporary receiver, var pieces and kept pieces must behave as with the whole list made first
+# expect: output a|b||c||| ; x y z ; 3 ; ab,cd,ab,cd,!x ; 2:found ; [1][22][333] ; 6 ; ||a|b| ; HI.THERE ; 0 1
+fn first_with(s: Str, c: Str) -> Str:
+  for w in s.split(","):
+    if c in w: return "{w.len}:found"
+  return "none"
+
+fn main():
+  var out = ""
+  # empty pieces, a separator at the end, a two-byte separator
+  for w in "a--b----c----".split("--"): out += w + "|"
+  out += " ; "
+  # whitespace runs, nothing at the ends
+  var ws: [Str] = []
+  for w in "  x \t y\n\n z  ".split(): ws.push(w)
+  out += " ".join(ws) + " ; "
+  # continue and break
+  var n = 0
+  for w in "1,skip,2,3,stop,4".split(","):
+    if w == "skip": continue
+    if w == "stop": break
+    n += 1
+  out += "{n} ; "
+  # the loop changes the string it splits and the separator: the original ones are split
+  var s = "ab,cd"
+  var sep = ","
+  for w in s.split(sep):
+    s += "," + w
+    sep = "!"
+  out += s + ",!x ; "
+  # return from inside the loop
+  out += first_with("a,bc,def", "c") + " ; "
+  # a temporary receiver, var pieces
+  let digits = "1 22"
+  for var w in (digits + " 333").split(" "):
+    w = "[" + w + "]"
+    out += w
+  out += " ; "
+  # nested split loops
+  var cells = 0
+  for row in "a b;c d".split(";"):
+    for cell in row.split(): cells += cell.len + 0
+  out += "{cells + 2} ; "
+  # an empty string still gives one empty piece with a separator, none without
+  for w in "".split(","): out += "|" + w
+  for w in "".split(): out += "never"
+  for w in "a,b".split(","): out += "|" + w
+  out += "| ; "
+  var up = ""
+  for w in "hi there".split(): up += w.upper() + "."
+  out += up[0..up.len - 1] + " ; "
+  var empty = 0
+  for w in ",".split(","):
+    if w.len == 0: empty += 1
+  out += "{empty - 2} {empty - 1}"
+  print(out)

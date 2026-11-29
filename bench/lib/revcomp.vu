@@ -1,0 +1,36 @@
+# reverse-complement (the Benchmarks Game's): each sequence of a FASTA file reversed and complemented,
+# 60 bases a line. Byte processing on [Byte] and Str.
+#   revcomp dna.fa
+fn flush_seq(seq: [Byte], comp: [Byte], var out: [Byte]):
+  var col = 0
+  var j = seq.len - 1
+  while j >= 0:
+    out.push(comp[int(seq[j])])
+    col += 1
+    if col == 60:
+      out.push('\n')
+      col = 0
+    j -= 1
+  if col > 0: out.push('\n')
+
+fn main(fs: Fs) throws:
+  let text = fs.read(arg(1, "dna.fa"))?
+  var comp: [Byte] = [0] * 256
+  for i in 0..256: comp[i] = byte(i)
+  let from = "ACGTUMRWSYKVHDBNacgtumrwsykvhdbn"
+  let to = "TGCAAKYWSRMBDHVNTGCAAKYWSRMBDHVN"
+  for i in 0..from.len: comp[int(from[i])] = to[i]
+  var out: [Byte] = []
+  out.reserve(text.len)
+  var seq: [Byte] = []
+  for line in text.split("\n"):
+    if line.len == 0: continue
+    if line[0] == '>':
+      flush_seq(seq, comp, &out)
+      seq.truncate(0)
+      for c in bytes(line): out.push(c)
+      out.push('\n')
+    else:
+      for i in 0..line.len: seq.push(line[i])
+  flush_seq(seq, comp, &out)
+  write(out)

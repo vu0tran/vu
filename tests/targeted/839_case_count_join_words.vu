@@ -1,0 +1,27 @@
+# attack: upper()/lower() map ASCII 8 bytes at a time, count() of one byte is a counting loop, join copies pieces straight in: every ASCII byte at every offset, runs broken by non-ASCII, zero and 0xFF bytes, empty pieces and separators must match Python
+# expect: output 2114918807734982250 4004004004 [,a,,bcdefghijklmnopqrstuvwxyz,][xyy][][1sep-longer-than-162]
+fn h(acc: Int, s: Str) -> Int:
+  var a = acc
+  for i in 0..s.len: a = a *% 131 +% int(s[i])
+  return a *% 7 +% s.len
+
+fn main():
+  var all = ""
+  for i in 0..128: all += str([byte(i)])
+  var acc = 0
+  for off in 0..17:
+    var s = ""
+    for i in 0..off: s += "é"
+    s += all + "ß" + all[off..128] + "Z"
+    acc = h(acc, s.upper())
+    acc = h(acc, s.lower())
+  var bin = ""
+  for i in 0..1000: bin += str([byte(i * 37 % 256)])
+  var counts = 0
+  for c in [0, 255, 97, 128]: counts = counts * 1000 + bin.count(str([byte(c)]))
+  let j1 = ",".join(["", "a", "", "bcdefghijklmnopqrstuvwxyz", ""])
+  let j2 = "".join(["x", "", "yy"])
+  let none: [Str] = []
+  let j3 = "--".join(none)
+  let j4 = "sep-longer-than-16".join(["1", "2"])
+  print("{acc} {counts} [" + j1 + "][" + j2 + "][" + j3 + "][" + j4 + "]")

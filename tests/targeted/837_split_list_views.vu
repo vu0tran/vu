@@ -1,0 +1,54 @@
+# attack: let parts = s.split(...) holds views of s's bytes; s changed, reassigned or moved, the list moved, returned, pushed, sorted, an element kept, a loop and whitespace splitting must all see the pieces s had when split
+# expect: output 3 c a,b,c,d | x y zgone | m2m1;m2 | 2 | p-q-rhello | abca0 | 150 | 23 | kvk=v!
+fn fields(s: Str) -> [Str]:
+  let f = s.split(",")
+  return f
+
+fn first(s: Str) -> Str:
+  let f = s.split(" ")
+  return f[0]
+
+fn main():
+  var out = ""
+  var s = "a,b,c"
+  let p = s.split(",")
+  s += ",d"
+  out += "{p.len} " + p[2] + " " + s + " | "
+  var t = "x y  z"
+  let q = t.split()
+  t = "gone"
+  out += " ".join(q) + t + " | "
+  let w = "m1;m2"
+  let r = w.split(";")
+  var keep: [Str] = []
+  keep.push(w)
+  out += r[1] + keep[0] + " | "
+  var rows: [[Str]] = []
+  let line = "1,2,3"
+  let cells = line.split(",")
+  rows.push(cells)
+  out += rows[0][1] + " | "
+  out += "-".join(fields("p,q,r")) + first("hello there") + " | "
+  var u = "c,a,b"
+  let us = u.split(",")
+  let sorted_us = sorted(us)
+  let mid = us[1]
+  u = ""
+  out += "".join(sorted_us) + mid + "{u.len} | "
+  var total = 0
+  let csv = "10,20;30,40;50"
+  for chunk in csv.split(";"):
+    let nums = chunk.split(",")
+    for x in nums: total += int(x) else 0
+  out += "{total} | "
+  var m: {Str: Int} = {}
+  let words = "the cat the hat"
+  let ws = words.split(" ")
+  for x in ws: m[x] = m.get(x, 0) + 1
+  out += "{m["the"]}{m.len} | "
+  var v = "k=v"
+  let kv = v.split("=")
+  let k0 = kv[0]
+  v += "!"
+  out += k0 + kv[1] + v
+  print(out)

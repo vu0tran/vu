@@ -1806,7 +1806,20 @@ fn soft_copy(var g: G, root: Int):
       if g.scopes[si].soft_roots[k] == root:
         let vc = g.vars[g.scopes[si].softs[k]].cname + ""
         let own = g.scopes[si].soft_owns[k] + ""
-        emit(&g, "if (" + vc + " != &" + own + ") {{ " + own + " = vu_str_dup(" + vc + "); " + vc + " = &" + own + "; }}")
+        if own.startswith("!"): emit(&g, own_views_code(vc, own))
+        else: emit(&g, "if (" + vc + " != &" + own + ") {{ " + own + " = vu_str_dup(" + vc + "); " + vc + " = &" + own + "; }}")
+
+# A [Str] list of views (let parts = s.split(...)): its pieces copied, once (own is "!" + its flag)
+fn own_views_code(lc: Str, own: Str) -> Str:
+  let fl = own[1..own.len]
+  return "if (" + fl + ") {{ vu_own_strs(" + lc + ".data, " + lc + ".len); " + fl + " = false; }}"
+
+# List v (a list of views) is about to be moved: its pieces are copied first
+fn own_list_views(var g: G, v: Int):
+  for si in 0..g.scopes.len:
+    for k in 0..g.scopes[si].softs.len:
+      if g.scopes[si].softs[k] == v and g.scopes[si].soft_owns[k].startswith("!"):
+        emit(&g, own_views_code(g.vars[v].cname, g.scopes[si].soft_owns[k]))
 
 # String view v takes its own copy now, if it hasn't yet (a closure that borrows it keeps its pointer,
 # which must not point into something that may change)
@@ -1816,7 +1829,8 @@ fn soft_own_now(var g: G, v: Int):
       if g.scopes[si].softs[k] == v:
         let vc = g.vars[v].cname + ""
         let own = g.scopes[si].soft_owns[k] + ""
-        emit(&g, "if (" + vc + " != &" + own + ") {{ " + own + " = vu_str_dup(" + vc + "); " + vc + " = &" + own + "; }}")
+        if own.startswith("!"): emit(&g, own_views_code(vc, own))
+        else: emit(&g, "if (" + vc + " != &" + own + ") {{ " + own + " = vu_str_dup(" + vc + "); " + vc + " = &" + own + "; }}")
 
 fn write_check(var g: G, p: Place, line: Int, whole_ok: Bool):
   let v = p.root
@@ -1881,6 +1895,7 @@ fn move_place(var g: G, p: Place, line: Int) -> Str:
   if nf > 0:
     err(g, line, "'" + g.vars[v].name + "' can't be moved while the loop/binding on line {lnum(g.vars[v].frozen[nf - 1].line)} is borrowing it")
   soft_copy(&g, v)
+  own_list_views(&g, v)
   g.vars[v].state = "yes"
   g.vars[v].moved_line = line
   return "VU_MV(" + g.vars[v].cname + ")"

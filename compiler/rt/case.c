@@ -868,10 +868,29 @@ static vu_str vu_case(const vu_str *s, bool upper) {
     while (i < s->len) {
         unsigned char c = d[i];
         if (c < 0x80) {
-            if (upper && c >= 'a' && c <= 'z') c -= 32;
-            else if (!upper && c >= 'A' && c <= 'Z') c += 32;
-            vu_str_cat_bytes(&r, &c, 1);
-            i++;
+            /* a run of ASCII, mapped straight into r, 8 bytes at a time: a byte has its 0x80 bit set
+               in lo when it's at least the first letter and in hi when it's past the last (no carry
+               between bytes: each is below 0x80), so lo & ~hi marks the letters, whose 0x20 bit flips */
+            vu_str_reserve(&r, s->len - i);
+            unsigned char *o = r.data + r.len;
+            unsigned char from = upper ? 'a' : 'A';
+            const uint64_t ones = 0x0101010101010101ULL, high = 0x8080808080808080ULL;
+            int64_t j = i;
+            while (j + 8 <= s->len) {
+                uint64_t w;
+                memcpy(&w, d + j, 8);
+                if (w & high) break;
+                uint64_t lo = w + ones * (uint64_t)(0x80 - from), hi = w + ones * (uint64_t)(0x80 - from - 26);
+                w ^= ((lo & ~hi) & high) >> 2;
+                memcpy(o + (j - i), &w, 8);
+                j += 8;
+            }
+            for (; j < s->len && d[j] < 0x80; j++) {
+                unsigned char b = d[j];
+                o[j - i] = (unsigned char)(b - from) < 26 ? b ^ 0x20 : b;
+            }
+            r.len += j - i;
+            i = j;
             continue;
         }
         int32_t cp;

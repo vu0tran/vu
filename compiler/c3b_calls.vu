@@ -1057,6 +1057,25 @@ fn fmt_one(var g: G, x: Node, spec: Node) -> CT:
   if t == "Bool": return CT("%" + width + "s", "((" + r.code + ") ? \"true\" : \"false\")")
   return die_ct(g, x.line, "only numbers, Bool and Str can be put in a string, not " + tn(t))
 
+# The statement appending one interpolation to the Str tv, given fmt_one's printf conversion (spec)
+# and value: the runtime's writers, which write what printf would (vu_str_cat_intw and the rest).
+fn fmt_cat(tv: Str, spec: Str, val: Str) -> Str:
+  let kind = spec[spec.len - 1]
+  var i = 1
+  var zero = "false"
+  if spec[i] == '0':
+    zero = "true"
+    i += 1
+  let ws = i
+  while spec[i] >= '0' and spec[i] <= '9': i += 1
+  var w = spec[ws..i]
+  if w == "": w = "0"
+  if kind == 'f': return "vu_str_cat_fixed(&" + tv + ", " + val + ", " + spec[i + 1..spec.len - 1] + ", " + w + ", " + zero + ");"
+  if kind == 'x': return "vu_str_cat_hexw(&" + tv + ", " + val + ", " + w + ", " + zero + ");"
+  if kind == 's': return "vu_str_cat_padded(&" + tv + ", " + val + ", " + w + ");"
+  if spec == "%lld": return "vu_str_cat_int(&" + tv + ", " + val + ");"
+  return "vu_str_cat_intw(&" + tv + ", " + val + ", " + w + ", " + zero + ");"
+
 fn has_str_parts(var g: G, s: Node) -> Bool:
   for part in s.kids:
     if part.k == "part":
@@ -1260,13 +1279,8 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
 fn b_print(var g: G, e: Node) -> CT:
   nargs(g, e, 1, "print")
   let a = e.kids[1].kids[0]
-  var plain = a.k == "str"
-  if plain:
-    for part in a.kids:
-      if part.k == "text" and find_byte(part.v, 0, 0) >= 0: plain = false
-  if plain and not has_str_parts(&g, a):
-    let fp = fmt_parts(&g, e, "print")
-    return wrap(&g, fp.pre, "printf(" + cstr(fp.fmt + "\n") + prefixed(fp.vals, ", ") + ")", [], "~void")
+  # (an interpolation is built as a Str, without printf, on the stack, and written with its newline)
+  if a.k == "str" and not all_text(a): return str_build_to(&g, a, true)
   let b = bw_begin(&g, a, "")
   if b.ty != "Str": err(g, e.line, "print() takes a string; to show " + a_an(tn(b.ty)) + " x, write print(\"{{x}}\")")
   return bw_end(&g, a, b, "vu_print_ln((" + b.code + ").data, (" + b.code + ").len)", "~void")
@@ -1444,11 +1458,14 @@ fn sort_by(var g: G, e: Node, p: Place, by_at: Int) -> CT:
   let fv = tmp(&g)
   var drop = ""
   if not r.p.ok and tkind(g, r.ty) == "fn": drop = " vu_fn_drop(&" + fv + ");"
-  return CT("({{ vu_fn " + fv + " = " + r.code + "; vu_sort_by((" + p.code + ").data, (" + p.code + ").len, sizeof(" + ct(g, et) + "), vu_less_" + mg(g, ft) + ", &" + fv + ", " + rev + ");" + drop + " }})", "~void")
+  # (the sort is written out here, VU_SORT_BY in the runtime, so the comparison can be inlined)
+  var deref = ""
+  if by_value(g, et): deref = "*"
+  return CT("({{ vu_fn " + fv + " = " + r.code + "; VU_SORT_BY(" + ct(g, et) + ", (" + p.code + ").data, (" + p.code + ").len, " + rev + ", vu_call_" + mg(g, ft) + ", " + fv + ", " + deref + ");" + drop + " }})", "~void")
 
 # xs.sort(key: fn(x) => x.age): sorted by what the function gives for each element (an Int, Float,
-# Byte, Bool or Str), stable, any element type; reverse: true as well. The key is computed for each
-# comparison (twice): keep it cheap.
+# Byte, Bool or Str), stable, any element type; reverse: true as well. The key is computed once for
+# each element (vu_sort_key_num and vu_sort_key_str in the runtime).
 fn sort_key(var g: G, e: Node, p: Place, key_at: Int) -> CT:
   var rev = "0"
   for i in 1..e.kids.len:
@@ -1486,7 +1503,9 @@ fn sort_key(var g: G, e: Node, p: Place, key_at: Int) -> CT:
   let fv = tmp(&g)
   var drop = ""
   if temp and k == "fn": drop = " vu_fn_drop(&" + fv + ");"
-  return CT("({{ vu_fn " + fv + " = " + code + "; vu_sort_by((" + p.code + ").data, (" + p.code + ").len, sizeof(" + ct(g, et) + "), vu_keyless_" + mg(g, ft) + ", &" + fv + ", " + rev + ");" + drop + " }})", "~void")
+  var sorter = "vu_sort_key_num"
+  if f.ret == "Str": sorter = "vu_sort_key_str"
+  return CT("({{ vu_fn " + fv + " = " + code + "; " + sorter + "((" + p.code + ").data, (" + p.code + ").len, sizeof(" + ct(g, et) + "), vu_keyof_" + mg(g, ft) + ", &" + fv + ", " + rev + ");" + drop + " }})", "~void")
 
 fn mentions_name(e: Node, name: Str) -> Bool:
   if e.k == "name" and e.name == name: return true
@@ -1685,8 +1704,13 @@ fn str_method(var g: G, e: Node) -> CT:
     if name == "split":
       let sc = split_code(&g, rc, "NULL", e.line)
       return bw_end(&g, recv, b, sc.code, sc.ty)
+    # (a temporary is stripped in its own buffer)
+    if b.mode == 3: return CT(strip_code(name, rc, "NULL").replace("vu_strip(&(" + rc + ")", "vu_strip_take(" + b.gcode), "Str")
     return bw_end(&g, recv, b, strip_code(name, rc, "NULL"), "Str")
   let an = e.kids[1].kids[0]
+  if b.mode == 3 and (name == "strip" or name == "lstrip" or name == "rstrip") and an.k == "str" and all_text(an):
+    let lit = "&(vu_str){{(uint8_t *)" + cstr(text_of(an)) + ", {text_of(an).len}, 0}}"
+    return CT(strip_code(name, rc, lit).replace("vu_strip(&(" + rc + ")", "vu_strip_take(" + b.gcode), "Str")
   let ab = bw_begin(&g, an, "")
   let ac = ab.code
   var inner = CT("", "")
@@ -1890,7 +1914,7 @@ fn jdec(g: G, t: Str) -> Str:
     if wf.len == 1: verb = "is"
     plain_msg += " (" + with_fs + " " + verb + " written as an object, like {{\"" + wf[0] + "\": {{...}}}})"
   var helpers = ""
-  var body = "vu_jws(j); const uint8_t *a = j->p; (void)a; if (j->p < j->end && *j->p == '\"') {{ vu_str s = {{0}}; if (!vu_jdec_Str(j, &s)) return false; " + join(plain, " ") + " drop_Str(&s); j->p = a; return vu_jfail(j, " + cstr(plain_msg) + "); }} if (j->p >= j->end || *j->p != '{{') return vu_jfail(j, " + cstr("expected a variant of " + disp(t) + " (" + all_names + ")") + "); if (!vu_jobj_begin(j)) return false; vu_str key = {{0}}; int k = vu_jobj_next(j, true, &key); if (k <= 0) {{ if (k == 0) vu_jfail(j, \"expected a variant name\"); return false; }} "
+  var body = "vu_jws(j); const uint8_t *a = j->p; (void)a; if (j->p < j->end && *j->p == '\"') {{ vu_str s = {{0}}; if (!vu_jdec_Str(j, &s)) return false; " + join(plain, " ") + " drop_Str(&s); j->p = a; return vu_jfail(j, " + cstr(plain_msg) + "); }} if (j->p >= j->end || *j->p != '{{') return vu_jfail(j, " + cstr("expected a variant of " + disp(t) + " (" + all_names + ")") + "); if (!vu_jobj_begin(j)) return false; vu_str key = {{0}}; int k = vu_jobj_key(j, true, &key); if (k <= 0) {{ if (k == 0) vu_jfail(j, \"expected a variant name\"); return false; }} "
   for kk in 0..vs.len:
     let fs = vs[kk].fields
     if fs.len == 0: continue
@@ -1903,7 +1927,7 @@ fn jdec(g: G, t: Str) -> Str:
     helpers += "static bool vu_jdec_" + m + "_{kk}(vu_jp *j, " + c + " *out) {{ " + jdec_fields(g, "", fs, build) + " }}\n"
     var dr = ""
     if not is_copy(g, t): dr = drop_code(g, t, "(*out)")
-    body += "if (vu_jkey(&key, " + jlit(name) + ")) {{ drop_Str(&key); bool ok = vu_jdec_" + m + "_{kk}(j, out); if (!ok) {{ vu_jpath(j, " + jlit(name) + ", 0); return false; }} vu_str k2 = {{0}}; int e = vu_jobj_next(j, false, &k2); if (e != 0) {{ if (e > 0) {{ drop_Str(&k2); vu_jfail(j, \"expected one variant\"); }} " + dr + " *out = (T_" + t + "){{0}}; return false; }} return true; }} "
+    body += "if (vu_jkey(&key, " + jlit(name) + ")) {{ drop_Str(&key); bool ok = vu_jdec_" + m + "_{kk}(j, out); if (!ok) {{ vu_jpath(j, " + jlit(name) + ", 0); return false; }} vu_str k2 = {{0}}; int e = vu_jobj_key(j, false, &k2); if (e != 0) {{ if (e > 0) {{ drop_Str(&k2); vu_jfail(j, \"expected one variant\"); }} " + dr + " *out = (T_" + t + "){{0}}; return false; }} return true; }} "
   var last = "expected one of: " + all_names + ", as a string"
   if wf.len > 0: last = "expected one of: " + with_fs
   body += "drop_Str(&key); return vu_jfail(j, " + cstr(last) + "); }}"
@@ -1929,7 +1953,7 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str) -> Str:
     arms.push("if (vu_jkey(&key, " + jlit(f) + ")) {{ " + again + "if (!" + dec + "(j, &v{i})) {{ vu_jpath(j, " + jlit(f) + ", 0); drop_Str(&key); goto fail; }} s{i} = true; }}")
     if tkind(g, ft) != "opt": need.push("if (!s{i}) {{ vu_jfail(j, " + cstr("missing field '" + f + "'") + "); goto fail; }}")
   arms.push("if (!vu_jskip(j)) {{ drop_Str(&key); goto fail; }}")
-  return join(decl, " ") + " if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) {{ vu_str key = {{0}}; int k = vu_jobj_next(j, first, &key); if (k == 0) break; if (k < 0) goto fail; " + join(arms, " else ") + " drop_Str(&key); }} " + join(need, " ") + " " + build + " return true; fail: " + join(drops, " ") + " return false;"
+  return join(decl, " ") + " if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) {{ vu_str key = {{0}}; int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; " + join(arms, " else ") + " drop_Str(&key); }} " + join(need, " ") + " " + build + " return true; fail: " + join(drops, " ") + " return false;"
 
 
 # ============================================================================ generic calls

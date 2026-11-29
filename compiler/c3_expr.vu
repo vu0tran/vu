@@ -416,9 +416,17 @@ fn str_build(var g: G, e: Node) -> CT:
   if all_text(e):
     let text = text_of(e)
     return CT("vu_str_lit(" + cstr(text) + ", {text.len})", "Str")
+  return str_build_to(&g, e, false)
+
+# print=true: the string is built in a buffer on the stack (a Str that grows onto the heap only past
+# VU_PRINT_BUF bytes) and printed (vu_print_tmp), and the code is a statement
+fn str_build_to(var g: G, e: Node, print: Bool) -> CT:
   let tv = tmp(&g)
   var sl: [Str] = []
-  sl.push("vu_str " + tv + " = {{0}};")
+  if print:
+    let sb = tmp(&g)
+    sl.push("uint8_t " + sb + "[VU_PRINT_BUF]; vu_str " + tv + " = {{" + sb + ", 0, -VU_PRINT_BUF - 1}};")
+  else: sl.push("vu_str " + tv + " = {{0}};")
   for part in e.kids:
     if part.k == "text":
       sl.push("vu_str_cat_bytes(&" + tv + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
@@ -432,11 +440,8 @@ fn str_build(var g: G, e: Node) -> CT:
       sl.push(r.code + ";")
     else:
       let fo = fmt_one(&g, x, part)
-      if fo.code == "%lld":
-        # a plain {n}: digits without printf
-        sl.push("vu_str_cat_int(&" + tv + ", " + fo.ty + ");")
-      else:
-        sl.push("vu_str_catf(&" + tv + ", " + cstr(fo.code) + ", " + fo.ty + ");")
+      sl.push(fmt_cat(tv, fo.code, fo.ty))
+  if print: return CT("({{ " + join(sl, " ") + " vu_print_tmp(&" + tv + "); }})", "~void")
   return CT("({{ " + join(sl, " ") + " " + tv + "; }})", "Str")
 
 # a + b + c + ...: the operands of a chain of Str +, left to right, when every one is a Str (else

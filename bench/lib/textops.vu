@@ -1,0 +1,33 @@
+# textops: everyday text work on a CSV file: lines split, fields stripped, searched (find, in,
+# startswith, count), replaced, upper-cased, parsed as numbers, grouped into a {Str: [Int]}, and a
+# report built with += and join.
+#   textops rows.csv
+fn main(fs: Fs) throws:
+  let text = fs.read(arg(1, "rows.csv"))?
+  var groups: {Str: [Int]} = {}
+  var found = 0
+  var digits = 0
+  var long_names = 0
+  var report = ""
+  var n = 0
+  for line in text.split("\n"):
+    if line.len == 0 or line.startswith("id,"): continue
+    let f = line.split(",")
+    let city = f[2].strip()
+    let name = f[1].replace("user", "u-")
+    if "77" in name: found += 1
+    digits += name.count("1")
+    if name.find("-9") >= 0: long_names += 1
+    let amount = int(f[3]) else 0
+    let key = city.upper()
+    if key in groups: groups[key].push(amount)
+    else: groups[key] = [amount]
+    if n % 1000 == 0: report += name + ":" + "{amount};"
+    n += 1
+  var parts: [Str] = []
+  for city, xs in groups:
+    var total = 0
+    for x in xs: total += x
+    parts.push("{city}={xs.len}/{total}")
+  print(", ".join(parts))
+  print("{found} {digits} {long_names} {report.len} {report[0..60]}")

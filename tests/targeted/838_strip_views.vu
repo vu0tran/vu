@@ -1,0 +1,32 @@
+# attack: let t = s.strip() is a view of s and x.strip() of a temporary strips in x's own buffer; s changed afterwards, all-whitespace and empty strings, chars, lstrip/rstrip, literals, results kept after their source is gone must all give Python's strip
+# expect: output [pad me]9[  pad me]changed | []0 | [] | [mixed case][][lit][xxyhi][ab] | zz | a|b|c | é中5  é中  !
+fn trimmed(s: Str) -> Str:
+  let t = s.strip("xy")
+  return t + ""
+
+fn main():
+  var out = ""
+  var s = "  pad me \t\n"
+  let t = s.strip()
+  let l = s.lstrip()
+  let r = s.rstrip()
+  s = "changed"
+  out += "[" + t + "]{l.len}[" + r + "]" + s + " | "
+  let blank = " \t \n "
+  let b = blank.strip()
+  out += "[" + b + "]{b.len} | "
+  let e = ""
+  let e2 = e.strip()
+  out += "[" + e2 + "] | "
+  out += "[" + ("  mixed CASE  ".lower()).strip() + "][" + "x".upper().strip("X") + "][" + "  lit  ".strip() + "][" + "xxyhixy".rstrip("xy") + "][" + ("ab" + "  ").rstrip() + "] | "
+  out += trimmed("xyxzzxyx") + " | "
+  var words: [Str] = []
+  for w in "  a,  b ,c  ".split(","):
+    let k = w.strip()
+    words.push(k)
+  out += "|".join(words) + " | "
+  var u = "  é中  "
+  let uv = u.strip()
+  u += "!"
+  out += uv + "{uv.len}" + u
+  print(out)

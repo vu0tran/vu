@@ -1,0 +1,27 @@
+# strings: build strings by interpolation and +=, join them, split them back, parse, search,
+# replace and strip. N items, three rounds.
+#   strings 300000
+fn main():
+  let n = arg(1, 300000)
+  var check = 0
+  for round in 0..3:
+    var parts: [Str] = []
+    for i in 0..n: parts.push("key{i}={i * 7 + round}")
+    let joined = ";".join(parts)
+    var total = 0
+    for p in joined.split(";"):
+      let eq = p.find("=")
+      total += int(p[eq + 1..p.len]) else 0
+    var built = ""
+    for i in 0..n:
+      built += "<"
+      built += parts[i]
+      built += "> "
+    let replaced = built.replace("=", ": ")
+    var hits = 0
+    for w in replaced.split():
+      let t = w.strip("<>:")
+      if t.startswith("key1") and t.endswith("7"): hits += 1
+    check = check *% 31 +% total +% hits +% replaced.len +% built.count("=1")
+    print("round {round}: total {total}, hits {hits}, {joined.len} {built.len} {replaced.len}")
+  print("check {check}")
