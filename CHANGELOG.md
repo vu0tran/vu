@@ -3640,3 +3640,16 @@ binary-trees 20.6 / 22.3 / 130.9 / 130.9 G, n-body 15.2 / 17.5 / 8.3 / 18.1 G, s
 mandelbrot 15.2 / 14.6 / 14.6 / 15.0 G. PGO hurts both languages' n-body (it undoes the unrolling)
 and Vu's nsieve and binary-trees; the benchmarks are compared without it.
 
+### Small loops of a known pass count unrolled whole
+
+A `for i in A..B` with both ends literal, 2 to 16 passes and a body of at most 60 nodes gets
+`_Pragma("GCC unroll 16")` (gcc and clang both read it). clang unrolled mandelbrot's inner
+`for _ in 0..5` by itself but not the outer `for _ in 0..10` around it (it has an early return).
+mandelbrot 8000 (macOS, clang, instructions, median of 3): 15.19 -> 13.09 G (-13.8%; Rust's twin
+14.57 G), 0.504 -> 0.487 s; gcc-14 on the same C -8%; the other five benchmarks unchanged (within
+0.1%); the compiler checking itself -0.3% (4 such loops in its C). Tests 828 (1, 2, 16 and 17
+passes, break, continue, an early return from inside nested ones, a list grown inside, sums near
+the top of the Int range) and 829 (the overflowing pass of an unrolled loop still stops the
+program): pass, sanitizers clean, C audit clean. (Raising clang's unroll threshold to 450 for
+everything did the same for mandelbrot and n-body but made the compiler 2.5% slower.)
+

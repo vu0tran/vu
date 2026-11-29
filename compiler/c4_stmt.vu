@@ -1031,6 +1031,14 @@ fn s_while(var g: G, n: Node) -> Bool:
   merge(&g, ms)
   return false
 
+# How many nodes a statement or expression has (counting stops past 1000).
+fn node_count(n: Node, have: Int) -> Int:
+  var c = have + 1
+  for k in n.kids:
+    if c > 1000: return c
+    c = node_count(k, c)
+  return c
+
 fn s_range(var g: G, n: Node) -> Bool:
   let a = value(&g, n.kids[0], "Int")
   let b = value(&g, n.kids[1], "Int")
@@ -1116,6 +1124,12 @@ fn s_range(var g: G, n: Node) -> Bool:
       var cmp = "<"
       if n.flag: cmp = "<="
       header = "for (int64_t " + cn + " = " + ta + ", " + ok + " = 1; " + ok + " && " + cn + " " + cmp + " " + tb + "; " + ok + " = !__builtin_add_overflow(" + cn + ", " + step + ", &" + cn + ")) {{"
+    # A small loop of a few passes known when it's compiled (for _ in 0..10): unrolled whole, by gcc
+    # and clang alike (mandelbrot's 10 x 5: clang 12% fewer instructions, gcc 8%; clang unrolls only
+    # the inner one by itself)
+    if not n.flag and step == "1" and n.kids[0].k == "int" and n.kids[1].k == "int":
+      let trips = n.kids[1].ival - n.kids[0].ival
+      if trips >= 2 and trips <= 16 and node_count(body, 0) <= 60: header = "_Pragma(\"GCC unroll 16\") " + header
     div = versioned(&g, n, header, cn, ta, tb, step, before, &lp)
   close(&g)
   let ends = ends_of(g, div, lp.cont)
