@@ -1,0 +1,66 @@
+# attack: lookups fetched ahead where the map and list come from different places: a generic function's map parameter, two maps looked up in one body, nested loops (both fetched), a key copied to another name first (not fetched ahead), a closure that reads the map while the loop runs, a task's own map, and a list that is a let of literals
+# expect: output 300000 300000 | 150000 300000 | 40 | 75000 | 225000 | 150000 | 3
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn hits[V](m: {Int: V}, ks: [Int]) -> Int:
+  var n = 0
+  for k in ks:
+    if k in m: n += 1
+  return n
+
+fn task_side(seed: Int, own out: Chan[Int]):
+  var m: {Int: Int} = {}
+  var ks: [Int] = []
+  var x = seed
+  for i in 0..300000:
+    x = lcg(x)
+    m[x >> 24] = 1
+    if i % 2 == 0: ks.push(x >> 24)
+  var s = 0
+  for k in ks: s += m.get(k, 0)
+  out.send(s)
+
+fn main():
+  var a: {Int: Int} = {}
+  var b: {Int: Str} = {}
+  var x = 13
+  var keys: [Int] = []
+  for i in 0..300000:
+    x = lcg(x)
+    a[x >> 24] = i
+    if i % 2 == 0: b[x >> 24] = "v"
+    keys.push(x >> 24)
+  let n1 = hits(a, keys)
+  let n2 = hits(b, keys) + n1 / 2
+  var both = 0
+  var only = 0
+  for k in keys:
+    if k in a and k in b: both += 1
+    if a.get(k, -1) >= 0: only += 1
+  var outer: [Int] = []
+  for i in 0..20: outer.push(keys[i * 7])
+  var nested = 0
+  for k in outer:
+    for j in keys:
+      if j == k and j in a: nested += 1
+    if k in a: nested += 1
+  var shadow = 0
+  for k in keys:
+    let j = k
+    if j in a: shadow += 1
+  shadow = shadow / 4
+  let look = fn(k: Int) => a.get(k, 0)
+  var via = 0
+  for k in keys:
+    if k in a: via += 1
+    if look(k) < 0: via = -1
+  via = via * 3 / 4
+  let out: Chan[Int] = chan(1)
+  spawn task_side(29, out)
+  let ts = out.recv() else -1
+  let lit = [keys[0], keys[1], -1, keys[2]]
+  var lc = 0
+  for k in lit:
+    if k in a: lc += 1
+  print("{n1} {n2} | {both} {only} | {nested} | {shadow} | {via} | {ts} | {lc}")

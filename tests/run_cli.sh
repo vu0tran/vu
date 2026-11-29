@@ -117,6 +117,13 @@ out=$($VU check --checks "$work/soa.vu" 2>&1); rc=$?
 [ $rc -eq 0 ] && echo "$out" | grep -q "soa.vu:1: \[P\] lists: a list per field" && ! echo "$out" | grep -q "\[Q\]"
 check "check --checks: names the structs whose lists are a list per field (not one whose loop reads every field)" $? "rc=$rc out=[$out]"
 
+# --checks says which loops fetch their map lookups ahead (each_prefetch, c4_stmt.vu): the targeted
+# tests' loops that only look keys up, and none of those that change the map
+out=$($VU check --checks targeted/1070_prefetch_order.vu 2>&1); rc=$?
+out2=$($VU check --checks targeted/1073_prefetch_changed.vu 2>&1)
+[ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'lookups in . fetched 16 keys ahead')" -eq 5 ] && ! echo "$out2" | grep -q "fetched"
+check "check --checks: names the loops whose map lookups are fetched ahead (none that change the map)" $? "rc=$rc out=[$out] out2=[$out2]"
+
 printf 'fn main(os: Os) throws:\n  let s = os.read_stdin()?\n  print("{s.len}")\n' > "$work/rd.vu"
 out=$(head -c 200000 /dev/zero | $VU run "$work/rd.vu" 2>&1); rc=$?
 [ $rc -eq 0 ] && [ "$out" = "200000" ]; check "os.read_stdin(): all of standard input" $? "rc=$rc out=[$out]"

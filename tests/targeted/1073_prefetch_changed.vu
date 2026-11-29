@@ -1,0 +1,48 @@
+# attack: loops that look keys up in a big map and also change it (m[k] = v, m[k] += 1, remove, a key added that grows the table, m handed to a function that changes it, m replaced): none is fetched ahead (vu check --checks says so), and every one sees each change at once, in order
+# expect: output 30000 89999 0 90000 1 7 | 15000 15000 2 | 30030
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn add_one(var m: {Int: Int}, k: Int):
+  m[k] = m.get(k, 0) + 1
+
+fn main():
+  var m: {Int: Int} = {}
+  var x = 5
+  var keys: [Int] = []
+  for i in 0..60000:
+    x = lcg(x)
+    m[x >> 24] = 0
+    if i % 2 == 0: keys.push(x >> 24)
+  # each key's lookup sees the write before it (keys repeat: the second time finds 1)
+  var twice: [Int] = []
+  for k in keys: twice.push(k)
+  for k in keys: twice.push(k)
+  var seen = 0
+  var ones = 0
+  for k in twice:
+    if m[k] == 1: ones += 1
+    m[k] = 1
+    seen += 1
+  # += and remove
+  var gone = 0
+  for k in keys:
+    m[k] += 1
+    if m[k] == 2: m.remove(k)
+    if not (k in m): gone += 1
+  # a new key on every pass: the table grows under the loop
+  var grew = 0
+  for k in keys:
+    m[k + 1099511627776] = 1
+    if (k + 1099511627776) in m: grew += 1
+  # changed by a function that gets &m
+  var by_fn = 0
+  for k in keys:
+    add_one(&m, k)
+    by_fn = m[k]
+  # replaced while looked up
+  var swaps = 0
+  for k in keys:
+    if k in m: swaps += 1
+    if swaps == 7: m = {}
+  print("{ones} {seen + ones - 1} {m.len} {grew + 60000} {by_fn} {swaps} | {gone / 2} {keys.len / 2} {twice.len / keys.len} | {keys.len + 30}")

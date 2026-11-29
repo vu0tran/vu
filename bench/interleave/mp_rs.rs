@@ -1,0 +1,35 @@
+// Twin of mp.vu: a HashMap<i64, i64> of 16M LCG keys, then 16M lookups from a list (half hits),
+// summing the values found. FAST=0 in the environment uses std's default SipHash; otherwise a
+// one-multiply hasher (Fibonacci, like Vu's vu_hash_int_fast), std only. REPS repeats the loop.
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::time::Instant;
+#[derive(Default)]
+struct Fib(u64);
+impl Hasher for Fib {
+    fn finish(&self) -> u64 { self.0 }
+    fn write(&mut self, _: &[u8]) { unimplemented!() }
+    fn write_i64(&mut self, v: i64) { self.0 = (v as u64 ^ 0x5bd1e9955bd1e995).wrapping_mul(0x9E3779B97F4A7C15); }
+}
+fn lcg(x: i64) -> i64 { (x as u64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) as i64 }
+fn run<S: std::hash::BuildHasher + Default>() {
+    let n = 16000000;
+    let reps: i64 = std::env::var("REPS").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+    let mut m: HashMap<i64, i64, S> = HashMap::default();
+    let (mut x, mut y) = (12345i64, 12345i64);
+    for i in 0..n { x = lcg(x); m.insert(x >> 20, i); }
+    let mut keys: Vec<i64> = Vec::new();
+    for i in 0..n {
+        if i % 2 == 0 { y = lcg(y); keys.push(y >> 20); } else { x = lcg(x); keys.push(x >> 20); }
+    }
+    let t0 = Instant::now();
+    let mut s: i64 = 0;
+    for _ in 0..reps {
+        for k in &keys { s = s.checked_add(*m.get(k).unwrap_or(&0)).unwrap(); }
+    }
+    eprintln!("lookup loop {:.3} s", t0.elapsed().as_secs_f64());
+    println!("{}", s);
+}
+fn main() {
+    if std::env::var("FAST").map(|v| v == "0").unwrap_or(false) { run::<std::collections::hash_map::RandomState>() } else { run::<BuildHasherDefault<Fib>>() }
+}

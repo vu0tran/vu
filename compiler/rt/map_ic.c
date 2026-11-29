@@ -148,6 +148,27 @@ static inline @@VC@@ *vu_mfindv_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
     int64_t e = vu_mfindx_@@M@@(m, k);
     return e < 0 ? NULL : &m->ents[e].val;
 }
+/* Starts fetching what a lookup of k will read first, so that a loop looking up a list's keys one
+   after another (codegen's each_prefetch, c4_stmt.vu) has several cache misses in flight instead of
+   one: the control bytes and the first bucket of its probe, or a dense map's bucket and bit word.
+   Only a hint: it reads nothing but m's header, and a prefetch never faults. The loop calls it only
+   when vu_mpf_big said, before it started, that m's buckets take at least VU_PF_BYTES: a smaller
+   table is mostly in cache, where the extra hash costs time (bench/interleave/NOTES.md). */
+#ifndef VU_PF_BYTES
+#define VU_PF_BYTES (8 << 20)
+#endif
+static inline bool vu_mpf_big_@@M@@(const @@M@@ *m) { return (uint64_t)m->nidx * sizeof(ME_@@M@@) >= (uint64_t)VU_PF_BYTES; }
+static inline void vu_mpf_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
+    if (m->dmode & 1) {
+        uint64_t o = (uint64_t)(int64_t)*k - (uint64_t)m->dbase;
+        if (o < (uint64_t)m->nidx) { __builtin_prefetch(&m->bits[2 * (o >> 6)]); __builtin_prefetch(vu_mdv_@@M@@(m, o)); }
+        return;
+    }
+    if (!m->nidx) return;
+    uint64_t pos = vu_mhash_@@M@@(m, k) & (uint64_t)(m->nidx - 1);
+    __builtin_prefetch(m->ctrl + pos);
+    __builtin_prefetch(&m->ents[pos]);
+}
 /* An empty bucket for hash h (and how many groups the probe read, in *groups) */
 static inline uint64_t vu_mfree_@@M@@(const @@M@@ *m, uint64_t h, int64_t *groups) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;

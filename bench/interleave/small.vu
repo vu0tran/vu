@@ -1,0 +1,24 @@
+# The cost of fetching ahead where it can't help: a map small enough for the cache (SIZE keys,
+# default 20000), looked up from a list of 100000 of its keys (in the order they were added), 200 times. Compare with the compiler before
+# prefetching (build.sh's out/vuc_old).
+fn main(os: Os):
+    var size = 20000
+    if os.env("SIZE") != "": size = int(os.env("SIZE")) else 20000
+    var m: {Int: Int} = {}
+    var x = 12345
+    for i in 0..size:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        m[x >> 20] = i
+    var keys: [Int] = []
+    var y = 12345
+    for i in 0..100000:
+        y = y *% 6364136223846793005 +% 1442695040888963407
+        if i % size == 0: y = 12345
+        keys.push(y >> 20)
+    let t0 = os.clock()
+    var s = 0
+    for _ in 0..200:
+        for k in keys:
+            if k in m: s += m[k]
+    eprint("lookup loop {os.clock() - t0:.3} s")
+    print("{s}")

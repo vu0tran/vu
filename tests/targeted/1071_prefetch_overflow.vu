@@ -1,0 +1,18 @@
+# attack: an accumulator of values looked up in a big map (fetched ahead) that overflows partway through the list: it must stop with the overflow message at that key, as the plain loop does
+# expect: panic integer overflow
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn main():
+  var m: {Int: Int} = {}
+  var x = 3
+  var keys: [Int] = []
+  for i in 0..300000:
+    x = lcg(x)
+    m[x >> 24] = i
+    keys.push(x >> 24)
+  m[keys[250000]] = 4611686018427387904
+  m[keys[250001]] = 4611686018427387904
+  var s = 0
+  for k in keys: s += m[k]
+  print("not reached {s}")

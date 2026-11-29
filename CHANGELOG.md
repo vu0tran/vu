@@ -5259,3 +5259,44 @@ pool-mode run once got "Invalid argument" from connect under load and passed alo
 Not done: `share()` is still impure (deterministic, but a candidate making one would show `vu_sh*` in
 its C anyway); making vtsc's checker state cacheable needs its reads to stop going through tables that
 are written while checking, which this doesn't attempt.
+
+## Map lookups fetched ahead (branch idea-interleave, prototype)
+
+A loop over a list of Ints that looks each element up in a big Int-key map waits on one lookup's
+cache misses at a time. Hand-written C first (bench/interleave/NOTES.md, M1 Max, medians of 5 runs,
+loaded machine, identical output): in a 10M-node random BST, 2M lookups, AMAC interleaving with 16
+searches in flight took 0.387 s against 1.816 s for the plain loop (4.7x) and 1.732 s for a Rust
+twin (4.5x); in a 16M-key `{Int: Int}` map, 48M random lookups, prefetching the probe 16 keys ahead
+took 0.484 s against 0.753 s (1.56x; 1.78x in a quieter run), and 1.48x over Rust's std HashMap
+with a one-multiply hasher (0.718 s). The map gains less because its lookups are one or two misses
+the core already overlaps a little; a tree search is 46 dependent ones.
+
+The compiler now does the map half (each_prefetch in c4_stmt.vu, vu_mpf in rt/map_ic.c and
+map_io.c): `for k in xs:` whose body looks k up (`m[k]`, `k in m`, `m.get(k, d)`) in an Int-key
+map variable it names nowhere else gets two copies, chosen before the loop by whether m's table
+takes at least 8 MB; the big-map copy starts the lookup of xs[i + 16] after reading xs[i]. The loop
+runs in the same order with the same lookups (a prefetch never faults), so breaks and other effects
+are unaffected. `vu check --checks` notes it. bench/interleave/mp.vu: 0.482 s, the hand version's
+time. Cost where it can't help (bench/interleave/small.vu, cache-resident maps of 20,000 and
+100,000 keys, 2 ns a lookup): 9-10% slower and 7 more instructions a lookup, from clang's register
+allocation around the second copy (the prefetch doesn't run there); from 300,000 keys (8 MB) it is
+1.25x faster, at 1M keys 1.8x. Whole programs (bench/design/pf_map.vu, 8 x 16M lookups, against
+pf_map.rs): Vu 2.95 s, Rust 2.66 s: the lookups are faster, the 16M inserts that build the map are
+about twice Rust's time (not looked at). Not measured on Linux.
+
+Attack rounds. Round 1 (1070-1074, `tests/run_cli.sh`'s --checks check): order of pushed results,
+continue and break partway, lists shorter than and around the distance ahead, empty lists, dense
+and values-only maps, a Str-valued map (the owned-value template), maps as parameters, `var`
+parameters and generic `{Int: V}`, two maps in one body, nested loops, a closure reading the map, a
+task's own map, an accumulator that overflows (the same panic), a missing key with m[k] (the same
+panic), and maps changed in the loop (=, +=, remove, growth, `&m` to a function, replaced): those
+aren't transformed and see each change. Found: nothing wrong in the output, but the tests' maps (up
+to 100,000 keys) were below the size rule once it moved to 8 MB, so they no longer exercised the
+prefetching copy; round 2 made them 300,000 keys and checked, with a counter added to the emitted
+C, that the prefetch runs (280K-7M calls per test). Round 2 found nothing else. All five pass
+`tests/try.sh` (ASan/UBSan, same output, no C warnings) and 105 map/loop/dense/each/version
+targeted tests pass with the change.
+
+Not done: the tree half (designed in the notes: a slot state machine for a user's pointer-following
+search, as a tried copy with the plain loop as fallback, so overflow and panics stay in order), keys
+computed from the element, struct lists, Str keys, range loops.

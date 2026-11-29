@@ -194,6 +194,9 @@ fn stmts(var g: G, b: Node) -> Bool:
     if not g.par_on: emit(&g, "VU_AT({st.line});")
     hoist_tries(&g, st)
     div = stmt(&g, st)
+    if g.pf_lets.len > 0 and st.id in g.pf_lets:
+      let spec = g.pf_lets[st.id] + ""
+      emit_prefetch(&g, spec)
     g.src_line = outer
   g.rest.pop()
   return div
@@ -3630,10 +3633,119 @@ fn each_as_range(var g: G, n: Node) -> Bool:
   # unchecked in every copy, also when the loop isn't versioned (a closure called in it)
   let ixid = r.kids[2].kids[0].kids[0].id
   g.plain_idx[ixid] = "*"
-  s_range(&g, r)
+  # (lookups of the elements in big Int-key maps: fetched ahead, each_prefetch)
+  let ltid = r.kids[2].kids[0].id
+  let pf = each_prefetch(&g, n.kids[1], n.name, et)
+  if pf == "": s_range(&g, r)
+  elif g.pf_copy > 0 or g.vdepth >= VMAX_DEPTH:
+    # (inside a loop already copied for its own prefetches: one copy, each prefetch behind its flag)
+    g.pf_lets[ltid] = ln + " " + cv + pf
+    s_range(&g, r)
+    g.pf_lets.remove(ltid)
+  else:
+    # two copies, chosen before the loop by whether a map is big: the one that fetches ahead, and
+    # the loop as it always was (a flag tested on every pass, false, still cost small maps' loops
+    # 15% more time: bench/interleave/NOTES.md)
+    let ws = pf.split(" ")
+    var flags: [Str] = []
+    var j = 2
+    while j < ws.len:
+      flags.push(ws[j] + "")
+      j += 2
+    g.pf_lets[ltid] = ln + " " + cv + pf
+    let before = snapshot(g)
+    open(&g, "if (" + join(flags, " || ") + ") {{")
+    g.pf_copy += 1
+    s_range(&g, r)
+    g.pf_copy -= 1
+    close(&g)
+    g.pf_lets.remove(ltid)
+    restore(&g, before)
+    open(&g, "else {{")
+    g.rep_mute += 1
+    s_range(&g, r)
+    g.rep_mute -= 1
+    close(&g)
   g.plain_idx.remove(ixid)
   g.fn_lets.remove(n.name)
   return true
+
+# ---- lookups fetched ahead
+# A loop over a list of Ints whose body looks each element k up in a map (m[k], k in m, m.get(k, d))
+# waits for one lookup's cache misses before it starts the next: the next one needs the loop to get
+# there first, and a big map's table is far out of cache. So after `let k = xs[i]` the loop starts
+# fetching what the lookup of xs[i + PF_AHEAD] will read (vu_mpf in rt/map_ic.c: the probe's
+# control bytes and first bucket, or a dense map's bucket), and by the time it gets there the data
+# is in cache: several misses in flight instead of one. The loop runs as before, in order, with the
+# same lookups; a prefetch is a hint that can't fault and changes nothing, so this is correct for any
+# body (breaks, other effects). It is made only where it helps: m an Int-key map variable the body
+# names nowhere but in those lookups (a body that changes m, or hands it to anything, isn't), and
+# only when m's table takes at least VU_PF_BYTES, checked once before the loop, which picks one of two
+# copies (a smaller table is mostly in cache, and the extra hash on every pass made such loops up to
+# 45% slower).
+# Measured on bench/interleave/NOTES.md (16M keys, random lookups, M1): 1.8x at 16 keys ahead, 1.5x
+# at 8, 1.3x at 4; 32 is no better than 16.
+const PF_AHEAD = 16
+
+# " m1 f1 m2 f2" (at most two maps, each with the C flag, set before the loop, that says its table is
+# big enough), or "" when no map qualifies (et: the list's element type)
+fn each_prefetch(var g: G, body: Node, k: Str, et: Str) -> Str:
+  if et != "Int": return ""
+  var found: [Str] = []
+  var other: {Str: Bool} = {}
+  pf_scan(body, k, &found, &other, false)
+  var out = ""
+  var seen: {Str: Bool} = {}
+  for m in found:
+    if m in seen or m in other or seen.len >= 2: continue
+    let v = lookup(g, m)
+    if v < 0 or tkind(g, g.vars[v].ty) != "map" or map_key(g.vars[v].ty) != "Int": continue
+    seen[m] = true
+    let f = tmp(&g)
+    emit(&g, "bool " + f + " = vu_mpf_big_" + mg(g, g.vars[v].ty) + "(&" + var_lv(g, v) + ");")
+    out += " " + m + " " + f
+  return out
+
+# The maps e looks k up in (found), and every other name it mentions (other; all of them under a
+# target of an assignment, all: m[k] = v, m[k] += 1 change m)
+fn pf_scan(e: Node, k: Str, var found: [Str], var other: {Str: Bool}, all: Bool):
+  if not all:
+    if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[1].k == "name" and e.kids[1].name == k:
+      found.push(e.kids[0].name + "")
+      return
+    if e.k == "bin" and e.op == "in" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == k and e.kids[1].k == "name":
+      found.push(e.kids[1].name + "")
+      return
+    if e.k == "call" and e.kids.len == 3 and e.kids[0].k == "field" and e.kids[0].name == "get" and e.kids[0].kids[0].k == "name":
+      let a = e.kids[1]
+      if not a.flag and a.kids.len == 1 and a.kids[0].k == "name" and a.kids[0].name == k:
+        found.push(e.kids[0].kids[0].name + "")
+        pf_scan(e.kids[2], k, &found, &other, false)
+        return
+    if e.k == "assign":
+      pf_scan(e.kids[0], k, &found, &other, true)
+      for i in 1..e.kids.len: pf_scan(e.kids[i], k, &found, &other, false)
+      return
+  if e.k == "name": other[e.name] = true
+  for x in e.kids: pf_scan(x, k, &found, &other, all)
+
+# The prefetches after `let k = xs[i]` (spec: "xs i m1 m2", from each_as_range)
+fn emit_prefetch(var g: G, spec: Str):
+  let ws = spec.split(" ")
+  let lv = lookup(g, ws[0])
+  let cv = lookup(g, ws[1])
+  if lv < 0 or cv < 0: return
+  let xs = var_lv(g, lv)
+  let i = var_lv(g, cv)
+  var j = 2
+  while j + 1 < ws.len:
+    let mv = lookup(g, ws[j])
+    if mv >= 0:
+      var cond = i + " + {PF_AHEAD} < (" + xs + ").len"
+      if ws.len > 4: cond = ws[j + 1] + " && " + cond   # (one map's copy: its flag is known true)
+      emit(&g, "if (" + cond + ") vu_mpf_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", &(" + xs + ").data[" + i + " + {PF_AHEAD}]);")
+      rep_note(&g, "lookups in " + ws[j] + " fetched {PF_AHEAD} keys ahead")
+    j += 2
 
 # whether e uses name
 fn names_node(e: Node, name: Str) -> Bool:

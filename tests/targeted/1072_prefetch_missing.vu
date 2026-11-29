@@ -1,0 +1,35 @@
+# attack: keys missing from a big map (fetched ahead): m.get(k, d) gives d, k in m is false, a Str-valued map (the owned-value template) and a map passed as a parameter and as a var parameter, and finally m[k] of a missing key, which must stop with the usual message
+# expect: panic key not found
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn count_in(m: {Int: Str}, ks: [Int]) -> Int:
+  var n = 0
+  for k in ks:
+    if k in m: n += m[k].len
+  return n
+
+fn mark(var m: {Int: Int}, ks: [Int]) -> Int:
+  var n = 0
+  for k in ks: n += m.get(k, -1)
+  m[-5] = n
+  return n
+
+fn main():
+  var m: {Int: Int} = {}
+  var names: {Int: Str} = {}
+  var x = 11
+  var keys: [Int] = []
+  for i in 0..300000:
+    x = lcg(x)
+    m[x >> 24] = i % 7
+    names[x >> 24] = "n{i % 100}"
+    keys.push(x >> 24)
+  var probe: [Int] = []
+  for i in 0..300000:
+    if i % 2 == 0: probe.push(keys[i])
+    else: probe.push(-i)
+  print("{count_in(names, probe)} {mark(&m, probe)} {m[-5]}")
+  var s = 0
+  for k in probe: s += m[k]
+  print("not reached {s}")
