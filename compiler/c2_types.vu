@@ -246,6 +246,9 @@ type G:
   nc_keys: {Str: Int} = {}     # function and its arguments' ranges -> its copy in nc_fns
   const_ival: {Str: Int} = {}  # const NAME = <Int literal>: its value
   mag_acc: {Int: Str} = {}     # sums in a tried loop: assignment node -> its largest-term variable
+  len_spec: {Str: Str} = {}    # function -> the list parameter it has a copy for one length of (len_prepare)
+  len_val: {Str: Int} = {}     # and that length
+  const_len: {Str: Int} = {}   # generating such a copy: parameter -> its length
   str_consts: {Str: Node} = {} # const NAME = "text": the literal it stands for, inlined where it's used
   # vu check --checks: the checks left on every pass of each loop (rep_check, in c4_stmt.vu)
   rep_on: Bool = false

@@ -731,6 +731,7 @@ fn repeat(var g: G, e: Node, expect: Str) -> CT:
 fn g_field(var g: G, e: Node) -> CT:
   if e.name == "len" and e.kids[0].k == "name":
     let v = lookup(g, e.kids[0].name)
+    if v >= 0 and g.vars[v].kind == "param" and e.kids[0].name in g.const_len: return CT("((int64_t){g.const_len[e.kids[0].name]})", "Int")
     if v >= 0 and tkind(g, g.vars[v].ty) == "list" and has_frozen(g, v, "part"):
       return CT("vu_len((" + var_lv(g, v) + ").len)", "Int")
   let b = bw_begin(&g, e.kids[0], "")
