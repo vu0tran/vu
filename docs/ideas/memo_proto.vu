@@ -1,0 +1,66 @@
+# Prototype of a cross-run memo for one pure Str -> Str function, written by hand the way the
+# compiler would emit it for `@cache fn slow_upper(text: Str) -> Str`. The body hash is what the
+# compiler would fill in: the hash of the function's generated C and of every function it calls.
+const SLOWN = 2000
+
+fn slow_upper(text: Str) -> Str:
+  var out = text
+  for k in 0..SLOWN:
+    out = (text + "{k}").upper()
+  return out
+
+fn cache_dir(os: Os) -> Str:
+  var base = os.env("XDG_CACHE_HOME")
+  if base == "":
+    let home = os.env("HOME")
+    if home == "": return ""
+    base = home + "/.cache"
+  return base + "/vu-memo"
+
+# Key: compiler version, the function's body hash, its name, and the argument's bytes, each
+# length-prefixed so no two different inputs give the same string before hashing.
+fn memo_key(fname: Str, body: Str, arg: Str) -> Str:
+  let pre = "vu-memo1 vuc=proto fn={fname.len}:{fname} body={body.len}:{body} a0={arg.len}:"
+  return sha256(pre + arg).hex()
+
+# Record: "vumemo1 KEY LEN\n" + result, checked whole on load (the key repeated, the length).
+fn memo_load(fs: Fs, dir: Str, key: Str) -> Str?:
+  let data = fs.read(dir + "/" + key[0..2] + "/" + key) else return nil
+  let nl = data.find("\n")
+  if nl < 0: return nil
+  let head = data[0..nl].split(" ")
+  if head.len != 3 or head[0] != "vumemo1" or head[1] != key: return nil
+  let n = int(head[2]) else return nil
+  if n != data.len - nl - 1: return nil
+  return data[nl + 1..data.len]
+
+# Written beside the record and renamed into place: a concurrent reader sees the old record, the
+# new one, or none, never half of one. Two writers of one key write the same bytes (purity).
+fn memo_store(fs: Fs, os: Os, dir: Str, key: Str, val: Str):
+  let sub = dir + "/" + key[0..2]
+  fs.mkdir(sub) else return
+  let tmp = sub + "/" + key + ".tmp{os.clock()}"
+  fs.write(tmp, "vumemo1 {key} {val.len}\n" + val) else return
+  var moved = true
+  fs.rename(tmp, sub + "/" + key) else moved = false
+  if not moved: fs.remove(tmp) else 0
+
+fn slow_upper_cached(fs: Fs, os: Os, text: Str) -> Str:
+  let dir = cache_dir(os)
+  if dir == "" or os.env("VU_MEMO") == "0": return slow_upper(text)
+  let key = memo_key("slow_upper", "BODYHASH-v1-{SLOWN}", text)
+  let hit = memo_load(fs, dir, key)
+  if hit != nil: return hit else ""
+  let v = slow_upper(text)
+  memo_store(fs, os, dir, key, v)
+  return v
+
+fn main(fs: Fs, os: Os):
+  let t0 = os.clock()
+  var total = 0
+  for i in 0..50:
+    var arg = ""
+    for k in 0..200: arg = arg + "file number {i} "
+    let r = slow_upper_cached(fs, os, arg)
+    total = total + r.len
+  print("{total} {int((os.clock() - t0) * 1000.0)} ms")
