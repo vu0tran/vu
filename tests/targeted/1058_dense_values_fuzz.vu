@@ -1,0 +1,66 @@
+# attack: random operations on {Int: Int} maps whose new keys mostly come in increasing order (ids handed out, by 1, 2 or 3, from below 0 or near 1 << 40), with out-of-order keys rare or never, jumps far ahead (too sparse: hashed again), the largest key removed, the oldest retired, and updates, slot increments, removes, lookups and get-with-default in between; the order is checked every 500 operations and after the run against a Python dict model
+# expect: output 4277518301413519682
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn digest(m: {Int: Int}) -> Int:
+  var h = 0
+  for k, v in m:
+    h = mix(mix(h, k), v)
+  return h
+
+fn next(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s >>> 1
+
+fn run(seed: Int, n: Int, mode: Int) -> Int:
+  var s = seed
+  var m: {Int: Int} = {}
+  var acc = 0
+  let step = 1 + mode % 3
+  var start = 0
+  if mode == 3: start = -5000
+  if mode == 4: start = 1 << 40
+  var hi = start
+  var lo = start
+  for i in 0..n:
+    let r = next(&s)
+    let x = next(&s)
+    let op = r % 20
+    if op < 8:
+      m[hi] = i
+      hi += step
+    elif op == 8:
+      # out of order: never in mode 0, rarely in the others
+      if mode != 0 and x % 50 == 0: m[lo + x % (hi - lo + 1)] = -i
+      else:
+        m[hi] = i
+        hi += step
+    elif op == 9:
+      if mode == 5 and x % 40 == 0:
+        hi += 1 << 20
+        m[hi] = i
+    elif op < 12:
+      if m.remove(hi - step): acc = mix(acc, 3)
+    elif op < 14:
+      if m.remove(lo): acc = mix(acc, 5)
+      lo += step
+    elif op == 14:
+      if m.remove(lo + x % (hi - lo + 1)): acc = mix(acc, 7)
+    elif op == 15: m[lo + x % (hi - lo + 1)] = m.get(lo + x % (hi - lo + 1), 0) + 1
+    elif op == 16:
+      let k = lo + x % (hi - lo + 1)
+      if k in m: m[k] = i
+    elif op == 17:
+      let k = lo + x % (hi - lo + 1)
+      if k in m: acc = mix(acc, m[k])
+    else: acc = mix(acc, m.get(lo + x % (hi - lo + 1), -7))
+    if lo > hi: lo = hi
+    if i % 500 == 499: acc = mix(acc, digest(m))
+  return mix(mix(acc, m.len), digest(m))
+
+fn main():
+  var h = 0
+  for mode in 0..6:
+    for seed in 1..6: h = mix(h, run(seed, 6000, mode))
+  print("{h}")

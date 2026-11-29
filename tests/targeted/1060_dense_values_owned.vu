@@ -1,0 +1,105 @@
+# attack: values-only maps of owned values ({Int: Str}, {Int: [Int]}, {Int: Item} with a Str and a list inside): replaced, removed, changed in place through for k, var v and m[k].push, the largest removed and put back, then carried through the switch to keys and order (an out-of-order key) and on to a hash table (a far key), with the sanitizers' leak and use-after-free checks; and plain values of other sizes (Byte, Bool, Float, a small struct) in the same layout; checked against a Python model
+# expect: output 1728034960475763943
+type Item:
+  name: Str
+  xs: [Int]
+
+type P:
+  a: Int
+  b: Byte
+
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn strs(n: Int, out_of_order: Int, far: Bool) -> Int:
+  var m: {Int: Str} = {}
+  for i in 0..n: m[i] = "s{i}"
+  for i in 0..n / 3: m[i * 3] = "r{i}"
+  for i in 0..n / 5: m.remove(i * 5 + 1)
+  m.remove(n - 1)
+  m[n - 1] = "back"
+  for k, var v in m:
+    if k % 7 == 0: v = v + "+"
+  if out_of_order >= 0: m[out_of_order] = "ooo"
+  if far: m[1 << 50] = "far"
+  m[n + 2] = "end"
+  var h = mix(0, m.len)
+  for k, v in m: h = mix(mix(h, k), v.len)
+  h = mix(h, (m.get(3, "?")).len)
+  return h
+
+fn lists(n: Int, out_of_order: Int, far: Bool) -> Int:
+  var m: {Int: [Int]} = {}
+  for i in 0..n: m[i] = [i, i * 2]
+  for i in 0..n / 4: m[i * 4].push(-i)
+  for i in 0..n / 6: m.remove(i * 6 + 2)
+  for i in 0..n / 8: m[i * 8 + 1] = []
+  if out_of_order >= 0: m[out_of_order] = [7, 7, 7]
+  if far: m[-(1 << 50)] = [1]
+  for k, var v in m:
+    if k % 5 == 0: v.push(k)
+  var h = mix(0, m.len)
+  for k, v in m:
+    h = mix(h, k)
+    for x in v: h = mix(h, x)
+  return h
+
+fn items(n: Int, out_of_order: Int, far: Bool) -> Int:
+  var m: {Int: Item} = {}
+  for i in 0..n: m[i + 10] = Item("i{i}", [i])
+  for i in 0..n / 3: m[i * 3 + 10].xs.push(i)
+  for i in 0..n / 4: m.remove(i * 4 + 11)
+  m.remove(n + 9)
+  m[n + 9] = Item("top", [])
+  for i in 0..n / 5: m[i * 5 + 10] = Item("new{i}", [1, 2])
+  if out_of_order >= 0: m[out_of_order] = Item("ooo", [])
+  if far: m[1 << 45] = Item("far", [9])
+  var h = mix(0, m.len)
+  for k, v in m:
+    h = mix(mix(h, k), v.name.len)
+    for x in v.xs: h = mix(h, x)
+  return h
+
+fn plain(n: Int) -> Int:
+  var bs: {Int: Byte} = {}
+  var fl: {Int: Bool} = {}
+  var fs: {Int: Float} = {}
+  var ps: {Int: P} = {}
+  var ks: {Byte: Int} = {}
+  for i in 0..n:
+    bs[i] = byte(i % 256)
+    fl[i] = i % 3 == 0
+    fs[i] = float(i) * 0.5
+    ps[i] = P(i * 3, byte(i % 7))
+  for i in 0..256: ks[byte(i)] = i * 2
+  for i in 0..n / 2: bs.remove(i * 2)
+  fl.remove(n - 1)
+  fl[n - 1] = true
+  fs[n / 2] = -1.0
+  ps.remove(n / 3)
+  ps[n / 3] = P(-1, byte(9))
+  ks.remove(byte(255))
+  ks[byte(255)] = 1
+  ks.remove(byte(100))
+  ks[byte(100)] = 5
+  var h = 0
+  for k, v in bs: h = mix(mix(h, k), int(v))
+  for k, v in fl:
+    if v: h = mix(h, k)
+  var fsum = 0.0
+  for k, v in fs: fsum = fsum + v * float(k % 10)
+  h = mix(h, int(fsum))
+  for k, v in ps: h = mix(mix(mix(h, k), v.a), int(v.b))
+  for k, v in ks: h = mix(mix(h, int(k)), v)
+  return mix(h, bs.len + fl.len + fs.len + ps.len + ks.len)
+
+fn main():
+  var h = 0
+  for n in [8, 9, 30, 200, 2000]:
+    for o in [-1, 0, n / 2]:
+      for far in [false, true]:
+        h = mix(h, strs(n, o, far))
+        h = mix(h, lists(n, o, far))
+        h = mix(h, items(n, o, far))
+    h = mix(h, plain(n))
+  print("{h}")

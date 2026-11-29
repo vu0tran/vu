@@ -31,6 +31,7 @@ BENCH = {
     "json": (["100000"], None),
     "fasta": (["5000000"], None),
     "intmap": (["2000000"], None),
+    "idmap": (["2000000"], None),
     "textops": (["{IN}/rows.csv"], None),
 }
 names = a.names or list(BENCH)

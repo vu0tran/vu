@@ -1354,9 +1354,9 @@ fn build(var g: G, items: [Node]) -> Str:
       out.push("typedef struct vu_sh_" + sm + " vu_sh_" + sm + ";")
     elif tk == "map":
       let m = mg(g, t)
-      # (an Int, Byte or Bool key: the dense layout's bits, its range and the most keys held, rt/map_ic.c)
+      # (an Int, Byte or Bool key: the dense layouts' bits, value places, range and the most keys held, rt/map_ic.c)
       if map_key(t) == "Str": out.push("typedef struct ME_" + m + " ME_" + m + "; typedef struct {{ ME_" + m + " *ents; int64_t nents, cap, live; uint32_t *idx; uint8_t *ctrl; uint32_t *ord; int64_t nidx, grow; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; }} " + m + ";")
-      else: out.push("typedef struct ME_" + m + " ME_" + m + "; typedef struct {{ ME_" + m + " *ents; int64_t nents, cap, live; uint32_t *idx; uint8_t *ctrl; uint32_t *ord; int64_t nidx, grow; uint64_t *bits; int64_t dbase, dlo, dhi, dpeak, dnext; uint8_t dmode; bool sip; }} " + m + ";")
+      else: out.push("typedef struct ME_" + m + " ME_" + m + "; typedef struct {{ ME_" + m + " *ents; int64_t nents, cap, live; uint32_t *idx; uint8_t *ctrl; uint32_t *ord; int64_t nidx, grow; uint64_t *bits; uint8_t *dval; int64_t dbase, dlo, dhi, dpeak, dnext, dstep; uint8_t dmode; bool sip; }} " + m + ";")
   # Plain-data types first (they contain only each other), each followed by its optional when that's
   # kept in place, which the other types may hold.
   var plain_opts: {Str: [Str]} = {}

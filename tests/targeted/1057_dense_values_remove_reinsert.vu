@@ -1,0 +1,86 @@
+# attack: removes and reinserts in maps whose keys came in increasing order: the largest key popped and pushed again (a stack), the top k keys removed then a lower one put back (k across the 1024-bucket limit on looking ahead), everything removed then added again upward and downward, the oldest keys retired while new ones are appended (a queue), and a removed middle key put back; .len, in, get and the order checked against a Python dict model
+# expect: output 7561574750119467432
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn digest(m: {Int: Int}) -> Int:
+  var h = 0
+  for k, v in m:
+    h = mix(mix(h, k), v)
+  return h
+
+fn stack(n: Int) -> Int:
+  var m: {Int: Int} = {}
+  var top = 0
+  var h = 0
+  for i in 0..n:
+    if i % 3 == 2 and top > 0:
+      top -= 1
+      if m.remove(top): h = mix(h, top)
+    else:
+      m[top] = i
+      top += 1
+    if i % 97 == 0: h = mix(h, digest(m))
+  return mix(mix(h, m.len), digest(m))
+
+# the top k removed from the lowest up (so only the last one moves where keys may be), the lowest of them put back (a look ahead past k - 2 buckets), then key c removed and put back, then more appended
+fn drop_top(n: Int, k: Int, c: Int) -> Int:
+  var m: {Int: Int} = {}
+  for i in 0..n: m[i] = i * 3
+  for i in 0..k: m.remove(n - k + i)
+  m[n - k] = 77
+  m.remove(c)
+  m[c] = -1
+  for i in 0..5: m[n + i] = i
+  return mix(m.len, digest(m))
+
+fn refill(n: Int, up: Bool) -> Int:
+  var m: {Int: Int} = {}
+  for i in 0..n: m[i + 100] = i
+  for i in 0..n: m.remove(i + 100)
+  var h = mix(0, m.len)
+  for i in 0..n:
+    var k = i + 100
+    if not up: k = n + 99 - i
+    m[k] = i * 7
+  h = mix(h, m.get(100, -5))
+  return mix(mix(h, m.len), digest(m))
+
+fn queue(n: Int) -> Int:
+  var m: {Int: Int} = {}
+  var lo = 0
+  var hi = 0
+  var h = 0
+  for i in 0..n:
+    m[hi] = i
+    hi += 1
+    if i % 5 != 0:
+      if m.remove(lo): h = mix(h, 1)
+      lo += 1
+    if i % 211 == 0:
+      h = mix(h, digest(m))
+      h = mix(h, m.get(lo, -1))
+      if hi - 1 in m: h = mix(h, m[hi - 1])
+  return mix(mix(h, m.len), digest(m))
+
+fn middle(n: Int) -> Int:
+  var m: {Int: Int} = {}
+  for i in 0..n: m[i] = i
+  m.remove(n / 2)
+  m[n] = n
+  m[n / 2] = -1
+  m[n + 1] = n + 1
+  return mix(m.len, digest(m))
+
+fn main():
+  var h = 0
+  for n in [5, 8, 9, 100, 3000]: h = mix(h, stack(n))
+  for k in [0, 1, 2, 63, 64, 65, 1022, 1023, 1024, 1025, 1026, 1500]:
+    for c in [0, 1, 1999 - k - 1, 1999 - k - 2]:
+      h = mix(h, drop_top(2000, k, c))
+  for n in [7, 8, 9, 64, 65, 1000]:
+    h = mix(h, refill(n, true))
+    h = mix(h, refill(n, false))
+  h = mix(h, queue(20000))
+  for n in [8, 9, 100, 2000]: h = mix(h, middle(n))
+  print("{h}")

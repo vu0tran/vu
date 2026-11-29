@@ -1,0 +1,30 @@
+# idmap: a {Int: Int} map keyed by ids handed out in order: add N, look N random ids up (a third of
+# them past the last), update N/2, retire the oldest N/4, add N/2 more, and total what's left (in any
+# order).
+#   idmap 2000000
+fn next(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s >>> 33
+
+fn main():
+  let n = arg(1, 2000000)
+  var seed = 7
+  var m: {Int: Int} = {}
+  for i in 0..n: m[i] = next(&seed) % 1000
+  var hits = 0
+  for i in 0..n:
+    let k = next(&seed) % (n + n / 2)
+    if k in m: hits += m[k]
+  for i in 0..n / 2:
+    let k = next(&seed) % n
+    m[k] = m.get(k, 0) + 1
+  var removed = 0
+  for i in 0..n / 4:
+    if m.remove(i): removed += 1
+  for i in 0..n / 2: m[n + i] = i
+  var total = 0
+  var keys = 0
+  for k, v in m:
+    total += v
+    keys = keys ^ (k * 7919 + v)
+  print("{m.len} ids, {hits} hits, {removed} removed, total {total}, xor {keys}")

@@ -5118,3 +5118,78 @@ The rounds, honestly:
   a lookup (index, entry, key bytes); vu_str getting inline small strings (branch repr-small-str)
   would do that by itself, so it was left. Shared maps (`rt/smap.c`) still hash Str keys with SipHash
   always. Not measured on Linux; the full gate wasn't run here (CI was).
+
+
+## Dense maps: values only while keys come in order (branch repr-dense-values)
+
+A dense `{Int: V}` map (the section above) whose keys have all been added in increasing order now
+keeps only its values: key order is then insertion order, so the keys (bucket number + `dbase`)
+and the order list can go. That is the common case of ids handed out in order and
+`for i in 0..n: m[i] = ...`. It's a third layout in `compiler/rt/map_ic.c` and `map_io.c` (dmode 3):
+
+- **When.** The hashed map turns dense as before (`vu_mtodense`); if the live keys along its order
+  list increase and the key being added comes after them, it becomes values-only instead: `ents`
+  holds just the values, `ord` is freed, only the first bit word of each pair is kept. `nents` is one
+  past the last bucket that may hold a key; a new key at or past it keeps the order (inline, as the
+  dense layout's fresh insert is).
+- **Leaving.** A key before one the map holds (found by looking at the buckets between it and
+  `nents`, at most 1024 of them; further counts as "holds one"), or below `dbase`, rebuilds the keys
+  and the order list from the buckets in order (`vu_mvtoord`) and the map is the ordinary dense one
+  from then on. Removing the largest key lowers `nents`, so a stack (pop the top, push again) and a
+  queue (retire the oldest, append) stay values-only. Too sparse still means hashed for good.
+- **Lazy bookkeeping.** An in-order insert doesn't update the most-keys-held and largest-key fields
+  the sparsity rule reads; `vu_mvsync` recomputes them from `live` and `nents` before anything that
+  needs them or could lose them (growth, a remove, leaving the layout).
+- **Both dense layouts on one path.** The first version tested `dmode == 1` and then `dmode == 3`
+  on every lookup and insert, and intmap (which stays in the keyed dense layout: random keys) went
+  from 0.296G to 0.317G instructions. Now both keep the place of bucket 0's value and the bucket
+  stride (`dval`, `dstep`, two new struct fields), so a lookup is one `dmode & 1` test and the same
+  arithmetic in either; intmap back to 0.291G.
+- **Codegen.** Three small changes so generated C no longer reads `ents[e].val` or `&e->key` itself:
+  `if k in m:` with `m[k]` inside, and `.get(k, "")` for Str values, use `vu_mfindv` (the value's
+  place or NULL; every map template has it); a `for` loop over an Int, Byte or Bool keyed map calls
+  `vu_mentkv`, which copies the key out (computed from the bucket in the values-only layout) and
+  returns the value's place. Str-keyed loops are unchanged.
+
+Measured on the shared Apple-silicon Mac, median of 9 alternated runs, instructions from
+`/usr/bin/time -l`, outputs identical; `bench/lib/idmap` (new, with a Rust twin: 2M ids added in
+order, 2M random lookups, 1M updates, the oldest 0.5M retired, 1M more appended, a total):
+
+| | Vu before | Vu after | Rust FxHash | Rust std |
+|---|---|---|---|---|
+| idmap 2000000, instructions | 0.442G | 0.356G | 0.567G | 1.180G |
+| wall | 42.8 ms | 31.3 ms | 86.8 ms | 221.9 ms |
+| max RSS | 71.0 MB | 26.7 MB | 137.9 MB | 137.9 MB |
+| intmap 2000000, instructions | 0.293G | 0.291G | 0.342G | 0.913G |
+| wall | 61.0 ms | 61.4 ms | 94.2 ms | 224.5 ms |
+
+By phase (programs cut after each, instructions): the 2M in-order inserts 0.155G -> 0.097G (77 ->
+48 a key), the updates 0.039G -> 0.032G; lookups and the final loop are unchanged (the loop does a
+bit test a bucket either way). The prototype's 0.145G on intmap isn't reachable this way: intmap's
+keys are random, so it stays in the keyed layout. The rest of bench/lib and all of bench/mem: C
+identical except wordfreq, knucleotide, lines and textops (Str-keyed `if k in m` now through
+`vu_mfindv`), whose instructions are unchanged within 0.3% (wordfreq's median is bimodal, 3.60G or
+4.13G, for both binaries alike, as noted above).
+
+The rounds, honestly:
+- Measurement 1: the two-test dispatch cost intmap 7% (above); fixed by the shared value pointer.
+- Measurement 2: the in-order insert was 57 instructions with all of the dense layout's bookkeeping;
+  moving the largest-key and most-held updates out of it (`vu_mvsync`) made it 48.
+- Attacks (`tests/targeted/1056`-`1061`, expected values from Python models, all under `tests/try.sh`'s
+  sanitizers and in `run_quick.sh`'s pool mode; the tasks one also under ThreadSanitizer): an
+  out-of-order key at each of the first 300 inserts in eight ways (between keys, under the lowest,
+  below 0, just under the largest, far away, just after the largest, the largest removed and put
+  back, a middle one removed and put back); a stack, a queue, the top k removed upward and the lowest
+  put back with k across the 1024-bucket look-ahead, everything removed and refilled both ways; a
+  fuzzer over six id shapes; records from `from_json` keyed by id and written back with `to_json` in
+  map order; Str, list and struct values replaced, removed, changed in place and carried through
+  both switches, and Byte, Bool, Float and small-struct values; maps changed in another task and
+  built in `par` iterations. Counting the layout's events in instrumented builds showed each attack
+  reaching the paths it was written for (made, grown, left for keys, left for a table, a look-ahead
+  that kept and one that ended the layout, the top removed). Every dense-map test (1044-1050 and the
+  new ones) also passed built with `VU_DSPARSE` 1, 2, 64 and `VU_DMIN` 1, 2. Found nothing wrong.
+  `tests/memory/int_map_values.vu` checks 1M in-order ids stay near 8 MB resident (it reads /proc,
+  so it means something only on Linux: not run there by me).
+- Not done: a map could start values-only from its first key instead of at 8; a loop over a
+  values-only map still tests `dmode` and a bit for each bucket rather than skipping empty words.
+  Not measured on Linux.
