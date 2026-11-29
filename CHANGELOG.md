@@ -3546,16 +3546,16 @@ Option<Box>, Vec, Box<dyn Trait>), checks the outputs match, and prints all thre
 
 | benchmark | Vu before | Vu after | Rust |
 |---|---|---|---|
-| bt (binary-trees 18) | 0.61 s, 4.61G, 17.5 MB | 0.31 s, 3.50G, 17.5 MB | 1.79 s, 30.3G, 17.7 MB (arena: 0.23 s, 2.90G) |
-| bt at 20 (compare.sh's size) | 2.85 s, 20.6G, 65.6 MB | 1.42 s, 15.7G, 65.7 MB | 7.89 s, 136G (arena: 1.05 s, 13.0G, 53.7 MB) |
-| btp (the same, depths in a par loop) | 0.26 s, 9.47G | 0.08-0.09 s, 4.71G, 29 MB | 0.51-0.52 s, 30.3G (thread per depth) |
+| bt (binary-trees 18) | 0.61 s, 4.61G, 17.5 MB | 0.26 s, 3.12G, 17.5 MB | 1.79 s, 30.3G, 17.7 MB (arena: 0.23 s, 2.90G) |
+| bt at 20 (compare.sh's size) | 2.85 s, 20.6G, 65.6 MB | 1.17 s, 14.0G, 65.7 MB | 7.89 s, 136G (arena: 1.05 s, 13.0G, 53.7 MB) |
+| btp (the same, depths in a par loop) | 0.26 s, 9.47G | 0.08-0.09 s, 4.06G, 29 MB | 0.51-0.52 s, 30.3G (thread per depth) |
 | bst (200,000 keys, 5 rounds) | 0.42G, 7.0 MB | 0.41G, 5.6 MB | 0.78G, 7.1 MB (wall equal: memory latency) |
 | rows (2,000,000 mixed-field records) | 0.496G, 79.0 MB | 0.441G, 48.8 MB | 0.392G, 48.9 MB (wall equal) |
 | memo (3,000,000-slot [Int?]) | 0.07 s, 0.386G, 70.4 MB | 0.05 s, 0.314G, 49.3 MB | 0.04-0.05 s, 0.281G, 49.4 MB |
 | rays (nearest hit as Hit?) | 0.31 s, 5.24G | 0.28 s, 4.51G | 0.28-0.29 s, 4.84G |
 | shapes ([Shape] interface values) | 0.12 s, 1.91G | 0.04-0.06 s, 0.555G | 0.12-0.13 s, 1.92G |
 | clos (own fn closures in a list) | 0.11 s, 1.88G | 0.09 s, 1.54G | 0.10 s, 1.87G |
-| expr (enum trees built, folded, evaluated) | 0.32 s, 1.52G | 0.21 s, 1.25G | 0.59 s, 6.70G |
+| expr (enum trees built, folded, evaluated) | 0.32 s, 1.52G | 0.21 s, 1.19G | 0.59 s, 6.70G |
 | llist, recs | 0.43G, 2.97G | 0.43G, 2.98G | 1.76G, 7.06G |
 | grid ([[Int]] rebuilt) | 7.26G | 7.27G | 7.24G (wall equal within noise) |
 | points (plain structs, sort by key) | 0.20 s, 1.25G, 94.6 MB | the same | 0.10 s, 0.92G, 71.9 MB |
@@ -3592,6 +3592,27 @@ Kept, each its own commit:
   every 4,096 frees, so a worker dropping its own tree gave it away and took it back 1,024 nodes at a
   time under a mutex; now it gives only what it holds beyond what it owns (counted on slow paths).
   And all free lists and the drop floor are one thread-local (one `_tlv_get_addr` per level on macOS).
+
+- **Boxing copies.** A function whose result is boxed where it's called (`Tree(make(d - 1), ...)`)
+  gets a copy that takes its node first and stores its result into it, and those calls go to it, as
+  Rust's return slot: a tree is then laid out parent before children, the order it's read in. bt 20
+  1.42 -> 1.17 s.
+
+What's left of bt 20's gap to the Rust arena (1.17 against 1.04 s), measured by editing the C: the
+overflow check on `n += check(l)` (twice a node) is all of it (without it 1.06 s, 12.7G); the check on
+`d - 1` costs nothing measurable (13.95G -> 13.80G, the same time); the region tests in each allocation
+(is a region on, has it a freed node) are 1.8G instructions and no time (1.06 -> 1.05 s), so they stay.
+Why the compiler can't drop the sum's check: `check` returns a sum of constants and its own results,
+and nothing bounds an Int result. It could be proved: a tree is owned and acyclic, so a recursion over
+its children visits each node once, the calls are at most the nodes alive (under 2^60), and the sum is
+at most that times the largest constant. That's the codegen side's to decide.
+
+Measured and not built, on this M1 (prototypes in C, outputs identical): a bit per [Bool] made
+nsieve 13 slower (Vu's C 0.72 -> 0.84 s; plain C 0.81 -> 0.89 s; RSS 138 -> 14 MB): clearing a bit is
+a load, mask and store, and for small primes those chain on one word, while 82 MB of bytes streams
+fast here. Columns per field for rows (structure of arrays): 0.19 -> 0.18 s, as rows reads 1 GB in
+all, 15 ms of this machine's bandwidth. 32-bit index nodes for binary-trees: the same time and
+instructions as 16-byte pointer nodes (0.96 s, 8.46G each).
 
 Tried and not kept: freeing trees lazily (a drop pushes the root on a stack, and each allocation pops a
 dead node and pushes its children): bt 0.42 -> 0.35 s, but regions do better where they apply and it
