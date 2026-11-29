@@ -1,0 +1,82 @@
+# Recursive functions with overlapping subproblems, written plainly (no memo), for adaptive
+# memoization (vu build --memo-train). memo.rs is the same without a memo, memo_hand.rs with a
+# hand-written HashMap memo. Kernel 1: edit distance of word pairs, recursive on (a, b, i, j).
+# Kernel 2: the ways to split a text into dictionary words (a backtracking parser). Kernel 3: the
+# partitions of n into parts of at most k. Kernel 4: a mix of small leaf calls that must not be cached.
+#   memo KERNEL SIZE
+
+fn ed(a: Str, b: Str, i: Int, j: Int) -> Int:
+  if i == a.len: return b.len - j
+  if j == b.len: return a.len - i
+  if a[i] == b[j]: return ed(a, b, i + 1, j + 1)
+  let x = ed(a, b, i + 1, j)
+  let y = ed(a, b, i, j + 1)
+  let z = ed(a, b, i + 1, j + 1)
+  var m = x
+  if y < m: m = y
+  if z < m: m = z
+  return m + 1
+
+# the ways to split text[i..] into the words of dict (separated by spaces), mod 1000000007
+fn wb(text: Str, dict: Str, i: Int) -> Int:
+  if i == text.len: return 1
+  var total = 0
+  var s = 0
+  while s < dict.len:
+    var e = s
+    while e < dict.len and dict[e] != ' ': e += 1
+    let n = e - s
+    if i + n <= text.len:
+      var ok = true
+      var k = 0
+      while ok and k < n:
+        if text[i + k] != dict[s + k]: ok = false
+        k += 1
+      if ok: total = (total + wb(text, dict, i + n)) % 1000000007
+    s = e + 1
+  return total
+
+fn part(n: Int, k: Int) -> Int:
+  if n == 0: return 1
+  if n < 0 or k == 0: return 0
+  return (part(n, k - 1) + part(n - k, k)) % 1000000007
+
+# cheap and never repeated in a row: caching it can only lose
+fn mixer(x: Int) -> Int:
+  return (x *% 6364136223846793005 +% 1442695040888963407) >>> 17
+
+fn word(var seed: Int, n: Int) -> Str:
+  var s = ""
+  for i in 0..n:
+    seed = seed *% 6364136223846793005 +% 1442695040888963407
+    s += "abcd"[(seed >>> 33) % 4..(seed >>> 33) % 4 + 1]
+  return s
+
+fn main():
+  let kernel = arg(1, 1)
+  let size = arg(2, 100)
+  var total = 0
+  if kernel == 1:
+    var seed = 42
+    for p in 0..size:
+      seed = seed *% 6364136223846793005 +% 1442695040888963407
+      let la = 7 + (seed >>> 40) % 4
+      let a = word(&seed, la)
+      seed = seed *% 6364136223846793005 +% 1442695040888963407
+      let lb = 7 + (seed >>> 40) % 4
+      let b = word(&seed, lb)
+      total += ed(a, b, 0, 0)
+  elif kernel == 2:
+    var text = ""
+    for i in 0..size: text += "a"
+    text += "b"
+    total = wb(text, "a aa aaa aaaa ab b", 0)
+    total = (total + wb(text[1..text.len], "a aa aaa aaaa ab b", 0)) % 1000000007
+  elif kernel == 3:
+    total = part(size, size)
+  else:
+    var x = 1
+    for i in 0..size * 1000000:
+      x = mixer(x + i)
+      total = total +% x
+  print("{total}")

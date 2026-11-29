@@ -1,0 +1,26 @@
+# attack: tasks on several threads calling one cached function at once (each thread has its own
+# cache; the off switch is shared) and a second function whose cache turns off while others run
+# memo: --memo-force coll,mix:64:60000
+# cached: coll,mix
+# tsan: yes
+fn coll(n: Int) -> Int:
+  if n == 1: return 0
+  if n % 2 == 0: return 1 + coll(n / 2)
+  return 1 + coll(3 * n + 1)
+
+fn mix(x: Int) -> Int:
+  return (x *% 6364136223846793005) >>> 30
+
+fn work(own c: Chan[Int], k: Int):
+  var t = 0
+  for i in 1..20000:
+    t += coll(1 + (i * 7 + k) % 5000)
+    t = t +% mix(i + k * 100000)
+  c.send(t)
+
+fn main():
+  let c: Chan[Int] = chan(8)
+  for k in 0..8: spawn work(c.share(), k)
+  var t = 0
+  for k in 0..8: t = t +% (c.recv() else 0)
+  print("{t}")

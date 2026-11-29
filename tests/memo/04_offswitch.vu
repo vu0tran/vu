@@ -1,0 +1,17 @@
+# attack: a cache that turns itself off (no key repeats; the threshold is 1 hit in 2), then is asked
+# again: results must stay right after it's off, and its memory freed
+# memo: --memo-force mix:64:32768,rep:64:32768
+# cached: mix,rep
+fn mix(x: Int) -> Int:
+  return (x *% 6364136223846793005 +% 1442695040888963407) >>> 20
+
+fn rep(x: Int) -> Int:
+  return x % 7 + 1
+
+fn main():
+  var t = 0
+  for i in 0..100000:
+    t = t +% mix(i)
+    t = t +% rep(i % 3)
+  for i in 0..100: t = t +% mix(i)
+  print("{t}")

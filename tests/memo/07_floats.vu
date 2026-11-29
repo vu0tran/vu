@@ -1,0 +1,22 @@
+# attack: Float keys compared by their bits: 0.0 and -0.0 are different keys (1/x differs), NaN is
+# one key; and Bool and Byte keys and results
+# memo: --memo-force inv,sgn,pick
+# cached: inv,pick,sgn
+fn inv(x: Float) -> Float:
+  return 1.0 / x
+
+fn sgn(x: Float) -> Bool:
+  return 1.0 / x > 0.0
+
+fn pick(b: Bool, c: Byte) -> Byte:
+  if b: return c
+  return c / 2
+
+fn main():
+  let z = 0.0
+  let nz = -z
+  let nan = z / z
+  var s = ""
+  for r in 0..3:
+    s += "{inv(z)} {inv(nz)} {sgn(z)} {sgn(nz)} {inv(nan)} {inv(2.5)} {pick(true, 200)} {pick(false, 200)};"
+  print(s)

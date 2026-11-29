@@ -1284,6 +1284,7 @@ fn build(var g: G, items: [Node]) -> Str:
   box_variants(&g, items)
   gen_tried_copies(&g, items, &vi)
   check_grants(g, items)
+  if g.memo != "": memo_pass(&g, items)
   var out: [Str] = []
   if g.uses_tasks: out.push("#define VU_MT 1   /* tasks run on several threads */")
   out.push(rt_runtime())
@@ -1305,6 +1306,11 @@ fn build(var g: G, items: [Node]) -> Str:
     out.push(rt_memo())
   if g.uses_smap: out.push(rt_smap())
   if g.uses_tasks: out.push(rt_tasks())
+  if g.memo_decls.len > 0:
+    if g.memo == "train": out.push("#define VU_MEMO_TRAIN 1")
+    out.push(rt_amemo())
+    for d in g.memo_decls: out.push(d)
+    out.push("/* end of adaptive memoization */")
   if g.jtypes.len > 0 or "~any" in g.jset: out.push(rt_json())
   if g.has_extern:
     out.push(rt_ffi())
@@ -2094,7 +2100,7 @@ fn copy_names(m: {Str: Str}) -> {Str: Str}:
 # links: the libraries extern blocks need; has_ext: whether the program has extern blocks at all.
 # versions: loops may be generated in several copies (see "loop versioning" in c4_stmt.vu); off
 # with VU_NO_VERSIONING=1, which tests use to compare the two.
-fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str, par_omp: Bool) -> Str:
+fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str, par_omp: Bool, memo: Str) -> Str:
   # Panic locations pack the line into 24 bits (the file into the rest).
   # (a final newline doesn't start another line)
   var nlines = ctx.lines.len
@@ -2110,6 +2116,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   g.index_on = check_report == "index"
   g.ety_on = (soa and soa_any(items)) or check_report == "on"
   g.par_omp = par_omp
+  memo_setup(&g, memo)
   collect(&g, items)
   var csrc = build(&g, items)
   # lists of plain structs kept as a list per field (c4b_soa.vu): the program as written has passed
@@ -2128,6 +2135,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       var g2 = new_gen(ctx, &files2)
       g2.file_caps = copy_strs(g.file_caps)
       if not versions: g2.vdepth = 1000
+      memo_setup(&g2, memo)
       collect(&g2, items2)
       csrc = build(&g2, items2)
       swap(&g, &g2)
@@ -2334,11 +2342,6 @@ fn pure_bad_type(t: Str, held: {Str: Str}) -> Str:
 fn pure_effect_builtin(n: Str) -> Bool:
   return n == "print" or n == "write" or n == "eprint" or n == "exit" or n == "args" or n == "arg" or n == "random_bytes" or n == "Ffi" or n == "share" or n == "memo" or n == "shared_map" or n == "chan"
 
-fn pure_builtin_method(n: Str) -> Bool:
-  for m in ["push", "pop", "get", "len", "keys", "values", "items", "insert", "remove", "clear", "extend", "join", "split", "strip", "lstrip", "rstrip", "startswith", "endswith", "find", "replace", "sort", "count", "upper", "lower", "hex", "copy", "share", "swap", "contains", "reverse", "index", "add", "chars", "codes", "send", "recv", "close"]:
-    if n == m: return true
-  return false
-
 fn pure_walk(e: Node, methods: {Str: [Str]}, fparams: {Str: Bool}, var why: Str, var callees: [Str]):
   if e.k == "spawn" and why == "": why = "spawns a task"
   if e.k == "select" and why == "": why = "selects on channels"
@@ -2353,7 +2356,9 @@ fn pure_walk(e: Node, methods: {Str: [Str]}, fparams: {Str: Bool}, var why: Str,
         if why == "": why = "uses " + n + "()"
       else: callees.push(n)
     elif e.kids[0].k == "field":
-      if e.kids[0].name2 != "" and not pure_builtin_method(e.kids[0].name): callees.push(e.kids[0].name2 + "")
+      # (name2: the free function x.f() would call, which counts even when f is also the name of a
+      # built-in method: a user's fn push(l: Log, ...) called as l.push() must be judged)
+      if e.kids[0].name2 != "": callees.push(e.kids[0].name2 + "")
       if e.kids[0].name in methods:
         for m in methods[e.kids[0].name]: callees.push(m + "")
   for i in 0..e.kids.len: pure_walk(e.kids[i], methods, fparams, &why, &callees)
@@ -2374,7 +2379,11 @@ fn pure_one(f: Node, held: {Str: Str}, methods: {Str: [Str]}, var callees: [Str]
   elif w == "" and ("(exit)" in callees or "(panic)" in callees): w = "aborts (eprint, exit or panic)"
   return w
 
-fn pure_text(items: [Node], files: [Ctx], stdd: Str, verbose: Bool) -> Str:
+# Every function's reason it isn't pure ("" when it is), by name: plain functions by their name, impl
+# functions as Type.name. local: impurity flows only from the impl functions a call may reach (matched
+# by name), not from free functions, for a caller that follows those through the C, which names the
+# function each call resolved to (memo_why).
+fn pure_why(items: [Node], local: Bool) -> {Str: Str}:
   var held: {Str: Str} = {}
   var tdefs: {Str: [Str]} = {}
   for it in items:
@@ -2407,7 +2416,6 @@ fn pure_text(items: [Node], files: [Ctx], stdd: Str, verbose: Bool) -> Str:
   var fns: {Str: Int} = {}
   var why: [Str] = []
   var calls: [[Str]] = []
-  var lib: [Bool] = []
   for it in items:
     if it.k == "fn" and it.op != "extern" and it.op != "sig" and it.kids.len >= 2 and it.v != "(library)":
       var cs: [Str] = []
@@ -2415,8 +2423,6 @@ fn pure_text(items: [Node], files: [Ctx], stdd: Str, verbose: Bool) -> Str:
       calls.push(cs)
       fns[it.name] = names.len
       names.push(it.name + "")
-      let fi = it.line >> 24
-      lib.push(fi < files.len and files[fi].path.startswith(stdd + "/"))
     elif it.k == "impl":
       for m in it.kids:
         if m.k != "fn" or m.kids.len < 2: continue
@@ -2425,8 +2431,6 @@ fn pure_text(items: [Node], files: [Ctx], stdd: Str, verbose: Bool) -> Str:
         calls.push(cs)
         fns[it.ty + "." + m.name] = names.len
         names.push(it.ty + "." + m.name)
-        let fi = m.line >> 24
-        lib.push(fi < files.len and files[fi].path.startswith(stdd + "/"))
   for i in 0..names.len:
     if why[i] != "": continue
     for c in calls[i]:
@@ -2442,6 +2446,7 @@ fn pure_text(items: [Node], files: [Ctx], stdd: Str, verbose: Bool) -> Str:
       if not weak: continue
       for c in calls[i]:
         if not (c in fns): continue
+        if local and not ("." in c): continue
         let cw = why[fns[c]] + ""
         if cw == "" or cw.startswith("has var"): continue
         if cw.startswith("aborts"):
@@ -2452,6 +2457,29 @@ fn pure_text(items: [Node], files: [Ctx], stdd: Str, verbose: Bool) -> Str:
         why[i] = "calls " + c
         changed = true
         break
+  var res: {Str: Str} = {}
+  for i in 0..names.len: res[names[i]] = why[i] + ""
+  return res
+
+fn pure_text(items: [Node], files: [Ctx], stdd: Str, verbose: Bool) -> Str:
+  let pw = pure_why(items, false)
+  var names: [Str] = []
+  var why: [Str] = []
+  var lib: [Bool] = []
+  for it in items:
+    if it.k == "fn" and it.op != "extern" and it.op != "sig" and it.kids.len >= 2 and it.v != "(library)":
+      names.push(it.name + "")
+      why.push(pw[it.name] + "")
+      let fi = it.line >> 24
+      lib.push(fi < files.len and files[fi].path.startswith(stdd + "/"))
+    elif it.k == "impl":
+      for m in it.kids:
+        if m.k != "fn" or m.kids.len < 2: continue
+        let mk = it.ty + "." + m.name
+        names.push(mk + "")
+        why.push(pw[mk] + "")
+        let fi = m.line >> 24
+        lib.push(fi < files.len and files[fi].path.startswith(stdd + "/"))
   var out: [Str] = []
   var npure = 0
   var nvar = 0
@@ -2482,6 +2510,386 @@ fn pure_text(items: [Node], files: [Ctx], stdd: Str, verbose: Bool) -> Str:
   out.push("{npure} of {nuser} functions (outside std) are pure; {nab} more are pure but may abort; {nvar} more are deterministic but write a var parameter")
   for r, n in reasons: out.push("  {n:6} {r}")
   return join(out, "\n") + "\n"
+
+# ============================================================================ adaptive memoization
+# vu build --memo-train "ARGS" (or --memo-use PROFILE): pure functions whose calls repeat, cached.
+# The deciding is done at build time. A training build (--memo-instrument) wraps every candidate
+# (memo_why: pure, deterministic, plain arguments and result) in a counter; its runs write a profile
+# (amemo.c); a function is cached only when its would-be hits times what those calls cost clearly
+# beat its lookups times what a lookup costs (memo_decide). A cached function fn_f becomes
+# fn_f__mb, its body as it was, behind a wrapper named fn_f that every caller (and its own recursion)
+# reaches: a bounded per-thread cache with an off switch. Every other function's C is unchanged, and a
+# program with nothing cached gets exactly the C it got before.
+
+fn memo_key_ok(t: Str) -> Bool:
+  return t == "Int" or t == "Float" or t == "Bool" or t == "Byte" or t == "Str" or t == "[Int]" or t == "[Float]" or t == "[Byte]"
+
+fn memo_ret_ok(t: Str) -> Bool:
+  return t == "Int" or t == "Float" or t == "Bool" or t == "Byte" or t == "Str"
+
+# The function a C function's name is a copy of: fn_f, fnb_f, fn_f__vf, fn_f__len, fn_f__nc2 ("" for
+# anything else: a par loop's body, a lambda).
+fn memo_c_base(g: G, cname: Str) -> Str:
+  var b = ""
+  if cname.startswith("fn_"): b = cname[3..cname.len]
+  elif cname.startswith("fnb_"): b = cname[4..cname.len]
+  else: return ""
+  while not (b in g.fns):
+    let k = find_last(b, "__")
+    if k <= 0: return ""
+    let suf = b[k + 2..b.len]
+    var ok = suf == "vf" or suf == "len"
+    if suf.startswith("nc") and suf.len > 2:
+      ok = true
+      for i in 2..suf.len:
+        if suf[i] < '0' or suf[i] > '9': ok = false
+    if not ok: return ""
+    b = b[0..k]
+  return b
+
+# What in a function's C the AST-level purity can't see, or that has effects a cache would skip.
+fn memo_c_effect(body: Str) -> Bool:
+  for w in ["vu_print", "vu_out(", "vu_write(", "vu_eprint(", "vu_os_", "vu_fs_", "vu_net_", "vu_chan_", "vu_task_", "vu_rand", "vu_sh_", "vu_memo_", "vu_smap", "VU_FFI_CK", "vu_call_", "vu_th_", "vu_lam", "fn_vu_par", "#pragma omp", "vu_par_", "vu_random", "vu_arg"]:
+    if body.find(w, 0) >= 0: return true
+  return false
+
+# Why each of the program's plain functions can't be cached ("" when it can): it must be pure by
+# pure_why (or pure but may abort: a panic never returns, so nothing is kept), take only plain values,
+# Strs and lists of numbers or bytes (no var or own parameters), return a plain value or a Str, not
+# throw, and its C must call only functions that are pure the same way (the C names the callee each
+# call resolved to, so this also checks what pure_why matched by name).
+fn memo_why(g: G, items: [Node]) -> {Str: Str}:
+  let pw = pure_why(items, true)
+  var ids: {Str: Int} = {}
+  for i in 0..g.sigs.len:
+    let nm = c_fn_name(g.sigs[i])
+    if nm != "": ids[nm] = i
+  var bad: [Bool] = []
+  var refs: [[Int]] = []
+  for i in 0..g.sigs.len:
+    let base = memo_c_base(g, c_fn_name(g.sigs[i]))
+    var b = base == "" or not (base in pw)
+    if not b:
+      let w = pw[base]
+      b = not (w == "" or w.startswith("aborts"))
+    if not b: b = memo_c_effect(g.bodies[i])
+    var rs: [Int] = []
+    var vs: [Int] = []
+    c_refs(g.bodies[i], ids, &rs, &vs)
+    if vs.len > 0: b = true   # (a function used as a value)
+    bad.push(b)
+    refs.push(rs)
+  var changed = true
+  while changed:
+    changed = false
+    for i in 0..bad.len:
+      if bad[i]: continue
+      for r in refs[i]:
+        if bad[r]:
+          bad[i] = true
+          changed = true
+          break
+  var out: {Str: Str} = {}
+  for name, fi in g.fns:
+    if fi.item < 0 or items[fi.item].k != "fn": continue
+    let op = items[fi.item].op + ""
+    if op == "extern" or op == "export" or name == "main": continue
+    var why = ""
+    if name in pw and pw[name] != "" and not pw[name].startswith("aborts"): why = "not pure: " + pw[name]
+    elif fi.fails: why = "can fail (throws)"
+    elif not memo_ret_ok(fi.ret): why = "returns " + tn(fi.ret) + " (only Int, Float, Bool, Byte or Str)"
+    else:
+      for pa in fi.params:
+        if why != "": break
+        if pa.is_var: why = "has var parameter " + pa.name
+        elif pa.is_own: why = "has own parameter " + pa.name
+        elif not memo_key_ok(pa.ty): why = "takes " + tn(pa.ty) + " (only Int, Float, Bool, Byte, Str, [Int], [Float] or [Byte])"
+    if why == "":
+      let cn = "fn_" + name
+      if not (cn in ids): why = "has no C function of its own"
+      elif bad[ids[cn]]: why = "its C calls something that isn't pure"
+    out[name] = why
+  return out
+
+# One argument's part of the key: how it's hashed, compared with an entry, passed to the insert, its
+# bytes, the entry's field, the insert's parameter, how the insert keeps it and how it's freed.
+fn memo_arg_c(pa: Param, k: Int) -> [Str]:
+  let v = "v_" + pa.name
+  if pa.ty == "Str" or pa.ty.startswith("["):
+    let p = "(const uint8_t *)" + v + "->data"
+    var n = v + "->len"
+    if pa.ty != "Str": n = "(" + v + "->len * (int64_t)sizeof *" + v + "->data)"
+    return ["vu_h = vu_am_bytes(vu_h, " + p + ", " + n + ");", "vu_am_same(vu_e[vu_w].p{k}, vu_e[vu_w].n{k}, " + p + ", " + n + ")", p + ", " + n, n, "uint8_t *p{k}; int64_t n{k};", "const uint8_t *p{k}, int64_t n{k}", "e[w].p{k} = vu_am_keep(p{k}, n{k}); e[w].n{k} = n{k};", "free(e[w].p{k});"]
+  var x = "(uint64_t)" + v
+  if pa.ty == "Float": x = "vu_am_dbits(" + v + ")"
+  return ["vu_h = vu_am_mix(vu_h, " + x + ");", "vu_e[vu_w].k{k} == " + x, x, "", "uint64_t k{k};", "uint64_t k{k}", "e[w].k{k} = k{k};", ""]
+
+# Rewrites the cached (or, for training, instrumented) functions; the declarations they need go in
+# g.memo_decls.
+fn memo_pass(var g: G, items: [Node]):
+  let train = g.memo == "train"
+  let mw = memo_why(g, items)
+  if not train:
+    for name, _ in g.memo_picks:
+      if not (name in mw): eprint("vu: memo: " + disp(name) + " isn't a function of this program; not cached")
+      elif mw[name] != "": eprint("vu: memo: " + disp(name) + " can't be cached: " + mw[name])
+  var names: [Str] = []
+  for name, why in mw:
+    if why == "" and (train or name in g.memo_picks): names.push(name + "")
+  names.sort()
+  for name in names:
+    var si = -1
+    for i in 0..g.sigs.len:
+      if c_fn_name(g.sigs[i]) == "fn_" + name: si = i
+    if si < 0: continue
+    let sig = g.sigs[si] + ""
+    let head = " fn_" + name + "("
+    let at = sig.find(head)
+    if at < 0: continue
+    g.sigs[si] = sig[0..at] + " fn_" + name + "__mb(" + sig[at + head.len..sig.len]
+    let ret = g.fns[name].ret + ""
+    let params = copy_params(g.fns[name].params)
+    let rc = ct(g, ret)
+    let sret = ret == "Str"
+    var args: [Str] = []
+    var hash: [Str] = []
+    var eqs: [Str] = []
+    var kargs: [Str] = []
+    var kbytes: [Str] = []
+    var fields: [Str] = []
+    var kparams: [Str] = []
+    var keeps: [Str] = []
+    var frees: [Str] = []
+    for k in 0..params.len:
+      args.push("v_" + params[k].name)
+      let a = memo_arg_c(params[k], k)
+      hash.push(a[0] + "")
+      eqs.push(a[1] + "")
+      kargs.push(a[2] + "")
+      if a[3] != "": kbytes.push(a[3] + "")
+      fields.push(a[4] + "")
+      kparams.push(a[5] + "")
+      keeps.push(a[6] + "")
+      if a[7] != "": frees.push(a[7] + "")
+    let call = "fn_" + name + "__mb(" + join(args, ", ") + ")"
+    var kb = "0"
+    if kbytes.len > 0: kb = join(kbytes, " + ")
+    let hcode = "vu_h = 0x243F6A8885A308D3ull; " + join(hash, " ") + " vu_h = vu_am_fin(vu_h);"
+    var front = ""   # the wrapper fn_f: what goes straight to the body, else vu_amw_f
+    var w = ""       # vu_amw_f: the cache (or the counting)
+    if train:
+      var sr = "0"
+      if sret: sr = "1"
+      g.memo_decls.push("static vu_at_stat vu_ats_" + name + " = {{" + cstr(name) + ", " + sr + "}};")
+      if kbytes.len > 0: front = "    if (" + kb + " > VU_AT_BIG) {{ vu_at_big(&vu_ats_" + name + ", " + kb + "); return " + call + "; }}\n"
+      front += "    if (vu_am_deep()) return " + call + ";\n"
+      w = "    uint64_t vu_t0 = vu_at_now();\n    uint64_t " + hcode + "\n"
+      w += "    vu_at_frame vu_f;\n    vu_at_begin(&vu_ats_" + name + ", vu_h, " + kb + ", vu_t0, &vu_f);\n"
+      w += "    " + rc + " vu_r = " + call + ";\n    vu_at_end(&vu_ats_" + name + ", &vu_f);\n    return vu_r;"
+    else:
+      let pk = g.memo_picks[name].split(" ")
+      var ents = 1024
+      var thr = 0
+      var maxkey = 1048576
+      if pk.len >= 3:
+        ents = int(pk[0]) else 1024
+        thr = int(pk[1]) else 0
+        maxkey = int(pk[2]) else 1048576
+      var win = 4 * ents
+      if win < 4096: win = 4096
+      var vf = rc + " v;"
+      if sret: vf = "uint8_t *vp; int64_t vn;"
+      let e = "vu_ame_" + name
+      let c = "vu_amc_" + name
+      var d = "typedef struct {{ uint64_t h; " + join(fields, " ") + " " + vf + " uint8_t ref; }} " + e + ";\n"
+      d += "typedef struct {{ vu_am_hdr hd; uint8_t *hand; " + e + " *e; }} " + c + ";\n"
+      d += "static VU_TL " + c + " *vu_amt_" + name + ";\n"
+      d += "static int vu_amo_" + name + ";\n"
+      var fr = join(frees, " ")
+      if sret: fr += " free(e[w].vp);"
+      d += "static void vu_amd_" + name + "(void *p) {{ " + c + " *c = (" + c + " *)p; " + e + " *e = c->e; for (uint64_t w = 0; w < (c->hd.mask + 1) * 4; w++) if (e[w].h) {{ " + fr + " }} free(c->e); free(c->hand); free(c); }}\n"
+      d += "static " + c + " *vu_amn_" + name + "(void) {{\n"
+      d += "    if (__atomic_load_n(&vu_amo_" + name + ", __ATOMIC_RELAXED)) return NULL;\n"
+      d += "    " + c + " *c = (" + c + " *)calloc(1, sizeof *c);\n    if (!c) vu_oom();\n"
+      d += "    c->e = (" + e + " *)calloc({ents}, sizeof *c->e);\n    c->hand = (uint8_t *)calloc({ents / 4}, 1);\n    if (!c->e || !c->hand) vu_oom();\n"
+      d += "    c->hd.mask = {ents / 4 - 1}; c->hd.win = {win}; c->hd.thr = {thr};\n"
+      d += "    c->hd.reg = vu_am_register(c, vu_amd_" + name + ");\n    vu_am_deep_init();\n    vu_amt_" + name + " = c;\n    return c;\n}}\n"
+      d += "static void vu_amoff_" + name + "(void) {{\n    __atomic_store_n(&vu_amo_" + name + ", 1, __ATOMIC_RELAXED);\n"
+      d += "    " + c + " *c = vu_amt_" + name + ";\n    vu_amt_" + name + " = NULL;\n    if (c) {{ vu_am_note_off(" + cstr(name) + ", &c->hd); vu_am_unregister(c->hd.reg); vu_amd_" + name + "(c); }}\n}}\n"
+      var rp = rc + " r"
+      if sret: rp = "const vu_str *r"
+      var kp = ""
+      for x in kparams: kp += ", " + x
+      d += "static void vu_ami_" + name + "(" + c + " *c, uint64_t h" + kp + ", " + rp + ") {{\n"
+      d += "    uint64_t s = (h >> 1) & c->hd.mask;\n    " + e + " *e = c->e + s * 4;\n    int w = 0;\n    while (w < 4 && e[w].h) w++;\n"
+      d += "    if (w == 4) {{\n        w = c->hand[s];\n        while (e[w].ref) {{ e[w].ref = 0; w = (w + 1) & 3; }}\n        c->hand[s] = (uint8_t)((w + 1) & 3);\n        " + fr + "\n    }}\n"
+      d += "    e[w].h = h; e[w].ref = 0; " + join(keeps, " ")
+      if sret: d += " e[w].vp = vu_am_keep(r->data, r->len); e[w].vn = r->len;\n}}"
+      else: d += " e[w].v = r;\n}}"
+      g.memo_decls.push(d)
+      var hit = "vu_e[vu_w].v"
+      if sret: hit = "vu_am_str(vu_e[vu_w].vp, vu_e[vu_w].vn)"
+      var eq = "vu_e[vu_w].h == vu_h"
+      for x in eqs: eq += " && " + x
+      # Off, a key too big, or deep in the stack: straight to the body, a tail call from a wrapper with no
+      # frame of its own, so these calls take the stack they took without the cache.
+      # (Deep: past the first 64th of this thread's or task's stack, where the wrapper's frame, which
+      # keeps the key over the call, would use the stack faster than the function does without it: a
+      # recursion that fit without the cache then fits with it but for at most 1/64 of the stack, in
+      # the worst case of a function whose own frame is nothing but its return address.)
+      var cond = "__builtin_expect(__atomic_load_n(&vu_amo_" + name + ", __ATOMIC_RELAXED), 0) || vu_am_deep()"
+      if kbytes.len > 0: cond += " || " + kb + " > {maxkey}"   # (a key this big: not worth hashing and keeping)
+      front = "    if (" + cond + ") return " + call + ";\n"
+      w = "    uint64_t " + hcode + "\n"
+      w += "    " + c + " *vu_c = vu_amt_" + name + ";\n    if (__builtin_expect(!vu_c, 0) && !(vu_c = vu_amn_" + name + "())) return " + call + ";\n"
+      w += "    " + e + " *vu_e = vu_c->e + ((vu_h >> 1) & vu_c->hd.mask) * 4;\n    vu_c->hd.look++;\n"
+      w += "    for (int vu_w = 0; vu_w < 4; vu_w++)\n        if (" + eq + ") {{ vu_e[vu_w].ref = 1; vu_c->hd.hit++; return " + hit + "; }}\n"
+      w += "    if (__builtin_expect(vu_c->hd.look >= vu_c->hd.win, 0) && vu_am_window(&vu_c->hd)) {{ vu_amoff_" + name + "(); return " + call + "; }}\n"
+      w += "    " + rc + " vu_r = " + call + ";\n"
+      var ra = "vu_r"
+      if sret: ra = "&vu_r"
+      var ka = ""
+      for x in kargs: ka += ", " + x
+      # (the cache again: the call may have turned it off)
+      w += "    if ((vu_c = vu_amt_" + name + ")) vu_ami_" + name + "(vu_c, vu_h" + ka + ", " + ra + ");\n    return vu_r;"
+    front += "    return vu_amw_" + name + "(" + join(args, ", ") + ");"
+    g.sigs.push(sig)
+    g.bodies.push(front)
+    g.sigs.push("static __attribute__((noinline)) " + rc + " vu_amw_" + name + "(" + sig[at + head.len..sig.len])
+    g.bodies.push(w)
+
+# memo: "" (nothing), "train", or "use" and a line per function to cache ("name entries threshold maxkey").
+fn memo_setup(var g: G, memo: Str):
+  if memo == "": return
+  let lines = memo.split("\n")
+  g.memo = lines[0] + ""
+  for i in 1..lines.len:
+    let ln = lines[i].strip()
+    if ln == "": continue
+    let sp = ln.find(" ", 0)
+    if sp < 0: g.memo_picks[ln] = ""
+    else: g.memo_picks[ln[0..sp]] = ln[sp + 1..ln.len]
+
+# --memo-train "ARGS": the program built with its candidates instrumented (this compiler, run again with
+# the same options and --memo-instrument), run once per --memo-train with those arguments (through sh,
+# in the current folder, its standard output discarded and its input empty unless the arguments
+# redirect them). Returns the profile the runs wrote.
+fn memo_train(fs: Fs, os: Os, argv: [Str], runs: [Str]) -> Str:
+  let work = fs.temp_dir() else ""
+  if work == "":
+    eprint("vu: can't make a temporary folder for the training build")
+    exit(3)
+  let bin = work + "/memo-train"
+  let prof = work + "/memo.profile"
+  var cmd = [argv[0] + "", "build"]
+  var i = 2
+  while i < argv.len:
+    let a = argv[i]
+    if a == "--memo-train" or a == "--memo-use" or a == "--memo-save" or a == "--memo-force" or a == "-o" or a == "--emit-c" or a == "--pgo": i += 2
+    elif a == "--san" or a == "--san-pool" or a == "--tsan" or a == "--debug" or a == "--time": i += 1
+    else:
+      cmd.push(a + "")
+      i += 1
+  cmd.push("--memo-instrument")
+  cmd.push("-o")
+  cmd.push(bin + "")
+  var why = ""
+  if (os.run(cmd) else 127) != 0: why = "the training build (--memo-instrument) failed"
+  for r in runs:
+    if why != "": break
+    let rc = os.run(["sh", "-c", "VU_MEMO_PROFILE=\"$1\" exec \"$0\" " + r + " > /dev/null < /dev/null", bin + "", prof + ""]) else 127
+    if rc >= 126: why = "the training run --memo-train \"" + r + "\" failed (exit status {rc})"
+  let text = fs.read(prof) else ""
+  os.run(["rm", "-rf", work]) else 0
+  if why != "":
+    eprint("vu: " + why)
+    exit(3)
+  return text
+
+fn memo_pow2(n: Int, lo: Int, hi: Int) -> Int:
+  var p = lo
+  while p < n and p < hi: p *= 2
+  return p
+
+# Which functions to cache, from a profile (lines "name sret calls hits t_all t_hit t_hash kbytes kmax
+# distinct", times in ns, summed over the runs). All in ns per call:
+#   L, a lookup: hashing the key (measured) + 4 for the probe + comparing the key's bytes (16 a ns);
+#   S, a miss's store: 15 + copying the key's bytes (4 a ns), + 30 when the result is a Str;
+#   a hit's extra: 20 when the result is a Str (it's copied out).
+# The saving is what the would-be hits took (inclusive, less the instrumentation inside them); the
+# cost, every call's lookup and every miss's store. A function is cached when the saving is more than
+# twice the cost and the difference over 1 ms. At run time its cache turns off when a window's hit rate
+# is below the break-even rate, (L + S) / (a hit call's time - its extra + S). The cache has room for
+# twice the distinct keys seen (64 to 16384 entries); a key of more than 4 times the most bytes seen
+# (at least 256) isn't looked up.
+fn memo_decide(prof: Str, report: Bool) -> Str:
+  var order: [Str] = []
+  var tot: {Str: [Int]} = {}
+  for ln in prof.split("\n"):
+    let f = ln.strip().split(" ")
+    if f.len != 10: continue
+    var v: [Int] = []
+    for k in 1..10: v.push(int(f[k]) else 0)
+    let n = f[0] + ""
+    if not (n in tot):
+      order.push(n + "")
+      tot[n] = v
+    else:
+      var t = copy_ints(tot[n])
+      for k in 1..9:
+        if k == 7 or k == 8: t[k] = max(t[k], v[k])
+        else: t[k] += v[k]
+      tot[n] = t
+  var picks = ""
+  for n in order:
+    let t = copy_ints(tot[n])
+    let sret = t[0] == 1
+    let c = float(t[1])
+    let h = float(t[2])
+    if t[1] == 0: continue
+    let kavg = float(t[6]) / c
+    let lk = float(t[5]) / c + 4.0 + kavg / 16.0
+    var st = 15.0 + kavg / 4.0
+    var hx = 0.0
+    if sret:
+      st += 30.0
+      hx = 20.0
+    let save = float(t[4]) - h * hx
+    let cost = c * lk + (c - h) * st
+    let ok = t[2] > 0 and save > 2.0 * cost and save - cost > 1000000.0
+    var th = 0.0
+    if t[2] > 0: th = float(t[4]) / h
+    if report:
+      var verdict = "not cached"
+      if ok: verdict = "cached"
+      let pct = 100.0 * h / c
+      let gain = (save - cost) / 1000000.0
+      eprint("vu: memo: {disp(n)}: {verdict} ({t[1]} calls, {pct:.1}% would hit, a hit saves {th:.0} ns, a lookup costs {lk:.0} ns: net {gain:.1} ms)")
+    if not ok: continue
+    var p = (lk + st) / (th - hx + st)
+    var thr = int(p * 65536.0) + 1
+    if thr < 1: thr = 1
+    if thr > 65535: thr = 65535
+    let ents = memo_pow2(2 * t[8], 64, 16384)
+    var mk = 4 * t[7]
+    if mk < 256: mk = 256
+    picks += n + " {ents} {thr} {mk}\n"
+  return picks
+
+# --memo-force "f,g:256:1000": cache these (if they can be), whatever a profile says: entries (1024,
+# rounded up to a power of 2) and the hits per 65536 lookups below which the cache turns off (0: never).
+fn memo_force_picks(spec: Str) -> Str:
+  if spec == "": return ""
+  var out = ""
+  for part in spec.split(","):
+    let f = part.strip().split(":")
+    if f[0] == "": continue
+    var ents = 1024
+    var thr = 0
+    if f.len > 1: ents = memo_pow2(int(f[1]) else 1024, 4, 1048576)
+    if f.len > 2: thr = int(f[2]) else 0
+    out += f[0] + " {ents} {thr} 1048576\n"
+  return out
 
 fn pure_cmd(fs: Fs, os: Os, path: Str, verbose: Bool) -> Int:
   var src = ""
@@ -3216,6 +3624,11 @@ fn main(fs: Fs, os: Os):
   var path = ""
   var prog_args: [Str] = []
   var pgo_runs: [Str] = []
+  var memo_runs: [Str] = []
+  var memo_use = ""
+  var memo_save = ""
+  var memo_force = ""
+  var memo_instr = false
   var i = 2
   while i < argv.len:
     let a = argv[i]
@@ -3240,6 +3653,18 @@ fn main(fs: Fs, os: Os):
         exit(2)
       pgo_runs.push(argv[i + 1])
       i += 2
+    elif (a == "--memo-train" or a == "--memo-use" or a == "--memo-save" or a == "--memo-force") and (cmd == "build" or (cmd == "run" and a == "--memo-force")):
+      if i + 1 >= argv.len:
+        eprint("vu: " + a + " needs a value")
+        exit(2)
+      if a == "--memo-train": memo_runs.push(argv[i + 1])
+      elif a == "--memo-use": memo_use = argv[i + 1]
+      elif a == "--memo-save": memo_save = argv[i + 1]
+      else: memo_force = argv[i + 1]
+      i += 2
+    elif a == "--memo-instrument" and cmd == "build":
+      memo_instr = true
+      i += 1
     elif a == "--checks" and cmd == "check":
       checks = true
       i += 1
@@ -3274,12 +3699,37 @@ fn main(fs: Fs, os: Os):
   if pgo_runs.len > 0 and (debug or profile or san or san_pool or tsan or wasm or lib):
     eprint("vu: --pgo makes an optimized binary, so it can't be combined with --debug, --profile, --san, --san-pool, --tsan, --wasm or --lib")
     exit(2)
+  let memo_any = memo_runs.len > 0 or memo_use != "" or memo_force != "" or memo_instr
+  if memo_any and (lib or wasm):
+    eprint("vu: memoization (--memo-*) can't be combined with --lib or --wasm")
+    exit(2)
+  if memo_runs.len > 0 and memo_use != "":
+    eprint("vu: --memo-train makes a profile and --memo-use reads one: give one of them")
+    exit(2)
   var src = ""
   match fs.read(path):
     ok(text): src = text
     err(e):
       fail_early(path, json, 0, e)
       exit(2)
+  var memo = ""
+  if memo_instr: memo = "train"
+  elif memo_any:
+    var prof = ""
+    if memo_runs.len > 0: prof = memo_train(fs, os, argv, memo_runs)
+    elif memo_use != "":
+      match fs.read(memo_use):
+        ok(text): prof = text
+        err(e):
+          eprint("vu: " + e)
+          exit(2)
+    if memo_save != "":
+      match fs.write(memo_save, prof):
+        ok: memo_save = ""
+        err(e):
+          eprint("vu: " + e)
+          exit(3)
+    memo = "use\n" + memo_decide(prof, memo_runs.len > 0 or os.env("VU_MEMO_REPORT") == "1") + memo_force_picks(memo_force)
   let bad = utf8_error(src)
   if bad >= 0:
     var line = 1
@@ -3310,7 +3760,7 @@ fn main(fs: Fs, os: Os):
   if checks: report = "on"
   if index: report = "index"
   if caps: report = "caps"
-  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, os.env("VU_NO_VERSIONING") != "1", &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1")
+  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, os.env("VU_NO_VERSIONING") != "1", &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1", memo)
   let t1 = os.clock()
   if cmd == "check":
     # Every error comes from the front end, so stopping here gives the full answer without gcc.
@@ -3532,7 +3982,7 @@ fn main(fs: Fs, os: Os):
   # each part is kept (see split_build). VU_SPLIT=always splits any program, VU_SPLIT=off none.
   var split = false
   let smode = os.env("VU_SPLIT")
-  if not lib and not wasm and emit_c == "" and not san and not san_pool and not tsan and not profile and pgo_runs.len == 0 and smode != "off":
+  if not lib and not wasm and emit_c == "" and not san and not san_pool and not tsan and not profile and pgo_runs.len == 0 and memo == "" and smode != "off":
     let pat = csrc.find("\n/* vu-parts */\n", 0)
     if pat >= 0 and (smode == "always" or csrc[pat..csrc.len].count("\n") >= 6000): split = true
   # VU_CACHE=dir keeps each binary under the SHA-256 of everything it's made from (the C, the C

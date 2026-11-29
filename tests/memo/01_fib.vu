@@ -1,0 +1,11 @@
+# attack: a recursive function cached through its own recursion (every inner call reaches the wrapper)
+# memo: --memo-force fib
+# cached: fib
+fn fib(n: Int) -> Int:
+  if n < 2: return n
+  return fib(n - 1) + fib(n - 2)
+
+fn main():
+  var t = 0
+  for i in 0..60: t += fib(i % 30)
+  print("{t} {fib(32)}")

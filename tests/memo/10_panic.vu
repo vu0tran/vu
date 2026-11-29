@@ -1,0 +1,14 @@
+# attack: a cached function that panics on one argument after its other results were cached: the
+# panic happens (exit 101, the same output before it), nothing of it is kept
+# memo: --memo-force pick
+# cached: pick
+fn pick(xs: [Int], i: Int) -> Int:
+  return xs[i] * 2
+
+fn main():
+  let xs = [5, 6, 7]
+  var t = 0
+  for r in 0..3:
+    for i in 0..3: t += pick(xs, i)
+  print("{t}")
+  print("{pick(xs, 3)}")

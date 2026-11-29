@@ -1,0 +1,37 @@
+# attack: list keys ([Int], [Float], [Byte]) whose list changes between calls: the key is the
+# elements, copied, so a changed list is a new key and the old result isn't returned
+# memo: --memo-force total,avg,crc
+# cached: avg,crc,total
+fn total(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs: t += x
+  return t
+
+fn avg(xs: [Float]) -> Float:
+  var t = 0.0
+  for x in xs: t += x
+  if xs.len == 0: return 0.0
+  return t / float(xs.len)
+
+fn crc(bs: [Byte]) -> Int:
+  var h = 5381
+  for b in bs: h = (h * 33 + int(b)) % 1000000007
+  return h
+
+fn main():
+  var xs = [1, 2, 3]
+  var out = "{total(xs)}"
+  xs.push(4)
+  out += " {total(xs)}"
+  xs[0] = 100
+  out += " {total(xs)} {total(xs)}"
+  var fs = [1.5, 2.5]
+  out += " {avg(fs)}"
+  fs[1] = 4.5
+  let none: [Float] = []
+  out += " {avg(fs)} {avg(none)}"
+  var bs: [Byte] = [104, 101, 108, 108, 111]
+  out += " {crc(bs)}"
+  bs[0] = 72
+  out += " {crc(bs)} {crc(bs)}"
+  print(out)

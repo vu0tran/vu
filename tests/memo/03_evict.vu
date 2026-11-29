@@ -1,0 +1,19 @@
+# attack: far more distinct keys than entries (a 16-entry cache: 4 sets of 4), Str keys and Str
+# results evicted and freed (LeakSanitizer on Linux), and keys that come back after their eviction
+# memo: --memo-force label:16:0,sq:16:0
+# cached: label,sq
+fn label(k: Int, name: Str) -> Str:
+  return name + "-{k * 7 % 1000}"
+
+fn sq(x: Int) -> Int:
+  return x * x
+
+fn main():
+  var t = 0
+  var last = ""
+  for r in 0..3:
+    for i in 0..20000:
+      let s = label(i % 5000, "k{i % 13}")
+      t += s.len + sq(i % 300)
+      if i == 19999: last = s
+  print("{t} {last}")

@@ -1,0 +1,243 @@
+/* -- Adaptive memoization (vu build --memo-train, --memo-use): see "adaptive memoization" in
+   c5_build.vu. Only a program with a cached (or, in a training build, an instrumented) function
+   includes this; every other program's C is as it was.
+   A cached function's wrapper keeps a cache per thread (VU_TL: a plain static in a program whose Vu
+   code runs on one thread): 4-way sets of entries, CLOCK eviction within a set, keys compared in
+   full (a hash only picks the set and rejects most entries early). Over each window of lookups, a
+   hit rate below the function's threshold turns the cache off for every thread (one relaxed load
+   and a well-predicted branch per call afterwards) and frees this thread's cache. */
+static inline uint64_t vu_am_mix(uint64_t h, uint64_t v) { h = (h ^ v) * 0x9E3779B97F4A7C15ull; return h ^ (h >> 31); }
+static inline uint64_t vu_am_bytes(uint64_t h, const uint8_t *p, int64_t n) {
+    h = vu_am_mix(h, (uint64_t)n);
+    while (n >= 8) { uint64_t w; memcpy(&w, p, 8); h = vu_am_mix(h, w); p += 8; n -= 8; }
+    if (n > 0) { uint64_t w = 0; memcpy(&w, p, (size_t)n); h = vu_am_mix(h, w); }
+    return h;
+}
+static inline uint64_t vu_am_dbits(double d) { uint64_t w; memcpy(&w, &d, 8); return w; }
+/* (never 0: an entry whose hash is 0 is empty) */
+static inline uint64_t vu_am_fin(uint64_t h) { h ^= h >> 33; h *= 0xff51afd7ed558ccdull; h ^= h >> 33; return h | 1; }
+static uint8_t *vu_am_keep(const void *p, int64_t n) {
+    if (n <= 0) return NULL;
+    uint8_t *q = (uint8_t *)malloc((size_t)n);
+    if (!q) vu_oom();
+    memcpy(q, p, (size_t)n);
+    return q;
+}
+static inline bool vu_am_same(const uint8_t *a, int64_t an, const void *b, int64_t bn) {
+    return an == bn && (an == 0 || memcmp(a, b, (size_t)an) == 0);
+}
+static vu_str vu_am_str(const uint8_t *p, int64_t n) { vu_str r = {0}; if (n > 0) vu_str_cat_bytes(&r, p, n); return r; }
+/* A cache's header: lookups and hits in the current window, and where the window ends */
+typedef struct vu_am_reg vu_am_reg;
+typedef struct { uint64_t look, hit, win, mask; uint32_t thr; vu_am_reg *reg; } vu_am_hdr;
+/* Whether the window just ended with too few hits (thr: the hits needed per 65536 lookups) */
+static bool vu_am_window(vu_am_hdr *h) {
+    if (h->hit * 65536u < h->look * (uint64_t)h->thr) return true;
+    h->look = h->hit = 0;
+    return false;
+}
+/* VU_MEMO_DEBUG=1: say when a cache turns off */
+static void vu_am_note_off(const char *name, const vu_am_hdr *h) {
+    const char *d = getenv("VU_MEMO_DEBUG");
+    if (d && *d == '1') fprintf(stderr, "vu: memo: %s turned off: %llu hits in %llu lookups\n", name, (unsigned long long)h->hit, (unsigned long long)h->look);
+}
+/* Whether this call is past the first 64th of the stack it runs on (vu_t_lo..vu_t_hi: this thread's, or
+   this task's): a cached function then calls its body directly (see memo_pass). On one thread the
+   limit is worked out once, when a cache is made; with tasks, each call reads its task's. */
+/* (the stack pointer: read without making a frame, so the wrapper that tests it needs none) */
+static inline __attribute__((always_inline)) uintptr_t vu_am_sp(void) {
+    uintptr_t sp;
+#if defined(__aarch64__)
+    __asm__ volatile("mov %0, sp" : "=r"(sp));
+#elif defined(__x86_64__)
+    __asm__ volatile("mov %%rsp, %0" : "=r"(sp));
+#else
+    sp = (uintptr_t)__builtin_frame_address(0);
+#endif
+    return sp;
+}
+#if defined(VU_ONE_THREAD) && !defined(VU_MT) && !defined(_OPENMP) && !defined(VU_PROF)
+static uintptr_t vu_am_lim;
+static void vu_am_deep_init(void) { if (!vu_am_lim && vu_t_hi > vu_t_lo) vu_am_lim = vu_t_hi - (vu_t_hi - vu_t_lo) / 64; }
+static inline bool vu_am_deep(void) { return vu_am_sp() < vu_am_lim; }
+#else
+static void vu_am_deep_init(void) {}
+static inline bool vu_am_deep(void) {
+    uintptr_t hi = vu_t_hi;
+    return hi && vu_am_sp() < hi - (hi - vu_t_lo) / 64;
+}
+#endif
+#if defined(VU_ONE_THREAD) && !defined(VU_MT) && !defined(_OPENMP) && !defined(VU_PROF)
+/* (one thread: the caches are statics, reachable until the program ends) */
+static vu_am_reg *vu_am_register(void *c, void (*drop)(void *)) { (void)c; (void)drop; return NULL; }
+static void vu_am_unregister(vu_am_reg *r) { (void)r; }
+#else
+/* Each thread's caches, freed when the thread ends (a pthread key's destructor gets the list) */
+struct vu_am_reg { void *c; void (*drop)(void *); vu_am_reg *next; };
+static pthread_key_t vu_am_key;
+static pthread_once_t vu_am_once = PTHREAD_ONCE_INIT;
+static VU_TL vu_am_reg *vu_am_regs;
+static void vu_am_thread_end(void *p) {
+    for (vu_am_reg *r = (vu_am_reg *)p, *nx; r; r = nx) {
+        nx = r->next;
+        if (r->c) r->drop(r->c);
+        free(r);
+    }
+}
+static void vu_am_key_init(void) { pthread_key_create(&vu_am_key, vu_am_thread_end); }
+static vu_am_reg *vu_am_register(void *c, void (*drop)(void *)) {
+    pthread_once(&vu_am_once, vu_am_key_init);
+    vu_am_reg *r = (vu_am_reg *)malloc(sizeof *r);
+    if (!r) vu_oom();
+    r->c = c;
+    r->drop = drop;
+    r->next = vu_am_regs;
+    vu_am_regs = r;
+    pthread_setspecific(vu_am_key, r);
+    return r;
+}
+static void vu_am_unregister(vu_am_reg *r) { if (r) r->c = NULL; }
+#endif
+
+#ifdef VU_MEMO_TRAIN
+/* -- The training build: each candidate's wrapper counts its calls, the hits a cache of 16384 entries
+   (the same sets and CLOCK) would have had, the time the calls that would have hit took (inclusive,
+   less the instrumentation of the calls inside them), the time hashing the arguments took, and the
+   key's bytes. At exit each function's totals are appended to $VU_MEMO_PROFILE (vu-memo.profile), one
+   line each. */
+#include <fcntl.h>
+#ifdef __APPLE__
+#include <mach/mach_time.h>
+#endif
+static inline uint64_t vu_at_now(void) {
+#ifdef __APPLE__
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    return mach_absolute_time() * tb.numer / tb.denom;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+#endif
+}
+#define VU_AT_SETS 4096
+#define VU_AT_SEEN 65536
+typedef struct vu_at_stat {
+    const char *name;
+    int sret;             /* it returns a Str (a hit copies it) */
+    pthread_mutex_t mu;
+    uint64_t calls, hits, t_all, t_hit, t_hash, kbytes, kmax, seen_n;
+    uint64_t *sim;        /* VU_AT_SETS * 4 key hashes */
+    uint8_t *ref, *hand;
+    uint64_t *seen;       /* a sample of the distinct keys (1 in 16), for the entry budget */
+    struct vu_at_stat *next;
+} vu_at_stat;
+typedef struct { uint64_t t1, own, over0; bool hit, on; } vu_at_frame;
+static pthread_mutex_t vu_at_lock = PTHREAD_MUTEX_INITIALIZER;
+static vu_at_stat *vu_at_all;
+static uint64_t vu_at_tick;   /* what reading the clock costs */
+static VU_TL uint64_t vu_at_over;   /* this thread's time spent instrumenting, so far */
+static void vu_at_dump(void) {
+    const char *path = getenv("VU_MEMO_PROFILE");
+    if (!path || !*path) path = "vu-memo.profile";
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    pthread_mutex_lock(&vu_at_lock);
+    for (vu_at_stat *t = vu_at_all; t; t = t->next) {
+        pthread_mutex_lock(&t->mu);
+        char line[512];
+        int n = snprintf(line, sizeof line, "%s %d %llu %llu %llu %llu %llu %llu %llu %llu\n", t->name, t->sret,
+            (unsigned long long)t->calls, (unsigned long long)t->hits, (unsigned long long)t->t_all,
+            (unsigned long long)t->t_hit, (unsigned long long)t->t_hash, (unsigned long long)t->kbytes,
+            (unsigned long long)t->kmax, (unsigned long long)(t->seen_n * 16));
+        uint64_t calls = t->calls;
+        pthread_mutex_unlock(&t->mu);
+        if (n > 0 && n < (int)sizeof line && calls > 0 && write(fd, line, (size_t)n) < 0) break;
+    }
+    pthread_mutex_unlock(&vu_at_lock);
+    close(fd);
+}
+static void vu_at_start(vu_at_stat *t) {
+    pthread_mutex_lock(&vu_at_lock);
+    if (!t->sim) {
+        if (!vu_at_all) {
+            atexit(vu_at_dump);
+            uint64_t a = vu_at_now(), b = a;
+            for (int i = 0; i < 1000; i++) b = vu_at_now();
+            vu_at_tick = (b - a) / 1000;
+        }
+        pthread_mutex_init(&t->mu, NULL);
+        t->ref = (uint8_t *)calloc(VU_AT_SETS * 4, 1);
+        t->hand = (uint8_t *)calloc(VU_AT_SETS, 1);
+        t->seen = (uint64_t *)calloc(VU_AT_SEEN, 8);
+        t->next = vu_at_all;
+        vu_at_all = t;
+        uint64_t *sim = (uint64_t *)calloc(VU_AT_SETS * 4, 8);
+        if (!sim || !t->ref || !t->hand || !t->seen) vu_oom();
+        __atomic_store_n(&t->sim, sim, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&vu_at_lock);
+}
+/* A call whose key has more than VU_AT_BIG bytes isn't hashed (hashing megabytes a call would make the
+   training run take hours): counted as a miss, its hashing's cost estimated (4 bytes a ns). Its bytes
+   don't count toward the most a key had, so the cached build doesn't look such keys up either. */
+#define VU_AT_BIG 65536
+static void vu_at_big(vu_at_stat *t, int64_t kb) {
+    if (!__atomic_load_n(&t->sim, __ATOMIC_ACQUIRE)) vu_at_start(t);
+    pthread_mutex_lock(&t->mu);
+    t->calls++;
+    t->t_hash += (uint64_t)kb / 4;
+    t->kbytes += (uint64_t)kb;
+    pthread_mutex_unlock(&t->mu);
+}
+/* t0: before the key was hashed */
+static void vu_at_begin(vu_at_stat *t, uint64_t h, int64_t kb, uint64_t t0, vu_at_frame *f) {
+    if (!__atomic_load_n(&t->sim, __ATOMIC_ACQUIRE)) vu_at_start(t);
+    uint64_t t1 = vu_at_now();
+    pthread_mutex_lock(&t->mu);
+    t->calls++;
+    uint64_t hc = t1 - t0;
+    t->t_hash += hc > vu_at_tick ? hc - vu_at_tick : 0;
+    t->kbytes += (uint64_t)kb;
+    if ((uint64_t)kb > t->kmax) t->kmax = (uint64_t)kb;
+    uint64_t s = (h >> 1) & (VU_AT_SETS - 1);
+    uint64_t *e = t->sim + s * 4;
+    uint8_t *ref = t->ref + s * 4;
+    f->hit = false;
+    f->on = true;
+    for (int w = 0; w < 4; w++)
+        if (e[w] == h) { ref[w] = 1; f->hit = true; t->hits++; break; }
+    if (!f->hit) {
+        int w = 0;
+        while (w < 4 && e[w]) w++;
+        if (w == 4) {
+            w = t->hand[s];
+            while (ref[w]) { ref[w] = 0; w = (w + 1) & 3; }
+            t->hand[s] = (uint8_t)((w + 1) & 3);
+        }
+        e[w] = h;
+        ref[w] = 0;
+    }
+    if (((h >> 40) & 15) == 0 && t->seen_n < VU_AT_SEEN / 2) {
+        uint64_t i = (h >> 13) & (VU_AT_SEEN - 1);
+        while (t->seen[i] && t->seen[i] != h) i = (i + 1) & (VU_AT_SEEN - 1);
+        if (!t->seen[i]) { t->seen[i] = h; t->seen_n++; }
+    }
+    pthread_mutex_unlock(&t->mu);
+    f->t1 = vu_at_now();
+    f->own = f->t1 - t0 + vu_at_tick;   /* this call's own instrumentation before its body */
+    f->over0 = vu_at_over;
+    vu_at_over += f->own;
+}
+static void vu_at_end(vu_at_stat *t, vu_at_frame *f) {
+    uint64_t t2 = vu_at_now();
+    uint64_t span = t2 - f->t1;
+    uint64_t nested = vu_at_over - f->over0 - f->own;   /* instrumenting the calls inside the body */
+    uint64_t incl = span > nested ? span - nested : 0;
+    pthread_mutex_lock(&t->mu);
+    t->t_all += incl;
+    if (f->hit) t->t_hit += incl;
+    pthread_mutex_unlock(&t->mu);
+    vu_at_over += vu_at_now() - t2 + vu_at_tick;
+}
+#endif

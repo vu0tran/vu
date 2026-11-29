@@ -2,6 +2,8 @@
 # One program, every check, one summary: tests/try.sh FILE.vu [ARGS...]
 #   check (the error, if any), a quick run, an ASan/UBSan/LeakSanitizer run (same output required),
 #   and the generated C audited under gcc -Wall -Wextra (the flags run_differential.sh uses).
+#   VU_TRY_FLAGS: more options for the sanitizer build (--memo-force f: f cached), so the quick run,
+#   built without them, is what its output must match.
 here="$(cd "$(dirname "$0")/.." && pwd)"
 VU=${VU:-"$here/vu"}
 f=$1; shift
@@ -11,7 +13,7 @@ quick=$($VU run "$f" "$@" 2>"$work/qerr"); qrc=$?
 echo "$quick" | head -40
 head -12 "$work/qerr"
 echo "-- run: exit $qrc"
-$VU build "$f" --san -o "$work/san" --emit-c "$work/c.c" >/dev/null 2>&1 || { echo "-- san: build failed"; exit 1; }
+$VU build "$f" --san $VU_TRY_FLAGS -o "$work/san" --emit-c "$work/c.c" >/dev/null 2>&1 || { echo "-- san: build failed"; exit 1; }
 san=$("$work/san" "$@" 2>"$work/serr"); src=$?
 grep -m3 -A8 'ERROR\|runtime error\|LeakSanitizer' "$work/serr"
 if [ "$san" = "$quick" ] && [ $src -eq $qrc ]; then echo "-- san: clean, same output"; else

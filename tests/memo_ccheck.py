@@ -1,0 +1,80 @@
+"""The zero-overhead check of adaptive memoization: the C of a memo build (memo.c) must be the C of the
+plain build (plain.c) with only the cached functions wrapped. For each cached function f, fn_f's
+definition becomes fn_f__mb (the same text otherwise) and a wrapper named fn_f is added after the
+program's functions; the runtime part (from "/* -- Adaptive memoization" to "/* end of adaptive
+memoization */") and the wrappers' declarations are added. Everything else must be byte-identical.
+  python3 memo_ccheck.py plain.c memo.c CACHED...   (prints what differs; exit 1 if anything does)"""
+import re
+import sys
+
+
+def parts(text):
+    head, sep, rest = text.partition("\n/* vu-parts */\n")
+    if not sep:
+        sys.exit("no /* vu-parts */ marker")
+    return head, rest.split("/* vu-part */\n")
+
+
+def main():
+    plain = open(sys.argv[1], encoding="utf8").read()
+    memo = open(sys.argv[2], encoding="utf8").read()
+    # (a cached function's body is marked to be inlined into its wrapper)
+    memo = "\n".join(l.replace(" __attribute__((always_inline)) inline ", " ").replace(" __attribute__((always_inline)) ", " ") if "__mb(" in l else l for l in memo.split("\n"))
+    cached = sys.argv[3:]
+    ph, pp = parts(plain)
+    mh, mp = parts(memo)
+    bad = []
+    # the head: the runtime part out, each wrapper's declaration out, fn_f__mb's back to fn_f
+    a = mh.find("/* -- Adaptive memoization")
+    b = mh.find("/* end of adaptive memoization */\n")
+    if cached:
+        if a < 0 or b < 0:
+            bad.append("the memo build has no runtime part")
+        else:
+            mh = mh[:a] + mh[b + len("/* end of adaptive memoization */\n"):]
+    elif a >= 0:
+        bad.append("nothing is cached, but the memo build has the runtime part")
+    lines = mh.split("\n")
+    for f in cached:
+        decl = [i for i, l in enumerate(lines) if re.match(r"^VU_FNI? .*\bfn_%s\(" % re.escape(f), l) and l.endswith(");")]
+        if not decl:
+            bad.append("no declaration of the wrapper fn_%s" % f)
+            continue
+        del lines[decl[-1]]
+        lines = [l for l in lines if not re.match(r"^VU_FN __attribute__\(\(noinline\)\) .*\bvu_amw_%s\(.*\);$" % re.escape(f), l)]
+        lines = [l.replace(" fn_%s__mb(" % f, " fn_%s(" % f) if l.endswith(");") else l for l in lines]
+    mh = "\n".join(lines)
+    if mh != ph:
+        pl, ml = ph.split("\n"), mh.split("\n")
+        for i in range(min(len(pl), len(ml))):
+            if pl[i] != ml[i]:
+                bad.append("the head differs at line %d: %r vs %r" % (i + 1, pl[i][:120], ml[i][:120]))
+                break
+        else:
+            bad.append("the head differs in length: %d vs %d lines" % (len(pl), len(ml)))
+    # the functions: each plain one unchanged (a cached one renamed), and one wrapper per cached function
+    rest = list(mp)
+    for part in pp:
+        want = part
+        for f in cached:
+            m = re.match(r"^VU_FNI? [^\n]*?\bfn_%s\(" % re.escape(f), part)
+            if m:
+                want = part.replace(" fn_%s(" % f, " fn_%s__mb(" % f, 1)
+        if want in rest:
+            rest.remove(want)
+        else:
+            first = part.split("\n", 1)[0]
+            bad.append("a function's C changed: %s" % first[:160])
+    if len(rest) != 2 * len(cached):
+        bad.append("%d parts left over, not %d (a wrapper and its cache for each)" % (len(rest), 2 * len(cached)))
+    for f in cached:
+        if not any(re.match(r"^VU_FNI? [^\n]*?\bfn_%s\(" % re.escape(f), r) for r in rest):
+            bad.append("no wrapper for %s" % f)
+        if not any(re.match(r"^VU_FN __attribute__\(\(noinline\)\) [^\n]*?\bvu_amw_%s\(" % re.escape(f), r) for r in rest):
+            bad.append("no cache function for %s" % f)
+    for x in bad:
+        print(x)
+    sys.exit(1 if bad else 0)
+
+
+main()

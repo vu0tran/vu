@@ -86,6 +86,13 @@ jobs:
           fails=$(grep -a -A2 '^FAIL' targeted.log | grep -v '^--' | head -150 | cut -c1-400 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
           [ -n "$fails" ] && echo "::error::$fails"
           [ $ok = 1 ]
+      - name: Adaptive memoization (vu build --memo-train, --memo-force)
+        if: matrix.group == 'core' && always()
+        run: |
+          tests/run_memo.sh > memo.log 2>&1 && ok=1 || ok=0
+          tail -3 memo.log
+          msg=$(grep -A2 '^FAIL' memo.log | head -20 | cut -c1-600 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          [ $ok = 1 ] || { echo "::error::$msg"; exit 1; }
       - name: Libraries (vu build --lib) called from C and Python
         if: matrix.group == 'core' && always()
         run: |

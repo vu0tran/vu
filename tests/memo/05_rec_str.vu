@@ -1,0 +1,30 @@
+# attack: recursion through Str arguments and a Str result (a hit returns its own copy, which the
+# caller frees and changes), views (s[a..b]) as keys, and the empty Str
+# memo: --memo-force ed,rev
+# cached: ed,rev
+fn ed(a: Str, b: Str, i: Int, j: Int) -> Int:
+  if i == a.len: return b.len - j
+  if j == b.len: return a.len - i
+  if a[i] == b[j]: return ed(a, b, i + 1, j + 1)
+  let x = ed(a, b, i + 1, j)
+  let y = ed(a, b, i, j + 1)
+  let z = ed(a, b, i + 1, j + 1)
+  var m = x
+  if y < m: m = y
+  if z < m: m = z
+  return m + 1
+
+fn rev(s: Str) -> Str:
+  if s.len <= 1: return s + ""
+  let h = s.len / 2
+  return rev(s[h..s.len]) + rev(s[0..h])
+
+fn main():
+  let words = ["kitten", "sitting", "saturday", "sunday", "", "a", "intention", "execution"]
+  var t = 0
+  for a in words:
+    for b in words: t += ed(a, b, 0, 0)
+  var r = rev("hello world, memo")
+  r += "?"
+  let r2 = rev("hello world, memo")
+  print("{t} {r} {r2} [{rev("")}] {rev("abcabcabc")}")

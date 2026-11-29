@@ -1,0 +1,36 @@
+# attack: asked to cache what it mustn't: a function that prints, one with a var parameter, one given
+# Fs, one calling a function value, one returning a list, one calling an impure helper, one that
+# throws: nothing is cached, and the C is exactly the plain build's
+# memo: --memo-force loud,bump,size,apply,evens,via,parse
+# cached: none
+fn loud(x: Int) -> Int:
+  print("loud {x}")
+  return x + 1
+
+fn bump(var n: Int, x: Int) -> Int:
+  n += 1
+  return n + x
+
+fn size(fs: Fs, p: Str) -> Int:
+  return (fs.read(p) else "").len
+
+fn apply(f: fn(Int) -> Int, x: Int) -> Int:
+  return f(x)
+
+fn evens(n: Int) -> [Int]:
+  var out: [Int] = []
+  for i in 0..n: out.push(2 * i)
+  return out
+
+fn via(x: Int) -> Int:
+  return loud(x) * 2
+
+fn parse(s: Str) -> Int throws:
+  if s == "": fail "empty"
+  return s.len
+
+fn main(fs: Fs):
+  var n = 0
+  var t = loud(1) + loud(1) + bump(&n, 2) + bump(&n, 2) + size(fs, "nope") + apply(fn(x) => x * 3, 4)
+  t += evens(4).len + via(3) + via(3) + (parse("ab") else 0)
+  print("{t} {n}")
