@@ -1,0 +1,86 @@
+# Expression trees as an enum: build random trees, simplify them into new trees, evaluate.
+type Expr:
+  Num(v: Int)
+  Var
+  Add(a: Expr?, b: Expr?)
+  Mul(a: Expr?, b: Expr?)
+  Neg(e: Expr?)
+
+fn build(var seed: Int, d: Int) -> Expr:
+  seed = seed *% 6364136223846793005 +% 1442695040888963407
+  let k = (seed >>> 40) % 8
+  if d == 0 or k == 0:
+    if k % 2 == 0: return Var
+    return Num((seed >>> 20) % 10)
+  if k < 4: return Add(build(&seed, d - 1), build(&seed, d - 1))
+  if k < 7: return Mul(build(&seed, d - 1), build(&seed, d - 1))
+  return Neg(build(&seed, d - 1))
+
+fn num(e: Expr) -> Int:
+  match e:
+    Num(v): return v
+    _: return -1
+
+fn fold_o(o: Expr?) -> Expr:
+  if e = o: return fold(e)
+  return Num(0)
+
+# a new tree with constant parts folded
+fn fold(e: Expr) -> Expr:
+  match e:
+    Num(v): return Num(v)
+    Var: return Var
+    Add(a, b):
+      let x = fold_o(a)
+      let y = fold_o(b)
+      let p = num(x)
+      let q = num(y)
+      if p >= 0 and q >= 0: return Num((p + q) % 1000003)
+      return Add(x, y)
+    Mul(a, b):
+      let x = fold_o(a)
+      let y = fold_o(b)
+      let p = num(x)
+      let q = num(y)
+      if p >= 0 and q >= 0: return Num((p * q) % 1000003)
+      return Mul(x, y)
+    Neg(a):
+      let x = fold_o(a)
+      let p = num(x)
+      if p >= 0: return Num((1000003 - p) % 1000003)
+      return Neg(x)
+
+fn eval_o(o: Expr?, x: Int) -> Int:
+  if e = o: return eval(e, x)
+  return 0
+
+fn eval(e: Expr, x: Int) -> Int:
+  match e:
+    Num(v): return v
+    Var: return x
+    Add(a, b): return (eval_o(a, x) + eval_o(b, x)) % 1000003
+    Mul(a, b): return (eval_o(a, x) * eval_o(b, x)) % 1000003
+    Neg(a): return (1000003 - eval_o(a, x)) % 1000003
+
+fn size_o(o: Expr?) -> Int:
+  if e = o: return size(e)
+  return 0
+
+fn size(e: Expr) -> Int:
+  match e:
+    Num(_): return 1
+    Var: return 1
+    Add(a, b): return 1 + size_o(a) + size_o(b)
+    Mul(a, b): return 1 + size_o(a) + size_o(b)
+    Neg(a): return 1 + size_o(a)
+
+fn main():
+  let n = arg(1, 3000)
+  let d = arg(2, 14)
+  var seed = 42
+  var total = 0
+  for i in 0..n:
+    let e = build(&seed, d)
+    let f = fold(e)
+    total = (total + size(e) + size(f) + eval(f, i)) % 1000000007
+  print("{total}")

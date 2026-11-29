@@ -1,0 +1,31 @@
+# Lists of lists: a grid rebuilt every step from the last one (a blur with wrap-around), rows allocated fresh.
+fn step(g: [[Int]]) -> [[Int]]:
+  let n = g.len
+  var out: [[Int]] = []
+  for i in 0..n:
+    let up = g[(i + n - 1) % n]
+    let row = g[i]
+    let down = g[(i + 1) % n]
+    var r: [Int] = []
+    r.reserve(n)
+    for j in 0..n:
+      let l = (j + n - 1) % n
+      let rt = (j + 1) % n
+      r.push((up[j] + down[j] + row[l] + row[rt] + 4 * row[j]) / 8)
+    out.push(r)
+  return out
+
+fn main():
+  let n = arg(1, 2000)
+  let steps = arg(2, 40)
+  var g: [[Int]] = []
+  for i in 0..n:
+    var r: [Int] = []
+    for j in 0..n: r.push((i * 7919 + j * 104729) % 1000)
+    g.push(r)
+  for _ in 0..steps:
+    g = step(g)
+  var s = 0
+  for r in g:
+    for v in r: s += v
+  print("{s}")

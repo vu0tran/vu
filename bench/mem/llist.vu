@@ -1,0 +1,37 @@
+# Singly linked lists: build by prepending, reverse in place, sum, drop; many lists of moderate length.
+type Cell:
+  v: Int
+  next: Cell?
+
+fn sum(l: Cell?) -> Int:
+  var s = 0
+  if c = l: s = c.v + sum(c.next)
+  return s
+
+fn reverse(own l: Cell?) -> Cell?:
+  var cur = l
+  var out: Cell? = nil
+  var more = true
+  while more:
+    var nx: Cell? = nil
+    more = false
+    if var c = cur:
+      swap(&nx, &c.next)
+      swap(&c.next, &out)
+      more = true
+    if more:
+      out = cur
+      cur = nx
+  return out
+
+fn main():
+  let k = arg(1, 4000)
+  let len = arg(2, 1000)
+  var total = 0
+  for i in 0..k:
+    var l: Cell? = nil
+    for j in 0..len:
+      l = Cell((i * j) % 1000, l)
+    let r = reverse(l)
+    total += sum(r)
+  print("{total}")
