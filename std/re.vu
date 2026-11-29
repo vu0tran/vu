@@ -39,6 +39,10 @@ type Regex:
   asserts: Bool    # the pattern has assertions (\b ^ $...): the DFAs' states then carry a context
   bol_only: Bool   # every match starts with ^ (or \A): one can only start at the beginning
   fwd, anch, rev: Dfa
+  # a required inner literal (see "the inner literal" below): text every match contains, after a
+  # part `pre` of the pattern whose characters never include its first byte ("" if there's none)
+  inner: Str
+  pre: Dfa         # that part of the pattern, reversed: run backwards from the literal
 
 # A DFA whose states stand for the VM's ordered thread lists, together with what's on the side of the
 # position already read (for assertions: the start of the text, a word character or not; reading
@@ -133,7 +137,7 @@ fn compile(pattern: Str) -> Regex throws:
       k += 3
     most = max(most, e.len)
     enc.push(e)
-  var r = Regex(prog, classes, p.ngroups, pattern + "", em.nslots, enc, 1 << most, [], false, [], [], 0, false, [], "", false, false, no_dfa(), no_dfa(), no_dfa())
+  var r = Regex(prog, classes, p.ngroups, pattern + "", em.nslots, enc, 1 << most, [], false, [], [], 0, false, [], "", false, false, no_dfa(), no_dfa(), no_dfa(), "", no_dfa())
   r.first = first_bytes(r)
   # groups wrapped around the whole pattern, and none inside: (x), ((x))
   let g = wrapping_groups(tree)
@@ -146,6 +150,7 @@ fn compile(pattern: Str) -> Regex throws:
     var at = 0
     if group_offsets(tree, &at, &offs): r.fixed = offs
   build_dfas(&r, tree)?
+  inner_literal(&r, tree)?
   return r
 
 # The bytes a match can start at: the first bytes of what the first consuming instructions accept.
@@ -634,19 +639,25 @@ fn search_from(r: Regex, s: Str, from: Int, no_empty_at: Int, anchored: Bool, fu
     if r.bol_only and from > 0: return nil
     var end = -1
     var start = from
-    if anchored: end = dfa_end(r, r.anch, s, from, no_empty_at == from)
+    if anchored: end = dfa_end(r, r.anch, s, from, no_empty_at == from, -1)
+    elif r.inner != "":
+      # (a match contains the literal, so it's never empty: no_empty_at can't matter)
+      let se = inner_search(r, s, from)
+      if se.len == 0: return nil
+      start = se[0]
+      end = se[1]
     elif no_empty_at == from:
       # after an empty match at from: a match starting here must not be empty (the anchored DFA, its
       # first position not counting); with none, the leftmost match from the next character on
-      end = dfa_end(r, r.anch, s, from, true)
+      end = dfa_end(r, r.anch, s, from, true, -1)
       if end < 0:
         if from >= s.len: return nil
         let next = from + char_len_at(s, from)
-        end = dfa_end(r, r.fwd, s, next, false)
+        end = dfa_end(r, r.fwd, s, next, false, -1)
         if end < 0: return nil
         start = dfa_start(r, s, next, end)
     else:
-      end = dfa_end(r, r.fwd, s, from, false)
+      end = dfa_end(r, r.fwd, s, from, false, -1)
       if end >= 0: start = dfa_start(r, s, from, end)
     if end < 0: return nil
     if start < 0: return vm_search(r, s, from, no_empty_at, anchored, full)   # (never expected)
@@ -1145,8 +1156,9 @@ fn int_strs(xs: [Int]) -> [Str]:
   return out
 
 # Where the match the VM would find ends (forward DFA from `from`), or -1 if there's none.
-# skip_first: a match that would end at from (an empty one) doesn't count.
-fn dfa_end(r: Regex, d: Dfa, s: Str, from: Int, skip_first: Bool) -> Int:
+# skip_first: a match that would end at from (an empty one) doesn't count. stop >= 0: when nothing is
+# in progress at a position i past stop (so no match starts before i), give up there: -2 - i.
+fn dfa_end(r: Regex, d: Dfa, s: Str, from: Int, skip_first: Bool, stop: Int) -> Int:
   var c0 = 0
   if r.asserts and from > 0:
     if is_word(s, from - 1): c0 = C_WORD
@@ -1161,6 +1173,7 @@ fn dfa_end(r: Regex, d: Dfa, s: Str, from: Int, skip_first: Bool) -> Int:
   while true:
     if d.idle[st]:
       # nothing in progress: on to the next place a match can start
+      if stop >= 0 and i > stop: return -2 - i
       if r.lead != "":
         i = s.find(r.lead, i)
         if i < 0: return last
@@ -1200,7 +1213,10 @@ fn char_start_before(s: Str, j: Int) -> Int:
 # Where the match ending at end starts: the leftmost position (not before from) from which the
 # pattern matches up to end, found by running the reversed pattern backwards.
 fn dfa_start(r: Regex, s: Str, from: Int, end: Int) -> Int:
-  let d = r.rev
+  return rev_start(r, r.rev, s, from, end)
+
+# The same with the reversed DFA d (r.rev, or r.pre: where the part before the inner literal can start).
+fn rev_start(r: Regex, d: Dfa, s: Str, from: Int, end: Int) -> Int:
   var c0 = C_END
   if r.asserts and end < s.len:
     if end == s.len - 1 and s[end] == '\n': c0 = C_NLEND
@@ -1356,3 +1372,131 @@ fn leading_text(n: Node, var out: Str) -> Bool:
     let _ = leading_text(n.kids[0], &out)
     return false
   return false
+
+# ---- the inner literal
+#
+# A pattern like \w+@\w+\.com has no text its matches start with, and its first characters are most of
+# the text, so the forward DFA would read nearly every byte. But every match contains "@", after a
+# part (\w+, `pre`) that can't contain "@". So (as Rust's regex does: "reverse inner") the search,
+# from lb, finds the next "@" at q with memmem, runs pre's reversed DFA backwards from q (not past
+# lb) to the leftmost place x0 it can start from, and then the forward DFA from x0. Why that's the
+# match the forward DFA would find from lb: a match starting at x in lb..q has its first "@" at q
+# (pre can't contain the literal's first byte, and there's none in lb..q-1), so pre matches from x
+# to q, and x >= x0. So no match starts before x0, and if pre can't end at q at all, none starts
+# before q + 1: the search goes on from there. The forward DFA stops where nothing is in progress
+# any more past q (no match starts before that place either), and the search goes on from there.
+# The backward runs never pass lb and the forward ones end where the next lb begins: each byte is
+# read a bounded number of times, linear as before.
+#
+# Only for a literal in the pattern's top-level sequence (groups opened up), not inside | or a
+# repeat, after something, whose first byte is ASCII and accepted by nothing before it; and only
+# with the DFAs (not for patterns the VM runs).
+
+fn clone_node(n: Node) -> Node:
+  var kids: [Node] = []
+  for k in n.kids: kids.push(clone_node(k))
+  return Node(n.k + "", n.cp, n.cls, n.min, n.max, n.greedy, kids)
+
+# The pattern as a sequence: groups and concatenations opened up (groups are found later, by the VM).
+fn flat_items(n: Node, var out: [Node]):
+  if n.k == "group": flat_items(n.kids[0], &out)
+  elif n.k == "cat":
+    for k in n.kids: flat_items(k, &out)
+  else: out.push(clone_node(n))
+
+# Whether nothing in n matches the ASCII character c.
+fn never_accepts(r: Regex, n: Node, c: Int) -> Bool:
+  if n.k == "lit": return n.cp != c
+  if n.k == "any": return c == 10
+  if n.k == "cls": return not in_class(r.classes[n.cls], c)
+  for k in n.kids:
+    if not never_accepts(r, k, c): return false
+  return true
+
+# How common each byte is (0: the rarest), as the runtime's vu_byte_rank, which its memmem searches by.
+fn byte_rank() -> [Int]:
+  return [
+    73, 0, 1, 2, 3, 4, 5, 6, 7, 217, 246, 8, 9, 104, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+    255, 175, 244, 181, 168, 164, 196, 207, 243, 232, 182, 191, 242, 221, 239, 208, 225, 228, 223, 210, 209, 204, 206, 201, 199, 198, 237, 213, 183, 233, 195, 170,
+    163, 197, 180, 192, 186, 203, 184, 173, 169, 205, 165, 174, 190, 185, 200, 187, 194, 162, 193, 212, 211, 178, 172, 171, 166, 167, 160, 220, 202, 219, 161, 229,
+    188, 248, 227, 241, 238, 254, 235, 231, 230, 250, 189, 222, 245, 234, 252, 247, 240, 179, 251, 249, 253, 236, 224, 214, 218, 226, 177, 216, 176, 215, 158, 28,
+    157, 137, 138, 93, 29, 88, 74, 94, 30, 136, 155, 120, 130, 100, 128, 148, 75, 105, 106, 121, 149, 134, 115, 116, 110, 154, 145, 95, 117, 89, 101, 152,
+    147, 122, 90, 111, 109, 133, 141, 118, 91, 142, 84, 126, 96, 123, 76, 135, 97, 98, 99, 77, 85, 144, 102, 86, 150, 107, 108, 124, 113, 129, 156, 112,
+    31, 32, 114, 153, 87, 78, 33, 79, 34, 35, 36, 37, 80, 38, 127, 119, 140, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53,
+    54, 103, 159, 143, 131, 125, 139, 92, 132, 55, 81, 56, 82, 83, 57, 151, 146, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72
+  ]
+
+fn inner_literal(var r: Regex, tree: Node) throws:
+  if r.lead != "" or not r.dfa: return
+  var items: [Node] = []
+  flat_items(tree, &items)
+  let rank = byte_rank()
+  var best = -1
+  var best_text = ""
+  var best_score = 1000
+  var i = 0
+  while i < items.len:
+    if items[i].k != "lit":
+      i += 1
+      continue
+    var j = i
+    var t = ""
+    while j < items.len and items[j].k == "lit":
+      t += chr(items[j].cp)
+      j += 1
+    let c0 = items[i].cp
+    if i > 0 and c0 >= 0 and c0 < 128:
+      var ok = true
+      for k in 0..i:
+        if not never_accepts(r, items[k], c0):
+          ok = false
+          break
+      if ok:
+        # the rarest byte decides (memmem looks for it), then the longest
+        var score = 1000
+        for k in 0..t.len: score = min(score, rank[int(t[k])])
+        if score < best_score or (score == best_score and t.len > best_text.len):
+          best = i
+          best_text = t + ""
+          best_score = score
+    i = j
+  if best < 0: return
+  var rprog: [Inst] = []
+  var k = best - 1
+  while k >= 0:
+    emit_rev(&rprog, items[k])?
+    k -= 1
+  rprog.push(Inst(MATCH, 0, 0))
+  var reps = [0]
+  for x in r.points: reps.push(x)
+  reps.push(-1)
+  let pre = build_dfa(r, rprog, reps, false, false) else return
+  r.pre = pre
+  r.inner = best_text
+
+# [start, end] of the match search_from would find from `from` (not anchored), or [] if there's none.
+# When the literal keeps turning up right where the last try stopped (a common one, as " " in text),
+# looking for it doesn't skip anything and costs a second pass over each part: the forward DFA then
+# goes on alone from there (no match starts before lb).
+fn inner_search(r: Regex, s: Str, from: Int) -> [Int]:
+  var lb = from
+  var near = 0
+  while lb <= s.len:
+    let q = s.find(r.inner, lb)
+    if q < 0: return []
+    if q - lb < 16:
+      near += 1
+      if near >= 3:
+        let e = dfa_end(r, r.fwd, s, lb, false, -1)
+        if e < 0: return []
+        return [dfa_start(r, s, lb, e), e]
+    else: near = 0
+    let x0 = rev_start(r, r.pre, s, lb, q)
+    if x0 < 0:
+      lb = q + 1
+      continue
+    let e = dfa_end(r, r.fwd, s, x0, false, q)
+    if e >= 0: return [dfa_start(r, s, x0, e), e]
+    if e == -1: return []
+    lb = -2 - e
+  return []

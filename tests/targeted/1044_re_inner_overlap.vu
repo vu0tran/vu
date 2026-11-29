@@ -1,0 +1,20 @@
+# attack: the inner literal (memmem, then the DFAs backwards and forwards from it): overlapping candidates, a literal several times in a row and inside one match, candidates that fail before one that matches, the literal at the very start and end of the text, finditer, sub and split
+# expect: output [@] 2:9,10:17 a@<> <> @z.com q@.com a@| | @z.com q@.com / [@@] 0:3,5:8,11:14 <>@@<> @@<> |@@| @@| / [ ms] 3:7,8:13,22:26  ms<> <>  ms 3 m <>  ms| |  ms 3 m | / [aa] 0:2,2:4,4:7 <><><>a |||a / [@] 0:3 <> | / [@] 0:1,1:3,3:6 <><><> ||| / [@] 0:4,4:8 <><>@a@ ||@a@
+import re
+
+fn one(pat: Str, s: Str) -> Str:
+  let r = re.compile(pat) else return "error"
+  var it: [Str] = []
+  for m in re.finditer(r, s): it.push("{m.start}:{m.end}")
+  return "[" + r.inner + "] " + ",".join(it) + " " + re.sub(r, s, "<>") + " " + "|".join(re.split(r, s))
+
+fn main():
+  var out: [Str] = []
+  out.push(one("\\w+@\\w+\\.com", "a@b@c.com x@y.com @z.com q@.com"))
+  out.push(one("\\w+@@", "a@@@@b@@ @@c@@"))
+  out.push(one("[0-9]+ ms", " ms1 ms 22 ms  ms 3 m 4 ms"))
+  out.push(one("\\d*aa", "aaaa1aaa"))
+  out.push(one("\\w+@", "ab@"))
+  out.push(one("x*@", "@x@xx@"))
+  out.push(one("[ab]+@[ab]+@", "a@b@a@b@@a@"))
+  print(" / ".join(out).replace("\n", "~"))
