@@ -1,0 +1,35 @@
+# attack: what an unordered loop keeps in order: a body with lets, an if/elif/else, an inner loop, calls, pushes to a log, a variable from outside assigned (last = i), list elements written, and three sums (a Float +=, a Float -= in a branch, an Int counter +=) over a range from -5 to 47 and one from 3 to 3: the log, last and the written elements are exactly what the plain loop gives, the Int counter is exact, and the Float sums' bits equal the Python model's
+# expect: output 6.329411363029804 -0.268661001549676 53 46 28.3138237504515 7.25 | -3 0 3 6 9 12 15 18 21 24 27 30 33 36 39 42 45
+fn weight(i: Int) -> Float:
+  return float(i * i % 7) * 0.1 + 1.0 / float(i + 7)
+
+fn main():
+  var log: [Int] = []
+  var out = [0.0] * 60
+  var pos = 0.0
+  var neg = 1.5
+  var count = 0
+  var last = -100
+  unordered for i in -5..47:
+    let w = weight(i)
+    var inner = 0.0
+    for j in 0..(i + 5) % 4:
+      inner = inner + float(j) * 0.125
+    if i % 3 == 0:
+      pos += w + inner
+      log.push(i)
+    elif i % 3 == 1 or i % 3 == -2:
+      neg -= w / 3.0
+      count += 2
+    else:
+      count += 1
+    out[i + 5] = w * 2.0
+    last = i
+  var empty = 7.25
+  unordered for i in 3..3:
+    empty += float(i)
+  var o: [Str] = []
+  for x in log: o.push("{x}")
+  var es = 0.0
+  for x in out: es = es + x
+  print("{pos} {neg} {count} {last} {es} {empty} | " + " ".join(o))

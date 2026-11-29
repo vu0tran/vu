@@ -198,6 +198,28 @@ fn stmts(var g: G, b: Node) -> Bool:
   g.rest.pop()
   return div
 
+# An unordered loop (rewritten by the parser: unordered_loop) splits sums of Floats and Ints. Its
+# partials start at -0.0 as the parser wrote them; for an Int sum, at -0 (the literal made an Int).
+fn unordered_sums(g: G, n: Node) -> Node:
+  var ints: [Str] = []
+  for name in n.names:
+    let v = lookup(g, name)
+    if v < 0: err(g, n.line, "unknown variable '" + name + "'")
+    let ty = g.vars[v].ty
+    if ty == "Int": ints.push(name + "")
+    elif ty != "Float":
+      err(g, n.line, "an unordered loop splits sums of Floats and Ints; '" + name + "' is " + tn(ty))
+  var m = copy_node(n)
+  if ints.len == 0: return m
+  for i in 0..m.kids[1].kids.len:
+    var lane = false
+    if m.kids[1].kids[i].k == "let" and m.kids[1].kids[i].kids.len == 1 and m.kids[1].kids[i].kids[0].k == "un":
+      lane = has_str(ints, m.kids[1].kids[i].kids[0].v)
+    if lane:
+      m.kids[1].kids[i].kids[0].kids[0].k = "int"
+      m.kids[1].kids[i].kids[0].kids[0].ival = 0
+  return m
+
 fn stmt(var g: G, n: Node) -> Bool:
   let k = n.k
   if k == "let": return s_let(&g, n)
@@ -207,7 +229,11 @@ fn stmt(var g: G, n: Node) -> Bool:
   if k == "return": return s_return(&g, n)
   if k == "fail": return s_fail(&g, n)
   if k == "break" or k == "continue": return loop_exit(&g, n, k)
-  if k == "if": return s_if(&g, n)
+  if k == "if":
+    if n.op == "unordered":
+      let m = unordered_sums(g, n)
+      return s_if(&g, m)
+    return s_if(&g, n)
   if k == "while":
     let pushed = rep_enter(&g, n.line, "while")   # (its condition runs on every pass too)
     let d = s_while(&g, n)
@@ -2482,7 +2508,7 @@ fn rp_call(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
   let f = e.kids[0].name
   if f in env or (c.depth == 0 and lookup(g, f) >= 0): return iv_top()
   let na = args.len
-  if f == "float" and na == 1 and e.kids[1].kids.len == 1 and e.kids[1].kids[0].id in c.dex and c.b >= 1 << 24 and (f in env) == false:
+  if f == "float" and na == 1 and e.kids[1].kids.len == 1 and e.kids[1].kids[0].id in c.dex and c.b >= 1 << 24 and (f in env) == false and not g.unord_lanes:
     # float() of an Int expression exact in double, in double arithmetic: the C compiler vectorizes it
     # where 64-bit integer multiplies don't (gcc on ARM64 and pre-AVX-512 x86)
     if not (e.kids[1].kids[0].k == "name" or e.kids[1].kids[0].k == "int"): rp_mark(&c, e.id, "D", args[0], iv_top())
@@ -3124,7 +3150,13 @@ fn versioned(var g: G, n: Node, header: Str, cn: Str, ta: Str, tb: Str, step: St
   plan = vhoist(&g, n, cn, ta, tb, step, s)
   if not g.spec: vaccum(g, n, ta, tb, s, &plan)
   vaffine(g, n, ta, tb, step, s, &plan)
+  # (an unordered loop's lanes keep Int arithmetic in Ints, not doubles: the double form is for the C
+  # compiler's vectorizer, and the C compiler runs the lanes side by side as they are, its 64-bit integer
+  # multiplies cheaper than the double form's extra Float operations: spectral-norm 0.80 -> 0.53 s on one thread, bench/design/unordered)
+  let ul = g.unord_lanes
+  g.unord_lanes = n.name.startswith("unordered__t")
   rprove(&g, n, ta, tb, s, &plan)
+  g.unord_lanes = ul
   for id, c in plan.always: g.plain_idx[id] = c + ""
   let d = vcopies(&g, n, header, cn, before, plan, s, ta, tb, &lp)
   for id, _ in plan.always: g.plain_idx.remove(id)

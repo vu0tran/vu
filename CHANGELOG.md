@@ -5259,3 +5259,71 @@ pool-mode run once got "Invalid argument" from connect under load and passed alo
 Not done: `share()` is still impure (deterministic, but a candidate making one would show `vu_sh*` in
 its C anyway); making vtsc's checker state cacheable needs its reads to stop going through tables that
 are written while checking, which this doesn't attempt.
+
+## Round 39c (prototype): unordered sums (branch idea-unordered)
+
+`unordered for i in a..b: s += e` lets a loop's Float (and Int) sums be split: 8 partial sums, pass t
+into partial t mod 8, combined in a fixed tree, the last n mod 8 passes added in order. The passes
+still run in order, so everything but the sums is as in a `for` loop, and the order is part of the
+language (not the target's vector width), so the result is the same on every run and machine; it may
+differ from the plain loop's in the last bits, within gamma(n/8 + 11) * sum |x|. Rust can't do this
+without changing the program: `iter().sum()` keeps the order and stable Rust has no fast-math. The
+rule is in SPEC.md ("Unordered sums"); why it's shaped this way, and what's designed but not built
+(`*=`/`min`/`max`, `for x in xs`, threads), in docs/unordered.md.
+
+The parser rewrites the loop into ordinary Vu (`unordered_loop`, c1_front.vu): partials, a `by 8` loop
+whose body is 8 scoped copies of the body (counter `t + k`, sums renamed), the tree, the tail loop. One
+change below it: in the lane copies, range proofs no longer compute exact Int expressions as doubles
+(`g.unord_lanes`): clang runs the 8 lanes as scalars side by side, where the double form's extra Float
+operations cost more than 64-bit integer multiplies (spectral-norm 0.80 -> 0.53 s).
+
+Measured (Apple M1 Max, `bench/design/unordered/run.sh`: median of 5, instructions retired from
+`/usr/bin/time -l`, machine load 4-6 from other sessions; C is clang -O3 -mcpu=native -ffp-contract=off,
+Rust -C opt-level=3 -C target-cpu=native -C codegen-units=1). The first table times the kernels only:
+
+| | Rust | C, in order | C, 8 accumulators | Vu `for` | Vu `unordered for` | vs Rust |
+|---|---|---|---|---|---|---|
+| sum, 100K Floats x 2000 | 0.197 s | 0.197 | 0.025 | 0.197 | 0.025 | 7.9x |
+| dot, 100K x 2000 | 0.198 | 0.196 | 0.040 | 0.197 | 0.040 | 5.0x |
+| sum of squares, 100K x 2000 | 0.197 | 0.195 | 0.024 | 0.198 | 0.024 | 8.2x |
+| sum, 10M x 20 (memory) | 0.202 | 0.200 | 0.038 | 0.194 | 0.036 | 5.6x |
+| dot, 10M x 20 | 0.199 | 0.200 | 0.069 | 0.195 | 0.062 | 3.2x |
+| sum of squares, 10M x 20 | 0.199 | 0.201 | 0.036 | 0.198 | 0.034 | 5.9x |
+
+| whole programs | Rust | Vu `for` | Vu `unordered for` | vs Rust |
+|---|---|---|---|---|
+| matrix-vector, 2000 x 2000 x 300 (`mv`) | 1.12 s, 3.39 G instr | 1.11 s, 3.38 G | 0.22 s, 2.24 G | 5.1x |
+| spectral-norm 5500, 1 thread | 1.22 s, 13.3 G | 1.19 s, 9.10 G | 0.53 s, 10.4 G | 2.3x |
+| spectral-norm 8000, 2 threads (`par for` + unordered) | 1.28 s, 28.2 G | 1.29 s, 19.2 G | 0.58 s, 21.5 G | 2.2x |
+| spectral-norm 8000, 4 threads | 0.65 s | 0.65 s | 0.29 s | 2.2x |
+
+Hand-written C with 8 accumulators gives spectral-norm 0.53 s too, and clang `-ffast-math` 0.83 s (its
+reassociation picks a worse shape here). Spectral-norm prints the same 9 decimals (1.274224153 at 8000).
+n-body has no long sum (5 bodies), so it isn't affected. examples/spectralnorm.vu itself is unchanged;
+the unordered versions are bench/design/unordered/sn.vu and snt.vu. Not measured: x86 (AVX2 has 4
+doubles a vector, so 8 partials are 2 vector chains, and the gain may be smaller there).
+
+Code outside unordered loops is unchanged: the C main's compiler (69735424) and this one emit is
+byte-identical for the 7 examples and the 596 targeted tests that build (CC=true, comparing the
+`--emit-c` output).
+
+Attack rounds:
+
+1. Lengths and order (1064: 0 to 1001 passes, starts of 0 and 1e10, ranges not from 0, empty and
+   backwards ranges), special values (1065: signed zeros with += and -=, inf in a lane and in the
+   tail, inf and -inf, NaN, subnormals, overflow in one order and not the other), cancellation against
+   math.fsum within the bound (1066), a body with lets, branches, an inner loop, calls, pushes, writes
+   and three sums including an Int counter (1067), rejects (1068 a read of the sum, 1069 break, 1070 a
+   loop over elements, 1071 no sum, 1072 a Str sum), the documented Int overflow (1073) and a panic on
+   pass 13 (1074). Every Float result's bits equal a Python model of the order. Found: an Int counter
+   beside a Float sum (1067) was refused, since the first version split only Floats (Int sums are now
+   split too, made -0 by `stmt`, which knows the type); and a design point rather than a bug, that
+   split sums aren't always closer (1066 at 4099 terms). (Before the rounds, the first program run
+   found a compiler panic of the rewrite's own: its call to `max` lacked the `arg` nodes a call has.)
+2. Places (1075: the sum a `var` parameter, a counter `_`, a variable named `unordered`, nested
+   unordered loops, unordered sums inside `par for` at 1, 3 and 8 threads), `vu fmt` (unchanged) and
+   `vu check --checks`: **0** bugs. The checks report lists an unordered loop twice (main loop and
+   tail).
+
+All 12 new tests pass `tests/run_quick.sh unordered`, and `tests/try.sh` on the output tests: ASan/UBSan
+clean with the same output, no warnings in the C audit.

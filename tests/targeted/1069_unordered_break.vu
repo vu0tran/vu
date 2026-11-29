@@ -1,0 +1,10 @@
+# attack: break inside an unordered loop (nested in an if): the passes of a block run as copies, so leaving early isn't allowed
+# expect: reject an unordered loop's body runs to its end on every pass: it can't contain break
+fn main():
+  let xs = [1.0, 2.0, 3.0]
+  var s = 0.0
+  unordered for i in 0..xs.len:
+    if xs[i] > 2.5:
+      break
+    s += xs[i]
+  print("{s}")

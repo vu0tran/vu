@@ -1,0 +1,11 @@
+# attack: a body that fails part way (an index past the end on pass 13 of 20, in the second block of 8): it stops on the same pass as the plain loop, with the same message, after the passes before it ran in order
+# expect: panic index 13 out of bounds for a list of length 13
+fn main():
+  let xs = [0.5] * 13
+  var seen: [Int] = []
+  var s = 0.0
+  unordered for i in 0..20:
+    seen.push(i)
+    if seen.len != i + 1: panic("out of order at {i}")
+    s += xs[i]
+  print("{s}")

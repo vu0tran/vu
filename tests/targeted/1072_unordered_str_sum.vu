@@ -1,0 +1,7 @@
+# attack: += on a Str in an unordered loop (joining is not a sum that can be split)
+# expect: reject an unordered loop splits sums of Floats and Ints; 's' is Str
+fn main():
+  var s = ""
+  unordered for i in 0..10:
+    s += "x"
+  print(s)

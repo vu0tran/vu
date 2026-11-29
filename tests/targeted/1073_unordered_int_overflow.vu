@@ -1,0 +1,15 @@
+# attack: the documented Int difference: terms whose running sum never overflows (MAX, -1, 0, 0, 1, 0, 0, 0) but whose split partials do when combined (lane 0's MAX + lane 4's 1): the program stops, as an Int overflow always does
+# expect: panic integer overflow
+fn main():
+  var xs = [0] * 8
+  xs[0] = 9223372036854775807
+  xs[1] = -1
+  xs[4] = 1
+  var plain = 0
+  for i in 0..xs.len:
+    plain += xs[i]
+  print("{plain}")
+  var s = 0
+  unordered for i in 0..xs.len:
+    s += xs[i]
+  print("{s}")

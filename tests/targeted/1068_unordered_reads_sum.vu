@@ -1,0 +1,10 @@
+# attack: an unordered loop's body reading its sum (s += xs[i] and s * 0.5 elsewhere): split, s would be a partial, so the loop is refused
+# expect: reject is a sum of this unordered loop
+fn main():
+  let xs = [1.0, 2.0, 3.0]
+  var s = 0.0
+  var t = 0.0
+  unordered for i in 0..xs.len:
+    s += xs[i]
+    t = s * 0.5
+  print("{s} {t}")

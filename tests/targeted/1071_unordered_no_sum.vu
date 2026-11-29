@@ -1,0 +1,9 @@
+# attack: an unordered loop with nothing to split (a sum declared inside the body, and a list element +=)
+# expect: reject an unordered loop needs a sum to split
+fn main():
+  var xs = [1.0, 2.0, 3.0]
+  unordered for i in 0..xs.len:
+    var local = 0.0
+    local += xs[i]
+    xs[i] += local
+  print("{xs[0]}")
