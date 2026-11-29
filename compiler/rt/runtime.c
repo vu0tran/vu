@@ -2081,6 +2081,20 @@ static inline uint64_t vu_hash_int(int64_t v) {
 #else
 static inline uint64_t vu_hash_int(int64_t v) { return vu_siphash((const uint8_t *)&v, 8); }
 #endif
+/* Int-key maps hash with one multiplication first: the key, xored with the per-run key, times
+   2^64/phi, and a table of 2^lg buckets picks one by the product's top lg bits (Fibonacci hashing:
+   keys in a run, or in a run with any stride, spread evenly, so dense keys hardly collide), rotated
+   down to the low bits; the tag is the 7 bits below them. A map whose insert probes past VU_IPROBE
+   groups of 8 buckets (random keys at the 7/8 load reach 17 to 23, never 32 in 8M-key runs) switches to
+   vu_hash_int for good, so keys chosen to collide can't make it slow. */
+#ifndef VU_IPROBE
+#define VU_IPROBE 32
+#endif
+static inline uint64_t vu_hash_int_fast(int64_t v, int64_t nidx) {
+    uint64_t p = ((uint64_t)v ^ vu_sip_k0) * 0x9E3779B97F4A7C15ULL;
+    int r = __builtin_ctzll((uint64_t)nidx);
+    return (p << r) | (p >> ((64 - r) & 63));
+}
 
 /* Str keys of maps: a keyed multiply-mix in the style of wyhash, a few multiplications for a short
    key (SipHash is about 80 instructions). Both operands of every multiplication carry a part of the

@@ -1,0 +1,68 @@
+# attack: Int-key maps hash with one multiplication until an insert probes far, then switch to the keyed mix; keys that all collide at first (i << 32, multiples of 2^40, of 2^20), strides, negative and extreme keys, removes and re-adds across the switch, list values (owned) moved by the rehash, Byte keys, and insertion order kept
+# expect: output 3000 3000 0 2999 0 1 | 1000 1000 3000000 | 255 255 | 7 -9223372036854775808 9223372036854775807 | 6000 3000 2999 | 150 50 15000
+fn main():
+  var a: {Int: Int} = {}
+  for i in 0..3000: a[i << 32] = i
+  var hits = 0
+  for i in 0..3000:
+    if (i << 32) in a: hits += 1
+  for i in 0..3000:
+    if i % 2 == 1: a.remove(i << 32)
+  for i in 0..3000:
+    if i % 2 == 1: a[(i << 32) + 1] = i
+  var first = -1
+  var last = -1
+  for k, v in a:
+    if first < 0: first = v
+    last = v
+  var s0 = a.get(0, -1)
+  var s1 = a.get((1 << 32) + 1, -1)
+  var out = "{hits} {a.len} {first} {last} {s0} {s1}"
+  var b: {Int: [Int]} = {}
+  for i in 0..2000: b[i * (1 << 40)] = [i, i * 2]
+  var bs = 0
+  for i in 0..2000:
+    if i % 2 == 0: b.remove(i * (1 << 40))
+  for k, v in b: bs += v[0] + v[1]
+  var bl = 0
+  for i in 0..2000:
+    if i * (1 << 40) in b: bl += 1
+  out += " | {b.len} {bl} {bs}"
+  var c: {Byte: Int} = {}
+  for i in 0..256: c[byte(i)] = i
+  c.remove(byte(7))
+  out += " | {c.len} {c[byte(255)]}"
+  var e: {Int: Int} = {}
+  e[-9223372036854775807 - 1] = 1
+  e[9223372036854775807] = 2
+  e[0] = 3
+  e[-1] = 4
+  e[1] = 5
+  e[1 << 63 >>> 1] = 6
+  e[-(1 << 20)] = 7
+  var mn = 0
+  var mx = 0
+  for k, v in e:
+    if k < mn: mn = k
+    if k > mx: mx = k
+  out += " | {e.len} {mn} {mx}"
+  var d: {Int: Int} = {}
+  for i in 0..9000: d[i * 1048576] = i
+  for i in 0..9000:
+    if i % 3 != 0: d.remove(i * 1048576)
+  for i in 0..3000: d[-i - 1] = i
+  var dh = 0
+  for i in 0..9000:
+    if i * 1048576 in d: dh += 1
+  out += " | {d.len} {dh} {d[-3000]}"
+  var f: {Int: Int} = {}
+  for i in 0..200: f[i * 7919] = i
+  for i in 0..200:
+    if i % 4 == 0: f.remove(i * 7919)
+  var ft = 0
+  var fc = 0
+  for k, v in f:
+    ft += v
+    if v % 4 == 1: fc += 1
+  out += " | {f.len} {fc} {ft}"
+  print(out)
