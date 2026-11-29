@@ -249,6 +249,8 @@ type G:
   len_spec: {Str: Str} = {}    # function -> the list parameter it has a copy for one length of (len_prepare)
   len_val: {Str: Int} = {}     # and that length
   const_len: {Str: Int} = {}   # generating such a copy: parameter -> its length
+  elem_iv: {Str: IV} = {}      # the function being generated: Int lists whose every element's range is known
+  fn_lets: {Str: Node} = {}    # and its lets (declared once): name -> the value
   str_consts: {Str: Node} = {} # const NAME = "text": the literal it stands for, inlined where it's used
   # vu check --checks: the checks left on every pass of each loop (rep_check, in c4_stmt.vu)
   rep_on: Bool = false

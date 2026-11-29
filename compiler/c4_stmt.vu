@@ -1485,6 +1485,11 @@ fn vrange(g: G, n: Node, ta: Str, tb: Str, s: VScan, cands: {Str: Bool}, ranges:
   if e.k == "int":
     if e.big or e.ival > VMAX_OFF: return vr_fail()
     return VRange(true, false, "(__int128){e.ival}", "(__int128){e.ival}")
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name in g.elem_iv and lookup(g, e.kids[0].name) >= 0:
+    let ev = g.elem_iv[e.kids[0].name]
+    return VRange(true, false, "(__int128){ev.lo}", "(__int128){ev.hi}")
+  if e.k == "name" and e.name in s.decl and e.name in g.fn_lets and not (e.name in s.changed):
+    return vrange(g, n, ta, tb, s, cands, ranges, g.fn_lets[e.name], depth + 1)
   if e.k == "name":
     if e.name in ranges: return VRange(true, false, ranges[e.name].lo + "", ranges[e.name].hi + "")
     if e.name in cands: return VRange(false, true, "", "")
@@ -1508,6 +1513,16 @@ fn vrange(g: G, n: Node, ta: Str, tb: Str, s: VScan, cands: {Str: Bool}, ranges:
       if not a.ok or not b.ok: return vr_fail()
       if e.op == "+": return VRange(true, false, "(" + a.lo + " + " + b.lo + ")", "(" + a.hi + " + " + b.hi + ")")
       return VRange(true, false, "(" + a.lo + " - " + b.hi + ")", "(" + a.hi + " - " + b.lo + ")")
+    if e.op == "*" and (e.kids[1].k == "int" or e.kids[0].k == "int"):
+      # (by a literal of at most 2^40: the product stays within 128 bits)
+      var li = 1
+      if e.kids[0].k == "int": li = 0
+      let lit = e.kids[li]
+      if lit.big or lit.ival > VMAX_OFF or lit.ival < 0: return vr_fail()
+      let a = vrange(g, n, ta, tb, s, cands, ranges, e.kids[1 - li], depth + 1)
+      if a.pending: return VRange(false, true, "", "")
+      if not a.ok: return vr_fail()
+      return VRange(true, false, "(" + a.lo + " * {lit.ival})", "(" + a.hi + " * {lit.ival})")
   return vr_fail()
 
 # Whether e is a Byte: s[i] of a Str or an element of a [Byte] list, or a Byte variable.
@@ -1628,6 +1643,8 @@ type RCtx:
   hseen: {Str: Int}      # assignments to each seen (all must be, or it's given up on)
   hval: {Str: IV}        # the range of the values assigned to each
   idx: [RIdx]            # indexes into lists the loop doesn't resize, with known ranges
+  facts: Bool            # elem_facts: no boxes, and the values written into lists are recorded
+  ewrites: {Str: IV}     # list -> the range of the values written into it (not ok: unknown)
 
 fn iv_top() -> IV:
   return IV(false, 0, 0, [])
@@ -1679,6 +1696,7 @@ fn rp_mark(var c: RCtx, id: Int, m: Str, a: IV, b: IV):
 
 # A boxed leaf: its range, and the check the hoisted copy makes.
 fn rp_leaf(var c: RCtx, key: Str, cv: Str, nonneg: Bool, name: Str) -> IV:
+  if c.facts: return iv_top()
   var lo = 0 - c.b
   if nonneg or not c.signed: lo = 0
   if name in c.divs: lo = 1
@@ -1722,10 +1740,13 @@ fn rp_expr(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
   if k == "call": return rp_call(g, &c, s, e, &env)
   if k == "index" and e.id in c.skip and e.kids.len == 2:
     rp_expr(g, &c, s, e.kids[0], &env)
+    if c.depth == 0 and e.kids[0].k == "name" and not (e.kids[0].name in env) and e.kids[0].name in g.elem_iv: return iv_copy(g.elem_iv[e.kids[0].name])
     return iv_top()
   if k == "index" and e.kids.len == 2 and c.depth == 0 and e.kids[0].k == "name" and not (e.kids[0].name in env):
     let r = rp_expr(g, &c, s, e.kids[1], &env)
     let ln = e.kids[0].name
+    var ev = iv_top()
+    if ln in g.elem_iv: ev = iv_copy(g.elem_iv[ln])
     # (only small ranges: a check that the list is longer than a large one would often fail, and
     # take the hoisted copy's other proofs with it)
     if stable_list(g, s, ln):
@@ -1741,7 +1762,7 @@ fn rp_expr(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
         if mv != "" and xr.ok and xr.lo >= 0:
           c.idx.push(RIdx(e.id, mv + " >= 1 && " + mv + " <= " + len, copy_strs(xr.deps)))
           c.score += 1
-    return iv_top()
+    return ev
   if k == "bin" and e.kids.len == 2:
     let a = rp_expr(g, &c, s, e.kids[0], &env)
     let b = rp_expr(g, &c, s, e.kids[1], &env)
@@ -1756,6 +1777,10 @@ fn rp_expr(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
 
 # The range of a op b, marking node id with m when it can't overflow (m "": no mark).
 fn rp_bin(var c: RCtx, id: Int, m: Str, op: Str, a: IV, b: IV) -> IV:
+  if op == "%" and not a.ok and b.ok and (b.lo > 0 or b.hi < 0):
+    # x % m is within (-|m|, |m|) whatever x is (when it doesn't stop)
+    let mx = max(abs(b.lo), abs(b.hi)) - 1
+    return iv_mk(0 - mx, mx, b.deps, [])
   if not a.ok or not b.ok:
     # x & c (c >= 0) is in [0, c] whatever x is
     if op == "&" and a.ok and a.lo >= 0: return iv_mk(0, a.hi, a.deps, [])
@@ -1811,6 +1836,10 @@ fn rp_call(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
       rp_exprs(g, &c, s, a, &env)
       args.push(iv_top())
   if e.kids[0].k != "name":
+    let fe = e.kids[0]
+    if c.facts and fe.k == "field" and fe.kids.len == 1 and fe.kids[0].k == "name":
+      if fe.name == "push" and args.len == 1: rp_ewrite(&c, fe.kids[0].name, args[0])
+      elif not (fe.name == "pop" or fe.name == "sort" or fe.name == "reverse" or fe.name == "clear" or fe.name == "len"): rp_ewrite(&c, fe.kids[0].name, iv_top())
     rp_expr(g, &c, s, e.kids[0], &env)
     return iv_top()
   let f = e.kids[0].name
@@ -1900,6 +1929,13 @@ fn rp_stmt(g: G, var c: RCtx, s: VScan, st: Node, var env: {Str: IV}, assigned: 
       env[st.name] = iv_copy(c.hyp[st.name])
     elif (st.flag and (st.name in assigned or st.name in s.changed or st.name in s.inc or st.name in s.dec)) or (st.ty != "" and st.ty != "Int"): env[st.name] = iv_top()
     else: env[st.name] = r
+    return
+  if c.facts and k == "assign" and st.kids.len == 2 and st.kids[0].k == "index" and st.kids[0].kids.len == 2 and st.kids[0].kids[0].k == "name":
+    let ln = st.kids[0].kids[0].name
+    rp_expr(g, &c, s, st.kids[0].kids[1], &env)
+    var r = rp_expr(g, &c, s, st.kids[1], &env)
+    if st.op != "=": r = iv_top()
+    rp_ewrite(&c, ln, r)
     return
   if k == "assign" and c.depth == 0 and st.kids.len == 2 and st.kids[0].k == "name" and st.kids[0].name in c.hyp:
     let x = st.kids[0].name
@@ -2007,10 +2043,108 @@ fn rp_narrow(g: G, var c: RCtx, s: VScan, cond: Node, truth: Bool, var env: {Str
     hi = min(hi, ev.hi)
   if lo <= hi: env[xn.name] = iv_mk(lo, hi, xv.deps, ev.deps)
 
+# Element facts for the function whose body is b (g.elem_iv): a list declared in it once, as
+# [c, ...] * n or a literal of Int literals, whose every later write (xs[i] = e, xs.push(e)) has a
+# range known without boxes, holds only values in the hull of those ranges. A list passed with &,
+# assigned, changed through another method, or written with a compound operator has none.
+fn elem_facts(var g: G, b: Node):
+  g.elem_iv = {}
+  g.fn_lets = {}
+  var count: {Str: Int} = {}
+  var inits: {Str: IV} = {}
+  ef_decls(b, &count, &inits, &g.fn_lets)
+  var drop: [Str] = []
+  for x, k in count:
+    if k != 1: drop.push(x + "")
+  for x in drop:
+    inits.remove(x)
+    g.fn_lets.remove(x)
+  if inits.len == 0 or ef_bad(b): return
+  var s = VScan(0, false, {}, {}, [], [], {}, {}, {}, [], {})
+  var c = RCtx(1, false, "", 0, 0, [], {}, {}, {}, [], 0, 0, [], {}, {}, {}, {}, {}, {}, {}, [], true, {})
+  var assigned: {Str: Bool} = {}
+  rp_assigned(b, &assigned)
+  var env: {Str: IV} = {}
+  rp_block(g, &c, s, b, &env, assigned)
+  for x, iv in inits:
+    if not iv.ok or ef_killed(b, x): continue
+    var lo = iv.lo
+    var hi = iv.hi
+    var ok = true
+    if x in c.ewrites:
+      let w = c.ewrites[x]
+      if not w.ok: ok = false
+      else:
+        lo = min(lo, w.lo)
+        hi = max(hi, w.hi)
+    if ok: g.elem_iv[x] = IV(true, lo, hi, [])
+
+fn rp_ewrite(var c: RCtx, x: Str, r: IV):
+  if x in c.ewrites:
+    let ok = c.ewrites[x].ok and r.ok
+    if not ok:
+      c.ewrites[x] = iv_top()
+      return
+    let lo = min(c.ewrites[x].lo, r.lo)
+    let hi = max(c.ewrites[x].hi, r.hi)
+    c.ewrites[x] = IV(true, lo, hi, [])
+  elif r.ok: c.ewrites[x] = IV(true, r.lo, r.hi, [])
+  else: c.ewrites[x] = iv_top()
+
+# lets in b: how often each name is declared, the element range of each list declared from literals
+# (not ok when its elements aren't Int literals), and immutable lets' values
+fn ef_decls(b: Node, var count: {Str: Int}, var inits: {Str: IV}, var lets: {Str: Node}):
+  if b.k == "lambda" or b.k == "fnstmt": return
+  if b.k == "range" or b.k == "each" or (b.k == "if" and b.flag2): count[b.name] = count.get(b.name, 0) + 1
+  if b.k == "let" and b.kids.len == 1:
+    count[b.name] = count.get(b.name, 0) + 1
+    if not b.flag: lets[b.name] = copy_node(b.kids[0])
+    var e = copy_node(b.kids[0])
+    if e.k == "bin" and e.op == "*" and e.kids.len == 2 and e.kids[0].k == "list": e = copy_node(e.kids[0])
+    if e.k == "list" and (b.ty == "" or b.ty == "[Int]"):
+      var ok = e.kids.len > 0 or b.ty == "[Int]"
+      var lo = RLIM
+      var hi = 0 - RLIM
+      for el in e.kids:
+        var v = 0
+        if el.k == "int" and not el.big: v = el.ival
+        elif el.k == "un" and el.op == "-" and el.kids.len == 1 and el.kids[0].k == "int" and not el.kids[0].big: v = 0 - el.kids[0].ival
+        else: ok = false
+        if v < 0 - RLIM or v > RLIM: ok = false
+        lo = min(lo, v)
+        hi = max(hi, v)
+      if e.kids.len == 0:
+        lo = 0
+        hi = 0
+      if ok: inits[b.name] = IV(true, lo, hi, [])
+  for k in b.kids: ef_decls(k, &count, &inits, &lets)
+
+# whether b has what the facts can't follow (nested functions, closures, tasks)
+fn ef_bad(b: Node) -> Bool:
+  if b.k == "lambda" or b.k == "fnstmt" or b.k == "spawn" or b.k == "match" or b.k == "select": return true
+  for k in b.kids:
+    if ef_bad(k): return true
+  return false
+
+# whether list x is reassigned, passed with &, looped over with for var, or moved
+fn ef_killed(b: Node, x: Str) -> Bool:
+  if b.k == "assign" and b.kids.len > 0 and b.kids[0].k == "name" and b.kids[0].name == x: return true
+  if b.k == "ref" and b.kids.len == 1 and b.kids[0].k == "name" and b.kids[0].name == x: return true
+  if b.k == "each" and b.flag and b.kids.len > 0 and b.kids[0].k == "name" and b.kids[0].name == x: return true
+  if b.k == "assign" and b.kids.len > 0 and b.kids[0].k == "index" and ef_root(b.kids[0]) == x and b.kids[0].kids[0].k != "name": return true
+  for k in b.kids:
+    if ef_killed(k, x): return true
+  return false
+
+fn ef_root(e: Node) -> Str:
+  if e.k == "name": return e.name + ""
+  if (e.k == "index" or e.k == "field") and e.kids.len > 0: return ef_root(e.kids[0])
+  return ""
+
 # The proofs for range loop n, with box b: what rp_* found. broken: assigned variables not supposed to
 # stay in their box (a value outside it was found).
 fn rp_try(g: G, n: Node, ta: Str, tb: Str, s: VScan, b: Int, signed: Bool, plan: VPlan, divs: {Str: Bool}, broken: {Str: Bool}, boxes: {Str: IV}) -> RCtx:
-  var c = RCtx(b, signed, n.name + "", 0, 0, [], {}, {}, {}, [], 0, 0, [], {}, {}, {}, {}, {}, {}, {}, [])
+  var c = RCtx(b, signed, n.name + "", 0, 0, [], {}, {}, {}, [], 0, 0, [], {}, {}, {}, {}, {}, {}, {}, [], false, {})
   for x, _ in divs: c.divs[x] = true
   for id, x in plan.ids:
     if x != "*" and x != "+": c.skip[id] = true
@@ -2720,7 +2854,9 @@ fn each_as_range(var g: G, n: Node) -> Bool:
   r.kids.push(zero)
   r.kids.push(len)
   r.kids.push(body)
+  g.fn_lets[n.name] = copy_node(r.kids[2].kids[0].kids[0])
   s_range(&g, r)
+  g.fn_lets.remove(n.name)
   return true
 
 # whether e uses name
