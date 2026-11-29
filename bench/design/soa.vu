@@ -1,0 +1,18 @@
+type P:
+  x, y, z, vx, vy, vz, m, q: Float
+
+fn main():
+  let n = arg(1, 1000000)
+  let steps = arg(2, 100)
+  var ps: [P] = []
+  for i in 0..n:
+    let f = float(i)
+    ps.push(P(f, f * 0.5, f * 0.25, 1.0, 0.5, 0.25, 1.0 + f * 0.001, 0.0))
+  for s in 0..steps:
+    for i in 0..ps.len:
+      ps[i].x += ps[i].vx * 0.01
+      ps[i].y += ps[i].vy * 0.01
+  var t = 0.0
+  for i in 0..ps.len:
+    t += ps[i].x + ps[i].y
+  print("{t:.6}")

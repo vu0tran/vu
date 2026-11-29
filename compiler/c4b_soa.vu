@@ -1,0 +1,590 @@
+# ============================================================================ struct-of-arrays lists
+#
+# A list of a plain struct (`type P: x, y: Float`, only Int, Float, Bool and Byte fields) is stored
+# as one list per field when the program's uses of it allow: `var ps: [P] = []` becomes ps__x: [Float]
+# and ps__y: [Float], and a loop over ps[i].x reads 8-byte steps of one list instead of every field
+# of every element. Vu has no pointers into a list, so the layout is the compiler's to choose (in C,
+# C++ or Rust a program can take an element's address, so the compiler can't change it).
+#
+# It is done as a rewrite of the program's syntax tree, after the program as written has passed every
+# check (soa_rewrite runs only then, in compile_source), and the rewritten program is checked and
+# generated again: whatever the rewrite produces is ordinary Vu, so the checker and every runtime check
+# apply to it as to code written by hand. A list is split only when every use of its name is one the
+# rewrite knows (anything else and that struct's lists all stay as they are):
+#   var ps: [P] = []                 -> var ps__x: [Float] = [] (each field)
+#   ps: [P] (a parameter, var or own too) -> one parameter per field, and each call passes ps__x, ...
+#   ps[i].x (read, assigned, op=)    -> ps__x[i]
+#   ps[i] (read)                     -> P(ps__x[i], ps__y[i]) (i written with no calls)
+#   ps[i] = v                        -> var soa__t = v, then ps__x[i] = soa__t.x, ...
+#   ps.len                           -> ps__x.len
+#   ps.push(v), ps.pop(), ps.reserve(n), ps.truncate(n) (statements) -> each field's list
+#   for p in ps: body                -> for soa__i in 0..ps__x.len: let p = P(ps__x[soa__i], ...); body
+# Only the main file's own functions and structs are rewritten, and a function whose parameter is split
+# must be called by name from the main file (not used as a value, not exported, not generic).
+
+type Soa:
+  flds: {Str: [Str]}      # candidate struct -> its field names, in order
+  ftys: {Str: [Str]}      # candidate struct -> its fields' types
+  bad: {Str: Bool}        # candidates some use rules out
+  cands: [Str]            # the candidates, in order
+  fsplit: {Str: [Str]}    # main-file function -> for each parameter, the struct it splits ("" if none)
+  names: {Str: Str}       # in the function being walked: split variable -> its struct
+  nt: Int = 0             # temporaries made (soa__t<n>, soa__i<n>)
+  nid: Int = 0            # ids for the nodes the rewrite makes (negative, below the checker's own)
+  done: [Str] = []        # the structs whose lists were split
+  frac: {Str: Int} = {}   # struct -> the most of its fields (in thousandths) one loop reads
+  xvars: {Str: Str} = {}  # while measuring: a for loop's variable over a split list -> its struct
+
+fn soa_list_of(s: Soa, ty: Str) -> Str:
+  if ty.len > 2 and ty[0] == '[' and ty[ty.len - 1] == ']':
+    let inner = ty[1..ty.len - 1]
+    if inner in s.flds and not (inner in s.bad): return inner
+  return ""
+
+# Whether type text t mentions [P] anywhere but as the whole type.
+fn soa_nested(t: Str, p: Str) -> Bool:
+  if t == "[" + p + "]": return false
+  return find_sub(t, "[" + p + "]", 0) >= 0
+
+fn soa_main_item(it: Node) -> Bool:
+  return (it.line >> 24) == 0
+
+fn soa_node(var s: Soa, k: Str, line: Int) -> Node:
+  s.nid += 1
+  var n = blank_node()
+  n.k = k
+  n.line = line
+  n.id = -(1 << 40) - s.nid
+  return n
+
+fn soa_name(var s: Soa, name: Str, line: Int) -> Node:
+  var n = soa_node(&s, "name", line)
+  n.name = name
+  return n
+
+fn soa_fresh(var s: Soa, e: Node) -> Node:
+  var c = copy_node(e)
+  soa_renum(&s, &c)
+  return c
+
+fn soa_renum(var s: Soa, var n: Node):
+  s.nid += 1
+  n.id = -(1 << 40) - s.nid
+  for i in 0..n.kids.len: soa_renum(&s, &n.kids[i])
+
+# An index written without calls (names, literals, fields, operators, other indexes), so it can be
+# evaluated once per field with the same result and the same failures.
+fn soa_simple(e: Node) -> Bool:
+  if e.k == "name" or e.k == "int" or e.k == "char" or e.k == "bool": return true
+  if e.k == "field" or e.k == "index" or e.k == "un" or e.k == "bin":
+    for k in e.kids:
+      if not soa_simple(k): return false
+    return true
+  return false
+
+fn soa_mark(var s: Soa, p: Str):
+  if p != "": s.bad[p] = true
+
+fn soa_mark_name(var s: Soa, name: Str):
+  let p = s.names.get(name, "")
+  if p != "": s.bad[p] = true
+
+# ---- finding the candidates and what rules them out
+
+fn soa_rewrite(items: [Node]) -> [Node]:
+  var s = Soa({}, {}, {}, [], {}, {})
+  for it in items:
+    if it.k != "type" or not soa_main_item(it) or it.names.len > 0: continue
+    var ok = it.kids.len > 0
+    var fs: [Str] = []
+    var ts: [Str] = []
+    for f in it.kids:
+      if f.ty != "Int" and f.ty != "Float" and f.ty != "Bool" and f.ty != "Byte": ok = false
+      fs.push(f.name + "")
+      ts.push(f.ty + "")
+    if ok:
+      s.cands.push(it.name + "")
+      s.flds[it.name] = fs
+      s.ftys[it.name] = ts
+  if s.flds.len == 0: return []
+  # (the rules out are found again until none is added: ruling out a struct unsplits parameters, which
+  # changes what the calls passing them may be)
+  var rounds = 0
+  while true:
+    let before = s.bad.len
+    soa_scan(&s, items)
+    rounds += 1
+    if s.bad.len == before or rounds > 20: break
+  # worth it only where loops read a part of each element: a struct some loop reads more than
+  # three quarters of the fields of (a loop that pushes, as one filling the list, isn't counted)
+  # stays as it is, since a list per field then costs a stream of memory per field instead of one
+  if soa_profit(&s, items):
+    rounds = 0
+    while true:
+      let before = s.bad.len
+      soa_scan(&s, items)
+      rounds += 1
+      if s.bad.len == before or rounds > 20: break
+  var any = false
+  for p in copy_strs(s.cands):
+    if not (p in s.bad): any = true
+  if not any: return []
+  var out: [Node] = []
+  for it in items:
+    if not soa_main_item(it) or it.k != "fn":
+      out.push(copy_node(it))
+      continue
+    var f = copy_node(it)
+    soa_fn(&s, &f)
+    out.push(f)
+  return out
+
+# One pass over the program: which functions split which parameters, and every use that rules a
+# struct out.
+fn soa_scan(var s: Soa, items: [Node]):
+  s.fsplit = {}
+  for it in items:
+    if it.k == "type" or it.k == "enum":
+      for f in it.kids:
+        for p in copy_strs(s.cands):
+          if find_sub(f.ty, "[" + p + "]", 0) >= 0: soa_mark(&s, p)
+        if it.k == "enum":
+          for vf in f.kids:
+            for p in copy_strs(s.cands):
+              if find_sub(vf.ty, "[" + p + "]", 0) >= 0: soa_mark(&s, p)
+      continue
+    if it.k != "fn":
+      # interfaces, impls, externs, consts: any mention of [P] rules P out
+      soa_bad_types(&s, it)
+      continue
+    var sp: [Str] = []
+    var any = false
+    for pa in it.kids[0].kids:
+      var p = soa_list_of(s, pa.ty)
+      for q in copy_strs(s.cands):
+        if soa_nested(pa.ty, q): soa_mark(&s, q)
+      if p != "" and pa.op == "const": p = ""
+      sp.push(p + "")
+      if p != "": any = true
+    for q in copy_strs(s.cands):
+      if find_sub(it.ret, "[" + q + "]", 0) >= 0: soa_mark(&s, q)
+    let plain = soa_main_item(it) and it.names.len == 0 and it.op != "extern" and it.op != "export" and it.name != "main"
+    if any:
+      if plain: s.fsplit[it.name] = sp
+      else:
+        for p in sp: soa_mark(&s, p)
+  for it in items:
+    if it.k != "fn" or not soa_main_item(it):
+      soa_foreign(&s, it)
+      continue
+    s.names = {}
+    if it.name in s.fsplit:
+      let sp = copy_strs(s.fsplit[it.name])
+      for i in 0..sp.len:
+        if sp[i] != "": s.names[it.kids[0].kids[i].name] = sp[i] + ""
+    soa_decls(&s, it.kids[1])
+    soa_check(&s, it.kids[1], "")
+
+# Any [P] in the types an item writes rules P out.
+fn soa_bad_types(var s: Soa, n: Node):
+  for p in copy_strs(s.cands):
+    if find_sub(n.ty, "[" + p + "]", 0) >= 0 or find_sub(n.ret, "[" + p + "]", 0) >= 0: soa_mark(&s, p)
+  for k in n.kids: soa_bad_types(&s, k)
+
+# A module's function naming a main-file function whose parameters are split (a module importing
+# the main file): those structs are ruled out.
+fn soa_foreign(var s: Soa, n: Node):
+  if n.k == "name" or n.k == "field":
+    if n.name in s.fsplit:
+      for p in copy_strs(s.fsplit[n.name]): soa_mark(&s, p)
+  for k in n.kids: soa_foreign(&s, k)
+
+# The split locals a function declares (var ps: [P] = []); a type annotation with [P] anywhere else
+# in it, other than a split local's, rules P out.
+fn soa_decls(var s: Soa, n: Node):
+  if n.k == "let":
+    let p = soa_list_of(s, n.ty)
+    if p != "" and n.kids.len == 1 and n.kids[0].k == "list" and n.kids[0].kids.len == 0:
+      if n.name in s.names: soa_mark(&s, p)
+      else: s.names[n.name] = p + ""
+    else: soa_bad_types(&s, n)
+  elif n.k == "lambda":
+    soa_bad_types(&s, n.kids[0])
+  for k in n.kids:
+    if n.k == "let": soa_bad_types(&s, k)
+    soa_decls(&s, k)
+
+# Every use of a split name must be one the rewrite knows; ctx says what holds n.
+fn soa_check(var s: Soa, n: Node, ctx: Str):
+  # a name declared again (a binding, a loop variable, a parameter of a closure...) could mean
+  # something else in part of the function: rule the struct out
+  if n.k != "name" and n.k != "field" and n.k != "arg" and n.k != "call":
+    for nm in [n.name, n.name2]:
+      if nm != "" and nm in s.names:
+        if not (n.k == "let" and soa_list_of(s, n.ty) == s.names[nm]): soa_mark_name(&s, nm)
+    for nm in n.names:
+      if nm in s.names: soa_mark_name(&s, nm)
+  if n.k == "name":
+    if n.name in s.names:
+      if ctx != "ok": soa_mark_name(&s, n.name)
+      return
+    if n.name in s.fsplit and ctx != "callee":
+      for p in copy_strs(s.fsplit[n.name]): soa_mark(&s, p)
+    return
+  if n.k == "index" and n.kids[0].k == "name" and n.kids[0].name in s.names:
+    # ps[i]: as the base of a field, the target of '=', or a value (gathered; i written without calls)
+    let p = s.names[n.kids[0].name]
+    if ctx != "field" and ctx != "store" and not soa_simple(n.kids[1]): soa_mark(&s, p)
+    soa_check(&s, n.kids[1], "")
+    return
+  if n.k == "field" and n.kids[0].k == "name" and n.kids[0].name in s.names:
+    if n.name != "len": soa_mark_name(&s, n.kids[0].name)
+    return
+  if n.k == "field" and n.kids[0].k == "index":
+    soa_check(&s, n.kids[0], "field")
+    return
+  if n.k == "ref":
+    # &ps passed to a var parameter that is split
+    if n.kids[0].k == "name" and n.kids[0].name in s.names:
+      if ctx != "arg_ok": soa_mark_name(&s, n.kids[0].name)
+      return
+    soa_check(&s, n.kids[0], "")
+    return
+  if n.k == "call":
+    let f = n.kids[0]
+    if f.k == "field" and f.kids[0].k == "name" and f.kids[0].name in s.names:
+      # a built-in method of the list, as a statement
+      let p = s.names[f.kids[0].name]
+      let m = f.name
+      if ctx != "stmt" or not (m == "push" or m == "pop" or m == "reserve" or m == "truncate"): soa_mark(&s, p)
+      if (m == "pop" and n.kids.len != 1) or (m != "pop" and n.kids.len != 2): soa_mark(&s, p)
+      for i in 1..n.kids.len:
+        if n.kids[i].name != "": soa_mark(&s, p)
+        soa_check(&s, n.kids[i].kids[0], "")
+      return
+    if f.k == "name" and f.name in s.fsplit and not (f.name in s.names):
+      let sp = copy_strs(s.fsplit[f.name])
+      if n.kids.len - 1 != sp.len:
+        for p in sp: soa_mark(&s, p)
+      for i in 1..n.kids.len:
+        let a = n.kids[i].kids[0]
+        var want = ""
+        if i - 1 < sp.len: want = sp[i - 1] + ""
+        if want != "":
+          var nm = ""
+          if a.k == "name": nm = a.name
+          elif a.k == "ref" and a.kids[0].k == "name": nm = a.kids[0].name
+          if nm == "" or s.names.get(nm, "") != want: soa_mark(&s, want)
+          if nm != "" and nm in s.names and s.names[nm] != want: soa_mark_name(&s, nm)
+          continue
+        soa_check(&s, a, "")
+      return
+    soa_check(&s, f, "callee")
+    for i in 1..n.kids.len: soa_check(&s, n.kids[i], "")
+    return
+  if n.k == "exprstmt":
+    soa_check(&s, n.kids[0], "stmt")
+    return
+  if n.k == "assign" and n.op == "=" and n.kids[0].k == "index" and n.kids[0].kids[0].k == "name" and n.kids[0].kids[0].name in s.names:
+    let p = s.names[n.kids[0].kids[0].name]
+    if not soa_simple(n.kids[0].kids[1]): soa_mark(&s, p)
+    soa_check(&s, n.kids[0].kids[1], "")
+    soa_check(&s, n.kids[1], "")
+    return
+  if n.k == "each" and n.kids[0].k == "name" and n.kids[0].name in s.names:
+    let p = s.names[n.kids[0].name]
+    if n.flag or n.name2 != "" or n.name in s.names: soa_mark(&s, p)
+    for i in 1..n.kids.len: soa_check(&s, n.kids[i], "")
+    return
+  for k in n.kids: soa_check(&s, k, "")
+
+# ---- the rewrite
+
+fn soa_fn(var s: Soa, var f: Node):
+  s.names = {}
+  if f.name in s.fsplit:
+    let sp = copy_strs(s.fsplit[f.name])
+    var ps: [Node] = []
+    for i in 0..f.kids[0].kids.len:
+      let pa = f.kids[0].kids[i]
+      if i < sp.len and sp[i] != "" and not (sp[i] in s.bad):
+        s.names[pa.name] = sp[i] + ""
+        let fs = copy_strs(s.flds[sp[i]])
+        let ts = copy_strs(s.ftys[sp[i]])
+        for j in 0..fs.len:
+          var q = copy_node(pa)
+          q.name = pa.name + "__" + fs[j]
+          q.ty = "[" + ts[j] + "]"
+          q.id = -(1 << 40) - s.nid - 1
+          s.nid += 1
+          ps.push(q)
+      else: ps.push(copy_node(pa))
+    f.kids[0].kids = ps
+  soa_decls_final(&s, f.kids[1])
+  var body = blank_node()
+  swap(&body, &f.kids[1])
+  soa_block(&s, &body)
+  swap(&body, &f.kids[1])
+
+fn soa_decls_final(var s: Soa, n: Node):
+  if n.k == "let":
+    let p = soa_list_of(s, n.ty)
+    if p != "" and n.kids.len == 1 and n.kids[0].k == "list" and n.kids[0].kids.len == 0: s.names[n.name] = p + ""
+  for k in n.kids: soa_decls_final(&s, k)
+
+fn soa_split_name(s: Soa, e: Node) -> Str:
+  if e.k == "name" and e.name in s.names: return s.names[e.name] + ""
+  return ""
+
+# Rewrites the statements of a block (one may become several).
+fn soa_block(var s: Soa, var b: Node):
+  var out: [Node] = []
+  var kids: [Node] = []
+  swap(&kids, &b.kids)
+  for st in kids:
+    soa_stmt(&s, st, &out)
+  b.kids = out
+
+fn soa_stmt(var s: Soa, st0: Node, var out: [Node]):
+  var st = copy_node(st0)
+  let ln = st.line
+  # var ps: [P] = []
+  if st.k == "let":
+    let p = soa_list_of(s, st.ty)
+    if p != "" and s.names.get(st.name, "") == p and st.kids.len == 1 and st.kids[0].k == "list" and st.kids[0].kids.len == 0:
+      let fs = copy_strs(s.flds[p])
+      let ts = copy_strs(s.ftys[p])
+      for j in 0..fs.len:
+        var d = soa_fresh(&s, st)
+        d.name = st.name + "__" + fs[j]
+        d.ty = "[" + ts[j] + "]"
+        out.push(d)
+      return
+  # ps.push(v), ps.pop(), ps.reserve(n), ps.truncate(n)
+  if st.k == "exprstmt" and st.kids[0].k == "call" and st.kids[0].kids[0].k == "field":
+    let c = st.kids[0]
+    let p = soa_split_name(s, c.kids[0].kids[0])
+    if p != "":
+      let base = c.kids[0].kids[0].name + ""
+      let m = c.kids[0].name + ""
+      let fs = copy_strs(s.flds[p])
+      var arg = blank_node()
+      if c.kids.len > 1: arg = soa_expr(&s, c.kids[1].kids[0], "")
+      var tv = ""
+      if m == "push" or ((m == "reserve" or m == "truncate") and not soa_simple(arg)):
+        s.nt += 1
+        tv = "soa__t{s.nt}"
+        var lt = soa_node(&s, "let", ln)
+        lt.name = tv + ""
+        lt.flag = true
+        lt.kids.push(copy_node(arg))
+        out.push(lt)
+      for j in 0..fs.len:
+        var call = soa_node(&s, "call", ln)
+        var fld = soa_node(&s, "field", ln)
+        fld.name = m + ""
+        fld.kids.push(soa_name(&s, base + "__" + fs[j], ln))
+        call.kids.push(fld)
+        if c.kids.len > 1:
+          var an = soa_node(&s, "arg", ln)
+          if m == "push":
+            var get = soa_node(&s, "field", ln)
+            get.name = fs[j] + ""
+            get.kids.push(soa_name(&s, tv, ln))
+            an.kids.push(get)
+          elif tv != "": an.kids.push(soa_name(&s, tv, ln))
+          else: an.kids.push(soa_fresh(&s, arg))
+          call.kids.push(an)
+        var es = soa_node(&s, "exprstmt", ln)
+        es.kids.push(call)
+        out.push(es)
+      return
+  # ps[i] = v
+  if st.k == "assign" and st.op == "=" and st.kids[0].k == "index" and soa_split_name(s, st.kids[0].kids[0]) != "":
+    let p = soa_split_name(s, st.kids[0].kids[0])
+    let base = st.kids[0].kids[0].name + ""
+    let fs = copy_strs(s.flds[p])
+    let rhs = soa_expr(&s, st.kids[1], "")
+    let ix = soa_expr(&s, st.kids[0].kids[1], "")
+    s.nt += 1
+    let tv = "soa__t{s.nt}"
+    var lt = soa_node(&s, "let", ln)
+    lt.name = tv + ""
+    lt.flag = true
+    lt.kids.push(rhs)
+    out.push(lt)
+    for j in 0..fs.len:
+      var a = soa_node(&s, "assign", ln)
+      a.op = "="
+      var tgt = soa_node(&s, "index", ln)
+      tgt.kids.push(soa_name(&s, base + "__" + fs[j], ln))
+      tgt.kids.push(soa_fresh(&s, ix))
+      a.kids.push(tgt)
+      var get = soa_node(&s, "field", ln)
+      get.name = fs[j] + ""
+      get.kids.push(soa_name(&s, tv, ln))
+      a.kids.push(get)
+      out.push(a)
+    return
+  # for x in ps: body
+  if st.k == "each" and soa_split_name(s, st.kids[0]) != "":
+    let p = soa_split_name(s, st.kids[0])
+    let base = st.kids[0].name + ""
+    let fs = copy_strs(s.flds[p])
+    s.nt += 1
+    let iv = "soa__i{s.nt}"
+    var r = soa_node(&s, "range", ln)
+    r.name = iv + ""
+    r.kids.push(soa_int(&s, 0, ln))
+    var lenf = soa_node(&s, "field", ln)
+    lenf.name = "len"
+    lenf.kids.push(soa_name(&s, base + "__" + fs[0], ln))
+    r.kids.push(lenf)
+    var body = soa_node(&s, "block", ln)
+    var lt = soa_node(&s, "let", ln)
+    lt.name = st.name + ""
+    let ivn = soa_name(&s, iv, ln)
+    lt.kids.push(soa_gather(&s, p, base, ivn, ln))
+    body.kids.push(lt)
+    var inner = copy_node(st.kids[1])
+    soa_block(&s, &inner)
+    for k in inner.kids: body.kids.push(copy_node(k))
+    r.kids.push(body)
+    out.push(r)
+    return
+  out.push(soa_expr(&s, st, ""))
+
+fn soa_int(var s: Soa, v: Int, line: Int) -> Node:
+  var n = soa_node(&s, "int", line)
+  n.ival = v
+  n.v = "{v}"
+  return n
+
+# P(ps__x[i], ps__y[i], ...)
+fn soa_gather(var s: Soa, p: Str, base: Str, ix: Node, line: Int) -> Node:
+  var c = soa_node(&s, "call", line)
+  c.kids.push(soa_name(&s, p, line))
+  for f in copy_strs(s.flds[p]):
+    var an = soa_node(&s, "arg", line)
+    var x = soa_node(&s, "index", line)
+    x.kids.push(soa_name(&s, base + "__" + f, line))
+    x.kids.push(soa_fresh(&s, ix))
+    an.kids.push(x)
+    c.kids.push(an)
+  return c
+
+# Any node, statements included (blocks inside are rewritten as blocks).
+fn soa_expr(var s: Soa, n0: Node, ctx: Str) -> Node:
+  var n = copy_node(n0)
+  if n.k == "block":
+    soa_block(&s, &n)
+    return n
+  # ps[i].f
+  if n.k == "field" and n.kids[0].k == "index" and soa_split_name(s, n.kids[0].kids[0]) != "":
+    let base = n.kids[0].kids[0].name + ""
+    var x = soa_node(&s, "index", n.line)
+    x.kids.push(soa_name(&s, base + "__" + n.name, n.line))
+    x.kids.push(soa_expr(&s, n.kids[0].kids[1], ""))
+    return x
+  # ps.len
+  if n.k == "field" and n.name == "len" and soa_split_name(s, n.kids[0]) != "":
+    let p = soa_split_name(s, n.kids[0])
+    var f = soa_node(&s, "field", n.line)
+    f.name = "len"
+    let first = s.flds[p][0] + ""
+    f.kids.push(soa_name(&s, n.kids[0].name + "__" + first, n.line))
+    return f
+  # ps[i] as a value
+  if n.k == "index" and soa_split_name(s, n.kids[0]) != "":
+    let p = soa_split_name(s, n.kids[0])
+    let ixn = soa_expr(&s, n.kids[1], "")
+    return soa_gather(&s, p, n.kids[0].name, ixn, n.line)
+  # f(..., ps, &qs, ...) where f splits those parameters
+  if n.k == "call" and n.kids[0].k == "name" and n.kids[0].name in s.fsplit:
+    let sp = copy_strs(s.fsplit[n.kids[0].name])
+    var c = soa_node(&s, "call", n.line)
+    c.id = n.id
+    c.kids.push(copy_node(n.kids[0]))
+    for i in 1..n.kids.len:
+      let a = n.kids[i].kids[0]
+      var p = ""
+      if i - 1 < sp.len: p = sp[i - 1] + ""
+      if p != "" and not (p in s.bad):
+        var nm = a.name + ""
+        let is_ref = a.k == "ref"
+        if is_ref: nm = a.kids[0].name + ""
+        for f in copy_strs(s.flds[p]):
+          var an = soa_node(&s, "arg", n.kids[i].line)
+          if is_ref:
+            var r = soa_node(&s, "ref", a.line)
+            r.op = "&"
+            r.kids.push(soa_name(&s, nm + "__" + f, a.line))
+            an.kids.push(r)
+          else: an.kids.push(soa_name(&s, nm + "__" + f, a.line))
+          c.kids.push(an)
+      else:
+        var an = copy_node(n.kids[i])
+        an.kids[0] = soa_expr(&s, a, "")
+        c.kids.push(an)
+    return c
+  for i in 0..n.kids.len:
+    let k = copy_node(n.kids[i])
+    n.kids[i] = soa_expr(&s, k, "")
+  return n
+
+# ---- whether splitting pays
+
+# Rules out the structs whose lists some loop reads most fields of; whether any was ruled out.
+fn soa_profit(var s: Soa, items: [Node]) -> Bool:
+  s.frac = {}
+  for it in items:
+    if it.k != "fn" or not soa_main_item(it): continue
+    s.names = {}
+    if it.name in s.fsplit:
+      let sp = copy_strs(s.fsplit[it.name])
+      for i in 0..sp.len:
+        if sp[i] != "": s.names[it.kids[0].kids[i].name] = sp[i] + ""
+    soa_decls_final(&s, it.kids[1])
+    soa_loops(&s, it.kids[1])
+  var ruled = false
+  for p in copy_strs(s.cands):
+    if not (p in s.bad) and s.frac.get(p, 0) > 750:
+      s.bad[p] = true
+      ruled = true
+  return ruled
+
+fn soa_loops(var s: Soa, n: Node):
+  if n.k == "range" or n.k == "each" or n.k == "while":
+    var t: {Str: Bool} = {}
+    var pushes = false
+    s.xvars = {}
+    if n.k == "each" and n.kids[0].k == "name" and n.kids[0].name in s.names: s.xvars[n.name] = s.names[n.kids[0].name] + ""
+    for k in n.kids: soa_touch(&s, k, &t, &pushes)
+    if not pushes:
+      for p in copy_strs(s.cands):
+        if not (p in s.flds): continue
+        var c = 0
+        for f in copy_strs(s.flds[p]):
+          if (p + "|" + f) in t: c += 1
+        let fr = c * 1000 / s.flds[p].len
+        if fr > s.frac.get(p, 0): s.frac[p] = fr
+  for k in n.kids: soa_loops(&s, k)
+
+fn soa_all_fields(s: Soa, p: Str, var t: {Str: Bool}):
+  for f in s.flds[p]: t[p + "|" + f] = true
+
+fn soa_touch(var s: Soa, n: Node, var t: {Str: Bool}, var pushes: Bool):
+  if n.k == "return": return   # (runs once, not on every pass)
+  if n.k == "each" and n.kids[0].k == "name" and n.kids[0].name in s.names: s.xvars[n.name] = s.names[n.kids[0].name] + ""
+  if n.k == "field" and n.kids[0].k == "index" and n.kids[0].kids[0].k == "name" and n.kids[0].kids[0].name in s.names:
+    t[s.names[n.kids[0].kids[0].name] + "|" + n.name] = true
+    soa_touch(&s, n.kids[0].kids[1], &t, &pushes)
+    return
+  if n.k == "field" and n.kids[0].k == "name" and n.kids[0].name in s.xvars:
+    t[s.xvars[n.kids[0].name] + "|" + n.name] = true
+    return
+  if n.k == "index" and n.kids[0].k == "name" and n.kids[0].name in s.names:
+    soa_all_fields(s, s.names[n.kids[0].name], &t)
+  if n.k == "name" and n.name in s.xvars: soa_all_fields(s, s.xvars[n.name], &t)
+  if n.k == "call" and n.kids[0].k == "field" and n.kids[0].name == "push" and n.kids[0].kids[0].k == "name" and n.kids[0].kids[0].name in s.names: pushes = true
+  for k in n.kids: soa_touch(&s, k, &t, &pushes)

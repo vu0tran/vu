@@ -3565,3 +3565,38 @@ function with unknown values too (1002), across modules with module types and ge
 60): found a pass-through the copy missed (`vu_fn _t5 = v_less;` in a call's temporaries: the copy
 called the original), fixed; (2) par loops calling the parameter, closures and nested functions
 capturing it inside the copy, passing it to a generic function (1003): found nothing.
+
+**Lists of plain structs kept as a list per field (struct-of-arrays, chosen by the compiler).**
+Vu has no pointers into a list, so how `[P]` is laid out is the compiler's choice; C, C++ and Rust
+programs can take an element's address (`&ps[i]`, slices of `P`), so their compilers can't change
+it, and a programmer who wants it rewrites the program with a `Vec` per field. Now a list of a struct
+with only Int, Float, Bool and Byte fields, declared `var ps: [P] = []` or as a parameter, becomes
+one list per field when every use of its name is one the rewrite knows (field reads and writes,
+whole elements read and stored, len, push/pop/reserve/truncate, for loops, passing it to the main
+file's functions), and when no loop reads more than three quarters of the fields of each element (a
+loop that touches them all is faster with one stream of memory than with one per field: `soa_all`,
+8 of 8 fields, 0.37 s as one list, 0.44 s split, so it isn't split). It is a rewrite of the syntax tree
+(`compiler/c4b_soa.vu`) made after the program as written has passed every check, and the rewritten
+program is checked and generated again, so a program rejected as written stays rejected (pushing to
+a list while a for loop borrows it would be allowed in the index loop it becomes), and the rewritten
+one gets every runtime check. Measured (1M elements, median of 5 alternated runs):
+
+| | Vu before | Vu now | Rust, `Vec<P>` | Rust, a `Vec` per field by hand |
+|---|---|---|---|---|
+| `soa` (2 of 8 fields, 500 steps) | 0.74 s, 5.07 G instr | **0.37 s**, 2.79 G | 0.72 s, 3.08 G | 0.35 s, 2.16 G |
+| `soa2` (particles: 6, 3 and 1 of 10 fields, 100 steps) | 0.53 s, 2.88 G | **0.25 s**, 1.93 G | 0.49 s, 2.39 G | 0.25 s, 1.61 G |
+
+So 1.9-2.0 times idiomatic Rust, tied with Rust written by hand in the other layout, every check on.
+Memory is higher (121 MB against 79 for `soa2`): each field's list grows by doubling on its own, as
+the hand-written Rust's `Vec`s do. `VU_SOA=off` builds without it. Not yet: lists kept in struct
+fields (`World(ps: [P])`, the common case in larger programs), lists returned by functions, and
+programs whose modules call the main file's functions with such a list. Attack rounds: (1) every
+rewritten use with every field type (targeted 1004), a gathered element read past the end (1005: the
+same message and line), a push while a for loop borrows the list (1006: still rejected), slices,
+sort, returned lists, struct fields, literals and function values keeping their structs as they are
+next to a split one (1007): found nothing; (2) par loops writing elements, closures and nested
+functions reading the list, two split parameters, own parameters (1008): only my own test mistakes;
+(3) a list indexed by its own field, stores between elements, pushing its own element, named
+arguments with defaults, early returns of elements (1009): the outputs were right, but the
+profitability rule counted a `return p` inside a loop as reading every field on every pass and
+didn't split; returns are no longer counted.

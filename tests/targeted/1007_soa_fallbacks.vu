@@ -1,0 +1,67 @@
+# attack: uses that keep a plain struct's lists as they are (a slice, sort by key, a list returned by a function, a list in a struct field, a list literal passed to a function that would split its parameter, a closure value taking the list), each next to the uses the split allows, and one struct still split beside them: every result as without the split
+# expect: output 6 4 4 4.0 42 42 10
+type A:
+  x, y: Int
+type B:
+  k, v: Int
+type C:
+  x, y: Int
+type D:
+  w: Float
+type Holder:
+  ds: [D]
+type E:
+  x, y: Int
+type F:
+  x, y, z: Int
+type G:
+  x, y: Int
+
+fn make_c() -> [C]:
+  var cs: [C] = []
+  for i in 0..4:
+    cs.push(C(i, i))
+  return cs
+
+fn prod_sum(es: [E]) -> Int:
+  var s = 0
+  for e in es:
+    s += e.x * e.y
+  return s
+
+fn gsum(gs: [G]) -> Int:
+  var s = 0
+  for i in 0..gs.len:
+    s += gs[i].x + gs[i].y
+  return s
+
+fn main():
+  var as_: [A] = []
+  for i in 0..6:
+    as_.push(A(i, i * 2))
+  var a = 0
+  for t in as_[1..4]:
+    a += t.x
+  var bs: [B] = []
+  for i in 0..5:
+    bs.push(B(5 - i, i))
+  bs.sort(key: fn(t) => t.k)
+  let cs = make_c()
+  var h = Holder([])
+  h.ds.push(D(1.5))
+  h.ds.push(D(2.5))
+  var d = 0.0
+  for t in h.ds:
+    d += t.w
+  let e = prod_sum([E(3, 4), E(5, 6)])
+  var fs: [F] = []
+  for i in 0..7:
+    fs.push(F(i, 3 * i, 0))
+  var f = 0
+  for i in 0..fs.len:
+    f += fs[i].y - fs[i].x
+  var gs: [G] = []
+  gs.push(G(1, 2))
+  gs.push(G(3, 4))
+  let gf: fn([G]) -> Int = gsum
+  print("{a} {bs[0].v} {cs.len} {d:.1} {e} {f} {gf(gs)}")

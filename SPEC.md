@@ -57,6 +57,18 @@ A list slice `xs[a..b]` (bounds-checked) reads part of a list without copying it
 is a read-only view (the list can't change while it lives, as with `let` of a field), and
 `for x in xs[2..n]` loops over the range. `var v = xs[1..4]` makes a copy that's yours to change.
 
+**A list of a plain struct may be kept as a list per field.** Nothing in Vu points into a list, so
+how a `[P]` is laid out is the compiler's choice. When `P` has only `Int`, `Float`, `Bool` and `Byte`
+fields, a list of it (`var ps: [P] = []`, or a parameter `ps: [P]`) is stored as one list per field
+when every use of it is one of: `ps[i].x` (read, assigned, `+=`...), `ps[i]` read whole or assigned
+whole, `ps.len`, `ps.push(p)`, `ps.pop()`, `ps.reserve(n)` and `ps.truncate(n)` as statements,
+`for p in ps`, and passing `ps` (or `&ps`) to a function of the main file whose parameter is such a
+list. A loop over `ps[i].x` then reads only the `x` values, one after another (the layout C and Rust
+programs write by hand as "struct of arrays"). The program behaves the same either way: the same
+checks and messages, the same results. Any other use (a slice, a sort, `in`, JSON, a list returned
+or kept in a struct field, a closure value taking it) keeps that struct's lists as they are.
+`VU_SOA=off` builds without it.
+
 Structs are built with positional or named arguments: `Body(1, 2)` or `Body(x: 1, y: 2)`.
 A field can have a default, used when a construction leaves it out:
 
