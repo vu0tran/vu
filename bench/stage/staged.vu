@@ -1,0 +1,19 @@
+# dynamic.vu with mask = 5 and bucket = 1000 staged in as consts (what `stage let` would produce).
+const MASK = 5
+const BUCKET = 1000
+fn main():
+    var x = 12345
+    var score = 0
+    var i = 0
+    while i < 50000000:
+        x = (x * 1103515245 + 12345) % 2147483648
+        if MASK & 1 != 0 and x % BUCKET == 0:
+            score += 3
+        if MASK & 2 != 0 and x > 1000000000:
+            score += 1
+        if MASK & 4 != 0 and x % 7 == 3:
+            score -= 2
+        if MASK & 8 != 0:
+            score ^= x
+        i += 1
+    print("{score}")

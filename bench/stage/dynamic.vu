@@ -1,0 +1,20 @@
+# Rule engine: the rules and the bucket size come from the command line (fixed after startup).
+fn main():
+    let a = args()
+    let mask = int(a[1]) else 0
+    let bucket = int(a[2]) else 1
+    var x = 12345
+    var score = 0
+    var i = 0
+    while i < 50000000:
+        x = (x * 1103515245 + 12345) % 2147483648
+        if mask & 1 != 0 and x % bucket == 0:
+            score += 3
+        if mask & 2 != 0 and x > 1000000000:
+            score += 1
+        if mask & 4 != 0 and x % 7 == 3:
+            score -= 2
+        if mask & 8 != 0:
+            score ^= x
+        i += 1
+    print("{score}")
