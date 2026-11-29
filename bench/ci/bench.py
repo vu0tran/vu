@@ -230,6 +230,9 @@ def suite_threads():
         o = os.path.join(OUT, "t_" + name)
         if not vu_build(os.path.join(d, name + ".vu"), o + "_vu"): continue
         bins = [("vu", o + "_vu", [])]
+        # (and with CC=clang: its OpenMP spun on these runners where gcc's didn't)
+        if shutil.which("clang") and sh([VU, "build", os.path.join(d, name + ".vu"), "-o", o + "_vuclang"], env=dict(os.environ, CC="clang")).returncode == 0:
+            bins.append(("vu clang", o + "_vuclang", []))
         if os.path.exists(os.path.join(d, name + ".rs")) and rs_build(os.path.join(d, name + ".rs"), o + "_rs"): bins.append(("rust", o + "_rs", []))
         for t in ["1", "2", "4"]:
             ENV = dict(os.environ, OMP_NUM_THREADS=t)
