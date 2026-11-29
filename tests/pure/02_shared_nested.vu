@@ -1,0 +1,68 @@
+# attack: Shared values inside Shared values, lists, maps and optionals; a handle hidden a level down
+type Leaf:
+  ids: SharedMap[Str, Int]
+
+type Inner:
+  xs: [Int]
+
+type Outer:
+  s: Shared[Inner]
+
+type Deep:
+  o: Shared[Outer]           # a Shared holding a struct holding a Shared: still read-only
+
+type Hidden:
+  l: Shared[Leaf]            # a Shared holding a struct holding a SharedMap
+
+type Cfg:
+  m: {Str: Shared[[Int]]}
+  o: Shared[Inner]?
+
+type WithFfi:
+  s: Shared[Inner]
+  ffi: Ffi
+
+# pure: two levels of Shared, read
+fn deep_sum(d: Deep) -> Int:
+  var k = 0
+  for x in d.o.value.s.value.xs: k += x
+  return k
+
+# pure: a Shared of a list, in a map, and an optional one
+fn cfg_len(c: Cfg) -> Int:
+  var k = 0
+  for _, v in c.m: k += v.value.len
+  if c.o != nil: k += 1
+  return k
+
+# pure: a Shared of a Shared
+fn nested(s: Shared[Shared[Inner]]) -> Int:
+  return s.value.value.xs.len
+
+# impure: the SharedMap a level down is still added to (and read racing the adds)
+fn hidden_get(h: Hidden) -> Int:
+  return h.l.value.ids.get("a", 0)
+
+# impure: a read-only Shared next to the Ffi capability
+fn with_ffi(w: WithFfi) -> Int:
+  return w.s.value.xs.len
+
+# impure: a Memo, shared or not
+fn memo_len(m: Shared[Memo[Int, Int]]) -> Int:
+  return m.value.len()
+
+# impure: .unique on a local's own Shared (built here, but .unique stops the program while another
+# handle lives, which is decided by other tasks' timing; conservative)
+fn build_one(n: Int) -> Int:
+  var s = share(Inner([]))
+  for i in 0..n: s.unique.xs.push(i)
+  return s.value.xs.len
+
+# pure: reads deep_sum's result through another layer
+fn deep_twice(d: Deep) -> Int:
+  return deep_sum(d) + deep_sum(d)
+
+fn main():
+  let d = Deep(share(Outer(share(Inner([1, 2, 3])))))
+  let c = Cfg({"a": share([1, 2])}, share(Inner([5])))
+  print("{deep_sum(d)} {cfg_len(c)} {nested(share(share(Inner([4]))))} {build_one(3)} {deep_twice(d)}")

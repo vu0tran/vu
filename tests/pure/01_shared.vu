@@ -1,0 +1,99 @@
+# attack: a read-only Shared stays pure; .unique, a var parameter, and a Shared of a handle don't
+type Tree:
+  vals: [Int]
+
+type St:
+  t: Shared[Tree]
+  n: Int
+
+type Bus:
+  m: Shared[SharedMap[Int, Int]]
+
+type Box:
+  c: Shared[Chan[Int]]
+
+type Fns:
+  f: Shared[fn(Int) -> Int]
+
+type Many:
+  fs: [fn(Int) -> Int]
+
+# pure: reads .value only
+fn total(s: St) -> Int:
+  var k = 0
+  for v in s.t.value.vals: k += v
+  return k + s.n
+
+# pure: calls a pure reader
+fn twice(s: St) -> Int:
+  return total(s) * 2
+
+# pure: a Shared parameter, read
+fn first(t: Shared[Tree]) -> Int:
+  return t.value.vals[0]
+
+# pure: an own handle, read
+fn last(own t: Shared[Tree]) -> Int:
+  return t.value.vals[t.value.vals.len - 1]
+
+# pure: a list of read-only Shared values
+fn sum_all(ts: [Shared[Tree]]) -> Int:
+  var k = 0
+  for t in ts: k += t.value.vals.len
+  return k
+
+# impure: writes through .unique (a var parameter's, but whether that stops the program depends on
+# the handles other tasks hold)
+fn grow(var s: St, v: Int) -> Int:
+  s.t.unique.vals.push(v)
+  return s.t.value.vals.len
+
+# impure: calls one that writes
+fn grow_twice(var s: St) -> Int:
+  let a = grow(&s, 1)
+  return a + grow(&s, 2)
+
+# impure: reads, but calls one that writes
+fn read_then_grow(var s: St) -> Int:
+  let k = total(s)
+  return k + grow(&s, 3)
+
+# impure: an own handle written through .unique
+fn grow_own(own t: Shared[Tree]) -> Int:
+  t.unique.vals.push(9)
+  return t.value.vals.len
+
+# var: writes the state through a var parameter
+fn bump(var s: St) -> Int:
+  s.n += 1
+  return s.n
+
+# var: only reads, but takes the state as var (deterministic, not pure)
+fn read_var(var s: St) -> Int:
+  return total(s)
+
+# impure: a Shared holding a SharedMap (added to through .value, reads race)
+fn peek(b: Bus) -> Int:
+  return b.m.value.get(1, -1)
+
+# impure: a Shared holding a channel
+fn take(b: Box) -> Int:
+  return b.c.value.recv() else -1
+
+# impure: a Shared closure, called through .value
+fn apply(f: Fns, x: Int) -> Int:
+  return f.f.value(x)
+
+# impure: a list of function values, called by index
+fn apply_first(m: Many, x: Int) -> Int:
+  return m.fs[0](x)
+
+fn main():
+  var s = St(share(Tree([1, 2, 3])), 4)
+  let a = total(s) + twice(s) + first(s.t) + sum_all([s.t.share()])
+  let b = grow(&s, 5)
+  let c = grow_twice(&s)
+  let d = read_then_grow(&s)
+  let e = bump(&s)
+  let f = read_var(&s)
+  print("{a} {b} {c} {d} {e} {f} {last(share(Tree([7])))} {grow_own(share(Tree([7])))}")

@@ -2306,7 +2306,8 @@ fn caps_text(g: G, path: Str) -> Str:
 # ============================================================================ vu check --pure
 # A whole-program sketch of purity inference (no checker run: the resolved AST from load_program).
 # A function is pure when it takes no capability or handle (Fs, Os, Net, Ffi, Dir, Conn, Listener,
-# Chan, Shared, Memo, SharedMap, or a type holding one), no var parameter, no function value it
+# Chan, Memo, SharedMap, a Shared value of one of those, or a type holding one; a read-only Shared is
+# fine: pure_bad_type), no var parameter, no function value it
 # calls, uses no spawn/select, no output/exit/args/random_bytes built-in, and calls only pure
 # functions. Method calls (x.f()) are matched by the function the file sees (name2) and by every
 # impl method of that name. Reports the count and, for the impure ones, the first reason.
@@ -2327,14 +2328,41 @@ fn pure_words(t: Str) -> [Str]:
 fn pure_handle_word(w: Str) -> Bool:
   return w == "Fs" or w == "Os" or w == "Net" or w == "Ffi" or w == "Dir" or w == "dir.Dir" or w == "Conn" or w == "Listener" or w == "Chan" or w == "Shared" or w == "Memo" or w == "SharedMap" or w == "fn"
 
+# The position of the bracket that closes the one at t[at] (-1: none).
+fn pure_close(t: Str, at: Int) -> Int:
+  var d = 0
+  for i in at..t.len:
+    if t[i] == '[': d += 1
+    elif t[i] == ']':
+      d -= 1
+      if d == 0: return i
+  return -1
+
 fn pure_types_of(n: Node, var out: [Str]):
   if n.ty != "": out.push(n.ty + "")
   for i in 0..n.kids.len: pure_types_of(n.kids[i], &out)
 
 # The handle a type holds ("" for none), through struct and enum fields.
+# A Shared[T] is a read-only handle when T holds no handle itself: its .value is frozen (no assignment,
+# push, & or move reaches it), and another task can't write it through .unique while this one holds a
+# handle (that stops the program), so reading it gives the same value every time. Its .unique, which
+# writes, is judged where it's used (pure_walk). A T holding a handle keeps the Shared impure: a
+# SharedMap inside is still added to through .value (and its reads race the adds), a Chan still sends
+# and receives, a closure is a function value called through .value.
 fn pure_bad_type(t: Str, held: {Str: Str}) -> Str:
   if t.startswith("<") or t.startswith("FP") or t.startswith("FE"): return "fn"   # a function type: <(Int)Int> in the parsed text
-  for w in pure_words(t):
+  if t.find("<", 0) >= 0: return "fn (inside " + t + ")"   # a function value in a list, map or optional: called without its name
+  var rest = t
+  var k = rest.find("Shared[", 0)
+  while k >= 0:
+    # (not SharedMap[: that one's "Shared" is followed by "Map")
+    let e = pure_close(rest, k + 6)
+    if e < 0: return "Shared"
+    let ib = pure_bad_type(rest[k + 7..e], held)
+    if ib != "": return "Shared (of " + ib + ")"
+    rest = rest[0..k] + " " + rest[e + 1..rest.len]
+    k = rest.find("Shared[", 0)
+  for w in pure_words(rest):
     if pure_handle_word(w): return w
     if w in held and held[w] != "": return w + " (holds " + held[w] + ")"
   return ""
@@ -2345,6 +2373,10 @@ fn pure_effect_builtin(n: Str) -> Bool:
 fn pure_walk(e: Node, methods: {Str: [Str]}, fparams: {Str: Bool}, var why: Str, var callees: [Str]):
   if e.k == "spawn" and why == "": why = "spawns a task"
   if e.k == "select" and why == "": why = "selects on channels"
+  # (s.unique writes a Shared value; matched by the field's name, so a struct's own field called unique
+  # counts too). Through a var parameter too: whether it stops the program depends on the handles
+  # other tasks still hold, which is timing.
+  if e.k == "field" and e.name == "unique" and (why == "" or why.startswith("has var")): why = "writes a Shared value (.unique)"
   if e.k == "call" and e.kids.len > 0:
     if e.kids[0].k == "name":
       let n = e.kids[0].name + ""
@@ -2553,7 +2585,7 @@ fn memo_c_base(g: G, cname: Str) -> Str:
 
 # What in a function's C the AST-level purity can't see, or that has effects a cache would skip.
 fn memo_c_effect(body: Str) -> Bool:
-  for w in ["vu_print", "vu_out(", "vu_write(", "vu_eprint(", "vu_os_", "vu_fs_", "vu_net_", "vu_chan_", "vu_task_", "vu_rand", "vu_sh_", "vu_memo_", "vu_smap", "VU_FFI_CK", "vu_call_", "vu_th_", "vu_lam", "fn_vu_par", "#pragma omp", "vu_par_", "vu_random", "vu_arg", "->vt)", "&vt_"]:
+  for w in ["vu_print", "vu_out(", "vu_write(", "vu_eprint(", "vu_os_", "vu_fs_", "vu_net_", "vu_chan_", "vu_task_", "vu_rand", "vu_sh_", "vu_memo_", "VU_SHUNIQ", "vu_smap", "VU_FFI_CK", "vu_call_", "vu_th_", "vu_lam", "fn_vu_par", "#pragma omp", "vu_par_", "vu_random", "vu_arg", "->vt)", "&vt_"]:
     if body.find(w, 0) >= 0: return true
   return false
 
