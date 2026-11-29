@@ -202,6 +202,13 @@ def suite_lib():
         if not vu_build(os.path.join(d, name + ".vu"), o + "_vu"): continue
         bins = [("vu", o + "_vu", [])]
         if rs_build(os.path.join(d, name + ".rs"), o + "_rs"): bins.append(("rust", o + "_rs", []))
+        # (as bench.py does: a twin using a HashMap also built with FxHash instead of SipHash)
+        rsrc = open(os.path.join(d, name + ".rs")).read()
+        fxin = os.path.join(d, "fxhash.rs.in")
+        if "use std::collections::HashMap;" in rsrc and os.path.exists(fxin):
+            fp = os.path.join(OUT, "l_" + name + "_fx.rs")
+            open(fp, "w").write(open(fxin).read() + rsrc.replace("use std::collections::HashMap;", "").replace("HashMap::new()", "HashMap::default()"))
+            if rs_build(fp, o + "_fx"): bins.append(("rust:fxhash", o + "_fx", []))
         measure("lib", name, bins, args, stdin)
 
 def suite_proto():
