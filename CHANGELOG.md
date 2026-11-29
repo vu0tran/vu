@@ -4040,3 +4040,15 @@ run on their own threads), and 2,000 short par loops in a row: the same results 
 under TSan five times on 4 threads. The promises in SPEC about tasks and par loops (task operations
 refused inside a par loop, 353; par loops inside tasks, 363 and 781; a Memo's computation running par
 loops, 769 and 779) pass on the pool, under TSan too.
+
+**Par chunks bounded by the list's length.** For `par for i in 0..xs.len` (a literal start, the end a
+list variable's length), the chunk function now clamps its end to `vu_len(xs.len)`, read there: a
+value LLVM knows is under 2^56, as the sequential loop's bound was (the clamp itself changes nothing,
+since `xs`'s length can't change in a par loop). Spectral-norm's vector loop: 138 -> 127 IR
+instructions a pass (sequential: 107), and `bench/design/snt` 4000 (median of 3; before / now / Rust
+with scoped threads): 1 thread 1.00 / **0.83** / 0.60 s, 2 threads 0.51 / **0.43** / 0.31, 4 threads
+0.26 / **0.22** / 0.16, 8 threads 0.14 / **0.11** / 0.08; 13.1 G -> 11.8 G instructions (sequential
+Vu 10.3 G, Rust 7.1 G). What's left of the chunk function's extra checks (the other lanes' `j + i`
+still have their signed-overflow flags) and the gap to Rust are the overflow checks on `a(i, j)`'s
+arithmetic, for range proofs at the Vu level. par_map and soa_par unchanged. Touches only the par
+branch of s_range in c4_stmt.vu.

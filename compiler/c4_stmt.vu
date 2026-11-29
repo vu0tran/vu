@@ -1302,8 +1302,20 @@ fn s_range(var g: G, n: Node) -> Bool:
       # arrive as parameters): from a start that is a literal >= 0 to a list's length (at most 2^56,
       # vu_len), so the C compiler can drop overflow checks on the counter's arithmetic as it did
       # there (bench/design/snt: 3 G instructions, flag arithmetic in the vector loop)
-      if is_lit(n.kids[0]) and n.kids[0].k == "int" and find_sub(b.code, "vu_len(", 0) >= 0:
-        emit(&g, "if (" + wlo + " < 0 || " + whi + " > ((int64_t)1 << 56)) __builtin_unreachable();")
+      # A range up to xs.len (xs a variable): the chunk's end is clamped to vu_len(xs.len) here, a
+      # value LLVM knows is a length (under 2^56), as the sequential loop's bound was; since xs's
+      # length can't change in a par loop, the clamp changes nothing but what LLVM can prove (j + i
+      # without an overflow check: bench/design/snt). Otherwise the bounds are restated as facts.
+      let endv = n.kids[1]
+      var clamped = false
+      if endv.k == "field" and endv.name == "len" and endv.kids[0].k == "name":
+        let lv = lookup(g, endv.kids[0].name)
+        if lv >= 0 and tkind(g, g.vars[lv].ty) == "list":
+          emit(&g, "{{ int64_t vu_n = vu_len((" + var_lv(g, lv) + ").len); if (" + whi + " > vu_n) " + whi + " = vu_n; }}")
+          clamped = true
+      if is_lit(n.kids[0]) and n.kids[0].k == "int":
+        if clamped: emit(&g, "if (" + wlo + " < 0) __builtin_unreachable();")
+        elif find_sub(b.code, "vu_len(", 0) >= 0: emit(&g, "if (" + wlo + " < 0 || " + whi + " > ((int64_t)1 << 56)) __builtin_unreachable();")
       div = versioned(&g, n, "for (int64_t " + cn + " = " + wlo + "; " + cn + " < " + whi + "; " + cn + "++) {{", cn, wlo, whi, "1", before, &lp)
     else: div = loop_copy(&g, n, "for (uint64_t " + k_of_par + " = " + lo + "; " + k_of_par + " < " + hi + "; " + k_of_par + "++) {{", cn, decl_in_body, &lp)
     var wlines: [Str] = []
