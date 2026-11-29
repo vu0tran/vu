@@ -599,6 +599,7 @@ fn s_let(var g: G, n: Node) -> Bool:
     if tkind(g, st0) == "list": return slice_let(&g, n)
     if st0 == "Str" and not n.flag and (ty == "" or ty == "Str") and place(&g, e.kids[0]).ok: return str_slice_let(&g, n)
   if not n.flag and (ty == "" or ty == "[Str]") and e.k == "call" and e.kids[0].k == "field" and e.kids[0].name == "split" and split_call(&g, e) and place(&g, e.kids[0].kids[0]).ok: return split_let(&g, n)
+  if not n.flag and (ty == "" or ty == "Str") and strip_view_call(&g, e): return str_slice_let(&g, n)
   var c = CT("", "")
   if not n.flag and (e.k == "name" or e.k == "field" or e.k == "index"):
     let r = gen(&g, e, ty)
@@ -651,15 +652,27 @@ fn s_let(var g: G, n: Node) -> Bool:
 # x takes its own copy just before (soft_copy).
 fn str_slice_let(var g: G, n: Node) -> Bool:
   let e = n.kids[0]
-  let b = place(&g, e.kids[0])
-  read_check(g, b, n.line)
-  pure_index(&g, e.kids[1])
-  pure_index(&g, e.kids[2])
-  let lo = value(&g, e.kids[1], "Int")
-  let hi = value(&g, e.kids[2], "Int")
-  if lo.ty != "Int" or hi.ty != "Int": err(g, e.line, "a slice's bounds are Ints")
   let hv = tmp(&g)
-  emit(&g, "vu_str " + hv + " = vu_str_view(&" + b.code + ", " + lo.code + ", " + hi.code + ", {e.line});")
+  var b = no_place()
+  if e.k == "call":
+    # let t = s.strip() / lstrip() / rstrip() (chars as text): a view the same way
+    b = place(&g, e.kids[0].kids[0])
+    read_check(g, b, n.line)
+    var chars = "NULL"
+    if e.kids.len == 2:
+      let t = text_of(e.kids[1].kids[0])
+      chars = "&(vu_str){{(uint8_t *)" + cstr(t) + ", {t.len}, 0}}"
+    let name = e.kids[0].name
+    emit(&g, "vu_str " + hv + " = vu_strip_view(&" + b.code + ", " + chars + ", " + bool_c(name != "rstrip") + ", " + bool_c(name != "lstrip") + ");")
+  else:
+    b = place(&g, e.kids[0])
+    read_check(g, b, n.line)
+    pure_index(&g, e.kids[1])
+    pure_index(&g, e.kids[2])
+    let lo = value(&g, e.kids[1], "Int")
+    let hi = value(&g, e.kids[2], "Int")
+    if lo.ty != "Int" or hi.ty != "Int": err(g, e.line, "a slice's bounds are Ints")
+    emit(&g, "vu_str " + hv + " = vu_str_view(&" + b.code + ", " + lo.code + ", " + hi.code + ", {e.line});")
   let ot = tmp(&g)
   let ov = new_var(&g, "$" + ot, "Str", ot, "local", true, false, n.line)
   declare(&g, ov)
@@ -673,6 +686,19 @@ fn str_slice_let(var g: G, n: Node) -> Bool:
   g.scopes[si].soft_roots.push(soft_root(g, b.root))
   g.scopes[si].soft_owns.push(ot)
   return false
+
+fn bool_c(b: Bool) -> Str:
+  if b: return "1"
+  return "0"
+
+# s.strip(), s.lstrip(), s.rstrip(), with no argument or literal text, on a Str in a variable
+fn strip_view_call(var g: G, e: Node) -> Bool:
+  if e.k != "call" or e.kids[0].k != "field": return false
+  let name = e.kids[0].name
+  if name != "strip" and name != "lstrip" and name != "rstrip": return false
+  if e.kids.len > 2: return false
+  if e.kids.len == 2 and (e.kids[1].flag or e.kids[1].kids[0].k != "str" or not all_text(e.kids[1].kids[0])): return false
+  return probe_type(&g, e.kids[0].kids[0]) == "Str" and place(&g, e.kids[0].kids[0]).ok
 
 # let parts = s.split(...) of a string in a variable: the pieces are views of s's bytes, copying
 # nothing; if s is about to change or be moved, or parts is moved, while parts is in scope, the

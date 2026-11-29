@@ -1192,6 +1192,24 @@ static vu_str vu_strip(const vu_str *s, const vu_str *chars, bool left, bool rig
     vu_str_cat_bytes(&r, s->data ? s->data + a : NULL, b - a);
     return r;
 }
+/* s.strip() of a temporary: the result in s's own buffer (moved down), nothing allocated */
+static vu_str vu_strip_take(vu_str s, const vu_str *chars, bool left, bool right) {
+    if (s.cap <= 0) { vu_str r = vu_strip(&s, chars, left, right); drop_Str(&s); return r; }
+    int64_t a = 0, b = s.len;
+    if (left) while (a < b && vu_in_set(s.data[a], chars)) a++;
+    if (right) while (b > a && vu_in_set(s.data[b - 1], chars)) b--;
+    if (a) memmove(s.data, s.data + a, (size_t)(b - a));
+    s.len = b - a;
+    return s;
+}
+/* let t = s.strip(): a view of s's bytes without the stripped ends (cap -1) */
+static vu_str vu_strip_view(const vu_str *s, const vu_str *chars, bool left, bool right) {
+    int64_t a = 0, b = s->len;
+    if (left) while (a < b && vu_in_set(s->data[a], chars)) a++;
+    if (right) while (b > a && vu_in_set(s->data[b - 1], chars)) b--;
+    vu_str r = {s->data ? s->data + a : NULL, b - a, -1};
+    return r;
+}
 static bool vu_startswith(const vu_str *s, const vu_str *p) {
     return p->len <= s->len && (p->len == 0 || memcmp(s->data, p->data, (size_t)p->len) == 0);
 }

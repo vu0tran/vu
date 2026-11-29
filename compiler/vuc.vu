@@ -7172,8 +7172,13 @@ fn str_method(var g: G, e: Node) -> CT:
     if name == "split":
       let sc = split_code(&g, rc, "NULL", e.line)
       return bw_end(&g, recv, b, sc.code, sc.ty)
+    # (a temporary is stripped in its own buffer)
+    if b.mode == 3: return CT(strip_code(name, rc, "NULL").replace("vu_strip(&(" + rc + ")", "vu_strip_take(" + b.gcode), "Str")
     return bw_end(&g, recv, b, strip_code(name, rc, "NULL"), "Str")
   let an = e.kids[1].kids[0]
+  if b.mode == 3 and (name == "strip" or name == "lstrip" or name == "rstrip") and an.k == "str" and all_text(an):
+    let lit = "&(vu_str){{(uint8_t *)" + cstr(text_of(an)) + ", {text_of(an).len}, 0}}"
+    return CT(strip_code(name, rc, lit).replace("vu_strip(&(" + rc + ")", "vu_strip_take(" + b.gcode), "Str")
   let ab = bw_begin(&g, an, "")
   let ac = ab.code
   var inner = CT("", "")
@@ -8150,6 +8155,7 @@ fn s_let(var g: G, n: Node) -> Bool:
     if tkind(g, st0) == "list": return slice_let(&g, n)
     if st0 == "Str" and not n.flag and (ty == "" or ty == "Str") and place(&g, e.kids[0]).ok: return str_slice_let(&g, n)
   if not n.flag and (ty == "" or ty == "[Str]") and e.k == "call" and e.kids[0].k == "field" and e.kids[0].name == "split" and split_call(&g, e) and place(&g, e.kids[0].kids[0]).ok: return split_let(&g, n)
+  if not n.flag and (ty == "" or ty == "Str") and strip_view_call(&g, e): return str_slice_let(&g, n)
   var c = CT("", "")
   if not n.flag and (e.k == "name" or e.k == "field" or e.k == "index"):
     let r = gen(&g, e, ty)
@@ -8202,15 +8208,27 @@ fn s_let(var g: G, n: Node) -> Bool:
 # x takes its own copy just before (soft_copy).
 fn str_slice_let(var g: G, n: Node) -> Bool:
   let e = n.kids[0]
-  let b = place(&g, e.kids[0])
-  read_check(g, b, n.line)
-  pure_index(&g, e.kids[1])
-  pure_index(&g, e.kids[2])
-  let lo = value(&g, e.kids[1], "Int")
-  let hi = value(&g, e.kids[2], "Int")
-  if lo.ty != "Int" or hi.ty != "Int": err(g, e.line, "a slice's bounds are Ints")
   let hv = tmp(&g)
-  emit(&g, "vu_str " + hv + " = vu_str_view(&" + b.code + ", " + lo.code + ", " + hi.code + ", {e.line});")
+  var b = no_place()
+  if e.k == "call":
+    # let t = s.strip() / lstrip() / rstrip() (chars as text): a view the same way
+    b = place(&g, e.kids[0].kids[0])
+    read_check(g, b, n.line)
+    var chars = "NULL"
+    if e.kids.len == 2:
+      let t = text_of(e.kids[1].kids[0])
+      chars = "&(vu_str){{(uint8_t *)" + cstr(t) + ", {t.len}, 0}}"
+    let name = e.kids[0].name
+    emit(&g, "vu_str " + hv + " = vu_strip_view(&" + b.code + ", " + chars + ", " + bool_c(name != "rstrip") + ", " + bool_c(name != "lstrip") + ");")
+  else:
+    b = place(&g, e.kids[0])
+    read_check(g, b, n.line)
+    pure_index(&g, e.kids[1])
+    pure_index(&g, e.kids[2])
+    let lo = value(&g, e.kids[1], "Int")
+    let hi = value(&g, e.kids[2], "Int")
+    if lo.ty != "Int" or hi.ty != "Int": err(g, e.line, "a slice's bounds are Ints")
+    emit(&g, "vu_str " + hv + " = vu_str_view(&" + b.code + ", " + lo.code + ", " + hi.code + ", {e.line});")
   let ot = tmp(&g)
   let ov = new_var(&g, "$" + ot, "Str", ot, "local", true, false, n.line)
   declare(&g, ov)
@@ -8224,6 +8242,19 @@ fn str_slice_let(var g: G, n: Node) -> Bool:
   g.scopes[si].soft_roots.push(soft_root(g, b.root))
   g.scopes[si].soft_owns.push(ot)
   return false
+
+fn bool_c(b: Bool) -> Str:
+  if b: return "1"
+  return "0"
+
+# s.strip(), s.lstrip(), s.rstrip(), with no argument or literal text, on a Str in a variable
+fn strip_view_call(var g: G, e: Node) -> Bool:
+  if e.k != "call" or e.kids[0].k != "field": return false
+  let name = e.kids[0].name
+  if name != "strip" and name != "lstrip" and name != "rstrip": return false
+  if e.kids.len > 2: return false
+  if e.kids.len == 2 and (e.kids[1].flag or e.kids[1].kids[0].k != "str" or not all_text(e.kids[1].kids[0])): return false
+  return probe_type(&g, e.kids[0].kids[0]) == "Str" and place(&g, e.kids[0].kids[0]).ok
 
 # let parts = s.split(...) of a string in a variable: the pieces are views of s's bytes, copying
 # nothing; if s is about to change or be moved, or parts is moved, while parts is in scope, the
@@ -14826,6 +14857,24 @@ fn rt_runtime() -> Str:
   s += "    if (right) while (b > a && vu_in_set(s->data[b - 1], chars)) b--;\n"
   s += "    vu_str r = {{0}};\n"
   s += "    vu_str_cat_bytes(&r, s->data ? s->data + a : NULL, b - a);\n"
+  s += "    return r;\n"
+  s += "}}\n"
+  s += "/* s.strip() of a temporary: the result in s's own buffer (moved down), nothing allocated */\n"
+  s += "static vu_str vu_strip_take(vu_str s, const vu_str *chars, bool left, bool right) {{\n"
+  s += "    if (s.cap <= 0) {{ vu_str r = vu_strip(&s, chars, left, right); drop_Str(&s); return r; }}\n"
+  s += "    int64_t a = 0, b = s.len;\n"
+  s += "    if (left) while (a < b && vu_in_set(s.data[a], chars)) a++;\n"
+  s += "    if (right) while (b > a && vu_in_set(s.data[b - 1], chars)) b--;\n"
+  s += "    if (a) memmove(s.data, s.data + a, (size_t)(b - a));\n"
+  s += "    s.len = b - a;\n"
+  s += "    return s;\n"
+  s += "}}\n"
+  s += "/* let t = s.strip(): a view of s's bytes without the stripped ends (cap -1) */\n"
+  s += "static vu_str vu_strip_view(const vu_str *s, const vu_str *chars, bool left, bool right) {{\n"
+  s += "    int64_t a = 0, b = s->len;\n"
+  s += "    if (left) while (a < b && vu_in_set(s->data[a], chars)) a++;\n"
+  s += "    if (right) while (b > a && vu_in_set(s->data[b - 1], chars)) b--;\n"
+  s += "    vu_str r = {{s->data ? s->data + a : NULL, b - a, -1}};\n"
   s += "    return r;\n"
   s += "}}\n"
   s += "static bool vu_startswith(const vu_str *s, const vu_str *p) {{\n"

@@ -1624,8 +1624,13 @@ fn str_method(var g: G, e: Node) -> CT:
     if name == "split":
       let sc = split_code(&g, rc, "NULL", e.line)
       return bw_end(&g, recv, b, sc.code, sc.ty)
+    # (a temporary is stripped in its own buffer)
+    if b.mode == 3: return CT(strip_code(name, rc, "NULL").replace("vu_strip(&(" + rc + ")", "vu_strip_take(" + b.gcode), "Str")
     return bw_end(&g, recv, b, strip_code(name, rc, "NULL"), "Str")
   let an = e.kids[1].kids[0]
+  if b.mode == 3 and (name == "strip" or name == "lstrip" or name == "rstrip") and an.k == "str" and all_text(an):
+    let lit = "&(vu_str){{(uint8_t *)" + cstr(text_of(an)) + ", {text_of(an).len}, 0}}"
+    return CT(strip_code(name, rc, lit).replace("vu_strip(&(" + rc + ")", "vu_strip_take(" + b.gcode), "Str")
   let ab = bw_begin(&g, an, "")
   let ac = ab.code
   var inner = CT("", "")
