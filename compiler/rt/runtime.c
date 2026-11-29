@@ -981,12 +981,47 @@ static bool vu_char_next(const vu_str *s, int64_t *pos, vu_str *out) {
     *pos += (int64_t)k;
     return true;
 }
+/* for c in s.chars(): the next character as a view of its bytes in s (U+FFFD's static text for a bad
+   stretch), so nothing is allocated; the loop keeps s unchanged while it runs. */
+static inline bool vu_char_view(const vu_str *s, int64_t *pos, vu_str *out) {
+    int64_t i = *pos;
+    if (i >= s->len) return false;
+    if (s->data[i] < 0x80) { *out = (vu_str){s->data + i, 1, 0}; *pos = i + 1; return true; }
+    int32_t cp;
+    size_t k = vu_utf8_next(s->data + i, (size_t)(s->len - i), &cp);
+    *out = cp < 0 ? vu_str_lit("\xEF\xBF\xBD", 3) : (vu_str){s->data + i, (int64_t)k, 0};
+    *pos = i + (int64_t)k;
+    return true;
+}
+/* for x in s.codes(): the next code point (U+FFFD for a bad stretch) */
+static inline bool vu_code_next(const vu_str *s, int64_t *pos, int64_t *out) {
+    int64_t i = *pos;
+    if (i >= s->len) return false;
+    if (s->data[i] < 0x80) { *out = s->data[i]; *pos = i + 1; return true; }
+    int32_t cp;
+    *pos = i + (int64_t)vu_utf8_next(s->data + i, (size_t)(s->len - i), &cp);
+    *out = cp < 0 ? 0xFFFD : cp;
+    return true;
+}
+/* (ASCII 8 bytes at a time: a word's bytes up to its first non-ASCII one are characters) */
 static int64_t vu_char_count(const vu_str *s) {
-    int64_t n = 0;
-    for (int64_t i = 0; i < s->len; n++) {
-        if (s->data[i] < 0x80) { i++; continue; }
+    int64_t n = 0, i = 0, len = s->len;
+    while (i < len) {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        if (i + 8 <= len) {
+            uint64_t w;
+            memcpy(&w, s->data + i, 8);
+            uint64_t m = w & 0x8080808080808080ULL;
+            if (!m) { i += 8; n += 8; continue; }
+            int a = __builtin_ctzll(m) >> 3;
+            i += a;
+            n += a;
+        } else
+#endif
+        if (s->data[i] < 0x80) { i++; n++; continue; }
+        n++;
         int32_t cp;
-        i += (int64_t)vu_utf8_next(s->data + i, (size_t)(s->len - i), &cp);
+        i += (int64_t)vu_utf8_next(s->data + i, (size_t)(len - i), &cp);
     }
     return n;
 }

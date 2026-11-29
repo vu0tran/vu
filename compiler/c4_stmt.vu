@@ -1985,14 +1985,21 @@ fn par_split(g: G, e: Node, counter: Str, var split: {Str: Bool}):
     if v >= 0 and tkind(g, g.vars[v].ty) == "list": split[e.kids[0].name] = true
   for k in e.kids: par_split(g, k, counter, &split)
 
+# s.split(...), s.chars() or s.codes() on a Str, which a for loop can take one at a time (each_split)
 fn split_call(var g: G, e: Node) -> Bool:
-  if e.k != "call" or e.kids[0].k != "field" or e.kids[0].name != "split" or e.kids.len > 2: return false
-  if e.kids.len == 2 and e.kids[1].flag: return false
+  if e.k != "call" or e.kids[0].k != "field": return false
+  let name = e.kids[0].name
+  if name == "split":
+    if e.kids.len > 2 or (e.kids.len == 2 and e.kids[1].flag): return false
+  elif name == "chars" or name == "codes":
+    if e.kids.len != 1: return false
+  else: return false
   return probe_type(&g, e.kids[0].kids[0]) == "Str"
 
 # for w in s.split() / s.split(sep): the pieces one at a time (vu_split_next), each freed when its
-# iteration ends, instead of a list of them all first. s is read in place when the loop doesn't
-# mention it (else a copy is split, as the list was made before the loop ran).
+# iteration ends, instead of a list of them all first; for c in s.chars(): each character as a view
+# of its bytes in s (nothing to free); for x in s.codes(): each code point. s is read in place when
+# the loop doesn't mention it (else a copy is used, as the list was made before the loop ran).
 fn each_split(var g: G, n: Node) -> Bool:
   let call = n.kids[0]
   let recv = call.kids[0].kids[0]
@@ -2033,13 +2040,21 @@ fn each_split(var g: G, n: Node) -> Bool:
   g.loops.push(Loop([], [], false))
   push_scope(&g, true)
   let pc = tmp(&g)
-  emit(&g, "vu_str " + pc + "; if (!vu_split_next(&(" + rc + "), " + sep + ", &" + pos + ", &" + pc + ", {n.line})) break;")
-  let pv = new_var(&g, "$", "Str", pc, "local", true, false, n.line)
-  order_push(&g, pv)
+  let kind = call.kids[0].name
+  var et = "Str"
+  if kind == "codes":
+    et = "Int"
+    emit(&g, "int64_t " + pc + "; if (!vu_code_next(&(" + rc + "), &" + pos + ", &" + pc + ")) break;")
+  else:
+    # (a character is a view, which dropping leaves alone, unless a for var loop puts a new Str there)
+    if kind == "chars": emit(&g, "vu_str " + pc + "; if (!vu_char_view(&(" + rc + "), &" + pos + ", &" + pc + ")) break;")
+    else: emit(&g, "vu_str " + pc + "; if (!vu_split_next(&(" + rc + "), " + sep + ", &" + pos + ", &" + pc + ", {n.line})) break;")
+    let pv = new_var(&g, "$", "Str", pc, "local", true, false, n.line)
+    order_push(&g, pv)
   let vc = var_cname(&g, n.name)
-  let vv = new_var(&g, n.name, "Str", vc, "ref", n.flag, true, n.line)
+  let vv = new_var(&g, n.name, et, vc, "ref", n.flag, true, n.line)
   declare(&g, vv)
-  emit(&g, "vu_str *" + vc + " = &" + pc + ";")
+  emit(&g, ct(g, et) + " *" + vc + " = &" + pc + ";")
   let div = run_block(&g, n.kids[1])
   let lpi = g.loops.pop()
   if root >= 0: g.vars[root].frozen.pop()
