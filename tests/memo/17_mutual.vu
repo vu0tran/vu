@@ -1,0 +1,26 @@
+# attack: two cached functions recursing through each other, and a cached function passed as a
+# function value (a sort key, a map over a list): the pointer reaches the wrapper
+# memo: --memo-force even,odd,score
+# cached: even,odd,score
+fn even(n: Int) -> Bool:
+  if n == 0: return true
+  return odd(n - 1)
+
+fn odd(n: Int) -> Bool:
+  if n == 0: return false
+  return even(n - 1)
+
+fn score(s: Str) -> Int:
+  var t = 0
+  for i in 0..s.len: t += int(s[i]) * (i + 1)
+  return t % 97
+
+fn main():
+  var n = 0
+  for i in 0..3000:
+    if even(i % 500): n += 1
+  var ws = ["pear", "fig", "apple", "kiwi", "fig", "plum", "pear"]
+  ws.sort(key: score)
+  var out = ""
+  for w in ws: out += w + ":{score(w)} "
+  print("{n} {out}")

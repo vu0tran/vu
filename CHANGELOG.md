@@ -4783,3 +4783,94 @@ file built by clang, linked together: 1.94 -> 1.55 s, 16.57 -> 13.57 G (clang fo
 are loaded and stored once a step). It works, but it needs both compilers and a split build that picks
 the C compiler per part; not built.
 
+
+## Round 39 (prototype): adaptive memoization (branch adaptive-memo)
+
+`vu build FILE --memo-train "ARGS"` (repeatable; `--memo-use`/`--memo-save PROFILE`, `--memo-force f,g`
+for tests): pure functions whose calls repeat, cached, decided at build time. Requirement: a
+function that isn't cached costs nothing, so it has exactly the C it had.
+
+How: a training build (`--memo-instrument`, made by the compiler running itself) wraps every
+candidate with counters: calls, the hits a 16,384-entry 4-way CLOCK cache would have had, the
+inclusive time of the calls that would have hit (less the instrumentation inside them and the
+clock's own cost), the time hashing the key took, the key's bytes, and a 1-in-16 sample of distinct
+keys. The runs append a line per function to a profile. A function is cached when the would-be hits'
+time beats twice the cost (every call's lookup + 2 ns for the lost inlining, every miss's store) and
+the net is over 1 ms. A cached `fn_f` becomes `fn_f__mb` (the same text) behind a frameless wrapper
+`fn_f` (off, a key too big, or deep in the stack: a tail call to the body) and `vu_amw_f` (the
+cache): per thread (`VU_TL`, a static on one thread), keys compared in full, Str and list keys
+copied, entries 64-16,384 (twice the distinct keys seen), and an off switch: a window of lookups
+(at least 4,096) under the break-even hit rate turns it off for every thread and frees this one's.
+Candidates (`memo_why`): pure by `vu check --pure` (taking pure-but-may-abort: a panic never
+returns), followed through the C (each call's resolved callee: `fn_`, `fnb_`, `__vf`, `__len`,
+`__ncN` copies), no lambdas, function values, vtables, par loops or effectful runtime calls in the C;
+`Int`/`Float`/`Bool`/`Byte`/`Str`/`[Int]`/`[Float]`/`[Byte]` parameters (not `var`/`own`), a scalar or
+`Str` result, no `throws`. Split builds are off for memo builds.
+
+Measured (macOS ARM64, shared machine, median of 5, instructions from `/usr/bin/time -l`):
+
+| bench/memo/run.sh | Vu | Vu --memo-train | Rust | Rust, hand HashMap memo |
+|---|---|---|---|---|
+| 1: edit distance, 4,000 word pairs, `ed(a, b, i, j)` | 0.71 s, 13.27 G | 0.04 s, 0.51 G | 0.69 s, 13.30 G | 0.02 s, 0.17 G |
+| 2: word-break parser, 26 | 1.07 s, 17.02 G | 0.00 s, 0.013 G | 0.97 s, 9.75 G | 0.00 s, 0.014 G |
+| 3: partitions p(90, 90) | 1.66 s, 20.31 G | 0.00 s, 0.014 G | 1.82 s, 21.83 G | 0.00 s, 0.018 G |
+| 4: a cheap leaf that never repeats | 0.84 s, 4.025 G | 0.83 s, 4.024 G (not cached) | 0.83 s, 9.03 G | 0.83 s |
+
+Trained on smaller inputs (1 300, 2 18, 3 50, 4 5). The hand memo keys on (i, j) and clears per pair;
+the automatic one keys on (a, b, i, j), hashing and comparing both words, hence 3x its instructions
+on kernel 1. Kernels 2 and 3 are exponential without a memo, so the win is asymptotic, not a
+constant factor.
+
+- **vtsc** (`ts/vtsc.vu`): 354 of 2,606 functions are pure; 1,842 take `types__C` (it holds a
+  `Shared`), which is where the checker's hot code is. 174 candidates were instrumented; trained on
+  the 815 vtests (815 ok with the training build), 85 were called; none was cached. The best,
+  `ast.name_hash`, would have saved about 21 ms net over all 815 runs (a hit saves 57 ns, a lookup
+  costs 28), under the 2x margin. On a larger program (every vtests case's .ts files, 584 folders,
+  checked as one program) the candidates' inclusive time totals about 30 ms (`bind.scope_kind` 7.8
+  ms); nothing cached. So the memo build of vtsc is byte-identical C to the plain one; caching
+  anything that matters there needs the checker's state out of `var c` and `Shared`, which is out of
+  scope.
+- **The compiler checking itself** (`vuc check vuc.vu`): the first cost model cached
+  `is_name_char` (a Byte -> Bool leaf), measured as saving 31 ns a hit; the memo build then ran
+  3.03-3.06 G instructions against 3.01 G (+0.5-1.4%, a loss): the training's clock reads were
+  counted as the leaf's cost, and the lost inlining wasn't counted. With the clock's own cost
+  subtracted and 2 ns a call for the wrapper, it isn't cached (net 4.9 ms, under the margin), and
+  nothing else is: the memo build's C is the plain one's, which is main's.
+- **Zero overhead**: the C of 30 programs (examples/, bench/design/, bench/memo/), of vtsc.vu and of
+  vuc.vu is byte-identical between main's compiler and this branch's (without the options, and with
+  an empty profile). With functions cached, `tests/memo_ccheck.py` checks that every other function's
+  C is unchanged (bench/memo: only ed, wb and part differ; mixer is identical, 4.024 G vs 4.025 G).
+- **Stack**: a cached function's frame keeps its key over the call (64 bytes against 16 for
+  `depth(n) = 1 + depth(n - 1)`), which first halved the depth that fit (10M against 16.76M on main's
+  256 MB). Now past the first 64th of the stack the frameless wrapper tail-calls the body: 16.5M
+  fits, 16.7M doesn't (plain: 16.76M), the 1/64 bound.
+
+Tests (`tests/run_memo.sh`, `tests/memo/*.vu`, in CI's core job and the gate): each program is built
+plain, with the options, with them under ASan/UBSan (LeakSanitizer on Linux), and (`# tsan: yes`)
+under TSan; stdout, stderr and exit status must be the plain build's, the cached set must be the
+expected one, and the C must pass memo_ccheck. 20 tests: recursion, 3 MB and 300 KB Str keys
+differing in the last byte, eviction in a 16-entry cache with Str keys and results, the off switch,
+Str results and views, 8 tasks and par loops on one cached function (TSan), Float keys by bits
+(0.0/-0.0/NaN), list keys changed between calls, impure functions asked for (print, var, Fs, function
+values, lists, throws: nothing cached, the C identical), panics, the cost model choosing, a user
+`fn push` called as a method, 8 mixed arguments and zero, interface calls, deep recursion on main
+and in a task, mutual recursion and sort keys, a 2 MB Str result, training under tasks, eprint/write.
+
+Attack rounds: (1) `vu check --pure` skipped a free function called with method syntax when its
+name was a built-in method's (`l.push(x)` with a printing `fn push`): fixed by counting it, which then
+made `xs.push(x)` look impure; the memo's purity now follows calls through the C (exact callees)
+and keeps the name-matching only for interface functions. (2) The training build hashed a 2 MB Str
+key on every call of vtsc's scanner (`scan.blanks_end(src, i)`): a vtest ran for minutes; keys over
+64 KB aren't hashed in training (counted as misses at 4 bytes/ns). (3) Interface functions called
+as `say(x, n)` (not `x.say(n)`) weren't followed at all, by either analysis: a function calling a
+printing implementation through an interface value was cached and the print lost (15_iface);
+fixed, and vtable calls in the C (`->vt)`, `&vt_`) are refused too. (4) The depth halving above.
+(5) The cost model's leaf mistake above. (6) A last round (eprint on a returning path in a "may
+abort" function; stderr now compared) found nothing.
+
+Not done / caveats: generic instances and interface impls aren't candidates; the training's cost of
+tiny functions is still inflated (29 ns measured for a ~1 ns leaf), only the margin keeps them out;
+training numbers are wall time on a shared machine; a forked child's profile would count the parent's
+calls before the fork too (exit, not _exit); a recursion within 1/64 of the stack limit can overflow
+where it didn't; `--memo-train` doesn't combine with `--lib` or `--wasm`; Linux and TSan results are
+from CI, not run here.

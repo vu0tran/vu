@@ -1,0 +1,39 @@
+# attack: functions that call an interface function, directly and through an interface value (its
+# table), where one implementation prints: neither may be cached (the call may reach the printing
+# one); a pure function beside them may
+# memo: --memo-force talk,talk_dyn,quiet
+# cached: quiet
+interface Speaker:
+  fn say(s: Self, n: Int) -> Int
+
+type Loud:
+  k: Int
+
+type Calm:
+  k: Int
+
+impl Speaker for Loud:
+  fn say(s: Loud, n: Int) -> Int:
+    print("loud {n}")
+    return n + s.k
+
+impl Speaker for Calm:
+  fn say(s: Calm, n: Int) -> Int:
+    return n * s.k
+
+fn talk(n: Int) -> Int:
+  let s = Loud(3)
+  return say(s, n) * 2
+
+fn talk_dyn(n: Int) -> Int:
+  let xs: [Speaker] = [Calm(2), Loud(1)]
+  var t = 0
+  for x in xs: t += say(x, n)
+  return t
+
+fn quiet(n: Int) -> Int:
+  let c = Calm(n)
+  return c.k * 2
+
+fn main():
+  print("{talk(1)} {talk(1)} {talk_dyn(4)} {talk_dyn(4)} {quiet(2)} {quiet(2)}")

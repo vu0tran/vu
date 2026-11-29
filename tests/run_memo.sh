@@ -6,7 +6,7 @@
 #   # cached: the functions that must end up cached (comma-separated, or none)
 #   # args: the program's arguments (optional)
 #   # tsan: yes   (optional: also built with --tsan, run ROUNDS times, no race reported)
-# and is built four ways: plain; with the options optimized; with the options under ASan/UBSan
+# and is built four ways (stdout, stderr and the exit status compared): plain; with the options optimized; with the options under ASan/UBSan
 # (LeakSanitizer on Linux); and plain and with the options, the C compared (memo_ccheck.py: every
 # function that isn't cached has exactly the C it has without the options). The memo builds' output
 # and exit status must be the plain build's, byte for byte.
@@ -33,10 +33,11 @@ for f in memo/*.vu; do
   if [ -z "$why" ] && ! eval "$VU build \"$d/main.vu\" $opts -o \"$d/memo\" --emit-c \"$d/memo.c\"" > "$d/log" 2>&1; then why="memo build failed: $(head -3 "$d/log")"; fi
   if [ -z "$why" ] && ! eval "$VU build \"$d/main.vu\" --san $opts -o \"$d/san\"" > "$d/log" 2>&1; then why="sanitizer build failed: $(head -3 "$d/log")"; fi
   if [ -z "$why" ]; then
-    (cd "$d" && eval "timeout 120 ./plain $args" > out.plain 2>/dev/null); rp=$?
-    (cd "$d" && eval "timeout 120 ./memo $args" > out.memo 2>/dev/null); rm_=$?
+    (cd "$d" && eval "timeout 120 ./plain $args" > out.plain 2> err.plain); rp=$?
+    (cd "$d" && eval "timeout 120 ./memo $args" > out.memo 2> err.memo); rm_=$?
     (cd "$d" && eval "ASAN_OPTIONS=$leaks timeout 300 ./san $args" > out.san 2> err.san); rs=$?
     if ! cmp -s "$d/out.plain" "$d/out.memo" || [ $rp -ne $rm_ ]; then why="the memo build's output differs (exit $rm_ vs $rp): $(diff "$d/out.plain" "$d/out.memo" | head -4 | tr '\n' ' ')"
+    elif ! cmp -s "$d/err.plain" "$d/err.memo"; then why="the memo build's stderr differs: $(diff "$d/err.plain" "$d/err.memo" | head -4 | tr '\n' ' ')"
     elif ! cmp -s "$d/out.plain" "$d/out.san" || [ $rp -ne $rs ]; then why="the sanitizer build's output differs (exit $rs vs $rp): $(grep -m1 -A4 'ERROR\|runtime error' "$d/err.san" | tr '\n' ' ' | cut -c1-300)"
     elif grep -q 'ERROR: \|runtime error' "$d/err.san"; then why="sanitizer report: $(grep -m1 -A4 'ERROR: \|runtime error' "$d/err.san" | tr '\n' ' ' | cut -c1-300)"
     fi

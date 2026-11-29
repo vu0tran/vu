@@ -1057,6 +1057,38 @@ print(lib.count_words(b"the quick brown fox", -1))   # 4
   aren't C keywords or already the C library's (the C compiler names a clash). Exported functions
   are ordinary Vu functions too, and a library may have a `main` (it isn't run).
 
+## Adaptive memoization
+
+```
+vu build fib.vu --memo-train "30" -o fib    # trained on a run with the argument 30
+vu: memo: fib: cached (2692537 calls, 100.0% would hit, a hit saves 224 ns, a lookup costs 12 ns: net 565.1 ms)
+```
+
+`--memo-train ARGS` builds the program with every function that can be cached counted, runs it with
+those arguments, and builds it again with a cache in front of the functions where the training run's
+repeated calls cost clearly more than looking them up: the calls that would have hit, times what they
+took, more than twice every call's lookup and every miss's store, and by at least 1 ms. Nothing is
+decided at run time but turning a cache off, so every function that isn't cached has exactly the C it
+has without the option, and a program with nothing worth caching is built exactly as before.
+
+- A function can be cached when it's pure (what `vu check --pure` says, followed through the
+  functions each call resolved to: no capability, handle, `var` parameter, function value, output,
+  task or channel, anywhere below it), takes only `Int`, `Float`, `Bool`, `Byte`, `Str`, `[Int]`,
+  `[Float]` and `[Byte]` (not `own`), and returns one of the first five without `throws`. A panic
+  never returns, so nothing of it is kept.
+- The key is the arguments, compared in full (Floats by their bits: `0.0` and `-0.0` are two keys); a
+  Str or list is hashed and copied into the cache. A key bigger than four times the biggest the
+  training saw (at least 256 bytes) isn't looked up.
+- Each thread (or `par` worker) has its own cache of 64 to 16,384 entries (twice the distinct keys
+  the training saw), in sets of 4 with CLOCK eviction. Over each window of lookups (at least 4,096), a
+  hit rate under the break-even rate the training measured turns the cache off for every thread and
+  frees it; from then on a call costs a load and a branch.
+- A call deep in its stack (past its first 64th) skips the cache, so a recursion that fits without
+  it fits with it, but for at most that 64th (where the cache's frames are bigger).
+- `--memo-force f,g:256:1000` caches named functions whatever a profile says (entries, and the hits
+  in 65,536 lookups below which the cache turns off; 0: never), for tests; `VU_MEMO_DEBUG=1` says
+  when a cache turns off.
+
 ## Python: vu speedup
 
 `vu speedup FILE.py:FUNC` ports a slow Python function to Vu, checks the port against the
@@ -1246,6 +1278,10 @@ vu build --lib file.vu      # a shared library of its export fn functions, and a
   --profile  report where the CPU time went, at exit (also for run)
   --pgo ARGS profile-guided: build with counters, run with ARGS (repeatable; through sh, in this
              folder, output discarded), build again for what the runs did (gcc, or clang with llvm-profdata)
+  --memo-train ARGS  adaptive memoization (repeatable, like --pgo): built with every function that
+             could be cached counted, run with ARGS, built again with a cache for the functions whose
+             repeated calls cost clearly more than looking them up (see Adaptive memoization)
+  --memo-use PROFILE / --memo-save PROFILE  the same from a saved profile / keep the training's
   --debug    -O0 build for fast iteration
   --malloc   use malloc/free instead of the node free list
   --san      build with AddressSanitizer + UBSan (implies --malloc)

@@ -1,0 +1,20 @@
+# attack: a training run whose candidates are called from several tasks at once (the counters are
+# shared), then the cached build; the threads' caches are freed as their threads end
+# memo: --memo-train "2"
+# cached: part
+# tsan: yes
+fn part(n: Int, k: Int) -> Int:
+  if n == 0: return 1
+  if n < 0 or k == 0: return 0
+  return (part(n, k - 1) + part(n - k, k)) % 1000000007
+
+fn work(own c: Chan[Int], n: Int):
+  c.send(part(n, n))
+
+fn main():
+  let k = arg(1, 2)
+  let c: Chan[Int] = chan(8)
+  for i in 0..4: spawn work(c.share(), 30 + k * 5 + i)
+  var t = 0
+  for i in 0..4: t = (t + (c.recv() else 0)) % 1000000007
+  print("{t}")

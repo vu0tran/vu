@@ -232,7 +232,9 @@ static void vu_at_begin(vu_at_stat *t, uint64_t h, int64_t kb, uint64_t t0, vu_a
 static void vu_at_end(vu_at_stat *t, vu_at_frame *f) {
     uint64_t t2 = vu_at_now();
     uint64_t span = t2 - f->t1;
-    uint64_t nested = vu_at_over - f->over0 - f->own;   /* instrumenting the calls inside the body */
+    /* (less instrumenting the calls inside the body, and the clock's own cost: what reading it twice
+       around nothing measures. Without that a function that costs a nanosecond measured 31.) */
+    uint64_t nested = vu_at_over - f->over0 - f->own + vu_at_tick;
     uint64_t incl = span > nested ? span - nested : 0;
     pthread_mutex_lock(&t->mu);
     t->t_all += incl;

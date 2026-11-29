@@ -1,0 +1,16 @@
+# attack: a cached Str result of 2 MB returned many times (each hit a copy the caller owns and
+# changes), and an empty one
+# memo: --memo-force blob
+# cached: blob
+fn blob(n: Int) -> Str:
+  var s = ""
+  for i in 0..n: s += "{i % 10}"
+  return s
+
+fn main():
+  var t = 0
+  for r in 0..20:
+    var b = blob(2000000)
+    b += "x"
+    t += b.len + blob(0).len
+  print("{t} {blob(12)}")

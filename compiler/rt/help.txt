@@ -18,7 +18,7 @@ Usage:
       Quick builds use clang when it's there (and CC isn't set); a big program's quick build is
       compiled in parts, in parallel, and each part is kept, so a rebuild compiles only what changed
       (VU_SPLIT=off: one C file; VU_SPLIT=always: split any program).
-  vu build FILE.vu [-o OUT] [--debug] [--malloc] [--san] [--san-pool] [--tsan] [--emit-c FILE] [--time] [--static] [--wasm] [--profile] [--lib] [--pgo ARGS]
+  vu build FILE.vu [-o OUT] [--debug] [--malloc] [--san] [--san-pool] [--tsan] [--emit-c FILE] [--time] [--static] [--wasm] [--profile] [--lib] [--pgo ARGS] [--memo-train ARGS]
       optimized binary (-O3); --debug builds quickly instead. With VU_CACHE=DIR set, each binary is
       kept in DIR under a hash of its C, the C compiler's command, version and CPU, and the same
       build again is a copy (not for programs with extern C files). --static links every library in
@@ -30,6 +30,9 @@ Usage:
       --pgo ARGS (repeatable): profile-guided: built with counters, run with ARGS (through sh, in
       this folder, output discarded, input empty, 600 s at most: VU_PGO_TIMEOUT), and built again for what those runs did (gcc, or clang with
       llvm-profdata); the program behaves the same, often faster (the compiler: 16-21% fewer instructions)
+      --memo-train ARGS (repeatable): adaptive memoization: built with the functions that could be
+      cached counted, run with ARGS (as --pgo), built again with a cache for those whose repeated calls
+      cost clearly more than a lookup; the others' C is unchanged (--memo-use/--memo-save PROFILE)
       --lib: a shared library (libFILE.so, .dylib on macOS) of the functions marked 'export fn',
       and a C header (FILE.h) declaring them, for C, or Python through ctypes
   vu get [FILE.vu]

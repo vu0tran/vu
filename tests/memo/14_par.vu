@@ -1,0 +1,25 @@
+# attack: a par loop's threads calling one cached function at once (each with its own cache), and
+# a function whose own body has a par loop (not cached: its C has the loop's threads)
+# memo: --memo-force coll,sum_par
+# cached: coll
+# tsan: yes
+fn coll(n: Int) -> Int:
+  if n == 1: return 0
+  if n % 2 == 0: return 1 + coll(n / 2)
+  return 1 + coll(3 * n + 1)
+
+fn sum_par(n: Int) -> Int:
+  var xs = [0] * n
+  par for i in 0..n:
+    xs[i] = coll(i % 1000 + 1)
+  var t = 0
+  for x in xs: t += x
+  return t
+
+fn main():
+  var ys = [0] * 40000
+  par for i in 0..40000:
+    ys[i] = coll(i % 3000 + 1) + coll(i % 7 + 1)
+  var t = 0
+  for y in ys: t += y
+  print("{t} {sum_par(5000)}")

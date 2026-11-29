@@ -2354,7 +2354,11 @@ fn pure_walk(e: Node, methods: {Str: [Str]}, fparams: {Str: Bool}, var why: Str,
         callees.push("(" + n + ")")   # aborting: judged after the walk
       elif pure_effect_builtin(n):
         if why == "": why = "uses " + n + "()"
-      else: callees.push(n)
+      else:
+        callees.push(n)
+        # (an interface function, area(x): any of its implementations)
+        if n in methods:
+          for m in methods[n]: callees.push(m + "")
     elif e.kids[0].k == "field":
       # (name2: the free function x.f() would call, which counts even when f is also the name of a
       # built-in method: a user's fn push(l: Log, ...) called as l.push() must be judged)
@@ -2549,7 +2553,7 @@ fn memo_c_base(g: G, cname: Str) -> Str:
 
 # What in a function's C the AST-level purity can't see, or that has effects a cache would skip.
 fn memo_c_effect(body: Str) -> Bool:
-  for w in ["vu_print", "vu_out(", "vu_write(", "vu_eprint(", "vu_os_", "vu_fs_", "vu_net_", "vu_chan_", "vu_task_", "vu_rand", "vu_sh_", "vu_memo_", "vu_smap", "VU_FFI_CK", "vu_call_", "vu_th_", "vu_lam", "fn_vu_par", "#pragma omp", "vu_par_", "vu_random", "vu_arg"]:
+  for w in ["vu_print", "vu_out(", "vu_write(", "vu_eprint(", "vu_os_", "vu_fs_", "vu_net_", "vu_chan_", "vu_task_", "vu_rand", "vu_sh_", "vu_memo_", "vu_smap", "VU_FFI_CK", "vu_call_", "vu_th_", "vu_lam", "fn_vu_par", "#pragma omp", "vu_par_", "vu_random", "vu_arg", "->vt)", "&vt_"]:
     if body.find(w, 0) >= 0: return true
   return false
 
@@ -2815,7 +2819,8 @@ fn memo_pow2(n: Int, lo: Int, hi: Int) -> Int:
 # distinct", times in ns, summed over the runs). All in ns per call:
 #   L, a lookup: hashing the key (measured) + 4 for the probe + comparing the key's bytes (16 a ns);
 #   S, a miss's store: 15 + copying the key's bytes (4 a ns), + 30 when the result is a Str;
-#   a hit's extra: 20 when the result is a Str (it's copied out).
+#   a hit's extra: 20 when the result is a Str (it's copied out); and 2 a call for the wrapper (a call
+#   the C compiler doesn't inline into the callers, as it may the function itself).
 # The saving is what the would-be hits took (inclusive, less the instrumentation inside them); the
 # cost, every call's lookup and every miss's store. A function is cached when the saving is more than
 # twice the cost and the difference over 1 ms. At run time its cache turns off when a window's hit rate
@@ -2855,7 +2860,8 @@ fn memo_decide(prof: Str, report: Bool) -> Str:
       st += 30.0
       hx = 20.0
     let save = float(t[4]) - h * hx
-    let cost = c * lk + (c - h) * st
+    # (+ 2 ns a call: the wrapper is a call the C compiler no longer inlines into its callers)
+    let cost = c * (lk + 2.0) + (c - h) * st
     let ok = t[2] > 0 and save > 2.0 * cost and save - cost > 1000000.0
     var th = 0.0
     if t[2] > 0: th = float(t[4]) / h

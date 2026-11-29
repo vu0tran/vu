@@ -1,0 +1,21 @@
+# attack: deep recursion through a cached function, on main's stack and in a task's (8 MB): past the
+# first 64th of the stack the wrapper calls the body directly, so depths that fit without the cache
+# still fit (the exact limit is measured in CHANGELOG.md; here, depths well inside it)
+# memo: --memo-force depth,sumto
+# cached: depth,sumto
+fn depth(n: Int) -> Int:
+  if n == 0: return 0
+  return 1 + depth(n - 1)
+
+fn sumto(n: Int) -> Int:
+  if n == 0: return 0
+  return n + sumto(n - 1)
+
+fn work(own c: Chan[Int], n: Int):
+  c.send(depth(n) + sumto(n))
+
+fn main():
+  let c: Chan[Int] = chan(2)
+  spawn work(c.share(), 60000)
+  let a = depth(1000000) + depth(1000000) + sumto(500000)
+  print("{a} {c.recv() else 0}")

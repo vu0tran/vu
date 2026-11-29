@@ -1,0 +1,25 @@
+# attack: a function the AST calls "pure but may abort" (it has eprint and exit) that also writes to
+# stderr on a path that returns, and one that writes with write(): a hit would skip the output, so
+# neither is cached; one that only panics is
+# memo: --memo-force check,note,strict
+# cached: strict
+fn check(x: Int) -> Int:
+  if x < 0:
+    eprint("negative")
+    exit(3)
+  if x == 0: eprint("zero")
+  return x * 2
+
+fn note(x: Int) -> Int:
+  write("<{x}>")
+  return x + 1
+
+fn strict(x: Int) -> Int:
+  if x > 1000: panic("too big")
+  return x * 3
+
+fn main():
+  var t = 0
+  for r in 0..3: t += check(0) + check(5) + note(1) + strict(7)
+  print(" {t}")
+  print("{check(-1)}")
