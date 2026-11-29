@@ -652,7 +652,10 @@ fn gen_len_fn(var g: G, items: [Node], name: Str):
     return
   g.bodies.push(join(nb, "\n"))
   g.const_len[pn] = lv
+  # (vu check --checks reports the function's loops once, from its ordinary copy)
+  g.rep_mute += 1
   gen_fn(&g, items, name)
+  g.rep_mute -= 1
   g.const_len = {}
   var sig = g.sigs.pop()
   let cbody = g.bodies.pop()

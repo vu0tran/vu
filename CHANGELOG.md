@@ -3537,7 +3537,7 @@ DYLD_INSERT_LIBRARIES; 300 us): the job 172.9 -> 131.0 s. The JS host's 67 ms be
 invocations and wasn't cut (ts/NOTES.md says why). The job's 176 outputs and 88 exit codes, --batch's,
 the probes, vtest and batch_test as before.
 
-## Round 35: arithmetic and loops the compiler can prove
+## Round 35 (codegen): arithmetic and loops the compiler can prove
 
 Speed work on the C emitted for loops and arithmetic (compiler/c4_stmt.vu, "range proofs" and
 "loop versioning"), measured on an M1 Max shared with other jobs: instructions retired (minimum of
@@ -3612,7 +3612,7 @@ masks and mods, affine indexes, literals near the limits; versioned vs `VU_NO_VE
 run_loops seeds 0-1299: found nothing. All targeted tests (845), the profile (12) and debug (37)
 suites pass on this Mac; CI on the branch. The compiler's front end on itself: 241 -> 248 ms.
 
-## Round 36: what a function's lists hold
+## Round 36 (codegen): what a function's lists hold
 
 Same machine, measurements and Rust as round 35.
 
