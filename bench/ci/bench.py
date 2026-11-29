@@ -9,7 +9,8 @@
 # Suites (each only if the tree has it): bench/ (compare.sh's six against the Rust in bench/ and
 # bench/ci/twins), bench/mem (bench/mem/run.sh's table), bench/design (NAME.vu with NAME.rs and NAME_*.rs, run
 # with no arguments), bench/lib (bench/lib/bench.py's table and inputs), and the C layout prototypes
-# in bench/ci/proto (the same program two ways).
+# in bench/ci/proto (the same program two ways), and bench/design's thread twins (mbt, snt, soa_par) at
+# 1, 2 and 4 threads (OMP_NUM_THREADS).
 #   python3 bench/ci/bench.py --src TREE [--runs 5] [--counter auto|perf|cachegrind|none] [SUITE...]
 import argparse, ast, glob, hashlib, json, os, re, shutil, statistics, subprocess, sys, time
 
@@ -44,16 +45,17 @@ if COUNTER == "auto":
 CNAME = COUNTER + (" (on x86-64-v3 builds)" if COUNTER == "cachegrind" and os.uname().machine == "x86_64" else "")
 print(f"counter: {CNAME}", flush=True)
 
+ENV = None   # the environment the programs run in (suite_threads sets OMP_NUM_THREADS)
 def count(cmd, stdin):
-    """instructions retired by cmd (user space), or None"""
+    """instructions retired by cmd (user space, every thread), or None"""
     fin = open(stdin, "rb") if stdin else subprocess.DEVNULL
     if COUNTER == "perf":
-        p = subprocess.run(["perf", "stat", "-x,", "-e", "instructions:u"] + cmd, stdin=fin, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        p = subprocess.run(["perf", "stat", "-x,", "-e", "instructions:u"] + cmd, stdin=fin, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=ENV)
         m = re.search(rb"^(\d+),", p.stderr, re.M)
         return int(m.group(1)) if m else None
     if COUNTER == "cachegrind":
         cg = os.path.join(OUT, "cg.out")
-        p = subprocess.run(["valgrind", "--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=" + cg] + cmd, stdin=fin, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        p = subprocess.run(["valgrind", "--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=" + cg] + cmd, stdin=fin, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=ENV)
         m = re.search(rb"I\s+refs:\s+([\d,]+)", p.stderr)
         n = int(m.group(1).replace(b",", b"")) if m else None
         if p.returncode != 0 or not n or n < 10000000:
@@ -64,7 +66,7 @@ def count(cmd, stdin):
 def wall(cmd, stdin):
     fin = open(stdin, "rb") if stdin else subprocess.DEVNULL
     t = time.perf_counter()
-    p = subprocess.run(cmd, stdin=fin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p = subprocess.run(cmd, stdin=fin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV)
     return time.perf_counter() - t, p
 
 results = []
@@ -209,7 +211,23 @@ def suite_proto():
         if not c_build(os.path.join(HERE, "proto", src), o): continue
         measure("proto", src[:-2], [("as Vu lays it out", o, []), (label, o, alt)], args)
 
-SUITES = {"bench": suite_bench, "mem": suite_mem, "design": suite_design, "lib": suite_lib, "proto": suite_proto}
+def suite_threads():
+    # bench/design/threads.sh's programs at 1, 2 and 4 threads (OMP_NUM_THREADS, which Vu's par loops
+    # and these Rust twins both read; the runners have 4 cpus)
+    global ENV
+    d = os.path.join(SRC, "bench/design")
+    for name, args in [("mbt", ["4000"]), ("snt", ["3000"]), ("soa_par", [])]:
+        if not os.path.exists(os.path.join(d, name + ".vu")): continue
+        o = os.path.join(OUT, "t_" + name)
+        if not vu_build(os.path.join(d, name + ".vu"), o + "_vu"): continue
+        bins = [("vu", o + "_vu", [])]
+        if os.path.exists(os.path.join(d, name + ".rs")) and rs_build(os.path.join(d, name + ".rs"), o + "_rs"): bins.append(("rust", o + "_rs", []))
+        for t in ["1", "2", "4"]:
+            ENV = dict(os.environ, OMP_NUM_THREADS=t)
+            measure("threads", f"{name} x{t}", bins, args)
+        ENV = None
+
+SUITES = {"bench": suite_bench, "mem": suite_mem, "design": suite_design, "lib": suite_lib, "proto": suite_proto, "threads": suite_threads}
 p = sh([VU, "version"])
 CPU = (re.search(r"model name\s*:\s*(.*)", open("/proc/cpuinfo").read()) or re.search(r"(.*)", "")).group(1) if os.path.exists("/proc/cpuinfo") else os.uname().machine
 if not CPU and shutil.which("lscpu"): CPU = (re.search(r"Model name:\s*(.*)", sh(["lscpu"]).stdout.decode()) or re.search(r"(.*)", "")).group(1)
