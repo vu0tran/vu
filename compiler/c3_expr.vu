@@ -497,6 +497,9 @@ fn str_op(var g: G, e: Node) -> CT:
         rc = r.code
         k -= 1
       return CT(rc, "Str")
+  if e.op != "+":
+    slice_view_ok(&g, e.kids[0], e)
+    slice_view_ok(&g, e.kids[1], e)
   let bl = bw_begin(&g, e.kids[0], "")
   let br = bw_begin(&g, e.kids[1], "")
   if br.ty == "Str?" or bl.ty == "Str?":
@@ -622,6 +625,8 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     return bw_end(&g, e.kids[oi], b, "(" + b.code + " " + op + " NULL)", "Bool")
   if op == "*" and e.kids[0].k == "list": return repeat(&g, e, expect)
   if op == "in":
+    slice_view_ok(&g, e.kids[1], e)
+    slice_view_ok(&g, e.kids[0], e)
     let bm = bw_begin(&g, e.kids[1], "")
     if bm.ty == "Str":
       # sub in s: whether s contains sub
@@ -823,7 +828,9 @@ fn g_slice(var g: G, e: Node) -> CT:
   pure_index(&g, e.kids[2])
   let lo = value(&g, e.kids[1], "Int")
   let hi = value(&g, e.kids[2], "Int")
-  return bw_end(&g, e.kids[0], b, "vu_str_slice(&" + b.code + ", " + lo.code + ", " + hi.code + ", {e.line})", "Str")
+  var f = "vu_str_slice"
+  if e.id in g.slice_views and b.p.ok: f = "vu_str_slice_view"
+  return bw_end(&g, e.kids[0], b, f + "(&" + b.code + ", " + lo.code + ", " + hi.code + ", {e.line})", "Str")
 
 fn g_list(var g: G, e: Node, expect0: Str) -> CT:
   var expect = expect0 + ""

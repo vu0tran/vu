@@ -2099,7 +2099,8 @@ type G:
   cur_kbase: Str = ""       # the function whose copy is being generated, or ""
   ety_on: Bool = false      # record every expression's type in ety (for the struct-of-arrays rewrite)
   ety: {Int: Str} = {}
-  split_views: {Int: Bool} = {} # split call node id -> its pieces may point into the text (stmts)
+  split_views: {Int: Bool} = {}
+  slice_views: {Int: Bool} = {} # s[a..b] node id -> read where it is (slice_view_ok) # split call node id -> its pieces may point into the text (stmts)
   # interfaces: each implementing function is an ordinary function named <interface fn>__impl__<type's
   # mg> (geo__area__impl__S_Circle); a value of the interface's type is a D_<name>: the value on the heap and the
   # table of its type's functions (VT_<name>)
@@ -4228,6 +4229,9 @@ fn str_op(var g: G, e: Node) -> CT:
         rc = r.code
         k -= 1
       return CT(rc, "Str")
+  if e.op != "+":
+    slice_view_ok(&g, e.kids[0], e)
+    slice_view_ok(&g, e.kids[1], e)
   let bl = bw_begin(&g, e.kids[0], "")
   let br = bw_begin(&g, e.kids[1], "")
   if br.ty == "Str?" or bl.ty == "Str?":
@@ -4353,6 +4357,8 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     return bw_end(&g, e.kids[oi], b, "(" + b.code + " " + op + " NULL)", "Bool")
   if op == "*" and e.kids[0].k == "list": return repeat(&g, e, expect)
   if op == "in":
+    slice_view_ok(&g, e.kids[1], e)
+    slice_view_ok(&g, e.kids[0], e)
     let bm = bw_begin(&g, e.kids[1], "")
     if bm.ty == "Str":
       # sub in s: whether s contains sub
@@ -4554,7 +4560,9 @@ fn g_slice(var g: G, e: Node) -> CT:
   pure_index(&g, e.kids[2])
   let lo = value(&g, e.kids[1], "Int")
   let hi = value(&g, e.kids[2], "Int")
-  return bw_end(&g, e.kids[0], b, "vu_str_slice(&" + b.code + ", " + lo.code + ", " + hi.code + ", {e.line})", "Str")
+  var f = "vu_str_slice"
+  if e.id in g.slice_views and b.p.ok: f = "vu_str_slice_view"
+  return bw_end(&g, e.kids[0], b, f + "(&" + b.code + ", " + lo.code + ", " + hi.code + ", {e.line})", "Str")
 
 fn g_list(var g: G, e: Node, expect0: Str) -> CT:
   var expect = expect0 + ""
@@ -7163,6 +7171,8 @@ fn text_method(var g: G, e: Node) -> CT:
     if want == 1: err(g, e.line, "s." + name + "(sub) takes one Str")
     err(g, e.line, "s.replace(old, new) takes two Str values")
   let recv = e.kids[0].kids[0]
+  let tm = e.kids[0].name
+  if tm == "find" or tm == "count" or tm == "is_alpha" or tm == "is_digit" or tm == "is_space" or tm == "is_alnum" or tm == "is_upper" or tm == "is_lower" or tm == "is_decimal" or tm == "char_count" or tm == "is_utf8": slice_view_ok(&g, recv, e)
   let b = bw_begin(&g, recv, "")
   if b.ty != "Str": err(g, e.line, "." + name + "() is a Str method; this is " + tn(b.ty))
   let rc = b.code
@@ -7253,6 +7263,7 @@ fn str_method(var g: G, e: Node) -> CT:
   let na = nargs_of(e)
   if na > 1 or (na == 0 and not optional): err(g, e.line, usage)
   let recv = e.kids[0].kids[0]
+  if name == "startswith" or name == "endswith": slice_view_ok(&g, recv, e)
   let b = bw_begin(&g, recv, "")
   if b.ty != "Str":
     if name == "join" and b.ty == "[Str]": err(g, e.line, "join is called on the separator, as in Python: \", \".join(items)")
@@ -7661,6 +7672,25 @@ fn split_args(var g: G, e: Node, params: [Param]):
     for j in 1..e.kids.len:
       if j != i and mentions_name(e.kids[j], root): other = true
     if not other: g.split_views[c.id] = true
+
+# s[a..b] as the receiver of a method that only reads it (find, count, startswith...) or a side of
+# ==, < or in: the slice can be read where it is in s, when s is a variable (or a field or element of
+# one) and nothing else in the expression names it (an argument passing it with & could change it
+# while the view points in).
+fn slice_view_ok(var g: G, x: Node, whole: Node):
+  if x.k != "slice": return
+  let root = root_name_node(x.kids[0])
+  if root == "": return
+  if mentions_except(whole, x.id, root): return
+  g.slice_views[x.id] = true
+
+# Whether e names `name` anywhere outside the node with id skip.
+fn mentions_except(e: Node, skip: Int, name: Str) -> Bool:
+  if e.id == skip: return false
+  if e.k == "name" and e.name == name: return true
+  for k in e.kids:
+    if mentions_except(k, skip, name): return true
+  return false
 # ============================================================================ statements
 # (each returns true if control never falls through)
 
@@ -15389,6 +15419,13 @@ fn rt_runtime() -> Str:
   s += "    vu_str r = {{0}};\n"
   s += "    vu_str_cat_bytes(&r, s->data + a, b - a);\n"
   s += "    return r;\n"
+  s += "}}\n"
+  s += "/* s[a..b] read once where it is (s[a..b].find(x), s[a..b] == t...): the same check, and a view (cap\n"
+  s += "   -1: s owns the bytes) instead of a copy. */\n"
+  s += "static inline vu_str vu_str_slice_view(const vu_str *s, int64_t a, int64_t b, int line) {{\n"
+  s += "    if (a < 0 || b < a || b > s->len)\n"
+  s += "        vu_fail(line, \"slice %lld..%lld out of bounds for a string of length %lld\", (long long)a, (long long)b, (long long)s->len);\n"
+  s += "    return (vu_str){{s->data ? s->data + a : (uint8_t *)\"\", b - a, -1}};\n"
   s += "}}\n"
   s += "/* s += t[a..b] in one copy, with no temporary string. When t is s itself, growing s moves its bytes,\n"
   s += "   so the source is addressed by offset after growing. */\n"

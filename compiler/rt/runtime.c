@@ -815,6 +815,13 @@ static vu_str vu_str_slice(const vu_str *s, int64_t a, int64_t b, int line) {
     vu_str_cat_bytes(&r, s->data + a, b - a);
     return r;
 }
+/* s[a..b] read once where it is (s[a..b].find(x), s[a..b] == t...): the same check, and a view (cap
+   -1: s owns the bytes) instead of a copy. */
+static inline vu_str vu_str_slice_view(const vu_str *s, int64_t a, int64_t b, int line) {
+    if (a < 0 || b < a || b > s->len)
+        vu_fail(line, "slice %lld..%lld out of bounds for a string of length %lld", (long long)a, (long long)b, (long long)s->len);
+    return (vu_str){s->data ? s->data + a : (uint8_t *)"", b - a, -1};
+}
 /* s += t[a..b] in one copy, with no temporary string. When t is s itself, growing s moves its bytes,
    so the source is addressed by offset after growing. */
 static void vu_str_cat_slice(vu_str *s, const vu_str *t, int64_t a, int64_t b, int line) {

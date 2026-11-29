@@ -3729,3 +3729,12 @@ cells with spaces around): Vu 2.77 G instructions, 0.14 s -> 1.55 G, 0.09 s; Rus
 1.45 G, 0.11 s. Attack round (targeted 1021): whitespace on either side, only whitespace (the
 failure), a temporary text, a slice: found only my own test's mistakes (Vu's `float` doesn't accept
 a leading space, Python's does).
+
+**`s[a..b]` read where it is.** A slice of a string that is only read (the receiver of `find`, `count`,
+`startswith`, `endswith` and the `is_*` tests, or a side of `==`, `<`, `in`) is a view, with the same
+bounds check and message, when the string is a variable (or a field or element of one) and nothing
+else in the expression names it (a call passing it with `&` could change it under the view).
+`bench/design/slice_cmp` (10M rows: a prefix compared, a tail searched): 3.58 G instructions, 0.26 s ->
+1.74 G, 0.13 s; Rust's `&s[a..b]` (a view) 3.69 G, 0.22 s. Attack round (targeted 1022): every
+reader, an empty slice, slices of a field and of a list element, the out-of-range message, and a
+comparison whose other side changes the string with `&` (copied as before): found nothing.

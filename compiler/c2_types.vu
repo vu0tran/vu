@@ -221,7 +221,8 @@ type G:
   cur_kbase: Str = ""       # the function whose copy is being generated, or ""
   ety_on: Bool = false      # record every expression's type in ety (for the struct-of-arrays rewrite)
   ety: {Int: Str} = {}
-  split_views: {Int: Bool} = {} # split call node id -> its pieces may point into the text (stmts)
+  split_views: {Int: Bool} = {}
+  slice_views: {Int: Bool} = {} # s[a..b] node id -> read where it is (slice_view_ok) # split call node id -> its pieces may point into the text (stmts)
   # interfaces: each implementing function is an ordinary function named <interface fn>__impl__<type's
   # mg> (geo__area__impl__S_Circle); a value of the interface's type is a D_<name>: the value on the heap and the
   # table of its type's functions (VT_<name>)
