@@ -1540,6 +1540,8 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.ret = ret + ""
   if lfails: g.rett = reg(&g, "!" + ret)
   else: g.rett = ret + ""
+  let s_boxret = g.boxret + ""
+  g.boxret = ""
   var fname = "closure"
   if e.name != "": fname = e.name + ""
   emit(&g, "VU_ENTER(" + cstr(fname) + ");")
@@ -1564,6 +1566,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.fails = s_fails
   g.ret = s_ret
   g.rett = s_rett
+  g.boxret = s_boxret
   g.is_main = s_main
   g.src_line = s_src
   g.lam_names.pop()

@@ -935,6 +935,7 @@ fn s_return(var g: G, n: Node) -> Bool:
   emit(&g, ct(g, ret) + " " + rv + " = " + c.code + ";")
   emit_drops_from(&g, 0)
   if g.fails: emit(&g, "return (" + ct(g, g.rett) + "){{.bad = 0, .val = " + rv + "}};")
+  elif g.boxret != "": emit(&g, "*vu_bn = " + rv + "; return vu_bn;")
   else: emit(&g, "return " + rv + ";")
   close(&g)
   return true

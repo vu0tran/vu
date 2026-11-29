@@ -2016,6 +2016,7 @@ type Bw:
 type G:
   ctx: Ctx
   rgn_ok: {Int: Bool} = {}   # lets whose name the rest of their block only reads (rgn_reads)
+  boxret: Str = ""   # compiling a function's boxing copy (box_variants): its node type's box name
   thr: {Str: Bool} = {}   # functions that may run code on other threads (par, spawn, or calls not known)
   rgn_used: {Str: Bool} = {}   # node types (box names) some region is for: only their boxes check
   structs: {Str: SInfo} = {}
@@ -5286,6 +5287,8 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.ret = ret + ""
   if lfails: g.rett = reg(&g, "!" + ret)
   else: g.rett = ret + ""
+  let s_boxret = g.boxret + ""
+  g.boxret = ""
   var fname = "closure"
   if e.name != "": fname = e.name + ""
   emit(&g, "VU_ENTER(" + cstr(fname) + ");")
@@ -5310,6 +5313,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.fails = s_fails
   g.ret = s_ret
   g.rett = s_rett
+  g.boxret = s_boxret
   g.is_main = s_main
   g.src_line = s_src
   g.lam_names.pop()
@@ -8569,6 +8573,7 @@ fn s_return(var g: G, n: Node) -> Bool:
   emit(&g, ct(g, ret) + " " + rv + " = " + c.code + ";")
   emit_drops_from(&g, 0)
   if g.fails: emit(&g, "return (" + ct(g, g.rett) + "){{.bad = 0, .val = " + rv + "}};")
+  elif g.boxret != "": emit(&g, "*vu_bn = " + rv + "; return vu_bn;")
   else: emit(&g, "return " + rv + ";")
   close(&g)
   return true
@@ -10001,7 +10006,10 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     var plist = join(cps, ", ")
     if plist == "": plist = "void"
     sig = "static " + ct(g, g.rett) + " fn_" + name + "(" + plist + ")"
+    if g.boxret != "": sig = "static " + ct(g, g.rett) + " *fnb_" + name + "(" + plist + ")"
   emit(&g, "VU_ENTER(" + cstr(disp(name)) + ");")
+  # (the boxing copy: its node first, so a tree is laid out parent before children, as it's read)
+  if g.boxret != "": emit(&g, ct(g, g.rett) + " *vu_bn = vu_slot_" + g.boxret + "();")
   let div = stmts(&g, node.kids[1])
   if not div:
     if ret != "~void": err(g, node.line, "function '" + disp(name) + "' must end with a return (it returns " + tn(ret) + ")")
@@ -10129,7 +10137,7 @@ fn c_fn_name(sig: Str) -> Str:
 # The program's functions a piece of C names (refs), and those of them it names other than to call
 # them (vals: used as values).
 fn c_refs(text: Str, ids: {Str: Int}, var refs: [Int], var vals: [Int]):
-  for pat in ["fn_", "vu_lam"]:
+  for pat in ["fn_", "fnb_", "vu_lam"]:
     var i = text.find(pat, 0)
     while i >= 0:
       var j = i + pat.len
@@ -10496,6 +10504,70 @@ fn thr_walk(g: G, e: Node, var cs: [Str]) -> Bool:
     if thr_walk(g, k, &cs): return true
   return false
 
+# vu_box_X(fn_f(...)): a function returning a struct or enum whose result is boxed where it's called
+# gets a copy that takes the node first and returns it filled (fnb_f), as Rust's return slot: one
+# copy of the value fewer, and a tree's nodes laid out in the order it's built and read (parent, then
+# its children), not children first. The calls are rewritten to it.
+fn box_variants(var g: G, items: [Node]):
+  var want: [Str] = []
+  var boxes: [Str] = []
+  for name, f in g.fns:
+    if f.fails or f.item < 0 or f.item >= items.len or name == "main" or name in g.fn_inst: continue
+    if items[f.item].op == "extern": continue
+    let k = tkind(g, f.ret)
+    if k != "struct" and k != "enum": continue
+    let ot = f.ret + "?"
+    if not (ot in g.typeset) or opt_inline(g, ot): continue
+    let pat = "vu_box_" + box_name(g, f.ret) + "(fn_" + name + "("
+    var used = false
+    for b in g.bodies:
+      if not used and pat in b: used = true
+    for k2, b in g.lam_bodies:
+      if not used and pat in b: used = true
+    if used:
+      want.push(name + "")
+      boxes.push(box_name(g, f.ret))
+  for i in 0..want.len:
+    g.boxret = boxes[i] + ""
+    gen_fn(&g, items, want[i])
+    g.boxret = ""
+  for i in 0..want.len:
+    let pat = "vu_box_" + boxes[i] + "(fn_" + want[i] + "("
+    for j in 0..g.bodies.len:
+      if pat in g.bodies[j]: g.bodies[j] = unbox_calls(g.bodies[j], pat, "fnb_" + want[i] + "(")
+    var ks: [Int] = []
+    for k3, b in g.lam_bodies:
+      if pat in b: ks.push(k3)
+    for k3 in ks: g.lam_bodies[k3] = unbox_calls(g.lam_bodies[k3], pat, "fnb_" + want[i] + "(")
+
+# s with every pat ARGS)) (a boxed call) as rep ARGS): the call's own closing parenthesis found by
+# counting, past C string and character literals; one not followed by the box's is left as it was.
+fn unbox_calls(s: Str, pat: Str, rep: Str) -> Str:
+  var out = ""
+  var at = 0
+  while true:
+    let i = s.find(pat, at)
+    if i < 0: break
+    var j = i + pat.len
+    var depth = 1
+    while j < s.len and depth > 0:
+      let c = s[j]
+      if c == '"' or c == '\'':
+        j += 1
+        while j < s.len and s[j] != c:
+          if s[j] == '\\': j += 1
+          j += 1
+      elif c == '(': depth += 1
+      elif c == ')': depth -= 1
+      j += 1
+    if depth == 0 and j < s.len and s[j] == ')':
+      out += s[at..i] + rep + s[i + pat.len..j]
+      at = j + 1
+    else:
+      out += s[at..i + pat.len]
+      at = i + pat.len
+  return out + s[at..s.len]
+
 fn build(var g: G, items: [Node]) -> Str:
   thread_scan(&g, items)
   let consts = gen_consts(&g, items)
@@ -10524,6 +10596,7 @@ fn build(var g: G, items: [Node]) -> Str:
     let name = g.vf_fns[vi] + ""
     vi += 1
     gen_vf_fn(&g, items, name)
+  box_variants(&g, items)
   check_grants(g, items)
   var out: [Str] = []
   if g.uses_tasks: out.push("#define VU_MT 1   /* tasks run on several threads */")
@@ -25807,7 +25880,8 @@ fn box_code(x: Str, t: Str) -> Str:
   s += "    r->chunks = mine;\n"
   s += "}}\n"
   s += "#endif\n"
-  s += "static inline {t} *vu_box_{x}({t} v) {{\n"
+  s += "/* A node, not yet filled (a boxing copy of a function fills it: see box_variants). */\n"
+  s += "static inline {t} *vu_slot_{x}(void) {{\n"
   s += "#ifdef VU_MALLOC\n"
   s += "    {t} *p = ({t} *)vu_malloc(sizeof({t}));\n"
   s += "#else\n"
@@ -25821,7 +25895,6 @@ fn box_code(x: Str, t: Str) -> Str:
   s += "            q = ({t} *)fl->rcur;\n"
   s += "            fl->rcur += VU_RNODE_{x};\n"
   s += "        }}\n"
-  s += "        *q = v;\n"
   s += "        return q;\n"
   s += "    }}\n"
   s += "#endif\n"
@@ -25843,9 +25916,9 @@ fn box_code(x: Str, t: Str) -> Str:
   s += "#endif\n"
   s += "    }}\n"
   s += "#endif\n"
-  s += "    *p = v;\n"
   s += "    return p;\n"
   s += "}}\n"
+  s += "static inline {t} *vu_box_{x}({t} v) {{ {t} *p = vu_slot_{x}(); *p = v; return p; }}\n"
   s += "static inline void vu_release_{x}({t} *p) {{\n"
   s += "#ifdef VU_MALLOC\n"
   s += "    free(p);\n"
