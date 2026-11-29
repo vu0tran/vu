@@ -1,0 +1,27 @@
+# A list of records with small fields between big ones (as they're usually written): filled, scanned and updated in place.
+type Row:
+  live: Bool
+  id: Int
+  kind: Byte
+  score: Float
+  seen: Bool
+  hits: Int32
+
+fn main():
+  let n = arg(1, 2000000)
+  let passes = arg(2, 20)
+  var rows: [Row] = []
+  var x = 1
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    rows.push(Row(x >>> 63 == 0, i, byte((x >>> 20) & 7), float((x >>> 30) % 1000), false, 0))
+  var total = 0
+  for p in 0..passes:
+    for var r in rows:
+      if r.live and int(r.kind) == p % 8:
+        r.hits += 1
+        r.seen = true
+        r.score *= 0.5
+  for r in rows:
+    if r.seen: total += r.hits + int(r.score) + r.id % 3
+  print("{total}")

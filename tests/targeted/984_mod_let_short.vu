@@ -1,0 +1,11 @@
+# attack: let l = x % m indexing a list shorter than m: the guard fails and the checked copy stops at the first index out of range
+# expect: panic index 40 out of bounds for a list of length 40
+fn main():
+  let n = arg(1, 50)
+  var row: [Int] = []
+  for k in 0..40: row.push(k)
+  var r: [Int] = []
+  for j in 0..n:
+    let l = (j + 1) % n
+    r.push(row[l] * 2)
+  print("{r.len}")

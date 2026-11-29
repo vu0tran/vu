@@ -1,0 +1,10 @@
+# attack: a fused push run with deferred checks that overflows partway: the checked rerun stops at the first overflow, and the elements the try stored are never counted
+# expect: panic integer overflow
+fn main():
+  var xs: [Int] = []
+  for k in 0..100: xs.push(k)
+  xs[60] = 4611686018427387904
+  var r: [Int] = []
+  for j in 0..100:
+    r.push(xs[j] + xs[j])
+  print("{r.len}")

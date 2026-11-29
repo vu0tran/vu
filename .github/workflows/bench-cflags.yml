@@ -1,0 +1,34 @@
+# C compiler flags for vu build on Linux runners (bench/cflags.py): the six benchmarks' C and the
+# compiler's own, each built with gcc and clang and several flag sets, the compiler also
+# profile-guided, and the Rust twins for reference. Run by hand (Actions > bench-cflags > Run workflow).
+name: bench-cflags
+on:
+  workflow_dispatch:
+    inputs:
+      rounds: { description: "alternated runs of each binary", default: "5" }
+      variants: { description: "comma-separated variant names (empty: the default set; all: every one)", default: "" }
+      tools: { description: "1: also vlint and vjq, plain and profile-guided, with gcc and clang", default: "0" }
+permissions:
+  contents: read
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: perf, OpenMP for clang, llvm-profdata
+        run: |
+          sudo apt-get install -y -q libomp-dev llvm >/dev/null 2>&1 || true
+          sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" >/dev/null 2>&1 || true
+          sudo sysctl kernel.perf_event_paranoid=-1 || true
+          perf stat -e instructions:u true 2>&1 | tail -4 || true
+      - name: Build the compiler from the seed
+        run: ./vu version
+      - name: Measure
+        env:
+          VARIANTS: ${{ inputs.variants }}
+          TOOLS: ${{ inputs.tools || '0' }}
+        run: python3 bench/cflags.py "${{ inputs.rounds || '5' }}" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -603,13 +603,47 @@ same check, with the same message, as when each operation is checked in order. R
 (on the main thread or a `par` worker) also stops with `panic: stack overflow` and exit
 code 101, as in Rust, instead of crashing with a signal.
 
+One sum is proved instead of checked (the tree-sum rule). Trees are owned, so no node is reachable
+twice, and nodes are separate allocations of at least two pointers, so fewer than 2^60 are alive. A
+function whose first parameter t is a borrowed node `T` (or `T?`), with no loops, closures or matches,
+that keeps `var n = c0`, adds to n only small constants (`n += c`) and its own results on t's links
+(`n += f(x, ...)` with `if x = t.left`, each link once), and returns n or a small constant, gives at
+most C times the nodes in t, where C (at most 7) is |c0| plus the constants' |c|, or the largest
+constant returned. Such adds into n aren't checked; anything else keeps every check:
+
+```
+fn count(t: Tree) -> Int:      # at most 1 per node: count's adds into n are not checked
+  var n = 1
+  if l = t.left: n += count(l)
+  if r = t.right: n += count(r)
+  return n
+```
+
 `main` runs on a thread with a 256 MB stack, so deep recursion (a recursive-descent parser,
 a compiler walking a deep tree) has room before it reaches that limit.
 
 Freed tree nodes go to a per-thread, per-type free list and are reused by later
 allocations; at the start of each `par` loop the threads pool their free lists, so nodes freed
-on one thread are reused by others. Short strings (up to 256 bytes) are reused the same way.
-Building with `--malloc` uses plain `malloc`/`free` instead.
+on one thread are reused by others (a thread also hands nodes back when it holds more than it made
+or took itself, as one that frees values received from other tasks does). Short strings (up to 256
+bytes) are reused the same way, and so are interface values' and owning closures' contents, by size.
+Building with `--malloc` uses plain `malloc`/`free` instead. A tree built by a call that can reach
+no older node (it borrows nothing that could keep one, takes no tree by `var` or `own`, can't fail
+or start a par loop or task), when it's only lent to another call or bound by a `let` that's only
+read, is built in a region: its nodes are carved in order and all freed at once when it's dropped
+(programs with tasks don't use regions).
+
+A `var xs = [true] * n` (or `false`) that the rest of its block only indexes (`xs[i]`, `xs[i] = b`,
+`xs.len`) and never hands anywhere, loops over or uses in a par loop or closure is kept as one bit an
+element on Linux (a sieve's flags in an eighth of the memory, 1.2 to 2.1 times as fast measured
+there), and as a byte an element on macOS, where bytes measured faster; `VU_BITS=1` or `0` at build
+time chooses. Indexes are checked either way.
+
+An optional of a plain value (`Int?`, `Float?`, `Bool?`, `Byte?`, a struct or enum of plain data) is
+kept in place, as the value and whether there is one (as Rust's `Option`): a `[Int?]` or a result of
+`Hit?` allocates nothing. Other optionals (`Tree?`, `Str?`, a list) point to a node, so a recursive
+type's link is one word and `nil` is a null pointer. A struct's fields are laid out by size in C
+(8-byte ones, then `Int32`, then `Bool` and `Byte`), so none is padded; only the size shows.
 
 ## Capabilities
 
@@ -1207,6 +1241,8 @@ vu run --release file.vu    # optimized build, then run (options go before the f
 vu build file.vu [-o out]   # optimized native binary
 vu build --lib file.vu      # a shared library of its export fn functions, and a C header
   --profile  report where the CPU time went, at exit (also for run)
+  --pgo ARGS profile-guided: build with counters, run with ARGS (repeatable; through sh, in this
+             folder, output discarded), build again for what the runs did (gcc, or clang with llvm-profdata)
   --debug    -O0 build for fast iteration
   --malloc   use malloc/free instead of the node free list
   --san      build with AddressSanitizer + UBSan (implies --malloc)

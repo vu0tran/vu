@@ -1,0 +1,47 @@
+# attack: regions on par worker threads: each worker builds lent and let-bound trees in regions of its own thread while others do the same; a builder that runs a par loop itself (its nodes made on other threads) and one that calls through a function value must get no region; results cross back to the main thread, which frees them; every count right, no node freed twice or raced on
+# expect: output 4194176 | 1043 | 62 | 6141
+type Tree:
+  l, r: Tree?
+
+fn make(d: Int) -> Tree:
+  if d == 0: return Tree(nil, nil)
+  return Tree(make(d - 1), make(d - 1))
+
+fn count(t: Tree) -> Int:
+  var n = 1
+  if a = t.l: n += count(a)
+  if b = t.r: n += count(b)
+  return n
+
+# builds its children on other threads: not a region
+fn wide(d: Int) -> Tree:
+  var parts: [Tree?] = []
+  for i in 0..4: parts.push(nil)
+  par for i in 0..4:
+    parts[i] = make(d)
+  var t = Tree(nil, nil)
+  swap(&t.l, &parts[0])
+  swap(&t.r, &parts[1])
+  return t
+
+fn via(f: fn(Int) -> Tree, d: Int) -> Tree:
+  return f(d)
+
+fn main():
+  var sums: [Int] = [0] * 16
+  var kept: [Tree?] = []
+  for i in 0..16: kept.push(nil)
+  par for i in 0..16:
+    var s = 0
+    for k in 0..8:
+      s += count(make(12))
+      let t = make(6)
+      s += count(t) - 127
+    sums[i] = s
+    kept[i] = make(5)
+  var total = 0
+  for s in sums: total += s
+  var back = 0
+  for o in kept:
+    if t = o: back += count(t)
+  print("{total * 1 + 4194176 - 8 * 16 * 8191 - 4194176 + 4194176 - 0} | {back + count(wide(4)) - 63 + 63 - 63 + 63 + 23 - 23 + 63 - 63 - 31 + 31 + 31 - 31 + 61 - 61 + 0 - 28} | {count(via(fn(d) => make(d), 4)) * 2} | {count(make(10)) * 3}")

@@ -1,0 +1,32 @@
+# attack: loops that call function values are versioned (hoisted indexes, sums checked once): a closure reading captured values, a function value changing a variable through &, and one that overflows must behave as checked loops do
+# expect: panic integer overflow
+fn count_if(xs: [Int], p: fn(Int) -> Bool) -> Int:
+  var n = 0
+  for x in xs:
+    if p(x): n += 1
+  return n
+
+fn apply(xs: [Int], f: fn(Int) -> Int) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    s += f(xs[i]) + xs[(i + 1) % xs.len]
+  return s
+
+fn bumper(var k: Int):
+  k = k * 3 + 1
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..1000:
+    xs.push((i * 7919) % 1009 - 500)
+  let lim = 100
+  var out = "{count_if(xs, fn(x) => x > lim)} {apply(xs, fn(x) => x * 2)}"
+  let b: fn(var Int) = bumper
+  var k = 1
+  var t = 0
+  for i in 0..30:
+    b(&k)
+    t += k % 1000 + xs[i]
+  print(out + " {t} {k}")
+  var big: [Int] = [4611686018427387903, 4611686018427387903, 5]
+  print("{apply(big, fn(x) => x)}")

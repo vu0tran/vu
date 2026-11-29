@@ -1,0 +1,30 @@
+# A list of small plain structs: integrate them, sort them by a key, sum.
+type P:
+  x, y, vx, vy: Float
+  id: Int
+  alive: Bool
+
+fn main():
+  let n = arg(1, 1000000)
+  let steps = arg(2, 30)
+  var ps: [P] = []
+  var s = 7
+  for i in 0..n:
+    s = s *% 6364136223846793005 +% 1442695040888963407
+    let a = float((s >>> 33) % 1000)
+    let b = float((s >>> 13) % 1000)
+    ps.push(P(a, b, (a - 500.0) / 100.0, (b - 500.0) / 100.0, i, true))
+  for _ in 0..steps:
+    for var p in ps:
+      p.x += p.vx
+      p.y += p.vy
+      if p.x < 0.0 or p.x > 1000.0: p.vx = -p.vx
+      if p.y < 0.0 or p.y > 1000.0: p.vy = -p.vy
+      if p.x * p.y > 990000.0: p.alive = false
+  ps.sort(key: fn(p) => p.x)
+  var t = 0.0
+  var alive = 0
+  for i in 0..ps.len:
+    t += ps[i].x * float(i % 7) + ps[i].y
+    if ps[i].alive: alive += 1
+  print("{t:.3} {alive} {ps[0].id}")

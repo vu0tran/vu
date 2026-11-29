@@ -1,0 +1,39 @@
+# attack: an index l from let l = x % m (x >= 0, m steady) is proven in [0, m - 1] only with m <= the list's length checked; a fused push tried with deferred checks
+# expect: output 935812 1499 0 -42 -43
+fn blur(g: [[Int]]) -> Int:
+  let n = g.len
+  var s = 0
+  for i in 0..n:
+    let row = g[i]
+    var r: [Int] = []
+    for j in 0..n:
+      let l = (j + n - 1) % n
+      let rt = (j + 1) % n
+      r.push((row[l] + row[rt] + 4 * row[j]) / 8)
+    for v in r: s += v
+  return s
+
+fn main():
+  let n = arg(1, 50)
+  var g: [[Int]] = []
+  for i in 0..n:
+    var r: [Int] = []
+    for j in 0..n: r.push((i * 7919 + j * 104729) % 1000)
+    g.push(r)
+  let a = blur(g)
+  # a list longer than m: in range
+  var xs: [Int] = []
+  for k in 0..2000: xs.push(k)
+  var m = 0
+  let w = 1500
+  for j in 0..3000:
+    let l = (j + 7) % w
+    m = max(m, xs[l])
+  # x may be negative: l in (-w, w), not proven
+  var neg = 0
+  for j in 0..3:
+    let l = (j - 2) % 3
+    neg += l + 1
+  var ys: [Int] = []
+  for j in 0..2: ys.push(0 - 42 - j)
+  print("{a} {m} {neg} {ys[0]} {ys[1]}")

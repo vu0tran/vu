@@ -1,0 +1,36 @@
+# attack: loops with a step run as counted passes: steps that don't divide the range, negative starts, a step past the Int limit, break and continue, an empty range
+# expect: output 0,3,6,9 -7,-2,3 9223372036854775800,9223372036854775803,9223372036854775806 5 |1,4|1 0 -9223372036854775808,-1
+fn main():
+  var out = ""
+  var sep = ""
+  for i in 0..10 by 3:
+    out += sep + "{i}"
+    sep = ","
+  sep = " "
+  for i in -7..4 by 5:
+    out += sep + "{i}"
+    sep = ","
+  sep = " "
+  for i in 9223372036854775800..9223372036854775807 by 3:
+    out += sep + "{i}"
+    sep = ","
+  var big = 0
+  for i in 5..9223372036854775807 by 9223372036854775807:
+    big += i
+  out += " {big} |"
+  for i in 1..100 by 3:
+    if i == 7: break
+    if i == 4:
+      out += ",{i}"
+      continue
+    out += "{i}"
+  out += "|"
+  var n = 0
+  for i in 10..2 by 2: n += 1
+  for i in 2..3 by 1000: n += 1
+  out += "{n} {n - 1 + 0}"
+  sep = " "
+  for i in -9223372036854775807 - 1..2 by 9223372036854775807:
+    out += sep + "{i}"
+    sep = ","
+  print(out)

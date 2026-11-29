@@ -1,0 +1,21 @@
+# attack: a variable the loop changes (directly, through &, or a var declared in it) is not steady: its arithmetic stays checked and overflows stop the program
+# expect: panic integer overflow
+fn bump(var k: Int):
+  k = k * 1000
+
+fn main():
+  var k = 1
+  var s = 0
+  for j in 0..5:
+    s += k * j
+    bump(&k)
+  print("{s}")
+  for j in 0..3:
+    var t = j + 2
+    t = t * t * t
+    s += t * t * t * t
+  print("{s}")
+  for j in 0..20:
+    s += k * j
+    k = k * 1000
+  print("unreachable {s}")

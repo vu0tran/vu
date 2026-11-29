@@ -18,7 +18,7 @@ Usage:
       Quick builds use clang when it's there (and CC isn't set); a big program's quick build is
       compiled in parts, in parallel, and each part is kept, so a rebuild compiles only what changed
       (VU_SPLIT=off: one C file; VU_SPLIT=always: split any program).
-  vu build FILE.vu [-o OUT] [--debug] [--malloc] [--san] [--san-pool] [--tsan] [--emit-c FILE] [--time] [--static] [--wasm] [--profile] [--lib]
+  vu build FILE.vu [-o OUT] [--debug] [--malloc] [--san] [--san-pool] [--tsan] [--emit-c FILE] [--time] [--static] [--wasm] [--profile] [--lib] [--pgo ARGS]
       optimized binary (-O3); --debug builds quickly instead. With VU_CACHE=DIR set, each binary is
       kept in DIR under a hash of its C, the C compiler's command, version and CPU, and the same
       build again is a copy (not for programs with extern C files). --static links every library in
@@ -27,6 +27,9 @@ Usage:
       --profile (build or run): optimized, and at exit the program reports where its CPU time went
       (by function and line, on stderr; all of it in vu-profile.txt, stacks in vu-profile.folded);
       a small function with no loop and no calls is counted in its caller, as if inlined
+      --pgo ARGS (repeatable): profile-guided: built with counters, run with ARGS (through sh, in
+      this folder, output discarded, input empty, 600 s at most: VU_PGO_TIMEOUT), and built again for what those runs did (gcc, or clang with
+      llvm-profdata); the program behaves the same, often faster (the compiler: 16-21% fewer instructions)
       --lib: a shared library (libFILE.so, .dylib on macOS) of the functions marked 'export fn',
       and a C header (FILE.h) declaring them, for C, or Python through ctypes
   vu get [FILE.vu]

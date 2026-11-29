@@ -1,0 +1,16 @@
+# attack: arithmetic proven only inside a box (counters and steady values checked once before the loop) must still overflow-stop when a steady value is outside the box
+# expect: panic integer overflow
+fn tri(i: Int, j: Int) -> Float:
+  return 1.0 / float((i + j) * (i + j + 1) / 2 + i + 1)
+
+fn main():
+  var v = [1.0] * 50
+  var sum = 0.0
+  for i in 0..3:
+    for j in 0..v.len:
+      sum += tri(i, j) * v[j]
+  print("{sum:.9}")
+  let big = 1 << 32
+  for j in 0..v.len:
+    sum += tri(big, j) * v[j]
+  print("unreachable {sum}")

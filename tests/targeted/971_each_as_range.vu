@@ -1,0 +1,32 @@
+# attack: for x in xs over numbers runs as an index loop: Int, Float, Bool and Byte lists, break and continue, nested loops over the same list, an empty list
+# expect: output 17880 27192 -2.5 3 463 3 9
+fn main():
+  var xs: [Int] = []
+  for i in 0..500:
+    xs.push((i * 7919) % 10007 - 5000)
+  var s = 0
+  for x in xs:
+    s += x * 3
+  var c = 0
+  for x in xs:
+    if x < 0: continue
+    if x > 4900: break
+    c += x
+  let fs = [0.5, 1.25, -3.0]
+  var f = 0.0
+  for x in fs: f += x * 2.0
+  let bs = [true, false, true, true]
+  var nb = 0
+  for b in bs:
+    if b: nb += 1
+  let ys: [Byte] = [1, 200, 255, 7]
+  var bsum = 0
+  for y in ys: bsum += int(y)
+  var pairs = 0
+  for a in fs:
+    for b in fs:
+      if a < b: pairs += 1
+  let none: [Int] = []
+  var z = 9
+  for x in none: z += x
+  print("{s} {c} {f} {nb} {bsum} {pairs} {z}")

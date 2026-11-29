@@ -1,5 +1,12 @@
 # ============================================================================ checker + C codegen: state
 
+# A copy of function fname (fn_<cname>) whose arithmetic in marks is unchecked: valid when called with
+# arguments in the ranges it was made for. need/done: 1 the ordinary copy, 2 the tried one (__vf).
+type NcFn:
+  fname, cname: Str
+  marks: {Int: Str}
+  need, done: Int
+
 type Frz:
   mode: Str
   line: Int
@@ -14,6 +21,8 @@ type Var:
   moved_line: Int
   frozen: [Frz]
   base: Int
+  rgn: Str = ""   # a let whose value was built in a region (rgn_box): the region's C variable
+  bits: Bool = false   # a [Bool] kept as bits (vu_bits: see bits_ok)
 
 # What the language server knows about a name: a top-level item (k: fn, type, enum, const, iface,
 # variant), or a variable (k: var; sig is its type; line its declaration).
@@ -46,6 +55,7 @@ type Place:
   is_name: Bool
   ro: Bool      # inside a Shared value: read-only, whatever the variable
   n32: Str = ""   # an Int32 field ("Node.pos"): int32_t in C, read as an Int, writes range-checked
+  bits: Str = ""  # an element of a [Bool] kept as bits (bits_ok): C that stores it, the value to follow
 
 type CT:
   code, ty: Str
@@ -136,6 +146,11 @@ type Bw:
 
 type G:
   ctx: Ctx
+  bits_ok: {Int: Bool} = {}   # var xs = [b] * n whose name the rest of its block only indexes (bits_scan)
+  rgn_ok: {Int: Bool} = {}   # lets whose name the rest of their block only reads (rgn_reads)
+  boxret: Str = ""   # compiling a function's boxing copy (box_variants): its node type's box name
+  thr: {Str: Bool} = {}   # functions that may run code on other threads (par, spawn, or calls not known)
+  rgn_used: {Str: Bool} = {}   # node types (box names) some region is for: only their boxes check
   structs: {Str: SInfo} = {}
   enums: {Str: EInfo} = {}
   variants: {Str: Str} = {}
@@ -253,6 +268,17 @@ type G:
   vf_state: {Str: Int} = {} # function -> 1 if a tried copy of it can be made, 2 if not (3: being checked)
   vf_fns: [Str] = []        # functions whose tried copy (fn_<name>__vf) is used, in order
   vf_set: {Str: Bool} = {}
+  # range proofs (rprove in c4_stmt.vu): Int arithmetic shown not to overflow is generated unchecked
+  fn_nodes: {Str: Node} = {}   # the functions that have a tried copy: their definitions, to look inside
+  nc_fns: [NcFn] = []          # copies of functions with some arithmetic unchecked (fn_<name>__nc<n>)
+  nc_keys: {Str: Int} = {}     # function and its arguments' ranges -> its copy in nc_fns
+  const_ival: {Str: Int} = {}  # const NAME = <Int literal>: its value
+  mag_acc: {Int: Str} = {}     # sums in a tried loop: assignment node -> its largest-term variable
+  len_spec: {Str: Str} = {}    # function -> the list parameter it has a copy for one length of (len_prepare)
+  len_val: {Str: Int} = {}     # and that length
+  const_len: {Str: Int} = {}   # generating such a copy: parameter -> its length
+  elem_iv: {Str: IV} = {}      # the function being generated: Int lists whose every element's range is known
+  fn_lets: {Str: Node} = {}    # and its lets (declared once): name -> the value
   str_consts: {Str: Node} = {} # const NAME = "text": the literal it stands for, inlined where it's used
   # vu check --checks: the checks left on every pass of each loop (rep_check, in c4_stmt.vu)
   rep_on: Bool = false
@@ -478,8 +504,22 @@ fn is_copy(g: G, t: Str) -> Bool:
   if k == "enum": return g.enums[t].copy
   return k == "struct" and g.structs[t].copy
 
+# An optional plain value (Int, Float, Bool, Byte, or a struct or enum of plain data) is kept in place,
+# as the value and whether there is one (O_Int: {v, has}), not as a pointer to a box: a list of them, a
+# field or a result allocates nothing. (Others, which own something, are pointers to nodes: a tree's
+# links stay one word.)
+fn opt_inline(g: G, t: Str) -> Bool:
+  if t.len < 2 or t[t.len - 1] != '?': return false
+  let i = t[0..t.len - 1]
+  if i == "Int" or i == "Float" or i == "Bool" or i == "Byte": return true
+  let k = tkind(g, i)
+  if k == "struct": return g.structs[i].copy
+  if k == "enum": return g.enums[i].copy
+  return false
+
 fn ct(g: G, t: Str) -> Str:
   let k = tkind(g, t)
+  if k == "opt" and opt_inline(g, t): return mg(g, t)
   if k == "int": return "int64_t"
   if k == "float": return "double"
   if k == "bool": return "bool"
@@ -1529,6 +1569,7 @@ fn csize(g: G, t: Str) -> Int:
   if k == "int" or k == "float": return 8
   if k == "bool" or k == "byte" or k == "cap": return 1
   if k == "str" or k == "list" or k == "fn" or k == "lfn": return 24
+  if k == "opt" and opt_inline(g, t): return csize(g, inner_of(t)) + 8
   if k == "opt": return 8
   if k == "map": return 48
   if k == "iface": return 16
@@ -1732,6 +1773,13 @@ fn merge2(var g: G, a: Snap, b: Snap):
   ss.push(snap_copy(b))
   merge(&g, ss)
 
+# A local's drop; a let built in a region and never moved (on this path) gives the region back instead.
+fn local_drop(g: G, v: Int) -> Str:
+  if g.vars[v].bits: return "vu_bits_free(&" + g.vars[v].cname + ");"
+  let dc = drop_code(g, g.vars[v].ty, g.vars[v].cname)
+  if g.vars[v].rgn != "" and g.vars[v].state == "no": return "VU_RGN_DROP(" + g.vars[v].rgn + ", " + dc[0..dc.len - 1] + ");"
+  return dc
+
 fn emit_drops_from(var g: G, first: Int):
   var i = g.scopes.len - 1
   while i >= first:
@@ -1740,7 +1788,7 @@ fn emit_drops_from(var g: G, first: Int):
     while j >= 0:
       let v = order[j]
       if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes" and not (v in g.stack_vars):
-        emit(&g, drop_code(g, g.vars[v].ty, g.vars[v].cname))
+        emit(&g, local_drop(g, v))
       j -= 1
     i -= 1
 
@@ -1749,7 +1797,7 @@ fn emit_drops_scope(var g: G, sc: Scope):
   while j >= 0:
     let v = sc.order[j]
     if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes" and not (v in g.stack_vars):
-      emit(&g, drop_code(g, g.vars[v].ty, g.vars[v].cname))
+      emit(&g, local_drop(g, v))
     j -= 1
 
 fn read_check(g: G, p: Place, line: Int):

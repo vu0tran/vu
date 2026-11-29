@@ -585,19 +585,6 @@ static const char *vu_shortest(double v, char *buf) {
 /* printf prints a NaN with its sign bit set as "-nan"; Python prints every NaN as "nan". */
 static inline double vu_nan_plain(double v) { return isnan(v) ? __builtin_nan("") : v; }
 static void *vu_malloc(size_t n) { void *p = malloc(n); if (!p) vu_oom(); return p; }
-/* Each thread carves tree nodes from its own blocks and keeps its own free lists, so no locking is needed. */
-VU_G VU_TL char *vu_cur, *vu_end;
-static void *vu_bump(size_t n) {
-    n = (n + 15) & ~(size_t)15;
-    if (!vu_cur || (size_t)(vu_end - vu_cur) < n) {
-        size_t c = n > ((size_t)1 << 20) ? n : ((size_t)1 << 20);
-        vu_cur = (char *)vu_malloc(c);
-        vu_end = vu_cur + c;
-    }
-    void *p = vu_cur;
-    vu_cur += n;
-    return p;
-}
 #if defined(__SANITIZE_ADDRESS__) && !defined(VU_MALLOC)
 #include <sanitizer/asan_interface.h>
 #define VU_POISON(p, n) ASAN_POISON_MEMORY_REGION((p), (n))
@@ -606,6 +593,31 @@ static void *vu_bump(size_t n) {
 #define VU_POISON(p, n) ((void)0)
 #define VU_UNPOISON(p, n) ((void)0)
 #endif
+/* Each thread carves tree nodes from its own blocks and keeps its own free lists, so no locking is needed. */
+VU_G VU_TL char *vu_cur, *vu_end;
+VU_G VU_TL void *vu_rspare;   /* regions' chunks no region uses (see vu_rgn below): carved here first */
+#define VU_RCHUNK ((size_t)1 << 16)
+/* n bytes aligned to al (a power of two, at least 8): a node of 24 bytes takes 24, not 32 */
+static void *vu_bump(size_t n, size_t al) {
+    n = (n + al - 1) & ~(al - 1);
+    if (vu_cur) vu_cur = (char *)(((uintptr_t)vu_cur + al - 1) & ~(uintptr_t)(al - 1));
+    if (!vu_cur || vu_cur > vu_end || (size_t)(vu_end - vu_cur) < n) {
+        if (vu_rspare && n <= VU_RCHUNK - 16) {
+            char *s = (char *)vu_rspare;
+            VU_UNPOISON(s, VU_RCHUNK);
+            memcpy(&vu_rspare, s, sizeof(void *));
+            vu_cur = s + 16;
+            vu_end = s + VU_RCHUNK;
+        } else {
+            size_t c = n > ((size_t)1 << 20) ? n : ((size_t)1 << 20);
+            vu_cur = (char *)vu_malloc(c);
+            vu_end = vu_cur + c;
+        }
+    }
+    void *p = vu_cur;
+    vu_cur += n;
+    return p;
+}
 /* another handle to a Shared value (its count is atomic: handles live on any thread) */
 #define VU_SHUP(p) ({ __typeof__(p) vu_shq_ = (p); __atomic_add_fetch(&vu_shq_->refs, 1, __ATOMIC_RELAXED); vu_shq_; })
 /* a Shared value's value, writable: only while this is its only handle (no other task can see it) */
@@ -729,6 +741,119 @@ __attribute__((noinline)) static void vu_lfree(void *p, size_t b) {
 #endif
     free(p);
 }
+/* Regions. A call whose arguments are plain values and whose result, a tree of one node type, is
+   only lent to another call (check(make(d))) builds that whole tree while a region is on for its node
+   type: its nodes are carved in order from chunks of their own, and when the lent value's drop comes,
+   the chunks go back at once instead of every node being visited and freed. That is sound because such
+   a call can reach no node made before it (no argument holds one, and Vu has no globals): every node
+   it makes is in its result or freed before it returns (onto the region's own free list), and a lent
+   value isn't changed. The call can't start a par loop or a task (the compiler checks what it calls),
+   and programs with tasks don't use regions at all (a task waiting inside such a call would let another
+   task on its thread allocate into the region); --malloc and --profile builds don't either. Each thread
+   has its own regions and spare chunks. */
+#if !defined(VU_MT) && !defined(VU_PROF) && !defined(VU_MALLOC)
+#define VU_RGN 1
+#endif
+typedef struct { char *cur, *end; void *chunks, *free; int on; } vu_rgn;
+/* A chunk with room for at least need bytes: its first word links the region's chunks, its second
+   says its size, and nodes start 16 bytes in. */
+__attribute__((noinline)) static void vu_rgn_more(char **cur, char **end, void **chunks, size_t need) {
+    char *c;
+    size_t sz = VU_RCHUNK;
+    if (need + 16 > sz) { sz = need + 16; c = (char *)vu_malloc(sz); }
+    else if (vu_rspare) { c = (char *)vu_rspare; VU_UNPOISON(c, sz); memcpy(&vu_rspare, c, sizeof(void *)); }
+    else c = (char *)vu_malloc(sz);
+    memcpy(c, chunks, sizeof(void *));
+    memcpy(c + sizeof(void *), &sz, sizeof(size_t));
+    *chunks = c;
+    *cur = c + 16;
+    *end = c + sz;
+}
+/* The lent value's drop: its region's chunks back to the spare list (bigger ones to free). */
+static void vu_rgn_free(vu_rgn *r) {
+    char *c = (char *)r->chunks;
+    while (c) {
+        char *next;
+        size_t sz;
+        memcpy(&next, c, sizeof(void *));
+        memcpy(&sz, c + sizeof(void *), sizeof(size_t));
+        if (sz == VU_RCHUNK) { memcpy(c, &vu_rspare, sizeof(void *)); vu_rspare = c; VU_POISON(c + sizeof(void *), sz - sizeof(void *)); }
+        else free(c);
+        c = next;
+    }
+    r->chunks = NULL;
+}
+#ifdef VU_RGN
+#define VU_RGN_ON(X, r) vu_rgn r; vu_rgn_on_##X(&r)
+#define VU_RGN_OFF(X, r) vu_rgn_off_##X(&r)
+#define VU_RGN_DROP(r, d) vu_rgn_free(&r)
+#else
+#define VU_RGN_ON(X, r) ((void)0)
+#define VU_RGN_OFF(X, r) ((void)0)
+#define VU_RGN_DROP(r, d) d
+#endif
+/* A [Bool] the compiler keeps as bits (bits_ok in c4_stmt.vu: one only indexed, its length read, never
+   handed anywhere): with VU_BITS, which vu build sets where it measured faster (Linux), one bit an
+   element, in 64-bit words; without it, a byte an element as a list keeps them. len counts elements. */
+#ifdef VU_BITS
+typedef struct { uint64_t *data; int64_t len; } vu_bits;
+#define VU_BITS_GET(b, i) ((bool)(((b).data[(uint64_t)(i) >> 6] >> ((uint64_t)(i) & 63)) & 1))
+#define VU_BITS_SET(b, i, v) vu_bits_put(&(b), (i), (v))
+static inline void vu_bits_put(vu_bits *b, int64_t i, bool v) {
+    uint64_t m = (uint64_t)1 << ((uint64_t)i & 63);
+    uint64_t *w = &b->data[(uint64_t)i >> 6];
+    if (v) *w |= m; else *w &= ~m;
+}
+static vu_bits vu_bits_new(int64_t n, bool v, int line) {
+    vu_bits b = {NULL, 0};
+    if (n <= 0) return b;
+    if (n > (int64_t)1 << 62) vu_fail(line, "list of %lld x 1 elements is too large", (long long)n);
+    size_t words = (size_t)((n + 63) >> 6);
+    b.data = (uint64_t *)vu_malloc(words * 8);
+    memset(b.data, v ? 0xff : 0, words * 8);
+    b.len = n;
+    return b;
+}
+#else
+typedef struct { uint8_t *data; int64_t len; } vu_bits;
+#define VU_BITS_GET(b, i) ((bool)(b).data[i])
+#define VU_BITS_SET(b, i, v) ((b).data[i] = (uint8_t)(v))
+static vu_bits vu_bits_new(int64_t n, bool v, int line) {
+    vu_bits b = {NULL, 0};
+    if (n <= 0) return b;
+    if (n > PTRDIFF_MAX) vu_fail(line, "list of %lld x 1 elements is too large", (long long)n);
+    b.data = (uint8_t *)vu_malloc((size_t)n);
+    memset(b.data, v ? 1 : 0, (size_t)n);
+    b.len = n;
+    return b;
+}
+#endif
+static inline bool vu_bits_get(const vu_bits *b, int64_t i, int line) {
+    if (__builtin_expect((uint64_t)i >= (uint64_t)b->len, 0)) vu_oob(i, b->len, line);
+    return VU_BITS_GET(*b, i);
+}
+static inline void vu_bits_set(vu_bits *b, int64_t i, int line, bool v) {
+    if (__builtin_expect((uint64_t)i >= (uint64_t)b->len, 0)) vu_oob(i, b->len, line);
+    VU_BITS_SET(*b, i, v);
+}
+/* (a tried loop's read: out of range records a failure and reads false) */
+static inline bool vu_vf_bits_get(const vu_bits *b, int64_t i, uint64_t *f) {
+    int in = (uint64_t)i < (uint64_t)b->len;
+    *f |= (uint64_t)!in;
+    return in ? VU_BITS_GET(*b, i) : false;
+}
+static void vu_bits_free(vu_bits *b) { free(b->data); b->data = NULL; }
+/* A boxing copy's node (box_variants in the compiler): taken first, or with malloc only at the return. */
+#ifdef VU_MALLOC
+#define VU_SLOT_EARLY(X) NULL
+#define VU_SLOT_LATE(X, p) ((p) = vu_slot_##X())
+#else
+#define VU_SLOT_EARLY(X) vu_slot_##X()
+#define VU_SLOT_LATE(X, p) ((void)0)
+#endif
+/* An interface value's payload of type T: a buffer of its size rounded up to 8 bytes, which the free
+   lists above keep (a value's drop, in its type's table, frees it with vu_lfree). */
+#define VU_DYNSZ(T) ((sizeof(T) + 7) & ~(size_t)7)
 /* A buffer of nb bytes in place of p (ob bytes, used of them in use, kept): realloc when neither is
    a size the free lists keep. */
 static void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {
@@ -1048,6 +1173,32 @@ VU_G VU_TL int vu_draining;
 /* Shallow nesting is freed by direct calls (fast); past this depth the to-do list takes over. */
 #define VU_MAX_DROP_DEPTH 1000
 VU_G VU_TL int vu_drop_depth;
+/* The drops the compiler writes (tree nodes, lists of owned values, interface values) measure their
+   nesting by the stack instead of counting it: the outermost one notes where the stack may go down to
+   (VU_DROP_BYTES below it), and the nested ones only compare the stack pointer with that, so freeing a
+   tree stores nothing per level (a counter kept in memory was a third of binary-trees' time). Past it,
+   the to-do list takes over as above. */
+#define VU_DROP_BYTES ((uintptr_t)64 << 10)
+#if (defined(__x86_64__) || defined(__aarch64__)) && !defined(VU_WASI)
+/* vu_drop_floor: 0 when no drop is running on this thread; a field of vu_tl, the thread-local the
+   compiler declares with the node types' free lists (see box.c) */
+#if defined(__x86_64__)
+#define VU_SP(s) __asm__("mov %%rsp, %0" : "=r"(s))
+#else
+#define VU_SP(s) __asm__("mov %0, sp" : "=r"(s))
+#endif
+#define VU_NEST(body, fn, p, n) do { \
+    uintptr_t vu_f_ = vu_drop_floor, vu_sp_; VU_SP(vu_sp_); \
+    if (__builtin_expect(vu_sp_ > vu_f_, 1)) { \
+        if (!vu_f_) vu_drop_floor = vu_sp_ - VU_DROP_BYTES; \
+        body; \
+        if (!vu_f_) vu_drop_floor = 0; \
+    } else vu_defer(fn, p, n); } while (0)
+#else
+#define VU_NEST(body, fn, p, n) do { \
+    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) { vu_drop_depth++; body; vu_drop_depth--; } \
+    else vu_defer(fn, p, n); } while (0)
+#endif
 __attribute__((noinline, cold)) static void vu_defer(void (*fn)(void *, int64_t), void *p, int64_t n) {
     if (!vu_jobs) { vu_jobs = vu_jobs_small; vu_capjobs = 64; }
     if (vu_njobs == vu_capjobs) {
@@ -1112,6 +1263,18 @@ static bool vu_char_next(const vu_str *s, int64_t *pos, vu_str *out) {
     *pos += (int64_t)k;
     return true;
 }
+/* The common 2- and 3-byte characters decoded where they're read: their length (and *cp), or 0 for
+   anything else (4 bytes, E0 and ED leads with their narrower second byte, bad bytes), which
+   vu_utf8_next does */
+static inline size_t vu_utf8_short(const uint8_t *p, int64_t n, int32_t *cp) {
+    uint8_t b = p[0];
+    if (b >= 0xC2 && b <= 0xDF && n >= 2 && (p[1] & 0xC0) == 0x80) { *cp = ((b & 0x1F) << 6) | (p[1] & 0x3F); return 2; }
+    if (b >= 0xE1 && b <= 0xEF && b != 0xED && n >= 3 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+        *cp = ((b & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+        return 3;
+    }
+    return 0;
+}
 /* for c in s.chars(): the next character as a view of its bytes in s (U+FFFD's static text for a bad
    stretch), so nothing is allocated; the loop keeps s unchanged while it runs. */
 static inline bool vu_char_view(const vu_str *s, int64_t *pos, vu_str *out) {
@@ -1119,7 +1282,8 @@ static inline bool vu_char_view(const vu_str *s, int64_t *pos, vu_str *out) {
     if (i >= s->len) return false;
     if (s->data[i] < 0x80) { *out = (vu_str){s->data + i, 1, -1}; *pos = i + 1; return true; }
     int32_t cp;
-    size_t k = vu_utf8_next(s->data + i, (size_t)(s->len - i), &cp);
+    size_t k = vu_utf8_short(s->data + i, s->len - i, &cp);
+    if (!k) k = vu_utf8_next(s->data + i, (size_t)(s->len - i), &cp);
     *out = cp < 0 ? vu_str_lit("\xEF\xBF\xBD", 3) : (vu_str){s->data + i, (int64_t)k, -1};
     *pos = i + (int64_t)k;
     return true;
@@ -1130,7 +1294,9 @@ static inline bool vu_code_next(const vu_str *s, int64_t *pos, int64_t *out) {
     if (i >= s->len) return false;
     if (s->data[i] < 0x80) { *out = s->data[i]; *pos = i + 1; return true; }
     int32_t cp;
-    *pos = i + (int64_t)vu_utf8_next(s->data + i, (size_t)(s->len - i), &cp);
+    size_t k = vu_utf8_short(s->data + i, s->len - i, &cp);
+    if (!k) k = vu_utf8_next(s->data + i, (size_t)(s->len - i), &cp);
+    *pos = i + (int64_t)k;
     *out = cp < 0 ? 0xFFFD : cp;
     return true;
 }
@@ -1152,7 +1318,8 @@ static int64_t vu_char_count(const vu_str *s) {
         if (s->data[i] < 0x80) { i++; n++; continue; }
         n++;
         int32_t cp;
-        i += (int64_t)vu_utf8_next(s->data + i, (size_t)(len - i), &cp);
+        size_t k = vu_utf8_short(s->data + i, len - i, &cp);
+        i += (int64_t)(k ? k : vu_utf8_next(s->data + i, (size_t)(len - i), &cp));
     }
     return n;
 }
@@ -1859,6 +2026,13 @@ static void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void 
 #ifdef VU_WASI
 static void vu_guard_init(void *top) { vu_stack_top = (uintptr_t)top; }
 #else
+/* A small loop the compiler unrolls whole (s_range); not under AddressSanitizer, where gcc then
+   reported a stack-use-after-scope that isn't one (a local whose address an inlined call takes). */
+#if defined(__SANITIZE_ADDRESS__)
+#define VU_UNROLL16
+#else
+#define VU_UNROLL16 _Pragma("GCC unroll 16")
+#endif
 #if defined(__SANITIZE_ADDRESS__)
 #define VU_ASAN 1
 #elif defined(__has_feature)

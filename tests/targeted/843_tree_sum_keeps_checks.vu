@@ -1,0 +1,45 @@
+# attack: the tree-sum rule drops the overflow check only for a sum of small constants and the function's own results on the node's distinct links: a sum of the nodes' values, a child summed twice, a constant of 8, and recursion into a node built inside the call must all keep it, and this tree of huge values must still stop with an overflow
+# expect: panic integer overflow
+type T:
+  v: Int
+  l, r: T?
+
+fn make(d: Int, v: Int) -> T:
+  if d == 0: return T(v, nil, nil)
+  return T(v, make(d - 1, v), make(d - 1, v))
+
+# the sum of values: unbounded terms, so checked
+fn total(t: T) -> Int:
+  var n = 0
+  n += t.v
+  if a = t.l: n += total(a)
+  if b = t.r: n += total(b)
+  return n
+
+# one child twice: doubles at every level, so checked
+fn twice(t: T) -> Int:
+  var n = 1
+  if a = t.l:
+    n += twice(a)
+    n += twice(a)
+  return n
+
+# a constant past the rule's bound: checked
+fn eight(t: T) -> Int:
+  var n = 8
+  if a = t.l: n += eight(a)
+  return n
+
+# recursion into a node it builds: not the tree's own links, so checked
+fn grow(t: T, k: Int) -> Int:
+  var n = 1
+  if k > 0:
+    let fresh = T(0, nil, nil)
+    n += grow(fresh, k - 1)
+  return n
+
+fn main():
+  let small = make(3, 1)
+  print("{twice(small)} {eight(small)} {grow(small, 5)}")
+  let big = make(3, 4611686018427387904)
+  print("{total(big)}")

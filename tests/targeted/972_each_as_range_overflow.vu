@@ -1,0 +1,8 @@
+# attack: a sum over for x in xs that overflows part way must still stop, at its line
+# expect: panic integer overflow
+fn main():
+  let xs = [9223372036854775000, 500, 400, -1000]
+  var s = 0
+  for x in xs:
+    s += x
+  print("unreachable {s}")

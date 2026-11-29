@@ -54,6 +54,59 @@ fn gen_extern(var g: G, items: [Node], name: Str):
     lines.push("    return r;")
   g.bodies.push(join(lines, "\n"))
 
+# A type that holds itself through an optional box (type Tree: left, right: Tree?) is dropped by two
+# functions calling each other: drop_S_Tree drops its fields with drop_O_S_Tree, which drops the boxed
+# Tree with drop_S_Tree. clang doesn't inline along such a cycle (gcc does, a few levels deep), so the
+# pair gets twins: drop_O_S_Tree calls drop_S_Tree__r, whose fields go through drop_O_S_Tree__r, which
+# calls drop_S_Tree again. clang then inlines one twin into the other: one level of the recursion
+# written out (binary-trees with clang 20.6 -> 17.6 G instructions; CHANGELOG.md, "Drop twins").
+# gcc gets the plain pair.
+fn twin_drops(var out: [Str]):
+  var at: {Str: Int} = {}   # a drop function's name -> its line
+  for i in 0..out.len:
+    let ln = out[i]
+    if ln.startswith("static void drop_S_") or ln.startswith("static void drop_O_S_"):
+      let p = ln.find("(", 0)
+      if p > 12 and ln.find("\n", 0) < 0: at[ln[12..p]] = i
+  for name, si in at:
+    if not name.startswith("drop_S_"): continue
+    let oname = "drop_O_" + name[5..name.len]
+    if not (oname in at): continue
+    let oi = at[oname]
+    let sl = out[si] + ""
+    let ol = out[oi] + ""
+    # (the cycle: the struct's drop names the box's drop, and the box's drop names the struct's)
+    if calls_of(sl, oname) == 0 or calls_of(ol, name) != 1: continue
+    let sr = name + "__r"
+    let orr = oname + "__r"
+    let s_twin = replace_calls(replace_calls(sl, name, sr), oname, orr)
+    let o_twin = replace_calls(ol, oname, orr)
+    let o_new = replace_calls(ol, name, sr)
+    let s_proto = sl[0..sl.find(")", 0) + 1].replace(name + "(", sr + "(") + ";"
+    let o_proto = ol[0..ol.find(")", 0) + 1].replace(oname + "(", orr + "(") + ";"
+    # (clang only: gcc inlines the cycle by itself, and the twins made its binary-trees 7.2% slower)
+    out[oi] = "#if defined(__clang__)\n" + s_proto + "\n" + o_proto + "\n" + o_new + "\n" + s_twin + "\n" + o_twin + "\n#else\n" + ol + "\n#endif"
+
+# How many times C text calls (or names) the function name: name( not preceded by a name's character.
+fn calls_of(text: Str, name: Str) -> Int:
+  var k = 0
+  var at = text.find(name + "(", 0)
+  while at >= 0:
+    if at == 0 or not is_name_char(text[at - 1]): k += 1
+    at = text.find(name + "(", at + name.len)
+  return k
+
+fn replace_calls(text: Str, name: Str, with_name: Str) -> Str:
+  var out = ""
+  var from = 0
+  var at = text.find(name + "(", 0)
+  while at >= 0:
+    if at == 0 or not is_name_char(text[at - 1]):
+      out += text[from..at] + with_name
+      from = at + name.len
+    at = text.find(name + "(", at + name.len)
+  return out + text[from..text.len]
+
 # A function of the program, as C declares it: static in a program built as one C file, shared
 # between the parts of a split build (VU_FN and VU_FNI in the runtime).
 fn vis(sig: Str) -> Str:
@@ -256,6 +309,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.prefix = module_prefix(g.kbase.get(name, name))
   g.scopes = []
   push_scope(&g, false)
+  elem_facts(&g, node.kids[1])
   g.loops = []
   g.par_on = false
   g.rest = []
@@ -308,9 +362,15 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     var plist = join(cps, ", ")
     if plist == "": plist = "void"
     sig = "static " + ct(g, g.rett) + " fn_" + name + "(" + plist + ")"
+    if g.boxret != "": sig = "static " + ct(g, g.rett) + " *fnb_" + name + "(" + plist + ")"
   var dname = name + ""
   if g.cur_kbase != "": dname = g.cur_kbase + ""
   emit(&g, "VU_ENTER(" + cstr(disp(dname)) + ");")
+  tree_sum_unchecked(&g, node, name)
+  # (the boxing copy: its node first, so a tree is laid out parent before children, as it's read)
+  # (with --malloc and --san, at the return instead: a panic before it then leaves nothing for
+  # LeakSanitizer to report)
+  if g.boxret != "": emit(&g, ct(g, g.rett) + " *vu_bn = VU_SLOT_EARLY(" + g.boxret + ");")
   let div = stmts(&g, node.kids[1])
   if not div:
     if ret != "~void": err(g, node.line, "function '" + disp(name) + "' must end with a return (it returns " + tn(ret) + ")")
@@ -441,7 +501,7 @@ fn c_fn_name(sig: Str) -> Str:
 # The program's functions a piece of C names (refs), and those of them it names other than to call
 # them (vals: used as values).
 fn c_refs(text: Str, ids: {Str: Int}, var refs: [Int], var vals: [Int]):
-  for pat in ["fn_", "vu_lam"]:
+  for pat in ["fn_", "fnb_", "vu_lam"]:
     var i = text.find(pat, 0)
     while i >= 0:
       var j = i + pat.len
@@ -499,6 +559,195 @@ fn gen_vf_fn(var g: G, items: [Node], name: Str):
   g.sigs.push(sig)
   g.bodies.push(body)
 
+# The tried copies (fn_<name>__vf) and the copies with proven arithmetic unchecked (fn_<name>__nc<n>)
+# that the code generated so far uses, which may need more of either; vi: the tried copies done.
+fn gen_tried_copies(var g: G, items: [Node], var vi: Int):
+  var more = true
+  while more:
+    more = false
+    while vi < g.vf_fns.len:
+      let name = g.vf_fns[vi] + ""
+      vi += 1
+      gen_vf_fn(&g, items, name)
+      more = true
+    for ni in 0..g.nc_fns.len:
+      let want = g.nc_fns[ni].need & (3 ^ g.nc_fns[ni].done)
+      if (want & 1) != 0: gen_nc_fn(&g, items, ni, false)
+      if (want & 2) != 0: gen_nc_fn(&g, items, ni, true)
+      if want != 0:
+        g.nc_fns[ni].done = g.nc_fns[ni].done | want
+        more = true
+
+# fn_<cname>: a copy of a function whose arithmetic in its marks is unchecked (proven for the ranges of
+# the arguments it's called with: rprove in c4_stmt.vu); tried: its tried form (fn_<cname>__vf).
+fn gen_nc_fn(var g: G, items: [Node], ni: Int, tried: Bool):
+  let name = g.nc_fns[ni].fname + ""
+  let cname = g.nc_fns[ni].cname + ""
+  var marks: {Int: Str} = {}
+  for id, m in g.nc_fns[ni].marks: marks[id] = m + ""
+  for id, m in marks: g.plain_idx[id] = m + ""
+  if tried:
+    g.spec = true
+    g.spec_flag = "vu_vf"
+  gen_fn(&g, items, name)
+  g.spec = false
+  g.spec_flag = ""
+  for id, _ in marks: g.plain_idx.remove(id)
+  var sig = g.sigs.pop()
+  var body = g.bodies.pop()
+  let head = " fn_" + name + "("
+  let at = sig.find(head)
+  var to = cname + ""
+  if tried: to += "__vf"
+  sig = sig[0..at] + " fn_" + to + "(" + sig[at + head.len..sig.len]
+  if tried:
+    if sig.endswith("(void)"): sig = sig[0..sig.len - 6] + "(uint64_t *vu_vf)"
+    else: sig = sig[0..sig.len - 1] + ", uint64_t *vu_vf)"
+    if spec_clean(body.split("\n"), 0) < 0: body = "    *vu_vf = 1;\n    return 0;"
+  if sig.startswith("static "): sig = "static inline " + sig[7..sig.len]
+  g.sigs.push(sig)
+  g.bodies.push(body)
+
+# Length specialization: when the program's only list literals of a type that functions return have
+# one length L (planets() -> [Body] of 5), a function looping over a parameter of that type, which it
+# doesn't resize, starts with: if (p.len == L) return fn_<name>__len(...); a copy where p.len is the
+# constant L, so the C compiler can unroll its loops (n-body: as Rust does, which sees the Vec's length).
+fn len_prepare(var g: G, items: [Node]):
+  var lens: {Str: Int} = {}
+  for name, f in g.fns:
+    if f.item < 0 or name in g.fn_inst or name in g.extern_fns: continue
+    if items[f.item].op == "extern" or items[f.item].k != "fn": continue
+    if not f.ret.startswith("["): continue
+    var rl: [Int] = []
+    len_returns(items[f.item].kids[1], &rl)
+    if rl.len == 0: continue
+    var one = rl[0]
+    for x in rl:
+      if x != one: one = -1
+    if one < 2 or one > 16: one = -1
+    if f.ret in lens and lens[f.ret] != one: lens[f.ret] = -1
+    else: lens[f.ret] = one
+  # and list literals of structs given to variables (var bodies = [Body(...), ...])
+  for name, f in g.fns:
+    if f.item < 0 or name in g.fn_inst or name in g.extern_fns: continue
+    if items[f.item].op == "extern" or items[f.item].k != "fn": continue
+    var tys: [Str] = []
+    var ls: [Int] = []
+    len_literals(g, items[f.item].kids[1], &tys, &ls)
+    for i in 0..tys.len:
+      var one = ls[i]
+      if one < 2 or one > 16: one = -1
+      if tys[i] in lens and lens[tys[i]] != one: lens[tys[i]] = -1
+      else: lens[tys[i]] = one
+  if lens.len == 0: return
+  var specs: [Str] = []
+  var sparams: [Str] = []
+  var svals: [Int] = []
+  for name, f in g.fns:
+    if name == "main" or f.item < 0 or f.fails or name in g.fn_inst or name in g.extern_fns: continue
+    if items[f.item].op == "extern" or items[f.item].k != "fn": continue
+    let body = items[f.item].kids[1]
+    if not has_loop(body): continue
+    var own = false
+    for pa in f.params:
+      if pa.is_own: own = true
+    if own: continue
+    for pa in f.params:
+      if pa.ty in lens and lens[pa.ty] > 0 and not len_resized(body, pa.name) and names_len(body, pa.name):
+        specs.push(name + "")
+        sparams.push(pa.name + "")
+        svals.push(lens[pa.ty])
+        break
+  for i in 0..specs.len:
+    g.len_spec[specs[i]] = sparams[i] + ""
+    g.len_val[specs[i]] = svals[i]
+
+# the list literals of a struct's values (all built by its name) that lets in e start variables with
+fn len_literals(g: G, e: Node, var tys: [Str], var ls: [Int]):
+  if e.k == "lambda" or e.k == "fnstmt": return
+  if e.k == "let" and e.kids.len == 1 and e.kids[0].k == "list" and e.kids[0].kids.len > 0:
+    let l = e.kids[0]
+    var sn = ""
+    var ok = true
+    for el in l.kids:
+      if el.k != "call" or el.kids.len == 0 or el.kids[0].k != "name": ok = false
+      elif sn == "": sn = el.kids[0].name + ""
+      elif el.kids[0].name != sn: ok = false
+    if ok and sn in g.structs and (e.ty == "" or e.ty == "[" + sn + "]"):
+      tys.push("[" + sn + "]")
+      ls.push(l.kids.len)
+  for k in e.kids: len_literals(g, k, &tys, &ls)
+
+# the lengths of the list literals body returns (-1 for a return of anything else)
+fn len_returns(e: Node, var out: [Int]):
+  if e.k == "lambda" or e.k == "fnstmt": return
+  if e.k == "return":
+    if e.kids.len == 1 and e.kids[0].k == "list": out.push(e.kids[0].kids.len)
+    else: out.push(-1)
+    return
+  for k in e.kids: len_returns(k, &out)
+
+# whether e may change list name's length: a method called on it, an assignment to it, & it, or a
+# nested function or closure (which might)
+fn len_resized(e: Node, name: Str) -> Bool:
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn": return true
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len > 0 and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name == name: return true
+  if e.k == "assign" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == name: return true
+  if e.k == "ref" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == name: return true
+  for k in e.kids:
+    if len_resized(k, name): return true
+  return false
+
+# whether e reads name.len
+fn names_len(e: Node, name: Str) -> Bool:
+  if e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == name: return true
+  for k in e.kids:
+    if names_len(k, name): return true
+  return false
+
+# The copy of name with its parameter's length constant (see len_prepare), and the dispatch to it at
+# the start of the function just generated.
+fn gen_len_fn(var g: G, items: [Node], name: Str):
+  let pn = g.len_spec[name] + ""
+  let lv = g.len_val[name]
+  var args: [Str] = []
+  var plv = ""
+  for pa in g.fns[name].params:
+    args.push("v_" + pa.name)
+    if pa.name == pn:
+      plv = "v_" + pa.name
+      if pa.is_var or not by_value(g, pa.ty): plv = "(*v_" + pa.name + ")"
+  var call = "fn_" + name + "__len(" + join(args, ", ") + ")"
+  if g.fns[name].ret == "" or g.fns[name].ret == "~void": call = "{{ " + call + "; return; }}"
+  else: call = "return " + call + ";"
+  var body = g.bodies.pop()
+  var lines = body.split("\n")
+  var done = false
+  var nb: [Str] = []
+  for ln in lines:
+    # (before the function's frame: the copy keeps its own)
+    if not done and ln.find("VU_ENTER(", 0) >= 0:
+      nb.push("    if ((" + plv + ").len == {lv}) " + call + "   /* (a copy for this length) */")
+      done = true
+    nb.push(ln + "")
+  if not done:
+    g.bodies.push(body)
+    return
+  g.bodies.push(join(nb, "\n"))
+  g.const_len[pn] = lv
+  # (vu check --checks reports the function's loops once, from its ordinary copy)
+  g.rep_mute += 1
+  gen_fn(&g, items, name)
+  g.rep_mute -= 1
+  g.const_len = {}
+  var sig = g.sigs.pop()
+  let cbody = g.bodies.pop()
+  let head = " fn_" + name + "("
+  let at = sig.find(head)
+  sig = sig[0..at] + " fn_" + name + "__len(" + sig[at + head.len..sig.len]
+  g.sigs.push(sig)
+  g.bodies.push(cbody)
+
 # The C type of a parameter as a function receives it.
 fn param_c(g: G, pa: Param, name: Str) -> Str:
   if pa.is_own: return ct(g, pa.ty) + " " + name
@@ -530,7 +779,7 @@ fn iface_code(g: G, i: Str) -> [Str]:
     let tc = ct(g, t)
     var dbody = "(void)p;"
     if not is_copy(g, t): dbody = drop_code(g, t, "(*(" + tc + " *)p)")
-    out.push("static void " + vn + "_drop(void *p) {{ " + dbody + " }}")
+    out.push("static void " + vn + "_drop(void *p) {{ " + dbody + " vu_lfree(p, VU_DYNSZ(" + tc + ")); }}")
     var entries = [vn + "_drop"]
     let ikey = i + "|" + t
     let fnames = copy_strs(g.impls[ikey])
@@ -554,8 +803,8 @@ fn iface_code(g: G, i: Str) -> [Str]:
       entries.push(vn + "_f{k}")
     out.push("__attribute__((unused)) static const VT_" + im + " " + vn + " = {{ " + join(entries, ", ") + " }};")
   # (past a depth, through the runtime's to-do list, so a long chain of them can't overflow the stack)
-  out.push("static void vu_freedyn_" + im + "(void *v, int64_t vt) {{ ((const VT_" + im + " *)(intptr_t)vt)->drop(v); free(v); }}")
-  out.push("static void drop_" + im + "(" + im + " *p) {{ void *v = p->p; if (!v) return; p->p = NULL; int64_t vt = (int64_t)(intptr_t)p->vt; if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; vu_freedyn_" + im + "(v, vt); vu_drop_depth--; }} else vu_defer(vu_freedyn_" + im + ", v, vt); }}")
+  out.push("static void vu_freedyn_" + im + "(void *v, int64_t vt) {{ ((const VT_" + im + " *)(intptr_t)vt)->drop(v); }}")
+  out.push("static void drop_" + im + "(" + im + " *p) {{ void *v = p->p; if (!v) return; p->p = NULL; int64_t vt = (int64_t)(intptr_t)p->vt; VU_NEST(vu_freedyn_" + im + "(v, vt), vu_freedyn_" + im + ", v, vt); }}")
   return out
 
 fn has_call(e: Node) -> Bool:
@@ -594,6 +843,8 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
     if has_call(it.kids[0]): err(g, it.line, "a const must be a number, true/false, text (a string literal, or literals and other text consts joined with +), or arithmetic on other consts")
     let c = value(&g, it.kids[0], "")
     g.consts[it.name] = c.ty + ""
+    let ce = it.kids[0]
+    if c.ty == "Int" and ce.k == "int" and not ce.big: g.const_ival[it.name] = ce.ival
     if it.kids[0].k == "int" and not it.kids[0].big: g.const_int[it.name] = it.kids[0].ival
     out.push("#define C_" + it.name + " (" + c.code + ")")
   # fields' defaults: constants (checked here, once; each construction that leaves the field out
@@ -697,11 +948,44 @@ fn visit_const(var g: G, items: [Node], idx: Int, consts: {Str: Int}, var state:
   state[idx] = 2
   order.push(idx)
 
+# An optional kept in place (opt_inline): the value, then whether there is one.
+fn opt_def(g: G, t: Str) -> Str:
+  return "struct " + ct(g, t) + " {{ " + ct(g, inner_of(t)) + " v; bool has; }};"
+
+# A field's alignment in C, for laying fields out: 8 for anything holding an Int, Float or pointer, 4 for
+# an Int32 field or an enum's tag, 1 for Bool and Byte. (Only the layout depends on it: fields are
+# always named in the C, so a wrong guess costs bytes, never correctness.)
+fn c_align(g: G, t: Str) -> Int:
+  let k = tkind(g, t)
+  if k == "bool" or k == "byte" or k == "cap": return 1
+  if k == "opt" and opt_inline(g, t): return c_align(g, inner_of(t))
+  if k == "struct":
+    var a = 1
+    for f in g.structs[t].fields:
+      if is_n32(g, t, f.name): a = max(a, 4)
+      else: a = max(a, c_align(g, f.ty))
+    return a
+  if k == "enum":
+    var a = 4
+    let nv = g.enums[t].variants.len
+    for i in 0..nv:
+      if boxed_key(t, i) in g.boxed: a = 8
+      else:
+        for f in g.enums[t].variants[i].fields: a = max(a, c_align(g, f.ty))
+    return a
+  return 8
+
+# A struct's (or variant's) fields in C: largest alignment first, in the order written within each, so no
+# padding is left between them (as Rust lays out its structs): Bool, Int, Bool, Int takes 24 bytes, not 32.
 fn field_decls(g: G, sn: Str, fs: [Fld]) -> Str:
   var parts: [Str] = []
-  for f in fs:
-    if sn != "" and is_n32(g, sn, f.name): parts.push("int32_t " + cf(f.name) + ";")
-    else: parts.push(ct(g, f.ty) + " " + cf(f.name) + ";")
+  for want in [8, 4, 1]:
+    for f in fs:
+      var a = 4
+      if not (sn != "" and is_n32(g, sn, f.name)): a = c_align(g, f.ty)
+      if a != want: continue
+      if sn != "" and is_n32(g, sn, f.name): parts.push("int32_t " + cf(f.name) + ";")
+      else: parts.push(ct(g, f.ty) + " " + cf(f.name) + ";")
   return join(parts, " ")
 
 # The boxed variants, sorted by (enum name, variant index) like Python's sorted() of the pairs.
@@ -738,9 +1022,240 @@ fn sk_index(key: Str) -> Int:
   let z = find_byte(key, 0, 0)
   return int(key[z + 1..key.len]) else 0
 
+# Which functions may run code on another thread (a par loop or spawn in them or in what they call,
+# or a call whose target isn't known here: a function value, an interface, a generic): a region (see
+# rgn_box) is only for a call that can't, since a node it made on another thread would be outside it.
+fn thread_scan(var g: G, items: [Node]):
+  var calls: {Str: [Str]} = {}
+  var found: {Str: Bool} = {}
+  for name, f in g.fns:
+    var own = true
+    var cs: [Str] = []
+    if f.item >= 0 and f.item < items.len and items[f.item].op != "extern":
+      own = thr_walk(g, items[f.item], &cs)
+    found[name] = own
+    calls[name] = cs
+  swap(&found, &g.thr)
+  var changed = true
+  while changed:
+    changed = false
+    for name, cs in calls:
+      if g.thr[name]: continue
+      for c in cs:
+        if g.thr.get(c, true):
+          g.thr[name] = true
+          changed = true
+          break
+
+fn thr_walk(g: G, e: Node, var cs: [Str]) -> Bool:
+  if (e.is_par and e.k == "range") or e.k == "spawn": return true
+  if e.k == "call" and e.kids.len > 0:
+    let c = e.kids[0]
+    if c.k == "name":
+      if c.name in g.fns: cs.push(c.name + "")
+      elif c.name in g.gfn_nodes or c.name in g.ifns or c.name in g.gifn_owner: return true
+    elif c.k == "field" and c.name in g.fns: cs.push(c.name + "")
+    elif c.k != "field": return true
+  for k in e.kids:
+    if thr_walk(g, k, &cs): return true
+  return false
+
+# ---- Sums over a tree that can't overflow (the tree-sum rule; SPEC "Memory model").
+# A function f(t, ...) whose t is borrowed and is a node type S (or S?) recursing only into t's own links
+# (fields of type S?) makes calls on distinct nodes of one tree: a tree is owned, so no node is reached
+# twice, and nothing can change it while t is borrowed. Its value, if it's built as
+#   var n = c0;  n += c (constants);  n += f(child, ...) (each link at most once);  return n or a constant
+# with no loops, is by induction on the tree at most C * (nodes in t), where C is the largest of |c0|
+# plus the constants' |c|, and the constants returned. Nodes are separate allocations of at least two
+# pointers, so fewer than 2^60 are alive: with C <= 7 no sum along the way reaches 2^63, and the adds
+# into n aren't checked (their ids go in plain_idx, as an accumulator a loop checked once). Anything
+# else in f (a loop, a closure, another write to n, a child summed twice) leaves the checks as they are.
+fn tree_sum_unchecked(var g: G, node: Node, name: Str):
+  if not (name in g.fns) or g.fns[name].fails or node.kids.len < 2: return
+  let params = copy_params(g.fns[name].params)
+  if params.len == 0: return
+  let pa = params[0]
+  if pa.is_var or pa.is_own: return
+  var base = pa.ty + ""
+  let pk = tkind(g, base)
+  if pk == "opt":
+    if opt_inline(g, base): return
+    base = inner_of(base)
+  if tkind(g, base) != "struct": return
+  let link = base + "?"
+  var links: {Str: Bool} = {}
+  for f in g.structs[base].fields:
+    if f.ty == link: links[f.name] = true
+  if links.len == 0: return
+  var decls: {Str: Int} = {}
+  decls[pa.name] = 1
+  for p2 in params:
+    if p2.name != pa.name: decls[p2.name] = decls.get(p2.name, 0) + 1
+  if not ts_shape(node.kids[1], &decls): return
+  # names that stand for the node itself (t, and if x = t when t is optional) and for its links
+  var self_names: {Str: Bool} = {}
+  self_names[pa.name] = true
+  var child_of: {Str: Str} = {}
+  ts_binds(node.kids[1], &self_names, &child_of, links, decls)
+  # each candidate: var n = small literal
+  var cands: [Node] = []
+  ts_vars(node.kids[1], &cands)
+  for cv in cands:
+    let vn = cv.name + ""
+    if decls.get(vn, 0) != 1: continue
+    var mass = ts_lit(cv.kids[0])
+    if mass < 0: continue
+    var ids: [Int] = []
+    var used: {Str: Bool} = {}
+    var ok = true
+    ts_uses(g, node.kids[1], vn, name, self_names, child_of, links, &ids, &used, &mass, &ok)
+    var rmax = 0
+    ts_returns(node.kids[1], vn, &rmax, &ok)
+    if ok and mass <= 7 and rmax <= 7 and ids.len > 0:
+      for id in ids: g.plain_idx[id] = "*"
+
+# No loops, closures, nested functions, par loops or tasks; counts every name's declarations.
+fn ts_shape(e: Node, var decls: {Str: Int}) -> Bool:
+  let k = e.k
+  if k == "while" or k == "range" or k == "each" or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or k == "match": return false
+  if k == "let": decls[e.name] = decls.get(e.name, 0) + 1
+  if k == "if" and e.flag2: decls[e.name] = decls.get(e.name, 0) + 1
+  for c in e.kids:
+    if not ts_shape(c, &decls): return false
+  return true
+
+fn ts_binds(e: Node, var self_names: {Str: Bool}, var child_of: {Str: Str}, links: {Str: Bool}, decls: {Str: Int}):
+  if e.k == "if" and e.flag2 and not e.flag and decls.get(e.name, 0) == 1 and e.kids.len > 0:
+    let s = e.kids[0]
+    if s.k == "name" and s.name in self_names: self_names[e.name] = true
+    elif s.k == "field" and s.name in links and s.kids.len > 0 and s.kids[0].k == "name" and s.kids[0].name in self_names: child_of[e.name] = s.name + ""
+  for c in e.kids: ts_binds(c, &self_names, &child_of, links, decls)
+
+fn ts_vars(e: Node, var out: [Node]):
+  if e.k == "let" and e.flag and e.kids.len > 0 and ts_lit(e.kids[0]) >= 0: out.push(copy_node(e))
+  for c in e.kids: ts_vars(c, &out)
+
+# |c| of an Int literal (or minus one), else -1
+fn ts_lit(e: Node) -> Int:
+  if e.k == "int" and not e.big and e.ival <= 7: return e.ival
+  if e.k == "un" and e.op == "-" and e.kids.len == 1 and e.kids[0].k == "int" and not e.kids[0].big and e.kids[0].ival <= 7: return e.kids[0].ival
+  return -1
+
+fn ts_uses(g: G, e: Node, vn: Str, fname: Str, self_names: {Str: Bool}, child_of: {Str: Str}, links: {Str: Bool}, var ids: [Int], var used: {Str: Bool}, var mass: Int, var ok: Bool):
+  if not ok: return
+  if e.k == "ref" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == vn:
+    ok = false
+    return
+  if e.k == "assign" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == vn:
+    if e.op != "+=":
+      ok = false
+      return
+    let r = e.kids[1]
+    let c = ts_lit(r)
+    if c >= 0:
+      mass += c
+      ids.push(e.id)
+      return
+    if r.k == "call" and r.kids.len >= 2 and r.kids[0].k == "name" and r.kids[0].name == fname and r.kids[1].kids.len > 0 and r.kids[1].name == "":
+      let a = r.kids[1].kids[0]
+      var field = ""
+      if a.k == "name" and a.name in child_of: field = child_of[a.name] + ""
+      elif a.k == "field" and a.name in links and a.kids.len > 0 and a.kids[0].k == "name" and a.kids[0].name in self_names and tkind(g, g.fns[fname].params[0].ty) == "opt": field = a.name + ""
+      if field == "" or field in used:
+        ok = false
+        return
+      used[field] = true
+      ids.push(e.id)
+      return
+    ok = false
+    return
+  for c in e.kids: ts_uses(g, c, vn, fname, self_names, child_of, links, &ids, &used, &mass, &ok)
+
+# every return gives n or a small literal (rmax: the largest such literal)
+fn ts_returns(e: Node, vn: Str, var rmax: Int, var ok: Bool):
+  if e.k == "return":
+    if e.kids.len == 0:
+      ok = false
+      return
+    let r = e.kids[0]
+    if r.k == "name" and r.name == vn: return
+    let c = ts_lit(r)
+    if c < 0:
+      ok = false
+      return
+    if c > rmax: rmax = c
+    return
+  for c in e.kids: ts_returns(c, vn, &rmax, &ok)
+
+# vu_box_X(fn_f(...)): a function returning a struct or enum whose result is boxed where it's called
+# gets a copy that takes the node first and returns it filled (fnb_f), as Rust's return slot: one
+# copy of the value fewer, and a tree's nodes laid out in the order it's built and read (parent, then
+# its children), not children first. The calls are rewritten to it.
+fn box_variants(var g: G, items: [Node]):
+  var want: [Str] = []
+  var boxes: [Str] = []
+  for name, f in g.fns:
+    if f.fails or f.item < 0 or f.item >= items.len or name == "main" or name in g.fn_inst: continue
+    if items[f.item].op == "extern": continue
+    let k = tkind(g, f.ret)
+    if k != "struct" and k != "enum": continue
+    let ot = f.ret + "?"
+    if not (ot in g.typeset) or opt_inline(g, ot): continue
+    let pat = "vu_box_" + box_name(g, f.ret) + "(fn_" + name + "("
+    var used = false
+    for b in g.bodies:
+      if not used and pat in b: used = true
+    for k2, b in g.lam_bodies:
+      if not used and pat in b: used = true
+    if used:
+      want.push(name + "")
+      boxes.push(box_name(g, f.ret))
+  for i in 0..want.len:
+    g.boxret = boxes[i] + ""
+    gen_fn(&g, items, want[i])
+    g.boxret = ""
+  for i in 0..want.len:
+    let pat = "vu_box_" + boxes[i] + "(fn_" + want[i] + "("
+    for j in 0..g.bodies.len:
+      if pat in g.bodies[j]: g.bodies[j] = unbox_calls(g.bodies[j], pat, "fnb_" + want[i] + "(")
+    var ks: [Int] = []
+    for k3, b in g.lam_bodies:
+      if pat in b: ks.push(k3)
+    for k3 in ks: g.lam_bodies[k3] = unbox_calls(g.lam_bodies[k3], pat, "fnb_" + want[i] + "(")
+
+# s with every pat ARGS)) (a boxed call) as rep ARGS): the call's own closing parenthesis found by
+# counting, past C string and character literals; one not followed by the box's is left as it was.
+fn unbox_calls(s: Str, pat: Str, rep: Str) -> Str:
+  var out = ""
+  var at = 0
+  while true:
+    let i = s.find(pat, at)
+    if i < 0: break
+    var j = i + pat.len
+    var depth = 1
+    while j < s.len and depth > 0:
+      let c = s[j]
+      if c == '"' or c == '\'':
+        j += 1
+        while j < s.len and s[j] != c:
+          if s[j] == '\\': j += 1
+          j += 1
+      elif c == '(': depth += 1
+      elif c == ')': depth -= 1
+      j += 1
+    if depth == 0 and j < s.len and s[j] == ')':
+      out += s[at..i] + rep + s[i + pat.len..j]
+      at = j + 1
+    else:
+      out += s[at..i + pat.len]
+      at = i + pat.len
+  return out + s[at..s.len]
+
 fn build(var g: G, items: [Node]) -> Str:
+  thread_scan(&g, items)
   let consts = gen_consts(&g, items)
   vf_prepare(&g, items)
+  len_prepare(&g, items)
   var qi = 0
   while qi < g.fn_queue.len:   # registers types as it goes, and generic instances as they're used
     let name = g.fn_queue[qi] + ""
@@ -758,13 +1273,15 @@ fn build(var g: G, items: [Node]) -> Str:
       gen_fn(&g, items, name)
       g.note = ""
       swap(&saved, &g.tenv)
-    else: gen_fn(&g, items, name)
+    else:
+      gen_fn(&g, items, name)
+      if name in g.len_spec: gen_len_fn(&g, items, name)
   # the tried copies of functions that tried loops call (they may call more)
+  # and the copies with proven arithmetic unchecked (rprove in c4_stmt.vu), which may need more of either
   var vi = 0
-  while vi < g.vf_fns.len:
-    let name = g.vf_fns[vi] + ""
-    vi += 1
-    gen_vf_fn(&g, items, name)
+  gen_tried_copies(&g, items, &vi)
+  box_variants(&g, items)
+  gen_tried_copies(&g, items, &vi)
   check_grants(g, items)
   var out: [Str] = []
   if g.uses_tasks: out.push("#define VU_MT 1   /* tasks run on several threads */")
@@ -820,7 +1337,10 @@ fn build(var g: G, items: [Node]) -> Str:
     out.push("typedef struct T_{k}_" + n + " T_{k}_" + n + ";")
   for t in g.types:
     let tk = tkind(g, t)
-    if tk == "list":
+    if tk == "opt" and opt_inline(g, t):
+      out.push("typedef struct " + ct(g, t) + " " + ct(g, t) + ";")
+      if is_scalar(inner_of(t)): out.push(opt_def(g, t))
+    elif tk == "list":
       out.push("typedef struct {{ " + ct(g, inner_of(t)) + " *data; int64_t len, cap; }} " + ct(g, t) + ";")
     elif tk == "shared":
       let sm = mg(g, inner_of(t))
@@ -828,9 +1348,24 @@ fn build(var g: G, items: [Node]) -> Str:
     elif tk == "map":
       let m = mg(g, t)
       out.push("typedef struct ME_" + m + " ME_" + m + "; typedef struct {{ ME_" + m + " *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; bool sip; }} " + m + ";")
+  # Plain-data types first (they contain only each other), each followed by its optional when that's
+  # kept in place, which the other types may hold.
+  var plain_opts: {Str: [Str]} = {}
+  for t in g.types:
+    if tkind(g, t) == "opt" and opt_inline(g, t) and not is_scalar(inner_of(t)):
+      let pk = inner_of(t)
+      if not (pk in plain_opts): plain_opts[pk] = []
+      plain_opts[pk].push(t + "")
+  var tdefs: [Str] = []
   for n in g.struct_order:
+    if is_copy(g, n): tdefs.push(n + "")
+  for n in g.struct_order:
+    if not is_copy(g, n): tdefs.push(n + "")
+  for n in tdefs:
     if n in g.structs:
       out.push("struct T_" + n + " {{ " + field_decls(g, n, g.structs[n].fields) + " }};")
+      if n in plain_opts:
+        for t in plain_opts[n]: out.push(opt_def(g, t))
     else:
       let nv = g.enums[n].variants.len
       for k in 0..nv:
@@ -844,6 +1379,23 @@ fn build(var g: G, items: [Node]) -> Str:
       var u = ""
       if parts.len > 0: u = "union {{ " + join(parts, " ") + " }} u; "
       out.push("struct T_" + n + " {{ int32_t tag; " + u + "}};")
+      if n in plain_opts:
+        for t in plain_opts[n]: out.push(opt_def(g, t))
+  # Every node type's free list (box.c) and the drops' stack floor (VU_NEST) in one thread-local: on
+  # macOS each thread-local's address is a call, and a drop needs both.
+  var tl = ["uintptr_t floor;"]
+  for key in boxed:
+    let bx = "{sk_index(key)}_" + sk_name(key)
+    out.push("struct vu_fls_" + bx + " {{ T_" + bx + " *head; int64_t n, own; char *rcur, *rend; void *rchunks, *rfree; int ron; }};")
+    tl.push("struct vu_fls_" + bx + " fl_" + bx + ";")
+  for t in g.types:
+    if tkind(g, t) == "opt" and not opt_inline(g, t):
+      let bx = box_name(g, inner_of(t))
+      out.push("struct vu_fls_" + bx + " {{ " + ct(g, inner_of(t)) + " *head; int64_t n, own; char *rcur, *rend; void *rchunks, *rfree; int ron; }};")
+      tl.push("struct vu_fls_" + bx + " fl_" + bx + ";")
+  out.push("struct vu_tl_s {{ " + join(tl, " ") + " }};")
+  out.push("VU_G VU_TL struct vu_tl_s vu_tl;")
+  out.push("#define vu_drop_floor (vu_tl.floor)")
   for t in g.types:
     if tkind(g, t) == "shared":
       # a Shared value: its reference count, then the value, which no one changes until the last handle goes
@@ -940,11 +1492,13 @@ fn build(var g: G, items: [Node]) -> Str:
     out.push("typedef struct {{ " + fl + " }} vu_sa_" + sname + ";")
     out.push("static void vu_se_" + sname + "(void *p) {{ vu_sa_" + sname + " a = *(vu_sa_" + sname + " *)p; free(p); (void)a; fn_" + sname + "(" + join(calls, ", ") + "); }}")
     out.push("static void vu_spawn_" + sname + "(int line" + decl + ") {{ vu_sa_" + sname + " *p = (vu_sa_" + sname + " *)vu_malloc(sizeof *p); " + join(sets, " ") + " vu_task_spawn(vu_se_" + sname + ", p, line); }}")
+  for bx, on in g.rgn_used: out.push("#define VU_RGNT_" + bx + " 1")
   for key in boxed:
     let bx = "{sk_index(key)}_" + sk_name(key)
     out.push(box_code(bx, "T_" + bx))
   for t in g.types:
     let tk = tkind(g, t)
+    if tk == "opt" and opt_inline(g, t): continue
     if tk == "opt": out.push(box_code(box_name(g, inner_of(t)), ct(g, inner_of(t))))
     elif tk == "list": out.push(list_code(mg(g, t), ct(g, t), ct(g, inner_of(t))))
     elif tk == "map":
@@ -1007,14 +1561,16 @@ fn build(var g: G, items: [Node]) -> Str:
       out.push("static void vu_memo_dropv_" + m + "(void *p) {{ vu_sh_" + svm + " *q = (vu_sh_" + svm + " *)p; drop_" + mg(g, "Shared[" + mv + "]") + "(&q); }}")
       out.push("static void drop_" + m + "(vu_memo **p) {{ vu_memo_release(p); }}")
       continue
-    if tk == "opt":
+    if tk == "opt" and opt_inline(g, t):
+      out.push("static void drop_" + m + "(" + m + " *p) {{ (void)p; }}")
+    elif tk == "opt":
       let it = inner_of(t)
       let x = box_name(g, it)
       let tx = ct(g, it)
       var inner = ""
       if not is_copy(g, it): inner = "drop_" + mg(g, it) + "(q); "
       out.push("static void vu_freenode_" + m + "(void *v, int64_t n) {{ (void)n; " + tx + " *q = (" + tx + " *)v; " + inner + "vu_release_" + x + "(q); }}")
-      out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; " + inner + "vu_release_" + x + "(q); vu_drop_depth--; }} else vu_defer(vu_freenode_" + m + ", q, 0); }}")
+      out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; VU_NEST({{ " + inner + "vu_release_" + x + "(q); }}, vu_freenode_" + m + ", q, 0); }}")
     else:
       let et = inner_of(t)
       let ec = ct(g, et)
@@ -1024,7 +1580,7 @@ fn build(var g: G, items: [Node]) -> Str:
         continue
       out.push("static void vu_dropitems_" + m + "(" + ec + " *d, int64_t n) {{ for (int64_t i = 0; i < n; i++) " + drop_code(g, et, "d[i]") + " }}")
       out.push("static void vu_freeitems_" + m + "(void *v, int64_t n) {{ vu_dropitems_" + m + "((" + ec + " *)v, n); free(v); }}")
-      out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ if (!p->data) return; if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; vu_dropitems_" + m + "(p->data, p->len); vu_lfree(p->data, (size_t)p->cap * sizeof(" + ec + ")); vu_drop_depth--; }} else vu_defer(vu_freeitems_" + m + ", p->data, p->len); }}")
+      out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfree(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len); }}")
   for en in g.err_enums: out.push(etext(g, en))
   for jc in json_code(&g): out.push(jc)
   # Everything after the entry points is user code under #line directives, so they come first.
@@ -1077,6 +1633,7 @@ fn build(var g: G, items: [Node]) -> Str:
     out.push("static void *vu_lib_out(const void *p, int64_t n, size_t size, int nul, int64_t *len) {{ char *r = (char *)malloc((size_t)n * size + 1); if (!r) vu_oom(); if (n) memcpy(r, p, (size_t)n * size); if (nul) r[(size_t)n * size] = 0; if (len) *len = n; return r; }}")
     for w in wraps: out.push(w)
     out.push("/* vu-lib-header\n" + join(heads, "\n") + "\nvu-lib-header */")
+  twin_drops(&out)
   return join(out, "\n") + "\n"
 
 # ============================================================================ driver
@@ -2198,13 +2755,18 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   # part 0, instead of parsed by each
   let cc0 = cflags[0][find_last(cflags[0], "/") + 1..cflags[0].len]
   var pch = ""
-  if cc0.find("clang", 0) >= 0 and parts.len > 0:
+  # (macOS's cc is clang too: an optimized split build of vtsc took 7% less CPU time with the header)
+  let is_clang = cc0.find("clang", 0) >= 0 or (cc0 == "cc" and fs.exists("/System/Library/CoreServices/SystemVersion.plist"))
+  if is_clang and parts.len > 0:
     pch = slot + "/head-" + hkey[0..24] + ".pch"
     if not fs.exists(pch):
       # (the header stays next to it: clang checks the file a precompiled header was made from)
       let ph = slot + "/head-" + hkey[0..24] + ".h"
       fs.write(ph, head) else 0
-      var pc = copy_strs(cflags)
+      # (without libraries: macOS's OpenMP flags name -lomp, which clang would take as a second input)
+      var pc: [Str] = []
+      for a in cflags:
+        if not a.startswith("-l") and not a.startswith("-L"): pc.push(a + "")
       for a in ["-DVU_PART", "-x", "c-header", ph, "-o", pch + "." + tag]: pc.push(a)
       if (os.run(pc) else 1) == 0: fs.rename(pch + "." + tag, pch) else 0
       else:
@@ -2434,6 +2996,7 @@ fn main(fs: Fs, os: Os):
   var caps = false
   var path = ""
   var prog_args: [Str] = []
+  var pgo_runs: [Str] = []
   var i = 2
   while i < argv.len:
     let a = argv[i]
@@ -2452,6 +3015,12 @@ fn main(fs: Fs, os: Os):
     elif a == "--lib" and cmd == "build":
       lib = true
       i += 1
+    elif a == "--pgo" and cmd == "build":
+      if i + 1 >= argv.len:
+        eprint("vu: --pgo needs the arguments of a training run (--pgo \"input.txt --flag\")")
+        exit(2)
+      pgo_runs.push(argv[i + 1])
+      i += 2
     elif a == "--checks" and cmd == "check":
       checks = true
       i += 1
@@ -2482,6 +3051,9 @@ fn main(fs: Fs, os: Os):
       i += 1
   if path == "":
     eprint("vu: no input file")
+    exit(2)
+  if pgo_runs.len > 0 and (debug or profile or san or san_pool or tsan or wasm or lib):
+    eprint("vu: --pgo makes an optimized binary, so it can't be combined with --debug, --profile, --san, --san-pool, --tsan, --wasm or --lib")
     exit(2)
   var src = ""
   match fs.read(path):
@@ -2641,6 +3213,11 @@ fn main(fs: Fs, os: Os):
     argl.push("-DVU_TRACE")
   else:
     argl.push("-O3")
+    # No stack canaries (Ubuntu's gcc puts them in every function with a local array or a local whose
+    # address is taken): Vu checks every index, and Rust's release builds have none either. Measured on
+    # Linux ARM64 (bench/cflags.py): the compiler checking itself 5.1% fewer instructions, 3.9% less
+    # time; the six benchmarks unchanged. (Stack-clash probes stay: Rust has those.)
+    argl.push("-fno-stack-protector")
     # gcc copies out every pass of a short loop of up to 200 instructions; at 100 it compiled a
     # 20,000-line program 16% faster, and none of the benchmarks' binaries changed but mandelbrot's
     # (bench/rebuild, bench/compare.sh)
@@ -2657,6 +3234,13 @@ fn main(fs: Fs, os: Os):
     # sanitizer builds don't use AVX-512 (AVX2's 32-byte slots fit), and keep use-after-return checks.
     if (san or san_pool) and march != "" and x86_host(os): argl.push("-mno-avx512f")
   if json: argl.push("-DVU_JSON_PANIC")
+  # A [Bool] the compiler keeps as bits (vu_bits) is a bit an element where that measured faster: on
+  # Linux (x86-64 2.1x, ARM64 1.2-1.35x on a sieve, bench/ci), not on Apple's chips (slower there:
+  # 0.72 -> 0.84 s); VU_BITS=1 or 0 says which.
+  var bits = not fs.exists("/System/Library/CoreServices/SystemVersion.plist")
+  if os.env("VU_BITS") == "1": bits = true
+  if os.env("VU_BITS") == "0": bits = false
+  if bits: argl.push("-DVU_BITS")
   if uses_par:
     if os.env("VU_PAR_OMP") == "1":
       for f in openmp_flags(fs, os): argl.push(f)
@@ -2719,7 +3303,7 @@ fn main(fs: Fs, os: Os):
   # each part is kept (see split_build). VU_SPLIT=always splits any program, VU_SPLIT=off none.
   var split = false
   let smode = os.env("VU_SPLIT")
-  if not lib and not wasm and emit_c == "" and not san and not san_pool and not tsan and not profile and smode != "off":
+  if not lib and not wasm and emit_c == "" and not san and not san_pool and not tsan and not profile and pgo_runs.len == 0 and smode != "off":
     let pat = csrc.find("\n/* vu-parts */\n", 0)
     if pat >= 0 and (smode == "always" or csrc[pat..csrc.len].count("\n") >= 6000): split = true
   # VU_CACHE=dir keeps each binary under the SHA-256 of everything it's made from (the C, the C
@@ -2763,6 +3347,14 @@ fn main(fs: Fs, os: Os):
         code = os.run(ra) else 127
         clean_up(fs, work, temps)
         exit(code)
+  if pgo_runs.len > 0:
+    # (not kept in VU_CACHE: the binary depends on what the training runs did)
+    let why = pgo_build(fs, os, argl, cfile, out, work, pgo_runs)
+    clean_up(fs, work, temps)
+    if why != "":
+      eprint("vu: " + why)
+      exit(3)
+    exit(0)
   let cache = os.env("VU_CACHE")
   var key = ""
   var rc = -1
@@ -2811,7 +3403,92 @@ fn main(fs: Fs, os: Os):
   clean_up(fs, work, temps)
   exit(0)
 
+# vu build --pgo ARGS: profile-guided optimization. The program is built with counters, run once per
+# --pgo with those arguments (through sh, in the current folder, its standard output discarded and its
+# input empty unless the arguments redirect them), and
+# built again with what the runs counted: which branches go which way, which calls and loops are hot.
+# The C is the same, so the program does exactly what it did; only the C compiler's choices change.
+# (gcc: -fprofile-partial-training keeps the code the runs didn't reach optimized as usual.)
+fn pgo_build(fs: Fs, os: Os, argl: [Str], cfile: Str, out: Str, work: Str, runs: [Str]) -> Str:
+  let pdir = work + "/pgo"
+  fs.mkdir(pdir) else return "can't make a folder for the training runs' profiles"
+  let ver = os.output([argl[0] + "", "--version"]) else ""
+  let clang = ver.find("clang", 0) >= 0
+  var tool = ""
+  if clang:
+    tool = profdata_tool(fs, os, argl[0], ver)
+    if tool == "":
+      os.run(["rm", "-rf", pdir]) else 0   # (gcc's profile is in folders)
+      return "--pgo with clang needs llvm-profdata, which comes with LLVM (Debian and Ubuntu: apt install llvm)"
+  # (both builds make the same file from the same C file: gcc names a profile after them)
+  let bin = work + "/pgo-prog"
+  var gen: [Str] = []
+  var use: [Str] = []
+  for a in argl:
+    if a == cfile:
+      gen.push("-fprofile-generate=" + pdir)
+      gen.push("-fprofile-update=atomic")   # (counters shared by threads)
+      if clang: use.push("-fprofile-use=" + pdir + "/all.profdata")
+      else:
+        use.push("-fprofile-use=" + pdir)
+        use.push("-fprofile-partial-training")
+    if a == out:
+      gen.push(bin + "")
+      use.push(bin + "")
+    else:
+      gen.push(a + "")
+      use.push(a + "")
+  var why = ""
+  if (os.run(gen) else 127) != 0: why = "internal error: the C compiler rejected the generated code (built with counters for --pgo)"
+  # Each run has a time limit (VU_PGO_TIMEOUT seconds, default 600): past it the run and everything it
+  # started are stopped (its own process group: set -m), and the build stops.
+  var limit = int(os.env("VU_PGO_TIMEOUT")) else 600
+  if limit <= 0: limit = 600
+  let late = pdir + "/timed-out"
+  # (the shell's own notices about the job go nowhere; the run's errors still reach stderr, fd 3)
+  let watch = "exec 3>&2 2> /dev/null\nset -m\n{{ LLVM_PROFILE_FILE=" + shq(pdir + "/vu-%m.profraw") + " \"$0\" > /dev/null < /dev/null "
+  let watch_end = "\n}} 2>&3 &\np=$!\n( sleep \"$1\"; : > \"$2\"; kill -KILL -\"$p\" ) > /dev/null 2>&1 &\nw=$!\nwait \"$p\"; rc=$?\nkill -KILL -\"$w\" 2> /dev/null\nexit $rc\n"
+  for r in runs:
+    if why != "": break
+    # (an exit status the program gives, 1 for a linter's findings, is fine; not found or a signal isn't)
+    let rc = os.run(["sh", "-c", watch + r + watch_end, bin + "", "{limit}", late]) else 127
+    if fs.exists(late): why = "the training run --pgo \"" + r + "\" took more than {limit} s (VU_PGO_TIMEOUT)"
+    elif rc >= 126: why = "the training run --pgo \"" + r + "\" failed (exit status {rc})"
+  if why == "":
+    # (gcc puts its profile in a folder named as the program's path, inside pdir, or in pdir with
+    # the path in its name: it depends on the version)
+    let got = (os.output(["find", pdir, "-name", "*.gcda", "-o", "-name", "*.profraw"]) else "").strip()
+    if got == "": why = "the training runs wrote no profile: a run counts only if the program returns from main or calls exit()"
+  if why == "" and clang:
+    if (os.run(["sh", "-c", "\"$0\" merge -o \"$1/all.profdata\" \"$1\"/*.profraw", tool, pdir]) else 127) != 0: why = tool + " couldn't merge the training runs' profiles"
+  if why == "":
+    if (os.run(use) else 127) != 0: why = "internal error: the C compiler rejected the generated code (built with the --pgo profile)"
+    elif (os.run(["mv", "-f", bin, out + ""]) else 1) != 0: why = "can't write " + out
+  os.run(["rm", "-rf", pdir]) else 0   # (gcc's profile is in folders)
+  fs.remove(bin) else 0
+  return why
+
+# llvm-profdata for clang's profiles: the one next to clang (it must read what that clang writes),
+# Xcode's, or Debian's and Ubuntu's llvm-profdata-NN for clang NN
+fn profdata_tool(fs: Fs, os: Os, cc: Str, ver: Str) -> Str:
+  var cands: [Str] = []
+  let p = (os.output([cc, "-print-prog-name=llvm-profdata"]) else "").strip()
+  if p.find("/", 0) >= 0: cands.push(p)
+  if fs.exists("/System/Library/CoreServices/SystemVersion.plist"):
+    let x = (os.output(["xcrun", "-f", "llvm-profdata"]) else "").strip()
+    if x != "": cands.push(x)
+  let at = ver.find("clang version ", 0)
+  if at >= 0:
+    var e = at + 14
+    while e < ver.len and ver[e] >= '0' and ver[e] <= '9': e += 1
+    if e > at + 14: cands.push("llvm-profdata-" + ver[at + 14..e])
+  cands.push("llvm-profdata")
+  for c in cands:
+    if (os.output(["sh", "-c", "command -v \"$0\"", c]) else "").strip() != "": return c
+  return ""
+
 fn clean_up(fs: Fs, work: Str, files: [Str]):
   for f in files:
     if f != "": fs.remove(f) else 0
   fs.remove(work) else 0
+

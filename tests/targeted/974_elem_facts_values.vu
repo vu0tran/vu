@@ -1,0 +1,32 @@
+# attack: element ranges (every write into a list known): sums and products over them unchecked must match the checked results; lists written with unknown values, through &, or for var keep their checks
+# expect: output 102900 -46100 90000270 39789000 18000000126
+fn fill(var ys: [Int]):
+  for i in 0..ys.len:
+    ys[i] = i * 1000003
+
+fn main():
+  let n = 2000
+  var xs = [0] * n
+  for i in 0..n:
+    xs[i] = (i * 7919) % 10007 - 5000
+  var s = 0
+  for i in 0..n:
+    s += xs[i] * 7
+  var t = 0
+  for x in xs:
+    t -= x * 3 + 1
+  var ys = [5] * 10
+  fill(&ys)
+  var u = 0
+  for y in ys: u += y * 2
+  var zs: [Int] = []
+  for i in 0..50:
+    zs.push(i % 13 - 6)
+  zs.push(xs[7] * 100)
+  var w = 0
+  for z in zs: w += z * 1000
+  var vs = [1, 2, 3]
+  for var v in vs: v = v * 1000000007
+  var q = 0
+  for v in vs: q += v * 3
+  print("{s} {t} {u} {w} {q}")

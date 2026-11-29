@@ -1,0 +1,114 @@
+# attack: optional Int, Float, Bool and Byte kept in place instead of boxed: if var changing a field, a list element, a local and a var parameter through the binding; else with defaults, return and break; moves, swap, nil comparisons, JSON both ways, generics, own and var parameters, enum variants, maps, channels, Shared values and closures
+# expect: output 11 12 13 14 | 5 -1 7 | nil 3 | true false true | {"a":7,"f":null,"b":true,"y":255,"xs":[1,null,3]} 9 nil 2.5 | 4 8 nil | 30 | 6 1 | 2 | 5 7 | 42 | 100 | 3
+type R:
+  a: Int?
+  f: Float?
+  b: Bool?
+  y: Byte?
+  xs: [Int?]
+
+type Ev:
+  Got(n: Int?, w: Float?)
+  Gone
+
+fn bump(var o: Int?):
+  if var v = o: v += 1
+  else: o = 0
+
+fn pick(xs: [Int?], i: Int) -> Int?:
+  if i < xs.len:
+    if v = xs[i]: return v
+  return nil
+
+fn first[T](xs: [T], ok: fn(T) -> Bool) -> T?:
+  for x in xs:
+    if ok(x): return x
+  return nil
+
+fn take(own o: Int?) -> Int:
+  return (o else -1) + 0
+
+fn sum_to(xs: [Int?]) -> Int:
+  var s = 0
+  for x in xs:
+    let v = x else break
+    s += v
+  return s
+
+fn main() throws:
+  # if var through a field, a list element, a local, a var parameter
+  var r = R(10, nil, nil, nil, [nil, 5])
+  if var a = r.a: a += 1
+  var l: [Int?] = [11, nil]
+  if var e = l[0]: e += 1
+  var loc: Int? = 12
+  if var v = loc: v += 1
+  var p: Int? = 13
+  bump(&p)
+  var q: Int? = nil
+  bump(&q)
+  var out1: [Str] = []
+  out1.push("{r.a else 0}")
+  out1.push("{l[0] else 0}")
+  out1.push("{loc else 0}")
+  out1.push("{p else 0}")
+  # else, moves and swap
+  let m1 = pick(l, 5) else 5
+  let m2 = take(q) - 1
+  var s1: Int? = 7
+  var s2: Int? = nil
+  swap(&s1, &s2)
+  let moved = s2
+  var t2 = "nil"
+  if s1 == nil: t2 = "nil"
+  # nil comparisons
+  let c1 = l[1] == nil
+  let c2 = moved == nil
+  let c3 = r.f == nil and r.b == nil
+  # JSON
+  let j = to_json(R(7, nil, true, byte(255), [1, nil, 3]))
+  let back = from_json("{{\"a\":9,\"f\":2.5,\"xs\":[]}}", R)?
+  var bs = "nil"
+  if b = back.b: bs = "{b}"
+  # generics, channels, Shared, maps, enums
+  let g1 = first([3, 4, 5], fn(x) => x % 2 == 0) else 0
+  let g2 = first([1.5, 8.0], fn(x) => x > 2.0) else 0.0
+  let g3 = first([true], fn(x) => not x)
+  var g3s = "nil"
+  if g = g3: g3s = "{g}"
+  let ch: Chan[Int?] = chan(2)
+  ch.send(10)
+  ch.send(nil)
+  let ra = ch.recv()?
+  let rb = ch.recv()?
+  let ca = ra else 0
+  let cb = rb else 20
+  let sha: Int? = r.a else 0
+  let sh = share(sha)
+  var mp: {Str: Int?} = {}
+  mp["x"] = 6
+  mp["y"] = nil
+  let mx = mp["x"] else 0
+  let my = (mp["y"] else 1) + 0
+  let ev = Got(2, nil)
+  var en = 0
+  match ev:
+    Got(n, w): en = (n else 0) + int(w else 0.0)
+    Gone: en = -1
+  # closures capturing optionals, own parameters
+  let cap: Int? = 5
+  let f = fn(x: Int) => x + (cap else 0)
+  let k: Int? = 7
+  let kk = take(k)
+  # par loop filling optionals
+  var po: [Int?] = []
+  for i in 0..4: po.push(nil)
+  par for i in 0..4:
+    if i % 2 == 0: po[i] = i * 21
+  var pz = 0
+  for x in po:
+    if v = x: pz += v
+  var bo: Byte? = byte(3)
+  if var bb = bo: bb += 0
+  let sv = sh.value else 0
+  print("{out1[0]} {out1[1]} {out1[2]} {out1[3]} | {m1} {m2} {moved else 0} | {t2} {sum_to([1, 2, nil, 4])} | {c1} {c2} {c3} | {j} {back.a else 0} {bs} {back.f else 0.0} | {g1} {g2} {g3s} | {ca + cb} | {mx} {my} | {en} | {f(0)} {kk} | {pz} | {sv * 10 - 10} | {bo else 0}")

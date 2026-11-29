@@ -3537,6 +3537,410 @@ DYLD_INSERT_LIBRARIES; 300 us): the job 172.9 -> 131.0 s. The JS host's 67 ms be
 invocations and wasn't cut (ts/NOTES.md says why). The job's 176 outputs and 88 exit codes, --batch's,
 the probes, vtest and batch_test as before.
 
+## Round 35 (codegen): arithmetic and loops the compiler can prove
+
+Speed work on the C emitted for loops and arithmetic (compiler/c4_stmt.vu, "range proofs" and
+"loop versioning"), measured on an M1 Max shared with other jobs: instructions retired (minimum of
+5) and the median of 5 alternated wall runs, one thread (`OMP_NUM_THREADS=1`), against Rust 1.85 (Vu through Apple clang 21)
+`-C opt-level=3 -C target-cpu=native -C codegen-units=1` on the same algorithm (bench/*.rs; n-body's
+and mandelbrot's Rust written to match the Vu programs, mandelbrot with an inline MD5). Outputs
+identical in all three.
+
+| program | before | after | Rust |
+|---|---|---|---|
+| n-body 5e7 | 17.47G 2.11 s | 15.17G 1.86 s | 15.17G 1.86 s |
+| mandelbrot 8000 | 15.20G 3.43 s | 15.16G 3.43 s | 15.06G 3.38 s |
+| spectral-norm 5500 | 25.08G 1.97 s | 12.59G 1.24 s | 13.33G 1.21 s |
+| nsieve 13 | 4.11G 0.71 s | 3.00G 0.72 s | 3.59G 0.69 s |
+| fannkuch-redux 11 | 15.05G 2.09 s | 15.05G 2.08 s | 13.07G 2.18 s |
+| matrix multiply, flat lists, 1200 | 27.74G 1.45 s | 3.56G 0.31 s | 3.74G 0.30 s |
+| edit distance 10000 | 8.64G 0.60 s | 8.34G 0.59 s | 6.64G 0.55 s |
+| sums over an Int list | 2.82G 0.20 s | 2.05G 0.14 s | 1.03G 0.10 s |
+
+(the last two rows and the matrix multiply are new small programs, not in bench/; Collatz/trial
+division and byte transforms didn't change: 0.53 vs Rust 0.46 s, 0.46 vs 0.46 s.)
+
+- **Range proofs.** In a range loop, Int arithmetic whose operands' ranges are known is a plain C
+  operation (in 64 bits: an Int literal operand is cast first). Ranges come from literals, consts,
+  Byte reads, masks, the counter, Int variables the loop doesn't change and lengths of lists it
+  doesn't resize; a leaf whose range isn't fixed is boxed in [0, 2^k) or [-2^k, 2^k), checked once
+  before the loop (the hoisted copy; the box that proves the most, k from 56 down to 20). Ranges
+  flow through lets, if-branches (`if x < e` narrows x where the branch doesn't assign it), and into
+  functions with a tried copy, which get a copy for their arguments' ranges (fn_<name>__nc<n>).
+  Variables the loop assigns are supposed to stay in their box (checked on entry when declared
+  before the loop); a value outside it gives the variable up. spectral-norm's a(i, j) went from
+  25G to 12.6G instructions.
+- **Indexes.** xs[e] with e linear in the counter (i * n + j) is checked at its first and last
+  values, in 128 bits, inner parts first; xs[e] with e in [0, hi < 4096] or e = x % m (m steady)
+  is checked once against the length.
+- **Tried sums.** An Int changed only by += / -= in an innermost loop no longer stops the loop from
+  being tried: the tried copy adds without checks and keeps the largest |term|; |start| + terms *
+  largest past INT64_MAX reruns the loop checked, so an overflowing partial sum still stops at its
+  line. The C compiler vectorizes the sum.
+- **for x in xs** over a list of numbers that the body doesn't name runs as an index loop, so all
+  of the above apply.
+- **Steps.** `for i in a..b by s` counts its passes instead of testing an overflow on each step
+  (nsieve 3.09G -> 3.00G).
+- **Length specialization.** When every function returning [T] returns literals of one length L,
+  a function looping over a [T] parameter it doesn't resize starts with `if (p.len == L)` and calls a
+  copy where the length is the constant L, which the C compiler unrolls (n-body: what Rust gets
+  from seeing the Vec's length).
+
+Tried and dropped: an OR of the terms' sizes instead of a max in tried sums (one instruction less a
+term; the loop around it vectorized worse, 2.05G -> 2.63G); restrict-qualified data pointers in
+fannkuch's copy loop (no change); a function-level `__builtin_unreachable` length hint for n-body
+(clang merged the copies: no change; a real copy with the constant was needed).
+
+Where Rust and Vu now meet the machine: spectral-norm is bound by its divisions (both do one
+`fdiv` per element; Vu retires fewer instructions), mandelbrot by its multiply-add chain, nsieve by
+memory (80 MB of flags; a C sieve with one bit per flag ran 1.5 times as fast, which would take a
+bit-packed [Bool], a layout change). Vu still loses where list elements' ranges are unknown (edit
+distance's `prev[j] + 1`, sums: Rust's wrapping adds need no bound) and in while loops (Collatz).
+
+Attack rounds. 1: targeted 950-956 (boxes failing, negative and truncating / and %, shifts to 64,
+zero divisors, changed variables, nested counters near the Int limit); run_loops seeds 300-599 found
+**a real bug**: proven operations on two Int literals were done in C int (7 >> 35, 100000 * 100000;
+seed 426, now test 960). 2: targeted 957-968 (affine indexes past the end on the last pass, an
+overflowing product whose sum wraps back into range, carried PRNG and MD5 state, small and mod
+indexes on short lists): found an index proof whose imprecise top (g in [0, 63] where the branch
+only gives [0, 15]) made the hoisted copy never run (fixed by narrowing; small-range index proofs
+capped at 4096). 3: tests 969-973 (partial sums that overflow and wrap back, terms too large for
+the bound, for-in loops with break and continue, a specialized function on lists of other lengths):
+found the specialized copy adding a frame with line 0 to backtraces (the dispatch now comes before
+the function's frame). 4: 1,000 random range-proof programs (scratch generator: carried variables in
+masks and mods, affine indexes, literals near the limits; versioned vs `VU_NO_VERSIONING=1`) and
+run_loops seeds 0-1299: found nothing. All targeted tests (845), the profile (12) and debug (37)
+suites pass on this Mac; CI on the branch. The compiler's front end on itself: 241 -> 248 ms.
+
+## Round 36 (codegen): what a function's lists hold
+
+Same machine, measurements and Rust as round 35.
+
+- **Element ranges.** Within a function, a list declared once as `[c, ...] * n` or a literal of Int
+  literals, whose every later write (`xs[i] = e`, `xs.push(e)`) has a range known without boxes,
+  holds only values in the hull of those ranges (passing it with `&`, reassigning it, `for var`,
+  compound writes or other changing methods give that up). Reads of it then have that range: a sum
+  over it is checked once before the loop (vaccum, which now also follows lets and products by a
+  literal), and arithmetic on its elements gets range proofs. `x % m` with m known nonzero is in
+  (-|m|, |m|) whatever x is. Int-list sums: 2.05G -> 1.03G instructions, 0.14 s -> 0.11 s (Rust
+  1.03G, 0.11 s).
+- **Length specialization from variables.** A struct-list literal given to a variable
+  (`var qs = [Q(...), ...]`) counts as a length of its type, as returned literals did.
+
+Looked at and not done: range proofs for while loops (flow-sensitive joins, narrowing by the loop's
+condition). The measured while loops don't need them: Collatz's `3 * x + 1` is unbounded, trial
+division's `d * d <= p` isn't a comparison the narrowing reads, and fannkuch's `lo += 1` / `hi -= 1`
+checks are already removed by clang (removing them by hand changed nothing). Edit distance's
+`prev[j] + 1`: the rows are written with values that grow by one a row, which needs an induction
+across loops, not a range of what is written.
+
+Attack rounds. 1: targeted 974 (sums and products over lists with known element ranges; lists
+written through &, with unknown pushes, or for var keeping their checks), 975 (elements known to be
+below 2^62 whose sum still overflows): found nothing. 2: 976 (a length-specialized function on
+longer, shorter and emptied lists): found nothing. All targeted tests (847 before 976), run_loops
+seeds 1300-1599 and 200 random range-proof programs pass.
+
+## Round 37 (codegen): what integration found (branch speed-all)
+
+speed-all merges main, speed-codegen, speed-memory, speed-runtime, speed-build and speed-design.
+Combining them turned up interactions that none of the branches showed on its own. Fixed in this
+round:
+
+- **Loop copies against inlining.** A loop copied for one proven addition doubled k-nucleotide's map
+  lookup, and clang stopped inlining it (17.4G -> 19.5G instructions). A loop that does heavier work
+  is now copied only when it's versioned for another reason.
+- **A false sanitizer report.** Under gcc's AddressSanitizer, a whole-unrolled loop (speed-build's
+  pragma) that inlines runtime's map lookup reported a stack-use-after-scope that isn't one:
+  targeted 148 failed in CI on Linux x86-64 only, which a bisection in CI, one job per merge, pinned
+  on the two together. The pragma is now `VU_UNROLL16`, off under AddressSanitizer.
+  `spec_clean` used to reject the pragma, which threw away every tried copy holding an unrolled
+  loop; with that fixed, mandelbrot 8000 went from 15.12G to 12.96G instructions (Rust 15.05G).
+- **Struct-of-arrays lost.** The `for x in xs` rewrite didn't record the list's type for design's
+  struct-of-arrays pass, which then didn't split the list: soa2 2.88G -> 1.80G.
+- **Compile time.** The range proofs' box search on every loop made vtsc's check 52% slower
+  (7.49G -> 11.37G instructions). The search now runs only when the narrowest box proves more than
+  the widest, and the rewritten for-in loops aren't copied for their own index: 7.72G.
+  `tests/run_cli.sh` checks that a 300-function program of loops takes at most 3 times its
+  unversioned front-end time (1.9x now; the slow version was 5.1x).
+- **Closure calls.** Loops that call function values are now versioned, and `for p in ps` over
+  plain structs became an index loop. With design's closure copies: hof 0.24 s -> 0.09 s (Rust
+  0.09 s), hof2 0.50 s -> 0.43 s (Rust 0.32 s).
+- **Struct arguments of closures.** A closure taking a small plain struct (at most 8 fields) copies
+  it into a const local at entry instead of reading its fields through a pointer:
+  hof2 0.42 s -> 0.32 s (Rust 0.30 s).
+- **Push fusion.** `for i in a..b: xs.push(e)` (after at most three lets) reserves once and stores
+  in place: revcomp 0.843G -> 0.623G instructions (Rust 0.65G).
+
+Left open:
+- spectral-norm on Linux ARM64. On aarch64, gcc doesn't vectorize the proven loop: NEON has no
+  64-bit integer multiply, and clang works around that with scalar multiplies. Measured on the M1
+  with Homebrew gcc 14: the same C takes 15.76G instructions with gcc and 12.59G with clang.
+- design's own soa regression (2.04G on speed-design against 1.07G on main).
+- hof2's sum over a closure that returns a product, which needs a tried copy of a known closure.
+- par loops need nothing more: the counter of design's chunk function is the counter of a
+  versioned loop, so the range proofs reach the inner loop. On the M1 with clang, spectral-norm
+  takes 12.59G par and 12.58G sequential; the gap measured on Linux is gcc's vectorization.
+
+## Round 38 (codegen): Int arithmetic in double, and what the bisections found (branch speed-all)
+
+- **float() of proven Int arithmetic in double.** When the range proofs show that every part of an
+  Int expression stays within ±2^53 (so double arithmetic is exact), and any division is of a
+  nonnegative value by a power of two (a truncated exact quotient), `float(e)` computes `e` in double.
+  spectral-norm's `1.0 / float((i + j) * (i + j + 1) / 2 + i + 1)` then vectorizes where 64-bit
+  integer multiplies don't (NEON, and x86 before AVX-512). spectral-norm 5500 on the M1, same output:
+  clang 12.59G -> 9.11G instructions (Rust 13.33G), Homebrew gcc 14 15.76G -> 10.92G. Targeted 982
+  checks the boundary cases: a product just past 2^53 and a division by 3 stay in Int, and so does
+  a dividend that may be negative.
+- **grid: `x % m` through a let, and indexes whose proof needs a box.** `let l = (j + n - 1) % n`
+  then `row[l]` is now proven like `row[(j + n - 1) % n]` (x >= 0 and m steady: l is in [0, m - 1],
+  checked once as `m >= 1 && m <= row.len`). Index proofs that relied on a box (here n >= 1) used to
+  be dropped; the box's check now joins the guard. grid (2000 x 2000, 40 steps): 6.09G -> 5.29G
+  instructions (Rust 7.25G); every index check in the step function is gone.
+- **Fused pushes are tried.** A push the loop made room for stores into that room and the length
+  grows after the loop, so a failed try can rerun checked and store the same elements again. An
+  elementwise `c.push(a[i] + b[i] * 3 + r)` over unknown values: 118.7M -> 103.6M instructions.
+  It isn't tried when the body divides by a variable (no vectorizing then, and unvectorized the
+  deferred checks cost more: grid's blur 5.29G -> 6.42G if tried).
+- **argmax indexes.** `xs[b]` where the loop only ever sets `b = i` (best_by's
+  `if better(xs[i], xs[b]): b = i`) is read unchecked when b's value before the loop and the
+  counter's range are both in range. hof2: 2.03G -> 1.87G instructions (Rust 1.46G).
+- Attack tests 983-986: the let form with a list longer and shorter than m, a negative x (not
+  proven), a fused push that overflows partway (the rerun stops at the first overflow), argmax with
+  a start past the end, b also set otherwise (not proven), a stepped loop and `..=`.
+- **Bisections.** design's soa going from 1.07G to 2.04G comes from runtime's `always_inline` on
+  `vu_push_L_Float` meeting design's struct-of-arrays lists: the C of `vu_main` is identical on
+  speed-design and speed-all, and with only `always_inline` removed from the speed-all C, clang
+  vectorizes the steps loop again (2.04G -> 0.785G). fasta's rise from 1.93G to 2.40G has two steps:
+  the first (1.915G -> 2.240G) comes with runtime's merge (efe388f4 -> 0e6521d5), and the second
+  (+0.16G) with this branch's 3606dff7, which only changed the copies of one small loop. That second
+  step is a clang code-layout effect, and wall time is the same or better.
+- **rows needs no codegen work.** In the machine code (clang, arm64), the build loop's `byte()`, `%`
+  and shift checks are folded away. In the scan loop, `p % 8` is a single `and`, and the Int32 check
+  on `hits += 1` costs three instructions on a path taken one pass in 16.
+
+## Round 35: memory, ownership and layout (branch speed-memory)
+
+Measured on a shared 10-core M1 Mac (four agents at work, so wall times are medians of 5 to 9
+alternated runs and instructions retired, from `/usr/bin/time -l`, are the steadier number; max RSS
+from the same). `bench/mem/run.sh` runs each Vu program against a Rust twin (std only: Box,
+Option<Box>, Vec, Box<dyn Trait>), checks the outputs match, and prints all three.
+
+| benchmark | Vu before | Vu after | Rust |
+|---|---|---|---|
+| bt (binary-trees 18) | 0.61 s, 4.61G, 17.5 MB | 0.26 s, 3.12G, 17.5 MB | 1.79 s, 30.3G, 17.7 MB (arena: 0.23 s, 2.90G) |
+| bt at 20 (compare.sh's size) | 2.85 s, 20.6G, 65.6 MB | 1.17 s, 14.0G, 65.7 MB | 7.89 s, 136G (arena: 1.05 s, 13.0G, 53.7 MB) |
+| btp (the same, depths in a par loop) | 0.26 s, 9.47G | 0.08-0.09 s, 4.06G, 29 MB | 0.51-0.52 s, 30.3G (thread per depth) |
+| bst (200,000 keys, 5 rounds) | 0.42G, 7.0 MB | 0.41G, 5.6 MB | 0.78G, 7.1 MB (wall equal: memory latency) |
+| rows (2,000,000 mixed-field records) | 0.496G, 79.0 MB | 0.441G, 48.8 MB | 0.392G, 48.9 MB (wall equal) |
+| memo (3,000,000-slot [Int?]) | 0.07 s, 0.386G, 70.4 MB | 0.05 s, 0.314G, 49.3 MB | 0.04-0.05 s, 0.281G, 49.4 MB |
+| rays (nearest hit as Hit?) | 0.31 s, 5.24G | 0.28 s, 4.51G | 0.28-0.29 s, 4.84G |
+| shapes ([Shape] interface values) | 0.12 s, 1.91G | 0.04-0.06 s, 0.555G | 0.12-0.13 s, 1.92G |
+| clos (own fn closures in a list) | 0.11 s, 1.88G | 0.09 s, 1.54G | 0.10 s, 1.87G |
+| expr (enum trees built, folded, evaluated) | 0.32 s, 1.52G | 0.21 s, 1.19G | 0.59 s, 6.70G |
+| llist, recs | 0.43G, 2.97G | 0.43G, 2.98G | 1.76G, 7.06G |
+| grid ([[Int]] rebuilt) | 7.26G | 7.27G | 7.24G (wall equal within noise) |
+| points (plain structs, sort by key) | 0.20 s, 1.25G, 94.6 MB | the same | 0.10 s, 0.92G, 71.9 MB |
+
+At the hardware's limit for both, by the evidence here: bst (Vu retires half Rust's instructions and
+takes the same time: random tree lookups wait on memory), rows, memo and rays (the same wall time
+with 10-15% more or fewer instructions: a scan of 48-49 MB, or float arithmetic, either way), grid
+(the same instructions and time: the loop's arithmetic, agent 1's area, not memory).
+
+Kept, each its own commit:
+- **Regions** (the largest win). A call that can reach no node made before it (it can't fail, its
+  var and own parameters take plain values, what it borrows has nowhere to keep a node, and it can't
+  start a par loop or a task) and whose result is a tree of one node type is run with a region on for
+  that type when its result is only lent (`check(make(d))`) or bound by a `let` the rest of the block
+  only reads: its nodes are carved in order from 64 KB chunks of their own, and the drop gives the
+  chunks back at once instead of visiting every node. Sound because every node such a call makes is in
+  its result or freed before it returns (onto the region's own list), and the value isn't changed
+  until its drop; a path that moves the let anyway drops it node by node as before. Per thread; not
+  in programs with tasks (a task waiting inside the call would let another allocate into the region).
+  bt 0.42 -> 0.31 s, btp 0.13 -> 0.08 s, expr 0.32 -> 0.21 s.
+- **Drops nest by the stack pointer.** Freeing a node, a list of owned values or an interface value
+  counted its nesting in a thread-local, a store and a reload on every level; now the outermost drop
+  notes how far the stack may go (64 KB) and nested ones compare the stack pointer (asm on x86-64
+  and ARM64; WebAssembly and other CPUs keep the counter). bt 0.61 -> 0.42 s.
+- **Nodes carved at 8-byte alignment**, not 16: a 24-byte node takes 24 (bst's RSS 7.0 -> 5.5 MB).
+- **Struct and variant fields laid out by alignment** (8, 4, 1), as Rust does; read, built, printed
+  and decoded by name as before (from_json's decoders built structs by position: now by name).
+- **Optionals of plain values kept in place** (`{v, has}`): Int, Float, Bool, Byte first, then plain
+  structs and enums (defined first in the C, each followed by its optional). `if var` binds a pointer
+  into the optional itself.
+- **Interface values' and owning closures' contents from the free lists by size** (vu_lalloc), freed
+  by their drop, instead of malloc and free.
+- **Par workers keep the nodes they made and freed.** A thread gave its free list to the shared pool
+  every 4,096 frees, so a worker dropping its own tree gave it away and took it back 1,024 nodes at a
+  time under a mutex; now it gives only what it holds beyond what it owns (counted on slow paths).
+  And all free lists and the drop floor are one thread-local (one `_tlv_get_addr` per level on macOS).
+
+- **Boxing copies.** A function whose result is boxed where it's called (`Tree(make(d - 1), ...)`)
+  gets a copy that takes its node first and stores its result into it, and those calls go to it, as
+  Rust's return slot: a tree is then laid out parent before children, the order it's read in. bt 20
+  1.42 -> 1.17 s.
+
+- **The tree-sum rule.** A sum of small constants and a function's own results over a borrowed
+  tree's distinct links can't overflow: the tree is owned, so each node is counted once, and fewer
+  than 2^60 nodes fit in memory, so with constants of at most 7 the sum stays under 2^63. Such adds
+  (binary-trees' `n += check(l)`) aren't checked; a sum of the nodes' values, a child summed twice, a
+  constant of 8, a loop, or recursion into a node built in the call keeps the check (targeted 843
+  panics with an overflow as before; 844 checks the counts; 845: a node can't be in two places). The
+  proof is `tree_sum_unchecked` in c5_build.vu, called once per function; it marks the adds in
+  plain_idx, which s_assign already reads. bt 20: 1.17 -> 1.06 s, 13.96G -> 12.74G (Rust arena 1.04 s,
+  12.95G: 2% apart, at sizes up to 16 the same time); bt 18 0.26 -> 0.25 s (2.85G), btp 0.08 -> 0.07 s (3.79G).
+
+What was left of bt 20's gap to the Rust arena (1.17 against 1.04 s), measured by editing the C: the
+overflow check on `n += check(l)` (twice a node) is all of it (without it 1.06 s, 12.7G); the check on
+`d - 1` costs nothing measurable (13.95G -> 13.80G, the same time); the region tests in each allocation
+(is a region on, has it a freed node) are 1.8G instructions and no time (1.06 -> 1.05 s), so they stay.
+Why the compiler can't drop the sum's check: `check` returns a sum of constants and its own results,
+and nothing bounds an Int result. It could be proved: a tree is owned and acyclic, so a recursion over
+its children visits each node once, the calls are at most the nodes alive (under 2^60), and the sum is
+at most that times the largest constant. That's the codegen side's to decide.
+
+Measured and not built, on this M1 (prototypes in C, outputs identical): a bit per [Bool] made
+nsieve 13 slower (Vu's C 0.72 -> 0.84 s; plain C 0.81 -> 0.89 s; RSS 138 -> 14 MB): clearing a bit is
+a load, mask and store, and for small primes those chain on one word, while 82 MB of bytes streams
+fast here. Columns per field for rows (structure of arrays): 0.19 -> 0.18 s, as rows reads 1 GB in
+all, 15 ms of this machine's bandwidth. 32-bit index nodes for binary-trees: the same time and
+instructions as 16-byte pointer nodes (0.96 s, 8.46G each).
+
+Tried and not kept: freeing trees lazily (a drop pushes the root on a stack, and each allocation pops a
+dead node and pushes its children): bt 0.42 -> 0.35 s, but regions do better where they apply and it
+would hold a dead tree's other contents (strings, lists) until its nodes are reused; freeing a tree by rotation instead of recursion (-16% instructions, +25% wall);
+threading the free-list head through the drop's recursion (-8% instructions, wall the same); a free
+stack (an array of pointers) instead of a linked free list (+18% instructions, slower); carving every
+node fresh (page faults: slower). Counting own nodes including the ones taken from the pool made RSS
+creep in tests/memory/node_par (4.8 -> 5.3 MB over 6,000 rounds); counting net (taken less given)
+doesn't (4.82 MB, as before).
+
+Not mine to change, found while measuring: `sort(key:)` on a list of structs (a bottom-up merge sort
+moving elements with memcpy and comparing through a function pointer) is most of points' gap to
+Rust; and on macOS the clos benchmark's max RSS is 100 MB against Rust's 12 (not the closures: a
+malloc counter shows nothing outstanding; at 150,000 closures it doesn't happen; cause not found).
+
+Attack round 4 (regions): 837 (nested regions, a builder that frees and lends its own trees, a
+borrower building the same type meanwhile, optional and enum results, a 300,000-long chain), 838
+(own, var, closure, generic and failing builders get none), 839 (let regions left by return, break,
+continue; lets moved on some path, returned, captured), 840 (regions on par workers at once, builders
+with a par loop inside or a function value get none): nothing found, under ASan with the pool
+allocator (released chunks poisoned) and plain builds; TSan runs in CI. My own mistake, found by CI: 837
+first had a 3,000,000-long chain, whose recursive count overflowed the stack under ASan on Linux.
+
+Attack rounds. 1: targeted 827-830 (a 2,000,000-node chain freed on a task's 8 MB stack, a chain
+freed 200,000 calls deep, a list of long chains, a left-leaning tree), 831 (mixed-field layout through
+every way a struct is built and read): found nothing; my mistakes were in expected values (computed
+again with the main branch's compiler). 2: 832 and 834 (in-place optionals through if var on fields,
+elements, map values and var parameters; else; moves; swap; JSON; generics; channels; Shared; par):
+nothing. 3: 833 (interface payloads of 8 to 88 bytes across tasks), 835 (par workers keeping their
+trees while main frees others), 836 (closures): nothing. tests/memory's programs, made to print max
+RSS on macOS (they read /proc), stayed flat. Each round ran the matching targeted tests (under ASan,
+UBSan and the pool allocator) and CI on the branch; the full gate wasn't run (Linux only, shared
+machine). Linux speed not measured.
+
+### `vu build --pgo`: profile-guided builds
+
+`vu build FILE.vu --pgo "ARGS"` (repeatable) builds the program with counters
+(`-fprofile-generate`, `-fprofile-update=atomic` for threads), runs it once per `--pgo` with those
+arguments (through `sh` in the current folder, standard output discarded, so the arguments may hold
+their own redirections), and builds it again with the profile: clang's merged by `llvm-profdata`
+(the one clang names, Xcode's, `llvm-profdata-NN` or `llvm-profdata`), gcc's with
+`-fprofile-partial-training` (code the runs didn't reach stays optimized as usual). The C is the
+same, so the program behaves the same. A training run killed by a signal, or not found (status 126
+and up), stops the build; any other status is fine (a linter's 1). Not with `--debug`, `--profile`,
+the sanitizers, `--wasm` or `--lib`; the build is one C file (not split) and isn't kept in VU_CACHE.
+
+Measured (macOS arm64, Apple clang 21, instructions retired by `/usr/bin/time -l`, median of 5-7
+alternated runs on a machine other sessions loaded; wall is the median too), on inputs that weren't
+trained on: the compiler built with `--pgo "check ts/vlint.vu" --pgo "check knip/vknip.vu"`,
+checking itself 2.048 -> 1.665 G (-18.7%), 0.220 -> 0.191 s; checking golint/main.vu 4.556 -> 3.718 G
+(-18.4%), 0.511 -> 0.458 s; emitting vtsc's C 7.49 -> 6.26 G (-16.4%), 0.84 -> 0.75 s; binary 3.41 ->
+2.79 MB. vlint trained on ts/vtests, on ts/probes with one thread: 0.810 -> 0.718 G (-11.4%), 0.089 ->
+0.085 s; 14.2 -> 11.9 MB. Every output identical. Building takes longer: the compiler 83 s against
+37 s for one C file (two compiles and the runs), vlint 215 s against 167 s. On the six benchmark
+programs PGO doesn't pay: trained on smaller inputs, binary-trees +8.2% instructions, nsieve +18%,
+spectral-norm -8.7%, mandelbrot -4.1%, the rest within 1% (and the same when trained on the measured
+inputs), so it stays a choice, not the default. Also measured, not changed: `-fno-stack-protector`,
+`-fomit-frame-pointer`, `-fno-asynchronous-unwind-tables`, `-funroll-loops` and `-O2` change the
+benchmarks by under 1% (instructions) on this Mac, except -O2 fannkuch +1.6% and
+`-fomit-frame-pointer` binary-trees -4.5% instructions at the same time; gcc-14 instead of clang:
+binary-trees -39% (it inlines the recursion), spectral-norm +69%, nsieve +21%, fannkuch +10%, the
+compiler +14%.
+
+The releases use it: `packaging/release.sh` builds the compiler again with `--pgo` (checking vlint,
+vknip and vgolint's sources), keeps it only if its C is the seed's, and checks it runs a program;
+`packaging/tools/build.sh` builds vlint trained on ts/vtests. A macOS run of release.sh (armv8-a):
+the released compiler checking itself 2.041 -> 1.654 G (-18.9%), 0.202 -> 0.176 s, checking vtsc
+7.44 -> 6.22 G (-16.3%); the script took 162 s. Linux not run here (CI's release job runs it).
+`VU_PGO=1 compiler/build.sh` installs a profile-guided compiler (trained on checking vuc.vu alone:
+golint/main.vu checked with 17.9% fewer instructions, vtsc 15.5%); it isn't the default because the
+build took 102 s against 59 s (one run each, loaded machine).
+vjq is released profile-guided too, trained on jq's jq.test: man.test 7.44 -> 5.48 G (-26.4%), 0.54 ->
+0.41 s; `.` on 22 MB of generated JSON 4.47 -> 3.59 G (-19.7%), 0.35 -> 0.30 s; a select and join over
+it -13.8%; the five suites' results the same, and the packaged binary passes smoke.sh. Its build
+takes 17 s against 6 s.
+vsc too, trained on checking tests/*.sh (macOS: Homebrew's gcc-14, as its release build uses): the
+other scripts in the repository 0.264 -> 0.231 G (-12.5%), same output; smoke.sh passes. Its build
+takes 92 s against 9 s for the split one.
+And vgolint, trained on linting golint/tools: on a copy of Go 1.x's encoding packages 3.08 -> 2.62 G
+(-15.0%), 0.219 -> 0.187 s; with one job 2.64 -> 2.27 G (-13.8%); smoke.sh passes; 86 s to build
+against 11 s split. (On this Mac the packaging check that macOS binaries link only libSystem fails
+for vlint and vgolint before and after: Homebrew's libomp is installed here, so par loops link it.)
+
+### List literals: one reservation, the length set last
+
+A list literal `[a, b, c]` was a push per element; it's now room for all of them at once
+(`vu_litres`: the capacity the pushes would have reached, 4 elements at first and doubled, so the
+same buffer sizes come from the free lists), the elements stored in order, and the length set at the
+end. The C compiler then knows
+the list's length: in n-body, clang (macOS) didn't inline the five pushes (cost 340 against a
+threshold of 325), so it never learned there were five bodies; now it unrolls advance's loops over
+them. n-body 50M: 17.47 -> 15.17 G instructions (-13.2%), 2.09 -> 1.84 s; the other five benchmarks
+within 0.1%. gcc-14 on the same C: -4.1%. (Raising clang's inline threshold to 400 did the same for
+n-body, but only by accident, and made the compiler's binary 8% bigger.) Test 827 (Str, nested lists,
+structs owning Strs, Bools, optionals, calls that build lists inside a literal, pushes past the exact
+capacity, a literal in a loop): passes, ASan/UBSan/LSan clean, C audit clean.
+
+Found by measuring the compiler: the first version reserved exactly the literal's length, and the
+compiler then checked itself with 13% more instructions (a one-Bool list is a 1-byte buffer, which
+the free lists don't keep, so malloc and free each time; `[i, 2]` then pushed reallocated at once):
+a loop making `[i, 2]` (then a push), `["a", "b"]` and `[true]` took 1.23 G before, 2.03 G with
+that, and 0.53 G now (-57%); the compiler checking itself 2.049 -> 1.985 G (-3.1%).
+
+### Release builds without stack canaries; C compiler flags measured on Linux
+
+`bench/cflags.py` (run on CI's Linux runners by bench-cflags.yml: Ubuntu 24.04, gcc 13.3, clang 18.1,
+4 vCPUs, `perf stat -e instructions:u`, median of 5 alternated runs) built the six benchmarks' C and
+the compiler's own with each flag alone. On ARM64 (Neoverse-N2), against the current flags:
+`-fno-stack-protector` (Ubuntu's gcc defaults to `-fstack-protector-strong`): the compiler checking
+itself 2.171 -> 2.061 G (-5.1%), 0.418 -> 0.402 s; checking vlint.vu -4.4%, -2.9% time; the six
+benchmarks within 1% (instructions unchanged). `-fno-stack-clash-protection` alone: nothing;
+`-U_FORTIFY_SOURCE`: -2.2% but a 7% bigger binary; `-fno-plt`, `-no-pie`: -1 to -1.5% (PIE kept:
+Rust's binaries are PIE too). So release builds pass `-fno-stack-protector` (Vu checks every index;
+Rust's release builds have no canaries either) and keep the stack-clash probes (Rust has those).
+`-fno-wrapv`: nsieve -22 to -29% instructions with gcc (its `for j in a..m by i` loop: with wrapping
+defined, gcc keeps the overflow check of every step), the rest unchanged; not taken (the same can be
+had in the loop's C, and dropping -fwrapv would make any signed overflow in the runtime undefined).
+
+clang against gcc on Linux, the same C: the compiler checking itself -14.6% time (ARM) and -10.6%
+(x86), n-body -24% / -8%, spectral-norm -14% (ARM) but +91% (x86), binary-trees +45% / +48% (gcc
+inlines the recursion), fannkuch +9% (ARM). No default changes. Profile-guided, the compiler: gcc
+-10.5% time, clang -23.1% (ARM); vlint on ts/probes (one thread): gcc -11.5%, clang +1.4%; vjq
+man.test: gcc -19.6%, clang -19.0%. The shipped tools stay on gcc.
+The released compiler on Linux is built profile-guided with clang (the release workflow installs
+clang and llvm in its Ubuntu 22.04 container and sets VU_PGO_CC=clang; release.sh falls back to gcc
+if that fails). Checked here only on macOS (with Homebrew's clang 19 as VU_PGO_CC: built, C equal
+to the seed, runs a program); the Linux job runs at the next release.
+
+Like with like, PGO on both (macOS, trained on the same smaller inputs; Rust with -C lto=fat,
+codegen-units=1, target-cpu=native; instructions): Vu plain / Vu PGO / Rust plain / Rust PGO,
+binary-trees 20.6 / 22.3 / 130.9 / 130.9 G, n-body 15.2 / 17.5 / 8.3 / 18.1 G, spectral-norm 53.1 /
+48.6 / 28.2 / 46.2 G, nsieve 4.12 / 4.88 / 3.59 / 4.01 G, fannkuch 15.1 / 14.9 / 13.3 / 12.5 G,
+mandelbrot 15.2 / 14.6 / 14.6 / 15.0 G. PGO hurts both languages' n-body (it undoes the unrolling)
+and Vu's nsieve and binary-trees; the benchmarks are compared without it.
+
+
+
 ## Round 35: language semantics that let the compiler do less work
 
 What Vu's semantics allow that Rust's make hard, tried one at a time against Rust twins in
@@ -3660,146 +4064,6 @@ found nothing.
   global state), so calls on constants could be folded, but the benchmarks and most programs read
   their inputs; Rust's `const fn` covers the table-building case. Not measured.
 
-**Struct-of-arrays, second version: one value, hot and cold fields, chosen by measuring.** The first
-version split each list into several variables, so a list couldn't be returned, kept in a map or a
-list, or passed across modules, and it split all fields or none. Now the first pass records every
-expression's type, and the rewrite replaces the type `[P]` everywhere with `P_soa`, a struct holding
-a list per hot field and one `[P_cold]` of the rest: a split list is one value again, so whatever a
-value can do (returned, moved, stored in structs, lists, maps, optionals, closures) needs no rewriting
-at all, and only the places that look at elements are rewritten. A for loop's `x.f` reads go straight
-to the part (`e.f[i]`), with no index check where the loop's counter runs over the list's own length
-(the parts' lengths are equal by construction, and the program can't name them). Which layout: each
-loop costs, per element, the bytes of the parts it reads plus 4 bytes for each further stream of
-memory (from `soa_all`), a loop is weighted 4x per level of nesting, and a loop with branches costs
-the whole struct in any layout (the memory branch's finding, measured again here). The cheapest of a
-list per field and hot/cold (hot: the fields of the loops that read at most half of them) is kept
-when it is under 85% of one list's cost. `bench/design/layouts.sh` builds every layout of a program:
-
-| (1M elements unless noted) | one list | per field | hot/cold | chosen | Rust `Vec<P>` | Rust by hand |
-|---|---|---|---|---|---|---|
-| `soa_hc` (16 fields, 500k; a loop on 2, a pass on all) | 0.79 s | 0.21 s | 0.12 s | **0.12 s** (hot/cold) | 0.66 s | 0.12 s (hot/cold) |
-| `soa_branchy` (3 of 8 fields, 2M, branches) | 0.26 s | 0.28 s | 0.26 s | **0.26 s** (one list) | 0.23 s | |
-| `soa2` (particles) | 0.44 s | 0.23 s | 0.27 s | **0.23 s** (per field) | 0.47 s | 0.25 s |
-| `soa_all` (8 of 8 fields) | 0.36 s | 0.42 s | 0.36 s | **0.36 s** (one list) | 0.30 s | |
-
-The first pass recording types costs 25-50 ms of front end on the compiler's own 26,000 lines (it has
-plain structs; programs without one record nothing), against 40 s of C compiling. Attack rounds: (1)
-all 837 targeted tests built with `VU_SOA=full` (every list that can be split is, whether it pays or
-not): 837 passed; (2) values (targeted 1017: returned, in a map, a list of lists, an optional, moved,
-by var, a closure) and hot/cold (1018: cold Bool and Byte fields, writes through elements, whole
-elements stored, push/pop/truncate) under each forced layout: found that a par loop's elements were
-generated without recording their list's type, so the rewrite changed the list's type and missed the
-access (a compile error, never a wrong program); the par path records it now, and any variable of a
-`[P]` type used where the first pass recorded no type rules `P` out. A par loop indexing a `[P]` now
-keeps `P` as one list (the rewritten `ps.x[i]` isn't a variable's element, which is what rule 6 lets
-a par iteration own).
-
-**Appending without a temporary (`s += a + b + c`, `s += "...{x}..."`).** A `+` chain was already one
-new string with its length reserved once; appended with `+=`, that string was then copied onto `s`
-and freed. Now each piece goes onto `s` itself, after one reserve, when the right side doesn't name
-`s`'s variable (it would see `s` change while it's read) and has no `?` or `else` (a failure would
-leave `s` with part of it appended). `bench/design/strbuild` (2M lines of three names and three
-separators): 0.95 G instructions -> 0.70 G; Rust with `out += &format!(...)` 5.18 G (format! is
-the cost), Rust pushing each piece with `push_str`/`push` 0.42 G. Attack round (targeted 1019): a right
-side reading `s` itself, a struct field appended from its other field, `?` inside a function
-changing a var parameter (left unchanged on failure), format specs and literal braces: found nothing.
-Touches s_assign in c4_stmt.vu (the `+=` of a Str), not its loop code.
-
-**Split pieces as views when passed to a read-only parameter.** `row(line.split(","))`, where `row`
-takes a read-only `[Str]`, makes the list of views (no copies of the pieces): the list lives only for
-the call and the callee can't keep it, and nothing else in the call may name `line` (another
-argument could change it, passed with `&`). `bench/design/csv_args` (csv with each line's fields
-handed to a function; per pass, from 1 and 11 passes): Vu 1.14 G instructions, 81 ms -> 0.68 G, 50 ms;
-Rust collecting a `Vec<&str>` per line and passing `&f` 1.30 G, 89 ms. Attack round (targeted 1020):
-the callee keeping copies of pieces past the call in a list it was given and in its result (`+ ""`),
-the text freed before they're read, and a call that also passes the text with `&`: found nothing.
-
-**Struct-of-arrays across modules.** load_program gives every name and type its full name before
-checking (`geo.Pt` is `geo__Pt` in every file), so the rewrite needn't know which file it is in: a
-module's plain structs are candidates too, and their lists are split in the module and in the files
-that use them (`P_soa` is `geo__Pt_soa`). Modules test 61: a module makes, returns and changes the
-list through a var parameter, the main file pushes with the module's constructor and keeps it in its
-own struct; the same output in every layout. All 841 targeted tests pass with `VU_SOA=full` again
-(standard library code is rewritten too now).
-
-**`int(s.strip())` without a copy.** `int`, `float` of `s.strip()`, `s.lstrip()` or `s.rstrip()` parse
-the stripped part where it is (a view; the temporary text, if `s` is one, is freed after the parse,
-as before). Rust's `trim()` is already a view, so this catches up: `bench/design/parse_strip` (10M
-cells with spaces around): Vu 2.77 G instructions, 0.14 s -> 1.55 G, 0.09 s; Rust `trim().parse()`
-1.45 G, 0.11 s. Attack round (targeted 1021): whitespace on either side, only whitespace (the
-failure), a temporary text, a slice: found only my own test's mistakes (Vu's `float` doesn't accept
-a leading space, Python's does).
-
-**`s[a..b]` read where it is.** A slice of a string that is only read (the receiver of `find`, `count`,
-`startswith`, `endswith` and the `is_*` tests, or a side of `==`, `<`, `in`) is a view, with the same
-bounds check and message, when the string is a variable (or a field or element of one) and nothing
-else in the expression names it (a call passing it with `&` could change it under the view).
-`bench/design/slice_cmp` (10M rows: a prefix compared, a tail searched): 3.58 G instructions, 0.26 s ->
-1.74 G, 0.13 s; Rust's `&s[a..b]` (a view) 3.69 G, 0.22 s. Attack round (targeted 1022): every
-reader, an empty slice, slices of a field and of a list element, the out-of-range message, and a
-comparison whose other side changes the string with `&` (copied as before): found nothing.
-
-**Weighed in this batch and not built:**
-
-- *`[Bool]` packed as bits.* Vu could (nothing points at an element; Rust's `Vec<bool>` must keep a
-  byte per element because `&mut bool` exists), and the README's nsieve gap to C++ was
-  `vector<bool>`'s bits on the Xeon VM. On this M1, nsieve 13: C++ with bits 0.80 s, 5.0 G
-  instructions; Rust with bytes 0.67 s, 3.6 G; Vu 0.68 s. Bits lose here (more instructions, and the
-  bytes already fit the caches), so a fixed choice would be wrong on one of the two machines.
-- *`__attribute__((pure))` on functions without effects,* so the C compiler could move calls out of
-  loops: almost every Vu function can stop the program (overflow, an index), and `pure` lets the C
-  compiler drop a call whose result isn't used, which would drop the stop.
-- *A cached hash in each `Str`,* since strings never change: the struct has no room for it without
-  growing every string by 8 bytes, and map keys are mostly freshly made (pieces, interpolations).
-- *`sep.join(parts)` of a list pushed in a loop and used once,* built straight into the string: the
-  pattern needs the list to be used nowhere else, which is rare in the programs here.
-- *`lines()`:* Vu has none; `split("\n")` is the idiom and is covered.
-- *A par loop indexing a struct list:* kept as one list (above).
-
-**Appends at `push_str` speed.** Where `strbuild`'s 0.70 G instructions went (C and disassembly): each
-piece called `vu_str_cat`, which tested `s == t` and then called `vu_str_reserve` (not inlined) and
-`memcpy` of a length the C compiler didn't know, and each literal piece was a temporary `vu_str`. Now
-the fused append checks room once inline (`vu_str_room`: an owned buffer with room returns at once,
-anything else takes the old path) and puts each piece with `vu_str_put` (a `memcpy` and a length
-update); a literal piece's length is a constant, so its `memcpy` becomes a store. Interpolation
-appends put their text and Str parts the same way. `strbuild`: 0.70 G -> **0.37 G**, 0.03 s; Rust
-`push_str`/`push` 0.42 G, 0.03 s; Rust `format!` 5.18 G. `strbuild2` (interpolation with Ints):
-1.28 G before this round -> 0.72 G, 0.04 s; Rust `write!` into the String 1.40 G, 0.08 s. Ints are
-still formatted into a buffer and copied (`vu_str_cat_int`); that is most of what's left in
-`strbuild2`. Attack round (targeted 1023): a string that starts as a literal (static, copied on its
-first change), only empty pieces, split views as pieces, growth past many doublings: found nothing.
-
-**Split lists in par loops.** A par loop writing `ps[i].f` used to keep `P` as one list (the
-rewritten `ps.f[i]` isn't a variable's element, which rule 6 lets an iteration own). Now each list the
-body writes elements of has its parts swapped out into variables for the loop (a move each way,
-nothing copied) and back after it, so the body indexes variables, and a list the body only reads is
-read as any outside value is. Measured, though, a split list in a par loop loses: `bench/design/
-soa_par` (soa2's step as a par loop, 4M particles) at 4 threads 0.70 s as one list, 0.87 s split
-(Rust with 4 scoped threads 0.28 s), and at 1 thread 0.44 s against 0.75 s: each part of an
-element is read through a checked index of its own in a par body, where loop versioning doesn't
-apply. So the cost model now counts a par loop's extra streams four times over, and soa_par stays
-one list. (The bigger cost there is the par loop itself: 49 G instructions at 4 threads against
-Rust's 2.6 G, from `schedule(dynamic)` handing out one iteration at a time; that's the loop code's,
-not the layout's.) Attack round (targeted 1024): two par loops, an op-assign, a whole element stored,
-another split list read at other indexes, pushes and reads after: found that reads of a list the
-body doesn't write were refused (fixed: only written lists need the counter as index).
-
-**Split lists through generic functions.** A generic function given a `[P]` (`count_if(ps, ...)`)
-used to keep `P` as one list, since its instance's code indexes `[T]`. Now every instance with a
-plain struct in its type arguments becomes an ordinary function for the rewrite: its body as the
-first pass generated it (so the types recorded for it apply), its type parameters written out, under
-a name of its own (`count_if_soa`), and every call the first pass resolved to it calling that, method
-syntax included (`ps.size()` becomes `size_soa(ps)`, with `&` when the first parameter is var). If a
-call to such an instance sits in code that isn't an item (another instance's body), nothing changes;
-a generic function taken as a value at a type with `[P]` keeps `P` as one list. `hof2` with
-`VU_SOA=full` now splits (0.40 s against 0.48 s as one list); the cost model still keeps it one list,
-since its loops hand each whole element to a closure and it can't see which fields the closure
-reads (after specialization the C compiler does). Attack round (targeted 1025): a counting closure, a
-generic returning a new `[T]`, a generic calling another, method syntax, the same generic on `[Int]`,
-and one taken as a value, in every layout: found that the method-syntax rewrite reused the original
-nodes' ids, which the second pass's caches would have confused (fixed: fresh ids), and that a generic
-taken as a value at `fn([P])` failed to compile once `[P]` was `P_soa` (now ruled out).
-
 ## Round 35: the library against Rust (speed-runtime)
 
 A benchmark set beyond bench/'s six, for the runtime: `bench/lib/NAME.vu` with an idiomatic Rust
@@ -3817,13 +4081,13 @@ per-run hash key); the numbers below are single builds.
 |---|---|---|---|---|---|---|
 | wordfreq | 11.23G | 3.55G | 7.96G | 7.01G | 0.45 | 0.58 |
 | knucleotide | 49.52G | 16.27G | 20.87G | 16.66G | 0.78 | 0.73 |
-| revcomp | 1.29G | 0.86G | 0.65G | | 1.32 | 1.65 |
+| revcomp | 1.29G | 0.83G | 0.65G | | 1.28 | 1.65 |
 | lines | 3.40G | 2.38G | 7.05G | 6.84G | 0.34 | 0.42 |
 | sort | 5.41G | 2.77G | 5.50G | | 0.50 | 0.66 |
 | strings | 2.08G | 1.43G | 2.80G | | 0.51 | 0.62 |
 | numfmt | 12.59G | 5.33G | 15.38G | | 0.35 | 0.33 |
 | json | 4.54G | 2.61G | 5.12G | | 0.51 | 0.52 |
-| fasta | 2.87G | 1.93G | 2.37G | | 0.82 | 0.99 |
+| fasta | 2.87G | 2.26G | 2.37G | | 0.95 | 1.03 |
 | intmap | 0.53G | 0.51G | 0.92G | 0.35G | 0.55 | 0.84 |
 | textops | 5.70G | 4.12G | 10.17G | 9.93G | 0.41 | 0.56 |
 
@@ -3859,7 +4123,8 @@ What changed, each measured alone (commit messages have the details):
   instructions a call). 4M `print("{i}")`: 3.38G -> 0.84G instructions (Rust's BufWriter 1.26G).
 - JSON: field names read as views, pieces appended inline, Ints without snprintf, and up to 18
   digits read without a check per digit.
-- Lists: push inlined, its growth out of line (revcomp 1.30G -> 0.86G, fasta 2.88G -> 1.93G).
+- Lists: push always inlined (revcomp 1.30G -> 0.83G, fasta 2.88G -> 2.26G; with the growth forced
+  out of line fasta was 1.93G, but bench/mem recs, many short lists, 13% slower, so it is left to clang).
 - min/max of Ints and Bytes and `x in xs` of Ints and Floats as loops the C compiler vectorizes
   (2M Ints: min and max 8.7 -> 2 ms, Rust 3.0; 200 lookups 32.7 -> 13.5 ms, Rust 11.2).
 - `s = s + a` (+ b ...) appends in place: a loop of it was quadratic (200,000 appends 1.15 s ->
@@ -3918,6 +4183,70 @@ within 1.5%, nsieve 3% fewer. Not run here: the full gate.
   the Xeon VM C++'s bits were ahead, but that comparison is also C++ against C, not bits against
   bytes alone). Worth doing as a table once nsieve is measured with Vu's own bits on three CPU
   families.
+
+`--pgo` training runs now have a time limit (VU_PGO_TIMEOUT seconds, default 600): past it the run
+and everything it started (its own process group, `set -m`) are killed and the build stops with a
+message (run_cli.sh: a `5; sleep 31` run with a 2 s limit stops in about 2 s, leaving no sleep
+behind). vknip is released profile-guided too, trained on a generated 20-package monorepo
+(knip/test/genmono.py): on a 60-package one 7.19 -> 6.58 G (-8.5%), 0.478 -> 0.467 s, and the
+packaged binary passes smoke.sh. (That change went in with the list-literal commit by mistake, before
+a training run of it had once hung under packaging/tools/build.sh, which I couldn't reproduce: two
+packaging runs since, and runs of the instrumented binary by hand, all finished in seconds; the time
+limit is the guard.)
+
+### Drop twins: one level of a tree's drop recursion written out for clang
+
+gcc beats clang by 39% on binary-trees (macOS, instructions) because it inlines recursion a few
+levels deep: its drop of a tree node inlines four levels (`drop_O_S_Tree.isra`), and its `make`
+two. clang never inlines along a cycle, and no attribute changes that (`flatten` on make, check
+and the drops: no change). Measured by hand on Vu's C with clang: a second copy of the drop pair
+(drop_O_S_Tree calls drop_S_Tree__r, whose fields go through drop_O_S_Tree__r, which calls
+drop_S_Tree) 20.63 -> 17.63 G (-14.5%); twins of make and check as well, -22.1% and 2.76 -> 1.92 s;
+gcc with the same twins +7.8% against gcc without them.
+
+Kept: the drop twins, emitted for every type whose struct drop and optional-box drop call each
+other (twin_drops in c5_build.vu), for clang only (`#if defined(__clang__)`): with gcc-14 they made
+binary-trees 7.2% slower (12.64 -> 13.55 G), so gcc gets the plain pair (12.63 G, unchanged). On
+Linux ARM64 with clang 18 the twins changed nothing (binary-trees 20.73 -> 20.66 G; gcc 13 there
+13.33 -> 14.31 G before the gating): the gain is Apple clang 21's, where the default builds use it. binary-trees 20: 20.63 -> 17.63 G, 2.76 -> 2.25 s; the compiler's
+own C has no such pair (unchanged). Not kept: twins of a program's own functions that call
+themselves twice or more (make, check): binary-trees -7.6% more, but the compiler checking itself
++1.2% (two of its functions got twins: node_desc and str_const_expr), even with the twins limited
+to bodies of 60 lines. Test 830 (a 200,000-long chain past the drop depth limit, trees of nodes
+holding a Str, a tree rebuilt in a loop, a box swapped out of its owner): passes, sanitizers clean,
+C audit clean; tests/run_quick.sh over drop, tree, box, linked, recursion and optional tests: 73 of 73.
+
+### gcc or clang on Linux: every benchmark set
+
+`bench/cflags_sets.py` (run by bench-sets.yml) builds every program of examples/ (the six),
+bench/mem (speed-memory's 13) and bench/design (speed-design's 16) with vu build's release flags
+and gcc 13.3 or clang 18.1, and times them alternated (median of 5, outputs checked equal). Before the
+drop twins: on ARM64 (Neoverse-N2, perf) the geometric mean of clang's time over gcc's is 1.003 across
+35 programs; clang wins n-body (-25%), points (-32%), hof2 (-36%), spectral-norm (-17%), rays (-17%), and
+loses binary-trees and bt (+43-44%: the recursion), llist (+58%), fannkuch (+13%), slice_cmp (+14%),
+and soa_par +129% (1,081 G instructions against 15.8 G: LLVM's OpenMP runtime spins on the 4 vCPUs).
+On x86-64 (AMD EPYC, no counters) the mean is 0.972 over 34, with soa_par +683%. So no default
+changes: gcc stays the C compiler for optimized builds on Linux, and clang only builds the released
+compiler (which has no par loops).
+
+### n-body against Rust with LTO: what the gap is (measured, nothing changed)
+
+Rust's n-body with `-C lto=fat` takes 8.27 G instructions (macOS) against Vu's 15.17 G; without LTO
+it takes 15.18 G, the same as Vu. Its hot loop is one fully unrolled step of 165 instructions with no
+load or store: all five bodies live in registers, and pairs of them are computed two at a time
+(fmla.2d, fsub.2d). Vu's C, hand-edited, on Apple clang 21: the elements through a restrict pointer
+and the length in a local, or a restrict data parameter: no change (15.17 G); the length made the
+constant 5: no change; no drop at the end (so nothing captures the list): no change; the allocator
+marked malloc and alloc_size, or inlined to malloc and free: no change. The real difference is the
+unrolling: clang leaves advance's four inner loops rolled (25 instructions each); with
+`#pragma clang loop unroll(full)` on them, or `-mllvm -unroll-threshold=450`, 13.02 G and 1.84 ->
+1.48 s, the bodies then in registers too (the 56 memory operations left are spills); with
+`-mllvm -slp-threshold=-6` as well, 11.97 G. The same program written as plain C (an array of
+structs on the heap or the stack, the same fma calls) takes 15.17-15.37 G with Apple clang and with
+LLVM 19's clang (rustc 1.85's LLVM), so Vu's C is as fast as C written by hand here; what rustc
+gives LLVM after LTO unrolls and vectorizes further. Not taken: the unroll threshold for everything
+(the compiler 2.5% slower); a per-loop pragma needs a loop count known only once the C is inlined.
+
 
 **Par loops: chunks, and owned elements checked once.** Every par loop was `schedule(dynamic)`, which
 hands out one pass at a time: each thread fetches the next index from one shared counter, so a loop

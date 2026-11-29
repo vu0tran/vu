@@ -1,0 +1,11 @@
+# attack: could two links (or a list) hold the same node, so a recursion over a tree visits a node twice? Putting a node in a second place moves it, so the second use is rejected
+# expect: reject was moved
+type T:
+  l, r: T?
+
+fn main():
+  let leaf = T(nil, nil)
+  let both = T(leaf, leaf)
+  var xs: [T] = []
+  xs.push(both)
+  print("{xs.len}")

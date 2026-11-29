@@ -42,7 +42,7 @@ out=$($VU run "$work/ok.vu" 5 2>&1)
 [ "$out" = "30" ]; check "run: arguments after the file go to the program" $? "out=[$out]"
 
 : > "$work/cc.log"; $VU build "$work/ok.vu" -o "$work/b" >/dev/null 2>&1
-grep -q -- '-O3' "$work/cc.log"; check "build: builds with -O3 by default" $? "cc=$(cat "$work/cc.log")"
+grep -q -- '-O3' "$work/cc.log" && grep -q -- '-fno-stack-protector' "$work/cc.log"; check "build: builds with -O3 (and no stack canaries) by default" $? "cc=$(cat "$work/cc.log")"
 
 : > "$work/cc.log"; $VU build "$work/ok.vu" --debug -o "$work/b" >/dev/null 2>&1
 grep -q -- '-O0' "$work/cc.log" && ! grep -q -- '-O3' "$work/cc.log"; check "build --debug: builds with -O0" $? "cc=$(cat "$work/cc.log")"
@@ -105,9 +105,10 @@ out=$($VU version 2>&1); rc=$?
 [ $rc -eq 0 ] && [ "$out" = "vu 0.4.0" ]
 check "version: prints the release" $? "rc=$rc out=[$out]"
 
-printf 'fn f(xs: [Int]) -> Int:\n  var t = 0\n  for i in 0..xs.len: t += xs[i]\n  return t\nfn main():\n  print("{f([1, 2])}")\n' > "$work/ck.vu"
+# (t = t * 3 + xs[i]: a sum, t += xs[i], would be tried with its checks deferred and show none)
+printf 'fn f(xs: [Int]) -> Int:\n  var t = 0\n  for i in 0..xs.len: t = t * 3 + xs[i]\n  return t\nfn main():\n  print("{f([1, 2])}")\n' > "$work/ck.vu"
 : > "$work/cc.log"; out=$($VU check --checks "$work/ck.vu" 2>&1); rc=$?
-[ $rc -eq 0 ] && echo "$out" | grep -q "for i: 1 check on each pass" && echo "$out" | grep -q "'+' overflow" && [ ! -s "$work/cc.log" ]
+[ $rc -eq 0 ] && echo "$out" | grep -q "for i: 2 checks on each pass" && echo "$out" | grep -q "'+' overflow" && echo "$out" | grep -q "'\*' overflow" && [ ! -s "$work/cc.log" ]
 check "check --checks: lists the checks each loop makes on every pass, without the C compiler" $? "rc=$rc out=[$out]"
 
 # --checks also says which structs' lists are kept as a list per field (c4b_soa.vu), and which aren't
@@ -199,6 +200,45 @@ done
 for p in spawn par export glue_threads; do
   [ -s "$work/ot/$p.c" ] && ! grep -q '^#define VU_ONE_THREAD' "$work/ot/$p.c"; check "one thread: not for $p.vu" $? "$(head -1 "$work/ot/$p.c")"
 done
+
+# --pgo ARGS: built with counters, each training run (through sh: its own redirections win over the
+# discarded output), then built with the profile; the binary does what a plain build does
+mkdir -p "$work/pgo"
+printf 'fn main():\n  var t = 0\n  for i in 0..arg(1, 10) * 1000:\n    if i %% 3 == 0: t += i\n  print("{t}")\n' > "$work/pgo/p.vu"
+: > "$work/cc.log"; out=$(cd "$work/pgo" && $VU build p.vu -o p --pgo "5 > trained.txt" --pgo "7 >> trained.txt" 2>&1); rc=$?
+[ $rc -eq 0 ] && [ "$("$work/pgo/p" 4)" = 2667333 ] \
+  && [ "$(tr '\n' ' ' < "$work/pgo/trained.txt")" = "4165833 8167833 " ] \
+  && grep -q -- '-fprofile-generate=' "$work/cc.log" && grep -q -- '-fprofile-use=' "$work/cc.log" && grep -q -- '-O3' "$work/cc.log" \
+  && [ "$(ls "$work/pgo")" = "$(printf 'p\np.vu\ntrained.txt')" ]
+check "build --pgo: two training runs, then a binary built with their profile (and nothing left behind)" $? "rc=$rc out=[$out] trained=[$(cat "$work/pgo/trained.txt" 2>/dev/null)] files=[$(ls "$work/pgo" | tr '\n' ' ')] cc=$(cat "$work/cc.log")"
+out=$(cd "$work/pgo" && $VU build p.vu -o q --pgo "5; exit 127" 2>&1); rc=$?
+[ $rc -eq 3 ] && [ "$out" = 'vu: the training run --pgo "5; exit 127" failed (exit status 127)' ] && [ ! -e "$work/pgo/q" ]; check "build --pgo: a training run that fails stops the build" $? "rc=$rc out=[$out]"
+start=$(date +%s); out=$(cd "$work/pgo" && VU_PGO_TIMEOUT=2 $VU build p.vu -o q --pgo "5; sleep 31" 2>&1); rc=$?; took=$(( $(date +%s) - start ))
+[ $rc -eq 3 ] && [ "$out" = 'vu: the training run --pgo "5; sleep 31" took more than 2 s (VU_PGO_TIMEOUT)' ] && [ $took -lt 20 ] && ! pgrep -f "sleep 31" >/dev/null
+check "build --pgo: a training run past VU_PGO_TIMEOUT is stopped, with what it started" $? "rc=$rc took=${took}s out=[$out]"
+out=$(cd "$work/pgo" && $VU build p.vu -o q --pgo 5 --debug 2>&1); rc=$?
+[ $rc -eq 2 ] && case "$out" in "vu: --pgo makes an optimized binary"*) true ;; *) false ;; esac; check "build --pgo --debug: refused" $? "rc=$rc out=[$out]"
+# clang, where it's there with llvm-profdata (Linux; macOS's cc is clang, checked above)
+if [ "$(uname -s)" = Linux ] && command -v clang >/dev/null && { command -v llvm-profdata >/dev/null || command -v "llvm-profdata-$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -1)" >/dev/null; }; then
+  out=$(cd "$work/pgo" && CC=clang $VU build p.vu -o pc --pgo 5 2>&1); rc=$?
+  [ $rc -eq 0 ] && [ "$("$work/pgo/pc" 4)" = "$("$work/pgo/p" 4)" ]; check "build --pgo with clang (llvm-profdata)" $? "rc=$rc out=[$out]"
+fi
+
+# Loop versioning's own cost (range proofs, copies of loops: c4_stmt.vu): a program of many loops
+# checks at most 3 times as long as with versioning off. (A box search on every loop once made it 5
+# times, and vtsc's check 55% slower, unseen by the timings of smaller programs.) Medians of 3.
+{
+  for f in $(seq 0 299); do
+    printf 'fn f%d(xs: [Int], k: Int) -> Int:\n  var s = 0\n  var ys: [Int] = []\n  for i in 0..xs.len:\n    let a = xs[i] * %d + k\n    if a > 10:\n      s += a %% 13\n    else:\n      s -= (a + i) / 3\n    for j in i..xs.len:\n      s += (xs[j] ^ a) & 255\n      if s > 100000: break\n  for x in xs:\n    ys.push(x * %d - k)\n  for y in ys: s += y %% 5\n  return s\n\n' $f $((f % 7 + 1)) $((f + 2))
+  done
+  printf 'fn main():\n  let xs = [1, 2, 3]\n  var t = 0\n'
+  for f in $(seq 0 299); do printf '  t += f%d(xs, %d)\n' $f $f; done
+  printf '  print("{t}")\n'
+} > "$work/loops.vu"
+fe() { for r in 1 2 3; do env "$@" $VU check "$work/loops.vu" --time 2>&1 | sed -n 's/^vu: front end \([0-9.]*\) ms.*/\1/p'; done | sort -n | sed -n 2p; }
+with=$(fe VU_NO_VERSIONING=0); without=$(fe VU_NO_VERSIONING=1)
+awk -v a="$with" -v b="$without" 'BEGIN { exit !(a != "" && b != "" && a <= 3 * b) }'
+check "check: loop versioning costs at most 3 times the front end of the same loops unversioned" $? "versioned ${with} ms, unversioned ${without} ms"
 
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]

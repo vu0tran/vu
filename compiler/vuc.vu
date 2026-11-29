@@ -1878,6 +1878,13 @@ fn small_number(s: Str) -> Int:
   return v
 # ============================================================================ checker + C codegen: state
 
+# A copy of function fname (fn_<cname>) whose arithmetic in marks is unchecked: valid when called with
+# arguments in the ranges it was made for. need/done: 1 the ordinary copy, 2 the tried one (__vf).
+type NcFn:
+  fname, cname: Str
+  marks: {Int: Str}
+  need, done: Int
+
 type Frz:
   mode: Str
   line: Int
@@ -1892,6 +1899,8 @@ type Var:
   moved_line: Int
   frozen: [Frz]
   base: Int
+  rgn: Str = ""   # a let whose value was built in a region (rgn_box): the region's C variable
+  bits: Bool = false   # a [Bool] kept as bits (vu_bits: see bits_ok)
 
 # What the language server knows about a name: a top-level item (k: fn, type, enum, const, iface,
 # variant), or a variable (k: var; sig is its type; line its declaration).
@@ -1924,6 +1933,7 @@ type Place:
   is_name: Bool
   ro: Bool      # inside a Shared value: read-only, whatever the variable
   n32: Str = ""   # an Int32 field ("Node.pos"): int32_t in C, read as an Int, writes range-checked
+  bits: Str = ""  # an element of a [Bool] kept as bits (bits_ok): C that stores it, the value to follow
 
 type CT:
   code, ty: Str
@@ -2014,6 +2024,11 @@ type Bw:
 
 type G:
   ctx: Ctx
+  bits_ok: {Int: Bool} = {}   # var xs = [b] * n whose name the rest of its block only indexes (bits_scan)
+  rgn_ok: {Int: Bool} = {}   # lets whose name the rest of their block only reads (rgn_reads)
+  boxret: Str = ""   # compiling a function's boxing copy (box_variants): its node type's box name
+  thr: {Str: Bool} = {}   # functions that may run code on other threads (par, spawn, or calls not known)
+  rgn_used: {Str: Bool} = {}   # node types (box names) some region is for: only their boxes check
   structs: {Str: SInfo} = {}
   enums: {Str: EInfo} = {}
   variants: {Str: Str} = {}
@@ -2131,6 +2146,17 @@ type G:
   vf_state: {Str: Int} = {} # function -> 1 if a tried copy of it can be made, 2 if not (3: being checked)
   vf_fns: [Str] = []        # functions whose tried copy (fn_<name>__vf) is used, in order
   vf_set: {Str: Bool} = {}
+  # range proofs (rprove in c4_stmt.vu): Int arithmetic shown not to overflow is generated unchecked
+  fn_nodes: {Str: Node} = {}   # the functions that have a tried copy: their definitions, to look inside
+  nc_fns: [NcFn] = []          # copies of functions with some arithmetic unchecked (fn_<name>__nc<n>)
+  nc_keys: {Str: Int} = {}     # function and its arguments' ranges -> its copy in nc_fns
+  const_ival: {Str: Int} = {}  # const NAME = <Int literal>: its value
+  mag_acc: {Int: Str} = {}     # sums in a tried loop: assignment node -> its largest-term variable
+  len_spec: {Str: Str} = {}    # function -> the list parameter it has a copy for one length of (len_prepare)
+  len_val: {Str: Int} = {}     # and that length
+  const_len: {Str: Int} = {}   # generating such a copy: parameter -> its length
+  elem_iv: {Str: IV} = {}      # the function being generated: Int lists whose every element's range is known
+  fn_lets: {Str: Node} = {}    # and its lets (declared once): name -> the value
   str_consts: {Str: Node} = {} # const NAME = "text": the literal it stands for, inlined where it's used
   # vu check --checks: the checks left on every pass of each loop (rep_check, in c4_stmt.vu)
   rep_on: Bool = false
@@ -2356,8 +2382,22 @@ fn is_copy(g: G, t: Str) -> Bool:
   if k == "enum": return g.enums[t].copy
   return k == "struct" and g.structs[t].copy
 
+# An optional plain value (Int, Float, Bool, Byte, or a struct or enum of plain data) is kept in place,
+# as the value and whether there is one (O_Int: {v, has}), not as a pointer to a box: a list of them, a
+# field or a result allocates nothing. (Others, which own something, are pointers to nodes: a tree's
+# links stay one word.)
+fn opt_inline(g: G, t: Str) -> Bool:
+  if t.len < 2 or t[t.len - 1] != '?': return false
+  let i = t[0..t.len - 1]
+  if i == "Int" or i == "Float" or i == "Bool" or i == "Byte": return true
+  let k = tkind(g, i)
+  if k == "struct": return g.structs[i].copy
+  if k == "enum": return g.enums[i].copy
+  return false
+
 fn ct(g: G, t: Str) -> Str:
   let k = tkind(g, t)
+  if k == "opt" and opt_inline(g, t): return mg(g, t)
   if k == "int": return "int64_t"
   if k == "float": return "double"
   if k == "bool": return "bool"
@@ -3407,6 +3447,7 @@ fn csize(g: G, t: Str) -> Int:
   if k == "int" or k == "float": return 8
   if k == "bool" or k == "byte" or k == "cap": return 1
   if k == "str" or k == "list" or k == "fn" or k == "lfn": return 24
+  if k == "opt" and opt_inline(g, t): return csize(g, inner_of(t)) + 8
   if k == "opt": return 8
   if k == "map": return 48
   if k == "iface": return 16
@@ -3610,6 +3651,13 @@ fn merge2(var g: G, a: Snap, b: Snap):
   ss.push(snap_copy(b))
   merge(&g, ss)
 
+# A local's drop; a let built in a region and never moved (on this path) gives the region back instead.
+fn local_drop(g: G, v: Int) -> Str:
+  if g.vars[v].bits: return "vu_bits_free(&" + g.vars[v].cname + ");"
+  let dc = drop_code(g, g.vars[v].ty, g.vars[v].cname)
+  if g.vars[v].rgn != "" and g.vars[v].state == "no": return "VU_RGN_DROP(" + g.vars[v].rgn + ", " + dc[0..dc.len - 1] + ");"
+  return dc
+
 fn emit_drops_from(var g: G, first: Int):
   var i = g.scopes.len - 1
   while i >= first:
@@ -3618,7 +3666,7 @@ fn emit_drops_from(var g: G, first: Int):
     while j >= 0:
       let v = order[j]
       if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes" and not (v in g.stack_vars):
-        emit(&g, drop_code(g, g.vars[v].ty, g.vars[v].cname))
+        emit(&g, local_drop(g, v))
       j -= 1
     i -= 1
 
@@ -3627,7 +3675,7 @@ fn emit_drops_scope(var g: G, sc: Scope):
   while j >= 0:
     let v = sc.order[j]
     if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes" and not (v in g.stack_vars):
-      emit(&g, drop_code(g, g.vars[v].ty, g.vars[v].cname))
+      emit(&g, local_drop(g, v))
     j -= 1
 
 fn read_check(g: G, p: Place, line: Int):
@@ -3816,6 +3864,7 @@ fn place_at(var g: G, e: Node) -> Place:
     if tkind(g, b.ty) != "list":
       err(g, e.line, "can't index a " + tn(b.ty) + "; only lists, strings and maps can be indexed")
     let i = value(&g, e.kids[1], "Int")
+    if b.is_name and g.vars[b.root].bits: return bits_place(&g, e, b, i.code)
     let ep = elem_ptr(&g, e, b.ty, b.code, i.code)
     return Place(true, b.root, "(*" + ep + ")", inner_of(b.ty), false, b.ro)
   return no_place()
@@ -3823,6 +3872,17 @@ fn place_at(var g: G, e: Node) -> Place:
 fn die_place(g: G, line: Int) -> Place:
   err(g, line, "internal: an unchecked index of something that isn't a list (the struct-of-arrays rewrite)")
   return no_place()
+
+# xs[i] of a [Bool] kept as bits: read with vu_bits_get, stored by s_assign through .bits; unchecked
+# where the loop around it checked the index once (plain_idx), as elem_ptr does.
+fn bits_place(var g: G, e: Node, b: Place, i: Str) -> Place:
+  if e.id in g.plain_idx:
+    var at = g.plain_idx[e.id] + ""
+    if at == "*": at = i + ""
+    return Place(true, b.root, "VU_BITS_GET(" + b.code + ", " + at + ")", "Bool", false, b.ro, "", "VU_BITS_SET(" + b.code + ", " + at + ", ")
+  if g.spec: return Place(true, b.root, "vu_vf_bits_get(&" + b.code + ", " + i + ", " + g.spec_flag + ")", "Bool", false, b.ro, "", "vu_bits_set(&" + b.code + ", " + i + ", {e.line}, ")
+  rep_check(&g, e.line, "index into " + node_desc(e.kids[0]))
+  return Place(true, b.root, "vu_bits_get(&" + b.code + ", " + i + ", {e.line})", "Bool", false, b.ro, "", "vu_bits_set(&" + b.code + ", " + i + ", {e.line}, ")
 
 # A pointer to a map key, written inline (inside m[k], no temporaries can be made); "" if impossible.
 fn key_ref(var g: G, e: Node, key: Str, line: Int) -> Str:
@@ -4045,7 +4105,9 @@ fn coerce(g: G, code: Str, t: Str, expect: Str, line: Int) -> CT:
   # a value of a type that implements an interface becomes a value of the interface's type
   if tkind(g, expect) == "iface" and implements(g, t, expect): return CT(box_iface(g, code, t, expect), expect)
   if tkind(g, expect) == "opt":
+    if t == "~nil" and opt_inline(g, expect): return CT("((" + mg(g, expect) + "){{0}})", expect)
     if t == "~nil": return CT("NULL", expect)
+    if t == inner_of(expect) and opt_inline(g, expect): return CT("((" + mg(g, expect) + "){{.v = " + code + ", .has = true}})", expect)
     if t == inner_of(expect): return CT("vu_box_" + box_name(g, t) + "(" + code + ")", expect)
     let ie = inner_of(expect)
     if tkind(g, ie) == "iface" and implements(g, t, ie): return CT("vu_box_" + box_name(g, ie) + "(" + box_iface(g, code, t, ie) + ")", expect)
@@ -4054,7 +4116,8 @@ fn coerce(g: G, code: Str, t: Str, expect: Str, line: Int) -> CT:
 # An owned value (code, of type t) moved to the heap as a value of interface i.
 fn box_iface(g: G, code: Str, t: Str, i: Str) -> Str:
   let c = ct(g, t)
-  return "({{ " + c + " *_vb = (" + c + " *)vu_malloc(sizeof(" + c + ")); *_vb = " + code + "; (" + mg(g, i) + "){{(void *)_vb, &" + vt_name(g, i, t) + "}}; }})"
+  # (from the runtime's free lists by size, as lists' buffers are; the type's drop in the table gives it back)
+  return "({{ " + c + " *_vb = (" + c + " *)vu_lalloc(VU_DYNSZ(" + c + ")); *_vb = " + code + "; (" + mg(g, i) + "){{(void *)_vb, &" + vt_name(g, i, t) + "}}; }})"
 
 # Read e without taking ownership (the first half of with_borrow).
 fn bw_begin(var g: G, e: Node, expect: Str) -> Bw:
@@ -4071,9 +4134,12 @@ fn bw_end(var g: G, e: Node, b: Bw, rc: Str, rt: Str) -> CT:
   if b.mode == 1:
     if g.vars[b.p.root].state != "no":
       err(g, e.line, "'" + g.vars[b.p.root].name + "' is used here and moved by another part of the same expression")
-    if rt == "~void": return CT("({{ " + ct(g, b.ty) + " *" + b.tv + " = &" + b.gcode + "; " + rc + "; }})", "~void")
+    # (a [Bool] kept as bits is a vu_bits in C, whatever its type says)
+    var bc = ct(g, b.ty)
+    if b.p.ok and b.p.is_name and g.vars[b.p.root].bits: bc = "vu_bits"
+    if rt == "~void": return CT("({{ " + bc + " *" + b.tv + " = &" + b.gcode + "; " + rc + "; }})", "~void")
     let rv = tmp(&g)
-    return CT("({{ " + ct(g, b.ty) + " *" + b.tv + " = &" + b.gcode + "; " + ct(g, rt) + " " + rv + " = " + rc + "; " + rv + "; }})", rt)
+    return CT("({{ " + bc + " *" + b.tv + " = &" + b.gcode + "; " + ct(g, rt) + " " + rv + " = " + rc + "; " + rv + "; }})", rt)
   if b.mode == 2:
     if b.p.ok and g.vars[b.p.root].state != "no":
       err(g, e.line, "'" + g.vars[b.p.root].name + "' is used here and moved by another part of the same expression")
@@ -4292,6 +4358,7 @@ fn g_un(var g: G, e: Node, expect: Str) -> CT:
     let c = value(&g, e.kids[0], ex)
     if c.ty != "Int" and c.ty != "Float": err(g, e.line, "can't negate a " + tn(c.ty))
     if c.ty == "Int":
+      if g.plain_idx.get(e.id, "") == "#": return CT("(-(int64_t)" + c.code + ")", c.ty)
       if g.spec: return CT("vu_vf_neg(" + c.code + ", " + g.spec_flag + ")", c.ty)
       rep_check(&g, e.line, "'-' overflow")
       return CT("vu_neg(" + c.code + ", {e.line})", c.ty)
@@ -4390,6 +4457,10 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     if e.kids[0].k == "nil": oi = 1
     let b = bw_begin(&g, e.kids[oi], "")
     if tkind(g, b.ty) != "opt": err(g, e.line, "only optional values can be compared with nil (this is " + tn(b.ty) + ")")
+    if opt_inline(g, b.ty):
+      var neg = ""
+      if op == "==": neg = "!"
+      return bw_end(&g, e.kids[oi], b, "(" + neg + "(" + b.code + ").has)", "Bool")
     return bw_end(&g, e.kids[oi], b, "(" + b.code + " " + op + " NULL)", "Bool")
   if op == "*" and e.kids[0].k == "list": return repeat(&g, e, expect)
   if op == "in":
@@ -4501,6 +4572,12 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     if sm >= 0 and sm < 64: x = "((int64_t)((uint64_t)" + l + " >> " + r + "))"
     else: x = int_call(&g, "vu_shru", l, r, e.line)
     fname = "-"
+  if fname != "" and fname != "-" and lt == "Int" and res == "Int" and g.plain_idx.get(e.id, "") == "#":
+    # can't overflow (rprove in c4_stmt.vu): a plain C operation
+    # (an operand may be a C int literal: the operation is made in 64 bits)
+    if op == "<<": x = "((int64_t)((uint64_t)" + l + " << " + r + "))"
+    else: x = "((int64_t)" + l + " " + op + " " + r + ")"
+    fname = "-"
   if fname == "-": fname = ""
   elif fname != "": x = int_call(&g, fname, l, r, e.line)
   elif res == "Byte": x = "((uint8_t)(" + l + " " + op + " " + r + "))"
@@ -4520,6 +4597,7 @@ fn repeat(var g: G, e: Node, expect: Str) -> CT:
 fn g_field(var g: G, e: Node) -> CT:
   if e.name == "len" and e.kids[0].k == "name":
     let v = lookup(g, e.kids[0].name)
+    if v >= 0 and g.vars[v].kind == "param" and e.kids[0].name in g.const_len: return CT("((int64_t){g.const_len[e.kids[0].name]})", "Int")
     if v >= 0 and tkind(g, g.vars[v].ty) == "list" and has_frozen(g, v, "part"):
       return CT("vu_len((" + var_lv(g, v) + ").len)", "Int")
   let b = bw_begin(&g, e.kids[0], "")
@@ -4622,9 +4700,13 @@ fn g_list(var g: G, e: Node, expect0: Str) -> CT:
   let lt = reg(&g, "[" + et + "]")
   let tv = tmp(&g)
   let m = mg(g, lt)
-  var pushes: [Str] = []
-  for c in codes: pushes.push("vu_push_" + m + "(&" + tv + ", " + c + ");")
-  return CT("({{ " + ct(g, lt) + " " + tv + " = {{0}}; " + join(pushes, " ") + " " + tv + "; }})", lt)
+  if codes.len == 0: return CT("({{ " + ct(g, lt) + " " + tv + " = {{0}}; " + tv + "; }})", lt)
+  # room for all of them at once (the capacity the pushes would have reached), the elements stored in
+  # order, then the length: the C compiler then knows the list's length (pushes hid it: n-body's five
+  # bodies, 13% fewer instructions with clang)
+  var stores: [Str] = []
+  for i in 0..codes.len: stores.push(tv + ".data[{i}] = " + codes[i] + ";")
+  return CT("({{ " + ct(g, lt) + " " + tv + " = {{0}}; vu_litres_" + m + "(&" + tv + ", {codes.len}); " + join(stores, " ") + " " + tv + ".len = {codes.len}; " + tv + "; }})", lt)
 
 fn g_map(var g: G, e: Node, expect0: Str) -> CT:
   var expect = expect0 + ""
@@ -4829,6 +4911,14 @@ fn g_opt_else(var g: G, e: Node, expect: Str) -> CT:
   elif r.p.ok:
     return die_ct(g, e.line, "'else' would have to move this " + tn(r.ty) + " out of where it's kept; unwrap it there instead: if x = ...:")
   else: free = "vu_release_" + box_name(g, bt) + "(" + pv + ");"
+  # (an optional kept in place: the value is in it, and nothing is freed)
+  var decl = cb + " *" + pv
+  var none = "!" + pv
+  if opt_inline(g, r.ty):
+    decl = mg(g, r.ty) + " " + pv
+    none = "!" + pv + ".has"
+    take = pv + ".v"
+    free = ""
   let snap = snapshot(g)
   if e.flag:
     var saved: [Str] = []
@@ -4843,17 +4933,17 @@ fn g_opt_else(var g: G, e: Node, expect: Str) -> CT:
     swap(&saved, &g.lines)
     g.ind = saved_ind
     restore(&g, snap)
-    return CT("({{ " + cb + " *" + pv + " = " + oc + "; if (!" + pv + ") {{ " + join(parts, " ") + " }} " + cb + " " + tv + " = " + take + "; " + free + " " + tv + "; }})", bt)
+    return CT("({{ " + decl + " = " + oc + "; if (" + none + ") {{ " + join(parts, " ") + " }} " + cb + " " + tv + " = " + take + "; " + free + " " + tv + "; }})", bt)
   let d = e.kids[1]
   if diverging_call(d):
     let dr = gen(&g, d, "")
     let now0 = snapshot(g)
     merge2(&g, snap, now0)
-    return CT("({{ " + cb + " *" + pv + " = " + oc + "; if (!" + pv + ") {{ " + dr.code + "; }} " + cb + " " + tv + " = " + take + "; " + free + " " + tv + "; }})", bt)
+    return CT("({{ " + decl + " = " + oc + "; if (" + none + ") {{ " + dr.code + "; }} " + cb + " " + tv + " = " + take + "; " + free + " " + tv + "; }})", bt)
   let dc = value(&g, d, bt).code
   let now = snapshot(g)
   merge2(&g, snap, now)
-  return CT("({{ " + cb + " *" + pv + " = " + oc + "; " + cb + " " + tv + "; if (" + pv + ") {{ " + tv + " = " + take + "; " + free + " }} else " + tv + " = " + dc + "; " + tv + "; }})", bt)
+  return CT("({{ " + decl + " = " + oc + "; " + cb + " " + tv + "; if (!(" + none + ")) {{ " + tv + " = " + take + "; " + free + " }} else " + tv + " = " + dc + "; " + tv + "; }})", bt)
 
 fn g_orelse(var g: G, e: Node, expect: Str) -> CT:
   let call = e.kids[0]
@@ -5301,6 +5391,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
     declare(&g, iv)
   push_scope(&g, false)
   var cps = ""
+  var pcopies: [Str] = []
   for i in 0..np:
     let pname = e.kids[0].kids[i].name + ""
     let t = ptys[i]
@@ -5314,6 +5405,14 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
       # var: the caller's variable, through a pointer
       let vv = new_var(&g, pname, t[1..t.len], "v_" + pname, "param", true, true, e.kids[0].kids[i].line)
       declare(&g, vv)
+      continue
+    if not by_value(g, t) and tkind(g, t) == "struct" and is_copy(g, t) and t in g.structs and g.structs[t].fields.len <= 8:
+      # a small plain struct: copied into a local at entry, so the C compiler can keep its fields in
+      # registers (read through the pointer, a comparison closure branched on loads it couldn't move:
+      # bench/design/hof2 0.42 s -> 0.32 s)
+      pcopies.push("    const " + ct(g, t) + " vl_" + pname + " = *v_" + pname + ";")
+      let cv = new_var(&g, pname, t, "vl_" + pname, "param", false, false, e.kids[0].kids[i].line)
+      declare(&g, cv)
       continue
     let pv = new_var(&g, pname, t, "v_" + pname, "param", false, not by_value(g, t), e.kids[0].kids[i].line)
     declare(&g, pv)
@@ -5334,6 +5433,8 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.ret = ret + ""
   if lfails: g.rett = reg(&g, "!" + ret)
   else: g.rett = ret + ""
+  let s_boxret = g.boxret + ""
+  g.boxret = ""
   var fname = "closure"
   if e.name != "": fname = e.name + ""
   emit(&g, "VU_ENTER(" + cstr(fname) + ");")
@@ -5358,12 +5459,14 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.fails = s_fails
   g.ret = s_ret
   g.rett = s_rett
+  g.boxret = s_boxret
   g.is_main = s_main
   g.src_line = s_src
   g.lam_names.pop()
   var head = "    (void)vu_envp;"
   if caps.len > 0: head = "    vu_env{num} *env = (vu_env{num} *)vu_envp;"
   g.lam_sigs[num] = "static " + ct(g, rett) + " vu_lam{num}(void *vu_envp" + cps + ")"
+  for pc in pcopies: head += "\n" + pc
   g.lam_bodies[num] = head + "\n" + join(lines, "\n")
   let ft = fn_type(&g, ptys, ret, lfails)
   let fnp = "(void (*)(void))vu_lam{num}"
@@ -5394,11 +5497,11 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
     for i in 0..caps.len:
       let oty = g.vars[caps[i]].ty + ""
       if not is_copy(g, oty): drops += drop_code(g, oty, "e->c{i}") + " "
-    g.lam_drops[num] = "static void vu_envdrop{num}(void *p) {{ vu_env{num} *e = (vu_env{num} *)p; " + drops + "free(e); }}"
+    g.lam_drops[num] = "static void vu_envdrop{num}(void *p) {{ vu_env{num} *e = (vu_env{num} *)p; " + drops + "vu_lfree(e, VU_DYNSZ(vu_env{num})); }}"
     let tv = tmp(&g)
     var sets: [Str] = []
     for i in 0..inits.len: sets.push(tv + "->c{i} = " + inits[i] + ";")
-    return CT("({{ vu_env{num} *" + tv + " = (vu_env{num} *)vu_malloc(sizeof *" + tv + "); " + join(sets, " ") + " (vu_fn){{" + fnp + ", " + tv + ", vu_envdrop{num}}}; }})", ft)
+    return CT("({{ vu_env{num} *" + tv + " = (vu_env{num} *)vu_lalloc(VU_DYNSZ(vu_env{num})); " + join(sets, " ") + " (vu_fn){{" + fnp + ", " + tv + ", vu_envdrop{num}}}; }})", ft)
   g.lam_caps[e.id] = copy_ints(caps)
   return CT("((vu_fn){{" + fnp + ", &(vu_env{num}){{" + join(inits, ", ") + "}}, NULL}})", "<@" + ft[1..ft.len])
 
@@ -6232,6 +6335,16 @@ fn truncate_call(var g: G, e: Node) -> CT:
     drops = "while (" + lp + "->len > " + nv + ") {{ " + ct(g, et) + " " + ev + " = " + lp + "->data[--" + lp + "->len]; " + drop_code(g, et, ev) + " }} "
   return CT("({{ " + ct(g, p.ty) + " *" + lp + " = &" + p.code + "; int64_t " + nv + " = " + c.code + "; if (" + nv + " < 0 || " + nv + " > " + lp + "->len) vu_fail({e.line}, \"truncate(%lld) on a list of length %lld\", (long long)" + nv + ", (long long)" + lp + "->len); " + drops + lp + "->len = " + nv + "; }})", "~void")
 
+# Int expression e, every part proven exact in double (rprove's dex), computed in double arithmetic.
+fn dbl_code(var g: G, e: Node) -> Str:
+  if e.k == "int": return "((double){e.ival})"
+  if e.k == "un" and e.kids.len == 1: return "(-" + dbl_code(&g, e.kids[0]) + ")"
+  if e.k == "bin" and e.kids.len == 2:
+    let l = dbl_code(&g, e.kids[0])
+    if e.op == "/": return "__builtin_trunc(" + l + " * (1.0 / {e.kids[1].ival}))"
+    return "(" + l + " " + e.op + " " + dbl_code(&g, e.kids[1]) + ")"
+  return "((double)(" + value(&g, e, "Int").code + "))"
+
 fn push(var g: G, e: Node) -> CT:
   if nargs_of(e) != 1 or e.kids[1].flag: err(g, e.line, ".push takes one value")
   let p = place(&g, e.kids[0].kids[0])
@@ -6243,6 +6356,10 @@ fn push(var g: G, e: Node) -> CT:
   write_check(&g, p, e.line, false)
   let code = value(&g, e.kids[1].kids[0], inner_of(p.ty)).code
   let tv = tmp(&g)
+  let fused = g.plain_idx.get(e.id, "")
+  if fused.startswith("^"):
+    # (a push the loop around it made room for: stored in place, push_fusable in c4_stmt.vu)
+    return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; " + fused[1..fused.len] + " = " + tv + "; }})", "~void")
   return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; vu_push_" + mg(g, p.ty) + "(&" + p.code + ", " + tv + "); }})", "~void")
 
 # Indexes are evaluated while other parts of the statement may point into the same list, so an index
@@ -6289,6 +6406,65 @@ type Args:
 fn pdesc(pn: Str) -> Str:
   if pn.len > 0 and pn[0] == '#': return "argument " + pn[1..pn.len]
   return "parameter '" + pn + "'"
+
+# Whether a value of type t, lent to a call, gives it nowhere to keep a node: no channel, Memo or
+# SharedMap inside, and no interface value or function value (what's behind those could hold one).
+fn no_sink(g: G, t: Str, var seen: {Str: Bool}) -> Bool:
+  if t in seen: return true
+  seen[t] = true
+  let k = tkind(g, t)
+  if k == "chan" or k == "memo" or k == "smap" or k == "iface" or k == "fn" or k == "lfn" or k == "named" or k == "gapp": return false
+  if k == "struct":
+    for f in g.structs[t].fields:
+      if not no_sink(g, f.ty, &seen): return false
+    return true
+  if k == "enum":
+    for v in g.enums[t].variants:
+      for f in v.fields:
+        if not no_sink(g, f.ty, &seen): return false
+    return true
+  if k == "map": return no_sink(g, map_key(t), &seen) and no_sink(g, map_val(t), &seen)
+  if k == "list" or k == "opt" or k == "shared" or k == "res": return no_sink(g, inner_of(t), &seen)
+  return true
+
+# A region for a value (see vu_rgn in the runtime): the node type's box name when a is a call that can
+# reach no node made before it, and its result, of type t, is a tree of one node type: a struct or enum
+# (or an optional of one) whose fields are plain values or optionals of itself, with no boxed
+# variants. The call can't fail, its var and own parameters take plain values, and what it borrows
+# can't be changed, moved or given a node to keep (no_sink); so every node it makes is in its result
+# or freed before it returns.
+fn rgn_box(g: G, a: Node, t: Str) -> Str:
+  if a.k != "call" or a.kids[0].k != "name": return ""
+  let fname = a.kids[0].name
+  if not (fname in g.fns) or fname in g.gfn_nodes or lookup(g, fname) >= 0: return ""
+  if g.fns[fname].fails or g.thr.get(fname, true): return ""
+  for pa in g.fns[fname].params:
+    let k = tkind(g, pa.ty)
+    let plain = is_scalar(pa.ty) or ((k == "struct" or k == "enum") and is_copy(g, pa.ty))
+    if (pa.is_var or pa.is_own) and not plain: return ""
+    var seen: {Str: Bool} = {}
+    if not plain and not no_sink(g, pa.ty, &seen): return ""
+  var base = t + ""
+  if tkind(g, t) == "opt":
+    if opt_inline(g, t): return ""
+    base = inner_of(t)
+  let bk = tkind(g, base)
+  if bk != "struct" and bk != "enum": return ""
+  let link = base + "?"
+  var links = 0
+  if bk == "struct":
+    for f in g.structs[base].fields:
+      if f.ty == link: links += 1
+      elif not is_copy(g, f.ty): return ""
+  else:
+    let nv = g.enums[base].variants.len
+    for i in 0..nv:
+      if boxed_key(base, i) in g.boxed: return ""
+      for f in g.enums[base].variants[i].fields:
+        if f.ty == link: links += 1
+        elif not is_copy(g, f.ty): return ""
+  if links == 0 or csize(g, base) > 1024: return ""
+  return box_name(g, base)
 
 fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args:
   # A variable passed to an owned parameter is moved after the other arguments are evaluated (so
@@ -6444,8 +6620,17 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           let co = coerce(g, r.code, r.ty, pt, a.line)
           code = co.code + ""
         let tv = tmp(&g)
-        pre.push(ct(g, pt) + " " + tv + " = " + code + ";")
-        if not is_copy(g, pt) and not lent: post.push(drop_code(g, pt, tv))
+        let rb = rgn_box(g, a, pt)
+        if rb != "" and not lent:
+          # built in a region of its own, freed all at once after this call (see rgn_box)
+          let rv = tmp(&g)
+          g.rgn_used[rb] = true
+          let dc = drop_code(g, pt, tv)
+          pre.push("VU_RGN_ON(" + rb + ", " + rv + "); " + ct(g, pt) + " " + tv + " = " + code + "; VU_RGN_OFF(" + rb + ", " + rv + ");")
+          post.push("VU_RGN_DROP(" + rv + ", " + dc[0..dc.len - 1] + ");")
+        else:
+          pre.push(ct(g, pt) + " " + tv + " = " + code + ";")
+          if not is_copy(g, pt) and not lent: post.push(drop_code(g, pt, tv))
         if by_value(g, pt): codes.push(tv)
         else: codes.push("&" + tv)
         continue
@@ -6530,6 +6715,17 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
     var all = ["{spawn_line}"]
     for c in codes: all.push(c)
     return wrap(&g, pre, "vu_spawn_" + name + "(" + join(all, ", ") + ")", post, "~void")
+  let pm = g.plain_idx.get(e.id, "")
+  if pm.startswith("@"):
+    # a copy of the function with the arithmetic proven for these arguments' ranges unchecked (rprove)
+    let ki = int(pm[1..pm.len]) else 0
+    let cname = g.nc_fns[ki].cname + ""
+    if g.spec:
+      g.nc_fns[ki].need = g.nc_fns[ki].need | 2
+      codes.push(g.spec_flag + "")
+      return wrap(&g, pre, "fn_" + cname + "__vf(" + join(codes, ", ") + ")", post, ret)
+    g.nc_fns[ki].need = g.nc_fns[ki].need | 1
+    return wrap(&g, pre, "fn_" + cname + "(" + join(codes, ", ") + ")", post, ret)
   if g.spec and g.vf_state.get(name, 0) == 1:
     # in a tried loop: the function's tried copy (made in build), which records failures in the flag
     if not (name in g.vf_set):
@@ -6837,6 +7033,9 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
     nargs(g, e, 1, "float")
     if parse_call(&g, e):
       err(g, e.line, "float(s) reads a number from text, which can fail, so handle its error: float(s)? passes it on, float(s) else <default> replaces it, or match float(s): with ok(v) and err(e) arms")
+    if g.plain_idx.get(e.id, "") == "D" and probe_type(&g, e.kids[1].kids[0]) == "Int":
+      # (proven exact in double: rprove in c4_stmt.vu)
+      return CT("(" + dbl_code(&g, e.kids[1].kids[0]) + ")", "Float")
     let c = value(&g, e.kids[1].kids[0], "")
     if not is_integer(c.ty): err(g, e.line, "float() converts an Int or Byte, not a " + tn(c.ty))
     return CT("((double)(" + c.code + "))", "Float")
@@ -7468,6 +7667,8 @@ fn jenc(g: G, t: Str) -> Str:
     return head + "vu_jcat(o, \"[\", 1); for (int64_t i = 0; i < v->len; i++) {{ if (i) vu_jcat(o, \",\", 1); vu_jenc_" + mg(g, inner_of(t)) + "(o, &v->data[i]); }} vu_jcat(o, \"]\", 1); }}"
   if k == "map":
     return head + "vu_jcat(o, \"{{\", 1); int64_t n = 0; for (int64_t i = 0; i < v->nents; i++) {{ if (!vu_mlive_" + mg(g, t) + "(&v->ents[i])) continue; if (n++) vu_jcat(o, \",\", 1); vu_jenc_Str(o, &v->ents[i].key); vu_jcat(o, \":\", 1); vu_jenc_" + mg(g, map_val(t)) + "(o, &v->ents[i].val); }} vu_jcat(o, \"}}\", 1); }}"
+  if k == "opt" and opt_inline(g, t):
+    return head + "if (!v->has) vu_jcat(o, \"null\", 4); else vu_jenc_" + mg(g, inner_of(t)) + "(o, &v->v); }}"
   if k == "opt":
     return head + "if (!*v) vu_jcat(o, \"null\", 4); else vu_jenc_" + mg(g, inner_of(t)) + "(o, *v); }}"
   if k == "struct":
@@ -7495,9 +7696,10 @@ fn jenc_fields(g: G, sn: Str, fs: [Fld], ptr: Str) -> Str:
   parts.push("vu_jcat(o, \"}}\", 1);")
   return join(parts, " ")
 
-fn vlist(n: Int) -> Str:
+# (named: the C struct's fields aren't in the order written, see field_decls)
+fn vlist(fs: [Fld]) -> Str:
   var xs: [Str] = []
-  for i in 0..n: xs.push("v{i}")
+  for i in 0..fs.len: xs.push("." + cf(fs[i].name) + " = v{i}")
   return join(xs, ", ")
 
 fn jdec(g: G, t: Str) -> Str:
@@ -7513,10 +7715,11 @@ fn jdec(g: G, t: Str) -> Str:
     return head + c + " r = {{0}}; if (!vu_jobj_begin(j)) return false; for (bool first = true;; first = false) {{ vu_str key = {{0}}; int k = vu_jobj_next(j, first, &key); if (k == 0) break; if (k < 0) {{ " + drop_code(g, t, "r") + " return false; }} " + ct(g, vt) + " x = {{0}}; if (!vu_jdec_" + mg(g, vt) + "(j, &x)) {{ vu_jpath(j, (const char *)key.data, key.len, 0); drop_Str(&key); " + drop_code(g, t, "r") + " return false; }} vu_mtake_" + m + "(&r, &key, x, 0); }} *out = r; return true; }}"
   if k == "opt":
     let it = inner_of(t)
+    if opt_inline(g, t): return head + "if (vu_jnull(j)) {{ *out = (" + c + "){{0}}; return true; }} " + ct(g, it) + " x = {{0}}; if (!vu_jdec_" + mg(g, it) + "(j, &x)) return false; *out = (" + c + "){{.v = x, .has = true}}; return true; }}"
     return head + "if (vu_jnull(j)) {{ *out = NULL; return true; }} " + ct(g, it) + " x = {{0}}; if (!vu_jdec_" + mg(g, it) + "(j, &x)) return false; *out = vu_box_" + box_name(g, it) + "(x); return true; }}"
   if k == "struct":
     let fs = g.structs[t].fields
-    return head + jdec_fields(g, t, fs, "*out = (T_" + t + "){{" + vlist(fs.len) + "}};") + " }}"
+    return head + jdec_fields(g, t, fs, "*out = (T_" + t + "){{" + vlist(fs) + "}};") + " }}"
   let vs = g.enums[t].variants
   var plain: [Str] = []
   var names: [Str] = []
@@ -7546,9 +7749,9 @@ fn jdec(g: G, t: Str) -> Str:
     let name = jname(vs[kk].name)
     var build = ""
     if boxed_key(t, kk) in g.boxed:
-      build = "*out = (T_" + t + "){{.tag = {kk}, .u.b{kk} = vu_box_{kk}_" + t + "((T_{kk}_" + t + "){{" + vlist(fs.len) + "}})}};"
+      build = "*out = (T_" + t + "){{.tag = {kk}, .u.b{kk} = vu_box_{kk}_" + t + "((T_{kk}_" + t + "){{" + vlist(fs) + "}})}};"
     else:
-      build = "*out = (T_" + t + "){{.tag = {kk}, .u.v{kk} = {{" + vlist(fs.len) + "}}}};"
+      build = "*out = (T_" + t + "){{.tag = {kk}, .u.v{kk} = {{" + vlist(fs) + "}}}};"
     helpers += "static bool vu_jdec_" + m + "_{kk}(vu_jp *j, " + c + " *out) {{ " + jdec_fields(g, "", fs, build) + " }}\n"
     var dr = ""
     if not is_copy(g, t): dr = drop_code(g, t, "(*out)")
@@ -7769,7 +7972,7 @@ fn run_block(var g: G, b: Node) -> Bool:
     while j >= 0:
       let v = order[j]
       if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes" and not (v in g.stack_vars):
-        emit(&g, drop_code(g, g.vars[v].ty, g.vars[v].cname))
+        emit(&g, local_drop(g, v))
       j -= 1
   let sc = g.scopes.pop()
   var u = sc.unfreeze.len - 1
@@ -7858,6 +8061,56 @@ fn hoist_tries(var g: G, st: Node):
     s_let(&g, hl)
     g.hoisted[t.id] = name
 
+# A [Bool] kept as bits (vu_bits in the runtime: a bit an element where that's faster, a byte
+# elsewhere; see VU_BITS): var xs = [true] * n (or false) whose name the rest of its block uses only as
+# xs[i], xs[i] = b and xs.len, never in a par loop (iterations would write bits of the same word) or a
+# closure. Anything else, a move, a call taking xs, a loop over it, a slice, keeps the list as it is.
+fn bits_init(n: Node) -> Bool:
+  if n.kids.len == 0: return false
+  let e = n.kids[0]
+  return e.k == "bin" and e.op == "*" and e.kids.len == 2 and e.kids[0].k == "list" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "bool"
+
+fn bits_reads(e: Node, name: Str, in_par: Bool) -> Bool:
+  if e.k == "name": return e.name != name
+  if e.k == "lambda" or e.k == "fnstmt": return not mentions(e, name)
+  if e.k == "range" and e.is_par: return not mentions(e, name)
+  if (e.k == "let" or (e.k == "if" and e.flag2)) and e.name == name: return false
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == name: return bits_reads(e.kids[1], name, in_par)
+  if e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == name: return true
+  if e.k == "assign" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == name: return false
+  for k in e.kids:
+    if not bits_reads(k, name, in_par): return false
+  return true
+
+# Whether e only reads name: as the start of a field, or as an argument to a function's borrowed
+# parameter. Anything else (a move, &, a method call on it, a closure, an if or match on it) says no.
+fn rgn_reads(g: G, e: Node, name: Str) -> Bool:
+  if e.k == "name": return e.name != name
+  if e.k == "lambda": return not mentions(e, name)
+  if e.k == "field" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == name: return true
+  if e.k == "call" and e.kids.len > 0:
+    let callee = e.kids[0]
+    if callee.k == "field": return not mentions(e, name)
+    if callee.k != "name" or not (callee.name in g.fns) or callee.name in g.gfn_nodes: return not mentions(e, name)
+    let ps = g.fns[callee.name].params
+    for j in 1..e.kids.len:
+      let a = e.kids[j]
+      if a.kids.len == 0: return not mentions(e, name)
+      let x = a.kids[0]
+      if x.k == "name" and x.name == name:
+        if j - 1 >= ps.len or ps[j - 1].is_own or ps[j - 1].is_var or a.name != "": return false
+      elif not rgn_reads(g, x, name): return false
+    return true
+  for k in e.kids:
+    if not rgn_reads(g, k, name): return false
+  return true
+
+fn mentions(e: Node, name: Str) -> Bool:
+  if e.k == "name" and e.name == name: return true
+  for k in e.kids:
+    if mentions(k, name): return true
+  return false
+
 fn stmts(var g: G, b: Node) -> Bool:
   var div = false
   # (each name's last statement in the block, and its mentions in the current one: whether a Str
@@ -7867,6 +8120,20 @@ fn stmts(var g: G, b: Node) -> Bool:
   if need:
     for i in 0..b.kids.len: last_names(b.kids[i], i, &r.last)
   g.rest.push(r)
+  # (a [b] * n the rest of the block only indexes may be kept as bits: see bits_reads and s_let)
+  for i in 0..b.kids.len:
+    if b.kids[i].k == "let" and b.kids[i].flag and b.kids[i].ty == "" and bits_init(b.kids[i]):
+      var ok = true
+      for j in i + 1..b.kids.len:
+        if ok and not bits_reads(b.kids[j], b.kids[i].name, false): ok = false
+      if ok: g.bits_ok[b.kids[i].id] = true
+  # (a let the rest of the block only reads may be built in a region: see rgn_box and s_let)
+  for i in 0..b.kids.len:
+    if b.kids[i].k == "let" and not b.kids[i].flag and b.kids[i].kids.len > 0 and b.kids[i].kids[0].k == "call":
+      var ok = true
+      for j in i + 1..b.kids.len:
+        if ok and not rgn_reads(g, b.kids[j], b.kids[i].name): ok = false
+      if ok: g.rgn_ok[b.kids[i].id] = true
   for i in 0..b.kids.len:
     let st = b.kids[i]
     if div:
@@ -8365,6 +8632,18 @@ fn s_let(var g: G, n: Node) -> Bool:
     if st0 == "Str" and not n.flag and (ty == "" or ty == "Str") and place(&g, e.kids[0]).ok: return str_slice_let(&g, n)
   if not n.flag and (ty == "" or ty == "[Str]") and e.k == "call" and e.kids[0].k == "field" and e.kids[0].name == "split" and split_call(&g, e) and place(&g, e.kids[0].kids[0]).ok: return split_let(&g, n)
   if not n.flag and (ty == "" or ty == "Str") and strip_view_call(&g, e): return str_slice_let(&g, n)
+
+  if n.id in g.bits_ok:
+    # (var xs = [b] * n kept as bits: see bits_init)
+    let cnt = value(&g, e.kids[1], "Int")
+    let bname = var_cname(&g, n.name)
+    let bv = new_var(&g, n.name, "[Bool]", bname, "local", true, false, n.line)
+    declare(&g, bv)
+    g.vars[bv].bits = true
+    var bit = "false"
+    if e.kids[0].kids[0].flag: bit = "true"
+    emit(&g, "vu_bits " + bname + " = vu_bits_new(" + cnt.code + ", " + bit + ", {n.line});")
+    return false
   var c = CT("", "")
   if not n.flag and (e.k == "name" or e.k == "field" or e.k == "index"):
     let r = gen(&g, e, ty)
@@ -8409,7 +8688,16 @@ fn s_let(var g: G, n: Node) -> Bool:
   let cname = var_cname(&g, n.name)
   let v = new_var(&g, n.name, c.ty, cname, "local", n.flag, false, n.line)
   declare(&g, v)
-  emit(&g, ct(g, c.ty) + " " + cname + " = " + c.code + ";")
+  # let t = make(d): built in a region when nothing older can reach it (rgn_box); a let can't be
+  # changed, so unless it's moved its drop gives the region back (local_drop)
+  var rb = ""
+  if not n.flag and n.id in g.rgn_ok: rb = rgn_box(g, e, c.ty)
+  if rb != "":
+    let rv = tmp(&g)
+    g.rgn_used[rb] = true
+    g.vars[v].rgn = rv
+    emit(&g, "VU_RGN_ON(" + rb + ", " + rv + "); " + ct(g, c.ty) + " " + cname + " = " + c.code + "; VU_RGN_OFF(" + rb + ", " + rv + ");")
+  else: emit(&g, ct(g, c.ty) + " " + cname + " = " + c.code + ";")
   return false
 
 # let x = s[a..b] of a string in a variable (or a field, an element): x is a view of those bytes in s,
@@ -8637,6 +8925,11 @@ fn s_assign(var g: G, n: Node) -> Bool:
       err(g, n.line, "to change part of a map value, put the key in a variable first: let k = ...; m[k].x = ...")
     err(g, n.line, "can't assign to this (constants can't change)")
   write_check(&g, p, n.line, n.op == "=")
+  if p.bits != "":
+    if n.op != "=": err(g, n.line, "'" + n.op + "' needs a number on the left, not Bool")
+    let bc = stmt_value(&g, rhs, "Bool")
+    emit(&g, p.bits + bc.code + ");")
+    return false
   var ty = ct(g, p.ty)
   if p.n32 != "": ty = "int32_t"
   let tv = tmp(&g)
@@ -8703,6 +8996,12 @@ fn s_assign(var g: G, n: Node) -> Bool:
     # an accumulator the loop around it checked once (see vaccum)
     let sv = n32_wrap(&g, p, "*" + pp + " " + op + " " + tv, n.line)
     emit(&g, "{{ " + vty + " " + tv + " = " + c.code + "; " + ty + " *" + pp + " = &" + p.code + "; *" + pp + " = " + sv + "; }}")
+  elif fname != "" and p.ty == "Int" and p.n32 == "" and g.spec and n.id in g.mag_acc and (op == "+" or op == "-"):
+    # a sum in a tried loop (see vcopies): added without a check, its largest term kept (an OR of the
+    # terms' sizes, one instruction less, measured slower: the loop around it vectorized worse)
+    let mx = g.mag_acc[n.id] + ""
+    let av = tmp(&g)
+    emit(&g, "{{ " + vty + " " + tv + " = " + c.code + "; " + ty + " *" + pp + " = &" + p.code + "; *" + pp + " = (int64_t)((uint64_t)*" + pp + " " + op + " (uint64_t)" + tv + "); uint64_t " + av + " = " + tv + " < 0 ? 0 - (uint64_t)" + tv + " : (uint64_t)" + tv + "; " + mx + " = " + av + " > " + mx + " ? " + av + " : " + mx + "; }}")
   elif fname != "":
     var cur = "*" + pp
     if p.n32 != "": cur = "(int64_t)*" + pp
@@ -8814,6 +9113,7 @@ fn s_return(var g: G, n: Node) -> Bool:
   emit(&g, ct(g, ret) + " " + rv + " = " + c.code + ";")
   emit_drops_from(&g, 0)
   if g.fails: emit(&g, "return (" + ct(g, g.rett) + "){{.bad = 0, .val = " + rv + "}};")
+  elif g.boxret != "": emit(&g, "VU_SLOT_LATE(" + g.boxret + ", vu_bn); *vu_bn = " + rv + "; return vu_bn;")
   else: emit(&g, "return " + rv + ";")
   close(&g)
   return true
@@ -8855,19 +9155,26 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
   let t = r.ty
   if tkind(g, t) != "opt": err(g, n.line, "'if " + n.name + " = ...' needs an optional value (T?), but this is " + tn(t))
   var subj = ""
+  let inl = opt_inline(g, t)
   if not r.p.ok:
     let cname = tmp(&g)
     let hv = new_var(&g, "$", t, cname, "local", false, false, n.line)
     emit(&g, ct(g, t) + " " + cname + " = " + r.code + ";")
     order_push(&g, hv)
     subj = cname
+    if inl:
+      subj = tmp(&g)
+      emit(&g, ct(g, t) + " *" + subj + " = &" + cname + ";")
   else:
     if n.flag: write_check(&g, r.p, n.line, false)
     subj = tmp(&g)
-    emit(&g, ct(g, t) + " " + subj + " = " + r.p.code + ";")
+    # (kept in place: the binding points into the optional itself, so 'if var' changes it)
+    if inl: emit(&g, ct(g, t) + " *" + subj + " = &" + r.p.code + ";")
+    else: emit(&g, ct(g, t) + " " + subj + " = " + r.p.code + ";")
   let bt = inner_of(t)
   let snap = snapshot(g)
-  open(&g, "if (" + subj + ") {{")
+  if inl: open(&g, "if (" + subj + "->has) {{")
+  else: open(&g, "if (" + subj + ") {{")
   if r.p.ok:
     var mode = "read"
     if n.flag: mode = "lock"
@@ -8876,7 +9183,8 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
   let vc = var_cname(&g, n.name)
   let v = new_var(&g, n.name, bt, vc, "ref", n.flag, true, n.line)
   declare(&g, v)
-  emit(&g, ct(g, bt) + " *" + vc + " = " + subj + ";")
+  if inl: emit(&g, ct(g, bt) + " *" + vc + " = &" + subj + "->v;")
+  else: emit(&g, ct(g, bt) + " *" + vc + " = " + subj + ";")
   let div = run_block(&g, n.kids[1])
   if r.p.ok: g.vars[r.p.root].frozen.pop()
   if not div: ends.push(snapshot(g))
@@ -8955,6 +9263,14 @@ fn s_while(var g: G, n: Node) -> Bool:
   merge(&g, ms)
   return false
 
+# How many nodes a statement or expression has (counting stops past 1000).
+fn node_count(n: Node, have: Int) -> Int:
+  var c = have + 1
+  for k in n.kids:
+    if c > 1000: return c
+    c = node_count(k, c)
+  return c
+
 fn s_range(var g: G, n: Node) -> Bool:
   let a = value(&g, n.kids[0], "Int")
   let b = value(&g, n.kids[1], "Int")
@@ -8962,7 +9278,9 @@ fn s_range(var g: G, n: Node) -> Bool:
   let ta = tmp(&g)
   let tb = tmp(&g)
   emit(&g, "int64_t " + ta + " = " + a.code + "; int64_t " + tb + " = " + b.code + ";")
-  let pushed = rep_enter(&g, n.line, "for " + n.name)
+  var what = "for " + n.name
+  if n.name.startswith("$"): what = "for " + n.name[1..n.name.len] + " in ..."   # (each_as_range)
+  let pushed = rep_enter(&g, n.line, what)
   var step = "1"
   let body = n.kids[n.kids.len - 1]
   if n.flag2:
@@ -9152,12 +9470,50 @@ fn s_range(var g: G, n: Node) -> Bool:
     var header = ""
     if not n.flag and step == "1":
       header = "for (int64_t " + cn + " = " + ta + "; " + cn + " < " + tb + "; " + cn + "++) {{"
+    elif not n.flag:
+      # a step: counted passes (the C compiler sees a plain loop; the counter never steps past b)
+      let k = tmp(&g)
+      let cnt = tmp(&g)
+      header = "for (uint64_t " + k + " = 0, " + cnt + " = " + ta + " < " + tb + " ? ((uint64_t)" + tb + " - (uint64_t)" + ta + " - 1) / (uint64_t)" + step + " + 1 : 0; " + k + " < " + cnt + "; " + k + "++) {{ int64_t " + cn + " = (int64_t)((uint64_t)" + ta + " + " + k + " * (uint64_t)" + step + ");"
     else:
       let ok = tmp(&g)
       var cmp = "<"
       if n.flag: cmp = "<="
       header = "for (int64_t " + cn + " = " + ta + ", " + ok + " = 1; " + ok + " && " + cn + " " + cmp + " " + tb + "; " + ok + " = !__builtin_add_overflow(" + cn + ", " + step + ", &" + cn + ")) {{"
-    div = versioned(&g, n, header, cn, ta, tb, step, before, &lp)
+    # A small loop of a few passes known when it's compiled (for _ in 0..10): unrolled whole, by gcc
+    # and clang alike (mandelbrot's 10 x 5: clang 12% fewer instructions, gcc 8%; clang unrolls only
+    # the inner one by itself)
+    if not n.flag and step == "1" and n.kids[0].k == "int" and n.kids[1].k == "int":
+      let trips = n.kids[1].ival - n.kids[0].ival
+      # (VU_UNROLL16: the pragma, except under AddressSanitizer, where gcc's whole unrolling of a loop
+      # that inlines a call taking a local's address reported a stack-use-after-scope that isn't one:
+      # targeted 148 on Linux x86-64, with the map lookup's probe slot)
+      if trips >= 2 and trips <= 16 and node_count(body, 0) <= 60: header = "VU_UNROLL16 " + header
+    let fl = push_fusable(g, n)
+    if fl != "" and not n.flag and step == "1":
+      # for i in a..b: xs.push(e), xs not otherwise named: room for every element made once, and each
+      # stored in place (the C compiler can then copy or vectorize it); for more than 2^32 passes the
+      # ordinary loop (it would run out of memory where the ordinary one might first stop otherwise)
+      let lv = var_lv(g, lookup(g, fl))
+      let lt = g.vars[lookup(g, fl)].ty + ""
+      let trips = tmp(&g)
+      let dv = tmp(&g)
+      emit(&g, "uint64_t " + trips + " = " + ta + " < " + tb + " ? (uint64_t)" + tb + " - (uint64_t)" + ta + " : 0;")
+      open(&g, "if (" + trips + " <= 4294967296u) {{")
+      emit(&g, "if ((uint64_t)((" + lv + ").cap - (" + lv + ").len) < " + trips + ") vu_reserve_" + mg(g, lt) + "(&" + lv + ", (int64_t)" + trips + " > (" + lv + ").cap ? (int64_t)" + trips + " : (" + lv + ").cap, {n.line});")
+      emit(&g, ct(g, inner_of(lt)) + " *" + dv + " = (" + lv + ").data + (" + lv + ").len;")
+      let pb = n.kids[n.kids.len - 1]
+      let pid = pb.kids[pb.kids.len - 1].kids[0].id
+      g.plain_idx[pid] = "^" + dv + "[" + cn + " - " + ta + "]"
+      versioned(&g, n, header, cn, ta, tb, step, before, &lp)
+      g.plain_idx.remove(pid)
+      emit(&g, "(" + lv + ").len += (int64_t)" + trips + ";")
+      close(&g)
+      restore(&g, before)
+      open(&g, "else {{")
+      div = versioned(&g, n, header, cn, ta, tb, step, before, &lp)
+      close(&g)
+    else: div = versioned(&g, n, header, cn, ta, tb, step, before, &lp)
   close(&g)
   let ends = ends_of(g, div, lp.cont)
   loop_check(&g, before, ends)
@@ -9374,7 +9730,8 @@ fn vscan(e: Node, lv: Str, depth: Int, var s: VScan):
 
 type VPlan:
   pre: Str             # C: every hoisted index is in range on every pass ("" for none)
-  ids: {Int: Str}      # hoisted index node -> its index in C
+  ids: {Int: Str}      # hoisted index node -> its index in C (and arithmetic proven: see rprove)
+  always: {Int: Str} = {}   # arithmetic proven without a check before the loop: unchecked in every copy
 
 # Whether list name can't change length in the loop scanned into s (so its length can be read once).
 fn stable_list(g: G, s: VScan, name: Str) -> Bool:
@@ -9397,6 +9754,8 @@ fn vhoist(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> 
   var consts: [Str] = []
   for x in s.idx:
     if x.kind == 2 or not stable_list(g, s, x.list): continue
+    # (already unchecked in every copy: for x in xs's own index, each_as_range)
+    if g.plain_idx.get(x.id, "") == "*": continue
     let llv = var_lv(g, lookup(g, x.list))
     if x.kind == 1 or x.kind == 3:
       if x.kind == 1: plan.ids[x.id] = "{x.off}"
@@ -9420,6 +9779,33 @@ fn vhoist(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> 
     if x.off > hi[key]: hi[key] = x.off
     if x.off == 0 and sc == "": plan.ids[x.id] = cn + ""
     else: plan.ids[x.id] = "(" + cn + sc + " + ({x.off}))"
+  # xs[b] where the loop only ever sets b = lv (best_by's `if better(xs[i], xs[b]): b = i`): b is its
+  # value before the loop or a value the counter has had, so with both in range (and xs not resized)
+  # every read is
+  var held: {Str: Bool} = {}
+  for x in s.idx:
+    if x.kind != 2 or not stable_list(g, s, x.list) or g.plain_idx.get(x.id, "") == "*": continue
+    if not (x.name in s.changed) or x.name in s.refd or x.name in s.decl or x.name == n.name or x.name in s.inc or x.name in s.dec: continue
+    let v = lookup(g, x.name)
+    if v < 0 or g.vars[v].ty != "Int" or (g.vars[v].kind != "local" and g.vars[v].kind != "param"): continue
+    var only = true
+    for a in s.accs:
+      if a.name == x.name and (a.op != "=" or a.rhs.k != "name" or a.rhs.name != n.name): only = false
+    if not only: continue
+    let llv = var_lv(g, lookup(g, x.list))
+    plan.ids[x.id] = "*"
+    let key = x.list + "|=" + x.name
+    if not (key in held):
+      held[key] = true
+      consts.push("(uint64_t)" + var_lv(g, v) + " < (uint64_t)(" + llv + ").len")
+    # (and the counter's range, as for xs[lv])
+    let ck = x.list + "|"
+    if not (ck in lo):
+      lo[ck] = 0
+      hi[ck] = 0
+      sym[ck] = ""
+      lists[ck] = llv
+      order.push(ck)
   var conds: [Str] = []
   for key in order:
     let w = replace_all(sym[key], " + ", " + (__int128)")
@@ -9512,6 +9898,11 @@ fn vrange(g: G, n: Node, ta: Str, tb: Str, s: VScan, cands: {Str: Bool}, ranges:
   if e.k == "int":
     if e.big or e.ival > VMAX_OFF: return vr_fail()
     return VRange(true, false, "(__int128){e.ival}", "(__int128){e.ival}")
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name in g.elem_iv and lookup(g, e.kids[0].name) >= 0:
+    let ev = g.elem_iv[e.kids[0].name]
+    return VRange(true, false, "(__int128){ev.lo}", "(__int128){ev.hi}")
+  if e.k == "name" and e.name in s.decl and e.name in g.fn_lets and not (e.name in s.changed):
+    return vrange(g, n, ta, tb, s, cands, ranges, g.fn_lets[e.name], depth + 1)
   if e.k == "name":
     if e.name in ranges: return VRange(true, false, ranges[e.name].lo + "", ranges[e.name].hi + "")
     if e.name in cands: return VRange(false, true, "", "")
@@ -9535,6 +9926,16 @@ fn vrange(g: G, n: Node, ta: Str, tb: Str, s: VScan, cands: {Str: Bool}, ranges:
       if not a.ok or not b.ok: return vr_fail()
       if e.op == "+": return VRange(true, false, "(" + a.lo + " + " + b.lo + ")", "(" + a.hi + " + " + b.hi + ")")
       return VRange(true, false, "(" + a.lo + " - " + b.hi + ")", "(" + a.hi + " - " + b.lo + ")")
+    if e.op == "*" and (e.kids[1].k == "int" or e.kids[0].k == "int"):
+      # (by a literal of at most 2^40: the product stays within 128 bits)
+      var li = 1
+      if e.kids[0].k == "int": li = 0
+      let lit = e.kids[li]
+      if lit.big or lit.ival > VMAX_OFF or lit.ival < 0: return vr_fail()
+      let a = vrange(g, n, ta, tb, s, cands, ranges, e.kids[1 - li], depth + 1)
+      if a.pending: return VRange(false, true, "", "")
+      if not a.ok: return vr_fail()
+      return VRange(true, false, "(" + a.lo + " * {lit.ival})", "(" + a.hi + " * {lit.ival})")
   return vr_fail()
 
 # Whether e is a Byte: s[i] of a Str or an element of a [Byte] list, or a Byte variable.
@@ -9603,24 +10004,922 @@ fn while_hoist(var g: G, n: Node) -> VPlan:
   if conds.len > 0: plan.pre = join(dedup(conds), " && ")
   return plan
 
+# ============================================================================ range proofs
+# In a range loop, Int arithmetic whose operands' ranges are known can't overflow, and is generated
+# unchecked (a plain C operation). The ranges come from literals, Byte reads (0..255), `x & c`, and
+# the loop's leaves: its counter, the Int variables it doesn't change and the lengths of lists it
+# doesn't resize. A leaf whose range isn't fixed by the program is boxed: the hoisted copy runs only
+# when, checked once before the loop, every leaf a proof needs is in [0, B] (or [-B, B]); the box B is
+# the widest that proves the most operations. Ranges flow through `let`s and into the functions a
+# loop calls (those with a tried copy): a call whose callee's arithmetic is proven for its arguments'
+# ranges calls a copy of it made for those ranges (fn_<name>__nc<n>). A proof needing no box holds in
+# every copy of the loop. Ranges are kept within +-2^61, so the proofs' own sums can't overflow.
+
+const RLIM = 4611686018427387903   # 2^62 - 1: two such bounds add or subtract within an Int
+const RLEN = 72057594037927936     # 2^56: the most a length can be (vu_len)
+const DEXACT = 9007199254740992    # 2^53: Ints up to this are exact in double arithmetic
+
+type IV:
+  ok: Bool
+  lo, hi: Int
+  deps: [Str]   # the boxed leaves and hypotheses the range relies on
+
+# xs[e] in range when cond holds (xs is longer than e's top, or e = x % m with x >= 0 and m <= len)
+type RIdx:
+  id: Int
+  cond: Str
+  deps: [Str]
+
+type RCall:
+  id: Int
+  name, key: Str
+  marks: {Int: Str}
+  deps: [Str]
+
+type RCtx:
+  b: Int
+  signed: Bool
+  lv: Str
+  clo, chi: Int
+  cdeps: [Str]
+  marks: {Int: Str}
+  mdeps: {Int: [Str]}    # what each mark relies on
+  guards: {Str: Str}     # boxed leaf -> its check in C
+  calls: [RCall]
+  score: Int
+  depth: Int             # 0: the loop's body; 1: a callee's
+  rets: [IV]
+  dex: {Int: Bool}       # Int expressions exact in double arithmetic (every part within +-2^53)
+  skip: {Int: Bool}      # hoisted indexes computed as the plan says (their expression isn't generated)
+  divs: {Str: Bool}      # names used as divisors: boxed in [1, B) instead
+  hyp: {Str: IV}         # variables the loop assigns, supposed to stay in their box ("h:x")
+  hdeps: {Str: [Str]}    # "h:x" -> what the values assigned to x rely on
+  viol: {Str: Bool}      # variables assigned a value outside their box
+  hseen: {Str: Int}      # assignments to each seen (all must be, or it's given up on)
+  hval: {Str: IV}        # the range of the values assigned to each
+  idx: [RIdx]            # indexes into lists the loop doesn't resize, with known ranges
+  facts: Bool            # elem_facts: no boxes, and the values written into lists are recorded
+  ewrites: {Str: IV}     # list -> the range of the values written into it (not ok: unknown)
+  lmod: {Str: RIdx}      # let l = x % m (x >= 0, m steady): l -> m's C (cond) and what x >= 0 relies on
+
+fn iv_top() -> IV:
+  return IV(false, 0, 0, [])
+
+fn iv_mk(lo: Int, hi: Int, a: [Str], b: [Str]) -> IV:
+  if lo < 0 - RLIM or hi > RLIM: return iv_top()
+  var d = copy_strs(a)
+  for x in b:
+    if not has_str(d, x): d.push(x + "")
+  return IV(true, lo, hi, d)
+
+fn iv_copy(a: IV) -> IV:
+  return IV(a.ok, a.lo, a.hi, copy_strs(a.deps))
+
+fn deps_add(var d: [Str], a: [Str]):
+  for x in a:
+    if not has_str(d, x): d.push(x + "")
+
+# x * y for bounds within +-RLIM, or ok false when the product leaves that range
+type RMul:
+  ok: Bool
+  v: Int
+
+fn rmul(x: Int, y: Int) -> RMul:
+  if x == 0 or y == 0: return RMul(true, 0)
+  if abs(x) > RLIM / abs(y): return RMul(false, 0)
+  return RMul(true, x * y)
+
+fn iv_mul(a: IV, b: IV) -> IV:
+  let p1 = rmul(a.lo, b.lo)
+  let p2 = rmul(a.lo, b.hi)
+  let p3 = rmul(a.hi, b.lo)
+  let p4 = rmul(a.hi, b.hi)
+  if not (p1.ok and p2.ok and p3.ok and p4.ok): return iv_top()
+  return iv_mk(min(min(p1.v, p2.v), min(p3.v, p4.v)), max(max(p1.v, p2.v), max(p3.v, p4.v)), a.deps, b.deps)
+
+# the smallest 2^k - 1 at or above x (x >= 0)
+fn ones_above(x: Int) -> Int:
+  var m = 0
+  while m < x and m < RLIM: m = m * 2 + 1
+  return m
+
+fn rp_mark(var c: RCtx, id: Int, m: Str, a: IV, b: IV):
+  c.marks[id] = m
+  c.score += 1
+  var d = copy_strs(a.deps)
+  deps_add(&d, b.deps)
+  c.mdeps[id] = d
+
+# A boxed leaf: its range, and the check the hoisted copy makes.
+fn rp_leaf(var c: RCtx, key: Str, cv: Str, nonneg: Bool, name: Str) -> IV:
+  if c.facts: return iv_top()
+  var lo = 0 - c.b
+  if nonneg or not c.signed: lo = 0
+  if name in c.divs: lo = 1
+  c.guards[key] = cv + " >= {lo} && " + cv + " <= {c.b - 1}"
+  return IV(true, lo, c.b - 1, [key])
+
+fn rp_name(g: G, var c: RCtx, s: VScan, e: Node, env: {Str: IV}) -> IV:
+  let x = e.name
+  if x in env: return iv_copy(env[x])
+  if c.depth == 0 and x == c.lv and not (x in s.decl) and not (x in s.changed): return IV(true, c.clo, c.chi, copy_strs(c.cdeps))
+  if c.depth == 0 and x in c.hyp: return iv_copy(c.hyp[x])
+  if x in g.const_ival and (c.depth > 0 or lookup(g, x) < 0):
+    let v = g.const_ival[x]
+    return iv_mk(v, v, [], [])
+  if c.depth > 0: return iv_top()
+  let cv = steady_int(g, s, x)
+  if cv == "": return iv_top()
+  return rp_leaf(&c, "v:" + x, cv, false, x)
+
+fn rp_exprs(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}):
+  for k in e.kids: rp_expr(g, &c, s, k, &env)
+
+# The range of Int expression e (not ok when unknown, or not an Int), marking what it proves.
+fn rp_expr(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
+  let k = e.k
+  if k == "int":
+    if e.big: return iv_top()
+    if abs(e.ival) <= DEXACT: c.dex[e.id] = true
+    return iv_mk(e.ival, e.ival, [], [])
+  if k == "name":
+    let r = rp_name(g, &c, s, e, env)
+    if r.ok and r.lo >= 0 - DEXACT and r.hi <= DEXACT: c.dex[e.id] = true
+    return r
+  if k == "un" and e.op == "-" and e.kids.len == 1:
+    let a = rp_expr(g, &c, s, e.kids[0], &env)
+    if not a.ok: return iv_top()
+    rp_mark(&c, e.id, "#", a, iv_top())
+    if e.kids[0].id in c.dex: c.dex[e.id] = true
+    return iv_mk(0 - a.hi, 0 - a.lo, a.deps, [])
+  if k == "field" and e.name == "len" and e.kids.len == 1:
+    let o = e.kids[0]
+    if c.depth == 0 and o.k == "name" and not (o.name in env) and stable_list(g, s, o.name) and c.b < RLEN:
+      return rp_leaf(&c, "len:" + o.name, "(" + var_lv(g, lookup(g, o.name)) + ").len", true, "")
+    rp_exprs(g, &c, s, e, &env)
+    return iv_mk(0, RLEN, [], [])
+  if k == "call": return rp_call(g, &c, s, e, &env)
+  if k == "index" and e.id in c.skip and e.kids.len == 2:
+    rp_expr(g, &c, s, e.kids[0], &env)
+    if c.depth == 0 and e.kids[0].k == "name" and not (e.kids[0].name in env) and e.kids[0].name in g.elem_iv: return iv_copy(g.elem_iv[e.kids[0].name])
+    return iv_top()
+  if k == "index" and e.kids.len == 2 and c.depth == 0 and e.kids[0].k == "name" and not (e.kids[0].name in env):
+    let r = rp_expr(g, &c, s, e.kids[1], &env)
+    let ln = e.kids[0].name
+    var ev = iv_top()
+    if ln in g.elem_iv: ev = iv_copy(g.elem_iv[ln])
+    # (only small ranges: a check that the list is longer than a large one would often fail, and
+    # take the hoisted copy's other proofs with it)
+    if stable_list(g, s, ln):
+      let len = "(" + var_lv(g, lookup(g, ln)) + ").len"
+      let ix = e.kids[1]
+      if r.ok and r.lo >= 0 and r.hi < 4096:
+        c.idx.push(RIdx(e.id, len + " > {r.hi}", copy_strs(r.deps)))
+        c.score += 1
+      elif ix.k == "name" and ix.name in c.lmod and ix.name in env:
+        # (l from let l = x % m, as below)
+        let mv = c.lmod[ix.name].cond + ""
+        c.idx.push(RIdx(e.id, mv + " >= 1 && " + mv + " <= " + len, copy_strs(c.lmod[ix.name].deps)))
+        c.score += 1
+      elif ix.k == "bin" and ix.op == "%" and ix.kids.len == 2 and ix.kids[1].k == "name" and not (ix.kids[1].name in env):
+        # x % m (x >= 0, m the same on every pass) is in [0, m - 1] when it doesn't stop
+        let mv = steady_int(g, s, ix.kids[1].name)
+        let xr = rp_expr(g, &c, s, ix.kids[0], &env)
+        if mv != "" and xr.ok and xr.lo >= 0:
+          c.idx.push(RIdx(e.id, mv + " >= 1 && " + mv + " <= " + len, copy_strs(xr.deps)))
+          c.score += 1
+    return ev
+  if k == "bin" and e.kids.len == 2:
+    let a = rp_expr(g, &c, s, e.kids[0], &env)
+    let b = rp_expr(g, &c, s, e.kids[1], &env)
+    let r = rp_bin(&c, e.id, "#", e.op, a, b)
+    # (x % m with x >= 0, for rp_stmt's let l = x % m)
+    if e.op == "%" and a.ok and a.lo >= 0: c.lmod["#{e.id}"] = RIdx(0, "", copy_strs(a.deps))
+    # exact in double: + - * of exact parts within +-2^53, and x / 2^k of x >= 0 (trunc of an exact
+    # quotient); float() of such an expression is then computed in double (rp_call)
+    if r.ok and r.lo >= 0 - DEXACT and r.hi <= DEXACT and e.kids[0].id in c.dex:
+      let rk = e.kids[1]
+      if (e.op == "+" or e.op == "-" or e.op == "*") and rk.id in c.dex: c.dex[e.id] = true
+      elif e.op == "/" and a.lo >= 0 and rk.k == "int" and not rk.big and rk.ival > 0 and rk.ival <= 1 << 20 and (rk.ival & (rk.ival - 1)) == 0: c.dex[e.id] = true
+    return r
+  if k == "block" or k == "assign" or k == "let" or k == "if" or k == "while" or k == "range" or k == "each" or k == "return":
+    # (statements inside an expression: an else block)
+    let none: {Str: Bool} = {}
+    rp_stmt(g, &c, s, e, &env, none)
+    return iv_top()
+  rp_exprs(g, &c, s, e, &env)
+  return iv_top()
+
+# The range of a op b, marking node id with m when it can't overflow (m "": no mark).
+fn rp_bin(var c: RCtx, id: Int, m: Str, op: Str, a: IV, b: IV) -> IV:
+  if op == "%" and not a.ok and b.ok and (b.lo > 0 or b.hi < 0):
+    # x % m is within (-|m|, |m|) whatever x is (when it doesn't stop)
+    let mx = max(abs(b.lo), abs(b.hi)) - 1
+    return iv_mk(0 - mx, mx, b.deps, [])
+  if not a.ok or not b.ok:
+    # x & c (c >= 0) is in [0, c] whatever x is
+    if op == "&" and a.ok and a.lo >= 0: return iv_mk(0, a.hi, a.deps, [])
+    if op == "&" and b.ok and b.lo >= 0: return iv_mk(0, b.hi, b.deps, [])
+    return iv_top()
+  if op == "+" or op == "-" or op == "*":
+    var r = iv_top()
+    if op == "+": r = iv_mk(a.lo + b.lo, a.hi + b.hi, a.deps, b.deps)
+    elif op == "-": r = iv_mk(a.lo - b.hi, a.hi - b.lo, a.deps, b.deps)
+    else: r = iv_mul(a, b)
+    if r.ok and m != "": rp_mark(&c, id, m, a, b)
+    return r
+  if op == "/" or op == "%":
+    if b.lo <= 0 and b.hi >= 0: return iv_top()
+    if m != "": rp_mark(&c, id, m, a, b)
+    if op == "/":
+      let q1 = a.lo / b.lo
+      let q2 = a.lo / b.hi
+      let q3 = a.hi / b.lo
+      let q4 = a.hi / b.hi
+      return iv_mk(min(min(q1, q2), min(q3, q4)), max(max(q1, q2), max(q3, q4)), a.deps, b.deps)
+    let mx = max(abs(b.lo), abs(b.hi)) - 1
+    if a.lo >= 0: return iv_mk(0, min(a.hi, mx), a.deps, b.deps)
+    if a.hi <= 0: return iv_mk(max(a.lo, 0 - mx), 0, a.deps, b.deps)
+    return iv_mk(0 - mx, mx, a.deps, b.deps)
+  if op == "<<" or op == ">>":
+    if b.lo < 0 or b.hi > 63: return iv_top()
+    if m != "": rp_mark(&c, id, m, iv_top(), b)
+    if op == ">>":
+      return iv_mk(min(a.lo >> b.lo, a.lo >> b.hi), max(a.hi >> b.lo, a.hi >> b.hi), a.deps, b.deps)
+    if b.hi > 60: return iv_top()
+    let lo = rmul(a.lo, 1 << b.hi)
+    let hi = rmul(a.hi, 1 << b.hi)
+    let lo2 = rmul(a.lo, 1 << b.lo)
+    let hi2 = rmul(a.hi, 1 << b.lo)
+    if not (lo.ok and hi.ok and lo2.ok and hi2.ok): return iv_top()
+    return iv_mk(min(lo.v, lo2.v), max(hi.v, hi2.v), a.deps, b.deps)
+  if op == "&":
+    if a.lo >= 0 and b.lo >= 0: return iv_mk(0, min(a.hi, b.hi), a.deps, b.deps)
+    if a.lo >= 0: return iv_mk(0, a.hi, a.deps, [])
+    if b.lo >= 0: return iv_mk(0, b.hi, b.deps, [])
+    return iv_top()
+  if (op == "|" or op == "^") and a.lo >= 0 and b.lo >= 0:
+    return iv_mk(0, ones_above(max(a.hi, b.hi)), a.deps, b.deps)
+  return iv_top()
+
+fn rp_call(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
+  var args: [IV] = []
+  for ai in 1..e.kids.len:
+    let a = e.kids[ai]
+    if a.kids.len == 1: args.push(rp_expr(g, &c, s, a.kids[0], &env))
+    else:
+      rp_exprs(g, &c, s, a, &env)
+      args.push(iv_top())
+  if e.kids[0].k != "name":
+    let fe = e.kids[0]
+    if c.facts and fe.k == "field" and fe.kids.len == 1 and fe.kids[0].k == "name":
+      if fe.name == "push" and args.len == 1: rp_ewrite(&c, fe.kids[0].name, args[0])
+      elif not (fe.name == "pop" or fe.name == "sort" or fe.name == "reverse" or fe.name == "clear" or fe.name == "len"): rp_ewrite(&c, fe.kids[0].name, iv_top())
+    rp_expr(g, &c, s, e.kids[0], &env)
+    return iv_top()
+  let f = e.kids[0].name
+  if f in env or (c.depth == 0 and lookup(g, f) >= 0): return iv_top()
+  let na = args.len
+  if f == "float" and na == 1 and e.kids[1].kids.len == 1 and e.kids[1].kids[0].id in c.dex and c.b >= 1 << 24 and (f in env) == false:
+    # float() of an Int expression exact in double, in double arithmetic: the C compiler vectorizes it
+    # where 64-bit integer multiplies don't (gcc on ARM64 and pre-AVX-512 x86)
+    if not (e.kids[1].kids[0].k == "name" or e.kids[1].kids[0].k == "int"): rp_mark(&c, e.id, "D", args[0], iv_top())
+    return iv_top()
+  if f == "int" and na == 1 and e.kids[1].kids.len == 1:
+    if c.depth == 0 and is_byte_read(g, e.kids[1].kids[0]): return iv_mk(0, 255, [], [])
+    return iv_top()
+  if (f == "min" or f == "max") and na == 2 and args[0].ok and args[1].ok:
+    if f == "min": return iv_mk(min(args[0].lo, args[1].lo), min(args[0].hi, args[1].hi), args[0].deps, args[1].deps)
+    return iv_mk(max(args[0].lo, args[1].lo), max(args[0].hi, args[1].hi), args[0].deps, args[1].deps)
+  if is_builtin(f) or not (f in g.fn_nodes) or c.depth > 0: return iv_top()
+  let ps = g.fns[f].params
+  if ps.len != na: return iv_top()
+  # the callee's body, with its parameters' ranges
+  var cenv: {Str: IV} = {}
+  var key = f + ""
+  var adeps: [Str] = []
+  for i in 0..na:
+    if ps[i].ty == "Int" and args[i].ok:
+      cenv[ps[i].name] = iv_copy(args[i])
+      key += "|{args[i].lo},{args[i].hi}"
+      deps_add(&adeps, args[i].deps)
+    else:
+      cenv[ps[i].name] = iv_top()
+      key += "|"
+  var outer: {Int: Str} = {}
+  swap(&outer, &c.marks)
+  var orets: [IV] = []
+  swap(&orets, &c.rets)
+  c.depth += 1
+  let fnode = g.fn_nodes[f]
+  var assigned: {Str: Bool} = {}
+  rp_assigned(fnode.kids[1], &assigned)
+  for pn, _ in assigned: cenv[pn] = iv_top()
+  rp_block(g, &c, s, fnode.kids[1], &cenv, assigned)
+  c.depth -= 1
+  swap(&outer, &c.marks)
+  swap(&orets, &c.rets)
+  if outer.len > 0: c.calls.push(RCall(e.id, f + "", key, outer, adeps))
+  if g.fns[f].ret != "Int" or orets.len == 0: return iv_top()
+  var r = iv_copy(orets[0])
+  for ri in 1..orets.len:
+    let o = orets[ri]
+    if not r.ok or not o.ok: return iv_top()
+    r = iv_mk(min(r.lo, o.lo), max(r.hi, o.hi), r.deps, o.deps)
+  return r
+
+# names assigned anywhere in b (their ranges aren't followed)
+fn rp_assigned(b: Node, var out: {Str: Bool}):
+  if b.k == "assign" and b.kids.len > 0 and b.kids[0].k == "name": out[b.kids[0].name] = true
+  for k in b.kids: rp_assigned(k, &out)
+
+# names used as the right side of / or %
+fn rp_divisors(e: Node, var out: {Str: Bool}):
+  if e.k == "bin" and (e.op == "/" or e.op == "%") and e.kids.len == 2 and e.kids[1].k == "name": out[e.kids[1].name] = true
+  for k in e.kids: rp_divisors(k, &out)
+
+fn rp_block(g: G, var c: RCtx, s: VScan, b: Node, var env: {Str: IV}, assigned: {Str: Bool}):
+  var inner: {Str: IV} = {}
+  for x, v in env: inner[x] = iv_copy(v)
+  for st in b.kids: rp_stmt(g, &c, s, st, &inner, assigned)
+
+# x, supposed to stay in its box, is given a value in range r
+fn rp_hyp_set(var c: RCtx, x: Str, r: IV):
+  let hlo = c.hyp[x].lo
+  let hhi = c.hyp[x].hi
+  if not r.ok or r.lo < hlo or r.hi > hhi: c.viol[x] = true
+  elif x in c.hval:
+    let vlo = min(c.hval[x].lo, r.lo)
+    let vhi = max(c.hval[x].hi, r.hi)
+    c.hval[x] = IV(true, vlo, vhi, [])
+  else: c.hval[x] = IV(true, r.lo, r.hi, [])
+  let key = "h:" + x
+  var d: [Str] = []
+  if key in c.hdeps: d = copy_strs(c.hdeps[key])
+  deps_add(&d, r.deps)
+  c.hdeps[key] = d
+
+fn rp_stmt(g: G, var c: RCtx, s: VScan, st: Node, var env: {Str: IV}, assigned: {Str: Bool}):
+  let k = st.k
+  if k == "let":
+    let r = rp_expr(g, &c, s, st.kids[0], &env)
+    c.lmod.remove(st.name)
+    let x0 = st.kids[0]
+    if c.depth == 0 and not st.flag and (st.ty == "" or st.ty == "Int") and not (st.name in c.hyp) and x0.k == "bin" and x0.op == "%" and x0.kids.len == 2 and x0.kids[1].k == "name" and not (x0.kids[1].name in env):
+      # (an index xs[l] is then in [0, m - 1] like xs[x % m])
+      let mv = steady_int(g, s, x0.kids[1].name)
+      let xk = "#{x0.id}"
+      if mv != "" and xk in c.lmod: c.lmod[st.name] = RIdx(0, mv, copy_strs(c.lmod[xk].deps))
+    if c.depth == 0 and st.name in c.hyp:
+      if st.ty != "" and st.ty != "Int": c.viol[st.name] = true
+      rp_hyp_set(&c, st.name, r)
+      env[st.name] = iv_copy(c.hyp[st.name])
+    elif (st.flag and (st.name in assigned or st.name in s.changed or st.name in s.inc or st.name in s.dec)) or (st.ty != "" and st.ty != "Int"): env[st.name] = iv_top()
+    else: env[st.name] = r
+    return
+  if c.facts and k == "assign" and st.kids.len == 2 and st.kids[0].k == "index" and st.kids[0].kids.len == 2 and st.kids[0].kids[0].k == "name":
+    let ln = st.kids[0].kids[0].name
+    rp_expr(g, &c, s, st.kids[0].kids[1], &env)
+    var r = rp_expr(g, &c, s, st.kids[1], &env)
+    if st.op != "=": r = iv_top()
+    rp_ewrite(&c, ln, r)
+    return
+  if k == "assign" and c.depth == 0 and st.kids.len == 2 and st.kids[0].k == "name" and st.kids[0].name in c.hyp:
+    let x = st.kids[0].name
+    c.hseen[x] = c.hseen.get(x, 0) + 1
+    let r0 = rp_expr(g, &c, s, st.kids[1], &env)
+    if st.op == "=":
+      rp_hyp_set(&c, x, r0)
+      return
+    let op = st.op[0..st.op.len - 1]
+    var m = ""
+    if op == "+" or op == "-": m = "+"   # (s_assign adds or subtracts without a check)
+    let r = rp_bin(&c, st.id, m, op, iv_copy(c.hyp[x]), r0)
+    rp_hyp_set(&c, x, r)
+    return
+  if k == "if":
+    rp_expr(g, &c, s, st.kids[0], &env)
+    for bi in 1..st.kids.len:
+      var benv: {Str: IV} = {}
+      for x, v in env: benv[x] = iv_copy(v)
+      if st.flag2: benv[st.name] = iv_top()
+      elif c.depth == 0: rp_narrow(g, &c, s, st.kids[0], bi == 1, &benv, st.kids[bi])
+      rp_block(g, &c, s, st.kids[bi], &benv, assigned)
+    return
+  if k == "range":
+    let a = rp_expr(g, &c, s, st.kids[0], &env)
+    let b = rp_expr(g, &c, s, st.kids[1], &env)
+    for i in 2..st.kids.len - 1: rp_expr(g, &c, s, st.kids[i], &env)
+    var benv: {Str: IV} = {}
+    for x, v in env: benv[x] = iv_copy(v)
+    var cr = iv_top()
+    if a.ok and b.ok and not (st.name in assigned) and not (st.name in s.changed):
+      var hi = b.hi - 1
+      if st.flag: hi = b.hi
+      if a.lo <= hi: cr = iv_mk(a.lo, hi, a.deps, b.deps)
+    benv[st.name] = cr
+    rp_block(g, &c, s, st.kids[st.kids.len - 1], &benv, assigned)
+    return
+  if k == "each":
+    for i in 0..st.kids.len - 1: rp_expr(g, &c, s, st.kids[i], &env)
+    var benv: {Str: IV} = {}
+    for x, v in env: benv[x] = iv_copy(v)
+    benv[st.name] = iv_top()
+    if st.name2 != "": benv[st.name2] = iv_top()
+    rp_block(g, &c, s, st.kids[st.kids.len - 1], &benv, assigned)
+    return
+  if k == "while":
+    rp_expr(g, &c, s, st.kids[0], &env)
+    rp_block(g, &c, s, st.kids[1], &env, assigned)
+    return
+  if k == "return":
+    if st.kids.len == 1:
+      let r = rp_expr(g, &c, s, st.kids[0], &env)
+      c.rets.push(r)
+    return
+  if k == "block":
+    rp_block(g, &c, s, st, &env, assigned)
+    return
+  for kid in st.kids: rp_expr(g, &c, s, kid, &env)
+
+# In the branch where cond is truth: the names it compares (x < e, x >= e, x == e, joined by and, e a
+# literal, a name or a length) narrowed in env, unless the branch assigns them.
+fn rp_narrow(g: G, var c: RCtx, s: VScan, cond: Node, truth: Bool, var env: {Str: IV}, blk: Node):
+  if cond.k == "bin" and cond.op == "and" and truth and cond.kids.len == 2:
+    rp_narrow(g, &c, s, cond.kids[0], true, &env, blk)
+    rp_narrow(g, &c, s, cond.kids[1], true, &env, blk)
+    return
+  if cond.k == "un" and cond.op == "not" and cond.kids.len == 1:
+    rp_narrow(g, &c, s, cond.kids[0], not truth, &env, blk)
+    return
+  if cond.k != "bin" or cond.kids.len != 2: return
+  var op = cond.op + ""
+  var xi = 0
+  if cond.kids[0].k != "name":
+    xi = 1
+    if op == "<": op = ">"
+    elif op == ">": op = "<"
+    elif op == "<=": op = ">="
+    elif op == ">=": op = "<="
+  let xn = cond.kids[xi]
+  let en = cond.kids[1 - xi]
+  if xn.k != "name": return
+  if not (en.k == "int" or en.k == "name" or (en.k == "field" and en.name == "len")): return
+  if not truth:
+    if op == "<": op = ">="
+    elif op == ">=": op = "<"
+    elif op == ">": op = "<="
+    elif op == "<=": op = ">"
+    elif op == "!=": op = "=="
+    else: return
+  if not (op == "<" or op == "<=" or op == ">" or op == ">=" or op == "=="): return
+  var asg: {Str: Int} = {}
+  rp_count_assigns(blk, &asg)
+  if xn.name in asg: return
+  let xv = rp_expr(g, &c, s, xn, &env)
+  let ev = rp_expr(g, &c, s, en, &env)
+  if not xv.ok or not ev.ok: return
+  var lo = xv.lo
+  var hi = xv.hi
+  if op == "<": hi = min(hi, ev.hi - 1)
+  elif op == "<=": hi = min(hi, ev.hi)
+  elif op == ">": lo = max(lo, ev.lo + 1)
+  elif op == ">=": lo = max(lo, ev.lo)
+  else:
+    lo = max(lo, ev.lo)
+    hi = min(hi, ev.hi)
+  if lo <= hi: env[xn.name] = iv_mk(lo, hi, xv.deps, ev.deps)
+
+# Element facts for the function whose body is b (g.elem_iv): a list declared in it once, as
+# [c, ...] * n or a literal of Int literals, whose every later write (xs[i] = e, xs.push(e)) has a
+# range known without boxes, holds only values in the hull of those ranges. A list passed with &,
+# assigned, changed through another method, or written with a compound operator has none.
+fn elem_facts(var g: G, b: Node):
+  g.elem_iv = {}
+  g.fn_lets = {}
+  var count: {Str: Int} = {}
+  var inits: {Str: IV} = {}
+  ef_decls(b, &count, &inits, &g.fn_lets)
+  var drop: [Str] = []
+  for x, k in count:
+    if k != 1: drop.push(x + "")
+  for x in drop:
+    inits.remove(x)
+    g.fn_lets.remove(x)
+  if inits.len == 0 or ef_bad(b): return
+  var s = VScan(0, false, {}, {}, [], [], {}, {}, {}, [], {})
+  var c = RCtx(1, false, "", 0, 0, [], {}, {}, {}, [], 0, 0, [], {}, {}, {}, {}, {}, {}, {}, {}, [], true, {}, {})
+  var assigned: {Str: Bool} = {}
+  rp_assigned(b, &assigned)
+  var env: {Str: IV} = {}
+  rp_block(g, &c, s, b, &env, assigned)
+  for x, iv in inits:
+    if not iv.ok or ef_killed(b, x): continue
+    var lo = iv.lo
+    var hi = iv.hi
+    var ok = true
+    if x in c.ewrites:
+      let w = c.ewrites[x]
+      if not w.ok: ok = false
+      else:
+        lo = min(lo, w.lo)
+        hi = max(hi, w.hi)
+    if ok: g.elem_iv[x] = IV(true, lo, hi, [])
+
+fn rp_ewrite(var c: RCtx, x: Str, r: IV):
+  if x in c.ewrites:
+    let ok = c.ewrites[x].ok and r.ok
+    if not ok:
+      c.ewrites[x] = iv_top()
+      return
+    let lo = min(c.ewrites[x].lo, r.lo)
+    let hi = max(c.ewrites[x].hi, r.hi)
+    c.ewrites[x] = IV(true, lo, hi, [])
+  elif r.ok: c.ewrites[x] = IV(true, r.lo, r.hi, [])
+  else: c.ewrites[x] = iv_top()
+
+# lets in b: how often each name is declared, the element range of each list declared from literals
+# (not ok when its elements aren't Int literals), and immutable lets' values
+fn ef_decls(b: Node, var count: {Str: Int}, var inits: {Str: IV}, var lets: {Str: Node}):
+  if b.k == "lambda" or b.k == "fnstmt": return
+  if b.k == "range" or b.k == "each" or (b.k == "if" and b.flag2): count[b.name] = count.get(b.name, 0) + 1
+  if b.k == "let" and b.kids.len == 1:
+    count[b.name] = count.get(b.name, 0) + 1
+    if not b.flag: lets[b.name] = copy_node(b.kids[0])
+    var e = copy_node(b.kids[0])
+    if e.k == "bin" and e.op == "*" and e.kids.len == 2 and e.kids[0].k == "list": e = copy_node(e.kids[0])
+    if e.k == "list" and (b.ty == "" or b.ty == "[Int]"):
+      var ok = e.kids.len > 0 or b.ty == "[Int]"
+      var lo = RLIM
+      var hi = 0 - RLIM
+      for el in e.kids:
+        var v = 0
+        if el.k == "int" and not el.big: v = el.ival
+        elif el.k == "un" and el.op == "-" and el.kids.len == 1 and el.kids[0].k == "int" and not el.kids[0].big: v = 0 - el.kids[0].ival
+        else: ok = false
+        if v < 0 - RLIM or v > RLIM: ok = false
+        lo = min(lo, v)
+        hi = max(hi, v)
+      if e.kids.len == 0:
+        lo = 0
+        hi = 0
+      if ok: inits[b.name] = IV(true, lo, hi, [])
+  for k in b.kids: ef_decls(k, &count, &inits, &lets)
+
+# whether b has what the facts can't follow (nested functions, closures, tasks)
+fn ef_bad(b: Node) -> Bool:
+  if b.k == "lambda" or b.k == "fnstmt" or b.k == "spawn" or b.k == "match" or b.k == "select": return true
+  for k in b.kids:
+    if ef_bad(k): return true
+  return false
+
+# whether list x is reassigned, passed with &, looped over with for var, or moved
+fn ef_killed(b: Node, x: Str) -> Bool:
+  if b.k == "assign" and b.kids.len > 0 and b.kids[0].k == "name" and b.kids[0].name == x: return true
+  if b.k == "ref" and b.kids.len == 1 and b.kids[0].k == "name" and b.kids[0].name == x: return true
+  if b.k == "each" and b.flag and b.kids.len > 0 and b.kids[0].k == "name" and b.kids[0].name == x: return true
+  if b.k == "assign" and b.kids.len > 0 and b.kids[0].k == "index" and ef_root(b.kids[0]) == x and b.kids[0].kids[0].k != "name": return true
+  for k in b.kids:
+    if ef_killed(k, x): return true
+  return false
+
+fn ef_root(e: Node) -> Str:
+  if e.k == "name": return e.name + ""
+  if (e.k == "index" or e.k == "field") and e.kids.len > 0: return ef_root(e.kids[0])
+  return ""
+
+# The proofs for range loop n, with box b: what rp_* found. broken: assigned variables not supposed to
+# stay in their box (a value outside it was found).
+fn rp_try(g: G, n: Node, ta: Str, tb: Str, s: VScan, b: Int, signed: Bool, plan: VPlan, divs: {Str: Bool}, broken: {Str: Bool}, boxes: {Str: IV}) -> RCtx:
+  var c = RCtx(b, signed, n.name + "", 0, 0, [], {}, {}, {}, [], 0, 0, [], {}, {}, {}, {}, {}, {}, {}, {}, [], false, {}, {})
+  for x, _ in divs: c.divs[x] = true
+  for id, x in plan.ids:
+    if x != "*" and x != "+": c.skip[id] = true
+  var lo = 0 - b
+  if not signed: lo = 0
+  # the variables the loop assigns (Ints, not passed with &): each supposed to stay in [lo, b - 1];
+  # one declared before the loop is checked there ("c:x")
+  var names: {Str: Bool} = {}
+  for x, _ in s.changed: names[x] = true
+  for x, _ in s.inc: names[x] = true
+  for x, _ in s.dec: names[x] = true
+  for x, _ in names:
+    if x in broken or x in s.refd or x == n.name: continue
+    let key = "h:" + x
+    var hlo = lo
+    var hhi = b - 1
+    if x in boxes:
+      hlo = boxes[x].lo
+      hhi = boxes[x].hi
+    if x in s.decl:
+      c.hyp[x] = IV(true, hlo, hhi, [key])
+      continue
+    let v = lookup(g, x)
+    if v < 0 or g.vars[v].ty != "Int" or not g.vars[v].mutable: continue
+    if g.vars[v].kind != "local" and g.vars[v].kind != "param": continue
+    let cv = var_lv(g, v)
+    c.guards["c:" + x] = cv + " >= {hlo} && " + cv + " <= {hhi}"
+    c.hdeps[key] = ["c:" + x]
+    c.hyp[x] = IV(true, hlo, hhi, [key])
+  # the counter: from its first value to its last (literal bounds are exact; others are boxed)
+  let sa = n.kids[0]
+  let sb = n.kids[1]
+  if sa.k == "int" and not sa.big and sa.ival <= RLIM and sa.ival >= 0 - RLIM: c.clo = sa.ival
+  else:
+    c.clo = lo
+    c.guards["lo"] = ta + " >= {lo}"
+    c.cdeps.push("lo")
+  if sb.k == "int" and not sb.big and sb.ival <= RLIM and sb.ival >= 0 - RLIM:
+    c.chi = sb.ival - 1
+    if n.flag: c.chi = sb.ival
+  elif sb.k == "field" and sb.name == "len" and b >= RLEN: c.chi = RLEN
+  else:
+    c.chi = b - 1
+    if n.flag: c.guards["hi"] = tb + " <= {b - 1}"
+    else: c.guards["hi"] = tb + " <= {b}"
+    c.cdeps.push("hi")
+  let assigned: {Str: Bool} = {}
+  var env: {Str: IV} = {}
+  if c.clo > c.chi: return c
+  rp_block(g, &c, s, n.kids[n.kids.len - 1], &env, assigned)
+  var total: {Str: Int} = {}
+  rp_count_assigns(n.kids[n.kids.len - 1], &total)
+  var missed: [Str] = []
+  for x, _ in c.hyp:
+    if c.hseen.get(x, 0) != total.get(x, 0): missed.push(x + "")
+  for x in missed: c.viol[x] = true
+  return c
+
+fn rp_count_assigns(e: Node, var out: {Str: Int}):
+  if e.k == "assign" and e.kids.len == 2 and e.kids[0].k == "name": out[e.kids[0].name] = out.get(e.kids[0].name, 0) + 1
+  for k in e.kids: rp_count_assigns(k, &out)
+
+# The proofs for box b, with the variables that leave their box given up on, until none does.
+fn rp_settle(g: G, n: Node, ta: Str, tb: Str, s: VScan, b: Int, signed: Bool, plan: VPlan, divs: {Str: Bool}) -> RCtx:
+  var broken: {Str: Bool} = {}
+  let none: {Str: IV} = {}
+  var c = rp_try(g, n, ta, tb, s, b, signed, plan, divs, broken, none)
+  var rounds = 0
+  while c.viol.len > 0 and rounds < 8:
+    for x, _ in c.viol: broken[x] = true
+    c = rp_try(g, n, ta, tb, s, b, signed, plan, divs, broken, none)
+    rounds += 1
+  if c.viol.len > 0:
+    # (still unsettled: nothing is proven)
+    c.marks = {}
+    c.calls = []
+    c.score = 0
+    return c
+  # each variable declared in the loop narrowed to the values it's given (which may then prove more;
+  # one declared before keeps its box, which its value on entry must be in)
+  for _ in 0..2:
+    var boxes: {Str: IV} = {}
+    for x, v in c.hval:
+      if x in c.hyp and x in s.decl: boxes[x] = IV(true, v.lo, v.hi, [])
+    if boxes.len == 0: break
+    let c2 = rp_try(g, n, ta, tb, s, b, signed, plan, divs, broken, boxes)
+    if c2.viol.len > 0 or c2.score < c.score: break
+    c = c2
+  return c
+
+# Whether e does heavier work than arithmetic and list reads: a method, a map or Str index, a slice,
+# a call of a function without a tried copy.
+fn rp_heavy(g: G, e: Node) -> Bool:
+  if e.k == "slice": return true
+  if e.k == "call" and e.kids.len > 0:
+    let f = e.kids[0]
+    if f.k != "name": return true
+    if not is_builtin(f.name) and not (f.name in g.fn_nodes): return true
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name":
+    let v = lookup(g, e.kids[0].name)
+    if v >= 0 and tkind(g, g.vars[v].ty) != "list": return true
+  for k in e.kids:
+    if rp_heavy(g, k): return true
+  return false
+
+# The guards deps rely on: hypotheses are followed to what their values relied on.
+fn rp_expand(c: RCtx, deps: [Str]) -> {Str: Bool}:
+  var out: {Str: Bool} = {}
+  var todo = copy_strs(deps)
+  while todo.len > 0:
+    let x = todo.pop()
+    if x in out: continue
+    out[x] = true
+    if x in c.hdeps:
+      for y in c.hdeps[x]: todo.push(y + "")
+  return out
+
+# Affine indexes: xs[e] where e is linear in the counter (i * n + j, k * w - 1, 2 * i + c; the other
+# names the same on every pass, at most one side of each * holding the counter). Every part of e then
+# moves one way as the counter does, so its first and last values bound it: computed in 128 bits
+# before the loop, inner parts first (so no product leaves 128 bits), each part within +-2^62 and e
+# within the list, the hoisted copy indexes without a check and computes e unchecked.
+type VAff:
+  ok, dep: Bool
+  count: Int
+
+fn vaff(g: G, s: VScan, e: Node, lv: Str, var a: VAff):
+  a.count += 1
+  if a.count > 12 or not a.ok:
+    a.ok = false
+    return
+  if e.k == "int":
+    if e.big or e.ival > VMAX_OFF: a.ok = false
+    return
+  if e.k == "name":
+    if e.name == lv and not (lv in s.decl): a.dep = true
+    elif steady_int(g, s, e.name) == "": a.ok = false
+    return
+  if e.k == "un" and e.op == "-" and e.kids.len == 1:
+    vaff(g, s, e.kids[0], lv, &a)
+    return
+  if e.k == "bin" and e.kids.len == 2 and (e.op == "+" or e.op == "-" or e.op == "*"):
+    var l = VAff(true, false, a.count)
+    vaff(g, s, e.kids[0], lv, &l)
+    var r = VAff(true, false, l.count)
+    vaff(g, s, e.kids[1], lv, &r)
+    a.count = r.count
+    if not l.ok or not r.ok or (e.op == "*" and l.dep and r.dep): a.ok = false
+    if l.dep or r.dep: a.dep = true
+    return
+  a.ok = false
+
+# e in 128 bits with the counter replaced by t
+fn vaff_c(g: G, s: VScan, e: Node, lv: Str, t: Str) -> Str:
+  if e.k == "int": return "(__int128){e.ival}"
+  if e.k == "name":
+    if e.name == lv: return t
+    return "(__int128)" + steady_int(g, s, e.name)
+  if e.k == "un": return "(-" + vaff_c(g, s, e.kids[0], lv, t) + ")"
+  return "(" + vaff_c(g, s, e.kids[0], lv, t) + " " + e.op + " " + vaff_c(g, s, e.kids[1], lv, t) + ")"
+
+# the checks that every operation of e stays within +-2^62 at t (inner ones first), marking them
+fn vaff_ops(g: G, s: VScan, e: Node, lv: Str, ts: [Str], root: Bool, var conds: [Str], var plan: VPlan):
+  if e.k != "bin" and e.k != "un": return
+  for k in e.kids: vaff_ops(g, s, k, lv, ts, false, &conds, &plan)
+  plan.ids[e.id] = "#"
+  if root: return
+  for t in ts:
+    let c = vaff_c(g, s, e, lv, t)
+    conds.push(c + " >= -4611686018427387904 && " + c + " <= 4611686018427387904")
+
+fn vaffine_walk(g: G, n: Node, s: VScan, e: Node, ta: Str, last: Str, var conds: [Str], var plan: VPlan):
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and not (e.id in plan.ids) and stable_list(g, s, e.kids[0].name):
+    let v = lookup(g, e.kids[0].name)
+    if v >= 0 and tkind(g, g.vars[v].ty) == "list":
+      var a = VAff(true, false, 0)
+      vaff(g, s, e.kids[1], n.name, &a)
+      if a.ok and e.kids[1].k != "int" and e.kids[1].k != "name":
+        let ts = [ta, last]
+        vaff_ops(g, s, e.kids[1], n.name, ts, true, &conds, &plan)
+        let len = "(__int128)(" + var_lv(g, v) + ").len"
+        for t in ts:
+          let c = vaff_c(g, s, e.kids[1], n.name, t)
+          conds.push(c + " >= 0 && " + c + " < " + len)
+        plan.ids[e.id] = "*"
+  for k in e.kids: vaffine_walk(g, n, s, k, ta, last, &conds, &plan)
+
+fn vaffine(g: G, n: Node, ta: Str, tb: Str, step: Str, s: VScan, var plan: VPlan):
+  if n.name in s.decl: return
+  var last = "((__int128)" + tb + " - 1)"
+  if n.flag: last = "(__int128)" + tb
+  if step != "1": last = "((__int128)" + ta + " + (" + last + " - " + ta + ") / " + step + " * " + step + ")"
+  var conds: [Str] = []
+  vaffine_walk(g, n, s, n.kids[n.kids.len - 1], "(__int128)" + ta, last, &conds, &plan)
+  if conds.len == 0: return
+  var empty = ta + " >= " + tb
+  if n.flag: empty = ta + " > " + tb
+  let c = "(" + empty + " || (" + join(conds, " && ") + "))"
+  if plan.pre == "": plan.pre = c
+  else: plan.pre = plan.pre + " && " + c
+
+# Range proofs for range loop n (see above): the marks that need no box go in plan.always, the others
+# in plan.ids with their boxes' checks added to plan.pre.
+fn rprove(var g: G, n: Node, ta: Str, tb: Str, s: VScan, var plan: VPlan):
+  var divs: {Str: Bool} = {}
+  rp_divisors(n.kids[n.kids.len - 1], &divs)
+  # A loop not otherwise versioned whose body does heavier work (methods, maps, slices, calls) isn't
+  # copied for proofs that need a box: the second copy of that work can cost the C compiler's inlining
+  # more than the checks saved (k-nucleotide's map loop: 17.4G -> 19.5G instructions). Proofs that
+  # need no box still apply.
+  let boxing = plan.pre != "" or not rp_heavy(g, n.kids[n.kids.len - 1])
+  # (the widest box that proves the most; boxes under 2^20 would fail too often to be worth it). The
+  # search runs only when the narrowest box proves more than the widest (most loops prove nothing
+  # either way, and each try walks the whole body: vtsc's check went 7.5G -> 11.4G instructions
+  # with the search on every loop)
+  var best = rp_settle(g, n, ta, tb, s, 1 << 56, true, plan, divs)
+  if boxing:
+    let narrow = rp_settle(g, n, ta, tb, s, 1 << 20, false, plan, divs)
+    if narrow.score > best.score:
+      for signed in [true, false]:
+        for k in [48, 40, 33, 32, 31, 30, 29, 28, 27, 26, 24, 22, 20]:
+          let c = rp_settle(g, n, ta, tb, s, 1 << k, signed, plan, divs)
+          if c.score > best.score: best = c
+  if best.score == 0: return
+  # each mark goes in every copy, or (when it relies on a box) in the hoisted one with its checks
+  var need: {Str: Bool} = {}
+  for id, m in best.marks:
+    var gd = false
+    var nd: [Str] = []
+    for x, _ in rp_expand(best, best.mdeps[id]):
+      if x in best.guards:
+        nd.push(x + "")
+        gd = true
+    if gd and not boxing: continue
+    for x in nd: need[x] = true
+    if gd: plan.ids[id] = m + ""
+    else: plan.always[id] = m + ""
+  for rc in best.calls:
+    var ki = -1
+    if rc.key in g.nc_keys: ki = g.nc_keys[rc.key]
+    else:
+      ki = g.nc_fns.len
+      var mk: {Int: Str} = {}
+      for id, m in rc.marks: mk[id] = m + ""
+      g.nc_fns.push(NcFn(rc.name + "", rc.name + "__nc{ki}", mk, 0, 0))
+      g.nc_keys[rc.key] = ki
+    var gd = false
+    var nd: [Str] = []
+    for x, _ in rp_expand(best, rc.deps):
+      if x in best.guards:
+        nd.push(x + "")
+        gd = true
+    if gd and not boxing: continue
+    for x in nd: need[x] = true
+    if gd: plan.ids[rc.id] = "@{ki}"
+    else: plan.always[rc.id] = "@{ki}"
+  # an index is in range when the list is long enough (and the boxes its range relies on hold: grid's
+  # row[(j + n - 1) % n] needs n >= 1)
+  var lens: [Str] = []
+  for ri in best.idx:
+    if not boxing: break
+    for x, _ in rp_expand(best, ri.deps):
+      if x in best.guards: need[x] = true
+    plan.ids[ri.id] = "*"
+    lens.push(ri.cond + "")
+  if need.len == 0 and lens.len == 0: return
+  var conds = dedup(lens)
+  for key, cv in best.guards:
+    if key in need: conds.push(cv + "")
+  let c = "(" + join(conds, " && ") + ")"
+  if plan.pre == "": plan.pre = c
+  else: plan.pre = plan.pre + " && " + c
+
 fn plain_on(var g: G, plan: VPlan):
   for id, c in plan.ids: g.plain_idx[id] = c + ""
 
 fn plain_off(var g: G, plan: VPlan):
   for id, c in plan.ids: g.plain_idx.remove(id)
 
+# The list a range loop's body only pushes to (for i in a..b: xs.push(e)), or "": the body is that
+# statement, after at most three lets; neither names xs; xs is a list of plain values.
+fn push_fusable(g: G, n: Node) -> Str:
+  let b = n.kids[n.kids.len - 1]
+  if n.is_par or b.kids.len == 0 or b.kids.len > 4: return ""
+  let last = b.kids.len - 1
+  if b.kids[last].k != "exprstmt" or b.kids[last].kids.len != 1: return ""
+  let c = b.kids[last].kids[0]
+  if c.k != "call" or c.kids.len != 2 or c.kids[0].k != "field" or c.kids[0].name != "push": return ""
+  if c.kids[0].kids.len != 1 or c.kids[0].kids[0].k != "name" or c.kids[1].flag or c.kids[1].kids.len != 1: return ""
+  let x = c.kids[0].kids[0].name
+  let v = lookup(g, x)
+  if v < 0 or tkind(g, g.vars[v].ty) != "list" or not is_copy(g, inner_of(g.vars[v].ty)): return ""
+  if has_frozen(g, v, "part") or g.vars[v].frozen.len > 0 or g.vars[v].bits: return ""
+  # (and nothing that could leave the loop early: a ? would return with pushed elements uncounted)
+  if names_node(c.kids[1], x) or ef_bad(c.kids[1]) or has_kind(c.kids[1], "try") or has_kind(c.kids[1], "lambda"): return ""
+  # (lets may come first: let f = float(i) then xs.push(P(f, f * 0.5)))
+  for i in 0..last:
+    let st = b.kids[i]
+    if st.k != "let" or st.flag or names_node(st, x) or ef_bad(st) or has_kind(st, "try") or has_kind(st, "lambda"): return ""
+  return x + ""
+
+fn has_kind(e: Node, k: Str) -> Bool:
+  if e.k == k: return true
+  for c in e.kids:
+    if has_kind(c, k): return true
+  return false
+
 # Generates the range loop n (its bounds already in ta and tb), in as many copies as help (see above).
 fn versioned(var g: G, n: Node, header: Str, cn: Str, ta: Str, tb: Str, step: Str, before: Snap, var lp: Loop) -> Bool:
   var s = VScan(0, false, {}, {}, [], [], {}, {}, {}, [], {})
   for c in n.kids[n.kids.len - 1].kids: vscan(c, n.name, 0, &s)
-  var local_call = false
-  for c in s.callees:
-    if lookup(g, c) >= 0: local_call = true
-  if s.bad or s.count > VMAX_NODES or local_call or (g.vdepth >= VMAX_DEPTH and not g.spec):
+  # (a call of a function value, p(x), is versioned like a call of any function: it can't change the
+  # loop's variables or resize its lists except through & arguments, which vscan sees; a tried copy
+  # never calls one, spec_clean throws such a copy away)
+  if s.bad or s.count > VMAX_NODES or (g.vdepth >= VMAX_DEPTH and not g.spec):
     return loop_copy(&g, n, header, cn, "", &lp)
   var plan = VPlan("", {})
   plan = vhoist(&g, n, cn, ta, tb, step, s)
   if not g.spec: vaccum(g, n, ta, tb, s, &plan)
+  vaffine(g, n, ta, tb, step, s, &plan)
+  rprove(&g, n, ta, tb, s, &plan)
+  for id, c in plan.always: g.plain_idx[id] = c + ""
+  let d = vcopies(&g, n, header, cn, before, plan, s, ta, tb, &lp)
+  for id, _ in plan.always: g.plain_idx.remove(id)
+  return d
+
+# versioned's copies of loop n, for plan
+fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s: VScan, ta: Str, tb: Str, var lp: Loop) -> Bool:
   if g.spec:
     # part of a tried copy: a failed hoisting check is a failure like any other, and so is one
     # recorded before the loop (its bounds may be garbage then)
@@ -9635,11 +10934,30 @@ fn versioned(var g: G, n: Node, header: Str, cn: Str, ta: Str, tb: Str, step: St
   var env: {Str: Str} = {}
   env[n.name] = "Int"
   var spec = vf_body(g, n.kids[n.kids.len - 1], &env, &sets, "", true)
+  # (a fused push is tried for the vectorized stores; a division by a variable rules that out, and
+  # unvectorized the deferred checks cost more than checks that stop: grid's blur with `% n`,
+  # 5.29G -> 6.42G instructions tried)
+  let pb = n.kids[n.kids.len - 1]
+  if spec and pb.kids.len > 0 and pb.kids[pb.kids.len - 1].kids.len == 1 and g.plain_idx.get(pb.kids[pb.kids.len - 1].kids[0].id, "").startswith("^") and var_div(pb): spec = false
   # Deferred checks on an Int carried from pass to pass (s += x) can't be vectorized (the flag depends
-  # on each partial sum), and unvectorized they cost more than checks that stop: such loops aren't tried.
+  # on each partial sum), and unvectorized they cost more than checks that stop. An Int changed only by
+  # += and -= (once or more a pass, not in an inner loop) is a sum instead: its tried copy adds without
+  # checks and keeps the largest |term| (vu_vf_mx), and no partial sum can have overflowed when
+  # |start| + terms * largest fits in an Int (checked after the loop; a failure reruns it checked).
+  # Other Ints assigned keep the loop from being tried.
+  var mags: {Str: Int} = {}
+  # (only in an innermost loop: an inner loop's own sums would be tried with per-pass checks)
+  let inner = has_loop(n.kids[n.kids.len - 1])
   for name, _ in sets:
     let v = lookup(g, name)
-    if v >= 0 and g.vars[v].ty == "Int": spec = false
+    if v >= 0 and g.vars[v].ty == "Int":
+      var k = 0
+      for a in s.accs:
+        if a.name == name:
+          if (a.op == "+=" or a.op == "-=") and a.depth == 0: k += 1
+          else: k = 1000
+      if inner or k == 0 or k > 8 or name in s.refd or name in s.decl or name == n.name: spec = false
+      else: mags[name] = k
   if not spec and plan.pre == "": return loop_copy(&g, n, header, cn, "", &lp)
   g.vdepth += 1
   if spec:
@@ -9659,6 +10977,28 @@ fn versioned(var g: G, n: Node, header: Str, cn: Str, ta: Str, tb: Str, step: St
       svs.push(sv)
     var cond = "!__atomic_load_n(&" + bad + ", __ATOMIC_RELAXED)"
     if plan.pre != "": cond = "(" + plan.pre + ") && " + cond
+    var trips = "(" + ta + " < " + tb + " ? (__int128)" + tb + " - " + ta + " : (__int128)0)"
+    if n.flag: trips = "(" + ta + " <= " + tb + " ? (__int128)" + tb + " - " + ta + " + 1 : (__int128)0)"
+    var mxs: [Str] = []
+    var mchecks: [Str] = []
+    for name, k in mags:
+      var tracked = false
+      for a in s.accs:
+        if a.name == name and not (a.id in plan.ids):
+          tracked = true
+      if not tracked: continue
+      let mx = "vu_vf_mx{g.nvf}_{mxs.len}"
+      emit(&g, "uint64_t " + mx + " = 0;")
+      mxs.push(mx)
+      for a in s.accs:
+        if a.name == name and not (a.id in plan.ids): g.mag_acc[a.id] = mx
+      # (from the value saved before the loop)
+      let lvn = var_lv(g, lookup(g, name))
+      var x0 = ""
+      for j in 0..lvs.len:
+        if lvs[j] == lvn: x0 = "(__int128)" + svs[j]
+      mchecks.push("(" + x0 + " < 0 ? -" + x0 + " : " + x0 + ") + (__int128){k} * " + trips + " * (__int128)" + mx + " > (__int128)INT64_MAX")
+    if mxs.len > 0: cond = "(" + trips + " <= ((__int128)1 << 40)) && " + cond
     open(&g, "if (" + cond + ") {{")
     let mark = g.lines.len
     g.spec = true
@@ -9668,6 +11008,10 @@ fn versioned(var g: G, n: Node, header: Str, cn: Str, ta: Str, tb: Str, step: St
     plain_off(&g, plan)
     g.spec = false
     g.spec_flag = ""
+    for name, _ in mags:
+      for a in s.accs:
+        if a.name == name: g.mag_acc.remove(a.id)
+    for c in mchecks: emit(&g, "if (" + c + ") " + fv + " = 1;")
     # (a copy with nothing deferred is no faster than the checked one)
     let clean = spec_clean(g.lines, mark) > 0
     emit(&g, "if (" + fv + ") __atomic_store_n(&" + bad + ", 1, __ATOMIC_RELAXED);")
@@ -9705,6 +11049,20 @@ fn versioned(var g: G, n: Node, header: Str, cn: Str, ta: Str, tb: Str, step: St
   g.vdepth -= 1
   return div
 
+# Whether e divides by something other than an Int literal (/ or %).
+fn var_div(e: Node) -> Bool:
+  if e.k == "bin" and (e.op == "/" or e.op == "%") and e.kids.len == 2 and e.kids[1].k != "int": return true
+  for k in e.kids:
+    if var_div(k): return true
+  return false
+
+# Whether e holds a loop.
+fn has_loop(e: Node) -> Bool:
+  if e.k == "range" or e.k == "while" or e.k == "each": return true
+  for k in e.kids:
+    if has_loop(k): return true
+  return false
+
 # Whether the C lines from `from` on stop at nothing and call nothing but the deferred checks, math and
 # tried copies of functions (a tried copy must never stop the program or do anything that shows): how
 # many deferred checks they make, or -1 if they do anything else.
@@ -9733,6 +11091,7 @@ fn spec_clean(lines: [Str], from: Int) -> Int:
   return deferred
 
 fn spec_name_ok(tok: Str) -> Bool:
+  if tok == "VU_UNROLL16": return true
   if tok.startswith("vu_vf") or tok == "vu_len" or tok == "vu_imin" or tok == "vu_imax" or tok == "vu_fmin" or tok == "vu_fmax": return true
   return tok.startswith("fn_") and tok.endswith("__vf")
 
@@ -9806,6 +11165,16 @@ fn vf_stmt(g: G, st: Node, var env: {Str: Str}, var sets: {Str: Bool}, ret: Str,
     if ret == "" or st.kids.len == 0: return false
     let t = vf_ty(g, st.kids[0], env, scoped)
     return t != "" and vf_fits(t, ret, st.kids[0])
+  if k == "exprstmt" and scoped and st.kids.len == 1 and g.plain_idx.get(st.kids[0].id, "").startswith("^"):
+    # a push the loop made room for (push_fusable): it stores into the room, and the length grows only
+    # after the loop, so a rerun of a failed try stores the same elements in the same places again
+    let pc = st.kids[0]
+    let v = lookup(g, pc.kids[0].kids[0].name)
+    if v < 0: return false
+    let et = inner_of(g.vars[v].ty)
+    if not vf_scalar(et): return false
+    let t = vf_ty(g, pc.kids[1].kids[0], env, scoped)
+    return t != "" and vf_fits(t, et, pc.kids[1].kids[0])
   return false
 
 fn vf_ty(g: G, e: Node, env: {Str: Str}, scoped: Bool) -> Str:
@@ -9932,6 +11301,7 @@ fn vf_prepare(var g: G, items: [Node]):
       var sets: {Str: Bool} = {}
       if vf_body(g, f.kids[1], &env, &sets, g.fns[name].ret, false):
         g.vf_state[name] = 1
+        g.fn_nodes[name] = copy_node(f)
         changed = true
 
 # for x in xs[a..b]: over a view of the elements (read-only; xs is frozen during the loop).
@@ -9979,6 +11349,61 @@ fn par_split(g: G, e: Node, counter: Str, var split: {Str: Bool}):
     let v = lookup(g, e.kids[0].name)
     if v >= 0 and tkind(g, g.vars[v].ty) == "list": split[e.kids[0].name] = true
   for k in e.kids: par_split(g, k, counter, &split)
+
+# for x in xs over a list of numbers or plain-data structs that the body never names: the range loop
+# for $x in 0..xs.len: let x = xs[$x] ..., which loop versioning can work on (tried sums, range proofs).
+fn each_as_range(var g: G, n: Node) -> Bool:
+  if n.flag or n.name2 != "" or n.kids.len != 2 or n.kids[0].k != "name" or g.par_on: return false
+  let ln = n.kids[0].name
+  let v = lookup(g, ln)
+  if v < 0 or tkind(g, g.vars[v].ty) != "list": return false
+  let et = inner_of(g.vars[v].ty)
+  # (numbers, or plain-data structs, which the let copies: what a for-in element is a view of)
+  let plain = tkind(g, et) == "struct" and is_copy(g, et)
+  if not (et == "Int" or et == "Float" or et == "Bool" or et == "Byte" or plain): return false
+  if names_node(n.kids[1], ln) or names_node(n.kids[1], "$" + n.name): return false
+  let cv = "$" + n.name
+  # (the list's type as the first pass saw it: the struct-of-arrays rewrite reads it, c4b_soa.vu)
+  if g.ety_on: g.ety[n.kids[0].id] = g.vars[v].ty + ""
+  var r = synth_node(&g, "range", n.line)
+  r.name = cv
+  var zero = synth_node(&g, "int", n.line)
+  zero.ival = 0
+  var lnode = synth_node(&g, "name", n.line)
+  lnode.name = ln + ""
+  var len = synth_node(&g, "field", n.line)
+  len.name = "len"
+  len.kids.push(copy_node(lnode))
+  var cnode = synth_node(&g, "name", n.line)
+  cnode.name = cv + ""
+  var ix = synth_node(&g, "index", n.line)
+  ix.kids.push(lnode)
+  ix.kids.push(cnode)
+  var lt = synth_node(&g, "let", n.line)
+  lt.name = n.name + ""
+  lt.kids.push(ix)
+  var body = synth_node(&g, "block", n.kids[1].line)
+  body.kids.push(lt)
+  for st in n.kids[1].kids: body.kids.push(copy_node(st))
+  r.kids.push(zero)
+  r.kids.push(len)
+  r.kids.push(body)
+  g.fn_lets[n.name] = copy_node(r.kids[2].kids[0].kids[0])
+  # xs[$x] is always in range (0 <= $x < xs.len, and nothing in the body can resize xs), so it's
+  # unchecked in every copy, also when the loop isn't versioned (a closure called in it)
+  let ixid = r.kids[2].kids[0].kids[0].id
+  g.plain_idx[ixid] = "*"
+  s_range(&g, r)
+  g.plain_idx.remove(ixid)
+  g.fn_lets.remove(n.name)
+  return true
+
+# whether e uses name
+fn names_node(e: Node, name: Str) -> Bool:
+  if e.k == "name" and e.name == name: return true
+  for k in e.kids:
+    if names_node(k, name): return true
+  return false
 
 # s.split(...), s.chars() or s.codes() on a Str, which a for loop can take one at a time (each_split)
 fn split_call(var g: G, e: Node) -> Bool:
@@ -10067,6 +11492,7 @@ fn each_split(var g: G, n: Node) -> Bool:
   return false
 
 fn s_each(var g: G, n: Node) -> Bool:
+  if each_as_range(&g, n): return false
   if n.name2 == "" and split_call(&g, n.kids[0]): return each_split(&g, n)
   if n.kids[0].k == "slice":
     let st0 = probe_type(&g, n.kids[0].kids[0])
@@ -11322,6 +12748,59 @@ fn gen_extern(var g: G, items: [Node], name: Str):
     lines.push("    return r;")
   g.bodies.push(join(lines, "\n"))
 
+# A type that holds itself through an optional box (type Tree: left, right: Tree?) is dropped by two
+# functions calling each other: drop_S_Tree drops its fields with drop_O_S_Tree, which drops the boxed
+# Tree with drop_S_Tree. clang doesn't inline along such a cycle (gcc does, a few levels deep), so the
+# pair gets twins: drop_O_S_Tree calls drop_S_Tree__r, whose fields go through drop_O_S_Tree__r, which
+# calls drop_S_Tree again. clang then inlines one twin into the other: one level of the recursion
+# written out (binary-trees with clang 20.6 -> 17.6 G instructions; CHANGELOG.md, "Drop twins").
+# gcc gets the plain pair.
+fn twin_drops(var out: [Str]):
+  var at: {Str: Int} = {}   # a drop function's name -> its line
+  for i in 0..out.len:
+    let ln = out[i]
+    if ln.startswith("static void drop_S_") or ln.startswith("static void drop_O_S_"):
+      let p = ln.find("(", 0)
+      if p > 12 and ln.find("\n", 0) < 0: at[ln[12..p]] = i
+  for name, si in at:
+    if not name.startswith("drop_S_"): continue
+    let oname = "drop_O_" + name[5..name.len]
+    if not (oname in at): continue
+    let oi = at[oname]
+    let sl = out[si] + ""
+    let ol = out[oi] + ""
+    # (the cycle: the struct's drop names the box's drop, and the box's drop names the struct's)
+    if calls_of(sl, oname) == 0 or calls_of(ol, name) != 1: continue
+    let sr = name + "__r"
+    let orr = oname + "__r"
+    let s_twin = replace_calls(replace_calls(sl, name, sr), oname, orr)
+    let o_twin = replace_calls(ol, oname, orr)
+    let o_new = replace_calls(ol, name, sr)
+    let s_proto = sl[0..sl.find(")", 0) + 1].replace(name + "(", sr + "(") + ";"
+    let o_proto = ol[0..ol.find(")", 0) + 1].replace(oname + "(", orr + "(") + ";"
+    # (clang only: gcc inlines the cycle by itself, and the twins made its binary-trees 7.2% slower)
+    out[oi] = "#if defined(__clang__)\n" + s_proto + "\n" + o_proto + "\n" + o_new + "\n" + s_twin + "\n" + o_twin + "\n#else\n" + ol + "\n#endif"
+
+# How many times C text calls (or names) the function name: name( not preceded by a name's character.
+fn calls_of(text: Str, name: Str) -> Int:
+  var k = 0
+  var at = text.find(name + "(", 0)
+  while at >= 0:
+    if at == 0 or not is_name_char(text[at - 1]): k += 1
+    at = text.find(name + "(", at + name.len)
+  return k
+
+fn replace_calls(text: Str, name: Str, with_name: Str) -> Str:
+  var out = ""
+  var from = 0
+  var at = text.find(name + "(", 0)
+  while at >= 0:
+    if at == 0 or not is_name_char(text[at - 1]):
+      out += text[from..at] + with_name
+      from = at + name.len
+    at = text.find(name + "(", at + name.len)
+  return out + text[from..text.len]
+
 # A function of the program, as C declares it: static in a program built as one C file, shared
 # between the parts of a split build (VU_FN and VU_FNI in the runtime).
 fn vis(sig: Str) -> Str:
@@ -11524,6 +13003,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.prefix = module_prefix(g.kbase.get(name, name))
   g.scopes = []
   push_scope(&g, false)
+  elem_facts(&g, node.kids[1])
   g.loops = []
   g.par_on = false
   g.rest = []
@@ -11576,9 +13056,15 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     var plist = join(cps, ", ")
     if plist == "": plist = "void"
     sig = "static " + ct(g, g.rett) + " fn_" + name + "(" + plist + ")"
+    if g.boxret != "": sig = "static " + ct(g, g.rett) + " *fnb_" + name + "(" + plist + ")"
   var dname = name + ""
   if g.cur_kbase != "": dname = g.cur_kbase + ""
   emit(&g, "VU_ENTER(" + cstr(disp(dname)) + ");")
+  tree_sum_unchecked(&g, node, name)
+  # (the boxing copy: its node first, so a tree is laid out parent before children, as it's read)
+  # (with --malloc and --san, at the return instead: a panic before it then leaves nothing for
+  # LeakSanitizer to report)
+  if g.boxret != "": emit(&g, ct(g, g.rett) + " *vu_bn = VU_SLOT_EARLY(" + g.boxret + ");")
   let div = stmts(&g, node.kids[1])
   if not div:
     if ret != "~void": err(g, node.line, "function '" + disp(name) + "' must end with a return (it returns " + tn(ret) + ")")
@@ -11709,7 +13195,7 @@ fn c_fn_name(sig: Str) -> Str:
 # The program's functions a piece of C names (refs), and those of them it names other than to call
 # them (vals: used as values).
 fn c_refs(text: Str, ids: {Str: Int}, var refs: [Int], var vals: [Int]):
-  for pat in ["fn_", "vu_lam"]:
+  for pat in ["fn_", "fnb_", "vu_lam"]:
     var i = text.find(pat, 0)
     while i >= 0:
       var j = i + pat.len
@@ -11767,6 +13253,195 @@ fn gen_vf_fn(var g: G, items: [Node], name: Str):
   g.sigs.push(sig)
   g.bodies.push(body)
 
+# The tried copies (fn_<name>__vf) and the copies with proven arithmetic unchecked (fn_<name>__nc<n>)
+# that the code generated so far uses, which may need more of either; vi: the tried copies done.
+fn gen_tried_copies(var g: G, items: [Node], var vi: Int):
+  var more = true
+  while more:
+    more = false
+    while vi < g.vf_fns.len:
+      let name = g.vf_fns[vi] + ""
+      vi += 1
+      gen_vf_fn(&g, items, name)
+      more = true
+    for ni in 0..g.nc_fns.len:
+      let want = g.nc_fns[ni].need & (3 ^ g.nc_fns[ni].done)
+      if (want & 1) != 0: gen_nc_fn(&g, items, ni, false)
+      if (want & 2) != 0: gen_nc_fn(&g, items, ni, true)
+      if want != 0:
+        g.nc_fns[ni].done = g.nc_fns[ni].done | want
+        more = true
+
+# fn_<cname>: a copy of a function whose arithmetic in its marks is unchecked (proven for the ranges of
+# the arguments it's called with: rprove in c4_stmt.vu); tried: its tried form (fn_<cname>__vf).
+fn gen_nc_fn(var g: G, items: [Node], ni: Int, tried: Bool):
+  let name = g.nc_fns[ni].fname + ""
+  let cname = g.nc_fns[ni].cname + ""
+  var marks: {Int: Str} = {}
+  for id, m in g.nc_fns[ni].marks: marks[id] = m + ""
+  for id, m in marks: g.plain_idx[id] = m + ""
+  if tried:
+    g.spec = true
+    g.spec_flag = "vu_vf"
+  gen_fn(&g, items, name)
+  g.spec = false
+  g.spec_flag = ""
+  for id, _ in marks: g.plain_idx.remove(id)
+  var sig = g.sigs.pop()
+  var body = g.bodies.pop()
+  let head = " fn_" + name + "("
+  let at = sig.find(head)
+  var to = cname + ""
+  if tried: to += "__vf"
+  sig = sig[0..at] + " fn_" + to + "(" + sig[at + head.len..sig.len]
+  if tried:
+    if sig.endswith("(void)"): sig = sig[0..sig.len - 6] + "(uint64_t *vu_vf)"
+    else: sig = sig[0..sig.len - 1] + ", uint64_t *vu_vf)"
+    if spec_clean(body.split("\n"), 0) < 0: body = "    *vu_vf = 1;\n    return 0;"
+  if sig.startswith("static "): sig = "static inline " + sig[7..sig.len]
+  g.sigs.push(sig)
+  g.bodies.push(body)
+
+# Length specialization: when the program's only list literals of a type that functions return have
+# one length L (planets() -> [Body] of 5), a function looping over a parameter of that type, which it
+# doesn't resize, starts with: if (p.len == L) return fn_<name>__len(...); a copy where p.len is the
+# constant L, so the C compiler can unroll its loops (n-body: as Rust does, which sees the Vec's length).
+fn len_prepare(var g: G, items: [Node]):
+  var lens: {Str: Int} = {}
+  for name, f in g.fns:
+    if f.item < 0 or name in g.fn_inst or name in g.extern_fns: continue
+    if items[f.item].op == "extern" or items[f.item].k != "fn": continue
+    if not f.ret.startswith("["): continue
+    var rl: [Int] = []
+    len_returns(items[f.item].kids[1], &rl)
+    if rl.len == 0: continue
+    var one = rl[0]
+    for x in rl:
+      if x != one: one = -1
+    if one < 2 or one > 16: one = -1
+    if f.ret in lens and lens[f.ret] != one: lens[f.ret] = -1
+    else: lens[f.ret] = one
+  # and list literals of structs given to variables (var bodies = [Body(...), ...])
+  for name, f in g.fns:
+    if f.item < 0 or name in g.fn_inst or name in g.extern_fns: continue
+    if items[f.item].op == "extern" or items[f.item].k != "fn": continue
+    var tys: [Str] = []
+    var ls: [Int] = []
+    len_literals(g, items[f.item].kids[1], &tys, &ls)
+    for i in 0..tys.len:
+      var one = ls[i]
+      if one < 2 or one > 16: one = -1
+      if tys[i] in lens and lens[tys[i]] != one: lens[tys[i]] = -1
+      else: lens[tys[i]] = one
+  if lens.len == 0: return
+  var specs: [Str] = []
+  var sparams: [Str] = []
+  var svals: [Int] = []
+  for name, f in g.fns:
+    if name == "main" or f.item < 0 or f.fails or name in g.fn_inst or name in g.extern_fns: continue
+    if items[f.item].op == "extern" or items[f.item].k != "fn": continue
+    let body = items[f.item].kids[1]
+    if not has_loop(body): continue
+    var own = false
+    for pa in f.params:
+      if pa.is_own: own = true
+    if own: continue
+    for pa in f.params:
+      if pa.ty in lens and lens[pa.ty] > 0 and not len_resized(body, pa.name) and names_len(body, pa.name):
+        specs.push(name + "")
+        sparams.push(pa.name + "")
+        svals.push(lens[pa.ty])
+        break
+  for i in 0..specs.len:
+    g.len_spec[specs[i]] = sparams[i] + ""
+    g.len_val[specs[i]] = svals[i]
+
+# the list literals of a struct's values (all built by its name) that lets in e start variables with
+fn len_literals(g: G, e: Node, var tys: [Str], var ls: [Int]):
+  if e.k == "lambda" or e.k == "fnstmt": return
+  if e.k == "let" and e.kids.len == 1 and e.kids[0].k == "list" and e.kids[0].kids.len > 0:
+    let l = e.kids[0]
+    var sn = ""
+    var ok = true
+    for el in l.kids:
+      if el.k != "call" or el.kids.len == 0 or el.kids[0].k != "name": ok = false
+      elif sn == "": sn = el.kids[0].name + ""
+      elif el.kids[0].name != sn: ok = false
+    if ok and sn in g.structs and (e.ty == "" or e.ty == "[" + sn + "]"):
+      tys.push("[" + sn + "]")
+      ls.push(l.kids.len)
+  for k in e.kids: len_literals(g, k, &tys, &ls)
+
+# the lengths of the list literals body returns (-1 for a return of anything else)
+fn len_returns(e: Node, var out: [Int]):
+  if e.k == "lambda" or e.k == "fnstmt": return
+  if e.k == "return":
+    if e.kids.len == 1 and e.kids[0].k == "list": out.push(e.kids[0].kids.len)
+    else: out.push(-1)
+    return
+  for k in e.kids: len_returns(k, &out)
+
+# whether e may change list name's length: a method called on it, an assignment to it, & it, or a
+# nested function or closure (which might)
+fn len_resized(e: Node, name: Str) -> Bool:
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn": return true
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len > 0 and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name == name: return true
+  if e.k == "assign" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == name: return true
+  if e.k == "ref" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == name: return true
+  for k in e.kids:
+    if len_resized(k, name): return true
+  return false
+
+# whether e reads name.len
+fn names_len(e: Node, name: Str) -> Bool:
+  if e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == name: return true
+  for k in e.kids:
+    if names_len(k, name): return true
+  return false
+
+# The copy of name with its parameter's length constant (see len_prepare), and the dispatch to it at
+# the start of the function just generated.
+fn gen_len_fn(var g: G, items: [Node], name: Str):
+  let pn = g.len_spec[name] + ""
+  let lv = g.len_val[name]
+  var args: [Str] = []
+  var plv = ""
+  for pa in g.fns[name].params:
+    args.push("v_" + pa.name)
+    if pa.name == pn:
+      plv = "v_" + pa.name
+      if pa.is_var or not by_value(g, pa.ty): plv = "(*v_" + pa.name + ")"
+  var call = "fn_" + name + "__len(" + join(args, ", ") + ")"
+  if g.fns[name].ret == "" or g.fns[name].ret == "~void": call = "{{ " + call + "; return; }}"
+  else: call = "return " + call + ";"
+  var body = g.bodies.pop()
+  var lines = body.split("\n")
+  var done = false
+  var nb: [Str] = []
+  for ln in lines:
+    # (before the function's frame: the copy keeps its own)
+    if not done and ln.find("VU_ENTER(", 0) >= 0:
+      nb.push("    if ((" + plv + ").len == {lv}) " + call + "   /* (a copy for this length) */")
+      done = true
+    nb.push(ln + "")
+  if not done:
+    g.bodies.push(body)
+    return
+  g.bodies.push(join(nb, "\n"))
+  g.const_len[pn] = lv
+  # (vu check --checks reports the function's loops once, from its ordinary copy)
+  g.rep_mute += 1
+  gen_fn(&g, items, name)
+  g.rep_mute -= 1
+  g.const_len = {}
+  var sig = g.sigs.pop()
+  let cbody = g.bodies.pop()
+  let head = " fn_" + name + "("
+  let at = sig.find(head)
+  sig = sig[0..at] + " fn_" + name + "__len(" + sig[at + head.len..sig.len]
+  g.sigs.push(sig)
+  g.bodies.push(cbody)
+
 # The C type of a parameter as a function receives it.
 fn param_c(g: G, pa: Param, name: Str) -> Str:
   if pa.is_own: return ct(g, pa.ty) + " " + name
@@ -11798,7 +13473,7 @@ fn iface_code(g: G, i: Str) -> [Str]:
     let tc = ct(g, t)
     var dbody = "(void)p;"
     if not is_copy(g, t): dbody = drop_code(g, t, "(*(" + tc + " *)p)")
-    out.push("static void " + vn + "_drop(void *p) {{ " + dbody + " }}")
+    out.push("static void " + vn + "_drop(void *p) {{ " + dbody + " vu_lfree(p, VU_DYNSZ(" + tc + ")); }}")
     var entries = [vn + "_drop"]
     let ikey = i + "|" + t
     let fnames = copy_strs(g.impls[ikey])
@@ -11822,8 +13497,8 @@ fn iface_code(g: G, i: Str) -> [Str]:
       entries.push(vn + "_f{k}")
     out.push("__attribute__((unused)) static const VT_" + im + " " + vn + " = {{ " + join(entries, ", ") + " }};")
   # (past a depth, through the runtime's to-do list, so a long chain of them can't overflow the stack)
-  out.push("static void vu_freedyn_" + im + "(void *v, int64_t vt) {{ ((const VT_" + im + " *)(intptr_t)vt)->drop(v); free(v); }}")
-  out.push("static void drop_" + im + "(" + im + " *p) {{ void *v = p->p; if (!v) return; p->p = NULL; int64_t vt = (int64_t)(intptr_t)p->vt; if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; vu_freedyn_" + im + "(v, vt); vu_drop_depth--; }} else vu_defer(vu_freedyn_" + im + ", v, vt); }}")
+  out.push("static void vu_freedyn_" + im + "(void *v, int64_t vt) {{ ((const VT_" + im + " *)(intptr_t)vt)->drop(v); }}")
+  out.push("static void drop_" + im + "(" + im + " *p) {{ void *v = p->p; if (!v) return; p->p = NULL; int64_t vt = (int64_t)(intptr_t)p->vt; VU_NEST(vu_freedyn_" + im + "(v, vt), vu_freedyn_" + im + ", v, vt); }}")
   return out
 
 fn has_call(e: Node) -> Bool:
@@ -11862,6 +13537,8 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
     if has_call(it.kids[0]): err(g, it.line, "a const must be a number, true/false, text (a string literal, or literals and other text consts joined with +), or arithmetic on other consts")
     let c = value(&g, it.kids[0], "")
     g.consts[it.name] = c.ty + ""
+    let ce = it.kids[0]
+    if c.ty == "Int" and ce.k == "int" and not ce.big: g.const_ival[it.name] = ce.ival
     if it.kids[0].k == "int" and not it.kids[0].big: g.const_int[it.name] = it.kids[0].ival
     out.push("#define C_" + it.name + " (" + c.code + ")")
   # fields' defaults: constants (checked here, once; each construction that leaves the field out
@@ -11965,11 +13642,44 @@ fn visit_const(var g: G, items: [Node], idx: Int, consts: {Str: Int}, var state:
   state[idx] = 2
   order.push(idx)
 
+# An optional kept in place (opt_inline): the value, then whether there is one.
+fn opt_def(g: G, t: Str) -> Str:
+  return "struct " + ct(g, t) + " {{ " + ct(g, inner_of(t)) + " v; bool has; }};"
+
+# A field's alignment in C, for laying fields out: 8 for anything holding an Int, Float or pointer, 4 for
+# an Int32 field or an enum's tag, 1 for Bool and Byte. (Only the layout depends on it: fields are
+# always named in the C, so a wrong guess costs bytes, never correctness.)
+fn c_align(g: G, t: Str) -> Int:
+  let k = tkind(g, t)
+  if k == "bool" or k == "byte" or k == "cap": return 1
+  if k == "opt" and opt_inline(g, t): return c_align(g, inner_of(t))
+  if k == "struct":
+    var a = 1
+    for f in g.structs[t].fields:
+      if is_n32(g, t, f.name): a = max(a, 4)
+      else: a = max(a, c_align(g, f.ty))
+    return a
+  if k == "enum":
+    var a = 4
+    let nv = g.enums[t].variants.len
+    for i in 0..nv:
+      if boxed_key(t, i) in g.boxed: a = 8
+      else:
+        for f in g.enums[t].variants[i].fields: a = max(a, c_align(g, f.ty))
+    return a
+  return 8
+
+# A struct's (or variant's) fields in C: largest alignment first, in the order written within each, so no
+# padding is left between them (as Rust lays out its structs): Bool, Int, Bool, Int takes 24 bytes, not 32.
 fn field_decls(g: G, sn: Str, fs: [Fld]) -> Str:
   var parts: [Str] = []
-  for f in fs:
-    if sn != "" and is_n32(g, sn, f.name): parts.push("int32_t " + cf(f.name) + ";")
-    else: parts.push(ct(g, f.ty) + " " + cf(f.name) + ";")
+  for want in [8, 4, 1]:
+    for f in fs:
+      var a = 4
+      if not (sn != "" and is_n32(g, sn, f.name)): a = c_align(g, f.ty)
+      if a != want: continue
+      if sn != "" and is_n32(g, sn, f.name): parts.push("int32_t " + cf(f.name) + ";")
+      else: parts.push(ct(g, f.ty) + " " + cf(f.name) + ";")
   return join(parts, " ")
 
 # The boxed variants, sorted by (enum name, variant index) like Python's sorted() of the pairs.
@@ -12006,9 +13716,240 @@ fn sk_index(key: Str) -> Int:
   let z = find_byte(key, 0, 0)
   return int(key[z + 1..key.len]) else 0
 
+# Which functions may run code on another thread (a par loop or spawn in them or in what they call,
+# or a call whose target isn't known here: a function value, an interface, a generic): a region (see
+# rgn_box) is only for a call that can't, since a node it made on another thread would be outside it.
+fn thread_scan(var g: G, items: [Node]):
+  var calls: {Str: [Str]} = {}
+  var found: {Str: Bool} = {}
+  for name, f in g.fns:
+    var own = true
+    var cs: [Str] = []
+    if f.item >= 0 and f.item < items.len and items[f.item].op != "extern":
+      own = thr_walk(g, items[f.item], &cs)
+    found[name] = own
+    calls[name] = cs
+  swap(&found, &g.thr)
+  var changed = true
+  while changed:
+    changed = false
+    for name, cs in calls:
+      if g.thr[name]: continue
+      for c in cs:
+        if g.thr.get(c, true):
+          g.thr[name] = true
+          changed = true
+          break
+
+fn thr_walk(g: G, e: Node, var cs: [Str]) -> Bool:
+  if (e.is_par and e.k == "range") or e.k == "spawn": return true
+  if e.k == "call" and e.kids.len > 0:
+    let c = e.kids[0]
+    if c.k == "name":
+      if c.name in g.fns: cs.push(c.name + "")
+      elif c.name in g.gfn_nodes or c.name in g.ifns or c.name in g.gifn_owner: return true
+    elif c.k == "field" and c.name in g.fns: cs.push(c.name + "")
+    elif c.k != "field": return true
+  for k in e.kids:
+    if thr_walk(g, k, &cs): return true
+  return false
+
+# ---- Sums over a tree that can't overflow (the tree-sum rule; SPEC "Memory model").
+# A function f(t, ...) whose t is borrowed and is a node type S (or S?) recursing only into t's own links
+# (fields of type S?) makes calls on distinct nodes of one tree: a tree is owned, so no node is reached
+# twice, and nothing can change it while t is borrowed. Its value, if it's built as
+#   var n = c0;  n += c (constants);  n += f(child, ...) (each link at most once);  return n or a constant
+# with no loops, is by induction on the tree at most C * (nodes in t), where C is the largest of |c0|
+# plus the constants' |c|, and the constants returned. Nodes are separate allocations of at least two
+# pointers, so fewer than 2^60 are alive: with C <= 7 no sum along the way reaches 2^63, and the adds
+# into n aren't checked (their ids go in plain_idx, as an accumulator a loop checked once). Anything
+# else in f (a loop, a closure, another write to n, a child summed twice) leaves the checks as they are.
+fn tree_sum_unchecked(var g: G, node: Node, name: Str):
+  if not (name in g.fns) or g.fns[name].fails or node.kids.len < 2: return
+  let params = copy_params(g.fns[name].params)
+  if params.len == 0: return
+  let pa = params[0]
+  if pa.is_var or pa.is_own: return
+  var base = pa.ty + ""
+  let pk = tkind(g, base)
+  if pk == "opt":
+    if opt_inline(g, base): return
+    base = inner_of(base)
+  if tkind(g, base) != "struct": return
+  let link = base + "?"
+  var links: {Str: Bool} = {}
+  for f in g.structs[base].fields:
+    if f.ty == link: links[f.name] = true
+  if links.len == 0: return
+  var decls: {Str: Int} = {}
+  decls[pa.name] = 1
+  for p2 in params:
+    if p2.name != pa.name: decls[p2.name] = decls.get(p2.name, 0) + 1
+  if not ts_shape(node.kids[1], &decls): return
+  # names that stand for the node itself (t, and if x = t when t is optional) and for its links
+  var self_names: {Str: Bool} = {}
+  self_names[pa.name] = true
+  var child_of: {Str: Str} = {}
+  ts_binds(node.kids[1], &self_names, &child_of, links, decls)
+  # each candidate: var n = small literal
+  var cands: [Node] = []
+  ts_vars(node.kids[1], &cands)
+  for cv in cands:
+    let vn = cv.name + ""
+    if decls.get(vn, 0) != 1: continue
+    var mass = ts_lit(cv.kids[0])
+    if mass < 0: continue
+    var ids: [Int] = []
+    var used: {Str: Bool} = {}
+    var ok = true
+    ts_uses(g, node.kids[1], vn, name, self_names, child_of, links, &ids, &used, &mass, &ok)
+    var rmax = 0
+    ts_returns(node.kids[1], vn, &rmax, &ok)
+    if ok and mass <= 7 and rmax <= 7 and ids.len > 0:
+      for id in ids: g.plain_idx[id] = "*"
+
+# No loops, closures, nested functions, par loops or tasks; counts every name's declarations.
+fn ts_shape(e: Node, var decls: {Str: Int}) -> Bool:
+  let k = e.k
+  if k == "while" or k == "range" or k == "each" or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or k == "match": return false
+  if k == "let": decls[e.name] = decls.get(e.name, 0) + 1
+  if k == "if" and e.flag2: decls[e.name] = decls.get(e.name, 0) + 1
+  for c in e.kids:
+    if not ts_shape(c, &decls): return false
+  return true
+
+fn ts_binds(e: Node, var self_names: {Str: Bool}, var child_of: {Str: Str}, links: {Str: Bool}, decls: {Str: Int}):
+  if e.k == "if" and e.flag2 and not e.flag and decls.get(e.name, 0) == 1 and e.kids.len > 0:
+    let s = e.kids[0]
+    if s.k == "name" and s.name in self_names: self_names[e.name] = true
+    elif s.k == "field" and s.name in links and s.kids.len > 0 and s.kids[0].k == "name" and s.kids[0].name in self_names: child_of[e.name] = s.name + ""
+  for c in e.kids: ts_binds(c, &self_names, &child_of, links, decls)
+
+fn ts_vars(e: Node, var out: [Node]):
+  if e.k == "let" and e.flag and e.kids.len > 0 and ts_lit(e.kids[0]) >= 0: out.push(copy_node(e))
+  for c in e.kids: ts_vars(c, &out)
+
+# |c| of an Int literal (or minus one), else -1
+fn ts_lit(e: Node) -> Int:
+  if e.k == "int" and not e.big and e.ival <= 7: return e.ival
+  if e.k == "un" and e.op == "-" and e.kids.len == 1 and e.kids[0].k == "int" and not e.kids[0].big and e.kids[0].ival <= 7: return e.kids[0].ival
+  return -1
+
+fn ts_uses(g: G, e: Node, vn: Str, fname: Str, self_names: {Str: Bool}, child_of: {Str: Str}, links: {Str: Bool}, var ids: [Int], var used: {Str: Bool}, var mass: Int, var ok: Bool):
+  if not ok: return
+  if e.k == "ref" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == vn:
+    ok = false
+    return
+  if e.k == "assign" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == vn:
+    if e.op != "+=":
+      ok = false
+      return
+    let r = e.kids[1]
+    let c = ts_lit(r)
+    if c >= 0:
+      mass += c
+      ids.push(e.id)
+      return
+    if r.k == "call" and r.kids.len >= 2 and r.kids[0].k == "name" and r.kids[0].name == fname and r.kids[1].kids.len > 0 and r.kids[1].name == "":
+      let a = r.kids[1].kids[0]
+      var field = ""
+      if a.k == "name" and a.name in child_of: field = child_of[a.name] + ""
+      elif a.k == "field" and a.name in links and a.kids.len > 0 and a.kids[0].k == "name" and a.kids[0].name in self_names and tkind(g, g.fns[fname].params[0].ty) == "opt": field = a.name + ""
+      if field == "" or field in used:
+        ok = false
+        return
+      used[field] = true
+      ids.push(e.id)
+      return
+    ok = false
+    return
+  for c in e.kids: ts_uses(g, c, vn, fname, self_names, child_of, links, &ids, &used, &mass, &ok)
+
+# every return gives n or a small literal (rmax: the largest such literal)
+fn ts_returns(e: Node, vn: Str, var rmax: Int, var ok: Bool):
+  if e.k == "return":
+    if e.kids.len == 0:
+      ok = false
+      return
+    let r = e.kids[0]
+    if r.k == "name" and r.name == vn: return
+    let c = ts_lit(r)
+    if c < 0:
+      ok = false
+      return
+    if c > rmax: rmax = c
+    return
+  for c in e.kids: ts_returns(c, vn, &rmax, &ok)
+
+# vu_box_X(fn_f(...)): a function returning a struct or enum whose result is boxed where it's called
+# gets a copy that takes the node first and returns it filled (fnb_f), as Rust's return slot: one
+# copy of the value fewer, and a tree's nodes laid out in the order it's built and read (parent, then
+# its children), not children first. The calls are rewritten to it.
+fn box_variants(var g: G, items: [Node]):
+  var want: [Str] = []
+  var boxes: [Str] = []
+  for name, f in g.fns:
+    if f.fails or f.item < 0 or f.item >= items.len or name == "main" or name in g.fn_inst: continue
+    if items[f.item].op == "extern": continue
+    let k = tkind(g, f.ret)
+    if k != "struct" and k != "enum": continue
+    let ot = f.ret + "?"
+    if not (ot in g.typeset) or opt_inline(g, ot): continue
+    let pat = "vu_box_" + box_name(g, f.ret) + "(fn_" + name + "("
+    var used = false
+    for b in g.bodies:
+      if not used and pat in b: used = true
+    for k2, b in g.lam_bodies:
+      if not used and pat in b: used = true
+    if used:
+      want.push(name + "")
+      boxes.push(box_name(g, f.ret))
+  for i in 0..want.len:
+    g.boxret = boxes[i] + ""
+    gen_fn(&g, items, want[i])
+    g.boxret = ""
+  for i in 0..want.len:
+    let pat = "vu_box_" + boxes[i] + "(fn_" + want[i] + "("
+    for j in 0..g.bodies.len:
+      if pat in g.bodies[j]: g.bodies[j] = unbox_calls(g.bodies[j], pat, "fnb_" + want[i] + "(")
+    var ks: [Int] = []
+    for k3, b in g.lam_bodies:
+      if pat in b: ks.push(k3)
+    for k3 in ks: g.lam_bodies[k3] = unbox_calls(g.lam_bodies[k3], pat, "fnb_" + want[i] + "(")
+
+# s with every pat ARGS)) (a boxed call) as rep ARGS): the call's own closing parenthesis found by
+# counting, past C string and character literals; one not followed by the box's is left as it was.
+fn unbox_calls(s: Str, pat: Str, rep: Str) -> Str:
+  var out = ""
+  var at = 0
+  while true:
+    let i = s.find(pat, at)
+    if i < 0: break
+    var j = i + pat.len
+    var depth = 1
+    while j < s.len and depth > 0:
+      let c = s[j]
+      if c == '"' or c == '\'':
+        j += 1
+        while j < s.len and s[j] != c:
+          if s[j] == '\\': j += 1
+          j += 1
+      elif c == '(': depth += 1
+      elif c == ')': depth -= 1
+      j += 1
+    if depth == 0 and j < s.len and s[j] == ')':
+      out += s[at..i] + rep + s[i + pat.len..j]
+      at = j + 1
+    else:
+      out += s[at..i + pat.len]
+      at = i + pat.len
+  return out + s[at..s.len]
+
 fn build(var g: G, items: [Node]) -> Str:
+  thread_scan(&g, items)
   let consts = gen_consts(&g, items)
   vf_prepare(&g, items)
+  len_prepare(&g, items)
   var qi = 0
   while qi < g.fn_queue.len:   # registers types as it goes, and generic instances as they're used
     let name = g.fn_queue[qi] + ""
@@ -12026,13 +13967,15 @@ fn build(var g: G, items: [Node]) -> Str:
       gen_fn(&g, items, name)
       g.note = ""
       swap(&saved, &g.tenv)
-    else: gen_fn(&g, items, name)
+    else:
+      gen_fn(&g, items, name)
+      if name in g.len_spec: gen_len_fn(&g, items, name)
   # the tried copies of functions that tried loops call (they may call more)
+  # and the copies with proven arithmetic unchecked (rprove in c4_stmt.vu), which may need more of either
   var vi = 0
-  while vi < g.vf_fns.len:
-    let name = g.vf_fns[vi] + ""
-    vi += 1
-    gen_vf_fn(&g, items, name)
+  gen_tried_copies(&g, items, &vi)
+  box_variants(&g, items)
+  gen_tried_copies(&g, items, &vi)
   check_grants(g, items)
   var out: [Str] = []
   if g.uses_tasks: out.push("#define VU_MT 1   /* tasks run on several threads */")
@@ -12088,7 +14031,10 @@ fn build(var g: G, items: [Node]) -> Str:
     out.push("typedef struct T_{k}_" + n + " T_{k}_" + n + ";")
   for t in g.types:
     let tk = tkind(g, t)
-    if tk == "list":
+    if tk == "opt" and opt_inline(g, t):
+      out.push("typedef struct " + ct(g, t) + " " + ct(g, t) + ";")
+      if is_scalar(inner_of(t)): out.push(opt_def(g, t))
+    elif tk == "list":
       out.push("typedef struct {{ " + ct(g, inner_of(t)) + " *data; int64_t len, cap; }} " + ct(g, t) + ";")
     elif tk == "shared":
       let sm = mg(g, inner_of(t))
@@ -12096,9 +14042,24 @@ fn build(var g: G, items: [Node]) -> Str:
     elif tk == "map":
       let m = mg(g, t)
       out.push("typedef struct ME_" + m + " ME_" + m + "; typedef struct {{ ME_" + m + " *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; bool sip; }} " + m + ";")
+  # Plain-data types first (they contain only each other), each followed by its optional when that's
+  # kept in place, which the other types may hold.
+  var plain_opts: {Str: [Str]} = {}
+  for t in g.types:
+    if tkind(g, t) == "opt" and opt_inline(g, t) and not is_scalar(inner_of(t)):
+      let pk = inner_of(t)
+      if not (pk in plain_opts): plain_opts[pk] = []
+      plain_opts[pk].push(t + "")
+  var tdefs: [Str] = []
   for n in g.struct_order:
+    if is_copy(g, n): tdefs.push(n + "")
+  for n in g.struct_order:
+    if not is_copy(g, n): tdefs.push(n + "")
+  for n in tdefs:
     if n in g.structs:
       out.push("struct T_" + n + " {{ " + field_decls(g, n, g.structs[n].fields) + " }};")
+      if n in plain_opts:
+        for t in plain_opts[n]: out.push(opt_def(g, t))
     else:
       let nv = g.enums[n].variants.len
       for k in 0..nv:
@@ -12112,6 +14073,23 @@ fn build(var g: G, items: [Node]) -> Str:
       var u = ""
       if parts.len > 0: u = "union {{ " + join(parts, " ") + " }} u; "
       out.push("struct T_" + n + " {{ int32_t tag; " + u + "}};")
+      if n in plain_opts:
+        for t in plain_opts[n]: out.push(opt_def(g, t))
+  # Every node type's free list (box.c) and the drops' stack floor (VU_NEST) in one thread-local: on
+  # macOS each thread-local's address is a call, and a drop needs both.
+  var tl = ["uintptr_t floor;"]
+  for key in boxed:
+    let bx = "{sk_index(key)}_" + sk_name(key)
+    out.push("struct vu_fls_" + bx + " {{ T_" + bx + " *head; int64_t n, own; char *rcur, *rend; void *rchunks, *rfree; int ron; }};")
+    tl.push("struct vu_fls_" + bx + " fl_" + bx + ";")
+  for t in g.types:
+    if tkind(g, t) == "opt" and not opt_inline(g, t):
+      let bx = box_name(g, inner_of(t))
+      out.push("struct vu_fls_" + bx + " {{ " + ct(g, inner_of(t)) + " *head; int64_t n, own; char *rcur, *rend; void *rchunks, *rfree; int ron; }};")
+      tl.push("struct vu_fls_" + bx + " fl_" + bx + ";")
+  out.push("struct vu_tl_s {{ " + join(tl, " ") + " }};")
+  out.push("VU_G VU_TL struct vu_tl_s vu_tl;")
+  out.push("#define vu_drop_floor (vu_tl.floor)")
   for t in g.types:
     if tkind(g, t) == "shared":
       # a Shared value: its reference count, then the value, which no one changes until the last handle goes
@@ -12208,11 +14186,13 @@ fn build(var g: G, items: [Node]) -> Str:
     out.push("typedef struct {{ " + fl + " }} vu_sa_" + sname + ";")
     out.push("static void vu_se_" + sname + "(void *p) {{ vu_sa_" + sname + " a = *(vu_sa_" + sname + " *)p; free(p); (void)a; fn_" + sname + "(" + join(calls, ", ") + "); }}")
     out.push("static void vu_spawn_" + sname + "(int line" + decl + ") {{ vu_sa_" + sname + " *p = (vu_sa_" + sname + " *)vu_malloc(sizeof *p); " + join(sets, " ") + " vu_task_spawn(vu_se_" + sname + ", p, line); }}")
+  for bx, on in g.rgn_used: out.push("#define VU_RGNT_" + bx + " 1")
   for key in boxed:
     let bx = "{sk_index(key)}_" + sk_name(key)
     out.push(box_code(bx, "T_" + bx))
   for t in g.types:
     let tk = tkind(g, t)
+    if tk == "opt" and opt_inline(g, t): continue
     if tk == "opt": out.push(box_code(box_name(g, inner_of(t)), ct(g, inner_of(t))))
     elif tk == "list": out.push(list_code(mg(g, t), ct(g, t), ct(g, inner_of(t))))
     elif tk == "map":
@@ -12275,14 +14255,16 @@ fn build(var g: G, items: [Node]) -> Str:
       out.push("static void vu_memo_dropv_" + m + "(void *p) {{ vu_sh_" + svm + " *q = (vu_sh_" + svm + " *)p; drop_" + mg(g, "Shared[" + mv + "]") + "(&q); }}")
       out.push("static void drop_" + m + "(vu_memo **p) {{ vu_memo_release(p); }}")
       continue
-    if tk == "opt":
+    if tk == "opt" and opt_inline(g, t):
+      out.push("static void drop_" + m + "(" + m + " *p) {{ (void)p; }}")
+    elif tk == "opt":
       let it = inner_of(t)
       let x = box_name(g, it)
       let tx = ct(g, it)
       var inner = ""
       if not is_copy(g, it): inner = "drop_" + mg(g, it) + "(q); "
       out.push("static void vu_freenode_" + m + "(void *v, int64_t n) {{ (void)n; " + tx + " *q = (" + tx + " *)v; " + inner + "vu_release_" + x + "(q); }}")
-      out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; " + inner + "vu_release_" + x + "(q); vu_drop_depth--; }} else vu_defer(vu_freenode_" + m + ", q, 0); }}")
+      out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; VU_NEST({{ " + inner + "vu_release_" + x + "(q); }}, vu_freenode_" + m + ", q, 0); }}")
     else:
       let et = inner_of(t)
       let ec = ct(g, et)
@@ -12292,7 +14274,7 @@ fn build(var g: G, items: [Node]) -> Str:
         continue
       out.push("static void vu_dropitems_" + m + "(" + ec + " *d, int64_t n) {{ for (int64_t i = 0; i < n; i++) " + drop_code(g, et, "d[i]") + " }}")
       out.push("static void vu_freeitems_" + m + "(void *v, int64_t n) {{ vu_dropitems_" + m + "((" + ec + " *)v, n); free(v); }}")
-      out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ if (!p->data) return; if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; vu_dropitems_" + m + "(p->data, p->len); vu_lfree(p->data, (size_t)p->cap * sizeof(" + ec + ")); vu_drop_depth--; }} else vu_defer(vu_freeitems_" + m + ", p->data, p->len); }}")
+      out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfree(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len); }}")
   for en in g.err_enums: out.push(etext(g, en))
   for jc in json_code(&g): out.push(jc)
   # Everything after the entry points is user code under #line directives, so they come first.
@@ -12345,6 +14327,7 @@ fn build(var g: G, items: [Node]) -> Str:
     out.push("static void *vu_lib_out(const void *p, int64_t n, size_t size, int nul, int64_t *len) {{ char *r = (char *)malloc((size_t)n * size + 1); if (!r) vu_oom(); if (n) memcpy(r, p, (size_t)n * size); if (nul) r[(size_t)n * size] = 0; if (len) *len = n; return r; }}")
     for w in wraps: out.push(w)
     out.push("/* vu-lib-header\n" + join(heads, "\n") + "\nvu-lib-header */")
+  twin_drops(&out)
   return join(out, "\n") + "\n"
 
 # ============================================================================ driver
@@ -13466,13 +15449,18 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   # part 0, instead of parsed by each
   let cc0 = cflags[0][find_last(cflags[0], "/") + 1..cflags[0].len]
   var pch = ""
-  if cc0.find("clang", 0) >= 0 and parts.len > 0:
+  # (macOS's cc is clang too: an optimized split build of vtsc took 7% less CPU time with the header)
+  let is_clang = cc0.find("clang", 0) >= 0 or (cc0 == "cc" and fs.exists("/System/Library/CoreServices/SystemVersion.plist"))
+  if is_clang and parts.len > 0:
     pch = slot + "/head-" + hkey[0..24] + ".pch"
     if not fs.exists(pch):
       # (the header stays next to it: clang checks the file a precompiled header was made from)
       let ph = slot + "/head-" + hkey[0..24] + ".h"
       fs.write(ph, head) else 0
-      var pc = copy_strs(cflags)
+      # (without libraries: macOS's OpenMP flags name -lomp, which clang would take as a second input)
+      var pc: [Str] = []
+      for a in cflags:
+        if not a.startswith("-l") and not a.startswith("-L"): pc.push(a + "")
       for a in ["-DVU_PART", "-x", "c-header", ph, "-o", pch + "." + tag]: pc.push(a)
       if (os.run(pc) else 1) == 0: fs.rename(pch + "." + tag, pch) else 0
       else:
@@ -13702,6 +15690,7 @@ fn main(fs: Fs, os: Os):
   var caps = false
   var path = ""
   var prog_args: [Str] = []
+  var pgo_runs: [Str] = []
   var i = 2
   while i < argv.len:
     let a = argv[i]
@@ -13720,6 +15709,12 @@ fn main(fs: Fs, os: Os):
     elif a == "--lib" and cmd == "build":
       lib = true
       i += 1
+    elif a == "--pgo" and cmd == "build":
+      if i + 1 >= argv.len:
+        eprint("vu: --pgo needs the arguments of a training run (--pgo \"input.txt --flag\")")
+        exit(2)
+      pgo_runs.push(argv[i + 1])
+      i += 2
     elif a == "--checks" and cmd == "check":
       checks = true
       i += 1
@@ -13750,6 +15745,9 @@ fn main(fs: Fs, os: Os):
       i += 1
   if path == "":
     eprint("vu: no input file")
+    exit(2)
+  if pgo_runs.len > 0 and (debug or profile or san or san_pool or tsan or wasm or lib):
+    eprint("vu: --pgo makes an optimized binary, so it can't be combined with --debug, --profile, --san, --san-pool, --tsan, --wasm or --lib")
     exit(2)
   var src = ""
   match fs.read(path):
@@ -13909,6 +15907,11 @@ fn main(fs: Fs, os: Os):
     argl.push("-DVU_TRACE")
   else:
     argl.push("-O3")
+    # No stack canaries (Ubuntu's gcc puts them in every function with a local array or a local whose
+    # address is taken): Vu checks every index, and Rust's release builds have none either. Measured on
+    # Linux ARM64 (bench/cflags.py): the compiler checking itself 5.1% fewer instructions, 3.9% less
+    # time; the six benchmarks unchanged. (Stack-clash probes stay: Rust has those.)
+    argl.push("-fno-stack-protector")
     # gcc copies out every pass of a short loop of up to 200 instructions; at 100 it compiled a
     # 20,000-line program 16% faster, and none of the benchmarks' binaries changed but mandelbrot's
     # (bench/rebuild, bench/compare.sh)
@@ -13925,6 +15928,13 @@ fn main(fs: Fs, os: Os):
     # sanitizer builds don't use AVX-512 (AVX2's 32-byte slots fit), and keep use-after-return checks.
     if (san or san_pool) and march != "" and x86_host(os): argl.push("-mno-avx512f")
   if json: argl.push("-DVU_JSON_PANIC")
+  # A [Bool] the compiler keeps as bits (vu_bits) is a bit an element where that measured faster: on
+  # Linux (x86-64 2.1x, ARM64 1.2-1.35x on a sieve, bench/ci), not on Apple's chips (slower there:
+  # 0.72 -> 0.84 s); VU_BITS=1 or 0 says which.
+  var bits = not fs.exists("/System/Library/CoreServices/SystemVersion.plist")
+  if os.env("VU_BITS") == "1": bits = true
+  if os.env("VU_BITS") == "0": bits = false
+  if bits: argl.push("-DVU_BITS")
   if uses_par:
     if os.env("VU_PAR_OMP") == "1":
       for f in openmp_flags(fs, os): argl.push(f)
@@ -13987,7 +15997,7 @@ fn main(fs: Fs, os: Os):
   # each part is kept (see split_build). VU_SPLIT=always splits any program, VU_SPLIT=off none.
   var split = false
   let smode = os.env("VU_SPLIT")
-  if not lib and not wasm and emit_c == "" and not san and not san_pool and not tsan and not profile and smode != "off":
+  if not lib and not wasm and emit_c == "" and not san and not san_pool and not tsan and not profile and pgo_runs.len == 0 and smode != "off":
     let pat = csrc.find("\n/* vu-parts */\n", 0)
     if pat >= 0 and (smode == "always" or csrc[pat..csrc.len].count("\n") >= 6000): split = true
   # VU_CACHE=dir keeps each binary under the SHA-256 of everything it's made from (the C, the C
@@ -14031,6 +16041,14 @@ fn main(fs: Fs, os: Os):
         code = os.run(ra) else 127
         clean_up(fs, work, temps)
         exit(code)
+  if pgo_runs.len > 0:
+    # (not kept in VU_CACHE: the binary depends on what the training runs did)
+    let why = pgo_build(fs, os, argl, cfile, out, work, pgo_runs)
+    clean_up(fs, work, temps)
+    if why != "":
+      eprint("vu: " + why)
+      exit(3)
+    exit(0)
   let cache = os.env("VU_CACHE")
   var key = ""
   var rc = -1
@@ -14079,10 +16097,95 @@ fn main(fs: Fs, os: Os):
   clean_up(fs, work, temps)
   exit(0)
 
+# vu build --pgo ARGS: profile-guided optimization. The program is built with counters, run once per
+# --pgo with those arguments (through sh, in the current folder, its standard output discarded and its
+# input empty unless the arguments redirect them), and
+# built again with what the runs counted: which branches go which way, which calls and loops are hot.
+# The C is the same, so the program does exactly what it did; only the C compiler's choices change.
+# (gcc: -fprofile-partial-training keeps the code the runs didn't reach optimized as usual.)
+fn pgo_build(fs: Fs, os: Os, argl: [Str], cfile: Str, out: Str, work: Str, runs: [Str]) -> Str:
+  let pdir = work + "/pgo"
+  fs.mkdir(pdir) else return "can't make a folder for the training runs' profiles"
+  let ver = os.output([argl[0] + "", "--version"]) else ""
+  let clang = ver.find("clang", 0) >= 0
+  var tool = ""
+  if clang:
+    tool = profdata_tool(fs, os, argl[0], ver)
+    if tool == "":
+      os.run(["rm", "-rf", pdir]) else 0   # (gcc's profile is in folders)
+      return "--pgo with clang needs llvm-profdata, which comes with LLVM (Debian and Ubuntu: apt install llvm)"
+  # (both builds make the same file from the same C file: gcc names a profile after them)
+  let bin = work + "/pgo-prog"
+  var gen: [Str] = []
+  var use: [Str] = []
+  for a in argl:
+    if a == cfile:
+      gen.push("-fprofile-generate=" + pdir)
+      gen.push("-fprofile-update=atomic")   # (counters shared by threads)
+      if clang: use.push("-fprofile-use=" + pdir + "/all.profdata")
+      else:
+        use.push("-fprofile-use=" + pdir)
+        use.push("-fprofile-partial-training")
+    if a == out:
+      gen.push(bin + "")
+      use.push(bin + "")
+    else:
+      gen.push(a + "")
+      use.push(a + "")
+  var why = ""
+  if (os.run(gen) else 127) != 0: why = "internal error: the C compiler rejected the generated code (built with counters for --pgo)"
+  # Each run has a time limit (VU_PGO_TIMEOUT seconds, default 600): past it the run and everything it
+  # started are stopped (its own process group: set -m), and the build stops.
+  var limit = int(os.env("VU_PGO_TIMEOUT")) else 600
+  if limit <= 0: limit = 600
+  let late = pdir + "/timed-out"
+  # (the shell's own notices about the job go nowhere; the run's errors still reach stderr, fd 3)
+  let watch = "exec 3>&2 2> /dev/null\nset -m\n{{ LLVM_PROFILE_FILE=" + shq(pdir + "/vu-%m.profraw") + " \"$0\" > /dev/null < /dev/null "
+  let watch_end = "\n}} 2>&3 &\np=$!\n( sleep \"$1\"; : > \"$2\"; kill -KILL -\"$p\" ) > /dev/null 2>&1 &\nw=$!\nwait \"$p\"; rc=$?\nkill -KILL -\"$w\" 2> /dev/null\nexit $rc\n"
+  for r in runs:
+    if why != "": break
+    # (an exit status the program gives, 1 for a linter's findings, is fine; not found or a signal isn't)
+    let rc = os.run(["sh", "-c", watch + r + watch_end, bin + "", "{limit}", late]) else 127
+    if fs.exists(late): why = "the training run --pgo \"" + r + "\" took more than {limit} s (VU_PGO_TIMEOUT)"
+    elif rc >= 126: why = "the training run --pgo \"" + r + "\" failed (exit status {rc})"
+  if why == "":
+    # (gcc puts its profile in a folder named as the program's path, inside pdir, or in pdir with
+    # the path in its name: it depends on the version)
+    let got = (os.output(["find", pdir, "-name", "*.gcda", "-o", "-name", "*.profraw"]) else "").strip()
+    if got == "": why = "the training runs wrote no profile: a run counts only if the program returns from main or calls exit()"
+  if why == "" and clang:
+    if (os.run(["sh", "-c", "\"$0\" merge -o \"$1/all.profdata\" \"$1\"/*.profraw", tool, pdir]) else 127) != 0: why = tool + " couldn't merge the training runs' profiles"
+  if why == "":
+    if (os.run(use) else 127) != 0: why = "internal error: the C compiler rejected the generated code (built with the --pgo profile)"
+    elif (os.run(["mv", "-f", bin, out + ""]) else 1) != 0: why = "can't write " + out
+  os.run(["rm", "-rf", pdir]) else 0   # (gcc's profile is in folders)
+  fs.remove(bin) else 0
+  return why
+
+# llvm-profdata for clang's profiles: the one next to clang (it must read what that clang writes),
+# Xcode's, or Debian's and Ubuntu's llvm-profdata-NN for clang NN
+fn profdata_tool(fs: Fs, os: Os, cc: Str, ver: Str) -> Str:
+  var cands: [Str] = []
+  let p = (os.output([cc, "-print-prog-name=llvm-profdata"]) else "").strip()
+  if p.find("/", 0) >= 0: cands.push(p)
+  if fs.exists("/System/Library/CoreServices/SystemVersion.plist"):
+    let x = (os.output(["xcrun", "-f", "llvm-profdata"]) else "").strip()
+    if x != "": cands.push(x)
+  let at = ver.find("clang version ", 0)
+  if at >= 0:
+    var e = at + 14
+    while e < ver.len and ver[e] >= '0' and ver[e] <= '9': e += 1
+    if e > at + 14: cands.push("llvm-profdata-" + ver[at + 14..e])
+  cands.push("llvm-profdata")
+  for c in cands:
+    if (os.output(["sh", "-c", "command -v \"$0\"", c]) else "").strip() != "": return c
+  return ""
+
 fn clean_up(fs: Fs, work: Str, files: [Str]):
   for f in files:
     if f != "": fs.remove(f) else 0
   fs.remove(work) else 0
+
 # ============================================================================ packages
 # A program's packages are listed in vu.pkg, next to its main file or in a folder above it:
 #   need github.com/vu0tran/pg v0.2.0 net          # source, version (a git tag), the capabilities it may get
@@ -15895,19 +17998,6 @@ fn rt_runtime() -> Str:
   s += "/* printf prints a NaN with its sign bit set as \"-nan\"; Python prints every NaN as \"nan\". */\n"
   s += "static inline double vu_nan_plain(double v) {{ return isnan(v) ? __builtin_nan(\"\") : v; }}\n"
   s += "static void *vu_malloc(size_t n) {{ void *p = malloc(n); if (!p) vu_oom(); return p; }}\n"
-  s += "/* Each thread carves tree nodes from its own blocks and keeps its own free lists, so no locking is needed. */\n"
-  s += "VU_G VU_TL char *vu_cur, *vu_end;\n"
-  s += "static void *vu_bump(size_t n) {{\n"
-  s += "    n = (n + 15) & ~(size_t)15;\n"
-  s += "    if (!vu_cur || (size_t)(vu_end - vu_cur) < n) {{\n"
-  s += "        size_t c = n > ((size_t)1 << 20) ? n : ((size_t)1 << 20);\n"
-  s += "        vu_cur = (char *)vu_malloc(c);\n"
-  s += "        vu_end = vu_cur + c;\n"
-  s += "    }}\n"
-  s += "    void *p = vu_cur;\n"
-  s += "    vu_cur += n;\n"
-  s += "    return p;\n"
-  s += "}}\n"
   s += "#if defined(__SANITIZE_ADDRESS__) && !defined(VU_MALLOC)\n"
   s += "#include <sanitizer/asan_interface.h>\n"
   s += "#define VU_POISON(p, n) ASAN_POISON_MEMORY_REGION((p), (n))\n"
@@ -15916,6 +18006,31 @@ fn rt_runtime() -> Str:
   s += "#define VU_POISON(p, n) ((void)0)\n"
   s += "#define VU_UNPOISON(p, n) ((void)0)\n"
   s += "#endif\n"
+  s += "/* Each thread carves tree nodes from its own blocks and keeps its own free lists, so no locking is needed. */\n"
+  s += "VU_G VU_TL char *vu_cur, *vu_end;\n"
+  s += "VU_G VU_TL void *vu_rspare;   /* regions' chunks no region uses (see vu_rgn below): carved here first */\n"
+  s += "#define VU_RCHUNK ((size_t)1 << 16)\n"
+  s += "/* n bytes aligned to al (a power of two, at least 8): a node of 24 bytes takes 24, not 32 */\n"
+  s += "static void *vu_bump(size_t n, size_t al) {{\n"
+  s += "    n = (n + al - 1) & ~(al - 1);\n"
+  s += "    if (vu_cur) vu_cur = (char *)(((uintptr_t)vu_cur + al - 1) & ~(uintptr_t)(al - 1));\n"
+  s += "    if (!vu_cur || vu_cur > vu_end || (size_t)(vu_end - vu_cur) < n) {{\n"
+  s += "        if (vu_rspare && n <= VU_RCHUNK - 16) {{\n"
+  s += "            char *s = (char *)vu_rspare;\n"
+  s += "            VU_UNPOISON(s, VU_RCHUNK);\n"
+  s += "            memcpy(&vu_rspare, s, sizeof(void *));\n"
+  s += "            vu_cur = s + 16;\n"
+  s += "            vu_end = s + VU_RCHUNK;\n"
+  s += "        }} else {{\n"
+  s += "            size_t c = n > ((size_t)1 << 20) ? n : ((size_t)1 << 20);\n"
+  s += "            vu_cur = (char *)vu_malloc(c);\n"
+  s += "            vu_end = vu_cur + c;\n"
+  s += "        }}\n"
+  s += "    }}\n"
+  s += "    void *p = vu_cur;\n"
+  s += "    vu_cur += n;\n"
+  s += "    return p;\n"
+  s += "}}\n"
   s += "/* another handle to a Shared value (its count is atomic: handles live on any thread) */\n"
   s += "#define VU_SHUP(p) ({{ __typeof__(p) vu_shq_ = (p); __atomic_add_fetch(&vu_shq_->refs, 1, __ATOMIC_RELAXED); vu_shq_; }})\n"
   s += "/* a Shared value's value, writable: only while this is its only handle (no other task can see it) */\n"
@@ -16039,6 +18154,119 @@ fn rt_runtime() -> Str:
   s += "#endif\n"
   s += "    free(p);\n"
   s += "}}\n"
+  s += "/* Regions. A call whose arguments are plain values and whose result, a tree of one node type, is\n"
+  s += "   only lent to another call (check(make(d))) builds that whole tree while a region is on for its node\n"
+  s += "   type: its nodes are carved in order from chunks of their own, and when the lent value's drop comes,\n"
+  s += "   the chunks go back at once instead of every node being visited and freed. That is sound because such\n"
+  s += "   a call can reach no node made before it (no argument holds one, and Vu has no globals): every node\n"
+  s += "   it makes is in its result or freed before it returns (onto the region's own free list), and a lent\n"
+  s += "   value isn't changed. The call can't start a par loop or a task (the compiler checks what it calls),\n"
+  s += "   and programs with tasks don't use regions at all (a task waiting inside such a call would let another\n"
+  s += "   task on its thread allocate into the region); --malloc and --profile builds don't either. Each thread\n"
+  s += "   has its own regions and spare chunks. */\n"
+  s += "#if !defined(VU_MT) && !defined(VU_PROF) && !defined(VU_MALLOC)\n"
+  s += "#define VU_RGN 1\n"
+  s += "#endif\n"
+  s += "typedef struct {{ char *cur, *end; void *chunks, *free; int on; }} vu_rgn;\n"
+  s += "/* A chunk with room for at least need bytes: its first word links the region's chunks, its second\n"
+  s += "   says its size, and nodes start 16 bytes in. */\n"
+  s += "__attribute__((noinline)) static void vu_rgn_more(char **cur, char **end, void **chunks, size_t need) {{\n"
+  s += "    char *c;\n"
+  s += "    size_t sz = VU_RCHUNK;\n"
+  s += "    if (need + 16 > sz) {{ sz = need + 16; c = (char *)vu_malloc(sz); }}\n"
+  s += "    else if (vu_rspare) {{ c = (char *)vu_rspare; VU_UNPOISON(c, sz); memcpy(&vu_rspare, c, sizeof(void *)); }}\n"
+  s += "    else c = (char *)vu_malloc(sz);\n"
+  s += "    memcpy(c, chunks, sizeof(void *));\n"
+  s += "    memcpy(c + sizeof(void *), &sz, sizeof(size_t));\n"
+  s += "    *chunks = c;\n"
+  s += "    *cur = c + 16;\n"
+  s += "    *end = c + sz;\n"
+  s += "}}\n"
+  s += "/* The lent value's drop: its region's chunks back to the spare list (bigger ones to free). */\n"
+  s += "static void vu_rgn_free(vu_rgn *r) {{\n"
+  s += "    char *c = (char *)r->chunks;\n"
+  s += "    while (c) {{\n"
+  s += "        char *next;\n"
+  s += "        size_t sz;\n"
+  s += "        memcpy(&next, c, sizeof(void *));\n"
+  s += "        memcpy(&sz, c + sizeof(void *), sizeof(size_t));\n"
+  s += "        if (sz == VU_RCHUNK) {{ memcpy(c, &vu_rspare, sizeof(void *)); vu_rspare = c; VU_POISON(c + sizeof(void *), sz - sizeof(void *)); }}\n"
+  s += "        else free(c);\n"
+  s += "        c = next;\n"
+  s += "    }}\n"
+  s += "    r->chunks = NULL;\n"
+  s += "}}\n"
+  s += "#ifdef VU_RGN\n"
+  s += "#define VU_RGN_ON(X, r) vu_rgn r; vu_rgn_on_##X(&r)\n"
+  s += "#define VU_RGN_OFF(X, r) vu_rgn_off_##X(&r)\n"
+  s += "#define VU_RGN_DROP(r, d) vu_rgn_free(&r)\n"
+  s += "#else\n"
+  s += "#define VU_RGN_ON(X, r) ((void)0)\n"
+  s += "#define VU_RGN_OFF(X, r) ((void)0)\n"
+  s += "#define VU_RGN_DROP(r, d) d\n"
+  s += "#endif\n"
+  s += "/* A [Bool] the compiler keeps as bits (bits_ok in c4_stmt.vu: one only indexed, its length read, never\n"
+  s += "   handed anywhere): with VU_BITS, which vu build sets where it measured faster (Linux), one bit an\n"
+  s += "   element, in 64-bit words; without it, a byte an element as a list keeps them. len counts elements. */\n"
+  s += "#ifdef VU_BITS\n"
+  s += "typedef struct {{ uint64_t *data; int64_t len; }} vu_bits;\n"
+  s += "#define VU_BITS_GET(b, i) ((bool)(((b).data[(uint64_t)(i) >> 6] >> ((uint64_t)(i) & 63)) & 1))\n"
+  s += "#define VU_BITS_SET(b, i, v) vu_bits_put(&(b), (i), (v))\n"
+  s += "static inline void vu_bits_put(vu_bits *b, int64_t i, bool v) {{\n"
+  s += "    uint64_t m = (uint64_t)1 << ((uint64_t)i & 63);\n"
+  s += "    uint64_t *w = &b->data[(uint64_t)i >> 6];\n"
+  s += "    if (v) *w |= m; else *w &= ~m;\n"
+  s += "}}\n"
+  s += "static vu_bits vu_bits_new(int64_t n, bool v, int line) {{\n"
+  s += "    vu_bits b = {{NULL, 0}};\n"
+  s += "    if (n <= 0) return b;\n"
+  s += "    if (n > (int64_t)1 << 62) vu_fail(line, \"list of %lld x 1 elements is too large\", (long long)n);\n"
+  s += "    size_t words = (size_t)((n + 63) >> 6);\n"
+  s += "    b.data = (uint64_t *)vu_malloc(words * 8);\n"
+  s += "    memset(b.data, v ? 0xff : 0, words * 8);\n"
+  s += "    b.len = n;\n"
+  s += "    return b;\n"
+  s += "}}\n"
+  s += "#else\n"
+  s += "typedef struct {{ uint8_t *data; int64_t len; }} vu_bits;\n"
+  s += "#define VU_BITS_GET(b, i) ((bool)(b).data[i])\n"
+  s += "#define VU_BITS_SET(b, i, v) ((b).data[i] = (uint8_t)(v))\n"
+  s += "static vu_bits vu_bits_new(int64_t n, bool v, int line) {{\n"
+  s += "    vu_bits b = {{NULL, 0}};\n"
+  s += "    if (n <= 0) return b;\n"
+  s += "    if (n > PTRDIFF_MAX) vu_fail(line, \"list of %lld x 1 elements is too large\", (long long)n);\n"
+  s += "    b.data = (uint8_t *)vu_malloc((size_t)n);\n"
+  s += "    memset(b.data, v ? 1 : 0, (size_t)n);\n"
+  s += "    b.len = n;\n"
+  s += "    return b;\n"
+  s += "}}\n"
+  s += "#endif\n"
+  s += "static inline bool vu_bits_get(const vu_bits *b, int64_t i, int line) {{\n"
+  s += "    if (__builtin_expect((uint64_t)i >= (uint64_t)b->len, 0)) vu_oob(i, b->len, line);\n"
+  s += "    return VU_BITS_GET(*b, i);\n"
+  s += "}}\n"
+  s += "static inline void vu_bits_set(vu_bits *b, int64_t i, int line, bool v) {{\n"
+  s += "    if (__builtin_expect((uint64_t)i >= (uint64_t)b->len, 0)) vu_oob(i, b->len, line);\n"
+  s += "    VU_BITS_SET(*b, i, v);\n"
+  s += "}}\n"
+  s += "/* (a tried loop's read: out of range records a failure and reads false) */\n"
+  s += "static inline bool vu_vf_bits_get(const vu_bits *b, int64_t i, uint64_t *f) {{\n"
+  s += "    int in = (uint64_t)i < (uint64_t)b->len;\n"
+  s += "    *f |= (uint64_t)!in;\n"
+  s += "    return in ? VU_BITS_GET(*b, i) : false;\n"
+  s += "}}\n"
+  s += "static void vu_bits_free(vu_bits *b) {{ free(b->data); b->data = NULL; }}\n"
+  s += "/* A boxing copy's node (box_variants in the compiler): taken first, or with malloc only at the return. */\n"
+  s += "#ifdef VU_MALLOC\n"
+  s += "#define VU_SLOT_EARLY(X) NULL\n"
+  s += "#define VU_SLOT_LATE(X, p) ((p) = vu_slot_##X())\n"
+  s += "#else\n"
+  s += "#define VU_SLOT_EARLY(X) vu_slot_##X()\n"
+  s += "#define VU_SLOT_LATE(X, p) ((void)0)\n"
+  s += "#endif\n"
+  s += "/* An interface value's payload of type T: a buffer of its size rounded up to 8 bytes, which the free\n"
+  s += "   lists above keep (a value's drop, in its type's table, frees it with vu_lfree). */\n"
+  s += "#define VU_DYNSZ(T) ((sizeof(T) + 7) & ~(size_t)7)\n"
   s += "/* A buffer of nb bytes in place of p (ob bytes, used of them in use, kept): realloc when neither is\n"
   s += "   a size the free lists keep. */\n"
   s += "static void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {{\n"
@@ -16358,6 +18586,32 @@ fn rt_runtime() -> Str:
   s += "/* Shallow nesting is freed by direct calls (fast); past this depth the to-do list takes over. */\n"
   s += "#define VU_MAX_DROP_DEPTH 1000\n"
   s += "VU_G VU_TL int vu_drop_depth;\n"
+  s += "/* The drops the compiler writes (tree nodes, lists of owned values, interface values) measure their\n"
+  s += "   nesting by the stack instead of counting it: the outermost one notes where the stack may go down to\n"
+  s += "   (VU_DROP_BYTES below it), and the nested ones only compare the stack pointer with that, so freeing a\n"
+  s += "   tree stores nothing per level (a counter kept in memory was a third of binary-trees' time). Past it,\n"
+  s += "   the to-do list takes over as above. */\n"
+  s += "#define VU_DROP_BYTES ((uintptr_t)64 << 10)\n"
+  s += "#if (defined(__x86_64__) || defined(__aarch64__)) && !defined(VU_WASI)\n"
+  s += "/* vu_drop_floor: 0 when no drop is running on this thread; a field of vu_tl, the thread-local the\n"
+  s += "   compiler declares with the node types' free lists (see box.c) */\n"
+  s += "#if defined(__x86_64__)\n"
+  s += "#define VU_SP(s) __asm__(\"mov %%rsp, %0\" : \"=r\"(s))\n"
+  s += "#else\n"
+  s += "#define VU_SP(s) __asm__(\"mov %0, sp\" : \"=r\"(s))\n"
+  s += "#endif\n"
+  s += "#define VU_NEST(body, fn, p, n) do {{ \\\n"
+  s += "    uintptr_t vu_f_ = vu_drop_floor, vu_sp_; VU_SP(vu_sp_); \\\n"
+  s += "    if (__builtin_expect(vu_sp_ > vu_f_, 1)) {{ \\\n"
+  s += "        if (!vu_f_) vu_drop_floor = vu_sp_ - VU_DROP_BYTES; \\\n"
+  s += "        body; \\\n"
+  s += "        if (!vu_f_) vu_drop_floor = 0; \\\n"
+  s += "    }} else vu_defer(fn, p, n); }} while (0)\n"
+  s += "#else\n"
+  s += "#define VU_NEST(body, fn, p, n) do {{ \\\n"
+  s += "    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; body; vu_drop_depth--; }} \\\n"
+  s += "    else vu_defer(fn, p, n); }} while (0)\n"
+  s += "#endif\n"
   s += "__attribute__((noinline, cold)) static void vu_defer(void (*fn)(void *, int64_t), void *p, int64_t n) {{\n"
   s += "    if (!vu_jobs) {{ vu_jobs = vu_jobs_small; vu_capjobs = 64; }}\n"
   s += "    if (vu_njobs == vu_capjobs) {{\n"
@@ -16422,6 +18676,18 @@ fn rt_runtime() -> Str:
   s += "    *pos += (int64_t)k;\n"
   s += "    return true;\n"
   s += "}}\n"
+  s += "/* The common 2- and 3-byte characters decoded where they're read: their length (and *cp), or 0 for\n"
+  s += "   anything else (4 bytes, E0 and ED leads with their narrower second byte, bad bytes), which\n"
+  s += "   vu_utf8_next does */\n"
+  s += "static inline size_t vu_utf8_short(const uint8_t *p, int64_t n, int32_t *cp) {{\n"
+  s += "    uint8_t b = p[0];\n"
+  s += "    if (b >= 0xC2 && b <= 0xDF && n >= 2 && (p[1] & 0xC0) == 0x80) {{ *cp = ((b & 0x1F) << 6) | (p[1] & 0x3F); return 2; }}\n"
+  s += "    if (b >= 0xE1 && b <= 0xEF && b != 0xED && n >= 3 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {{\n"
+  s += "        *cp = ((b & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);\n"
+  s += "        return 3;\n"
+  s += "    }}\n"
+  s += "    return 0;\n"
+  s += "}}\n"
   s += "/* for c in s.chars(): the next character as a view of its bytes in s (U+FFFD's static text for a bad\n"
   s += "   stretch), so nothing is allocated; the loop keeps s unchanged while it runs. */\n"
   s += "static inline bool vu_char_view(const vu_str *s, int64_t *pos, vu_str *out) {{\n"
@@ -16429,7 +18695,8 @@ fn rt_runtime() -> Str:
   s += "    if (i >= s->len) return false;\n"
   s += "    if (s->data[i] < 0x80) {{ *out = (vu_str){{s->data + i, 1, -1}}; *pos = i + 1; return true; }}\n"
   s += "    int32_t cp;\n"
-  s += "    size_t k = vu_utf8_next(s->data + i, (size_t)(s->len - i), &cp);\n"
+  s += "    size_t k = vu_utf8_short(s->data + i, s->len - i, &cp);\n"
+  s += "    if (!k) k = vu_utf8_next(s->data + i, (size_t)(s->len - i), &cp);\n"
   s += "    *out = cp < 0 ? vu_str_lit(\"\\xEF\\xBF\\xBD\", 3) : (vu_str){{s->data + i, (int64_t)k, -1}};\n"
   s += "    *pos = i + (int64_t)k;\n"
   s += "    return true;\n"
@@ -16440,7 +18707,9 @@ fn rt_runtime() -> Str:
   s += "    if (i >= s->len) return false;\n"
   s += "    if (s->data[i] < 0x80) {{ *out = s->data[i]; *pos = i + 1; return true; }}\n"
   s += "    int32_t cp;\n"
-  s += "    *pos = i + (int64_t)vu_utf8_next(s->data + i, (size_t)(s->len - i), &cp);\n"
+  s += "    size_t k = vu_utf8_short(s->data + i, s->len - i, &cp);\n"
+  s += "    if (!k) k = vu_utf8_next(s->data + i, (size_t)(s->len - i), &cp);\n"
+  s += "    *pos = i + (int64_t)k;\n"
   s += "    *out = cp < 0 ? 0xFFFD : cp;\n"
   s += "    return true;\n"
   s += "}}\n"
@@ -16462,7 +18731,8 @@ fn rt_runtime() -> Str:
   s += "        if (s->data[i] < 0x80) {{ i++; n++; continue; }}\n"
   s += "        n++;\n"
   s += "        int32_t cp;\n"
-  s += "        i += (int64_t)vu_utf8_next(s->data + i, (size_t)(len - i), &cp);\n"
+  s += "        size_t k = vu_utf8_short(s->data + i, len - i, &cp);\n"
+  s += "        i += (int64_t)(k ? k : vu_utf8_next(s->data + i, (size_t)(len - i), &cp));\n"
   s += "    }}\n"
   s += "    return n;\n"
   s += "}}\n"
@@ -17169,6 +19439,13 @@ fn rt_runtime() -> Str:
   s += "#ifdef VU_WASI\n"
   s += "static void vu_guard_init(void *top) {{ vu_stack_top = (uintptr_t)top; }}\n"
   s += "#else\n"
+  s += "/* A small loop the compiler unrolls whole (s_range); not under AddressSanitizer, where gcc then\n"
+  s += "   reported a stack-use-after-scope that isn't one (a local whose address an inlined call takes). */\n"
+  s += "#if defined(__SANITIZE_ADDRESS__)\n"
+  s += "#define VU_UNROLL16\n"
+  s += "#else\n"
+  s += "#define VU_UNROLL16 _Pragma(\"GCC unroll 16\")\n"
+  s += "#endif\n"
   s += "#if defined(__SANITIZE_ADDRESS__)\n"
   s += "#define VU_ASAN 1\n"
   s += "#elif defined(__has_feature)\n"
@@ -25928,7 +28205,7 @@ fn rt_help() -> Str:
   s += "      Quick builds use clang when it's there (and CC isn't set); a big program's quick build is\n"
   s += "      compiled in parts, in parallel, and each part is kept, so a rebuild compiles only what changed\n"
   s += "      (VU_SPLIT=off: one C file; VU_SPLIT=always: split any program).\n"
-  s += "  vu build FILE.vu [-o OUT] [--debug] [--malloc] [--san] [--san-pool] [--tsan] [--emit-c FILE] [--time] [--static] [--wasm] [--profile] [--lib]\n"
+  s += "  vu build FILE.vu [-o OUT] [--debug] [--malloc] [--san] [--san-pool] [--tsan] [--emit-c FILE] [--time] [--static] [--wasm] [--profile] [--lib] [--pgo ARGS]\n"
   s += "      optimized binary (-O3); --debug builds quickly instead. With VU_CACHE=DIR set, each binary is\n"
   s += "      kept in DIR under a hash of its C, the C compiler's command, version and CPU, and the same\n"
   s += "      build again is a copy (not for programs with extern C files). --static links every library in\n"
@@ -25937,6 +28214,9 @@ fn rt_help() -> Str:
   s += "      --profile (build or run): optimized, and at exit the program reports where its CPU time went\n"
   s += "      (by function and line, on stderr; all of it in vu-profile.txt, stacks in vu-profile.folded);\n"
   s += "      a small function with no loop and no calls is counted in its caller, as if inlined\n"
+  s += "      --pgo ARGS (repeatable): profile-guided: built with counters, run with ARGS (through sh, in\n"
+  s += "      this folder, output discarded, input empty, 600 s at most: VU_PGO_TIMEOUT), and built again for what those runs did (gcc, or clang with\n"
+  s += "      llvm-profdata); the program behaves the same, often faster (the compiler: 16-21% fewer instructions)\n"
   s += "      --lib: a shared library (libFILE.so, .dylib on macOS) of the functions marked 'export fn',\n"
   s += "      and a C header (FILE.h) declaring them, for C, or Python through ctypes\n"
   s += "  vu get [FILE.vu]\n"
@@ -28016,8 +30296,16 @@ fn new_app_readme(name: Str) -> Str:
 fn box_code(x: Str, t: Str) -> Str:
   var s = ""
   s += "#define VU_NODE_{x} (sizeof({t}) < 2 * sizeof(void *) ? 2 * sizeof(void *) : sizeof({t}))\n"
-  s += "VU_G VU_TL {t} *vu_free_{x};\n"
-  s += "VU_G VU_TL int64_t vu_nfree_{x};   /* how many are on it (counted with several threads) */\n"
+  s += "/* This thread's free list: its first node, how many are on it, and (with several threads) how many\n"
+  s += "   nodes this thread holds, alive or on the list: those it carved or took from the shared pool, less\n"
+  s += "   those it gave back (own). In one thread-local, as on macOS each one's address is a call. A thread\n"
+  s += "   gives its list to the shared pool once it holds more than 4 * VU_TAKE nodes and more than it owns:\n"
+  s += "   nodes made on other threads (a task that receives values) go back, while a thread that frees the\n"
+  s += "   trees it made (par workers building and dropping their own) keeps them for its next ones instead of\n"
+  s += "   handing them over and taking them back VU_TAKE at a time. (The counts change only on the slow paths.) */\n"
+  s += "/* (struct vu_fls_{x} {{ {t} *head; int64_t n, own; }}, a field of vu_tl: the compiler declares them\n"
+  s += "   all in that one thread-local, with the drops' stack floor, so a drop finds both with one lookup) */\n"
+  s += "#define vu_fl_{x} (vu_tl.fl_{x})\n"
   s += "/* Free nodes shared between threads (see vu_share_free): chunks, each a whole free list whose first\n"
   s += "   node links the next chunk in its second word. */\n"
   s += "VU_G void *vu_chunks_{x};\n"
@@ -28051,13 +30339,14 @@ fn box_code(x: Str, t: Str) -> Str:
   s += "            next_chunk = rest;\n"
   s += "        }}\n"
   s += "        __atomic_store_n(&vu_chunks_{x}, next_chunk, __ATOMIC_RELAXED);\n"
-  s += "        vu_free_{x} = ({t} *)c;\n"
-  s += "        vu_nfree_{x} = VU_TAKE;   /* (at most; it only decides when to give some back) */\n"
+  s += "        vu_fl_{x}.head = ({t} *)c;\n"
+  s += "        vu_fl_{x}.n = VU_TAKE;   /* (at most; it only decides when to give some back) */\n"
+  s += "        vu_fl_{x}.own += VU_TAKE;\n"
   s += "    }}\n"
   s += "    pthread_mutex_unlock(&vu_chunks_lock_{x});\n"
   s += "}}\n"
   s += "static void vu_give_chunk_{x}(void) {{\n"
-  s += "    char *c = (char *)vu_free_{x};\n"
+  s += "    char *c = (char *)vu_fl_{x}.head;\n"
   s += "    if (!c) return;\n"
   s += "    pthread_mutex_lock(&vu_chunks_lock_{x});\n"
   s += "    VU_UNPOISON(c + sizeof(void *), sizeof(void *));\n"
@@ -28065,44 +30354,87 @@ fn box_code(x: Str, t: Str) -> Str:
   s += "    VU_POISON(c + sizeof(void *), sizeof(void *));\n"
   s += "    __atomic_store_n(&vu_chunks_{x}, (void *)c, __ATOMIC_RELAXED);\n"
   s += "    pthread_mutex_unlock(&vu_chunks_lock_{x});\n"
-  s += "    vu_free_{x} = NULL;\n"
-  s += "    vu_nfree_{x} = 0;\n"
+  s += "    vu_fl_{x}.own -= vu_fl_{x}.n;\n"
+  s += "    vu_fl_{x}.head = NULL;\n"
+  s += "    vu_fl_{x}.n = 0;\n"
   s += "}}\n"
   s += "VU_G vu_pool vu_pool_{x} VU_GI({{ vu_give_chunk_{x}, NULL }});\n"
   s += "#ifndef VU_PART\n"
   s += "__attribute__((constructor)) static void vu_pool_init_{x}(void) {{ vu_pool_{x}.next = vu_pools; vu_pools = &vu_pool_{x}; }}\n"
   s += "#endif\n"
-  s += "static inline {t} *vu_box_{x}({t} v) {{\n"
+  s += "#define VU_RNODE_{x} ((VU_NODE_{x} + 7) & ~(size_t)7)\n"
+  s += "#if defined(VU_RGN) && defined(VU_RGNT_{x})\n"
+  s += "/* A region for this node type (see vu_rgn in the runtime): on, until the call it's for returns, the\n"
+  s += "   one it interrupts (a nested one) saved in r; then off again, its chunks kept in r for the drop. */\n"
+  s += "static inline void vu_rgn_on_{x}(vu_rgn *r) {{\n"
+  s += "    struct vu_fls_{x} *fl = &vu_fl_{x};\n"
+  s += "    *r = (vu_rgn){{fl->rcur, fl->rend, fl->rchunks, fl->rfree, fl->ron}};\n"
+  s += "    fl->rcur = fl->rend = NULL;\n"
+  s += "    fl->rchunks = fl->rfree = NULL;\n"
+  s += "    fl->ron = 1;\n"
+  s += "}}\n"
+  s += "static inline void vu_rgn_off_{x}(vu_rgn *r) {{\n"
+  s += "    struct vu_fls_{x} *fl = &vu_fl_{x};\n"
+  s += "    void *mine = fl->rchunks;\n"
+  s += "    fl->rcur = r->cur; fl->rend = r->end; fl->rchunks = r->chunks; fl->rfree = r->free; fl->ron = r->on;\n"
+  s += "    r->chunks = mine;\n"
+  s += "}}\n"
+  s += "#endif\n"
+  s += "/* A node, not yet filled (a boxing copy of a function fills it: see box_variants). */\n"
+  s += "static inline {t} *vu_slot_{x}(void) {{\n"
   s += "#ifdef VU_MALLOC\n"
   s += "    {t} *p = ({t} *)vu_malloc(sizeof({t}));\n"
   s += "#else\n"
-  s += "#if defined(_OPENMP) || defined(VU_MT)\n"
-  s += "    if (!vu_free_{x} && __atomic_load_n(&vu_chunks_{x}, __ATOMIC_RELAXED)) vu_take_chunk_{x}();\n"
+  s += "    struct vu_fls_{x} *fl = &vu_fl_{x};\n"
+  s += "#if defined(VU_RGN) && defined(VU_RGNT_{x})\n"
+  s += "    if (fl->ron) {{\n"
+  s += "        {t} *q = ({t} *)fl->rfree;\n"
+  s += "        if (q) {{ VU_UNPOISON(q, VU_NODE_{x}); memcpy(&fl->rfree, q, sizeof(void *)); }}\n"
+  s += "        else {{\n"
+  s += "            if ((size_t)(fl->rend - fl->rcur) < VU_RNODE_{x}) vu_rgn_more(&fl->rcur, &fl->rend, &fl->rchunks, VU_RNODE_{x});\n"
+  s += "            q = ({t} *)fl->rcur;\n"
+  s += "            fl->rcur += VU_RNODE_{x};\n"
+  s += "        }}\n"
+  s += "        return q;\n"
+  s += "    }}\n"
   s += "#endif\n"
-  s += "    {t} *p = vu_free_{x};\n"
+  s += "#if defined(_OPENMP) || defined(VU_MT)\n"
+  s += "    if (!fl->head && __atomic_load_n(&vu_chunks_{x}, __ATOMIC_RELAXED)) vu_take_chunk_{x}();\n"
+  s += "#endif\n"
+  s += "    {t} *p = fl->head;\n"
   s += "    if (p) {{\n"
   s += "        VU_UNPOISON(p, VU_NODE_{x});\n"
-  s += "        memcpy(&vu_free_{x}, p, sizeof(void *));\n"
+  s += "        memcpy(&fl->head, p, sizeof(void *));\n"
   s += "#if defined(_OPENMP) || defined(VU_MT)\n"
-  s += "        vu_nfree_{x}--;\n"
+  s += "        fl->n--;\n"
   s += "#endif\n"
   s += "    }}\n"
-  s += "    else p = ({t} *)vu_bump(VU_NODE_{x});\n"
+  s += "    else {{\n"
+  s += "        p = ({t} *)vu_bump(VU_NODE_{x}, _Alignof({t}) > 8 ? _Alignof({t}) : 8);\n"
+  s += "#if defined(_OPENMP) || defined(VU_MT)\n"
+  s += "        fl->own++;\n"
   s += "#endif\n"
-  s += "    *p = v;\n"
+  s += "    }}\n"
+  s += "#endif\n"
   s += "    return p;\n"
   s += "}}\n"
+  s += "static inline {t} *vu_box_{x}({t} v) {{ {t} *p = vu_slot_{x}(); *p = v; return p; }}\n"
   s += "static inline void vu_release_{x}({t} *p) {{\n"
   s += "#ifdef VU_MALLOC\n"
   s += "    free(p);\n"
   s += "#else\n"
-  s += "    memcpy(p, &vu_free_{x}, sizeof(void *));\n"
-  s += "    vu_free_{x} = p;\n"
+  s += "    struct vu_fls_{x} *fl = &vu_fl_{x};\n"
+  s += "#if defined(VU_RGN) && defined(VU_RGNT_{x})\n"
+  s += "    /* (freed while its region is on: made in it, since nothing older is reachable then) */\n"
+  s += "    if (fl->ron) {{ memcpy(p, &fl->rfree, sizeof(void *)); fl->rfree = p; VU_POISON(p, VU_NODE_{x}); return; }}\n"
+  s += "#endif\n"
+  s += "    memcpy(p, &fl->head, sizeof(void *));\n"
+  s += "    fl->head = p;\n"
   s += "    VU_POISON(p, VU_NODE_{x});   /* any later access to this freed node is reported */\n"
   s += "#if defined(_OPENMP) || defined(VU_MT)\n"
   s += "    /* nodes made on other threads and freed here (a task receiving values from another thread)\n"
   s += "       would pile up on this list: past a limit the list goes to the shared pool */\n"
-  s += "    if (++vu_nfree_{x} >= 4 * VU_TAKE) vu_give_chunk_{x}();\n"
+  s += "    if (++fl->n >= 4 * VU_TAKE && fl->n > fl->own) vu_give_chunk_{x}();\n"
   s += "#endif\n"
   s += "#endif\n"
   s += "}}"
@@ -28143,14 +30475,24 @@ fn list_code(m: Str, lt: Str, et: Str) -> Str:
   s += "    }}\n"
   s += "    return r;\n"
   s += "}}\n"
-  s += "/* (out of line: the push below is then small enough to inline into every loop; not marked cold, which\n"
-  s += "   measured nsieve 7% slower: clang then stopped inlining the function that builds [true] * n) */\n"
-  s += "__attribute__((noinline)) static void vu_grow_{m}({lt} *l) {{\n"
+  s += "/* (left to the C compiler to inline or not: forced out of line, marked cold, or with the push's\n"
+  s += "   test marked unlikely, it measured 7% slower in nsieve and 8-13% in bench/mem recs, which makes\n"
+  s += "   many short lists; fasta is 17% better with it out of line, but still 21% better than before the\n"
+  s += "   push was inlined) */\n"
+  s += "static void vu_grow_{m}({lt} *l) {{\n"
   s += "    if (l->cap > (int64_t)(PTRDIFF_MAX / sizeof({et}) / 2)) vu_oom();\n"
   s += "    /* (4 elements first, at least 16 bytes: a size the free lists keep) */\n"
   s += "    int64_t c = l->cap ? l->cap * 2 : sizeof({et}) >= 4 ? 4 : (int64_t)(16 / (sizeof({et}) ? sizeof({et}) : 1));\n"
   s += "    {et} *d = ({et} *)vu_lgrow(l->data, (size_t)l->cap * sizeof({et}), (size_t)c * sizeof({et}), (size_t)l->len * sizeof({et}));\n"
   s += "    l->data = d;\n"
+  s += "    l->cap = c;\n"
+  s += "}}\n"
+  s += "/* A list literal's buffer (the list is empty): the capacity pushes would have reached, so the same\n"
+  s += "   sizes come from the free lists, but in one allocation. */\n"
+  s += "static inline void vu_litres_{m}({lt} *l, int64_t n) {{\n"
+  s += "    int64_t c = sizeof({et}) >= 4 ? 4 : (int64_t)(16 / (sizeof({et}) ? sizeof({et}) : 1));\n"
+  s += "    while (c < n) c *= 2;\n"
+  s += "    l->data = ({et} *)vu_lalloc((size_t)c * sizeof({et}));\n"
   s += "    l->cap = c;\n"
   s += "}}\n"
   s += "static void vu_reserve_{m}({lt} *l, int64_t n, int line) {{\n"
@@ -28167,7 +30509,7 @@ fn list_code(m: Str, lt: Str, et: Str) -> Str:
   s += "    return l->data[--l->len];\n"
   s += "}}\n"
   s += "static inline __attribute__((always_inline)) void vu_push_{m}({lt} *l, {et} v) {{\n"
-  s += "    if (__builtin_expect(l->len == l->cap, 0)) vu_grow_{m}(l);\n"
+  s += "    if (l->len == l->cap) vu_grow_{m}(l);\n"
   s += "    l->data[l->len++] = v;\n"
   s += "}}\n"
   s += "static {lt} vu_rep_{m}({lt} src, int64_t n, int line) {{\n"

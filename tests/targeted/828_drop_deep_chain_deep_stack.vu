@@ -1,0 +1,22 @@
+# attack: a 1,000,000-long chain freed when the program is already 200,000 calls deep: the drop's own nesting must stop at what's left of the stack, not at a depth counted from zero
+# expect: output 1000000
+type Node:
+  v: Int
+  next: Node?
+
+fn chain(n: Int) -> Node?:
+  var head: Node? = nil
+  for i in 0..n:
+    head = Node(i, head)
+  return head
+
+fn down(d: Int) -> Int:
+  if d == 0:
+    let c = chain(1000000)
+    var n = 0
+    if h = c: n = h.v + 1
+    return n
+  return down(d - 1) + 0
+
+fn main():
+  print("{down(200000)}")

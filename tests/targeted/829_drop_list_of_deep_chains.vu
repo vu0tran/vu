@@ -1,0 +1,25 @@
+# attack: a list whose elements are long chains, inside a struct inside an optional: the list's drop starts the nesting, each chain's drop goes past it and must be deferred, every node freed once
+# expect: output 40 400000
+type Node:
+  v: Int
+  next: Node?
+
+type Bag:
+  chains: [Node?]
+  label: Str
+
+fn main():
+  var b: Bag? = nil
+  var chains: [Node?] = []
+  var total = 0
+  for k in 0..40:
+    var head: Node? = nil
+    for i in 0..10000:
+      head = Node(i, head)
+      total += 1
+    chains.push(head)
+  b = Bag(chains, "bag")
+  var n = 0
+  if x = b: n = x.chains.len
+  b = nil
+  print("{n} {total}")

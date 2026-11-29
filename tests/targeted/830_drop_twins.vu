@@ -1,0 +1,38 @@
+# attack: types that hold themselves through optional boxes, dropped by the twinned drop functions: a 200,000-long chain (past the drop depth limit, so deferred), trees with a Str in each node, a tree rebuilt in a loop, a box moved out before its owner is dropped
+# expect: output 200000 1023 5115 31 ok
+type Link:
+  n: Int
+  next: Link?
+
+type T:
+  name: Str
+  left, right: T?
+
+fn tree(d: Int) -> T:
+  if d == 0: return T("leaf", nil, nil)
+  return T("n{d}", tree(d - 1), tree(d - 1))
+
+fn count(t: T) -> Int:
+  var c = 1
+  if l = t.left: c += count(l)
+  if r = t.right: c += count(r)
+  return c
+
+fn main():
+  var head: Link? = nil
+  for i in 0..200000:
+    head = Link(i, head)
+  var len = 0
+  if h = head: len = h.n + 1
+  head = nil
+  let big = tree(9)
+  var total = 0
+  for _ in 0..5:
+    let t = tree(9)
+    total += count(t)
+  var keep = tree(4)
+  var moved: T? = nil
+  swap(&moved, &keep.left)
+  var small = 0
+  if m = moved: small = count(m) + 16
+  print("{len} {count(big)} {total} {small} ok")

@@ -1,0 +1,27 @@
+# attack: xs[b] where the loop only sets b = i is read unchecked when b's start and the counter are in range: a start past the end (the checked copy stops), b also changed otherwise (not proven), a loop with a step, ..=
+# expect: panic index 9 out of bounds for a list of length 9
+fn best(xs: [Int], start: Int, from: Int) -> Int:
+  var b = start
+  for i in from..xs.len:
+    if xs[i] > xs[b]: b = i
+  return b
+
+fn main():
+  var xs: [Int] = []
+  for k in 0..9: xs.push((k * 37) % 11)
+  var t = best(xs, 0, 1) * 100 + best(xs, 8, 0)
+  var b = 2
+  for i in 0..xs.len:
+    if xs[i] < xs[b]: b = i
+    if b > 7: b = 0
+  t = t * 10 + b
+  b = 0
+  for i in 0..9 by 3:
+    if xs[i] >= xs[b]: b = i
+  t = t * 10 + b
+  b = 1
+  for i in 0..=8:
+    if xs[i] > xs[b]: b = i
+  t = t * 10 + b
+  print("{t}")
+  print("{best(xs, 9, 0)}")

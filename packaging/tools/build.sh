@@ -51,11 +51,14 @@ export VU_MARCH="$march"
 alias=""; ext=tar.gz; bare=""; folder=""
 case "$tool" in
   vlint)
-    # one C file (VU_SPLIT=off): the fastest binary
-    (cd ts && VU_SPLIT=off ../vu build --release $static vlint.vu -o "$out/vlint")
+    # one C file, profile-guided: trained on linting ts/vtests (1,449 files), it runs 11% fewer
+    # instructions on ts/probes (CHANGELOG.md, "vu build --pgo")
+    (cd ts && ../vu build $static vlint.vu -o "$out/vlint" --pgo vtests)
     name="vlint-$v-$platform"; readme=packaging/npm/vlint/README.md ;;
   vgolint)
-    ./vu build --release $static golint/main.vu -o "$out/vgolint"
+    # profile-guided, trained on linting golint/tools (needs Go, as the smoke test does): on a copy
+    # of Go's encoding packages it then runs 14-15% fewer instructions (CHANGELOG.md, "vu build --pgo")
+    (cd golint/tools && ../../vu build $static ../main.vu -o "$out/vgolint" --pgo "run --no-cache ./...")
     name="vgolint-$v-$goname"; readme=golint/README.md ;;
   vsc)
     # Apple clang 17 crashes (a segfault in the compiler itself) on vsc's one big C file, on both
@@ -65,13 +68,21 @@ case "$tool" in
       for g in gcc-15 gcc-14 gcc-13; do command -v "$g" >/dev/null 2>&1 && { export CC="$g"; break; }; done
       echo "build.sh: vsc on macOS with CC=${CC:-cc}"
     fi
-    ./vu build --release $static shellcheck/vsc.vu -o "$out/vsc"
+    # profile-guided, trained on checking tests/*.sh: the repository's other scripts then take 12.5%
+    # fewer instructions (CHANGELOG.md, "vu build --pgo")
+    ./vu build $static shellcheck/vsc.vu -o "$out/vsc" --pgo "$root/tests/*.sh"
     name="vsc-v$v.$scname"; folder="vsc-v$v"; readme=shellcheck/README.md; alias=shellcheck; ext=tar.xz ;;
   vjq)
-    (cd jq && VU_SPLIT=off ../vu build --release $static vjq.vu -o "$out/vjq")
+    # profile-guided, trained on jq's own jq.test: man.test then runs 26% fewer instructions, `.` on
+    # 22 MB of JSON 20% (CHANGELOG.md, "vu build --pgo")
+    (cd jq && ../vu build $static vjq.vu -o "$out/vjq" --pgo "-L tests/modules --run-tests tests/jq.test")
     name="vjq-$v-$jqname"; readme=jq/README.md; alias=jq; bare="jq-$jqname" ;;
   vknip)
-    ./vu build --release $static knip/vknip.vu -o "$out/vknip"
+    # profile-guided, trained on a generated 20-package monorepo (knip/test/genmono.py): on a
+    # 60-package one it then runs 7.7% fewer instructions (CHANGELOG.md, "vu build --pgo")
+    python3 knip/test/genmono.py "$out/train" 20 50 0
+    ./vu build $static knip/vknip.vu -o "$out/vknip" --pgo "--directory $out/train"
+    rm -rf "$out/train"
     name="vknip-$v-$platform"; readme=knip/README.md; alias=knip ;;
   *) echo "build.sh: unknown tool $tool (vlint, vgolint, vsc, vjq, vknip)" >&2; exit 2 ;;
 esac

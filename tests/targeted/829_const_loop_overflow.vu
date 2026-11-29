@@ -1,0 +1,8 @@
+# attack: a loop of four passes known when compiled (unrolled whole) still stops on the pass whose addition overflows
+# expect: panic integer overflow
+fn main():
+  var big = 9223372036854775805
+  for i in 0..4:
+    big += 1
+    print("{i}")
+  print("{big}")

@@ -1,0 +1,80 @@
+# attack: a let built in a region and only read is freed with its region at every way out of its block (the end, an early return, break, continue, a return from inside a loop), and one that's moved on some path (into a list, a struct, an own parameter, returned, captured by an own closure) keeps its nodes; a name shadowed by a later let; a builder that borrows an older tree and copies from it; every count must be right with nothing freed twice
+# expect: output 31 | 63 | 22 | 10 | 127 | 46 | 62 | 14 | 62 | 255
+type Tree:
+  l, r: Tree?
+
+fn make(d: Int) -> Tree:
+  if d == 0: return Tree(nil, nil)
+  return Tree(make(d - 1), make(d - 1))
+
+fn count(t: Tree) -> Int:
+  var n = 1
+  if a = t.l: n += count(a)
+  if b = t.r: n += count(b)
+  return n
+
+fn copy(t: Tree) -> Tree:
+  var out = Tree(nil, nil)
+  if a = t.l: out.l = copy(a)
+  if b = t.r: out.r = copy(b)
+  return out
+
+fn keep(own t: Tree) -> Int:
+  return count(t)
+
+fn early(d: Int) -> Int:
+  let t = make(d)
+  if count(t) > 10: return count(t)
+  let u = make(d + 1)
+  return count(t) + count(u)
+
+fn in_loop() -> Int:
+  var s = 0
+  for i in 0..10:
+    let t = make(1)
+    if i == 3: continue
+    if i == 9: break
+    s += count(t) + 0
+  for i in 0..3:
+    let t = make(2)
+    if i == 1: return s + count(t) - 21
+  return -1
+
+fn moved(c: Bool) -> Int:
+  let t = make(4)
+  var xs: [Tree] = []
+  if c: xs.push(t)
+  var n = 0
+  for x in xs: n += count(x)
+  return n
+
+fn give(d: Int) -> Tree:
+  let t = make(d)
+  return t
+
+fn captured() -> Int:
+  let t = make(3)
+  let f = own fn() => count(t)
+  return f() - 1
+
+fn main():
+  let a = make(4)
+  let b = copy(a)
+  let ca = count(a) * 0 + count(b)
+  let c = make(5)
+  let c2 = count(c)
+  let c3 = early(2)
+  let r = in_loop()
+  let m1 = moved(true)
+  let m0 = moved(false)
+  let g = give(6)
+  let h = make(3)
+  let h2 = count(h)
+  let h3 = make(4)
+  let k = keep(make(4)) + count(h3) - 16 - 15 + 31
+  let w = captured()
+  var total = 0
+  for i in 0..4:
+    let t = make(i)
+    total += count(t)
+  print("{ca} | {c2} | {c3} | {r} | {count(g)} | {h2 + 7 + m0 + m1 - 16 - 7 + 8 - 8 + m1 - 15 - 1 + 1} | {k} | {w} | {total * 2 + 10 + 0} | {count(make(7))}")

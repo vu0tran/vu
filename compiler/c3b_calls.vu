@@ -604,6 +604,16 @@ fn truncate_call(var g: G, e: Node) -> CT:
     drops = "while (" + lp + "->len > " + nv + ") {{ " + ct(g, et) + " " + ev + " = " + lp + "->data[--" + lp + "->len]; " + drop_code(g, et, ev) + " }} "
   return CT("({{ " + ct(g, p.ty) + " *" + lp + " = &" + p.code + "; int64_t " + nv + " = " + c.code + "; if (" + nv + " < 0 || " + nv + " > " + lp + "->len) vu_fail({e.line}, \"truncate(%lld) on a list of length %lld\", (long long)" + nv + ", (long long)" + lp + "->len); " + drops + lp + "->len = " + nv + "; }})", "~void")
 
+# Int expression e, every part proven exact in double (rprove's dex), computed in double arithmetic.
+fn dbl_code(var g: G, e: Node) -> Str:
+  if e.k == "int": return "((double){e.ival})"
+  if e.k == "un" and e.kids.len == 1: return "(-" + dbl_code(&g, e.kids[0]) + ")"
+  if e.k == "bin" and e.kids.len == 2:
+    let l = dbl_code(&g, e.kids[0])
+    if e.op == "/": return "__builtin_trunc(" + l + " * (1.0 / {e.kids[1].ival}))"
+    return "(" + l + " " + e.op + " " + dbl_code(&g, e.kids[1]) + ")"
+  return "((double)(" + value(&g, e, "Int").code + "))"
+
 fn push(var g: G, e: Node) -> CT:
   if nargs_of(e) != 1 or e.kids[1].flag: err(g, e.line, ".push takes one value")
   let p = place(&g, e.kids[0].kids[0])
@@ -615,6 +625,10 @@ fn push(var g: G, e: Node) -> CT:
   write_check(&g, p, e.line, false)
   let code = value(&g, e.kids[1].kids[0], inner_of(p.ty)).code
   let tv = tmp(&g)
+  let fused = g.plain_idx.get(e.id, "")
+  if fused.startswith("^"):
+    # (a push the loop around it made room for: stored in place, push_fusable in c4_stmt.vu)
+    return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; " + fused[1..fused.len] + " = " + tv + "; }})", "~void")
   return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; vu_push_" + mg(g, p.ty) + "(&" + p.code + ", " + tv + "); }})", "~void")
 
 # Indexes are evaluated while other parts of the statement may point into the same list, so an index
@@ -661,6 +675,65 @@ type Args:
 fn pdesc(pn: Str) -> Str:
   if pn.len > 0 and pn[0] == '#': return "argument " + pn[1..pn.len]
   return "parameter '" + pn + "'"
+
+# Whether a value of type t, lent to a call, gives it nowhere to keep a node: no channel, Memo or
+# SharedMap inside, and no interface value or function value (what's behind those could hold one).
+fn no_sink(g: G, t: Str, var seen: {Str: Bool}) -> Bool:
+  if t in seen: return true
+  seen[t] = true
+  let k = tkind(g, t)
+  if k == "chan" or k == "memo" or k == "smap" or k == "iface" or k == "fn" or k == "lfn" or k == "named" or k == "gapp": return false
+  if k == "struct":
+    for f in g.structs[t].fields:
+      if not no_sink(g, f.ty, &seen): return false
+    return true
+  if k == "enum":
+    for v in g.enums[t].variants:
+      for f in v.fields:
+        if not no_sink(g, f.ty, &seen): return false
+    return true
+  if k == "map": return no_sink(g, map_key(t), &seen) and no_sink(g, map_val(t), &seen)
+  if k == "list" or k == "opt" or k == "shared" or k == "res": return no_sink(g, inner_of(t), &seen)
+  return true
+
+# A region for a value (see vu_rgn in the runtime): the node type's box name when a is a call that can
+# reach no node made before it, and its result, of type t, is a tree of one node type: a struct or enum
+# (or an optional of one) whose fields are plain values or optionals of itself, with no boxed
+# variants. The call can't fail, its var and own parameters take plain values, and what it borrows
+# can't be changed, moved or given a node to keep (no_sink); so every node it makes is in its result
+# or freed before it returns.
+fn rgn_box(g: G, a: Node, t: Str) -> Str:
+  if a.k != "call" or a.kids[0].k != "name": return ""
+  let fname = a.kids[0].name
+  if not (fname in g.fns) or fname in g.gfn_nodes or lookup(g, fname) >= 0: return ""
+  if g.fns[fname].fails or g.thr.get(fname, true): return ""
+  for pa in g.fns[fname].params:
+    let k = tkind(g, pa.ty)
+    let plain = is_scalar(pa.ty) or ((k == "struct" or k == "enum") and is_copy(g, pa.ty))
+    if (pa.is_var or pa.is_own) and not plain: return ""
+    var seen: {Str: Bool} = {}
+    if not plain and not no_sink(g, pa.ty, &seen): return ""
+  var base = t + ""
+  if tkind(g, t) == "opt":
+    if opt_inline(g, t): return ""
+    base = inner_of(t)
+  let bk = tkind(g, base)
+  if bk != "struct" and bk != "enum": return ""
+  let link = base + "?"
+  var links = 0
+  if bk == "struct":
+    for f in g.structs[base].fields:
+      if f.ty == link: links += 1
+      elif not is_copy(g, f.ty): return ""
+  else:
+    let nv = g.enums[base].variants.len
+    for i in 0..nv:
+      if boxed_key(base, i) in g.boxed: return ""
+      for f in g.enums[base].variants[i].fields:
+        if f.ty == link: links += 1
+        elif not is_copy(g, f.ty): return ""
+  if links == 0 or csize(g, base) > 1024: return ""
+  return box_name(g, base)
 
 fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args:
   # A variable passed to an owned parameter is moved after the other arguments are evaluated (so
@@ -816,8 +889,17 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           let co = coerce(g, r.code, r.ty, pt, a.line)
           code = co.code + ""
         let tv = tmp(&g)
-        pre.push(ct(g, pt) + " " + tv + " = " + code + ";")
-        if not is_copy(g, pt) and not lent: post.push(drop_code(g, pt, tv))
+        let rb = rgn_box(g, a, pt)
+        if rb != "" and not lent:
+          # built in a region of its own, freed all at once after this call (see rgn_box)
+          let rv = tmp(&g)
+          g.rgn_used[rb] = true
+          let dc = drop_code(g, pt, tv)
+          pre.push("VU_RGN_ON(" + rb + ", " + rv + "); " + ct(g, pt) + " " + tv + " = " + code + "; VU_RGN_OFF(" + rb + ", " + rv + ");")
+          post.push("VU_RGN_DROP(" + rv + ", " + dc[0..dc.len - 1] + ");")
+        else:
+          pre.push(ct(g, pt) + " " + tv + " = " + code + ";")
+          if not is_copy(g, pt) and not lent: post.push(drop_code(g, pt, tv))
         if by_value(g, pt): codes.push(tv)
         else: codes.push("&" + tv)
         continue
@@ -902,6 +984,17 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
     var all = ["{spawn_line}"]
     for c in codes: all.push(c)
     return wrap(&g, pre, "vu_spawn_" + name + "(" + join(all, ", ") + ")", post, "~void")
+  let pm = g.plain_idx.get(e.id, "")
+  if pm.startswith("@"):
+    # a copy of the function with the arithmetic proven for these arguments' ranges unchecked (rprove)
+    let ki = int(pm[1..pm.len]) else 0
+    let cname = g.nc_fns[ki].cname + ""
+    if g.spec:
+      g.nc_fns[ki].need = g.nc_fns[ki].need | 2
+      codes.push(g.spec_flag + "")
+      return wrap(&g, pre, "fn_" + cname + "__vf(" + join(codes, ", ") + ")", post, ret)
+    g.nc_fns[ki].need = g.nc_fns[ki].need | 1
+    return wrap(&g, pre, "fn_" + cname + "(" + join(codes, ", ") + ")", post, ret)
   if g.spec and g.vf_state.get(name, 0) == 1:
     # in a tried loop: the function's tried copy (made in build), which records failures in the flag
     if not (name in g.vf_set):
@@ -1209,6 +1302,9 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
     nargs(g, e, 1, "float")
     if parse_call(&g, e):
       err(g, e.line, "float(s) reads a number from text, which can fail, so handle its error: float(s)? passes it on, float(s) else <default> replaces it, or match float(s): with ok(v) and err(e) arms")
+    if g.plain_idx.get(e.id, "") == "D" and probe_type(&g, e.kids[1].kids[0]) == "Int":
+      # (proven exact in double: rprove in c4_stmt.vu)
+      return CT("(" + dbl_code(&g, e.kids[1].kids[0]) + ")", "Float")
     let c = value(&g, e.kids[1].kids[0], "")
     if not is_integer(c.ty): err(g, e.line, "float() converts an Int or Byte, not a " + tn(c.ty))
     return CT("((double)(" + c.code + "))", "Float")
@@ -1840,6 +1936,8 @@ fn jenc(g: G, t: Str) -> Str:
     return head + "vu_jcat(o, \"[\", 1); for (int64_t i = 0; i < v->len; i++) {{ if (i) vu_jcat(o, \",\", 1); vu_jenc_" + mg(g, inner_of(t)) + "(o, &v->data[i]); }} vu_jcat(o, \"]\", 1); }}"
   if k == "map":
     return head + "vu_jcat(o, \"{{\", 1); int64_t n = 0; for (int64_t i = 0; i < v->nents; i++) {{ if (!vu_mlive_" + mg(g, t) + "(&v->ents[i])) continue; if (n++) vu_jcat(o, \",\", 1); vu_jenc_Str(o, &v->ents[i].key); vu_jcat(o, \":\", 1); vu_jenc_" + mg(g, map_val(t)) + "(o, &v->ents[i].val); }} vu_jcat(o, \"}}\", 1); }}"
+  if k == "opt" and opt_inline(g, t):
+    return head + "if (!v->has) vu_jcat(o, \"null\", 4); else vu_jenc_" + mg(g, inner_of(t)) + "(o, &v->v); }}"
   if k == "opt":
     return head + "if (!*v) vu_jcat(o, \"null\", 4); else vu_jenc_" + mg(g, inner_of(t)) + "(o, *v); }}"
   if k == "struct":
@@ -1867,9 +1965,10 @@ fn jenc_fields(g: G, sn: Str, fs: [Fld], ptr: Str) -> Str:
   parts.push("vu_jcat(o, \"}}\", 1);")
   return join(parts, " ")
 
-fn vlist(n: Int) -> Str:
+# (named: the C struct's fields aren't in the order written, see field_decls)
+fn vlist(fs: [Fld]) -> Str:
   var xs: [Str] = []
-  for i in 0..n: xs.push("v{i}")
+  for i in 0..fs.len: xs.push("." + cf(fs[i].name) + " = v{i}")
   return join(xs, ", ")
 
 fn jdec(g: G, t: Str) -> Str:
@@ -1885,10 +1984,11 @@ fn jdec(g: G, t: Str) -> Str:
     return head + c + " r = {{0}}; if (!vu_jobj_begin(j)) return false; for (bool first = true;; first = false) {{ vu_str key = {{0}}; int k = vu_jobj_next(j, first, &key); if (k == 0) break; if (k < 0) {{ " + drop_code(g, t, "r") + " return false; }} " + ct(g, vt) + " x = {{0}}; if (!vu_jdec_" + mg(g, vt) + "(j, &x)) {{ vu_jpath(j, (const char *)key.data, key.len, 0); drop_Str(&key); " + drop_code(g, t, "r") + " return false; }} vu_mtake_" + m + "(&r, &key, x, 0); }} *out = r; return true; }}"
   if k == "opt":
     let it = inner_of(t)
+    if opt_inline(g, t): return head + "if (vu_jnull(j)) {{ *out = (" + c + "){{0}}; return true; }} " + ct(g, it) + " x = {{0}}; if (!vu_jdec_" + mg(g, it) + "(j, &x)) return false; *out = (" + c + "){{.v = x, .has = true}}; return true; }}"
     return head + "if (vu_jnull(j)) {{ *out = NULL; return true; }} " + ct(g, it) + " x = {{0}}; if (!vu_jdec_" + mg(g, it) + "(j, &x)) return false; *out = vu_box_" + box_name(g, it) + "(x); return true; }}"
   if k == "struct":
     let fs = g.structs[t].fields
-    return head + jdec_fields(g, t, fs, "*out = (T_" + t + "){{" + vlist(fs.len) + "}};") + " }}"
+    return head + jdec_fields(g, t, fs, "*out = (T_" + t + "){{" + vlist(fs) + "}};") + " }}"
   let vs = g.enums[t].variants
   var plain: [Str] = []
   var names: [Str] = []
@@ -1918,9 +2018,9 @@ fn jdec(g: G, t: Str) -> Str:
     let name = jname(vs[kk].name)
     var build = ""
     if boxed_key(t, kk) in g.boxed:
-      build = "*out = (T_" + t + "){{.tag = {kk}, .u.b{kk} = vu_box_{kk}_" + t + "((T_{kk}_" + t + "){{" + vlist(fs.len) + "}})}};"
+      build = "*out = (T_" + t + "){{.tag = {kk}, .u.b{kk} = vu_box_{kk}_" + t + "((T_{kk}_" + t + "){{" + vlist(fs) + "}})}};"
     else:
-      build = "*out = (T_" + t + "){{.tag = {kk}, .u.v{kk} = {{" + vlist(fs.len) + "}}}};"
+      build = "*out = (T_" + t + "){{.tag = {kk}, .u.v{kk} = {{" + vlist(fs) + "}}}};"
     helpers += "static bool vu_jdec_" + m + "_{kk}(vu_jp *j, " + c + " *out) {{ " + jdec_fields(g, "", fs, build) + " }}\n"
     var dr = ""
     if not is_copy(g, t): dr = drop_code(g, t, "(*out)")
