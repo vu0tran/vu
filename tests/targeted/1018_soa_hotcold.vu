@@ -1,0 +1,36 @@
+# attack: a list split into hot fields and one list of the cold ones: cold fields read and written through an element, whole elements read in a loop and stored, push and pop keeping the parts the same length, truncate, and a cold field of a Bool and a Byte next to Floats
+# expect: output 8 40.5 14 true 7 20
+type R:
+  x, y: Float
+  a, b, c, d: Float
+  flag: Bool
+  tag: Byte
+  m, n: Int
+
+fn step(var rs: [R]):
+  for i in 0..rs.len:
+    rs[i].x += rs[i].y
+
+fn sum_all(rs: [R]) -> Float:
+  var t = 0.0
+  for r in rs:
+    t += r.x + r.y + r.a + r.b + r.c + r.d + float(r.m + r.n + int(r.tag))
+    if r.flag: t += 0.5
+  return t
+
+fn main():
+  var rs: [R] = []
+  for i in 0..10:
+    rs.push(R(float(i), 1.0, 0.0, 0.0, 0.0, 0.0, i % 3 == 0, byte(i), 0, 0))
+  for k in 0..20:
+    step(&rs)
+  rs[2].c = 2.5
+  rs[3].m += 7
+  rs[4] = rs[3]
+  rs.push(R(0.0, 0.0, 1.0, 1.0, 1.0, 1.0, true, 9, 1, 1))
+  rs.pop()
+  rs.truncate(8)
+  var flags = 0
+  for i in 0..rs.len:
+    if rs[i].flag: flags += 1
+  print("{rs.len} {sum_all(rs) - 200.0} {rs[4].m + int(rs[4].tag) + rs[3].m - 7 + 4} {rs[6].flag} {int(rs[7].tag)} {rs[0].x}")

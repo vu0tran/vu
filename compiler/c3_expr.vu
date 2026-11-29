@@ -16,6 +16,11 @@ fn has_frozen(g: G, v: Int, mode: Str) -> Bool:
   return false
 
 fn place(var g: G, e: Node) -> Place:
+  let p = place_at(&g, e)
+  if g.ety_on and p.ok: g.ety[e.id] = p.ty + ""
+  return p
+
+fn place_at(var g: G, e: Node) -> Place:
   if e.k == "try" and e.id in g.hoisted:
     let hv = lookup(g, g.hoisted[e.id])
     return Place(true, hv, var_lv(g, hv), g.vars[hv].ty + "", true, false)
@@ -33,10 +38,18 @@ fn place(var g: G, e: Node) -> Place:
     if bk == "shared" and e.name == "unique": return Place(true, b.root, "(VU_SHUNIQ(" + b.code + ", {e.line}))->v", ft, false, b.ro)
     if bk == "shared": return Place(true, b.root, "(" + b.code + ")->v", ft, false, true)   # read-only, from any thread
     return Place(true, b.root, b.code + "." + cf(e.name), ft, false, b.ro, n32_name(g, bk, b.ty, e.name))
+  if e.k == "uindex":
+    # (only the struct-of-arrays rewrite makes one, for a loop's counter over the list's own length)
+    let b = place(&g, e.kids[0])
+    if not b.ok or tkind(g, b.ty) != "list": return die_place(g, e.line)
+    let i = value(&g, e.kids[1], "Int")
+    return Place(true, b.root, "(" + b.code + ").data[" + i.code + "]", inner_of(b.ty), false, b.ro)
   if e.k == "index":
     if g.par_on and e.kids[0].k == "name" and e.kids[1].k == "name" and e.kids[1].name == g.par_var:
       let v = lookup(g, e.kids[0].name)
-      if v >= 0 and has_frozen(g, v, "part"): return par_elem(&g, v, e)
+      if v >= 0 and has_frozen(g, v, "part"):
+        if g.ety_on: g.ety[e.kids[0].id] = g.vars[v].ty + ""
+        return par_elem(&g, v, e)
     pure_index(&g, e.kids[1])
     let b = place(&g, e.kids[0])
     if not b.ok or b.ty == "Str": return no_place()
@@ -49,6 +62,10 @@ fn place(var g: G, e: Node) -> Place:
     let i = value(&g, e.kids[1], "Int")
     let ep = elem_ptr(&g, e, b.ty, b.code, i.code)
     return Place(true, b.root, "(*" + ep + ")", inner_of(b.ty), false, b.ro)
+  return no_place()
+
+fn die_place(g: G, line: Int) -> Place:
+  err(g, line, "internal: an unchecked index of something that isn't a list (the struct-of-arrays rewrite)")
   return no_place()
 
 # A pointer to a map key, written inline (inside m[k], no temporaries can be made); "" if impossible.
@@ -219,6 +236,7 @@ fn gen(var g: G, e: Node, expect: Str) -> GR:
     return GR(p.code, p.ty, p)
   let r = gen_kind(&g, e, expect)
   if expect == "": g.tcache[e.id] = r.ty + ""
+  if g.ety_on: g.ety[e.id] = r.ty + ""
   return GR(r.code, r.ty, no_place())
 
 fn gen_kind(var g: G, e: Node, expect: Str) -> CT:
@@ -487,6 +505,9 @@ fn str_op(var g: G, e: Node) -> CT:
         rc = r.code
         k -= 1
       return CT(rc, "Str")
+  if e.op != "+":
+    slice_view_ok(&g, e.kids[0], e)
+    slice_view_ok(&g, e.kids[1], e)
   let bl = bw_begin(&g, e.kids[0], "")
   let br = bw_begin(&g, e.kids[1], "")
   if br.ty == "Str?" or bl.ty == "Str?":
@@ -617,6 +638,8 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     return bw_end(&g, e.kids[oi], b, "(" + b.code + " " + op + " NULL)", "Bool")
   if op == "*" and e.kids[0].k == "list": return repeat(&g, e, expect)
   if op == "in":
+    slice_view_ok(&g, e.kids[1], e)
+    slice_view_ok(&g, e.kids[0], e)
     let bm = bw_begin(&g, e.kids[1], "")
     if bm.ty == "Str":
       # sub in s: whether s contains sub
@@ -830,7 +853,9 @@ fn g_slice(var g: G, e: Node) -> CT:
   pure_index(&g, e.kids[2])
   let lo = value(&g, e.kids[1], "Int")
   let hi = value(&g, e.kids[2], "Int")
-  return bw_end(&g, e.kids[0], b, "vu_str_slice(&" + b.code + ", " + lo.code + ", " + hi.code + ", {e.line})", "Str")
+  var f = "vu_str_slice"
+  if e.id in g.slice_views and b.p.ok: f = "vu_str_slice_view"
+  return bw_end(&g, e.kids[0], b, f + "(&" + b.code + ", " + lo.code + ", " + hi.code + ", {e.line})", "Str")
 
 fn g_list(var g: G, e: Node, expect0: Str) -> CT:
   var expect = expect0 + ""
@@ -1015,6 +1040,17 @@ fn throw_code(var g: G, call: Node, expect: Str) -> CT:
       let hi = value(&g, a.kids[2], "Int")
       let code = "({{ " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "_at(&" + b.code + ", " + lo.code + ", " + hi.code + ", &" + r + ".val, &" + r + ".err, {call.line}); " + r + "; }})"
       return bw_end(&g, a.kids[0], b, code, rt)
+    if a.k == "call" and a.kids.len == 1 and a.kids[0].k == "field" and (a.kids[0].name == "strip" or a.kids[0].name == "lstrip" or a.kids[0].name == "rstrip") and probe_type(&g, a.kids[0].kids[0]) == "Str":
+      # int(s.strip()): parsed where it is in s, with nothing copied
+      let recv = a.kids[0].kids[0]
+      let b = bw_begin(&g, recv, "")
+      var l = "1"
+      var rr = "1"
+      if a.kids[0].name == "rstrip": l = "0"
+      if a.kids[0].name == "lstrip": rr = "0"
+      let sv = tmp(&g)
+      let code = "({{ vu_str " + sv + " = vu_strip_view_ws(&" + b.code + ", " + l + ", " + rr + "); " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "(&" + sv + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
+      return bw_end(&g, recv, b, code, rt)
     let b = bw_begin(&g, a, "")
     let code = "({{ " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "(&" + b.code + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
     return bw_end(&g, a, b, code, rt)

@@ -1,0 +1,12 @@
+# Fields compared and searched by slice: s[a..b] == t and s[a..b].find(x) (Rust: &s[a..b], a view).
+fn main():
+  let n = arg(1, 10000000)
+  var rows: [Str] = []
+  for i in 0..1000:
+    rows.push("id{i % 7:04}|name{i}|tag{i % 13}")
+  var hits = 0
+  for i in 0..n:
+    let r = rows[i % 1000]
+    if r[0..6] == "id0003": hits += 1
+    if r[7..r.len].find("tag1") >= 0: hits += 1
+  print("{hits}")

@@ -958,6 +958,7 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
       if pa.name == "who" and pa.ty.endswith("Who") and n == params.len - 1:
         hint = ". Every route says who may call it, before the handler: web.Anyone, web.SignedIn(\"/login\") (or \"\" for 401) or web.Only(check)"
     err(g, e.line, disp(name) + "() takes {params.len} argument(s) (" + join(pl, ", ") + ") but got {n}" + hint)
+  if spawn_line == 0: split_args(&g, e, params)
   var args = call_args(&g, e, params, -1, 0)
   var pre: [Str] = []
   var post: [Str] = []
@@ -1681,6 +1682,8 @@ fn text_method(var g: G, e: Node) -> CT:
     if want == 1: err(g, e.line, "s." + name + "(sub) takes one Str")
     err(g, e.line, "s.replace(old, new) takes two Str values")
   let recv = e.kids[0].kids[0]
+  let tm = e.kids[0].name
+  if tm == "find" or tm == "count" or tm == "is_alpha" or tm == "is_digit" or tm == "is_space" or tm == "is_alnum" or tm == "is_upper" or tm == "is_lower" or tm == "is_decimal" or tm == "char_count" or tm == "is_utf8": slice_view_ok(&g, recv, e)
   let b = bw_begin(&g, recv, "")
   if b.ty != "Str": err(g, e.line, "." + name + "() is a Str method; this is " + tn(b.ty))
   let rc = b.code
@@ -1771,6 +1774,7 @@ fn str_method(var g: G, e: Node) -> CT:
   let na = nargs_of(e)
   if na > 1 or (na == 0 and not optional): err(g, e.line, usage)
   let recv = e.kids[0].kids[0]
+  if name == "startswith" or name == "endswith": slice_view_ok(&g, recv, e)
   let b = bw_begin(&g, recv, "")
   if b.ty != "Str":
     if name == "join" and b.ty == "[Str]": err(g, e.line, "join is called on the separator, as in Python: \", \".join(items)")
@@ -2166,3 +2170,44 @@ fn ginfer(var g: G, e: Node, n: Str, fields: [Fld], what: Str, expect: Str) -> S
 fn a_an(name: Str) -> Str:
   if name.len > 0 and (name[0] == 'A' or name[0] == 'E' or name[0] == 'I' or name[0] == 'O' or name[0] == 'U' or name[0] == 'a' or name[0] == 'e' or name[0] == 'i' or name[0] == 'o' or name[0] == 'u'): return "an " + name
   return "a " + name
+
+# f(..., s.split(sep), ...) where f's parameter is read-only: the list lives only for the call and f
+# can't keep it, so its pieces can point into s (see split_views) when nothing else in the call names
+# s's variable (another argument could change it, passed with &).
+fn split_args(var g: G, e: Node, params: [Param]):
+  if e.kids[0].k != "name": return
+  for i in 1..e.kids.len:
+    if i - 1 >= params.len: break
+    let pa = params[i - 1]
+    if pa.is_var or pa.is_own or pa.is_const or pa.ty != "[Str]": continue
+    if e.kids[i].name != "" or e.kids[i].kids.len != 1: continue
+    let c = e.kids[i].kids[0]
+    if c.k != "call" or c.kids[0].k != "field" or c.kids[0].name != "split" or c.kids.len > 2: continue
+    if c.kids.len == 2:
+      let a = c.kids[1]
+      if a.name != "" or a.kids.len != 1 or a.kids[0].k != "str" or not all_text(a.kids[0]): continue
+    let root = root_name_node(c.kids[0].kids[0])
+    if root == "": continue
+    var other = false
+    for j in 1..e.kids.len:
+      if j != i and mentions_name(e.kids[j], root): other = true
+    if not other: g.split_views[c.id] = true
+
+# s[a..b] as the receiver of a method that only reads it (find, count, startswith...) or a side of
+# ==, < or in: the slice can be read where it is in s, when s is a variable (or a field or element of
+# one) and nothing else in the expression names it (an argument passing it with & could change it
+# while the view points in).
+fn slice_view_ok(var g: G, x: Node, whole: Node):
+  if x.k != "slice": return
+  let root = root_name_node(x.kids[0])
+  if root == "": return
+  if mentions_except(whole, x.id, root): return
+  g.slice_views[x.id] = true
+
+# Whether e names `name` anywhere outside the node with id skip.
+fn mentions_except(e: Node, skip: Int, name: Str) -> Bool:
+  if e.id == skip: return false
+  if e.k == "name" and e.name == name: return true
+  for k in e.kids:
+    if mentions_except(k, skip, name): return true
+  return false

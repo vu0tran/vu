@@ -827,6 +827,16 @@ static void vu_str_cat_bytes(vu_str *s, const uint8_t *p, int64_t n) {
     if (n) memcpy(s->data + s->len, p, (size_t)n);
     s->len += n;
 }
+/* s += a + b + ... (append_fused): room for extra more bytes, with the common case (an owned buffer
+   with room) inline; then each piece is put with no check of its own. */
+static inline void vu_str_room(vu_str *s, int64_t extra) {
+    if (__builtin_expect(s->cap > 0 && extra >= 0 && s->len <= s->cap - extra, 1)) return;
+    vu_str_reserve(s, extra);
+}
+static inline void vu_str_put(vu_str *s, const uint8_t *p, int64_t n) {
+    if (n) memcpy(s->data + s->len, p, (size_t)n);
+    s->len += n;
+}
 static void vu_str_cat(vu_str *s, const vu_str *t) {
     if (s == t) {  /* s += s: copy the length first, since growing s moves its bytes */
         int64_t n = s->len;
@@ -1045,6 +1055,13 @@ static inline vu_str vu_str_slice(const vu_str *s, int64_t a, int64_t b, int lin
     r.cap = c;
     vu_copy_small(r.data, s->data + a, n);
     return r;
+}
+/* s[a..b] read once where it is (s[a..b].find(x), s[a..b] == t...): the same check, and a view (cap
+   -1: s owns the bytes) instead of a copy. */
+static inline vu_str vu_str_slice_view(const vu_str *s, int64_t a, int64_t b, int line) {
+    if (a < 0 || b < a || b > s->len)
+        vu_fail(line, "slice %lld..%lld out of bounds for a string of length %lld", (long long)a, (long long)b, (long long)s->len);
+    return (vu_str){s->data ? s->data + a : (uint8_t *)"", b - a, -1};
 }
 /* s += t[a..b] in one copy, with no temporary string. When t is s itself, growing s moves its bytes,
    so the source is addressed by offset after growing. */
@@ -1376,6 +1393,14 @@ static vu_str vu_strip_view(const vu_str *s, const vu_str *chars, bool left, boo
     if (right) while (b > a && vu_in_set(s->data[b - 1], chars)) b--;
     vu_str r = {s->data ? s->data + a : NULL, b - a, -1};
     return r;
+}
+/* int(s.strip()) and the like: the stripped part of s as a view (cap -1: s owns the bytes), read
+   once and dropped, so no copy is made. */
+static inline vu_str vu_strip_view_ws(const vu_str *s, bool left, bool right) {
+    int64_t a = 0, b = s->len;
+    if (left) while (a < b && vu_is_ws(s->data[a])) a++;
+    if (right) while (b > a && vu_is_ws(s->data[b - 1])) b--;
+    return (vu_str){s->data ? s->data + a : (uint8_t *)"", b - a, -1};
 }
 static bool vu_startswith(const vu_str *s, const vu_str *p) {
     return p->len <= s->len && (p->len == 0 || memcmp(s->data, p->data, (size_t)p->len) == 0);

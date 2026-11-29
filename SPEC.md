@@ -57,19 +57,20 @@ A list slice `xs[a..b]` (bounds-checked) reads part of a list without copying it
 is a read-only view (the list can't change while it lives, as with `let` of a field), and
 `for x in xs[2..n]` loops over the range. `var v = xs[1..4]` makes a copy that's yours to change.
 
-**A list of a plain struct may be kept as a list per field.** Nothing in Vu points into a list, so
-how a `[P]` is laid out is the compiler's choice. When `P` has only `Int`, `Float`, `Bool` and `Byte`
-fields, a list of it (`var ps: [P] = []`, or a parameter `ps: [P]`) is stored as one list per field
-when every use of it is one of: `ps[i].x` (read, assigned, `+=`...), `ps[i]` read whole or assigned
-whole, `ps.len`, `ps.push(p)`, `ps.pop()`, `ps.reserve(n)` and `ps.truncate(n)` as statements,
-`for p in ps`, and passing `ps` (or `&ps`) to a function of the main file whose parameter is such a
-list, and when no loop reads most of each element's fields (then one list is faster). A struct field
-`ps: [P]` (whose name no other field has, in a struct not converted to JSON) can be split the same
-way, used as `w.ps` in those forms, with `World(ps: [])` or a split list to build it. A loop over `ps[i].x` then reads only the `x` values, one after another (the layout C and Rust
-programs write by hand as "struct of arrays"). The program behaves the same either way: the same
-checks and messages, the same results. Any other use (a slice, a sort, `in`, JSON, a list returned
-or kept in a struct field, a closure value taking it) keeps that struct's lists as they are.
-Optimized builds only (`vu build`, `vu run --release`); `VU_SOA=off` builds without it.
+**A list of a plain struct may be kept as lists of its fields.** Nothing in Vu points into a list,
+so how a `[P]` is laid out is the compiler's choice. When `P` has only `Int`, `Float`, `Bool` and
+`Byte` fields, the compiler may keep every `[P]` of the program as one list per hot field plus one
+list of the other fields together (the layout C and Rust programs write by hand as "struct of
+arrays", or hot/cold splitting), so a loop over `ps[i].x` reads only the `x` values, one after
+another. It does when that's cheaper for the program's loops, counted in bytes read per element and
+streams of memory (a loop that reads every field stays fastest as one list; a loop full of branches
+doesn't gain), and when no use of a `[P]` looks at it as a list: a slice, a sort, `in`, `==`, JSON, a
+built-in function given one, a generic function with `P` in its type arguments, or a `par` loop
+indexing one keeps `P`'s lists as they are. Everything else a list value does works the same either
+way (being returned, moved, kept in a struct, a list, a map or an optional, captured), and so do the
+checks and their messages. Optimized builds only (`vu build`, `vu run --release`); `vu check
+--checks` says which structs are split, and `VU_SOA=off` builds without it (`VU_SOA=full` and
+`VU_SOA=hotcold` force a layout, for measuring).
 
 Structs are built with positional or named arguments: `Body(1, 2)` or `Body(x: 1, y: 2)`.
 A field can have a default, used when a construction leaves it out:
@@ -1210,7 +1211,9 @@ let k = from_hex("00ff")?          # fails on anything but hex digits in pairs; 
 - **Splitting doesn't copy when it needn't.** `for x in s.split(sep)` (or `s.split()`) makes no list:
   each piece is read where it is in `s`, one at a time, when the loop's body doesn't name `s`'s
   variable (or `sep`'s). `let f = line.split(",")` makes the list but not copies of the pieces when the
-  rest of the block doesn't name `line` and uses `f` only as `f[i]`, `f.len` or `for x in f`. Either
+  rest of the block doesn't name `line` and uses `f` only as `f[i]`, `f.len` or `for x in f`, and so
+does `row(line.split(","))` given to a read-only `[Str]` parameter when nothing else in the call
+names `line`. Either
   way the pieces behave as list elements do: read-only, and copied when stored or kept.
 - `sorted`, `.sort`, `min(xs)` and `max(xs)` work on lists of Int, Float, Byte and Str (and
   sorting also on Bool). Sorting is stable, including with `reverse: true`. Strings compare

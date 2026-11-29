@@ -1,0 +1,28 @@
+# Hot and cold fields: a 16-field record; every step a hot loop moves 2 fields (x, y), and every 8th
+# step a pass reads all 16 (a checksum, as a save or a report would). Split per field, the full pass
+# reads 16 streams; hot/cold keeps x, y apart and the other 14 together.
+type Rec:
+  x, y, a, b, c, d, e, f, g, h, i, j, k, l, m, n: Float
+
+fn step(var rs: [Rec], dt: Float):
+  for t in 0..rs.len:
+    rs[t].x += rs[t].y * dt
+
+fn checksum(rs: [Rec]) -> Float:
+  var s = 0.0
+  for r in rs:
+    s += r.x + r.y + r.a + r.b + r.c + r.d + r.e + r.f + r.g + r.h + r.i + r.j + r.k + r.l + r.m + r.n
+  return s
+
+fn main():
+  let n = arg(1, 500000)
+  let steps = arg(2, 400)
+  var rs: [Rec] = []
+  for t in 0..n:
+    let v = float(t % 1000) * 0.001
+    rs.push(Rec(v, 1.0 - v, v, v, v, v, v, v, v, v, v, v, v, v, v, v))
+  var total = 0.0
+  for s in 0..steps:
+    step(&rs, 0.01)
+    if s % 8 == 0: total += checksum(rs)
+  print("{total:.4}")

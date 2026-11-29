@@ -1,0 +1,19 @@
+type Pt:
+  x, y, z, w: Float
+  id: Int
+
+fn make(n: Int) -> [Pt]:
+  var ps: [Pt] = []
+  for i in 0..n:
+    ps.push(Pt(float(i), float(i) * 2.0, 0.5, 0.25, i))
+  return ps
+
+fn sum_x(ps: [Pt]) -> Float:
+  var s = 0.0
+  for i in 0..ps.len:
+    s += ps[i].x
+  return s
+
+fn shift(var ps: [Pt], d: Float):
+  for i in 0..ps.len:
+    ps[i].x += d

@@ -4102,3 +4102,127 @@ Split builds on macOS with the default cc (which is clang) now use the precompil
 did only when the compiler's name said clang: an optimized build of vtsc 62.3 -> 57.6 s of CPU time
 (-7.6%, two runs each, fresh part caches; wall 11.9-12.1 -> 12.3-12.5 s on a loaded machine).
 
+
+**Struct-of-arrays, second version: one value, hot and cold fields, chosen by measuring.** The first
+version split each list into several variables, so a list couldn't be returned, kept in a map or a
+list, or passed across modules, and it split all fields or none. Now the first pass records every
+expression's type, and the rewrite replaces the type `[P]` everywhere with `P_soa`, a struct holding
+a list per hot field and one `[P_cold]` of the rest: a split list is one value again, so whatever a
+value can do (returned, moved, stored in structs, lists, maps, optionals, closures) needs no rewriting
+at all, and only the places that look at elements are rewritten. A for loop's `x.f` reads go straight
+to the part (`e.f[i]`), with no index check where the loop's counter runs over the list's own length
+(the parts' lengths are equal by construction, and the program can't name them). Which layout: each
+loop costs, per element, the bytes of the parts it reads plus 4 bytes for each further stream of
+memory (from `soa_all`), a loop is weighted 4x per level of nesting, and a loop with branches costs
+the whole struct in any layout (the memory branch's finding, measured again here). The cheapest of a
+list per field and hot/cold (hot: the fields of the loops that read at most half of them) is kept
+when it is under 85% of one list's cost. `bench/design/layouts.sh` builds every layout of a program:
+
+| (1M elements unless noted) | one list | per field | hot/cold | chosen | Rust `Vec<P>` | Rust by hand |
+|---|---|---|---|---|---|---|
+| `soa_hc` (16 fields, 500k; a loop on 2, a pass on all) | 0.79 s | 0.21 s | 0.12 s | **0.12 s** (hot/cold) | 0.66 s | 0.12 s (hot/cold) |
+| `soa_branchy` (3 of 8 fields, 2M, branches) | 0.26 s | 0.28 s | 0.26 s | **0.26 s** (one list) | 0.23 s | |
+| `soa2` (particles) | 0.44 s | 0.23 s | 0.27 s | **0.23 s** (per field) | 0.47 s | 0.25 s |
+| `soa_all` (8 of 8 fields) | 0.36 s | 0.42 s | 0.36 s | **0.36 s** (one list) | 0.30 s | |
+
+The first pass recording types costs 25-50 ms of front end on the compiler's own 26,000 lines (it has
+plain structs; programs without one record nothing), against 40 s of C compiling. Attack rounds: (1)
+all 837 targeted tests built with `VU_SOA=full` (every list that can be split is, whether it pays or
+not): 837 passed; (2) values (targeted 1017: returned, in a map, a list of lists, an optional, moved,
+by var, a closure) and hot/cold (1018: cold Bool and Byte fields, writes through elements, whole
+elements stored, push/pop/truncate) under each forced layout: found that a par loop's elements were
+generated without recording their list's type, so the rewrite changed the list's type and missed the
+access (a compile error, never a wrong program); the par path records it now, and any variable of a
+`[P]` type used where the first pass recorded no type rules `P` out. A par loop indexing a `[P]` now
+keeps `P` as one list (the rewritten `ps.x[i]` isn't a variable's element, which is what rule 6 lets
+a par iteration own).
+
+**Appending without a temporary (`s += a + b + c`, `s += "...{x}..."`).** A `+` chain was already one
+new string with its length reserved once; appended with `+=`, that string was then copied onto `s`
+and freed. Now each piece goes onto `s` itself, after one reserve, when the right side doesn't name
+`s`'s variable (it would see `s` change while it's read) and has no `?` or `else` (a failure would
+leave `s` with part of it appended). `bench/design/strbuild` (2M lines of three names and three
+separators): 0.95 G instructions -> 0.70 G; Rust with `out += &format!(...)` 5.18 G (format! is
+the cost), Rust pushing each piece with `push_str`/`push` 0.42 G. Attack round (targeted 1019): a right
+side reading `s` itself, a struct field appended from its other field, `?` inside a function
+changing a var parameter (left unchanged on failure), format specs and literal braces: found nothing.
+Touches s_assign in c4_stmt.vu (the `+=` of a Str), not its loop code.
+
+**Split pieces as views when passed to a read-only parameter.** `row(line.split(","))`, where `row`
+takes a read-only `[Str]`, makes the list of views (no copies of the pieces): the list lives only for
+the call and the callee can't keep it, and nothing else in the call may name `line` (another
+argument could change it, passed with `&`). `bench/design/csv_args` (csv with each line's fields
+handed to a function; per pass, from 1 and 11 passes): Vu 1.14 G instructions, 81 ms -> 0.68 G, 50 ms;
+Rust collecting a `Vec<&str>` per line and passing `&f` 1.30 G, 89 ms. Attack round (targeted 1020):
+the callee keeping copies of pieces past the call in a list it was given and in its result (`+ ""`),
+the text freed before they're read, and a call that also passes the text with `&`: found nothing.
+
+**Struct-of-arrays across modules.** load_program gives every name and type its full name before
+checking (`geo.Pt` is `geo__Pt` in every file), so the rewrite needn't know which file it is in: a
+module's plain structs are candidates too, and their lists are split in the module and in the files
+that use them (`P_soa` is `geo__Pt_soa`). Modules test 61: a module makes, returns and changes the
+list through a var parameter, the main file pushes with the module's constructor and keeps it in its
+own struct; the same output in every layout. All 841 targeted tests pass with `VU_SOA=full` again
+(standard library code is rewritten too now).
+
+**`int(s.strip())` without a copy.** `int`, `float` of `s.strip()`, `s.lstrip()` or `s.rstrip()` parse
+the stripped part where it is (a view; the temporary text, if `s` is one, is freed after the parse,
+as before). Rust's `trim()` is already a view, so this catches up: `bench/design/parse_strip` (10M
+cells with spaces around): Vu 2.77 G instructions, 0.14 s -> 1.55 G, 0.09 s; Rust `trim().parse()`
+1.45 G, 0.11 s. Attack round (targeted 1021): whitespace on either side, only whitespace (the
+failure), a temporary text, a slice: found only my own test's mistakes (Vu's `float` doesn't accept
+a leading space, Python's does).
+
+**`s[a..b]` read where it is.** A slice of a string that is only read (the receiver of `find`, `count`,
+`startswith`, `endswith` and the `is_*` tests, or a side of `==`, `<`, `in`) is a view, with the same
+bounds check and message, when the string is a variable (or a field or element of one) and nothing
+else in the expression names it (a call passing it with `&` could change it under the view).
+`bench/design/slice_cmp` (10M rows: a prefix compared, a tail searched): 3.58 G instructions, 0.26 s ->
+1.74 G, 0.13 s; Rust's `&s[a..b]` (a view) 3.69 G, 0.22 s. Attack round (targeted 1022): every
+reader, an empty slice, slices of a field and of a list element, the out-of-range message, and a
+comparison whose other side changes the string with `&` (copied as before): found nothing.
+
+**Weighed in this batch and not built:**
+
+- *`[Bool]` packed as bits.* Vu could (nothing points at an element; Rust's `Vec<bool>` must keep a
+  byte per element because `&mut bool` exists), and the README's nsieve gap to C++ was
+  `vector<bool>`'s bits on the Xeon VM. On this M1, nsieve 13: C++ with bits 0.80 s, 5.0 G
+  instructions; Rust with bytes 0.67 s, 3.6 G; Vu 0.68 s. Bits lose here (more instructions, and the
+  bytes already fit the caches), so a fixed choice would be wrong on one of the two machines.
+- *`__attribute__((pure))` on functions without effects,* so the C compiler could move calls out of
+  loops: almost every Vu function can stop the program (overflow, an index), and `pure` lets the C
+  compiler drop a call whose result isn't used, which would drop the stop.
+- *A cached hash in each `Str`,* since strings never change: the struct has no room for it without
+  growing every string by 8 bytes, and map keys are mostly freshly made (pieces, interpolations).
+- *`sep.join(parts)` of a list pushed in a loop and used once,* built straight into the string: the
+  pattern needs the list to be used nowhere else, which is rare in the programs here.
+- *`lines()`:* Vu has none; `split("\n")` is the idiom and is covered.
+- *A par loop indexing a struct list:* kept as one list (above).
+
+**Appends at `push_str` speed.** Where `strbuild`'s 0.70 G instructions went (C and disassembly): each
+piece called `vu_str_cat`, which tested `s == t` and then called `vu_str_reserve` (not inlined) and
+`memcpy` of a length the C compiler didn't know, and each literal piece was a temporary `vu_str`. Now
+the fused append checks room once inline (`vu_str_room`: an owned buffer with room returns at once,
+anything else takes the old path) and puts each piece with `vu_str_put` (a `memcpy` and a length
+update); a literal piece's length is a constant, so its `memcpy` becomes a store. Interpolation
+appends put their text and Str parts the same way. `strbuild`: 0.70 G -> **0.37 G**, 0.03 s; Rust
+`push_str`/`push` 0.42 G, 0.03 s; Rust `format!` 5.18 G. `strbuild2` (interpolation with Ints):
+1.28 G before this round -> 0.72 G, 0.04 s; Rust `write!` into the String 1.40 G, 0.08 s. Ints are
+still formatted into a buffer and copied (`vu_str_cat_int`); that is most of what's left in
+`strbuild2`. Attack round (targeted 1023): a string that starts as a literal (static, copied on its
+first change), only empty pieces, split views as pieces, growth past many doublings: found nothing.
+
+**Split lists in par loops.** A par loop writing `ps[i].f` used to keep `P` as one list (the
+rewritten `ps.f[i]` isn't a variable's element, which rule 6 lets an iteration own). Now each list the
+body writes elements of has its parts swapped out into variables for the loop (a move each way,
+nothing copied) and back after it, so the body indexes variables, and a list the body only reads is
+read as any outside value is. Measured, though, a split list in a par loop loses: `bench/design/
+soa_par` (soa2's step as a par loop, 4M particles) at 4 threads 0.70 s as one list, 0.87 s split
+(Rust with 4 scoped threads 0.28 s), and at 1 thread 0.44 s against 0.75 s: each part of an
+element is read through a checked index of its own in a par body, where loop versioning doesn't
+apply. So the cost model now counts a par loop's extra streams four times over, and soa_par stays
+one list. (The bigger cost there is the par loop itself: 49 G instructions at 4 threads against
+Rust's 2.6 G, from `schedule(dynamic)` handing out one iteration at a time; that's the loop code's,
+not the layout's.) Attack round (targeted 1024): two par loops, an op-assign, a whole element stored,
+another split list read at other indexes, pushes and reads after: found that reads of a list the
+body doesn't write were refused (fixed: only written lists need the counter as index).
