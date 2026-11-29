@@ -597,6 +597,7 @@ fn s_let(var g: G, n: Node) -> Bool:
   if e.k == "slice":
     let st0 = probe_type(&g, e.kids[0])
     if tkind(g, st0) == "list": return slice_let(&g, n)
+    if st0 == "Str" and not n.flag and (ty == "" or ty == "Str") and place(&g, e.kids[0]).ok: return str_slice_let(&g, n)
   var c = CT("", "")
   if not n.flag and (e.k == "name" or e.k == "field" or e.k == "index"):
     let r = gen(&g, e, ty)
@@ -642,6 +643,34 @@ fn s_let(var g: G, n: Node) -> Bool:
   let v = new_var(&g, n.name, c.ty, cname, "local", n.flag, false, n.line)
   declare(&g, v)
   emit(&g, ct(g, c.ty) + " " + cname + " = " + c.code + ";")
+  return false
+
+# let x = s[a..b] of a string in a variable (or a field, an element): x is a view of those bytes in s,
+# copying nothing, like let x = s (above). If s is about to change or be moved while x is in scope,
+# x takes its own copy just before (soft_copy).
+fn str_slice_let(var g: G, n: Node) -> Bool:
+  let e = n.kids[0]
+  let b = place(&g, e.kids[0])
+  read_check(g, b, n.line)
+  pure_index(&g, e.kids[1])
+  pure_index(&g, e.kids[2])
+  let lo = value(&g, e.kids[1], "Int")
+  let hi = value(&g, e.kids[2], "Int")
+  if lo.ty != "Int" or hi.ty != "Int": err(g, e.line, "a slice's bounds are Ints")
+  let hv = tmp(&g)
+  emit(&g, "vu_str " + hv + " = vu_str_view(&" + b.code + ", " + lo.code + ", " + hi.code + ", {e.line});")
+  let ot = tmp(&g)
+  let ov = new_var(&g, "$" + ot, "Str", ot, "local", true, false, n.line)
+  declare(&g, ov)
+  emit(&g, "vu_str " + ot + " = {{0}};")
+  let vc = var_cname(&g, n.name)
+  let v = new_var(&g, n.name, "Str", vc, "view", false, true, n.line)
+  declare(&g, v)
+  emit(&g, "vu_str *" + vc + " = &" + hv + ";")
+  let si = g.scopes.len - 1
+  g.scopes[si].softs.push(v)
+  g.scopes[si].soft_roots.push(soft_root(g, b.root))
+  g.scopes[si].soft_owns.push(ot)
   return false
 
 # The view (or copy) of list slice e = xs[a..b]: the list's place, and C for an L_T value.

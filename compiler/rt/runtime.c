@@ -539,7 +539,9 @@ static void *vu_bump(size_t n) {
 #define VU_MV(x) ({ __typeof__(x) vu_mv_ = (x); memset(&(x), 0, sizeof(x)); vu_mv_; })
 
 /* Str: an owned byte string. cap == 0 means the bytes are static text that is never freed;
-   the first change copies them into an owned buffer. */
+   the first change copies them into an owned buffer. cap == -1 is a view of another string's bytes
+   (let x = s[a..b], a character of s.chars()): never freed either, and copied by anything that keeps
+   it (s + "" copies it, where it returns static text as it is). */
 typedef struct { uint8_t *data; int64_t len, cap; } vu_str;
 /* Short strings' buffers (up to 256 bytes) are kept on per-thread free lists by size class
    (16, 32, ... 256 bytes) and reused, so building and dropping many short strings rarely calls
@@ -790,10 +792,24 @@ static inline uint64_t vu_str_head8(const vu_str *s, int64_t n) {
     return n >= 8 ? v : v & ~(UINT64_MAX >> (8 * n));
 }
 /* Short strings (up to 8 bytes, in buffers of 8 or more) compare as one number each, without memcmp. */
+/* Strings up to 16 bytes compare with two overlapping loads each, without memcmp. */
 static inline bool vu_str_eq(const vu_str *a, const vu_str *b) {
-    if (a->len != b->len) return false;
-    if (a->len <= 8 && a->cap >= 8 && b->cap >= 8) return a->len == 0 || vu_str_head8(a, a->len) == vu_str_head8(b, b->len);
-    return a->len == 0 || memcmp(a->data, b->data, (size_t)a->len) == 0;
+    int64_t n = a->len;
+    if (n != b->len) return false;
+    if (n == 0) return true;
+    const uint8_t *p = a->data, *q = b->data;
+    if (n > 16) return memcmp(p, q, (size_t)n) == 0;
+    if (n >= 8) {
+        uint64_t x0, y0, x1, y1;
+        memcpy(&x0, p, 8); memcpy(&y0, q, 8); memcpy(&x1, p + n - 8, 8); memcpy(&y1, q + n - 8, 8);
+        return ((x0 ^ y0) | (x1 ^ y1)) == 0;
+    }
+    if (n >= 4) {
+        uint32_t x0, y0, x1, y1;
+        memcpy(&x0, p, 4); memcpy(&y0, q, 4); memcpy(&x1, p + n - 4, 4); memcpy(&y1, q + n - 4, 4);
+        return ((x0 ^ y0) | (x1 ^ y1)) == 0;
+    }
+    return p[0] == q[0] && p[n >> 1] == q[n >> 1] && p[n - 1] == q[n - 1];
 }
 static inline int vu_str_cmp(const vu_str *a, const vu_str *b) {
     int64_t n = a->len < b->len ? a->len : b->len;
@@ -873,6 +889,14 @@ static inline void vu_copy_small(uint8_t *d, const uint8_t *p, int64_t n) {
     } else if (n < 4) {
         for (int64_t i = 0; i < n; i++) d[i] = p[i];
     } else memcpy(d, p, (size_t)n);
+}
+/* let x = s[a..b]: those bytes of s, not copied (cap 0: never freed); the compiler has x take a copy
+   before s changes */
+static inline vu_str vu_str_view(const vu_str *s, int64_t a, int64_t b, int line) {
+    if (__builtin_expect(a < 0 || b < a || b > s->len, 0))
+        vu_fail(line, "slice %lld..%lld out of bounds for a string of length %lld", (long long)a, (long long)b, (long long)s->len);
+    vu_str r = {s->data ? s->data + a : NULL, b - a, -1};
+    return r;
 }
 /* s[a..b]: a new string of exactly those bytes */
 static inline vu_str vu_str_slice(const vu_str *s, int64_t a, int64_t b, int line) {
@@ -986,10 +1010,10 @@ static bool vu_char_next(const vu_str *s, int64_t *pos, vu_str *out) {
 static inline bool vu_char_view(const vu_str *s, int64_t *pos, vu_str *out) {
     int64_t i = *pos;
     if (i >= s->len) return false;
-    if (s->data[i] < 0x80) { *out = (vu_str){s->data + i, 1, 0}; *pos = i + 1; return true; }
+    if (s->data[i] < 0x80) { *out = (vu_str){s->data + i, 1, -1}; *pos = i + 1; return true; }
     int32_t cp;
     size_t k = vu_utf8_next(s->data + i, (size_t)(s->len - i), &cp);
-    *out = cp < 0 ? vu_str_lit("\xEF\xBF\xBD", 3) : (vu_str){s->data + i, (int64_t)k, 0};
+    *out = cp < 0 ? vu_str_lit("\xEF\xBF\xBD", 3) : (vu_str){s->data + i, (int64_t)k, -1};
     *pos = i + (int64_t)k;
     return true;
 }

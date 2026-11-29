@@ -277,7 +277,7 @@ static int vu_jobj_key(vu_jp *j, bool first, vu_str *key) {
         while (q < j->end && *q >= 0x20 && *q < 0x80 && *q != '"' && *q != '\\') q++;
     }
     if (q < j->end && *q == '"' && *j->p == '"') {
-        *key = (vu_str){(uint8_t *)(j->p + 1), (int64_t)(q - j->p - 1), 0};
+        *key = (vu_str){(uint8_t *)(j->p + 1), (int64_t)(q - j->p - 1), -1};
         j->p = q + 1;
     } else if (!vu_jdec_Str(j, key)) return -1;
     vu_jws(j);

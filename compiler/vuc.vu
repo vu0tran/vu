@@ -8133,6 +8133,7 @@ fn s_let(var g: G, n: Node) -> Bool:
   if e.k == "slice":
     let st0 = probe_type(&g, e.kids[0])
     if tkind(g, st0) == "list": return slice_let(&g, n)
+    if st0 == "Str" and not n.flag and (ty == "" or ty == "Str") and place(&g, e.kids[0]).ok: return str_slice_let(&g, n)
   var c = CT("", "")
   if not n.flag and (e.k == "name" or e.k == "field" or e.k == "index"):
     let r = gen(&g, e, ty)
@@ -8178,6 +8179,34 @@ fn s_let(var g: G, n: Node) -> Bool:
   let v = new_var(&g, n.name, c.ty, cname, "local", n.flag, false, n.line)
   declare(&g, v)
   emit(&g, ct(g, c.ty) + " " + cname + " = " + c.code + ";")
+  return false
+
+# let x = s[a..b] of a string in a variable (or a field, an element): x is a view of those bytes in s,
+# copying nothing, like let x = s (above). If s is about to change or be moved while x is in scope,
+# x takes its own copy just before (soft_copy).
+fn str_slice_let(var g: G, n: Node) -> Bool:
+  let e = n.kids[0]
+  let b = place(&g, e.kids[0])
+  read_check(g, b, n.line)
+  pure_index(&g, e.kids[1])
+  pure_index(&g, e.kids[2])
+  let lo = value(&g, e.kids[1], "Int")
+  let hi = value(&g, e.kids[2], "Int")
+  if lo.ty != "Int" or hi.ty != "Int": err(g, e.line, "a slice's bounds are Ints")
+  let hv = tmp(&g)
+  emit(&g, "vu_str " + hv + " = vu_str_view(&" + b.code + ", " + lo.code + ", " + hi.code + ", {e.line});")
+  let ot = tmp(&g)
+  let ov = new_var(&g, "$" + ot, "Str", ot, "local", true, false, n.line)
+  declare(&g, ov)
+  emit(&g, "vu_str " + ot + " = {{0}};")
+  let vc = var_cname(&g, n.name)
+  let v = new_var(&g, n.name, "Str", vc, "view", false, true, n.line)
+  declare(&g, v)
+  emit(&g, "vu_str *" + vc + " = &" + hv + ";")
+  let si = g.scopes.len - 1
+  g.scopes[si].softs.push(v)
+  g.scopes[si].soft_roots.push(soft_root(g, b.root))
+  g.scopes[si].soft_owns.push(ot)
   return false
 
 # The view (or copy) of list slice e = xs[a..b]: the list's place, and C for an L_T value.
@@ -14097,7 +14126,9 @@ fn rt_runtime() -> Str:
   s += "#define VU_MV(x) ({{ __typeof__(x) vu_mv_ = (x); memset(&(x), 0, sizeof(x)); vu_mv_; }})\n"
   s += "\n"
   s += "/* Str: an owned byte string. cap == 0 means the bytes are static text that is never freed;\n"
-  s += "   the first change copies them into an owned buffer. */\n"
+  s += "   the first change copies them into an owned buffer. cap == -1 is a view of another string's bytes\n"
+  s += "   (let x = s[a..b], a character of s.chars()): never freed either, and copied by anything that keeps\n"
+  s += "   it (s + \"\" copies it, where it returns static text as it is). */\n"
   s += "typedef struct {{ uint8_t *data; int64_t len, cap; }} vu_str;\n"
   s += "/* Short strings' buffers (up to 256 bytes) are kept on per-thread free lists by size class\n"
   s += "   (16, 32, ... 256 bytes) and reused, so building and dropping many short strings rarely calls\n"
@@ -14348,10 +14379,24 @@ fn rt_runtime() -> Str:
   s += "    return n >= 8 ? v : v & ~(UINT64_MAX >> (8 * n));\n"
   s += "}}\n"
   s += "/* Short strings (up to 8 bytes, in buffers of 8 or more) compare as one number each, without memcmp. */\n"
+  s += "/* Strings up to 16 bytes compare with two overlapping loads each, without memcmp. */\n"
   s += "static inline bool vu_str_eq(const vu_str *a, const vu_str *b) {{\n"
-  s += "    if (a->len != b->len) return false;\n"
-  s += "    if (a->len <= 8 && a->cap >= 8 && b->cap >= 8) return a->len == 0 || vu_str_head8(a, a->len) == vu_str_head8(b, b->len);\n"
-  s += "    return a->len == 0 || memcmp(a->data, b->data, (size_t)a->len) == 0;\n"
+  s += "    int64_t n = a->len;\n"
+  s += "    if (n != b->len) return false;\n"
+  s += "    if (n == 0) return true;\n"
+  s += "    const uint8_t *p = a->data, *q = b->data;\n"
+  s += "    if (n > 16) return memcmp(p, q, (size_t)n) == 0;\n"
+  s += "    if (n >= 8) {{\n"
+  s += "        uint64_t x0, y0, x1, y1;\n"
+  s += "        memcpy(&x0, p, 8); memcpy(&y0, q, 8); memcpy(&x1, p + n - 8, 8); memcpy(&y1, q + n - 8, 8);\n"
+  s += "        return ((x0 ^ y0) | (x1 ^ y1)) == 0;\n"
+  s += "    }}\n"
+  s += "    if (n >= 4) {{\n"
+  s += "        uint32_t x0, y0, x1, y1;\n"
+  s += "        memcpy(&x0, p, 4); memcpy(&y0, q, 4); memcpy(&x1, p + n - 4, 4); memcpy(&y1, q + n - 4, 4);\n"
+  s += "        return ((x0 ^ y0) | (x1 ^ y1)) == 0;\n"
+  s += "    }}\n"
+  s += "    return p[0] == q[0] && p[n >> 1] == q[n >> 1] && p[n - 1] == q[n - 1];\n"
   s += "}}\n"
   s += "static inline int vu_str_cmp(const vu_str *a, const vu_str *b) {{\n"
   s += "    int64_t n = a->len < b->len ? a->len : b->len;\n"
@@ -14431,6 +14476,14 @@ fn rt_runtime() -> Str:
   s += "    }} else if (n < 4) {{\n"
   s += "        for (int64_t i = 0; i < n; i++) d[i] = p[i];\n"
   s += "    }} else memcpy(d, p, (size_t)n);\n"
+  s += "}}\n"
+  s += "/* let x = s[a..b]: those bytes of s, not copied (cap 0: never freed); the compiler has x take a copy\n"
+  s += "   before s changes */\n"
+  s += "static inline vu_str vu_str_view(const vu_str *s, int64_t a, int64_t b, int line) {{\n"
+  s += "    if (__builtin_expect(a < 0 || b < a || b > s->len, 0))\n"
+  s += "        vu_fail(line, \"slice %lld..%lld out of bounds for a string of length %lld\", (long long)a, (long long)b, (long long)s->len);\n"
+  s += "    vu_str r = {{s->data ? s->data + a : NULL, b - a, -1}};\n"
+  s += "    return r;\n"
   s += "}}\n"
   s += "/* s[a..b]: a new string of exactly those bytes */\n"
   s += "static inline vu_str vu_str_slice(const vu_str *s, int64_t a, int64_t b, int line) {{\n"
@@ -14544,10 +14597,10 @@ fn rt_runtime() -> Str:
   s += "static inline bool vu_char_view(const vu_str *s, int64_t *pos, vu_str *out) {{\n"
   s += "    int64_t i = *pos;\n"
   s += "    if (i >= s->len) return false;\n"
-  s += "    if (s->data[i] < 0x80) {{ *out = (vu_str){{s->data + i, 1, 0}}; *pos = i + 1; return true; }}\n"
+  s += "    if (s->data[i] < 0x80) {{ *out = (vu_str){{s->data + i, 1, -1}}; *pos = i + 1; return true; }}\n"
   s += "    int32_t cp;\n"
   s += "    size_t k = vu_utf8_next(s->data + i, (size_t)(s->len - i), &cp);\n"
-  s += "    *out = cp < 0 ? vu_str_lit(\"\\xEF\\xBF\\xBD\", 3) : (vu_str){{s->data + i, (int64_t)k, 0}};\n"
+  s += "    *out = cp < 0 ? vu_str_lit(\"\\xEF\\xBF\\xBD\", 3) : (vu_str){{s->data + i, (int64_t)k, -1}};\n"
   s += "    *pos = i + (int64_t)k;\n"
   s += "    return true;\n"
   s += "}}\n"
@@ -23716,7 +23769,7 @@ fn rt_json() -> Str:
   s += "        while (q < j->end && *q >= 0x20 && *q < 0x80 && *q != '\"' && *q != '\\\\') q++;\n"
   s += "    }}\n"
   s += "    if (q < j->end && *q == '\"' && *j->p == '\"') {{\n"
-  s += "        *key = (vu_str){{(uint8_t *)(j->p + 1), (int64_t)(q - j->p - 1), 0}};\n"
+  s += "        *key = (vu_str){{(uint8_t *)(j->p + 1), (int64_t)(q - j->p - 1), -1}};\n"
   s += "        j->p = q + 1;\n"
   s += "    }} else if (!vu_jdec_Str(j, key)) return -1;\n"
   s += "    vu_jws(j);\n"
