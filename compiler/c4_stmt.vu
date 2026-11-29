@@ -1955,9 +1955,22 @@ fn vrange(g: G, n: Node, ta: Str, tb: Str, s: VScan, cands: {Str: Bool}, ranges:
   if e.k == "call" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == "int" and lookup(g, "int") < 0:
     if is_byte_read(g, e.kids[1].kids[0]): return VRange(true, false, "(__int128)0", "(__int128)255")
     return vr_fail()
+  if e.k == "call" and e.kids.len >= 1 and e.kids[0].k == "name" and lookup(g, e.kids[0].name) >= 0:
+    # a known closure computed in place (lam_inline): the range of its body, with each parameter
+    # standing for its argument
+    let num = lam_inline(g, e)
+    if num < 0: return vr_fail()
+    let ln = g.lam_nodes[num]
+    var args: {Str: Node} = {}
+    for i in 0..ln.kids[0].kids.len: args[ln.kids[0].kids[i].name] = copy_node(e.kids[i + 1].kids[0])
+    return vrange(g, n, ta, tb, s, cands, ranges, subst_args(ln.kids[1], args), depth + 1)
   if e.k == "bin" and e.kids.len == 2:
     let m = mask_of(e)
     if m >= 0: return VRange(true, false, "(__int128)0", "(__int128){m}")
+    if e.op == "%" and e.kids[1].k == "int" and not e.kids[1].big and e.kids[1].ival > 0 and e.kids[1].ival <= VMAX_OFF:
+      # (the remainder takes the dividend's sign and is smaller than the divisor)
+      let d = e.kids[1].ival - 1
+      return VRange(true, false, "(__int128)-{d}", "(__int128){d}")
     if e.op == "+" or e.op == "-":
       let a = vrange(g, n, ta, tb, s, cands, ranges, e.kids[0], depth + 1)
       let b = vrange(g, n, ta, tb, s, cands, ranges, e.kids[1], depth + 1)
@@ -1976,6 +1989,13 @@ fn vrange(g: G, n: Node, ta: Str, tb: Str, s: VScan, cands: {Str: Bool}, ranges:
       if not a.ok: return vr_fail()
       return VRange(true, false, "(" + a.lo + " * {lit.ival})", "(" + a.hi + " * {lit.ival})")
   return vr_fail()
+
+# e with each name in args replaced by its node (an inlined closure's parameters by its arguments).
+fn subst_args(e: Node, args: {Str: Node}) -> Node:
+  if e.k == "name" and e.name in args: return copy_node(args[e.name])
+  var c = copy_node(e)
+  for i in 0..c.kids.len: c.kids[i] = subst_args(e.kids[i], args)
+  return c
 
 # Whether e is a Byte: s[i] of a Str or an element of a [Byte] list, or a Byte variable.
 fn is_byte_read(g: G, e: Node) -> Bool:
@@ -3165,6 +3185,10 @@ fn vf_stmt(g: G, st: Node, var env: {Str: Str}, var sets: {Str: Bool}, ret: Str,
   if k == "let":
     if st.name in env or (scoped and lookup(g, st.name) >= 0): return false
     let t = vf_ty(g, st.kids[0], env, scoped)
+    if vf_plain(g, t) and st.ty == "" and st.kids[0].k == "index" and not st.flag:
+      # (let x = xs[i] of a small plain struct: a copy, read by its fields or passed to a closure)
+      env[st.name] = t + ""
+      return true
     if not vf_scalar(t): return false
     var want = t + ""
     if st.ty != "":
@@ -3229,6 +3253,7 @@ fn vf_ty(g: G, e: Node, env: {Str: Str}, scoped: Bool) -> Str:
       let v = lookup(g, e.name)
       if v >= 0:
         if vf_scalar(g.vars[v].ty): return g.vars[v].ty + ""
+        if vf_plain(g, g.vars[v].ty) and not g.vars[v].mutable: return g.vars[v].ty + ""
         return ""
     if e.name in g.consts and vf_scalar(g.consts[e.name]): return g.consts[e.name] + ""
     return ""
@@ -3249,7 +3274,7 @@ fn vf_ty(g: G, e: Node, env: {Str: Str}, scoped: Bool) -> Str:
     if a == b: t = a + ""
     elif a == "Float" and b == "Int" and e.kids[1].k == "int": t = "Float"
     elif a == "Int" and b == "Float" and e.kids[0].k == "int": t = "Float"
-    if t == "": return ""
+    if t == "" or not vf_scalar(t): return ""
     if op == "==" or op == "!=": return "Bool"
     if t == "Bool": return ""
     if op == "<" or op == ">" or op == "<=" or op == ">=": return "Bool"
@@ -3265,8 +3290,14 @@ fn vf_ty(g: G, e: Node, env: {Str: Str}, scoped: Bool) -> Str:
     if g.vars[v].ty != "Str":
       if tkind(g, g.vars[v].ty) != "list": return ""
       et = inner_of(g.vars[v].ty)
-    if not (vf_scalar(et) or et == "Byte") or vf_ty(g, e.kids[1], env, scoped) != "Int": return ""
+    if not (vf_scalar(et) or et == "Byte" or vf_plain(g, et)) or vf_ty(g, e.kids[1], env, scoped) != "Int": return ""
     return et
+  if k == "field" and e.kids.len == 1 and e.kids[0].k == "name":
+    let bt = vf_ty(g, e.kids[0], env, scoped)
+    if vf_plain(g, bt):
+      let ft = struct_field(g, bt, e.name)
+      if ft == "Int" or ft == "Float" or ft == "Bool": return ft + ""
+      return ""
   if k == "field":
     if scoped and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name" and not (e.kids[0].name in env):
       let v = lookup(g, e.kids[0].name)
@@ -3278,6 +3309,19 @@ fn vf_ty(g: G, e: Node, env: {Str: Str}, scoped: Bool) -> Str:
 fn vf_call(g: G, e: Node, env: {Str: Str}, scoped: Bool) -> Str:
   if e.kids[0].k != "name": return ""
   let f = e.kids[0].name
+  if scoped and not (f in env):
+    # a parameter known to hold a closure the tried copy computes in place (lam_inline)
+    let num = lam_inline(g, e)
+    if num >= 0:
+      for i in 0..e.kids.len - 1:
+        let at = vf_ty(g, e.kids[i + 1].kids[0], env, scoped)
+        if at == "" or not vf_fits(at, g.lam_ptys[num][i], e.kids[i + 1].kids[0]): return ""
+      let ln = g.lam_nodes[num]
+      var inner: {Str: Str} = {}
+      for i in 0..ln.kids[0].kids.len: inner[ln.kids[0].kids[i].name] = g.lam_ptys[num][i] + ""
+      let rt = vf_ty(g, ln.kids[1], inner, false)
+      if rt == "" or not vf_fits(rt, g.lam_rets[num], ln.kids[1]): return ""
+      return g.lam_rets[num] + ""
   if f in env or (scoped and lookup(g, f) >= 0): return ""
   var ts: [Str] = []
   for ai in 1..e.kids.len:

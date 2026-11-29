@@ -1,0 +1,53 @@
+# attack: a tried loop computes a known closure in place: struct and Int parameters, a Float closure, a closure that captures (not inlined), one whose body names a function a local of the copy hides, and two parameters of the same struct
+# expect: output 328350000 19800 2475 197 9900 99
+type P:
+  a, b: Int
+  w: Float
+
+fn sum_by[T](xs: [T], f: fn(T) -> Int) -> Int:
+  var s = 0
+  for x in xs:
+    s += f(x)
+  return s
+
+fn fsum[T](xs: [T], f: fn(T) -> Float) -> Float:
+  var s = 0.0
+  for x in xs:
+    s += f(x)
+  return s
+
+fn twice(n: Int) -> Int:
+  return n * 2
+
+fn hidden[T](xs: [T], f: fn(T) -> Int) -> Int:
+  let twice = 1
+  var s = 0
+  for x in xs:
+    s += f(x) * twice
+  return s
+
+fn pairs(xs: [P], f: fn(P, P) -> Int) -> Int:
+  var s = 0
+  for i in 1..xs.len:
+    s += f(xs[i], xs[i - 1])
+  return s
+
+fn ints(xs: [Int], f: fn(Int) -> Int) -> Int:
+  var s = 0
+  for x in xs:
+    s += f(x)
+  return s
+
+fn main():
+  var ps: [P] = []
+  for i in 0..100: ps.push(P(i, i * 1000, float(i) * 0.5))
+  let k = 2
+  var ns: [Int] = []
+  for i in 0..50: ns.push(i % 7)
+  let a = sum_by(ps, fn(p) => p.a * p.b)
+  let b = sum_by(ps, fn(p) => twice(p.a) * k)
+  let c = fsum(ps, fn(p) => p.w)
+  let d = ints(ns, fn(n) => n + 1) + 0 * hidden(ps, fn(p) => twice(p.a))
+  let e = hidden(ps, fn(p) => twice(p.a))
+  let f = pairs(ps, fn(x, y) => x.a - y.a)
+  print("{a} {b} {c} {d} {e} {f}")

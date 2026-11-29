@@ -1,0 +1,13 @@
+# attack: an inlined closure body that overflows still stops the program, at the closure's own line (not the call's), and only after the terms before it were added
+# expect: panic inline_panic.vu:12
+fn total(xs: [Int], f: fn(Int) -> Int) -> Int:
+  var s = 0
+  for x in xs:
+    s += f(x)
+  return s
+
+fn main():
+  let xs = [1, 2, 4611686018427387904]
+  let t = total(xs,
+    fn(x) => x * 2)
+  print("{t}")

@@ -225,6 +225,12 @@ type G:
   # closures: each is a C function vu_lam<n> (n by first use) with its captured variables in vu_env<n>
   lam_ids: {Int: Int} = {}  # closure node id -> n
   lam_sigs: {Int: Str} = {}
+  # closures a tried loop may inline (an expression body, no captures, can't fail): their node, the
+  # parameter types, the return type, and n for vu_lam<n> (lam_inline in c3_expr.vu)
+  lam_nodes: {Int: Node} = {}
+  lam_ptys: {Int: [Str]} = {}
+  lam_rets: {Int: Str} = {}
+  lam_syms: {Str: Int} = {}
   lam_bodies: {Int: Str} = {}
   lam_envs: {Int: Str} = {} # n -> its env typedef ("" when it captures nothing)
   lam_drops: {Int: Str} = {} # n -> its env's drop function (own closures)

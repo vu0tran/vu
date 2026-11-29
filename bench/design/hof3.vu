@@ -1,0 +1,22 @@
+# A generic reduction given closures whose terms have a known range (x % 1000, x & 255): inlined
+# into the copy made for each closure, the loop can run with its checks deferred and vectorized.
+fn sum_by[T](xs: [T], f: fn(T) -> Int) -> Int:
+  var s = 0
+  for x in xs:
+    s += f(x)
+  return s
+
+fn main():
+  let n = arg(1, 1000000)
+  let reps = arg(2, 200)
+  var xs: [Int] = []
+  var seed = 7
+  for i in 0..n:
+    seed = seed *% 6364136223846793005 +% 1442695040888963407
+    xs.push(seed >>> 20)
+  var t = 0
+  for r in 0..reps:
+    t += sum_by(xs, fn(x) => x % 1000)
+    t += sum_by(xs, fn(x) => x & 255)
+    t = t % 1000000007
+  print("{t}")
