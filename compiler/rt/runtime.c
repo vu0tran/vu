@@ -860,11 +860,32 @@ static inline uint8_t vu_str_at(const vu_str *s, int64_t i, int line) {
         vu_fail(line, "index %lld out of bounds for a string of length %lld", (long long)i, (long long)s->len);
     return s->data[i];
 }
-static vu_str vu_str_slice(const vu_str *s, int64_t a, int64_t b, int line) {
-    if (a < 0 || b < a || b > s->len)
+/* n bytes from p to d, a short run without a call: two overlapping loads and stores */
+static inline void vu_copy_small(uint8_t *d, const uint8_t *p, int64_t n) {
+    if (n >= 8 && n <= 16) {
+        uint64_t x, y;
+        memcpy(&x, p, 8); memcpy(&y, p + n - 8, 8);
+        memcpy(d, &x, 8); memcpy(d + n - 8, &y, 8);
+    } else if (n >= 4 && n < 8) {
+        uint32_t x, y;
+        memcpy(&x, p, 4); memcpy(&y, p + n - 4, 4);
+        memcpy(d, &x, 4); memcpy(d + n - 4, &y, 4);
+    } else if (n < 4) {
+        for (int64_t i = 0; i < n; i++) d[i] = p[i];
+    } else memcpy(d, p, (size_t)n);
+}
+/* s[a..b]: a new string of exactly those bytes */
+static inline vu_str vu_str_slice(const vu_str *s, int64_t a, int64_t b, int line) {
+    if (__builtin_expect(a < 0 || b < a || b > s->len, 0))
         vu_fail(line, "slice %lld..%lld out of bounds for a string of length %lld", (long long)a, (long long)b, (long long)s->len);
     vu_str r = {0};
-    vu_str_cat_bytes(&r, s->data + a, b - a);
+    int64_t n = b - a;
+    if (n == 0) return r;
+    int64_t c = n;
+    r.data = vu_salloc(&c);
+    r.len = n;
+    r.cap = c;
+    vu_copy_small(r.data, s->data + a, n);
     return r;
 }
 /* s += t[a..b] in one copy, with no temporary string. When t is s itself, growing s moves its bytes,
