@@ -3020,3 +3020,48 @@ What's left of a small invocation: the main thread's resolution logic itself (re
 package.json parsed per program, dedup_pkg's package ids), PREDECL, EAGERBIND and link_parents, then
 the threaded check. The warming helps most where the file system is slow; on a fast local disk the
 main thread's remaining work is CPU.
+
+## Idea: a vlint specialized to one configuration (design note, 2026-11-29, not built)
+
+How rules are chosen now. `rules.setup` (rules.vu, `l.en[i] = sev[i] > 0`, then `want_kind` per
+enabled rule, then `rmore.setup` -> each `rmoreN.setup`) fills `l.nk`, a Bool per node kind. The
+walk is `rules.visit`: per node it tests `l.nk[kd]` and calls `newr` (non-default rules), then reads
+`VKIND[kd]` and calls `check` (the default rules) for every non-leaf node. `newr` is a chain of
+`if kd == ... and on_rule(l, M_...)` tests, ending in `if l.mc.on: rmore.node`, which calls
+`rmore2.node` .. `rmore9.node` behind `l.mc.on2..on9` and each of those repeats the
+kind-then-`on(l, M_...)` chain. `check` does no enabled test at all: the default rules always run,
+and `lint_l` drops diagnostics whose rule has severity 0 afterwards (`c.m.at.get(d.rule)` per
+diagnostic, rules.vu ~566).
+
+Measured (profile build, `--threads 1`, 7,794 files: ts/vtests' .ts copied 6 times; macOS, a loaded
+machine, 420-762 samples, so +-2 points): reading the files is 61-78% (`lint_one` vlint.vu:709,
+`fs.read`), so the share below is of all CPU, not of the linting alone.
+- default config: `visit` 1.2%, `check` 0.4%, `newr` absent. Nothing to win from dispatch.
+- six categories denied (`-D correctness -D suspicious -D pedantic -D style -D restriction -D perf`,
+  43,938 diagnostics): `visit` 1.2% self, `newr` 1.6% self, `rmore.node` 3.9% self (its lines 228-235,
+  the `on2..on9` calls, about 3%), `rmore2..9.node` about 1.1% self; reporting (`lout.make_rec`,
+  `agent_line`) 9%. Self time of the `node` functions includes the cheap rule bodies written inline,
+  so dispatch plus enabled tests is at most about 8% of all CPU there, about 20% of the non-read work.
+
+What a staged vlint would be: the configuration's rule set (the `sev` vector, and options) known
+when vlint is built, `on_rule`/`on(l, M_X)` folded to constants, every untaken `if` deleted, and the
+`node` chains for one kind merged into one `match kd` arm per kind that lists only that kind's
+enabled rules (a fused walk is already what `visit` is: one walk; fusion here means removing the
+eight nested `node` calls per wanted node). Disabled default rules in `check` would be dropped too,
+which is real rule work saved, not just tests, for configurations that turn many defaults off.
+Without compile-time staging, the same can be had at run time: build per kind a list of rule ids at
+setup (`by_kind[kd]: [Int]`) and dispatch through one `match rule_id`, so a node pays only for its
+enabled rules; and gate `check`'s default rules on `l.en` so turned-off defaults cost nothing.
+
+Expected win, honestly: small. In the default config about 1% (nothing gated); with a very large
+rule set perhaps 3-6% of CPU on a read-heavy corpus (more where files are cached in memory, e.g.
+the second phase of a big invocation, or where reading is cheap on Linux). Reporting (9%) and
+reading (60%+) dominate here. A configuration-specialized binary also costs a build per
+configuration (vlint takes about 105 s to build), so it only pays for a CI that lints often with a
+fixed config.
+
+Next steps: (1) profile on a corpus whose reads are cached (lint twice, measure the second) and on
+a real project config with 100-200 rules, so dispatch is weighed against rule work and not against
+`fs.read`; (2) try the run-time version first (per-kind rule lists, `check` gated on `l.en` per
+default rule) and compare instructions retired, not wall time; (3) only if (2) shows the tests
+themselves matter, consider a Vu `comptime`/const-config build.
