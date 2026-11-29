@@ -1531,6 +1531,24 @@ let next = heap.pop(&q, first)          # removes and returns it (stops the prog
 heap.heapify(&xs, first)                # a list made into a heap in place
 ```
 
+**`data`** (a prototype): operations that say the result wanted, each choosing its algorithm from
+the rows it's given (a dense array for keys in a small range, one hash table for few keys, a
+radix-partitioned hash for many scattered ones; a heap or a sampled threshold for top-k).
+
+```
+import data
+let g = data.sum_by(rows, fn(r) => r.store, fn(r) => r.amount)  # g.keys ascending, g.vals[i] is g.keys[i]'s sum
+let c = data.count_by(rows, fn(r) => r.store)                   # the same with counts; g.get(7, 0), g.to_map()
+let n = data.count_distinct(rows, fn(r) => r.user)
+let top = data.top_k(rows, 10, fn(r) => r.score)                # row indices, largest first, ties in row order
+let low = data.bottom_k(rows, 10, fn(r) => r.score)
+let w = data.sum_by_str(rows, fn(r) => r.name, fn(r) => r.n)   # Str keys in byte order (count_by_str, get_str...)
+```
+
+Keys are Int (or Str with the `_str` forms); a sum that overflows stops the program; the key and
+value functions are called once per pass, so they should be cheap. `docs/intent-ops.md` has the
+design and the measurements against Rust.
+
 **`log`**: lines on standard error with the time and a level; `log.json` writes one JSON
 object per line for machines.
 

@@ -1,0 +1,44 @@
+# join: an equi-join of 1M dimension rows (id, w) with N fact rows (key, val) on id == key, written
+# as people write it today (a map from the smaller side, looked up for each row of the bigger one).
+# Prints the number of matching pairs and the sum of w * val over them.
+#   join N MODE   (MODE 1: ids 0..1M, keys in 0..2M; 2: the same spread over 44 bits; half match)
+type Row:
+  key, val: Int
+
+type Dim:
+  id, w: Int
+
+fn next(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s >>> 16
+
+fn scatter(x: Int) -> Int:
+  return (x *% -7046029254386353131) >>> 20
+
+fn keyof(r: Int, mode: Int) -> Int:
+  if mode == 0: return r % 1000
+  if mode == 1: return r % 2000000
+  return scatter(r % 2000000)
+
+fn main():
+  let n = arg(1, 10000000)
+  let mode = arg(2, 1)
+  var rows: [Row] = []
+  var seed = 42
+  for i in 0..n:
+    let r = next(&seed)
+    rows.push(Row(keyof(r, mode), (r >> 24) % 1000))
+  var dim: [Dim] = []
+  for i in 0..1000000:
+    var id = i
+    if mode != 1: id = scatter(i)
+    dim.push(Dim(id, (i * 7919) % 1000))
+  var ws: {Int: Int} = {}
+  for d in dim: ws[d.id] = d.w
+  var matches = 0
+  var sum = 0
+  for row in rows:
+    if row.key in ws:
+      matches += 1
+      sum += ws[row.key] * row.val
+  print("{matches} matches, sum {sum}")

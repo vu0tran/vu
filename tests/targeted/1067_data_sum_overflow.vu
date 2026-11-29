@@ -1,0 +1,16 @@
+# attack: a data.sum_by group whose sum passes Int max stops the program as += does, on the partitioned path (scattered keys, 20,000 rows), not only on the dense array
+# expect: panic integer overflow
+import data
+
+type Row:
+  key, val: Int
+
+fn main():
+  var rows: [Row] = []
+  var seed = 3
+  for i in 0..20000:
+    seed = seed *% 6364136223846793005 +% 1442695040888963407
+    rows.push(Row(seed >>> 16, 1))
+  rows.push(Row(rows[5].key, 9223372036854775807))
+  let g = data.sum_by(rows, fn(r) => r.key, fn(r) => r.val)
+  print("{g.keys.len}")
