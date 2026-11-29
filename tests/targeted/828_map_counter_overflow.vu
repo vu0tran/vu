@@ -1,0 +1,9 @@
+# attack: the one-lookup m[k] = m.get(k, d) + x must still check the sum for overflow
+# expect: panic integer overflow
+fn main():
+  var m: {Str: Int} = {}
+  let big = 9223372036854775806
+  m["a"] = m.get("a", big) + 1
+  print("{m["a"]}")
+  m["a"] = m.get("a", big) + 1
+  print("unreachable {m["a"]}")

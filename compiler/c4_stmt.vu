@@ -843,19 +843,63 @@ fn n32_wrap(var g: G, p: Place, code: Str, line: Int) -> Str:
   rep_check(&g, line, "store into Int32 " + p.n32)
   return "vu_i32(" + code + ", {line}, " + cstr(p.n32) + ")"
 
+# Is n `m[k] = m.get(k, d) + x` (or `- x`) on a map variable of Int or Float values, with the same
+# key both times (a variable, text, a literal, or a list element or field of those) and d and x
+# literals or variables? (map_insert does it with one lookup.)
+fn counter_update(g: G, n: Node, val: Str) -> Bool:
+  if val != "Int" and val != "Float": return false
+  let rhs = n.kids[1]
+  if rhs.k != "bin" or (rhs.op != "+" and rhs.op != "-"): return false
+  let call = rhs.kids[0]
+  if call.k != "call" or call.kids.len != 3 or call.kids[1].flag or call.kids[2].flag: return false
+  let f = call.kids[0]
+  if f.k != "field" or f.name != "get": return false
+  let target = n.kids[0]
+  if target.kids[0].k != "name" or f.kids[0].k != "name" or f.kids[0].name != target.kids[0].name: return false
+  if not same_key(call.kids[1].kids[0], target.kids[1]): return false
+  return plain_operand(call.kids[2].kids[0], target.kids[0].name) and plain_operand(rhs.kids[1], target.kids[0].name)
+
+fn same_key(a: Node, b: Node) -> Bool:
+  if a.k == "name" and b.k == "name": return a.name == b.name
+  if a.k == "str" and b.k == "str" and all_text(a) and all_text(b): return text_of(a) == text_of(b)
+  if a.k == "int" and b.k == "int": return not a.big and not b.big and a.ival == b.ival
+  # a list element or field (f[2], p.name): a place, read twice the same
+  if a.k == "index" and b.k == "index": return same_key(a.kids[0], b.kids[0]) and same_key(a.kids[1], b.kids[1])
+  if a.k == "field" and b.k == "field": return a.name == b.name and same_key(a.kids[0], b.kids[0])
+  return false
+
+fn plain_operand(e: Node, map_name: Str) -> Bool:
+  if e.k == "int": return not e.big
+  if e.k == "float": return true
+  return e.k == "name" and e.name != map_name
+
 # m[k] = v: insert or replace. The map keeps its own copy of the key.
 fn map_insert(var g: G, n: Node, mt: Str) -> Bool:
   let target = n.kids[0]
   let mp = place(&g, target.kids[0])
   if not mp.ok: err(g, n.line, "can only insert into a map stored in a variable")
   write_check(&g, mp, n.line, false)
-  let c = stmt_value(&g, n.kids[1], map_val(mt))
-  read_check(g, mp, n.line)
-  pure_index(&g, target.kids[1])
-  let tv = tmp(&g)
   let ke = target.kids[1]
   let key = map_key(mt)
   let val = map_val(mt)
+  if counter_update(g, n, val):
+    # m[k] = m.get(k, d) + x: one lookup, which adds k with d when it's missing, then the sum in place
+    let rhs = n.kids[1]
+    let d = value(&g, rhs.kids[0].kids[2].kids[0], val)
+    let x = value(&g, rhs.kids[1], val)
+    let kr = key_ref(&g, ke, key, n.line)
+    read_check(g, mp, n.line)
+    let pv = tmp(&g)
+    let dv = tmp(&g)
+    let xv = tmp(&g)
+    var upd = "*" + pv + " " + rhs.op + " " + xv
+    if val == "Int": upd = int_call(&g, int_op(rhs.op), "*" + pv, xv, n.line)
+    emit(&g, "{{ " + ct(g, val) + " " + dv + " = " + d.code + "; " + ct(g, val) + " " + xv + " = " + x.code + "; " + ct(g, val) + " *" + pv + " = vu_mslot_" + mg(g, mt) + "(&" + mp.code + ", " + kr + ", " + dv + ", false); *" + pv + " = " + upd + "; }}")
+    return false
+  let c = stmt_value(&g, n.kids[1], val)
+  read_check(g, mp, n.line)
+  pure_index(&g, target.kids[1])
+  let tv = tmp(&g)
   if key == "Str" and not place(&g, ke).ok and not (ke.k == "str" and all_text(ke)):
     let kc = value(&g, ke, "Str")
     let kv = tmp(&g)
@@ -866,9 +910,11 @@ fn map_insert(var g: G, n: Node, mt: Str) -> Bool:
     if kvar >= 0:
       let kp = place(&g, ke)
       let kc = move_place(&g, kp, n.line)
-      let kv = tmp(&g)
-      emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; vu_str " + kv + " = " + kc + "; vu_mtake_" + mg(g, mt) + "(&" + mp.code + ", &" + kv + ", " + tv + ", {n.line}); }}")
-      return false
+      # (a key that must be copied anyway is copied by the map, and only when it's new)
+      if not kc.startswith("vu_str_dup("):
+        let kv = tmp(&g)
+        emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; vu_str " + kv + " = " + kc + "; vu_mtake_" + mg(g, mt) + "(&" + mp.code + ", &" + kv + ", " + tv + ", {n.line}); }}")
+        return false
   let kr = key_ref(&g, ke, key, n.line)
   emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; vu_mset_" + mg(g, mt) + "(&" + mp.code + ", " + kr + ", " + tv + ", {n.line}); }}")
   return false
