@@ -4017,3 +4017,26 @@ the pool, `vu_par_n`, `vu_par_inside`, `VU_PAR_TOPP`, and the pool (`vu_par_run`
 `vu_par_worker`, `vu_par_start`) just before `vu_guard_init`; in rt/tasks.c and rt/ffi.c, `vu_in_par()`
 reads `vu_par_inside` for the pool. In c4_stmt.vu only the par branch of s_range; in c5_build.vu the
 OpenMP flags only for `VU_PAR_OMP=1` (else `-pthread`).
+
+**Spectral-norm's chunk function, read in LLVM IR.** `-Rpass=loop-vectorize` and its missed and
+analysis remarks say the same for the sequential loop and the chunk function: the inner tried loop is
+vectorized (width 2, interleaved 4) in both, so countability and runtime alias checks aren't it (the
+lists already arrive as separate restrict parameters, not through the array: only the trampoline
+reads the array). The vector loop's IR differs in its overflow flags: 107 instructions a pass against
+138 (+16 `xor`, +8 `or`, +8 `and`). In the sequential loop `j + i` is `add nuw nsw`, since `i` runs to
+a bound LLVM knows is a list's length (`vu_len`: at most 2^56); in the chunk function `i` runs to a
+parameter, so `j + i` is checked for signed overflow on every pass. Saying the chunk's range again in
+the chunk function (a start that is a literal >= 0 up to a length: `__builtin_unreachable` on the
+bounds) takes 13.1 G to 12.7 G instructions; `__builtin_assume`, `vu_len()` on the bounds or on the
+loop condition reach no further (LLVM doesn't carry the bound from the parameter to the inner loop's
+`i`). The rest (12.7 G against 10.3 G) stays until LLVM sees that range, e.g. if the chunk function
+were specialized for the loop's known bounds, or Vu's own range proofs dropped the check on `i + j`
+before C. Kept: the bound restated (bench/design/snt, 1 thread: 1.00 s -> 0.94 s; Rust 0.60 s).
+
+**Par loops meeting on the pool (targeted 1028):** a par body calling a function with its own par loop
+(it runs on the calling thread, chunk by chunk, as SPEC allows: a par loop's iterations may run in any
+order and on any of its threads), four tasks running par loops at once (one gets the pool, the others
+run on their own threads), and 2,000 short par loops in a row: the same results as with OpenMP, clean
+under TSan five times on 4 threads. The promises in SPEC about tasks and par loops (task operations
+refused inside a par loop, 353; par loops inside tasks, 363 and 781; a Memo's computation running par
+loops, 769 and 779) pass on the pool, under TSan too.

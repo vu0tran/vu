@@ -9051,6 +9051,12 @@ fn s_range(var g: G, n: Node) -> Bool:
       let wlo = tmp(&g)
       let whi = tmp(&g)
       emit(&g, "int64_t " + wlo + " = (int64_t)((uint64_t)" + ta + " + " + lo + "); int64_t " + whi + " = (int64_t)((uint64_t)" + ta + " + " + hi + ");")
+      # What the function around the loop knew of its counter, said again here (the chunk's bounds
+      # arrive as parameters): from a start that is a literal >= 0 to a list's length (at most 2^56,
+      # vu_len), so the C compiler can drop overflow checks on the counter's arithmetic as it did
+      # there (bench/design/snt: 3 G instructions, flag arithmetic in the vector loop)
+      if is_lit(n.kids[0]) and n.kids[0].k == "int" and find_sub(b.code, "vu_len(", 0) >= 0:
+        emit(&g, "if (" + wlo + " < 0 || " + whi + " > ((int64_t)1 << 56)) __builtin_unreachable();")
       div = versioned(&g, n, "for (int64_t " + cn + " = " + wlo + "; " + cn + " < " + whi + "; " + cn + "++) {{", cn, wlo, whi, "1", before, &lp)
     else: div = loop_copy(&g, n, "for (uint64_t " + k_of_par + " = " + lo + "; " + k_of_par + " < " + hi + "; " + k_of_par + "++) {{", cn, decl_in_body, &lp)
     var wlines: [Str] = []
