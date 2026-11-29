@@ -458,16 +458,22 @@ fn is_copy(g: G, t: Str) -> Bool:
   if k == "enum": return g.enums[t].copy
   return k == "struct" and g.structs[t].copy
 
-# An optional Int, Float, Bool or Byte is kept in place, as the value and whether there is one
-# (O_Int: {v, has}), not as a pointer to a box: a list of them, a field or a result allocates nothing.
-fn opt_inline(t: Str) -> Bool:
+# An optional plain value (Int, Float, Bool, Byte, or a struct or enum of plain data) is kept in place,
+# as the value and whether there is one (O_Int: {v, has}), not as a pointer to a box: a list of them, a
+# field or a result allocates nothing. (Others, which own something, are pointers to nodes: a tree's
+# links stay one word.)
+fn opt_inline(g: G, t: Str) -> Bool:
   if t.len < 2 or t[t.len - 1] != '?': return false
   let i = t[0..t.len - 1]
-  return i == "Int" or i == "Float" or i == "Bool" or i == "Byte"
+  if i == "Int" or i == "Float" or i == "Bool" or i == "Byte": return true
+  let k = tkind(g, i)
+  if k == "struct": return g.structs[i].copy
+  if k == "enum": return g.enums[i].copy
+  return false
 
 fn ct(g: G, t: Str) -> Str:
   let k = tkind(g, t)
-  if k == "opt" and opt_inline(t): return mg(g, t)
+  if k == "opt" and opt_inline(g, t): return mg(g, t)
   if k == "int": return "int64_t"
   if k == "float": return "double"
   if k == "bool": return "bool"
@@ -1517,7 +1523,7 @@ fn csize(g: G, t: Str) -> Int:
   if k == "int" or k == "float": return 8
   if k == "bool" or k == "byte" or k == "cap": return 1
   if k == "str" or k == "list" or k == "fn" or k == "lfn": return 24
-  if k == "opt" and opt_inline(t): return 16
+  if k == "opt" and opt_inline(g, t): return csize(g, inner_of(t)) + 8
   if k == "opt": return 8
   if k == "map": return 48
   if k == "iface": return 16

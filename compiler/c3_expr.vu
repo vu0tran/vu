@@ -264,9 +264,9 @@ fn coerce(g: G, code: Str, t: Str, expect: Str, line: Int) -> CT:
   # a value of a type that implements an interface becomes a value of the interface's type
   if tkind(g, expect) == "iface" and implements(g, t, expect): return CT(box_iface(g, code, t, expect), expect)
   if tkind(g, expect) == "opt":
-    if t == "~nil" and opt_inline(expect): return CT("((" + mg(g, expect) + "){{0}})", expect)
+    if t == "~nil" and opt_inline(g, expect): return CT("((" + mg(g, expect) + "){{0}})", expect)
     if t == "~nil": return CT("NULL", expect)
-    if t == inner_of(expect) and opt_inline(expect): return CT("((" + mg(g, expect) + "){{.v = " + code + ", .has = true}})", expect)
+    if t == inner_of(expect) and opt_inline(g, expect): return CT("((" + mg(g, expect) + "){{.v = " + code + ", .has = true}})", expect)
     if t == inner_of(expect): return CT("vu_box_" + box_name(g, t) + "(" + code + ")", expect)
     let ie = inner_of(expect)
     if tkind(g, ie) == "iface" and implements(g, t, ie): return CT("vu_box_" + box_name(g, ie) + "(" + box_iface(g, code, t, ie) + ")", expect)
@@ -604,7 +604,7 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     if e.kids[0].k == "nil": oi = 1
     let b = bw_begin(&g, e.kids[oi], "")
     if tkind(g, b.ty) != "opt": err(g, e.line, "only optional values can be compared with nil (this is " + tn(b.ty) + ")")
-    if opt_inline(b.ty):
+    if opt_inline(g, b.ty):
       var neg = ""
       if op == "==": neg = "!"
       return bw_end(&g, e.kids[oi], b, "(" + neg + "(" + b.code + ").has)", "Bool")
@@ -1030,7 +1030,7 @@ fn g_opt_else(var g: G, e: Node, expect: Str) -> CT:
   # (an optional kept in place: the value is in it, and nothing is freed)
   var decl = cb + " *" + pv
   var none = "!" + pv
-  if opt_inline(r.ty):
+  if opt_inline(g, r.ty):
     decl = mg(g, r.ty) + " " + pv
     none = "!" + pv + ".has"
     take = pv + ".v"

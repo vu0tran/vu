@@ -678,13 +678,17 @@ fn visit_const(var g: G, items: [Node], idx: Int, consts: {Str: Int}, var state:
   state[idx] = 2
   order.push(idx)
 
+# An optional kept in place (opt_inline): the value, then whether there is one.
+fn opt_def(g: G, t: Str) -> Str:
+  return "struct " + ct(g, t) + " {{ " + ct(g, inner_of(t)) + " v; bool has; }};"
+
 # A field's alignment in C, for laying fields out: 8 for anything holding an Int, Float or pointer, 4 for
 # an Int32 field or an enum's tag, 1 for Bool and Byte. (Only the layout depends on it: fields are
 # always named in the C, so a wrong guess costs bytes, never correctness.)
 fn c_align(g: G, t: Str) -> Int:
   let k = tkind(g, t)
   if k == "bool" or k == "byte" or k == "cap": return 1
-  if k == "opt" and opt_inline(t): return c_align(g, inner_of(t))
+  if k == "opt" and opt_inline(g, t): return c_align(g, inner_of(t))
   if k == "struct":
     var a = 1
     for f in g.structs[t].fields:
@@ -830,8 +834,9 @@ fn build(var g: G, items: [Node]) -> Str:
     out.push("typedef struct T_{k}_" + n + " T_{k}_" + n + ";")
   for t in g.types:
     let tk = tkind(g, t)
-    if tk == "opt" and opt_inline(t):
-      out.push("typedef struct {{ " + ct(g, inner_of(t)) + " v; bool has; }} " + ct(g, t) + ";")
+    if tk == "opt" and opt_inline(g, t):
+      out.push("typedef struct " + ct(g, t) + " " + ct(g, t) + ";")
+      if is_scalar(inner_of(t)): out.push(opt_def(g, t))
     elif tk == "list":
       out.push("typedef struct {{ " + ct(g, inner_of(t)) + " *data; int64_t len, cap; }} " + ct(g, t) + ";")
     elif tk == "shared":
@@ -840,9 +845,24 @@ fn build(var g: G, items: [Node]) -> Str:
     elif tk == "map":
       let m = mg(g, t)
       out.push("typedef struct ME_" + m + " ME_" + m + "; typedef struct {{ ME_" + m + " *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; }} " + m + ";")
+  # Plain-data types first (they contain only each other), each followed by its optional when that's
+  # kept in place, which the other types may hold.
+  var plain_opts: {Str: [Str]} = {}
+  for t in g.types:
+    if tkind(g, t) == "opt" and opt_inline(g, t) and not is_scalar(inner_of(t)):
+      let pk = inner_of(t)
+      if not (pk in plain_opts): plain_opts[pk] = []
+      plain_opts[pk].push(t + "")
+  var tdefs: [Str] = []
   for n in g.struct_order:
+    if is_copy(g, n): tdefs.push(n + "")
+  for n in g.struct_order:
+    if not is_copy(g, n): tdefs.push(n + "")
+  for n in tdefs:
     if n in g.structs:
       out.push("struct T_" + n + " {{ " + field_decls(g, n, g.structs[n].fields) + " }};")
+      if n in plain_opts:
+        for t in plain_opts[n]: out.push(opt_def(g, t))
     else:
       let nv = g.enums[n].variants.len
       for k in 0..nv:
@@ -856,6 +876,8 @@ fn build(var g: G, items: [Node]) -> Str:
       var u = ""
       if parts.len > 0: u = "union {{ " + join(parts, " ") + " }} u; "
       out.push("struct T_" + n + " {{ int32_t tag; " + u + "}};")
+      if n in plain_opts:
+        for t in plain_opts[n]: out.push(opt_def(g, t))
   for t in g.types:
     if tkind(g, t) == "shared":
       # a Shared value: its reference count, then the value, which no one changes until the last handle goes
@@ -965,7 +987,7 @@ fn build(var g: G, items: [Node]) -> Str:
     out.push(box_code(bx, "T_" + bx))
   for t in g.types:
     let tk = tkind(g, t)
-    if tk == "opt" and opt_inline(t): continue
+    if tk == "opt" and opt_inline(g, t): continue
     if tk == "opt": out.push(box_code(box_name(g, inner_of(t)), ct(g, inner_of(t))))
     elif tk == "list": out.push(list_code(mg(g, t), ct(g, t), ct(g, inner_of(t))))
     elif tk == "map":
@@ -1028,7 +1050,7 @@ fn build(var g: G, items: [Node]) -> Str:
       out.push("static void vu_memo_dropv_" + m + "(void *p) {{ vu_sh_" + svm + " *q = (vu_sh_" + svm + " *)p; drop_" + mg(g, "Shared[" + mv + "]") + "(&q); }}")
       out.push("static void drop_" + m + "(vu_memo **p) {{ vu_memo_release(p); }}")
       continue
-    if tk == "opt" and opt_inline(t):
+    if tk == "opt" and opt_inline(g, t):
       out.push("static void drop_" + m + "(" + m + " *p) {{ (void)p; }}")
     elif tk == "opt":
       let it = inner_of(t)

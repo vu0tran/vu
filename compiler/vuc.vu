@@ -2336,16 +2336,22 @@ fn is_copy(g: G, t: Str) -> Bool:
   if k == "enum": return g.enums[t].copy
   return k == "struct" and g.structs[t].copy
 
-# An optional Int, Float, Bool or Byte is kept in place, as the value and whether there is one
-# (O_Int: {v, has}), not as a pointer to a box: a list of them, a field or a result allocates nothing.
-fn opt_inline(t: Str) -> Bool:
+# An optional plain value (Int, Float, Bool, Byte, or a struct or enum of plain data) is kept in place,
+# as the value and whether there is one (O_Int: {v, has}), not as a pointer to a box: a list of them, a
+# field or a result allocates nothing. (Others, which own something, are pointers to nodes: a tree's
+# links stay one word.)
+fn opt_inline(g: G, t: Str) -> Bool:
   if t.len < 2 or t[t.len - 1] != '?': return false
   let i = t[0..t.len - 1]
-  return i == "Int" or i == "Float" or i == "Bool" or i == "Byte"
+  if i == "Int" or i == "Float" or i == "Bool" or i == "Byte": return true
+  let k = tkind(g, i)
+  if k == "struct": return g.structs[i].copy
+  if k == "enum": return g.enums[i].copy
+  return false
 
 fn ct(g: G, t: Str) -> Str:
   let k = tkind(g, t)
-  if k == "opt" and opt_inline(t): return mg(g, t)
+  if k == "opt" and opt_inline(g, t): return mg(g, t)
   if k == "int": return "int64_t"
   if k == "float": return "double"
   if k == "bool": return "bool"
@@ -3395,7 +3401,7 @@ fn csize(g: G, t: Str) -> Int:
   if k == "int" or k == "float": return 8
   if k == "bool" or k == "byte" or k == "cap": return 1
   if k == "str" or k == "list" or k == "fn" or k == "lfn": return 24
-  if k == "opt" and opt_inline(t): return 16
+  if k == "opt" and opt_inline(g, t): return csize(g, inner_of(t)) + 8
   if k == "opt": return 8
   if k == "map": return 48
   if k == "iface": return 16
@@ -3994,9 +4000,9 @@ fn coerce(g: G, code: Str, t: Str, expect: Str, line: Int) -> CT:
   # a value of a type that implements an interface becomes a value of the interface's type
   if tkind(g, expect) == "iface" and implements(g, t, expect): return CT(box_iface(g, code, t, expect), expect)
   if tkind(g, expect) == "opt":
-    if t == "~nil" and opt_inline(expect): return CT("((" + mg(g, expect) + "){{0}})", expect)
+    if t == "~nil" and opt_inline(g, expect): return CT("((" + mg(g, expect) + "){{0}})", expect)
     if t == "~nil": return CT("NULL", expect)
-    if t == inner_of(expect) and opt_inline(expect): return CT("((" + mg(g, expect) + "){{.v = " + code + ", .has = true}})", expect)
+    if t == inner_of(expect) and opt_inline(g, expect): return CT("((" + mg(g, expect) + "){{.v = " + code + ", .has = true}})", expect)
     if t == inner_of(expect): return CT("vu_box_" + box_name(g, t) + "(" + code + ")", expect)
     let ie = inner_of(expect)
     if tkind(g, ie) == "iface" and implements(g, t, ie): return CT("vu_box_" + box_name(g, ie) + "(" + box_iface(g, code, t, ie) + ")", expect)
@@ -4334,7 +4340,7 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     if e.kids[0].k == "nil": oi = 1
     let b = bw_begin(&g, e.kids[oi], "")
     if tkind(g, b.ty) != "opt": err(g, e.line, "only optional values can be compared with nil (this is " + tn(b.ty) + ")")
-    if opt_inline(b.ty):
+    if opt_inline(g, b.ty):
       var neg = ""
       if op == "==": neg = "!"
       return bw_end(&g, e.kids[oi], b, "(" + neg + "(" + b.code + ").has)", "Bool")
@@ -4760,7 +4766,7 @@ fn g_opt_else(var g: G, e: Node, expect: Str) -> CT:
   # (an optional kept in place: the value is in it, and nothing is freed)
   var decl = cb + " *" + pv
   var none = "!" + pv
-  if opt_inline(r.ty):
+  if opt_inline(g, r.ty):
     decl = mg(g, r.ty) + " " + pv
     none = "!" + pv + ".has"
     take = pv + ".v"
@@ -7297,7 +7303,7 @@ fn jenc(g: G, t: Str) -> Str:
     return head + "vu_jcat(o, \"[\", 1); for (int64_t i = 0; i < v->len; i++) {{ if (i) vu_jcat(o, \",\", 1); vu_jenc_" + mg(g, inner_of(t)) + "(o, &v->data[i]); }} vu_jcat(o, \"]\", 1); }}"
   if k == "map":
     return head + "vu_jcat(o, \"{{\", 1); int64_t n = 0; for (int64_t i = 0; i < v->nents; i++) {{ if (!v->ents[i].live) continue; if (n++) vu_jcat(o, \",\", 1); vu_jenc_Str(o, &v->ents[i].key); vu_jcat(o, \":\", 1); vu_jenc_" + mg(g, map_val(t)) + "(o, &v->ents[i].val); }} vu_jcat(o, \"}}\", 1); }}"
-  if k == "opt" and opt_inline(t):
+  if k == "opt" and opt_inline(g, t):
     return head + "if (!v->has) vu_jcat(o, \"null\", 4); else vu_jenc_" + mg(g, inner_of(t)) + "(o, &v->v); }}"
   if k == "opt":
     return head + "if (!*v) vu_jcat(o, \"null\", 4); else vu_jenc_" + mg(g, inner_of(t)) + "(o, *v); }}"
@@ -7345,7 +7351,7 @@ fn jdec(g: G, t: Str) -> Str:
     return head + c + " r = {{0}}; if (!vu_jobj_begin(j)) return false; for (bool first = true;; first = false) {{ vu_str key = {{0}}; int k = vu_jobj_next(j, first, &key); if (k == 0) break; if (k < 0) {{ " + drop_code(g, t, "r") + " return false; }} " + ct(g, vt) + " x = {{0}}; if (!vu_jdec_" + mg(g, vt) + "(j, &x)) {{ vu_jpath(j, (const char *)key.data, key.len, 0); drop_Str(&key); " + drop_code(g, t, "r") + " return false; }} vu_mtake_" + m + "(&r, &key, x, 0); }} *out = r; return true; }}"
   if k == "opt":
     let it = inner_of(t)
-    if opt_inline(t): return head + "if (vu_jnull(j)) {{ *out = (" + c + "){{0}}; return true; }} " + ct(g, it) + " x = {{0}}; if (!vu_jdec_" + mg(g, it) + "(j, &x)) return false; *out = (" + c + "){{.v = x, .has = true}}; return true; }}"
+    if opt_inline(g, t): return head + "if (vu_jnull(j)) {{ *out = (" + c + "){{0}}; return true; }} " + ct(g, it) + " x = {{0}}; if (!vu_jdec_" + mg(g, it) + "(j, &x)) return false; *out = (" + c + "){{.v = x, .has = true}}; return true; }}"
     return head + "if (vu_jnull(j)) {{ *out = NULL; return true; }} " + ct(g, it) + " x = {{0}}; if (!vu_jdec_" + mg(g, it) + "(j, &x)) return false; *out = vu_box_" + box_name(g, it) + "(x); return true; }}"
   if k == "struct":
     let fs = g.structs[t].fields
@@ -8481,7 +8487,7 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
   let t = r.ty
   if tkind(g, t) != "opt": err(g, n.line, "'if " + n.name + " = ...' needs an optional value (T?), but this is " + tn(t))
   var subj = ""
-  let inl = opt_inline(t)
+  let inl = opt_inline(g, t)
   if not r.p.ok:
     let cname = tmp(&g)
     let hv = new_var(&g, "$", t, cname, "local", false, false, n.line)
@@ -10255,13 +10261,17 @@ fn visit_const(var g: G, items: [Node], idx: Int, consts: {Str: Int}, var state:
   state[idx] = 2
   order.push(idx)
 
+# An optional kept in place (opt_inline): the value, then whether there is one.
+fn opt_def(g: G, t: Str) -> Str:
+  return "struct " + ct(g, t) + " {{ " + ct(g, inner_of(t)) + " v; bool has; }};"
+
 # A field's alignment in C, for laying fields out: 8 for anything holding an Int, Float or pointer, 4 for
 # an Int32 field or an enum's tag, 1 for Bool and Byte. (Only the layout depends on it: fields are
 # always named in the C, so a wrong guess costs bytes, never correctness.)
 fn c_align(g: G, t: Str) -> Int:
   let k = tkind(g, t)
   if k == "bool" or k == "byte" or k == "cap": return 1
-  if k == "opt" and opt_inline(t): return c_align(g, inner_of(t))
+  if k == "opt" and opt_inline(g, t): return c_align(g, inner_of(t))
   if k == "struct":
     var a = 1
     for f in g.structs[t].fields:
@@ -10407,8 +10417,9 @@ fn build(var g: G, items: [Node]) -> Str:
     out.push("typedef struct T_{k}_" + n + " T_{k}_" + n + ";")
   for t in g.types:
     let tk = tkind(g, t)
-    if tk == "opt" and opt_inline(t):
-      out.push("typedef struct {{ " + ct(g, inner_of(t)) + " v; bool has; }} " + ct(g, t) + ";")
+    if tk == "opt" and opt_inline(g, t):
+      out.push("typedef struct " + ct(g, t) + " " + ct(g, t) + ";")
+      if is_scalar(inner_of(t)): out.push(opt_def(g, t))
     elif tk == "list":
       out.push("typedef struct {{ " + ct(g, inner_of(t)) + " *data; int64_t len, cap; }} " + ct(g, t) + ";")
     elif tk == "shared":
@@ -10417,9 +10428,24 @@ fn build(var g: G, items: [Node]) -> Str:
     elif tk == "map":
       let m = mg(g, t)
       out.push("typedef struct ME_" + m + " ME_" + m + "; typedef struct {{ ME_" + m + " *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; }} " + m + ";")
+  # Plain-data types first (they contain only each other), each followed by its optional when that's
+  # kept in place, which the other types may hold.
+  var plain_opts: {Str: [Str]} = {}
+  for t in g.types:
+    if tkind(g, t) == "opt" and opt_inline(g, t) and not is_scalar(inner_of(t)):
+      let pk = inner_of(t)
+      if not (pk in plain_opts): plain_opts[pk] = []
+      plain_opts[pk].push(t + "")
+  var tdefs: [Str] = []
   for n in g.struct_order:
+    if is_copy(g, n): tdefs.push(n + "")
+  for n in g.struct_order:
+    if not is_copy(g, n): tdefs.push(n + "")
+  for n in tdefs:
     if n in g.structs:
       out.push("struct T_" + n + " {{ " + field_decls(g, n, g.structs[n].fields) + " }};")
+      if n in plain_opts:
+        for t in plain_opts[n]: out.push(opt_def(g, t))
     else:
       let nv = g.enums[n].variants.len
       for k in 0..nv:
@@ -10433,6 +10459,8 @@ fn build(var g: G, items: [Node]) -> Str:
       var u = ""
       if parts.len > 0: u = "union {{ " + join(parts, " ") + " }} u; "
       out.push("struct T_" + n + " {{ int32_t tag; " + u + "}};")
+      if n in plain_opts:
+        for t in plain_opts[n]: out.push(opt_def(g, t))
   for t in g.types:
     if tkind(g, t) == "shared":
       # a Shared value: its reference count, then the value, which no one changes until the last handle goes
@@ -10542,7 +10570,7 @@ fn build(var g: G, items: [Node]) -> Str:
     out.push(box_code(bx, "T_" + bx))
   for t in g.types:
     let tk = tkind(g, t)
-    if tk == "opt" and opt_inline(t): continue
+    if tk == "opt" and opt_inline(g, t): continue
     if tk == "opt": out.push(box_code(box_name(g, inner_of(t)), ct(g, inner_of(t))))
     elif tk == "list": out.push(list_code(mg(g, t), ct(g, t), ct(g, inner_of(t))))
     elif tk == "map":
@@ -10605,7 +10633,7 @@ fn build(var g: G, items: [Node]) -> Str:
       out.push("static void vu_memo_dropv_" + m + "(void *p) {{ vu_sh_" + svm + " *q = (vu_sh_" + svm + " *)p; drop_" + mg(g, "Shared[" + mv + "]") + "(&q); }}")
       out.push("static void drop_" + m + "(vu_memo **p) {{ vu_memo_release(p); }}")
       continue
-    if tk == "opt" and opt_inline(t):
+    if tk == "opt" and opt_inline(g, t):
       out.push("static void drop_" + m + "(" + m + " *p) {{ (void)p; }}")
     elif tk == "opt":
       let it = inner_of(t)

@@ -931,7 +931,7 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
   let t = r.ty
   if tkind(g, t) != "opt": err(g, n.line, "'if " + n.name + " = ...' needs an optional value (T?), but this is " + tn(t))
   var subj = ""
-  let inl = opt_inline(t)
+  let inl = opt_inline(g, t)
   if not r.p.ok:
     let cname = tmp(&g)
     let hv = new_var(&g, "$", t, cname, "local", false, false, n.line)

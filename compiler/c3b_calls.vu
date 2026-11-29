@@ -1736,7 +1736,7 @@ fn jenc(g: G, t: Str) -> Str:
     return head + "vu_jcat(o, \"[\", 1); for (int64_t i = 0; i < v->len; i++) {{ if (i) vu_jcat(o, \",\", 1); vu_jenc_" + mg(g, inner_of(t)) + "(o, &v->data[i]); }} vu_jcat(o, \"]\", 1); }}"
   if k == "map":
     return head + "vu_jcat(o, \"{{\", 1); int64_t n = 0; for (int64_t i = 0; i < v->nents; i++) {{ if (!v->ents[i].live) continue; if (n++) vu_jcat(o, \",\", 1); vu_jenc_Str(o, &v->ents[i].key); vu_jcat(o, \":\", 1); vu_jenc_" + mg(g, map_val(t)) + "(o, &v->ents[i].val); }} vu_jcat(o, \"}}\", 1); }}"
-  if k == "opt" and opt_inline(t):
+  if k == "opt" and opt_inline(g, t):
     return head + "if (!v->has) vu_jcat(o, \"null\", 4); else vu_jenc_" + mg(g, inner_of(t)) + "(o, &v->v); }}"
   if k == "opt":
     return head + "if (!*v) vu_jcat(o, \"null\", 4); else vu_jenc_" + mg(g, inner_of(t)) + "(o, *v); }}"
@@ -1784,7 +1784,7 @@ fn jdec(g: G, t: Str) -> Str:
     return head + c + " r = {{0}}; if (!vu_jobj_begin(j)) return false; for (bool first = true;; first = false) {{ vu_str key = {{0}}; int k = vu_jobj_next(j, first, &key); if (k == 0) break; if (k < 0) {{ " + drop_code(g, t, "r") + " return false; }} " + ct(g, vt) + " x = {{0}}; if (!vu_jdec_" + mg(g, vt) + "(j, &x)) {{ vu_jpath(j, (const char *)key.data, key.len, 0); drop_Str(&key); " + drop_code(g, t, "r") + " return false; }} vu_mtake_" + m + "(&r, &key, x, 0); }} *out = r; return true; }}"
   if k == "opt":
     let it = inner_of(t)
-    if opt_inline(t): return head + "if (vu_jnull(j)) {{ *out = (" + c + "){{0}}; return true; }} " + ct(g, it) + " x = {{0}}; if (!vu_jdec_" + mg(g, it) + "(j, &x)) return false; *out = (" + c + "){{.v = x, .has = true}}; return true; }}"
+    if opt_inline(g, t): return head + "if (vu_jnull(j)) {{ *out = (" + c + "){{0}}; return true; }} " + ct(g, it) + " x = {{0}}; if (!vu_jdec_" + mg(g, it) + "(j, &x)) return false; *out = (" + c + "){{.v = x, .has = true}}; return true; }}"
     return head + "if (vu_jnull(j)) {{ *out = NULL; return true; }} " + ct(g, it) + " x = {{0}}; if (!vu_jdec_" + mg(g, it) + "(j, &x)) return false; *out = vu_box_" + box_name(g, it) + "(x); return true; }}"
   if k == "struct":
     let fs = g.structs[t].fields
