@@ -66,7 +66,9 @@ case "$tool" in
       for g in gcc-15 gcc-14 gcc-13; do command -v "$g" >/dev/null 2>&1 && { export CC="$g"; break; }; done
       echo "build.sh: vsc on macOS with CC=${CC:-cc}"
     fi
-    ./vu build --release $static shellcheck/vsc.vu -o "$out/vsc"
+    # profile-guided, trained on checking tests/*.sh: the repository's other scripts then take 12.5%
+    # fewer instructions (CHANGELOG.md, "vu build --pgo")
+    ./vu build $static shellcheck/vsc.vu -o "$out/vsc" --pgo "$root/tests/*.sh"
     name="vsc-v$v.$scname"; folder="vsc-v$v"; readme=shellcheck/README.md; alias=shellcheck; ext=tar.xz ;;
   vjq)
     # profile-guided, trained on jq's own jq.test: man.test then runs 26% fewer instructions, `.` on

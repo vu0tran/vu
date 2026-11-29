@@ -3578,4 +3578,7 @@ vjq is released profile-guided too, trained on jq's jq.test: man.test 7.44 -> 5.
 0.41 s; `.` on 22 MB of generated JSON 4.47 -> 3.59 G (-19.7%), 0.35 -> 0.30 s; a select and join over
 it -13.8%; the five suites' results the same, and the packaged binary passes smoke.sh. Its build
 takes 17 s against 6 s.
+vsc too, trained on checking tests/*.sh (macOS: Homebrew's gcc-14, as its release build uses): the
+other scripts in the repository 0.264 -> 0.231 G (-12.5%), same output; smoke.sh passes. Its build
+takes 92 s against 9 s for the split one.
 
