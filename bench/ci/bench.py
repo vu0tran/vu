@@ -41,7 +41,8 @@ def perf_ok():
 COUNTER = a.counter
 if COUNTER == "auto":
     COUNTER = "perf" if perf_ok() else ("cachegrind" if shutil.which("valgrind") else "none")
-print(f"counter: {COUNTER}", flush=True)
+CNAME = COUNTER + (" (on x86-64-v3 builds)" if COUNTER == "cachegrind" and os.uname().machine == "x86_64" else "")
+print(f"counter: {CNAME}", flush=True)
 
 def count(cmd, stdin):
     """instructions retired by cmd (user space), or None"""
@@ -84,27 +85,44 @@ def measure(suite, name, bins, args, stdin=None):
             w, _ = wall([b] + args + extra, stdin)
             times[label].append(w)
     for label, b, extra in bins:
-        ins = count([b] + args + extra, stdin)
+        cb = b + "_cg" if os.path.exists(b + "_cg") else b
+        ins = count([cb] + args + extra, stdin)
         r = {"suite": suite, "name": name, "bin": label, "args": " ".join(args + extra), "same_output": same[label],
-             "wall_median": statistics.median(times[label]), "instructions": ins, "counter": COUNTER}
+             "wall_median": statistics.median(times[label]), "instructions": ins, "counter": CNAME}
         results.append(r)
         i = f"{ins/1e9:8.3f}G" if ins else "       ?"
-        print(f"  {suite:6s} {name:14s} {label:10s} {r['wall_median']:7.3f}s  {i} ({COUNTER})  {'ok' if same[label] else 'OUTPUT DIFFERS'}", flush=True)
+        print(f"  {suite:6s} {name:14s} {label:10s} {r['wall_median']:7.3f}s  {i} ({CNAME})  {'ok' if same[label] else 'OUTPUT DIFFERS'}", flush=True)
 
-def vu_build(src, out):
-    p = sh([VU, "build", src, "-o", out])
+# Valgrind can't run every instruction -march=native picks (AVX-512 on CI's x86 runners: SIGILL), so
+# with cachegrind each program is built a second time for x86-64-v3 (AVX2), and that copy is counted.
+PORT = "x86-64-v3" if os.uname().machine == "x86_64" else ""
+def both(build, src, out):
+    if not build(src, out, False): return False
+    if COUNTER == "cachegrind" and PORT: build(src, out + "_cg", True)
+    return True
+
+def _vu(src, out, port):
+    env = dict(os.environ)
+    if port: env["VU_MARCH"] = PORT
+    p = sh([VU, "build", src, "-o", out], env=env)
     if p.returncode != 0: print(p.stderr.decode(errors="replace")[-800:]); return False
     return True
 
-def rs_build(src, out):
-    p = sh(["rustc"] + RFLAGS + [src, "-o", out])
+def _rs(src, out, port):
+    fl = RFLAGS if not port else [x if x != "target-cpu=native" else "target-cpu=" + PORT for x in RFLAGS]
+    p = sh(["rustc"] + fl + [src, "-o", out])
     if p.returncode != 0: print(p.stderr.decode(errors="replace")[-800:]); return False
     return True
 
-def c_build(src, out, extra=()):
-    p = sh(["gcc"] + CFLAGS + list(extra) + [src, "-o", out, "-lm"])
+def _c(src, out, port):
+    fl = CFLAGS if not port else ["-O3", "-march=" + PORT]
+    p = sh(["gcc"] + fl + [src, "-o", out, "-lm"])
     if p.returncode != 0: print(p.stderr.decode(errors="replace")[-800:]); return False
     return True
+
+def vu_build(src, out): return both(_vu, src, out)
+def rs_build(src, out): return both(_rs, src, out)
+def c_build(src, out): return both(_c, src, out)
 
 def suite_bench():
     b = os.path.join(SRC, "bench")
@@ -188,7 +206,7 @@ for s in a.suites or list(SUITES):
     SUITES[s]()
 json.dump(results, open(a.json, "w"), indent=1)
 # a markdown summary (GitHub's step summary when set)
-lines = [f"counter: **{COUNTER}** (instructions retired, user space); wall: median of {a.runs} alternated runs on a shared runner", "",
+lines = [f"counter: **{CNAME}** (instructions retired, user space); wall: median of {a.runs} alternated runs on a shared runner", "",
          "| suite | benchmark | binary | wall (s) | instructions | output |", "|---|---|---|---|---|---|"]
 for r in results:
     i = f"{r['instructions']/1e9:.3f}G" if r["instructions"] else "?"
