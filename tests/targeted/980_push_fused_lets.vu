@@ -1,0 +1,31 @@
+# attack: fused pushes after lets (let f = float(i), a struct built from them), a loop whose lets read another list, a struct list, and one that overflows in a let partway (nothing pushed after it may show)
+# expect: panic integer overflow
+type P:
+  x, y: Float
+  k: Int
+
+fn main():
+  var ps: [P] = []
+  for i in 0..100:
+    let f = float(i)
+    let k = i * i
+    ps.push(P(f, f * 0.5, k - 7))
+  let src = [3, 1, 4, 1, 5, 9, 2, 6]
+  var ys: [Int] = [100]
+  for i in 0..src.len:
+    let a = src[i]
+    let b = src[(i + 1) % src.len]
+    ys.push(a * 10 + b)
+  var t = 0.0
+  var u = 0
+  for p in ps:
+    t += p.x + p.y
+    u += p.k
+  var v = 0
+  for y in ys: v = v * 7 + y
+  print("{ps.len} {t} {u} {ys.len} {v}")
+  var zs: [Int] = []
+  for i in 0..10:
+    let big = 4611686018427387904 * (i - 4)
+    zs.push(big)
+  print("unreachable {zs.len}")

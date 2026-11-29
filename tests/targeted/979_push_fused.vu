@@ -1,0 +1,27 @@
+# attack: for i in a..b: xs.push(e) makes room once and stores in place: lists that already hold elements, var parameters, empty and negative ranges, Byte and Float lists, values from another list, many small fills (growth must stay doubling), a push that stops the program partway
+# expect: panic index 10 out of bounds for a list of length 10
+fn fill(var xs: [Int], a: Int, b: Int):
+  for i in a..b: xs.push(i * i - 3)
+
+fn main():
+  var xs = [7, 8]
+  fill(&xs, 0, 5)
+  fill(&xs, 5, 5)
+  fill(&xs, 3, -2)
+  fill(&xs, -3, 0)
+  var bs: [Byte] = []
+  let text = "hello, world"
+  for i in 0..text.len: bs.push(text[i])
+  var fs: [Float] = [0.5]
+  for i in 0..4: fs.push(float(i) / 4.0)
+  var big: [Int] = []
+  for r in 0..2000:
+    for i in 0..7: big.push(r * 7 + i)
+  var s = 0
+  for x in big: s += x
+  var out = "{xs.len} {xs[0]} {xs[2]} {xs[6]} {xs[xs.len - 1]} {bs.len} {bs[4]} {fs.len} {fs[4]} {big.len} {s}"
+  print(out)
+  let src = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+  var ys: [Int] = []
+  for i in 0..12: ys.push(src[i] * 2)
+  print("unreachable {ys.len}")

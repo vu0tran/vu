@@ -615,6 +615,10 @@ fn push(var g: G, e: Node) -> CT:
   write_check(&g, p, e.line, false)
   let code = value(&g, e.kids[1].kids[0], inner_of(p.ty)).code
   let tv = tmp(&g)
+  let fused = g.plain_idx.get(e.id, "")
+  if fused.startswith("^"):
+    # (a push the loop around it made room for: stored in place, push_fusable in c4_stmt.vu)
+    return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; " + fused[1..fused.len] + " = " + tv + "; }})", "~void")
   return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; vu_push_" + mg(g, p.ty) + "(&" + p.code + ", " + tv + "); }})", "~void")
 
 # Indexes are evaluated while other parts of the statement may point into the same list, so an index

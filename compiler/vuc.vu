@@ -6301,6 +6301,10 @@ fn push(var g: G, e: Node) -> CT:
   write_check(&g, p, e.line, false)
   let code = value(&g, e.kids[1].kids[0], inner_of(p.ty)).code
   let tv = tmp(&g)
+  let fused = g.plain_idx.get(e.id, "")
+  if fused.startswith("^"):
+    # (a push the loop around it made room for: stored in place, push_fusable in c4_stmt.vu)
+    return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; " + fused[1..fused.len] + " = " + tv + "; }})", "~void")
   return CT("({{ " + ct(g, inner_of(p.ty)) + " " + tv + " = " + code + "; vu_push_" + mg(g, p.ty) + "(&" + p.code + ", " + tv + "); }})", "~void")
 
 # Indexes are evaluated while other parts of the statement may point into the same list, so an index
@@ -9261,7 +9265,31 @@ fn s_range(var g: G, n: Node) -> Bool:
     if not n.flag and step == "1" and n.kids[0].k == "int" and n.kids[1].k == "int":
       let trips = n.kids[1].ival - n.kids[0].ival
       if trips >= 2 and trips <= 16 and node_count(body, 0) <= 60: header = "_Pragma(\"GCC unroll 16\") " + header
-    div = versioned(&g, n, header, cn, ta, tb, step, before, &lp)
+    let fl = push_fusable(g, n)
+    if fl != "" and not n.flag and step == "1":
+      # for i in a..b: xs.push(e), xs not otherwise named: room for every element made once, and each
+      # stored in place (the C compiler can then copy or vectorize it); for more than 2^32 passes the
+      # ordinary loop (it would run out of memory where the ordinary one might first stop otherwise)
+      let lv = var_lv(g, lookup(g, fl))
+      let lt = g.vars[lookup(g, fl)].ty + ""
+      let trips = tmp(&g)
+      let dv = tmp(&g)
+      emit(&g, "uint64_t " + trips + " = " + ta + " < " + tb + " ? (uint64_t)" + tb + " - (uint64_t)" + ta + " : 0;")
+      open(&g, "if (" + trips + " <= 4294967296u) {{")
+      emit(&g, "if ((uint64_t)((" + lv + ").cap - (" + lv + ").len) < " + trips + ") vu_reserve_" + mg(g, lt) + "(&" + lv + ", (int64_t)" + trips + " > (" + lv + ").cap ? (int64_t)" + trips + " : (" + lv + ").cap, {n.line});")
+      emit(&g, ct(g, inner_of(lt)) + " *" + dv + " = (" + lv + ").data + (" + lv + ").len;")
+      let pb = n.kids[n.kids.len - 1]
+      let pid = pb.kids[pb.kids.len - 1].kids[0].id
+      g.plain_idx[pid] = "^" + dv + "[" + cn + " - " + ta + "]"
+      versioned(&g, n, header, cn, ta, tb, step, before, &lp)
+      g.plain_idx.remove(pid)
+      emit(&g, "(" + lv + ").len += (int64_t)" + trips + ";")
+      close(&g)
+      restore(&g, before)
+      open(&g, "else {{")
+      div = versioned(&g, n, header, cn, ta, tb, step, before, &lp)
+      close(&g)
+    else: div = versioned(&g, n, header, cn, ta, tb, step, before, &lp)
   close(&g)
   let ends = ends_of(g, div, lp.cont)
   loop_check(&g, before, ends)
@@ -10550,6 +10578,34 @@ fn plain_on(var g: G, plan: VPlan):
 
 fn plain_off(var g: G, plan: VPlan):
   for id, c in plan.ids: g.plain_idx.remove(id)
+
+# The list a range loop's body only pushes to (for i in a..b: xs.push(e)), or "": the body is that
+# statement, after at most three lets; neither names xs; xs is a list of plain values.
+fn push_fusable(g: G, n: Node) -> Str:
+  let b = n.kids[n.kids.len - 1]
+  if n.is_par or b.kids.len == 0 or b.kids.len > 4: return ""
+  let last = b.kids.len - 1
+  if b.kids[last].k != "exprstmt" or b.kids[last].kids.len != 1: return ""
+  let c = b.kids[last].kids[0]
+  if c.k != "call" or c.kids.len != 2 or c.kids[0].k != "field" or c.kids[0].name != "push": return ""
+  if c.kids[0].kids.len != 1 or c.kids[0].kids[0].k != "name" or c.kids[1].flag or c.kids[1].kids.len != 1: return ""
+  let x = c.kids[0].kids[0].name
+  let v = lookup(g, x)
+  if v < 0 or tkind(g, g.vars[v].ty) != "list" or not is_copy(g, inner_of(g.vars[v].ty)): return ""
+  if has_frozen(g, v, "part") or g.vars[v].frozen.len > 0: return ""
+  # (and nothing that could leave the loop early: a ? would return with pushed elements uncounted)
+  if names_node(c.kids[1], x) or ef_bad(c.kids[1]) or has_kind(c.kids[1], "try") or has_kind(c.kids[1], "lambda"): return ""
+  # (lets may come first: let f = float(i) then xs.push(P(f, f * 0.5)))
+  for i in 0..last:
+    let st = b.kids[i]
+    if st.k != "let" or st.flag or names_node(st, x) or ef_bad(st) or has_kind(st, "try") or has_kind(st, "lambda"): return ""
+  return x + ""
+
+fn has_kind(e: Node, k: Str) -> Bool:
+  if e.k == k: return true
+  for c in e.kids:
+    if has_kind(c, k): return true
+  return false
 
 # Generates the range loop n (its bounds already in ta and tb), in as many copies as help (see above).
 fn versioned(var g: G, n: Node, header: Str, cn: Str, ta: Str, tb: Str, step: Str, before: Snap, var lp: Loop) -> Bool:
