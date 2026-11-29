@@ -4347,3 +4347,18 @@ the pool, `vu_par_n`, `vu_par_inside`, `VU_PAR_TOPP`, and the pool (`vu_par_run`
 `vu_par_worker`, `vu_par_start`) just before `vu_guard_init`; in rt/tasks.c and rt/ffi.c, `vu_in_par()`
 reads `vu_par_inside` for the pool. In c4_stmt.vu only the par branch of s_range; in c5_build.vu the
 OpenMP flags only for `VU_PAR_OMP=1` (else `-pthread`).
+
+### gcc or clang on Linux, with speed-design's thread pool
+
+Rerun of bench/cflags_sets.py after merging speed-design (par loops on Vu's own pool, no OpenMP), par
+programs built as vu build builds them (-pthread) and run at 1, 2 and 4 threads, clang on x86 with
+ordered reductions; gcc 13.3 and clang 18.1, median of 5, outputs equal, perf on both runners
+(Neoverse-N2 and Xeon 6975P). The geometric mean of clang's time over gcc's: 0.974 on ARM64 over 36
+programs, 0.970 on x86-64 over 34. The pool removed clang's par-loop collapse: soa_par at 4 threads
+-3.2% (ARM) and -4.7% (x86) against +129% and +683% with OpenMP; spectral-norm and par_map within 3%
+either way. clang still loses every recursive allocation program by 40-58% (binary-trees, bt, btp,
+llist: its 18.1 doesn't inline the recursion, and the drop twins don't help it) and mandelbrot on x86 at
+one thread (+33%); it wins n-body (-25% / -13%), csv (-18% / -22%), hof2 (-36% / -23%), soa2 and soa3
+(-35% / -17%), strbuild2 (-29% / -35%), grid (-18% / -49%), rays (-17%). A 3% mean with 40-50%
+losses on the allocation benchmarks: gcc stays the default on Linux, on both machines.
+
