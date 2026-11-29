@@ -558,9 +558,10 @@ let squares = {1: 1, 2: 4, 3: 9}
   that isn't used again in its block is moved into the map instead of copied.
 - Iteration follows insertion order, like Python, so output is deterministic.
 - Hashing is keyed with a random key per run, so input that an attacker controls can't be
-  chosen to collide (hash flooding): a keyed multiply-mix for Int keys (as Go's maps hash
-  integers) and for strings, and a map whose inserts start probing far (keys chosen to collide,
-  or very bad luck) hashes its strings again with SipHash from then on.
+  chosen to collide (hash flooding): Int keys with one keyed multiplication (Fibonacci hashing,
+  so runs of keys spread evenly), strings with a keyed multiply-mix, and a map whose inserts
+  start probing far (keys chosen to collide, or very bad luck) hashes its keys again from then
+  on, Ints with a stronger keyed mix (as Go's maps hash integers), strings with SipHash.
 - While a loop or binding borrows a map, the map can't be changed. In `for k, var v in m`
   the loop has exclusive access: values change only through `v`, and keys never change.
 - A key built by an expression (`m["k{i}"] = v`, `m[s[0..2]]`) works for inserting and for
@@ -1164,6 +1165,8 @@ xs.sort()                               # in place; xs.sort(reverse: true)
 xs.sort(by: fn(a, b) => a.n > b.n)     # any element type: by says whether a goes first (stable)
 xs.sort(key: fn(p) => p.age)            # by what the function gives for each (Int, Float, Byte, Bool or Str)
 xs.swap(i, j)                           # exchange two elements in place
+xs.sift_up(i, by: f)                    # heap moves (std heap uses them): xs[i] up while f(it, parent);
+xs.sift_down(i, by: f)                  # down below the children f puts before it
 let lo = min(xs)                        # min/max of a list, or of two or more numbers: max(a, b, c)
 if 3 in xs: ...                         # whether an element == 3 (lists of Int, Float, Byte, Bool, Str)
 ```

@@ -652,7 +652,7 @@ fn mutated_roots(var g: G, e: Node, var out: {Int: Bool}):
     target = root_name_node(e.kids[0])
   elif e.k == "call" and e.kids[0].k == "field":
     let m = e.kids[0].name
-    if m == "push" or m == "remove" or m == "reserve" or m == "pop" or m == "truncate" or m == "copy_within" or m == "take_str" or m == "sort" or m == "swap": target = root_name_node(e.kids[0].kids[0])
+    if m == "push" or m == "remove" or m == "reserve" or m == "pop" or m == "truncate" or m == "copy_within" or m == "take_str" or m == "sort" or m == "swap" or m == "sift_up" or m == "sift_down": target = root_name_node(e.kids[0].kids[0])
     # a method whose first parameter is var changes its receiver
     if target == "":
       if mc = method_call(&g, e):
@@ -1555,6 +1555,40 @@ fn sort_by(var g: G, e: Node, p: Place, by_at: Int) -> CT:
   if by_value(g, et): deref = "*"
   return CT("({{ vu_fn " + fv + " = " + r.code + "; VU_SORT_BY(" + ct(g, et) + ", (" + p.code + ").data, (" + p.code + ").len, " + rev + ", vu_call_" + mg(g, ft) + ", " + fv + ", " + deref + ");" + drop + " }})", "~void")
 
+# xs.sift_up(i, by: f) and xs.sift_down(i, by: f): the moves of a heap kept in xs (std/heap.vu), where
+# by says whether a goes before b. sift_up moves the element at i up while it goes before its parent;
+# sift_down moves it down below the children that go before it. Written out per call (VU_SIFT_UP,
+# VU_SIFT_DOWN) so the comparison inlines, with the element held aside and the others moved into its
+# place one at a time instead of swapped.
+fn sift_method(var g: G, e: Node, up: Bool) -> CT:
+  var nm = "sift_down"
+  if up: nm = "sift_up"
+  if nargs_of(e) != 2 or e.kids[1].flag or not e.kids[2].flag or e.kids[2].name != "by":
+    err(g, e.line, "." + nm + "(i, by: f) takes an index and by: fn(a, b) -> Bool (whether a goes before b)")
+  let p = place(&g, e.kids[0].kids[0])
+  if not p.ok or tkind(g, p.ty) != "list": err(g, e.line, "." + nm + "() works on a list stored in a variable")
+  write_check(&g, p, e.line, false)
+  pure_index(&g, e.kids[1].kids[0])
+  let iv = value(&g, e.kids[1].kids[0], "Int")
+  if iv.ty != "Int": err(g, e.line, "." + nm + "(i, by: f) takes an Int index, not " + tn(iv.ty))
+  let et = inner_of(p.ty)
+  let ft = fn_type(&g, [et, et], "Bool", false)
+  let fe = e.kids[2].kids[0]
+  # the comparison runs while the list is being rearranged, so it can't see the list
+  let root = root_name_node(e.kids[0].kids[0])
+  if root != "" and mentions_name(fe, root): err(g, fe.line, "the comparison given to " + root + "." + nm + "(by: ...) can't use " + root + " itself: it's being rearranged while the comparison runs")
+  let r = gen(&g, fe, ft)
+  if owned_fn(r.ty) != ft: err(g, fe.line, "by: takes a " + tn(ft) + " (whether a goes before b), not " + tn(r.ty))
+  let fv = tmp(&g)
+  let ix = tmp(&g)
+  var drop = ""
+  if not r.p.ok and tkind(g, r.ty) == "fn": drop = " vu_fn_drop(&" + fv + ");"
+  var deref = ""
+  if by_value(g, et): deref = "*"
+  var mac = "VU_SIFT_DOWN"
+  if up: mac = "VU_SIFT_UP"
+  return CT("({{ int64_t " + ix + " = " + iv.code + "; vu_fn " + fv + " = " + r.code + "; " + mac + "(" + ct(g, et) + ", &" + p.code + ", " + ix + ", vu_call_" + mg(g, ft) + ", " + fv + ", " + deref + ", {e.line});" + drop + " }})", "~void")
+
 # xs.sort(key: fn(x) => x.age): sorted by what the function gives for each element (an Int, Float,
 # Byte, Bool or Str), stable, any element type; reverse: true as well. The key is computed once for
 # each element (vu_sort_key_num and vu_sort_key_str in the runtime).
@@ -1935,7 +1969,7 @@ fn jenc(g: G, t: Str) -> Str:
   if k == "list":
     return head + "vu_jcat(o, \"[\", 1); for (int64_t i = 0; i < v->len; i++) {{ if (i) vu_jcat(o, \",\", 1); vu_jenc_" + mg(g, inner_of(t)) + "(o, &v->data[i]); }} vu_jcat(o, \"]\", 1); }}"
   if k == "map":
-    return head + "vu_jcat(o, \"{{\", 1); int64_t n = 0; for (int64_t i = 0; i < v->nents; i++) {{ if (!vu_mlive_" + mg(g, t) + "(&v->ents[i])) continue; if (n++) vu_jcat(o, \",\", 1); vu_jenc_Str(o, &v->ents[i].key); vu_jcat(o, \":\", 1); vu_jenc_" + mg(g, map_val(t)) + "(o, &v->ents[i].val); }} vu_jcat(o, \"}}\", 1); }}"
+    return head + "vu_jcat(o, \"{{\", 1); int64_t n = 0; for (int64_t i = 0; i < v->nents; i++) {{ const ME_" + mg(g, t) + " *e = vu_ment_" + mg(g, t) + "(v, i); if (!e) continue; if (n++) vu_jcat(o, \",\", 1); vu_jenc_Str(o, &e->key); vu_jcat(o, \":\", 1); vu_jenc_" + mg(g, map_val(t)) + "(o, &e->val); }} vu_jcat(o, \"}}\", 1); }}"
   if k == "opt" and opt_inline(g, t):
     return head + "if (!v->has) vu_jcat(o, \"null\", 4); else vu_jenc_" + mg(g, inner_of(t)) + "(o, &v->v); }}"
   if k == "opt":

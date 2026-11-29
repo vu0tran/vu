@@ -56,6 +56,10 @@ fn place_at(var g: G, e: Node) -> Place:
     if tkind(g, b.ty) == "map":
       let kr = key_ref(&g, e.kids[1], map_key(b.ty), e.line)
       if kr == "": return no_place()
+      if e.kids[0].k == "name" and e.kids[1].k == "name" and g.known_ents.len > 0:
+        let want = "{b.root}|" + e.kids[1].name + "|"
+        for ke in g.known_ents:
+          if ke.startswith(want): return Place(true, b.root, "((" + b.code + ").ents[" + ke[want.len..ke.len] + "].val)", map_val(b.ty), false, b.ro)
       return Place(true, b.root, "(*vu_mget_" + mg(g, b.ty) + "(&" + b.code + ", " + kr + ", {e.line}))", map_val(b.ty), false, b.ro)
     if tkind(g, b.ty) != "list":
       err(g, e.line, "can't index a " + tn(b.ty) + "; only lists, strings and maps can be indexed")
@@ -1229,7 +1233,7 @@ fn builtin_type_msg(n: Str) -> Str:
 # Whether name is one of the built-in methods of values of kind kd (those come first).
 fn builtin_method(kd: Str, name: Str) -> Bool:
   if kd == "str": return is_str_method(name) or name == "reserve" or name == "read_le" or name == "read_be"
-  if kd == "list": return name == "push" or name == "reserve" or name == "pop" or name == "truncate" or name == "copy_within" or name == "take_str" or name == "read_le" or name == "read_be" or name == "sort" or name == "swap"
+  if kd == "list": return name == "push" or name == "reserve" or name == "pop" or name == "truncate" or name == "copy_within" or name == "take_str" or name == "read_le" or name == "read_be" or name == "sort" or name == "swap" or name == "sift_up" or name == "sift_down"
   if kd == "map": return name == "get" or name == "remove"
   return false
 
@@ -1319,6 +1323,9 @@ fn g_call(var g: G, e: Node, expect: Str) -> CT:
     if fname == "read_le" or fname == "read_be": return read_int_call(&g, e, fname)
     if is_str_method(fname): return str_method(&g, e)
     if fname == "sort": return sort_method(&g, e)
+    if fname == "sift_up" or fname == "sift_down":
+      let sft = probe_type(&g, f.kids[0])
+      if tkind(g, sft) == "list": return sift_method(&g, e, fname == "sift_up")
     var recv_ty = ""
     if fname == "share": recv_ty = probe_type(&g, f.kids[0])
     if fname == "share" and tkind(g, recv_ty) == "shared":

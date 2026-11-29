@@ -1,0 +1,32 @@
+# attack: Int-key maps are a SwissTable of buckets with an order list; a sliding window (remove the oldest, add a new key) that fills the table with removed buckets, Byte and Bool keys, negative and huge keys, re-adding removed keys and order after each rebuild must match a Python dict
+# expect: output 100 -3782841589788880752 256 8095610323593878355 false2true3 4 -61910879769440
+fn main():
+  var m: {Int: Int} = {}
+  for i in 0..100: m[i] = i
+  for i in 0..200000:
+    m.remove(i)
+    m[i + 100] = i
+    if i % 1000 == 0: m[i + 50] = m.get(i + 50, 0) + 1
+  var h = 0
+  for k, v in m: h = h *% 31 +% k *% 7 +% v
+  var b: {Byte: Int} = {}
+  for i in 0..1000: b[byte(i % 256)] = b.get(byte(i % 256), 0) + i
+  b.remove(byte(3))
+  b[byte(3)] = -1
+  var hb = 0
+  for k, v in b: hb = hb *% 31 +% int(k) +% v
+  var t: {Bool: Int} = {}
+  t[true] = 1
+  t[false] = 2
+  t.remove(true)
+  t[true] = 3
+  var ht = ""
+  for k, v in t: ht += "{k}{v}"
+  var big: {Int: Int} = {}
+  let keys = [-9223372036854775807 - 1, 9223372036854775807, 0, -1, 1 << 62]
+  for x in keys: big[x] = 1
+  for x in keys: big[x] = big[x] + 1
+  big.remove(0)
+  var hk = 0
+  for k, v in big: hk = hk *% 31 +% (k >> 32) +% v
+  print("{m.len} {h} {b.len} {hb} " + ht + " {big.len} {hk}")

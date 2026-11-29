@@ -2181,6 +2181,7 @@ type G:
   uses_norm: Bool = false   # s.normalize(): the normalization tables (rt/norm.c)
   fdefs: {Str: Node} = {}   # "Struct.field" -> the field's default (a constant expression)
   n32: {Str: Bool} = {}     # "Struct.field" of the fields declared Int32 (stored as int32_t, typed Int)
+  known_ents: [Str] = []    # "var|key|cvar": inside `if key in m:`, m[key] is entry cvar, found once (if_chain)
 
 fn new_gen(ctx: Ctx, var files: [Ctx]) -> G:
   var cps: [Str] = []
@@ -3867,6 +3868,10 @@ fn place_at(var g: G, e: Node) -> Place:
     if tkind(g, b.ty) == "map":
       let kr = key_ref(&g, e.kids[1], map_key(b.ty), e.line)
       if kr == "": return no_place()
+      if e.kids[0].k == "name" and e.kids[1].k == "name" and g.known_ents.len > 0:
+        let want = "{b.root}|" + e.kids[1].name + "|"
+        for ke in g.known_ents:
+          if ke.startswith(want): return Place(true, b.root, "((" + b.code + ").ents[" + ke[want.len..ke.len] + "].val)", map_val(b.ty), false, b.ro)
       return Place(true, b.root, "(*vu_mget_" + mg(g, b.ty) + "(&" + b.code + ", " + kr + ", {e.line}))", map_val(b.ty), false, b.ro)
     if tkind(g, b.ty) != "list":
       err(g, e.line, "can't index a " + tn(b.ty) + "; only lists, strings and maps can be indexed")
@@ -5040,7 +5045,7 @@ fn builtin_type_msg(n: Str) -> Str:
 # Whether name is one of the built-in methods of values of kind kd (those come first).
 fn builtin_method(kd: Str, name: Str) -> Bool:
   if kd == "str": return is_str_method(name) or name == "reserve" or name == "read_le" or name == "read_be"
-  if kd == "list": return name == "push" or name == "reserve" or name == "pop" or name == "truncate" or name == "copy_within" or name == "take_str" or name == "read_le" or name == "read_be" or name == "sort" or name == "swap"
+  if kd == "list": return name == "push" or name == "reserve" or name == "pop" or name == "truncate" or name == "copy_within" or name == "take_str" or name == "read_le" or name == "read_be" or name == "sort" or name == "swap" or name == "sift_up" or name == "sift_down"
   if kd == "map": return name == "get" or name == "remove"
   return false
 
@@ -5130,6 +5135,9 @@ fn g_call(var g: G, e: Node, expect: Str) -> CT:
     if fname == "read_le" or fname == "read_be": return read_int_call(&g, e, fname)
     if is_str_method(fname): return str_method(&g, e)
     if fname == "sort": return sort_method(&g, e)
+    if fname == "sift_up" or fname == "sift_down":
+      let sft = probe_type(&g, f.kids[0])
+      if tkind(g, sft) == "list": return sift_method(&g, e, fname == "sift_up")
     var recv_ty = ""
     if fname == "share": recv_ty = probe_type(&g, f.kids[0])
     if fname == "share" and tkind(g, recv_ty) == "shared":
@@ -6471,7 +6479,7 @@ fn mutated_roots(var g: G, e: Node, var out: {Int: Bool}):
     target = root_name_node(e.kids[0])
   elif e.k == "call" and e.kids[0].k == "field":
     let m = e.kids[0].name
-    if m == "push" or m == "remove" or m == "reserve" or m == "pop" or m == "truncate" or m == "copy_within" or m == "take_str" or m == "sort" or m == "swap": target = root_name_node(e.kids[0].kids[0])
+    if m == "push" or m == "remove" or m == "reserve" or m == "pop" or m == "truncate" or m == "copy_within" or m == "take_str" or m == "sort" or m == "swap" or m == "sift_up" or m == "sift_down": target = root_name_node(e.kids[0].kids[0])
     # a method whose first parameter is var changes its receiver
     if target == "":
       if mc = method_call(&g, e):
@@ -7374,6 +7382,40 @@ fn sort_by(var g: G, e: Node, p: Place, by_at: Int) -> CT:
   if by_value(g, et): deref = "*"
   return CT("({{ vu_fn " + fv + " = " + r.code + "; VU_SORT_BY(" + ct(g, et) + ", (" + p.code + ").data, (" + p.code + ").len, " + rev + ", vu_call_" + mg(g, ft) + ", " + fv + ", " + deref + ");" + drop + " }})", "~void")
 
+# xs.sift_up(i, by: f) and xs.sift_down(i, by: f): the moves of a heap kept in xs (std/heap.vu), where
+# by says whether a goes before b. sift_up moves the element at i up while it goes before its parent;
+# sift_down moves it down below the children that go before it. Written out per call (VU_SIFT_UP,
+# VU_SIFT_DOWN) so the comparison inlines, with the element held aside and the others moved into its
+# place one at a time instead of swapped.
+fn sift_method(var g: G, e: Node, up: Bool) -> CT:
+  var nm = "sift_down"
+  if up: nm = "sift_up"
+  if nargs_of(e) != 2 or e.kids[1].flag or not e.kids[2].flag or e.kids[2].name != "by":
+    err(g, e.line, "." + nm + "(i, by: f) takes an index and by: fn(a, b) -> Bool (whether a goes before b)")
+  let p = place(&g, e.kids[0].kids[0])
+  if not p.ok or tkind(g, p.ty) != "list": err(g, e.line, "." + nm + "() works on a list stored in a variable")
+  write_check(&g, p, e.line, false)
+  pure_index(&g, e.kids[1].kids[0])
+  let iv = value(&g, e.kids[1].kids[0], "Int")
+  if iv.ty != "Int": err(g, e.line, "." + nm + "(i, by: f) takes an Int index, not " + tn(iv.ty))
+  let et = inner_of(p.ty)
+  let ft = fn_type(&g, [et, et], "Bool", false)
+  let fe = e.kids[2].kids[0]
+  # the comparison runs while the list is being rearranged, so it can't see the list
+  let root = root_name_node(e.kids[0].kids[0])
+  if root != "" and mentions_name(fe, root): err(g, fe.line, "the comparison given to " + root + "." + nm + "(by: ...) can't use " + root + " itself: it's being rearranged while the comparison runs")
+  let r = gen(&g, fe, ft)
+  if owned_fn(r.ty) != ft: err(g, fe.line, "by: takes a " + tn(ft) + " (whether a goes before b), not " + tn(r.ty))
+  let fv = tmp(&g)
+  let ix = tmp(&g)
+  var drop = ""
+  if not r.p.ok and tkind(g, r.ty) == "fn": drop = " vu_fn_drop(&" + fv + ");"
+  var deref = ""
+  if by_value(g, et): deref = "*"
+  var mac = "VU_SIFT_DOWN"
+  if up: mac = "VU_SIFT_UP"
+  return CT("({{ int64_t " + ix + " = " + iv.code + "; vu_fn " + fv + " = " + r.code + "; " + mac + "(" + ct(g, et) + ", &" + p.code + ", " + ix + ", vu_call_" + mg(g, ft) + ", " + fv + ", " + deref + ", {e.line});" + drop + " }})", "~void")
+
 # xs.sort(key: fn(x) => x.age): sorted by what the function gives for each element (an Int, Float,
 # Byte, Bool or Str), stable, any element type; reverse: true as well. The key is computed once for
 # each element (vu_sort_key_num and vu_sort_key_str in the runtime).
@@ -7754,7 +7796,7 @@ fn jenc(g: G, t: Str) -> Str:
   if k == "list":
     return head + "vu_jcat(o, \"[\", 1); for (int64_t i = 0; i < v->len; i++) {{ if (i) vu_jcat(o, \",\", 1); vu_jenc_" + mg(g, inner_of(t)) + "(o, &v->data[i]); }} vu_jcat(o, \"]\", 1); }}"
   if k == "map":
-    return head + "vu_jcat(o, \"{{\", 1); int64_t n = 0; for (int64_t i = 0; i < v->nents; i++) {{ if (!vu_mlive_" + mg(g, t) + "(&v->ents[i])) continue; if (n++) vu_jcat(o, \",\", 1); vu_jenc_Str(o, &v->ents[i].key); vu_jcat(o, \":\", 1); vu_jenc_" + mg(g, map_val(t)) + "(o, &v->ents[i].val); }} vu_jcat(o, \"}}\", 1); }}"
+    return head + "vu_jcat(o, \"{{\", 1); int64_t n = 0; for (int64_t i = 0; i < v->nents; i++) {{ const ME_" + mg(g, t) + " *e = vu_ment_" + mg(g, t) + "(v, i); if (!e) continue; if (n++) vu_jcat(o, \",\", 1); vu_jenc_Str(o, &e->key); vu_jcat(o, \":\", 1); vu_jenc_" + mg(g, map_val(t)) + "(o, &e->val); }} vu_jcat(o, \"}}\", 1); }}"
   if k == "opt" and opt_inline(g, t):
     return head + "if (!v->has) vu_jcat(o, \"null\", 4); else vu_jenc_" + mg(g, inner_of(t)) + "(o, &v->v); }}"
   if k == "opt":
@@ -9226,7 +9268,43 @@ fn s_if(var g: G, n: Node) -> Bool:
   if_chain(&g, n, &ends)
   return finish_ends(&g, ends)
 
+# `if k in m:` whose block names m only as m[k] (and k can't change): the entry, found once
+fn in_fusion(var g: G, n: Node) -> Bool:
+  let c = n.kids[0]
+  if c.k != "bin" or c.op != "in" or c.kids[0].k != "name" or c.kids[1].k != "name": return false
+  let mt = probe_type(&g, c.kids[1])
+  if mt == "" or tkind(g, mt) != "map": return false
+  let mv = lookup(g, c.kids[1].name)
+  let kv = lookup(g, c.kids[0].name)
+  if mv < 0 or kv < 0 or g.vars[kv].mutable or g.vars[kv].ty != map_key(mt): return false
+  return only_indexed(n.kids[1], c.kids[1].name, c.kids[0].name)
+
+fn only_indexed(e: Node, m: Str, k: Str) -> Bool:
+  if e.k == "index" and e.kids[0].k == "name" and e.kids[0].name == m: return e.kids[1].k == "name" and e.kids[1].name == k
+  if e.k == "name" and e.name == m: return false
+  for x in e.kids:
+    if not only_indexed(x, m, k): return false
+  return true
+
 fn if_chain(var g: G, n: Node, var ends: [Snap]):
+  if not n.flag2 and in_fusion(&g, n):
+    let c = n.kids[0]
+    let mp = place(&g, c.kids[1])
+    let kp = place(&g, c.kids[0])
+    read_check(g, mp, n.line)
+    read_check(g, kp, n.line)
+    let ev = tmp(&g)
+    emit(&g, "int64_t " + ev + " = vu_mfind_" + mg(g, mp.ty) + "(&" + mp.code + ", &" + kp.code + ");")
+    let snap = snapshot(g)
+    open(&g, "if (" + ev + " >= 0) {{")
+    g.known_ents.push("{mp.root}|" + c.kids[0].name + "|" + ev)
+    let div = block(&g, n.kids[1], false)
+    g.known_ents.pop()
+    if not div: ends.push(snapshot(g))
+    restore(&g, snap)
+    close(&g)
+    else_part(&g, n, &ends)
+    return
   if not n.flag2:
     let c = value(&g, n.kids[0], "Bool")
     let snap = snapshot(g)
@@ -11772,7 +11850,8 @@ fn s_each(var g: G, n: Node) -> Bool:
   emit(&g, ct(g, t) + " *" + lp + " = &" + lst + "; int64_t " + ln + " = " + lp + "->" + cnt + ";")
   let before = snapshot(g)
   open(&g, "for (int64_t " + ix + " = 0; " + ix + " < " + ln + "; " + ix + "++) {{")
-  if is_map: emit(&g, "if (!vu_mlive_" + mg(g, t) + "(&" + lp + "->ents[" + ix + "])) continue;   /* removed entry */")
+  let ep = tmp(&g)
+  if is_map: emit(&g, "ME_" + mg(g, t) + " *" + ep + " = vu_ment_" + mg(g, t) + "(" + lp + ", " + ix + "); if (!" + ep + ") continue;   /* removed entry */")
   if root >= 0:
     var mode = "read"
     if n.flag: mode = "lock"
@@ -11786,17 +11865,17 @@ fn s_each(var g: G, n: Node) -> Bool:
     let kc = var_cname(&g, n.name)
     let kv = new_var(&g, n.name, et, kc, "ref", false, true, n.line)
     declare(&g, kv)
-    emit(&g, ct(g, et) + " *" + kc + " = &" + lp + "->ents[" + ix + "].key;")
+    emit(&g, ct(g, et) + " *" + kc + " = &" + ep + "->key;")
     let val = map_val(t)
     let vc = var_cname(&g, n.name2)
     let vv = new_var(&g, n.name2, val, vc, "ref", n.flag, true, n.line)
     declare(&g, vv)
-    emit(&g, ct(g, val) + " *" + vc + " = &" + lp + "->ents[" + ix + "].val;")
+    emit(&g, ct(g, val) + " *" + vc + " = &" + ep + "->val;")
   else:
     let vc = var_cname(&g, n.name)
     let vv = new_var(&g, n.name, et, vc, "ref", n.flag, true, n.line)
     declare(&g, vv)
-    if is_map: emit(&g, ct(g, et) + " *" + vc + " = &" + lp + "->ents[" + ix + "].key;")
+    if is_map: emit(&g, ct(g, et) + " *" + vc + " = &" + ep + "->key;")
     else: emit(&g, ct(g, et) + " *" + vc + " = &" + lp + "->data[" + ix + "];")
   let div = run_block(&g, n.kids[1])
   let lpi = g.loops.pop()
@@ -14284,7 +14363,7 @@ fn build(var g: G, items: [Node]) -> Str:
       out.push("typedef struct vu_sh_" + sm + " vu_sh_" + sm + ";")
     elif tk == "map":
       let m = mg(g, t)
-      out.push("typedef struct ME_" + m + " ME_" + m + "; typedef struct {{ ME_" + m + " *ents; int64_t nents, cap, live; uint32_t *idx; int64_t nidx; bool sip; }} " + m + ";")
+      out.push("typedef struct ME_" + m + " ME_" + m + "; typedef struct {{ ME_" + m + " *ents; int64_t nents, cap, live; uint32_t *idx; uint8_t *ctrl; uint32_t *ord; int64_t nidx, grow; void *ak; uint8_t *ap; int64_t aleft, aused, adead; bool sip; }} " + m + ";")
   # Plain-data types first (they contain only each other), each followed by its optional when that's
   # kept in place, which the other types may hold.
   var plain_opts: {Str: [Str]} = {}
@@ -17683,7 +17762,7 @@ fn lsp_complete(ents: [IndexEntry], lines: [Str], pos: LspPos) -> Str:
         if e.k == "fn" and e.name.startswith(w.name) and first_param_is(e.sig, tp[1], t): add_item(&items, &seen, e.name, 2, e.sig)
       var builtin: [Str] = []
       if t == "Str": builtin = ["split", "join", "strip", "lstrip", "rstrip", "startswith", "endswith", "upper", "lower", "find", "count", "replace", "chars", "codes", "char_count", "is_utf8", "hex", "len"]
-      elif t.startswith("["): builtin = ["push", "pop", "truncate", "swap", "sort", "reserve", "copy_within", "len"]
+      elif t.startswith("["): builtin = ["push", "pop", "truncate", "swap", "sort", "sift_up", "sift_down", "reserve", "copy_within", "len"]
       elif t.startswith("{{"): builtin = ["get", "remove", "len"]
       for b in builtin:
         if b.startswith(w.name): add_item(&items, &seen, b, 2, t + "." + b)
@@ -19628,6 +19707,36 @@ fn rt_runtime() -> Str:
   s += "        if (vu_i < vu_mid) {{ memcpy(vu_dst + vu_k, vu_src + vu_i, (size_t)(vu_mid - vu_i) * sizeof(T)); vu_k += vu_mid - vu_i; }} \\\n"
   s += "        if (vu_j < vu_hi) memcpy(vu_dst + vu_k, vu_src + vu_j, (size_t)(vu_hi - vu_j) * sizeof(T)); \\\n"
   s += "    }}\n"
+  s += "/* xs.sift_up(i, by: f) and xs.sift_down(i, by: f) (std/heap.vu): the element at i is held in vu_x and\n"
+  s += "   the elements it passes move into the hole it leaves, one copy a level (as Rust's BinaryHeap), and it\n"
+  s += "   is written once at the end. sift_down goes to the bottom along the children that go first (one\n"
+  s += "   comparison a level), then back up, no higher than i. */\n"
+  s += "#define VU_SIFT_UPTO(CALL, F, DEREF, TOP) \\\n"
+  s += "    while (vu_i > (TOP)) {{ \\\n"
+  s += "        int64_t vu_p = (vu_i - 1) >> 1; \\\n"
+  s += "        if (!CALL(F, DEREF(&vu_x), DEREF(&vu_a[vu_p]))) break; \\\n"
+  s += "        vu_a[vu_i] = vu_a[vu_p]; vu_i = vu_p; \\\n"
+  s += "    }}\n"
+  s += "#define VU_SIFT_UP(T, L, I, CALL, F, DEREF, LINE) do {{ \\\n"
+  s += "    T *vu_a = (L)->data; int64_t vu_n = (L)->len, vu_i = (I); \\\n"
+  s += "    if ((uint64_t)vu_i >= (uint64_t)vu_n) vu_fail(LINE, \"sift_up(%lld) on a list of length %lld\", (long long)vu_i, (long long)vu_n); \\\n"
+  s += "    T vu_x = vu_a[vu_i]; \\\n"
+  s += "    VU_SIFT_UPTO(CALL, F, DEREF, 0) \\\n"
+  s += "    vu_a[vu_i] = vu_x; \\\n"
+  s += "}} while (0)\n"
+  s += "#define VU_SIFT_DOWN(T, L, I, CALL, F, DEREF, LINE) do {{ \\\n"
+  s += "    T *vu_a = (L)->data; int64_t vu_n = (L)->len, vu_i = (I), vu_s = vu_i; \\\n"
+  s += "    if ((uint64_t)vu_i >= (uint64_t)vu_n) vu_fail(LINE, \"sift_down(%lld) on a list of length %lld\", (long long)vu_i, (long long)vu_n); \\\n"
+  s += "    T vu_x = vu_a[vu_i]; \\\n"
+  s += "    int64_t vu_c = 2 * vu_i + 1;   /* (i < n, so no overflow) */ \\\n"
+  s += "    while (vu_c < vu_n - 1) {{ \\\n"
+  s += "        vu_c += (int64_t)CALL(F, DEREF(&vu_a[vu_c + 1]), DEREF(&vu_a[vu_c])); \\\n"
+  s += "        vu_a[vu_i] = vu_a[vu_c]; vu_i = vu_c; vu_c = 2 * vu_i + 1; \\\n"
+  s += "    }} \\\n"
+  s += "    if (vu_c == vu_n - 1) {{ vu_a[vu_i] = vu_a[vu_c]; vu_i = vu_c; }} \\\n"
+  s += "    VU_SIFT_UPTO(CALL, F, DEREF, vu_s) \\\n"
+  s += "    vu_a[vu_i] = vu_x; \\\n"
+  s += "}} while (0)\n"
   s += "#define VU_SORT_BY(T, DATA, LEN, REV, CALL, F, DEREF) do {{ \\\n"
   s += "    T *vu_a = (DATA); int64_t vu_n = (LEN); bool vu_rev = (REV); \\\n"
   s += "    if (vu_n > (int64_t)(PTRDIFF_MAX / sizeof(T))) vu_oom(); \\\n"
@@ -20162,6 +20271,20 @@ fn rt_runtime() -> Str:
   s += "#else\n"
   s += "static inline uint64_t vu_hash_int(int64_t v) {{ return vu_siphash((const uint8_t *)&v, 8); }}\n"
   s += "#endif\n"
+  s += "/* Int-key maps hash with one multiplication first: the key, xored with the per-run key, times\n"
+  s += "   2^64/phi, and a table of 2^lg buckets picks one by the product's top lg bits (Fibonacci hashing:\n"
+  s += "   keys in a run, or in a run with any stride, spread evenly, so dense keys hardly collide), rotated\n"
+  s += "   down to the low bits; the tag is the 7 bits below them. A map whose insert probes past VU_IPROBE\n"
+  s += "   groups of 8 buckets (random keys at the 7/8 load reach 17 to 23, never 32 in 8M-key runs) switches to\n"
+  s += "   vu_hash_int for good, so keys chosen to collide can't make it slow. */\n"
+  s += "#ifndef VU_IPROBE\n"
+  s += "#define VU_IPROBE 32\n"
+  s += "#endif\n"
+  s += "static inline uint64_t vu_hash_int_fast(int64_t v, int64_t nidx) {{\n"
+  s += "    uint64_t p = ((uint64_t)v ^ vu_sip_k0) * 0x9E3779B97F4A7C15ULL;\n"
+  s += "    int r = __builtin_ctzll((uint64_t)nidx);\n"
+  s += "    return (p << r) | (p >> ((64 - r) & 63));\n"
+  s += "}}\n"
   s += "\n"
   s += "/* Str keys of maps: a keyed multiply-mix in the style of wyhash, a few multiplications for a short\n"
   s += "   key (SipHash is about 80 instructions). Both operands of every multiplication carry a part of the\n"
@@ -20201,6 +20324,49 @@ fn rt_runtime() -> Str:
   s += "static inline uint64_t vu_fhash(const uint8_t *p, size_t n) {{ return vu_siphash(p, n); }}\n"
   s += "#endif\n"
   s += "\n"
+  s += "/* A Str-key map keeps its keys' bytes in chunks of its own (a key is then a view, cap -1): one\n"
+  s += "   allocation per chunk instead of one per key, and the chunks freed together. A removed key's\n"
+  s += "   bytes stay until the map is reindexed with more than half its chunks' bytes dead, when the live\n"
+  s += "   keys are copied into new chunks. */\n"
+  s += "typedef struct vu_achunk {{ struct vu_achunk *next; }} vu_achunk;\n"
+  s += "static vu_str vu_akey(void **chunks, uint8_t **ap, int64_t *aleft, int64_t *aused, const vu_str *k) {{\n"
+  s += "    int64_t n = k->len;\n"
+  s += "    if (n == 0) return vu_str_lit(\"\", 0);\n"
+  s += "    if (n > 256) return vu_str_dup(k);\n"
+  s += "    if (*aleft < n) {{\n"
+  s += "        int64_t sz = *aused < 4096 ? 4096 : *aused > (1 << 20) ? (1 << 20) : *aused;\n"
+  s += "        vu_achunk *c = (vu_achunk *)vu_malloc(sizeof(vu_achunk) + (size_t)sz);\n"
+  s += "        c->next = (vu_achunk *)*chunks;\n"
+  s += "        *chunks = c;\n"
+  s += "        *ap = (uint8_t *)(c + 1);\n"
+  s += "        *aleft = sz;\n"
+  s += "    }}\n"
+  s += "    vu_str r = {{*ap, n, -1}};\n"
+  s += "    memcpy(*ap, k->data, (size_t)n);\n"
+  s += "    *ap += n; *aleft -= n; *aused += n;\n"
+  s += "    return r;\n"
+  s += "}}\n"
+  s += "static void vu_afree(void *chunks) {{\n"
+  s += "    for (vu_achunk *c = (vu_achunk *)chunks; c;) {{ vu_achunk *nx = c->next; free(c); c = nx; }}\n"
+  s += "}}\n"
+  s += "/* A map's control bytes, 8 at a time (the map templates): each is 0x80 (empty), 0xFE (removed) or\n"
+  s += "   a hash's top 7 bits. vu_mg_match marks the bytes equal to tag (and rarely, after a match, one\n"
+  s += "   that isn't: the key is compared anyway), vu_mg_empty the empty ones; vu_mg_first gives the first\n"
+  s += "   marked byte's place. */\n"
+  s += "static inline uint64_t vu_mg_load(const uint8_t *c) {{\n"
+  s += "    uint64_t g;\n"
+  s += "    memcpy(&g, c, 8);\n"
+  s += "#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__\n"
+  s += "    g = __builtin_bswap64(g);\n"
+  s += "#endif\n"
+  s += "    return g;\n"
+  s += "}}\n"
+  s += "static inline uint64_t vu_mg_match(uint64_t g, uint8_t tag) {{\n"
+  s += "    uint64_t x = g ^ (0x0101010101010101ULL * tag);\n"
+  s += "    return (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;\n"
+  s += "}}\n"
+  s += "static inline uint64_t vu_mg_empty(uint64_t g) {{ return g & ~(g << 1) & 0x8080808080808080ULL; }}\n"
+  s += "static inline uint64_t vu_mg_first(uint64_t t) {{ return (uint64_t)__builtin_ctzll(t) >> 3; }}\n"
   s += "/* Capabilities: zero-size tokens. Only main receives them, so only code handed one can use it. */\n"
   s += "typedef struct {{ char unused; }} vu_cap;\n"
   s += "/* A function value: the C function, cast back to its real type at each call (vu_call_<type>), and the\n"
@@ -30935,6 +31101,8 @@ fn map_code_sc(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "/* (a removed entry's key has len -1: no flag of its own, so an entry is 40 bytes for {{Str: Int}}, was 48) */\n"
   s += "struct ME_{m} {{ {kc} key; {vc} val; uint64_t hash; }};\n"
   s += "static inline bool vu_mlive_{m}(const ME_{m} *en) {{ return en->key.len >= 0; }}\n"
+  s += "/* The ix-th entry in insertion order, or NULL if it was removed (for loops and to_json) */\n"
+  s += "static inline ME_{m} *vu_ment_{m}(const {m} *m, int64_t ix) {{ return vu_mlive_{m}(&m->ents[ix]) ? &m->ents[ix] : NULL; }}\n"
   s += "/* Small maps (up to VU_SMALL_MAP entries) have no index: a scan comparing keys beats hashing them.\n"
   s += "   Bigger maps hash with a keyed multiply-mix (vu_fhash; SipHash once an insert's probe runs past\n"
   s += "   VU_MPROBE slots, see vu_msip) and probe an index into the entries (linear probing). An index slot is 0\n"
@@ -30974,6 +31142,14 @@ fn map_code_sc(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "    int64_t j = 0;\n"
   s += "    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_{m}(&m->ents[i])) m->ents[j++] = m->ents[i];\n"
   s += "    m->nents = j;\n"
+  s += "    if (m->adead > 4096 && m->adead * 2 > m->aused) {{\n"
+  s += "        /* (most of the keys' bytes are dead: the live keys copied into new chunks) */\n"
+  s += "        void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;\n"
+  s += "        for (int64_t i = 0; i < m->nents; i++)\n"
+  s += "            if (m->ents[i].key.cap < 0) m->ents[i].key = vu_akey(&ak, &ap, &aleft, &aused, &m->ents[i].key);\n"
+  s += "        vu_afree(m->ak);\n"
+  s += "        m->ak = ak; m->ap = ap; m->aleft = aleft; m->aused = aused; m->adead = 0;\n"
+  s += "    }}\n"
   s += "    int64_t n = 8;\n"
   s += "    while (n < want) {{ if (n >= ((int64_t)1 << 32)) vu_oom(); n *= 2; }}   /* (a slot holds an entry's number in 32 bits) */\n"
   s += "    vu_lfree(m->idx, (size_t)m->nidx * sizeof(uint32_t));\n"
@@ -31024,7 +31200,7 @@ fn map_code_sc(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "    }}\n"
   s += "    int64_t e = m->nents;\n"
   s += "    ME_{m} *en = &m->ents[e];\n"
-  s += "    en->key = take ? *k : vu_str_dup(k); en->hash = m->nidx ? h : 0;\n"
+  s += "    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;\n"
   s += "    m->nents++;\n"
   s += "    m->live++;\n"
   s += "    if (m->nidx) {{\n"
@@ -31057,6 +31233,7 @@ fn map_code_sc(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "    int64_t e = vu_mfind_{m}(m, k);\n"
   s += "    if (e < 0) return false;\n"
   s += "    ME_{m} *en = &m->ents[e];\n"
+  s += "    if (en->key.cap < 0) m->adead += en->key.len;\n"
   s += "    drop_Str(&en->key);\n"
   s += "    en->key = (vu_str){{NULL, -1, 0}};\n"
   s += "    m->live--;\n"
@@ -31082,11 +31259,12 @@ fn map_code_sc(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "    for (int64_t i = 0; i < n; i++) {{ ME_{m} *en = &ents[i]; if (!vu_mlive_{m}(en)) continue; drop_Str(&en->key);}}\n"
   s += "}}\n"
   s += "static void vu_freeents_{m}(void *v, int64_t n) {{ vu_dropents_{m}((ME_{m} *)v, n); free(v); }}\n"
+  s += "static void vu_freeak_{m}(void *v, int64_t n) {{ (void)n; vu_afree(v); }}\n"
   s += "static void drop_{m}({m} *p) {{\n"
   s += "    vu_lfree(p->idx, (size_t)p->nidx * sizeof(uint32_t));\n"
   s += "    if (!p->ents) return;\n"
-  s += "    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; vu_dropents_{m}(p->ents, p->nents); vu_lfree(p->ents, (size_t)p->cap * sizeof(ME_{m})); vu_drop_depth--; }}\n"
-  s += "    else vu_defer(vu_freeents_{m}, p->ents, p->nents);\n"
+  s += "    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; vu_dropents_{m}(p->ents, p->nents); vu_lfree(p->ents, (size_t)p->cap * sizeof(ME_{m})); vu_afree(p->ak); vu_drop_depth--; }}\n"
+  s += "    else {{ vu_defer(vu_freeents_{m}, p->ents, p->nents); vu_defer(vu_freeak_{m}, p->ak, 0); }}\n"
   s += "}}"
   return s
 
@@ -31095,6 +31273,8 @@ fn map_code_so(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "/* (a removed entry's key has len -1: no flag of its own, so an entry is 40 bytes for {{Str: Int}}, was 48) */\n"
   s += "struct ME_{m} {{ {kc} key; {vc} val; uint64_t hash; }};\n"
   s += "static inline bool vu_mlive_{m}(const ME_{m} *en) {{ return en->key.len >= 0; }}\n"
+  s += "/* The ix-th entry in insertion order, or NULL if it was removed (for loops and to_json) */\n"
+  s += "static inline ME_{m} *vu_ment_{m}(const {m} *m, int64_t ix) {{ return vu_mlive_{m}(&m->ents[ix]) ? &m->ents[ix] : NULL; }}\n"
   s += "/* Small maps (up to VU_SMALL_MAP entries) have no index: a scan comparing keys beats hashing them.\n"
   s += "   Bigger maps hash with a keyed multiply-mix (vu_fhash; SipHash once an insert's probe runs past\n"
   s += "   VU_MPROBE slots, see vu_msip) and probe an index into the entries (linear probing). An index slot is 0\n"
@@ -31134,6 +31314,14 @@ fn map_code_so(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "    int64_t j = 0;\n"
   s += "    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_{m}(&m->ents[i])) m->ents[j++] = m->ents[i];\n"
   s += "    m->nents = j;\n"
+  s += "    if (m->adead > 4096 && m->adead * 2 > m->aused) {{\n"
+  s += "        /* (most of the keys' bytes are dead: the live keys copied into new chunks) */\n"
+  s += "        void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;\n"
+  s += "        for (int64_t i = 0; i < m->nents; i++)\n"
+  s += "            if (m->ents[i].key.cap < 0) m->ents[i].key = vu_akey(&ak, &ap, &aleft, &aused, &m->ents[i].key);\n"
+  s += "        vu_afree(m->ak);\n"
+  s += "        m->ak = ak; m->ap = ap; m->aleft = aleft; m->aused = aused; m->adead = 0;\n"
+  s += "    }}\n"
   s += "    int64_t n = 8;\n"
   s += "    while (n < want) {{ if (n >= ((int64_t)1 << 32)) vu_oom(); n *= 2; }}   /* (a slot holds an entry's number in 32 bits) */\n"
   s += "    vu_lfree(m->idx, (size_t)m->nidx * sizeof(uint32_t));\n"
@@ -31184,7 +31372,7 @@ fn map_code_so(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "    }}\n"
   s += "    int64_t e = m->nents;\n"
   s += "    ME_{m} *en = &m->ents[e];\n"
-  s += "    en->key = take ? *k : vu_str_dup(k); en->hash = m->nidx ? h : 0;\n"
+  s += "    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;\n"
   s += "    m->nents++;\n"
   s += "    m->live++;\n"
   s += "    if (m->nidx) {{\n"
@@ -31217,6 +31405,7 @@ fn map_code_so(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "    int64_t e = vu_mfind_{m}(m, k);\n"
   s += "    if (e < 0) return false;\n"
   s += "    ME_{m} *en = &m->ents[e];\n"
+  s += "    if (en->key.cap < 0) m->adead += en->key.len;\n"
   s += "    drop_Str(&en->key);drop_{vm}(&en->val);\n"
   s += "    en->key = (vu_str){{NULL, -1, 0}};\n"
   s += "    m->live--;\n"
@@ -31226,106 +31415,154 @@ fn map_code_so(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "    for (int64_t i = 0; i < n; i++) {{ ME_{m} *en = &ents[i]; if (!vu_mlive_{m}(en)) continue; drop_Str(&en->key);drop_{vm}(&en->val);}}\n"
   s += "}}\n"
   s += "static void vu_freeents_{m}(void *v, int64_t n) {{ vu_dropents_{m}((ME_{m} *)v, n); free(v); }}\n"
+  s += "static void vu_freeak_{m}(void *v, int64_t n) {{ (void)n; vu_afree(v); }}\n"
   s += "static void drop_{m}({m} *p) {{\n"
   s += "    vu_lfree(p->idx, (size_t)p->nidx * sizeof(uint32_t));\n"
   s += "    if (!p->ents) return;\n"
-  s += "    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; vu_dropents_{m}(p->ents, p->nents); vu_lfree(p->ents, (size_t)p->cap * sizeof(ME_{m})); vu_drop_depth--; }}\n"
-  s += "    else vu_defer(vu_freeents_{m}, p->ents, p->nents);\n"
+  s += "    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; vu_dropents_{m}(p->ents, p->nents); vu_lfree(p->ents, (size_t)p->cap * sizeof(ME_{m})); vu_afree(p->ak); vu_drop_depth--; }}\n"
+  s += "    else {{ vu_defer(vu_freeents_{m}, p->ents, p->nents); vu_defer(vu_freeak_{m}, p->ak, 0); }}\n"
   s += "}}"
   return s
 
 fn map_code_ic(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   var s = ""
-  s += "/* (no hash kept: an Int key's is a few multiplications, and an entry is 24 bytes for {{Int: Int}}, was 32) */\n"
-  s += "struct ME_{m} {{ {kc} key; {vc} val; bool live; }};\n"
-  s += "static inline bool vu_mlive_{m}(const ME_{m} *en) {{ return en->live; }}\n"
-  s += "/* Small maps (up to VU_SMALL_MAP entries) have no index: a scan comparing keys beats hashing them.\n"
-  s += "   Bigger maps hash with a keyed multiply-mix and probe an index into the entries (linear probing). An index slot is 0\n"
-  s += "   when empty, else 32 bits: the entry's number + 1 in the low log2(slots) bits (it's below the\n"
-  s += "   number of slots), and the top bits of the key's hash above them, so a probe passes over most other\n"
-  s += "   keys without reading their entries. (4 bytes a slot, not 8: a big map's index stays in the cache\n"
-  s += "   twice as well.) */\n"
-  s += "static inline uint32_t vu_mslot_bits_{m}(const {m} *m, uint64_t h, int64_t e) {{\n"
-  s += "    return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);\n"
+  s += "struct ME_{m} {{ {kc} key; {vc} val; }};\n"
+  s += "/* A map with Int, Byte or Bool keys, in insertion order: a table of nidx (from 8)\n"
+  s += "   buckets probed as SwissTable does: a control byte a bucket (empty 0x80, removed 0xFE, else the\n"
+  s += "   top 7 bits of the hash), read 8 at a time (vu_mg_*), so a probe passes over other keys without\n"
+  s += "   reading their buckets, and the key and value are in the bucket the probe finds; ord lists the\n"
+  s += "   buckets in insertion order (nents of them, with removed ones, whose buckets stay removed until the\n"
+  s += "   table is rebuilt: a new key never takes a removed bucket). Keys hash with vu_hash_int_fast, or after\n"
+  s += "   a long probe vu_hash_int (sip). */\n"
+  s += "static inline uint64_t vu_mhash_{m}(const {m} *m, const {kc} *k) {{ return m->sip ? vu_hash_int((int64_t)*k) : vu_hash_int_fast((int64_t)*k, m->nidx); }}   /* (m has a table) */\n"
+  s += "static inline bool vu_mkeq_{m}(const ME_{m} *en, const {kc} *k, uint64_t h) {{ (void)h; return en->key == *k;}}\n"
+  s += "/* The ix-th entry in insertion order, or NULL if it was removed (for loops and to_json) */\n"
+  s += "static inline ME_{m} *vu_ment_{m}(const {m} *m, int64_t ix) {{\n"
+  s += "    uint32_t b = m->ord[ix];\n"
+  s += "    return (m->ctrl[b] & 0x80) ? NULL : &m->ents[b];\n"
   s += "}}\n"
-  s += "static inline uint64_t vu_mhash_{m}(const {m} *m, const {kc} *k) {{ (void)m; return vu_hash_int((int64_t)*k);}}\n"
-  s += "/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */\n"
-  s += "static inline int64_t vu_mfindh_{m}(const {m} *m, const {kc} *k, uint64_t h, uint64_t *at) {{\n"
-  s += "    uint64_t mask = (uint64_t)m->nidx - 1;\n"
-  s += "    uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;\n"
-  s += "    for (uint64_t i = h & mask;; i = (i + 1) & mask) {{\n"
-  s += "        uint32_t s = m->idx[i];\n"
-  s += "        if (s == 0) {{ *at = i; return -1; }}\n"
-  s += "        if ((s & ~em) != tag) continue;\n"
-  s += "        int64_t e = (int64_t)(s & em) - 1;\n"
-  s += "        const ME_{m} *en = &m->ents[e];\n"
-  s += "        if (vu_mlive_{m}(en) && en->key == *k) return e;\n"
+  s += "/* The bucket holding k (hash h), or -1 */\n"
+  s += "static inline int64_t vu_mfindh_{m}(const {m} *m, const {kc} *k, uint64_t h) {{\n"
+  s += "    uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;\n"
+  s += "    uint8_t tag = (uint8_t)(h >> 57);\n"
+  s += "    for (;;) {{\n"
+  s += "        uint64_t g = vu_mg_load(m->ctrl + pos);\n"
+  s += "        for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {{\n"
+  s += "            uint64_t i = (pos + vu_mg_first(t)) & mask;\n"
+  s += "            if (vu_mkeq_{m}(&m->ents[i], k, h)) return (int64_t)i;\n"
+  s += "        }}\n"
+  s += "        if (vu_mg_empty(g)) return -1;\n"
+  s += "        stride += 8;\n"
+  s += "        pos = (pos + stride) & mask;\n"
+  s += "    }}\n"
+  s += "}}\n"
+  s += "/* vu_mfindh, and when k isn't there, the bucket a new key takes (*at): the first empty one in the\n"
+  s += "   group the probe stopped at, the one vu_mfree finds (a new key never takes a removed bucket); not\n"
+  s += "   after a long probe, so vu_madd counts it again */\n"
+  s += "static inline int64_t vu_mfindh_at_{m}(const {m} *m, const {kc} *k, uint64_t h, uint64_t *at) {{\n"
+  s += "    uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;\n"
+  s += "    uint8_t tag = (uint8_t)(h >> 57);\n"
+  s += "    for (;;) {{\n"
+  s += "        uint64_t g = vu_mg_load(m->ctrl + pos);\n"
+  s += "        for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {{\n"
+  s += "            uint64_t i = (pos + vu_mg_first(t)) & mask;\n"
+  s += "            if (vu_mkeq_{m}(&m->ents[i], k, h)) return (int64_t)i;\n"
+  s += "        }}\n"
+  s += "        uint64_t e = vu_mg_empty(g);\n"
+  s += "        if (e) {{ if (stride < 8 * VU_IPROBE) *at = (pos + vu_mg_first(e)) & mask; return -1; }}\n"
+  s += "        stride += 8;\n"
+  s += "        pos = (pos + stride) & mask;\n"
   s += "    }}\n"
   s += "}}\n"
   s += "static int64_t vu_mfind_{m}(const {m} *m, const {kc} *k) {{\n"
-  s += "    if (!m->nidx) {{\n"
-  s += "        for (int64_t i = 0; i < m->nents; i++) {{\n"
-  s += "            const ME_{m} *en = &m->ents[i];\n"
-  s += "            if (vu_mlive_{m}(en) && (en->key == *k)) return i;\n"
-  s += "        }}\n"
-  s += "        return -1;\n"
-  s += "    }}\n"
-  s += "    uint64_t at;\n"
-  s += "    return vu_mfindh_{m}(m, k, vu_mhash_{m}(m, k), &at);\n"
+  s += "    if (!m->nidx) return -1;\n"
+  s += "    return vu_mfindh_{m}(m, k, vu_mhash_{m}(m, k));\n"
   s += "}}\n"
-  s += "static void vu_mindex_{m}({m} *m, int64_t want) {{\n"
+  s += "/* An empty bucket for hash h (and how many groups the probe read, in *groups) */\n"
+  s += "static inline uint64_t vu_mfree_{m}(const {m} *m, uint64_t h, int64_t *groups) {{\n"
+  s += "    uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;\n"
+  s += "    for (int64_t n = 1;; n++) {{\n"
+  s += "        uint64_t e = vu_mg_empty(vu_mg_load(m->ctrl + pos));\n"
+  s += "        if (e) {{ *groups = n; return (pos + vu_mg_first(e)) & mask; }}\n"
+  s += "        stride += 8;\n"
+  s += "        pos = (pos + stride) & mask;\n"
+  s += "    }}\n"
+  s += "}}\n"
+  s += "static inline void vu_mset_ctrl_{m}({m} *m, uint64_t i, uint8_t v) {{\n"
+  s += "    m->ctrl[i] = v;\n"
+  s += "    m->ctrl[((i - 8) & (uint64_t)(m->nidx - 1)) + 8] = v;   /* (the first 8 are mirrored past the end) */\n"
+  s += "}}\n"
+  s += "/* A table of n buckets (a power of 2, at least 8) for the live entries, in their order */\n"
+  s += "static void vu_mrehash_{m}({m} *m, int64_t n, bool unused) {{\n"
+  s += "    if (n > ((int64_t)1 << 31)) vu_oom();\n"
+  s += "    uint8_t *ctrl = (uint8_t *)vu_lalloc((size_t)n + 8);\n"
+  s += "    memset(ctrl, 0x80, (size_t)n + 8);\n"
+  s += "    ME_{m} *bk = (ME_{m} *)vu_lalloc((size_t)n * sizeof(ME_{m}));\n"
+  s += "    int64_t oc = m->cap;\n"
+  s += "    uint32_t *ord = (uint32_t *)vu_lalloc((size_t)(m->live > 4 ? m->live : 4) * sizeof(uint32_t));\n"
+  s += "    ME_{m} *old = m->ents;\n"
+  s += "    uint8_t *octrl = m->ctrl;\n"
+  s += "    uint32_t *oord = m->ord;\n"
+  s += "    int64_t on = m->nidx, ne = m->nents;\n"
+  s += "    m->ents = bk; m->ctrl = ctrl; m->nidx = n;\n"
   s += "    int64_t j = 0;\n"
-  s += "    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_{m}(&m->ents[i])) m->ents[j++] = m->ents[i];\n"
-  s += "    m->nents = j;\n"
-  s += "    int64_t n = 8;\n"
-  s += "    while (n < want) {{ if (n >= ((int64_t)1 << 32)) vu_oom(); n *= 2; }}   /* (a slot holds an entry's number in 32 bits) */\n"
-  s += "    vu_lfree(m->idx, (size_t)m->nidx * sizeof(uint32_t));\n"
-  s += "    m->idx = (uint32_t *)vu_lalloc((size_t)n * sizeof(uint32_t));\n"
-  s += "    memset(m->idx, 0, (size_t)n * sizeof(uint32_t));\n"
-  s += "    m->nidx = n;\n"
-  s += "    uint64_t mask = (uint64_t)n - 1;\n"
-  s += "    for (int64_t i = 0; i < m->nents; i++) {{\n"
-  s += "        uint64_t h = vu_mhash_{m}(m, &m->ents[i].key);\n"
-  s += "        uint64_t s = h & mask;\n"
-  s += "        while (m->idx[s]) s = (s + 1) & mask;\n"
-  s += "        m->idx[s] = vu_mslot_bits_{m}(m, h, i);\n"
+  s += "    for (int64_t ix = 0; ix < ne; ix++) {{\n"
+  s += "        ME_{m} *en;\n"
+  s += "        uint32_t b = oord[ix];\n"
+  s += "        if (octrl[b] & 0x80) continue;\n"
+  s += "        en = &old[b];\n"
+  s += "        uint64_t h = vu_mhash_{m}(m, &en->key);\n"
+  s += "        int64_t gs;\n"
+  s += "        uint64_t i = vu_mfree_{m}(m, h, &gs);\n"
+  s += "        vu_mset_ctrl_{m}(m, i, (uint8_t)(h >> 57));\n"
+  s += "        bk[i] = *en;\n"
+  s += "        ord[j++] = (uint32_t)i;\n"
   s += "    }}\n"
+  s += "    vu_lfree(old, (size_t)on * sizeof(ME_{m}));\n"
+  s += "    vu_lfree(octrl, (size_t)on + 8);\n"
+  s += "    vu_lfree(oord, (size_t)oc * sizeof(uint32_t));\n"
+  s += "    m->ord = ord;\n"
+  s += "    m->cap = m->live > 4 ? m->live : 4;\n"
+  s += "    m->nents = j;\n"
+  s += "    m->grow = n - n / 8 - j;\n"
   s += "}}\n"
-  s += "static void vu_mbig_{m}({m} *m) {{\n"
-  s += "    vu_mindex_{m}(m, (m->live + 1) * 2);\n"
+  s += "/* Room for one more key: a bigger table (or the same size, without its removed buckets) */\n"
+  s += "static void vu_mroom_{m}({m} *m, bool unused) {{\n"
+  s += "    int64_t want = (m->live + 1) * 2, n = 8;\n"
+  s += "    while (n < want) n *= 2;\n"
+  s += "    vu_mrehash_{m}(m, n, unused);\n"
   s += "}}\n"
-  s += "/* A new entry for k (not in the map; hash h, and *at the empty slot its probe ended on when the map\n"
-  s += "   has an index), its key copied or (take) taken; returns its number. */\n"
+  s += "/* A new entry for k (not in the map, hash h when the map has a table), its key copied or (take)\n"
+  s += "   taken; returns its bucket (its index in the small array) */\n"
   s += "static int64_t vu_madd_{m}({m} *m, {kc} *k, uint64_t h, uint64_t at, bool take) {{\n"
-  s += "    bool probe = false;\n"
-  s += "    if (!m->nidx) {{\n"
-  s += "        if (m->nents >= VU_SMALL_MAP) {{ vu_mbig_{m}(m); h = vu_mhash_{m}(m, k); probe = true; }}\n"
-  s += "    }} else if ((m->nents + 1) * 4 > m->nidx * 3) {{ vu_mindex_{m}(m, (m->live + 1) * 2); probe = true; }}\n"
-  s += "    if (m->nents >= (int64_t)UINT32_MAX - 1) vu_oom();   /* (the index holds an entry's number + 1 in 32 bits) */\n"
+  s += "    if (!m->nidx) {{ vu_mroom_{m}(m, false); h = vu_mhash_{m}(m, k); at = UINT64_MAX; }}   /* (the first key: a table of 8) */\n"
+  s += "    else if (m->grow <= 0) {{ vu_mroom_{m}(m, false); h = vu_mhash_{m}(m, k); at = UINT64_MAX; }}   /* (the hash depends on the size) */\n"
   s += "    if (m->nents == m->cap) {{\n"
-  s += "        if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_{m}) / 2)) vu_oom();\n"
-  s += "        /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */\n"
-  s += "        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;\n"
-  s += "        ME_{m} *d = (ME_{m} *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_{m}), (size_t)c * sizeof(ME_{m}), (size_t)m->nents * sizeof(ME_{m}));\n"
-  s += "        m->ents = d;\n"
+  s += "        if (m->cap >= ((int64_t)1 << 31)) vu_oom();\n"
+  s += "        int64_t c = m->cap * 2;\n"
+  s += "        m->ord = (uint32_t *)vu_lgrow(m->ord, (size_t)m->cap * sizeof(uint32_t), (size_t)c * sizeof(uint32_t), (size_t)m->nents * sizeof(uint32_t));\n"
   s += "        m->cap = c;\n"
   s += "    }}\n"
-  s += "    int64_t e = m->nents;\n"
-  s += "    ME_{m} *en = &m->ents[e];\n"
-  s += "    en->key = *k; en->live = true;\n"
-  s += "    m->nents++;\n"
+  s += "    int64_t gs = 0;\n"
+  s += "    uint64_t i = at != UINT64_MAX ? at : vu_mfree_{m}(m, h, &gs);\n"
+  s += "    vu_mset_ctrl_{m}(m, i, (uint8_t)(h >> 57));\n"
+  s += "    m->grow--;\n"
+  s += "    ME_{m} *en = &m->ents[i];\n"
+  s += "    en->key = *k;\n"
+  s += "    m->ord[m->nents++] = (uint32_t)i;\n"
   s += "    m->live++;\n"
-  s += "    if (m->nidx) {{\n"
-  s += "        uint64_t mask = (uint64_t)m->nidx - 1;\n"
-  s += "        if (probe) {{ at = h & mask; while (m->idx[at]) at = (at + 1) & mask; }}\n"
-  s += "        m->idx[at] = vu_mslot_bits_{m}(m, h, e);\n"
+  s += "    if (gs > VU_IPROBE && !m->sip) {{   /* (keys that collide: hash them all with vu_hash_int) */\n"
+  s += "        m->sip = true;\n"
+  s += "        vu_mrehash_{m}(m, m->nidx, false);\n"
+  s += "        return vu_mfindh_{m}(m, k, vu_mhash_{m}(m, k));\n"
   s += "    }}\n"
-  s += "    return e;\n"
+  s += "    return (int64_t)i;\n"
   s += "}}\n"
   s += "static void vu_mput_{m}({m} *m, {kc} *k, {vc} v, bool take) {{\n"
-  s += "    uint64_t h = 0, at = 0;\n"
+  s += "    uint64_t h = 0;\n"
   s += "    int64_t e;\n"
-  s += "    if (m->nidx) {{ h = vu_mhash_{m}(m, k); e = vu_mfindh_{m}(m, k, h, &at); }}\n"
+  s += "    uint64_t at = UINT64_MAX;\n"
+  s += "    if (m->nidx) {{ h = vu_mhash_{m}(m, k); e = vu_mfindh_at_{m}(m, k, h, &at); }}\n"
   s += "    else e = vu_mfind_{m}(m, k);\n"
   s += "    if (e >= 0) {{ ME_{m} *en = &m->ents[e]; en->val = v; (void)take; return; }}\n"
   s += "    e = vu_madd_{m}(m, k, h, at, take);\n"
@@ -31345,7 +31582,7 @@ fn map_code_ic(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "    if (e < 0) return false;\n"
   s += "    ME_{m} *en = &m->ents[e];\n"
   s += "    \n"
-  s += "    en->live = false;\n"
+  s += "    vu_mset_ctrl_{m}(m, (uint64_t)e, 0xFE);\n"
   s += "    m->live--;\n"
   s += "    return true;\n"
   s += "}}\n"
@@ -31356,119 +31593,176 @@ fn map_code_ic(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "/* m[k] = m.get(k, d) + x and the like, with one lookup: the value's place, k added with d first when\n"
   s += "   it's missing (its key copied, or taken: then freed if the key was already there). */\n"
   s += "static {vc} *vu_mslot_{m}({m} *m, {kc} *k, {vc} d, bool take) {{\n"
-  s += "    uint64_t h = 0, at = 0;\n"
+  s += "    uint64_t h = 0;\n"
   s += "    int64_t e;\n"
-  s += "    if (m->nidx) {{ h = vu_mhash_{m}(m, k); e = vu_mfindh_{m}(m, k, h, &at); }}\n"
+  s += "    uint64_t at = UINT64_MAX;\n"
+  s += "    if (m->nidx) {{ h = vu_mhash_{m}(m, k); e = vu_mfindh_at_{m}(m, k, h, &at); }}\n"
   s += "    else e = vu_mfind_{m}(m, k);\n"
   s += "    if (e >= 0) {{ (void)take; return &m->ents[e].val; }}\n"
   s += "    e = vu_madd_{m}(m, k, h, at, take);\n"
   s += "    m->ents[e].val = d;\n"
   s += "    return &m->ents[e].val;\n"
   s += "}}\n"
-  s += "static void vu_dropents_{m}(ME_{m} *ents, int64_t n) {{\n"
-  s += "    for (int64_t i = 0; i < n; i++) {{ ME_{m} *en = &ents[i]; if (!vu_mlive_{m}(en)) continue; }}\n"
+  s += "static void vu_dropall_{m}({m} *p) {{\n"
+  s += "    for (int64_t ix = 0; ix < p->nents; ix++) {{\n"
+  s += "        ME_{m} *en = vu_ment_{m}(p, ix);\n"
+  s += "        if (en) {{ (void)en; }}\n"
+  s += "    }}\n"
+  s += "    vu_lfree(p->ents, (size_t)p->nidx * sizeof(ME_{m}));\n"
+  s += "    vu_lfree(p->ctrl, (size_t)p->nidx + 8);\n"
+  s += "    vu_lfree(p->ord, (size_t)p->cap * sizeof(uint32_t));\n"
   s += "}}\n"
-  s += "static void vu_freeents_{m}(void *v, int64_t n) {{ vu_dropents_{m}((ME_{m} *)v, n); free(v); }}\n"
+  s += "static void vu_freemap_{m}(void *v, int64_t n) {{ (void)n; vu_dropall_{m}(({m} *)v); free(v); }}\n"
   s += "static void drop_{m}({m} *p) {{\n"
-  s += "    vu_lfree(p->idx, (size_t)p->nidx * sizeof(uint32_t));\n"
   s += "    if (!p->ents) return;\n"
-  s += "    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; vu_dropents_{m}(p->ents, p->nents); vu_lfree(p->ents, (size_t)p->cap * sizeof(ME_{m})); vu_drop_depth--; }}\n"
-  s += "    else vu_defer(vu_freeents_{m}, p->ents, p->nents);\n"
+  s += "    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; vu_dropall_{m}(p); vu_drop_depth--; }}\n"
+  s += "    else {{\n"
+  s += "        {m} *c = ({m} *)vu_malloc(sizeof *c);\n"
+  s += "        *c = *p;\n"
+  s += "        vu_defer(vu_freemap_{m}, c, 0);\n"
+  s += "    }}\n"
   s += "}}"
   return s
 
 fn map_code_io(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   var s = ""
-  s += "/* (no hash kept: an Int key's is a few multiplications, and an entry is 24 bytes for {{Int: Int}}, was 32) */\n"
-  s += "struct ME_{m} {{ {kc} key; {vc} val; bool live; }};\n"
-  s += "static inline bool vu_mlive_{m}(const ME_{m} *en) {{ return en->live; }}\n"
-  s += "/* Small maps (up to VU_SMALL_MAP entries) have no index: a scan comparing keys beats hashing them.\n"
-  s += "   Bigger maps hash with a keyed multiply-mix and probe an index into the entries (linear probing). An index slot is 0\n"
-  s += "   when empty, else 32 bits: the entry's number + 1 in the low log2(slots) bits (it's below the\n"
-  s += "   number of slots), and the top bits of the key's hash above them, so a probe passes over most other\n"
-  s += "   keys without reading their entries. (4 bytes a slot, not 8: a big map's index stays in the cache\n"
-  s += "   twice as well.) */\n"
-  s += "static inline uint32_t vu_mslot_bits_{m}(const {m} *m, uint64_t h, int64_t e) {{\n"
-  s += "    return ((uint32_t)(h >> 32) & ~(uint32_t)(m->nidx - 1)) | (uint32_t)(e + 1);\n"
+  s += "struct ME_{m} {{ {kc} key; {vc} val; }};\n"
+  s += "/* A map with Int, Byte or Bool keys, in insertion order: a table of nidx (from 8)\n"
+  s += "   buckets probed as SwissTable does: a control byte a bucket (empty 0x80, removed 0xFE, else the\n"
+  s += "   top 7 bits of the hash), read 8 at a time (vu_mg_*), so a probe passes over other keys without\n"
+  s += "   reading their buckets, and the key and value are in the bucket the probe finds; ord lists the\n"
+  s += "   buckets in insertion order (nents of them, with removed ones, whose buckets stay removed until the\n"
+  s += "   table is rebuilt: a new key never takes a removed bucket). Keys hash with vu_hash_int_fast, or after\n"
+  s += "   a long probe vu_hash_int (sip). */\n"
+  s += "static inline uint64_t vu_mhash_{m}(const {m} *m, const {kc} *k) {{ return m->sip ? vu_hash_int((int64_t)*k) : vu_hash_int_fast((int64_t)*k, m->nidx); }}   /* (m has a table) */\n"
+  s += "static inline bool vu_mkeq_{m}(const ME_{m} *en, const {kc} *k, uint64_t h) {{ (void)h; return en->key == *k;}}\n"
+  s += "/* The ix-th entry in insertion order, or NULL if it was removed (for loops and to_json) */\n"
+  s += "static inline ME_{m} *vu_ment_{m}(const {m} *m, int64_t ix) {{\n"
+  s += "    uint32_t b = m->ord[ix];\n"
+  s += "    return (m->ctrl[b] & 0x80) ? NULL : &m->ents[b];\n"
   s += "}}\n"
-  s += "static inline uint64_t vu_mhash_{m}(const {m} *m, const {kc} *k) {{ (void)m; return vu_hash_int((int64_t)*k);}}\n"
-  s += "/* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */\n"
-  s += "static inline int64_t vu_mfindh_{m}(const {m} *m, const {kc} *k, uint64_t h, uint64_t *at) {{\n"
-  s += "    uint64_t mask = (uint64_t)m->nidx - 1;\n"
-  s += "    uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;\n"
-  s += "    for (uint64_t i = h & mask;; i = (i + 1) & mask) {{\n"
-  s += "        uint32_t s = m->idx[i];\n"
-  s += "        if (s == 0) {{ *at = i; return -1; }}\n"
-  s += "        if ((s & ~em) != tag) continue;\n"
-  s += "        int64_t e = (int64_t)(s & em) - 1;\n"
-  s += "        const ME_{m} *en = &m->ents[e];\n"
-  s += "        if (vu_mlive_{m}(en) && en->key == *k) return e;\n"
+  s += "/* The bucket holding k (hash h), or -1 */\n"
+  s += "static inline int64_t vu_mfindh_{m}(const {m} *m, const {kc} *k, uint64_t h) {{\n"
+  s += "    uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;\n"
+  s += "    uint8_t tag = (uint8_t)(h >> 57);\n"
+  s += "    for (;;) {{\n"
+  s += "        uint64_t g = vu_mg_load(m->ctrl + pos);\n"
+  s += "        for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {{\n"
+  s += "            uint64_t i = (pos + vu_mg_first(t)) & mask;\n"
+  s += "            if (vu_mkeq_{m}(&m->ents[i], k, h)) return (int64_t)i;\n"
+  s += "        }}\n"
+  s += "        if (vu_mg_empty(g)) return -1;\n"
+  s += "        stride += 8;\n"
+  s += "        pos = (pos + stride) & mask;\n"
+  s += "    }}\n"
+  s += "}}\n"
+  s += "/* vu_mfindh, and when k isn't there, the bucket a new key takes (*at): the first empty one in the\n"
+  s += "   group the probe stopped at, the one vu_mfree finds (a new key never takes a removed bucket); not\n"
+  s += "   after a long probe, so vu_madd counts it again */\n"
+  s += "static inline int64_t vu_mfindh_at_{m}(const {m} *m, const {kc} *k, uint64_t h, uint64_t *at) {{\n"
+  s += "    uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;\n"
+  s += "    uint8_t tag = (uint8_t)(h >> 57);\n"
+  s += "    for (;;) {{\n"
+  s += "        uint64_t g = vu_mg_load(m->ctrl + pos);\n"
+  s += "        for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {{\n"
+  s += "            uint64_t i = (pos + vu_mg_first(t)) & mask;\n"
+  s += "            if (vu_mkeq_{m}(&m->ents[i], k, h)) return (int64_t)i;\n"
+  s += "        }}\n"
+  s += "        uint64_t e = vu_mg_empty(g);\n"
+  s += "        if (e) {{ if (stride < 8 * VU_IPROBE) *at = (pos + vu_mg_first(e)) & mask; return -1; }}\n"
+  s += "        stride += 8;\n"
+  s += "        pos = (pos + stride) & mask;\n"
   s += "    }}\n"
   s += "}}\n"
   s += "static int64_t vu_mfind_{m}(const {m} *m, const {kc} *k) {{\n"
-  s += "    if (!m->nidx) {{\n"
-  s += "        for (int64_t i = 0; i < m->nents; i++) {{\n"
-  s += "            const ME_{m} *en = &m->ents[i];\n"
-  s += "            if (vu_mlive_{m}(en) && (en->key == *k)) return i;\n"
-  s += "        }}\n"
-  s += "        return -1;\n"
-  s += "    }}\n"
-  s += "    uint64_t at;\n"
-  s += "    return vu_mfindh_{m}(m, k, vu_mhash_{m}(m, k), &at);\n"
+  s += "    if (!m->nidx) return -1;\n"
+  s += "    return vu_mfindh_{m}(m, k, vu_mhash_{m}(m, k));\n"
   s += "}}\n"
-  s += "static void vu_mindex_{m}({m} *m, int64_t want) {{\n"
+  s += "/* An empty bucket for hash h (and how many groups the probe read, in *groups) */\n"
+  s += "static inline uint64_t vu_mfree_{m}(const {m} *m, uint64_t h, int64_t *groups) {{\n"
+  s += "    uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;\n"
+  s += "    for (int64_t n = 1;; n++) {{\n"
+  s += "        uint64_t e = vu_mg_empty(vu_mg_load(m->ctrl + pos));\n"
+  s += "        if (e) {{ *groups = n; return (pos + vu_mg_first(e)) & mask; }}\n"
+  s += "        stride += 8;\n"
+  s += "        pos = (pos + stride) & mask;\n"
+  s += "    }}\n"
+  s += "}}\n"
+  s += "static inline void vu_mset_ctrl_{m}({m} *m, uint64_t i, uint8_t v) {{\n"
+  s += "    m->ctrl[i] = v;\n"
+  s += "    m->ctrl[((i - 8) & (uint64_t)(m->nidx - 1)) + 8] = v;   /* (the first 8 are mirrored past the end) */\n"
+  s += "}}\n"
+  s += "/* A table of n buckets (a power of 2, at least 8) for the live entries, in their order */\n"
+  s += "static void vu_mrehash_{m}({m} *m, int64_t n, bool unused) {{\n"
+  s += "    if (n > ((int64_t)1 << 31)) vu_oom();\n"
+  s += "    uint8_t *ctrl = (uint8_t *)vu_lalloc((size_t)n + 8);\n"
+  s += "    memset(ctrl, 0x80, (size_t)n + 8);\n"
+  s += "    ME_{m} *bk = (ME_{m} *)vu_lalloc((size_t)n * sizeof(ME_{m}));\n"
+  s += "    int64_t oc = m->cap;\n"
+  s += "    uint32_t *ord = (uint32_t *)vu_lalloc((size_t)(m->live > 4 ? m->live : 4) * sizeof(uint32_t));\n"
+  s += "    ME_{m} *old = m->ents;\n"
+  s += "    uint8_t *octrl = m->ctrl;\n"
+  s += "    uint32_t *oord = m->ord;\n"
+  s += "    int64_t on = m->nidx, ne = m->nents;\n"
+  s += "    m->ents = bk; m->ctrl = ctrl; m->nidx = n;\n"
   s += "    int64_t j = 0;\n"
-  s += "    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_{m}(&m->ents[i])) m->ents[j++] = m->ents[i];\n"
-  s += "    m->nents = j;\n"
-  s += "    int64_t n = 8;\n"
-  s += "    while (n < want) {{ if (n >= ((int64_t)1 << 32)) vu_oom(); n *= 2; }}   /* (a slot holds an entry's number in 32 bits) */\n"
-  s += "    vu_lfree(m->idx, (size_t)m->nidx * sizeof(uint32_t));\n"
-  s += "    m->idx = (uint32_t *)vu_lalloc((size_t)n * sizeof(uint32_t));\n"
-  s += "    memset(m->idx, 0, (size_t)n * sizeof(uint32_t));\n"
-  s += "    m->nidx = n;\n"
-  s += "    uint64_t mask = (uint64_t)n - 1;\n"
-  s += "    for (int64_t i = 0; i < m->nents; i++) {{\n"
-  s += "        uint64_t h = vu_mhash_{m}(m, &m->ents[i].key);\n"
-  s += "        uint64_t s = h & mask;\n"
-  s += "        while (m->idx[s]) s = (s + 1) & mask;\n"
-  s += "        m->idx[s] = vu_mslot_bits_{m}(m, h, i);\n"
+  s += "    for (int64_t ix = 0; ix < ne; ix++) {{\n"
+  s += "        ME_{m} *en;\n"
+  s += "        uint32_t b = oord[ix];\n"
+  s += "        if (octrl[b] & 0x80) continue;\n"
+  s += "        en = &old[b];\n"
+  s += "        uint64_t h = vu_mhash_{m}(m, &en->key);\n"
+  s += "        int64_t gs;\n"
+  s += "        uint64_t i = vu_mfree_{m}(m, h, &gs);\n"
+  s += "        vu_mset_ctrl_{m}(m, i, (uint8_t)(h >> 57));\n"
+  s += "        bk[i] = *en;\n"
+  s += "        ord[j++] = (uint32_t)i;\n"
   s += "    }}\n"
+  s += "    vu_lfree(old, (size_t)on * sizeof(ME_{m}));\n"
+  s += "    vu_lfree(octrl, (size_t)on + 8);\n"
+  s += "    vu_lfree(oord, (size_t)oc * sizeof(uint32_t));\n"
+  s += "    m->ord = ord;\n"
+  s += "    m->cap = m->live > 4 ? m->live : 4;\n"
+  s += "    m->nents = j;\n"
+  s += "    m->grow = n - n / 8 - j;\n"
   s += "}}\n"
-  s += "static void vu_mbig_{m}({m} *m) {{\n"
-  s += "    vu_mindex_{m}(m, (m->live + 1) * 2);\n"
+  s += "/* Room for one more key: a bigger table (or the same size, without its removed buckets) */\n"
+  s += "static void vu_mroom_{m}({m} *m, bool unused) {{\n"
+  s += "    int64_t want = (m->live + 1) * 2, n = 8;\n"
+  s += "    while (n < want) n *= 2;\n"
+  s += "    vu_mrehash_{m}(m, n, unused);\n"
   s += "}}\n"
-  s += "/* A new entry for k (not in the map; hash h, and *at the empty slot its probe ended on when the map\n"
-  s += "   has an index), its key copied or (take) taken; returns its number. */\n"
+  s += "/* A new entry for k (not in the map, hash h when the map has a table), its key copied or (take)\n"
+  s += "   taken; returns its bucket (its index in the small array) */\n"
   s += "static int64_t vu_madd_{m}({m} *m, {kc} *k, uint64_t h, uint64_t at, bool take) {{\n"
-  s += "    bool probe = false;\n"
-  s += "    if (!m->nidx) {{\n"
-  s += "        if (m->nents >= VU_SMALL_MAP) {{ vu_mbig_{m}(m); h = vu_mhash_{m}(m, k); probe = true; }}\n"
-  s += "    }} else if ((m->nents + 1) * 4 > m->nidx * 3) {{ vu_mindex_{m}(m, (m->live + 1) * 2); probe = true; }}\n"
-  s += "    if (m->nents >= (int64_t)UINT32_MAX - 1) vu_oom();   /* (the index holds an entry's number + 1 in 32 bits) */\n"
+  s += "    if (!m->nidx) {{ vu_mroom_{m}(m, false); h = vu_mhash_{m}(m, k); at = UINT64_MAX; }}   /* (the first key: a table of 8) */\n"
+  s += "    else if (m->grow <= 0) {{ vu_mroom_{m}(m, false); h = vu_mhash_{m}(m, k); at = UINT64_MAX; }}   /* (the hash depends on the size) */\n"
   s += "    if (m->nents == m->cap) {{\n"
-  s += "        if (m->cap > (int64_t)(PTRDIFF_MAX / sizeof(ME_{m}) / 2)) vu_oom();\n"
-  s += "        /* 4 entries first (most objects are small), then 12, so a typical record grows once; then 1.5x. */\n"
-  s += "        int64_t c = m->cap == 0 ? 4 : m->cap == 4 ? 12 : m->cap + m->cap / 2;\n"
-  s += "        ME_{m} *d = (ME_{m} *)vu_lgrow(m->ents, (size_t)m->cap * sizeof(ME_{m}), (size_t)c * sizeof(ME_{m}), (size_t)m->nents * sizeof(ME_{m}));\n"
-  s += "        m->ents = d;\n"
+  s += "        if (m->cap >= ((int64_t)1 << 31)) vu_oom();\n"
+  s += "        int64_t c = m->cap * 2;\n"
+  s += "        m->ord = (uint32_t *)vu_lgrow(m->ord, (size_t)m->cap * sizeof(uint32_t), (size_t)c * sizeof(uint32_t), (size_t)m->nents * sizeof(uint32_t));\n"
   s += "        m->cap = c;\n"
   s += "    }}\n"
-  s += "    int64_t e = m->nents;\n"
-  s += "    ME_{m} *en = &m->ents[e];\n"
-  s += "    en->key = *k; en->live = true;\n"
-  s += "    m->nents++;\n"
+  s += "    int64_t gs = 0;\n"
+  s += "    uint64_t i = at != UINT64_MAX ? at : vu_mfree_{m}(m, h, &gs);\n"
+  s += "    vu_mset_ctrl_{m}(m, i, (uint8_t)(h >> 57));\n"
+  s += "    m->grow--;\n"
+  s += "    ME_{m} *en = &m->ents[i];\n"
+  s += "    en->key = *k;\n"
+  s += "    m->ord[m->nents++] = (uint32_t)i;\n"
   s += "    m->live++;\n"
-  s += "    if (m->nidx) {{\n"
-  s += "        uint64_t mask = (uint64_t)m->nidx - 1;\n"
-  s += "        if (probe) {{ at = h & mask; while (m->idx[at]) at = (at + 1) & mask; }}\n"
-  s += "        m->idx[at] = vu_mslot_bits_{m}(m, h, e);\n"
+  s += "    if (gs > VU_IPROBE && !m->sip) {{   /* (keys that collide: hash them all with vu_hash_int) */\n"
+  s += "        m->sip = true;\n"
+  s += "        vu_mrehash_{m}(m, m->nidx, false);\n"
+  s += "        return vu_mfindh_{m}(m, k, vu_mhash_{m}(m, k));\n"
   s += "    }}\n"
-  s += "    return e;\n"
+  s += "    return (int64_t)i;\n"
   s += "}}\n"
   s += "static void vu_mput_{m}({m} *m, {kc} *k, {vc} v, bool take) {{\n"
-  s += "    uint64_t h = 0, at = 0;\n"
+  s += "    uint64_t h = 0;\n"
   s += "    int64_t e;\n"
-  s += "    if (m->nidx) {{ h = vu_mhash_{m}(m, k); e = vu_mfindh_{m}(m, k, h, &at); }}\n"
+  s += "    uint64_t at = UINT64_MAX;\n"
+  s += "    if (m->nidx) {{ h = vu_mhash_{m}(m, k); e = vu_mfindh_at_{m}(m, k, h, &at); }}\n"
   s += "    else e = vu_mfind_{m}(m, k);\n"
   s += "    if (e >= 0) {{ ME_{m} *en = &m->ents[e]; drop_{vm}(&en->val);en->val = v; (void)take; return; }}\n"
   s += "    e = vu_madd_{m}(m, k, h, at, take);\n"
@@ -31488,19 +31782,28 @@ fn map_code_io(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "    if (e < 0) return false;\n"
   s += "    ME_{m} *en = &m->ents[e];\n"
   s += "    drop_{vm}(&en->val);\n"
-  s += "    en->live = false;\n"
+  s += "    vu_mset_ctrl_{m}(m, (uint64_t)e, 0xFE);\n"
   s += "    m->live--;\n"
   s += "    return true;\n"
   s += "}}\n"
-  s += "static void vu_dropents_{m}(ME_{m} *ents, int64_t n) {{\n"
-  s += "    for (int64_t i = 0; i < n; i++) {{ ME_{m} *en = &ents[i]; if (!vu_mlive_{m}(en)) continue; drop_{vm}(&en->val);}}\n"
+  s += "static void vu_dropall_{m}({m} *p) {{\n"
+  s += "    for (int64_t ix = 0; ix < p->nents; ix++) {{\n"
+  s += "        ME_{m} *en = vu_ment_{m}(p, ix);\n"
+  s += "        if (en) {{ drop_{vm}(&en->val);(void)en; }}\n"
+  s += "    }}\n"
+  s += "    vu_lfree(p->ents, (size_t)p->nidx * sizeof(ME_{m}));\n"
+  s += "    vu_lfree(p->ctrl, (size_t)p->nidx + 8);\n"
+  s += "    vu_lfree(p->ord, (size_t)p->cap * sizeof(uint32_t));\n"
   s += "}}\n"
-  s += "static void vu_freeents_{m}(void *v, int64_t n) {{ vu_dropents_{m}((ME_{m} *)v, n); free(v); }}\n"
+  s += "static void vu_freemap_{m}(void *v, int64_t n) {{ (void)n; vu_dropall_{m}(({m} *)v); free(v); }}\n"
   s += "static void drop_{m}({m} *p) {{\n"
-  s += "    vu_lfree(p->idx, (size_t)p->nidx * sizeof(uint32_t));\n"
   s += "    if (!p->ents) return;\n"
-  s += "    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; vu_dropents_{m}(p->ents, p->nents); vu_lfree(p->ents, (size_t)p->cap * sizeof(ME_{m})); vu_drop_depth--; }}\n"
-  s += "    else vu_defer(vu_freeents_{m}, p->ents, p->nents);\n"
+  s += "    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) {{ vu_drop_depth++; vu_dropall_{m}(p); vu_drop_depth--; }}\n"
+  s += "    else {{\n"
+  s += "        {m} *c = ({m} *)vu_malloc(sizeof *c);\n"
+  s += "        *c = *p;\n"
+  s += "        vu_defer(vu_freemap_{m}, c, 0);\n"
+  s += "    }}\n"
   s += "}}"
   return s
 

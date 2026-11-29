@@ -1,6 +1,8 @@
 /* (a removed entry's key has len -1: no flag of its own, so an entry is 40 bytes for {Str: Int}, was 48) */
 struct ME_@@M@@ { @@KC@@ key; @@VC@@ val; uint64_t hash; };
 static inline bool vu_mlive_@@M@@(const ME_@@M@@ *en) { return en->key.len >= 0; }
+/* The ix-th entry in insertion order, or NULL if it was removed (for loops and to_json) */
+static inline ME_@@M@@ *vu_ment_@@M@@(const @@M@@ *m, int64_t ix) { return vu_mlive_@@M@@(&m->ents[ix]) ? &m->ents[ix] : NULL; }
 /* Small maps (up to VU_SMALL_MAP entries) have no index: a scan comparing keys beats hashing them.
    Bigger maps hash with a keyed multiply-mix (vu_fhash; SipHash once an insert's probe runs past
    VU_MPROBE slots, see vu_msip) and probe an index into the entries (linear probing). An index slot is 0
@@ -40,6 +42,14 @@ static void vu_mindex_@@M@@(@@M@@ *m, int64_t want) {
     int64_t j = 0;
     for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_@@M@@(&m->ents[i])) m->ents[j++] = m->ents[i];
     m->nents = j;
+    if (m->adead > 4096 && m->adead * 2 > m->aused) {
+        /* (most of the keys' bytes are dead: the live keys copied into new chunks) */
+        void *ak = NULL; uint8_t *ap = NULL; int64_t aleft = 0, aused = 0;
+        for (int64_t i = 0; i < m->nents; i++)
+            if (m->ents[i].key.cap < 0) m->ents[i].key = vu_akey(&ak, &ap, &aleft, &aused, &m->ents[i].key);
+        vu_afree(m->ak);
+        m->ak = ak; m->ap = ap; m->aleft = aleft; m->aused = aused; m->adead = 0;
+    }
     int64_t n = 8;
     while (n < want) { if (n >= ((int64_t)1 << 32)) vu_oom(); n *= 2; }   /* (a slot holds an entry's number in 32 bits) */
     vu_lfree(m->idx, (size_t)m->nidx * sizeof(uint32_t));
@@ -90,7 +100,7 @@ static int64_t vu_madd_@@M@@(@@M@@ *m, @@KC@@ *k, uint64_t h, uint64_t at, bool 
     }
     int64_t e = m->nents;
     ME_@@M@@ *en = &m->ents[e];
-    en->key = take ? *k : vu_str_dup(k); en->hash = m->nidx ? h : 0;
+    en->key = take ? *k : vu_akey(&m->ak, &m->ap, &m->aleft, &m->aused, k); en->hash = m->nidx ? h : 0;
     m->nents++;
     m->live++;
     if (m->nidx) {
@@ -123,6 +133,7 @@ static bool vu_mremove_@@M@@(@@M@@ *m, const @@KC@@ *k) {
     int64_t e = vu_mfind_@@M@@(m, k);
     if (e < 0) return false;
     ME_@@M@@ *en = &m->ents[e];
+    if (en->key.cap < 0) m->adead += en->key.len;
     drop_Str(&en->key);drop_@@VM@@(&en->val);
     en->key = (vu_str){NULL, -1, 0};
     m->live--;
@@ -132,9 +143,10 @@ static void vu_dropents_@@M@@(ME_@@M@@ *ents, int64_t n) {
     for (int64_t i = 0; i < n; i++) { ME_@@M@@ *en = &ents[i]; if (!vu_mlive_@@M@@(en)) continue; drop_Str(&en->key);drop_@@VM@@(&en->val);}
 }
 static void vu_freeents_@@M@@(void *v, int64_t n) { vu_dropents_@@M@@((ME_@@M@@ *)v, n); free(v); }
+static void vu_freeak_@@M@@(void *v, int64_t n) { (void)n; vu_afree(v); }
 static void drop_@@M@@(@@M@@ *p) {
     vu_lfree(p->idx, (size_t)p->nidx * sizeof(uint32_t));
     if (!p->ents) return;
-    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) { vu_drop_depth++; vu_dropents_@@M@@(p->ents, p->nents); vu_lfree(p->ents, (size_t)p->cap * sizeof(ME_@@M@@)); vu_drop_depth--; }
-    else vu_defer(vu_freeents_@@M@@, p->ents, p->nents);
+    if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) { vu_drop_depth++; vu_dropents_@@M@@(p->ents, p->nents); vu_lfree(p->ents, (size_t)p->cap * sizeof(ME_@@M@@)); vu_afree(p->ak); vu_drop_depth--; }
+    else { vu_defer(vu_freeents_@@M@@, p->ents, p->nents); vu_defer(vu_freeak_@@M@@, p->ak, 0); }
 }

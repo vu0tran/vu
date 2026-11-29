@@ -1,0 +1,41 @@
+# attack: a Str-key map keeps its keys' bytes in chunks of its own; keys kept after the map is gone, a churn that kills most of the bytes (the live keys copied into new chunks), long keys (not in chunks), the empty key, a map moved and returned must all keep their keys
+# expect: output 2000 k0k1999 12000 4413772224676858632 2 2 3 1515
+type Holder:
+  m: {Str: Int}
+
+fn keys_of(m: {Str: Int}) -> [Str]:
+  var out: [Str] = []
+  for k, v in m: out.push(k)
+  return out
+
+fn build() -> Holder:
+  var m: {Str: Int} = {}
+  for i in 0..50: m["key-{i}"] = i
+  return Holder(m)
+
+fn main():
+  var kept: [Str] = []
+  if true:
+    var m: {Str: Int} = {}
+    for i in 0..2000: m["k{i}"] = i
+    kept = keys_of(m)
+  var junk: [Str] = []
+  for i in 0..5000: junk.push("x{i}yyyyyyyyyyyyyyyy")
+  var c: {Str: Int} = {}
+  var h = 0
+  for round in 0..40:
+    for i in 0..3000: c["r{round}-{i}"] = i
+    for i in 0..3000:
+      if i % 10 != 0: c.remove("r{round}-{i}")
+  for k, v in c: h = h *% 31 +% k.len +% v
+  var long: {Str: Int} = {}
+  var big = ""
+  for i in 0..300: big += "L"
+  long[big] = 1
+  long[""] = 2
+  long[big + "!"] = 3
+  long.remove(big)
+  let hd = build()
+  var hs = 0
+  for k, v in hd.m: hs += k.len + v
+  print("{kept.len} " + kept[0] + kept[1999] + " {c.len} {h} {long.len} {long[""]} {long[big + "!"]} {hs}")

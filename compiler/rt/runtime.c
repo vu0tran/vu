@@ -1818,6 +1818,36 @@ static void vu_sort_key_str(void *base, int64_t n, size_t sz, vu_str (*key)(void
         if (vu_i < vu_mid) { memcpy(vu_dst + vu_k, vu_src + vu_i, (size_t)(vu_mid - vu_i) * sizeof(T)); vu_k += vu_mid - vu_i; } \
         if (vu_j < vu_hi) memcpy(vu_dst + vu_k, vu_src + vu_j, (size_t)(vu_hi - vu_j) * sizeof(T)); \
     }
+/* xs.sift_up(i, by: f) and xs.sift_down(i, by: f) (std/heap.vu): the element at i is held in vu_x and
+   the elements it passes move into the hole it leaves, one copy a level (as Rust's BinaryHeap), and it
+   is written once at the end. sift_down goes to the bottom along the children that go first (one
+   comparison a level), then back up, no higher than i. */
+#define VU_SIFT_UPTO(CALL, F, DEREF, TOP) \
+    while (vu_i > (TOP)) { \
+        int64_t vu_p = (vu_i - 1) >> 1; \
+        if (!CALL(F, DEREF(&vu_x), DEREF(&vu_a[vu_p]))) break; \
+        vu_a[vu_i] = vu_a[vu_p]; vu_i = vu_p; \
+    }
+#define VU_SIFT_UP(T, L, I, CALL, F, DEREF, LINE) do { \
+    T *vu_a = (L)->data; int64_t vu_n = (L)->len, vu_i = (I); \
+    if ((uint64_t)vu_i >= (uint64_t)vu_n) vu_fail(LINE, "sift_up(%lld) on a list of length %lld", (long long)vu_i, (long long)vu_n); \
+    T vu_x = vu_a[vu_i]; \
+    VU_SIFT_UPTO(CALL, F, DEREF, 0) \
+    vu_a[vu_i] = vu_x; \
+} while (0)
+#define VU_SIFT_DOWN(T, L, I, CALL, F, DEREF, LINE) do { \
+    T *vu_a = (L)->data; int64_t vu_n = (L)->len, vu_i = (I), vu_s = vu_i; \
+    if ((uint64_t)vu_i >= (uint64_t)vu_n) vu_fail(LINE, "sift_down(%lld) on a list of length %lld", (long long)vu_i, (long long)vu_n); \
+    T vu_x = vu_a[vu_i]; \
+    int64_t vu_c = 2 * vu_i + 1;   /* (i < n, so no overflow) */ \
+    while (vu_c < vu_n - 1) { \
+        vu_c += (int64_t)CALL(F, DEREF(&vu_a[vu_c + 1]), DEREF(&vu_a[vu_c])); \
+        vu_a[vu_i] = vu_a[vu_c]; vu_i = vu_c; vu_c = 2 * vu_i + 1; \
+    } \
+    if (vu_c == vu_n - 1) { vu_a[vu_i] = vu_a[vu_c]; vu_i = vu_c; } \
+    VU_SIFT_UPTO(CALL, F, DEREF, vu_s) \
+    vu_a[vu_i] = vu_x; \
+} while (0)
 #define VU_SORT_BY(T, DATA, LEN, REV, CALL, F, DEREF) do { \
     T *vu_a = (DATA); int64_t vu_n = (LEN); bool vu_rev = (REV); \
     if (vu_n > (int64_t)(PTRDIFF_MAX / sizeof(T))) vu_oom(); \
@@ -2352,6 +2382,20 @@ static inline uint64_t vu_hash_int(int64_t v) {
 #else
 static inline uint64_t vu_hash_int(int64_t v) { return vu_siphash((const uint8_t *)&v, 8); }
 #endif
+/* Int-key maps hash with one multiplication first: the key, xored with the per-run key, times
+   2^64/phi, and a table of 2^lg buckets picks one by the product's top lg bits (Fibonacci hashing:
+   keys in a run, or in a run with any stride, spread evenly, so dense keys hardly collide), rotated
+   down to the low bits; the tag is the 7 bits below them. A map whose insert probes past VU_IPROBE
+   groups of 8 buckets (random keys at the 7/8 load reach 17 to 23, never 32 in 8M-key runs) switches to
+   vu_hash_int for good, so keys chosen to collide can't make it slow. */
+#ifndef VU_IPROBE
+#define VU_IPROBE 32
+#endif
+static inline uint64_t vu_hash_int_fast(int64_t v, int64_t nidx) {
+    uint64_t p = ((uint64_t)v ^ vu_sip_k0) * 0x9E3779B97F4A7C15ULL;
+    int r = __builtin_ctzll((uint64_t)nidx);
+    return (p << r) | (p >> ((64 - r) & 63));
+}
 
 /* Str keys of maps: a keyed multiply-mix in the style of wyhash, a few multiplications for a short
    key (SipHash is about 80 instructions). Both operands of every multiplication carry a part of the
@@ -2391,6 +2435,49 @@ static inline uint64_t vu_fhash(const uint8_t *p, size_t n) {
 static inline uint64_t vu_fhash(const uint8_t *p, size_t n) { return vu_siphash(p, n); }
 #endif
 
+/* A Str-key map keeps its keys' bytes in chunks of its own (a key is then a view, cap -1): one
+   allocation per chunk instead of one per key, and the chunks freed together. A removed key's
+   bytes stay until the map is reindexed with more than half its chunks' bytes dead, when the live
+   keys are copied into new chunks. */
+typedef struct vu_achunk { struct vu_achunk *next; } vu_achunk;
+static vu_str vu_akey(void **chunks, uint8_t **ap, int64_t *aleft, int64_t *aused, const vu_str *k) {
+    int64_t n = k->len;
+    if (n == 0) return vu_str_lit("", 0);
+    if (n > 256) return vu_str_dup(k);
+    if (*aleft < n) {
+        int64_t sz = *aused < 4096 ? 4096 : *aused > (1 << 20) ? (1 << 20) : *aused;
+        vu_achunk *c = (vu_achunk *)vu_malloc(sizeof(vu_achunk) + (size_t)sz);
+        c->next = (vu_achunk *)*chunks;
+        *chunks = c;
+        *ap = (uint8_t *)(c + 1);
+        *aleft = sz;
+    }
+    vu_str r = {*ap, n, -1};
+    memcpy(*ap, k->data, (size_t)n);
+    *ap += n; *aleft -= n; *aused += n;
+    return r;
+}
+static void vu_afree(void *chunks) {
+    for (vu_achunk *c = (vu_achunk *)chunks; c;) { vu_achunk *nx = c->next; free(c); c = nx; }
+}
+/* A map's control bytes, 8 at a time (the map templates): each is 0x80 (empty), 0xFE (removed) or
+   a hash's top 7 bits. vu_mg_match marks the bytes equal to tag (and rarely, after a match, one
+   that isn't: the key is compared anyway), vu_mg_empty the empty ones; vu_mg_first gives the first
+   marked byte's place. */
+static inline uint64_t vu_mg_load(const uint8_t *c) {
+    uint64_t g;
+    memcpy(&g, c, 8);
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    g = __builtin_bswap64(g);
+#endif
+    return g;
+}
+static inline uint64_t vu_mg_match(uint64_t g, uint8_t tag) {
+    uint64_t x = g ^ (0x0101010101010101ULL * tag);
+    return (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
+}
+static inline uint64_t vu_mg_empty(uint64_t g) { return g & ~(g << 1) & 0x8080808080808080ULL; }
+static inline uint64_t vu_mg_first(uint64_t t) { return (uint64_t)__builtin_ctzll(t) >> 3; }
 /* Capabilities: zero-size tokens. Only main receives them, so only code handed one can use it. */
 typedef struct { char unused; } vu_cap;
 /* A function value: the C function, cast back to its real type at each call (vu_call_<type>), and the

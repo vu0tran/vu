@@ -1,0 +1,8 @@
+# attack: sift_down past the end of the list stops the program with the index and the length
+# expect: panic sift_down(3) on a list of length 3
+fn main():
+  var xs = [3, 1, 2]
+  var i = 0
+  for x in xs: i += 1
+  xs.sift_down(i, by: fn(a: Int, b: Int) -> Bool => a < b)
+  print("{xs[0]}")

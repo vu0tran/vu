@@ -13,47 +13,21 @@
 
 fn push[T](var h: [T], own x: T, before: fn(T, T) -> Bool):
   h.push(x)
-  var i = h.len - 1
-  while i > 0:
-    let p = (i - 1) / 2
-    if not before(h[i], h[p]): break
-    h.swap(i, p)
-    i = p
+  h.sift_up(h.len - 1, by: before)
 
 fn pop[T](var h: [T], before: fn(T, T) -> Bool) -> T:
   if h.len == 0: panic("heap.pop() on an empty heap")
   h.swap(0, h.len - 1)
   let top = h.pop()
-  var i = 0
-  let n = h.len
-  # The last element, now at the top, is about as late as any: take it down to the bottom along the
-  # children that go first (one comparison a level, not two), then back up as far as it belongs.
-  while true:
-    let l = 2 * i + 1
-    if l >= n: break
-    var c = l
-    if l + 1 < n and before(h[l + 1], h[l]): c = l + 1
-    h.swap(i, c)
-    i = c
-  while i > 0:
-    let p = (i - 1) / 2
-    if not before(h[i], h[p]): break
-    h.swap(i, p)
-    i = p
+  # The last element, now at the top, is about as late as any: sift_down takes it to the bottom along
+  # the children that go first (one comparison a level, not two), then back up as far as it belongs,
+  # moving the elements it passes into its place rather than swapping.
+  if h.len > 0: h.sift_down(0, by: before)
   return top
 
 # A list made into a heap in place, in time in proportion to its length.
 fn heapify[T](var h: [T], before: fn(T, T) -> Bool):
   var k = h.len / 2 - 1
   while k >= 0:
-    var i = k
-    let n = h.len
-    while true:
-      let l = 2 * i + 1
-      if l >= n: break
-      var c = l
-      if l + 1 < n and before(h[l + 1], h[l]): c = l + 1
-      if not before(h[c], h[i]): break
-      h.swap(i, c)
-      i = c
+    h.sift_down(k, by: before)
     k -= 1
