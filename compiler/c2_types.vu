@@ -150,6 +150,8 @@ type G:
   par_var: Str = ""
   par_line: Int = 0
   par_elems: {Int: Int} = {}
+  par_ok: Str = ""          # the C flag: every owned list holds every index the loop gives
+  par_owned: {Int: Int} = {} # in a par loop's body: list variable -> the line of its first xs[i] (checked once, before the loop)
   uses_par, uses_float_parse, uses_tasks, uses_memo, uses_smap: Bool = false
   tcache: {Int: Str} = {}
   scache: {Int: Str} = {}

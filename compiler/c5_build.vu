@@ -2521,7 +2521,7 @@ fn main(fs: Fs, os: Os):
       let fe = 1000.0 * (t1 - t0)
       eprint("vu: front end {fe:.1} ms")
     exit(0)
-  if tsan: csrc = replace_all(csrc, "schedule(dynamic)", "schedule(static)")
+  if tsan: csrc = replace_all(csrc, "schedule(dynamic, ", "schedule(static, ")
   # --lib: a shared library of the export fn functions, and a C header declaring them
   var lib_head = ""
   var mac = false

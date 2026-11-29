@@ -3918,3 +3918,38 @@ within 1.5%, nsieve 3% fewer. Not run here: the full gate.
   the Xeon VM C++'s bits were ahead, but that comparison is also C++ against C, not bits against
   bytes alone). Worth doing as a table once nsieve is measured with Vu's own bits on three CPU
   families.
+
+**Par loops: chunks, and owned elements checked once.** Every par loop was `schedule(dynamic)`, which
+hands out one pass at a time: each thread fetches the next index from one shared counter, so a loop
+with a light body spent its time on that counter's cache line. `bench/design/soa_par` (4M particles,
+50 steps) took 0.43 s on one thread, 1.30 s on two and 0.70 s on four. Two changes, both in the par
+loop's own code (the `n.is_par` branch of s_range in c4_stmt.vu, and par_elem in c3_expr.vu; the
+ordinary loops' code is untouched):
+
+- *Chunks:* a thread takes `cnt / (threads * 16)` passes at a time (at least one), still dynamic, so
+  uneven passes stay balanced (about 16 chunks a thread) and a fine-grained loop no longer contends.
+  (`--tsan` builds turn it into `schedule(static, chunk)`, as they turned dynamic into static.)
+- *Owned elements:* `xs[i]` with `i` the counter was checked on every access. Now the loop checks once,
+  before its threads start, whether every index it will give lies in each such list (whose length
+  can't change in the loop: only `xs[i]` may be touched there); when it does, the accesses read the
+  element directly, and when not (a body that only touches `xs[i]` under `if i < xs.len`), each
+  access checks as before. So nothing a program does changes, nor its message when it goes past the end.
+
+Thread counts by `OMP_NUM_THREADS`, which the Rust twins read too (`std::thread::scope`, chunks
+written by hand, no crates); median of 3, `bench/design/threads.sh`:
+
+| | 1 thread | 2 | 4 | 8 |
+|---|---|---|---|---|
+| `soa_par`: Vu before | 0.43 s | 1.30 s | 0.70 s | 0.42 s |
+| `soa_par`: Vu now | **0.40 s** | **0.24 s** | **0.24 s** | **0.21 s** |
+| `soa_par`: Rust | 0.34 s | 0.32 s | 0.30 s | 0.22 s |
+| mandelbrot 8000: Vu before / now / Rust | 3.36 / 3.33 / 3.25 s | 1.71 / 1.71 / 1.68 | 0.87 / 0.90 / 0.86 | 0.55 / 0.54 / 0.56 |
+| spectral-norm 4000: Vu before / now / Rust | 1.02 / 1.02 / 0.64 s | 0.51 / 0.51 / 0.32 | 0.26 / 0.26 / 0.17 | 0.16 / 0.17 / 0.13 |
+
+Mandelbrot and spectral-norm (heavy rows, uneven in mandelbrot) are unchanged within noise; the light
+loop is 5.4x faster on two threads and now ahead of Rust's at 2 to 8 (Rust spawns its threads on every
+step). Spectral-norm's single-thread gap to Rust is its inner loop's, not the par loop's. On the
+shared M1 Max; Linux numbers come from the bench CI. Attack round (targeted 1026): a loop over more
+indexes than the list holds touching `xs[i]` only in range, a step and an inclusive range, a negative
+start guarded by `if`, a 100,000-pass loop in chunks, and one that really goes past the end: found
+nothing (the same output and message as before).

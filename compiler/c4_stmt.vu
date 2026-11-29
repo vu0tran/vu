@@ -1240,6 +1240,7 @@ fn s_range(var g: G, n: Node) -> Bool:
   var decl_in_body = ""
   var k_of_par = ""
   var cnt_of_par = ""
+  var par_marks: [Int] = []
   if n.is_par:
     let cnt = tmp(&g)
     let k = tmp(&g)
@@ -1254,12 +1255,22 @@ fn s_range(var g: G, n: Node) -> Bool:
     # backtrace to the frame of the function running the loop.
     let top = tmp(&g)
     emit(&g, "VU_PAR_TOP(" + top + ");")
+    # the lists the body owns an element of: their lengths checked here, once (par_check_owned)
+    g.par_owned = {}
+    g.par_ok = tmp(&g)
+    par_marks.push(g.lines.len)
+    emit(&g, "/* vu par checks */")
+    # Chunks: a thread takes ck passes at a time, so a fine-grained loop doesn't hand out one pass
+    # at a time (every thread fetching from one counter: bench/design/soa_par was slower on 4 threads
+    # than on 1), while about 16 chunks a thread keep uneven passes (mandelbrot's rows) balanced.
+    let ck = tmp(&g)
+    emit(&g, "int64_t " + ck + " = (int64_t)(" + cnt + " / ((uint64_t)vu_par_threads() * 16)); if (" + ck + " < 1) " + ck + " = 1;")
     emit(&g, "__atomic_add_fetch(&vu_par_live, 1, __ATOMIC_SEQ_CST);")
     emit(&g, "#pragma omp parallel")
     open(&g, "{{")
     emit(&g, "vu_thread_guard();")
     emit(&g, "VU_PAR_JOIN(" + top + ");")
-    emit(&g, "#pragma omp for schedule(dynamic)")
+    emit(&g, "#pragma omp for schedule(dynamic, " + ck + ")")
     k_of_par = k + ""
     cnt_of_par = cnt + ""
     decl_in_body = "int64_t " + cn + " = (int64_t)((uint64_t)" + ta + " + " + k + " * (uint64_t)" + step + ");"
@@ -1267,6 +1278,8 @@ fn s_range(var g: G, n: Node) -> Bool:
   var div = false
   if n.is_par:
     div = loop_copy(&g, n, "for (uint64_t " + k_of_par + " = 0; " + k_of_par + " < " + cnt_of_par + "; " + k_of_par + "++) {{", cn, decl_in_body, &lp)
+    g.lines[par_marks[0]] = "bool " + g.par_ok + " = " + par_check_owned(g, ta, cnt_of_par, step) + ";"
+    g.par_owned = {}
     for v in frozen: g.vars[v].frozen.pop()
     g.par_on = false
     close(&g)
@@ -2333,3 +2346,13 @@ fn has_orelse(e: Node) -> Bool:
   for k in e.kids:
     if has_orelse(k): return true
   return false
+
+# Before a par loop's threads start: whether each list the body owns an element of (xs[i], i the
+# counter) holds every index the loop gives (ta, ta + step, ..., cnt of them), as one C condition.
+fn par_check_owned(g: G, ta: Str, cnt: Str, step: Str) -> Str:
+  var out: [Str] = ["1"]
+  for v, line in g.par_owned:
+    let l = "(" + var_lv(g, v) + ").len"
+    let last = "((int64_t)((uint64_t)" + ta + " + (" + cnt + " - 1) * (uint64_t)" + step + "))"
+    out.push("(" + cnt + " == 0 || (" + cnt + " <= (uint64_t)" + l + " && " + ta + " >= 0 && " + last + " < (int64_t)" + l + "))")
+  return join(out, " && ")

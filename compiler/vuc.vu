@@ -2028,6 +2028,8 @@ type G:
   par_var: Str = ""
   par_line: Int = 0
   par_elems: {Int: Int} = {}
+  par_ok: Str = ""          # the C flag: every owned list holds every index the loop gives
+  par_owned: {Int: Int} = {} # in a par loop's body: list variable -> the line of its first xs[i] (checked once, before the loop)
   uses_par, uses_float_parse, uses_tasks, uses_memo, uses_smap: Bool = false
   tcache: {Int: Str} = {}
   scache: {Int: Str} = {}
@@ -3866,7 +3868,14 @@ fn par_elem(var g: G, v: Int, e: Node) -> Place:
     g.vars[pv].moved_line = g.vars[v].moved_line
     g.par_elems[v] = pv
   let i = lookup(g, g.par_var)
-  return Place(true, pv, "(*vu_at_" + mg(g, vty) + "(&" + var_lv(g, v) + ", " + g.vars[i].cname + ", {e.line}))", inner_of(vty), false, false)
+  # (the loop checks once, before its threads start, whether every index it will give lies in the
+  # list, whose length can't change in the loop since only xs[i] may be touched there: if so, par_ok
+  # is true and no access checks again; if not, each checks as before, so a body that only reads
+  # xs[i] where i is in range still runs)
+  if not (v in g.par_owned): g.par_owned[v] = e.line
+  let l = var_lv(g, v)
+  let ix = g.vars[i].cname + ""
+  return Place(true, pv, "(*(" + g.par_ok + " ? &(" + l + ").data[" + ix + "] : vu_at_" + mg(g, vty) + "(&" + l + ", " + ix + ", {e.line})))", inner_of(vty), false, false)
 
 # The type of e, without keeping any ownership effects of generating it.
 fn probe_type(var g: G, e: Node) -> Str:
@@ -8982,6 +8991,7 @@ fn s_range(var g: G, n: Node) -> Bool:
   var decl_in_body = ""
   var k_of_par = ""
   var cnt_of_par = ""
+  var par_marks: [Int] = []
   if n.is_par:
     let cnt = tmp(&g)
     let k = tmp(&g)
@@ -8996,12 +9006,22 @@ fn s_range(var g: G, n: Node) -> Bool:
     # backtrace to the frame of the function running the loop.
     let top = tmp(&g)
     emit(&g, "VU_PAR_TOP(" + top + ");")
+    # the lists the body owns an element of: their lengths checked here, once (par_check_owned)
+    g.par_owned = {}
+    g.par_ok = tmp(&g)
+    par_marks.push(g.lines.len)
+    emit(&g, "/* vu par checks */")
+    # Chunks: a thread takes ck passes at a time, so a fine-grained loop doesn't hand out one pass
+    # at a time (every thread fetching from one counter: bench/design/soa_par was slower on 4 threads
+    # than on 1), while about 16 chunks a thread keep uneven passes (mandelbrot's rows) balanced.
+    let ck = tmp(&g)
+    emit(&g, "int64_t " + ck + " = (int64_t)(" + cnt + " / ((uint64_t)vu_par_threads() * 16)); if (" + ck + " < 1) " + ck + " = 1;")
     emit(&g, "__atomic_add_fetch(&vu_par_live, 1, __ATOMIC_SEQ_CST);")
     emit(&g, "#pragma omp parallel")
     open(&g, "{{")
     emit(&g, "vu_thread_guard();")
     emit(&g, "VU_PAR_JOIN(" + top + ");")
-    emit(&g, "#pragma omp for schedule(dynamic)")
+    emit(&g, "#pragma omp for schedule(dynamic, " + ck + ")")
     k_of_par = k + ""
     cnt_of_par = cnt + ""
     decl_in_body = "int64_t " + cn + " = (int64_t)((uint64_t)" + ta + " + " + k + " * (uint64_t)" + step + ");"
@@ -9009,6 +9029,8 @@ fn s_range(var g: G, n: Node) -> Bool:
   var div = false
   if n.is_par:
     div = loop_copy(&g, n, "for (uint64_t " + k_of_par + " = 0; " + k_of_par + " < " + cnt_of_par + "; " + k_of_par + "++) {{", cn, decl_in_body, &lp)
+    g.lines[par_marks[0]] = "bool " + g.par_ok + " = " + par_check_owned(g, ta, cnt_of_par, step) + ";"
+    g.par_owned = {}
     for v in frozen: g.vars[v].frozen.pop()
     g.par_on = false
     close(&g)
@@ -10075,6 +10097,16 @@ fn has_orelse(e: Node) -> Bool:
   for k in e.kids:
     if has_orelse(k): return true
   return false
+
+# Before a par loop's threads start: whether each list the body owns an element of (xs[i], i the
+# counter) holds every index the loop gives (ta, ta + step, ..., cnt of them), as one C condition.
+fn par_check_owned(g: G, ta: Str, cnt: Str, step: Str) -> Str:
+  var out: [Str] = ["1"]
+  for v, line in g.par_owned:
+    let l = "(" + var_lv(g, v) + ").len"
+    let last = "((int64_t)((uint64_t)" + ta + " + (" + cnt + " - 1) * (uint64_t)" + step + "))"
+    out.push("(" + cnt + " == 0 || (" + cnt + " <= (uint64_t)" + l + " && " + ta + " >= 0 && " + last + " < (int64_t)" + l + "))")
+  return join(out, " && ")
 # ============================================================================ struct-of-arrays lists
 #
 # A list of a plain struct (`type P: x, y: Float`, only Int, Float, Bool and Byte fields) may be kept
@@ -13508,7 +13540,7 @@ fn main(fs: Fs, os: Os):
       let fe = 1000.0 * (t1 - t0)
       eprint("vu: front end {fe:.1} ms")
     exit(0)
-  if tsan: csrc = replace_all(csrc, "schedule(dynamic)", "schedule(static)")
+  if tsan: csrc = replace_all(csrc, "schedule(dynamic, ", "schedule(static, ")
   # --lib: a shared library of the export fn functions, and a C header declaring them
   var lib_head = ""
   var mac = false
@@ -15223,6 +15255,12 @@ fn rt_runtime() -> Str:
   s += "/* par loops running in the process now (the C runtime's check that an extern call isn't inside one\n"
   s += "   asks OpenMP only while one is) */\n"
   s += "VU_G int64_t vu_par_live;\n"
+  s += "#ifdef VU_PAR\n"
+  s += "int omp_get_max_threads(void);\n"
+  s += "static inline int vu_par_threads(void) {{ int t = omp_get_max_threads(); return t > 0 ? t : 1; }}\n"
+  s += "#else\n"
+  s += "static inline int vu_par_threads(void) {{ return 1; }}\n"
+  s += "#endif\n"
   s += "VU_G char vu_pbuf[4096];\n"
   s += "VU_G size_t vu_plen;\n"
   s += "static void vu_pflush(void) {{\n"
