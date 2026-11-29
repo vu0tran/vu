@@ -2036,7 +2036,9 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   # part 0, instead of parsed by each
   let cc0 = cflags[0][find_last(cflags[0], "/") + 1..cflags[0].len]
   var pch = ""
-  if cc0.find("clang", 0) >= 0 and parts.len > 0:
+  # (macOS's cc is clang too: an optimized split build of vtsc took 7% less CPU time with the header)
+  let is_clang = cc0.find("clang", 0) >= 0 or (cc0 == "cc" and fs.exists("/System/Library/CoreServices/SystemVersion.plist"))
+  if is_clang and parts.len > 0:
     pch = slot + "/head-" + hkey[0..24] + ".pch"
     if not fs.exists(pch):
       # (the header stays next to it: clang checks the file a precompiled header was made from)

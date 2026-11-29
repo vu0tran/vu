@@ -3653,3 +3653,7 @@ the top of the Int range) and 829 (the overflowing pass of an unrolled loop stil
 program): pass, sanitizers clean, C audit clean. (Raising clang's unroll threshold to 450 for
 everything did the same for mandelbrot and n-body but made the compiler 2.5% slower.)
 
+Split builds on macOS with the default cc (which is clang) now use the precompiled header, as they
+did only when the compiler's name said clang: an optimized build of vtsc 62.3 -> 57.6 s of CPU time
+(-7.6%, two runs each, fresh part caches; wall 11.9-12.1 -> 12.3-12.5 s on a loaded machine).
+
