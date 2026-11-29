@@ -1,7 +1,11 @@
-# attack: float() of proven Int arithmetic computed in double must equal the Int computation: a halved product (the division truncates), negative parts, a division that isn't by a power of two (kept in Int), values near 2^53, a callee
-# expect: output 11.905345924389 532975 3.3777103174699923e+17 134550
+# attack: float() of proven Int arithmetic computed in double must equal the Int computation: a halved product (the division truncates), odd sums halved and quartered (3.0, not 3.5: computed in double, the quotient is truncated), negative parts, a division that isn't by a power of two (kept in Int), values near 2^53, a callee
+# expect: output 11.905345924389 26898761.905346081 532975 3.3777103174699923e+17 134550
 fn a(i: Int, j: Int) -> Float:
   return 1.0 / float((i + j) * (i + j + 1) / 2 + i + 1)
+
+# (the product makes the proof's box wide enough for the double path, so the odd quotients take it too)
+fn h(i: Int, j: Int) -> Float:
+  return 1.0 / float((i + j) * (i + j + 1) / 2 + i + 1) + float((i + j + 1) / 2) + float((i * 3 + j) / 4)
 
 fn main():
   let n = arg(1, 300)
@@ -9,6 +13,10 @@ fn main():
   for i in 0..n:
     for j in 0..n:
       s += a(i, j)
+  var o = 0.0
+  for i in 0..n:
+    for j in 0..n:
+      o += h(i, j)
   var t = 0.0
   for i in 0..n:
     t += float((i - 150) * (i - 151) / 4 - i * 3) + float((i * 7 + 5) / 3)
@@ -18,4 +26,4 @@ fn main():
   var w = 0.0
   for i in 0..n:
     w += float(9007199254740000 + i * 3) - 9007199254740000.0
-  print("{s:.12} {t} {u} {w}")
+  print("{s:.12} {o:.9} {t} {u} {w}")
