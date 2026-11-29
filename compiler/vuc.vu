@@ -9947,7 +9947,10 @@ type Soa:
   okid: {Int: Bool} = {}
   subp: {Str: Str} = {}   # while rewriting a for loop's body: its variable -> P, when only x.f is used
   subb: {Str: Node} = {}  # ... -> the list it goes through
-  subi: {Str: Str} = {}   # ... -> the index variable  # [P] nodes the statement around them makes allowed (e.push(v) as a statement)
+  subi: {Str: Str} = {}   # ... -> the index variable
+  pctr: Str = ""          # the counter of the par loop being checked
+  pw: [Str] = []          # the split lists its body writes elements of
+  parsub: {Str: Str} = {} # in a par loop's body: "e.part" -> the variable that part is swapped into  # [P] nodes the statement around them makes allowed (e.push(v) as a statement)
 
 # Every file's items take part: load_program has already given every name and type its full name
 # (geo__P, [geo__P]) wherever it's written, so the rewrite sees one program.
@@ -10187,7 +10190,10 @@ fn soa_check(var s: Soa, n: Node, ctx: Str, up: Node):
       if ctx == "store": gather = false
       if ctx == "ref" or ctx == "field": soa_mark(&s, q)   # (&ps[i], or a method called on an element)
       if not soa_simple(n.kids[0]) or not soa_simple(n.kids[1]): soa_mark(&s, q)
-      if s.par > 0: soa_mark(&s, q)
+      # in a par loop: e a variable indexed by the loop's counter (each part is then swapped out
+      # into a variable of its own for the loop, which rule 6 lets each iteration own an element of)
+      # (a list the body only reads is an outside value, read at any index)
+      if s.par > 0 and (n.kids[0].k != "name" or has_str(s.pw, n.kids[0].name)) and (n.kids[0].k != "name" or n.kids[1].k != "name" or n.kids[1].name != s.pctr): soa_mark(&s, q)
       if gather and ctx == "field": soa_mark(&s, q)
   if n.k == "each":
     let q = soa_of(s, n.kids[0])
@@ -10212,7 +10218,16 @@ fn soa_check(var s: Soa, n: Node, ctx: Str, up: Node):
       for i in 1..n.kids.len:
         if n.kids[i].kids.len > 0:
           for q in soa_mentions(s, s.ety.get(n.kids[i].kids[0].id, "")): soa_mark(&s, q)
-  if n.k == "range" and n.is_par: s.par += 1
+  var saved_ctr = ""
+  var saved_pw: [Str] = []
+  if n.k == "range" and n.is_par:
+    s.par += 1
+    saved_ctr = s.pctr + ""
+    s.pctr = n.name + ""
+    saved_pw = copy_strs(s.pw)
+    var w: [Str] = []
+    soa_par_written(s, n.kids[n.kids.len - 1], &w)
+    s.pw = w
   for i in 0..n.kids.len:
     var kc = n.k + ""
     if n.k == "index" and i == 0: kc = "base"
@@ -10221,7 +10236,10 @@ fn soa_check(var s: Soa, n: Node, ctx: Str, up: Node):
     if n.k == "call" and i == 0: kc = "callee"
     if n.k == "each" and i == 0: kc = "iter"
     soa_check(&s, n.kids[i], kc, n)
-  if n.k == "range" and n.is_par: s.par -= 1
+  if n.k == "range" and n.is_par:
+    s.par -= 1
+    s.pctr = saved_ctr
+    s.pw = saved_pw
 
 fn soa_is_field_of(s: Soa, f: Node) -> Bool:
   let q = soa_of(s, f.kids[0].kids[0])
@@ -10317,6 +10335,11 @@ fn soa_cost(ls: [Str], fs: [Str], ts: [Str], hot: {Str: Bool}, aos: Bool) -> Int
       total += w * size
       continue
     let branchy = parts.len > 2
+    # a par loop reads each part of an element through a checked index of its own (and is held up
+    # by its scheduling as much as by memory): bench/design/soa_par, 4 threads, 0.70 s as one list
+    # against 0.87 s split
+    var stream = SOA_STREAM
+    if parts.len > 2 and parts[2] == "p": stream = SOA_STREAM * 4
     var bytes = 0
     var streams = 0
     var cold_used = false
@@ -10330,7 +10353,7 @@ fn soa_cost(ls: [Str], fs: [Str], ts: [Str], hot: {Str: Bool}, aos: Bool) -> Int
       bytes += csize
       streams += 1
     if branchy: bytes = size
-    total += w * (bytes + SOA_STREAM * (streams - 1))
+    total += w * (bytes + stream * (streams - 1))
   return total
 
 # How branchy a loop body is: 1 for each if, 1 more for each else or elif, 2 for a match or an inner
@@ -10361,6 +10384,7 @@ fn soa_loops(var s: Soa, n: Node, depth: Int):
       for i in 0..depth: w *= 4
       var br = ""
       if soa_branchy(n.kids[n.kids.len - 1]) >= 2: br = "|b"
+      if n.k == "range" and n.is_par: br = "|p"
       for p in copy_strs(s.cands):
         var used: [Str] = []
         for f in copy_strs(s.flds[p]):
@@ -10472,6 +10496,10 @@ fn soa_parts(s: Soa, p: Str) -> [Str]:
   return out
 
 fn soa_field(var s: Soa, base: Node, name: Str, line: Int) -> Node:
+  let pk = base.name + "." + name
+  if base.k == "name" and pk in s.parsub:
+    let v = s.parsub[pk] + ""
+    return soa_name(&s, v, line)
   var f = soa_node(&s, "field", line)
   f.name = name + ""
   f.kids.push(soa_fresh(&s, base))
@@ -10596,6 +10624,41 @@ fn soa_stmt(var s: Soa, st: Node, var out: [Node]):
       a.kids.push(soa_part_value(&s, p, part, tv, ln))
       out.push(a)
     return
+  # par for i in a..b: each split list the body writes is swapped out part by part into variables
+  # for the loop (a move each way: nothing is copied), so iteration i owns element i of each
+  if st.k == "range" and st.is_par:
+    var written: [Str] = []
+    soa_par_written(s, st.kids[st.kids.len - 1], &written)
+    if written.len > 0:
+      var pairs: [Str] = []
+      for w in written:
+        let p = s.ety.get(soa_name_id(s, st, w), "")
+        let q = p[1..p.len - 1]
+        for part in soa_parts(s, q):
+          s.nt += 1
+          let v = "soa__p{s.nt}"
+          s.parsub[w + "." + part] = v + ""
+          var ty = "[" + s.cname[q] + "]"
+          if soa_is_hot(s, q, part):
+            let fs = copy_strs(s.flds[q])
+            let ts = copy_strs(s.ftys[q])
+            for i in 0..fs.len:
+              if fs[i] == part: ty = "[" + ts[i] + "]"
+          var d = soa_node(&s, "let", ln)
+          d.name = v + ""
+          d.flag = true
+          d.ty = ty + ""
+          d.kids.push(soa_node(&s, "list", ln))
+          out.push(d)
+          pairs.push(v + "|" + w + "|" + part)
+      for pr in pairs: out.push(soa_swap(&s, pr, ln))
+      out.push(soa_expr(&s, st, ""))
+      for pr in pairs: out.push(soa_swap(&s, pr, ln))
+      for pr in pairs:
+        let bits = pr.split("|")
+        let rk = bits[1] + "." + bits[2]
+        s.parsub.remove(rk)
+      return
   # for x in e: body
   if st.k == "each" and soa_of(s, st.kids[0]) != "":
     let p = soa_of(s, st.kids[0])
@@ -10696,6 +10759,40 @@ fn soa_expr(var s: Soa, n0: Node, ctx: Str) -> Node:
     let k = copy_node(n.kids[i])
     n.kids[i] = soa_expr(&s, k, "")
   return n
+
+# The split lists a par loop's body writes elements of (by name): e[i].f = v, e[i].f += v, e[i] = v.
+fn soa_par_written(s: Soa, n: Node, var out: [Str]):
+  if n.k == "assign":
+    var t = copy_node(n.kids[0])
+    if t.k == "field" and t.kids.len > 0 and t.kids[0].k == "index": t = copy_node(t.kids[0])
+    if t.k == "index" and t.kids[0].k == "name" and soa_of(s, t.kids[0]) != "" and not has_str(out, t.kids[0].name):
+      out.push(t.kids[0].name + "")
+  for k in n.kids: soa_par_written(s, k, &out)
+
+# The id of a name node called `name` in n (its type is what the first pass recorded for it).
+fn soa_name_id(s: Soa, n: Node, name: Str) -> Int:
+  if n.k == "name" and n.name == name and n.id in s.ety: return n.id
+  for k in n.kids:
+    let r = soa_name_id(s, k, name)
+    if r != 0: return r
+  return 0
+
+# swap(&soa__pN, &e.part), from "soa__pN|e|part"
+fn soa_swap(var s: Soa, pr: Str, line: Int) -> Node:
+  let bits = pr.split("|")
+  var a1 = soa_node(&s, "ref", line)
+  a1.op = "&"
+  a1.kids.push(soa_name(&s, bits[0], line))
+  var f = soa_node(&s, "field", line)
+  f.name = bits[2] + ""
+  f.kids.push(soa_name(&s, bits[1], line))
+  var a2 = soa_node(&s, "ref", line)
+  a2.op = "&"
+  a2.kids.push(f)
+  let c = soa_call(&s, "swap", [a1, a2], line)
+  var es = soa_node(&s, "exprstmt", line)
+  es.kids.push(c)
+  return es
 # ============================================================================ functions and program
 
 # The C function behind an extern declaration, wrapped in Vu's calling convention: the Ffi argument is

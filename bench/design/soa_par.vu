@@ -1,0 +1,33 @@
+# soa2's integration step as a par loop (OMP_NUM_THREADS threads; Rust's twin uses as many).
+type Particle:
+  x, y, vx, vy, ax, ay, mass, charge: Float
+  alive: Bool
+  id: Int
+
+fn integrate(var ps: [Particle], dt: Float):
+  par for i in 0..ps.len:
+    ps[i].vx += ps[i].ax * dt
+    ps[i].vy += ps[i].ay * dt
+    ps[i].x += ps[i].vx * dt
+    ps[i].y += ps[i].vy * dt
+
+fn energy(ps: [Particle]) -> Float:
+  var e = 0.0
+  for p in ps:
+    e += 0.5 * p.mass * (p.vx * p.vx + p.vy * p.vy)
+  return e
+
+fn main():
+  let n = arg(1, 4000000)
+  let steps = arg(2, 50)
+  var ps: [Particle] = []
+  var seed = 42
+  for i in 0..n:
+    seed = seed *% 6364136223846793005 +% 1442695040888963407
+    let r = float((seed >>> 11) % 1000000) / 1000000.0
+    ps.push(Particle(r, 1.0 - r, 0.0, 0.0, r * 0.01, -r * 0.01, 1.0 + r, r - 0.5, i % 3 != 0, i))
+  var e = 0.0
+  for s in 0..steps:
+    integrate(&ps, 0.01)
+    if s % 10 == 0: e += energy(ps)
+  print("{e:.6}")

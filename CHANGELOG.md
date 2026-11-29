@@ -3768,3 +3768,18 @@ appends put their text and Str parts the same way. `strbuild`: 0.70 G -> **0.37 
 still formatted into a buffer and copied (`vu_str_cat_int`); that is most of what's left in
 `strbuild2`. Attack round (targeted 1023): a string that starts as a literal (static, copied on its
 first change), only empty pieces, split views as pieces, growth past many doublings: found nothing.
+
+**Split lists in par loops.** A par loop writing `ps[i].f` used to keep `P` as one list (the
+rewritten `ps.f[i]` isn't a variable's element, which rule 6 lets an iteration own). Now each list the
+body writes elements of has its parts swapped out into variables for the loop (a move each way,
+nothing copied) and back after it, so the body indexes variables, and a list the body only reads is
+read as any outside value is. Measured, though, a split list in a par loop loses: `bench/design/
+soa_par` (soa2's step as a par loop, 4M particles) at 4 threads 0.70 s as one list, 0.87 s split
+(Rust with 4 scoped threads 0.28 s), and at 1 thread 0.44 s against 0.75 s: each part of an
+element is read through a checked index of its own in a par body, where loop versioning doesn't
+apply. So the cost model now counts a par loop's extra streams four times over, and soa_par stays
+one list. (The bigger cost there is the par loop itself: 49 G instructions at 4 threads against
+Rust's 2.6 G, from `schedule(dynamic)` handing out one iteration at a time; that's the loop code's,
+not the layout's.) Attack round (targeted 1024): two par loops, an op-assign, a whole element stored,
+another split list read at other indexes, pushes and reads after: found that reads of a list the
+body doesn't write were refused (fixed: only written lists need the counter as index).
