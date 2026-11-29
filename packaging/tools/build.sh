@@ -51,8 +51,9 @@ export VU_MARCH="$march"
 alias=""; ext=tar.gz; bare=""; folder=""
 case "$tool" in
   vlint)
-    # one C file (VU_SPLIT=off): the fastest binary
-    (cd ts && VU_SPLIT=off ../vu build --release $static vlint.vu -o "$out/vlint")
+    # one C file, profile-guided: trained on linting ts/vtests (1,449 files), it runs 11% fewer
+    # instructions on ts/probes (CHANGELOG.md, "vu build --pgo")
+    (cd ts && ../vu build $static vlint.vu -o "$out/vlint" --pgo vtests)
     name="vlint-$v-$platform"; readme=packaging/npm/vlint/README.md ;;
   vgolint)
     ./vu build --release $static golint/main.vu -o "$out/vgolint"

@@ -27,6 +27,17 @@ t=$(mktemp -d)
 # (http: a module every release has; json was built in before 0.3)
 printf 'import http\n\nfn main():\n  let r = http.Response(200, [], "ok")\n  print(r.body)\n' > "$t/hello.vu"
 [ "$(compiler/vuc run "$t/hello.vu")" = ok ] || { echo "release: the compiler can't run a program"; exit 1; }
+# Profile-guided (vu build --pgo, where the tagged compiler has it): the compiler builds itself again,
+# trained on checking three of the repository's big programs; checking runs 16-19% fewer instructions
+# (CHANGELOG.md, "vu build --pgo"). Its C must be the seed's, so it's the same compiler.
+if [ -n "$march" ] && [ -f compiler/vuc.vu ] && grep -q -- '--pgo' compiler/rt/help.txt; then
+  r="$PWD"
+  (cd compiler && VU_MARCH="$march" ./vuc build vuc.vu -o "$t/vuc" --emit-c "$t/vuc.c" \
+    --pgo "check $r/ts/vlint.vu" --pgo "check $r/knip/vknip.vu" --pgo "check $r/golint/main.vu")
+  cmp -s "$t/vuc.c" compiler/vuc_seed.c || { echo "release: compiler/vuc.vu doesn't make the seed's C"; exit 1; }
+  [ "$("$t/vuc" run "$t/hello.vu")" = ok ] || { echo "release: the profile-guided compiler can't run a program"; exit 1; }
+  mv "$t/vuc" compiler/vuc
+fi
 rm -rf "$t"
 
 d="vu-$v-$platform"

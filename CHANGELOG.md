@@ -3566,3 +3566,9 @@ benchmarks by under 1% (instructions) on this Mac, except -O2 fannkuch +1.6% and
 binary-trees -39% (it inlines the recursion), spectral-norm +69%, nsieve +21%, fannkuch +10%, the
 compiler +14%.
 
+The releases use it: `packaging/release.sh` builds the compiler again with `--pgo` (checking vlint,
+vknip and vgolint's sources), keeps it only if its C is the seed's, and checks it runs a program;
+`packaging/tools/build.sh` builds vlint trained on ts/vtests. A macOS run of release.sh (armv8-a):
+the released compiler checking itself 2.041 -> 1.654 G (-18.9%), 0.202 -> 0.176 s, checking vtsc
+7.44 -> 6.22 G (-16.3%); the script took 162 s. Linux not run here (CI's release job runs it).
+
