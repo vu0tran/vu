@@ -1,0 +1,17 @@
+# attack: chars(), codes() and char_count() decode 2- and 3-byte characters inline; every lead byte from 0x80 to 0xFF with second and third bytes on both sides of each boundary, cut short at the end, must give Python's decode(errors="replace")
+# expect: output 108636 7787188089310064934
+fn main():
+  let edges = [0x00, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xFF]
+  var h = 0
+  var total = 0
+  for b0 in 0x80..0x100:
+    for b1 in edges:
+      for b2 in edges:
+        for cut in 1..4:
+          var bs: [Byte] = [byte(b0), byte(b1), byte(b2)]
+          bs.truncate(cut)
+          let s = str(bs) + "z"
+          total += s.char_count()
+          for x in s.codes(): h = h *% 1000003 +% x
+          for c in s.chars(): h = h *% 31 +% c.len
+  print("{total} {h}")

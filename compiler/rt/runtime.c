@@ -1067,6 +1067,18 @@ static bool vu_char_next(const vu_str *s, int64_t *pos, vu_str *out) {
     *pos += (int64_t)k;
     return true;
 }
+/* The common 2- and 3-byte characters decoded where they're read: their length (and *cp), or 0 for
+   anything else (4 bytes, E0 and ED leads with their narrower second byte, bad bytes), which
+   vu_utf8_next does */
+static inline size_t vu_utf8_short(const uint8_t *p, int64_t n, int32_t *cp) {
+    uint8_t b = p[0];
+    if (b >= 0xC2 && b <= 0xDF && n >= 2 && (p[1] & 0xC0) == 0x80) { *cp = ((b & 0x1F) << 6) | (p[1] & 0x3F); return 2; }
+    if (b >= 0xE1 && b <= 0xEF && b != 0xED && n >= 3 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+        *cp = ((b & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+        return 3;
+    }
+    return 0;
+}
 /* for c in s.chars(): the next character as a view of its bytes in s (U+FFFD's static text for a bad
    stretch), so nothing is allocated; the loop keeps s unchanged while it runs. */
 static inline bool vu_char_view(const vu_str *s, int64_t *pos, vu_str *out) {
@@ -1074,7 +1086,8 @@ static inline bool vu_char_view(const vu_str *s, int64_t *pos, vu_str *out) {
     if (i >= s->len) return false;
     if (s->data[i] < 0x80) { *out = (vu_str){s->data + i, 1, -1}; *pos = i + 1; return true; }
     int32_t cp;
-    size_t k = vu_utf8_next(s->data + i, (size_t)(s->len - i), &cp);
+    size_t k = vu_utf8_short(s->data + i, s->len - i, &cp);
+    if (!k) k = vu_utf8_next(s->data + i, (size_t)(s->len - i), &cp);
     *out = cp < 0 ? vu_str_lit("\xEF\xBF\xBD", 3) : (vu_str){s->data + i, (int64_t)k, -1};
     *pos = i + (int64_t)k;
     return true;
@@ -1085,7 +1098,9 @@ static inline bool vu_code_next(const vu_str *s, int64_t *pos, int64_t *out) {
     if (i >= s->len) return false;
     if (s->data[i] < 0x80) { *out = s->data[i]; *pos = i + 1; return true; }
     int32_t cp;
-    *pos = i + (int64_t)vu_utf8_next(s->data + i, (size_t)(s->len - i), &cp);
+    size_t k = vu_utf8_short(s->data + i, s->len - i, &cp);
+    if (!k) k = vu_utf8_next(s->data + i, (size_t)(s->len - i), &cp);
+    *pos = i + (int64_t)k;
     *out = cp < 0 ? 0xFFFD : cp;
     return true;
 }
@@ -1107,7 +1122,8 @@ static int64_t vu_char_count(const vu_str *s) {
         if (s->data[i] < 0x80) { i++; n++; continue; }
         n++;
         int32_t cp;
-        i += (int64_t)vu_utf8_next(s->data + i, (size_t)(len - i), &cp);
+        size_t k = vu_utf8_short(s->data + i, len - i, &cp);
+        i += (int64_t)(k ? k : vu_utf8_next(s->data + i, (size_t)(len - i), &cp));
     }
     return n;
 }
