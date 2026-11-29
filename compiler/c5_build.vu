@@ -2743,6 +2743,14 @@ fn main(fs: Fs, os: Os):
     # (bench/rebuild, bench/compare.sh)
     let bcc = cc[find_last(cc, "/") + 1..cc.len]
     if bcc.find("clang", 0) < 0 and not fs.exists("/System/Library/CoreServices/SystemVersion.plist"): argl.push("--param=max-completely-peeled-insns=100")
+    # clang on x86-64 vectorizes a loop that sums Floats only when it may reorder the sum, which Vu
+    # never lets it; on ARM64 it vectorizes the rest of the loop and keeps the sum in order (an ordered
+    # reduction), and this asks for that on x86 too: spectral-norm 0.346 -> 0.210 s on CI's Xeon
+    # (gcc 0.201 s), the same output; the other five benchmarks unchanged.
+    let is_clang = bcc.find("clang", 0) >= 0 or (bcc == "cc" and fs.exists("/System/Library/CoreServices/SystemVersion.plist"))
+    if is_clang and x86_host(os):
+      argl.push("-mllvm")
+      argl.push("-force-ordered-reductions")
     # VU_MARCH picks the CPU to optimize for (default native); empty for a cross compiler (CC=aarch64-linux-gnu-gcc)
     var march = "native"
     if os.env("VU_MARCH") != "" or os.env("CC").endswith("-gcc"): march = os.env("VU_MARCH")

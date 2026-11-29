@@ -3848,3 +3848,21 @@ Optimized builds on Linux stay on gcc (bench-sets: no overall gain from clang), 
 gcc's 1.45-1.50 s; making clang the compiler for programs with length copies only is the next thing
 to try.
 
+### clang on x86-64: ordered reductions (spectral-norm)
+
+Why clang lost spectral-norm to gcc on x86-64 by 70-111%: it didn't vectorize the inner loop at all
+(scalar vcvtsi2sd and vdivsd; `-fno-vectorize` gave the same time). Its remark: "cannot prove it is
+safe to reorder floating-point operations": the loop adds into one Float, which Vu never lets the C
+compiler reorder. On ARM64 clang vectorizes such a loop anyway, computing the terms in vectors and
+adding them in order (an ordered reduction, which AArch64 enables); x86 doesn't enable it. gcc does it
+on x86 with AVX-512 (vcvtqq2pd and vdivpd on zmm): with `-march=x86-64-v3` (no AVX-512) gcc was as
+slow as clang (0.338 s against 0.200 s). `-mllvm -force-ordered-reductions` asks clang for the same:
+on CI's Xeon 6975P, spectral-norm 4000 0.346 -> 0.210 s (gcc 0.201 s), the same output; n-body,
+mandelbrot, nsieve, fannkuch and binary-trees unchanged (within 1%). vu build passes it to clang on
+x86-64 hosts (`-mprefer-vector-width=256`, `-mno-avx512f` and `-march=x86-64-v3` for clang: no change).
+
+n-body's `-mllvm -unroll-threshold=1000` on ARM64 clang 18 (1.10 -> 1.01 s): against the length copy's
+pragmas it unrolls one more five-pass loop (remark at nbody.vu:58:12); unrolling the time loop in
+main by 2 instead (a pragma) gave nothing (1.10 s). clang has no per-function unroll threshold, so
+scoping it would mean compiling the length copies as their own C file with that flag: not done.
+
