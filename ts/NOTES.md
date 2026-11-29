@@ -2942,3 +2942,81 @@ two either way, so CPU and instructions are the numbers to compare):
 Not done: a run's own cwd (every run is in the batch's); a run's process.argv for its plugins (the
 batch's); the type-aware check of a run's larger programs in a process of their own, for its
 memory, which the shared memo can't reach (VLINT_BATCH_SHARE=0 does that, without the sharing).
+
+### Small invocations' fixed cost, and reading on a slow disk (measured 2026-11-28)
+
+The question: on the user's CI (Linux arm64 pods with a CPU limit, cold volumes) vlint was only 1.15x
+oxlint over the lint phase and averaged 2.8 cores. Was it the disk's latency (vlint stats, opens and
+reads mostly on one thread), or the fixed cost of the 69 invocations under a second?
+
+How it was measured (the session's scratch `io/`): `ts/iodelay.c`, a shim loaded with
+DYLD_INSERT_LIBRARIES that sleeps VLINT_IO_DELAY_US in every open, fopen, stat, lstat, access,
+opendir and realpath of vlint and its children (VLINT_IO_DELAY_TRACE=F logs each call with its
+thread; macOS only, nothing in vlint reads it); `allph.py` each invocation alone with VLINT_T and
+VTSC_PHASES, `ph.py` the table; `rep.sh`/`repsum.py` invocations repeated with the builds
+alternated (min and median); `ins.sh` the checking thread's instructions (VTSC_LIBM: noisy, they
+count the waits' spinning); `vu build --profile` folded stacks over 18 small invocations, three
+rounds. Load 4-25 on 10 cores from other sessions: one job's wall is noisy by 1-2 s.
+
+Where a small invocation's time goes (the 71 under a second, alone, before):
+- `config` comes 67-70 ms in: the JS host's first answer. Of it, `node --version` (the snapshot's
+  check, 23 ms alone, 30-50 in a loaded job) and then the host from its snapshot (33 ms). It's on the
+  critical path only of the 18 smallest (their type-aware part done in 10-25 ms); in the rest the
+  type-aware part ends later.
+- the type-aware part (median 0.2 s) is its program checked in vlint's process: of 11.9 s summed,
+  reading 5.3 s (all passes), the check 5.2 (PREDECL 0.63, EAGERBIND 0.64, the threads 2.9, the rules
+  after them 0.55), binding 0.43. The reading is the main thread resolving imports, not the parse:
+  idx 28 (1,835 files) made 12,800 file system calls on that thread, 11,446 stats of 11,116 distinct
+  paths (relative imports' candidates in packages' declarations, node_modules up every folder), about
+  2 us each here; ppwait (waiting for the four parse tasks) 2-10 ms of 60-200.
+- on the slow disk (300 us a call) the job took 172.9 s against 37-40: the main thread's calls in
+  sequence (idx 28's reading 5.9 s).
+
+What landed (01b2262e; the job's 176 outputs and 88 exit codes as main's build, --batch's 264 files
+too, probes 135/135, vtest 815 ok, batch_test 0 failed):
+- stat_kind from one stat, remembered for the process (lcache_glue.c `vl_skind`, `Rv.kt`) instead of
+  km's two fs.exists under the memo's lock (the runtime has one lock for every Memo, and the parse
+  tasks hold it for fm); lstat and realpath for packages' real paths remembered too (`vl_sis_link`,
+  `vl_srealpath`, `lcache.realpath_memo_s`, only vtsc's real_or uses it); package.json texts through
+  fm (`Rv.rt`), and lib_files' references from fm (each lib file was read twice).
+- four warming tasks (`tsprog.warm_task`, VTSC_WARM=N, 0 none; VTSC_SKIND=0 turns all of this off):
+  a parse task sends each file's specifiers (imports, requires, import types) as it parses it, and
+  they resolve them as run_libs will (candidates, resolve_types, package_js, real_or, package_id),
+  filling those tables. Only a cache of what the file system says, so what they miss or add changes
+  no result. The queue drops a file when full; they stop when run_libs has read every file.
+- the parsed files sent to pmerge 16 at a time (VTSC_MB), and run_libs' tables (texts, maps, the
+  resolver) freed by a task of their own at its end (`drop_rest`, VTSC_DROP_BG=0: in place; the
+  profile had 6 ms of a small program's main thread in that return).
+
+After, the same invocations alone, median of 8 alternated (load 8; reading / type-aware part, ms):
+idx 28 87 / 187 -> 64 / 155, 36 182 / 310 -> 150 / 268, 51 172 / 418 -> 133 / 377, 63 82 / 146 ->
+71 / 132, 25 124 / 311 -> 115 / 306, 13 67 / 278 -> 60 / 268, 70 49 / 155 -> 49 / 149; idx 2 (5
+files) the same, 74 (it waits for the JS host). On the slow disk (measured with the warming tasks
+before the last two changes, two runs each): idx 28's reading 5.9 -> 2.1-2.5 s, 63 5.2 -> 1.6, 25
+6.1 -> 1.6-2.0.
+
+The job, alternated (load 8-16): main's build 40.4 and 38.0 s, 262 and 256 cpu-s; after 39.6 and 38.3
+s, 266 and 264 cpu-s (the invocations under a second, their walls summed: 24.7 -> 23.8, 23.1 -> 22.8
+s). With every call 300 us: 172.9 -> 131.0 s (278 -> 297 cpu-s); the walls summed 342 -> 257 s, most
+small and medium invocations 2-3x faster, idx 59, 21 and 65 slower or the same (the plain lint's
+module graph has its own listings and stats, not warmed).
+
+Not kept, or not built:
+- the warming on the parse tasks themselves (after sending each file): the main thread's calls fell
+  from 10,600 to 3,000-3,800 on idx 28, but the parse tasks fell behind and the main thread waited
+  for them (ppwait 2 -> 20-35 ms), the reading no shorter; 6 or 8 parse tasks with it about even.
+- more threads for a small program's check (VLINT_VTSC_SMALL_THREADS 6, 8): within the noise.
+- the JS host's start: starting the `node --version` probe before the walk saves at most the 4-5 ms
+  the walk and spec_ta take; starting the host from the snapshot at once, beside the probe, would
+  need its stderr kept from vlint's until the probe answers (a node of another version prints its
+  refusal there), and a relay after that, for 23 ms on the 18 smallest invocations. On a CI node
+  whose node isn't the snapshot's version the probe is spent on every invocation for nothing; a
+  cache of the answer would persist across runs, which the user ruled out.
+- PREDECL and EAGERBIND (1.3 s over the small invocations): both write the checker's shared state, so
+  they stay on the main thread before the check; a lazier PREDECL needs another way to keep a shell
+  from being seen unfinished by another worker.
+
+What's left of a small invocation: the main thread's resolution logic itself (resolve_types,
+package.json parsed per program, dedup_pkg's package ids), PREDECL, EAGERBIND and link_parents, then
+the threaded check. The warming helps most where the file system is slow; on a fast local disk the
+main thread's remaining work is CPU.
