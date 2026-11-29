@@ -1097,6 +1097,37 @@ static bool vu_split_next(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
     *pos = hit ? end + sep->len : -1;
     return true;
 }
+/* for x in s.split(sep): the same pieces as vu_split_next, each a view into s (cap 0: never freed),
+   so no list and no copies are made. The loop's body can't change s (the compiler checks). */
+static inline bool vu_split_view(const vu_str *s, const vu_str *sep, int64_t *pos, vu_str *out, int line) {
+    int64_t i = *pos;
+    if (i < 0) return false;
+    uint8_t *base = s->data ? s->data : (uint8_t *)"";
+    if (!sep) {
+        while (i < s->len && vu_is_ws(base[i])) i++;
+        if (i >= s->len) { *pos = -1; return false; }
+        int64_t j = i;
+        while (j < s->len && !vu_is_ws(base[j])) j++;
+        *out = (vu_str){base + i, j - i, 0};
+        *pos = j;
+        return true;
+    }
+    if (sep->len == 0) vu_fail(line, "split() separator can't be empty");
+    int64_t j = i;
+    const uint8_t *hit = NULL;
+    while (j + sep->len <= s->len) {
+        hit = memchr(base + j, sep->data[0], (size_t)(s->len - sep->len - j + 1));
+        if (!hit) break;
+        j = hit - base;
+        if (memcmp(hit, sep->data, (size_t)sep->len) == 0) break;
+        hit = NULL;
+        j++;
+    }
+    int64_t end = hit ? j : s->len;
+    *out = (vu_str){base + i, end - i, 0};
+    *pos = hit ? end + sep->len : -1;
+    return true;
+}
 static vu_str vu_join(const vu_str *sep, const vu_str *items, int64_t n) {
     vu_str r = {0};
     int64_t total = 0;

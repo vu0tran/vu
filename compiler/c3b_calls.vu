@@ -1641,12 +1641,14 @@ fn text_method(var g: G, e: Node) -> CT:
   let inner1 = bw_end(&g, a1, ab, inner2.code, inner2.ty)
   return bw_end(&g, recv, b, inner1.code, inner1.ty)
 
-fn split_code(var g: G, rc: Str, sep: Str, line: Int) -> CT:
+fn split_code(var g: G, rc: Str, sep: Str, line: Int, view: Bool) -> CT:
   let lt = reg(&g, "[Str]")
+  var next = "vu_split_next"
+  if view: next = "vu_split_view"   # (pieces pointing into the text: see split_views in stmts)
   let r = tmp(&g)
   let pos = tmp(&g)
   let piece = tmp(&g)
-  return CT("({{ " + ct(g, lt) + " " + r + " = {{0}}; int64_t " + pos + " = 0; vu_str " + piece + "; while (vu_split_next(&(" + rc + "), " + sep + ", &" + pos + ", &" + piece + ", {line})) vu_push_" + mg(g, lt) + "(&" + r + ", " + piece + "); " + r + "; }})", lt)
+  return CT("({{ " + ct(g, lt) + " " + r + " = {{0}}; int64_t " + pos + " = 0; vu_str " + piece + "; while (" + next + "(&(" + rc + "), " + sep + ", &" + pos + ", &" + piece + ", {line})) vu_push_" + mg(g, lt) + "(&" + r + ", " + piece + "); " + r + "; }})", lt)
 
 fn strip_code(name: Str, rc: Str, chars: Str) -> Str:
   var l = "1"
@@ -1678,7 +1680,7 @@ fn str_method(var g: G, e: Node) -> CT:
   let rc = b.code
   if na == 0:
     if name == "split":
-      let sc = split_code(&g, rc, "NULL", e.line)
+      let sc = split_code(&g, rc, "NULL", e.line, e.id in g.split_views)
       return bw_end(&g, recv, b, sc.code, sc.ty)
     return bw_end(&g, recv, b, strip_code(name, rc, "NULL"), "Str")
   let an = e.kids[1].kids[0]
@@ -1691,7 +1693,7 @@ fn str_method(var g: G, e: Node) -> CT:
   else:
     if ab.ty != "Str": err(g, e.line, usage + ", not " + tn(ab.ty))
     if name == "split":
-      let sc = split_code(&g, rc, "&(" + ac + ")", e.line)
+      let sc = split_code(&g, rc, "&(" + ac + ")", e.line, e.id in g.split_views)
       inner = bw_end(&g, an, ab, sc.code, sc.ty)
     elif name == "startswith" or name == "endswith": inner = bw_end(&g, an, ab, "vu_" + name + "(&(" + rc + "), &(" + ac + "))", "Bool")
     else: inner = bw_end(&g, an, ab, strip_code(name, rc, "&(" + ac + ")"), "Str")

@@ -118,6 +118,7 @@ fn stmts(var g: G, b: Node) -> Bool:
       if tail: break
       err(g, st.line, "unreachable code (the code before it always returns, breaks, or continues)")
     g.rest[g.rest.len - 1].idx = i
+    if split_view_ok(b, i): g.split_views[st.kids[0].id] = true
     if need:
       var counts: {Str: Int} = {}
       count_names(st, &counts)
@@ -1945,6 +1946,7 @@ fn par_split(g: G, e: Node, counter: Str, var split: {Str: Bool}):
   for k in e.kids: par_split(g, k, counter, &split)
 
 fn s_each(var g: G, n: Node) -> Bool:
+  if split_fusable(&g, n): return each_split(&g, n)
   if n.kids[0].k == "slice":
     let st0 = probe_type(&g, n.kids[0].kids[0])
     if tkind(g, st0) == "list": return each_slice(&g, n)
@@ -2022,3 +2024,108 @@ fn s_each(var g: G, n: Node) -> Bool:
   merge(&g, ms)
   rep_leave(&g, pushed)
   return false
+
+# for x in s.split(sep) (or s.split()): the pieces one at a time, each a view into s, instead of a
+# list of copies made first. Only when nothing in the body names s's variable (so it can't change or
+# move while the views point into it) nor sep's; the loop variable is read-only, as an element is,
+# and a piece taken from it (stored, returned, moved into a list) is copied, as an element is.
+fn split_fusable(var g: G, n: Node) -> Bool:
+  if n.flag or n.name2 != "": return false
+  let c = n.kids[0]
+  if c.k != "call" or c.kids[0].k != "field" or c.kids[0].name != "split" or c.kids.len > 2: return false
+  let recv = c.kids[0].kids[0]
+  if probe_type(&g, recv) != "Str": return false
+  let root = root_name_node(recv)
+  if root != "" and mentions_name(n.kids[1], root): return false
+  if c.kids.len == 2:
+    let a = c.kids[1]
+    if a.name != "" or a.kids.len != 1: return false
+    let sep = a.kids[0]
+    if sep.k == "str":
+      if not all_text(sep): return false
+    elif sep.k == "name":
+      if mentions_name(n.kids[1], sep.name): return false
+      if probe_type(&g, sep) != "Str": return false
+    else: return false
+  return true
+
+fn each_split(var g: G, n: Node) -> Bool:
+  let c = n.kids[0]
+  let recv = c.kids[0].kids[0]
+  let pushed = rep_enter(&g, n.line, "for " + n.name + " in ...")
+  open(&g, "{{")
+  push_scope(&g, false)
+  let r = gen(&g, recv, "")
+  var sc = ""
+  if r.p.ok: sc = "&" + r.p.code
+  else:
+    let cname = tmp(&g)
+    let hv = new_var(&g, "$", "Str", cname, "local", true, false, n.line)
+    emit(&g, "vu_str " + cname + " = " + r.code + ";")
+    order_push(&g, hv)
+    sc = "&" + cname
+  var sepc = "NULL"
+  if c.kids.len == 2:
+    let rs = gen(&g, c.kids[1].kids[0], "Str")
+    if rs.p.ok: sepc = "&" + rs.p.code
+    else:
+      let sv = tmp(&g)
+      emit(&g, "vu_str " + sv + " = " + rs.code + ";")   # (a literal: static text, nothing to free)
+      sepc = "&" + sv
+  let sp = tmp(&g)
+  let pos = tmp(&g)
+  let piece = tmp(&g)
+  emit(&g, "const vu_str *" + sp + " = " + sc + "; int64_t " + pos + " = 0; vu_str " + piece + ";")
+  let before = snapshot(g)
+  open(&g, "while (vu_split_view(" + sp + ", " + sepc + ", &" + pos + ", &" + piece + ", {n.line})) {{")
+  g.loops.push(Loop([], [], false))
+  push_scope(&g, true)
+  let vc = var_cname(&g, n.name)
+  let vv = new_var(&g, n.name, "Str", vc, "ref", false, true, n.line)
+  declare(&g, vv)
+  emit(&g, "vu_str *" + vc + " = &" + piece + ";")
+  let div = run_block(&g, n.kids[1])
+  let lpi = g.loops.pop()
+  close(&g)
+  let sc2 = g.scopes.pop()
+  emit_drops_scope(&g, sc2)
+  close(&g)
+  let ends = ends_of(g, div, lpi.cont)
+  loop_check(&g, before, ends)
+  var ms: [Snap] = []
+  ms.push(snap_copy(before))
+  for s in lpi.brk: ms.push(snap_copy(s))
+  merge(&g, ms)
+  rep_leave(&g, pushed)
+  return false
+
+# let f = s.split(sep), where the rest of the block never names s's variable (so the text can't change
+# or move) and uses f only as f[i], f.len or for x in f (so no piece outlives the block): the pieces
+# point into s instead of being copies, and only the list is made. Reading f[i] into a variable, a
+# list or a field copies it, as reading any element of a list does.
+fn split_view_ok(b: Node, i: Int) -> Bool:
+  let st = b.kids[i]
+  if st.k != "let" or st.flag or (st.ty != "" and st.ty != "[Str]") or st.kids.len != 1: return false
+  let c = st.kids[0]
+  if c.k != "call" or c.kids[0].k != "field" or c.kids[0].name != "split" or c.kids.len > 2: return false
+  if c.kids.len == 2:
+    let a = c.kids[1]
+    if a.name != "" or a.kids.len != 1 or a.kids[0].k != "str" or not all_text(a.kids[0]): return false
+  let root = root_name_node(c.kids[0].kids[0])
+  if root == "" or root == st.name: return false
+  for j in i + 1..b.kids.len:
+    if mentions_name(b.kids[j], root): return false
+    if not view_uses_ok(b.kids[j], st.name): return false
+  return true
+
+fn view_uses_ok(e: Node, f: Str) -> Bool:
+  if e.k == "name" and e.name == f: return false
+  # (an own closure would take the list with it, out of the block)
+  if (e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn") and mentions_name(e, f): return false
+  if e.k == "index" and e.kids[0].k == "name" and e.kids[0].name == f: return view_uses_ok(e.kids[1], f)
+  if e.k == "field" and e.name == "len" and e.kids[0].k == "name" and e.kids[0].name == f: return true
+  if e.k == "each" and not e.flag and e.kids[0].k == "name" and e.kids[0].name == f: return view_uses_ok(e.kids[1], f)
+  if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "lambda" or e.k == "param") and (e.name == f or e.name2 == f): return false
+  for k in e.kids:
+    if not view_uses_ok(k, f): return false
+  return true
