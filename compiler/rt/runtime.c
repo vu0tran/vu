@@ -1060,6 +1060,14 @@ static vu_str vu_strip(const vu_str *s, const vu_str *chars, bool left, bool rig
     vu_str_cat_bytes(&r, s->data ? s->data + a : NULL, b - a);
     return r;
 }
+/* int(s.strip()) and the like: the stripped part of s as a view (cap -1: s owns the bytes), read
+   once and dropped, so no copy is made. */
+static inline vu_str vu_strip_view(const vu_str *s, bool left, bool right) {
+    int64_t a = 0, b = s->len;
+    if (left) while (a < b && vu_is_ws(s->data[a])) a++;
+    if (right) while (b > a && vu_is_ws(s->data[b - 1])) b--;
+    return (vu_str){s->data ? s->data + a : (uint8_t *)"", b - a, -1};
+}
 static bool vu_startswith(const vu_str *s, const vu_str *p) {
     return p->len <= s->len && (p->len == 0 || memcmp(s->data, p->data, (size_t)p->len) == 0);
 }

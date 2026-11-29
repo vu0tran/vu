@@ -1,0 +1,10 @@
+# Numbers with spaces around them, parsed with int(x.strip()) (Rust: x.trim().parse(), a view).
+fn main():
+  let n = arg(1, 5000000)
+  var cells: [Str] = []
+  for i in 0..1000:
+    cells.push("  {i * 7}  ")
+  var total = 0
+  for i in 0..n:
+    total += int(cells[i % 1000].strip()) else 0
+  print("{total}")

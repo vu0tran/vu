@@ -3721,3 +3721,11 @@ that use them (`P_soa` is `geo__Pt_soa`). Modules test 61: a module makes, retur
 list through a var parameter, the main file pushes with the module's constructor and keeps it in its
 own struct; the same output in every layout. All 841 targeted tests pass with `VU_SOA=full` again
 (standard library code is rewritten too now).
+
+**`int(s.strip())` without a copy.** `int`, `float` of `s.strip()`, `s.lstrip()` or `s.rstrip()` parse
+the stripped part where it is (a view; the temporary text, if `s` is one, is freed after the parse,
+as before). Rust's `trim()` is already a view, so this catches up: `bench/design/parse_strip` (10M
+cells with spaces around): Vu 2.77 G instructions, 0.14 s -> 1.55 G, 0.09 s; Rust `trim().parse()`
+1.45 G, 0.11 s. Attack round (targeted 1021): whitespace on either side, only whitespace (the
+failure), a temporary text, a slice: found only my own test's mistakes (Vu's `float` doesn't accept
+a leading space, Python's does).

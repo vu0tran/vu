@@ -1004,6 +1004,17 @@ fn throw_code(var g: G, call: Node, expect: Str) -> CT:
       let hi = value(&g, a.kids[2], "Int")
       let code = "({{ " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "_at(&" + b.code + ", " + lo.code + ", " + hi.code + ", &" + r + ".val, &" + r + ".err, {call.line}); " + r + "; }})"
       return bw_end(&g, a.kids[0], b, code, rt)
+    if a.k == "call" and a.kids.len == 1 and a.kids[0].k == "field" and (a.kids[0].name == "strip" or a.kids[0].name == "lstrip" or a.kids[0].name == "rstrip") and probe_type(&g, a.kids[0].kids[0]) == "Str":
+      # int(s.strip()): parsed where it is in s, with nothing copied
+      let recv = a.kids[0].kids[0]
+      let b = bw_begin(&g, recv, "")
+      var l = "1"
+      var rr = "1"
+      if a.kids[0].name == "rstrip": l = "0"
+      if a.kids[0].name == "lstrip": rr = "0"
+      let sv = tmp(&g)
+      let code = "({{ vu_str " + sv + " = vu_strip_view(&" + b.code + ", " + l + ", " + rr + "); " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "(&" + sv + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
+      return bw_end(&g, recv, b, code, rt)
     let b = bw_begin(&g, a, "")
     let code = "({{ " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "(&" + b.code + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
     return bw_end(&g, a, b, code, rt)

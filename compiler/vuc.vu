@@ -4735,6 +4735,17 @@ fn throw_code(var g: G, call: Node, expect: Str) -> CT:
       let hi = value(&g, a.kids[2], "Int")
       let code = "({{ " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "_at(&" + b.code + ", " + lo.code + ", " + hi.code + ", &" + r + ".val, &" + r + ".err, {call.line}); " + r + "; }})"
       return bw_end(&g, a.kids[0], b, code, rt)
+    if a.k == "call" and a.kids.len == 1 and a.kids[0].k == "field" and (a.kids[0].name == "strip" or a.kids[0].name == "lstrip" or a.kids[0].name == "rstrip") and probe_type(&g, a.kids[0].kids[0]) == "Str":
+      # int(s.strip()): parsed where it is in s, with nothing copied
+      let recv = a.kids[0].kids[0]
+      let b = bw_begin(&g, recv, "")
+      var l = "1"
+      var rr = "1"
+      if a.kids[0].name == "rstrip": l = "0"
+      if a.kids[0].name == "lstrip": rr = "0"
+      let sv = tmp(&g)
+      let code = "({{ vu_str " + sv + " = vu_strip_view(&" + b.code + ", " + l + ", " + rr + "); " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "(&" + sv + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
+      return bw_end(&g, recv, b, code, rt)
     let b = bw_begin(&g, a, "")
     let code = "({{ " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "(&" + b.code + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
     return bw_end(&g, a, b, code, rt)
@@ -15623,6 +15634,14 @@ fn rt_runtime() -> Str:
   s += "    vu_str r = {{0}};\n"
   s += "    vu_str_cat_bytes(&r, s->data ? s->data + a : NULL, b - a);\n"
   s += "    return r;\n"
+  s += "}}\n"
+  s += "/* int(s.strip()) and the like: the stripped part of s as a view (cap -1: s owns the bytes), read\n"
+  s += "   once and dropped, so no copy is made. */\n"
+  s += "static inline vu_str vu_strip_view(const vu_str *s, bool left, bool right) {{\n"
+  s += "    int64_t a = 0, b = s->len;\n"
+  s += "    if (left) while (a < b && vu_is_ws(s->data[a])) a++;\n"
+  s += "    if (right) while (b > a && vu_is_ws(s->data[b - 1])) b--;\n"
+  s += "    return (vu_str){{s->data ? s->data + a : (uint8_t *)\"\", b - a, -1}};\n"
   s += "}}\n"
   s += "static bool vu_startswith(const vu_str *s, const vu_str *p) {{\n"
   s += "    return p->len <= s->len && (p->len == 0 || memcmp(s->data, p->data, (size_t)p->len) == 0);\n"
