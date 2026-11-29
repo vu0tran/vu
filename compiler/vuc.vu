@@ -15318,6 +15318,219 @@ fn caps_text(g: G, path: Str) -> Str:
   if lines.len == 0: return path + " uses nothing outside itself: no files, programs, network or C code (it can print, and read standard input lines)\n"
   return path + " can use:\n" + join(lines, "\n") + "\n"
 
+# ============================================================================ vu check --pure
+# A whole-program sketch of purity inference (no checker run: the resolved AST from load_program).
+# A function is pure when it takes no capability or handle (Fs, Os, Net, Ffi, Dir, Conn, Listener,
+# Chan, Shared, Memo, SharedMap, or a type holding one), no var parameter, no function value it
+# calls, uses no spawn/select, no output/exit/args/random_bytes built-in, and calls only pure
+# functions. Method calls (x.f()) are matched by the function the file sees (name2) and by every
+# impl method of that name. Reports the count and, for the impure ones, the first reason.
+
+fn pure_words(t: Str) -> [Str]:
+  var out: [Str] = []
+  var cur = ""
+  for i in 0..t.len:
+    let c = t[i]
+    if (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95 or c == 46:
+      cur = cur + t[i..i + 1]
+    else:
+      if cur.len > 0: out.push(cur + "")
+      cur = ""
+  if cur.len > 0: out.push(cur + "")
+  return out
+
+fn pure_handle_word(w: Str) -> Bool:
+  return w == "Fs" or w == "Os" or w == "Net" or w == "Ffi" or w == "Dir" or w == "dir.Dir" or w == "Conn" or w == "Listener" or w == "Chan" or w == "Shared" or w == "Memo" or w == "SharedMap" or w == "fn"
+
+fn pure_types_of(n: Node, var out: [Str]):
+  if n.ty != "": out.push(n.ty + "")
+  for i in 0..n.kids.len: pure_types_of(n.kids[i], &out)
+
+# The handle a type holds ("" for none), through struct and enum fields.
+fn pure_bad_type(t: Str, held: {Str: Str}) -> Str:
+  if t.startswith("<") or t.startswith("FP") or t.startswith("FE"): return "fn"   # a function type: <(Int)Int> in the parsed text
+  for w in pure_words(t):
+    if pure_handle_word(w): return w
+    if w in held and held[w] != "": return w + " (holds " + held[w] + ")"
+  return ""
+
+fn pure_effect_builtin(n: Str) -> Bool:
+  return n == "print" or n == "write" or n == "eprint" or n == "exit" or n == "args" or n == "arg" or n == "random_bytes" or n == "Ffi" or n == "share" or n == "memo" or n == "shared_map" or n == "chan"
+
+fn pure_builtin_method(n: Str) -> Bool:
+  for m in ["push", "pop", "get", "len", "keys", "values", "items", "insert", "remove", "clear", "extend", "join", "split", "strip", "lstrip", "rstrip", "startswith", "endswith", "find", "replace", "sort", "count", "upper", "lower", "hex", "copy", "share", "swap", "contains", "reverse", "index", "add", "chars", "codes", "send", "recv", "close"]:
+    if n == m: return true
+  return false
+
+fn pure_walk(e: Node, methods: {Str: [Str]}, fparams: {Str: Bool}, var why: Str, var callees: [Str]):
+  if e.k == "spawn" and why == "": why = "spawns a task"
+  if e.k == "select" and why == "": why = "selects on channels"
+  if e.k == "call" and e.kids.len > 0:
+    if e.kids[0].k == "name":
+      let n = e.kids[0].name + ""
+      if n in fparams:
+        if why == "": why = "calls a function value (" + n + ")"
+      elif n == "exit" or n == "eprint" or n == "panic":
+        callees.push("(" + n + ")")   # aborting: judged after the walk
+      elif pure_effect_builtin(n):
+        if why == "": why = "uses " + n + "()"
+      else: callees.push(n)
+    elif e.kids[0].k == "field":
+      if e.kids[0].name2 != "" and not pure_builtin_method(e.kids[0].name): callees.push(e.kids[0].name2 + "")
+      if e.kids[0].name in methods:
+        for m in methods[e.kids[0].name]: callees.push(m + "")
+  for i in 0..e.kids.len: pure_walk(e.kids[i], methods, fparams, &why, &callees)
+
+# One function: why it isn't pure ("" when nothing in it says so), and the names it calls.
+fn pure_one(f: Node, held: {Str: Str}, methods: {Str: [Str]}, var callees: [Str]) -> Str:
+  var w = ""
+  var fparams: {Str: Bool} = {}
+  for pa in f.kids[0].kids:
+    let b = pure_bad_type(pa.ty, held)
+    if b == "fn": fparams[pa.name] = true
+    elif b != "" and (w == "" or w.startswith("has var")): w = "takes " + b
+    if w == "" and pa.flag: w = "has var parameter " + pa.name
+  pure_walk(f.kids[1], methods, fparams, &w, &callees)
+  # eprint then exit (a compile error's report) or panic: the call may end the program with a message,
+  # deterministically. eprint without exit is output.
+  if w == "" and "(eprint)" in callees and not ("(exit)" in callees): w = "uses eprint()"
+  elif w == "" and ("(exit)" in callees or "(panic)" in callees): w = "aborts (eprint, exit or panic)"
+  return w
+
+fn pure_text(items: [Node], files: [Ctx], stdd: Str, verbose: Bool) -> Str:
+  var held: {Str: Str} = {}
+  var tdefs: {Str: [Str]} = {}
+  for it in items:
+    if it.k == "type" or it.k == "enum":
+      var ts: [Str] = []
+      for i in 0..it.kids.len: pure_types_of(it.kids[i], &ts)
+      tdefs[it.name] = ts
+  # which types hold a handle, to a fixed point
+  var changed = true
+  while changed:
+    changed = false
+    for tn, ts in tdefs:
+      if tn in held: continue
+      for t in ts:
+        let b = pure_bad_type(t, held)
+        if b != "":
+          held[tn] = b
+          changed = true
+          break
+  var ext: {Str: Bool} = {}
+  var methods: {Str: [Str]} = {}
+  for it in items:
+    if it.k == "fn" and it.op == "extern": ext[it.name] = true
+    if it.k == "impl":
+      for m in it.kids:
+        if m.k == "fn" and m.kids.len >= 2:
+          if not (m.name in methods): methods[m.name] = []
+          methods[m.name].push(it.ty + "." + m.name)
+  var names: [Str] = []
+  var fns: {Str: Int} = {}
+  var why: [Str] = []
+  var calls: [[Str]] = []
+  var lib: [Bool] = []
+  for it in items:
+    if it.k == "fn" and it.op != "extern" and it.op != "sig" and it.kids.len >= 2 and it.v != "(library)":
+      var cs: [Str] = []
+      why.push(pure_one(it, held, methods, &cs))
+      calls.push(cs)
+      fns[it.name] = names.len
+      names.push(it.name + "")
+      let fi = it.line >> 24
+      lib.push(fi < files.len and files[fi].path.startswith(stdd + "/"))
+    elif it.k == "impl":
+      for m in it.kids:
+        if m.k != "fn" or m.kids.len < 2: continue
+        var cs: [Str] = []
+        why.push(pure_one(m, held, methods, &cs))
+        calls.push(cs)
+        fns[it.ty + "." + m.name] = names.len
+        names.push(it.ty + "." + m.name)
+        let fi = m.line >> 24
+        lib.push(fi < files.len and files[fi].path.startswith(stdd + "/"))
+  for i in 0..names.len:
+    if why[i] != "": continue
+    for c in calls[i]:
+      if c in ext:
+        why[i] = "calls C (" + c + ")"
+        break
+  # impurity flows up the call graph, to a fixed point
+  changed = true
+  while changed:
+    changed = false
+    for i in 0..names.len:
+      let weak = why[i] == "" or why[i].startswith("has var") or why[i].startswith("aborts")
+      if not weak: continue
+      for c in calls[i]:
+        if not (c in fns): continue
+        let cw = why[fns[c]] + ""
+        if cw == "" or cw.startswith("has var"): continue
+        if cw.startswith("aborts"):
+          if why[i] == "":
+            why[i] = "aborts (via " + c + ")"
+            changed = true
+          continue
+        why[i] = "calls " + c
+        changed = true
+        break
+  var out: [Str] = []
+  var npure = 0
+  var nvar = 0
+  var nab = 0
+  var nuser = 0
+  var reasons: {Str: Int} = {}
+  for i in 0..names.len:
+    if lib[i]: continue
+    nuser += 1
+    var r = why[i] + ""
+    if r == "":
+      npure += 1
+      r = "pure"
+    elif r.startswith("aborts"):
+      nab += 1
+      r = "pure but may abort (a reported error, exit or panic)"
+    elif r.startswith("has var"):
+      nvar += 1
+      r = "deterministic, but writes a var parameter"
+    elif r.startswith("calls C"): r = "calls C"
+    elif r.startswith("calls a function value"): r = "calls a function value it was given"
+    elif r.startswith("calls "): r = "calls an impure function"
+    elif r.startswith("takes "): r = "takes " + pure_words(r[6..r.len])[0]
+    reasons[r] = reasons.get(r, 0) + 1
+    if verbose:
+      if why[i] == "": out.push("pure " + names[i])
+      else: out.push("     " + names[i] + ": " + why[i])
+  out.push("{npure} of {nuser} functions (outside std) are pure; {nab} more are pure but may abort; {nvar} more are deterministic but write a var parameter")
+  for r, n in reasons: out.push("  {n:6} {r}")
+  return join(out, "\n") + "\n"
+
+fn pure_cmd(fs: Fs, os: Os, path: Str, verbose: Bool) -> Int:
+  var src = ""
+  match fs.read(path):
+    ok(text): src = text
+    err(e):
+      eprint("vu: " + e)
+      return 2
+  src = replace_all(src, "\r\n", "\n")
+  let ctx = Ctx(path + "", split_lines(src), false)
+  var main_deps: {Str: Int} = {}
+  var pkgs: [Pkg] = []
+  let mf = find_manifest(fs, os, path)
+  if mf != "":
+    match load_pkgs(fs, os, mf, &main_deps):
+      ok(ps): pkgs = copy_pkgs(ps)
+      err(e):
+        eprint("vu: " + e)
+        return 1
+  var files: [Ctx] = []
+  var caps: [Str] = []
+  let stdd = std_dir(os)
+  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps)
+  write(pure_text(items, files, stdd, verbose))
+  return 0
+
 # vu check --index: one JSON object per line, for the language server (completion, hover, definition).
 fn index_text(g: G, items: [Node]) -> Str:
   var out: [Str] = []
@@ -15914,6 +16127,11 @@ fn main(fs: Fs, os: Os):
       eprint("vu def NAME FILE.vu: where NAME (a function, type, const or method) is defined, in FILE.vu and the modules it imports")
       exit(2)
     exit(def_cmd(fs, os, argv[2], argv[3], false))
+  if argv.len >= 3 and argv[1] == "check" and argv[2] == "--pure":
+    if argv.len < 4 or argv.len > 5:
+      eprint("vu check --pure FILE.vu [-v]: which functions the program could cache or reorder (a sketch: no capability, handle, var parameter, function value, output or C call, through the call graph)")
+      exit(2)
+    exit(pure_cmd(fs, os, argv[3], argv.len == 5))
   if argv.len >= 3 and argv[1] == "check" and argv[2] == "--dups":
     if argv.len != 4:
       eprint("vu check --dups FILE.vu: the functions defined under the same name in more than one of the program's modules")
