@@ -2059,9 +2059,9 @@ fn split_call(var g: G, e: Node) -> Bool:
   else: return false
   return probe_type(&g, e.kids[0].kids[0]) == "Str"
 
-# for w in s.split() / s.split(sep): the pieces one at a time (vu_split_next), each freed when its
-# iteration ends, instead of a list of them all first; for c in s.chars(): each character as a view
-# of its bytes in s (nothing to free); for x in s.codes(): each code point. s is read in place when
+# for w in s.split() / s.split(sep): the pieces one at a time, each a view of its bytes in s
+# (vu_split_view), instead of a list of them all first; for c in s.chars(): each character, a view
+# too; for x in s.codes(): each code point. s is read in place when
 # the loop doesn't mention it (else a copy is used, as the list was made before the loop ran).
 fn each_split(var g: G, n: Node) -> Bool:
   let call = n.kids[0]
@@ -2109,9 +2109,9 @@ fn each_split(var g: G, n: Node) -> Bool:
     et = "Int"
     emit(&g, "int64_t " + pc + "; if (!vu_code_next(&(" + rc + "), &" + pos + ", &" + pc + ")) break;")
   else:
-    # (a character is a view, which dropping leaves alone, unless a for var loop puts a new Str there)
+    # (a piece is a view, which dropping leaves alone, unless a for var loop puts a new Str there)
     if kind == "chars": emit(&g, "vu_str " + pc + "; if (!vu_char_view(&(" + rc + "), &" + pos + ", &" + pc + ")) break;")
-    else: emit(&g, "vu_str " + pc + "; if (!vu_split_next(&(" + rc + "), " + sep + ", &" + pos + ", &" + pc + ", {n.line})) break;")
+    else: emit(&g, "vu_str " + pc + "; if (!vu_split_view(&(" + rc + "), " + sep + ", &" + pos + ", &" + pc + ", {n.line})) break;")
     let pv = new_var(&g, "$", "Str", pc, "local", true, false, n.line)
     order_push(&g, pv)
   let vc = var_cname(&g, n.name)
