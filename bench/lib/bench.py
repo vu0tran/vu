@@ -57,35 +57,46 @@ def run(cmd, stdin):
         sys.exit(f"{cmd[0]} failed ({p.returncode}): {p.stderr.decode(errors='replace')[-500:]}")
     return w, ins, p.stdout
 
-rows = []
+rflags = ["-C", "opt-level=3", "-C", "target-cpu=native", "-C", "codegen-units=1", "--edition", "2021"]
 for n in names:
     args, stdin = BENCH[n]
     args = [x.format(IN=IN) for x in args]
     stdin = stdin.format(IN=IN) if stdin else None
-    vb, rb = os.path.join(out, n + "_vu"), os.path.join(out, n + "_rs")
-    subprocess.run([a.vu, "build", os.path.join(here, n + ".vu"), "-o", vb], check=True)
-    subprocess.run(["rustc", "-C", "opt-level=3", "-C", "target-cpu=native", "-C", "codegen-units=1",
-                    "--edition", "2021", os.path.join(here, n + ".rs"), "-o", rb], check=True)
-    _, _, ov = run([vb] + args, stdin)
-    _, _, orr = run([rb] + args, stdin)
-    if ov != orr:
-        open(os.path.join(out, n + ".vu.out"), "wb").write(ov)
-        open(os.path.join(out, n + ".rs.out"), "wb").write(orr)
-        sys.exit(f"{n}: outputs differ (saved in {out}/{n}.vu.out and .rs.out)")
-    res = {"vu": ([], []), "rs": ([], [])}
-    sides = [a.only] if a.only else ["vu", "rs"]
+    bins = {"vu": os.path.join(out, n + "_vu"), "rs": os.path.join(out, n + "_rs")}
+    subprocess.run([a.vu, "build", os.path.join(here, n + ".vu"), "-o", bins["vu"]], check=True)
+    rsrc = open(os.path.join(here, n + ".rs")).read()
+    subprocess.run(["rustc"] + rflags + [os.path.join(here, n + ".rs"), "-o", bins["rs"]], check=True)
+    if "use std::collections::HashMap;" in rsrc:
+        # the same program with FxHash instead of SipHash (fxhash.rs.in)
+        fx = open(os.path.join(here, "fxhash.rs.in")).read() + rsrc.replace("use std::collections::HashMap;", "").replace("HashMap::new()", "HashMap::default()")
+        fp = os.path.join(out, n + "_fx.rs")
+        open(fp, "w").write(fx)
+        bins["fx"] = os.path.join(out, n + "_fx")
+        subprocess.run(["rustc"] + rflags + [fp, "-o", bins["fx"]], check=True)
+    outs = {}
+    for side, b in bins.items():
+        _, _, outs[side] = run([b] + args, stdin)
+    for side in bins:
+        if outs[side] != outs["vu"]:
+            open(os.path.join(out, n + ".vu.out"), "wb").write(outs["vu"])
+            open(os.path.join(out, n + "." + side + ".out"), "wb").write(outs[side])
+            sys.exit(f"{n}: outputs differ (saved in {out}/{n}.vu.out and .{side}.out)")
+    sides = [a.only] if a.only else list(bins)
+    res = {side: ([], []) for side in bins}
     for _ in range(a.n):
         for side in sides:
-            w, ins, _ = run([vb if side == "vu" else rb] + args, stdin)
+            w, ins, _ = run([bins[side]] + args, stdin)
             res[side][0].append(w)
             if ins: res[side][1].append(ins)
-    def fmt(side):
+    med = lambda xs: statistics.median(xs) if xs else None
+    line = f"{n:<12}"
+    for side in bins:
         ws, ins = res[side]
-        if not ws: return "", ""
-        return f"{statistics.median(ws):7.3f}s", (f"{statistics.median(ins) / 1e9:7.3f}G" if ins else "")
-    vw, vi = fmt("vu"); rw, ri = fmt("rs")
-    ratio = ""
-    if res["vu"][1] and res["rs"][1]:
-        ratio = f"{statistics.median(res['vu'][1]) / statistics.median(res['rs'][1]):5.2f}x"
-    line = f"{n:<12} vu {vw} {vi}   rs {rw} {ri}   vu/rs instr {ratio}  (md5 {hashlib.md5(ov).hexdigest()[:8]})"
-    print(line, flush=True)
+        if not ws: continue
+        line += f" {side} {med(ws):6.3f}s" + (f" {med(ins) / 1e9:6.2f}G" if ins else "")
+    for side in ("rs", "fx"):
+        if side in bins and res["vu"][1] and res[side][1]:
+            line += f"  vu/{side} {med(res['vu'][1]) / med(res[side][1]):4.2f}x"
+    if res["vu"][0] and res["rs"][0]:
+        line += f" (wall vu/rs {med(res['vu'][0]) / med(res['rs'][0]):4.2f}x)"
+    print(line + f"  md5 {hashlib.md5(outs['vu']).hexdigest()[:8]}", flush=True)
