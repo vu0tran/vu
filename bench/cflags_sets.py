@@ -14,7 +14,9 @@ os.makedirs(work, exist_ok=True)
 env = dict(os.environ, VU_STD=root + "/std")
 vuc = root + "/compiler/vuc"
 base = "-std=gnu11 -fwrapv -fno-math-errno -fno-trapping-math -ffp-contract=off -w -O3 -march=native -fno-stack-protector"
-ccs = [("gcc", "gcc " + base + " --param=max-completely-peeled-insns=100"), ("clang", "clang " + base + " -fbracket-depth=1000000")]
+# (as vu build calls each: clang on x86-64 with ordered reductions)
+xo = " -mllvm -force-ordered-reductions" if os.uname().machine == "x86_64" else ""
+ccs = [("gcc", "gcc " + base + " --param=max-completely-peeled-insns=100"), ("clang", "clang " + base + " -fbracket-depth=1000000" + xo)]
 def perf_works():
     if shutil.which("perf") is None: return False
     r = subprocess.run("perf stat -x, -e instructions:u true", shell=True, capture_output=True, text=True)
@@ -52,7 +54,9 @@ for d in dirs:
         if r.returncode != 0:
             print(f"skip {os.path.basename(d)}/{n}: doesn't build ({r.stderr.decode(errors='replace').strip()[:100]})", flush=True); continue
         src = open(c).read()
-        omp = " -fopenmp -DVU_PAR" if "#pragma omp" in src else ""
+        # (par loops: as vu build compiles them, on Vu's thread pool; OpenMP only with VU_PAR_OMP=1)
+        par = "VU_PAR_JOIN(" in src.split("/* vu-parts */")[-1] or "#pragma omp parallel" in src.split("/* vu-parts */")[-1]
+        omp = (" -fopenmp -DVU_PAR" if os.environ.get("VU_PAR_OMP") == "1" else " -pthread -DVU_PAR") if par else ""
         ok = True
         for cn, cmd in ccs:
             r = subprocess.run(f"{cmd}{omp} -iquote {d} {c} -o {c}.{cn} -lm -lpthread", shell=True, capture_output=True)
@@ -60,19 +64,28 @@ for d in dirs:
                 print(f"skip {os.path.basename(d)}/{n}: {cn} failed ({r.stderr.decode(errors='replace').strip()[:120]})", flush=True); ok = False
         if not ok: continue
         args = amap.get(n, [])
-        res = {cn: ([], []) for cn, _ in ccs}; outs = {}
-        for _ in range(R):
-            for cn, _ in ccs:
-                w, i, h, rc = run([f"{c}.{cn}"] + args, d)
-                res[cn][0].append(w); res[cn][1].append(i); outs[cn] = (h, rc)
-        if len(set(outs.values())) > 1:
-            print(f"skip {os.path.basename(d)}/{n}: outputs differ {outs}", flush=True); continue
-        wg = statistics.median(res["gcc"][0]); wc = statistics.median(res["clang"][0])
-        ig = statistics.median(res["gcc"][1]); ic = statistics.median(res["clang"][1])
-        line = f"{os.path.basename(d) + '/' + n:<24} {' '.join(args):<16} gcc {wg:.3f}s clang {wc:.3f}s ({100*(wc/wg-1):+.1f}%)"
-        if perf: line += f" | {ig/1e9:.3f}G vs {ic/1e9:.3f}G ({100*(ic/max(ig,1)-1):+.1f}%)"
-        print(line, flush=True)
-        if wg > 0.05: tot["gcc"].append(wg); tot["clang"].append(wc)
+        # a program with par loops at each of THREADS (OMP_NUM_THREADS, which the pool reads), as
+        # bench/design/threads.sh runs them; others once, with the machine's threads
+        tlist = os.environ.get("THREADS", "").split() if par else []
+        for t in (tlist or [""]):
+            if t: env["OMP_NUM_THREADS"] = t
+            else: env.pop("OMP_NUM_THREADS", None)
+            res = {cn: ([], []) for cn, _ in ccs}; outs = {}
+            for _ in range(R):
+                for cn, _ in ccs:
+                    w, i, h, rc = run([f"{c}.{cn}"] + args, d)
+                    res[cn][0].append(w); res[cn][1].append(i); outs[cn] = (h, rc)
+            if len(set(outs.values())) > 1:
+                print(f"skip {os.path.basename(d)}/{n}: outputs differ {outs}", flush=True); break
+            wg = statistics.median(res["gcc"][0]); wc = statistics.median(res["clang"][0])
+            ig = statistics.median(res["gcc"][1]); ic = statistics.median(res["clang"][1])
+            label = os.path.basename(d) + '/' + n + (f" x{t}" if t else "")
+            line = f"{label:<24} {' '.join(args):<16} gcc {wg:.3f}s clang {wc:.3f}s ({100*(wc/wg-1):+.1f}%)"
+            if perf: line += f" | {ig/1e9:.3f}G vs {ic/1e9:.3f}G ({100*(ic/max(ig,1)-1):+.1f}%)"
+            print(line, flush=True)
+            # (the mean counts each program once: at the machine's threads, or its last count)
+            if wg > 0.05 and (not tlist or t == tlist[-1]): tot["gcc"].append(wg); tot["clang"].append(wc)
+        env.pop("OMP_NUM_THREADS", None)
 if tot["gcc"]:
     import math
     gm = math.exp(sum(math.log(c / g) for g, c in zip(tot["gcc"], tot["clang"])) / len(tot["gcc"]))

@@ -36,4 +36,6 @@ jobs:
           done
           ls "$RUNNER_TEMP"/*/bench
       - name: Measure
+        env:
+          THREADS: "1 2 4"
         run: python3 bench/cflags_sets.py "${{ inputs.rounds || '5' }}" examples "$RUNNER_TEMP/mem/bench/mem" "$RUNNER_TEMP/design/bench/design" | tee -a "$GITHUB_STEP_SUMMARY"
