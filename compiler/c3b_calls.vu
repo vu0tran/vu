@@ -1812,7 +1812,7 @@ fn jdec(g: G, t: Str) -> Str:
     if wf.len == 1: verb = "is"
     plain_msg += " (" + with_fs + " " + verb + " written as an object, like {{\"" + wf[0] + "\": {{...}}}})"
   var helpers = ""
-  var body = "vu_jws(j); const uint8_t *a = j->p; (void)a; if (j->p < j->end && *j->p == '\"') {{ vu_str s = {{0}}; if (!vu_jdec_Str(j, &s)) return false; " + join(plain, " ") + " drop_Str(&s); j->p = a; return vu_jfail(j, " + cstr(plain_msg) + "); }} if (j->p >= j->end || *j->p != '{{') return vu_jfail(j, " + cstr("expected a variant of " + disp(t) + " (" + all_names + ")") + "); if (!vu_jobj_begin(j)) return false; vu_str key = {{0}}; int k = vu_jobj_next(j, true, &key); if (k <= 0) {{ if (k == 0) vu_jfail(j, \"expected a variant name\"); return false; }} "
+  var body = "vu_jws(j); const uint8_t *a = j->p; (void)a; if (j->p < j->end && *j->p == '\"') {{ vu_str s = {{0}}; if (!vu_jdec_Str(j, &s)) return false; " + join(plain, " ") + " drop_Str(&s); j->p = a; return vu_jfail(j, " + cstr(plain_msg) + "); }} if (j->p >= j->end || *j->p != '{{') return vu_jfail(j, " + cstr("expected a variant of " + disp(t) + " (" + all_names + ")") + "); if (!vu_jobj_begin(j)) return false; vu_str key = {{0}}; int k = vu_jobj_key(j, true, &key); if (k <= 0) {{ if (k == 0) vu_jfail(j, \"expected a variant name\"); return false; }} "
   for kk in 0..vs.len:
     let fs = vs[kk].fields
     if fs.len == 0: continue
@@ -1825,7 +1825,7 @@ fn jdec(g: G, t: Str) -> Str:
     helpers += "static bool vu_jdec_" + m + "_{kk}(vu_jp *j, " + c + " *out) {{ " + jdec_fields(g, "", fs, build) + " }}\n"
     var dr = ""
     if not is_copy(g, t): dr = drop_code(g, t, "(*out)")
-    body += "if (vu_jkey(&key, " + jlit(name) + ")) {{ drop_Str(&key); bool ok = vu_jdec_" + m + "_{kk}(j, out); if (!ok) {{ vu_jpath(j, " + jlit(name) + ", 0); return false; }} vu_str k2 = {{0}}; int e = vu_jobj_next(j, false, &k2); if (e != 0) {{ if (e > 0) {{ drop_Str(&k2); vu_jfail(j, \"expected one variant\"); }} " + dr + " *out = (T_" + t + "){{0}}; return false; }} return true; }} "
+    body += "if (vu_jkey(&key, " + jlit(name) + ")) {{ drop_Str(&key); bool ok = vu_jdec_" + m + "_{kk}(j, out); if (!ok) {{ vu_jpath(j, " + jlit(name) + ", 0); return false; }} vu_str k2 = {{0}}; int e = vu_jobj_key(j, false, &k2); if (e != 0) {{ if (e > 0) {{ drop_Str(&k2); vu_jfail(j, \"expected one variant\"); }} " + dr + " *out = (T_" + t + "){{0}}; return false; }} return true; }} "
   var last = "expected one of: " + all_names + ", as a string"
   if wf.len > 0: last = "expected one of: " + with_fs
   body += "drop_Str(&key); return vu_jfail(j, " + cstr(last) + "); }}"
@@ -1851,7 +1851,7 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str) -> Str:
     arms.push("if (vu_jkey(&key, " + jlit(f) + ")) {{ " + again + "if (!" + dec + "(j, &v{i})) {{ vu_jpath(j, " + jlit(f) + ", 0); drop_Str(&key); goto fail; }} s{i} = true; }}")
     if tkind(g, ft) != "opt": need.push("if (!s{i}) {{ vu_jfail(j, " + cstr("missing field '" + f + "'") + "); goto fail; }}")
   arms.push("if (!vu_jskip(j)) {{ drop_Str(&key); goto fail; }}")
-  return join(decl, " ") + " if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) {{ vu_str key = {{0}}; int k = vu_jobj_next(j, first, &key); if (k == 0) break; if (k < 0) goto fail; " + join(arms, " else ") + " drop_Str(&key); }} " + join(need, " ") + " " + build + " return true; fail: " + join(drops, " ") + " return false;"
+  return join(decl, " ") + " if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) {{ vu_str key = {{0}}; int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; " + join(arms, " else ") + " drop_Str(&key); }} " + join(need, " ") + " " + build + " return true; fail: " + join(drops, " ") + " return false;"
 
 
 # ============================================================================ generic calls

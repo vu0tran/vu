@@ -7349,7 +7349,7 @@ fn jdec(g: G, t: Str) -> Str:
     if wf.len == 1: verb = "is"
     plain_msg += " (" + with_fs + " " + verb + " written as an object, like {{\"" + wf[0] + "\": {{...}}}})"
   var helpers = ""
-  var body = "vu_jws(j); const uint8_t *a = j->p; (void)a; if (j->p < j->end && *j->p == '\"') {{ vu_str s = {{0}}; if (!vu_jdec_Str(j, &s)) return false; " + join(plain, " ") + " drop_Str(&s); j->p = a; return vu_jfail(j, " + cstr(plain_msg) + "); }} if (j->p >= j->end || *j->p != '{{') return vu_jfail(j, " + cstr("expected a variant of " + disp(t) + " (" + all_names + ")") + "); if (!vu_jobj_begin(j)) return false; vu_str key = {{0}}; int k = vu_jobj_next(j, true, &key); if (k <= 0) {{ if (k == 0) vu_jfail(j, \"expected a variant name\"); return false; }} "
+  var body = "vu_jws(j); const uint8_t *a = j->p; (void)a; if (j->p < j->end && *j->p == '\"') {{ vu_str s = {{0}}; if (!vu_jdec_Str(j, &s)) return false; " + join(plain, " ") + " drop_Str(&s); j->p = a; return vu_jfail(j, " + cstr(plain_msg) + "); }} if (j->p >= j->end || *j->p != '{{') return vu_jfail(j, " + cstr("expected a variant of " + disp(t) + " (" + all_names + ")") + "); if (!vu_jobj_begin(j)) return false; vu_str key = {{0}}; int k = vu_jobj_key(j, true, &key); if (k <= 0) {{ if (k == 0) vu_jfail(j, \"expected a variant name\"); return false; }} "
   for kk in 0..vs.len:
     let fs = vs[kk].fields
     if fs.len == 0: continue
@@ -7362,7 +7362,7 @@ fn jdec(g: G, t: Str) -> Str:
     helpers += "static bool vu_jdec_" + m + "_{kk}(vu_jp *j, " + c + " *out) {{ " + jdec_fields(g, "", fs, build) + " }}\n"
     var dr = ""
     if not is_copy(g, t): dr = drop_code(g, t, "(*out)")
-    body += "if (vu_jkey(&key, " + jlit(name) + ")) {{ drop_Str(&key); bool ok = vu_jdec_" + m + "_{kk}(j, out); if (!ok) {{ vu_jpath(j, " + jlit(name) + ", 0); return false; }} vu_str k2 = {{0}}; int e = vu_jobj_next(j, false, &k2); if (e != 0) {{ if (e > 0) {{ drop_Str(&k2); vu_jfail(j, \"expected one variant\"); }} " + dr + " *out = (T_" + t + "){{0}}; return false; }} return true; }} "
+    body += "if (vu_jkey(&key, " + jlit(name) + ")) {{ drop_Str(&key); bool ok = vu_jdec_" + m + "_{kk}(j, out); if (!ok) {{ vu_jpath(j, " + jlit(name) + ", 0); return false; }} vu_str k2 = {{0}}; int e = vu_jobj_key(j, false, &k2); if (e != 0) {{ if (e > 0) {{ drop_Str(&k2); vu_jfail(j, \"expected one variant\"); }} " + dr + " *out = (T_" + t + "){{0}}; return false; }} return true; }} "
   var last = "expected one of: " + all_names + ", as a string"
   if wf.len > 0: last = "expected one of: " + with_fs
   body += "drop_Str(&key); return vu_jfail(j, " + cstr(last) + "); }}"
@@ -7388,7 +7388,7 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str) -> Str:
     arms.push("if (vu_jkey(&key, " + jlit(f) + ")) {{ " + again + "if (!" + dec + "(j, &v{i})) {{ vu_jpath(j, " + jlit(f) + ", 0); drop_Str(&key); goto fail; }} s{i} = true; }}")
     if tkind(g, ft) != "opt": need.push("if (!s{i}) {{ vu_jfail(j, " + cstr("missing field '" + f + "'") + "); goto fail; }}")
   arms.push("if (!vu_jskip(j)) {{ drop_Str(&key); goto fail; }}")
-  return join(decl, " ") + " if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) {{ vu_str key = {{0}}; int k = vu_jobj_next(j, first, &key); if (k == 0) break; if (k < 0) goto fail; " + join(arms, " else ") + " drop_Str(&key); }} " + join(need, " ") + " " + build + " return true; fail: " + join(drops, " ") + " return false;"
+  return join(decl, " ") + " if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) {{ vu_str key = {{0}}; int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; " + join(arms, " else ") + " drop_Str(&key); }} " + join(need, " ") + " " + build + " return true; fail: " + join(drops, " ") + " return false;"
 
 
 # ============================================================================ generic calls
@@ -23238,7 +23238,11 @@ fn rt_json() -> Str:
   var s = ""
   s += "/* JSON for to_json and from_json: string escaping for the encoder, and the decoder's scanner. The\n"
   s += "   code for each type (vu_jenc_T, vu_jdec_T) is generated; these handle the plain values. */\n"
-  s += "static void vu_jcat(vu_str *o, const char *s, int64_t n) {{ vu_str_cat_bytes(o, (const uint8_t *)s, n); }}\n"
+  s += "/* (inline: most pieces are a few bytes and fit in what the output already has) */\n"
+  s += "static inline void vu_jcat(vu_str *o, const char *s, int64_t n) {{\n"
+  s += "    if (__builtin_expect(o->cap - o->len >= n, 1)) {{ memcpy(o->data + o->len, s, (size_t)n); o->len += n; }}\n"
+  s += "    else vu_str_cat_bytes(o, (const uint8_t *)s, n);\n"
+  s += "}}\n"
   s += "/* A JSON string: quotes, backslashes and control characters escaped; bytes that aren't UTF-8 become U+FFFD. */\n"
   s += "static void vu_jenc_bytes(vu_str *o, const uint8_t *s, int64_t n) {{\n"
   s += "    static const char hex[] = \"0123456789abcdef\";\n"
@@ -23267,9 +23271,11 @@ fn rt_json() -> Str:
   s += "}}\n"
   s += "static void vu_jenc_Str(vu_str *o, const vu_str *v) {{ vu_jenc_bytes(o, v->data, v->len); }}\n"
   s += "static void vu_jenc_Int(vu_str *o, const int64_t *v) {{\n"
-  s += "    char b[24];\n"
-  s += "    int n = snprintf(b, sizeof b, \"%lld\", (long long)*v);\n"
-  s += "    vu_jcat(o, b, n);\n"
+  s += "    char b[24], *p = b + sizeof b;\n"
+  s += "    unsigned long long u = *v < 0 ? 0ULL - (unsigned long long)*v : (unsigned long long)*v;\n"
+  s += "    do {{ *--p = (char)('0' + u % 10); u /= 10; }} while (u);\n"
+  s += "    if (*v < 0) *--p = '-';\n"
+  s += "    vu_jcat(o, p, (int64_t)(b + sizeof b - p));\n"
   s += "}}\n"
   s += "static void vu_jenc_Byte(vu_str *o, const uint8_t *v) {{ int64_t x = *v; vu_jenc_Int(o, &x); }}\n"
   s += "static void vu_jenc_Bool(vu_str *o, const bool *v) {{ if (*v) vu_jcat(o, \"true\", 4); else vu_jcat(o, \"false\", 5); }}\n"
@@ -23489,6 +23495,29 @@ fn rt_json() -> Str:
   s += "        vu_jws(j);\n"
   s += "    }}\n"
   s += "    if (!vu_jdec_Str(j, key)) return -1;\n"
+  s += "    vu_jws(j);\n"
+  s += "    if (j->p >= j->end || *j->p != ':') {{ drop_Str(key); vu_jfail(j, \"expected ':'\"); return -1; }}\n"
+  s += "    j->p++;\n"
+  s += "    return 1;\n"
+  s += "}}\n"
+  s += "/* vu_jobj_next for a struct's or an enum's fields, whose names are only compared: a name without\n"
+  s += "   escapes (almost every one) is a view into the text, not a copy (dropping it frees nothing). */\n"
+  s += "static int vu_jobj_key(vu_jp *j, bool first, vu_str *key) {{\n"
+  s += "    vu_jws(j);\n"
+  s += "    if (j->p < j->end && *j->p == '}}') {{ j->p++; j->depth--; return 0; }}\n"
+  s += "    if (!first) {{\n"
+  s += "        if (j->p >= j->end || *j->p != ',') {{ vu_jfail(j, \"expected ',' or '}}'\"); return -1; }}\n"
+  s += "        j->p++;\n"
+  s += "        vu_jws(j);\n"
+  s += "    }}\n"
+  s += "    const uint8_t *q = j->p + 1;\n"
+  s += "    if (j->p < j->end && *j->p == '\"') {{\n"
+  s += "        while (q < j->end && *q >= 0x20 && *q < 0x80 && *q != '\"' && *q != '\\\\') q++;\n"
+  s += "    }}\n"
+  s += "    if (q < j->end && *q == '\"' && *j->p == '\"') {{\n"
+  s += "        *key = (vu_str){{(uint8_t *)(j->p + 1), (int64_t)(q - j->p - 1), 0}};\n"
+  s += "        j->p = q + 1;\n"
+  s += "    }} else if (!vu_jdec_Str(j, key)) return -1;\n"
   s += "    vu_jws(j);\n"
   s += "    if (j->p >= j->end || *j->p != ':') {{ drop_Str(key); vu_jfail(j, \"expected ':'\"); return -1; }}\n"
   s += "    j->p++;\n"

@@ -1,0 +1,34 @@
+# attack: field names are read as views into the text unless they have escapes; escaped and non-ASCII names, unknown and repeated fields, a map's keys (kept after the text is gone) and bad names must all still work
+# expect: output 7 b 3 | 1 2 3 | ok 2 | key-with-é 5 | expected ':' at byte 6 | control character in a string at byte 3 | 9 [1,-2] | {"id":7,"name":"b","n":[1,-2]}
+type T:
+  id: Int
+  name: Str
+  n: [Int]
+
+fn keys() -> {Str: Int}:
+  let text = "{{\"a\": 1, \"b\\u0062\": 2, \"key-with-é\": 5}}"
+  return from_json(text, {Str: Int}) else {}
+
+fn main():
+  var out = ""
+  # an escaped name (\u0069d is id), a repeated field (the last kept), unknown fields with escapes and values
+  let t = from_json("{{\"\\u0069d\": 1, \"skip\\n\": {{\"x\": [1, {{\"y\": null}}]}}, \"name\": \"a\", \"id\": 7, \"name\": \"b\", \"n\": [1, -2], \"é\": 3}}", T) else T(0, "", [])
+  out += "{t.id} {t.name} {t.n.len + 1} | "
+  let m = keys()
+  out += "{m["a"]} {m["bb"]} {m.len} | "
+  var ok = "no"
+  if "bb" in m: ok = "ok"
+  out += ok + " {m.get("a", 0) + 1} | "
+  for k, v in m:
+    if v == 5: out += k + " {v} | "
+  # a name without its colon, a control character in a name
+  match from_json("{{\"id\" 1}}", T):
+    ok(x): out += "parsed? | "
+    err(e): out += e + " | "
+  match from_json("{{\"i\td\": 1}}", T):
+    ok(x): out += "parsed? | "
+    err(e): out += e + " | "
+  let u = from_json(" {{ \"n\" : [ 1 , -2 ] , \"name\" : \"b\" , \"id\" : 9 }} ", T) else T(0, "", [])
+  out += "{u.id} {to_json(u.n)} | "
+  out += to_json(T(7, "b", [1, -2]))
+  print(out)

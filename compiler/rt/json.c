@@ -1,6 +1,10 @@
 /* JSON for to_json and from_json: string escaping for the encoder, and the decoder's scanner. The
    code for each type (vu_jenc_T, vu_jdec_T) is generated; these handle the plain values. */
-static void vu_jcat(vu_str *o, const char *s, int64_t n) { vu_str_cat_bytes(o, (const uint8_t *)s, n); }
+/* (inline: most pieces are a few bytes and fit in what the output already has) */
+static inline void vu_jcat(vu_str *o, const char *s, int64_t n) {
+    if (__builtin_expect(o->cap - o->len >= n, 1)) { memcpy(o->data + o->len, s, (size_t)n); o->len += n; }
+    else vu_str_cat_bytes(o, (const uint8_t *)s, n);
+}
 /* A JSON string: quotes, backslashes and control characters escaped; bytes that aren't UTF-8 become U+FFFD. */
 static void vu_jenc_bytes(vu_str *o, const uint8_t *s, int64_t n) {
     static const char hex[] = "0123456789abcdef";
@@ -29,9 +33,11 @@ static void vu_jenc_bytes(vu_str *o, const uint8_t *s, int64_t n) {
 }
 static void vu_jenc_Str(vu_str *o, const vu_str *v) { vu_jenc_bytes(o, v->data, v->len); }
 static void vu_jenc_Int(vu_str *o, const int64_t *v) {
-    char b[24];
-    int n = snprintf(b, sizeof b, "%lld", (long long)*v);
-    vu_jcat(o, b, n);
+    char b[24], *p = b + sizeof b;
+    unsigned long long u = *v < 0 ? 0ULL - (unsigned long long)*v : (unsigned long long)*v;
+    do { *--p = (char)('0' + u % 10); u /= 10; } while (u);
+    if (*v < 0) *--p = '-';
+    vu_jcat(o, p, (int64_t)(b + sizeof b - p));
 }
 static void vu_jenc_Byte(vu_str *o, const uint8_t *v) { int64_t x = *v; vu_jenc_Int(o, &x); }
 static void vu_jenc_Bool(vu_str *o, const bool *v) { if (*v) vu_jcat(o, "true", 4); else vu_jcat(o, "false", 5); }
@@ -251,6 +257,29 @@ static int vu_jobj_next(vu_jp *j, bool first, vu_str *key) {
         vu_jws(j);
     }
     if (!vu_jdec_Str(j, key)) return -1;
+    vu_jws(j);
+    if (j->p >= j->end || *j->p != ':') { drop_Str(key); vu_jfail(j, "expected ':'"); return -1; }
+    j->p++;
+    return 1;
+}
+/* vu_jobj_next for a struct's or an enum's fields, whose names are only compared: a name without
+   escapes (almost every one) is a view into the text, not a copy (dropping it frees nothing). */
+static int vu_jobj_key(vu_jp *j, bool first, vu_str *key) {
+    vu_jws(j);
+    if (j->p < j->end && *j->p == '}') { j->p++; j->depth--; return 0; }
+    if (!first) {
+        if (j->p >= j->end || *j->p != ',') { vu_jfail(j, "expected ',' or '}'"); return -1; }
+        j->p++;
+        vu_jws(j);
+    }
+    const uint8_t *q = j->p + 1;
+    if (j->p < j->end && *j->p == '"') {
+        while (q < j->end && *q >= 0x20 && *q < 0x80 && *q != '"' && *q != '\\') q++;
+    }
+    if (q < j->end && *q == '"' && *j->p == '"') {
+        *key = (vu_str){(uint8_t *)(j->p + 1), (int64_t)(q - j->p - 1), 0};
+        j->p = q + 1;
+    } else if (!vu_jdec_Str(j, key)) return -1;
     vu_jws(j);
     if (j->p >= j->end || *j->p != ':') { drop_Str(key); vu_jfail(j, "expected ':'"); return -1; }
     j->p++;
