@@ -1,0 +1,47 @@
+# json: write N records as JSON with to_json, read them back with from_json, three rounds.
+#   json 100000
+type Item:
+  id: Int
+  name: Str
+  price: Float
+  tags: [Str]
+  active: Bool
+  scores: [Int]
+
+type Doc:
+  title: Str
+  items: [Item]
+
+fn make(n: Int, round: Int) -> Doc:
+  var items: [Item] = []
+  for i in 0..n:
+    var name = "item {i}"
+    if i % 50 == 0: name = "it\"em\" {i}\nnext\tcafé"
+    var tags: [Str] = []
+    for t in 0..i % 4: tags.push("tag{t}")
+    var scores: [Int] = []
+    for s in 0..i % 6: scores.push(i * s - 1000 + round)
+    items.push(Item(i, name, float(i % 10000) / 100.0 + 0.25, tags, i % 3 == 0, scores))
+  return Doc("round {round}", items)
+
+fn main() throws:
+  let n = arg(1, 100000)
+  var check = 0
+  for round in 0..3:
+    let doc = make(n, round)
+    let text = to_json(doc)
+    let back = from_json(text, Doc)?
+    var price = 0.0
+    var sc = 0
+    var tags = 0
+    for it in back.items:
+      price += it.price
+      for s in it.scores: sc += s
+      tags += it.tags.len
+      if it.active: check += 1
+    let again = to_json(back)
+    if again != text: print("round trip differs")
+    check = check *% 31 +% text.len +% sc +% tags
+    print("{back.title}: {text.len} bytes, price {price:.2}, scores {sc}, tags {tags}")
+    if round == 0: print(text[0..300])
+  print("check {check}")

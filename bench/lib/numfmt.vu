@@ -1,0 +1,14 @@
+# numfmt: print N lines of formatted numbers: Ints (plain, padded, hex), Floats with a precision and
+# as their shortest text, and a Str built with str() pieces.
+#   numfmt 2000000
+fn main():
+  let n = arg(1, 2000000)
+  var acc = 0
+  for i in 0..n:
+    let big = i *% 2654435761 % 1000000007 - 500000000
+    let x = float(i) / 7.0
+    let y = float(big) * 0.001
+    print("{i} {big} {i:8} {i:x} {x:.3} {y}")
+    let s = "{i}," + "{y}"
+    acc += s.len
+  print("{acc}")
