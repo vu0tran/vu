@@ -589,7 +589,11 @@ allocations; at the start of each `par` loop the threads pool their free lists, 
 on one thread are reused by others (a thread also hands nodes back when it holds more than it made
 or took itself, as one that frees values received from other tasks does). Short strings (up to 256
 bytes) are reused the same way, and so are interface values' and owning closures' contents, by size.
-Building with `--malloc` uses plain `malloc`/`free` instead.
+Building with `--malloc` uses plain `malloc`/`free` instead. A tree built by a call that can reach
+no older node (it borrows nothing that could keep one, takes no tree by `var` or `own`, can't fail
+or start a par loop or task), when it's only lent to another call or bound by a `let` that's only
+read, is built in a region: its nodes are carved in order and all freed at once when it's dropped
+(programs with tasks don't use regions).
 
 An optional of a plain value (`Int?`, `Float?`, `Bool?`, `Byte?`, a struct or enum of plain data) is
 kept in place, as the value and whether there is one (as Rust's `Option`): a `[Int?]` or a result of
