@@ -10690,7 +10690,7 @@ fn rt_help() -> Str:
   s += "      (by function and line, on stderr; all of it in vu-profile.txt, stacks in vu-profile.folded);\n"
   s += "      a small function with no loop and no calls is counted in its caller, as if inlined\n"
   s += "      --pgo ARGS (repeatable): profile-guided: built with counters, run with ARGS (through sh, in\n"
-  s += "      this folder, output discarded, input empty), and built again for what those runs did (gcc, or clang with\n"
+  s += "      this folder, output discarded, input empty, 600 s at most: VU_PGO_TIMEOUT), and built again for what those runs did (gcc, or clang with\n"
   s += "      llvm-profdata); the program behaves the same, often faster (the compiler: 16-21% fewer instructions)\n"
   s += "      --lib: a shared library (libFILE.so, .dylib on macOS) of the functions marked 'export fn',\n"
   s += "      and a C header (FILE.h) declaring them, for C, or Python through ctypes\n"

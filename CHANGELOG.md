@@ -3852,9 +3852,7 @@ man.test: gcc -19.6%, clang -19.0%. The shipped tools stay on gcc.
 The released compiler on Linux is built profile-guided with clang (the release workflow installs
 clang and llvm in its Ubuntu 22.04 container and sets VU_PGO_CC=clang; release.sh falls back to gcc
 if that fails). Checked here only on macOS (with Homebrew's clang 19 as VU_PGO_CC: built, C equal
-to the seed, runs a program); the Linux job runs at the next release. vknip isn't profile-guided:
--7.7% instructions on a generated monorepo, but a training run under packaging/tools/build.sh hung
-(its Node.js host waiting) and `--pgo` has no time limit, so it was left out.
+to the seed, runs a program); the Linux job runs at the next release.
 
 Like with like, PGO on both (macOS, trained on the same smaller inputs; Rust with -C lto=fat,
 codegen-units=1, target-cpu=native; instructions): Vu plain / Vu PGO / Rust plain / Rust PGO,
@@ -4107,3 +4105,67 @@ within 1.5%, nsieve 3% fewer. Not run here: the full gate.
   the Xeon VM C++'s bits were ahead, but that comparison is also C++ against C, not bits against
   bytes alone). Worth doing as a table once nsieve is measured with Vu's own bits on three CPU
   families.
+
+`--pgo` training runs now have a time limit (VU_PGO_TIMEOUT seconds, default 600): past it the run
+and everything it started (its own process group, `set -m`) are killed and the build stops with a
+message (run_cli.sh: a `5; sleep 31` run with a 2 s limit stops in about 2 s, leaving no sleep
+behind). vknip is released profile-guided too, trained on a generated 20-package monorepo
+(knip/test/genmono.py): on a 60-package one 7.19 -> 6.58 G (-8.5%), 0.478 -> 0.467 s, and the
+packaged binary passes smoke.sh. (That change went in with the list-literal commit by mistake, before
+a training run of it had once hung under packaging/tools/build.sh, which I couldn't reproduce: two
+packaging runs since, and runs of the instrumented binary by hand, all finished in seconds; the time
+limit is the guard.)
+
+### Drop twins: one level of a tree's drop recursion written out for clang
+
+gcc beats clang by 39% on binary-trees (macOS, instructions) because it inlines recursion a few
+levels deep: its drop of a tree node inlines four levels (`drop_O_S_Tree.isra`), and its `make`
+two. clang never inlines along a cycle, and no attribute changes that (`flatten` on make, check
+and the drops: no change). Measured by hand on Vu's C with clang: a second copy of the drop pair
+(drop_O_S_Tree calls drop_S_Tree__r, whose fields go through drop_O_S_Tree__r, which calls
+drop_S_Tree) 20.63 -> 17.63 G (-14.5%); twins of make and check as well, -22.1% and 2.76 -> 1.92 s;
+gcc with the same twins +7.8% against gcc without them.
+
+Kept: the drop twins, emitted for every type whose struct drop and optional-box drop call each
+other (twin_drops in c5_build.vu), for clang only (`#if defined(__clang__)`): with gcc-14 they made
+binary-trees 7.2% slower (12.64 -> 13.55 G), so gcc gets the plain pair (12.63 G, unchanged). On
+Linux ARM64 with clang 18 the twins changed nothing (binary-trees 20.73 -> 20.66 G; gcc 13 there
+13.33 -> 14.31 G before the gating): the gain is Apple clang 21's, where the default builds use it. binary-trees 20: 20.63 -> 17.63 G, 2.76 -> 2.25 s; the compiler's
+own C has no such pair (unchanged). Not kept: twins of a program's own functions that call
+themselves twice or more (make, check): binary-trees -7.6% more, but the compiler checking itself
++1.2% (two of its functions got twins: node_desc and str_const_expr), even with the twins limited
+to bodies of 60 lines. Test 830 (a 200,000-long chain past the drop depth limit, trees of nodes
+holding a Str, a tree rebuilt in a loop, a box swapped out of its owner): passes, sanitizers clean,
+C audit clean; tests/run_quick.sh over drop, tree, box, linked, recursion and optional tests: 73 of 73.
+
+### gcc or clang on Linux: every benchmark set
+
+`bench/cflags_sets.py` (run by bench-sets.yml) builds every program of examples/ (the six),
+bench/mem (speed-memory's 13) and bench/design (speed-design's 16) with vu build's release flags
+and gcc 13.3 or clang 18.1, and times them alternated (median of 5, outputs checked equal). Before the
+drop twins: on ARM64 (Neoverse-N2, perf) the geometric mean of clang's time over gcc's is 1.003 across
+35 programs; clang wins n-body (-25%), points (-32%), hof2 (-36%), spectral-norm (-17%), rays (-17%), and
+loses binary-trees and bt (+43-44%: the recursion), llist (+58%), fannkuch (+13%), slice_cmp (+14%),
+and soa_par +129% (1,081 G instructions against 15.8 G: LLVM's OpenMP runtime spins on the 4 vCPUs).
+On x86-64 (AMD EPYC, no counters) the mean is 0.972 over 34, with soa_par +683%. So no default
+changes: gcc stays the C compiler for optimized builds on Linux, and clang only builds the released
+compiler (which has no par loops).
+
+### n-body against Rust with LTO: what the gap is (measured, nothing changed)
+
+Rust's n-body with `-C lto=fat` takes 8.27 G instructions (macOS) against Vu's 15.17 G; without LTO
+it takes 15.18 G, the same as Vu. Its hot loop is one fully unrolled step of 165 instructions with no
+load or store: all five bodies live in registers, and pairs of them are computed two at a time
+(fmla.2d, fsub.2d). Vu's C, hand-edited, on Apple clang 21: the elements through a restrict pointer
+and the length in a local, or a restrict data parameter: no change (15.17 G); the length made the
+constant 5: no change; no drop at the end (so nothing captures the list): no change; the allocator
+marked malloc and alloc_size, or inlined to malloc and free: no change. The real difference is the
+unrolling: clang leaves advance's four inner loops rolled (25 instructions each); with
+`#pragma clang loop unroll(full)` on them, or `-mllvm -unroll-threshold=450`, 13.02 G and 1.84 ->
+1.48 s, the bodies then in registers too (the 56 memory operations left are spills); with
+`-mllvm -slp-threshold=-6` as well, 11.97 G. The same program written as plain C (an array of
+structs on the heap or the stack, the same fma calls) takes 15.17-15.37 G with Apple clang and with
+LLVM 19's clang (rustc 1.85's LLVM), so Vu's C is as fast as C written by hand here; what rustc
+gives LLVM after LTO unrolls and vectorizes further. Not taken: the unroll threshold for everything
+(the compiler 2.5% slower); a per-loop pragma needs a loop count known only once the C is inlined.
+

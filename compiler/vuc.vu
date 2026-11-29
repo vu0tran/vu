@@ -12352,6 +12352,59 @@ fn gen_extern(var g: G, items: [Node], name: Str):
     lines.push("    return r;")
   g.bodies.push(join(lines, "\n"))
 
+# A type that holds itself through an optional box (type Tree: left, right: Tree?) is dropped by two
+# functions calling each other: drop_S_Tree drops its fields with drop_O_S_Tree, which drops the boxed
+# Tree with drop_S_Tree. clang doesn't inline along such a cycle (gcc does, a few levels deep), so the
+# pair gets twins: drop_O_S_Tree calls drop_S_Tree__r, whose fields go through drop_O_S_Tree__r, which
+# calls drop_S_Tree again. clang then inlines one twin into the other: one level of the recursion
+# written out (binary-trees with clang 20.6 -> 17.6 G instructions; CHANGELOG.md, "Drop twins").
+# gcc gets the plain pair.
+fn twin_drops(var out: [Str]):
+  var at: {Str: Int} = {}   # a drop function's name -> its line
+  for i in 0..out.len:
+    let ln = out[i]
+    if ln.startswith("static void drop_S_") or ln.startswith("static void drop_O_S_"):
+      let p = ln.find("(", 0)
+      if p > 12 and ln.find("\n", 0) < 0: at[ln[12..p]] = i
+  for name, si in at:
+    if not name.startswith("drop_S_"): continue
+    let oname = "drop_O_" + name[5..name.len]
+    if not (oname in at): continue
+    let oi = at[oname]
+    let sl = out[si] + ""
+    let ol = out[oi] + ""
+    # (the cycle: the struct's drop names the box's drop, and the box's drop names the struct's)
+    if calls_of(sl, oname) == 0 or calls_of(ol, name) != 1: continue
+    let sr = name + "__r"
+    let orr = oname + "__r"
+    let s_twin = replace_calls(replace_calls(sl, name, sr), oname, orr)
+    let o_twin = replace_calls(ol, oname, orr)
+    let o_new = replace_calls(ol, name, sr)
+    let s_proto = sl[0..sl.find(")", 0) + 1].replace(name + "(", sr + "(") + ";"
+    let o_proto = ol[0..ol.find(")", 0) + 1].replace(oname + "(", orr + "(") + ";"
+    # (clang only: gcc inlines the cycle by itself, and the twins made its binary-trees 7.2% slower)
+    out[oi] = "#if defined(__clang__)\n" + s_proto + "\n" + o_proto + "\n" + o_new + "\n" + s_twin + "\n" + o_twin + "\n#else\n" + ol + "\n#endif"
+
+# How many times C text calls (or names) the function name: name( not preceded by a name's character.
+fn calls_of(text: Str, name: Str) -> Int:
+  var k = 0
+  var at = text.find(name + "(", 0)
+  while at >= 0:
+    if at == 0 or not is_name_char(text[at - 1]): k += 1
+    at = text.find(name + "(", at + name.len)
+  return k
+
+fn replace_calls(text: Str, name: Str, with_name: Str) -> Str:
+  var out = ""
+  var from = 0
+  var at = text.find(name + "(", 0)
+  while at >= 0:
+    if at == 0 or not is_name_char(text[at - 1]):
+      out += text[from..at] + with_name
+      from = at + name.len
+    at = text.find(name + "(", at + name.len)
+  return out + text[from..text.len]
+
 # A function of the program, as C declares it: static in a program built as one C file, shared
 # between the parts of a split build (VU_FN and VU_FNI in the runtime).
 fn vis(sig: Str) -> Str:
@@ -13872,6 +13925,7 @@ fn build(var g: G, items: [Node]) -> Str:
     out.push("static void *vu_lib_out(const void *p, int64_t n, size_t size, int nul, int64_t *len) {{ char *r = (char *)malloc((size_t)n * size + 1); if (!r) vu_oom(); if (n) memcpy(r, p, (size_t)n * size); if (nul) r[(size_t)n * size] = 0; if (len) *len = n; return r; }}")
     for w in wraps: out.push(w)
     out.push("/* vu-lib-header\n" + join(heads, "\n") + "\nvu-lib-header */")
+  twin_drops(&out)
   return join(out, "\n") + "\n"
 
 # ============================================================================ driver
@@ -15675,11 +15729,20 @@ fn pgo_build(fs: Fs, os: Os, argl: [Str], cfile: Str, out: Str, work: Str, runs:
       use.push(a + "")
   var why = ""
   if (os.run(gen) else 127) != 0: why = "internal error: the C compiler rejected the generated code (built with counters for --pgo)"
+  # Each run has a time limit (VU_PGO_TIMEOUT seconds, default 600): past it the run and everything it
+  # started are stopped (its own process group: set -m), and the build stops.
+  var limit = int(os.env("VU_PGO_TIMEOUT")) else 600
+  if limit <= 0: limit = 600
+  let late = pdir + "/timed-out"
+  # (the shell's own notices about the job go nowhere; the run's errors still reach stderr, fd 3)
+  let watch = "exec 3>&2 2> /dev/null\nset -m\n{{ LLVM_PROFILE_FILE=" + shq(pdir + "/vu-%m.profraw") + " \"$0\" > /dev/null < /dev/null "
+  let watch_end = "\n}} 2>&3 &\np=$!\n( sleep \"$1\"; : > \"$2\"; kill -KILL -\"$p\" ) > /dev/null 2>&1 &\nw=$!\nwait \"$p\"; rc=$?\nkill -KILL -\"$w\" 2> /dev/null\nexit $rc\n"
   for r in runs:
     if why != "": break
     # (an exit status the program gives, 1 for a linter's findings, is fine; not found or a signal isn't)
-    let rc = os.run(["sh", "-c", "LLVM_PROFILE_FILE=" + shq(pdir + "/vu-%m.profraw") + " \"$0\" > /dev/null < /dev/null " + r, bin + ""]) else 127
-    if rc >= 126: why = "the training run --pgo \"" + r + "\" failed (exit status {rc})"
+    let rc = os.run(["sh", "-c", watch + r + watch_end, bin + "", "{limit}", late]) else 127
+    if fs.exists(late): why = "the training run --pgo \"" + r + "\" took more than {limit} s (VU_PGO_TIMEOUT)"
+    elif rc >= 126: why = "the training run --pgo \"" + r + "\" failed (exit status {rc})"
   if why == "":
     # (gcc puts its profile in a folder named as the program's path, inside pdir, or in pdir with
     # the path in its name: it depends on the version)
@@ -27629,7 +27692,7 @@ fn rt_help() -> Str:
   s += "      (by function and line, on stderr; all of it in vu-profile.txt, stacks in vu-profile.folded);\n"
   s += "      a small function with no loop and no calls is counted in its caller, as if inlined\n"
   s += "      --pgo ARGS (repeatable): profile-guided: built with counters, run with ARGS (through sh, in\n"
-  s += "      this folder, output discarded, input empty), and built again for what those runs did (gcc, or clang with\n"
+  s += "      this folder, output discarded, input empty, 600 s at most: VU_PGO_TIMEOUT), and built again for what those runs did (gcc, or clang with\n"
   s += "      llvm-profdata); the program behaves the same, often faster (the compiler: 16-21% fewer instructions)\n"
   s += "      --lib: a shared library (libFILE.so, .dylib on macOS) of the functions marked 'export fn',\n"
   s += "      and a C header (FILE.h) declaring them, for C, or Python through ctypes\n"
