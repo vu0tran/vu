@@ -53,7 +53,11 @@ for f in memo/*.vu; do
     r=$(python3 -I memo_ccheck.py "$d/plain.c" "$d/memo.c" $names 2>&1) || why="C check: $(echo "$r" | head -3 | tr '\n' ' ')"
   fi
   if [ -z "$why" ] && [ "$tsan" = yes ]; then
-    if ! eval "CC=clang $VU build \"$d/main.vu\" --tsan $opts -o \"$d/tsan\"" > "$d/log" 2>&1; then why="TSan build failed: $(head -3 "$d/log")"
+    if ! eval "CC=clang $VU build \"$d/main.vu\" --tsan $opts -o \"$d/tsan\"" > "$d/log" 2>&1; then
+      # (a machine whose clang can't build this program with TSan at all, the options aside: CI's ARM
+      # runners for par loops, which need OpenMP's TSan runtime)
+      if ! CC=clang $VU build "$d/main.vu" --tsan -o "$d/tsan0" > /dev/null 2>&1; then echo "      (no TSan build of $b here, with or without the options)"
+      else why="TSan build failed: $(grep -v '^vu: memo:' "$d/log" | head -3)"; fi
     else
       for i in $(seq "$ROUNDS"); do
         (cd "$d" && eval "TSAN_OPTIONS=suppressions=$supp timeout 300 ./tsan $args" > out.tsan 2> err.tsan); rt=$?
