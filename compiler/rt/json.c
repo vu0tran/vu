@@ -35,7 +35,7 @@ static void vu_jenc_Str(vu_str *o, const vu_str *v) { vu_jenc_bytes(o, v->data, 
 static void vu_jenc_Int(vu_str *o, const int64_t *v) {
     char b[24], *p = b + sizeof b;
     unsigned long long u = *v < 0 ? 0ULL - (unsigned long long)*v : (unsigned long long)*v;
-    do { *--p = (char)('0' + u % 10); u /= 10; } while (u);
+    p = vu_utoa(p, u);
     if (*v < 0) *--p = '-';
     vu_jcat(o, p, (int64_t)(b + sizeof b - p));
 }
@@ -129,6 +129,11 @@ static bool vu_jdec_Int(vu_jp *j, int64_t *out) {
     if (!whole) { j->p = a; return vu_jfail(j, "expected a whole number"); }
     bool neg = *a == '-';
     uint64_t v = 0, lim = neg ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX;
+    if (j->p - (a + neg) <= 18) {   /* (18 digits can't overflow: no check per digit) */
+        for (const uint8_t *q = a + neg; q < j->p; q++) v = v * 10 + (uint64_t)(*q - '0');
+        *out = neg ? (int64_t)(0 - v) : (int64_t)v;
+        return true;
+    }
     for (const uint8_t *q = a + neg; q < j->p; q++) {
         uint64_t d = (uint64_t)(*q - '0');
         if (v > (lim - d) / 10) { j->p = a; return vu_jfail(j, "number too large for an Int"); }

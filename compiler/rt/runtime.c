@@ -848,12 +848,24 @@ __attribute__((format(printf, 2, 3))) static void vu_str_catf(vu_str *s, const c
     va_start(ap, fmt); vsnprintf((char *)s->data + s->len, (size_t)n + 1, fmt, ap); va_end(ap);
     s->len += n;
 }
+/* u's decimal digits written backwards ending at end, two at a time from a table; returns the first */
+static inline char *vu_utoa(char *end, unsigned long long u) {
+    static const char d2[201] =
+        "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+        "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    char *p = end;
+    while (u >= 100) { unsigned r = (unsigned)(u % 100); u /= 100; p -= 2; memcpy(p, d2 + 2 * r, 2); }
+    if (u >= 10) { p -= 2; memcpy(p, d2 + 2 * u, 2); }
+    else *--p = (char)('0' + u);
+    return p;
+}
 /* An integer in decimal, as "%lld" would write it. */
 static void vu_str_cat_int(vu_str *s, long long v) {
     char b[24];
     char *p = b + sizeof b;
     unsigned long long u = v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v;
-    do { *--p = (char)('0' + u % 10); u /= 10; } while (u);
+    p = vu_utoa(p, u);
     if (v < 0) *--p = '-';
     vu_str_cat_bytes(s, (const uint8_t *)p, (int64_t)(b + sizeof b - p));
 }
@@ -875,7 +887,7 @@ static void vu_str_cat_intw(vu_str *s, long long v, int64_t w, bool zero) {
     char b[24];
     char *p = b + sizeof b;
     unsigned long long u = v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v;
-    do { *--p = (char)('0' + u % 10); u /= 10; } while (u);
+    p = vu_utoa(p, u);
     if (v < 0) *--p = '-';
     vu_str_cat_pad(s, p, (int64_t)(b + sizeof b - p), w, zero);
 }
@@ -1685,8 +1697,11 @@ static void vu_sort_key_str(void *base, int64_t n, size_t sz, vu_str (*key)(void
         int64_t vu_i = vu_lo, vu_j = vu_mid, vu_k = vu_lo; \
         if (vu_mid < vu_hi && VU_SBEFORE(CALL, F, DEREF, &vu_src[vu_mid], &vu_src[vu_mid - 1])) \
             while (vu_i < vu_mid && vu_j < vu_hi) { \
-                if (VU_SBEFORE(CALL, F, DEREF, &vu_src[vu_j], &vu_src[vu_i])) vu_dst[vu_k++] = vu_src[vu_j++]; \
-                else vu_dst[vu_k++] = vu_src[vu_i++]; \
+                /* (without a branch on the comparison, which is a coin toss on random data) */ \
+                bool vu_t = VU_SBEFORE(CALL, F, DEREF, &vu_src[vu_j], &vu_src[vu_i]); \
+                vu_dst[vu_k++] = *(vu_t ? &vu_src[vu_j] : &vu_src[vu_i]); \
+                vu_j += vu_t; \
+                vu_i += !vu_t; \
             } \
         if (vu_i < vu_mid) { memcpy(vu_dst + vu_k, vu_src + vu_i, (size_t)(vu_mid - vu_i) * sizeof(T)); vu_k += vu_mid - vu_i; } \
         if (vu_j < vu_hi) memcpy(vu_dst + vu_k, vu_src + vu_j, (size_t)(vu_hi - vu_j) * sizeof(T)); \
@@ -1731,8 +1746,33 @@ static int64_t NAME(const T *a, int64_t n, bool want_max, int line) { \
     for (int64_t i = 1; i < n; i++) if (want_max ? LT(a[best], a[i]) : LT(a[i], a[best])) best = i; \
     return best; \
 }
-VU_PICK_FN(vu_pick_i64, int64_t, VU_LT_NUM)
-VU_PICK_FN(vu_pick_u8, uint8_t, VU_LT_NUM)
+/* Ints and Bytes: equal ones are the same value, so the smallest (largest) value is found by a loop
+   the C compiler vectorizes, then its first place */
+#define VU_PICK_PLAIN(NAME, T) \
+static int64_t NAME(const T *a, int64_t n, bool want_max, int line) { \
+    if (n == 0) vu_fail(line, want_max ? "max() of an empty list" : "min() of an empty list"); \
+    T v = a[0]; \
+    if (want_max) { for (int64_t i = 1; i < n; i++) v = a[i] > v ? a[i] : v; } \
+    else { for (int64_t i = 1; i < n; i++) v = a[i] < v ? a[i] : v; } \
+    for (int64_t i = 0;; i++) if (a[i] == v) return i; \
+}
+VU_PICK_PLAIN(vu_pick_i64, int64_t)
+VU_PICK_PLAIN(vu_pick_u8, uint8_t)
+/* x in xs for Ints and Floats (==): blocks of 32 compared without a branch each (vectorized), then
+   the block with a hit looked through */
+#define VU_HAS_FN(NAME, T) \
+static bool NAME(const T *a, int64_t n, T x) { \
+    int64_t i = 0; \
+    for (; i + 32 <= n; i += 32) { \
+        int hit = 0; \
+        for (int j = 0; j < 32; j++) hit |= a[i + j] == x; \
+        if (hit) return true; \
+    } \
+    for (; i < n; i++) if (a[i] == x) return true; \
+    return false; \
+}
+VU_HAS_FN(vu_has_i64, int64_t)
+VU_HAS_FN(vu_has_f64, double)
 VU_PICK_FN(vu_pick_f64, double, VU_LT_F64)
 VU_PICK_FN(vu_pick_str, vu_str, VU_LT_STR)
 
@@ -1845,7 +1885,9 @@ static void vu_guard_init(void *top) {
 #endif
 }
 #endif
-#define VU_SMALL_MAP 16
+/* (a map scans its entries up to 8; past that hashing a key, a few multiplications since vu_fhash,
+   beats comparing it with each: 16 before, with SipHash) */
+#define VU_SMALL_MAP 8
 /* main runs on a thread with a 256 MB stack (reserved, not committed), so deeply recursive code such
    as parsers and compilers works; recursion past that still stops cleanly with "stack overflow". */
 #define VU_MAIN_STACK ((size_t)256 << 20)

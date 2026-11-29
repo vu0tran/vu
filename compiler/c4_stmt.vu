@@ -884,6 +884,20 @@ fn s_exprstmt(var g: G, n: Node) -> Bool:
     emit(&g, "{{ " + ct(g, t) + " " + tv + " = " + code + "; " + drop_code(g, t, tv) + " }}")
   return diverging_call(e)
 
+# A chain name + a + b ... without its leftmost operand when that's the name (a + b ...), else a node
+# whose k is ""
+fn drop_leftmost(e: Node, name: Str) -> Node:
+  var none = copy_node(e)
+  none.k = ""
+  if e.k != "bin" or e.op != "+": return none
+  let l = e.kids[0]
+  if l.k == "name" and l.name == name: return copy_node(e.kids[1])
+  let inner = drop_leftmost(l, name)
+  if inner.k == "": return none
+  var r = copy_node(e)
+  r.kids[0] = inner
+  return r
+
 fn s_assign(var g: G, n: Node) -> Bool:
   let target = n.kids[0]
   let rhs = n.kids[1]
@@ -892,6 +906,15 @@ fn s_assign(var g: G, n: Node) -> Bool:
   if target.k == "index" and n.op == "=":
     let mt = probe_type(&g, target.kids[0])
     if mt != "" and tkind(g, mt) == "map": return map_insert(&g, n, mt)
+  if n.op == "=" and target.k == "name" and rhs.k == "bin" and rhs.op == "+" and probe_type(&g, target) == "Str":
+    # s = s + a (+ b ...): s += a (+ b ...), appending in place instead of copying s each time (a loop
+    # of s = s + x was quadratic); only when the rest doesn't mention s
+    let rest = drop_leftmost(rhs, target.name)
+    if rest.k != "" and not mentions_name(rest, target.name) and probe_type(&g, rest) == "Str":
+      var m = copy_node(n)
+      m.op = "+="
+      m.kids[1] = rest
+      return s_assign(&g, m)
   let p = place(&g, target)
   if not p.ok:
     if target.k == "index" and probe_type(&g, target.kids[0]) == "Str":
@@ -3220,7 +3243,7 @@ fn s_each(var g: G, n: Node) -> Bool:
   emit(&g, ct(g, t) + " *" + lp + " = &" + lst + "; int64_t " + ln + " = " + lp + "->" + cnt + ";")
   let before = snapshot(g)
   open(&g, "for (int64_t " + ix + " = 0; " + ix + " < " + ln + "; " + ix + "++) {{")
-  if is_map: emit(&g, "if (!" + lp + "->ents[" + ix + "].live) continue;   /* removed entry */")
+  if is_map: emit(&g, "if (!vu_mlive_" + mg(g, t) + "(&" + lp + "->ents[" + ix + "])) continue;   /* removed entry */")
   if root >= 0:
     var mode = "read"
     if n.flag: mode = "lock"
