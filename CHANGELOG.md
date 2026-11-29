@@ -3629,9 +3629,7 @@ man.test: gcc -19.6%, clang -19.0%. The shipped tools stay on gcc.
 The released compiler on Linux is built profile-guided with clang (the release workflow installs
 clang and llvm in its Ubuntu 22.04 container and sets VU_PGO_CC=clang; release.sh falls back to gcc
 if that fails). Checked here only on macOS (with Homebrew's clang 19 as VU_PGO_CC: built, C equal
-to the seed, runs a program); the Linux job runs at the next release. vknip isn't profile-guided:
--7.7% instructions on a generated monorepo, but a training run under packaging/tools/build.sh hung
-(its Node.js host waiting) and `--pgo` has no time limit, so it was left out.
+to the seed, runs a program); the Linux job runs at the next release.
 
 Like with like, PGO on both (macOS, trained on the same smaller inputs; Rust with -C lto=fat,
 codegen-units=1, target-cpu=native; instructions): Vu plain / Vu PGO / Rust plain / Rust PGO,
@@ -3656,4 +3654,14 @@ everything did the same for mandelbrot and n-body but made the compiler 2.5% slo
 Split builds on macOS with the default cc (which is clang) now use the precompiled header, as they
 did only when the compiler's name said clang: an optimized build of vtsc 62.3 -> 57.6 s of CPU time
 (-7.6%, two runs each, fresh part caches; wall 11.9-12.1 -> 12.3-12.5 s on a loaded machine).
+
+`--pgo` training runs now have a time limit (VU_PGO_TIMEOUT seconds, default 600): past it the run
+and everything it started (its own process group, `set -m`) are killed and the build stops with a
+message (run_cli.sh: a `5; sleep 31` run with a 2 s limit stops in about 2 s, leaving no sleep
+behind). vknip is released profile-guided too, trained on a generated 20-package monorepo
+(knip/test/genmono.py): on a 60-package one 7.19 -> 6.58 G (-8.5%), 0.478 -> 0.467 s, and the
+packaged binary passes smoke.sh. (That change went in with the list-literal commit by mistake, before
+a training run of it had once hung under packaging/tools/build.sh, which I couldn't reproduce: two
+packaging runs since, and runs of the instrumented binary by hand, all finished in seconds; the time
+limit is the guard.)
 

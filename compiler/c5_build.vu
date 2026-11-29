@@ -2712,11 +2712,20 @@ fn pgo_build(fs: Fs, os: Os, argl: [Str], cfile: Str, out: Str, work: Str, runs:
       use.push(a + "")
   var why = ""
   if (os.run(gen) else 127) != 0: why = "internal error: the C compiler rejected the generated code (built with counters for --pgo)"
+  # Each run has a time limit (VU_PGO_TIMEOUT seconds, default 600): past it the run and everything it
+  # started are stopped (its own process group: set -m), and the build stops.
+  var limit = int(os.env("VU_PGO_TIMEOUT")) else 600
+  if limit <= 0: limit = 600
+  let late = pdir + "/timed-out"
+  # (the shell's own notices about the job go nowhere; the run's errors still reach stderr, fd 3)
+  let watch = "exec 3>&2 2> /dev/null\nset -m\n{{ LLVM_PROFILE_FILE=" + shq(pdir + "/vu-%m.profraw") + " \"$0\" > /dev/null < /dev/null "
+  let watch_end = "\n}} 2>&3 &\np=$!\n( sleep \"$1\"; : > \"$2\"; kill -KILL -\"$p\" ) > /dev/null 2>&1 &\nw=$!\nwait \"$p\"; rc=$?\nkill -KILL -\"$w\" 2> /dev/null\nexit $rc\n"
   for r in runs:
     if why != "": break
     # (an exit status the program gives, 1 for a linter's findings, is fine; not found or a signal isn't)
-    let rc = os.run(["sh", "-c", "LLVM_PROFILE_FILE=" + shq(pdir + "/vu-%m.profraw") + " \"$0\" > /dev/null < /dev/null " + r, bin + ""]) else 127
-    if rc >= 126: why = "the training run --pgo \"" + r + "\" failed (exit status {rc})"
+    let rc = os.run(["sh", "-c", watch + r + watch_end, bin + "", "{limit}", late]) else 127
+    if fs.exists(late): why = "the training run --pgo \"" + r + "\" took more than {limit} s (VU_PGO_TIMEOUT)"
+    elif rc >= 126: why = "the training run --pgo \"" + r + "\" failed (exit status {rc})"
   if why == "":
     # (gcc puts its profile in a folder named as the program's path, inside pdir, or in pdir with
     # the path in its name: it depends on the version)

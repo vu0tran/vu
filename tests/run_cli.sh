@@ -206,6 +206,9 @@ printf 'fn main():\n  var t = 0\n  for i in 0..arg(1, 10) * 1000:\n    if i %% 3
 check "build --pgo: two training runs, then a binary built with their profile (and nothing left behind)" $? "rc=$rc out=[$out] trained=[$(cat "$work/pgo/trained.txt" 2>/dev/null)] files=[$(ls "$work/pgo" | tr '\n' ' ')] cc=$(cat "$work/cc.log")"
 out=$(cd "$work/pgo" && $VU build p.vu -o q --pgo "5; exit 127" 2>&1); rc=$?
 [ $rc -eq 3 ] && [ "$out" = 'vu: the training run --pgo "5; exit 127" failed (exit status 127)' ] && [ ! -e "$work/pgo/q" ]; check "build --pgo: a training run that fails stops the build" $? "rc=$rc out=[$out]"
+start=$(date +%s); out=$(cd "$work/pgo" && VU_PGO_TIMEOUT=2 $VU build p.vu -o q --pgo "5; sleep 31" 2>&1); rc=$?; took=$(( $(date +%s) - start ))
+[ $rc -eq 3 ] && [ "$out" = 'vu: the training run --pgo "5; sleep 31" took more than 2 s (VU_PGO_TIMEOUT)' ] && [ $took -lt 20 ] && ! pgrep -f "sleep 31" >/dev/null
+check "build --pgo: a training run past VU_PGO_TIMEOUT is stopped, with what it started" $? "rc=$rc took=${took}s out=[$out]"
 out=$(cd "$work/pgo" && $VU build p.vu -o q --pgo 5 --debug 2>&1); rc=$?
 [ $rc -eq 2 ] && case "$out" in "vu: --pgo makes an optimized binary"*) true ;; *) false ;; esac; check "build --pgo --debug: refused" $? "rc=$rc out=[$out]"
 # clang, where it's there with llvm-profdata (Linux; macOS's cc is clang, checked above)
