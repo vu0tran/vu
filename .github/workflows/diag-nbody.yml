@@ -1,0 +1,36 @@
+# Temporary (speed-build): n-body's length copy with Linux's clang 18 and gcc 13.
+name: diag-nbody
+on:
+  push:
+    branches: [speed-build]
+permissions:
+  contents: read
+jobs:
+  diag:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" >/dev/null 2>&1 || true
+          sudo sysctl kernel.perf_event_paranoid=-1 || true
+          ./vu version
+      - run: |
+          export VU_STD=$PWD/std
+          compiler/vuc build examples/nbody.vu -o /tmp/x --emit-c /tmp/nb.c
+          B="-std=gnu11 -fwrapv -fno-math-errno -fno-trapping-math -ffp-contract=off -w -O3 -fno-stack-protector"
+          clang $B -march=native /tmp/nb.c -o /tmp/c_march -lm
+          clang $B -mcpu=native /tmp/nb.c -o /tmp/c_mcpu -lm
+          clang $B -march=native '-DVU_UNROLL_LEN(n)=_Pragma("clang loop unroll(full)")' /tmp/nb.c -o /tmp/c_full -lm
+          clang $B -march=native -mllvm -unroll-threshold=1000 /tmp/nb.c -o /tmp/c_thr -lm
+          gcc $B -march=native /tmp/nb.c -o /tmp/g -lm
+          clang $B -march=native -c /tmp/nb.c -o /dev/null -Rpass=loop-unroll -Rpass-missed=loop-unroll 2>&1 | grep remark | sed 's/.*nbody.vu://' | sort | uniq -c | head -20
+          for b in c_march c_mcpu c_full c_thr g; do
+            for i in 1 2 3; do
+              s=$(date +%s.%N); perf stat -x, -e instructions:u /tmp/$b 20000000 > /tmp/out_$b 2> /tmp/perf_$b || /tmp/$b 20000000 > /tmp/out_$b; e=$(date +%s.%N)
+              echo "$b $(echo "$e - $s" | bc) s $(grep instructions /tmp/perf_$b | cut -d, -f1) $(md5sum < /tmp/out_$b | cut -c1-8)"
+            done
+          done
