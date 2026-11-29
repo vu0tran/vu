@@ -99,7 +99,7 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     if cf.target != "" and not target_set: target = cf.target + ""
     pg = tsprog.copy_prog(cf.pg)
   if dir == "": dir = tsprog.lib_dir(fs, os)
-  if dir == "": fail "can't find TypeScript's lib files: pass --lib DIR (node_modules/typescript/lib) or set VTSC_LIB"
+  if dir == "": fail "can't find TypeScript's lib files, nor write the ones vtsc carries to ~/.cache/vlint or the temporary folder: pass --lib DIR (node_modules/typescript/lib) or set VTSC_LIB"
   let tm0 = os.clock()
   pg.lint = lint + ""
   let fm: Memo[Str, tsprog.FSrc] = memo()

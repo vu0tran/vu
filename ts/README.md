@@ -6,10 +6,11 @@ about 17,000 lines of Vu in this directory.
 
 ```
 cd ts && ../vu build --release vtsc.vu -o vtsc
-VTSC_LIB=node_modules/typescript/lib ./vtsc --target esnext src/**/*.ts
+./vtsc --target esnext src/**/*.ts
 ```
 
-Flags: `--lib DIR` (TypeScript's lib files; else `VTSC_LIB`, else `node_modules/typescript/lib`),
+Flags: `--lib DIR` (TypeScript's lib files; else `VTSC_LIB`, else `node_modules/typescript/lib`,
+else the ones vtsc carries, TypeScript 7's as vlint carries them, written once to `~/.cache/vlint`),
 `--target es2025|esnext|...`, `--jobs N` (workers; the default is the core count for 64 or more
 files), `--time` (phase times), `--parse-only` (parse the files and report the time).
 

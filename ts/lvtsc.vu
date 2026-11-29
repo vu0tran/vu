@@ -15,7 +15,6 @@ import trules
 import ltyped
 import lconf
 import lcache
-import ltslib
 
 # TypeScript's lib files for a folder's project: $VTSC_LIB, else the ones vlint carries
 # (TypeScript 7's, as oxlint's tsgolint bundles them: it checks with those whatever TypeScript the
@@ -23,38 +22,9 @@ import ltslib
 fn lib_for(fs: Fs, os: Os, ffi: Ffi, dir: Str) -> Str:
   let env = os.env("VTSC_LIB")
   if env != "": return env
-  let b = bundled_lib(fs, os)
+  let b = tsprog.bundled_lib(fs, os)
   if b != "": return b
   return installed_lib(fs, os, ffi, dir)
-
-# The carried lib files' folder: $XDG_CACHE_HOME/vlint (~/.cache/vlint), else the temporary
-# folder, tslib-HASH ("" when neither can be written).
-fn bundled_lib(fs: Fs, os: Os) -> Str:
-  var dir = os.env("XDG_CACHE_HOME")
-  if dir == "" and os.env("HOME") != "": dir = os.env("HOME") + "/.cache"
-  var candidates: [Str] = []
-  if dir != "": candidates.push(dir + "/vlint")
-  var tmp = os.env("TMPDIR")
-  if tmp == "": tmp = "/tmp"
-  candidates.push(tmp + "/vlint-" + os.env("USER"))
-  let names = ltslib.names()
-  for d in candidates:
-    let f = d + "/tslib-" + ltslib.TSLIB_HASH
-    if fs.exists(f + "/lib.es5.d.ts"): return f
-    fs.mkdir(d) else continue
-    # (written beside it, then renamed: another vlint may be doing the same)
-    let part = f + ".part{os.clock()}"
-    fs.mkdir(part) else continue
-    var n = 0
-    for i in 0..names.len:
-      fs.write(part + "/" + names[i], ltslib.text(i)) else break
-      n += 1
-    if n == names.len: fs.rename(part, f) else 0
-    if fs.exists(part + "/"):
-      for nm in names: fs.remove(part + "/" + nm) else 0
-      fs.remove(part) else 0
-    if fs.exists(f + "/lib.es5.d.ts"): return f
-  return ""
 
 # The nearest node_modules' TypeScript 7 lib (its platform package's) or 6 ("" none).
 fn installed_lib(fs: Fs, os: Os, ffi: Ffi, dir: Str) -> Str:

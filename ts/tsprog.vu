@@ -15,12 +15,42 @@ import trules
 import lconf
 import lglob
 import lprobe
+import ltslib
 
 fn lib_dir(fs: Fs, os: Os) -> Str:
   let env = os.env("VTSC_LIB")
   if env != "": return env
   for cand in ["node_modules/typescript/lib", "node_modules/@typescript/typescript-linux-x64/lib"]:
     if fs.exists(cand + "/lib.es5.d.ts"): return cand
+  return bundled_lib(fs, os)
+
+# The carried lib files' folder: $XDG_CACHE_HOME/vlint (~/.cache/vlint), else the temporary
+# folder, tslib-HASH ("" when neither can be written).
+fn bundled_lib(fs: Fs, os: Os) -> Str:
+  var dir = os.env("XDG_CACHE_HOME")
+  if dir == "" and os.env("HOME") != "": dir = os.env("HOME") + "/.cache"
+  var candidates: [Str] = []
+  if dir != "": candidates.push(dir + "/vlint")
+  var tmp = os.env("TMPDIR")
+  if tmp == "": tmp = "/tmp"
+  candidates.push(tmp + "/vlint-" + os.env("USER"))
+  let names = ltslib.names()
+  for d in candidates:
+    let f = d + "/tslib-" + ltslib.TSLIB_HASH
+    if fs.exists(f + "/lib.es5.d.ts"): return f
+    fs.mkdir(d) else continue
+    # (written beside it, then renamed: another vlint may be doing the same)
+    let part = f + ".part{os.clock()}"
+    fs.mkdir(part) else continue
+    var n = 0
+    for i in 0..names.len:
+      fs.write(part + "/" + names[i], ltslib.text(i)) else break
+      n += 1
+    if n == names.len: fs.rename(part, f) else 0
+    if fs.exists(part + "/"):
+      for nm in names: fs.remove(part + "/" + nm) else 0
+      fs.remove(part) else 0
+    if fs.exists(f + "/lib.es5.d.ts"): return f
   return ""
 
 # Whether a node_modules directory above the file may hold the package (or its @types): then
