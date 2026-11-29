@@ -3,6 +3,8 @@
 #define _GNU_SOURCE   /* (dl_iterate_phdr) */
 #endif
 #include <sys/stat.h>
+#include <pthread.h>
+#include <stdint.h>
 #include <time.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -428,6 +430,148 @@ int64_t vl_kind(const vu_str *path) {
   if (S_ISREG(st.st_mode)) return 1;
   if (S_ISDIR(st.st_mode)) return 2;
   return 3;
+}
+
+// What stat says of path, as lresolve.stat_kind has it (0 nothing, 1 not a folder, 2 a folder,
+// links followed), from one stat and remembered for the process: a table of 64 parts by the path's
+// hash, each with its lock, held only to find or add an entry, never across the stat (two threads
+// asking for one new path both stat it, and agree). For vtsc's resolution: a small program looks
+// at 10,000 paths, most of them not there, and stat_kind's two fs.exists took about 2 us each.
+typedef struct vl_kent { struct vl_kent *next; uint64_t h; char *val; uint32_t len, vlen; int8_t kind; char tag; char path[]; } vl_kent;
+#define VL_KPARTS 64
+static pthread_mutex_t vl_kmu[VL_KPARTS] = { [0 ... VL_KPARTS - 1] = PTHREAD_MUTEX_INITIALIZER };
+static vl_kent **vl_ktab[VL_KPARTS];
+static uint32_t vl_kcap[VL_KPARTS], vl_kn[VL_KPARTS];
+
+static uint64_t vl_khash(const char *s, size_t n) {
+  uint64_t h = 1469598103934665603ULL;
+  for (size_t i = 0; i < n; i++) h = (h ^ (unsigned char)s[i]) * 1099511628211ULL;
+  return h ^ (h >> 29);
+}
+
+static vl_kent *vl_kget(int part, uint64_t h, char tag, const char *p, size_t n) {
+  if (!vl_ktab[part]) return NULL;
+  for (vl_kent *e = vl_ktab[part][(h >> 6) & (vl_kcap[part] - 1)]; e; e = e->next)
+    if (e->h == h && e->tag == tag && e->len == n && memcmp(e->path, p, n) == 0) return e;
+  return NULL;
+}
+
+// (with the part's lock held) a new entry, unless another thread added it meanwhile
+static void vl_kadd(int part, uint64_t h, char tag, const char *p, size_t n, int8_t kind, const char *val, size_t vlen) {
+  if (vl_kget(part, h, tag, p, n)) return;
+  if (vl_kn[part] >= vl_kcap[part]) {
+    uint32_t nc = vl_kcap[part] ? vl_kcap[part] * 2 : 1024;
+    vl_kent **nt = calloc(nc, sizeof *nt);
+    if (!nt) return;
+    for (uint32_t i = 0; i < vl_kcap[part]; i++)
+      for (vl_kent *e = vl_ktab[part][i], *nx; e; e = nx) { nx = e->next; e->next = nt[(e->h >> 6) & (nc - 1)]; nt[(e->h >> 6) & (nc - 1)] = e; }
+    free(vl_ktab[part]);
+    vl_ktab[part] = nt;
+    vl_kcap[part] = nc;
+  }
+  vl_kent *e = malloc(sizeof *e + n);
+  if (!e) return;
+  e->val = NULL;
+  e->vlen = 0;
+  if (val) {
+    e->val = malloc(vlen + 1);
+    if (!e->val) { free(e); return; }
+    memcpy(e->val, val, vlen);
+    e->val[vlen] = 0;
+    e->vlen = (uint32_t)vlen;
+  }
+  e->h = h; e->len = (uint32_t)n; e->kind = kind; e->tag = tag;
+  memcpy(e->path, p, n);
+  vl_kent **b = &vl_ktab[part][(h >> 6) & (vl_kcap[part] - 1)];
+  e->next = *b;
+  *b = e;
+  vl_kn[part]++;
+}
+
+// path as a C string: in buf when it fits, else malloc'd (NULL: a zero byte in it, or no memory)
+static char *vl_kpath(const char *p, size_t n, char *buf, size_t bn) {
+  if (memchr(p, 0, n)) return NULL;
+  char *c = n < bn ? buf : malloc(n + 1);
+  if (!c) return NULL;
+  memcpy(c, p, n);
+  c[n] = 0;
+  return c;
+}
+
+int64_t vl_skind(const vu_str *path) {
+  const char *p = (const char *)path->data;
+  size_t n = (size_t)path->len;
+  if (n == 0 || memchr(p, 0, n)) return 0;
+  uint64_t h = vl_khash(p, n);
+  int part = (int)(h % VL_KPARTS);
+  pthread_mutex_lock(&vl_kmu[part]);
+  vl_kent *e = vl_kget(part, h, 's', p, n);
+  int k = e ? e->kind : -1;
+  pthread_mutex_unlock(&vl_kmu[part]);
+  if (k >= 0) return k;
+  char buf[4096];
+  char *c = vl_kpath(p, n, buf, sizeof buf);
+  if (!c) return 0;
+  struct stat st;
+  int r = stat(c, &st);
+  if (c != buf) free(c);
+  int8_t kind = r != 0 ? 0 : (S_ISDIR(st.st_mode) ? 2 : 1);
+  pthread_mutex_lock(&vl_kmu[part]);
+  vl_kadd(part, h, 's', p, n, kind, NULL, 0);
+  pthread_mutex_unlock(&vl_kmu[part]);
+  return kind;
+}
+
+// vl_is_link's and vl_realpath's answers, remembered the same way (for vtsc's real paths of packages'
+// files, lcache.realpath_memo_l: an lstat for every file, a realpath for every link)
+bool vl_sis_link(const vu_str *path) {
+  const char *p = (const char *)path->data;
+  size_t n = (size_t)path->len;
+  uint64_t h = vl_khash(p, n);
+  int part = (int)(h % VL_KPARTS);
+  pthread_mutex_lock(&vl_kmu[part]);
+  vl_kent *e = vl_kget(part, h, 'l', p, n);
+  int k = e ? e->kind : -1;
+  pthread_mutex_unlock(&vl_kmu[part]);
+  if (k >= 0) return k == 1;
+  char buf[4096];
+  char *c = vl_kpath(p, n, buf, sizeof buf);
+  if (!c) return false;
+  struct stat st;
+  int r = lstat(c, &st);
+  if (c != buf) free(c);
+  int8_t link = r == 0 && S_ISLNK(st.st_mode) ? 1 : 0;
+  pthread_mutex_lock(&vl_kmu[part]);
+  vl_kadd(part, h, 'l', p, n, link, NULL, 0);
+  pthread_mutex_unlock(&vl_kmu[part]);
+  return link == 1;
+}
+
+vu_str vl_srealpath(const vu_str *path) {
+  const char *p = (const char *)path->data;
+  size_t n = (size_t)path->len;
+  uint64_t h = vl_khash(p, n);
+  int part = (int)(h % VL_KPARTS);
+  pthread_mutex_lock(&vl_kmu[part]);
+  vl_kent *e = vl_kget(part, h, 'r', p, n);
+  if (e) {
+    vu_str out = vu_str_from(e->val ? e->val : "", (int64_t)e->vlen);
+    pthread_mutex_unlock(&vl_kmu[part]);
+    return out;
+  }
+  pthread_mutex_unlock(&vl_kmu[part]);
+  char buf[4096];
+  char *c = vl_kpath(p, n, buf, sizeof buf);
+  if (!c) return vu_str_from("", 0);
+  char rb[PATH_MAX];
+  char *r = realpath(c, rb);
+  if (c != buf) free(c);
+  if (!r) rb[0] = 0;
+  size_t rl = strlen(rb);
+  pthread_mutex_lock(&vl_kmu[part]);
+  vl_kadd(part, h, 'r', p, n, 0, rb, rl);
+  pthread_mutex_unlock(&vl_kmu[part]);
+  return vu_str_from(rb, (int64_t)rl);
 }
 
 // A file's text; ok[0] is 1 when it could be read.

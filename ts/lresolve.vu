@@ -38,6 +38,8 @@ type Rv:
   redir_files: {Str: Bool} = {}  # their source files
   km: [Memo[Str, Int]] = []      # what kind_of found, shared: by a run's programs (vtsc, 1), by the module graph's workers (lmod, in parts by path)
   lk: [fn(Str) -> Int] = []      # (the module graph's workers) kind_of from folders' listings (lcache.listed_kind)
+  kt: [fn(Str) -> Int] = []      # (vtsc) stat_kind from one stat, remembered for the process (lcache.stat_kind): in place of km
+  rt: [fn(Str) -> Str] = []      # (vtsc) a package.json's text, from the run's reads of files (tsprog.read_shared): in place of fs.read
   redir_pkg: {Str: Str} = {}     # a referenced project's package name -> its folder
   req: Bool = false    # package exports by the "require" condition (a CommonJS importer under node16/nodenext), else "import"
 
@@ -119,7 +121,8 @@ fn kind_of(var r: Rv, fs: Fs, p: Str) -> Int:
   if c < 0:
     # (a path looked at on its own: folders like node_modules/.pnpm hold thousands of names; with a
     # run's shared table, looked at once for all its programs)
-    if r.km.len > 0:
+    if r.kt.len > 0: c = r.kt[0](p)
+    elif r.km.len > 0:
       var i = 0
       if r.km.len > 1: i = (lcache.hash64(p) & 0x7fffffff) % r.km.len
       let v = r.km[i].get(p, fn(k) => stat_kind(fs, k))
@@ -146,7 +149,9 @@ fn package_json(var r: Rv, fs: Fs, dir: Str) -> Int:
   var at = -1
   let f = dir + "/package.json"
   if is_file(&r, fs, f):
-    let txt = fs.read(f) else ""
+    var txt = ""
+    if r.rt.len > 0: txt = r.rt[0](f)
+    else: txt = fs.read(f) else ""
     let js = lconf.parse_json(txt)
     if js.err == "" and js.v.len > 0 and js.v[0].k == lconf.J_OBJ:
       at = r.pjs.len

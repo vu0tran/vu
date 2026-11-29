@@ -3520,3 +3520,19 @@ as before), split 19, debug 37, tests 34, fmt 1617, text 6000, json 97 and modul
 checks off), selfhost but the 20,000-term expression that crashes Apple's clang, profile 11 of 12
 (burn's share in tasks.vu, failing before too). Not run here: the full gate (Linux), the arm64 and wasm
 suites; Linux speed not measured.
+
+**vlint: a small invocation's reading, and reading on a slow disk (2026-11-28).** On the CI job's
+pattern, a type-aware invocation under a second spends about half its type-aware part reading its
+program, and that is its main thread resolving imports: 11,446 stats of 11,116 distinct paths for a
+1,835-file program, two `fs.exists` each under the runtime's one Memo lock. Now a stat is made once
+for the process and remembered in a C table (as are the lstat and realpath of packages' real paths,
+and package.json texts go through the run's file memo), and four tasks resolve each file's imports as
+soon as a parse task has them, filling those tables ahead of the main thread (`VTSC_WARM`,
+`VTSC_SKIND=0` off; they only cache what the file system says). Measured alone, median of 8
+alternated runs: reading 87 -> 64, 182 -> 150, 172 -> 133 ms; the type-aware part 187 -> 155, 310 ->
+268, 418 -> 377 ms. The job: 40.4 / 38.0 -> 39.6 / 38.3 s (within the noise), 1-3% more cpu. To
+measure a slow disk without one, `ts/iodelay.c` makes every open and stat wait (macOS,
+DYLD_INSERT_LIBRARIES; 300 us): the job 172.9 -> 131.0 s. The JS host's 67 ms before `config`
+(`node --version` for the snapshot, then the host) is on the critical path only of the smallest
+invocations and wasn't cut (ts/NOTES.md says why). The job's 176 outputs and 88 exit codes, --batch's,
+the probes, vtest and batch_test as before.
