@@ -3839,4 +3839,12 @@ to get per function. gcc-14 with `#pragma GCC unroll 5` or 8 on the same loops: 
 (Measured after the merge, not caused by this: mandelbrot is 13.93 G against 13.10 G on speed-build
 before the merge; speed-codegen alone gives 15.12 G; the difference is in the md5 part's loops, whose
 versioning the merge changed.)
+On Linux (CI, n-body 20M, median of 3; perf on ARM64 only) the pragma helps less: clang 18 unrolls
+the copy's loops whole (its remarks say so) but doesn't keep the bodies in registers. ARM64
+(Neoverse-N2): gcc 13 1.50 s (6.52 G), clang 1.13 s (6.58 G), clang with `unroll(full)` 1.13 s
+(6.10 G), clang with `-mllvm -unroll-threshold=1000` 1.03 s (5.80 G); Rust's twin there (no LTO,
+earlier run) 1.09 s (6.00 G). x86-64: gcc 1.45 s, clang 1.21 s, clang with the threshold 0.94 s.
+Optimized builds on Linux stay on gcc (bench-sets: no overall gain from clang), so Linux n-body is
+gcc's 1.45-1.50 s; making clang the compiler for programs with length copies only is the next thing
+to try.
 
