@@ -251,8 +251,12 @@ def suite_profile():
         o = os.path.join(OUT, "pr_" + name)
         _vu(os.path.join(d, name + ".vu"), o + "_vu", False)
         sh([VU, "build", "--malloc", os.path.join(d, name + ".vu"), "-o", o + "_vum"])
+        # (the runtime's options, by VU_CDEFS: main on a thread as before; no list-buffer pools)
+        sh([VU, "build", os.path.join(d, name + ".vu"), "-o", o + "_vut"], env=dict(os.environ, VU_CDEFS="VU_NO_MAIN_STACK"))
+        sh([VU, "build", os.path.join(d, name + ".vu"), "-o", o + "_vul"], env=dict(os.environ, VU_CDEFS="VU_LMAX=0"))
         _rs(os.path.join(d, name + ".rs"), o + "_rs", False)
-        measure("profile", name, [("vu", o + "_vu", []), ("vu --malloc", o + "_vum", []), ("rust", o + "_rs", [])], args)
+        measure("profile", name, [("vu", o + "_vu", []), ("vu --malloc", o + "_vum", []), ("vu main thread", o + "_vut", []),
+                                  ("vu no list pool", o + "_vul", []), ("rust", o + "_rs", [])], args)
         for label, b in [("vu", o + "_vu"), ("rust", o + "_rs")]:
             data = b + ".perf"
             sh(["perf", "record", "-q", "-o", data, "--", b] + args)
