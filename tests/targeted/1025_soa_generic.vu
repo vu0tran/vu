@@ -1,0 +1,36 @@
+# attack: generic functions given lists of a plain struct (made ordinary copies for the struct-of-arrays rewrite): one counting with a closure, one returning a new list of T, one calling another generic on the list, one called with method syntax, the same generic used with [Int] too, and a generic function also taken as a value
+# expect: output 5 7 10 3 6 4
+type P:
+  x, y: Float
+  n: Int
+
+fn count_if[T](xs: [T], ok: fn(T) -> Bool) -> Int:
+  var c = 0
+  for x in xs:
+    if ok(x): c += 1
+  return c
+
+fn keep[T](xs: [T], ok: fn(T) -> Bool) -> [T]:
+  var out: [T] = []
+  for x in xs:
+    if ok(x): out.push(x)
+  return out
+
+fn size[T](xs: [T]) -> Int:
+  return xs.len
+
+fn twice[T](xs: [T]) -> Int:
+  return size(xs) * 2
+
+fn main():
+  var ps: [P] = []
+  for i in 0..10:
+    ps.push(P(float(i), 0.0, i % 3))
+  let a = count_if(ps, fn(p) => p.n == 0 or p.x > 7.0)
+  let kept = keep(ps, fn(p) => p.n != 1)
+  let b = kept.len
+  let c = ps.size()
+  let d = count_if([1, 2, 3], fn(v) => v > 0)
+  let e = twice([1, 2, 3])
+  let f: fn([P]) -> Int = size
+  print("{a} {b} {c} {d} {e} {f(kept) - 3}")

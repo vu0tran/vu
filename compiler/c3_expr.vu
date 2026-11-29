@@ -1064,7 +1064,7 @@ fn throw_code(var g: G, call: Node, expect: Str) -> CT:
       if a.kids[0].name == "rstrip": l = "0"
       if a.kids[0].name == "lstrip": rr = "0"
       let sv = tmp(&g)
-      let code = "({{ vu_str " + sv + " = vu_strip_view_ws(&" + b.code + ", " + l + ", " + rr + "); " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "(&" + sv + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
+      let code = "({{ vu_str " + sv + " = vu_strip_view(&" + b.code + ", NULL, " + l + ", " + rr + "); " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "(&" + sv + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
       return bw_end(&g, recv, b, code, rt)
     let b = bw_begin(&g, a, "")
     let code = "({{ " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "(&" + b.code + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"

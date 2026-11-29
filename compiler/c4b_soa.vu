@@ -60,6 +60,7 @@ type Soa:
   subi: {Str: Str} = {}   # ... -> the index variable
   pctr: Str = ""          # the counter of the par loop being checked
   pw: [Str] = []          # the split lists its body writes elements of
+  generic: {Str: Bool} = {} # the generic functions' names
   parsub: {Str: Str} = {} # in a par loop's body: "e.part" -> the variable that part is swapped into  # [P] nodes the statement around them makes allowed (e.push(v) as a statement)
 
 # Every file's items take part: load_program has already given every name and type its full name
@@ -202,6 +203,7 @@ fn soa_analyze(var s: Soa, items: [Node], own ety: {Int: Str}, json: [Str], targ
   if s.cands.len == 0: return false
   s.ety = ety
   for it in items:
+    if it.k == "fn" and it.names.len > 0: s.generic[it.name] = true
     if soa_main_item(it) and (it.k == "fn" or it.k == "type" or it.k == "enum"):
       s.fns[it.name] = true
       if it.k == "enum":
@@ -286,6 +288,9 @@ fn soa_pvars(var s: Soa, n: Node):
 
 fn soa_check(var s: Soa, n: Node, ctx: Str, up: Node):
   if n.k == "name" and n.name in s.pvars and not (n.id in s.ety): soa_mark(&s, s.pvars[n.name] + "")
+  # a generic function made a value at a type with [P] in it (its instance isn't one of the copies)
+  if n.k == "name" and n.name in s.generic and ctx != "callee":
+    for q in soa_mentions(s, s.ety.get(n.id, "")): soa_mark(&s, q)
   let p = soa_of(s, n)
   if p != "" and not soa_ok_in(s, n, ctx, up): soa_mark(&s, p)
   # a list literal making a [P] with elements, or [v] * n

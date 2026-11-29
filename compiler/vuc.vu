@@ -4859,7 +4859,7 @@ fn throw_code(var g: G, call: Node, expect: Str) -> CT:
       if a.kids[0].name == "rstrip": l = "0"
       if a.kids[0].name == "lstrip": rr = "0"
       let sv = tmp(&g)
-      let code = "({{ vu_str " + sv + " = vu_strip_view_ws(&" + b.code + ", " + l + ", " + rr + "); " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "(&" + sv + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
+      let code = "({{ vu_str " + sv + " = vu_strip_view(&" + b.code + ", NULL, " + l + ", " + rr + "); " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "(&" + sv + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
       return bw_end(&g, recv, b, code, rt)
     let b = bw_begin(&g, a, "")
     let code = "({{ " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_parse_" + call.kids[0].name + "(&" + b.code + ", &" + r + ".val, &" + r + ".err); " + r + "; }})"
@@ -8104,7 +8104,6 @@ fn stmts(var g: G, b: Node) -> Bool:
       if tail: break
       err(g, st.line, "unreachable code (the code before it always returns, breaks, or continues)")
     g.rest[g.rest.len - 1].idx = i
-    if split_view_ok(b, i): g.split_views[st.kids[0].id] = true
     if need:
       var counts: {Str: Int} = {}
       count_names(st, &counts)
@@ -11323,33 +11322,6 @@ fn s_each(var g: G, n: Node) -> Bool:
   rep_leave(&g, pushed)
   return false
 
-fn split_view_ok(b: Node, i: Int) -> Bool:
-  let st = b.kids[i]
-  if st.k != "let" or st.flag or (st.ty != "" and st.ty != "[Str]") or st.kids.len != 1: return false
-  let c = st.kids[0]
-  if c.k != "call" or c.kids[0].k != "field" or c.kids[0].name != "split" or c.kids.len > 2: return false
-  if c.kids.len == 2:
-    let a = c.kids[1]
-    if a.name != "" or a.kids.len != 1 or a.kids[0].k != "str" or not all_text(a.kids[0]): return false
-  let root = root_name_node(c.kids[0].kids[0])
-  if root == "" or root == st.name: return false
-  for j in i + 1..b.kids.len:
-    if mentions_name(b.kids[j], root): return false
-    if not view_uses_ok(b.kids[j], st.name): return false
-  return true
-
-fn view_uses_ok(e: Node, f: Str) -> Bool:
-  if e.k == "name" and e.name == f: return false
-  # (an own closure would take the list with it, out of the block)
-  if (e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn") and mentions_name(e, f): return false
-  if e.k == "index" and e.kids[0].k == "name" and e.kids[0].name == f: return view_uses_ok(e.kids[1], f)
-  if e.k == "field" and e.name == "len" and e.kids[0].k == "name" and e.kids[0].name == f: return true
-  if e.k == "each" and not e.flag and e.kids[0].k == "name" and e.kids[0].name == f: return view_uses_ok(e.kids[1], f)
-  if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "lambda" or e.k == "param") and (e.name == f or e.name2 == f): return false
-  for k in e.kids:
-    if not view_uses_ok(k, f): return false
-  return true
-
 # s += a + b + c and s += "...{x}...": each piece appended to s itself, with its length reserved once,
 # instead of a new string made and then appended (and freed). Only when the right side doesn't name
 # s's variable (it would see s change while it's read) and can't fail (? would leave s with part of
@@ -11476,6 +11448,7 @@ type Soa:
   subi: {Str: Str} = {}   # ... -> the index variable
   pctr: Str = ""          # the counter of the par loop being checked
   pw: [Str] = []          # the split lists its body writes elements of
+  generic: {Str: Bool} = {} # the generic functions' names
   parsub: {Str: Str} = {} # in a par loop's body: "e.part" -> the variable that part is swapped into  # [P] nodes the statement around them makes allowed (e.push(v) as a statement)
 
 # Every file's items take part: load_program has already given every name and type its full name
@@ -11618,6 +11591,7 @@ fn soa_analyze(var s: Soa, items: [Node], own ety: {Int: Str}, json: [Str], targ
   if s.cands.len == 0: return false
   s.ety = ety
   for it in items:
+    if it.k == "fn" and it.names.len > 0: s.generic[it.name] = true
     if soa_main_item(it) and (it.k == "fn" or it.k == "type" or it.k == "enum"):
       s.fns[it.name] = true
       if it.k == "enum":
@@ -11702,6 +11676,9 @@ fn soa_pvars(var s: Soa, n: Node):
 
 fn soa_check(var s: Soa, n: Node, ctx: Str, up: Node):
   if n.k == "name" and n.name in s.pvars and not (n.id in s.ety): soa_mark(&s, s.pvars[n.name] + "")
+  # a generic function made a value at a type with [P] in it (its instance isn't one of the copies)
+  if n.k == "name" and n.name in s.generic and ctx != "callee":
+    for q in soa_mentions(s, s.ety.get(n.id, "")): soa_mark(&s, q)
   let p = soa_of(s, n)
   if p != "" and not soa_ok_in(s, n, ctx, up): soa_mark(&s, p)
   # a list literal making a [P] with elements, or [v] * n
@@ -14376,7 +14353,11 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   if soa and check_report == "":
     var ety: {Int: Str} = {}
     swap(&ety, &g.ety)
-    let items2 = soa_rewrite(items, ety, copy_strs(g.jtypes), inst_args(g), soa_mode)
+    var targs = inst_args(g)
+    let mono = soa_mono(g, items, &targs)
+    var items2: [Node] = []
+    if mono.len > 0: items2 = soa_rewrite(mono, ety, copy_strs(g.jtypes), targs, soa_mode)
+    else: items2 = soa_rewrite(items, ety, copy_strs(g.jtypes), targs, soa_mode)
     if items2.len > 0:
       var files2: [Ctx] = []
       for f in g.files: files2.push(Ctx(f.path + "", copy_strs(f.lines), f.json))
@@ -14390,13 +14371,131 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   if g.rep_on:
     var ety: {Int: Str} = {}
     swap(&ety, &g.ety)
-    check_report = rep_text(g, stdd) + soa_report(items, ety, copy_strs(g.jtypes), inst_args(g), ctx.path)
+    var targs = inst_args(g)
+    let mono = soa_mono(g, items, &targs)
+    if mono.len > 0: check_report = rep_text(g, stdd) + soa_report(mono, ety, copy_strs(g.jtypes), targs, ctx.path)
+    else: check_report = rep_text(g, stdd) + soa_report(items, ety, copy_strs(g.jtypes), targs, ctx.path)
   if g.index_on: check_report = index_text(g, items)
   if check_report == "caps": check_report = caps_text(g, ctx.path)
   uses_par = g.uses_par
   links = copy_strs(g.links)
   has_ext = g.has_extern
   return csrc
+
+# Generic functions used with a plain struct in their type arguments (count_if[P], over a [P]),
+# made ordinary functions for the struct-of-arrays rewrite: each such instance's body, as the first
+# pass generated it (so the types it recorded apply), with its type parameters written out, under a
+# name of its own (count_if_soa), and every call the first pass resolved to it calling that. targs
+# loses those instances' type arguments (they no longer rule the struct out). [] when there are none,
+# or when a call to one is in code that isn't an item (another instance's body): then nothing changes.
+fn soa_mono(g: G, items: [Node], var targs: [Str]) -> [Node]:
+  var plain: [Str] = []
+  var taken: {Str: Bool} = {}
+  for it in items:
+    taken[it.name] = true
+    if it.k != "type" or it.names.len > 0 or it.kids.len == 0: continue
+    var ok = true
+    for f in it.kids:
+      if f.ty != "Int" and f.ty != "Float" and f.ty != "Bool" and f.ty != "Byte": ok = false
+    if ok: plain.push(it.name + "")
+  if plain.len == 0: return []
+  var rename: {Str: Str} = {}
+  for inst, fi in g.fn_inst:
+    if not (inst in g.fns) or g.fns[inst].item >= 0: continue
+    var hit = false
+    for a in fi.args:
+      for p in plain:
+        if soa_word(a, p): hit = true
+    if hit: rename[inst] = soa_fresh_name(&taken, fi.tmpl + "_soa")
+  if rename.len == 0: return []
+  var out: [Node] = []
+  for it in items: out.push(copy_node(it))
+  for inst, nm in rename:
+    let k = -g.fns[inst].item - 1
+    var node = copy_node(g.inst_nodes[k])
+    let tps = copy_strs(g.gfn_nodes[g.fn_inst[inst].tmpl].names)
+    let args = copy_strs(g.fn_inst[inst].args)
+    soa_subst(&node, tps, args)
+    node.names = []
+    node.ty = ""
+    node.name = nm + ""
+    out.push(node)
+  var firstvar: {Str: Bool} = {}
+  for inst, nm in rename:
+    let ps = g.gfn_nodes[g.fn_inst[inst].tmpl].kids[0].kids
+    if ps.len > 0 and ps[0].flag: firstvar[inst] = true
+  var seen: {Int: Bool} = {}
+  for i in 0..out.len: soa_rewire(&out[i], g.gcache, rename, firstvar, &seen)
+  for id, inst in g.gcache:
+    if inst in rename and not (id in seen): return []
+  var keep: [Str] = []
+  for n, i in g.fn_inst:
+    if not (n in rename):
+      for a in i.args: keep.push(a + "")
+  for n, i in g.inst_of:
+    for a in i.args: keep.push(a + "")
+  targs = keep
+  return out
+
+# Each type parameter in n's types written as its argument.
+fn soa_subst(var n: Node, tps: [Str], args: [Str]):
+  n.ty = subst_words(n.ty, tps, args)
+  n.ret = subst_words(n.ret, tps, args)
+  for i in 0..n.kids.len: soa_subst(&n.kids[i], tps, args)
+
+fn subst_words(t: Str, tps: [Str], args: [Str]) -> Str:
+  if t == "": return ""
+  var out = ""
+  var i = 0
+  while i < t.len:
+    if is_name_char(t[i]):
+      var j = i
+      while j < t.len and is_name_char(t[j]): j += 1
+      let w = t[i..j]
+      var r = w + ""
+      for k in 0..tps.len:
+        if tps[k] == w: r = args[k] + ""
+      out += r
+      i = j
+    else:
+      out += t[i..i + 1]
+      i += 1
+  return out
+
+# Calls the first pass resolved to a renamed instance call it by its new name.
+# (x.f(args), a method call, becomes f(x, args), or f(&x, args) when f's first parameter is var.)
+fn soa_rewire(var n: Node, gcache: {Int: Str}, rename: {Str: Str}, firstvar: {Str: Bool}, var seen: {Int: Bool}):
+  if n.k == "call" and n.id in gcache and n.kids.len > 0:
+    let inst = gcache[n.id] + ""
+    if inst in rename:
+      if n.kids[0].k == "name":
+        n.kids[0].name = rename[inst] + ""
+        seen[n.id] = true
+      elif n.kids[0].k == "field" and n.kids[0].kids.len == 1:
+        var recv = copy_node(n.kids[0].kids[0])
+        var callee = copy_node(n.kids[0])
+        callee.k = "name"
+        callee.name = rename[inst] + ""
+        callee.kids = []
+        callee.id = -(1 << 41) - n.id * 4 - 1   # (new nodes get ids of their own: caches go by id)
+        var a0 = copy_node(n.kids[0])
+        a0.k = "arg"
+        a0.name = ""
+        a0.kids = []
+        a0.id = -(1 << 41) - n.id * 4 - 2
+        if inst in firstvar:
+          var r = copy_node(recv)
+          r.id = -(1 << 41) - n.id * 4 - 3
+          r.k = "ref"
+          r.op = "&"
+          r.kids = [recv]
+          a0.kids.push(r)
+        else: a0.kids.push(recv)
+        var kids = [callee, a0]
+        for i in 1..n.kids.len: kids.push(copy_node(n.kids[i]))
+        n.kids = kids
+        seen[n.id] = true
+  for i in 0..n.kids.len: soa_rewire(&n.kids[i], gcache, rename, firstvar, &seen)
 
 # Every generic instance's type arguments (the struct-of-arrays rewrite leaves out structs in them).
 fn inst_args(g: G) -> [Str]:
@@ -18080,6 +18179,18 @@ fn rt_runtime() -> Str:
   s += "    *pos += (int64_t)k;\n"
   s += "    return true;\n"
   s += "}}\n"
+  s += "/* The common 2- and 3-byte characters decoded where they're read: their length (and *cp), or 0 for\n"
+  s += "   anything else (4 bytes, E0 and ED leads with their narrower second byte, bad bytes), which\n"
+  s += "   vu_utf8_next does */\n"
+  s += "static inline size_t vu_utf8_short(const uint8_t *p, int64_t n, int32_t *cp) {{\n"
+  s += "    uint8_t b = p[0];\n"
+  s += "    if (b >= 0xC2 && b <= 0xDF && n >= 2 && (p[1] & 0xC0) == 0x80) {{ *cp = ((b & 0x1F) << 6) | (p[1] & 0x3F); return 2; }}\n"
+  s += "    if (b >= 0xE1 && b <= 0xEF && b != 0xED && n >= 3 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {{\n"
+  s += "        *cp = ((b & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);\n"
+  s += "        return 3;\n"
+  s += "    }}\n"
+  s += "    return 0;\n"
+  s += "}}\n"
   s += "/* for c in s.chars(): the next character as a view of its bytes in s (U+FFFD's static text for a bad\n"
   s += "   stretch), so nothing is allocated; the loop keeps s unchanged while it runs. */\n"
   s += "static inline bool vu_char_view(const vu_str *s, int64_t *pos, vu_str *out) {{\n"
@@ -18087,7 +18198,8 @@ fn rt_runtime() -> Str:
   s += "    if (i >= s->len) return false;\n"
   s += "    if (s->data[i] < 0x80) {{ *out = (vu_str){{s->data + i, 1, -1}}; *pos = i + 1; return true; }}\n"
   s += "    int32_t cp;\n"
-  s += "    size_t k = vu_utf8_next(s->data + i, (size_t)(s->len - i), &cp);\n"
+  s += "    size_t k = vu_utf8_short(s->data + i, s->len - i, &cp);\n"
+  s += "    if (!k) k = vu_utf8_next(s->data + i, (size_t)(s->len - i), &cp);\n"
   s += "    *out = cp < 0 ? vu_str_lit(\"\\xEF\\xBF\\xBD\", 3) : (vu_str){{s->data + i, (int64_t)k, -1}};\n"
   s += "    *pos = i + (int64_t)k;\n"
   s += "    return true;\n"
@@ -18098,7 +18210,9 @@ fn rt_runtime() -> Str:
   s += "    if (i >= s->len) return false;\n"
   s += "    if (s->data[i] < 0x80) {{ *out = s->data[i]; *pos = i + 1; return true; }}\n"
   s += "    int32_t cp;\n"
-  s += "    *pos = i + (int64_t)vu_utf8_next(s->data + i, (size_t)(s->len - i), &cp);\n"
+  s += "    size_t k = vu_utf8_short(s->data + i, s->len - i, &cp);\n"
+  s += "    if (!k) k = vu_utf8_next(s->data + i, (size_t)(s->len - i), &cp);\n"
+  s += "    *pos = i + (int64_t)k;\n"
   s += "    *out = cp < 0 ? 0xFFFD : cp;\n"
   s += "    return true;\n"
   s += "}}\n"
@@ -18120,7 +18234,8 @@ fn rt_runtime() -> Str:
   s += "        if (s->data[i] < 0x80) {{ i++; n++; continue; }}\n"
   s += "        n++;\n"
   s += "        int32_t cp;\n"
-  s += "        i += (int64_t)vu_utf8_next(s->data + i, (size_t)(len - i), &cp);\n"
+  s += "        size_t k = vu_utf8_short(s->data + i, len - i, &cp);\n"
+  s += "        i += (int64_t)(k ? k : vu_utf8_next(s->data + i, (size_t)(len - i), &cp));\n"
   s += "    }}\n"
   s += "    return n;\n"
   s += "}}\n"
@@ -18289,14 +18404,6 @@ fn rt_runtime() -> Str:
   s += "    if (right) while (b > a && vu_in_set(s->data[b - 1], chars)) b--;\n"
   s += "    vu_str r = {{s->data ? s->data + a : NULL, b - a, -1}};\n"
   s += "    return r;\n"
-  s += "}}\n"
-  s += "/* int(s.strip()) and the like: the stripped part of s as a view (cap -1: s owns the bytes), read\n"
-  s += "   once and dropped, so no copy is made. */\n"
-  s += "static inline vu_str vu_strip_view_ws(const vu_str *s, bool left, bool right) {{\n"
-  s += "    int64_t a = 0, b = s->len;\n"
-  s += "    if (left) while (a < b && vu_is_ws(s->data[a])) a++;\n"
-  s += "    if (right) while (b > a && vu_is_ws(s->data[b - 1])) b--;\n"
-  s += "    return (vu_str){{s->data ? s->data + a : (uint8_t *)\"\", b - a, -1}};\n"
   s += "}}\n"
   s += "static bool vu_startswith(const vu_str *s, const vu_str *p) {{\n"
   s += "    return p->len <= s->len && (p->len == 0 || memcmp(s->data, p->data, (size_t)p->len) == 0);\n"
@@ -29782,9 +29889,11 @@ fn list_code(m: Str, lt: Str, et: Str) -> Str:
   s += "    }}\n"
   s += "    return r;\n"
   s += "}}\n"
-  s += "/* (out of line: the push below is then small enough to inline into every loop; not marked cold, which\n"
-  s += "   measured nsieve 7% slower: clang then stopped inlining the function that builds [true] * n) */\n"
-  s += "__attribute__((noinline)) static void vu_grow_{m}({lt} *l) {{\n"
+  s += "/* (left to the C compiler to inline or not: forced out of line, marked cold, or with the push's\n"
+  s += "   test marked unlikely, it measured 7% slower in nsieve and 8-13% in bench/mem recs, which makes\n"
+  s += "   many short lists; fasta is 17% better with it out of line, but still 21% better than before the\n"
+  s += "   push was inlined) */\n"
+  s += "static void vu_grow_{m}({lt} *l) {{\n"
   s += "    if (l->cap > (int64_t)(PTRDIFF_MAX / sizeof({et}) / 2)) vu_oom();\n"
   s += "    /* (4 elements first, at least 16 bytes: a size the free lists keep) */\n"
   s += "    int64_t c = l->cap ? l->cap * 2 : sizeof({et}) >= 4 ? 4 : (int64_t)(16 / (sizeof({et}) ? sizeof({et}) : 1));\n"
@@ -29814,7 +29923,7 @@ fn list_code(m: Str, lt: Str, et: Str) -> Str:
   s += "    return l->data[--l->len];\n"
   s += "}}\n"
   s += "static inline __attribute__((always_inline)) void vu_push_{m}({lt} *l, {et} v) {{\n"
-  s += "    if (__builtin_expect(l->len == l->cap, 0)) vu_grow_{m}(l);\n"
+  s += "    if (l->len == l->cap) vu_grow_{m}(l);\n"
   s += "    l->data[l->len++] = v;\n"
   s += "}}\n"
   s += "static {lt} vu_rep_{m}({lt} src, int64_t n, int line) {{\n"

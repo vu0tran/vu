@@ -1,0 +1,27 @@
+# attack: heap.pop takes the last element down to the bottom and back up; interleaved pushes and pops with many equal keys, heapify, one element, Str elements must pop in Python heapq's order of keys
+# expect: output -6476786622803260093 -858641777492113864 42 0 pear kiwi fig fig date apple
+import heap
+
+fn main():
+  var q: [Int] = []
+  let first = fn(a: Int, b: Int) -> Bool => a < b
+  var s = 5
+  var h = 0
+  for i in 0..20000:
+    s = s *% 6364136223846793005 +% 1442695040888963407
+    heap.push(&q, (s >>> 33) % 50, first)
+    if i % 3 == 0: h = h *% 31 +% heap.pop(&q, first)
+  while q.len > 0: h = h *% 31 +% heap.pop(&q, first)
+  var r: [Int] = []
+  for i in 0..1000: r.push((i * 7919) % 613)
+  heap.heapify(&r, first)
+  var h2 = 0
+  while r.len > 0: h2 = h2 *% 31 +% heap.pop(&r, first)
+  var one = [42]
+  let o = heap.pop(&one, first)
+  var ws: [Str] = []
+  let later = fn(a: Str, b: Str) -> Bool => a > b
+  for w in "pear fig apple kiwi fig date".split(): heap.push(&ws, w, later)
+  var order = ""
+  while ws.len > 0: order += heap.pop(&ws, later) + " "
+  print("{h} {h2} {o} {one.len} " + order.strip())

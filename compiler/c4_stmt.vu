@@ -182,7 +182,6 @@ fn stmts(var g: G, b: Node) -> Bool:
       if tail: break
       err(g, st.line, "unreachable code (the code before it always returns, breaks, or continues)")
     g.rest[g.rest.len - 1].idx = i
-    if split_view_ok(b, i): g.split_views[st.kids[0].id] = true
     if need:
       var counts: {Str: Int} = {}
       count_names(st, &counts)
@@ -3400,33 +3399,6 @@ fn s_each(var g: G, n: Node) -> Bool:
   merge(&g, ms)
   rep_leave(&g, pushed)
   return false
-
-fn split_view_ok(b: Node, i: Int) -> Bool:
-  let st = b.kids[i]
-  if st.k != "let" or st.flag or (st.ty != "" and st.ty != "[Str]") or st.kids.len != 1: return false
-  let c = st.kids[0]
-  if c.k != "call" or c.kids[0].k != "field" or c.kids[0].name != "split" or c.kids.len > 2: return false
-  if c.kids.len == 2:
-    let a = c.kids[1]
-    if a.name != "" or a.kids.len != 1 or a.kids[0].k != "str" or not all_text(a.kids[0]): return false
-  let root = root_name_node(c.kids[0].kids[0])
-  if root == "" or root == st.name: return false
-  for j in i + 1..b.kids.len:
-    if mentions_name(b.kids[j], root): return false
-    if not view_uses_ok(b.kids[j], st.name): return false
-  return true
-
-fn view_uses_ok(e: Node, f: Str) -> Bool:
-  if e.k == "name" and e.name == f: return false
-  # (an own closure would take the list with it, out of the block)
-  if (e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn") and mentions_name(e, f): return false
-  if e.k == "index" and e.kids[0].k == "name" and e.kids[0].name == f: return view_uses_ok(e.kids[1], f)
-  if e.k == "field" and e.name == "len" and e.kids[0].k == "name" and e.kids[0].name == f: return true
-  if e.k == "each" and not e.flag and e.kids[0].k == "name" and e.kids[0].name == f: return view_uses_ok(e.kids[1], f)
-  if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "lambda" or e.k == "param") and (e.name == f or e.name2 == f): return false
-  for k in e.kids:
-    if not view_uses_ok(k, f): return false
-  return true
 
 # s += a + b + c and s += "...{x}...": each piece appended to s itself, with its length reserved once,
 # instead of a new string made and then appended (and freed). Only when the right side doesn't name

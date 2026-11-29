@@ -1214,13 +1214,11 @@ let k = from_hex("00ff")?          # fails on anything but hex digits in pairs; 
 - Whitespace means ASCII whitespace (space, tab, newline, carriage return, vertical tab, form
   feed). `strip(chars)` removes bytes, which is the same as Python's characters for ASCII.
 - `s.split(sep)` with an empty `sep` stops the program, as Python raises an error.
-- **Splitting doesn't copy when it needn't.** `for x in s.split(sep)` (or `s.split()`) makes no list:
-  each piece is read where it is in `s`, one at a time, when the loop's body doesn't name `s`'s
-  variable (or `sep`'s). `let f = line.split(",")` makes the list but not copies of the pieces when the
-  rest of the block doesn't name `line` and uses `f` only as `f[i]`, `f.len` or `for x in f`, and so
-does `row(line.split(","))` given to a read-only `[Str]` parameter when nothing else in the call
-names `line`. Either
-  way the pieces behave as list elements do: read-only, and copied when stored or kept.
+- **Splitting doesn't copy when it needn't.** `for x in s.split(sep)` (and `s.split()`, `s.chars()`)
+  makes no list: each piece is read where it is in `s`. `let parts = s.split(sep)` keeps the pieces
+  where they are too, and they become copies of their own before `s` changes or the list is moved;
+  `row(line.split(","))` given to a read-only `[Str]` parameter does the same for the call. Either way
+  the pieces behave as list elements do: read-only, and copied when stored or kept.
 - `sorted`, `.sort`, `min(xs)` and `max(xs)` work on lists of Int, Float, Byte and Str (and
   sorting also on Bool). Sorting is stable, including with `reverse: true`. Strings compare
   byte by byte, which for UTF-8 is the same as Python's order. A NaN sorts after every number
