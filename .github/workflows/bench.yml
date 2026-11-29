@@ -2,6 +2,11 @@
 # the Vu tree at `ref` and the twins with the agreed flags, checks every output against Vu's, and
 # reports instructions retired (perf stat when the runner allows it, else cachegrind) and the median
 # wall time of several alternated runs. Shared runners make wall time noisy: read the instructions.
+# What counts (measured 2026-11-29): perf stat -e instructions:u works on the Intel Xeon 6975P-C and
+# Neoverse-N2 (ARM64) runners; the AMD EPYC 9V74 runners have no counters, so there it falls back to
+# cachegrind on copies built for x86-64-v3 (valgrind stops at AVX-512 with SIGILL, and at some of
+# rustc's Neoverse-N2 instructions, so cachegrind isn't used on ARM). x86 jobs land on either CPU:
+# compare numbers within one job, or across ARM jobs (all Neoverse-N2 so far).
 #   gh workflow run bench.yml --ref speed-bench-ci -f ref=speed-memory   (once this file is on main)
 # Until then (a dispatch needs the workflow on the default branch), a push to speed-bench-ci runs it
 # for every ref listed in bench/ci/targets, one per line.
