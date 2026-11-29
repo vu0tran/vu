@@ -3963,6 +3963,222 @@ and Vu's nsieve and binary-trees; the benchmarks are compared without it.
 
 
 
+Split builds on macOS with the default cc (which is clang) now use the precompiled header, as they
+did only when the compiler's name said clang: an optimized build of vtsc 62.3 -> 57.6 s of CPU time
+(-7.6%, two runs each, fresh part caches; wall 11.9-12.1 -> 12.3-12.5 s on a loaded machine).
+
+`--pgo` training runs now have a time limit (VU_PGO_TIMEOUT seconds, default 600): past it the run
+and everything it started (its own process group, `set -m`) are killed and the build stops with a
+message (run_cli.sh: a `5; sleep 31` run with a 2 s limit stops in about 2 s, leaving no sleep
+behind). vknip is released profile-guided too, trained on a generated 20-package monorepo
+(knip/test/genmono.py): on a 60-package one 7.19 -> 6.58 G (-8.5%), 0.478 -> 0.467 s, and the
+packaged binary passes smoke.sh. (That change went in with the list-literal commit by mistake, before
+a training run of it had once hung under packaging/tools/build.sh, which I couldn't reproduce: two
+packaging runs since, and runs of the instrumented binary by hand, all finished in seconds; the time
+limit is the guard.)
+
+### Drop twins: one level of a tree's drop recursion written out for clang
+
+gcc beats clang by 39% on binary-trees (macOS, instructions) because it inlines recursion a few
+levels deep: its drop of a tree node inlines four levels (`drop_O_S_Tree.isra`), and its `make`
+two. clang never inlines along a cycle, and no attribute changes that (`flatten` on make, check
+and the drops: no change). Measured by hand on Vu's C with clang: a second copy of the drop pair
+(drop_O_S_Tree calls drop_S_Tree__r, whose fields go through drop_O_S_Tree__r, which calls
+drop_S_Tree) 20.63 -> 17.63 G (-14.5%); twins of make and check as well, -22.1% and 2.76 -> 1.92 s;
+gcc with the same twins +7.8% against gcc without them.
+
+Kept: the drop twins, emitted for every type whose struct drop and optional-box drop call each
+other (twin_drops in c5_build.vu), for clang only (`#if defined(__clang__)`): with gcc-14 they made
+binary-trees 7.2% slower (12.64 -> 13.55 G), so gcc gets the plain pair (12.63 G, unchanged). On
+Linux ARM64 with clang 18 the twins changed nothing (binary-trees 20.73 -> 20.66 G; gcc 13 there
+13.33 -> 14.31 G before the gating): the gain is Apple clang 21's, where the default builds use it. binary-trees 20: 20.63 -> 17.63 G, 2.76 -> 2.25 s; the compiler's
+own C has no such pair (unchanged). Not kept: twins of a program's own functions that call
+themselves twice or more (make, check): binary-trees -7.6% more, but the compiler checking itself
++1.2% (two of its functions got twins: node_desc and str_const_expr), even with the twins limited
+to bodies of 60 lines. Test 830 (a 200,000-long chain past the drop depth limit, trees of nodes
+holding a Str, a tree rebuilt in a loop, a box swapped out of its owner): passes, sanitizers clean,
+C audit clean; tests/run_quick.sh over drop, tree, box, linked, recursion and optional tests: 73 of 73.
+
+### gcc or clang on Linux: every benchmark set
+
+`bench/cflags_sets.py` (run by bench-sets.yml) builds every program of examples/ (the six),
+bench/mem (speed-memory's 13) and bench/design (speed-design's 16) with vu build's release flags
+and gcc 13.3 or clang 18.1, and times them alternated (median of 5, outputs checked equal). Before the
+drop twins: on ARM64 (Neoverse-N2, perf) the geometric mean of clang's time over gcc's is 1.003 across
+35 programs; clang wins n-body (-25%), points (-32%), hof2 (-36%), spectral-norm (-17%), rays (-17%), and
+loses binary-trees and bt (+43-44%: the recursion), llist (+58%), fannkuch (+13%), slice_cmp (+14%),
+and soa_par +129% (1,081 G instructions against 15.8 G: LLVM's OpenMP runtime spins on the 4 vCPUs).
+On x86-64 (AMD EPYC, no counters) the mean is 0.972 over 34, with soa_par +683%. So no default
+changes: gcc stays the C compiler for optimized builds on Linux, and clang only builds the released
+compiler (which has no par loops).
+
+### n-body against Rust with LTO: what the gap is (measured, nothing changed)
+
+Rust's n-body with `-C lto=fat` takes 8.27 G instructions (macOS) against Vu's 15.17 G; without LTO
+it takes 15.18 G, the same as Vu. Its hot loop is one fully unrolled step of 165 instructions with no
+load or store: all five bodies live in registers, and pairs of them are computed two at a time
+(fmla.2d, fsub.2d). Vu's C, hand-edited, on Apple clang 21: the elements through a restrict pointer
+and the length in a local, or a restrict data parameter: no change (15.17 G); the length made the
+constant 5: no change; no drop at the end (so nothing captures the list): no change; the allocator
+marked malloc and alloc_size, or inlined to malloc and free: no change. The real difference is the
+unrolling: clang leaves advance's four inner loops rolled (25 instructions each); with
+`#pragma clang loop unroll(full)` on them, or `-mllvm -unroll-threshold=450`, 13.02 G and 1.84 ->
+1.48 s, the bodies then in registers too (the 56 memory operations left are spills); with
+`-mllvm -slp-threshold=-6` as well, 11.97 G. The same program written as plain C (an array of
+structs on the heap or the stack, the same fma calls) takes 15.17-15.37 G with Apple clang and with
+LLVM 19's clang (rustc 1.85's LLVM), so Vu's C is as fast as C written by hand here; what rustc
+gives LLVM after LTO unrolls and vectorizes further. Not taken: the unroll threshold for everything
+(the compiler 2.5% slower); a per-loop pragma needs a loop count known only once the C is inlined.
+
+
+## Round 35: arithmetic and loops the compiler can prove
+
+Speed work on the C emitted for loops and arithmetic (compiler/c4_stmt.vu, "range proofs" and
+"loop versioning"), measured on an M1 Max shared with other jobs: instructions retired (minimum of
+5) and the median of 5 alternated wall runs, one thread (`OMP_NUM_THREADS=1`), against Rust 1.85 (Vu through Apple clang 21)
+`-C opt-level=3 -C target-cpu=native -C codegen-units=1` on the same algorithm (bench/*.rs; n-body's
+and mandelbrot's Rust written to match the Vu programs, mandelbrot with an inline MD5). Outputs
+identical in all three.
+
+| program | before | after | Rust |
+|---|---|---|---|
+| n-body 5e7 | 17.47G 2.11 s | 15.17G 1.86 s | 15.17G 1.86 s |
+| mandelbrot 8000 | 15.20G 3.43 s | 15.16G 3.43 s | 15.06G 3.38 s |
+| spectral-norm 5500 | 25.08G 1.97 s | 12.59G 1.24 s | 13.33G 1.21 s |
+| nsieve 13 | 4.11G 0.71 s | 3.00G 0.72 s | 3.59G 0.69 s |
+| fannkuch-redux 11 | 15.05G 2.09 s | 15.05G 2.08 s | 13.07G 2.18 s |
+| matrix multiply, flat lists, 1200 | 27.74G 1.45 s | 3.56G 0.31 s | 3.74G 0.30 s |
+| edit distance 10000 | 8.64G 0.60 s | 8.34G 0.59 s | 6.64G 0.55 s |
+| sums over an Int list | 2.82G 0.20 s | 2.05G 0.14 s | 1.03G 0.10 s |
+
+(the last two rows and the matrix multiply are new small programs, not in bench/; Collatz/trial
+division and byte transforms didn't change: 0.53 vs Rust 0.46 s, 0.46 vs 0.46 s.)
+
+- **Range proofs.** In a range loop, Int arithmetic whose operands' ranges are known is a plain C
+  operation (in 64 bits: an Int literal operand is cast first). Ranges come from literals, consts,
+  Byte reads, masks, the counter, Int variables the loop doesn't change and lengths of lists it
+  doesn't resize; a leaf whose range isn't fixed is boxed in [0, 2^k) or [-2^k, 2^k), checked once
+  before the loop (the hoisted copy; the box that proves the most, k from 56 down to 20). Ranges
+  flow through lets, if-branches (`if x < e` narrows x where the branch doesn't assign it), and into
+  functions with a tried copy, which get a copy for their arguments' ranges (fn_<name>__nc<n>).
+  Variables the loop assigns are supposed to stay in their box (checked on entry when declared
+  before the loop); a value outside it gives the variable up. spectral-norm's a(i, j) went from
+  25G to 12.6G instructions.
+- **Indexes.** xs[e] with e linear in the counter (i * n + j) is checked at its first and last
+  values, in 128 bits, inner parts first; xs[e] with e in [0, hi < 4096] or e = x % m (m steady)
+  is checked once against the length.
+- **Tried sums.** An Int changed only by += / -= in an innermost loop no longer stops the loop from
+  being tried: the tried copy adds without checks and keeps the largest |term|; |start| + terms *
+  largest past INT64_MAX reruns the loop checked, so an overflowing partial sum still stops at its
+  line. The C compiler vectorizes the sum.
+- **for x in xs** over a list of numbers that the body doesn't name runs as an index loop, so all
+  of the above apply.
+- **Steps.** `for i in a..b by s` counts its passes instead of testing an overflow on each step
+  (nsieve 3.09G -> 3.00G).
+- **Length specialization.** When every function returning [T] returns literals of one length L,
+  a function looping over a [T] parameter it doesn't resize starts with `if (p.len == L)` and calls a
+  copy where the length is the constant L, which the C compiler unrolls (n-body: what Rust gets
+  from seeing the Vec's length).
+
+Tried and dropped: an OR of the terms' sizes instead of a max in tried sums (one instruction less a
+term; the loop around it vectorized worse, 2.05G -> 2.63G); restrict-qualified data pointers in
+fannkuch's copy loop (no change); a function-level `__builtin_unreachable` length hint for n-body
+(clang merged the copies: no change; a real copy with the constant was needed).
+
+Where Rust and Vu now meet the machine: spectral-norm is bound by its divisions (both do one
+`fdiv` per element; Vu retires fewer instructions), mandelbrot by its multiply-add chain, nsieve by
+memory (80 MB of flags; a C sieve with one bit per flag ran 1.5 times as fast, which would take a
+bit-packed [Bool], a layout change). Vu still loses where list elements' ranges are unknown (edit
+distance's `prev[j] + 1`, sums: Rust's wrapping adds need no bound) and in while loops (Collatz).
+
+Attack rounds. 1: targeted 950-956 (boxes failing, negative and truncating / and %, shifts to 64,
+zero divisors, changed variables, nested counters near the Int limit); run_loops seeds 300-599 found
+**a real bug**: proven operations on two Int literals were done in C int (7 >> 35, 100000 * 100000;
+seed 426, now test 960). 2: targeted 957-968 (affine indexes past the end on the last pass, an
+overflowing product whose sum wraps back into range, carried PRNG and MD5 state, small and mod
+indexes on short lists): found an index proof whose imprecise top (g in [0, 63] where the branch
+only gives [0, 15]) made the hoisted copy never run (fixed by narrowing; small-range index proofs
+capped at 4096). 3: tests 969-973 (partial sums that overflow and wrap back, terms too large for
+the bound, for-in loops with break and continue, a specialized function on lists of other lengths):
+found the specialized copy adding a frame with line 0 to backtraces (the dispatch now comes before
+the function's frame). 4: 1,000 random range-proof programs (scratch generator: carried variables in
+masks and mods, affine indexes, literals near the limits; versioned vs `VU_NO_VERSIONING=1`) and
+run_loops seeds 0-1299: found nothing. All targeted tests (845), the profile (12) and debug (37)
+suites pass on this Mac; CI on the branch. The compiler's front end on itself: 241 -> 248 ms.
+
+## Round 36: what a function's lists hold
+
+Same machine, measurements and Rust as round 35.
+
+- **Element ranges.** Within a function, a list declared once as `[c, ...] * n` or a literal of Int
+  literals, whose every later write (`xs[i] = e`, `xs.push(e)`) has a range known without boxes,
+  holds only values in the hull of those ranges (passing it with `&`, reassigning it, `for var`,
+  compound writes or other changing methods give that up). Reads of it then have that range: a sum
+  over it is checked once before the loop (vaccum, which now also follows lets and products by a
+  literal), and arithmetic on its elements gets range proofs. `x % m` with m known nonzero is in
+  (-|m|, |m|) whatever x is. Int-list sums: 2.05G -> 1.03G instructions, 0.14 s -> 0.11 s (Rust
+  1.03G, 0.11 s).
+- **Length specialization from variables.** A struct-list literal given to a variable
+  (`var qs = [Q(...), ...]`) counts as a length of its type, as returned literals did.
+
+Looked at and not done: range proofs for while loops (flow-sensitive joins, narrowing by the loop's
+condition). The measured while loops don't need them: Collatz's `3 * x + 1` is unbounded, trial
+division's `d * d <= p` isn't a comparison the narrowing reads, and fannkuch's `lo += 1` / `hi -= 1`
+checks are already removed by clang (removing them by hand changed nothing). Edit distance's
+`prev[j] + 1`: the rows are written with values that grow by one a row, which needs an induction
+across loops, not a range of what is written.
+
+Attack rounds. 1: targeted 974 (sums and products over lists with known element ranges; lists
+written through &, with unknown pushes, or for var keeping their checks), 975 (elements known to be
+below 2^62 whose sum still overflows): found nothing. 2: 976 (a length-specialized function on
+longer, shorter and emptied lists): found nothing. All targeted tests (847 before 976), run_loops
+seeds 1300-1599 and 200 random range-proof programs pass.
+
+### Length copies' loops unrolled whole (clang)
+
+After speed-codegen's length specialization (a copy of advance where the list's length is the
+constant 5), its loops get `VU_UNROLL_LEN(5)`: `#pragma clang loop unroll_count(5)` with clang,
+nothing with gcc. Inside such a copy (g.const_len set), every non-par range loop with a body of at
+most 200 nodes gets it; a loop over the list has at most L passes, so clang unrolls it whole once the
+constant is propagated. n-body 50M (macOS, Apple clang 21, instructions, median of 3): 15.17 ->
+8.62 G (-43.2%), 1.85 -> 1.24 s; Rust with LTO 8.27 G, 1.24 s: the same time. The other five
+unchanged. `-mllvm -slp-threshold=-6` on top: no further change (8.61 G), so there was nothing left
+to get per function. gcc-14 with `#pragma GCC unroll 5` or 8 on the same loops: -2.1% instructions but
+27% slower (2.01 -> 2.55 s), with `-fvect-cost-model=unlimited` too, so gcc gets no pragma
+(VU_UNROLL_LEN can be predefined to try another). Test 973 and 976 (length copies) and the loop tests:
+44 of 44.
+
+(Measured after the merge, not caused by this: mandelbrot is 13.93 G against 13.10 G on speed-build
+before the merge; speed-codegen alone gives 15.12 G; the difference is in the md5 part's loops, whose
+versioning the merge changed.)
+On Linux (CI, n-body 20M, median of 3; perf on ARM64 only) the pragma helps less: clang 18 unrolls
+the copy's loops whole (its remarks say so) but doesn't keep the bodies in registers. ARM64
+(Neoverse-N2): gcc 13 1.50 s (6.52 G), clang 1.13 s (6.58 G), clang with `unroll(full)` 1.13 s
+(6.10 G), clang with `-mllvm -unroll-threshold=1000` 1.03 s (5.80 G); Rust's twin there (no LTO,
+earlier run) 1.09 s (6.00 G). x86-64: gcc 1.45 s, clang 1.21 s, clang with the threshold 0.94 s.
+Optimized builds on Linux stay on gcc (bench-sets: no overall gain from clang), so Linux n-body is
+gcc's 1.45-1.50 s; making clang the compiler for programs with length copies only is the next thing
+to try.
+
+### clang on x86-64: ordered reductions (spectral-norm)
+
+Why clang lost spectral-norm to gcc on x86-64 by 70-111%: it didn't vectorize the inner loop at all
+(scalar vcvtsi2sd and vdivsd; `-fno-vectorize` gave the same time). Its remark: "cannot prove it is
+safe to reorder floating-point operations": the loop adds into one Float, which Vu never lets the C
+compiler reorder. On ARM64 clang vectorizes such a loop anyway, computing the terms in vectors and
+adding them in order (an ordered reduction, which AArch64 enables); x86 doesn't enable it. gcc does it
+on x86 with AVX-512 (vcvtqq2pd and vdivpd on zmm): with `-march=x86-64-v3` (no AVX-512) gcc was as
+slow as clang (0.338 s against 0.200 s). `-mllvm -force-ordered-reductions` asks clang for the same:
+on CI's Xeon 6975P, spectral-norm 4000 0.346 -> 0.210 s (gcc 0.201 s), the same output; n-body,
+mandelbrot, nsieve, fannkuch and binary-trees unchanged (within 1%). vu build passes it to clang on
+x86-64 hosts (`-mprefer-vector-width=256`, `-mno-avx512f` and `-march=x86-64-v3` for clang: no change).
+
+n-body's `-mllvm -unroll-threshold=1000` on ARM64 clang 18 (1.10 -> 1.01 s): against the length copy's
+pragmas it unrolls one more five-pass loop (remark at nbody.vu:58:12); unrolling the time loop in
+main by 2 instead (a pragma) gave nothing (1.10 s). clang has no per-function unroll threshold, so
+scoping it would mean compiling the length copies as their own C file with that flag: not done.
+
+
 ## Round 35: language semantics that let the compiler do less work
 
 What Vu's semantics allow that Rust's make hard, tried one at a time against Rust twins in
@@ -4534,3 +4750,36 @@ for one type's field killed the same-named field of every type (too cautious, fi
 panic inside an inlined closure now names the function the loop is in, not "closure". Touches, in
 the codegen agent's loop code (c4_stmt.vu): `vaccum` (calls `vmark`) and `vrange` (closures, `%`,
 static ranges); call_value inlines where `vmark` marked the call ("@" in plain_idx).
+### gcc or clang on Linux, with speed-design's thread pool
+
+Rerun of bench/cflags_sets.py after merging speed-design (par loops on Vu's own pool, no OpenMP), par
+programs built as vu build builds them (-pthread) and run at 1, 2 and 4 threads, clang on x86 with
+ordered reductions; gcc 13.3 and clang 18.1, median of 5, outputs equal, perf on both runners
+(Neoverse-N2 and Xeon 6975P). The geometric mean of clang's time over gcc's: 0.974 on ARM64 over 36
+programs, 0.970 on x86-64 over 34. The pool removed clang's par-loop collapse: soa_par at 4 threads
+-3.2% (ARM) and -4.7% (x86) against +129% and +683% with OpenMP; spectral-norm and par_map within 3%
+either way. clang still loses every recursive allocation program by 40-58% (binary-trees, bt, btp,
+llist: its 18.1 doesn't inline the recursion, and the drop twins don't help it) and mandelbrot on x86 at
+one thread (+33%); it wins n-body (-25% / -13%), csv (-18% / -22%), hof2 (-36% / -23%), soa2 and soa3
+(-35% / -17%), strbuild2 (-29% / -35%), grid (-18% / -49%), rays (-17%). A 3% mean with 40-50%
+losses on the allocation benchmarks: gcc stays the default on Linux, on both machines.
+
+### gcc and n-body's length copy (measured, nothing changed)
+
+gcc-14 (macOS ARM64, Vu's n-body C, 50M steps, instructions): 16.57 G, 1.94-1.99 s. Full peeling made
+bigger (`--param=max-completely-peeled-insns=2000 --param=max-completely-peel-times=16`, with or
+without `-funroll-loops`): 15.72 G but 2.47 s, the same as `#pragma GCC unroll` (-2.1%, 27% slower).
+`-fopt-info-loop-all`: gcc peels the j loops whose pass count it knows (3 and 4) but not the i loop
+around them ("inner-loop count not invariant"), and SLP vectorizes only pieces ("unsupported grouped
+load", "more than one data ref"); main's time loop is "multiple nested loops". The bodies stay in memory
+between steps: with the copy called directly (no length test in the loop) the same 16.57 G. Plain C
+written by hand (an array of structs on the heap or the stack) does no better with gcc-14: 15.31-15.56 G,
+1.70-1.77 s, against clang's 15.16 G before unrolling. So an optimize attribute can't get gcc there:
+no setting made it keep the five bodies in registers.
+
+The other way, by hand: the program built by gcc, but the length copy (fn_advance__len) in its own C
+file built by clang, linked together: 1.94 -> 1.55 s, 16.57 -> 13.57 G (clang for everything: 1.18 s,
+8.61 G; the copy is then called once a step instead of being inlined into main's loop, so the bodies
+are loaded and stored once a step). It works, but it needs both compilers and a split build that picks
+the C compiler per part; not built.
+

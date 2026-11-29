@@ -1177,6 +1177,15 @@ VU_G VU_TL int64_t vu_njobs, vu_capjobs;
 VU_G VU_TL int vu_draining;
 /* Shallow nesting is freed by direct calls (fast); past this depth the to-do list takes over. */
 #define VU_MAX_DROP_DEPTH 1000
+/* A loop in a copy of a function for a list's one length L: unrolled L times by clang, which then
+   unrolls it whole (n-body: 15.2 -> 8.6 G instructions). Not by gcc: n-body was 27% slower with it. */
+#define VU_PRAGMA_(x) _Pragma(#x)
+#if defined(VU_UNROLL_LEN)
+#elif defined(__clang__)
+#define VU_UNROLL_LEN(n) VU_PRAGMA_(clang loop unroll_count(n))
+#else
+#define VU_UNROLL_LEN(n)
+#endif
 VU_G VU_TL int vu_drop_depth;
 /* The drops the compiler writes (tree nodes, lists of owned values, interface values) measure their
    nesting by the stack instead of counting it: the outermost one notes where the stack may go down to

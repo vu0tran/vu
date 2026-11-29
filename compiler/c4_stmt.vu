@@ -1564,6 +1564,14 @@ fn s_range(var g: G, n: Node) -> Bool:
       # that inlines a call taking a local's address reported a stack-use-after-scope that isn't one:
       # targeted 148 on Linux x86-64, with the map lookup's probe slot)
       if trips >= 2 and trips <= 16 and node_count(body, 0) <= 60: header = "VU_UNROLL16 " + header
+    elif g.const_len.len > 0 and node_count(body, 0) <= 200:
+      # in a copy for a list's one length L (length specialization): a loop over that list has at most
+      # L passes, known to the C compiler once it propagates the constant, so unrolling it L times
+      # unrolls it whole (another small loop is unrolled L times, which costs only its size). clang
+      # only (VU_UNROLL_LEN in the runtime): n-body 15.2 -> 8.6 G with clang; gcc's was 27% slower.
+      var lv = 2
+      for _, v in g.const_len: lv = max(lv, v)
+      header = "VU_UNROLL_LEN({lv}) " + header
     let fl = push_fusable(g, n)
     if fl != "" and not n.flag and step == "1":
       # for i in a..b: xs.push(e), xs not otherwise named: room for every element made once, and each
