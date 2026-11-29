@@ -4005,7 +4005,8 @@ fn coerce(g: G, code: Str, t: Str, expect: Str, line: Int) -> CT:
 # An owned value (code, of type t) moved to the heap as a value of interface i.
 fn box_iface(g: G, code: Str, t: Str, i: Str) -> Str:
   let c = ct(g, t)
-  return "({{ " + c + " *_vb = (" + c + " *)vu_malloc(sizeof(" + c + ")); *_vb = " + code + "; (" + mg(g, i) + "){{(void *)_vb, &" + vt_name(g, i, t) + "}}; }})"
+  # (from the runtime's free lists by size, as lists' buffers are; the type's drop in the table gives it back)
+  return "({{ " + c + " *_vb = (" + c + " *)vu_lalloc(VU_DYNSZ(" + c + ")); *_vb = " + code + "; (" + mg(g, i) + "){{(void *)_vb, &" + vt_name(g, i, t) + "}}; }})"
 
 # Read e without taking ownership (the first half of with_borrow).
 fn bw_begin(var g: G, e: Node, expect: Str) -> Bw:
@@ -10088,7 +10089,7 @@ fn iface_code(g: G, i: Str) -> [Str]:
     let tc = ct(g, t)
     var dbody = "(void)p;"
     if not is_copy(g, t): dbody = drop_code(g, t, "(*(" + tc + " *)p)")
-    out.push("static void " + vn + "_drop(void *p) {{ " + dbody + " }}")
+    out.push("static void " + vn + "_drop(void *p) {{ " + dbody + " vu_lfree(p, VU_DYNSZ(" + tc + ")); }}")
     var entries = [vn + "_drop"]
     let ikey = i + "|" + t
     let fnames = copy_strs(g.impls[ikey])
@@ -10112,7 +10113,7 @@ fn iface_code(g: G, i: Str) -> [Str]:
       entries.push(vn + "_f{k}")
     out.push("__attribute__((unused)) static const VT_" + im + " " + vn + " = {{ " + join(entries, ", ") + " }};")
   # (past a depth, through the runtime's to-do list, so a long chain of them can't overflow the stack)
-  out.push("static void vu_freedyn_" + im + "(void *v, int64_t vt) {{ ((const VT_" + im + " *)(intptr_t)vt)->drop(v); free(v); }}")
+  out.push("static void vu_freedyn_" + im + "(void *v, int64_t vt) {{ ((const VT_" + im + " *)(intptr_t)vt)->drop(v); }}")
   out.push("static void drop_" + im + "(" + im + " *p) {{ void *v = p->p; if (!v) return; p->p = NULL; int64_t vt = (int64_t)(intptr_t)p->vt; VU_NEST(vu_freedyn_" + im + "(v, vt), vu_freedyn_" + im + ", v, vt); }}")
   return out
 
@@ -14142,6 +14143,9 @@ fn rt_runtime() -> Str:
   s += "#endif\n"
   s += "    free(p);\n"
   s += "}}\n"
+  s += "/* An interface value's payload of type T: a buffer of its size rounded up to 8 bytes, which the free\n"
+  s += "   lists above keep (a value's drop, in its type's table, frees it with vu_lfree). */\n"
+  s += "#define VU_DYNSZ(T) ((sizeof(T) + 7) & ~(size_t)7)\n"
   s += "/* A buffer of nb bytes in place of p (ob bytes, used of them in use, kept): realloc when neither is\n"
   s += "   a size the free lists keep. */\n"
   s += "static void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {{\n"

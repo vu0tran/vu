@@ -654,6 +654,9 @@ __attribute__((noinline)) static void vu_lfree(void *p, size_t b) {
 #endif
     free(p);
 }
+/* An interface value's payload of type T: a buffer of its size rounded up to 8 bytes, which the free
+   lists above keep (a value's drop, in its type's table, frees it with vu_lfree). */
+#define VU_DYNSZ(T) ((sizeof(T) + 7) & ~(size_t)7)
 /* A buffer of nb bytes in place of p (ob bytes, used of them in use, kept): realloc when neither is
    a size the free lists keep. */
 static void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {

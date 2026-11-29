@@ -275,7 +275,8 @@ fn coerce(g: G, code: Str, t: Str, expect: Str, line: Int) -> CT:
 # An owned value (code, of type t) moved to the heap as a value of interface i.
 fn box_iface(g: G, code: Str, t: Str, i: Str) -> Str:
   let c = ct(g, t)
-  return "({{ " + c + " *_vb = (" + c + " *)vu_malloc(sizeof(" + c + ")); *_vb = " + code + "; (" + mg(g, i) + "){{(void *)_vb, &" + vt_name(g, i, t) + "}}; }})"
+  # (from the runtime's free lists by size, as lists' buffers are; the type's drop in the table gives it back)
+  return "({{ " + c + " *_vb = (" + c + " *)vu_lalloc(VU_DYNSZ(" + c + ")); *_vb = " + code + "; (" + mg(g, i) + "){{(void *)_vb, &" + vt_name(g, i, t) + "}}; }})"
 
 # Read e without taking ownership (the first half of with_borrow).
 fn bw_begin(var g: G, e: Node, expect: Str) -> Bw:

@@ -11,7 +11,7 @@ VU=${VU:-../../vu}
 N=${N:-5}
 OUT=${OUT:-$(mktemp -d)}
 mkdir -p "$OUT"
-names=("$@"); [ ${#names[@]} -eq 0 ] && names=(bt bst expr llist recs grid points rows memo)
+names=("$@"); [ ${#names[@]} -eq 0 ] && names=(bt bst expr llist recs grid points rows memo shapes)
 for b in "${names[@]}"; do
   case $b in
     bt) args="18" ;;
@@ -23,6 +23,7 @@ for b in "${names[@]}"; do
     points) args="1000000 30" ;;
     rows) args="2000000 20" ;;
     memo) args="3000000" ;;
+    shapes) args="100000 40" ;;
     *) echo "unknown benchmark $b"; exit 1 ;;
   esac
   $VU build $b.vu -o "$OUT/${b}_vu" || exit 1

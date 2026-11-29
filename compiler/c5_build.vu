@@ -512,7 +512,7 @@ fn iface_code(g: G, i: Str) -> [Str]:
     let tc = ct(g, t)
     var dbody = "(void)p;"
     if not is_copy(g, t): dbody = drop_code(g, t, "(*(" + tc + " *)p)")
-    out.push("static void " + vn + "_drop(void *p) {{ " + dbody + " }}")
+    out.push("static void " + vn + "_drop(void *p) {{ " + dbody + " vu_lfree(p, VU_DYNSZ(" + tc + ")); }}")
     var entries = [vn + "_drop"]
     let ikey = i + "|" + t
     let fnames = copy_strs(g.impls[ikey])
@@ -536,7 +536,7 @@ fn iface_code(g: G, i: Str) -> [Str]:
       entries.push(vn + "_f{k}")
     out.push("__attribute__((unused)) static const VT_" + im + " " + vn + " = {{ " + join(entries, ", ") + " }};")
   # (past a depth, through the runtime's to-do list, so a long chain of them can't overflow the stack)
-  out.push("static void vu_freedyn_" + im + "(void *v, int64_t vt) {{ ((const VT_" + im + " *)(intptr_t)vt)->drop(v); free(v); }}")
+  out.push("static void vu_freedyn_" + im + "(void *v, int64_t vt) {{ ((const VT_" + im + " *)(intptr_t)vt)->drop(v); }}")
   out.push("static void drop_" + im + "(" + im + " *p) {{ void *v = p->p; if (!v) return; p->p = NULL; int64_t vt = (int64_t)(intptr_t)p->vt; VU_NEST(vu_freedyn_" + im + "(v, vt), vu_freedyn_" + im + ", v, vt); }}")
   return out
 

@@ -1,0 +1,47 @@
+# Interface values: a list of shapes of several types (each on the heap), built, scaled and summed, again and again.
+interface Shape:
+  fn area(s: Self) -> Float
+  fn grow(var s: Self, k: Float)
+
+type Circle:
+  r: Float
+
+type Rect:
+  w, h: Float
+
+type Tri:
+  a, b, c: Float
+
+impl Shape for Circle:
+  fn area(c: Circle) -> Float:
+    return 3.0 * c.r * c.r
+  fn grow(var c: Circle, k: Float):
+    c.r *= k
+
+impl Shape for Rect:
+  fn area(r: Rect) -> Float:
+    return r.w * r.h
+  fn grow(var r: Rect, k: Float):
+    r.w *= k
+    r.h *= k
+
+impl Shape for Tri:
+  fn area(t: Tri) -> Float:
+    return (t.a + t.b + t.c) * 0.25
+  fn grow(var t: Tri, k: Float):
+    t.a *= k
+
+fn main():
+  let n = arg(1, 100000)
+  let rounds = arg(2, 40)
+  var total = 0.0
+  for r in 0..rounds:
+    var shapes: [Shape] = []
+    for i in 0..n:
+      let k = (i * 7 + r) % 3
+      if k == 0: shapes.push(Circle(float(i % 10)))
+      elif k == 1: shapes.push(Rect(float(i % 5), 2.0))
+      else: shapes.push(Tri(1.0, 2.0, float(i % 3)))
+    for var s in shapes: grow(&s, 1.5)
+    for s in shapes: total += area(s)
+  print("{total:.1}")
