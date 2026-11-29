@@ -2123,6 +2123,7 @@ type G:
   nc_fns: [NcFn] = []          # copies of functions with some arithmetic unchecked (fn_<name>__nc<n>)
   nc_keys: {Str: Int} = {}     # function and its arguments' ranges -> its copy in nc_fns
   const_ival: {Str: Int} = {}  # const NAME = <Int literal>: its value
+  mag_acc: {Int: Str} = {}     # sums in a tried loop: assignment node -> its largest-term variable
   str_consts: {Str: Node} = {} # const NAME = "text": the literal it stands for, inlined where it's used
   # vu check --checks: the checks left on every pass of each loop (rep_check, in c4_stmt.vu)
   rep_on: Bool = false
@@ -8377,6 +8378,12 @@ fn s_assign(var g: G, n: Node) -> Bool:
     # an accumulator the loop around it checked once (see vaccum)
     let sv = n32_wrap(&g, p, "*" + pp + " " + op + " " + tv, n.line)
     emit(&g, "{{ " + vty + " " + tv + " = " + c.code + "; " + ty + " *" + pp + " = &" + p.code + "; *" + pp + " = " + sv + "; }}")
+  elif fname != "" and p.ty == "Int" and p.n32 == "" and g.spec and n.id in g.mag_acc and (op == "+" or op == "-"):
+    # a sum in a tried loop (see vcopies): added without a check, its largest term kept (an OR of the
+    # terms' sizes, one instruction less, measured slower: the loop around it vectorized worse)
+    let mx = g.mag_acc[n.id] + ""
+    let av = tmp(&g)
+    emit(&g, "{{ " + vty + " " + tv + " = " + c.code + "; " + ty + " *" + pp + " = &" + p.code + "; *" + pp + " = (int64_t)((uint64_t)*" + pp + " " + op + " (uint64_t)" + tv + "); uint64_t " + av + " = " + tv + " < 0 ? 0 - (uint64_t)" + tv + " : (uint64_t)" + tv + "; " + mx + " = " + av + " > " + mx + " ? " + av + " : " + mx + "; }}")
   elif fname != "":
     var cur = "*" + pp
     if p.n32 != "": cur = "(int64_t)*" + pp
@@ -9817,12 +9824,12 @@ fn versioned(var g: G, n: Node, header: Str, cn: Str, ta: Str, tb: Str, step: St
   vaffine(g, n, ta, tb, step, s, &plan)
   rprove(&g, n, ta, tb, s, &plan)
   for id, c in plan.always: g.plain_idx[id] = c + ""
-  let d = vcopies(&g, n, header, cn, before, plan, &lp)
+  let d = vcopies(&g, n, header, cn, before, plan, s, ta, tb, &lp)
   for id, _ in plan.always: g.plain_idx.remove(id)
   return d
 
 # versioned's copies of loop n, for plan
-fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, var lp: Loop) -> Bool:
+fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s: VScan, ta: Str, tb: Str, var lp: Loop) -> Bool:
   if g.spec:
     # part of a tried copy: a failed hoisting check is a failure like any other, and so is one
     # recorded before the loop (its bounds may be garbage then)
@@ -9838,10 +9845,24 @@ fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, v
   env[n.name] = "Int"
   var spec = vf_body(g, n.kids[n.kids.len - 1], &env, &sets, "", true)
   # Deferred checks on an Int carried from pass to pass (s += x) can't be vectorized (the flag depends
-  # on each partial sum), and unvectorized they cost more than checks that stop: such loops aren't tried.
+  # on each partial sum), and unvectorized they cost more than checks that stop. An Int changed only by
+  # += and -= (once or more a pass, not in an inner loop) is a sum instead: its tried copy adds without
+  # checks and keeps the largest |term| (vu_vf_mx), and no partial sum can have overflowed when
+  # |start| + terms * largest fits in an Int (checked after the loop; a failure reruns it checked).
+  # Other Ints assigned keep the loop from being tried.
+  var mags: {Str: Int} = {}
+  # (only in an innermost loop: an inner loop's own sums would be tried with per-pass checks)
+  let inner = has_loop(n.kids[n.kids.len - 1])
   for name, _ in sets:
     let v = lookup(g, name)
-    if v >= 0 and g.vars[v].ty == "Int": spec = false
+    if v >= 0 and g.vars[v].ty == "Int":
+      var k = 0
+      for a in s.accs:
+        if a.name == name:
+          if (a.op == "+=" or a.op == "-=") and a.depth == 0: k += 1
+          else: k = 1000
+      if inner or k == 0 or k > 8 or name in s.refd or name in s.decl or name == n.name: spec = false
+      else: mags[name] = k
   if not spec and plan.pre == "": return loop_copy(&g, n, header, cn, "", &lp)
   g.vdepth += 1
   if spec:
@@ -9861,6 +9882,28 @@ fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, v
       svs.push(sv)
     var cond = "!__atomic_load_n(&" + bad + ", __ATOMIC_RELAXED)"
     if plan.pre != "": cond = "(" + plan.pre + ") && " + cond
+    var trips = "(" + ta + " < " + tb + " ? (__int128)" + tb + " - " + ta + " : (__int128)0)"
+    if n.flag: trips = "(" + ta + " <= " + tb + " ? (__int128)" + tb + " - " + ta + " + 1 : (__int128)0)"
+    var mxs: [Str] = []
+    var mchecks: [Str] = []
+    for name, k in mags:
+      var tracked = false
+      for a in s.accs:
+        if a.name == name and not (a.id in plan.ids):
+          tracked = true
+      if not tracked: continue
+      let mx = "vu_vf_mx{g.nvf}_{mxs.len}"
+      emit(&g, "uint64_t " + mx + " = 0;")
+      mxs.push(mx)
+      for a in s.accs:
+        if a.name == name and not (a.id in plan.ids): g.mag_acc[a.id] = mx
+      # (from the value saved before the loop)
+      let lvn = var_lv(g, lookup(g, name))
+      var x0 = ""
+      for j in 0..lvs.len:
+        if lvs[j] == lvn: x0 = "(__int128)" + svs[j]
+      mchecks.push("(" + x0 + " < 0 ? -" + x0 + " : " + x0 + ") + (__int128){k} * " + trips + " * (__int128)" + mx + " > (__int128)INT64_MAX")
+    if mxs.len > 0: cond = "(" + trips + " <= ((__int128)1 << 40)) && " + cond
     open(&g, "if (" + cond + ") {{")
     let mark = g.lines.len
     g.spec = true
@@ -9870,6 +9913,10 @@ fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, v
     plain_off(&g, plan)
     g.spec = false
     g.spec_flag = ""
+    for name, _ in mags:
+      for a in s.accs:
+        if a.name == name: g.mag_acc.remove(a.id)
+    for c in mchecks: emit(&g, "if (" + c + ") " + fv + " = 1;")
     # (a copy with nothing deferred is no faster than the checked one)
     let clean = spec_clean(g.lines, mark) > 0
     emit(&g, "if (" + fv + ") __atomic_store_n(&" + bad + ", 1, __ATOMIC_RELAXED);")
@@ -9906,6 +9953,13 @@ fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, v
     close(&g)
   g.vdepth -= 1
   return div
+
+# Whether e holds a loop.
+fn has_loop(e: Node) -> Bool:
+  if e.k == "range" or e.k == "while" or e.k == "each": return true
+  for k in e.kids:
+    if has_loop(k): return true
+  return false
 
 # Whether the C lines from `from` on stop at nothing and call nothing but the deferred checks, math and
 # tried copies of functions (a tried copy must never stop the program or do anything that shows): how

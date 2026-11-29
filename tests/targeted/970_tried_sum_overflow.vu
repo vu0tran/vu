@@ -1,0 +1,11 @@
+# attack: a sum whose partial value overflows though the total would wrap back into range: the tried copy must not hide it, the checked rerun stops at the overflow
+# expect: panic integer overflow
+fn main():
+  let xs = [9223372036854775807, 1, -1, 5]
+  var s = 0
+  for i in 0..2:
+    s += xs[i + 2]
+  print("{s}")
+  for i in 0..xs.len:
+    s += xs[i]
+  print("unreachable {s}")
