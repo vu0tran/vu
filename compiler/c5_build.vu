@@ -2557,13 +2557,18 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   # part 0, instead of parsed by each
   let cc0 = cflags[0][find_last(cflags[0], "/") + 1..cflags[0].len]
   var pch = ""
-  if cc0.find("clang", 0) >= 0 and parts.len > 0:
+  # (macOS's cc is clang too: an optimized split build of vtsc took 7% less CPU time with the header)
+  let is_clang = cc0.find("clang", 0) >= 0 or (cc0 == "cc" and fs.exists("/System/Library/CoreServices/SystemVersion.plist"))
+  if is_clang and parts.len > 0:
     pch = slot + "/head-" + hkey[0..24] + ".pch"
     if not fs.exists(pch):
       # (the header stays next to it: clang checks the file a precompiled header was made from)
       let ph = slot + "/head-" + hkey[0..24] + ".h"
       fs.write(ph, head) else 0
-      var pc = copy_strs(cflags)
+      # (without libraries: macOS's OpenMP flags name -lomp, which clang would take as a second input)
+      var pc: [Str] = []
+      for a in cflags:
+        if not a.startswith("-l") and not a.startswith("-L"): pc.push(a + "")
       for a in ["-DVU_PART", "-x", "c-header", ph, "-o", pch + "." + tag]: pc.push(a)
       if (os.run(pc) else 1) == 0: fs.rename(pch + "." + tag, pch) else 0
       else:
@@ -3192,7 +3197,8 @@ fn main(fs: Fs, os: Os):
   exit(0)
 
 # vu build --pgo ARGS: profile-guided optimization. The program is built with counters, run once per
-# --pgo with those arguments (through sh, in the current folder, its standard output discarded), and
+# --pgo with those arguments (through sh, in the current folder, its standard output discarded and its
+# input empty unless the arguments redirect them), and
 # built again with what the runs counted: which branches go which way, which calls and loops are hot.
 # The C is the same, so the program does exactly what it did; only the C compiler's choices change.
 # (gcc: -fprofile-partial-training keeps the code the runs didn't reach optimized as usual.)
@@ -3230,7 +3236,7 @@ fn pgo_build(fs: Fs, os: Os, argl: [Str], cfile: Str, out: Str, work: Str, runs:
   for r in runs:
     if why != "": break
     # (an exit status the program gives, 1 for a linter's findings, is fine; not found or a signal isn't)
-    let rc = os.run(["sh", "-c", "LLVM_PROFILE_FILE=" + shq(pdir + "/vu-%m.profraw") + " \"$0\" > /dev/null " + r, bin + ""]) else 127
+    let rc = os.run(["sh", "-c", "LLVM_PROFILE_FILE=" + shq(pdir + "/vu-%m.profraw") + " \"$0\" > /dev/null < /dev/null " + r, bin + ""]) else 127
     if rc >= 126: why = "the training run --pgo \"" + r + "\" failed (exit status {rc})"
   if why == "":
     # (gcc puts its profile in a folder named as the program's path, inside pdir, or in pdir with

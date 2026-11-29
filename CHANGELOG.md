@@ -4084,3 +4084,21 @@ run_json 97 (leak checks off), run_mcp 3 x 986 answers, run_mt 37 of 44 (the 7 n
 clang, which Apple's lacks), run_cli 46 of 47 (`--static`), run_tools 30 of 31 (vu-* dirs left in
 a TMPDIR other builds share). bench/'s six against main's compiler: the same output, instructions
 within 1.5%, nsieve 3% fewer. Not run here: the full gate.
+
+### Small loops of a known pass count unrolled whole
+
+A `for i in A..B` with both ends literal, 2 to 16 passes and a body of at most 60 nodes gets
+`_Pragma("GCC unroll 16")` (gcc and clang both read it). clang unrolled mandelbrot's inner
+`for _ in 0..5` by itself but not the outer `for _ in 0..10` around it (it has an early return).
+mandelbrot 8000 (macOS, clang, instructions, median of 3): 15.19 -> 13.09 G (-13.8%; Rust's twin
+14.57 G), 0.504 -> 0.487 s; gcc-14 on the same C -8%; the other five benchmarks unchanged (within
+0.1%); the compiler checking itself -0.3% (4 such loops in its C). Tests 828 (1, 2, 16 and 17
+passes, break, continue, an early return from inside nested ones, a list grown inside, sums near
+the top of the Int range) and 829 (the overflowing pass of an unrolled loop still stops the
+program): pass, sanitizers clean, C audit clean. (Raising clang's unroll threshold to 450 for
+everything did the same for mandelbrot and n-body but made the compiler 2.5% slower.)
+
+Split builds on macOS with the default cc (which is clang) now use the precompiled header, as they
+did only when the compiler's name said clang: an optimized build of vtsc 62.3 -> 57.6 s of CPU time
+(-7.6%, two runs each, fresh part caches; wall 11.9-12.1 -> 12.3-12.5 s on a loaded machine).
+

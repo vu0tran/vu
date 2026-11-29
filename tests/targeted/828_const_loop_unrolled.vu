@@ -1,0 +1,40 @@
+# attack: loops with a pass count known when compiled (unrolled whole by the C compiler): 1, 2, 16 and 17 passes, break, continue, an early return from the middle, nested ones, the loop variable used, a list grown inside, and Int additions near the top of the range
+# expect: output 0 1 120 136 6 25 7 11 15 3 ok
+fn first_over(limit: Int) -> Int:
+  for i in 0..10:
+    for _ in 0..5:
+      if i * i > limit: return i
+  return -1
+
+fn main():
+  var a = 0
+  for i in 0..1: a += i
+  var b = 0
+  for i in 0..2: b += i
+  var c = 0
+  for i in 0..16: c += i
+  var d = 0
+  for i in 0..17: d += i
+  var e = 0
+  for i in 0..10:
+    if i == 4: break
+    e += i
+  var f = 0
+  for i in 0..10:
+    if i % 2 == 0: continue
+    f += i
+  let g = first_over(40)
+  var xs: [Int] = []
+  for i in 0..11: xs.push(i)
+  var n = 0
+  for i in 0..10:
+    for j in 0..5:
+      if j >= i: n += 1
+  var big = 9223372036854775800
+  var hit = 0
+  for i in 0..3:
+    if big < 9223372036854775807:
+      big += 1
+      hit += 1
+  let msg = "ok"
+  print("{a} {b} {c} {d} {e + 0} {f} {g} {xs.len} {n} {hit} " + msg)

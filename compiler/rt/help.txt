@@ -28,7 +28,7 @@ Usage:
       (by function and line, on stderr; all of it in vu-profile.txt, stacks in vu-profile.folded);
       a small function with no loop and no calls is counted in its caller, as if inlined
       --pgo ARGS (repeatable): profile-guided: built with counters, run with ARGS (through sh, in
-      this folder, output discarded), and built again for what those runs did (gcc, or clang with
+      this folder, output discarded, input empty), and built again for what those runs did (gcc, or clang with
       llvm-profdata); the program behaves the same, often faster (the compiler: 16-21% fewer instructions)
       --lib: a shared library (libFILE.so, .dylib on macOS) of the functions marked 'export fn',
       and a C header (FILE.h) declaring them, for C, or Python through ctypes

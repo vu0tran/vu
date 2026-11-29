@@ -79,7 +79,7 @@ if not os.environ.get("NOPGO"):
 # the shipped tools (TOOLS=1): vlint and vjq, plain and profile-guided, with each C compiler, trained
 # as packaging/tools/build.sh trains them
 tools = []
-if os.environ.get("TOOLS"):
+if os.environ.get("TOOLS") == "1":
     for cc in ("gcc", "clang"):
         for pg in ("", "-pgo"):
             t = time.time()
