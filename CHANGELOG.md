@@ -3821,3 +3821,22 @@ written through &, with unknown pushes, or for var keeping their checks), 975 (e
 below 2^62 whose sum still overflows): found nothing. 2: 976 (a length-specialized function on
 longer, shorter and emptied lists): found nothing. All targeted tests (847 before 976), run_loops
 seeds 1300-1599 and 200 random range-proof programs pass.
+
+### Length copies' loops unrolled whole (clang)
+
+After speed-codegen's length specialization (a copy of advance where the list's length is the
+constant 5), its loops get `VU_UNROLL_LEN(5)`: `#pragma clang loop unroll_count(5)` with clang,
+nothing with gcc. Inside such a copy (g.const_len set), every non-par range loop with a body of at
+most 200 nodes gets it; a loop over the list has at most L passes, so clang unrolls it whole once the
+constant is propagated. n-body 50M (macOS, Apple clang 21, instructions, median of 3): 15.17 ->
+8.62 G (-43.2%), 1.85 -> 1.24 s; Rust with LTO 8.27 G, 1.24 s: the same time. The other five
+unchanged. `-mllvm -slp-threshold=-6` on top: no further change (8.61 G), so there was nothing left
+to get per function. gcc-14 with `#pragma GCC unroll 5` or 8 on the same loops: -2.1% instructions but
+27% slower (2.01 -> 2.55 s), with `-fvect-cost-model=unlimited` too, so gcc gets no pragma
+(VU_UNROLL_LEN can be predefined to try another). Test 973 and 976 (length copies) and the loop tests:
+44 of 44.
+
+(Measured after the merge, not caused by this: mandelbrot is 13.93 G against 13.10 G on speed-build
+before the merge; speed-codegen alone gives 15.12 G; the difference is in the md5 part's loops, whose
+versioning the merge changed.)
+

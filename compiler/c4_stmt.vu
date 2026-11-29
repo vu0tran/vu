@@ -1143,6 +1143,14 @@ fn s_range(var g: G, n: Node) -> Bool:
     if not n.flag and step == "1" and n.kids[0].k == "int" and n.kids[1].k == "int":
       let trips = n.kids[1].ival - n.kids[0].ival
       if trips >= 2 and trips <= 16 and node_count(body, 0) <= 60: header = "_Pragma(\"GCC unroll 16\") " + header
+    elif g.const_len.len > 0 and node_count(body, 0) <= 200:
+      # in a copy for a list's one length L (length specialization): a loop over that list has at most
+      # L passes, known to the C compiler once it propagates the constant, so unrolling it L times
+      # unrolls it whole (another small loop is unrolled L times, which costs only its size). clang
+      # only (VU_UNROLL_LEN in the runtime): n-body 15.2 -> 8.6 G with clang; gcc's was 27% slower.
+      var lv = 2
+      for _, v in g.const_len: lv = max(lv, v)
+      header = "VU_UNROLL_LEN({lv}) " + header
     div = versioned(&g, n, header, cn, ta, tb, step, before, &lp)
   close(&g)
   let ends = ends_of(g, div, lp.cont)
