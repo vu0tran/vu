@@ -1,0 +1,14 @@
+import re
+
+# std/re's finditer on one of three patterns; prints the match count and the total matched length.
+fn main(fs: Fs) throws:
+  let text = fs.read(args()[1])?
+  let which = args()[2]
+  var pat = "\\w+@\\w+\\.com"
+  if which == "2": pat = "ERROR [a-z]+"
+  if which == "3": pat = "[0-9]+ ms"
+  let r = re.compile(pat)?
+  let ms = re.finditer(r, text)
+  var tot = 0
+  for m in ms: tot += m.end - m.start
+  print("{ms.len} {tot}")
