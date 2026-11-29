@@ -367,6 +367,12 @@ fn main():
 - Function values can't be compared, printed or converted to JSON. A call through one is an
   indirect C call; a closure's captured variables live in an env (on the stack for a borrowing
   closure, on the heap for an own one).
+- **Known closures are called directly.** When a call passes a closure written right there, a named
+  function, or a `let` bound to one, to a read-only parameter of function type, the compiler makes a
+  copy of the called function for it in which calls through that parameter call the closure's code
+  directly, so the C compiler can inline it (as Rust copies a generic function for each closure's
+  type). The copy passes the parameter on the same way to the functions it calls. Nothing you can
+  observe changes: the value is still passed, and a panic's trace names the function as written.
 
 ## Methods
 

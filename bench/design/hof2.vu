@@ -1,0 +1,41 @@
+type Item:
+  id, price, qty, cat: Int
+
+fn count_if[T](xs: [T], p: fn(T) -> Bool) -> Int:
+  var n = 0
+  for x in xs:
+    if p(x): n += 1
+  return n
+
+fn sum_by[T](xs: [T], f: fn(T) -> Int) -> Int:
+  var s = 0
+  for x in xs:
+    s += f(x)
+  return s
+
+fn best_by[T](xs: [T], better: fn(T, T) -> Bool) -> Int:
+  var b = 0
+  for i in 1..xs.len:
+    if better(xs[i], xs[b]): b = i
+  return b
+
+fn main():
+  let n = arg(1, 200000)
+  let reps = arg(2, 200)
+  var items: [Item] = []
+  var seed = 12345
+  for i in 0..n:
+    seed = seed *% 6364136223846793005 +% 1442695040888963407
+    let r = seed >>> 20
+    items.push(Item(i, r % 1000, (r >> 10) % 50, (r >> 16) % 8))
+  var total = 0
+  for r in 0..reps:
+    let c = r % 8
+    total += count_if(items, fn(it) => it.cat == c)
+    total += count_if(items, fn(it) => it.price > 500 and it.qty < 10)
+    total += sum_by(items, fn(it) => it.price * it.qty) % 1000
+    total += sum_by(items, fn(it) => it.qty) % 1000
+    total += best_by(items, fn(a, b) => a.price * a.qty > b.price * b.qty)
+    total += best_by(items, fn(a, b) => a.qty < b.qty)
+    total = total % 1000000007
+  print("{total}")

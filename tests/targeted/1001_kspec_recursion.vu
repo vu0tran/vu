@@ -1,0 +1,21 @@
+# attack: closure specialization: a closure passed down a recursion (the copy calls itself), a closure that wraps the parameter in a new closure at every level (copies must not multiply without end), and two functions passing new closures to each other
+# expect: output 4950 1023 55 57 31
+fn sum_to(n: Int, f: fn(Int) -> Int) -> Int:
+  if n == 0: return 0
+  return f(n - 1) + sum_to(n - 1, f)
+
+fn nest(n: Int, f: fn(Int) -> Int) -> Int:
+  if n == 0: return f(1)
+  return nest(n - 1, fn(x) => f(x) * 2 + 1)
+
+fn ping(n: Int, f: fn(Int) -> Int) -> Int:
+  if n == 0: return f(0)
+  return pong(n - 1, fn(x) => f(x + 1))
+
+fn pong(n: Int, f: fn(Int) -> Int) -> Int:
+  if n == 0: return f(0)
+  return ping(n - 1, fn(x) => f(x) + 1)
+
+fn main():
+  let k = 1
+  print("{sum_to(100, fn(i) => i * k)} {nest(9, fn(x) => x)} {sum_to(11, fn(i) => i)} {ping(50, fn(x) => x + 7)} {pong(30, fn(x) => x + 1)}")

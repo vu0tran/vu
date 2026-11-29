@@ -2090,6 +2090,13 @@ type G:
   lam_caps: {Int: [Int]} = {} # closure node id -> the variables a borrowing closure points to
   lam_names: [Str] = []     # the nested functions being generated, innermost last ("" for a closure)
   thunks: [Str] = []        # named functions used as values: each gets vu_th_<name>
+  # closure specialization (kspec, in c3b_calls.vu): copies of a function for the C functions known to
+  # be passed to its read-only function parameters
+  kspecs: {Str: Str} = {}   # "name|i=sym|..." -> the copy (name__K<n>)
+  kbase: {Str: Str} = {}    # copy -> the function it copies
+  kbind: {Str: [Str]} = {}  # copy -> "param=sym" for each known parameter
+  known: {Int: Str} = {}    # variable index -> the C function it's known to hold (in the function being generated)
+  cur_kbase: Str = ""       # the function whose copy is being generated, or ""
   # interfaces: each implementing function is an ordinary function named <interface fn>__impl__<type's
   # mg> (geo__area__impl__S_Circle); a value of the interface's type is a D_<name>: the value on the heap and the
   # table of its type's functions (VT_<name>)
@@ -5407,6 +5414,9 @@ fn call_value(var g: G, e: Node, allow_throw: Bool) -> CT:
     swap(&pre2, &a.pre)
     if fk == "fn": a.post.push("vu_fn_drop(&" + tv + ");")
     code = tv
+  # a parameter known to hold one C function (see kspec): the call names it, with the value's env
+  if f.k == "name" and r.p.ok and r.p.root in g.known and code == g.vars[r.p.root].cname:
+    code = "((vu_fn){{(void (*)(void))" + g.known[r.p.root] + ", " + code + ".env, NULL}})"
   var all = [code]
   for c in a.codes: all.push(c + "")
   return wrap(&g, a.pre, "vu_call_" + mg(g, owned_fn(r.ty)) + "(" + join(all, ", ") + ")", a.post, rt)
@@ -6453,7 +6463,81 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
     if g.par_on: ck = "vu_ffi_here("
     else: g.ffi_ck += 1
     return wrap(&g, pre, "(" + ck + g.extern_where[name] + "), fn_" + name + "(" + join(codes, ", ") + "))", post, ret)
+  let ks = kspec(&g, name, params, codes, pre)
+  if ks != "": return wrap(&g, pre, "fn_" + ks + "(" + join(codes, ", ") + ")", post, ret)
   return wrap(&g, pre, "fn_" + name + "(" + join(codes, ", ") + ")", post, ret)
+
+# Closure specialization. A call that passes a known C function to a read-only parameter of function
+# type (a closure written in the call, a named function, a `let` bound to one, or such a parameter of
+# the copy being generated) calls a copy of the function made for it, name__K<n>, in which a call
+# through that parameter names the known function, so the C compiler can inline it, as Rust's
+# compiler does by making a copy of a generic function for each closure's type. The value is passed
+# as before (its env is what the known function reads), so nothing else about the parameter changes.
+# Copies of a function aren't made from inside a copy of the same function (closures written in its
+# body are new in each copy, which would make copies without end), and there are at most 400.
+fn kspec(var g: G, name: Str, params: [Param], codes: [Str], pre: [Str]) -> Str:
+  if not (name in g.fns) or name == "main" or g.spec or g.index_on: return ""
+  var key = ""
+  var binds: [Str] = []
+  for i in 0..params.len:
+    if i >= codes.len: break
+    let pa = params[i]
+    if pa.is_var or pa.is_own or pa.is_const: continue
+    let k = tkind(g, pa.ty)
+    if k != "fn" and k != "lfn": continue
+    let sym = known_sym(g, codes[i], pre)
+    if sym == "": continue
+    key += "|{i}=" + sym
+    binds.push(pa.name + "=" + sym)
+  if key == "": return ""
+  let full = name + key
+  if full in g.kspecs: return g.kspecs[full] + ""
+  if g.cur_kbase == name or g.kspecs.len >= 400: return ""
+  let ks = name + "__K{g.kspecs.len + 1}"
+  g.kspecs[full] = ks + ""
+  g.kbase[ks] = name + ""
+  g.kbind[ks] = binds
+  let nf = FnInfo(copy_params(g.fns[name].params), g.fns[name].ret + "", g.fns[name].fails, g.fns[name].line, g.fns[name].item)
+  g.fns[ks] = nf
+  if name in g.fn_err: g.fn_err[ks] = g.fn_err[name] + ""
+  if name in g.fn_inst:
+    g.fn_inst[ks] = Inst(g.fn_inst[name].tmpl + "", copy_strs(g.fn_inst[name].args))
+    g.inst_line[ks] = g.inst_line.get(name, 0)
+  g.fn_queue.push(ks + "")
+  return ks
+
+# The C function a function value's code is known to hold, or "": a closure or named function written
+# there, a temporary in pre holding one, or a variable known to hold one.
+fn known_sym(g: G, code: Str, pre: [Str]) -> Str:
+  var c = code
+  let head = "vu_fn " + code + " = "
+  for p in pre:
+    if starts_with(p, head) and ends_with(p, ";"):
+      c = p[head.len..p.len - 1]
+      break
+  for v, sym in g.known:
+    if c == g.vars[v].cname and lookup(g, g.vars[v].name) == v: return sym + ""
+  return fn_sym(c)
+
+# The C function in a function value's code: ((vu_fn){(void (*)(void))SYM, env, drop}) as lambda_code
+# and fn_value write it, or an own closure's ({ ...; (vu_fn){(void (*)(void))SYM, ...}; }).
+fn fn_sym(c: Str) -> Str:
+  let mark = "(vu_fn){{(void (*)(void))"
+  var at = -1
+  if starts_with(c, "((vu_fn){{"): at = 1
+  elif starts_with(c, "({{ vu_env") and ends_with(c, "}}; }})"):
+    var i = find_sub(c, mark, 0)
+    while i >= 0:
+      at = i
+      i = find_sub(c, mark, i + 1)
+  if at < 0 or find_sub(c, mark, at) != at: return ""
+  var j = at + mark.len
+  let s0 = j
+  while j < c.len and is_name_char(c[j]): j += 1
+  if j >= c.len or c[j] != ',': return ""
+  let sym = c[s0..j]
+  if not (starts_with(sym, "vu_lam") or starts_with(sym, "vu_th_")): return ""
+  return sym
 
 # ---- built-ins
 
@@ -8095,6 +8179,8 @@ fn s_fnstmt(var g: G, n: Node) -> Bool:
   let v = new_var(&g, lam.name, c.ty, cname, "local", false, false, n.line)
   declare(&g, v)
   emit(&g, "vu_fn " + cname + " = " + c.code + ";")
+  let sym = fn_sym(c.code)
+  if sym != "": g.known[v] = sym   # (calls through it, and calls passing it, name the function: kspec)
   freeze_caps(&g, lam, n.line)
   return false
 
@@ -8114,6 +8200,9 @@ fn s_let(var g: G, n: Node) -> Bool:
     let lv = new_var(&g, n.name, lc.ty, lname, "local", n.flag, false, n.line)
     declare(&g, lv)
     emit(&g, ct(g, lc.ty) + " " + lname + " = " + lc.code + ";")
+    if not n.flag:
+      let sym = fn_sym(lc.code)
+      if sym != "": g.known[lv] = sym   # (see kspec)
     freeze_caps(&g, e, n.line)
     return false
   if e.k == "slice":
@@ -9794,7 +9883,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.ind = 1
   g.src_line = node.line   # the function's own setup and cleanup belong to its 'fn' line
   # its module's prefix (geo__ for geo__area): a local named like one of the module's types is rejected
-  g.prefix = module_prefix(name)
+  g.prefix = module_prefix(g.kbase.get(name, name))
   g.scopes = []
   push_scope(&g, false)
   g.loops = []
@@ -9807,6 +9896,11 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   else: g.rett = ret + ""
   var cps: [Str] = []
   g.const_vars = {}
+  g.known = {}
+  g.cur_kbase = g.kbase.get(name, "")
+  if g.cur_kbase != "": g.rep_mute += 1   # (vu check --checks reports the function once)
+  var kb: [Str] = []
+  if name in g.kbind: kb = copy_strs(g.kbind[name])
   for pa in params:
     let cn = "v_" + pa.name
     var ptr = false
@@ -9828,6 +9922,9 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     let v = new_var(&g, pa.name, pa.ty, cn, "param", pa.is_var, ptr, pa.line)
     declare(&g, v)
     if pa.is_const: g.const_vars[lookup(g, pa.name)] = true
+    for b in kb:
+      let eq = find_byte(b, '=', 0)
+      if b[0..eq] == pa.name: g.known[lookup(g, pa.name)] = b[eq + 1..b.len]
   var sig = ""
   if g.is_main:
     sig = "static int vu_main(void)"
@@ -9836,7 +9933,9 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     var plist = join(cps, ", ")
     if plist == "": plist = "void"
     sig = "static " + ct(g, g.rett) + " fn_" + name + "(" + plist + ")"
-  emit(&g, "VU_ENTER(" + cstr(disp(name)) + ");")
+  var dname = name + ""
+  if g.cur_kbase != "": dname = g.cur_kbase + ""
+  emit(&g, "VU_ENTER(" + cstr(disp(dname)) + ");")
   let div = stmts(&g, node.kids[1])
   if not div:
     if ret != "~void": err(g, node.line, "function '" + disp(name) + "' must end with a return (it returns " + tn(ret) + ")")
@@ -9844,6 +9943,9 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     if g.is_main: emit(&g, "return 0;")
     elif g.fails: emit(&g, "return (" + ct(g, g.rett) + "){{0}};")
   g.src_line = 0
+  g.known = {}
+  if g.cur_kbase != "": g.rep_mute -= 1
+  g.cur_kbase = ""
   g.sigs.push(sig)
   var body: [Str] = []
   swap(&body, &g.lines)
@@ -10274,7 +10376,7 @@ fn build(var g: G, items: [Node]) -> Str:
       let fargs = copy_strs(g.fn_inst[name].args)
       let tps = copy_strs(g.gfn_nodes[tmpl].names)
       for i in 0..tps.len: g.tenv[tps[i]] = fargs[i] + ""
-      var d = disp(name)
+      var d = disp(g.kbase.get(name, name))
       if d.len > 120: d = d[0..120] + "..."
       g.note = " (in " + d + ", used on line {lnum(g.inst_line[name])})"
       gen_fn(&g, items, name)

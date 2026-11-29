@@ -1,0 +1,13 @@
+# attack: closure specialization across modules: copies of a module's functions (plain and generic) keep resolving the module's own types, and a module function passing a new closure on to another
+# expect: output 5 93 9
+import seq
+
+fn bigger(a: Int, b: Int) -> Int:
+  if a > b: return a
+  return b
+
+fn main():
+  let xs = [3, 1, 4, 1, 5, 9, 2, 6]
+  let three = 3
+  let triple = fn(x: Int) -> Int => x * three
+  print("{seq.count_if(xs, fn(x) => x > 2)} {seq.sum_map(xs, triple)} {seq.fold(xs, 0, bigger)}")

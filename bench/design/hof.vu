@@ -1,0 +1,26 @@
+fn count_if[T](xs: [T], p: fn(T) -> Bool) -> Int:
+  var n = 0
+  for x in xs:
+    if p(x): n += 1
+  return n
+
+fn fold[T](xs: [T], init: Int, f: fn(Int, T) -> Int) -> Int:
+  var acc = init
+  for x in xs:
+    acc = f(acc, x)
+  return acc
+
+fn main():
+  let n = arg(1, 1000000)
+  let reps = arg(2, 100)
+  var xs: [Int] = []
+  var seed = 12345
+  for i in 0..n:
+    seed = (seed *% 6364136223846793005 +% 1442695040888963407)
+    xs.push((seed >>> 33) % 1000)
+  var total = 0
+  for r in 0..reps:
+    let k = r % 7
+    total += count_if(xs, fn(x) => x % 7 == k)
+    total += fold(xs, 0, fn(a, x) => a + (x ^ k)) % 1000
+  print("{total}")

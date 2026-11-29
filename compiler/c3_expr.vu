@@ -1686,6 +1686,9 @@ fn call_value(var g: G, e: Node, allow_throw: Bool) -> CT:
     swap(&pre2, &a.pre)
     if fk == "fn": a.post.push("vu_fn_drop(&" + tv + ");")
     code = tv
+  # a parameter known to hold one C function (see kspec): the call names it, with the value's env
+  if f.k == "name" and r.p.ok and r.p.root in g.known and code == g.vars[r.p.root].cname:
+    code = "((vu_fn){{(void (*)(void))" + g.known[r.p.root] + ", " + code + ".env, NULL}})"
   var all = [code]
   for c in a.codes: all.push(c + "")
   return wrap(&g, a.pre, "vu_call_" + mg(g, owned_fn(r.ty)) + "(" + join(all, ", ") + ")", a.post, rt)

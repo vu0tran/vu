@@ -3536,3 +3536,32 @@ DYLD_INSERT_LIBRARIES; 300 us): the job 172.9 -> 131.0 s. The JS host's 67 ms be
 (`node --version` for the snapshot, then the host) is on the critical path only of the smallest
 invocations and wasn't cut (ts/NOTES.md says why). The job's 176 outputs and 88 exit codes, --batch's,
 the probes, vtest and batch_test as before.
+
+## Round 35: language semantics that let the compiler do less work
+
+What Vu's semantics allow that Rust's make hard, tried one at a time against Rust twins in
+`bench/design/` (`bench/design/run.sh NAME`: Rust with `-C opt-level=3 -C target-cpu=native -C
+codegen-units=1`, outputs checked equal, median of alternated runs, instructions retired from
+`/usr/bin/time -l`; on an Apple M-series Mac shared with other jobs, so the instruction counts are the
+steadier number).
+
+**Closures called directly (closure specialization).** Rust makes a copy of a generic function for
+each closure type passed to it, so the closure's body is inlined into the loop that calls it. Vu
+passed a closure as a (function, env) pair and called through the pointer, so a higher-order function
+the C compiler didn't inline as a whole called every closure indirectly. Now a call that passes a
+known function (a closure written in the call, a named function, a `let` bound to one, or a
+parameter of the copy being generated that is itself known) to a read-only function parameter calls
+`f__K<n>`, a copy of `f` in which calls through that parameter name the known C function (its env
+still comes from the value, so nothing else changes). Copies aren't made from inside a copy of the
+same function (a closure written in its body is new in each copy, so they'd never end), and there
+are at most 400. A generic merge sort given three orders (`msort`): 3.76 G instructions, 0.39 s ->
+3.06 G, 0.35 s; Rust 2.39 G, 0.29 s (the rest is the bounds and overflow checks in its inner loops).
+On small programs it changes nothing measurable (`hof`, `hof2`: 2.32 G before and after): clang
+already inlines a small higher-order function into each caller and then knows the closure. The
+compiler's own C grew by 750 lines. Attack rounds: (1) recursion passing the closure down, a closure
+wrapped in a new one at every level, two functions passing new closures to each other (targeted
+1001), every kind of known function, own closures, closures that fail, method syntax, the same
+function with unknown values too (1002), across modules with module types and generics (modules
+60): found a pass-through the copy missed (`vu_fn _t5 = v_less;` in a call's temporaries: the copy
+called the original), fixed; (2) par loops calling the parameter, closures and nested functions
+capturing it inside the copy, passing it to a generic function (1003): found nothing.

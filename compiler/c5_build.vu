@@ -253,7 +253,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.ind = 1
   g.src_line = node.line   # the function's own setup and cleanup belong to its 'fn' line
   # its module's prefix (geo__ for geo__area): a local named like one of the module's types is rejected
-  g.prefix = module_prefix(name)
+  g.prefix = module_prefix(g.kbase.get(name, name))
   g.scopes = []
   push_scope(&g, false)
   g.loops = []
@@ -266,6 +266,11 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   else: g.rett = ret + ""
   var cps: [Str] = []
   g.const_vars = {}
+  g.known = {}
+  g.cur_kbase = g.kbase.get(name, "")
+  if g.cur_kbase != "": g.rep_mute += 1   # (vu check --checks reports the function once)
+  var kb: [Str] = []
+  if name in g.kbind: kb = copy_strs(g.kbind[name])
   for pa in params:
     let cn = "v_" + pa.name
     var ptr = false
@@ -287,6 +292,9 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     let v = new_var(&g, pa.name, pa.ty, cn, "param", pa.is_var, ptr, pa.line)
     declare(&g, v)
     if pa.is_const: g.const_vars[lookup(g, pa.name)] = true
+    for b in kb:
+      let eq = find_byte(b, '=', 0)
+      if b[0..eq] == pa.name: g.known[lookup(g, pa.name)] = b[eq + 1..b.len]
   var sig = ""
   if g.is_main:
     sig = "static int vu_main(void)"
@@ -295,7 +303,9 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     var plist = join(cps, ", ")
     if plist == "": plist = "void"
     sig = "static " + ct(g, g.rett) + " fn_" + name + "(" + plist + ")"
-  emit(&g, "VU_ENTER(" + cstr(disp(name)) + ");")
+  var dname = name + ""
+  if g.cur_kbase != "": dname = g.cur_kbase + ""
+  emit(&g, "VU_ENTER(" + cstr(disp(dname)) + ");")
   let div = stmts(&g, node.kids[1])
   if not div:
     if ret != "~void": err(g, node.line, "function '" + disp(name) + "' must end with a return (it returns " + tn(ret) + ")")
@@ -303,6 +313,9 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     if g.is_main: emit(&g, "return 0;")
     elif g.fails: emit(&g, "return (" + ct(g, g.rett) + "){{0}};")
   g.src_line = 0
+  g.known = {}
+  if g.cur_kbase != "": g.rep_mute -= 1
+  g.cur_kbase = ""
   g.sigs.push(sig)
   var body: [Str] = []
   swap(&body, &g.lines)
@@ -733,7 +746,7 @@ fn build(var g: G, items: [Node]) -> Str:
       let fargs = copy_strs(g.fn_inst[name].args)
       let tps = copy_strs(g.gfn_nodes[tmpl].names)
       for i in 0..tps.len: g.tenv[tps[i]] = fargs[i] + ""
-      var d = disp(name)
+      var d = disp(g.kbase.get(name, name))
       if d.len > 120: d = d[0..120] + "..."
       g.note = " (in " + d + ", used on line {lnum(g.inst_line[name])})"
       gen_fn(&g, items, name)
