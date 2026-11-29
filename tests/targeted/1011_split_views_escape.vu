@@ -1,0 +1,46 @@
+# attack: pieces of a split made without copies must never outlive their text: pieces pushed to a list and used as map keys returned from the function whose text is gone, own closures keeping a piece, a loop whose body changes the text (it must split the text as it was), a split list kept while the text is reassigned, and a piece returned from inside the loop
+# expect: output w0|w1|w2|w0|w1|w2|w0 3 a|b|c/a,b,czzz pq abcd w1!
+type Res:
+  parts: [Str]
+  m: {Str: Int}
+  later: fn() -> Str
+
+fn collect(n: Int) -> Res:
+  var names: [Str] = []
+  for i in 0..n:
+    names.push("w{i % 3}")
+  let text = ",".join(names)
+  var parts: [Str] = []
+  var m: {Str: Int} = {}
+  var keep = ""
+  for x in text.split(","):
+    parts.push(x)
+    m[x] = m.get(x, 0) + 1
+    if keep == "": keep = x
+  var second = ""
+  for x in text.split(","):
+    if x != keep:
+      second = x
+      break
+  let pin = second + ""
+  return Res(parts, m, own fn() => pin + "!")
+
+fn first_long(s: Str) -> Str:
+  for x in s.split(" "):
+    if x.len > 3: return x
+  return ""
+
+fn main():
+  let r = collect(7)
+  let a = "|".join(r.parts)
+  var s = "a,b,c"
+  var out: [Str] = []
+  for x in s.split(","):
+    s += "z"
+    out.push(x)
+  let c = "|".join(out) + "/" + s
+  var t = "p,q"
+  let f = t.split(",")
+  t = "changed"
+  let d = f[0] + f[1]
+  print("{a} {r.m["w0"]} {c} {d} {first_long("ab abcd xyz")} {r.later()}")

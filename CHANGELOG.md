@@ -3832,3 +3832,126 @@ binary-trees 20.6 / 22.3 / 130.9 / 130.9 G, n-body 15.2 / 17.5 / 8.3 / 18.1 G, s
 mandelbrot 15.2 / 14.6 / 14.6 / 15.0 G. PGO hurts both languages' n-body (it undoes the unrolling)
 and Vu's nsieve and binary-trees; the benchmarks are compared without it.
 
+
+## Round 35: language semantics that let the compiler do less work
+
+What Vu's semantics allow that Rust's make hard, tried one at a time against Rust twins in
+`bench/design/` (`bench/design/run.sh NAME`: Rust with `-C opt-level=3 -C target-cpu=native -C
+codegen-units=1`, outputs checked equal, median of alternated runs, instructions retired from
+`/usr/bin/time -l`; on an Apple M1 Max shared with other jobs, so the instruction counts are the steadier number;
+not measured on Linux).
+
+**Closures called directly (closure specialization).** Rust makes a copy of a generic function for
+each closure type passed to it, so the closure's body is inlined into the loop that calls it. Vu
+passed a closure as a (function, env) pair and called through the pointer, so a higher-order function
+the C compiler didn't inline as a whole called every closure indirectly. Now a call that passes a
+known function (a closure written in the call, a named function, a `let` bound to one, or a
+parameter of the copy being generated that is itself known) to a read-only function parameter calls
+`f__K<n>`, a copy of `f` in which calls through that parameter name the known C function (its env
+still comes from the value, so nothing else changes). Copies aren't made from inside a copy of the
+same function (a closure written in its body is new in each copy, so they'd never end), and there
+are at most 400. A generic merge sort given three orders (`msort`): 3.76 G instructions, 0.39 s ->
+3.06 G, 0.35 s; Rust 2.39 G, 0.29 s (the rest is the bounds and overflow checks in its inner loops).
+On small programs it changes nothing measurable (`hof`, `hof2`: 2.32 G before and after): clang
+already inlines a small higher-order function into each caller and then knows the closure. The
+compiler's own C grew by 750 lines. Attack rounds: (1) recursion passing the closure down, a closure
+wrapped in a new one at every level, two functions passing new closures to each other (targeted
+1001), every kind of known function, own closures, closures that fail, method syntax, the same
+function with unknown values too (1002), across modules with module types and generics (modules
+60): found a pass-through the copy missed (`vu_fn _t5 = v_less;` in a call's temporaries: the copy
+called the original), fixed; (2) par loops calling the parameter, closures and nested functions
+capturing it inside the copy, passing it to a generic function (1003): found nothing.
+
+**Lists of plain structs kept as a list per field (struct-of-arrays, chosen by the compiler).**
+Vu has no pointers into a list, so how `[P]` is laid out is the compiler's choice; C, C++ and Rust
+programs can take an element's address (`&ps[i]`, slices of `P`), so their compilers can't change
+it, and a programmer who wants it rewrites the program with a `Vec` per field. Now a list of a struct
+with only Int, Float, Bool and Byte fields, declared `var ps: [P] = []` or as a parameter, becomes
+one list per field when every use of its name is one the rewrite knows (field reads and writes,
+whole elements read and stored, len, push/pop/reserve/truncate, for loops, passing it to the main
+file's functions), and when no loop reads more than three quarters of the fields of each element (a
+loop that touches them all is faster with one stream of memory than with one per field: `soa_all`,
+8 of 8 fields, 0.37 s as one list, 0.44 s split, so it isn't split). It is a rewrite of the syntax tree
+(`compiler/c4b_soa.vu`) made after the program as written has passed every check, and the rewritten
+program is checked and generated again, so a program rejected as written stays rejected (pushing to
+a list while a for loop borrows it would be allowed in the index loop it becomes), and the rewritten
+one gets every runtime check. Measured (1M elements, median of 5 alternated runs):
+
+| | Vu before | Vu now | Rust, `Vec<P>` | Rust, a `Vec` per field by hand |
+|---|---|---|---|---|
+| `soa` (2 of 8 fields, 500 steps) | 0.74 s, 5.07 G instr | **0.37 s**, 2.79 G | 0.72 s, 3.08 G | 0.35 s, 2.16 G |
+| `soa2` (particles: 6, 3 and 1 of 10 fields, 100 steps) | 0.53 s, 2.88 G | **0.25 s**, 1.93 G | 0.49 s, 2.39 G | 0.25 s, 1.61 G |
+
+So 1.9-2.0 times idiomatic Rust, tied with Rust written by hand in the other layout, every check on.
+Memory is higher (121 MB against 79 for `soa2`): each field's list grows by doubling on its own, as
+the hand-written Rust's `Vec`s do. `VU_SOA=off` builds without it; quick builds (`vu run`, `--debug`) never split, since the program
+is checked and generated twice when a struct's lists are split: the compiler's own optimized build
+(one small struct, `LspPos`, split) spends 480 ms in the front end instead of 205 ms, against 40 s
+in the C compiler. `vu check --checks` names the structs whose lists are split
+(run_cli.sh checks one that is and one that isn't). Lists kept in struct fields (`World(ps: [P])`, the common case in
+larger programs) are split too when the field's name is no other field's (so `w.ps` means that
+field wherever it's written), the struct isn't converted to JSON (its fields are seen by name), and
+`w` is written without calls: `soa3`, `soa2` with the particles in a World passed by `var`: 0.52 s,
+2.88 G -> **0.26 s**, 1.94 G; Rust, a `Vec<Particle>` in a struct, 0.51 s, 2.40 G. Not yet: lists
+returned by functions, and programs whose modules call the main file's functions with such a list. Attack rounds: (1) every
+rewritten use with every field type (targeted 1004), a gathered element read past the end (1005: the
+same message and line), a push while a for loop borrows the list (1006: still rejected), slices,
+sort, returned lists, struct fields, literals and function values keeping their structs as they are
+next to a split one (1007): found nothing; (2) par loops writing elements, closures and nested
+functions reading the list, two split parameters, own parameters (1008): only my own test mistakes;
+(3) a list indexed by its own field, stores between elements, pushing its own element, named
+arguments with defaults, early returns of elements (1009): the outputs were right, but the
+profitability rule counted a `return p` inside a loop as reading every field on every pass and
+didn't split; returns are no longer counted; (4) struct fields: built by position, by name and by
+default, through a var parameter and a list of the structs, passed on to a split parameter, stored
+whole, a JSON struct beside them (1013), through a Shared value, a local of the same name, a struct
+returned by a function, own parameters and swap (1014): found that a struct's own field declarations
+were counted as uses (nothing was split), fixed; and that one struct in JSON keeps every list of its
+element struct as it is (a struct is split everywhere or nowhere), kept so.
+
+**Splitting without the list (fusion), and without copies.** `for line in text.split("\n")` used
+to make a list of copies of every line before the loop started (Rust's `split` is a lazy iterator of
+borrowed `&str`s). Now such a loop takes the pieces one at a time, each a view into the text (a Str
+whose bytes it doesn't own), when nothing in the body names the text's variable or the separator's,
+so neither can change while a piece points into them; and `let f = line.split(",")` makes the list
+of views, not copies, when the rest of the block doesn't name `line` and uses `f` only as `f[i]`,
+`f.len` or `for x in f` (nothing can take the list out of the block, and an element read into a
+variable, a list or a map is copied, as any element is). `bench/design/csv` (1M lines of 4 fields,
+two parsed; per pass, from 1 and 11 passes, median of 5, on a quiet machine): Vu 1.11 G
+instructions, 80 ms -> 0.65 G, 48 ms; Rust collecting each line's fields into a `Vec<&str>` 1.37 G,
+91 ms; Rust taking them from the iterator (no `Vec`) 0.78 G, 54 ms. Peak memory 161 MB -> 53 MB (the lines are no longer copied).
+Attack rounds: (1) Python's pieces on the edge cases, empty text, separators at the ends, runs,
+overlapping separators, whitespace, and `float()` of a view that is followed by more digits
+(targeted 1010): found nothing; (2) pieces pushed to lists, used as map keys and captured by own
+closures that outlive their text, a body that changes the text (split as it was), a list kept while
+its text is reassigned, a piece returned from inside the loop (1011), and pieces kept in variables
+declared outside the block whose text is freed (1012): found nothing (ASan clean); (3) CI's MCP
+servers, whose `vu.pkg` the compiler reads with `let words = line.split()` and `words[1] + ""`:
+garbage package names. The pieces had cap 0, which the runtime reads as static text that lives
+forever, and `s + ""` of static text shares it instead of copying, so the "copy" pointed into a line
+freed at the end of the loop's pass. Pieces now have cap -1 (bytes another string owns: never freed
+by the piece, never assumed immortal); targeted 1015 does what the reader did; (4) a temporary text freed when the loop ends, with a
+piece returned from inside, break and continue leaving owned values, nested fused loops (1016):
+found nothing.
+
+**The directions weighed and not built this round**, with why:
+
+- *Reuse in place (Perceus, Lean 4's reset/reuse)*: what it buys, a node freed at its last use
+  recycled for the next allocation of its size, Vu already has from ownership: freed nodes go to a
+  per-type free list (binary-trees 2.7 times C's malloc and Rust's Box, README). The remaining case
+  is a list or string updated functionally (`xs = f(xs)`), which `own` parameters already make
+  in place, and Rust's `into_iter().map().collect()` also reuses the buffer. Nothing left to gain.
+- *Fusion of list pipelines in general*: Vu has no `map`/`filter` (loops are the idiom), and Rust's
+  iterator chains are already fused, so a comprehension syntax would bring parity, not a win; the
+  split loops above are the case where Vu materialized and Rust didn't.
+- *Ranges proving away overflow and bounds checks, narrower storage*: the loop checks are already
+  hoisted (round 11), and what remains (sums in closures, `hof2`: Vu 0.52 s against Rust 0.32 s) is
+  overflow checks Rust's release builds simply don't make. That is the loop/arithmetic work on
+  another branch; storing a `[Int]` as 32 bits would need every store to it proven in range, which
+  a list that is pushed to from anywhere rarely allows.
+- *Implicit parallelism*: `par for` is already safe by construction (rule 6); making it automatic
+  wins nothing against Rust with the same number of threads (the comparison's rule), and single-
+  threaded it changes nothing.
+- *Compile-time evaluation of pure functions*: Vu functions without capabilities are pure (no
+  global state), so calls on constants could be folded, but the benchmarks and most programs read
+  their inputs; Rust's `const fn` covers the table-building case. Not measured.

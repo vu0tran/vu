@@ -1,0 +1,14 @@
+# attack: a piece of a split made without copies assigned to a variable declared outside the block whose text it points into, used after that text is freed (inner block ended, text built at run time), and an element of a split list read into an outer variable
+# expect: output beta|delta|2
+fn main():
+  var keep = ""
+  var also = ""
+  var n = 0
+  if arg(1, 1) == 1:
+    let text = "alpha,beta,gamma" + ",delta"
+    for x in text.split(","):
+      if x.len == 4: keep = x
+    let f = text.split(",")
+    also = f[3]
+    n = f.len / 2
+  print(keep + "|" + also + "|{n}")

@@ -57,6 +57,20 @@ A list slice `xs[a..b]` (bounds-checked) reads part of a list without copying it
 is a read-only view (the list can't change while it lives, as with `let` of a field), and
 `for x in xs[2..n]` loops over the range. `var v = xs[1..4]` makes a copy that's yours to change.
 
+**A list of a plain struct may be kept as a list per field.** Nothing in Vu points into a list, so
+how a `[P]` is laid out is the compiler's choice. When `P` has only `Int`, `Float`, `Bool` and `Byte`
+fields, a list of it (`var ps: [P] = []`, or a parameter `ps: [P]`) is stored as one list per field
+when every use of it is one of: `ps[i].x` (read, assigned, `+=`...), `ps[i]` read whole or assigned
+whole, `ps.len`, `ps.push(p)`, `ps.pop()`, `ps.reserve(n)` and `ps.truncate(n)` as statements,
+`for p in ps`, and passing `ps` (or `&ps`) to a function of the main file whose parameter is such a
+list, and when no loop reads most of each element's fields (then one list is faster). A struct field
+`ps: [P]` (whose name no other field has, in a struct not converted to JSON) can be split the same
+way, used as `w.ps` in those forms, with `World(ps: [])` or a split list to build it. A loop over `ps[i].x` then reads only the `x` values, one after another (the layout C and Rust
+programs write by hand as "struct of arrays"). The program behaves the same either way: the same
+checks and messages, the same results. Any other use (a slice, a sort, `in`, JSON, a list returned
+or kept in a struct field, a closure value taking it) keeps that struct's lists as they are.
+Optimized builds only (`vu build`, `vu run --release`); `VU_SOA=off` builds without it.
+
 Structs are built with positional or named arguments: `Body(1, 2)` or `Body(x: 1, y: 2)`.
 A field can have a default, used when a construction leaves it out:
 
@@ -367,6 +381,12 @@ fn main():
 - Function values can't be compared, printed or converted to JSON. A call through one is an
   indirect C call; a closure's captured variables live in an env (on the stack for a borrowing
   closure, on the heap for an own one).
+- **Known closures are called directly.** When a call passes a closure written right there, a named
+  function, or a `let` bound to one, to a read-only parameter of function type, the compiler makes a
+  copy of the called function for it in which calls through that parameter call the closure's code
+  directly, so the C compiler can inline it (as Rust copies a generic function for each closure's
+  type). The copy passes the parameter on the same way to the functions it calls. Nothing you can
+  observe changes: the value is still passed, and a panic's trace names the function as written.
 
 ## Methods
 
@@ -1171,6 +1191,11 @@ let k = from_hex("00ff")?          # fails on anything but hex digits in pairs; 
 - Whitespace means ASCII whitespace (space, tab, newline, carriage return, vertical tab, form
   feed). `strip(chars)` removes bytes, which is the same as Python's characters for ASCII.
 - `s.split(sep)` with an empty `sep` stops the program, as Python raises an error.
+- **Splitting doesn't copy when it needn't.** `for x in s.split(sep)` (or `s.split()`) makes no list:
+  each piece is read where it is in `s`, one at a time, when the loop's body doesn't name `s`'s
+  variable (or `sep`'s). `let f = line.split(",")` makes the list but not copies of the pieces when the
+  rest of the block doesn't name `line` and uses `f` only as `f[i]`, `f.len` or `for x in f`. Either
+  way the pieces behave as list elements do: read-only, and copied when stored or kept.
 - `sorted`, `.sort`, `min(xs)` and `max(xs)` work on lists of Int, Float, Byte and Str (and
   sorting also on Bool). Sorting is stable, including with `reverse: true`. Strings compare
   byte by byte, which for UTF-8 is the same as Python's order. A NaN sorts after every number
@@ -1180,7 +1205,8 @@ let k = from_hex("00ff")?          # fails on anything but hex digits in pairs; 
 
 ```
 vu check file.vu            # errors only: no binary, no C compiler (milliseconds)
-vu check --checks file.vu   # also: the index and overflow checks each loop still makes on every pass
+vu check --checks file.vu   # also: the index and overflow checks each loop still makes on every pass,
+                            # and the structs whose lists are kept as a list per field
 vu check --index file.vu    # also: what the language server knows (items, fields, variables' types), as JSON lines
 vu check --caps file.vu     # what the program can reach: the capabilities main asks for (fs, os, net, ffi)
 vu check --dups file.vu     # functions defined under the same name in more than one module

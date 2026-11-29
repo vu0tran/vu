@@ -1,0 +1,54 @@
+# attack: closure specialization with every kind of known function: a borrowing closure, a named function, a generic function made a value by its type, an own closure that moved a list in, a closure that can fail, method-call syntax, Str results, and the same function also called with values from a list (not known), so both its copy and the original run
+# expect: output 3 385 1055 3 356 175 <a>-<bc>
+type Box:
+  v: Int
+
+fn count_if(xs: [Int], p: fn(Int) -> Bool) -> Int:
+  var n = 0
+  for x in xs:
+    if p(x): n += 1
+  return n
+
+fn sum_map(xs: [Int], f: fn(Int) -> Int) -> Int:
+  var s = 0
+  for x in xs:
+    s += f(x)
+  return s
+
+fn sum_try(xs: [Str], f: fn(Str) -> Int throws) -> Int throws:
+  var s = 0
+  for x in xs:
+    s += f(x)?
+  return s
+
+fn join_map(xs: [Str], f: fn(Str) -> Str) -> Str:
+  var parts: [Str] = []
+  for x in xs:
+    parts.push(f(x))
+  return "-".join(parts)
+
+fn square(x: Int) -> Int:
+  return x * x
+
+fn ident[T](x: T) -> T:
+  return x
+
+fn main() throws:
+  var xs: [Int] = []
+  for i in 1..=10:
+    xs.push(i)
+  let a = count_if(xs, fn(x) => x % 3 == 0)
+  let b = sum_map(xs, square)
+  let id: fn(Int) -> Int = ident
+  let c = xs.sum_map(fn(x) => id(x) + 100)
+  let ws = [5, 6, 7]
+  let d = count_if(xs, own fn(x) => x in ws)
+  let e = sum_try(["1", "22", "333"], fn(s) => int(s)?)?
+  var fs: [fn(Int) -> Int] = []
+  fs.push(fn(x) => x + 1)
+  fs.push(fn(x) => x * 2)
+  var f = 0
+  for g in fs:
+    f += sum_map(xs, g)
+  let h = join_map(["a", "bc"], fn(s) => "<" + s + ">")
+  print("{a} {b} {c} {d} {e} {f} {h}")

@@ -1,0 +1,39 @@
+# attack: a split list indexed by its own field, one element's field stored into another's, an element stored whole from another, pushing its own element, a construction with a named argument and a default, a while loop, an early return of a whole element from inside a for loop and from an index loop, interpolation, and a list named like one of the struct's fields
+# expect: output 1.0 8 34.0 13.0 2 15.0 1.0
+type P:
+  x: Float
+  y: Float = 2.0
+  n: Int
+
+fn find(ps: [P], n: Int) -> P:
+  for p in ps:
+    if p.n == n and p.x > 3.0: return p
+  return ps[0]
+
+fn best(ps: [P]) -> P:
+  var b = 0
+  for i in 0..ps.len:
+    if ps[i].y > ps[b].y: b = i
+  return ps[b]
+
+fn main():
+  var ps: [P] = []
+  for i in 0..6:
+    ps.push(P(float(i), 10.0 + float(i), i % 3))
+  ps.push(P(x: 7.0, n: 1))
+  let a = ps[ps[0].n + 1].x
+  ps[2].x = ps[3].y
+  ps[4] = ps[5]
+  ps.push(ps[0])
+  var i = 0
+  var w = 0.0
+  while i < ps.len:
+    w += ps[i].x
+    i += 1
+  let f = find(ps, 2)
+  let bb = best(ps)
+  var x: [P] = []
+  x.push(P(1.0, 2.0, 3))
+  for j in 0..x.len:
+    w += 0.0 * x[j].y
+  print("{a:.1} {ps.len} {w:.1} {f.x:.1} {f.n} {bb.y:.1} {x[0].x:.1}")

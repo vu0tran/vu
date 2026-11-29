@@ -253,7 +253,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.ind = 1
   g.src_line = node.line   # the function's own setup and cleanup belong to its 'fn' line
   # its module's prefix (geo__ for geo__area): a local named like one of the module's types is rejected
-  g.prefix = module_prefix(name)
+  g.prefix = module_prefix(g.kbase.get(name, name))
   g.scopes = []
   push_scope(&g, false)
   elem_facts(&g, node.kids[1])
@@ -267,6 +267,11 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   else: g.rett = ret + ""
   var cps: [Str] = []
   g.const_vars = {}
+  g.known = {}
+  g.cur_kbase = g.kbase.get(name, "")
+  if g.cur_kbase != "": g.rep_mute += 1   # (vu check --checks reports the function once)
+  var kb: [Str] = []
+  if name in g.kbind: kb = copy_strs(g.kbind[name])
   for pa in params:
     let cn = "v_" + pa.name
     var ptr = false
@@ -288,6 +293,9 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     let v = new_var(&g, pa.name, pa.ty, cn, "param", pa.is_var, ptr, pa.line)
     declare(&g, v)
     if pa.is_const: g.const_vars[lookup(g, pa.name)] = true
+    for b in kb:
+      let eq = find_byte(b, '=', 0)
+      if b[0..eq] == pa.name: g.known[lookup(g, pa.name)] = b[eq + 1..b.len]
   var sig = ""
   if g.is_main:
     sig = "static int vu_main(void)"
@@ -296,7 +304,9 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     var plist = join(cps, ", ")
     if plist == "": plist = "void"
     sig = "static " + ct(g, g.rett) + " fn_" + name + "(" + plist + ")"
-  emit(&g, "VU_ENTER(" + cstr(disp(name)) + ");")
+  var dname = name + ""
+  if g.cur_kbase != "": dname = g.cur_kbase + ""
+  emit(&g, "VU_ENTER(" + cstr(disp(dname)) + ");")
   let div = stmts(&g, node.kids[1])
   if not div:
     if ret != "~void": err(g, node.line, "function '" + disp(name) + "' must end with a return (it returns " + tn(ret) + ")")
@@ -304,6 +314,9 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     if g.is_main: emit(&g, "return 0;")
     elif g.fails: emit(&g, "return (" + ct(g, g.rett) + "){{0}};")
   g.src_line = 0
+  g.known = {}
+  if g.cur_kbase != "": g.rep_mute -= 1
+  g.cur_kbase = ""
   g.sigs.push(sig)
   var body: [Str] = []
   swap(&body, &g.lines)
@@ -976,7 +989,7 @@ fn build(var g: G, items: [Node]) -> Str:
       let fargs = copy_strs(g.fn_inst[name].args)
       let tps = copy_strs(g.gfn_nodes[tmpl].names)
       for i in 0..tps.len: g.tenv[tps[i]] = fargs[i] + ""
-      var d = disp(name)
+      var d = disp(g.kbase.get(name, name))
       if d.len > 120: d = d[0..120] + "..."
       g.note = " (in " + d + ", used on line {lnum(g.inst_line[name])})"
       gen_fn(&g, items, name)
@@ -1813,7 +1826,7 @@ fn copy_names(m: {Str: Str}) -> {Str: Str}:
 # links: the libraries extern blocks need; has_ext: whether the program has extern blocks at all.
 # versions: loops may be generated in several copies (see "loop versioning" in c4_stmt.vu); off
 # with VU_NO_VERSIONING=1, which tests use to compare the two.
-fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str) -> Str:
+fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool) -> Str:
   # Panic locations pack the line into 24 bits (the file into the rest).
   # (a final newline doesn't start another line)
   var nlines = ctx.lines.len
@@ -1829,8 +1842,21 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   g.index_on = check_report == "index"
   collect(&g, items)
   var csrc = build(&g, items)
+  # lists of plain structs kept as a list per field (c4b_soa.vu): the program as written has passed
+  # every check above; the rewritten one is checked and generated again
+  if soa and check_report == "":
+    let items2 = soa_rewrite(items, copy_strs(g.jtypes))
+    if items2.len > 0:
+      var files2: [Ctx] = []
+      for f in g.files: files2.push(Ctx(f.path + "", copy_strs(f.lines), f.json))
+      var g2 = new_gen(ctx, &files2)
+      g2.file_caps = copy_strs(g.file_caps)
+      if not versions: g2.vdepth = 1000
+      collect(&g2, items2)
+      csrc = build(&g2, items2)
+      swap(&g, &g2)
   if one_thread(fs, g, csrc): csrc = "#define VU_ONE_THREAD 1   /* Vu code runs on one thread: VU_TL state is static */\n" + csrc
-  if g.rep_on: check_report = rep_text(g, stdd)
+  if g.rep_on: check_report = rep_text(g, stdd) + soa_report(items, copy_strs(g.jtypes), ctx.path)
   if g.index_on: check_report = index_text(g, items)
   if check_report == "caps": check_report = caps_text(g, ctx.path)
   uses_par = g.uses_par
@@ -2655,7 +2681,7 @@ fn main(fs: Fs, os: Os):
   if checks: report = "on"
   if index: report = "index"
   if caps: report = "caps"
-  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, os.env("VU_NO_VERSIONING") != "1", &report)
+  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, os.env("VU_NO_VERSIONING") != "1", &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off")
   let t1 = os.clock()
   if cmd == "check":
     # Every error comes from the front end, so stopping here gives the full answer without gcc.

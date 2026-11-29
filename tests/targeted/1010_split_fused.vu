@@ -1,0 +1,35 @@
+# attack: for loops over s.split(sep) and s.split() made without a list (each piece a view into the text) give Python's pieces on the edge cases (empty text, separators at both ends, runs, overlapping multi-byte separators, whitespace runs), and a view read by float() ends where the piece ends
+# expect: output ;|;a||b|;abc;|x;||;x|y||;a|b|c;0;1.5
+fn pieces(s: Str, sep: Str) -> Str:
+  var out = ""
+  var first = true
+  for p in s.split(sep):
+    if not first: out += "|"
+    first = false
+    out += p
+  return out
+
+fn words(s: Str) -> Str:
+  var out = ""
+  for w in s.split():
+    if out != "": out += "|"
+    out += w
+  return out
+
+fn main():
+  var res: [Str] = []
+  for c in ["", ",", "a,,b,", "abc", ",x"]:
+    res.push(pieces(c, ","))
+  res.push(pieces("aaaa", "aa"))
+  res.push(pieces("xabyabab", "ab"))
+  res.push(words("  a \t b\n\nc  "))
+  var n = 0
+  for w in "   ".split():
+    n += w.len + 1
+  res.push("{n}")
+  var f = 0.0
+  for x in "1.5e5".split("e"):
+    f = float(x) else -1.0
+    break
+  res.push("{f}")
+  print(";".join(res))

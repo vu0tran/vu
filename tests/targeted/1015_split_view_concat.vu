@@ -1,0 +1,21 @@
+# attack: pieces of a split made without copies, copied with + "" (which shares static text instead of copying it) and with + of an empty variable, kept after their text is freed: from a split list (words[1] + "") and from a fused loop (x + ""), as the compiler's own vu.pkg reader does
+# expect: output need|beta|gamma|delta
+type Need:
+  word, src: Str
+
+fn read(n: Int) -> [Need]:
+  var out: [Need] = []
+  let empty = ""
+  for i in 0..n:
+    var line = "need beta x" + "{i}"
+    let words = line.split()
+    let src = words[1] + ""
+    out.push(Need(words[0] + "", src))
+  let text = "alpha gamma" + " delta"
+  for x in text.split(" "):
+    if x != "alpha": out.push(Need(x + "", empty + x))
+  return out
+
+fn main():
+  let ns = read(1)
+  print(ns[0].word + "|" + ns[0].src + "|" + ns[1].word + "|" + ns[2].src)
