@@ -1980,6 +1980,7 @@ fn while_hoist(var g: G, n: Node) -> VPlan:
 
 const RLIM = 4611686018427387903   # 2^62 - 1: two such bounds add or subtract within an Int
 const RLEN = 72057594037927936     # 2^56: the most a length can be (vu_len)
+const DEXACT = 9007199254740992    # 2^53: Ints up to this are exact in double arithmetic
 
 type IV:
   ok: Bool
@@ -2011,6 +2012,7 @@ type RCtx:
   score: Int
   depth: Int             # 0: the loop's body; 1: a callee's
   rets: [IV]
+  dex: {Int: Bool}       # Int expressions exact in double arithmetic (every part within +-2^53)
   skip: {Int: Bool}      # hoisted indexes computed as the plan says (their expression isn't generated)
   divs: {Str: Bool}      # names used as divisors: boxed in [1, B) instead
   hyp: {Str: IV}         # variables the loop assigns, supposed to stay in their box ("h:x")
@@ -2100,12 +2102,17 @@ fn rp_expr(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
   let k = e.k
   if k == "int":
     if e.big: return iv_top()
+    if abs(e.ival) <= DEXACT: c.dex[e.id] = true
     return iv_mk(e.ival, e.ival, [], [])
-  if k == "name": return rp_name(g, &c, s, e, env)
+  if k == "name":
+    let r = rp_name(g, &c, s, e, env)
+    if r.ok and r.lo >= 0 - DEXACT and r.hi <= DEXACT: c.dex[e.id] = true
+    return r
   if k == "un" and e.op == "-" and e.kids.len == 1:
     let a = rp_expr(g, &c, s, e.kids[0], &env)
     if not a.ok: return iv_top()
     rp_mark(&c, e.id, "#", a, iv_top())
+    if e.kids[0].id in c.dex: c.dex[e.id] = true
     return iv_mk(0 - a.hi, 0 - a.lo, a.deps, [])
   if k == "field" and e.name == "len" and e.kids.len == 1:
     let o = e.kids[0]
@@ -2142,7 +2149,14 @@ fn rp_expr(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
   if k == "bin" and e.kids.len == 2:
     let a = rp_expr(g, &c, s, e.kids[0], &env)
     let b = rp_expr(g, &c, s, e.kids[1], &env)
-    return rp_bin(&c, e.id, "#", e.op, a, b)
+    let r = rp_bin(&c, e.id, "#", e.op, a, b)
+    # exact in double: + - * of exact parts within +-2^53, and x / 2^k of x >= 0 (trunc of an exact
+    # quotient); float() of such an expression is then computed in double (rp_call)
+    if r.ok and r.lo >= 0 - DEXACT and r.hi <= DEXACT and e.kids[0].id in c.dex:
+      let rk = e.kids[1]
+      if (e.op == "+" or e.op == "-" or e.op == "*") and rk.id in c.dex: c.dex[e.id] = true
+      elif e.op == "/" and a.lo >= 0 and rk.k == "int" and not rk.big and rk.ival > 0 and rk.ival <= 1 << 20 and (rk.ival & (rk.ival - 1)) == 0: c.dex[e.id] = true
+    return r
   if k == "block" or k == "assign" or k == "let" or k == "if" or k == "while" or k == "range" or k == "each" or k == "return":
     # (statements inside an expression: an else block)
     let none: {Str: Bool} = {}
@@ -2221,6 +2235,11 @@ fn rp_call(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
   let f = e.kids[0].name
   if f in env or (c.depth == 0 and lookup(g, f) >= 0): return iv_top()
   let na = args.len
+  if f == "float" and na == 1 and e.kids[1].kids.len == 1 and e.kids[1].kids[0].id in c.dex and c.b >= 1 << 24 and (f in env) == false:
+    # float() of an Int expression exact in double, in double arithmetic: the C compiler vectorizes it
+    # where 64-bit integer multiplies don't (gcc on ARM64 and pre-AVX-512 x86)
+    if not (e.kids[1].kids[0].k == "name" or e.kids[1].kids[0].k == "int"): rp_mark(&c, e.id, "D", args[0], iv_top())
+    return iv_top()
   if f == "int" and na == 1 and e.kids[1].kids.len == 1:
     if c.depth == 0 and is_byte_read(g, e.kids[1].kids[0]): return iv_mk(0, 255, [], [])
     return iv_top()
@@ -2437,7 +2456,7 @@ fn elem_facts(var g: G, b: Node):
     g.fn_lets.remove(x)
   if inits.len == 0 or ef_bad(b): return
   var s = VScan(0, false, {}, {}, [], [], {}, {}, {}, [], {})
-  var c = RCtx(1, false, "", 0, 0, [], {}, {}, {}, [], 0, 0, [], {}, {}, {}, {}, {}, {}, {}, [], true, {})
+  var c = RCtx(1, false, "", 0, 0, [], {}, {}, {}, [], 0, 0, [], {}, {}, {}, {}, {}, {}, {}, {}, [], true, {})
   var assigned: {Str: Bool} = {}
   rp_assigned(b, &assigned)
   var env: {Str: IV} = {}
@@ -2520,7 +2539,7 @@ fn ef_root(e: Node) -> Str:
 # The proofs for range loop n, with box b: what rp_* found. broken: assigned variables not supposed to
 # stay in their box (a value outside it was found).
 fn rp_try(g: G, n: Node, ta: Str, tb: Str, s: VScan, b: Int, signed: Bool, plan: VPlan, divs: {Str: Bool}, broken: {Str: Bool}, boxes: {Str: IV}) -> RCtx:
-  var c = RCtx(b, signed, n.name + "", 0, 0, [], {}, {}, {}, [], 0, 0, [], {}, {}, {}, {}, {}, {}, {}, [], false, {})
+  var c = RCtx(b, signed, n.name + "", 0, 0, [], {}, {}, {}, [], 0, 0, [], {}, {}, {}, {}, {}, {}, {}, {}, [], false, {})
   for x, _ in divs: c.divs[x] = true
   for id, x in plan.ids:
     if x != "*" and x != "+": c.skip[id] = true

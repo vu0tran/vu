@@ -3681,6 +3681,27 @@ Left open:
   versioned loop, so the range proofs reach the inner loop. On the M1 with clang, spectral-norm
   takes 12.59G par and 12.58G sequential; the gap measured on Linux is gcc's vectorization.
 
+## Round 38 (codegen): Int arithmetic in double, and what the bisections found (branch speed-all)
+
+- **float() of proven Int arithmetic in double.** When the range proofs show that every part of an
+  Int expression stays within ±2^53 (so double arithmetic is exact), and any division is of a
+  nonnegative value by a power of two (a truncated exact quotient), `float(e)` computes `e` in double.
+  spectral-norm's `1.0 / float((i + j) * (i + j + 1) / 2 + i + 1)` then vectorizes where 64-bit
+  integer multiplies don't (NEON, and x86 before AVX-512). spectral-norm 5500 on the M1, same output:
+  clang 12.59G -> 9.11G instructions (Rust 13.33G), Homebrew gcc 14 15.76G -> 10.92G. Targeted 982
+  checks the boundary cases: a product just past 2^53 and a division by 3 stay in Int, and so does
+  a dividend that may be negative.
+- **Bisections.** design's soa going from 1.07G to 2.04G comes from runtime's `always_inline` on
+  `vu_push_L_Float` meeting design's struct-of-arrays lists: the C of `vu_main` is identical on
+  speed-design and speed-all, and with only `always_inline` removed from the speed-all C, clang
+  vectorizes the steps loop again (2.04G -> 0.785G). fasta's rise from 1.93G to 2.40G has two steps:
+  the first (1.915G -> 2.240G) comes with runtime's merge (efe388f4 -> 0e6521d5), and the second
+  (+0.16G) with this branch's 3606dff7, which only changed the copies of one small loop. That second
+  step is a clang code-layout effect, and wall time is the same or better.
+- **rows needs no codegen work.** In the machine code (clang, arm64), the build loop's `byte()`, `%`
+  and shift checks are folded away. In the scan loop, `p % 8` is a single `and`, and the Int32 check
+  on `hits += 1` costs three instructions on a path taken one pass in 16.
+
 ## Round 35: memory, ownership and layout (branch speed-memory)
 
 Measured on a shared 10-core M1 Mac (four agents at work, so wall times are medians of 5 to 9

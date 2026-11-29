@@ -604,6 +604,16 @@ fn truncate_call(var g: G, e: Node) -> CT:
     drops = "while (" + lp + "->len > " + nv + ") {{ " + ct(g, et) + " " + ev + " = " + lp + "->data[--" + lp + "->len]; " + drop_code(g, et, ev) + " }} "
   return CT("({{ " + ct(g, p.ty) + " *" + lp + " = &" + p.code + "; int64_t " + nv + " = " + c.code + "; if (" + nv + " < 0 || " + nv + " > " + lp + "->len) vu_fail({e.line}, \"truncate(%lld) on a list of length %lld\", (long long)" + nv + ", (long long)" + lp + "->len); " + drops + lp + "->len = " + nv + "; }})", "~void")
 
+# Int expression e, every part proven exact in double (rprove's dex), computed in double arithmetic.
+fn dbl_code(var g: G, e: Node) -> Str:
+  if e.k == "int": return "((double){e.ival})"
+  if e.k == "un" and e.kids.len == 1: return "(-" + dbl_code(&g, e.kids[0]) + ")"
+  if e.k == "bin" and e.kids.len == 2:
+    let l = dbl_code(&g, e.kids[0])
+    if e.op == "/": return "__builtin_trunc(" + l + " * (1.0 / {e.kids[1].ival}))"
+    return "(" + l + " " + e.op + " " + dbl_code(&g, e.kids[1]) + ")"
+  return "((double)(" + value(&g, e, "Int").code + "))"
+
 fn push(var g: G, e: Node) -> CT:
   if nargs_of(e) != 1 or e.kids[1].flag: err(g, e.line, ".push takes one value")
   let p = place(&g, e.kids[0].kids[0])
@@ -1292,6 +1302,9 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
     nargs(g, e, 1, "float")
     if parse_call(&g, e):
       err(g, e.line, "float(s) reads a number from text, which can fail, so handle its error: float(s)? passes it on, float(s) else <default> replaces it, or match float(s): with ok(v) and err(e) arms")
+    if g.plain_idx.get(e.id, "") == "D" and probe_type(&g, e.kids[1].kids[0]) == "Int":
+      # (proven exact in double: rprove in c4_stmt.vu)
+      return CT("(" + dbl_code(&g, e.kids[1].kids[0]) + ")", "Float")
     let c = value(&g, e.kids[1].kids[0], "")
     if not is_integer(c.ty): err(g, e.line, "float() converts an Int or Byte, not a " + tn(c.ty))
     return CT("((double)(" + c.code + "))", "Float")
