@@ -6,8 +6,8 @@
 #     them, else `valgrind --tool=cachegrind --cache-sim=no` (I refs; slower, so it runs once on the
 #     same arguments); the counter used is printed with every number;
 #   - wall time: the median of RUNS alternated runs (shared runners: noisy, read with care).
-# Suites (each only if the tree has it): bench/ (nsieve, fannkuch, spectral-norm against the Rust in
-# bench/), bench/mem (bench/mem/run.sh's table), bench/design (NAME.vu with NAME.rs and NAME_*.rs, run
+# Suites (each only if the tree has it): bench/ (compare.sh's six against the Rust in bench/ and
+# bench/ci/twins), bench/mem (bench/mem/run.sh's table), bench/design (NAME.vu with NAME.rs and NAME_*.rs, run
 # with no arguments), bench/lib (bench/lib/bench.py's table and inputs), and the C layout prototypes
 # in bench/ci/proto (the same program two ways).
 #   python3 bench/ci/bench.py --src TREE [--runs 5] [--counter auto|perf|cachegrind|none] [SUITE...]
@@ -88,7 +88,7 @@ def measure(suite, name, bins, args, stdin=None):
         cb = b + "_cg" if os.path.exists(b + "_cg") else b
         ins = count([cb] + args + extra, stdin)
         r = {"suite": suite, "name": name, "bin": label, "args": " ".join(args + extra), "same_output": same[label],
-             "wall_median": statistics.median(times[label]), "instructions": ins, "counter": CNAME}
+             "wall_median": statistics.median(times[label]), "instructions": ins, "counter": CNAME, "cpu": CPU}
         results.append(r)
         i = f"{ins/1e9:8.3f}G" if ins else "       ?"
         print(f"  {suite:6s} {name:14s} {label:10s} {r['wall_median']:7.3f}s  {i} ({CNAME})  {'ok' if same[label] else 'OUTPUT DIFFERS'}", flush=True)
@@ -108,9 +108,9 @@ def _vu(src, out, port):
     if p.returncode != 0: print(p.stderr.decode(errors="replace")[-800:]); return False
     return True
 
-def _rs(src, out, port):
+def _rs(src, out, port, extra=()):
     fl = RFLAGS if not port else [x if x != "target-cpu=native" else "target-cpu=" + PORT for x in RFLAGS]
-    p = sh(["rustc"] + fl + [src, "-o", out])
+    p = sh(["rustc"] + fl + list(extra) + ["-L", OUT, src, "-o", out])
     if p.returncode != 0: print(p.stderr.decode(errors="replace")[-800:]); return False
     return True
 
@@ -125,16 +125,27 @@ def rs_build(src, out): return both(_rs, src, out)
 def c_build(src, out): return both(_c, src, out)
 
 def suite_bench():
-    b = os.path.join(SRC, "bench")
-    # (name, vu program, rust twin, C twin, args, threads note)
+    # compare.sh's six (the two Rust twins it took from $PLB, and md5.rs standing in for the md5 crate
+    # mandelbrot's Rust uses, are bench/ci/twins, copied from bench/cflags on speed-build). spectral-norm
+    # and mandelbrot run on every core in both (Vu's par loops, Rust's available_parallelism).
+    tw = os.path.join(HERE, "twins")
+    md5 = os.path.join(OUT, "libmd5.rlib")
+    sh(["rustc"] + RFLAGS + ["--crate-type", "rlib", "--crate-name", "md5", os.path.join(tw, "md5.rs"), "-o", md5])
     for name, vu, rs, c, args in [("nsieve", "examples/nsieve.vu", "bench/ns.rs", "bench/ns.c", ["13"]),
                                   ("fannkuch", "examples/fannkuch.vu", "bench/fk.rs", "bench/fk.c", ["11"]),
-                                  ("binarytrees", "examples/binarytrees.vu", None, "bench/bt.c", ["20"])]:
+                                  ("binarytrees", "examples/binarytrees.vu", tw + "/bt.rs", "bench/bt.c", ["20"]),
+                                  ("nbody", "examples/nbody.vu", tw + "/nbody.rs", None, ["20000000"]),
+                                  ("spectralnorm", "examples/spectralnorm.vu", "bench/snt.rs", None, ["4000"]),
+                                  ("mandelbrot", "examples/mandelbrot.vu", "bench/mbt.rs", None, ["4000"])]:
         bins = []
         o = os.path.join(OUT, "b_" + name)
         if not vu_build(os.path.join(SRC, vu), o + "_vu"): continue
         bins.append(("vu", o + "_vu", []))
-        if rs and rs_build(os.path.join(SRC, rs), o + "_rs"): bins.append(("rust", o + "_rs", []))
+        if name == "mandelbrot":
+            ok = _rs(os.path.join(SRC, rs), o + "_rs", False, ["--extern", "md5=" + md5])
+            if ok and COUNTER == "cachegrind" and PORT: _rs(os.path.join(SRC, rs), o + "_rs_cg", True, ["--extern", "md5=" + md5])
+            if ok: bins.append(("rust", o + "_rs", []))
+        elif rs and rs_build(os.path.join(SRC, rs) if not rs.startswith("/") else rs, o + "_rs"): bins.append(("rust", o + "_rs", []))
         if name == "binarytrees":
             for rsn in ["bt", "bt_arena"]:
                 f = os.path.join(SRC, "bench/mem", rsn + ".rs")
@@ -200,13 +211,15 @@ def suite_proto():
 
 SUITES = {"bench": suite_bench, "mem": suite_mem, "design": suite_design, "lib": suite_lib, "proto": suite_proto}
 p = sh([VU, "version"])
-print("vu:", p.stdout.decode().strip(), "tree:", SRC, flush=True)
+CPU = (re.search(r"model name\s*:\s*(.*)", open("/proc/cpuinfo").read()) or re.search(r"(.*)", "")).group(1) if os.path.exists("/proc/cpuinfo") else os.uname().machine
+if not CPU and shutil.which("lscpu"): CPU = (re.search(r"Model name:\s*(.*)", sh(["lscpu"]).stdout.decode()) or re.search(r"(.*)", "")).group(1)
+print("vu:", p.stdout.decode().strip(), "tree:", SRC, "cpu:", CPU, os.cpu_count(), "cpus", flush=True)
 for s in a.suites or list(SUITES):
     print(f"== {s}", flush=True)
     SUITES[s]()
 json.dump(results, open(a.json, "w"), indent=1)
 # a markdown summary (GitHub's step summary when set)
-lines = [f"counter: **{CNAME}** (instructions retired, user space); wall: median of {a.runs} alternated runs on a shared runner", "",
+lines = [f"cpu: {CPU}, {os.cpu_count()} cpus (compare numbers only within one job: jobs land on different CPUs)", "", f"counter: **{CNAME}** (instructions retired, user space); wall: median of {a.runs} alternated runs on a shared runner", "",
          "| suite | benchmark | binary | wall (s) | instructions | output |", "|---|---|---|---|---|---|"]
 for r in results:
     i = f"{r['instructions']/1e9:.3f}G" if r["instructions"] else "?"
