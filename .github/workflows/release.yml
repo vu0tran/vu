@@ -53,9 +53,10 @@ jobs:
         run: |
           check=""; [ "$IS_TAG" = true ] && check=1
           v="$TAG"; [ "$IS_TAG" = true ] || v="0.0.0-dev"
-          docker run --rm -v "$PWD":/w -v /tmp/release.sh:/release.sh -w /w -e VU_CHECK_VERSION="$check" ubuntu:22.04 sh -c '
+          # (clang and llvm-profdata: the compiler is built profile-guided with clang, VU_PGO_CC)
+          docker run --rm -v "$PWD":/w -v /tmp/release.sh:/release.sh -w /w -e VU_CHECK_VERSION="$check" -e VU_PGO_CC=clang ubuntu:22.04 sh -c '
             apt-get update -qq >/dev/null &&
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc libc6-dev libsqlite3-dev libssl-dev ca-certificates >/dev/null &&
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc clang llvm libc6-dev libsqlite3-dev libssl-dev ca-certificates >/dev/null &&
             sh /release.sh "$0" "$1" "$2"' "$v" "${{ matrix.platform }}" "${{ matrix.march }}"
       - name: Build (macOS)
         if: runner.os == 'macOS'

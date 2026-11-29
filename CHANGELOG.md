@@ -3626,4 +3626,10 @@ clang against gcc on Linux, the same C: the compiler checking itself -14.6% time
 inlines the recursion), fannkuch +9% (ARM). No default changes. Profile-guided, the compiler: gcc
 -10.5% time, clang -23.1% (ARM); vlint on ts/probes (one thread): gcc -11.5%, clang +1.4%; vjq
 man.test: gcc -19.6%, clang -19.0%. The shipped tools stay on gcc.
+The released compiler on Linux is built profile-guided with clang (the release workflow installs
+clang and llvm in its Ubuntu 22.04 container and sets VU_PGO_CC=clang; release.sh falls back to gcc
+if that fails). Checked here only on macOS (with Homebrew's clang 19 as VU_PGO_CC: built, C equal
+to the seed, runs a program); the Linux job runs at the next release. vknip isn't profile-guided:
+-7.7% instructions on a generated monorepo, but a training run under packaging/tools/build.sh hung
+(its Node.js host waiting) and `--pgo` has no time limit, so it was left out.
 

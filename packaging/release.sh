@@ -32,8 +32,12 @@ printf 'import http\n\nfn main():\n  let r = http.Response(200, [], "ok")\n  pri
 # (CHANGELOG.md, "vu build --pgo"). Its C must be the seed's, so it's the same compiler.
 if [ -n "$march" ] && [ -f compiler/vuc.vu ] && grep -q -- '--pgo' compiler/rt/help.txt; then
   r="$PWD"
-  (cd compiler && VU_MARCH="$march" ./vuc build vuc.vu -o "$t/vuc" --emit-c "$t/vuc.c" \
-    --pgo "check $r/ts/vlint.vu" --pgo "check $r/knip/vknip.vu" --pgo "check $r/golint/main.vu")
+  # (VU_PGO_CC: the C compiler for it; the release workflow names clang on Linux, where it made the
+  # profile-guided compiler 23% faster than gcc's did, against 10.5% (bench/cflags.py, ARM64))
+  pgo() { (cd compiler && CC="$1" VU_MARCH="$march" ./vuc build vuc.vu -o "$t/vuc" --emit-c "$t/vuc.c" \
+    --pgo "check $r/ts/vlint.vu" --pgo "check $r/knip/vknip.vu" --pgo "check $r/golint/main.vu"); }
+  pgo "${VU_PGO_CC:-$cc}" || { [ "${VU_PGO_CC:-$cc}" != "$cc" ] && echo "release: no profile-guided build with $VU_PGO_CC; with $cc" && pgo "$cc"; } \
+    || { echo "release: the profile-guided build failed"; exit 1; }
   cmp -s "$t/vuc.c" compiler/vuc_seed.c || { echo "release: compiler/vuc.vu doesn't make the seed's C"; exit 1; }
   [ "$("$t/vuc" run "$t/hello.vu")" = ok ] || { echo "release: the profile-guided compiler can't run a program"; exit 1; }
   mv "$t/vuc" compiler/vuc
