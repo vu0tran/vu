@@ -3783,3 +3783,19 @@ Rust's 2.6 G, from `schedule(dynamic)` handing out one iteration at a time; that
 not the layout's.) Attack round (targeted 1024): two par loops, an op-assign, a whole element stored,
 another split list read at other indexes, pushes and reads after: found that reads of a list the
 body doesn't write were refused (fixed: only written lists need the counter as index).
+
+**Split lists through generic functions.** A generic function given a `[P]` (`count_if(ps, ...)`)
+used to keep `P` as one list, since its instance's code indexes `[T]`. Now every instance with a
+plain struct in its type arguments becomes an ordinary function for the rewrite: its body as the
+first pass generated it (so the types recorded for it apply), its type parameters written out, under
+a name of its own (`count_if_soa`), and every call the first pass resolved to it calling that, method
+syntax included (`ps.size()` becomes `size_soa(ps)`, with `&` when the first parameter is var). If a
+call to such an instance sits in code that isn't an item (another instance's body), nothing changes;
+a generic function taken as a value at a type with `[P]` keeps `P` as one list. `hof2` with
+`VU_SOA=full` now splits (0.40 s against 0.48 s as one list); the cost model still keeps it one list,
+since its loops hand each whole element to a closure and it can't see which fields the closure
+reads (after specialization the C compiler does). Attack round (targeted 1025): a counting closure, a
+generic returning a new `[T]`, a generic calling another, method syntax, the same generic on `[Int]`,
+and one taken as a value, in every layout: found that the method-syntax rewrite reused the original
+nodes' ids, which the second pass's caches would have confused (fixed: fresh ids), and that a generic
+taken as a value at `fn([P])` failed to compile once `[P]` was `P_soa` (now ruled out).

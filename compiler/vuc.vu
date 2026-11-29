@@ -9950,6 +9950,7 @@ type Soa:
   subi: {Str: Str} = {}   # ... -> the index variable
   pctr: Str = ""          # the counter of the par loop being checked
   pw: [Str] = []          # the split lists its body writes elements of
+  generic: {Str: Bool} = {} # the generic functions' names
   parsub: {Str: Str} = {} # in a par loop's body: "e.part" -> the variable that part is swapped into  # [P] nodes the statement around them makes allowed (e.push(v) as a statement)
 
 # Every file's items take part: load_program has already given every name and type its full name
@@ -10092,6 +10093,7 @@ fn soa_analyze(var s: Soa, items: [Node], own ety: {Int: Str}, json: [Str], targ
   if s.cands.len == 0: return false
   s.ety = ety
   for it in items:
+    if it.k == "fn" and it.names.len > 0: s.generic[it.name] = true
     if soa_main_item(it) and (it.k == "fn" or it.k == "type" or it.k == "enum"):
       s.fns[it.name] = true
       if it.k == "enum":
@@ -10176,6 +10178,9 @@ fn soa_pvars(var s: Soa, n: Node):
 
 fn soa_check(var s: Soa, n: Node, ctx: Str, up: Node):
   if n.k == "name" and n.name in s.pvars and not (n.id in s.ety): soa_mark(&s, s.pvars[n.name] + "")
+  # a generic function made a value at a type with [P] in it (its instance isn't one of the copies)
+  if n.k == "name" and n.name in s.generic and ctx != "callee":
+    for q in soa_mentions(s, s.ety.get(n.id, "")): soa_mark(&s, q)
   let p = soa_of(s, n)
   if p != "" and not soa_ok_in(s, n, ctx, up): soa_mark(&s, p)
   # a list literal making a [P] with elements, or [v] * n
@@ -12355,7 +12360,11 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   if soa and check_report == "":
     var ety: {Int: Str} = {}
     swap(&ety, &g.ety)
-    let items2 = soa_rewrite(items, ety, copy_strs(g.jtypes), inst_args(g), soa_mode)
+    var targs = inst_args(g)
+    let mono = soa_mono(g, items, &targs)
+    var items2: [Node] = []
+    if mono.len > 0: items2 = soa_rewrite(mono, ety, copy_strs(g.jtypes), targs, soa_mode)
+    else: items2 = soa_rewrite(items, ety, copy_strs(g.jtypes), targs, soa_mode)
     if items2.len > 0:
       var files2: [Ctx] = []
       for f in g.files: files2.push(Ctx(f.path + "", copy_strs(f.lines), f.json))
@@ -12369,13 +12378,131 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   if g.rep_on:
     var ety: {Int: Str} = {}
     swap(&ety, &g.ety)
-    check_report = rep_text(g, stdd) + soa_report(items, ety, copy_strs(g.jtypes), inst_args(g), ctx.path)
+    var targs = inst_args(g)
+    let mono = soa_mono(g, items, &targs)
+    if mono.len > 0: check_report = rep_text(g, stdd) + soa_report(mono, ety, copy_strs(g.jtypes), targs, ctx.path)
+    else: check_report = rep_text(g, stdd) + soa_report(items, ety, copy_strs(g.jtypes), targs, ctx.path)
   if g.index_on: check_report = index_text(g, items)
   if check_report == "caps": check_report = caps_text(g, ctx.path)
   uses_par = g.uses_par
   links = copy_strs(g.links)
   has_ext = g.has_extern
   return csrc
+
+# Generic functions used with a plain struct in their type arguments (count_if[P], over a [P]),
+# made ordinary functions for the struct-of-arrays rewrite: each such instance's body, as the first
+# pass generated it (so the types it recorded apply), with its type parameters written out, under a
+# name of its own (count_if_soa), and every call the first pass resolved to it calling that. targs
+# loses those instances' type arguments (they no longer rule the struct out). [] when there are none,
+# or when a call to one is in code that isn't an item (another instance's body): then nothing changes.
+fn soa_mono(g: G, items: [Node], var targs: [Str]) -> [Node]:
+  var plain: [Str] = []
+  var taken: {Str: Bool} = {}
+  for it in items:
+    taken[it.name] = true
+    if it.k != "type" or it.names.len > 0 or it.kids.len == 0: continue
+    var ok = true
+    for f in it.kids:
+      if f.ty != "Int" and f.ty != "Float" and f.ty != "Bool" and f.ty != "Byte": ok = false
+    if ok: plain.push(it.name + "")
+  if plain.len == 0: return []
+  var rename: {Str: Str} = {}
+  for inst, fi in g.fn_inst:
+    if not (inst in g.fns) or g.fns[inst].item >= 0: continue
+    var hit = false
+    for a in fi.args:
+      for p in plain:
+        if soa_word(a, p): hit = true
+    if hit: rename[inst] = soa_fresh_name(&taken, fi.tmpl + "_soa")
+  if rename.len == 0: return []
+  var out: [Node] = []
+  for it in items: out.push(copy_node(it))
+  for inst, nm in rename:
+    let k = -g.fns[inst].item - 1
+    var node = copy_node(g.inst_nodes[k])
+    let tps = copy_strs(g.gfn_nodes[g.fn_inst[inst].tmpl].names)
+    let args = copy_strs(g.fn_inst[inst].args)
+    soa_subst(&node, tps, args)
+    node.names = []
+    node.ty = ""
+    node.name = nm + ""
+    out.push(node)
+  var firstvar: {Str: Bool} = {}
+  for inst, nm in rename:
+    let ps = g.gfn_nodes[g.fn_inst[inst].tmpl].kids[0].kids
+    if ps.len > 0 and ps[0].flag: firstvar[inst] = true
+  var seen: {Int: Bool} = {}
+  for i in 0..out.len: soa_rewire(&out[i], g.gcache, rename, firstvar, &seen)
+  for id, inst in g.gcache:
+    if inst in rename and not (id in seen): return []
+  var keep: [Str] = []
+  for n, i in g.fn_inst:
+    if not (n in rename):
+      for a in i.args: keep.push(a + "")
+  for n, i in g.inst_of:
+    for a in i.args: keep.push(a + "")
+  targs = keep
+  return out
+
+# Each type parameter in n's types written as its argument.
+fn soa_subst(var n: Node, tps: [Str], args: [Str]):
+  n.ty = subst_words(n.ty, tps, args)
+  n.ret = subst_words(n.ret, tps, args)
+  for i in 0..n.kids.len: soa_subst(&n.kids[i], tps, args)
+
+fn subst_words(t: Str, tps: [Str], args: [Str]) -> Str:
+  if t == "": return ""
+  var out = ""
+  var i = 0
+  while i < t.len:
+    if is_name_char(t[i]):
+      var j = i
+      while j < t.len and is_name_char(t[j]): j += 1
+      let w = t[i..j]
+      var r = w + ""
+      for k in 0..tps.len:
+        if tps[k] == w: r = args[k] + ""
+      out += r
+      i = j
+    else:
+      out += t[i..i + 1]
+      i += 1
+  return out
+
+# Calls the first pass resolved to a renamed instance call it by its new name.
+# (x.f(args), a method call, becomes f(x, args), or f(&x, args) when f's first parameter is var.)
+fn soa_rewire(var n: Node, gcache: {Int: Str}, rename: {Str: Str}, firstvar: {Str: Bool}, var seen: {Int: Bool}):
+  if n.k == "call" and n.id in gcache and n.kids.len > 0:
+    let inst = gcache[n.id] + ""
+    if inst in rename:
+      if n.kids[0].k == "name":
+        n.kids[0].name = rename[inst] + ""
+        seen[n.id] = true
+      elif n.kids[0].k == "field" and n.kids[0].kids.len == 1:
+        var recv = copy_node(n.kids[0].kids[0])
+        var callee = copy_node(n.kids[0])
+        callee.k = "name"
+        callee.name = rename[inst] + ""
+        callee.kids = []
+        callee.id = -(1 << 41) - n.id * 4 - 1   # (new nodes get ids of their own: caches go by id)
+        var a0 = copy_node(n.kids[0])
+        a0.k = "arg"
+        a0.name = ""
+        a0.kids = []
+        a0.id = -(1 << 41) - n.id * 4 - 2
+        if inst in firstvar:
+          var r = copy_node(recv)
+          r.id = -(1 << 41) - n.id * 4 - 3
+          r.k = "ref"
+          r.op = "&"
+          r.kids = [recv]
+          a0.kids.push(r)
+        else: a0.kids.push(recv)
+        var kids = [callee, a0]
+        for i in 1..n.kids.len: kids.push(copy_node(n.kids[i]))
+        n.kids = kids
+        seen[n.id] = true
+  for i in 0..n.kids.len: soa_rewire(&n.kids[i], gcache, rename, firstvar, &seen)
 
 # Every generic instance's type arguments (the struct-of-arrays rewrite leaves out structs in them).
 fn inst_args(g: G) -> [Str]:
