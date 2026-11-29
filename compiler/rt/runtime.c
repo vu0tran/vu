@@ -1874,6 +1874,44 @@ static inline uint64_t vu_hash_int(int64_t v) {
 static inline uint64_t vu_hash_int(int64_t v) { return vu_siphash((const uint8_t *)&v, 8); }
 #endif
 
+/* Str keys of maps: a keyed multiply-mix in the style of wyhash, a few multiplications for a short
+   key (SipHash is about 80 instructions). Both operands of every multiplication carry a part of the
+   per-run secret key, so no input zeroes one of them without knowing it. It isn't a cryptographic
+   PRF: a map whose inserts start to probe far (VU_MPROBE slots, which random keys essentially never
+   reach) switches to SipHash for good, so keys chosen to collide still can't make a map slow. */
+#ifndef VU_MPROBE
+#define VU_MPROBE 96
+#endif
+#ifdef __SIZEOF_INT128__
+static inline uint64_t vu_r64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static inline uint64_t vu_r32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static inline uint64_t vu_fhash(const uint8_t *p, size_t n) {
+    uint64_t a, b, s = vu_sip_k0 ^ 0x2d358dccaa6c78a5ULL;
+    if (n <= 16) {
+        if (n >= 4) {
+            size_t q = (n >> 3) << 2;
+            a = (vu_r32(p) << 32) | vu_r32(p + q);
+            b = (vu_r32(p + n - 4) << 32) | vu_r32(p + n - 4 - q);
+        } else if (n > 0) {
+            a = ((uint64_t)p[0] << 16) | ((uint64_t)p[n >> 1] << 8) | p[n - 1];
+            b = 0;
+        } else a = b = 0;
+    } else {
+        size_t i = n;
+        do {
+            s = vu_mum(vu_r64(p) ^ vu_sip_k1, vu_r64(p + 8) ^ s);
+            p += 16;
+            i -= 16;
+        } while (i > 16);
+        a = vu_r64(p + i - 16);
+        b = vu_r64(p + i - 8);
+    }
+    return vu_mum(vu_sip_k1 ^ (uint64_t)n ^ 0x8bb84b93962eacc9ULL, vu_mum(a ^ vu_sip_k1, b ^ s));
+}
+#else
+static inline uint64_t vu_fhash(const uint8_t *p, size_t n) { return vu_siphash(p, n); }
+#endif
+
 /* Capabilities: zero-size tokens. Only main receives them, so only code handed one can use it. */
 typedef struct { char unused; } vu_cap;
 /* A function value: the C function, cast back to its real type at each call (vu_call_<type>), and the

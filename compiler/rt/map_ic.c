@@ -4,7 +4,7 @@ struct ME_@@M@@ { @@KC@@ key; @@VC@@ val; bool live; };
    Bigger maps hash with a keyed multiply-mix and probe an index into the entries (linear probing). An index slot is 0
    when empty, else the entry's number + 1 in its low 32 bits and the top 32 bits of the key's hash
    above them, so a probe passes over other keys without reading their entries. */
-static inline uint64_t vu_mhash_@@M@@(const @@KC@@ *k) { return vu_hash_int((int64_t)*k); }
+static inline uint64_t vu_mhash_@@M@@(const @@M@@ *m, const @@KC@@ *k) { (void)m; return vu_hash_int((int64_t)*k);}
 /* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
 static inline int64_t vu_mfindh_@@M@@(const @@M@@ *m, const @@KC@@ *k, uint64_t h, uint64_t *at) {
     uint64_t mask = (uint64_t)m->nidx - 1, tag = h & 0xFFFFFFFF00000000ULL;
@@ -26,7 +26,7 @@ static int64_t vu_mfind_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
         return -1;
     }
     uint64_t at;
-    return vu_mfindh_@@M@@(m, k, vu_mhash_@@M@@(k), &at);
+    return vu_mfindh_@@M@@(m, k, vu_mhash_@@M@@(m, k), &at);
 }
 static void vu_mindex_@@M@@(@@M@@ *m, int64_t want) {
     int64_t j = 0;
@@ -40,7 +40,7 @@ static void vu_mindex_@@M@@(@@M@@ *m, int64_t want) {
     m->nidx = n;
     uint64_t mask = (uint64_t)n - 1;
     for (int64_t i = 0; i < m->nents; i++) {
-        uint64_t h = vu_mhash_@@M@@(&m->ents[i].key);
+        uint64_t h = vu_mhash_@@M@@(m, &m->ents[i].key);
         uint64_t s = h & mask;
         while (m->idx[s]) s = (s + 1) & mask;
         m->idx[s] = (h & 0xFFFFFFFF00000000ULL) | (uint64_t)(i + 1);
@@ -54,7 +54,7 @@ static void vu_mbig_@@M@@(@@M@@ *m) {
 static int64_t vu_madd_@@M@@(@@M@@ *m, @@KC@@ *k, uint64_t h, uint64_t at, bool take) {
     bool probe = false;
     if (!m->nidx) {
-        if (m->nents >= VU_SMALL_MAP) { vu_mbig_@@M@@(m); h = vu_mhash_@@M@@(k); probe = true; }
+        if (m->nents >= VU_SMALL_MAP) { vu_mbig_@@M@@(m); h = vu_mhash_@@M@@(m, k); probe = true; }
     } else if ((m->nents + 1) * 4 > m->nidx * 3) { vu_mindex_@@M@@(m, (m->live + 1) * 2); probe = true; }
     if (m->nents >= (int64_t)UINT32_MAX - 1) vu_oom();   /* (the index holds an entry's number + 1 in 32 bits) */
     if (m->nents == m->cap) {
@@ -80,7 +80,7 @@ static int64_t vu_madd_@@M@@(@@M@@ *m, @@KC@@ *k, uint64_t h, uint64_t at, bool 
 static void vu_mput_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
-    if (m->nidx) { h = vu_mhash_@@M@@(k); e = vu_mfindh_@@M@@(m, k, h, &at); }
+    if (m->nidx) { h = vu_mhash_@@M@@(m, k); e = vu_mfindh_@@M@@(m, k, h, &at); }
     else e = vu_mfind_@@M@@(m, k);
     if (e >= 0) { ME_@@M@@ *en = &m->ents[e]; en->val = v; (void)take; return; }
     e = vu_madd_@@M@@(m, k, h, at, take);
@@ -113,7 +113,7 @@ static @@VC@@ vu_mgetor_@@M@@(const @@M@@ *m, const @@KC@@ *k, @@VC@@ d) {
 static @@VC@@ *vu_mslot_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ d, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
-    if (m->nidx) { h = vu_mhash_@@M@@(k); e = vu_mfindh_@@M@@(m, k, h, &at); }
+    if (m->nidx) { h = vu_mhash_@@M@@(m, k); e = vu_mfindh_@@M@@(m, k, h, &at); }
     else e = vu_mfind_@@M@@(m, k);
     if (e >= 0) { (void)take; return &m->ents[e].val; }
     e = vu_madd_@@M@@(m, k, h, at, take);
