@@ -3738,3 +3738,20 @@ else in the expression names it (a call passing it with `&` could change it unde
 1.74 G, 0.13 s; Rust's `&s[a..b]` (a view) 3.69 G, 0.22 s. Attack round (targeted 1022): every
 reader, an empty slice, slices of a field and of a list element, the out-of-range message, and a
 comparison whose other side changes the string with `&` (copied as before): found nothing.
+
+**Weighed in this batch and not built:**
+
+- *`[Bool]` packed as bits.* Vu could (nothing points at an element; Rust's `Vec<bool>` must keep a
+  byte per element because `&mut bool` exists), and the README's nsieve gap to C++ was
+  `vector<bool>`'s bits on the Xeon VM. On this M1, nsieve 13: C++ with bits 0.80 s, 5.0 G
+  instructions; Rust with bytes 0.67 s, 3.6 G; Vu 0.68 s. Bits lose here (more instructions, and the
+  bytes already fit the caches), so a fixed choice would be wrong on one of the two machines.
+- *`__attribute__((pure))` on functions without effects,* so the C compiler could move calls out of
+  loops: almost every Vu function can stop the program (overflow, an index), and `pure` lets the C
+  compiler drop a call whose result isn't used, which would drop the stop.
+- *A cached hash in each `Str`,* since strings never change: the struct has no room for it without
+  growing every string by 8 bytes, and map keys are mostly freshly made (pieces, interpolations).
+- *`sep.join(parts)` of a list pushed in a loop and used once,* built straight into the string: the
+  pattern needs the list to be used nowhere else, which is rare in the programs here.
+- *`lines()`:* Vu has none; `split("\n")` is the idiom and is covered.
+- *A par loop indexing a struct list:* kept as one list (above).
