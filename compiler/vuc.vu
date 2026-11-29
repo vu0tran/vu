@@ -11195,6 +11195,8 @@ fn each_as_range(var g: G, n: Node) -> Bool:
   if not (et == "Int" or et == "Float" or et == "Bool" or et == "Byte" or plain): return false
   if names_node(n.kids[1], ln) or names_node(n.kids[1], "$" + n.name): return false
   let cv = "$" + n.name
+  # (the list's type as the first pass saw it: the struct-of-arrays rewrite reads it, c4b_soa.vu)
+  if g.ety_on: g.ety[n.kids[0].id] = g.vars[v].ty + ""
   var r = synth_node(&g, "range", n.line)
   r.name = cv
   var zero = synth_node(&g, "int", n.line)
