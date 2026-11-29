@@ -3574,4 +3574,8 @@ the released compiler checking itself 2.041 -> 1.654 G (-18.9%), 0.202 -> 0.176 
 `VU_PGO=1 compiler/build.sh` installs a profile-guided compiler (trained on checking vuc.vu alone:
 golint/main.vu checked with 17.9% fewer instructions, vtsc 15.5%); it isn't the default because the
 build took 102 s against 59 s (one run each, loaded machine).
+vjq is released profile-guided too, trained on jq's jq.test: man.test 7.44 -> 5.48 G (-26.4%), 0.54 ->
+0.41 s; `.` on 22 MB of generated JSON 4.47 -> 3.59 G (-19.7%), 0.35 -> 0.30 s; a select and join over
+it -13.8%; the five suites' results the same, and the packaged binary passes smoke.sh. Its build
+takes 17 s against 6 s.
 

@@ -69,7 +69,9 @@ case "$tool" in
     ./vu build --release $static shellcheck/vsc.vu -o "$out/vsc"
     name="vsc-v$v.$scname"; folder="vsc-v$v"; readme=shellcheck/README.md; alias=shellcheck; ext=tar.xz ;;
   vjq)
-    (cd jq && VU_SPLIT=off ../vu build --release $static vjq.vu -o "$out/vjq")
+    # profile-guided, trained on jq's own jq.test: man.test then runs 26% fewer instructions, `.` on
+    # 22 MB of JSON 20% (CHANGELOG.md, "vu build --pgo")
+    (cd jq && ../vu build $static vjq.vu -o "$out/vjq" --pgo "-L tests/modules --run-tests tests/jq.test")
     name="vjq-$v-$jqname"; readme=jq/README.md; alias=jq; bare="jq-$jqname" ;;
   vknip)
     ./vu build --release $static knip/vknip.vu -o "$out/vknip"
