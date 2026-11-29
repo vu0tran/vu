@@ -110,6 +110,12 @@ printf 'fn f(xs: [Int]) -> Int:\n  var t = 0\n  for i in 0..xs.len: t += xs[i]\n
 [ $rc -eq 0 ] && echo "$out" | grep -q "for i: 1 check on each pass" && echo "$out" | grep -q "'+' overflow" && [ ! -s "$work/cc.log" ]
 check "check --checks: lists the checks each loop makes on every pass, without the C compiler" $? "rc=$rc out=[$out]"
 
+# --checks also says which structs' lists are kept as a list per field (c4b_soa.vu), and which aren't
+printf 'type P:\n  x, y, z: Float\ntype Q:\n  a, b: Int\nfn main():\n  var ps: [P] = []\n  var qs: [Q] = []\n  for i in 0..9:\n    ps.push(P(1.0, 2.0, 3.0))\n    qs.push(Q(i, i))\n  var t = 0.0\n  for i in 0..ps.len: t += ps[i].x\n  var u = 0\n  for q in qs: u += q.a + q.b\n  print("{t} {u}")\n' > "$work/soa.vu"
+out=$($VU check --checks "$work/soa.vu" 2>&1); rc=$?
+[ $rc -eq 0 ] && echo "$out" | grep -q "soa.vu:1: \[P\] lists: a list per field" && ! echo "$out" | grep -q "\[Q\]"
+check "check --checks: names the structs whose lists are a list per field (not one whose loop reads every field)" $? "rc=$rc out=[$out]"
+
 printf 'fn main(os: Os) throws:\n  let s = os.read_stdin()?\n  print("{s.len}")\n' > "$work/rd.vu"
 out=$(head -c 200000 /dev/zero | $VU run "$work/rd.vu" 2>&1); rc=$?
 [ $rc -eq 0 ] && [ "$out" = "200000" ]; check "os.read_stdin(): all of standard input" $? "rc=$rc out=[$out]"

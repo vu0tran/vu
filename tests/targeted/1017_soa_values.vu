@@ -1,0 +1,49 @@
+# attack: split lists as values: returned by functions, kept in a map, in a list of lists and in an optional field, iterated as map values, unwrapped with if, moved, passed by var, and given to a closure; each read as when kept as one list
+# expect: output 35.0 28 7 3
+type P:
+  x, y: Float
+  n: Int
+
+type Bag:
+  groups: {Str: [P]}
+  lists: [[P]]
+  maybe: [P]?
+
+fn make(k: Int) -> [P]:
+  var ps: [P] = []
+  for i in 0..k:
+    ps.push(P(float(i), float(i) * 2.0, i))
+  return ps
+
+fn total(ps: [P]) -> Float:
+  var t = 0.0
+  for i in 0..ps.len:
+    t += ps[i].x
+  return t
+
+fn bump(var ps: [P]):
+  for i in 0..ps.len:
+    ps[i].n += 1
+
+fn main():
+  var b = Bag({}, [], nil)
+  b.groups["a"] = make(3)
+  b.groups["b"] = make(5)
+  b.lists.push(make(2))
+  b.lists.push(make(4))
+  b.maybe = make(6)
+  var s = 0.0
+  for k, v in b.groups:
+    s += total(v)
+  for l in b.lists:
+    s += total(l)
+  if m = b.maybe:
+    s += total(m)
+  var moved = make(7)
+  bump(&moved)
+  let again = moved
+  var cnt = 0
+  for i in 0..again.len:
+    cnt += again[i].n
+  let f = fn(xs: [P]) -> Int => xs.len
+  print("{s:.1} {cnt} {f(again)} {b.lists[1][3].n}")

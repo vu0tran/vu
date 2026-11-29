@@ -1,0 +1,20 @@
+# attack: lists of a module's plain struct kept as lists of its fields across modules: made and returned by the module, pushed to by the main file with the module's constructor, changed through a var parameter in the module, read in both files, and stored in a main-file struct
+# expect: output 55.0 66.0 72.5 11
+import geo
+
+type Holder:
+  pts: [geo.Pt]
+
+fn main():
+  var ps = geo.make(10)
+  ps.push(geo.Pt(10.0, 0.0, 0.0, 0.0, 10))
+  let a = geo.sum_x(ps)
+  geo.shift(&ps, 1.0)
+  var b = 0.0
+  for p in ps:
+    b += p.x
+  var h = Holder(ps)
+  var c = 0.0
+  for i in 0..h.pts.len:
+    c += h.pts[i].y
+  print("{a:.1} {b:.1} {c - 17.5:.1} {h.pts.len}")

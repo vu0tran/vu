@@ -1,0 +1,45 @@
+# attack: lists split per field written by a par loop's iterations (each owns its index), read by a borrowing closure and a nested function, passed to a function with two split parameters (the same list twice, and two lists), moved into an own parameter, and declared under the same name in two functions
+# expect: output 40425.0 455.0 11 50 100
+type P:
+  x, y: Float
+  z: Int
+
+fn dist2(ps: [P], qs: [P]) -> Float:
+  var s = 0.0
+  for i in 0..ps.len:
+    let d = ps[i].x - qs[i].x
+    s += d * d
+  return s
+
+fn two(a: [P], b: [P]) -> Int:
+  return a.len + b.len
+
+fn consume(own ps: [P]) -> Int:
+  return ps.len + int(ps[0].y)
+
+fn make_qs(n: Int) -> Int:
+  var ps: [P] = []
+  for i in 0..n:
+    ps.push(P(float(i) * 2.0, 0.0, 0))
+  return two(ps, ps)
+
+fn main():
+  let n = 50
+  var ps: [P] = []
+  var qs: [P] = []
+  for i in 0..n:
+    ps.push(P(float(i), float(n - i), 0))
+    qs.push(P(float(i) * 2.0, 0.0, 0))
+  par for i in 0..n:
+    ps[i].z = i * i
+  let a = dist2(ps, qs)
+  let ysum = fn(m: Int) -> Float => ps[0].y + ps[1].y + ps[2].y + ps[3].y + ps[4].y + ps[5].y + ps[6].y + ps[7].y + ps[8].y + ps[m].y
+  let k = ysum(9)
+  fn first_big() -> Int:
+    for i in 0..ps.len:
+      if ps[i].z > 100: return i
+    return -1
+  let b = first_big()
+  let d = make_qs(n)
+  let c = consume(qs)
+  print("{a:.1} {k:.1} {b} {c} {d}")

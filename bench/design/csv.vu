@@ -1,0 +1,19 @@
+fn main():
+  let n = arg(1, 1000000)
+  var text = ""
+  var seed = 7
+  for i in 0..n:
+    seed = seed *% 6364136223846793005 +% 1442695040888963407
+    let a = (seed >>> 33) % 100000
+    let b = (seed >>> 20) % 1000
+    text += "{i},{a},name{b},{b * 3}\n"
+  let reps = arg(2, 1)
+  var total = 0
+  var longest = 0
+  for r in 0..reps:
+    for line in text.split("\n"):
+      if line.len == 0: continue
+      let f = line.split(",")
+      total += (int(f[1]) else 0) + (int(f[3]) else 0)
+      longest = max(longest, f[2].len)
+  print("{total} {longest}")

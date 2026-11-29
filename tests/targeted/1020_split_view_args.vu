@@ -1,0 +1,20 @@
+# attack: s.split(sep) passed straight to a read-only [Str] parameter makes pieces that point into s: the callee keeps copies of them past the call (pushed into a list it returns, + "" of one), while another call passes the same text with & to a parameter that changes it (no views there), and the text is freed before the copies are read
+# expect: output b|c|b! 2 x,y
+fn keep(parts: [Str], var out: [Str]) -> Str:
+  for p in parts:
+    if p != "a": out.push(p)
+  return parts[1] + ""
+
+fn grow(var s: Str, parts: [Str]) -> Int:
+  s += ",z"
+  return parts.len
+
+fn main():
+  var out: [Str] = []
+  var first = ""
+  if arg(1, 1) == 1:
+    let text = "a,b" + ",c"
+    first = keep(text.split(","), &out)
+  var t = "x,y"
+  let n = grow(&t, t.split(","))
+  print(out[0] + "|" + out[1] + "|" + first + "! {n} " + t[0..3])

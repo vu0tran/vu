@@ -1,0 +1,61 @@
+# attack: a struct field holding a list of a plain struct split per field: built with [] by position and by name and left to its default, reached through a var parameter, a list of the structs indexed by a loop counter (ws[k].ps[i].x), passed on to a function whose own parameter is split, pushed to, stored whole, and a struct holding a list of another plain struct converted to JSON (kept as it is: its fields are seen by name), next to one constructed with a list from a split variable
+# expect: output 52.5 6 100.0 -2.0 {"qs":[{"x":1,"v":2,"tag":0}],"n":1} 3
+type P:
+  x, v: Float
+  tag: Int = 0
+
+type World:
+  ps: [P]
+  t: Float = 0.0
+
+type Q:
+  x, v: Float
+  tag: Int = 0
+
+type Box:
+  qs: [Q]
+  n: Int
+
+type Other:
+  rs: [P] = []
+  label: Str = "o"
+
+fn step(var w: World, dt: Float):
+  for i in 0..w.ps.len:
+    w.ps[i].x += w.ps[i].v * dt
+  w.t += dt
+
+fn tot(ps: [P]) -> Float:
+  var s = 0.0
+  for p in ps:
+    s += p.x
+  return s
+
+fn main():
+  var ws: [World] = []
+  for k in 0..3:
+    if k == 0: ws.push(World([], 0.0))
+    elif k == 1: ws.push(World(ps: []))
+    else: ws.push(World(t: 1.0, ps: []))
+    for i in 0..5:
+      ws[k].ps.push(P(float(i + k), 1.0))
+  for k in 0..ws.len:
+    step(&ws[k], 0.5)
+  var a = 0.0
+  for k in 0..ws.len:
+    a += tot(ws[k].ps)
+  var w0 = ws.pop()
+  w0.ps.push(P(100.0, 0.0))
+  let b = w0.ps.len
+  let c = w0.ps[5].x
+  w0.ps[1] = P(-1.0, -1.0)
+  let d = w0.ps[1].x + w0.ps[1].v
+  var bx = Box([], 1)
+  bx.qs.push(Q(1.0, 2.0))
+  var o = Other()
+  for i in 0..3:
+    o.rs.push(P(float(i), 0.0, i))
+  var made: [P] = []
+  made.push(P(5.0, 5.0))
+  let w2 = World(made, 2.0)
+  print("{a:.1} {b} {c:.1} {d:.1} {to_json(bx)} {o.rs.len + w2.ps.len - 1}")

@@ -1,0 +1,17 @@
+type Acc:
+  n: Int
+
+fn count_if(xs: [Int], p: fn(Int) -> Bool) -> Int:
+  var a = Acc(0)
+  for x in xs:
+    if p(x): a.n += 1
+  return a.n
+
+fn fold[T](xs: [T], init: T, f: fn(T, T) -> T) -> T:
+  var acc = init
+  for x in xs:
+    acc = f(acc, x)
+  return acc
+
+fn sum_map(xs: [Int], f: fn(Int) -> Int) -> Int:
+  return fold(xs, 0, fn(a, x) => a + f(x))

@@ -1,0 +1,48 @@
+type Rec:
+  key, val, grp: Int
+
+# A generic merge sort taking the order as a closure, used for three different orders.
+fn msort[T](var xs: [T], var tmp: [T], lo: Int, hi: Int, less: fn(T, T) -> Bool):
+  if hi - lo < 2: return
+  let mid = (lo + hi) / 2
+  msort(&xs, &tmp, lo, mid, less)
+  msort(&xs, &tmp, mid, hi, less)
+  var i = lo
+  var j = mid
+  var k = lo
+  while i < mid and j < hi:
+    if less(xs[j], xs[i]):
+      tmp[k] = xs[j]
+      j += 1
+    else:
+      tmp[k] = xs[i]
+      i += 1
+    k += 1
+  while i < mid:
+    tmp[k] = xs[i]
+    i += 1
+    k += 1
+  while j < hi:
+    tmp[k] = xs[j]
+    j += 1
+    k += 1
+  for t in lo..hi:
+    xs[t] = tmp[t]
+
+fn main():
+  let n = arg(1, 1000000)
+  var xs: [Rec] = []
+  var seed = 99
+  for i in 0..n:
+    seed = seed *% 6364136223846793005 +% 1442695040888963407
+    let r = seed >>> 16
+    xs.push(Rec(r % 1000000, i, (r >> 20) % 100))
+  var tmp = xs[0..xs.len]
+  var check = 0
+  msort(&xs, &tmp, 0, xs.len, fn(a, b) => a.key < b.key)
+  check += xs[n / 2].val
+  msort(&xs, &tmp, 0, xs.len, fn(a, b) => a.grp < b.grp or (a.grp == b.grp and a.val > b.val))
+  check += xs[n / 3].val
+  msort(&xs, &tmp, 0, xs.len, fn(a, b) => a.val < b.val)
+  check += xs[n / 4].key
+  print("{check}")

@@ -1,0 +1,35 @@
+# attack: closure specialization where the known parameter is called from a par loop's threads, captured by a closure inside the copy (that call goes through the value), passed on to a generic function, and called through a nested function of the copy
+# expect: output 15150 201 5150
+fn par_map_sum(xs: [Int], f: fn(Int) -> Int) -> Int:
+  var out: [Int] = [0] * xs.len
+  par for i in 0..xs.len:
+    out[i] = f(xs[i])
+  var s = 0
+  for v in out:
+    s += v
+  return s
+
+fn twice[T](x: T, f: fn(T) -> T) -> T:
+  return f(f(x))
+
+fn wrap_sum(xs: [Int], f: fn(Int) -> Int) -> Int:
+  let g = fn(x: Int) -> Int => f(x) % 7
+  fn h(x: Int) -> Int:
+    return f(x) - f(x) + x
+  var s = 0
+  for x in xs:
+    s += g(x)
+  return s + twice(0, h) * 0
+
+fn plus_fifty(xs: [Int], f: fn(Int) -> Int) -> Int:
+  var s = 0
+  for x in xs:
+    s += x
+  return s + twice(0, f)
+
+fn main():
+  var xs: [Int] = []
+  for i in 1..=100:
+    xs.push(i)
+  let k = 3
+  print("{par_map_sum(xs, fn(x) => x * k)} {wrap_sum(xs, fn(x) => x * x)} {plus_fifty(xs, fn(x) => x + 50)}")

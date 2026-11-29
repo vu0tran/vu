@@ -471,6 +471,15 @@ lower is better. (Earlier rounds measured on another VM, where every time was hi
   flips index the list by values read from it, which no check before the loop can cover.
 - nsieve's C++ version is fast because `vector<bool>` packs the sieve into bits; the others use a
   byte per number.
+- **Layout and copies the compiler chooses** (2026-11-29, on an Apple M1 Max, `bench/design/run.sh`,
+  not yet on the VM above). Nothing in Vu points into a list or a string, so a list of a plain struct
+  can be kept as a list per field, and a split loop can read its pieces where they are. Particles
+  updated a few fields at a time (`soa2`, 1M of them): Vu 0.25 s, Rust with a `Vec` of structs 0.49 s,
+  Rust with a `Vec` per field written by hand 0.25 s. A 16-field record moved 2 fields at a time and
+  read whole now and then (`soa_hc`, hot/cold split: the 2 hot fields' lists and one of the rest):
+  Vu 0.12 s, Rust `Vec<Rec>` 0.66 s, Rust split the same way by hand 0.12 s. Parsing CSV lines (`csv`, per pass): Vu 48 ms,
+  Rust collecting each line's fields 91 ms, Rust taking them from the split iterator 54 ms. A loop
+  that reads every field is kept as one list (it is faster that way).
 - Against Python 3.13 and JavaScript on Node 22 (`bench/dyn/compare.sh`: every language pinned to one
   core, the same size for all, median of 3, outputs checked): Vu is 4.3–140x faster than Python
   (binary-trees 15x, n-body 81x, spectral-norm 140x, nsieve 4.3x, fannkuch-redux 31x, mandelbrot 32x)

@@ -1,0 +1,44 @@
+# attack: a split struct field reached through a Shared value (s.value.ps[i].x), a split local with the same name as the field, a struct with a split field returned by a function, a World moved into an own parameter and swapped, and a closure reading the field
+# expect: output 6.0 12.0 1.0 3
+type P:
+  x, y: Float
+
+type World:
+  ps: [P]
+  n: Int
+
+type Z:
+  a, b: Float
+
+type ZBox:
+  zs: [Z]
+
+fn make() -> ZBox:
+  var zb = ZBox([])
+  zb.zs.push(Z(1.0, 0.0))
+  return zb
+
+fn count(own w: World) -> Int:
+  return w.ps.len
+
+fn main():
+  var w = World([], 0)
+  for i in 1..=3:
+    w.ps.push(P(float(i), 0.0))
+  var other = World([], 1)
+  swap(&w, &other)
+  swap(&w, &other)
+  let s = share(w)
+  var a = 0.0
+  for i in 0..s.value.ps.len:
+    a += s.value.ps[i].x
+  var ps: [P] = []
+  for i in 0..s.value.ps.len:
+    ps.push(P(s.value.ps[i].x * 2.0, 0.0))
+  let get = fn(i: Int) -> Float => ps[i].x
+  var b = 0.0
+  for i in 0..ps.len:
+    b += get(i)
+  let zb = make()
+  let c = zb.zs[0].a
+  print("{a:.1} {b:.1} {c:.1} {count(other) + 3}")

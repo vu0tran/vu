@@ -1,0 +1,14 @@
+# attack: a list split per field read past its end as a whole element (the gather checks the index as the list would, on the same line, with the same length)
+# expect: panic index 3 out of bounds for a list of length 3
+type P:
+  x, y: Float
+
+fn main():
+  var ps: [P] = []
+  for i in 0..3:
+    ps.push(P(float(i), 1.0))
+  var t = 0.0
+  for i in 0..ps.len:
+    t += ps[i].x
+  let p = ps[ps.len - 1 + arg(1, 1)]
+  print("{t} {p.y}")

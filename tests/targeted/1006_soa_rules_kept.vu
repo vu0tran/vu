@@ -1,0 +1,11 @@
+# attack: a program the checker rejects as written (pushing to a list while a for loop borrows it) stays rejected though the list would be split per field, where the rewritten loop (an index loop) would be allowed
+# expect: reject can't be modified while the loop/binding
+type P:
+  x, y: Float
+
+fn main():
+  var ps: [P] = []
+  ps.push(P(1.0, 2.0))
+  for p in ps:
+    ps.push(P(p.y, p.x))
+  print("{ps.len}")

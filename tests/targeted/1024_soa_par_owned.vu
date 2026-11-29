@@ -1,0 +1,24 @@
+# attack: par loops over split lists: each written list's parts are swapped out for the loop (iteration i owns element i of each), a field written by op-assign, a whole element stored, another split list only read at other indexes, and the parts back in the list afterwards (its length, pushes, reads)
+# expect: output 4950.0 495100 991 101
+type P:
+  x, y: Float
+  n, m: Int
+
+fn main():
+  var ps: [P] = []
+  var qs: [P] = []
+  for i in 0..100:
+    ps.push(P(float(i), 0.0, 0, 0))
+    qs.push(P(0.0, 0.0, i, 0))
+  par for i in 0..ps.len:
+    ps[i].y += ps[i].x
+    ps[i].n = qs[99 - i].n + qs[0].n
+  par for i in 0..qs.len:
+    qs[i] = P(1.0, 2.0, i * 10, 1)
+  var t = 0.0
+  var u = 0
+  for i in 0..ps.len:
+    t += ps[i].y
+    u += ps[i].n * 100 + qs[i].m
+  ps.push(P(1.0, 1.0, 1, 1))
+  print("{t:.1} {u / 100 * 100 + 0 * u} {qs[99].n + qs[0].m} {ps.len}")

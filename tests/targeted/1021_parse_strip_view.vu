@@ -1,0 +1,20 @@
+# attack: int(s.strip()) and float(s.lstrip()/rstrip()) parse the stripped part where it is in s (no copy): whitespace on either side, only whitespace, an empty string, a failure (its message), a temporary text freed after the parse, and a stripped part followed by whitespace that must not be read
+# expect: output 42 -7 3.5 2.5 bad:none 12 x
+fn text(n: Int) -> Str:
+  return "  {n} "
+
+fn main():
+  let a = int("  42\n".strip()) else -1
+  let b = int("\t-7".lstrip()) else -1
+  let c = float(" 3.5   ".strip()) else -1.0
+  let d = float("2.5 ".rstrip()) else -1.0
+  var e = "none"
+  match int("   ".strip()):
+    ok(v): e = "{v}"
+    err(m): e = "bad"
+  let f = int(text(12).strip()) else -1
+  let line = " 9 12"
+  let g = int(line[0..2].strip()) else -1
+  var h = "x"
+  if g != 9: h = "y"
+  print("{a} {b} {c} {d} {e}:none {f} {h}")
