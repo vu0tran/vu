@@ -1854,6 +1854,13 @@ static inline void vu_thread_guard(void) {
 #ifdef VU_WASI
 static void vu_guard_init(void *top) { vu_stack_top = (uintptr_t)top; }
 #else
+/* A small loop the compiler unrolls whole (s_range); not under AddressSanitizer, where gcc then
+   reported a stack-use-after-scope that isn't one (a local whose address an inlined call takes). */
+#if defined(__SANITIZE_ADDRESS__)
+#define VU_UNROLL16
+#else
+#define VU_UNROLL16 _Pragma("GCC unroll 16")
+#endif
 #if defined(__SANITIZE_ADDRESS__)
 #define VU_ASAN 1
 #elif defined(__has_feature)

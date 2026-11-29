@@ -9264,7 +9264,10 @@ fn s_range(var g: G, n: Node) -> Bool:
     # the inner one by itself)
     if not n.flag and step == "1" and n.kids[0].k == "int" and n.kids[1].k == "int":
       let trips = n.kids[1].ival - n.kids[0].ival
-      if trips >= 2 and trips <= 16 and node_count(body, 0) <= 60: header = "_Pragma(\"GCC unroll 16\") " + header
+      # (VU_UNROLL16: the pragma, except under AddressSanitizer, where gcc's whole unrolling of a loop
+      # that inlines a call taking a local's address reported a stack-use-after-scope that isn't one:
+      # targeted 148 on Linux x86-64, with the map lookup's probe slot)
+      if trips >= 2 and trips <= 16 and node_count(body, 0) <= 60: header = "VU_UNROLL16 " + header
     let fl = push_fusable(g, n)
     if fl != "" and not n.flag and step == "1":
       # for i in a..b: xs.push(e), xs not otherwise named: room for every element made once, and each
@@ -10787,6 +10790,7 @@ fn spec_clean(lines: [Str], from: Int) -> Int:
   return deferred
 
 fn spec_name_ok(tok: Str) -> Bool:
+  if tok == "VU_UNROLL16": return true
   if tok.startswith("vu_vf") or tok == "vu_len" or tok == "vu_imin" or tok == "vu_imax" or tok == "vu_fmin" or tok == "vu_fmax": return true
   return tok.startswith("fn_") and tok.endswith("__vf")
 
@@ -18624,6 +18628,13 @@ fn rt_runtime() -> Str:
   s += "#ifdef VU_WASI\n"
   s += "static void vu_guard_init(void *top) {{ vu_stack_top = (uintptr_t)top; }}\n"
   s += "#else\n"
+  s += "/* A small loop the compiler unrolls whole (s_range); not under AddressSanitizer, where gcc then\n"
+  s += "   reported a stack-use-after-scope that isn't one (a local whose address an inlined call takes). */\n"
+  s += "#if defined(__SANITIZE_ADDRESS__)\n"
+  s += "#define VU_UNROLL16\n"
+  s += "#else\n"
+  s += "#define VU_UNROLL16 _Pragma(\"GCC unroll 16\")\n"
+  s += "#endif\n"
   s += "#if defined(__SANITIZE_ADDRESS__)\n"
   s += "#define VU_ASAN 1\n"
   s += "#elif defined(__has_feature)\n"
