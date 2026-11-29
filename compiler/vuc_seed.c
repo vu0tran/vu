@@ -1624,6 +1624,7 @@ static void *vu_main_thread(void *arg) { (void)arg; vu_thread_guard(); vu_main_r
 #if defined(VU_ONE_THREAD) && defined(__linux__)
 #include <ucontext.h>
 #include <sys/mman.h>
+VU_G ucontext_t vu_uc_main, vu_uc_vu;   /* (the start's context and main's, see vu_start) */
 static void vu_main_on_stack(void) { vu_main_rc = vu_main_fn(); vu_report_lock(); fflush(stdout); exit(vu_main_rc); }
 #endif
 static void vu_seed_init(void);
@@ -1659,7 +1660,6 @@ static int vu_start(int argc, char **argv, int (*fn)(void), const char *const *f
     {
         size_t guard = 1 << 16;
         char *mem = (char *)mmap(NULL, VU_MAIN_STACK + guard, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
-        static ucontext_t vu_uc_main, vu_uc_vu;
         if (mem != MAP_FAILED && mprotect(mem, guard, PROT_NONE) == 0 && getcontext(&vu_uc_vu) == 0) {
             vu_t_lo = (uintptr_t)(mem + guard);
             vu_t_hi = (uintptr_t)(mem + guard + VU_MAIN_STACK);
@@ -114964,147 +114964,147 @@ VU_FN vu_str fn_rt_runtime(void) {
     #line 15596 "vuc.vu"
     VU_AT(15596);
     #line 15596 "vuc.vu"
-    ({ vu_str _t4878 = vu_str_lit("static void vu_main_on_stack(void) { vu_main_rc = vu_main_fn(); vu_report_lock(); fflush(stdout); exit(vu_main_rc); }\n", 118); vu_str_cat(&v_s, &_t4878); drop_Str(&_t4878); });
+    ({ vu_str _t4878 = vu_str_lit("VU_G ucontext_t vu_uc_main, vu_uc_vu;   /* (the start's context and main's, see vu_start) */\n", 93); vu_str_cat(&v_s, &_t4878); drop_Str(&_t4878); });
     #line 15597 "vuc.vu"
     VU_AT(15597);
     #line 15597 "vuc.vu"
-    ({ vu_str _t4881 = vu_str_lit("#endif\n", 7); vu_str_cat(&v_s, &_t4881); drop_Str(&_t4881); });
+    ({ vu_str _t4881 = vu_str_lit("static void vu_main_on_stack(void) { vu_main_rc = vu_main_fn(); vu_report_lock(); fflush(stdout); exit(vu_main_rc); }\n", 118); vu_str_cat(&v_s, &_t4881); drop_Str(&_t4881); });
     #line 15598 "vuc.vu"
     VU_AT(15598);
     #line 15598 "vuc.vu"
-    ({ vu_str _t4884 = vu_str_lit("static void vu_seed_init(void);\n", 32); vu_str_cat(&v_s, &_t4884); drop_Str(&_t4884); });
+    ({ vu_str _t4884 = vu_str_lit("#endif\n", 7); vu_str_cat(&v_s, &_t4884); drop_Str(&_t4884); });
     #line 15599 "vuc.vu"
     VU_AT(15599);
     #line 15599 "vuc.vu"
-    ({ vu_str _t4887 = vu_str_lit("static void vu_guard_init(void *top);\n", 38); vu_str_cat(&v_s, &_t4887); drop_Str(&_t4887); });
+    ({ vu_str _t4887 = vu_str_lit("static void vu_seed_init(void);\n", 32); vu_str_cat(&v_s, &_t4887); drop_Str(&_t4887); });
     #line 15600 "vuc.vu"
     VU_AT(15600);
     #line 15600 "vuc.vu"
-    ({ vu_str _t4890 = vu_str_lit("static int vu_start(int argc, char **argv, int (*fn)(void), const char *const *files) {\n", 88); vu_str_cat(&v_s, &_t4890); drop_Str(&_t4890); });
+    ({ vu_str _t4890 = vu_str_lit("static void vu_guard_init(void *top);\n", 38); vu_str_cat(&v_s, &_t4890); drop_Str(&_t4890); });
     #line 15601 "vuc.vu"
     VU_AT(15601);
     #line 15601 "vuc.vu"
-    ({ vu_str _t4893 = vu_str_lit("    vu_argc = argc;\n", 20); vu_str_cat(&v_s, &_t4893); drop_Str(&_t4893); });
+    ({ vu_str _t4893 = vu_str_lit("static int vu_start(int argc, char **argv, int (*fn)(void), const char *const *files) {\n", 88); vu_str_cat(&v_s, &_t4893); drop_Str(&_t4893); });
     #line 15602 "vuc.vu"
     VU_AT(15602);
     #line 15602 "vuc.vu"
-    ({ vu_str _t4896 = vu_str_lit("    vu_argv = argv;\n", 20); vu_str_cat(&v_s, &_t4896); drop_Str(&_t4896); });
+    ({ vu_str _t4896 = vu_str_lit("    vu_argc = argc;\n", 20); vu_str_cat(&v_s, &_t4896); drop_Str(&_t4896); });
     #line 15603 "vuc.vu"
     VU_AT(15603);
     #line 15603 "vuc.vu"
-    ({ vu_str _t4899 = vu_str_lit("    vu_files = files;\n", 22); vu_str_cat(&v_s, &_t4899); drop_Str(&_t4899); });
+    ({ vu_str _t4899 = vu_str_lit("    vu_argv = argv;\n", 20); vu_str_cat(&v_s, &_t4899); drop_Str(&_t4899); });
     #line 15604 "vuc.vu"
     VU_AT(15604);
     #line 15604 "vuc.vu"
-    ({ vu_str _t4902 = vu_str_lit("#if defined(_OPENMP) && defined(__APPLE__)\n", 43); vu_str_cat(&v_s, &_t4902); drop_Str(&_t4902); });
+    ({ vu_str _t4902 = vu_str_lit("    vu_files = files;\n", 22); vu_str_cat(&v_s, &_t4902); drop_Str(&_t4902); });
     #line 15605 "vuc.vu"
     VU_AT(15605);
     #line 15605 "vuc.vu"
-    ({ vu_str _t4905 = vu_str_lit("    /* libomp on macOS finds which thread is calling by default from the stack it runs on, and a task\n", 102); vu_str_cat(&v_s, &_t4905); drop_Str(&_t4905); });
+    ({ vu_str _t4905 = vu_str_lit("#if defined(_OPENMP) && defined(__APPLE__)\n", 43); vu_str_cat(&v_s, &_t4905); drop_Str(&_t4905); });
     #line 15606 "vuc.vu"
     VU_AT(15606);
     #line 15606 "vuc.vu"
-    ({ vu_str _t4908 = vu_str_lit("       runs on a stack of its own: a task's par loop or spawn then read another thread's OpenMP state\n", 102); vu_str_cat(&v_s, &_t4908); drop_Str(&_t4908); });
+    ({ vu_str _t4908 = vu_str_lit("    /* libomp on macOS finds which thread is calling by default from the stack it runs on, and a task\n", 102); vu_str_cat(&v_s, &_t4908); drop_Str(&_t4908); });
     #line 15607 "vuc.vu"
     VU_AT(15607);
     #line 15607 "vuc.vu"
-    ({ vu_str _t4911 = vu_str_lit("       (\"spawn can't be used inside a par loop\" outside one, or a crash). Mode 2 keeps the thread's id\n", 103); vu_str_cat(&v_s, &_t4911); drop_Str(&_t4911); });
+    ({ vu_str _t4911 = vu_str_lit("       runs on a stack of its own: a task's par loop or spawn then read another thread's OpenMP state\n", 102); vu_str_cat(&v_s, &_t4911); drop_Str(&_t4911); });
     #line 15608 "vuc.vu"
     VU_AT(15608);
     #line 15608 "vuc.vu"
-    ({ vu_str _t4914 = vu_str_lit("       in thread-local storage. Read when the first par loop starts; the environment's value wins. */\n", 102); vu_str_cat(&v_s, &_t4914); drop_Str(&_t4914); });
+    ({ vu_str _t4914 = vu_str_lit("       (\"spawn can't be used inside a par loop\" outside one, or a crash). Mode 2 keeps the thread's id\n", 103); vu_str_cat(&v_s, &_t4914); drop_Str(&_t4914); });
     #line 15609 "vuc.vu"
     VU_AT(15609);
     #line 15609 "vuc.vu"
-    ({ vu_str _t4917 = vu_str_lit("    setenv(\"KMP_GTID_MODE\", \"2\", 0);\n", 37); vu_str_cat(&v_s, &_t4917); drop_Str(&_t4917); });
+    ({ vu_str _t4917 = vu_str_lit("       in thread-local storage. Read when the first par loop starts; the environment's value wins. */\n", 102); vu_str_cat(&v_s, &_t4917); drop_Str(&_t4917); });
     #line 15610 "vuc.vu"
     VU_AT(15610);
     #line 15610 "vuc.vu"
-    ({ vu_str _t4920 = vu_str_lit("#endif\n", 7); vu_str_cat(&v_s, &_t4920); drop_Str(&_t4920); });
+    ({ vu_str _t4920 = vu_str_lit("    setenv(\"KMP_GTID_MODE\", \"2\", 0);\n", 37); vu_str_cat(&v_s, &_t4920); drop_Str(&_t4920); });
     #line 15611 "vuc.vu"
     VU_AT(15611);
     #line 15611 "vuc.vu"
-    ({ vu_str _t4923 = vu_str_lit("#ifdef VU_JSON_PANIC\n", 21); vu_str_cat(&v_s, &_t4923); drop_Str(&_t4923); });
+    ({ vu_str _t4923 = vu_str_lit("#endif\n", 7); vu_str_cat(&v_s, &_t4923); drop_Str(&_t4923); });
     #line 15612 "vuc.vu"
     VU_AT(15612);
     #line 15612 "vuc.vu"
-    ({ vu_str _t4926 = vu_str_lit("    vu_json = true;\n", 20); vu_str_cat(&v_s, &_t4926); drop_Str(&_t4926); });
+    ({ vu_str _t4926 = vu_str_lit("#ifdef VU_JSON_PANIC\n", 21); vu_str_cat(&v_s, &_t4926); drop_Str(&_t4926); });
     #line 15613 "vuc.vu"
     VU_AT(15613);
     #line 15613 "vuc.vu"
-    ({ vu_str _t4929 = vu_str_lit("#else\n", 6); vu_str_cat(&v_s, &_t4929); drop_Str(&_t4929); });
+    ({ vu_str _t4929 = vu_str_lit("    vu_json = true;\n", 20); vu_str_cat(&v_s, &_t4929); drop_Str(&_t4929); });
     #line 15614 "vuc.vu"
     VU_AT(15614);
     #line 15614 "vuc.vu"
-    ({ vu_str _t4932 = vu_str_lit("    const char *pj = getenv(\"VU_PANIC\");\n", 41); vu_str_cat(&v_s, &_t4932); drop_Str(&_t4932); });
+    ({ vu_str _t4932 = vu_str_lit("#else\n", 6); vu_str_cat(&v_s, &_t4932); drop_Str(&_t4932); });
     #line 15615 "vuc.vu"
     VU_AT(15615);
     #line 15615 "vuc.vu"
-    ({ vu_str _t4935 = vu_str_lit("    vu_json = pj && strcmp(pj, \"json\") == 0;\n", 45); vu_str_cat(&v_s, &_t4935); drop_Str(&_t4935); });
+    ({ vu_str _t4935 = vu_str_lit("    const char *pj = getenv(\"VU_PANIC\");\n", 41); vu_str_cat(&v_s, &_t4935); drop_Str(&_t4935); });
     #line 15616 "vuc.vu"
     VU_AT(15616);
     #line 15616 "vuc.vu"
-    ({ vu_str _t4938 = vu_str_lit("#endif\n", 7); vu_str_cat(&v_s, &_t4938); drop_Str(&_t4938); });
+    ({ vu_str _t4938 = vu_str_lit("    vu_json = pj && strcmp(pj, \"json\") == 0;\n", 45); vu_str_cat(&v_s, &_t4938); drop_Str(&_t4938); });
     #line 15617 "vuc.vu"
     VU_AT(15617);
     #line 15617 "vuc.vu"
-    ({ vu_str _t4941 = vu_str_lit("    vu_seed_init();\n", 20); vu_str_cat(&v_s, &_t4941); drop_Str(&_t4941); });
+    ({ vu_str _t4941 = vu_str_lit("#endif\n", 7); vu_str_cat(&v_s, &_t4941); drop_Str(&_t4941); });
     #line 15618 "vuc.vu"
     VU_AT(15618);
     #line 15618 "vuc.vu"
-    ({ vu_str _t4944 = vu_str_lit("    vu_guard_init(__builtin_frame_address(0));\n", 47); vu_str_cat(&v_s, &_t4944); drop_Str(&_t4944); });
+    ({ vu_str _t4944 = vu_str_lit("    vu_seed_init();\n", 20); vu_str_cat(&v_s, &_t4944); drop_Str(&_t4944); });
     #line 15619 "vuc.vu"
     VU_AT(15619);
     #line 15619 "vuc.vu"
-    ({ vu_str _t4947 = vu_str_lit("    vu_main_fn = fn;\n", 21); vu_str_cat(&v_s, &_t4947); drop_Str(&_t4947); });
+    ({ vu_str _t4947 = vu_str_lit("    vu_guard_init(__builtin_frame_address(0));\n", 47); vu_str_cat(&v_s, &_t4947); drop_Str(&_t4947); });
     #line 15620 "vuc.vu"
     VU_AT(15620);
     #line 15620 "vuc.vu"
-    ({ vu_str _t4950 = vu_str_lit("#ifdef VU_PROF\n", 15); vu_str_cat(&v_s, &_t4950); drop_Str(&_t4950); });
+    ({ vu_str _t4950 = vu_str_lit("    vu_main_fn = fn;\n", 21); vu_str_cat(&v_s, &_t4950); drop_Str(&_t4950); });
     #line 15621 "vuc.vu"
     VU_AT(15621);
     #line 15621 "vuc.vu"
-    ({ vu_str _t4953 = vu_str_lit("    vu_prof_start();\n", 21); vu_str_cat(&v_s, &_t4953); drop_Str(&_t4953); });
+    ({ vu_str _t4953 = vu_str_lit("#ifdef VU_PROF\n", 15); vu_str_cat(&v_s, &_t4953); drop_Str(&_t4953); });
     #line 15622 "vuc.vu"
     VU_AT(15622);
     #line 15622 "vuc.vu"
-    ({ vu_str _t4956 = vu_str_lit("#endif\n", 7); vu_str_cat(&v_s, &_t4956); drop_Str(&_t4956); });
+    ({ vu_str _t4956 = vu_str_lit("    vu_prof_start();\n", 21); vu_str_cat(&v_s, &_t4956); drop_Str(&_t4956); });
     #line 15623 "vuc.vu"
     VU_AT(15623);
     #line 15623 "vuc.vu"
-    ({ vu_str _t4959 = vu_str_lit("#if defined(VU_ONE_THREAD) && defined(__linux__) && !defined(VU_ASAN) && !defined(VU_MT) && !defined(_OPENMP) && !defined(VU_PROF) && !defined(VU_NO_MAIN_STACK)\n", 161); vu_str_cat(&v_s, &_t4959); drop_Str(&_t4959); });
+    ({ vu_str _t4959 = vu_str_lit("#endif\n", 7); vu_str_cat(&v_s, &_t4959); drop_Str(&_t4959); });
     #line 15624 "vuc.vu"
     VU_AT(15624);
     #line 15624 "vuc.vu"
-    ({ vu_str _t4962 = vu_str_lit("    /* A program that runs on one thread gets its big stack without a second thread: glibc's malloc\n", 100); vu_str_cat(&v_s, &_t4962); drop_Str(&_t4962); });
+    ({ vu_str _t4962 = vu_str_lit("#if defined(VU_ONE_THREAD) && defined(__linux__) && !defined(VU_ASAN) && !defined(VU_MT) && !defined(_OPENMP) && !defined(VU_PROF) && !defined(VU_NO_MAIN_STACK)\n", 161); vu_str_cat(&v_s, &_t4962); drop_Str(&_t4962); });
     #line 15625 "vuc.vu"
     VU_AT(15625);
     #line 15625 "vuc.vu"
-    ({ vu_str _t4965 = vu_str_lit("       and free take their locks (atomics) only once a program has started a thread, and every list\n", 100); vu_str_cat(&v_s, &_t4965); drop_Str(&_t4965); });
+    ({ vu_str _t4965 = vu_str_lit("    /* A program that runs on one thread gets its big stack without a second thread: glibc's malloc\n", 100); vu_str_cat(&v_s, &_t4965); drop_Str(&_t4965); });
     #line 15626 "vuc.vu"
     VU_AT(15626);
     #line 15626 "vuc.vu"
-    ({ vu_str _t4968 = vu_str_lit("       and string buffer goes through them. main switches to a stack of its own (VU_MAIN_STACK of\n", 98); vu_str_cat(&v_s, &_t4968); drop_Str(&_t4968); });
+    ({ vu_str _t4968 = vu_str_lit("       and free take their locks (atomics) only once a program has started a thread, and every list\n", 100); vu_str_cat(&v_s, &_t4968); drop_Str(&_t4968); });
     #line 15627 "vuc.vu"
     VU_AT(15627);
     #line 15627 "vuc.vu"
-    ({ vu_str _t4971 = vu_str_lit("       address space, used as it grows, a guard page below), which the overflow check knows. */\n", 96); vu_str_cat(&v_s, &_t4971); drop_Str(&_t4971); });
+    ({ vu_str _t4971 = vu_str_lit("       and string buffer goes through them. main switches to a stack of its own (VU_MAIN_STACK of\n", 98); vu_str_cat(&v_s, &_t4971); drop_Str(&_t4971); });
     #line 15628 "vuc.vu"
     VU_AT(15628);
     #line 15628 "vuc.vu"
-    ({ vu_str _t4974 = vu_str_lit("    {\n", 6); vu_str_cat(&v_s, &_t4974); drop_Str(&_t4974); });
+    ({ vu_str _t4974 = vu_str_lit("       address space, used as it grows, a guard page below), which the overflow check knows. */\n", 96); vu_str_cat(&v_s, &_t4974); drop_Str(&_t4974); });
     #line 15629 "vuc.vu"
     VU_AT(15629);
     #line 15629 "vuc.vu"
-    ({ vu_str _t4977 = vu_str_lit("        size_t guard = 1 << 16;\n", 32); vu_str_cat(&v_s, &_t4977); drop_Str(&_t4977); });
+    ({ vu_str _t4977 = vu_str_lit("    {\n", 6); vu_str_cat(&v_s, &_t4977); drop_Str(&_t4977); });
     #line 15630 "vuc.vu"
     VU_AT(15630);
     #line 15630 "vuc.vu"
-    ({ vu_str _t4980 = vu_str_lit("        char *mem = (char *)mmap(NULL, VU_MAIN_STACK + guard, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);\n", 151); vu_str_cat(&v_s, &_t4980); drop_Str(&_t4980); });
+    ({ vu_str _t4980 = vu_str_lit("        size_t guard = 1 << 16;\n", 32); vu_str_cat(&v_s, &_t4980); drop_Str(&_t4980); });
     #line 15631 "vuc.vu"
     VU_AT(15631);
     #line 15631 "vuc.vu"
-    ({ vu_str _t4983 = vu_str_lit("        static ucontext_t vu_uc_main, vu_uc_vu;\n", 48); vu_str_cat(&v_s, &_t4983); drop_Str(&_t4983); });
+    ({ vu_str _t4983 = vu_str_lit("        char *mem = (char *)mmap(NULL, VU_MAIN_STACK + guard, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);\n", 151); vu_str_cat(&v_s, &_t4983); drop_Str(&_t4983); });
     #line 15632 "vuc.vu"
     VU_AT(15632);
     #line 15632 "vuc.vu"

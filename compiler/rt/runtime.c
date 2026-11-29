@@ -1623,6 +1623,7 @@ static void *vu_main_thread(void *arg) { (void)arg; vu_thread_guard(); vu_main_r
 #if defined(VU_ONE_THREAD) && defined(__linux__)
 #include <ucontext.h>
 #include <sys/mman.h>
+VU_G ucontext_t vu_uc_main, vu_uc_vu;   /* (the start's context and main's, see vu_start) */
 static void vu_main_on_stack(void) { vu_main_rc = vu_main_fn(); vu_report_lock(); fflush(stdout); exit(vu_main_rc); }
 #endif
 static void vu_seed_init(void);
@@ -1658,7 +1659,6 @@ static int vu_start(int argc, char **argv, int (*fn)(void), const char *const *f
     {
         size_t guard = 1 << 16;
         char *mem = (char *)mmap(NULL, VU_MAIN_STACK + guard, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
-        static ucontext_t vu_uc_main, vu_uc_vu;
         if (mem != MAP_FAILED && mprotect(mem, guard, PROT_NONE) == 0 && getcontext(&vu_uc_vu) == 0) {
             vu_t_lo = (uintptr_t)(mem + guard);
             vu_t_hi = (uintptr_t)(mem + guard + VU_MAIN_STACK);
