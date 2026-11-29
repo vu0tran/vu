@@ -1,0 +1,13 @@
+# Owning closures made in a loop: each captures two values, is stored in a list, called, dropped.
+fn adder(n: Int, m: Int) -> fn(Int) -> Int:
+  return own fn(x) => (x * n + m) % 1000003
+
+fn main():
+  let n = arg(1, 200000)
+  let rounds = arg(2, 20)
+  var total = 0
+  for r in 0..rounds:
+    var fs: [fn(Int) -> Int] = []
+    for i in 0..n: fs.push(adder(i % 97 + r, i))
+    for i in 0..n: total = (total + fs[i](i)) % 1000000007
+  print("{total}")

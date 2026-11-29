@@ -1,0 +1,37 @@
+# attack: owning closures' captures come from the runtime's free lists by size: closures capturing nothing, plain values, a Str and a list, made in a loop, stored, replaced, moved into a struct and a task, dropped in bulk and made again, must each free their captures once and never see another closure's
+# expect: output 300 | hi7 | 6 | 10 | 4950 | 199990000
+type Holder:
+  f: fn(Int) -> Int
+
+fn const_fn() -> fn(Int) -> Int:
+  return own fn(x) => x + 300
+
+fn with_str(s: Str, k: Int) -> fn(Int) -> Str:
+  return own fn(x) => s + "{x + k}"
+
+fn with_list(xs: [Int]) -> fn(Int) -> Int:
+  var t = 0
+  for x in xs: t += x
+  return own fn(i) => t + i
+
+fn worker(own f: fn(Int) -> Int, own out: Chan[Int]):
+  out.send(f(5))
+
+fn main() throws:
+  let a = const_fn()
+  let b = with_str("hi", 2)
+  var c = with_list([1, 2, 3])
+  c = with_list([1, 2, 3, 4])
+  let h = Holder(with_list([1, 2]))
+  let ch: Chan[Int] = chan(1)
+  spawn worker(with_list([0]), ch)
+  let w = ch.recv()?
+  var many: [fn(Int) -> Int] = []
+  for i in 0..100: many.push(with_list([i]))
+  var s1 = 0
+  for i in 0..100: s1 += many[i](0)
+  many = []
+  for i in 0..20000: many.push(const_fn())
+  var s2 = 0
+  for i in 0..20000: s2 += many[i](i) - 300
+  print("{a(0)} | " + b(5) + " | {c(-4)} | {h.f(7) + w - 5} | {s1} | {s2}")
