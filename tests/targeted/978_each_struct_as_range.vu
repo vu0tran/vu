@@ -1,0 +1,38 @@
+# attack: for p in ps over plain-data structs runs as an index loop with a copy of each element: sums of fields, a function value given each element, a break, Int32 fields, and an overflowing sum
+# expect: panic integer overflow
+type P:
+  x, y: Int
+  w: Float
+
+type Q:
+  a: Int32
+  b: Int
+
+fn count(ps: [P], f: fn(P) -> Bool) -> Int:
+  var n = 0
+  for p in ps:
+    if f(p): n += 1
+  return n
+
+fn main():
+  var ps: [P] = []
+  for i in 0..500:
+    ps.push(P(i % 17 - 8, i * 3, float(i) * 0.5))
+  var sx = 0
+  var sw = 0.0
+  for p in ps:
+    sx += p.x * p.y
+    sw += p.w
+  var first = -1
+  for p in ps:
+    if p.y > 700:
+      first = p.x
+      break
+  var qs: [Q] = [Q(5, 6), Q(-7, 8)]
+  var sq = 0
+  for q in qs: sq += int(q.a) * q.b
+  print("{sx} {sw} {first} {count(ps, fn(p) => p.x > 2)} {sq}")
+  var big: [P] = [P(4611686018427387903, 1, 0.0), P(4611686018427387903, 1, 0.0), P(9, 1, 0.0)]
+  var t = 0
+  for p in big: t += p.x
+  print("unreachable {t}")

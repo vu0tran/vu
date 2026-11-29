@@ -3041,7 +3041,7 @@ fn par_split(g: G, e: Node, counter: Str, var split: {Str: Bool}):
     if v >= 0 and tkind(g, g.vars[v].ty) == "list": split[e.kids[0].name] = true
   for k in e.kids: par_split(g, k, counter, &split)
 
-# for x in xs over a list of numbers that the body never names: the range loop
+# for x in xs over a list of numbers or plain-data structs that the body never names: the range loop
 # for $x in 0..xs.len: let x = xs[$x] ..., which loop versioning can work on (tried sums, range proofs).
 fn each_as_range(var g: G, n: Node) -> Bool:
   if n.flag or n.name2 != "" or n.kids.len != 2 or n.kids[0].k != "name" or g.par_on: return false
@@ -3049,7 +3049,9 @@ fn each_as_range(var g: G, n: Node) -> Bool:
   let v = lookup(g, ln)
   if v < 0 or tkind(g, g.vars[v].ty) != "list": return false
   let et = inner_of(g.vars[v].ty)
-  if not (et == "Int" or et == "Float" or et == "Bool" or et == "Byte"): return false
+  # (numbers, or plain-data structs, which the let copies: what a for-in element is a view of)
+  let plain = tkind(g, et) == "struct" and is_copy(g, et)
+  if not (et == "Int" or et == "Float" or et == "Bool" or et == "Byte" or plain): return false
   if names_node(n.kids[1], ln) or names_node(n.kids[1], "$" + n.name): return false
   let cv = "$" + n.name
   var r = synth_node(&g, "range", n.line)
