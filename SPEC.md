@@ -69,7 +69,7 @@ way, used as `w.ps` in those forms, with `World(ps: [])` or a split list to buil
 programs write by hand as "struct of arrays"). The program behaves the same either way: the same
 checks and messages, the same results. Any other use (a slice, a sort, `in`, JSON, a list returned
 or kept in a struct field, a closure value taking it) keeps that struct's lists as they are.
-`VU_SOA=off` builds without it.
+Optimized builds only (`vu build`, `vu run --release`); `VU_SOA=off` builds without it.
 
 Structs are built with positional or named arguments: `Body(1, 2)` or `Body(x: 1, y: 2)`.
 A field can have a default, used when a construction leaves it out:

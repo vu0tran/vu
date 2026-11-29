@@ -3588,7 +3588,10 @@ one gets every runtime check. Measured (1M elements, median of 5 alternated runs
 
 So 1.9-2.0 times idiomatic Rust, tied with Rust written by hand in the other layout, every check on.
 Memory is higher (121 MB against 79 for `soa2`): each field's list grows by doubling on its own, as
-the hand-written Rust's `Vec`s do. `VU_SOA=off` builds without it, and `vu check --checks` names the structs whose lists are split
+the hand-written Rust's `Vec`s do. `VU_SOA=off` builds without it; quick builds (`vu run`, `--debug`) never split, since the program
+is checked and generated twice when a struct's lists are split: the compiler's own optimized build
+(one small struct, `LspPos`, split) spends 480 ms in the front end instead of 205 ms, against 40 s
+in the C compiler. `vu check --checks` names the structs whose lists are split
 (run_cli.sh checks one that is and one that isn't). Lists kept in struct fields (`World(ps: [P])`, the common case in
 larger programs) are split too when the field's name is no other field's (so `w.ps` means that
 field wherever it's written), the struct isn't converted to JSON (its fields are seen by name), and
