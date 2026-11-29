@@ -602,6 +602,22 @@ same check, with the same message, as when each operation is checked in order. R
 (on the main thread or a `par` worker) also stops with `panic: stack overflow` and exit
 code 101, as in Rust, instead of crashing with a signal.
 
+One sum is proved instead of checked (the tree-sum rule). Trees are owned, so no node is reachable
+twice, and nodes are separate allocations of at least two pointers, so fewer than 2^60 are alive. A
+function whose first parameter t is a borrowed node `T` (or `T?`), with no loops, closures or matches,
+that keeps `var n = c0`, adds to n only small constants (`n += c`) and its own results on t's links
+(`n += f(x, ...)` with `if x = t.left`, each link once), and returns n or a small constant, gives at
+most C times the nodes in t, where C (at most 7) is |c0| plus the constants' |c|, or the largest
+constant returned. Such adds into n aren't checked; anything else keeps every check:
+
+```
+fn count(t: Tree) -> Int:      # at most 1 per node: count's adds into n are not checked
+  var n = 1
+  if l = t.left: n += count(l)
+  if r = t.right: n += count(r)
+  return n
+```
+
 `main` runs on a thread with a 256 MB stack, so deep recursion (a recursive-descent parser,
 a compiler walking a deep tree) has room before it reaches that limit.
 

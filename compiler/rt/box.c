@@ -83,7 +83,8 @@ static inline void vu_rgn_off_@@X@@(vu_rgn *r) {
     r->chunks = mine;
 }
 #endif
-static inline @@T@@ *vu_box_@@X@@(@@T@@ v) {
+/* A node, not yet filled (a boxing copy of a function fills it: see box_variants). */
+static inline @@T@@ *vu_slot_@@X@@(void) {
 #ifdef VU_MALLOC
     @@T@@ *p = (@@T@@ *)vu_malloc(sizeof(@@T@@));
 #else
@@ -97,7 +98,6 @@ static inline @@T@@ *vu_box_@@X@@(@@T@@ v) {
             q = (@@T@@ *)fl->rcur;
             fl->rcur += VU_RNODE_@@X@@;
         }
-        *q = v;
         return q;
     }
 #endif
@@ -119,9 +119,9 @@ static inline @@T@@ *vu_box_@@X@@(@@T@@ v) {
 #endif
     }
 #endif
-    *p = v;
     return p;
 }
+static inline @@T@@ *vu_box_@@X@@(@@T@@ v) { @@T@@ *p = vu_slot_@@X@@(); *p = v; return p; }
 static inline void vu_release_@@X@@(@@T@@ *p) {
 #ifdef VU_MALLOC
     free(p);

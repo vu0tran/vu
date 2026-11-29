@@ -1,0 +1,51 @@
+# attack: functions whose result is boxed where they're called get a copy that takes the node first and fills it: early returns from loops and matches, a returned variable, a closure inside, an if chain, a var parameter changed meanwhile, a struct owning a Str and a list, an enum result, recursion through two functions, the same function called boxed and not
+# expect: output 36 11 13
+type Node:
+  name: Str
+  tags: [Int]
+  next: Node?
+
+type Ex:
+  Lit(n: Int)
+  Pair(a: Ex?, b: Ex?)
+
+fn chain(n: Int, var made: Int) -> Node:
+  made += 1
+  if n == 0: return Node("end", [0], nil)
+  for i in 0..3:
+    if i == n % 3:
+      let pick = fn(k: Int) -> Int => k * 2
+      return Node("n{n}", [pick(i)], chain(n - 1, &made))
+  let v = Node("never", [], nil)
+  return v
+
+fn ex(d: Int) -> Ex:
+  if d % 2 == 0: return Lit(d)
+  return Pair(ex2(d - 1), ex2(d - 1))
+
+fn ex2(d: Int) -> Ex:
+  if d <= 0: return Lit(0)
+  return ex(d)
+
+fn count(n: Node) -> Int:
+  var c = n.tags.len + n.name.len
+  if x = n.next: c += count(x)
+  return c
+
+fn esum(e: Ex) -> Int:
+  match e:
+    Lit(n): return n
+    Pair(a, b):
+      var s = 1
+      if x = a: s += esum(x)
+      if y = b: s += esum(y)
+      return s
+
+fn main():
+  var made = 0
+  let a = chain(5, &made)
+  let b = chain(2, &made)
+  let held: Node? = chain(1, &made)
+  var hs = 0
+  if h = held: hs = count(h)
+  print("{count(a) + count(b) + hs} {made} {esum(ex(7))}")

@@ -1,0 +1,45 @@
+# attack: sums the tree-sum rule leaves unchecked must still be exact: node counts and small weighted counts over trees built on par workers and on the main thread, an optional root, a function with a second parameter, early returns of constants, negative constants
+# expect: output 1048575 2097150 -1023 16376 6 0
+type T:
+  l, r: T?
+
+fn make(d: Int) -> T:
+  if d == 0: return T(nil, nil)
+  return T(make(d - 1), make(d - 1))
+
+fn count(t: T) -> Int:
+  var n = 1
+  if a = t.l: n += count(a)
+  if b = t.r: n += count(b)
+  return n
+
+fn weigh(t: T, k: Int) -> Int:
+  var n = 2
+  if k < 0: return 7
+  if a = t.l: n += weigh(a, k)
+  if b = t.r: n += weigh(b, k)
+  return n
+
+fn neg(t: T) -> Int:
+  var n = -1
+  if a = t.l: n += neg(a)
+  if b = t.r: n += neg(b)
+  return n
+
+fn ocount(o: T?) -> Int:
+  var n = 0
+  if t = o:
+    n += 1
+    n += ocount(t.l)
+    n += ocount(t.r)
+  return n
+
+fn main():
+  var parts: [Int] = [0] * 8
+  par for i in 0..8:
+    parts[i] = count(make(10))
+  var s = 0
+  for p in parts: s += p
+  let big = make(19)
+  let lone: T? = nil
+  print("{count(big)} {weigh(big, 1)} {neg(make(9))} {s} {weigh(make(1), -1) - 1} {ocount(lone)}")

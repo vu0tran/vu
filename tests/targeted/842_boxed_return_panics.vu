@@ -1,0 +1,18 @@
+# attack: a builder whose boxed result's node is taken before it's filled panics partway down: the program must stop cleanly with the panic, not run on with half-built nodes
+# expect: panic built 4
+type Node:
+  name: Str
+  next: Node?
+
+fn boom(d: Int) -> Node:
+  if d > 3: panic("built {d}")
+  return Node("b", boom(d + 1))
+
+fn count(n: Node) -> Int:
+  var c = 1
+  if x = n.next: c += count(x)
+  return c
+
+fn main():
+  let z = boom(0)
+  print("{count(z)}")
