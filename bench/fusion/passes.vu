@@ -1,0 +1,34 @@
+# The shape of vgolint's checks: R separate passes over a package's preorder, each skipping
+# nodes of the wrong kind, against one fused pass that tests every check per node.
+# `passes`: separate; `passes x`: fused; `passes x y`: fused, dispatched on kind. Same output.
+fn main():
+  let n = 400000
+  var k: [Int] = []
+  var s = 12345
+  for i in 0..n:
+    s = (s * 1103515245 + 12345) % 2147483648
+    k.push(s % 60)
+  var nodes: [Int] = []
+  for i in 0..n: nodes.push(i)
+  let mode = args().len
+  var hits = 0
+  for rep in 0..10:
+    if mode == 0:
+      for r in 0..150:
+        for x in nodes:
+          if k[x] != r % 60: continue
+          hits += 1
+    elif mode == 1:
+      for x in nodes:
+        let kd = k[x]
+        for r in 0..150:
+          if kd == r % 60: hits += 1
+    else:
+      # fused and dispatched: each kind lists the checks that want it (vlint's newr scheme)
+      for x in nodes:
+        let kd = k[x]
+        var r = kd
+        while r < 150:
+          hits += 1
+          r += 60
+  print("{hits}")
