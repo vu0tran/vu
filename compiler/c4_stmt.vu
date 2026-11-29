@@ -1078,7 +1078,43 @@ fn s_if(var g: G, n: Node) -> Bool:
   if_chain(&g, n, &ends)
   return finish_ends(&g, ends)
 
+# `if k in m:` whose block names m only as m[k] (and k can't change): the entry, found once
+fn in_fusion(var g: G, n: Node) -> Bool:
+  let c = n.kids[0]
+  if c.k != "bin" or c.op != "in" or c.kids[0].k != "name" or c.kids[1].k != "name": return false
+  let mt = probe_type(&g, c.kids[1])
+  if mt == "" or tkind(g, mt) != "map": return false
+  let mv = lookup(g, c.kids[1].name)
+  let kv = lookup(g, c.kids[0].name)
+  if mv < 0 or kv < 0 or g.vars[kv].mutable or g.vars[kv].ty != map_key(mt): return false
+  return only_indexed(n.kids[1], c.kids[1].name, c.kids[0].name)
+
+fn only_indexed(e: Node, m: Str, k: Str) -> Bool:
+  if e.k == "index" and e.kids[0].k == "name" and e.kids[0].name == m: return e.kids[1].k == "name" and e.kids[1].name == k
+  if e.k == "name" and e.name == m: return false
+  for x in e.kids:
+    if not only_indexed(x, m, k): return false
+  return true
+
 fn if_chain(var g: G, n: Node, var ends: [Snap]):
+  if not n.flag2 and in_fusion(&g, n):
+    let c = n.kids[0]
+    let mp = place(&g, c.kids[1])
+    let kp = place(&g, c.kids[0])
+    read_check(g, mp, n.line)
+    read_check(g, kp, n.line)
+    let ev = tmp(&g)
+    emit(&g, "int64_t " + ev + " = vu_mfind_" + mg(g, mp.ty) + "(&" + mp.code + ", &" + kp.code + ");")
+    let snap = snapshot(g)
+    open(&g, "if (" + ev + " >= 0) {{")
+    g.known_ents.push("{mp.root}|" + c.kids[0].name + "|" + ev)
+    let div = block(&g, n.kids[1], false)
+    g.known_ents.pop()
+    if not div: ends.push(snapshot(g))
+    restore(&g, snap)
+    close(&g)
+    else_part(&g, n, &ends)
+    return
   if not n.flag2:
     let c = value(&g, n.kids[0], "Bool")
     let snap = snapshot(g)

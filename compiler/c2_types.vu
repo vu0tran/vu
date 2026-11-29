@@ -261,6 +261,7 @@ type G:
   uses_norm: Bool = false   # s.normalize(): the normalization tables (rt/norm.c)
   fdefs: {Str: Node} = {}   # "Struct.field" -> the field's default (a constant expression)
   n32: {Str: Bool} = {}     # "Struct.field" of the fields declared Int32 (stored as int32_t, typed Int)
+  known_ents: [Str] = []    # "var|key|cvar": inside `if key in m:`, m[key] is entry cvar, found once (if_chain)
 
 fn new_gen(ctx: Ctx, var files: [Ctx]) -> G:
   var cps: [Str] = []

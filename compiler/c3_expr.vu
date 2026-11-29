@@ -56,6 +56,10 @@ fn place_at(var g: G, e: Node) -> Place:
     if tkind(g, b.ty) == "map":
       let kr = key_ref(&g, e.kids[1], map_key(b.ty), e.line)
       if kr == "": return no_place()
+      if e.kids[0].k == "name" and e.kids[1].k == "name" and g.known_ents.len > 0:
+        let want = "{b.root}|" + e.kids[1].name + "|"
+        for ke in g.known_ents:
+          if ke.startswith(want): return Place(true, b.root, "((" + b.code + ").ents[" + ke[want.len..ke.len] + "].val)", map_val(b.ty), false, b.ro)
       return Place(true, b.root, "(*vu_mget_" + mg(g, b.ty) + "(&" + b.code + ", " + kr + ", {e.line}))", map_val(b.ty), false, b.ro)
     if tkind(g, b.ty) != "list":
       err(g, e.line, "can't index a " + tn(b.ty) + "; only lists, strings and maps can be indexed")

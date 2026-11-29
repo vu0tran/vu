@@ -1,0 +1,33 @@
+# attack: `if k in m:` finds k's entry once for the m[k] in its block; += and = on m[k], a block that also adds or removes (not fused), else/elif branches, a key that's a var, list values pushed to, Int and Str keys must behave as two lookups
+# expect: output 11,12,21,22,31,a31b22c5xd0|8|10 91801161 3211
+fn main():
+  var m: {Str: Int} = {"a": 1, "b": 2}
+  var g: {Str: [Int]} = {}
+  var out = ""
+  for w in "a b c a d b a".split():
+    if w in m:
+      m[w] += 10
+      out += "{m[w]},"
+    elif w == "c":
+      m[w] = 5
+    else:
+      m["x" + w] = 0
+    if w in g: g[w].push(1)
+    else: g[w] = [0]
+  for k, v in m: out += k + "{v}"
+  var n: {Int: Int} = {}
+  for i in 0..10: n[i] = i
+  for i in 0..12:
+    if i in n:
+      n[i] = n[i] * 2
+      if i % 3 == 0: n.remove(i)
+  var t = 0
+  for k, v in n: t = t * 31 + k + v
+  var key = 4
+  if key in n:
+    out += "|{n[key]}"
+    key = 5
+    out += "|{n[key]}"
+  var gl = 0
+  for k, v in g: gl = gl * 10 + v.len
+  print(out + " {t} {gl}")
