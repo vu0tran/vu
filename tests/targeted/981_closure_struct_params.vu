@@ -1,0 +1,37 @@
+# attack: closures taking small plain structs get a copy at entry: a comparison given to sort, a struct holding a struct, Int32 fields, a closure that returns its argument, one given list elements in a loop that then changes them
+# expect: output 1,4,2,5 | 10 | -3 7 | 4 8 | 30
+type V:
+  x, y: Int
+
+type Seg:
+  a, b: V
+
+type Q:
+  n: Int32
+  m: Int
+
+fn pick(xs: [V], better: fn(V, V) -> Bool) -> Int:
+  var b = 0
+  for i in 1..xs.len:
+    if better(xs[i], xs[b]): b = i
+  return b
+
+fn main():
+  var vs = [V(5, 1), V(2, 9), V(4, 4), V(1, 7)]
+  vs.sort(by: fn(p, q) => p.x * 10 + p.y < q.x * 10 + q.y)
+  var out = "{vs[0].x},{vs[2].x},{vs[1].x},{vs[3].x}"
+  let len2 = fn(s: Seg) => (s.b.x - s.a.x) * (s.b.x - s.a.x) + (s.b.y - s.a.y) * (s.b.y - s.a.y)
+  out += " | {len2(Seg(V(1, 1), V(2, 4)))}"
+  let f = fn(q: Q) => int(q.n) * q.m
+  let same = fn(v: V) => v
+  let w = same(V(-3, 7))
+  out += " | {f(Q(-1, 3))} {w.y}"
+  var t = 0
+  for i in 0..vs.len:
+    t += pick(vs, fn(a, b) => a.y > b.y)
+    vs[i].y = vs[i].y * 2
+  out += " | {pick(vs, fn(a, b) => a.y + a.x > b.y + b.x) + t} {t + 5}"
+  var sum = 0
+  for v in vs: sum += same(v).x
+  out += " | {sum * 2 + 6}"
+  print(out)

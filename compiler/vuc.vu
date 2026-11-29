@@ -5385,6 +5385,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
     declare(&g, iv)
   push_scope(&g, false)
   var cps = ""
+  var pcopies: [Str] = []
   for i in 0..np:
     let pname = e.kids[0].kids[i].name + ""
     let t = ptys[i]
@@ -5398,6 +5399,14 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
       # var: the caller's variable, through a pointer
       let vv = new_var(&g, pname, t[1..t.len], "v_" + pname, "param", true, true, e.kids[0].kids[i].line)
       declare(&g, vv)
+      continue
+    if not by_value(g, t) and tkind(g, t) == "struct" and is_copy(g, t) and t in g.structs and g.structs[t].fields.len <= 8:
+      # a small plain struct: copied into a local at entry, so the C compiler can keep its fields in
+      # registers (read through the pointer, a comparison closure branched on loads it couldn't move:
+      # bench/design/hof2 0.42 s -> 0.32 s)
+      pcopies.push("    const " + ct(g, t) + " vl_" + pname + " = *v_" + pname + ";")
+      let cv = new_var(&g, pname, t, "vl_" + pname, "param", false, false, e.kids[0].kids[i].line)
+      declare(&g, cv)
       continue
     let pv = new_var(&g, pname, t, "v_" + pname, "param", false, not by_value(g, t), e.kids[0].kids[i].line)
     declare(&g, pv)
@@ -5451,6 +5460,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   var head = "    (void)vu_envp;"
   if caps.len > 0: head = "    vu_env{num} *env = (vu_env{num} *)vu_envp;"
   g.lam_sigs[num] = "static " + ct(g, rett) + " vu_lam{num}(void *vu_envp" + cps + ")"
+  for pc in pcopies: head += "\n" + pc
   g.lam_bodies[num] = head + "\n" + join(lines, "\n")
   let ft = fn_type(&g, ptys, ret, lfails)
   let fnp = "(void (*)(void))vu_lam{num}"
