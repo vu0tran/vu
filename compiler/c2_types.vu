@@ -227,7 +227,10 @@ type G:
   ety: {Int: Str} = {}
   split_views: {Int: Bool} = {}
   stack_lets: {Int: Bool} = {}  # let/var node id -> its list lives on the stack (stack_list_ok)
-  stack_vars: {Int: Bool} = {}  # variable index -> a list on the stack: never dropped
+  stack_vars: {Int: Bool} = {}
+  stack_bytes: Int = 0          # the stack lists' bytes in the function being generated
+  stack_budget: Int = 1024      # ... at most (256 in a function that calls itself)
+  const_int: {Str: Int} = {}    # const NAME = <int literal>: its value (a stack list's length)  # variable index -> a list on the stack: never dropped
   slice_views: {Int: Bool} = {} # s[a..b] node id -> read where it is (slice_view_ok) # split call node id -> its pieces may point into the text (stmts)
   # interfaces: each implementing function is an ordinary function named <interface fn>__impl__<type's
   # mg> (geo__area__impl__S_Circle); a value of the interface's type is a D_<name>: the value on the heap and the

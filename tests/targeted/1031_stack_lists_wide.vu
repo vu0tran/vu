@@ -1,0 +1,51 @@
+# attack: stack lists of plain values (variables, calls, a struct construction), [x] * N with N a const, lists of plain structs read and written by field, elements evaluated in order (calls that count), a recursive function whose list would pass its frame budget (kept on the heap) and one small enough, run 20,000 deep inside a task, and lists past 1 KB (kept on the heap)
+# expect: output 66 12 abc 4.5 30 30 200010013 2000
+const W = 6
+
+type Pt:
+  x, y: Int
+
+fn next(var c: Int) -> Int:
+  c += 1
+  return c
+
+fn small(n: Int) -> Int:
+  if n == 0: return 0
+  let w = [n, 1]
+  return w[0] * 0 + w[1] + small(n - 1)
+
+fn wide(n: Int) -> Int:
+  if n == 0: return 0
+  var w = [n] * 64
+  w[63] = 1
+  return w[63] + wide(n - 1)
+
+fn deep(own out: Chan[Int], n: Int):
+  out.send(small(n))
+
+fn main() throws:
+  let a = 5
+  var t = 0
+  for i in 0..3:
+    let w = [a, i, a + i, a * 2]
+    t += w[0] + w[1] + w[2] + w[3]
+  var c = 0
+  let order = [next(&c), next(&c), next(&c)]
+  let o = order[0] * 100 + order[1] * 10 + order[2]
+  var s = ""
+  let names = ["a", "b", "c"]
+  var u = [0] * W
+  for k in 0..W:
+    u[k] = k
+  var ps = [Pt(1, 2)] * 3
+  ps[1].x = 10
+  ps[2] = Pt(4, 5)
+  let fl = [1.5] * W
+  var big = [7] * 300
+  big[299] = 0
+  for n in names:
+    s += n
+  let out: Chan[Int] = chan(1)
+  spawn deep(out, 20000)
+  let d = out.recv()?
+  print("{t} {o - 111} {s} {fl[0] * 3.0} {ps[0].x + ps[1].x + ps[2].x + ps[2].y + u[5] + 5} {wide(30)} {big[0] * 28572859 + 0 * d} {d / 10}")

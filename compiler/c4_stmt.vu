@@ -2485,39 +2485,53 @@ fn stack_list_ok(var g: G, b: Node, i: Int) -> Bool:
   let st = b.kids[i]
   if st.k != "let" or st.kids.len != 1: return false
   let e = st.kids[0]
-  var n = 0
-  if e.k == "bin" and e.op == "*" and e.kids[0].k == "list" and e.kids[0].kids.len == 1 and e.kids[1].k == "int":
-    n = e.kids[1].ival
-  elif e.k == "list" and e.kids.len > 0: n = e.kids.len
-  else: return false
+  let n = stack_count(g, e)
   if n <= 0 or n > 512: return false
-  # (the elements literals, so the type is known without generating anything)
   var elems: [Node] = []
   if e.k == "bin": elems.push(copy_node(e.kids[0].kids[0]))
   else:
     for x in e.kids: elems.push(copy_node(x))
-  let et = stack_elem_type(st.ty, elems)
+  let et = stack_elem_type(&g, st.ty, elems)
   if et == "": return false
+  # (each list at most 1 KB, and the function's together within its budget)
+  let bytes = n * csize(g, et)
+  if bytes > 1024 or g.stack_bytes + bytes > g.stack_budget: return false
   for j in i + 1..b.kids.len:
     if not stack_uses_ok(g, b.kids[j], st.name): return false
   return true
 
-# The element type of a list of literals (or the one written: let w: [Float] = [0] * 8), or "".
-fn stack_elem_type(ty: Str, elems: [Node]) -> Str:
-  if ty != "":
-    if ty == "[Int]" or ty == "[Float]" or ty == "[Byte]" or ty == "[Bool]": return ty[1..ty.len - 1]
-    return ""
-  var et = ""
+# How many elements a list literal or [v] * N makes (N a literal or an Int const), or 0.
+fn stack_count(g: G, e: Node) -> Int:
+  if e.k == "bin" and e.op == "*" and e.kids[0].k == "list" and e.kids[0].kids.len == 1:
+    let c = e.kids[1]
+    if c.k == "int" and not c.big: return c.ival
+    if c.k == "name" and c.name in g.const_int and lookup(g, c.name) < 0: return g.const_int[c.name]
+    return 0
+  if e.k == "list": return e.kids.len
+  return 0
+
+# The element type (Int, Float, Byte, Bool or a plain struct), from the type written or from the
+# elements, or "". (Elements that are themselves lists, maps or closures: "" without looking.)
+fn stack_elem_type(var g: G, ty: Str, elems: [Node]) -> Str:
   for x in elems:
-    var t = ""
-    if x.k == "int" and not x.big: t = "Int"
-    elif x.k == "float": t = "Float"
-    elif x.k == "bool": t = "Bool"
-    elif x.k == "char": t = "Byte"
-    else: return ""
-    if et != "" and et != t: return ""
-    et = t
-  return et
+    if x.k == "list" or x.k == "map" or x.k == "lambda" or x.k == "nil": return ""
+  var et = ""
+  if ty != "":
+    if not (ty.len > 2 and ty[0] == '[' and ty[ty.len - 1] == ']'): return ""
+    et = resolve(&g, ty[1..ty.len - 1], 0)
+  else:
+    for x in elems:
+      var t = ""
+      if x.k == "int" and not x.big: t = "Int"
+      elif x.k == "float": t = "Float"
+      elif x.k == "bool": t = "Bool"
+      elif x.k == "char": t = "Byte"
+      else: t = probe_type(&g, x)
+      if et != "" and et != t: return ""
+      et = t
+  if et == "Int" or et == "Float" or et == "Byte" or et == "Bool": return et
+  if tkind(g, et) == "struct" and is_copy(g, et): return et
+  return ""
 
 fn stack_uses_ok(g: G, e: Node, w: Str) -> Bool:
   if e.k == "name" and e.name == w: return false
@@ -2556,24 +2570,26 @@ fn stack_let(var g: G, n: Node, ty: Str) -> Bool:
   if e.k == "bin": elems.push(copy_node(e.kids[0].kids[0]))
   else:
     for x in e.kids: elems.push(copy_node(x))
-  let et = stack_elem_type(n.ty, elems)
+  let et = stack_elem_type(&g, n.ty, elems)
   if et == "": return false
+  let cnt = stack_count(g, e)
+  let bytes = cnt * csize(g, et)
+  if cnt <= 0 or bytes > 1024 or g.stack_bytes + bytes > g.stack_budget: return false
+  g.stack_bytes += bytes
   let lt = reg(&g, "[" + et + "]")
   let ec = ct(g, et)
   let sb = tmp(&g)
+  emit(&g, ec + " " + sb + "[{cnt}];")
   if e.k == "bin":
-    let cnt = e.kids[1].ival
-    let v = value(&g, e.kids[0].kids[0], et)
+    let v = value(&g, elems[0], et)
     let tv = tmp(&g)
-    emit(&g, ec + " " + tv + " = " + v.code + "; " + ec + " " + sb + "[{cnt}]; for (int64_t vu_k = 0; vu_k < {cnt}; vu_k++) " + sb + "[vu_k] = " + tv + ";")
-    n_stack_decl(&g, n, lt, sb, cnt)
-    return true
-  var codes: [Str] = []
-  for x in e.kids:
-    let c = value(&g, x, et)
-    codes.push(c.code + "")
-  emit(&g, ec + " " + sb + "[{codes.len}] = {{" + join(codes, ", ") + "}};")
-  n_stack_decl(&g, n, lt, sb, codes.len)
+    emit(&g, ec + " " + tv + " = " + v.code + "; for (int64_t vu_k = 0; vu_k < {cnt}; vu_k++) " + sb + "[vu_k] = " + tv + ";")
+  else:
+    # (one by one, in order: a C initializer list doesn't say in which order its parts run)
+    for k in 0..elems.len:
+      let c = value(&g, elems[k], et)
+      emit(&g, sb + "[{k}] = " + c.code + ";")
+  n_stack_decl(&g, n, lt, sb, cnt)
   return true
 
 fn n_stack_decl(var g: G, n: Node, lt: Str, sb: Str, cnt: Int):

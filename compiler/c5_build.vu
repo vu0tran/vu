@@ -267,6 +267,11 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   var cps: [Str] = []
   g.const_vars = {}
   g.known = {}
+  # (stack lists: a frame's share; a function that calls itself keeps its frames small, since a deep
+  # recursion that fit before must still fit, on main's stack or a task's 8 MB)
+  g.stack_bytes = 0
+  g.stack_budget = 1024
+  if node.kids.len > 1 and mentions_name(node.kids[1], node.name): g.stack_budget = 256
   g.cur_kbase = g.kbase.get(name, "")
   if g.cur_kbase != "": g.rep_mute += 1   # (vu check --checks reports the function once)
   var kb: [Str] = []
@@ -589,6 +594,7 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
     if has_call(it.kids[0]): err(g, it.line, "a const must be a number, true/false, text (a string literal, or literals and other text consts joined with +), or arithmetic on other consts")
     let c = value(&g, it.kids[0], "")
     g.consts[it.name] = c.ty + ""
+    if it.kids[0].k == "int" and not it.kids[0].big: g.const_int[it.name] = it.kids[0].ival
     out.push("#define C_" + it.name + " (" + c.code + ")")
   # fields' defaults: constants (checked here, once; each construction that leaves the field out
   # evaluates its own copy)

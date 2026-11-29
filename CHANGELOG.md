@@ -4085,3 +4085,17 @@ read-only argument, a borrowing closure, a recursion, a list per loop pass, besi
 keeps a list on the heap; and a read past the end (the same message): found only my own test's
 mistakes. Touches s_let and the block loop in stmts (c4_stmt.vu, not loop code) and the three drop
 emitters (`emit_drops_from`, `emit_drops_scope`, run_block), which skip stack lists.
+
+**Stack lists, widened, with a frame budget.** A recursive function with a 512-Int stack list would
+have used 4 KB more stack per frame, so a recursion that fit before could overflow, on main's stack or
+a task's 8 MB. Now each stack list is at most 1 KB, a function's stack lists together at most 1 KB,
+and 256 bytes in a function that calls itself; past that a list stays on the heap. Within that: the
+elements may be any plain values (`[n, n, n]`, `[x] * N`, calls, struct constructions; evaluated one
+by one in order, not in a C initializer, whose order C leaves open), lists of plain structs
+(`[Pt(1, 2)] * 3`, then `ps[i].x = ...`), and N may be an Int const (`const W = 6`). `bench/design/
+tmpstruct` (a list of 8 plain structs per pass): 3.29 G instructions, 0.18 s -> **0.67 G, 0.04 s**;
+Rust `vec![P {..}; 8]` 0.71 G, 0.04 s. Attack round (targeted 1031): plain values, calls whose order
+matters, a const length, struct lists by field and whole, a recursive function whose list is past its
+budget (heap) and one within it run 20,000 deep inside a task, a list past 1 KB (heap), a [Str] list
+(heap): found only my own arithmetic in the expected line. In c5_build.vu: gen_fn_node sets the
+budget, gen_consts records Int consts' values.
