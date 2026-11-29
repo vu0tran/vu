@@ -1,0 +1,7 @@
+# expect: stack overflow
+fn down(n: Int) -> Int:
+  if n == 0: return 1
+  return (down(n - 1) * 3 + n) % 1000003
+
+fn main():
+  print("{down(100000000)}")

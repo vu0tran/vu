@@ -3242,6 +3242,8 @@ fn main(fs: Fs, os: Os):
   if os.env("VU_BITS") == "1": bits = true
   if os.env("VU_BITS") == "0": bits = false
   if bits: argl.push("-DVU_BITS")
+  # (VU_CDEFS="NAME=VALUE ...": more -D for the C compiler, for measuring the runtime's options)
+  for w in os.env("VU_CDEFS").split(): argl.push("-D" + w)
   if uses_par:
     if os.env("VU_PAR_OMP") == "1":
       for f in openmp_flags(fs, os): argl.push(f)

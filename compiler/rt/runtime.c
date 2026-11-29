@@ -857,7 +857,7 @@ static void vu_bits_free(vu_bits *b) { free(b->data); b->data = NULL; }
 /* A buffer of nb bytes in place of p (ob bytes, used of them in use, kept): realloc when neither is
    a size the free lists keep. */
 static void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {
-#ifndef VU_MALLOC
+#if !defined(VU_MALLOC) && !defined(VU_LGROW_REALLOC)
     if (VU_LSIZE(nb) || (p && VU_LSIZE(ob))) {
         void *d = vu_lalloc(nb);
         if (used) memcpy(d, p, used);
@@ -866,6 +866,11 @@ static void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {
     }
 #endif
     (void)ob; (void)used;
+#if defined(VU_LGROW_REALLOC) && !defined(VU_MALLOC)
+    /* (VU_LGROW_REALLOC: a growing buffer is realloc'd, which may extend it in place; a fresh one
+       still comes from the free lists, and any freed one goes back to them) */
+    if (!p) return vu_lalloc(nb);
+#endif
     void *d = realloc(p, nb);
     if (!d) vu_oom();
     return d;
@@ -2298,6 +2303,12 @@ static void vu_prof_start(void) {
 }
 #endif
 static void *vu_main_thread(void *arg) { (void)arg; vu_thread_guard(); vu_main_rc = vu_main_fn(); vu_report_lock(); vu_oflush(); exit(vu_main_rc); }
+#if defined(VU_ONE_THREAD) && defined(__linux__)
+#include <ucontext.h>
+#include <sys/mman.h>
+VU_G ucontext_t vu_uc_main, vu_uc_vu;   /* (the start's context and main's, see vu_start) */
+static void vu_main_on_stack(void) { vu_main_rc = vu_main_fn(); vu_report_lock(); vu_oflush(); exit(vu_main_rc); }
+#endif
 static void vu_seed_init(void);
 static void vu_guard_init(void *top);
 static int vu_start(int argc, char **argv, int (*fn)(void), const char *const *files) {
@@ -2326,6 +2337,27 @@ static int vu_start(int argc, char **argv, int (*fn)(void), const char *const *f
     vu_main_fn = fn;
 #ifdef VU_PROF
     vu_prof_start();
+#endif
+#if defined(VU_ONE_THREAD) && defined(__linux__) && !defined(VU_ASAN) && !defined(VU_MT) && !defined(_OPENMP) && !defined(VU_PROF) && !defined(VU_NO_MAIN_STACK)
+    /* A program that runs on one thread gets its big stack without a second thread: glibc's malloc
+       and free take their locks (atomics) only once a program has started a thread, and every list
+       and string buffer goes through them. main switches to a stack of its own (VU_MAIN_STACK of
+       address space, used as it grows, a guard page below), which the overflow check knows. */
+    {
+        size_t guard = 1 << 16;
+        char *mem = (char *)mmap(NULL, VU_MAIN_STACK + guard, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
+        if (mem != MAP_FAILED && mprotect(mem, guard, PROT_NONE) == 0 && getcontext(&vu_uc_vu) == 0) {
+            vu_t_lo = (uintptr_t)(mem + guard);
+            vu_t_hi = (uintptr_t)(mem + guard + VU_MAIN_STACK);
+            vu_t_guarded = true;
+            vu_uc_vu.uc_stack.ss_sp = mem + guard;
+            vu_uc_vu.uc_stack.ss_size = VU_MAIN_STACK;
+            vu_uc_vu.uc_link = &vu_uc_main;
+            makecontext(&vu_uc_vu, (void (*)(void))vu_main_on_stack, 0);
+            swapcontext(&vu_uc_main, &vu_uc_vu);
+            return vu_main_rc;   /* (not reached: vu_main_on_stack exits) */
+        }
+    }
 #endif
 #ifndef VU_WASI
     pthread_attr_t at;
