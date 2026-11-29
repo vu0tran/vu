@@ -3611,3 +3611,31 @@ the function's frame). 4: 1,000 random range-proof programs (scratch generator: 
 masks and mods, affine indexes, literals near the limits; versioned vs `VU_NO_VERSIONING=1`) and
 run_loops seeds 0-1299: found nothing. All targeted tests (845), the profile (12) and debug (37)
 suites pass on this Mac; CI on the branch. The compiler's front end on itself: 241 -> 248 ms.
+
+## Round 36: what a function's lists hold
+
+Same machine, measurements and Rust as round 35.
+
+- **Element ranges.** Within a function, a list declared once as `[c, ...] * n` or a literal of Int
+  literals, whose every later write (`xs[i] = e`, `xs.push(e)`) has a range known without boxes,
+  holds only values in the hull of those ranges (passing it with `&`, reassigning it, `for var`,
+  compound writes or other changing methods give that up). Reads of it then have that range: a sum
+  over it is checked once before the loop (vaccum, which now also follows lets and products by a
+  literal), and arithmetic on its elements gets range proofs. `x % m` with m known nonzero is in
+  (-|m|, |m|) whatever x is. Int-list sums: 2.05G -> 1.03G instructions, 0.14 s -> 0.11 s (Rust
+  1.03G, 0.11 s).
+- **Length specialization from variables.** A struct-list literal given to a variable
+  (`var qs = [Q(...), ...]`) counts as a length of its type, as returned literals did.
+
+Looked at and not done: range proofs for while loops (flow-sensitive joins, narrowing by the loop's
+condition). The measured while loops don't need them: Collatz's `3 * x + 1` is unbounded, trial
+division's `d * d <= p` isn't a comparison the narrowing reads, and fannkuch's `lo += 1` / `hi -= 1`
+checks are already removed by clang (removing them by hand changed nothing). Edit distance's
+`prev[j] + 1`: the rows are written with values that grow by one a row, which needs an induction
+across loops, not a range of what is written.
+
+Attack rounds. 1: targeted 974 (sums and products over lists with known element ranges; lists
+written through &, with unknown pushes, or for var keeping their checks), 975 (elements known to be
+below 2^62 whose sum still overflows): found nothing. 2: 976 (a length-specialized function on
+longer, shorter and emptied lists): found nothing. All targeted tests (847 before 976), run_loops
+seeds 1300-1599 and 200 random range-proof programs pass.

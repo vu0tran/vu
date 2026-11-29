@@ -531,6 +531,18 @@ fn len_prepare(var g: G, items: [Node]):
     if one < 2 or one > 16: one = -1
     if f.ret in lens and lens[f.ret] != one: lens[f.ret] = -1
     else: lens[f.ret] = one
+  # and list literals of structs given to variables (var bodies = [Body(...), ...])
+  for name, f in g.fns:
+    if f.item < 0 or name in g.fn_inst or name in g.extern_fns: continue
+    if items[f.item].op == "extern" or items[f.item].k != "fn": continue
+    var tys: [Str] = []
+    var ls: [Int] = []
+    len_literals(g, items[f.item].kids[1], &tys, &ls)
+    for i in 0..tys.len:
+      var one = ls[i]
+      if one < 2 or one > 16: one = -1
+      if tys[i] in lens and lens[tys[i]] != one: lens[tys[i]] = -1
+      else: lens[tys[i]] = one
   if lens.len == 0: return
   var specs: [Str] = []
   var sparams: [Str] = []
@@ -553,6 +565,22 @@ fn len_prepare(var g: G, items: [Node]):
   for i in 0..specs.len:
     g.len_spec[specs[i]] = sparams[i] + ""
     g.len_val[specs[i]] = svals[i]
+
+# the list literals of a struct's values (all built by its name) that lets in e start variables with
+fn len_literals(g: G, e: Node, var tys: [Str], var ls: [Int]):
+  if e.k == "lambda" or e.k == "fnstmt": return
+  if e.k == "let" and e.kids.len == 1 and e.kids[0].k == "list" and e.kids[0].kids.len > 0:
+    let l = e.kids[0]
+    var sn = ""
+    var ok = true
+    for el in l.kids:
+      if el.k != "call" or el.kids.len == 0 or el.kids[0].k != "name": ok = false
+      elif sn == "": sn = el.kids[0].name + ""
+      elif el.kids[0].name != sn: ok = false
+    if ok and sn in g.structs and (e.ty == "" or e.ty == "[" + sn + "]"):
+      tys.push("[" + sn + "]")
+      ls.push(l.kids.len)
+  for k in e.kids: len_literals(g, k, &tys, &ls)
 
 # the lengths of the list literals body returns (-1 for a return of anything else)
 fn len_returns(e: Node, var out: [Int]):
