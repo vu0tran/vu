@@ -65,11 +65,42 @@ VU_G vu_pool vu_pool_@@X@@ VU_GI({ vu_give_chunk_@@X@@, NULL });
 #ifndef VU_PART
 __attribute__((constructor)) static void vu_pool_init_@@X@@(void) { vu_pool_@@X@@.next = vu_pools; vu_pools = &vu_pool_@@X@@; }
 #endif
+#define VU_RNODE_@@X@@ ((VU_NODE_@@X@@ + 7) & ~(size_t)7)
+#ifdef VU_RGN
+/* A region for this node type (see vu_rgn in the runtime): on, until the call it's for returns, the
+   one it interrupts (a nested one) saved in r; then off again, its chunks kept in r for the drop. */
+static inline void vu_rgn_on_@@X@@(vu_rgn *r) {
+    struct vu_fls_@@X@@ *fl = &vu_fl_@@X@@;
+    *r = (vu_rgn){fl->rcur, fl->rend, fl->rchunks, fl->rfree, fl->ron};
+    fl->rcur = fl->rend = NULL;
+    fl->rchunks = fl->rfree = NULL;
+    fl->ron = 1;
+}
+static inline void vu_rgn_off_@@X@@(vu_rgn *r) {
+    struct vu_fls_@@X@@ *fl = &vu_fl_@@X@@;
+    void *mine = fl->rchunks;
+    fl->rcur = r->cur; fl->rend = r->end; fl->rchunks = r->chunks; fl->rfree = r->free; fl->ron = r->on;
+    r->chunks = mine;
+}
+#endif
 static inline @@T@@ *vu_box_@@X@@(@@T@@ v) {
 #ifdef VU_MALLOC
     @@T@@ *p = (@@T@@ *)vu_malloc(sizeof(@@T@@));
 #else
     struct vu_fls_@@X@@ *fl = &vu_fl_@@X@@;
+#ifdef VU_RGN
+    if (fl->ron) {
+        @@T@@ *q = (@@T@@ *)fl->rfree;
+        if (q) { VU_UNPOISON(q, VU_NODE_@@X@@); memcpy(&fl->rfree, q, sizeof(void *)); }
+        else {
+            if ((size_t)(fl->rend - fl->rcur) < VU_RNODE_@@X@@) vu_rgn_more(&fl->rcur, &fl->rend, &fl->rchunks, VU_RNODE_@@X@@);
+            q = (@@T@@ *)fl->rcur;
+            fl->rcur += VU_RNODE_@@X@@;
+        }
+        *q = v;
+        return q;
+    }
+#endif
 #if defined(_OPENMP) || defined(VU_MT)
     if (!fl->head && __atomic_load_n(&vu_chunks_@@X@@, __ATOMIC_RELAXED)) vu_take_chunk_@@X@@();
 #endif
@@ -96,6 +127,10 @@ static inline void vu_release_@@X@@(@@T@@ *p) {
     free(p);
 #else
     struct vu_fls_@@X@@ *fl = &vu_fl_@@X@@;
+#ifdef VU_RGN
+    /* (freed while its region is on: made in it, since nothing older is reachable then) */
+    if (fl->ron) { memcpy(p, &fl->rfree, sizeof(void *)); fl->rfree = p; VU_POISON(p, VU_NODE_@@X@@); return; }
+#endif
     memcpy(p, &fl->head, sizeof(void *));
     fl->head = p;
     VU_POISON(p, VU_NODE_@@X@@);   /* any later access to this freed node is reported */

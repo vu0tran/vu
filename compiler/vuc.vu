@@ -6229,6 +6229,42 @@ fn pdesc(pn: Str) -> Str:
   if pn.len > 0 and pn[0] == '#': return "argument " + pn[1..pn.len]
   return "parameter '" + pn + "'"
 
+# A region for a lent argument (see vu_rgn in the runtime): the node type's box name when argument a
+# is a call to a function taking only plain values (no var or own parameter, not one that fails) and
+# its result, of type t, is a tree of one node type: a struct or enum (or an optional of one) whose
+# fields are plain values or optionals of itself, with no boxed variants. Such a call can reach no
+# node made before it, so every node it makes is in its result or freed before it returns.
+fn rgn_box(g: G, a: Node, t: Str) -> Str:
+  if a.k != "call" or a.kids[0].k != "name": return ""
+  let fname = a.kids[0].name
+  if not (fname in g.fns) or fname in g.gfn_nodes or lookup(g, fname) >= 0: return ""
+  if g.fns[fname].fails: return ""
+  for pa in g.fns[fname].params:
+    if pa.is_var or pa.is_own: return ""
+    let k = tkind(g, pa.ty)
+    if not is_scalar(pa.ty) and not ((k == "struct" or k == "enum") and is_copy(g, pa.ty)): return ""
+  var base = t + ""
+  if tkind(g, t) == "opt":
+    if opt_inline(g, t): return ""
+    base = inner_of(t)
+  let bk = tkind(g, base)
+  if bk != "struct" and bk != "enum": return ""
+  let link = base + "?"
+  var links = 0
+  if bk == "struct":
+    for f in g.structs[base].fields:
+      if f.ty == link: links += 1
+      elif not is_copy(g, f.ty): return ""
+  else:
+    let nv = g.enums[base].variants.len
+    for i in 0..nv:
+      if boxed_key(base, i) in g.boxed: return ""
+      for f in g.enums[base].variants[i].fields:
+        if f.ty == link: links += 1
+        elif not is_copy(g, f.ty): return ""
+  if links == 0 or csize(g, base) > 1024: return ""
+  return box_name(g, base)
+
 fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args:
   # A variable passed to an owned parameter is moved after the other arguments are evaluated (so
   # consume(items, items.len) works); to keep that order in C, such calls evaluate every argument
@@ -6383,8 +6419,16 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           let co = coerce(g, r.code, r.ty, pt, a.line)
           code = co.code + ""
         let tv = tmp(&g)
-        pre.push(ct(g, pt) + " " + tv + " = " + code + ";")
-        if not is_copy(g, pt) and not lent: post.push(drop_code(g, pt, tv))
+        let rb = rgn_box(g, a, pt)
+        if rb != "" and not lent:
+          # built in a region of its own, freed all at once after this call (see rgn_box)
+          let rv = tmp(&g)
+          let dc = drop_code(g, pt, tv)
+          pre.push("VU_RGN_ON(" + rb + ", " + rv + "); " + ct(g, pt) + " " + tv + " = " + code + "; VU_RGN_OFF(" + rb + ", " + rv + ");")
+          post.push("VU_RGN_DROP(" + rv + ", " + dc[0..dc.len - 1] + ");")
+        else:
+          pre.push(ct(g, pt) + " " + tv + " = " + code + ";")
+          if not is_copy(g, pt) and not lent: post.push(drop_code(g, pt, tv))
         if by_value(g, pt): codes.push(tv)
         else: codes.push("&" + tv)
         continue
@@ -10466,12 +10510,12 @@ fn build(var g: G, items: [Node]) -> Str:
   var tl = ["uintptr_t floor;"]
   for key in boxed:
     let bx = "{sk_index(key)}_" + sk_name(key)
-    out.push("struct vu_fls_" + bx + " {{ T_" + bx + " *head; int64_t n, own; }};")
+    out.push("struct vu_fls_" + bx + " {{ T_" + bx + " *head; int64_t n, own; char *rcur, *rend; void *rchunks, *rfree; int ron; }};")
     tl.push("struct vu_fls_" + bx + " fl_" + bx + ";")
   for t in g.types:
     if tkind(g, t) == "opt" and not opt_inline(g, t):
       let bx = box_name(g, inner_of(t))
-      out.push("struct vu_fls_" + bx + " {{ " + ct(g, inner_of(t)) + " *head; int64_t n, own; }};")
+      out.push("struct vu_fls_" + bx + " {{ " + ct(g, inner_of(t)) + " *head; int64_t n, own; char *rcur, *rend; void *rchunks, *rfree; int ron; }};")
       tl.push("struct vu_fls_" + bx + " fl_" + bx + ";")
   out.push("struct vu_tl_s {{ " + join(tl, " ") + " }};")
   out.push("VU_G VU_TL struct vu_tl_s vu_tl;")
@@ -14042,21 +14086,6 @@ fn rt_runtime() -> Str:
   s += "/* printf prints a NaN with its sign bit set as \"-nan\"; Python prints every NaN as \"nan\". */\n"
   s += "static inline double vu_nan_plain(double v) {{ return isnan(v) ? __builtin_nan(\"\") : v; }}\n"
   s += "static void *vu_malloc(size_t n) {{ void *p = malloc(n); if (!p) vu_oom(); return p; }}\n"
-  s += "/* Each thread carves tree nodes from its own blocks and keeps its own free lists, so no locking is needed. */\n"
-  s += "VU_G VU_TL char *vu_cur, *vu_end;\n"
-  s += "/* n bytes aligned to al (a power of two, at least 8): a node of 24 bytes takes 24, not 32 */\n"
-  s += "static void *vu_bump(size_t n, size_t al) {{\n"
-  s += "    n = (n + al - 1) & ~(al - 1);\n"
-  s += "    if (vu_cur) vu_cur = (char *)(((uintptr_t)vu_cur + al - 1) & ~(uintptr_t)(al - 1));\n"
-  s += "    if (!vu_cur || vu_cur > vu_end || (size_t)(vu_end - vu_cur) < n) {{\n"
-  s += "        size_t c = n > ((size_t)1 << 20) ? n : ((size_t)1 << 20);\n"
-  s += "        vu_cur = (char *)vu_malloc(c);\n"
-  s += "        vu_end = vu_cur + c;\n"
-  s += "    }}\n"
-  s += "    void *p = vu_cur;\n"
-  s += "    vu_cur += n;\n"
-  s += "    return p;\n"
-  s += "}}\n"
   s += "#if defined(__SANITIZE_ADDRESS__) && !defined(VU_MALLOC)\n"
   s += "#include <sanitizer/asan_interface.h>\n"
   s += "#define VU_POISON(p, n) ASAN_POISON_MEMORY_REGION((p), (n))\n"
@@ -14065,6 +14094,31 @@ fn rt_runtime() -> Str:
   s += "#define VU_POISON(p, n) ((void)0)\n"
   s += "#define VU_UNPOISON(p, n) ((void)0)\n"
   s += "#endif\n"
+  s += "/* Each thread carves tree nodes from its own blocks and keeps its own free lists, so no locking is needed. */\n"
+  s += "VU_G VU_TL char *vu_cur, *vu_end;\n"
+  s += "VU_G VU_TL void *vu_rspare;   /* regions' chunks no region uses (see vu_rgn below): carved here first */\n"
+  s += "#define VU_RCHUNK ((size_t)1 << 16)\n"
+  s += "/* n bytes aligned to al (a power of two, at least 8): a node of 24 bytes takes 24, not 32 */\n"
+  s += "static void *vu_bump(size_t n, size_t al) {{\n"
+  s += "    n = (n + al - 1) & ~(al - 1);\n"
+  s += "    if (vu_cur) vu_cur = (char *)(((uintptr_t)vu_cur + al - 1) & ~(uintptr_t)(al - 1));\n"
+  s += "    if (!vu_cur || vu_cur > vu_end || (size_t)(vu_end - vu_cur) < n) {{\n"
+  s += "        if (vu_rspare && n <= VU_RCHUNK - 16) {{\n"
+  s += "            char *s = (char *)vu_rspare;\n"
+  s += "            VU_UNPOISON(s, VU_RCHUNK);\n"
+  s += "            memcpy(&vu_rspare, s, sizeof(void *));\n"
+  s += "            vu_cur = s + 16;\n"
+  s += "            vu_end = s + VU_RCHUNK;\n"
+  s += "        }} else {{\n"
+  s += "            size_t c = n > ((size_t)1 << 20) ? n : ((size_t)1 << 20);\n"
+  s += "            vu_cur = (char *)vu_malloc(c);\n"
+  s += "            vu_end = vu_cur + c;\n"
+  s += "        }}\n"
+  s += "    }}\n"
+  s += "    void *p = vu_cur;\n"
+  s += "    vu_cur += n;\n"
+  s += "    return p;\n"
+  s += "}}\n"
   s += "/* another handle to a Shared value (its count is atomic: handles live on any thread) */\n"
   s += "#define VU_SHUP(p) ({{ __typeof__(p) vu_shq_ = (p); __atomic_add_fetch(&vu_shq_->refs, 1, __ATOMIC_RELAXED); vu_shq_; }})\n"
   s += "/* a Shared value's value, writable: only while this is its only handle (no other task can see it) */\n"
@@ -14186,6 +14240,55 @@ fn rt_runtime() -> Str:
   s += "#endif\n"
   s += "    free(p);\n"
   s += "}}\n"
+  s += "/* Regions. A call whose arguments are plain values and whose result, a tree of one node type, is\n"
+  s += "   only lent to another call (check(make(d))) builds that whole tree while a region is on for its node\n"
+  s += "   type: its nodes are carved in order from chunks of their own, and when the lent value's drop comes,\n"
+  s += "   the chunks go back at once instead of every node being visited and freed. That is sound because such\n"
+  s += "   a call can reach no node made before it (no argument holds one, and Vu has no globals): every node\n"
+  s += "   it makes is in its result or freed before it returns (onto the region's own free list), and a lent\n"
+  s += "   value isn't changed. Only programs that run on one thread (no tasks or par loops: no node can be\n"
+  s += "   sent away meanwhile) use them; --malloc and --profile builds don't. */\n"
+  s += "#if defined(VU_ONE_THREAD) && !defined(VU_MT) && !defined(_OPENMP) && !defined(VU_PROF) && !defined(VU_MALLOC)\n"
+  s += "#define VU_RGN 1\n"
+  s += "#endif\n"
+  s += "typedef struct {{ char *cur, *end; void *chunks, *free; int on; }} vu_rgn;\n"
+  s += "/* A chunk with room for at least need bytes: its first word links the region's chunks, its second\n"
+  s += "   says its size, and nodes start 16 bytes in. */\n"
+  s += "__attribute__((noinline)) static void vu_rgn_more(char **cur, char **end, void **chunks, size_t need) {{\n"
+  s += "    char *c;\n"
+  s += "    size_t sz = VU_RCHUNK;\n"
+  s += "    if (need + 16 > sz) {{ sz = need + 16; c = (char *)vu_malloc(sz); }}\n"
+  s += "    else if (vu_rspare) {{ c = (char *)vu_rspare; VU_UNPOISON(c, sz); memcpy(&vu_rspare, c, sizeof(void *)); }}\n"
+  s += "    else c = (char *)vu_malloc(sz);\n"
+  s += "    memcpy(c, chunks, sizeof(void *));\n"
+  s += "    memcpy(c + sizeof(void *), &sz, sizeof(size_t));\n"
+  s += "    *chunks = c;\n"
+  s += "    *cur = c + 16;\n"
+  s += "    *end = c + sz;\n"
+  s += "}}\n"
+  s += "/* The lent value's drop: its region's chunks back to the spare list (bigger ones to free). */\n"
+  s += "static void vu_rgn_free(vu_rgn *r) {{\n"
+  s += "    char *c = (char *)r->chunks;\n"
+  s += "    while (c) {{\n"
+  s += "        char *next;\n"
+  s += "        size_t sz;\n"
+  s += "        memcpy(&next, c, sizeof(void *));\n"
+  s += "        memcpy(&sz, c + sizeof(void *), sizeof(size_t));\n"
+  s += "        if (sz == VU_RCHUNK) {{ memcpy(c, &vu_rspare, sizeof(void *)); vu_rspare = c; VU_POISON(c + sizeof(void *), sz - sizeof(void *)); }}\n"
+  s += "        else free(c);\n"
+  s += "        c = next;\n"
+  s += "    }}\n"
+  s += "    r->chunks = NULL;\n"
+  s += "}}\n"
+  s += "#ifdef VU_RGN\n"
+  s += "#define VU_RGN_ON(X, r) vu_rgn r; vu_rgn_on_##X(&r)\n"
+  s += "#define VU_RGN_OFF(X, r) vu_rgn_off_##X(&r)\n"
+  s += "#define VU_RGN_DROP(r, d) vu_rgn_free(&r)\n"
+  s += "#else\n"
+  s += "#define VU_RGN_ON(X, r) ((void)0)\n"
+  s += "#define VU_RGN_OFF(X, r) ((void)0)\n"
+  s += "#define VU_RGN_DROP(r, d) d\n"
+  s += "#endif\n"
   s += "/* An interface value's payload of type T: a buffer of its size rounded up to 8 bytes, which the free\n"
   s += "   lists above keep (a value's drop, in its type's table, frees it with vu_lfree). */\n"
   s += "#define VU_DYNSZ(T) ((sizeof(T) + 7) & ~(size_t)7)\n"
@@ -25565,11 +25668,42 @@ fn box_code(x: Str, t: Str) -> Str:
   s += "#ifndef VU_PART\n"
   s += "__attribute__((constructor)) static void vu_pool_init_{x}(void) {{ vu_pool_{x}.next = vu_pools; vu_pools = &vu_pool_{x}; }}\n"
   s += "#endif\n"
+  s += "#define VU_RNODE_{x} ((VU_NODE_{x} + 7) & ~(size_t)7)\n"
+  s += "#ifdef VU_RGN\n"
+  s += "/* A region for this node type (see vu_rgn in the runtime): on, until the call it's for returns, the\n"
+  s += "   one it interrupts (a nested one) saved in r; then off again, its chunks kept in r for the drop. */\n"
+  s += "static inline void vu_rgn_on_{x}(vu_rgn *r) {{\n"
+  s += "    struct vu_fls_{x} *fl = &vu_fl_{x};\n"
+  s += "    *r = (vu_rgn){{fl->rcur, fl->rend, fl->rchunks, fl->rfree, fl->ron}};\n"
+  s += "    fl->rcur = fl->rend = NULL;\n"
+  s += "    fl->rchunks = fl->rfree = NULL;\n"
+  s += "    fl->ron = 1;\n"
+  s += "}}\n"
+  s += "static inline void vu_rgn_off_{x}(vu_rgn *r) {{\n"
+  s += "    struct vu_fls_{x} *fl = &vu_fl_{x};\n"
+  s += "    void *mine = fl->rchunks;\n"
+  s += "    fl->rcur = r->cur; fl->rend = r->end; fl->rchunks = r->chunks; fl->rfree = r->free; fl->ron = r->on;\n"
+  s += "    r->chunks = mine;\n"
+  s += "}}\n"
+  s += "#endif\n"
   s += "static inline {t} *vu_box_{x}({t} v) {{\n"
   s += "#ifdef VU_MALLOC\n"
   s += "    {t} *p = ({t} *)vu_malloc(sizeof({t}));\n"
   s += "#else\n"
   s += "    struct vu_fls_{x} *fl = &vu_fl_{x};\n"
+  s += "#ifdef VU_RGN\n"
+  s += "    if (fl->ron) {{\n"
+  s += "        {t} *q = ({t} *)fl->rfree;\n"
+  s += "        if (q) {{ VU_UNPOISON(q, VU_NODE_{x}); memcpy(&fl->rfree, q, sizeof(void *)); }}\n"
+  s += "        else {{\n"
+  s += "            if ((size_t)(fl->rend - fl->rcur) < VU_RNODE_{x}) vu_rgn_more(&fl->rcur, &fl->rend, &fl->rchunks, VU_RNODE_{x});\n"
+  s += "            q = ({t} *)fl->rcur;\n"
+  s += "            fl->rcur += VU_RNODE_{x};\n"
+  s += "        }}\n"
+  s += "        *q = v;\n"
+  s += "        return q;\n"
+  s += "    }}\n"
+  s += "#endif\n"
   s += "#if defined(_OPENMP) || defined(VU_MT)\n"
   s += "    if (!fl->head && __atomic_load_n(&vu_chunks_{x}, __ATOMIC_RELAXED)) vu_take_chunk_{x}();\n"
   s += "#endif\n"
@@ -25596,6 +25730,10 @@ fn box_code(x: Str, t: Str) -> Str:
   s += "    free(p);\n"
   s += "#else\n"
   s += "    struct vu_fls_{x} *fl = &vu_fl_{x};\n"
+  s += "#ifdef VU_RGN\n"
+  s += "    /* (freed while its region is on: made in it, since nothing older is reachable then) */\n"
+  s += "    if (fl->ron) {{ memcpy(p, &fl->rfree, sizeof(void *)); fl->rfree = p; VU_POISON(p, VU_NODE_{x}); return; }}\n"
+  s += "#endif\n"
   s += "    memcpy(p, &fl->head, sizeof(void *));\n"
   s += "    fl->head = p;\n"
   s += "    VU_POISON(p, VU_NODE_{x});   /* any later access to this freed node is reported */\n"

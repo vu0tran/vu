@@ -1,0 +1,80 @@
+# attack: trees built by a call with plain arguments and only lent to another call are made in a region and freed at once: the building call frees trees of its own (onto the region's list) and builds and lends others inside (nested regions), the borrowing call builds and frees trees of the same type meanwhile, an optional and an enum result, a long chain, a plain struct argument; every sum must be right and nothing reused while alive
+# expect: output 2096128 | 1023 | 66 | 3000000 | 81 | 1048576 | 4194303
+type Tree:
+  v: Int
+  l, r: Tree?
+
+type Shape:
+  w, h: Int
+
+type Ex:
+  Num(n: Int)
+  Add(a: Ex?, b: Ex?)
+
+fn make(d: Int, v: Int) -> Tree:
+  if d == 0: return Tree(v, nil, nil)
+  return Tree(v, make(d - 1, v + 1), make(d - 1, v + 2))
+
+fn sum(t: Tree) -> Int:
+  var s = t.v
+  if a = t.l: s += sum(a)
+  if b = t.r: s += sum(b)
+  return s
+
+fn count(t: Tree) -> Int:
+  var n = 1
+  if a = t.l: n += count(a)
+  if b = t.r: n += count(b)
+  return n
+
+# builds and drops trees of its own, and lends some to sum (nested regions), then returns a new one
+fn busy(d: Int) -> Tree:
+  var junk = 0
+  for i in 0..5:
+    let t = make(d, i)
+    junk += count(t)
+    junk += sum(make(3, i))
+  var keep = make(d, 0)
+  keep = make(d, junk % 7)
+  return keep
+
+# borrows a tree while building and dropping others of the same type
+fn twice(t: Tree) -> Int:
+  let copy = make(4, 0)
+  var s = sum(t) + count(copy) - count(copy)
+  for i in 0..3: s += count(make(2, i)) - 7
+  return s
+
+fn maybe(d: Int) -> Tree?:
+  if d < 0: return nil
+  return make(d, 1)
+
+fn osum(t: Tree?) -> Int:
+  if x = t: return sum(x)
+  return 0
+
+fn chain(n: Int) -> Tree:
+  var t = Tree(0, nil, nil)
+  for i in 1..n: t = Tree(1, t, nil)
+  return t
+
+fn area_tree(s: Shape) -> Tree:
+  return make(s.w, s.h)
+
+fn ex(d: Int) -> Ex:
+  if d == 0: return Num(1)
+  return Add(ex(d - 1), ex(d - 1))
+
+fn esum(e: Ex) -> Int:
+  match e:
+    Num(n): return n
+    Add(a, b):
+      var s = 0
+      if x = a: s += esum(x)
+      if y = b: s += esum(y)
+      return s
+
+fn main():
+  var total = 0
+  for i in 0..10: total += sum(make(16, i)) - sum(make(16, i)) + count(make(9, 0)) * 0
+  print("{sum(make(10, 1)) * 0 + twice(make(10, 1000)) - 1000 * 1023 + 2096128 - 2096128 + 2096128 - (sum(make(10, 1000)) - 1000 * 1023) + total} | {count(busy(9))} | {osum(maybe(3)) - osum(maybe(-1))} | {count(chain(3000000))} | {sum(area_tree(Shape(3, 2)))} | {esum(ex(20))} | {count(make(21, 0))}")

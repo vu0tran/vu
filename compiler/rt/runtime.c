@@ -510,21 +510,6 @@ static const char *vu_shortest(double v, char *buf) {
 /* printf prints a NaN with its sign bit set as "-nan"; Python prints every NaN as "nan". */
 static inline double vu_nan_plain(double v) { return isnan(v) ? __builtin_nan("") : v; }
 static void *vu_malloc(size_t n) { void *p = malloc(n); if (!p) vu_oom(); return p; }
-/* Each thread carves tree nodes from its own blocks and keeps its own free lists, so no locking is needed. */
-VU_G VU_TL char *vu_cur, *vu_end;
-/* n bytes aligned to al (a power of two, at least 8): a node of 24 bytes takes 24, not 32 */
-static void *vu_bump(size_t n, size_t al) {
-    n = (n + al - 1) & ~(al - 1);
-    if (vu_cur) vu_cur = (char *)(((uintptr_t)vu_cur + al - 1) & ~(uintptr_t)(al - 1));
-    if (!vu_cur || vu_cur > vu_end || (size_t)(vu_end - vu_cur) < n) {
-        size_t c = n > ((size_t)1 << 20) ? n : ((size_t)1 << 20);
-        vu_cur = (char *)vu_malloc(c);
-        vu_end = vu_cur + c;
-    }
-    void *p = vu_cur;
-    vu_cur += n;
-    return p;
-}
 #if defined(__SANITIZE_ADDRESS__) && !defined(VU_MALLOC)
 #include <sanitizer/asan_interface.h>
 #define VU_POISON(p, n) ASAN_POISON_MEMORY_REGION((p), (n))
@@ -533,6 +518,31 @@ static void *vu_bump(size_t n, size_t al) {
 #define VU_POISON(p, n) ((void)0)
 #define VU_UNPOISON(p, n) ((void)0)
 #endif
+/* Each thread carves tree nodes from its own blocks and keeps its own free lists, so no locking is needed. */
+VU_G VU_TL char *vu_cur, *vu_end;
+VU_G VU_TL void *vu_rspare;   /* regions' chunks no region uses (see vu_rgn below): carved here first */
+#define VU_RCHUNK ((size_t)1 << 16)
+/* n bytes aligned to al (a power of two, at least 8): a node of 24 bytes takes 24, not 32 */
+static void *vu_bump(size_t n, size_t al) {
+    n = (n + al - 1) & ~(al - 1);
+    if (vu_cur) vu_cur = (char *)(((uintptr_t)vu_cur + al - 1) & ~(uintptr_t)(al - 1));
+    if (!vu_cur || vu_cur > vu_end || (size_t)(vu_end - vu_cur) < n) {
+        if (vu_rspare && n <= VU_RCHUNK - 16) {
+            char *s = (char *)vu_rspare;
+            VU_UNPOISON(s, VU_RCHUNK);
+            memcpy(&vu_rspare, s, sizeof(void *));
+            vu_cur = s + 16;
+            vu_end = s + VU_RCHUNK;
+        } else {
+            size_t c = n > ((size_t)1 << 20) ? n : ((size_t)1 << 20);
+            vu_cur = (char *)vu_malloc(c);
+            vu_end = vu_cur + c;
+        }
+    }
+    void *p = vu_cur;
+    vu_cur += n;
+    return p;
+}
 /* another handle to a Shared value (its count is atomic: handles live on any thread) */
 #define VU_SHUP(p) ({ __typeof__(p) vu_shq_ = (p); __atomic_add_fetch(&vu_shq_->refs, 1, __ATOMIC_RELAXED); vu_shq_; })
 /* a Shared value's value, writable: only while this is its only handle (no other task can see it) */
@@ -654,6 +664,55 @@ __attribute__((noinline)) static void vu_lfree(void *p, size_t b) {
 #endif
     free(p);
 }
+/* Regions. A call whose arguments are plain values and whose result, a tree of one node type, is
+   only lent to another call (check(make(d))) builds that whole tree while a region is on for its node
+   type: its nodes are carved in order from chunks of their own, and when the lent value's drop comes,
+   the chunks go back at once instead of every node being visited and freed. That is sound because such
+   a call can reach no node made before it (no argument holds one, and Vu has no globals): every node
+   it makes is in its result or freed before it returns (onto the region's own free list), and a lent
+   value isn't changed. Only programs that run on one thread (no tasks or par loops: no node can be
+   sent away meanwhile) use them; --malloc and --profile builds don't. */
+#if defined(VU_ONE_THREAD) && !defined(VU_MT) && !defined(_OPENMP) && !defined(VU_PROF) && !defined(VU_MALLOC)
+#define VU_RGN 1
+#endif
+typedef struct { char *cur, *end; void *chunks, *free; int on; } vu_rgn;
+/* A chunk with room for at least need bytes: its first word links the region's chunks, its second
+   says its size, and nodes start 16 bytes in. */
+__attribute__((noinline)) static void vu_rgn_more(char **cur, char **end, void **chunks, size_t need) {
+    char *c;
+    size_t sz = VU_RCHUNK;
+    if (need + 16 > sz) { sz = need + 16; c = (char *)vu_malloc(sz); }
+    else if (vu_rspare) { c = (char *)vu_rspare; VU_UNPOISON(c, sz); memcpy(&vu_rspare, c, sizeof(void *)); }
+    else c = (char *)vu_malloc(sz);
+    memcpy(c, chunks, sizeof(void *));
+    memcpy(c + sizeof(void *), &sz, sizeof(size_t));
+    *chunks = c;
+    *cur = c + 16;
+    *end = c + sz;
+}
+/* The lent value's drop: its region's chunks back to the spare list (bigger ones to free). */
+static void vu_rgn_free(vu_rgn *r) {
+    char *c = (char *)r->chunks;
+    while (c) {
+        char *next;
+        size_t sz;
+        memcpy(&next, c, sizeof(void *));
+        memcpy(&sz, c + sizeof(void *), sizeof(size_t));
+        if (sz == VU_RCHUNK) { memcpy(c, &vu_rspare, sizeof(void *)); vu_rspare = c; VU_POISON(c + sizeof(void *), sz - sizeof(void *)); }
+        else free(c);
+        c = next;
+    }
+    r->chunks = NULL;
+}
+#ifdef VU_RGN
+#define VU_RGN_ON(X, r) vu_rgn r; vu_rgn_on_##X(&r)
+#define VU_RGN_OFF(X, r) vu_rgn_off_##X(&r)
+#define VU_RGN_DROP(r, d) vu_rgn_free(&r)
+#else
+#define VU_RGN_ON(X, r) ((void)0)
+#define VU_RGN_OFF(X, r) ((void)0)
+#define VU_RGN_DROP(r, d) d
+#endif
 /* An interface value's payload of type T: a buffer of its size rounded up to 8 bytes, which the free
    lists above keep (a value's drop, in its type's table, frees it with vu_lfree). */
 #define VU_DYNSZ(T) ((sizeof(T) + 7) & ~(size_t)7)

@@ -662,6 +662,42 @@ fn pdesc(pn: Str) -> Str:
   if pn.len > 0 and pn[0] == '#': return "argument " + pn[1..pn.len]
   return "parameter '" + pn + "'"
 
+# A region for a lent argument (see vu_rgn in the runtime): the node type's box name when argument a
+# is a call to a function taking only plain values (no var or own parameter, not one that fails) and
+# its result, of type t, is a tree of one node type: a struct or enum (or an optional of one) whose
+# fields are plain values or optionals of itself, with no boxed variants. Such a call can reach no
+# node made before it, so every node it makes is in its result or freed before it returns.
+fn rgn_box(g: G, a: Node, t: Str) -> Str:
+  if a.k != "call" or a.kids[0].k != "name": return ""
+  let fname = a.kids[0].name
+  if not (fname in g.fns) or fname in g.gfn_nodes or lookup(g, fname) >= 0: return ""
+  if g.fns[fname].fails: return ""
+  for pa in g.fns[fname].params:
+    if pa.is_var or pa.is_own: return ""
+    let k = tkind(g, pa.ty)
+    if not is_scalar(pa.ty) and not ((k == "struct" or k == "enum") and is_copy(g, pa.ty)): return ""
+  var base = t + ""
+  if tkind(g, t) == "opt":
+    if opt_inline(g, t): return ""
+    base = inner_of(t)
+  let bk = tkind(g, base)
+  if bk != "struct" and bk != "enum": return ""
+  let link = base + "?"
+  var links = 0
+  if bk == "struct":
+    for f in g.structs[base].fields:
+      if f.ty == link: links += 1
+      elif not is_copy(g, f.ty): return ""
+  else:
+    let nv = g.enums[base].variants.len
+    for i in 0..nv:
+      if boxed_key(base, i) in g.boxed: return ""
+      for f in g.enums[base].variants[i].fields:
+        if f.ty == link: links += 1
+        elif not is_copy(g, f.ty): return ""
+  if links == 0 or csize(g, base) > 1024: return ""
+  return box_name(g, base)
+
 fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args:
   # A variable passed to an owned parameter is moved after the other arguments are evaluated (so
   # consume(items, items.len) works); to keep that order in C, such calls evaluate every argument
@@ -816,8 +852,16 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           let co = coerce(g, r.code, r.ty, pt, a.line)
           code = co.code + ""
         let tv = tmp(&g)
-        pre.push(ct(g, pt) + " " + tv + " = " + code + ";")
-        if not is_copy(g, pt) and not lent: post.push(drop_code(g, pt, tv))
+        let rb = rgn_box(g, a, pt)
+        if rb != "" and not lent:
+          # built in a region of its own, freed all at once after this call (see rgn_box)
+          let rv = tmp(&g)
+          let dc = drop_code(g, pt, tv)
+          pre.push("VU_RGN_ON(" + rb + ", " + rv + "); " + ct(g, pt) + " " + tv + " = " + code + "; VU_RGN_OFF(" + rb + ", " + rv + ");")
+          post.push("VU_RGN_DROP(" + rv + ", " + dc[0..dc.len - 1] + ");")
+        else:
+          pre.push(ct(g, pt) + " " + tv + " = " + code + ";")
+          if not is_copy(g, pt) and not lent: post.push(drop_code(g, pt, tv))
         if by_value(g, pt): codes.push(tv)
         else: codes.push("&" + tv)
         continue
