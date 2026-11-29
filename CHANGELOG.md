@@ -3677,7 +3677,9 @@ gcc with the same twins +7.8% against gcc without them.
 
 Kept: the drop twins, emitted for every type whose struct drop and optional-box drop call each
 other (twin_drops in c5_build.vu), for clang only (`#if defined(__clang__)`): with gcc-14 they made
-binary-trees 7.2% slower (12.64 -> 13.55 G), so gcc gets the plain pair (12.63 G, unchanged). binary-trees 20: 20.63 -> 17.63 G, 2.76 -> 2.25 s; the compiler's
+binary-trees 7.2% slower (12.64 -> 13.55 G), so gcc gets the plain pair (12.63 G, unchanged). On
+Linux ARM64 with clang 18 the twins changed nothing (binary-trees 20.73 -> 20.66 G; gcc 13 there
+13.33 -> 14.31 G before the gating): the gain is Apple clang 21's, where the default builds use it. binary-trees 20: 20.63 -> 17.63 G, 2.76 -> 2.25 s; the compiler's
 own C has no such pair (unchanged). Not kept: twins of a program's own functions that call
 themselves twice or more (make, check): binary-trees -7.6% more, but the compiler checking itself
 +1.2% (two of its functions got twins: node_desc and str_const_expr), even with the twins limited
