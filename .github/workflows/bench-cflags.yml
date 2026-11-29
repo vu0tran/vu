@@ -8,7 +8,8 @@ on:
   workflow_dispatch:
     inputs:
       rounds: { description: "alternated runs of each binary", default: "5" }
-      variants: { description: "comma-separated variant names (empty: all)", default: "" }
+      variants: { description: "comma-separated variant names (empty: the default set; all: every one)", default: "" }
+      tools: { description: "1: also vlint and vjq, plain and profile-guided, with gcc and clang", default: "1" }
 permissions:
   contents: read
 jobs:
@@ -31,4 +32,5 @@ jobs:
       - name: Measure
         env:
           VARIANTS: ${{ inputs.variants }}
+          TOOLS: ${{ inputs.tools || '1' }}
         run: python3 bench/cflags.py "${{ inputs.rounds || '5' }}" | tee -a "$GITHUB_STEP_SUMMARY"

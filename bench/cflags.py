@@ -27,9 +27,16 @@ clangb = base + " -fbracket-depth=1000000"
 hard = "-fno-stack-protector -fcf-protection=none -fno-stack-clash-protection"
 x86 = os.uname().machine == "x86_64"
 if not x86: hard = "-fno-stack-protector -fno-stack-clash-protection"
+nosp = "-fno-stack-protector"
+nocet = "-fcf-protection=none" if x86 else ""
 variants = [
     ("gcc", "gcc", gccb),
     ("gcc-hard", "gcc", gccb + " " + hard),
+    ("gcc-nosp", "gcc", gccb + " " + nosp),
+    ("gcc-nocet", "gcc", gccb + " " + nocet),
+    ("gcc-nosp-nocet", "gcc", gccb + " " + nosp + " " + nocet),
+    ("gcc-noclash", "gcc", gccb + " -fno-stack-clash-protection"),
+    ("gcc-nofortify", "gcc", gccb + " -U_FORTIFY_SOURCE"),
     ("gcc-noplt", "gcc", gccb + " -fno-plt"),
     ("gcc-nopie", "gcc", gccb + " -fno-pie -no-pie"),
     ("gcc-all", "gcc", gccb + " " + hard + " -fno-plt -fno-pie -no-pie"),
@@ -37,8 +44,9 @@ variants = [
     ("clang", "clang", clangb),
     ("clang-all", "clang", clangb + " " + hard + " -fno-plt -fno-pie -no-pie"),
 ]
-only = os.environ.get("VARIANTS")
-if only: variants = [v for v in variants if v[0] in only.split(",")]
+if not x86: variants = [v for v in variants if v[0] != "gcc-nocet"]
+only = os.environ.get("VARIANTS") or "gcc,gcc-hard,gcc-nosp,gcc-nocet,gcc-nosp-nocet,gcc-noclash,gcc-nofortify,clang"
+if only != "all": variants = [v for v in variants if v[0] in only.split(",")]
 progs = [b for b, _ in benches] + ["vuc"]
 print("gcc:", subprocess.run("gcc --version | head -1", shell=True, capture_output=True, text=True).stdout.strip())
 print("clang:", subprocess.run("clang --version | head -1", shell=True, capture_output=True, text=True).stdout.strip())
@@ -61,6 +69,19 @@ if not os.environ.get("NOPGO"):
         sh(f"cd {root}/compiler && CC={cc} ./vuc build vuc.vu -o {work}/vuc.{cc}-pgo --pgo 'check {root}/ts/vlint.vu' --pgo 'check {root}/knip/vknip.vu'")
         print(f"compiled {cc}-pgo: vuc {time.time() - t:.1f} s, size {os.path.getsize(work + '/vuc.' + cc + '-pgo')}", flush=True)
         pgo.append((cc + "-pgo", cc, ""))
+# the shipped tools (TOOLS=1): vlint and vjq, plain and profile-guided, with each C compiler, trained
+# as packaging/tools/build.sh trains them
+tools = []
+if os.environ.get("TOOLS"):
+    for cc in ("gcc", "clang"):
+        for pg in ("", "-pgo"):
+            t = time.time()
+            vl = f"--pgo vtests" if pg else ""
+            vj = f"--pgo '-L tests/modules --run-tests tests/jq.test'" if pg else ""
+            sh(f"cd {root}/ts && CC={cc} VU_SPLIT=off ../compiler/vuc build --release vlint.vu -o {work}/vlint.{cc}{pg} {vl}")
+            sh(f"cd {root}/jq && CC={cc} VU_SPLIT=off ../compiler/vuc build --release vjq.vu -o {work}/vjq.{cc}{pg} {vj}")
+            print(f"compiled tools {cc}{pg}: {time.time() - t:.1f} s, vlint {os.path.getsize(work + '/vlint.' + cc + pg)}", flush=True)
+            tools.append((cc + pg, cc, ""))
 perf = shutil.which("perf") is not None and subprocess.run("perf stat -e instructions:u -x, true", shell=True, capture_output=True, text=True).stderr.find("instructions") >= 0
 print("perf:", perf, flush=True)
 def run(cmd):
@@ -77,8 +98,11 @@ def run(cmd):
                 except ValueError: pass
     return w, ins, hashlib.md5(p.stdout).hexdigest()
 cases = [(b, [b], [a]) for b, a in benches] + [("vuc-self", ["vuc"], ["check", "compiler/vuc.vu"]), ("vuc-vlint", ["vuc"], ["check", "ts/vlint.vu"])]
+if tools:
+    cases += [("vlint-probes", ["vlint"], ["--threads", "1", root + "/ts/probes"]),
+              ("vjq-man", ["vjq"], ["-L", root + "/jq/tests/modules", "--run-tests", root + "/jq/tests/man.test"])]
 for label, (p,), args in cases:
-    vs = variants + (pgo if p == "vuc" else [])
+    vs = variants + (pgo if p == "vuc" else []) if p not in ("vlint", "vjq") else tools
     res = {n: ([], []) for n, _, _ in vs}
     outs = {}
     for _ in range(R):
