@@ -678,11 +678,39 @@ fn visit_const(var g: G, items: [Node], idx: Int, consts: {Str: Int}, var state:
   state[idx] = 2
   order.push(idx)
 
+# A field's alignment in C, for laying fields out: 8 for anything holding an Int, Float or pointer, 4 for
+# an Int32 field or an enum's tag, 1 for Bool and Byte. (Only the layout depends on it: fields are
+# always named in the C, so a wrong guess costs bytes, never correctness.)
+fn c_align(g: G, t: Str) -> Int:
+  let k = tkind(g, t)
+  if k == "bool" or k == "byte" or k == "cap": return 1
+  if k == "struct":
+    var a = 1
+    for f in g.structs[t].fields:
+      if is_n32(g, t, f.name): a = max(a, 4)
+      else: a = max(a, c_align(g, f.ty))
+    return a
+  if k == "enum":
+    var a = 4
+    let nv = g.enums[t].variants.len
+    for i in 0..nv:
+      if boxed_key(t, i) in g.boxed: a = 8
+      else:
+        for f in g.enums[t].variants[i].fields: a = max(a, c_align(g, f.ty))
+    return a
+  return 8
+
+# A struct's (or variant's) fields in C: largest alignment first, in the order written within each, so no
+# padding is left between them (as Rust lays out its structs): Bool, Int, Bool, Int takes 24 bytes, not 32.
 fn field_decls(g: G, sn: Str, fs: [Fld]) -> Str:
   var parts: [Str] = []
-  for f in fs:
-    if sn != "" and is_n32(g, sn, f.name): parts.push("int32_t " + cf(f.name) + ";")
-    else: parts.push(ct(g, f.ty) + " " + cf(f.name) + ";")
+  for want in [8, 4, 1]:
+    for f in fs:
+      var a = 4
+      if not (sn != "" and is_n32(g, sn, f.name)): a = c_align(g, f.ty)
+      if a != want: continue
+      if sn != "" and is_n32(g, sn, f.name): parts.push("int32_t " + cf(f.name) + ";")
+      else: parts.push(ct(g, f.ty) + " " + cf(f.name) + ";")
   return join(parts, " ")
 
 # The boxed variants, sorted by (enum name, variant index) like Python's sorted() of the pairs.

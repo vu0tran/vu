@@ -1763,9 +1763,10 @@ fn jenc_fields(g: G, sn: Str, fs: [Fld], ptr: Str) -> Str:
   parts.push("vu_jcat(o, \"}}\", 1);")
   return join(parts, " ")
 
-fn vlist(n: Int) -> Str:
+# (named: the C struct's fields aren't in the order written, see field_decls)
+fn vlist(fs: [Fld]) -> Str:
   var xs: [Str] = []
-  for i in 0..n: xs.push("v{i}")
+  for i in 0..fs.len: xs.push("." + cf(fs[i].name) + " = v{i}")
   return join(xs, ", ")
 
 fn jdec(g: G, t: Str) -> Str:
@@ -1784,7 +1785,7 @@ fn jdec(g: G, t: Str) -> Str:
     return head + "if (vu_jnull(j)) {{ *out = NULL; return true; }} " + ct(g, it) + " x = {{0}}; if (!vu_jdec_" + mg(g, it) + "(j, &x)) return false; *out = vu_box_" + box_name(g, it) + "(x); return true; }}"
   if k == "struct":
     let fs = g.structs[t].fields
-    return head + jdec_fields(g, t, fs, "*out = (T_" + t + "){{" + vlist(fs.len) + "}};") + " }}"
+    return head + jdec_fields(g, t, fs, "*out = (T_" + t + "){{" + vlist(fs) + "}};") + " }}"
   let vs = g.enums[t].variants
   var plain: [Str] = []
   var names: [Str] = []
@@ -1814,9 +1815,9 @@ fn jdec(g: G, t: Str) -> Str:
     let name = jname(vs[kk].name)
     var build = ""
     if boxed_key(t, kk) in g.boxed:
-      build = "*out = (T_" + t + "){{.tag = {kk}, .u.b{kk} = vu_box_{kk}_" + t + "((T_{kk}_" + t + "){{" + vlist(fs.len) + "}})}};"
+      build = "*out = (T_" + t + "){{.tag = {kk}, .u.b{kk} = vu_box_{kk}_" + t + "((T_{kk}_" + t + "){{" + vlist(fs) + "}})}};"
     else:
-      build = "*out = (T_" + t + "){{.tag = {kk}, .u.v{kk} = {{" + vlist(fs.len) + "}}}};"
+      build = "*out = (T_" + t + "){{.tag = {kk}, .u.v{kk} = {{" + vlist(fs) + "}}}};"
     helpers += "static bool vu_jdec_" + m + "_{kk}(vu_jp *j, " + c + " *out) {{ " + jdec_fields(g, "", fs, build) + " }}\n"
     var dr = ""
     if not is_copy(g, t): dr = drop_code(g, t, "(*out)")
