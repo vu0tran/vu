@@ -5684,3 +5684,55 @@ check counts the insert notes. All targeted tests pass (`run_quick.sh ""`: 1011,
 Str and prefetch tests after the last change); try.sh (ASan/UBSan, C audit) clean on every new test.
 run_cli.sh's `build --static` and run_selfhost.sh's r22_13 (clang crashes on a 20,000-term chain) fail
 on this Mac with origin/main's compiler too. Not run here: the full gate.
+
+## Trees laid out for their searches (branch idea-tree-layout)
+
+A loop that searches a big tree one search at a time waits on a cache miss, and often a TLB miss,
+at every level: a tree built by inserts is in insertion order. Before a range or for-in loop whose
+body passes a local `T?` tree to a recursive function, when nothing in the body changes the variable,
+no binding or view of it is alive (Vu's values never alias, so the variable owns the only pointer to
+the root), the body has no break or return, and chase_loop doesn't interleave the loop, the compiler
+now calls `vu_relayout_T` (tree_layout in c4_stmt.vu, rt/relayout.c). At run time, with 16,384 passes
+or more, a tree of 8 MB or more (counted, at most 2 nodes a pass) not already laid out (its first
+block in place) is copied into consecutive memory: blocks of 21 nodes breadth-first, each block's
+subtrees depth-first after it, the old nodes to the free list, the copy stopping after 8 nodes a pass
+(the tree is whole at every step). Invisible: the same values, shape, output and panics. `vu check
+--checks` notes it; `VU_CDEFS=VU_RL_DEBUG` reports each copy or why not.
+
+Measured (bench/round4/tree_layout/NOTES.md; M1 Max, load 10-15 from other sessions, medians of 5
+alternating runs, identical output). By hand first: relayout doesn't help interleaved searches (10M
+nodes: 0.735 against 0.728 s; with 32 searches in flight the loop waits on its branch, not memory),
+so interleaved loops are left alone and this round's baseline, bench/interleave/bst.vu at 10M nodes,
+is unchanged: 0.703 s main, 0.719 s branch (5.14 / 5.13 G instructions), Rust 3.690 s, Go 3.554 s.
+For the plain loop, blocks of 21 beat BFS (worse than none), blocks of 5 and 10, and a two-level page
+layout (better searches by a little, copy 3.6 times as long): 1.45x on bst.vu's post-order tree,
+2.9x on an insert-built one. tl.vu (4M random inserts; 2M searches each keyed by the result before
+and 2M under `and`): both loops 4.144 s on origin/main, **1.943 s** here (2.13x, the copy included),
+Rust 4.755 s, Go 4.083 s; whole run 7.84 / 5.44 / 8.57 / 7.81 s; instructions 1.99 / 2.22 / 2.70 /
+6.72 G. The cost: max RSS 130 to 226 MB (the old nodes stay on the free list until reused). Small
+trees are untouched: 1,000 to 100,000 nodes the same time and instructions (0.37, 0.53, 0.60 G); at
+300,000 (7 MB) the count costs 1% more instructions; 1M nodes 3.06 to 2.03 s (load 40: noisy).
+
+Attack rounds. Round 1 (1360-1366): values that own Strs, lists, a nested struct and an optional of
+another type, more inserts after (into the freed nodes) and a full walk; a panic deep in a search
+after the copy (same message, same line, same exit as main's build); two trees of a type in one loop,
+a second loop over a laid-out tree, a loop in a loop whose outer passes insert; a generic tree, a
+three-link node with a link to another node type, a walk that is not a search; a loop inside `if n =
+root:`, closures borrowing the tree, a loop that inserts into its tree, var parameters, struct fields;
+trees laid out in four tasks and sent to main; a function building a let's tree in a region. Found:
+the size estimate (Knuth's random walks) said 53,000 nodes for a 400,000-node tree, so most big trees
+weren't copied: replaced by a bounded count. My own mistakes: a test that borrowed and changed the
+tree (the checker refused it), a region test whose let was in main (regions are for other functions),
+loops too short for the thresholds. Round 2 (1367-1369): for-in over Strs and over a map, a 400,000-
+node chain searched near its top, a tree moved into a list, replaced (the old one dropped 400,000
+deep) and given to an own parameter after its loop; an empty and a one-node tree, a loop of no passes
+and a backwards range, a range of nearly 2^64 passes left by break, generic and mutually recursive
+searches. Found: a loop that breaks early copied the whole tree for a few passes; loops with break or
+return are now left alone. Round 3 (the same tests, --san-pool with LSAN_OPTIONS=use_poisoned=1 on
+1360/1362/1364/1365/1368, and run_quick over 45 layout, chase, tree, region and pool tests): found
+nothing. try.sh (ASan/UBSan/LSan, C audit) clean on every new test; 1365 clean under TSan; all 1059
+targeted tests pass (`run_quick.sh ""`). Not run here: the full gate.
+
+Not handled: trees in parameters, fields, list elements or globals; nodes in a list linked by index
+(their indices are visible); while loops; generic and mutually recursive searches; the memory of the
+old nodes. Not measured on Linux.

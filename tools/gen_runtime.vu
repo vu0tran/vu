@@ -100,7 +100,8 @@ fn main(fs: Fs) throws:
   parts.push(func(fs, "new_app_dockerfile", "name: Str", "new_app/Dockerfile", ["NAME", "name"])?)
   parts.push(func(fs, "new_app_readme", "name: Str", "new_app/README.md", ["NAME", "name"])?)
   parts.push(func(fs, "box_code", "x: Str, t: Str", "box.c", ["X", "x", "T", "t"])?)
-  parts.push(func(fs, "list_code", "m: Str, lt: Str, et: Str", "list.c", ["M", "m", "L", "lt", "E", "et"])?)
+  parts.push(func(fs, "relayout_code", "x: Str, t: Str", "relayout.c", ["X", "x", "T", "t"])?)
+  parts.push(func(fs, "list_code","m: Str, lt: Str, et: Str", "list.c", ["M", "m", "L", "lt", "E", "et"])?)
   let holes = ["M", "m", "KC", "kc", "VC", "vc", "VM", "vm"]
   let maps = ["sc", "so", "ic", "io"]
   for v in maps:

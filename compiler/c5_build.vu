@@ -1256,6 +1256,7 @@ fn build(var g: G, items: [Node]) -> Str:
   let consts = gen_consts(&g, items)
   vf_prepare(&g, items)
   chase_prepare(&g, items)
+  rl_prepare(&g, items)
   len_prepare(&g, items)
   field_ranges(&g, items)
   var qi = 0
@@ -1509,7 +1510,17 @@ fn build(var g: G, items: [Node]) -> Str:
   for t in g.types:
     let tk = tkind(g, t)
     if tk == "opt" and opt_inline(g, t): continue
-    if tk == "opt": out.push(box_code(box_name(g, inner_of(t)), ct(g, inner_of(t))))
+    if tk == "opt":
+      let obx = box_name(g, inner_of(t))
+      out.push(box_code(obx, ct(g, inner_of(t))))
+      # (a tree a loop searches, laid out for it first: tree_layout in c4_stmt.vu)
+      if obx in g.rl_used:
+        let lks = g.rl_used[obx] + ""
+        var nl = 0
+        for i in 0..lks.len:
+          if lks[i] == 'F': nl += 1
+        out.push("#ifndef VU_RL_BLOCK\n#define VU_RL_BLOCK {RL_BLOCK}\n#define VU_RL_PASSES {RL_PASSES}\n#define VU_RL_RATIO {RL_RATIO}\n#define VU_RL_BYTES {RL_BYTES}\n#define VU_RL_COUNT {RL_COUNT}\n#endif")
+        out.push("#define VU_RL_LINKS_" + obx + "(F) " + lks + "\n#define VU_RL_NL_" + obx + " {nl}\n" + relayout_code(obx, ct(g, inner_of(t))))
     elif tk == "list": out.push(list_code(mg(g, t), ct(g, t), ct(g, inner_of(t))))
     elif tk == "map":
       let key = map_key(t)

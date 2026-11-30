@@ -1,0 +1,51 @@
+# attack: tree_layout on a degenerate tree (a chain of 400,000 nodes linked through right, searched near its top), then what a program does with a tree after its loop: moved into a list and searched there, a laid-out tree replaced by a new one (the old freed, a chain's drop 400,000 deep), and one passed to an own parameter that changes it
+# expect: output 62832 373500 1035 85724
+type Node:
+  key: Int
+  val: Int
+  left, right: Node?
+
+fn vine(n: Int, mul: Int) -> Node?:
+  var t: Node? = nil
+  var i = n - 1
+  while i >= 0:
+    t = Node(i, i * mul, nil, t)
+    i -= 1
+  return t
+
+fn find(t: Node?, k: Int) -> Int:
+  if n = t:
+    if k < n.key: return find(n.left, k)
+    elif k > n.key: return find(n.right, k)
+    else: return n.val
+  return -1
+
+fn bump(own t: Node?) -> Node?:
+  var u = t
+  if var n = u: n.val += 1000
+  return u
+
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn main():
+  var a = vine(400000, 3)
+  var b = vine(400000, 5)
+  var s = 0
+  var y = 1
+  for i in 0..200000:
+    y = lcg(y +% s)
+    s = (s + find(a, (y >>> 33) % 300) + find(b, (y >>> 40) % 200)) % 100003
+  var keep: [Node?] = []
+  keep.push(a)
+  var s2 = 0
+  for i in 0..1000: s2 += find(keep[0], i % 250)
+  b = bump(b)
+  let s3 = find(b, 0) + find(b, 7)
+  a = vine(10, 1)
+  b = vine(400000, 2)
+  var s4 = 0
+  for i in 0..200000:
+    y = lcg(y +% s4)
+    s4 = (s4 + find(b, (y >>> 33) % 100)) % 100003
+  print("{s} {s2} {s3} {s4 + find(a, 9)}")

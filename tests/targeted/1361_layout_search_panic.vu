@@ -1,0 +1,43 @@
+# attack: a search over a tree laid out for its loop (tree_layout: 400,000 nodes, a chain of 200,000 dependent searches) panics on a node deep in the tree partway through the loop: division by zero, from the same line (13), with nothing printed before
+# expect: panic layout_search_panic.vu:13
+type Node:
+  key: Int
+  left, right: Node?
+
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn depth_to(t: Node?, key: Int, d: Int, bad: Int) -> Int:
+  if n = t:
+    if key < n.key: return depth_to(n.left, key, d + 1, bad)
+    elif key > n.key: return depth_to(n.right, key, d + 1, bad) + 100 / (n.key - bad)
+    else: return d
+  return -1
+
+fn insert(var t: Node?, key: Int):
+  if var n = t:
+    if key < n.key: insert(&n.left, key)
+    elif key > n.key: insert(&n.right, key)
+  else:
+    t = Node(key, nil, nil)
+
+fn main():
+  var root: Node? = nil
+  var keys: [Int] = []
+  var x = 99
+  for _ in 0..400000:
+    x = lcg(x)
+    keys.push((x >>> 30) % 1000000000)
+    insert(&root, keys[keys.len - 1])
+  var acc = 0
+  var y = 5
+  for i in 0..200000:
+    y = lcg(y +% acc)
+    var bad = -1
+    var k = keys[(y >>> 33) % keys.len]
+    if i == 20000:
+      bad = keys[123456]
+      k = bad + 1
+    acc = (acc + depth_to(root, k, 0, bad)) % 1000003
+    if i == 20000: print("{acc}")
+  print("{acc}")

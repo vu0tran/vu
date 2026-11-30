@@ -1,0 +1,79 @@
+# attack: tree_layout where a pointer into the tree may be held: a loop inside `if n = root:` (the binding points at the root node: not laid out), a closure that borrows the tree made before the loop and one made in the body, a loop that inserts into the tree it searches (not laid out), a tree in a var parameter and one in a struct field (not laid out), searched in the same loop as a tree that is
+# expect: output -16034 6206 -16317 -16016 -27760 1530 300 399936
+type Node:
+  key: Int
+  left, right: Node?
+
+type Holder:
+  name: Str
+  t: Node?
+
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn insert(var t: Node?, key: Int):
+  if var n = t:
+    if key < n.key: insert(&n.left, key)
+    elif key > n.key: insert(&n.right, key)
+  else:
+    t = Node(key, nil, nil)
+
+fn rank(t: Node?, key: Int, d: Int) -> Int:
+  if n = t:
+    if key < n.key: return rank(n.left, key, d + 1)
+    elif key > n.key: return rank(n.right, key, d + 1)
+    else: return d
+  return -1
+
+fn in_param(var t: Node?, seed: Int) -> Int:
+  var y = seed
+  var acc = 0
+  for i in 0..20000:
+    y = lcg(y +% acc)
+    acc = (acc + rank(t, (y >>> 33) % 50000000, 0)) % 30011
+  return acc
+
+fn count(t: Node?) -> Int:
+  var c = 0
+  if n = t: c = 1 + count(n.left) + count(n.right)
+  return c
+
+fn main():
+  var root: Node? = nil
+  var x = 11
+  for _ in 0..400000:
+    x = lcg(x)
+    insert(&root, (x >>> 30) % 50000000)
+  var y = 5
+  var a = 0
+  if n = root:
+    for i in 0..20000:
+      y = lcg(y +% a)
+      a = (a + rank(root, (y >>> 33) % 50000000, n.key % 3)) % 30011
+  var c = 0
+  var added = 0
+  for i in 0..20000:
+    y = lcg(y +% c)
+    let k = (y >>> 33) % 50000000
+    let r = rank(root, k, 0)
+    if r < 0 and i % 13 == 0:
+      insert(&root, k)
+      added += 1
+    c = (c + r) % 30011
+  let d = in_param(&root, 77)
+  var h = Holder("h", nil)
+  var e = 0
+  for i in 0..300:
+    x = lcg(x)
+    insert(&h.t, (x >>> 30) % 50000000)
+  for i in 0..200000:
+    y = lcg(y +% e)
+    e = (e + rank(h.t, (y >>> 33) % 50000000, 0) + rank(root, (y >>> 33) % 50000000, 1)) % 30011
+  let f = fn(k: Int) => rank(root, k, 1)
+  var b = 0
+  for i in 0..200000:
+    y = lcg(y +% b)
+    let k = (y >>> 33) % 50000000
+    let g = fn(j: Int) => rank(root, j, 2)
+    b = (b + f(k) - rank(root, k, 0) * 2 + g(k + 1)) % 30011
+  print("{a} {b} {c} {d} {e} {added} {count(h.t)} {count(root)}")
