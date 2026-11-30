@@ -448,16 +448,24 @@ static inline __attribute__((always_inline)) int64_t vu_mod(int64_t a, int64_t b
 static inline uint64_t vu_pf_div(uint64_t a, uint64_t b) { int64_t x = (int64_t)a, y = (int64_t)b; return y == 0 ? 0 : y == -1 ? (uint64_t)0 - a : (uint64_t)(x / y); }
 static inline uint64_t vu_pf_mod(uint64_t a, uint64_t b) { int64_t x = (int64_t)a, y = (int64_t)b; return y == 0 || y == -1 ? 0 : (uint64_t)(x % y); }
 static inline uint64_t vu_pf_at(const int64_t *d, int64_t n, uint64_t i) { return i < (uint64_t)n ? (uint64_t)d[i] : 0; }
-/* The machine's caches, for the size thresholds of the memory-latency transformations (each_prefetch,
-   ins_prefetch, each_str_prefetch, gather prefetch, chase_loop): below a threshold the data is mostly
-   in cache and fetching ahead only costs time. Each threshold was measured on an M1 Max, whose
-   performance cores share a 12 MB L2 (VU_TUNE_REF); on another machine it is scaled by that machine's
-   cache (vu_tune_cache), so a threshold follows the cache the data has to outgrow. Read once, lazily,
-   by the first loop that asks (vu_tune), from sysctl on macOS and /sys on Linux; nothing is read by a
-   program that has no such loop. Only speed depends on it: either copy of a loop does the same thing.
-   Every thread that gets there first computes the same values, so the race is benign (and atomic,
-   for ThreadSanitizer). VU_CDEFS="VU_TUNE_CACHE=bytes" fixes the cache size, to measure. */
-enum { VU_T_PF, VU_T_GPF, VU_T_GPFL, VU_T_CHASE, VU_T_KEYS, VU_T_HOPS, VU_T_N };
+/* The size thresholds of the memory-latency transformations (each_prefetch, ins_prefetch,
+   each_str_prefetch, gather prefetch, chase_loop), for the machine the program runs on. Below a
+   threshold the data is mostly in cache, and fetching ahead only costs time; where that is depends on
+   the caches and on the core (bench/tune/NOTES.md, measured on an M1 Max and on CI's Intel Xeon
+   6975P-C, AMD EPYC 7763 and Neoverse-N2 runners):
+   - ARM (Apple's cores and Neoverse alike): M1 Max's thresholds (its performance cores share a 12 MB
+     L2, VU_TUNE_REF) scaled by the L2 of this machine's fast cores;
+   - x86-64: Int-key map lookups never gained from fetching ahead (both CPUs, maps to 256 MB: the core
+     overlaps those independent misses by itself), a gather only past half the last-level cache, Str-key
+     lookups past 4 MB, and inserts almost always (6-11% from maps of 16,000 keys up);
+   - searches (trees, chases through lists): the size scaled by the square root of the L2 ratio (on M1 23
+     links a search, about 250,000 nodes; on the x86 runners about 100,000, on Neoverse-N2 40,000).
+   The caches are read once, lazily, by the first loop that asks (vu_tune), from sysctl on macOS and
+   /sys on Linux: a program with no such loop reads nothing. Only speed depends on them: either copy of a
+   loop does the same thing. Every thread that gets there first computes the same values, so the race is
+   benign (and atomic, for ThreadSanitizer). VU_CDEFS="VU_TUNE_L2=bytes VU_TUNE_LLC=bytes" fixes the
+   caches, to measure; each threshold's own macro (VU_PF_BYTES, ...) fixes it. */
+enum { VU_T_PF, VU_T_IPF, VU_T_KEYS, VU_T_SPF, VU_T_GPF, VU_T_GPFL, VU_T_CHASE, VU_T_HOPS, VU_T_N };
 #define VU_TUNE_REF ((uint64_t)12 << 20)
 static uint64_t vu_tune_v[VU_T_N];
 static __attribute__((unused)) uint64_t vu_tune_rd(const char *path) {
@@ -470,49 +478,72 @@ static __attribute__((unused)) uint64_t vu_tune_rd(const char *path) {
     b[n] = 0;
     char *e;
     unsigned long long v = strtoull(b, &e, 10);
-    if (*e == 'K') v <<= 10; else if (*e == 'M') v <<= 20;
+    if (*e == 'K') v <<= 10; else if (*e == 'M') v <<= 20; else if (*e == 'G') v <<= 30;
     return v;
 #else
     (void)path; return 0;
 #endif
 }
-/* (the cache a loop's data must outgrow before fetching ahead pays, in bytes) */
-static __attribute__((unused)) uint64_t vu_tune_cache(void) {
-#ifdef VU_TUNE_CACHE
-    return (uint64_t)(VU_TUNE_CACHE);
-#else
-    uint64_t l2 = 0;
+/* (the L2 of the fast cores, and the last-level cache: 0 when unknown) */
+static __attribute__((unused)) void vu_tune_caches(uint64_t *l2, uint64_t *llc) {
+    *l2 = 0; *llc = 0;
 #if defined(__APPLE__)
     int64_t v = 0; size_t n = sizeof v;
     if (sysctlbyname("hw.perflevel0.l2cachesize", &v, &n, NULL, 0) != 0 || v <= 0) { v = 0; n = sizeof v; sysctlbyname("hw.l2cachesize", &v, &n, NULL, 0); }
-    l2 = v > 0 ? (uint64_t)v : 0;
+    *l2 = v > 0 ? (uint64_t)v : 0;
+    v = 0; n = sizeof v;
+    sysctlbyname("hw.l3cachesize", &v, &n, NULL, 0);
+    *llc = v > 0 ? (uint64_t)v : 0;
 #elif defined(__linux__)
+    uint64_t top = 0;
     for (int i = 0; i < 8; i++) {
-        char p[96];
+        char p[64];
         snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu0/cache/index%d/level", i);
         uint64_t lv = vu_tune_rd(p);
         if (!lv) break;
         snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu0/cache/index%d/size", i);
-        if (lv == 2) l2 = vu_tune_rd(p);
+        uint64_t sz = vu_tune_rd(p);
+        if (lv == 2 && sz > *l2) *l2 = sz;
+        if (lv >= top && sz) { top = lv; *llc = sz; }
     }
 #endif
-    return l2 ? l2 : VU_TUNE_REF;
+#ifdef VU_TUNE_L2
+    *l2 = (uint64_t)(VU_TUNE_L2);
 #endif
+#ifdef VU_TUNE_LLC
+    *llc = (uint64_t)(VU_TUNE_LLC);
+#endif
+    if (!*l2) *l2 = VU_TUNE_REF;
+    if (*llc < *l2) *llc = *l2;
 }
 static __attribute__((noinline, cold, unused)) uint64_t vu_tune_init(int k) {
-    uint64_t c = vu_tune_cache();
-    if (c < VU_TUNE_REF / 64) c = VU_TUNE_REF / 64;
-    if (c > VU_TUNE_REF * 16) c = VU_TUNE_REF * 16;
-    /* (at M1's 12 MB, exactly the measured constants) */
+    uint64_t l2, llc;
+    vu_tune_caches(&l2, &llc);
+    double r = (double)l2 / (double)VU_TUNE_REF;
+    if (r < 1.0 / 64) r = 1.0 / 64;
+    if (r > 16) r = 16;
     uint64_t v[VU_T_N];
-    v[VU_T_PF] = ((uint64_t)8 << 20) * c / VU_TUNE_REF;
-    v[VU_T_GPF] = ((uint64_t)4 << 20) * c / VU_TUNE_REF;
-    v[VU_T_GPFL] = ((uint64_t)256 << 10) * c / VU_TUNE_REF;
-    v[VU_T_CHASE] = ((uint64_t)8 << 20) * c / VU_TUNE_REF;
-    v[VU_T_KEYS] = (uint64_t)131072 * c / VU_TUNE_REF;
-    /* (a random tree's searches take about 2 ln n hops: n nodes in c bytes) */
-    double h = 23.0 + 2.0 * log((double)c / (double)VU_TUNE_REF);
+    /* (searches: at M1's 12 MB exactly the measured 8 MB and 23 links; a random tree's searches take
+       about 2 ln n links, so a size scaled by sqrt(r) is ln r links) */
+    v[VU_T_CHASE] = (uint64_t)((double)((uint64_t)8 << 20) * sqrt(r));
+    double h = 23.0 + log(r);
     v[VU_T_HOPS] = h < 8 ? 8 : (uint64_t)(h + 0.5);
+#if defined(__x86_64__) || defined(__i386__)
+    v[VU_T_PF] = (uint64_t)1 << 62;
+    v[VU_T_IPF] = (uint64_t)256 << 10;
+    v[VU_T_SPF] = (uint64_t)4 << 20;
+    v[VU_T_GPF] = llc / 2;
+    (void)r;
+#else
+    v[VU_T_PF] = (uint64_t)((double)((uint64_t)8 << 20) * r);
+    v[VU_T_IPF] = v[VU_T_PF];
+    v[VU_T_SPF] = v[VU_T_PF];
+    v[VU_T_GPF] = (uint64_t)((double)((uint64_t)4 << 20) * r);
+#endif
+    /* (a list of lists: 1/16 of a flat list's, as on M1; the sample's distinct keys: one for each 64
+       bytes of the insert threshold, 131,072 on M1) */
+    v[VU_T_GPFL] = v[VU_T_GPF] / 16;
+    v[VU_T_KEYS] = v[VU_T_IPF] / 64;
     for (int i = 0; i < VU_T_N; i++) __atomic_store_n(&vu_tune_v[i], v[i] ? v[i] : 1, __ATOMIC_RELAXED);
     return v[k] ? v[k] : 1;
 }

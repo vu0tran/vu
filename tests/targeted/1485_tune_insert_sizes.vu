@@ -1,0 +1,18 @@
+# attack: inserts fetched ahead (ins_prefetch: the key's computation run 16 passes ahead) into maps that start empty and grow to 500 to 500,000 keys, so the sampler and the per-pass size test (VU_PF_KEYS and VU_PF_BYTES, both scaled by vu_tune) switch the fetching on at different passes on different machines: the same maps
+# expect: output 500:124750 30000:449985000 90000:49954972 200000:999899867 500000:999749132
+fn fill(n: Int) -> Str:
+  var m: {Int: Int} = {}
+  var x = n
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    m[x >> 20] = i
+  var s = 0
+  for k, v in m: s = (s + v) % 1000000007
+  return "{m.len}:{s}"
+
+fn main():
+  var res = ""
+  for n in [500, 30000, 90000, 200000, 500000]:
+    if res != "": res += " "
+    res += fill(n)
+  print(res)
