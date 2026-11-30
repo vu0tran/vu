@@ -1,5 +1,5 @@
-# attack: reordered lookups in dense maps (a key's bucket is key - base, so the parts are ranges of keys; partitioned when tests/run_cli.sh runs it with VU_RO_BYTES=128 MB, in order otherwise): a values-only map of 2^24 keys added in order (8 bytes a bucket, 184 MB) and a dense one of 2^23 keys added in a scrambled order (16 bytes a bucket, 128 MB), with lookups of keys in range, below it (negative), past it, and removed ones (a dense map's misses get a part of their own); an Int sum with m.get and a count with `in`, and a Float sum with m.get, each against the loop with the key bound first and a Python model
-# expect: output 73198708170337 8728451 34820809253669 4530375 17832273511239536 true true true true true
+# attack: reordered lookups in dense maps (a key's bucket is key - base, so the parts are ranges of keys; partitioned when tests/run_cli.sh runs it with VU_RO_BYTES=32 MB, in order otherwise): a values-only map of 2^22 keys added in order (8 bytes a bucket, 36 MB) and a dense one of 2^21 keys added in a scrambled order (16 bytes a bucket, 50 MB), with lookups of keys in range, below it (negative), past it, and removed ones (a dense map's misses get a part of their own; round 4: the first version, 4 times as big, took over 120 s under ASan on CI's arm64 runner); an Int sum with m.get and a count with `in`, and a Float sum with m.get, each against the loop with the key bound first and a Python model
+# expect: output 4576823373775 2181705 2901548376180 1509246 1486938538150951.5 true true true true true
 fn sum_get(m: {Int: Int}, keys: [Int]) -> Int:
     var s = 0
     unordered for i in 0..keys.len:
@@ -40,10 +40,10 @@ fn fsum_plain(m: {Int: Float}, keys: [Int]) -> Float:
     return s
 
 fn main():
-    let n = 1 << 24
+    let n = 1 << 22
     var vals: {Int: Int} = {}
     for i in 0..n: vals[i] = i
-    let h = 1 << 23
+    let h = 1 << 21
     var dense: {Int: Int} = {}
     var fd: {Int: Float} = {}
     for i in 0..h:
@@ -51,16 +51,16 @@ fn main():
         dense[k] = k * 2
         fd[k] = float(k) * 1024.0
     for i in 0..1000: dense.remove(i * 17)
-    # 12M keys: in range, negative, past the end, removed ones (dense)
+    # 3M keys: in range, negative, past the end, removed ones (dense)
     var keys: [Int] = []
     var x = 99
-    for i in 0..12000000:
+    for i in 0..3000000:
         x = x *% 6364136223846793005 +% 1442695040888963407
         let r = (x >>> 30) % (n + n / 4)
         if i % 11 == 0: keys.push(-r - 1)
         else: keys.push(r)
     var dk: [Int] = []
-    for i in 0..6000000:
+    for i in 0..2000000:
         if i % 13 == 0: dk.push((i % 1000) * 17)
         else: dk.push(keys[i] % (h + h / 8))
     let a = sum_get(vals, keys)

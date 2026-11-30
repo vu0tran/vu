@@ -5520,8 +5520,12 @@ warnings; expected values from Python models in bench/reorder/models):
    (`vu_mro_M3_IntStr` undeclared: only the plain-value template has it); now only Int and Float
    values. Inline `par for` and a plain loop around an unordered one (1172): nothing.
 3. Int min as a term with `-=` and `+=` (1173, UBSan on the |v| sum): nothing.
+4. CI (ubuntu-24.04-arm): 1165 took over 120 s under ASan (2^24 and 2^23-key dense maps, 18M lookups;
+   6 s here under ASan; whether it was slow or hung on arm64 wasn't checked, no arm64 machine here,
+   though x86 Linux passed it in time). It is now a quarter the size (36 and 50 MB tables), and the
+   run_cli.sh override 32 MB so it still partitions.
 The partitioned path needs 512 MB tables, too big for a targeted test under the sanitizers:
-tests/run_cli.sh runs 1160, 1161, 1162 and 1165 again under ASan with VU_RO_BYTES=128 MB, so they
+tests/run_cli.sh runs 1160, 1161, 1162 and 1165 again under ASan with VU_RO_BYTES=32 MB, so they
 partition (checked with a trace build, -DVU_RO_TRACE). All 1018 targeted tests pass (`run_quick.sh ""`), and
 run_cli.sh but for `build --static` (it fails on macOS, which has no static libc). The full gate was not run here. Not
 measured on Linux or x86.

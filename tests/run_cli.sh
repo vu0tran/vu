@@ -131,21 +131,21 @@ out=$($VU check --checks targeted/1166_reorder_places.vu 2>&1); rc=$?
 check "check --checks: names the unordered loops whose lookups are reordered" $? "rc=$rc out=[$out]"
 
 # The partitioned lookups (vu_mro_* in rt/map_ic.c) start at 512 MB tables, too big for a targeted
-# test under the sanitizers; VU_RO_BYTES=128 MB lets the reorder tests' 128 MB tables reach them.
+# test under the sanitizers; VU_RO_BYTES=32 MB lets the reorder tests' 32-184 MB tables reach them.
 # Each must print its expected line (a panic test: stop with its message), under ASan/UBSan.
 ro_ok=0; ro_why=""
 for t in 1160_reorder_int_sums 1161_reorder_float_bits 1162_reorder_missing_key 1165_reorder_dense; do
   want=$(sed -n '2s/^# expect: [a-z]* //p' targeted/$t.vu)
   kind=$(sed -n '2s/^# expect: \([a-z]*\) .*/\1/p' targeted/$t.vu)
   if ! $VU build targeted/$t.vu --san -o "$work/ro" >/dev/null 2>&1; then ro_ok=1; ro_why="$ro_why $t: build failed;"; continue; fi
-  got=$(VU_RO_BYTES=134217728 "$work/ro" 2>&1); rc=$?
+  got=$(VU_RO_BYTES=33554432 "$work/ro" 2>&1); rc=$?
   if [ "$kind" = panic ]; then
     { [ $rc -eq 101 ] && echo "$got" | grep -qF "$want" && ! echo "$got" | grep -q "ERROR\|runtime error"; } || { ro_ok=1; ro_why="$ro_why $t: rc=$rc [$got];"; }
   else
     { [ $rc -eq 0 ] && [ "$got" = "$want" ]; } || { ro_ok=1; ro_why="$ro_why $t: rc=$rc [$got];"; }
   fi
 done
-check "reordered lookups, partitioned (VU_RO_BYTES=128 MB): the reorder tests' results, sanitizers clean" $ro_ok "$ro_why"
+check "reordered lookups, partitioned (VU_RO_BYTES=32 MB): the reorder tests' results, sanitizers clean" $ro_ok "$ro_why"
 
 # --checks says which loops run their tree searches 16 at a time (tree_loop, c4_stmt.vu)
 out=$($VU check --checks targeted/1087_tree_interleave.vu 2>&1); rc=$?
