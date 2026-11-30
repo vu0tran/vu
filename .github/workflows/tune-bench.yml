@@ -24,12 +24,28 @@ jobs:
         run: |
           lscpu | head -25; lscpu -C || true
           for d in /sys/devices/system/cpu/cpu0/cache/index*; do echo "$d: L$(cat $d/level) $(cat $d/type) $(cat $d/size) shared $(cat $d/shared_cpu_list)"; done
-      - name: Build Vu (from its seed)
-        run: ./vu version
+      - name: Tools (perf, Rust, Go)
+        run: |
+          sudo apt-get update -q >/dev/null
+          sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" >/dev/null 2>&1 \
+            || sudo apt-get install -y -q linux-tools-common linux-tools-generic >/dev/null 2>&1 || true
+          if ! perf --version >/dev/null 2>&1; then p=$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | head -1); [ -n "$p" ] && sudo ln -sf "$p" /usr/local/bin/perf; fi
+          sudo sysctl -w kernel.perf_event_paranoid=-1 || true
+          command -v rustc >/dev/null || { curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; }
+          command -v go >/dev/null || sudo apt-get install -y -q golang-go >/dev/null
+          go version; perf stat -e instructions:u true 2>&1 | tail -3 || true
+      - name: Build Vu (from its seed), and origin/main's compiler
+        run: |
+          ./vu version
+          git fetch -q --depth 1 origin main && git show FETCH_HEAD:compiler/vuc_seed.c > /tmp/vuc_main.c && cc -O2 -w /tmp/vuc_main.c -o /tmp/vuc_main -lm
       - name: Sweep
         run: python3 bench/tune/sweep.py --runs 5 --json "tune-${{ matrix.os }}-${{ matrix.n }}.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: origin/main, this branch, Rust, Go
+        run: python3 bench/tune/compare.py --main /tmp/vuc_main --runs 5 --json "cmp-${{ matrix.os }}-${{ matrix.n }}.json" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: tune-${{ matrix.os }}-${{ matrix.n }}
-          path: tune-*.json
+          path: |
+            tune-*.json
+            cmp-*.json
