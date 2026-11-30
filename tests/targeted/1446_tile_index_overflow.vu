@@ -14,9 +14,9 @@ fn cols(var w: [[Float]], a: [[Float]], n: Int, m: Int):
       w[i + m - m][j] = a[i][j] * 2.0
 
 fn main():
-  var w = mat(4, 4)
-  let a = mat(4, 4)
-  cols(&w, a, 4, 0)
+  var w = mat(8, 8)
+  let a = mat(8, 8)
+  cols(&w, a, 8, 0)
   print("{w[3][3]}")
-  cols(&w, a, 4, 9223372036854775807)
+  cols(&w, a, 8, 9223372036854775807)
   print("not reached {w[1][1]}")

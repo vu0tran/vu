@@ -14974,6 +14974,12 @@ fn soa_swap(var s: Soa, pr: Str, line: Int) -> Node:
 
 const TILE_B = 32       # tile edge, in elements
 const TILE_LIM = 288230376151711744  # 2^58: names and counters in an index within +-this can't overflow its sums
+# A nest of fewer passes than this runs as written: its test and copy cost more than the checks they
+# save (bench/round4/tiling/NOTES.md: a 2 x 2 transpose called 20M times 2x slower with them, 8 x 8
+# no slower, a 2 x 2 x 2 matmul faster)
+const TILE_SMALL = 32
+const TILE_ROW = 8      # a row of sums shorter than this isn't worth its loops
+const TILE_STACK = 256  # a row of sums up to this long is kept on the stack (a malloc cost more than a 4 x 4 matmul)
 
 type TAcc:
   id, iid: Int     # the access (id) and, in a list of lists, its row L[r] (iid; -1 in a flat list)
@@ -15262,9 +15268,16 @@ fn t_hi(his: [Str], v: Int, k: Str) -> Str:
 
 # Emits the test before a nest (its counters' bounds in los and his): every index in range on every
 # pass, and no overflow in one. Returns the C flag that holds the result.
-fn t_test(var g: G, t: TNest, los: [Str], his: [Str]) -> Str:
+fn t_test(var g: G, t: TNest, los: [Str], his: [Str], first: Str) -> Str:
   let ok = tmp(&g)
   let lim = "(__int128){TILE_LIM}"
+  # (big enough, first and on its own: a nest too small for the copy pays one branch)
+  var trips: [Str] = []
+  for x in 0..los.len: trips.push("((double)" + his[x] + " - (double)" + los[x] + ")")
+  var small = join(trips, " * ") + " >= {TILE_SMALL}.0"
+  if first != "": small = small + " && " + first
+  emit(&g, "bool " + ok + " = __builtin_expect(" + small + ", 1);")
+  open(&g, "if (" + ok + ") {{")
   var conds: [Str] = []
   for x in 0..los.len: conds.push(los[x] + " >= -" + lim + " && " + his[x] + " <= " + lim)
   var seen: {Str: Bool} = {}
@@ -15273,7 +15286,7 @@ fn t_test(var g: G, t: TNest, los: [Str], his: [Str]) -> Str:
       if not (c in seen):
         seen[c] = true
         conds.push("(__int128)" + c + " >= -" + lim + " && (__int128)" + c + " <= " + lim)
-  emit(&g, "bool " + ok + " = " + join(conds, " && ") + ";")
+  emit(&g, ok + " = " + join(conds, " && ") + ";")
   for a in t.accs:
     if a.key in seen: continue
     seen[a.key] = true
@@ -15295,6 +15308,7 @@ fn t_test(var g: G, t: TNest, los: [Str], his: [Str]) -> Str:
     emit(&g, "if (" + ok + " && !(" + rlo + " >= 0 && " + rhi + " < (__int128)(" + lv + ").len && " + clo + " >= 0)) " + ok + " = 0;")
     let r = tmp(&g)
     emit(&g, "if (" + ok + ") for (int64_t " + r + " = (int64_t)" + rlo + "; " + r + " <= (int64_t)" + rhi + "; " + r + "++) if ((__int128)(" + lv + ").data[" + r + "].len <= " + chi + ") {{ " + ok + " = 0; break; }}")
+  close(&g)
   return ok
 
 # The copy's accesses unchecked (and their index arithmetic plain): the marks a loop around the nest
@@ -15376,7 +15390,7 @@ fn tile_loop(var g: G, n: Node) -> Bool:
     open(&g, "if (" + los[x] + " < " + his[x] + ") {{")
   g.rep_mute -= 1
   # ---- the test: every index in range on every pass, no overflow in one
-  let ok = t_test(&g, t, los, his)
+  let ok = t_test(&g, t, los, his, "")
   open(&g, "if (" + ok + ") {{")
   # ---- the nest, unchecked
   var tlo: [Str] = []
@@ -15540,11 +15554,15 @@ fn acc_loop(var g: G, n: Node) -> Bool:
     open(&g, "if (" + los[x] + " < " + his[x] + ") {{")
   let iv = value(&g, a.init, "Float")
   g.rep_mute -= 1
-  let ok = t_test(&g, t, los, his)
+  # (a row of fewer than TILE_ROW sums: as written; a 4 x 4 matmul called 2M times was 0.81x with the
+  # row, 6 x 6 1.08x, 8 x 8 1.32x)
+  let ok = t_test(&g, t, los, his, "(uint64_t)" + his[1] + " - (uint64_t)" + los[1] + " >= {TILE_ROW}")
   let buf = tmp(&g)
   let ivc = tmp(&g)
   emit(&g, "double " + ivc + " = " + iv.code + ";")
-  emit(&g, "double *" + buf + " = " + ok + " ? (double *)malloc(sizeof(double) * (size_t)((uint64_t)" + his[1] + " - (uint64_t)" + los[1] + ")) : NULL;")
+  let stk = tmp(&g)
+  emit(&g, "double " + stk + "[{TILE_STACK}];")
+  emit(&g, "double *" + buf + " = !" + ok + " ? NULL : (uint64_t)" + his[1] + " - (uint64_t)" + los[1] + " <= {TILE_STACK} ? " + stk + " : (double *)malloc(sizeof(double) * (size_t)((uint64_t)" + his[1] + " - (uint64_t)" + los[1] + "));")
   open(&g, "if (" + buf + ") {{")
   push_scope(&g, true)
   g.loops.push(Loop([], [], false))
@@ -15579,7 +15597,7 @@ fn acc_loop(var g: G, n: Node) -> Bool:
   while u >= 0:
     g.vars[sc.unfreeze[u]].frozen.pop()
     u -= 1
-  emit(&g, "free(" + buf + ");")
+  emit(&g, "if (" + buf + " != " + stk + ") free(" + buf + ");")
   emit(&g, done + " = 1;")
   close(&g)
   for x in 0..3: close(&g)
