@@ -1,0 +1,44 @@
+# attack: a Str list literal looped over in place with owned elements (copies of variables, built strings, call results): a piece returned from inside, pushed to a list, used as a map key, captured by a closure, kept past a break, and the source variables changed in the body (the elements were taken before)
+# expect: output found:bb! | aa bb! c3 | aa=1 bb!=1 c3=1 | c3c3 | xy | kept=bb! | 3
+fn pick(a: Str, b: Str, want: Str) -> Str:
+  for s in [a, b + "!", "lit"]:
+    if s == want: return s
+  return "none"
+
+fn num(i: Int) -> Str:
+  return "c{i}"
+
+fn main():
+  write("found:" + pick("aa", "bb", "bb!") + " | ")
+  var a = "aa"
+  var b = "bb"
+  var kept: [Str] = []
+  var m: {Str: Int} = {}
+  var fs: [fn() -> Str] = []
+  for s in [a, b + "!", num(3)]:
+    a = "changed"
+    b += "?"
+    kept.push(s)
+    m[s] = m.get(s, 0) + 1
+    if s.startswith("c"):
+      fs.push(own fn() => s + s)
+  write(" ".join(kept) + " | ")
+  var ks: [Str] = []
+  for k, v in m: ks.push(k + "={v}")
+  write(" ".join(sorted(ks)) + " | ")
+  write(fs[0]() + " | ")
+  var j = ""
+  for s in ["x", "y", "z"]:
+    if s == "z": break
+    j += s
+  write(j + " | ")
+  var last = ""
+  for s in ["aa", "bb" + "!", num(4)]:
+    last = s
+    if s.endswith("!"): break
+  write("kept=" + last + " | ")
+  var n = 0
+  for i in 0..3:
+    for s in [num(i), "{i}"]:
+      if s.len == 2: n += 1
+  print("{n}")

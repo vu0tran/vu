@@ -1,0 +1,25 @@
+# Membership in a literal list of consts, the way node kinds and names are tested in vlint and vgolint:
+# `k in [N_IF, N_FOR, ...]` and `w in ["if", "else", ...]`.
+const N_IF = 3
+const N_FOR = 7
+const N_WHILE = 11
+const N_DO = 19
+const N_SWITCH = 23
+
+fn main():
+  let n = arg(1, 5000000)
+  let vocab = ["if", "x", "count", "else", "for", "total", "while", "i", "return", "name", "fn", "value", "let", "j", "var", "item"]
+  var kinds: [Int] = []
+  var words: [Str] = []
+  var s = 12345
+  for i in 0..n:
+    s = (s * 1103515245 + 12345) % 2147483648
+    kinds.push((s >> 8) % 32)
+    words.push(vocab[(s >> 13) % vocab.len])
+  var loops = 0
+  for k in kinds:
+    if k in [N_IF, N_FOR, N_WHILE, N_DO, N_SWITCH]: loops += 1
+  var kw = 0
+  for w in words:
+    if w in ["if", "else", "for", "while", "return", "fn", "let", "var"]: kw += 1
+  print("{loops} {kw}")

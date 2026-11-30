@@ -1,0 +1,29 @@
+# attack: x in [consts] in the places an expression can be: a while condition re-tested each pass, after a short-circuit that skips it (the left side's call not made), an elif, a closure, a par for body, nested in another in, and a left side that panics (the same message as with the list)
+# expect: panic index 9 out of bounds for a list of length 3
+const A = 1
+const B = 2
+
+fn side(var n: Int) -> Bool:
+  n += 1
+  return true
+
+fn main():
+  var i = 0
+  while i in [0, 1, 2, A, B]: i += 1
+  var calls = 0
+  if false and side(&calls) in [true]: calls += 100
+  var r = 0
+  for k in 0..6:
+    if k in [5]: r += 1
+    elif k in [A, B, 4]: r += 10
+  let f = fn(x: Int) -> Bool => x in [A, B]
+  var hits = [0] * 8
+  par for j in 0..8:
+    if j in [A, B, 7]: hits[j] = 1
+  var h = 0
+  for v in hits: h += v
+  let nested = (3 in [3, 4]) in [true]
+  print("{i} {calls} {r} {f(2)} {h} {nested}")
+  let xs = [1, 2, 3]
+  let bad = arg(1, 9)
+  if xs[bad] in [1, 2]: print("never")

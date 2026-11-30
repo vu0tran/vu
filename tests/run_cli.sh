@@ -124,6 +124,12 @@ out2=$($VU check --checks targeted/1085_prefetch_changed.vu 2>&1)
 [ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'lookups in . fetched 16 keys ahead')" -eq 4 ] && ! echo "$out2" | grep -q "lookups in . fetched"
 check "check --checks: names the loops whose map lookups are fetched ahead (none that change the map)" $? "rc=$rc out=[$out] out2=[$out2]"
 
+# --checks says which list literals are looped over in place (lit_fusable, c4_stmt.vu): in 1423, the
+# seven of plain values; not the 300-element one, the optionals or the lists of lists
+out=$($VU check --checks targeted/1423_lit_loop_kinds.vu 2>&1); rc=$?
+[ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'looped over in place')" -eq 7 ]
+check "check --checks: names the list literals looped over in place (only plain values, at most 256)" $? "rc=$rc out=[$out]"
+
 # --checks says which loops fetch their gathers ahead (gpf_plan, c4_stmt.vu): in 1125, the scatter,
 # the loop that rewrites idx's elements and the one that replaces inner lists; not the loops that
 # replace xs, push to xs or an inner list, pop idx or hand the lists' struct to a function

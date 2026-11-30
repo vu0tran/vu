@@ -1,0 +1,34 @@
+# attack: x in [consts] scanned in place: Int, negative numbers, Float (NaN and -0.0), Byte, Bool and Str literals and consts, a local shadowing a const (made as a list), a left side that fails or prints (once, after the elements, which can't do anything), and non-const elements (made as before)
+# expect: output 1 0 1 | 1 0 | 1 1 0 | 1 0 | 1 1 0 | 1 0 | e 1 | 1 | 1 0 | 4
+const K1 = 3
+const K2 = -7
+const KS = "beta"
+
+fn b(x: Bool) -> Int:
+  if x: return 1
+  return 0
+
+fn e(i: Int) -> Int:
+  write("e ")
+  return i
+
+fn main():
+  let a = arg(1, 3)
+  write("{b(a in [K1, K2, 9])} {b(a + 1 in [K1, K2, 9])} {b(-a - 4 in [K1, K2, 9])} | ")
+  let nan = 0.0 / 0.0
+  write("{b(-0.0 in [0.0, 1.5])} {b(nan in [0.0, 1.5])} | ")
+  let s = "xay"
+  write("{b(s[1] in ['a', 'b'])} {b(s[0] in ['x'])} {b(s[2] in ['a', 'b'])} | ")
+  write("{b((a > 2) in [true])} {b((a > 5) in [true])} | ")
+  let w = "be" + "ta"
+  write("{b(w in ["alpha", KS])} {b("" in ["", "q"])} {b(w in ["alpha", "bet", "betaa"])} | ")
+  let K1 = 100
+  write("{b(100 in [K1, 1])} {b(3 in [K1, 1])} | ")
+  write("{b(e(4) in [1, 4])} | ")
+  let t = a * 2
+  write("{b(6 in [t, a])} | ")
+  write("{b("ab" + "" in ["ab"])} {b(s in ["XAY"])} | ")
+  var n = 0
+  for i in 0..10:
+    if i % 5 in [0, 2]: n += 1
+  print("{n}")

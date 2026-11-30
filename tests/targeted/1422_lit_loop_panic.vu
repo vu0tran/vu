@@ -1,0 +1,9 @@
+# attack: a list literal looped over in place whose third element overflows: the panic comes before any pass runs (nothing written), at the element's line, as when the list was made first
+# expect: panic integer overflow
+fn main():
+  let big = arg(1, 4611686018427387904)
+  var s = 0
+  for x in [1, 2, big * 2]:
+    write("pass {x} ")
+    s += x
+  print("{s}")

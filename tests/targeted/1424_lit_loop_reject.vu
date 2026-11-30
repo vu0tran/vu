@@ -1,0 +1,7 @@
+# attack: a list literal of mixed types in a for loop is still rejected with the list's own message, once (the in-place path looks at the literal's type first)
+# expect: reject expected Int, found Str
+fn main():
+  var s = 0
+  for x in [1, "a"]:
+    s += 1
+  print("{s}")

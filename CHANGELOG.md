@@ -5684,3 +5684,78 @@ check counts the insert notes. All targeted tests pass (`run_quick.sh ""`: 1011,
 Str and prefetch tests after the last change); try.sh (ASan/UBSan, C audit) clean on every new test.
 run_cli.sh's `build --static` and run_selfhost.sh's r22_13 (clang crashes on a 20,000-term chain) fail
 on this Mac with origin/main's compiler too. Not run here: the full gate.
+
+## List literals read once, without the list (branch idea-fusion)
+
+The idea was deforestation: a list built only to be read once shouldn't exist. The survey first
+(grep over ts/, golint/, examples/, std/ and bench/, 9,613 `for` loops):
+- `xs.filter(f).map(g).sum()`: Vu has no such methods (loops are the idiom), so there is nothing to fuse.
+- `for x in s.split(...)`/`chars()`/`codes()`: fused already (split views, round 38).
+- `for x in f(...)` over a helper's list: 2,605 loops (`ast.items` 598, `kids` 109, ...). Fusing them
+  means inlining the helper into the loop, and when the helper can fail (an index check) after the
+  body has printed, the order changes; and profiles of vtsc, vlint and vgolint showed no time in those
+  copies (the tools' profiles are flat: ts/NOTES.md). Not built.
+- `for x in sorted(...)` 7 loops, `let ys = [..]` then one `for y in ys` 8: too rare to matter.
+- `for x in [a, b, c]`: 238 loops, and `x in [c1, c2, ...]` on 44 more lines (grep). Each made a list (an
+  allocation), read it once and freed it; Rust's arrays and Go's escape analysis put these on the
+  stack. These are what was built.
+
+**Looped over in place (lit_fusable, lit_array in c4_stmt.vu).** `for x in [e1, e2, ...]` with plain
+elements (Int, Float, Byte, Bool, plain structs and enums) stores them into a C array on the stack
+and loops over a list header pointing at it; nothing is allocated or freed. Str elements are each
+held by a hidden local of the loop's scope, dropped where the list was (so return, break, `?` and
+closures that copy an element behave as before); `for var s in [Str...]` keeps the list. The
+elements are evaluated in order before the first pass, as the list's were, so panics and effects
+keep their order. Up to 256 elements.
+
+**Scanned in place (in_lit in c3_expr.vu).** `x in [c1, c2, ...]` where every element is a literal or
+a const (Int, Float, Byte, Bool or Str) scans a stack array (`vu_has_i64`/`vu_has_f64` for numbers).
+The elements can't fail or do anything, so whether they are made before or after x changes nothing.
+Anything else (a variable among the elements, a local shadowing a const) makes the list as before.
+`vu check --checks` notes both forms in a loop's report.
+
+Measured on the M1 Max loaded by other sessions (load 28-50), medians of 5 alternating runs, outputs
+identical (bench/round4/fusion; Rust 1.85 `-O` with iterator chains, Go 1.22 with slice literals):
+
+| program | origin/main | this branch | Rust | Go |
+|---|---|---|---|---|
+| grid (neighbor offsets), instructions | 4.10G | 2.19G (-46%) | 1.84G | 3.67G |
+| wall | 570 ms | 364 ms | 329 ms | 503 ms |
+| walk (four child slots), instructions | 2.11G | 1.01G (-52%) | 1.52G | 1.12G |
+| wall | 127 ms | 80 ms | 108 ms | 112 ms |
+| kw (Str keywords loop), instructions | 2.84G | 1.97G (-31%) | 2.48G | 1.67G |
+| wall | 278 ms | 192 ms | 229 ms | 142 ms |
+| inset (`in` consts and Str), instructions | 3.57G | 2.05G (-43%) | 2.65G | 5.12G |
+| wall | 1032 ms | 456 ms | 585 ms | 579 ms |
+
+Max RSS unchanged (grid 9 MB, walk 66, kw 194, inset 232). Small inputs (grid 4x4, a 10-node walk,
+10 words, 20 kinds: startup only) lose nothing: 12.6-12.9M instructions both ways (Rust 14.2-14.4M,
+Go 17.2-17.4M).
+
+The tools (5 alternating runs, outputs identical): vtsc over the 25 largest ts/vtests cases
+(`--jobs 1`) 2.280G -> 2.274G instructions (-0.3%); vlint `--threads 1` on the 10,118-file corpus
+16.91G -> 16.67G (-1.4%, inside the runs' spread of 16.40-17.41G); vgolint `run --no-cache` on
+x/text 14.30G -> 14.28G (-0.1%). The rewrite applies at 185 loops in vlint, 78 in vtsc and 53 in
+vgolint, but none is where those tools spend their time: a measured nothing for the tools.
+
+Attack rounds (each new test run with try.sh: ASan/UBSan/LSan the same output, C audit clean, and
+compared with origin/main's compiler, the same output):
+1. 1420-1424: elements that print, evaluated in order before the first pass; for var, break,
+   continue, nested literal loops, a literal loop in a function called many times; owned Str
+   elements returned, pushed, used as map keys and captured by an own closure, the source variables
+   changed in the body; a panic in the third element (nothing written before it); Float, Bool, Byte,
+   plain structs (for var changes the copies only) and enums, Int elements after a Float first, a
+   300-element literal (past the limit), optionals and lists of lists (made as before); mixed types,
+   `[nil]`, `[]` and a map-style loop rejected with the same messages. Found nothing.
+2. 1425-1427: leaving a Str literal loop by return and `?` (in the body and in an element; a `?` after
+   an owned element is rejected by the language), generic functions over Int and Str, a literal loop
+   in par for; `in` on Int, negative numbers, NaN and -0.0, Byte, Bool, Str literals and consts, a
+   local shadowing a const, a left side that prints or panics, in a while condition, after a
+   short-circuit, in elif, a closure, par for and nested; type errors the same. Found nothing.
+3. 1428: literal loops meeting the other rewrites (a fused push in the body, Str-key counting into a
+   map big enough to be fetched ahead, proven indexes with offsets from the literal, an offset off
+   the end). Found nothing.
+
+Not handled: loops over a helper's list (inlining, with the failure-order question above), `sorted()`
+and `let ys = [..]` feeding one loop, Str elements under `for var`, and `in` over a literal with
+non-const elements. All 1,058 targeted tests pass (`run_quick.sh _`); run_cli.sh 57 of 58, with a new check of the notes (its `build --static` fails on this Mac with origin/main too). Not run here: the full gate.

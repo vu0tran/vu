@@ -1,0 +1,54 @@
+# attack: leaving a Str list literal loop every way while its owned elements are held in place: return of an element, ? in the body and in an element (a ? after an owned element is rejected, so after a literal), generic functions over Int and Str, and a literal loop inside par for
+# expect: output r:b1 | err:bad 2 | err:bad 9 | ok:8 | ok:a1a2 | 7 | 2 | 4950
+fn num(p: Str, i: Int) -> Str:
+  return p + "{i}"
+
+fn check(s: Str, bad: Int) -> Int throws:
+  if s.len == bad: fail "bad {bad}"
+  return s.len
+
+fn first_b(a: Str) -> Str:
+  for s in [num(a, 0), num("b", 1), num("c", 2)]:
+    if s.startswith("b"): return s
+  return "-"
+
+fn body_try(bad: Int) -> Str throws:
+  var out = ""
+  for s in [num("a", 1), num("a", 2)]:
+    let n = check(s, bad)?
+    out += s
+  return out + ""
+
+fn elem_try(bad: Int) -> Int throws:
+  var t = 0
+  for s in ["long100", "{check("abcdefghi", bad)?}"]:
+    t += s.len
+  return t
+
+fn total[T](a: T, b: T, f: fn(T) -> Int) -> Int:
+  var t = 0
+  for x in [a, b]: t += f(x)
+  return t
+
+fn main():
+  write("r:" + first_b("z") + " | ")
+  match body_try(2):
+    ok(v): write("ok:" + v + " | ")
+    err(e): write("err:" + e + " | ")
+  match elem_try(9):
+    ok(v): write("ok:{v} | ")
+    err(e): write("err:" + e + " | ")
+  match elem_try(3):
+    ok(v): write("ok:{v} | ")
+    err(e): write("err:" + e + " | ")
+  match body_try(5):
+    ok(v): write("ok:" + v + " | ")
+    err(e): write("err:" + e + " | ")
+  write("{total(3, 4, fn(x) => x)} | ")
+  write("{total("x", "y", fn(s) => s.len)}" + "" + " | ")
+  var sums = [0] * 100
+  par for i in 0..100:
+    for k in [i, 0]: sums[i] += k
+  var t = 0
+  for v in sums: t += v
+  print("{t}")
