@@ -164,8 +164,11 @@ the runner counts them):
 lookups as the branch's do, so the difference is elsewhere, not understood.) The two count rows were
 this round's finding: with every insert fetched for, counting into 1,000 groups was 28% slower on
 Intel and into 100,000 groups 9% slower on N2. Now the one copy still skips tables under 256 KB and
-keeps the 1,024-key sampler (131,072 keys) that sends few-group counting to the plain copy; not
-re-measured on the runners after that change.
+keeps the 1,024-key sampler (131,072 keys) that sends few-group counting to the plain copy. Measured
+again after that change: count 1K / 100K against origin/main 0.010 / 0.019 s both (Zen 5), 0.029 /
+0.038 against 0.026 / 0.039 (Zen 3), 0.017 / 0.071 against 0.017 / 0.073 (N2); insert 16M 1.391 to
+1.222 s (Zen 5), 2.004 to 1.726 (Zen 3), 1.758 to 1.388 (N2, 3.17 G to 2.83 G instructions); inserts
+from 16,000 to 4M keys auto within 3% of forced on, 1.03-1.18x over M1's thresholds, on all three.
 
 On the M1 Max (load 12-21) the branch matches origin/main on every case within noise, with the same
 or fewer instructions:
