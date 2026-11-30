@@ -1,0 +1,59 @@
+# attack: a return from inside a loop that fetches ahead, over a big map that is a local of the function (the copy reaches it through a pointer, and the return drops it through that pointer, not as if the pointer were the map: origin/main's Int-key loops dropped &pointer and crashed), for Int keys (each_as_range) and Str keys (each_str_pf, also from the chunked plain copy after it handed over), a `?` that fails inside such a loop (its drops too), and a break, then the map used after the loop
+# expect: output 1001 k1001 271591 | -1 190 | 250000 7007
+fn int_first(xs: [Int], n: Int) -> Int:
+  var m: {Int: Int} = {}
+  for i in 0..n: m[i * 7] = i
+  for k in xs:
+    if k in m and m[k] > 1000: return m[k]
+  return -1
+
+fn str_first(xs: [Str]) -> Str:
+  var m: {Str: Int} = {}
+  for i in 0..250000: m["k{i * 7}"] = i
+  for k in xs:
+    if m.get(k, 0) > 1000: return "k{m[k]}"
+  return "-"
+
+fn count_then_return(ws: [Str], stop: Int) -> Int:
+  var c: {Str: Int} = {}
+  var n = 0
+  for w in ws:
+    c[w] = c.get(w, 0) + 1
+    n += 1
+    if n == stop: return n
+  return -1
+
+fn check(v: Int) -> Int throws:
+  if v == 143: fail "found {v}"
+  return v
+
+fn failing(xs: [Str]) -> Int throws:
+  var m: {Str: Int} = {}
+  for i in 0..250000: m["k{i * 7}"] = i
+  var s = 0
+  for k in xs:
+    s += check(m.get(k, 0))?
+  return s
+
+fn breaking(xs: [Str]) -> [Int]:
+  var m: {Str: Int} = {}
+  for i in 0..250000: m["k{i * 7}"] = i
+  var at = 0
+  for k in xs:
+    if m.get(k, 0) > 1000: break
+    at += 1
+  return [m.len, at]
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..400000: xs.push(i)
+  var ks: [Str] = []
+  for i in 0..400000: ks.push("k{i}")
+  var ws: [Str] = []
+  for i in 0..300000: ws.push("w{(i * 13) % 271591}")
+  let f = failing(ks) else -1
+  var few: [Str] = []
+  for i in 0..20: few.push("k{i * 7}")
+  let g = failing(few) else -1
+  let b = breaking(ks)
+  print("{int_first(xs, 500000)} {str_first(ks)} {count_then_return(ws, 271591)} | {f} {g} | {b[0]} {b[1]}")

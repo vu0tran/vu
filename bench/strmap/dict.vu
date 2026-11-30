@@ -1,0 +1,23 @@
+# Dictionary lookups: N distinct Str keys ("key0" .. "key{N-1}", added in order) in a {Str: Int},
+# then Q lookups from a list of keys drawn at random from 2N (half hits), summing the values found.
+# N and Q from the environment (default 1M and 8M). Only the lookup loop is timed (to stderr).
+fn lookups(m: {Str: Int}, ps: [Str]) -> Int:
+  var s = 0
+  for k in ps:
+    s += m.get(k, 0)
+  return s
+
+fn main(os: Os):
+  let n = int(os.env("N")) else 1000000
+  let q = int(os.env("Q")) else 8000000
+  var m: {Str: Int} = {}
+  for i in 0..n: m["key{i}"] = i
+  var ps: [Str] = []
+  var x = 12345
+  for i in 0..q:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    ps.push("key{((x >> 33) & 1073741823) % (2 * n)}")
+  let t0 = os.clock()
+  let s = lookups(m, ps)
+  eprint("lookup loop {os.clock() - t0:.3} s")
+  print("{s}")

@@ -1,0 +1,31 @@
+# attack: data.sum_by_str and count_by_str over many different names (the map's lookups by a closure's key: not fetched ahead) and few, with a row count just past 4,096 rows and names repeated far apart; groups in byte order, sums and counts checked against Python
+# expect: output 250001 221233 6096074685156199122 | 300 2 2987 | 4097 4097 1 4097
+import data
+
+type Row:
+  name: Str
+  n: Int
+
+fn rows_of(n: Int, g: Int) -> [Row]:
+  var rows: [Row] = []
+  var x = 3
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    rows.push(Row("u{(x >>> 20) % g}", i % 17 - 8))
+  return rows
+
+fn main():
+  let a = rows_of(250001, 1000000)
+  let s = data.sum_by_str(a, fn(r: Row) -> Str => r.name, fn(r: Row) -> Int => r.n)
+  let c = data.count_by_str(a, fn(r: Row) -> Str => r.name)
+  var h = 0
+  var total = 0
+  for i in 0..s.keys.len:
+    h = h *% 1000003 +% s.keys[i].len *% 7 +% s.vals[i] *% 31 +% c.vals[i]
+    total += c.vals[i]
+    if i > 0 and not (s.keys[i - 1] < s.keys[i]): h = 0
+  let b = rows_of(30000, 300)
+  let s2 = data.sum_by_str(b, fn(r: Row) -> Str => r.name, fn(r: Row) -> Int => r.n)
+  let d = rows_of(4097, 1000000000)
+  let c3 = data.count_by_str(d, fn(r: Row) -> Str => r.name)
+  print("{total} {s.keys.len} {h} | {s2.keys.len} {s2.keys[0].len} {s2.get_str("u7", 0) + 3000} | {d.len} {c3.keys.len} {c3.vals[0]} {c3.vals.len}")

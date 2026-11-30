@@ -1,0 +1,24 @@
+# data.count_by_str and data.count_distinct_str on R rows whose Str key is one of D distinct ("u0" ..
+# "u{D-1}", drawn at random). D and R from the environment (default 1M and 2*D). Only the two calls
+# are timed (to stderr).
+import data
+
+type Row:
+  user: Str
+  n: Int
+
+fn main(os: Os):
+  let d = int(os.env("D")) else 1000000
+  let r = int(os.env("R")) else 2 * d
+  var rows: [Row] = []
+  var x = 99
+  for i in 0..r:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    rows.push(Row("u{((x >> 33) & 1073741823) % d}", i))
+  let t0 = os.clock()
+  let g = data.count_by_str(rows, fn(w) => w.user)
+  let n = data.count_distinct_str(rows, fn(w) => w.user)
+  eprint("lookup loop {os.clock() - t0:.3} s")
+  var h = 0
+  for i in 0..g.keys.len: h = h *% 31 +% g.vals[i] *% (g.keys[i].len + i)
+  print("{g.keys.len} {n} {h}")

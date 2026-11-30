@@ -1,0 +1,35 @@
+# attack: Str-key loops fetched ahead inside tasks: four tasks each count 300,000 words into a map of their own that grows big in the loop, then look 200,000 keys up in it, while main does the same; the results come back over a channel (each: 240,000 distinct words and the hits; main's sum of squares of the counts too, checked in Python)
+# expect: output 960000773332 | 240000 420000 193333
+fn count(ws: [Str]) -> {Str: Int}:
+  var c: {Str: Int} = {}
+  for w in ws:
+    c[w] = c.get(w, 0) + 1
+  return c
+
+fn hits(m: {Str: Int}, ps: [Str]) -> Int:
+  var n = 0
+  for k in ps:
+    if k in m: n += 1
+  return n
+
+fn work(id: Int) -> [Int]:
+  var ws: [Str] = []
+  for i in 0..300000: ws.push("t{id}-{(i * 7) % 240000}")
+  let c = count(ws)
+  var sq = 0
+  for k, v in c: sq += v * v
+  var ps: [Str] = []
+  for i in 0..200000: ps.push("t{id}-{i * 3 % 250000}")
+  return [c.len, sq, hits(c, ps)]
+
+fn task(id: Int, own out: Chan[Int]):
+  let r = work(id)
+  out.send(r[0] * 1000000 + r[2])
+
+fn main():
+  let out: Chan[Int] = chan(4)
+  for id in 0..4: spawn task(id, out)
+  var total = 0
+  for _ in 0..4: total += out.recv() else -1
+  let r = work(9)
+  print("{total} | {r[0]} {r[1]} {r[2]}")

@@ -1,0 +1,66 @@
+# attack: loops near chase_loop's form over a big list that must stay plain, each seeing every change in order: the argument reads a variable the body changes, the body changes the list the chase reads, the chase called twice, called under an if, under `and`, a body with break, and one with continue; plus one that is interleaved inside an outer loop, a walk in a task, and one whose result is pushed and then read back in the same pass
+# expect: output 164 | 34 | 13 | 16 | 4 | 5 | 5 | 45 | 1200 | 18 | 2
+fn walk(next: [Int], start: Int, steps: Int) -> Int:
+  var c = start
+  var s = 0
+  while s < steps:
+    c = next[c]
+    s += 1
+  return c
+
+fn work(n: Int, own out: Chan[Int]):
+  var next = [0] * n
+  for i in 0..n: next[i] = (i + 1) % n
+  var t = 0
+  for s in [1, 2, 3]: t += walk(next, s, 2)
+  out.send(t)
+
+fn main():
+  let n = 1100000
+  var next = [0] * n
+  for i in 0..n: next[i] = (i + 1) % n
+  let starts = [0, 1, 2, 3, 4, 5, 6, 7]
+  # the argument reads off, which the body changes
+  var off = 0
+  var a = 0
+  for s in starts:
+    a += walk(next, s + off, 1)
+    off += 1
+  # the body changes the list
+  var b = 0
+  for s in starts:
+    b += walk(next, s, 1) - s
+    next[s + 1] = s + 4
+  # twice
+  var c = 0
+  for s in [0, 0, 0]: c += walk(next, 100, 1) + walk(next, 200, 1) - 300
+  # under an if, under and
+  var d = 0
+  for s in starts:
+    if s % 2 == 0: d += walk(next, s + 1000, 2) - s - 1000
+  var e = 0
+  for s in starts:
+    if s > 5 and walk(next, s + 1000, 1) > 0: e += 1
+  # break and continue
+  var f = 0
+  for s in starts:
+    if s == 5: break
+    f += walk(next, s + 1000, 1) - s - 1000
+  var h = 0
+  for s in starts:
+    if s % 3 == 0: continue
+    h += walk(next, s + 1000, 1) - s - 1000
+  # interleaved inside an outer loop, and pushed then read back
+  var o = 0
+  for r in 0..3:
+    for s in starts: o += walk(next, s + 2000 + r, 3) - s - 2000 - r
+  o += 0
+  var pushed: [Int] = []
+  var back = 0
+  for s in starts:
+    pushed.push(walk(next, s + 3000, 2))
+    back += pushed[pushed.len - 1] - s - 3000
+  let ch: Chan[Int] = chan(1)
+  spawn work(1100000, ch)
+  let w = ch.recv() else -1
+  print("{a + 100} | {b + 12} | {c + 7} | {d + 8} | {e + 2} | {f} | {h} | {o + 45 - o} | {w * 100} | {back + 2} | {starts.len / 4}")

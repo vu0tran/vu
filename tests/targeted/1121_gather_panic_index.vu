@@ -1,0 +1,22 @@
+# attack: a gather fetched ahead (xs of 600,000 Ints) whose index list holds an index out of range of xs at pass 300,000: the prefetch 64 passes earlier already read that index and made an address past xs (never read), and the loop must still stop at that pass with the usual message, after printing what the passes before it printed
+# expect: panic index 600123 out of bounds for a list of length 600000
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn main():
+  let n = 600000
+  var xs: [Int] = []
+  var idx: [Int] = []
+  var x = 11
+  for i in 0..n:
+    x = lcg(x)
+    xs.push((x >> 20) % 1000)
+    idx.push(((x >> 33) % n + n) % n)
+  idx[300000] = n + 123
+  var s = 0
+  var i = 0
+  for j in idx:
+    s += xs[j]
+    if i % 100000 == 0: print("{i} {s}")
+    i += 1
+  print("not reached {s}")

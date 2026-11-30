@@ -482,6 +482,39 @@ static inline __attribute__((always_inline)) int64_t vu_mod(int64_t a, int64_t b
     if (__builtin_expect(b == -1 && a == INT64_MIN, 0)) vu_overflow(line);
     return b == -1 ? 0 : a % b;
 }
+/* For the copy of a key's computation that a loop runs ahead of itself to fetch its inserts early
+   (ins_prefetch, c4_stmt.vu), which must never stop the program or fault: in unsigned arithmetic,
+   / and % by 0 or -1 give a value, and a list element past the list's length reads as 0. */
+static inline uint64_t vu_pf_div(uint64_t a, uint64_t b) { int64_t x = (int64_t)a, y = (int64_t)b; return y == 0 ? 0 : y == -1 ? (uint64_t)0 - a : (uint64_t)(x / y); }
+static inline uint64_t vu_pf_mod(uint64_t a, uint64_t b) { int64_t x = (int64_t)a, y = (int64_t)b; return y == 0 || y == -1 ? 0 : (uint64_t)(x % y); }
+static inline uint64_t vu_pf_at(const int64_t *d, int64_t n, uint64_t i) { return i < (uint64_t)n ? (uint64_t)d[i] : 0; }
+/* ins_prefetch's sample of a loop's keys, taken before the loop when its map is small now but its passes
+   could make it big: VU_PF_SAMPLE keys spread over the passes, in a set of their own. n samples of G
+   different keys repeat about n^2 / 2G times, so few repeats say there are at least VU_PF_KEYS
+   different keys (a table of 8 MB or more: worth fetching for), and many say the map stays small.
+   Keys spanning less than 4 times the passes will make the map dense (rt/map_ic.c), which isn't
+   fetched for either (vu_mpf_on): bench/lib/idmap's m[i] = ... took 10% more instructions. */
+#define VU_PF_SAMPLE 1024
+#ifndef VU_PF_KEYS
+#define VU_PF_KEYS 131072
+#endif
+typedef struct { uint64_t key[2 * VU_PF_SAMPLE]; uint8_t used[2 * VU_PF_SAMPLE]; int64_t n, dup, lo, hi; } vu_pf_smp;
+static inline void vu_pf_smp_add(vu_pf_smp *s, uint64_t k) {
+    if (!s->n || (int64_t)k < s->lo) s->lo = (int64_t)k;
+    if (!s->n || (int64_t)k > s->hi) s->hi = (int64_t)k;
+    uint64_t i = (k * 0x9E3779B97F4A7C15ULL) >> 53;   /* (11 bits: 2 * VU_PF_SAMPLE slots) */
+    while (s->used[i]) {
+        if (s->key[i] == k) { s->n++; s->dup++; return; }
+        i = (i + 1) & (2 * VU_PF_SAMPLE - 1);
+    }
+    s->used[i] = 1;
+    s->key[i] = k;
+    s->n++;
+}
+static inline bool vu_pf_smp_many(const vu_pf_smp *s, int64_t trips) {
+    if ((uint64_t)s->hi - (uint64_t)s->lo < 4 * (uint64_t)trips) return false;
+    return s->dup == 0 || (uint64_t)s->n * (uint64_t)s->n / (2 * (uint64_t)s->dup) >= (uint64_t)VU_PF_KEYS;
+}
 static inline uint8_t vu_byte(int64_t v, int line) {
     if (__builtin_expect((uint64_t)v > 255, 0)) vu_fail(line, "%lld does not fit in a Byte (0..255)", (long long)v);
     return (uint8_t)v;
@@ -884,6 +917,60 @@ static inline bool vu_vf_bits_get(const vu_bits *b, int64_t i, uint64_t *f) {
     return in ? VU_BITS_GET(*b, i) : false;
 }
 static void vu_bits_free(vu_bits *b) { free(b->data); b->data = NULL; }
+/* Gather prefetch (gpf_plan in c4_stmt.vu): a loop that reads xs[idx[i]] starts fetching, on each
+   pass, the element xs[idx[i + D]] will read. VU_GPF_IX reads idx's element D passes ahead only when
+   it lies in idx (else 0); the element's address is made as an integer and never read, and a
+   prefetch never faults, so nothing here can fail or change what the loop does. VU_GPF_L also reads
+   the header of a list in a list of lists (when the index lies in it), to fetch its first elements;
+   VU_GPF_L3 reads up to 8 of them, to fetch what zs[w] will read for each. A list smaller than
+   VU_GPF_BYTES (a list of lists: VU_GPF_LBYTES, counting a line for each inner list) is mostly in
+   cache, and its loops don't prefetch (bench/gather/NOTES.md). */
+#ifndef VU_GPF_BYTES
+#define VU_GPF_BYTES ((uint64_t)4 << 20)
+#endif
+#ifndef VU_GPF_LBYTES
+#define VU_GPF_LBYTES ((uint64_t)256 << 10)
+#endif
+/* (the distances, chosen by the compiler; VU_CDEFS="VU_GPF_DFIX=32 VU_GPF_DLFIX=8" fixes them, to tune) */
+#ifdef VU_GPF_DFIX
+#define VU_GPF_D(d) (VU_GPF_DFIX)
+#else
+#define VU_GPF_D(d) (d)
+#endif
+#ifdef VU_GPF_DLFIX
+#define VU_GPF_DL(d) (VU_GPF_DLFIX)
+#else
+#define VU_GPF_DL(d) (d)
+#endif
+#define VU_GPF_BIG(l) ((uint64_t)(l).len * sizeof(*(l).data) >= VU_GPF_BYTES)
+#define VU_GPF_BIGL(l) ((uint64_t)(l).len * (sizeof(*(l).data) + 64) >= VU_GPF_LBYTES)
+#ifdef VU_BITS
+#define VU_GPF_BIGB(b) ((uint64_t)(b).len / 8 >= VU_GPF_BYTES)
+#define VU_GPF_B(b, j) __builtin_prefetch((const void *)((uintptr_t)(b).data + ((uintptr_t)(j) >> 6) * 8))
+#else
+#define VU_GPF_BIGB(b) ((uint64_t)(b).len >= VU_GPF_BYTES)
+#define VU_GPF_B(b, j) __builtin_prefetch((const void *)((uintptr_t)(b).data + (uintptr_t)(j)))
+#endif
+#define VU_GPF_IX(l, i) ((uint64_t)(i) < (uint64_t)(l).len ? (l).data[(uint64_t)(i)] : 0)
+#define VU_GPF_IXF(l, i, f) ((uint64_t)(i) < (uint64_t)(l).len ? (l).data[(uint64_t)(i)].f : 0)
+#define VU_GPF(l, j, off) __builtin_prefetch((const void *)((uintptr_t)(l).data + (uintptr_t)(j) * sizeof(*(l).data) + (off)))
+#define VU_GPF_OFF(l, f) __builtin_offsetof(__typeof__(*(l).data), f)
+#define VU_GPF_L(l, j) do { uint64_t vu_j_ = (uint64_t)(j); if (vu_j_ < (uint64_t)(l).len) __builtin_prefetch((const void *)(l).data[vu_j_].data); } while (0)
+/* (a function of its own: written inline, the loop in the body made a small graph's search 18% slower
+   with the prefetches off, bench/gather/NOTES.md; inner lists of Ints, whose header is vu_gpf_hdr) */
+typedef struct { const int64_t *data; int64_t len, cap; } vu_gpf_hdr;
+static __attribute__((noinline, unused)) void vu_gpf_l3(const void *ls, int64_t n, uint64_t j, const void *z, int sh, size_t sz) {
+    if (j >= (uint64_t)n) return;
+    const vu_gpf_hdr *h = (const vu_gpf_hdr *)ls + j;
+    int64_t m = h->len < 8 ? h->len : 8;
+    for (int64_t q = 0; q < m; q++) __builtin_prefetch((const void *)((uintptr_t)z + ((uintptr_t)h->data[q] >> sh) * sz));
+}
+#define VU_GPF_L3(l, j, z) vu_gpf_l3((l).data, (l).len, (uint64_t)(j), (z).data, 0, sizeof(*(z).data))
+#ifdef VU_BITS
+#define VU_GPF_L3B(l, j, b) vu_gpf_l3((l).data, (l).len, (uint64_t)(j), (b).data, 6, 8)
+#else
+#define VU_GPF_L3B(l, j, b) vu_gpf_l3((l).data, (l).len, (uint64_t)(j), (b).data, 0, 1)
+#endif
 /* A boxing copy's node (box_variants in the compiler): taken first, or with malloc only at the return. */
 #ifdef VU_MALLOC
 #define VU_SLOT_EARLY(X) NULL

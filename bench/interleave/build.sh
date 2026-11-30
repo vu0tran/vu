@@ -9,10 +9,10 @@ case "$(uname -m)" in arm64|aarch64) CF="$CF -mcpu=native" ;; *) CF="$CF -march=
 RF="-C opt-level=3 -C target-cpu=native -C codegen-units=1 --edition 2021"
 mkdir -p out
 if [ ! -x out/vuc_main ]; then
-  git show 67d86cc6:compiler/vuc_seed.c > out/vuc_main.c
+  git show ${VUC_MAIN_REV:-02414397}:compiler/vuc_seed.c > out/vuc_main.c
   cc -O2 -w out/vuc_main.c -o out/vuc_main -lm
 fi
-for p in mp bst ins small flat; do
+for p in mp bst ins small flat chain; do
   ../../vu build $p.vu -o out/${p}_vu
   out/vuc_main build $p.vu -o out/${p}_main
 done
@@ -24,5 +24,5 @@ for g in 4 8 16; do cc $CF -DGRP=$g out/mp_il.c -o out/mp_grp$g -lm; done
 cc $CF bst.c -o out/bst_base
 for g in 4 8 16; do cc $CF -DG=$g bst.c -o out/bst_amac$g; done
 if command -v rustc >/dev/null; then
-  for r in mp_rs bst_rs bst_tree_rs ins_rs; do rustc $RF $r.rs -o out/$r; done
+  for r in mp_rs bst_rs bst_tree_rs ins_rs chain_rs; do rustc $RF $r.rs -o out/$r; done
 fi

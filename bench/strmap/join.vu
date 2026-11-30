@@ -1,0 +1,35 @@
+# A hash join on Str keys: a build side of N rows (key "c{i}", amount), added in a random order to
+# a {Str: Int} from key to row, and a probe side of P rows whose keys match a build row half the
+# time; for each match, the build row's amount times the probe row's quantity, summed, and the
+# matches counted. N and P from the environment (default 1M and 4M). Only the join loop is timed.
+fn join(rows: {Str: Int}, amount: [Int], keys: [Str], qty: [Int]) -> Int:
+  var s = 0
+  var i = 0
+  for k in keys:
+    if k in rows: s += amount[rows[k]] * qty[i]
+    i += 1
+  return s
+
+fn main(os: Os):
+  let n = int(os.env("N")) else 1000000
+  let p = int(os.env("P")) else 4000000
+  var rows: {Str: Int} = {}
+  var amount: [Int] = []
+  var x = 777
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    let id = ((x >> 33) & 1073741823) % (2 * n)
+    if "c{id}" in rows: continue
+    rows["c{id}"] = amount.len
+    amount.push(id % 1000 + 1)
+  var keys: [Str] = []
+  var qty: [Int] = []
+  var y = 4242
+  for i in 0..p:
+    y = y *% 6364136223846793005 +% 1442695040888963407
+    keys.push("c{((y >> 33) & 1073741823) % (2 * n)}")
+    qty.push(i % 7 + 1)
+  let t0 = os.clock()
+  let s = join(rows, amount, keys, qty)
+  eprint("lookup loop {os.clock() - t0:.3} s")
+  print("{rows.len} {s}")

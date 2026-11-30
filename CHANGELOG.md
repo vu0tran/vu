@@ -5459,6 +5459,232 @@ nested loop isn't fetched ahead. All 1003 targeted tests passed (`run_quick.sh "
 change; 121 map/dense/prefetch/tree/json tests after the rebuild change; try.sh (ASan/UBSan, C
 audit) on every new test. Not measured on Linux.
 
+## Interleaving, round 3: chase_loop, any independent pure chase (branch idea-interleave3)
+
+tree_loop is now a special case of chase_loop (c4_stmt.vu). A function qualifies when it is a
+pure state machine Vu can see: recursive (if / if-let chains whose branches return a value or
+f(new arguments)) or iterative (`var` locals, one `while` that only assigns them, a return), over
+links, list elements, fields and numbers, returning a number, Bool, Str or struct. A range loop
+(for-in over a list becomes one) whose body calls it once, unconditionally, with arguments of the
+counter, earlier lets and variables the body doesn't change, runs many calls at a time; the body
+itself runs as written, in pass order, reading each pass's result from a ring. So round 2's limits
+went: results pushed in order, computed arguments (`k * 7`, `keys[i] + off`), Str and struct
+results, several statements. Failures: each slot has its own flag; the passes before a failed one
+finish, then the plain loop goes on from it, so the panic and the body's effects before it are the
+plain loop's. Guards: lists under 8 MB and trees under 23 links a call stay plain. Slots: 32 for
+links, 64 for lists (gsweep.sh: 8, 16, 32, 64 measured). Each slot's first read is prefetched as it
+starts (the list walk 0.237 to 0.136 s).
+
+Measured on the M1 Max under heavy load from other sessions (load 7-12: absolute times inflated;
+the runs alternate, so the ratios hold), medians of 5, identical output. bench/interleave/bst.vu
+(10M nodes, 2M lookups counted, then 2M results pushed with a second statement): 0.768 s for both
+loops, against 3.885 s before interleaving, 2.483 s with round 2 (which did only the count) and
+4.252 s for the Rust twin (5.5x); instructions 5.13 G, 3.50 G, 4.24 G, 6.52 G. chain.vu (16M-slot
+lists, 2M walks of 8 links and 2M union-find finds): 0.151 s against 0.853 s before and 0.842 s for
+Rust (5.6x); 2.25 G instructions against 1.22 G and 1.29 G. Small inputs: trees of 1,000 to 100,000
+nodes and lists of 1,000 to 1M slots run as before (0.281 against 0.286 s, 0.034 against 0.034 s,
+instructions within 1%); 300,000 nodes 1.225 to 1.071 s, 2M slots 0.214 to 0.099 s.
+
+Attack rounds. Round 1 (1100-1105, and 1087-1091 again): pushes in order, Str and struct results,
+computed arguments in for-in and range loops, several statements; iterative walks, union-find, a
+chase with two lists, an if in its while and a counting local, a while that never runs, small
+lists; two failing passes in different orders (pass 3 reads past the end after 5 links, pass 7 after
+3: stops at pass 3 with its index); a body that indexes past the end at pass 2 while pass 6's chase
+fails; loops that must stay plain (an argument reading a variable the body changes, the body changing
+the list, two calls, a call under if or `and`, break, continue); results used only as temporaries
+(compared, a field read, interpolated) under LeakSanitizer; tried code failing where the plain
+doesn't (a multiplication past 2^31), with later results to free. Found nothing wrong in the output
+(tests 1087 now interleave two more loops, as its arguments `k * 7` are accepted). Round 2
+(1106-1108): a failure in an earlier let used by the argument (pass 3) against a first read past the
+end (pass 6), a first read past the end against a later walk's, Float and Bool state, empty and
+one-pass ranges, ranges not from 0, the result read twice, a chase loop inside another loop, walks of
+0 to 9 links: found nothing. All 1010 targeted tests passed after round 1; try.sh on every new test;
+1104 under TSan. Not measured on Linux.
+
+Not handled: a call under a condition or and/or, two calls in a body, break/continue/return/? in the
+body, arguments that call functions, results that are lists, straight-line chains with no loop
+(`t3[t2[t1[k]]]`), lists in a struct the body changes, par loops.
+
+## Gathers fetched ahead (branch idea-gather)
+
+A loop that reads a list at an index it read from another list (`s += xs[idx[i]]`,
+`items[ids[i]].price`, `for w in adj[frontier[i]]:`) waits on a miss whose address the core learns
+only from the index's load. The compiler now prefetches each pass what the pass D ahead will read
+(gpf_plan in c4_stmt.vu; VU_GPF and `vu_gpf_l3` in rt/runtime.c): the index list's element D ahead
+(read only when it lies in the list), the element's address made as an integer, a prefetch, which
+never faults. In a list of lists three stages: the inner list's header 3D ahead, its first elements
+2D ahead, and what an inner loop over them reads at each (`seen[w]`) D ahead. The forms: xs and ys
+variables or struct fields of one, the index `ys[i]`, `ys[i].f` or a top-level let of one
+(each_as_range's `let x = xs[$x]`), the struct-of-arrays rewrite's `items.price[k]` too; the body
+names those lists only to read or write elements and lengths. The loop's checks, panics and their
+order are unchanged (the prefetches read only an index's element or an inner list's header, checked,
+as they are on that pass). A flag before the loop turns the prefetch on only for a list of 4 MB or
+more (a list of lists: 256 KB, counting a line an inner list). The distance: 64 passes for a small
+body, down to 32 for a big one; 8 apart for the stages of a breadth-first search. `vu check --checks`
+notes "reads of xs[...] fetched 64 passes ahead". Rust doesn't do this.
+
+Measured on the M1 Max (loaded, load 6-11), medians of 5 alternating runs, identical output, against
+origin/main and idiomatic Rust twins (bench/gather/NOTES.md has every table):
+
+| program | origin/main | this branch | Rust |
+|---|---|---|---|
+| g3: BFS, 4M vertices, 8 edges, 3 searches | 1.067 s, 3.86 G | 0.370 s (2.88x), 4.11 G | 1.134 s, 7.45 G |
+| g3: 16M vertices, 4 edges | 0.991 s | 0.411 s (2.41x) | |
+| g1h: xs[idx[i]] with 12 instructions of work, 16M | 0.145 s, 0.70 G | 0.067 s (2.16x), 0.79 G | 0.155 s |
+| g2: items[ids[i]].price / .stock, split struct, 8M | 0.167 s | 0.130 s (1.28x) | 0.230 s |
+| g2a: the same, structs kept whole (56 B), 4M | 0.113 s | 0.096 s (1.18x) | 0.109 s |
+| g1: s +%= xs[idx[i]], 16M | 0.070 s, 0.58 G | 0.068 s (1.03x), 0.68 G | 0.075 s |
+
+The plain sum (g1) gains nothing here: the M1's window already holds dozens of its passes' misses.
+With a body of any size, or an inner loop, it doesn't, and those gain 2-3x. Small lists (in cache,
+the flag off): g1, g1h, g2a at 50,000-100,000 elements the same instructions as origin/main (g2 6%
+fewer) and the same time; g3 at 1,000 vertices 0.082 s against 0.084 s; from 10,000 vertices on it
+prefetches, 1.23x, and 2.34x at 100,000. Written inline, the third stage's loop made the 1,000-vertex
+search 18% slower with the prefetch off (clang's layout of the outer loop); as a noinline function it
+costs nothing. Not measured on Linux or x86.
+
+Attack rounds. Round 1 (1120-1128, a run_cli.sh --checks check): sums, pushes in order, continue
+and a break partway, an index list whose last indices are out of range of xs but never reached (the
+prefetch read them), lists shorter than and around the distance, a list too small for the flag; an
+index out of range at pass 300,000 (the same panic); an overflow at pass 250,000 in a tried copy
+before an out-of-range index (the overflow's panic); struct fields kept whole and split, two fields of
+one element, whole elements, `for e in edges: ws[e.dst]` both ways; BFS over a graph with empty inner
+lists, seen as bits (VU_BITS=1) and bytes, a 600,000-vertex graph whose third stage runs; a vertex
+past the end of dist in the widest level (the same panic); lists changed in the loop (a scatter,
+idx's elements rewritten, xs replaced, pushed, idx popped, inner lists replaced and pushed, the lists'
+struct handed to a function: the last four not fetched ahead, every result right); four tasks and a par
+loop's inner range loop; generic [T], [Int?], [Float], [Byte], a list of lists in a var parameter's
+field with `for var w`, lists of lists of Strs and of split structs, a nested field (not a form). A
+counter on __builtin_prefetch confirmed the prefetches run (1.2M to 5.4M a test). Found: gcc warns
+"inline function given attribute noinline" on `vu_gpf_l3` (in every program, so the gate's C audit
+would have failed on Linux; Apple clang doesn't warn): now `static __attribute__((noinline, unused))`;
+my own test mistakes aside (a Python model that missed `for var w`'s writes), nothing else. Round 2
+(1129: an unordered sum, a push stored in place, an unrolled 0..10 loop, slice views as both lists,
+an inner loop reading the outer index, a while loop, a continue first; and every new test built with
+gcc 14 and VU_BITS=1): found nothing. All ten pass tests/try.sh (ASan/UBSan, same output, no C
+warnings); the 1005 targeted tests before them passed (`run_quick.sh ""`), and 102 gather, prefetch,
+tree, loop, range, soa, versioning and dense tests after the last change. Not run here: the full gate.
+
+## Str-key map lookups fetched ahead in three stages (branch idea-strmap-pf)
+
+Measured on the M1 Max, shared with other sessions (load 5-8), medians of 5 alternating runs,
+identical output, instructions of the whole run (details and every table: bench/strmap/NOTES.md).
+
+**each_str_pf (c4_stmt.vu, vu_spf in rt/map_sc.c and map_so.c).** A Str-key lookup misses three
+times in a row (the index slot, the entry, the stored key's bytes), so prefetching its first miss,
+as Int keys do, gets little (1.0-1.45x, measured by hand). `for k in ks:` over a [Str] variable whose
+body uses a Str-key map only as `m[k]`, `k in m`, `m.get(k, d)` or `m[k] = ...` / `m[k] op= ...` now
+runs, once the map's index and entries take 8 MB, three stages ahead: the hash and slot of the key
+24 ahead, the entry of the key 16 ahead, the key bytes of the key 8 ahead; the lookups take the
+hash already computed when it is their key's under the map's current function (so the switch to
+SipHash on a long probe is unchanged). A word count's map starts empty: its plain copy runs 4,096
+passes at a time and hands over once the map is big. Against origin/main: dictionary lookups
+(8M, half hits) 1.81x at 1M keys, 2.29x at 4M, 2.51x at 10M (0.354 s; Rust with FNV 0.694 s, with
+SipHash 1.055 s); a hash join 1.57x / 1.77x / 2.10x (Rust FNV 1.26-1.42x slower than Vu); a word count
+of 2D words over D distinct 1.38x / 1.65x / 1.90x (Rust FNV 1.7-2.5x slower). Small maps: dict with
+1,000 to 150,000 keys and word counts of 1,000 and 50,000 words the same time and instructions
+(4.464/4.451 G, 4.341/4.348 G...). Three causes of a cost there were found in the assembly and fixed
+before measuring: clang worked out the other copy's st + 8, st + 16, st + 24 in every plain pass (the
+start laundered now), a size test on every pass (now between chunks), and the twins of the lookups
+making clang stop inlining `vu_mfindh` and `vu_madd` (their bodies now always_inline under other names).
+
+**std/data.** `sum_by_str`, `count_by_str` and `count_distinct_str` take rows in blocks of 4,096 once
+the table has 131,072 keys (keys and values into lists, then a loop of its own function over the
+keys, which is fetched ahead); `to_map_str` loops over the keys. count_by_str plus
+count_distinct_str: 2.10x at 1M distinct keys, 2.67x at 4M, 3.04x at 10M (8.92 s to 2.93 s). Small
+tables: the same time (1,000 keys 0.177/0.172 s), 2.7% more instructions (4.03/4.14 G), from the row
+path being a function over a slice; with blocks for every size, it had been 25% slower. In a block,
+the values are computed before the rows are added, so two failures in one block can stop in the
+other order.
+
+**A crash on origin/main, fixed.** A `return` (or a failing `?`) inside an Int-key loop that fetches
+ahead, over a big map that is a local of the function, dropped `&pointer` as if it were the map
+(the copy reaches the map through a laundered pointer): `drop_M3_IntInt(&_t6)`, an abort (UBSan:
+"insufficient space for an object of type M3_IntInt"). clang only warns, and Vu's builds pass -w;
+gcc 14 refuses it (incompatible pointer types), which is how the C audit of test 1202 found it in
+the new Str copy. local_drop now drops through var_lv. Test 1210 crashes on origin/main's compiler.
+
+Attack rounds. Round 1 (1200-1210): lookups of every form over 250,000-key {Str: Int} and {Str: Str}
+maps with the empty key and 1-, 17- and 300-byte keys, lists of 0 to 25 keys around the 24 ahead;
+word counts whose map grows big mid-loop (checked by instrumenting the C: the hand-over came at pass
+319,488 and 184,320), lists of 4,096 and 4,097; return, break and continue in both copies and at a
+chunk's last and first pass; a missing key and an overflow at given passes (the first in pass order
+stops the program); two maps of one type and of two, a same-type map looked up with another key
+(the twin must hash its own key), a lookup inside another's default; removed entries and a reindex
+mid-loop (stale entry numbers in the ring); shapes that must stay plain; data at a block's end;
+four tasks (TSan clean). Found: **the drop through a laundered pointer** above (in origin/main's
+Int-key loops too), and before that, by measuring, the three costs to small maps' loops. Every test
+also ran built with `VU_PF_BYTES=0` (the fetching copy at every size, empty maps included), with
+`VU_MPROBE=1 VU_MPROBE_FULL=1` (SipHash switches mid-loop), both, and `VU_SPF_D=1`, under ASan/UBSan:
+the same output; with `VU_SPF_D=100` (ring too short) 1200 fails, so the harness sees a wrong hash.
+Round 2 (1211-1213): Float, Byte, Bool, struct and list values, a Str value grown in the loop (old
+values dropped), generic functions with two value types, 300,000 words all new (reindexes under the
+stages), keys differing in their last byte, a sum_by_str overflow in a block: found nothing.
+try.sh (ASan/UBSan, C audit) and gcc 14's audit on every new test. Not measured on Linux.
+
+## Inserts fetched ahead (branch idea-batch-insert)
+
+Measured on the M1 Max, loaded by other sessions (load 6-8), medians of 5 alternating runs, identical
+output (details and every table: bench/interleave/NOTES.md).
+
+**Inserts (ins_prefetch in c4_stmt.vu, vu_mpfw in rt/map_ic.c and map_io.c).** A range loop, or a
+loop over a list of numbers, that inserts into or updates a big Int-key map (`m[k] = v`, `m[k] += x`,
+`m[k] = m.get(k, d) + x`, also inside an if) with a key computed from its counter, a list's elements
+or Int variables its top level steps by arithmetic runs a copy of the key's computation 16 passes
+ahead and fetches where that insert will write. The inserts are the plain loop's, in its order, so
+rebuilds mid-loop, duplicate keys and insertion order are as before by construction; the copy can't
+fail (unsigned arithmetic, masked shifts, / and % by 0 or -1 give a value, list reads bounded, no
+calls). Two copies, chosen before the loop by whether the passes could make the table big; each pass
+first tests the table's size. To keep small maps' loops as they were: the fetching copy calls twins of
+the inserts (with a second caller, clang had stopped inlining vu_mset: 15-23% on a cache-resident
+map), stepped variables' copies start only when the table is found big, and a list loop whose sampled
+keys repeat (a few groups) or will be dense takes the plain copy (vu_pf_smp). Dense layouts aren't
+fetched for (1.25x from a list, 1.2x slower from a stepped variable).
+
+**Rebuilding a big Int-key map (vu_mrehash).** The new buckets kept for the order list go in a compact
+array over the start of the old table (its random reads 0.135 s to 0.06 at 16M keys; fetched 64 ahead,
+0.05), the order list is rewritten in place (no second one: max RSS 1255 MB to 1142, Rust's 1147),
+and the mirror control byte is stored only for the first 8 buckets. A new key in a table with room
+takes a short path in vu_mputx (20 fewer instructions an insert, the same time).
+
+bench/interleave/ins.vu (16M random inserts): origin/main 0.661 s, this branch 0.500 s, Rust 0.520 s
+(was 1.27 times Rust's time, now 0.96); whole run 0.52 s, 4.03 G instructions (origin/main 0.69 s,
+3.95 G; Rust 0.56 s, 2.80 G). bench/design/pf_map: 1.86 s to 1.71 (Rust 2.21). mp.vu: 0.86 to 0.68 s.
+Small maps (ins_small.vu, 10M passes into 1,000 / 100,000 / 1M groups): 0.012 / 0.017 / 0.053 s
+against 0.012 / 0.018 / 0.056, about 4 more instructions a pass (0.70 to 0.79 G at 1,000 groups);
+flat.vu, bench/lib intmap, idmap, wordfreq and knucleotide the same times (idmap +1.4% instructions).
+
+**Str keys (each_str_prefetch, vu_mpfs in rt/map_sc.c and map_so.c).** `for w in words:` whose body
+looks w up in or inserts it into a Str-key map fetches the index slot of the key 32 on, once the map
+takes 8 MB. bench/interleave/ins_str.vu (4M counts, 2M keys): 0.183 s to 0.144 (Rust with FxHash 0.299
+s); whole run 0.42 to 0.33 s.
+
+std/data: sum_by and count_by with Int keys never build a big map (dense array, one small table, or
+cache-sized parts), so nothing changed there. A chunked sum_by_str feeding a fetched loop measured the
+same as origin/main with 13% more instructions (group_str.vu: the time is in copying names and
+sorting), so it was dropped. Not done: keys from calls, Str keys in range loops or computed, struct
+fields as keys, loops inside loops, more than one map's inserts in a loop. Not measured on Linux.
+
+Attack rounds. Round 1 (1140-1146): maps built from a stepped LCG with keys repeated within 16 passes
+and many rebuilds mid-loop, a second loop overwriting and adding; counting and m[k] += on lists, a list
+shorter than the distance, an empty list; keys that fail only past the loop's end, where the copy runs
+(division by zero, a negative shift, a list read past its end, % by 0 and -1); an overflow in the key
+partway (the same panic at the same line) and a missing key with m[k] += 1; every layout (Str values
+and the owned-value twins, values-only, dense out of order then pushed back to hashed, removes in the
+body, continue and break); loops that must stay plain (a call, a variable changed in an if or passed
+with &, nested, a step) next to an inclusive range and a list the body changes. Found: nothing wrong;
+the plain-copy costs above were found by benchmarks, not by the tests. Round 2 (1147-1151): Str-key
+counting, w in m, m.get, m[w], a Str-valued map, the map replaced by {} partway, continue and break,
+a small map; rebuilds with the order list in place (removes between growths, same-size rebuilds,
+keys put back, Byte keys with Bool values on the insertion-order path); the sample's choice (keys
+that repeat then don't, dense, negative), a map replaced inside the loop, a var-parameter map, two
+stepped variables, a map that starts big; tasks building their own maps (and TSan); sum_by_str and
+count_by_str. Found nothing. tests/run_cli.sh's prefetch check now counts lookup notes only, and a new
+check counts the insert notes. All targeted tests pass (`run_quick.sh ""`: 1011, then 161 map, data,
+Str and prefetch tests after the last change); try.sh (ASan/UBSan, C audit) clean on every new test.
+run_cli.sh's `build --static` and run_selfhost.sh's r22_13 (clang crashes on a 20,000-term chain) fail
+on this Mac with origin/main's compiler too. Not run here: the full gate.
+
 ## Parallel unordered loops (branch idea-auto-par)
 
 An `unordered for` whose body can't conflict with anything now runs on Vu's thread pool by itself,

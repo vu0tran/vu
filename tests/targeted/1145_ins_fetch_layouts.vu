@@ -1,0 +1,50 @@
+# attack: inserts fetched ahead into every layout: a Str-valued map (the owned-value template's twins), keys in increasing order (values only), dense keys added out of order, a dense map pushed back to hashed by a far key partway, removes in the same body, and a loop that continues and breaks partway; values and insertion order read back
+# expect: output 300000 -5485447463227053344 | 300000 5468171365889310720 | 300001 5380536579839198341 | 200100 -3780049871366129548 | 150000 -4192687148591176384
+fn strs(n: Int) -> {Int: Str}:
+  var m: {Int: Str} = {}
+  for i in 0..n: m[(i *% 2654435761) >>> 3] = "v{i % 97}"
+  return m
+
+fn rising(n: Int) -> {Int: Int}:
+  var m: {Int: Int} = {}
+  for i in 0..n: m[i + 1000] = i
+  return m
+
+fn shuffled(n: Int) -> {Int: Int}:
+  var m: {Int: Int} = {}
+  for i in 0..n: m[(i * 7) % n] = i
+  m[1 << 50] = 5
+  return m
+
+fn removing(n: Int) -> {Int: Int}:
+  var m: {Int: Int} = {}
+  for i in 0..n:
+    m[i * 31 % 400009] = i
+    if i % 3 == 0: m.remove((i - 300) * 31 % 400009)
+  return m
+
+fn partial(n: Int) -> {Int: Int}:
+  var m: {Int: Int} = {}
+  for i in 0..n:
+    if i % 2 == 1: continue
+    if i >= 300000: break
+    m[i *% -7046029254386353131] = i
+  return m
+
+fn digest(m: {Int: Int}) -> Int:
+  var h = 0
+  for k, v in m: h = h *% 1000003 +% k *% 31 +% v
+  return h
+
+fn sdigest(m: {Int: Str}) -> Int:
+  var h = 0
+  for k, v in m: h = h *% 1000003 +% k *% 31 +% v.len *% 7 +% v[1..v.len].len
+  return h
+
+fn main():
+  let a = strs(300000)
+  let b = rising(300000)
+  let c = shuffled(300000)
+  let d = removing(300000)
+  let e = partial(400000)
+  print("{a.len} {sdigest(a)} | {b.len} {digest(b)} | {c.len} {digest(c)} | {d.len} {digest(d)} | {e.len} {digest(e)}")

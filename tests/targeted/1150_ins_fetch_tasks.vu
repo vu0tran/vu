@@ -1,0 +1,33 @@
+# attack: inserts fetched ahead inside tasks: four tasks each build their own big Int map from a stepped variable and count a list of Str words into their own Str map (both fetched ahead), while main does the same; the digests come back over a channel (also run under ThreadSanitizer by run_mt.sh)
+# expect: output 4 -1234821529774800971 | 300000 2856823527223022216
+fn digest(m: {Int: Int}) -> Int:
+  var h = 0
+  for k, v in m: h = h *% 1000003 +% k *% 31 +% v
+  return h
+
+fn build(seed: Int, n: Int) -> {Int: Int}:
+  var m: {Int: Int} = {}
+  var x = seed
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    m[x >> 20] = i
+  return m
+
+fn words(seed: Int, n: Int) -> Int:
+  var ws: [Str] = []
+  for i in 0..n: ws.push("w{(i *% (seed + 2654435761)) % (n / 2)}")
+  var m: {Str: Int} = {}
+  for w in ws: m[w] = m.get(w, 0) + 1
+  return m.len *% 7 +% m["w0"]
+
+fn work(id: Int, own out: Chan[Int]):
+  let m = build(id + 1, 300000)
+  out.send(digest(m) +% words(id, 300000))
+
+fn main():
+  let out: Chan[Int] = chan(4)
+  for id in 0..4: spawn work(id, out)
+  var total = 0
+  for _ in 0..4: total = total +% (out.recv() else 0)
+  let m = build(99, 300000)
+  print("4 {total} | {m.len} {digest(m) +% words(9, 300000)}")

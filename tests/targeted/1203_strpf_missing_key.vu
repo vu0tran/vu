@@ -1,0 +1,16 @@
+# attack: m[k] of a key that isn't there, in the copy that fetches ahead (a 250,000-key map, the missing key at pass 200,000 of 300,000, its stages already run for the keys after it): the program stops with the lookup's own message, not a wrong value from the stages' hash
+# expect: panic key not found in map
+fn total(m: {Str: Int}, ps: [Str]) -> Int:
+  var s = 0
+  for k in ps:
+    s += m[k]
+  return s
+
+fn main():
+  var m: {Str: Int} = {}
+  for i in 0..250000: m["k{i}"] = i
+  var ps: [Str] = []
+  for i in 0..300000:
+    if i == 200000: ps.push("missing")
+    else: ps.push("k{i % 250000}")
+  print("{total(m, ps)}")

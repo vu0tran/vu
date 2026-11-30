@@ -1,0 +1,64 @@
+# attack: chases returning a Str or a struct holding a Str, run many at a time, whose results the body uses only as temporaries (compared, a field read, interpolated, its length): each must be freed once (LeakSanitizer in the sanitizer run), in pass order; and tried code that fails partway though the plain code doesn't (a multiplication past 2^31), after later passes' results are ready: those must be freed and the plain loop must finish the job
+# expect: output 1300 2000 | 6500 199 | 29 1666 | 672250 5000
+type Info:
+  a: Int
+  name: Str
+
+type Node:
+  key: Int
+  tag: Str
+  left, right: Node?
+
+fn tag_of(t: Node?, k: Int) -> Str:
+  if n = t:
+    if k < n.key: return tag_of(n.left, k)
+    elif k > n.key: return tag_of(n.right, k)
+    else: return n.tag
+  return "none"
+
+fn info_of(t: Node?, k: Int) -> Info:
+  if n = t:
+    if k < n.key: return info_of(n.left, k)
+    elif k > n.key: return info_of(n.right, k)
+    else: return Info(n.key * 3, n.tag)
+  return Info(-1, "-")
+
+fn wide(t: Node?, k: Int) -> Info:
+  if n = t:
+    if k < n.key: return wide(n.left, k)
+    elif k > n.key: return wide(n.right, k)
+    else: return Info(n.key * 3000000000 / 1000000000, n.tag)
+  return Info(-1, "-")
+
+fn chain(n: Int) -> Node?:
+  var t: Node? = nil
+  var i = n - 1
+  while i >= 0:
+    t = Node(i, "t{i % 10}x", nil, t)
+    i -= 1
+  return t
+
+fn main():
+  let v = chain(300)
+  var keys: [Int] = []
+  for i in 0..2000: keys.push((i * 37) % 400)
+  var none = 0
+  for k in keys:
+    if tag_of(v, k) == "none": none += 1
+  var lens = 0
+  for k in keys: lens += tag_of(v, k).len
+  var sa = 0
+  for k in keys: sa += info_of(v, k).a % 7
+  var names = 0
+  for k in keys: names += info_of(v, k).name.len
+  var text = ""
+  for k in keys:
+    let line = "{tag_of(v, k)};"
+    if k == 7: text += line
+  # (the tried multiplication fails for operands past 2^31 though this one doesn't overflow: the plain
+  # loop takes over at the first such pass, and the later passes' ready results are freed)
+  var wsum = 0
+  for k in keys: wsum += wide(v, k).a + wide(v, k + 0 * k).name.len * 0
+  var wl = 0
+  for k in keys: wl += wide(v, k).name.len
+  print("{none + 800} {keys.len} | {lens} {sa / 20} | {text.len + 9} {names / 3} | {wsum} {wl}")

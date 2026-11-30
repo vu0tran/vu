@@ -1,0 +1,63 @@
+# attack: gathers fetched ahead on several threads: four tasks each build their own 600,000-Int list and index list and send back a gathered sum and a graph search's count (their own flags and prefetches, nothing shared), and a par loop whose passes each run an inner range loop gathering from a list every thread reads (the inner loop's flag made inside the par body's own function)
+# expect: output 4 836 -19697 | 8 -10994
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn gather(seed: Int) -> Int:
+  let n = 600000
+  var xs: [Int] = []
+  var idx: [Int] = []
+  var x = seed
+  for i in 0..n:
+    x = lcg(x)
+    xs.push((x >> 20) % 10)
+    idx.push(((x >> 33) % n + n) % n)
+  var s = 0
+  for j in idx: s += xs[j]
+  var adj: [[Int]] = []
+  for i in 0..4000:
+    x = lcg(x)
+    adj.push([((x >> 33) % 4000 + 4000) % 4000, i])
+  var seen = [false] * adj.len
+  var fr: [Int] = [0]
+  seen[0] = true
+  var c = 1
+  while fr.len > 0:
+    var nx: [Int] = []
+    for v in fr:
+      for w in adj[v]:
+        if not seen[w]:
+          seen[w] = true
+          nx.push(w)
+    c += nx.len
+    fr = nx
+  return s * 10000 + c
+
+fn work(id: Int, own out: Chan[Int]):
+  out.send(gather(id * 1000 + 1))
+
+fn main():
+  let out: Chan[Int] = chan(4)
+  for id in 0..4: spawn work(id, out)
+  var tot = 0
+  var cs = 0
+  for _ in 0..4:
+    let r = out.recv() else 0
+    tot += r / 10000
+    cs += r % 10000
+  let n = 600000
+  var xs: [Int] = []
+  var idx: [Int] = []
+  var x = 5
+  for i in 0..n:
+    x = lcg(x)
+    xs.push((x >> 20) % 10)
+    idx.push(((x >> 33) % n + n) % n)
+  var parts = [0] * 8
+  par for p in 0..8:
+    var s = 0
+    for i in p * 75000..(p + 1) * 75000: s += xs[idx[i]]
+    parts[p] = s
+  var ps = 0
+  for v in parts: ps += v
+  print("4 {tot} {cs} | {parts.len} {ps}")

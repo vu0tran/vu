@@ -15,7 +15,9 @@ static inline uint32_t vu_mslot_bits_@@M@@(const @@M@@ *m, uint64_t h, int64_t e
 }
 static inline uint64_t vu_mhash_@@M@@(const @@M@@ *m, const @@KC@@ *k) { return m->sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);}
 /* The entry holding k (hash h), or -1; *at is then the empty slot where the probe ended. */
-static inline int64_t vu_mfindh_@@M@@(const @@M@@ *m, const @@KC@@ *k, uint64_t h, uint64_t *at) {
+/* (the bodies of vu_mfindh and vu_madd are inlined into their wrappers and into the twins of the lookups
+   below, so the wrappers keep their callers alone and the C compiler inlines them where it did before) */
+static inline __attribute__((always_inline)) int64_t vu_mfindh0_@@M@@(const @@M@@ *m, const @@KC@@ *k, uint64_t h, uint64_t *at) {
     uint64_t mask = (uint64_t)m->nidx - 1;
     uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
@@ -27,6 +29,7 @@ static inline int64_t vu_mfindh_@@M@@(const @@M@@ *m, const @@KC@@ *k, uint64_t 
         if (vu_mlive_@@M@@(en) && en->hash == h && vu_str_eq(&en->key, k)) return e;
     }
 }
+static inline int64_t vu_mfindh_@@M@@(const @@M@@ *m, const @@KC@@ *k, uint64_t h, uint64_t *at) { return vu_mfindh0_@@M@@(m, k, h, at); }
 static int64_t vu_mfind_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
     if (!m->nidx) {
         for (int64_t i = 0; i < m->nents; i++) {
@@ -42,6 +45,20 @@ static int64_t vu_mfind_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
 static inline @@VC@@ *vu_mfindv_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
     int64_t e = vu_mfind_@@M@@(m, k);
     return e < 0 ? NULL : &m->ents[e].val;
+}
+/* Lookups and inserts fetched ahead (codegen's each_str_prefetch, c4_stmt.vu): a loop over a list of
+   Str keys that looks each one up in m, or inserts or counts it, starts fetching the index slot of the
+   key 32 ahead (ks[j], j < n), so several of those misses are in flight at once. Only once the map is
+   big (its index and entries at least VU_PFS_BYTES): hashing each key twice costs a map in the
+   cache. Only a hint: it reads m's header and the key, and a prefetch never faults; the loop runs as
+   it would without it. */
+#ifndef VU_PFS_BYTES
+#define VU_PFS_BYTES (8 << 20)
+#endif
+static inline void vu_mpfs_@@M@@(const @@M@@ *m, const @@KC@@ *ks, int64_t j, int64_t n) {
+    if (j >= n || !m->nidx || (uint64_t)m->nidx * sizeof(uint32_t) + (uint64_t)m->nents * sizeof(ME_@@M@@) < (uint64_t)VU_PFS_BYTES) return;
+    uint64_t h = vu_mhash_@@M@@(m, &ks[j]);
+    __builtin_prefetch(&m->idx[h & (uint64_t)(m->nidx - 1)]);
 }
 static void vu_mindex_@@M@@(@@M@@ *m, int64_t want) {
     int64_t j = 0;
@@ -89,7 +106,7 @@ static void vu_msip_@@M@@(@@M@@ *m) {
 }
 /* A new entry for k (not in the map; hash h, and *at the empty slot its probe ended on when the map
    has an index), its key copied or (take) taken; returns its number. */
-static int64_t vu_madd_@@M@@(@@M@@ *m, @@KC@@ *k, uint64_t h, uint64_t at, bool take) {
+static inline __attribute__((always_inline)) int64_t vu_madd0_@@M@@(@@M@@ *m, @@KC@@ *k, uint64_t h, uint64_t at, bool take) {
     bool probe = false;
     if (!m->nidx) {
         if (m->nents >= VU_SMALL_MAP) { vu_mbig_@@M@@(m); h = vu_mhash_@@M@@(m, k); probe = true; }
@@ -117,6 +134,7 @@ static int64_t vu_madd_@@M@@(@@M@@ *m, @@KC@@ *k, uint64_t h, uint64_t at, bool 
     }
     return e;
 }
+static int64_t vu_madd_@@M@@(@@M@@ *m, @@KC@@ *k, uint64_t h, uint64_t at, bool take) { return vu_madd0_@@M@@(m, k, h, at, take); }
 static void vu_mput_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
     uint64_t h = 0, at = 0;
     int64_t e;
@@ -156,3 +174,126 @@ static void drop_@@M@@(@@M@@ *p) {
     if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) { vu_drop_depth++; vu_dropents_@@M@@(p->ents, p->nents); vu_lfree(p->ents, (size_t)p->cap * sizeof(ME_@@M@@)); vu_afree(p->ak); vu_drop_depth--; }
     else { vu_defer(vu_freeents_@@M@@, p->ents, p->nents); vu_defer(vu_freeak_@@M@@, p->ak, 0); }
 }
+/* Str-key lookups in a loop, fetched ahead in stages (codegen's each_str_pf, c4_stmt.vu). A lookup
+   of a Str key misses the cache three times over, each address known only when the miss before it
+   is back: the index slot (from the key's hash), the entry (from the slot), and the stored key's
+   bytes (from the entry), which the compare reads. A loop over a list of keys runs three stages
+   ahead of its lookups: for the key 3*VU_SPF_D places ahead, its hash, and its slot fetched (A);
+   2*D ahead, the slot read (in cache by then) and the entry of the first slot on the probe with the
+   key's tag fetched (B); D ahead, that entry read and its key's bytes fetched, from the map's key
+   chunks or the key's own buffer (C). The lookups themselves run as before, in order, and take the
+   hash A computed when it is the hash of their key under the map's current function
+   (vu_spfh). The stages read m's header, its index and its entries within bounds (an entry number is
+   checked against the entries there are now: the loop's body may have changed m) and prefetch,
+   which never faults. A ring keeps each key's hash and entry between its stages. Measured:
+   bench/strmap/NOTES.md. */
+#ifndef VU_PF_BYTES
+#define VU_PF_BYTES (8 << 20)
+#endif
+#ifndef VU_SPF_RING
+#ifndef VU_SPF_D
+#define VU_SPF_D 8
+#endif
+#define VU_SPF_RING 64   /* (more than 3 * VU_SPF_D: a key's place is reused only after its lookup) */
+typedef struct { uint64_t h[VU_SPF_RING]; int64_t e[VU_SPF_RING]; uint8_t sip[VU_SPF_RING]; } vu_spf;
+_Static_assert(3 * VU_SPF_D < VU_SPF_RING && VU_SPF_D > 0, "VU_SPF_D: from 1 to 21");
+#endif
+/* (the index and the entries take at least VU_PF_BYTES: a smaller map is mostly in cache) */
+static inline bool vu_mpf_big_@@M@@(const @@M@@ *m) {
+    return (uint64_t)m->nidx * sizeof(uint32_t) + (uint64_t)m->nents * sizeof(ME_@@M@@) >= (uint64_t)VU_PF_BYTES;
+}
+/* (A runs for every key, also while m has no index, so every key from the loop's start has its hash) */
+static inline void vu_spfa_@@M@@(const @@M@@ *m, vu_spf *r, const @@KC@@ *ks, int64_t j, int64_t n) {
+    const @@KC@@ *k = &ks[j];
+    bool sip = m->sip;
+    uint64_t h = sip ? vu_siphash(k->data, (size_t)k->len) : vu_fhash(k->data, (size_t)k->len);
+    r->h[j & (VU_SPF_RING - 1)] = h;
+    r->sip[j & (VU_SPF_RING - 1)] = sip;
+    if (m->nidx) __builtin_prefetch(&m->idx[h & (uint64_t)(m->nidx - 1)]);
+    if (j + VU_SPF_D < n) __builtin_prefetch(ks[j + VU_SPF_D].data);
+}
+static inline void vu_spfb_@@M@@(const @@M@@ *m, vu_spf *r, int64_t j) {
+    uint64_t h = r->h[j & (VU_SPF_RING - 1)], mask = (uint64_t)m->nidx - 1;
+    uint32_t em = (uint32_t)mask, tag = (uint32_t)(h >> 32) & ~em;
+    int64_t e = -1;
+    uint64_t i = h & mask;
+    for (int t = 0; t < 4; t++, i = (i + 1) & mask) {
+        uint32_t s = m->idx[i];
+        if (s == 0) break;
+        if ((s & ~em) == tag) {
+            e = (int64_t)(s & em) - 1;
+            const char *p = (const char *)&m->ents[e];
+            __builtin_prefetch(p);
+            __builtin_prefetch(p + sizeof(ME_@@M@@) - 1);
+            break;
+        }
+    }
+    r->e[j & (VU_SPF_RING - 1)] = e;
+}
+static inline void vu_spfc_@@M@@(const @@M@@ *m, const vu_spf *r, int64_t j) {
+    int64_t e = r->e[j & (VU_SPF_RING - 1)];
+    if ((uint64_t)e >= (uint64_t)m->nents) return;
+    const @@KC@@ *k = &m->ents[e].key;
+    if (k->len > 0) { __builtin_prefetch(k->data); __builtin_prefetch(k->data + k->len - 1); }
+}
+/* Before the loop's pass i0: the stages of its first keys */
+static inline void vu_spf0_@@M@@(const @@M@@ *m, vu_spf *r, const @@KC@@ *ks, int64_t i0, int64_t n) {
+    for (int64_t j = i0; j < n && j < i0 + 3 * VU_SPF_D; j++) vu_spfa_@@M@@(m, r, ks, j, n);
+    for (int64_t j = i0; j < n && j < i0 + 2 * VU_SPF_D; j++) r->e[j & (VU_SPF_RING - 1)] = -1;
+    if (!m->nidx) return;
+    for (int64_t j = i0; j < n && j < i0 + 2 * VU_SPF_D; j++) vu_spfb_@@M@@(m, r, j);
+    for (int64_t j = i0; j < n && j < i0 + VU_SPF_D; j++) vu_spfc_@@M@@(m, r, j);
+}
+/* Pass i's stages: C for the key D ahead, B for 2D, A for 3D. (Every field is read first,
+   unconditionally, as vu_mpf does for Int keys: each_as_range) */
+static inline void vu_spf_@@M@@(const @@M@@ *m, vu_spf *r, const @@KC@@ *ks, int64_t i, int64_t n) {
+    int64_t nidx = m->nidx, nents = m->nents;
+    const uint32_t *idx = m->idx;
+    const ME_@@M@@ *ents = m->ents;
+    bool sip = m->sip;
+    (void)idx; (void)ents; (void)nents; (void)sip;
+    if (nidx) {
+        if (i + VU_SPF_D < n) vu_spfc_@@M@@(m, r, i + VU_SPF_D);
+        if (i + 2 * VU_SPF_D < n) vu_spfb_@@M@@(m, r, i + 2 * VU_SPF_D);
+    } else if (i + 2 * VU_SPF_D < n) r->e[(i + 2 * VU_SPF_D) & (VU_SPF_RING - 1)] = -1;
+    if (i + 3 * VU_SPF_D < n) vu_spfa_@@M@@(m, r, ks, i + 3 * VU_SPF_D, n);
+}
+/* The hash of k for m's lookup at the loop's pass i: A's, when k is that pass's key (the list's
+   element itself: the list can't change in the loop) and A hashed it with the function m uses now
+   (an insert in the body may have switched m to SipHash since); else computed. */
+static inline uint64_t vu_spfh_@@M@@(const vu_spf *r, const @@KC@@ *ks, int64_t i, const @@M@@ *m, const @@KC@@ *k) {
+    int64_t s = i & (VU_SPF_RING - 1);
+    return k == &ks[i] && r->sip[s] == m->sip ? r->h[s] : vu_mhash_@@M@@(m, k);
+}
+/* Twins of the lookups for that loop (each_str_pf renames its calls to these, with the ring, the
+   list's keys and the pass): the same, with the hash from vu_spfh */
+static inline int64_t vu_mfindp_@@M@@(const vu_spf *r, const @@KC@@ *ks, int64_t i, const @@M@@ *m, const @@KC@@ *k) {
+    if (!m->nidx) {
+        for (int64_t j = 0; j < m->nents; j++)
+            if (vu_mlive_@@M@@(&m->ents[j]) && vu_str_eq(&m->ents[j].key, k)) return j;
+        return -1;
+    }
+    uint64_t at;
+    return vu_mfindh0_@@M@@(m, k, vu_spfh_@@M@@(r, ks, i, m, k), &at);
+}
+static inline @@VC@@ *vu_mfindvp_@@M@@(const vu_spf *r, const @@KC@@ *ks, int64_t i, const @@M@@ *m, const @@KC@@ *k) {
+    int64_t e = vu_mfindp_@@M@@(r, ks, i, m, k);
+    return e < 0 ? NULL : &m->ents[e].val;
+}
+static inline @@VC@@ *vu_mgetp_@@M@@(const vu_spf *r, const @@KC@@ *ks, int64_t i, @@M@@ *m, const @@KC@@ *k, int line) {
+    int64_t e = vu_mfindp_@@M@@(r, ks, i, m, k);
+    if (e < 0) vu_fail(line, "key not found in map");
+    return &m->ents[e].val;
+}
+static inline bool vu_mhasp_@@M@@(const vu_spf *r, const @@KC@@ *ks, int64_t i, const @@M@@ *m, const @@KC@@ *k) { return vu_mfindp_@@M@@(r, ks, i, m, k) >= 0; }
+static void vu_mputp_@@M@@(const vu_spf *r, const @@KC@@ *ks, int64_t i, @@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
+    uint64_t h = 0, at = 0;
+    int64_t e;
+    if (m->nidx) { h = vu_spfh_@@M@@(r, ks, i, m, k); e = vu_mfindh0_@@M@@(m, k, h, &at); }
+    else e = vu_mfindp_@@M@@(r, ks, i, m, k);
+    if (e >= 0) { ME_@@M@@ *en = &m->ents[e]; drop_@@VM@@(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }
+    e = vu_madd0_@@M@@(m, k, h, at, take);
+    m->ents[e].val = v;
+}
+static void vu_msetp_@@M@@(const vu_spf *r, const @@KC@@ *ks, int64_t i, @@M@@ *m, const @@KC@@ *k, @@VC@@ v, int line) { (void)line; vu_mputp_@@M@@(r, ks, i, m, (@@KC@@ *)k, v, false); }
+static void vu_mtakep_@@M@@(const vu_spf *r, const @@KC@@ *ks, int64_t i, @@M@@ *m, @@KC@@ *k, @@VC@@ v, int line) { (void)line; vu_mputp_@@M@@(r, ks, i, m, k, v, true); }

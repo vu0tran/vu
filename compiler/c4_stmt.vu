@@ -191,7 +191,9 @@ fn stmts(var g: G, b: Node) -> Bool:
     # A par loop body runs on several threads at once, so it doesn't write the frame.
     let outer = g.src_line
     g.src_line = st.line
+    if g.ipf_pre.len > 0 and st.id in g.ipf_pre: ipf_emit(&g, st.id)
     if not g.par_on and not g.no_at: emit(&g, "VU_AT({st.line});")
+    if g.gpf_pre.len > 0 and st.id in g.gpf_pre: emit(&g, g.gpf_pre[st.id] + "")
     hoist_tries(&g, st)
     div = stmt(&g, st)
     if g.pf_lets.len > 0 and st.id in g.pf_lets:
@@ -1595,6 +1597,10 @@ fn node_count(n: Node, have: Int) -> Int:
   return c
 
 fn s_range(var g: G, n: Node) -> Bool:
+  # (a loop whose passes each call a chase: chase_loop)
+  if chase_loop(&g, n): return false
+  # (inserts into a big map fetched ahead: two copies, each made by s_range)
+  if not g.ipf_on and ins_prefetch(&g, n): return false
   let a = value(&g, n.kids[0], "Int")
   let b = value(&g, n.kids[1], "Int")
   open(&g, "{{")
@@ -1620,6 +1626,11 @@ fn s_range(var g: G, n: Node) -> Bool:
       emit(&g, "int64_t " + step + " = " + sc.code + ";")
       emit(&g, "if (" + step + " <= 0) vu_fail({n.line}, \"loop step must be positive, got %lld\", (long long)" + step + ");")
   let cn = var_cname(&g, n.name)
+  # (gathers through an index list, xs[idx[i]], fetched ahead: gpf_plan)
+  var gpf_at = -1
+  if not n.is_par and not n.flag and step == "1" and body.kids.len > 0:
+    gpf_plan(&g, n, cn)
+    if body.kids[0].id in g.gpf_pre: gpf_at = body.kids[0].id
   let before = snapshot(g)
   var frozen: [Int] = []
   if n.is_par:
@@ -1873,6 +1884,7 @@ fn s_range(var g: G, n: Node) -> Bool:
       div = versioned(&g, n, header, cn, ta, tb, step, before, &lp)
       close(&g)
     else: div = versioned(&g, n, header, cn, ta, tb, step, before, &lp)
+  if gpf_at >= 0: g.gpf_pre.remove(gpf_at)
   close(&g)
   let ends = ends_of(g, div, lp.cont)
   loop_check(&g, before, ends)
@@ -3604,6 +3616,8 @@ fn spec_clean(lines: [Str], from: Int) -> Int:
 
 fn spec_name_ok(tok: Str) -> Bool:
   if tok == "VU_UNROLL16": return true
+  # (gather prefetches, gpf_plan: they read only lists the loop reads, checked, and change nothing)
+  if tok.startswith("VU_GPF"): return true
   if tok.startswith("vu_vf") or tok == "vu_len" or tok == "vu_imin" or tok == "vu_imax" or tok == "vu_fmin" or tok == "vu_fmax": return true
   return tok.startswith("fn_") and tok.endswith("__vf")
 
@@ -3931,16 +3945,13 @@ fn each_as_range(var g: G, n: Node) -> Bool:
   g.plain_idx[ixid] = "*"
   # (lookups of the elements in big Int-key maps: fetched ahead, each_prefetch)
   let ltid = r.kids[2].kids[0].id
-  # (a search down a tree for each element, interleaved: tree_loop)
-  if tree_loop(&g, n, r, ln):
-    g.plain_idx.remove(ixid)
-    g.fn_lets.remove(n.name)
-    return true
   # (only a loop not inside another one of this function: an outer loop's body holds both copies,
   # and the C compiler then gives the plain one fewer registers, 7 more instructions a lookup in a
   # small map's loop: bench/interleave/NOTES.md)
   var pf = ""
-  if g.loops.len == 0 and g.vdepth < VMAX_DEPTH: pf = each_prefetch(&g, n.kids[1], n.name, et)
+  var chased: [Node] = []
+  chase_calls(g, n.kids[1], &chased)
+  if g.loops.len == 0 and g.vdepth < VMAX_DEPTH and chased.len == 0: pf = each_prefetch(&g, n.kids[1], n.name, et)
   if pf == "": s_range(&g, r)
   else:
     # two copies, chosen before the loop by whether a map is big: the one that fetches ahead, and
@@ -3953,6 +3964,8 @@ fn each_as_range(var g: G, n: Node) -> Bool:
       flags.push(ws[j] + "")
       j += 2
     g.pf_lets[ltid] = ln + " " + cv + pf
+    let ipf_was = g.ipf_on
+    g.ipf_on = true
     let before = snapshot(g)
     open(&g, "if (" + join(flags, " || ") + ") {{")
     # (the copy reaches each map through a pointer the C compiler can't see through: otherwise it
@@ -3997,134 +4010,604 @@ fn each_as_range(var g: G, n: Node) -> Bool:
     g.rep_mute += 1
     s_range(&g, r)
     g.rep_mute -= 1
+    g.ipf_on = ipf_was
     close(&g)
   g.plain_idx.remove(ixid)
   g.fn_lets.remove(n.name)
   return true
 
-# ---- searches down a tree, interleaved
-# A loop over a list of Ints that searches a tree for each one (`for k in keys: hits += find(root, k)`)
-# waits on every hop of every search: each node is a cache miss, and a search's next node is known only
-# when its current one arrives, so neither the core nor a prefetch can get ahead within one search. The
-# searches of different passes are independent, though, so the loop can run 16 at once (AMAC, from the
-# database literature): each turn advances one search by one hop, starts fetching its next node, and
-# goes on to the next search, so 16 misses are in flight instead of one. A finished search's result
-# goes into the accumulator and its slot takes the next element. Measured: bench/interleave/NOTES.md.
+# ---- independent chases, interleaved (chase_loop)
+# A loop whose passes each call a pure function that follows a chain of dependent reads (a search
+# down a tree, `next[i]` down a list held in an array, `parent[x]` up a union-find forest) waits on
+# every link of every chain: each read is a cache miss whose address is known only when the one
+# before it arrives, so neither the core nor a prefetch gets ahead within one call. The calls of
+# different passes are independent, though, so the loop runs several of them at once (AMAC, from the
+# database literature): each turn advances one call by one link and starts fetching what its next
+# link reads, then goes on to the next call, so that many misses are in flight instead of one
+# (CHASE_G_LINK for trees, CHASE_G_LIST for lists: bench/interleave/NOTES.md).
 #
-# The search: a function f(t: T?, ...) -> R (tree_shape): R and the other parameters plain numbers or
-# Bools, and the body `if n = t:` over a chain of conditions whose every branch returns either a
-# value or f(n.child, the same other parameters), then `return value` for an empty tree. The
-# conditions and values only read n's fields, the parameters and literals, with arithmetic and
-# comparisons: no calls, so the search changes nothing and can run in any order. The loop: its body
-# is `acc += f(root, ...)` (R Int) or `if f(root, ...): acc += c` (R Bool, c a literal), with acc an
-# Int variable, root a variable, and the other arguments the element, other variables or literals.
-# The body changes nothing but acc, so the tree can't change while the loop runs.
+# The function (chase_shape) is a state machine Vu can see: either recursive, a body of `if` / `if n
+# = t:` chains whose every branch returns a value or f(new arguments) (the arguments are the state),
+# or iterative, `var` locals, one `while cond:` whose body only assigns them (with ifs), and `return
+# value` (the locals and parameters are the state). Conditions, values and new states only read
+# parameters, locals, fields, list elements and literals, with arithmetic, comparisons, and/or/not
+# and struct constructors: no other calls, so a call changes nothing and can run in any order.
 #
-# Order and failures: the searches finish in another order, so the accumulator's adds and any check
-# that fails in a search (an overflow, a division by zero) can't stop the program where the plain loop
-# would. The interleaved loop runs as a tried copy: its checks record failures in a flag (vu_vf_*), and
-# when one is set, acc is put back and the plain loop runs from the start, stopping at the first
-# failure in order with the usual message. The sum's adds commute, so without a failure the result is
-# the plain loop's.
-const TREE_G = 16
-const TREE_SAMPLE = 64   # searches counted before choosing (see tree_loop)
-const TREE_HOPS = 23     # hops a search, at least, for the interleaved loop to do the rest
+# The loop (chase_site): a range loop (for-in over a list becomes one) whose body calls f once,
+# unconditionally (not under and/or/else, not in a nested block), with arguments that read only the
+# counter, the body's earlier lets of such values, and variables the body never changes; no break,
+# continue, return, ? or fail. The body itself runs as written, pass by pass, in order: only the
+# calls run early and out of order, each pass's result kept in a ring until its turn. So pushes,
+# prints and sums happen in the plain loop's order, and a panic in the body comes from the same pass.
+#
+# Failures inside a call: the calls run as tried code, each slot with its own flag (vu_vf_*). A slot
+# whose flag is set stops; no pass after it is started; the passes before it finish and their bodies
+# run; then the plain loop runs from the failed pass, which stops there with the usual message (or,
+# for a check the tried code fails too eagerly, just goes on).
+#
+# Small inputs lose nothing: a call over lists starts interleaved only when the lists it reads take
+# CHASE_BYTES or more (smaller ones are in cache), and otherwise (trees) the first CHASE_SAMPLE calls
+# count their links, and when they took fewer than CHASE_HOPS each, the plain loop does the rest.
+const CHASE_G_LINK = 32   # calls at a time for a chase down links (measured: 8, 16, 32, 64 slots)
+const CHASE_G_LIST = 64   # and for one through lists' elements
+const CHASE_W = 128       # passes between the oldest unfinished one and the next started, at most
+const CHASE_SAMPLE = 64
+const CHASE_HOPS = 23
+const CHASE_BYTES = 8388608
 
-# Which functions are searches tree_loop can interleave (g.tree_fns: name -> definition)
-fn tree_prepare(var g: G, items: [Node]):
+type Chase:
+  ok: Bool
+  iter: Bool
+  pnames: [Str]
+  ptys: [Str]
+  vnames: [Str]      # (iterative) the locals, in order
+  vtys: [Str]
+  vinit: [Node]
+  cond: Node         # (iterative) the while condition, its body and the result
+  wbody: Node
+  ret: Node
+  step: Node         # (recursive) the body as $if / $iflet / $cont / $done nodes
+
+fn no_chase() -> Chase:
+  return Chase(false, false, [], [], [], [], [], blank_node(), blank_node(), blank_node(), blank_node())
+
+fn chase_scalar(t: Str) -> Bool:
+  return t == "Int" or t == "Bool" or t == "Float" or t == "Byte"
+
+# (an optional of a struct held as a pointer: a tree link)
+fn chase_link(g: G, t: Str) -> Bool:
+  return t.len > 1 and t[t.len - 1] == '?' and not opt_inline(g, t) and tkind(g, t[0..t.len - 1]) == "struct"
+
+# Which functions are chases chase_loop can interleave (g.chase_fns: name -> definition)
+fn chase_prepare(var g: G, items: [Node]):
   var found: [Str] = []
   for name, f in g.fns:
     if name == "main" or f.item < 0 or f.fails or name in g.extern_fns or name in g.fn_inst: continue
     if items[f.item].op == "extern" or items[f.item].k != "fn": continue
-    if tree_shape(g, items[f.item], name).ok: found.push(name + "")
-  for name in found: g.tree_fns[name] = copy_node(items[g.fns[name].item])
+    if chase_shape(g, items[f.item], name).ok: found.push(name + "")
+  for name in found: g.chase_fns[name] = copy_node(items[g.fns[name].item])
 
-type TShape:
-  ok: Bool
-  tp: Int        # the tree parameter
-  bind: Str      # the name `if n = t:` binds
-  body: Node     # what runs when t isn't nil: a return or an if chain of returns
-  e0: Node       # the value for an empty tree
-
-fn no_shape() -> TShape:
-  return TShape(false, -1, "", blank_node(), blank_node())
-
-fn tree_scalar(t: Str) -> Bool:
-  return t == "Int" or t == "Bool" or t == "Float" or t == "Byte"
-
-fn tree_shape(g: G, f: Node, name: Str) -> TShape:
-  let fi = g.fns[name]
-  if not tree_scalar(fi.ret): return no_shape()
-  var tp = -1
-  for i in 0..fi.params.len:
-    let pa = fi.params[i]
-    if pa.is_var or pa.is_own or pa.is_const: return no_shape()
-    if tree_scalar(pa.ty): continue
+fn chase_shape(g: G, f: Node, name: Str) -> Chase:
+  let fret = g.fns[name].ret + ""
+  if fret == "" or fret == "~void" or fret.startswith("!"): return no_chase()
+  if not (chase_scalar(fret) or fret == "Str" or tkind(g, fret) == "struct"): return no_chase()
+  var pn: [Str] = []
+  var pt: [Str] = []
+  var scope: {Str: Str} = {}
+  for pa in g.fns[name].params:
+    if pa.is_var or pa.is_own or pa.is_const: return no_chase()
     let t = pa.ty
-    if tp >= 0 or t.len < 2 or t[t.len - 1] != '?' or opt_inline(g, t) or tkind(g, t[0..t.len - 1]) != "struct": return no_shape()
-    tp = i
-  if tp < 0: return no_shape()
-  let tn0 = fi.params[tp].name
+    let lst = t.len > 2 and t[0] == '[' and t[t.len - 1] == ']'
+    if not (chase_scalar(t) or chase_link(g, t) or lst): return no_chase()
+    pn.push(pa.name + "")
+    pt.push(t + "")
+    scope[pa.name] = t + ""
   let b = f.kids[f.kids.len - 1]
-  if b.k != "block" or b.kids.len == 0: return no_shape()
-  let ifl = b.kids[0]
-  if ifl.k != "if" or not ifl.flag2 or ifl.flag or ifl.kids[0].k != "name" or ifl.kids[0].name != tn0: return no_shape()
-  if ifl.kids[1].kids.len != 1: return no_shape()
-  var e0 = blank_node()
-  if b.kids.len == 2 and ifl.kids.len == 2 and b.kids[1].k == "return" and b.kids[1].kids.len == 1: e0 = copy_node(b.kids[1].kids[0])
-  elif b.kids.len == 1 and ifl.kids.len == 3 and ifl.kids[2].kids.len == 1 and ifl.kids[2].kids[0].k == "return" and ifl.kids[2].kids[0].kids.len == 1: e0 = copy_node(ifl.kids[2].kids[0].kids[0])
-  else: return no_shape()
-  var names: {Str: Bool} = {}
-  for i in 0..fi.params.len:
-    if i != tp: names[fi.params[i].name] = true
-  if not tree_pure(e0, names, ""): return no_shape()
-  let n = ifl.name
-  if n in names or n == tn0: return no_shape()
-  let st = ifl.kids[1].kids[0]
-  if not tree_branch(st, name, fi.params, tp, n, names): return no_shape()
-  return TShape(true, tp, n + "", copy_node(st), e0)
+  if b.k != "block" or b.kids.len == 0: return no_chase()
+  # iterative: lets and vars, one while, a return
+  var wi = -1
+  for i in 0..b.kids.len:
+    if b.kids[i].k == "while": wi = i
+  if wi >= 0:
+    if wi != b.kids.len - 2 or b.kids[b.kids.len - 1].k != "return" or b.kids[b.kids.len - 1].kids.len != 1: return no_chase()
+    var vn: [Str] = []
+    var vt: [Str] = []
+    var vi: [Node] = []
+    var vars: {Str: Bool} = {}
+    for i in 0..wi:
+      let d = b.kids[i]
+      if d.k != "let" or d.kids.len != 1 or d.name in scope: return no_chase()
+      if not chase_pure(g, d.kids[0], scope, name): return no_chase()
+      let ty = chase_static(g, d, scope)
+      if not chase_scalar(ty): return no_chase()
+      vn.push(d.name + "")
+      vt.push(ty + "")
+      vi.push(copy_node(d.kids[0]))
+      scope[d.name] = ty + ""
+      if d.flag: vars[d.name] = true
+    let w = b.kids[wi]
+    if w.kids.len != 2 or w.flag2 or not chase_pure(g, w.kids[0], scope, name): return no_chase()
+    if not chase_assigns(g, w.kids[1], scope, vars, name): return no_chase()
+    if not chase_pure(g, b.kids[wi + 1].kids[0], scope, name): return no_chase()
+    if vars.len == 0: return no_chase()
+    return Chase(true, true, pn, pt, vn, vt, vi, copy_node(w.kids[0]), copy_node(w.kids[1]), copy_node(b.kids[wi + 1].kids[0]), blank_node())
+  var ok = true
+  let st = chase_conv(g, b, 0, name, pn, scope, &ok)
+  if not ok: return no_chase()
+  # (a recursive chase must recurse: else it's an ordinary function)
+  if not chase_has_cont(st): return no_chase()
+  return Chase(true, false, pn, pt, [], [], [], blank_node(), blank_node(), blank_node(), st)
 
-# a return of a value or of a descent, or an if chain whose every branch is one (ending with else)
-fn tree_branch(st: Node, f: Str, ps: [Param], tp: Int, n: Str, names: {Str: Bool}) -> Bool:
-  if st.k == "return":
-    if st.kids.len != 1: return false
-    let e = st.kids[0]
-    if tree_descent(e, f, ps, tp, n): return true
-    return tree_pure(e, names, n)
-  if st.k != "if" or st.flag2 or st.kids.len != 3: return false
-  if not tree_pure(st.kids[0], names, n): return false
-  if st.kids[1].kids.len != 1 or not tree_branch(st.kids[1].kids[0], f, ps, tp, n, names): return false
-  let els = st.kids[2]
-  if els.kids.len != 1: return false
-  return tree_branch(els.kids[0], f, ps, tp, n, names)
-
-# f(n.field, the same other parameters)
-fn tree_descent(e: Node, f: Str, ps: [Param], tp: Int, n: Str) -> Bool:
-  if e.k != "call" or e.kids[0].k != "name" or e.kids[0].name != f or e.kids.len != ps.len + 1: return false
-  for i in 0..ps.len:
-    let a = e.kids[i + 1]
-    if a.flag or a.kids.len != 1: return false
-    let x = a.kids[0]
-    if i == tp:
-      if x.k != "field" or x.kids[0].k != "name" or x.kids[0].name != n: return false
-    elif x.k != "name" or x.name != ps[i].name: return false
-  return true
-
-# literals, the parameters, n's fields, arithmetic, comparisons, and/or/not: nothing that calls
-fn tree_pure(e: Node, names: {Str: Bool}, n: Str) -> Bool:
-  if e.k == "int" or e.k == "float" or e.k == "bool": return true
-  if e.k == "name": return e.name in names
-  if e.k == "field": return n != "" and e.kids[0].k == "name" and e.kids[0].name == n
-  if e.k == "un": return (e.op == "-" or e.op == "not") and tree_pure(e.kids[0], names, n)
-  if e.k == "bin":
-    let ops = ["+", "-", "*", "/", "%", "<", ">", "<=", ">=", "==", "!=", "and", "or", "&", "|", "^"]
-    if not has_str(ops, e.op): return false
-    return tree_pure(e.kids[0], names, n) and tree_pure(e.kids[1], names, n)
+fn chase_has_cont(s: Node) -> Bool:
+  if s.k == "$cont": return true
+  for k in s.kids:
+    if chase_has_cont(k): return true
   return false
 
-# e with the names in ren renamed (the search's names, bound to the slot's values while generating),
-# with new ids
-fn tree_rename(var g: G, e: Node, ren: {Str: Str}) -> Node:
+# The type a local's declaration gives it (written, or of a literal or simple expression), or ""
+fn chase_static(g: G, d: Node, scope: {Str: Str}) -> Str:
+  if d.ty != "": return d.ty + ""
+  return chase_ety(g, d.kids[0], scope)
+
+fn chase_ety(g: G, e: Node, scope: {Str: Str}) -> Str:
+  if e.k == "int": return "Int"
+  if e.k == "float": return "Float"
+  if e.k == "bool": return "Bool"
+  if e.k == "char": return "Byte"
+  if e.k == "name": return scope.get(e.name, "") + ""
+  if e.k == "index":
+    let t = chase_ety(g, e.kids[0], scope)
+    if t.len > 2 and t[0] == '[': return t[1..t.len - 1]
+    return ""
+  if e.k == "un": return chase_ety(g, e.kids[0], scope)
+  if e.k == "bin":
+    if has_str(["<", ">", "<=", ">=", "==", "!=", "and", "or"], e.op): return "Bool"
+    return chase_ety(g, e.kids[0], scope)
+  if e.k == "field" and e.name == "len": return "Int"
+  return ""
+
+# (iterative) a while body that only assigns the vars, with ifs
+fn chase_assigns(g: G, b: Node, scope: {Str: Str}, vars: {Str: Bool}, f: Str) -> Bool:
+  if b.kids.len == 0: return false
+  for st in b.kids:
+    if st.k == "assign":
+      if st.kids[0].k != "name" or not (st.kids[0].name in vars): return false
+      if not has_str(["=", "+=", "-=", "*=", "|=", "&=", "^="], st.op): return false
+      if not chase_pure(g, st.kids[1], scope, f): return false
+    elif st.k == "if":
+      if st.flag2 or not chase_pure(g, st.kids[0], scope, f): return false
+      if not chase_assigns(g, st.kids[1], scope, vars, f): return false
+      if st.kids.len == 3:
+        let els = st.kids[2]
+        if els.kids.len == 1 and els.kids[0].k == "if" and els.kids[0].elif_:
+          var one = blank_node()
+          one.k = "block"
+          one.kids.push(copy_node(els.kids[0]))
+          if not chase_assigns(g, one, scope, vars, f): return false
+        elif not chase_assigns(g, els, scope, vars, f): return false
+    else: return false
+  return true
+
+# (recursive) the statements of block b from i on as a step: $if (cond, then, else), $iflet (name;
+# the link parameter, then, else), $cont (the new arguments), $done (the value)
+fn chase_conv(g: G, b: Node, i: Int, f: Str, pn: [Str], scope: {Str: Str}, var ok: Bool) -> Node:
+  var out = blank_node()
+  if i >= b.kids.len:
+    ok = false
+    return out
+  let st = b.kids[i]
+  if st.k == "return":
+    if st.kids.len != 1:
+      ok = false
+      return out
+    let e = st.kids[0]
+    if e.k == "call" and e.kids[0].k == "name" and e.kids[0].name == f:
+      if e.kids.len != pn.len + 1:
+        ok = false
+        return out
+      out.k = "$cont"
+      for a in 1..e.kids.len:
+        let x = e.kids[a]
+        if x.flag or x.kids.len != 1 or not chase_pure(g, x.kids[0], scope, f):
+          ok = false
+          return out
+        # (a list goes down unchanged: it's read once for all)
+        let pty = scope.get(pn[a - 1], "")
+        if pty.len > 0 and pty[0] == '[' and not (x.kids[0].k == "name" and x.kids[0].name == pn[a - 1]):
+          ok = false
+          return out
+        out.kids.push(copy_node(x.kids[0]))
+      return out
+    if not chase_pure(g, e, scope, f):
+      ok = false
+      return out
+    out.k = "$done"
+    out.kids.push(copy_node(e))
+    return out
+  if st.k != "if" or st.flag:
+    ok = false
+    return out
+  var inner: {Str: Str} = {}
+  for k, v in scope: inner[k] = v + ""
+  if st.flag2:
+    let c = st.kids[0]
+    if c.k != "name" or not (c.name in scope) or not chase_link(g, scope[c.name]) or st.name in scope:
+      ok = false
+      return out
+    out.k = "$iflet"
+    out.name = st.name + ""
+    let lt = scope[c.name]
+    inner[st.name] = "&" + lt[0..lt.len - 1]
+    out.kids.push(copy_node(c))
+  else:
+    if not chase_pure(g, st.kids[0], scope, f):
+      ok = false
+      return out
+    out.k = "$if"
+    out.kids.push(copy_node(st.kids[0]))
+  out.kids.push(chase_conv(g, st.kids[1], 0, f, pn, inner, &ok))
+  if st.kids.len == 3: out.kids.push(chase_conv(g, st.kids[2], 0, f, pn, scope, &ok))
+  else: out.kids.push(chase_conv(g, b, i + 1, f, pn, scope, &ok))
+  return out
+
+# A value a chase may compute: literals, names in scope (a binding only under a field), fields,
+# list elements, arithmetic, comparisons, and/or/not, struct constructors; no other calls.
+fn chase_pure(g: G, e: Node, scope: {Str: Str}, f: Str) -> Bool:
+  if e.k == "int" or e.k == "float" or e.k == "bool" or e.k == "char": return true
+  if e.k == "str": return all_text(e)
+  if e.k == "name": return e.name in scope and not scope[e.name].startswith("&")
+  if e.k == "field":
+    let o = e.kids[0]
+    if o.k == "name" and o.name in scope: return true
+    return chase_pure(g, o, scope, f)
+  if e.k == "index": return e.kids.len == 2 and chase_pure(g, e.kids[0], scope, f) and chase_pure(g, e.kids[1], scope, f)
+  if e.k == "un": return (e.op == "-" or e.op == "not") and chase_pure(g, e.kids[0], scope, f)
+  if e.k == "bin":
+    if not has_str(["+", "-", "*", "/", "%", "<", ">", "<=", ">=", "==", "!=", "and", "or", "&", "|", "^", "+%", "-%", "*%", "<<", ">>", ">>>"], e.op): return false
+    return chase_pure(g, e.kids[0], scope, f) and chase_pure(g, e.kids[1], scope, f)
+  if e.k == "call" and e.kids[0].k == "name" and e.kids[0].name in g.structs and e.kids[0].name != f:
+    for a in 1..e.kids.len:
+      if e.kids[a].kids.len != 1 or not chase_pure(g, e.kids[a].kids[0], scope, f): return false
+    return true
+  return false
+
+# ---- the loop
+
+type CSite:
+  ok: Bool
+  call: Node        # the call of the chase
+  fname: Str
+  args: [Node]      # its arguments, the body's earlier lets put in
+
+fn no_site() -> CSite:
+  return CSite(false, blank_node(), "", [])
+
+# A call of a chase in loop n's body that chase_loop can run early (see above)
+fn chase_site(var g: G, n: Node) -> CSite:
+  let body = n.kids[n.kids.len - 1]
+  if g.par_on or g.spec or g.chase_fns.len == 0: return no_site()
+  var calls: [Node] = []
+  chase_calls(g, body, &calls)
+  if calls.len != 1: return no_site()
+  if chase_exits(body, 0): return no_site()
+  let call = calls[0]
+  let fname = call.kids[0].name + ""
+  if lookup(g, fname) >= 0 or call.kids.len != g.fns[fname].params.len + 1: return no_site()
+  # (the statement it's in, through which only plain expressions lead to it)
+  var si = -1
+  for i in 0..body.kids.len:
+    if si < 0 and chase_reaches(body.kids[i], call.id, true): si = i
+  if si < 0: return no_site()
+  var written: {Str: Bool} = {}
+  chase_written(body, &written)
+  var lets: {Str: Node} = {}
+  for i in 0..si:
+    let st = body.kids[i]
+    if st.k == "let" and not st.flag and st.kids.len == 1 and st.name != "": lets[st.name] = copy_node(st.kids[0])
+  var args: [Node] = []
+  for a in 1..call.kids.len:
+    let x = call.kids[a]
+    if x.flag or x.kids.len != 1: return no_site()
+    var ok = true
+    let e = chase_inline(g, x.kids[0], lets, n.name, written, 0, &ok)
+    if not ok: return no_site()
+    args.push(e)
+  return CSite(true, copy_node(call), fname, args)
+
+fn chase_calls(g: G, e: Node, var out: [Node]):
+  if e.k == "call" and e.kids[0].k == "name" and e.kids[0].name in g.chase_fns: out.push(copy_node(e))
+  for k in e.kids: chase_calls(g, k, &out)
+
+# break, continue (not inside a loop of their own), return, fail, ?, or a nested function
+fn chase_exits(e: Node, depth: Int) -> Bool:
+  if e.k == "return" or e.k == "fail" or e.k == "try" or e.k == "fnstmt" or e.k == "spawn" or e.k == "select": return true
+  if (e.k == "break" or e.k == "continue") and depth == 0: return true
+  var d = depth
+  if e.k == "while" or e.k == "range" or e.k == "each": d = depth + 1
+  for k in e.kids:
+    if chase_exits(k, d): return true
+  return false
+
+# whether node id is reached from e, a statement, through plain expressions (always evaluated)
+fn chase_reaches(e: Node, id: Int, top: Bool) -> Bool:
+  if e.id == id: return true
+  if top:
+    if e.k == "let" or e.k == "exprstmt":
+      return e.kids.len > 0 and chase_reaches(e.kids[0], id, false)
+    if e.k == "assign": return e.kids.len == 2 and chase_reaches(e.kids[1], id, false)
+    if e.k == "if" and not e.flag2: return chase_reaches(e.kids[0], id, false)
+    return false
+  if e.k == "orelse" or e.k == "lambda" or e.k == "block" or e.k == "if": return false
+  if e.k == "bin" and (e.op == "and" or e.op == "or"): return false
+  for k in e.kids:
+    if chase_reaches(k, id, false): return true
+  return false
+
+# names the body may change: assigned, passed with &, a method called on, changed by for-var or if-var
+fn chase_written(e: Node, var out: {Str: Bool}):
+  if e.k == "assign" and e.kids.len > 0: out[root_name_node(e.kids[0])] = true
+  if e.k == "ref" and e.kids.len > 0: out[root_name_node(e.kids[0])] = true
+  if e.k == "call" and e.kids[0].k == "field": out[root_name_node(e.kids[0].kids[0])] = true
+  if (e.k == "each" or e.k == "if") and e.flag and e.kids.len > 0: out[root_name_node(e.kids[0])] = true
+  if e.k == "let" and e.name != "": out[e.name] = true
+  for k in e.kids: chase_written(k, &out)
+
+# e with the body's earlier lets put in, when it reads only the counter, those, and names the body
+# doesn't change, with literals, fields, elements and arithmetic
+fn chase_inline(g: G, e: Node, lets: {Str: Node}, ctr: Str, written: {Str: Bool}, depth: Int, var ok: Bool) -> Node:
+  if depth > 20:
+    ok = false
+    return blank_node()
+  if e.k == "name":
+    if e.name in lets: return chase_inline(g, lets[e.name], lets, ctr, written, depth + 1, &ok)
+    if e.name != ctr and (e.name in written or lookup(g, e.name) < 0): ok = false
+    return copy_node(e)
+  if e.k == "int" or e.k == "float" or e.k == "bool" or e.k == "char": return copy_node(e)
+  if e.k == "field" or e.k == "index" or e.k == "un" or (e.k == "bin" and e.op != "and" and e.op != "or"):
+    var c = copy_node(e)
+    c.kids = []
+    for k in e.kids: c.kids.push(chase_inline(g, k, lets, ctr, written, depth, &ok))
+    return c
+  ok = false
+  return blank_node()
+
+fn chase_mentions(e: Node, name: Str) -> Bool:
+  if e.k == "name" and e.name == name: return true
+  for k in e.kids:
+    if chase_mentions(k, name): return true
+  return false
+
+# The interleaved form of range loop n (see above); false when it isn't one
+fn chase_loop(var g: G, n: Node) -> Bool:
+  if n.is_par or n.flag or n.flag2 or n.id in g.chase_skip: return false
+  let site = chase_site(&g, n)
+  if not site.ok: return false
+  let fname = site.fname + ""
+  let ch = chase_shape(g, g.chase_fns[fname], fname)
+  if not ch.ok: return false
+  let fret = g.fns[fname].ret + ""
+  let np = ch.pnames.len
+  # (list and link arguments must not change with the pass: they're read once)
+  for i in 0..np:
+    if not chase_scalar(ch.ptys[i]) and chase_mentions(site.args[i], n.name): return false
+  let body = n.kids[n.kids.len - 1]
+  var gn = CHASE_G_LIST
+  for t in ch.ptys:
+    if chase_link(g, t): gn = CHASE_G_LINK
+  let W = CHASE_W
+  let a = value(&g, n.kids[0], "Int")
+  let b = value(&g, n.kids[1], "Int")
+  open(&g, "{{   /* " + fname + "(): {gn} calls at a time (chase_loop) */")
+  let lo = tmp(&g)
+  let hi = tmp(&g)
+  emit(&g, "int64_t " + lo + " = " + a.code + ", " + hi + " = " + b.code + ";")
+  # the state, a slot each: the parameters (lists once for all), then the locals
+  var sn: [Str] = []
+  var st: [Str] = []
+  var sc: [Str] = []
+  var ren: {Str: Str} = {}
+  let j = tmp(&g)
+  var lists: [Str] = []
+  var linv: [Str] = []
+  for i in 0..np:
+    let t = ch.ptys[i]
+    let nm = "$c" + tmp(&g)
+    ren[ch.pnames[i]] = nm
+    if not chase_scalar(t) and not chase_link(g, t):
+      let lp = place(&g, site.args[i])
+      if not lp.ok: return chase_undo(&g)
+      read_check(g, lp, n.line)
+      let lt = tmp(&g)
+      emit(&g, ct(g, t) + " *" + lt + " = &" + lp.code + ";")
+      linv.push(nm + "")
+      lists.push(lt + "")
+      sn.push(nm + "")
+      st.push(t + "")
+      sc.push("(*" + lt + ")")
+      continue
+    let arr = tmp(&g)
+    emit(&g, ct(g, t) + " " + arr + "[{gn}];")
+    sn.push(nm + "")
+    st.push(t + "")
+    sc.push(arr + "[" + j + "]")
+  for i in 0..ch.vnames.len:
+    let nm = "$c" + tmp(&g)
+    ren[ch.vnames[i]] = nm
+    let arr = tmp(&g)
+    emit(&g, ct(g, ch.vtys[i]) + " " + arr + "[{gn}];")
+    sn.push(nm + "")
+    st.push(ch.vtys[i] + "")
+    sc.push(arr + "[" + j + "]")
+  let bad = tmp(&g)
+  let pass = tmp(&g)
+  let on = tmp(&g)
+  let ring = tmp(&g)
+  let rdy = tmp(&g)
+  let ip = tmp(&g)
+  let q = tmp(&g)
+  let failv = tmp(&g)
+  let live = tmp(&g)
+  let lim = tmp(&g)
+  let hops = tmp(&g)
+  let ph = tmp(&g)
+  let go = tmp(&g)
+  let res = tmp(&g)
+  let rt = ct(g, fret)
+  emit(&g, "uint64_t " + bad + "[{gn}]; int64_t " + pass + "[{gn}]; bool " + on + "[{gn}] = {{0}};")
+  emit(&g, rt + " " + ring + "[{W}]; bool " + rdy + "[{W}] = {{0}};")
+  emit(&g, "int64_t " + ip + " = " + lo + ", " + q + " = " + lo + ", " + failv + " = " + hi + ", " + lim + " = 0, " + hops + " = 0; int " + live + " = 0;")
+  # (lists the calls read: interleaved from the start when they're big; a tree: after the sample)
+  var big = "false"
+  if lists.len > 0:
+    var terms: [Str] = []
+    for i in 0..lists.len:
+      terms.push("(uint64_t)" + lists[i] + "->len * sizeof(*" + lists[i] + "->data)")
+    big = "(" + join(terms, " + ") + " >= (uint64_t){CHASE_BYTES})"
+  var haslink = false
+  for t in st:
+    if chase_link(g, t): haslink = true
+  emit(&g, "bool " + go + " = " + big + ";")
+  if lists.len > 0 and not haslink:
+    # (no link to sample: small lists go to the plain loop at once)
+    emit(&g, "if (!" + go + ") " + failv + " = " + lo + ";")
+  if not ch.iter: chase_binds(&g, ch.step, &ren)
+  let pf = chase_prefetches(g, ch, ren, sn, sc, lists, linv)
+  let before = snapshot(g)
+  open(&g, "for (int " + ph + " = 0; " + ph + " < 2; " + ph + "++) {{")
+  emit(&g, "if (" + ph + " == 1 && !(" + go + " || " + hops + " >= (int64_t){CHASE_HOPS} * (" + ip + " - " + lo + "))) break;")
+  emit(&g, lim + " = " + ph + " == 0 && " + hi + " - " + lo + " > {CHASE_SAMPLE} && !" + go + " ? " + lo + " + {CHASE_SAMPLE} : " + hi + ";")
+  open(&g, "for (;;) {{")
+  open(&g, "for (int " + j + " = 0; " + j + " < {gn}; " + j + "++) {{")
+  emit(&g, rt + " " + res + "; memset(&" + res + ", 0, sizeof " + res + ");")
+  open(&g, "if (!" + on + "[" + j + "]) {{")
+  # issue: the next pass's arguments (tried code, the slot's flag), its locals' first values
+  emit(&g, "if (" + ip + " >= " + lim + " || " + ip + " >= " + failv + " || " + ip + " - " + q + " >= {W}) continue;")
+  emit(&g, bad + "[" + j + "] = 0; " + pass + "[" + j + "] = " + ip + ";")
+  let sspec = g.spec
+  let sflag = g.spec_flag + ""
+  g.spec = true
+  g.spec_flag = "&" + bad + "[" + j + "]"
+  push_scope(&g, false)
+  let cv = new_var(&g, n.name, "Int", ip, "local", false, false, n.line)
+  declare(&g, cv)
+  for i in 0..np:
+    if has_str(linv, sn[i]): continue
+    let t = ch.ptys[i]
+    if chase_link(g, t):
+      let lp = place(&g, site.args[i])
+      if not lp.ok:
+        g.spec = sspec
+        g.spec_flag = sflag
+        return chase_undo(&g)
+      emit(&g, sc[i] + " = " + lp.code + ";")
+    else:
+      let v = value(&g, site.args[i], t)
+      emit(&g, sc[i] + " = " + v.code + ";")
+  g.scopes.pop()
+  push_scope(&g, false)
+  for i in 0..sn.len:
+    let sv = new_var(&g, sn[i], st[i], sc[i], "local", i >= np, false, n.line)
+    declare(&g, sv)
+  for i in 0..ch.vnames.len:
+    let vn0 = chase_rename(&g, ch.vinit[i], ren)
+    let v = value(&g, vn0, ch.vtys[i])
+    emit(&g, sc[np + i] + " = " + v.code + ";")
+  g.scopes.pop()
+  emit(&g, on + "[" + j + "] = 1; " + live + "++; " + ip + "++;")
+  emit(&g, "if (" + bad + "[" + j + "]) goto " + res + "_end;")
+  if pf != "": emit(&g, pf)
+  emit(&g, "continue;")
+  close(&g)
+  # a step: one link of the slot's call
+  open(&g, "{{")
+  push_scope(&g, false)
+  for i in 0..sn.len:
+    let sv = new_var(&g, sn[i], st[i], sc[i], "local", i >= np, false, n.line)
+    declare(&g, sv)
+  if ch.iter:
+    let cn0 = chase_rename(&g, ch.cond, ren)
+    let c = value(&g, cn0, "Bool")
+    open(&g, "if (" + c.code + ") {{")
+    let wb0 = chase_rename(&g, ch.wbody, ren)
+    block(&g, wb0, false)
+    emit(&g, hops + "++; if (!" + bad + "[" + j + "]) {{ " + pf + "continue; }}")
+    close(&g)
+    open(&g, "else {{")
+    let rn0 = chase_rename(&g, ch.ret, ren)
+    let rv = value(&g, rn0, fret)
+    emit(&g, res + " = " + rv.code + ";")
+    close(&g)
+  else:
+    let sp0 = chase_rename(&g, ch.step, ren)
+    chase_gen(&g, sp0, sn, sc, np, fret, res, hops, bad + "[" + j + "]", pf)
+  g.scopes.pop()
+  close(&g)
+  g.spec = sspec
+  g.spec_flag = sflag
+  # done: the result into the ring, or the pass failed
+  emit(&g, res + "_end:;")
+  emit(&g, on + "[" + j + "] = 0; " + live + "--;")
+  var dropres = ""
+  if not is_copy(g, fret): dropres = " " + drop_code(g, fret, res)
+  emit(&g, "if (" + bad + "[" + j + "]) {{ if (" + pass + "[" + j + "] < " + failv + ") " + failv + " = " + pass + "[" + j + "];" + dropres + " }}")
+  emit(&g, "else {{ " + ring + "[" + pass + "[" + j + "] & {W - 1}] = " + res + "; " + rdy + "[" + pass + "[" + j + "] & {W - 1}] = 1; }}")
+  close(&g)
+  # the bodies of the passes whose calls are done, in order
+  g.call_subst[site.call.id] = ring + "[" + q + " & {W - 1}]"
+  open(&g, "while (" + q + " < " + ip + " && " + q + " < " + failv + " && " + rdy + "[" + q + " & {W - 1}]) {{")
+  emit(&g, rdy + "[" + q + " & {W - 1}] = 0;")
+  push_scope(&g, false)
+  let qv = new_var(&g, n.name, "Int", q, "local", false, false, n.line)
+  declare(&g, qv)
+  g.loops.push(Loop([], [], false))
+  block(&g, body, false)
+  g.loops.pop()
+  g.scopes.pop()
+  emit(&g, q + "++;")
+  close(&g)
+  g.call_subst.remove(site.call.id)
+  emit(&g, "if (" + live + " == 0 && (" + ip + " >= " + lim + " || " + ip + " >= " + failv + ") && (" + q + " >= " + ip + " || " + q + " >= " + failv + ")) break;")
+  close(&g)
+  close(&g)
+  restore(&g, before)
+  # (results of passes after a failure, never used)
+  if not is_copy(g, fret):
+    emit(&g, "for (int " + j + " = 0; " + j + " < {W}; " + j + "++) if (" + rdy + "[" + j + "]) {{ " + drop_code(g, fret, ring + "[" + j + "]") + " }}")
+  # the rest in the plain loop: after a failure (from it) or a sample of a small input
+  let from = tmp(&g)
+  emit(&g, "int64_t " + from + " = " + failv + " < " + ip + " ? " + failv + " : " + ip + ";")
+  push_scope(&g, false)
+  let fv = "$c" + tmp(&g)
+  let hv = "$c" + tmp(&g)
+  let fvi = new_var(&g, fv, "Int", from, "local", false, false, n.line)
+  declare(&g, fvi)
+  let hvi = new_var(&g, hv, "Int", hi, "local", false, false, n.line)
+  declare(&g, hvi)
+  var r2 = copy_node(n)
+  var e0 = synth_node(&g, "name", n.line)
+  e0.name = fv
+  var e1 = synth_node(&g, "name", n.line)
+  e1.name = hv
+  r2.kids[0] = e0
+  r2.kids[1] = e1
+  g.chase_skip[n.id] = true
+  s_range(&g, r2)
+  g.chase_skip.remove(n.id)
+  g.scopes.pop()
+  close(&g)
+  if g.rep_on and g.rep_mute == 0 and g.reports.len > 0:
+    let last = g.reports.len - 1
+    g.reports[last].notes.push(fname + "() calls run {gn} at a time, interleaved")
+  return true
+
+# (each binding of the recursive form under a new name, so none meets the loop's)
+fn chase_binds(var g: G, s: Node, var ren: {Str: Str}):
+  if s.k == "$iflet" and not (s.name in ren): ren[s.name] = "$c" + tmp(&g)
+  for k in s.kids: chase_binds(&g, k, &ren)
+
+# e with the names in ren renamed (the chase's names, bound to the slot's values while generating;
+# bindings too), with new ids
+fn chase_rename(var g: G, e: Node, ren: {Str: Str}) -> Node:
   var c = synth_node(&g, e.k, e.line)
   c.name = e.name + ""
   c.name2 = e.name2 + ""
@@ -4137,192 +4620,97 @@ fn tree_rename(var g: G, e: Node, ren: {Str: Str}) -> Node:
   c.flag = e.flag
   c.flag2 = e.flag2
   c.elif_ = e.elif_
-  if e.k == "name" and e.name in ren: c.name = ren[e.name] + ""
-  for k in e.kids: c.kids.push(tree_rename(&g, k, ren))
+  if (e.k == "name" or e.k == "$iflet") and e.name in ren: c.name = ren[e.name] + ""
+  for k in e.kids: c.kids.push(chase_rename(&g, k, ren))
   return c
 
-# The interleaved loop for each_as_range's loop n (r: its range form, ln: the list), or false when the
-# loop isn't one (see above)
-fn tree_loop(var g: G, n: Node, r: Node, ln: Str) -> Bool:
-  let body = n.kids[1]
-  if body.kids.len != 1: return false
-  let st = body.kids[0]
-  var call = blank_node()
-  var form = ""
-  var acc = ""
-  var lit = 0
-  if st.k == "assign" and st.op == "+=" and st.kids[0].k == "name" and st.kids[1].k == "call":
-    form = "sum"
-    acc = st.kids[0].name + ""
-    call = copy_node(st.kids[1])
-  elif st.k == "if" and not st.flag2 and st.kids.len == 2 and st.kids[0].k == "call" and st.kids[1].kids.len == 1:
-    let a = st.kids[1].kids[0]
-    if a.k != "assign" or a.op != "+=" or a.kids[0].k != "name" or a.kids[1].k != "int" or a.kids[1].big: return false
-    form = "count"
-    acc = a.kids[0].name + ""
-    lit = a.kids[1].ival
-    call = copy_node(st.kids[0])
-  else: return false
-  if call.kids[0].k != "name": return false
-  let fname = call.kids[0].name + ""
-  if not (fname in g.tree_fns) or lookup(g, fname) >= 0: return false
-  let fret = g.fns[fname].ret + ""
-  var pnames: [Str] = []
-  var ptys: [Str] = []
-  for pa in g.fns[fname].params:
-    pnames.push(pa.name + "")
-    ptys.push(pa.ty + "")
-  if (form == "sum" and fret != "Int") or (form == "count" and fret != "Bool"): return false
-  let av = lookup(g, acc)
-  if av < 0 or g.vars[av].ty != "Int" or not g.vars[av].mutable: return false
-  if call.kids.len != pnames.len + 1: return false
-  let sh = tree_shape(g, g.tree_fns[fname], fname)
-  if not sh.ok: return false
-  # the arguments: the tree a variable, the others the element, a variable or a literal
-  for i in 0..pnames.len:
-    let a = call.kids[i + 1]
-    if a.flag or a.kids.len != 1: return false
-    let x = a.kids[0]
-    if i == sh.tp:
-      if x.k != "name" or x.name == acc or x.name == n.name: return false
-      let rv = lookup(g, x.name)
-      if rv < 0 or g.vars[rv].ty != ptys[i]: return false
-    elif x.k == "name":
-      if x.name == acc: return false
-      if x.name == n.name:
-        if ptys[i] != "Int": return false
-      elif lookup(g, x.name) < 0: return false
-    elif not (x.k == "int" or x.k == "float" or x.k == "bool"): return false
-  let tty = ptys[sh.tp] + ""
-  let nty = tty[0..tty.len - 1]
-  let ct_t = ct(g, tty)
-  let lv = var_lv(g, lookup(g, ln))
-  let accl = var_lv(g, av)
-  open(&g, "{{   /* " + fname + "(): {TREE_G} searches at a time (tree_loop) */")
-  let bad = tmp(&g)
-  let acc0 = tmp(&g)
-  let root = tmp(&g)
-  let cur = tmp(&g)
-  let kp = tmp(&g)
-  let on = tmp(&g)
-  let nx = tmp(&g)
-  let nn = tmp(&g)
-  let live = tmp(&g)
-  let j = tmp(&g)
-  let tc = tmp(&g)
-  let res = tmp(&g)
-  emit(&g, "uint64_t " + bad + " = 0; int64_t " + acc0 + " = " + accl + ";")
-  # (read where they are, as a call borrows them)
-  let rp = place(&g, call.kids[sh.tp + 1].kids[0])
-  read_check(g, rp, n.line)
-  emit(&g, ct_t + " " + root + " = " + rp.code + ";")
-  # (the search's names, renamed so they can't meet the loop's, bound to the slot's values)
-  var ren: {Str: Str} = {}
-  var binds: [Str] = []
-  var btys: [Str] = []
-  var bcs: [Str] = []
-  for i in 0..pnames.len:
-    if i == sh.tp: continue
-    let pn = pnames[i] + ""
-    let x = call.kids[i + 1].kids[0]
-    let nm = "$il" + tmp(&g)
-    ren[pn] = nm
-    binds.push(nm)
-    btys.push(ptys[i] + "")
-    if x.k == "name" and x.name == n.name: bcs.push(kp + "[" + j + "]")
-    else:
-      let iv = tmp(&g)
-      let xc = value(&g, x, ptys[i])
-      emit(&g, ct(g, ptys[i]) + " " + iv + " = " + xc.code + ";")
-      bcs.push(iv)
-  let nb = "$il" + tmp(&g)
-  ren[sh.bind] = nb
-  let lim = tmp(&g)
-  let hops = tmp(&g)
-  let ph = tmp(&g)
-  let from = tmp(&g)
-  emit(&g, ct_t + " " + cur + "[{TREE_G}]; int64_t " + kp + "[{TREE_G}]; bool " + on + "[{TREE_G}];")
-  emit(&g, "int64_t " + nx + " = 0, " + nn + " = (" + lv + ").len, " + lim + " = 0, " + hops + " = 0; int " + live + " = 0;")
-  # (the first TREE_SAMPLE searches, interleaved, also count their hops: a tree they cross in fewer
-  # than TREE_HOPS each is mostly in cache, where the plain loop is faster, so it does the rest)
-  open(&g, "for (int " + ph + " = 0; " + ph + " < 2 && !" + bad + "; " + ph + "++) {{")
-  emit(&g, "if (" + ph + " == 1 && (" + hops + " < (int64_t){TREE_HOPS} * " + nx + " || " + nx + " >= " + nn + ")) break;")
-  emit(&g, lim + " = " + ph + " == 0 && " + nn + " > {TREE_SAMPLE} ? {TREE_SAMPLE} : " + nn + ";")
-  emit(&g, "for (int " + j + " = 0; " + j + " < {TREE_G}; " + j + "++) {{ " + on + "[" + j + "] = " + nx + " < " + lim + "; if (" + on + "[" + j + "]) {{ " + cur + "[" + j + "] = " + root + "; " + kp + "[" + j + "] = (" + lv + ").data[" + nx + "++]; " + live + "++; }} }}")
-  open(&g, "while (" + live + " > 0 && !" + bad + ") {{")
-  open(&g, "for (int " + j + " = 0; " + j + " < {TREE_G}; " + j + "++) {{")
-  emit(&g, "if (!" + on + "[" + j + "]) continue;")
-  emit(&g, ct_t + " " + tc + " = " + cur + "[" + j + "]; " + ct(g, fret) + " " + res + ";")
-  push_scope(&g, false)
-  for i in 0..binds.len:
-    let bv = new_var(&g, binds[i], btys[i], bcs[i], "local", false, false, n.line)
-    declare(&g, bv)
-  let sspec = g.spec
-  let sflag = g.spec_flag + ""
-  g.spec = true
-  g.spec_flag = "&" + bad
-  open(&g, "if (" + tc + ") {{")
-  push_scope(&g, false)
-  let nv = new_var(&g, nb, nty, tc, "ref", false, true, n.line)
-  declare(&g, nv)
-  let sb = tree_rename(&g, sh.body, ren)
-  tree_gen(&g, sb, fname, sh.tp, cur + "[" + j + "]", res, tty, fret, hops)
-  g.scopes.pop()
-  close(&g)
-  open(&g, "else {{")
-  let e0n = tree_rename(&g, sh.e0, ren)
-  let e0 = value(&g, e0n, fret)
-  emit(&g, res + " = " + e0.code + ";")
-  close(&g)
-  g.spec = sspec
-  g.spec_flag = sflag
-  g.scopes.pop()
-  if form == "sum": emit(&g, accl + " = vu_vf_add(" + accl + ", " + res + ", &" + bad + ");")
-  else: emit(&g, "if (" + res + ") " + accl + " = vu_vf_add(" + accl + ", {lit}, &" + bad + ");")
-  emit(&g, "if (" + nx + " < " + lim + ") {{ " + cur + "[" + j + "] = " + root + "; " + kp + "[" + j + "] = (" + lv + ").data[" + nx + "++]; }} else {{ " + on + "[" + j + "] = 0; " + live + "--; }}")
-  close(&g)
-  close(&g)
-  close(&g)
-  # (the plain loop does the rest after a sample of a small tree, and all of it after a failure: from
-  # the start, so it stops where it always would)
-  emit(&g, "int64_t " + from + " = " + nx + ";")
-  emit(&g, "if (" + bad + ") {{ " + accl + " = " + acc0 + "; " + from + " = 0; }}")
-  open(&g, "if (" + from + " < " + nn + ") {{")
-  push_scope(&g, false)
-  let fv = "$il" + tmp(&g)
-  let fvi = new_var(&g, fv, "Int", from, "local", false, false, n.line)
-  declare(&g, fvi)
-  var r2 = copy_node(r)
-  var st0 = synth_node(&g, "name", n.line)
-  st0.name = fv
-  r2.kids[0] = st0
-  s_range(&g, r2)
-  g.scopes.pop()
-  close(&g)
-  close(&g)
-  if g.rep_on and g.rep_mute == 0 and g.reports.len > 0:
-    let last = g.reports.len - 1
-    g.reports[last].notes.push(fname + "() searches run {TREE_G} at a time, interleaved")
-  return true
+fn chase_undo(var g: G) -> Bool:
+  err(g, 0, "internal error: chase_loop gave up after starting")
+  return false
 
-# A branch of the search: a descent moves the slot to the child and goes on to the next slot; a value
-# is the search's result
-fn tree_gen(var g: G, st: Node, f: Str, tp: Int, slot: Str, res: Str, tty: Str, rty: Str, hops: Str):
-  if st.k == "return":
-    let e = st.kids[0]
-    if e.k == "call" and e.kids[0].k == "name" and e.kids[0].name == f:
-      let d = place(&g, e.kids[tp + 1].kids[0])
-      emit(&g, slot + " = " + d.code + "; __builtin_prefetch(" + slot + "); " + hops + "++; continue;")
-      return
-    let v = value(&g, e, rty)
+# What the next link reads first, to fetch: a link's node, and list[i] for each list parameter read at
+# an index that is just a state variable
+fn chase_prefetches(g: G, ch: Chase, ren: {Str: Str}, sn: [Str], sc: [Str], lists: [Str], linv: [Str]) -> Str:
+  var out = ""
+  var pairs: [Str] = []
+  if ch.iter:
+    chase_ipairs(ch.cond, &pairs)
+    chase_ipairs(ch.wbody, &pairs)
+  else: chase_ipairs(ch.step, &pairs)
+  for i in 0..sn.len:
+    var orig = ""
+    for k, v in ren:
+      if v == sn[i]: orig = k + ""
+    if i < ch.ptys.len and chase_link(g, ch.ptys[i]): out += "__builtin_prefetch(" + sc[i] + "); "
+    for pr in pairs:
+      let ws = pr.split("|")
+      if ws[1] != orig: continue
+      # (the list's place, when it's one of the parameters read once)
+      for li in 0..linv.len:
+        var lo = ""
+        for k, v in ren:
+          if v == linv[li]: lo = k + ""
+        if lo == ws[0]: out += "__builtin_prefetch(&" + lists[li] + "->data[" + sc[i] + "]); "
+  return out
+
+# "list|index" for each list[index] in e with both names
+fn chase_ipairs(e: Node, var out: [Str]):
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[1].k == "name":
+    let p = e.kids[0].name + "|" + e.kids[1].name
+    if not has_str(out, p): out.push(p)
+  for k in e.kids: chase_ipairs(k, &out)
+
+# (recursive) a step: $cont gives the slot its new state and goes on to the next slot; $done is the
+# call's result
+fn chase_gen(var g: G, s: Node, sn: [Str], sc: [Str], np: Int, rty: Str, res: Str, hops: Str, flag: Str, pf: Str):
+  if s.k == "$cont":
+    var ts: [Str] = []
+    for i in 0..np:
+      let t = tmp(&g)
+      let ty = g.vars[lookup(g, sn[i])].ty + ""
+      if s.kids[i].k == "name" and s.kids[i].name == sn[i]: ts.push("")   # (unchanged)
+      elif chase_scalar(ty):
+        let v = value(&g, s.kids[i], ty)
+        emit(&g, ct(g, ty) + " " + t + " = " + v.code + ";")
+        ts.push(t + "")
+      elif chase_link(g, ty):
+        let p = place(&g, s.kids[i])
+        if p.ok: emit(&g, ct(g, ty) + " " + t + " = " + p.code + ";")
+        else:
+          let v = value(&g, s.kids[i], ty)
+          emit(&g, ct(g, ty) + " " + t + " = " + v.code + ";")
+        ts.push(t + "")
+      else: ts.push("")
+    for i in 0..np:
+      if ts[i] != "": emit(&g, sc[i] + " = " + ts[i] + ";")
+    emit(&g, hops + "++; if (!" + flag + ") {{ " + pf + "continue; }}")
+    return
+  if s.k == "$done":
+    let v = value(&g, s.kids[0], rty)
     emit(&g, res + " = " + v.code + ";")
     return
-  let c = value(&g, st.kids[0], "Bool")
+  if s.k == "$iflet":
+    let lv = lookup(g, s.kids[0].name)
+    let lt = g.vars[lv].ty + ""
+    let bn = tmp(&g)
+    emit(&g, ct(g, lt) + " " + bn + " = " + var_lv(g, lv) + ";")
+    open(&g, "if (" + bn + ") {{")
+    push_scope(&g, false)
+    let bv = new_var(&g, s.name, lt[0..lt.len - 1], bn, "ref", false, true, s.line)
+    declare(&g, bv)
+    chase_gen(&g, s.kids[1], sn, sc, np, rty, res, hops, flag, pf)
+    g.scopes.pop()
+    close(&g)
+    open(&g, "else {{")
+    chase_gen(&g, s.kids[2], sn, sc, np, rty, res, hops, flag, pf)
+    close(&g)
+    return
+  let c = value(&g, s.kids[0], "Bool")
   open(&g, "if (" + c.code + ") {{")
-  tree_gen(&g, st.kids[1].kids[0], f, tp, slot, res, tty, rty, hops)
+  chase_gen(&g, s.kids[1], sn, sc, np, rty, res, hops, flag, pf)
   close(&g)
   open(&g, "else {{")
-  tree_gen(&g, st.kids[2].kids[0], f, tp, slot, res, tty, rty, hops)
+  chase_gen(&g, s.kids[2], sn, sc, np, rty, res, hops, flag, pf)
   close(&g)
 
 # ---- lookups fetched ahead
@@ -4402,6 +4790,773 @@ fn emit_prefetch(var g: G, spec: Str):
       emit(&g, "vu_mpf_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", (" + xs + ").data, " + i + " + {PF_AHEAD}, " + n + ");")
       rep_note(&g, "lookups in " + ws[j] + " fetched {PF_AHEAD} keys ahead")
     j += 2
+
+# ---- gathers fetched ahead
+# A loop that reads a list at an index it read from another list (s += xs[idx[i]], items[ids[i]].price,
+# a graph's adj[frontier[i]]) waits on a cache miss whose address the core learns only from the
+# index's own load. An out-of-order core overlaps a few such passes by itself, but not past a body
+# of any size or an inner loop: then each pass waits for its miss. Every such index is known ahead,
+# though: idx[i + D] is in the list already. So each pass starts fetching the element the pass D
+# ahead will read (VU_GPF in rt/runtime.c): xs.data + idx[i + D], made as an integer and handed to a
+# prefetch, which never faults. In a list of lists, the inner list's header is a miss of its own and
+# its elements another, so the pass fetches adj[frontier[i + 3D]]'s header, the first elements of
+# adj[frontier[i + 2D]] (whose header is in cache by then), and, for an inner loop over them that
+# reads seen[w], the seen elements of up to 8 of adj[frontier[i + D]]'s (whose elements are).
+#
+# Nothing the loop does changes: the prefetches read only an index list's element (when it lies in
+# the list) and a list's header (when the index lies in its list of lists), all as they are on that
+# pass, and nothing they compute is used. Checks, panics and their order are the loop's own. The
+# lists must be variables or their struct fields that the body names only to read or write elements
+# and read lengths (no method, no call, no assignment of the whole), so the lists are the same on
+# every pass; the index forms are ys[i], ys[i].f (i the counter, f an Int field), or a name bound to
+# one of those by a let at the top of the body (each_as_range's `let x = xs[$x]`), and x.f.
+#
+# Small lists lose: a list in cache gains nothing, and the prefetch costs a few instructions a pass
+# (15-20% on a 100,000-element gather on M1). So a flag set before the loop says whether the list
+# takes at least VU_GPF_BYTES (4 MB; a list of lists VU_GPF_LBYTES, 256 KB, counting a line for each
+# inner list); a pass prefetches only when it is set. Measured: bench/gather/NOTES.md.
+const GPF_SITES = 4
+
+type GPlan:
+  xs: [Str]      # each site: the list read (C)
+  ix: [Str]      # the index it's read at, C with #AT# for the counter's value
+  off: [Str]     # the offset of the field read in the element ("0")
+  kind: [Int]    # 0: an element, 1: a [Bool] kept as bits, 2: a list in a list of lists
+  what: [Str]    # the list as written (for vu check --checks)
+  zs: [Str]      # kind 2: a list an inner loop over the inner list reads at each element ("" if none)
+  zbits: [Bool]  # ... kept as bits
+
+# Whether e is a variable or a chain of struct fields from one (xs, p.xs, a.b.xs)
+fn gpf_chain(e: Node) -> Bool:
+  if e.k == "name": return true
+  return e.k == "field" and e.kids.len == 1 and gpf_chain(e.kids[0])
+
+# The C of such a chain ("" when it isn't one through structs), and its type
+fn gpf_path(g: G, e: Node) -> Str:
+  if e.k == "name":
+    let v = lookup(g, e.name)
+    if v < 0: return ""
+    return var_lv(g, v)
+  if e.k == "field" and e.kids.len == 1:
+    let b = gpf_path(g, e.kids[0])
+    if b == "" or tkind(g, gpf_ty(g, e.kids[0])) != "struct": return ""
+    return b + "." + cf(e.name)
+  return ""
+
+fn gpf_ty(g: G, e: Node) -> Str:
+  if e.k == "name":
+    let v = lookup(g, e.name)
+    if v < 0: return ""
+    return g.vars[v].ty + ""
+  if e.k == "field" and e.kids.len == 1:
+    let bt = gpf_ty(g, e.kids[0])
+    if bt == "" or tkind(g, bt) != "struct": return ""
+    return struct_field(g, bt, e.name)
+  return ""
+
+# The names e uses other than as a list whose elements it reads or writes or whose length it reads
+# (bad); a body with a closure, a nested function, a task, a match or a select gives up (stop)
+fn gpf_uses(e: Node, var bad: {Str: Bool}, var stop: Bool):
+  let k = e.k
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "match" or k == "select" or (k == "range" and e.is_par):
+    stop = true
+    return
+  if (k == "index" or k == "uindex") and e.kids.len == 2 and gpf_chain(e.kids[0]):
+    gpf_uses(e.kids[1], &bad, &stop)
+    return
+  if k == "field" and e.name == "len" and e.kids.len == 1 and gpf_chain(e.kids[0]): return
+  if k == "call" and e.kids.len > 0 and e.kids[0].k == "field":
+    let rn = root_name_node(e.kids[0].kids[0])
+    if rn != "": bad[rn] = true
+  if k == "name": bad[e.name] = true
+  for x in e.kids: gpf_uses(x, &bad, &stop)
+
+# How many times each name is declared in e
+fn gpf_decls(e: Node, var d: {Str: Int}):
+  let k = e.k
+  if k == "let" or k == "range" or k == "each" or (k == "if" and e.flag2): d[e.name] = d.get(e.name, 0) + 1
+  if k == "each" and e.name2 != "": d[e.name2] = d.get(e.name2, 0) + 1
+  for x in e.kids: gpf_decls(x, &d)
+
+# ys[i] (or the unchecked read the struct-of-arrays rewrite makes), i the counter
+fn gpf_row(e: Node, cnt: Str) -> Bool:
+  return (e.k == "index" or e.k == "uindex") and e.kids.len == 2 and e.kids[1].k == "name" and e.kids[1].name == cnt and gpf_chain(e.kids[0])
+
+# The C reading index e D passes ahead (#AT# for the counter's value then), "" if e isn't one of the
+# forms: ys[i] of a [Int], ys[i].f of a list of structs with an Int field f, a let's name for one
+fn gpf_ix(g: G, e: Node, cnt: Str, lets: {Str: Node}, bad: {Str: Bool}) -> Str:
+  if e.k == "name" and e.name in lets: return gpf_ix(g, lets[e.name], cnt, lets, bad)
+  if gpf_row(e, cnt):
+    let y = e.kids[0]
+    if root_name_node(y) in bad: return ""
+    let yc = gpf_path(g, y)
+    let yt = gpf_ty(g, y)
+    if yc == "" or tkind(g, yt) != "list" or inner_of(yt) != "Int": return ""
+    return "VU_GPF_IX(" + yc + ", #AT#)"
+  if e.k == "field" and e.kids.len == 1:
+    let b = e.kids[0]
+    if b.k == "name" and b.name in lets: return gpf_ixf(g, lets[b.name], e.name, cnt, bad)
+    return gpf_ixf(g, b, e.name, cnt, bad)
+  return ""
+
+fn gpf_ixf(g: G, b: Node, f: Str, cnt: Str, bad: {Str: Bool}) -> Str:
+  if not gpf_row(b, cnt): return ""
+  let y = b.kids[0]
+  if root_name_node(y) in bad: return ""
+  let yc = gpf_path(g, y)
+  let yt = gpf_ty(g, y)
+  if yc == "" or tkind(g, yt) != "list": return ""
+  let et = inner_of(yt)
+  if tkind(g, et) != "struct" or struct_field(g, et, f) != "Int": return ""
+  return "VU_GPF_IXF(" + yc + ", #AT#, " + cf(f) + ")"
+
+# xs[e] (ix) as a site, if it is one: its number in p, or -1
+fn gpf_site(g: G, ix: Node, fld: Str, cnt: Str, lets: {Str: Node}, bad: {Str: Bool}, var p: GPlan) -> Int:
+  if ix.kids.len != 2: return -1
+  let x = ix.kids[0]
+  if not gpf_chain(x) or root_name_node(x) in bad: return -1
+  let t = gpf_ix(g, ix.kids[1], cnt, lets, bad)
+  if t == "": return -1
+  let xc = gpf_path(g, x)
+  let xt = gpf_ty(g, x)
+  if xc == "" or tkind(g, xt) != "list": return -1
+  let et = inner_of(xt)
+  var kind = 0
+  var off = "0"
+  if x.k == "name" and g.vars[lookup(g, x.name)].bits: kind = 1
+  elif tkind(g, et) == "list": kind = 2
+  elif fld != "" and tkind(g, et) == "struct" and struct_field(g, et, fld) != "": off = "VU_GPF_OFF(" + xc + ", " + cf(fld) + ")"
+  for i in 0..p.xs.len:
+    if p.xs[i] == xc and p.ix[i] == t and p.off[i] == off: return i
+  if p.xs.len >= GPF_SITES: return -1
+  p.xs.push(xc)
+  p.ix.push(t)
+  p.off.push(off)
+  p.kind.push(kind)
+  p.what.push(node_desc(x))
+  p.zs.push("")
+  p.zbits.push(false)
+  return p.xs.len - 1
+
+# The sites in e (fld: the field read of the element, when e is the base of one)
+fn gpf_walk(g: G, e: Node, fld: Str, cnt: Str, lets: {Str: Node}, bad: {Str: Bool}, d: {Str: Int}, var p: GPlan):
+  if e.k == "each" and e.kids.len == 2 and e.kids[0].k == "index":
+    let s = gpf_site(g, e.kids[0], "", cnt, lets, bad, &p)
+    if s < 0: gpf_walk(g, e.kids[0], "", cnt, lets, bad, d, &p)
+    elif p.kind[s] == 2 and p.zs[s] == "" and d.get(e.name, 0) == 1:
+      # (an inner loop over the inner list, reading zs[w] for its elements w: those fetched too)
+      let it = inner_of(inner_of(gpf_ty(g, e.kids[0].kids[0])))
+      if it == "Int": gpf_inner(g, e.kids[1], e.name, bad, &p, s)
+    gpf_walk(g, e.kids[1], "", cnt, lets, bad, d, &p)
+    return
+  if e.k == "field" and e.kids.len == 1 and e.kids[0].k == "index":
+    if gpf_site(g, e.kids[0], e.name, cnt, lets, bad, &p) >= 0: return
+  if e.k == "index":
+    if gpf_site(g, e, "", cnt, lets, bad, &p) >= 0: return
+  for x in e.kids: gpf_walk(g, x, "", cnt, lets, bad, d, &p)
+
+# the first zs[w] in an inner loop's body e (w its variable), as site s's third stage
+fn gpf_inner(g: G, e: Node, w: Str, bad: {Str: Bool}, var p: GPlan, s: Int):
+  if p.zs[s] != "": return
+  if e.k == "index" and e.kids.len == 2 and e.kids[1].k == "name" and e.kids[1].name == w and gpf_chain(e.kids[0]) and not (root_name_node(e.kids[0]) in bad):
+    let zc = gpf_path(g, e.kids[0])
+    let zt = gpf_ty(g, e.kids[0])
+    if zc != "" and tkind(g, zt) == "list":
+      p.zs[s] = zc
+      p.zbits[s] = e.kids[0].k == "name" and g.vars[lookup(g, e.kids[0].name)].bits
+      return
+  for x in e.kids: gpf_inner(g, x, w, bad, &p, s)
+
+# A pass's work, roughly: nodes, an inner loop's counted 8 times
+fn gpf_cost(e: Node) -> Int:
+  var c = 1
+  for x in e.kids:
+    c += gpf_cost(x)
+    if c > 4096: return 4096
+  if e.k == "each" or e.k == "while" or e.k == "range": c = c * 8
+  if c > 4096: return 4096
+  return c
+
+# Before range loop n (counter cn, step 1) is generated: its gathers' flags, and the prefetches its
+# first statement is preceded by (g.gpf_pre)
+fn gpf_plan(var g: G, n: Node, cn: Str):
+  let body = n.kids[n.kids.len - 1]
+  if body.kids.len == 0: return
+  var bad: {Str: Bool} = {}
+  var stop = false
+  gpf_uses(body, &bad, &stop)
+  if stop: return
+  var d: {Str: Int} = {}
+  gpf_decls(body, &d)
+  var lets: {Str: Node} = {}
+  for st in body.kids:
+    if st.k == "let" and not st.flag and st.kids.len == 1 and d.get(st.name, 0) == 1 and gpf_row(st.kids[0], n.name) and not (root_name_node(st.kids[0].kids[0]) in bad):
+      lets[st.name] = copy_node(st.kids[0])
+  var p = GPlan([], [], [], [], [], [], [])
+  gpf_walk(g, body, "", n.name, lets, bad, d, &p)
+  if p.xs.len == 0: return
+  # The distance: a miss (about 100 ns) over a pass's time, which grows with the body (cost, about
+  # its nodes). Measured on M1 (bench/gather/NOTES.md): a small body wants 64 (32 lost 7%, 16 33%,
+  # 128 no better), a body of 50 to 200 instructions anything from 16 to 128; so 64 down to 32. A
+  # list of lists' stages: 8 apart for a breadth-first search (cost about 190: 4 lost 7%, 2 40%,
+  # 16 5%), more for a smaller body. An element bigger than a line gets a prefetch for each field
+  # read (gpf_site); with two such fields no distance from 16 to 128 gained (g2w.vu), so the
+  # element's size doesn't change the distance.
+  let cost = gpf_cost(body)
+  let dist = max(32, min(64, 4096 / cost))
+  # (a list of lists: three stages, each this far apart)
+  let dl = max(4, min(16, 1536 / cost))
+  var flags: {Str: Str} = {}
+  var out: [Str] = []
+  for i in 0..p.xs.len:
+    let xc = p.xs[i]
+    let kind = p.kind[i]
+    let key = "{kind} " + xc
+    if not (key in flags):
+      let f = tmp(&g)
+      var big = "VU_GPF_BIG("
+      if kind == 1: big = "VU_GPF_BIGB("
+      if kind == 2: big = "VU_GPF_BIGL("
+      emit(&g, "bool " + f + " = " + big + xc + ");")
+      flags[key] = f
+    let f = flags[key] + ""
+    if kind == 0:
+      out.push("if (" + f + ") VU_GPF(" + xc + ", " + p.ix[i].replace("#AT#", cn + " + VU_GPF_D({dist})") + ", " + p.off[i] + ");")
+      rep_note(&g, "reads of " + p.what[i] + "[...] fetched {dist} passes ahead")
+    elif kind == 1:
+      out.push("if (" + f + ") VU_GPF_B(" + xc + ", " + p.ix[i].replace("#AT#", cn + " + VU_GPF_D({dist})") + ");")
+      rep_note(&g, "reads of " + p.what[i] + "[...] fetched {dist} passes ahead")
+    else:
+      var s = "if (" + f + ") {{ VU_GPF(" + xc + ", " + p.ix[i].replace("#AT#", cn + " + 3 * VU_GPF_DL({dl})") + ", 0); VU_GPF_L(" + xc + ", " + p.ix[i].replace("#AT#", cn + " + 2 * VU_GPF_DL({dl})") + ");"
+      if p.zs[i] != "":
+        let zc = p.zs[i]
+        let zkey = "z " + zc
+        if not (zkey in flags):
+          let zf = tmp(&g)
+          var zbig = "VU_GPF_BIG("
+          if p.zbits[i]: zbig = "VU_GPF_BIGB("
+          emit(&g, "bool " + zf + " = " + zbig + zc + ");")
+          flags[zkey] = zf
+        var l3 = "VU_GPF_L3("
+        if p.zbits[i]: l3 = "VU_GPF_L3B("
+        s += " if (" + flags[zkey] + ") " + l3 + xc + ", " + p.ix[i].replace("#AT#", cn + " + VU_GPF_DL({dl})") + ", " + zc + ");"
+      out.push(s + " }}")
+      rep_note(&g, "lists in " + p.what[i] + " fetched {dl}, {2 * dl} and {3 * dl} passes ahead")
+  g.gpf_pre[body.kids[0].id] = join(out, " ")
+
+# ---- Str-key lookups fetched ahead, in stages
+# A loop over a list of Strs whose body looks each element k up in a big map with Str keys (m[k],
+# k in m, m.get(k, d), and also m[k] = v, m[k] += v, m[k] = m.get(k, d) + v: a word count) waits for
+# three cache misses in a row on every pass: the index slot, the entry, the stored key's bytes, each
+# address known only from the one before (rt/map_sc.c, vu_spf). So it runs three stages ahead of
+# its lookups, each a hint that can't fault: the hash and the slot of the key 3 * VU_SPF_D ahead, the
+# entry of the key 2 * D ahead, the key bytes of the key D ahead; and each lookup takes the hash its
+# stage computed (vu_spfh: only when the key is the pass's element and the map still hashes the same
+# way). The loop's passes run as before, in order, with the same lookups, so this holds for any body.
+# Made only where it helps: m a variable the body names nowhere else (it may add to m, through those
+# assignments: the stages read m's header again on every pass), at most two maps, in a loop not
+# inside another loop of its function, and only while m's index and entries take at least
+# VU_PF_BYTES: two copies of the loop, the plain one first; when the body adds to m, it checks every
+# 4,096 passes whether m has grown that big and goes on in the other copy from that pass.
+fn each_str_pf(var g: G, n: Node) -> Bool:
+  if n.flag or n.name2 != "" or n.kids.len != 2 or n.kids[0].k != "name" or g.par_on: return false
+  if g.loops.len > 0 or g.vdepth >= VMAX_DEPTH: return false
+  let lv = lookup(g, n.kids[0].name)
+  if lv < 0 or g.vars[lv].ty != "[Str]": return false
+  if spf_closure(n.kids[1]): return false
+  var found: [Str] = []
+  var writes: {Str: Bool} = {}
+  var other: {Str: Bool} = {}
+  spf_scan(n.kids[1], n.name, &found, &writes, &other, false)
+  var maps: [Int] = []
+  var names: [Str] = []
+  var adds = false
+  for m in found:
+    if has_str(names, m) or m in other or names.len >= 2: continue
+    let v = lookup(g, m)
+    if v < 0 or tkind(g, g.vars[v].ty) != "map" or map_key(g.vars[v].ty) != "Str": continue
+    maps.push(v)
+    names.push(m + "")
+    if m in writes: adds = true
+  if maps.len == 0: return false
+  let pushed = rep_enter(&g, n.line, "for " + n.name + " in ...")
+  open(&g, "{{")
+  push_scope(&g, false)
+  let r = place(&g, n.kids[0])
+  read_check(g, r, n.line)
+  let root = r.root
+  let lp = tmp(&g)
+  let ln = tmp(&g)
+  emit(&g, ct(g, "[Str]") + " *" + lp + " = &" + r.code + "; int64_t " + ln + " = " + lp + "->len;")
+  var bigs: [Str] = []
+  for v in maps: bigs.push("vu_mpf_big_" + mg(g, g.vars[v].ty) + "(&" + var_lv(g, v) + ")")
+  let big = tmp(&g)
+  let st = tmp(&g)
+  emit(&g, "bool " + big + " = " + join(bigs, " || ") + "; int64_t " + st + " = 0;")
+  let before = snapshot(g)
+  # the plain copy. When the body adds to a map, it runs 4,096 passes at a time, and between them,
+  # once a map has grown big, the other copy goes on from that pass (a break in the body leaves the
+  # pass short of the chunk's end; a test on every pass instead cost small maps' loops 3 instructions)
+  open(&g, "if (!" + big + ") {{")
+  let ix1 = tmp(&g)
+  if adds:
+    let lim = tmp(&g)
+    open(&g, "for (int64_t " + ix1 + " = 0;;) {{")
+    emit(&g, "int64_t " + lim + " = " + ln + " - " + ix1 + " > 4096 ? " + ix1 + " + 4096 : " + ln + ";")
+    str_pf_copy(&g, n, lp, root, ix1, "for (; " + ix1 + " < " + lim + "; " + ix1 + "++) {{", [])
+    emit(&g, "if (" + ix1 + " < " + lim + " || " + ix1 + " >= " + ln + ") break;")
+    emit(&g, "if (" + join(bigs, " || ") + ") {{ " + st + " = " + ix1 + "; " + big + " = true; break; }}")
+    close(&g)
+  else: str_pf_copy(&g, n, lp, root, ix1, "for (int64_t " + ix1 + " = 0; " + ix1 + " < " + ln + "; " + ix1 + "++) {{", [])
+  close(&g)
+  restore(&g, before)
+  # the copy that fetches ahead: each map through a pointer the C compiler can't see through, as in
+  # each_as_range, and its lookups renamed to the twins that take the stages' hash
+  open(&g, "if (" + big + ") {{")
+  # (and the pass it starts from, too: else clang works out that copy's st + 8, st + 16... in the
+  # plain copy's every pass, from its counter, spilling them: 16 more instructions a pass)
+  emit(&g, "__asm__(\"\" : \"+r\"(" + st + "));")
+  var saved: [Str] = []
+  var ptrs: [Bool] = []
+  var rings: [Str] = []
+  var steps: [Str] = []
+  for v in maps:
+    let pm = tmp(&g)
+    let rg = tmp(&g)
+    let mt = mg(g, g.vars[v].ty)
+    emit(&g, ct(g, g.vars[v].ty) + " *" + pm + " = &" + var_lv(g, v) + "; __asm__(\"\" : \"+r\"(" + pm + ")); vu_spf " + rg + "; vu_spf0_" + mt + "(" + pm + ", &" + rg + ", " + lp + "->data, " + st + ", " + ln + ");")
+    steps.push("vu_spf_" + mt + "(" + pm + ", &" + rg + ", " + lp + "->data, @I@, " + ln + ");")
+    rings.push(rg)
+    saved.push(g.vars[v].cname + "")
+    ptrs.push(g.vars[v].ptr)
+    g.vars[v].cname = pm
+    g.vars[v].ptr = true
+  let l0 = g.lines.len
+  g.rep_mute += 1
+  let ix = tmp(&g)
+  str_pf_copy(&g, n, lp, root, ix, "for (int64_t " + ix + " = " + st + "; " + ix + " < " + ln + "; " + ix + "++) {{", steps)
+  g.rep_mute -= 1
+  for i in 0..maps.len:
+    g.vars[maps[i]].cname = saved[i] + ""
+    g.vars[maps[i]].ptr = ptrs[i]
+  for i in 0..maps.len:
+    let mt = mg(g, g.vars[maps[i]].ty)
+    let extra = "&" + rings[i] + ", " + lp + "->data, " + ix + ", "
+    for j in l0..g.lines.len:
+      if g.lines[j].find("_" + mt + "(") < 0: continue
+      var t = g.lines[j] + ""
+      for f in ["mfind", "mfindv", "mget", "mhas", "mgetor", "mslot", "mset", "mtake"]:
+        t = t.replace("vu_" + f + "_" + mt + "(", "vu_" + f + "p_" + mt + "(" + extra)
+      g.lines[j] = t
+  close(&g)
+  let sc = g.scopes.pop()
+  emit_drops_scope(&g, sc)
+  close(&g)
+  for m in names: rep_note(&g, "lookups in " + m + " fetched ahead in 3 stages")
+  rep_leave(&g, pushed)
+  return true
+
+# One copy of the loop for each_str_pf: the C for (head) over the pass ix, with pre's lines (@I@
+# the pass) first in each pass
+fn str_pf_copy(var g: G, n: Node, lp: Str, root: Int, ix: Str, head: Str, pre: [Str]):
+  let before = snapshot(g)
+  open(&g, head)
+  for p in pre: emit(&g, p.replace("@I@", ix))
+  if root >= 0: g.vars[root].frozen.push(Frz("read", n.line))
+  g.loops.push(Loop([], [], false))
+  push_scope(&g, true)
+  let vc = var_cname(&g, n.name)
+  let vv = new_var(&g, n.name, "Str", vc, "ref", false, true, n.line)
+  declare(&g, vv)
+  emit(&g, "vu_str *" + vc + " = &" + lp + "->data[" + ix + "];")
+  let div = run_block(&g, n.kids[1])
+  let lpi = g.loops.pop()
+  if root >= 0: g.vars[root].frozen.pop()
+  close(&g)
+  let ends = ends_of(g, div, lpi.cont)
+  loop_check(&g, before, ends)
+  var ms: [Snap] = []
+  ms.push(snap_copy(before))
+  for s in lpi.brk: ms.push(snap_copy(s))
+  merge(&g, ms)
+
+# whether e holds a closure, a nested function or a task (code the loop's C doesn't hold)
+fn spf_closure(e: Node) -> Bool:
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn": return true
+  for x in e.kids:
+    if spf_closure(x): return true
+  return false
+
+# pf_scan for each_str_pf: also m[k] = v and m[k] op= v (writes)
+fn spf_scan(e: Node, k: Str, var found: [Str], var writes: {Str: Bool}, var other: {Str: Bool}, all: Bool):
+  if not all:
+    if e.k == "assign" and e.kids.len >= 2:
+      let t = e.kids[0]
+      if t.k == "index" and t.kids.len == 2 and t.kids[0].k == "name" and t.kids[1].k == "name" and t.kids[1].name == k:
+        found.push(t.kids[0].name + "")
+        writes[t.kids[0].name] = true
+        for i in 1..e.kids.len: spf_scan(e.kids[i], k, &found, &writes, &other, false)
+        return
+      spf_scan(e.kids[0], k, &found, &writes, &other, true)
+      for i in 1..e.kids.len: spf_scan(e.kids[i], k, &found, &writes, &other, false)
+      return
+    if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[1].k == "name" and e.kids[1].name == k:
+      found.push(e.kids[0].name + "")
+      return
+    if e.k == "bin" and e.op == "in" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == k and e.kids[1].k == "name":
+      found.push(e.kids[1].name + "")
+      return
+    if e.k == "call" and e.kids.len == 3 and e.kids[0].k == "field" and e.kids[0].name == "get" and e.kids[0].kids[0].k == "name":
+      let a = e.kids[1]
+      if not a.flag and a.kids.len == 1 and a.kids[0].k == "name" and a.kids[0].name == k:
+        found.push(e.kids[0].kids[0].name + "")
+        spf_scan(e.kids[2], k, &found, &writes, &other, false)
+        return
+  if e.k == "name": other[e.name] = true
+  for x in e.kids: spf_scan(x, k, &found, &writes, &other, all)
+
+# ---- inserts fetched ahead
+# A loop that inserts into or updates a big Int-key map (m[k] = v, m[k] += x, m[k] = m.get(k, d) + x:
+# building a map, counting, grouping) waits on each insert's cache misses, the probe's control bytes
+# and the bucket it writes, one insert at a time. When the key is computed from what the loop steps on
+# its own (its counter, a list's elements, Int variables the body's top level updates by arithmetic,
+# as x = x *% a +% c), that computation can run ahead: a copy of it, kept IPF_AHEAD passes ahead in
+# variables of its own, starts fetching where the insert 16 passes later will write (vu_mpfw), so 16
+# inserts' misses are in flight instead of one. Measured: bench/interleave/NOTES.md.
+#
+# Why any such loop stays correct: the inserts are the plain loop's, in its order, with its keys, so a
+# table rebuilt between a fetch and its insert, or a key that comes again within 16 passes, only make a
+# fetch useless. The copy computes in unsigned arithmetic, with shifts masked, / and % by 0 or -1
+# giving a value (vu_pf_div), list elements read only below the list's current length (vu_pf_at), and
+# no calls: it can't fail, change anything or fault, and a fetch is only a hint.
+#
+# The key may read Int literals and constants, the counter, Int variables of the function that the
+# body doesn't change, list elements xs[e] and lengths, the body's top-level lets, and Int variables
+# changed only by the body's top-level assignments (not inside an if or a loop, not passed with &),
+# with +, -, *, the wrapping operators, &, |, ^, shifts, / and %. The insert itself may be inside an
+# if. Which copy runs is chosen before the loop: the one that fetches when the map's table is big or
+# the loop's passes could make it so (vu_mpf_grow), and each fetch looks at the table's size again.
+# A loop inside another loop of its function isn't changed (as for each_prefetch).
+const IPF_AHEAD = 16
+
+type IpfPlan:
+  ok: Bool
+  map: Str
+  kpos: Int          # the body's top-level statement that holds the insert
+  key: [Node]        # the insert's target, m[K] (one node)
+  steps: [Int]       # the body's top-level statements the key's computation needs, in order
+  kinds: {Str: Str}  # each name the computation reads: loop, let, set (changed by the body), inv, list, const
+
+# The insert or update in st (also inside an if's blocks), as its target m[K], into out
+fn ipf_find(st: Node, var out: [Node]):
+  if out.len > 0: return
+  if st.k == "assign" and st.kids.len == 2 and st.kids[0].k == "index" and st.kids[0].kids.len == 2 and st.kids[0].kids[0].k == "name":
+    out.push(copy_node(st.kids[0]))
+    return
+  if st.k == "if":
+    for i in 1..st.kids.len:
+      if st.kids[i].k == "block":
+        for s in st.kids[i].kids: ipf_find(s, &out)
+
+fn ipf_names(e: Node, var out: {Str: Bool}):
+  if e.k == "name": out[e.name] = true
+  for k in e.kids: ipf_names(k, &out)
+
+fn ipf_root(e: Node) -> Str:
+  if e.k == "name": return e.name + ""
+  if (e.k == "field" or e.k == "index") and e.kids.len > 0: return ipf_root(e.kids[0])
+  return ""
+
+# The names e assigns at the top (depth 0: how many times) and below it, or passes with &
+fn ipf_writes(e: Node, depth: Int, var top: {Str: Int}, var deep: {Str: Bool}):
+  if e.k == "assign" and e.kids.len == 2:
+    if e.kids[0].k == "name":
+      if depth == 0: top[e.kids[0].name] = top.get(e.kids[0].name, 0) + 1
+      else: deep[e.kids[0].name] = true
+    else:
+      let r = ipf_root(e.kids[0])
+      if r != "": deep[r] = true
+  if e.k == "ref" and e.kids.len == 1:
+    let r = ipf_root(e.kids[0])
+    if r != "": deep[r] = true
+  for k in e.kids: ipf_writes(k, depth + 1, &top, &deep)
+
+# The C of op on two uint64_t values ("" for one the copy can't compute)
+fn ipf_op(op: Str, a: Str, b: Str) -> Str:
+  if op == "+" or op == "+%": return "(" + a + " + " + b + ")"
+  if op == "-" or op == "-%": return "(" + a + " - " + b + ")"
+  if op == "*" or op == "*%": return "(" + a + " * " + b + ")"
+  if op == "&" or op == "|" or op == "^": return "(" + a + " " + op + " " + b + ")"
+  if op == "<<": return "(" + a + " << (" + b + " & 63))"
+  if op == ">>": return "(uint64_t)((int64_t)" + a + " >> (" + b + " & 63))"
+  if op == ">>>": return "(" + a + " >> (" + b + " & 63))"
+  if op == "/": return "vu_pf_div(" + a + ", " + b + ")"
+  if op == "%": return "vu_pf_mod(" + a + ", " + b + ")"
+  return ""
+
+fn ipf_pure(e: Node, kinds: {Str: Str}) -> Bool:
+  if e.k == "int": return not e.big
+  if e.k == "name":
+    let kd = kinds.get(e.name, "")
+    return kd == "loop" or kd == "let" or kd == "set" or kd == "inv" or kd == "const"
+  if e.k == "bin": return e.kids.len == 2 and ipf_op(e.op, "a", "b") != "" and ipf_pure(e.kids[0], kinds) and ipf_pure(e.kids[1], kinds)
+  if e.k == "un": return e.op == "-" and e.kids.len == 1 and ipf_pure(e.kids[0], kinds)
+  if e.k == "index": return e.kids.len == 2 and e.kids[0].k == "name" and kinds.get(e.kids[0].name, "") == "list" and ipf_pure(e.kids[1], kinds)
+  if e.k == "field": return e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name" and kinds.get(e.kids[0].name, "") == "list"
+  return false
+
+fn ipf_c(e: Node, env: {Str: Str}) -> Str:
+  if e.k == "int": return "(uint64_t)INT64_C({e.ival})"
+  if e.k == "name": return env[e.name] + ""
+  if e.k == "un": return "((uint64_t)0 - " + ipf_c(e.kids[0], env) + ")"
+  if e.k == "index":
+    let xs = env[e.kids[0].name] + ""
+    return "vu_pf_at((" + xs + ").data, (" + xs + ").len, " + ipf_c(e.kids[1], env) + ")"
+  if e.k == "field": return "(uint64_t)(" + env[e.kids[0].name] + ").len"
+  return ipf_op(e.op, ipf_c(e.kids[0], env), ipf_c(e.kids[1], env))
+
+# The kind of a name outside the loop that the loop's bounds or the key read ("" if it can't be read)
+fn ipf_outer(g: G, name: Str, deep: {Str: Bool}, top: {Str: Int}) -> Str:
+  let v = lookup(g, name)
+  if v < 0:
+    if name in g.const_ival: return "const"
+    return ""
+  if g.vars[v].ty == "Int":
+    if name in deep: return ""
+    if top.get(name, 0) > 0: return "set"
+    return "inv"
+  if tkind(g, g.vars[v].ty) == "list" and inner_of(g.vars[v].ty) == "Int": return "list"
+  return ""
+
+# What the copy of loop n's key computation does, or ok false when n isn't such a loop
+fn ipf_plan(g: G, n: Node) -> IpfPlan:
+  var p = IpfPlan(false, "", -1, [], [], {})
+  let body = n.kids[n.kids.len - 1]
+  var found: [Node] = []
+  var kpos = -1
+  for j in 0..body.kids.len:
+    if found.len == 0:
+      ipf_find(body.kids[j], &found)
+      if found.len > 0: kpos = j
+  if found.len == 0: return p
+  let mname = found[0].kids[0].name + ""
+  let mv = lookup(g, mname)
+  if mv < 0 or tkind(g, g.vars[mv].ty) != "map" or map_key(g.vars[mv].ty) != "Int": return p
+  var top: {Str: Int} = {}
+  var deep: {Str: Bool} = {}
+  for st in body.kids: ipf_writes(st, 0, &top, &deep)
+  var lets: {Str: Bool} = {}
+  for st in body.kids:
+    if st.k == "let":
+      if st.ty != "" and st.ty != "Int": return p
+      lets[st.name] = true
+  var need: {Str: Bool} = {}
+  ipf_names(found[0].kids[1], &need)
+  var grew = true
+  while grew:
+    let had = need.len
+    for st in body.kids:
+      if st.k == "let" and st.name in need: ipf_names(st.kids[0], &need)
+      if st.k == "assign" and st.kids[0].k == "name" and st.kids[0].name in need: ipf_names(st.kids[1], &need)
+    grew = need.len > had
+  var kinds: {Str: Str} = {}
+  for name in need:
+    if name == n.name:
+      if name in top or name in deep: return p
+      kinds[name] = "loop"
+    elif name in lets:
+      if name in deep: return p
+      kinds[name] = "let"
+    else:
+      let kd = ipf_outer(g, name, deep, top)
+      if kd == "": return p
+      kinds[name] = kd
+  var steps: [Int] = []
+  for j in 0..body.kids.len:
+    let st = body.kids[j]
+    if st.k == "let" and st.name in need:
+      if not ipf_pure(st.kids[0], kinds): return p
+      steps.push(j)
+    elif st.k == "assign" and st.kids[0].k == "name" and st.kids[0].name in need:
+      if st.op != "=" and ipf_op(st.op[0..st.op.len - 1], "a", "b") == "": return p
+      if not ipf_pure(st.kids[1], kinds): return p
+      steps.push(j)
+  if not ipf_pure(found[0].kids[1], kinds): return p
+  return IpfPlan(true, mname, kpos, found, steps, kinds)
+
+# One step of the copy, as a C block: the key of the pass whose counter is t, and with fetch, the
+# start of its insert's fetch
+fn ipf_step(var g: G, n: Node, p: IpfPlan, t: Str, fetch: Bool, sink: Str) -> Str:
+  var env: {Str: Str} = {}
+  let tv = tmp(&g)
+  for name in p.kinds:
+    let kd = p.kinds[name]
+    if kd == "loop": env[name] = tv + ""
+    elif kd == "inv": env[name] = "(uint64_t)" + var_lv(g, lookup(g, name))
+    elif kd == "list": env[name] = var_lv(g, lookup(g, name))
+    elif kd == "const": env[name] = "(uint64_t)INT64_C({g.const_ival[name]})"
+    elif kd == "set": env[name] = g.ipf_sv[name] + ""
+  let body = n.kids[n.kids.len - 1]
+  let kv = tmp(&g)
+  let mv = lookup(g, p.map)
+  let mm = mg(g, g.vars[mv].ty)
+  var c = "{{ uint64_t " + tv + " = " + t + "; (void)" + tv + "; uint64_t " + kv + " = 0; "
+  var si = 0
+  for j in 0..body.kids.len:
+    if j == p.kpos: c += kv + " = " + ipf_c(p.key[0].kids[1], env) + "; "
+    if si < p.steps.len and p.steps[si] == j:
+      si += 1
+      let st = body.kids[j]
+      if st.k == "let":
+        let lv = tmp(&g)
+        c += "uint64_t " + lv + " = " + ipf_c(st.kids[0], env) + "; "
+        env[st.name] = lv
+      else:
+        let x = env[st.kids[0].name] + ""
+        let r = ipf_c(st.kids[1], env)
+        if st.op == "=": c += x + " = " + r + "; "
+        else: c += x + " = " + ipf_op(st.op[0..st.op.len - 1], x, r) + "; "
+  if fetch: c += "vu_mpfw_" + mm + "(&" + var_lv(g, mv) + ", (int64_t)" + kv + "); "
+  elif sink != "": c += sink + kv + "); "
+  else: c += "(void)" + kv + "; "
+  return c + "}}"
+
+# Range loop n as two copies, when its inserts can be fetched ahead (or false)
+fn ins_prefetch(var g: G, n: Node) -> Bool:
+  if g.ipf_on or n.is_par or n.flag2 or g.par_on or g.spec or g.loops.len > 0 or g.vdepth >= VMAX_DEPTH: return false
+  let body = n.kids[n.kids.len - 1]
+  if body.kids.len == 0: return false
+  let p = ipf_plan(g, n)
+  if not p.ok: return false
+  # (the bounds, read here too: only variables, literals, lengths and arithmetic of those)
+  var bk: {Str: Str} = {}
+  var bn: {Str: Bool} = {}
+  ipf_names(n.kids[0], &bn)
+  ipf_names(n.kids[1], &bn)
+  let none: {Str: Bool} = {}
+  let ntop: {Str: Int} = {}
+  for name in bn:
+    let kd = ipf_outer(g, name, none, ntop)
+    if kd == "": return false
+    bk[name] = kd
+  if not ipf_pure(n.kids[0], bk) or not ipf_pure(n.kids[1], bk): return false
+  var benv: {Str: Str} = {}
+  for name in bk:
+    let kd = bk[name]
+    if kd == "const": benv[name] = "(uint64_t)INT64_C({g.const_ival[name]})"
+    elif kd == "list": benv[name] = var_lv(g, lookup(g, name))
+    else: benv[name] = "(uint64_t)" + var_lv(g, lookup(g, name))
+  let mv = lookup(g, p.map)
+  let mt = g.vars[mv].ty + ""
+  open(&g, "{{   /* inserts into " + p.map + " fetched {IPF_AHEAD} keys ahead (ins_prefetch) */")
+  let a = tmp(&g)
+  let f = tmp(&g)
+  let trips = tmp(&g)
+  emit(&g, "uint64_t " + a + " = " + ipf_c(n.kids[0], benv) + "; int64_t " + trips + " = (int64_t)(" + ipf_c(n.kids[1], benv) + " - " + a + "); bool " + f + " = vu_mpf_grow_" + mg(g, mt) + "(&" + var_lv(g, mv) + ", " + trips + ");")
+  var sets = false
+  for name in p.kinds:
+    if p.kinds[name] == "set": sets = true
+  if not sets:
+    # (a map small now that the loop's passes could make big: when 1,024 of its keys spread over the
+    # passes repeat enough that it probably stays small, counting into a few groups, the plain copy,
+    # which then doesn't pay even the test of the table's size: vu_pf_smp. Computed by the copy of the
+    # key's computation, which can't fail.)
+    let sm = tmp(&g)
+    let si = tmp(&g)
+    let ss = ipf_step(&g, n, p, a + " + " + si + " * ((uint64_t)" + trips + " / VU_PF_SAMPLE)", false, "vu_pf_smp_add(&" + sm + ", ")
+    emit(&g, "if (" + f + " && !vu_mpf_on_" + mg(g, mt) + "(&" + var_lv(g, mv) + ") && " + trips + " >= 4 * VU_PF_SAMPLE) {{ vu_pf_smp " + sm + "; memset(&" + sm + ", 0, sizeof " + sm + "); for (uint64_t " + si + " = 0; " + si + " < VU_PF_SAMPLE; " + si + "++) " + ss + " " + f + " = vu_pf_smp_many(&" + sm + ", " + trips + "); }}")
+  let before = snapshot(g)
+  open(&g, "if (" + f + ") {{")
+  # (the copies of the variables the key's computation steps, set when the table is first found big:
+  # ipf_emit)
+  var sv: {Str: Str} = {}
+  for name in p.kinds:
+    if p.kinds[name] == "set":
+      let c = tmp(&g)
+      emit(&g, "uint64_t " + c + " = 0;")
+      sv[name] = c
+  if sv.len > 0:
+    let live = tmp(&g)
+    emit(&g, "bool " + live + " = false;")
+    sv["$live"] = live
+  g.ipf_sv = sv
+  g.ipf_pre[body.kids[0].id] = copy_node(n)
+  g.ipf_on = true
+  let l0 = g.lines.len
+  s_range(&g, n)
+  # (this copy calls twins of the inserts and lookups, so the plain copy's calls stay the only calls of
+  # the originals, which the C compiler then inlines: with two callers, clang called vu_mset on every
+  # insert in both copies)
+  let mtg = mg(g, mt)
+  for i in l0..g.lines.len:
+    if g.lines[i].find("_" + mtg + "(") < 0: continue
+    var t = g.lines[i] + ""
+    for fname in ["mset", "mslot", "mget", "mfindx", "mfind", "mfindv", "mhas", "mgetor"]:
+      t = t.replace("vu_" + fname + "_" + mtg + "(", "vu_" + fname + "p_" + mtg + "(")
+    g.lines[i] = t
+  g.ipf_pre = {}
+  g.ipf_sv = {}
+  close(&g)
+  restore(&g, before)
+  open(&g, "else {{")
+  g.rep_mute += 1
+  s_range(&g, n)
+  g.rep_mute -= 1
+  g.ipf_on = false
+  close(&g)
+  close(&g)
+  return true
+
+# (stmts, before the first statement of a pass of a loop ins_prefetch changed: the next fetch)
+fn ipf_emit(var g: G, id: Int):
+  let n = copy_node(g.ipf_pre[id])
+  let p = ipf_plan(g, n)
+  if not p.ok: return
+  let cv = lookup(g, n.name)
+  if cv < 0: return
+  let cn = "(uint64_t)" + var_lv(g, cv)
+  let mv = lookup(g, p.map)
+  let on = "vu_mpf_on_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ")"
+  let st = ipf_step(&g, n, p, cn + " + {IPF_AHEAD}", true, "")
+  if not ("$live" in g.ipf_sv):
+    # (nothing to step: while the table is small, only the test of its size runs)
+    emit(&g, "if (" + on + ") " + st)
+  else:
+    # (variables to step: their copies are taken from them, and run IPF_AHEAD passes ahead, when the
+    # table is first found big, and left alone while it is small, so a map that stays small pays the
+    # test of its size and nothing else)
+    let live = g.ipf_sv["$live"] + ""
+    let j = tmp(&g)
+    let pre = ipf_step(&g, n, p, cn + " + " + j, false, "")
+    var sync = ""
+    for name in p.kinds:
+      if p.kinds[name] == "set": sync += g.ipf_sv[name] + " = (uint64_t)" + var_lv(g, lookup(g, name)) + "; "
+    emit(&g, "if (" + on + ") {{ if (!" + live + ") {{ " + sync + "for (uint64_t " + j + " = 0; " + j + " < {IPF_AHEAD}; " + j + "++) " + pre + " " + live + " = true; }} " + st + " }} else " + live + " = false;")
+  rep_note(&g, "inserts into " + p.map + " fetched {IPF_AHEAD} keys ahead")
+
+# ---- Str keys fetched ahead
+# for w in words: m[w] = m.get(w, 0) + 1 (or any lookup or insert of w in a Str-key map m): the index slot
+# of the key SPF_AHEAD elements on is fetched first (vu_mpfs, rt/map_sc.c), once the map is big. A
+# Str-key map's lookup reads its index slot, then the entry, then the key's bytes: the slot's address
+# needs only the key, so it is the one fetched. Measured (bench/interleave/ins_str.vu, 4M words, half
+# distinct): fetching the slot 32 ahead, 1.39x; also the entry 16 ahead (its slot read then), slower
+# than the slot alone. Safe in any body: only a hint, and the list can't change in the loop.
+const SPF_AHEAD = 32
+
+# The Str-key map variable the body looks w up in or inserts it into (m[w], m.get(w, d), w in m), or ""
+fn each_str_prefetch(g: G, e: Node, w: Str) -> Str:
+  var m = ""
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[1].k == "name" and e.kids[1].name == w: m = e.kids[0].name + ""
+  elif e.k == "bin" and e.op == "in" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == w and e.kids[1].k == "name": m = e.kids[1].name + ""
+  elif e.k == "call" and e.kids.len == 3 and e.kids[0].k == "field" and e.kids[0].name == "get" and e.kids[0].kids[0].k == "name" and not e.kids[1].flag and e.kids[1].kids.len == 1 and e.kids[1].kids[0].k == "name" and e.kids[1].kids[0].name == w:
+    m = e.kids[0].kids[0].name + ""
+  if m != "":
+    let v = lookup(g, m)
+    if v >= 0 and tkind(g, g.vars[v].ty) == "map" and map_key(g.vars[v].ty) == "Str": return m
+  for k in e.kids:
+    let r = each_str_prefetch(g, k, w)
+    if r != "": return r
+  return ""
 
 # whether e uses name
 fn names_node(e: Node, name: Str) -> Bool:
@@ -4499,6 +5654,7 @@ fn each_split(var g: G, n: Node) -> Bool:
 fn s_each(var g: G, n: Node) -> Bool:
   if each_as_range(&g, n): return false
   if n.name2 == "" and split_call(&g, n.kids[0]): return each_split(&g, n)
+  if each_str_pf(&g, n): return false
   if n.kids[0].k == "slice":
     let st0 = probe_type(&g, n.kids[0].kids[0])
     if tkind(g, st0) == "list": return each_slice(&g, n)
@@ -4571,7 +5727,15 @@ fn s_each(var g: G, n: Node) -> Bool:
     let vv = new_var(&g, n.name, et, vc, "ref", n.flag, true, n.line)
     declare(&g, vv)
     if is_map: emit(&g, ct(g, et) + " *" + vc + " = &" + kref + ";")
-    else: emit(&g, ct(g, et) + " *" + vc + " = &" + lp + "->data[" + ix + "];")
+    else:
+      emit(&g, ct(g, et) + " *" + vc + " = &" + lp + "->data[" + ix + "];")
+      # (a big Str-key map's lookups and inserts of the elements: fetched ahead, each_str_prefetch)
+      if et == "Str" and not n.flag and g.loops.len == 1 and not g.par_on:
+        let pm = each_str_prefetch(g, n.kids[1], n.name)
+        if pm != "":
+          let mv = lookup(g, pm)
+          emit(&g, "vu_mpfs_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", " + lp + "->data, " + ix + " + {SPF_AHEAD}, " + ln + ");")
+          rep_note(&g, "lookups in " + pm + " fetched {SPF_AHEAD} keys ahead")
   let div = run_block(&g, n.kids[1])
   let lpi = g.loops.pop()
   if root >= 0: g.vars[root].frozen.pop()

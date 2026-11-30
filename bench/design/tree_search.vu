@@ -2,7 +2,7 @@
 # Lookups in a 10M-node random binary search tree: N distinct LCG keys (default 10,000,000), sorted,
 # built into a tree whose every subtree's root is a random one of its keys (the shape inserting them
 # in random order gives), then Q lookups (default 2,000,000) from a list, half of them keys in the
-# tree. The lookup loop's time goes to stderr; this compiler runs its searches 16 at a time
+# tree, counted, then again with each result pushed to a list. The lookup loops' time goes to stderr; this compiler runs its searches 16 at a time
 # (tree_loop in compiler/c4_stmt.vu). Twin: bst_rs.rs.
 type Node:
   key: Int
@@ -14,6 +14,13 @@ fn has(t: Node?, key: Int) -> Bool:
     elif key > n.key: return has(n.right, key)
     else: return true
   return false
+
+fn key_or(t: Node?, key: Int) -> Int:
+  if n = t:
+    if key < n.key: return key_or(n.left, key)
+    elif key > n.key: return key_or(n.right, key)
+    else: return n.key
+  return -1
 
 fn lcg(x: Int) -> Int:
   return x *% 6364136223846793005 +% 1442695040888963407
@@ -52,5 +59,15 @@ fn main(os: Os):
   var hits = 0
   for k in qs:
     if has(root, k): hits += 1
-  eprint("lookup loop {os.clock() - t0:.3} s")
-  print("hits {hits} of {q}, {ks.len} keys")
+  let t1 = os.clock()
+  # (round 3: each search's result pushed in order, then a second statement)
+  var found: [Int] = []
+  var misses = 0
+  for k in qs:
+    found.push(key_or(root, k))
+    if found[found.len - 1] < 0: misses += 1
+  let t2 = os.clock()
+  var fh = 0
+  for v in found: fh = (fh * 31 + v + 7) % 1000000007
+  eprint("lookup loop {t2 - t0:.3} s (count {t1 - t0:.3}, push {t2 - t1:.3})")
+  print("hits {hits} of {q}, {ks.len} keys; {misses} misses, {fh}")

@@ -1,0 +1,15 @@
+# attack: a data.sum_by_str group whose sum passes Int max once the table is big enough to take rows in blocks (200,000 distinct keys first, then two rows of one key with values near Int max): the program stops as += does, from the block's loop that fetches ahead
+# expect: panic integer overflow
+import data
+
+type Row:
+  name: Str
+  n: Int
+
+fn main():
+  var rows: [Row] = []
+  for i in 0..200000: rows.push(Row("u{i}", 1))
+  rows.push(Row("big", 9223372036854775000))
+  rows.push(Row("big", 9000))
+  let g = data.sum_by_str(rows, fn(r) => r.name, fn(r) => r.n)
+  print("{g.keys.len}")

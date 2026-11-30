@@ -1,0 +1,24 @@
+# attack: walks through a big list (run many at a time) whose body indexes a small list with the walk's result: pass 2's body reads index 5002, while pass 6's walk itself fails later in pass order (index 1100006); the body runs in pass order, so the program must stop at pass 2's body with index 5002, as the plain loop does
+# expect: panic index 5002 out of bounds
+fn walk(next: [Int], start: Int, steps: Int) -> Int:
+  var c = start
+  var s = 0
+  while s < steps:
+    c = next[c]
+    s += 1
+  return c
+
+fn main():
+  let n = 1100000
+  var next = [0] * n
+  for i in 0..n: next[i] = (i + 1) % 5000
+  next[4001] = n + 6
+  next[4999] = 5002 - 1
+  next[5001] = 5002
+  var small = [0] * 5000
+  var starts = [10, 20, 4995, 30, 40, 50, 3999, 60]
+  for i in 0..40: starts.push(100 + i)
+  var t = 0
+  for s in starts:
+    t += small[walk(next, s, 6)]
+  print("not reached {t}")

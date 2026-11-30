@@ -1,0 +1,29 @@
+# attack: a map built by a range loop whose key comes from a variable the body steps (x = x *% a +% c), fetched 16 inserts ahead: keys repeated within 16 passes, the table rebuilt many times mid-loop, a second loop that overwrites and adds, and the insertion order and values read back
+# expect: output 363972 5941863676219457955 | 595211 -1633142702342221777
+fn build(n: Int, sh: Int) -> {Int: Int}:
+  var x = 12345
+  var m: {Int: Int} = {}
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    m[x >> sh] = i
+  return m
+
+fn more(var m: {Int: Int}, n: Int):
+  var x = 777
+  var y = 3
+  for i in 0..n:
+    let k = (x >>> 45) + y
+    m[k] = i * 2
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    y = (y + 1) % 9
+
+fn digest(m: {Int: Int}) -> Int:
+  var h = 0
+  for k, v in m: h = h *% 1000003 +% k *% 31 +% v
+  return h
+
+fn main():
+  var m = build(400000, 43)
+  let a = "{m.len} {digest(m)}"
+  more(&m, 400000)
+  print("{a} | {m.len} {digest(m)}")

@@ -1,0 +1,39 @@
+# attack: counting and grouping loops over a list (m[k] = m.get(k, 0) + 1, m[k] += v on keys already there, m[k] = v with keys computed from the element), fetched ahead: the same key many times within 16 passes, keys only at the end of the list, a list shorter than the distance ahead, an empty list, and the counts and order read back
+# expect: output 300000 63884 -3781502251181322396 | 63884 2993937347881160402 | 299997 -7618169816144228840 | 3 0
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn count(xs: [Int]) -> {Int: Int}:
+  var m: {Int: Int} = {}
+  for k in xs: m[k] = m.get(k, 0) + 1
+  return m
+
+fn bump(var m: {Int: Int}, xs: [Int]):
+  for k in xs: m[k] += k & 7
+
+fn spread(xs: [Int]) -> {Int: Int}:
+  var m: {Int: Int} = {}
+  for k in xs: m[k *% 3 -% (k >> 2)] = k
+  return m
+
+fn digest(m: {Int: Int}) -> Int:
+  var h = 0
+  for k, v in m: h = h *% 1000003 +% k *% 31 +% v
+  return h
+
+fn main():
+  var xs: [Int] = []
+  var x = 99
+  for i in 0..300000:
+    x = lcg(x)
+    if i % 5 == 0 and xs.len > 0: xs.push(xs[xs.len - 1])
+    else: xs.push((x >>> 40) % 65536)
+  var m = count(xs)
+  let a = "{xs.len} {m.len} {digest(m)}"
+  bump(&m, xs)
+  var ys: [Int] = []
+  for i in 0..299997: ys.push(lcg(i) >> 3)
+  let s = spread(ys)
+  let small = count([5, 5, 7])
+  let none = count([])
+  print("{a} | {m.len} {digest(m)} | {s.len} {digest(s)} | {small[5] + small[7]} {none.len}")

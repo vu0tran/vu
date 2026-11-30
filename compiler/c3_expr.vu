@@ -250,6 +250,11 @@ fn static_type_uncached(var g: G, e: Node) -> Str:
   return ""
 
 fn gen(var g: G, e: Node, expect: Str) -> GR:
+  # (a chase's result, computed before its pass: chase_loop)
+  if e.k == "call" and g.call_subst.len > 0 and e.id in g.call_subst:
+    let rt = g.fns[e.kids[0].name].ret + ""
+    g.tcache[e.id] = rt + ""
+    return GR(g.call_subst[e.id] + "", rt, no_place())
   let p = place(&g, e)
   if p.ok:
     read_check(g, p, e.line)

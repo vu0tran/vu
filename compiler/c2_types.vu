@@ -280,8 +280,14 @@ type G:
   file_caps: [Str] = []     # each file: "*" (the program), "std" or "pkgname:fs,net" (what a package may get)
   # loop versioning (s_range): see "loop versioning" in c4_stmt.vu
   plain_idx: {Int: Str} = {} # index node id -> its index in C, for reads and writes checked before the loop
-  tree_fns: {Str: Node} = {}  # searches down a tree a loop may run 16 at a time (tree_prepare, c4_stmt.vu)
+  chase_fns: {Str: Node} = {}  # functions a loop may run several calls of at once (chase_prepare, c4_stmt.vu)
+  chase_skip: {Int: Bool} = {} # range loops whose plain copy is being generated (chase_loop)
+  call_subst: {Int: Str} = {}  # call node id -> the C value that stands for it (chase_loop's ring)
   pf_lets: {Int: Str} = {}  # let node id -> "list counter map...": after it, the maps' lookups of keys ahead are started (each_prefetch)
+  gpf_pre: {Int: Str} = {}  # statement id -> the C before it that fetches a loop's gathers ahead (gpf_plan)
+  ipf_pre: {Int: Node} = {} # statement id -> the loop whose pass it starts: before it, the key 16 passes ahead is fetched (ins_prefetch)
+  ipf_sv: {Str: Str} = {}   # (ins_prefetch: the variables the key's computation steps -> their copies in C)
+  ipf_on: Bool = false      # (ins_prefetch: generating a loop's copies, or each_prefetch's)
   spec: Bool = false        # generating a tried copy: failures are recorded in *spec_flag, nothing stops
   spec_flag: Str = ""       # the C pointer to the flag
   vdepth: Int = 0           # versioned loops being generated, innermost last (copies double per level)
@@ -1798,8 +1804,11 @@ fn merge2(var g: G, a: Snap, b: Snap):
 
 # A local's drop; a let built in a region and never moved (on this path) gives the region back instead.
 fn local_drop(g: G, v: Int) -> Str:
-  if g.vars[v].bits: return "vu_bits_free(&" + g.vars[v].cname + ");"
-  let dc = drop_code(g, g.vars[v].ty, g.vars[v].cname)
+  # (var_lv: a local map that a loop fetching ahead reaches through a pointer, each_as_range and
+  # each_str_pf, is dropped through it when the loop returns)
+  let lv = var_lv(g, v)
+  if g.vars[v].bits: return "vu_bits_free(&" + lv + ");"
+  let dc = drop_code(g, g.vars[v].ty, lv)
   if g.vars[v].rgn != "" and g.vars[v].state == "no": return "VU_RGN_DROP(" + g.vars[v].rgn + ", " + dc[0..dc.len - 1] + ");"
   return dc
 

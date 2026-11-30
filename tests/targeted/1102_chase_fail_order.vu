@@ -1,0 +1,22 @@
+# attack: walks through a big list (run many at a time) where two passes fail: pass 3 reads past the end after 5 links (index 1100003), pass 7 after 3 (index 1100007, sooner, so its slot fails first); the bodies of passes 0 to 2 must run, and the program must stop at pass 3 with its own index, as the plain loop does
+# expect: panic index 1100003 out of bounds
+fn walk(next: [Int], start: Int, steps: Int) -> Int:
+  var c = start
+  var s = 0
+  while s < steps:
+    c = next[c]
+    s += 1
+  return c
+
+fn main():
+  let n = 1100000
+  var next = [0] * n
+  for i in 0..n: next[i] = (i + 1) % n
+  next[2003] = n + 3
+  next[4001] = n + 7
+  var starts = [100000, 200000, 300000, 1999, 400000, 500000, 600000, 3999, 700000, 800000]
+  for i in 0..40: starts.push(900000 + i * 1000)
+  var done = 0
+  for s in starts:
+    done += walk(next, s, 9) - s
+  print("not reached {done}")

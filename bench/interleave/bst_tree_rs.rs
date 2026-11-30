@@ -10,6 +10,12 @@ fn has(t: &Option<Box<Node>>, key: i64) -> bool {
         None => false,
     }
 }
+fn key_or(t: &Option<Box<Node>>, key: i64) -> i64 {
+    match t {
+        Some(n) => if key < n.key { key_or(&n.left, key) } else if key > n.key { key_or(&n.right, key) } else { n.key },
+        None => -1,
+    }
+}
 fn build(ks: &[i64], lo: usize, hi: usize, seed: &mut i64) -> Option<Box<Node>> {
     if lo >= hi { return None; }
     *seed = lcg(*seed);
@@ -38,7 +44,17 @@ fn main() {
     let t0 = Instant::now();
     let mut hits = 0;
     for &k in &qs { if has(&root, k) { hits += 1; } }
-    eprintln!("lookup loop {:.3} s", t0.elapsed().as_secs_f64());
-    println!("hits {} of {}, {} keys", hits, q, ks.len());
+    let t1 = Instant::now();
+    let mut found: Vec<i64> = Vec::new();
+    let mut misses = 0;
+    for &k in &qs {
+        found.push(key_or(&root, k));
+        if *found.last().unwrap() < 0 { misses += 1; }
+    }
+    let t2 = Instant::now();
+    let mut fh: i64 = 0;
+    for &v in &found { fh = (fh * 31 + v + 7) % 1000000007; }
+    eprintln!("lookup loop {:.3} s (count {:.3}, push {:.3})", (t2 - t0).as_secs_f64(), (t1 - t0).as_secs_f64(), (t2 - t1).as_secs_f64());
+    println!("hits {} of {}, {} keys; {} misses, {}", hits, q, ks.len(), misses, fh);
     std::mem::forget(root);
 }

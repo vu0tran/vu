@@ -1,0 +1,46 @@
+# attack: insert loops whose keys can't be computed ahead, or that aren't changed, beside ones that are: a key from a function call, a key variable changed inside an if, one passed with &, a loop inside another loop, a range with a step, an inclusive range (fetched), and a key read from a list the body changes (fetched: the copy reads the list's current length); every result the plain loop's
+# expect: output 300000 300000 300000 300001 300000 1200 150000 300001 | 1648440924105588048
+fn mix(x: Int) -> Int:
+  return x *% 2654435761 +% 11
+
+fn step(var x: Int):
+  x = x *% 6364136223846793005 +% 1442695040888963407
+
+fn digest(m: {Int: Int}) -> Int:
+  var h = 0
+  for k, v in m: h = h *% 1000003 +% k *% 31 +% v
+  return h
+
+fn main():
+  var all = 0
+  var a: {Int: Int} = {}
+  for i in 0..300000: a[mix(i)] = i
+  var b: {Int: Int} = {}
+  var x = 5
+  for i in 0..300000:
+    if i % 2 == 0: x = x +% 1000003
+    else: x = x *% 3
+    b[x] = i
+  var c: {Int: Int} = {}
+  var y = 9
+  for i in 0..300000:
+    step(&y)
+    c[y >> 3] = i
+  var d: {Int: Int} = {}
+  for r in 0..3:
+    for i in 0..100000: d[i * 3 + r] = i
+  d[-1] = 0
+  var e: {Int: Int} = {}
+  for i in 0..600000 by 2: e[i *% 40503] = i
+  var f: {Int: Int} = {}
+  for i in 0..1200: f[mix(i)] = i
+  var g: {Int: Int} = {}
+  for i in 0..=299999:
+    if i % 2 == 0: g[i *% -7046029254386353131] = i
+  var xs = [3]
+  var h: {Int: Int} = {}
+  for i in 0..300001:
+    h[xs[xs.len - 1] *% 7 +% i] = i
+    xs.push(i)
+  all = digest(a) +% digest(b) +% digest(c) +% digest(d) +% digest(e) +% digest(f) +% digest(g) +% digest(h)
+  print("{a.len} {b.len} {c.len} {d.len} {e.len} {f.len} {g.len} {h.len} | {all}")
