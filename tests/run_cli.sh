@@ -137,6 +137,19 @@ out=$($VU check --checks targeted/1125_gather_changed.vu 2>&1); rc=$?
 [ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'reads of xs\[...\] fetched 64 passes ahead')" -eq 2 ] && [ "$(echo "$out" | grep -c 'lists in adj fetched')" -eq 1 ] && [ "$(echo "$out" | grep -c 'passes ahead')" -eq 3 ]
 check "check --checks: names the loops whose gathers are fetched ahead (none whose lists change whole)" $? "rc=$rc out=[$out]"
 
+# --checks says which nests over lists of lists run unchecked after one test, and in what order
+# (c4c_tile.vu): in 1441 the transposes tiled with the assigned element's row walked along; in 1445
+# Floyd-Warshall and the in-place swap in their own order, the matmul reading c[i][j] reordered; in
+# 1449 the sums kept in a row; the dot product (already along rows) and the one reading c not
+out=$($VU check --checks targeted/1441_tile_transpose.vu 2>&1); rc=$?
+out2=$($VU check --checks targeted/1445_tile_dependences.vu 2>&1)
+out3=$($VU check --checks targeted/1449_tile_sum_rows.vu 2>&1)
+[ $rc -eq 0 ] && echo "$out" | grep -A1 'transpose.vu:57: for i: no checks' | grep -q 'tiled 32 x 32, in the order j, i' \
+  && echo "$out2" | grep -A1 'dependences.vu:71: for k: no checks' | grep -q 'in its own order' \
+  && echo "$out2" | grep -A1 'dependences.vu:93: for i' | grep -q 'in the order i, k, j' \
+  && [ "$(echo "$out3" | grep -c 'kept in a row of them')" -eq 4 ]
+check "check --checks: names the nests reordered, tiled or run in their own order, and the sums kept in a row" $? "rc=$rc out=[$out] out2=[$out2] out3=[$out3]"
+
 # --checks says which loops fetch their inserts ahead (ins_prefetch, c4_stmt.vu): in 1146, only the
 # inclusive range and the list the body changes; a call, a variable changed in an if or passed with &, a
 # nested loop and a step aren't

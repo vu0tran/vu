@@ -2126,8 +2126,8 @@ fn copy_names(m: {Str: Str}) -> {Str: Str}:
   return out
 
 # links: the libraries extern blocks need; has_ext: whether the program has extern blocks at all.
-# versions: loops may be generated in several copies (see "loop versioning" in c4_stmt.vu); off
-# with VU_NO_VERSIONING=1, which tests use to compare the two.
+# versions: loops may be generated in several copies (see "loop versioning" in c4_stmt.vu, and
+# c4c_tile.vu's nests); off with VU_NO_VERSIONING=1, which tests use to compare the two.
 fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str, par_omp: Bool, memo: Str) -> Str:
   # Panic locations pack the line into 24 bits (the file into the rest).
   # (a final newline doesn't start another line)
@@ -2139,7 +2139,10 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps)
   var g = new_gen(ctx, &files)
   swap(&g.file_caps, &file_caps)
-  if not versions: g.vdepth = 1000   # (versioned() then makes one copy)
+  # (versioned() then makes one copy, and tile_loop none: c4c_tile.vu)
+  if not versions:
+    g.vdepth = 1000
+    g.tile_mute = 1000
   g.rep_on = check_report == "on"
   g.index_on = check_report == "index"
   g.ety_on = (soa and soa_any(items)) or check_report == "on"
@@ -2162,7 +2165,9 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       for f in g.files: files2.push(Ctx(f.path + "", copy_strs(f.lines), f.json))
       var g2 = new_gen(ctx, &files2)
       g2.file_caps = copy_strs(g.file_caps)
-      if not versions: g2.vdepth = 1000
+      if not versions:
+        g2.vdepth = 1000
+        g2.tile_mute = 1000
       memo_setup(&g2, memo)
       collect(&g2, items2)
       csrc = build(&g2, items2)

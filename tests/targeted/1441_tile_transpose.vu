@@ -1,0 +1,156 @@
+# attack: transposes walked in 32 x 32 tiles (t[j][i] = a[i][j], a[i][j] += b[j][i]): empty, 1 x 1, under the tile size, square and rectangular past it (150 x 150, 200 x 90, edges that aren't multiples of 32), offsets in both indexes, an [[Int]] transpose and one with wrapping Int arithmetic, and a nest just under the size that is tiled (129 x 127): every element equal to the same nest run as written
+# expect: output 1 1 1 1 1 1 1 1 1 1 | 0.000000 0.000000 5077.142857 -36343.142857 -55777.285714 -17163.142857 33842.285714 -314291.000000 -6328 -8350424236901129272
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn mat(r: Int, c: Int, seed: Int) -> [[Float]]:
+  var m: [[Float]] = []
+  var x = seed
+  for i in 0..r:
+    var row: [Float] = []
+    for j in 0..c:
+      x = lcg(x)
+      row.push(float((x >> 33) % 1000) / 7.0)
+    m.push(row)
+  return m
+
+fn imat(r: Int, c: Int, seed: Int) -> [[Int]]:
+  var m: [[Int]] = []
+  var x = seed
+  for i in 0..r:
+    var row: [Int] = []
+    for j in 0..c:
+      x = lcg(x)
+      row.push(x)
+    m.push(row)
+  return m
+
+fn same(a: [[Float]], b: [[Float]]) -> Int:
+  if a.len != b.len: return 0
+  for i in 0..a.len:
+    if a[i].len != b[i].len: return 0
+    for j in 0..a[i].len:
+      if a[i][j] != b[i][j]: return 0
+  return 1
+
+fn isame(a: [[Int]], b: [[Int]]) -> Int:
+  if a.len != b.len: return 0
+  for i in 0..a.len:
+    if a[i].len != b[i].len: return 0
+    for j in 0..a[i].len:
+      if a[i][j] != b[i][j]: return 0
+  return 1
+
+fn csum(m: [[Float]]) -> Float:
+  var s = 0.0
+  for i in 0..m.len:
+    for j in 0..m[i].len: s += m[i][j] * float((i * 31 + j) % 17)
+  return s
+
+fn isum(m: [[Int]]) -> Int:
+  var s = 0
+  for i in 0..m.len:
+    for j in 0..m[i].len: s = s *% 31 +% m[i][j]
+  return s
+
+fn tr(a: [[Float]], var t: [[Float]], r: Int, c: Int):
+  for i in 0..r:
+    for j in 0..c:
+      t[j][i] = a[i][j]
+
+fn tr_ref(a: [[Float]], var t: [[Float]], r: Int, c: Int):
+  for i in 0..r:
+    for j in 0..c:
+      if true: t[j][i] = a[i][j]
+
+fn addt(var a: [[Float]], b: [[Float]], n: Int, m: Int):
+  for i in 0..n:
+    for j in 0..m:
+      a[i][j] += b[j][i]
+
+fn addt_ref(var a: [[Float]], b: [[Float]], n: Int, m: Int):
+  for i in 0..n:
+    for j in 0..m:
+      if true: a[i][j] += b[j][i]
+
+fn tr_off(a: [[Float]], var t: [[Float]], r: Int, c: Int):
+  for i in 0..r:
+    for j in 0..c - 2:
+      t[j + 1][i] = a[i][j + 2] * 2.0
+
+fn tr_off_ref(a: [[Float]], var t: [[Float]], r: Int, c: Int):
+  for i in 0..r:
+    for j in 0..c - 2:
+      if true: t[j + 1][i] = a[i][j + 2] * 2.0
+
+fn itr(a: [[Int]], var t: [[Int]], r: Int, c: Int):
+  for i in 0..r:
+    for j in 0..c:
+      t[j][i] = a[i][j]
+
+fn itr_ref(a: [[Int]], var t: [[Int]], r: Int, c: Int):
+  for i in 0..r:
+    for j in 0..c:
+      if true: t[j][i] = a[i][j]
+
+fn iwrap(var t: [[Int]], a: [[Int]], r: Int, c: Int):
+  for i in 0..r:
+    for j in 0..c:
+      t[j][i] *%= a[i][j] +% 3
+
+fn iwrap_ref(var t: [[Int]], a: [[Int]], r: Int, c: Int):
+  for i in 0..r:
+    for j in 0..c:
+      if true: t[j][i] *%= a[i][j] +% 3
+
+fn main():
+  var oks: [Int] = []
+  var sums: [Str] = []
+  let shapes = [[0, 0], [1, 1], [31, 33], [150, 150], [200, 90], [129, 127]]
+  for sh in shapes:
+    let r = sh[0]
+    let c = sh[1]
+    let a = mat(r, c, 1)
+    var t = mat(c, r, 2)
+    var u = mat(c, r, 2)
+    tr(a, &t, r, c)
+    tr_ref(a, &u, r, c)
+    oks.push(same(t, u))
+    sums.push("{csum(t):.6}")
+  var a = mat(150, 140, 3)
+  var a2 = mat(150, 140, 3)
+  let b = mat(140, 150, 4)
+  addt(&a, b, 150, 140)
+  addt_ref(&a2, b, 150, 140)
+  oks.push(same(a, a2))
+  sums.push("{csum(a):.6}")
+  let s = mat(100, 180, 5)
+  var t = mat(181, 100, 6)
+  var u = mat(181, 100, 6)
+  tr_off(s, &t, 100, 180)
+  tr_off_ref(s, &u, 100, 180)
+  oks.push(same(t, u))
+  sums.push("{csum(t):.6}")
+  let ia = imat(100, 200, 7)
+  var it = imat(200, 100, 8)
+  var iu = imat(200, 100, 8)
+  itr(ia, &it, 100, 200)
+  itr_ref(ia, &iu, 100, 200)
+  oks.push(isame(it, iu))
+  var tot = 0
+  for i in 0..200:
+    for j in 0..100: tot += it[i][j] % 1000
+  sums.push("{tot}")
+  var iw = imat(200, 100, 9)
+  var iw2 = imat(200, 100, 9)
+  iwrap(&iw, ia, 100, 200)
+  iwrap_ref(&iw2, ia, 100, 200)
+  oks.push(isame(iw, iw2))
+  sums.push("{isum(iw)}")
+  var o = ""
+  for k in oks: o += "{k} "
+  var j = ""
+  for i in 0..sums.len:
+    if i > 0: j += " "
+    j += sums[i]
+  print(o + "| " + j)

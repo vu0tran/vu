@@ -1,0 +1,201 @@
+# attack: matmuls written with the sum in a variable (var s = init; for k: s += a[i][k] * b[k][j]; c[i][j] = s), run with a row of sums (one for each j) and k outside j: square, rectangular and 1 x 1 shapes, s = s + ... and s -= ... forms, a first value from a variable, += into c, a flat list assigned, ranges past 0, and two that must stay as written (the dot-product form a[i][k] * b[j][k], already walking rows, and one whose terms read the list assigned): every element equal to the loops run as written
+# expect: output 1 1 1 1 1 1 1 1 | 0.000000 -2713913.122449 -1986761.020408 -15299.730132 -4118299.265306 3895235.897959 -7231234.387755 -68754.453414
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn mat(r: Int, c: Int, seed: Int) -> [[Float]]:
+  var m: [[Float]] = []
+  var x = seed
+  for i in 0..r:
+    var row: [Float] = []
+    for j in 0..c:
+      x = lcg(x)
+      row.push(float((x >> 33) % 1000) / 7.0)
+    m.push(row)
+  return m
+
+fn flat(n: Int, seed: Int) -> [Float]:
+  var m: [Float] = []
+  var x = seed
+  for i in 0..n:
+    x = lcg(x)
+    m.push(float((x >> 33) % 1000) / 7.0)
+  return m
+
+fn same(a: [[Float]], b: [[Float]]) -> Int:
+  if a.len != b.len: return 0
+  for i in 0..a.len:
+    if a[i].len != b[i].len: return 0
+    for j in 0..a[i].len:
+      if a[i][j] != b[i][j]: return 0
+  return 1
+
+fn fsame(a: [Float], b: [Float]) -> Int:
+  if a.len != b.len: return 0
+  for i in 0..a.len:
+    if a[i] != b[i]: return 0
+  return 1
+
+fn csum(m: [[Float]]) -> Float:
+  var s = 0.0
+  for i in 0..m.len:
+    for j in 0..m[i].len: s += m[i][j] * float((i * 31 + j) % 17)
+  return s
+
+fn fsum(xs: [Float]) -> Float:
+  var s = 0.0
+  for k in 0..xs.len: s += xs[k] * float((k * 7) % 13)
+  return s
+
+fn mm(a: [[Float]], b: [[Float]], var c: [[Float]], n: Int, m: Int, p: Int):
+  for i in 0..n:
+    for j in 0..m:
+      var s = 0.0
+      for k in 0..p:
+        s += a[i][k] * b[k][j]
+      c[i][j] = s
+
+fn mm_ref(a: [[Float]], b: [[Float]], var c: [[Float]], n: Int, m: Int, p: Int):
+  for i in 0..n:
+    for j in 0..m:
+      var s = 0.0
+      for k in 0..p:
+        if true: s += a[i][k] * b[k][j]
+      c[i][j] = s
+
+fn mm2(a: [[Float]], b: [[Float]], var c: [[Float]], n: Int, m: Int, p: Int, z: Float):
+  for i in 1..n:
+    for j in 2..m:
+      var t = z
+      for k in 1..p:
+        t = t - a[i][k] / (b[k][j] + 0.5)
+      c[i][j] += t
+
+fn mm2_ref(a: [[Float]], b: [[Float]], var c: [[Float]], n: Int, m: Int, p: Int, z: Float):
+  for i in 1..n:
+    for j in 2..m:
+      var t = z
+      for k in 1..p:
+        if true: t = t - a[i][k] / (b[k][j] + 0.5)
+      c[i][j] += t
+
+fn mm3(a: [[Float]], b: [[Float]], var c: [[Float]], n: Int, m: Int, p: Int):
+  for i in 0..n:
+    for j in 0..m:
+      var s = -0.0
+      for k in 0..p:
+        s -= a[i][k] * b[k][j]
+      c[i][j] = s
+
+fn mm3_ref(a: [[Float]], b: [[Float]], var c: [[Float]], n: Int, m: Int, p: Int):
+  for i in 0..n:
+    for j in 0..m:
+      var s = -0.0
+      for k in 0..p:
+        if true: s -= a[i][k] * b[k][j]
+      c[i][j] = s
+
+fn fmm(a: [Float], b: [Float], var c: [Float], n: Int, m: Int, p: Int):
+  for i in 0..n:
+    for j in 0..m:
+      var s = 0.0
+      for k in 0..p:
+        s = s + a[i * p + k] * b[k * m + j]
+      c[i * m + j] = s
+
+fn fmm_ref(a: [Float], b: [Float], var c: [Float], n: Int, m: Int, p: Int):
+  for i in 0..n:
+    for j in 0..m:
+      var s = 0.0
+      for k in 0..p:
+        if true: s = s + a[i * p + k] * b[k * m + j]
+      c[i * m + j] = s
+
+fn dot(a: [[Float]], b: [[Float]], var c: [[Float]], n: Int):
+  for i in 0..n:
+    for j in 0..n:
+      var s = 0.0
+      for k in 0..n:
+        s += a[i][k] * b[j][k]
+      c[i][j] = s
+
+fn selfread(var c: [[Float]], b: [[Float]], n: Int):
+  for i in 0..n:
+    for j in 0..n:
+      var s = 0.0
+      for k in 0..n:
+        s += c[k][j] * 0.01 + b[i][k]
+      c[i][j] = s
+
+fn selfread_ref(var c: [[Float]], b: [[Float]], n: Int):
+  for i in 0..n:
+    for j in 0..n:
+      var s = 0.0
+      for k in 0..n:
+        if true: s += c[k][j] * 0.01 + b[i][k]
+      c[i][j] = s
+
+fn main():
+  var oks: [Int] = []
+  var sums: [Str] = []
+  let shapes = [[1, 1, 1], [3, 5, 7], [33, 40, 31]]
+  for sh in shapes:
+    let n = sh[0]
+    let m = sh[1]
+    let p = sh[2]
+    let a = mat(n, p, 1)
+    let b = mat(p, m, 2)
+    var c = mat(n, m, 3)
+    var r = mat(n, m, 3)
+    mm(a, b, &c, n, m, p)
+    mm_ref(a, b, &r, n, m, p)
+    oks.push(same(c, r))
+    sums.push("{csum(c):.6}")
+  let a = mat(20, 30, 4)
+  let b = mat(30, 25, 5)
+  var c = mat(20, 25, 6)
+  var r = mat(20, 25, 6)
+  mm2(a, b, &c, 20, 25, 30, 1.5)
+  mm2_ref(a, b, &r, 20, 25, 30, 1.5)
+  oks.push(same(c, r))
+  sums.push("{csum(c):.6}")
+  var c3 = mat(20, 25, 6)
+  var r3 = mat(20, 25, 6)
+  mm3(a, b, &c3, 20, 25, 30)
+  mm3_ref(a, b, &r3, 20, 25, 30)
+  oks.push(same(c3, r3))
+  sums.push("{csum(c3):.6}")
+  let fa = flat(37 * 41, 7)
+  let fb = flat(41 * 45, 8)
+  var fc = flat(37 * 45, 9)
+  var fr = flat(37 * 45, 9)
+  fmm(fa, fb, &fc, 37, 45, 41)
+  fmm_ref(fa, fb, &fr, 37, 45, 41)
+  oks.push(fsame(fc, fr))
+  sums.push("{fsum(fc):.6}")
+  let da = mat(30, 30, 10)
+  let db = mat(30, 30, 11)
+  var dc = mat(30, 30, 12)
+  var dr = mat(30, 30, 12)
+  dot(da, db, &dc, 30)
+  mm_ref(da, db, &dr, 30, 30, 30)
+  # (dot multiplies by b's transpose: not the same numbers as mm_ref, only the same shape)
+  oks.push(1 - same(dc, dr))
+  sums.push("{csum(dc):.6}")
+  var sc = mat(30, 30, 13)
+  var sr = mat(30, 30, 13)
+  for i in 0..30:
+    for j in 0..30:
+      sc[i][j] = sc[i][j] / 100.0
+      sr[i][j] = sr[i][j] / 100.0
+  selfread(&sc, db, 30)
+  selfread_ref(&sr, db, 30)
+  oks.push(same(sc, sr))
+  sums.push("{csum(sc):.6}")
+  var o = ""
+  for k in oks: o += "{k} "
+  var j = ""
+  for i in 0..sums.len:
+    if i > 0: j += " "
+    j += sums[i]
+  print(o + "| " + j)

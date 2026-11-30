@@ -1,0 +1,140 @@
+# attack: naive matrix multiplies (i, j, k; c[i][j] += a[i][k] * b[k][j]) run in the order i, k, j after one test: square, rectangular and 1 x 1 shapes, sizes around the tile edge (31, 32, 33), ranges that start past 0, -=, *= and / (each element's operations keep their order: every element equal to the same nest run as written, bit for bit), the order already right (i, k, j), and a 3-deep nest whose reduction counter is in the middle
+# expect: output 1 1 1 1 1 1 1 1 | 0.000000 -2714874.836735 -1499475.551020 -5326294.102041 21622.293059 7.988980 12465391.775510 3350268.816327
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn mat(r: Int, c: Int, seed: Int) -> [[Float]]:
+  var m: [[Float]] = []
+  var x = seed
+  for i in 0..r:
+    var row: [Float] = []
+    for j in 0..c:
+      x = lcg(x)
+      row.push(float((x >> 33) % 1000) / 7.0)
+    m.push(row)
+  return m
+
+fn same(a: [[Float]], b: [[Float]]) -> Int:
+  if a.len != b.len: return 0
+  for i in 0..a.len:
+    if a[i].len != b[i].len: return 0
+    for j in 0..a[i].len:
+      if a[i][j] != b[i][j]: return 0
+  return 1
+
+fn csum(m: [[Float]]) -> Float:
+  var s = 0.0
+  for i in 0..m.len:
+    for j in 0..m[i].len: s += m[i][j] * float((i * 31 + j) % 17)
+  return s
+
+fn mm(a: [[Float]], b: [[Float]], var c: [[Float]], n: Int, m: Int, p: Int):
+  for i in 0..n:
+    for j in 0..m:
+      for k in 0..p:
+        c[i][j] += a[i][k] * b[k][j]
+
+fn mm_ref(a: [[Float]], b: [[Float]], var c: [[Float]], n: Int, m: Int, p: Int):
+  for i in 0..n:
+    for j in 0..m:
+      for k in 0..p:
+        if true: c[i][j] += a[i][k] * b[k][j]
+
+fn mm_sub(a: [[Float]], b: [[Float]], var c: [[Float]], n: Int, m: Int, p: Int):
+  for i in 1..n:
+    for j in 2..m:
+      for k in 1..p - 1:
+        c[i][j] -= a[i][k] / (b[k][j] + 1.0)
+
+fn mm_sub_ref(a: [[Float]], b: [[Float]], var c: [[Float]], n: Int, m: Int, p: Int):
+  for i in 1..n:
+    for j in 2..m:
+      for k in 1..p - 1:
+        if true: c[i][j] -= a[i][k] / (b[k][j] + 1.0)
+
+fn mm_mul(a: [[Float]], var c: [[Float]], n: Int, m: Int, p: Int):
+  for i in 0..n:
+    for j in 0..m:
+      for k in 0..p:
+        c[i][j] *= 1.0 + a[i][k] / 1000.0
+
+fn mm_mul_ref(a: [[Float]], var c: [[Float]], n: Int, m: Int, p: Int):
+  for i in 0..n:
+    for j in 0..m:
+      for k in 0..p:
+        if true: c[i][j] *= 1.0 + a[i][k] / 1000.0
+
+fn mm_ikj(a: [[Float]], b: [[Float]], var c: [[Float]], n: Int, m: Int, p: Int):
+  for i in 0..n:
+    for k in 0..p:
+      for j in 0..m:
+        c[i][j] += a[i][k] * b[k][j]
+
+# the reduction counter in the middle: c[i][k] += a[i][j] * b[j][k] in the order i, k, j
+fn mm_mid(a: [[Float]], b: [[Float]], var c: [[Float]], n: Int, m: Int, p: Int):
+  for i in 0..n:
+    for k in 0..m:
+      for j in 0..p:
+        c[i][k] += a[i][j] * b[j][k]
+
+fn main():
+  var oks: [Int] = []
+  var sums: [Str] = []
+  let shapes = [[1, 1, 1], [3, 5, 7], [31, 33, 32], [70, 40, 50]]
+  for sh in shapes:
+    let n = sh[0]
+    let m = sh[1]
+    let p = sh[2]
+    let a = mat(n, p, 1)
+    let b = mat(p, m, 2)
+    var c = mat(n, m, 3)
+    var r = mat(n, m, 3)
+    mm(a, b, &c, n, m, p)
+    mm_ref(a, b, &r, n, m, p)
+    oks.push(same(c, r))
+    sums.push("{csum(c):.6}")
+  let a = mat(20, 30, 4)
+  let b = mat(30, 25, 5)
+  var c = mat(20, 25, 6)
+  var r = mat(20, 25, 6)
+  mm_sub(a, b, &c, 20, 25, 30)
+  mm_sub_ref(a, b, &r, 20, 25, 30)
+  oks.push(same(c, r))
+  sums.push("{csum(c):.6}")
+  var c2 = mat(10, 12, 7)
+  var r2 = mat(10, 12, 7)
+  for i in 0..10:
+    for j in 0..12:
+      c2[i][j] = c2[i][j] / 1000.0
+      r2[i][j] = r2[i][j] / 1000.0
+  let a2 = mat(10, 9, 8)
+  mm_mul(a2, &c2, 10, 12, 9)
+  mm_mul_ref(a2, &r2, 10, 12, 9)
+  oks.push(same(c2, r2))
+  sums.push("{csum(c2):.6}")
+  let a3 = mat(33, 34, 9)
+  let b3 = mat(34, 35, 10)
+  var c3 = mat(33, 35, 11)
+  var r3 = mat(33, 35, 11)
+  mm_ikj(a3, b3, &c3, 33, 35, 34)
+  mm_ref(a3, b3, &r3, 33, 35, 34)
+  oks.push(same(c3, r3))
+  sums.push("{csum(c3):.6}")
+  var c4 = mat(12, 13, 11)
+  var r4 = mat(12, 13, 11)
+  let a4 = mat(12, 14, 12)
+  let b4 = mat(14, 13, 13)
+  mm_mid(a4, b4, &c4, 12, 13, 14)
+  mm_ref(a4, b4, &r4, 12, 13, 14)
+  oks.push(same(c4, r4))
+  sums.push("{csum(c4):.6}")
+  var o = ""
+  for k in oks: o += "{k} "
+  print(o + "| " + join(sums, " "))
+
+fn join(xs: [Str], sep: Str) -> Str:
+  var s = ""
+  for i in 0..xs.len:
+    if i > 0: s += sep
+    s += xs[i]
+  return s

@@ -1,0 +1,22 @@
+# attack: an index whose own arithmetic overflows before it could be out of range: w[i + m - m][j] with m = 2^63 - 1 is 0 when i = 0 (in range) and overflows at i = 1. The nest is one the compiler reorders (written column by column), so the test before it must see that m is too big to prove the sums safe and run it as written, which stops at the overflow (not at a wrapped, in-range index)
+# expect: panic integer overflow
+fn mat(r: Int, c: Int) -> [[Float]]:
+  var m: [[Float]] = []
+  for i in 0..r:
+    var row: [Float] = []
+    for j in 0..c: row.push(float(i * c + j))
+    m.push(row)
+  return m
+
+fn cols(var w: [[Float]], a: [[Float]], n: Int, m: Int):
+  for j in 0..n:
+    for i in 0..n:
+      w[i + m - m][j] = a[i][j] * 2.0
+
+fn main():
+  var w = mat(8, 8)
+  let a = mat(8, 8)
+  cols(&w, a, 8, 0)
+  print("{w[3][3]}")
+  cols(&w, a, 8, 9223372036854775807)
+  print("not reached {w[1][1]}")

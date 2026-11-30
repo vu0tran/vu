@@ -1,0 +1,128 @@
+# attack: nests in a generic function used with Float and Int ([[T]]: the copy for Float and Int are nests over [[Float]] and [[Int]]), over an own parameter returned after, with const bounds and a const in an index, a bound variable changed between two calls in a loop, and a flat list whose row length is 0 (the test can't show the rows apart: as written): every element equal to the loops run as written
+# expect: output 1 1 1 1 1 | 70 -3434 38.517714 5 0.000000
+const N = 37
+const OFF = 2
+
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn mat(r: Int, c: Int, seed: Int) -> [[Float]]:
+  var m: [[Float]] = []
+  var x = seed
+  for i in 0..r:
+    var row: [Float] = []
+    for j in 0..c:
+      x = lcg(x)
+      row.push(float((x >> 33) % 1000) / 7.0)
+    m.push(row)
+  return m
+
+fn same(a: [[Float]], b: [[Float]]) -> Int:
+  if a.len != b.len: return 0
+  for i in 0..a.len:
+    if a[i].len != b[i].len: return 0
+    for j in 0..a[i].len:
+      if a[i][j] != b[i][j]: return 0
+  return 1
+
+fn csum(m: [[Float]]) -> Float:
+  var s = 0.0
+  for i in 0..m.len:
+    for j in 0..m[i].len: s += m[i][j] * float((i * 31 + j) % 17)
+  return s
+
+fn tr[T](a: [[T]], var t: [[T]], n: Int):
+  for i in 0..n:
+    for j in 0..n:
+      t[j][i] = a[i][j]
+
+fn tr_ref[T](a: [[T]], var t: [[T]], n: Int):
+  for i in 0..n:
+    for j in 0..n:
+      if true: t[j][i] = a[i][j]
+
+fn owned(own w: [[Float]], a: [[Float]]) -> [[Float]]:
+  var m = w
+  for j in 0..N:
+    for i in 0..N:
+      m[i][j] += a[j + OFF][i]
+  return m
+
+fn owned_ref(own w: [[Float]], a: [[Float]]) -> [[Float]]:
+  var m = w
+  for j in 0..N:
+    for i in 0..N:
+      if true: m[i][j] += a[j + OFF][i]
+  return m
+
+fn zero_row(var w: [Float], a: [[Float]], n: Int, z: Int):
+  for j in 0..n:
+    for i in 0..n:
+      w[i * z + j] += a[i][j]
+
+fn zero_row_ref(var w: [Float], a: [[Float]], n: Int, z: Int):
+  for j in 0..n:
+    for i in 0..n:
+      if true: w[i * z + j] += a[i][j]
+
+fn main():
+  var oks: [Int] = []
+  var sums: [Str] = []
+  let a = mat(50, 50, 1)
+  var t = mat(50, 50, 2)
+  var u = mat(50, 50, 2)
+  var lim = 10
+  while lim <= 50:
+    tr(a, &t, lim)
+    tr_ref(a, &u, lim)
+    lim += 20
+  oks.push(same(t, u))
+  var ia: [[Int]] = []
+  for i in 0..40:
+    var row: [Int] = []
+    for j in 0..40: row.push(i * 100 - j)
+    ia.push(row)
+  var it: [[Int]] = []
+  var iu: [[Int]] = []
+  for i in 0..40:
+    var r1: [Int] = []
+    var r2: [Int] = []
+    for j in 0..40:
+      r1.push(0)
+      r2.push(0)
+    it.push(r1)
+    iu.push(r2)
+  tr(ia, &it, 40)
+  tr_ref(ia, &iu, 40)
+  var isame = 1
+  for i in 0..40:
+    for j in 0..40:
+      if it[i][j] != iu[i][j]: isame = 0
+  oks.push(isame)
+  sums.push("{lim}")
+  sums.push("{it[39][5] - it[5][39]}")
+  let w = owned(mat(N, N, 3), mat(N + OFF, N, 4))
+  let w2 = owned_ref(mat(N, N, 3), mat(N + OFF, N, 4))
+  oks.push(same(w, w2))
+  sums.push("{csum(w) / 1000.0:.6}")
+  var z: [Float] = []
+  var z2: [Float] = []
+  for i in 0..5:
+    z.push(1.0)
+    z2.push(1.0)
+  zero_row(&z, a, 5, 0)
+  zero_row_ref(&z2, a, 5, 0)
+  var zs = 1
+  for i in 0..5:
+    if z[i] != z2[i]: zs = 0
+  oks.push(zs)
+  oks.push(1)
+  sums.push("{z.len}")
+  sums.push("{z[0] - z2[0]:.6}")
+  var o = ""
+  for k in oks: o += "{k} "
+  var j = ""
+  for i in 0..sums.len:
+    if i > 0: j += " "
+    j += sums[i]
+  print(o + "| " + j)

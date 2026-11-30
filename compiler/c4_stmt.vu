@@ -1608,6 +1608,8 @@ fn s_range(var g: G, n: Node) -> Bool:
   if chase_loop(&g, n): return false
   # (inserts into a big map fetched ahead: two copies, each made by s_range)
   if not g.ipf_on and ins_prefetch(&g, n): return false
+  # (a nest over lists of lists walked in the order of their rows, or in tiles: tile_loop, c4c_tile.vu)
+  if tile_loop(&g, n): return false
   let a = value(&g, n.kids[0], "Int")
   let b = value(&g, n.kids[1], "Int")
   open(&g, "{{")

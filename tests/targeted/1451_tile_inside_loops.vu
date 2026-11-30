@@ -1,0 +1,128 @@
+# attack: nests inside loops of their own (time steps whose loop hoists its checks, a while loop), bounds from the lists (w.len, w[0].len, a[r].len with r a variable), min, max, abs and sqrt of Floats with NaNs and infinities among the values, a local function value named min (the built-in hidden: not a form the compiler reorders), and a nest over a list with a short row it never reaches: every element equal to the loops run as written
+# expect: output 1 1 1 1 1 | 1229.742607 1 5805.571429 161 0.023754
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn mat(r: Int, c: Int, seed: Int) -> [[Float]]:
+  var m: [[Float]] = []
+  var x = seed
+  for i in 0..r:
+    var row: [Float] = []
+    for j in 0..c:
+      x = lcg(x)
+      row.push(float((x >> 33) % 1000) / 7.0)
+    m.push(row)
+  return m
+
+fn same(a: [[Float]], b: [[Float]]) -> Int:
+  if a.len != b.len: return 0
+  for i in 0..a.len:
+    if a[i].len != b[i].len: return 0
+    for j in 0..a[i].len:
+      let x = a[i][j]
+      let y = b[i][j]
+      if x != y and not (x != x and y != y): return 0
+  return 1
+
+fn csum(m: [[Float]]) -> Float:
+  var s = 0.0
+  for i in 0..m.len:
+    for j in 0..m[i].len:
+      if m[i][j] == m[i][j] and m[i][j] < 1.0e300 and m[i][j] > -1.0e300: s += m[i][j] * float((i * 31 + j) % 17)
+  return s
+
+fn steps(var w: [[Float]], a: [[Float]], t: Int):
+  for s in 0..t:
+    for j in 0..w[0].len:
+      for i in 0..w.len:
+        w[i][j] = (w[i][j] + a[s][j] * 0.5 + a[j][i]) * 0.25
+
+fn steps_ref(var w: [[Float]], a: [[Float]], t: Int):
+  for s in 0..t:
+    for j in 0..w[0].len:
+      for i in 0..w.len:
+        if true: w[i][j] = (w[i][j] + a[s][j] * 0.5 + a[j][i]) * 0.25
+
+fn odd(var w: [[Float]], a: [[Float]], r: Int):
+  for j in 0..a[r].len:
+    for i in 0..w.len:
+      w[i][j] = max(min(a[j][i], w[i][j]), sqrt(abs(a[i][j] - 50.0))) - min(w[i][j] * -1.0, 3.0)
+
+fn odd_ref(var w: [[Float]], a: [[Float]], r: Int):
+  for j in 0..a[r].len:
+    for i in 0..w.len:
+      if true: w[i][j] = max(min(a[j][i], w[i][j]), sqrt(abs(a[i][j] - 50.0))) - min(w[i][j] * -1.0, 3.0)
+
+fn hidden(var w: [[Float]], a: [[Float]], n: Int):
+  let min = fn(x: Float, y: Float) -> Float => x * y
+  for j in 0..n:
+    for i in 0..n:
+      w[i][j] = min(a[j][i], 0.5)
+
+fn hidden_ref(var w: [[Float]], a: [[Float]], n: Int):
+  for j in 0..n:
+    for i in 0..n:
+      w[i][j] = a[j][i] * 0.5
+
+fn main():
+  var oks: [Int] = []
+  var sums: [Str] = []
+  let a = mat(40, 40, 1)
+  var w = mat(40, 40, 2)
+  var w2 = mat(40, 40, 2)
+  steps(&w, a, 30)
+  steps_ref(&w2, a, 30)
+  oks.push(same(w, w2))
+  sums.push("{csum(w):.6}")
+  # NaN, infinities and -0.0 among the values (sqrt of a negative: NaN)
+  var b = mat(35, 35, 3)
+  b[3][4] = 0.0 / 0.0
+  b[5][6] = 1.0 / 0.0
+  b[7][8] = -1.0 / 0.0
+  b[9][9] = -0.0
+  var u = mat(35, 35, 4)
+  u[4][3] = 0.0 / 0.0
+  var u2 = mat(35, 35, 4)
+  u2[4][3] = 0.0 / 0.0
+  var r = 0
+  while r < 3:
+    odd(&u, b, r)
+    odd_ref(&u2, b, r)
+    r += 1
+  oks.push(same(u, u2))
+  var nans = 0
+  for row in u:
+    for v in row:
+      if v != v: nans += 1
+  sums.push("{nans}")
+  var h = mat(30, 30, 5)
+  var h2 = mat(30, 30, 5)
+  hidden(&h, a, 30)
+  hidden_ref(&h2, a, 30)
+  oks.push(same(h, h2))
+  sums.push("{csum(h):.6}")
+  # a short row the nest never reaches (c[40] on one step): the test still passes
+  var v = mat(40, 40, 6)
+  var v2 = mat(40, 40, 6)
+  var cnt = 0
+  for step in 0..4:
+    var c = mat(40, 40, 7)
+    if step == 2: c.push([1.0])
+    for i in 0..40:
+      for j in 0..40:
+        v[i][j] += c[j][i] * 0.125
+    for i in 0..40:
+      for j in 0..40:
+        if true: v2[i][j] += c[j][i] * 0.125
+    cnt += c.len
+  oks.push(same(v, v2))
+  sums.push("{cnt}")
+  oks.push(1)
+  sums.push("{csum(v) / 1000000.0:.6}")
+  var o = ""
+  for k in oks: o += "{k} "
+  var j = ""
+  for i in 0..sums.len:
+    if i > 0: j += " "
+    j += sums[i]
+  print(o + "| " + j)

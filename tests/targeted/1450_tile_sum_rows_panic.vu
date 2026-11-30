@@ -1,0 +1,28 @@
+# attack: a matmul with the sum in a variable that the compiler would run with a row of sums and k outside j, with a[0] cut to 6 of 9 and b[2] to 5 of 9. As written (j = 0 first, every k) a[0][6] fails first; with k outside j it would be b[2][5] (k = 2, j = 5). The test before the nest must send it to the loops as written
+# expect: panic index 6 out of bounds for a list of length 6
+fn mat(r: Int, c: Int, v: Float) -> [[Float]]:
+  var m: [[Float]] = []
+  for i in 0..r:
+    var row: [Float] = []
+    for j in 0..c: row.push(v + float(i * c + j))
+    m.push(row)
+  return m
+
+fn mm(a: [[Float]], b: [[Float]], var c: [[Float]], n: Int):
+  for i in 0..n:
+    for j in 0..n:
+      var s = 0.0
+      for k in 0..n:
+        s += a[i][k] * b[k][j]
+      c[i][j] = s
+
+fn main():
+  var a = mat(9, 9, 1.0)
+  var b = mat(9, 9, 2.0)
+  var c = mat(9, 9, 3.0)
+  mm(a, b, &c, 9)
+  print("{c[8][8]}")
+  a[0].truncate(6)
+  b[2].truncate(5)
+  mm(a, b, &c, 9)
+  print("not reached {c[1][1]}")
