@@ -2510,8 +2510,21 @@ VU_PICK_PLAIN(vu_pick_i64, int64_t)
 VU_PICK_PLAIN(vu_pick_u8, uint8_t)
 /* x in xs for Ints and Floats (==): blocks of 32 compared without a branch each (vectorized), then
    the block with a hit looked through */
+/* (not inlined in sanitizer builds: inlined with its checks into loops of a few passes that clang then
+   unrolled whole, it took clang -O3 30 s on one function of 1309_lix_copies, 3 s not inlined; the
+   release build inlines it as before) */
+#if defined(__SANITIZE_ADDRESS__)
+#define VU_HAS_ATTR __attribute__((noinline))
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define VU_HAS_ATTR __attribute__((noinline))
+#endif
+#endif
+#ifndef VU_HAS_ATTR
+#define VU_HAS_ATTR
+#endif
 #define VU_HAS_FN(NAME, T) \
-static bool NAME(const T *a, int64_t n, T x) { \
+VU_HAS_ATTR static bool NAME(const T *a, int64_t n, T x) { \
     int64_t i = 0; \
     for (; i + 32 <= n; i += 32) { \
         int hit = 0; \

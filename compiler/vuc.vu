@@ -2760,6 +2760,7 @@ type G:
   nl_n: Int = 0   # [Int]s kept narrow made so far (none: no loop looks for them)
   nl_mult: Int = 1   # the copies of loops around the loop being made (nl_versions)
   nl_fn_copies: Int = 0   # the loop copies nl_versions has made in the function being made (at most NL_FN_COPIES)
+  nl_prog_copies: Int = 0   # ... and in the whole program (at most NL_PROG_COPIES)
   nl_cur: Int = -4611686018427387904   # the loop whose copies are being made (its node's id)
   nl_pok: {Str: Bool} = {}     # "f#j": f's j-th parameter, a borrowed [Int], may take one kept narrow (nl_prepare)
   nl_args: {Int: Bool} = {}    # the arguments of the call being made that pass one (nl_spec)
@@ -9425,6 +9426,7 @@ fn nl_writes(e: Node, name: Str) -> Bool:
   return false
 
 const NL_FN_COPIES = 32
+const NL_PROG_COPIES = 64
 
 fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
   # (the most used lists first, while the copies stay within the budget)
@@ -9432,7 +9434,7 @@ fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
   if node_count(n, 0) > 400 and budget > 4: budget = 4
   # (and at most NL_FN_COPIES in a function: std/data.vu's count_distinct, ten loops over five narrow
   # lists, made 9 times the C with 16 a loop, and its test took clang over a minute on CI)
-  if g.nl_fn_copies >= NL_FN_COPIES: budget = 0
+  if g.nl_fn_copies >= NL_FN_COPIES or g.nl_prog_copies >= NL_PROG_COPIES: budget = 0
   var ws: [Int] = []
   for v in vs: ws.push(nl_weight(n, g.vars[v].name, 1))
   var chosen: [Int] = []
@@ -9458,6 +9460,7 @@ fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
   let before = snapshot(g)
   let mult = g.nl_mult
   g.nl_fn_copies += total * mult
+  g.nl_prog_copies += total * mult
   g.nl_mult = mult * total
   var d = false
   var opened = false
@@ -26697,8 +26700,21 @@ fn rt_runtime() -> Str:
   s += "VU_PICK_PLAIN(vu_pick_u8, uint8_t)\n"
   s += "/* x in xs for Ints and Floats (==): blocks of 32 compared without a branch each (vectorized), then\n"
   s += "   the block with a hit looked through */\n"
+  s += "/* (not inlined in sanitizer builds: inlined with its checks into loops of a few passes that clang then\n"
+  s += "   unrolled whole, it took clang -O3 30 s on one function of 1309_lix_copies, 3 s not inlined; the\n"
+  s += "   release build inlines it as before) */\n"
+  s += "#if defined(__SANITIZE_ADDRESS__)\n"
+  s += "#define VU_HAS_ATTR __attribute__((noinline))\n"
+  s += "#elif defined(__has_feature)\n"
+  s += "#if __has_feature(address_sanitizer)\n"
+  s += "#define VU_HAS_ATTR __attribute__((noinline))\n"
+  s += "#endif\n"
+  s += "#endif\n"
+  s += "#ifndef VU_HAS_ATTR\n"
+  s += "#define VU_HAS_ATTR\n"
+  s += "#endif\n"
   s += "#define VU_HAS_FN(NAME, T) \\\n"
-  s += "static bool NAME(const T *a, int64_t n, T x) {{ \\\n"
+  s += "VU_HAS_ATTR static bool NAME(const T *a, int64_t n, T x) {{ \\\n"
   s += "    int64_t i = 0; \\\n"
   s += "    for (; i + 32 <= n; i += 32) {{ \\\n"
   s += "        int hit = 0; \\\n"
