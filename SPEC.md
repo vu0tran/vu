@@ -571,6 +571,11 @@ let squares = {1: 1, 2: 4, 3: 9}
   keeps just the values; the first key added before one it holds gives it back its keys and order
   list, for good. That changes speed and memory, never what the map does (order, `in`, `.get`,
   `.remove`, `.len`).
+- Every Str-key map hashes with the same per-run key, so a Str that can't change (a `let`, a loop
+  variable, a read-only parameter) and is the key of two or more lookups is hashed once, by the
+  first lookup that needs it, and that hash serves the rest, in any map (three maps keyed by one
+  row's key: one hash, not three). `x in ["if", "else", ...]` (literal Strs or Ints) compares x with
+  each in place, without building the list.
 - While a loop or binding borrows a map, the map can't be changed. In `for k, var v in m`
   the loop has exclusive access: values change only through `v`, and keys never change.
 - A key built by an expression (`m["k{i}"] = v`, `m[s[0..2]]`) works for inserting and for

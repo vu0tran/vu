@@ -1,0 +1,32 @@
+# attack: the name k for several bindings in one function (lets in sibling blocks, loop variables, a parameter of a closure, a closure's capture, a function's parameter), each the key of two or more lookups in big maps: every lookup uses its own binding's hash, none another k's
+# expect: output 66 5500 14 18 16 20 307!4 22 -2 30 39 12
+fn pick(a: {Str: Int}, k: Str) -> Int:
+  return a[k] + a.get(k, 0) * 10
+
+fn main():
+  var a: {Str: Int} = {}
+  var b: {Str: Int} = {}
+  for i in 0..20:
+    a["a{i}"] = i
+    b["b{i}"] = i * 100
+  var r = ""
+  if a.len > 0:
+    let k = "a3"
+    r = r + "{a[k] + a.get(k, 0) * 10 + pick(a, "a3")} "
+  if b.len > 0:
+    let k = "b5"
+    r = r + "{b[k] + b.get(k, 0) * 10} "
+  else:
+    let k = "a4"
+    r = r + "{a[k] + a[k]} "
+  for k in ["a7", "a9"]:
+    r = r + "{a[k] + a.get(k, 0)} "
+  for k in "a8 a10".split(" "):
+    r = r + "{a[k] + a.get(k, 0)} "
+  for k, v in b:
+    if k in a or v == 300: r = r + "{a.get(k, 7) + b[k]}!"
+  let k = "a12"
+  let f = fn(q: Str) => a.get(q, -1) + a.get(q, -1)
+  let g = fn(s: Str) => a.get(k, 0) + a.get(s, 0) + a.get(k, 0)
+  r = r + "{f("a2")} {f("a11")} {f("zz")} {g("a6")} {g("a15")} {a[k]}"
+  print(r)

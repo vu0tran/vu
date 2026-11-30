@@ -1,0 +1,53 @@
+# attack: Str keys looked up twice or more in a recursive function's parameter, a generic function's parameter, a struct field's map, a par loop's let (no cache there) and a spawned task's own maps: each lookup finds its own key, in every frame and on every thread
+# expect: output 12 30 10 141 3 41283 ok
+type Reg:
+  names: {Str: Int}
+  hits: {Str: Int}
+
+fn depth(m: {Str: Str}, k: Str, n: Int) -> Int:
+  if not (k in m) or n > 50: return n
+  let next = m[k]
+  if m.get(k, "") == "": return n
+  return depth(m, next, n + 1)
+
+fn twice[T](m: {Str: T}, k: Str, d: T) -> [T]:
+  return [m.get(k, d), m.get(k, d)]
+
+fn bump(var r: Reg, k: Str) -> Int:
+  r.hits[k] = r.hits.get(k, 0) + 1
+  if k in r.names: return r.names[k] + r.hits[k]
+  return -1
+
+fn worker(base: Int, own ch: Chan[Int]):
+  var a: {Str: Int} = {}
+  var b: {Str: Int} = {}
+  for i in 0..100:
+    let k = "t{(base + i) % 37}"
+    a[k] = a.get(k, 0) + i
+    b[k] = b.get(k, 0) + 1
+  var s = 0
+  for k, v in a: s += v * b[k]
+  ch.send(s)
+
+fn main():
+  var chain: {Str: Str} = {}
+  for i in 0..12: chain["n{i}"] = "n{i + 1}"
+  let r1 = depth(chain, "n0", 0)
+  var m: {Str: Int} = {}
+  for i in 0..20: m["g{i}"] = i
+  let r2 = twice(m, "g15", -1)[0] + twice(m, "g15", -1)[1]
+  var reg = Reg({}, {})
+  for i in 0..10: reg.names["r{i}"] = i
+  var r3 = 0
+  for k in ["r3", "r3", "zz", "r1"]: r3 += bump(&reg, k)
+  var parts = [0] * 50
+  par for i in 0..50:
+    let k = "g{i % 20}"
+    parts[i] = m.get(k, 0) + m.get(k, 0)
+  var r4 = 0
+  for p in parts: r4 += p
+  let ch: Chan[Int] = chan(4)
+  for t in 0..3: spawn worker(t * 5, ch)
+  var r5 = 0
+  for t in 0..3: r5 += ch.recv() else 0
+  print("{r1} {r2} {r3} {r4 / 6} {reg.hits.len} {r5} ok")

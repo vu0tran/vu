@@ -1,0 +1,34 @@
+# attack: the hash cache on maps whose values are owned ({Str: [Int]}, {Str: Str}): set, replace (the old value freed), take a moved key, get a Str value, remove and add again, 'in', with a parameter key and a let key moved into the map at its last use; keys of 0, 3, 17 and 300 bytes and bytes past 0x7f
+# expect: output 39 2 3 2 none ok 40 1 0 x301 1 2 5
+fn touch(var m: {Str: [Int]}, var n: {Str: Str}, k: Str) -> Int:
+  if k in m: m[k].push(9)
+  else: m[k] = [9]
+  n[k] = "v" + k[0..min(k.len, 1)]
+  let s = n.get(k, "none")
+  return m[k].len + s.len
+
+fn xs(n: Int) -> Str:
+  var s = ""
+  for i in 0..n: s = s + "x"
+  return s
+
+fn main():
+  var m: {Str: [Int]} = {}
+  var n: {Str: Str} = {}
+  var keys: [Str] = ["", "abc", "abcdefghijklmnopq", xs(300), "é中😀"]
+  for i in 0..35: keys.push("key{i}")
+  var t = 0
+  for k in keys: t += touch(&m, &n, k)
+  t = 0
+  for k in keys: t += touch(&m, &n, k) - 3
+  let gone = "abc"
+  let had = m.remove(gone)
+  let again = m.remove(gone)
+  var r = "{m.len} {m[""].len} {t / 13} {m["abcdefghijklmnopq"].len} {n.get("zz", "none")}"
+  if had and not again and not (gone in m): r = r + " ok"
+  let back = "abc" + ""
+  m[back] = [1]
+  let big = xs(300)
+  let uni = "é中😀"
+  r = r + " {m.len} {m["abc"].len} {n.len - n.len} x{n[big].len + 299} {m["é中😀"].len - 1} {n[uni].len} {n.get("key3", "?").len + 3}"
+  print(r)

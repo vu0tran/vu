@@ -310,6 +310,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.scopes = []
   push_scope(&g, false)
   elem_facts(&g, node.kids[1])
+  g.hc_names = hc_names_of(node.kids[1])
   g.loops = []
   g.par_on = false
   g.rest = []
@@ -366,6 +367,8 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   var dname = name + ""
   if g.cur_kbase != "": dname = g.cur_kbase + ""
   emit(&g, "VU_ENTER(" + cstr(disp(dname)) + ");")
+  for pa in params:
+    if not pa.is_own and not pa.is_var: hc_decl(&g, lookup(g, pa.name))
   tree_sum_unchecked(&g, node, name)
   # (the boxing copy: its node first, so a tree is laid out parent before children, as it's read)
   # (with --malloc and --san, at the return instead: a panic before it then leaves nothing for

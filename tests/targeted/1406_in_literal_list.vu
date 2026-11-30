@@ -1,0 +1,37 @@
+# attack: x in a list of literal Strs or Ints, compared in place with no list built: the empty string, escapes and braces, multibyte text, a 40-byte literal, a view and a call on the left (called once), Ints up to the largest, one element, duplicates, a mix with a non-literal (the list is built then)
+# expect: output 1111110 calls=3 1001 1101 10 ok
+fn word(i: Int, var calls: Int) -> Str:
+  calls += 1
+  return ["", "for", "x"][i]
+
+fn main():
+  var calls = 0
+  let s = "a\tb{{c}}\"q\\é中-abcdefghijklmnopqrstuvwxyz0123456789ABCD"
+  var r = ""
+  for t in ["", "a\tb", "{{c}}", "é中", "\"q\\", "abcdefghijklmnopqrstuvwxyz0123456789ABCD", "nope"]:
+    if t in ["", "a\tb", "{{c}}", "é中", "abcdefghijklmnopqrstuvwxyz0123456789ABCD", "\"q\\"]: r = r + "1"
+    else: r = r + "0"
+  let v = s[s.len - 40..s.len]
+  if not (v in ["abcdefghijklmnopqrstuvwxyz0123456789ABCD"]): r = r + "!"
+  var c = 0
+  for i in 0..3:
+    if word(i, &calls) in ["for", "", "for"]: c += 1
+  r = r + " calls={calls}"
+  var ints = " "
+  for n in [9223372036854775807, 0, -5, 7]:
+    if n in [7, 9223372036854775807, 3]: ints = ints + "1"
+    else: ints = ints + "0"
+  r = r + ints
+  let other = "zz"
+  var mixed = " "
+  for t in ["zz", "a", "b", "q"]:
+    if t in ["a", other, "q"]: mixed = mixed + "1"
+    else: mixed = mixed + "0"
+  r = r + mixed
+  var one = " "
+  if "x" in ["x"]: one = one + "1"
+  if "y" in ["x"]: one = one + "1"
+  else: one = one + "0"
+  r = r + one
+  if c == 2: r = r + " ok"
+  print(r)

@@ -2117,6 +2117,7 @@ type Var:
   base: Int
   rgn: Str = ""   # a let whose value was built in a region (rgn_box): the region's C variable
   bits: Bool = false   # a [Bool] kept as bits (vu_bits: see bits_ok)
+  hc: Str = ""   # a Str that can't change, a key of two or more lookups: its hash cache's C variable (hc_decl)
 
 # What the language server knows about a name: a top-level item (k: fn, type, enum, const, iface,
 # variant), or a variable (k: var; sig is its type; line its declaration).
@@ -2410,6 +2411,7 @@ type G:
   fdefs: {Str: Node} = {}   # "Struct.field" -> the field's default (a constant expression)
   n32: {Str: Bool} = {}     # "Struct.field" of the fields declared Int32 (stored as int32_t, typed Int)
   known_ents: [Str] = []    # "var|key|cvar": inside `if key in m:`, m[key] is *cvar, found once (if_chain)
+  hc_names: {Str: Bool} = {}   # names that are the key of two or more map lookups in the function being made (hc_decl)
 
 fn new_gen(ctx: Ctx, var files: [Ctx]) -> G:
   var cps: [Str] = []
@@ -4103,7 +4105,7 @@ fn place_at(var g: G, e: Node) -> Place:
         let want = "{b.root}|" + e.kids[1].name + "|"
         for ke in g.known_ents:
           if ke.startswith(want): return Place(true, b.root, "(*" + ke[want.len..ke.len] + ")", map_val(b.ty), false, b.ro)
-      return Place(true, b.root, "(*vu_mget_" + mg(g, b.ty) + "(&" + b.code + ", " + kr + ", {e.line}))", map_val(b.ty), false, b.ro)
+      return Place(true, b.root, "(*" + mfn(g, "mget", b.ty, e.kids[1]) + "&" + b.code + ", " + kr + ", {e.line}))", map_val(b.ty), false, b.ro)
     if tkind(g, b.ty) != "list":
       err(g, e.line, "can't index a " + tn(b.ty) + "; only lists, strings and maps can be indexed")
     let i = value(&g, e.kids[1], "Int")
@@ -4146,6 +4148,45 @@ fn key_begin(var g: G, e: Node, key: Str) -> Bw:
   let b = bw_begin(&g, e, key)
   if b.ty != key: err(g, e.line, "this map has " + tn(key) + " keys, not " + tn(b.ty))
   return b
+
+# The C call (up to its next argument) of map lookup f (mget, mhas, mslot...) in a map of type mt
+# with key k: the twin that takes the key's hash cache first (vu_mgetc_...: rt/map_sc.c) when k is a
+# Str variable that has one (hc_decl)
+fn mfn(g: G, f: Str, mt: Str, k: Node) -> Str:
+  # (not in a par loop's body: that is a function of its own, run on several threads)
+  if k.k == "name" and map_key(mt) == "Str" and not g.par_on:
+    let v = lookup(g, k.name)
+    if v >= 0 and g.vars[v].hc != "": return "vu_" + f + "c_" + mg(g, mt) + "(&" + g.vars[v].hc + ", "
+  return "vu_" + f + "_" + mg(g, mt) + "("
+
+# x in ["if", "else", ...] (or [1, 2, ...]): a list of literal Strs (Ints) is never built; x is
+# compared with each, in order, as x == "if" or x == "else" ... (the list cost an allocation, a store
+# per element and a free each time: a tokenizer's keyword test over 16 words took 2.8 times the
+# instructions). CT("", "") when e isn't one.
+fn in_literals(var g: G, e: Node) -> CT:
+  let l = e.kids[1]
+  if l.k != "list" or l.kids.len == 0 or l.kids.len > 64: return CT("", "")
+  var kind = l.kids[0].k + ""
+  if kind != "str" and kind != "int": return CT("", "")
+  for it in l.kids:
+    if it.k != kind: return CT("", "")
+    if kind == "str" and not all_text(it): return CT("", "")
+    if kind == "int" and it.big: return CT("", "")
+  var et = "Str"
+  if kind == "int": et = "Int"
+  if probe_type(&g, e.kids[0]) != et: return CT("", "")
+  let xb = bw_begin(&g, e.kids[0], et)
+  if xb.ty != et: return CT("", "")
+  let xv = tmp(&g)
+  var tests: [Str] = []
+  for it in l.kids:
+    if kind == "str":
+      let t = text_of(it)
+      tests.push("vu_str_eq(" + xv + ", &(vu_str){{(uint8_t *)" + cstr(t) + ", {t.len}, 0}})")
+    else: tests.push(xv + " == INT64_C({it.ival})")
+  var decl = "int64_t " + xv + " = " + xb.code + ";"
+  if kind == "str": decl = "const vu_str *" + xv + " = &(" + xb.code + ");"
+  return bw_end(&g, e.kids[0], xb, "({{ " + decl + " (" + join(tests, " || ") + "); }})", "Bool")
 
 fn key_ptr(g: G, b: Bw, key: Str) -> Str:
   if b.p.ok or key == "Str": return "&" + b.code
@@ -4712,6 +4753,8 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     return bw_end(&g, e.kids[oi], b, "(" + b.code + " " + op + " NULL)", "Bool")
   if op == "*" and e.kids[0].k == "list": return repeat(&g, e, expect)
   if op == "in":
+    let lit = in_literals(&g, e)
+    if lit.ty != "": return lit
     slice_view_ok(&g, e.kids[1], e)
     slice_view_ok(&g, e.kids[0], e)
     let bm = bw_begin(&g, e.kids[1], "")
@@ -4748,7 +4791,7 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     if tkind(g, bm.ty) != "map": err(g, e.line, "'in' checks whether a key is in a map, an element in a list, or a Str inside a Str; this is " + tn(bm.ty))
     let key = map_key(bm.ty)
     let kb = key_begin(&g, e.kids[0], key)
-    let inner = bw_end(&g, e.kids[0], kb, "vu_mhas_" + mg(g, bm.ty) + "(&" + bm.code + ", " + key_ptr(g, kb, key) + ")", "Bool")
+    let inner = bw_end(&g, e.kids[0], kb, mfn(g, "mhas", bm.ty, e.kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ")", "Bool")
     return bw_end(&g, e.kids[1], bm, inner.code, inner.ty)
   if op == "+" or op == "==" or op == "!=" or op == "<" or op == ">" or op == "<=" or op == ">=":
     if probe_type(&g, e.kids[0]) == "Str": return str_op(&g, e)
@@ -4896,7 +4939,7 @@ fn g_index(var g: G, e: Node) -> CT:
     let val = map_val(t)
     if not b.p.ok and val == "Str":
       let kb = key_begin(&g, e.kids[1], key)
-      let inner = bw_end(&g, e.kids[1], kb, "vu_str_dup(vu_mget_" + mg(g, t) + "(&" + b.code + ", " + key_ptr(g, kb, key) + ", {e.line}))", "Str")
+      let inner = bw_end(&g, e.kids[1], kb, "vu_str_dup(" + mfn(g, "mget", t, e.kids[1]) + "&" + b.code + ", " + key_ptr(g, kb, key) + ", {e.line}))", "Str")
       return bw_end(&g, e.kids[0], b, inner.code, inner.ty)
     if not b.p.ok and not is_copy(g, val):
       err(g, e.line, "can't take a value out of a temporary map; store the map in a variable first")
@@ -4904,7 +4947,7 @@ fn g_index(var g: G, e: Node) -> CT:
       if key_ref(&g, e.kids[1], "Str", e.line) == "":
         err(g, e.line, "to use a " + tn(val) + " stored in a map, put the key in a variable first: let k = ...; then m[k]")
     let kb = key_begin(&g, e.kids[1], key)
-    let inner = bw_end(&g, e.kids[1], kb, "(*vu_mget_" + mg(g, t) + "(&" + b.code + ", " + key_ptr(g, kb, key) + ", {e.line}))", val)
+    let inner = bw_end(&g, e.kids[1], kb, "(*" + mfn(g, "mget", t, e.kids[1]) + "&" + b.code + ", " + key_ptr(g, kb, key) + ", {e.line}))", val)
     return bw_end(&g, e.kids[0], b, inner.code, inner.ty)
   if k != "list": err(g, e.line, "can't index a " + tn(t) + "; only lists and strings can be indexed")
   let et = inner_of(t)
@@ -5001,7 +5044,7 @@ fn map_method(var g: G, e: Node) -> CT:
     write_check(&g, p, e.line, false)
     let key = map_key(p.ty)
     let kb = key_begin(&g, e.kids[1].kids[0], key)
-    return bw_end(&g, e.kids[1].kids[0], kb, "vu_mremove_" + mg(g, p.ty) + "(&" + p.code + ", " + key_ptr(g, kb, key) + ")", "Bool")
+    return bw_end(&g, e.kids[1].kids[0], kb, mfn(g, "mremove", p.ty, e.kids[1].kids[0]) + "&" + p.code + ", " + key_ptr(g, kb, key) + ")", "Bool")
   if nargs_of(e) != 2: err(g, e.line, "m.get(key, default) takes a key and a default value")
   let bm = bw_begin(&g, e.kids[0].kids[0], "")
   let mt = bm.ty
@@ -5015,10 +5058,10 @@ fn map_method(var g: G, e: Node) -> CT:
     # a copy of the value (the map keeps its own), or the default
     let dv = tmp(&g)
     let ev = tmp(&g)
-    let sc = "({{ vu_str " + dv + " = " + d.code + "; vu_str *" + ev + " = vu_mfindv_" + mg(g, mt) + "(&" + bm.code + ", " + key_ptr(g, kb, key) + "); if (" + ev + ") {{ drop_Str(&" + dv + "); " + dv + " = vu_str_dup(" + ev + "); }} " + dv + "; }})"
+    let sc = "({{ vu_str " + dv + " = " + d.code + "; vu_str *" + ev + " = " + mfn(g, "mfindv", mt, e.kids[1].kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + "); if (" + ev + ") {{ drop_Str(&" + dv + "); " + dv + " = vu_str_dup(" + ev + "); }} " + dv + "; }})"
     let sinner = bw_end(&g, e.kids[1].kids[0], kb, sc, "Str")
     return bw_end(&g, e.kids[0].kids[0], bm, sinner.code, sinner.ty)
-  let inner = bw_end(&g, e.kids[1].kids[0], kb, "vu_mgetor_" + mg(g, mt) + "(&" + bm.code + ", " + key_ptr(g, kb, key) + ", " + d.code + ")", val)
+  let inner = bw_end(&g, e.kids[1].kids[0], kb, mfn(g, "mgetor", mt, e.kids[1].kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ", " + d.code + ")", val)
   return bw_end(&g, e.kids[0].kids[0], bm, inner.code, inner.ty)
 
 fn construct_variant(var g: G, e: Node, vname: Str, expect: Str) -> CT:
@@ -9057,6 +9100,7 @@ fn s_let(var g: G, n: Node) -> Bool:
       let v = new_var(&g, n.name, "Str", vc, "view", false, true, n.line)
       declare(&g, v)
       emit(&g, "vu_str *" + vc + " = &" + r.p.code + ";")
+      hc_decl(&g, v)
       let si = g.scopes.len - 1
       g.scopes[si].softs.push(v)
       g.scopes[si].soft_roots.push(soft_root(g, r.p.root))
@@ -9095,6 +9139,7 @@ fn s_let(var g: G, n: Node) -> Bool:
     g.vars[v].rgn = rv
     emit(&g, "VU_RGN_ON(" + rb + ", " + rv + "); " + ct(g, c.ty) + " " + cname + " = " + c.code + "; VU_RGN_OFF(" + rb + ", " + rv + ");")
   else: emit(&g, ct(g, c.ty) + " " + cname + " = " + c.code + ";")
+  hc_decl(&g, v)
   return false
 
 # let x = s[a..b] of a string in a variable (or a field, an element): x is a view of those bytes in s,
@@ -9131,6 +9176,7 @@ fn str_slice_let(var g: G, n: Node) -> Bool:
   let v = new_var(&g, n.name, "Str", vc, "view", false, true, n.line)
   declare(&g, v)
   emit(&g, "vu_str *" + vc + " = &" + hv + ";")
+  hc_decl(&g, v)
   let si = g.scopes.len - 1
   g.scopes[si].softs.push(v)
   g.scopes[si].soft_roots.push(soft_root(g, b.root))
@@ -9468,7 +9514,7 @@ fn map_insert(var g: G, n: Node, mt: Str) -> Bool:
     let xv = tmp(&g)
     var upd = "*" + pv + " " + rhs.op + " " + xv
     if val == "Int": upd = int_call(&g, int_op(rhs.op), "*" + pv, xv, n.line)
-    emit(&g, "{{ " + ct(g, val) + " " + dv + " = " + d.code + "; " + ct(g, val) + " " + xv + " = " + x.code + "; " + ct(g, val) + " *" + pv + " = vu_mslot_" + mg(g, mt) + "(&" + mp.code + ", " + kr + ", " + dv + ", false); *" + pv + " = " + upd + "; }}")
+    emit(&g, "{{ " + ct(g, val) + " " + dv + " = " + d.code + "; " + ct(g, val) + " " + xv + " = " + x.code + "; " + ct(g, val) + " *" + pv + " = " + mfn(g, "mslot", mt, ke) + "&" + mp.code + ", " + kr + ", " + dv + ", false); *" + pv + " = " + upd + "; }}")
     return false
   let c = stmt_value(&g, n.kids[1], val)
   read_check(g, mp, n.line)
@@ -9487,10 +9533,10 @@ fn map_insert(var g: G, n: Node, mt: Str) -> Bool:
       # (a key that must be copied anyway is copied by the map, and only when it's new)
       if not kc.startswith("vu_str_dup("):
         let kv = tmp(&g)
-        emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; vu_str " + kv + " = " + kc + "; vu_mtake_" + mg(g, mt) + "(&" + mp.code + ", &" + kv + ", " + tv + ", {n.line}); }}")
+        emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; vu_str " + kv + " = " + kc + "; " + mfn(g, "mtake", mt, ke) + "&" + mp.code + ", &" + kv + ", " + tv + ", {n.line}); }}")
         return false
   let kr = key_ref(&g, ke, key, n.line)
-  emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; vu_mset_" + mg(g, mt) + "(&" + mp.code + ", " + kr + ", " + tv + ", {n.line}); }}")
+  emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; " + mfn(g, "mset", mt, ke) + "&" + mp.code + ", " + kr + ", " + tv + ", {n.line}); }}")
   return false
 
 fn s_return(var g: G, n: Node) -> Bool:
@@ -9535,6 +9581,42 @@ fn s_if(var g: G, n: Node) -> Bool:
   if_chain(&g, n, &ends)
   return finish_ends(&g, ends)
 
+# ---- Str keys' hash cache
+# A Str variable that can't change (a let, a loop's variable, a read-only parameter) and is the key of
+# two or more map lookups in its function (m[k], k in m, m.get(k, d), m.remove(k), m[k] = v...) gets a
+# vu_hc beside it: its first lookup in a map with an index hashes it, and the later ones, in that map
+# or any other, take the hash from there (mfn picks the twins, rt/map_sc.c: vu_mhashc). Every map
+# hashes Str keys with the same per-run key, so one hash serves them all: a group-by that keeps a
+# count, a total and a maximum per key in three maps hashes each row's key once, not three times.
+# (Rust's HashMap keys each map with its own SipHash keys, and Go seeds each map on its own, so a
+# hash can't be shared between maps there.) A map on SipHash (the flood check) hashes as before.
+
+# How many times each name is a map lookup's key in e (counted by syntax: a list index or a substring
+# test counts too, which costs only an unused cache)
+fn hc_count(e: Node, var n: {Str: Int}):
+  if e.k == "index" and e.kids.len == 2 and e.kids[1].k == "name": n[e.kids[1].name] = n.get(e.kids[1].name, 0) + 1
+  elif e.k == "bin" and e.op == "in" and e.kids.len == 2 and e.kids[0].k == "name": n[e.kids[0].name] = n.get(e.kids[0].name, 0) + 1
+  elif e.k == "call" and e.kids.len >= 2 and e.kids[0].k == "field" and (e.kids[0].name == "get" or e.kids[0].name == "remove"):
+    let a = e.kids[1]
+    if not a.flag and a.kids.len == 1 and a.kids[0].k == "name": n[a.kids[0].name] = n.get(a.kids[0].name, 0) + 1
+  for x in e.kids: hc_count(x, &n)
+
+fn hc_names_of(body: Node) -> {Str: Bool}:
+  var n: {Str: Int} = {}
+  hc_count(body, &n)
+  var out: {Str: Bool} = {}
+  for k, c in n:
+    if c >= 2: out[k] = true
+  return out
+
+# After variable v's declaration: its hash cache, if it is a Str that can't change and a key of two
+# or more lookups in the function
+fn hc_decl(var g: G, v: Int):
+  if v < 0 or g.vars[v].ty != "Str" or g.vars[v].mutable or g.par_on or not (g.vars[v].name in g.hc_names): return
+  let c = tmp(&g)
+  emit(&g, "vu_hc " + c + " = {{0}};")
+  g.vars[v].hc = c
+
 # `if k in m:` whose block names m only as m[k] (and k can't change): the entry, found once
 fn in_fusion(var g: G, n: Node) -> Bool:
   let c = n.kids[0]
@@ -9561,7 +9643,7 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
     read_check(g, mp, n.line)
     read_check(g, kp, n.line)
     let ev = tmp(&g)
-    emit(&g, ct(g, map_val(mp.ty)) + " *" + ev + " = vu_mfindv_" + mg(g, mp.ty) + "(&" + mp.code + ", &" + kp.code + ");")
+    emit(&g, ct(g, map_val(mp.ty)) + " *" + ev + " = " + mfn(g, "mfindv", mp.ty, c.kids[0]) + "&" + mp.code + ", &" + kp.code + ");")
     let snap = snapshot(g)
     open(&g, "if (" + ev + ") {{")
     g.known_ents.push("{mp.root}|" + c.kids[0].name + "|" + ev)
@@ -11942,6 +12024,7 @@ fn each_slice(var g: G, n: Node) -> Bool:
   let vv = new_var(&g, n.name, et, vc, "ref", false, true, n.line)
   declare(&g, vv)
   emit(&g, ct(g, et) + " *" + vc + " = &" + lp + "->data[" + ix + "];")
+  hc_decl(&g, vv)
   let div = run_block(&g, n.kids[1])
   let lpi = g.loops.pop()
   g.vars[root].frozen.pop()
@@ -13698,6 +13781,7 @@ fn each_split(var g: G, n: Node) -> Bool:
   let vv = new_var(&g, n.name, et, vc, "ref", n.flag, true, n.line)
   declare(&g, vv)
   emit(&g, ct(g, et) + " *" + vc + " = &" + pc + ";")
+  hc_decl(&g, vv)
   let div = run_block(&g, n.kids[1])
   let lpi = g.loops.pop()
   if root >= 0: g.vars[root].frozen.pop()
@@ -13780,6 +13864,7 @@ fn s_each(var g: G, n: Node) -> Bool:
     let kv = new_var(&g, n.name, et, kc, "ref", false, true, n.line)
     declare(&g, kv)
     emit(&g, ct(g, et) + " *" + kc + " = &" + kref + ";")
+    hc_decl(&g, kv)
     let val = map_val(t)
     let vc = var_cname(&g, n.name2)
     let vv = new_var(&g, n.name2, val, vc, "ref", n.flag, true, n.line)
@@ -13799,6 +13884,7 @@ fn s_each(var g: G, n: Node) -> Bool:
           let mv = lookup(g, pm)
           emit(&g, "vu_mpfs_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", " + lp + "->data, " + ix + " + {SPF_AHEAD}, " + ln + ");")
           rep_note(&g, "lookups in " + pm + " fetched {SPF_AHEAD} keys ahead")
+    hc_decl(&g, vv)
   let div = run_block(&g, n.kids[1])
   let lpi = g.loops.pop()
   if root >= 0: g.vars[root].frozen.pop()
@@ -15247,6 +15333,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.scopes = []
   push_scope(&g, false)
   elem_facts(&g, node.kids[1])
+  g.hc_names = hc_names_of(node.kids[1])
   g.loops = []
   g.par_on = false
   g.rest = []
@@ -15303,6 +15390,8 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   var dname = name + ""
   if g.cur_kbase != "": dname = g.cur_kbase + ""
   emit(&g, "VU_ENTER(" + cstr(disp(dname)) + ");")
+  for pa in params:
+    if not pa.is_own and not pa.is_var: hc_decl(&g, lookup(g, pa.name))
   tree_sum_unchecked(&g, node, name)
   # (the boxing copy: its node first, so a tree is laid out parent before children, as it's read)
   # (with --malloc and --san, at the return instead: a panic before it then leaves nothing for
@@ -22753,6 +22842,8 @@ fn rt_runtime() -> Str:
   s += "/* (a map scans its entries up to 8; past that hashing a key, a few multiplications since vu_fhash,\n"
   s += "   beats comparing it with each: 16 before, with SipHash) */\n"
   s += "#define VU_SMALL_MAP 8\n"
+  s += "/* A Str variable's hash, kept once computed (ok) for its later lookups in maps (vu_mhashc, map_sc.c) */\n"
+  s += "typedef struct {{ uint64_t h; bool ok; }} vu_hc;\n"
   s += "/* main runs on a thread with a 256 MB stack (reserved, not committed), so deeply recursive code such\n"
   s += "   as parsers and compilers works; recursion past that still stops cleanly with \"stack overflow\". */\n"
   s += "#define VU_MAIN_STACK ((size_t)256 << 20)\n"
@@ -34501,6 +34592,78 @@ fn map_code_sc(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "    e = vu_madd0_{m}(m, k, h, at, take);\n"
   s += "    m->ents[e].val = d;\n"
   s += "    return &m->ents[e].val;\n"
+  s += "}}\n"
+  s += "/* Lookups of a Str variable that can't change, looked up two or more times in its scope (codegen's\n"
+  s += "   hash cache, hc_decl in c4_stmt.vu): its hash, once computed, is kept in the variable's vu_hc and\n"
+  s += "   taken from there by every later lookup, in this map or another. A map with an index and not\n"
+  s += "   switched to SipHash hashes with vu_fhash, keyed per run, not per map: the same hash in every such\n"
+  s += "   map. A small map (no index) scans and needs no hash; a map on SipHash hashes as before (the flood\n"
+  s += "   check is untouched: an insert that probes far still switches the map in vu_madd). */\n"
+  s += "static inline __attribute__((always_inline)) uint64_t vu_mhashc_{m}(const {m} *m, const {kc} *k, vu_hc *c) {{\n"
+  s += "    if (m->sip) return vu_siphash(k->data, (size_t)k->len);\n"
+  s += "    if (!c->ok) {{ c->h = vu_fhash(k->data, (size_t)k->len); c->ok = true; }}\n"
+  s += "    return c->h;\n"
+  s += "}}\n"
+  s += "/* (k laundered: inlined with a key let from a literal, gcc 14 followed the literal's 4 bytes into\n"
+  s += "   vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */\n"
+  s += "static inline __attribute__((always_inline)) int64_t vu_mfindc0_{m}(vu_hc *c, const {m} *m, const {kc} *k) {{\n"
+  s += "    __asm__(\"\" : \"+r\"(k));\n"
+  s += "    if (!m->nidx) {{\n"
+  s += "        for (int64_t i = 0; i < m->nents; i++) {{\n"
+  s += "            const ME_{m} *en = &m->ents[i];\n"
+  s += "            if (vu_mlive_{m}(en) && (vu_str_eq(&en->key, k))) return i;\n"
+  s += "        }}\n"
+  s += "        return -1;\n"
+  s += "    }}\n"
+  s += "    uint64_t at;\n"
+  s += "    return vu_mfindh0_{m}(m, k, vu_mhashc_{m}(m, k, c), &at);\n"
+  s += "}}\n"
+  s += "static inline {vc} *vu_mfindvc_{m}(vu_hc *c, const {m} *m, const {kc} *k) {{\n"
+  s += "    int64_t e = vu_mfindc0_{m}(c, m, k);\n"
+  s += "    return e < 0 ? NULL : &m->ents[e].val;\n"
+  s += "}}\n"
+  s += "static inline {vc} *vu_mgetc_{m}(vu_hc *c, {m} *m, const {kc} *k, int line) {{\n"
+  s += "    int64_t e = vu_mfindc0_{m}(c, m, k);\n"
+  s += "    if (e < 0) vu_fail(line, \"key not found in map\");\n"
+  s += "    return &m->ents[e].val;\n"
+  s += "}}\n"
+  s += "static inline bool vu_mhasc_{m}(vu_hc *c, const {m} *m, const {kc} *k) {{ return vu_mfindc0_{m}(c, m, k) >= 0; }}\n"
+  s += "static bool vu_mremovec_{m}(vu_hc *c, {m} *m, const {kc} *k) {{\n"
+  s += "    int64_t e = vu_mfindc0_{m}(c, m, k);\n"
+  s += "    if (e < 0) return false;\n"
+  s += "    ME_{m} *en = &m->ents[e];\n"
+  s += "    if (en->key.cap < 0) m->adead += en->key.len;\n"
+  s += "    drop_Str(&en->key);\n"
+  s += "    en->key = (vu_str){{NULL, -1, 0}};\n"
+  s += "    m->live--;\n"
+  s += "    return true;\n"
+  s += "}}\n"
+  s += "static void vu_mputc_{m}(vu_hc *c, {m} *m, {kc} *k, {vc} v, bool take) {{\n"
+  s += "    __asm__(\"\" : \"+r\"(k));\n"
+  s += "    uint64_t h = 0, at = 0;\n"
+  s += "    int64_t e;\n"
+  s += "    if (m->nidx) {{ h = vu_mhashc_{m}(m, k, c); e = vu_mfindh0_{m}(m, k, h, &at); }}\n"
+  s += "    else e = vu_mfindc0_{m}(c, m, k);\n"
+  s += "    if (e >= 0) {{ ME_{m} *en = &m->ents[e]; en->val = v; if (take) drop_Str(k);(void)take; return; }}\n"
+  s += "    e = vu_madd0_{m}(m, k, h, at, take);\n"
+  s += "    m->ents[e].val = v;\n"
+  s += "}}\n"
+  s += "static void vu_msetc_{m}(vu_hc *c, {m} *m, const {kc} *k, {vc} v, int line) {{ (void)line; vu_mputc_{m}(c, m, ({kc} *)k, v, false); }}\n"
+  s += "static void vu_mtakec_{m}(vu_hc *c, {m} *m, {kc} *k, {vc} v, int line) {{ (void)line; vu_mputc_{m}(c, m, k, v, true); }}\n"
+  s += "static inline {vc} vu_mgetorc_{m}(vu_hc *c, const {m} *m, const {kc} *k, {vc} d) {{\n"
+  s += "    int64_t e = vu_mfindc0_{m}(c, m, k);\n"
+  s += "    return e < 0 ? d : m->ents[e].val;\n"
+  s += "}}\n"
+  s += "static {vc} *vu_mslotc_{m}(vu_hc *c, {m} *m, {kc} *k, {vc} d, bool take) {{\n"
+  s += "    __asm__(\"\" : \"+r\"(k));\n"
+  s += "    uint64_t h = 0, at = 0;\n"
+  s += "    int64_t e;\n"
+  s += "    if (m->nidx) {{ h = vu_mhashc_{m}(m, k, c); e = vu_mfindh0_{m}(m, k, h, &at); }}\n"
+  s += "    else e = vu_mfindc0_{m}(c, m, k);\n"
+  s += "    if (e >= 0) {{ if (take) drop_Str(k);(void)take; return &m->ents[e].val; }}\n"
+  s += "    e = vu_madd0_{m}(m, k, h, at, take);\n"
+  s += "    m->ents[e].val = d;\n"
+  s += "    return &m->ents[e].val;\n"
   s += "}}"
   return s
 
@@ -34804,7 +34967,64 @@ fn map_code_so(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "    m->ents[e].val = v;\n"
   s += "}}\n"
   s += "static void vu_msetp_{m}(const vu_spf *r, const {kc} *ks, int64_t i, {m} *m, const {kc} *k, {vc} v, int line) {{ (void)line; vu_mputp_{m}(r, ks, i, m, ({kc} *)k, v, false); }}\n"
-  s += "static void vu_mtakep_{m}(const vu_spf *r, const {kc} *ks, int64_t i, {m} *m, {kc} *k, {vc} v, int line) {{ (void)line; vu_mputp_{m}(r, ks, i, m, k, v, true); }}"
+  s += "static void vu_mtakep_{m}(const vu_spf *r, const {kc} *ks, int64_t i, {m} *m, {kc} *k, {vc} v, int line) {{ (void)line; vu_mputp_{m}(r, ks, i, m, k, v, true); }}\n"
+  s += "/* Lookups of a Str variable that can't change, looked up two or more times in its scope (codegen's\n"
+  s += "   hash cache, hc_decl in c4_stmt.vu): its hash, once computed, is kept in the variable's vu_hc and\n"
+  s += "   taken from there by every later lookup, in this map or another. A map with an index and not\n"
+  s += "   switched to SipHash hashes with vu_fhash, keyed per run, not per map: the same hash in every such\n"
+  s += "   map. A small map (no index) scans and needs no hash; a map on SipHash hashes as before (the flood\n"
+  s += "   check is untouched: an insert that probes far still switches the map in vu_madd). */\n"
+  s += "static inline __attribute__((always_inline)) uint64_t vu_mhashc_{m}(const {m} *m, const {kc} *k, vu_hc *c) {{\n"
+  s += "    if (m->sip) return vu_siphash(k->data, (size_t)k->len);\n"
+  s += "    if (!c->ok) {{ c->h = vu_fhash(k->data, (size_t)k->len); c->ok = true; }}\n"
+  s += "    return c->h;\n"
+  s += "}}\n"
+  s += "/* (k laundered: inlined with a key let from a literal, gcc 14 followed the literal's 4 bytes into\n"
+  s += "   vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */\n"
+  s += "static inline __attribute__((always_inline)) int64_t vu_mfindc0_{m}(vu_hc *c, const {m} *m, const {kc} *k) {{\n"
+  s += "    __asm__(\"\" : \"+r\"(k));\n"
+  s += "    if (!m->nidx) {{\n"
+  s += "        for (int64_t i = 0; i < m->nents; i++) {{\n"
+  s += "            const ME_{m} *en = &m->ents[i];\n"
+  s += "            if (vu_mlive_{m}(en) && (vu_str_eq(&en->key, k))) return i;\n"
+  s += "        }}\n"
+  s += "        return -1;\n"
+  s += "    }}\n"
+  s += "    uint64_t at;\n"
+  s += "    return vu_mfindh0_{m}(m, k, vu_mhashc_{m}(m, k, c), &at);\n"
+  s += "}}\n"
+  s += "static inline {vc} *vu_mfindvc_{m}(vu_hc *c, const {m} *m, const {kc} *k) {{\n"
+  s += "    int64_t e = vu_mfindc0_{m}(c, m, k);\n"
+  s += "    return e < 0 ? NULL : &m->ents[e].val;\n"
+  s += "}}\n"
+  s += "static inline {vc} *vu_mgetc_{m}(vu_hc *c, {m} *m, const {kc} *k, int line) {{\n"
+  s += "    int64_t e = vu_mfindc0_{m}(c, m, k);\n"
+  s += "    if (e < 0) vu_fail(line, \"key not found in map\");\n"
+  s += "    return &m->ents[e].val;\n"
+  s += "}}\n"
+  s += "static inline bool vu_mhasc_{m}(vu_hc *c, const {m} *m, const {kc} *k) {{ return vu_mfindc0_{m}(c, m, k) >= 0; }}\n"
+  s += "static bool vu_mremovec_{m}(vu_hc *c, {m} *m, const {kc} *k) {{\n"
+  s += "    int64_t e = vu_mfindc0_{m}(c, m, k);\n"
+  s += "    if (e < 0) return false;\n"
+  s += "    ME_{m} *en = &m->ents[e];\n"
+  s += "    if (en->key.cap < 0) m->adead += en->key.len;\n"
+  s += "    drop_Str(&en->key);drop_{vm}(&en->val);\n"
+  s += "    en->key = (vu_str){{NULL, -1, 0}};\n"
+  s += "    m->live--;\n"
+  s += "    return true;\n"
+  s += "}}\n"
+  s += "static void vu_mputc_{m}(vu_hc *c, {m} *m, {kc} *k, {vc} v, bool take) {{\n"
+  s += "    __asm__(\"\" : \"+r\"(k));\n"
+  s += "    uint64_t h = 0, at = 0;\n"
+  s += "    int64_t e;\n"
+  s += "    if (m->nidx) {{ h = vu_mhashc_{m}(m, k, c); e = vu_mfindh0_{m}(m, k, h, &at); }}\n"
+  s += "    else e = vu_mfindc0_{m}(c, m, k);\n"
+  s += "    if (e >= 0) {{ ME_{m} *en = &m->ents[e]; drop_{vm}(&en->val);en->val = v; if (take) drop_Str(k);(void)take; return; }}\n"
+  s += "    e = vu_madd0_{m}(m, k, h, at, take);\n"
+  s += "    m->ents[e].val = v;\n"
+  s += "}}\n"
+  s += "static void vu_msetc_{m}(vu_hc *c, {m} *m, const {kc} *k, {vc} v, int line) {{ (void)line; vu_mputc_{m}(c, m, ({kc} *)k, v, false); }}\n"
+  s += "static void vu_mtakec_{m}(vu_hc *c, {m} *m, {kc} *k, {vc} v, int line) {{ (void)line; vu_mputc_{m}(c, m, k, v, true); }}"
   return s
 
 fn map_code_ic(m: Str, kc: Str, vc: Str, vm: Str) -> Str:

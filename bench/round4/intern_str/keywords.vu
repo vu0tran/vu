@@ -1,0 +1,16 @@
+# Keyword tests: each word on stdin (gen.py words) checked against a set of 16 keywords written as a
+# list literal (`w in [...]`), the way a tokenizer classifies identifiers. Prints how many words are
+# keywords and a checksum of their lengths.
+
+fn main(os: Os):
+  let text = os.read_stdin() else ""
+  let t0 = os.clock()
+  var n = 0
+  var h = 0
+  for line in text.split("\n"):
+    for w in line.split(" "):
+      if w in ["if", "else", "for", "while", "fn", "let", "var", "return", "match", "type", "in", "and", "or", "not", "break", "continue"]:
+        n += 1
+        h = h *% 31 +% w.len
+  eprint("timed {os.clock() - t0:.3} s")
+  print("{n} {h}")

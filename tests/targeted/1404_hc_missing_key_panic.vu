@@ -1,0 +1,13 @@
+# attack: m[k] of a missing key whose hash an earlier lookup in another big map cached: the program stops with the lookup's own message and line, as without the cache
+# expect: panic key not found in map
+fn main():
+  var a: {Str: Int} = {}
+  var b: {Str: Int} = {}
+  for i in 0..100:
+    a["k{i}"] = i
+    b["k{i * 2}"] = i
+  var s = 0
+  for i in 0..100:
+    let k = "k{i}"
+    s += a[k] + b[k]
+  print("{s}")
