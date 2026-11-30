@@ -1,0 +1,37 @@
+# attack: tables rebuilt with the order list rewritten in place (and the new buckets kept over the start of the old table): removes between growths, a table rebuilt at the same size to drop removed buckets, keys removed and put back, a map emptied and refilled, Byte keys with Bool values (2-byte entries: the insertion-order rebuild), Str values, and every map's order read back after
+# expect: output 150301 6077469482816781096 | 0 70000 -6840047659490545072 | 256 1 128 | 20000 -3613272053643479839
+fn digest(m: {Int: Int}) -> Int:
+  var h = 0
+  for k, v in m: h = h *% 1000003 +% k *% 31 +% v
+  return h
+
+fn main():
+  var m: {Int: Int} = {}
+  for i in 0..300000:
+    m[i *% -7046029254386353131] = i
+    if i % 2 == 1: m.remove((i - 1) *% -7046029254386353131)
+    if i % 1000 == 999: m[(i - 999) *% -7046029254386353131] = -i
+  m[42] = 42
+  let a = "{m.len} {digest(m)}"
+  var c: {Int: Int} = {}
+  for round in 0..3:
+    for i in 0..70000: c[i * 1000003 + round] = i
+    if round < 2:
+      for i in 0..70000: c.remove(i * 1000003 + round)
+  let b = "{c.len - 70000} {c.len} {digest(c)}"
+  var bm: {Byte: Bool} = {}
+  for i in 0..256: bm[byte(255 - i)] = i % 2 == 0
+  var t = 0
+  for k, v in bm:
+    if v: t += 1
+  var first = 0
+  for k, v in bm:
+    first = int(k)
+    break
+  var sm: {Int: Str} = {}
+  for i in 0..40000:
+    sm[i * 977] = "s{i}"
+    if i % 2 == 0: sm.remove(i * 977)
+  var h = 0
+  for k, v in sm: h = h *% 1000003 +% k +% v.len
+  print("{a} | {b} | {bm.len} {first - 254} {t} | {sm.len} {h}")

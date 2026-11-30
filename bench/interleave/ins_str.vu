@@ -1,0 +1,21 @@
+# Counting N Str keys (default 4M, half of them distinct: each word twice, the second time 1M words
+# later) in a {Str: Int} map, the counting loop timed alone (to stderr), against ins_str_rs.rs.
+fn main(os: Os):
+    var n = 4000000
+    if os.env("N") != "": n = int(os.env("N")) else n
+    var x = 12345
+    var words: [Str] = []
+    for i in 0..n / 2:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        words.push("w{x >>> 24}")
+    var order: [Str] = []
+    for i in 0..n:
+        order.push(words[(i / 2 + (i % 2) * 500000) % (n / 2)])
+    let t0 = os.clock()
+    var m: {Str: Int} = {}
+    for w in order: m[w] = m.get(w, 0) + 1
+    let t1 = os.clock()
+    eprint("lookup loop {t1 - t0:.3} s (counts)")
+    var s = 0
+    for w in words: s += m[w]
+    print("{m.len} {s}")

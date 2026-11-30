@@ -121,8 +121,15 @@ check "check --checks: names the structs whose lists are a list per field (not o
 # tests' loops that only look keys up, and none of those that change the map
 out=$($VU check --checks targeted/1082_prefetch_order.vu 2>&1); rc=$?
 out2=$($VU check --checks targeted/1085_prefetch_changed.vu 2>&1)
-[ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'lookups in . fetched 16 keys ahead')" -eq 4 ] && ! echo "$out2" | grep -q "fetched"
+[ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'lookups in . fetched 16 keys ahead')" -eq 4 ] && ! echo "$out2" | grep -q "lookups in . fetched"
 check "check --checks: names the loops whose map lookups are fetched ahead (none that change the map)" $? "rc=$rc out=[$out] out2=[$out2]"
+
+# --checks says which loops fetch their inserts ahead (ins_prefetch, c4_stmt.vu): in 1146, only the
+# inclusive range and the list the body changes; a call, a variable changed in an if or passed with &, a
+# nested loop and a step aren't
+out=$($VU check --checks targeted/1146_ins_fetch_plain.vu 2>&1); rc=$?
+[ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'inserts into . fetched 16 keys ahead')" -eq 2 ] && echo "$out" | grep -q 'inserts into g fetched' && echo "$out" | grep -q 'inserts into h fetched'
+check "check --checks: names the loops whose inserts are fetched ahead (only those whose keys can be computed ahead)" $? "rc=$rc out=[$out]"
 
 # --checks says which loops run their tree searches 16 at a time (tree_loop, c4_stmt.vu)
 out=$($VU check --checks targeted/1087_tree_interleave.vu 2>&1); rc=$?

@@ -1,0 +1,34 @@
+# Where fetching inserts ahead can't help: counting 10M keys into G groups (default 1000; a map that
+# stays in the cache), from a list (for k in keys) and from a stepped variable (for i in 0..n), each loop
+# timed alone (to stderr). With 10M passes both loops take the copy that fetches (the passes could make
+# the map big), which then finds the table small on every pass.
+fn from_list(keys: [Int]) -> {Int: Int}:
+    var m: {Int: Int} = {}
+    for k in keys: m[k] = m.get(k, 0) + 1
+    return m
+
+fn from_steps(n: Int, g: Int) -> {Int: Int}:
+    var m: {Int: Int} = {}
+    var x = 12345
+    for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        m[(x >>> 33) % g] = i
+    return m
+
+fn main(os: Os):
+    var n = 10000000
+    var g = 1000
+    if os.env("N") != "": n = int(os.env("N")) else n
+    if os.env("G") != "": g = int(os.env("G")) else g
+    var keys: [Int] = []
+    var x = 99
+    for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        keys.push((x >>> 33) % g)
+    let t0 = os.clock()
+    let a = from_list(keys)
+    let t1 = os.clock()
+    let b = from_steps(n, g)
+    let t2 = os.clock()
+    eprint("lookup loop {t1 - t0:.3} s (list); steps {t2 - t1:.3} s")
+    print("{a.len} {b.len} {a[0]} {b[1]}")

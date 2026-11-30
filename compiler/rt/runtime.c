@@ -441,6 +441,39 @@ static inline __attribute__((always_inline)) int64_t vu_mod(int64_t a, int64_t b
     if (__builtin_expect(b == -1 && a == INT64_MIN, 0)) vu_overflow(line);
     return b == -1 ? 0 : a % b;
 }
+/* For the copy of a key's computation that a loop runs ahead of itself to fetch its inserts early
+   (ins_prefetch, c4_stmt.vu), which must never stop the program or fault: in unsigned arithmetic,
+   / and % by 0 or -1 give a value, and a list element past the list's length reads as 0. */
+static inline uint64_t vu_pf_div(uint64_t a, uint64_t b) { int64_t x = (int64_t)a, y = (int64_t)b; return y == 0 ? 0 : y == -1 ? (uint64_t)0 - a : (uint64_t)(x / y); }
+static inline uint64_t vu_pf_mod(uint64_t a, uint64_t b) { int64_t x = (int64_t)a, y = (int64_t)b; return y == 0 || y == -1 ? 0 : (uint64_t)(x % y); }
+static inline uint64_t vu_pf_at(const int64_t *d, int64_t n, uint64_t i) { return i < (uint64_t)n ? (uint64_t)d[i] : 0; }
+/* ins_prefetch's sample of a loop's keys, taken before the loop when its map is small now but its passes
+   could make it big: VU_PF_SAMPLE keys spread over the passes, in a set of their own. n samples of G
+   different keys repeat about n^2 / 2G times, so few repeats say there are at least VU_PF_KEYS
+   different keys (a table of 8 MB or more: worth fetching for), and many say the map stays small.
+   Keys spanning less than 4 times the passes will make the map dense (rt/map_ic.c), which isn't
+   fetched for either (vu_mpf_on): bench/lib/idmap's m[i] = ... took 10% more instructions. */
+#define VU_PF_SAMPLE 1024
+#ifndef VU_PF_KEYS
+#define VU_PF_KEYS 131072
+#endif
+typedef struct { uint64_t key[2 * VU_PF_SAMPLE]; uint8_t used[2 * VU_PF_SAMPLE]; int64_t n, dup, lo, hi; } vu_pf_smp;
+static inline void vu_pf_smp_add(vu_pf_smp *s, uint64_t k) {
+    if (!s->n || (int64_t)k < s->lo) s->lo = (int64_t)k;
+    if (!s->n || (int64_t)k > s->hi) s->hi = (int64_t)k;
+    uint64_t i = (k * 0x9E3779B97F4A7C15ULL) >> 53;   /* (11 bits: 2 * VU_PF_SAMPLE slots) */
+    while (s->used[i]) {
+        if (s->key[i] == k) { s->n++; s->dup++; return; }
+        i = (i + 1) & (2 * VU_PF_SAMPLE - 1);
+    }
+    s->used[i] = 1;
+    s->key[i] = k;
+    s->n++;
+}
+static inline bool vu_pf_smp_many(const vu_pf_smp *s, int64_t trips) {
+    if ((uint64_t)s->hi - (uint64_t)s->lo < 4 * (uint64_t)trips) return false;
+    return s->dup == 0 || (uint64_t)s->n * (uint64_t)s->n / (2 * (uint64_t)s->dup) >= (uint64_t)VU_PF_KEYS;
+}
 static inline uint8_t vu_byte(int64_t v, int line) {
     if (__builtin_expect((uint64_t)v > 255, 0)) vu_fail(line, "%lld does not fit in a Byte (0..255)", (long long)v);
     return (uint8_t)v;

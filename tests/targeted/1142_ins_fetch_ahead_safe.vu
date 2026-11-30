@@ -1,0 +1,33 @@
+# attack: keys whose computation would fail only past the loop's end, where the copy that runs 16 passes ahead computes them: a division by zero, a shift by a negative amount, a list read past its end, and % by 0 and by -1; the loop must run to its end with the plain loop's results
+# expect: output 300000 830277517539243899 | 300000 300000 69 | 8633396603631996964 -1
+fn digest(m: {Int: Int}) -> Int:
+  var h = 0
+  for k, v in m: h = h *% 1000003 +% k *% 31 +% v
+  return h
+
+fn divs(n: Int) -> {Int: Int}:
+  var m: {Int: Int} = {}
+  for i in 0..n:
+    m[1000000007 / (n + 5 - i) + i * 3037000499 / (n + 10 - i)] = i
+  return m
+
+fn tail(xs: [Int]) -> {Int: Int}:
+  var m: {Int: Int} = {}
+  for i in 0..xs.len: m[xs[i]] = i
+  return m
+
+fn shifts(var m: {Int: Int}, n: Int):
+  for i in 0..n: m[(i *% 77 + 1) << (n - 1 - i)] = i
+
+fn mods(var m: {Int: Int}, n: Int):
+  for i in 0..n: m[(i *% 2654435761) % (n + 2 - i)] = -1
+
+fn main():
+  let a = divs(300000)
+  var xs: [Int] = []
+  for i in 0..300000: xs.push(i *% 2654435761 +% 7)
+  var b = tail(xs)
+  let lb = b.len
+  shifts(&b, 64)
+  mods(&b, 16)
+  print("{a.len} {digest(a)} | {xs.len} {lb} {b.len - lb} | {digest(b)} {b[0]}")

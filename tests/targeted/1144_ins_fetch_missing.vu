@@ -1,0 +1,16 @@
+# attack: m[k] += 1 in a loop fetched ahead, on keys that are all there but the last one: the fetches of the keys ahead (one of them missing) change nothing, and the missing key stops the loop with the usual message
+# expect: panic key not found
+fn fill(n: Int) -> {Int: Int}:
+  var m: {Int: Int} = {}
+  for i in 0..n: m[i * 7919] = i
+  return m
+
+fn bump(var m: {Int: Int}, n: Int):
+  for i in 0..n: m[i * 7919] += 1
+
+fn main():
+  var m = fill(300000)
+  bump(&m, 300000)
+  print("{m[7919]}")
+  bump(&m, 300001)
+  print("unreachable")

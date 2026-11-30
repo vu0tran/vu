@@ -5458,3 +5458,66 @@ The prefetch tests were renumbered 1082-1086 (main took 1064-1081); one of them 
 nested loop isn't fetched ahead. All 1003 targeted tests passed (`run_quick.sh ""`) after the tree
 change; 121 map/dense/prefetch/tree/json tests after the rebuild change; try.sh (ASan/UBSan, C
 audit) on every new test. Not measured on Linux.
+
+## Inserts fetched ahead (branch idea-batch-insert)
+
+Measured on the M1 Max, loaded by other sessions (load 6-8), medians of 5 alternating runs, identical
+output (details and every table: bench/interleave/NOTES.md).
+
+**Inserts (ins_prefetch in c4_stmt.vu, vu_mpfw in rt/map_ic.c and map_io.c).** A range loop, or a
+loop over a list of numbers, that inserts into or updates a big Int-key map (`m[k] = v`, `m[k] += x`,
+`m[k] = m.get(k, d) + x`, also inside an if) with a key computed from its counter, a list's elements
+or Int variables its top level steps by arithmetic runs a copy of the key's computation 16 passes
+ahead and fetches where that insert will write. The inserts are the plain loop's, in its order, so
+rebuilds mid-loop, duplicate keys and insertion order are as before by construction; the copy can't
+fail (unsigned arithmetic, masked shifts, / and % by 0 or -1 give a value, list reads bounded, no
+calls). Two copies, chosen before the loop by whether the passes could make the table big; each pass
+first tests the table's size. To keep small maps' loops as they were: the fetching copy calls twins of
+the inserts (with a second caller, clang had stopped inlining vu_mset: 15-23% on a cache-resident
+map), stepped variables' copies start only when the table is found big, and a list loop whose sampled
+keys repeat (a few groups) or will be dense takes the plain copy (vu_pf_smp). Dense layouts aren't
+fetched for (1.25x from a list, 1.2x slower from a stepped variable).
+
+**Rebuilding a big Int-key map (vu_mrehash).** The new buckets kept for the order list go in a compact
+array over the start of the old table (its random reads 0.135 s to 0.06 at 16M keys; fetched 64 ahead,
+0.05), the order list is rewritten in place (no second one: max RSS 1255 MB to 1142, Rust's 1147),
+and the mirror control byte is stored only for the first 8 buckets. A new key in a table with room
+takes a short path in vu_mputx (20 fewer instructions an insert, the same time).
+
+bench/interleave/ins.vu (16M random inserts): origin/main 0.661 s, this branch 0.500 s, Rust 0.520 s
+(was 1.27 times Rust's time, now 0.96); whole run 0.52 s, 4.03 G instructions (origin/main 0.69 s,
+3.95 G; Rust 0.56 s, 2.80 G). bench/design/pf_map: 1.86 s to 1.71 (Rust 2.21). mp.vu: 0.86 to 0.68 s.
+Small maps (ins_small.vu, 10M passes into 1,000 / 100,000 / 1M groups): 0.012 / 0.017 / 0.053 s
+against 0.012 / 0.018 / 0.056, about 4 more instructions a pass (0.70 to 0.79 G at 1,000 groups);
+flat.vu, bench/lib intmap, idmap, wordfreq and knucleotide the same times (idmap +1.4% instructions).
+
+**Str keys (each_str_prefetch, vu_mpfs in rt/map_sc.c and map_so.c).** `for w in words:` whose body
+looks w up in or inserts it into a Str-key map fetches the index slot of the key 32 on, once the map
+takes 8 MB. bench/interleave/ins_str.vu (4M counts, 2M keys): 0.183 s to 0.144 (Rust with FxHash 0.299
+s); whole run 0.42 to 0.33 s.
+
+std/data: sum_by and count_by with Int keys never build a big map (dense array, one small table, or
+cache-sized parts), so nothing changed there. A chunked sum_by_str feeding a fetched loop measured the
+same as origin/main with 13% more instructions (group_str.vu: the time is in copying names and
+sorting), so it was dropped. Not done: keys from calls, Str keys in range loops or computed, struct
+fields as keys, loops inside loops, more than one map's inserts in a loop. Not measured on Linux.
+
+Attack rounds. Round 1 (1140-1146): maps built from a stepped LCG with keys repeated within 16 passes
+and many rebuilds mid-loop, a second loop overwriting and adding; counting and m[k] += on lists, a list
+shorter than the distance, an empty list; keys that fail only past the loop's end, where the copy runs
+(division by zero, a negative shift, a list read past its end, % by 0 and -1); an overflow in the key
+partway (the same panic at the same line) and a missing key with m[k] += 1; every layout (Str values
+and the owned-value twins, values-only, dense out of order then pushed back to hashed, removes in the
+body, continue and break); loops that must stay plain (a call, a variable changed in an if or passed
+with &, nested, a step) next to an inclusive range and a list the body changes. Found: nothing wrong;
+the plain-copy costs above were found by benchmarks, not by the tests. Round 2 (1147-1151): Str-key
+counting, w in m, m.get, m[w], a Str-valued map, the map replaced by {} partway, continue and break,
+a small map; rebuilds with the order list in place (removes between growths, same-size rebuilds,
+keys put back, Byte keys with Bool values on the insertion-order path); the sample's choice (keys
+that repeat then don't, dense, negative), a map replaced inside the loop, a var-parameter map, two
+stepped variables, a map that starts big; tasks building their own maps (and TSan); sum_by_str and
+count_by_str. Found nothing. tests/run_cli.sh's prefetch check now counts lookup notes only, and a new
+check counts the insert notes. All targeted tests pass (`run_quick.sh ""`: 1011, then 161 map, data,
+Str and prefetch tests after the last change); try.sh (ASan/UBSan, C audit) clean on every new test.
+run_cli.sh's `build --static` and run_selfhost.sh's r22_13 (clang crashes on a 20,000-term chain) fail
+on this Mac with origin/main's compiler too. Not run here: the full gate.

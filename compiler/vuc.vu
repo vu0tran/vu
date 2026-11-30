@@ -2367,6 +2367,9 @@ type G:
   plain_idx: {Int: Str} = {} # index node id -> its index in C, for reads and writes checked before the loop
   tree_fns: {Str: Node} = {}  # searches down a tree a loop may run 16 at a time (tree_prepare, c4_stmt.vu)
   pf_lets: {Int: Str} = {}  # let node id -> "list counter map...": after it, the maps' lookups of keys ahead are started (each_prefetch)
+  ipf_pre: {Int: Node} = {} # statement id -> the loop whose pass it starts: before it, the key 16 passes ahead is fetched (ins_prefetch)
+  ipf_sv: {Str: Str} = {}   # (ins_prefetch: the variables the key's computation steps -> their copies in C)
+  ipf_on: Bool = false      # (ins_prefetch: generating a loop's copies, or each_prefetch's)
   spec: Bool = false        # generating a tried copy: failures are recorded in *spec_flag, nothing stops
   spec_flag: Str = ""       # the C pointer to the flag
   vdepth: Int = 0           # versioned loops being generated, innermost last (copies double per level)
@@ -8504,6 +8507,7 @@ fn stmts(var g: G, b: Node) -> Bool:
     # A par loop body runs on several threads at once, so it doesn't write the frame.
     let outer = g.src_line
     g.src_line = st.line
+    if g.ipf_pre.len > 0 and st.id in g.ipf_pre: ipf_emit(&g, st.id)
     if not g.par_on: emit(&g, "VU_AT({st.line});")
     hoist_tries(&g, st)
     div = stmt(&g, st)
@@ -9689,6 +9693,8 @@ fn node_count(n: Node, have: Int) -> Int:
   return c
 
 fn s_range(var g: G, n: Node) -> Bool:
+  # (inserts into a big map fetched ahead: two copies, each made by s_range)
+  if not g.ipf_on and ins_prefetch(&g, n): return false
   let a = value(&g, n.kids[0], "Int")
   let b = value(&g, n.kids[1], "Int")
   open(&g, "{{")
@@ -12002,6 +12008,8 @@ fn each_as_range(var g: G, n: Node) -> Bool:
       flags.push(ws[j] + "")
       j += 2
     g.pf_lets[ltid] = ln + " " + cv + pf
+    let ipf_was = g.ipf_on
+    g.ipf_on = true
     let before = snapshot(g)
     open(&g, "if (" + join(flags, " || ") + ") {{")
     # (the copy reaches each map through a pointer the C compiler can't see through: otherwise it
@@ -12046,6 +12054,7 @@ fn each_as_range(var g: G, n: Node) -> Bool:
     g.rep_mute += 1
     s_range(&g, r)
     g.rep_mute -= 1
+    g.ipf_on = ipf_was
     close(&g)
   g.plain_idx.remove(ixid)
   g.fn_lets.remove(n.name)
@@ -12452,6 +12461,349 @@ fn emit_prefetch(var g: G, spec: Str):
       rep_note(&g, "lookups in " + ws[j] + " fetched {PF_AHEAD} keys ahead")
     j += 2
 
+# ---- inserts fetched ahead
+# A loop that inserts into or updates a big Int-key map (m[k] = v, m[k] += x, m[k] = m.get(k, d) + x:
+# building a map, counting, grouping) waits on each insert's cache misses, the probe's control bytes
+# and the bucket it writes, one insert at a time. When the key is computed from what the loop steps on
+# its own (its counter, a list's elements, Int variables the body's top level updates by arithmetic,
+# as x = x *% a +% c), that computation can run ahead: a copy of it, kept IPF_AHEAD passes ahead in
+# variables of its own, starts fetching where the insert 16 passes later will write (vu_mpfw), so 16
+# inserts' misses are in flight instead of one. Measured: bench/interleave/NOTES.md.
+#
+# Why any such loop stays correct: the inserts are the plain loop's, in its order, with its keys, so a
+# table rebuilt between a fetch and its insert, or a key that comes again within 16 passes, only make a
+# fetch useless. The copy computes in unsigned arithmetic, with shifts masked, / and % by 0 or -1
+# giving a value (vu_pf_div), list elements read only below the list's current length (vu_pf_at), and
+# no calls: it can't fail, change anything or fault, and a fetch is only a hint.
+#
+# The key may read Int literals and constants, the counter, Int variables of the function that the
+# body doesn't change, list elements xs[e] and lengths, the body's top-level lets, and Int variables
+# changed only by the body's top-level assignments (not inside an if or a loop, not passed with &),
+# with +, -, *, the wrapping operators, &, |, ^, shifts, / and %. The insert itself may be inside an
+# if. Which copy runs is chosen before the loop: the one that fetches when the map's table is big or
+# the loop's passes could make it so (vu_mpf_grow), and each fetch looks at the table's size again.
+# A loop inside another loop of its function isn't changed (as for each_prefetch).
+const IPF_AHEAD = 16
+
+type IpfPlan:
+  ok: Bool
+  map: Str
+  kpos: Int          # the body's top-level statement that holds the insert
+  key: [Node]        # the insert's target, m[K] (one node)
+  steps: [Int]       # the body's top-level statements the key's computation needs, in order
+  kinds: {Str: Str}  # each name the computation reads: loop, let, set (changed by the body), inv, list, const
+
+# The insert or update in st (also inside an if's blocks), as its target m[K], into out
+fn ipf_find(st: Node, var out: [Node]):
+  if out.len > 0: return
+  if st.k == "assign" and st.kids.len == 2 and st.kids[0].k == "index" and st.kids[0].kids.len == 2 and st.kids[0].kids[0].k == "name":
+    out.push(copy_node(st.kids[0]))
+    return
+  if st.k == "if":
+    for i in 1..st.kids.len:
+      if st.kids[i].k == "block":
+        for s in st.kids[i].kids: ipf_find(s, &out)
+
+fn ipf_names(e: Node, var out: {Str: Bool}):
+  if e.k == "name": out[e.name] = true
+  for k in e.kids: ipf_names(k, &out)
+
+fn ipf_root(e: Node) -> Str:
+  if e.k == "name": return e.name + ""
+  if (e.k == "field" or e.k == "index") and e.kids.len > 0: return ipf_root(e.kids[0])
+  return ""
+
+# The names e assigns at the top (depth 0: how many times) and below it, or passes with &
+fn ipf_writes(e: Node, depth: Int, var top: {Str: Int}, var deep: {Str: Bool}):
+  if e.k == "assign" and e.kids.len == 2:
+    if e.kids[0].k == "name":
+      if depth == 0: top[e.kids[0].name] = top.get(e.kids[0].name, 0) + 1
+      else: deep[e.kids[0].name] = true
+    else:
+      let r = ipf_root(e.kids[0])
+      if r != "": deep[r] = true
+  if e.k == "ref" and e.kids.len == 1:
+    let r = ipf_root(e.kids[0])
+    if r != "": deep[r] = true
+  for k in e.kids: ipf_writes(k, depth + 1, &top, &deep)
+
+# The C of op on two uint64_t values ("" for one the copy can't compute)
+fn ipf_op(op: Str, a: Str, b: Str) -> Str:
+  if op == "+" or op == "+%": return "(" + a + " + " + b + ")"
+  if op == "-" or op == "-%": return "(" + a + " - " + b + ")"
+  if op == "*" or op == "*%": return "(" + a + " * " + b + ")"
+  if op == "&" or op == "|" or op == "^": return "(" + a + " " + op + " " + b + ")"
+  if op == "<<": return "(" + a + " << (" + b + " & 63))"
+  if op == ">>": return "(uint64_t)((int64_t)" + a + " >> (" + b + " & 63))"
+  if op == ">>>": return "(" + a + " >> (" + b + " & 63))"
+  if op == "/": return "vu_pf_div(" + a + ", " + b + ")"
+  if op == "%": return "vu_pf_mod(" + a + ", " + b + ")"
+  return ""
+
+fn ipf_pure(e: Node, kinds: {Str: Str}) -> Bool:
+  if e.k == "int": return not e.big
+  if e.k == "name":
+    let kd = kinds.get(e.name, "")
+    return kd == "loop" or kd == "let" or kd == "set" or kd == "inv" or kd == "const"
+  if e.k == "bin": return e.kids.len == 2 and ipf_op(e.op, "a", "b") != "" and ipf_pure(e.kids[0], kinds) and ipf_pure(e.kids[1], kinds)
+  if e.k == "un": return e.op == "-" and e.kids.len == 1 and ipf_pure(e.kids[0], kinds)
+  if e.k == "index": return e.kids.len == 2 and e.kids[0].k == "name" and kinds.get(e.kids[0].name, "") == "list" and ipf_pure(e.kids[1], kinds)
+  if e.k == "field": return e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name" and kinds.get(e.kids[0].name, "") == "list"
+  return false
+
+fn ipf_c(e: Node, env: {Str: Str}) -> Str:
+  if e.k == "int": return "(uint64_t)INT64_C({e.ival})"
+  if e.k == "name": return env[e.name] + ""
+  if e.k == "un": return "((uint64_t)0 - " + ipf_c(e.kids[0], env) + ")"
+  if e.k == "index":
+    let xs = env[e.kids[0].name] + ""
+    return "vu_pf_at((" + xs + ").data, (" + xs + ").len, " + ipf_c(e.kids[1], env) + ")"
+  if e.k == "field": return "(uint64_t)(" + env[e.kids[0].name] + ").len"
+  return ipf_op(e.op, ipf_c(e.kids[0], env), ipf_c(e.kids[1], env))
+
+# The kind of a name outside the loop that the loop's bounds or the key read ("" if it can't be read)
+fn ipf_outer(g: G, name: Str, deep: {Str: Bool}, top: {Str: Int}) -> Str:
+  let v = lookup(g, name)
+  if v < 0:
+    if name in g.const_ival: return "const"
+    return ""
+  if g.vars[v].ty == "Int":
+    if name in deep: return ""
+    if top.get(name, 0) > 0: return "set"
+    return "inv"
+  if tkind(g, g.vars[v].ty) == "list" and inner_of(g.vars[v].ty) == "Int": return "list"
+  return ""
+
+# What the copy of loop n's key computation does, or ok false when n isn't such a loop
+fn ipf_plan(g: G, n: Node) -> IpfPlan:
+  var p = IpfPlan(false, "", -1, [], [], {})
+  let body = n.kids[n.kids.len - 1]
+  var found: [Node] = []
+  var kpos = -1
+  for j in 0..body.kids.len:
+    if found.len == 0:
+      ipf_find(body.kids[j], &found)
+      if found.len > 0: kpos = j
+  if found.len == 0: return p
+  let mname = found[0].kids[0].name + ""
+  let mv = lookup(g, mname)
+  if mv < 0 or tkind(g, g.vars[mv].ty) != "map" or map_key(g.vars[mv].ty) != "Int": return p
+  var top: {Str: Int} = {}
+  var deep: {Str: Bool} = {}
+  for st in body.kids: ipf_writes(st, 0, &top, &deep)
+  var lets: {Str: Bool} = {}
+  for st in body.kids:
+    if st.k == "let":
+      if st.ty != "" and st.ty != "Int": return p
+      lets[st.name] = true
+  var need: {Str: Bool} = {}
+  ipf_names(found[0].kids[1], &need)
+  var grew = true
+  while grew:
+    let had = need.len
+    for st in body.kids:
+      if st.k == "let" and st.name in need: ipf_names(st.kids[0], &need)
+      if st.k == "assign" and st.kids[0].k == "name" and st.kids[0].name in need: ipf_names(st.kids[1], &need)
+    grew = need.len > had
+  var kinds: {Str: Str} = {}
+  for name in need:
+    if name == n.name:
+      if name in top or name in deep: return p
+      kinds[name] = "loop"
+    elif name in lets:
+      if name in deep: return p
+      kinds[name] = "let"
+    else:
+      let kd = ipf_outer(g, name, deep, top)
+      if kd == "": return p
+      kinds[name] = kd
+  var steps: [Int] = []
+  for j in 0..body.kids.len:
+    let st = body.kids[j]
+    if st.k == "let" and st.name in need:
+      if not ipf_pure(st.kids[0], kinds): return p
+      steps.push(j)
+    elif st.k == "assign" and st.kids[0].k == "name" and st.kids[0].name in need:
+      if st.op != "=" and ipf_op(st.op[0..st.op.len - 1], "a", "b") == "": return p
+      if not ipf_pure(st.kids[1], kinds): return p
+      steps.push(j)
+  if not ipf_pure(found[0].kids[1], kinds): return p
+  return IpfPlan(true, mname, kpos, found, steps, kinds)
+
+# One step of the copy, as a C block: the key of the pass whose counter is t, and with fetch, the
+# start of its insert's fetch
+fn ipf_step(var g: G, n: Node, p: IpfPlan, t: Str, fetch: Bool, sink: Str) -> Str:
+  var env: {Str: Str} = {}
+  let tv = tmp(&g)
+  for name in p.kinds:
+    let kd = p.kinds[name]
+    if kd == "loop": env[name] = tv + ""
+    elif kd == "inv": env[name] = "(uint64_t)" + var_lv(g, lookup(g, name))
+    elif kd == "list": env[name] = var_lv(g, lookup(g, name))
+    elif kd == "const": env[name] = "(uint64_t)INT64_C({g.const_ival[name]})"
+    elif kd == "set": env[name] = g.ipf_sv[name] + ""
+  let body = n.kids[n.kids.len - 1]
+  let kv = tmp(&g)
+  let mv = lookup(g, p.map)
+  let mm = mg(g, g.vars[mv].ty)
+  var c = "{{ uint64_t " + tv + " = " + t + "; (void)" + tv + "; uint64_t " + kv + " = 0; "
+  var si = 0
+  for j in 0..body.kids.len:
+    if j == p.kpos: c += kv + " = " + ipf_c(p.key[0].kids[1], env) + "; "
+    if si < p.steps.len and p.steps[si] == j:
+      si += 1
+      let st = body.kids[j]
+      if st.k == "let":
+        let lv = tmp(&g)
+        c += "uint64_t " + lv + " = " + ipf_c(st.kids[0], env) + "; "
+        env[st.name] = lv
+      else:
+        let x = env[st.kids[0].name] + ""
+        let r = ipf_c(st.kids[1], env)
+        if st.op == "=": c += x + " = " + r + "; "
+        else: c += x + " = " + ipf_op(st.op[0..st.op.len - 1], x, r) + "; "
+  if fetch: c += "vu_mpfw_" + mm + "(&" + var_lv(g, mv) + ", (int64_t)" + kv + "); "
+  elif sink != "": c += sink + kv + "); "
+  else: c += "(void)" + kv + "; "
+  return c + "}}"
+
+# Range loop n as two copies, when its inserts can be fetched ahead (or false)
+fn ins_prefetch(var g: G, n: Node) -> Bool:
+  if g.ipf_on or n.is_par or n.flag2 or g.par_on or g.spec or g.loops.len > 0 or g.vdepth >= VMAX_DEPTH: return false
+  let body = n.kids[n.kids.len - 1]
+  if body.kids.len == 0: return false
+  let p = ipf_plan(g, n)
+  if not p.ok: return false
+  # (the bounds, read here too: only variables, literals, lengths and arithmetic of those)
+  var bk: {Str: Str} = {}
+  var bn: {Str: Bool} = {}
+  ipf_names(n.kids[0], &bn)
+  ipf_names(n.kids[1], &bn)
+  let none: {Str: Bool} = {}
+  let ntop: {Str: Int} = {}
+  for name in bn:
+    let kd = ipf_outer(g, name, none, ntop)
+    if kd == "": return false
+    bk[name] = kd
+  if not ipf_pure(n.kids[0], bk) or not ipf_pure(n.kids[1], bk): return false
+  var benv: {Str: Str} = {}
+  for name in bk:
+    let kd = bk[name]
+    if kd == "const": benv[name] = "(uint64_t)INT64_C({g.const_ival[name]})"
+    elif kd == "list": benv[name] = var_lv(g, lookup(g, name))
+    else: benv[name] = "(uint64_t)" + var_lv(g, lookup(g, name))
+  let mv = lookup(g, p.map)
+  let mt = g.vars[mv].ty + ""
+  open(&g, "{{   /* inserts into " + p.map + " fetched {IPF_AHEAD} keys ahead (ins_prefetch) */")
+  let a = tmp(&g)
+  let f = tmp(&g)
+  let trips = tmp(&g)
+  emit(&g, "uint64_t " + a + " = " + ipf_c(n.kids[0], benv) + "; int64_t " + trips + " = (int64_t)(" + ipf_c(n.kids[1], benv) + " - " + a + "); bool " + f + " = vu_mpf_grow_" + mg(g, mt) + "(&" + var_lv(g, mv) + ", " + trips + ");")
+  var sets = false
+  for name in p.kinds:
+    if p.kinds[name] == "set": sets = true
+  if not sets:
+    # (a map small now that the loop's passes could make big: when 1,024 of its keys spread over the
+    # passes repeat enough that it probably stays small, counting into a few groups, the plain copy,
+    # which then doesn't pay even the test of the table's size: vu_pf_smp. Computed by the copy of the
+    # key's computation, which can't fail.)
+    let sm = tmp(&g)
+    let si = tmp(&g)
+    let ss = ipf_step(&g, n, p, a + " + " + si + " * ((uint64_t)" + trips + " / VU_PF_SAMPLE)", false, "vu_pf_smp_add(&" + sm + ", ")
+    emit(&g, "if (" + f + " && !vu_mpf_on_" + mg(g, mt) + "(&" + var_lv(g, mv) + ") && " + trips + " >= 4 * VU_PF_SAMPLE) {{ vu_pf_smp " + sm + "; memset(&" + sm + ", 0, sizeof " + sm + "); for (uint64_t " + si + " = 0; " + si + " < VU_PF_SAMPLE; " + si + "++) " + ss + " " + f + " = vu_pf_smp_many(&" + sm + ", " + trips + "); }}")
+  let before = snapshot(g)
+  open(&g, "if (" + f + ") {{")
+  # (the copies of the variables the key's computation steps, set when the table is first found big:
+  # ipf_emit)
+  var sv: {Str: Str} = {}
+  for name in p.kinds:
+    if p.kinds[name] == "set":
+      let c = tmp(&g)
+      emit(&g, "uint64_t " + c + " = 0;")
+      sv[name] = c
+  if sv.len > 0:
+    let live = tmp(&g)
+    emit(&g, "bool " + live + " = false;")
+    sv["$live"] = live
+  g.ipf_sv = sv
+  g.ipf_pre[body.kids[0].id] = copy_node(n)
+  g.ipf_on = true
+  let l0 = g.lines.len
+  s_range(&g, n)
+  # (this copy calls twins of the inserts and lookups, so the plain copy's calls stay the only calls of
+  # the originals, which the C compiler then inlines: with two callers, clang called vu_mset on every
+  # insert in both copies)
+  let mtg = mg(g, mt)
+  for i in l0..g.lines.len:
+    if g.lines[i].find("_" + mtg + "(") < 0: continue
+    var t = g.lines[i] + ""
+    for fname in ["mset", "mslot", "mget", "mfindx", "mfind", "mfindv", "mhas", "mgetor"]:
+      t = t.replace("vu_" + fname + "_" + mtg + "(", "vu_" + fname + "p_" + mtg + "(")
+    g.lines[i] = t
+  g.ipf_pre = {}
+  g.ipf_sv = {}
+  close(&g)
+  restore(&g, before)
+  open(&g, "else {{")
+  g.rep_mute += 1
+  s_range(&g, n)
+  g.rep_mute -= 1
+  g.ipf_on = false
+  close(&g)
+  close(&g)
+  return true
+
+# (stmts, before the first statement of a pass of a loop ins_prefetch changed: the next fetch)
+fn ipf_emit(var g: G, id: Int):
+  let n = copy_node(g.ipf_pre[id])
+  let p = ipf_plan(g, n)
+  if not p.ok: return
+  let cv = lookup(g, n.name)
+  if cv < 0: return
+  let cn = "(uint64_t)" + var_lv(g, cv)
+  let mv = lookup(g, p.map)
+  let on = "vu_mpf_on_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ")"
+  let st = ipf_step(&g, n, p, cn + " + {IPF_AHEAD}", true, "")
+  if not ("$live" in g.ipf_sv):
+    # (nothing to step: while the table is small, only the test of its size runs)
+    emit(&g, "if (" + on + ") " + st)
+  else:
+    # (variables to step: their copies are taken from them, and run IPF_AHEAD passes ahead, when the
+    # table is first found big, and left alone while it is small, so a map that stays small pays the
+    # test of its size and nothing else)
+    let live = g.ipf_sv["$live"] + ""
+    let j = tmp(&g)
+    let pre = ipf_step(&g, n, p, cn + " + " + j, false, "")
+    var sync = ""
+    for name in p.kinds:
+      if p.kinds[name] == "set": sync += g.ipf_sv[name] + " = (uint64_t)" + var_lv(g, lookup(g, name)) + "; "
+    emit(&g, "if (" + on + ") {{ if (!" + live + ") {{ " + sync + "for (uint64_t " + j + " = 0; " + j + " < {IPF_AHEAD}; " + j + "++) " + pre + " " + live + " = true; }} " + st + " }} else " + live + " = false;")
+  rep_note(&g, "inserts into " + p.map + " fetched {IPF_AHEAD} keys ahead")
+
+# ---- Str keys fetched ahead
+# for w in words: m[w] = m.get(w, 0) + 1 (or any lookup or insert of w in a Str-key map m): the index slot
+# of the key SPF_AHEAD elements on is fetched first (vu_mpfs, rt/map_sc.c), once the map is big. A
+# Str-key map's lookup reads its index slot, then the entry, then the key's bytes: the slot's address
+# needs only the key, so it is the one fetched. Measured (bench/interleave/ins_str.vu, 4M words, half
+# distinct): fetching the slot 32 ahead, 1.39x; also the entry 16 ahead (its slot read then), slower
+# than the slot alone. Safe in any body: only a hint, and the list can't change in the loop.
+const SPF_AHEAD = 32
+
+# The Str-key map variable the body looks w up in or inserts it into (m[w], m.get(w, d), w in m), or ""
+fn each_str_prefetch(g: G, e: Node, w: Str) -> Str:
+  var m = ""
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[1].k == "name" and e.kids[1].name == w: m = e.kids[0].name + ""
+  elif e.k == "bin" and e.op == "in" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == w and e.kids[1].k == "name": m = e.kids[1].name + ""
+  elif e.k == "call" and e.kids.len == 3 and e.kids[0].k == "field" and e.kids[0].name == "get" and e.kids[0].kids[0].k == "name" and not e.kids[1].flag and e.kids[1].kids.len == 1 and e.kids[1].kids[0].k == "name" and e.kids[1].kids[0].name == w:
+    m = e.kids[0].kids[0].name + ""
+  if m != "":
+    let v = lookup(g, m)
+    if v >= 0 and tkind(g, g.vars[v].ty) == "map" and map_key(g.vars[v].ty) == "Str": return m
+  for k in e.kids:
+    let r = each_str_prefetch(g, k, w)
+    if r != "": return r
+  return ""
+
 # whether e uses name
 fn names_node(e: Node, name: Str) -> Bool:
   if e.k == "name" and e.name == name: return true
@@ -12620,7 +12972,15 @@ fn s_each(var g: G, n: Node) -> Bool:
     let vv = new_var(&g, n.name, et, vc, "ref", n.flag, true, n.line)
     declare(&g, vv)
     if is_map: emit(&g, ct(g, et) + " *" + vc + " = &" + kref + ";")
-    else: emit(&g, ct(g, et) + " *" + vc + " = &" + lp + "->data[" + ix + "];")
+    else:
+      emit(&g, ct(g, et) + " *" + vc + " = &" + lp + "->data[" + ix + "];")
+      # (a big Str-key map's lookups and inserts of the elements: fetched ahead, each_str_prefetch)
+      if et == "Str" and not n.flag and g.loops.len == 1 and not g.par_on:
+        let pm = each_str_prefetch(g, n.kids[1], n.name)
+        if pm != "":
+          let mv = lookup(g, pm)
+          emit(&g, "vu_mpfs_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", " + lp + "->data, " + ix + " + {SPF_AHEAD}, " + ln + ");")
+          rep_note(&g, "lookups in " + pm + " fetched {SPF_AHEAD} keys ahead")
   let div = run_block(&g, n.kids[1])
   let lpi = g.loops.pop()
   if root >= 0: g.vars[root].frozen.pop()
@@ -19792,6 +20152,39 @@ fn rt_runtime() -> Str:
   s += "    if (__builtin_expect(b == 0, 0)) vu_fail(line, \"division by zero\");\n"
   s += "    if (__builtin_expect(b == -1 && a == INT64_MIN, 0)) vu_overflow(line);\n"
   s += "    return b == -1 ? 0 : a % b;\n"
+  s += "}}\n"
+  s += "/* For the copy of a key's computation that a loop runs ahead of itself to fetch its inserts early\n"
+  s += "   (ins_prefetch, c4_stmt.vu), which must never stop the program or fault: in unsigned arithmetic,\n"
+  s += "   / and % by 0 or -1 give a value, and a list element past the list's length reads as 0. */\n"
+  s += "static inline uint64_t vu_pf_div(uint64_t a, uint64_t b) {{ int64_t x = (int64_t)a, y = (int64_t)b; return y == 0 ? 0 : y == -1 ? (uint64_t)0 - a : (uint64_t)(x / y); }}\n"
+  s += "static inline uint64_t vu_pf_mod(uint64_t a, uint64_t b) {{ int64_t x = (int64_t)a, y = (int64_t)b; return y == 0 || y == -1 ? 0 : (uint64_t)(x % y); }}\n"
+  s += "static inline uint64_t vu_pf_at(const int64_t *d, int64_t n, uint64_t i) {{ return i < (uint64_t)n ? (uint64_t)d[i] : 0; }}\n"
+  s += "/* ins_prefetch's sample of a loop's keys, taken before the loop when its map is small now but its passes\n"
+  s += "   could make it big: VU_PF_SAMPLE keys spread over the passes, in a set of their own. n samples of G\n"
+  s += "   different keys repeat about n^2 / 2G times, so few repeats say there are at least VU_PF_KEYS\n"
+  s += "   different keys (a table of 8 MB or more: worth fetching for), and many say the map stays small.\n"
+  s += "   Keys spanning less than 4 times the passes will make the map dense (rt/map_ic.c), which isn't\n"
+  s += "   fetched for either (vu_mpf_on): bench/lib/idmap's m[i] = ... took 10% more instructions. */\n"
+  s += "#define VU_PF_SAMPLE 1024\n"
+  s += "#ifndef VU_PF_KEYS\n"
+  s += "#define VU_PF_KEYS 131072\n"
+  s += "#endif\n"
+  s += "typedef struct {{ uint64_t key[2 * VU_PF_SAMPLE]; uint8_t used[2 * VU_PF_SAMPLE]; int64_t n, dup, lo, hi; }} vu_pf_smp;\n"
+  s += "static inline void vu_pf_smp_add(vu_pf_smp *s, uint64_t k) {{\n"
+  s += "    if (!s->n || (int64_t)k < s->lo) s->lo = (int64_t)k;\n"
+  s += "    if (!s->n || (int64_t)k > s->hi) s->hi = (int64_t)k;\n"
+  s += "    uint64_t i = (k * 0x9E3779B97F4A7C15ULL) >> 53;   /* (11 bits: 2 * VU_PF_SAMPLE slots) */\n"
+  s += "    while (s->used[i]) {{\n"
+  s += "        if (s->key[i] == k) {{ s->n++; s->dup++; return; }}\n"
+  s += "        i = (i + 1) & (2 * VU_PF_SAMPLE - 1);\n"
+  s += "    }}\n"
+  s += "    s->used[i] = 1;\n"
+  s += "    s->key[i] = k;\n"
+  s += "    s->n++;\n"
+  s += "}}\n"
+  s += "static inline bool vu_pf_smp_many(const vu_pf_smp *s, int64_t trips) {{\n"
+  s += "    if ((uint64_t)s->hi - (uint64_t)s->lo < 4 * (uint64_t)trips) return false;\n"
+  s += "    return s->dup == 0 || (uint64_t)s->n * (uint64_t)s->n / (2 * (uint64_t)s->dup) >= (uint64_t)VU_PF_KEYS;\n"
   s += "}}\n"
   s += "static inline uint8_t vu_byte(int64_t v, int line) {{\n"
   s += "    if (__builtin_expect((uint64_t)v > 255, 0)) vu_fail(line, \"%lld does not fit in a Byte (0..255)\", (long long)v);\n"
@@ -32953,6 +33346,20 @@ fn map_code_sc(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "    int64_t e = vu_mfind_{m}(m, k);\n"
   s += "    return e < 0 ? NULL : &m->ents[e].val;\n"
   s += "}}\n"
+  s += "/* Lookups and inserts fetched ahead (codegen's each_str_prefetch, c4_stmt.vu): a loop over a list of\n"
+  s += "   Str keys that looks each one up in m, or inserts or counts it, starts fetching the index slot of the\n"
+  s += "   key 32 ahead (ks[j], j < n), so several of those misses are in flight at once. Only once the map is\n"
+  s += "   big (its index and entries at least VU_PFS_BYTES): hashing each key twice costs a map in the\n"
+  s += "   cache. Only a hint: it reads m's header and the key, and a prefetch never faults; the loop runs as\n"
+  s += "   it would without it. */\n"
+  s += "#ifndef VU_PFS_BYTES\n"
+  s += "#define VU_PFS_BYTES (8 << 20)\n"
+  s += "#endif\n"
+  s += "static inline void vu_mpfs_{m}(const {m} *m, const {kc} *ks, int64_t j, int64_t n) {{\n"
+  s += "    if (j >= n || !m->nidx || (uint64_t)m->nidx * sizeof(uint32_t) + (uint64_t)m->nents * sizeof(ME_{m}) < (uint64_t)VU_PFS_BYTES) return;\n"
+  s += "    uint64_t h = vu_mhash_{m}(m, &ks[j]);\n"
+  s += "    __builtin_prefetch(&m->idx[h & (uint64_t)(m->nidx - 1)]);\n"
+  s += "}}\n"
   s += "static void vu_mindex_{m}({m} *m, int64_t want) {{\n"
   s += "    int64_t j = 0;\n"
   s += "    for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_{m}(&m->ents[i])) m->ents[j++] = m->ents[i];\n"
@@ -33130,6 +33537,20 @@ fn map_code_so(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "static inline {vc} *vu_mfindv_{m}(const {m} *m, const {kc} *k) {{\n"
   s += "    int64_t e = vu_mfind_{m}(m, k);\n"
   s += "    return e < 0 ? NULL : &m->ents[e].val;\n"
+  s += "}}\n"
+  s += "/* Lookups and inserts fetched ahead (codegen's each_str_prefetch, c4_stmt.vu): a loop over a list of\n"
+  s += "   Str keys that looks each one up in m, or inserts or counts it, starts fetching the index slot of the\n"
+  s += "   key 32 ahead (ks[j], j < n), so several of those misses are in flight at once. Only once the map is\n"
+  s += "   big (its index and entries at least VU_PFS_BYTES): hashing each key twice costs a map in the\n"
+  s += "   cache. Only a hint: it reads m's header and the key, and a prefetch never faults; the loop runs as\n"
+  s += "   it would without it. */\n"
+  s += "#ifndef VU_PFS_BYTES\n"
+  s += "#define VU_PFS_BYTES (8 << 20)\n"
+  s += "#endif\n"
+  s += "static inline void vu_mpfs_{m}(const {m} *m, const {kc} *ks, int64_t j, int64_t n) {{\n"
+  s += "    if (j >= n || !m->nidx || (uint64_t)m->nidx * sizeof(uint32_t) + (uint64_t)m->nents * sizeof(ME_{m}) < (uint64_t)VU_PFS_BYTES) return;\n"
+  s += "    uint64_t h = vu_mhash_{m}(m, &ks[j]);\n"
+  s += "    __builtin_prefetch(&m->idx[h & (uint64_t)(m->nidx - 1)]);\n"
   s += "}}\n"
   s += "static void vu_mindex_{m}({m} *m, int64_t want) {{\n"
   s += "    int64_t j = 0;\n"
@@ -33431,6 +33852,32 @@ fn map_code_ic(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "    __builtin_prefetch(ctrl + pos);\n"
   s += "    __builtin_prefetch(&ents[pos]);\n"
   s += "}}\n"
+  s += "/* Inserts fetched ahead (codegen's ins_prefetch, c4_stmt.vu): a loop that inserts or updates keys\n"
+  s += "   it computes from its counter, the elements of a list or variables it steps runs a copy of the key's\n"
+  s += "   computation 16 passes ahead, and starts fetching where that key's insert will write. The map grows\n"
+  s += "   as the loop runs, so the copy that does so is chosen before the loop when the map is big or the\n"
+  s += "   loop's passes could make it big (vu_mpf_grow: a table of twice as many buckets as keys at least\n"
+  s += "   VU_PF_BYTES), and each call looks at the table's size again (vu_mpfw). Only hints: the inserts are\n"
+  s += "   the plain loop's, in its order, so a table rebuilt between the fetch and the insert, or a key\n"
+  s += "   repeated within 16 passes, change nothing but which fetches were useful. */\n"
+  s += "static inline bool vu_mpf_grow_{m}(const {m} *m, int64_t trips) {{\n"
+  s += "    uint64_t t = trips > 0 ? (uint64_t)trips : 0;\n"
+  s += "    return (uint64_t)m->nidx * sizeof(ME_{m}) >= (uint64_t)VU_PF_BYTES || (uint64_t)m->live + t >= (uint64_t)VU_PF_BYTES / (2 * sizeof(ME_{m}));\n"
+  s += "}}\n"
+  s += "/* (whether to fetch for m now, tested first on every pass, so that a map that stays small pays one\n"
+  s += "   comparison a pass: a hashed table of at least VU_PF_BYTES. Not the dense layouts: an insert there is\n"
+  s += "   one miss at an address the key gives, which the core already overlaps with the next passes'; fetching\n"
+  s += "   ahead made a loop of 10M random inserts into 1M dense keys 0.063 s to 0.050 from a list, but 0.040 to\n"
+  s += "   0.048 from a stepped variable, bench/interleave/ins_small.vu) */\n"
+  s += "static inline bool vu_mpf_on_{m}(const {m} *m) {{ return !(m->dmode & 1) && (uint64_t)m->nidx * sizeof(ME_{m}) >= (uint64_t)VU_PF_BYTES; }}\n"
+  s += "/* (m hashed, vu_mpf_on) */\n"
+  s += "static inline void vu_mpfw_{m}(const {m} *m, int64_t k) {{\n"
+  s += "    int64_t nidx = m->nidx;\n"
+  s += "    uint64_t h = m->sip ? vu_hash_int(k) : vu_hash_int_fast(k, nidx);\n"
+  s += "    uint64_t pos = h & (uint64_t)(nidx - 1);\n"
+  s += "    __builtin_prefetch(m->ctrl + pos, 1);\n"
+  s += "    __builtin_prefetch(&m->ents[pos], 1);\n"
+  s += "}}\n"
   s += "/* An empty bucket for hash h (and how many groups the probe read, in *groups) */\n"
   s += "static inline uint64_t vu_mfree_{m}(const {m} *m, uint64_t h, int64_t *groups) {{\n"
   s += "    uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;\n"
@@ -33481,47 +33928,59 @@ fn map_code_ic(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "    memset(ctrl, 0x80, (size_t)n + 8);\n"
   s += "    ME_{m} *bk = (ME_{m} *)vu_lalloc((size_t)n * sizeof(ME_{m}));\n"
   s += "    int64_t oc = m->cap;\n"
-  s += "    uint32_t *ord = (uint32_t *)vu_lalloc((size_t)(m->live > 4 ? m->live : 4) * sizeof(uint32_t));\n"
   s += "    ME_{m} *old = m->ents;\n"
   s += "    uint8_t *octrl = m->ctrl;\n"
-  s += "    uint32_t *oord = m->ord;\n"
+  s += "    /* (the order list is rebuilt in place: entry ix is read before it's written, and j <= ix) */\n"
+  s += "    if (!m->ord) {{ m->ord = (uint32_t *)vu_lalloc(4 * sizeof(uint32_t)); m->cap = 4; }}\n"
+  s += "    uint32_t *oord = m->ord, *ord = oord;\n"
   s += "    int64_t on = m->nidx, ne = m->nents;\n"
   s += "    m->ents = bk; m->ctrl = ctrl; m->nidx = n;\n"
   s += "    int64_t j = 0;\n"
   s += "    /* Bucket order, not insertion order: the old table is read straight through, and since a bucket\n"
   s += "       is the top bits of the hash's product (vu_hash_int_fast), each lands in the new table near\n"
-  s += "       twice its old place, so the new one is written nearly in order too. Each old entry, once moved,\n"
-  s += "       keeps its new bucket in its first 4 bytes, and then the order list is the old one with each\n"
-  s += "       bucket replaced by that (one read an entry, fetched 16 ahead). Read in insertion order, both\n"
-  s += "       tables were read at random: a 16M-key map's inserts took 2.2 times Rust's, 60% of it here\n"
-  s += "       (bench/interleave/NOTES.md). (Entries under 4 bytes, Byte or Bool keys with small values,\n"
-  s += "       are in small tables: those go in insertion order.) */\n"
+  s += "       twice its old place, so the new one is written nearly in order too. Read in insertion order,\n"
+  s += "       both tables were read at random: a 16M-key map's inserts took 2.2 times Rust's, 60% of it here\n"
+  s += "       (bench/interleave/NOTES.md). Then the order list is the old one with each bucket replaced by\n"
+  s += "       its new one, kept in rm (rm[b] for old bucket b, 4 bytes each) over the start of the old\n"
+  s += "       table's buckets: entry b's are bytes 4b to 4b + 3, inside an entry at or before b, which has\n"
+  s += "       been read by then (b goes up, and entries are at least 4 bytes). A quarter of the old table or\n"
+  s += "       less, so the order list's reads, one a key at random, mostly hit the cache: with the new bucket\n"
+  s += "       in each old entry, 16M inserts spent 0.135 s on them, now 0.06 (bench/interleave/NOTES.md).\n"
+  s += "       (Entries under 4 bytes, Byte or Bool keys with small values, are in small tables: those go in\n"
+  s += "       insertion order.) */\n"
   s += "    if (sizeof(ME_{m}) >= sizeof(uint32_t)) {{\n"
-  s += "        for (int64_t b = 0; b < on; b++) {{\n"
-  s += "            if (octrl[b] & 0x80) continue;\n"
-  s += "            ME_{m} *en = &old[b];\n"
-  s += "            uint64_t h = vu_mhash_{m}(m, &en->key);\n"
-  s += "            int64_t gs;\n"
-  s += "            uint64_t i = vu_mfree_{m}(m, h, &gs);\n"
-  s += "            vu_mset_ctrl_{m}(m, i, (uint8_t)(h >> 57));\n"
-  s += "            bk[i] = *en;\n"
-  s += "            uint32_t w = (uint32_t)i;\n"
-  s += "            memcpy((void *)en, &w, sizeof w);\n"
-  s += "        }}\n"
+  s += "        const uint64_t mask = (uint64_t)n - 1;\n"
+  s += "        const bool sip = m->sip;\n"
+  s += "        uint8_t *rm = (uint8_t *)(void *)old;\n"
+  s += "        for (int64_t b0 = 0; b0 < on; b0 += 8)   /* (8 control bytes at a time: the full ones' high bit is clear) */\n"
+  s += "            for (uint64_t f = ~vu_mg_load(octrl + b0) & 0x8080808080808080ULL; f; f &= f - 1) {{\n"
+  s += "                int64_t b = b0 + (int64_t)vu_mg_first(f);\n"
+  s += "                ME_{m} en = old[b];\n"
+  s += "                uint64_t h = sip ? vu_hash_int((int64_t)en.key) : vu_hash_int_fast((int64_t)en.key, n);\n"
+  s += "                uint64_t pos = h & mask, stride = 0, e;\n"
+  s += "                while (!(e = vu_mg_empty(vu_mg_load(ctrl + pos)))) {{ stride += 8; pos = (pos + stride) & mask; }}\n"
+  s += "                uint64_t i = (pos + vu_mg_first(e)) & mask;   /* (vu_mfree's bucket) */\n"
+  s += "                uint8_t tag = (uint8_t)(h >> 57);\n"
+  s += "                ctrl[i] = tag;\n"
+  s += "                if (i < 8) ctrl[(uint64_t)n + i] = tag;   /* (the mirror: vu_mset_ctrl's second store, the same byte for i >= 8) */\n"
+  s += "                bk[i] = en;\n"
+  s += "                uint32_t w = (uint32_t)i;\n"
+  s += "                memcpy(rm + 4 * (uint64_t)b, &w, sizeof w);\n"
+  s += "            }}\n"
   s += "        if (m->live == ne)   /* (no removed entries: every bucket in the order list holds a key) */\n"
   s += "            for (int64_t ix = 0; ix < ne; ix++) {{\n"
-  s += "                if (ix + 16 < ne) __builtin_prefetch(&old[oord[ix + 16]]);\n"
+  s += "                if (ix + 64 < ne) __builtin_prefetch(rm + 4 * (uint64_t)oord[ix + 64]);   /* (64 ahead: 0.07 s to 0.05 at 16M keys) */\n"
   s += "                uint32_t w;\n"
-  s += "                memcpy(&w, (const void *)&old[oord[ix]], sizeof w);\n"
+  s += "                memcpy(&w, rm + 4 * (uint64_t)oord[ix], sizeof w);\n"
   s += "                ord[j++] = w;\n"
   s += "            }}\n"
   s += "        else\n"
   s += "            for (int64_t ix = 0; ix < ne; ix++) {{\n"
-  s += "                if (ix + 16 < ne) {{ uint32_t b2 = oord[ix + 16]; __builtin_prefetch(&octrl[b2]); __builtin_prefetch(&old[b2]); }}\n"
+  s += "                if (ix + 64 < ne) {{ uint32_t b2 = oord[ix + 64]; __builtin_prefetch(&octrl[b2]); __builtin_prefetch(rm + 4 * (uint64_t)b2); }}\n"
   s += "                uint32_t b = oord[ix];\n"
   s += "                if (octrl[b] & 0x80) continue;\n"
   s += "                uint32_t w;\n"
-  s += "                memcpy(&w, (const void *)&old[b], sizeof w);\n"
+  s += "                memcpy(&w, rm + 4 * (uint64_t)b, sizeof w);\n"
   s += "                ord[j++] = w;\n"
   s += "            }}\n"
   s += "    }} else {{\n"
@@ -33539,9 +33998,7 @@ fn map_code_ic(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "    }}\n"
   s += "    vu_lfree(old, (size_t)on * sizeof(ME_{m}));\n"
   s += "    vu_lfree(octrl, (size_t)on + 8);\n"
-  s += "    vu_lfree(oord, (size_t)oc * sizeof(uint32_t));\n"
-  s += "    m->ord = ord;\n"
-  s += "    m->cap = m->live > 4 ? m->live : 4;\n"
+  s += "    (void)oc;\n"
   s += "    m->nents = j;\n"
   s += "    m->grow = n - n / 8 - j;\n"
   s += "    if (m->dmode == 0) vu_mdnext_{m}(m);\n"
@@ -33891,6 +34348,18 @@ fn map_code_ic(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "    if (m->nidx) {{ h = vu_mhash_{m}(m, k); e = vu_mfindh_at_{m}(m, k, h, &at); }}\n"
   s += "    else e = -1;\n"
   s += "    if (e >= 0) {{ ME_{m} *en = &m->ents[e]; en->val = v; (void)take; return; }}\n"
+  s += "    if (at != UINT64_MAX && m->grow > 0 && m->nents < m->cap) {{\n"
+  s += "        /* (vu_madd's common case, a new key in a table with room, its control bytes stored last: 20\n"
+  s += "           fewer instructions an insert, bench/interleave/NOTES.md) */\n"
+  s += "        ME_{m} *en = &m->ents[at];\n"
+  s += "        en->key = *k;\n"
+  s += "        en->val = v;\n"
+  s += "        m->ord[m->nents++] = (uint32_t)at;\n"
+  s += "        m->live++;\n"
+  s += "        m->grow--;\n"
+  s += "        vu_mset_ctrl_{m}(m, at, (uint8_t)(h >> 57));\n"
+  s += "        return;\n"
+  s += "    }}\n"
   s += "    e = vu_madd_{m}(m, k, h, at, take);\n"
   s += "    *vu_mvp_{m}(m, e) = v;   /* (the map may be dense now) */\n"
   s += "}}\n"
@@ -34050,6 +34519,112 @@ fn map_code_ic(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "static inline {vc} vu_mgetorp_{m}(const {m} *m, const {kc} *k, {vc} d) {{\n"
   s += "    const {vc} *vp = vu_mfindvp_{m}(m, k);\n"
   s += "    return vp ? *vp : d;\n"
+  s += "}}\n"
+  s += "/* Twins of the inserts, for the copy of a loop that fetches its inserts ahead (ins_prefetch renames\n"
+  s += "   its calls to these), for the same reason as the lookups' twins above: with a second caller, clang\n"
+  s += "   stopped inlining vu_mset into the loop (a call on every insert, in both copies) */\n"
+  s += "static int64_t vu_maddp_{m}({m} *m, {kc} *k, uint64_t h, uint64_t at, bool take) {{\n"
+  s += "    if (!m->nidx) {{ vu_mroom_{m}(m, false); h = vu_mhash_{m}(m, k); at = UINT64_MAX; }}   /* (the first key: a table of 8) */\n"
+  s += "    else if (m->grow <= 0) {{\n"
+  s += "        if (m->dmode == 0 && m->live + 1 >= m->dnext) {{\n"
+  s += "            vu_mdcheck_{m}(m, (int64_t)*k);   /* (dense enough now?) */\n"
+  s += "            if (m->dmode & 1) {{\n"
+  s += "                int64_t o = vu_mdadd_{m}(m, k);\n"
+  s += "                if (o >= 0) return o;\n"
+  s += "                h = vu_mhash_{m}(m, k); at = UINT64_MAX;   /* (hashed again) */\n"
+  s += "            }}\n"
+  s += "        }}\n"
+  s += "        if (m->dmode == 0 && m->nidx - m->nidx / 8 - m->nents > 0) vu_mgrow_{m}(m);   /* (only dnext: room yet) */\n"
+  s += "        else if (m->grow <= 0) {{ vu_mroom_{m}(m, false); h = vu_mhash_{m}(m, k); at = UINT64_MAX; }}   /* (the hash depends on the size) */\n"
+  s += "    }}\n"
+  s += "    if (m->nents == m->cap) {{\n"
+  s += "        if (m->cap >= ((int64_t)1 << 31)) vu_oom();\n"
+  s += "        int64_t c = m->cap * 2;\n"
+  s += "        m->ord = (uint32_t *)vu_lgrow(m->ord, (size_t)m->cap * sizeof(uint32_t), (size_t)c * sizeof(uint32_t), (size_t)m->nents * sizeof(uint32_t));\n"
+  s += "        m->cap = c;\n"
+  s += "    }}\n"
+  s += "    int64_t gs = 0;\n"
+  s += "    uint64_t i = at != UINT64_MAX ? at : vu_mfree_{m}(m, h, &gs);\n"
+  s += "    vu_mset_ctrl_{m}(m, i, (uint8_t)(h >> 57));\n"
+  s += "    m->grow--;\n"
+  s += "    ME_{m} *en = &m->ents[i];\n"
+  s += "    en->key = *k;\n"
+  s += "    m->ord[m->nents++] = (uint32_t)i;\n"
+  s += "    m->live++;\n"
+  s += "    if (gs > VU_IPROBE && !m->sip) {{   /* (keys that collide: hash them all with vu_hash_int) */\n"
+  s += "        m->sip = true;\n"
+  s += "        vu_mrehash_{m}(m, m->nidx, false);\n"
+  s += "        return vu_mfindh_{m}(m, k, vu_mhash_{m}(m, k));\n"
+  s += "    }}\n"
+  s += "    return (int64_t)i;\n"
+  s += "}}\n"
+  s += "static void vu_mputxp_{m}({m} *m, {kc} *k, {vc} v, bool take) {{\n"
+  s += "    uint64_t h = 0;\n"
+  s += "    int64_t e;\n"
+  s += "    uint64_t at = UINT64_MAX;\n"
+  s += "    if (m->dmode & 1) {{\n"
+  s += "        e = vu_mdfind_{m}(m, (int64_t)*k);\n"
+  s += "        if (e < 0 && (e = vu_mdadd_{m}(m, k)) >= 0) {{ *vu_mvp_{m}(m, e) = v; return; }}\n"
+  s += "        if (e >= 0) {{ {vc} *vp = vu_mvp_{m}(m, e); *vp = v; (void)take; return; }}\n"
+  s += "        /* (hashed now) */\n"
+  s += "    }}\n"
+  s += "    if (m->nidx) {{ h = vu_mhash_{m}(m, k); e = vu_mfindh_at_{m}(m, k, h, &at); }}\n"
+  s += "    else e = -1;\n"
+  s += "    if (e >= 0) {{ ME_{m} *en = &m->ents[e]; en->val = v; (void)take; return; }}\n"
+  s += "    if (at != UINT64_MAX && m->grow > 0 && m->nents < m->cap) {{\n"
+  s += "        /* (vu_madd's common case, a new key in a table with room, its control bytes stored last: 20\n"
+  s += "           fewer instructions an insert, bench/interleave/NOTES.md) */\n"
+  s += "        ME_{m} *en = &m->ents[at];\n"
+  s += "        en->key = *k;\n"
+  s += "        en->val = v;\n"
+  s += "        m->ord[m->nents++] = (uint32_t)at;\n"
+  s += "        m->live++;\n"
+  s += "        m->grow--;\n"
+  s += "        vu_mset_ctrl_{m}(m, at, (uint8_t)(h >> 57));\n"
+  s += "        return;\n"
+  s += "    }}\n"
+  s += "    e = vu_maddp_{m}(m, k, h, at, take);\n"
+  s += "    *vu_mvp_{m}(m, e) = v;   /* (the map may be dense now) */\n"
+  s += "}}\n"
+  s += "static inline void vu_mputp_{m}({m} *m, {kc} *k, {vc} v, bool take) {{\n"
+  s += "    if (m->dmode & 1) {{\n"
+  s += "        uint64_t o = (uint64_t)(int64_t)*k - (uint64_t)m->dbase;\n"
+  s += "        if (o < (uint64_t)m->nidx) {{\n"
+  s += "            {vc} *vp = vu_mdv_{m}(m, o);\n"
+  s += "            if (vu_mdhas_{m}(m, o)) {{ *vp = v; (void)take; return; }}\n"
+  s += "            if (m->dmode == 1 ? vu_mdfresh_{m}(m, o, k) : vu_mvfresh_{m}(m, o, k)) {{ *vp = v; return; }}\n"
+  s += "        }}\n"
+  s += "    }}\n"
+  s += "    vu_mputxp_{m}(m, k, v, take);\n"
+  s += "}}\n"
+  s += "static inline void vu_msetp_{m}({m} *m, const {kc} *k, {vc} v, int line) {{ (void)line; vu_mputp_{m}(m, ({kc} *)k, v, false); }}\n"
+  s += "static {vc} *vu_mslotxp_{m}({m} *m, {kc} *k, {vc} d, bool take) {{\n"
+  s += "    uint64_t h = 0;\n"
+  s += "    int64_t e;\n"
+  s += "    uint64_t at = UINT64_MAX;\n"
+  s += "    if (m->dmode & 1) {{   /* (as in vu_mputx) */\n"
+  s += "        e = vu_mdfind_{m}(m, (int64_t)*k);\n"
+  s += "        if (e < 0 && (e = vu_mdadd_{m}(m, k)) >= 0) {{ {vc} *vp = vu_mvp_{m}(m, e); *vp = d; return vp; }}\n"
+  s += "        if (e >= 0) {{ (void)take; return vu_mvp_{m}(m, e); }}\n"
+  s += "    }}\n"
+  s += "    if (m->nidx) {{ h = vu_mhash_{m}(m, k); e = vu_mfindh_at_{m}(m, k, h, &at); }}\n"
+  s += "    else e = -1;\n"
+  s += "    if (e >= 0) {{ (void)take; return &m->ents[e].val; }}\n"
+  s += "    e = vu_maddp_{m}(m, k, h, at, take);\n"
+  s += "    {vc} *vp = vu_mvp_{m}(m, e);   /* (the map may be dense now) */\n"
+  s += "    *vp = d;\n"
+  s += "    return vp;\n"
+  s += "}}\n"
+  s += "static inline {vc} *vu_mslotp_{m}({m} *m, {kc} *k, {vc} d, bool take) {{\n"
+  s += "    if (m->dmode & 1) {{\n"
+  s += "        uint64_t o = (uint64_t)(int64_t)*k - (uint64_t)m->dbase;\n"
+  s += "        if (o < (uint64_t)m->nidx) {{\n"
+  s += "            {vc} *vp = vu_mdv_{m}(m, o);\n"
+  s += "            if (vu_mdhas_{m}(m, o)) {{ (void)take; return vp; }}\n"
+  s += "            if (m->dmode == 1 ? vu_mdfresh_{m}(m, o, k) : vu_mvfresh_{m}(m, o, k)) {{ *vp = d; return vp; }}\n"
+  s += "        }}\n"
+  s += "    }}\n"
+  s += "    return vu_mslotxp_{m}(m, k, d, take);\n"
   s += "}}\n"
   return s
 
@@ -34238,6 +34813,32 @@ fn map_code_io(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "    __builtin_prefetch(ctrl + pos);\n"
   s += "    __builtin_prefetch(&ents[pos]);\n"
   s += "}}\n"
+  s += "/* Inserts fetched ahead (codegen's ins_prefetch, c4_stmt.vu): a loop that inserts or updates keys\n"
+  s += "   it computes from its counter, the elements of a list or variables it steps runs a copy of the key's\n"
+  s += "   computation 16 passes ahead, and starts fetching where that key's insert will write. The map grows\n"
+  s += "   as the loop runs, so the copy that does so is chosen before the loop when the map is big or the\n"
+  s += "   loop's passes could make it big (vu_mpf_grow: a table of twice as many buckets as keys at least\n"
+  s += "   VU_PF_BYTES), and each call looks at the table's size again (vu_mpfw). Only hints: the inserts are\n"
+  s += "   the plain loop's, in its order, so a table rebuilt between the fetch and the insert, or a key\n"
+  s += "   repeated within 16 passes, change nothing but which fetches were useful. */\n"
+  s += "static inline bool vu_mpf_grow_{m}(const {m} *m, int64_t trips) {{\n"
+  s += "    uint64_t t = trips > 0 ? (uint64_t)trips : 0;\n"
+  s += "    return (uint64_t)m->nidx * sizeof(ME_{m}) >= (uint64_t)VU_PF_BYTES || (uint64_t)m->live + t >= (uint64_t)VU_PF_BYTES / (2 * sizeof(ME_{m}));\n"
+  s += "}}\n"
+  s += "/* (whether to fetch for m now, tested first on every pass, so that a map that stays small pays one\n"
+  s += "   comparison a pass: a hashed table of at least VU_PF_BYTES. Not the dense layouts: an insert there is\n"
+  s += "   one miss at an address the key gives, which the core already overlaps with the next passes'; fetching\n"
+  s += "   ahead made a loop of 10M random inserts into 1M dense keys 0.063 s to 0.050 from a list, but 0.040 to\n"
+  s += "   0.048 from a stepped variable, bench/interleave/ins_small.vu) */\n"
+  s += "static inline bool vu_mpf_on_{m}(const {m} *m) {{ return !(m->dmode & 1) && (uint64_t)m->nidx * sizeof(ME_{m}) >= (uint64_t)VU_PF_BYTES; }}\n"
+  s += "/* (m hashed, vu_mpf_on) */\n"
+  s += "static inline void vu_mpfw_{m}(const {m} *m, int64_t k) {{\n"
+  s += "    int64_t nidx = m->nidx;\n"
+  s += "    uint64_t h = m->sip ? vu_hash_int(k) : vu_hash_int_fast(k, nidx);\n"
+  s += "    uint64_t pos = h & (uint64_t)(nidx - 1);\n"
+  s += "    __builtin_prefetch(m->ctrl + pos, 1);\n"
+  s += "    __builtin_prefetch(&m->ents[pos], 1);\n"
+  s += "}}\n"
   s += "/* An empty bucket for hash h (and how many groups the probe read, in *groups) */\n"
   s += "static inline uint64_t vu_mfree_{m}(const {m} *m, uint64_t h, int64_t *groups) {{\n"
   s += "    uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;\n"
@@ -34288,47 +34889,59 @@ fn map_code_io(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "    memset(ctrl, 0x80, (size_t)n + 8);\n"
   s += "    ME_{m} *bk = (ME_{m} *)vu_lalloc((size_t)n * sizeof(ME_{m}));\n"
   s += "    int64_t oc = m->cap;\n"
-  s += "    uint32_t *ord = (uint32_t *)vu_lalloc((size_t)(m->live > 4 ? m->live : 4) * sizeof(uint32_t));\n"
   s += "    ME_{m} *old = m->ents;\n"
   s += "    uint8_t *octrl = m->ctrl;\n"
-  s += "    uint32_t *oord = m->ord;\n"
+  s += "    /* (the order list is rebuilt in place: entry ix is read before it's written, and j <= ix) */\n"
+  s += "    if (!m->ord) {{ m->ord = (uint32_t *)vu_lalloc(4 * sizeof(uint32_t)); m->cap = 4; }}\n"
+  s += "    uint32_t *oord = m->ord, *ord = oord;\n"
   s += "    int64_t on = m->nidx, ne = m->nents;\n"
   s += "    m->ents = bk; m->ctrl = ctrl; m->nidx = n;\n"
   s += "    int64_t j = 0;\n"
   s += "    /* Bucket order, not insertion order: the old table is read straight through, and since a bucket\n"
   s += "       is the top bits of the hash's product (vu_hash_int_fast), each lands in the new table near\n"
-  s += "       twice its old place, so the new one is written nearly in order too. Each old entry, once moved,\n"
-  s += "       keeps its new bucket in its first 4 bytes, and then the order list is the old one with each\n"
-  s += "       bucket replaced by that (one read an entry, fetched 16 ahead). Read in insertion order, both\n"
-  s += "       tables were read at random: a 16M-key map's inserts took 2.2 times Rust's, 60% of it here\n"
-  s += "       (bench/interleave/NOTES.md). (Entries under 4 bytes, Byte or Bool keys with small values,\n"
-  s += "       are in small tables: those go in insertion order.) */\n"
+  s += "       twice its old place, so the new one is written nearly in order too. Read in insertion order,\n"
+  s += "       both tables were read at random: a 16M-key map's inserts took 2.2 times Rust's, 60% of it here\n"
+  s += "       (bench/interleave/NOTES.md). Then the order list is the old one with each bucket replaced by\n"
+  s += "       its new one, kept in rm (rm[b] for old bucket b, 4 bytes each) over the start of the old\n"
+  s += "       table's buckets: entry b's are bytes 4b to 4b + 3, inside an entry at or before b, which has\n"
+  s += "       been read by then (b goes up, and entries are at least 4 bytes). A quarter of the old table or\n"
+  s += "       less, so the order list's reads, one a key at random, mostly hit the cache: with the new bucket\n"
+  s += "       in each old entry, 16M inserts spent 0.135 s on them, now 0.06 (bench/interleave/NOTES.md).\n"
+  s += "       (Entries under 4 bytes, Byte or Bool keys with small values, are in small tables: those go in\n"
+  s += "       insertion order.) */\n"
   s += "    if (sizeof(ME_{m}) >= sizeof(uint32_t)) {{\n"
-  s += "        for (int64_t b = 0; b < on; b++) {{\n"
-  s += "            if (octrl[b] & 0x80) continue;\n"
-  s += "            ME_{m} *en = &old[b];\n"
-  s += "            uint64_t h = vu_mhash_{m}(m, &en->key);\n"
-  s += "            int64_t gs;\n"
-  s += "            uint64_t i = vu_mfree_{m}(m, h, &gs);\n"
-  s += "            vu_mset_ctrl_{m}(m, i, (uint8_t)(h >> 57));\n"
-  s += "            bk[i] = *en;\n"
-  s += "            uint32_t w = (uint32_t)i;\n"
-  s += "            memcpy((void *)en, &w, sizeof w);\n"
-  s += "        }}\n"
+  s += "        const uint64_t mask = (uint64_t)n - 1;\n"
+  s += "        const bool sip = m->sip;\n"
+  s += "        uint8_t *rm = (uint8_t *)(void *)old;\n"
+  s += "        for (int64_t b0 = 0; b0 < on; b0 += 8)   /* (8 control bytes at a time: the full ones' high bit is clear) */\n"
+  s += "            for (uint64_t f = ~vu_mg_load(octrl + b0) & 0x8080808080808080ULL; f; f &= f - 1) {{\n"
+  s += "                int64_t b = b0 + (int64_t)vu_mg_first(f);\n"
+  s += "                ME_{m} en = old[b];\n"
+  s += "                uint64_t h = sip ? vu_hash_int((int64_t)en.key) : vu_hash_int_fast((int64_t)en.key, n);\n"
+  s += "                uint64_t pos = h & mask, stride = 0, e;\n"
+  s += "                while (!(e = vu_mg_empty(vu_mg_load(ctrl + pos)))) {{ stride += 8; pos = (pos + stride) & mask; }}\n"
+  s += "                uint64_t i = (pos + vu_mg_first(e)) & mask;   /* (vu_mfree's bucket) */\n"
+  s += "                uint8_t tag = (uint8_t)(h >> 57);\n"
+  s += "                ctrl[i] = tag;\n"
+  s += "                if (i < 8) ctrl[(uint64_t)n + i] = tag;   /* (the mirror: vu_mset_ctrl's second store, the same byte for i >= 8) */\n"
+  s += "                bk[i] = en;\n"
+  s += "                uint32_t w = (uint32_t)i;\n"
+  s += "                memcpy(rm + 4 * (uint64_t)b, &w, sizeof w);\n"
+  s += "            }}\n"
   s += "        if (m->live == ne)   /* (no removed entries: every bucket in the order list holds a key) */\n"
   s += "            for (int64_t ix = 0; ix < ne; ix++) {{\n"
-  s += "                if (ix + 16 < ne) __builtin_prefetch(&old[oord[ix + 16]]);\n"
+  s += "                if (ix + 64 < ne) __builtin_prefetch(rm + 4 * (uint64_t)oord[ix + 64]);   /* (64 ahead: 0.07 s to 0.05 at 16M keys) */\n"
   s += "                uint32_t w;\n"
-  s += "                memcpy(&w, (const void *)&old[oord[ix]], sizeof w);\n"
+  s += "                memcpy(&w, rm + 4 * (uint64_t)oord[ix], sizeof w);\n"
   s += "                ord[j++] = w;\n"
   s += "            }}\n"
   s += "        else\n"
   s += "            for (int64_t ix = 0; ix < ne; ix++) {{\n"
-  s += "                if (ix + 16 < ne) {{ uint32_t b2 = oord[ix + 16]; __builtin_prefetch(&octrl[b2]); __builtin_prefetch(&old[b2]); }}\n"
+  s += "                if (ix + 64 < ne) {{ uint32_t b2 = oord[ix + 64]; __builtin_prefetch(&octrl[b2]); __builtin_prefetch(rm + 4 * (uint64_t)b2); }}\n"
   s += "                uint32_t b = oord[ix];\n"
   s += "                if (octrl[b] & 0x80) continue;\n"
   s += "                uint32_t w;\n"
-  s += "                memcpy(&w, (const void *)&old[b], sizeof w);\n"
+  s += "                memcpy(&w, rm + 4 * (uint64_t)b, sizeof w);\n"
   s += "                ord[j++] = w;\n"
   s += "            }}\n"
   s += "    }} else {{\n"
@@ -34346,9 +34959,7 @@ fn map_code_io(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "    }}\n"
   s += "    vu_lfree(old, (size_t)on * sizeof(ME_{m}));\n"
   s += "    vu_lfree(octrl, (size_t)on + 8);\n"
-  s += "    vu_lfree(oord, (size_t)oc * sizeof(uint32_t));\n"
-  s += "    m->ord = ord;\n"
-  s += "    m->cap = m->live > 4 ? m->live : 4;\n"
+  s += "    (void)oc;\n"
   s += "    m->nents = j;\n"
   s += "    m->grow = n - n / 8 - j;\n"
   s += "    if (m->dmode == 0) vu_mdnext_{m}(m);\n"
@@ -34820,6 +35431,72 @@ fn map_code_io(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "    return vp;\n"
   s += "}}\n"
   s += "static inline bool vu_mhasp_{m}(const {m} *m, const {kc} *k) {{ return vu_mfindp_{m}(m, k) >= 0; }}\n"
+  s += "/* Twins of the inserts, for the copy of a loop that fetches its inserts ahead (ins_prefetch renames\n"
+  s += "   its calls to these), for the same reason as the lookups' twins above: with a second caller, clang\n"
+  s += "   stopped inlining vu_mset into the loop (a call on every insert, in both copies) */\n"
+  s += "static int64_t vu_maddp_{m}({m} *m, {kc} *k, uint64_t h, uint64_t at, bool take) {{\n"
+  s += "    if (!m->nidx) {{ vu_mroom_{m}(m, false); h = vu_mhash_{m}(m, k); at = UINT64_MAX; }}   /* (the first key: a table of 8) */\n"
+  s += "    else if (m->grow <= 0) {{\n"
+  s += "        if (m->dmode == 0 && m->live + 1 >= m->dnext) {{\n"
+  s += "            vu_mdcheck_{m}(m, (int64_t)*k);   /* (dense enough now?) */\n"
+  s += "            if (m->dmode & 1) {{\n"
+  s += "                int64_t o = vu_mdadd_{m}(m, k);\n"
+  s += "                if (o >= 0) return o;\n"
+  s += "                h = vu_mhash_{m}(m, k); at = UINT64_MAX;   /* (hashed again) */\n"
+  s += "            }}\n"
+  s += "        }}\n"
+  s += "        if (m->dmode == 0 && m->nidx - m->nidx / 8 - m->nents > 0) vu_mgrow_{m}(m);   /* (only dnext: room yet) */\n"
+  s += "        else if (m->grow <= 0) {{ vu_mroom_{m}(m, false); h = vu_mhash_{m}(m, k); at = UINT64_MAX; }}   /* (the hash depends on the size) */\n"
+  s += "    }}\n"
+  s += "    if (m->nents == m->cap) {{\n"
+  s += "        if (m->cap >= ((int64_t)1 << 31)) vu_oom();\n"
+  s += "        int64_t c = m->cap * 2;\n"
+  s += "        m->ord = (uint32_t *)vu_lgrow(m->ord, (size_t)m->cap * sizeof(uint32_t), (size_t)c * sizeof(uint32_t), (size_t)m->nents * sizeof(uint32_t));\n"
+  s += "        m->cap = c;\n"
+  s += "    }}\n"
+  s += "    int64_t gs = 0;\n"
+  s += "    uint64_t i = at != UINT64_MAX ? at : vu_mfree_{m}(m, h, &gs);\n"
+  s += "    vu_mset_ctrl_{m}(m, i, (uint8_t)(h >> 57));\n"
+  s += "    m->grow--;\n"
+  s += "    ME_{m} *en = &m->ents[i];\n"
+  s += "    en->key = *k;\n"
+  s += "    m->ord[m->nents++] = (uint32_t)i;\n"
+  s += "    m->live++;\n"
+  s += "    if (gs > VU_IPROBE && !m->sip) {{   /* (keys that collide: hash them all with vu_hash_int) */\n"
+  s += "        m->sip = true;\n"
+  s += "        vu_mrehash_{m}(m, m->nidx, false);\n"
+  s += "        return vu_mfindh_{m}(m, k, vu_mhash_{m}(m, k));\n"
+  s += "    }}\n"
+  s += "    return (int64_t)i;\n"
+  s += "}}\n"
+  s += "static void vu_mputxp_{m}({m} *m, {kc} *k, {vc} v, bool take) {{\n"
+  s += "    uint64_t h = 0;\n"
+  s += "    int64_t e;\n"
+  s += "    uint64_t at = UINT64_MAX;\n"
+  s += "    if (m->dmode & 1) {{\n"
+  s += "        e = vu_mdfind_{m}(m, (int64_t)*k);\n"
+  s += "        if (e < 0 && (e = vu_mdadd_{m}(m, k)) >= 0) {{ *vu_mvp_{m}(m, e) = v; return; }}\n"
+  s += "        if (e >= 0) {{ {vc} *vp = vu_mvp_{m}(m, e); drop_{vm}(vp);*vp = v; (void)take; return; }}\n"
+  s += "        /* (hashed now) */\n"
+  s += "    }}\n"
+  s += "    if (m->nidx) {{ h = vu_mhash_{m}(m, k); e = vu_mfindh_at_{m}(m, k, h, &at); }}\n"
+  s += "    else e = -1;\n"
+  s += "    if (e >= 0) {{ ME_{m} *en = &m->ents[e]; drop_{vm}(&en->val);en->val = v; (void)take; return; }}\n"
+  s += "    e = vu_maddp_{m}(m, k, h, at, take);\n"
+  s += "    *vu_mvp_{m}(m, e) = v;   /* (the map may be dense now) */\n"
+  s += "}}\n"
+  s += "static inline void vu_mputp_{m}({m} *m, {kc} *k, {vc} v, bool take) {{\n"
+  s += "    if (m->dmode & 1) {{\n"
+  s += "        uint64_t o = (uint64_t)(int64_t)*k - (uint64_t)m->dbase;\n"
+  s += "        if (o < (uint64_t)m->nidx) {{\n"
+  s += "            {vc} *vp = vu_mdv_{m}(m, o);\n"
+  s += "            if (vu_mdhas_{m}(m, o)) {{ drop_{vm}(vp);*vp = v; (void)take; return; }}\n"
+  s += "            if (m->dmode == 1 ? vu_mdfresh_{m}(m, o, k) : vu_mvfresh_{m}(m, o, k)) {{ *vp = v; return; }}\n"
+  s += "        }}\n"
+  s += "    }}\n"
+  s += "    vu_mputxp_{m}(m, k, v, take);\n"
+  s += "}}\n"
+  s += "static inline void vu_msetp_{m}({m} *m, const {kc} *k, {vc} v, int line) {{ (void)line; vu_mputp_{m}(m, ({kc} *)k, v, false); }}\n"
   return s
 
 fn map_code(m: Str, kc: Str, vc: Str, vm: Str, str_key: Bool, copy_val: Bool) -> Str:

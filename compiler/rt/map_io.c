@@ -181,6 +181,32 @@ static inline void vu_mpf_@@M@@(const @@M@@ *m, const @@KC@@ *ks, int64_t j, int
     __builtin_prefetch(ctrl + pos);
     __builtin_prefetch(&ents[pos]);
 }
+/* Inserts fetched ahead (codegen's ins_prefetch, c4_stmt.vu): a loop that inserts or updates keys
+   it computes from its counter, the elements of a list or variables it steps runs a copy of the key's
+   computation 16 passes ahead, and starts fetching where that key's insert will write. The map grows
+   as the loop runs, so the copy that does so is chosen before the loop when the map is big or the
+   loop's passes could make it big (vu_mpf_grow: a table of twice as many buckets as keys at least
+   VU_PF_BYTES), and each call looks at the table's size again (vu_mpfw). Only hints: the inserts are
+   the plain loop's, in its order, so a table rebuilt between the fetch and the insert, or a key
+   repeated within 16 passes, change nothing but which fetches were useful. */
+static inline bool vu_mpf_grow_@@M@@(const @@M@@ *m, int64_t trips) {
+    uint64_t t = trips > 0 ? (uint64_t)trips : 0;
+    return (uint64_t)m->nidx * sizeof(ME_@@M@@) >= (uint64_t)VU_PF_BYTES || (uint64_t)m->live + t >= (uint64_t)VU_PF_BYTES / (2 * sizeof(ME_@@M@@));
+}
+/* (whether to fetch for m now, tested first on every pass, so that a map that stays small pays one
+   comparison a pass: a hashed table of at least VU_PF_BYTES. Not the dense layouts: an insert there is
+   one miss at an address the key gives, which the core already overlaps with the next passes'; fetching
+   ahead made a loop of 10M random inserts into 1M dense keys 0.063 s to 0.050 from a list, but 0.040 to
+   0.048 from a stepped variable, bench/interleave/ins_small.vu) */
+static inline bool vu_mpf_on_@@M@@(const @@M@@ *m) { return !(m->dmode & 1) && (uint64_t)m->nidx * sizeof(ME_@@M@@) >= (uint64_t)VU_PF_BYTES; }
+/* (m hashed, vu_mpf_on) */
+static inline void vu_mpfw_@@M@@(const @@M@@ *m, int64_t k) {
+    int64_t nidx = m->nidx;
+    uint64_t h = m->sip ? vu_hash_int(k) : vu_hash_int_fast(k, nidx);
+    uint64_t pos = h & (uint64_t)(nidx - 1);
+    __builtin_prefetch(m->ctrl + pos, 1);
+    __builtin_prefetch(&m->ents[pos], 1);
+}
 /* An empty bucket for hash h (and how many groups the probe read, in *groups) */
 static inline uint64_t vu_mfree_@@M@@(const @@M@@ *m, uint64_t h, int64_t *groups) {
     uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
@@ -231,47 +257,59 @@ static void vu_mrehash_@@M@@(@@M@@ *m, int64_t n, bool unused) {
     memset(ctrl, 0x80, (size_t)n + 8);
     ME_@@M@@ *bk = (ME_@@M@@ *)vu_lalloc((size_t)n * sizeof(ME_@@M@@));
     int64_t oc = m->cap;
-    uint32_t *ord = (uint32_t *)vu_lalloc((size_t)(m->live > 4 ? m->live : 4) * sizeof(uint32_t));
     ME_@@M@@ *old = m->ents;
     uint8_t *octrl = m->ctrl;
-    uint32_t *oord = m->ord;
+    /* (the order list is rebuilt in place: entry ix is read before it's written, and j <= ix) */
+    if (!m->ord) { m->ord = (uint32_t *)vu_lalloc(4 * sizeof(uint32_t)); m->cap = 4; }
+    uint32_t *oord = m->ord, *ord = oord;
     int64_t on = m->nidx, ne = m->nents;
     m->ents = bk; m->ctrl = ctrl; m->nidx = n;
     int64_t j = 0;
     /* Bucket order, not insertion order: the old table is read straight through, and since a bucket
        is the top bits of the hash's product (vu_hash_int_fast), each lands in the new table near
-       twice its old place, so the new one is written nearly in order too. Each old entry, once moved,
-       keeps its new bucket in its first 4 bytes, and then the order list is the old one with each
-       bucket replaced by that (one read an entry, fetched 16 ahead). Read in insertion order, both
-       tables were read at random: a 16M-key map's inserts took 2.2 times Rust's, 60% of it here
-       (bench/interleave/NOTES.md). (Entries under 4 bytes, Byte or Bool keys with small values,
-       are in small tables: those go in insertion order.) */
+       twice its old place, so the new one is written nearly in order too. Read in insertion order,
+       both tables were read at random: a 16M-key map's inserts took 2.2 times Rust's, 60% of it here
+       (bench/interleave/NOTES.md). Then the order list is the old one with each bucket replaced by
+       its new one, kept in rm (rm[b] for old bucket b, 4 bytes each) over the start of the old
+       table's buckets: entry b's are bytes 4b to 4b + 3, inside an entry at or before b, which has
+       been read by then (b goes up, and entries are at least 4 bytes). A quarter of the old table or
+       less, so the order list's reads, one a key at random, mostly hit the cache: with the new bucket
+       in each old entry, 16M inserts spent 0.135 s on them, now 0.06 (bench/interleave/NOTES.md).
+       (Entries under 4 bytes, Byte or Bool keys with small values, are in small tables: those go in
+       insertion order.) */
     if (sizeof(ME_@@M@@) >= sizeof(uint32_t)) {
-        for (int64_t b = 0; b < on; b++) {
-            if (octrl[b] & 0x80) continue;
-            ME_@@M@@ *en = &old[b];
-            uint64_t h = vu_mhash_@@M@@(m, &en->key);
-            int64_t gs;
-            uint64_t i = vu_mfree_@@M@@(m, h, &gs);
-            vu_mset_ctrl_@@M@@(m, i, (uint8_t)(h >> 57));
-            bk[i] = *en;
-            uint32_t w = (uint32_t)i;
-            memcpy((void *)en, &w, sizeof w);
-        }
+        const uint64_t mask = (uint64_t)n - 1;
+        const bool sip = m->sip;
+        uint8_t *rm = (uint8_t *)(void *)old;
+        for (int64_t b0 = 0; b0 < on; b0 += 8)   /* (8 control bytes at a time: the full ones' high bit is clear) */
+            for (uint64_t f = ~vu_mg_load(octrl + b0) & 0x8080808080808080ULL; f; f &= f - 1) {
+                int64_t b = b0 + (int64_t)vu_mg_first(f);
+                ME_@@M@@ en = old[b];
+                uint64_t h = sip ? vu_hash_int((int64_t)en.key) : vu_hash_int_fast((int64_t)en.key, n);
+                uint64_t pos = h & mask, stride = 0, e;
+                while (!(e = vu_mg_empty(vu_mg_load(ctrl + pos)))) { stride += 8; pos = (pos + stride) & mask; }
+                uint64_t i = (pos + vu_mg_first(e)) & mask;   /* (vu_mfree's bucket) */
+                uint8_t tag = (uint8_t)(h >> 57);
+                ctrl[i] = tag;
+                if (i < 8) ctrl[(uint64_t)n + i] = tag;   /* (the mirror: vu_mset_ctrl's second store, the same byte for i >= 8) */
+                bk[i] = en;
+                uint32_t w = (uint32_t)i;
+                memcpy(rm + 4 * (uint64_t)b, &w, sizeof w);
+            }
         if (m->live == ne)   /* (no removed entries: every bucket in the order list holds a key) */
             for (int64_t ix = 0; ix < ne; ix++) {
-                if (ix + 16 < ne) __builtin_prefetch(&old[oord[ix + 16]]);
+                if (ix + 64 < ne) __builtin_prefetch(rm + 4 * (uint64_t)oord[ix + 64]);   /* (64 ahead: 0.07 s to 0.05 at 16M keys) */
                 uint32_t w;
-                memcpy(&w, (const void *)&old[oord[ix]], sizeof w);
+                memcpy(&w, rm + 4 * (uint64_t)oord[ix], sizeof w);
                 ord[j++] = w;
             }
         else
             for (int64_t ix = 0; ix < ne; ix++) {
-                if (ix + 16 < ne) { uint32_t b2 = oord[ix + 16]; __builtin_prefetch(&octrl[b2]); __builtin_prefetch(&old[b2]); }
+                if (ix + 64 < ne) { uint32_t b2 = oord[ix + 64]; __builtin_prefetch(&octrl[b2]); __builtin_prefetch(rm + 4 * (uint64_t)b2); }
                 uint32_t b = oord[ix];
                 if (octrl[b] & 0x80) continue;
                 uint32_t w;
-                memcpy(&w, (const void *)&old[b], sizeof w);
+                memcpy(&w, rm + 4 * (uint64_t)b, sizeof w);
                 ord[j++] = w;
             }
     } else {
@@ -289,9 +327,7 @@ static void vu_mrehash_@@M@@(@@M@@ *m, int64_t n, bool unused) {
     }
     vu_lfree(old, (size_t)on * sizeof(ME_@@M@@));
     vu_lfree(octrl, (size_t)on + 8);
-    vu_lfree(oord, (size_t)oc * sizeof(uint32_t));
-    m->ord = ord;
-    m->cap = m->live > 4 ? m->live : 4;
+    (void)oc;
     m->nents = j;
     m->grow = n - n / 8 - j;
     if (m->dmode == 0) vu_mdnext_@@M@@(m);
@@ -763,3 +799,69 @@ static inline @@VC@@ *vu_mgetp_@@M@@(@@M@@ *m, const @@KC@@ *k, int line) {
     return vp;
 }
 static inline bool vu_mhasp_@@M@@(const @@M@@ *m, const @@KC@@ *k) { return vu_mfindp_@@M@@(m, k) >= 0; }
+/* Twins of the inserts, for the copy of a loop that fetches its inserts ahead (ins_prefetch renames
+   its calls to these), for the same reason as the lookups' twins above: with a second caller, clang
+   stopped inlining vu_mset into the loop (a call on every insert, in both copies) */
+static int64_t vu_maddp_@@M@@(@@M@@ *m, @@KC@@ *k, uint64_t h, uint64_t at, bool take) {
+    if (!m->nidx) { vu_mroom_@@M@@(m, false); h = vu_mhash_@@M@@(m, k); at = UINT64_MAX; }   /* (the first key: a table of 8) */
+    else if (m->grow <= 0) {
+        if (m->dmode == 0 && m->live + 1 >= m->dnext) {
+            vu_mdcheck_@@M@@(m, (int64_t)*k);   /* (dense enough now?) */
+            if (m->dmode & 1) {
+                int64_t o = vu_mdadd_@@M@@(m, k);
+                if (o >= 0) return o;
+                h = vu_mhash_@@M@@(m, k); at = UINT64_MAX;   /* (hashed again) */
+            }
+        }
+        if (m->dmode == 0 && m->nidx - m->nidx / 8 - m->nents > 0) vu_mgrow_@@M@@(m);   /* (only dnext: room yet) */
+        else if (m->grow <= 0) { vu_mroom_@@M@@(m, false); h = vu_mhash_@@M@@(m, k); at = UINT64_MAX; }   /* (the hash depends on the size) */
+    }
+    if (m->nents == m->cap) {
+        if (m->cap >= ((int64_t)1 << 31)) vu_oom();
+        int64_t c = m->cap * 2;
+        m->ord = (uint32_t *)vu_lgrow(m->ord, (size_t)m->cap * sizeof(uint32_t), (size_t)c * sizeof(uint32_t), (size_t)m->nents * sizeof(uint32_t));
+        m->cap = c;
+    }
+    int64_t gs = 0;
+    uint64_t i = at != UINT64_MAX ? at : vu_mfree_@@M@@(m, h, &gs);
+    vu_mset_ctrl_@@M@@(m, i, (uint8_t)(h >> 57));
+    m->grow--;
+    ME_@@M@@ *en = &m->ents[i];
+    en->key = *k;
+    m->ord[m->nents++] = (uint32_t)i;
+    m->live++;
+    if (gs > VU_IPROBE && !m->sip) {   /* (keys that collide: hash them all with vu_hash_int) */
+        m->sip = true;
+        vu_mrehash_@@M@@(m, m->nidx, false);
+        return vu_mfindh_@@M@@(m, k, vu_mhash_@@M@@(m, k));
+    }
+    return (int64_t)i;
+}
+static void vu_mputxp_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
+    uint64_t h = 0;
+    int64_t e;
+    uint64_t at = UINT64_MAX;
+    if (m->dmode & 1) {
+        e = vu_mdfind_@@M@@(m, (int64_t)*k);
+        if (e < 0 && (e = vu_mdadd_@@M@@(m, k)) >= 0) { *vu_mvp_@@M@@(m, e) = v; return; }
+        if (e >= 0) { @@VC@@ *vp = vu_mvp_@@M@@(m, e); drop_@@VM@@(vp);*vp = v; (void)take; return; }
+        /* (hashed now) */
+    }
+    if (m->nidx) { h = vu_mhash_@@M@@(m, k); e = vu_mfindh_at_@@M@@(m, k, h, &at); }
+    else e = -1;
+    if (e >= 0) { ME_@@M@@ *en = &m->ents[e]; drop_@@VM@@(&en->val);en->val = v; (void)take; return; }
+    e = vu_maddp_@@M@@(m, k, h, at, take);
+    *vu_mvp_@@M@@(m, e) = v;   /* (the map may be dense now) */
+}
+static inline void vu_mputp_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
+    if (m->dmode & 1) {
+        uint64_t o = (uint64_t)(int64_t)*k - (uint64_t)m->dbase;
+        if (o < (uint64_t)m->nidx) {
+            @@VC@@ *vp = vu_mdv_@@M@@(m, o);
+            if (vu_mdhas_@@M@@(m, o)) { drop_@@VM@@(vp);*vp = v; (void)take; return; }
+            if (m->dmode == 1 ? vu_mdfresh_@@M@@(m, o, k) : vu_mvfresh_@@M@@(m, o, k)) { *vp = v; return; }
+        }
+    }
+    vu_mputxp_@@M@@(m, k, v, take);
+}
+static inline void vu_msetp_@@M@@(@@M@@ *m, const @@KC@@ *k, @@VC@@ v, int line) { (void)line; vu_mputp_@@M@@(m, (@@KC@@ *)k, v, false); }
