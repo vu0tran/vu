@@ -66,6 +66,21 @@ jobs:
       - name: The compiler rebuilds itself to a fixed point
         if: matrix.group == 'core'
         run: compiler/build.sh
+      - name: "DIAG (temporary): 1208 on ARM under --san-pool"
+        if: matrix.group == 'core' && runner.arch == 'ARM64'
+        run: |
+          f=tests/targeted/1208_strpf_data_blocks.vu
+          for v in "" "VU_PARMAP=off" "VU_NL=0" "VU_PARMAP=off VU_NL=0"; do
+            env $v ./vu build $f --san-pool -o /tmp/p >/dev/null 2>&1 || echo "build failed: $v"
+            for th in "" 1; do
+              s=$(date +%s.%N); VU_THREADS=$th ASAN_OPTIONS=detect_leaks=1 timeout 300 /tmp/p > /tmp/o 2>/tmp/e; rc=$?; e=$(date +%s.%N)
+              echo "::warning::pool [$v] threads=[$th]: rc=$rc $(echo "$e - $s" | bc) s $(head -c 60 /tmp/o) $(head -c 200 /tmp/e)"
+            done
+          done
+          ./vu build $f --san -o /tmp/m >/dev/null 2>&1
+          s=$(date +%s.%N); ASAN_OPTIONS=detect_leaks=1 timeout 300 /tmp/m > /tmp/o 2>/tmp/e; rc=$?; e=$(date +%s.%N)
+          echo "::warning::malloc: rc=$rc $(echo "$e - $s" | bc) s"
+          exit 1
       - name: Examples
         if: matrix.group == 'core'
         run: |

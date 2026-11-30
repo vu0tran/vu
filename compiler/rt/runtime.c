@@ -132,6 +132,14 @@ VU_G __thread char *vu_lib_msg;
    first failing chunk again, in order, so the program stops as the loop in order would. */
 VU_G __thread sigjmp_buf *vu_ap_jmp;
 #endif
+/* Set once a chunk on the pool has been jumped out of by a panic: what it had allocated (a parallel
+   map's lists of its own, say) is lost, and the panic that stops the program then exits without the
+   leak check (LeakSanitizer's, at exit), which would report it and change the exit code from 101. */
+VU_G int vu_ap_lost;
+__attribute__((noreturn)) static void vu_exit101(void) {
+    if (__atomic_load_n(&vu_ap_lost, __ATOMIC_RELAXED)) { fflush(NULL); _exit(101); }
+    exit(101);
+}
 #if defined(VU_TRACE) && defined(VU_PROF)
 /* (the profiler's signal handler reads the frames: each must be complete before vu_top points at it,
    and the optimizer must keep the stores to vu_top, which no code it can see reads) */
@@ -402,18 +410,18 @@ __attribute__((noreturn, cold, noinline)) static void vu_fail(int line, const ch
     int n = vsnprintf(small, sizeof small, fmt, ap);
     va_end(ap);
     if (n < 0) n = 0;
-    if ((size_t)n < sizeof small) { vu_report(small, (size_t)n, line); exit(101); }
+    if ((size_t)n < sizeof small) { vu_report(small, (size_t)n, line); vu_exit101(); }
     char *big = malloc((size_t)n + 1);
-    if (!big) { vu_report(small, sizeof small - 1, line); exit(101); }
+    if (!big) { vu_report(small, sizeof small - 1, line); vu_exit101(); }
     va_start(ap, fmt); vsnprintf(big, (size_t)n + 1, fmt, ap); va_end(ap);
     vu_report(big, (size_t)n, line);
-    exit(101);
+    vu_exit101();
 }
 /* panic(msg): the message exactly, zero bytes included, up to 1,000,000 bytes. */
 __attribute__((noreturn, cold, noinline)) static void vu_panic(int line, const char *msg, int64_t n) {
     vu_oflush();
     vu_report(msg, (size_t)(n > 1000000 ? 1000000 : n), line);
-    exit(101);
+    vu_exit101();
 }
 /* main returned an error instead of handling it. */
 static int vu_uncaught(const char *msg, size_t n) {
@@ -2697,6 +2705,7 @@ static void vu_ap_one(void *p, uint64_t c, uint64_t hi) {
     vu_frame *top = vu_top;
 #endif
     if (sigsetjmp(jb, 0)) {
+        __atomic_store_n(&vu_ap_lost, 1, __ATOMIC_RELAXED);
 #if defined(VU_TRACE)
         vu_top = top;
 #endif
