@@ -1,0 +1,18 @@
+# attack: a pure call that would panic, in loops that never reach it: a loop of zero passes, a while that is false at once, and a call under a condition no pass meets (computing it early, before the loop, would panic where the program doesn't)
+# expect: output ok 0 0 45
+fn first(xs: [Int]) -> Int:
+  var s = 0
+  for i in 0..3: s += xs[i]
+  return s
+
+fn main():
+  let empty: [Int] = []
+  var a = 0
+  for i in 0..0: a += first(empty)
+  var b = 0
+  while b > 100: b += first(empty)
+  var c = 0
+  for i in 0..10:
+    if i > 50: c += first(empty)
+    c += i
+  print("ok {a} {b} {c}")

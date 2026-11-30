@@ -1,0 +1,17 @@
+# Helpers for main.vu: a pure weight, and functions that change their first argument, called with
+# method syntax from main (s.grow(), xs.bump()).
+fn weight(s: Str) -> Int:
+  var t = 0
+  for i in 0..s.len: t += int(s[i]) % 5 + i
+  return t
+
+fn total(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs: t += x
+  return t
+
+fn grow(var s: Str):
+  s += "z"
+
+fn bump(var xs: [Int]):
+  xs.push(xs.len)

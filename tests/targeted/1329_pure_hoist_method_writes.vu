@@ -1,0 +1,49 @@
+# attack: arguments changed by method-call syntax that reaches a function of the program taking var (s.grow() on a Str, m.get(k) and xs.contains(v) when the program has its own get and contains taking var), next to the built-in Str methods and get/contains that only read (those may keep the call): each changed argument must be read again on every pass
+# expect: output 68 168 142 20
+fn wsum(s: Str) -> Int:
+  var t = 0
+  for i in 0..s.len: t += int(s[i]) % 7 + i
+  return t
+
+fn msum(m: {Str: Int}) -> Int:
+  var t = 0
+  for k, v in m: t += v * k.len
+  return t
+
+fn lsum(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs: t += x
+  return t
+
+fn grow(var s: Str):
+  s += "q"
+
+fn get(var m: {Str: Int}, k: Str) -> Int:
+  m[k] = m.get(k, 0) + 5
+  return m[k]
+
+fn contains(var xs: [Int], v: Int) -> Bool:
+  xs.push(v)
+  return true
+
+fn main():
+  var s = "abc"
+  var a = 0
+  for i in 0..4:
+    a += wsum(s)
+    s.grow()
+  var b = 0
+  for i in 0..4:
+    b += wsum(s) + s.find("q", 0) + s.len
+  var m = {"x": 1, "yy": 2}
+  var c = 0
+  for i in 0..4:
+    c += msum(m)
+    let g = m.get("x", 0) + get(&m, "yy")
+    c += g
+  var xs = [1, 2]
+  var d = 0
+  for i in 0..4:
+    d += lsum(xs)
+    if xs.contains(i): d += 1
+  print("{a} {b} {c} {d}")

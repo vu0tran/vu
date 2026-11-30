@@ -1,0 +1,22 @@
+# attack: one loop searched through an index (lix_loop) that also calls a pure function computed once (ph_enter), in both of lix_loop's copies
+# expect: output 6670 9973 11 3
+fn sq(x: Int) -> Int:
+  var s = 1
+  for i in 0..x: s += x
+  return s
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..2000: xs.push((i * 7919) % 5003)
+  var hits = 0
+  var sum = 0
+  let k = 3
+  for q in 0..20000:
+    let t = (q * 31 + sq(k)) % 6000
+    if t in xs: hits += 1
+    if q % 2 == 0: sum += sq(k) - sq(k) + 1
+  var small = 0
+  let ys = [5, 7, 11]
+  for q in 0..30:
+    if q + sq(k) - 10 in ys: small += 1
+  print("{hits} {sum - 27} {sq(k) + 1} {small}")

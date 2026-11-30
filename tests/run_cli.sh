@@ -281,5 +281,11 @@ with=$(fe VU_NO_VERSIONING=0); without=$(fe VU_NO_VERSIONING=1)
 awk -v a="$with" -v b="$without" 'BEGIN { exit !(a != "" && b != "" && a <= 3 * b) }'
 check "check: loop versioning costs at most 3 times the front end of the same loops unversioned" $? "versioned ${with} ms, unversioned ${without} ms"
 
+# A pure call in a loop is computed once (ph_enter), but not a function that may eprint a warning and go
+# on (pure_why counts eprint with exit as aborting): every pass's warning is printed
+printf 'fn clamp(x: Int) -> Int:\n  if x > 1000: exit(3)\n  if x < 0:\n    eprint("warning: negative")\n    return 0\n  var s = 0\n  for i in 0..x: s += 1\n  return s\n\nfn main():\n  let v = 0 - 5\n  var t = 0\n  for i in 0..3: t += clamp(v) + clamp(7)\n  print("{t}")\n' > "$work/warn.vu"
+out=$($VU run "$work/warn.vu" 2>&1 >/dev/null | grep -c 'warning: negative')
+[ "$out" = 3 ]; check "run: a pure-looking call that may warn and go on is made on every pass" $? "warnings: $out"
+
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]

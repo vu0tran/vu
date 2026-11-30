@@ -1,0 +1,22 @@
+# attack: pure calls kept by loops across modules: a module's pure function kept for the loop and once a pass, and arguments changed through method syntax that reaches a module's function taking var (s.grow() on a Str, xs.bump() on a list), which must be read again on every pass
+# expect: output 52 28 224
+import text
+from text import grow, bump
+
+fn main():
+  var s = "ab"
+  var a = 0
+  for i in 0..4:
+    a += text.weight(s)
+    s.grow()
+  var xs = [1, 2]
+  var b = 0
+  for i in 0..4:
+    b += text.total(xs)
+    xs.bump()
+  let words = ["q", "rst", "uv"]
+  var c = 0
+  for w in words:
+    if text.weight(w) > 3: c += text.weight(w) * 10
+    c += text.weight(s)
+  print("{a} {b} {c}")

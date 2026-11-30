@@ -1,0 +1,23 @@
+# Rows: each row's cells scaled by a factor of the row (Collatz steps of its seed), computed in the
+# inner loop where it's used. R rows (default 3000) of C cells (default 2000).
+fn steps(n: Int) -> Int:
+  var x = n
+  var s = 0
+  while x != 1:
+    if x % 2 == 0: x = x / 2
+    else: x = 3 * x + 1
+    s += 1
+  return s
+
+fn main(os: Os):
+  var rows = 3000
+  if os.env("R") != "": rows = int(os.env("R")) else 3000
+  var cols = 2000
+  if os.env("C") != "": cols = int(os.env("C")) else 2000
+  var grid: [Int] = []
+  for r in 0..rows:
+    for c in 0..cols:
+      grid.push((c * steps(r + 1000001)) % 1009)
+  var h = 0
+  for v in grid: h = (h * 31 + v) % 1000000007
+  print("{grid.len} {h}")

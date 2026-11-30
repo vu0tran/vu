@@ -1,0 +1,73 @@
+# attack: calls a loop keeps, in other shapes: a function returning a plain struct (twice in a pass, and its fields read), a Float result, a Bool in a while condition with break, a call in a closure inside the loop (not kept: the closure is its own C function), a call in a par loop inside a plain loop, the same call in both branches of an if (only one runs a pass), a recursive function calling itself in its own loop, and a call with a constant and a field as arguments
+# expect: output 1293 60 21 24 12 5 -5 2757 129
+type P:
+  x: Int
+  y: Int
+
+type Cfg:
+  k: Int
+  tag: Str
+
+const LIM = 7
+
+fn corner(xs: [Int], i: Int) -> P:
+  var lo = 1000000
+  var hi = 0 - 1000000
+  for j in 0..xs.len:
+    let v = xs[j] * i % 17
+    if v < lo: lo = v
+    if v > hi: hi = v
+  return P(lo, hi)
+
+fn avg(xs: [Int]) -> Float:
+  var s = 0
+  for x in xs: s += x
+  return float(s) / float(xs.len)
+
+fn has(xs: [Int], v: Int) -> Bool:
+  for x in xs:
+    if x == v: return true
+  return false
+
+fn tri(n: Int) -> Int:
+  if n <= 1: return n
+  var s = 0
+  for i in 0..3: s += tri(n - 1) % 1000
+  return s + n
+
+fn plus(a: Int, b: Int) -> Int:
+  var s = a
+  for i in 0..b: s += 1
+  return s
+
+fn apply(f: fn(Int) -> Int, v: Int) -> Int:
+  return f(v)
+
+fn main():
+  let xs = [3, 9, 4, 12, 7, 1]
+  var a = 0
+  for i in 0..8:
+    a += corner(xs, i).x * 100 + corner(xs, i).y
+  var f = 0.0
+  for i in 0..5: f += avg(xs) * float(i)
+  var n = 0
+  while has(xs, 12):
+    n += 1
+    if n > 20: break
+  var c = 0
+  for i in 0..4:
+    c += apply(fn(v) => v + plus(i, 3), i)
+  var d: [Int] = []
+  for r in 0..3:
+    var part = [0] * 4
+    par for i in 0..4:
+      part[i] = plus(r, i) + plus(r, 2)
+    for v in part: d.push(v)
+  var e = 0
+  for i in 0..10:
+    if i % 2 == 0: e += plus(i, 2)
+    else: e -= plus(i, 2)
+  let cfg = Cfg(5, "t")
+  var h = 0
+  for i in 0..6: h += plus(cfg.k, LIM) + plus(LIM, i)
+  print("{a} {f} {n} {c} {d.len} {d[5]} {e} {tri(9)} {h}")

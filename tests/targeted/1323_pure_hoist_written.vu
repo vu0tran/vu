@@ -1,0 +1,61 @@
+# attack: calls whose arguments the loop changes, each way a variable can change: push to the list, an element assigned, the list passed with & to a function that changes it, a struct field assigned, a variable assigned, a for var loop over the list, a list sorted, and a variable assigned only inside an inner loop (each must be recomputed on every pass)
+# expect: output 25 75 110 24 242 138 316 642
+type Box:
+  items: [Int]
+  n: Int
+
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s += x
+  return s
+
+fn twice(n: Int) -> Int:
+  var s = 0
+  for i in 0..2: s += n
+  return s
+
+fn bump(var xs: [Int]):
+  xs.push(3)
+
+fn main():
+  var xs = [1, 2]
+  var a = 0
+  for i in 0..5:
+    a += total(xs)
+    xs.push(i)
+  var b = 0
+  for i in 0..5:
+    b += total(xs)
+    xs[0] = xs[0] + i
+  var c = 0
+  for i in 0..4:
+    c += total(xs)
+    bump(&xs)
+  var bx = Box([1, 1], 0)
+  var d = 0
+  for i in 0..4:
+    d += total(bx.items) + twice(bx.n)
+    bx.n = bx.n + 1
+    bx.items.push(i)
+  var k = 1
+  var e = 0
+  for i in 0..5:
+    e += twice(k)
+    k = k * 3
+  var f = 0
+  for i in 0..3:
+    f += total(xs)
+    for var x in xs: x += 1
+  var ys = [5, 1, 4]
+  var h = 0
+  for i in 0..3:
+    h += total(ys) * 10 + ys[0]
+    ys.sort()
+    ys.push(i)
+  var m = 0
+  var q = 7
+  for i in 0..3:
+    m += twice(q)
+    for j in 0..2:
+      if j == i: q += 100
+  print("{a} {b} {c} {d} {e} {f} {h} {m}")

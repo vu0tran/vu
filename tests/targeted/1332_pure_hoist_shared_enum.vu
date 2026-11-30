@@ -1,0 +1,49 @@
+# attack: more argument and result kinds: a Shared value read through .value (read-only: kept), a plain enum result matched twice in a pass, a call nested in another's arguments where the outer one's other argument changes every pass (the inner one kept, the outer made each pass), and a byte read from a Str argument
+# expect: output 225 7 2180 5399
+type Cfg:
+  limit: Int
+  names: [Str]
+
+type Grade:
+  Low
+  Mid(v: Int)
+  High(v: Int)
+
+fn cap(c: Shared[Cfg]) -> Int:
+  var t = c.value.limit
+  for n in c.value.names: t += n.len
+  return t
+
+fn grade(n: Int, lim: Int) -> Grade:
+  var s = 0
+  for i in 0..n % 5 + 1: s += n
+  if s < lim: return Low
+  if s < lim * 4: return Mid(s)
+  return High(s)
+
+fn first_byte(s: Str, k: Int) -> Int:
+  var t = 0
+  for i in 0..k: t += int(s[i % s.len])
+  return t
+
+fn main():
+  let c = share(Cfg(10, ["ab", "cde"]))
+  var a = 0
+  for i in 0..6: a += cap(c) * i
+  var lo = 0
+  var hi = 0
+  for i in 0..30:
+    match grade(i, cap(c)):
+      Low: lo += 1
+      Mid(v): hi += v
+      High(v): hi += v * 2
+    match grade(i, cap(c)):
+      High(v): hi += 1
+      _: lo += 0
+  var b = 0
+  let word = "kettle"
+  var k = 1
+  for i in 0..5:
+    b += first_byte(word, first_byte("ab", 3) % 7 + k)
+    k += 2
+  print("{a} {lo} {hi} {b}")

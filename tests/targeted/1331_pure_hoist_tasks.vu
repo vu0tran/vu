@@ -1,0 +1,29 @@
+# attack: kept calls on several threads: tasks each running a loop that keeps a call over its own list, and a par loop whose passes run an inner loop calling a pure function (inside a par loop nothing is kept; a value shared by threads would race)
+# expect: output 275253 276655 277063 277821 3203200
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s += x
+  return s
+
+fn work(base: Int, own out: Chan[Int]):
+  var xs: [Int] = []
+  for i in 0..100: xs.push(i * base % 17)
+  var t = 0
+  for i in 0..1000: t += total(xs) % (i + 1)
+  out.send(t)
+
+fn main():
+  let ch: Chan[Int] = chan(8)
+  for b in 1..5: spawn work(b, ch)
+  var got: [Int] = []
+  for i in 0..4: got.push(ch.recv() else 0)
+  got.sort()
+  var parts = [0] * 64
+  let ys = [3, 1, 4, 1, 5, 9, 2, 6]
+  par for i in 0..64:
+    var s = 0
+    for j in 0..50: s += total(ys) * i + j
+    parts[i] = s
+  var p = 0
+  for v in parts: p += v
+  print("{got[0]} {got[1]} {got[2]} {got[3]} {p}")
