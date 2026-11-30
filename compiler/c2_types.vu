@@ -1855,6 +1855,7 @@ fn local_drop(g: G, v: Int) -> Str:
   if v in g.spare_of:
     # (a value made fresh on each pass gives its buffer to the loop's spare instead: spare_prep)
     let sp = g.vars[g.spare_of[v]].cname
+    if g.vars[v].nlw != "": return "{{ int64_t *vu_sp_d; int64_t vu_sp_c; if (vu_nl_spare_put(&" + lv + ", " + g.vars[v].nlw + ", " + sp + ".data != NULL, &vu_sp_d, &vu_sp_c)) {{ " + sp + ".data = vu_sp_d; " + sp + ".len = 0; " + sp + ".cap = vu_sp_c; }} }}"
     if g.vars[v].ty == "Str": return "vu_spare_put_str(&" + sp + ", &" + lv + ");"
     return "vu_spare_put_" + mg(g, g.vars[v].ty) + "(&" + sp + ", &" + lv + ");"
   if g.vars[v].bits: return "vu_bits_free(&" + lv + ");"

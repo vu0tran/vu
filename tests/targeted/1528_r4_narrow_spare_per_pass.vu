@@ -1,0 +1,21 @@
+# attack: an [Int] kept narrow made fresh on each pass of a loop that keeps a spare buffer (nl_let with spare_prep): narrowed to 1, 2 or 4 bytes past VU_NL_MIN and sorted, widened by a big value, small on some passes, left by break; each pass starts at 8 bytes in the buffer the pass before gave back
+# expect: output 1738342879730261528
+fn main():
+  var check = 0
+  for r in 0..7:
+    var xs: [Int] = []
+    var n = 1100000
+    if r % 3 == 2: n = 1000
+    var x = 12345 + r
+    for i in 0..n:
+      x = x *% 6364136223846793005 +% 1442695040888963407
+      if r == 1: xs.push((x >>> 33) % 100)
+      elif r == 3: xs.push((x >>> 33) % 30000)
+      else: xs.push(x >>> 33)
+    if r == 4: xs.push(-5000000000000)
+    xs.sort()
+    for i in 0..xs.len:
+      if i % 997 == 0: check +%= xs[i] *% (i + 1)
+    check +%= xs.len
+    if r == 5: break
+  print("{check}")

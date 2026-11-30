@@ -28,7 +28,8 @@ for f in $(grep -l "^spawn \|  spawn \|unordered for" targeted/*.vu); do
     if [ $rc -ne 0 ] || [ "$got" != "$want" ] || grep -q "WARNING: ThreadSanitizer" "$work/err"; then
       bad="tsan run $i: exit $rc, [$got], $(grep -m1 -A3 'WARNING: ThreadSanitizer' "$work/err" | tr '\n' ' ' | cut -c1-300)$(head -c 200 "$work/err")"; break
     fi
-    got=$(cd "$work" && timeout 60 ./o 2>&1); rc=$?
+    # (stdout only, as in the TSan run and run_targeted.sh: 1184 writes to stderr on purpose)
+    got=$(cd "$work" && timeout 60 ./o 2>/dev/null); rc=$?
     if [ $rc -ne 0 ] || [ "$got" != "$want" ]; then bad="run $i: exit $rc, [$got]"; break; fi
   done
   check "$b ($ROUNDS rounds, TSan and optimized)" $([ -z "$bad" ] && echo 0 || echo 1) "$bad"

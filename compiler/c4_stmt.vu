@@ -450,7 +450,7 @@ fn stmts(var g: G, b: Node) -> Bool:
     if not g.par_on and not g.no_at: emit(&g, "VU_AT({st.line});")
     elif g.par_on and g.par_auto: emit(&g, "VU_AT_PAR({st.line});")
     elif not g.par_on: emit(&g, "VU_AT_TOP({st.line});")
-    if g.ph_pre.len > 0 and st.id in g.ph_pre: emit(&g, g.ph_pre[st.id] + "")
+    if g.ph_pre.len > 0 and st.id in g.ph_pre and not g.par_on: emit(&g, g.ph_pre[st.id] + "")
     if g.gpf_pre.len > 0 and st.id in g.gpf_pre: emit(&g, g.gpf_pre[st.id] + "")
     hoist_tries(&g, st)
     div = stmt(&g, st)
@@ -527,7 +527,14 @@ fn autopar_why(g: G, pl: Node) -> Str:
   let body = pl.kids[pl.kids.len - 1]
   var decls: {Str: Bool} = {}
   unord_decls(body, &decls)
-  return ap_walk(g, body, decls)
+  let w = ap_walk(g, body, decls)
+  # (a pure call the loop in order computes once, ph_enter: the chunks on threads would each make it
+  # on every pass, as for a parallel map, pm_why)
+  if w == "":
+    var q = copy_node(pl)
+    q.is_par = false
+    if ph_hoists(g, q): return "a pure call in it is computed once (for the loop, or a pass) where the chunks on other threads can't share it"
+  return w
 
 # Whether an unordered loop's lane divides (/ or %) or calls one of the program's functions.
 fn lanes_divide(e: Node) -> Bool:
@@ -707,7 +714,9 @@ fn pm_why(var g: G, n: Node) -> Str:
     if v < 0: return "?"
     if tkind(g, g.vars[v].ty) != "list": return o + " isn't a list"
     decls[o] = true
-  return ap_walk(g, body, decls)
+  let w = ap_walk(g, body, decls)
+  if w == "" and ph_hoists(g, lp): return "a pure call in it is computed once (for the loop, or a pass) where the chunks on other threads can't share it"
+  return w
 
 fn stmt(var g: G, n: Node) -> Bool:
   let k = n.k
@@ -1330,6 +1339,8 @@ fn s_let(var g: G, n: Node) -> Bool:
   var spare = -1
   if n.id in g.spare_lets and not (n.id in g.stack_lets):
     let sk = spare_kind(n)
+    # (an [Int] kept narrow made fresh on each pass takes the spare too: nl_let)
+    if sk == "list" and n.id in g.nl_ok: return nl_let(&g, n)
     if sk == "list" or sk == "str0":
       if spare_let(&g, n, ty): return false
     elif lookup(g, g.vars[g.spare_lets[n.id]].name) == g.spare_lets[n.id]:
@@ -1446,7 +1457,16 @@ fn nl_let(var g: G, n: Node) -> Bool:
   let e = n.kids[0]
   let w = tmp(&g)
   let cname = var_cname(&g, n.name)
-  if e.k == "list":
+  # (made fresh on each pass of a loop with a spare, spare_prep: it starts at 8 bytes in the spare's
+  # buffer, an [Int]'s of the same layout, and its drop gives the buffer back, vu_nl_spare_put)
+  var sv = -1
+  if e.k == "list" and n.id in g.spare_lets:
+    let s0 = g.spare_lets[n.id]
+    if lookup(g, g.vars[s0].name) == s0 and g.vars[s0].ty == "[Int]": sv = s0
+  if sv >= 0:
+    let sc = g.vars[sv].cname
+    emit(&g, "vu_nl " + cname + " = {{ " + sc + ".data, 0, " + sc + ".cap }}; " + sc + ".data = NULL; " + sc + ".len = 0; " + sc + ".cap = 0; unsigned " + w + " = 3;")
+  elif e.k == "list":
     emit(&g, "vu_nl " + cname + " = {{0}}; unsigned " + w + " = 3;")
   else:
     let x = value(&g, e.kids[0].kids[0], "Int")
@@ -1456,6 +1476,9 @@ fn nl_let(var g: G, n: Node) -> Bool:
   declare(&g, v)
   g.vars[v].nlw = w
   g.nl_n += 1
+  if sv >= 0:
+    g.spare_of[v] = sv
+    spare_note(&g, n)
   return false
 
 # let x = s[a..b] of a string in a variable (or a field, an element): x is a view of those bytes in s,
@@ -7500,12 +7523,13 @@ fn ph_any(g: G, e: Node) -> Bool:
 
 # Before loop n's code: its slots' declarations (in decls, for a block the caller opens), and its calls
 # registered in g.ph_at. Returns the ids registered, for ph_leave.
-fn ph_enter(var g: G, n: Node, var decls: [Str]) -> [Int]:
-  var ids: [Int] = []
-  if g.ph_pure.len == 0 or g.par_on or n.is_par or n.kids.len == 0: return ids
+# The calls ph_enter could give slots in loop n (how 1: for the whole loop; 2: shared in a pass)
+fn ph_cands(g: G, n: Node) -> [PhCall]:
+  var calls: [PhCall] = []
+  if g.ph_pure.len == 0 or g.par_on or n.is_par or n.kids.len == 0: return calls
   let body = n.kids[n.kids.len - 1]
-  if body.kids.len == 0: return ids
-  if not ph_any(g, body) and not (n.k == "while" and ph_any(g, n.kids[0])): return ids
+  if body.kids.len == 0: return calls
+  if not ph_any(g, body) and not (n.k == "while" and ph_any(g, n.kids[0])): return calls
   var bad: {Str: Bool} = {}
   ph_bound(body, &bad)
   var written: {Str: Bool} = {}
@@ -7528,11 +7552,42 @@ fn ph_enter(var g: G, n: Node, var decls: [Str]) -> [Int]:
       if st.k == "let" and not st.flag and st.name != "" and cnt.get(st.name, 0) == 1 and not (st.name in written) and lookup(g, st.name) < 0 and not (st.name in passv):
         passv[st.name] = true
   for nm, _ in passv: bad.remove(nm)
-  var calls: [PhCall] = []
   var path: [Str] = []
   if n.k == "while": ph_collect(g, n.kids[0], bad, passv, &path, &calls)
   ph_collect(g, body, bad, passv, &path, &calls)
+  return calls
+
+# Whether loop n (a parallel map's loop as written) has a pure call whose slot saves many calls: one
+# computed once for the whole loop, by it (ph_cands) or by a loop around it (g.ph_at), or once a pass
+# but called in a loop inside the pass. The chunks on other threads can't reach the slot (it's in
+# the loop's function) and would make the call every time, so the map stays in order (pm_why).
+fn ph_hoists(g: G, n: Node) -> Bool:
+  if g.ph_at.len > 0 and ph_at_in(g, n): return true
+  let body = n.kids[n.kids.len - 1]
+  for c in ph_cands(g, n):
+    if c.how == 1: return true
+    if ph_nested(body, c.id, false): return true
+  return false
+
+# Whether call id is inside a loop within e (inloop: e itself is)
+fn ph_nested(e: Node, id: Int, inloop: Bool) -> Bool:
+  if e.id == id and e.k == "call": return inloop
+  let lp = e.k == "range" or e.k == "each" or e.k == "while"
+  for k in e.kids:
+    if ph_nested(k, id, inloop or lp): return true
+  return false
+
+fn ph_at_in(g: G, e: Node) -> Bool:
+  if e.k == "call" and e.id in g.ph_at: return true
+  for k in e.kids:
+    if ph_at_in(g, k): return true
+  return false
+
+fn ph_enter(var g: G, n: Node, var decls: [Str]) -> [Int]:
+  var ids: [Int] = []
+  let calls = ph_cands(g, n)
   if calls.len == 0: return ids
+  let body = n.kids[n.kids.len - 1]
   var count: {Str: Int} = {}
   for c in calls: count[c.key] = count.get(c.key, 0) + 1
   # (a call shared in a pass needs two that one pass can both run: else its flag only costs)

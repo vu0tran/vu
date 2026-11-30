@@ -1,0 +1,40 @@
+# attack: parallel maps and unordered loops whose bodies call pure functions computed once (ph_enter): a filter with calls hoisted for the whole loop, a map nested in a loop that computes its call once a pass, a map whose call depends on the element (still on threads), and an unordered sum with an invariant call; the par chunks' copies of a hoisted call didn't compile (its slot out of scope)
+# expect: output 10546 1 257078732 1834634 5949999
+fn mean(xs: [Float]) -> Float:
+  var s = 0.0
+  for x in xs: s += x
+  return s / float(xs.len)
+
+fn steps(n: Int) -> Int:
+  var x = n
+  var s = 0
+  while x != 1:
+    if x % 2 == 0: x = x / 2
+    else: x = 3 * x + 1
+    s += 1
+  return s
+
+fn main():
+  var xs: [Float] = []
+  var r = 12345
+  for i in 0..30000:
+    r = r *% 6364136223846793005 +% 1442695040888963407
+    xs.push(float((r >> 33) % 1000) / 10.0)
+  var hi: [Int] = []
+  for i in 0..xs.len:
+    if xs[i] > mean(xs) + 30.0: hi.push(i)
+  var grid: [Int] = []
+  for row in 0..4:
+    for c in 0..9000:
+      grid.push((c * steps(row + 27)) % 1009)
+  var ms: [Int] = []
+  for i in 0..20000: ms.push(steps(i + 1))
+  var s = 0
+  let k = 97
+  unordered for i in 0..50000:
+    s += steps(k) + i % 3
+  var h = 0
+  for v in grid: h = (h * 31 + v) % 1000000007
+  var t = 0
+  for v in ms: t += v
+  print("{hi.len} {hi[0]} {h} {t} {s}")

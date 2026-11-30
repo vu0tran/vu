@@ -326,8 +326,10 @@ fn gen(var g: G, e: Node, expect: Str) -> GR:
     let rt = g.fns[e.kids[0].name].ret + ""
     g.tcache[e.id] = rt + ""
     return GR(g.call_subst[e.id] + "", rt, no_place())
-  # (a pure call whose value a loop keeps: ph_enter)
-  if e.k == "call" and g.ph_at.len > 0 and e.id in g.ph_at: return ph_gen(&g, e, expect)
+  # (a pure call whose value a loop keeps: ph_enter; not in a par loop's function, such as a
+  # parallel map's chunks, whose copy of the call has the same node: the slot isn't in scope there,
+  # and the chunks run at once, so the call is made as written)
+  if e.k == "call" and g.ph_at.len > 0 and e.id in g.ph_at and not g.par_on: return ph_gen(&g, e, expect)
   let p = place(&g, e)
   if p.ok:
     read_check(g, p, e.line)
