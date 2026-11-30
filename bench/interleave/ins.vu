@@ -1,0 +1,19 @@
+# Building a {Int: Int} map of N pseudo-random keys (default 16M; pf_map.vu's setup), timed alone,
+# against ins_rs.rs: the insert loop's time to stderr, then the list of keys built the same way.
+fn main(os: Os):
+    var n = 16000000
+    if os.env("N") != "": n = int(os.env("N")) else n
+    var x = 12345
+    let t0 = os.clock()
+    var m: {Int: Int} = {}
+    for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        m[x >> 20] = i
+    let t1 = os.clock()
+    var keys: [Int] = []
+    for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        keys.push(x >> 20)
+    let t2 = os.clock()
+    eprint("lookup loop {t1 - t0:.3} s (inserts); list {t2 - t1:.3} s")
+    print("{m.len} {keys.len}")

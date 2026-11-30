@@ -1,0 +1,27 @@
+# attack: searches run 16 at a time whose sum overflows at the second pass (two keys found at the root, each worth 2^62) while a later pass's search, far down, would divide by zero: the program must stop with the overflow, the first failure in order
+# expect: panic integer overflow
+type Node:
+  key: Int
+  val: Int
+  left, right: Node?
+
+fn risky(t: Node?, k: Int) -> Int:
+  if n = t:
+    if k < n.key: return risky(n.left, k)
+    elif k > n.key: return risky(n.right, k)
+    else: return 100 / (n.val - 7) + n.val
+  return 0
+
+fn main():
+  var t: Node? = nil
+  var i = 299
+  while i >= 0:
+    var v = i + 10
+    if i == 250: v = 7
+    if i == 0: v = 4611686018427387904
+    t = Node(i * 2, v, nil, t)
+    i -= 1
+  let qs = [0, 0, 500, 30, 0, 40, 50, 60]
+  var s = 0
+  for k in qs: s += risky(t, k)
+  print("not reached {s}")

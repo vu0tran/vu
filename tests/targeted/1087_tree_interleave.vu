@@ -1,0 +1,90 @@
+# attack: loops whose passes each search a tree (run 16 at a time, tree_loop): sums and counts over a deep tree (a chain of 500, so the interleaved loop does all of it) and a random one (whose sample sends the rest to the plain loop), an empty tree, a one-node tree, keys found at the root, keys missing, lists of 0, 1, 15, 16, 17, 63, 64, 65, 200 and 1000 keys (around the 16 slots and the 64-search sample), a search whose tree parameter isn't first with an argument that's a variable and one that's a literal, an if-let with an else instead of a return after it, and two loops that stay plain (an argument k * 7, and k * 0 + k)
+# expect: output 5 109883841
+type Node:
+  key: Int
+  val: Int
+  left, right: Node?
+
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn find(t: Node?, k: Int) -> Int:
+  if n = t:
+    if k < n.key: return find(n.left, k)
+    elif k > n.key: return find(n.right, k)
+    else: return n.val * 3 + k
+  return -1
+
+fn has(t: Node?, k: Int) -> Bool:
+  if n = t:
+    if k == n.key: return true
+    elif k < n.key: return has(n.left, k)
+    else: return has(n.right, k)
+  else:
+    return false
+
+fn near(off: Int, t: Node?, k: Int, scale: Int) -> Int:
+  if n = t:
+    if k < n.key: return near(off, n.left, k, scale)
+    elif k > n.key: return near(off, n.right, k, scale)
+    else: return n.val * scale + off
+  return off - 1
+
+fn vine(n: Int) -> Node?:
+  var t: Node? = nil
+  var i = n - 1
+  while i >= 0:
+    t = Node(i * 2, i, nil, t)
+    i -= 1
+  return t
+
+fn build(ks: [Int], lo: Int, hi: Int, var seed: Int) -> Node?:
+  if lo >= hi: return nil
+  seed = lcg(seed)
+  let m = lo + (seed >>> 33) % (hi - lo)
+  let l = build(ks, lo, m, &seed)
+  let r = build(ks, m + 1, hi, &seed)
+  return Node(ks[m], ks[m] % 1000, l, r)
+
+fn mix(h: Int, x: Int) -> Int:
+  return (h * 31 + (x % 1000000007 + 1000000007)) % 1000000007
+
+fn main():
+  let v = vine(500)
+  let e: Node? = nil
+  let one: Node? = Node(10, 5, nil, nil)
+  var ks: [Int] = []
+  for i in 0..3000: ks.push(i * 7)
+  var seed = 41
+  let rt = build(ks, 0, ks.len, &seed)
+  let off = 11
+  var h = 0
+  var count = 0
+  var x = 3
+  for s in [0, 1, 15, 16, 17, 63, 64, 65, 200, 1000]:
+    var qs: [Int] = []
+    for i in 0..s:
+      x = lcg(x)
+      let r = (x >>> 33) % 1000
+      if i % 3 == 0: qs.push(2 * (r % 500))
+      elif i % 3 == 1: qs.push(2 * r + 1)
+      else: qs.push(0)
+    var a = 0
+    for k in qs: a += find(v, k)
+    var b = 0
+    for k in qs:
+      if has(v, k): b += 2
+    var c = 0
+    for k in qs: c += find(e, k)
+    var d = 0
+    for k in qs:
+      if has(one, k * 0 + k): d += 1
+    var f = 0
+    for k in qs: f += find(rt, k * 7)
+    var g = 0
+    for k in qs: g += near(off, rt, k, 5)
+    var w = 0
+    for k in qs: w += near(off, v, k, 2)
+    h = mix(mix(mix(mix(mix(mix(mix(h, a), b), c), d), f), g), w)
+    count += 1
+  print("{count / 2} {h}")

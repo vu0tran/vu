@@ -1,0 +1,75 @@
+# attack: loops near the interleaved form that must stay plain (vu check --checks names only the loop that counts hits after the inserts, which is the interleaved form): one that inserts into the tree as it searches, one that pushes each result to a list (order matters), one whose search calls another function, a search that adds to its descent's result, a sum into a field, a search whose descent changes the key, and one with a second statement; each must see every change in order
+# expect: output 275 | 0 3 1 1 2 | 54 | 54 | 54 | 3 | 54
+type Node:
+  key: Int
+  left, right: Node?
+
+type Acc:
+  n: Int
+
+fn insert(var t: Node?, key: Int):
+  if var n = t:
+    if key < n.key: insert(&n.left, key)
+    elif key > n.key: insert(&n.right, key)
+  else:
+    t = Node(key, nil, nil)
+
+fn has(t: Node?, k: Int) -> Bool:
+  if n = t:
+    if k < n.key: return has(n.left, k)
+    elif k > n.key: return has(n.right, k)
+    else: return true
+  return false
+
+fn depth_at(t: Node?, k: Int) -> Int:
+  if n = t:
+    if k < n.key: return 1 + depth_at(n.left, k)
+    elif k > n.key: return 1 + depth_at(n.right, k)
+    else: return 0
+  return -1
+
+fn twice(x: Int) -> Int:
+  return x * 2
+
+fn calls(t: Node?, k: Int) -> Int:
+  if n = t:
+    if k < n.key: return calls(n.left, k)
+    elif k > n.key: return calls(n.right, k)
+    else: return twice(n.key)
+  return -1
+
+fn shifted(t: Node?, k: Int) -> Int:
+  if n = t:
+    if k < n.key: return shifted(n.left, k - 1)
+    elif k > n.key: return shifted(n.right, k)
+    else: return 1
+  return 0
+
+fn main():
+  var t: Node? = nil
+  var keys: [Int] = []
+  var x = 7
+  for i in 0..60:
+    x = (x * 37 + 11) % 101
+    keys.push(x)
+  # inserts while it searches: a key seen earlier in the list is found
+  var found = 0
+  for k in keys:
+    if has(t, k): found += 1
+    insert(&t, k)
+  var hits = 0
+  for k in keys:
+    if has(t, k): hits += 1
+  var order: [Int] = []
+  for k in [keys[0], 500, keys[1], keys[2], keys[3]]: order.push(depth_at(t, k))
+  var c = 0
+  for k in keys: c += calls(t, k) / 2
+  var acc = Acc(0)
+  for k in keys: acc.n += calls(t, k) / 2
+  var sh = 0
+  for k in [keys[0], keys[1], keys[2]]: sh += shifted(t, k)
+  var two = 0
+  for k in keys:
+    two += calls(t, k) / 2
+    two -= 0
+  print("{found + hits * 4} | {order[0]} {order[1]} {order[2]} {order[3]} {order[4]} | {c / 44} | {acc.n / 44} | {two / 44} | {sh} | {c / 44}")

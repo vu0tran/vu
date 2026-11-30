@@ -1,0 +1,27 @@
+# attack: searches run 16 at a time where two passes fail: the third key's search (250 hops down) divides by zero, the fifth's (found at the root) overflows. The root search finishes first, but the program must stop with the third pass's message, as the plain loop does
+# expect: panic division by zero
+type Node:
+  key: Int
+  val: Int
+  left, right: Node?
+
+fn risky(t: Node?, k: Int) -> Int:
+  if n = t:
+    if k < n.key: return risky(n.left, k)
+    elif k > n.key: return risky(n.right, k)
+    else: return 100 / (n.val - 7) + n.val * n.val
+  return 0
+
+fn main():
+  var t: Node? = nil
+  var i = 299
+  while i >= 0:
+    var v = i + 10
+    if i == 250: v = 7
+    if i == 0: v = 1099511627776
+    t = Node(i * 2, v, nil, t)
+    i -= 1
+  let qs = [10, 20, 500, 30, 0, 40, 50, 60]
+  var s = 0
+  for k in qs: s += risky(t, k)
+  print("not reached {s}")

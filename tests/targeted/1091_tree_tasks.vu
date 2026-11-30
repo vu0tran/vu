@@ -1,0 +1,51 @@
+# attack: searches run 16 at a time inside tasks: eight tasks each build their own deep tree (a chain of 400) and count and sum their keys' searches, while main does the same on its own tree; the sums come back over a channel (each task: keys 0..799 in a different order, half of them in its tree: 2 * (0 + ... + 399) + 400 - 400 = 159600, checked in Python)
+# expect: output 8 1276800 | 159600
+type Node:
+  key: Int
+  val: Int
+  left, right: Node?
+
+fn find(t: Node?, k: Int) -> Int:
+  if n = t:
+    if k < n.key: return find(n.left, k)
+    elif k > n.key: return find(n.right, k)
+    else: return n.val
+  return 0
+
+fn has(t: Node?, k: Int) -> Bool:
+  if n = t:
+    if k < n.key: return has(n.left, k)
+    elif k > n.key: return has(n.right, k)
+    else: return true
+  return false
+
+fn chain(n: Int, mul: Int) -> Node?:
+  var t: Node? = nil
+  var i = n - 1
+  while i >= 0:
+    t = Node(i, i * mul, nil, t)
+    i -= 1
+  return t
+
+fn work(id: Int, own out: Chan[Int]):
+  let t = chain(400, 2)
+  var ks: [Int] = []
+  for i in 0..800: ks.push((i * 7 + id) % 800)
+  var s = 0
+  for k in ks: s += find(t, k)
+  var c = 0
+  for k in ks:
+    if has(t, k): c += 1
+  out.send(s + c - 400)
+
+fn main():
+  let out: Chan[Int] = chan(8)
+  for id in 0..8: spawn work(id, out)
+  var total = 0
+  for _ in 0..8: total += out.recv() else 0
+  let t = chain(400, 2)
+  var ks: [Int] = []
+  for i in 0..800: ks.push(i % 800)
+  var s = 0
+  for k in ks: s += find(t, k)
+  print("8 {total} | {s / 1}")
