@@ -14997,12 +14997,23 @@ type TNest:
 fn t_new_acc() -> TAcc:
   return TAcc(0, -1, "", false, -1, -1, "0", "0", "", "", false, [], [])
 
+# A variable's type, with a generic function's type parameters replaced by this copy's arguments
+# (T in [[T]] is Float in tr[Float]'s copy).
+fn t_vty(g: G, v: Int) -> Str:
+  return t_res(g, g.vars[v].ty, 0)
+
+fn t_res(g: G, t: Str, depth: Int) -> Str:
+  if depth > 4: return t + ""
+  if t in g.tenv: return g.tenv[t] + ""
+  if t.len > 2 and t[0] == '[' and t[t.len - 1] == ']': return "[" + t_res(g, t[1..t.len - 1], depth + 1) + "]"
+  return t + ""
+
 # The C for an Int name that stays the same through the nest (a variable or an Int const), or "".
 fn t_steady(g: G, name: Str, names: [Str]) -> Str:
   if has_str(names, name): return ""
   let v = lookup(g, name)
   if v >= 0:
-    if g.vars[v].ty == "Int": return var_lv(g, v)
+    if t_vty(g, v) == "Int": return var_lv(g, v)
     return ""
   if name in g.consts and g.consts[name] == "Int": return "C_" + name
   return ""
@@ -15078,7 +15089,7 @@ fn t_acc(g: G, e: Node, names: [Str], write: Bool, var a: TAcc) -> Bool:
   if has_str(names, lname): return false
   let v = lookup(g, lname)
   if v < 0: return false
-  let ty = g.vars[v].ty
+  let ty = t_vty(g, v)
   if flat:
     if ty != "[Float]" and ty != "[Int]": return false
   elif ty != "[[Float]]" and ty != "[[Int]]": return false
@@ -15118,7 +15129,7 @@ fn t_expr(g: G, e: Node, var t: TNest, depth: Int) -> Str:
     if has_str(t.names, e.name): return ""
     let v = lookup(g, e.name)
     if v >= 0:
-      let ty = g.vars[v].ty
+      let ty = t_vty(g, v)
       if ty == "Int" or ty == "Float" or ty == "Bool": return ty + ""
       return ""
     if e.name in g.consts and (g.consts[e.name] == "Int" or g.consts[e.name] == "Float"): return g.consts[e.name] + ""
@@ -15126,8 +15137,8 @@ fn t_expr(g: G, e: Node, var t: TNest, depth: Int) -> Str:
   if e.k == "index":
     var a = t_new_acc()
     if not t_acc(g, e, t.names, false, &a): return ""
-    let lt = g.vars[lookup(g, a.list)].ty + ""
-    let flat = a.iid < 0
+    let lt = t_vty(g, lookup(g, a.list)) + ""
+    let flat = a.flat
     t.accs.push(a)
     if flat: return inner_of(lt)
     return inner_of(inner_of(lt))
@@ -15165,14 +15176,14 @@ fn t_bound(g: G, e: Node, names: [Str], depth: Int) -> Bool:
   if e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name":
     if has_str(names, e.kids[0].name): return false
     let v = lookup(g, e.kids[0].name)
-    return v >= 0 and tkind(g, g.vars[v].ty) == "list"
+    return v >= 0 and tkind(g, t_vty(g, v)) == "list"
   # xs[0].len, xs[r].len (r a name that stays the same): a row's length, which the nest can't change
   # (evaluated where the loops written would evaluate it, so a missing row stops the program there)
   if e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "index" and e.kids[0].kids.len == 2:
     let row = e.kids[0]
     if row.kids[0].k != "name" or has_str(names, row.kids[0].name): return false
     let v = lookup(g, row.kids[0].name)
-    if v < 0 or tkind(g, g.vars[v].ty) != "list" or tkind(g, inner_of(g.vars[v].ty)) != "list": return false
+    if v < 0 or tkind(g, t_vty(g, v)) != "list" or tkind(g, inner_of(t_vty(g, v))) != "list": return false
     let r = row.kids[1]
     return (r.k == "int" and not r.big) or (r.k == "name" and t_steady(g, r.name, names) != "")
   if e.k == "bin" and e.kids.len == 2 and (e.op == "+" or e.op == "-"):
@@ -15206,7 +15217,7 @@ fn t_nest(g: G, n: Node, var t: TNest) -> Bool:
   let s = copy_node(t.body)
   var w = t_new_acc()
   if not t_acc(g, s.kids[0], t.names, true, &w): return false
-  var et = inner_of(g.vars[lookup(g, w.list)].ty)
+  var et = inner_of(t_vty(g, lookup(g, w.list)))
   if not w.flat: et = inner_of(et)
   if et == "Float":
     if s.op != "=" and s.op != "+=" and s.op != "-=" and s.op != "*=" and s.op != "/=": return false
@@ -15292,7 +15303,7 @@ fn t_marks_on(var g: G, t: TNest) -> {Int: Str}:
   var saved: {Int: Str} = {}
   for a in t.accs:
     var ids = [a.id]
-    if a.iid >= 0: ids.push(a.iid)
+    if not a.flat: ids.push(a.iid)
     for id in ids:
       if id in g.plain_idx: saved[id] = g.plain_idx[id] + ""
       g.plain_idx[id] = "*"
@@ -15304,7 +15315,7 @@ fn t_marks_on(var g: G, t: TNest) -> {Int: Str}:
 fn t_marks_off(var g: G, t: TNest, saved: {Int: Str}):
   for a in t.accs:
     var ids = [a.id]
-    if a.iid >= 0: ids.push(a.iid)
+    if not a.flat: ids.push(a.iid)
     for id in a.arith: ids.push(id)
     for id in ids:
       if id in saved: g.plain_idx[id] = saved[id] + ""
@@ -15461,7 +15472,7 @@ fn acc_shape(g: G, n: Node, var t: TNest, var a: TAcc3) -> Bool:
   var init_ok = iv.k == "float" or (iv.k == "un" and iv.op == "-" and iv.kids.len == 1 and iv.kids[0].k == "float")
   if iv.k == "name" and not has_str(names, iv.name) and iv.name != s0.name:
     let v = lookup(g, iv.name)
-    init_ok = (v >= 0 and g.vars[v].ty == "Float") or (v < 0 and iv.name in g.consts and g.consts[iv.name] == "Float")
+    init_ok = (v >= 0 and t_vty(g, v) == "Float") or (v < 0 and iv.name in g.consts and g.consts[iv.name] == "Float")
   if not init_ok: return false
   # s += E, s -= E, s = s + E, s = s - E (E without s)
   let sm = copy_node(l2.kids[2].kids[0])
@@ -15477,7 +15488,7 @@ fn acc_shape(g: G, n: Node, var t: TNest, var a: TAcc3) -> Bool:
   for nm in names: t.names.push(nm + "")
   var w = t_new_acc()
   if not t_acc(g, s2.kids[0], [names[0] + "", names[1] + ""], true, &w): return false
-  var wt = g.vars[lookup(g, w.list)].ty + ""
+  var wt = t_vty(g, lookup(g, w.list)) + ""
   if not w.flat: wt = inner_of(wt)
   if wt != "[Float]" or w.rv < 0 or w.cv < 0 or w.rv == w.cv: return false
   let wl = w.list + ""

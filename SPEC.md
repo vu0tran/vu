@@ -608,7 +608,12 @@ code 101. It never reads or writes memory it shouldn't. In hot loops the checks 
 whose range the loop shows (`xs[i + k]` with `i` the counter, `xs[0]`, `t[x & 255]`, the two
 ends of `while lo < hi`) are checked once before it starts, and so are sums that can only grow
 so much (`s += int(b)`); a loop that only computes numbers runs first with its checks recorded
-instead of stopping it (so the C compiler can vectorize it), then again checked if any failed. Either way the program stops at the
+instead of stopping it (so the C compiler can vectorize it), then again checked if any failed. A nest
+of two or three range loops around one assignment to an element of a `[[Float]]`, `[[Int]]` or flat list
+(`c[i][j] += a[i][k] * b[k][j]`, `t[j][i] = a[i][j]`, `out[i * n + j] = ...`, or a sum kept in a variable
+and stored after the inner loop) is checked once before it starts, and may run in another order or in
+32 x 32 tiles, so it walks memory a row at a time; each element's operations keep their order, so Floats
+come out the same to the last bit (`vu check --checks` says which nests and in what order). Either way the program stops at the
 same check, with the same message, as when each operation is checked in order. Recursion too deep for the stack
 (on the main thread or a `par` worker) also stops with `panic: stack overflow` and exit
 code 101, as in Rust, instead of crashing with a signal.
