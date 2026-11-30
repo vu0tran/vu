@@ -466,6 +466,31 @@ static inline uint64_t vu_pf_at(const int64_t *d, int64_t n, uint64_t i) { retur
    loop does the same thing. One thread reads them (the others wait for it, vu_tune_state). VU_CDEFS="VU_TUNE_L2=bytes VU_TUNE_LLC=bytes" fixes the
    caches, to measure; each threshold's own macro (VU_PF_BYTES, ...) fixes it. */
 enum { VU_T_PF, VU_T_IPF, VU_T_KEYS, VU_T_SPF, VU_T_GPF, VU_T_GPFL, VU_T_CHASE, VU_T_HOPS, VU_T_N };
+/* (Apple's cores; the others: x86-64, and ARM cores on Linux, measured on Neoverse-N2) */
+#if defined(__APPLE__) && defined(__aarch64__)
+#define VU_TUNE_APPLE 1
+#else
+#define VU_TUNE_APPLE 0
+#endif
+/* Decided where the C is compiled, so that a loop's other copy is left out of the binary: on the
+   machines other than Apple's, inserts are always fetched ahead (on Linux, gcc's loop of the one copy
+   beat both copies at every size, 4-16%, and the fetches themselves paid 4-7% from 1M keys), and on
+   x86 Int-key map lookups never are (they never paid, to 256 MB). */
+#if !VU_TUNE_APPLE
+#ifndef VU_IPF_BYTES
+#define VU_IPF_BYTES 1
+#endif
+#ifndef VU_PF_KEYS
+#define VU_PF_KEYS 1
+#endif
+#endif
+#ifndef VU_PF_ON
+#if (defined(__x86_64__) || defined(__i386__)) && !defined(VU_PF_BYTES)
+#define VU_PF_ON 0
+#else
+#define VU_PF_ON 1
+#endif
+#endif
 #define VU_TUNE_REF ((uint64_t)12 << 20)
 /* (M1's values until vu_tune_init has read this machine's caches) */
 static uint64_t vu_tune_v[VU_T_N] = {(uint64_t)8 << 20, (uint64_t)8 << 20, 131072, (uint64_t)8 << 20, (uint64_t)4 << 20, (uint64_t)256 << 10, (uint64_t)8 << 20, 23};
@@ -531,26 +556,39 @@ static __attribute__((noinline, cold, unused)) void vu_tune_init(void) {
     if (r < 1.0 / 64) r = 1.0 / 64;
     if (r > 16) r = 16;
     uint64_t v[VU_T_N];
-    /* (searches: at M1's 12 MB exactly the measured 8 MB and 23 links; a random tree's searches take
-       about 2 ln n links, so a size scaled by sqrt(r) is ln r links) */
+    /* (searches through lists: at M1's 12 MB exactly the measured 8 MB, scaled by sqrt(r)) */
     v[VU_T_CHASE] = (uint64_t)((double)((uint64_t)8 << 20) * sqrt(r));
+#if VU_TUNE_APPLE
+    /* (M1's thresholds, scaled by the L2 ratio; tree searches: a random tree's take about 2 ln n
+       links, so a size scaled by r is ln r links) */
     double h = 23.0 + log(r);
     v[VU_T_HOPS] = h < 8 ? 8 : (uint64_t)(h + 0.5);
-#if defined(__x86_64__) || defined(__i386__)
-    v[VU_T_PF] = (uint64_t)1 << 62;
-    v[VU_T_IPF] = (uint64_t)256 << 10;
-    v[VU_T_SPF] = (uint64_t)4 << 20;
-    v[VU_T_GPF] = llc / 2;
-#else
     v[VU_T_PF] = (uint64_t)((double)((uint64_t)8 << 20) * r);
     v[VU_T_IPF] = v[VU_T_PF];
+    v[VU_T_KEYS] = (uint64_t)(131072.0 * r);
     v[VU_T_SPF] = v[VU_T_PF];
     v[VU_T_GPF] = (uint64_t)((double)((uint64_t)4 << 20) * r);
-#endif
-    /* (a list of lists: 1/16 of a flat list's, as on M1; the sample's distinct keys: one for each 64
-       bytes of the insert threshold, 131,072 on M1) */
     v[VU_T_GPFL] = v[VU_T_GPF] / 16;
-    v[VU_T_KEYS] = v[VU_T_IPF] / 64;
+    (void)llc;
+#else
+    /* (x86-64 and the other ARM cores: tree searches interleaved from 21 links, about 100,000
+       nodes; Str-key maps from 4 MB on x86 and 2/3 of the L2 on ARM; gathers from M1's 4 MB, and lists
+       of lists from 256 KB; inserts always and x86's Int-map lookups never, decided where the C is
+       compiled: VU_IPF_BYTES and VU_PF_ON below) */
+    v[VU_T_HOPS] = 21;
+#if defined(__x86_64__) || defined(__i386__)
+    v[VU_T_PF] = (uint64_t)1 << 62;
+    v[VU_T_SPF] = (uint64_t)4 << 20;
+#else
+    v[VU_T_PF] = (uint64_t)((double)((uint64_t)8 << 20) * r);
+    v[VU_T_SPF] = v[VU_T_PF];
+#endif
+    v[VU_T_IPF] = 1;
+    v[VU_T_KEYS] = 1;
+    v[VU_T_GPF] = (uint64_t)4 << 20;
+    v[VU_T_GPFL] = (uint64_t)256 << 10;
+    (void)llc;
+#endif
     for (int i = 0; i < VU_T_N; i++) vu_tune_v[i] = v[i] ? v[i] : 1;
     __atomic_store_n(&vu_tune_state, 2, __ATOMIC_RELEASE);
 }

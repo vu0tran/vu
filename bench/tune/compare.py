@@ -30,6 +30,10 @@ CASES = [
     ("strmap 100K", "bench/strmap/dict.vu", "bench/strmap/dict_rs.rs", "bench/tune/go/dict.go", {"N": "100000"}),
     ("tree 10M", "bench/interleave/bst.vu", "bench/interleave/bst_tree_rs.rs", "bench/tune/go/bst.go", {}),
     ("tree 200K", "bench/interleave/bst.vu", "bench/interleave/bst_tree_rs.rs", "bench/tune/go/bst.go", {"N": "200000", "Q": "4000000"}),
+    ("count 1K", "bench/interleave/ins_small.vu", None, None, {}),
+    ("count 100K", "bench/interleave/ins_small.vu", None, None, {"G": "100000"}),
+    ("chain 16M", "bench/interleave/chain.vu", "bench/interleave/chain_rs.rs", None, {}),
+    ("bfs 4M", "bench/gather/g3.vu", "bench/gather/g3_rs.rs", None, {}),
 ]
 if a.progs: CASES = [c for c in CASES if any(p in c[0] for p in a.progs)]
 
@@ -47,8 +51,8 @@ def bins_for(src, rs, go):
     if src not in built:
         sh(["./vu", "build", src, "-o", base + "_branch"])
         sh([a.main, "build", src, "-o", base + "_main"])
-        if shutil.which("rustc"): sh(["rustc"] + RF + ["--extern", "fnv=" + fnv, "-L", OUT, rs, "-o", base + "_rs"])
-        if shutil.which("go"): sh(["go", "build", "-o", base + "_go", go], env=dict(os.environ, GOFLAGS="-buildvcs=false"))
+        if rs and shutil.which("rustc"): sh(["rustc"] + RF + ["--extern", "fnv=" + fnv, "-L", OUT, rs, "-o", base + "_rs"])
+        if go and shutil.which("go"): sh(["go", "build", "-o", base + "_go", go], env=dict(os.environ, GOFLAGS="-buildvcs=false"))
         built[src] = True
     b = [("origin/main", base + "_main"), ("branch", base + "_branch")]
     if os.path.exists(base + "_rs"): b.append(("Rust", base + "_rs"))
