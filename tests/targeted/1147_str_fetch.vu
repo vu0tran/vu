@@ -1,0 +1,43 @@
+# attack: loops over a list of Str keys into a big Str-key map, its index slots fetched 32 keys ahead: counting (m[w] = m.get(w, 0) + 1), w in m, m.get, m[w] of a key that's there, a Str-valued map (the owned-value template), the map replaced by an empty one partway (the fetches read the new one), continue and break partway, the last keys of the list, and a small map; counts and order read back
+# expect: output 400000 199995 1600080 -5638838472686625961 | 199995 400000 4941720 | 49995 6649102435201752097 | 2 2
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn count(ws: [Str]) -> {Str: Int}:
+  var m: {Str: Int} = {}
+  for w in ws: m[w] = m.get(w, 0) + 1
+  return m
+
+fn digest(m: {Str: Int}) -> Int:
+  var h = 0
+  for k, v in m: h = h *% 1000003 +% k.len *% 31 +% v
+  return h
+
+fn main():
+  var ws: [Str] = []
+  var x = 5
+  for i in 0..200000:
+    x = lcg(x)
+    ws.push("k{x >>> 30}")
+  var all: [Str] = []
+  for i in 0..400000: all.push(ws[(i * 7) % 200000] + "")
+  let m = count(all)
+  var hits = 0
+  var sum = 0
+  for w in all:
+    if w in m: hits += 1
+    sum += m.get(w, 0) + m[w]
+  var sv: {Str: Str} = {}
+  for w in all: sv[w] = w + "!"
+  var tot = 0
+  for w in all: tot += sv[w].len
+  var r: {Str: Int} = {}
+  var i = 0
+  for w in all:
+    i += 1
+    if i == 300000: r = {}
+    if i % 2 == 0: continue
+    if i > 399990: break
+    r[w] = i
+  let small = count(["a", "b", "a"])
+  print("{all.len} {m.len} {sum} {digest(m)} | {sv.len} {hits} {tot} | {r.len} {digest(r)} | {small.len} {small["a"]}")

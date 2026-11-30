@@ -46,6 +46,20 @@ static inline @@VC@@ *vu_mfindv_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
     int64_t e = vu_mfind_@@M@@(m, k);
     return e < 0 ? NULL : &m->ents[e].val;
 }
+/* Lookups and inserts fetched ahead (codegen's each_str_prefetch, c4_stmt.vu): a loop over a list of
+   Str keys that looks each one up in m, or inserts or counts it, starts fetching the index slot of the
+   key 32 ahead (ks[j], j < n), so several of those misses are in flight at once. Only once the map is
+   big (its index and entries at least VU_PFS_BYTES): hashing each key twice costs a map in the
+   cache. Only a hint: it reads m's header and the key, and a prefetch never faults; the loop runs as
+   it would without it. */
+#ifndef VU_PFS_BYTES
+#define VU_PFS_BYTES (8 << 20)
+#endif
+static inline void vu_mpfs_@@M@@(const @@M@@ *m, const @@KC@@ *ks, int64_t j, int64_t n) {
+    if (j >= n || !m->nidx || (uint64_t)m->nidx * sizeof(uint32_t) + (uint64_t)m->nents * sizeof(ME_@@M@@) < (uint64_t)VU_PFS_BYTES) return;
+    uint64_t h = vu_mhash_@@M@@(m, &ks[j]);
+    __builtin_prefetch(&m->idx[h & (uint64_t)(m->nidx - 1)]);
+}
 static void vu_mindex_@@M@@(@@M@@ *m, int64_t want) {
     int64_t j = 0;
     for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_@@M@@(&m->ents[i])) m->ents[j++] = m->ents[i];

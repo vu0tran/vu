@@ -1,0 +1,45 @@
+# attack: the sample that picks the copy before the loop, and maps that change under the fetches: keys that repeat in the first half and are all different after it, keys that become dense, negative keys, the map replaced by an empty one partway (m = {}), a var-parameter map, inserts in both branches of an if, an inclusive range, a key from a let that reads two stepped variables, and a map that starts big
+# expect: output 201000 224421783389488320 | 300001 -4404414455393671584 | 200000 -5278674177101028480 | 300000 -5992828466101703296 | 600000 2555792847695200960
+fn digest(m: {Int: Int}) -> Int:
+  var h = 0
+  for k, v in m: h = h *% 1000003 +% k *% 31 +% v
+  return h
+
+fn halves(n: Int) -> {Int: Int}:
+  var m: {Int: Int} = {}
+  for i in 0..n:
+    m[(i % 1000) * (1 - i / (n / 2)) + (i *% 40503 + 7) * (i / (n / 2))] = i
+  return m
+
+fn negs(var m: {Int: Int}, n: Int):
+  for i in 0..=n:
+    if i % 3 == 0: m[0 - i * 2654435761] = i
+    else: m[i * 2654435761 + 1] = -i
+
+fn replaced(n: Int) -> {Int: Int}:
+  var m: {Int: Int} = {}
+  for i in 0..n:
+    if i == n / 2: m = {}
+    m[i *% -7046029254386353131] = i
+  return m
+
+fn two(n: Int) -> {Int: Int}:
+  var m: {Int: Int} = {}
+  var a = 1
+  var b = 2
+  for i in 0..n:
+    let k = (a ^ b) *% 31
+    m[k] = i
+    a = a *% 6364136223846793005 +% 1
+    b = b +% (a >>> 7)
+  return m
+
+fn main():
+  let h = halves(400000)
+  var g: {Int: Int} = {}
+  negs(&g, 300000)
+  let r = replaced(400000)
+  let t = two(300000)
+  var big = two(300000)
+  for i in 0..300000: big[i *% -7046029254386353131] = i
+  print("{h.len} {digest(h)} | {g.len} {digest(g)} | {r.len} {digest(r)} | {t.len} {digest(t)} | {big.len} {digest(big)}")

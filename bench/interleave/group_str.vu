@@ -1,0 +1,26 @@
+# data.sum_by_str and count_by_str over N rows (default 4M) with G different names (default 1M): the
+# grouping timed alone (to stderr), the groups' digest printed.
+import data
+
+type Row:
+    name: Str
+    n: Int
+
+fn main(os: Os):
+    var n = 4000000
+    var g = 1000000
+    if os.env("N") != "": n = int(os.env("N")) else n
+    if os.env("G") != "": g = int(os.env("G")) else g
+    var rows: [Row] = []
+    var x = 7
+    for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        rows.push(Row("user{(x >>> 20) % g}", i % 13))
+    let t0 = os.clock()
+    let s = data.sum_by_str(rows, fn(r: Row) -> Str => r.name, fn(r: Row) -> Int => r.n)
+    let c = data.count_by_str(rows, fn(r: Row) -> Str => r.name)
+    let t1 = os.clock()
+    eprint("lookup loop {t1 - t0:.3} s (sum_by_str and count_by_str)")
+    var h = 0
+    for i in 0..s.keys.len: h = h *% 1000003 +% s.keys[i].len +% s.vals[i] +% c.vals[i]
+    print("{s.keys.len} {h}")

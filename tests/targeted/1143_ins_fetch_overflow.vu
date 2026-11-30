@@ -1,0 +1,13 @@
+# attack: a counting loop fetched ahead whose key computation overflows partway (x * 3 with x growing): the copy 16 passes ahead wraps silently, and the loop itself must stop at that pass with the overflow message
+# expect: panic integer overflow
+fn fill(n: Int) -> {Int: Int}:
+  var m: {Int: Int} = {}
+  var x = 1
+  for i in 0..n:
+    x = x + 30744573456182
+    m[x * 3] = m.get(x * 3, 0) + 1
+  return m
+
+fn main():
+  let m = fill(400000)
+  print("{m.len}")
