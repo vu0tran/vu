@@ -5722,25 +5722,25 @@ be observed: the function is deterministic and writes nothing.
 - `vu check --checks` lists each kept call under its loop: `line 26: mean(...) is pure: computed
   once before the loop`, `... computed once in each pass (2 calls)`.
 
-**Measured** (bench/round4/pure_hoist, NOTES.md has the tables; M1 Max at load 14 to 43 from other
-sessions, medians of 5 alternating runs, identical output; instruction counts are the reliable column
-at this load). The twins call the function in the loop as the Vu programs do.
+**Measured** (bench/round4/pure_hoist, NOTES.md has the tables; M1 Max at load 8-9 from other
+sessions, medians of 5 alternating runs, identical output). The twins call the function in the loop
+as the Vu programs do.
 
 | program | origin/main | branch | Rust | Go |
 |---|---|---|---|---|
-| outlier (`abs(xs[i] - mean(xs)) > 2.0 * stdev(xs)`, 20,000 readings) | 1.24 s, 2,817 M instr | 0.009 s, 13.8 M | 1.30 s, 4,819 M | 1.40 s, 6,430 M |
-| rows (`steps(r)`, a Collatz count, in a 3000 x 2000 grid's inner loop) | 2.98 s, 19,188 M | 0.063 s, 201 M | 1.76 s, 5,924 M | 1.75 s, 6,139 M |
-| heavy (`if weight(w) > 300: total += weight(w)`, 2M words) | 0.28 s, 1,902 M | 0.27 s, 1,744 M | 0.25 s, 2,206 M | 0.69 s, 4,035 M |
-| worst (weight in two ifs that never both run) | 0.26 s, 1,746.3 M | 0.27 s, 1,754.2 M | 0.26 s, 2,055 M | 0.72 s, 3,826 M |
+| outlier (`abs(xs[i] - mean(xs)) > 2.0 * stdev(xs)`, 20,000 readings) | 1.183 s, 2,818 M instr | 0.006 s, 13.7 M | 1.191 s, 4,819 M | 1.319 s, 6,425 M |
+| rows (`steps(r)`, a Collatz count, in a 3000 x 2000 grid's inner loop) | 1.125 s, 19,178 M | 0.043 s, 195 M | 0.863 s, 5,912 M | 0.778 s, 6,109 M |
+| heavy (`if weight(w) > 300: total += weight(w)`, 2M words) | 0.151 s, 1,891 M | 0.143 s, 1,732 M | 0.147 s, 2,193 M | 0.249 s, 4,043 M |
+| worst (weight in two ifs that never both run) | 0.149 s, 1,733.3 M | 0.151 s, 1,742.5 M | 0.140 s, 2,042 M | 0.249 s, 3,876 M |
 
 Neither rustc nor Go moved the calls (outlier's loop pushes to a Vec; steps may not terminate, so
-running it early or once isn't provable to them). heavy: 8.3% fewer instructions, most of the run being
-the words' construction. worst is the cost case: about 4 instructions a pass (+0.45%) for a flag no pass
-reuses. Small inputs (N=50, a 3 x 3 grid; 11 runs): 12.9-13.4 M instructions either way, which is the
-process's start; the loops' own work is under 0.01 M.
+running it early or once isn't provable to them). heavy: 8.4% fewer instructions, most of the run
+being the words' construction. worst is the cost case: about 4.6 instructions a pass (+0.5%) for a
+flag no pass reuses. Small inputs (N=50, a 3 x 3 grid; 9 runs): 5.4-5.8 ms and 12.6-12.8 M
+instructions either way, which is the process's start; the loops' own work is under 0.01 M.
 
 **Realistic code: applies rarely, and changes nothing measurable.** Calls kept: vlint 17 (10 for the
-loop, 7 for a pass), vgolint 13 (9 / 4), vtsc 5, the compiler 5. Most loops in these programs change
+loop, 7 for a pass), vgolint 14 (10 / 4), vtsc 5, the compiler 5. Most loops in these programs change
 what their calls read (a parser's position, a context passed with `&`), or call short accessors that
 are left alone. vgolint over Go's go/..., strings and bytes packages (one worker, no cache, 3 runs
 each): 4.096-4.103 G instructions on origin/main, 4.083-4.096 G on this branch; vlint over npm's lib
