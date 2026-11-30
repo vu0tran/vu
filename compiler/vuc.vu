@@ -2367,6 +2367,8 @@ type G:
   plain_idx: {Int: Str} = {} # index node id -> its index in C, for reads and writes checked before the loop
   chase_fns: {Str: Node} = {}  # functions a loop may run several calls of at once (chase_prepare, c4_stmt.vu)
   chase_skip: {Int: Bool} = {} # range loops whose plain copy is being generated (chase_loop)
+  rl_fns: {Str: Bool} = {}     # recursive functions whose searches a laid-out tree speeds up (tree_layout, c4_stmt.vu)
+  rl_used: {Str: Str} = {}     # node type (box name) -> its link fields, for the relayout code made for it
   call_subst: {Int: Str} = {}  # call node id -> the C value that stands for it (chase_loop's ring)
   pf_lets: {Int: Str} = {}  # let node id -> "list counter map...": after it, the maps' lookups of keys ahead are started (each_prefetch)
   gpf_pre: {Int: Str} = {}  # statement id -> the C before it that fetches a loop's gathers ahead (gpf_plan)
@@ -9772,6 +9774,8 @@ fn s_range(var g: G, n: Node) -> Bool:
   var what = "for " + n.name
   if n.name.startswith("$"): what = "for " + n.name[1..n.name.len] + " in ..."   # (each_as_range)
   let pushed = rep_enter(&g, n.line, what)
+  # (trees the body searches, laid out for it first when that pays: tree_layout)
+  if not n.is_par and not n.flag and not n.flag2: tree_layout(&g, n, ta, tb)
   var step = "1"
   let body = n.kids[n.kids.len - 1]
   if n.flag2:
@@ -12488,6 +12492,109 @@ fn chase_inline(g: G, e: Node, lets: {Str: Node}, ctr: Str, written: {Str: Bool}
   ok = false
   return blank_node()
 
+# ---- trees laid out for their searches (tree_layout)
+# A tree built by inserts sits in memory in the order its nodes were made: a search down it touches a
+# new cache line, and often a new page, at every level. When a range loop passes a tree held in a
+# local variable to a recursive function (a search), and nothing in the loop can change that variable,
+# the tree is copied before the loop into consecutive memory in search order (rt/relayout.c: blocks of
+# RL_BLOCK nodes, each the top of a subtree breadth-first, the subtrees under it depth-first after
+# it). Values never alias, so the variable owns the only pointer to the root; with no binding or view
+# of it in scope (frozen empty), nothing else points into the tree, and the copy is invisible: the same
+# values and shape, the old nodes back on the free list, the variable pointed at the new root. Whether
+# it pays is decided when the loop starts: at least RL_PASSES passes, not laid out already (a second
+# loop over it reads one block to see that), a tree of RL_BYTES or more (smaller ones stay in the
+# cache; counted up to that, only when that's at most RL_COUNT nodes a pass); and the copy stops after
+# RL_RATIO nodes a pass (the tree is whole at every step, its top laid out first). Measured in
+# bench/round4/tree_layout/NOTES.md: interleaved searches (chase_loop) don't gain from it, so a loop
+# chase_loop takes isn't laid out.
+const RL_BLOCK = 21
+const RL_PASSES = 16384
+const RL_RATIO = 8
+const RL_COUNT = 2
+const RL_BYTES = 8388608
+
+# (functions that call themselves: a search, or a walk, down the tree passed to them)
+fn rl_prepare(var g: G, items: [Node]):
+  var found: [Str] = []
+  for name, f in g.fns:
+    if f.item < 0 or name in g.extern_fns or name in g.fn_inst: continue
+    if items[f.item].op == "extern" or items[f.item].k != "fn": continue
+    if rl_calls_self(items[f.item], name): found.push(name + "")
+  for name in found: g.rl_fns[name] = true
+
+fn rl_calls_self(e: Node, name: Str) -> Bool:
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == name: return true
+  for k in e.kids:
+    if rl_calls_self(k, name): return true
+  return false
+
+fn rl_exits(e: Node, depth: Int) -> Bool:
+  if e.k == "return" or (e.k == "break" and depth == 0): return true
+  if e.k == "lambda" or e.k == "fnstmt": return false
+  var d = depth
+  if e.k == "while" or e.k == "range" or e.k == "each": d = depth + 1
+  for k in e.kids:
+    if rl_exits(k, d): return true
+  return false
+
+fn rl_calls(g: G, e: Node, var out: [Node]):
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name in g.rl_fns: out.push(copy_node(e))
+  if e.k == "lambda" or e.k == "fnstmt": return
+  for k in e.kids: rl_calls(g, k, &out)
+
+# The C field names of struct t's links to nodes of its own type (fields of type t?)
+fn rl_links(g: G, t: Str) -> [Str]:
+  var out: [Str] = []
+  if tkind(g, t) != "struct" or not (t in g.structs): return out
+  for f in g.structs[t].fields:
+    if f.ty == t + "?": out.push(cf(f.name))
+  return out
+
+fn tree_layout(var g: G, n: Node, ta: Str, tb: Str):
+  if g.par_on or g.rl_fns.len == 0: return
+  let body = n.kids[n.kids.len - 1]
+  # (a loop that may end early, by break or return, may make far fewer passes than its range: the
+  # copy, bounded by the range, could cost more than its searches gain)
+  if rl_exits(body, 0): return
+  var calls: [Node] = []
+  rl_calls(g, body, &calls)
+  if calls.len == 0: return
+  var written: {Str: Bool} = {}
+  chase_written(body, &written)
+  var done: {Str: Bool} = {}
+  for c in calls:
+    let fname = c.kids[0].name + ""
+    if lookup(g, fname) >= 0 or not (fname in g.fns): continue
+    let ps = copy_params(g.fns[fname].params)
+    if c.kids.len != ps.len + 1: continue
+    for i in 0..ps.len:
+      let x = c.kids[i + 1]
+      if x.flag or x.kids.len != 1 or x.kids[0].k != "name": continue
+      let nm = x.kids[0].name + ""
+      if nm in done or nm in written or nm == n.name: continue
+      let pt = ps[i].ty + ""
+      if ps[i].is_var or ps[i].is_own or not chase_link(g, pt): continue
+      let v = lookup(g, nm)
+      if v < 0: continue
+      if g.vars[v].kind != "local" or g.vars[v].ty != pt or g.vars[v].state != "no" or g.vars[v].frozen.len > 0: continue
+      if g.vars[v].rgn != "" or v in g.stack_vars: continue
+      let inner = inner_of(pt)
+      let links = rl_links(g, inner)
+      if links.len == 0: continue
+      done[nm] = true
+      let bx = box_name(g, inner)
+      var ms: [Str] = []
+      for l in links: ms.push("F(" + l + ")")
+      g.rl_used[bx] = join(ms, " ")
+      var e = synth_node(&g, "name", n.line)
+      e.name = nm
+      let p = place(&g, e)
+      if not p.ok: continue
+      emit(&g, "vu_relayout_" + bx + "(&" + p.code + ", " + ta + " < " + tb + " ? (uint64_t)" + tb + " - (uint64_t)" + ta + " : 0);")
+      # (in chase_loop's plain copy, which runs the passes its sample found too short to interleave)
+      if n.id in g.chase_skip: rep_note(&g, "tree " + nm + " laid out in search order first, when big, if the calls run one at a time")
+      else: rep_note(&g, "tree " + nm + " laid out in search order first, when big")
+
 fn chase_mentions(e: Node, name: Str) -> Bool:
   if e.k == "name" and e.name == name: return true
   for k in e.kids:
@@ -13854,6 +13961,8 @@ fn s_each(var g: G, n: Node) -> Bool:
   var cnt = "len"
   if is_map: cnt = "nents"
   emit(&g, ct(g, t) + " *" + lp + " = &" + lst + "; int64_t " + ln + " = " + lp + "->" + cnt + ";")
+  # (trees the body searches, laid out for it first when that pays: tree_layout)
+  tree_layout(&g, n, "0", ln)
   let before = snapshot(g)
   open(&g, "for (int64_t " + ix + " = 0; " + ix + " < " + ln + "; " + ix + "++) {{")
   let ep = tmp(&g)
@@ -16295,6 +16404,7 @@ fn build(var g: G, items: [Node]) -> Str:
   let consts = gen_consts(&g, items)
   vf_prepare(&g, items)
   chase_prepare(&g, items)
+  rl_prepare(&g, items)
   len_prepare(&g, items)
   field_ranges(&g, items)
   var qi = 0
@@ -16548,7 +16658,17 @@ fn build(var g: G, items: [Node]) -> Str:
   for t in g.types:
     let tk = tkind(g, t)
     if tk == "opt" and opt_inline(g, t): continue
-    if tk == "opt": out.push(box_code(box_name(g, inner_of(t)), ct(g, inner_of(t))))
+    if tk == "opt":
+      let obx = box_name(g, inner_of(t))
+      out.push(box_code(obx, ct(g, inner_of(t))))
+      # (a tree a loop searches, laid out for it first: tree_layout in c4_stmt.vu)
+      if obx in g.rl_used:
+        let lks = g.rl_used[obx] + ""
+        var nl = 0
+        for i in 0..lks.len:
+          if lks[i] == 'F': nl += 1
+        out.push("#ifndef VU_RL_BLOCK\n#define VU_RL_BLOCK {RL_BLOCK}\n#define VU_RL_PASSES {RL_PASSES}\n#define VU_RL_RATIO {RL_RATIO}\n#define VU_RL_BYTES {RL_BYTES}\n#define VU_RL_COUNT {RL_COUNT}\n#endif")
+        out.push("#define VU_RL_LINKS_" + obx + "(F) " + lks + "\n#define VU_RL_NL_" + obx + " {nl}\n" + relayout_code(obx, ct(g, inner_of(t))))
     elif tk == "list": out.push(list_code(mg(g, t), ct(g, t), ct(g, inner_of(t))))
     elif tk == "map":
       let key = map_key(t)
@@ -34178,6 +34298,120 @@ fn box_code(x: Str, t: Str) -> Str:
   s += "#endif\n"
   s += "#endif\n"
   s += "}}"
+  return s
+
+fn relayout_code(x: Str, t: Str) -> Str:
+  var s = ""
+  s += "/* Relayout (tree_layout in c4_stmt.vu): a tree that a loop only searches is copied, before the loop,\n"
+  s += "   into consecutive memory in search order, so a search touches far fewer cache lines and pages. The\n"
+  s += "   order is blocks of VU_RL_BLOCK nodes, each the top of a subtree taken breadth-first, with the\n"
+  s += "   subtrees under a block laid out after it, depth-first (so every subtree stays together, as in a tree\n"
+  s += "   built bottom-up). VU_RL_LINKS_{x}(F) names the fields that link a node to nodes of its own type and\n"
+  s += "   VU_RL_NL_{x} counts them (the compiler defines both above). The copy is invisible: the same values\n"
+  s += "   and shape; each old node goes back to the free list as its copy is made, and the variable that owns\n"
+  s += "   the tree points at the new root. At every moment the tree is whole (copied nodes above, old subtrees\n"
+  s += "   still linked below them), so the copy can stop anywhere: after passes * VU_RL_RATIO nodes, which\n"
+  s += "   bounds its cost by the loop's. It starts only when the tree isn't laid out so already (the root's\n"
+  s += "   first block in place: a second loop over the same tree costs a few reads) and is big (VU_RL_BYTES\n"
+  s += "   of nodes or more, counted). */\n"
+  s += "#ifndef VU_RL_WHY\n"
+  s += "#ifdef VU_RL_DEBUG\n"
+  s += "#define VU_RL_WHY(s) fprintf(stderr, \"vu: no relayout: %s\\n\", s)\n"
+  s += "#else\n"
+  s += "#define VU_RL_WHY(s) ((void)0)\n"
+  s += "#endif\n"
+  s += "#endif\n"
+  s += "typedef struct {{ {t} *old; {t} **fix; }} vu_rli_{x};\n"
+  s += "__attribute__((noinline, cold)) static void vu_rl_go_{x}({t} **rootp, uint64_t passes) {{\n"
+  s += "    vu_rli_{x} q[1 + VU_RL_BLOCK * VU_RL_NL_{x}];\n"
+  s += "    /* 0: laid out already? (the root's first block, breadth-first, is its next nodes in memory) */\n"
+  s += "    {{\n"
+  s += "        int h = 0, t = 0, same = 1;\n"
+  s += "        q[t++].old = *rootp;\n"
+  s += "        while (h < t && h < VU_RL_BLOCK) {{\n"
+  s += "            {t} *p = q[h].old;\n"
+  s += "            if ((char *)p != (char *)*rootp + (size_t)h * VU_NODE_{x}) {{ same = 0; break; }}\n"
+  s += "            h++;\n"
+  s += "#define VU_RL_F(f) if (p->f) q[t++].old = p->f;\n"
+  s += "            VU_RL_LINKS_{x}(VU_RL_F)\n"
+  s += "#undef VU_RL_F\n"
+  s += "        }}\n"
+  s += "        if (same && h > 1) {{ VU_RL_WHY(\"laid out already\"); return; }}\n"
+  s += "    }}\n"
+  s += "    uint64_t limit = passes > UINT64_MAX / VU_RL_RATIO ? UINT64_MAX : passes * VU_RL_RATIO;\n"
+  s += "    size_t cap = 1024, sp = 0;\n"
+  s += "    vu_rli_{x} *st = (vu_rli_{x} *)vu_malloc(cap * sizeof *st);\n"
+  s += "    /* 1: big enough? The nodes are counted, up to VU_RL_BYTES of them, and only when that's at most\n"
+  s += "       VU_RL_COUNT nodes a pass, so that a tree just too small costs the loop little. (An estimate from\n"
+  s += "       random paths down the tree, Knuth's, was tried first: on a random 400,000-node tree it said\n"
+  s += "       53,000; its mean is right but the walks that would show the big subtrees are rare.) */\n"
+  s += "    {{\n"
+  s += "        uint64_t want = VU_RL_BYTES / VU_NODE_{x}, n = 0;\n"
+  s += "        if (passes < UINT64_MAX / VU_RL_COUNT && want > passes * VU_RL_COUNT) {{ VU_RL_WHY(\"too few passes\"); free(st); return; }}\n"
+  s += "        st[sp++].old = *rootp;\n"
+  s += "        while (sp && n < want) {{\n"
+  s += "            {t} *p = st[--sp].old;\n"
+  s += "            n++;\n"
+  s += "            if (sp + VU_RL_NL_{x} > cap) {{\n"
+  s += "                vu_rli_{x} *g = (vu_rli_{x} *)realloc(st, 2 * cap * sizeof *st);\n"
+  s += "                if (!g) vu_oom();\n"
+  s += "                st = g;\n"
+  s += "                cap *= 2;\n"
+  s += "            }}\n"
+  s += "#define VU_RL_F(f) if (p->f) st[sp++].old = p->f;\n"
+  s += "            VU_RL_LINKS_{x}(VU_RL_F)\n"
+  s += "#undef VU_RL_F\n"
+  s += "        }}\n"
+  s += "        if (n < want) {{ VU_RL_WHY(\"counted small\"); free(st); return; }}\n"
+  s += "        sp = 0;\n"
+  s += "    }}\n"
+  s += "    /* 2: copy, block by block, each into the next nodes carved (the per-thread bump allocator's, or\n"
+  s += "       with VU_MALLOC one allocation each); each node's parent link (or the root) is pointed at its copy */\n"
+  s += "    uint64_t k = 0;\n"
+  s += "    st[sp++] = (vu_rli_{x}){{*rootp, rootp}};\n"
+  s += "    while (sp && k < limit) {{\n"
+  s += "        int h = 0, t = 0, taken = 0;\n"
+  s += "        q[t++] = st[--sp];\n"
+  s += "        while (h < t && taken < VU_RL_BLOCK) {{\n"
+  s += "            vu_rli_{x} it = q[h++];\n"
+  s += "            taken++;\n"
+  s += "#ifdef VU_MALLOC\n"
+  s += "            {t} *nw = vu_slot_{x}();\n"
+  s += "#else\n"
+  s += "            {t} *nw = ({t} *)vu_bump(VU_NODE_{x}, _Alignof({t}) > 8 ? _Alignof({t}) : 8);\n"
+  s += "#endif\n"
+  s += "            k++;\n"
+  s += "            memcpy(nw, it.old, sizeof({t}));\n"
+  s += "            *it.fix = nw;\n"
+  s += "            vu_release_{x}(it.old);\n"
+  s += "#define VU_RL_F(f) if (nw->f) q[t++] = (vu_rli_{x}){{nw->f, &nw->f}};\n"
+  s += "            VU_RL_LINKS_{x}(VU_RL_F)\n"
+  s += "#undef VU_RL_F\n"
+  s += "        }}\n"
+  s += "        if (sp + (size_t)(t - h) > cap) {{\n"
+  s += "            size_t c2 = 2 * cap + (size_t)(t - h);\n"
+  s += "            vu_rli_{x} *g = (vu_rli_{x} *)realloc(st, c2 * sizeof *st);\n"
+  s += "            if (!g) vu_oom();\n"
+  s += "            st = g;\n"
+  s += "            cap = c2;\n"
+  s += "        }}\n"
+  s += "        for (int i = t - 1; i >= h; i--) st[sp++] = q[i];\n"
+  s += "    }}\n"
+  s += "    free(st);\n"
+  s += "#ifdef VU_RL_DEBUG\n"
+  s += "    fprintf(stderr, \"vu: relayout of a {x} tree: %llu nodes copied\\n\", (unsigned long long)k);\n"
+  s += "#endif\n"
+  s += "#if !defined(VU_MALLOC) && (defined(_OPENMP) || defined(VU_MT))\n"
+  s += "    vu_fl_{x}.own += (int64_t)k;   /* (carved here, as vu_slot counts them) */\n"
+  s += "#endif\n"
+  s += "}}\n"
+  s += "static inline void vu_relayout_{x}({t} **rootp, uint64_t passes) {{\n"
+  s += "    if (!*rootp || passes < VU_RL_PASSES) return;\n"
+  s += "#if defined(VU_RGN) && defined(VU_RGNT_{x})\n"
+  s += "    if (vu_fl_{x}.ron) return;   /* (a region is on for this type: its nodes go with the region) */\n"
+  s += "#endif\n"
+  s += "    vu_rl_go_{x}(rootp, passes);\n"
+  s += "}}\n"
   return s
 
 fn list_code(m: Str, lt: Str, et: Str) -> Str:

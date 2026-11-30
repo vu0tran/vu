@@ -1,0 +1,78 @@
+# attack: tree_layout's edges: an empty tree and a one-node tree in big loops, a loop of no passes and one whose range is backwards, a range of nearly 2^64 passes left by break after a few (not laid out: a loop that can end early; and the pass count must not overflow), a generic search and two mutually recursive ones (not laid out), and a big tree searched by all of them
+# expect: output -9183 0 -50 -4312 -9162
+type Tree[T]:
+  key: Int
+  val: T
+  left, right: Tree[T]?
+
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn put(var t: Tree[Int]?, key: Int):
+  if var n = t:
+    if key < n.key: put(&n.left, key)
+    elif key > n.key: put(&n.right, key)
+  else:
+    t = Tree(key, key % 101, nil, nil)
+
+fn get(t: Tree[Int]?, key: Int) -> Int:
+  if n = t:
+    if key < n.key: return get(n.left, key)
+    elif key > n.key: return get(n.right, key)
+    else: return n.val
+  return -1
+
+fn gget[T](t: Tree[T]?, key: Int, d: T) -> T:
+  if n = t:
+    if key < n.key: return gget(n.left, key, d)
+    elif key > n.key: return gget(n.right, key, d)
+    else: return n.val
+  return d
+
+# (even levels in one, odd in the other)
+fn ping(t: Tree[Int]?, key: Int) -> Int:
+  if n = t:
+    if key < n.key: return pong(n.left, key)
+    elif key > n.key: return pong(n.right, key)
+    else: return n.val
+  return -2
+
+fn pong(t: Tree[Int]?, key: Int) -> Int:
+  if n = t:
+    if key < n.key: return ping(n.left, key)
+    elif key > n.key: return ping(n.right, key)
+    else: return n.val + 1000
+  return -3
+
+fn main():
+  var empty: Tree[Int]? = nil
+  var one: Tree[Int]? = nil
+  put(&one, 5)
+  var a = 0
+  var y = 1
+  for i in 0..100000:
+    y = lcg(y +% a)
+    a = (a + get(empty, (y >>> 33) % 10) + get(one, (y >>> 33) % 10)) % 10007
+  var big: Tree[Int]? = nil
+  var x = 2
+  for _ in 0..400000:
+    x = lcg(x)
+    put(&big, (x >>> 30) % 100000000)
+  var b = 0
+  for i in 0..0: b += get(big, i)
+  for i in 10..0: b += get(big, i)
+  var c = 0
+  for i in -9000000000000000000..9000000000000000000:
+    y = lcg(y +% c)
+    c = (c + get(big, (y >>> 33) % 100000000)) % 10007
+    if c % 50 == 0 or i > -8999999999999990000: break
+  var d = 0
+  for i in 0..200000:
+    y = lcg(y +% d)
+    let k = (y >>> 33) % 100000000
+    d = (d + gget(big, k, -5) + ping(big, k) + pong(big, k)) % 10007
+  var e = 0
+  for i in 0..200000:
+    y = lcg(y +% e)
+    e = (e + get(big, (y >>> 33) % 100000000)) % 10007
+  print("{a} {b} {c} {d} {e}")

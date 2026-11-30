@@ -1,0 +1,64 @@
+# A binary search tree built by inserting N random keys (default 4,000,000), then searched by two
+# loops that can't run their searches interleaved: Q searches (default 2,000,000) each of whose keys
+# depends on the result of the one before (floor: the greatest key at most k), and Q searches under a
+# condition (`and`). The loops' time goes to stderr. This compiler lays the tree out in search order
+# before each loop when that pays (tree_layout in compiler/c4_stmt.vu). Twins: tl.rs, tl.go.
+type Node:
+  key: Int
+  left, right: Node?
+
+fn insert(var t: Node?, key: Int):
+  if var n = t:
+    if key < n.key: insert(&n.left, key)
+    elif key > n.key: insert(&n.right, key)
+  else:
+    t = Node(key, nil, nil)
+
+fn floor_key(t: Node?, key: Int, best: Int) -> Int:
+  if n = t:
+    if key < n.key: return floor_key(n.left, key, best)
+    elif key > n.key: return floor_key(n.right, key, n.key)
+    else: return n.key
+  return best
+
+fn has(t: Node?, key: Int) -> Bool:
+  if n = t:
+    if key < n.key: return has(n.left, key)
+    elif key > n.key: return has(n.right, key)
+    else: return true
+  return false
+
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn main(os: Os):
+  var n = 4000000
+  var q = 2000000
+  if os.env("N") != "": n = int(os.env("N")) else n
+  if os.env("Q") != "": q = int(os.env("Q")) else q
+  var root: Node? = nil
+  var x = 12345
+  var keys: [Int] = []
+  for _ in 0..n:
+    x = lcg(x)
+    keys.push(x >>> 24)
+    insert(&root, x >>> 24)
+  let t0 = os.clock()
+  # each search's key comes from the result of the one before
+  var y = 999
+  var acc = 0
+  for i in 0..q:
+    y = lcg(y +% acc)
+    let f = floor_key(root, y >>> 24, -1)
+    acc = (acc + f) % 1000000007
+  let t1 = os.clock()
+  # searches under a condition
+  var hits = 0
+  for i in 0..q:
+    y = lcg(y)
+    var k = y >>> 24
+    if i % 2 == 0: k = keys[(y >>> 33) % keys.len]
+    if i % 5 != 0 and has(root, k): hits += 1
+  let t2 = os.clock()
+  eprint("lookup loop {t2 - t0:.3} s (chain {t1 - t0:.3}, cond {t2 - t1:.3})")
+  print("acc {acc}, hits {hits} of {q}, {n} inserts")

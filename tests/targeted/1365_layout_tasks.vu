@@ -1,0 +1,65 @@
+# attack: tree_layout on several threads: four tasks each build a tree of 200,000 nodes of 48 bytes, lay it out for a dependent chain of searches (on their own thread's free lists and bump blocks), and send it to main over a channel; main lays out each tree it receives (made on another thread, the old nodes going to main's free list), searches it, inserts into it and drops it (sums over trees, so the order they arrive in doesn't show)
+# expect: output 4 17017 23803 800001
+type Node:
+  key: Int
+  val: Int
+  a, b: Int
+  left, right: Node?
+
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn insert(var t: Node?, key: Int):
+  if var n = t:
+    if key < n.key: insert(&n.left, key)
+    elif key > n.key: insert(&n.right, key)
+  else:
+    t = Node(key, key % 1000, key % 7, key % 11, nil, nil)
+
+fn val_or(t: Node?, key: Int) -> Int:
+  if n = t:
+    if key < n.key: return val_or(n.left, key)
+    elif key > n.key: return val_or(n.right, key)
+    else: return n.val + n.a * n.b
+  return -1
+
+fn count(t: Node?) -> Int:
+  var c = 0
+  if n = t: c = 1 + count(n.left) + count(n.right)
+  return c
+
+fn work(id: Int, own out: Chan[Node?], own sums: Chan[Int]):
+  var t: Node? = nil
+  var x = id * 1000 + 1
+  for _ in 0..200000:
+    x = lcg(x)
+    insert(&t, (x >>> 30) % 100000000)
+  var s = 0
+  var y = id
+  for i in 0..100000:
+    y = lcg(y +% s)
+    s = (s + val_or(t, (y >>> 33) % 100000000) + 1) % 10007
+  sums.send(s)
+  out.send(t)
+
+fn main():
+  let out: Chan[Node?] = chan(4)
+  let sums: Chan[Int] = chan(4)
+  for id in 0..4: spawn work(id, out, sums)
+  var total = 0
+  var got = 0
+  var s2 = 0
+  var nodes = 0
+  for _ in 0..4:
+    total += sums.recv() else 0
+    var t = out.recv() else nil
+    got += 1
+    var s = 0
+    var y = 3
+    for i in 0..100000:
+      y = lcg(y +% s)
+      s = (s + val_or(t, (y >>> 33) % 100000000) + 2) % 10007
+    s2 += s
+    for i in 0..200: insert(&t, 100000000 + i)
+    nodes += count(t)
+  print("{got} {total} {s2} {nodes}")

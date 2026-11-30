@@ -1,0 +1,97 @@
+# attack: tree_layout on other node shapes: a generic tree (Tree[Int] and Tree[Str] instances), a node with three links to its own type and one to another boxed type (a chain of Leaf nodes, which stays where it is), and a 2-link node whose search is a walk that visits several children; values checked during and after the loops, and the trees dropped at exit
+# expect: output 869545 66685 97819 2 31173
+type Tree[T]:
+  key: Int
+  val: T
+  left, right: Tree[T]?
+
+type Leaf:
+  v: Int
+  next: Leaf?
+
+type Tri:
+  key: Int
+  lo, mid, hi: Tri?
+  leaf: Leaf?
+
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn tput[T](var t: Tree[T]?, key: Int, val: T):
+  if var n = t:
+    if key < n.key: tput(&n.left, key, val)
+    elif key > n.key: tput(&n.right, key, val)
+  else:
+    t = Tree(key, val, nil, nil)
+
+fn tget_int(t: Tree[Int]?, key: Int) -> Int:
+  if n = t:
+    if key < n.key: return tget_int(n.left, key)
+    elif key > n.key: return tget_int(n.right, key)
+    else: return n.val
+  return -7
+
+fn tget_len(t: Tree[Str]?, key: Int) -> Int:
+  if n = t:
+    if key < n.key: return tget_len(n.left, key)
+    elif key > n.key: return tget_len(n.right, key)
+    else: return n.val.len
+  return -1
+
+# keys split three ways: below key, key..key+1000, above
+fn tri_put(var t: Tri?, key: Int):
+  if var n = t:
+    if key < n.key: tri_put(&n.lo, key)
+    elif key < n.key + 1000: tri_put(&n.mid, key)
+    else: tri_put(&n.hi, key)
+  else:
+    var leaf: Leaf? = nil
+    for i in 0..key % 3: leaf = Leaf(key % 101 + i, leaf)
+    t = Tri(key, nil, nil, nil, leaf)
+
+fn leaf_sum(l: Leaf?) -> Int:
+  var s = 0
+  if x = l: s = x.v + leaf_sum(x.next)
+  return s
+
+fn tri_find(t: Tri?, key: Int) -> Int:
+  if n = t:
+    if key == n.key: return leaf_sum(n.leaf) + 1
+    if key < n.key: return tri_find(n.lo, key)
+    elif key < n.key + 1000: return tri_find(n.mid, key)
+    else: return tri_find(n.hi, key)
+  return 0
+
+# visits both children near the root: not a search, a walk to depth d
+fn near(t: Tri?, d: Int) -> Int:
+  if d == 0: return 0
+  var s = 0
+  if n = t: s = n.key % 7 + near(n.lo, d - 1) + near(n.hi, d - 1)
+  return s
+
+fn main():
+  var ti: Tree[Int]? = nil
+  var ts: Tree[Str]? = nil
+  var tr: Tri? = nil
+  var keys: [Int] = []
+  var x = 31
+  for i in 0..300000:
+    x = lcg(x)
+    let k = (x >>> 30) % 1000000000
+    keys.push(k)
+    tput(&ti, k, k % 1000 - 500)
+    if i % 2 == 0: tput(&ts, k, "s{k % 1000}")
+    tri_put(&tr, k)
+  var a = 0
+  var b = 0
+  var c = 0
+  var d = 0
+  var y = 1
+  for i in 0..150000:
+    y = lcg(y +% a)
+    let k = keys[(y >>> 33) % keys.len]
+    a = (a + tget_int(ti, k) + 500) % 1000003
+    b = (b + tget_len(ts, k) - 1) % 100003
+    c = (c + tri_find(tr, k)) % 100003
+    if i % 1000 == 0: d = (d * 7 + near(tr, 6)) % 100003
+  print("{a} {b} {c} {d % 7} {d}")

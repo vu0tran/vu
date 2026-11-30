@@ -1391,6 +1391,8 @@ fn s_range(var g: G, n: Node) -> Bool:
   var what = "for " + n.name
   if n.name.startswith("$"): what = "for " + n.name[1..n.name.len] + " in ..."   # (each_as_range)
   let pushed = rep_enter(&g, n.line, what)
+  # (trees the body searches, laid out for it first when that pays: tree_layout)
+  if not n.is_par and not n.flag and not n.flag2: tree_layout(&g, n, ta, tb)
   var step = "1"
   let body = n.kids[n.kids.len - 1]
   if n.flag2:
@@ -4107,6 +4109,109 @@ fn chase_inline(g: G, e: Node, lets: {Str: Node}, ctr: Str, written: {Str: Bool}
   ok = false
   return blank_node()
 
+# ---- trees laid out for their searches (tree_layout)
+# A tree built by inserts sits in memory in the order its nodes were made: a search down it touches a
+# new cache line, and often a new page, at every level. When a range loop passes a tree held in a
+# local variable to a recursive function (a search), and nothing in the loop can change that variable,
+# the tree is copied before the loop into consecutive memory in search order (rt/relayout.c: blocks of
+# RL_BLOCK nodes, each the top of a subtree breadth-first, the subtrees under it depth-first after
+# it). Values never alias, so the variable owns the only pointer to the root; with no binding or view
+# of it in scope (frozen empty), nothing else points into the tree, and the copy is invisible: the same
+# values and shape, the old nodes back on the free list, the variable pointed at the new root. Whether
+# it pays is decided when the loop starts: at least RL_PASSES passes, not laid out already (a second
+# loop over it reads one block to see that), a tree of RL_BYTES or more (smaller ones stay in the
+# cache; counted up to that, only when that's at most RL_COUNT nodes a pass); and the copy stops after
+# RL_RATIO nodes a pass (the tree is whole at every step, its top laid out first). Measured in
+# bench/round4/tree_layout/NOTES.md: interleaved searches (chase_loop) don't gain from it, so a loop
+# chase_loop takes isn't laid out.
+const RL_BLOCK = 21
+const RL_PASSES = 16384
+const RL_RATIO = 8
+const RL_COUNT = 2
+const RL_BYTES = 8388608
+
+# (functions that call themselves: a search, or a walk, down the tree passed to them)
+fn rl_prepare(var g: G, items: [Node]):
+  var found: [Str] = []
+  for name, f in g.fns:
+    if f.item < 0 or name in g.extern_fns or name in g.fn_inst: continue
+    if items[f.item].op == "extern" or items[f.item].k != "fn": continue
+    if rl_calls_self(items[f.item], name): found.push(name + "")
+  for name in found: g.rl_fns[name] = true
+
+fn rl_calls_self(e: Node, name: Str) -> Bool:
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == name: return true
+  for k in e.kids:
+    if rl_calls_self(k, name): return true
+  return false
+
+fn rl_exits(e: Node, depth: Int) -> Bool:
+  if e.k == "return" or (e.k == "break" and depth == 0): return true
+  if e.k == "lambda" or e.k == "fnstmt": return false
+  var d = depth
+  if e.k == "while" or e.k == "range" or e.k == "each": d = depth + 1
+  for k in e.kids:
+    if rl_exits(k, d): return true
+  return false
+
+fn rl_calls(g: G, e: Node, var out: [Node]):
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name in g.rl_fns: out.push(copy_node(e))
+  if e.k == "lambda" or e.k == "fnstmt": return
+  for k in e.kids: rl_calls(g, k, &out)
+
+# The C field names of struct t's links to nodes of its own type (fields of type t?)
+fn rl_links(g: G, t: Str) -> [Str]:
+  var out: [Str] = []
+  if tkind(g, t) != "struct" or not (t in g.structs): return out
+  for f in g.structs[t].fields:
+    if f.ty == t + "?": out.push(cf(f.name))
+  return out
+
+fn tree_layout(var g: G, n: Node, ta: Str, tb: Str):
+  if g.par_on or g.rl_fns.len == 0: return
+  let body = n.kids[n.kids.len - 1]
+  # (a loop that may end early, by break or return, may make far fewer passes than its range: the
+  # copy, bounded by the range, could cost more than its searches gain)
+  if rl_exits(body, 0): return
+  var calls: [Node] = []
+  rl_calls(g, body, &calls)
+  if calls.len == 0: return
+  var written: {Str: Bool} = {}
+  chase_written(body, &written)
+  var done: {Str: Bool} = {}
+  for c in calls:
+    let fname = c.kids[0].name + ""
+    if lookup(g, fname) >= 0 or not (fname in g.fns): continue
+    let ps = copy_params(g.fns[fname].params)
+    if c.kids.len != ps.len + 1: continue
+    for i in 0..ps.len:
+      let x = c.kids[i + 1]
+      if x.flag or x.kids.len != 1 or x.kids[0].k != "name": continue
+      let nm = x.kids[0].name + ""
+      if nm in done or nm in written or nm == n.name: continue
+      let pt = ps[i].ty + ""
+      if ps[i].is_var or ps[i].is_own or not chase_link(g, pt): continue
+      let v = lookup(g, nm)
+      if v < 0: continue
+      if g.vars[v].kind != "local" or g.vars[v].ty != pt or g.vars[v].state != "no" or g.vars[v].frozen.len > 0: continue
+      if g.vars[v].rgn != "" or v in g.stack_vars: continue
+      let inner = inner_of(pt)
+      let links = rl_links(g, inner)
+      if links.len == 0: continue
+      done[nm] = true
+      let bx = box_name(g, inner)
+      var ms: [Str] = []
+      for l in links: ms.push("F(" + l + ")")
+      g.rl_used[bx] = join(ms, " ")
+      var e = synth_node(&g, "name", n.line)
+      e.name = nm
+      let p = place(&g, e)
+      if not p.ok: continue
+      emit(&g, "vu_relayout_" + bx + "(&" + p.code + ", " + ta + " < " + tb + " ? (uint64_t)" + tb + " - (uint64_t)" + ta + " : 0);")
+      # (in chase_loop's plain copy, which runs the passes its sample found too short to interleave)
+      if n.id in g.chase_skip: rep_note(&g, "tree " + nm + " laid out in search order first, when big, if the calls run one at a time")
+      else: rep_note(&g, "tree " + nm + " laid out in search order first, when big")
+
 fn chase_mentions(e: Node, name: Str) -> Bool:
   if e.k == "name" and e.name == name: return true
   for k in e.kids:
@@ -5473,6 +5578,8 @@ fn s_each(var g: G, n: Node) -> Bool:
   var cnt = "len"
   if is_map: cnt = "nents"
   emit(&g, ct(g, t) + " *" + lp + " = &" + lst + "; int64_t " + ln + " = " + lp + "->" + cnt + ";")
+  # (trees the body searches, laid out for it first when that pays: tree_layout)
+  tree_layout(&g, n, "0", ln)
   let before = snapshot(g)
   open(&g, "for (int64_t " + ix + " = 0; " + ix + " < " + ln + "; " + ix + "++) {{")
   let ep = tmp(&g)

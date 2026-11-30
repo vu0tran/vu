@@ -1,0 +1,56 @@
+# attack: tree_layout in for-in loops over lists of Strs and over a map (s_each): a Str-keyed tree of 290,000 nodes searched once a pass from a list of 400,000 words (laid out), then from a map's keys and values; the node's Str keys move with their nodes, and a word list made from the tree after it is the same
+# expect: output 498872 285229 615684 w0:3,w1:2,w10:2,w100:1,w100000:2,
+type Node:
+  key: Str
+  n: Int
+  left, right: Node?
+
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn insert(var t: Node?, key: Str, n: Int):
+  if var nd = t:
+    if key < nd.key: insert(&nd.left, key, n)
+    elif key > nd.key: insert(&nd.right, key, n)
+    else: nd.n += n
+  else:
+    t = Node(key, n, nil, nil)
+
+fn get(t: Node?, key: Str) -> Int:
+  if nd = t:
+    if key < nd.key: return get(nd.left, key)
+    elif key > nd.key: return get(nd.right, key)
+    else: return nd.n
+  return 0
+
+fn walk(t: Node?, var out: [Str]):
+  if nd = t:
+    walk(nd.left, &out)
+    if out.len < 5: out.push(nd.key + ":{nd.n}")
+    walk(nd.right, &out)
+
+fn main():
+  var root: Node? = nil
+  var x = 3
+  for i in 0..500000:
+    x = lcg(x)
+    insert(&root, "w{(x >>> 33) % 400000}", 1)
+  var words: [Str] = []
+  for i in 0..400000:
+    x = lcg(x)
+    words.push("w{(x >>> 33) % 300000}")
+  var total = 0
+  var found = 0
+  for w in words:
+    let c = get(root, w)
+    total += c
+    if c > 0: found += 1
+  var m: {Str: Int} = {}
+  for i in 0..1000: m["w{i * 37}"] = i
+  var ms = 0
+  for k, v in m: ms += get(root, k) * v
+  var first: [Str] = []
+  walk(root, &first)
+  var s = ""
+  for f in first: s += f + ","
+  print("{total} {found} {ms} {s}")

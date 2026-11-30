@@ -1,0 +1,77 @@
+# attack: tree_layout and regions (a let whose tree is built in a region, given back at its drop): the function building it searches its own big tree in a dependent loop while the region is on (not laid out: its nodes must stay in the region), the let's tree is searched by the caller's loop (not laid out), and a tree built after it outside any region is
+# expect: output 4034 5182 8868 3853
+type Node:
+  key: Int
+  val: Int
+  left, right: Node?
+
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn insert(var t: Node?, key: Int):
+  if var n = t:
+    if key < n.key: insert(&n.left, key)
+    elif key > n.key: insert(&n.right, key)
+  else:
+    t = Node(key, key % 977, nil, nil)
+
+fn val_or(t: Node?, key: Int) -> Int:
+  if n = t:
+    if key < n.key: return val_or(n.left, key)
+    elif key > n.key: return val_or(n.right, key)
+    else: return n.val
+  return -1
+
+fn make(n: Int, seed: Int) -> Node?:
+  var t: Node? = nil
+  var x = seed
+  for _ in 0..n:
+    x = lcg(x)
+    insert(&t, (x >>> 30) % 100000000)
+  var s = 0
+  var y = seed
+  for i in 0..200000:
+    y = lcg(y +% s)
+    s = (s + val_or(t, (y >>> 33) % 100000000)) % 10007
+  insert(&t, 200000000 + s)
+  return t
+
+fn chain(t: Node?, seed: Int) -> Int:
+  var s = 0
+  var y = seed
+  for i in 0..20000:
+    y = lcg(y +% s)
+    s = (s + val_or(t, (y >>> 33) % 100000000)) % 10007
+  return s
+
+fn last(t: Node?) -> Int:
+  var k = -1
+  if n = t:
+    k = n.key
+    let r = last(n.right)
+    if r >= 0: k = r
+  return k
+
+# (regions are for lets outside main)
+fn in_region() -> Int:
+  let t = make(400000, 5)
+  var s = 0
+  var y = 9
+  for i in 0..200000:
+    y = lcg(y +% s)
+    s = (s + val_or(t, (y >>> 33) % 100000000)) % 10007
+  return (last(t) - 200000000) * 100000 + s
+
+fn main():
+  let r = in_region()
+  var y = 11
+  var u: Node? = nil
+  var x = 21
+  for _ in 0..400000:
+    x = lcg(x)
+    insert(&u, (x >>> 30) % 100000000)
+  var s2 = 0
+  for i in 0..200000:
+    y = lcg(y +% s2)
+    s2 = (s2 + val_or(u, (y >>> 33) % 100000000)) % 10007
+  print("{r / 100000} {r % 100000} {s2} {chain(u, 4)}")

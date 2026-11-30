@@ -1,0 +1,63 @@
+# attack: tree_layout with two trees of one type searched in the same loop (both laid out), a second loop over a tree laid out already, a loop inside another whose passes insert into the tree between the inner loops (laid out again only when its top moved), searches under a condition and in an argument of another search, and a tree emptied and rebuilt after
+# expect: output 21471 -180530 -974 402191 374299 23
+type Node:
+  key: Int
+  left, right: Node?
+
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn insert(var t: Node?, key: Int):
+  if var n = t:
+    if key < n.key: insert(&n.left, key)
+    elif key > n.key: insert(&n.right, key)
+  else:
+    t = Node(key, nil, nil)
+
+fn rank_or(t: Node?, key: Int, d: Int) -> Int:
+  if n = t:
+    if key < n.key: return rank_or(n.left, key, d + 1)
+    elif key > n.key: return rank_or(n.right, key, d + 1)
+    else: return d
+  return -1
+
+fn count(t: Node?) -> Int:
+  var c = 0
+  if n = t: c = 1 + count(n.left) + count(n.right)
+  return c
+
+fn main():
+  var a: Node? = nil
+  var b: Node? = nil
+  var x = 7
+  for _ in 0..400000:
+    x = lcg(x)
+    insert(&a, (x >>> 30) % 100000000)
+  for _ in 0..375000:
+    x = lcg(x)
+    insert(&b, (x >>> 30) % 100000000)
+  var acc = 0
+  var y = 3
+  for i in 0..200000:
+    y = lcg(y +% acc)
+    let k = (y >>> 33) % 100000000
+    acc = (acc + rank_or(a, k, 0) + rank_or(b, k, 0) * 3 + i) % 30011
+  var acc2 = 0
+  for i in 0..200000:
+    y = lcg(y +% acc2)
+    let k = (y >>> 33) % 100000000
+    if i % 3 != 0 and rank_or(a, k, 0) >= 0: acc2 += 1
+    acc2 = (acc2 + rank_or(b, rank_or(a, k, 0) + k, 1)) % 1000003
+  var acc3 = 0
+  for r in 0..3:
+    for i in 0..200000:
+      y = lcg(y +% acc3)
+      acc3 = (acc3 + rank_or(a, (y >>> 33) % 100000000, r)) % 30011
+    for _ in 0..1000:
+      x = lcg(x)
+      insert(&a, (x >>> 30) % 100000000)
+  let ca = count(a)
+  let cb = count(b)
+  b = nil
+  for i in 0..23: insert(&b, i * 5)
+  print("{acc} {acc2} {acc3} {ca} {cb} {count(b)}")

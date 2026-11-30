@@ -1,0 +1,75 @@
+# attack: a tree laid out for a loop's searches (tree_layout: a dependent chain of 40,000 searches over 100,000 nodes of about 120 bytes, so it is copied) whose nodes own Strs, lists, a nested struct and an optional of another struct: every value read during and after the loop, then more inserts (into nodes from the free list the old ones went to), a full walk, and the drop at exit
+# expect: output 384361237 306338974 654175544 100000 120000
+type Tag:
+  name: Str
+  ws: [Int]
+
+type Node:
+  key: Int
+  label: Str
+  vals: [Int]
+  tag: Tag
+  extra: Tag?
+  left, right: Node?
+
+fn insert(var t: Node?, key: Int):
+  if var n = t:
+    if key < n.key: insert(&n.left, key)
+    elif key > n.key: insert(&n.right, key)
+  else:
+    var ex: Tag? = nil
+    if key % 3 == 0: ex = Tag("x{key % 97}", [key % 5, 4])
+    t = Node(key, "k{key % 1000}", [key % 7, key % 11], Tag("t{key % 13}", [1, 2, key % 3]), ex, nil, nil)
+
+fn probe(t: Node?, key: Int) -> Int:
+  if n = t:
+    if key < n.key: return probe(n.left, key)
+    elif key > n.key: return probe(n.right, key)
+    else:
+      var e = 0
+      if x = n.extra: e = x.ws[0] + x.name.len
+      return n.label.len + n.vals[1] + n.tag.ws[2] + e + (int(n.tag.name[1..n.tag.name.len]) else 99)
+  return 0
+
+fn walk(t: Node?, var h: Int, var c: Int):
+  if n = t:
+    walk(n.left, &h, &c)
+    c += 1
+    var e = 7
+    if x = n.extra: e = x.ws[0] * 3 + x.ws[1] + (int(x.name[1..x.name.len]) else 50)
+    h = (h * 31 + n.key % 1000003 + (int(n.label[1..n.label.len]) else 77) + n.vals[0] + n.vals[1] * 2 + n.tag.ws[2] + n.tag.name.len + e) % 1000000007
+    walk(n.right, &h, &c)
+
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn main():
+  var root: Node? = nil
+  var keys: [Int] = []
+  var seen: {Int: Bool} = {}
+  var x = 4242
+  var made = 0
+  while made < 100000:
+    x = lcg(x)
+    let k = (x >>> 33) % 1000000000
+    if k in seen: continue
+    seen[k] = true
+    keys.push(k)
+    insert(&root, k)
+    made += 1
+  var acc = 0
+  var y = 17
+  for i in 0..40000:
+    y = lcg(y +% acc)
+    let k = keys[(y >>> 33) % keys.len]
+    acc = (acc * 7 + probe(root, k) + i) % 1000000007
+  var h = 0
+  var c = 0
+  walk(root, &h, &c)
+  for i in 0..20000:
+    x = lcg(x)
+    insert(&root, (x >>> 33) % 1000000000 + 1000000000)
+  var h2 = 0
+  var c2 = 0
+  walk(root, &h2, &c2)
+  print("{acc} {h} {h2} {c} {c2}")
