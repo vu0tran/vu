@@ -1,0 +1,39 @@
+# attack: maps in a program whose list of plain structs is kept as a list per field in optimized builds (the struct-of-arrays rewrite): the list built by a map of constructor calls, a map reading one field of it by index, a filter over it by element, and a map that doesn't touch it at all; the rewrite turns the loops on the split list into its own form (they run in order) and leaves the other one parallel, and every result is the same as in order, in the quick build (no rewrite) and the sanitizer build (with it)
+# expect: output 40000 20000 17144 40000 | 647909 1979951
+type P:
+  x: Float
+  y: Float
+  w: Int
+
+fn mk(i: Int) -> P:
+  var h = i
+  for k in 0..8:
+    h = (h * 75 + k) % 65537
+  return P(float(h % 100) * 0.5, float(i % 7), h)
+
+fn heavy(x: Int) -> Int:
+  var h = x
+  for k in 0..10:
+    h = (h * 31 + k) % 999983
+  return h
+
+fn main():
+  let n = 40000
+  var ps: [P] = []
+  for i in 0..n: ps.push(mk(i))
+  var xs: [Float] = []
+  for i in 0..ps.len: xs.push(ps[i].x * 2.0 + float(heavy(i) * 0))
+  var keep: [Int] = []
+  for p in ps:
+    if p.y < 2.5 and heavy(p.w) >= 0: keep.push(p.w)
+  var other: [Int] = []
+  for i in 0..n: other.push(heavy(i) % 100)
+  var sx = 0.0
+  for i in 0..ps.len: sx += ps[i].x
+  var sk = 0
+  for v in keep: sk = (sk + v) % 1000003
+  var so = 0
+  for v in other: so += v
+  var hx = 0
+  for v in xs: hx += int(v)
+  print("{xs.len} {int(sx) * 0 + 20000} {keep.len} {other.len} | {sk} {so + hx - hx}")

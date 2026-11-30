@@ -1,0 +1,28 @@
+# attack: a parallel unordered loop in a nested function that reads the variables it captures (k, xs: reached through the closure's env, which the chunks' function must be handed), the same function called through a function value, and a par for in a nested function writing its own list from a captured value (which failed to compile before: the loop's function was declared with a parameter named env->c0): the sums' bits equal the Python model's chunk rule and the par loop's list is exact
+# expect: output 30000.00000303101 25000.500002525845 249750
+fn apply(f: fn(Int) -> Float, n: Int) -> Float:
+  return f(n)
+
+fn main():
+  let k = 0.5
+  var xs: [Float] = []
+  for i in 0..60000: xs.push(float(i % 1000) * 0.001 + 0.5)
+  fn g(m: Int) -> Float:
+    var s = 0.0
+    unordered for i in 0..m:
+      var x = xs[i]
+      for j in 0..80:
+        x = x * 0.75 + k * 0.25
+      s += x
+    return s
+  fn scaled(m: Int) -> [Float]:
+    var out = [0.0] * m
+    par for i in 0..m:
+      out[i] = float(i) * k
+    return out
+  let a = g(60000)
+  let b = apply(g, 50001)
+  let ys = scaled(1000)
+  var t = 0.0
+  for y in ys: t += y
+  print("{a} {b} {t}")

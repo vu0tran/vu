@@ -1,0 +1,17 @@
+# attack: a parallel unordered loop whose pass 150000 recurses without end, in a chunk whichever thread takes: a worker whose stack overflows parks and the caller runs that chunk again on its own stack, so the program stops with the stack overflow panic (exit 101), as in order, never a crash, a hang or another message
+# expect: panic stack overflow
+fn down(n: Int) -> Int:
+  return down(n + 1) + 1
+
+fn term(i: Int) -> Float:
+  var x = float(i % 1000) * 0.001 + 0.5
+  for k in 0..12:
+    x = x * 0.75 + 0.125
+  if i == 150000: x += float(down(0))
+  return x
+
+fn main():
+  var s = 0.0
+  unordered for i in 0..250000:
+    s += term(i)
+  print("not reached {s}")

@@ -1,0 +1,16 @@
+# attack: a map whose pass 70000 panics and whose pass 180000, which a loop in order never reaches, would run for hours (10^12 dependent steps): only the chunks before the failing one are waited for, so the program stops at once with pass 70000's panic, as in order
+# expect: panic pass 70000 failed
+fn term(i: Int) -> Int:
+  if i == 70000: panic("pass {i} failed")
+  var x = i
+  var steps = 20
+  if i == 180000: steps = 1000000000000
+  for k in 0..steps:
+    x = (x * 7 + k) % 1000003
+  return x
+
+fn main():
+  var out: [Int] = []
+  for i in 0..250000:
+    out.push(term(i))
+  print("not reached {out.len}")

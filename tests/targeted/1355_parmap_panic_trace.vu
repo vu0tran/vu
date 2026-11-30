@@ -1,0 +1,15 @@
+# attack: a map of 60000 passes whose pass 3000 (chunk 0, which runs in place in the loop's function moved out of line) panics inside a called function, while a pass on the pool fails too: the program stops with pass 3000's panic, and its backtrace (quick builds; tests/run_cli.sh checks it) names the push's line in main, 14, as the loop in order does, not the loop's line
+# expect: panic pass 3000 failed
+fn term(i: Int) -> Int:
+  if i == 3000 or i == 50000: panic("pass {i} failed")
+  var x = i
+  for k in 0..20:
+    x = (x * 7 + k) % 1000003
+  return x
+
+fn main():
+  var out: [Int] = []
+  for i in 0..60000:
+    let t = i + 1
+    out.push(term(t - 1))
+  print("not reached {out.len}")

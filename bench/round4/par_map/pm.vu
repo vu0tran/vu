@@ -1,0 +1,67 @@
+# Maps and filters written as plain loops (CHANGELOG.md, "Parallel maps and filters"): the compiler
+# runs their chunks on the pool when the first chunk shows the rest are worth it.
+#   pm KERNEL N REPS     KERNEL: collatz (a map of a range), primes (a filter of a range),
+#                        strs (a map over a list, making a Str each), cheap (a map, 2 ops a pass)
+# Prints a checksum of every list built, in order.
+
+fn steps(n: Int) -> Int:
+  var x = n
+  var c = 0
+  while x != 1:
+    if x % 2 == 0: x = x / 2
+    else: x = 3 * x + 1
+    c += 1
+  return c
+
+fn is_prime(n: Int) -> Bool:
+  if n < 2: return false
+  if n % 2 == 0: return n == 2
+  var d = 3
+  while d * d <= n:
+    if n % d == 0: return false
+    d += 2
+  return true
+
+fn collatz(n: Int) -> [Int]:
+  var out: [Int] = []
+  for i in 1..n + 1: out.push(steps(i))
+  return out
+
+fn primes(n: Int) -> [Int]:
+  var ps: [Int] = []
+  for i in 0..n:
+    if is_prime(i): ps.push(i)
+  return ps
+
+fn strs(xs: [Int]) -> [Str]:
+  var out: [Str] = []
+  for x in xs: out.push("{x}:{x * x % 977}")
+  return out
+
+fn cheap(xs: [Int]) -> [Int]:
+  var out: [Int] = []
+  for x in xs: out.push(x * 3 + 1)
+  return out
+
+fn ck(xs: [Int]) -> Int:
+  var s = 0
+  for k in 0..xs.len: s = (s * 31 + xs[k]) % 1000000007
+  return s
+
+fn main():
+  let kernel = arg(1, "collatz")
+  let n = arg(2, 1000000)
+  let reps = arg(3, 1)
+  var xs: [Int] = []
+  for i in 0..n: xs.push(i * 7 + 3)
+  var total = 0
+  for r in 0..reps:
+    if kernel == "collatz": total = (total + ck(collatz(n))) % 1000000007
+    elif kernel == "primes": total = (total + ck(primes(n))) % 1000000007
+    elif kernel == "strs":
+      let ss = strs(xs)
+      var s = 0
+      for t in ss: s = (s * 31 + t.len + int(t[t.len - 1])) % 1000000007
+      total = (total + s) % 1000000007
+    else: total = (total + ck(cheap(xs))) % 1000000007
+  print("{kernel} {n} {reps}: {total}")

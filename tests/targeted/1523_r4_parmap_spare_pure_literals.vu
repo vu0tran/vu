@@ -1,0 +1,26 @@
+# attack: a parallel map (s_parmap) whose body builds a Str each pass (a spare outside a par loop, none in the chunks), calls a pure function (ph_enter, not in the chunks), tests a Str against literals (in_literals) and looks a Str key up twice in a map (hash cache, not in the chunks); then the same loop's list searched through an index
+# expect: output 200000 23039638 5
+fn weight(x: Int) -> Int:
+  var s = 0
+  for i in 0..x % 7 + 3: s += i * x
+  return s % 1000
+
+fn main():
+  var names: [Str] = []
+  for i in 0..200000: names.push("n{i % 97}")
+  var bonus: {Str: Int} = {}
+  for i in 0..97:
+    if i % 3 == 0: bonus["n{i}"] = i
+  var out: [Int] = []
+  for nm in names:
+    let label = "{nm}:{nm.len}"
+    var v = label.len + weight(nm.len)
+    if nm in ["n1", "n22", "n3", "n44", "n5"]: v += 1000
+    if nm in bonus: v += bonus[nm]
+    out.push(v)
+  var hits = 0
+  for i in 0..3000:
+    if i * 7 in out: hits += 1
+  var total = 0
+  for v in out: total += v
+  print("{out.len} {total} {hits}")

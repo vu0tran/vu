@@ -1,0 +1,18 @@
+# attack: a filter over a list of 100000 whose pass 4000 (in chunk 0, which runs in place) and pass 90000 (in a chunk the pool may finish first) both fail an index check: the program stops with pass 4000's message, as in order
+# expect: panic index 4000 out of bounds for a list of length 3
+fn heavy(x: Int) -> Int:
+  var h = x
+  for k in 0..30:
+    h = (h * 31 + k) % 999983
+  return h
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..100000: xs.push(i)
+  let small = [1, 2, 3]
+  var keep: [Int] = []
+  for x in xs:
+    var j = 0
+    if x == 4000 or x == 90000: j = x
+    if small[j] > 0 and heavy(x) % 2 == 0: keep.push(x)
+  print("not reached {keep.len}")

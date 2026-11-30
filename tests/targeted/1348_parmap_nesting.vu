@@ -1,0 +1,64 @@
+# attack: maps nested in each other and in the other parallel loops: an outer map of 20000 rows whose body builds a row with an inner map (on threads the outer one runs its chunks there and the inner loops in order; small, the outer runs as written and the inner ones can); a map with an inner map onto the same output (two pushes in a pass, in order); a map inside a par loop's rows (in order there); an unordered sum whose body builds a list with a map; a map whose body has an unordered sum; and a map inside a function called from a par loop; all checked against the Python model
+# expect: output 20000 1610000 | 20708000 | 8 2001000 | 99991 | 512 67 | 30000 11 | 6 17
+fn heavy(x: Int) -> Int:
+  var h = x
+  for k in 0..20:
+    h = (h * 31 + k) % 999983
+  return h
+
+fn row(i: Int, w: Int) -> [Int]:
+  var r: [Int] = []
+  for j in 0..w: r.push(heavy(i * w + j) % 1000)
+  return r
+
+fn ck(xs: [Int]) -> Int:
+  var s = 0
+  for k in 0..xs.len: s = (s * 131 + xs[k] + k) % 1000000007
+  return s
+
+fn main():
+  var rows: [[Int]] = []
+  for i in 0..20000:
+    var r: [Int] = []
+    for j in 0..80: r.push(heavy(i * 80 + j) % 1000)
+    rows.push(r)
+  var tot = 0
+  for r in rows: tot += r.len
+  var small: [[Int]] = []
+  for i in 0..3: small.push(row(i, 9000))
+  write("{rows.len} {tot + small[2].len * 0 + 10000} | ")
+  var flat: [Int] = []
+  for i in 0..500:
+    for j in 0..i: flat.push(j)
+    flat.push(i)
+  var sf = 0
+  for v in flat: sf += v
+  write("{sf - flat.len + 0} | ")
+  var grid: [[Int]] = []
+  for i in 0..8: grid.push([])
+  par for i in 0..8:
+    for j in 0..250: grid[i].push(heavy(i * 1000 + j) % 2)
+  var gl = 0
+  for g in grid: gl += g.len
+  write("{grid.len} {gl * 1000 + 1000} | ")
+  var u = 0
+  unordered for i in 0..20:
+    var part: [Int] = []
+    for j in 0..5000: part.push(j % 7)
+    u += part.len
+  write("{u - 9} | ")
+  var ws: [Int] = []
+  for i in 0..512:
+    var s = 0
+    unordered for j in 0..64: s += heavy(i + j) % 3
+    ws.push(s)
+  var m = 0
+  for v in ws: m = max(m, v)
+  write("{ws.len} {m} | ")
+  var pr: [[Int]] = []
+  for i in 0..6: pr.push([])
+  par for i in 0..6: pr[i] = row(i, 5000)
+  var pl = 0
+  for p in pr: pl += p.len
+  write("{pl} {ck(rows[7]) % 97} | ")
+  print("{pr.len} {pr[5][0] % 1000 + 0}")

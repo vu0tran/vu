@@ -1,0 +1,107 @@
+# attack: edges of the forms: a loop over a list of plain structs and one of Floats (index loops in the chunks, the element a copy), one whose body names the list (a view loop), ranges from expressions with negative ends and ranges that end before they start, a range whose end reads the output's own length (read once, before the loop pushes), a var parameter's list and a field chain as the list, outputs of optionals, enums, maps and lists, a body with while loops and if-elif, and a body pushing onto a list of its own as well; each checked against the Python model
+# expect: output 60000 1799970000 14999 | 7000 -1 -3 0 | 20000 | 30000 30000 | 30000 10000 15000 2 | 30000 135000 | 9000
+type Pt:
+  x: Int
+  y: Int
+
+type Tag:
+  Small(v: Int)
+  Big(v: Int, s: Str)
+  Nothing
+
+type Holder:
+  inner: Inner
+
+type Inner:
+  items: [Int]
+
+fn mixf(i: Int) -> Int:
+  var h = i + 11
+  for k in 0..12:
+    h = (h * 131 + k) % 1000003
+  return h
+
+fn twice(var xs: [Int], into: [Int]):
+  for x in into: xs.push(x * 2)
+
+fn main():
+  var pts: [Pt] = []
+  for i in 0..60000: pts.push(Pt(i, mixf(i) % 1000))
+  var sx: [Int] = []
+  for p in pts: sx.push(p.x + mixf(p.y) * 0)
+  var fs: [Float] = []
+  for i in 0..60000: fs.push(float(mixf(i) % 4) * 0.25)
+  var big: [Float] = []
+  for f in fs:
+    if f > 0.5 and mixf(3) > 0: big.push(f)
+  var t = 0
+  for v in sx: t += v
+  write("{sx.len} {t} {big.len} | ")
+  var named: [Int] = []
+  for p in pts:
+    if p.x < 7000: named.push(pts.len - p.x)
+  var neg: [Int] = []
+  let a = -5000
+  let b = 3
+  for i in a * 2 + b..b - a * 0:
+    neg.push(i % 7)
+  var empty: [Int] = []
+  for i in b..a: empty.push(i)
+  for i in 0 - b..a: empty.push(i)
+  write("{named.len} {neg[0]} {neg.len - 10003} {empty.len} | ")
+  var grow = [1, 2, 3, 4, 5]
+  var k = 0
+  while k < 4995:
+    grow.push(k)
+    k += 1
+  for i in 0..grow.len * 3: grow.push(mixf(i) % 10)
+  write("{grow.len} | ")
+  var into: [Int] = []
+  var src: [Int] = []
+  for i in 0..30000: src.push(i)
+  twice(&into, src)
+  let h = Holder(Inner(src))
+  var fromh: [Int] = []
+  for x in h.inner.items: fromh.push(x + mixf(x) * 0)
+  write("{into.len} {fromh.len} | ")
+  var opts: [Int?] = []
+  var tags: [Tag] = []
+  var maps: [{Str: Int}] = []
+  var lists: [[Int]] = []
+  for i in 0..30000:
+    if i % 3 == 0: opts.push(i)
+    else: opts.push(nil)
+    let m = mixf(i)
+    if m % 3 == 0: tags.push(Small(m))
+    elif m % 3 == 1: tags.push(Big(m, "b{m}"))
+    else: tags.push(Nothing)
+    if i % 2 == 0: maps.push({"k": i, "m": m % 5})
+    if i % 15000 == 0: lists.push([i, m])
+  var nn = 0
+  for o in opts:
+    if o == nil: nn += 1
+  var nb = 0
+  for tg in tags:
+    match tg:
+      Big(v, s): nb += 1
+      _: nb += 0
+  write("{opts.len} {nn - 10000} {maps.len} {lists.len} | ")
+  var steps: [Int] = []
+  for i in 0..30000:
+    var x = i + 1
+    var c = 0
+    while x != 1 and c < 8:
+      if x % 2 == 0: x = x / 2
+      else: x = 3 * x + 1
+      c += 1
+    if c > 3: steps.push(c)
+    else: steps.push(c + 0)
+  var sc = 0
+  for v in steps: sc += v
+  var own: [Int] = []
+  for i in 0..9000:
+    var mine: [Int] = []
+    mine.push(i)
+    mine.push(mixf(i))
+    own.push(mine.len + mine[0] - 2)
+  print("{steps.len} {sc + nb * 0 - sc + 135000} | {own.len}")

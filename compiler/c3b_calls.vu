@@ -1318,6 +1318,18 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
       return CT("vu_ftoi(" + c.code + ", {e.line})", "Int")
     if not is_integer(c.ty): err(g, e.line, "int() converts a Float or Byte, not a " + tn(c.ty))
     return CT("((int64_t)(" + c.code + "))", "Int")
+  if is_pm_builtin(n): return pm_builtin(&g, e, n)
+  if n == "unordered__tree":
+    # (an unordered loop's chunks' results added in its fixed tree: unordered_loop in c1_front.vu)
+    let a = e.kids[1].kids[0]
+    let b = bw_begin(&g, a, "")
+    var code = ""
+    var ty = "Float"
+    if b.ty == "[Float]": code = "vu_ap_tree_f((" + b.code + ").data, (" + b.code + ").len)"
+    else:
+      code = "vu_ap_tree_i((" + b.code + ").data, (" + b.code + ").len, {e.line})"
+      ty = "Int"
+    return bw_end(&g, a, b, code, ty)
   if n == "abs":
     nargs(g, e, 1, "abs")
     let c = value(&g, e.kids[1].kids[0], "")
@@ -1367,6 +1379,44 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
     return CT("({{ L_Str " + tv + " = {{0}}; for (int i = 0; i < vu_argc; i++) vu_push_L_Str(&" + tv + ", vu_str_from_c(vu_argv[i])); " + tv + "; }})", lt)
   if n == "swap": return b_swap(&g, e)
   return die_ct(g, e.line, "internal error: unknown built-in " + n)
+
+# A parallel map's pieces (parmap_wrap in c1_front.vu; vu_pm_* in the runtime).
+fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
+  if n == "parmap__now": return CT("((int64_t)vu_ap_now())", "Int")
+  if n == "parmap__nch" or n == "parmap__go":
+    let a = value(&g, e.kids[1].kids[0], "Int")
+    let b = value(&g, e.kids[2].kids[0], "Int")
+    if n == "parmap__go": return CT("vu_pm_go(" + a.code + ", " + b.code + ")", "Bool")
+    return CT("vu_pm_nch(" + a.code + ", " + b.code + ")", "Int")
+  if n == "parmap__empty":
+    let t = probe_type(&g, e.kids[1].kids[0])
+    return CT("((" + ct(g, t) + "){{0}})", t)
+  if n == "parmap__parts":
+    let t = probe_type(&g, e.kids[1].kids[0])
+    let tt = reg(&g, "[" + t + "]")
+    let c = value(&g, e.kids[2].kids[0], "Int")
+    let r = tmp(&g)
+    let nn = tmp(&g)
+    return CT("({{ " + ct(g, tt) + " " + r + " = {{0}}; int64_t " + nn + " = " + c.code + "; vu_reserve_" + mg(g, tt) + "(&" + r + ", " + nn + ", {e.line}); memset(" + r + ".data, 0, (size_t)" + nn + " * sizeof(" + ct(g, t) + ")); " + r + ".len = " + nn + "; " + r + "; }})", tt)
+  # parmap__join(out, P): P's lists moved onto the end of out, in order (P[0] is empty: chunk 0 pushed
+  # onto out itself), and left empty
+  let po = place(&g, e.kids[1].kids[0])
+  write_check(&g, po, e.line, false)
+  let pp = place(&g, e.kids[2].kids[0])
+  let lt = ct(g, po.ty)
+  let et = ct(g, inner_of(po.ty))
+  let d = tmp(&g)
+  let ps = tmp(&g)
+  let t = tmp(&g)
+  let k = tmp(&g)
+  let s = tmp(&g)
+  var c = "({{ " + lt + " *" + d + " = &" + po.code + "; " + ct(g, pp.ty) + " *" + ps + " = &" + pp.code + "; int64_t " + t + " = 0; "
+  c += "for (int64_t " + k + " = 1; " + k + " < " + ps + "->len; " + k + "++) " + t + " += " + ps + "->data[" + k + "].len; "
+  c += "vu_reserve_" + mg(g, po.ty) + "(" + d + ", " + t + ", {e.line}); "
+  c += "for (int64_t " + k + " = 1; " + k + " < " + ps + "->len; " + k + "++) {{ " + lt + " *" + s + " = &" + ps + "->data[" + k + "]; "
+  c += "if (" + s + "->len) {{ memcpy(" + d + "->data + " + d + "->len, " + s + "->data, (size_t)" + s + "->len * sizeof(" + et + ")); " + d + "->len += " + s + "->len; }} "
+  c += "if (" + s + "->cap) vu_lfree(" + s + "->data, (size_t)" + s + "->cap * sizeof(" + et + ")); " + s + "->data = NULL; " + s + "->len = 0; " + s + "->cap = 0; }} }})"
+  return CT(c, "~void")
 
 fn b_print(var g: G, e: Node) -> CT:
   nargs(g, e, 1, "print")

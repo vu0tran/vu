@@ -177,6 +177,37 @@ check "check --checks: names the loops whose chases are interleaved (only those 
 out=$($VU check --checks targeted/1465_spare_method_own.vu 2>&1); rc=$?
 [ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'reuses the buffer of the pass before')" -eq 1 ] && echo "$out" | grep -q "'ys' (line 33) reuses the buffer"
 check "check --checks: names the values that reuse the buffer of the pass before (none that may be kept)" $? "rc=$rc out=[$out]"
+# --checks says which unordered loops run their chunks on threads (autopar, c4_stmt.vu) and why the
+# others don't: 1184's eight loops with effects, none on threads; 1185's four that can, the one in a
+# par loop's rows that can't, and the one nested in a parallel loop's body that can only where that runs in order
+out=$($VU check --checks targeted/1184_autopar_effects_in_order.vu 2>&1); rc=$?
+out2=$($VU check --checks targeted/1185_autopar_nesting.vu 2>&1)
+[ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'runs in order on one thread: it ')" -eq 8 ] && ! echo "$out" | grep -q "run on threads" \
+  && [ "$(echo "$out2" | grep -c 'its chunks run on threads')" -eq 4 ] && [ "$(echo "$out2" | grep -c 'unordered for: ')" -eq 5 ] \
+  && echo "$out2" | grep -q "1185_autopar_nesting.vu:6: unordered for" && echo "$out2" | grep -q "runs in order on one thread: inside a par loop" \
+  && echo "$out2" | grep -q "in order on one thread inside the chunks of a loop that runs on threads"
+check "check --checks: says which unordered loops run on threads, and why the others don't" $? "rc=$rc out=[$out] out2=[$out2]"
+
+# --checks says which maps and filters run their chunks on threads (s_parmap, c4_stmt.vu) and why the
+# others don't: 1347's eleven loops that must stay in order (ten with an effect, one too small) and
+# the one that can; 1341's eight that can
+out=$($VU check --checks targeted/1347_parmap_effects_in_order.vu 2>&1); rc=$?
+out2=$($VU check --checks targeted/1341_parmap_forms.vu 2>&1)
+[ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'a map or filter, kept in order on one thread: it')" -eq 11 ] \
+  && [ "$(echo "$out" | grep -c 'a map or filter: its chunks go to the pool')" -eq 1 ] \
+  && echo "$out" | grep -q "it uses d other than to push onto it" && echo "$out" | grep -q "it writes last" \
+  && [ "$(echo "$out2" | grep -c 'a map or filter: its chunks go to the pool')" -eq 8 ]
+check "check --checks: says which maps and filters run on threads, and why the others don't" $? "rc=$rc out=[$out] out2=[$out2]"
+
+# a parallel map's panic, from a chunk on the pool run again on the loop's thread (1342) or from chunk
+# 0 in place (1355), has the backtrace of the loop in order: the push's line in main, not the loop's;
+# and so does a parallel unordered loop's (1181: the sum's line)
+out=$($VU run targeted/1342_parmap_panic_first.vu 2>&1); rc=$?
+out2=$($VU run targeted/1355_parmap_panic_trace.vu 2>&1); rc2=$?
+out3=$($VU run targeted/1181_autopar_panic_first.vu 2>&1); rc3=$?
+[ $rc -eq 101 ] && [ $rc2 -eq 101 ] && [ $rc3 -eq 101 ] && echo "$out" | grep -q "1342_parmap_panic_first.vu:15 in main" \
+  && echo "$out2" | grep -q "1355_parmap_panic_trace.vu:14 in main" && echo "$out3" | grep -q "1181_autopar_panic_first.vu:15 in main"
+check "parallel maps and unordered loops: a panic's backtrace names the line in the loop, as in order" $? "rc=$rc out=[$out] rc2=$rc2 out2=[$out2] rc3=$rc3 out3=[$out3]"
 
 printf 'fn main(os: Os) throws:\n  let s = os.read_stdin()?\n  print("{s.len}")\n' > "$work/rd.vu"
 out=$(head -c 200000 /dev/zero | $VU run "$work/rd.vu" 2>&1); rc=$?

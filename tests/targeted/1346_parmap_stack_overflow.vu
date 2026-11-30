@@ -1,0 +1,17 @@
+# attack: a filter whose pass 150000 recurses without end, in a chunk whichever thread takes: a worker whose stack overflows parks and the loop's thread runs that chunk again on its own stack, so the program stops with the stack overflow panic (exit 101), as in order, never a crash, a hang or another message
+# expect: panic stack overflow
+fn down(n: Int) -> Int:
+  return down(n + 1) + 1
+
+fn keep(i: Int) -> Bool:
+  var x = i
+  for k in 0..20:
+    x = (x * 7 + k) % 1000003
+  if i == 150000: x += down(0)
+  return x % 2 == 0
+
+fn main():
+  var out: [Int] = []
+  for i in 0..250000:
+    if keep(i): out.push(i)
+  print("not reached {out.len}")

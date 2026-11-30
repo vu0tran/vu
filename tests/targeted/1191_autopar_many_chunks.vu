@@ -1,0 +1,10 @@
+# attack: loops of many chunks, so the chunks' tree has many levels with an odd one out on several: 2000003 passes (489 chunks: 245, 123, 62, 31, 16, 8, 4, 2, 1), 1228801 (301 chunks) and 4096 * 1024 + 1 (1025 chunks: the last of one pass moving up ten levels alone), each a harmonic-like sum whose order shows in its last bits, and a sum started at 1e16 (the start meets the others only in chunk 0's lane 0); every result's bits equal the Python model's chunk rule, on the pool or not
+# expect: output 28.585456145725452 23.687662270284296 69.90582923772496 10000000000000006
+fn h(n: Int, start: Float) -> Float:
+  var s = start
+  unordered for i in 0..n:
+    s += 1.0 / float(i % 1000003 + 1) - 0.0000001
+  return s
+
+fn main():
+  print("{h(2000003, 0.0)} {h(1228801, -3.5)} {h(4194305, 0.0)} {h(300000, 10000000000000000.0)}")

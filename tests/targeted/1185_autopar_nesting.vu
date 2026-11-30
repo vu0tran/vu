@@ -1,0 +1,50 @@
+# attack: parallel unordered loops meeting the other kinds of parallelism: an unordered loop of 9000 passes (3 chunks) in each row of a par for (in order inside the row, its thread's own), a parallel unordered loop whose passes call a function with a par for in it (run in place on the chunk's thread), an unordered loop of 4100 passes nested in the body of a parallel one of 8200 (the inner in order on each chunk's thread), and a parallel unordered loop in a task while main runs one too (one of them gets the pool, the other runs in order): every sum's bits equal the Python model's chunk rule
+# expect: output 9.682251075746635 0.6931194035537724 0.4054558489917949 0.28767744287216274 0.22314077355958012 0.18231970495467706 0.15414935708351757 0.13353040056595153 0.117782264054819 0.10535989837628892 0.09530967475560534 0.0870109561155669 | 1600080000 58970.038434900416 128955.58445900677 154746.7013508081
+fn rows(nr: Int, nc: Int, var out: [Float]):
+  par for r in 0..nr:
+    var d = 0.0
+    unordered for c in 0..nc:
+      d += 1.0 / float(r * nc + c + 1)
+    out[r] = d
+
+fn quad(i: Int) -> Float:
+  var tmp = [0.0] * 4
+  par for j in 0..4:
+    tmp[j] = float(i + j) * 0.5
+  return tmp[0] + tmp[1] + tmp[2] + tmp[3]
+
+fn nested(n: Int, m: Int) -> Float:
+  var outer = 0.0
+  unordered for i in 0..n:
+    var inner = 0.0
+    unordered for j in 0..m:
+      inner += float((i * 7 + j) % 13) * 0.25
+    outer += inner / float(i + 1)
+  return outer
+
+fn heavy(n: Int) -> Float:
+  var s = 0.0
+  unordered for i in 0..n:
+    var x = float(i % 1000) * 0.001 + 0.5
+    for k in 0..12:
+      x = x * 0.75 + 0.125
+    s += x
+  return s
+
+fn task(n: Int, own ch: Chan[Float]):
+  ch.send(heavy(n))
+
+fn main():
+  var out = [0.0] * 12
+  rows(12, 9000, &out)
+  var q = 0.0
+  unordered for i in 0..40000:
+    q += quad(i)
+  let nst = nested(8200, 4100)
+  let ch: Chan[Float] = chan(1)
+  spawn task(300000, ch)
+  let mine = heavy(250000)
+  let theirs = ch.recv() else -1.0
+  var o: [Str] = []
+  for v in out: o.push("{v}")
+  print(" ".join(o) + " | {q} {nst} {mine} {theirs}")

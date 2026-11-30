@@ -1,0 +1,16 @@
+# attack: a parallel unordered loop whose pass 70000 panics and whose pass 180000, which a loop in order never reaches, would run for hours (10^12 dependent steps): the pool doesn't wait for the long pass's chunk, only for the chunks before the failing one, so the program stops at once with pass 70000's panic, as in order
+# expect: panic pass 70000 failed
+fn term(i: Int) -> Float:
+  if i == 70000: panic("pass {i} failed")
+  var x = float(i % 1000) * 0.001 + 0.5
+  var steps = 12
+  if i == 180000: steps = 1000000000000
+  for k in 0..steps:
+    x = x * 0.75 + 0.125
+  return x
+
+fn main():
+  var s = 0.0
+  unordered for i in 0..250000:
+    s += term(i)
+  print("not reached {s}")

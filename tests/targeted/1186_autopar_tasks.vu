@@ -1,0 +1,28 @@
+# attack: six tasks at once, each running parallel unordered loops (300000 heavy passes, three times, with different starts), on the task threads while the pool is busy with another's loop: whichever gets the pool, a loop runs its chunks there or in order on its own thread, and every result's bits equal the Python model's chunk rule; the results come back over a channel and are printed in task order
+# expect: output 0:154746.7013508081,154747.2013508081,154747.70135080814 1:154746.70135080814,154747.20135080814,154747.70135080814 2:154746.70135080814,154747.20135080814,154747.70135080814 3:154746.70135080814,154747.20135080814,154747.70135080814 4:154746.70135080814,154747.20135080814,154747.70135080814 5:154746.70135080814,154747.20135080814,154747.70135080814
+fn heavy(n: Int, start: Float, salt: Int) -> Float:
+  var s = start
+  unordered for i in 0..n:
+    var x = float((i + salt) % 1000) * 0.001 + 0.5
+    for k in 0..12:
+      x = x * 0.75 + 0.125
+    s += x
+  return s
+
+fn task(id: Int, own ch: Chan[Str]):
+  var parts: [Str] = []
+  for r in 0..3:
+    parts.push("{heavy(300000, float(r) * 0.5, id * 7 + r)}")
+  ch.send("{id}:" + ",".join(parts))
+
+fn main():
+  let ch: Chan[Str] = chan(6)
+  for id in 0..6:
+    spawn task(id, ch)
+  var got: [Str] = []
+  for _ in 0..6: got.push("")
+  for _ in 0..6:
+    let m = ch.recv() else "?:"
+    let id = int(m[0..1]) else 0
+    got[id] = m
+  print(" ".join(got))

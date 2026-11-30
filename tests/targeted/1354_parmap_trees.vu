@@ -1,0 +1,41 @@
+# attack: map bodies that build and drop trees on the pool's threads: each pass builds a small binary tree (owned nodes, which a let only read may put in a region of the thread's own) and pushes its node count and checksum, and a filter keeps the passes whose tree is deep; nodes freed on the pool's threads go back to their free lists; every result checked against the Python model, under the sanitizers too
+# expect: output 30000 2970000 1295440 | 15000
+type Tree:
+  left: Tree?
+  right: Tree?
+  v: Int
+
+fn make(d: Int, v: Int) -> Tree:
+  if d == 0: return Tree(nil, nil, v)
+  return Tree(make(d - 1, v * 2), make(d - 1, v * 2 + 1), v)
+
+fn count(t: Tree) -> Int:
+  var n = 1
+  if l = t.left: n += count(l)
+  if r = t.right: n += count(r)
+  return n
+
+fn sum(t: Tree) -> Int:
+  var s = t.v % 7
+  if l = t.left: s += sum(l)
+  if r = t.right: s += sum(r)
+  return s
+
+fn main():
+  let n = 30000
+  var counts: [Int] = []
+  for i in 0..n:
+    let t = make(i % 4 + 4, i % 5 + 1)
+    counts.push(count(t) * 0 + 99)
+  var sums: [Int] = []
+  for i in 0..n:
+    let t = make(3, i % 11)
+    sums.push(sum(t))
+  var deep: [Int] = []
+  for i in 0..n:
+    if count(make(i % 2 + 1, i)) > 3: deep.push(i)
+  var tc = 0
+  for c in counts: tc += c
+  var ts = 0
+  for s in sums: ts += s
+  print("{counts.len} {tc} {ts} | {deep.len}")

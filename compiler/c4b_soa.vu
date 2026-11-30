@@ -278,6 +278,9 @@ fn soa_fields_ok(var s: Soa, it: Node):
 # value, loop variables over a list of them): any use of one that the first pass didn't type (code
 # it generated another way) rules P out, as the rewrite would miss it.
 fn soa_pvars(var s: Soa, n: Node):
+  if n.k == "if" and n.op == "parmap":
+    soa_pvars(&s, n.kids[1])
+    return
   if n.k == "param" or n.k == "let":
     var t = n.ty + ""
     if n.k == "let" and t == "" and n.kids.len > 0: t = s.ety.get(n.kids[0].id, "")
@@ -287,6 +290,12 @@ fn soa_pvars(var s: Soa, n: Node):
   for k in n.kids: soa_pvars(&s, k)
 
 fn soa_check(var s: Soa, n: Node, ctx: Str, up: Node):
+  # (a parallel map, parmap_wrap in c1_front.vu: judged by its loop as written, which the first pass
+  # typed whichever form it compiled; soa_stmt keeps the parallel form only where the rewrite leaves
+  # that loop as it is)
+  if n.k == "if" and n.op == "parmap":
+    soa_check(&s, n.kids[1], "if", n)
+    return
   if n.k == "name" and n.name in s.pvars and not (n.id in s.ety): soa_mark(&s, s.pvars[n.name] + "")
   # a generic function made a value at a type with [P] in it (its instance isn't one of the copies)
   if n.k == "name" and n.name in s.generic and ctx != "callee":
@@ -485,6 +494,9 @@ fn soa_branchy(n: Node) -> Int:
 # Each loop's weight and the fields of each P it reads per element (a loop that pushes to a [P], as
 # one filling it, isn't counted).
 fn soa_loops(var s: Soa, n: Node, depth: Int):
+  if n.k == "if" and n.op == "parmap":
+    soa_loops(&s, n.kids[1], depth)
+    return
   var d = depth
   if n.k == "range" or n.k == "each" or n.k == "while":
     s.touch = {}
@@ -516,6 +528,9 @@ fn soa_all_fields(var s: Soa, p: Str):
   for f in copy_strs(s.flds[p]): s.touch[p + "|" + f] = 1
 
 fn soa_touch(var s: Soa, n: Node, var pushes: Bool):
+  if n.k == "if" and n.op == "parmap":
+    soa_touch(&s, n.kids[1], &pushes)
+    return
   if n.k == "return": return   # (runs once, not on every pass)
   if n.k == "each":
     let q = soa_of(s, n.kids[0])
@@ -691,6 +706,13 @@ fn soa_block(var s: Soa, var b: Node):
 
 fn soa_stmt(var s: Soa, st: Node, var out: [Node]):
   let ln = st.line
+  # a parallel map: kept when the rewrite leaves its loop as written alone, else that loop rewritten
+  if st.k == "if" and st.op == "parmap":
+    var fb = copy_node(st.kids[1])
+    soa_block(&s, &fb)
+    if soa_same(fb, st.kids[1]): out.push(copy_node(st))
+    else: move_nodes(&fb.kids, &out)
+    return
   # e.push(v), e.pop(), e.reserve(n), e.truncate(n)
   if st.k == "exprstmt" and st.kids[0].k == "call" and st.kids[0].kids[0].k == "field":
     let c = st.kids[0]
@@ -874,6 +896,13 @@ fn soa_expr(var s: Soa, n0: Node, ctx: Str) -> Node:
     let k = copy_node(n.kids[i])
     n.kids[i] = soa_expr(&s, k, "")
   return n
+
+# Whether a and b are the same code (ids aside).
+fn soa_same(a: Node, b: Node) -> Bool:
+  if a.k != b.k or a.name != b.name or a.name2 != b.name2 or a.op != b.op or a.v != b.v or a.ty != b.ty or a.ival != b.ival or a.flag != b.flag or a.flag2 != b.flag2 or a.kids.len != b.kids.len: return false
+  for i in 0..a.kids.len:
+    if not soa_same(a.kids[i], b.kids[i]): return false
+  return true
 
 # The split lists a par loop's body writes elements of (by name): e[i].f = v, e[i].f += v, e[i] = v.
 fn soa_par_written(s: Soa, n: Node, var out: [Str]):

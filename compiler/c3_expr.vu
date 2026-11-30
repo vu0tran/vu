@@ -1715,6 +1715,9 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.is_main = false
   g.src_line = e.line
   g.lam_names.push(e.name + "")
+  # (a par loop in the body reaches the captures through env: s_range passes it to the loop's function)
+  if caps.len > 0: g.lam_envs_ty.push("vu_env{num}")
+  else: g.lam_envs_ty.push("")
   let s_ffi = g.ffi_ck
   g.ffi_ck = 0
   push_scope(&g, false)
@@ -1798,6 +1801,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.is_main = s_main
   g.src_line = s_src
   g.lam_names.pop()
+  g.lam_envs_ty.pop()
   var head = "    (void)vu_envp;"
   if caps.len > 0: head = "    vu_env{num} *env = (vu_env{num} *)vu_envp;"
   g.lam_sigs[num] = "static " + ct(g, rett) + " vu_lam{num}(void *vu_envp" + cps + ")"

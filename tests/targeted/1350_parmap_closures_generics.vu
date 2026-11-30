@@ -1,0 +1,53 @@
+# attack: maps in places their variables live elsewhere: inside a nested function whose captures (a list, a number) the body reads and whose own list is the output; inside a generic function (instantiated for Int and Str); with the output a var parameter holding elements already; inside a method-call chain's callee; and a type with a push method of its own (not a list: the loop stays as written); every result checked against the Python model
+# expect: output 50000 1249975000 | 40000 40000 | 40003 7 | 20000 | 30000
+type Stack:
+  items: [Int]
+
+fn push(var s: Stack, v: Int):
+  s.items.push(v * 2)
+
+fn heavy(x: Int) -> Int:
+  var h = x
+  for k in 0..20:
+    h = (h * 31 + k) % 999983
+  return h
+
+fn keep[T](xs: [T], ok: [Bool]) -> [T]:
+  var out: [T] = []
+  for i in 0..xs.len:
+    if ok[i]: out.push(xs[i])
+  return out
+
+fn fill(var into: [Int], n: Int):
+  for i in 0..n: into.push(heavy(i) % 10)
+
+fn main():
+  let base: [Int] = [3, 4, 5]
+  let k = 7
+  fn mk(n: Int) -> [Int]:
+    var r: [Int] = []
+    for i in 0..n: r.push(i * 0 + heavy(i) * 0 + i + base[i % 3] * 0 + k * 0)
+    return r
+  let made = mk(50000)
+  var s = 0
+  for v in made: s += v
+  write("{made.len} {s} | ")
+  var xs: [Int] = []
+  var ss: [Str] = []
+  var ok: [Bool] = []
+  for i in 0..80000:
+    xs.push(i)
+    ss.push("s{i}")
+    ok.push(heavy(i) % 2 == 0 or true)
+  let ki = keep(xs, ok)
+  let ks = keep(ss, ok)
+  write("{ki.len / 2} {ks.len / 2} | ")
+  var into = [1, 2, 3]
+  fill(&into, 40000)
+  write("{into.len} {into[3] + into[4] * 0 + 7 - heavy(0) % 10} | ")
+  var st = Stack([])
+  for i in 0..20000: st.push(i)
+  write("{st.items.len} | ")
+  var tri: [Int] = []
+  for i in 0..30000: tri.push(heavy(i))
+  print("{tri.len}")

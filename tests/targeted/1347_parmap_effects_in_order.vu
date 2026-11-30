@@ -1,0 +1,77 @@
+# attack: loops of 30000 heavy passes that push onto a list from outside but also do something another pass could see, each of which must stay in order on one thread (vu check --checks says why for each): printing, a call of a function that prints, writing a variable from outside, reading the output's length, pushing onto a list that is also read, a break, a call of a function value, a method changing a struct from outside, a push onto a field, and a random draw; each writes or records in pass order, on one line
+# expect: output p0 p10000 p20000 q0 q10000 q20000 | 29999 | 30000 30000 | 15001 | 7 | 30000 | 30000 30000 | 30000 | 30000 | 30000
+type Counter:
+  n: Int
+
+fn bump(var c: Counter, amt: Int):
+  c.n += amt
+
+type Box:
+  items: [Int]
+
+fn heavy(x: Int) -> Int:
+  var h = x
+  for k in 0..30:
+    h = (h * 31 + k) % 999983
+  return h
+
+fn say(i: Int) -> Int:
+  if i % 10000 == 0: write("q{i} ")
+  return heavy(i)
+
+fn main():
+  let n = 30000
+  var a: [Int] = []
+  for i in 0..n:
+    if i % 10000 == 0: write("p{i} ")
+    a.push(heavy(i))
+  var b: [Int] = []
+  for i in 0..n: b.push(say(i))
+  write("| ")
+  var last = 0
+  var c: [Int] = []
+  for i in 0..n:
+    last = i
+    c.push(heavy(i))
+  write("{last} | ")
+  var d: [Int] = []
+  for i in 0..n: d.push(heavy(i) + d.len - d.len)
+  var e: [Int] = []
+  var e2: [Int] = []
+  for i in 0..n:
+    e.push(heavy(i))
+    e2.push(e.len)
+  write("{d.len} {e2[n - 1]} | ")
+  var f: [Int] = []
+  for i in 0..n:
+    if i > 15000: break
+    f.push(heavy(i))
+  write("{f.len} | ")
+  let g = fn(x: Int) => heavy(x) % 7
+  var gs: [Int] = []
+  for i in 0..n: gs.push(g(i))
+  var mx = 0
+  for v in gs: mx = max(mx, v)
+  write("{mx + 1} | ")
+  var cnt = Counter(0)
+  var hs: [Int] = []
+  for i in 0..n:
+    cnt.bump(1)
+    hs.push(heavy(i))
+  write("{cnt.n} | ")
+  var bx = Box([])
+  var ks: [Int] = []
+  for i in 0..n:
+    bx.items.push(heavy(i))
+    ks.push(i)
+  write("{bx.items.len} {ks.len} | ")
+  var rs: [Int] = []
+  for i in 0..n: rs.push(random_bytes(1).len + heavy(i) * 0)
+  write("{rs.len} | ")
+  var hs2: [Int] = []
+  for i in 0..n: hs2.push(heavy(i) + hs.len * 0)
+  write("{hs2.len} | ")
+  var hs3: [Int] = []
+  for x in hs:
+    hs3.push(x)
+  print("{hs3.len}")
