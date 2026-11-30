@@ -2365,6 +2365,7 @@ type G:
   file_caps: [Str] = []     # each file: "*" (the program), "std" or "pkgname:fs,net" (what a package may get)
   # loop versioning (s_range): see "loop versioning" in c4_stmt.vu
   plain_idx: {Int: Str} = {} # index node id -> its index in C, for reads and writes checked before the loop
+  tile_mute: Int = 0        # generating a nest's copy as written (tile_loop, c4c_tile.vu): not reordered again
   chase_fns: {Str: Node} = {}  # functions a loop may run several calls of at once (chase_prepare, c4_stmt.vu)
   chase_skip: {Int: Bool} = {} # range loops whose plain copy is being generated (chase_loop)
   call_subst: {Int: Str} = {}  # call node id -> the C value that stands for it (chase_loop's ring)
@@ -9709,6 +9710,8 @@ fn s_range(var g: G, n: Node) -> Bool:
   if chase_loop(&g, n): return false
   # (inserts into a big map fetched ahead: two copies, each made by s_range)
   if not g.ipf_on and ins_prefetch(&g, n): return false
+  # (a nest over lists of lists walked in the order of their rows, or in tiles: tile_loop, c4c_tile.vu)
+  if tile_loop(&g, n): return false
   let a = value(&g, n.kids[0], "Int")
   let b = value(&g, n.kids[1], "Int")
   open(&g, "{{")
@@ -14935,6 +14938,465 @@ fn soa_swap(var s: Soa, pr: Str, line: Int) -> Node:
   var es = soa_node(&s, "exprstmt", line)
   es.kids.push(c)
   return es
+# ============================================================================ loop nests reordered and tiled
+#
+# A perfect nest of two or three range loops whose body is one assignment to an element of a list of
+# lists or of a flat list (`c[i][j] += a[i][k] * b[k][j]`, `t[j][i] = a[i][j]`, `out[i * n + j] = ...`)
+# is generated, after one test before it, as a copy with no checks on any pass, in the order that
+# walks memory one row at a time; and a two-deep nest that can't be put in such an order (a transpose:
+# one side walks a column whatever the order) is walked in tiles of TILE_B x TILE_B elements, so the
+# rows a tile touches stay in the L1 cache. A nest whose order can't change (it reads other elements
+# of the list it assigns, as Floyd-Warshall does), or is already right, still gets the copy with no
+# checks, in its own order.
+#
+# Why reordering is allowed (what Vu knows that C and Rust compilers don't): two list variables never
+# share their elements, and the rows of a [[Float]] are distinct lists. So the only list the nest
+# changes is the one assigned, and only at the element the assignment names; if every other mention
+# of that list is the same element (c[i][j] += ...), passes that name different elements are
+# independent, and the passes that name the same element (matmul's k) keep their order in every order
+# the compiler picks (a nest has at most one counter that isn't in the assigned element's index, and
+# tiling only splits a counter's range into pieces taken in order). Each element's operations are the
+# same operations in the same order, so Float results are bit-identical. A flat list's element
+# xs[r * n + c] is a different one for each (r, c) when c stays within 0..n, which the test checks.
+#
+# Panics: the copy runs only when the test shows that no index of the nest can be out of range on any
+# pass (every row it reads or writes exists and is long enough; a flat list's largest index is under
+# its length), that no Int arithmetic in an index can overflow (each name in one, and each counter, is
+# within +-2^58), and nothing in the body can fail (Float arithmetic, min, max, abs and sqrt of Floats,
+# Int arithmetic that wraps, copies). Otherwise the nest runs as written, and stops at the same check
+# with the same message. Loop bounds are evaluated as the loops written would: the outer loop's first,
+# then (if it has a pass) the next one's.
+#
+# Tile size, measured on an M1 Max (128 KB L1 data cache on a performance core, 64 KB on an efficiency
+# core; bench/round4/tiling/NOTES.md): 32 x 32 elements of 8 bytes is 8 KB a list, 16 KB for a
+# transpose's two lists, inside every L1 the compiler targets (32 KB on most x86 cores). 8 and 16 were
+# as fast on some sizes and slower on others, 64 slower from 1,000 x 1,000 up.
+
+const TILE_B = 32       # tile edge, in elements
+const TILE_LIM = 288230376151711744  # 2^58: names and counters in an index within +-this can't overflow its sums
+
+type TAcc:
+  id, iid: Int     # the access (id) and, in a list of lists, its row L[r] (iid; -1 in a flat list)
+  list: Str
+  flat: Bool       # a flat list: L[r * N + c] (or L[c])
+  rv, cv: Int      # the counter in the row and the column part (its depth in the nest), or -1
+  rk, ck: Str      # the rest of each part (C, an __int128 sum of things that stay the same), "0" if none
+  nk: Str          # a flat list's N (C), "" if the index has no row part
+  key: Str         # equal for the same element on every pass
+  write: Bool
+  arith: [Int]     # the Int + - * nodes of the index (plain C operations in the copy)
+  steady: [Str]    # the C of the names in the index
+
+type TNest:
+  loops: [Node]    # outermost first
+  names: [Str]
+  accs: [TAcc]
+  body: Node       # the assignment
+  reorder: Bool    # the passes may run in any order that keeps the one counter outside the assigned element's index in order
+
+fn t_new_acc() -> TAcc:
+  return TAcc(0, -1, "", false, -1, -1, "0", "0", "", "", false, [], [])
+
+# The C for an Int name that stays the same through the nest (a variable or an Int const), or "".
+fn t_steady(g: G, name: Str, names: [Str]) -> Str:
+  if has_str(names, name): return ""
+  let v = lookup(g, name)
+  if v >= 0:
+    if g.vars[v].ty == "Int": return var_lv(g, v)
+    return ""
+  if name in g.consts and g.consts[name] == "Int": return "C_" + name
+  return ""
+
+fn find_str(xs: [Str], s: Str) -> Int:
+  for i in 0..xs.len:
+    if xs[i] == s: return i
+  return -1
+
+# A part of an index: at most one counter (added, once) plus names that stay the same and literals,
+# with + and -; in a flat list's index (prod true), also one product of such a part (with a counter)
+# and a factor that stays the same (the row part).
+fn t_part(g: G, e: Node, names: [Str], sign: Int, prod: Bool, var a: TAcc, var cv: Int, var parts: [Str], var terms: Int) -> Bool:
+  terms += 1
+  if terms > 8: return false
+  if e.k == "name":
+    let d = find_str(names, e.name)
+    if d >= 0:
+      if sign != 1 or cv >= 0: return false
+      cv = d
+      return true
+    let c = t_steady(g, e.name, names)
+    if c == "": return false
+    a.steady.push(c + "")
+    if sign == 1: parts.push("(__int128)" + c)
+    else: parts.push("-(__int128)" + c)
+    return true
+  if e.k == "int" and not e.big and e.ival <= VMAX_OFF:
+    if sign == 1: parts.push("(__int128){e.ival}")
+    else: parts.push("-(__int128){e.ival}")
+    return true
+  if e.k == "bin" and e.kids.len == 2 and (e.op == "+" or e.op == "-"):
+    a.arith.push(e.id)
+    if not t_part(g, e.kids[0], names, sign, prod, &a, &cv, &parts, &terms): return false
+    var s2 = sign
+    if e.op == "-": s2 = 0 - sign
+    return t_part(g, e.kids[1], names, s2, prod, &a, &cv, &parts, &terms)
+  if e.k == "bin" and e.kids.len == 2 and e.op == "*" and prod and sign == 1 and a.nk == "":
+    # r * N or N * r: N an Int literal or a name that stays the same
+    var fi = -1
+    for side in 0..2:
+      let f = e.kids[side]
+      if f.k == "int" and not f.big and f.ival <= VMAX_OFF: fi = side
+      elif f.k == "name" and t_steady(g, f.name, names) != "": fi = side
+    if fi < 0: return false
+    let f = e.kids[fi]
+    if f.k == "int": a.nk = "(__int128){f.ival}"
+    else:
+      let c = t_steady(g, f.name, names)
+      a.steady.push(c + "")
+      a.nk = "(__int128)" + c
+    a.arith.push(e.id)
+    var rv = -1
+    var rp: [Str] = []
+    var rt = 0
+    if not t_part(g, e.kids[1 - fi], names, 1, false, &a, &rv, &rp, &rt): return false
+    a.rv = rv
+    if rp.len > 0: a.rk = join(rp, " + ")
+    return true
+  return false
+
+# L[r][c] with L a [[Float]] or [[Int]] variable, or L[...] with L a [Float] or [Int]: its TAcc.
+fn t_acc(g: G, e: Node, names: [Str], write: Bool, var a: TAcc) -> Bool:
+  if e.k != "index" or e.kids.len != 2: return false
+  let base = e.kids[0]
+  var lname = ""
+  var flat = false
+  if base.k == "name":
+    lname = base.name + ""
+    flat = true
+  elif base.k == "index" and base.kids.len == 2 and base.kids[0].k == "name": lname = base.kids[0].name + ""
+  else: return false
+  if has_str(names, lname): return false
+  let v = lookup(g, lname)
+  if v < 0: return false
+  let ty = g.vars[v].ty
+  if flat:
+    if ty != "[Float]" and ty != "[Int]": return false
+  elif ty != "[[Float]]" and ty != "[[Int]]": return false
+  a.id = e.id
+  a.list = lname + ""
+  a.flat = flat
+  a.write = write
+  var cv = -1
+  var cp: [Str] = []
+  var ct = 0
+  if flat:
+    if not t_part(g, e.kids[1], names, 1, true, &a, &cv, &cp, &ct): return false
+  else:
+    a.iid = base.id
+    var rv = -1
+    var rp: [Str] = []
+    var rt = 0
+    if not t_part(g, base.kids[1], names, 1, false, &a, &rv, &rp, &rt): return false
+    a.rv = rv
+    if rp.len > 0: a.rk = join(rp, " + ")
+    if not t_part(g, e.kids[1], names, 1, false, &a, &cv, &cp, &ct): return false
+  a.cv = cv
+  if cp.len > 0: a.ck = join(cp, " + ")
+  a.key = lname + "|{a.rv}|" + a.rk + "|" + a.nk + "|{a.cv}|" + a.ck
+  return true
+
+# The right side of the assignment: only things that can't fail and don't change anything. Its type
+# (Float, Int or Bool), or "" if it isn't one of those.
+fn t_expr(g: G, e: Node, var t: TNest, depth: Int) -> Str:
+  if depth > 40: return ""
+  if e.k == "float": return "Float"
+  if e.k == "bool": return "Bool"
+  if e.k == "int":
+    if e.big: return ""
+    return "Int"
+  if e.k == "name":
+    if has_str(t.names, e.name): return ""
+    let v = lookup(g, e.name)
+    if v >= 0:
+      let ty = g.vars[v].ty
+      if ty == "Int" or ty == "Float" or ty == "Bool": return ty + ""
+      return ""
+    if e.name in g.consts and (g.consts[e.name] == "Int" or g.consts[e.name] == "Float"): return g.consts[e.name] + ""
+    return ""
+  if e.k == "index":
+    var a = t_new_acc()
+    if not t_acc(g, e, t.names, false, &a): return ""
+    let lt = g.vars[lookup(g, a.list)].ty + ""
+    let flat = a.iid < 0
+    t.accs.push(a)
+    if flat: return inner_of(lt)
+    return inner_of(inner_of(lt))
+  if e.k == "un" and e.op == "-" and e.kids.len == 1:
+    if t_expr(g, e.kids[0], &t, depth + 1) == "Float": return "Float"
+    return ""
+  if e.k == "bin" and e.kids.len == 2:
+    let a = t_expr(g, e.kids[0], &t, depth + 1)
+    if a == "": return ""
+    let b = t_expr(g, e.kids[1], &t, depth + 1)
+    if a != b: return ""
+    # (Float arithmetic never stops a program; Int arithmetic only when it wraps or works on bits)
+    if a == "Float" and (e.op == "+" or e.op == "-" or e.op == "*" or e.op == "/"): return "Float"
+    if a == "Int" and (e.op == "+%" or e.op == "-%" or e.op == "*%" or e.op == "&" or e.op == "|" or e.op == "^"): return "Int"
+    return ""
+  if e.k == "call" and e.kids.len >= 2 and e.kids[0].k == "name":
+    # min, max (of two), abs and sqrt of Floats: the built-ins (no local of that name hides them)
+    let f = e.kids[0].name
+    if lookup(g, f) >= 0: return ""
+    var na = 1
+    if f == "min" or f == "max": na = 2
+    elif f != "abs" and f != "sqrt": return ""
+    if e.kids.len != na + 1: return ""
+    for ai in 1..e.kids.len:
+      if e.kids[ai].k != "arg" or e.kids[ai].flag or e.kids[ai].kids.len != 1: return ""
+      if t_expr(g, e.kids[ai].kids[0], &t, depth + 1) != "Float": return ""
+    return "Float"
+  return ""
+
+# A loop bound the nest can evaluate once: Int literals, names that stay the same, xs.len, + and -.
+fn t_bound(g: G, e: Node, names: [Str], depth: Int) -> Bool:
+  if depth > 6: return false
+  if e.k == "int": return not e.big
+  if e.k == "name": return t_steady(g, e.name, names) != ""
+  if e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name":
+    if has_str(names, e.kids[0].name): return false
+    let v = lookup(g, e.kids[0].name)
+    return v >= 0 and tkind(g, g.vars[v].ty) == "list"
+  # xs[0].len, xs[r].len (r a name that stays the same): a row's length, which the nest can't change
+  # (evaluated where the loops written would evaluate it, so a missing row stops the program there)
+  if e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "index" and e.kids[0].kids.len == 2:
+    let row = e.kids[0]
+    if row.kids[0].k != "name" or has_str(names, row.kids[0].name): return false
+    let v = lookup(g, row.kids[0].name)
+    if v < 0 or tkind(g, g.vars[v].ty) != "list" or tkind(g, inner_of(g.vars[v].ty)) != "list": return false
+    let r = row.kids[1]
+    return (r.k == "int" and not r.big) or (r.k == "name" and t_steady(g, r.name, names) != "")
+  if e.k == "bin" and e.kids.len == 2 and (e.op == "+" or e.op == "-"):
+    return t_bound(g, e.kids[0], names, depth + 1) and t_bound(g, e.kids[1], names, depth + 1)
+  return false
+
+# The nest starting at n, if it is one this can generate: 2 or 3 range loops, one assignment.
+fn t_nest(g: G, n: Node, var t: TNest) -> Bool:
+  var cur = copy_node(n)
+  while true:
+    if cur.k != "range" or cur.flag or cur.flag2 or cur.is_par or cur.kids.len != 3: return false
+    if has_str(t.names, cur.name) or cur.name.startswith("$") or cur.name == "_": return false
+    # (bounds mentioning an outer counter: not rectangular)
+    if not t_bound(g, cur.kids[0], t.names, 0) or not t_bound(g, cur.kids[1], t.names, 0): return false
+    t.loops.push(copy_node(cur))
+    t.names.push(cur.name + "")
+    if cur.kids[2].kids.len != 1: return false
+    let s = copy_node(cur.kids[2].kids[0])
+    if s.k == "range":
+      if t.loops.len == 3: return false
+      cur = s
+    elif s.k == "assign":
+      t.body = s
+      break
+    else: return false
+  if t.loops.len < 2: return false
+  # (a bound can't name a counter declared inside it either)
+  for l in t.loops:
+    for nm in t.names:
+      if mentions_name(l.kids[0], nm) or mentions_name(l.kids[1], nm): return false
+  let s = copy_node(t.body)
+  var w = t_new_acc()
+  if not t_acc(g, s.kids[0], t.names, true, &w): return false
+  var et = inner_of(g.vars[lookup(g, w.list)].ty)
+  if not w.flat: et = inner_of(et)
+  if et == "Float":
+    if s.op != "=" and s.op != "+=" and s.op != "-=" and s.op != "*=" and s.op != "/=": return false
+  elif s.op != "=" and s.op != "+%=" and s.op != "-%=" and s.op != "*%=": return false
+  # Reordering: the element assigned is a different one on every pass but for one counter at most
+  # (its row and column parts each name a different counter, once), and the list is read only at that
+  # element.
+  t.reorder = w.rv >= 0 and w.cv >= 0 and w.rv != w.cv
+  let wl = w.list + ""
+  let wk = w.key + ""
+  t.accs.push(w)
+  if t_expr(g, s.kids[1], &t, 0) != et: return false
+  var other = false
+  for a in t.accs:
+    if a.list == wl and a.key != wk: other = true
+  if other: t.reorder = false
+  return true
+
+# How many accesses walk across rows (strided) and along a row (unit stride) when counter x is innermost.
+fn t_cost(t: TNest, x: Int) -> Int:
+  var strided = 0
+  var unit = 0
+  for a in t.accs:
+    if a.rv == x: strided += 1
+    elif a.cv == x: unit += 1
+  return strided * 64 - unit
+
+fn t_strided(t: TNest, x: Int) -> Int:
+  var s = 0
+  for a in t.accs:
+    if a.rv == x: s += 1
+  return s
+
+# The C of the range of one part of an index: [lo, hi] as __int128 expressions.
+fn t_lo(los: [Str], v: Int, k: Str) -> Str:
+  if v < 0: return "(" + k + ")"
+  return "((__int128)" + los[v] + " + " + k + ")"
+
+fn t_hi(his: [Str], v: Int, k: Str) -> Str:
+  if v < 0: return "(" + k + ")"
+  return "((__int128)" + his[v] + " - 1 + " + k + ")"
+
+# Generates the nest at n with no checks after one test (reordered or tiled when it can be), and as
+# written when the test fails: true when it did.
+fn tile_loop(var g: G, n: Node) -> Bool:
+  if g.tile_mute > 0 or g.spec or g.par_on or n.k != "range": return false
+  var t = TNest([], [], [], Node("", 0, 0, "", "", "", "", "", "", 0, -1, false, false, false, false, false, [], []), false)
+  if not t_nest(g, n, &t): return false
+  let d = t.loops.len
+  # the innermost counter: the fewest accesses across rows, then the most along a row; on a tie the
+  # assigned element's column (its stores along a row) when some access still crosses rows, then the
+  # loop as written
+  var best = d - 1
+  var tile = false
+  if t.reorder:
+    let wcv = t.accs[0].cv
+    var bc = t_cost(t, best)
+    let wc = t_cost(t, wcv)
+    if wc < bc or (wc == bc and t_strided(t, wcv) > 0):
+      best = wcv
+      bc = wc
+    for x in 0..d:
+      let c = t_cost(t, x)
+      if c < bc:
+        best = x
+        bc = c
+    tile = d == 2 and t_strided(t, best) > 0
+  var order: [Int] = []
+  for x in 0..d:
+    if x != best: order.push(x)
+  order.push(best)
+  var desc: [Str] = []
+  for x in order: desc.push(t.names[x] + "")
+  let before = snapshot(g)
+  let pushed = rep_enter(&g, n.line, "for " + n.name)
+  open(&g, "{{")
+  var los: [Str] = []
+  var his: [Str] = []
+  for x in 0..d:
+    los.push(tmp(&g))
+    his.push(tmp(&g))
+  var decl: [Str] = []
+  for x in 0..d: decl.push(los[x] + " = 0, " + his[x] + " = 0")
+  emit(&g, "int64_t " + join(decl, ", ") + ";")
+  let done = tmp(&g)
+  emit(&g, "bool " + done + " = 0;")
+  # ---- the bounds, as the loops written evaluate them (the inner loops' once here, as on the outer
+  # loop's first pass: not a check on every pass, for vu check --checks)
+  g.rep_mute += 1
+  for x in 0..d:
+    let a = value(&g, t.loops[x].kids[0], "Int")
+    let b = value(&g, t.loops[x].kids[1], "Int")
+    emit(&g, los[x] + " = " + a.code + "; " + his[x] + " = " + b.code + ";")
+    open(&g, "if (" + los[x] + " < " + his[x] + ") {{")
+  g.rep_mute -= 1
+  # ---- the test: every index in range on every pass, no overflow in one
+  let ok = tmp(&g)
+  let lim = "(__int128){TILE_LIM}"
+  var conds: [Str] = []
+  for x in 0..d: conds.push(los[x] + " >= -" + lim + " && " + his[x] + " <= " + lim)
+  var seen: {Str: Bool} = {}
+  for a in t.accs:
+    for c in a.steady:
+      if not (c in seen):
+        seen[c] = true
+        conds.push("(__int128)" + c + " >= -" + lim + " && (__int128)" + c + " <= " + lim)
+  emit(&g, "bool " + ok + " = " + join(conds, " && ") + ";")
+  for a in t.accs:
+    if a.key in seen: continue
+    seen[a.key] = true
+    let lv = var_lv(g, lookup(g, a.list))
+    let rlo = t_lo(los, a.rv, a.rk)
+    let rhi = t_hi(his, a.rv, a.rk)
+    let clo = t_lo(los, a.cv, a.ck)
+    let chi = t_hi(his, a.cv, a.ck)
+    if a.flat:
+      if a.nk == "":
+        emit(&g, "if (" + ok + " && !(" + clo + " >= 0 && " + chi + " < (__int128)(" + lv + ").len)) " + ok + " = 0;")
+      else:
+        # (rows r * N with r >= 0 and N >= 0; the element assigned, when the nest is reordered: its
+        # column part within 0..N, so each (r, c) names a different element)
+        var inrow = ""
+        if a.write and t.reorder: inrow = " && " + clo + " >= 0 && " + chi + " < " + a.nk
+        emit(&g, "if (" + ok + " && !(" + a.nk + " >= 0 && " + rlo + " >= 0 && " + rlo + " * " + a.nk + " + " + clo + " >= 0 && " + rhi + " * " + a.nk + " + " + chi + " < (__int128)(" + lv + ").len" + inrow + ")) " + ok + " = 0;")
+      continue
+    emit(&g, "if (" + ok + " && !(" + rlo + " >= 0 && " + rhi + " < (__int128)(" + lv + ").len && " + clo + " >= 0)) " + ok + " = 0;")
+    let r = tmp(&g)
+    emit(&g, "if (" + ok + ") for (int64_t " + r + " = (int64_t)" + rlo + "; " + r + " <= (int64_t)" + rhi + "; " + r + "++) if ((__int128)(" + lv + ").data[" + r + "].len <= " + chi + ") {{ " + ok + " = 0; break; }}")
+  open(&g, "if (" + ok + ") {{")
+  # ---- the nest, unchecked
+  var tlo: [Str] = []
+  var thi: [Str] = []
+  if tile:
+    for x in order:
+      let tt = tmp(&g)
+      let te = tmp(&g)
+      let lo = los[x]
+      let hi = his[x]
+      open(&g, "for (int64_t " + tt + " = " + lo + "; " + tt + " < " + hi + "; " + tt + " = (uint64_t)" + hi + " - (uint64_t)" + tt + " > {TILE_B} ? " + tt + " + {TILE_B} : " + hi + ") {{")
+      emit(&g, "int64_t " + te + " = (uint64_t)" + hi + " - (uint64_t)" + tt + " > {TILE_B} ? " + tt + " + {TILE_B} : " + hi + ";")
+      tlo.push(tt)
+      thi.push(te)
+  push_scope(&g, true)
+  g.loops.push(Loop([], [], false))
+  for oi in 0..order.len:
+    let x = order[oi]
+    let cn = var_cname(&g, t.names[x])
+    let lv_id = new_var(&g, t.names[x], "Int", cn, "loop", false, false, t.loops[x].line)
+    declare(&g, lv_id)
+    var lo = los[x]
+    var hi = his[x]
+    if tile:
+      lo = tlo[oi]
+      hi = thi[oi]
+    open(&g, "for (int64_t " + cn + " = " + lo + "; " + cn + " < " + hi + "; " + cn + "++) {{")
+  for a in t.accs:
+    g.plain_idx[a.id] = "*"
+    if a.iid >= 0: g.plain_idx[a.iid] = "*"
+    for id in a.arith: g.plain_idx[id] = "#"
+  let rm = g.rep_mute
+  g.rep_mute += 1
+  run_block(&g, t.loops[d - 1].kids[2])
+  g.rep_mute = rm
+  for a in t.accs:
+    g.plain_idx.remove(a.id)
+    if a.iid >= 0: g.plain_idx.remove(a.iid)
+    for id in a.arith: g.plain_idx.remove(id)
+  for _ in 0..order.len: close(&g)
+  g.loops.pop()
+  if tile:
+    for _ in 0..order.len: close(&g)
+  emit(&g, done + " = 1;")
+  close(&g)
+  for x in 0..d: close(&g)
+  restore(&g, before)
+  # ---- otherwise, the nest as written
+  open(&g, "if (!" + done + ") {{")
+  g.tile_mute += 1
+  g.rep_mute += 1
+  s_range(&g, n)
+  g.rep_mute -= 1
+  g.tile_mute -= 1
+  close(&g)
+  close(&g)
+  let tail = ", each element's operations in their order; indexes checked once before it (as written if one is out of range)"
+  if tile: rep_note(&g, "with the loop inside it: tiled {TILE_B} x {TILE_B}, in the order " + join(desc, ", ") + tail)
+  elif best != d - 1: rep_note(&g, "with the loops inside it: run in the order " + join(desc, ", ") + tail)
+  else: rep_note(&g, "with the loops inside it: in its own order" + tail)
+  rep_leave(&g, pushed)
+  return true
 # ============================================================================ functions and program
 
 # The C function behind an extern declaration, wrapped in Vu's calling convention: the Ffi argument is
@@ -17038,8 +17500,8 @@ fn copy_names(m: {Str: Str}) -> {Str: Str}:
   return out
 
 # links: the libraries extern blocks need; has_ext: whether the program has extern blocks at all.
-# versions: loops may be generated in several copies (see "loop versioning" in c4_stmt.vu); off
-# with VU_NO_VERSIONING=1, which tests use to compare the two.
+# versions: loops may be generated in several copies (see "loop versioning" in c4_stmt.vu, and
+# c4c_tile.vu's nests); off with VU_NO_VERSIONING=1, which tests use to compare the two.
 fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str, par_omp: Bool, memo: Str) -> Str:
   # Panic locations pack the line into 24 bits (the file into the rest).
   # (a final newline doesn't start another line)
@@ -17051,7 +17513,10 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps)
   var g = new_gen(ctx, &files)
   swap(&g.file_caps, &file_caps)
-  if not versions: g.vdepth = 1000   # (versioned() then makes one copy)
+  # (versioned() then makes one copy, and tile_loop none: c4c_tile.vu)
+  if not versions:
+    g.vdepth = 1000
+    g.tile_mute = 1000
   g.rep_on = check_report == "on"
   g.index_on = check_report == "index"
   g.ety_on = (soa and soa_any(items)) or check_report == "on"
@@ -17074,7 +17539,9 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       for f in g.files: files2.push(Ctx(f.path + "", copy_strs(f.lines), f.json))
       var g2 = new_gen(ctx, &files2)
       g2.file_caps = copy_strs(g.file_caps)
-      if not versions: g2.vdepth = 1000
+      if not versions:
+        g2.vdepth = 1000
+        g2.tile_mute = 1000
       memo_setup(&g2, memo)
       collect(&g2, items2)
       csrc = build(&g2, items2)

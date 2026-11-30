@@ -1,0 +1,38 @@
+# attack: an [[Int]] transpose-add with checked + (t[j][i] += a[i][j]) is left as written (it can stop the program, so the order of its passes stays) and stops at the overflow. Before it, wrapping +%= and a plain copy of Ints, which are tiled, give the elements the loops as written give
+# expect: panic integer overflow
+fn imat(r: Int, c: Int, v: Int) -> [[Int]]:
+  var m: [[Int]] = []
+  for i in 0..r:
+    var row: [Int] = []
+    for j in 0..c: row.push(v + i * c + j)
+    m.push(row)
+  return m
+
+fn wrap(var t: [[Int]], a: [[Int]], n: Int):
+  for i in 0..n:
+    for j in 0..n:
+      t[j][i] +%= a[i][j] *% 1000003
+
+fn copy(var t: [[Int]], a: [[Int]], n: Int):
+  for i in 0..n:
+    for j in 0..n:
+      t[j][i] = a[i][j]
+
+fn add(var t: [[Int]], a: [[Int]], n: Int):
+  for i in 0..n:
+    for j in 0..n:
+      t[j][i] += a[i][j]
+
+fn main():
+  let a = imat(40, 40, 9223372036854775807 - 2000)
+  var t = imat(40, 40, 0)
+  wrap(&t, a, 40)
+  var h = 0
+  for r in t:
+    for v in r: h = h *% 31 +% v
+  print("{h}")
+  copy(&t, a, 40)
+  print("{t[39][0]} {t[0][39]}")
+  var z = imat(40, 40, 0)
+  add(&z, a, 40)
+  print("not reached")

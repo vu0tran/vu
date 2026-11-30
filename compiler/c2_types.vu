@@ -271,6 +271,7 @@ type G:
   file_caps: [Str] = []     # each file: "*" (the program), "std" or "pkgname:fs,net" (what a package may get)
   # loop versioning (s_range): see "loop versioning" in c4_stmt.vu
   plain_idx: {Int: Str} = {} # index node id -> its index in C, for reads and writes checked before the loop
+  tile_mute: Int = 0        # generating a nest's copy as written (tile_loop, c4c_tile.vu): not reordered again
   chase_fns: {Str: Node} = {}  # functions a loop may run several calls of at once (chase_prepare, c4_stmt.vu)
   chase_skip: {Int: Bool} = {} # range loops whose plain copy is being generated (chase_loop)
   call_subst: {Int: Str} = {}  # call node id -> the C value that stands for it (chase_loop's ring)

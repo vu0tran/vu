@@ -1,0 +1,32 @@
+# Floyd-Warshall over [[Float]] of N x N (default 500): it reads other elements of the list it
+# changes (d[i][k], d[k][j]), so its loops are left as they are.
+fn fw(var d: [[Float]], n: Int):
+    for k in 0..n:
+        for i in 0..n:
+            for j in 0..n:
+                d[i][j] = min(d[i][j], d[i][k] + d[k][j])
+
+fn mat(n: Int, seed: Int) -> [[Float]]:
+    var m: [[Float]] = []
+    var x = seed
+    for i in 0..n:
+        var row: [Float] = []
+        for j in 0..n:
+            x = x *% 6364136223846793005 +% 1442695040888963407
+            row.push(float(((x >> 33) % 1000 + 1000) % 1000) / 7.0)
+        m.push(row)
+    return m
+
+fn main(os: Os):
+    var n = 500
+    if os.env("N") != "": n = int(os.env("N")) else 500
+    var reps = 1
+    if os.env("REPS") != "": reps = int(os.env("REPS")) else 1
+    var d = mat(n, 1)
+    let t0 = os.clock()
+    for _ in 0..reps: fw(&d, n)
+    eprint("loop {os.clock() - t0:.3} s")
+    var s = 0.0
+    for i in 0..n:
+        for j in 0..n: s += d[i][j] * float((i * 31 + j) % 17)
+    print("{s:.10}")

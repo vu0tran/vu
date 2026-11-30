@@ -1,0 +1,153 @@
+# attack: nests whose order matters, which must keep it: in place a[i][j] = a[j][i] + 1.0 (reads elements other passes write), a wavefront written column by column (a[i][j] from a[i - 1][j] and a[i][j - 1]), Floyd-Warshall with negative edges (each k's pass sees the ones before), a flat list whose rows overlap (w[i * 2 + j] += ... with j up to 2: two passes add to one element, in an order a reordered nest would change), and a read of the element being assigned (c[i][j] += c[i][j] * 0.5 + ..., which may be reordered)
+# expect: output 1 1 1 1 1 | 14565.285714 -109071.347536 -3295893764276770551365632.000000 -5425.428571 -37749098.305426
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn mat(r: Int, c: Int, seed: Int) -> [[Float]]:
+  var m: [[Float]] = []
+  var x = seed
+  for i in 0..r:
+    var row: [Float] = []
+    for j in 0..c:
+      x = lcg(x)
+      row.push(float((x >> 33) % 1000) / 7.0)
+    m.push(row)
+  return m
+
+fn flat(n: Int, seed: Int) -> [Float]:
+  var m: [Float] = []
+  var x = seed
+  for i in 0..n:
+    x = lcg(x)
+    m.push(float((x >> 33) % 1000) / 7.0)
+  return m
+
+fn same(a: [[Float]], b: [[Float]]) -> Int:
+  if a.len != b.len: return 0
+  for i in 0..a.len:
+    if a[i].len != b[i].len: return 0
+    for j in 0..a[i].len:
+      if a[i][j] != b[i][j]: return 0
+  return 1
+
+fn fsame(a: [Float], b: [Float]) -> Int:
+  if a.len != b.len: return 0
+  for i in 0..a.len:
+    if a[i] != b[i]: return 0
+  return 1
+
+fn csum(m: [[Float]]) -> Float:
+  var s = 0.0
+  for i in 0..m.len:
+    for j in 0..m[i].len: s += m[i][j] * float((i * 31 + j) % 17)
+  return s
+
+fn fsum(xs: [Float]) -> Float:
+  var s = 0.0
+  for k in 0..xs.len: s += xs[k] * float((k * 7) % 13)
+  return s
+
+fn swapadd(var a: [[Float]], n: Int):
+  for i in 0..n:
+    for j in 0..n:
+      a[i][j] = a[j][i] + 1.0
+
+fn swapadd_ref(var a: [[Float]], n: Int):
+  for i in 0..n:
+    for j in 0..n:
+      if true: a[i][j] = a[j][i] + 1.0
+
+fn wave(var a: [[Float]], n: Int):
+  for j in 1..n:
+    for i in 1..n:
+      a[i][j] = a[i - 1][j] * 0.5 + a[i][j - 1] * 0.5
+
+fn wave_ref(var a: [[Float]], n: Int):
+  for j in 1..n:
+    for i in 1..n:
+      if true: a[i][j] = a[i - 1][j] * 0.5 + a[i][j - 1] * 0.5
+
+fn fw(var d: [[Float]], n: Int):
+  for k in 0..n:
+    for i in 0..n:
+      for j in 0..n:
+        d[i][j] = min(d[i][j], d[i][k] + d[k][j])
+
+fn fw_ref(var d: [[Float]], n: Int):
+  for k in 0..n:
+    for i in 0..n:
+      for j in 0..n:
+        if true: d[i][j] = min(d[i][j], d[i][k] + d[k][j])
+
+fn overlap(var w: [Float], a: [[Float]], r: Int):
+  for j in 0..3:
+    for i in 0..r:
+      w[i * 2 + j] += a[j][i]
+
+fn overlap_ref(var w: [Float], a: [[Float]], r: Int):
+  for j in 0..3:
+    for i in 0..r:
+      if true: w[i * 2 + j] += a[j][i]
+
+fn selfread(a: [[Float]], var c: [[Float]], n: Int):
+  for i in 0..n:
+    for j in 0..n:
+      for k in 0..n:
+        c[i][j] += c[i][j] * 0.5 + a[k][i]
+
+fn selfread_ref(a: [[Float]], var c: [[Float]], n: Int):
+  for i in 0..n:
+    for j in 0..n:
+      for k in 0..n:
+        if true: c[i][j] += c[i][j] * 0.5 + a[k][i]
+
+fn main():
+  var oks: [Int] = []
+  var sums: [Str] = []
+  var a = mat(60, 60, 1)
+  var a2 = mat(60, 60, 1)
+  swapadd(&a, 60)
+  swapadd_ref(&a2, 60)
+  oks.push(same(a, a2))
+  sums.push("{csum(a):.6}")
+  var w = mat(50, 50, 2)
+  var w2 = mat(50, 50, 2)
+  wave(&w, 50)
+  wave_ref(&w2, 50)
+  oks.push(same(w, w2))
+  sums.push("{csum(w):.6}")
+  var d = mat(40, 40, 3)
+  for i in 0..40:
+    for j in 0..40: d[i][j] = d[i][j] / 10.0 + 13.0
+  var d2 = mat(40, 40, 3)
+  for i in 0..40:
+    for j in 0..40: d2[i][j] = d2[i][j] / 10.0 + 13.0
+  fw(&d, 40)
+  fw_ref(&d2, 40)
+  oks.push(same(d, d2))
+  sums.push("{csum(d):.6}")
+  var fl = flat(2 * 80 + 1, 4)
+  var fl2 = flat(2 * 80 + 1, 4)
+  let src = mat(3, 80, 5)
+  overlap(&fl, src, 80)
+  overlap_ref(&fl2, src, 80)
+  oks.push(fsame(fl, fl2))
+  sums.push("{fsum(fl):.6}")
+  let sa = mat(20, 20, 6)
+  var sc = mat(20, 20, 7)
+  var sc2 = mat(20, 20, 7)
+  for i in 0..20:
+    for j in 0..20:
+      sc[i][j] = sc[i][j] / 1000000.0
+      sc2[i][j] = sc2[i][j] / 1000000.0
+  selfread(sa, &sc, 20)
+  selfread_ref(sa, &sc2, 20)
+  oks.push(same(sc, sc2))
+  sums.push("{csum(sc):.6}")
+  var o = ""
+  for k in oks: o += "{k} "
+  var j = ""
+  for i in 0..sums.len:
+    if i > 0: j += " "
+    j += sums[i]
+  print(o + "| " + j)

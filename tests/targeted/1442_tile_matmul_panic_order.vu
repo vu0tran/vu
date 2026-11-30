@@ -1,0 +1,24 @@
+# attack: a matmul nest the compiler would run in the order i, k, j, with two rows too short: c[0] (3 of 9) and b[5] (2 of 9). Run as written (i, j, k) the first failing access is b[5][2] (j = 2, k = 5), before c[0][3]; in the order i, k, j it would be c[0][3]. The test before the nest must send it to the copy as written, which stops at b[5][2]
+# expect: panic index 2 out of bounds for a list of length 2
+fn mat(r: Int, c: Int, v: Float) -> [[Float]]:
+  var m: [[Float]] = []
+  for i in 0..r:
+    var row: [Float] = []
+    for j in 0..c: row.push(v + float(i * c + j))
+    m.push(row)
+  return m
+
+fn mm(a: [[Float]], b: [[Float]], var c: [[Float]], n: Int):
+  for i in 0..n:
+    for j in 0..n:
+      for k in 0..n:
+        c[i][j] += a[i][k] * b[k][j]
+
+fn main():
+  let a = mat(9, 9, 1.0)
+  var b = mat(9, 9, 2.0)
+  var c = mat(9, 9, 3.0)
+  b[5].truncate(2)
+  c[0].truncate(3)
+  mm(a, b, &c, 9)
+  print("not reached {c[1][1]}")

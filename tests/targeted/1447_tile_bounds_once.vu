@@ -1,0 +1,35 @@
+# attack: the bounds of a reordered nest are evaluated as the loops written would: an inner bound that would stop the program (a[0].len of an empty list, n - 1 with n the smallest Int) is never evaluated when the outer loop has no pass or the middle one has none, and evaluated once on the first outer pass otherwise (here the overflow in the middle loop's bound, after the outer loop's own bounds)
+# expect: panic integer overflow
+fn mat(r: Int, c: Int) -> [[Float]]:
+  var m: [[Float]] = []
+  for i in 0..r:
+    var row: [Float] = []
+    for j in 0..c: row.push(float(i * c + j))
+    m.push(row)
+  return m
+
+fn tr(a: [[Float]], var t: [[Float]], r: Int):
+  for i in 0..r:
+    for j in 0..a[0].len:
+      t[j][i] = a[i][j]
+
+fn mm(a: [[Float]], var c: [[Float]], lo: Int, n: Int, z: Int):
+  for i in lo..3:
+    for j in 0..z:
+      for k in 0..n - 1:
+        c[i][j] += a[i][k] * a[k][j]
+
+fn main():
+  let e: [[Float]] = []
+  var t = mat(3, 3)
+  tr(e, &t, 0)
+  let a = mat(3, 3)
+  tr(a, &t, 3)
+  print("{t[0][2]} {t[2][0]}")
+  var c = mat(3, 3)
+  mm(a, &c, 5, -9223372036854775807 - 1, 3)
+  mm(a, &c, 0, -9223372036854775807 - 1, 0)
+  mm(a, &c, 0, 3, 3)
+  print("{c[2][2]}")
+  mm(a, &c, 0, -9223372036854775807 - 1, 3)
+  print("not reached")

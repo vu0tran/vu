@@ -1,0 +1,22 @@
+# attack: a transpose the compiler would walk in 32 x 32 tiles (t[j][i] = a[i][j], 150 x 100), with a[10] one short (99 of 100) and t[40] five short (145 of 150). As written (i outer) the first failing access is a[10][99]; tiled (by j's tiles first) it would be t[40][145]. The test before the nest must send it to the copy as written
+# expect: panic index 99 out of bounds for a list of length 99
+fn mat(r: Int, c: Int, v: Float) -> [[Float]]:
+  var m: [[Float]] = []
+  for i in 0..r:
+    var row: [Float] = []
+    for j in 0..c: row.push(v + float(i * c + j))
+    m.push(row)
+  return m
+
+fn tr(a: [[Float]], var t: [[Float]], r: Int, c: Int):
+  for i in 0..r:
+    for j in 0..c:
+      t[j][i] = a[i][j]
+
+fn main():
+  var a = mat(150, 100, 1.0)
+  var t = mat(100, 150, 0.0)
+  a[10].truncate(99)
+  t[40].truncate(145)
+  tr(a, &t, 150, 100)
+  print("not reached {t[1][1]}")

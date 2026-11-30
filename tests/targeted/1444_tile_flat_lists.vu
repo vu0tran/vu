@@ -1,0 +1,138 @@
+# attack: nests over flat lists indexed r * n + c: a matmul (i, j, k run as i, k, j), a transpose (tiled), a 5-point stencil written column by column with (i - 1) * n + j and n * i + j - 1 forms (run row by row), a 2-D list scaled by a flat vector, and shapes past the tile edge: every element equal to the same nest run as written
+# expect: output 1 1 1 1 1 | 10708111.428571 -129413.285714 33846.071429 -4350437.183673 699.714286
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn flat(n: Int, seed: Int) -> [Float]:
+  var m: [Float] = []
+  var x = seed
+  for i in 0..n:
+    x = lcg(x)
+    m.push(float((x >> 33) % 1000) / 7.0)
+  return m
+
+fn mat(r: Int, c: Int, seed: Int) -> [[Float]]:
+  var m: [[Float]] = []
+  var x = seed
+  for i in 0..r:
+    var row: [Float] = []
+    for j in 0..c:
+      x = lcg(x)
+      row.push(float((x >> 33) % 1000) / 7.0)
+    m.push(row)
+  return m
+
+fn fsame(a: [Float], b: [Float]) -> Int:
+  if a.len != b.len: return 0
+  for i in 0..a.len:
+    if a[i] != b[i]: return 0
+  return 1
+
+fn same(a: [[Float]], b: [[Float]]) -> Int:
+  if a.len != b.len: return 0
+  for i in 0..a.len:
+    if a[i].len != b[i].len: return 0
+    for j in 0..a[i].len:
+      if a[i][j] != b[i][j]: return 0
+  return 1
+
+fn fsum(xs: [Float]) -> Float:
+  var s = 0.0
+  for k in 0..xs.len: s += xs[k] * float((k * 7) % 13)
+  return s
+
+fn csum(m: [[Float]]) -> Float:
+  var s = 0.0
+  for i in 0..m.len:
+    for j in 0..m[i].len: s += m[i][j] * float((i * 31 + j) % 17)
+  return s
+
+fn fmm(a: [Float], b: [Float], var c: [Float], n: Int, m: Int, p: Int):
+  for i in 0..n:
+    for j in 0..m:
+      for k in 0..p:
+        c[i * m + j] += a[i * p + k] * b[k * m + j]
+
+fn fmm_ref(a: [Float], b: [Float], var c: [Float], n: Int, m: Int, p: Int):
+  for i in 0..n:
+    for j in 0..m:
+      for k in 0..p:
+        if true: c[i * m + j] += a[i * p + k] * b[k * m + j]
+
+fn ftr(a: [Float], var t: [Float], r: Int, c: Int):
+  for i in 0..r:
+    for j in 0..c:
+      t[j * r + i] = a[i * c + j]
+
+fn ftr_ref(a: [Float], var t: [Float], r: Int, c: Int):
+  for i in 0..r:
+    for j in 0..c:
+      if true: t[j * r + i] = a[i * c + j]
+
+fn fst(a: [Float], var b: [Float], n: Int):
+  for j in 1..n - 1:
+    for i in 1..n - 1:
+      b[i * n + j] = (a[(i - 1) * n + j] + a[n * i + j - 1] + a[i * n + j + 1] + a[(i + 1) * n + j]) * 0.25
+
+fn fst_ref(a: [Float], var b: [Float], n: Int):
+  for j in 1..n - 1:
+    for i in 1..n - 1:
+      if true: b[i * n + j] = (a[(i - 1) * n + j] + a[n * i + j - 1] + a[i * n + j + 1] + a[(i + 1) * n + j]) * 0.25
+
+fn scale(var y: [[Float]], x: [Float], r: Int, c: Int):
+  for j in 0..c:
+    for i in 0..r:
+      y[i][j] *= x[j] - 70.0
+
+fn scale_ref(var y: [[Float]], x: [Float], r: Int, c: Int):
+  for j in 0..c:
+    for i in 0..r:
+      if true: y[i][j] *= x[j] - 70.0
+
+fn main():
+  var oks: [Int] = []
+  var sums: [Str] = []
+  let a = flat(37 * 41, 1)
+  let b = flat(41 * 45, 2)
+  var c = flat(37 * 45, 3)
+  var r = flat(37 * 45, 3)
+  fmm(a, b, &c, 37, 45, 41)
+  fmm_ref(a, b, &r, 37, 45, 41)
+  oks.push(fsame(c, r))
+  sums.push("{fsum(c):.6}")
+  let s = flat(150 * 130, 4)
+  var t = flat(150 * 130, 5)
+  var u = flat(150 * 130, 5)
+  ftr(s, &t, 150, 130)
+  ftr_ref(s, &u, 150, 130)
+  oks.push(fsame(t, u))
+  sums.push("{fsum(t):.6}")
+  let g = flat(70 * 70, 6)
+  var h = flat(70 * 70, 7)
+  var h2 = flat(70 * 70, 7)
+  fst(g, &h, 70)
+  fst_ref(g, &h2, 70)
+  oks.push(fsame(h, h2))
+  sums.push("{fsum(h):.6}")
+  var y = mat(40, 50, 8)
+  var y2 = mat(40, 50, 8)
+  let x = flat(50, 9)
+  scale(&y, x, 40, 50)
+  scale_ref(&y2, x, 40, 50)
+  oks.push(same(y, y2))
+  sums.push("{csum(y):.6}")
+  # (a flat transpose of one row: r = 1)
+  let s1 = flat(300, 10)
+  var t1 = flat(300, 11)
+  var u1 = flat(300, 11)
+  ftr(s1, &t1, 1, 300)
+  ftr_ref(s1, &u1, 1, 300)
+  oks.push(fsame(t1, u1))
+  sums.push("{fsum(t1):.6}")
+  var o = ""
+  for k in oks: o += "{k} "
+  var j = ""
+  for i in 0..sums.len:
+    if i > 0: j += " "
+    j += sums[i]
+  print(o + "| " + j)
