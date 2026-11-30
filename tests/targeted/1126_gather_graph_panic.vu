@@ -1,0 +1,40 @@
+# attack: a search over a 600,000-vertex graph fetched ahead in three stages, where the inner list of a vertex in the middle of the widest level holds a vertex past the end of dist: the third stage reads that inner list (a few passes before the loop gets there) and makes dist's address for the bad vertex without reading it, and the search must stop at that element with the usual message, after every vertex before it was searched
+# expect: panic index 600017 out of bounds for a list of length 600000
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn levels(adj: [[Int]], src: Int, var deep: Int) -> Int:
+  var dist = [-1] * adj.len
+  dist[src] = 0
+  var frontier: [Int] = [src]
+  var s = 0
+  var widest = 0
+  while frontier.len > 0:
+    if frontier.len > widest:
+      widest = frontier.len
+      deep = frontier[frontier.len / 2]
+    var next: [Int] = []
+    for v in frontier:
+      for w in adj[v]:
+        if dist[w] < 0:
+          dist[w] = dist[v] + 1
+          next.push(w)
+          s += 1
+    if next.len > 0: print("level {dist[next[0]]}: {next.len}")
+    frontier = next
+  return s
+
+fn main():
+  let n = 600000
+  var big: [[Int]] = []
+  var x = 29
+  for i in 0..n:
+    var es: [Int] = []
+    for j in 0..2:
+      x = lcg(x)
+      es.push(((x >> 33) % n + n) % n)
+    big.push(es)
+  var deep = 0
+  print("{levels(big, 1, &deep)}")
+  big[deep].push(n + 17)
+  print("{levels(big, 1, &deep)}")

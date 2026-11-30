@@ -1,0 +1,24 @@
+# attack: a sum gathered through an index list, fetched ahead and possibly run as a tried copy (its checks deferred to a flag): the sum overflows at pass 250,000 (an element near Int max), so the loop must stop there with the overflow message, not at a later out-of-range index (pass 400,000) and not with a wrong sum
+# expect: panic overflow
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn total(xs: [Int], idx: [Int]) -> Int:
+  var s = 0
+  for j in idx: s += xs[j]
+  return s
+
+fn main():
+  let n = 600000
+  var xs: [Int] = []
+  var idx: [Int] = []
+  var x = 13
+  for i in 0..n:
+    x = lcg(x)
+    xs.push((x >> 20) % 1000)
+    idx.push(((x >> 33) % n + n) % n)
+  print("{total(xs, idx)}")
+  xs[5] = 9223372036854775000
+  idx[250000] = 5
+  idx[400000] = n
+  print("{total(xs, idx)}")

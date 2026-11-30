@@ -1,0 +1,69 @@
+# attack: struct fields read through ids, fetched ahead: a list of structs kept as it is (a Str field) read at items[ids[i]].price and .stock in one body (two fields, two prefetches at their offsets) and as a whole element; the same struct without the Str field, which the struct-of-arrays rewrite splits (items.price[k]); edges whose dst field indexes a list of weights, both as each loops (the rewrite's unchecked reads) and as ws[es[i].dst] in a range loop over a list kept whole; ids out of order, repeated, and the last id of the list
+# expect: output 60138 200663 3080 6800 60138 200663 48096 48096 48096
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+type Item:
+  name: Str
+  price: Int
+  weight: Float
+  stock: Int
+
+type Flat:
+  price: Int
+  weight: Float
+  stock: Int
+
+type Edge:
+  src: Int
+  dst: Int
+
+type NEdge:
+  label: Str
+  src: Int
+  dst: Int
+
+fn main():
+  let n = 600000
+  var items: [Item] = []
+  var flats: [Flat] = []
+  var ids: [Int] = []
+  var es: [Edge] = []
+  var nes: [NEdge] = []
+  var ws: [Int] = []
+  var x = 17
+  for i in 0..n:
+    x = lcg(x)
+    items.push(Item("", (x >> 20) % 100, 0.5, (x >> 40) % 3))
+    flats.push(Flat((x >> 20) % 100, 0.5, (x >> 40) % 3))
+    ids.push(((x >> 33) % n + n) % n)
+    ws.push((x >> 30) % 211)
+  for i in 0..n:
+    x = lcg(x)
+    es.push(Edge(i, ((x >> 33) % n + n) % n))
+    nes.push(NEdge("", i, ((x >> 33) % n + n) % n))
+  ids[n - 1] = n - 1
+  ids[n - 2] = n - 1
+  var s = 0
+  var st = 0
+  var big = 0
+  var whole = 0
+  for k in ids:
+    s += items[k].price
+    if items[k].stock > 0: st += 1
+  for k in ids:
+    let it = items[k]
+    if it.price > 98: big += 1
+  for i in 0..n: whole += ids[i] % 100 * (items[ids[i]].stock + 1) % 10
+  var fs = 0
+  var fst = 0
+  for k in ids:
+    fs += flats[k].price
+    if flats[k].stock > 0: fst += 1
+  var ew = 0
+  for e in es: ew += ws[e.dst]
+  var nw = 0
+  for i in 0..nes.len: nw += ws[nes[i].dst]
+  var ew2 = 0
+  for i in 0..es.len: ew2 += ws[es[i].dst]
+  print("{s} {st} {big} {whole % 10007} {fs} {fst} {ew % 10000019} {nw} {ew2}")

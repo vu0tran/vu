@@ -1,0 +1,41 @@
+# items[ids[i]].field over a list of structs kept as they are (a Str field: not a struct of arrays):
+# N items (default 4M, 56 bytes each) read through N random ids, REPS times (default 3): a sum of
+# one field, and a count of the items over a threshold. The loop's time goes to stderr.
+type Item:
+    name: Str
+    price: Int
+    weight: Float
+    stock: Int
+    tag: Int
+
+fn total(items: [Item], ids: [Int]) -> Int:
+    var s = 0
+    for k in ids:
+        s +%= items[k].price
+    return s
+
+fn over(items: [Item], ids: [Int], t: Int) -> Int:
+    var c = 0
+    for k in ids:
+        if items[k].stock > t: c += 1
+    return c
+
+fn main(os: Os):
+    var n = 4000000
+    if os.env("N") != "": n = int(os.env("N")) else 4000000
+    var reps = 3
+    if os.env("REPS") != "": reps = int(os.env("REPS")) else 3
+    var items: [Item] = []
+    var ids: [Int] = []
+    var x = 12345
+    for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        items.push(Item("", x >> 40, 1.5, (x >> 20) & 1023, i * 3))
+        ids.push(((x >> 33) % n + n) % n)
+    let t0 = os.clock()
+    var s = 0
+    for _ in 0..reps:
+        s +%= total(items, ids)
+        s +%= over(items, ids, 511)
+    eprint("lookup loop {os.clock() - t0:.3} s")
+    print("{s}")

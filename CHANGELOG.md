@@ -5504,3 +5504,63 @@ one-pass ranges, ranges not from 0, the result read twice, a chase loop inside a
 Not handled: a call under a condition or and/or, two calls in a body, break/continue/return/? in the
 body, arguments that call functions, results that are lists, straight-line chains with no loop
 (`t3[t2[t1[k]]]`), lists in a struct the body changes, par loops.
+
+## Gathers fetched ahead (branch idea-gather)
+
+A loop that reads a list at an index it read from another list (`s += xs[idx[i]]`,
+`items[ids[i]].price`, `for w in adj[frontier[i]]:`) waits on a miss whose address the core learns
+only from the index's load. The compiler now prefetches each pass what the pass D ahead will read
+(gpf_plan in c4_stmt.vu; VU_GPF and `vu_gpf_l3` in rt/runtime.c): the index list's element D ahead
+(read only when it lies in the list), the element's address made as an integer, a prefetch, which
+never faults. In a list of lists three stages: the inner list's header 3D ahead, its first elements
+2D ahead, and what an inner loop over them reads at each (`seen[w]`) D ahead. The forms: xs and ys
+variables or struct fields of one, the index `ys[i]`, `ys[i].f` or a top-level let of one
+(each_as_range's `let x = xs[$x]`), the struct-of-arrays rewrite's `items.price[k]` too; the body
+names those lists only to read or write elements and lengths. The loop's checks, panics and their
+order are unchanged (the prefetches read only an index's element or an inner list's header, checked,
+as they are on that pass). A flag before the loop turns the prefetch on only for a list of 4 MB or
+more (a list of lists: 256 KB, counting a line an inner list). The distance: 64 passes for a small
+body, down to 32 for a big one; 8 apart for the stages of a breadth-first search. `vu check --checks`
+notes "reads of xs[...] fetched 64 passes ahead". Rust doesn't do this.
+
+Measured on the M1 Max (loaded, load 6-11), medians of 5 alternating runs, identical output, against
+origin/main and idiomatic Rust twins (bench/gather/NOTES.md has every table):
+
+| program | origin/main | this branch | Rust |
+|---|---|---|---|
+| g3: BFS, 4M vertices, 8 edges, 3 searches | 1.067 s, 3.86 G | 0.370 s (2.88x), 4.11 G | 1.134 s, 7.45 G |
+| g3: 16M vertices, 4 edges | 0.991 s | 0.411 s (2.41x) | |
+| g1h: xs[idx[i]] with 12 instructions of work, 16M | 0.145 s, 0.70 G | 0.067 s (2.16x), 0.79 G | 0.155 s |
+| g2: items[ids[i]].price / .stock, split struct, 8M | 0.167 s | 0.130 s (1.28x) | 0.230 s |
+| g2a: the same, structs kept whole (56 B), 4M | 0.113 s | 0.096 s (1.18x) | 0.109 s |
+| g1: s +%= xs[idx[i]], 16M | 0.070 s, 0.58 G | 0.068 s (1.03x), 0.68 G | 0.075 s |
+
+The plain sum (g1) gains nothing here: the M1's window already holds dozens of its passes' misses.
+With a body of any size, or an inner loop, it doesn't, and those gain 2-3x. Small lists (in cache,
+the flag off): g1, g1h, g2a at 50,000-100,000 elements the same instructions as origin/main (g2 6%
+fewer) and the same time; g3 at 1,000 vertices 0.082 s against 0.084 s; from 10,000 vertices on it
+prefetches, 1.23x, and 2.34x at 100,000. Written inline, the third stage's loop made the 1,000-vertex
+search 18% slower with the prefetch off (clang's layout of the outer loop); as a noinline function it
+costs nothing. Not measured on Linux or x86.
+
+Attack rounds. Round 1 (1120-1128, a run_cli.sh --checks check): sums, pushes in order, continue
+and a break partway, an index list whose last indices are out of range of xs but never reached (the
+prefetch read them), lists shorter than and around the distance, a list too small for the flag; an
+index out of range at pass 300,000 (the same panic); an overflow at pass 250,000 in a tried copy
+before an out-of-range index (the overflow's panic); struct fields kept whole and split, two fields of
+one element, whole elements, `for e in edges: ws[e.dst]` both ways; BFS over a graph with empty inner
+lists, seen as bits (VU_BITS=1) and bytes, a 600,000-vertex graph whose third stage runs; a vertex
+past the end of dist in the widest level (the same panic); lists changed in the loop (a scatter,
+idx's elements rewritten, xs replaced, pushed, idx popped, inner lists replaced and pushed, the lists'
+struct handed to a function: the last four not fetched ahead, every result right); four tasks and a par
+loop's inner range loop; generic [T], [Int?], [Float], [Byte], a list of lists in a var parameter's
+field with `for var w`, lists of lists of Strs and of split structs, a nested field (not a form). A
+counter on __builtin_prefetch confirmed the prefetches run (1.2M to 5.4M a test). Found: gcc warns
+"inline function given attribute noinline" on `vu_gpf_l3` (in every program, so the gate's C audit
+would have failed on Linux; Apple clang doesn't warn): now `static __attribute__((noinline, unused))`;
+my own test mistakes aside (a Python model that missed `for var w`'s writes), nothing else. Round 2
+(1129: an unordered sum, a push stored in place, an unrolled 0..10 loop, slice views as both lists,
+an inner loop reading the outer index, a while loop, a continue first; and every new test built with
+gcc 14 and VU_BITS=1): found nothing. All ten pass tests/try.sh (ASan/UBSan, same output, no C
+warnings); the 1005 targeted tests before them passed (`run_quick.sh ""`), and 102 gather, prefetch,
+tree, loop, range, soa, versioning and dense tests after the last change. Not run here: the full gate.

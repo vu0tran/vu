@@ -275,6 +275,7 @@ type G:
   chase_skip: {Int: Bool} = {} # range loops whose plain copy is being generated (chase_loop)
   call_subst: {Int: Str} = {}  # call node id -> the C value that stands for it (chase_loop's ring)
   pf_lets: {Int: Str} = {}  # let node id -> "list counter map...": after it, the maps' lookups of keys ahead are started (each_prefetch)
+  gpf_pre: {Int: Str} = {}  # statement id -> the C before it that fetches a loop's gathers ahead (gpf_plan)
   spec: Bool = false        # generating a tried copy: failures are recorded in *spec_flag, nothing stops
   spec_flag: Str = ""       # the C pointer to the flag
   vdepth: Int = 0           # versioned loops being generated, innermost last (copies double per level)

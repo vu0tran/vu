@@ -192,6 +192,7 @@ fn stmts(var g: G, b: Node) -> Bool:
     let outer = g.src_line
     g.src_line = st.line
     if not g.par_on: emit(&g, "VU_AT({st.line});")
+    if g.gpf_pre.len > 0 and st.id in g.gpf_pre: emit(&g, g.gpf_pre[st.id] + "")
     hoist_tries(&g, st)
     div = stmt(&g, st)
     if g.pf_lets.len > 0 and st.id in g.pf_lets:
@@ -1403,6 +1404,11 @@ fn s_range(var g: G, n: Node) -> Bool:
       emit(&g, "int64_t " + step + " = " + sc.code + ";")
       emit(&g, "if (" + step + " <= 0) vu_fail({n.line}, \"loop step must be positive, got %lld\", (long long)" + step + ");")
   let cn = var_cname(&g, n.name)
+  # (gathers through an index list, xs[idx[i]], fetched ahead: gpf_plan)
+  var gpf_at = -1
+  if not n.is_par and not n.flag and step == "1" and body.kids.len > 0:
+    gpf_plan(&g, n, cn)
+    if body.kids[0].id in g.gpf_pre: gpf_at = body.kids[0].id
   let before = snapshot(g)
   var frozen: [Int] = []
   if n.is_par:
@@ -1628,6 +1634,7 @@ fn s_range(var g: G, n: Node) -> Bool:
       div = versioned(&g, n, header, cn, ta, tb, step, before, &lp)
       close(&g)
     else: div = versioned(&g, n, header, cn, ta, tb, step, before, &lp)
+  if gpf_at >= 0: g.gpf_pre.remove(gpf_at)
   close(&g)
   let ends = ends_of(g, div, lp.cont)
   loop_check(&g, before, ends)
@@ -3342,6 +3349,8 @@ fn spec_clean(lines: [Str], from: Int) -> Int:
 
 fn spec_name_ok(tok: Str) -> Bool:
   if tok == "VU_UNROLL16": return true
+  # (gather prefetches, gpf_plan: they read only lists the loop reads, checked, and change nothing)
+  if tok.startswith("VU_GPF"): return true
   if tok.startswith("vu_vf") or tok == "vu_len" or tok == "vu_imin" or tok == "vu_imax" or tok == "vu_fmin" or tok == "vu_fmax": return true
   return tok.startswith("fn_") and tok.endswith("__vf")
 
@@ -4511,6 +4520,259 @@ fn emit_prefetch(var g: G, spec: Str):
       emit(&g, "vu_mpf_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", (" + xs + ").data, " + i + " + {PF_AHEAD}, " + n + ");")
       rep_note(&g, "lookups in " + ws[j] + " fetched {PF_AHEAD} keys ahead")
     j += 2
+
+# ---- gathers fetched ahead
+# A loop that reads a list at an index it read from another list (s += xs[idx[i]], items[ids[i]].price,
+# a graph's adj[frontier[i]]) waits on a cache miss whose address the core learns only from the
+# index's own load. An out-of-order core overlaps a few such passes by itself, but not past a body
+# of any size or an inner loop: then each pass waits for its miss. Every such index is known ahead,
+# though: idx[i + D] is in the list already. So each pass starts fetching the element the pass D
+# ahead will read (VU_GPF in rt/runtime.c): xs.data + idx[i + D], made as an integer and handed to a
+# prefetch, which never faults. In a list of lists, the inner list's header is a miss of its own and
+# its elements another, so the pass fetches adj[frontier[i + 3D]]'s header, the first elements of
+# adj[frontier[i + 2D]] (whose header is in cache by then), and, for an inner loop over them that
+# reads seen[w], the seen elements of up to 8 of adj[frontier[i + D]]'s (whose elements are).
+#
+# Nothing the loop does changes: the prefetches read only an index list's element (when it lies in
+# the list) and a list's header (when the index lies in its list of lists), all as they are on that
+# pass, and nothing they compute is used. Checks, panics and their order are the loop's own. The
+# lists must be variables or their struct fields that the body names only to read or write elements
+# and read lengths (no method, no call, no assignment of the whole), so the lists are the same on
+# every pass; the index forms are ys[i], ys[i].f (i the counter, f an Int field), or a name bound to
+# one of those by a let at the top of the body (each_as_range's `let x = xs[$x]`), and x.f.
+#
+# Small lists lose: a list in cache gains nothing, and the prefetch costs a few instructions a pass
+# (15-20% on a 100,000-element gather on M1). So a flag set before the loop says whether the list
+# takes at least VU_GPF_BYTES (4 MB; a list of lists VU_GPF_LBYTES, 256 KB, counting a line for each
+# inner list); a pass prefetches only when it is set. Measured: bench/gather/NOTES.md.
+const GPF_SITES = 4
+
+type GPlan:
+  xs: [Str]      # each site: the list read (C)
+  ix: [Str]      # the index it's read at, C with #AT# for the counter's value
+  off: [Str]     # the offset of the field read in the element ("0")
+  kind: [Int]    # 0: an element, 1: a [Bool] kept as bits, 2: a list in a list of lists
+  what: [Str]    # the list as written (for vu check --checks)
+  zs: [Str]      # kind 2: a list an inner loop over the inner list reads at each element ("" if none)
+  zbits: [Bool]  # ... kept as bits
+
+# Whether e is a variable or a chain of struct fields from one (xs, p.xs, a.b.xs)
+fn gpf_chain(e: Node) -> Bool:
+  if e.k == "name": return true
+  return e.k == "field" and e.kids.len == 1 and gpf_chain(e.kids[0])
+
+# The C of such a chain ("" when it isn't one through structs), and its type
+fn gpf_path(g: G, e: Node) -> Str:
+  if e.k == "name":
+    let v = lookup(g, e.name)
+    if v < 0: return ""
+    return var_lv(g, v)
+  if e.k == "field" and e.kids.len == 1:
+    let b = gpf_path(g, e.kids[0])
+    if b == "" or tkind(g, gpf_ty(g, e.kids[0])) != "struct": return ""
+    return b + "." + cf(e.name)
+  return ""
+
+fn gpf_ty(g: G, e: Node) -> Str:
+  if e.k == "name":
+    let v = lookup(g, e.name)
+    if v < 0: return ""
+    return g.vars[v].ty + ""
+  if e.k == "field" and e.kids.len == 1:
+    let bt = gpf_ty(g, e.kids[0])
+    if bt == "" or tkind(g, bt) != "struct": return ""
+    return struct_field(g, bt, e.name)
+  return ""
+
+# The names e uses other than as a list whose elements it reads or writes or whose length it reads
+# (bad); a body with a closure, a nested function, a task, a match or a select gives up (stop)
+fn gpf_uses(e: Node, var bad: {Str: Bool}, var stop: Bool):
+  let k = e.k
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "match" or k == "select" or (k == "range" and e.is_par):
+    stop = true
+    return
+  if (k == "index" or k == "uindex") and e.kids.len == 2 and gpf_chain(e.kids[0]):
+    gpf_uses(e.kids[1], &bad, &stop)
+    return
+  if k == "field" and e.name == "len" and e.kids.len == 1 and gpf_chain(e.kids[0]): return
+  if k == "call" and e.kids.len > 0 and e.kids[0].k == "field":
+    let rn = root_name_node(e.kids[0].kids[0])
+    if rn != "": bad[rn] = true
+  if k == "name": bad[e.name] = true
+  for x in e.kids: gpf_uses(x, &bad, &stop)
+
+# How many times each name is declared in e
+fn gpf_decls(e: Node, var d: {Str: Int}):
+  let k = e.k
+  if k == "let" or k == "range" or k == "each" or (k == "if" and e.flag2): d[e.name] = d.get(e.name, 0) + 1
+  if k == "each" and e.name2 != "": d[e.name2] = d.get(e.name2, 0) + 1
+  for x in e.kids: gpf_decls(x, &d)
+
+# ys[i] (or the unchecked read the struct-of-arrays rewrite makes), i the counter
+fn gpf_row(e: Node, cnt: Str) -> Bool:
+  return (e.k == "index" or e.k == "uindex") and e.kids.len == 2 and e.kids[1].k == "name" and e.kids[1].name == cnt and gpf_chain(e.kids[0])
+
+# The C reading index e D passes ahead (#AT# for the counter's value then), "" if e isn't one of the
+# forms: ys[i] of a [Int], ys[i].f of a list of structs with an Int field f, a let's name for one
+fn gpf_ix(g: G, e: Node, cnt: Str, lets: {Str: Node}, bad: {Str: Bool}) -> Str:
+  if e.k == "name" and e.name in lets: return gpf_ix(g, lets[e.name], cnt, lets, bad)
+  if gpf_row(e, cnt):
+    let y = e.kids[0]
+    if root_name_node(y) in bad: return ""
+    let yc = gpf_path(g, y)
+    let yt = gpf_ty(g, y)
+    if yc == "" or tkind(g, yt) != "list" or inner_of(yt) != "Int": return ""
+    return "VU_GPF_IX(" + yc + ", #AT#)"
+  if e.k == "field" and e.kids.len == 1:
+    let b = e.kids[0]
+    if b.k == "name" and b.name in lets: return gpf_ixf(g, lets[b.name], e.name, cnt, bad)
+    return gpf_ixf(g, b, e.name, cnt, bad)
+  return ""
+
+fn gpf_ixf(g: G, b: Node, f: Str, cnt: Str, bad: {Str: Bool}) -> Str:
+  if not gpf_row(b, cnt): return ""
+  let y = b.kids[0]
+  if root_name_node(y) in bad: return ""
+  let yc = gpf_path(g, y)
+  let yt = gpf_ty(g, y)
+  if yc == "" or tkind(g, yt) != "list": return ""
+  let et = inner_of(yt)
+  if tkind(g, et) != "struct" or struct_field(g, et, f) != "Int": return ""
+  return "VU_GPF_IXF(" + yc + ", #AT#, " + cf(f) + ")"
+
+# xs[e] (ix) as a site, if it is one: its number in p, or -1
+fn gpf_site(g: G, ix: Node, fld: Str, cnt: Str, lets: {Str: Node}, bad: {Str: Bool}, var p: GPlan) -> Int:
+  if ix.kids.len != 2: return -1
+  let x = ix.kids[0]
+  if not gpf_chain(x) or root_name_node(x) in bad: return -1
+  let t = gpf_ix(g, ix.kids[1], cnt, lets, bad)
+  if t == "": return -1
+  let xc = gpf_path(g, x)
+  let xt = gpf_ty(g, x)
+  if xc == "" or tkind(g, xt) != "list": return -1
+  let et = inner_of(xt)
+  var kind = 0
+  var off = "0"
+  if x.k == "name" and g.vars[lookup(g, x.name)].bits: kind = 1
+  elif tkind(g, et) == "list": kind = 2
+  elif fld != "" and tkind(g, et) == "struct" and struct_field(g, et, fld) != "": off = "VU_GPF_OFF(" + xc + ", " + cf(fld) + ")"
+  for i in 0..p.xs.len:
+    if p.xs[i] == xc and p.ix[i] == t and p.off[i] == off: return i
+  if p.xs.len >= GPF_SITES: return -1
+  p.xs.push(xc)
+  p.ix.push(t)
+  p.off.push(off)
+  p.kind.push(kind)
+  p.what.push(node_desc(x))
+  p.zs.push("")
+  p.zbits.push(false)
+  return p.xs.len - 1
+
+# The sites in e (fld: the field read of the element, when e is the base of one)
+fn gpf_walk(g: G, e: Node, fld: Str, cnt: Str, lets: {Str: Node}, bad: {Str: Bool}, d: {Str: Int}, var p: GPlan):
+  if e.k == "each" and e.kids.len == 2 and e.kids[0].k == "index":
+    let s = gpf_site(g, e.kids[0], "", cnt, lets, bad, &p)
+    if s < 0: gpf_walk(g, e.kids[0], "", cnt, lets, bad, d, &p)
+    elif p.kind[s] == 2 and p.zs[s] == "" and d.get(e.name, 0) == 1:
+      # (an inner loop over the inner list, reading zs[w] for its elements w: those fetched too)
+      let it = inner_of(inner_of(gpf_ty(g, e.kids[0].kids[0])))
+      if it == "Int": gpf_inner(g, e.kids[1], e.name, bad, &p, s)
+    gpf_walk(g, e.kids[1], "", cnt, lets, bad, d, &p)
+    return
+  if e.k == "field" and e.kids.len == 1 and e.kids[0].k == "index":
+    if gpf_site(g, e.kids[0], e.name, cnt, lets, bad, &p) >= 0: return
+  if e.k == "index":
+    if gpf_site(g, e, "", cnt, lets, bad, &p) >= 0: return
+  for x in e.kids: gpf_walk(g, x, "", cnt, lets, bad, d, &p)
+
+# the first zs[w] in an inner loop's body e (w its variable), as site s's third stage
+fn gpf_inner(g: G, e: Node, w: Str, bad: {Str: Bool}, var p: GPlan, s: Int):
+  if p.zs[s] != "": return
+  if e.k == "index" and e.kids.len == 2 and e.kids[1].k == "name" and e.kids[1].name == w and gpf_chain(e.kids[0]) and not (root_name_node(e.kids[0]) in bad):
+    let zc = gpf_path(g, e.kids[0])
+    let zt = gpf_ty(g, e.kids[0])
+    if zc != "" and tkind(g, zt) == "list":
+      p.zs[s] = zc
+      p.zbits[s] = e.kids[0].k == "name" and g.vars[lookup(g, e.kids[0].name)].bits
+      return
+  for x in e.kids: gpf_inner(g, x, w, bad, &p, s)
+
+# A pass's work, roughly: nodes, an inner loop's counted 8 times
+fn gpf_cost(e: Node) -> Int:
+  var c = 1
+  for x in e.kids:
+    c += gpf_cost(x)
+    if c > 4096: return 4096
+  if e.k == "each" or e.k == "while" or e.k == "range": c = c * 8
+  if c > 4096: return 4096
+  return c
+
+# Before range loop n (counter cn, step 1) is generated: its gathers' flags, and the prefetches its
+# first statement is preceded by (g.gpf_pre)
+fn gpf_plan(var g: G, n: Node, cn: Str):
+  let body = n.kids[n.kids.len - 1]
+  if body.kids.len == 0: return
+  var bad: {Str: Bool} = {}
+  var stop = false
+  gpf_uses(body, &bad, &stop)
+  if stop: return
+  var d: {Str: Int} = {}
+  gpf_decls(body, &d)
+  var lets: {Str: Node} = {}
+  for st in body.kids:
+    if st.k == "let" and not st.flag and st.kids.len == 1 and d.get(st.name, 0) == 1 and gpf_row(st.kids[0], n.name) and not (root_name_node(st.kids[0].kids[0]) in bad):
+      lets[st.name] = copy_node(st.kids[0])
+  var p = GPlan([], [], [], [], [], [], [])
+  gpf_walk(g, body, "", n.name, lets, bad, d, &p)
+  if p.xs.len == 0: return
+  # The distance: a miss (about 100 ns) over a pass's time, which grows with the body (cost, about
+  # its nodes). Measured on M1 (bench/gather/NOTES.md): a small body wants 64 (32 lost 7%, 16 33%,
+  # 128 no better), a body of 50 to 200 instructions anything from 16 to 128; so 64 down to 32. A
+  # list of lists' stages: 8 apart for a breadth-first search (cost about 190: 4 lost 7%, 2 40%,
+  # 16 5%), more for a smaller body. An element bigger than a line gets a prefetch for each field
+  # read (gpf_site); with two such fields no distance from 16 to 128 gained (g2w.vu), so the
+  # element's size doesn't change the distance.
+  let cost = gpf_cost(body)
+  let dist = max(32, min(64, 4096 / cost))
+  # (a list of lists: three stages, each this far apart)
+  let dl = max(4, min(16, 1536 / cost))
+  var flags: {Str: Str} = {}
+  var out: [Str] = []
+  for i in 0..p.xs.len:
+    let xc = p.xs[i]
+    let kind = p.kind[i]
+    let key = "{kind} " + xc
+    if not (key in flags):
+      let f = tmp(&g)
+      var big = "VU_GPF_BIG("
+      if kind == 1: big = "VU_GPF_BIGB("
+      if kind == 2: big = "VU_GPF_BIGL("
+      emit(&g, "bool " + f + " = " + big + xc + ");")
+      flags[key] = f
+    let f = flags[key] + ""
+    if kind == 0:
+      out.push("if (" + f + ") VU_GPF(" + xc + ", " + p.ix[i].replace("#AT#", cn + " + VU_GPF_D({dist})") + ", " + p.off[i] + ");")
+      rep_note(&g, "reads of " + p.what[i] + "[...] fetched {dist} passes ahead")
+    elif kind == 1:
+      out.push("if (" + f + ") VU_GPF_B(" + xc + ", " + p.ix[i].replace("#AT#", cn + " + VU_GPF_D({dist})") + ");")
+      rep_note(&g, "reads of " + p.what[i] + "[...] fetched {dist} passes ahead")
+    else:
+      var s = "if (" + f + ") {{ VU_GPF(" + xc + ", " + p.ix[i].replace("#AT#", cn + " + 3 * VU_GPF_DL({dl})") + ", 0); VU_GPF_L(" + xc + ", " + p.ix[i].replace("#AT#", cn + " + 2 * VU_GPF_DL({dl})") + ");"
+      if p.zs[i] != "":
+        let zc = p.zs[i]
+        let zkey = "z " + zc
+        if not (zkey in flags):
+          let zf = tmp(&g)
+          var zbig = "VU_GPF_BIG("
+          if p.zbits[i]: zbig = "VU_GPF_BIGB("
+          emit(&g, "bool " + zf + " = " + zbig + zc + ");")
+          flags[zkey] = zf
+        var l3 = "VU_GPF_L3("
+        if p.zbits[i]: l3 = "VU_GPF_L3B("
+        s += " if (" + flags[zkey] + ") " + l3 + xc + ", " + p.ix[i].replace("#AT#", cn + " + VU_GPF_DL({dl})") + ", " + zc + ");"
+      out.push(s + " }}")
+      rep_note(&g, "lists in " + p.what[i] + " fetched {dl}, {2 * dl} and {3 * dl} passes ahead")
+  g.gpf_pre[body.kids[0].id] = join(out, " ")
 
 # whether e uses name
 fn names_node(e: Node, name: Str) -> Bool:

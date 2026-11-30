@@ -1,0 +1,81 @@
+# attack: loops over adjacency lists, fetched ahead (inner lists' headers 3 stages ahead, their first elements 2, what the inner loop reads at them 1): breadth-first searches over a 5,000-vertex graph whose lists are 0 to 12 long (empty ones included) with seen flags kept as bits or bytes, a frontier with repeated vertices, and a 600,000-vertex graph whose inner loop reads dist[w] (an Int list over 4 MB: the third stage runs) and relaxes it; then the sums over neighbours in a range loop, and an inner loop that breaks early
+# expect: output 4992 28687 478384 8638622 18426 1200000 3855 502165
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn bfs(adj: [[Int]], src: Int) -> Int:
+  var seen = [false] * adj.len
+  var frontier: [Int] = [src]
+  seen[src] = true
+  var total = 0
+  var level = 0
+  var reached = 1
+  while frontier.len > 0:
+    var next: [Int] = []
+    for v in frontier:
+      for w in adj[v]:
+        if not seen[w]:
+          seen[w] = true
+          next.push(w)
+    level += 1
+    total += level * next.len
+    reached += next.len
+    frontier = next
+  return reached * 100000 + total
+
+fn levels(adj: [[Int]], src: Int) -> Int:
+  var dist = [-1] * adj.len
+  dist[src] = 0
+  var frontier: [Int] = [src]
+  var s = 0
+  while frontier.len > 0:
+    var next: [Int] = []
+    for v in frontier:
+      for w in adj[v]:
+        if dist[w] < 0:
+          dist[w] = dist[v] + 1
+          next.push(w)
+    frontier = next
+  var reached = 0
+  for d in dist:
+    if d >= 0:
+      reached += 1
+      s += d
+  return reached * 100000000 + s
+
+fn main():
+  var x = 19
+  var adj: [[Int]] = []
+  for i in 0..5000:
+    x = lcg(x)
+    var es: [Int] = []
+    for j in 0..((x >> 40) % 13 + 13) % 13:
+      x = lcg(x)
+      es.push(((x >> 33) % 5000 + 5000) % 5000)
+    adj.push(es)
+  let b1 = bfs(adj, 0)
+  var rep: [Int] = []
+  for i in 0..3000: rep.push(i % 7)
+  var cnt = 0
+  for v in rep:
+    for w in adj[v]: cnt += w % 3
+  var big: [[Int]] = []
+  let n = 600000
+  for i in 0..n:
+    var es: [Int] = []
+    for j in 0..2:
+      x = lcg(x)
+      es.push(((x >> 33) % n + n) % n)
+    big.push(es)
+  let l2 = levels(big, 1)
+  var nb = 0
+  for i in 0..n: nb += big[i].len + big[i][0] % 2 * 0
+  var early = 0
+  for v in rep:
+    for w in adj[v]:
+      early += 1
+      if w > 2500: break
+  var s5 = 0
+  for i in 0..5000:
+    for w in adj[i]: s5 += w
+  print("{b1 / 100000} {b1 % 100000} {l2 / 100000000} {l2 % 100000000 / 1} {cnt} {nb} {early} {s5 % 1000003}")

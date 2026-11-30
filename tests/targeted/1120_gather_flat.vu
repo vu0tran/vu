@@ -1,0 +1,46 @@
+# attack: gathers through an index list, fetched ahead (xs of 600,000 Ints, 4.8 MB: prefetching): a sum, the values pushed in order with continue and a break partway, an index list whose last 100 indices are out of range of xs but never reached (a break before them, while the prefetch already read them), index lists shorter than, as long as and just past the distance ahead (and empty), a range loop over part of the list with xs[idx[i]] written directly, and a gather into a 4,000-element list (too small: not fetched ahead)
+# expect: output 499456 -50035803 400000 20287 1000 -46192 -7977278 1649752
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn main():
+  let n = 600000
+  var xs: [Int] = []
+  var idx: [Int] = []
+  var x = 7
+  for i in 0..n:
+    x = lcg(x)
+    xs.push((x >> 20) % 1000)
+    idx.push(((x >> 33) % n + n) % n)
+  var s = 0
+  for j in idx: s += xs[j]
+  var out: [Int] = []
+  for j in idx:
+    if xs[j] % 7 == 0: continue
+    out.push(xs[j])
+    if out.len == 400000: break
+  var h = 0
+  for v in out: h = (h * 31 + v) % 1000000007
+  var idx2: [Int] = []
+  for i in 0..1000: idx2.push(idx[i])
+  for i in 0..100: idx2.push(n + 5 + i * 1000003)
+  var s2 = 0
+  var c2 = 0
+  for j in idx2:
+    if j >= n: break
+    s2 += xs[j]
+    c2 += 1
+  var tails = 0
+  for m in [0, 1, 31, 32, 33, 63, 64, 65, 129]:
+    var ks: [Int] = []
+    for i in 0..m: ks.push(idx[i * 3])
+    for j in ks: tails += xs[j]
+  var s3 = 0
+  for i in 100..200000: s3 += xs[idx[i]] * (i % 3) * (i % 1000)
+  var small: [Int] = []
+  for i in 0..4000: small.push(i * i % 977)
+  var sidx: [Int] = []
+  for i in 0..n: sidx.push(idx[i] % 4000)
+  var s4 = 0
+  for j in sidx: s4 += small[j] % 7
+  print("{s} {h} {out.len} {s2} {c2} {tails} {s3} {s4}")
