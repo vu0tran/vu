@@ -273,6 +273,7 @@ type G:
   plain_idx: {Int: Str} = {} # index node id -> its index in C, for reads and writes checked before the loop
   tree_fns: {Str: Node} = {}  # searches down a tree a loop may run 16 at a time (tree_prepare, c4_stmt.vu)
   pf_lets: {Int: Str} = {}  # let node id -> "list counter map...": after it, the maps' lookups of keys ahead are started (each_prefetch)
+  gpf_pre: {Int: Str} = {}  # statement id -> the C before it that fetches a loop's gathers ahead (gpf_plan)
   spec: Bool = false        # generating a tried copy: failures are recorded in *spec_flag, nothing stops
   spec_flag: Str = ""       # the C pointer to the flag
   vdepth: Int = 0           # versioned loops being generated, innermost last (copies double per level)

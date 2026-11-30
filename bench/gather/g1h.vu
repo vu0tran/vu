@@ -1,0 +1,31 @@
+# xs[idx[i]] with work on each value: a list of N Ints (default 16M, 128 MB) read through a list of N
+# random indices, each value mixed (two rounds of a 64-bit finalizer) and summed. The loop's time
+# goes to stderr.
+fn total(xs: [Int], idx: [Int]) -> Int:
+    var s = 0
+    for j in idx:
+        var h = xs[j]
+        h = (h ^ (h >>> 29)) *% -4658895280553007687
+        h = (h ^ (h >>> 32)) *% -7723592293110705685
+        h = (h ^ (h >>> 29)) *% -4658895280553007687
+        h = (h ^ (h >>> 32)) *% -7723592293110705685
+        s +%= h
+    return s
+
+fn main(os: Os):
+    var n = 16000000
+    if os.env("N") != "": n = int(os.env("N")) else 16000000
+    var reps = 1
+    if os.env("REPS") != "": reps = int(os.env("REPS")) else 1
+    var xs: [Int] = []
+    var idx: [Int] = []
+    var x = 12345
+    for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        xs.push(x >> 7)
+        idx.push(((x >> 33) % n + n) % n)
+    let t0 = os.clock()
+    var s = 0
+    for _ in 0..reps: s +%= total(xs, idx)
+    eprint("lookup loop {os.clock() - t0:.3} s")
+    print("{s}")

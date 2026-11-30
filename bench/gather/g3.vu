@@ -1,0 +1,42 @@
+# Breadth-first search over adjacency lists: a random graph of N vertices (default 4M), each with D
+# edges to random vertices (default 8), searched level by level from REPS starting vertices
+# (default 3). Prints the vertices reached and the sum of their levels; the searches' time goes
+# to stderr.
+fn bfs(adj: [[Int]], src: Int) -> Int:
+    var seen = [false] * adj.len
+    var frontier: [Int] = [src]
+    seen[src] = true
+    var total = 0
+    var level = 0
+    while frontier.len > 0:
+        var next: [Int] = []
+        for v in frontier:
+            for w in adj[v]:
+                if not seen[w]:
+                    seen[w] = true
+                    next.push(w)
+        level += 1
+        total += level * next.len + next.len
+        frontier = next
+    return total
+
+fn main(os: Os):
+    var n = 4000000
+    if os.env("N") != "": n = int(os.env("N")) else 4000000
+    var d = 8
+    if os.env("D") != "": d = int(os.env("D")) else 8
+    var reps = 3
+    if os.env("REPS") != "": reps = int(os.env("REPS")) else 3
+    var adj: [[Int]] = []
+    var x = 12345
+    for i in 0..n:
+        var es: [Int] = []
+        for j in 0..d:
+            x = x *% 6364136223846793005 +% 1442695040888963407
+            es.push(((x >> 33) % n + n) % n)
+        adj.push(es)
+    let t0 = os.clock()
+    var s = 0
+    for r in 0..reps: s += bfs(adj, r * 7919 % n)
+    eprint("lookup loop {os.clock() - t0:.3} s")
+    print("{s}")

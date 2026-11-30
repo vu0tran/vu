@@ -843,6 +843,60 @@ static inline bool vu_vf_bits_get(const vu_bits *b, int64_t i, uint64_t *f) {
     return in ? VU_BITS_GET(*b, i) : false;
 }
 static void vu_bits_free(vu_bits *b) { free(b->data); b->data = NULL; }
+/* Gather prefetch (gpf_plan in c4_stmt.vu): a loop that reads xs[idx[i]] starts fetching, on each
+   pass, the element xs[idx[i + D]] will read. VU_GPF_IX reads idx's element D passes ahead only when
+   it lies in idx (else 0); the element's address is made as an integer and never read, and a
+   prefetch never faults, so nothing here can fail or change what the loop does. VU_GPF_L also reads
+   the header of a list in a list of lists (when the index lies in it), to fetch its first elements;
+   VU_GPF_L3 reads up to 8 of them, to fetch what zs[w] will read for each. A list smaller than
+   VU_GPF_BYTES (a list of lists: VU_GPF_LBYTES, counting a line for each inner list) is mostly in
+   cache, and its loops don't prefetch (bench/gather/NOTES.md). */
+#ifndef VU_GPF_BYTES
+#define VU_GPF_BYTES ((uint64_t)4 << 20)
+#endif
+#ifndef VU_GPF_LBYTES
+#define VU_GPF_LBYTES ((uint64_t)256 << 10)
+#endif
+/* (the distances, chosen by the compiler; VU_CDEFS="VU_GPF_DFIX=32 VU_GPF_DLFIX=8" fixes them, to tune) */
+#ifdef VU_GPF_DFIX
+#define VU_GPF_D(d) (VU_GPF_DFIX)
+#else
+#define VU_GPF_D(d) (d)
+#endif
+#ifdef VU_GPF_DLFIX
+#define VU_GPF_DL(d) (VU_GPF_DLFIX)
+#else
+#define VU_GPF_DL(d) (d)
+#endif
+#define VU_GPF_BIG(l) ((uint64_t)(l).len * sizeof(*(l).data) >= VU_GPF_BYTES)
+#define VU_GPF_BIGL(l) ((uint64_t)(l).len * (sizeof(*(l).data) + 64) >= VU_GPF_LBYTES)
+#ifdef VU_BITS
+#define VU_GPF_BIGB(b) ((uint64_t)(b).len / 8 >= VU_GPF_BYTES)
+#define VU_GPF_B(b, j) __builtin_prefetch((const void *)((uintptr_t)(b).data + ((uintptr_t)(j) >> 6) * 8))
+#else
+#define VU_GPF_BIGB(b) ((uint64_t)(b).len >= VU_GPF_BYTES)
+#define VU_GPF_B(b, j) __builtin_prefetch((const void *)((uintptr_t)(b).data + (uintptr_t)(j)))
+#endif
+#define VU_GPF_IX(l, i) ((uint64_t)(i) < (uint64_t)(l).len ? (l).data[(uint64_t)(i)] : 0)
+#define VU_GPF_IXF(l, i, f) ((uint64_t)(i) < (uint64_t)(l).len ? (l).data[(uint64_t)(i)].f : 0)
+#define VU_GPF(l, j, off) __builtin_prefetch((const void *)((uintptr_t)(l).data + (uintptr_t)(j) * sizeof(*(l).data) + (off)))
+#define VU_GPF_OFF(l, f) __builtin_offsetof(__typeof__(*(l).data), f)
+#define VU_GPF_L(l, j) do { uint64_t vu_j_ = (uint64_t)(j); if (vu_j_ < (uint64_t)(l).len) __builtin_prefetch((const void *)(l).data[vu_j_].data); } while (0)
+/* (a function of its own: written inline, the loop in the body made a small graph's search 18% slower
+   with the prefetches off, bench/gather/NOTES.md; inner lists of Ints, whose header is vu_gpf_hdr) */
+typedef struct { const int64_t *data; int64_t len, cap; } vu_gpf_hdr;
+static inline __attribute__((noinline)) void vu_gpf_l3(const void *ls, int64_t n, uint64_t j, const void *z, int sh, size_t sz) {
+    if (j >= (uint64_t)n) return;
+    const vu_gpf_hdr *h = (const vu_gpf_hdr *)ls + j;
+    int64_t m = h->len < 8 ? h->len : 8;
+    for (int64_t q = 0; q < m; q++) __builtin_prefetch((const void *)((uintptr_t)z + ((uintptr_t)h->data[q] >> sh) * sz));
+}
+#define VU_GPF_L3(l, j, z) vu_gpf_l3((l).data, (l).len, (uint64_t)(j), (z).data, 0, sizeof(*(z).data))
+#ifdef VU_BITS
+#define VU_GPF_L3B(l, j, b) vu_gpf_l3((l).data, (l).len, (uint64_t)(j), (b).data, 6, 8)
+#else
+#define VU_GPF_L3B(l, j, b) vu_gpf_l3((l).data, (l).len, (uint64_t)(j), (b).data, 0, 1)
+#endif
 /* A boxing copy's node (box_variants in the compiler): taken first, or with malloc only at the return. */
 #ifdef VU_MALLOC
 #define VU_SLOT_EARLY(X) NULL
