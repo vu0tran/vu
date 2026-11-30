@@ -186,19 +186,22 @@ static inline void vu_mpf_@@M@@(const @@M@@ *m, const @@KC@@ *ks, int64_t j, int
    computation 16 passes ahead, and starts fetching where that key's insert will write. The map grows
    as the loop runs, so the copy that does so is chosen before the loop when the map is big or the
    loop's passes could make it big (vu_mpf_grow: a table of twice as many buckets as keys at least
-   VU_PF_BYTES), and each call looks at the table's size again (vu_mpfw). Only hints: the inserts are
+   VU_IPF_BYTES, 8 MB on M1, vu_tune), and each call looks at the table's size again (vu_mpfw). Only hints: the inserts are
    the plain loop's, in its order, so a table rebuilt between the fetch and the insert, or a key
    repeated within 16 passes, change nothing but which fetches were useful. */
+#ifndef VU_IPF_BYTES
+#define VU_IPF_BYTES vu_tune(VU_T_IPF)
+#endif
 static inline bool vu_mpf_grow_@@M@@(const @@M@@ *m, int64_t trips) {
     uint64_t t = trips > 0 ? (uint64_t)trips : 0;
-    return (uint64_t)m->nidx * sizeof(ME_@@M@@) >= (uint64_t)VU_PF_BYTES || (uint64_t)m->live + t >= (uint64_t)VU_PF_BYTES / (2 * sizeof(ME_@@M@@));
+    return (uint64_t)m->nidx * sizeof(ME_@@M@@) >= (uint64_t)VU_IPF_BYTES || (uint64_t)m->live + t >= (uint64_t)VU_IPF_BYTES / (2 * sizeof(ME_@@M@@));
 }
 /* (whether to fetch for m now, tested first on every pass, so that a map that stays small pays one
-   comparison a pass: a hashed table of at least VU_PF_BYTES. Not the dense layouts: an insert there is
+   comparison a pass: a hashed table of at least VU_IPF_BYTES. Not the dense layouts: an insert there is
    one miss at an address the key gives, which the core already overlaps with the next passes'; fetching
    ahead made a loop of 10M random inserts into 1M dense keys 0.063 s to 0.050 from a list, but 0.040 to
    0.048 from a stepped variable, bench/interleave/ins_small.vu) */
-static inline bool vu_mpf_on_@@M@@(const @@M@@ *m) { return !(m->dmode & 1) && (uint64_t)m->nidx * sizeof(ME_@@M@@) >= (uint64_t)VU_PF_BYTES; }
+static inline bool vu_mpf_on_@@M@@(const @@M@@ *m) { return !(m->dmode & 1) && (uint64_t)m->nidx * sizeof(ME_@@M@@) >= (uint64_t)VU_IPF_BYTES; }
 /* (m hashed, vu_mpf_on) */
 static inline void vu_mpfw_@@M@@(const @@M@@ *m, int64_t k) {
     int64_t nidx = m->nidx;

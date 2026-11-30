@@ -1,0 +1,68 @@
+# attack: searches down trees of 50 to 400,000 nodes, run several at a time (chase_loop) once the first 64 searches took VU_CHASE_HOPS links each (23 on M1, fewer for a machine with a smaller cache: vu_tune), counted and with each result summed: the same counts and sums whichever copy each tree runs
+# expect: output 50:50000:30323989708583855 3000:50000:27238445258284533 40000:50000:27480744284609933 120000:50000:27453789421256771 400000:50000:27465565915982871
+type Node:
+  key: Int
+  left, right: Node?
+
+fn has(t: Node?, key: Int) -> Bool:
+  if n = t:
+    if key < n.key: return has(n.left, key)
+    elif key > n.key: return has(n.right, key)
+    else: return true
+  return false
+
+fn key_or(t: Node?, key: Int) -> Int:
+  if n = t:
+    if key < n.key: return key_or(n.left, key)
+    elif key > n.key: return key_or(n.right, key)
+    else: return n.key
+  return -1
+
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn build(ks: [Int], lo: Int, hi: Int, var seed: Int) -> Node?:
+  if lo >= hi: return nil
+  seed = lcg(seed)
+  let m = lo + (seed >>> 33) % (hi - lo)
+  let l = build(ks, lo, m, &seed)
+  let r = build(ks, m + 1, hi, &seed)
+  return Node(ks[m], l, r)
+
+fn count(root: Node?, qs: [Int]) -> Int:
+  var hits = 0
+  for k in qs:
+    if has(root, k): hits += 1
+  return hits
+
+fn ksum(root: Node?, qs: [Int]) -> Int:
+  var s = 0
+  for k in qs:
+    s += key_or(root, k)
+  return s
+
+fn main():
+  var res = ""
+  for n in [50, 3000, 40000, 120000, 400000]:
+    var x = n
+    var raw: [Int] = []
+    for _ in 0..n:
+      x = lcg(x)
+      raw.push(x >>> 24)
+    raw.sort()
+    var ks: [Int] = []
+    for i in 0..raw.len:
+      if i == 0 or raw[i] != raw[i - 1]: ks.push(raw[i])
+    var seed = 777
+    let root = build(ks, 0, ks.len, &seed)
+    var qs: [Int] = []
+    var y = n + 1
+    for i in 0..100000:
+      y = lcg(y)
+      if i % 2 == 0:
+        qs.push(ks[(y >>> 33) % ks.len])
+      else:
+        qs.push(y >>> 24)
+    if res != "": res += " "
+    res += "{ks.len}:{count(root, qs)}:{ksum(root, qs)}"
+  print(res)

@@ -1,0 +1,24 @@
+# attack: m[k] of a missing key at pass 100,000 of a lookup loop over a map of 150,000 keys (about 4 MB: under M1's 8 MB threshold, over the one vu_tune gives a machine with a 2 MB L2, so the two run different copies of the loop), the body printing every 40,000th pass: the same lines, then the same panic, everywhere
+# expect: panic key not found
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn total(m: {Int: Int}, ks: [Int]) -> Int:
+  var s = 0
+  var c = 0
+  for k in ks:
+    s += m[k]
+    c += 1
+    if c % 40000 == 0: print("{c} {s}")
+  return s
+
+fn main():
+  var m: {Int: Int} = {}
+  var ks: [Int] = []
+  var x = 3
+  for i in 0..150000:
+    x = lcg(x)
+    m[x >> 22] = i % 1000
+    ks.push(x >> 22)
+  ks[100000] = -1
+  print("not reached {total(m, ks)}")
