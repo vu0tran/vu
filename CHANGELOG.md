@@ -6807,11 +6807,16 @@ rows (3-5% slower than main, its section), left as it is.
 timed out compiling on Linux (narrow lists' loop copies: std/data.vu's count_distinct went from 839
 lines of C to 7,503, the test's C from 23K lines to 81K, 3.5 s to 24 s with --san here). Narrow
 lists' copies are now capped at NL_FN_COPIES (32) a function: 50K lines, 9.4 s; graph.vu, sort.vu
-and sum.vu make the same code as before (graph 5.00 G instructions, 1.68 s). Not fixed:
+and sum.vu make the same code as before (graph 5.00 G instructions, 1.68 s; a cap of 16 or 8 cost graph
+17% more instructions and 2.1-2.4 s, and left 1081 at 40-42K lines: the rest is narrow lists' function
+copies and accessors). CI's second run (with the cap) still timed 1081 out on x86 Linux. Not fixed:
 1309_lix_copies (index-search's own test) takes clang -O3 with the sanitizers 30 s here (31 s with
 origin/main's compiler too: loop strength reduction and GVN), past the 60 s limit on CI's macOS; and
 1342_parmap_panic_first exits 1 instead of 101 under Linux's LeakSanitizer (what a failed chunk on
-the pool had allocated isn't freed, as par-map's section says).
+the pool had allocated isn't freed, as par-map's section says), and 1345 likewise on ARM Linux. New
+here, on ARM Linux only (both runs): 1208_strpf_data_blocks times out (20 s) in its --san-pool run; its
+4,095-4,097-pass map building Strs (line 29) is a parallel map; on this Mac it runs in 0.7 s in that
+mode, as with origin/main's compiler (0.8 s). Not investigated further.
 
 Tests: all 1189 targeted tests (9 new here: 1520-1528), run_cli.sh (but `build --static`),
 tests/run_tile.sh (100), tests/run_tune.sh over the prefetch, chase, gather, insert, tune, narrow and
