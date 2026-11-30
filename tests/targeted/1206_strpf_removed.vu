@@ -1,0 +1,41 @@
+# attack: a big map with removed entries (keys of length -1 and dead key bytes) under the stages: lookups of removed keys (an entry number pointing at a removed entry), then a loop that adds keys to it, whose inserts reindex it partway (the removed entries dropped and the live ones renumbered, and the keys' chunks copied when most of their bytes are dead), so entry numbers the stages kept from before are stale; insertion order and values checked through a running hash, against Python
+# expect: output 100000 200000 14999850000 | 323810 223810 525185014 | 99999 0
+fn hits(m: {Str: Int}, ps: [Str]) -> [Int]:
+  var c = 0
+  var miss = 0
+  var s = 0
+  for k in ps:
+    if k in m:
+      c += 1
+      s += m[k]
+    else: miss += 1
+  return [c, miss, s]
+
+fn add_all(var m: {Str: Int}, ps: [Str]):
+  for k in ps:
+    m[k] = m.get(k, 0) + 1
+
+fn main():
+  var m: {Str: Int} = {}
+  for i in 0..300000: m["key-{i}"] = i
+  for i in 0..300000:
+    if i % 3 != 0: m.remove("key-{i}")
+  var ps: [Str] = []
+  for i in 0..300000: ps.push("key-{i}")
+  let h = hits(m, ps)
+  var qs: [Str] = []
+  for i in 0..300000: qs.push("key-{(i * 7) % 400000}")
+  add_all(&m, qs)
+  var oh = 0
+  var n = 0
+  for k, v in m:
+    oh = (oh * 31 + v * 3 + k.len) % 1000000007
+    n += 1
+  var gone: [Str] = []
+  for i in 0..300000:
+    if i % 3 == 1: gone.push("key-{i}")
+  var m2: {Str: Int} = {}
+  for i in 0..300000: m2["key-{i}"] = i
+  for w in gone: m2.remove(w)
+  let h2 = hits(m2, gone)
+  print("{h[0]} {h[1]} {h[2]} | {n} {m.len - 100000} {oh} | {h2[1] - 1} {h2[0]}")

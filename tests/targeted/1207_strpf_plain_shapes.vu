@@ -1,0 +1,73 @@
+# attack: Str-key loops that must stay as they were (and still be right): the map also read another way in the body (m.len), removed from (m.remove(k)), handed to a function, looked up inside a closure, a loop inside another loop, for var k, and a list that's a field
+# expect: output 125000 600000 | 100000 | 125000 | 125000 | 1498500 | 125000 | 125000 2
+type Box:
+  keys: [Str]
+
+fn with_len(m: {Str: Int}, ps: [Str]) -> [Int]:
+  var c = 0
+  var t = 0
+  for k in ps:
+    if k in m: c += 1
+    t += m.len / 1000 - 248
+  return [c, t]
+
+fn removing(var m: {Str: Int}, ps: [Str]) -> Int:
+  var c = 0
+  for k in ps:
+    if m.remove(k): c += 1
+  return c
+
+fn look(m: {Str: Int}, k: Str) -> Bool:
+  return k in m
+
+fn passed(m: {Str: Int}, ps: [Str]) -> Int:
+  var c = 0
+  for k in ps:
+    if look(m, k): c += 1
+  return c
+
+fn closure(m: {Str: Int}, ps: [Str]) -> Int:
+  var c = 0
+  for k in ps:
+    let f = fn(x: Str) -> Bool => x in m
+    if f(k): c += 1
+  return c
+
+fn nested(m: {Str: Int}, groups: [[Str]]) -> Int:
+  var s = 0
+  for g in groups:
+    for k in g:
+      s += m.get(k, 0)
+  return s
+
+fn vars(m: {Str: Int}, var ps: [Str]) -> Int:
+  var c = 0
+  for var k in ps:
+    if k in m: c += 1
+    k = k + "!"
+  return c
+
+fn field(m: {Str: Int}, b: Box) -> Int:
+  var c = 0
+  for k in b.keys:
+    if k in m: c += 1
+  return c
+
+fn main():
+  var m: {Str: Int} = {}
+  for i in 0..250000: m["k{i}"] = i
+  var ps: [Str] = []
+  for i in 0..300000: ps.push("k{i * 2}")
+  let a = with_len(m, ps)
+  var m2: {Str: Int} = {}
+  for i in 0..200000: m2["k{i}"] = i
+  let r = removing(&m2, ps)
+  var groups: [[Str]] = []
+  for i in 0..300:
+    var g: [Str] = []
+    for j in 0..10: g.push("k{(i * 10 + j) % 1000}")
+    groups.push(g)
+  var copy: [Str] = []
+  for p in ps: copy.push(p + "")
+  let b = Box(copy)
+  print("{a[0]} {a[1]} | {r} | {passed(m, ps)} | {closure(m, ps)} | {nested(m, groups)} | {vars(m, &ps)} | {field(m, b)} {field(m, Box(["k1", "k2", "x"]))}")

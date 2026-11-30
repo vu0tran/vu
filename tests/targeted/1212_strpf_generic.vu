@@ -1,0 +1,34 @@
+# attack: each_str_pf in generic functions (one instance per value type, each with its own map template: {Str: Int} and {Str: Str}), a word count of 300,000 words whose every word is new (the map grows on every pass, through several reindexes, while the stages run), and lookups of keys that differ only in their last byte or length (the stored key's bytes are compared after the prefetch), against Python
+# expect: output 300000 300000 100000 100000 300000 556737924
+fn tally[T](ws: [Str], v: T) -> {Str: T}:
+  var m: {Str: T} = {}
+  for w in ws:
+    if not (w in m): m[w] = v
+  return m
+
+fn present[T](m: {Str: T}, ps: [Str]) -> Int:
+  var c = 0
+  for k in ps:
+    if k in m: c += 1
+  return c
+
+fn count(ws: [Str]) -> {Str: Int}:
+  var c: {Str: Int} = {}
+  for w in ws:
+    c[w] = c.get(w, 0) + 1
+  return c
+
+fn main():
+  var ws: [Str] = []
+  for i in 0..300000: ws.push("word-number-{i}")
+  let a = tally(ws, 1)
+  let b = tally(ws, "s")
+  var near: [Str] = []
+  for i in 0..300000:
+    if i % 3 == 0: near.push("word-number-{i}")
+    elif i % 3 == 1: near.push("word-number-{i}x")
+    else: near.push("word-numbes-{i}")
+  let c = count(ws)
+  var h = 0
+  for k, v in c: h = (h * 31 + k.len + v) % 1000000007
+  print("{a.len} {b.len} {present(a, near)} {present(b, near)} {c.len} {h}")

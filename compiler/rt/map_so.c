@@ -182,6 +182,7 @@ static void drop_@@M@@(@@M@@ *p) {
 #endif
 #define VU_SPF_RING 64   /* (more than 3 * VU_SPF_D: a key's place is reused only after its lookup) */
 typedef struct { uint64_t h[VU_SPF_RING]; int64_t e[VU_SPF_RING]; uint8_t sip[VU_SPF_RING]; } vu_spf;
+_Static_assert(3 * VU_SPF_D < VU_SPF_RING && VU_SPF_D > 0, "VU_SPF_D: from 1 to 21");
 #endif
 /* (the index and the entries take at least VU_PF_BYTES: a smaller map is mostly in cache) */
 static inline bool vu_mpf_big_@@M@@(const @@M@@ *m) {

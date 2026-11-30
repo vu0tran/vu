@@ -1,0 +1,34 @@
+# attack: data's Str-key operations, now adding the rows' keys to the table in blocks of 4,096 (each block's loop fetched ahead once the table is big): sum_by_str, count_by_str, count_distinct_str and to_map_str over 500,000 rows of 210,000 distinct keys (past the size where the table is big), over 4,095, 4,096 and 4,097 rows (a block's end), and over none; keys in byte order and their sums, against Python
+# expect: output 210000 500000 210000 8563836410594539560 417879170 | 4095 4096 4097 | 0 0 | 210000 -664 -664 -1
+import data
+
+type Row:
+  name: Str
+  n: Int
+
+fn main():
+  var rows: [Row] = []
+  var x = 7
+  for i in 0..500000:
+    x = (x * 1103515245 + 12345) % 2147483648
+    var k = i
+    if i >= 210000: k = x % 210000
+    rows.push(Row("u{k}", x % 1000 - 300))
+  let c = data.count_by_str(rows, fn(r) => r.name)
+  var total = 0
+  for v in c.vals: total += v
+  let s = data.sum_by_str(rows, fn(r) => r.name, fn(r) => r.n)
+  var h = 0
+  for i in 0..s.keys.len: h = h *% 1000003 +% s.vals[i] *% 31 +% s.keys[i].len
+  var kh = 0
+  for i in 0..s.keys.len: kh = (kh * 7 + int(s.keys[i][s.keys[i].len - 1])) % 1000000007
+  let nd = data.count_distinct_str(rows, fn(r) => r.name)
+  var ends: [Str] = []
+  for n in [4095, 4096, 4097]:
+    var rs: [Row] = []
+    for i in 0..n: rs.push(Row("e{i}", 1))
+    ends.push("{data.count_distinct_str(rs, fn(r) => r.name)}")
+  let none: [Row] = []
+  let m = data.to_map_str(s)
+  let e = data.count_by_str(none, fn(r) => r.name)
+  print("{c.keys.len} {total} {nd} {h} {kh} | {" ".join(ends)} | {e.keys.len} {data.count_distinct_str(none, fn(r) => r.name)} | {m.len} {m.get("u5", -1)} {s.get_str("u5", -1)} {m.get("nope", -1)}")

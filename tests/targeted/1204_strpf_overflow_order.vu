@@ -1,0 +1,18 @@
+# attack: failures in the order the passes run, in the copy that fetches ahead: a sum of the values found that overflows at pass 150,000 of a 300,000-key list, with a key missing at pass 250,000 (m[k] would stop there): the program stops at the overflow, the first in pass order, with its message; the stages ahead of it change nothing
+# expect: panic integer overflow
+fn total(m: {Str: Int}, ps: [Str]) -> Int:
+  var s = 0
+  for k in ps:
+    s += m[k]
+  return s
+
+fn main():
+  var m: {Str: Int} = {}
+  for i in 0..250000: m["k{i}"] = i
+  m["huge"] = 9223372036854775000
+  var ps: [Str] = []
+  for i in 0..300000:
+    if i == 150000: ps.push("huge")
+    elif i == 250000: ps.push("missing")
+    else: ps.push("k{i % 1000}")
+  print("{total(m, ps)}")

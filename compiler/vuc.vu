@@ -3883,8 +3883,11 @@ fn merge2(var g: G, a: Snap, b: Snap):
 
 # A local's drop; a let built in a region and never moved (on this path) gives the region back instead.
 fn local_drop(g: G, v: Int) -> Str:
-  if g.vars[v].bits: return "vu_bits_free(&" + g.vars[v].cname + ");"
-  let dc = drop_code(g, g.vars[v].ty, g.vars[v].cname)
+  # (var_lv: a local map that a loop fetching ahead reaches through a pointer, each_as_range and
+  # each_str_pf, is dropped through it when the loop returns)
+  let lv = var_lv(g, v)
+  if g.vars[v].bits: return "vu_bits_free(&" + lv + ");"
+  let dc = drop_code(g, g.vars[v].ty, lv)
   if g.vars[v].rgn != "" and g.vars[v].state == "no": return "VU_RGN_DROP(" + g.vars[v].rgn + ", " + dc[0..dc.len - 1] + ");"
   return dc
 
@@ -33280,6 +33283,7 @@ fn map_code_sc(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "#endif\n"
   s += "#define VU_SPF_RING 64   /* (more than 3 * VU_SPF_D: a key's place is reused only after its lookup) */\n"
   s += "typedef struct {{ uint64_t h[VU_SPF_RING]; int64_t e[VU_SPF_RING]; uint8_t sip[VU_SPF_RING]; }} vu_spf;\n"
+  s += "_Static_assert(3 * VU_SPF_D < VU_SPF_RING && VU_SPF_D > 0, \"VU_SPF_D: from 1 to 21\");\n"
   s += "#endif\n"
   s += "/* (the index and the entries take at least VU_PF_BYTES: a smaller map is mostly in cache) */\n"
   s += "static inline bool vu_mpf_big_{m}(const {m} *m) {{\n"
@@ -33582,6 +33586,7 @@ fn map_code_so(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "#endif\n"
   s += "#define VU_SPF_RING 64   /* (more than 3 * VU_SPF_D: a key's place is reused only after its lookup) */\n"
   s += "typedef struct {{ uint64_t h[VU_SPF_RING]; int64_t e[VU_SPF_RING]; uint8_t sip[VU_SPF_RING]; }} vu_spf;\n"
+  s += "_Static_assert(3 * VU_SPF_D < VU_SPF_RING && VU_SPF_D > 0, \"VU_SPF_D: from 1 to 21\");\n"
   s += "#endif\n"
   s += "/* (the index and the entries take at least VU_PF_BYTES: a smaller map is mostly in cache) */\n"
   s += "static inline bool vu_mpf_big_{m}(const {m} *m) {{\n"

@@ -1,0 +1,75 @@
+# attack: control flow in both copies of a Str-key loop fetched ahead: a return from the middle (the first miss), a break on a value, continue past misses, and word counts that break before the map is big, after it has grown big (in the copy that fetches ahead), and on the last pass of a 4,096-pass chunk and the first of the next (the plain copy tells a break from the chunk's end by the pass it stopped at), a return out of a chunk, and moved values (a Str built and pushed) inside the body
+# expect: output 3 9001 -1 | 144141714 300000 | 100 101 | 190000 300000 | 4096 4095 4097 4096 | 5000 | 0 144286 k49!
+fn first_miss(m: {Str: Int}, ps: [Str]) -> Int:
+  var i = 0
+  for k in ps:
+    if not (k in m): return i
+    i += 1
+  return -1
+
+fn until(m: {Str: Int}, ps: [Str], v: Int) -> Int:
+  var n = 0
+  for k in ps:
+    if m.get(k, -1) == v: break
+    n += 1
+  return n
+
+fn hit_sum(m: {Str: Int}, ps: [Str]) -> Int:
+  var s = 0
+  for k in ps:
+    if not (k in m): continue
+    s += m[k] % 1000
+  return s
+
+# counts words until the map holds stop keys: the passes run (and the map's size)
+fn count_until(ws: [Str], stop: Int) -> Int:
+  var c: {Str: Int} = {}
+  var n = 0
+  var d = 0
+  for w in ws:
+    if d >= stop: break
+    if not (w in c): d += 1
+    c[w] = c.get(w, 0) + 1
+    n += 1
+  return n
+
+fn break_at(ws: [Str], at: Int) -> Int:
+  var c: {Str: Int} = {}
+  var n = 0
+  for w in ws:
+    if n == at: break
+    c[w] = c.get(w, 0) + 1
+    n += 1
+  return c.len
+
+fn return_at(ws: [Str], at: Int) -> Int:
+  var c: {Str: Int} = {}
+  var n = 0
+  var d = 0
+  for w in ws:
+    if n == at: return d
+    if not (w in c): d += 1
+    c[w] = 1
+    n += 1
+  return -1
+
+fn tagged(m: {Str: Int}, ps: [Str]) -> [Str]:
+  var out: [Str] = []
+  for k in ps:
+    if m.get(k, 0) % 2 == 1:
+      let t = k + "!"
+      out.push(t)
+  return out
+
+fn main():
+  var m: {Str: Int} = {}
+  for i in 0..250000: m["k{i}"] = i
+  var ps: [Str] = []
+  for i in 0..300000: ps.push("k{(i * 7) % 260000}")
+  var ws: [Str] = []
+  for i in 0..300000: ws.push("w{(i * 13) % 271591}")
+  var few: [Str] = []
+  for i in 0..10: few.push("k{i * 2}")
+  let t = tagged(m, few)
+  let t2 = tagged(m, ps)
+  print("{first_miss(m, ["k1", "k2", "k3", "nope", "k5"])} {until(m, ps, 63007)} {first_miss(m, few)} | {hit_sum(m, ps)} {until(m, ps, -5)} | {count_until(ws, 100)} {count_until(ws, 101)} | {count_until(ws, 190000)} {count_until(ws, 300000)} | {break_at(ws, 4096)} {break_at(ws, 4095)} {break_at(ws, 4097)} {return_at(ws, 4096)} | {return_at(ws, 5000)} | {t.len} {t2.len} {t2[3]}")
