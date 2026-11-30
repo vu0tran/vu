@@ -30,6 +30,7 @@ static ssize_t getrandom(void *buf, size_t n, unsigned flags) {
 #include <signal.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <sched.h>
 #ifdef __wasi__
 /* WebAssembly (WASI): one thread, no processes, no signals. The checker and formatter run there
    (the playground); what needs the rest reports an error. */
@@ -462,12 +463,13 @@ static inline uint64_t vu_pf_at(const int64_t *d, int64_t n, uint64_t i) { retur
      links a search, about 250,000 nodes; on the x86 runners about 100,000, on Neoverse-N2 40,000).
    The caches are read once, lazily, by the first loop that asks (vu_tune), from sysctl on macOS and
    /sys on Linux: a program with no such loop reads nothing. Only speed depends on them: either copy of a
-   loop does the same thing. Every thread that gets there first computes the same values, so the race is
-   benign (and atomic, for ThreadSanitizer). VU_CDEFS="VU_TUNE_L2=bytes VU_TUNE_LLC=bytes" fixes the
+   loop does the same thing. One thread reads them (the others wait for it, vu_tune_state). VU_CDEFS="VU_TUNE_L2=bytes VU_TUNE_LLC=bytes" fixes the
    caches, to measure; each threshold's own macro (VU_PF_BYTES, ...) fixes it. */
 enum { VU_T_PF, VU_T_IPF, VU_T_KEYS, VU_T_SPF, VU_T_GPF, VU_T_GPFL, VU_T_CHASE, VU_T_HOPS, VU_T_N };
 #define VU_TUNE_REF ((uint64_t)12 << 20)
-static uint64_t vu_tune_v[VU_T_N];
+/* (M1's values until vu_tune_init has read this machine's caches) */
+static uint64_t vu_tune_v[VU_T_N] = {(uint64_t)8 << 20, (uint64_t)8 << 20, 131072, (uint64_t)8 << 20, (uint64_t)4 << 20, (uint64_t)256 << 10, (uint64_t)8 << 20, 23};
+static int vu_tune_state;   /* 0; 1 while a thread reads the caches; 2 once vu_tune_v holds this machine's values */
 static __attribute__((unused)) uint64_t vu_tune_rd(const char *path) {
 #if defined(__linux__)
     FILE *f = fopen(path, "r");
@@ -516,7 +518,13 @@ static __attribute__((unused)) void vu_tune_caches(uint64_t *l2, uint64_t *llc) 
     if (!*l2) *l2 = VU_TUNE_REF;
     if (*llc < *l2) *llc = *l2;
 }
-static __attribute__((noinline, cold, unused)) uint64_t vu_tune_init(int k) {
+static __attribute__((noinline, cold, unused)) void vu_tune_init(void) {
+    int s = 0;
+    if (!__atomic_compare_exchange_n(&vu_tune_state, &s, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {
+        /* (another thread is reading the caches: a few microseconds) */
+        while (__atomic_load_n(&vu_tune_state, __ATOMIC_ACQUIRE) != 2) sched_yield();
+        return;
+    }
     uint64_t l2, llc;
     vu_tune_caches(&l2, &llc);
     double r = (double)l2 / (double)VU_TUNE_REF;
@@ -533,7 +541,6 @@ static __attribute__((noinline, cold, unused)) uint64_t vu_tune_init(int k) {
     v[VU_T_IPF] = (uint64_t)256 << 10;
     v[VU_T_SPF] = (uint64_t)4 << 20;
     v[VU_T_GPF] = llc / 2;
-    (void)r;
 #else
     v[VU_T_PF] = (uint64_t)((double)((uint64_t)8 << 20) * r);
     v[VU_T_IPF] = v[VU_T_PF];
@@ -544,13 +551,16 @@ static __attribute__((noinline, cold, unused)) uint64_t vu_tune_init(int k) {
        bytes of the insert threshold, 131,072 on M1) */
     v[VU_T_GPFL] = v[VU_T_GPF] / 16;
     v[VU_T_KEYS] = v[VU_T_IPF] / 64;
-    for (int i = 0; i < VU_T_N; i++) __atomic_store_n(&vu_tune_v[i], v[i] ? v[i] : 1, __ATOMIC_RELAXED);
-    return v[k] ? v[k] : 1;
+    for (int i = 0; i < VU_T_N; i++) vu_tune_v[i] = v[i] ? v[i] : 1;
+    __atomic_store_n(&vu_tune_state, 2, __ATOMIC_RELEASE);
 }
+/* (a threshold: the first call on a thread may read the caches) */
 static inline __attribute__((unused)) uint64_t vu_tune(int k) {
-    uint64_t v = __atomic_load_n(&vu_tune_v[k], __ATOMIC_RELAXED);
-    return __builtin_expect(v != 0, 1) ? v : vu_tune_init(k);
+    if (__builtin_expect(__atomic_load_n(&vu_tune_state, __ATOMIC_ACQUIRE) != 2, 0)) vu_tune_init();
+    return vu_tune_v[k];
 }
+/* (a threshold read on every pass of a loop whose setup called vu_tune on this thread: a plain load) */
+#define vu_tuned(k) (vu_tune_v[k])
 /* ins_prefetch's sample of a loop's keys, taken before the loop when its map is small now but its passes
    could make it big: VU_PF_SAMPLE keys spread over the passes, in a set of their own. n samples of G
    different keys repeat about n^2 / 2G times, so few repeats say there are at least VU_PF_KEYS

@@ -16,6 +16,8 @@ ap.add_argument("--runs", type=int, default=5)
 ap.add_argument("--quick", action="store_true", help="three sizes each, to check the script")
 ap.add_argument("--json", default="")
 ap.add_argument("--dist", action="store_true", help="also sweep the distances")
+ap.add_argument("--variants", default="", help="more builds to compare, NAME=DEFS;NAME=DEFS (DEFS: VU_CDEFS, words split on commas)")
+ap.add_argument("--sizes", default="", help="only these sizes (comma-separated), for every program run")
 ap.add_argument("--out", default="bench/tune/out")
 ap.add_argument("progs", nargs="*")
 a = ap.parse_args()
@@ -89,13 +91,16 @@ same_all = True
 for name in (a.progs or PROGS):
     src, macros, envf, sizes, bytesf, dmac, dists = PROGS[name]
     if a.quick: sizes = [sizes[0], sizes[len(sizes) // 2], sizes[-1]]
+    if a.sizes: sizes = [int(x) for x in a.sizes.split(",")]
     bins = {"on": [f"{m}=1" for m in macros], "off": [f"{m}={'1000000' if m == 'VU_CHASE_HOPS' else HUGE}" for m in macros], "auto": [], "m1": M1}
+    extra = [v.split("=", 1) for v in a.variants.split(";") if v]
+    for vn, vd in extra: bins[vn] = vd.split(",")
     paths = {}
     for v, defs in bins.items():
         paths[v] = f"{a.out}/{name}_{v}"
         build(src, paths[v], defs)
     print(f"\n{name} ({src}): loop seconds, median of {a.runs}; on/off = threshold forced to 1 / never", flush=True)
-    print(f"  {'size':>9} {'~bytes':>9} {'on':>7} {'off':>7} {'auto':>7} {'m1':>7} {'off/on':>6}  auto picks", flush=True)
+    print(f"  {'size':>9} {'~bytes':>9} {'on':>7} {'off':>7} {'auto':>7} {'m1':>7} {'off/on':>6}  auto picks" + "".join(f" {vn:>9}" for vn, _ in extra), flush=True)
     rows = []
     for n in sizes:
         env = envf(n)
@@ -112,7 +117,7 @@ for name in (a.progs or PROGS):
         best = "on" if med["on"] < med["off"] else "off"
         pick = "on" if abs(med["auto"] - med["on"]) < abs(med["auto"] - med["off"]) else "off"
         rows.append({"size": n, "bytes": bytesf(n), **med, "same": same})
-        print(f"  {n:>9} {bytesf(n) / 1048576:>8.2f}M {med['on']:>7.3f} {med['off']:>7.3f} {med['auto']:>7.3f} {med['m1']:>7.3f} {med['off'] / med['on']:>6.2f}  {pick}{'' if pick == best else ' (not the faster)'}{'' if same else '  OUTPUT DIFFERS'}", flush=True)
+        print(f"  {n:>9} {bytesf(n) / 1048576:>8.2f}M {med['on']:>7.3f} {med['off']:>7.3f} {med['auto']:>7.3f} {med['m1']:>7.3f} {med['off'] / med['on']:>6.2f}  {pick}{'' if pick == best else ' (not the faster)'}" + "".join(f" {med[vn]:>9.3f}" for vn, _ in extra) + f"{'' if same else '  OUTPUT DIFFERS'}", flush=True)
     results["sweeps"][name] = rows
     if dmac and a.dist and not a.quick:
         n = sizes[-2]

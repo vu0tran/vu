@@ -1,0 +1,78 @@
+# attack: the thresholds' first use racing on several threads: eight tasks start together and each one's first statement is a loop that asks for a threshold (a tree's searches, then an Int map's and a Str map's lookups, then a gather), so several threads compute vu_tune's values at once (each the same values, stored atomically: ThreadSanitizer must stay quiet under run_mt.sh); the sums come back over a channel
+# expect: output 3004183433
+type Node:
+  key: Int
+  left, right: Node?
+
+fn has(t: Node?, key: Int) -> Bool:
+  if n = t:
+    if key < n.key: return has(n.left, key)
+    elif key > n.key: return has(n.right, key)
+    else: return true
+  return false
+
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn build(ks: [Int], lo: Int, hi: Int, var seed: Int) -> Node?:
+  if lo >= hi: return nil
+  seed = lcg(seed)
+  let m = lo + (seed >>> 33) % (hi - lo)
+  let l = build(ks, lo, m, &seed)
+  let r = build(ks, m + 1, hi, &seed)
+  return Node(ks[m], l, r)
+
+fn count(root: Node?, qs: [Int]) -> Int:
+  var hits = 0
+  for k in qs:
+    if has(root, k): hits += 1
+  return hits
+
+fn total(m: {Int: Int}, ks: [Int]) -> Int:
+  var s = 0
+  for k in ks:
+    s += m.get(k, 1)
+  return s
+
+fn stotal(m: {Str: Int}, ps: [Str]) -> Int:
+  var s = 0
+  for k in ps:
+    s += m.get(k, 0)
+  return s
+
+fn gsum(xs: [Int], idx: [Int]) -> Int:
+  var s = 0
+  for j in idx:
+    s +%= xs[j]
+  return s
+
+fn work(id: Int, own out: Chan[Int]):
+  var ks: [Int] = []
+  for i in 0..60000: ks.push(i * 7 + id)
+  var qs: [Int] = []
+  var x = id + 1
+  for i in 0..20000:
+    x = lcg(x)
+    qs.push((x >>> 33) % 840000)
+  var seed = 777
+  let root = build(ks, 0, ks.len, &seed)
+  let a = count(root, qs)
+  var m: {Int: Int} = {}
+  for i in 0..100000: m[i * 3] = i
+  let b = total(m, qs)
+  var sm: {Str: Int} = {}
+  for i in 0..50000: sm["k{i}"] = i
+  var ps: [Str] = []
+  for q in qs: ps.push("k{q % 100000}")
+  let c = stotal(sm, ps)
+  var gi: [Int] = []
+  for q in qs: gi.push(q % 60000)
+  let d = gsum(ks, gi) % 1000003
+  out.send(a + b + c + d)
+
+fn main():
+  let out: Chan[Int] = chan(8)
+  for id in 0..8: spawn work(id, out)
+  var tot = 0
+  for _ in 0..8: tot += out.recv() else 0
+  print("{tot}")

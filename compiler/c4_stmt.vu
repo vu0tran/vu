@@ -5187,7 +5187,9 @@ fn ins_prefetch(var g: G, n: Node) -> Bool:
   let a = tmp(&g)
   let f = tmp(&g)
   let trips = tmp(&g)
-  emit(&g, "uint64_t " + a + " = " + ipf_c(n.kids[0], benv) + "; int64_t " + trips + " = (int64_t)(" + ipf_c(n.kids[1], benv) + " - " + a + "); bool " + f + " = vu_mpf_grow_" + mg(g, mt) + "(&" + var_lv(g, mv) + ", " + trips + ");")
+  # (lim: the table size the passes test, read once here: vu_mpf_grow has just called vu_tune)
+  let lim = tmp(&g)
+  emit(&g, "uint64_t " + a + " = " + ipf_c(n.kids[0], benv) + "; int64_t " + trips + " = (int64_t)(" + ipf_c(n.kids[1], benv) + " - " + a + "); bool " + f + " = vu_mpf_grow_" + mg(g, mt) + "(&" + var_lv(g, mv) + ", " + trips + "); const uint64_t " + lim + " = VU_IPF_PASS;")
   var sets = false
   for name in p.kinds:
     if p.kinds[name] == "set": sets = true
@@ -5199,7 +5201,7 @@ fn ins_prefetch(var g: G, n: Node) -> Bool:
     let sm = tmp(&g)
     let si = tmp(&g)
     let ss = ipf_step(&g, n, p, a + " + " + si + " * ((uint64_t)" + trips + " / VU_PF_SAMPLE)", false, "vu_pf_smp_add(&" + sm + ", ")
-    emit(&g, "if (" + f + " && !vu_mpf_on_" + mg(g, mt) + "(&" + var_lv(g, mv) + ") && " + trips + " >= 4 * VU_PF_SAMPLE) {{ vu_pf_smp " + sm + "; memset(&" + sm + ", 0, sizeof " + sm + "); for (uint64_t " + si + " = 0; " + si + " < VU_PF_SAMPLE; " + si + "++) " + ss + " " + f + " = vu_pf_smp_many(&" + sm + ", " + trips + "); }}")
+    emit(&g, "if (" + f + " && !vu_mpf_on_" + mg(g, mt) + "(&" + var_lv(g, mv) + ", " + lim + ") && " + trips + " >= 4 * VU_PF_SAMPLE) {{ vu_pf_smp " + sm + "; memset(&" + sm + ", 0, sizeof " + sm + "); for (uint64_t " + si + " = 0; " + si + " < VU_PF_SAMPLE; " + si + "++) " + ss + " " + f + " = vu_pf_smp_many(&" + sm + ", " + trips + "); }}")
   let before = snapshot(g)
   open(&g, "if (" + f + ") {{")
   # (the copies of the variables the key's computation steps, set when the table is first found big:
@@ -5214,6 +5216,7 @@ fn ins_prefetch(var g: G, n: Node) -> Bool:
     let live = tmp(&g)
     emit(&g, "bool " + live + " = false;")
     sv["$live"] = live
+  sv["$lim"] = lim
   g.ipf_sv = sv
   g.ipf_pre[body.kids[0].id] = copy_node(n)
   g.ipf_on = true
@@ -5251,7 +5254,7 @@ fn ipf_emit(var g: G, id: Int):
   if cv < 0: return
   let cn = "(uint64_t)" + var_lv(g, cv)
   let mv = lookup(g, p.map)
-  let on = "vu_mpf_on_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ")"
+  let on = "vu_mpf_on_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", " + g.ipf_sv["$lim"] + ")"
   let st = ipf_step(&g, n, p, cn + " + VU_IPF_AHEAD", true, "")
   if not ("$live" in g.ipf_sv):
     # (nothing to step: while the table is small, only the test of its size runs)
