@@ -1,0 +1,40 @@
+# attack: a breadth-first search over lists of lists (20,000 vertices, about 1.8 MB counting a line for each inner list: fetched ahead on some machines and not on others, VU_GPF_LBYTES from vu_tune) whose adjacency holds one vertex out of range, reached on the third level: the levels before it print the same counts everywhere, then the same panic
+# expect: panic index 20005 out of bounds for a list of length 20000
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn bfs(adj: [[Int]], src: Int) -> Int:
+  var seen = [false] * adj.len
+  var fr: [Int] = [src]
+  seen[src] = true
+  var c = 1
+  var level = 0
+  while fr.len > 0:
+    var nx: [Int] = []
+    for v in fr:
+      for w in adj[v]:
+        if not seen[w]:
+          seen[w] = true
+          nx.push(w)
+    c += nx.len
+    level += 1
+    print("level {level}: {nx.len}")
+    fr = nx
+  return c
+
+fn main():
+  let n = 20000
+  var adj: [[Int]] = []
+  var x = 17
+  for i in 0..n:
+    var e: [Int] = []
+    for _ in 0..3:
+      x = lcg(x)
+      e.push((x >>> 33) % n)
+    adj.push(e)
+  print("{bfs(adj, 0)}")
+  # (a vertex three levels from 0 gets an edge out of range)
+  let a = adj[0][0] + 0
+  let b = adj[a][0] + 0
+  adj[b].push(n + 5)
+  print("not reached {bfs(adj, 0)}")
