@@ -239,6 +239,10 @@ fn stmt(var g: G, n: Node) -> Bool:
       let m = unordered_sums(g, n)
       return s_if(&g, m)
     return s_if(&g, n)
+  if k == "while" or k == "range" or k == "each":
+    # (a list it searches and doesn't change: an index, lix_loop)
+    let lr = lix_loop(&g, n)
+    if lr > 0: return lr == 2
   if k == "while":
     let pushed = rep_enter(&g, n.line, "while")   # (its condition runs on every pass too)
     let d = s_while(&g, n)
@@ -1378,6 +1382,10 @@ fn node_count(n: Node, have: Int) -> Int:
   return c
 
 fn s_range(var g: G, n: Node) -> Bool:
+  # (a hand-written search of a list with an index: lix_range)
+  if g.lix.len > 0:
+    let lr = lix_range(&g, n)
+    if lr > 0: return lr == 2
   # (a loop whose passes each call a chase: chase_loop)
   if chase_loop(&g, n): return false
   # (inserts into a big map fetched ahead: two copies, each made by s_range)
@@ -5537,6 +5545,9 @@ fn lit_array(var g: G, e: Node, t: Str) -> Str:
 
 fn s_each(var g: G, n: Node) -> Bool:
   if each_as_range(&g, n): return false
+  if g.lix.len > 0:
+    let lr = lix_each(&g, n)
+    if lr > 0: return lr == 2
   if n.name2 == "" and split_call(&g, n.kids[0]): return each_split(&g, n)
   if each_str_pf(&g, n): return false
   if n.kids[0].k == "slice":
@@ -5855,3 +5866,423 @@ fn n_stack_decl(var g: G, n: Node, lt: Str, sb: Str, cnt: Int):
   declare(&g, v)
   g.stack_vars[v] = true
   emit(&g, ct(g, lt) + " " + cname + " = {{ " + sb + ", {cnt}, {cnt} }};")
+
+# ---- searches of a list the loop doesn't change, through an index built once it pays (lix_loop)
+#
+# A loop whose body searches a list variable (x in xs, or a hand-written search: for j in 0..xs.len:
+# if xs[j] == x: ...; break, and for v in xs: if v == x: ...) and uses it in no other way than
+# reading its elements and length gets a vu_lix before it: the searches scan as before and count
+# the elements they look at, and once that is a few times the list's length, the list's positions go
+# into a hash table that the loop's later searches look in (rt/runtime.c). Values never alias, so
+# nothing but the name can change the list, and the body doesn't: the table stays right to the
+# loop's end, where it's freed (a C cleanup, so also on break, return and ?). The outermost loop
+# that doesn't change the list gets it. Each search still finds what the scan would: the first
+# position, by the scan's ==.
+
+# The C index of list e's searches here, or "" (e a variable lix_loop has given one)
+fn lix_of(g: G, e: Node) -> Str:
+  if e.k != "name" or not (e.name in g.lix): return ""
+  if lookup(g, e.name) != g.lix_v[e.name]: return ""
+  return g.lix[e.name] + ""
+
+fn lix_fn(et: Str) -> Str:
+  if et == "Int": return "vu_lix_i64"
+  if et == "Float": return "vu_lix_f64"
+  return "vu_lix_str"
+
+fn lix_is(e: Node, name: Str) -> Bool:
+  return e.k == "name" and e.name == name
+
+# A value a search may look for: computed the same way on every pass, failing (if at all) as on the
+# first (literals, variables, fields, elements, operators; no calls)
+fn lix_simple(e: Node) -> Bool:
+  let k = e.k
+  if k == "int" or k == "float" or k == "bool" or k == "char" or k == "name" or k == "text": return true
+  if not (k == "str" or k == "part" or k == "field" or k == "index" or k == "un" or k == "bin"): return false
+  if k == "un" and e.op == "&": return false
+  for c in e.kids:
+    if not lix_simple(c): return false
+  return true
+
+# A hand-written search: the list's name and the value looked for
+type LixM:
+  ok: Bool
+  list: Str
+  x: Node
+
+fn lix_no() -> LixM:
+  return LixM(false, "", blank_node())
+
+# No break or continue anywhere in e
+fn lix_no_exit(e: Node) -> Bool:
+  if e.k == "break" or e.k == "continue": return false
+  for c in e.kids:
+    if not lix_no_exit(c): return false
+  return true
+
+# for j in 0..xs.len: [let v = xs[j]] if xs[j] == x (or v == x, either way round): ...; break (or return)
+fn lix_range_match(n: Node) -> LixM:
+  if n.k != "range" or n.is_par or n.flag2 or n.kids.len != 3: return lix_no()
+  if n.kids[0].k != "int" or n.kids[0].ival != 0: return lix_no()
+  let hi = n.kids[1]
+  if hi.k != "field" or hi.name != "len" or hi.kids[0].k != "name": return lix_no()
+  let ln = hi.kids[0].name
+  let j = n.name
+  let body = n.kids[2]
+  var vn = ""
+  var at = 0
+  if body.kids.len == 2:
+    let lt = body.kids[0]
+    if lt.k != "let" or lt.names.len > 0 or lt.kids.len != 1 or lt.ty != "": return lix_no()
+    let ix = lt.kids[0]
+    if ix.k != "index" or not lix_is(ix.kids[0], ln) or not lix_is(ix.kids[1], j): return lix_no()
+    vn = lt.name + ""
+    at = 1
+  elif body.kids.len != 1: return lix_no()
+  let st = body.kids[at]
+  if st.k != "if" or st.kids.len != 2 or st.flag or st.flag2: return lix_no()
+  let c = st.kids[0]
+  if c.k != "bin" or c.op != "==": return lix_no()
+  var xi = -1
+  for s in 0..2:
+    let el = c.kids[s]
+    var mine = false
+    if el.k == "index" and lix_is(el.kids[0], ln) and lix_is(el.kids[1], j): mine = true
+    if vn != "" and lix_is(el, vn): mine = true
+    if mine and xi < 0: xi = 1 - s
+  if xi < 0: return lix_no()
+  let x = c.kids[xi]
+  if not lix_simple(x) or names_node(x, j) or names_node(x, ln) or (vn != "" and names_node(x, vn)): return lix_no()
+  let th = st.kids[1]
+  if th.kids.len == 0: return lix_no()
+  let last = th.kids[th.kids.len - 1]
+  if last.k != "break" and last.k != "return": return lix_no()
+  for i in 0..th.kids.len - 1:
+    if not lix_no_exit(th.kids[i]): return lix_no()
+  if last.k == "return" and not lix_no_exit(last): return lix_no()
+  return LixM(true, ln + "", copy_node(x))
+
+# for v in xs: if v == x: ...; break (or return): as the range above (lix_each)
+fn lix_each_match(n: Node) -> LixM:
+  if n.k != "each" or n.flag or n.name2 != "" or n.kids.len != 2 or n.kids[0].k != "name": return lix_no()
+  let r = lix_each_range(n, -1)
+  return lix_range_match(r)
+
+fn lix_node(k: Str, line: Int, id: Int, name: Str) -> Node:
+  var r = blank_node()
+  r.k = k + ""
+  r.line = line
+  r.id = id
+  r.name = name + ""
+  return r
+
+# for v in xs: B as for $v in 0..xs.len: let v = xs[$v]; B (new ids from base down)
+fn lix_each_range(n: Node, base: Int) -> Node:
+  let ln = n.kids[0].name
+  let line = n.line
+  var r = lix_node("range", line, base, "$" + n.name)
+  let zero = lix_node("int", line, base - 1, "")
+  var len = lix_node("field", line, base - 3, "len")
+  len.kids.push(lix_node("name", line, base - 2, ln))
+  var ix = lix_node("index", line, base - 6, "")
+  ix.kids.push(lix_node("name", line, base - 4, ln))
+  ix.kids.push(lix_node("name", line, base - 5, r.name))
+  var lt = lix_node("let", line, base - 7, n.name)
+  lt.kids.push(ix)
+  var body = lix_node("block", n.kids[1].line, base - 8, "")
+  body.kids.push(lt)
+  for st in n.kids[1].kids: body.kids.push(copy_node(st))
+  r.kids.push(zero)
+  r.kids.push(len)
+  r.kids.push(body)
+  return r
+
+# How loop body e uses list xs
+type LixUse:
+  sites: Int
+  bad: Bool
+
+fn lix_scan(g: G, e: Node, xs: Str, var u: LixUse):
+  if u.bad: return
+  let k = e.k
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or (k == "range" and e.is_par):
+    if names_node(e, xs): u.bad = true
+    return
+  # (a new variable of that name, which the searches would then be of)
+  if k != "name" and k != "field" and k != "arg" and k != "call" and (e.name == xs or e.name2 == xs or has_str(e.names, xs)):
+    u.bad = true
+    return
+  if k == "bin" and e.op == "in" and lix_is(e.kids[1], xs):
+    u.sites += 1
+    lix_scan(g, e.kids[0], xs, &u)
+    return
+  if k == "field" and e.name == "len" and lix_is(e.kids[0], xs): return
+  if (k == "index" or k == "slice") and lix_is(e.kids[0], xs):
+    for i in 1..e.kids.len: lix_scan(g, e.kids[i], xs, &u)
+    return
+  if k == "assign" and root_name_node(e.kids[0]) == xs:
+    u.bad = true
+    return
+  if k == "ref" and names_node(e, xs):
+    u.bad = true
+    return
+  if k == "each" and lix_is(e.kids[0], xs) and not e.flag:
+    if lix_each_match(e).ok: u.sites += 1
+    for i in 1..e.kids.len: lix_scan(g, e.kids[i], xs, &u)
+    return
+  if k == "range":
+    let m = lix_range_match(e)
+    if m.ok and m.list == xs: u.sites += 1
+  if k == "call":
+    let m = lix_call_match(g, e)
+    if m.ok and m.list == xs:
+      u.sites += 1
+      lix_scan(g, m.x, xs, &u)
+      return
+  if k == "name" and e.name == xs:
+    u.bad = true
+    return
+  for c in e.kids: lix_scan(g, c, xs, &u)
+
+# The lists loop body e may search (lix_scan then decides)
+fn lix_cands(g: G, e: Node, var out: [Str]):
+  var name = ""
+  if e.k == "bin" and e.op == "in" and e.kids[1].k == "name": name = e.kids[1].name + ""
+  elif e.k == "range":
+    let m = lix_range_match(e)
+    if m.ok: name = m.list + ""
+  elif e.k == "each":
+    let m = lix_each_match(e)
+    if m.ok: name = m.list + ""
+  elif e.k == "call":
+    let m = lix_call_match(g, e)
+    if m.ok: name = m.list + ""
+  if name != "" and not has_str(out, name): out.push(name)
+  for c in e.kids: lix_cands(g, c, &out)
+
+fn lix_note(var g: G, line: Int, note: Str):
+  if not g.rep_on or g.rep_mute > 0 or g.reports.len == 0: return
+  let k = g.reports.len - 1
+  if g.reports[k].line != line: return
+  if not has_str(g.reports[k].notes, note): g.reports[k].notes.push(note + "")
+
+# Loop n (range, each or while) with an index for each list it searches and doesn't change: 0 if
+# none, else 1, or 2 when it doesn't end (stmt's result)
+fn lix_loop(var g: G, n: Node) -> Int:
+  if n.id in g.lix_skip or n.is_par or g.par_on: return 0
+  var cands: [Str] = []
+  for i in 0..n.kids.len:
+    # (a range's bounds and an each's list are read once, before the loop)
+    if n.k == "while" or i == n.kids.len - 1: lix_cands(g, n.kids[i], &cands)
+  if cands.len == 0: return 0
+  var names: [Str] = []
+  for name in cands:
+    if name in g.lix: continue
+    let v = lookup(g, name)
+    if v < 0: continue
+    let kd = g.vars[v].kind
+    if not (kd == "local" or kd == "param" or kd == "ref" or kd == "view"): continue
+    let t = g.vars[v].ty
+    if tkind(g, t) != "list": continue
+    let et = inner_of(t)
+    if not (et == "Int" or et == "Float" or et == "Str"): continue
+    var u = LixUse(0, false)
+    for i in 0..n.kids.len: lix_scan(g, n.kids[i], name, &u)
+    if u.bad or u.sites == 0: continue
+    names.push(name + "")
+  if names.len == 0: return 0
+  open(&g, "{{")
+  var ixs: [Str] = []
+  var on: [Str] = []
+  for name in names:
+    let ix = tmp(&g)
+    emit(&g, "vu_lix " + ix + " __attribute__((cleanup(vu_lix_drop))) = {{0}};   /* searches of " + name + " (lix_loop) */")
+    let v = lookup(g, name)
+    emit(&g, lix_fn(inner_of(g.vars[v].ty)) + "_init(&" + ix + ", (" + var_lv(g, v) + ").len);")
+    ixs.push(ix)
+    on.push(ix + ".on")
+  # two copies, chosen by whether a list is long enough for an index: with one, the loop as before
+  # (with the other copy beside it, clang compiled a short list's search loop with 34 more
+  # instructions a search)
+  g.lix_skip[n.id] = true
+  let before = snapshot(g)
+  open(&g, "if (" + join(on, " || ") + ") {{")
+  for i in 0..names.len:
+    g.lix[names[i]] = ixs[i] + ""
+    g.lix_v[names[i]] = lookup(g, names[i])
+  let d = stmt(&g, n)
+  for name in names: lix_note(&g, n.line, "searches of " + name + " look in an index once they pay")
+  close(&g)
+  restore(&g, before)
+  open(&g, "else {{")
+  # (no index in this copy, nor in its inner loops: "")
+  for name in names: g.lix[name] = ""
+  g.rep_mute += 1
+  let d2 = stmt(&g, n)
+  g.rep_mute -= 1
+  close(&g)
+  g.lix_skip.remove(n.id)
+  for name in names:
+    g.lix.remove(name)
+    g.lix_v.remove(name)
+  close(&g)
+  if d and d2: return 2
+  return 1
+
+# A hand-written search loop n of a list with an index (lix_loop): the index finds the position p,
+# and the loop runs as written over p..p + 1 (or no passes), or over the whole list once the index
+# is off (its table dropped): 0 if n isn't one, else 1, or 2 when it doesn't end
+fn lix_range(var g: G, n: Node) -> Int:
+  let m = lix_range_match(n)
+  if not m.ok: return 0
+  let lnode = n.kids[1].kids[0]
+  let ix = lix_of(g, lnode)
+  if ix == "": return 0
+  let lv = lookup(g, m.list)
+  let et = inner_of(g.vars[lv].ty)
+  if probe_type(&g, m.x) != et: return 0
+  open(&g, "{{")
+  push_scope(&g, false)
+  let clo = tmp(&g)
+  let chi = tmp(&g)
+  let vlo = new_var(&g, "$" + clo, "Int", clo, "local", true, false, n.line)
+  declare(&g, vlo)
+  let vhi = new_var(&g, "$" + chi, "Int", chi, "local", true, false, n.line)
+  declare(&g, vhi)
+  emit(&g, "int64_t " + clo + " = 0, " + chi + " = 0;")
+  # (an index that's off, its table dropped: the loop over all of the list)
+  emit(&g, "if (!" + ix + ".on) " + chi + " = (" + var_lv(g, lv) + ").len;")
+  # (what the search looks for is computed as on the first pass, so only when there is one)
+  open(&g, "else if ((" + var_lv(g, lv) + ").len > 0) {{")
+  let bm = bw_begin(&g, lnode, "")
+  let xb = bw_begin(&g, m.x, et)
+  let pv = tmp(&g)
+  let lp = tmp(&g)
+  let xv = tmp(&g)
+  var xdecl = ct(g, et) + " " + xv + " = " + xb.code + ";"
+  if et == "Str": xdecl = "const vu_str *" + xv + " = &(" + xb.code + ");"
+  let find = "({{ const " + ct(g, bm.ty) + " *" + lp + " = &(" + bm.code + "); " + xdecl + " " + lix_fn(et) + "(&" + ix + ", " + lp + "->data, " + lp + "->len, " + xv + "); }})"
+  let fx = bw_end(&g, m.x, xb, find, "Int")
+  let fl = bw_end(&g, lnode, bm, fx.code, fx.ty)
+  emit(&g, "int64_t " + pv + " = " + fl.code + "; if (" + pv + " >= 0) {{ " + clo + " = " + pv + "; " + chi + " = " + pv + " + 1; }}")
+  close(&g)
+  var r = synth_node(&g, "range", n.line)
+  r.name = n.name + ""
+  var a = synth_node(&g, "name", n.line)
+  a.name = "$" + clo
+  var b = synth_node(&g, "name", n.line)
+  b.name = "$" + chi
+  r.kids.push(a)
+  r.kids.push(b)
+  r.kids.push(copy_node(n.kids[2]))
+  let d = s_range(&g, r)
+  lix_note(&g, n.line, "a search of " + m.list + ": through its index once that pays")
+  let sc = g.scopes.pop()
+  emit_drops_scope(&g, sc)
+  close(&g)
+  if d: return 2
+  return 1
+
+# for v in xs: if v == x: ... with an index for xs: the range form above (each_as_range makes it for
+# numbers when the body doesn't name xs)
+fn lix_each(var g: G, n: Node) -> Int:
+  if not lix_each_match(n).ok or lix_of(g, n.kids[0]) == "": return 0
+  g.synth -= 10
+  let r = lix_each_range(n, g.synth + 1)
+  if lix_range_match(r).ok: return lix_range(&g, r)
+  return 0
+
+# ---- search functions: fn index_of(xs: [T], x: T) -> Int: for j in 0..xs.len: if xs[j] == x: return j
+# (or for v in xs: if v == x: return true), then return -1 (false): a call of one on a list with an
+# index (lix_loop) looks in the index instead, once it's on (lix_call)
+
+# A return's value as C, when it's j (the position: "$p") or a literal of type t, else ""
+fn lix_lit(e: Node, j: Str, t: Str) -> Str:
+  if t == "Int" and e.k == "name" and e.name == j: return "$p"
+  if t == "Int" and e.k == "int" and not e.big: return "INT64_C({e.ival})"
+  if t == "Int" and e.k == "un" and e.op == "-" and e.kids[0].k == "int" and not e.kids[0].big: return "(-INT64_C({e.kids[0].ival}))"
+  if t == "Bool" and e.k == "bool":
+    if e.flag: return "true"
+    return "false"
+  return ""
+
+fn lix_fn_shape(g: G, f: Node, name: Str) -> Str:
+  let info = g.fns[name]
+  let rt = info.ret + ""
+  if (rt != "Int" and rt != "Bool") or info.params.len != 2: return ""
+  var li = -1
+  for i in 0..2:
+    let pa = info.params[i]
+    if pa.is_var or pa.is_own or pa.is_const: return ""
+    let t = pa.ty
+    if t == "[Int]" or t == "[Float]" or t == "[Str]": li = i
+  if li < 0: return ""
+  let xi = 1 - li
+  if "[" + info.params[xi].ty + "]" != info.params[li].ty: return ""
+  let b = f.kids[f.kids.len - 1]
+  if b.k != "block" or b.kids.len != 2: return ""
+  let last = b.kids[1]
+  if last.k != "return" or last.kids.len != 1: return ""
+  let miss = lix_lit(last.kids[0], "", rt)
+  if miss == "": return ""
+  var lp = copy_node(b.kids[0])
+  if lp.k == "each":
+    if lp.kids[0].k != "name": return ""
+    lp = lix_each_range(lp, -1)
+  let m = lix_range_match(lp)
+  if not m.ok or m.list != info.params[li].name or not lix_is(m.x, info.params[xi].name): return ""
+  let body = lp.kids[2]
+  let th = body.kids[body.kids.len - 1].kids[1]
+  if th.kids.len != 1 or th.kids[0].k != "return" or th.kids[0].kids.len != 1: return ""
+  let hit = lix_lit(th.kids[0].kids[0], lp.name, rt)
+  if hit == "": return ""
+  return "{li}|{xi}|" + hit + "|" + miss
+
+fn lix_prepare(var g: G, items: [Node]):
+  var found: {Str: Str} = {}
+  for name, f in g.fns:
+    if name == "main" or f.item < 0 or f.fails or name in g.extern_fns or name in g.fn_inst: continue
+    if items[f.item].op == "extern" or items[f.item].k != "fn": continue
+    let s = lix_fn_shape(g, items[f.item], name)
+    if s != "": found[name] = s
+  for name, s in found: g.lix_fns[name] = s + ""
+
+# A call of a search function: its list argument's name and its value argument
+fn lix_call_match(g: G, e: Node) -> LixM:
+  if e.k != "call" or e.kids.len != 3 or e.kids[0].k != "name" or not (e.kids[0].name in g.lix_fns): return lix_no()
+  if lookup(g, e.kids[0].name) >= 0: return lix_no()
+  for i in 1..3:
+    if e.kids[i].k != "arg" or e.kids[i].flag or e.kids[i].kids.len != 1: return lix_no()
+  let parts = g.lix_fns[e.kids[0].name].split("|")
+  let la = e.kids[1 + (int(parts[0]) else 0)].kids[0]
+  let xa = e.kids[1 + (int(parts[1]) else 0)].kids[0]
+  if la.k != "name" or not lix_simple(xa): return lix_no()
+  return LixM(true, la.name + "", copy_node(xa))
+
+# The call as written while the index is off, else the index's answer (CT("", "") when e isn't one)
+fn lix_call(var g: G, e: Node, expect: Str) -> CT:
+  let m = lix_call_match(g, e)
+  if not m.ok: return CT("", "")
+  let parts = g.lix_fns[e.kids[0].name].split("|")
+  let lnode = e.kids[1 + (int(parts[0]) else 0)].kids[0]
+  let ix = lix_of(g, lnode)
+  if ix == "": return CT("", "")
+  let lv = lookup(g, m.list)
+  let et = inner_of(g.vars[lv].ty)
+  if probe_type(&g, m.x) != et: return CT("", "")
+  g.lix_skip[e.id] = true
+  let orig = g_call(&g, e, expect)
+  g.lix_skip.remove(e.id)
+  let bm = bw_begin(&g, lnode, "")
+  let xb = bw_begin(&g, m.x, et)
+  let pv = tmp(&g)
+  let lp = tmp(&g)
+  let xv = tmp(&g)
+  var xdecl = ct(g, et) + " " + xv + " = " + xb.code + ";"
+  if et == "Str": xdecl = "const vu_str *" + xv + " = &(" + xb.code + ");"
+  let rt = g.fns[e.kids[0].name].ret + ""
+  let find = "({{ const " + ct(g, bm.ty) + " *" + lp + " = &(" + bm.code + "); " + xdecl + " int64_t " + pv + " = " + lix_fn(et) + "(&" + ix + ", " + lp + "->data, " + lp + "->len, " + xv + "); " + pv + " >= 0 ? " + parts[2].replace("$p", pv) + " : " + parts[3] + "; }})"
+  let fx = bw_end(&g, m.x, xb, find, rt)
+  let fl = bw_end(&g, lnode, bm, fx.code, fx.ty)
+  rep_note(&g, "calls of " + e.kids[0].name + " on " + m.list + " look in its index once that pays")
+  return CT("(" + ix + ".on ? " + fl.code + " : " + orig.code + ")", orig.ty)

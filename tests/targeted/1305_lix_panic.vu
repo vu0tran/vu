@@ -1,0 +1,19 @@
+# attack: the value a hand-written search looks for fails at pass 900 of a loop whose index is built (ks[q] past ks's end): the index computes it once, before the search, as the search's first pass did, so the program stops with the same message at the same line; before that, a search of an empty list whose value would fail (never computed: no passes)
+# expect: panic index 900 out of bounds for a list of length 900
+fn main():
+  var xs: [Int] = []
+  for i in 0..500: xs.push(i * 2)
+  var ks: [Int] = []
+  for i in 0..900: ks.push(i)
+  let none: [Int] = []
+  var c = 0
+  for q in 0..1000:
+    for j in 0..none.len:
+      if none[j] == ks[q + 5000]:
+        c += 1
+        break
+    for j in 0..xs.len:
+      if xs[j] == ks[q]:
+        c += 1
+        break
+  print("{c}")

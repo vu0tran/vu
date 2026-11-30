@@ -1,0 +1,66 @@
+# attack: searches of a [Str] through the index (lix_loop): x in xs, the hand-written first-position search (names[j] == key), for v in names with the found Str used (v.len, v + "!"), and for v in names whose body names the list too; keys made each pass ("k{i}"), the empty Str, 1-, 8-, 16-, 17- and 300-byte Strs, Strs differing only in their last byte, a prefix of another, duplicates (the first position), misses; lists of 11 (too short for an index), 12 and 3,000
+# expect: output 11:10/327/8/10 12:11/569/9/11 3000:2252/85409944/6338/2252 | e0 a1 b2 c3 d4 f5 g6 -1 -1 h3 | 15
+fn run(n: Int) -> Str:
+  var names: [Str] = []
+  for i in 0..n:
+    if i % 4 == 1: names.push(names[i / 2])
+    else: names.push("k{(i * 7919) % (2 * n)}")
+  var hits = 0
+  var pos = 0
+  var lens = 0
+  var named = 0
+  for q in 0..2 * n + 3:
+    let key = "k{(q * 104729) % (2 * n)}"
+    if key in names: hits += 1
+    var p = -1
+    for j in 0..names.len:
+      if names[j] == key:
+        p = j
+        break
+    pos += p * (q % 50 + 1)
+    for v in names:
+      if v == key:
+        let w = v + "!"
+        lens += w.len - 3
+        break
+    for v in names:
+      if key == v:
+        named += names.len / names.len
+        break
+  return "{n}:{hits}/{pos}/{lens}/{named}"
+
+fn edge() -> Str:
+  var long = ""
+  for i in 0..300: long += "x"
+  var names: [Str] = ["", "a", "abcdefgh", "abcdefghijklmnop", "abcdefghijklmnopq", long, long + "y", "abcdefghijklmnoq"]
+  for i in 0..60: names.push("pad{i}")
+  names.push("")
+  let keys = ["", "a", "abcdefgh", "abcdefghijklmnop", "abcdefghijklmnopq", long, long + "y", long + "z", "abcdefghijklmno", "abcdefghijklmnoq"]
+  var out: [Str] = []
+  for t in 0..40:
+    for k in keys:
+      var p = -1
+      for j in 0..names.len:
+        if names[j] == k:
+          p = j
+          break
+      if t == 39:
+        if p == 7: out.push("h3")
+        elif p >= 0: out.push("{["e", "a", "b", "c", "d", "f", "g"][p]}{p}")
+        else: out.push("-1")
+  return " ".join(out)
+
+fn count_in(names: [Str], keys: [Str]) -> Int:
+  var c = 0
+  for k in keys:
+    if k in names: c += 1
+  return c
+
+fn main():
+  var parts: [Str] = []
+  for n in [11, 12, 3000]: parts.push(run(n))
+  var ks: [Str] = []
+  for i in 0..30: ks.push("pad{i * 2}")
+  var big: [Str] = []
+  for i in 0..30: big.push("pad{i}")
+  print(" ".join(parts) + " | " + edge() + " | {count_in(big, ks)}")

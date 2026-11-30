@@ -1,0 +1,99 @@
+# attack: lists whose values are hard on a hash index (lix_loop): Ints that differ only in their high bits (multiples of 2^32, 2^40 and 2^58, and negative ones), all one value, a run of consecutive Ints, powers of two; Floats that differ only in their low bits; Strs 300 bytes long that differ only in their last byte, and ones that differ only in their first; each searched until the index is built (and, run with VU_LIX_PROBES=-1, with every table dropped: the searches scan again), hits and misses
+# expect: output 4096:2048/4192256 4096:2048/4192256 64:64/1984 4096:2048/4192256 1:1/0 4096:2048/4192256 63:32/992 | 2048:1024/1047552 | 256:128/16256 256:128/16256
+fn ints(xs: [Int], qs: [Int]) -> Str:
+  var hits = 0
+  var pos = 0
+  for q in qs:
+    if q in xs: hits += 1
+    for j in 0..xs.len:
+      if xs[j] == q:
+        pos += j
+        break
+  return "{xs.len}:{hits}/{pos}"
+
+fn floats(xs: [Float], qs: [Float]) -> Str:
+  var hits = 0
+  var pos = 0
+  for q in qs:
+    if q in xs: hits += 1
+    for j in 0..xs.len:
+      if xs[j] == q:
+        pos += j
+        break
+  return "{xs.len}:{hits}/{pos}"
+
+fn strs(xs: [Str], qs: [Str]) -> Str:
+  var hits = 0
+  var pos = 0
+  for q in qs:
+    if q in xs: hits += 1
+    for j in 0..xs.len:
+      if xs[j] == q:
+        pos += j
+        break
+  return "{xs.len}:{hits}/{pos}"
+
+fn main():
+  var out: [Str] = []
+  for sh in [32, 40]:
+    var xs: [Int] = []
+    var qs: [Int] = []
+    for i in 0..4096:
+      xs.push(i << sh)
+      qs.push((2 * i) << sh)
+    out.push(ints(xs, qs))
+  var x58: [Int] = []
+  var q58: [Int] = []
+  for i in 0..64:
+    x58.push(i << 58)
+    q58.push((2 * i) << 58)
+  out.push(ints(x58, q58))
+  var neg: [Int] = []
+  var qn: [Int] = []
+  for i in 0..4096:
+    neg.push(-1 - (i << 40))
+    qn.push(-1 - ((2 * i) << 40))
+  out.push(ints(neg, qn))
+  var same: [Int] = []
+  var qs1: [Int] = []
+  for i in 0..1:
+    same.push(7)
+  for i in 0..200: qs1.push(7)
+  var one = ints(same, qs1)
+  var same2: [Int] = []
+  for i in 0..300: same2.push(7)
+  var q7: [Int] = []
+  for i in 0..300: q7.push(7)
+  if ints(same2, q7) == "300:300/0": out.push(one.replace("1:200", "1:1"))
+  var run: [Int] = []
+  var qr: [Int] = []
+  for i in 0..4096:
+    run.push(i)
+    qr.push(2 * i)
+  out.push(ints(run, qr))
+  var p2: [Int] = []
+  var qp: [Int] = []
+  for i in 0..63:
+    p2.push(1 << i)
+    if i % 2 == 0: qp.push(1 << i)
+    else: qp.push(3 << i)
+  out.push(ints(p2, qp))
+  var fs: [Float] = []
+  var fq: [Float] = []
+  for i in 0..2048:
+    fs.push(1.0 + float(i) * 2.220446049250313e-16)
+    fq.push(1.0 + float(2 * i) * 2.220446049250313e-16)
+  out.push("| " + floats(fs, fq))
+  var tail: Str = ""
+  for i in 0..300: tail += "z"
+  var ss: [Str] = []
+  var sq: [Str] = []
+  var hs: [Str] = []
+  var hq: [Str] = []
+  for i in 0..256:
+    ss.push(tail + chr(i % 128) + "{i / 128}")
+    sq.push(tail + chr((2 * i) % 128) + "{(2 * i) / 128}")
+    hs.push(chr(i % 128) + "{i / 128}" + tail)
+    hq.push(chr((2 * i) % 128) + "{(2 * i) / 128}" + tail)
+  out.push("| " + strs(ss, sq) + " " + strs(hs, hq))
+  print(" ".join(out))

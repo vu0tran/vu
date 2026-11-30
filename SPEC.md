@@ -1258,6 +1258,11 @@ let lo = min(xs)                        # min/max of a list, or of two or more n
 if 3 in xs: ...                         # whether an element == 3 (lists of Int, Float, Byte, Bool, Str)
 ```
 
+A loop that searches a list it doesn't change (`x in xs`, `for j in 0..xs.len: if xs[j] == x: ...;
+break`, or a call of a function that is such a search) builds a hash index of it once the searches
+have looked at a few times its length (Int, Float and Str lists), and frees it when the loop ends:
+the same answers (the first position, by `==`), without a scan each.
+
 Text: strings are bytes, and these read them as UTF-8 characters, with Python's names and results:
 
 ```
@@ -1320,8 +1325,9 @@ let k = from_hex("00ff")?          # fails on anything but hex digits in pairs; 
 vu check file.vu            # errors only: no binary, no C compiler (milliseconds)
 vu check --checks file.vu   # also: the index and overflow checks each loop still makes on every pass,
                             # and the structs whose lists are kept as a list per field, and the loops
-                            # whose reads through an index list (xs[idx[i]]) are fetched ahead, and the list
-                            # literals looped over or scanned (x in [...]) in place, with no list made
+                            # whose reads through an index list (xs[idx[i]]) are fetched ahead, the list
+                            # literals looped over or scanned (x in [...]) in place, with no list made, and
+                            # the loops whose searches of a list look in an index
 vu check --index file.vu    # also: what the language server knows (items, fields, variables' types), as JSON lines
 vu check --caps file.vu     # what the program can reach: the capabilities main asks for (fs, os, net, ffi)
 vu check --dups file.vu     # functions defined under the same name in more than one module

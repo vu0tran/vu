@@ -5873,3 +5873,86 @@ nodes, like M1) differs from Zen 3's and Intel's (about 100,000) with nothing in
 them apart, so only a measurement would get both. vu_mrehash's and the dense maps' constants, and
 --memo-train (which measures on the machine already), are unchanged. `vu check --checks` still notes
 "fetched 16 keys ahead" for Int-map lookups on x86, where that copy is compiled out.
+## Searches through an index (branch idea-index-search)
+
+**lix_loop (c4_stmt.vu; vu_lix_* in rt/runtime.c).** A loop that searches a list it doesn't change
+scanned it on every search: n searches of an m-element list cost n*m. Values never alias, so only
+the list's own name can change it; when the loop's body names it only to search it, read its
+elements and length, or loop over it, the loop gets an index of it, built lazily: the searches scan
+as before and count the elements they looked at, and once that passes 24 times the list's length (6
+for Strs), the positions go into a hash table (open addressing; a slot holds the first position of
+its value, plus one: 4 bytes, at least 2 slots an element), and the loop's later searches look there.
+A loop that searches too few times never builds it. The table is freed when the loop ends (a C cleanup, so also on break, return,
+`?` and fail); an inner loop of a loop that has one shares it. The searches: `x in xs`; `for j in
+0..xs.len: if xs[j] == x: ...` ending in break or return (x on either side, no other break or
+continue in it), which then runs over the one position the index finds; `for v in xs: if v == x:
+...` the same way; and calls of search functions (lix_prepare: a list and a value parameter, a body
+that is such a loop returning the position or a literal, then a literal), which look in the index
+instead of calling. The value looked for has no calls and is computed once, as on the search's first
+pass (not at all for an empty list), so a failure is the same. Int, Float and Str lists. Equality is
+the scan's: a NaN is never found, -0.0 finds 0.0 (both hashed as +0.0), Strs byte for byte, and the
+first position wins. The hash is keyed by the per-run key, and a table whose building probes past 8
+slots an element on average (keys chosen to collide) is dropped: the searches scan again. Lists
+shorter than 48 Ints or Floats (12 Strs) get no index, and the loop comes in two copies chosen when
+it starts, so theirs is the loop as before. `vu check --checks` notes "searches of xs look in an index
+once they pay", "a search of xs: through its index once that pays" and "calls of index_of on names
+look in its index once that pays". The compiler's own source has 6 such loops (the fixed point holds).
+
+Measured on the M1 Max, shared with other sessions (load 10-23), medians of 5 alternating runs,
+identical output, instructions of the whole run (bench/round4/index_search/NOTES.md has every table;
+the Rust and Go twins are written as a Rust or Go programmer would: `contains`, `position`, `any`,
+`slices.Contains`, `slices.Index`, a range loop):
+
+| program | origin/main | this branch | Rust | Go |
+|---|---|---|---|---|
+| in_int: `k in xs`, 100,000 Ints, 100,000 searches | 0.982 s, 14.54 G | 0.002 s, 0.024 G | 0.828 s, 14.79 G | 3.929 s, 47.31 G |
+| find_str: a first-position search loop, 50,000 Strs x 50,000 | 3.270 s, 28.19 G | 0.004 s, 0.060 G | 5.424 s | 4.804 s |
+| fn_str: the same in `fn index_of` | 2.524 s, 28.18 G | 0.004 s, 0.059 G | 4.943 s | 4.767 s |
+| any_float: `for v in xs: if v == key`, 100,000 Floats x 100,000 | 3.140 s, 39.40 G | 0.004 s, 0.027 G | 2.599 s | 2.651 s |
+| in_int, 64 Ints x 10M (indexed) | 0.167 s, 1.296 G | 0.088 s, 0.372 G | 0.132 s | 0.244 s |
+| find_str, 40 Strs x 2M (indexed) | 0.080 s, 1.233 G | 0.055 s, 0.585 G | 0.274 s | 0.247 s |
+
+Small inputs: lists too short for an index (in_int 20 x 20M, any_float 30 x 10M, fn_str 8 x 5M) the
+same instructions as origin/main (2.372/2.372 G, 1.305/1.305 G, 1.256/1.251 G) and the same time;
+find_str 8 x 5M 1.263 to 1.296 G (+2.6%), the same time (0.118/0.115 s). Big lists searched too few
+times (1M Ints x 10, 1M Strs x 4) the same instructions (0.039/0.039 G, 0.504/0.507 G). A table built
+just before the loop ends (100,000 Ints x 40) 0.020 G both. Memory: the table is about the size of
+an [Int] (1M Ints searched 200 times: maximum resident set 17.9 MB against 9.5 MB). Not measured on
+Linux.
+
+Attack rounds. Round 1 (1300-1306): x in xs, the hand-written search with x on both sides and for v
+in xs with the found value used, over Ints (duplicates, the first position, the extremes, negative
+values, a run of consecutive values, lists of 0, 1, 47, 48 and 5,000), Floats (NaN in the list and
+searched for, -0.0 and 0.0 each finding the other, infinities, a subnormal, 0.1 + 0.2), Strs (empty,
+1 to 300 bytes, differing in the last byte, a prefix, keys made each pass, lists of 11, 12 and
+3,000); leaving the loop by return (also from inside the search), fail, a break out of an outer loop,
+a while loop whose condition searches, an inner loop entered again after the outer one pushed; loops
+that change the list (a dedupe that pushes, an element written, replaced, sorted, swapped, passed with
+&, for var, named in a closure) and searches the index can't stand for (a call in the value, an
+else, a continue, a statement after the if); the value looked for failing at pass 900 (the same
+panic) and one never computed for an empty list; search functions over the three types, the list
+first or second, other miss values, and look-alikes that aren't searches (three parameters, a var
+parameter, a second statement, i + 1 returned, a generic one). Found: by measuring, small lists cost
+more than before (find_str with 8 Strs 14% more instructions and 5-17% slower, any_float with 30 Floats
++4%): first a flag so a short list's searches run the old code, and then, since the copy with the
+index beside it still cost clang 34 instructions a search (measured by editing the C), two copies of
+the loop; and an interpolated Str key ("n{q}") kept a search function's call from the index (its text
+parts weren't counted as simple). Round 2 (1307, 1308): a var parameter, rows of a list of lists, a
+view of a field, generic instances, recursion, a search inside a search's found branch (only the
+inner one indexed: the outer one's branch has a break), a found Str returned, NUL and high bytes, a
+while true loop, a par loop beside it; Ints differing only in their high bits (multiples of 2^32,
+2^40 and 2^58), all one value, powers of two, Floats a unit in the last place apart, 300-byte Strs
+differing in the first or last byte: found nothing (and no table dropped). Round 3 (1309), after the
+two copies: a function ending in a while true loop that searches, a long and a short list searched by
+one loop (the short one scanning in the indexed copy), inner loops searching the same lists, a Str
+built and moved in the body: found nothing. Every test also ran under ASan/UBSan built with the index
+forced on from the first search at every size (VU_LIX_MIN=0, VU_LIX_K=0), and with every table dropped
+(VU_LIX_PROBES=-1), counting the tables built and dropped (VU_LIX_TRACE): the same output. try.sh
+(ASan/UBSan/LSan, C audit) and gcc 14's audit on every new test; all 1059 targeted tests pass
+(`run_quick.sh ""`). Not run here: the full gate.
+
+Not handled: a list that's a struct field (`s.items`) or reached through a call; searches by a field
+of struct elements (`for p in people: if p.id == id`); lists the loop changes (a dedupe that pushes
+what it didn't find keeps scanning); Byte and Bool lists; generic search
+functions and methods; a search whose value has a call; a list passed to any other function inside
+the loop (even a read-only parameter).

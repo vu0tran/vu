@@ -1,0 +1,39 @@
+# attack: searches of a [Float] through the index (lix_loop) keep =='s meaning: a NaN in the list is never found and a NaN searched for finds nothing (x in xs false, the hand-written search -1), -0.0 finds the first 0.0 or -0.0 and 0.0 finds a -0.0 that comes first (the position printed, and the sign of what's there: 1/x), infinities, the smallest subnormal, values a bit apart (0.1 + 0.2 against 0.3), duplicates (the first position); each searched 200 times so the index is built, in a list of 300
+# expect: output nan:F/-1 neg0:T/3/-inf pos0:T/3/-inf inf:T/5 ninf:T/6 sub:T/7 0.3:T/8 0.30000000000000004:T/9 1.5:T/10 2.5:F/-1 | 0.0:T/2/inf -0.0:T/2/inf
+fn first(xs: [Float], x: Float) -> Str:
+  var hit = false
+  var p = -1
+  var sign = 0.0
+  for t in 0..200:
+    hit = x in xs
+    p = -1
+    for j in 0..xs.len:
+      if xs[j] == x:
+        p = j
+        break
+    if p >= 0: sign = 1.0 / xs[p]
+  var s = "F"
+  if hit: s = "T"
+  s += "/{p}"
+  if x == 0.0: s += "/{sign}"
+  return s
+
+fn main():
+  let inf = 1.0 / 0.0
+  let nan = inf - inf
+  var xs: [Float] = [nan, 2.0, nan, -0.0, 7.0, inf, -inf, 5e-324, 0.3, 0.1 + 0.2, 1.5, 0.0, -0.0, 1.5]
+  for i in 0..286: xs.push(1000.0 + float(i) * 0.5)
+  var out = "nan:" + first(xs, nan)
+  out += " neg0:" + first(xs, -0.0)
+  out += " pos0:" + first(xs, 0.0)
+  out += " inf:" + first(xs, inf)
+  out += " ninf:" + first(xs, -inf)
+  out += " sub:" + first(xs, 5e-324)
+  out += " 0.3:" + first(xs, 0.3)
+  out += " {0.1 + 0.2}:" + first(xs, 0.1 + 0.2)
+  out += " 1.5:" + first(xs, 1.5)
+  out += " 2.5:" + first(xs, 2.5)
+  var ys: [Float] = [1.0, 3.0, 0.0, -0.0]
+  for i in 0..100: ys.push(float(i) + 0.5)
+  out += " | 0.0:" + first(ys, 0.0) + " -0.0:" + first(ys, -0.0)
+  print(out)

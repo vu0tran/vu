@@ -144,6 +144,14 @@ out=$($VU check --checks targeted/1146_ins_fetch_plain.vu 2>&1); rc=$?
 [ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'inserts into . fetched 16 keys ahead')" -eq 2 ] && echo "$out" | grep -q 'inserts into g fetched' && echo "$out" | grep -q 'inserts into h fetched'
 check "check --checks: names the loops whose inserts are fetched ahead (only those whose keys can be computed ahead)" $? "rc=$rc out=[$out]"
 
+# --checks says which loops search a list through an index (lix_loop, c4_stmt.vu): in 1304, only the
+# loop over r (none of its hand-written searches can use it), none of the loops that change their
+# list; in 1306, the four calls of search functions on lists the loop doesn't change
+out=$($VU check --checks targeted/1304_lix_plain.vu 2>&1); rc=$?
+out2=$($VU check --checks targeted/1306_lix_search_fns.vu 2>&1)
+[ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'look in an index once they pay')" -eq 1 ] && echo "$out" | grep -q 'searches of r look' && ! echo "$out" | grep -q 'through its index' && [ "$(echo "$out2" | grep -c 'calls of .* look in its index')" -eq 4 ]
+check "check --checks: names the loops whose searches look in an index (none that change the list)" $? "rc=$rc out=[$out] out2=[$out2]"
+
 # --checks says which loops run their chases' calls 16 at a time (chase_loop, c4_stmt.vu)
 out=$($VU check --checks targeted/1087_tree_interleave.vu 2>&1); rc=$?
 out2=$($VU check --checks targeted/1090_tree_plain_loops.vu 2>&1)

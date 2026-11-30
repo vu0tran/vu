@@ -288,7 +288,12 @@ fn gen_kind(var g: G, e: Node, expect: Str) -> CT:
   if k == "map": return g_map(&g, e, expect)
   if k == "try": return die_ct(g, e.line, "'?' must be applied to a whole value on its own: let v = f(x)?, x = f(x)?, return f(x)?, or f(x)? on its own line")
   if k == "orelse": return g_orelse(&g, e, expect)
-  if k == "call": return g_call(&g, e, expect)
+  if k == "call":
+    # (a search function's call on a list with an index: lix_call)
+    if g.lix.len > 0 and not (e.id in g.lix_skip):
+      let lc = lix_call(&g, e, expect)
+      if lc.ty != "": return lc
+    return g_call(&g, e, expect)
   if k == "lambda": return g_lambda(&g, e, expect)
   return die_ct(g, e.line, "internal error: can't generate " + k)
 
@@ -701,6 +706,10 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
         var f = "vu_has_i64"
         if et == "Float": f = "vu_has_f64"
         scan = "({{ const " + ct(g, bm.ty) + " *" + lv + " = &(" + bm.code + "); " + xdecl + " " + f + "(" + lv + "->data, " + lv + "->len, " + xv + "); }})"
+      # (a list the loop being generated searches and doesn't change: through its index, lix_loop)
+      let lx = lix_of(g, e.kids[1])
+      if lx != "":
+        scan = "(" + lx + ".on ? ({{ const " + ct(g, bm.ty) + " *" + lv + " = &(" + bm.code + "); " + xdecl + " " + lix_fn(et) + "(&" + lx + ", " + lv + "->data, " + lv + "->len, " + xv + ") >= 0; }}) : " + scan + ")"
       let li = bw_end(&g, e.kids[0], xb, scan, "Bool")
       return bw_end(&g, e.kids[1], bm, li.code, li.ty)
     if tkind(g, bm.ty) != "map": err(g, e.line, "'in' checks whether a key is in a map, an element in a list, or a Str inside a Str; this is " + tn(bm.ty))

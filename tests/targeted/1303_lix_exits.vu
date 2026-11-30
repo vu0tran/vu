@@ -1,0 +1,78 @@
+# attack: a loop with an index (lix_loop) left every way, after its index is built (LeakSanitizer sees whether it's freed): return from inside it and from a hand-written search in it, fail from it, break of the outer loop from an inner one, a while loop whose condition searches; an inner loop entered again after the outer loop pushed to the list (each entry its own index, which sees the new element); the list searched by two nested loops (one index, the outer one's)
+# expect: output 903 35 fail:fifty 120 334 | 200 201 202 203 204 | 6150 | 205
+fn find_ret(xs: [Int], qs: [Int]) -> Int:
+  for q in qs:
+    if q in xs and q > 900: return q
+  return -1
+
+fn find_pos(xs: [Int], qs: [Int]) -> Int:
+  for q in qs:
+    for j in 0..xs.len:
+      if xs[j] == q and q > 30: return j
+      if xs[j] == q: break
+  return -1
+
+fn throws_in(xs: [Str], qs: [Str]) -> Int throws:
+  var c = 0
+  for q in qs:
+    if q in xs: c += 1
+    if c == 50: fail "fifty"
+  return c
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..1000: xs.push(i * 3 / 3 + 0 * i)
+  var qs: [Int] = []
+  for i in 0..2000: qs.push((i * 7) % 1003 + 0 * i)
+  var out = "{find_ret(xs, qs)}"
+  var ys: [Int] = []
+  for i in 0..100: ys.push(i)
+  out += " {find_pos(ys, qs)}"
+  var ss: [Str] = []
+  for i in 0..100: ss.push("s{i}")
+  var ks: [Str] = []
+  for i in 0..500: ks.push("s{i % 150}")
+  let r = throws_in(ss, ks) else -1
+  if r == -1: out += " fail:fifty"
+  # (break out of the outer loop from inside an inner one)
+  var found = 0
+  for a in 0..1000:
+    var stop = false
+    for b in 0..10:
+      if a * 10 + b in xs: found += 1
+      if found == 120:
+        stop = true
+        break
+    if stop: break
+  out += " {found}"
+  var i = 0
+  while i < 5000 and not (i * 3 - 1000 in xs):
+    if i % 2 == 0 and (i + 2000) in ys: i += 1
+    if i % 3 == 0 and (i - 200) in ys: i += 1
+    i += 1
+  out += " {i}"
+  # (the outer loop pushes, so each inner loop has its own index)
+  var zs: [Int] = []
+  for i2 in 0..200: zs.push(i2)
+  var counts: [Str] = []
+  for r2 in 0..5:
+    var c = 0
+    for q in 0..400:
+      if q in zs: c += 1
+    counts.push("{c}")
+    zs.push(200 + r2)
+  out += " | " + " ".join(counts)
+  # (two nested loops search zs: the outer one holds the index)
+  var t = 0
+  for a in 0..30:
+    for b in 0..300:
+      if b in zs: t += 1
+  out += " | {t}"
+  var u = 0
+  for a in 0..300:
+    for v in zs:
+      if v == a:
+        u += 1
+        break
+  out += " | {u}"
+  print(out)

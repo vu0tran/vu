@@ -1,0 +1,115 @@
+# attack: lists of every kind of variable a loop can search with an index: a var parameter (a pointer in C), an element of a list of lists (for row in rows, a fresh index each row), a field read into a view (let xs = s.items), a list inside a generic function's instance (Int and Str), a recursive function's own loop (one index a call), a search inside a search's found branch, a found Str moved out of the loop (for v in xs: if v == k: return v), keys with NUL and high bytes, a while true loop left by break, a par loop (left as it was)
+# expect: output 4950 | 300 300 300 | 75 | 50 60 | 60 | 30 | k77 none | 3 | 100 | 64 | 99
+type Bag:
+  items: [Int]
+  name: Str
+
+fn var_param(var xs: [Int]) -> Int:
+  var s = 0
+  for q in 0..100:
+    if q in xs: s += q
+  xs.push(1)
+  return s
+
+fn gen_count[T](xs: [T], qs: [T]) -> Int:
+  var c = 0
+  for q in qs:
+    if q in xs: c += 1
+  return c
+
+fn depth(xs: [Int], d: Int) -> Int:
+  if d == 0: return 0
+  var c = 0
+  for q in 0..60:
+    if q * d in xs: c += 1
+  return c + depth(xs, d - 1) - depth(xs, d - 1) + 0 * d
+
+fn find_name(xs: [Str], k: Str) -> Str:
+  for t in 0..100:
+    for v in xs:
+      if v == k: return v
+  return "none"
+
+fn main():
+  var out: [Str] = []
+  var a: [Int] = []
+  for i in 0..100: a.push(i)
+  out.push("{var_param(&a)}")
+  var rows: [[Int]] = []
+  for r in 0..3:
+    var row: [Int] = []
+    for i in 0..300: row.push(i * (r + 1))
+    rows.push(row)
+  var rs: [Str] = []
+  for row in rows:
+    var c = 0
+    for q in 0..300 * 3:
+      if q % 3 == 0 and q / 3 * 3 in row: c += 0
+      if q < 300 and q * (rs.len + 1) in row: c += 1
+    rs.push("{c}")
+  out.push(" ".join(rs))
+  let bag = Bag([1, 2, 3], "b")
+  var b2 = Bag([], "c")
+  for i in 0..300: b2.items.push(i * 4)
+  let items = b2.items
+  var c = 0
+  for q in 0..300:
+    if q in items: c += 1
+  out.push("{c}")
+  var gi: [Int] = []
+  for i in 0..100: gi.push(i * 2)
+  var gq: [Int] = []
+  for i in 0..100: gq.push(i)
+  var gs: [Str] = []
+  for i in 0..100: gs.push("s{i}")
+  var gsq: [Str] = []
+  for i in 0..60: gsq.push("s{i * 1}")
+  out.push("{gen_count(gi, gq)} {gen_count(gs, gsq)}")
+  var dz: [Int] = []
+  for i in 0..100: dz.push(i * 4)
+  out.push("{depth(dz, 4)}")
+  # a search inside a search's found branch
+  var o: [Int] = []
+  for i in 0..60: o.push(i)
+  var p: [Int] = []
+  for i in 0..60: p.push(i * 2)
+  var nested = 0
+  for q in 0..60:
+    for j in 0..o.len:
+      if o[j] == q:
+        for k in 0..p.len:
+          if p[k] == q:
+            nested += 1
+            break
+        break
+  out.push("{nested}")
+  var names: [Str] = []
+  for i in 0..200: names.push("k{i}")
+  names.push("a" + chr(0) + "b")
+  names.push(chr(233) + chr(255))
+  out.push(find_name(names, "k77") + " " + find_name(names, "k200"))
+  var odd = 0
+  for t in 0..50:
+    if "a" + chr(0) + "b" in names: odd = 1
+    if chr(233) + chr(255) in names: odd = odd + 2
+    if "a" in names: odd += 100
+  out.push("{odd}")
+  var wq = 0
+  var wc = 0
+  while true:
+    if wq in dz: wc += 1
+    wq += 1
+    if wq == 400: break
+  out.push("{wc}")
+  var pr: [Int] = []
+  for i in 0..64: pr.push(0)
+  par for q in 0..64:
+    if q * 4 in dz: pr[q] = 1
+  var pc = 0
+  for v in pr: pc += v
+  out.push("{pc}")
+  var tc = 0
+  for q in 0..200:
+    if q in gi: tc += 1
+  out.push("{tc - 1}")
+  print(" | ".join(out) + bag.name[0..0])

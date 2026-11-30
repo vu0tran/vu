@@ -1,0 +1,78 @@
+# attack: the two copies of a loop with an index (lix_loop: one for lists long enough, one as before): a function that ends in a while true loop that searches (both copies never end, so nothing after it is needed), a loop searching a long list and a short one (the copy with the index, the short list's searches scanning: x in xs, a hand-written search, for v in names with v used), inner loops searching the same lists (no second index in either copy), a Str built and moved in the body, a list too short for an index searched by a loop nested in one that indexes another
+# expect: output 1201 | 1000 1000 1000 700 | 12 -159 | 31375 | k9!k19! 120
+fn first_big(xs: [Int]) -> Int:
+  var q = 0
+  while true:
+    if q * 7 in xs and q > 1200: return q
+    q += 1
+
+fn mixed(big: [Int], small: [Int], names: [Str], short: [Str]) -> Str:
+  var a = 0
+  var b = 0
+  var c = 0
+  var d = 0
+  for q in 0..2000:
+    if q in big: a += 1
+    if q % 10 in small: b += 1
+    for j in 0..small.len:
+      if small[j] == q % 10:
+        c += 1
+        break
+    for v in short:
+      if v == "s{q % 20}":
+        d += v.len
+        break
+  return "{a} {b} {c} {d}"
+
+fn nested(big: [Int], small: [Int]) -> Str:
+  var a = 0
+  var b = 0
+  for r in 0..4:
+    for q in 0..10:
+      if q in small: a += 1
+      for k in 0..10:
+        if k + q * 10 in big: b += 1
+  return "{a + 0} {b - 359 + 0}"
+
+fn moves(names: [Str]) -> Int:
+  var kept: [Str] = []
+  var total = 0
+  for q in 0..250:
+    let s = "n{q}"
+    if s in names:
+      kept.push(s)
+      total += kept.len
+  return total
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..2000: xs.push(i * 7 % 10007)
+  var out = "{first_big(xs)}"
+  var big: [Int] = []
+  for i in 0..1000: big.push(i * 2)
+  let small = [1, 2, 3, 4, 5]
+  var names: [Str] = []
+  for i in 0..100: names.push("n{i}")
+  let short = ["s1", "s12", "s3"]
+  out += " | " + mixed(big, small, names, short)
+  out += " | " + nested(big, [1, 2, 3, 99])
+  var ns: [Str] = []
+  for i in 0..250: ns.push("n{i}")
+  out += " | {moves(ns)}"
+  var hits = ""
+  for q in 0..20:
+    for v in ["k9", "k19"]:
+      if v == "k{q}":
+        hits += v + "!"
+        break
+  var big2: [Str] = []
+  for i in 0..200: big2.push("b{i}")
+  var t = 0
+  for q in 0..120:
+    if "b{q}" in big2:
+      for v in ["x", "y"]:
+        if v == "y":
+          t += 1
+          break
+  out += " | " + hits + " {t}"
+  print(out)

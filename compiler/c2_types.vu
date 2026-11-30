@@ -281,6 +281,10 @@ type G:
   ipf_pre: {Int: Node} = {} # statement id -> the loop whose pass it starts: before it, the key 16 passes ahead is fetched (ins_prefetch)
   ipf_sv: {Str: Str} = {}   # (ins_prefetch: the variables the key's computation steps -> their copies in C)
   ipf_on: Bool = false      # (ins_prefetch: generating a loop's copies, or each_prefetch's)
+  lix: {Str: Str} = {}      # list variable -> the C index of its searches in the loop being generated (lix_loop)
+  lix_v: {Str: Int} = {}    # and the variable it is (a search names that one, not one shadowing it)
+  lix_skip: {Int: Bool} = {} # loops lix_loop is generating (not looked at again)
+  lix_fns: {Str: Str} = {}  # search functions (lix_prepare): name -> "list param|value param|C if found|C if not"
   spec: Bool = false        # generating a tried copy: failures are recorded in *spec_flag, nothing stops
   spec_flag: Str = ""       # the C pointer to the flag
   vdepth: Int = 0           # versioned loops being generated, innermost last (copies double per level)
