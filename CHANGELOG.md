@@ -5900,3 +5900,133 @@ tests and examples without an unordered loop still differs from main's only in t
 Tests: the 109 unordered, autopar and par targeted tests pass run_targeted, the new ones try.sh, and
 the autopar and unordered ones TSan (all threads and 2; 1183 excepted as before). Every result's bits
 are unchanged (the tests' Python models).
+
+## Parallel maps and filters (branch idea-par-map)
+
+A plain `for` loop that builds lists now runs on Vu's thread pool by itself when nothing could tell,
+with the same lists in the same order: `for x in xs: out.push(f(x))`, `for i in 0..n: out.push(g(i))`,
+a filter (`if p(x): out.push(x)`), a partition onto several lists. There is no keyword: Vu knows that
+a pass can't touch anything another pass sees (values never alias, and `vu check --pure` proves the
+calls pure), which a Rust or Go compiler can't assume of an ordinary loop (Rust needs rayon's
+`par_iter`, Go goroutines written by hand). Vu has no list comprehension or `.map` (std/data's
+helpers take closures, which the rule leaves out), so the loop is the form.
+
+**The rule (SPEC.md, "Parallel maps and filters").** The parser (`parmap_wrap`, c1_front.vu) keeps
+a loop as written and, beside it, its parallel form, when the loop is `for i in a..b` (`a` and `b`
+names, numbers, fields and `+ - *` of them, so evaluating them again costs nothing) or `for x in xs`
+(`xs` a variable or fields of one), its outputs are lists from outside that it pushes onto in
+statements and names nowhere else, it has no `break`, `continue`, `return`, `?`, `fail`, closure or
+`par`, and a pass does some work (`pm_work`: a call other than a few built-ins, a loop, a string
+built). The checker (`s_parmap`, c4_stmt.vu) compiles the parallel form only when the outputs are
+lists and the body passes autopar's rules (`ap_walk`: it writes only its own variables, calls only
+pure functions and effect-free built-ins, names no handle), outside a `par` loop and an OpenMP
+build; otherwise it compiles the loop as written, the same node, so what is keyed by its id
+(prefetches, `each_as_range`) applies as before. Only one of the two is ever compiled. `vu check
+--checks` notes each such loop: "its chunks go to the pool when chunk 0 shows the rest would take
+over 0.2 ms", or "kept in order on one thread: it calls print()", "it uses d other than to push onto
+it", "its passes do too little to be worth threads", ... (run_cli.sh checks 1347's and 1341's).
+
+**The parallel form.** Chunks of 4096 passes, as an unordered loop's. A loop of at most 4096 passes
+runs as written (`vu_pm_nch`: one test). A longer one runs chunk 0 in place onto the outputs, timed
+(in a function of its own, `cold_else`, as autopar's chunks are, so the loop as written stays small
+enough to inline); if at least two chunks are left and at chunk 0's rate they would take more than
+0.2 ms (`vu_pm_go`: more than one thread, not in a par loop's chunk, not in an exported function),
+they run as a `par for` over chunk indexes through autopar's `vu_par_run_auto` (the first of them
+timed again on the loop's thread, a panic caught on the pool, the first failing chunk run again on
+the loop's thread), each onto lists of its own (`parmap__empty`), which `parmap__join` then moves onto
+the outputs in chunk order (one reserve, a memcpy a chunk, the chunks' buffers freed); otherwise the
+rest runs in order onto the outputs. Each output gets the same elements in the same order either way.
+Over a list of plain elements, the chunks off the pool are index loops (`pm_as_index`, as
+`each_as_range`: the element a copy, the index unchecked), so a push of many elements at once still
+applies; over other elements they loop over a view, `xs[lo..hi]`, which binds `x` as `for x in xs`.
+
+**Benchmarks** (bench/round4/par_map/run.sh: pm.vu's kernels, a map of a range calling a Collatz
+step count, a filter of a range by trial division, a map over a list making a Str each, and a map of
+two operations a pass; Rust in order and with rayon's `par_iter` (1.5.3, built offline from the
+local registry), Go 1.22 in order and with goroutines (one part per CPU, a preallocated slice for a
+map, a slice per goroutine joined in order for the filter). Median of 5 alternated runs, wall
+seconds and instructions retired; the same output from every program. M1 Max, 10 cores, load average
+10-11 during the run, about ten agents sharing the machine, so the parallel times are noisy:
+
+| kernel, n x reps | origin/main | branch | branch, 1 thread | Rust | rayon | Go | goroutines |
+|---|---|---|---|---|---|---|---|
+| collatz 2M | 0.42 s 2.94G | **0.07 s** 2.41G | 0.45 s 2.86G | 0.30 s 2.01G | 0.05 s 2.03G | 0.43 s 2.35G | 0.09 s 2.12G |
+| primes 3M | 0.15 s 2.28G | **0.03 s** 2.28G | 0.15 s 2.12G | 0.16 s 1.32G | 0.03 s 1.34G | 0.14 s 1.48G | 0.04 s 1.49G |
+| strs 3M | 0.11 s 1.52G | **0.05 s** 1.60G | 0.12 s 1.76G | 0.25 s 4.54G | 0.08 s 4.55G | 0.29 s 5.96G | 0.09 s 4.61G |
+| cheap 10M | 0.06 s 0.37G | 0.06 s 0.37G | 0.06 s 0.38G | 0.06 s 0.25G | 0.06 s 0.30G | 0.12 s 1.25G | 0.09 s 0.89G |
+| collatz 1000 x 3000 | 0.71 s 4.86G | 0.68 s 4.84G | 0.69 s 4.85G | 0.20 s 1.33G | 0.28 s 4.09G | 0.23 s 1.44G | 0.16 s 1.65G |
+| primes 1000 x 20000 | 0.06 s 0.89G | 0.06 s 0.89G | 0.06 s 0.90G | 0.06 s 0.74G | 1.49 s 19.25G | 0.07 s 0.78G | 0.22 s 2.12G |
+| strs 1000 x 3000 | 0.06 s 0.76G | 0.06 s 0.79G | 0.06 s 0.80G | 0.17 s 3.05G | 0.34 s 5.83G | 0.20 s 3.24G | 0.18 s 3.47G |
+| cheap 1000 x 20000 | 0.09 s 0.46G | 0.09 s 0.47G | 0.10 s 0.48G | 0.09 s 0.32G | 1.12 s 15.21G | 0.16 s 1.09G | 0.20 s 1.51G |
+| collatz 20000 x 150 | 1.06 s 6.77G | **0.37 s** 3.16G | 1.05 s 6.73G | 0.30 s 2.00G | 0.09 s 2.53G | 0.43 s 2.12G | 0.10 s 2.10G |
+| primes 20000 x 1000 | 0.19 s 2.21G | 0.17 s 2.02G | 0.18 s 2.03G | 0.18 s 1.39G | 0.21 s 4.36G | 0.18 s 1.45G | 0.10 s 1.78G |
+| strs 20000 x 150 | 0.06 s 0.79G | 0.07 s 0.88G | 0.07 s 1.03G | 0.23 s 4.25G | 0.12 s 4.91G | 0.23 s 3.88G | 0.07 s 3.60G |
+| cheap 20000 x 1000 | 0.09 s 0.45G | 0.09 s 0.45G | 0.10 s 0.46G | 0.09 s 0.31G | 0.23 s 3.17G | 0.15 s 1.14G | 0.12 s 0.79G |
+
+Big inputs: 2.2 to 6 times as fast as origin/main, about as fast as rayon and the goroutines (Vu's
+maps keep their order with no code for it). Loops of 1000 passes never leave their thread and cost
+what they did (within 4% of the instructions); `cheap` is never parallel (too little work a pass), so
+it is the same everywhere. Rayon pays thousands of times over for its small loops (1.49 s for 20M
+tiny passes): Vu's timed first chunk is what keeps the pool asleep there. Two costs are left, both
+measured:
+
+- A program with a parallel map runs its Vu code on several threads, so the runtime's per-thread
+  state (free lists, drop depth) is `__thread`, not the plain statics of `VU_ONE_THREAD`, and on
+  macOS each access is a call (`_tlv_get_addr`). pm.vu's Str kernel at 1000 passes, which never uses
+  the pool: 0.79G instructions against 0.76G (+4%); the branch's C compiled with `VU_ONE_THREAD`
+  defined is within 0.4% of the loop as written (`VU_PARMAP=off`) at 4096 passes. Linux's thread-locals are cheap; not measured there. `pm_work`
+  keeps a program whose maps are all a few operations a pass (`cheap`) on one thread, as before.
+- When the timing says no (or with one thread), the chunks run in order in the function moved out of
+  line, and there the Str kernel took 20% more instructions than the loop as written inlined into
+  `main` (strs 20000 x 150 with `VU_THREADS=1`: 0.95G against 0.79G, with the runtime's statics in
+  both; the loop's C is the same, clang compiles it differently out of line). Keeping that code in
+  place instead (no `cold_else`) cost the loop of one chunk 28% (1.03G against 0.80G at 4096
+  passes), and no `__builtin_expect` 26%: both left out. Not solved.
+
+Other programs: bench/design's struct-of-arrays programs build to the same split lists as before
+(soa.vu, soa2.vu, soa3.vu, soa_hc.vu: 15, 25, 20 and 16 lines naming `_soa`, as on main);
+mandelbrot 8000 (its pixel loop is a map) is within noise of main's instructions (12.96-13.03G both);
+of the other examples none has such a loop. vlint (ts/) gets the parallel form on 256 of its loops
+(1,788 stay as written: an effect, a `continue`, a map, a call through a value, too little work...); its
+speed on the corpus wasn't measured (the corpus is a checkout this round can't touch). The
+compiler's own loops: none.
+
+**Found on the way, fixed (it was in idea-auto-par too):** a panic in a chunk that ran again on the
+loop's thread (or in chunk 0, moved out of line) had a backtrace naming the loop's line in its
+function instead of the line in the loop, since par chunks and moved code don't write the frame
+(targeted/1181 named line 14, its loop, not 15). Such code now writes the line in the function's
+frame through `vu_top` (`VU_AT_TOP`, and `VU_AT_PAR` only while no chunk is on the pool, whose threads
+share that frame), so 1181, 1342 and 1355 name the push's or the sum's line (run_cli.sh).
+
+**Attack rounds.**
+- Round 1 (1340-1351: lengths 0 to 100003 and negative ranges against a Python model, the forms,
+  panics in chunk 0, chunk 1 and on the pool, a later pass that hangs, a stack overflow, effects that
+  keep the order, nesting with par and unordered loops, six tasks at once, nested functions, generics,
+  a var parameter, a type with a `push` of its own, reads of everything outside). Found: (1) wrapping
+  a loop hid a `?` in its header from `hoist_tries`, and the compiler couldn't build itself: only loops
+  that pass the parser's rules are wrapped now; (2) the struct-of-arrays rewrite was turned off for any
+  program with such a loop (soa.vu, soa2.vu and soa_hc.vu lost their split lists), since the uncompiled
+  form's names had no types: the rewrite now judges the loop as written and keeps the parallel form
+  only where it leaves that loop alone (1353); (3) mandelbrot took 0.2-0.9% more instructions: chunks
+  looping over views lost `each_as_range`'s push of many elements at once, and a loop of two chunks
+  built per-chunk lists with no pool to run them (`pm_as_index`; the pool only for two chunks or
+  more); (4) a program whose maps were all a few operations a pass lost `VU_ONE_THREAD` and took 13%
+  more instructions on one thread (`pm_work`). My own test mistakes: a Python model with Python's `%`
+  on negatives, an `or` that short-circuited the failing index, and tests printing several lines.
+- Round 2 (1352-1355: plain structs and Floats as index loops, a body naming its list, ranges from
+  expressions, an output's length as the range's end, outputs of optionals, enums, maps and lists,
+  struct-of-arrays, trees built and dropped on the pool, backtraces; and 14 programs with errors in
+  such loops, whose messages are byte for byte origin/main's). Found: (5) the backtrace above; (6)
+  run_cli.sh's autopar count of "its chunks run on threads" counted my notes too: reworded.
+- Round 3 (every parallel-map test built optimized and run with 1, 2, 3 and all threads, with
+  `--malloc`, and with `VU_PARMAP=off`; `for _ in ...` over plain and Str lists): found nothing.
+
+Tests: targeted 1340-1355 pass with the rest (`run_quick.sh ""`); try.sh's ASan/UBSan and C audit are
+clean on each; each ran under ThreadSanitizer with all threads (no races, the right output or panic)
+except 1346, a stack overflow, which TSan on macOS kills with SIGKILL, as it does autopar's 1183.
+run_targeted.sh now runs the parmap tests under TSan in CI too. `VU_PARMAP=off` (at build time)
+compiles every such loop as written, for measuring. Not handled: outputs that are fields
+(`s.items.push(x)`), `for i in a..=b` and `by`, a range end with a call or an index, a pass that
+overflows the loop's own thread's stack while the pool runs (the message is right, the backtrace's
+line may be the loop's), what a failed chunk allocated (the program is stopping), and the two costs
+above. Spectral-norm's 3-5% against main (idea-auto-par's open problem) is untouched by this branch.

@@ -167,12 +167,14 @@ out2=$($VU check --checks targeted/1341_parmap_forms.vu 2>&1)
 check "check --checks: says which maps and filters run on threads, and why the others don't" $? "rc=$rc out=[$out] out2=[$out2]"
 
 # a parallel map's panic, from a chunk on the pool run again on the loop's thread (1342) or from chunk
-# 0 in place (1355), has the backtrace of the loop in order: the push's line in main, not the loop's
+# 0 in place (1355), has the backtrace of the loop in order: the push's line in main, not the loop's;
+# and so does a parallel unordered loop's (1181: the sum's line)
 out=$($VU run targeted/1342_parmap_panic_first.vu 2>&1); rc=$?
 out2=$($VU run targeted/1355_parmap_panic_trace.vu 2>&1); rc2=$?
-[ $rc -eq 101 ] && [ $rc2 -eq 101 ] && echo "$out" | grep -q "1342_parmap_panic_first.vu:15 in main" \
-  && echo "$out2" | grep -q "1355_parmap_panic_trace.vu:14 in main"
-check "parallel maps: a panic's backtrace names the line in the loop, as in order" $? "rc=$rc out=[$out] rc2=$rc2 out2=[$out2]"
+out3=$($VU run targeted/1181_autopar_panic_first.vu 2>&1); rc3=$?
+[ $rc -eq 101 ] && [ $rc2 -eq 101 ] && [ $rc3 -eq 101 ] && echo "$out" | grep -q "1342_parmap_panic_first.vu:15 in main" \
+  && echo "$out2" | grep -q "1355_parmap_panic_trace.vu:14 in main" && echo "$out3" | grep -q "1181_autopar_panic_first.vu:15 in main"
+check "parallel maps and unordered loops: a panic's backtrace names the line in the loop, as in order" $? "rc=$rc out=[$out] rc2=$rc2 out2=[$out2] rc3=$rc3 out3=[$out3]"
 
 printf 'fn main(os: Os) throws:\n  let s = os.read_stdin()?\n  print("{s.len}")\n' > "$work/rd.vu"
 out=$(head -c 200000 /dev/zero | $VU run "$work/rd.vu" 2>&1); rc=$?
