@@ -2577,12 +2577,16 @@ static inline uint64_t vu_fhash(const uint8_t *p, size_t n) { return vu_siphash(
    plus one), and the loop's later searches look there. The loop frees it when it ends (cleanup).
    Equality is the scan's: Floats by ==, so NaN is never found and -0.0 finds 0.0 (both hashed as
    +0.0); Strs byte for byte. The hashes are keyed by the per-run key; a table whose building probes
-   past 8 slots an element on average is dropped, and the searches go on scanning. */
+   past VU_LIX_PROBES slots an element on average is dropped (keys chosen to collide), and the
+   searches go on scanning. */
 #ifndef VU_LIX_K
 #define VU_LIX_K 24
 #endif
 #ifndef VU_LIX_MIN
 #define VU_LIX_MIN 48
+#endif
+#ifndef VU_LIX_PROBES
+#define VU_LIX_PROBES 8   /* (-1: every table dropped, for tests) */
 #endif
 #ifndef VU_LIX_KS
 #define VU_LIX_KS 6
@@ -2631,7 +2635,8 @@ static __attribute__((noinline)) void NAME(vu_lix *ix, const T *a, int64_t n) { 
     uint64_t mask = ((uint64_t)1 << lg) - 1; \
     uint32_t *s = (uint32_t *)calloc(mask + 1, sizeof(uint32_t)); \
     if (!s) return; \
-    int64_t budget = 8 * n + 64; \
+    int64_t budget = VU_LIX_PROBES * n + 64; \
+    if (VU_LIX_PROBES < 0) budget = -1; \
     for (int64_t i = 0; i < n; i++) { \
         if (SKIP) continue; \
         uint64_t h = (HASH) >> (64 - lg); \
@@ -2640,8 +2645,9 @@ static __attribute__((noinline)) void NAME(vu_lix *ix, const T *a, int64_t n) { 
             if (!e) { s[h] = (uint32_t)(i + 1); break; } \
             if (EQ) break; \
             h = (h + 1) & mask; \
-            if (--budget < 0) { free(s); VU_LIX_BUILT(n, 0); return; } \
+            if (--budget < 0) break; \
         } \
+        if (budget < 0) { free(s); VU_LIX_BUILT(n, 0); return; } \
     } \
     ix->slot = s; ix->mask = mask; ix->sh = 64 - lg; ix->on = true; \
     VU_LIX_BUILT(n, 1); \
