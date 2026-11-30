@@ -1,0 +1,8 @@
+# attack: xs[i] += v on an [Int] kept narrow overflowing Int (the element read at its width, widened to 8 bytes by an earlier store, the sum checked as a list's is)
+# expect: panic integer overflow
+fn main():
+  var xs: [Int] = []
+  for i in 0..1100000: xs.push(i % 3)
+  xs[5] = 9223372036854775800
+  for i in 0..xs.len: xs[i] += 8
+  print("{xs[0]}")

@@ -1,0 +1,10 @@
+# attack: xs[i] *= n and xs[i] >>>= n on an [Int] kept narrow, the last with a shift past 63: the same message as a list's
+# expect: panic shift by 64
+fn main():
+  var xs = [3] * 1100000
+  xs[1] *= 5
+  xs[2] >>>= 1
+  var k = 64
+  print("{xs[1]} {xs[2]}")
+  xs[3] >>>= k
+  print("{xs[3]}")

@@ -24,6 +24,7 @@ type Var:
   rgn: Str = ""   # a let whose value was built in a region (rgn_box): the region's C variable
   bits: Bool = false   # a [Bool] kept as bits (vu_bits: see bits_ok)
   hc: Str = ""   # a Str that can't change, a key of two or more lookups: its hash cache's C variable (hc_decl)
+  nlw: Str = ""   # an [Int] kept narrow (vu_nl: see nl_ok): the C variable holding its width
 
 # What the language server knows about a name: a top-level item (k: fn, type, enum, const, iface,
 # variant), or a variable (k: var; sig is its type; line its declaration).
@@ -57,6 +58,11 @@ type Place:
   ro: Bool      # inside a Shared value: read-only, whatever the variable
   n32: Str = ""   # an Int32 field ("Node.pos"): int32_t in C, read as an Int, writes range-checked
   bits: Str = ""  # an element of a [Bool] kept as bits (bits_ok): C that stores it, the value to follow
+  nlw: Str = ""   # an element of an [Int] kept narrow (nl_ok): its width's variable, the list, the index
+  nll: Str = ""
+  nli: Str = ""
+  nlu: Bool = false   # (the index was checked by the loop around it)
+  nlk: Str = ""       # (the width the loop's copy guesses, nl_gk)
 
 type CT:
   code, ty: Str
@@ -162,6 +168,15 @@ type G:
   pm_notes: {Int: Str} = {}     # vu check --checks: whether the map or filter on a line runs on threads, and why not (s_parmap)
   ap_notes: {Int: Str} = {}     # vu check --checks: whether the unordered loop on a line runs on threads, and why not
   bits_ok: {Int: Bool} = {}   # var xs = [b] * n whose name the rest of its block only indexes (bits_scan)
+  nl_on: Bool = true
+  nl_n: Int = 0   # [Int]s kept narrow made so far (none: no loop looks for them)
+  nl_mult: Int = 1   # the copies of loops around the loop being made (nl_versions)
+  nl_cur: Int = -4611686018427387904   # the loop whose copies are being made (its node's id)
+  nl_pok: {Str: Bool} = {}     # "f#j": f's j-th parameter, a borrowed [Int], may take one kept narrow (nl_prepare)
+  nl_args: {Int: Bool} = {}    # the arguments of the call being made that pass one (nl_spec)
+  nlbind: {Str: [Int]} = {}    # a function's copy (name__N<k>) -> the parameters it takes kept narrow
+  nl_fix: {Int: Str} = {}      # ... the width the loop copy being made is for ("3": 8 bytes; "g1": guessed)
+  nl_ok: {Int: Bool} = {}   # var xs: [Int] the rest of its block only indexes, pushes to, sorts and loops over (nl_uses)
   rgn_ok: {Int: Bool} = {}   # lets whose name the rest of their block only reads (rgn_reads)
   boxret: Str = ""   # compiling a function's boxing copy (box_variants): its node type's box name
   thr: {Str: Bool} = {}   # functions that may run code on other threads (par, spawn, or calls not known)
@@ -1843,6 +1858,7 @@ fn local_drop(g: G, v: Int) -> Str:
     if g.vars[v].ty == "Str": return "vu_spare_put_str(&" + sp + ", &" + lv + ");"
     return "vu_spare_put_" + mg(g, g.vars[v].ty) + "(&" + sp + ", &" + lv + ");"
   if g.vars[v].bits: return "vu_bits_free(&" + lv + ");"
+  if g.vars[v].nlw != "": return "vu_nl_free(&" + lv + ", " + g.vars[v].nlw + ");"
   let dc = drop_code(g, g.vars[v].ty, lv)
   if g.vars[v].rgn != "" and g.vars[v].state == "no": return "VU_RGN_DROP(" + g.vars[v].rgn + ", " + dc[0..dc.len - 1] + ");"
   return dc

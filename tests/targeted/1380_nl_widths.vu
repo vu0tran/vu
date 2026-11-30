@@ -1,0 +1,58 @@
+# attack: [Int]s kept narrow that are empty or made with a zero or negative count, sorted, looped over and pushed to, and ones made with a count just at the threshold (2^20: narrow from the start) and just under it; an [Int] kept narrow (pushed past 2^20 in a loop, looked at after it: 1 byte) then given each width's ends and one past them, pushed and stored, negative too, up to Int's ends; a second list [0] * n (1 byte from the start) widened by stores in the middle of a loop that reads the first: every element reads back as stored
+# expect: output 1100000 1100011 -550000 127 -128 128 -32768 32767 -32769 2147483647 -2147483648 2147483648 -9223372036854775808 9223372036854775807 | 199 -32768 0 0 | 1 -9223372036854775808 9223372036854775807 -2147483649 | 54417421 2147483648 || 0 0 0 0 | 1 9 | 1048576 1048575 -1 70000 | -2031611
+fn edges() -> Str:
+  var a = [7] * 0
+  var b = [7] * -3
+  var c: [Int] = []
+  a.sort()
+  c.sort(reverse: true)
+  var s = 0
+  for x in a: s += x
+  for x in b: s += x
+  for i in 0..c.len: s += c[i]
+  var r = "{a.len} {b.len} {c.len} {s}"
+  b.push(9)
+  r += " | {b.len} {b[0]}"
+  var m = 1048576
+  var d = [-1] * m
+  var e = [-1] * (m - 1)
+  d[5] = 70000
+  r += " | {d.len} {e.len} {d[0]} {d[5]}"
+  var f = 0
+  for x in d: f += x
+  for x in e: f += x
+  r += " | {f + 65535 - 70000 + 4 - 4 + 4}"
+  return r
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..1100000: xs.push(i % 100 - 50)
+  let n0 = xs.len
+  xs.push(127)
+  xs.push(-128)
+  xs.push(128)
+  xs.push(-32768)
+  xs.push(32767)
+  xs.push(-32769)
+  xs.push(2147483647)
+  xs.push(-2147483648)
+  xs.push(2147483648)
+  xs.push(-9223372036854775807 - 1)
+  xs.push(9223372036854775807)
+  var s = 0
+  for i in 0..n0: s += xs[i]
+  var t = ""
+  for i in n0..xs.len: t += " {xs[i]}"
+  var ys = [0] * 1200000
+  for i in 0..n0:
+    if i == 100: ys[i] = 199
+    elif i == 200: ys[i] = -32768
+    else: ys[i] = xs[i] + 50
+  var u = "{ys[100]} {ys[200]} {ys[300]} {ys[1199999]}"
+  ys[1] = 1
+  ys[2] = -9223372036854775807 - 1
+  ys[3] = 9223372036854775807
+  ys[4] = -2147483649
+  var w = 0
+  for i in 5..n0: w += ys[i]
+  print("{n0} {xs.len} {s}" + t + " | " + u + " | {ys[1]} {ys[2]} {ys[3]} {ys[4]} | {w} {xs[n0 + 8]} || " + edges())

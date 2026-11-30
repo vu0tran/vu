@@ -1,0 +1,26 @@
+# attack: xs[idx[i]] over lists big enough for the gather prefetch (4 MB), both kept narrow (idx at 4 bytes, xs at 2), read through idx's element D passes ahead at its width; then idx widened by a store in the middle of a gather that also writes it, and an index past xs's end on the last pass
+# expect: panic index 1100000 out of bounds for a list of length 1100000
+fn main():
+  let n = 1100000
+  var xs: [Int] = []
+  var idx: [Int] = []
+  var x = 99
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    xs.push((x >>> 33) % 30000)
+    idx.push((x >>> 20) % n)
+  var s = 0
+  for i in 0..idx.len: s += xs[idx[i]]
+  var t = 0
+  for j in idx: t += xs[j] % 7
+  print("{s} {t}")
+  var u = 0
+  for i in 0..idx.len:
+    u += xs[idx[i]]
+    if i == 500000: idx[i + 2] = 3000000000
+    if i == 500001: idx[i + 1] = 7
+  print("{u}")
+  idx[n - 1] = n
+  var v = 0
+  for i in 0..idx.len: v += xs[idx[i]]
+  print("{v}")

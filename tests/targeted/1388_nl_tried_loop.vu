@@ -1,0 +1,12 @@
+# attack: a loop the compiler tries with its checks deferred (a sum over an [Int] kept narrow, read one past its end on the last pass): the tried copy records the failure, and the checked copy stops with the list's message and line
+# expect: panic index 1100000 out of bounds for a list of length 1100000
+fn main():
+  var xs: [Int] = []
+  for i in 0..1100000: xs.push(i % 50)
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i] * 2 + xs[(i * 3) % xs.len]
+  print("{s}")
+  var t = 0
+  for i in 1..xs.len + 1: t += xs[i] - xs[i - 1]
+  print("{t}")

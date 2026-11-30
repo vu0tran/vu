@@ -1,0 +1,47 @@
+# attack: [Int]s passed where no copy for a narrow list can take them, so they stay lists: a generic function, a parameter the function slices, sorts a copy of or passes to a builtin, a function value bound to a local, a method call, a parameter passed on to a function that changes nothing but can't take one, and a function a local of the same name shadows later in the block
+# expect: output 4950 | 99 | 3 | 4950 | 4950 | 39900 | 4950 | 5
+fn first[T](xs: [T]) -> T:
+  return xs[xs.len - 1]
+
+fn show(xs: [Int]) -> Int:
+  let part = xs[0..2]
+  let t = "{part.len}"
+  return t.len % 1 + xs[xs.len - 1] - 96
+
+fn top(xs: [Int]) -> Int:
+  let ys = sorted(xs)
+  return ys[0] + xs.len - 100
+
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s += x
+  return s
+
+fn via(xs: [Int]) -> Int:
+  return show(xs) - 3
+
+fn ufcs(xs: [Int]) -> Int:
+  return total(xs)
+
+fn main():
+  var a: [Int] = []
+  for i in 0..40000: a.push(i % 100)
+  var b = [0] * 40000
+  for i in 0..b.len: b[i] = i % 100
+  var c = [0] * 40000
+  for i in 0..c.len: c[i] = i % 100
+  var d = [0] * 40000
+  for i in 0..d.len: d[i] = i % 100
+  var e = [0] * 40000
+  for i in 0..e.len: e[i] = i % 100
+  var r = "{total(a) / 400} | {first(b)} | {show(c)} | "
+  let f = total
+  r += "{f(d) / 400} | {e.ufcs() / 400} | {top(e)}"
+  var h = [0] * 40000
+  for i in 0..h.len: h[i] = i % 100
+  r += " | {total(h) / 400}"
+  let total = 5
+  var k = [0] * 40000
+  k[0] = total
+  r += " | {k[0]}"
+  print(r)

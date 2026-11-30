@@ -164,6 +164,12 @@ out=$($VU check --checks targeted/1304_lix_plain.vu 2>&1); rc=$?
 out2=$($VU check --checks targeted/1306_lix_search_fns.vu 2>&1)
 [ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'look in an index once they pay')" -eq 1 ] && echo "$out" | grep -q 'searches of r look' && ! echo "$out" | grep -q 'through its index' && [ "$(echo "$out2" | grep -c 'calls of .* look in its index')" -eq 4 ]
 check "check --checks: names the loops whose searches look in an index (none that change the list)" $? "rc=$rc out=[$out] out2=[$out2]"
+# --checks notes the loops that read [Int]s kept narrow (nl_versions, c4_stmt.vu): 1387's lists, read
+# by 12 loops; none of 1392's, used as lists are (passed whole, sliced, moved, captured, par)
+out=$($VU check --checks targeted/1387_nl_loop_copies.vu 2>&1); rc=$?
+out2=$($VU check --checks targeted/1392_nl_kept_as_list.vu 2>&1)
+[ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'is kept narrow: 1, 2, 4 or 8 bytes an element')" -eq 12 ] && echo "$out" | grep -q '(e is kept narrow' && ! echo "$out2" | grep -q 'kept narrow'
+check "check --checks: notes the loops that read [Int]s kept narrow (none for lists used as lists)" $? "rc=$rc out=[$out] out2=[$out2]"
 
 # --checks says which loops run their chases' calls 16 at a time (chase_loop, c4_stmt.vu)
 out=$($VU check --checks targeted/1087_tree_interleave.vu 2>&1); rc=$?

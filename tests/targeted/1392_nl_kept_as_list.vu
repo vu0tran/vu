@@ -1,0 +1,43 @@
+# attack: [Int]s that look like ones kept narrow but are used some other way (passed to a function, sliced, moved, assigned whole, captured by a closure, given to a par loop, pushed with a function named like a method, &xs[i]): each stays a list and works as one
+# expect: output 4999950000 | 2450 | 49995 | 3 | 99990 | 4999950000 | 7 | 3
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s += x
+  return s
+
+fn bump(var x: Int):
+  x += 2
+
+fn main():
+  var a: [Int] = []
+  for i in 0..100000: a.push(i)
+  var r = "{total(a)}"
+  var b = [1] * 50000
+  for i in 0..b.len: b[i] = i % 100
+  let part = b[0..100]
+  var ps = 0
+  for x in part: ps += x
+  r += " | {ps - 2500}"
+  var c = [0] * 50000
+  for i in 0..c.len: c[i] = i % 2
+  let moved = c
+  r += " | {total(moved) * 2 - 5}"
+  var d = [0] * 40000
+  d = [3] * 40000
+  r += " | {d[39999]}"
+  var e = [2] * 49995
+  let f = fn(i: Int) => e[i]
+  r += " | {f(3) * 49995}"
+  var g = [0] * 100000
+  par for i in 0..g.len: g[i] = i
+  var gs = 0
+  for x in g: gs += x
+  r += " | {gs}"
+  var h = [5] * 40000
+  bump(&h[1])
+  r += " | {h[1]}"
+  var k: [Int] = []
+  for i in 0..40000: k.push(i % 4)
+  k.sort(reverse: true)
+  r += " | {k[0]}"
+  print(r)

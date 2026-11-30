@@ -513,6 +513,7 @@ fn reserve(var g: G, e: Node) -> CT:
   write_check(&g, p, e.line, false)
   let n = value(&g, e.kids[1].kids[0], "Int")
   if p.ty == "Str": return CT("vu_str_reserve_n(&" + p.code + ", " + n.code + ", {e.line})", "~void")
+  if p.is_name and g.vars[p.root].nlw != "": return CT("vu_nreserve(&" + p.code + ", " + nl_wv(g, p.root) + ", " + n.code + ", {e.line})", "~void")
   return CT("vu_reserve_" + mg(g, p.ty) + "(&" + p.code + ", " + n.code + ", {e.line})", "~void")
 
 fn pop_call(var g: G, e: Node) -> CT:
@@ -520,6 +521,7 @@ fn pop_call(var g: G, e: Node) -> CT:
   let p = place(&g, e.kids[0].kids[0])
   if not p.ok or tkind(g, p.ty) != "list": err(g, e.line, ".pop() works on a list stored in a variable")
   write_check(&g, p, e.line, false)
+  if p.is_name and g.vars[p.root].nlw != "": return CT("vu_npop(&" + p.code + ", " + nl_wv(g, p.root) + ", {e.line})", "Int")
   return CT("vu_pop_" + mg(g, p.ty) + "(&" + p.code + ", {e.line})", inner_of(p.ty))
 
 # xs.copy_within(to, from, n): copies elements from..from+n to to..to+n, as memmove does (the two may
@@ -598,11 +600,13 @@ fn truncate_call(var g: G, e: Node) -> CT:
   let lp = tmp(&g)
   let nv = tmp(&g)
   let et = inner_of(p.ty)
+  var lct = ct(g, p.ty)
+  if p.is_name and g.vars[p.root].nlw != "": lct = "vu_nl"
   var drops = ""
   if not is_copy(g, et):
     let ev = tmp(&g)
     drops = "while (" + lp + "->len > " + nv + ") {{ " + ct(g, et) + " " + ev + " = " + lp + "->data[--" + lp + "->len]; " + drop_code(g, et, ev) + " }} "
-  return CT("({{ " + ct(g, p.ty) + " *" + lp + " = &" + p.code + "; int64_t " + nv + " = " + c.code + "; if (" + nv + " < 0 || " + nv + " > " + lp + "->len) vu_fail({e.line}, \"truncate(%lld) on a list of length %lld\", (long long)" + nv + ", (long long)" + lp + "->len); " + drops + lp + "->len = " + nv + "; }})", "~void")
+  return CT("({{ " + lct + " *" + lp + " = &" + p.code + "; int64_t " + nv + " = " + c.code + "; if (" + nv + " < 0 || " + nv + " > " + lp + "->len) vu_fail({e.line}, \"truncate(%lld) on a list of length %lld\", (long long)" + nv + ", (long long)" + lp + "->len); " + drops + lp + "->len = " + nv + "; }})", "~void")
 
 # Int expression e, every part proven exact in double (rprove's dex), computed in double arithmetic.
 fn dbl_code(var g: G, e: Node) -> Str:
@@ -625,6 +629,17 @@ fn push(var g: G, e: Node) -> CT:
   write_check(&g, p, e.line, false)
   let code = value(&g, e.kids[1].kids[0], inner_of(p.ty)).code
   let tv = tmp(&g)
+  if p.is_name and g.vars[p.root].nlw != "":
+    # (an [Int] kept narrow: the push returns its width, which a value that doesn't fit changes)
+    let w = nl_wv(g, p.root)
+    # (in a loop's copy for 8-byte elements, a push as a list's; in one that guesses width k, k's way
+    # while the list has it: nl_versions)
+    let fz = g.plain_idx.get(e.id, "")
+    if w == "3" and fz.startswith("^"): return CT("({{ int64_t " + tv + " = " + code + "; " + fz[1..fz.len] + " = " + tv + "; }})", "~void")
+    if w == "3": return CT("({{ int64_t " + tv + " = " + code + "; vu_npush_w(&" + p.code + ", " + tv + "); }})", "~void")
+    let k = nl_gk(g, p.root)
+    if k != "": return CT("({{ int64_t " + tv + " = " + code + "; " + w + " = vu_npushk(&" + p.code + ", " + w + ", " + k + ", " + tv + "); }})", "~void")
+    return CT("({{ int64_t " + tv + " = " + code + "; " + w + " = vu_npush(&" + p.code + ", " + w + ", " + tv + "); }})", "~void")
   let fused = g.plain_idx.get(e.id, "")
   if fused.startswith("^"):
     # (a push the loop around it made room for: stored in place, push_fusable in c4_stmt.vu)
@@ -754,6 +769,9 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
   var pre: [Str] = []
   var post: [Str] = []
   var codes: [Str] = []
+  # (the arguments that pass an [Int] kept narrow, nl_spec: its vu_nl and its width)
+  var nla: {Int: Bool} = {}
+  swap(&nla, &g.nl_args)
   var root_v: [Int] = []
   var root_mut: [Bool] = []
   var root_line: [Int] = []
@@ -868,7 +886,10 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
         root_line.push(a.line)
         ref_v.push(base_of(g, r.p.root))
         ref_arg.push(j)
-        if by_value(g, pt):
+        if j in nla:
+          c = "&" + r.p.code
+          cty = "vu_nl*"
+        elif by_value(g, pt):
           c = r.p.code + ""
           cty = ct(g, pt)
         else:
@@ -907,6 +928,7 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       let tv = tmp(&g)
       pre.push(cty + " " + tv + " = " + c + ";")
       c = tv
+    if j in nla: c = c + ", " + nl_wv(g, lookup(g, a.name))
     codes.push(c)
   for di in 0..def_idx.len:
     read_check(g, def_place[di], def_line[di])   # another argument may have moved it meanwhile
@@ -973,6 +995,15 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
         hint = ". Every route says who may call it, before the handler: web.Anyone, web.SignedIn(\"/login\") (or \"\" for 401) or web.Only(check)"
     err(g, e.line, disp(name) + "() takes {params.len} argument(s) (" + join(pl, ", ") + ") but got {n}" + hint)
   if spawn_line == 0: split_args(&g, e, params)
+  # (an [Int] kept narrow passed to a parameter that takes one: the function's copy for it, nl_spec)
+  var nlm: {Int: Bool} = {}
+  if g.nl_n > 0 and spawn_line == 0 and not (name in g.extern_fns):
+    for j in 0..params.len:
+      let a = e.kids[j + 1].kids[0]
+      if a.k == "name" and g.nl_pok.get(name + "#{j}", false):
+        let v = lookup(g, a.name)
+        if v >= 0 and g.vars[v].nlw != "": nlm[j] = true
+  for j, _ in nlm: g.nl_args[j] = true
   var args = call_args(&g, e, params, -1, 0)
   var pre: [Str] = []
   var post: [Str] = []
@@ -984,6 +1015,10 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
     var all = ["{spawn_line}"]
     for c in codes: all.push(c)
     return wrap(&g, pre, "vu_spawn_" + name + "(" + join(all, ", ") + ")", post, "~void")
+  if nlm.len > 0:
+    let ns = nl_spec(&g, name, nlm)
+    rep_note(&g, "a list kept narrow passed to " + disp(name) + " as it is")
+    return wrap(&g, pre, "fn_" + ns + "(" + join(codes, ", ") + ")", post, ret)
   let pm = g.plain_idx.get(e.id, "")
   if pm.startswith("@"):
     # a copy of the function with the arithmetic proven for these arguments' ranges unchecked (rprove)
@@ -1013,6 +1048,26 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
   let ks = kspec(&g, name, params, codes, pre)
   if ks != "": return wrap(&g, pre, "fn_" + ks + "(" + join(codes, ", ") + ")", post, ret)
   return wrap(&g, pre, "fn_" + name + "(" + join(codes, ", ") + ")", post, ret)
+
+# The copy of function name for a call passing [Int]s kept narrow to the parameters in m (made once
+# for each set of them, like kspec's copies): those parameters take the list and its width.
+fn nl_spec(var g: G, name: Str, m: {Int: Bool}) -> Str:
+  var key = name + "|nl"
+  var idx: [Int] = []
+  for j in 0..g.fns[name].params.len:
+    if j in m:
+      key += " {j}"
+      idx.push(j)
+  if key in g.kspecs: return g.kspecs[key] + ""
+  let ns = name + "__N{g.kspecs.len + 1}"
+  g.kspecs[key] = ns + ""
+  g.kbase[ns] = name + ""
+  g.nlbind[ns] = idx
+  let nf = FnInfo(copy_params(g.fns[name].params), g.fns[name].ret + "", g.fns[name].fails, g.fns[name].line, g.fns[name].item)
+  g.fns[ns] = nf
+  if name in g.fn_err: g.fn_err[ns] = g.fn_err[name] + ""
+  g.fn_queue.push(ns + "")
+  return ns
 
 # Closure specialization. A call that passes a known C function to a read-only parameter of function
 # type (a closure written in the call, a named function, a `let` bound to one, or such a parameter of
@@ -1574,6 +1629,7 @@ fn sort_method(var g: G, e: Node) -> CT:
   if nargs_of(e) > 1 or (nargs_of(e) == 1 and e.kids[1].name != "reverse"): err(g, e.line, "sort() takes no arguments, or reverse: true")
   write_check(&g, p, e.line, false)
   let rev = reverse_arg(&g, e, false)
+  if p.is_name and g.vars[p.root].nlw != "": return CT("vu_nsort(&" + p.code + ", " + nl_wv(g, p.root) + ", " + rev + ")", "~void")
   return CT("vu_sort_" + sf + "((" + p.code + ").data, (" + p.code + ").len, " + rev + ")", "~void")
 
 # xs.sort(by: fn(a, b) -> Bool): sorted so that a comes before b where the function says so (stable:

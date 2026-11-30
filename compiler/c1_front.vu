@@ -319,6 +319,11 @@ fn copy_ints(xs: [Int]) -> [Int]:
   for x in xs: out.push(x)
   return out
 
+fn has_int(xs: [Int], x: Int) -> Bool:
+  for y in xs:
+    if y == x: return true
+  return false
+
 # ============================================================================ lexer
 
 fn is_keyword(s: Str) -> Bool:

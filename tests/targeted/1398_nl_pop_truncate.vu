@@ -1,0 +1,33 @@
+# attack: xs.pop(), xs.truncate(n) and xs.reserve(n) on [Int]s kept narrow (a stack used for a depth-first walk, reserved first, popped down to empty, truncated and pushed again past a width), then a pop from the empty list: the same values and messages as a list's
+# expect: panic pop() from an empty list
+fn main():
+  let n = 1100000
+  var next = [0] * n
+  for i in 0..n: next[i] = (i * 7 + 1) % n
+  var stack: [Int] = []
+  stack.reserve(n)
+  var seen = [0] * n
+  stack.push(0)
+  var count = 0
+  var s = 0
+  while stack.len > 0:
+    let v = stack.pop()
+    if seen[v] != 0: continue
+    seen[v] = 1
+    count += 1
+    s += v % 1000
+    stack.push(next[v])
+    stack.push((v + 1) % n)
+  print("{count} {s} {stack.len}")
+  var xs: [Int] = []
+  for i in 0..1100000: xs.push(i % 50)
+  xs.truncate(1050000)
+  xs.push(1000000)
+  xs.reserve(10)
+  let a = xs.pop()
+  let b = xs.pop()
+  print("{xs.len} {a} {b}")
+  xs.truncate(0)
+  print("{xs.len}")
+  let c = xs.pop()
+  print("{c}")

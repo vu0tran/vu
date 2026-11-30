@@ -1,0 +1,9 @@
+# attack: a store one past the end of an [Int] kept narrow, of a value that would also widen it (the index is checked first: nothing is widened or written past the end)
+# expect: panic index 1100000 out of bounds for a list of length 1100000
+fn main():
+  var xs = [7] * 1100000
+  var j = 1099990
+  while j <= 1100000:
+    xs[j] = 100000 + j
+    j += 1
+  print("{xs[0]}")

@@ -1,0 +1,52 @@
+# attack: [Int]s kept narrow next to parallel maps (s_parmap: a list read or pushed in a map's body isn't narrowed), unordered loops run in chunks on the pool (autopar), and a loop over a narrow list that searches a tree laid out for it (tree_layout)
+# expect: output 528956833033 21214284 285127
+type Node:
+  key: Int
+  left, right: Node?
+
+fn insert(var t: Node?, k: Int):
+  if var n = t:
+    if k < n.key: insert(&n.left, k)
+    elif k > n.key: insert(&n.right, k)
+  else: t = Node(k, nil, nil)
+
+fn has(t: Node?, k: Int) -> Bool:
+  if n = t:
+    if k < n.key: return has(n.left, k)
+    elif k > n.key: return has(n.right, k)
+    return true
+  return false
+
+fn mix(x: Int) -> Int:
+  var h = x
+  for i in 0..3: h = (h *% 31 +% i) % 1000003
+  return h
+
+fn main():
+  let n = 1100000
+  var xs: [Int] = []
+  for i in 0..n: xs.push((i * 13) % 251)
+  # (a parallel map over the narrow-eligible xs: xs and out are used by the map, kept as lists)
+  var out: [Int] = []
+  for x in xs: out.push(mix(x))
+  var s1 = 0
+  for v in out: s1 +%= v
+  # (an unordered loop's chunks reading a narrow list)
+  var ys = [3] * n
+  for i in 0..n:
+    if i % 7 == 0: ys[i] = i % 100
+  var s2 = 0
+  unordered for i in 0..n:
+    s2 += ys[i] * 2
+  # (a loop over a narrow list searching a tree)
+  var t: Node? = nil
+  var k = 7
+  for i in 0..300000:
+    k = (k * 1103515245 + 12345) % 2147483648
+    insert(&t, k % 1000000)
+  var zs: [Int] = []
+  for i in 0..n: zs.push((i * 7919) % 1000000)
+  var found = 0
+  for z in zs:
+    if has(t, z): found += 1
+  print("{s1} {s2} {found}")

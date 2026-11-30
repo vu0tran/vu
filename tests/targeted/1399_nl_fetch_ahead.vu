@@ -1,0 +1,31 @@
+# attack: [Int]s kept narrow feeding the loops that fetch ahead and fuse: lookups in big Int-key maps (Int values, and Str values: the other layout) with keys from a narrow list (the key a distance ahead read at the list's width), inserts keyed by a narrow list's elements (the keys computed 16 passes ahead), a push the loop makes room for (the 8-byte copy), and a loop that guesses a list's width and widens it partway (the rest of the loop takes the general way)
+# expect: output 604999450000 1100000 800000 | 1000 600 | 1998 1000 | 1000000 4950 1275
+fn main():
+  let n = 1100000
+  var m: {Int: Int} = {}
+  for i in 0..n: m[i * 7] = i
+  var keys: [Int] = []
+  for i in 0..n: keys.push((i * 13) % n * 7)
+  var s = 0
+  var hits = 0
+  for k in keys:
+    s += m[k]
+    if k in m: hits += 1
+  # (a map whose values own something: the other Int-key map layout, rt/map_io.c)
+  var names: {Int: Str} = {}
+  for i in 0..400000: names[i * 7] = "v{i % 10}"
+  var nl = 0
+  for k in keys: nl += names.get(k, "").len
+  var cnt: {Int: Int} = {}
+  for i in 0..keys.len: cnt[keys[i] % 7000] = cnt.get(keys[i] % 7000, 0) + 1
+  var out: [Int] = []
+  for i in 0..1000: out.push(i * 2)
+  var big = [0] * 1100000
+  for i in 1..big.len:
+    if i == 600000: big[i] = 1000000
+    else: big[i] = big[i - 1] % 100 + 1
+  var t = 0
+  for i in 0..100: t += big[i]
+  var u = 0
+  for i in 600001..600051: u += big[i]
+  print("{s} {hits} {nl} | {cnt.len} {cnt[0] - cnt[0] + 600} | {out[999]} {out.len} | {big[600000]} {t} {u}")

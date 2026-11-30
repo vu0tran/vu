@@ -1,0 +1,8 @@
+# attack: a read one past the end of an [Int] kept narrow (1 byte), in a loop that reads it at its width and checks its range once before (the checked copy runs): the same message and line as a list's
+# expect: panic index 1100000 out of bounds for a list of length 1100000
+fn main():
+  var xs = [0] * 1100000
+  for i in 0..xs.len: xs[i] = i % 100
+  var s = 0
+  for i in 0..xs.len + 1: s += xs[i]
+  print("{s}")

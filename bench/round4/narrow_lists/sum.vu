@@ -1,0 +1,21 @@
+# Scans of a big [Int]: N values below 1,000 (default 16M: 128 MB as 8-byte Ints), summed and
+# counted REPS times (default 20). The scans' time goes to stderr.
+fn main(os: Os):
+    var n = 16000000
+    if os.env("N") != "": n = int(os.env("N")) else 16000000
+    var reps = 20
+    if os.env("REPS") != "": reps = int(os.env("REPS")) else 20
+    var xs: [Int] = []
+    var x = 12345
+    for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        xs.push((x >>> 33) % 1000)
+    let t0 = os.clock()
+    var s = 0
+    var small = 0
+    for _ in 0..reps:
+        for v in xs: s += v
+        for v in xs:
+            if v < 100: small += 1
+    eprint("scan loops {os.clock() - t0:.3} s")
+    print("{s} {small}")

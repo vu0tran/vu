@@ -1,0 +1,26 @@
+# xs[idx[i]] (bench/gather's g1): N wide Ints (default 16M) read through N random indices REPS times
+# (default 3), in a function the lists are passed to; the indices fit in 32 bits. The loops' time goes
+# to stderr.
+fn total(xs: [Int], idx: [Int]) -> Int:
+    var s = 0
+    for j in idx:
+        s +%= xs[j]
+    return s
+
+fn main(os: Os):
+    var n = 16000000
+    if os.env("N") != "": n = int(os.env("N")) else 16000000
+    var reps = 3
+    if os.env("REPS") != "": reps = int(os.env("REPS")) else 3
+    var xs: [Int] = []
+    var idx: [Int] = []
+    var x = 12345
+    for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        xs.push(x >> 7)
+        idx.push(((x >> 33) % n + n) % n)
+    let t0 = os.clock()
+    var s = 0
+    for _ in 0..reps: s +%= total(xs, idx)
+    eprint("lookup loops {os.clock() - t0:.3} s")
+    print("{s}")

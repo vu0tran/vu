@@ -1,0 +1,40 @@
+# attack: [Int]s kept narrow (nl_versions' copies) in loops that also search a list through an index (lix_loop: not a narrow one), keep a spare buffer between passes (spare_prep, shared by the copies), and call a pure function computed once (ph_enter) that takes a narrow list
+# expect: output 994980 17250 2705 40
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s += x
+  return s
+
+fn main():
+  let n = 1100000
+  var xs: [Int] = []
+  for i in 0..n: xs.push((i * 7) % 50000)
+  # (a hand-written search of the narrow xs: no index for it)
+  var hits = 0
+  for q in 0..40:
+    for j in 0..xs.len:
+      if xs[j] == q * 1237:
+        hits += j
+        break
+  # (a narrow list and a plain one searched in the same loop: the plain one gets the index)
+  var ys: [Str] = []
+  for i in 0..300: ys.push("w{i * 3}")
+  var big = [0] * n
+  var found = 0
+  for q in 0..2000:
+    big[q] = q % 120
+    let w = "w{q}"
+    if w in ys: found += 1 + big[q]
+  # (a spare in a loop with copies for the narrow big, and the narrow list passed to a pure call)
+  var lens = 0
+  for q in 0..50:
+    var s = ""
+    s += "{big[q]}-{q}"
+    var parts: [Int] = []
+    parts.push(s.len)
+    parts.push(big[q * 3])
+    lens += s.len + parts[1] + total(xs) % 1000
+  big[5] = 1000000000000
+  var after = 0
+  for q in 0..10: after += big[q] % 1000
+  print("{hits} {found} {lens} {after}")

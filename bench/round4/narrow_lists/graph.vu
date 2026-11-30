@@ -1,0 +1,50 @@
+# Breadth-first search over a random graph kept as flat lists (each vertex's edges are
+# tgt[off[v]..off[v + 1]]): N vertices (default 4M) of 0 to 2D edges each (D default 8), searched from
+# S sources (default 4). The searches' time goes to stderr.
+fn main(os: Os):
+    var n = 4000000
+    if os.env("N") != "": n = int(os.env("N")) else 4000000
+    var d = 8
+    if os.env("D") != "": d = int(os.env("D")) else 8
+    var srcs = 4
+    if os.env("S") != "": srcs = int(os.env("S")) else 4
+    var off: [Int] = []
+    var tgt: [Int] = []
+    var x = 12345
+    off.push(0)
+    for v in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        let deg = (x >>> 33) % (2 * d + 1)
+        for k in 0..deg:
+            x = x *% 6364136223846793005 +% 1442695040888963407
+            tgt.push((x >>> 33) % n)
+        off.push(tgt.len)
+    let t0 = os.clock()
+    var dist = [-1] * n
+    var q = [0] * n
+    var check = 0
+    for s in 0..srcs:
+        for i in 0..n: dist[i] = -1
+        let start = (s * 7919) % n
+        dist[start] = 0
+        q[0] = start
+        var head = 0
+        var tail = 1
+        while head < tail:
+            let v = q[head]
+            head += 1
+            let dv = dist[v] + 1
+            for e in off[v]..off[v + 1]:
+                let w = tgt[e]
+                if dist[w] < 0:
+                    dist[w] = dv
+                    q[tail] = w
+                    tail += 1
+        var sum = 0
+        var far = 0
+        for i in 0..n:
+            if dist[i] > far: far = dist[i]
+            if dist[i] > 0: sum += dist[i]
+        check += tail * 1000003 + sum * 101 + far
+    eprint("searches {os.clock() - t0:.3} s")
+    print("{tgt.len} {check}")

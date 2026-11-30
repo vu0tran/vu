@@ -6635,3 +6635,85 @@ line may be the loop's), what a failed chunk allocated (the program is stopping)
 above. Spectral-norm's cost against main (idea-auto-par's open problem) is untouched by this branch:
 sn.vu 5500, 3 runs, 10.40G instructions on origin/main, 10.87G on idea-auto-par merged with main,
 10.86G here (its C differs from idea-auto-par's only by `VU_AT_PAR` lines, empty in optimized builds).
+## Narrow Int lists (branch idea-narrow-lists)
+
+An `[Int]` whose values all fit in 1, 2 or 4 bytes is kept that narrow, chosen as the program runs and
+widened in place by the first value that doesn't fit. Rust and Go can't: their `Vec<i64>` and `[]int`
+may be seen through a slice or a pointer anywhere, while a Vu list's buffer is its owner's alone
+(values never alias), so its layout is the compiler's business, as `[Bool]` kept as bits and the
+struct-of-arrays rewrite already are. bench/round4/narrow_lists/NOTES.md has the design and every
+table.
+
+- **Which lists** (nl_ok, nl_uses in c4_stmt.vu): `var xs: [Int] = []` or `var xs = [v] * n` whose
+  name the rest of its block uses only as `xs[i]` (read, stored, `op=`), `xs.len`, `push`, `pop`,
+  `truncate`, `reserve`, `sort` and `for x in xs`, or passes to a borrowed `[Int]` parameter of a
+  function that does the same (nl_prepare in c5_build.vu, the largest such set; the call goes to a copy
+  of the function made for it, `name__N<k>`, taking the list and its width). Anything else keeps it a
+  list.
+- **The layout** (vu_nl in rt/runtime.c): the buffer, its length and capacity, and the width in a C
+  local of its own that every operation that can change it returns, so the C compiler sees where it
+  changes. A list is looked at once, at 2^20 elements (after a loop that pushed it there, in its own
+  buffer; or in the push that gets there); `[v] * n` that big starts narrow. A value that doesn't fit
+  widens it (every element copied; at most three times).
+- **Loops** (nl_versions): a loop naming such lists is made in copies chosen before it runs by their
+  widths, for the most used lists (at most 16 copies a loop nest, plus one with every list at 8 bytes
+  when some get none). A list the loop only reads is read at a fixed width in each copy (the sums
+  vectorize); one it changes gets an 8-byte copy, the loop as it always was, and copies that guess a
+  narrower width, each access testing the guess still holds. Small lists never narrow and run the
+  8-byte copy. Sorts sort at the width; gathers, lookups and inserts fetched ahead read a narrow index
+  list at its width. `vu check --checks` notes "xs is kept narrow" on the loops that read one;
+  `VU_NL=0` builds without it.
+
+Measured on the M1 Max at load 2-5, medians of 5 alternating runs, identical output, twins written as
+a Rust or Go programmer would (`Vec<i64>`, `[]int`):
+
+| program | origin/main | this branch | Rust | Go | vs main | instructions main / branch / Rust / Go | RSS main / branch |
+|---|---|---|---|---|---|---|---|
+| sum: 16M values < 1,000, 20 scans | 0.084 s | 0.068 s | 0.084 s | 0.229 s | **1.24** | 1.01 / 1.29 / 1.08 / 4.78 G | 124 / 124 MB |
+| hist: 16M values 0..255 into 256 counts | 0.060 s | 0.057 s | 0.059 s | 0.064 s | 1.05 | 1.44 / 1.56 / 1.67 / 2.82 G | 124 / 124 MB |
+| gather: xs[idx[i]], 16M, in a function | 0.152 s | 0.154 s | 0.173 s | 0.163 s | 0.99 | 1.07 / 1.33 / 0.89 / 2.02 G | 248 / 248 MB |
+| sort: 8M values < 2^31, 3 times | 0.163 s | 0.104 s | 0.324 s | 1.776 s | **1.57** | 2.44 / 2.09 / 4.63 / 10.54 G | 124 / 93 MB |
+| graph: BFS over flat lists, 4M vertices, 32M edges | 2.588 s | 1.639 s | 2.078 s | 1.993 s | **1.58** | 3.31 / 4.93 / 2.28 / 3.89 G | 339 / 301 MB |
+
+Under load (10-14, the other sessions taking memory bandwidth) sum gained 1.76x. The gather and the
+histogram gain nothing: the first waits on xs's random reads (already fetched ahead), the second on its
+counts' read-modify-write. Small inputs (below the threshold): sum, hist, gather and sort at 10,000
+elements run the same instructions and time as main; graph.vu at 10,000 vertices is 4% slower
+(0.219 s against 0.210; clang spills four lists' fields in the inner loop of a function made of 13,000
+lines of C by the copies) and 5% at 500,000 (its targets narrow, its distances don't yet). The
+threshold: with 32,768 a 100,000-element sum narrowed and lost 15%; at 2^20 (8 MB) 1M is even, 2M 1.14x,
+4M 1.21x. Costs: more instructions wherever a list narrows (narrow loads are widened; the look after a
+pushing loop is a pass; a loop that changes a narrow list tests its width), and code size (graph.vu's
+C 4,700 lines to 13,300, clang 0.24 s to 0.76 s on it). Not measured on Linux or x86.
+
+Not handled: lists of lists (`[[Int]]`), `[Int]` fields and map values, lists returned, moved, sliced,
+captured, given to `par`, tasks, JSON, FFI or builtins, initializers other than `[]` and
+`[literal] * n`, functions chase_loop interleaves or that take a function value (their lists stay
+lists), and unsigned widths (0..255 takes 2 bytes).
+
+Attack rounds. Round 1 (1380-1394): every width's ends and one past them, pushed and stored, up to
+Int's ends; sorts at each width, reversed, after a widening; reads and stores one past the end (the
+store's value would have widened it), `op=` overflow, a shift past 63, `[0] * n` too large (the same
+messages); two read lists and a changed one in nested loops, a store in an inner loop widening a list the
+outer loop reads; a tried loop failing on its last pass; break, continue and a return inside pushing
+loops; the wrapping and bitwise `op=`; a push narrowing mid-loop then widening twice; lists used as
+lists (passed, sliced, moved, assigned, captured, `par`, `&xs[i]`); gathers big enough for the prefetch
+with a widening mid-gather; a breadth-first search small and big. Found nothing (my own test mistakes
+aside). Round 2, after function copies, guessed widths, pop/truncate/reserve and the prefetch paths
+(1396-1399, and a differential run against origin/main's output of every program in tests/, examples/
+and bench/ that keeps a list narrow, servers left out): found two. The owned-value Int-key map
+template (map_io.c) lacked the narrow-key prefetch (vu_mpfn; ts/vtsc and vlint didn't build, nor 1084);
+chase_loop inlined a call taking a narrow list and read its buffer as 8-byte Ints (1101 crashed, 1108
+printed wrong sums: clang only warns about the pointer type, and Vu builds with -w), so those functions
+now take lists as lists. Found reading the code in that round: a list narrowed in its own buffer kept
+room for 8 times its elements, which a widening to 8 bytes then allocated in full (now half as many
+again as it holds; tests/memory/narrow_list.vu checks it on Linux). Also found by the benchmarks, not the tests: the
+first version turned off each_prefetch, ins_prefetch and fused pushes for narrow lists (pf_map.vu 0.165
+to 0.298 s); they now read a narrow list at its width. Round 3 (1395: an outer loop guessing a width
+while its inner loop widens the list, a loop sorting what it reads, a copy of a function called inside
+a loop copy, `?` and a struct built from narrow reads, pops and a truncate): found nothing. Since round
+2, every program that keeps a list narrow is also compiled with clang's incompatible-pointer-types
+warning as an error; none fails. The last differential run: 136 programs (of the 141 that keep a list
+narrow; the rest are servers), the same output, exit code and messages as origin/main. try.sh (ASan/UBSan, C audit) clean on every new test; the narrow
+programs among the targeted tests pass in run_targeted.sh's sanitizer and pool modes; a run_cli.sh
+check for the --checks note. Not run here: the full gate.

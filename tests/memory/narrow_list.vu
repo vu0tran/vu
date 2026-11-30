@@ -1,0 +1,29 @@
+# [Int]s kept narrow (vu_nl in rt/runtime.c): [0] * n of 8M takes a byte an element (8 MB, not 64), and
+# a list pushed past 2^20 small values, narrowed in its own buffer (room for 8 times its elements
+# then), widened to 8 bytes by one big value takes room for half as many again as it holds, not 8
+# times: about 24 MB for 2M elements, where its whole capacity would have been 128 MB.
+fn rss_kb(fs: Fs) -> Int:
+  let st = fs.read("/proc/self/status") else ""
+  for line in st.split("\n"):
+    if line.startswith("VmRSS:"):
+      let parts = line.split()
+      return int(parts[1]) else 0
+  return 0
+
+fn main(fs: Fs):
+  let first = rss_kb(fs)
+  var bad = ""
+  var z = [0] * 8000000
+  for i in 0..z.len: z[i] = i % 100
+  let a = rss_kb(fs)
+  if a > first + 20000: bad += "[0] * 8M: grew from {first} KB to {a} KB; "
+  var xs: [Int] = []
+  for i in 0..2000000: xs.push(i % 100)
+  xs.push(1 << 40)
+  var s = 0
+  for x in xs: s += x % 7
+  let b = rss_kb(fs)
+  if b > a + 60000: bad += "widened after narrowing: grew from {a} KB to {b} KB; "
+  if z[99] != 99 or xs.len != 2000001 or s < 0: bad += "wrong values; "
+  if bad == "": print("ok")
+  else: print(bad)

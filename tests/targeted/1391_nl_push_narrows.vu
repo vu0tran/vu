@@ -1,0 +1,22 @@
+# attack: a list pushed past 2^20 elements inside a loop whose copy stores by width (another list it changes is already narrow): it narrows in the push itself, mid-loop, then widens twice as bigger values come, while the loop goes on reading it
+# expect: output 1100000 1100000 604999450000 1099999 | 2 255 -129 70000 0
+fn main():
+  var a = [0] * 1100000
+  var xs: [Int] = []
+  var s = 0
+  for i in 0..1100000:
+    a[i] = i % 3
+    xs.push(i)
+    s += xs[i] - xs[i / 2] + a[i / 2]
+  var t = 0
+  for x in xs: t += x
+  var r = "{xs.len} {a.len} {t} {xs[1099999]}"
+  var ys: [Int] = []
+  for i in 0..1100000:
+    a[i] = 1
+    if i == 1090000: ys.push(255)
+    elif i == 1090001: ys.push(-129)
+    elif i == 1090002: ys.push(70000)
+    else: ys.push(2)
+  r += " | {ys[0]} {ys[1090000]} {ys[1090001]} {ys[1090002]}"
+  print(r + " {s - s}")

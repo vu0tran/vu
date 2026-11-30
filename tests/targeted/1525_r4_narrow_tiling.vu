@@ -1,0 +1,35 @@
+# attack: flat [Int]s kept narrow in nests tiling reorders or tiles (tile_loop): a fill, a transpose, a store that widens the list in the middle of a nest, and a sum of products
+# expect: output 382007500 1750000 4233600000000 2714770348269633536 602808729271000000
+fn main():
+  let n = 1050
+  var a = [0] * (n * n)
+  var t = [0] * (n * n)
+  for i in 0..n:
+    for j in 0..n:
+      a[i * n + j] = (i * 3 + j) % 100
+  for i in 0..n:
+    for j in 0..n:
+      t[j * n + i] = a[i * n + j]
+  # (values past 1 byte, then past 4, in the middle of the nest)
+  for i in 0..n:
+    for j in 0..n:
+      a[i * n + j] = a[i * n + j] * (i + 1) * (j + 1) * 40000
+  var s = 0
+  for i in 0..n:
+    for j in 0..n:
+      s +%= t[i * n + j] * 7 + a[j * n + i] % 1000
+  # (a tiled transpose whose stores widen t, kept at 1 byte so far, to 8 bytes)
+  for i in 0..n:
+    for j in 0..n:
+      t[j * n + i] = a[i * n + j] +% 70000
+  var ts = 0
+  for x in t: ts +%= x
+  var c = [0] * (64 * 64)
+  let m = 64
+  for i in 0..m:
+    for k in 0..m:
+      for j in 0..m:
+        c[i * m + j] +%= t[i * n + k] *% t[k * n + j]
+  var cs = 0
+  for x in c: cs +%= x
+  print("{s} {t[n + 2]} {a[n * n - 1]} {cs} {ts}")

@@ -181,6 +181,27 @@ static inline void vu_mpf_@@M@@(const @@M@@ *m, const @@KC@@ *ks, int64_t j, int
     __builtin_prefetch(ctrl + pos);
     __builtin_prefetch(&ents[pos]);
 }
+/* (the same with the keys in an [Int] kept narrow, ks its elements at width w: vu_nl) */
+static inline void vu_mpfn_@@M@@(const @@M@@ *m, const void *ks, unsigned w, int64_t j, int64_t n) {
+    uint8_t dm = m->dmode;
+    bool sip = m->sip;
+    int64_t nidx = m->nidx, dbase = m->dbase, dstep = m->dstep;
+    const uint8_t *ctrl = m->ctrl, *dval = m->dval;
+    const uint64_t *bits = m->bits;
+    const ME_@@M@@ *ents = m->ents;
+    if (j >= n) return;
+    @@KC@@ k = (@@KC@@)vu_nat(ks, w, j);
+    if (dm & 1) {
+        uint64_t o = (uint64_t)(int64_t)k - (uint64_t)dbase;
+        if (o < (uint64_t)nidx) { __builtin_prefetch(&bits[2 * (o >> 6)]); __builtin_prefetch(dval + o * (uint64_t)dstep); }
+        return;
+    }
+    if (!nidx) return;
+    uint64_t h = sip ? vu_hash_int((int64_t)k) : vu_hash_int_fast((int64_t)k, nidx);
+    uint64_t pos = h & (uint64_t)(nidx - 1);
+    __builtin_prefetch(ctrl + pos);
+    __builtin_prefetch(&ents[pos]);
+}
 /* Inserts fetched ahead (codegen's ins_prefetch, c4_stmt.vu): a loop that inserts or updates keys
    it computes from its counter, the elements of a list or variables it steps runs a copy of the key's
    computation 16 passes ahead, and starts fetching where that key's insert will write. The map grows
