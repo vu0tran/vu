@@ -38,10 +38,8 @@ jobs:
         run: |
           ./vu version
           git fetch -q --depth 1 origin main && git show FETCH_HEAD:compiler/vuc_seed.c > /tmp/vuc_main.c && cc -O2 -w /tmp/vuc_main.c -o /tmp/vuc_main -lm
-      - name: Sweep
-        run: python3 bench/tune/sweep.py --runs 5 --json "tune-${{ matrix.os }}-${{ matrix.n }}.json" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: origin/main, this branch, Rust, Go
-        run: python3 bench/tune/compare.py --main /tmp/vuc_main --runs 5 --json "cmp-${{ matrix.os }}-${{ matrix.n }}.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Experiments (bench/tune/ci.sh)
+        run: sh bench/tune/ci.sh | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
