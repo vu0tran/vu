@@ -1,0 +1,35 @@
+# idea-self-tune: where fetching ahead pays on Linux x86-64 and ARM64 (bench/tune/sweep.py), with the
+# thresholds forced on, forced off, scaled to the runner's cache (auto) and M1's (origin/main's).
+# Runs on a push to idea-self-tune-bench only (a branch that adds just this file).
+name: tune-bench
+on:
+  push:
+    branches: [idea-self-tune-bench]
+permissions:
+  contents: read
+jobs:
+  sweep:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, n: 1 }
+          - { os: ubuntu-24.04, n: 2 }
+          - { os: ubuntu-24.04-arm, n: 1 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - name: The machine
+        run: |
+          lscpu | head -25; lscpu -C || true
+          for d in /sys/devices/system/cpu/cpu0/cache/index*; do echo "$d: L$(cat $d/level) $(cat $d/type) $(cat $d/size) shared $(cat $d/shared_cpu_list)"; done
+      - name: Build Vu (from its seed)
+        run: ./vu version
+      - name: Sweep
+        run: python3 bench/tune/sweep.py --runs 5 --json "tune-${{ matrix.os }}-${{ matrix.n }}.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tune-${{ matrix.os }}-${{ matrix.n }}
+          path: tune-*.json
