@@ -1,0 +1,43 @@
+# attack: a search whose condition overflows for one key (key * 4 with that key near 2^62), at search 40,000 of a loop over a tree of 120,000 nodes, which a machine with a small L2 interleaves (vu_tune: fewer links than M1's 23) and M1 doesn't: the interleaved copy's tried searches fail, the plain loop reruns from that search, and the program stops with the same message on both; the searches before it counted and printed
+# expect: panic integer overflow
+type Node:
+  key: Int
+  left, right: Node?
+
+fn has4(t: Node?, key: Int) -> Bool:
+  if n = t:
+    if key * 4 < n.key * 4: return has4(n.left, key)
+    elif key * 4 > n.key * 4: return has4(n.right, key)
+    else: return true
+  return false
+
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn build(ks: [Int], lo: Int, hi: Int, var seed: Int) -> Node?:
+  if lo >= hi: return nil
+  seed = lcg(seed)
+  let m = lo + (seed >>> 33) % (hi - lo)
+  let l = build(ks, lo, m, &seed)
+  let r = build(ks, m + 1, hi, &seed)
+  return Node(ks[m], l, r)
+
+fn count(root: Node?, qs: [Int]) -> Int:
+  var hits = 0
+  for k in qs:
+    if has4(root, k): hits += 1
+  return hits
+
+fn main():
+  var ks: [Int] = []
+  for i in 0..120000: ks.push(i * 5)
+  var seed = 99
+  let root = build(ks, 0, ks.len, &seed)
+  var qs: [Int] = []
+  var x = 1
+  for i in 0..60000:
+    x = lcg(x)
+    qs.push((x >>> 33) % 600000)
+  print("{count(root, qs)}")
+  qs[40000] = 4611686018427387000
+  print("not reached {count(root, qs)}")

@@ -157,7 +157,7 @@ static inline @@VC@@ *vu_mfindv_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
 #ifndef VU_PF_BYTES
 #define VU_PF_BYTES vu_tune(VU_T_PF)
 #endif
-static inline bool vu_mpf_big_@@M@@(const @@M@@ *m) { return (uint64_t)m->nidx * sizeof(ME_@@M@@) >= (uint64_t)VU_PF_BYTES; }
+static inline bool vu_mpf_big_@@M@@(const @@M@@ *m) { return VU_PF_ON && (uint64_t)m->nidx * sizeof(ME_@@M@@) >= (uint64_t)VU_PF_BYTES; }
 /* (ks[j] when j < n: the key ahead. Every field a lookup reads is read first, unconditionally: the
    prefetching copy reaches m through a pointer the C compiler can't see through (each_as_range), so
    it can read a field once before the loop only if every pass reads it) */
