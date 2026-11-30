@@ -1,5 +1,13 @@
 # A {Int: Int} map of 16M pseudo-random keys, then the lookup loop: 16M keys from a list (half of
 # them in the map), the values found summed, REPS times (default 1). The loop's time goes to stderr.
+# (the lookup loop in a function of its own: a loop is fetched ahead only when it isn't inside
+# another loop of its function)
+fn total(m: {Int: Int}, keys: [Int]) -> Int:
+    var s = 0
+    for k in keys:
+        s += m.get(k, 0)
+    return s
+
 fn main(os: Os):
     let n = 16000000
     var reps = 1
@@ -20,8 +28,6 @@ fn main(os: Os):
             keys.push(x >> 20)
     let t0 = os.clock()
     var s = 0
-    for _ in 0..reps:
-        for k in keys:
-            s += m.get(k, 0)
+    for _ in 0..reps: s += total(m, keys)
     eprint("lookup loop {os.clock() - t0:.3} s")
     print("{s}")

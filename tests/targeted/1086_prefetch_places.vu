@@ -1,4 +1,4 @@
-# attack: lookups fetched ahead where the map and list come from different places: a generic function's map parameter, two maps looked up in one body, nested loops (both fetched), a key copied to another name first (not fetched ahead), a closure that reads the map while the loop runs, a task's own map, and a list that is a let of literals
+# attack: lookups fetched ahead where the map and list come from different places: a generic function's map parameter, two maps looked up in one body, nested loops (only the outer one is fetched ahead: a loop inside another of its function never is), a key copied to another name first (not fetched ahead), a closure that reads the map while the loop runs, a task's own map, and a list that is a let of literals
 # expect: output 300000 300000 | 150000 300000 | 40 | 75000 | 225000 | 150000 | 3
 fn lcg(x: Int) -> Int:
   return x *% 6364136223846793005 +% 1442695040888963407

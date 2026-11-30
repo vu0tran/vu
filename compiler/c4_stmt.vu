@@ -3667,17 +3667,16 @@ fn each_as_range(var g: G, n: Node) -> Bool:
   g.plain_idx[ixid] = "*"
   # (lookups of the elements in big Int-key maps: fetched ahead, each_prefetch)
   let ltid = r.kids[2].kids[0].id
-  let pf = each_prefetch(&g, n.kids[1], n.name, et)
+  # (only a loop not inside another one of this function: an outer loop's body holds both copies,
+  # and the C compiler then gives the plain one fewer registers, 7 more instructions a lookup in a
+  # small map's loop: bench/interleave/NOTES.md)
+  var pf = ""
+  if g.loops.len == 0 and g.vdepth < VMAX_DEPTH: pf = each_prefetch(&g, n.kids[1], n.name, et)
   if pf == "": s_range(&g, r)
-  elif g.pf_copy > 0 or g.vdepth >= VMAX_DEPTH:
-    # (inside a loop already copied for its own prefetches: one copy, each prefetch behind its flag)
-    g.pf_lets[ltid] = ln + " " + cv + pf
-    s_range(&g, r)
-    g.pf_lets.remove(ltid)
   else:
     # two copies, chosen before the loop by whether a map is big: the one that fetches ahead, and
     # the loop as it always was (a flag tested on every pass, false, still cost small maps' loops
-    # 15% more time: bench/interleave/NOTES.md)
+    # 15% more time)
     let ws = pf.split(" ")
     var flags: [Str] = []
     var j = 2
@@ -3687,9 +3686,41 @@ fn each_as_range(var g: G, n: Node) -> Bool:
     g.pf_lets[ltid] = ln + " " + cv + pf
     let before = snapshot(g)
     open(&g, "if (" + join(flags, " || ") + ") {{")
-    g.pf_copy += 1
+    # (the copy reaches each map through a pointer the C compiler can't see through: otherwise it
+    # reads the map's fields once above the `if` for both copies, and the plain one, short of
+    # registers, then rebuilt constants and reloaded spills on every pass, 20 more instructions a
+    # lookup in a small map's loop. vu_mpf reads every field on every pass, so this copy still
+    # reads them once, before its loop: bench/interleave/NOTES.md)
+    var saved: [Int] = []
+    var cnames: [Str] = []
+    var ptrs: [Bool] = []
+    var k = 1
+    while k < ws.len:
+      let mv = lookup(g, ws[k])
+      if mv >= 0:
+        let pm = tmp(&g)
+        emit(&g, ct(g, g.vars[mv].ty) + " *" + pm + " = &" + var_lv(g, mv) + "; __asm__(\"\" : \"+r\"(" + pm + "));")
+        saved.push(mv)
+        cnames.push(g.vars[mv].cname + "")
+        ptrs.push(g.vars[mv].ptr)
+        g.vars[mv].cname = pm
+        g.vars[mv].ptr = true
+      k += 2
+    let l0 = g.lines.len
     s_range(&g, r)
-    g.pf_copy -= 1
+    for i in 0..saved.len:
+      g.vars[saved[i]].cname = cnames[i] + ""
+      g.vars[saved[i]].ptr = ptrs[i]
+    # (and calls twins of the lookups, so the plain copy's stay the only calls of the originals, which
+    # the C compiler inlines as before: with two callers it stopped inlining them, rt/map_ic.c)
+    for sv in saved:
+      let mt = mg(g, g.vars[sv].ty)
+      for i in l0..g.lines.len:
+        if g.lines[i].find("_" + mt + "(") < 0: continue
+        var t = g.lines[i] + ""
+        for f in ["mfindx", "mfind", "mfindv", "mget", "mhas", "mgetor"]:
+          t = t.replace("vu_" + f + "_" + mt + "(", "vu_" + f + "p_" + mt + "(")
+        g.lines[i] = t
     close(&g)
     g.pf_lets.remove(ltid)
     restore(&g, before)
@@ -3773,9 +3804,10 @@ fn emit_prefetch(var g: G, spec: Str):
   while j + 1 < ws.len:
     let mv = lookup(g, ws[j])
     if mv >= 0:
-      var cond = i + " + {PF_AHEAD} < (" + xs + ").len"
-      if ws.len > 4: cond = ws[j + 1] + " && " + cond   # (one map's copy: its flag is known true)
-      emit(&g, "if (" + cond + ") vu_mpf_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", &(" + xs + ").data[" + i + " + {PF_AHEAD}]);")
+      # (one map's copy: its flag is known true; with two, the other one's key is past the end)
+      var n = "(" + xs + ").len"
+      if ws.len > 4: n = "(" + ws[j + 1] + " ? (" + xs + ").len : 0)"
+      emit(&g, "vu_mpf_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", (" + xs + ").data, " + i + " + {PF_AHEAD}, " + n + ");")
       rep_note(&g, "lookups in " + ws[j] + " fetched {PF_AHEAD} keys ahead")
     j += 2
 

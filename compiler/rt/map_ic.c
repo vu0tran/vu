@@ -158,16 +158,28 @@ static inline @@VC@@ *vu_mfindv_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
 #define VU_PF_BYTES (8 << 20)
 #endif
 static inline bool vu_mpf_big_@@M@@(const @@M@@ *m) { return (uint64_t)m->nidx * sizeof(ME_@@M@@) >= (uint64_t)VU_PF_BYTES; }
-static inline void vu_mpf_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
-    if (m->dmode & 1) {
-        uint64_t o = (uint64_t)(int64_t)*k - (uint64_t)m->dbase;
-        if (o < (uint64_t)m->nidx) { __builtin_prefetch(&m->bits[2 * (o >> 6)]); __builtin_prefetch(vu_mdv_@@M@@(m, o)); }
+/* (ks[j] when j < n: the key ahead. Every field a lookup reads is read first, unconditionally: the
+   prefetching copy reaches m through a pointer the C compiler can't see through (each_as_range), so
+   it can read a field once before the loop only if every pass reads it) */
+static inline void vu_mpf_@@M@@(const @@M@@ *m, const @@KC@@ *ks, int64_t j, int64_t n) {
+    uint8_t dm = m->dmode;
+    bool sip = m->sip;
+    int64_t nidx = m->nidx, dbase = m->dbase, dstep = m->dstep;
+    const uint8_t *ctrl = m->ctrl, *dval = m->dval;
+    const uint64_t *bits = m->bits;
+    const ME_@@M@@ *ents = m->ents;
+    if (j >= n) return;
+    @@KC@@ k = ks[j];
+    if (dm & 1) {
+        uint64_t o = (uint64_t)(int64_t)k - (uint64_t)dbase;
+        if (o < (uint64_t)nidx) { __builtin_prefetch(&bits[2 * (o >> 6)]); __builtin_prefetch(dval + o * (uint64_t)dstep); }
         return;
     }
-    if (!m->nidx) return;
-    uint64_t pos = vu_mhash_@@M@@(m, k) & (uint64_t)(m->nidx - 1);
-    __builtin_prefetch(m->ctrl + pos);
-    __builtin_prefetch(&m->ents[pos]);
+    if (!nidx) return;
+    uint64_t h = sip ? vu_hash_int((int64_t)k) : vu_hash_int_fast((int64_t)k, nidx);
+    uint64_t pos = h & (uint64_t)(nidx - 1);
+    __builtin_prefetch(ctrl + pos);
+    __builtin_prefetch(&ents[pos]);
 }
 /* An empty bucket for hash h (and how many groups the probe read, in *groups) */
 static inline uint64_t vu_mfree_@@M@@(const @@M@@ *m, uint64_t h, int64_t *groups) {
@@ -719,4 +731,36 @@ static void drop_@@M@@(@@M@@ *p) {
         *c = *p;
         vu_defer(vu_freemap_@@M@@, c, 0);
     }
+}
+
+/* Twins of the lookups for the copy of a loop that fetches its lookups ahead (each_as_range renames
+   its calls to these): the same code under other names, so the plain copy's calls stay the only
+   calls of the originals, which the C compiler then inlines as it did before there was a second copy
+   (with two callers it stopped inlining vu_mfindv: 20 more instructions a lookup in a small map's
+   loop, bench/interleave/NOTES.md) */
+static int64_t vu_mfindxp_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
+    if (!m->nidx) return -1;
+    return vu_mfindh_@@M@@(m, k, vu_mhash_@@M@@(m, k));
+}
+static inline int64_t vu_mfindp_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
+    if (m->dmode & 1) return vu_mdfind_@@M@@(m, (int64_t)*k);
+    return vu_mfindxp_@@M@@(m, k);
+}
+static inline @@VC@@ *vu_mfindvp_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
+    if (m->dmode & 1) {
+        uint64_t o = (uint64_t)(int64_t)*k - (uint64_t)m->dbase;
+        return o < (uint64_t)m->nidx && vu_mdhas_@@M@@(m, o) ? vu_mdv_@@M@@(m, o) : NULL;
+    }
+    int64_t e = vu_mfindxp_@@M@@(m, k);
+    return e < 0 ? NULL : &m->ents[e].val;
+}
+static inline @@VC@@ *vu_mgetp_@@M@@(@@M@@ *m, const @@KC@@ *k, int line) {
+    @@VC@@ *vp = vu_mfindvp_@@M@@(m, k);
+    if (!vp) vu_fail(line, "key not found in map");
+    return vp;
+}
+static inline bool vu_mhasp_@@M@@(const @@M@@ *m, const @@KC@@ *k) { return vu_mfindp_@@M@@(m, k) >= 0; }
+static inline @@VC@@ vu_mgetorp_@@M@@(const @@M@@ *m, const @@KC@@ *k, @@VC@@ d) {
+    const @@VC@@ *vp = vu_mfindvp_@@M@@(m, k);
+    return vp ? *vp : d;
 }

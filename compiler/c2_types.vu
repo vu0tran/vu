@@ -271,7 +271,6 @@ type G:
   file_caps: [Str] = []     # each file: "*" (the program), "std" or "pkgname:fs,net" (what a package may get)
   # loop versioning (s_range): see "loop versioning" in c4_stmt.vu
   plain_idx: {Int: Str} = {} # index node id -> its index in C, for reads and writes checked before the loop
-  pf_copy: Int = 0          # generating the copy of a loop that fetches its lookups ahead (each_as_range)
   pf_lets: {Int: Str} = {}  # let node id -> "list counter map...": after it, the maps' lookups of keys ahead are started (each_prefetch)
   spec: Bool = false        # generating a tried copy: failures are recorded in *spec_flag, nothing stops
   spec_flag: Str = ""       # the C pointer to the flag

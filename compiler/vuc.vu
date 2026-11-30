@@ -2365,7 +2365,6 @@ type G:
   file_caps: [Str] = []     # each file: "*" (the program), "std" or "pkgname:fs,net" (what a package may get)
   # loop versioning (s_range): see "loop versioning" in c4_stmt.vu
   plain_idx: {Int: Str} = {} # index node id -> its index in C, for reads and writes checked before the loop
-  pf_copy: Int = 0          # generating the copy of a loop that fetches its lookups ahead (each_as_range)
   pf_lets: {Int: Str} = {}  # let node id -> "list counter map...": after it, the maps' lookups of keys ahead are started (each_prefetch)
   spec: Bool = false        # generating a tried copy: failures are recorded in *spec_flag, nothing stops
   spec_flag: Str = ""       # the C pointer to the flag
@@ -11980,17 +11979,16 @@ fn each_as_range(var g: G, n: Node) -> Bool:
   g.plain_idx[ixid] = "*"
   # (lookups of the elements in big Int-key maps: fetched ahead, each_prefetch)
   let ltid = r.kids[2].kids[0].id
-  let pf = each_prefetch(&g, n.kids[1], n.name, et)
+  # (only a loop not inside another one of this function: an outer loop's body holds both copies,
+  # and the C compiler then gives the plain one fewer registers, 7 more instructions a lookup in a
+  # small map's loop: bench/interleave/NOTES.md)
+  var pf = ""
+  if g.loops.len == 0 and g.vdepth < VMAX_DEPTH: pf = each_prefetch(&g, n.kids[1], n.name, et)
   if pf == "": s_range(&g, r)
-  elif g.pf_copy > 0 or g.vdepth >= VMAX_DEPTH:
-    # (inside a loop already copied for its own prefetches: one copy, each prefetch behind its flag)
-    g.pf_lets[ltid] = ln + " " + cv + pf
-    s_range(&g, r)
-    g.pf_lets.remove(ltid)
   else:
     # two copies, chosen before the loop by whether a map is big: the one that fetches ahead, and
     # the loop as it always was (a flag tested on every pass, false, still cost small maps' loops
-    # 15% more time: bench/interleave/NOTES.md)
+    # 15% more time)
     let ws = pf.split(" ")
     var flags: [Str] = []
     var j = 2
@@ -12000,9 +11998,41 @@ fn each_as_range(var g: G, n: Node) -> Bool:
     g.pf_lets[ltid] = ln + " " + cv + pf
     let before = snapshot(g)
     open(&g, "if (" + join(flags, " || ") + ") {{")
-    g.pf_copy += 1
+    # (the copy reaches each map through a pointer the C compiler can't see through: otherwise it
+    # reads the map's fields once above the `if` for both copies, and the plain one, short of
+    # registers, then rebuilt constants and reloaded spills on every pass, 20 more instructions a
+    # lookup in a small map's loop. vu_mpf reads every field on every pass, so this copy still
+    # reads them once, before its loop: bench/interleave/NOTES.md)
+    var saved: [Int] = []
+    var cnames: [Str] = []
+    var ptrs: [Bool] = []
+    var k = 1
+    while k < ws.len:
+      let mv = lookup(g, ws[k])
+      if mv >= 0:
+        let pm = tmp(&g)
+        emit(&g, ct(g, g.vars[mv].ty) + " *" + pm + " = &" + var_lv(g, mv) + "; __asm__(\"\" : \"+r\"(" + pm + "));")
+        saved.push(mv)
+        cnames.push(g.vars[mv].cname + "")
+        ptrs.push(g.vars[mv].ptr)
+        g.vars[mv].cname = pm
+        g.vars[mv].ptr = true
+      k += 2
+    let l0 = g.lines.len
     s_range(&g, r)
-    g.pf_copy -= 1
+    for i in 0..saved.len:
+      g.vars[saved[i]].cname = cnames[i] + ""
+      g.vars[saved[i]].ptr = ptrs[i]
+    # (and calls twins of the lookups, so the plain copy's stay the only calls of the originals, which
+    # the C compiler inlines as before: with two callers it stopped inlining them, rt/map_ic.c)
+    for sv in saved:
+      let mt = mg(g, g.vars[sv].ty)
+      for i in l0..g.lines.len:
+        if g.lines[i].find("_" + mt + "(") < 0: continue
+        var t = g.lines[i] + ""
+        for f in ["mfindx", "mfind", "mfindv", "mget", "mhas", "mgetor"]:
+          t = t.replace("vu_" + f + "_" + mt + "(", "vu_" + f + "p_" + mt + "(")
+        g.lines[i] = t
     close(&g)
     g.pf_lets.remove(ltid)
     restore(&g, before)
@@ -12086,9 +12116,10 @@ fn emit_prefetch(var g: G, spec: Str):
   while j + 1 < ws.len:
     let mv = lookup(g, ws[j])
     if mv >= 0:
-      var cond = i + " + {PF_AHEAD} < (" + xs + ").len"
-      if ws.len > 4: cond = ws[j + 1] + " && " + cond   # (one map's copy: its flag is known true)
-      emit(&g, "if (" + cond + ") vu_mpf_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", &(" + xs + ").data[" + i + " + {PF_AHEAD}]);")
+      # (one map's copy: its flag is known true; with two, the other one's key is past the end)
+      var n = "(" + xs + ").len"
+      if ws.len > 4: n = "(" + ws[j + 1] + " ? (" + xs + ").len : 0)"
+      emit(&g, "vu_mpf_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", (" + xs + ").data, " + i + " + {PF_AHEAD}, " + n + ");")
       rep_note(&g, "lookups in " + ws[j] + " fetched {PF_AHEAD} keys ahead")
     j += 2
 
@@ -33047,16 +33078,28 @@ fn map_code_ic(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "#define VU_PF_BYTES (8 << 20)\n"
   s += "#endif\n"
   s += "static inline bool vu_mpf_big_{m}(const {m} *m) {{ return (uint64_t)m->nidx * sizeof(ME_{m}) >= (uint64_t)VU_PF_BYTES; }}\n"
-  s += "static inline void vu_mpf_{m}(const {m} *m, const {kc} *k) {{\n"
-  s += "    if (m->dmode & 1) {{\n"
-  s += "        uint64_t o = (uint64_t)(int64_t)*k - (uint64_t)m->dbase;\n"
-  s += "        if (o < (uint64_t)m->nidx) {{ __builtin_prefetch(&m->bits[2 * (o >> 6)]); __builtin_prefetch(vu_mdv_{m}(m, o)); }}\n"
+  s += "/* (ks[j] when j < n: the key ahead. Every field a lookup reads is read first, unconditionally: the\n"
+  s += "   prefetching copy reaches m through a pointer the C compiler can't see through (each_as_range), so\n"
+  s += "   it can read a field once before the loop only if every pass reads it) */\n"
+  s += "static inline void vu_mpf_{m}(const {m} *m, const {kc} *ks, int64_t j, int64_t n) {{\n"
+  s += "    uint8_t dm = m->dmode;\n"
+  s += "    bool sip = m->sip;\n"
+  s += "    int64_t nidx = m->nidx, dbase = m->dbase, dstep = m->dstep;\n"
+  s += "    const uint8_t *ctrl = m->ctrl, *dval = m->dval;\n"
+  s += "    const uint64_t *bits = m->bits;\n"
+  s += "    const ME_{m} *ents = m->ents;\n"
+  s += "    if (j >= n) return;\n"
+  s += "    {kc} k = ks[j];\n"
+  s += "    if (dm & 1) {{\n"
+  s += "        uint64_t o = (uint64_t)(int64_t)k - (uint64_t)dbase;\n"
+  s += "        if (o < (uint64_t)nidx) {{ __builtin_prefetch(&bits[2 * (o >> 6)]); __builtin_prefetch(dval + o * (uint64_t)dstep); }}\n"
   s += "        return;\n"
   s += "    }}\n"
-  s += "    if (!m->nidx) return;\n"
-  s += "    uint64_t pos = vu_mhash_{m}(m, k) & (uint64_t)(m->nidx - 1);\n"
-  s += "    __builtin_prefetch(m->ctrl + pos);\n"
-  s += "    __builtin_prefetch(&m->ents[pos]);\n"
+  s += "    if (!nidx) return;\n"
+  s += "    uint64_t h = sip ? vu_hash_int((int64_t)k) : vu_hash_int_fast((int64_t)k, nidx);\n"
+  s += "    uint64_t pos = h & (uint64_t)(nidx - 1);\n"
+  s += "    __builtin_prefetch(ctrl + pos);\n"
+  s += "    __builtin_prefetch(&ents[pos]);\n"
   s += "}}\n"
   s += "/* An empty bucket for hash h (and how many groups the probe read, in *groups) */\n"
   s += "static inline uint64_t vu_mfree_{m}(const {m} *m, uint64_t h, int64_t *groups) {{\n"
@@ -33609,6 +33652,38 @@ fn map_code_ic(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "        vu_defer(vu_freemap_{m}, c, 0);\n"
   s += "    }}\n"
   s += "}}\n"
+  s += "\n"
+  s += "/* Twins of the lookups for the copy of a loop that fetches its lookups ahead (each_as_range renames\n"
+  s += "   its calls to these): the same code under other names, so the plain copy's calls stay the only\n"
+  s += "   calls of the originals, which the C compiler then inlines as it did before there was a second copy\n"
+  s += "   (with two callers it stopped inlining vu_mfindv: 20 more instructions a lookup in a small map's\n"
+  s += "   loop, bench/interleave/NOTES.md) */\n"
+  s += "static int64_t vu_mfindxp_{m}(const {m} *m, const {kc} *k) {{\n"
+  s += "    if (!m->nidx) return -1;\n"
+  s += "    return vu_mfindh_{m}(m, k, vu_mhash_{m}(m, k));\n"
+  s += "}}\n"
+  s += "static inline int64_t vu_mfindp_{m}(const {m} *m, const {kc} *k) {{\n"
+  s += "    if (m->dmode & 1) return vu_mdfind_{m}(m, (int64_t)*k);\n"
+  s += "    return vu_mfindxp_{m}(m, k);\n"
+  s += "}}\n"
+  s += "static inline {vc} *vu_mfindvp_{m}(const {m} *m, const {kc} *k) {{\n"
+  s += "    if (m->dmode & 1) {{\n"
+  s += "        uint64_t o = (uint64_t)(int64_t)*k - (uint64_t)m->dbase;\n"
+  s += "        return o < (uint64_t)m->nidx && vu_mdhas_{m}(m, o) ? vu_mdv_{m}(m, o) : NULL;\n"
+  s += "    }}\n"
+  s += "    int64_t e = vu_mfindxp_{m}(m, k);\n"
+  s += "    return e < 0 ? NULL : &m->ents[e].val;\n"
+  s += "}}\n"
+  s += "static inline {vc} *vu_mgetp_{m}({m} *m, const {kc} *k, int line) {{\n"
+  s += "    {vc} *vp = vu_mfindvp_{m}(m, k);\n"
+  s += "    if (!vp) vu_fail(line, \"key not found in map\");\n"
+  s += "    return vp;\n"
+  s += "}}\n"
+  s += "static inline bool vu_mhasp_{m}(const {m} *m, const {kc} *k) {{ return vu_mfindp_{m}(m, k) >= 0; }}\n"
+  s += "static inline {vc} vu_mgetorp_{m}(const {m} *m, const {kc} *k, {vc} d) {{\n"
+  s += "    const {vc} *vp = vu_mfindvp_{m}(m, k);\n"
+  s += "    return vp ? *vp : d;\n"
+  s += "}}\n"
   return s
 
 fn map_code_io(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
@@ -33773,16 +33848,28 @@ fn map_code_io(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "#define VU_PF_BYTES (8 << 20)\n"
   s += "#endif\n"
   s += "static inline bool vu_mpf_big_{m}(const {m} *m) {{ return (uint64_t)m->nidx * sizeof(ME_{m}) >= (uint64_t)VU_PF_BYTES; }}\n"
-  s += "static inline void vu_mpf_{m}(const {m} *m, const {kc} *k) {{\n"
-  s += "    if (m->dmode & 1) {{\n"
-  s += "        uint64_t o = (uint64_t)(int64_t)*k - (uint64_t)m->dbase;\n"
-  s += "        if (o < (uint64_t)m->nidx) {{ __builtin_prefetch(&m->bits[2 * (o >> 6)]); __builtin_prefetch(vu_mdv_{m}(m, o)); }}\n"
+  s += "/* (ks[j] when j < n: the key ahead. Every field a lookup reads is read first, unconditionally: the\n"
+  s += "   prefetching copy reaches m through a pointer the C compiler can't see through (each_as_range), so\n"
+  s += "   it can read a field once before the loop only if every pass reads it) */\n"
+  s += "static inline void vu_mpf_{m}(const {m} *m, const {kc} *ks, int64_t j, int64_t n) {{\n"
+  s += "    uint8_t dm = m->dmode;\n"
+  s += "    bool sip = m->sip;\n"
+  s += "    int64_t nidx = m->nidx, dbase = m->dbase, dstep = m->dstep;\n"
+  s += "    const uint8_t *ctrl = m->ctrl, *dval = m->dval;\n"
+  s += "    const uint64_t *bits = m->bits;\n"
+  s += "    const ME_{m} *ents = m->ents;\n"
+  s += "    if (j >= n) return;\n"
+  s += "    {kc} k = ks[j];\n"
+  s += "    if (dm & 1) {{\n"
+  s += "        uint64_t o = (uint64_t)(int64_t)k - (uint64_t)dbase;\n"
+  s += "        if (o < (uint64_t)nidx) {{ __builtin_prefetch(&bits[2 * (o >> 6)]); __builtin_prefetch(dval + o * (uint64_t)dstep); }}\n"
   s += "        return;\n"
   s += "    }}\n"
-  s += "    if (!m->nidx) return;\n"
-  s += "    uint64_t pos = vu_mhash_{m}(m, k) & (uint64_t)(m->nidx - 1);\n"
-  s += "    __builtin_prefetch(m->ctrl + pos);\n"
-  s += "    __builtin_prefetch(&m->ents[pos]);\n"
+  s += "    if (!nidx) return;\n"
+  s += "    uint64_t h = sip ? vu_hash_int((int64_t)k) : vu_hash_int_fast((int64_t)k, nidx);\n"
+  s += "    uint64_t pos = h & (uint64_t)(nidx - 1);\n"
+  s += "    __builtin_prefetch(ctrl + pos);\n"
+  s += "    __builtin_prefetch(&ents[pos]);\n"
   s += "}}\n"
   s += "/* An empty bucket for hash h (and how many groups the probe read, in *groups) */\n"
   s += "static inline uint64_t vu_mfree_{m}(const {m} *m, uint64_t h, int64_t *groups) {{\n"
@@ -34301,6 +34388,34 @@ fn map_code_io(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "        vu_defer(vu_freemap_{m}, c, 0);\n"
   s += "    }}\n"
   s += "}}\n"
+  s += "\n"
+  s += "/* Twins of the lookups for the copy of a loop that fetches its lookups ahead (each_as_range renames\n"
+  s += "   its calls to these): the same code under other names, so the plain copy's calls stay the only\n"
+  s += "   calls of the originals, which the C compiler then inlines as it did before there was a second copy\n"
+  s += "   (with two callers it stopped inlining vu_mfindv: 20 more instructions a lookup in a small map's\n"
+  s += "   loop, bench/interleave/NOTES.md) */\n"
+  s += "static int64_t vu_mfindxp_{m}(const {m} *m, const {kc} *k) {{\n"
+  s += "    if (!m->nidx) return -1;\n"
+  s += "    return vu_mfindh_{m}(m, k, vu_mhash_{m}(m, k));\n"
+  s += "}}\n"
+  s += "static inline int64_t vu_mfindp_{m}(const {m} *m, const {kc} *k) {{\n"
+  s += "    if (m->dmode & 1) return vu_mdfind_{m}(m, (int64_t)*k);\n"
+  s += "    return vu_mfindxp_{m}(m, k);\n"
+  s += "}}\n"
+  s += "static inline {vc} *vu_mfindvp_{m}(const {m} *m, const {kc} *k) {{\n"
+  s += "    if (m->dmode & 1) {{\n"
+  s += "        uint64_t o = (uint64_t)(int64_t)*k - (uint64_t)m->dbase;\n"
+  s += "        return o < (uint64_t)m->nidx && vu_mdhas_{m}(m, o) ? vu_mdv_{m}(m, o) : NULL;\n"
+  s += "    }}\n"
+  s += "    int64_t e = vu_mfindxp_{m}(m, k);\n"
+  s += "    return e < 0 ? NULL : &m->ents[e].val;\n"
+  s += "}}\n"
+  s += "static inline {vc} *vu_mgetp_{m}({m} *m, const {kc} *k, int line) {{\n"
+  s += "    {vc} *vp = vu_mfindvp_{m}(m, k);\n"
+  s += "    if (!vp) vu_fail(line, \"key not found in map\");\n"
+  s += "    return vp;\n"
+  s += "}}\n"
+  s += "static inline bool vu_mhasp_{m}(const {m} *m, const {kc} *k) {{ return vu_mfindp_{m}(m, k) >= 0; }}\n"
   return s
 
 fn map_code(m: Str, kc: Str, vc: Str, vm: Str, str_key: Bool, copy_val: Bool) -> Str:
