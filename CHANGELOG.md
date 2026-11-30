@@ -5458,3 +5458,60 @@ The prefetch tests were renumbered 1082-1086 (main took 1064-1081); one of them 
 nested loop isn't fetched ahead. All 1003 targeted tests passed (`run_quick.sh ""`) after the tree
 change; 121 map/dense/prefetch/tree/json tests after the rebuild change; try.sh (ASan/UBSan, C
 audit) on every new test. Not measured on Linux.
+
+## Str-key map lookups fetched ahead in three stages (branch idea-strmap-pf)
+
+Measured on the M1 Max, shared with other sessions (load 5-8), medians of 5 alternating runs,
+identical output, instructions of the whole run (details and every table: bench/strmap/NOTES.md).
+
+**each_str_pf (c4_stmt.vu, vu_spf in rt/map_sc.c and map_so.c).** A Str-key lookup misses three
+times in a row (the index slot, the entry, the stored key's bytes), so prefetching its first miss,
+as Int keys do, gets little (1.0-1.45x, measured by hand). `for k in ks:` over a [Str] variable whose
+body uses a Str-key map only as `m[k]`, `k in m`, `m.get(k, d)` or `m[k] = ...` / `m[k] op= ...` now
+runs, once the map's index and entries take 8 MB, three stages ahead: the hash and slot of the key
+24 ahead, the entry of the key 16 ahead, the key bytes of the key 8 ahead; the lookups take the
+hash already computed when it is their key's under the map's current function (so the switch to
+SipHash on a long probe is unchanged). A word count's map starts empty: its plain copy runs 4,096
+passes at a time and hands over once the map is big. Against origin/main: dictionary lookups
+(8M, half hits) 1.81x at 1M keys, 2.29x at 4M, 2.51x at 10M (0.354 s; Rust with FNV 0.694 s, with
+SipHash 1.055 s); a hash join 1.57x / 1.77x / 2.10x (Rust FNV 1.26-1.42x slower than Vu); a word count
+of 2D words over D distinct 1.38x / 1.65x / 1.90x (Rust FNV 1.7-2.5x slower). Small maps: dict with
+1,000 to 150,000 keys and word counts of 1,000 and 50,000 words the same time and instructions
+(4.464/4.451 G, 4.341/4.348 G...). Three causes of a cost there were found in the assembly and fixed
+before measuring: clang worked out the other copy's st + 8, st + 16, st + 24 in every plain pass (the
+start laundered now), a size test on every pass (now between chunks), and the twins of the lookups
+making clang stop inlining `vu_mfindh` and `vu_madd` (their bodies now always_inline under other names).
+
+**std/data.** `sum_by_str`, `count_by_str` and `count_distinct_str` take rows in blocks of 4,096 once
+the table has 131,072 keys (keys and values into lists, then a loop of its own function over the
+keys, which is fetched ahead); `to_map_str` loops over the keys. count_by_str plus
+count_distinct_str: 2.10x at 1M distinct keys, 2.67x at 4M, 3.04x at 10M (8.92 s to 2.93 s). Small
+tables: the same time (1,000 keys 0.177/0.172 s), 2.7% more instructions (4.03/4.14 G), from the row
+path being a function over a slice; with blocks for every size, it had been 25% slower. In a block,
+the values are computed before the rows are added, so two failures in one block can stop in the
+other order.
+
+**A crash on origin/main, fixed.** A `return` (or a failing `?`) inside an Int-key loop that fetches
+ahead, over a big map that is a local of the function, dropped `&pointer` as if it were the map
+(the copy reaches the map through a laundered pointer): `drop_M3_IntInt(&_t6)`, an abort (UBSan:
+"insufficient space for an object of type M3_IntInt"). clang only warns, and Vu's builds pass -w;
+gcc 14 refuses it (incompatible pointer types), which is how the C audit of test 1202 found it in
+the new Str copy. local_drop now drops through var_lv. Test 1210 crashes on origin/main's compiler.
+
+Attack rounds. Round 1 (1200-1210): lookups of every form over 250,000-key {Str: Int} and {Str: Str}
+maps with the empty key and 1-, 17- and 300-byte keys, lists of 0 to 25 keys around the 24 ahead;
+word counts whose map grows big mid-loop (checked by instrumenting the C: the hand-over came at pass
+319,488 and 184,320), lists of 4,096 and 4,097; return, break and continue in both copies and at a
+chunk's last and first pass; a missing key and an overflow at given passes (the first in pass order
+stops the program); two maps of one type and of two, a same-type map looked up with another key
+(the twin must hash its own key), a lookup inside another's default; removed entries and a reindex
+mid-loop (stale entry numbers in the ring); shapes that must stay plain; data at a block's end;
+four tasks (TSan clean). Found: **the drop through a laundered pointer** above (in origin/main's
+Int-key loops too), and before that, by measuring, the three costs to small maps' loops. Every test
+also ran built with `VU_PF_BYTES=0` (the fetching copy at every size, empty maps included), with
+`VU_MPROBE=1 VU_MPROBE_FULL=1` (SipHash switches mid-loop), both, and `VU_SPF_D=1`, under ASan/UBSan:
+the same output; with `VU_SPF_D=100` (ring too short) 1200 fails, so the harness sees a wrong hash.
+Round 2 (1211-1213): Float, Byte, Bool, struct and list values, a Str value grown in the loop (old
+values dropped), generic functions with two value types, 300,000 words all new (reindexes under the
+stages), keys differing in their last byte, a sum_by_str overflow in a block: found nothing.
+try.sh (ASan/UBSan, C audit) and gcc 14's audit on every new test. Not measured on Linux.

@@ -1,5 +1,5 @@
-# attack: the copy that fetches ahead on maps of other value types: {Str: Float} sums, {Str: Byte} and {Str: Bool} reads, {Str: Str} grown with m[k] = m.get(k, "") + "x" (owned values: the old value dropped on update), {Str: [Int]} built with m[k] = [..] and read with m[k][0], a struct value read by field, all over 250,000 keys, against Python
-# expect: output 8413428845.75 34318165 89745 | 280000 600000 | 280000 39399850000 | 13865407
+# attack: the copy that fetches ahead on maps of other value types: {Str: Float} sums, {Str: Byte} and {Str: Bool} reads, {Str: Str} grown with m[k] = m.get(k, "") + "x" (owned values: the old value dropped on update), {Str: [Int]} built with m[k] = [..] and read with m[k][0], a struct value read by field, all over 200,000 keys, each map alive alone (built in a function of its own), against Python
+# expect: output 5162463750 26768376 70001 | 210000 440000 | 210000 22099890000 | 10815000
 type P:
   a: Int
   b: Str
@@ -46,22 +46,40 @@ fn fields(m: {Str: P}, ps: [Str]) -> Int:
     if k in m: s += m[k].a + m[k].b.len
   return s
 
-fn main():
+# (each map built and dropped in a function of its own, so one big map is alive at a time)
+fn run_f(ps: [Str]) -> Float:
   var mf: {Str: Float} = {}
+  for i in 0..200000: mf["k{i}"] = float(i) * 0.25
+  return fsum(mf, ps)
+
+fn run_b(ps: [Str]) -> Int:
   var mb: {Str: Byte} = {}
+  for i in 0..200000: mb["k{i}"] = byte(i % 256)
+  return bsum(mb, ps)
+
+fn run_o(ps: [Str]) -> Int:
   var mo: {Str: Bool} = {}
-  var mp: {Str: P} = {}
-  for i in 0..250000:
-    mf["k{i}"] = float(i) * 0.25
-    mb["k{i}"] = byte(i % 256)
-    mo["k{i}"] = i % 3 == 0
-    mp["k{i}"] = P(i % 100, "p{i % 10}")
-  var ps: [Str] = []
-  for i in 0..300000: ps.push("k{(i * 13) % 280000}")
+  for i in 0..200000: mo["k{i}"] = i % 3 == 0
+  return bools(mo, ps)
+
+fn run_s(ps: [Str]) -> Str:
   var ms: {Str: Str} = {}
   grow(&ms, ps)
   grow(&ms, ps)
   var tl = 0
   for k, v in ms: tl += v.len
+  return "{ms.len} {tl}"
+
+fn run_l(ps: [Str]) -> Str:
   let ml = lists(ps)
-  print("{fsum(mf, ps)} {bsum(mb, ps)} {bools(mo, ps)} | {ms.len} {tl} | {ml.len} {firsts(ml, ps)} | {fields(mp, ps)}")
+  return "{ml.len} {firsts(ml, ps)}"
+
+fn run_p(ps: [Str]) -> Int:
+  var mp: {Str: P} = {}
+  for i in 0..200000: mp["k{i}"] = P(i % 100, "p{i % 10}")
+  return fields(mp, ps)
+
+fn main():
+  var ps: [Str] = []
+  for i in 0..220000: ps.push("k{(i * 13) % 210000}")
+  print("{run_f(ps)} {run_b(ps)} {run_o(ps)} | {run_s(ps)} | {run_l(ps)} | {run_p(ps)}")
