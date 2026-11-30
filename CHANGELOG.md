@@ -5735,3 +5735,10 @@ nothing. Also found by measuring: the control word count gained 3% instructions 
 (one fused lookup was getting a cache); such a statement now counts once. run_modules.sh and
 run_json.sh fail their sanitizer variants on this Mac (detect_leaks is not supported on macOS), and
 selfhost's r22_13 as before; not run here: the full gate.
+
+Not handled: a `var` Str or a Str field (`p.name`) used as a key twice gets no cache (only lets, loop
+variables and read-only parameters); `for k, v in m:` doesn't seed k's cache from the entry's stored
+hash (tried by hand: no gain on groupby); a cache isn't shared across function calls (a Str passed down
+is hashed again); `if k in m: ... else: m[k] = v` still probes m twice (only the hash is shared); `x in
+[...]` with a non-literal element, negative Int literals or more than 64 elements builds the list as
+before. Not measured on Linux.
