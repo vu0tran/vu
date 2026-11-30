@@ -6717,3 +6717,95 @@ warning as an error; none fails. The last differential run: 136 programs (of the
 narrow; the rest are servers), the same output, exit code and messages as origin/main. try.sh (ASan/UBSan, C audit) clean on every new test; the narrow
 programs among the targeted tests pass in run_targeted.sh's sanitizer and pool modes; a run_cli.sh
 check for the --checks note. Not run here: the full gate.
+
+## Round 4 integrated (branch integrate-round4)
+
+Eight round-4 branches merged onto origin/main (which had bench-go, idea-fusion and idea-tree-layout),
+one at a time, each merge built to a fixed point and passing every targeted test and run_cli.sh (but
+`build --static`, which can't work on macOS) before the next: idea-self-tune, idea-index-search,
+idea-pure-hoist, idea-intern-str, idea-buf-reuse, idea-tiling, idea-par-map (with idea-auto-par),
+idea-narrow-lists. None was skipped.
+
+**Where two transformations meet a loop** (stmt in c4_stmt.vu), in this order: the spares of
+buffers reused across passes (spare_prep) are made first, before narrow-lists' copies of the loop
+(nl_versions) and index-search's two copies (lix_loop), which share them; then each copy gets its
+own pure-call slots (ph_enter). In s_range: lix_range, chase_loop, ins_prefetch, then tile_loop.
+`x in [...]`: one path per case, measured (below).
+
+**Interaction bugs found and fixed** (each with its test):
+- index-search on an [Int] kept narrow: lix_loop indexed the vu_nl buffer as int64_t, and a
+  hand-written search returned a wrong position (22994980 instead of 994980). A narrow list gets no
+  index. Test 1524.
+- buf-reuse with index-search's or narrow-lists' copies of a loop: each copy made the spares in its
+  own C block, dropped after the copies (undeclared identifier in the C). Spares come first and are
+  shared. Tests 1522, 1524.
+- buf-reuse vs narrow-lists: a `var xs: [Int] = []` made on each pass took the spare and was never
+  narrowed (narrow's sort.vu lost its 1.57x). A narrow list now takes the spare's buffer itself and
+  gives it back when its bytes are whole 8-byte elements (vu_nl_spare_put). Test 1528.
+- par-map and auto-par vs pure-hoist: a par chunk's copy of a call has the call's node, so the chunk
+  function referenced a slot out of scope (pure_hoist/rows.vu didn't compile) or recomputed on every
+  pass what the loop in order computes once (outlier.vu: 2.24G instructions instead of 14M). Slots are
+  never used in a par function, and a map or unordered loop with a pure call computed once for the
+  loop (or once a pass, called in a nested loop) stays in order. Test 1527.
+- tests/run_mt.sh compared stdout and stderr in its optimized run, so 1184 (which writes to stderr on
+  purpose) failed there; it compares stdout only, as its TSan run does.
+Checked and needing nothing: narrow lists in tiled nests (tile_loop reads them through nl_place,
+with a store that widens a list in the middle of a tiled transpose: test 1525), next to parallel
+maps and unordered loops (a list a map or a chunked loop names is never narrowed) and a tree laid
+out for a loop over a narrow list (1526); a parallel map's body with a spare, a pure call, a literal
+set and a hash-cached key (1523); an index and a pure call on one loop (1520). Narrow lists' prefetch
+helpers use self-tune's values (VU_PF_AHEAD, VU_GPF_BYTES through VU_GPF_BIGN). Left fixed: tree
+layout's RL_BYTES (8 MB, on main before self-tune) and narrow's VU_NL_MIN (2^20 elements), which
+aren't prefetch thresholds.
+
+**`x in [literals]`.** fusion's in_lit (a stack array scanned) and intern-str's in_literals (a chain
+of `==`) both took Str literals; instructions on the M1 Max (identical output): keywords.vu (16 words)
+chain 730M, scan 539M; with 8 words 485M / 491M; fusion's inset.vu Str part (8 words) 1938M / 2405M,
+with 16 words 2101M / 2755M. Neither won everywhere, so Str literals (up to 64) are now a switch on
+x's length with a memcmp per literal of that length: 523M, 497M, 1938M, 1950M (the fewest or within
+2.5%). Numbers and consts stay with in_lit (Int: 1874M both ways; Int literals 1894M chain, 1875M
+scan), as do Str lists past 64. Test 1521.
+
+**Speed check** (M1 Max, other sessions running; each built by origin/main's compiler and by this
+branch's, 2 alternating runs, median instructions retired and best wall, `/usr/bin/time -l`):
+
+| benchmark | origin/main | integrated | wall main / integrated |
+|---|---|---|---|
+| index_search in_int | 14.54 G | 0.024 G | 0.93 / 0.00 s |
+| index_search find_str | 28.19 G | 0.057 G | 2.46 / 0.00 s |
+| pure_hoist rows | 19.19 G | 0.202 G | 1.11 / 0.04 s |
+| pure_hoist outlier | 2.82 G | 0.014 G | 1.14 / 0.00 s |
+| intern_str groupby | 2.29 G | 1.82 G | 0.35 / 0.29 s |
+| intern_str keywords | 0.555 G | 0.523 G | 0.11 / 0.11 s |
+| buf_reuse tl | 1.67 G | 1.32 G | 0.09 / 0.06 s |
+| tiling mm (1024) | 22.64 G | 2.24 G | 4.19 / 0.18 s |
+| tiling tr | 0.724 G | 0.414 G | 0.26 / 0.06 s |
+| auto-par red dot 10M x 20 | 0.650 G | 0.701 G | 0.10 / 0.08 s |
+| par_map collatz 2M | 2.94 G | 2.41 G | 0.39 / 0.06 s |
+| narrow sort | 2.44 G | 2.09 G | 0.21 / 0.16 s |
+| narrow graph | 3.34 G | 5.00 G | 2.64 / 1.76 s |
+| narrow sum | 1.01 G | 1.29 G | 0.11 / 0.10 s |
+| self-tune gath (M1: same thresholds) | 0.618 G | 0.802 G | 0.11 / 0.11 s |
+| fusion grid, tree_layout tl | 2.19 G, 2.20 G | 2.19 G, 2.19 G | 0.26 / 0.26, 3.27 / 3.25 s |
+| round 3: interleave bst | 5.13 G | 5.03 G | 1.00 / 0.98 s |
+| round 3: interleave chain | 2.45 G | 2.63 G | 0.31 / 0.31 s |
+| round 3: gather g3 | 4.14 G | 4.18 G | 0.49 / 0.51 s |
+| round 3: strmap wc | 1.53 G | 1.53 G | 0.13 / 0.13 s |
+| round 3: interleave ins | 4.14 G | 3.96 G | 0.52 / 0.52 s |
+| examples/spectralnorm 5500 (par for) | 9.11 G | 9.11 G | 0.14 / 0.14 s |
+
+Every output is the same but red's (auto-par's chunked sum changes a long unordered sum's last bits,
+as its section says). Each branch's gain is there. keywords gains little over main because main's
+in_lit already took most of it. tl keeps 0.06 s where its branch had 1.15 G instructions: as a narrow
+list it runs the width tests (1.32 G), at the same wall time; without that, sort lost narrow's gain.
+The instructions that grew (graph, sum, gath, chain: 1.08-1.50x) are narrow lists' copies and width
+tests, with VU_NL=0 giving main's counts back (gath 622M, chain 2.47G) and no wall time lost, as the
+narrow-lists section measured. Not re-measured here: auto-par's spectral-norm cost with `unordered`
+rows (3-5% slower than main, its section), left as it is.
+
+Tests: all 1189 targeted tests (14 new here, 1520-1528 among them), run_cli.sh (but `build --static`),
+tests/run_tile.sh (100), tests/run_tune.sh over the prefetch, chase, gather, insert, tune, narrow and
+new tests with every threshold forced and with the smallest and largest caches, tests/run_mt.sh over
+the par, autopar and parmap tests and 1523/1526 (2 rounds, TSan and optimized), try.sh on ten of the
+branches' tests and every new one. Duplicate test numbers: only the old 827-847 ones and main's 1122
+(a stray binary and C file committed beside 1122_gather_overflow.vu). Not run here: the full gate.

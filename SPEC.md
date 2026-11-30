@@ -1268,7 +1268,9 @@ body, which must:
 
 Otherwise the chunks run in order on the loop's thread. They do too inside a `par for` (its threads
 are the pool's), in a task while another loop has the pool, in an exported function (a panic must
-return to its caller), and in an OpenMP build. `vu check --checks` says which loops can run on
+return to its caller), in an OpenMP build, and when the loop in order computes a pure call once
+(for the whole loop, or once a pass for a call in a nested loop) that the chunks would each make on
+every pass. `vu check --checks` says which loops can run on
 threads, and for the others why not.
 
 Only when it pays: the first two chunks run on the loop's own thread, the second timed, and the pool
@@ -1303,7 +1305,8 @@ The loop is `for i in a..b` (`a` and `b` names, numbers, fields and `+ - *` of t
 from outside that it pushes onto in statements (`out.push(v)`) and names nowhere else; its body
 follows the rules for an unordered loop on threads (above: it changes only its own variables, calls
 only pure functions and built-ins without effects, names no handle) and has no `break`, `continue`,
-`return`, `?`, `fail` or closure. And a pass must do some work: call a function or a method (other
+`return`, `?`, `fail` or closure, and no pure call computed once for the loop (as for an unordered
+loop, above). And a pass must do some work: call a function or a method (other
 than its pushes and `min`, `max`, `abs`, `float`, `int`, `byte`, `ord`, `chr`, `sqrt`, `fma`), hold a
 loop, or build a string (an interpolation, or `+` with a literal). A pass of a few operations
 (`out.push(x * 3 + 1)`) is bound by memory, so threads don't pay, and a program whose loops are all
