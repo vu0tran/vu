@@ -46,6 +46,7 @@ const GOLD = -7046029254386353131    # 0x9E3779B97F4A7C15, Fibonacci hashing's m
 const PART_ROWS = 4096               # rows per part when partitioning
 const FEW_GROUPS = 32768             # at most this many (estimated): one hash table
 const SAMPLE = 1024
+const STR_BLOCK = 4096             # rows whose Str keys are added to the table at a time
 
 # The value for key k, or d when k isn't one of the keys.
 fn get(g: Groups[Int], k: Int, d: Int) -> Int:
@@ -77,7 +78,10 @@ fn to_map(g: Groups[Int]) -> {Int: Int}:
 
 fn to_map_str(g: Groups[Str]) -> {Str: Int}:
   var m: {Str: Int} = {}
-  for i in 0..g.keys.len: m[g.keys[i]] = g.vals[i]
+  var i = 0
+  for k in g.keys:
+    m[k] = g.vals[i]
+    i += 1
   return m
 
 # For each different key(row), the sum of val(row) over the rows with that key.
@@ -419,12 +423,25 @@ fn sift_down(var hk: [Int], var hi: [Int], n: Int, at: Int):
   hk[i] = xk
   hi[i] = xi
 
-# Str keys: a hash table (Vu's map), its keys then sorted (byte order).
+# Str keys: a hash table (Vu's map), its keys then sorted (byte order). The rows go in blocks of
+# STR_BLOCK: their keys and values first, then a loop over the block's keys that adds them to the
+# table (add_block), which the compiler runs fetching each key's slot, entry and stored bytes some
+# keys ahead once the table is big (each_str_pf): for millions of keys most of a row's time is
+# those cache misses, one after another.
 fn sum_by_str[T](rows: [T], key: fn(T) -> Str, val: fn(T) -> Int) -> Groups[Str]:
   var t: {Str: Int} = {}
-  for r in rows:
-    let k = key(r)
-    t[k] = t.get(k, 0) + val(r)
+  var ks: [Str] = []
+  var vs: [Int] = []
+  var i = 0
+  while i < rows.len:
+    let e = min(i + STR_BLOCK, rows.len)
+    ks.truncate(0)
+    vs.truncate(0)
+    for j in i..e:
+      ks.push(key(rows[j]))
+      vs.push(val(rows[j]))
+    add_block(&t, ks, vs)
+    i = e
   var keys: [Str] = []
   for k in t: keys.push(k)
   keys.sort()
@@ -438,5 +455,22 @@ fn count_by_str[T](rows: [T], key: fn(T) -> Str) -> Groups[Str]:
 
 fn count_distinct_str[T](rows: [T], key: fn(T) -> Str) -> Int:
   var t: {Str: Bool} = {}
-  for r in rows: t[key(r)] = true
+  var ks: [Str] = []
+  var i = 0
+  while i < rows.len:
+    let e = min(i + STR_BLOCK, rows.len)
+    ks.truncate(0)
+    for j in i..e: ks.push(key(rows[j]))
+    mark_block(&t, ks)
+    i = e
   return t.len
+
+# (each a loop of its own function: a loop inside another isn't fetched ahead)
+fn add_block(var t: {Str: Int}, ks: [Str], vs: [Int]):
+  var j = 0
+  for k in ks:
+    t[k] = t.get(k, 0) + vs[j]
+    j += 1
+
+fn mark_block(var t: {Str: Bool}, ks: [Str]):
+  for k in ks: t[k] = true

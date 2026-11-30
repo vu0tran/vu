@@ -1,0 +1,24 @@
+# Word count: W words drawn at random from D distinct ("w0" .. "w{D-1}"), counted into a {Str: Int}
+# that starts empty (so it grows in the loop), then the number of distinct words and the sum of the
+# squares of the counts (which doesn't depend on the map's order). D and W from the environment
+# (default 1M and 2*D). Only the counting loop is timed (to stderr).
+fn count(ws: [Str]) -> {Str: Int}:
+  var c: {Str: Int} = {}
+  for w in ws:
+    c[w] = c.get(w, 0) + 1
+  return c
+
+fn main(os: Os):
+  let d = int(os.env("D")) else 1000000
+  let w = int(os.env("W")) else 2 * d
+  var ws: [Str] = []
+  var x = 12345
+  for i in 0..w:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    ws.push("w{((x >> 33) & 1073741823) % d}")
+  let t0 = os.clock()
+  let c = count(ws)
+  eprint("lookup loop {os.clock() - t0:.3} s")
+  var sq = 0
+  for k, v in c: sq += v * v
+  print("{c.len} {sq}")
