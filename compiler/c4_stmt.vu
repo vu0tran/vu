@@ -4774,6 +4774,177 @@ fn gpf_plan(var g: G, n: Node, cn: Str):
       rep_note(&g, "lists in " + p.what[i] + " fetched {dl}, {2 * dl} and {3 * dl} passes ahead")
   g.gpf_pre[body.kids[0].id] = join(out, " ")
 
+# ---- Str-key lookups fetched ahead, in stages
+# A loop over a list of Strs whose body looks each element k up in a big map with Str keys (m[k],
+# k in m, m.get(k, d), and also m[k] = v, m[k] += v, m[k] = m.get(k, d) + v: a word count) waits for
+# three cache misses in a row on every pass: the index slot, the entry, the stored key's bytes, each
+# address known only from the one before (rt/map_sc.c, vu_spf). So it runs three stages ahead of
+# its lookups, each a hint that can't fault: the hash and the slot of the key 3 * VU_SPF_D ahead, the
+# entry of the key 2 * D ahead, the key bytes of the key D ahead; and each lookup takes the hash its
+# stage computed (vu_spfh: only when the key is the pass's element and the map still hashes the same
+# way). The loop's passes run as before, in order, with the same lookups, so this holds for any body.
+# Made only where it helps: m a variable the body names nowhere else (it may add to m, through those
+# assignments: the stages read m's header again on every pass), at most two maps, in a loop not
+# inside another loop of its function, and only while m's index and entries take at least
+# VU_PF_BYTES: two copies of the loop, the plain one first; when the body adds to m, it checks every
+# 4,096 passes whether m has grown that big and goes on in the other copy from that pass.
+fn each_str_pf(var g: G, n: Node) -> Bool:
+  if n.flag or n.name2 != "" or n.kids.len != 2 or n.kids[0].k != "name" or g.par_on: return false
+  if g.loops.len > 0 or g.vdepth >= VMAX_DEPTH: return false
+  let lv = lookup(g, n.kids[0].name)
+  if lv < 0 or g.vars[lv].ty != "[Str]": return false
+  if spf_closure(n.kids[1]): return false
+  var found: [Str] = []
+  var writes: {Str: Bool} = {}
+  var other: {Str: Bool} = {}
+  spf_scan(n.kids[1], n.name, &found, &writes, &other, false)
+  var maps: [Int] = []
+  var names: [Str] = []
+  var adds = false
+  for m in found:
+    if has_str(names, m) or m in other or names.len >= 2: continue
+    let v = lookup(g, m)
+    if v < 0 or tkind(g, g.vars[v].ty) != "map" or map_key(g.vars[v].ty) != "Str": continue
+    maps.push(v)
+    names.push(m + "")
+    if m in writes: adds = true
+  if maps.len == 0: return false
+  let pushed = rep_enter(&g, n.line, "for " + n.name + " in ...")
+  open(&g, "{{")
+  push_scope(&g, false)
+  let r = place(&g, n.kids[0])
+  read_check(g, r, n.line)
+  let root = r.root
+  let lp = tmp(&g)
+  let ln = tmp(&g)
+  emit(&g, ct(g, "[Str]") + " *" + lp + " = &" + r.code + "; int64_t " + ln + " = " + lp + "->len;")
+  var bigs: [Str] = []
+  for v in maps: bigs.push("vu_mpf_big_" + mg(g, g.vars[v].ty) + "(&" + var_lv(g, v) + ")")
+  let big = tmp(&g)
+  let st = tmp(&g)
+  emit(&g, "bool " + big + " = " + join(bigs, " || ") + "; int64_t " + st + " = 0;")
+  let before = snapshot(g)
+  # the plain copy. When the body adds to a map, it runs 4,096 passes at a time, and between them,
+  # once a map has grown big, the other copy goes on from that pass (a break in the body leaves the
+  # pass short of the chunk's end; a test on every pass instead cost small maps' loops 3 instructions)
+  open(&g, "if (!" + big + ") {{")
+  let ix1 = tmp(&g)
+  if adds:
+    let lim = tmp(&g)
+    open(&g, "for (int64_t " + ix1 + " = 0;;) {{")
+    emit(&g, "int64_t " + lim + " = " + ln + " - " + ix1 + " > 4096 ? " + ix1 + " + 4096 : " + ln + ";")
+    str_pf_copy(&g, n, lp, root, ix1, "for (; " + ix1 + " < " + lim + "; " + ix1 + "++) {{", [])
+    emit(&g, "if (" + ix1 + " < " + lim + " || " + ix1 + " >= " + ln + ") break;")
+    emit(&g, "if (" + join(bigs, " || ") + ") {{ " + st + " = " + ix1 + "; " + big + " = true; break; }}")
+    close(&g)
+  else: str_pf_copy(&g, n, lp, root, ix1, "for (int64_t " + ix1 + " = 0; " + ix1 + " < " + ln + "; " + ix1 + "++) {{", [])
+  close(&g)
+  restore(&g, before)
+  # the copy that fetches ahead: each map through a pointer the C compiler can't see through, as in
+  # each_as_range, and its lookups renamed to the twins that take the stages' hash
+  open(&g, "if (" + big + ") {{")
+  # (and the pass it starts from, too: else clang works out that copy's st + 8, st + 16... in the
+  # plain copy's every pass, from its counter, spilling them: 16 more instructions a pass)
+  emit(&g, "__asm__(\"\" : \"+r\"(" + st + "));")
+  var saved: [Str] = []
+  var ptrs: [Bool] = []
+  var rings: [Str] = []
+  var steps: [Str] = []
+  for v in maps:
+    let pm = tmp(&g)
+    let rg = tmp(&g)
+    let mt = mg(g, g.vars[v].ty)
+    emit(&g, ct(g, g.vars[v].ty) + " *" + pm + " = &" + var_lv(g, v) + "; __asm__(\"\" : \"+r\"(" + pm + ")); vu_spf " + rg + "; vu_spf0_" + mt + "(" + pm + ", &" + rg + ", " + lp + "->data, " + st + ", " + ln + ");")
+    steps.push("vu_spf_" + mt + "(" + pm + ", &" + rg + ", " + lp + "->data, @I@, " + ln + ");")
+    rings.push(rg)
+    saved.push(g.vars[v].cname + "")
+    ptrs.push(g.vars[v].ptr)
+    g.vars[v].cname = pm
+    g.vars[v].ptr = true
+  let l0 = g.lines.len
+  g.rep_mute += 1
+  let ix = tmp(&g)
+  str_pf_copy(&g, n, lp, root, ix, "for (int64_t " + ix + " = " + st + "; " + ix + " < " + ln + "; " + ix + "++) {{", steps)
+  g.rep_mute -= 1
+  for i in 0..maps.len:
+    g.vars[maps[i]].cname = saved[i] + ""
+    g.vars[maps[i]].ptr = ptrs[i]
+  for i in 0..maps.len:
+    let mt = mg(g, g.vars[maps[i]].ty)
+    let extra = "&" + rings[i] + ", " + lp + "->data, " + ix + ", "
+    for j in l0..g.lines.len:
+      if g.lines[j].find("_" + mt + "(") < 0: continue
+      var t = g.lines[j] + ""
+      for f in ["mfind", "mfindv", "mget", "mhas", "mgetor", "mslot", "mset", "mtake"]:
+        t = t.replace("vu_" + f + "_" + mt + "(", "vu_" + f + "p_" + mt + "(" + extra)
+      g.lines[j] = t
+  close(&g)
+  let sc = g.scopes.pop()
+  emit_drops_scope(&g, sc)
+  close(&g)
+  for m in names: rep_note(&g, "lookups in " + m + " fetched ahead in 3 stages")
+  rep_leave(&g, pushed)
+  return true
+
+# One copy of the loop for each_str_pf: the C for (head) over the pass ix, with pre's lines (@I@
+# the pass) first in each pass
+fn str_pf_copy(var g: G, n: Node, lp: Str, root: Int, ix: Str, head: Str, pre: [Str]):
+  let before = snapshot(g)
+  open(&g, head)
+  for p in pre: emit(&g, p.replace("@I@", ix))
+  if root >= 0: g.vars[root].frozen.push(Frz("read", n.line))
+  g.loops.push(Loop([], [], false))
+  push_scope(&g, true)
+  let vc = var_cname(&g, n.name)
+  let vv = new_var(&g, n.name, "Str", vc, "ref", false, true, n.line)
+  declare(&g, vv)
+  emit(&g, "vu_str *" + vc + " = &" + lp + "->data[" + ix + "];")
+  let div = run_block(&g, n.kids[1])
+  let lpi = g.loops.pop()
+  if root >= 0: g.vars[root].frozen.pop()
+  close(&g)
+  let ends = ends_of(g, div, lpi.cont)
+  loop_check(&g, before, ends)
+  var ms: [Snap] = []
+  ms.push(snap_copy(before))
+  for s in lpi.brk: ms.push(snap_copy(s))
+  merge(&g, ms)
+
+# whether e holds a closure, a nested function or a task (code the loop's C doesn't hold)
+fn spf_closure(e: Node) -> Bool:
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn": return true
+  for x in e.kids:
+    if spf_closure(x): return true
+  return false
+
+# pf_scan for each_str_pf: also m[k] = v and m[k] op= v (writes)
+fn spf_scan(e: Node, k: Str, var found: [Str], var writes: {Str: Bool}, var other: {Str: Bool}, all: Bool):
+  if not all:
+    if e.k == "assign" and e.kids.len >= 2:
+      let t = e.kids[0]
+      if t.k == "index" and t.kids.len == 2 and t.kids[0].k == "name" and t.kids[1].k == "name" and t.kids[1].name == k:
+        found.push(t.kids[0].name + "")
+        writes[t.kids[0].name] = true
+        for i in 1..e.kids.len: spf_scan(e.kids[i], k, &found, &writes, &other, false)
+        return
+      spf_scan(e.kids[0], k, &found, &writes, &other, true)
+      for i in 1..e.kids.len: spf_scan(e.kids[i], k, &found, &writes, &other, false)
+      return
+    if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[1].k == "name" and e.kids[1].name == k:
+      found.push(e.kids[0].name + "")
+      return
+    if e.k == "bin" and e.op == "in" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == k and e.kids[1].k == "name":
+      found.push(e.kids[1].name + "")
+      return
+    if e.k == "call" and e.kids.len == 3 and e.kids[0].k == "field" and e.kids[0].name == "get" and e.kids[0].kids[0].k == "name":
+      let a = e.kids[1]
+      if not a.flag and a.kids.len == 1 and a.kids[0].k == "name" and a.kids[0].name == k:
+        found.push(e.kids[0].kids[0].name + "")
+        spf_scan(e.kids[2], k, &found, &writes, &other, false)
+        return
+  if e.k == "name": other[e.name] = true
+  for x in e.kids: spf_scan(x, k, &found, &writes, &other, all)
+
 # whether e uses name
 fn names_node(e: Node, name: Str) -> Bool:
   if e.k == "name" and e.name == name: return true
@@ -4870,6 +5041,7 @@ fn each_split(var g: G, n: Node) -> Bool:
 fn s_each(var g: G, n: Node) -> Bool:
   if each_as_range(&g, n): return false
   if n.name2 == "" and split_call(&g, n.kids[0]): return each_split(&g, n)
+  if each_str_pf(&g, n): return false
   if n.kids[0].k == "slice":
     let st0 = probe_type(&g, n.kids[0].kids[0])
     if tkind(g, st0) == "list": return each_slice(&g, n)

@@ -1,0 +1,55 @@
+# attack: word counts whose map starts empty and grows big inside the loop, so the plain copy runs 4,096 passes at a time and hands over to the copy that fetches ahead at the chunk where the map has grown past VU_PF_BYTES: c[w] = c.get(w, 0) + 1, if w in c: c[w] += 1 else: c[w] = 1, seen[w] = true ({Str: Bool}) and an owned-value map ({Str: [Int]}) built with m[w] = [..] and read back; 700,000 words over 260,000 distinct, the counts and the first-seen order checked through running hashes, and a list of exactly 4,096 and 4,097 words (a chunk's end)
+# expect: output 242448 700000 420415125 | 242448 420415125 | 242448 242448 | 242448 41415068 | 4096 4097
+fn count(ws: [Str]) -> {Str: Int}:
+  var c: {Str: Int} = {}
+  for w in ws:
+    c[w] = c.get(w, 0) + 1
+  return c
+
+fn count2(ws: [Str]) -> {Str: Int}:
+  var c: {Str: Int} = {}
+  for w in ws:
+    if w in c: c[w] += 1
+    else: c[w] = 1
+  return c
+
+fn seen(ws: [Str]) -> {Str: Bool}:
+  var s: {Str: Bool} = {}
+  for w in ws: s[w] = true
+  return s
+
+fn firsts(ws: [Str]) -> {Str: [Int]}:
+  var f: {Str: [Int]} = {}
+  var i = 0
+  for w in ws:
+    if not (w in f): f[w] = [i, w.len]
+    i += 1
+  return f
+
+fn order_hash(c: {Str: Int}) -> Int:
+  var h = 0
+  for k, v in c: h = (h * 31 + v * 7 + k.len) % 1000000007
+  return h
+
+fn main():
+  var ws: [Str] = []
+  var x = 12345
+  for i in 0..700000:
+    x = (x * 1103515245 + 12345) % 2147483648
+    ws.push("w{x % 260000}")
+  let c = count(ws)
+  var total = 0
+  for k, v in c: total += v
+  let c2 = count2(ws)
+  let s = seen(ws)
+  var sn = 0
+  for k, v in s:
+    if v and k in c: sn += 1
+  let f = firsts(ws)
+  var fh = 0
+  for k, v in f: fh = (fh * 131 + v[0] + v[1]) % 1000000007
+  var a: [Str] = []
+  for i in 0..4097: a.push("a{i}")
+  var b: [Str] = []
+  for i in 0..4096: b.push(a[i] + "")
+  print("{c.len} {total} {order_hash(c)} | {c2.len} {order_hash(c2)} | {s.len} {sn} | {f.len} {fh} | {count(b).len} {count(a).len}")

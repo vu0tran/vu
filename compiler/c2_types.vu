@@ -1792,8 +1792,11 @@ fn merge2(var g: G, a: Snap, b: Snap):
 
 # A local's drop; a let built in a region and never moved (on this path) gives the region back instead.
 fn local_drop(g: G, v: Int) -> Str:
-  if g.vars[v].bits: return "vu_bits_free(&" + g.vars[v].cname + ");"
-  let dc = drop_code(g, g.vars[v].ty, g.vars[v].cname)
+  # (var_lv: a local map that a loop fetching ahead reaches through a pointer, each_as_range and
+  # each_str_pf, is dropped through it when the loop returns)
+  let lv = var_lv(g, v)
+  if g.vars[v].bits: return "vu_bits_free(&" + lv + ");"
+  let dc = drop_code(g, g.vars[v].ty, lv)
   if g.vars[v].rgn != "" and g.vars[v].state == "no": return "VU_RGN_DROP(" + g.vars[v].rgn + ", " + dc[0..dc.len - 1] + ");"
   return dc
 

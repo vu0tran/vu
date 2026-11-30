@@ -1,0 +1,67 @@
+# attack: Str-key lookups fetched ahead in three stages (each_str_pf): m.get(k, d), k in m then m[k] (one fused lookup), k in m alone and m[k] alone over 250,000-key maps ({Str: Int} and {Str: Str}, both templates) from lists of 300,000 keys, half of them misses, with the empty key, a 1-byte, a 17-byte and a 300-byte key (its own buffer, not the map's chunks) in the map and in the list; the same functions on 100-key maps (the plain copy); lists of 0, 1, 23, 24 and 25 keys (around the three stages' 24 keys ahead) on the big map
+# expect: output 18751060588 18751210571 150021 9376625000 434899 | 2450 2400 50 1225 | 0:0 1:0 23:759 24:828 25:900
+fn sum_get(m: {Str: Int}, ps: [Str]) -> Int:
+  var s = 0
+  for k in ps:
+    s += m.get(k, -1)
+  return s
+
+fn sum_in(m: {Str: Int}, ps: [Str]) -> Int:
+  var s = 0
+  for k in ps:
+    if k in m: s += m[k]
+  return s
+
+fn hits(m: {Str: Int}, ps: [Str]) -> Int:
+  var c = 0
+  for k in ps:
+    if k in m: c += 1
+  return c
+
+fn sum_idx(m: {Str: Int}, ps: [Str]) -> Int:
+  var s = 0
+  for k in ps:
+    s += m[k] / 2
+  return s
+
+fn lens(m: {Str: Str}, ps: [Str]) -> Int:
+  var s = 0
+  for k in ps:
+    s += m.get(k, "").len
+  return s
+
+fn rep(c: Str, n: Int) -> Str:
+  var r = ""
+  for i in 0..n: r += c
+  return r
+
+fn main():
+  let n = 250000
+  var m: {Str: Int} = {}
+  var ms: {Str: Str} = {}
+  for i in 0..n:
+    m["k{i}"] = i
+    ms["k{i}"] = "v{i % 97}"
+  let odd = ["", "x", rep("y", 17), rep("z", 300)]
+  for w in odd:
+    m[w] = 0
+    ms[w] = w
+  var ps: [Str] = []
+  for i in 0..300000: ps.push("k{(i * 7919) % (2 * n)}")
+  var hs: [Str] = []
+  for i in 0..150000: hs.push("k{(i * 104729) % n}")
+  for w in odd:
+    ps.push(w)
+    hs.push(w)
+  var small: {Str: Int} = {}
+  for i in 0..100: small["k{i}"] = i
+  var sp: [Str] = []
+  for i in 0..100: sp.push("k{i * 2}")
+  var tiny: [Str] = []
+  var outs: [Str] = []
+  for len in [0, 1, 23, 24, 25]:
+    while tiny.len < len: tiny.push("k{tiny.len * 3}")
+    outs.push("{hits(m, tiny)}:{sum_get(m, tiny)}")
+  var half: [Str] = []
+  for i in 0..50: half.push(sp[i] + "")
+  print("{sum_get(m, ps)} {sum_in(m, ps)} {hits(m, ps)} {sum_idx(m, hs)} {lens(ms, ps)} | {sum_in(small, sp)} {sum_get(small, sp)} {hits(small, sp)} {sum_idx(small, half)} | {" ".join(outs)}")

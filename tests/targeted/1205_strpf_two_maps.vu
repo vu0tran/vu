@@ -1,0 +1,72 @@
+# attack: the twins' hash only when it is the hash of their key: two maps of one type in a loop (one big, one small; both fetched ahead), two of different types, a map of the same type looked up with another key (k + "x", which the renamed call also reaches: it must hash its own key), a lookup inside the default of another (m.get(k, n.get(k, 7))), a copy of k (let j = k + ""), and a nested loop that looks up other keys
+# expect: output 19999900000 3000 | 19999900000 108890 | 499900025 | 20000040000 10 | 499900000 10000 | 5150
+fn both(a: {Str: Int}, b: {Str: Int}, ps: [Str]) -> [Int]:
+  var s = 0
+  var t = 0
+  for k in ps:
+    s += a.get(k, 0)
+    t += b.get(k, 0)
+  return [s, t]
+
+fn mixed(a: {Str: Int}, b: {Str: Str}, ps: [Str]) -> [Int]:
+  var s = 0
+  var t = 0
+  for k in ps:
+    s += a.get(k, 0)
+    if k in b: t += b[k].len
+  return [s, t]
+
+fn other_key(a: {Str: Int}, c: {Str: Int}, ps: [Str]) -> Int:
+  var s = 0
+  for k in ps:
+    s += a.get(k, 0) + c.get(k + "x", 0)
+  return s
+
+fn nested_default(a: {Str: Int}, b: {Str: Int}, ps: [Str]) -> [Int]:
+  var s = 0
+  var t = 0
+  for k in ps:
+    s += a.get(k, b.get(k, 7))
+    if s < 0: t += 1
+    if k.len == 2: t += 1
+  return [s, t]
+
+fn copies(a: {Str: Int}, ps: [Str], qs: [Str]) -> [Int]:
+  var s = 0
+  var t = 0
+  for k in ps:
+    let j = k + ""
+    s += a.get(j, 0)
+    for q in qs:
+      if q in a: t += 1
+  return [s, t]
+
+fn run_both(a: {Str: Int}, b: {Str: Int}, ps: [Str]) -> Str:
+  let r1 = both(a, b, ps)
+  var bs: {Str: Str} = {}
+  for i in 0..200000: bs["k{i * 11}"] = "v{i}"
+  let r2 = mixed(a, bs, ps)
+  return "{r1[0]} {r1[1]} | {r2[0]} {r2[1]}"
+
+fn run_big(b: {Str: Int}, ps: [Str]) -> Int:
+  var big: {Str: Int} = {}
+  for i in 0..200000: big["k{i}x"] = 1
+  return other_key(b, big, ps)
+
+fn main():
+  var a: {Str: Int} = {}
+  for i in 0..200000: a["k{i}"] = i
+  var b: {Str: Int} = {}
+  for i in 0..60: b["k{i * 2}"] = 50
+  var c: {Str: Int} = {}
+  for i in 0..1000: c["k{i}x"] = 1
+  var ps: [Str] = []
+  for i in 0..220000: ps.push("k{i}")
+  var qs: [Str] = ["k1", "nope", "k3"]
+  # (the loops that make a Str on every pass run over 5,000 keys: allocations are slow under ASan on
+  # CI's ARM runners)
+  var few: [Str] = []
+  for i in 0..5000: few.push("k{i * 40}")
+  let r4 = nested_default(a, b, ps)
+  let r5 = copies(a, few, qs)
+  print("{run_both(a, b, ps)} | {other_key(a, c, few)} | {r4[0]} {r4[1]} | {r5[0]} {r5[1]} | {run_big(b, few)}")
