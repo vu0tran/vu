@@ -114,6 +114,34 @@ does; Vu copies a new key into its map's chunks.
 
 (The final `for k in keys: vals.push(t[k])` over the sorted keys is fetched ahead too.)
 
+### Against Go (branch bench-go)
+
+dict_go.go, join_go.go and wc_go.go: `map[string]int` with Go's own hash (aeshash on arm64), keys
+made with `strconv.Itoa`, `c[w]++` for the count (a new key stores the slice's string header: no
+copy of the bytes, unlike Rust's `w.clone()`). The same data (every row's output identical). Go
+1.22.5, `go build` defaults (GOGC 100); Vu from origin/main (ab424acb); Rust 1.85. Medians of 5
+alternating runs (`python3 bench.py 5 PROG ... --only vu,rs,rsfnv,go`), instructions and max RSS of
+the whole run. The machine was very loaded: dict and join 1M/4M at load 9-15; join 10M, wc 1M and
+wc 4M are from a second pass (load 12-31) because the first ran at load 70-90; wc 10M ran at 89 the
+first time and 31 the second, and both are given.
+
+| program | Vu | Rust SipHash | Rust FNV | Go | Rust FNV / Vu | Go / Vu | instructions Vu / FNV / Go | max RSS Vu / FNV / Go |
+|---|---|---|---|---|---|---|---|---|
+| dict N=1M | 0.275 s | 0.664 s | 0.444 s | 0.587 s | 1.61 | 2.13 | 5.86 / 12.59 / 14.99 G | 394 / 440 / 532 MB |
+| dict N=4M | 0.280 s | 0.875 s | 0.627 s | 0.761 s | 2.24 | 2.72 | 7.90 / 17.54 / 19.78 G | 584 / 809 / 1051 MB |
+| dict N=10M | 0.374 s | 1.014 s | 0.802 s | 0.823 s | 2.14 | 2.20 | 11.79 / 26.73 / 29.00 G | 1247 / 1246 / 1673 MB |
+| join N=1M | 0.353 s | 0.736 s | 0.460 s | 0.821 s | 1.30 | 2.33 | 6.35 / 12.72 / 16.46 G | 532 / 507 / 589 MB |
+| join N=4M | 0.385 s | 0.851 s | 0.561 s | 0.944 s | 1.46 | 2.45 | 9.24 / 17.42 / 20.31 G | 776 / 732 / 909 MB |
+| join N=10M | 0.404 s | 0.908 s | 0.609 s | 0.835 s | 1.51 | 2.07 | 14.28 / 27.28 / 29.90 G | 1444 / 1549 / 1746 MB |
+| wc D=1M | 0.083 s | 0.208 s | 0.146 s | 0.252 s | 1.76 | 3.04 | 1.52 / 3.33 / 5.16 G | 149 / 158 / 188 MB |
+| wc D=4M | 0.408 s | 2.345 s | 1.119 s | 1.951 s | 2.74 | 4.78 | 6.15 / 13.38 / 19.41 G | 536 / 626 / 730 MB |
+| wc D=10M (load 89) | 1.085 s | 4.407 s | 2.880 s | 3.310 s | 2.65 | 3.05 | 15.63 / 34.16 / 48.99 G | 1588 / 1955 / 1672 MB |
+| wc D=10M (load 31) | 2.271 s | 8.422 s | 6.741 s | 6.576 s | 2.97 | 2.90 | 15.70 / 34.31 / 46.70 G | 1588 / 1956 / 1576 MB |
+
+Go's string map sits between Rust's two hashers on dict (faster than SipHash at every size, near FNV
+at 10M), and is the slowest of the three on join 1M/4M and wc 1M. wc's 4M and 10M rows swung by up to
+3x between runs under this load (see the runs in the output); the instructions held steady.
+
 ### Small maps (the plain copy)
 
 | program | main | this branch | instr main / branch |

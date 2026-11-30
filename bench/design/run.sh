@@ -1,6 +1,6 @@
 #!/bin/bash
 # Vu against Rust on the language-design benchmarks (bench/design/NAME.vu and NAME.rs, plus any
-# NAME_*.rs variants: the fastest Rust we could write with std). Each binary's output is checked
+# NAME_*.rs variants: the fastest Rust we could write with std), and Go where NAME_go.go exists. Each binary's output is checked
 # against Vu's, then each is run alternately ROUNDS times (default 5); prints the median wall time
 # and, on macOS, the instructions retired (from /usr/bin/time -l) of the median run.
 #   bench/design/run.sh NAME [ARGS...]
@@ -30,6 +30,12 @@ for rs in "$name".rs "$name"_*.rs; do
   rustc $rflags --edition 2021 "$rs" -o "out/$b" || exit 1
   bins+=("$b")
 done
+# NAME_go.go: the Go twin (go build defaults; GOGC unset, so 100), when go is installed
+GO=${GO:-$(command -v go || echo /usr/local/go/bin/go)}
+if [ -f "${name}_go.go" ] && [ -x "$GO" ]; then
+  "$GO" build -o "out/${name}_go" "${name}_go.go" || exit 1
+  bins+=("${name}_go")
+fi
 want=$("out/${name}_vu" "$@")
 for b in "${bins[@]}"; do
   got=$("out/$b" "$@")

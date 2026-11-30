@@ -368,6 +368,41 @@ loops (`m[words[i]]`) and computed Str keys, struct lists and fields as keys, mo
 loop's inserts (only the first insert's key is fetched), loops inside other loops, Linux (not
 measured).
 
+## Go (branch bench-go)
+
+Go twins next to the Rust ones (`*_go.go`), written the way Go is usually written: `map[int]int` and
+`map[string]int` (the built-in map and hash), `*Node` pointer trees, slices, `m[w]++`; no hand
+prefetch. The same LCGs, so the same data: every row printed the same output as Vu's. Go 1.22.5
+(`go build` defaults, GOGC unset, so 100; Go 1.22's maps are the bucket maps, not 1.24's Swiss
+tables), against Vu from origin/main (ab424acb) and Rust 1.85. The searches in bst_go.go are `for`
+loops down the tree (gc doesn't turn bst.vu's recursive form into a loop, and a Go programmer would
+write the loop). M1 Max, load 8.5-14.5 from other sessions; medians of 5 alternating runs
+(`python3 bench.py 5 GROUP`), instructions and max RSS of the whole run from `/usr/bin/time -l`.
+
+| program | Vu loop | Rust loop | Go loop | Rust / Vu | Go / Vu | whole run Vu / Rust / Go | instructions Vu / Rust / Go | max RSS Vu / Rust / Go |
+|---|---|---|---|---|---|---|---|---|
+| bst.vu (10M nodes, both loops) | 0.731 s | 4.059 s | 3.738 s | 5.55 | 5.11 | 1.13 / 4.61 / 4.96 s | 5.15 / 6.54 / 13.72 G | 495 / 455 / 416 MB |
+| chain.vu (walk + find) | 0.159 s | 0.837 s | 0.874 s | 5.26 | 5.50 | 0.36 / 1.04 / 1.13 s | 2.45 / 1.34 / 1.81 G | 383 / 383 / 386 MB |
+| mp.vu, REPS=3 (48M Int lookups) | 0.508 s | 0.770 s | 2.460 s | 1.52 | 4.84 | 1.18 / 1.51 / 5.09 s | 7.31 / 4.52 / 16.36 G | 1184 / 1094 / 1701 MB |
+| ins.vu (16M Int inserts) | 0.667 s | 0.794 s | 2.892 s | 1.19 | 4.34 | 0.71 / 0.85 / 3.05 s | 4.08 / 2.83 / 10.02 G | 1089 / 1096 / 1701 MB |
+| ins_str.vu (4M Str counts) | 0.179 s | 0.416 s | 0.594 s | 2.32 | 3.32 | 0.41 / 0.91 / 1.10 s | 4.26 / 6.84 / 11.81 G | 402 / 528 / 477 MB |
+
+(Rust: the one-multiply hasher for Int keys, FxHash for ins_str, as above.) Go's Int-key map is the
+slow one here: 16M entries in Go 1.22's bucket map, lookups 3.2x Rust's and inserts 3.6x, with
+GC on top (its instructions count every thread). Its pointer tree is a little faster than Rust's Box
+tree (both plain loops); the chases match Rust's. Go's extra instructions are bounds checks, the
+map's hashing (aeshash) and the collector.
+
+Whole programs (bench/design, `sh run.sh NAME`: pf_map_go.go, tree_search_go.go and chain_go.go are
+copies of mp_go.go with REPS 8, bst_go.go and chain_go.go; median wall time of 5 alternating runs).
+These ran at load 28-43; a second pass at load 50-64 is in brackets:
+
+| program | Vu | Rust | Go | Rust / Vu | Go / Vu | instructions Vu / Rust / Go | max RSS Vu / Rust / Go |
+|---|---|---|---|---|---|---|---|
+| pf_map (8 x 16M lookups) | 2.68 s [4.01] | 4.44 s [4.63] | 14.84 s [19.64] | 1.66 | 5.54 | 11.96 / 7.14 / 26.74 G | 1185 / 1096 / 1700 MB |
+| tree_search | 1.32 s [1.35] | 8.37 s [6.66] | 6.81 s [8.70] | 6.34 | 5.16 | 5.10 / 6.53 / 13.73 G | 496 / 455 / 416 MB |
+| chain | 0.40 s [0.66] | 1.26 s [2.77] | 1.29 s [2.52] | 3.15 | 3.23 | 2.43 / 1.30 / 1.79 G | 383 / 383 / 386 MB |
+
 ## Linux
 
 Not measured: this branch has no access to the bench workflow's branch. To measure on the runners,

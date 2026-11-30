@@ -20,3 +20,8 @@ done
 FNV=$(ls -d ~/.cargo/registry/src/*/fnv-1.0.7 | head -1)
 rustc $RO --crate-type=lib --crate-name fnv --edition 2015 $FNV/lib.rs -o out/libfnv.rlib
 for r in dict_rs join_rs wc_rs; do rustc $RF --extern fnv=out/libfnv.rlib $r.rs -o out/$r; done
+# *_go: the Go twins (go build defaults; GOGC unset, so 100)
+GO=${GO:-$(command -v go || echo /usr/local/go/bin/go)}
+if [ -x "$GO" ]; then
+  for g in dict_go join_go wc_go; do "$GO" build -o out/$g $g.go; done
+fi

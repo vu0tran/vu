@@ -16,3 +16,8 @@ done
 if command -v rustc >/dev/null; then
   for r in g1_rs g2_rs g3_rs; do rustc $RF $r.rs -o out/$r; done
 fi
+# PROG_go: the Go twins (go build defaults; GOGC unset, so 100)
+GO=${GO:-$(command -v go || echo /usr/local/go/bin/go)}
+if [ -x "$GO" ]; then
+  for g in g1_go g2_go g3_go; do "$GO" build -o out/$g $g.go; done
+fi

@@ -54,6 +54,28 @@ Not measured on x86 or Linux (smaller windows there: the flat gathers should gai
 instructions go up 6-8 a pass for a flat gather (the index read ahead, a bounds test, the address,
 the prefetch, and the flag's test).
 
+### Against Go (branch bench-go)
+
+g1_go.go (G1H=1: g1h), g2_go.go (G2A=1: g2a) and g3_go.go, as the Rust twins are: slices, range
+loops, bounds-checked indexing, `[][]int` and `[]bool` for the search. The same data (every row's
+output identical). Go 1.22.5, `go build` defaults (GOGC 100); Vu from origin/main (ab424acb); Rust
+1.85. M1 Max, load 9-10; medians of 5 alternating runs (`VARIANTS=vu,rs,go python3 bench.py 5 PROG`),
+instructions and max RSS of the whole run.
+
+| program | Vu | Rust | Go | Rust / Vu | Go / Vu | instructions Vu / Rust / Go | max RSS Vu / Rust / Go |
+|---|---|---|---|---|---|---|---|
+| g1 (sum) | 0.074 s | 0.083 s | 0.072 s | 1.12 | 0.97 | 0.68 / 0.69 / 1.75 G | 248 / 381 / 574 MB |
+| g1h (work on each value) | 0.070 s | 0.158 s | 0.157 s | 2.26 | 2.24 | 0.79 / 0.81 / 2.01 G | 248 / 381 / 650 MB |
+| g2 (struct of arrays in Vu) | 0.166 s | 0.252 s | 0.263 s | 1.52 | 1.58 | 1.33 / 0.97 / 2.73 G | 444 / 414 / 1030 MB |
+| g2a (structs whole) | 0.106 s | 0.122 s | 0.118 s | 1.15 | 1.11 | 0.82 / 0.57 / 7.03 G | 302 / 302 / 688 MB |
+| g3 (BFS, 4M vertices) | 0.375 s | 1.160 s | 1.122 s | 3.09 | 2.99 | 4.12 / 7.47 / 12.50 G | 433 / 433 / 782 MB |
+
+Go's loops run as fast as Rust's (and g1's, where nothing is fetched ahead and the core overlaps
+the misses itself, ties Vu's: 0.072 against 0.074 s, within the runs' spread). Its whole runs take
+2-12x the instructions: slices grown by append are copied and the old ones collected, and in g2a
+the collector scans 4M structs holding a string (7.0 G). Max RSS is the heap growing to twice the
+live data before each collection (GOGC=100).
+
 ### Small lists (in cache: the prefetch is off)
 
 A flag set before the loop says whether the list read takes at least 4 MB (`VU_GPF_BYTES`; a list of
