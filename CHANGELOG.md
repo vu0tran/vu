@@ -6803,9 +6803,9 @@ tests, with VU_NL=0 giving main's counts back (gath 622M, chain 2.47G) and no wa
 narrow-lists section measured. Not re-measured here: auto-par's spectral-norm cost with `unordered`
 rows (3-5% slower than main, its section), left as it is.
 
-Tests: all 1189 targeted tests (14 new here, 1520-1528 among them), run_cli.sh (but `build --static`),
+Tests: all 1189 targeted tests (9 new here: 1520-1528), run_cli.sh (but `build --static`),
 tests/run_tile.sh (100), tests/run_tune.sh over the prefetch, chase, gather, insert, tune, narrow and
 new tests with every threshold forced and with the smallest and largest caches, tests/run_mt.sh over
-the par, autopar and parmap tests and 1523/1526 (2 rounds, TSan and optimized), try.sh on ten of the
+the par, autopar and parmap tests and 1523/1526/1527 (2 rounds, TSan and optimized), try.sh on ten of the
 branches' tests and every new one. Duplicate test numbers: only the old 827-847 ones and main's 1122
 (a stray binary and C file committed beside 1122_gather_overflow.vu). Not run here: the full gate.
