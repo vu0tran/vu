@@ -1,0 +1,14 @@
+# A key built per pass by interpolation, looked up in a map and dropped.
+fn main():
+  let n = arg(1, 2000000)
+  var m: {Str: Int} = {}
+  for i in 0..1000:
+    m["user{i}:item{i % 7}"] = i
+  var hits = 0
+  var total = 0
+  for i in 0..n:
+    let key = "user{i % 1500}:item{i % 7}"
+    if key in m:
+      hits += 1
+      total += m[key]
+  print("{hits} {total}")

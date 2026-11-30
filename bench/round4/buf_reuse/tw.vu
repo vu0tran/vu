@@ -1,0 +1,25 @@
+# A [Str] per pass: a line's fields copied out and kept for the pass, then dropped.
+fn main():
+  let n = arg(1, 300000)
+  var lines: [Str] = []
+  for i in 0..100:
+    var l = ""
+    for j in 0..(i % 13) + 3:
+      l += "w{i * j % 97} "
+    lines.push(l)
+  var total = 0
+  for i in 0..n:
+    let line = lines[i % 100]
+    var words: [Str] = []
+    var start = 0
+    for j in 0..line.len:
+      if line[j] == ' ':
+        if j > start:
+          words.push(line[start..j])
+        start = j + 1
+    var longest = 0
+    for w in words:
+      if w.len > longest:
+        longest = w.len
+    total += words.len * 10 + longest
+  print("{total}")

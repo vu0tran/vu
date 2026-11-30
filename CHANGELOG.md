@@ -5684,3 +5684,82 @@ check counts the insert notes. All targeted tests pass (`run_quick.sh ""`: 1011,
 Str and prefetch tests after the last change); try.sh (ASan/UBSan, C audit) clean on every new test.
 run_cli.sh's `build --static` and run_selfhost.sh's r22_13 (clang crashes on a 20,000-term chain) fail
 on this Mac with origin/main's compiler too. Not run here: the full gate.
+
+## Buffers reused across a loop's passes (branch idea-buf-reuse)
+
+A list or Str made fresh on each pass of a loop and dropped at the pass's end was allocated, grown and
+freed on every pass. Ownership says exactly where it dies, so now the loop keeps its buffer between
+passes. Before a loop (not a par loop) the compiler declares a hidden variable, the spare, for each
+`let`/`var` of the body (and of the if branches in it) that is `var xs: [T] = []`, `var s = ""`, or a
+Str built by an interpolation or a `+` chain with a string literal in it (`let key = "{a}:{b}"`,
+`let row = name + "," + "{n}"`). That value starts from the spare's buffer (empty, with its capacity:
+`vu_spare_take_*`, or the string builder's first buffer, `str_seed`), and its drop at the end of the
+pass, or at `continue`, gives the buffer back instead of freeing it (`vu_spare_put_*`, which drops a
+list's elements first). The spare is an ordinary local of the enclosing block, so `return`, `fail`
+and `break` free it like any other; with one thread per stack nothing is shared, and a par loop's
+body gets its own spares per pass. `vu check --checks` notes each one: `('xs' (line 7) reuses the
+buffer of the pass before)`. Code: spare_prep, spare_collect, spare_uses, spare_let in c4_stmt.vu,
+local_drop in c2_types.vu, str_seed_take in c3_expr.vu, the list pairs in c5_build.vu, the Str pair
+and VU_SPARE_MAX in rt/runtime.c.
+
+Memory stays bounded two ways. A buffer past VU_SPARE_MAX (256 KB) is kept only if the pass used at
+least a quarter of it, so one huge pass's buffer serves at most the next pass, which frees it
+(tests/memory/spare_shrink.vu: a 64 MB pass, then 199 small ones; on macOS a program that then
+builds another 64 MB list peaks at 62.5 MB, the same as before). And a value that might be kept past
+its pass never takes the spare, so nothing kept holds a capacity an earlier pass sized: the rest of
+the block may use the name only where it's lent (methods of lists, Str and maps, indexing, slices,
+operators, interpolation, `for x in xs`, `&xs`, an argument to a function of the program whose
+parameter isn't `own`, `print`, the target of `=`/`+=`); anything else (pushed, stored, returned,
+given to an own parameter, captured, a map key written, an unknown callee) keeps the old code.
+
+Measured (bench/round4/buf_reuse, medians of 5 alternated runs, instructions retired from
+`/usr/bin/time -l`, M1 Max shared with about ten other sessions: load 52 to 60, so wall times are
+rough; identical output from all four):
+
+| program | origin/main | branch | Rust 1.85 (Vec/String per pass) | Go 1.22 (slice/Builder per pass) |
+|---|---|---|---|---|
+| tl: [Int] per pass, filtered pushes (k=300) | 1.667 G, 0.154 s | **1.150 G**, 0.095 s | 2.539 G, 0.334 s | 3.893 G, 1.670 s |
+| tl, 2 elements a pass (3M passes) | 0.526 G | **0.292 G** | 1.747 G | 1.976 G |
+| tl, 8 elements a pass (2M passes) | 0.804 G | **0.448 G** | 3.195 G | 3.278 G |
+| ts: Str per line, += (20 pieces) | 0.841 G, 0.094 s | **0.697 G**, 0.062 s | 3.357 G, 0.265 s | 3.264 G, 0.357 s |
+| tk: key by interpolation, map lookup | 0.920 G, 0.198 s | **0.851 G**, 0.122 s | 2.493 G, 0.218 s | 3.375 G, 0.468 s |
+| tw: [Str] of a line's words | 0.452 G | **0.382 G** | 2.029 G | 1.582 G |
+| tm: scratch {Int: Int} per pass | 0.656 G | 0.656 G (not handled) | 1.324 G | 2.235 G |
+| ts / tk, one pass | 0.013 / 0.014 G | 0.013 / 0.014 G | 0.014 / 0.016 G | 0.017 / 0.019 G |
+
+Max RSS is unchanged (1.4 to 1.7 MB) in all of them. The real programs gain nothing measurable: the
+compiler checking itself (built by origin/main's compiler and by this one from the same source) 3.525
+to 3.550 G against 3.522 to 3.551 G over five runs each (119 sites in its source); vgolint on copies of
+Go's `encoding` and `go` packages 6.092 -> 6.091 G (136 sites); vlint (`--threads=1` on ts/probes and
+ts/vtests) 2.453 -> 2.455 G (191 sites); examples/ and the benchmarks have no site. Their temporaries
+are mostly a few elements, which the free lists (vu_lalloc) already serve in a few instructions, and
+their hot loops spend the time elsewhere. A first vlint run had shown -8%; repeated alongside a
+second build it was noise (instruction counts of vlint moved by 2-8% from run to run on this loaded
+machine, presumably its read-ahead threads spinning). So: a clear win where a loop builds a growing
+list or string per pass (and it never loses on small ones), nothing for the tools.
+
+Attack rounds:
+1. Targeted 1460-1463: [Int], [Str], [[Int]], lists of structs owning strings, of optionals and of
+   enums with payloads; continue, break, return and fail out of a pass; while, for over lists and
+   maps, nested loops, if/else branches, a generic [T], a local function, a loop in a task, a
+   sequential loop in a par loop's body; truncate then push, a Str given a new value mid-pass,
+   sibling branches declaring the same name, `else continue` inside an interpolation, recursion
+   making a list per frame, a captured value. Found nothing wrong (same output as origin/main's
+   compiler, checked against Python; ASan/UBSan, --san-pool and TSan clean). It found two places the
+   first version declined needlessly (a name read inside `return`/`fail`/`match`, and slices).
+2. Targeted 1464 (a spare-taken list read before its first push: the same panic as a fresh list's)
+   and 1465: **a value given to an own parameter by method syntax (`xs.keep()`) still took the spare**,
+   so a kept value could hold a buffer an earlier, bigger pass had sized (correct output, but memory not
+   bounded by what the kept values hold). Receivers now count as lent only for built-in methods and
+   functions of the program whose first parameter isn't own; tests/run_cli.sh checks the notes on 1465.
+3. Re-reading spare_uses for other ways to keep a value (channels' send, struct and variant
+   constructors, `orelse`, map writes, `&` arguments, spawn, select, closures) and the take/put paths
+   (a builder probed and thrown away, `probe_type`, which now hides the seed; a seed consumed by a
+   nested builder, which only loses the reuse): found nothing.
+
+Not handled: maps (`{}` per pass: clearing in place would need a reset per layout in the four map
+templates, and tm shows Vu already at half Rust's instructions), structs with list fields made per pass
+(31 such constructions in ts/, golint/ and the compiler, most of them kept), lists from calls
+(`let parts = f(x)`) and spares hoisted past an outer loop (an inner loop's spare is freed on each
+outer pass). Not run here: the full gate (CI runs it); run_json.sh's sanitizer cases fail on macOS
+(LeakSanitizer is unsupported here) with either compiler.

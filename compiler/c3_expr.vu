@@ -151,7 +151,10 @@ fn probe_type(var g: G, e: Node) -> Str:
   if t == "": t = static_type(&g, e)
   if t != "": return t
   let snap = snapshot(g)
+  let seed = g.str_seed + ""   # (a probe's code is thrown away: it mustn't take the spare)
+  g.str_seed = ""
   let r = gen(&g, e, "")
+  g.str_seed = seed
   restore(&g, snap)
   return r.ty
 
@@ -475,7 +478,7 @@ fn str_build_to(var g: G, e: Node, print: Bool) -> CT:
   if print:
     let sb = tmp(&g)
     sl.push("uint8_t " + sb + "[VU_PRINT_BUF]; vu_str " + tv + " = {{" + sb + ", 0, -VU_PRINT_BUF - 1}};")
-  else: sl.push("vu_str " + tv + " = {{0}};")
+  else: sl.push("vu_str " + tv + " = " + str_seed_take(&g, e) + ";")
   for part in e.kids:
     if part.k == "text":
       sl.push("vu_str_cat_bytes(&" + tv + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
@@ -515,12 +518,22 @@ fn str_chain(var g: G, e: Node) -> [Node]:
     i -= 1
   return ops
 
+# A string being built starts empty, or from a loop's spare buffer when it's the value of a let that
+# takes one (s_let sets str_seed for that expression only).
+fn str_seed_take(var g: G, e: Node) -> Str:
+  if g.str_seed == "" or e.id != g.str_seed_id: return "{{0}}"
+  let s = g.str_seed + ""
+  g.str_seed = ""
+  g.str_seed_used = true
+  return s
+
 # Str + Str (a new string) and string comparisons, without taking ownership of either side.
 fn str_op(var g: G, e: Node) -> CT:
-  if e.op == "+" and e.kids[0].k == e.k and e.kids[0].op == "+":
+  let seeded = g.str_seed != "" and e.id == g.str_seed_id
+  if e.op == "+" and (seeded or (e.kids[0].k == e.k and e.kids[0].op == "+")):
     # a chain: one new string, its length reserved once, instead of a string for every +
     let ops = str_chain(&g, e)
-    if ops.len >= 3:
+    if ops.len >= 3 or (seeded and ops.len == 2):
       var bs: [Bw] = []
       for x in ops: bs.push(bw_begin(&g, x, ""))
       let tv = tmp(&g)
@@ -529,7 +542,7 @@ fn str_op(var g: G, e: Node) -> CT:
       for b in bs:
         lens.push("(" + b.code + ").len")
         cats.push("vu_str_cat(&" + tv + ", &" + b.code + ");")
-      var rc = "({{ vu_str " + tv + " = {{0}}; vu_str_reserve(&" + tv + ", " + join(lens, " + ") + "); " + join(cats, " ") + " " + tv + "; }})"
+      var rc = "({{ vu_str " + tv + " = " + str_seed_take(&g, e) + "; vu_str_reserve(&" + tv + ", " + join(lens, " + ") + "); " + join(cats, " ") + " " + tv + "; }})"
       var k = ops.len - 1
       while k >= 0:
         let r = bw_end(&g, ops[k], bs[k], rc, "Str")

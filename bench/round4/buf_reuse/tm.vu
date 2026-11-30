@@ -1,0 +1,10 @@
+# A scratch map per pass: filled, counted, dropped.
+fn main():
+  let n = arg(1, 100000)
+  var total = 0
+  for i in 0..n:
+    var m: {Int: Int} = {}
+    for j in 0..50:
+      m[(i * j) % 37] = j
+    total += m.len
+  print("{total}")

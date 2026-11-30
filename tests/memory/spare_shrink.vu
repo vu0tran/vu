@@ -1,0 +1,43 @@
+# Buffers reused across a loop's passes (spare_prep, rt/runtime.c vu_spare_put): one huge pass, then
+# small ones. The huge pass's buffer may serve the next pass, but a pass that uses less than a quarter
+# of a buffer past VU_SPARE_MAX frees it, so the loop doesn't hold 64 MB for the rest of its passes.
+fn rss_kb(fs: Fs) -> Int:
+  let st = fs.read("/proc/self/status") else ""
+  for line in st.split("\n"):
+    if line.startswith("VmRSS:"):
+      let parts = line.split()
+      return int(parts[1]) else 0
+  return 0
+
+fn main(fs: Fs):
+  let first = rss_kb(fs)
+  var bad = ""
+  var total = 0
+  var at = 0
+  for i in 0..200:
+    var xs: [Int] = []
+    var n = 10
+    if i == 0:
+      n = 8000000
+    for j in 0..n:
+      xs.push(j)
+    total += xs.len
+    if i == 100:
+      at = rss_kb(fs)
+  if at > first + 30000: bad += "list: grew from {first} KB to {at} KB during the small passes; "
+  var stotal = 0
+  var sat = 0
+  for i in 0..200:
+    var s = ""
+    var n = 5
+    if i == 0:
+      n = 8000000
+    for j in 0..n:
+      s += "abcdefgh"
+    stotal += s.len
+    if i == 100:
+      sat = rss_kb(fs)
+  if sat > first + 30000: bad += "Str: grew from {first} KB to {sat} KB during the small passes; "
+  if total != 8000000 + 199 * 10 or stotal != 64000000 + 199 * 40: bad += "wrong totals {total} {stotal}; "
+  if bad == "": print("ok")
+  else: print(bad)

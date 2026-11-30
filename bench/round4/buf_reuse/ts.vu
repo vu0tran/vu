@@ -1,0 +1,10 @@
+# A Str built per line, then measured and dropped.
+fn main():
+  let n = arg(1, 300000)
+  var total = 0
+  for i in 0..n:
+    var line = ""
+    for j in 0..20:
+      line += "f{i + j},"
+    total += line.len
+  print("{total}")

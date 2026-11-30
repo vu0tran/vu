@@ -1,0 +1,62 @@
+# attack: strings made fresh on each pass reuse the buffer of the pass before: var s = "" then +=, an interpolation, a + chain of two and of four operands, a let key looked up in a map, a string compared and passed to a borrowing function, sliced, appended to another; ones moved on some passes (pushed, stored as a map key, returned: no reuse); a string longer than the always-kept size, then short ones; a pass left by continue and break
+# expect: output 50 1225 6243 243 340 7 p4 5 200030 item-10-x none
+fn width(s: Str) -> Int:
+  return s.len
+
+fn find_long(n: Int) -> Str:
+  for i in 0..n:
+    let s = "item-{i}-" + "x"
+    if s.len > 8:
+      return s
+  return "none"
+
+fn main():
+  var m: {Str: Int} = {}
+  for i in 0..50:
+    m["k{i}:{i % 3}"] = i
+  var hits = 0
+  var sum = 0
+  for i in 0..120:
+    let key = "k{i % 70}:{i % 3}"
+    if key in m:
+      hits += 1
+      sum += m[key]
+  var line_total = 0
+  var out = ""
+  for i in 0..40:
+    var line = ""
+    for j in 0..i % 6:
+      line += "f{j},"
+    if i % 7 == 0:
+      continue
+    line_total += width(line)
+    out += line
+    if line == "f0,f1,":
+      line_total += 1000
+  var chain = 0
+  var kept: [Str] = []
+  var keys: {Str: Int} = {}
+  for i in 0..30:
+    let two = "a{i}" + "b"
+    let four = two + "-" + "{i * 3}" + "!"
+    chain += four.len + two.len
+    let piece = four[1..3]
+    chain += piece.len
+    var pushed = "p{i}"
+    if i % 4 == 0:
+      kept.push(pushed)
+    let mk = "m" + "{i % 5}"
+    keys[mk] = i
+    if i == 25:
+      break
+  var big = 0
+  for i in 0..6:
+    var s = ""
+    var n = 3
+    if i == 1:
+      n = 100000
+    for j in 0..n:
+      s += "ab"
+    big += s.len
+  let r = find_long(12)
+  print("{hits} {sum} {line_total} {out.len} {chain} {kept.len} {kept[1]} {keys.len} {big} {r} {find_long(0)}")

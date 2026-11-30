@@ -1,0 +1,102 @@
+# attack: lists made fresh on each pass reuse the buffer of the pass before: [Int], [Str] (elements dropped, the buffer kept), [[Int]]; a pass that leaves early by continue, break and return; a list grown past the always-kept size, then small passes; a list read at its start (empty every pass); a list passed to a borrowing function and by &; one moved on some passes (pushed, returned, given to an own parameter: no reuse) beside one that isn't
+# expect: output 2960 1134 5 20 405 0 21 1 1 4 25 70 3 3 13 0 9
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs:
+    s += x
+  return s
+
+fn fill(var xs: [Int], n: Int):
+  for i in 0..n:
+    xs.push(i)
+
+fn keep(own xs: [Int]) -> Int:
+  return xs.len
+
+fn first_big(n: Int) -> Int:
+  for i in 0..n:
+    var xs: [Int] = []
+    for j in 0..i:
+      xs.push(j)
+    if xs.len > 4:
+      return xs[4] * 100 + i
+  return -1
+
+fn moved_some(n: Int) -> [[Int]]:
+  var out: [[Int]] = []
+  for i in 0..n:
+    var xs: [Int] = []
+    for j in 0..i:
+      xs.push(j)
+    if i % 2 == 0:
+      out.push(xs)
+  return out
+
+fn main():
+  var a = 0
+  for i in 0..40:
+    var xs: [Int] = []
+    for j in 0..i:
+      xs.push(j % 7)
+    a += total(xs) + xs.len
+  var b = 0
+  for i in 0..60:
+    var ws: [Str] = []
+    for j in 0..i % 9:
+      ws.push("w{j}")
+    if i % 5 == 0:
+      continue
+    for w in ws:
+      b += w.len
+    b += ws.len * 4
+  var c = 0
+  for i in 0..10:
+    var xss: [[Int]] = []
+    for j in 0..3:
+      xss.push([i, j])
+    if i == 5:
+      c = xss.len + xss[2][1]
+      break
+  var d = 0
+  var k = 0
+  while k < 20:
+    var ys: [Int] = []
+    fill(&ys, k)
+    d += ys.len - k + 1
+    k += 1
+  let e = first_big(10)
+  var f = 0
+  for i in 0..30:
+    var zs: [Int] = []
+    if zs.len != 0:
+      f += 1
+    zs.push(i)
+  let ms = moved_some(4)
+  var g = 0
+  for x in ms:
+    g += x.len * 10 + total(x)
+  var h = 0
+  for i in 0..3:
+    var xs: [Int] = []
+    xs.push(i)
+    if i == 1:
+      h = keep(xs)
+  var big = 0
+  for i in 0..8:
+    var xs: [Int] = []
+    var n = 5
+    if i == 2:
+      n = 200000
+    for j in 0..n:
+      xs.push(j)
+    big += xs.len
+  var p = 0
+  for i in 0..5:
+    var xs: [Int] = []
+    for j in 0..i:
+      xs.push(j)
+    if xs.len == 2:
+      p = xs.pop()
+      p += xs.pop()
+      p += 1
+  print("{a} {b} {c} {d} {e} {f} {g} {h} {ms.len - 1} {ms[1].len + 2} {h * 25} {big - 199965} {p + 1} {first_big(5) + 4} {total([1, 2, 3, 7])} {f} {ms[1].len + 7}")

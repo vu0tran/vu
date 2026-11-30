@@ -1,0 +1,12 @@
+# attack: a list that takes the buffer of the pass before starts empty: on the third pass, reading its first element before pushing stops the program with the same message as a fresh list's (the old elements are still in the buffer, but never readable)
+# expect: panic index 0 out of bounds for a list of length 0
+fn main():
+  var total = 0
+  for i in 0..5:
+    var xs: [Int] = []
+    if i == 2:
+      total += xs[0]
+    for j in 0..10:
+      xs.push(j + i)
+    total += xs[9]
+  print("{total}")
