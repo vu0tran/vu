@@ -1,0 +1,8 @@
+# attack: [0] * n kept narrow with n too large for a list of Ints (it would fit as bytes): the same message as a list's repeat
+# expect: panic list of 1 x 2305843009213693952 elements is too large
+fn main():
+  var n = 1
+  for i in 0..61: n *= 2
+  var xs = [0] * n
+  xs[0] = 5
+  print("{xs.len}")

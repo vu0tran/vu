@@ -72,6 +72,14 @@ checks and their messages. Optimized builds only (`vu build`, `vu run --release`
 --checks` says which structs are split, and `VU_SOA=off` builds without it (`VU_SOA=full` and
 `VU_SOA=hotcold` force a layout, for measuring).
 
+**A big `[Int]` may be kept in fewer bytes.** For the same reason, a `var xs: [Int] = []` or
+`var xs = [v] * n` that the rest of its block only indexes, assigns elements of, pushes to, pops,
+truncates, reserves, sorts, loops over, measures and passes to functions that do the same with it
+may be kept at 1, 2 or 4 bytes an element: once it has 2^20 elements (8 MB as 8-byte Ints) and every
+value it holds fits, and widened in place by the first value that doesn't. What every operation gives
+is the same (values, lengths, checks, their messages and their order); only time and memory change.
+`vu check --checks` notes the loops that read such lists, and `VU_NL=0` builds without it.
+
 Structs are built with positional or named arguments: `Body(1, 2)` or `Body(x: 1, y: 2)`.
 A field can have a default, used when a construction leaves it out:
 
@@ -1320,7 +1328,8 @@ let k = from_hex("00ff")?          # fails on anything but hex digits in pairs; 
 vu check file.vu            # errors only: no binary, no C compiler (milliseconds)
 vu check --checks file.vu   # also: the index and overflow checks each loop still makes on every pass,
                             # and the structs whose lists are kept as a list per field, and the loops
-                            # whose reads through an index list (xs[idx[i]]) are fetched ahead
+                            # whose reads through an index list (xs[idx[i]]) are fetched ahead,
+                            # and the [Int]s kept narrow that they read
 vu check --index file.vu    # also: what the language server knows (items, fields, variables' types), as JSON lines
 vu check --caps file.vu     # what the program can reach: the capabilities main asks for (fs, os, net, ffi)
 vu check --dups file.vu     # functions defined under the same name in more than one module

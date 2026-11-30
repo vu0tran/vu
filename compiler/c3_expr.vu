@@ -65,6 +65,7 @@ fn place_at(var g: G, e: Node) -> Place:
       err(g, e.line, "can't index a " + tn(b.ty) + "; only lists, strings and maps can be indexed")
     let i = value(&g, e.kids[1], "Int")
     if b.is_name and g.vars[b.root].bits: return bits_place(&g, e, b, i.code)
+    if b.is_name and g.vars[b.root].nlw != "": return nl_place(&g, e, b, i.code)
     let ep = elem_ptr(&g, e, b.ty, b.code, i.code)
     return Place(true, b.root, "(*" + ep + ")", inner_of(b.ty), false, b.ro)
   return no_place()
@@ -83,6 +84,26 @@ fn bits_place(var g: G, e: Node, b: Place, i: Str) -> Place:
   if g.spec: return Place(true, b.root, "vu_vf_bits_get(&" + b.code + ", " + i + ", " + g.spec_flag + ")", "Bool", false, b.ro, "", "vu_bits_set(&" + b.code + ", " + i + ", {e.line}, ")
   rep_check(&g, e.line, "index into " + node_desc(e.kids[0]))
   return Place(true, b.root, "vu_bits_get(&" + b.code + ", " + i + ", {e.line})", "Bool", false, b.ro, "", "vu_bits_set(&" + b.code + ", " + i + ", {e.line}, ")
+
+# xs[i] of an [Int] kept narrow (nl_let): read by its width (a value, not a place: nothing may point
+# at it), stored by s_assign through nl_assign; unchecked where the loop around it checked the index.
+fn nl_place(var g: G, e: Node, b: Place, i: Str) -> Place:
+  let w = nl_wv(g, b.root)
+  # (a copy that guesses the width of a list it changes: k's way while the list has width k)
+  let k = nl_gk(g, b.root)
+  var wk = w + ""
+  var sfx = ""
+  if k != "":
+    wk = w + ", " + k
+    sfx = "k"
+  rep_note(&g, node_desc(e.kids[0]) + " is kept narrow: 1, 2, 4 or 8 bytes an element, as its values need")
+  if e.id in g.plain_idx:
+    var at = g.plain_idx[e.id] + ""
+    if at == "*": at = i + ""
+    return Place(true, b.root, "vu_nat" + sfx + "(" + b.code + ".p, " + wk + ", " + at + ")", "Int", false, b.ro, "", "", w, b.code, at, true, k)
+  if g.spec: return Place(true, b.root, "vu_vf_nget(&" + b.code + ", " + w + ", " + i + ", " + g.spec_flag + ")", "Int", false, b.ro, "", "", w, b.code, i, false, k)
+  rep_check(&g, e.line, "index into " + node_desc(e.kids[0]))
+  return Place(true, b.root, "vu_nget" + sfx + "(&" + b.code + ", " + wk + ", " + i + ", {e.line})", "Int", false, b.ro, "", "", w, b.code, i, false, k)
 
 # A pointer to a map key, written inline (inside m[k], no temporaries can be made); "" if impossible.
 fn key_ref(var g: G, e: Node, key: Str, line: Int) -> Str:
@@ -261,6 +282,8 @@ fn gen(var g: G, e: Node, expect: Str) -> GR:
     g.tcache[e.id] = p.ty + ""
     # (an Int32 field is read as an Int value: nothing may point at its 4 bytes as an Int)
     if p.n32 != "": return GR("((int64_t)" + p.code + ")", "Int", no_place())
+    # (an element of an [Int] kept narrow is read as a value: nl_place)
+    if p.nlw != "": return GR(p.code, "Int", no_place())
     return GR(p.code, p.ty, p)
   let r = gen_kind(&g, e, expect)
   if expect == "": g.tcache[e.id] = r.ty + ""
@@ -342,6 +365,7 @@ fn bw_end(var g: G, e: Node, b: Bw, rc: Str, rt: Str) -> CT:
     # (a [Bool] kept as bits is a vu_bits in C, whatever its type says)
     var bc = ct(g, b.ty)
     if b.p.ok and b.p.is_name and g.vars[b.p.root].bits: bc = "vu_bits"
+    if b.p.ok and b.p.is_name and g.vars[b.p.root].nlw != "": bc = "vu_nl"
     if rt == "~void": return CT("({{ " + bc + " *" + b.tv + " = &" + b.gcode + "; " + rc + "; }})", "~void")
     let rv = tmp(&g)
     return CT("({{ " + bc + " *" + b.tv + " = &" + b.gcode + "; " + ct(g, rt) + " " + rv + " = " + rc + "; " + rv + "; }})", rt)

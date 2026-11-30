@@ -1,0 +1,35 @@
+# attack: [Int]s kept narrow passed to functions' borrowed [Int] parameters (copies made for them that take the width): looped over, indexed, measured, passed on to another such function and to the function itself (divide and conquer), two lists at different widths to one function, and the same functions called with lists kept as lists; a read past the end inside a copy stops with the list's message
+# expect: panic index 1100000 out of bounds for a list of length 1100000
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s += x
+  return s
+
+fn half(xs: [Int], lo: Int, hi: Int) -> Int:
+  if hi - lo < 1000:
+    var s = 0
+    for i in lo..hi: s += xs[i]
+    return s
+  let mid = (lo + hi) / 2
+  return half(xs, lo, mid) + half(xs, mid, hi)
+
+fn gather(xs: [Int], idx: [Int]) -> Int:
+  var s = 0
+  for i in 0..idx.len: s += xs[idx[i]]
+  return s + total(idx) - total(xs) + xs.len
+
+fn at(xs: [Int], i: Int) -> Int:
+  return xs[i]
+
+fn main():
+  var a: [Int] = []
+  for i in 0..1100000: a.push(i % 120)
+  var b = [0] * 1100000
+  for i in 0..b.len: b[i] = (i * 7919) % 1100000
+  let small = [1, 2, 3]
+  var r = "{total(a)} {half(a, 0, a.len)} {gather(a, b)} {total(small)} {half(small, 0, 3)} {gather(small, [2, 1, 0])}"
+  b[3] = 3000000
+  r += " {total(b)}"
+  print(r)
+  print("{at(a, 7)} {at(b, 3)}")
+  print("{at(a, 1100000)}")

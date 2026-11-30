@@ -121,6 +121,247 @@ fn bits_reads(e: Node, name: Str, in_par: Bool) -> Bool:
     if not bits_reads(k, name, in_par): return false
   return true
 
+# An [Int] kept narrow (vu_nl in the runtime: 1, 2, 4 or 8 bytes an element, the fewest that hold its
+# values, chosen as it runs and widened in place by a value that doesn't fit; see VU_NL_MIN): var xs:
+# [Int] = [] or var xs = [v] * n whose name the rest of its block uses only as xs[i] (read, assigned,
+# or changed with op=), xs.len, xs.push(v), xs.sort() and `for x in xs`, never in a par loop or a
+# closure (also xs.pop(), xs.truncate(n) and xs.reserve(n), which keep its width, and passing it to
+# a function's parameter that can take it: nl_prepare). Nothing else can see its buffer (values never
+# alias), so its layout is its own business.
+# Anything else, a move, a call taking xs, &xs[i], a slice, keeps the list as it is.
+fn nl_init(g: G, n: Node) -> Bool:
+  if n.kids.len == 0 or not n.flag: return false
+  if n.ty != "" and n.ty != "[Int]": return false
+  let e = n.kids[0]
+  if e.k == "list" and e.kids.len == 0: return n.ty == "[Int]"
+  if e.k != "bin" or e.op != "*" or e.kids.len != 2 or e.kids[0].k != "list" or e.kids[0].kids.len != 1: return false
+  let x = e.kids[0].kids[0]
+  if x.k == "int": return not x.big
+  if x.k == "un" and x.op == "-" and x.kids.len == 1 and x.kids[0].k == "int": return not x.kids[0].big
+  return false
+
+fn nl_is(e: Node, name: Str) -> Bool:
+  return e.k == "name" and e.name == name
+
+fn nl_uses(g: G, e: Node, name: Str) -> Bool:
+  if e.k == "name": return e.name != name
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "ref" or e.k == "spawn": return not mentions(e, name)
+  if e.k == "range" and e.is_par: return not mentions(e, name)
+  if (e.k == "let" or (e.k == "if" and e.flag2)) and e.name == name: return false
+  if (e.k == "each" or e.k == "range") and (e.name == name or e.name2 == name): return false
+  if e.k == "index" and e.kids.len == 2 and nl_is(e.kids[0], name): return nl_uses(g, e.kids[1], name)
+  if e.k == "field" and e.name == "len" and e.kids.len == 1 and nl_is(e.kids[0], name): return true
+  if e.k == "assign" and e.kids.len == 2 and nl_is(e.kids[0], name): return false
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len == 1 and nl_is(e.kids[0].kids[0], name):
+    let m = e.kids[0].name
+    # (a function of the same name could be called as a method instead)
+    if m in g.fns: return false
+    if m == "push" and e.kids.len == 2 and not e.kids[1].flag and e.kids[1].kids.len == 1: return nl_uses(g, e.kids[1].kids[0], name)
+    if m == "sort" and e.kids.len == 1: return true
+    if m == "pop" and e.kids.len == 1: return true
+    if (m == "truncate" or m == "reserve") and e.kids.len == 2 and not e.kids[1].flag and e.kids[1].kids.len == 1: return nl_uses(g, e.kids[1].kids[0], name)
+    if m == "sort" and e.kids.len == 2 and e.kids[1].flag and e.kids[1].name == "reverse" and e.kids[1].kids.len == 1: return nl_uses(g, e.kids[1].kids[0], name)
+    return false
+  if e.k == "each" and e.kids.len == 2 and nl_is(e.kids[0], name):
+    if e.flag or e.name2 != "": return false
+    return nl_uses(g, e.kids[1], name)
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and nl_passed(e, name):
+    # passed to a function's parameter that takes one kept narrow (nl_prepare): the call is to a copy
+    # of the function made for it (nl_spec)
+    let f = e.kids[0].name
+    if not (f in g.fns) or is_builtin(f) or lookup(g, f) >= 0: return false
+    for j in 1..e.kids.len:
+      let a = e.kids[j]
+      if a.flag or a.kids.len != 1: return false
+      if nl_is(a.kids[0], name):
+        if not g.nl_pok.get(f + "#{j - 1}", false): return false
+      elif not nl_uses(g, a.kids[0], name): return false
+    return true
+  for k in e.kids:
+    if not nl_uses(g, k, name): return false
+  return true
+
+# Whether call e passes name itself as an argument
+fn nl_passed(e: Node, name: Str) -> Bool:
+  for j in 1..e.kids.len:
+    if e.kids[j].kids.len == 1 and nl_is(e.kids[j].kids[0], name): return true
+  return false
+
+# Whether e binds name (a let, a loop's variable, a nested function): a call of name there may not be
+# the function's
+fn nl_binds(e: Node, name: Str) -> Bool:
+  if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "fnstmt" or (e.k == "if" and e.flag2)) and (e.name == name or e.name2 == name): return true
+  for k in e.kids:
+    if nl_binds(k, name): return true
+  return false
+
+# The functions called in e with name as an argument
+fn nl_callees(e: Node, name: Str, var out: [Str]):
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name":
+    for j in 1..e.kids.len:
+      if e.kids[j].kids.len == 1 and nl_is(e.kids[j].kids[0], name) and not has_str(out, e.kids[0].name): out.push(e.kids[0].name + "")
+  for k in e.kids: nl_callees(k, name, &out)
+
+# The width of [Int] v kept narrow, as C: its variable, or the width a loop's copy is for
+# (nl_versions); for a list the copy changes, guessed at a width (nl_gk), its variable
+fn nl_wv(g: G, v: Int) -> Str:
+  if v in g.nl_fix and not g.nl_fix[v].startswith("g"): return g.nl_fix[v] + ""
+  return g.vars[v].nlw + ""
+
+# The width a loop's copy guesses for [Int] v kept narrow that it changes ("" for none): its reads,
+# stores and pushes take that width's way after one test that it still is
+fn nl_gk(g: G, v: Int) -> Str:
+  if v in g.nl_fix and g.nl_fix[v].startswith("g"): return g.nl_fix[v][1..2]
+  return ""
+
+# A loop that names [Int]s kept narrow is made in several copies, one chosen before it runs by their
+# widths: for each such list, a copy for 8 bytes (w >= 3) and one for each of 1, 2 and 4. A list the
+# loop only reads can't change width in it: in each copy its reads are plain loads of that size, which
+# the C compiler can vectorize. A list the loop changes: in the 8-byte copy it is stored and pushed to
+# as any list is (a store can't widen an 8-byte list, and a push doesn't narrow one there: a list
+# that has grown past VU_NL_MIN is looked at after the loop, vu_nl_settle); in the others each read,
+# store and push tests that the width is still the one the copy is for (it is unless a value didn't
+# fit) and takes that width's way, else the general one. The lists the loop and its nested loops use
+# most (8 times more for each loop deeper) get the copies, at most 16 for the outermost loop and its
+# nested ones together (graph.vu's search: 4,700 lines of C to 20,000 with 64, and 4.5 times the C
+# compiler's time); a nested loop makes copies for others with what's left. When some lists get none,
+# one more copy comes first, for all of them at 8 bytes. A list that stays small never narrows, so its
+# loops run the loop as it always was, after a test or two (graph.vu with its general accesses left
+# in that case measured 15% slower on 10,000 vertices). (vu check --checks describes the last copy.)
+fn nl_loop_vars(g: G, n: Node) -> [Int]:
+  var names: [Str] = []
+  nl_names(n, &names)
+  var out: [Int] = []
+  for name in names:
+    let v = lookup(g, name)
+    if v >= 0 and g.vars[v].nlw != "" and not (v in g.nl_fix): out.push(v)
+  return out
+
+fn nl_loop(e: Node) -> Bool:
+  return e.k == "range" or e.k == "each" or e.k == "while"
+
+fn nl_names(e: Node, var out: [Str]):
+  if e.k == "name" and not has_str(out, e.name): out.push(e.name + "")
+  for k in e.kids: nl_names(k, &out)
+
+# How much a loop uses name: its mentions, 8 times more for each loop around them inside e; a store
+# or a push counts a quarter (often on some passes only, and a list it changes gains less from a copy)
+fn nl_weight(e: Node, name: Str, w: Int) -> Int:
+  var s = 0
+  if e.k == "name" and e.name == name: s = w
+  if e.k == "assign" and e.kids.len == 2 and e.kids[0].k == "index" and e.kids[0].kids.len == 2 and nl_is(e.kids[0].kids[0], name):
+    return w / 4 + nl_weight(e.kids[0].kids[1], name, w) + nl_weight(e.kids[1], name, w)
+  if nl_method(e, name, "push"):
+    var pw = w / 4
+    for i in 1..e.kids.len: pw += nl_weight(e.kids[i], name, w)
+    return pw
+  for i in 0..e.kids.len:
+    var kw = w
+    if nl_loop(e) and i == e.kids.len - 1 and w < 1000000: kw = w * 8
+    s += nl_weight(e.kids[i], name, kw)
+  return s
+
+fn nl_method(e: Node, name: Str, m: Str) -> Bool:
+  return e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].name == m and e.kids[0].kids.len == 1 and nl_is(e.kids[0].kids[0], name)
+
+fn nl_pushes(e: Node, name: Str) -> Bool:
+  if nl_method(e, name, "push"): return true
+  for k in e.kids:
+    if nl_pushes(k, name): return true
+  return false
+
+# Whether e may change name's width: a push, a sort, xs[i] = v or op=
+fn nl_writes(e: Node, name: Str) -> Bool:
+  if nl_method(e, name, "push") or nl_method(e, name, "sort"): return true
+  if e.k == "assign" and e.kids.len == 2 and e.kids[0].k == "index" and e.kids[0].kids.len == 2 and nl_is(e.kids[0].kids[0], name): return true
+  for k in e.kids:
+    if nl_writes(k, name): return true
+  return false
+
+fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
+  # (the most used lists first, while the copies stay within the budget)
+  var budget = 16 / g.nl_mult
+  if node_count(n, 0) > 400 and budget > 4: budget = 4
+  var ws: [Int] = []
+  for v in vs: ws.push(nl_weight(n, g.vars[v].name, 1))
+  var chosen: [Int] = []
+  var total = 1
+  var taken: [Bool] = []
+  for _ in vs: taken.push(false)
+  while total * 4 <= budget:
+    var best = -1
+    for i in 0..vs.len:
+      if not taken[i] and (best < 0 or ws[i] > ws[best]): best = i
+    if best < 0: break
+    taken[best] = true
+    chosen.push(vs[best])
+    total = total * 4
+  if chosen.len == 0:
+    let cur = g.nl_cur
+    g.nl_cur = n.id
+    let d0 = stmt(&g, n)
+    g.nl_cur = cur
+    return d0
+  var wr: [Bool] = []
+  for v in chosen: wr.push(nl_writes(n, g.vars[v].name))
+  let before = snapshot(g)
+  let mult = g.nl_mult
+  g.nl_mult = mult * total
+  var d = false
+  var opened = false
+  if chosen.len < vs.len:
+    # (first a copy for every list the loop names at 8 bytes, as small lists always are: the loop as
+    # it always was, with no list read or stored by its width, wherever the budget ran out)
+    var all8: [Str] = []
+    for v in vs:
+      g.nl_fix[v] = "3"
+      all8.push(g.vars[v].nlw + " >= 3")
+    open(&g, "if (" + join(all8, " && ") + ") {{")
+    g.rep_mute += 1
+    let cur0 = g.nl_cur
+    g.nl_cur = n.id
+    stmt(&g, n)
+    g.nl_cur = cur0
+    g.rep_mute -= 1
+    restore(&g, before)
+    close(&g)
+    for v in vs: g.nl_fix.remove(v)
+    opened = true
+  for c in 0..total:
+    var conds: [Str] = []
+    var k = c
+    for i in 0..chosen.len:
+      let v = chosen[i]
+      let x = k % 4
+      k = k / 4
+      if x == 0:
+        g.nl_fix[v] = "3"
+        conds.push(g.vars[v].nlw + " >= 3")
+      else:
+        if wr[i]: g.nl_fix[v] = "g{x - 1}"
+        else: g.nl_fix[v] = "{x - 1}"
+        conds.push(g.vars[v].nlw + " == {x - 1}")
+    let last = c == total - 1
+    if c == 0 and not opened: open(&g, "if (" + join(conds, " && ") + ") {{")
+    elif not last: open(&g, "else if (" + join(conds, " && ") + ") {{")
+    else: open(&g, "else {{")
+    if not last: g.rep_mute += 1
+    let cur = g.nl_cur
+    g.nl_cur = n.id
+    d = stmt(&g, n)
+    g.nl_cur = cur
+    if not last:
+      g.rep_mute -= 1
+      restore(&g, before)
+    close(&g)
+  g.nl_mult = mult
+  for v in chosen: g.nl_fix.remove(v)
+  for v in vs:
+    if nl_pushes(n, g.vars[v].name):
+      let w = g.vars[v].nlw
+      emit(&g, w + " = vu_nl_settle(&" + var_lv(g, v) + ", " + w + ");")
+  return d
+
 # Whether e only reads name: as the start of a field, or as an argument to a function's borrowed
 # parameter. Anything else (a move, &, a method call on it, a closure, an if or match on it) says no.
 fn rgn_reads(g: G, e: Node, name: Str) -> Bool:
@@ -166,6 +407,20 @@ fn stmts(var g: G, b: Node) -> Bool:
       for j in i + 1..b.kids.len:
         if ok and not bits_reads(b.kids[j], b.kids[i].name, false): ok = false
       if ok: g.bits_ok[b.kids[i].id] = true
+  # (an [Int] the rest of the block only indexes, pushes to, sorts and loops over is kept narrow:
+  # see nl_uses and nl_let; VU_NL=0 in the environment turns it off, to measure)
+  if g.nl_on:
+    for i in 0..b.kids.len:
+      if b.kids[i].k == "let" and nl_init(g, b.kids[i]):
+        var ok = true
+        var fs: [Str] = []
+        for j in i + 1..b.kids.len:
+          if ok and not nl_uses(g, b.kids[j], b.kids[i].name): ok = false
+          if ok: nl_callees(b.kids[j], b.kids[i].name, &fs)
+        for f in fs:
+          for j in 0..b.kids.len:
+            if nl_binds(b.kids[j], f): ok = false
+        if ok: g.nl_ok[b.kids[i].id] = true
   # (a let the rest of the block only reads may be built in a region: see rgn_box and s_let)
   for i in 0..b.kids.len:
     if b.kids[i].k == "let" and not b.kids[i].flag and b.kids[i].kids.len > 0 and b.kids[i].kids[0].k == "call":
@@ -227,6 +482,9 @@ fn unordered_sums(g: G, n: Node) -> Node:
 
 fn stmt(var g: G, n: Node) -> Bool:
   let k = n.k
+  if g.nl_n > 0 and n.id != g.nl_cur and (k == "range" or k == "each" or k == "while" or (k == "if" and n.op == "unordered")):
+    let vs = nl_loop_vars(g, n)
+    if vs.len > 0: return nl_versions(&g, n, vs)
   if k == "let": return s_let(&g, n)
   if k == "exprstmt": return s_exprstmt(&g, n)
   if k == "spawn": return s_spawn(&g, n)
@@ -703,6 +961,7 @@ fn s_let(var g: G, n: Node) -> Bool:
   if not n.flag and (ty == "" or ty == "[Str]") and e.k == "call" and e.kids[0].k == "field" and e.kids[0].name == "split" and split_call(&g, e) and place(&g, e.kids[0].kids[0]).ok: return split_let(&g, n)
   if not n.flag and (ty == "" or ty == "Str") and strip_view_call(&g, e): return str_slice_let(&g, n)
 
+  if n.id in g.nl_ok: return nl_let(&g, n)
   if n.id in g.bits_ok:
     # (var xs = [b] * n kept as bits: see bits_init)
     let cnt = value(&g, e.kids[1], "Int")
@@ -768,6 +1027,24 @@ fn s_let(var g: G, n: Node) -> Bool:
     g.vars[v].rgn = rv
     emit(&g, "VU_RGN_ON(" + rb + ", " + rv + "); " + ct(g, c.ty) + " " + cname + " = " + c.code + "; VU_RGN_OFF(" + rb + ", " + rv + ");")
   else: emit(&g, ct(g, c.ty) + " " + cname + " = " + c.code + ";")
+  return false
+
+# var xs: [Int] = [] or var xs = [v] * n kept narrow (see nl_init): a vu_nl, and its width in a local
+# of its own (the C compiler sees where it changes: every store and push returns it)
+fn nl_let(var g: G, n: Node) -> Bool:
+  let e = n.kids[0]
+  let w = tmp(&g)
+  let cname = var_cname(&g, n.name)
+  if e.k == "list":
+    emit(&g, "vu_nl " + cname + " = {{0}}; unsigned " + w + " = 3;")
+  else:
+    let x = value(&g, e.kids[0].kids[0], "Int")
+    let cnt = value(&g, e.kids[1], "Int")
+    emit(&g, "vu_nl " + cname + "; unsigned " + w + " = vu_nrep(&" + cname + ", " + x.code + ", " + cnt.code + ", {n.line});")
+  let v = new_var(&g, n.name, "[Int]", cname, "local", true, false, n.line)
+  declare(&g, v)
+  g.vars[v].nlw = w
+  g.nl_n += 1
   return false
 
 # let x = s[a..b] of a string in a variable (or a field, an element): x is a view of those bytes in s,
@@ -995,6 +1272,7 @@ fn s_assign(var g: G, n: Node) -> Bool:
       err(g, n.line, "to change part of a map value, put the key in a variable first: let k = ...; m[k].x = ...")
     err(g, n.line, "can't assign to this (constants can't change)")
   write_check(&g, p, n.line, n.op == "=")
+  if p.nlw != "": return nl_assign(&g, n, p)
   if p.bits != "":
     if n.op != "=": err(g, n.line, "'" + n.op + "' needs a number on the left, not Bool")
     let bc = stmt_value(&g, rhs, "Bool")
@@ -1082,6 +1360,47 @@ fn s_assign(var g: G, n: Node) -> Bool:
     emit(&g, "{{ " + ty + " " + tv + " = " + c.code + "; " + p.code + " " + n.op + " " + tv + "; }}")
   else:
     emit(&g, p.code + " " + n.op + " " + c.code + ";")
+  return false
+
+# xs[i] = v and xs[i] op= v for an [Int] kept narrow (nl_place): the right side, then the index and
+# its check, then the store, which widens the list when v doesn't fit (the order a list's has)
+fn nl_assign(var g: G, n: Node, p: Place) -> Bool:
+  let c = stmt_value(&g, n.kids[1], "Int")
+  let tv = tmp(&g)
+  let ti = tmp(&g)
+  let w = p.nlw
+  # (in a copy for 8-byte elements, w is "3": a store can't widen the list there, and leaves w alone;
+  # in one that guesses a width k, the store takes k's way while the list still has it)
+  var asg = w + " = "
+  if w == "3": asg = "(void)"
+  var wk = w + ""
+  var sfx = ""
+  if p.nlk != "":
+    wk = w + ", " + p.nlk
+    sfx = "k"
+  # (checked once: the store after a read of the same element needs no check of its own)
+  var setu = asg + "vu_nset" + sfx + "_u(&" + p.nll + ", " + wk + ", " + ti + ", "
+  if n.op == "=":
+    var set = setu
+    if not p.nlu: set = asg + "vu_nset" + sfx + "(&" + p.nll + ", " + wk + ", " + ti + ", " + tv + ", {n.line});"
+    else: set = setu + tv + ");"
+    emit(&g, "{{ int64_t " + tv + " = " + c.code + "; int64_t " + ti + " = " + p.nli + "; " + set + " }}")
+    return false
+  let op = n.op[0..n.op.len - 1]
+  var old = "vu_nat" + sfx + "(" + p.nll + ".p, " + wk + ", " + ti + ")"
+  if not p.nlu: old = "vu_nget" + sfx + "(&" + p.nll + ", " + wk + ", " + ti + ", {n.line})"
+  let ov = tmp(&g)
+  var nv = ""
+  var pre = ""
+  if op == "+%" or op == "-%" or op == "*%": nv = "(int64_t)((uint64_t)" + ov + " " + op[0..1] + " (uint64_t)" + tv + ")"
+  elif op == ">>>":
+    pre = "if ((uint64_t)" + tv + " > 63) vu_fail({n.line}, \"shift by %lld\", (long long)" + tv + "); "
+    nv = "(int64_t)((uint64_t)" + ov + " >> " + tv + ")"
+  else:
+    let fname = int_op(op)
+    if fname != "": nv = int_call(&g, fname, ov, tv, n.line)
+    else: nv = "(" + ov + " " + op + " " + tv + ")"
+  emit(&g, "{{ int64_t " + tv + " = " + c.code + "; int64_t " + ti + " = " + p.nli + "; int64_t " + ov + " = " + old + "; " + pre + setu + nv + "); }}")
   return false
 
 # An Int32 field's new value checked as it's stored (code is the Int); others as they are.
@@ -1623,8 +1942,12 @@ fn s_range(var g: G, n: Node) -> Bool:
       let dv = tmp(&g)
       emit(&g, "uint64_t " + trips + " = " + ta + " < " + tb + " ? (uint64_t)" + tb + " - (uint64_t)" + ta + " : 0;")
       open(&g, "if (" + trips + " <= 4294967296u) {{")
-      emit(&g, "if ((uint64_t)((" + lv + ").cap - (" + lv + ").len) < " + trips + ") vu_reserve_" + mg(g, lt) + "(&" + lv + ", (int64_t)" + trips + " > (" + lv + ").cap ? (int64_t)" + trips + " : (" + lv + ").cap, {n.line});")
-      emit(&g, ct(g, inner_of(lt)) + " *" + dv + " = (" + lv + ").data + (" + lv + ").len;")
+      if g.vars[lookup(g, fl)].nlw != "":
+        emit(&g, "if ((uint64_t)((" + lv + ").cap - (" + lv + ").len) < " + trips + ") vu_nreserve(&" + lv + ", 3, (int64_t)" + trips + " > (" + lv + ").cap ? (int64_t)" + trips + " : (" + lv + ").cap, {n.line});")
+        emit(&g, "int64_t *" + dv + " = (int64_t *)(" + lv + ").p + (" + lv + ").len;")
+      else:
+        emit(&g, "if ((uint64_t)((" + lv + ").cap - (" + lv + ").len) < " + trips + ") vu_reserve_" + mg(g, lt) + "(&" + lv + ", (int64_t)" + trips + " > (" + lv + ").cap ? (int64_t)" + trips + " : (" + lv + ").cap, {n.line});")
+        emit(&g, ct(g, inner_of(lt)) + " *" + dv + " = (" + lv + ").data + (" + lv + ").len;")
       let pb = n.kids[n.kids.len - 1]
       let pid = pb.kids[push_at(pb)].kids[0].id
       g.plain_idx[pid] = "^" + dv + "[" + cn + " - " + ta + "]"
@@ -3126,6 +3449,8 @@ fn push_fusable(g: G, n: Node) -> Str:
   let v = lookup(g, x)
   if v < 0 or tkind(g, g.vars[v].ty) != "list" or not is_copy(g, inner_of(g.vars[v].ty)): return ""
   if has_frozen(g, v, "part") or g.vars[v].frozen.len > 0 or g.vars[v].bits: return ""
+  # (an [Int] kept narrow only in a loop's copy for 8-byte elements, where it's pushed to as a list is)
+  if g.vars[v].nlw != "" and nl_wv(g, v) != "3": return ""
   # (once a pass, and nothing that could skip it or leave the loop: a ? would return with pushed
   # elements uncounted, a continue would leave a hole; random's `while ...: i += 1` then
   # out.push(syms[i]) in fasta, repeat's push then `k += 1`)
@@ -4044,6 +4369,10 @@ fn chase_site(var g: G, n: Node) -> CSite:
   for a in 1..call.kids.len:
     let x = call.kids[a]
     if x.flag or x.kids.len != 1: return no_site()
+    # (an [Int] kept narrow: the call takes it through the function's copy for it, nl_spec)
+    if x.kids[0].k == "name":
+      let xv = lookup(g, x.kids[0].name)
+      if xv >= 0 and g.vars[xv].nlw != "": return no_site()
     var ok = true
     let e = chase_inline(g, x.kids[0], lets, n.name, written, 0, &ok)
     if not ok: return no_site()
@@ -4523,7 +4852,9 @@ fn emit_prefetch(var g: G, spec: Str):
       # (one map's copy: its flag is known true; with two, the other one's key is past the end)
       var n = "(" + xs + ").len"
       if ws.len > 4: n = "(" + ws[j + 1] + " ? (" + xs + ").len : 0)"
-      emit(&g, "vu_mpf_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", (" + xs + ").data, " + i + " + {PF_AHEAD}, " + n + ");")
+      # (keys in an [Int] kept narrow: read at its width, vu_mpfn)
+      if g.vars[lv].nlw != "": emit(&g, "vu_mpfn_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", (" + xs + ").p, " + nl_wv(g, lv) + ", " + i + " + {PF_AHEAD}, " + n + ");")
+      else: emit(&g, "vu_mpf_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", (" + xs + ").data, " + i + " + {PF_AHEAD}, " + n + ");")
       rep_note(&g, "lookups in " + ws[j] + " fetched {PF_AHEAD} keys ahead")
     j += 2
 
@@ -4557,10 +4888,11 @@ type GPlan:
   xs: [Str]      # each site: the list read (C)
   ix: [Str]      # the index it's read at, C with #AT# for the counter's value
   off: [Str]     # the offset of the field read in the element ("0")
-  kind: [Int]    # 0: an element, 1: a [Bool] kept as bits, 2: a list in a list of lists
+  kind: [Int]    # 0: an element, 1: a [Bool] kept as bits, 2: a list in a list of lists, 3: an [Int] kept narrow
   what: [Str]    # the list as written (for vu check --checks)
   zs: [Str]      # kind 2: a list an inner loop over the inner list reads at each element ("" if none)
   zbits: [Bool]  # ... kept as bits
+  nlw: [Str]     # kind 3 (an [Int] kept narrow, nl_let): its width's variable
 
 # Whether e is a variable or a chain of struct fields from one (xs, p.xs, a.b.xs)
 fn gpf_chain(e: Node) -> Bool:
@@ -4628,6 +4960,9 @@ fn gpf_ix(g: G, e: Node, cnt: Str, lets: {Str: Node}, bad: {Str: Bool}) -> Str:
     let yc = gpf_path(g, y)
     let yt = gpf_ty(g, y)
     if yc == "" or tkind(g, yt) != "list" or inner_of(yt) != "Int": return ""
+    # (an index list kept narrow: read by its width now)
+    let nw = gpf_nlw(g, y)
+    if nw != "": return "VU_GPF_IXN(" + yc + ", " + nw + ", #AT#)"
     return "VU_GPF_IX(" + yc + ", #AT#)"
   if e.k == "field" and e.kids.len == 1:
     let b = e.kids[0]
@@ -4646,6 +4981,13 @@ fn gpf_ixf(g: G, b: Node, f: Str, cnt: Str, bad: {Str: Bool}) -> Str:
   if tkind(g, et) != "struct" or struct_field(g, et, f) != "Int": return ""
   return "VU_GPF_IXF(" + yc + ", #AT#, " + cf(f) + ")"
 
+# The width variable of e, a name of an [Int] kept narrow (nl_let), or ""
+fn gpf_nlw(g: G, e: Node) -> Str:
+  if e.k != "name": return ""
+  let v = lookup(g, e.name)
+  if v < 0 or g.vars[v].nlw == "": return ""
+  return nl_wv(g, v)
+
 # xs[e] (ix) as a site, if it is one: its number in p, or -1
 fn gpf_site(g: G, ix: Node, fld: Str, cnt: Str, lets: {Str: Node}, bad: {Str: Bool}, var p: GPlan) -> Int:
   if ix.kids.len != 2: return -1
@@ -4660,6 +5002,7 @@ fn gpf_site(g: G, ix: Node, fld: Str, cnt: Str, lets: {Str: Node}, bad: {Str: Bo
   var kind = 0
   var off = "0"
   if x.k == "name" and g.vars[lookup(g, x.name)].bits: kind = 1
+  elif gpf_nlw(g, x) != "": kind = 3
   elif tkind(g, et) == "list": kind = 2
   elif fld != "" and tkind(g, et) == "struct" and struct_field(g, et, fld) != "": off = "VU_GPF_OFF(" + xc + ", " + cf(fld) + ")"
   for i in 0..p.xs.len:
@@ -4672,6 +5015,7 @@ fn gpf_site(g: G, ix: Node, fld: Str, cnt: Str, lets: {Str: Node}, bad: {Str: Bo
   p.what.push(node_desc(x))
   p.zs.push("")
   p.zbits.push(false)
+  p.nlw.push(gpf_nlw(g, x))
   return p.xs.len - 1
 
 # The sites in e (fld: the field read of the element, when e is the base of one)
@@ -4697,7 +5041,7 @@ fn gpf_inner(g: G, e: Node, w: Str, bad: {Str: Bool}, var p: GPlan, s: Int):
   if e.k == "index" and e.kids.len == 2 and e.kids[1].k == "name" and e.kids[1].name == w and gpf_chain(e.kids[0]) and not (root_name_node(e.kids[0]) in bad):
     let zc = gpf_path(g, e.kids[0])
     let zt = gpf_ty(g, e.kids[0])
-    if zc != "" and tkind(g, zt) == "list":
+    if zc != "" and tkind(g, zt) == "list" and gpf_nlw(g, e.kids[0]) == "":
       p.zs[s] = zc
       p.zbits[s] = e.kids[0].k == "name" and g.vars[lookup(g, e.kids[0].name)].bits
       return
@@ -4728,7 +5072,7 @@ fn gpf_plan(var g: G, n: Node, cn: Str):
   for st in body.kids:
     if st.k == "let" and not st.flag and st.kids.len == 1 and d.get(st.name, 0) == 1 and gpf_row(st.kids[0], n.name) and not (root_name_node(st.kids[0].kids[0]) in bad):
       lets[st.name] = copy_node(st.kids[0])
-  var p = GPlan([], [], [], [], [], [], [])
+  var p = GPlan([], [], [], [], [], [], [], [])
   gpf_walk(g, body, "", n.name, lets, bad, d, &p)
   if p.xs.len == 0: return
   # The distance: a miss (about 100 ns) over a pass's time, which grows with the body (cost, about
@@ -4753,11 +5097,15 @@ fn gpf_plan(var g: G, n: Node, cn: Str):
       var big = "VU_GPF_BIG("
       if kind == 1: big = "VU_GPF_BIGB("
       if kind == 2: big = "VU_GPF_BIGL("
-      emit(&g, "bool " + f + " = " + big + xc + ");")
+      if kind == 3: emit(&g, "bool " + f + " = VU_GPF_BIGN(" + xc + ", " + p.nlw[i] + ");")
+      else: emit(&g, "bool " + f + " = " + big + xc + ");")
       flags[key] = f
     let f = flags[key] + ""
     if kind == 0:
       out.push("if (" + f + ") VU_GPF(" + xc + ", " + p.ix[i].replace("#AT#", cn + " + VU_GPF_D({dist})") + ", " + p.off[i] + ");")
+      rep_note(&g, "reads of " + p.what[i] + "[...] fetched {dist} passes ahead")
+    elif kind == 3:
+      out.push("if (" + f + ") VU_GPFN(" + xc + ", " + p.nlw[i] + ", " + p.ix[i].replace("#AT#", cn + " + VU_GPF_D({dist})") + ");")
       rep_note(&g, "reads of " + p.what[i] + "[...] fetched {dist} passes ahead")
     elif kind == 1:
       out.push("if (" + f + ") VU_GPF_B(" + xc + ", " + p.ix[i].replace("#AT#", cn + " + VU_GPF_D({dist})") + ");")
@@ -5047,6 +5395,8 @@ fn ipf_c(e: Node, env: {Str: Str}) -> Str:
   if e.k == "un": return "((uint64_t)0 - " + ipf_c(e.kids[0], env) + ")"
   if e.k == "index":
     let xs = env[e.kids[0].name] + ""
+    let wk = "$w " + e.kids[0].name
+    if wk in env: return "vu_pf_atn((" + xs + ").p, " + env[wk] + ", (" + xs + ").len, " + ipf_c(e.kids[1], env) + ")"
     return "vu_pf_at((" + xs + ").data, (" + xs + ").len, " + ipf_c(e.kids[1], env) + ")"
   if e.k == "field": return "(uint64_t)(" + env[e.kids[0].name] + ").len"
   return ipf_op(e.op, ipf_c(e.kids[0], env), ipf_c(e.kids[1], env))
@@ -5129,7 +5479,11 @@ fn ipf_step(var g: G, n: Node, p: IpfPlan, t: Str, fetch: Bool, sink: Str) -> St
     let kd = p.kinds[name]
     if kd == "loop": env[name] = tv + ""
     elif kd == "inv": env[name] = "(uint64_t)" + var_lv(g, lookup(g, name))
-    elif kd == "list": env[name] = var_lv(g, lookup(g, name))
+    elif kd == "list":
+      let lv = lookup(g, name)
+      env[name] = var_lv(g, lv)
+      # (an [Int] kept narrow: read at its width, vu_pf_atn)
+      if g.vars[lv].nlw != "": env["$w " + name] = nl_wv(g, lv)
     elif kd == "const": env[name] = "(uint64_t)INT64_C({g.const_ival[name]})"
     elif kd == "set": env[name] = g.ipf_sv[name] + ""
   let body = n.kids[n.kids.len - 1]
@@ -5424,7 +5778,12 @@ fn s_each(var g: G, n: Node) -> Bool:
   let is_map = tk == "map"
   var cnt = "len"
   if is_map: cnt = "nents"
-  emit(&g, ct(g, t) + " *" + lp + " = &" + lst + "; int64_t " + ln + " = " + lp + "->" + cnt + ";")
+  # (an [Int] kept narrow, nl_let: each element read by its width, which the loop can't change)
+  var nlw = ""
+  if root >= 0 and r.p.is_name and g.vars[root].nlw != "": nlw = nl_wv(g, root)
+  var lct = ct(g, t)
+  if nlw != "": lct = "vu_nl"
+  emit(&g, lct + " *" + lp + " = &" + lst + "; int64_t " + ln + " = " + lp + "->" + cnt + ";")
   let before = snapshot(g)
   open(&g, "for (int64_t " + ix + " = 0; " + ix + " < " + ln + "; " + ix + "++) {{")
   let ep = tmp(&g)
@@ -5463,6 +5822,10 @@ fn s_each(var g: G, n: Node) -> Bool:
     let vv = new_var(&g, n.name, et, vc, "ref", n.flag, true, n.line)
     declare(&g, vv)
     if is_map: emit(&g, ct(g, et) + " *" + vc + " = &" + kref + ";")
+    elif nlw != "":
+      let ev = tmp(&g)
+      emit(&g, "int64_t " + ev + " = vu_nat(" + lp + "->p, " + nlw + ", " + ix + "); int64_t *" + vc + " = &" + ev + ";")
+      rep_note(&g, n.kids[0].name + " is kept narrow: 1, 2, 4 or 8 bytes an element, as its values need")
     else:
       emit(&g, ct(g, et) + " *" + vc + " = &" + lp + "->data[" + ix + "];")
       # (a big Str-key map's lookups and inserts of the elements: fetched ahead, each_str_prefetch)

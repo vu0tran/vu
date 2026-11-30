@@ -1,0 +1,36 @@
+# attack: a breadth-first search kept in flat [Int]s (offsets and targets pushed, distances [-1] * n, a queue [0] * n written at its tail), small (8 bytes: below the threshold) and big (narrow, the queue widened from 1 byte by the vertices it takes), in while loops that read and write them: the same distances either way
+# expect: output 1000 1000 11 | 1100000 1100000 19
+fn search(n: Int, d: Int) -> Str:
+  var off: [Int] = []
+  var tgt: [Int] = []
+  off.push(0)
+  var x = 5
+  for v in 0..n:
+    for k in 0..d:
+      x = x *% 6364136223846793005 +% 1442695040888963407
+      tgt.push((x >>> 33) % n)
+    tgt.push((v + 1) % n)
+    off.push(tgt.len)
+  var dist = [-1] * n
+  var q = [0] * n
+  dist[0] = 0
+  var head = 0
+  var tail = 1
+  while head < tail:
+    let v = q[head]
+    head += 1
+    for e in off[v]..off[v + 1]:
+      let w = tgt[e]
+      if dist[w] < 0:
+        dist[w] = dist[v] + 1
+        q[tail] = w
+        tail += 1
+  var far = 0
+  var reached = 0
+  for i in 0..n:
+    if dist[i] >= 0: reached += 1
+    if dist[i] > far: far = dist[i]
+  return "{n} {reached} {far}"
+
+fn main():
+  print(search(1000, 2) + " | " + search(1100000, 2))

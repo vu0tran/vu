@@ -1,0 +1,22 @@
+# Sorting N values below 2^31 (default 8M) REPS times (default 3; each time a fresh copy, filled again
+# from the same numbers). The sorts' time goes to stderr.
+fn main(os: Os):
+    var n = 8000000
+    if os.env("N") != "": n = int(os.env("N")) else 8000000
+    var reps = 3
+    if os.env("REPS") != "": reps = int(os.env("REPS")) else 3
+    var check = 0
+    var secs = 0.0
+    for r in 0..reps:
+        var xs: [Int] = []
+        var x = 12345 + r
+        for i in 0..n:
+            x = x *% 6364136223846793005 +% 1442695040888963407
+            xs.push(x >>> 33)
+        let t0 = os.clock()
+        xs.sort()
+        secs += os.clock() - t0
+        for i in 0..xs.len:
+            if i % 1000 == 0: check +%= xs[i] *% (i + 1)
+    eprint("sorts {secs:.3} s")
+    print("{check}")

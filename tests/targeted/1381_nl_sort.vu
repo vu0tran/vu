@@ -1,0 +1,53 @@
+# attack: sorting [Int]s kept narrow at each width (1, 2, 4 and 8 bytes, negatives and each width's ends), forward and reversed, one sorted again after a store widened it, and an empty and a one-element list: every order and element as a list's sort gives
+# expect: output -128 127 -20230769 | -32768 32767 814428076 | 2147483647 -2147478981 52364345294197 | -9223372036854775808 9223372036854775807 3 | -128 300 -18594853 | 0 1 42
+fn main():
+  var a: [Int] = []
+  var b: [Int] = []
+  var c: [Int] = []
+  var d: [Int] = []
+  var x = 7
+  for i in 0..1100000:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    a.push((x >>> 40) % 256 - 128)
+    b.push((x >>> 30) % 65536 - 32768)
+    c.push((x >>> 20) % 4294967296 - 2147483648)
+    d.push(x)
+  a.push(127)
+  b.push(32767)
+  c.push(2147483647)
+  d.push(-9223372036854775807 - 1)
+  d.push(9223372036854775807)
+  a.sort()
+  b.sort()
+  c.sort(reverse: true)
+  d.sort()
+  var sa = 0
+  var sb = 0
+  var sc = 0
+  var ok = 0
+  for i in 1..a.len:
+    if a[i - 1] <= a[i]: ok += 1
+    sa +%= a[i] *% (i % 97 + 1)
+  for i in 1..b.len:
+    if b[i - 1] <= b[i]: ok += 1
+    sb +%= b[i] *% (i % 97 + 1)
+  for i in 1..c.len:
+    if c[i - 1] >= c[i]: ok += 1
+    sc +%= c[i] *% (i % 97 + 1)
+  for i in 1..d.len:
+    if d[i - 1] <= d[i]: ok += 1
+  var r = "{a[0]} {a[a.len - 1]} {sa} | {b[0]} {b[b.len - 1]} {sb} | {c[0]} {c[c.len - 1]} {sc} | {d[0]} {d[d.len - 1]} {ok - 4400001 + 3}"
+  a[7] = 9
+  a[8] = 300
+  a[9] = 7
+  a.sort()
+  var sa2 = 0
+  for i in 0..a.len: sa2 +%= a[i] *% (i % 89 + 1)
+  r += " | {a[0]} {a[a.len - 1]} {sa2}"
+  var e: [Int] = []
+  e.sort()
+  var f: [Int] = []
+  f.push(42)
+  f.sort(reverse: true)
+  r += " | {e.len} {f.len} {f[0]}"
+  print(r)

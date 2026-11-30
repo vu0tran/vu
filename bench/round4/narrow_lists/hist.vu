@@ -1,0 +1,20 @@
+# A histogram of N byte values (default 16M, 0..255, kept in an [Int]), counted REPS times (default
+# 10). The counting loops' time goes to stderr.
+fn main(os: Os):
+    var n = 16000000
+    if os.env("N") != "": n = int(os.env("N")) else 16000000
+    var reps = 10
+    if os.env("REPS") != "": reps = int(os.env("REPS")) else 10
+    var data: [Int] = []
+    var x = 12345
+    for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        data.push((x >>> 33) & 255)
+    let t0 = os.clock()
+    var counts = [0] * 256
+    for _ in 0..reps:
+        for v in data: counts[v] += 1
+    eprint("count loops {os.clock() - t0:.3} s")
+    var check = 0
+    for i in 0..256: check += counts[i] * (i + 1)
+    print("{counts[0]} {counts[255]} {check}")

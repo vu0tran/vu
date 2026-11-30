@@ -1,0 +1,45 @@
+# attack: loops naming several [Int]s kept narrow at different widths: two only read (a copy for each pair of widths), one changed (8 bytes or not), nested loops that read a list the outer loop changes (their own copies), and a store in the inner loop that widens a list the outer loop reads at its next pass
+# expect: output 16617250000 30296 | 2913 -1935 | 2200699 | 2200000 4400000 2147483648
+fn main():
+  let n = 1100000
+  var a: [Int] = []
+  var b: [Int] = []
+  for i in 0..n:
+    a.push(i % 100)
+    b.push(i % 30000)
+  var c = [0] * n
+  var t = 0
+  for i in 0..n:
+    c[i] = a[i] * 3 + b[i]
+    t += c[i] + a[(i * 7) % n]
+  var m = 0
+  for i in 0..n:
+    if c[i] > m: m = c[i]
+  var r = "{t} {m}"
+  # (c is changed by the outer loop; the inner loops only read it, or a)
+  var q = 0
+  for k in 0..3:
+    c[k] = c[k] + 1000
+    var s = 0
+    for i in 0..n: s += c[i] % 7
+    for x in a: s += x % 2
+    q += s % 1000
+  r += " | {q} {c[0] - 1000 * 3 + 65}"
+  # (a store in an inner loop widens d, which the outer loop reads before and after)
+  var d = [1] * n
+  var u = 0
+  for k in 0..2:
+    u += d[k * 100]
+    for i in 0..n:
+      if k == 1 and i == 5: d[i] = 2147483648
+      elif i % 2 == 0: d[i] = d[i] + 1
+    u += d[5] % 1000
+  for i in 0..n: u += d[i] % 100
+  r += " | {u}"
+  var e = [0] * (2 * n)
+  for i in 0..2 * n: e[i] = 2
+  var f = 0
+  for x in e: f += x
+  e[3] = 2147483648
+  r += " | {e.len} {f} {e[3]}"
+  print(r)

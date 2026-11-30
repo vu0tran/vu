@@ -1,0 +1,31 @@
+# attack: the wrapping and bitwise stores (+%=, -%=, *%=, &=, |=, ^=, >>>=, /=, %=) on elements of an [Int] kept narrow, some wrapping past Int's ends and so widening it: each element as a list's would hold
+# expect: output -9223372036854775807 9223372036854775807 0 -8 4 5 31 6 -2 4 -4 16 | 11749869
+fn main():
+  var xs = [5] * 1100000
+  xs[0] = 9223372036854775807
+  xs[0] +%= 2
+  xs[1] = -9223372036854775807 - 1
+  xs[1] -%= 1
+  xs[2] *%= 0
+  xs[3] = 7
+  xs[3] ^= -1
+  xs[4] &= 6
+  xs[5] |= 4
+  xs[6] = 31
+  xs[6] %= 32
+  xs[7] -= 3
+  xs[7] *= 3
+  xs[8] = -7
+  xs[8] /= 3
+  xs[9] = -1
+  xs[9] >>>= 62
+  xs[9] += 1
+  xs[10] -= 9
+  xs[11] = -8
+  xs[11] >>>= 60
+  xs[11] += 1
+  var r = ""
+  for i in 0..12: r += "{xs[i]} "
+  var s = 0
+  for i in 12..xs.len: s += xs[i] * 2 + 1
+  print(r + "| {s - 349999}")

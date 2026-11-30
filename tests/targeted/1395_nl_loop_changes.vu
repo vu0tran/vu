@@ -1,0 +1,65 @@
+# attack: loops that change [Int]s kept narrow in ways a loop copy must follow: an outer loop that guesses a list's width while its inner loop pushes values that widen it (and a continue past a read), a loop that sorts the list it reads, a copy of a function called inside a loop copy where the width is a constant and one returning an optional, a ? and a struct built from narrow reads in a loop, pops down from the top and a truncate then a negative push
+# expect: output 600031 1200015 210003 70002 216 7 -1 377 5999985 4 -1
+type R:
+  a, b: Int
+
+fn half_sum(xs: [Int], lo: Int, hi: Int) -> Int:
+  var s = 0
+  for i in lo..hi: s += xs[i]
+  return s
+
+fn find(xs: [Int], v: Int) -> Int?:
+  for i in 0..xs.len:
+    if xs[i] == v: return i
+  return nil
+
+fn parse(t: Str) -> Int throws:
+  if t == "x": fail "bad"
+  return t.len
+
+fn main():
+  let n = 1200000
+  # (nested: the outer loop guesses xs's width, the inner one pushes values that widen it)
+  var xs: [Int] = []
+  for i in 0..n: xs.push(i % 7)
+  var acc = 0
+  var k = 0
+  while k < 5:
+    acc += xs[k] + xs[xs.len - 1]
+    for j in 0..3:
+      xs.push(k * 100000 + j)
+      if j == 1: continue
+      acc += xs[xs.len - 1] % 1000
+    k += 1
+  # (a loop that sorts and reads the list it sorts)
+  var ys = [0] * n
+  for i in 0..n: ys[i] = (i * 31) % 1000
+  var tops = 0
+  for r in 0..3:
+    ys[r] = 70000 + r
+    ys.sort(reverse: true)
+    tops += ys[0] + ys[n - 1]
+  # (a function copy called from inside a copy whose width is a constant, and an optional result)
+  var zs = [5] * n
+  zs[7] = 9
+  var hs = 0
+  for r in 0..4: hs += half_sum(zs, r, r + 10)
+  let at = find(zs, 9) else -1
+  let none = find(zs, 12345) else -1
+  # (a match and a ? in a loop reading a narrow list)
+  var m = 0
+  var ws = ["a", "bb", "ccc"]
+  for i in 0..30:
+    let t = ws[i % 3]
+    let v = parse(t) else 0
+    m += v * zs[i]
+    var rr = R(zs[i], xs[i])
+    m += rr.a - rr.b
+  # (pop until a width changes back? no: widths only grow; pop all then push small)
+  var st: [Int] = []
+  for i in 0..n: st.push(i)
+  var ps = 0
+  while st.len > n - 5: ps += st.pop()
+  st.truncate(3)
+  st.push(-1)
+  print("{acc} {xs.len} {tops} {ys[0]} {hs} {at} {none} {m} {ps} {st.len} {st[3]}")

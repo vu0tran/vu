@@ -1,0 +1,31 @@
+# attack: loops that push to an [Int] kept narrow and leave early (break past 2^20 pushes, continue, a return from inside a function's loop with the list alive): the list is looked at after a break, and is freed on every way out
+# expect: output 1100001 1100001 -1 | 0 1100000 2199998 | 1900000 3 | 6
+fn build(stop: Int) -> Int:
+  var xs: [Int] = []
+  for i in 0..2000000:
+    xs.push(i % 9)
+    if i == stop: return xs.len + xs[i]
+  return -1
+
+fn main():
+  var xs: [Int] = []
+  var i = 0
+  while true:
+    xs.push(i % 100 - 50)
+    i += 1
+    if i > 1100000: break
+  xs.push(-1)
+  var r = "{xs.len - 1} {i} {xs[xs.len - 1]}"
+  var ys: [Int] = []
+  for j in 0..2200000:
+    if j % 2 == 1: continue
+    ys.push(j)
+  r += " | {ys[0]} {ys.len} {ys[ys.len - 1]}"
+  var zs: [Int] = []
+  for k in 0..3:
+    for j in 0..700000:
+      if j == 500000 and k == 1: break
+      zs.push(k)
+  r += " | {zs.len} {zs[zs.len - 1] + 1}"
+  r += " | {build(1100000) - 1100000 - 1 + 4}"
+  print(r)
