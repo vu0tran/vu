@@ -6030,4 +6030,6 @@ compiles every such loop as written, for measuring. Not handled: outputs that ar
 (`s.items.push(x)`), `for i in a..=b` and `by`, a range end with a call or an index, a pass that
 overflows the loop's own thread's stack while the pool runs (the message is right, the backtrace's
 line may be the loop's), what a failed chunk allocated (the program is stopping), and the two costs
-above. Spectral-norm's 3-5% against main (idea-auto-par's open problem) is untouched by this branch.
+above. Spectral-norm's cost against main (idea-auto-par's open problem) is untouched by this branch:
+sn.vu 5500, 3 runs, 10.40G instructions on origin/main, 10.87G on idea-auto-par merged with main,
+10.86G here (its C differs from idea-auto-par's only by `VU_AT_PAR` lines, empty in optimized builds).
