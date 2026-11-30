@@ -5752,7 +5752,11 @@ Attack rounds:
    so a kept value could hold a buffer an earlier, bigger pass had sized (correct output, but memory not
    bounded by what the kept values hold). Receivers now count as lent only for built-in methods and
    functions of the program whose first parameter isn't own; tests/run_cli.sh checks the notes on 1465.
-3. Re-reading spare_uses for other ways to keep a value (channels' send, struct and variant
+3. CI's LeakSanitizer (Linux; macOS has none) **found a leak that origin/main's compiler has too**:
+   `"v{pick(i) else continue}"` continues from inside the string builder after its first piece, so
+   the partial string is never freed (the same C with origin/main's compiler; the spare is taken only
+   after that point). Not fixed here; 1463 now continues before building the string.
+4. Re-reading spare_uses for other ways to keep a value (channels' send, struct and variant
    constructors, `orelse`, map writes, `&` arguments, spawn, select, closures) and the take/put paths
    (a builder probed and thrown away, `probe_type`, which now hides the seed; a seed consumed by a
    nested builder, which only loses the reuse): found nothing.

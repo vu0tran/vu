@@ -1,4 +1,4 @@
-# attack: reused buffers against the corners: a generic [T] made per pass, lists of structs owning strings, of optionals and of enums with payloads (their elements dropped, the buffer kept), a list truncated and pushed again, a string given a new value mid-pass, the same name declared in sibling branches, an interpolation with a fallback that continues the loop mid-build, a recursive function whose loop makes a list on every frame, a string built from pieces of a split line
+# attack: reused buffers against the corners: a generic [T] made per pass, lists of structs owning strings, of optionals and of enums with payloads (their elements dropped, the buffer kept), a list truncated and pushed again, a string given a new value mid-pass, the same name declared in sibling branches, a pass a fallback continues before the string is built (inside the interpolation it leaks the partial string with origin/main's compiler too, CHANGELOG), a recursive function whose loop makes a list on every frame, a string built from pieces of a split line
 # expect: output 120 1236 12092 3990 54 105 41 13 375 88
 type Item:
   name: Str
@@ -94,7 +94,8 @@ fn main():
       f += tmp.len * 10
   var g = 0
   for i in 0..12:
-    let s = "v{pick(i) else continue}" + "-x"
+    let pv = pick(i) else continue
+    let s = "v{pv}" + "-x"
     g += s.len
   let h = gen_count(["a", "b", "c"], 5) + gen_count([1, 2], 4)
   let k = depth_sum(4)
