@@ -6803,6 +6803,16 @@ tests, with VU_NL=0 giving main's counts back (gath 622M, chain 2.47G) and no wa
 narrow-lists section measured. Not re-measured here: auto-par's spectral-norm cost with `unordered`
 rows (3-5% slower than main, its section), left as it is.
 
+**CI's first run** (all three failures also fail on their own branches' CI runs): 1081_data_shapes
+timed out compiling on Linux (narrow lists' loop copies: std/data.vu's count_distinct went from 839
+lines of C to 7,503, the test's C from 23K lines to 81K, 3.5 s to 24 s with --san here). Narrow
+lists' copies are now capped at NL_FN_COPIES (32) a function: 50K lines, 9.4 s; graph.vu, sort.vu
+and sum.vu make the same code as before (graph 5.00 G instructions, 1.68 s). Not fixed:
+1309_lix_copies (index-search's own test) takes clang -O3 with the sanitizers 30 s here (31 s with
+origin/main's compiler too: loop strength reduction and GVN), past the 60 s limit on CI's macOS; and
+1342_parmap_panic_first exits 1 instead of 101 under Linux's LeakSanitizer (what a failed chunk on
+the pool had allocated isn't freed, as par-map's section says).
+
 Tests: all 1189 targeted tests (9 new here: 1520-1528), run_cli.sh (but `build --static`),
 tests/run_tile.sh (100), tests/run_tune.sh over the prefetch, chase, gather, insert, tune, narrow and
 new tests with every threshold forced and with the smallest and largest caches, tests/run_mt.sh over

@@ -2759,6 +2759,7 @@ type G:
   nl_on: Bool = true
   nl_n: Int = 0   # [Int]s kept narrow made so far (none: no loop looks for them)
   nl_mult: Int = 1   # the copies of loops around the loop being made (nl_versions)
+  nl_fn_copies: Int = 0   # the loop copies nl_versions has made in the function being made (at most NL_FN_COPIES)
   nl_cur: Int = -4611686018427387904   # the loop whose copies are being made (its node's id)
   nl_pok: {Str: Bool} = {}     # "f#j": f's j-th parameter, a borrowed [Int], may take one kept narrow (nl_prepare)
   nl_args: {Int: Bool} = {}    # the arguments of the call being made that pass one (nl_spec)
@@ -9423,10 +9424,15 @@ fn nl_writes(e: Node, name: Str) -> Bool:
     if nl_writes(k, name): return true
   return false
 
+const NL_FN_COPIES = 32
+
 fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
   # (the most used lists first, while the copies stay within the budget)
   var budget = 16 / g.nl_mult
   if node_count(n, 0) > 400 and budget > 4: budget = 4
+  # (and at most NL_FN_COPIES in a function: std/data.vu's count_distinct, ten loops over five narrow
+  # lists, made 9 times the C with 16 a loop, and its test took clang over a minute on CI)
+  if g.nl_fn_copies >= NL_FN_COPIES: budget = 0
   var ws: [Int] = []
   for v in vs: ws.push(nl_weight(n, g.vars[v].name, 1))
   var chosen: [Int] = []
@@ -9451,6 +9457,7 @@ fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
   for v in chosen: wr.push(nl_writes(n, g.vars[v].name))
   let before = snapshot(g)
   let mult = g.nl_mult
+  g.nl_fn_copies += total * mult
   g.nl_mult = mult * total
   var d = false
   var opened = false
@@ -18715,6 +18722,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   push_scope(&g, false)
   elem_facts(&g, node.kids[1])
   g.hc_names = hc_names_of(node.kids[1])
+  g.nl_fn_copies = 0
   g.loops = []
   g.par_on = false
   g.rest = []

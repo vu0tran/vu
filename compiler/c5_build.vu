@@ -311,6 +311,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   push_scope(&g, false)
   elem_facts(&g, node.kids[1])
   g.hc_names = hc_names_of(node.kids[1])
+  g.nl_fn_copies = 0
   g.loops = []
   g.par_on = false
   g.rest = []

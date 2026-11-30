@@ -278,10 +278,15 @@ fn nl_writes(e: Node, name: Str) -> Bool:
     if nl_writes(k, name): return true
   return false
 
+const NL_FN_COPIES = 32
+
 fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
   # (the most used lists first, while the copies stay within the budget)
   var budget = 16 / g.nl_mult
   if node_count(n, 0) > 400 and budget > 4: budget = 4
+  # (and at most NL_FN_COPIES in a function: std/data.vu's count_distinct, ten loops over five narrow
+  # lists, made 9 times the C with 16 a loop, and its test took clang over a minute on CI)
+  if g.nl_fn_copies >= NL_FN_COPIES: budget = 0
   var ws: [Int] = []
   for v in vs: ws.push(nl_weight(n, g.vars[v].name, 1))
   var chosen: [Int] = []
@@ -306,6 +311,7 @@ fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
   for v in chosen: wr.push(nl_writes(n, g.vars[v].name))
   let before = snapshot(g)
   let mult = g.nl_mult
+  g.nl_fn_copies += total * mult
   g.nl_mult = mult * total
   var d = false
   var opened = false

@@ -171,6 +171,7 @@ type G:
   nl_on: Bool = true
   nl_n: Int = 0   # [Int]s kept narrow made so far (none: no loop looks for them)
   nl_mult: Int = 1   # the copies of loops around the loop being made (nl_versions)
+  nl_fn_copies: Int = 0   # the loop copies nl_versions has made in the function being made (at most NL_FN_COPIES)
   nl_cur: Int = -4611686018427387904   # the loop whose copies are being made (its node's id)
   nl_pok: {Str: Bool} = {}     # "f#j": f's j-th parameter, a borrowed [Int], may take one kept narrow (nl_prepare)
   nl_args: {Int: Bool} = {}    # the arguments of the call being made that pass one (nl_spec)
