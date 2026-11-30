@@ -494,8 +494,8 @@ enum { VU_T_PF, VU_T_IPF, VU_T_KEYS, VU_T_SPF, VU_T_GPF, VU_T_GPFL, VU_T_CHASE, 
 #endif
 #define VU_TUNE_REF ((uint64_t)12 << 20)
 /* (M1's values until vu_tune_init has read this machine's caches) */
-static uint64_t vu_tune_v[VU_T_N] = {(uint64_t)8 << 20, (uint64_t)8 << 20, 131072, (uint64_t)8 << 20, (uint64_t)4 << 20, (uint64_t)256 << 10, (uint64_t)8 << 20, 23};
-static int vu_tune_state;   /* 0; 1 while a thread reads the caches; 2 once vu_tune_v holds this machine's values */
+VU_G uint64_t vu_tune_v[VU_T_N] VU_GI({(uint64_t)8 << 20, (uint64_t)8 << 20, 131072, (uint64_t)8 << 20, (uint64_t)4 << 20, (uint64_t)256 << 10, (uint64_t)8 << 20, 23});
+VU_G int vu_tune_state;   /* 0; 1 while a thread reads the caches; 2 once vu_tune_v holds this machine's values */
 static __attribute__((unused)) uint64_t vu_tune_rd(const char *path) {
 #if defined(__linux__)
     FILE *f = fopen(path, "r");
@@ -171462,11 +171462,11 @@ VU_FN vu_str fn_rt_runtime(void) {
     #line 21028 "vuc.vu"
     VU_AT(21028);
     #line 21028 "vuc.vu"
-    ({ vu_str _t1488 = vu_str_lit("static uint64_t vu_tune_v[VU_T_N] = {(uint64_t)8 << 20, (uint64_t)8 << 20, 131072, (uint64_t)8 << 20, (uint64_t)4 << 20, (uint64_t)256 << 10, (uint64_t)8 << 20, 23};\n", 166); vu_str_cat(&v_s, &_t1488); drop_Str(&_t1488); });
+    ({ vu_str _t1488 = vu_str_lit("VU_G uint64_t vu_tune_v[VU_T_N] VU_GI({(uint64_t)8 << 20, (uint64_t)8 << 20, 131072, (uint64_t)8 << 20, (uint64_t)4 << 20, (uint64_t)256 << 10, (uint64_t)8 << 20, 23});\n", 169); vu_str_cat(&v_s, &_t1488); drop_Str(&_t1488); });
     #line 21029 "vuc.vu"
     VU_AT(21029);
     #line 21029 "vuc.vu"
-    ({ vu_str _t1491 = vu_str_lit("static int vu_tune_state;   /* 0; 1 while a thread reads the caches; 2 once vu_tune_v holds this machine's values */\n", 117); vu_str_cat(&v_s, &_t1491); drop_Str(&_t1491); });
+    ({ vu_str _t1491 = vu_str_lit("VU_G int vu_tune_state;   /* 0; 1 while a thread reads the caches; 2 once vu_tune_v holds this machine's values */\n", 115); vu_str_cat(&v_s, &_t1491); drop_Str(&_t1491); });
     #line 21030 "vuc.vu"
     VU_AT(21030);
     #line 21030 "vuc.vu"
