@@ -5694,8 +5694,7 @@ elements and length, or loop over it, the loop gets an index of it, built lazily
 as before and count the elements they looked at, and once that passes 24 times the list's length (6
 for Strs), the positions go into a hash table (open addressing; a slot holds the first position of
 its value, plus one: 4 bytes, at least 2 slots an element), and the loop's later searches look there.
-A loop that searches too few times never builds it, and one that builds it has scanned about as much
-as the building costs. The table is freed when the loop ends (a C cleanup, so also on break, return,
+A loop that searches too few times never builds it. The table is freed when the loop ends (a C cleanup, so also on break, return,
 `?` and fail); an inner loop of a loop that has one shares it. The searches: `x in xs`; `for j in
 0..xs.len: if xs[j] == x: ...` ending in break or return (x on either side, no other break or
 continue in it), which then runs over the one position the index finds; `for v in xs: if v == x:
@@ -5766,6 +5765,6 @@ forced on from the first search at every size (VU_LIX_MIN=0, VU_LIX_K=0), and wi
 
 Not handled: a list that's a struct field (`s.items`) or reached through a call; searches by a field
 of struct elements (`for p in people: if p.id == id`); lists the loop changes (a dedupe that pushes
-what it didn't find, the commonest search loop, keeps scanning); Byte and Bool lists; generic search
+what it didn't find keeps scanning); Byte and Bool lists; generic search
 functions and methods; a search whose value has a call; a list passed to any other function inside
 the loop (even a read-only parameter).
