@@ -223,6 +223,161 @@ fn unordered_sums(g: G, n: Node) -> Node:
       m.kids[1].kids[i].kids[0].kids[0].ival = 0
   return m
 
+# ---- an unordered loop's lookups in a big map, reordered
+# `unordered for i in a..b: s += m.get(xs[i], d)` (or `s += m[xs[i]]`, `s -= ...`, or `if xs[i] in
+# m: s += c`), m an {Int: Int} or {Int: Float} map variable and xs an [Int] variable: the loop says
+# the terms' order doesn't matter beyond the unordered sum's own fixed order, and its body is one
+# lookup into one sum, which changes nothing else. In a table far bigger than the caches, the plain
+# loop's probes read it at random. So before the loop, vu_mro_* (rt/map_ic.c) looks at the table
+# and the number of passes: a table in cache (under 8 MB) runs the loop as written; otherwise the
+# lookups run in order with each probe fetched 16 ahead, or, for a table of 128 MB or more with at
+# least half as many lookups as buckets, partitioned by where they probe first, so each part's
+# probes read one region of the table while it's in cache. vu_rsum (rt/runtime.c) adds the terms in
+# the unordered sum's own order: a Float sum gets the same bits as the loop as written, an Int sum
+# the same value. Whenever the result could differ (a missing key with m[k], an Int sum that could
+# overflow in some order, memory), it says no and the loop runs as written, from the start: the
+# lookups changed nothing, so the program goes on as it would have (and stops where it would).
+# Measured: bench/reorder/NOTES.md.
+fn ro_loop(var g: G, n: Node, m: Node) -> Bool:
+  let outer = n.kids[1].kids
+  if n.names.len != 1 or outer.len < 3: return false
+  let tail = outer[outer.len - 1]
+  if tail.k != "range" or tail.kids.len != 3 or tail.kids[2].kids.len != 1: return false
+  let lv = tail.name + ""
+  let lo = outer[0].kids[0]
+  let hi = outer[1].kids[0]
+  if not (ro_pure(lo) and ro_pure(hi)): return false
+  let st = tail.kids[2].kids[0]
+  let acc = n.names[0] + ""
+  var mode = -1
+  var neg = false
+  var e = blank_node()
+  var cval = blank_node()
+  if st.k == "assign" and (st.op == "+=" or st.op == "-=") and st.kids[0].k == "name" and st.kids[0].name == acc:
+    neg = st.op == "-="
+    e = copy_node(st.kids[1])
+    if e.k == "index" and e.kids.len == 2: mode = 0
+    elif e.k == "call" and e.kids.len == 3 and e.kids[0].k == "field" and e.kids[0].name == "get":
+      if e.kids[1].flag or e.kids[2].flag or e.kids[1].kids.len != 1 or e.kids[2].kids.len != 1: return false
+      cval = copy_node(e.kids[2].kids[0])
+      if not ro_lit(cval): return false
+      mode = 1
+  elif st.k == "if" and not st.flag2 and st.kids.len == 2 and st.kids[0].k == "bin" and st.kids[0].op == "in" and st.kids[1].kids.len == 1:
+    let a = st.kids[1].kids[0]
+    if a.k != "assign" or (a.op != "+=" and a.op != "-=") or a.kids[0].k != "name" or a.kids[0].name != acc: return false
+    neg = a.op == "-="
+    cval = copy_node(a.kids[1])
+    if not ro_lit(cval): return false
+    e = copy_node(st.kids[0])
+    mode = 2
+  if mode < 0: return false
+  # the map and the key xs[i]
+  var mn = blank_node()
+  var key = blank_node()
+  if mode == 0:
+    mn = copy_node(e.kids[0])
+    key = copy_node(e.kids[1])
+  elif mode == 1:
+    mn = copy_node(e.kids[0].kids[0])
+    key = copy_node(e.kids[1].kids[0])
+  else:
+    mn = copy_node(e.kids[1])
+    key = copy_node(e.kids[0])
+  if mn.k != "name" or key.k != "index" or key.kids.len != 2 or key.kids[0].k != "name" or key.kids[1].k != "name" or key.kids[1].name != lv: return false
+  let xn = key.kids[0].name + ""
+  if mn.name == acc or xn == acc or mn.name == lv or xn == lv: return false
+  if cval.k == "name" and (cval.name == acc or cval.name == lv): return false
+  let mv = lookup(g, mn.name)
+  let xv = lookup(g, xn)
+  let av = lookup(g, acc)
+  if mv < 0 or xv < 0 or av < 0: return false
+  let mty = g.vars[mv].ty + ""
+  let sty = g.vars[av].ty + ""
+  if tkind(g, mty) != "map" or map_key(mty) != "Int" or g.vars[xv].ty != "[Int]": return false
+  if sty != "Int" and sty != "Float": return false
+  # (Int and Float values only: the maps whose values are plain 8 bytes, the template with vu_mro_*,
+  # map_ic.c; a {Int: Str} map's `in` stays as written)
+  let vty = map_val(mty)
+  if vty != "Int" and vty != "Float": return false
+  if mode < 2 and vty != sty: return false
+  if mode > 0 and probe_type(&g, cval) != sty: return false
+  let fl = sty == "Float"
+  let mt = mg(g, mty)
+  # The loop as written first (two blocks in): any error in it is reported as without this, and
+  # then the reordered lookups' names are known to be readable here. Its C goes after theirs.
+  let at = g.lines.len
+  g.ind += 2
+  s_if(&g, m)
+  g.ind -= 2
+  var orig: [Str] = []
+  while g.lines.len > at: orig.push(g.lines.pop())
+  # (read where they are, as the loop reads them)
+  let mp = place(&g, mn)
+  let xp = place(&g, key.kids[0])
+  if not mp.ok or not xp.ok: err(g, n.line, "internal error: ro_loop")
+  open(&g, "{{   /* lookups in " + mn.name + " reordered by where they probe, when it's big (ro_loop) */")
+  let r = tmp(&g)
+  let ok = tmp(&g)
+  let l0 = tmp(&g)
+  let h0 = tmp(&g)
+  emit(&g, "vu_rsum " + r + "; bool " + ok + " = false;")
+  let lc = value(&g, lo, "Int")
+  let hc = value(&g, hi, "Int")
+  emit(&g, "int64_t " + l0 + " = " + lc.code + ", " + h0 + " = " + hc.code + ";")
+  var hitb = "0"
+  var missb = "0"
+  if mode > 0:
+    let cv = value(&g, cval, sty)
+    var bits = "(int64_t)(" + cv.code + ")"
+    if fl: bits = "vu_ro_fbits(" + cv.code + ")"
+    if mode == 1: missb = bits
+    else: hitb = bits
+  if mode == 2 and fl:
+    # (a pass whose key isn't there adds nothing: x + -0.0 and x - 0.0 are x for every x)
+    if neg: missb = "vu_ro_fbits(0.0)"
+    else: missb = "vu_ro_fbits(-0.0)"
+  let s = var_lv(g, av)
+  var i0 = "0"
+  var f0 = "0.0"
+  if fl: f0 = s
+  else: i0 = s
+  var fls = "false"
+  if fl: fls = "true"
+  var negs = "false"
+  if neg: negs = "true"
+  open(&g, "if (" + l0 + " >= 0 && " + l0 + " <= " + h0 + " && " + h0 + " <= (" + xp.code + ").len) {{")
+  emit(&g, "vu_rsum_init(&" + r + ", " + fls + ", " + negs + ", " + i0 + ", " + f0 + ", " + h0 + " - " + l0 + ");")
+  emit(&g, ok + " = vu_mro_" + mt + "(&" + mp.code + ", (" + xp.code + ").data + " + l0 + ", " + h0 + " - " + l0 + ", {mode}, " + hitb + ", " + missb + ", &" + r + ") && vu_rsum_end(&" + r + ");")
+  close(&g)
+  var res = r + ".ires"
+  if fl: res = r + ".f"
+  emit(&g, "if (" + ok + ") " + s + " = " + res + ";")
+  open(&g, "else {{")
+  var j = orig.len - 1
+  while j >= 0:
+    g.lines.push(orig[j] + "")
+    j -= 1
+  close(&g)
+  close(&g)
+  if g.rep_on:
+    var i = g.reports.len - 1
+    while i >= 0:
+      if g.reports[i].line == n.line:
+        g.reports[i].notes.push("lookups in " + mn.name + " reordered by where they probe, when it's big")
+        break
+      i -= 1
+  return true
+
+# (an unordered loop's bounds, read again: a literal, a variable or a variable's .len)
+fn ro_pure(e: Node) -> Bool:
+  if e.k == "int" or e.k == "name": return true
+  return e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name"
+
+# (a default or a count: a literal, a negated one, or a variable)
+fn ro_lit(e: Node) -> Bool:
+  if e.k == "int" or e.k == "float" or e.k == "name": return true
+  return e.k == "un" and e.op == "-" and e.kids.len == 1 and (e.kids[0].k == "int" or e.kids[0].k == "float")
+
 fn stmt(var g: G, n: Node) -> Bool:
   let k = n.k
   if k == "let": return s_let(&g, n)
@@ -235,6 +390,7 @@ fn stmt(var g: G, n: Node) -> Bool:
   if k == "if":
     if n.op == "unordered":
       let m = unordered_sums(g, n)
+      if ro_loop(&g, n, m): return false
       return s_if(&g, m)
     return s_if(&g, n)
   if k == "while":

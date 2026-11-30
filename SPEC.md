@@ -1204,6 +1204,13 @@ always closer to the exact sum. Rules:
   can overflow where the running sum wouldn't (and the other way round).
 - Inside `par for`, each pass's unordered sum is its own, so threads change nothing.
 
+A body that only looks keys up in a big Int-key map (`s += m.get(xs[i], d)`, `s += m[xs[i]]`,
+`if xs[i] in m: s += c`) may have its lookups run in another order, grouped by where they land in the
+table, so a table far bigger than the caches is read nearly in sequence. Nothing observable
+changes: a lookup changes nothing, the terms are still added in the order above (the same bits), and
+when that can't be kept (a missing key with `m[k]`, an Int sum that might overflow in some order)
+the loop runs as written, so it stops where it would have.
+
 The C compiler may then keep the 8 partials in registers or SIMD lanes: a sum of 100,000 Floats
 ran 7.9 times as fast as Rust's `iter().sum()`, which must keep the order (CHANGELOG.md, "Unordered
 sums"). `*=`, `min` and `max` reductions, `unordered for x in xs` and splitting across threads are

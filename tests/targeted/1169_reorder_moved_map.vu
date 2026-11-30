@@ -1,0 +1,10 @@
+# attack: a reorderable unordered loop over a map that was moved away before it: the error is the loop as written's, at the lookup's line (round 1: the reordered lookups' own check reported it first, at the loop's line)
+# expect: reject 9: error: 'm' was moved on line 6 and can't be used afterwards
+fn main():
+  var m: {Int: Int} = {}
+  let keys = [1, 2]
+  let m2 = m
+  var s = 0
+  unordered for i in 0..keys.len:
+    s += m.get(keys[i], 0)
+  print("{s} {m2.len}")

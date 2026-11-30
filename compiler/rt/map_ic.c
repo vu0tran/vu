@@ -801,3 +801,152 @@ static inline @@VC@@ vu_mgetorp_@@M@@(const @@M@@ *m, const @@KC@@ *k, @@VC@@ d)
     const @@VC@@ *vp = vu_mfindvp_@@M@@(m, k);
     return vp ? *vp : d;
 }
+
+/* ---- An unordered loop's lookups, reordered (codegen's ro_loop, c4_stmt.vu; the sum they feed:
+   vu_rsum in runtime.c). `unordered for i in a..b: s += m.get(xs[i], d)` (or m[xs[i]], or `if xs[i]
+   in m: s += c`) says the order of the passes' terms doesn't matter beyond the fixed order of the
+   unordered sum, and the lookups change nothing. In a table far bigger than the caches, looking the
+   keys up in their list's order reads it at random: a miss (and a page walk) for almost every
+   probe. So the keys are first partitioned by the region of the table their probe starts in (one
+   counting pass and one scatter, as a radix sort's pass, by the top bits of the bucket: 2^pb parts
+   of about 512 KB of table each), then looked up part by part, each part's probes landing in a
+   region that stays in cache, and the next probe's start fetched 16 ahead. The terms are left in
+   that order with each pass's part, and vu_rsum puts them back in pass order for a Float sum. The
+   keys are taken in chunks of half the table's buckets (at least 2^20), so the memory added is at
+   most about half of the table's. Measured: bench/reorder/NOTES.md. */
+#ifndef VU_RO_BYTES
+#define VU_RO_BYTES (128 << 20)
+#endif
+#ifndef VU_RO_PART
+#define VU_RO_PART 19
+#endif
+static inline uint64_t vu_mro_bytes_@@M@@(const @@M@@ *m) {
+    if (m->dmode & 1) return (uint64_t)m->nidx * (uint64_t)m->dstep;
+    return (uint64_t)m->nidx * sizeof(ME_@@M@@);
+}
+/* How n lookups run: 0 as the loop is written (a table under VU_PF_BYTES, mostly in cache); 1 in
+   order, each probe's start fetched 16 ahead (a table under VU_RO_BYTES, or fewer lookups than half
+   its buckets: then most parts would get too few probes to share a line); else the number of bits
+   the keys are partitioned by */
+static inline int vu_mro_plan_@@M@@(const @@M@@ *m, int64_t n) {
+    if (sizeof(@@KC@@) != 8 || sizeof(@@VC@@) != 8 || m->nidx < 8) return 0;
+    uint64_t b = vu_mro_bytes_@@M@@(m);
+    if (b < (uint64_t)VU_PF_BYTES || n < 64) return 0;
+    if (b < (uint64_t)VU_RO_BYTES || n < m->nidx / 2) return 1;
+    int pb = 63 - __builtin_clzll(b) - VU_RO_PART;
+    return pb < 2 ? 2 : pb > 11 ? 11 : pb;
+}
+/* (the part of k's probe, of 2^pb; a dense map's keys outside its range go in a part after those) */
+static inline int64_t vu_mro_part_@@M@@(const @@M@@ *m, @@KC@@ k, int sh) {
+    if (m->dmode & 1) {
+        uint64_t o = (uint64_t)(int64_t)k - (uint64_t)m->dbase;
+        return o < (uint64_t)m->nidx ? (int64_t)(o >> sh) : ((int64_t)((uint64_t)(m->nidx - 1) >> sh) + 1);
+    }
+    return (int64_t)((vu_mhash_@@M@@(m, &k) & (uint64_t)(m->nidx - 1)) >> sh);
+}
+static inline void vu_mro_pf_@@M@@(const @@M@@ *m, @@KC@@ k) {
+    if (m->dmode & 1) {
+        uint64_t o = (uint64_t)(int64_t)k - (uint64_t)m->dbase;
+        if (o < (uint64_t)m->nidx) { __builtin_prefetch(&m->bits[2 * (o >> 6)]); __builtin_prefetch(m->dval + o * (uint64_t)m->dstep); }
+        return;
+    }
+    uint64_t pos = vu_mhash_@@M@@(m, &k) & (uint64_t)(m->nidx - 1);
+    __builtin_prefetch(m->ctrl + pos);
+    __builtin_prefetch(&m->ents[pos]);
+}
+/* (vu_mfindv's lookup, a copy of its own, so that vu_mfindv's callers stay as they were: clang
+   inlines it by how many there are) */
+static inline const @@VC@@ *vu_mro_find_@@M@@(const @@M@@ *m, @@KC@@ k) {
+    if (m->dmode & 1) {
+        uint64_t o = (uint64_t)(int64_t)k - (uint64_t)m->dbase;
+        return o < (uint64_t)m->nidx && vu_mdhas_@@M@@(m, o) ? vu_mdv_@@M@@(m, o) : NULL;
+    }
+    uint64_t h = vu_mhash_@@M@@(m, &k);
+    uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;
+    uint8_t tag = (uint8_t)(h >> 57);
+    for (;;) {
+        uint64_t g = vu_mg_load(m->ctrl + pos);
+        for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {
+            uint64_t i = (pos + vu_mg_first(t)) & mask;
+            if (m->ents[i].key == k) return &m->ents[i].val;
+        }
+        if (vu_mg_empty(g)) return NULL;
+        stride += 8;
+        pos = (pos + stride) & mask;
+    }
+}
+/* (the lookups of the cn keys at ks, in that order, the next probe's start fetched 16 ahead: each
+   pass's term into out, or, without out, added into an Int sum's *s and *a, as vu_rsum_chunk does;
+   false at a missing key with mode 0) */
+static inline __attribute__((always_inline)) bool vu_mro_probe_@@M@@(const @@M@@ *m, const @@KC@@ *ks, int64_t cn, int mode, int64_t hitb, int64_t missb, int64_t *out, uint64_t *s, uint64_t *a, bool *sat) {
+    uint64_t s1 = *s, a1 = *a;
+    bool sat1 = false;
+    for (int64_t j = 0; j < cn; j++) {
+        @@KC@@ k = ks[j];
+        if (j + 16 < cn) vu_mro_pf_@@M@@(m, ks[j + 16]);
+        const @@VC@@ *vp = vu_mro_find_@@M@@(m, k);
+        int64_t b = 0;
+        if (vp) { if (mode == 2) b = hitb; else memcpy(&b, vp, sizeof(@@VC@@) < 8 ? sizeof(@@VC@@) : 8); }
+        else if (mode == 0) return false;
+        else b = missb;
+        if (out) out[j] = b;
+        else {
+            s1 += (uint64_t)b;
+            uint64_t ab = b < 0 ? (uint64_t)0 - (uint64_t)b : (uint64_t)b;
+            sat1 |= __builtin_add_overflow(a1, ab, &a1);
+        }
+    }
+    *s = s1; *a = a1; *sat |= sat1;
+    return true;
+}
+/* Whether the n lookups of keys ks were made and their terms added into r. A pass's term is the
+   value found (mode 0: m[k], and false when a key is missing, so the loop runs as written and stops
+   where it would; mode 1: m.get(k, d), with d's bits in missb), or hitb when the key is there and
+   missb when not (mode 2: `if k in m: s += c`). false also when the plan says no, or memory runs out. */
+__attribute__((noinline)) static bool vu_mro_@@M@@(const @@M@@ *m0, const @@KC@@ *ks, int64_t n, int mode, int64_t hitb, int64_t missb, vu_rsum *r) {
+    /* (a copy of the header: the stores into buf could otherwise be into m's fields, as far as the C
+       compiler knows, and it read them again after each one: 35 more instructions a lookup) */
+    const @@M@@ mh = *m0, *m = &mh;
+    int plan = vu_mro_plan_@@M@@(m, n);
+#ifdef VU_RO_TRACE
+    fprintf(stderr, "vu_mro: %lld lookups, %llu bytes of table, plan %d\n", (long long)n, (unsigned long long)vu_mro_bytes_@@M@@(m), plan);
+#endif
+    if (plan == 0) return false;
+    int pb = plan == 1 ? 0 : plan;
+    int lg = 64 - __builtin_clzll((uint64_t)m->nidx - 1);
+    int sh = lg > pb ? lg - pb : 0;
+    int64_t np = (int64_t)((uint64_t)(m->nidx - 1) >> sh) + 2;   /* (parts, with a dense map's misses' part) */
+    /* (chunks: in order, a Float sum's terms 8192 at a time, which stay in cache, and an Int sum's
+       all at once; partitioned, half the table's buckets at a time) */
+    int64_t ch = plan == 1 ? (r->fl ? 8192 : n) : (m->nidx / 2 < ((int64_t)1 << 20) ? ((int64_t)1 << 20) : m->nidx / 2 / 8 * 8);
+    if (ch > n) ch = n;
+    int64_t *buf = plan > 1 || r->fl ? (int64_t *)malloc((size_t)ch * sizeof(int64_t)) : NULL;
+    uint16_t *pt = plan == 1 ? NULL : (uint16_t *)malloc((size_t)ch * sizeof(uint16_t));
+    int64_t *cnt = (int64_t *)malloc((size_t)(np + 1) * sizeof(int64_t)), *cur = (int64_t *)malloc((size_t)(np + 1) * sizeof(int64_t));
+    bool ok = (buf || !(plan > 1 || r->fl)) && cnt && cur && (plan == 1 || pt);
+    uint64_t is = 0, ia = 0;
+    bool sat = false;
+    for (int64_t c0 = 0; ok && c0 < n; c0 += ch) {
+        int64_t cn = n - c0 < ch ? n - c0 : ch;
+        const @@KC@@ *kc = ks + c0;
+        if (plan > 1) {
+            memset(cnt, 0, (size_t)(np + 1) * sizeof(int64_t));
+            for (int64_t j = 0; j < cn; j++) { int64_t p = vu_mro_part_@@M@@(m, kc[j], sh); pt[j] = (uint16_t)p; cnt[p + 1]++; }
+            for (int64_t p = 0; p < np; p++) cnt[p + 1] += cnt[p];
+            memcpy(cur, cnt, (size_t)(np + 1) * sizeof(int64_t));
+            for (int64_t j = 0; j < cn; j++) buf[cnt[pt[j]]++] = (int64_t)kc[j];
+        }
+        /* (an Int sum takes its terms as they come; a Float sum's go into buf, for vu_rsum to put
+           back in pass order) */
+        const @@KC@@ *src = plan > 1 ? (const @@KC@@ *)(const void *)buf : kc;
+        if (r->fl) ok = vu_mro_probe_@@M@@(m, src, cn, mode, hitb, missb, buf, &is, &ia, &sat);
+        else ok = vu_mro_probe_@@M@@(m, src, cn, mode, hitb, missb, NULL, &is, &ia, &sat);
+        if (ok && r->fl) vu_rsum_chunk(r, buf, plan > 1 ? pt : NULL, cur, cn);
+    }
+    if (!r->fl) { r->is = is; r->ia = ia; r->isat = sat; r->t = ok ? n : 0; }
+    free(buf); free(pt); free(cnt); free(cur);
+#ifdef VU_RO_TRACE
+    fprintf(stderr, "vu_mro: lookups %s\n", ok ? "made" : "not made");
+#endif
+    return ok;
+}

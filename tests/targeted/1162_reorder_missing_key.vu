@@ -1,0 +1,23 @@
+# attack: m[k] in an unordered loop over a 4.2M-key map (partitioned) where one key, at pass 3,000,001 of 4.2M, isn't in the map: the reordered lookups find it in another order, give up, and the loop runs as written, so the program stops with the plain loop's message (and the sum before it, printed, is the plain loop's)
+# expect: panic key not found in map
+fn total(m: {Int: Int}, keys: [Int]) -> Int:
+    var s = 0
+    unordered for i in 0..keys.len:
+        s += m[keys[i]]
+    return s
+
+fn main():
+    let n = 4200000
+    var m: {Int: Int} = {}
+    var x = 12345
+    for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        m[x >> 20] = i
+    var keys: [Int] = []
+    var y = 12345
+    for i in 0..n:
+        y = y *% 6364136223846793005 +% 1442695040888963407
+        keys.push(y >> 20)
+    print("{total(m, keys)}")
+    keys[3000001] = -1
+    print("{total(m, keys)}")

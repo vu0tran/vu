@@ -1,0 +1,52 @@
+# attack: `if xs[i] in m: c += 1` counts over Int-key maps whose values aren't Int or Float ({Int: Str}, {Int: [Int]}, {Int: Bool}: other map templates, without the reordered lookups), small and 300,000 keys, and an Int count over an {Int: Float} map (reordered); they stay as written (round 2: the {Int: Str} one was taken and its C didn't compile, vu_mro_M3_IntStr undeclared)
+# expect: output 2 2 2 150000 150000 150000 300000
+fn count_s(m: {Int: Str}, keys: [Int]) -> Int:
+    var c = 0
+    unordered for i in 0..keys.len:
+        if keys[i] in m: c += 1
+    return c
+
+fn count_l(m: {Int: [Int]}, keys: [Int]) -> Int:
+    var c = 0
+    unordered for i in 0..keys.len:
+        if keys[i] in m: c += 1
+    return c
+
+fn count_b(m: {Int: Bool}, keys: [Int]) -> Int:
+    var c = 0
+    unordered for i in 0..keys.len:
+        if keys[i] in m: c += 1
+    return c
+
+fn count_f(m: {Int: Float}, keys: [Int]) -> Int:
+    var c = 0
+    unordered for i in 0..keys.len:
+        if keys[i] in m: c += 1
+    return c
+
+fn main():
+    var ms: {Int: Str} = {}
+    var ml: {Int: [Int]} = {}
+    var mb: {Int: Bool} = {}
+    var mf: {Int: Float} = {}
+    ms[1] = "a"
+    ms[3] = "c"
+    ml[1] = [1]
+    ml[3] = []
+    mb[1] = true
+    mb[3] = false
+    let small = [1, 2, 3, 4]
+    let a = count_s(ms, small)
+    let b = count_l(ml, small)
+    let c = count_b(mb, small)
+    var keys: [Int] = []
+    var x = 8
+    for i in 0..300000:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        keys.push(x >> 20)
+        if i % 2 == 0:
+            ms[x >> 20] = "v"
+            ml[x >> 20] = [i]
+            mb[x >> 20] = true
+        mf[x >> 20] = 0.5
+    print("{a} {b} {c} {count_s(ms, keys)} {count_l(ml, keys)} {count_b(mb, keys)} {count_f(mf, keys)}")

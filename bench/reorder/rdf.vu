@@ -1,0 +1,32 @@
+# A {Int: Float} map of N pseudo-random keys (default 16M), then Q lookups (default 48M: three
+# times N) from a list (half of them in the map), the values found (Floats) summed by an unordered loop.
+# The loop's time goes to stderr.
+fn total(m: {Int: Float}, keys: [Int]) -> Float:
+    var s = 0.0
+    unordered for i in 0..keys.len:
+        s += m.get(keys[i], 0.0)
+    return s
+
+fn main(os: Os):
+    var n = 16000000
+    if os.env("N") != "": n = int(os.env("N")) else 1
+    var q = 3 * n
+    if os.env("Q") != "": q = int(os.env("Q")) else 1
+    var m: {Int: Float} = {}
+    var x = 12345
+    var y = 12345
+    for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        m[x >> 20] = float(i) * 0.001
+    var keys: [Int] = []
+    for i in 0..q:
+        if i % 2 == 0:
+            y = y *% 6364136223846793005 +% 1442695040888963407
+            keys.push(y >> 20)
+        else:
+            x = x *% 6364136223846793005 +% 1442695040888963407
+            keys.push(x >> 20)
+    let t0 = os.clock()
+    let s = total(m, keys)
+    eprint("lookup loop {os.clock() - t0:.3} s")
+    print("{s:.17}")

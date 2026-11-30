@@ -1,0 +1,38 @@
+# attack: reordered Int sums whose terms are big (a 300,000-key map, 8 MB: looked up in order, fetched ahead): terms of +-2^62 that no partial overflows on (each partial's alternate), where |s| + sum |term| doesn't fit, so the reordered sum gives up and the loop runs as written; a start of Int min with small terms (the same); a single term of Int max with the rest 0 and a start of 0, where it fits exactly (taken); and -= of those
+# expect: output 5 -9223372036854775808 -9223371991854925808 9223372036854775807 -9223372036854775807 true
+fn total(m: {Int: Int}, keys: [Int], s0: Int) -> Int:
+    var s = s0
+    unordered for i in 0..keys.len:
+        s += m.get(keys[i], 0)
+    return s
+
+fn minus(m: {Int: Int}, keys: [Int], s0: Int) -> Int:
+    var s = s0
+    unordered for i in 0..keys.len:
+        s -= m[keys[i]]
+    return s
+
+fn main():
+    let n = 300000
+    var big: {Int: Int} = {}
+    var small: {Int: Int} = {}
+    var one: {Int: Int} = {}
+    var keys: [Int] = []
+    var x = 777
+    for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        let k = x >> 20
+        keys.push(k)
+        # (the passes of each partial alternate: pass t is in partial t mod 8, so the sign changes every 8)
+        if (i / 8) % 2 == 0: big[k] = 1 << 62
+        else: big[k] = -(1 << 62)
+        small[k] = i
+        one[k] = 0
+    one[keys[123457]] = 9223372036854775807
+    let imin = -9223372036854775807 - 1
+    let a = total(big, keys, 5)
+    let b = total(big, keys, imin)
+    let c = total(small, keys, imin)
+    let d = total(one, keys, 0)
+    let e = minus(one, keys, 0)
+    print("{a} {b} {c} {d} {e} {keys.len == big.len}")

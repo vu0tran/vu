@@ -2438,6 +2438,80 @@ static inline uint64_t vu_hash_int_fast(int64_t v, int64_t nidx) {
     return (p << r) | (p >> ((64 - r) & 63));
 }
 
+/* An unordered loop's sum of lookups in a big map, the lookups reordered (codegen's ro_loop,
+   c4_stmt.vu; the lookups themselves: vu_mro_* in map_ic.c). The terms come in chunks, each in the
+   order the lookups ran, with (for a Float sum) where each pass's term is, and are added exactly as
+   the unordered loop adds them (SPEC.md, "Unordered sums"): pass t of n into partial t mod 8 while
+   t < n / 8 * 8, the first partial starting at the sum and the others at -0.0, then the partials
+   combined as ((p0 + p4) + (p2 + p6)) + ((p1 + p5) + (p3 + p7)) and the last passes added to that in
+   order. So a Float sum comes out with the same bits. An Int sum is exact in any order, so its terms
+   are added as they come; what can differ is whether an addition overflows, so it is done only when
+   none can, in any order: when |s| + the sum of |term| fits in an Int (every partial and every step
+   of the combining is a sum of some of the terms, and of s); otherwise vu_rsum_end says no and the
+   loop runs as written (and stops at the overflow it would have stopped at). */
+typedef struct {
+    bool fl, neg, isat;   /* a Float sum; -= (each term subtracted); Int: the sum of |term| overflowed */
+    int64_t n, nfull, t;  /* passes, passes in the partials (n / 8 * 8), passes added so far */
+    uint64_t is, ia;      /* Int: the terms' sum (wrapping) and the sum of their |values| */
+    int64_t i0, ires;     /* Int: the sum before the loop, and after */
+    double p[8], f;       /* Float: the partials, and the combined sum once the partials are done */
+    bool merged;
+} vu_rsum;
+static inline int64_t vu_ro_fbits(double d) { int64_t b; memcpy(&b, &d, 8); return b; }
+static void vu_rsum_init(vu_rsum *r, bool fl, bool neg, int64_t i0, double f0, int64_t n) {
+    memset(r, 0, sizeof *r);
+    r->fl = fl; r->neg = neg; r->n = n; r->nfull = n / 8 * 8; r->i0 = i0;
+    r->p[0] = f0;
+    for (int k = 1; k < 8; k++) r->p[k] = -0.0;
+    r->f = f0;
+}
+static inline double vu_rsum_tree(const double *p) { return ((p[0] + p[4]) + (p[2] + p[6])) + ((p[1] + p[5]) + (p[3] + p[7])); }
+/* The next cn terms: vals[j] for the pass j of the chunk, or, with pt, vals[cur[pt[j]]++] */
+static void vu_rsum_chunk(vu_rsum *r, const int64_t *vals, const uint16_t *pt, int64_t *cur, int64_t cn) {
+    if (!r->fl) {
+        uint64_t s = r->is, a = r->ia;
+        bool sat = false;
+        for (int64_t j = 0; j < cn; j++) {
+            uint64_t v = (uint64_t)vals[j];
+            s += v;
+            uint64_t av = (int64_t)v < 0 ? (uint64_t)0 - v : v;
+            sat |= __builtin_add_overflow(a, av, &a);
+        }
+        r->is = s; r->ia = a; r->isat |= sat;
+        r->t += cn;
+        return;
+    }
+    for (int64_t j = 0; j < cn; j++) {
+        double v;
+        memcpy(&v, pt ? &vals[cur[pt[j]]++] : &vals[j], 8);
+        int64_t t = r->t + j;
+        if (t < r->nfull) {
+            if (r->neg) r->p[t & 7] = r->p[t & 7] - v; else r->p[t & 7] = r->p[t & 7] + v;
+        } else {
+            if (!r->merged) { r->f = vu_rsum_tree(r->p); r->merged = true; }
+            if (r->neg) r->f = r->f - v; else r->f = r->f + v;
+        }
+    }
+    r->t += cn;
+}
+/* Whether the sum is done (r->ires or r->f): false when an Int sum might overflow in some order */
+static bool vu_rsum_end(vu_rsum *r) {
+    if (r->t != r->n) return false;
+    if (r->fl) {
+        if (!r->merged) { r->f = vu_rsum_tree(r->p); r->merged = true; }
+        return true;
+    }
+    uint64_t a0 = r->i0 < 0 ? (uint64_t)0 - (uint64_t)r->i0 : (uint64_t)r->i0, a;
+    if (r->isat || __builtin_add_overflow(a0, r->ia, &a) || a > (uint64_t)INT64_MAX) {
+#ifdef VU_RO_TRACE
+        fprintf(stderr, "vu_rsum: an Int sum that might overflow: as written\n");
+#endif
+        return false;
+    }
+    r->ires = (int64_t)(r->neg ? (uint64_t)r->i0 - r->is : (uint64_t)r->i0 + r->is);
+    return true;
+}
+
 /* Str keys of maps: a keyed multiply-mix in the style of wyhash, a few multiplications for a short
    key (SipHash is about 80 instructions). Both operands of every multiplication carry a part of the
    per-run secret key, so no input zeroes one of them without knowing it. It isn't a cryptographic

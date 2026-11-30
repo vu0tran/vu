@@ -8536,6 +8536,161 @@ fn unordered_sums(g: G, n: Node) -> Node:
       m.kids[1].kids[i].kids[0].kids[0].ival = 0
   return m
 
+# ---- an unordered loop's lookups in a big map, reordered
+# `unordered for i in a..b: s += m.get(xs[i], d)` (or `s += m[xs[i]]`, `s -= ...`, or `if xs[i] in
+# m: s += c`), m an {Int: Int} or {Int: Float} map variable and xs an [Int] variable: the loop says
+# the terms' order doesn't matter beyond the unordered sum's own fixed order, and its body is one
+# lookup into one sum, which changes nothing else. In a table far bigger than the caches, the plain
+# loop's probes read it at random. So before the loop, vu_mro_* (rt/map_ic.c) looks at the table
+# and the number of passes: a table in cache (under 8 MB) runs the loop as written; otherwise the
+# lookups run in order with each probe fetched 16 ahead, or, for a table of 128 MB or more with at
+# least half as many lookups as buckets, partitioned by where they probe first, so each part's
+# probes read one region of the table while it's in cache. vu_rsum (rt/runtime.c) adds the terms in
+# the unordered sum's own order: a Float sum gets the same bits as the loop as written, an Int sum
+# the same value. Whenever the result could differ (a missing key with m[k], an Int sum that could
+# overflow in some order, memory), it says no and the loop runs as written, from the start: the
+# lookups changed nothing, so the program goes on as it would have (and stops where it would).
+# Measured: bench/reorder/NOTES.md.
+fn ro_loop(var g: G, n: Node, m: Node) -> Bool:
+  let outer = n.kids[1].kids
+  if n.names.len != 1 or outer.len < 3: return false
+  let tail = outer[outer.len - 1]
+  if tail.k != "range" or tail.kids.len != 3 or tail.kids[2].kids.len != 1: return false
+  let lv = tail.name + ""
+  let lo = outer[0].kids[0]
+  let hi = outer[1].kids[0]
+  if not (ro_pure(lo) and ro_pure(hi)): return false
+  let st = tail.kids[2].kids[0]
+  let acc = n.names[0] + ""
+  var mode = -1
+  var neg = false
+  var e = blank_node()
+  var cval = blank_node()
+  if st.k == "assign" and (st.op == "+=" or st.op == "-=") and st.kids[0].k == "name" and st.kids[0].name == acc:
+    neg = st.op == "-="
+    e = copy_node(st.kids[1])
+    if e.k == "index" and e.kids.len == 2: mode = 0
+    elif e.k == "call" and e.kids.len == 3 and e.kids[0].k == "field" and e.kids[0].name == "get":
+      if e.kids[1].flag or e.kids[2].flag or e.kids[1].kids.len != 1 or e.kids[2].kids.len != 1: return false
+      cval = copy_node(e.kids[2].kids[0])
+      if not ro_lit(cval): return false
+      mode = 1
+  elif st.k == "if" and not st.flag2 and st.kids.len == 2 and st.kids[0].k == "bin" and st.kids[0].op == "in" and st.kids[1].kids.len == 1:
+    let a = st.kids[1].kids[0]
+    if a.k != "assign" or (a.op != "+=" and a.op != "-=") or a.kids[0].k != "name" or a.kids[0].name != acc: return false
+    neg = a.op == "-="
+    cval = copy_node(a.kids[1])
+    if not ro_lit(cval): return false
+    e = copy_node(st.kids[0])
+    mode = 2
+  if mode < 0: return false
+  # the map and the key xs[i]
+  var mn = blank_node()
+  var key = blank_node()
+  if mode == 0:
+    mn = copy_node(e.kids[0])
+    key = copy_node(e.kids[1])
+  elif mode == 1:
+    mn = copy_node(e.kids[0].kids[0])
+    key = copy_node(e.kids[1].kids[0])
+  else:
+    mn = copy_node(e.kids[1])
+    key = copy_node(e.kids[0])
+  if mn.k != "name" or key.k != "index" or key.kids.len != 2 or key.kids[0].k != "name" or key.kids[1].k != "name" or key.kids[1].name != lv: return false
+  let xn = key.kids[0].name + ""
+  if mn.name == acc or xn == acc or mn.name == lv or xn == lv: return false
+  if cval.k == "name" and (cval.name == acc or cval.name == lv): return false
+  let mv = lookup(g, mn.name)
+  let xv = lookup(g, xn)
+  let av = lookup(g, acc)
+  if mv < 0 or xv < 0 or av < 0: return false
+  let mty = g.vars[mv].ty + ""
+  let sty = g.vars[av].ty + ""
+  if tkind(g, mty) != "map" or map_key(mty) != "Int" or g.vars[xv].ty != "[Int]": return false
+  if sty != "Int" and sty != "Float": return false
+  # (Int and Float values only: the maps whose values are plain 8 bytes, the template with vu_mro_*,
+  # map_ic.c; a {Int: Str} map's `in` stays as written)
+  let vty = map_val(mty)
+  if vty != "Int" and vty != "Float": return false
+  if mode < 2 and vty != sty: return false
+  if mode > 0 and probe_type(&g, cval) != sty: return false
+  let fl = sty == "Float"
+  let mt = mg(g, mty)
+  # The loop as written first (two blocks in): any error in it is reported as without this, and
+  # then the reordered lookups' names are known to be readable here. Its C goes after theirs.
+  let at = g.lines.len
+  g.ind += 2
+  s_if(&g, m)
+  g.ind -= 2
+  var orig: [Str] = []
+  while g.lines.len > at: orig.push(g.lines.pop())
+  # (read where they are, as the loop reads them)
+  let mp = place(&g, mn)
+  let xp = place(&g, key.kids[0])
+  if not mp.ok or not xp.ok: err(g, n.line, "internal error: ro_loop")
+  open(&g, "{{   /* lookups in " + mn.name + " reordered by where they probe, when it's big (ro_loop) */")
+  let r = tmp(&g)
+  let ok = tmp(&g)
+  let l0 = tmp(&g)
+  let h0 = tmp(&g)
+  emit(&g, "vu_rsum " + r + "; bool " + ok + " = false;")
+  let lc = value(&g, lo, "Int")
+  let hc = value(&g, hi, "Int")
+  emit(&g, "int64_t " + l0 + " = " + lc.code + ", " + h0 + " = " + hc.code + ";")
+  var hitb = "0"
+  var missb = "0"
+  if mode > 0:
+    let cv = value(&g, cval, sty)
+    var bits = "(int64_t)(" + cv.code + ")"
+    if fl: bits = "vu_ro_fbits(" + cv.code + ")"
+    if mode == 1: missb = bits
+    else: hitb = bits
+  if mode == 2 and fl:
+    # (a pass whose key isn't there adds nothing: x + -0.0 and x - 0.0 are x for every x)
+    if neg: missb = "vu_ro_fbits(0.0)"
+    else: missb = "vu_ro_fbits(-0.0)"
+  let s = var_lv(g, av)
+  var i0 = "0"
+  var f0 = "0.0"
+  if fl: f0 = s
+  else: i0 = s
+  var fls = "false"
+  if fl: fls = "true"
+  var negs = "false"
+  if neg: negs = "true"
+  open(&g, "if (" + l0 + " >= 0 && " + l0 + " <= " + h0 + " && " + h0 + " <= (" + xp.code + ").len) {{")
+  emit(&g, "vu_rsum_init(&" + r + ", " + fls + ", " + negs + ", " + i0 + ", " + f0 + ", " + h0 + " - " + l0 + ");")
+  emit(&g, ok + " = vu_mro_" + mt + "(&" + mp.code + ", (" + xp.code + ").data + " + l0 + ", " + h0 + " - " + l0 + ", {mode}, " + hitb + ", " + missb + ", &" + r + ") && vu_rsum_end(&" + r + ");")
+  close(&g)
+  var res = r + ".ires"
+  if fl: res = r + ".f"
+  emit(&g, "if (" + ok + ") " + s + " = " + res + ";")
+  open(&g, "else {{")
+  var j = orig.len - 1
+  while j >= 0:
+    g.lines.push(orig[j] + "")
+    j -= 1
+  close(&g)
+  close(&g)
+  if g.rep_on:
+    var i = g.reports.len - 1
+    while i >= 0:
+      if g.reports[i].line == n.line:
+        g.reports[i].notes.push("lookups in " + mn.name + " reordered by where they probe, when it's big")
+        break
+      i -= 1
+  return true
+
+# (an unordered loop's bounds, read again: a literal, a variable or a variable's .len)
+fn ro_pure(e: Node) -> Bool:
+  if e.k == "int" or e.k == "name": return true
+  return e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name"
+
+# (a default or a count: a literal, a negated one, or a variable)
+fn ro_lit(e: Node) -> Bool:
+  if e.k == "int" or e.k == "float" or e.k == "name": return true
+  return e.k == "un" and e.op == "-" and e.kids.len == 1 and (e.kids[0].k == "int" or e.kids[0].k == "float")
+
 fn stmt(var g: G, n: Node) -> Bool:
   let k = n.k
   if k == "let": return s_let(&g, n)
@@ -8548,6 +8703,7 @@ fn stmt(var g: G, n: Node) -> Bool:
   if k == "if":
     if n.op == "unordered":
       let m = unordered_sums(g, n)
+      if ro_loop(&g, n, m): return false
       return s_if(&g, m)
     return s_if(&g, n)
   if k == "while":
@@ -21790,6 +21946,80 @@ fn rt_runtime() -> Str:
   s += "    return (p << r) | (p >> ((64 - r) & 63));\n"
   s += "}}\n"
   s += "\n"
+  s += "/* An unordered loop's sum of lookups in a big map, the lookups reordered (codegen's ro_loop,\n"
+  s += "   c4_stmt.vu; the lookups themselves: vu_mro_* in map_ic.c). The terms come in chunks, each in the\n"
+  s += "   order the lookups ran, with (for a Float sum) where each pass's term is, and are added exactly as\n"
+  s += "   the unordered loop adds them (SPEC.md, \"Unordered sums\"): pass t of n into partial t mod 8 while\n"
+  s += "   t < n / 8 * 8, the first partial starting at the sum and the others at -0.0, then the partials\n"
+  s += "   combined as ((p0 + p4) + (p2 + p6)) + ((p1 + p5) + (p3 + p7)) and the last passes added to that in\n"
+  s += "   order. So a Float sum comes out with the same bits. An Int sum is exact in any order, so its terms\n"
+  s += "   are added as they come; what can differ is whether an addition overflows, so it is done only when\n"
+  s += "   none can, in any order: when |s| + the sum of |term| fits in an Int (every partial and every step\n"
+  s += "   of the combining is a sum of some of the terms, and of s); otherwise vu_rsum_end says no and the\n"
+  s += "   loop runs as written (and stops at the overflow it would have stopped at). */\n"
+  s += "typedef struct {{\n"
+  s += "    bool fl, neg, isat;   /* a Float sum; -= (each term subtracted); Int: the sum of |term| overflowed */\n"
+  s += "    int64_t n, nfull, t;  /* passes, passes in the partials (n / 8 * 8), passes added so far */\n"
+  s += "    uint64_t is, ia;      /* Int: the terms' sum (wrapping) and the sum of their |values| */\n"
+  s += "    int64_t i0, ires;     /* Int: the sum before the loop, and after */\n"
+  s += "    double p[8], f;       /* Float: the partials, and the combined sum once the partials are done */\n"
+  s += "    bool merged;\n"
+  s += "}} vu_rsum;\n"
+  s += "static inline int64_t vu_ro_fbits(double d) {{ int64_t b; memcpy(&b, &d, 8); return b; }}\n"
+  s += "static void vu_rsum_init(vu_rsum *r, bool fl, bool neg, int64_t i0, double f0, int64_t n) {{\n"
+  s += "    memset(r, 0, sizeof *r);\n"
+  s += "    r->fl = fl; r->neg = neg; r->n = n; r->nfull = n / 8 * 8; r->i0 = i0;\n"
+  s += "    r->p[0] = f0;\n"
+  s += "    for (int k = 1; k < 8; k++) r->p[k] = -0.0;\n"
+  s += "    r->f = f0;\n"
+  s += "}}\n"
+  s += "static inline double vu_rsum_tree(const double *p) {{ return ((p[0] + p[4]) + (p[2] + p[6])) + ((p[1] + p[5]) + (p[3] + p[7])); }}\n"
+  s += "/* The next cn terms: vals[j] for the pass j of the chunk, or, with pt, vals[cur[pt[j]]++] */\n"
+  s += "static void vu_rsum_chunk(vu_rsum *r, const int64_t *vals, const uint16_t *pt, int64_t *cur, int64_t cn) {{\n"
+  s += "    if (!r->fl) {{\n"
+  s += "        uint64_t s = r->is, a = r->ia;\n"
+  s += "        bool sat = false;\n"
+  s += "        for (int64_t j = 0; j < cn; j++) {{\n"
+  s += "            uint64_t v = (uint64_t)vals[j];\n"
+  s += "            s += v;\n"
+  s += "            uint64_t av = (int64_t)v < 0 ? (uint64_t)0 - v : v;\n"
+  s += "            sat |= __builtin_add_overflow(a, av, &a);\n"
+  s += "        }}\n"
+  s += "        r->is = s; r->ia = a; r->isat |= sat;\n"
+  s += "        r->t += cn;\n"
+  s += "        return;\n"
+  s += "    }}\n"
+  s += "    for (int64_t j = 0; j < cn; j++) {{\n"
+  s += "        double v;\n"
+  s += "        memcpy(&v, pt ? &vals[cur[pt[j]]++] : &vals[j], 8);\n"
+  s += "        int64_t t = r->t + j;\n"
+  s += "        if (t < r->nfull) {{\n"
+  s += "            if (r->neg) r->p[t & 7] = r->p[t & 7] - v; else r->p[t & 7] = r->p[t & 7] + v;\n"
+  s += "        }} else {{\n"
+  s += "            if (!r->merged) {{ r->f = vu_rsum_tree(r->p); r->merged = true; }}\n"
+  s += "            if (r->neg) r->f = r->f - v; else r->f = r->f + v;\n"
+  s += "        }}\n"
+  s += "    }}\n"
+  s += "    r->t += cn;\n"
+  s += "}}\n"
+  s += "/* Whether the sum is done (r->ires or r->f): false when an Int sum might overflow in some order */\n"
+  s += "static bool vu_rsum_end(vu_rsum *r) {{\n"
+  s += "    if (r->t != r->n) return false;\n"
+  s += "    if (r->fl) {{\n"
+  s += "        if (!r->merged) {{ r->f = vu_rsum_tree(r->p); r->merged = true; }}\n"
+  s += "        return true;\n"
+  s += "    }}\n"
+  s += "    uint64_t a0 = r->i0 < 0 ? (uint64_t)0 - (uint64_t)r->i0 : (uint64_t)r->i0, a;\n"
+  s += "    if (r->isat || __builtin_add_overflow(a0, r->ia, &a) || a > (uint64_t)INT64_MAX) {{\n"
+  s += "#ifdef VU_RO_TRACE\n"
+  s += "        fprintf(stderr, \"vu_rsum: an Int sum that might overflow: as written\\n\");\n"
+  s += "#endif\n"
+  s += "        return false;\n"
+  s += "    }}\n"
+  s += "    r->ires = (int64_t)(r->neg ? (uint64_t)r->i0 - r->is : (uint64_t)r->i0 + r->is);\n"
+  s += "    return true;\n"
+  s += "}}\n"
+  s += "\n"
   s += "/* Str keys of maps: a keyed multiply-mix in the style of wyhash, a few multiplications for a short\n"
   s += "   key (SipHash is about 80 instructions). Both operands of every multiplication carry a part of the\n"
   s += "   per-run secret key, so no input zeroes one of them without knowing it. It isn't a cryptographic\n"
@@ -34050,6 +34280,155 @@ fn map_code_ic(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "static inline {vc} vu_mgetorp_{m}(const {m} *m, const {kc} *k, {vc} d) {{\n"
   s += "    const {vc} *vp = vu_mfindvp_{m}(m, k);\n"
   s += "    return vp ? *vp : d;\n"
+  s += "}}\n"
+  s += "\n"
+  s += "/* ---- An unordered loop's lookups, reordered (codegen's ro_loop, c4_stmt.vu; the sum they feed:\n"
+  s += "   vu_rsum in runtime.c). `unordered for i in a..b: s += m.get(xs[i], d)` (or m[xs[i]], or `if xs[i]\n"
+  s += "   in m: s += c`) says the order of the passes' terms doesn't matter beyond the fixed order of the\n"
+  s += "   unordered sum, and the lookups change nothing. In a table far bigger than the caches, looking the\n"
+  s += "   keys up in their list's order reads it at random: a miss (and a page walk) for almost every\n"
+  s += "   probe. So the keys are first partitioned by the region of the table their probe starts in (one\n"
+  s += "   counting pass and one scatter, as a radix sort's pass, by the top bits of the bucket: 2^pb parts\n"
+  s += "   of about 512 KB of table each), then looked up part by part, each part's probes landing in a\n"
+  s += "   region that stays in cache, and the next probe's start fetched 16 ahead. The terms are left in\n"
+  s += "   that order with each pass's part, and vu_rsum puts them back in pass order for a Float sum. The\n"
+  s += "   keys are taken in chunks of half the table's buckets (at least 2^20), so the memory added is at\n"
+  s += "   most about half of the table's. Measured: bench/reorder/NOTES.md. */\n"
+  s += "#ifndef VU_RO_BYTES\n"
+  s += "#define VU_RO_BYTES (128 << 20)\n"
+  s += "#endif\n"
+  s += "#ifndef VU_RO_PART\n"
+  s += "#define VU_RO_PART 19\n"
+  s += "#endif\n"
+  s += "static inline uint64_t vu_mro_bytes_{m}(const {m} *m) {{\n"
+  s += "    if (m->dmode & 1) return (uint64_t)m->nidx * (uint64_t)m->dstep;\n"
+  s += "    return (uint64_t)m->nidx * sizeof(ME_{m});\n"
+  s += "}}\n"
+  s += "/* How n lookups run: 0 as the loop is written (a table under VU_PF_BYTES, mostly in cache); 1 in\n"
+  s += "   order, each probe's start fetched 16 ahead (a table under VU_RO_BYTES, or fewer lookups than half\n"
+  s += "   its buckets: then most parts would get too few probes to share a line); else the number of bits\n"
+  s += "   the keys are partitioned by */\n"
+  s += "static inline int vu_mro_plan_{m}(const {m} *m, int64_t n) {{\n"
+  s += "    if (sizeof({kc}) != 8 || sizeof({vc}) != 8 || m->nidx < 8) return 0;\n"
+  s += "    uint64_t b = vu_mro_bytes_{m}(m);\n"
+  s += "    if (b < (uint64_t)VU_PF_BYTES || n < 64) return 0;\n"
+  s += "    if (b < (uint64_t)VU_RO_BYTES || n < m->nidx / 2) return 1;\n"
+  s += "    int pb = 63 - __builtin_clzll(b) - VU_RO_PART;\n"
+  s += "    return pb < 2 ? 2 : pb > 11 ? 11 : pb;\n"
+  s += "}}\n"
+  s += "/* (the part of k's probe, of 2^pb; a dense map's keys outside its range go in a part after those) */\n"
+  s += "static inline int64_t vu_mro_part_{m}(const {m} *m, {kc} k, int sh) {{\n"
+  s += "    if (m->dmode & 1) {{\n"
+  s += "        uint64_t o = (uint64_t)(int64_t)k - (uint64_t)m->dbase;\n"
+  s += "        return o < (uint64_t)m->nidx ? (int64_t)(o >> sh) : ((int64_t)((uint64_t)(m->nidx - 1) >> sh) + 1);\n"
+  s += "    }}\n"
+  s += "    return (int64_t)((vu_mhash_{m}(m, &k) & (uint64_t)(m->nidx - 1)) >> sh);\n"
+  s += "}}\n"
+  s += "static inline void vu_mro_pf_{m}(const {m} *m, {kc} k) {{\n"
+  s += "    if (m->dmode & 1) {{\n"
+  s += "        uint64_t o = (uint64_t)(int64_t)k - (uint64_t)m->dbase;\n"
+  s += "        if (o < (uint64_t)m->nidx) {{ __builtin_prefetch(&m->bits[2 * (o >> 6)]); __builtin_prefetch(m->dval + o * (uint64_t)m->dstep); }}\n"
+  s += "        return;\n"
+  s += "    }}\n"
+  s += "    uint64_t pos = vu_mhash_{m}(m, &k) & (uint64_t)(m->nidx - 1);\n"
+  s += "    __builtin_prefetch(m->ctrl + pos);\n"
+  s += "    __builtin_prefetch(&m->ents[pos]);\n"
+  s += "}}\n"
+  s += "/* (vu_mfindv's lookup, a copy of its own, so that vu_mfindv's callers stay as they were: clang\n"
+  s += "   inlines it by how many there are) */\n"
+  s += "static inline const {vc} *vu_mro_find_{m}(const {m} *m, {kc} k) {{\n"
+  s += "    if (m->dmode & 1) {{\n"
+  s += "        uint64_t o = (uint64_t)(int64_t)k - (uint64_t)m->dbase;\n"
+  s += "        return o < (uint64_t)m->nidx && vu_mdhas_{m}(m, o) ? vu_mdv_{m}(m, o) : NULL;\n"
+  s += "    }}\n"
+  s += "    uint64_t h = vu_mhash_{m}(m, &k);\n"
+  s += "    uint64_t mask = (uint64_t)m->nidx - 1, pos = h & mask, stride = 0;\n"
+  s += "    uint8_t tag = (uint8_t)(h >> 57);\n"
+  s += "    for (;;) {{\n"
+  s += "        uint64_t g = vu_mg_load(m->ctrl + pos);\n"
+  s += "        for (uint64_t t = vu_mg_match(g, tag); t; t &= t - 1) {{\n"
+  s += "            uint64_t i = (pos + vu_mg_first(t)) & mask;\n"
+  s += "            if (m->ents[i].key == k) return &m->ents[i].val;\n"
+  s += "        }}\n"
+  s += "        if (vu_mg_empty(g)) return NULL;\n"
+  s += "        stride += 8;\n"
+  s += "        pos = (pos + stride) & mask;\n"
+  s += "    }}\n"
+  s += "}}\n"
+  s += "/* (the lookups of the cn keys at ks, in that order, the next probe's start fetched 16 ahead: each\n"
+  s += "   pass's term into out, or, without out, added into an Int sum's *s and *a, as vu_rsum_chunk does;\n"
+  s += "   false at a missing key with mode 0) */\n"
+  s += "static inline __attribute__((always_inline)) bool vu_mro_probe_{m}(const {m} *m, const {kc} *ks, int64_t cn, int mode, int64_t hitb, int64_t missb, int64_t *out, uint64_t *s, uint64_t *a, bool *sat) {{\n"
+  s += "    uint64_t s1 = *s, a1 = *a;\n"
+  s += "    bool sat1 = false;\n"
+  s += "    for (int64_t j = 0; j < cn; j++) {{\n"
+  s += "        {kc} k = ks[j];\n"
+  s += "        if (j + 16 < cn) vu_mro_pf_{m}(m, ks[j + 16]);\n"
+  s += "        const {vc} *vp = vu_mro_find_{m}(m, k);\n"
+  s += "        int64_t b = 0;\n"
+  s += "        if (vp) {{ if (mode == 2) b = hitb; else memcpy(&b, vp, sizeof({vc}) < 8 ? sizeof({vc}) : 8); }}\n"
+  s += "        else if (mode == 0) return false;\n"
+  s += "        else b = missb;\n"
+  s += "        if (out) out[j] = b;\n"
+  s += "        else {{\n"
+  s += "            s1 += (uint64_t)b;\n"
+  s += "            uint64_t ab = b < 0 ? (uint64_t)0 - (uint64_t)b : (uint64_t)b;\n"
+  s += "            sat1 |= __builtin_add_overflow(a1, ab, &a1);\n"
+  s += "        }}\n"
+  s += "    }}\n"
+  s += "    *s = s1; *a = a1; *sat |= sat1;\n"
+  s += "    return true;\n"
+  s += "}}\n"
+  s += "/* Whether the n lookups of keys ks were made and their terms added into r. A pass's term is the\n"
+  s += "   value found (mode 0: m[k], and false when a key is missing, so the loop runs as written and stops\n"
+  s += "   where it would; mode 1: m.get(k, d), with d's bits in missb), or hitb when the key is there and\n"
+  s += "   missb when not (mode 2: `if k in m: s += c`). false also when the plan says no, or memory runs out. */\n"
+  s += "__attribute__((noinline)) static bool vu_mro_{m}(const {m} *m0, const {kc} *ks, int64_t n, int mode, int64_t hitb, int64_t missb, vu_rsum *r) {{\n"
+  s += "    /* (a copy of the header: the stores into buf could otherwise be into m's fields, as far as the C\n"
+  s += "       compiler knows, and it read them again after each one: 35 more instructions a lookup) */\n"
+  s += "    const {m} mh = *m0, *m = &mh;\n"
+  s += "    int plan = vu_mro_plan_{m}(m, n);\n"
+  s += "#ifdef VU_RO_TRACE\n"
+  s += "    fprintf(stderr, \"vu_mro: %lld lookups, %llu bytes of table, plan %d\\n\", (long long)n, (unsigned long long)vu_mro_bytes_{m}(m), plan);\n"
+  s += "#endif\n"
+  s += "    if (plan == 0) return false;\n"
+  s += "    int pb = plan == 1 ? 0 : plan;\n"
+  s += "    int lg = 64 - __builtin_clzll((uint64_t)m->nidx - 1);\n"
+  s += "    int sh = lg > pb ? lg - pb : 0;\n"
+  s += "    int64_t np = (int64_t)((uint64_t)(m->nidx - 1) >> sh) + 2;   /* (parts, with a dense map's misses' part) */\n"
+  s += "    /* (chunks: in order, a Float sum's terms 8192 at a time, which stay in cache, and an Int sum's\n"
+  s += "       all at once; partitioned, half the table's buckets at a time) */\n"
+  s += "    int64_t ch = plan == 1 ? (r->fl ? 8192 : n) : (m->nidx / 2 < ((int64_t)1 << 20) ? ((int64_t)1 << 20) : m->nidx / 2 / 8 * 8);\n"
+  s += "    if (ch > n) ch = n;\n"
+  s += "    int64_t *buf = plan > 1 || r->fl ? (int64_t *)malloc((size_t)ch * sizeof(int64_t)) : NULL;\n"
+  s += "    uint16_t *pt = plan == 1 ? NULL : (uint16_t *)malloc((size_t)ch * sizeof(uint16_t));\n"
+  s += "    int64_t *cnt = (int64_t *)malloc((size_t)(np + 1) * sizeof(int64_t)), *cur = (int64_t *)malloc((size_t)(np + 1) * sizeof(int64_t));\n"
+  s += "    bool ok = (buf || !(plan > 1 || r->fl)) && cnt && cur && (plan == 1 || pt);\n"
+  s += "    uint64_t is = 0, ia = 0;\n"
+  s += "    bool sat = false;\n"
+  s += "    for (int64_t c0 = 0; ok && c0 < n; c0 += ch) {{\n"
+  s += "        int64_t cn = n - c0 < ch ? n - c0 : ch;\n"
+  s += "        const {kc} *kc = ks + c0;\n"
+  s += "        if (plan > 1) {{\n"
+  s += "            memset(cnt, 0, (size_t)(np + 1) * sizeof(int64_t));\n"
+  s += "            for (int64_t j = 0; j < cn; j++) {{ int64_t p = vu_mro_part_{m}(m, kc[j], sh); pt[j] = (uint16_t)p; cnt[p + 1]++; }}\n"
+  s += "            for (int64_t p = 0; p < np; p++) cnt[p + 1] += cnt[p];\n"
+  s += "            memcpy(cur, cnt, (size_t)(np + 1) * sizeof(int64_t));\n"
+  s += "            for (int64_t j = 0; j < cn; j++) buf[cnt[pt[j]]++] = (int64_t)kc[j];\n"
+  s += "        }}\n"
+  s += "        /* (an Int sum takes its terms as they come; a Float sum's go into buf, for vu_rsum to put\n"
+  s += "           back in pass order) */\n"
+  s += "        const {kc} *src = plan > 1 ? (const {kc} *)(const void *)buf : kc;\n"
+  s += "        if (r->fl) ok = vu_mro_probe_{m}(m, src, cn, mode, hitb, missb, buf, &is, &ia, &sat);\n"
+  s += "        else ok = vu_mro_probe_{m}(m, src, cn, mode, hitb, missb, NULL, &is, &ia, &sat);\n"
+  s += "        if (ok && r->fl) vu_rsum_chunk(r, buf, plan > 1 ? pt : NULL, cur, cn);\n"
+  s += "    }}\n"
+  s += "    if (!r->fl) {{ r->is = is; r->ia = ia; r->isat = sat; r->t = ok ? n : 0; }}\n"
+  s += "    free(buf); free(pt); free(cnt); free(cur);\n"
+  s += "#ifdef VU_RO_TRACE\n"
+  s += "    fprintf(stderr, \"vu_mro: lookups %s\\n\", ok ? \"made\" : \"not made\");\n"
+  s += "#endif\n"
+  s += "    return ok;\n"
   s += "}}\n"
   return s
 

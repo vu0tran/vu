@@ -1,0 +1,18 @@
+# attack: an unordered loop of lookups in a big map (300,000 keys, 8 MB) whose range runs one past the end of the key list (lo..keys.len + 1): the reordered lookups aren't tried (the range isn't inside the list), and the loop as written stops at its last pass with the index message
+# expect: panic index 300000 out of bounds for a list of length 300000
+fn total(m: {Int: Int}, keys: [Int], hi: Int) -> Int:
+    var s = 0
+    unordered for i in 0..hi:
+        s += m.get(keys[i], 0)
+    return s
+
+fn main():
+    var m: {Int: Int} = {}
+    var keys: [Int] = []
+    var x = 5
+    for i in 0..300000:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        keys.push(x >> 20)
+        m[x >> 20] = i
+    print("{total(m, keys, keys.len)}")
+    print("{total(m, keys, keys.len + 1)}")

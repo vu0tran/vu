@@ -1,0 +1,60 @@
+# attack: special values through a reordered Float sum (a 300,000-key {Int: Float} map, 8 MB: looked up in order, the terms put through the unordered loop's partials): ranges of 64 to 2000 passes with tails of 0 to 7, normal values; one inf; inf and -inf (nan); a nan; +-1e308 alternating on each pass (0 in order, but each partial gets one sign, so the partials are inf and -inf and the sum nan, as the loop as written gives); subnormals; -0.0 terms from -0.0 and from 0.0; and -= with a missing key's default -0.0; each against the loop with the key bound first and a Python model
+# expect: output 49850.1 inf nan nan nan 4.94e-322 -0 0 -9989.5 -1.25 | true true true true true true true true true true
+fn sum_get(m: {Int: Float}, keys: [Int], lo: Int, hi: Int, s0: Float) -> Float:
+    var s = s0
+    unordered for i in lo..hi:
+        s += m.get(keys[i], 0.0)
+    return s
+
+fn sum_plain(m: {Int: Float}, keys: [Int], lo: Int, hi: Int, s0: Float) -> Float:
+    var s = s0
+    unordered for i in lo..hi:
+        let k = keys[i]
+        s += m.get(k, 0.0)
+    return s
+
+fn sub_get(m: {Int: Float}, keys: [Int], lo: Int, hi: Int, s0: Float) -> Float:
+    var s = s0
+    unordered for i in lo..hi:
+        s -= m.get(keys[i], -0.0)
+    return s
+
+fn sub_plain(m: {Int: Float}, keys: [Int], lo: Int, hi: Int, s0: Float) -> Float:
+    var s = s0
+    unordered for i in lo..hi:
+        let k = keys[i]
+        s -= m.get(k, -0.0)
+    return s
+
+fn main():
+    var m: {Int: Float} = {}
+    var keys: [Int] = []
+    var x = 2024
+    let inf = 1e308 * 10.0
+    for i in 0..300000:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        let k = x >> 20
+        keys.push(k)
+        var v = float(i % 1000) * 0.1
+        if i == 1000: v = inf
+        if i == 2000: v = -inf
+        if i == 3000: v = inf - inf
+        if i >= 4000 and i < 4100:
+            v = 1e308
+            if i % 2 == 1: v = -1e308
+        if i >= 6000 and i < 6100: v = 5e-324
+        if i >= 7000 and i < 7100: v = -0.0
+        m[k] = v
+    # (a key that isn't there: its default)
+    keys[8005] = -1
+    let r = [0, 999, 500, 1500, 500, 2500, 2500, 3500, 4000, 4100, 6000, 6100, 7000, 7100, 7000, 7064]
+    let s0 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.0, 0.0]
+    var out = ""
+    var same = ""
+    for j in 0..8:
+        let v = sum_get(m, keys, r[2 * j], r[2 * j + 1], s0[j])
+        out += "{v} "
+        same += " {"{v}" == "{sum_plain(m, keys, r[2 * j], r[2 * j + 1], s0[j])}"}"
+    let w = sub_get(m, keys, 7900, 8100, 0.0)
+    let w2 = sub_get(m, keys, 7000, 7100, -1.25)
+    print(out + "{w} {w2} |" + same + " {"{w}" == "{sub_plain(m, keys, 7900, 8100, 0.0)}"} {"{w2}" == "{sub_plain(m, keys, 7000, 7100, -1.25)}"}")

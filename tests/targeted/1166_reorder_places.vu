@@ -1,0 +1,76 @@
+# attack: reordered lookups (a 300,000-key map, 8 MB: fetched ahead) in other places: the sum a `var` parameter, the loop inside another loop (three times), inside `par for` (four slices of the keys, each its own sum, the map shared), in a task with its own map; and shapes that stay as written: two statements, a key computed from the element, the map a struct's field, an index past the end on the last pass (hi = keys.len + 1 stops the program, tested in 1167)
+# expect: output 89999700000 269999100000 89999700000 89999700000 89999700000 89999700000 | 4 89999700000
+type Box:
+    m: {Int: Int}
+
+fn add_into(m: {Int: Int}, keys: [Int], var s: Int):
+    unordered for i in 0..keys.len:
+        s += m.get(keys[i], 0)
+
+fn two_stmts(m: {Int: Int}, keys: [Int]) -> Int:
+    var s = 0
+    var t = 0
+    unordered for i in 0..keys.len:
+        s += m.get(keys[i], 0)
+        t += 1
+    return s + t * 0
+
+fn computed(m: {Int: Int}, keys: [Int]) -> Int:
+    var s = 0
+    unordered for i in 0..keys.len:
+        s += m.get(keys[i] + 0, 2)
+    return s
+
+fn field(b: Box, keys: [Int]) -> Int:
+    var s = 0
+    unordered for i in 0..keys.len:
+        s += b.m.get(keys[i], 0)
+    return s
+
+fn slice(m: {Int: Int}, keys: [Int], lo: Int, hi: Int) -> Int:
+    var s = 0
+    unordered for i in lo..hi:
+        s += m.get(keys[i], 0)
+    return s
+
+fn build(n: Int) -> {Int: Int}:
+    var m: {Int: Int} = {}
+    var x = 4242
+    for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        m[x >> 20] = i * 2
+    return m
+
+fn keys_of(n: Int) -> [Int]:
+    var keys: [Int] = []
+    var x = 4242
+    for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        keys.push(x >> 20)
+    return keys
+
+fn work(own out: Chan[Int]):
+    let m = build(300000)
+    let keys = keys_of(300000)
+    out.send(slice(m, keys, 0, keys.len))
+
+fn main():
+    let m = build(300000)
+    let keys = keys_of(300000)
+    var a = 0
+    add_into(m, keys, &a)
+    var r = 0
+    for _ in 0..3:
+        unordered for i in 0..keys.len:
+            r += m.get(keys[i], 0)
+    var parts = [0] * 4
+    let q = keys.len / 4
+    par for t in 0..4:
+        parts[t] = slice(m, keys, t * q, t * q + q)
+    var ps = 0
+    for p in parts: ps += p
+    let b = Box(build(300000))
+    let c: Chan[Int] = chan(1)
+    spawn work(c)
+    let w = c.recv() else -1
+    print("{a} {r} {ps} {two_stmts(m, keys)} {computed(m, keys)} {field(b, keys)} | {parts.len} {w}")

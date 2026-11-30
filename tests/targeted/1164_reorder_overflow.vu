@@ -1,0 +1,17 @@
+# attack: an unordered Int sum of lookups (a 300,000-key map, 8 MB: fetched ahead in order) that overflows as written (terms of 2^60: partial 0 passes Int max at its 8th term): the reordered sum can't tell where, gives up, and the loop runs as written and stops with its message
+# expect: panic integer overflow
+fn total(m: {Int: Int}, keys: [Int]) -> Int:
+    var s = 0
+    unordered for i in 0..keys.len:
+        s += m.get(keys[i], 0)
+    return s
+
+fn main():
+    var m: {Int: Int} = {}
+    var keys: [Int] = []
+    var x = 31
+    for i in 0..300000:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        keys.push(x >> 20)
+        m[x >> 20] = 1 << 60
+    print("{total(m, keys)}")

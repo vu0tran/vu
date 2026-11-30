@@ -1,0 +1,75 @@
+# attack: unordered Int sums of lookups in a 4.2M-key map (a 128 MB table: the keys partitioned by where they probe, ro_loop) against the same loops written so they aren't reordered (the key bound first): m.get(k, d) with a negative default and a start that isn't 0, ranges from 0 and not (passes not a multiple of 8), m[k] with every key there and -=, `if k in m: c += 2`, then the same map with fewer lookups (fetched ahead in order), 63 lookups and an empty range (as written), and a backwards range
+# expect: output -3885009449993 -3884995749987 -5459996720244 4200000 -246175224993 -159998598 7 7 true true true true
+fn sum_get(m: {Int: Int}, keys: [Int], lo: Int, hi: Int) -> Int:
+    var s = 7
+    unordered for i in lo..hi:
+        s += m.get(keys[i], -3)
+    return s
+
+fn sum_get_plain(m: {Int: Int}, keys: [Int], lo: Int, hi: Int) -> Int:
+    var s = 7
+    unordered for i in lo..hi:
+        let k = keys[i]
+        s += m.get(k, -3)
+    return s
+
+fn sub_all(m: {Int: Int}, keys: [Int]) -> Int:
+    var s = 0
+    unordered for i in 0..keys.len:
+        s -= m[keys[i]]
+    return s
+
+fn sub_all_plain(m: {Int: Int}, keys: [Int]) -> Int:
+    var s = 0
+    unordered for i in 0..keys.len:
+        let k = keys[i]
+        s -= m[k]
+    return s
+
+fn count_in(m: {Int: Int}, keys: [Int]) -> Int:
+    var c = 0
+    unordered for i in 0..keys.len:
+        if keys[i] in m: c += 2
+    return c
+
+fn count_in_plain(m: {Int: Int}, keys: [Int]) -> Int:
+    var c = 0
+    unordered for i in 0..keys.len:
+        let k = keys[i]
+        if k in m: c += 2
+    return c
+
+fn main():
+    let n = 4200000
+    var m: {Int: Int} = {}
+    var x = 12345
+    for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        m[x >> 20] = i * 3 - 5000000
+    # half of them in the map (the first keys again), half not
+    var keys: [Int] = []
+    var y = 12345
+    for i in 0..n:
+        if i % 2 == 0:
+            y = y *% 6364136223846793005 +% 1442695040888963407
+            keys.push(y >> 20)
+        else:
+            x = x *% 6364136223846793005 +% 1442695040888963407
+            keys.push(x >> 20)
+    # every one in the map
+    var hits: [Int] = []
+    var z = 12345
+    for i in 0..n:
+        z = z *% 6364136223846793005 +% 1442695040888963407
+        hits.push(z >> 20)
+    let a = sum_get(m, keys, 0, keys.len)
+    let b = sum_get(m, keys, 5, keys.len - 3)
+    let c = sub_all(m, hits)
+    let d = count_in(m, keys)
+    let e = sum_get(m, keys, 1000, 101000)
+    let f = sum_get(m, keys, 0, 63)
+    let g = sum_get(m, keys, 10, 10)
+    let h = sum_get(m, keys, 50, 20)
+    let same = a == sum_get_plain(m, keys, 0, keys.len) and b == sum_get_plain(m, keys, 5, keys.len - 3)
+    let same2 = e == sum_get_plain(m, keys, 1000, 101000) and f == sum_get_plain(m, keys, 0, 63)
+    print("{a} {b} {c} {d} {e} {f} {g} {h} {same} {same2} {c == sub_all_plain(m, hits)} {d == count_in_plain(m, keys)}")

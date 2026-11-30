@@ -1,0 +1,10 @@
+# attack: a reorderable unordered loop whose range ends at a Float: the error is the loop as written's (round 1: the reordered lookups read the bound as an Int first and reported "expected Int, found Float")
+# expect: reject can't apply '-' to Float and Int
+fn main():
+  var m: {Int: Int} = {}
+  let keys = [1, 2]
+  var s = 0
+  let hi = 2.5
+  unordered for i in 0..hi:
+    s += m.get(keys[i], 1)
+  print("{s}")
