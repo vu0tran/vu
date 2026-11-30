@@ -124,6 +124,13 @@ out2=$($VU check --checks targeted/1085_prefetch_changed.vu 2>&1)
 [ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'lookups in . fetched 16 keys ahead')" -eq 4 ] && ! echo "$out2" | grep -q "fetched"
 check "check --checks: names the loops whose map lookups are fetched ahead (none that change the map)" $? "rc=$rc out=[$out] out2=[$out2]"
 
+# --checks says which loops fetch their gathers ahead (gpf_plan, c4_stmt.vu): in 1125, the scatter,
+# the loop that rewrites idx's elements and the one that replaces inner lists; not the loops that
+# replace xs, push to xs or an inner list, pop idx or hand the lists' struct to a function
+out=$($VU check --checks targeted/1125_gather_changed.vu 2>&1); rc=$?
+[ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'reads of xs\[...\] fetched 64 passes ahead')" -eq 2 ] && [ "$(echo "$out" | grep -c 'lists in adj fetched')" -eq 1 ] && [ "$(echo "$out" | grep -c 'passes ahead')" -eq 3 ]
+check "check --checks: names the loops whose gathers are fetched ahead (none whose lists change whole)" $? "rc=$rc out=[$out]"
+
 # --checks says which loops run their tree searches 16 at a time (tree_loop, c4_stmt.vu)
 out=$($VU check --checks targeted/1087_tree_interleave.vu 2>&1); rc=$?
 out2=$($VU check --checks targeted/1090_tree_plain_loops.vu 2>&1)

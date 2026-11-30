@@ -1,0 +1,63 @@
+# attack: gathers whose lists change in the loop: xs[idx[i]] += 1 (a scatter, fetched ahead), idx's later elements rewritten in the body after the prefetch already read them, xs replaced by another list partway (not fetched ahead: xs is named whole), xs grown with push, idx shrunk with pop, inner lists of a list of lists replaced (adj[v] = [...], fetched ahead: the headers are read as they are on each pass) and pushed to, and lists in a struct passed whole to a function in the body
+# expect: output 600000 99239 95933 600010 2000 6873 32 1949 7
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+type Box:
+  xs: [Int]
+  idx: [Int]
+
+fn peek(b: Box, i: Int) -> Int:
+  return b.xs[i % b.xs.len]
+
+fn main():
+  let n = 600000
+  var xs: [Int] = []
+  var idx: [Int] = []
+  var x = 23
+  for i in 0..n:
+    x = lcg(x)
+    xs.push(0)
+    idx.push(((x >> 33) % n + n) % n)
+  for i in 0..n: xs[idx[i]] += 1
+  var tot = 0
+  for v in xs: tot += v
+  var s1 = 0
+  for i in 0..n - 1:
+    s1 += xs[idx[i]] * (i % 3)
+    idx[i + 1] = (idx[i + 1] + 7) % n
+  s1 = s1 % 100003
+  var other: [Int] = []
+  for i in 0..n: other.push(i % 5)
+  var s2 = 0
+  for i in 0..n:
+    if i == 1000: xs = [3] * n
+    s2 += xs[idx[i]] * 2
+  s2 = s2 % 100003
+  for i in 0..10: xs.push(idx[i])
+  var grown = xs.len
+  var cnt = 0
+  for i in 0..2000:
+    if xs[idx[i]] > 2: cnt += 1
+    if i % 2 == 0: idx.pop()
+  var adj: [[Int]] = []
+  for i in 0..5000:
+    x = lcg(x)
+    adj.push([((x >> 33) % 5000 + 5000) % 5000, i])
+  var fr: [Int] = []
+  for i in 0..3000:
+    x = lcg(x)
+    fr.push(((x >> 33) % 5000 + 5000) % 5000)
+  var s3 = 0
+  for v in fr:
+    for w in adj[v]: s3 += w % 3
+    adj[(v + 1) % 5000] = [1, 2, 3]
+  var s4 = 0
+  for v in fr:
+    for w in adj[v]: s4 += w % 3
+    adj[v].push(v)
+  var b = Box(other, idx)
+  var s5 = 0
+  for i in 0..3000:
+    s5 += b.xs[b.idx[i]] + peek(b, i)
+  print("{tot} {s1} {s2} {grown} {cnt} {s3} {s4 % 100} {s5 % 10007} {fr.len % 41}")

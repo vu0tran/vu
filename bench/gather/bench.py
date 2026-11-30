@@ -12,7 +12,8 @@ rs = {'g1': ('g1_rs', {}), 'g1h': ('g1_rs', {'G1H': '1'}), 'g2': ('g2_rs', {}), 
 variants = os.environ.get('VARIANTS', 'main,vu,rs').split(',')
 names = []
 for v in variants:
-    if v == 'rs': names.append((rs[prog][0], rs[prog][1]))
+    if v == 'rs':
+        if prog in rs: names.append((rs[prog][0], rs[prog][1]))
     else: names.append((prog + '_' + v, {}))
 names = [(n, e) for n, e in names if os.path.exists('out/' + n)]
 res = {n: {'loop': [], 'wall': [], 'ins': [], 'out': set()} for n, _ in names}

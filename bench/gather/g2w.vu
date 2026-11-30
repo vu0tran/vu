@@ -1,0 +1,31 @@
+# items[ids[i]].f over wide structs (a Str and 14 Ints, 128 bytes, kept whole): N items (default 2M)
+# read through N random ids, REPS times (default 3), summing two fields 64 bytes apart (two lines an
+# element). The loop's time goes to stderr. (For the distance against the element's size.)
+type Wide:
+    name: Str
+    a, b, c, d, e, f, g: Int
+    h, i, j, k, l, m, o: Int
+
+fn total(ws: [Wide], ids: [Int]) -> Int:
+    var s = 0
+    for q in ids:
+        s +%= ws[q].a +% ws[q].o
+    return s
+
+fn main(os: Os):
+    var n = 2000000
+    if os.env("N") != "": n = int(os.env("N")) else 2000000
+    var reps = 3
+    if os.env("REPS") != "": reps = int(os.env("REPS")) else 3
+    var ws: [Wide] = []
+    var ids: [Int] = []
+    var x = 12345
+    for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        ws.push(Wide("", x >> 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, x >> 50))
+        ids.push(((x >> 33) % n + n) % n)
+    let t0 = os.clock()
+    var s = 0
+    for _ in 0..reps: s +%= total(ws, ids)
+    eprint("lookup loop {os.clock() - t0:.3} s")
+    print("{s}")

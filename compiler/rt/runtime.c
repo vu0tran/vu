@@ -885,7 +885,7 @@ static void vu_bits_free(vu_bits *b) { free(b->data); b->data = NULL; }
 /* (a function of its own: written inline, the loop in the body made a small graph's search 18% slower
    with the prefetches off, bench/gather/NOTES.md; inner lists of Ints, whose header is vu_gpf_hdr) */
 typedef struct { const int64_t *data; int64_t len, cap; } vu_gpf_hdr;
-static inline __attribute__((noinline)) void vu_gpf_l3(const void *ls, int64_t n, uint64_t j, const void *z, int sh, size_t sz) {
+static __attribute__((noinline, unused)) void vu_gpf_l3(const void *ls, int64_t n, uint64_t j, const void *z, int sh, size_t sz) {
     if (j >= (uint64_t)n) return;
     const vu_gpf_hdr *h = (const vu_gpf_hdr *)ls + j;
     int64_t m = h->len < 8 ? h->len : 8;

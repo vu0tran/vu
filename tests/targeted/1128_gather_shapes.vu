@@ -1,0 +1,99 @@
+# attack: gathers fetched ahead over every element type and place the C must get right: a generic function's [T] read through ids (T Int, then Str), [Int?] and [Float] and [Byte] elements, a list of lists in a struct field read through a var parameter (g.adj[v], the inner loop `for var`), lists of lists of Strs and of structs the struct-of-arrays rewrite splits (inner lists that aren't lists of Ints: two stages, no third), ys[i].inner.f (a nested field: not an index form, read as written), an explicit `let j = idx[i]` and `let e = es[i]` with e.dst, and an index list given as a var parameter
+# expect: output 3008742 100 n1 600000 300000 300377 3596554 300 1800000 800000 180668 3008742
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn pick[T](xs: [T], ids: [Int]) -> [T]:
+  var out: [T] = []
+  for k in ids: out.push(xs[k])
+  return out
+
+type Graph:
+  name: Str
+  adj: [[Int]]
+
+type Edge:
+  src: Int
+  dst: Int
+
+type Inner:
+  f: Int
+
+type Outer:
+  inner: Inner
+  tag: Str
+
+fn walk(var g: Graph, fr: [Int]) -> Int:
+  var s = 0
+  for v in fr:
+    for var w in g.adj[v]:
+      s += w % 7
+      w += 1
+  return s
+
+fn sum_by(var ids: [Int], xs: [Int]) -> Int:
+  var s = 0
+  for i in 0..ids.len:
+    let j = ids[i]
+    s += xs[j]
+  return s
+
+fn main():
+  let n = 600000
+  var xs: [Int] = []
+  var ids: [Int] = []
+  var names: [Str] = []
+  var opts: [Int?] = []
+  var fls: [Float] = []
+  var bs: [Byte] = []
+  var x = 31
+  for i in 0..n:
+    x = lcg(x)
+    xs.push((x >> 20) % 10 + 5)
+    ids.push(((x >> 33) % n + n) % n)
+    opts.push(nil)
+    fls.push(0.5)
+    bs.push(byte(i % 256))
+  for i in 0..20: names.push("n{i}")
+  var nids: [Int] = []
+  for i in 0..100: nids.push(i * 7 % 20)
+  let picked = pick(xs, ids)
+  var ps = 0
+  for v in picked: ps += v
+  let pn = pick(names, nids)
+  var on = 0
+  for k in ids:
+    if opts[k] == nil: on += 1
+  var fs = 0.0
+  for k in ids: fs += fls[k]
+  var bsum = 0
+  for k in ids: bsum += int(bs[k]) % 2
+  var adj: [[Int]] = []
+  for i in 0..n:
+    x = lcg(x)
+    adj.push([((x >> 33) % n + n) % n, i])
+  var g = Graph("g", adj)
+  let ws = walk(&g, ids)
+  var sadj: [[Str]] = []
+  for i in 0..5000: sadj.push(["a", "bc"])
+  var slen = 0
+  for k in nids:
+    for s in sadj[k]: slen += s.len
+  var eadj: [[Edge]] = []
+  for i in 0..5000: eadj.push([Edge(i, i + 1), Edge(i, i + 2)])
+  var kids: [Int] = []
+  for k in ids: kids.push(k % 5000)
+  var ecnt = 0
+  for k in kids:
+    for e in eadj[k]: ecnt += e.dst - e.src
+  var outs: [Outer] = []
+  for i in 0..n: outs.push(Outer(Inner(i % 3), ""))
+  var os2 = 0
+  for i in 0..n: os2 += xs[outs[i].inner.f]
+  var es: [Edge] = []
+  for i in 0..n: es.push(Edge(i, ids[i]))
+  var e2 = 0
+  for i in 0..n:
+    let e = es[i]
+    e2 += xs[e.dst] % 2
+  print("{ps} {pn.len} {pn[3]} {on} {fs} {bsum} {ws} {slen} {ecnt} {os2} {e2} {sum_by(&ids, xs)}")
