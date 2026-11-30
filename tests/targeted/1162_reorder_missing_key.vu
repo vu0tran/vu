@@ -1,4 +1,4 @@
-# attack: m[k] in an unordered loop over a 4.2M-key map (partitioned) where one key, at pass 3,000,001 of 4.2M, isn't in the map: the reordered lookups find it in another order, give up, and the loop runs as written, so the program stops with the plain loop's message (and the sum before it, printed, is the plain loop's)
+# attack: m[k] in an unordered loop over a 4.2M-key map (128 MB: in order, and partitioned under run_cli.sh's VU_RO_BYTES=128 MB) where one key, at pass 3,000,001 of 4.2M, isn't in the map: the reordered lookups find it in another order, give up, and the loop runs as written, so the program stops with the plain loop's message (and the sum before it, printed, is the plain loop's)
 # expect: panic key not found in map
 fn total(m: {Int: Int}, keys: [Int]) -> Int:
     var s = 0

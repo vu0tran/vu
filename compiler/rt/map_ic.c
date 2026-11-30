@@ -810,12 +810,17 @@ static inline @@VC@@ vu_mgetorp_@@M@@(const @@M@@ *m, const @@KC@@ *k, @@VC@@ d)
    probe. So the keys are first partitioned by the region of the table their probe starts in (one
    counting pass and one scatter, as a radix sort's pass, by the top bits of the bucket: 2^pb parts
    of about 512 KB of table each), then looked up part by part, each part's probes landing in a
-   region that stays in cache, and the next probe's start fetched 16 ahead. The terms are left in
+   region that stays in cache, and the next probe's start fetched 16 ahead (the start of the in-order
+   loop's probes is fetched 16 ahead too). The terms are left in
    that order with each pass's part, and vu_rsum puts them back in pass order for a Float sum. The
    keys are taken in chunks of half the table's buckets (at least 2^20), so the memory added is at
-   most about half of the table's. Measured: bench/reorder/NOTES.md. */
+   most about half of the table's. Measured (bench/reorder/NOTES.md, M1 Max): partitioning cost more
+   than it saved for tables of 128 and 256 MB (the in-order loop fetching ahead was 5-15% faster) and
+   saved 13% at 512 MB, so tables from VU_RO_BYTES are partitioned; the environment variable
+   VU_RO_BYTES, when set, takes its place (the tests use it to reach the partitioned lookups with
+   smaller tables). */
 #ifndef VU_RO_BYTES
-#define VU_RO_BYTES (128 << 20)
+#define VU_RO_BYTES (512LL << 20)
 #endif
 #ifndef VU_RO_PART
 #define VU_RO_PART 19
@@ -832,7 +837,10 @@ static inline int vu_mro_plan_@@M@@(const @@M@@ *m, int64_t n) {
     if (sizeof(@@KC@@) != 8 || sizeof(@@VC@@) != 8 || m->nidx < 8) return 0;
     uint64_t b = vu_mro_bytes_@@M@@(m);
     if (b < (uint64_t)VU_PF_BYTES || n < 64) return 0;
-    if (b < (uint64_t)VU_RO_BYTES || n < m->nidx / 2) return 1;
+    uint64_t ro = (uint64_t)VU_RO_BYTES;
+    const char *e = getenv("VU_RO_BYTES");
+    if (e && *e) ro = strtoull(e, NULL, 10);
+    if (b < ro || n < m->nidx / 2) return 1;
     int pb = 63 - __builtin_clzll(b) - VU_RO_PART;
     return pb < 2 ? 2 : pb > 11 ? 11 : pb;
 }

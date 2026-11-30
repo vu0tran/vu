@@ -1,0 +1,44 @@
+# attack: reordered lookups (a 300,000-key {Int: Float} map, 8 MB: fetched ahead) as the inner loop of a plain loop (ten ranges, each 200 shorter; an unordered loop inside an unordered loop with the same sum is refused by the parser, as on origin/main), and inline in a `par for` body with a Float sum of each pass's own (the map and keys shared by the threads), each against the same loops with the key bound first
+# expect: output 1495500000 37500000 true true
+fn main():
+    var m: {Int: Float} = {}
+    var keys: [Int] = []
+    var x = 77
+    for i in 0..300000:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        keys.push(x >> 20)
+        m[x >> 20] = float(i % 1000) + 0.5
+    var s = 0.0
+    for j in 0..10:
+        let lo = j * 100
+        let hi = keys.len - lo
+        unordered for i in lo..hi:
+            s += m.get(keys[i], 0.0)
+    var s2 = 0.0
+    for j in 0..10:
+        let lo = j * 100
+        let hi = keys.len - lo
+        unordered for i in lo..hi:
+            let k = keys[i]
+            s2 += m.get(k, 0.0)
+    var parts = [0.0] * 4
+    var parts2 = [0.0] * 4
+    let q = keys.len / 4
+    par for t in 0..4:
+        var p = 0.0
+        let lo = t * q
+        let hi = lo + q
+        unordered for i in lo..hi:
+            p += m.get(keys[i], 0.0)
+        parts[t] = p
+    par for t in 0..4:
+        var p = 0.0
+        let lo = t * q
+        let hi = lo + q
+        unordered for i in lo..hi:
+            let k = keys[i]
+            p += m.get(k, 0.0)
+        parts2[t] = p
+    var same = true
+    for t in 0..4: same = same and "{parts[t]}" == "{parts2[t]}"
+    print("{s} {parts[1]} {"{s}" == "{s2}"} {same}")
