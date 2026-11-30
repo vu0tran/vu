@@ -5684,3 +5684,99 @@ check counts the insert notes. All targeted tests pass (`run_quick.sh ""`: 1011,
 Str and prefetch tests after the last change); try.sh (ASan/UBSan, C audit) clean on every new test.
 run_cli.sh's `build --static` and run_selfhost.sh's r22_13 (clang crashes on a 20,000-term chain) fail
 on this Mac with origin/main's compiler too. Not run here: the full gate.
+
+## Loop nests reordered and tiled (branch idea-tiling)
+
+A nest of two or three range loops around one assignment to an element of a `[[Float]]`, `[[Int]]`,
+`[Float]` or `[Int]` (`c[i][j] += a[i][k] * b[k][j]`, `t[j][i] = a[i][j]`, `b[i * n + j] = ...`) is
+generated twice (tile_loop in the new `compiler/c4c_tile.vu`): a copy with no checks on any pass, after
+one test before the nest, and the nest as written for when the test fails. The test: every row the
+nest reads or writes exists and is long enough for every pass (a flat list's largest index under its
+length), every counter and every name in an index is within +-2^58 (so no index sum can overflow, and
+the index arithmetic is plain C in the copy), and the body can't fail (Float arithmetic, `min`, `max`,
+`abs`, `sqrt` of Floats, Int `+% -% *% & | ^`, copies). The copy walks memory along rows:
+- reordered when that's legal and some access crosses rows on every pass of the inner loop: the inner
+  loop becomes the counter with the fewest accesses across rows and the most along them (matmul's
+  i, j, k runs as i, k, j; a blur written column by column runs row by row);
+- tiled 32 x 32 when a two-deep nest has no such order (a transpose: one side crosses rows whatever
+  the order), with the assigned element's row walked by the inner loop;
+- in its own order otherwise (already right, or not legal to reorder): only the checks go.
+- A matmul with the sum in a variable (`var s = 0.0; for k: s += a[i][k] * b[k][j]; c[i][j] = s`)
+  keeps a row of sums (one for each j: on the stack up to 256, else malloc), and runs k outside j.
+
+Legal: the nest changes only the element assigned, since two Vu list variables never share elements
+and the rows of a list of lists are distinct lists. When every other mention of the assigned list is
+that same element and its index names two different counters (row and column), passes that name
+different elements are independent and the passes that name one element (the third counter, matmul's
+k) keep their order under any order of the loops and under tiling, so each element's operations are
+the same operations in the same order: Floats are bit-identical (no reassociation; `unordered` isn't
+needed). A flat list's element `r * n + c` is distinct for each (r, c) when c stays in 0..n, which the
+test checks for the assigned list. Floyd-Warshall (reads d[i][k], d[k][j]), in-place `a[i][j] =
+a[j][i] + 1.0` and wavefronts read other elements of the list they change: their copy keeps their
+order. Panics: when the test passes nothing in the copy can fail; when it fails the nest runs as
+written and stops at the same check with the same message. Bounds are evaluated as the loops written
+would (the outer loop's first, then the next one's only if the outer has a pass). Nests of fewer than
+32 passes, and rows of fewer than 8 sums, run as written (their test cost more than the checks it
+saves). Tile size from cache sizes: 32 x 32 Floats are 8 KB a list, 16 KB for a transpose's two, within
+every L1 the compiler targets (M1: 128 KB on performance cores, 64 KB on efficiency cores; x86: 32-48
+KB); in a C prototype's transposes, in the order the compiler uses, 32 was the fastest at 2000 x 2000
+and 4096 x 4096 and within 1.4x of the fastest at 300 and 1000 (where 8 or 16 did better; 64 was slower
+from 1000 up), and tiling a matmul's k and j after the
+interchange no faster on the M1 (its L2 holds the rows), so three-deep nests are only reordered. `vu
+check --checks` notes each nest: "run in the order i, k, j", "tiled 32 x 32, in the order j, i", "in
+its own order", or "each s kept in a row of them, one for each j". VU_NO_VERSIONING=1 turns it off with
+the other loop copies.
+
+Measured on the M1 Max (shared, load 8-15), medians of 5 alternating runs, the same output from main,
+the branch and Rust (Go's last digits differ: it fuses multiply-adds on ARM64), against origin/main
+(ab424acb) and idiomatic Rust (`Vec<Vec<f64>>`, rustc 1.85) and Go (`[][]float64`, Go 1.22) twins
+written as the same naive loops (bench/round4/tiling/NOTES.md has every table and the tile-size data):
+
+| program | origin/main | this branch | Rust | Go | instructions main / branch / Rust |
+|---|---|---|---|---|---|
+| mm: c[i][j] += a[i][k] * b[k][j], 1024 | 4.841 s | 0.191 s (25.3x) | 4.845 s | 4.239 s | 22.6 / 2.25 / 25.9 G |
+| mms: the sum in a variable, 1024 | 2.679 s | 0.210 s (12.8x) | 3.367 s | 1.732 s | 16.2 / 2.24 / 19.5 G |
+| tr: t[j][i] = a[i][j], 2000, 10 times | 0.262 s | 0.054 s (4.85x) | 0.265 s | 0.180 s | 0.73 / 0.42 / 0.94 G |
+| addt: a[i][j] += b[j][i], 2000, 10 times | 0.192 s | 0.062 s (3.10x) | 0.198 s | 0.150 s | 0.84 / 0.50 / 1.06 G |
+| stc: 5-point blur by columns, 2000, 20 sweeps | 1.004 s | 0.054 s (18.6x) | 1.028 s | 1.040 s | 2.85 / 0.58 / 3.66 G |
+| str: the same blur by rows (in order) | 0.151 s | 0.052 s (2.90x) | 0.149 s | 0.198 s | 3.08 / 0.57 / 3.25 G |
+| fw: Floyd-Warshall, 500 (its own order) | 0.108 s | 0.061 s (1.77x) | 0.089 s | 0.152 s | 2.15 / 1.07 / 1.91 G |
+
+Small inputs (in cache, the kernel called up to 20M times): 1.05-1.6x at 8 x 8 (3.5x for a 4 x 4 matmul),
+1.4-26x at 16 to 127;
+below the thresholds (a 2 x 2 transpose, a 2 x 2 x 2 matmul, a 3 x 3 stencil's one pass, a 4 x 4
+matmul with its sum in a variable) the same time as origin/main and 0.4-7% more instructions (24% for
+the 1-pass stencil: the bounds evaluated for the test and again by the loops as written). Before the
+thresholds those four were 2.0x, 1.0x, 1.43x and 2.8x slower. Not measured on Linux or x86.
+
+Attack rounds. Round 1 (1440-1448, tests/run_tile.sh with tile_gen.py: random nests built with and
+without VU_NO_VERSIONING, the same output and the same stop required): matmuls of every shape around the
+tile edge with += -= *= /, transposes square and not, offsets, [[Int]] copies and wrapping arithmetic,
+flat lists (`(i - 1) * n + j`, `n * i + j - 1`), dependences that must keep their order (in-place swap,
+wavefront, Floyd-Warshall with negative cycles, a flat list whose rows overlap), panic order (two short
+rows where the order written and the reordered order would fail at different elements), an index whose
+own arithmetic overflows before it is out of range, inner bounds that would stop the program only when
+evaluated, checked Int += left as written; 190 random programs. Found nothing wrong in the results;
+found three costs: the copy's index arithmetic still checked (vu_sub/vu_add on every pass: now plain,
+with the +-2^58 test), a size threshold that sent small transposes to the checked loops, and
+`vu check --checks` listing the inner bound's overflow check as one made on every pass. Round 2
+(1449-1451, run_tile.sh with sums in variables: 120 programs): the sum forms (s = s + E, s -= E, a first
+value from a variable, += into the list, flat lists, the dot-product form left alone, a sum reading the
+assigned list left alone), nests inside time-step loops whose own checks are hoisted, bounds from
+`w[0].len`, NaN and infinities through min/max/abs/sqrt, a local named min. Found: the marks a loop
+around the nest set on its nodes (its hoisted checks) were removed after the nest instead of restored,
+so the copy as written lost them (checked again, slower, never wrong). Round 3 (1452: generic functions,
+own parameters, const bounds and indexes, a flat row length of 0): found that a generic function's copy
+was never reordered (its nodes have negative ids, and a negative row id was taken for a flat list: the
+read's type came out [Float]); fixed. Round 4, after the thresholds (80 more random programs, the 13
+tile tests, 137 loop, range, versioning, tried, unordered and par tests): found nothing. Every new test
+passes tests/try.sh (ASan/UBSan, same output, no C warnings); run_cli.sh checks the --checks notes. Not
+run here: the full gate (run_tile.sh is in it, next to run_loops.sh).
+
+Not handled: nests with more than one statement (other than the sum form), a sum carried in a variable
+from pass to pass, triangular nests (`for j in i..n`), lists reached through struct fields
+(`m.rows[i][j]`), [[Byte]] and [[Bool]], Int arithmetic that can overflow (it must stop at the first
+overflow in the order written), calls in the body, four-deep nests, and tiling three-deep nests (no gain
+measured on the M1; a machine with a smaller L2 might want it). Floyd-Warshall gets only the checks
+dropped: its blocked form compares different intermediate sums (k's passes interleaved), which can
+change Float results and does change them with a negative cycle (reasoned, not measured).
