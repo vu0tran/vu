@@ -2734,6 +2734,7 @@ type G:
   ap_varself: {Str: Bool} = {}  # functions and Type.method whose first parameter is var
   ap_methods: {Str: [Str]} = {} # method name -> every Type.method of that name
   ap_held: {Str: Str} = {}      # types holding a handle (pure_bad_type)
+  par_auto: Bool = false       # compiling the chunks of an unordered loop or a parallel map: VU_AT_PAR (runtime.c)
   no_at: Bool = false          # compiling code moved out of its function (cold_else): no VU_AT, which names the frame
   chunk_keys: Bool = false     # compiling an unordered loop's chunks: copies of their own for range-proved calls (rp_plan)
   ncold: Int = 0               # blocks moved out of their function so far (fn_vu_cold<n>)
@@ -9080,6 +9081,8 @@ fn stmts(var g: G, b: Node) -> Bool:
     g.src_line = st.line
     if g.ipf_pre.len > 0 and st.id in g.ipf_pre: ipf_emit(&g, st.id)
     if not g.par_on and not g.no_at: emit(&g, "VU_AT({st.line});")
+    elif g.par_on and g.par_auto: emit(&g, "VU_AT_PAR({st.line});")
+    elif not g.par_on: emit(&g, "VU_AT_TOP({st.line});")
     if g.gpf_pre.len > 0 and st.id in g.gpf_pre: emit(&g, g.gpf_pre[st.id] + "")
     hoist_tries(&g, st)
     div = stmt(&g, st)
@@ -9250,11 +9253,11 @@ fn s_parmap(var g: G, n: Node) -> Bool:
   if n.id in g.pm_prev and why == "" and not g.pm_prev[n.id]: why = "?"
   g.pm_pick[n.id] = why == ""
   if why != "":
-    pm_note(&g, n.line, "a map or filter: runs in order on one thread: " + why)
+    pm_note(&g, n.line, "a map or filter, kept in order on one thread: " + why)
     # (the loop as written, a statement of a block of its own as in the wrapper: what's keyed by its
     # id, prefetches and the like, as without the wrapper)
     return stmts(&g, n.kids[1])
-  pm_note(&g, n.line, "a map or filter: its chunks run on threads when the first shows the rest would take over 0.2 ms; pushed in order")
+  pm_note(&g, n.line, "a map or filter: its chunks go to the pool when chunk 0 shows the rest would take over 0.2 ms; the lists joined in order")
   # the parallel form, its loop of one chunk the loop as written (the same node)
   var f = copy_node(n.kids[2])
   f.kids[1].kids[1].kids.push(copy_node(n.kids[1].kids[0]))
@@ -9310,7 +9313,7 @@ fn pm_note_kept(var g: G, n: Node):
   let outs = pm_outs(n)
   if outs.len == 0: return
   let why = pm_cant(n, outs)
-  if why != "": pm_note(&g, n.line, "a map or filter: runs in order on one thread: " + why)
+  if why != "": pm_note(&g, n.line, "a map or filter, kept in order on one thread: " + why)
 
 fn pm_note(var g: G, line: Int, note: Str):
   if not g.rep_on: return
@@ -10631,6 +10634,7 @@ fn s_range(var g: G, n: Node) -> Bool:
         g.vars[v].frozen.push(Frz(mode, n.line))
         frozen.push(v)
     g.par_on = true
+    g.par_auto = n.name.startswith("unordered__c") or n.name.startswith("parmap__c")
     g.par_var = n.name + ""
     g.par_line = n.line
     g.par_elems = {}
@@ -10806,6 +10810,7 @@ fn s_range(var g: G, n: Node) -> Bool:
     g.par_owned = {}
     for v in frozen: g.vars[v].frozen.pop()
     g.par_on = false
+    g.par_auto = false
     if g.par_omp: close(&g)
     emit(&g, "__atomic_sub_fetch(&vu_par_live, 1, __ATOMIC_SEQ_CST);")
   else:
@@ -21720,12 +21725,16 @@ fn rt_runtime() -> Str:
   s += "   local nothing reads. */\n"
   s += "#define VU_ENTER_LEAF(n) vu_frame vu_fr = {{n, 0, 0, 0}}; (void)vu_fr\n"
   s += "#define VU_AT(l) (*(volatile int *)&vu_fr.loc = (l))   /* (a store the optimizer keeps: the signal reads it) */\n"
+  s += "#define VU_AT_TOP(l) (*(volatile int *)&vu_top->loc = (l))\n"
   s += "#define VU_PAR_TOP(t) vu_frame *const t = vu_top\n"
   s += "#define VU_PAR_JOIN(t) (vu_top = (t))\n"
   s += "#elif defined(VU_TRACE)\n"
   s += "#define VU_ENTER(n) vu_frame vu_fr __attribute__((cleanup(vu_leave))) = {{n, 0, vu_top}}; vu_top = &vu_fr\n"
   s += "#define VU_ENTER_LEAF(n) VU_ENTER(n)\n"
   s += "#define VU_AT(l) (vu_fr.loc = (l))\n"
+  s += "/* (code moved out of its function, which has no frame of its own: the line in its function's frame,\n"
+  s += "   the top one on this thread: an unordered loop's chunks or a parallel map's, cold_else in the compiler) */\n"
+  s += "#define VU_AT_TOP(l) (vu_top->loc = (l))\n"
   s += "/* par loop worker threads chain their calls to the frame of the function running the loop */\n"
   s += "#define VU_PAR_TOP(t) vu_frame *const t = vu_top\n"
   s += "#define VU_PAR_JOIN(t) (vu_top = (t))\n"
@@ -21733,6 +21742,7 @@ fn rt_runtime() -> Str:
   s += "#define VU_ENTER(n) ((void)0)\n"
   s += "#define VU_ENTER_LEAF(n) ((void)0)\n"
   s += "#define VU_AT(l) ((void)0)\n"
+  s += "#define VU_AT_TOP(l) ((void)0)\n"
   s += "#define VU_PAR_TOP(t) ((void)0)\n"
   s += "#define VU_PAR_JOIN(t) ((void)0)\n"
   s += "#endif\n"
@@ -21814,6 +21824,15 @@ fn rt_runtime() -> Str:
   s += "}}\n"
   s += "#else\n"
   s += "static inline int vu_par_threads(void) {{ return 1; }}\n"
+  s += "#endif\n"
+  s += "/* A line in the chunks of an unordered loop or a parallel map (a par loop's body, which other par\n"
+  s += "   loops leave out: the pool's threads share the loop's frame): written only while no chunk runs on\n"
+  s += "   the pool, as when the first ones run on the loop's own thread, timed, and when a chunk that failed\n"
+  s += "   there runs again, so its panic's backtrace names the line in order would. */\n"
+  s += "#if defined(VU_PAR) && !defined(_OPENMP) && defined(VU_TRACE)\n"
+  s += "#define VU_AT_PAR(l) (vu_par_inside ? (void)0 : (void)VU_AT_TOP(l))\n"
+  s += "#else\n"
+  s += "#define VU_AT_PAR(l) ((void)0)\n"
   s += "#endif\n"
   s += "VU_G char vu_pbuf[4096];\n"
   s += "VU_G size_t vu_plen;\n"

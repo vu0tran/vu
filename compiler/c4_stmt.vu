@@ -193,6 +193,8 @@ fn stmts(var g: G, b: Node) -> Bool:
     g.src_line = st.line
     if g.ipf_pre.len > 0 and st.id in g.ipf_pre: ipf_emit(&g, st.id)
     if not g.par_on and not g.no_at: emit(&g, "VU_AT({st.line});")
+    elif g.par_on and g.par_auto: emit(&g, "VU_AT_PAR({st.line});")
+    elif not g.par_on: emit(&g, "VU_AT_TOP({st.line});")
     if g.gpf_pre.len > 0 and st.id in g.gpf_pre: emit(&g, g.gpf_pre[st.id] + "")
     hoist_tries(&g, st)
     div = stmt(&g, st)
@@ -363,11 +365,11 @@ fn s_parmap(var g: G, n: Node) -> Bool:
   if n.id in g.pm_prev and why == "" and not g.pm_prev[n.id]: why = "?"
   g.pm_pick[n.id] = why == ""
   if why != "":
-    pm_note(&g, n.line, "a map or filter: runs in order on one thread: " + why)
+    pm_note(&g, n.line, "a map or filter, kept in order on one thread: " + why)
     # (the loop as written, a statement of a block of its own as in the wrapper: what's keyed by its
     # id, prefetches and the like, as without the wrapper)
     return stmts(&g, n.kids[1])
-  pm_note(&g, n.line, "a map or filter: its chunks run on threads when the first shows the rest would take over 0.2 ms; pushed in order")
+  pm_note(&g, n.line, "a map or filter: its chunks go to the pool when chunk 0 shows the rest would take over 0.2 ms; the lists joined in order")
   # the parallel form, its loop of one chunk the loop as written (the same node)
   var f = copy_node(n.kids[2])
   f.kids[1].kids[1].kids.push(copy_node(n.kids[1].kids[0]))
@@ -423,7 +425,7 @@ fn pm_note_kept(var g: G, n: Node):
   let outs = pm_outs(n)
   if outs.len == 0: return
   let why = pm_cant(n, outs)
-  if why != "": pm_note(&g, n.line, "a map or filter: runs in order on one thread: " + why)
+  if why != "": pm_note(&g, n.line, "a map or filter, kept in order on one thread: " + why)
 
 fn pm_note(var g: G, line: Int, note: Str):
   if not g.rep_on: return
@@ -1744,6 +1746,7 @@ fn s_range(var g: G, n: Node) -> Bool:
         g.vars[v].frozen.push(Frz(mode, n.line))
         frozen.push(v)
     g.par_on = true
+    g.par_auto = n.name.startswith("unordered__c") or n.name.startswith("parmap__c")
     g.par_var = n.name + ""
     g.par_line = n.line
     g.par_elems = {}
@@ -1919,6 +1922,7 @@ fn s_range(var g: G, n: Node) -> Bool:
     g.par_owned = {}
     for v in frozen: g.vars[v].frozen.pop()
     g.par_on = false
+    g.par_auto = false
     if g.par_omp: close(&g)
     emit(&g, "__atomic_sub_fetch(&vu_par_live, 1, __ATOMIC_SEQ_CST);")
   else:

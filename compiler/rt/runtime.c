@@ -141,12 +141,16 @@ static inline void vu_leave_prof(vu_frame *f) { __asm__ volatile("" ::: "memory"
    local nothing reads. */
 #define VU_ENTER_LEAF(n) vu_frame vu_fr = {n, 0, 0, 0}; (void)vu_fr
 #define VU_AT(l) (*(volatile int *)&vu_fr.loc = (l))   /* (a store the optimizer keeps: the signal reads it) */
+#define VU_AT_TOP(l) (*(volatile int *)&vu_top->loc = (l))
 #define VU_PAR_TOP(t) vu_frame *const t = vu_top
 #define VU_PAR_JOIN(t) (vu_top = (t))
 #elif defined(VU_TRACE)
 #define VU_ENTER(n) vu_frame vu_fr __attribute__((cleanup(vu_leave))) = {n, 0, vu_top}; vu_top = &vu_fr
 #define VU_ENTER_LEAF(n) VU_ENTER(n)
 #define VU_AT(l) (vu_fr.loc = (l))
+/* (code moved out of its function, which has no frame of its own: the line in its function's frame,
+   the top one on this thread: an unordered loop's chunks or a parallel map's, cold_else in the compiler) */
+#define VU_AT_TOP(l) (vu_top->loc = (l))
 /* par loop worker threads chain their calls to the frame of the function running the loop */
 #define VU_PAR_TOP(t) vu_frame *const t = vu_top
 #define VU_PAR_JOIN(t) (vu_top = (t))
@@ -154,6 +158,7 @@ static inline void vu_leave_prof(vu_frame *f) { __asm__ volatile("" ::: "memory"
 #define VU_ENTER(n) ((void)0)
 #define VU_ENTER_LEAF(n) ((void)0)
 #define VU_AT(l) ((void)0)
+#define VU_AT_TOP(l) ((void)0)
 #define VU_PAR_TOP(t) ((void)0)
 #define VU_PAR_JOIN(t) ((void)0)
 #endif
@@ -235,6 +240,15 @@ static int vu_par_threads(void) {
 }
 #else
 static inline int vu_par_threads(void) { return 1; }
+#endif
+/* A line in the chunks of an unordered loop or a parallel map (a par loop's body, which other par
+   loops leave out: the pool's threads share the loop's frame): written only while no chunk runs on
+   the pool, as when the first ones run on the loop's own thread, timed, and when a chunk that failed
+   there runs again, so its panic's backtrace names the line in order would. */
+#if defined(VU_PAR) && !defined(_OPENMP) && defined(VU_TRACE)
+#define VU_AT_PAR(l) (vu_par_inside ? (void)0 : (void)VU_AT_TOP(l))
+#else
+#define VU_AT_PAR(l) ((void)0)
 #endif
 VU_G char vu_pbuf[4096];
 VU_G size_t vu_plen;
