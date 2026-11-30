@@ -1263,7 +1263,12 @@ The loop is `for i in a..b` (`a` and `b` names, numbers, fields and `+ - *` of t
 from outside that it pushes onto in statements (`out.push(v)`) and names nowhere else; its body
 follows the rules for an unordered loop on threads (above: it changes only its own variables, calls
 only pure functions and built-ins without effects, names no handle) and has no `break`, `continue`,
-`return`, `?`, `fail` or closure. The passes are cut into chunks of 4096, as an unordered loop's:
+`return`, `?`, `fail` or closure. And a pass must do some work: call a function or a method (other
+than its pushes and `min`, `max`, `abs`, `float`, `int`, `byte`, `ord`, `chr`, `sqrt`, `fma`), hold a
+loop, or build a string (an interpolation, or `+` with a literal). A pass of a few operations
+(`out.push(x * 3 + 1)`) is bound by memory, so threads don't pay, and a program whose loops are all
+like that keeps its Vu code on one thread (where the runtime's per-thread state can be plain statics,
+faster on macOS). The passes are cut into chunks of 4096, as an unordered loop's:
 a loop of at most 4096 passes runs as written. Otherwise chunk 0 runs in place, timed, onto the
 outputs; if the others would take more than 0.2 ms at its rate (and the program has more than one
 thread, isn't in a `par` loop's chunk, an exported function or an OpenMP build), they run on the

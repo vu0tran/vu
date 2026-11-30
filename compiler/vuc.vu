@@ -1803,7 +1803,33 @@ fn pm_cant(node: Node, outs: [Str]) -> Str:
   if not isr and not pm_chain(node.kids[0]): return "it goes through a value that isn't a variable"
   let why = pm_bad(body)
   if why != "": return why
-  return pm_uses(body, outs)
+  let w2 = pm_uses(body, outs)
+  if w2 != "": return w2
+  if not pm_work(body, outs): return "its passes do too little to be worth threads (no call, loop or string built)"
+  return ""
+
+# Whether a pass may do enough work for threads to pay: it calls a function or a method (other than
+# the pushes onto its outputs and a few built-ins of a handful of instructions), has a loop, or builds a
+# string (an interpolation, or + with a literal). A pass of a few operations (out.push(x * 3 + 1)) is bound by memory, not worth a thread's
+# wake-up; and a program whose maps are all like that keeps running its Vu code on one thread (the
+# runtime's state then plain statics: VU_ONE_THREAD), as before.
+fn pm_work(e: Node, outs: [Str]) -> Bool:
+  let k = e.k
+  if k == "if" and e.op == "parmap": return true
+  if k == "range" or k == "each" or k == "while": return true
+  if k == "str":
+    for x in e.kids:
+      if x.k != "text": return true
+  if k == "bin" and e.op == "+" and e.kids.len == 2 and (e.kids[0].k == "str" or e.kids[1].k == "str"): return true
+  if k == "call" and e.kids.len > 0:
+    let c = e.kids[0]
+    var cheap = false
+    if c.k == "name": cheap = c.name == "min" or c.name == "max" or c.name == "abs" or c.name == "float" or c.name == "int" or c.name == "byte" or c.name == "ord" or c.name == "chr" or c.name == "sqrt" or c.name == "fma"
+    if c.k == "field" and c.name == "push" and c.kids.len == 1 and c.kids[0].k == "name" and has_str(outs, c.kids[0].name): cheap = true
+    if not cheap: return true
+  for x in e.kids:
+    if pm_work(x, outs): return true
+  return false
 
 # The parallel form (else block of the wrapper).
 fn pm_form(var p: Parser, node: Node, outs: [Str]) -> Node:

@@ -30,7 +30,7 @@ fn main():
   for i in 0..n: ws.push("w{mix(i) % 1000}")
   let bag = Bag("b", ws)
   var lens: [Int] = []
-  for w in bag.words: lens.push(w.len * 10 + int(w[1]))
+  for w in bag.words: lens.push(w.len * 10 + int(w[1]) + mix(w.len) * 0)
   var recs: [Rec] = []
   for i in 0..n: recs.push(tagged(i))
   var odd: [Str] = []
@@ -43,7 +43,7 @@ fn main():
     if r.best == nil: picked.push(tagged(r.tags[1]))
   var withb: [Int] = [1, 2, 3]
   for r in recs:
-    if b = r.best: withb.push(b)
+    if b = r.best: withb.push(b + mix(b) * 0)
   var into: [Int] = []
   grow(&into, bag.words)
   var fl: [Float] = []
