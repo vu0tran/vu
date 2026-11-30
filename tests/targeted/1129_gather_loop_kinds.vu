@@ -1,0 +1,41 @@
+# attack: gathers fetched ahead in every kind of range loop the compiler rewrites: an unordered sum (split into 8 partials), a push the loop stores in place (room made once), a literal 0..10 loop unrolled whole, slice views as the index list and as the list read, an index list read at i from inside an inner literal loop, a while loop (not fetched ahead), and a body whose first statement is a continue
+# expect: output 2992666 2992666 600000 2992666 71 2494833 49937 2992666 1496805
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn main():
+  let n = 600000
+  var xs: [Int] = []
+  var idx: [Int] = []
+  var x = 37
+  for i in 0..n:
+    x = lcg(x)
+    xs.push((x >> 20) % 10 + 5)
+    idx.push(((x >> 33) % n + n) % n)
+  var s = 0
+  for i in 0..n: s += xs[idx[i]]
+  var u = 0
+  unordered for i in 0..n: u += xs[idx[i]]
+  var out: [Int] = []
+  for i in 0..n: out.push(xs[idx[i]])
+  var os = 0
+  for v in out: os += v
+  var t = 0
+  for i in 0..10: t += xs[idx[i]]
+  let part = idx[100..500100]
+  let xp = xs[0..n]
+  var ps = 0
+  for j in part: ps += xp[j]
+  var inner = 0
+  for i in 0..5000:
+    for k in 0..4: inner += xs[idx[i]] * k
+  var w = 0
+  var i = 0
+  while i < n:
+    w += xs[idx[i]]
+    i += 1
+  var odd = 0
+  for q in 0..n:
+    if q % 2 == 0: continue
+    odd += xs[idx[q]]
+  print("{s} {u} {out.len} {os} {t} {ps} {inner % 100003} {w} {odd}")

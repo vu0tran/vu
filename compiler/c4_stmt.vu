@@ -4352,8 +4352,13 @@ fn gpf_plan(var g: G, n: Node, cn: Str):
   var p = GPlan([], [], [], [], [], [], [])
   gpf_walk(g, body, "", n.name, lets, bad, d, &p)
   if p.xs.len == 0: return
-  # The distance: a miss (about 100 ns) over a pass's time, which grows with the body; past 16 more
-  # made no difference, and below that the body hides most of the wait itself (bench/gather/NOTES.md).
+  # The distance: a miss (about 100 ns) over a pass's time, which grows with the body (cost, about
+  # its nodes). Measured on M1 (bench/gather/NOTES.md): a small body wants 64 (32 lost 7%, 16 33%,
+  # 128 no better), a body of 50 to 200 instructions anything from 16 to 128; so 64 down to 32. A
+  # list of lists' stages: 8 apart for a breadth-first search (cost about 190: 4 lost 7%, 2 40%,
+  # 16 5%), more for a smaller body. An element bigger than a line gets a prefetch for each field
+  # read (gpf_site); with two such fields no distance from 16 to 128 gained (g2w.vu), so the
+  # element's size doesn't change the distance.
   let cost = gpf_cost(body)
   let dist = max(32, min(64, 4096 / cost))
   # (a list of lists: three stages, each this far apart)

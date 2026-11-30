@@ -9,7 +9,7 @@ if [ ! -x out/vuc_main ]; then
   git show 02414397:compiler/vuc_seed.c > out/vuc_main.c
   cc -O2 -w out/vuc_main.c -o out/vuc_main -lm
 fi
-for p in g1 g1h g2 g2a g3; do
+for p in g1 g1h g2 g2a g2w g3; do
   ../../vu build $p.vu -o out/${p}_vu
   out/vuc_main build $p.vu -o out/${p}_main
 done
