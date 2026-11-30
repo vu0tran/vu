@@ -52,7 +52,10 @@ one() {
         # again with Vu's own node allocator (freed nodes poisoned), which --san replaces with malloc
         if $VU build "$f" --san-pool -o "$work/pprog" >/dev/null 2>&1; then
           # freed nodes are poisoned but still link the free list, so LeakSanitizer must follow pointers in them
-          pgot=$(cd "$work" && LSAN_OPTIONS=use_poisoned=1 timeout 60 ./pprog $args 2>"$work/perr"); prc=$?
+          # (60 s, or VU_TARGETED_TIMEOUT when that is longer: CI's ARM runners, where AddressSanitizer is
+          # slow, set it to 120; 1208 takes 47-55 s there alone in either mode, and more beside other tests)
+          ptime=60; [ "${VU_TARGETED_TIMEOUT:-0}" -gt 60 ] && ptime=$VU_TARGETED_TIMEOUT
+          pgot=$(cd "$work" && LSAN_OPTIONS=use_poisoned=1 timeout $ptime ./pprog $args 2>"$work/perr"); prc=$?
           if [ "$pgot" = "$want" ] && [ $prc -eq 0 ] && [ "$(grep -c 'ERROR\|runtime error' "$work/perr")" -eq 0 ]; then why="$why (malloc and pool)"
           else ok=0; why="POOL MODE: exit $prc, output [$pgot], $(grep -m1 'ERROR\|runtime error' "$work/perr" | cut -c1-120)$(where "$work/perr")"; fi
         else ok=0; why="failed to build with --san-pool"; fi
