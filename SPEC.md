@@ -1270,7 +1270,7 @@ loop, or build a string (an interpolation, or `+` with a literal). A pass of a f
 like that keeps its Vu code on one thread (where the runtime's per-thread state can be plain statics,
 faster on macOS). The passes are cut into chunks of 4096, as an unordered loop's:
 a loop of at most 4096 passes runs as written. Otherwise chunk 0 runs in place, timed, onto the
-outputs; if the others would take more than 0.2 ms at its rate (and the program has more than one
+outputs; if at least two are left and they would take more than 0.2 ms at its rate (and the program has more than one
 thread, isn't in a `par` loop's chunk, an exported function or an OpenMP build), they run on the
 pool, each onto lists of its own, which are then moved onto the outputs in chunk order; else they
 run in order onto the outputs. Either way each output gets the same elements in the same order. A
@@ -1278,7 +1278,7 @@ panic stops the program with the first failing pass's message, as an unordered l
 and the same limits apply (a stack overflow of the loop's own thread while the pool runs, what a
 failed chunk allocated). `vu check --checks` says which loops run on threads and, for a loop that
 pushes onto a list from outside but stays in order, why. Not in this version: a loop whose
-outputs are fields (`s.items.push(x)`), `for i in a..=b` and `by`, maps of maps, and loops in a
+outputs are fields (`s.items.push(x)`), `for i in a..=b` and `by`, a range end with a call or an index, and loops in a
 program whose lists of structs are kept as a list per field, where that rewrite changes the loop.
 
 ## Built-ins
