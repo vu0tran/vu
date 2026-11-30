@@ -6019,7 +6019,8 @@ share that frame), so 1181, 1342 and 1355 name the push's or the sum's line (run
   such loops, whose messages are byte for byte origin/main's). Found: (5) the backtrace above; (6)
   run_cli.sh's autopar count of "its chunks run on threads" counted my notes too: reworded.
 - Round 3 (every parallel-map test built optimized and run with 1, 2, 3 and all threads, with
-  `--malloc`, and with `VU_PARMAP=off`; `for _ in ...` over plain and Str lists): found nothing.
+  `--malloc`, with `VU_PARMAP=off`, and in an OpenMP build (`VU_PAR_OMP=1`, where they run as
+  written); `for _ in ...` over plain and Str lists): found nothing.
 
 Tests: targeted 1340-1355 pass with the rest (`run_quick.sh ""`); try.sh's ASan/UBSan and C audit are
 clean on each; each ran under ThreadSanitizer with all threads (no races, the right output or panic)
