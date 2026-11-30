@@ -151,6 +151,9 @@ type G:
   ap_varself: {Str: Bool} = {}  # functions and Type.method whose first parameter is var
   ap_methods: {Str: [Str]} = {} # method name -> every Type.method of that name
   ap_held: {Str: Str} = {}      # types holding a handle (pure_bad_type)
+  no_at: Bool = false          # compiling code moved out of its function (cold_else): no VU_AT, which names the frame
+  chunk_keys: Bool = false     # compiling an unordered loop's chunks: copies of their own for range-proved calls (rp_plan)
+  ncold: Int = 0               # blocks moved out of their function so far (fn_vu_cold<n>)
   ap_notes: {Int: Str} = {}     # vu check --checks: whether the unordered loop on a line runs on threads, and why not
   bits_ok: {Int: Bool} = {}   # var xs = [b] * n whose name the rest of its block only indexes (bits_scan)
   rgn_ok: {Int: Bool} = {}   # lets whose name the rest of their block only reads (rgn_reads)

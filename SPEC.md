@@ -1231,8 +1231,8 @@ are the pool's), in a task while another loop has the pool, in an exported funct
 return to its caller), and in an OpenMP build. `vu check --checks` says which loops can run on
 threads, and for the others why not.
 
-Only when it pays: the first chunk runs on the loop's own thread, timed, and the pool is woken only
-if the other chunks would take more than 0.2 ms at that rate; so a loop of at most 4096 passes, or
+Only when it pays: the first two chunks run on the loop's own thread, the second timed, and the pool
+is woken only if the others would take more than 0.2 ms at that rate; so a loop of at most 4096 passes, or
 a one-term sum of a million (0.13 ms on an M1 Max), never wakes a thread (CHANGELOG.md, "Parallel unordered
 loops", has the measurements). A panic in a chunk on the pool is caught on its thread; the loop
 waits for the chunks before the first one that failed (not for later ones, which a loop in order

@@ -1450,16 +1450,17 @@ fn unord_lanes(var p: Parser, lo_e: Node, hi_e: Node, lv: Str, body: Node, accs:
 #   if true:                                      (op "unordered", name2 "chunks", names: the sums)
 #     let LO = a
 #     let HI = b
-#     if HI - LO <= UNORD_CH: <the 8 partials over LO..HI>
-#     else:
+#     let HS = LO + min(HI - LO, UNORD_CH)
+#     <the 8 partials over LO..HS>               (chunk 0, in place: all of a loop of one chunk)
+#     if HI <= HS: (nothing)                     (op "likely": the else is a function of its own,
+#     else:                                       cold_else in c4_stmt.vu, unless it runs in order)
 #       let NCH = (HI - LO - 1) / UNORD_CH + 1
-#       var P = [s] * NCH                        (a list a sum)
-#       par for C in 0..NCH:                     (unordered__c...: made a plain for unless autopar says so)
+#       var P = [s] * NCH                        (a list a sum: P[0] is chunk 0's result)
+#       par for C in 1..NCH:                     (unordered__c...: made a plain for unless autopar says so)
 #         let CLO = LO + C * UNORD_CH
 #         var CHI = HI
 #         if HI - CLO > UNORD_CH: CHI = CLO + UNORD_CH
 #         var Q = -0.0
-#         if C == 0: Q = s
 #         <the 8 partials over CLO..CHI, of the body with s renamed Q>
 #         P[C] = Q
 #       s = unordered__tree(P)                   (vu_ap_tree_f/_i in the runtime:)
@@ -1552,14 +1553,19 @@ fn unordered_loop(var p: Parser, node: Node) -> Node:
   var outer: [Node] = []
   outer.push(alet(lo, false, node.kids[0], line))
   outer.push(alet(hi, false, node.kids[1], line))
-  # if HI - LO <= UNORD_CH: one chunk, the 8 partials
+  # chunk 0, the 8 partials over LO..HS (HS = LO + min(HI - LO, UNORD_CH)), in place: all of a loop of
+  # one chunk; then, if there are more, the others (op "likely": its else, the chunks, is a function of
+  # its own: cold_else in c4_stmt.vu)
+  let hs = "unordered__HS{id}"
+  let span = ab("-", an(hi, line), an(lo, line), line)
+  let mn = unord_call(&p, "min", span, ai(UNORD_CH, line), line)
+  outer.push(alet(hs, false, ab("+", an(lo, line), mn, line), line))
+  outer.push(unord_lanes(&p, an(lo, line), an(hs, line), lv, body, accs, line))
   var sel = anode("if", line)
   sel.op = "likely"
-  let span = ab("-", an(hi, line), an(lo, line), line)
-  sel.kids.push(ab("<=", span, ai(UNORD_CH, line), line))
-  var sb = anode("block", line)
-  sb.kids.push(unord_lanes(&p, an(lo, line), an(hi, line), lv, body, accs, line))
-  sel.kids.push(sb)
+  sel.names = copy_strs(accs)   # (the sums: what cold_else in c4_stmt.vu writes back)
+  sel.kids.push(ab("<=", an(hi, line), an(hs, line), line))
+  sel.kids.push(anode("block", line))
   # else: the chunks
   var eb = anode("block", line)
   let span2 = ab("-", an(hi, line), an(lo, line), line)
@@ -1573,7 +1579,7 @@ fn unordered_loop(var p: Parser, node: Node) -> Node:
   var pl = anode("range", line)
   pl.name = c
   pl.is_par = true
-  pl.kids.push(ai(0, line))
+  pl.kids.push(ai(1, line))
   pl.kids.push(an(nch, line))
   var pb = anode("block", line)
   let off = ab("*", an(c, line), ai(UNORD_CH, line), line)
@@ -1589,12 +1595,6 @@ fn unordered_loop(var p: Parser, node: Node) -> Node:
   pb.kids.push(cut)
   for j in 0..accs.len:
     pb.kids.push(alet(qs[j], true, azero(accs[j], line), line))
-    var first = anode("if", line)
-    first.kids.push(ab("==", an(c, line), ai(0, line), line))
-    var fb = anode("block", line)
-    fb.kids.push(aasg("=", an(qs[j], line), an(accs[j], line), line))
-    first.kids.push(fb)
-    pb.kids.push(first)
   let renamed = unord_copy(&p, body, lv, blank_node(), accs, qs)
   pb.kids.push(unord_lanes(&p, an(clo, line), an(chi, line), lv, renamed, qs, line))
   for j in 0..accs.len:
@@ -2444,6 +2444,9 @@ type G:
   ap_varself: {Str: Bool} = {}  # functions and Type.method whose first parameter is var
   ap_methods: {Str: [Str]} = {} # method name -> every Type.method of that name
   ap_held: {Str: Str} = {}      # types holding a handle (pure_bad_type)
+  no_at: Bool = false          # compiling code moved out of its function (cold_else): no VU_AT, which names the frame
+  chunk_keys: Bool = false     # compiling an unordered loop's chunks: copies of their own for range-proved calls (rp_plan)
+  ncold: Int = 0               # blocks moved out of their function so far (fn_vu_cold<n>)
   ap_notes: {Int: Str} = {}     # vu check --checks: whether the unordered loop on a line runs on threads, and why not
   bits_ok: {Int: Bool} = {}   # var xs = [b] * n whose name the rest of its block only indexes (bits_scan)
   rgn_ok: {Int: Bool} = {}   # lets whose name the rest of their block only reads (rgn_reads)
@@ -8724,7 +8727,7 @@ fn stmts(var g: G, b: Node) -> Bool:
     # A par loop body runs on several threads at once, so it doesn't write the frame.
     let outer = g.src_line
     g.src_line = st.line
-    if not g.par_on: emit(&g, "VU_AT({st.line});")
+    if not g.par_on and not g.no_at: emit(&g, "VU_AT({st.line});")
     hoist_tries(&g, st)
     div = stmt(&g, st)
     if g.pf_lets.len > 0 and st.id in g.pf_lets:
@@ -8776,6 +8779,7 @@ fn autopar_pick(var g: G, var m: Node):
       let why = autopar_why(g, m.kids[1].kids[last].kids[2].kids[i])
       if why != "":
         m.kids[1].kids[last].kids[2].kids[i].is_par = false
+        m.kids[1].kids[last].v = "in place"
         rep_ap(&g, m.line, "runs in order on one thread: " + why)
       else: rep_ap(&g, m.line, "its chunks run on threads when the first shows the rest would take over 0.2 ms: its body can't conflict with anything")
 
@@ -8800,6 +8804,14 @@ fn autopar_why(g: G, pl: Node) -> Str:
   var decls: {Str: Bool} = {}
   unord_decls(body, &decls)
   return ap_walk(g, body, decls)
+
+# Whether an unordered loop's lane divides (/ or %) or calls one of the program's functions.
+fn lanes_divide(e: Node) -> Bool:
+  if e.k == "bin" and (e.op == "/" or e.op == "%"): return true
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and not is_builtin(e.kids[0].name): return true
+  for k in e.kids:
+    if lanes_divide(k): return true
+  return false
 
 # The variable a place starts from ("?" when it isn't one).
 fn ap_root(e: Node) -> Str:
@@ -9908,7 +9920,13 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
     if not div: ends.push(snapshot(g))
     restore(&g, snap)
     close(&g)
-    else_part(&g, n, &ends)
+    if n.op == "likely" and n.kids.len == 3 and n.v != "in place": cold_else(&g, n, &ends)
+    elif n.op == "likely" and n.kids.len == 3:
+      let sck = g.chunk_keys
+      g.chunk_keys = true
+      else_part(&g, n, &ends)
+      g.chunk_keys = sck
+    else: else_part(&g, n, &ends)
     return
   open(&g, "{{")
   push_scope(&g, false)
@@ -9969,6 +9987,86 @@ fn else_part(var g: G, n: Node, var ends: [Snap]):
   else:
     let div = block(&g, els, false)
     if not div: ends.push(snapshot(g))
+  close(&g)
+
+# The else block of an unordered loop of more than one chunk (unordered_loop in c1_front.vu, op
+# "likely"), compiled as a function of its own, called with the address of every variable it names
+# (each #defined to its pointer's target there, so the code is the same as in place). In place, the
+# chunks' code in a loop around made clang compile the 8 partials' loop worse, in that loop's other
+# copy too: spectral-norm 6.57 G instructions against main's 5.77 G; called, 5.69 G.
+fn cold_else(var g: G, n: Node, var ends: [Snap]):
+  open(&g, "else {{")
+  var outer: [Str] = []
+  swap(&outer, &g.lines)
+  let sind = g.ind
+  g.ind = 1
+  let sat = g.no_at
+  let sck = g.chunk_keys
+  g.no_at = true
+  g.chunk_keys = true
+  let div = block(&g, n.kids[2], false)
+  if not div: ends.push(snapshot(g))
+  g.no_at = sat
+  g.chunk_keys = sck
+  var wl: [Str] = []
+  swap(&wl, &g.lines)
+  swap(&outer, &g.lines)
+  g.ind = sind
+  let text = join(wl, "\n")
+  # What it names is copied into a block on the heap, and the sums copied back out of it: no address of
+  # the caller's own variables, nor of any copy on its stack, reaches the call. One that did (even of a
+  # copy, even a struct argument the ABI passes by address) let clang take it as escaping and compile
+  # the loops around worse: spectral-norm 6.39 G against 5.69 G with nothing handed over.
+  var pre: [Str] = []
+  var post: [Str] = []
+  var defs: [Str] = []
+  var undefs: [Str] = []
+  var ins: [Str] = []
+  var backs: [Str] = []
+  var off = "0"
+  var seen: {Str: Bool} = {}
+  let cb = tmp(&g)
+  for si in 0..g.scopes.len:
+    for v in copy_ints(g.scopes[si].order):
+      var c = g.vars[v].cname + ""
+      var cty = ""
+      if c.startswith("env->"):
+        # (a closure's capture: the closure's env pointer, env, is what's named)
+        if g.lam_envs_ty.len == 0 or g.lam_envs_ty[g.lam_envs_ty.len - 1] == "": continue
+        c = "env"
+        cty = g.lam_envs_ty[g.lam_envs_ty.len - 1] + " *"
+      else:
+        cty = ct(g, g.vars[v].ty)
+        if g.vars[v].ptr: cty = cty + " *"
+      if c == "" or c in seen or not is_name_start(c[0]) or not has_word(text, c): continue
+      seen[c] = true
+      # (a pointer, a var or borrowed parameter, has its target copied: the code there reads it as
+      # (*name), now a local's address)
+      let isp = g.vars[v].ptr and c != "env"
+      var base = cty
+      if isp: base = ct(g, g.vars[v].ty)
+      var src = "&" + c
+      if isp: src = c + ""
+      ins.push("memcpy(" + cb + " + " + off + ", " + src + ", sizeof(" + base + "));")
+      pre.push("    " + base + " vu_cp_" + c + "; memcpy(&vu_cp_" + c + ", vu_cb + " + off + ", sizeof(" + base + "));")
+      if isp:
+        pre.push("    " + base + " *vu_pp_" + c + " = &vu_cp_" + c + ";")
+        defs.push("#define " + c + " vu_pp_" + c)
+      else: defs.push("#define " + c + " vu_cp_" + c)
+      undefs.push("#undef " + c)
+      if has_str(n.names, g.vars[v].name):
+        post.push("    memcpy(vu_cb + " + off + ", &vu_cp_" + c + ", sizeof(" + base + "));")
+        backs.push("memcpy(" + src + ", " + cb + " + " + off + ", sizeof(" + base + "));")
+      off = off + " + sizeof(" + base + ")"
+  g.ncold += 1
+  let fname = "fn_vu_cold{g.ncold}"
+  g.sigs.push("static __attribute__((noinline)) void " + fname + "(char *vu_cb)")
+  g.bodies.push(join(pre, "\n") + "\n" + join(defs, "\n") + "\n" + text + "\n" + join(undefs, "\n") + "\n" + join(post, "\n"))
+  emit(&g, "char *" + cb + " = vu_cold_box(" + off + ");")
+  for x in ins: emit(&g, x)
+  emit(&g, fname + "(" + cb + ");")
+  for x in backs: emit(&g, x)
+  emit(&g, "vu_cold_unbox(" + cb + ");")
   close(&g)
 
 fn has_try(e: Node) -> Bool:
@@ -10258,6 +10356,12 @@ fn s_range(var g: G, n: Node) -> Bool:
       let k = tmp(&g)
       let cnt = tmp(&g)
       header = "for (uint64_t " + k + " = 0, " + cnt + " = " + ta + " < " + tb + " ? ((uint64_t)" + tb + " - (uint64_t)" + ta + " - 1) / (uint64_t)" + step + " + 1 : 0; " + k + " < " + cnt + "; " + k + "++) {{ int64_t " + cn + " = (int64_t)((uint64_t)" + ta + " + " + k + " * (uint64_t)" + step + ");"
+      # (an unordered loop's 8 lanes: the counter stays in a..b, said to clang, which can't see it
+      # through the unsigned steps when a isn't a constant: in a chunk's function, where a is the
+      # chunk's start, it then couldn't tell i + j >= 0 in spectral-norm, a signed division a pass)
+      # (only where it can matter, a division or a call of the program's: said always, it kept clang
+      # from vectorizing a plain sum's chunks, 1.8 times the instructions)
+      if n.name.startswith("unordered__t") and lanes_divide(n.kids[n.kids.len - 1]): header = header + " if (" + cn + " < " + ta + ") __builtin_unreachable();"
     else:
       let ok = tmp(&g)
       var cmp = "<"
@@ -11733,6 +11837,10 @@ fn rprove(var g: G, n: Node, ta: Str, tb: Str, s: VScan, var plan: VPlan):
         for k in [48, 40, 33, 32, 31, 30, 29, 28, 27, 26, 24, 22, 20]:
           let c = rp_settle(g, n, ta, tb, s, 1 << k, signed, plan, divs)
           if c.score > best.score: best = c
+          # (in an unordered loop's 8 lanes, a box from 0 as good as a signed one is taken: its guard
+          # tells clang the values aren't negative, which it couldn't see in a chunk's own function,
+          # where (i + j) * (i + j + 1) / 2 was then a signed division: spectral-norm)
+          elif not signed and g.unord_lanes and c.score > 0 and c.score == best.score: best = c
   if best.score == 0: return
   # each mark goes in every copy, or (when it relies on a box) in the hoisted one with its checks
   var need: {Str: Bool} = {}
@@ -11749,13 +11857,18 @@ fn rprove(var g: G, n: Node, ta: Str, tb: Str, s: VScan, var plan: VPlan):
     else: plan.always[id] = m + ""
   for rc in best.calls:
     var ki = -1
-    if rc.key in g.nc_keys: ki = g.nc_keys[rc.key]
+    # (the chunks' code of an unordered loop gets copies of its own: shared with the loop of one chunk,
+    # a copy is called with other arguments, and clang, seeing every call, stopped knowing that the
+    # one-chunk loop's i + j can't be negative: spectral-norm 6.39 G instructions against 5.69 G)
+    var key = rc.key + ""
+    if g.chunk_keys: key = "chunks|" + key
+    if key in g.nc_keys: ki = g.nc_keys[key]
     else:
       ki = g.nc_fns.len
       var mk: {Int: Str} = {}
       for id, m in rc.marks: mk[id] = m + ""
       g.nc_fns.push(NcFn(rc.name + "", rc.name + "__nc{ki}", mk, 0, 0))
-      g.nc_keys[rc.key] = ki
+      g.nc_keys[key] = ki
     var gd = false
     var nd: [Str] = []
     for x, _ in rp_expand(best, rc.deps):
@@ -20227,6 +20340,18 @@ fn rt_runtime() -> Str:
   s += "}}\n"
   s += "/* Integer arithmetic is checked: overflow stops the program instead of silently wrapping. */\n"
   s += "__attribute__((noreturn, cold, noinline)) static void vu_overflow(int line) {{ vu_fail(line, \"integer overflow\"); }}\n"
+  s += "/* The block an unordered loop's chunks' code, moved into a function of its own (cold_else in the\n"
+  s += "   compiler), gets the variables it names in: the thread's own when they fit (the function copies them\n"
+  s += "   out on entry and the sums back on its way out, so one called inside it can reuse it), else the heap.\n"
+  s += "   (malloc in every row of a par loop's rows made spectral-norm 3.5 times slower on 10 threads.) */\n"
+  s += "VU_G VU_TL char vu_cold_buf[1024];\n"
+  s += "static inline char *vu_cold_box(size_t n) {{\n"
+  s += "    if (n <= sizeof vu_cold_buf) return vu_cold_buf;\n"
+  s += "    char *p = (char *)malloc(n);\n"
+  s += "    if (!p) vu_oom();\n"
+  s += "    return p;\n"
+  s += "}}\n"
+  s += "static inline void vu_cold_unbox(char *p) {{ if (p != vu_cold_buf) free(p); }}\n"
   s += "/* An unordered loop's chunks' results added in its fixed tree (SPEC.md, \"Unordered sums\"): adjacent\n"
   s += "   pairs, level by level, an odd one out moving up a level as it is; in place, n >= 1. (Out of line:\n"
   s += "   written as Vu, it was copied with every copy of the loop around the unordered loop.) */\n"
@@ -21912,8 +22037,8 @@ fn rt_runtime() -> Str:
   s += "   runs the failing chunk again on its own thread, uncaught: the body is pure, so that pass's panic,\n"
   s += "   message and backtrace are the ones the loop in order gives. A pass whose recursion overflows a\n"
   s += "   worker's stack parks that worker for good (vu_ap_park) and is handled the same way.\n"
-  s += "   Only when it pays: the first chunk runs on the caller's thread, timed, and the pool is woken for the\n"
-  s += "   others only if they would take longer than VU_AP_WAKE ns at that rate (waking 9 threads and waiting\n"
+  s += "   Only when it pays: the first chunk it is given (the loop's second: the first ran in place, in the\n"
+  s += "   loop's own function) runs on the caller's thread, timed, and the pool is woken for the others only if they would take longer than VU_AP_WAKE ns at that rate (waking 9 threads and waiting\n"
   s += "   for them cost about 40 us on a loaded M1 Max; the measured break-even was 100-200 us of work:\n"
   s += "   CHANGELOG.md, \"Parallel unordered loops\"). */\n"
   s += "typedef struct {{ vu_par_fn fn; void *ctx; uint64_t cnt, fail; uint8_t *st; int64_t parked; pthread_t caller; }} vu_ap_job;\n"

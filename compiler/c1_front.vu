@@ -1450,16 +1450,17 @@ fn unord_lanes(var p: Parser, lo_e: Node, hi_e: Node, lv: Str, body: Node, accs:
 #   if true:                                      (op "unordered", name2 "chunks", names: the sums)
 #     let LO = a
 #     let HI = b
-#     if HI - LO <= UNORD_CH: <the 8 partials over LO..HI>
-#     else:
+#     let HS = LO + min(HI - LO, UNORD_CH)
+#     <the 8 partials over LO..HS>               (chunk 0, in place: all of a loop of one chunk)
+#     if HI <= HS: (nothing)                     (op "likely": the else is a function of its own,
+#     else:                                       cold_else in c4_stmt.vu, unless it runs in order)
 #       let NCH = (HI - LO - 1) / UNORD_CH + 1
-#       var P = [s] * NCH                        (a list a sum)
-#       par for C in 0..NCH:                     (unordered__c...: made a plain for unless autopar says so)
+#       var P = [s] * NCH                        (a list a sum: P[0] is chunk 0's result)
+#       par for C in 1..NCH:                     (unordered__c...: made a plain for unless autopar says so)
 #         let CLO = LO + C * UNORD_CH
 #         var CHI = HI
 #         if HI - CLO > UNORD_CH: CHI = CLO + UNORD_CH
 #         var Q = -0.0
-#         if C == 0: Q = s
 #         <the 8 partials over CLO..CHI, of the body with s renamed Q>
 #         P[C] = Q
 #       s = unordered__tree(P)                   (vu_ap_tree_f/_i in the runtime:)
@@ -1552,14 +1553,19 @@ fn unordered_loop(var p: Parser, node: Node) -> Node:
   var outer: [Node] = []
   outer.push(alet(lo, false, node.kids[0], line))
   outer.push(alet(hi, false, node.kids[1], line))
-  # if HI - LO <= UNORD_CH: one chunk, the 8 partials
+  # chunk 0, the 8 partials over LO..HS (HS = LO + min(HI - LO, UNORD_CH)), in place: all of a loop of
+  # one chunk; then, if there are more, the others (op "likely": its else, the chunks, is a function of
+  # its own: cold_else in c4_stmt.vu)
+  let hs = "unordered__HS{id}"
+  let span = ab("-", an(hi, line), an(lo, line), line)
+  let mn = unord_call(&p, "min", span, ai(UNORD_CH, line), line)
+  outer.push(alet(hs, false, ab("+", an(lo, line), mn, line), line))
+  outer.push(unord_lanes(&p, an(lo, line), an(hs, line), lv, body, accs, line))
   var sel = anode("if", line)
   sel.op = "likely"
-  let span = ab("-", an(hi, line), an(lo, line), line)
-  sel.kids.push(ab("<=", span, ai(UNORD_CH, line), line))
-  var sb = anode("block", line)
-  sb.kids.push(unord_lanes(&p, an(lo, line), an(hi, line), lv, body, accs, line))
-  sel.kids.push(sb)
+  sel.names = copy_strs(accs)   # (the sums: what cold_else in c4_stmt.vu writes back)
+  sel.kids.push(ab("<=", an(hi, line), an(hs, line), line))
+  sel.kids.push(anode("block", line))
   # else: the chunks
   var eb = anode("block", line)
   let span2 = ab("-", an(hi, line), an(lo, line), line)
@@ -1573,7 +1579,7 @@ fn unordered_loop(var p: Parser, node: Node) -> Node:
   var pl = anode("range", line)
   pl.name = c
   pl.is_par = true
-  pl.kids.push(ai(0, line))
+  pl.kids.push(ai(1, line))
   pl.kids.push(an(nch, line))
   var pb = anode("block", line)
   let off = ab("*", an(c, line), ai(UNORD_CH, line), line)
@@ -1589,12 +1595,6 @@ fn unordered_loop(var p: Parser, node: Node) -> Node:
   pb.kids.push(cut)
   for j in 0..accs.len:
     pb.kids.push(alet(qs[j], true, azero(accs[j], line), line))
-    var first = anode("if", line)
-    first.kids.push(ab("==", an(c, line), ai(0, line), line))
-    var fb = anode("block", line)
-    fb.kids.push(aasg("=", an(qs[j], line), an(accs[j], line), line))
-    first.kids.push(fb)
-    pb.kids.push(first)
   let renamed = unord_copy(&p, body, lv, blank_node(), accs, qs)
   pb.kids.push(unord_lanes(&p, an(clo, line), an(chi, line), lv, renamed, qs, line))
   for j in 0..accs.len:

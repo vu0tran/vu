@@ -191,7 +191,7 @@ fn stmts(var g: G, b: Node) -> Bool:
     # A par loop body runs on several threads at once, so it doesn't write the frame.
     let outer = g.src_line
     g.src_line = st.line
-    if not g.par_on: emit(&g, "VU_AT({st.line});")
+    if not g.par_on and not g.no_at: emit(&g, "VU_AT({st.line});")
     hoist_tries(&g, st)
     div = stmt(&g, st)
     if g.pf_lets.len > 0 and st.id in g.pf_lets:
@@ -243,6 +243,7 @@ fn autopar_pick(var g: G, var m: Node):
       let why = autopar_why(g, m.kids[1].kids[last].kids[2].kids[i])
       if why != "":
         m.kids[1].kids[last].kids[2].kids[i].is_par = false
+        m.kids[1].kids[last].v = "in place"
         rep_ap(&g, m.line, "runs in order on one thread: " + why)
       else: rep_ap(&g, m.line, "its chunks run on threads when the first shows the rest would take over 0.2 ms: its body can't conflict with anything")
 
@@ -267,6 +268,14 @@ fn autopar_why(g: G, pl: Node) -> Str:
   var decls: {Str: Bool} = {}
   unord_decls(body, &decls)
   return ap_walk(g, body, decls)
+
+# Whether an unordered loop's lane divides (/ or %) or calls one of the program's functions.
+fn lanes_divide(e: Node) -> Bool:
+  if e.k == "bin" and (e.op == "/" or e.op == "%"): return true
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and not is_builtin(e.kids[0].name): return true
+  for k in e.kids:
+    if lanes_divide(k): return true
+  return false
 
 # The variable a place starts from ("?" when it isn't one).
 fn ap_root(e: Node) -> Str:
@@ -1375,7 +1384,13 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
     if not div: ends.push(snapshot(g))
     restore(&g, snap)
     close(&g)
-    else_part(&g, n, &ends)
+    if n.op == "likely" and n.kids.len == 3 and n.v != "in place": cold_else(&g, n, &ends)
+    elif n.op == "likely" and n.kids.len == 3:
+      let sck = g.chunk_keys
+      g.chunk_keys = true
+      else_part(&g, n, &ends)
+      g.chunk_keys = sck
+    else: else_part(&g, n, &ends)
     return
   open(&g, "{{")
   push_scope(&g, false)
@@ -1436,6 +1451,86 @@ fn else_part(var g: G, n: Node, var ends: [Snap]):
   else:
     let div = block(&g, els, false)
     if not div: ends.push(snapshot(g))
+  close(&g)
+
+# The else block of an unordered loop of more than one chunk (unordered_loop in c1_front.vu, op
+# "likely"), compiled as a function of its own, called with the address of every variable it names
+# (each #defined to its pointer's target there, so the code is the same as in place). In place, the
+# chunks' code in a loop around made clang compile the 8 partials' loop worse, in that loop's other
+# copy too: spectral-norm 6.57 G instructions against main's 5.77 G; called, 5.69 G.
+fn cold_else(var g: G, n: Node, var ends: [Snap]):
+  open(&g, "else {{")
+  var outer: [Str] = []
+  swap(&outer, &g.lines)
+  let sind = g.ind
+  g.ind = 1
+  let sat = g.no_at
+  let sck = g.chunk_keys
+  g.no_at = true
+  g.chunk_keys = true
+  let div = block(&g, n.kids[2], false)
+  if not div: ends.push(snapshot(g))
+  g.no_at = sat
+  g.chunk_keys = sck
+  var wl: [Str] = []
+  swap(&wl, &g.lines)
+  swap(&outer, &g.lines)
+  g.ind = sind
+  let text = join(wl, "\n")
+  # What it names is copied into a block on the heap, and the sums copied back out of it: no address of
+  # the caller's own variables, nor of any copy on its stack, reaches the call. One that did (even of a
+  # copy, even a struct argument the ABI passes by address) let clang take it as escaping and compile
+  # the loops around worse: spectral-norm 6.39 G against 5.69 G with nothing handed over.
+  var pre: [Str] = []
+  var post: [Str] = []
+  var defs: [Str] = []
+  var undefs: [Str] = []
+  var ins: [Str] = []
+  var backs: [Str] = []
+  var off = "0"
+  var seen: {Str: Bool} = {}
+  let cb = tmp(&g)
+  for si in 0..g.scopes.len:
+    for v in copy_ints(g.scopes[si].order):
+      var c = g.vars[v].cname + ""
+      var cty = ""
+      if c.startswith("env->"):
+        # (a closure's capture: the closure's env pointer, env, is what's named)
+        if g.lam_envs_ty.len == 0 or g.lam_envs_ty[g.lam_envs_ty.len - 1] == "": continue
+        c = "env"
+        cty = g.lam_envs_ty[g.lam_envs_ty.len - 1] + " *"
+      else:
+        cty = ct(g, g.vars[v].ty)
+        if g.vars[v].ptr: cty = cty + " *"
+      if c == "" or c in seen or not is_name_start(c[0]) or not has_word(text, c): continue
+      seen[c] = true
+      # (a pointer, a var or borrowed parameter, has its target copied: the code there reads it as
+      # (*name), now a local's address)
+      let isp = g.vars[v].ptr and c != "env"
+      var base = cty
+      if isp: base = ct(g, g.vars[v].ty)
+      var src = "&" + c
+      if isp: src = c + ""
+      ins.push("memcpy(" + cb + " + " + off + ", " + src + ", sizeof(" + base + "));")
+      pre.push("    " + base + " vu_cp_" + c + "; memcpy(&vu_cp_" + c + ", vu_cb + " + off + ", sizeof(" + base + "));")
+      if isp:
+        pre.push("    " + base + " *vu_pp_" + c + " = &vu_cp_" + c + ";")
+        defs.push("#define " + c + " vu_pp_" + c)
+      else: defs.push("#define " + c + " vu_cp_" + c)
+      undefs.push("#undef " + c)
+      if has_str(n.names, g.vars[v].name):
+        post.push("    memcpy(vu_cb + " + off + ", &vu_cp_" + c + ", sizeof(" + base + "));")
+        backs.push("memcpy(" + src + ", " + cb + " + " + off + ", sizeof(" + base + "));")
+      off = off + " + sizeof(" + base + ")"
+  g.ncold += 1
+  let fname = "fn_vu_cold{g.ncold}"
+  g.sigs.push("static __attribute__((noinline)) void " + fname + "(char *vu_cb)")
+  g.bodies.push(join(pre, "\n") + "\n" + join(defs, "\n") + "\n" + text + "\n" + join(undefs, "\n") + "\n" + join(post, "\n"))
+  emit(&g, "char *" + cb + " = vu_cold_box(" + off + ");")
+  for x in ins: emit(&g, x)
+  emit(&g, fname + "(" + cb + ");")
+  for x in backs: emit(&g, x)
+  emit(&g, "vu_cold_unbox(" + cb + ");")
   close(&g)
 
 fn has_try(e: Node) -> Bool:
@@ -1725,6 +1820,12 @@ fn s_range(var g: G, n: Node) -> Bool:
       let k = tmp(&g)
       let cnt = tmp(&g)
       header = "for (uint64_t " + k + " = 0, " + cnt + " = " + ta + " < " + tb + " ? ((uint64_t)" + tb + " - (uint64_t)" + ta + " - 1) / (uint64_t)" + step + " + 1 : 0; " + k + " < " + cnt + "; " + k + "++) {{ int64_t " + cn + " = (int64_t)((uint64_t)" + ta + " + " + k + " * (uint64_t)" + step + ");"
+      # (an unordered loop's 8 lanes: the counter stays in a..b, said to clang, which can't see it
+      # through the unsigned steps when a isn't a constant: in a chunk's function, where a is the
+      # chunk's start, it then couldn't tell i + j >= 0 in spectral-norm, a signed division a pass)
+      # (only where it can matter, a division or a call of the program's: said always, it kept clang
+      # from vectorizing a plain sum's chunks, 1.8 times the instructions)
+      if n.name.startswith("unordered__t") and lanes_divide(n.kids[n.kids.len - 1]): header = header + " if (" + cn + " < " + ta + ") __builtin_unreachable();"
     else:
       let ok = tmp(&g)
       var cmp = "<"
@@ -3200,6 +3301,10 @@ fn rprove(var g: G, n: Node, ta: Str, tb: Str, s: VScan, var plan: VPlan):
         for k in [48, 40, 33, 32, 31, 30, 29, 28, 27, 26, 24, 22, 20]:
           let c = rp_settle(g, n, ta, tb, s, 1 << k, signed, plan, divs)
           if c.score > best.score: best = c
+          # (in an unordered loop's 8 lanes, a box from 0 as good as a signed one is taken: its guard
+          # tells clang the values aren't negative, which it couldn't see in a chunk's own function,
+          # where (i + j) * (i + j + 1) / 2 was then a signed division: spectral-norm)
+          elif not signed and g.unord_lanes and c.score > 0 and c.score == best.score: best = c
   if best.score == 0: return
   # each mark goes in every copy, or (when it relies on a box) in the hoisted one with its checks
   var need: {Str: Bool} = {}
@@ -3216,13 +3321,18 @@ fn rprove(var g: G, n: Node, ta: Str, tb: Str, s: VScan, var plan: VPlan):
     else: plan.always[id] = m + ""
   for rc in best.calls:
     var ki = -1
-    if rc.key in g.nc_keys: ki = g.nc_keys[rc.key]
+    # (the chunks' code of an unordered loop gets copies of its own: shared with the loop of one chunk,
+    # a copy is called with other arguments, and clang, seeing every call, stopped knowing that the
+    # one-chunk loop's i + j can't be negative: spectral-norm 6.39 G instructions against 5.69 G)
+    var key = rc.key + ""
+    if g.chunk_keys: key = "chunks|" + key
+    if key in g.nc_keys: ki = g.nc_keys[key]
     else:
       ki = g.nc_fns.len
       var mk: {Int: Str} = {}
       for id, m in rc.marks: mk[id] = m + ""
       g.nc_fns.push(NcFn(rc.name + "", rc.name + "__nc{ki}", mk, 0, 0))
-      g.nc_keys[rc.key] = ki
+      g.nc_keys[key] = ki
     var gd = false
     var nd: [Str] = []
     for x, _ in rp_expand(best, rc.deps):

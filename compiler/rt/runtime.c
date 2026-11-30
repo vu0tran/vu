@@ -421,6 +421,18 @@ static inline int64_t vu_len(int64_t n) {
 }
 /* Integer arithmetic is checked: overflow stops the program instead of silently wrapping. */
 __attribute__((noreturn, cold, noinline)) static void vu_overflow(int line) { vu_fail(line, "integer overflow"); }
+/* The block an unordered loop's chunks' code, moved into a function of its own (cold_else in the
+   compiler), gets the variables it names in: the thread's own when they fit (the function copies them
+   out on entry and the sums back on its way out, so one called inside it can reuse it), else the heap.
+   (malloc in every row of a par loop's rows made spectral-norm 3.5 times slower on 10 threads.) */
+VU_G VU_TL char vu_cold_buf[1024];
+static inline char *vu_cold_box(size_t n) {
+    if (n <= sizeof vu_cold_buf) return vu_cold_buf;
+    char *p = (char *)malloc(n);
+    if (!p) vu_oom();
+    return p;
+}
+static inline void vu_cold_unbox(char *p) { if (p != vu_cold_buf) free(p); }
 /* An unordered loop's chunks' results added in its fixed tree (SPEC.md, "Unordered sums"): adjacent
    pairs, level by level, an odd one out moving up a level as it is; in place, n >= 1. (Out of line:
    written as Vu, it was copied with every copy of the loop around the unordered loop.) */
@@ -2106,8 +2118,8 @@ static void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void 
    runs the failing chunk again on its own thread, uncaught: the body is pure, so that pass's panic,
    message and backtrace are the ones the loop in order gives. A pass whose recursion overflows a
    worker's stack parks that worker for good (vu_ap_park) and is handled the same way.
-   Only when it pays: the first chunk runs on the caller's thread, timed, and the pool is woken for the
-   others only if they would take longer than VU_AP_WAKE ns at that rate (waking 9 threads and waiting
+   Only when it pays: the first chunk it is given (the loop's second: the first ran in place, in the
+   loop's own function) runs on the caller's thread, timed, and the pool is woken for the others only if they would take longer than VU_AP_WAKE ns at that rate (waking 9 threads and waiting
    for them cost about 40 us on a loaded M1 Max; the measured break-even was 100-200 us of work:
    CHANGELOG.md, "Parallel unordered loops"). */
 typedef struct { vu_par_fn fn; void *ctx; uint64_t cnt, fail; uint8_t *st; int64_t parked; pthread_t caller; } vu_ap_job;

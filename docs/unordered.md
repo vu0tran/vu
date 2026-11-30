@@ -165,6 +165,8 @@ on Vu's pool by itself (SPEC.md, "Unordered sums"; CHANGELOG.md, "Parallel unord
 
 ## Caveats
 
+- Chunk 0 runs in place with the one-chunk code; the chunks after it are a function of their own
+  (cold_else), with their own copies of range-proved calls (CHANGELOG.md, round 5).
 - The rewrite copies the body 18 times (8 lanes and the tail, once for a loop of one chunk and once
   for the chunks); an unordered loop nested in another copies 324 times. The C compiler copes with
   small bodies; a big one costs compile time.

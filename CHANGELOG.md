@@ -5568,7 +5568,8 @@ the memory bandwidth one thread nearly uses; sqrt-and-divide, bound by the arith
 | spectral-norm 8000, par for rows (each row in order) | 0.146 s, 21.48 G | 0.160 s, 25.48 G | 0.403 s (10 threads), 28.23 G |
 | matrix-vector 2000 x 2000 x 300 (rows of 2000: one chunk) | 0.194 s, 2.24 G | 0.196 s, 2.25 G | 1.070 s, 3.39 G |
 
-**Not fixed: spectral-norm is 10% slower (20% more instructions) than with main**, at 4096 passes a
+**Spectral-norm was 10% slower (20% more instructions) than with main; round 5 below brought it to
+3% (sn) and 5% (snt).** What follows is what the first round found, at 4096 passes a
 row too (6.57 G against 5.77 G: one chunk, so the chunks' code never runs). The C of its 8 partials'
 loop is main's; what differs is clang's code for it: main's divides `(i + j) * (i + j + 1) / 2` as an
 unsigned shift, knowing it isn't negative, and this one's as a signed one (74 instructions per 8
@@ -5618,3 +5619,58 @@ one emit for the 620 targeted tests and examples without an unordered loop diffe
 runtime's text (one identical diff for all). Not measured on Linux or x86; wasm builds not tried
 (no zig here). Memory: a loop of n passes keeps n/4096 partial results a sum (and n/4096 bytes on the
 pool): 2 GB for a loop of 2^40 passes.
+
+### Round 5: the spectral-norm cost (branch idea-auto-par)
+
+Asked to remove it. Bisected on the emitted C (each step measured with instructions retired, sn.vu
+at 4096 and 5500 on one thread, snt.vu at 8000 with par rows; main: 5.77 G, 10.40 G, 21.48 G):
+
+- **The cause at 4096 (one chunk, so the chunks' code never runs): the chunks' calls shared the
+  one-chunk loop's copies of `a()`.** The range proofs make a copy of a function a loop calls for
+  the facts proved at the call (`fn_a__nc9`); the chunks' copy of the body asked for the same facts
+  and got the same copies. With callers in both the row loop and the chunks' function, clang no
+  longer knew, seeing every call, that `i + j` can't be negative there, and divided `(i + j) *
+  (i + j + 1) / 2` with a signed division (74 instructions per 8 passes against 66). Proof: in the
+  emitted C, giving the chunks' functions renamed duplicates of the copies took 6.39 G to 5.69 G.
+  Now the chunks' code gets copies of its own (`g.chunk_keys`, the key prefixed in rp_plan).
+- **The chunks' code also had to leave the function.** With separate copies but the chunks' code in
+  place (in the row loop's hoisted and checked copies), still 6.44-6.57 G. The else branch is now a
+  function of its own (`cold_else`, c4_stmt.vu), handed the variables it names in a per-thread block
+  (`vu_cold_box`) and handing the sums back: any address of the caller's (even of a copy on its stack,
+  even a struct argument the ABI passes by address) reaching the call put 6.39 G back. Two dead ends on
+  the way: `__attribute__((cold))` on it compiled a sequential chunk loop inside it for size (snt 3.5x
+  slower), and malloc for the block was suspected and replaced, though the slow run it was blamed for
+  turned out to be a first run's noise.
+- **Chunk 0 now runs in place.** The rest was the chunk function itself, whose 8 partials run from the
+  chunk's start (a variable) and where clang again lost `i + j >= 0` (sn 5500 still 12.1 G). The loop
+  now runs chunk 0 (`LO .. LO + min(HI - LO, 4096)`) with the one-chunk code, in the caller, always,
+  and only the chunks after it in the chunks' code; a loop of one chunk is that code alone, as before.
+  Same result (chunk 0 started at the sum's value either way). sn 5500: 12.1 -> 10.87 G.
+- **What else was tried.** A box from 0 for the range proofs' guard in the 8 partials when it proves
+  as much as a signed one (kept: it tells clang the values aren't negative); `if (t < lo)
+  __builtin_unreachable()` on the partials' counter (kept only for bodies that divide or call one of
+  the program's functions: said always, it stopped clang vectorizing a plain sum's chunks, 1.8 times
+  the instructions); counting the chunk's passes from 0 (worse, reverted); the sequential chunks of a
+  loop that can't use the pool in place instead of in their function (kept: snt 23.99 -> 23.58 G).
+
+Measured again (same machine and method as above, load 2.3-3.0, medians of 5):
+
+| | main | before round 5 | now | Rust |
+|---|---|---|---|---|
+| spectral-norm 4096, one thread | 5.77 G | 6.57 G | 5.73 G | |
+| spectral-norm 5500, one thread | 0.514 s, 10.40 G | 0.576 s, 12.50 G | 0.531 s, 10.87 G | 1.153 s, 13.33 G |
+| spectral-norm 8000, par rows | 0.146 s, 21.48 G | 0.160 s, 25.48 G | 0.153 s, 23.58 G | 0.400 s (10 threads), 28.23 G |
+| matrix-vector 2000 x 2000 x 300 | 0.194 s, 2.24 G | 0.196 s, 2.25 G | 0.193 s, 2.26 G | 1.069 s, 3.39 G |
+
+So spectral-norm is now 3% slower than main at 5500 (4.5% more instructions) and 5% at 8000 with par
+rows (10% more instructions): not within noise. What's left is the chunks after the first, whose 8
+partials (in the chunks' function, or in place for a loop that can't use the pool) still divide with
+a sign: 1404 of 5500 passes a row, 3904 of 8000. Not fixed. The kernels kept their gains (kernel
+time, main / auto-par / Rust / rayon): sum 10M x 20 0.0263 / 0.0165 / 0.1872 / 0.0242 s, dot 0.0514 /
+0.0297 / 0.1893 / 0.0287, sum of squares 0.0263 / 0.0167 / 0.1874 / 0.0245, sqrt and divide 0.1138 /
+0.0338 / 0.1915 / 0.0296; dot 1M x 200 0.0490 / 0.0327, sqrt and divide 1M 0.1158 / 0.0347; at 100K
+passes every kernel within 2% of main (sum 0.215 / 0.223 G instructions). The C for the 620 targeted
+tests and examples without an unordered loop still differs from main's only in the runtime's text.
+Tests: the 109 unordered, autopar and par targeted tests pass run_targeted, the new ones try.sh, and
+the autopar and unordered ones TSan (all threads and 2; 1183 excepted as before). Every result's bits
+are unchanged (the tests' Python models).
