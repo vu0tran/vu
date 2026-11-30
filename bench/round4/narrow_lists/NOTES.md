@@ -26,12 +26,14 @@ compiler's business (as with `[Bool]` kept as bits and the struct-of-arrays rewr
 - **Loops** (nl_versions): a loop that names such lists is made in copies, chosen before it runs by
   their widths, for the most used lists (weighted by loop depth; a store or push counts a quarter),
   at most 16 copies for a loop nest. A list the loop only reads gets a copy for each width, where its
-  reads are plain loads of that size (vectorized: the sum loops below). A list the loop changes gets
+  reads are plain loads of that size (which the C compiler vectorizes: sum.vu's scans take about 1.2
+  instructions an element, counted, not read in the assembly). A list the loop changes gets
   an 8-byte copy, which is the loop as it always was (a store can't widen an 8-byte list; a push
   doesn't narrow there, the list is looked at after the loop instead), and copies that guess 1, 2 or
   4 bytes, where each access tests that the width is still the guess (one compare; a widening store
-  makes it fail for the rest of the loop, which then takes the general way). Lists that never get big
-  stay at 8 bytes, so their loops run the 8-byte copy: the old code after one test.
+  makes it fail for the rest of the loop, which then takes the general way). When some lists get no
+  copies of their own, one more copy comes first, with every list at 8 bytes. Lists that never get
+  big stay at 8 bytes, so their loops run that copy: the old code after a test or two.
 - Sorting a narrow list sorts its elements at their width (radix sort, 1/2/4 key bytes). Gathers
   (`xs[idx[i]]`), lookups and inserts fetched ahead read a narrow index list at its width
   (VU_GPF_IXN, vu_mpfn, vu_pf_atn).
