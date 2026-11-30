@@ -53,7 +53,7 @@ static inline @@VC@@ *vu_mfindv_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
    cache. Only a hint: it reads m's header and the key, and a prefetch never faults; the loop runs as
    it would without it. */
 #ifndef VU_PFS_BYTES
-#define VU_PFS_BYTES (8 << 20)
+#define VU_PFS_BYTES vu_tune(VU_T_PF)
 #endif
 static inline void vu_mpfs_@@M@@(const @@M@@ *m, const @@KC@@ *ks, int64_t j, int64_t n) {
     if (j >= n || !m->nidx || (uint64_t)m->nidx * sizeof(uint32_t) + (uint64_t)m->nents * sizeof(ME_@@M@@) < (uint64_t)VU_PFS_BYTES) return;
@@ -188,7 +188,7 @@ static void drop_@@M@@(@@M@@ *p) {
    which never faults. A ring keeps each key's hash and entry between its stages. Measured:
    bench/strmap/NOTES.md. */
 #ifndef VU_PF_BYTES
-#define VU_PF_BYTES (8 << 20)
+#define VU_PF_BYTES vu_tune(VU_T_PF)
 #endif
 #ifndef VU_SPF_RING
 #ifndef VU_SPF_D

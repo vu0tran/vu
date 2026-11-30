@@ -18,6 +18,7 @@
 #if defined(__APPLE__) || defined(__wasi__)
 #ifdef __APPLE__
 #define fwrite_unlocked fwrite
+#include <sys/sysctl.h>
 #endif
 /* macOS has getentropy (at most 256 bytes a call) instead of getrandom */
 static ssize_t getrandom(void *buf, size_t n, unsigned flags) {
@@ -447,6 +448,78 @@ static inline __attribute__((always_inline)) int64_t vu_mod(int64_t a, int64_t b
 static inline uint64_t vu_pf_div(uint64_t a, uint64_t b) { int64_t x = (int64_t)a, y = (int64_t)b; return y == 0 ? 0 : y == -1 ? (uint64_t)0 - a : (uint64_t)(x / y); }
 static inline uint64_t vu_pf_mod(uint64_t a, uint64_t b) { int64_t x = (int64_t)a, y = (int64_t)b; return y == 0 || y == -1 ? 0 : (uint64_t)(x % y); }
 static inline uint64_t vu_pf_at(const int64_t *d, int64_t n, uint64_t i) { return i < (uint64_t)n ? (uint64_t)d[i] : 0; }
+/* The machine's caches, for the size thresholds of the memory-latency transformations (each_prefetch,
+   ins_prefetch, each_str_prefetch, gather prefetch, chase_loop): below a threshold the data is mostly
+   in cache and fetching ahead only costs time. Each threshold was measured on an M1 Max, whose
+   performance cores share a 12 MB L2 (VU_TUNE_REF); on another machine it is scaled by that machine's
+   cache (vu_tune_cache), so a threshold follows the cache the data has to outgrow. Read once, lazily,
+   by the first loop that asks (vu_tune), from sysctl on macOS and /sys on Linux; nothing is read by a
+   program that has no such loop. Only speed depends on it: either copy of a loop does the same thing.
+   Every thread that gets there first computes the same values, so the race is benign (and atomic,
+   for ThreadSanitizer). VU_CDEFS="VU_TUNE_CACHE=bytes" fixes the cache size, to measure. */
+enum { VU_T_PF, VU_T_GPF, VU_T_GPFL, VU_T_CHASE, VU_T_KEYS, VU_T_HOPS, VU_T_N };
+#define VU_TUNE_REF ((uint64_t)12 << 20)
+static uint64_t vu_tune_v[VU_T_N];
+static __attribute__((unused)) uint64_t vu_tune_rd(const char *path) {
+#if defined(__linux__)
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char b[64] = {0};
+    size_t n = fread(b, 1, sizeof b - 1, f);
+    fclose(f);
+    b[n] = 0;
+    char *e;
+    unsigned long long v = strtoull(b, &e, 10);
+    if (*e == 'K') v <<= 10; else if (*e == 'M') v <<= 20;
+    return v;
+#else
+    (void)path; return 0;
+#endif
+}
+/* (the cache a loop's data must outgrow before fetching ahead pays, in bytes) */
+static __attribute__((unused)) uint64_t vu_tune_cache(void) {
+#ifdef VU_TUNE_CACHE
+    return (uint64_t)(VU_TUNE_CACHE);
+#else
+    uint64_t l2 = 0;
+#if defined(__APPLE__)
+    int64_t v = 0; size_t n = sizeof v;
+    if (sysctlbyname("hw.perflevel0.l2cachesize", &v, &n, NULL, 0) != 0 || v <= 0) { v = 0; n = sizeof v; sysctlbyname("hw.l2cachesize", &v, &n, NULL, 0); }
+    l2 = v > 0 ? (uint64_t)v : 0;
+#elif defined(__linux__)
+    for (int i = 0; i < 8; i++) {
+        char p[96];
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu0/cache/index%d/level", i);
+        uint64_t lv = vu_tune_rd(p);
+        if (!lv) break;
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu0/cache/index%d/size", i);
+        if (lv == 2) l2 = vu_tune_rd(p);
+    }
+#endif
+    return l2 ? l2 : VU_TUNE_REF;
+#endif
+}
+static __attribute__((noinline, cold, unused)) uint64_t vu_tune_init(int k) {
+    uint64_t c = vu_tune_cache();
+    if (c < VU_TUNE_REF / 64) c = VU_TUNE_REF / 64;
+    if (c > VU_TUNE_REF * 16) c = VU_TUNE_REF * 16;
+    /* (at M1's 12 MB, exactly the measured constants) */
+    uint64_t v[VU_T_N];
+    v[VU_T_PF] = ((uint64_t)8 << 20) * c / VU_TUNE_REF;
+    v[VU_T_GPF] = ((uint64_t)4 << 20) * c / VU_TUNE_REF;
+    v[VU_T_GPFL] = ((uint64_t)256 << 10) * c / VU_TUNE_REF;
+    v[VU_T_CHASE] = ((uint64_t)8 << 20) * c / VU_TUNE_REF;
+    v[VU_T_KEYS] = (uint64_t)131072 * c / VU_TUNE_REF;
+    /* (a random tree's searches take about 2 ln n hops: n nodes in c bytes) */
+    double h = 23.0 + 2.0 * log((double)c / (double)VU_TUNE_REF);
+    v[VU_T_HOPS] = h < 8 ? 8 : (uint64_t)(h + 0.5);
+    for (int i = 0; i < VU_T_N; i++) __atomic_store_n(&vu_tune_v[i], v[i] ? v[i] : 1, __ATOMIC_RELAXED);
+    return v[k] ? v[k] : 1;
+}
+static inline __attribute__((unused)) uint64_t vu_tune(int k) {
+    uint64_t v = __atomic_load_n(&vu_tune_v[k], __ATOMIC_RELAXED);
+    return __builtin_expect(v != 0, 1) ? v : vu_tune_init(k);
+}
 /* ins_prefetch's sample of a loop's keys, taken before the loop when its map is small now but its passes
    could make it big: VU_PF_SAMPLE keys spread over the passes, in a set of their own. n samples of G
    different keys repeat about n^2 / 2G times, so few repeats say there are at least VU_PF_KEYS
@@ -455,7 +528,7 @@ static inline uint64_t vu_pf_at(const int64_t *d, int64_t n, uint64_t i) { retur
    fetched for either (vu_mpf_on): bench/lib/idmap's m[i] = ... took 10% more instructions. */
 #define VU_PF_SAMPLE 1024
 #ifndef VU_PF_KEYS
-#define VU_PF_KEYS 131072
+#define VU_PF_KEYS vu_tune(VU_T_KEYS)
 #endif
 typedef struct { uint64_t key[2 * VU_PF_SAMPLE]; uint8_t used[2 * VU_PF_SAMPLE]; int64_t n, dup, lo, hi; } vu_pf_smp;
 static inline void vu_pf_smp_add(vu_pf_smp *s, uint64_t k) {
@@ -885,10 +958,28 @@ static void vu_bits_free(vu_bits *b) { free(b->data); b->data = NULL; }
    VU_GPF_BYTES (a list of lists: VU_GPF_LBYTES, counting a line for each inner list) is mostly in
    cache, and its loops don't prefetch (bench/gather/NOTES.md). */
 #ifndef VU_GPF_BYTES
-#define VU_GPF_BYTES ((uint64_t)4 << 20)
+#define VU_GPF_BYTES vu_tune(VU_T_GPF)
 #endif
 #ifndef VU_GPF_LBYTES
-#define VU_GPF_LBYTES ((uint64_t)256 << 10)
+#define VU_GPF_LBYTES vu_tune(VU_T_GPFL)
+#endif
+/* (chase_loop's: lists of at least VU_CHASE_BYTES, and trees whose sampled searches took VU_CHASE_HOPS
+   links each, are chased several at a time) */
+#ifndef VU_CHASE_BYTES
+#define VU_CHASE_BYTES vu_tune(VU_T_CHASE)
+#endif
+#ifndef VU_CHASE_HOPS
+#define VU_CHASE_HOPS vu_tune(VU_T_HOPS)
+#endif
+/* (how far ahead each_prefetch, ins_prefetch and each_str_prefetch fetch, in passes: c4_stmt.vu) */
+#ifndef VU_PF_AHEAD
+#define VU_PF_AHEAD 16
+#endif
+#ifndef VU_IPF_AHEAD
+#define VU_IPF_AHEAD 16
+#endif
+#ifndef VU_SPF_AHEAD
+#define VU_SPF_AHEAD 32
 #endif
 /* (the distances, chosen by the compiler; VU_CDEFS="VU_GPF_DFIX=32 VU_GPF_DLFIX=8" fixes them, to tune) */
 #ifdef VU_GPF_DFIX

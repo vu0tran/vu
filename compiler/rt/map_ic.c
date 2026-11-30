@@ -155,7 +155,7 @@ static inline @@VC@@ *vu_mfindv_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
    when vu_mpf_big said, before it started, that m's buckets take at least VU_PF_BYTES: a smaller
    table is mostly in cache, where the extra hash costs time (bench/interleave/NOTES.md). */
 #ifndef VU_PF_BYTES
-#define VU_PF_BYTES (8 << 20)
+#define VU_PF_BYTES vu_tune(VU_T_PF)
 #endif
 static inline bool vu_mpf_big_@@M@@(const @@M@@ *m) { return (uint64_t)m->nidx * sizeof(ME_@@M@@) >= (uint64_t)VU_PF_BYTES; }
 /* (ks[j] when j < n: the key ahead. Every field a lookup reads is read first, unconditionally: the
