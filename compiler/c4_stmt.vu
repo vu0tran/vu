@@ -5935,27 +5935,46 @@ fn lix_loop(var g: G, n: Node) -> Int:
     names.push(name + "")
   if names.len == 0: return 0
   open(&g, "{{")
+  var ixs: [Str] = []
+  var on: [Str] = []
   for name in names:
     let ix = tmp(&g)
     emit(&g, "vu_lix " + ix + " __attribute__((cleanup(vu_lix_drop))) = {{0}};   /* searches of " + name + " (lix_loop) */")
-    g.lix[name] = ix
     let v = lookup(g, name)
-    g.lix_v[name] = v
     emit(&g, lix_fn(inner_of(g.vars[v].ty)) + "_init(&" + ix + ", (" + var_lv(g, v) + ").len);")
+    ixs.push(ix)
+    on.push(ix + ".on")
+  # two copies, chosen by whether a list is long enough for an index: with one, the loop as before
+  # (with the other copy beside it, clang compiled a short list's search loop with 34 more
+  # instructions a search)
   g.lix_skip[n.id] = true
+  let before = snapshot(g)
+  open(&g, "if (" + join(on, " || ") + ") {{")
+  for i in 0..names.len:
+    g.lix[names[i]] = ixs[i] + ""
+    g.lix_v[names[i]] = lookup(g, names[i])
   let d = stmt(&g, n)
+  for name in names: lix_note(&g, n.line, "searches of " + name + " look in an index once they pay")
+  close(&g)
+  restore(&g, before)
+  open(&g, "else {{")
+  # (no index in this copy, nor in its inner loops: "")
+  for name in names: g.lix[name] = ""
+  g.rep_mute += 1
+  let d2 = stmt(&g, n)
+  g.rep_mute -= 1
+  close(&g)
   g.lix_skip.remove(n.id)
   for name in names:
     g.lix.remove(name)
     g.lix_v.remove(name)
-    lix_note(&g, n.line, "searches of " + name + " look in an index once they pay")
   close(&g)
-  if d: return 2
+  if d and d2: return 2
   return 1
 
 # A hand-written search loop n of a list with an index (lix_loop): the index finds the position p,
-# and the loop runs as written over p..p + 1 (or no passes): 0 if n isn't one, else 1, or 2 when it
-# doesn't end
+# and the loop runs as written over p..p + 1 (or no passes), or over the whole list once the index
+# is off (its table dropped): 0 if n isn't one, else 1, or 2 when it doesn't end
 fn lix_range(var g: G, n: Node) -> Int:
   let m = lix_range_match(n)
   if not m.ok: return 0
@@ -5974,7 +5993,7 @@ fn lix_range(var g: G, n: Node) -> Int:
   let vhi = new_var(&g, "$" + chi, "Int", chi, "local", true, false, n.line)
   declare(&g, vhi)
   emit(&g, "int64_t " + clo + " = 0, " + chi + " = 0;")
-  # (a list too short for an index: the loop as written, over all of it)
+  # (an index that's off, its table dropped: the loop over all of the list)
   emit(&g, "if (!" + ix + ".on) " + chi + " = (" + var_lv(g, lv) + ").len;")
   # (what the search looks for is computed as on the first pass, so only when there is one)
   open(&g, "else if ((" + var_lv(g, lv) + ").len > 0) {{")
