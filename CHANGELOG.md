@@ -5458,3 +5458,70 @@ The prefetch tests were renumbered 1082-1086 (main took 1064-1081); one of them 
 nested loop isn't fetched ahead. All 1003 targeted tests passed (`run_quick.sh ""`) after the tree
 change; 121 map/dense/prefetch/tree/json tests after the rebuild change; try.sh (ASan/UBSan, C
 audit) on every new test. Not measured on Linux.
+
+## Unordered loops' map lookups reordered for locality (branch idea-reorder)
+
+`unordered for i in a..b: s += m.get(xs[i], d)` (or `m[xs[i]]`, `-=`, `if xs[i] in m: s += c`), m an
+`{Int: Int}` or `{Int: Float}` variable and xs an `[Int]`: the loop already says the order of its
+terms doesn't matter beyond the unordered sum's own fixed order, and a body that is one lookup into
+one sum changes nothing else, so the compiler may now run the lookups in another order (ro_loop in
+c4_stmt.vu, vu_mro_* in rt/map_ic.c, vu_rsum in rt/runtime.c). Before the loop the table and the
+number of lookups pick a plan: under 8 MB, the loop as written; under 512 MB (or fewer lookups than
+half the buckets), in order with each probe's start fetched 16 ahead; from 512 MB, the keys
+partitioned by the top bits of their bucket (2^10 parts of 512 KB for a 512 MB table, in chunks of
+half the buckets) and probed part by part. The sum keeps the unordered loop's semantics exactly: a
+Float sum's terms are put back in pass order and added into the same 8 partials and tree (the same
+bits); an Int sum is exact in any order and is taken only when |s| + sum |term| fits (then no order
+overflows); a missing key with `m[k]`, an Int sum that might overflow, a range outside the list, or
+no memory, and the loop runs as written from the start, stopping where it would. SPEC.md says so
+("Unordered sums"); nothing a program can see changes. `vu check --checks` notes the loops. The
+environment variable VU_RO_BYTES moves the partitioning line (the tests use it).
+
+Measured on the M1 Max, medians of 5 alternating runs, identical output, load 3-8 (every table and
+the hand-written prototype: bench/reorder/NOTES.md). rd.vu, a `{Int: Int}` map and an Int sum of
+`m.get`, against origin/main's build of the same program, origin/main's plain `for k in keys` loop
+(fetched ahead since round 1 of interleaving), and Rust (std HashMap with a one-multiply hasher,
+`iter().map().sum()`):
+
+| keys (table), lookups | origin/main unordered | origin/main `for` | this branch | Rust |
+|---|---|---|---|---|
+| 16M (512 MB), 48M | 0.897 s, 7.02 G instr | 0.461 s, 7.85 G | 0.460 s, 9.01 G | 0.594 s, 5.03 G |
+| 8M (256 MB), 24M | 0.387 s | 0.202 | 0.221 | 0.258 |
+| 4M (128 MB), 12M | 0.171 | 0.090 | 0.100 | 0.123 |
+| 2M (64 MB), 6M | 0.070 | 0.039 | 0.040 | 0.054 |
+| 100K (4 MB), 20M | 0.164 s, 1.44 G | 0.147 | 0.165 s, 1.44 G | 0.180 |
+
+So the branch's unordered loop is 1.7-1.95x origin/main's and 1.2-1.35x Rust's from 64 MB up, and
+unchanged below 8 MB (the same instructions). Most of that is fetching ahead, which origin/main did
+only for plain `for` loops; partitioning itself adds 12.5% at 512 MB (in one binary: 0.469 s
+partitioned against 0.536 s in order) and cost 5% and 18% at 256 and 128 MB, which is where the line
+was put. Against origin/main's fetched-ahead `for` loop it's the same at 512 and 64 MB and 5-10% slower
+at 128 and 256 MB, with fewer instructions (not explained). Float sums (rdf.vu): 512 MB 0.863 s ->
+0.539 s (Rust 0.560 s), 128 MB 0.166 -> 0.106 s (Rust 0.107 s); putting the terms back in order costs
+what partitioning saves at 512 MB (0.580 s partitioned, 0.555 s in order). By hand, gathers from a big
+list (`s += ys[ix[i]]`) gained only 1.1-1.25x from partitioning (the core already overlaps their
+misses) and weren't built. One trap found by instruction counts: the term buffer's int64_t stores
+could alias the map's header as far as clang knew, so it reread the header after each (35
+instructions a lookup, 0.659 s); a local copy of the header fixed it (0.510 s).
+
+Attack rounds (targeted 1160-1173, `tests/try.sh` on each: ASan/UBSan clean, same output, no C
+warnings; expected values from Python models in bench/reorder/models):
+1. Int sums with defaults, `m[k]`, `-=` and `in` over ranges from 0 and not, of 0, 63, 100,000 and
+   4.2M passes (1160); Float sums' bits against a Python model of the 8 partials, -0.0 starts and
+   missing keys (1161); a missing key at pass 3,000,001 (1162, panics as written); Int terms of
+   +-2^62, an Int min start, an exact Int max (1163); a real overflow (1164); dense and values-only
+   maps with keys below, past and removed (1165); a var parameter, nested and `par for` loops, a task
+   (1166); a range past the list (1167); Float specials: inf, nan, +-1e308 per partial, subnormals,
+   signed zeros (1168). Found: the reordered lookups' own checks ran before the loop's, so a moved
+   map was reported at the loop's line instead of the lookup's (1169), and a Float bound gave a
+   different message (1170); now the loop as written is compiled first and its C put in the else.
+   My own mistakes aside (a model that removed keys from the wrong map), nothing else.
+2. Other value types (1171): an `in` count over `{Int: Str}` was taken, and its C didn't compile
+   (`vu_mro_M3_IntStr` undeclared: only the plain-value template has it); now only Int and Float
+   values. Inline `par for` and a plain loop around an unordered one (1172): nothing.
+3. Int min as a term with `-=` and `+=` (1173, UBSan on the |v| sum): nothing.
+The partitioned path needs 512 MB tables, too big for a targeted test under the sanitizers:
+tests/run_cli.sh runs 1160, 1161, 1162 and 1165 again under ASan with VU_RO_BYTES=128 MB, so they
+partition (checked with a trace build, -DVU_RO_TRACE). All 1018 targeted tests pass (`run_quick.sh ""`), and
+run_cli.sh but for `build --static` (it fails on macOS, which has no static libc). The full gate was not run here. Not
+measured on Linux or x86.

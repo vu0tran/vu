@@ -814,7 +814,7 @@ static inline @@VC@@ vu_mgetorp_@@M@@(const @@M@@ *m, const @@KC@@ *k, @@VC@@ d)
    loop's probes is fetched 16 ahead too). The terms are left in
    that order with each pass's part, and vu_rsum puts them back in pass order for a Float sum. The
    keys are taken in chunks of half the table's buckets (at least 2^20), so the memory added is at
-   most about half of the table's. Measured (bench/reorder/NOTES.md, M1 Max): partitioning cost more
+   most about a third of a hashed table's bytes. Measured (bench/reorder/NOTES.md, M1 Max): partitioning cost more
    than it saved for tables of 128 and 256 MB (the in-order loop fetching ahead was 5-15% faster) and
    saved 13% at 512 MB, so tables from VU_RO_BYTES are partitioned; the environment variable
    VU_RO_BYTES, when set, takes its place (the tests use it to reach the partitioned lookups with

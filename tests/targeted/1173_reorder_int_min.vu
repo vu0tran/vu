@@ -1,0 +1,30 @@
+# attack: Int min as a term of a reordered Int sum (a 300,000-key map, 8 MB: fetched ahead): `s -= m.get(k, Int min)` from -1 where only pass 0's key is missing (-1 - Int min is Int max, which fits, but |term| is 2^63, so the reordered sum gives up: its |v| must not overflow on the way, UBSan watching) and `s += m.get(k, Int min)` from 5 with the same key (Int min + 5); every other value 0
+# expect: output 9223372036854775807 -9223372036854775803 0
+fn sub(m: {Int: Int}, keys: [Int], s0: Int) -> Int:
+    var s = s0
+    let d = -9223372036854775807 - 1
+    unordered for i in 0..keys.len:
+        s -= m.get(keys[i], d)
+    return s
+
+fn add(m: {Int: Int}, keys: [Int], s0: Int) -> Int:
+    var s = s0
+    let d = -9223372036854775807 - 1
+    unordered for i in 0..keys.len:
+        s += m.get(keys[i], d)
+    return s
+
+fn main():
+    var m: {Int: Int} = {}
+    var keys: [Int] = []
+    var x = 61
+    for i in 0..300000:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        keys.push(x >> 20)
+        m[x >> 20] = 0
+    let k0 = keys[0]
+    m.remove(k0)
+    let a = sub(m, keys, -1)
+    let b = add(m, keys, 5)
+    m[k0] = 0
+    print("{a} {b} {sub(m, keys, 0)}")

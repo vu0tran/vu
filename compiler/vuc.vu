@@ -34294,7 +34294,7 @@ fn map_code_ic(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "   loop's probes is fetched 16 ahead too). The terms are left in\n"
   s += "   that order with each pass's part, and vu_rsum puts them back in pass order for a Float sum. The\n"
   s += "   keys are taken in chunks of half the table's buckets (at least 2^20), so the memory added is at\n"
-  s += "   most about half of the table's. Measured (bench/reorder/NOTES.md, M1 Max): partitioning cost more\n"
+  s += "   most about a third of a hashed table's bytes. Measured (bench/reorder/NOTES.md, M1 Max): partitioning cost more\n"
   s += "   than it saved for tables of 128 and 256 MB (the in-order loop fetching ahead was 5-15% faster) and\n"
   s += "   saved 13% at 512 MB, so tables from VU_RO_BYTES are partitioned; the environment variable\n"
   s += "   VU_RO_BYTES, when set, takes its place (the tests use it to reach the partitioned lookups with\n"

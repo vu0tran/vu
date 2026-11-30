@@ -9173,7 +9173,7 @@ static inline int64_t vu_mgetorp_M3_IntInt(const M3_IntInt *m, const int64_t *k,
    loop's probes is fetched 16 ahead too). The terms are left in
    that order with each pass's part, and vu_rsum puts them back in pass order for a Float sum. The
    keys are taken in chunks of half the table's buckets (at least 2^20), so the memory added is at
-   most about half of the table's. Measured (bench/reorder/NOTES.md, M1 Max): partitioning cost more
+   most about a third of a hashed table's bytes. Measured (bench/reorder/NOTES.md, M1 Max): partitioning cost more
    than it saved for tables of 128 and 256 MB (the in-order loop fetching ahead was 5-15% faster) and
    saved 13% at 512 MB, so tables from VU_RO_BYTES are partitioned; the environment variable
    VU_RO_BYTES, when set, takes its place (the tests use it to reach the partitioned lookups with
@@ -10223,7 +10223,7 @@ static inline bool vu_mgetorp_M3_IntBool(const M3_IntBool *m, const int64_t *k, 
    loop's probes is fetched 16 ahead too). The terms are left in
    that order with each pass's part, and vu_rsum puts them back in pass order for a Float sum. The
    keys are taken in chunks of half the table's buckets (at least 2^20), so the memory added is at
-   most about half of the table's. Measured (bench/reorder/NOTES.md, M1 Max): partitioning cost more
+   most about a third of a hashed table's bytes. Measured (bench/reorder/NOTES.md, M1 Max): partitioning cost more
    than it saved for tables of 128 and 256 MB (the in-order loop fetching ahead was 5-15% faster) and
    saved 13% at 512 MB, so tables from VU_RO_BYTES are partitioned; the environment variable
    VU_RO_BYTES, when set, takes its place (the tests use it to reach the partitioned lookups with
@@ -217279,7 +217279,7 @@ VU_FN vu_str fn_map_code_ic(vu_str *restrict v_m, vu_str *restrict v_kc, vu_str 
     #line 34297 "vuc.vu"
     VU_AT(34297);
     #line 34297 "vuc.vu"
-    ({ vu_str _t2617 = vu_str_lit("   most about half of the table's. Measured (bench/reorder/NOTES.md, M1 Max): partitioning cost more\n", 101); vu_str_cat(&v_s, &_t2617); drop_Str(&_t2617); });
+    ({ vu_str _t2617 = vu_str_lit("   most about a third of a hashed table's bytes. Measured (bench/reorder/NOTES.md, M1 Max): partitioning cost more\n", 115); vu_str_cat(&v_s, &_t2617); drop_Str(&_t2617); });
     #line 34298 "vuc.vu"
     VU_AT(34298);
     #line 34298 "vuc.vu"
