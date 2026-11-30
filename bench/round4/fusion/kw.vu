@@ -1,0 +1,18 @@
+# Words checked against a keyword list written as a literal (vlint's and vgolint's name tables).
+fn main():
+  let n = arg(1, 5000000)
+  let vocab = ["if", "x", "count", "else", "for", "total", "while", "i", "return", "name", "fn", "value", "let", "j", "var", "item"]
+  var words: [Str] = []
+  var s = 12345
+  for i in 0..n:
+    s = (s * 1103515245 + 12345) % 2147483648
+    words.push(vocab[(s >> 8) % vocab.len])
+  var hits = 0
+  var lens = 0
+  for w in words:
+    for k in ["if", "else", "for", "while", "return", "fn", "let", "var", "match", "break"]:
+      if w == k:
+        hits += 1
+        lens += k.len
+        break
+  print("{hits} {lens}")

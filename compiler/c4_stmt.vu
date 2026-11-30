@@ -5387,6 +5387,47 @@ fn each_split(var g: G, n: Node) -> Bool:
   rep_leave(&g, pushed)
   return false
 
+const LIT_FUSE_MAX = 256
+
+# for x in [a, b, c]: whether the literal's elements can sit in a C array on the stack instead of a
+# list made (and freed) each time the loop starts. Plain values (Int, Float, Byte, Bool, plain
+# structs and enums) always; Str when the loop doesn't write the variable (each element is then a
+# hidden local dropped where the list would have been). The elements are evaluated in order before
+# the first pass, as the list's were, so panics and effects keep their order.
+fn lit_fusable(var g: G, n: Node) -> Bool:
+  let e = n.kids[0]
+  if e.k != "list" or n.name2 != "" or e.kids.len == 0 or e.kids.len > LIT_FUSE_MAX: return false
+  let t = probe_type(&g, e)
+  if t == "" or tkind(g, t) != "list": return false
+  let et = inner_of(t)
+  if et == "Str": return not n.flag
+  return is_copy(g, et) and et != "~nil" and tkind(g, et) != "lfn" and tkind(g, et) != "cap"
+
+# The elements of list literal e stored into a stack array, and a list header over it (never dropped:
+# it owns nothing; Str elements are owned by hidden locals of the enclosing scope). Returns the header's name.
+fn lit_array(var g: G, e: Node, t: Str) -> Str:
+  var et = ""
+  var codes: [Str] = []
+  for it in e.kids:
+    let c = value(&g, it, et)
+    if et == "": et = c.ty + ""
+    if et == "Str":
+      # (an owned Str: held by a local the scope drops, as the list would have dropped it)
+      let hn = tmp(&g)
+      let hv = new_var(&g, "$", "Str", hn, "local", true, false, it.line)
+      emit(&g, "vu_str " + hn + " = " + c.code + ";")
+      order_push(&g, hv)
+      codes.push(hn)
+    else:
+      codes.push(c.code)
+  let lt = reg(&g, "[" + et + "]")
+  let arr = tmp(&g)
+  let hdr = tmp(&g)
+  emit(&g, ct(g, et) + " " + arr + "[{codes.len}];")
+  for i in 0..codes.len: emit(&g, arr + "[{i}] = " + codes[i] + ";")
+  emit(&g, ct(g, lt) + " " + hdr + " = {{0}}; " + hdr + ".data = " + arr + "; " + hdr + ".len = {codes.len}; " + hdr + ".cap = {codes.len};")
+  return hdr
+
 fn s_each(var g: G, n: Node) -> Bool:
   if each_as_range(&g, n): return false
   if n.name2 == "" and split_call(&g, n.kids[0]): return each_split(&g, n)
@@ -5394,7 +5435,11 @@ fn s_each(var g: G, n: Node) -> Bool:
   if n.kids[0].k == "slice":
     let st0 = probe_type(&g, n.kids[0].kids[0])
     if tkind(g, st0) == "list": return each_slice(&g, n)
-  let r = gen(&g, n.kids[0], "")
+  # (a list literal of plain values or Str: its elements on the stack, no list made: lit_fusable)
+  let lit = lit_fusable(&g, n)
+  var r = GR("", "", no_place())
+  if lit: r = GR("", probe_type(&g, n.kids[0]), no_place())
+  else: r = gen(&g, n.kids[0], "")
   let t = r.ty
   let tk = tkind(g, t)
   if tk != "list" and tk != "map":
@@ -5408,7 +5453,10 @@ fn s_each(var g: G, n: Node) -> Bool:
   push_scope(&g, false)
   var root = -1
   var lst = ""
-  if not r.p.ok:
+  if lit:
+    lst = lit_array(&g, n.kids[0], t)
+    rep_note(&g, "the list literal's elements looped over in place, no list made")
+  elif not r.p.ok:
     let cname = tmp(&g)
     let hv = new_var(&g, "$", t, cname, "local", true, false, n.line)
     emit(&g, ct(g, t) + " " + cname + " = " + r.code + ";")

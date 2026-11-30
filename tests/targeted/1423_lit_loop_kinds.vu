@@ -1,0 +1,59 @@
+# attack: list literals of Float, Bool, Byte, plain structs and plain enums looped over in place, with for var changing a struct's fields (the copies only), Int literals widened to Float after a Float first element, a one-element literal, a 300-element literal (past the in-place limit) and a literal of optionals and of lists (made as before)
+# expect: output 4 | 2 | 98 | 3 30 | 1 3 | Red Blue | 2.5 | 7 | 44850 | 5 | 6
+type P:
+  x, y: Int
+
+type Color:
+  Red
+  Green
+  Blue
+
+type Shape:
+  Sq(side: Int)
+  Rect(w: Int, h: Int)
+
+fn main():
+  var f = 0.0
+  for x in [1.5, 2.5]: f += x
+  write("{f} | ")
+  var t = 0
+  for b in [true, false, true]:
+    if b: t += 1
+  write("{t} | ")
+  let bs = "ab"
+  var byt = 0
+  for c in [bs[0], bs[1]]:
+    if c > bs[0]: byt += int(c)
+  write("{byt} | ")
+  let p = P(1, 2)
+  for var q in [p, P(10, 20)]:
+    q.x += q.y
+    write("{q.x * 1 + 0} ")
+  write("| {p.x} {p.x + p.y} | ")
+  for c in [Red, Blue]:
+    if c == Red: write("Red ")
+    else: write("Blue | ")
+  var area = 0.0
+  for x in [0.5, 1, 1]: area += x
+  write("{area} | ")
+  var a2 = 0
+  for s in [Sq(1), Rect(2, 3)]:
+    match s:
+      Sq(side): a2 += side
+      Rect(w, h): a2 += w * h
+  write("{a2} | ")
+  var big: [Int] = []
+  for i in 0..300: big.push(i)
+  var tot = 0
+  for x in [big[0], big[1], big[2], big[3], big[4], big[5], big[6], big[7], big[8], big[9], big[10], big[11], big[12], big[13], big[14], big[15], big[16], big[17], big[18], big[19], big[20], big[21], big[22], big[23], big[24], big[25], big[26], big[27], big[28], big[29], big[30], big[31], big[32], big[33], big[34], big[35], big[36], big[37], big[38], big[39], big[40], big[41], big[42], big[43], big[44], big[45], big[46], big[47], big[48], big[49], big[50], big[51], big[52], big[53], big[54], big[55], big[56], big[57], big[58], big[59], big[60], big[61], big[62], big[63], big[64], big[65], big[66], big[67], big[68], big[69], big[70], big[71], big[72], big[73], big[74], big[75], big[76], big[77], big[78], big[79], big[80], big[81], big[82], big[83], big[84], big[85], big[86], big[87], big[88], big[89], big[90], big[91], big[92], big[93], big[94], big[95], big[96], big[97], big[98], big[99], big[100], big[101], big[102], big[103], big[104], big[105], big[106], big[107], big[108], big[109], big[110], big[111], big[112], big[113], big[114], big[115], big[116], big[117], big[118], big[119], big[120], big[121], big[122], big[123], big[124], big[125], big[126], big[127], big[128], big[129], big[130], big[131], big[132], big[133], big[134], big[135], big[136], big[137], big[138], big[139], big[140], big[141], big[142], big[143], big[144], big[145], big[146], big[147], big[148], big[149], big[150], big[151], big[152], big[153], big[154], big[155], big[156], big[157], big[158], big[159], big[160], big[161], big[162], big[163], big[164], big[165], big[166], big[167], big[168], big[169], big[170], big[171], big[172], big[173], big[174], big[175], big[176], big[177], big[178], big[179], big[180], big[181], big[182], big[183], big[184], big[185], big[186], big[187], big[188], big[189], big[190], big[191], big[192], big[193], big[194], big[195], big[196], big[197], big[198], big[199], big[200], big[201], big[202], big[203], big[204], big[205], big[206], big[207], big[208], big[209], big[210], big[211], big[212], big[213], big[214], big[215], big[216], big[217], big[218], big[219], big[220], big[221], big[222], big[223], big[224], big[225], big[226], big[227], big[228], big[229], big[230], big[231], big[232], big[233], big[234], big[235], big[236], big[237], big[238], big[239], big[240], big[241], big[242], big[243], big[244], big[245], big[246], big[247], big[248], big[249], big[250], big[251], big[252], big[253], big[254], big[255], big[256], big[257], big[258], big[259], big[260], big[261], big[262], big[263], big[264], big[265], big[266], big[267], big[268], big[269], big[270], big[271], big[272], big[273], big[274], big[275], big[276], big[277], big[278], big[279], big[280], big[281], big[282], big[283], big[284], big[285], big[286], big[287], big[288], big[289], big[290], big[291], big[292], big[293], big[294], big[295], big[296], big[297], big[298], big[299]]:
+    tot += x
+  write("{tot} | ")
+  var on = 0
+  let o: Int? = 5
+  for x in [o, nil]:
+    if v = x: on += v
+  write("{on} | ")
+  var ll = 0
+  for l in [[1, 2], [3]]:
+    for v in l: ll += v
+  print("{ll}")

@@ -1,0 +1,23 @@
+# attack: literal loops meeting the other loop rewrites: a fused push in the body, Str-key counting into a map big enough to be fetched ahead, a literal loop in a loop whose indexes are proven (offsets from the literal), and an offset that runs off the end (the same panic as with the list)
+# expect: panic index 100 out of bounds for a list of length 100
+fn main():
+  var out: [Int] = []
+  for d in [1, 2, 3]:
+    for i in 0..1000: out.push(i * d)
+  var s = 0
+  for v in out: s += v
+  var m: {Str: Int} = {}
+  for i in 0..300000:
+    for w in ["k{i % 200000}", "z"]:
+      m[w] = m.get(w, 0) + 1
+  let g = [1] * 100
+  var live = 0
+  for i in 1..99:
+    for d in [-1, 1]:
+      live += g[i + d]
+  print("{s} {m.len} {m["z"]} {live}")
+  let w = arg(1, 1)
+  for i in 1..100:
+    for d in [-w, w]:
+      live += g[i + d]
+  print("{live}")

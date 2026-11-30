@@ -1,0 +1,20 @@
+# Life-style neighbor counts over a w x w grid: each cell's eight neighbors through a list literal of
+# offsets, the way a grid's neighbors are written in Vu.
+fn main():
+  let w = arg(1, 1000)
+  let reps = arg(2, 30)
+  var g: [Int] = []
+  var s = 12345
+  for i in 0..w * w:
+    s = (s * 1103515245 + 12345) % 2147483648
+    g.push(s % 3)
+  var total = 0
+  for r in 0..reps:
+    for y in 1..w - 1:
+      for x in 1..w - 1:
+        let i = y * w + x
+        var live = 0
+        for d in [-1, 1, -w, w, -w - 1, -w + 1, w - 1, w + 1]:
+          if g[i + d] == 1: live += 1
+        if live == 3 or (live == 2 and g[i] == 1): total += 1
+  print("{total}")

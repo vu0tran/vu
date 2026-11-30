@@ -669,6 +669,7 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     return bw_end(&g, e.kids[oi], b, "(" + b.code + " " + op + " NULL)", "Bool")
   if op == "*" and e.kids[0].k == "list": return repeat(&g, e, expect)
   if op == "in":
+    if in_lit_ok(&g, e.kids[1]): return in_lit(&g, e)
     slice_view_ok(&g, e.kids[1], e)
     slice_view_ok(&g, e.kids[0], e)
     let bm = bw_begin(&g, e.kids[1], "")
@@ -887,6 +888,59 @@ fn g_slice(var g: G, e: Node) -> CT:
   var f = "vu_str_slice"
   if e.id in g.slice_views and b.p.ok: f = "vu_str_slice_view"
   return bw_end(&g, e.kids[0], b, f + "(&" + b.code + ", " + lo.code + ", " + hi.code + ", {e.line})", "Str")
+
+# An element of a list literal that is known when the program is built and can't fail: a number,
+# Byte, Bool or text literal, a const, or a minus sign on a number literal.
+fn lit_const(g: G, e: Node) -> Bool:
+  let k = e.k
+  if k == "int" or k == "float" or k == "char" or k == "bool": return true
+  if k == "str": return all_text(e)
+  if k == "name": return lookup(g, e.name) < 0 and (e.name in g.consts or e.name in g.str_consts)
+  if k == "un" and e.op == "-" and e.kids.len == 1: return e.kids[0].k == "int" or e.kids[0].k == "float"
+  return false
+
+# x in [c1, c2, ...] with every element a lit_const of Int, Float, Byte, Bool or Str: a scan of a C
+# array on the stack instead of a list made, scanned and freed (the elements can't fail or do
+# anything, so making them before or after x changes nothing).
+fn in_lit_ok(var g: G, l: Node) -> Bool:
+  if l.k != "list" or l.kids.len == 0 or l.kids.len > 256: return false
+  for x in l.kids:
+    if not lit_const(g, x): return false
+  let t = probe_type(&g, l)
+  if t == "" or tkind(g, t) != "list": return false
+  let et = inner_of(t)
+  return et == "Int" or et == "Float" or et == "Byte" or et == "Bool" or et == "Str"
+
+fn in_lit(var g: G, e: Node) -> CT:
+  let l = e.kids[1]
+  var et = ""
+  var codes: [Str] = []
+  for it in l.kids:
+    let c = value(&g, it, et)
+    if et == "": et = c.ty + ""
+    codes.push(c.code)
+  let xb = bw_begin(&g, e.kids[0], et)
+  if xb.ty != et: err(g, e.line, "'in' looks for " + a_an(tn(et)) + " in this " + tn("[" + et + "]") + ", not " + a_an(tn(xb.ty)))
+  let av = tmp(&g)
+  let xv = tmp(&g)
+  let fv = tmp(&g)
+  let iv = tmp(&g)
+  let n = codes.len
+  let arr = ct(g, et) + " " + av + "[{n}] = {{" + join(codes, ", ") + "}};"
+  var scan = ""
+  if et == "Int" or et == "Float":
+    var f = "vu_has_i64"
+    if et == "Float": f = "vu_has_f64"
+    scan = "({{ " + arr + " " + ct(g, et) + " " + xv + " = " + xb.code + "; " + f + "(" + av + ", {n}, " + xv + "); }})"
+  else:
+    var xdecl = ct(g, et) + " " + xv + " = " + xb.code + ";"
+    var test = av + "[" + iv + "] == " + xv
+    if et == "Str":
+      xdecl = "const vu_str *" + xv + " = &(" + xb.code + ");"
+      test = "vu_str_eq(&" + av + "[" + iv + "], " + xv + ")"
+    scan = "({{ " + arr + " " + xdecl + " bool " + fv + " = false; for (int64_t " + iv + " = 0; " + iv + " < {n}; " + iv + "++) if (" + test + ") {{ " + fv + " = true; break; }} " + fv + "; }})"
+  rep_note(&g, "x in [...] of consts scanned in place, no list made")
+  return bw_end(&g, e.kids[0], xb, scan, "Bool")
 
 fn g_list(var g: G, e: Node, expect0: Str) -> CT:
   var expect = expect0 + ""
