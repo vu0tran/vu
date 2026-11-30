@@ -637,6 +637,9 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
       # par is a keyword only before for (par for i in ...): elsewhere it's a name like any other
       if kind == "kw" and text == "for" and toks.len > 0 and toks[toks.len - 1].k == "name" and toks[toks.len - 1].v == "par" and toks[toks.len - 1].line == ln:
         toks[toks.len - 1].k = "kw"
+      # and so is unordered (unordered for i in ...)
+      if kind == "kw" and text == "for" and toks.len > 0 and toks[toks.len - 1].k == "name" and toks[toks.len - 1].v == "unordered" and toks[toks.len - 1].line == ln:
+        toks[toks.len - 1].k = "kw"
       if kind == "op" and (text == "(" or text == "[" or text == "{{"):
         depth += 1
       elif kind == "op" and (text == ")" or text == "]" or text == "}}"):
@@ -1207,9 +1210,222 @@ fn parse_stmt(var p: Parser) -> Node:
     if node.k != "range": report(p.ctx, t.line, "par loops run over a range of indexes: par for i in 0..xs.len:")
     node.is_par = true
     return node
+  if t.k == "kw" and t.v == "unordered":
+    advance(&p)
+    if not at_kw(p, "for"): report(p.ctx, t.line, "'unordered' must be followed by a range loop: unordered for i in 0..xs.len:")
+    let node = parse_for(&p)
+    return unordered_loop(&p, node)
   let st = parse_simple(&p)
   expect_tok(&p, "NL", "", "")
   return st
+
+# ---- unordered for: sums the compiler may split (SPEC.md, "Unordered sums")
+# The loop is rewritten here, before anything else sees it, into plain Vu. Its passes still run in
+# order; only its sums change: there are UNORD_K partial sums, pass t (counting from 0) adds into
+# partial t mod UNORD_K, the partials are combined in a fixed tree, and the last (n mod UNORD_K)
+# passes add into the result in order. In each block of UNORD_K passes, pass k is a copy of the body
+# of its own, its counter `t + k` and its sums renamed to partial k, so the C compiler sees UNORD_K
+# independent chains of additions it may run side by side (SIMD lanes). Those are the same IEEE
+# operations in the same order on every machine, so the result is the same everywhere.
+#   unordered for i in a..b: s += e(i)
+# becomes
+#   if true:                                      (op "unordered", names: the sums)
+#     let lo = a
+#     let hi = b
+#     let m = lo + max(hi - lo, 0) / 8 * 8
+#     var s1 = -0.0 ... var s7 = -0.0             (-0.0: x + -0.0 is x for every x, -0.0 too)
+#     for t in lo..m by 8:
+#       if true: s += e(t)
+#       if true: s1 += e(t + 1)  ...  if true: s7 += e(t + 7)
+#     s = ((s + s4) + (s2 + s6)) + ((s1 + s5) + (s3 + s7))
+#     for i in m..hi: s += e(i)
+const UNORD_K = 8
+
+fn unord_decls(e: Node, var d: {Str: Bool}):
+  let k = e.k
+  if (k == "let" or k == "range" or k == "each" or (k == "if" and e.flag2)) and e.name != "": d[e.name] = true
+  if k == "each" and e.name2 != "": d[e.name2] = true
+  if k == "arm" or k == "sarm":
+    if e.name != "": d[e.name] = true
+    for nm in e.names: d[nm] = true
+  for x in e.kids: unord_decls(x, &d)
+
+# The sums: names changed by += or -= that the body doesn't declare. Reports what the rewrite can't keep.
+fn unord_scan(p: Parser, e: Node, lv: Str, decls: {Str: Bool}, var accs: [Str]):
+  let k = e.k
+  if k == "break" or k == "continue" or k == "return" or k == "fail" or k == "try" or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or (k == "range" and e.is_par) or (k == "orelse" and e.flag):
+    var what = k
+    if k == "try": what = "?"
+    elif k == "fnstmt": what = "a nested function"
+    elif k == "lambda": what = "a closure"
+    elif k == "range": what = "par for"
+    elif k == "orelse": what = "else " + e.kids[1].k
+    report(p.ctx, e.line, "an unordered loop's body runs to its end on every pass: it can't contain " + what)
+  if k == "assign" and (e.op == "+=" or e.op == "-=") and e.kids[0].k == "name":
+    let nm = e.kids[0].name
+    if nm != lv and not (nm in decls) and not has_str(accs, nm): accs.push(nm + "")
+  for x in e.kids: unord_scan(p, x, lv, decls, &accs)
+
+# Every mention of a sum must be the target of += or -=.
+fn unord_uses(p: Parser, e: Node, accs: [Str]):
+  if e.k == "assign" and (e.op == "+=" or e.op == "-=") and e.kids[0].k == "name" and has_str(accs, e.kids[0].name):
+    unord_uses(p, e.kids[1], accs)
+    return
+  if e.k == "name" and has_str(accs, e.name):
+    report(p.ctx, e.line, "'" + e.name + "' is a sum of this unordered loop: it can only be added to (" + e.name + " += e or " + e.name + " -= e), not read or changed otherwise in the loop")
+  for x in e.kids: unord_uses(p, x, accs)
+
+# A copy of e with new ids, the counter lv replaced by rep (when rep isn't blank) and each sum
+# accs[j] renamed to news[j].
+fn unord_copy(var p: Parser, e: Node, lv: Str, rep: Node, accs: [Str], news: [Str]) -> Node:
+  if e.k == "name" and e.name == lv and rep.k != "":
+    return unord_copy(&p, rep, "", blank_node(), [], [])
+  var kids: [Node] = []
+  for x in e.kids: kids.push(unord_copy(&p, x, lv, rep, accs, news))
+  p.nid += 1
+  var name = e.name + ""
+  if e.k == "name":
+    for j in 0..accs.len:
+      if accs[j] == name: name = news[j] + ""
+  return Node(e.k + "", e.line, p.nid, name, e.name2 + "", e.op + "", e.v + "", e.ty + "", e.ret + "", e.ival, e.prec, e.big, e.flag, e.flag2, e.elif_, e.is_par, kids, copy_strs(e.names))
+
+fn unord_name(var p: Parser, name: Str, line: Int) -> Node:
+  var n = new_node(&p, "name", line)
+  n.name = name
+  return n
+
+fn unord_int(var p: Parser, v: Int, line: Int) -> Node:
+  var n = new_node(&p, "int", line)
+  n.ival = v
+  return n
+
+fn unord_bin(var p: Parser, op: Str, a: Node, b: Node, line: Int) -> Node:
+  var n = new_node(&p, "bin", line)
+  n.op = op
+  n.kids.push(copy_node(a))
+  n.kids.push(copy_node(b))
+  return n
+
+fn unord_let(var p: Parser, name: Str, mut: Bool, e: Node, line: Int) -> Node:
+  var n = new_node(&p, "let", line)
+  n.name = name
+  n.flag = mut
+  n.kids.push(copy_node(e))
+  return n
+
+# if true: <kids>  (a scope of its own)
+fn unord_scope(var p: Parser, kids: [Node], line: Int) -> Node:
+  var n = new_node(&p, "if", line)
+  var c = new_node(&p, "bool", line)
+  c.flag = true
+  n.kids.push(c)
+  var b = new_node(&p, "block", line)
+  for k in kids: b.kids.push(copy_node(k))
+  n.kids.push(b)
+  return n
+
+# The tree combining parts[lo], parts[lo + stride], ... (cnt of them, a power of two): lane i with
+# lane i + cnt/2 first, as the first step of a SIMD horizontal sum does.
+fn unord_tree(var p: Parser, parts: [Str], lo: Int, cnt: Int, stride: Int, line: Int) -> Node:
+  if cnt == 1: return unord_name(&p, parts[lo], line)
+  let a = unord_tree(&p, parts, lo, cnt / 2, stride * 2, line)
+  let b = unord_tree(&p, parts, lo + stride, cnt / 2, stride * 2, line)
+  return unord_bin(&p, "+", a, b, line)
+
+fn unordered_loop(var p: Parser, node: Node) -> Node:
+  let line = node.line
+  if node.k != "range": report(p.ctx, line, "unordered loops run over a range of indexes: unordered for i in 0..xs.len:")
+  if node.flag or node.flag2: report(p.ctx, line, "an unordered loop runs over a plain range, a..b (no ..= or 'by')")
+  let lv = node.name + ""
+  let body = node.kids[node.kids.len - 1]
+  var decls: {Str: Bool} = {}
+  unord_decls(body, &decls)
+  var accs: [Str] = []
+  unord_scan(p, body, lv, decls, &accs)
+  if accs.len == 0: report(p.ctx, line, "an unordered loop needs a sum to split: a variable from outside the loop changed only by += or -= (s += xs[i])")
+  unord_uses(p, body, accs)
+  let id = p.nid + 1
+  let lo = "unordered__lo{id}"
+  let hi = "unordered__hi{id}"
+  let m = "unordered__m{id}"
+  let t = "unordered__t{id}"
+  var outer: [Node] = []
+  outer.push(unord_let(&p, lo, false, node.kids[0], line))
+  outer.push(unord_let(&p, hi, false, node.kids[1], line))
+  # m = lo + max(hi - lo, 0) / K * K
+  var mx = new_node(&p, "call", line)
+  mx.kids.push(unord_name(&p, "max", line))
+  let nhi = unord_name(&p, hi, line)
+  let nlo = unord_name(&p, lo, line)
+  let span = unord_bin(&p, "-", nhi, nlo, line)
+  var a1 = new_node(&p, "arg", line)
+  a1.kids.push(span)
+  mx.kids.push(a1)
+  var a2 = new_node(&p, "arg", line)
+  a2.kids.push(unord_int(&p, 0, line))
+  mx.kids.push(a2)
+  let k1 = unord_int(&p, UNORD_K, line)
+  let k2 = unord_int(&p, UNORD_K, line)
+  let quo = unord_bin(&p, "/", mx, k1, line)
+  let blocks = unord_bin(&p, "*", quo, k2, line)
+  let nlo2 = unord_name(&p, lo, line)
+  let mv = unord_bin(&p, "+", nlo2, blocks, line)
+  outer.push(unord_let(&p, m, false, mv, line))
+  # the partials: lane 0 is the sum itself
+  var lanes: [[Str]] = []
+  for k in 0..UNORD_K:
+    var row: [Str] = []
+    for a in accs:
+      if k == 0: row.push(a + "")
+      else: row.push("unordered__{a}{k}x{id}")
+    lanes.push(row)
+  for k in 1..UNORD_K:
+    for j in 0..accs.len:
+      # (-0.0 for a Float sum; for an Int sum, stmt in c4_stmt.vu makes it -0, as it knows the type)
+      var z = new_node(&p, "un", line)
+      z.op = "-"
+      z.v = accs[j] + ""
+      var f = new_node(&p, "float", line)
+      f.v = "0.0"
+      z.kids.push(f)
+      outer.push(unord_let(&p, lanes[k][j], true, z, line))
+  # for t in lo..m by K: K copies of the body
+  var main = new_node(&p, "range", line)
+  main.name = t
+  main.flag2 = true
+  main.kids.push(unord_name(&p, lo, line))
+  main.kids.push(unord_name(&p, m, line))
+  main.kids.push(unord_int(&p, UNORD_K, line))
+  var mb = new_node(&p, "block", line)
+  for k in 0..UNORD_K:
+    var rep = unord_name(&p, t, line)
+    if k > 0:
+      let kn = unord_int(&p, k, line)
+      rep = unord_bin(&p, "+", rep, kn, line)
+    let cb = unord_copy(&p, body, lv, rep, accs, lanes[k])
+    mb.kids.push(unord_scope(&p, cb.kids, line))
+  main.kids.push(mb)
+  outer.push(main)
+  # each sum = the tree of its partials
+  for j in 0..accs.len:
+    var parts: [Str] = []
+    for k in 0..UNORD_K: parts.push(lanes[k][j] + "")
+    var asg = new_node(&p, "assign", line)
+    asg.op = "="
+    asg.kids.push(unord_name(&p, accs[j], line))
+    asg.kids.push(unord_tree(&p, parts, 0, UNORD_K, 1, line))
+    outer.push(asg)
+  # for i in m..hi: the body as written
+  var tail = new_node(&p, "range", line)
+  tail.name = lv
+  tail.kids.push(unord_name(&p, m, line))
+  tail.kids.push(unord_name(&p, hi, line))
+  tail.kids.push(copy_node(body))
+  outer.push(tail)
+  var r = unord_scope(&p, outer, line)
+  r.op = "unordered"
+  r.names = copy_strs(accs)
+  return r
 
 fn parse_if(var p: Parser) -> Node:
   let t = advance(&p)
@@ -1424,7 +1640,7 @@ fn parse_simple(var p: Parser) -> Node:
     parse_handled(&p, &e)
     n.kids.push(e)
     return n
-  if t.k == "kw" and (t.v == "if" or t.v == "while" or t.v == "for" or t.v == "elif" or t.v == "else" or t.v == "match" or t.v == "par"):
+  if t.k == "kw" and (t.v == "if" or t.v == "while" or t.v == "for" or t.v == "elif" or t.v == "else" or t.v == "match" or t.v == "par" or t.v == "unordered"):
     report(p.ctx, t.line, "'" + t.v + "' must start its own line")
   var e = parse_expr(&p)
   if peek_k(p, 0) == "op" and is_assign_op(peek_v(p, 0)):
@@ -2024,6 +2240,7 @@ type Bw:
 
 type G:
   ctx: Ctx
+  unord_lanes: Bool = false   # proving ranges for the lane copies of an unordered loop (unordered_loop in c1_front.vu)
   bits_ok: {Int: Bool} = {}   # var xs = [b] * n whose name the rest of its block only indexes (bits_scan)
   rgn_ok: {Int: Bool} = {}   # lets whose name the rest of their block only reads (rgn_reads)
   boxret: Str = ""   # compiling a function's boxing copy (box_variants): its node type's box name
@@ -8297,6 +8514,28 @@ fn stmts(var g: G, b: Node) -> Bool:
   g.rest.pop()
   return div
 
+# An unordered loop (rewritten by the parser: unordered_loop) splits sums of Floats and Ints. Its
+# partials start at -0.0 as the parser wrote them; for an Int sum, at -0 (the literal made an Int).
+fn unordered_sums(g: G, n: Node) -> Node:
+  var ints: [Str] = []
+  for name in n.names:
+    let v = lookup(g, name)
+    if v < 0: err(g, n.line, "unknown variable '" + name + "'")
+    let ty = g.vars[v].ty
+    if ty == "Int": ints.push(name + "")
+    elif ty != "Float":
+      err(g, n.line, "an unordered loop splits sums of Floats and Ints; '" + name + "' is " + tn(ty))
+  var m = copy_node(n)
+  if ints.len == 0: return m
+  for i in 0..m.kids[1].kids.len:
+    var lane = false
+    if m.kids[1].kids[i].k == "let" and m.kids[1].kids[i].kids.len == 1 and m.kids[1].kids[i].kids[0].k == "un":
+      lane = has_str(ints, m.kids[1].kids[i].kids[0].v)
+    if lane:
+      m.kids[1].kids[i].kids[0].kids[0].k = "int"
+      m.kids[1].kids[i].kids[0].kids[0].ival = 0
+  return m
+
 fn stmt(var g: G, n: Node) -> Bool:
   let k = n.k
   if k == "let": return s_let(&g, n)
@@ -8306,7 +8545,11 @@ fn stmt(var g: G, n: Node) -> Bool:
   if k == "return": return s_return(&g, n)
   if k == "fail": return s_fail(&g, n)
   if k == "break" or k == "continue": return loop_exit(&g, n, k)
-  if k == "if": return s_if(&g, n)
+  if k == "if":
+    if n.op == "unordered":
+      let m = unordered_sums(g, n)
+      return s_if(&g, m)
+    return s_if(&g, n)
   if k == "while":
     let pushed = rep_enter(&g, n.line, "while")   # (its condition runs on every pass too)
     let d = s_while(&g, n)
@@ -10581,7 +10824,7 @@ fn rp_call(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
   let f = e.kids[0].name
   if f in env or (c.depth == 0 and lookup(g, f) >= 0): return iv_top()
   let na = args.len
-  if f == "float" and na == 1 and e.kids[1].kids.len == 1 and e.kids[1].kids[0].id in c.dex and c.b >= 1 << 24 and (f in env) == false:
+  if f == "float" and na == 1 and e.kids[1].kids.len == 1 and e.kids[1].kids[0].id in c.dex and c.b >= 1 << 24 and (f in env) == false and not g.unord_lanes:
     # float() of an Int expression exact in double, in double arithmetic: the C compiler vectorizes it
     # where 64-bit integer multiplies don't (gcc on ARM64 and pre-AVX-512 x86)
     if not (e.kids[1].kids[0].k == "name" or e.kids[1].kids[0].k == "int"): rp_mark(&c, e.id, "D", args[0], iv_top())
@@ -11223,7 +11466,13 @@ fn versioned(var g: G, n: Node, header: Str, cn: Str, ta: Str, tb: Str, step: St
   plan = vhoist(&g, n, cn, ta, tb, step, s)
   if not g.spec: vaccum(g, n, ta, tb, s, &plan)
   vaffine(g, n, ta, tb, step, s, &plan)
+  # (an unordered loop's lanes keep Int arithmetic in Ints, not doubles: the double form is for the C
+  # compiler's vectorizer, and the C compiler runs the lanes side by side as they are, its 64-bit integer
+  # multiplies cheaper than the double form's extra Float operations: spectral-norm 0.80 -> 0.53 s on one thread, bench/design/unordered)
+  let ul = g.unord_lanes
+  g.unord_lanes = n.name.startswith("unordered__t")
   rprove(&g, n, ta, tb, s, &plan)
+  g.unord_lanes = ul
   for id, c in plan.always: g.plain_idx[id] = c + ""
   let d = vcopies(&g, n, header, cn, before, plan, s, ta, tb, &lp)
   for id, _ in plan.always: g.plain_idx.remove(id)

@@ -1,0 +1,69 @@
+# usage: red N REPS sum|dot|ssq 1|8   (1: plain loop, 8: unordered)
+fn sum1(a: [Float]) -> Float:
+  var s = 0.0
+  for i in 0..a.len:
+    s += a[i]
+  return s
+
+fn sum8(a: [Float]) -> Float:
+  var s = 0.0
+  unordered for i in 0..a.len:
+    s += a[i]
+  return s
+
+fn dot1(a: [Float], b: [Float]) -> Float:
+  var s = 0.0
+  for i in 0..a.len:
+    s += a[i] * b[i]
+  return s
+
+fn dot8(a: [Float], b: [Float]) -> Float:
+  var s = 0.0
+  unordered for i in 0..a.len:
+    s += a[i] * b[i]
+  return s
+
+fn ssq1(a: [Float]) -> Float:
+  var s = 0.0
+  for i in 0..a.len:
+    s += a[i] * a[i]
+  return s
+
+fn ssq8(a: [Float]) -> Float:
+  var s = 0.0
+  unordered for i in 0..a.len:
+    s += a[i] * a[i]
+  return s
+
+fn main(os: Os):
+  let n = arg(1, 1000)
+  let reps = arg(2, 1)
+  let which = arg(3, "sum")
+  let k = arg(4, 1)
+  var a = [0.0] * n
+  var b = [0.0] * n
+  var x = 88172645463325252
+  for i in 0..n:
+    x = x ^ (x << 13)
+    x = x ^ (x >>> 7)
+    x = x ^ (x << 17)
+    a[i] = float(x >>> 11) / 9007199254740992.0 - 0.5
+    x = x ^ (x << 13)
+    x = x ^ (x >>> 7)
+    x = x ^ (x << 17)
+    b[i] = float(x >>> 11) / 9007199254740992.0 - 0.5
+  var acc = 0.0
+  let t0 = os.clock()
+  for r in 0..reps:
+    a[r % n] += 0.000000001
+    if which == "sum":
+      if k == 1: acc += sum1(a)
+      else: acc += sum8(a)
+    elif which == "dot":
+      if k == 1: acc += dot1(a, b)
+      else: acc += dot8(a, b)
+    else:
+      if k == 1: acc += ssq1(a)
+      else: acc += ssq8(a)
+  eprint("{which} vu K={k} {os.clock() - t0:.3} s")
+  print("{acc:.17}")

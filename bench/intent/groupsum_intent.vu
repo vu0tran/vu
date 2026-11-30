@@ -1,0 +1,31 @@
+# groupsum with data.sum_by: the operation says what it wants, and picks the algorithm itself.
+#   groupsum N MODE   (MODE 0: 1,000 keys; 1: 2M keys in 0..2M; 2: 2M keys spread over 44 bits)
+import data
+
+type Row:
+  key, val: Int
+
+fn next(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s >>> 16
+
+fn keyof(r: Int, mode: Int) -> Int:
+  if mode == 0: return r % 1000
+  if mode == 1: return r % 2000000
+  return ((r % 2000000) *% -7046029254386353131) >>> 20
+
+fn main():
+  let n = arg(1, 10000000)
+  let mode = arg(2, 0)
+  var rows: [Row] = []
+  var seed = 42
+  for i in 0..n:
+    let r = next(&seed)
+    rows.push(Row(keyof(r, mode), (r >> 24) % 1000))
+  let g = data.sum_by(rows, fn(r) => r.key, fn(r) => r.val)
+  var chk = 0
+  for i in 0..g.keys.len:
+    let k = g.keys[i]
+    let s = g.vals[i]
+    chk = chk +% (k *% 1000003 +% s) *% (s *% 2 +% 1)
+  print("{g.keys.len} groups, checksum {chk}")

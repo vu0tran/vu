@@ -1,0 +1,64 @@
+# attack: data operations on other shapes of input: full 64-bit random keys (the range doesn't fit in an Int, so partitioning uses all 64 bits), keys 0 and Int max only, the dense limit exactly (range 2n) and one past it, a list of Int itself, rows with Str and list fields, a key closure capturing a local, a named function as the key, keys made by arithmetic on two fields, against Python
+# expect: output -9176655471097300768 20000 | -3958068796230964790 -8967334048521797392 | 344242340396529791 2 | -7093953839737752599 18 | -5034609632656440536 18 | 6061850491201523373 -1673254615329275477 n0 4967958127222318363 -4712545968299624561
+import data
+
+type Rec:
+  name: Str
+  tags: [Int]
+  a, b: Int
+
+fn next(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s
+
+fn tagkey(r: Rec) -> Int:
+  return r.tags.len
+
+fn digest(g: data.Groups[Int]) -> Int:
+  var h = g.keys.len
+  for i in 0..g.keys.len:
+    h = h *% 1000003 +% g.keys[i]
+    h = h *% 1000003 +% g.vals[i]
+  return h
+
+fn ldigest(xs: [Int]) -> Int:
+  var h = xs.len
+  for x in xs: h = h *% 1000003 +% x
+  return h
+
+fn main():
+  var seed = 77
+  var full: [Int] = []
+  for i in 0..20000: full.push(next(&seed))
+  for i in 0..3000: full.push(full[i * 5])
+  var out: [Str] = []
+  out.push("{digest(data.count_by(full, fn(x) => x))} {data.count_distinct(full, fn(x) => x)}")
+  let top = data.top_k(full, 50, fn(x) => x)
+  out.push("{ldigest(top)} {ldigest(data.bottom_k(full, 9000, fn(x) => x))}")
+  var two: [Int] = []
+  for i in 0..10000:
+    if (next(&seed) >>> 40) % 3 == 0: two.push(9223372036854775807)
+    else: two.push(0)
+  out.push("{digest(data.sum_by(two, fn(x) => x, fn(x) => 1))} {data.count_distinct(two, fn(x) => x)}")
+  # range exactly 2n and 2n + 1 (n = 5000 rows: keys 0 and 10000, and 0 and 10001)
+  for top_key in [10000, 10001]:
+    var xs: [Int] = []
+    for i in 0..5000:
+      if i % 2 == 0: xs.push(0)
+      else: xs.push(top_key - (i % 17))
+    out.push("{digest(data.sum_by(xs, fn(x) => x, fn(x) => x))} {data.count_distinct(xs, fn(x) => x)}")
+  var recs: [Rec] = []
+  for i in 0..9000:
+    let r = next(&seed) >>> 16
+    var tags: [Int] = []
+    for j in 0..r % 5: tags.push(j)
+    recs.push(Rec("n{r % 13}", tags, r % 1000, (r >> 10) % 7))
+  let shift = 1000
+  let g1 = data.sum_by(recs, fn(r) => r.a * shift + r.b, fn(r) => r.tags.len)
+  let g2 = data.count_by(recs, tagkey)
+  let g3 = data.count_by_str(recs, fn(r) => r.name)
+  var h3 = 0
+  for i in 0..g3.keys.len: h3 = h3 *% 31 +% g3.vals[i] +% g3.keys[i].len
+  let t = data.top_k(recs, 20, fn(r) => r.a - r.b)
+  out.push("{digest(g1)} {digest(g2)} {g3.keys[0]} {h3} {ldigest(t)}")
+  print(" | ".join(out))

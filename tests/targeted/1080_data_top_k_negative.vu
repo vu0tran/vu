@@ -1,0 +1,8 @@
+# attack: data.top_k with a negative k stops the program with a message that says so (no rows needed to reach the check)
+# expect: panic data.top_k: k is negative (-1)
+import data
+
+fn main():
+  let xs: [Int] = [3, 1, 2]
+  let t = data.top_k(xs, arg(1, -1), fn(x) => x)
+  print("{t.len}")

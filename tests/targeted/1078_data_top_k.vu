@@ -1,0 +1,50 @@
+# attack: data.top_k and bottom_k down every path (the heap for small k, the sampled threshold for large k, sorting everything when k is most of the rows, and the fallback when the sample guesses too high: rows at the sampled positions far better than the rest), with no rows, k of 0, k larger than the number of rows, k equal to it, every key equal, keys with many ties (stability: equal keys in row order), Int max and min among the keys, against Python's stable sorted
+# expect: output 0:0:0 0:0:0 7:7175119171195294362:-7340152694828245710 7:7175119171195294362:-7340152694828245710 10:6422159511903028031:6422159511903028031 5000:-3314183013426385236:-3314183013426385236 7:3065252474504603219:-8187376711394172502 20000:2137413466578847721:-5866177109544719248 49999:3438222682557948791:-7776572284404331237 15:-2601605717850122038:7406993700830896191 9000:8046040294743720170:5725788369261053022 2000:57573237680273644:-3835822722978515430 30:-113525073561386590:7322349597998981090 30000:-3476745078908064064:2795701923144941780 60000:6015017234449241946:4466676333603595570 100:8147520585163692930:5077939469339269474 1000:-2167951769156880553:3291586814906570963 4999:4492607935522365708:-8565199562009272541 2:2000012000019:2000012000019
+import data
+
+type Row:
+  key, val: Int
+
+fn next(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s >>> 16
+
+fn make(c: Int, n: Int) -> [Row]:
+  var rows: [Row] = []
+  var seed = c + 7
+  for i in 0..n:
+    let r = next(&seed)
+    var k = r
+    if c == 1: k = 5
+    elif c == 2: k = r % 10
+    elif c == 3:
+      if i % 7 == 0: k = 9223372036854775807
+      elif i % 7 == 1: k = -9223372036854775807 - 1
+      else: k = (r % 1000) - 500
+    elif c == 4:
+      if i % 100 == 0: k = 1000000 + i
+      else: k = i % 1000
+    elif c == 5: k = -(r % 100000)
+    rows.push(Row(k, i))
+  return rows
+
+fn digest(xs: [Int]) -> Int:
+  var h = xs.len
+  for x in xs: h = h *% 1000003 +% x
+  return h
+
+fn main():
+  # (case, rows, k)
+  let cases = [[0, 0, 5], [0, 7, 0], [0, 7, 100], [0, 7, 7], [1, 20000, 10], [1, 20000, 5000],
+    [2, 50000, 7], [2, 50000, 20000], [2, 50000, 49999], [3, 30000, 15], [3, 30000, 9000],
+    [4, 102400, 2000], [4, 102400, 30], [0, 100000, 30000], [0, 100000, 60000], [5, 100000, 100],
+    [5, 100000, 1000], [2, 5000, 4999], [1, 3, 2]]
+  var parts: [Str] = []
+  for cs in cases:
+    let rows = make(cs[0], cs[1])
+    let t = data.top_k(rows, cs[2], fn(r) => r.key)
+    let b = data.bottom_k(rows, cs[2], fn(r) => r.key)
+    for i in 1..t.len:
+      if rows[t[i - 1]].key < rows[t[i]].key: panic("top_k out of order")
+    parts.push("{t.len}:{digest(t)}:{digest(b)}")
+  print(" ".join(parts))

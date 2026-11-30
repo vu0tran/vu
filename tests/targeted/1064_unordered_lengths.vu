@@ -1,0 +1,39 @@
+# attack: unordered for over lengths 0 to 1001 (empty, under one block of 8, exact multiples, one over, one under), from a start of 0 and of 1e10 (the sum's starting value is lane 0's), with ranges that don't start at 0 and ranges whose end is before their start (no passes): the bits of every result equal a Python model of the documented order (pass t into partial t mod 8, the tree ((p0+p4)+(p2+p6))+((p1+p5)+(p3+p7)), then the last n mod 8 passes in order)
+# expect: output 0 0.0682303266439076 -0.9349323544860844 -1.2824773120284725 -1.3085164662229163 -1.3551954426576636 -1.4643229391634025 -1.1759912504742651 -1.7947294834850793 -3.085782859243131 -1.7839740631932526 6.1099321549573675 | 10000000000 10000000000.06823 9999999999.065067 9999999998.717522 9999999998.691483 9999999998.644806 9999999998.535677 9999999998.824009 9999999998.205269 9999999996.914215 9999999998.216024 10000000006.10993 | 6.1099321549573675 6.403400080536196 0.22611922674170737 0 0
+fn gen(n: Int, seed: Int) -> [Float]:
+  var xs: [Float] = []
+  var x = seed
+  for _ in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    xs.push(float(x >>> 11) / 9007199254740992.0 - 0.5)
+  return xs
+
+fn usum(xs: [Float], start: Float) -> Float:
+  var s = start
+  unordered for i in 0..xs.len:
+    s += xs[i]
+  return s
+
+# the same sum over xs[a..b], the counter running from a
+fn usum_from(xs: [Float], a: Int, b: Int) -> Float:
+  var s = 0.0
+  unordered for i in a..b:
+    s += xs[i]
+  return s
+
+fn main():
+  let ns = [0, 1, 7, 8, 9, 15, 16, 17, 23, 64, 100, 1001]
+  var r0: [Str] = []
+  var r1: [Str] = []
+  for n in ns:
+    let xs = gen(n, 42)
+    r0.push("{usum(xs, 0.0)}")
+    r1.push("{usum(xs, 10000000000.0)}")
+  let big = gen(1001, 42)
+  var r2: [Str] = []
+  r2.push("{usum_from(big, 0, 1001)}")
+  r2.push("{usum_from(big, 3, 1001)}")
+  r2.push("{usum_from(big, 990, 1001)}")
+  r2.push("{usum_from(big, 500, 500)}")
+  r2.push("{usum_from(big, 700, 650)}")
+  print(" ".join(r0) + " | " + " ".join(r1) + " | " + " ".join(r2))

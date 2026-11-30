@@ -1,4 +1,4 @@
-# Python model of tests/targeted/1070_prefetch_order.vu (its expected output)
+# Python model of tests/targeted/1082_prefetch_order.vu (its expected output)
 M = 1 << 64
 def s64(v):
     v %= M

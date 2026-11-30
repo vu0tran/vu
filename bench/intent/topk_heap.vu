@@ -1,0 +1,41 @@
+# topk with std heap: a heap of the 100 largest so far, smallest on top (what a careful Vu programmer
+# writes today).
+import heap
+
+type Row:
+  key, val: Int
+
+fn next(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s >>> 16
+
+fn keyof(r: Int, mode: Int) -> Int:
+  if mode == 0: return r % 1000
+  if mode == 1: return r % 2000000
+  return ((r % 2000000) *% -7046029254386353131) >>> 20
+
+fn main():
+  let n = arg(1, 10000000)
+  let mode = arg(2, 2)
+  var rows: [Row] = []
+  var seed = 42
+  for i in 0..n:
+    let r = next(&seed)
+    rows.push(Row(keyof(r, mode), (r >> 24) % 1000))
+  let first = fn(a: Row, b: Row) -> Bool => a.key < b.key
+  var h: [Row] = []
+  for row in rows:
+    if h.len < 100:
+      heap.push(&h, row, first)
+    elif row.key > h[0].key:
+      h[0] = row
+      h.sift_down(0, by: first)
+  var top: [Row] = []
+  while h.len > 0: top.push(heap.pop(&h, first))
+  var chk = 0
+  let k = top.len
+  var i = k - 1
+  while i >= 0:
+    chk = chk *% 31 +% top[i].key
+    i -= 1
+  print("top {k}: last {top[0].key}, checksum {chk}")

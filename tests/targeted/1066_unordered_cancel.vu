@@ -1,0 +1,43 @@
+# attack: unordered sums with heavy cancellation (magnitudes 2^-30 to 2^30, each value followed by almost its negative, which lands in the next lane): the error against Python's math.fsum stays within the documented bound gamma(n/8 + 11) * sum |x| (gamma(d) = d u / (1 - d u), u = 2^-53), for 100003, 4099 and 77 terms, and every result's bits equal the Python model's. (Split sums are not always closer: at 4099 terms the split error is 4.4e-6 against 6.9e-8 in order, since each value meets its near-negative only in the tree.)
+# expect: output -289.57831323767795 -2490.3396648558332 13.167310032518337 | true true true
+fn gen_cancel(n: Int, seed: Int) -> [Float]:
+  var xs: [Float] = []
+  var x = seed
+  while xs.len < n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    let u = float(x >>> 11) / 9007199254740992.0 - 0.5
+    let e = (x >>> 3) % 61 - 30
+    var v = u
+    if e >= 0:
+      for _ in 0..e: v = v * 2.0
+    else:
+      for _ in 0..0 - e: v = v / 2.0
+    xs.push(v)
+    xs.push(0.0 - v * (1.0 + 1.0 / 1048576.0))
+  while xs.len > n: xs.pop()
+  return xs
+
+fn usum(xs: [Float]) -> Float:
+  var s = 0.0
+  unordered for i in 0..xs.len:
+    s += xs[i]
+  return s
+
+fn within(n: Int, got: Float, exact: Float, sum_abs: Float) -> Bool:
+  let u = 1.0 / 9007199254740992.0
+  let d = float(n / 8 + 11)
+  return abs(got - exact) <= d * u / (1.0 - d * u) * sum_abs
+
+fn main():
+  let ns = [100003, 4099, 77]
+  # math.fsum of the terms and of their magnitudes, from Python
+  let exact = [-289.57831315091624, -2490.339660472476, 13.167310035440797]
+  let sum_abs = [866774139667.3492, 33990418748.200733, 161342202.5018093]
+  var bits: [Str] = []
+  var ok: [Str] = []
+  for k in 0..ns.len:
+    let xs = gen_cancel(ns[k], 7)
+    let s = usum(xs)
+    bits.push("{s}")
+    ok.push("{within(ns[k], s, exact[k], sum_abs[k])}")
+  print(" ".join(bits) + " | " + " ".join(ok))

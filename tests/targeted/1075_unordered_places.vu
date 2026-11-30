@@ -1,0 +1,35 @@
+# attack: unordered loops in other places: the sum a var parameter, a counter named _, a variable that is itself named unordered (a name like any other away from for), an unordered loop nested in another's body (its own sum declared there), and unordered loops inside a par for (each row's dot product on its own thread): every result's bits equal the Python model's, whatever the thread count
+# expect: output 1.4767715194681879 1.9000000000000004 2.642629753775813 | 21 6.690933860402206 4.136029923587931 3.0004507546129875 2.3555845550494774 1.939327369285797 1.6482674480989914 1.433252419634501 1.2679014605152357 1.1367787668448686 1.0302479163081388 0.9419809624116172 0.867650286554877 0.8041958380663333 0.7493925831169194 0.7015838063421442 0.6595105142794909 0.6221988211059 0.5888835538644084 0.5589551759831508 0.5319221261359727 0.5073835895898816 0.485009478898898
+fn add_into(var s: Float, xs: [Float]):
+  unordered for i in 0..xs.len:
+    s += xs[i] * 0.5
+
+fn rows(a: [Float], n: Int, var out: [Float]):
+  par for r in 0..out.len:
+    var d = 0.0
+    unordered for c in 0..n:
+      d += a[r * n + c] * float(c + 1)
+    out[r] = d
+
+fn main():
+  var xs: [Float] = []
+  for i in 0..37: xs.push(1.0 / float(i + 3))
+  var acc = 0.1
+  add_into(&acc, xs)
+  let unordered = 3
+  var ones = 0.0
+  unordered for _ in 0..19:
+    ones += 0.1
+  var outer = 0.0
+  unordered for i in 0..13:
+    var inner = 0.0
+    unordered for j in 0..i:
+      inner += 1.0 / float(i * 13 + j + 1)
+    outer += inner * float(unordered)
+  var a: [Float] = []
+  for i in 0..23 * 21: a.push(1.0 / float(i + 1))
+  var out = [0.0] * 23
+  rows(a, 21, &out)
+  var o: [Str] = []
+  for v in out: o.push("{v}")
+  print("{acc} {ones} {outer} | " + " ".join(o))

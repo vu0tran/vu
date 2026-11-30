@@ -1,0 +1,65 @@
+# attack: unordered sums of special values: all -0.0 from a start of -0.0 and of 0.0 (-0.0 only when every term and the start are -0.0, as in order), -= of zeros of both signs, inf in one lane, inf and -inf in two lanes, NaN in one lane, subnormals, and the documented difference: finite terms whose sum overflows in order but not split (MAX, MAX, ..., -MAX, -MAX) and the other way round (MAX, -MAX in lanes 0, 1 and 4, 5) -- each result's bits equal the Python model's, next to the plain loop's
+# expect: output -0 0 0 0 -0 0 0 | -0 0 0 0 -0 0 0 | inf nan nan inf | true true | 0 inf nan 0
+fn usum(xs: [Float], start: Float) -> Float:
+  var s = start
+  unordered for i in 0..xs.len:
+    s += xs[i]
+  return s
+
+fn usub(xs: [Float], start: Float) -> Float:
+  var s = start
+  unordered for i in 0..xs.len:
+    s -= xs[i]
+  return s
+
+fn ssum(xs: [Float], start: Float) -> Float:
+  var s = start
+  for i in 0..xs.len:
+    s += xs[i]
+  return s
+
+fn ssub(xs: [Float], start: Float) -> Float:
+  var s = start
+  for i in 0..xs.len:
+    s -= xs[i]
+  return s
+
+fn main():
+  let z = 0.0
+  let inf = 1.0 / z
+  let nan = inf - inf
+  let mx = 1.7976931348623157e308
+  var out: [Str] = []
+  let negz = [-z] * 19
+  let posz = [z] * 19
+  out.push("{usum(negz, -z)} {usum(negz, z)} {usum(posz, -z)} {usub(posz, z)} {usub(posz, -z)} {usub(negz, -z)} {usub(negz, z)}")
+  out.push("{ssum(negz, -z)} {ssum(negz, z)} {ssum(posz, -z)} {ssub(posz, z)} {ssub(posz, -z)} {ssub(negz, -z)} {ssub(negz, z)}")
+  var a = [1.0] * 21
+  a[3] = inf
+  var b = [1.0] * 21
+  b[3] = inf
+  b[6] = -inf
+  var c = [1.0] * 21
+  c[5] = nan
+  var d = [1.0] * 21
+  d[19] = inf   # in the tail
+  out.push("{usum(a, 0.0)} {usum(b, 0.0)} {usum(c, 0.0)} {usum(d, 0.0)}")
+  # subnormals: 2^-1074 added 1000 times is exact in any order
+  var tiny = 1.0
+  for _ in 0..1074: tiny = tiny / 2.0
+  let ts = [tiny] * 1000
+  out.push("{usum(ts, 0.0) == tiny * 1000.0} {ssum(ts, 0.0) == tiny * 1000.0}")
+  # overflow in order, not split: lanes 0 and 1 get MAX then -MAX
+  var o1 = [0.0] * 16
+  o1[0] = mx
+  o1[1] = mx
+  o1[8] = -mx
+  o1[9] = -mx
+  # overflow split, not in order: MAX, -MAX at 0, 1 and at 4, 5 (lanes 0 + 4 and 1 + 5 meet in the tree)
+  var o2 = [0.0] * 16
+  o2[0] = mx
+  o2[1] = -mx
+  o2[4] = mx
+  o2[5] = -mx
+  out.push("{usum(o1, 0.0)} {ssum(o1, 0.0)} {usum(o2, 0.0)} {ssum(o2, 0.0)}")
+  print(" | ".join(out))

@@ -1,4 +1,4 @@
-# Python model of tests/targeted/1072_prefetch_missing.vu (its first line of output)
+# Python model of tests/targeted/1084_prefetch_missing.vu (its first line of output)
 M = 1 << 64
 def s64(v):
     v %= M

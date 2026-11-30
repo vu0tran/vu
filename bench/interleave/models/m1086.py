@@ -1,4 +1,4 @@
-# Python model of tests/targeted/1074_prefetch_places.vu (its expected output)
+# Python model of tests/targeted/1086_prefetch_places.vu (its expected output)
 M = 1 << 64
 def s64(v):
     v %= M

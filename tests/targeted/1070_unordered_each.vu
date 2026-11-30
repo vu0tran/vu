@@ -1,0 +1,8 @@
+# attack: unordered over a list's elements (for x in xs), which this first version doesn't split
+# expect: reject unordered loops run over a range of indexes
+fn main():
+  let xs = [1.0, 2.0, 3.0]
+  var s = 0.0
+  unordered for x in xs:
+    s += x
+  print("{s}")

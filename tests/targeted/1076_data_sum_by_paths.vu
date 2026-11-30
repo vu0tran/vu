@@ -1,0 +1,82 @@
+# attack: data.sum_by and count_by down every path (empty, one group, all distinct dense, few small negative keys, few scattered keys, all distinct scattered past the partitioning threshold, mostly distinct scattered with repeats, 100,000 rows of 60,000 scattered keys (tables growing within parts), half the rows one key and the rest scattered (one part holding most rows), one key in 90% of the rows, Int max and min with others (the range wraps), mid cardinality, keys at Int max, dense with gaps, small scattered), negative values, keys ascending and each sum checked through an order-dependent digest, get on present and absent keys, to_map's order, against Python
+# expect: output 0:0:0:0 1:1:1000012914933:1000013020030 2:20000:7472969849044807251:1650034833800944528 3:50:8619399662848791976:553514025159844671 4:1000:-9127363685685252613:-5781667590126661468 5:20000:7308270905186806663:1909869002516532978 6:2051:-3514505723297747717:-328337406601614393 7:1936:-4011882465017917537:7153780190618665047 8:6613:5462862535395638576:6858788281063351979 9:2996:3534008177215040809:-6268813469780414144 10:14561:-402572699039904704:-8944656235090462236 11:7:5126543081976521820:3824641463777133442 12:19006:-4687512106335535450:7897169706335560009 13:48664:-3125564589518180308:-2664576450993028266 14:24799:-1315678955420844557:5480955329935602781 | get 17 -1 0 | map ok
+import data
+
+type Row:
+  key, val: Int
+
+fn next(var s: Int) -> Int:
+  s = s *% 6364136223846793005 +% 1442695040888963407
+  return s >>> 16
+
+fn digest(g: data.Groups[Int]) -> Int:
+  var h = g.keys.len
+  for i in 0..g.keys.len:
+    if i > 0 and g.keys[i - 1] >= g.keys[i]: panic("keys out of order at {i}")
+    h = h *% 1000003 +% g.keys[i]
+    h = h *% 1000003 +% g.vals[i]
+  return h
+
+fn size(c: Int) -> Int:
+  if c == 0: return 0
+  if c == 11: return 10
+  if c == 13: return 100000
+  if c == 14: return 50000
+  return 20000
+
+fn make(c: Int) -> [Row]:
+  var rows: [Row] = []
+  var seed = c + 1
+  for i in 0..size(c):
+    let r = next(&seed)
+    var k = 0
+    if c == 1: k = 7
+    elif c == 2: k = i
+    elif c == 3: k = (r % 50) - 25
+    elif c == 4: k = ((r % 1000) *% -7046029254386353131) >>> 8
+    elif c == 5: k = r
+    elif c == 6:
+      if r % 10 < 9: k = 42
+      else: k = r *% 7
+    elif c == 7:
+      if i % 3 == 0: k = 9223372036854775807
+      elif i % 3 == 1: k = -9223372036854775807 - 1
+      else: k = (r % 2000) - 1000
+    elif c == 8: k = (r % 7000) * 1000003 - (1 << 40)
+    elif c == 9: k = 9223372036854775807 - (r % 3000) * 1000
+    elif c == 10: k = r % 30000
+    elif c == 11: k = (r % 7) * 1000000007
+    elif c == 12: k = (r % 200000) * 1000003
+    elif c == 13: k = (r % 60000) * 7919 - 5000000000
+    elif c == 14:
+      if r % 2 == 0: k = 0
+      else: k = r
+    rows.push(Row(k, (r >> 20) % 2001 - 1000))
+  return rows
+
+fn main():
+  var parts: [Str] = []
+  for c in 0..15:
+    let rows = make(c)
+    let g = data.sum_by(rows, fn(r) => r.key, fn(r) => r.val)
+    let n = data.count_by(rows, fn(r) => r.key)
+    if n.keys.len != g.keys.len: panic("count_by and sum_by disagree on case {c}")
+    parts.push("{c}:{g.keys.len}:{digest(g)}:{digest(n)}")
+  let rows = make(6)
+  let g = data.sum_by(rows, fn(r) => r.key, fn(r) => r.val)
+  let c = data.count_by(rows, fn(r) => r.key)
+  var absent = 0
+  if g.get(41, -1) == -1 and g.get(-9223372036854775807 - 1, -1) == -1: absent = -1
+  var hits = 0
+  for i in 0..g.keys.len:
+    if g.get(g.keys[i], 0) != g.vals[i]: panic("get({g.keys[i]})")
+    hits = c.get(42, 0) / 1000
+  let m = g.to_map()
+  var ok = m.len == g.keys.len
+  var i = 0
+  for k, v in m:
+    if k != g.keys[i] or v != g.vals[i]: ok = false
+    i += 1
+  var mo = "bad"
+  if ok: mo = "ok"
+  print(" ".join(parts) + " | get {hits} {absent} {data.sum_by(make(0), fn(r) => r.key, fn(r) => r.val).get(0, 0)} | map {mo}")
