@@ -1,0 +1,28 @@
+# (the lookup loop in main, inside the REPS loop: the shape mk_map.py edits by hand; mp.vu is the one the compiler fetches ahead)
+# A {Int: Int} map of 16M pseudo-random keys, then the lookup loop: 16M keys from a list (half of
+# them in the map), the values found summed, REPS times (default 1). The loop's time goes to stderr.
+fn main(os: Os):
+    let n = 16000000
+    var reps = 1
+    if os.env("REPS") != "": reps = int(os.env("REPS")) else 1
+    var m: {Int: Int} = {}
+    var x = 12345
+    var y = 12345
+    for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        m[x >> 20] = i
+    var keys: [Int] = []
+    for i in 0..n:
+        if i % 2 == 0:
+            y = y *% 6364136223846793005 +% 1442695040888963407
+            keys.push(y >> 20)
+        else:
+            x = x *% 6364136223846793005 +% 1442695040888963407
+            keys.push(x >> 20)
+    let t0 = os.clock()
+    var s = 0
+    for _ in 0..reps:
+        for k in keys:
+            s += m.get(k, 0)
+    eprint("lookup loop {os.clock() - t0:.3} s")
+    print("{s}")

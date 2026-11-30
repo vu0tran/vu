@@ -1,0 +1,56 @@
+# (bench/interleave/bst.vu, here for bench/ci/bench.py's design suite, against tree_search.rs)
+# Lookups in a 10M-node random binary search tree: N distinct LCG keys (default 10,000,000), sorted,
+# built into a tree whose every subtree's root is a random one of its keys (the shape inserting them
+# in random order gives), then Q lookups (default 2,000,000) from a list, half of them keys in the
+# tree. The lookup loop's time goes to stderr; this compiler runs its searches 16 at a time
+# (tree_loop in compiler/c4_stmt.vu). Twin: bst_rs.rs.
+type Node:
+  key: Int
+  left, right: Node?
+
+fn has(t: Node?, key: Int) -> Bool:
+  if n = t:
+    if key < n.key: return has(n.left, key)
+    elif key > n.key: return has(n.right, key)
+    else: return true
+  return false
+
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn build(ks: [Int], lo: Int, hi: Int, var seed: Int) -> Node?:
+  if lo >= hi: return nil
+  seed = lcg(seed)
+  let m = lo + (seed >>> 33) % (hi - lo)
+  let l = build(ks, lo, m, &seed)
+  let r = build(ks, m + 1, hi, &seed)
+  return Node(ks[m], l, r)
+
+fn main(os: Os):
+  var n = 10000000
+  var q = 2000000
+  if os.env("N") != "": n = int(os.env("N")) else n
+  if os.env("Q") != "": q = int(os.env("Q")) else q
+  var x = 12345
+  var raw: [Int] = []
+  for _ in 0..n:
+    x = lcg(x)
+    raw.push(x >>> 24)
+  raw.sort()
+  var ks: [Int] = []
+  for i in 0..raw.len:
+    if i == 0 or raw[i] != raw[i - 1]: ks.push(raw[i])
+  var seed = 777
+  let root = build(ks, 0, ks.len, &seed)
+  var qs: [Int] = []
+  var y = 999
+  for i in 0..q:
+    y = lcg(y)
+    if i % 2 == 0: qs.push(ks[(y >>> 33) % ks.len])
+    else: qs.push(y >>> 24)
+  let t0 = os.clock()
+  var hits = 0
+  for k in qs:
+    if has(root, k): hits += 1
+  eprint("lookup loop {os.clock() - t0:.3} s")
+  print("hits {hits} of {q}, {ks.len} keys")

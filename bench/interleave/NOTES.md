@@ -3,8 +3,9 @@
 A loop whose passes each make an independent lookup that misses the cache (`for k in keys: s +=
 m[k]`, a tree search per item) can keep several of them in flight. Database papers (AMAC, coroutine
 interleaving) report 2-5x on hash probes and tree searches. This folder measures it by hand, and the
-compiler now does the cheap half of it: prefetching the lookups of big Int-key maps a list's keys
-ahead. The tree half (a state machine for user search loops) is designed below and not built.
+compiler now does both halves: it prefetches the lookups of big Int-key maps a list's keys ahead
+(each_prefetch), and runs a loop's searches down a tree 16 at a time (tree_loop). Round 2 also made
+building a big Int-key map 1.7 times as fast (its rebuilds read the old table in order).
 
 ## What was measured
 
@@ -64,81 +65,136 @@ a few of them by itself (17 ns a lookup plain, against about 100 ns for one miss
 46 dependent misses, which no reorder window can see past, so only software interleaving overlaps
 them. Rolling prefetch beat groups for maps: it keeps the same number in flight all the time.
 
-Whole programs (bench/design/pf_map.vu with its Rust twin, 8 x 16M lookups): Vu 2.95 s, 11.4 G
-instructions; Rust 2.66 s, 7.1 G. Vu's lookup loop is faster (1.21 s against 1.82 s), but its 16M
-inserts and list building take about 1.7 s against Rust's 0.8 s: a separate gap, not looked at here.
+Whole programs (bench/design/pf_map.vu with its Rust twin, 8 x 16M lookups), round 1: Vu 2.95 s,
+11.4 G instructions; Rust 2.66 s, 7.1 G: the lookups were faster, the 16M inserts that build the
+map about twice Rust's time. After round 2's rebuild change: Vu 1.87-1.96 s, Rust 2.31 s (below).
 
-### The cost where it can't help (small.vu)
+## What the compiler does now
 
-A map looked up from a list of its own keys, 200 x 100,000 lookups (`if k in m: s += m[k]`), medians
-of 5, origin/main's compiler against this branch's:
-
-| map keys (table bytes) | origin/main | this branch | |
-|---|---|---|---|
-| 20,000 (512 KB) | 0.045 s, 0.66 G | 0.049 s, 0.81 G | small table: plain copy, +9% time |
-| 100,000 (2 MB) | 0.061 s, 0.69 G | 0.067 s, 0.84 G | plain copy, +10% |
-| 300,000 (8 MB) | 0.079 s, 0.71 G | 0.063 s, 1.31 G | prefetching copy, 1.25x |
-| 1,000,000 (32 MB) | 0.159 s, 0.87 G | 0.089 s, 1.47 G | prefetching copy, 1.8x |
-
-The small-map loss is not the prefetch (that copy doesn't run): the extra copy of the loop changes
-clang's register allocation for the whole function, and the plain copy then rematerializes the hash
-constant on every pass (7 more instructions a lookup; seen in the assembly). Two other shapes were
-worse: one copy with the size test on every pass cost 15% (inline helper) and 75% (out-of-line
-helper: the call, even untaken, made clang reload the map's fields every pass). This is the
-tightest possible loop (2 ns a lookup); a body that does anything else hides it more. Not solved.
-
-## What the compiler does now (each_prefetch, c4_stmt.vu)
+### Maps: each_prefetch (c4_stmt.vu), vu_mpf (rt/map_ic.c, map_io.c)
 
 `for k in xs:` over a list of Ints (each_as_range, so the list can't change in the body) whose body
 looks k itself up in a map variable m with Int keys (`m[k]`, `k in m`, `m.get(k, d)`), where the body
 names m nowhere else (no assignment to it or its elements, no method but get, no `&m`, not passed or
-moved): before the loop, `vu_mpf_big(&m)` (table at least `VU_PF_BYTES`, 8 MB) picks one of two
-copies; the prefetching one runs, after `let k = xs[i]`, `vu_mpf(&m, &xs[i + 16])` when i + 16 is in
-range. At most two maps per loop. `vu check --checks` notes "lookups in m fetched 16 keys ahead".
+moved), and the loop isn't inside another loop of its function: before the loop, `vu_mpf_big(&m)`
+(table at least `VU_PF_BYTES`, 8 MB) picks one of two copies. The prefetching one runs, after `let k
+= xs[i]`, `vu_mpf(&m, xs.data, i + 16, xs.len)`. At most two maps per loop. `vu check --checks`
+notes "lookups in m fetched 16 keys ahead".
 
 Why it is safe for any such body, breaks and other effects included: the loop runs as before, in
 order, with the same lookups. `vu_mpf` reads only m's header (a live local) and issues prefetches,
-which never fault, even on a stale address. So the conditions on the body are about usefulness (a
-map the body changes would be prefetched for nothing, and the task asked for no transformation
-there), not correctness. Nested loops: the inner one is copied only once (inside the outer's
-prefetching copy it uses a per-pass flag instead), so copies don't multiply.
+which never fault. So the conditions on the body are about usefulness, not correctness.
 
-Not done: keys computed from the element (`m[k + 1]`, `m[p.id]`), lists of structs, maps in struct
-fields, Str keys (the hash reads the string: worth it only for long tables of short keys), range
-loops (`for i in 0..n: m[i * 7]`), `par` loops.
+Round 2 removed the cost to small maps' loops. Round 1's version was 9-10% slower on cache-resident
+maps in the tightest loop, though the prefetch didn't run there: the second copy of the loop cost
+the plain one registers and its inlining. Three causes, found in the assembly, three fixes:
+- clang read the map's fields once, above the `if`, for both copies, so they were live through the
+  plain copy (it then rebuilt constants and reloaded spills on every pass): the prefetching copy now
+  reaches the map through a pointer laundered by an empty asm (`__asm__("" : "+r"(p))`), and
+  `vu_mpf` reads every field unconditionally so that copy still reads them once before its loop;
+- with two callers, clang stopped inlining `vu_mfindv` (20 instructions a lookup): the prefetching
+  copy calls twins of the lookups (`vu_mfindvp_`, `vu_mgetp_`, ...), so the originals keep one caller;
+- inside another loop, both copies' values are live across the outer loop whatever is done: such
+  loops are not transformed (put the loop in a function of its own; the benchmarks now do).
 
-## Design for the tree half (not built)
+Measured after (medians of 5, origin/main's compiler against this branch's, instructions of the
+whole run):
 
-Which loops: `for x in xs:` (or a range) whose body is `acc OP= f(x, t)` / `if f(x, t): ...push`
-where `f` is a user function that only reads `t` (a tree root, `Node?`), its result feeds only a
-commutative accumulator (`+=` on Int with overflow checked, `|=`, `&=`, `max`, `min`, a count), or
-an owned output list in order, and the body has no break, return, `?`, panics other than the
-accumulator's own overflow, or other effects. f must be a loop that follows one pointer per pass
-(`while c != nil: if k < c.key: c = c.left elif ...: return ...`) or a self tail-recursive function
-the compiler turns into one (`return f(t.left, k)` in every recursive branch). `vu check --pure`
-(round 39b) already says whether f is pure.
+| program | origin/main | this branch |
+|---|---|---|
+| flat.vu, 20,000 keys (20M lookups) | 0.045 s, 1.011 G | 0.046 s, 1.052 G |
+| flat.vu, 100,000 keys | 0.062 s, 1.041 G | 0.062 s, 1.080 G |
+| flat.vu, 300,000 keys (8 MB: prefetching) | 0.079 s | 0.065 s |
+| flat.vu, 1,000,000 keys | 0.164 s | 0.100 s |
+| small.vu (loop inside a loop: not transformed), 20,000 to 1M keys | | same C, same times |
+| bench/lib intmap 2000000 | 0.054 s, 0.291 G | 0.054 s, 0.291 G (before the rebuild change); 0.058 s, 0.297 G after |
+| bench/lib idmap 2000000 | 0.034 s, 0.356 G | 0.035 s, 0.356 G |
 
-Generated C: a state per lookup, `struct { Node *cur; int64_t key; int64_t idx; }` (idx: the pass
-it came from, for ordered output), G = 16 slots, round-robin. Each turn does one pass of f's loop
-body for one slot, prefetches the new `cur`, and moves on; a slot whose loop ended applies the body's
-use of the result (the accumulator update) and takes the next element. Ordered output: results go
-into `out[idx]` of a list sized once (`xs.len` passes, so the push becomes a store, as push_fusable
-already does), and holes are compacted after, or the body runs in pass order from a G-wide reorder
-buffer. Overflow of `+=`: a 128-bit or checked partial sum per slot is not enough, since the plain
-loop stops at the first overflowing pass in order; so the transformed loop sums with the overflow
-check deferred (as tried copies do, vu_vf_add) and, if it overflowed, reruns plain from the start
-(the "tried copy" machinery in versioned(), which already restores the assigned variables and
-reruns). Same for a panic inside f: f's body in the slot is a tried copy whose checks set a flag.
+What's left in the plain copy: 2 instructions a lookup (a constant rebuilt in the loop, from register
+allocation), with no change in time. intmap's +2% instructions come from the rebuild change (two
+passes), its time the same.
 
-Where it hooks in: in s_range/each_as_range, before versioned(): a recognizer like each_prefetch
-that matches the body's one call to f, inlines f's loop as the state step (the body's variables
-become slot fields), and emits the slot loop as a tried copy followed by the plain loop as its
-fallback. The hand-written bst.c AMAC loop is the target C (4.7x here).
+### Trees: tree_loop (c4_stmt.vu)
+
+The search: a function `f(t: T?, ...) -> R`, with R and the other parameters plain numbers or Bools,
+whose body is `if n = t:` over one statement, a return or an if/elif/else chain whose every branch
+returns either a value or `f(n.child, the same other parameters)`, and then `return value` (or an
+`else: return value`) for an empty tree. Conditions and values may read n's fields, the other
+parameters and literals, with arithmetic, comparisons and and/or/not: no calls, so the search is
+pure. That is the form a Vu search takes (bench/mem/bst.vu's `has`), as Vu has no way to walk a tree
+by reference in a `while` loop. The loop: `for k in xs:` whose body is `acc += f(root, ...)` (R Int)
+or `if f(root, ...): acc += c` (R Bool, c a literal), acc an Int variable, root a variable, the other
+arguments k, other variables or literals. The body changes nothing but acc, so the tree can't change.
+
+The C: 16 slots (a node pointer and a key each). A turn advances one slot one hop: the chain's
+conditions on the slot's node, then either the child, prefetched, or the result into acc and the
+next element into the slot. It runs as a tried copy (as s_range's are): its checks and acc's adds
+record failures in a flag (vu_vf_*); when one is set, acc is put back and the plain loop runs from
+the start, so a panic comes from the same pass with the same message. The adds commute, so without a
+failure the result is the plain loop's.
+
+Small trees: interleaving costs a cache-resident tree's loop (1,000 nodes: 1.8 times slower; 30,000:
+1.23). So the first 64 searches (interleaved) count their hops, and when they took fewer than 23
+each the plain loop does the rest (from the 65th pass). For a random BST that's about 250,000 nodes;
+a balanced tree needs about 8M. Measured on M1 (bst.vu, N nodes, 4M lookups):
+
+| nodes | origin/main | this branch |
+|---|---|---|
+| 1,000 | 0.139 s, 0.459 G | 0.138 s, 0.459 G |
+| 30,000 | 0.305 s | 0.301 s |
+| 100,000 | 0.383 s | 0.381 s |
+| 300,000 | 0.469 s | 0.467 s (interleaved) |
+| 600,000 | 0.616 s | 0.492 s |
+| 1,000,000 | 0.831 s | 0.498 s |
+
+The 10M-node tree (bst.vu against bst_tree_rs.rs: the same keys, the same tree, Box nodes in Rust,
+the same recursive search, which both compilers turn into a loop), 2M lookups, medians of 5:
+
+| | lookup loop | whole run |
+|---|---|---|
+| origin/main | 1.241 s | 1.51 s, 2.75 G |
+| this branch | 0.388 s (3.20x) | 0.67 s, 3.50 G |
+| Rust | 1.394 s | 1.90 s, 6.03 G |
+
+So 3.6x Rust's lookup loop (2.8x its whole run). The hand-written C on bst.c's tree got 4.7x at G=16:
+the compiler's loop keeps the slots in arrays and tests a flag for each, and its tree is laid out
+children before parent (Node(k, l, r)), which keeps more of the top levels together than bst.c's
+insertion order, so the plain loop is faster there too.
+
+Not done: lists of structs, keys computed from the element, a search that returns a field of a
+struct or a Str, results pushed to a list in order (the design: results into a list sized once, by
+pass), iterative searches (Vu can't write them), more than one statement in the body, G other than
+16 (not tuned).
+
+### Building big maps: vu_mrehash (rt/map_ic.c, map_io.c)
+
+ins.vu (16M inserts of random keys, the setup of mp.vu and pf_map.vu) took 1.11 s against Rust's
+0.50 s (std HashMap, the same one-multiply hasher). Timed inside, 0.49 s of the 1.11 was rebuilding
+the table as it grew: in insertion order, so both the old and the new table were read at random,
+four cache misses an entry. Now the old table is read in bucket order; as a bucket is the top bits
+of the hash's product, each entry lands near twice its old place in the new table, so it's written
+nearly in order too. The moved entry keeps its new bucket in its first 4 bytes, and the new order
+list is the old one with each bucket replaced by that (one read an entry, prefetched 16 ahead; with
+no removed entries the control bytes aren't read). No memory is added. Result (medians of 5):
+
+| | inserts | whole run, max RSS |
+|---|---|---|
+| origin/main | 1.159 s | 1.20 s, 3.57 G, 1.257 GB |
+| this branch | 0.675 s (1.72x) | 0.73 s, 3.97 G, 1.255 GB |
+| Rust | 0.509 s | 0.55 s, 2.81 G, 1.147 GB |
+
+(A first try, prefetching in insertion order, gave 0.80 s; prefetch distances from 16 to 128 made no
+difference, so it was the access pattern, not latency.) The rest of the gap is the inserts themselves
+(0.31 s of Vu's time outside rebuilds: three calls deep, an order list, the dense-layout checks).
+
+pf_map (8 x 16M lookups, whole program) after both changes: Vu 1.87-1.96 s, 11.65 G; Rust 2.31 s,
+7.1 G; origin/main 3.19 s. mp.vu with REPS=3: Vu 1.16 s, Rust 1.20 s.
 
 ## Linux
 
 Not measured: this branch has no access to the bench workflow's branch. To measure on the runners,
 add `idea-interleave` to `bench/ci/targets` on speed-bench-ci: the design suite then builds
-`bench/design/pf_map.vu` against `pf_map.rs` (whole programs; see the setup-cost caveat above). The
-hand-written C has no slot there; `bench/ci/proto` would take `bst.c` as "the same program two
-ways" (plain, `-DG=16`) if its runner builds `-D` variants.
+`bench/design/pf_map.vu` against `pf_map.rs` and `tree_search.vu` (bst.vu) against `tree_search.rs`
+(whole programs). For the hand-written C, add `("bst.c", ["10000000", "2000000"], ["amac"], "AMAC, 16
+in flight")` to suite_proto's list with bst.c copied into bench/ci/proto (it takes `amac` as its third
+argument for that).

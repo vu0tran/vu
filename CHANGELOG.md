@@ -5402,3 +5402,59 @@ targeted tests pass with the change.
 Not done: the tree half (designed in the notes: a slot state machine for a user's pointer-following
 search, as a tried copy with the plain loop as fallback, so overflow and panics stay in order), keys
 computed from the element, struct lists, Str keys, range loops.
+
+## Interleaving, round 2: no cost to small maps, tree searches 16 at a time, faster map building (branch idea-interleave)
+
+Measured on the M1 Max, loaded by other sessions (load 2.5-3.7), medians of 5 alternating runs,
+identical output (details and every table: bench/interleave/NOTES.md).
+
+**Prefetching map lookups without slowing small maps.** Round 1's two copies made cache-resident
+maps' tightest loops 9-10% slower, with the prefetch not even running. The assembly showed three
+causes: clang read the map's fields once for both copies, so they were live through the plain one;
+with two callers it stopped inlining `vu_mfindv`; and inside an outer loop both copies' values stay
+live whatever is done. Now the prefetching copy reaches the map through a pointer laundered by an
+empty asm, calls twins of the lookups (`vu_mfindvp_` and the rest), and `vu_mpf` reads every field
+unconditionally so that copy still reads them once; a loop inside another loop of its function isn't
+transformed. bench/interleave/flat.vu (20M lookups from a list of the map's keys): 20,000 keys
+0.045 s against origin/main's 0.045-0.046 s (1.052 G instructions against 1.011 G: a constant the
+plain copy now rebuilds in the loop), 100,000 keys 0.062 s either way; 1M keys 0.164 s to 0.100 s.
+small.vu (a loop inside a loop) compiles to the same C as before. bench/lib intmap and idmap: the
+same time and instructions (intmap +2% instructions after the rebuild change below, the same time).
+mp.vu (16M keys, 48M lookups): 0.426 s against 0.665 s (1.57x) and Rust's 0.645 s.
+
+**Tree searches 16 at a time (tree_loop in c4_stmt.vu).** `for k in keys: acc += f(root, k)` or
+`if f(root, k): acc += c`, where f is a pure recursive descent (`if n = t:` over a chain of returns
+of values or of `f(n.child, the same arguments)`), runs as 16 searches in flight, each advanced one
+hop per turn with its next node prefetched (AMAC). It is a tried copy: a failing check sets a flag
+and the plain loop reruns from the start, so a panic comes from the same pass with the same message.
+The first 64 searches count their hops; a tree crossed in fewer than 23 a search (about 250,000
+nodes for a random BST) is left to the plain loop, since interleaving made a 1,000-node tree's loop
+1.8 times slower. bench/interleave/bst.vu, 10M nodes, 2M lookups: 0.388 s against origin/main's
+1.241 s (3.2x) and 1.394 s for the Rust twin (bst_tree_rs.rs, the same tree in Box nodes: 3.6x);
+whole runs 0.67 s, 1.51 s and 1.90 s. 1,000 to 300,000 nodes: the same times as origin/main (300,000
+is interleaved at no gain); 1M nodes 0.831 to 0.498 s. Hand-written AMAC got 4.7x on bst.c's tree.
+
+**Building big Int-key maps (vu_mrehash).** ins.vu, 16M random inserts: 1.159 s against Rust's 0.509
+s; 0.49 s of it was rebuilding the table as it grew, in insertion order, so both tables were read at
+random. Now the old table is read in bucket order and, since a bucket is the hash product's top
+bits, written nearly in order to the new one; each moved entry keeps its new bucket in its first 4
+bytes for the order list's rebuild. No memory added (max RSS 1.255 GB, was 1.257). Inserts 0.675 s
+(1.72x; Rust 0.509 s). Prefetching in insertion order (tried first) gave only 0.80 s, at any distance.
+pf_map (whole program): Vu 1.87-1.96 s, Rust 2.31 s, origin/main 3.19 s.
+
+Attack rounds. Round 1 (1087-1091): sums and counts over a 500-node chain (all interleaved) and a
+3,000-node random tree (sample then plain), an empty tree, a one-node tree, root hits, misses, lists
+of 0 to 1000 keys around the 16 slots and the 64-search sample, a search whose tree parameter isn't
+first with variable and literal arguments, an if-let with an else; two failing passes in different
+orders (division by zero far down at pass 3 against an overflow at the root at pass 5: the program
+stops with pass 3's; and an accumulator that overflows at pass 2 before a division by zero); loops
+that must stay plain (inserting while searching, a search that calls a function, a descent that
+changes the key, `1 + f(...)`, a sum into a field, two statements); eight tasks (and TSan). Found: my
+first draft read the descent and the root with value(), which moves a Node? out of a field: a
+compile error on the first real search, fixed with place(); my own test mistakes aside, nothing else.
+Round 2 (1092): rebuilt maps keep insertion order with removes between growths, re-added keys, a
+Str-valued map, and Byte keys with Bool values (2-byte entries: rebuilt the old way): found nothing.
+The prefetch tests were renumbered 1082-1086 (main took 1064-1081); one of them now checks that a
+nested loop isn't fetched ahead. All 1003 targeted tests passed (`run_quick.sh ""`) after the tree
+change; 121 map/dense/prefetch/tree/json tests after the rebuild change; try.sh (ASan/UBSan, C
+audit) on every new test. Not measured on Linux.

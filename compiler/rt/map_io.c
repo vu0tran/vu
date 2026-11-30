@@ -238,17 +238,54 @@ static void vu_mrehash_@@M@@(@@M@@ *m, int64_t n, bool unused) {
     int64_t on = m->nidx, ne = m->nents;
     m->ents = bk; m->ctrl = ctrl; m->nidx = n;
     int64_t j = 0;
-    for (int64_t ix = 0; ix < ne; ix++) {
-        ME_@@M@@ *en;
-        uint32_t b = oord[ix];
-        if (octrl[b] & 0x80) continue;
-        en = &old[b];
-        uint64_t h = vu_mhash_@@M@@(m, &en->key);
-        int64_t gs;
-        uint64_t i = vu_mfree_@@M@@(m, h, &gs);
-        vu_mset_ctrl_@@M@@(m, i, (uint8_t)(h >> 57));
-        bk[i] = *en;
-        ord[j++] = (uint32_t)i;
+    /* Bucket order, not insertion order: the old table is read straight through, and since a bucket
+       is the top bits of the hash's product (vu_hash_int_fast), each lands in the new table near
+       twice its old place, so the new one is written nearly in order too. Each old entry, once moved,
+       keeps its new bucket in its first 4 bytes, and then the order list is the old one with each
+       bucket replaced by that (one read an entry, fetched 16 ahead). Read in insertion order, both
+       tables were read at random: a 16M-key map's inserts took 2.2 times Rust's, 60% of it here
+       (bench/interleave/NOTES.md). (Entries under 4 bytes, Byte or Bool keys with small values,
+       are in small tables: those go in insertion order.) */
+    if (sizeof(ME_@@M@@) >= sizeof(uint32_t)) {
+        for (int64_t b = 0; b < on; b++) {
+            if (octrl[b] & 0x80) continue;
+            ME_@@M@@ *en = &old[b];
+            uint64_t h = vu_mhash_@@M@@(m, &en->key);
+            int64_t gs;
+            uint64_t i = vu_mfree_@@M@@(m, h, &gs);
+            vu_mset_ctrl_@@M@@(m, i, (uint8_t)(h >> 57));
+            bk[i] = *en;
+            uint32_t w = (uint32_t)i;
+            memcpy((void *)en, &w, sizeof w);
+        }
+        if (m->live == ne)   /* (no removed entries: every bucket in the order list holds a key) */
+            for (int64_t ix = 0; ix < ne; ix++) {
+                if (ix + 16 < ne) __builtin_prefetch(&old[oord[ix + 16]]);
+                uint32_t w;
+                memcpy(&w, (const void *)&old[oord[ix]], sizeof w);
+                ord[j++] = w;
+            }
+        else
+            for (int64_t ix = 0; ix < ne; ix++) {
+                if (ix + 16 < ne) { uint32_t b2 = oord[ix + 16]; __builtin_prefetch(&octrl[b2]); __builtin_prefetch(&old[b2]); }
+                uint32_t b = oord[ix];
+                if (octrl[b] & 0x80) continue;
+                uint32_t w;
+                memcpy(&w, (const void *)&old[b], sizeof w);
+                ord[j++] = w;
+            }
+    } else {
+        for (int64_t ix = 0; ix < ne; ix++) {
+            uint32_t b = oord[ix];
+            if (octrl[b] & 0x80) continue;
+            ME_@@M@@ *en = &old[b];
+            uint64_t h = vu_mhash_@@M@@(m, &en->key);
+            int64_t gs;
+            uint64_t i = vu_mfree_@@M@@(m, h, &gs);
+            vu_mset_ctrl_@@M@@(m, i, (uint8_t)(h >> 57));
+            bk[i] = *en;
+            ord[j++] = (uint32_t)i;
+        }
     }
     vu_lfree(old, (size_t)on * sizeof(ME_@@M@@));
     vu_lfree(octrl, (size_t)on + 8);

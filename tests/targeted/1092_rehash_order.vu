@@ -1,0 +1,57 @@
+# attack: big Int-key maps rebuilt in bucket order (vu_mrehash) keep insertion order: growth from 8 to 2^19 buckets, removes between growths (removed entries in the order list), keys re-added after removal (they go to the end), a Str-valued map (the owned-value template), and a Byte-key map with Bool values (entries under 4 bytes, rebuilt in insertion order); iteration order and lookups checked against Python dicts
+# expect: output 158332 79167 -2222375144 | 120000 1099899860 | 34 74 | 256 true
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn mix(h: Int, x: Int) -> Int:
+  return (h * 1000003 + x) % 4294967291
+
+fn main():
+  var m: {Int: Int} = {}
+  var x = 9
+  var order: [Int] = []
+  for i in 0..200000:
+    x = lcg(x)
+    let k = x >> 30
+    m[k] = i
+    order.push(k)
+    if i % 4 == 3:
+      m.remove(order[i - 2])
+  for i in 0..100000:
+    if i % 3 == 0:
+      m.remove(order[i])
+      m[order[i]] = -i
+  var h = 0
+  var n = 0
+  for k, v in m:
+    h = mix(mix(h, k % 1000000007), v + 300000)
+    n += 1
+  var found = 0
+  for i in 0..200000:
+    if order[i] in m: found += 1
+  var s: {Int: Str} = {}
+  for i in 0..150000:
+    s[i * 7919 % 1000003] = "v{i}"
+    if i % 5 == 0: s.remove((i / 2) * 7919 % 1000003)
+  var hs = 0
+  var ns = 0
+  for k, v in s:
+    hs = mix(mix(hs, k), v.len)
+    ns += 1
+  var b: {Byte: Bool} = {}
+  var bk = 0
+  for i in 0..40:
+    b[byte((i * 37) % 256)] = i % 2 == 0
+    if i % 6 == 5: b.remove(byte(((i - 3) * 37) % 256))
+  for k, v in b:
+    var bv = 0
+    if v: bv = 1
+    bk = mix(bk, int(k) * 2 + bv)
+  var all: {Byte: Bool} = {}
+  for i in 0..256: all[byte(255 - i)] = true
+  var first = true
+  var prev = 256
+  for k, _ in all:
+    if int(k) != prev - 1: first = false
+    prev = int(k)
+  print("{n} {found / 2} {h} | {ns} {hs} | {b.len} {bk % 100} | {all.len} {first}")
