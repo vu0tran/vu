@@ -1,0 +1,28 @@
+# Heavy words: the total weight of the words whose weight passes a bar, with the weight written in
+# both the test and the sum (the same call twice in a pass). N words (default 2000000).
+fn weight(w: Str) -> Int:
+  var s = 0
+  for i in 0..w.len:
+    let c = int(w[i])
+    if c >= 97 and c <= 122: s += (c - 96) * (i + 1)
+    else: s += 1
+  return s
+
+fn main(os: Os):
+  var n = 2000000
+  if os.env("N") != "": n = int(os.env("N")) else 2000000
+  var words: [Str] = []
+  var x = 12345
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    let len = 3 + ((x >> 40) % 12 + 12) % 12
+    var w = ""
+    for j in 0..len: w += chr(97 + ((x >> (j * 2 + 3)) % 26 + 26) % 26)
+    words.push(w)
+  var total = 0
+  var count = 0
+  for w in words:
+    if weight(w) > 300:
+      total += weight(w)
+      count += 1
+  print("{count} {total}")

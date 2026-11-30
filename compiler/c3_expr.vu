@@ -255,6 +255,8 @@ fn gen(var g: G, e: Node, expect: Str) -> GR:
     let rt = g.fns[e.kids[0].name].ret + ""
     g.tcache[e.id] = rt + ""
     return GR(g.call_subst[e.id] + "", rt, no_place())
+  # (a pure call whose value a loop keeps: ph_enter)
+  if e.k == "call" and g.ph_at.len > 0 and e.id in g.ph_at: return ph_gen(&g, e, expect)
   let p = place(&g, e)
   if p.ok:
     read_check(g, p, e.line)

@@ -1,0 +1,37 @@
+# attack: pure calls in a loop computed once: a list argument the loop only reads while it pushes to another list, a call in a while condition, a call inside an inner loop whose argument is the outer counter, a call under an if that is reached only on some passes, and nested pure calls as arguments
+# expect: output 500 1290 1582 179 2717 14546
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s += x
+  return s
+
+fn scaled(xs: [Int], k: Int) -> Int:
+  var s = 0
+  for x in xs: s += x * k % 11
+  return s
+
+fn steps(n: Int) -> Int:
+  var x = n
+  var s = 0
+  while x != 1:
+    if x % 2 == 0: x = x / 2
+    else: x = 3 * x + 1
+    s += 1
+  return s
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..300: xs.push(i * 7 % 13)
+  var out: [Int] = []
+  for i in 0..500:
+    out.push(total(xs) % (i + 1) + scaled(xs, steps(27)))
+  var j = 0
+  while j < total(xs) / 10: j += 1
+  var g = 0
+  for r in 1..40:
+    for c in 0..30:
+      g += c * steps(r) % 7
+  var odd = 0
+  for i in 0..100:
+    if i % 9 == 4: odd += scaled(xs, i % 3) + steps(i + 1)
+  print("{out.len} {out[7]} {out[499]} {j} {g} {odd}")

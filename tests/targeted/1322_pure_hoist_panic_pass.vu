@@ -1,0 +1,15 @@
+# attack: a hoisted pure call that panics on the pass that first reaches it, after passes that printed: the panic must come from that pass, with the callee's message, after the earlier output (not before the loop)
+# expect: panic index 3 out of bounds for a list of length 3
+fn pick(xs: [Int], i: Int) -> Int:
+  var s = 0
+  for k in 0..i + 1: s += xs[k]
+  return s
+
+fn main():
+  let xs = [1, 2, 3]
+  var s = 0
+  for i in 0..10:
+    print("pass {i}")
+    if i == 4: s += pick(xs, 5)
+    s += i
+  print("{s}")

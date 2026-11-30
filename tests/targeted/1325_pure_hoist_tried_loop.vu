@@ -1,0 +1,18 @@
+# attack: a hoisted call inside loops that run first as tried copies (checks deferred) and fall back to the plain copy: one whose tried copy fails at a late pass on overflow after the call was kept (the plain copy goes on with the right value and stops with the same message), and before that a tried loop that finishes, whose result must be the plain one
+# expect: panic integer overflow
+fn scale(ys: [Int]) -> Int:
+  var s = 0
+  for y in ys: s += y
+  return s
+
+fn main():
+  let ys = [1, 2, 3, 4]
+  var xs: [Int] = []
+  for i in 0..100: xs.push(i)
+  var t = 0
+  for i in 0..xs.len: t += xs[i] * scale(ys)
+  print("{t}")
+  xs[70] = 4611686018427387903
+  var s = 0
+  for i in 0..xs.len: s += xs[i] * scale(ys)
+  print("{s}")

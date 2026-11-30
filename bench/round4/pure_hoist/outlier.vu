@@ -1,0 +1,29 @@
+# Outliers: the readings more than K standard deviations from the mean, written the way it reads
+# (mean and stdev called in the loop's condition). N readings (default 20000).
+fn mean(xs: [Float]) -> Float:
+  var s = 0.0
+  for x in xs: s += x
+  return s / float(xs.len)
+
+fn stdev(xs: [Float]) -> Float:
+  let m = mean(xs)
+  var s = 0.0
+  for x in xs: s += (x - m) * (x - m)
+  return sqrt(s / float(xs.len))
+
+fn main(os: Os):
+  var n = 20000
+  if os.env("N") != "": n = int(os.env("N")) else 20000
+  var xs: [Float] = []
+  var x = 12345
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    var v = float((x >> 33) % 1000) / 10.0
+    if (x >> 20) % 97 == 0: v = v * 4.0
+    xs.push(v)
+  var out: [Int] = []
+  for i in 0..xs.len:
+    if abs(xs[i] - mean(xs)) > 2.0 * stdev(xs): out.push(i)
+  var h = 0
+  for i in out: h = (h * 31 + i) % 1000000007
+  print("{out.len} {h}")

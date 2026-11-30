@@ -274,6 +274,10 @@ type G:
   chase_fns: {Str: Node} = {}  # functions a loop may run several calls of at once (chase_prepare, c4_stmt.vu)
   chase_skip: {Int: Bool} = {} # range loops whose plain copy is being generated (chase_loop)
   call_subst: {Int: Str} = {}  # call node id -> the C value that stands for it (chase_loop's ring)
+  ph_pure: {Str: Bool} = {}    # functions whose calls in a loop can be computed once (ph_prepare, c4_stmt.vu)
+  ph_at: {Int: Str} = {}       # call node id -> "flag value": its slot (ph_enter)
+  ph_pre: {Int: Str} = {}      # statement id -> the slots it empties before it (the start of a pass)
+  ph_notes: {Int: [Str]} = {}  # loop line -> what vu check --checks says ph_enter did
   pf_lets: {Int: Str} = {}  # let node id -> "list counter map...": after it, the maps' lookups of keys ahead are started (each_prefetch)
   gpf_pre: {Int: Str} = {}  # statement id -> the C before it that fetches a loop's gathers ahead (gpf_plan)
   ipf_pre: {Int: Node} = {} # statement id -> the loop whose pass it starts: before it, the key 16 passes ahead is fetched (ins_prefetch)

@@ -1,0 +1,40 @@
+# attack: the same pure call twice in one pass (shared within the pass, emptied at the next): over the loop's counter, a for-in element, a map's key and value, a top-level let of the body, with continue before and between the calls, and a let of the same name bound in two branches (not shared)
+# expect: output 3004 1581 38231 1771 3520
+fn w(s: Str) -> Int:
+  var t = 0
+  for i in 0..s.len: t += int(s[i]) * (i + 1)
+  return t
+
+fn sq(n: Int) -> Int:
+  var t = 0
+  for i in 0..n: t += n
+  return t
+
+fn main():
+  let words = ["ab", "zzz", "q", "hello", "", "xy"]
+  var a = 0
+  for wd in words:
+    if w(wd) > 200: a += w(wd)
+  var b = 0
+  for i in 0..20:
+    if i % 3 == 0: continue
+    if sq(i) > 50: b += sq(i)
+    if i == 17: continue
+    b += sq(i) % 7
+  let m = {"a": 3, "bb": 5, "ccc": 7}
+  var c = 0
+  for k, v in m:
+    c += w(k) * sq(v) + w(k) - sq(v)
+  var d = 0
+  for i in 0..10:
+    let x = i * 2 + 1
+    d += sq(x) + sq(x) / 3
+  var e = 0
+  for i in 0..6:
+    if i % 2 == 0:
+      let y = i
+      e += sq(y)
+    else:
+      let y = i * 10
+      e += sq(y)
+  print("{a} {b} {c} {d} {e}")

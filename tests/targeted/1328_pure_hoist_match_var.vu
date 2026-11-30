@@ -1,0 +1,38 @@
+# attack: an argument the loop changes through match var (an enum's field changed in its arm), and through if var on an optional: the call reads the changed value on every pass, never one kept from the first pass
+# expect: output 162 240
+type Shape:
+  Circle(r: Int)
+  Square(s: Int)
+
+type Holder:
+  sh: Shape
+  extra: Int?
+
+fn area(s: Shape) -> Int:
+  var t = 0
+  match s:
+    Circle(r):
+      for i in 0..r: t += r * 3
+    Square(q):
+      for i in 0..q: t += q
+  return t
+
+fn opt_val(o: Int?) -> Int:
+  var t = 0
+  if v = o:
+    for i in 0..3: t += v
+  return t
+
+fn main():
+  var h = Holder(Circle(2), 5)
+  var a = 0
+  for i in 0..4:
+    a += area(h.sh)
+    match var h.sh:
+      Circle(r): r += 1
+      Square(q): q += 2
+  var b = 0
+  for i in 0..4:
+    b += opt_val(h.extra)
+    if var e = h.extra: e += 10
+  print("{a} {b}")

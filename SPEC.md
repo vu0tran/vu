@@ -1066,6 +1066,28 @@ print(lib.count_words(b"the quick brown fox", -1))   # 4
   aren't C keywords or already the C library's (the C compiler names a clash). Exported functions
   are ordinary Vu functions too, and a library may have a `main` (it isn't run).
 
+## Pure calls in loops
+
+```
+for i in 0..xs.len:
+  if abs(xs[i] - mean(xs)) > 2.0 * stdev(xs): out.push(i)   # mean and stdev run once, not every pass
+for w in words:
+  if weight(w) > 300: total += weight(w)                    # weight(w) runs once a pass
+```
+
+A call in a loop of a pure function (as `vu check --pure` judges it, without `throws`, `var` or
+`own` parameters or function values, returning a plain value: `Int`, `Float`, `Bool`, `Byte`, or a
+struct or enum of them) whose arguments the loop never changes is made once for the loop; one whose
+arguments also read the pass's own variable (the counter, the element, a `let` of the body's top
+level) and that one pass can reach twice is made once a pass. A variable changes only where its name
+is written (assigned, passed with `&`, a method called on it, `for var`, `if var`, `match var`), so
+a list passed in is the same on every pass however much else the loop writes. The first call is
+still made where it's written, when the loop first reaches it: a loop that never gets there never
+makes it, and a call that panics panics on that pass with its message. Not for short functions
+without a loop or a call (the C compiler already inlines those), a function that may `eprint` and go
+on, calls inside closures, tasks or `par` loops, or method calls (`x.f()`). `vu check --checks`
+lists each call kept this way under its loop.
+
 ## Adaptive memoization
 
 ```
@@ -1320,7 +1342,8 @@ let k = from_hex("00ff")?          # fails on anything but hex digits in pairs; 
 vu check file.vu            # errors only: no binary, no C compiler (milliseconds)
 vu check --checks file.vu   # also: the index and overflow checks each loop still makes on every pass,
                             # and the structs whose lists are kept as a list per field, and the loops
-                            # whose reads through an index list (xs[idx[i]]) are fetched ahead
+                            # whose reads through an index list (xs[idx[i]]) are fetched ahead, and
+                            # the pure calls a loop makes once (for the loop, or once a pass)
 vu check --index file.vu    # also: what the language server knows (items, fields, variables' types), as JSON lines
 vu check --caps file.vu     # what the program can reach: the capabilities main asks for (fs, os, net, ffi)
 vu check --dups file.vu     # functions defined under the same name in more than one module

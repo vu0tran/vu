@@ -1,0 +1,14 @@
+# attack: which panic comes first: an index out of range on pass 3, before the pass that first reaches a hoisted call that would panic too (computing the call early would report its message instead), with the two in one expression whose left side panics first
+# expect: panic index 3 out of bounds for a list of length 3
+fn bad(xs: [Int]) -> Int:
+  var s = 0
+  for i in 0..xs.len + 1: s += xs[i]
+  return s
+
+fn main():
+  let xs = [1, 2, 3]
+  var s = 0
+  for i in 0..10:
+    if i >= 3: s += xs[i] + bad(xs)
+    else: s += xs[i]
+  print("{s}")

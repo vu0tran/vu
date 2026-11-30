@@ -193,6 +193,7 @@ fn stmts(var g: G, b: Node) -> Bool:
     g.src_line = st.line
     if g.ipf_pre.len > 0 and st.id in g.ipf_pre: ipf_emit(&g, st.id)
     if not g.par_on: emit(&g, "VU_AT({st.line});")
+    if g.ph_pre.len > 0 and st.id in g.ph_pre: emit(&g, g.ph_pre[st.id] + "")
     if g.gpf_pre.len > 0 and st.id in g.gpf_pre: emit(&g, g.gpf_pre[st.id] + "")
     hoist_tries(&g, st)
     div = stmt(&g, st)
@@ -239,13 +240,25 @@ fn stmt(var g: G, n: Node) -> Bool:
       let m = unordered_sums(g, n)
       return s_if(&g, m)
     return s_if(&g, n)
-  if k == "while":
-    let pushed = rep_enter(&g, n.line, "while")   # (its condition runs on every pass too)
-    let d = s_while(&g, n)
-    rep_leave(&g, pushed)
+  if k == "while" or k == "range" or k == "each":
+    # (pure calls computed once: ph_enter)
+    var ph: [Int] = []
+    var decls: [Str] = []
+    if g.ph_pure.len > 0 and not n.is_par and not g.par_on: ph = ph_enter(&g, n, &decls)
+    let wrap = decls.len > 0
+    if wrap:
+      open(&g, "{{")
+      for dl in decls: emit(&g, dl)
+    var d = false
+    if k == "while":
+      let pushed = rep_enter(&g, n.line, "while")   # (its condition runs on every pass too)
+      d = s_while(&g, n)
+      rep_leave(&g, pushed)
+    elif k == "range": d = s_range(&g, n)
+    else: d = s_each(&g, n)
+    if ph.len > 0: ph_leave(&g, n, ph)
+    if wrap: close(&g)
     return d
-  if k == "range": return s_range(&g, n)
-  if k == "each": return s_each(&g, n)
   if k == "match": return s_match(&g, n)
   if k == "select": return s_select(&g, n)
   if k == "fnstmt": return s_fnstmt(&g, n)
@@ -1661,6 +1674,11 @@ fn while_copy(var g: G, n: Node, cond: Str, var lp: Loop) -> Bool:
 fn rep_enter(var g: G, line: Int, what: Str) -> Bool:
   if not g.rep_on or g.rep_mute > 0: return false
   g.rep_stack.push(RepLoop(line, what + "", [], [], []))
+  if line in g.ph_notes:
+    let k = g.rep_stack.len - 1
+    let nts = copy_strs(g.ph_notes[line])
+    for nt in nts: g.rep_stack[k].notes.push(nt + "")
+    g.ph_notes.remove(line)
   return true
 
 fn rep_leave(var g: G, pushed: Bool):
@@ -4025,6 +4043,7 @@ fn chase_site(var g: G, n: Node) -> CSite:
   var calls: [Node] = []
   chase_calls(g, body, &calls)
   if calls.len != 1: return no_site()
+  if calls[0].id in g.ph_at: return no_site()   # (computed once instead: ph_enter)
   if chase_exits(body, 0): return no_site()
   let call = calls[0]
   let fname = call.kids[0].name + ""
@@ -5698,3 +5717,330 @@ fn n_stack_decl(var g: G, n: Node, lt: Str, sb: Str, cnt: Int):
   declare(&g, v)
   g.stack_vars[v] = true
   emit(&g, ct(g, lt) + " " + cname + " = {{ " + sb + ", {cnt}, {cnt} }};")
+
+# ============================================================================ pure calls computed once
+# ---- (ph_enter) A call of a pure function inside a loop whose arguments the loop can't change gives
+# the same value on every pass, and two calls with the same arguments in one pass give the same value
+# twice. Vu knows what a C compiler can't: which functions are pure (pure_why, the analysis behind
+# vu check --pure), and that a variable changes only where its name is written (values never alias),
+# so a list passed to the call is the same list with the same elements on every pass, whatever else
+# the loop writes.
+#
+# Such a call gets a slot before the loop: a flag and the value. The call stays where it is written,
+# and computes the value the first time it runs; later ones read it. So it runs exactly when the loop
+# would first have run it: not at all when the loop runs zero times or never reaches it, and when it
+# panics (a pure function may), the panic comes from the same pass with the same message. Later calls
+# are skipped, which nothing can observe: the function is deterministic and writes nothing.
+#
+# - Hoisted: arguments read only variables declared before the loop that its body never writes
+#   (assigns, passes with &, calls a method on, binds again), with literals, fields, elements,
+#   arithmetic and such calls: one slot for the whole loop.
+# - Shared in a pass (range and for-in loops): the same call written twice or more, whose arguments
+#   also read the loop's own variable or a let of the body's top level: the slot is emptied at the
+#   start of each pass.
+# Only calls returning a plain value (Int, Float, Bool, Byte, or a struct or enum of them), of
+# functions that can't fail and take no var or own parameter. Not in par loops (passes run at once on
+# several threads), closures, nested functions or tasks (their code runs elsewhere). In a tried copy
+# (g.spec) the slot is filled only when the tried code has recorded no failure.
+
+# Which functions qualify (g.ph_pure), from the program's items
+fn ph_prepare(var g: G, items: [Node]):
+  let pw = pure_why(items, false)
+  let ep = ph_eprint(items)
+  var picks: [Str] = []
+  for name, f in g.fns:
+    if name == "main" or f.item < 0 or f.fails or name in g.extern_fns or name in g.fn_inst or name in g.gfn_nodes: continue
+    if items[f.item].k != "fn" or items[f.item].op == "extern": continue
+    if not (name in pw): continue
+    let w = pw[name] + ""
+    if w != "" and not w.startswith("aborts"): continue
+    # (a function that may abort counts as pure when it can't also print a warning and go on: a
+    # skipped call would skip that output)
+    if w != "" and ep.get(name, true): continue
+    if f.ret == "" or f.ret == "~void" or f.ret.startswith("!") or not is_copy(g, f.ret): continue
+    if tkind(g, f.ret) == "cap" or tkind(g, f.ret) == "lfn": continue
+    var ok = true
+    for pa in f.params:
+      if pa.is_var or pa.is_own: ok = false
+      let pk = tkind(g, pa.ty)
+      if pk == "fn" or pk == "lfn" or pk == "cap": ok = false
+    if ok and ph_heavy(g, items[f.item].kids[1]): picks.push(name + "")
+  for name in picks: g.ph_pure[name] = true
+
+# Whether a function costs more than a slot's flag: it has a loop, calls a function of the program, or
+# is long. (Short ones the C compiler inlines, and then it keeps their values itself where it can.)
+fn ph_heavy(g: G, body: Node) -> Bool:
+  if node_count(body, 0) >= 60: return true
+  return ph_loops_or_calls(g, body)
+
+fn ph_loops_or_calls(g: G, e: Node) -> Bool:
+  if e.k == "while" or e.k == "range" or e.k == "each": return true
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name in g.fns: return true
+  for k in e.kids:
+    if ph_loops_or_calls(g, k): return true
+  return false
+
+# The functions that may call eprint, directly or through the functions they call (pure_why counts
+# eprint followed by exit as aborting, but a function may also eprint on one path and return on another)
+fn ph_eprint(items: [Node]) -> {Str: Bool}:
+  var names: [Str] = []
+  var direct: [Bool] = []
+  var calls: [[Str]] = []
+  var methods: {Str: [Str]} = {}
+  for it in items:
+    if it.k == "fn" and it.kids.len >= 2:
+      var cs: [Str] = []
+      var d = false
+      ph_calls(it.kids[1], &cs, &d)
+      names.push(it.name + "")
+      direct.push(d)
+      calls.push(cs)
+    elif it.k == "impl":
+      for m in it.kids:
+        if m.k != "fn" or m.kids.len < 2: continue
+        var cs: [Str] = []
+        var d = false
+        ph_calls(m.kids[1], &cs, &d)
+        names.push(it.ty + "." + m.name)
+        direct.push(d)
+        calls.push(cs)
+        if not (m.name in methods): methods[m.name] = []
+        methods[m.name].push(it.ty + "." + m.name)
+  var idx: {Str: Int} = {}
+  for i in 0..names.len: idx[names[i]] = i
+  var changed = true
+  while changed:
+    changed = false
+    for i in 0..names.len:
+      if direct[i]: continue
+      for c in calls[i]:
+        var hit = false
+        if c.startswith("."):
+          let mn = c[1..c.len]
+          if mn in methods:
+            for t in methods[mn]:
+              if direct[idx[t]]: hit = true
+        elif c in idx and direct[idx[c]]: hit = true
+        if hit:
+          direct[i] = true
+          changed = true
+          break
+  var out: {Str: Bool} = {}
+  for i in 0..names.len: out[names[i]] = direct[i]
+  return out
+
+fn ph_calls(e: Node, var out: [Str], var ep: Bool):
+  if e.k == "call" and e.kids.len > 0:
+    if e.kids[0].k == "name":
+      if e.kids[0].name == "eprint": ep = true
+      out.push(e.kids[0].name + "")
+    elif e.kids[0].k == "field":
+      if e.kids[0].name2 != "": out.push(e.kids[0].name2 + "")
+      out.push("." + e.kids[0].name)
+  for k in e.kids: ph_calls(k, &out, &ep)
+
+# Every name the body binds anywhere (lets, loop variables, match arms, if-lets...), and more: any
+# name a node other than a plain name carries (fields too, which only makes this careful)
+fn ph_bound(e: Node, var out: {Str: Bool}):
+  if e.k != "name":
+    if e.name != "": out[e.name] = true
+    if e.name2 != "": out[e.name2] = true
+    for nm in e.names: out[nm] = true
+  for k in e.kids: ph_bound(k, &out)
+
+fn ph_bind_count(e: Node, var out: {Str: Int}):
+  if e.k != "name" and e.k != "field" and e.k != "call" and e.name != "": out[e.name] = out.get(e.name, 0) + 1
+  if e.k != "name" and e.name2 != "": out[e.name2] = out.get(e.name2, 0) + 1
+  for nm in e.names: out[nm] = out.get(nm, 0) + 1
+  for k in e.kids: ph_bind_count(k, &out)
+
+# Names the body may change: assigned, passed with &, a method called on (except a Str's, and a list's
+# or map's get or contains when no function of that name could be meant), for var, if var, match var
+fn ph_written(g: G, e: Node, var out: {Str: Bool}):
+  if e.k == "assign" and e.kids.len > 0: out[root_name_node(e.kids[0])] = true
+  if e.k == "ref" and e.kids.len > 0: out[root_name_node(e.kids[0])] = true
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field":
+    let r = root_name_node(e.kids[0].kids[0])
+    var ro = false
+    let v = lookup(g, r)
+    if v >= 0 and e.kids[0].kids[0].k == "name":
+      let t = g.vars[v].ty + ""
+      let m = e.kids[0].name + ""
+      # (and no function of the program the call could mean: x.f() may call f(var x, ...))
+      let user = m in g.fns or e.kids[0].name2 != ""
+      if t == "Str" and not user: ro = true
+      let tk = tkind(g, t)
+      if (tk == "list" or tk == "map") and (m == "get" or m == "contains") and not user: ro = true
+    if not ro: out[r] = true
+  if (e.k == "each" or e.k == "if" or e.k == "match") and e.flag and e.kids.len > 0: out[root_name_node(e.kids[0])] = true
+  for k in e.kids: ph_written(g, k, &out)
+
+# What an argument reads: 0 something else, 1 only what stays the same through the loop, 2 also the
+# pass's own variables (passv)
+fn ph_arg(g: G, e: Node, bad: {Str: Bool}, passv: {Str: Bool}, depth: Int) -> Int:
+  if depth > 30: return 0
+  let k = e.k
+  if k == "int" or k == "float" or k == "bool" or k == "char": return 1
+  if k == "name":
+    if e.name in passv: return 2
+    if e.name in bad: return 0
+    if lookup(g, e.name) >= 0: return 1
+    if e.name in g.consts: return 1
+    return 0
+  var ks: [Node] = []
+  if k == "field" or k == "index" or k == "un" or k == "bin":
+    for x in e.kids: ks.push(copy_node(x))
+  elif k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and (e.kids[0].name in g.ph_pure or is_pure_builtin(e.kids[0].name)):
+    if lookup(g, e.kids[0].name) >= 0 or e.kids[0].name in bad: return 0
+    for i in 1..e.kids.len:
+      let a = e.kids[i]
+      if a.flag or a.name != "" or a.kids.len != 1: return 0
+      ks.push(copy_node(a.kids[0]))
+  else: return 0
+  if ks.len == 0: return 0
+  var r = 1
+  for x in ks:
+    let c = ph_arg(g, x, bad, passv, depth + 1)
+    if c == 0: return 0
+    if c == 2: r = 2
+  return r
+
+# A node's text, to tell calls with the same arguments apart
+fn ph_key(e: Node) -> Str:
+  var s = e.k + ":" + e.name + ":" + e.op + ":" + e.v + ":{e.ival}"
+  if e.k == "bool" and e.flag: s += "T"
+  s += "("
+  for k in e.kids: s += ph_key(k) + ","
+  return s + ")"
+
+type PhCall:
+  id: Int
+  key: Str
+  how: Int     # 1: the same through the loop, 2: through a pass
+  fname: Str
+  line: Int
+  path: [Str]  # the branches it's in: "<if or match id>:<kid>"
+
+fn ph_collect(g: G, e: Node, bad: {Str: Bool}, passv: {Str: Bool}, var path: [Str], var out: [PhCall]):
+  let k = e.k
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select": return
+  if (k == "range" or k == "each") and e.is_par: return
+  if k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name in g.ph_pure and not (e.id in g.ph_at) and not (e.id in g.call_subst):
+    let fname = e.kids[0].name + ""
+    if lookup(g, fname) < 0 and not (fname in bad) and e.kids.len - 1 == g.fns[fname].params.len:
+      let h = ph_arg(g, e, bad, passv, 0)
+      if h > 0: out.push(PhCall(e.id, ph_key(e), h, fname, e.line, copy_strs(path)))
+  let branchy = k == "if" or k == "match"
+  for i in 0..e.kids.len:
+    if branchy and i > 0: path.push("{e.id}:{i}")
+    ph_collect(g, e.kids[i], bad, passv, &path, &out)
+    if branchy and i > 0: path.pop()
+
+# Whether two calls are in different branches of one if or match (so no pass runs both)
+fn ph_apart(a: [Str], b: [Str]) -> Bool:
+  for x in a:
+    let ia = x.find(":", 0)
+    for y in b:
+      if x[0..ia + 1] == y[0..y.find(":", 0) + 1] and x != y: return true
+  return false
+
+# Whether e calls a function of g.ph_pure (outside closures, nested functions, tasks and par loops)
+fn ph_any(g: G, e: Node) -> Bool:
+  let k = e.k
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select": return false
+  if (k == "range" or k == "each") and e.is_par: return false
+  if k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name in g.ph_pure and not (e.id in g.ph_at): return true
+  for x in e.kids:
+    if ph_any(g, x): return true
+  return false
+
+# Before loop n's code: its slots' declarations (in decls, for a block the caller opens), and its calls
+# registered in g.ph_at. Returns the ids registered, for ph_leave.
+fn ph_enter(var g: G, n: Node, var decls: [Str]) -> [Int]:
+  var ids: [Int] = []
+  if g.ph_pure.len == 0 or g.par_on or n.is_par or n.kids.len == 0: return ids
+  let body = n.kids[n.kids.len - 1]
+  if body.kids.len == 0: return ids
+  if not ph_any(g, body) and not (n.k == "while" and ph_any(g, n.kids[0])): return ids
+  var bad: {Str: Bool} = {}
+  ph_bound(body, &bad)
+  var written: {Str: Bool} = {}
+  ph_written(g, body, &written)
+  if n.k == "while": ph_written(g, n.kids[0], &written)
+  for nm, _ in written: bad[nm] = true
+  var passv: {Str: Bool} = {}
+  if n.k == "range" or n.k == "each":
+    # (the loop's own variables, which also hide outer ones of the same names)
+    var own: [Str] = [n.name + ""]
+    if n.name2 != "": own.push(n.name2 + "")
+    for nm in n.names: own.push(nm + "")
+    for nm in own:
+      if nm == "": continue
+      if nm in written: bad[nm] = true
+      else: passv[nm] = true
+    var cnt: {Str: Int} = {}
+    ph_bind_count(body, &cnt)
+    for st in body.kids:
+      if st.k == "let" and not st.flag and st.name != "" and cnt.get(st.name, 0) == 1 and not (st.name in written) and lookup(g, st.name) < 0 and not (st.name in passv):
+        passv[st.name] = true
+  for nm, _ in passv: bad.remove(nm)
+  var calls: [PhCall] = []
+  var path: [Str] = []
+  if n.k == "while": ph_collect(g, n.kids[0], bad, passv, &path, &calls)
+  ph_collect(g, body, bad, passv, &path, &calls)
+  if calls.len == 0: return ids
+  var count: {Str: Int} = {}
+  for c in calls: count[c.key] = count.get(c.key, 0) + 1
+  # (a call shared in a pass needs two that one pass can both run: else its flag only costs)
+  var both: {Str: Bool} = {}
+  for i in 0..calls.len:
+    if calls[i].how != 2 or count[calls[i].key] < 2 or calls[i].key in both: continue
+    for j in i + 1..calls.len:
+      if calls[j].key == calls[i].key and not ph_apart(calls[i].path, calls[j].path):
+        both[calls[i].key] = true
+        break
+  var slot: {Str: Str} = {}
+  var resets: [Str] = []
+  for c in calls:
+    if c.how == 2 and not (c.key in both): continue
+    if not (c.key in slot):
+      let ok = tmp(&g)
+      let v = tmp(&g)
+      let rt = g.fns[c.fname].ret + ""
+      var init = " = 0"
+      if not is_scalar(rt): init = "; memset(&" + v + ", 0, sizeof " + v + ")"
+      decls.push("bool " + ok + " = 0; " + ct(g, rt) + " " + v + init + "; (void)" + ok + "; (void)" + v + ";")
+      slot[c.key] = ok + " " + v
+      if c.how == 2: resets.push(ok + " = 0;")
+      var what = "computed once before the loop"
+      if c.how == 2: what = "computed once in each pass"
+      if count[c.key] > 1: what += " ({count[c.key]} calls)"
+      if g.rep_on and g.rep_mute == 0:
+        let nt = "line {lnum(c.line)}: " + disp(c.fname) + "(...) is pure: " + what
+        if not (n.line in g.ph_notes): g.ph_notes[n.line] = []
+        if not has_str(g.ph_notes[n.line], nt): g.ph_notes[n.line].push(nt)
+    g.ph_at[c.id] = slot[c.key] + ""
+    ids.push(c.id)
+  if resets.len > 0:
+    let first = body.kids[0].id
+    g.ph_pre[first] = g.ph_pre.get(first, "") + join(resets, " ")
+  return ids
+
+fn ph_leave(var g: G, n: Node, ids: [Int]):
+  for id in ids: g.ph_at.remove(id)
+  if n.kids.len > 0:
+    let body = n.kids[n.kids.len - 1]
+    if body.kids.len > 0: g.ph_pre.remove(body.kids[0].id)
+
+# The call's C, through its slot (gen)
+fn ph_gen(var g: G, e: Node, expect: Str) -> GR:
+  let sl = g.ph_at[e.id].split(" ")
+  let rt = g.fns[e.kids[0].name].ret + ""
+  g.ph_at.remove(e.id)
+  let r = gen_kind(&g, e, expect)
+  g.ph_at[e.id] = sl[0] + " " + sl[1]
+  g.tcache[e.id] = r.ty + ""
+  if r.ty != rt: return GR(r.code, r.ty, no_place())
+  var fill = sl[0] + " = 1;"
+  if g.spec and g.spec_flag != "": fill = sl[0] + " = !*(" + g.spec_flag + ");"
+  return GR("({{ if (__builtin_expect(!" + sl[0] + ", 0)) {{ " + sl[1] + " = " + r.code + "; " + fill + " }} " + sl[1] + "; }})", rt, no_place())
