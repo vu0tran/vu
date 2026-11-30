@@ -10,7 +10,7 @@ if [ ! -x out/vuc_main ]; then
   git show ab424acb:compiler/vuc_seed.c > out/vuc_main.c
   cc -O2 -w out/vuc_main.c -o out/vuc_main -lm
 fi
-for p in mm tr addt stc str fw; do
+for p in mm mms tr addt stc str fw; do
   ../../../vu build $p.vu -o out/${p}_vu
   out/vuc_main build $p.vu -o out/${p}_main
   if command -v rustc >/dev/null; then rustc $RF $p.rs -o out/${p}_rs; fi

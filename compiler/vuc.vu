@@ -15249,10 +15249,72 @@ fn t_hi(his: [Str], v: Int, k: Str) -> Str:
   if v < 0: return "(" + k + ")"
   return "((__int128)" + his[v] + " - 1 + " + k + ")"
 
+# Emits the test before a nest (its counters' bounds in los and his): every index in range on every
+# pass, and no overflow in one. Returns the C flag that holds the result.
+fn t_test(var g: G, t: TNest, los: [Str], his: [Str]) -> Str:
+  let ok = tmp(&g)
+  let lim = "(__int128){TILE_LIM}"
+  var conds: [Str] = []
+  for x in 0..los.len: conds.push(los[x] + " >= -" + lim + " && " + his[x] + " <= " + lim)
+  var seen: {Str: Bool} = {}
+  for a in t.accs:
+    for c in a.steady:
+      if not (c in seen):
+        seen[c] = true
+        conds.push("(__int128)" + c + " >= -" + lim + " && (__int128)" + c + " <= " + lim)
+  emit(&g, "bool " + ok + " = " + join(conds, " && ") + ";")
+  for a in t.accs:
+    if a.key in seen: continue
+    seen[a.key] = true
+    let lv = var_lv(g, lookup(g, a.list))
+    let rlo = t_lo(los, a.rv, a.rk)
+    let rhi = t_hi(his, a.rv, a.rk)
+    let clo = t_lo(los, a.cv, a.ck)
+    let chi = t_hi(his, a.cv, a.ck)
+    if a.flat:
+      if a.nk == "":
+        emit(&g, "if (" + ok + " && !(" + clo + " >= 0 && " + chi + " < (__int128)(" + lv + ").len)) " + ok + " = 0;")
+      else:
+        # (rows r * N with r >= 0 and N >= 0; the element assigned, when the nest is reordered: its
+        # column part within 0..N, so each (r, c) names a different element)
+        var inrow = ""
+        if a.write and t.reorder: inrow = " && " + clo + " >= 0 && " + chi + " < " + a.nk
+        emit(&g, "if (" + ok + " && !(" + a.nk + " >= 0 && " + rlo + " >= 0 && " + rlo + " * " + a.nk + " + " + clo + " >= 0 && " + rhi + " * " + a.nk + " + " + chi + " < (__int128)(" + lv + ").len" + inrow + ")) " + ok + " = 0;")
+      continue
+    emit(&g, "if (" + ok + " && !(" + rlo + " >= 0 && " + rhi + " < (__int128)(" + lv + ").len && " + clo + " >= 0)) " + ok + " = 0;")
+    let r = tmp(&g)
+    emit(&g, "if (" + ok + ") for (int64_t " + r + " = (int64_t)" + rlo + "; " + r + " <= (int64_t)" + rhi + "; " + r + "++) if ((__int128)(" + lv + ").data[" + r + "].len <= " + chi + ") {{ " + ok + " = 0; break; }}")
+  return ok
+
+# The copy's accesses unchecked (and their index arithmetic plain): the marks a loop around the nest
+# had on those nodes (its own hoisted checks) are put back afterwards, for the copy as written.
+fn t_marks_on(var g: G, t: TNest) -> {Int: Str}:
+  var saved: {Int: Str} = {}
+  for a in t.accs:
+    var ids = [a.id]
+    if a.iid >= 0: ids.push(a.iid)
+    for id in ids:
+      if id in g.plain_idx: saved[id] = g.plain_idx[id] + ""
+      g.plain_idx[id] = "*"
+    for id in a.arith:
+      if id in g.plain_idx: saved[id] = g.plain_idx[id] + ""
+      g.plain_idx[id] = "#"
+  return saved
+
+fn t_marks_off(var g: G, t: TNest, saved: {Int: Str}):
+  for a in t.accs:
+    var ids = [a.id]
+    if a.iid >= 0: ids.push(a.iid)
+    for id in a.arith: ids.push(id)
+    for id in ids:
+      if id in saved: g.plain_idx[id] = saved[id] + ""
+      else: g.plain_idx.remove(id)
+
 # Generates the nest at n with no checks after one test (reordered or tiled when it can be), and as
 # written when the test fails: true when it did.
 fn tile_loop(var g: G, n: Node) -> Bool:
   if g.tile_mute > 0 or g.spec or g.par_on or n.k != "range": return false
+  if acc_loop(&g, n): return true
   var t = TNest([], [], [], Node("", 0, 0, "", "", "", "", "", "", 0, -1, false, false, false, false, false, [], []), false)
   if not t_nest(g, n, &t): return false
   let d = t.loops.len
@@ -15303,38 +15365,7 @@ fn tile_loop(var g: G, n: Node) -> Bool:
     open(&g, "if (" + los[x] + " < " + his[x] + ") {{")
   g.rep_mute -= 1
   # ---- the test: every index in range on every pass, no overflow in one
-  let ok = tmp(&g)
-  let lim = "(__int128){TILE_LIM}"
-  var conds: [Str] = []
-  for x in 0..d: conds.push(los[x] + " >= -" + lim + " && " + his[x] + " <= " + lim)
-  var seen: {Str: Bool} = {}
-  for a in t.accs:
-    for c in a.steady:
-      if not (c in seen):
-        seen[c] = true
-        conds.push("(__int128)" + c + " >= -" + lim + " && (__int128)" + c + " <= " + lim)
-  emit(&g, "bool " + ok + " = " + join(conds, " && ") + ";")
-  for a in t.accs:
-    if a.key in seen: continue
-    seen[a.key] = true
-    let lv = var_lv(g, lookup(g, a.list))
-    let rlo = t_lo(los, a.rv, a.rk)
-    let rhi = t_hi(his, a.rv, a.rk)
-    let clo = t_lo(los, a.cv, a.ck)
-    let chi = t_hi(his, a.cv, a.ck)
-    if a.flat:
-      if a.nk == "":
-        emit(&g, "if (" + ok + " && !(" + clo + " >= 0 && " + chi + " < (__int128)(" + lv + ").len)) " + ok + " = 0;")
-      else:
-        # (rows r * N with r >= 0 and N >= 0; the element assigned, when the nest is reordered: its
-        # column part within 0..N, so each (r, c) names a different element)
-        var inrow = ""
-        if a.write and t.reorder: inrow = " && " + clo + " >= 0 && " + chi + " < " + a.nk
-        emit(&g, "if (" + ok + " && !(" + a.nk + " >= 0 && " + rlo + " >= 0 && " + rlo + " * " + a.nk + " + " + clo + " >= 0 && " + rhi + " * " + a.nk + " + " + chi + " < (__int128)(" + lv + ").len" + inrow + ")) " + ok + " = 0;")
-      continue
-    emit(&g, "if (" + ok + " && !(" + rlo + " >= 0 && " + rhi + " < (__int128)(" + lv + ").len && " + clo + " >= 0)) " + ok + " = 0;")
-    let r = tmp(&g)
-    emit(&g, "if (" + ok + ") for (int64_t " + r + " = (int64_t)" + rlo + "; " + r + " <= (int64_t)" + rhi + "; " + r + "++) if ((__int128)(" + lv + ").data[" + r + "].len <= " + chi + ") {{ " + ok + " = 0; break; }}")
+  let ok = t_test(&g, t, los, his)
   open(&g, "if (" + ok + ") {{")
   # ---- the nest, unchecked
   var tlo: [Str] = []
@@ -15362,18 +15393,12 @@ fn tile_loop(var g: G, n: Node) -> Bool:
       lo = tlo[oi]
       hi = thi[oi]
     open(&g, "for (int64_t " + cn + " = " + lo + "; " + cn + " < " + hi + "; " + cn + "++) {{")
-  for a in t.accs:
-    g.plain_idx[a.id] = "*"
-    if a.iid >= 0: g.plain_idx[a.iid] = "*"
-    for id in a.arith: g.plain_idx[id] = "#"
+  let saved = t_marks_on(&g, t)
   let rm = g.rep_mute
   g.rep_mute += 1
   run_block(&g, t.loops[d - 1].kids[2])
   g.rep_mute = rm
-  for a in t.accs:
-    g.plain_idx.remove(a.id)
-    if a.iid >= 0: g.plain_idx.remove(a.iid)
-    for id in a.arith: g.plain_idx.remove(id)
+  t_marks_off(&g, t, saved)
   for _ in 0..order.len: close(&g)
   g.loops.pop()
   if tile:
@@ -15395,6 +15420,168 @@ fn tile_loop(var g: G, n: Node) -> Bool:
   if tile: rep_note(&g, "with the loop inside it: tiled {TILE_B} x {TILE_B}, in the order " + join(desc, ", ") + tail)
   elif best != d - 1: rep_note(&g, "with the loops inside it: run in the order " + join(desc, ", ") + tail)
   else: rep_note(&g, "with the loops inside it: in its own order" + tail)
+  rep_leave(&g, pushed)
+  return true
+
+# ---- the sum in a variable: for i: for j: (var s = 0.0; for k: s += a[i][k] * b[k][j]; c[i][j] = s)
+# Each (i, j) has its own s, which starts at the same value, adds the same terms in k's order and is
+# stored once, so a row of them, one for each j, can be kept in a buffer and the k loop moved out of
+# the j loop: for i: (row = init; for k: for j: row[j] += ...; for j: c[i][j] = row[j]). Each sum's
+# operations are the same, in the same order (bit-identical); the inner loop then walks b[k] along its
+# row. Only when the sum's terms read no element of the list assigned, and walking j reads fewer rows
+# across than walking k did.
+
+type TAcc3:
+  init: Node       # s's first value: a Float literal or a name that stays the same
+  sname: Str
+  sum: Node        # s += E (or s = s + E, s -= E)
+  store: Node      # W[...] = s (or +=)
+
+fn acc_shape(g: G, n: Node, var t: TNest, var a: TAcc3) -> Bool:
+  if n.k != "range" or n.flag or n.flag2 or n.is_par or n.kids.len != 3: return false
+  if n.kids[2].kids.len != 1: return false
+  let l1 = copy_node(n.kids[2].kids[0])
+  if l1.k != "range" or l1.flag or l1.flag2 or l1.is_par or l1.kids.len != 3 or l1.kids[2].kids.len != 3: return false
+  let s0 = copy_node(l1.kids[2].kids[0])
+  let l2 = copy_node(l1.kids[2].kids[1])
+  let s2 = copy_node(l1.kids[2].kids[2])
+  if s0.k != "let" or not s0.flag or s0.kids.len != 1 or (s0.ty != "" and s0.ty != "Float"): return false
+  if l2.k != "range" or l2.flag or l2.flag2 or l2.is_par or l2.kids.len != 3 or l2.kids[2].kids.len != 1: return false
+  let names = [n.name + "", l1.name + "", l2.name + ""]
+  if names[0] == names[1] or names[0] == names[2] or names[1] == names[2]: return false
+  for nm in names:
+    if nm.startswith("$") or nm == "_" or nm == s0.name: return false
+  let ls = [copy_node(n), copy_node(l1), copy_node(l2)]
+  for l in ls:
+    if not t_bound(g, l.kids[0], names, 0) or not t_bound(g, l.kids[1], names, 0): return false
+    for nm in names:
+      if mentions_name(l.kids[0], nm) or mentions_name(l.kids[1], nm) or mentions_name(l.kids[0], s0.name) or mentions_name(l.kids[1], s0.name): return false
+  # s's first value
+  let iv = s0.kids[0]
+  var init_ok = iv.k == "float" or (iv.k == "un" and iv.op == "-" and iv.kids.len == 1 and iv.kids[0].k == "float")
+  if iv.k == "name" and not has_str(names, iv.name) and iv.name != s0.name:
+    let v = lookup(g, iv.name)
+    init_ok = (v >= 0 and g.vars[v].ty == "Float") or (v < 0 and iv.name in g.consts and g.consts[iv.name] == "Float")
+  if not init_ok: return false
+  # s += E, s -= E, s = s + E, s = s - E (E without s)
+  let sm = copy_node(l2.kids[2].kids[0])
+  if sm.k != "assign" or sm.kids[0].k != "name" or sm.kids[0].name != s0.name: return false
+  var e = copy_node(sm.kids[1])
+  if sm.op == "=":
+    if e.k != "bin" or (e.op != "+" and e.op != "-") or e.kids.len != 2 or e.kids[0].k != "name" or e.kids[0].name != s0.name: return false
+    e = copy_node(sm.kids[1].kids[1])
+  elif sm.op != "+=" and sm.op != "-=": return false
+  if mentions_name(e, s0.name): return false
+  # W[...] = s or += s: an element that is a different one for each (i, j)
+  if s2.k != "assign" or (s2.op != "=" and s2.op != "+=") or s2.kids[1].k != "name" or s2.kids[1].name != s0.name: return false
+  for nm in names: t.names.push(nm + "")
+  var w = t_new_acc()
+  if not t_acc(g, s2.kids[0], [names[0] + "", names[1] + ""], true, &w): return false
+  var wt = g.vars[lookup(g, w.list)].ty + ""
+  if not w.flat: wt = inner_of(wt)
+  if wt != "[Float]" or w.rv < 0 or w.cv < 0 or w.rv == w.cv: return false
+  let wl = w.list + ""
+  t.accs.push(w)
+  if t_expr(g, e, &t, 0) != "Float": return false
+  for x in t.accs:
+    if x.list == wl and not x.write: return false
+  for l in ls: t.loops.push(copy_node(l))
+  t.body = s2
+  a.init = copy_node(iv)
+  a.sname = s0.name + ""
+  a.sum = sm
+  a.store = copy_node(t.body)
+  return true
+
+fn acc_loop(var g: G, n: Node) -> Bool:
+  var t = TNest([], [], [], Node("", 0, 0, "", "", "", "", "", "", 0, -1, false, false, false, false, false, [], []), true)
+  let nil_node = Node("", 0, 0, "", "", "", "", "", "", 0, -1, false, false, false, false, false, [], [])
+  var a = TAcc3(copy_node(nil_node), "", copy_node(nil_node), copy_node(nil_node))
+  if not acc_shape(g, n, &t, &a): return false
+  # worth it only when the sum's reads walk fewer rows across with j innermost than with k
+  var sj = 0
+  var sk = 0
+  var uj = 0
+  for i in 1..t.accs.len:
+    if t.accs[i].rv == 1: sj += 1
+    if t.accs[i].rv == 2: sk += 1
+    if t.accs[i].cv == 1: uj += 1
+  if sj >= sk or uj == 0: return false
+  let before = snapshot(g)
+  let pushed = rep_enter(&g, n.line, "for " + n.name)
+  open(&g, "{{")
+  var los: [Str] = []
+  var his: [Str] = []
+  for x in 0..3:
+    los.push(tmp(&g))
+    his.push(tmp(&g))
+  var decl: [Str] = []
+  for x in 0..3: decl.push(los[x] + " = 0, " + his[x] + " = 0")
+  emit(&g, "int64_t " + join(decl, ", ") + ";")
+  let done = tmp(&g)
+  emit(&g, "bool " + done + " = 0;")
+  # (the bounds as the loops written evaluate them: k's after s's first value, which can't fail)
+  g.rep_mute += 1
+  for x in 0..3:
+    let lo = value(&g, t.loops[x].kids[0], "Int")
+    let hi = value(&g, t.loops[x].kids[1], "Int")
+    emit(&g, los[x] + " = " + lo.code + "; " + his[x] + " = " + hi.code + ";")
+    open(&g, "if (" + los[x] + " < " + his[x] + ") {{")
+  let iv = value(&g, a.init, "Float")
+  g.rep_mute -= 1
+  let ok = t_test(&g, t, los, his)
+  let buf = tmp(&g)
+  let ivc = tmp(&g)
+  emit(&g, "double " + ivc + " = " + iv.code + ";")
+  emit(&g, "double *" + buf + " = " + ok + " ? (double *)malloc(sizeof(double) * (size_t)((uint64_t)" + his[1] + " - (uint64_t)" + los[1] + ")) : NULL;")
+  open(&g, "if (" + buf + ") {{")
+  push_scope(&g, true)
+  g.loops.push(Loop([], [], false))
+  var cns: [Str] = []
+  for x in 0..3:
+    let cn = var_cname(&g, t.names[x])
+    let lv_id = new_var(&g, t.names[x], "Int", cn, "loop", false, false, t.loops[x].line)
+    declare(&g, lv_id)
+    cns.push(cn)
+  # s: the buffer's element for this j
+  let sv = new_var(&g, a.sname, "Float", buf + "[" + cns[1] + " - " + los[1] + "]", "local", true, false, a.sum.line)
+  declare(&g, sv)
+  let saved = t_marks_on(&g, t)
+  let rm = g.rep_mute
+  g.rep_mute += 1
+  open(&g, "for (int64_t " + cns[0] + " = " + los[0] + "; " + cns[0] + " < " + his[0] + "; " + cns[0] + "++) {{")
+  emit(&g, "for (int64_t " + cns[1] + " = " + los[1] + "; " + cns[1] + " < " + his[1] + "; " + cns[1] + "++) " + buf + "[" + cns[1] + " - " + los[1] + "] = " + ivc + ";")
+  open(&g, "for (int64_t " + cns[2] + " = " + los[2] + "; " + cns[2] + " < " + his[2] + "; " + cns[2] + "++) {{")
+  open(&g, "for (int64_t " + cns[1] + " = " + los[1] + "; " + cns[1] + " < " + his[1] + "; " + cns[1] + "++) {{")
+  stmt(&g, a.sum)
+  close(&g)
+  close(&g)
+  open(&g, "for (int64_t " + cns[1] + " = " + los[1] + "; " + cns[1] + " < " + his[1] + "; " + cns[1] + "++) {{")
+  stmt(&g, a.store)
+  close(&g)
+  close(&g)
+  g.rep_mute = rm
+  t_marks_off(&g, t, saved)
+  g.loops.pop()
+  let sc = g.scopes.pop()
+  var u = sc.unfreeze.len - 1
+  while u >= 0:
+    g.vars[sc.unfreeze[u]].frozen.pop()
+    u -= 1
+  emit(&g, "free(" + buf + ");")
+  emit(&g, done + " = 1;")
+  close(&g)
+  for x in 0..3: close(&g)
+  restore(&g, before)
+  open(&g, "if (!" + done + ") {{")
+  g.tile_mute += 1
+  g.rep_mute += 1
+  s_range(&g, n)
+  g.rep_mute -= 1
+  g.tile_mute -= 1
+  close(&g)
+  close(&g)
+  rep_note(&g, "with the loops inside it: each " + a.sname + " kept in a row of them, one for each " + t.names[1] + ", and run in the order " + t.names[0] + ", " + t.names[2] + ", " + t.names[1] + ", each sum's operations in their order; indexes checked once before it (as written if one is out of range)")
   rep_leave(&g, pushed)
   return true
 # ============================================================================ functions and program

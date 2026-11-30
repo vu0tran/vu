@@ -71,11 +71,13 @@ def gen(seed):
     calls = []
     nk = R.randint(4, 8)
     for kk in range(nk):
-        kind = R.choice(['f', 'f', 'f', 'flat', 'flat', 'int'])
+        kind = R.choice(['f', 'f', 'f', 'flat', 'flat', 'int', 'acc', 'acc'])
+        acc = kind == 'acc'
+        if acc: kind = R.choice(['f', 'f', 'flat'])
         # most nests stay in range (lists with room to spare, bounds and names that keep every index
         # inside them), so the program goes on to the next nest; the others may stop it
         safe = R.random() < 0.85
-        d = R.choice([2, 2, 3])
+        d = 3 if acc else R.choice([2, 2, 3])
         names = ['i', 'j', 'k'][:d]
         R.shuffle(names)
         n = R.choice([0, 1, 2, 5, 8, 31, 33, 40, 64, 70])
@@ -125,10 +127,36 @@ def gen(seed):
         fn = f'k{kk}'
         lines = [f'fn {fn}(var w: {wt}, a: {at}, f: [Float], n: Int, m: Int, x: Float):']
         ind = '  '
-        for v, lo, hi in loops:
-            lines.append(f'{ind}for {v} in {lo}..{hi}:')
-            ind += '  '
-        lines.append(ind + body)
+        if acc:
+            # the sum in a variable: for p: for q: (var s = init; for r: s += E; w[...] = s)
+            (v0, lo0, hi0), (v1, lo1, hi1), (v2, lo2, hi2) = loops
+            def aix(c):
+                return R.choice([c, c, c, c + ' + 1', c + ' - 1', 'm', c + ' + m'])
+            if kind == 'flat':
+                wix = R.choice([f'w[{v0} * n + {v1}]', f'w[{v1} * n + {v0}]', f'w[{v0} * m + {v1}]', f'w[{v0} * n + {v1} + 1]'])
+            else:
+                wix = R.choice([f'w[{v0}][{v1}]', f'w[{v0}][{v1}]', f'w[{v1}][{v0}]', f'w[{aix(v0)}][{aix(v1)}]'])
+            def aleaf():
+                r = R.random()
+                if r < 0.75:
+                    rr, cc = R.choice([(v0, v2), (v2, v1), (v2, v1), (v1, v2), (v2, v0)])
+                    return f'a[{aix(rr)}][{aix(cc)}]'
+                if r < 0.85: return f'f[{v2} * n + {v1}]'
+                if r < 0.9: return R.choice([f'w[{v0}][{v1}]', f'w[{v2}][{v1}]'] if kind != 'flat' else [f'w[{v2} * n + {v1}]'])
+                return R.choice(['0.5', 'x', '-2.0'])
+            def aexpr(depth):
+                if depth == 0 or R.random() < 0.3: return aleaf()
+                return f'({aexpr(depth - 1)} {R.choice(["+", "-", "*", "/", "*"])} {aexpr(depth - 1)})'
+            e = aexpr(2)
+            sform = R.choice([f's += {e}', f's += {e}', f's = s + {e}', f's -= {e}', f's = s - {e}'])
+            init = R.choice(['0.0', '0.0', '-0.0', 'x', '1.5'])
+            lines += [f'  for {v0} in {lo0}..{hi0}:', f'    for {v1} in {lo1}..{hi1}:', f'      var s = {init}',
+                      f'      for {v2} in {lo2}..{hi2}:', f'        {sform}', f'      {wix} {R.choice(["=", "=", "+="])} s']
+        else:
+            for v, lo, hi in loops:
+                lines.append(f'{ind}for {v} in {lo}..{hi}:')
+                ind += '  '
+            lines.append(ind + body)
         out.append('\n'.join(lines) + '\n')
         # the lists: sized around n, sometimes a row cut short
         rw = n + R.choice([0, 0, 1, 2, -1]); cw = n + R.choice([0, 0, 1, 2, -1])
