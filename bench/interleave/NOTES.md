@@ -190,11 +190,94 @@ difference, so it was the access pattern, not latency.) The rest of the gap is t
 pf_map (8 x 16M lookups, whole program) after both changes: Vu 1.87-1.96 s, 11.65 G; Rust 2.31 s,
 7.1 G; origin/main 3.19 s. mp.vu with REPS=3: Vu 1.16 s, Rust 1.20 s.
 
+## Round 3: chase_loop, any independent pure chase (branch idea-interleave3)
+
+tree_loop became a special case of `chase_loop` (c4_stmt.vu, the comment above `CHASE_G_LINK` has the
+rules). The function may be:
+- recursive, as tree_loop's was, but over any parameters (the arguments of the recursive call are the
+  new state, links followed by place, numbers by value, lists passed down unchanged);
+- iterative: `var` locals, one `while cond:` whose body only assigns them (with ifs), then `return
+  value`; Vu can't walk a tree by reference in a while, but it can walk `next[i]` or `parent[x]`.
+Conditions, values and new states may read parameters, locals, fields, list elements and literals,
+with arithmetic, comparisons, and/or/not and struct constructors; results may be numbers, Bools,
+Strs or structs.
+
+The loop: any range loop (for-in over a list becomes one) whose body calls such a function once,
+unconditionally, with arguments made of the counter, the body's earlier lets of such values, and
+variables the body never changes (assigned, `&`, a method called on). The body runs as written, pass
+by pass, in order; only the calls run early and out of order, each result kept in a ring of 128
+until its pass (`g.call_subst` makes the call read the ring). So pushes, several statements, Str and
+struct results all work, and a panic in the body comes from the same pass. Calls fail the tried way
+(each slot its own flag): no pass after a failed one starts, the passes before it finish and their
+bodies run, and the plain loop goes on from the failed pass, which stops there with the usual message.
+Results ready for passes after a failure are freed.
+
+Guards: a chase over lists is interleaved only when its lists take 8 MB or more; a chase over links,
+when its first 64 calls took 23 links or more each. Slots: 32 for links, 64 for lists. Each slot's
+first read is prefetched when it starts (that alone took the list walk from 0.237 to 0.136 s), and
+after each link the next node (links) or the element `list[state]` (lists).
+
+Measured, M1 Max, but under heavy load from other sessions (load 7-12 during these runs: absolute
+times are inflated and noisier than round 2's, ratios between the alternating runs hold). Medians of
+5, identical output, instructions of the whole run.
+
+bst.vu (10M nodes, 2M lookups counted, then 2M results pushed to a list with a second statement):
+
+| | both loops | whole run | instructions |
+|---|---|---|---|
+| before interleaving (67d86cc6) | 3.885 s | 4.39 s | 3.50 G |
+| round 2 (02414397: the count loop at 16) | 2.483 s | 3.03 s | 4.24 G |
+| round 3 | 0.768 s (5.1x, 3.2x round 2) | 1.17 s | 5.13 G |
+| Rust (bst_tree_rs.rs) | 4.252 s | 5.21 s | 6.52 G |
+
+chain.vu (16M-slot lists, 2M calls each: walk 8 links of a random cycle, find a union-find root):
+
+| | both loops | whole run | instructions |
+|---|---|---|---|
+| before interleaving | 0.853 s | 1.09 s | 1.22 G |
+| round 2 | 0.867 s | 1.07 s | 1.22 G |
+| round 3 | 0.151 s (5.6x) | 0.36 s | 2.25 G |
+| Rust (chain_rs.rs) | 0.842 s | 1.04 s | 1.29 G |
+
+Small inputs (the guards), before interleaving against round 3:
+
+| | before | round 3 |
+|---|---|---|
+| tree 1,000 nodes, 4M lookups | 0.286 s, 0.942 G | 0.281 s, 0.950 G |
+| tree 30,000 | 0.674 s | 0.680 s |
+| tree 100,000 | 0.878 s | 0.859 s |
+| tree 300,000 (interleaved) | 1.225 s | 1.071 s |
+| chain 1,000 slots | 0.034 s, 0.226 G | 0.034 s, 0.226 G |
+| chain 100,000 | 0.068 s | 0.067 s |
+| chain 1,000,000 (8 MB: plain) | 0.116 s | 0.113 s |
+| chain 2,000,000 (interleaved) | 0.214 s | 0.099 s |
+
+Slots (gsweep.sh: the emitted C edited, 5 runs each, medians):
+
+| slots | chain (walk + find) | bst (count + push) |
+|---|---|---|
+| 8 | 0.551 s | 1.321 s |
+| 16 | 0.346 s | 0.899 s |
+| 32 | 0.217 s | 0.712 s |
+| 64 | 0.158 s | 0.687 s |
+
+64 is best for both here (for the tree within noise of 32; an earlier, quieter single run had 32
+ahead, 0.324 against 0.348 s), so links keep 32 and lists take 64. The best number depends on how
+many misses a core keeps in flight; not measured on x86.
+
+Still not handled: a call under a condition or `and`/`or`, two calls in one body, a body with break,
+continue, return or `?`; arguments that call functions; searches returning a list, or a field holding
+one (Vu won't move it out of a node, and copying is the caller's to write); straight-line chains
+(`t3[t2[t1[k]]]` written without a loop: it has one link a stage and no state machine is made for it;
+written as a while over levels it is handled); chases whose lists are fields of a struct the body
+changes in any way (conservative: any method call on a variable counts as a change); par loops.
+
 ## Linux
 
 Not measured: this branch has no access to the bench workflow's branch. To measure on the runners,
 add `idea-interleave` to `bench/ci/targets` on speed-bench-ci: the design suite then builds
-`bench/design/pf_map.vu` against `pf_map.rs` and `tree_search.vu` (bst.vu) against `tree_search.rs`
+`bench/design/pf_map.vu` against `pf_map.rs`, `tree_search.vu` (bst.vu) against `tree_search.rs`
+and `chain.vu` against `chain.rs` (copies of bench/interleave's)
 (whole programs). For the hand-written C, add `("bst.c", ["10000000", "2000000"], ["amac"], "AMAC, 16
 in flight")` to suite_proto's list with bst.c copied into bench/ci/proto (it takes `amac` as its third
 argument for that).

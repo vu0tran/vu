@@ -1,0 +1,63 @@
+# (bench/interleave/chain.vu, for the design suite, against chain.rs)
+# Index chases in big lists, the loop's passes independent (chase_loop runs 16 calls at a time):
+#   walk: STEPS links down `next`, a random cycle through N = 16M slots (a linked list kept as
+#   indexes), from each of Q starts;
+#   find: the root of each of Q nodes in a union-find forest without path compression (each node's
+#   parent a random earlier node, every 1000th a root: depth about ln N).
+# The two lookup loops' times go to stderr. Twin: chain_rs.rs.
+fn walk(next: [Int], start: Int, steps: Int) -> Int:
+  var c = start
+  var s = 0
+  while s < steps:
+    c = next[c]
+    s += 1
+  return c
+
+fn find(parent: [Int], x: Int) -> Int:
+  var r = x
+  while parent[r] != r:
+    r = parent[r]
+  return r
+
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn main(os: Os):
+  var n = 16000000
+  var q = 2000000
+  var steps = 8
+  if os.env("N") != "": n = int(os.env("N")) else n
+  if os.env("Q") != "": q = int(os.env("Q")) else q
+  if os.env("STEPS") != "": steps = int(os.env("STEPS")) else steps
+  # a random cycle: a shuffled order of the slots, each pointing at the next
+  var perm: [Int] = []
+  for i in 0..n: perm.push(i)
+  var x = 77
+  var i = n - 1
+  while i > 0:
+    x = lcg(x)
+    let j = (x >>> 33) % (i + 1)
+    let t = perm[i]
+    perm[i] = perm[j]
+    perm[j] = t
+    i -= 1
+  var next = [0] * n
+  for k in 0..n: next[perm[k]] = perm[(k + 1) % n]
+  var parent = [0] * n
+  for k in 1..n:
+    x = lcg(x)
+    if k % 1000 == 0: parent[k] = k
+    else: parent[k] = (x >>> 33) % k
+  var starts: [Int] = []
+  for _ in 0..q:
+    x = lcg(x)
+    starts.push((x >>> 33) % n)
+  let t0 = os.clock()
+  var a = 0
+  for s in starts: a += walk(next, s, steps)
+  let t1 = os.clock()
+  var b = 0
+  for s in starts: b += find(parent, s)
+  let t2 = os.clock()
+  eprint("lookup loop {t2 - t0:.3} s (walk {t1 - t0:.3}, find {t2 - t1:.3})")
+  print("{a} {b}")

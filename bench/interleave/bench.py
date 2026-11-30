@@ -1,7 +1,7 @@
 """Runs each variant RUNS times (interleaved round-robin, so machine load hits them alike) and prints
 the median lookup-loop time, median wall time, instructions retired (macOS /usr/bin/time -l; perf
 stat -e instructions on Linux if present, else blank) and checks the outputs are identical.
-Usage: python3 bench.py RUNS GROUP   (GROUP: mp, bst (hand C), tree (bst.vu) or ins), from this directory after build.sh."""
+Usage: python3 bench.py RUNS GROUP   (GROUP: mp, bst (hand C), tree (bst.vu), chain or ins), from this directory after build.sh."""
 import os, re, statistics, subprocess, sys, time
 runs, group = int(sys.argv[1]), sys.argv[2]
 mac = sys.platform == 'darwin'
@@ -9,7 +9,10 @@ if group == 'mp':
     names = ['mp_old', 'mp_main', 'mp_base', 'mp_pf4', 'mp_pf8', 'mp_pf16', 'mp_pf32', 'mp_grp4', 'mp_grp8', 'mp_grp16', 'mp_vu', 'mp_rs']
     args, env = [], {'REPS': os.environ.get('REPS', '3')}
 elif group == 'tree':
-    names = ['bst_main', 'bst_vu', 'bst_tree_rs']
+    names = ['bst_plain', 'bst_main', 'bst_vu', 'bst_tree_rs']
+    args, env = [], {}
+elif group == 'chain':
+    names = ['chain_plain', 'chain_main', 'chain_vu', 'chain_rs']
     args, env = [], {}
 elif group == 'ins':
     names = ['ins_main', 'ins_vu', 'ins_rs']

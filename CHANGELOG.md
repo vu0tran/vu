@@ -5458,3 +5458,49 @@ The prefetch tests were renumbered 1082-1086 (main took 1064-1081); one of them 
 nested loop isn't fetched ahead. All 1003 targeted tests passed (`run_quick.sh ""`) after the tree
 change; 121 map/dense/prefetch/tree/json tests after the rebuild change; try.sh (ASan/UBSan, C
 audit) on every new test. Not measured on Linux.
+
+## Interleaving, round 3: chase_loop, any independent pure chase (branch idea-interleave3)
+
+tree_loop is now a special case of chase_loop (c4_stmt.vu). A function qualifies when it is a
+pure state machine Vu can see: recursive (if / if-let chains whose branches return a value or
+f(new arguments)) or iterative (`var` locals, one `while` that only assigns them, a return), over
+links, list elements, fields and numbers, returning a number, Bool, Str or struct. A range loop
+(for-in over a list becomes one) whose body calls it once, unconditionally, with arguments of the
+counter, earlier lets and variables the body doesn't change, runs many calls at a time; the body
+itself runs as written, in pass order, reading each pass's result from a ring. So round 2's limits
+went: results pushed in order, computed arguments (`k * 7`, `keys[i] + off`), Str and struct
+results, several statements. Failures: each slot has its own flag; the passes before a failed one
+finish, then the plain loop goes on from it, so the panic and the body's effects before it are the
+plain loop's. Guards: lists under 8 MB and trees under 23 links a call stay plain. Slots: 32 for
+links, 64 for lists (gsweep.sh: 8, 16, 32, 64 measured). Each slot's first read is prefetched as it
+starts (the list walk 0.237 to 0.136 s).
+
+Measured on the M1 Max under heavy load from other sessions (load 7-12: absolute times inflated;
+the runs alternate, so the ratios hold), medians of 5, identical output. bench/interleave/bst.vu
+(10M nodes, 2M lookups counted, then 2M results pushed with a second statement): 0.768 s for both
+loops, against 3.885 s before interleaving, 2.483 s with round 2 (which did only the count) and
+4.252 s for the Rust twin (5.5x); instructions 5.13 G, 3.50 G, 4.24 G, 6.52 G. chain.vu (16M-slot
+lists, 2M walks of 8 links and 2M union-find finds): 0.151 s against 0.853 s before and 0.842 s for
+Rust (5.6x); 2.25 G instructions against 1.22 G and 1.29 G. Small inputs: trees of 1,000 to 100,000
+nodes and lists of 1,000 to 1M slots run as before (0.281 against 0.286 s, 0.034 against 0.034 s,
+instructions within 1%); 300,000 nodes 1.225 to 1.071 s, 2M slots 0.214 to 0.099 s.
+
+Attack rounds. Round 1 (1100-1105, and 1087-1091 again): pushes in order, Str and struct results,
+computed arguments in for-in and range loops, several statements; iterative walks, union-find, a
+chase with two lists, an if in its while and a counting local, a while that never runs, small
+lists; two failing passes in different orders (pass 3 reads past the end after 5 links, pass 7 after
+3: stops at pass 3 with its index); a body that indexes past the end at pass 2 while pass 6's chase
+fails; loops that must stay plain (an argument reading a variable the body changes, the body changing
+the list, two calls, a call under if or `and`, break, continue); results used only as temporaries
+(compared, a field read, interpolated) under LeakSanitizer; tried code failing where the plain
+doesn't (a multiplication past 2^31), with later results to free. Found nothing wrong in the output
+(tests 1087 now interleave two more loops, as its arguments `k * 7` are accepted). Round 2
+(1106-1108): a failure in an earlier let used by the argument (pass 3) against a first read past the
+end (pass 6), a first read past the end against a later walk's, Float and Bool state, empty and
+one-pass ranges, ranges not from 0, the result read twice, a chase loop inside another loop, walks of
+0 to 9 links: found nothing. All 1010 targeted tests passed after round 1; try.sh on every new test;
+1104 under TSan. Not measured on Linux.
+
+Not handled: a call under a condition or and/or, two calls in a body, break/continue/return/? in the
+body, arguments that call functions, results that are lists, straight-line chains with no loop
+(`t3[t2[t1[k]]]`), lists in a struct the body changes, par loops.
