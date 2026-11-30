@@ -1,0 +1,19 @@
+# attack: a let key that is a view of a var Str (which then changes, so the view takes its own copy between its lookups) and a let key moved into the map at its last use after a lookup: the cached hash stays the key's, found before and after
+# expect: output 3 103 1 hit 2 7 moved:5 6
+fn main():
+  var m: {Str: Int} = {}
+  for i in 0..30: m["alpha{i}"] = i
+  var s = "alpha3-and-more"
+  let k = s[0..6]
+  var r = "{m[k]}"
+  s = "zzzzzzzzzzzzzzzzzzzzzz"
+  m[k] = m[k] + 100
+  r = r + " {m[k]} {s.len - 21}"
+  if k in m: r = r + " hit"
+  let w = "alpha2-x".strip("-x")
+  r = r + " {m.get(w, -1)} {m.get(w + "", -1) + 5}"
+  let mk = "mov" + "ed"
+  if not (mk in m):
+    m[mk] = 5
+  r = r + " moved:{m.get("moved", 0)} {m.len - 25}"
+  print(r)

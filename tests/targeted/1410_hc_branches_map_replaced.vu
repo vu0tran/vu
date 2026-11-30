@@ -1,0 +1,24 @@
+# attack: a key's hash computed in one branch only (or not at all, while every map is small) and used after it; a map replaced by an empty one between lookups, and one emptied by removes then grown again: each lookup finds what a lookup without the cache finds
+# expect: output 11 -1 13 22 3 0 1 40 5
+fn main():
+  var a: {Str: Int} = {}
+  var b: {Str: Int} = {}
+  for i in 0..40: a["z{i}"] = i
+  var r = ""
+  for j in 0..4:
+    let k = "z{j + 11}"
+    if j % 2 == 0: r = r + "{a[k]} "
+    if j == 1: r = r + "{b.get(k, -1)} "
+    b[k] = a.get(k, 0) * 2
+    if j == 2: r = r + "{b[k] - 4} "
+  let k = "z3"
+  let x = a[k]
+  a = {}
+  r = r + "{x} {a.get(k, 0)} "
+  a[k] = 1
+  r = r + "{a[k]} "
+  for i in 0..40: a["y{i}"] = i
+  for i in 0..40: a.remove("y{i}")
+  for i in 0..40: a["w{i}"] = i
+  r = r + "{a.len - 1 + a[k] - a[k] + 0} {a.get(k, 9) + a.get("w4", 0)}"
+  print(r)

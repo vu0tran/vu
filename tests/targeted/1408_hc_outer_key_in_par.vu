@@ -1,0 +1,17 @@
+# attack: a let key with a hash cache (looked up before and after) also looked up inside a par loop's body, on several threads at once: the par body doesn't use the outer cache (no data race, no missing variable in an outlined body), every lookup finds the key
+# expect: output 7 7 4000 7
+fn main():
+  var m: {Str: Int} = {}
+  for i in 0..40: m["p{i}"] = i
+  let k = "p7"
+  let before = m[k]
+  var parts = [0] * 1000
+  par for i in 0..1000:
+    parts[i] = m.get(k, 0) + m.get(k, -1) - 12 + (if_in(m, k))
+  var s = 0
+  for p in parts: s += p
+  print("{before} {m.get(k, 0)} {s} {m[k]}")
+
+fn if_in(m: {Str: Int}, k: Str) -> Int:
+  if k in m: return m[k] - 5
+  return 0

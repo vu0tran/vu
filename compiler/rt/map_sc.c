@@ -327,3 +327,75 @@ static @@VC@@ *vu_mslotp_@@M@@(const vu_spf *r, const @@KC@@ *ks, int64_t i, @@M
     m->ents[e].val = d;
     return &m->ents[e].val;
 }
+/* Lookups of a Str variable that can't change, looked up two or more times in its scope (codegen's
+   hash cache, hc_decl in c4_stmt.vu): its hash, once computed, is kept in the variable's vu_hc and
+   taken from there by every later lookup, in this map or another. A map with an index and not
+   switched to SipHash hashes with vu_fhash, keyed per run, not per map: the same hash in every such
+   map. A small map (no index) scans and needs no hash; a map on SipHash hashes as before (the flood
+   check is untouched: an insert that probes far still switches the map in vu_madd). */
+static inline __attribute__((always_inline)) uint64_t vu_mhashc_@@M@@(const @@M@@ *m, const @@KC@@ *k, vu_hc *c) {
+    if (m->sip) return vu_siphash(k->data, (size_t)k->len);
+    if (!c->ok) { c->h = vu_fhash(k->data, (size_t)k->len); c->ok = true; }
+    return c->h;
+}
+/* (k laundered: inlined with a key let from a literal, gcc 14 followed the literal's 4 bytes into
+   vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */
+static inline __attribute__((always_inline)) int64_t vu_mfindc0_@@M@@(vu_hc *c, const @@M@@ *m, const @@KC@@ *k) {
+    __asm__("" : "+r"(k));
+    if (!m->nidx) {
+        for (int64_t i = 0; i < m->nents; i++) {
+            const ME_@@M@@ *en = &m->ents[i];
+            if (vu_mlive_@@M@@(en) && (vu_str_eq(&en->key, k))) return i;
+        }
+        return -1;
+    }
+    uint64_t at;
+    return vu_mfindh0_@@M@@(m, k, vu_mhashc_@@M@@(m, k, c), &at);
+}
+static inline @@VC@@ *vu_mfindvc_@@M@@(vu_hc *c, const @@M@@ *m, const @@KC@@ *k) {
+    int64_t e = vu_mfindc0_@@M@@(c, m, k);
+    return e < 0 ? NULL : &m->ents[e].val;
+}
+static inline @@VC@@ *vu_mgetc_@@M@@(vu_hc *c, @@M@@ *m, const @@KC@@ *k, int line) {
+    int64_t e = vu_mfindc0_@@M@@(c, m, k);
+    if (e < 0) vu_fail(line, "key not found in map");
+    return &m->ents[e].val;
+}
+static inline bool vu_mhasc_@@M@@(vu_hc *c, const @@M@@ *m, const @@KC@@ *k) { return vu_mfindc0_@@M@@(c, m, k) >= 0; }
+static bool vu_mremovec_@@M@@(vu_hc *c, @@M@@ *m, const @@KC@@ *k) {
+    int64_t e = vu_mfindc0_@@M@@(c, m, k);
+    if (e < 0) return false;
+    ME_@@M@@ *en = &m->ents[e];
+    if (en->key.cap < 0) m->adead += en->key.len;
+    drop_Str(&en->key);
+    en->key = (vu_str){NULL, -1, 0};
+    m->live--;
+    return true;
+}
+static void vu_mputc_@@M@@(vu_hc *c, @@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
+    __asm__("" : "+r"(k));
+    uint64_t h = 0, at = 0;
+    int64_t e;
+    if (m->nidx) { h = vu_mhashc_@@M@@(m, k, c); e = vu_mfindh0_@@M@@(m, k, h, &at); }
+    else e = vu_mfindc0_@@M@@(c, m, k);
+    if (e >= 0) { ME_@@M@@ *en = &m->ents[e]; en->val = v; if (take) drop_Str(k);(void)take; return; }
+    e = vu_madd0_@@M@@(m, k, h, at, take);
+    m->ents[e].val = v;
+}
+static void vu_msetc_@@M@@(vu_hc *c, @@M@@ *m, const @@KC@@ *k, @@VC@@ v, int line) { (void)line; vu_mputc_@@M@@(c, m, (@@KC@@ *)k, v, false); }
+static void vu_mtakec_@@M@@(vu_hc *c, @@M@@ *m, @@KC@@ *k, @@VC@@ v, int line) { (void)line; vu_mputc_@@M@@(c, m, k, v, true); }
+static inline @@VC@@ vu_mgetorc_@@M@@(vu_hc *c, const @@M@@ *m, const @@KC@@ *k, @@VC@@ d) {
+    int64_t e = vu_mfindc0_@@M@@(c, m, k);
+    return e < 0 ? d : m->ents[e].val;
+}
+static @@VC@@ *vu_mslotc_@@M@@(vu_hc *c, @@M@@ *m, @@KC@@ *k, @@VC@@ d, bool take) {
+    __asm__("" : "+r"(k));
+    uint64_t h = 0, at = 0;
+    int64_t e;
+    if (m->nidx) { h = vu_mhashc_@@M@@(m, k, c); e = vu_mfindh0_@@M@@(m, k, h, &at); }
+    else e = vu_mfindc0_@@M@@(c, m, k);
+    if (e >= 0) { if (take) drop_Str(k);(void)take; return &m->ents[e].val; }
+    e = vu_madd0_@@M@@(m, k, h, at, take);
+    m->ents[e].val = d;
+    return &m->ents[e].val;
+}

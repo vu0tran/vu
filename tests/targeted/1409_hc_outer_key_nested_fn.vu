@@ -1,0 +1,15 @@
+# attack: a key with a hash cache in the enclosing function, also looked up in a nested function and in closures (each their own C function) that see the enclosing function's names: none uses the enclosing function's cache
+# expect: output 9 9 18 27 9
+fn main():
+  var m: {Str: Int} = {}
+  for i in 0..30: m["q{i}"] = i
+  let k = "q9"
+  let a = m[k]
+  fn inner(x: Int) -> Int:
+    var mm: {Str: Int} = {}
+    for i in 0..30: mm["q{i}"] = i * x
+    let kk = "q9"
+    return mm.get(k, 0) + mm.get(kk, 0) - mm[k] + m.get(k, 0) - m[k]
+  let f = fn(x: Int) => m.get(k, 0) * x + m.get(k, 0) - m.get(k, 0)
+  let h = own fn(x: Int) => x + x - x
+  print("{a} {inner(1)} {f(2)} {inner(3)} {h(m[k])}")

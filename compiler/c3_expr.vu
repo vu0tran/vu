@@ -60,7 +60,7 @@ fn place_at(var g: G, e: Node) -> Place:
         let want = "{b.root}|" + e.kids[1].name + "|"
         for ke in g.known_ents:
           if ke.startswith(want): return Place(true, b.root, "(*" + ke[want.len..ke.len] + ")", map_val(b.ty), false, b.ro)
-      return Place(true, b.root, "(*vu_mget_" + mg(g, b.ty) + "(&" + b.code + ", " + kr + ", {e.line}))", map_val(b.ty), false, b.ro)
+      return Place(true, b.root, "(*" + mfn(g, "mget", b.ty, e.kids[1]) + "&" + b.code + ", " + kr + ", {e.line}))", map_val(b.ty), false, b.ro)
     if tkind(g, b.ty) != "list":
       err(g, e.line, "can't index a " + tn(b.ty) + "; only lists, strings and maps can be indexed")
     let i = value(&g, e.kids[1], "Int")
@@ -103,6 +103,53 @@ fn key_begin(var g: G, e: Node, key: Str) -> Bw:
   let b = bw_begin(&g, e, key)
   if b.ty != key: err(g, e.line, "this map has " + tn(key) + " keys, not " + tn(b.ty))
   return b
+
+# The C call (up to its next argument) of map lookup f (mget, mhas, mslot...) in a map of type mt
+# with key k: the twin that takes the key's hash cache first (vu_mgetc_...: rt/map_sc.c) when k is a
+# Str variable that has one (hc_decl)
+fn mfn(g: G, f: Str, mt: Str, k: Node) -> Str:
+  # (not in a par loop's body: that is a function of its own, run on several threads)
+  if k.k == "name" and map_key(mt) == "Str" and not g.par_on:
+    let v = lookup(g, k.name)
+    if v >= 0 and g.vars[v].hc != "": return "vu_" + f + "c_" + mg(g, mt) + "(&" + g.vars[v].hc + ", "
+  return "vu_" + f + "_" + mg(g, mt) + "("
+
+# x in ["if", "else", ...]: a list of literal Strs is never built; x's length picks the literals of
+# that length (a switch), and only those are compared with x, each a memcmp of a size the C compiler
+# knows (the list cost an allocation, a store per element and a free each time: a tokenizer's keyword
+# test over 16 words took 2.8 times the instructions). Lists of numbers, and of more than 64 Strs, are
+# in_lit's (a stack array scanned). Measured against both a chain of == (this branch's first form)
+# and in_lit's scan (CHANGELOG.md, "Round 4 integrated"): the switch was the fewest instructions or
+# within 2.5% of them on keywords.vu (16 and 8 words) and fusion's inset (8 and 16 words), where each
+# of the other two lost 19-41% on one of them. CT("", "") when e isn't one.
+fn in_literals(var g: G, e: Node) -> CT:
+  let l = e.kids[1]
+  if l.k != "list" or l.kids.len == 0 or l.kids.len > 64: return CT("", "")
+  for it in l.kids:
+    if it.k != "str" or not all_text(it): return CT("", "")
+  if probe_type(&g, e.kids[0]) != "Str": return CT("", "")
+  let xb = bw_begin(&g, e.kids[0], "Str")
+  if xb.ty != "Str": return CT("", "")
+  let xv = tmp(&g)
+  let rv = tmp(&g)
+  # (the literals grouped by length, in the order of their first one; a group's tests in order)
+  var lens: [Int] = []
+  var conds: [Str] = []
+  for it in l.kids:
+    let t = text_of(it)
+    var test = "memcmp(" + xv + "->data, " + cstr(t) + ", {t.len}) == 0"
+    if t.len == 0: test = "true"
+    var at = -1
+    for j in 0..lens.len:
+      if lens[j] == t.len: at = j
+    if at < 0:
+      lens.push(t.len)
+      conds.push(test)
+    else: conds[at] = conds[at] + " || " + test
+  var cases = ""
+  for j in 0..lens.len: cases += "case {lens[j]}: " + rv + " = " + conds[j] + "; break; "
+  rep_note(&g, "x in [...] of consts scanned in place, no list made")
+  return bw_end(&g, e.kids[0], xb, "({{ const vu_str *" + xv + " = &(" + xb.code + "); bool " + rv + " = false; switch (" + xv + "->len) {{ " + cases + "default: break; }} " + rv + "; }})", "Bool")
 
 fn key_ptr(g: G, b: Bw, key: Str) -> Str:
   if b.p.ok or key == "Str": return "&" + b.code
@@ -676,6 +723,8 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     return bw_end(&g, e.kids[oi], b, "(" + b.code + " " + op + " NULL)", "Bool")
   if op == "*" and e.kids[0].k == "list": return repeat(&g, e, expect)
   if op == "in":
+    let lit = in_literals(&g, e)
+    if lit.ty != "": return lit
     if in_lit_ok(&g, e.kids[1]): return in_lit(&g, e)
     slice_view_ok(&g, e.kids[1], e)
     slice_view_ok(&g, e.kids[0], e)
@@ -717,7 +766,7 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     if tkind(g, bm.ty) != "map": err(g, e.line, "'in' checks whether a key is in a map, an element in a list, or a Str inside a Str; this is " + tn(bm.ty))
     let key = map_key(bm.ty)
     let kb = key_begin(&g, e.kids[0], key)
-    let inner = bw_end(&g, e.kids[0], kb, "vu_mhas_" + mg(g, bm.ty) + "(&" + bm.code + ", " + key_ptr(g, kb, key) + ")", "Bool")
+    let inner = bw_end(&g, e.kids[0], kb, mfn(g, "mhas", bm.ty, e.kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ")", "Bool")
     return bw_end(&g, e.kids[1], bm, inner.code, inner.ty)
   if op == "+" or op == "==" or op == "!=" or op == "<" or op == ">" or op == "<=" or op == ">=":
     if probe_type(&g, e.kids[0]) == "Str": return str_op(&g, e)
@@ -865,7 +914,7 @@ fn g_index(var g: G, e: Node) -> CT:
     let val = map_val(t)
     if not b.p.ok and val == "Str":
       let kb = key_begin(&g, e.kids[1], key)
-      let inner = bw_end(&g, e.kids[1], kb, "vu_str_dup(vu_mget_" + mg(g, t) + "(&" + b.code + ", " + key_ptr(g, kb, key) + ", {e.line}))", "Str")
+      let inner = bw_end(&g, e.kids[1], kb, "vu_str_dup(" + mfn(g, "mget", t, e.kids[1]) + "&" + b.code + ", " + key_ptr(g, kb, key) + ", {e.line}))", "Str")
       return bw_end(&g, e.kids[0], b, inner.code, inner.ty)
     if not b.p.ok and not is_copy(g, val):
       err(g, e.line, "can't take a value out of a temporary map; store the map in a variable first")
@@ -873,7 +922,7 @@ fn g_index(var g: G, e: Node) -> CT:
       if key_ref(&g, e.kids[1], "Str", e.line) == "":
         err(g, e.line, "to use a " + tn(val) + " stored in a map, put the key in a variable first: let k = ...; then m[k]")
     let kb = key_begin(&g, e.kids[1], key)
-    let inner = bw_end(&g, e.kids[1], kb, "(*vu_mget_" + mg(g, t) + "(&" + b.code + ", " + key_ptr(g, kb, key) + ", {e.line}))", val)
+    let inner = bw_end(&g, e.kids[1], kb, "(*" + mfn(g, "mget", t, e.kids[1]) + "&" + b.code + ", " + key_ptr(g, kb, key) + ", {e.line}))", val)
     return bw_end(&g, e.kids[0], b, inner.code, inner.ty)
   if k != "list": err(g, e.line, "can't index a " + tn(t) + "; only lists and strings can be indexed")
   let et = inner_of(t)
@@ -1023,7 +1072,7 @@ fn map_method(var g: G, e: Node) -> CT:
     write_check(&g, p, e.line, false)
     let key = map_key(p.ty)
     let kb = key_begin(&g, e.kids[1].kids[0], key)
-    return bw_end(&g, e.kids[1].kids[0], kb, "vu_mremove_" + mg(g, p.ty) + "(&" + p.code + ", " + key_ptr(g, kb, key) + ")", "Bool")
+    return bw_end(&g, e.kids[1].kids[0], kb, mfn(g, "mremove", p.ty, e.kids[1].kids[0]) + "&" + p.code + ", " + key_ptr(g, kb, key) + ")", "Bool")
   if nargs_of(e) != 2: err(g, e.line, "m.get(key, default) takes a key and a default value")
   let bm = bw_begin(&g, e.kids[0].kids[0], "")
   let mt = bm.ty
@@ -1037,10 +1086,10 @@ fn map_method(var g: G, e: Node) -> CT:
     # a copy of the value (the map keeps its own), or the default
     let dv = tmp(&g)
     let ev = tmp(&g)
-    let sc = "({{ vu_str " + dv + " = " + d.code + "; vu_str *" + ev + " = vu_mfindv_" + mg(g, mt) + "(&" + bm.code + ", " + key_ptr(g, kb, key) + "); if (" + ev + ") {{ drop_Str(&" + dv + "); " + dv + " = vu_str_dup(" + ev + "); }} " + dv + "; }})"
+    let sc = "({{ vu_str " + dv + " = " + d.code + "; vu_str *" + ev + " = " + mfn(g, "mfindv", mt, e.kids[1].kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + "); if (" + ev + ") {{ drop_Str(&" + dv + "); " + dv + " = vu_str_dup(" + ev + "); }} " + dv + "; }})"
     let sinner = bw_end(&g, e.kids[1].kids[0], kb, sc, "Str")
     return bw_end(&g, e.kids[0].kids[0], bm, sinner.code, sinner.ty)
-  let inner = bw_end(&g, e.kids[1].kids[0], kb, "vu_mgetor_" + mg(g, mt) + "(&" + bm.code + ", " + key_ptr(g, kb, key) + ", " + d.code + ")", val)
+  let inner = bw_end(&g, e.kids[1].kids[0], kb, mfn(g, "mgetor", mt, e.kids[1].kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ", " + d.code + ")", val)
   return bw_end(&g, e.kids[0].kids[0], bm, inner.code, inner.ty)
 
 fn construct_variant(var g: G, e: Node, vname: Str, expect: Str) -> CT:

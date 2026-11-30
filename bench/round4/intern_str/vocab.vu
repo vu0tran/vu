@@ -1,0 +1,25 @@
+# A vocabulary over the words on stdin (gen.py words): each word's count, its first and its last
+# position, in three maps; the check `w in first` and the insert after it look the word up twice.
+# Prints the number of distinct words and order-free checksums.
+
+fn main(os: Os):
+  let text = os.read_stdin() else ""
+  let t0 = os.clock()
+  var cnt: {Str: Int} = {}
+  var first: {Str: Int} = {}
+  var last: {Str: Int} = {}
+  var pos = 0
+  for line in text.split("\n"):
+    for w in line.split(" "):
+      if w.len == 0: continue
+      if w in first: last[w] = pos
+      else: first[w] = pos
+      cnt[w] = cnt.get(w, 0) + 1
+      pos += 1
+  var a = 0
+  var b = 0
+  for w, c in cnt:
+    a = a +% c *% (first[w] + 1)
+    b = b +% last.get(w, first[w]) *% c
+  eprint("timed {os.clock() - t0:.3} s")
+  print("{cnt.len} {pos} {a} {b}")

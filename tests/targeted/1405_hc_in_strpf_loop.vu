@@ -1,0 +1,19 @@
+# attack: a loop over 300,000 Str keys that fetches its lookups in a 240,000-key map ahead in stages (each_str_pf), whose body also makes a let key and looks it up three times in two other maps (its hash cached): both kinds of lookup in both copies of the loop, the same counts
+# expect: output 240000 240000 60000 300000 180000
+fn main():
+  var a: {Str: Int} = {}
+  var b: {Str: Int} = {}
+  var c: {Str: Int} = {}
+  var ks: [Str] = []
+  for i in 0..300000: ks.push("w{(i * 7919) % 240000}")
+  for k in ks:
+    a[k] = a.get(k, 0) + 1
+    let j = k[1..k.len]
+    if j in b: c[j] = c.get(j, 0) + 1
+    else: b[j] = 1
+  var twice = 0
+  var total = 0
+  for k, n in a:
+    if n == 2: twice += 1
+    total += n
+  print("{a.len} {b.len} {c.len} {total} {b.len - twice}")

@@ -1,0 +1,29 @@
+# Group-by over rows "KEY<TAB>AMOUNT" on stdin (gen.py rows): per key the count, the total and the
+# largest amount, each in a map of its own, then a pass over the keys reading the other two maps.
+# Prints the number of keys, an order-free checksum and the key with the largest total.
+
+fn main(os: Os):
+  let text = os.read_stdin() else ""
+  let t0 = os.clock()
+  var cnt: {Str: Int} = {}
+  var tot: {Str: Int} = {}
+  var top: {Str: Int} = {}
+  for line in text.split("\n"):
+    let tab = line.find("\t")
+    if tab < 0: continue
+    let k = line[0..tab]
+    let v = int(line[tab + 1..line.len]) else 0
+    cnt[k] = cnt.get(k, 0) + 1
+    tot[k] = tot.get(k, 0) + v
+    if v > top.get(k, 0): top[k] = v
+  var sum = 0
+  var best = ""
+  var bestv = -1
+  for k, c in cnt:
+    let t = tot[k]
+    sum = sum +% (c *% 1000003 +% t *% 31 +% top[k])
+    if t > bestv or (t == bestv and k < best):
+      bestv = t
+      best = k
+  eprint("timed {os.clock() - t0:.3} s")
+  print("{cnt.len} {sum} {best} {bestv}")

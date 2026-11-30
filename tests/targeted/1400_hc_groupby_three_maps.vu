@@ -1,0 +1,29 @@
+# attack: one let key looked up in three maps per row (its hash computed once, shared by all three), the maps growing from scanned (8 entries or fewer) to indexed mid-loop, with keys of 1 to 40 bytes and the empty key: the same counts, totals and maxima as one map at a time, and insertion order kept
+# expect: output 10420 10420 45372927 644195 k278|k2407|k929|k1673|
+fn main():
+  var cnt: {Str: Int} = {}
+  var tot: {Str: Int} = {}
+  var top: {Str: Int} = {}
+  var x = 7
+  for i in 0..60000:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    let r = (x >> 33) & 1073741823
+    var name = "k{r % 3000}"
+    if r % 7 == 0: name = name + "-" + "abcdefghijklmnopqrstuvwxyz"[0..r % 27]
+    if r % 1000 == 1: name = ""
+    let k = name[0..name.len]
+    let v = r % 97
+    cnt[k] = cnt.get(k, 0) + 1
+    tot[k] = tot.get(k, 0) + v
+    if v > top.get(k, -1): top[k] = v
+  var s = 0
+  var t = 0
+  for k, c in cnt:
+    s = s +% c *% (tot[k] + 1)
+    t += top[k]
+  var head = ""
+  var n = 0
+  for k, c in cnt:
+    if n < 4: head = head + k + "|"
+    n += 1
+  print("{cnt.len} {tot.len} {s} {t} {head}")

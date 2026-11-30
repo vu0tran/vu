@@ -1,0 +1,14 @@
+# The control: a word count over the words on stdin (gen.py words), one lookup per word, so the hash
+# cache has nothing to share. Prints the number of distinct words and an order-free checksum.
+
+fn main(os: Os):
+  let text = os.read_stdin() else ""
+  let t0 = os.clock()
+  var cnt: {Str: Int} = {}
+  for line in text.split("\n"):
+    for w in line.split(" "):
+      if w.len > 0: cnt[w] = cnt.get(w, 0) + 1
+  var h = 0
+  for w, c in cnt: h = h +% c *% (w.len + 7)
+  eprint("timed {os.clock() - t0:.3} s")
+  print("{cnt.len} {h}")

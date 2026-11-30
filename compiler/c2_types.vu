@@ -23,6 +23,7 @@ type Var:
   base: Int
   rgn: Str = ""   # a let whose value was built in a region (rgn_box): the region's C variable
   bits: Bool = false   # a [Bool] kept as bits (vu_bits: see bits_ok)
+  hc: Str = ""   # a Str that can't change, a key of two or more lookups: its hash cache's C variable (hc_decl)
 
 # What the language server knows about a name: a top-level item (k: fn, type, enum, const, iface,
 # variant), or a variable (k: var; sig is its type; line its declaration).
@@ -326,6 +327,7 @@ type G:
   fdefs: {Str: Node} = {}   # "Struct.field" -> the field's default (a constant expression)
   n32: {Str: Bool} = {}     # "Struct.field" of the fields declared Int32 (stored as int32_t, typed Int)
   known_ents: [Str] = []    # "var|key|cvar": inside `if key in m:`, m[key] is *cvar, found once (if_chain)
+  hc_names: {Str: Bool} = {}   # names that are the key of two or more map lookups in the function being made (hc_decl)
 
 fn new_gen(ctx: Ctx, var files: [Ctx]) -> G:
   var cps: [Str] = []

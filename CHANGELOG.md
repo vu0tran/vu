@@ -6053,3 +6053,60 @@ macOS); tests/run_cli.sh passes but for `build --static`, which fails on this Ma
 compiler too. Not run here: the full gate. Not done: method calls (`x.f()`), generic functions, Str
 or list results (a kept Str would have to be copied out for each use), calls in par loops (a slot
 per thread would do), and calls whose arguments a loop changes only after its last use of them.
+## Str keys hashed once across maps; `x in [literals]` builds no list (branch idea-intern-str)
+
+The idea was interning repeated Strs. Measured first (bench/round4/intern_str/NOTES.md): a Str-key
+lookup already hashes with a few multiplications and compares bytes only on a tag-and-hash match, so
+an intern table would cost a hash and a lookup to save a hash, and a hash in the Str header would
+grow every Str by a third; neither was built. Literal-keyed maps turned into arrays: no such map in
+the tools. What pays is sharing the hash, which Vu can do and Rust and Go can't: every Str-key map
+hashes with the same per-run key (Rust keys each HashMap on its own, Go seeds each map).
+
+**The hash cache (hc_decl in c4_stmt.vu, mfn in c3_expr.vu, vu_mhashc and the `c` twins in
+rt/map_sc.c and map_so.c).** A Str that can't change (a let, a loop variable, a read-only parameter)
+and is the key of two or more lookups in its function gets a vu_hc: the first lookup in a map with an
+index hashes it, the later ones in any map reuse it. Maps on SipHash hash as before (the flood check is
+untouched), small maps scan as before, `m[k] = m.get(k, d) + x` alone doesn't count as two, and a
+par loop's body doesn't use an outer variable's cache. **`x in [literal Strs or Ints]`** compares in
+place (in_literals) instead of building, scanning and freeing the list each time.
+
+Measured on the M1 Max shared with other sessions (load 9-10), medians of 5 alternating runs,
+identical output, instructions of the whole run; origin/main, branch, Rust (std HashMap), Go 1.22:
+groupby (3M rows, three maps keyed by the row's key) 0.411 / 0.349 / 0.673 / 0.643 s, 2274 / 1822 /
+4200 / 3749 M; vocab (6M words, three maps) 0.843 / 0.619 / 1.658 / 0.990 s, 3082 / 2296 / 7813 /
+5204 M; keywords (6M words against 16 keywords in a list literal) 0.182 / 0.118 / 0.127 / 0.164 s,
+2041 / 730 / 1177 / 1546 M; the control, a one-lookup word count, 1133 / 1133 M. Small inputs (2,000
+rows, 3,000 words, 200,000 rows over 6 keys whose maps never get an index) lose nothing (116.7 to
+108.8 M at 6 keys, the rest equal or 2-5% fewer). The tools: vgolint over 10 Go std packages
+1608.8 / 1603.5 M, vlint over ts/probes and ts/vtests 2793 / 2792 M, type-aware and serial 42039 /
+41981 M: within noise (293 caches in vlint, 124 in vgolint, none on their hot paths). The compiler's
+own code runs the same (3468.6 / 3468.3 M checking itself when built by either compiler), but the
+analysis costs `vuc check` of the compiler 0.6% more instructions.
+
+Attack rounds. Round 1 (1400-1407): three maps per row growing from scanned to indexed mid-loop, the
+empty key and 1- to 40-byte keys; the name k bound in sibling blocks, loops, closures and parameters;
+owned values ({Str: [Int]}, {Str: Str}) with replace, remove and re-add, 0- to 300-byte and multibyte
+keys; a view key whose source changes between lookups; a missing key's panic and line; a let key inside
+a loop that fetches ahead in stages (both copies); recursion, a generic function, a struct field's map,
+a par loop's let and spawned tasks (TSan clean); every test also built with `VU_MPROBE=1
+VU_MPROBE_FULL=1` (SipHash at the first collision), `VU_PF_BYTES=0` and both, under ASan/UBSan: the
+same output. Found: **an outer let's cache named inside a par loop's body**, which is a C function of
+its own (a C compile error, and with OpenMP it would have been a cache shared by threads): mfn now
+gives no twin in a par body (1408). Round 2: closures and nested functions using an outer cached key
+(1409: they get captures of their own, fine), error messages of `in` and of keys of the wrong type
+against origin/main's (the same, 9 programs), every targeted test (1059 passed), selfhost; gcc 14's
+audit found **-Warray-bounds in a twin inlined with a key let from a literal** ("abc" followed into
+vu_str_eq's 8-byte loads on a path its length rules out; the gate fails on any warning): the twins
+launder the key pointer. Round 3: try.sh and the three builds again on all tests, and branches where
+the hash is computed in one arm only, a map replaced by {} and one emptied then regrown (1410): found
+nothing. Also found by measuring: the control word count gained 3% instructions after the launder
+(one fused lookup was getting a cache); such a statement now counts once. run_modules.sh and
+run_json.sh fail their sanitizer variants on this Mac (detect_leaks is not supported on macOS), and
+selfhost's r22_13 as before; not run here: the full gate.
+
+Not handled: a `var` Str or a Str field (`p.name`) used as a key twice gets no cache (only lets, loop
+variables and read-only parameters); `for k, v in m:` doesn't seed k's cache from the entry's stored
+hash (tried by hand: no gain on groupby); a cache isn't shared across function calls (a Str passed down
+is hashed again); `if k in m: ... else: m[k] = v` still probes m twice (only the hash is shared); `x in
+[...]` with a non-literal element, negative Int literals or more than 64 elements builds the list as
+before. Not measured on Linux.

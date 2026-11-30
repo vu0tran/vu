@@ -746,6 +746,7 @@ fn s_let(var g: G, n: Node) -> Bool:
       let v = new_var(&g, n.name, "Str", vc, "view", false, true, n.line)
       declare(&g, v)
       emit(&g, "vu_str *" + vc + " = &" + r.p.code + ";")
+      hc_decl(&g, v)
       let si = g.scopes.len - 1
       g.scopes[si].softs.push(v)
       g.scopes[si].soft_roots.push(soft_root(g, r.p.root))
@@ -784,6 +785,7 @@ fn s_let(var g: G, n: Node) -> Bool:
     g.vars[v].rgn = rv
     emit(&g, "VU_RGN_ON(" + rb + ", " + rv + "); " + ct(g, c.ty) + " " + cname + " = " + c.code + "; VU_RGN_OFF(" + rb + ", " + rv + ");")
   else: emit(&g, ct(g, c.ty) + " " + cname + " = " + c.code + ";")
+  hc_decl(&g, v)
   return false
 
 # let x = s[a..b] of a string in a variable (or a field, an element): x is a view of those bytes in s,
@@ -820,6 +822,7 @@ fn str_slice_let(var g: G, n: Node) -> Bool:
   let v = new_var(&g, n.name, "Str", vc, "view", false, true, n.line)
   declare(&g, v)
   emit(&g, "vu_str *" + vc + " = &" + hv + ";")
+  hc_decl(&g, v)
   let si = g.scopes.len - 1
   g.scopes[si].softs.push(v)
   g.scopes[si].soft_roots.push(soft_root(g, b.root))
@@ -1157,7 +1160,7 @@ fn map_insert(var g: G, n: Node, mt: Str) -> Bool:
     let xv = tmp(&g)
     var upd = "*" + pv + " " + rhs.op + " " + xv
     if val == "Int": upd = int_call(&g, int_op(rhs.op), "*" + pv, xv, n.line)
-    emit(&g, "{{ " + ct(g, val) + " " + dv + " = " + d.code + "; " + ct(g, val) + " " + xv + " = " + x.code + "; " + ct(g, val) + " *" + pv + " = vu_mslot_" + mg(g, mt) + "(&" + mp.code + ", " + kr + ", " + dv + ", false); *" + pv + " = " + upd + "; }}")
+    emit(&g, "{{ " + ct(g, val) + " " + dv + " = " + d.code + "; " + ct(g, val) + " " + xv + " = " + x.code + "; " + ct(g, val) + " *" + pv + " = " + mfn(g, "mslot", mt, ke) + "&" + mp.code + ", " + kr + ", " + dv + ", false); *" + pv + " = " + upd + "; }}")
     return false
   let c = stmt_value(&g, n.kids[1], val)
   read_check(g, mp, n.line)
@@ -1176,10 +1179,10 @@ fn map_insert(var g: G, n: Node, mt: Str) -> Bool:
       # (a key that must be copied anyway is copied by the map, and only when it's new)
       if not kc.startswith("vu_str_dup("):
         let kv = tmp(&g)
-        emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; vu_str " + kv + " = " + kc + "; vu_mtake_" + mg(g, mt) + "(&" + mp.code + ", &" + kv + ", " + tv + ", {n.line}); }}")
+        emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; vu_str " + kv + " = " + kc + "; " + mfn(g, "mtake", mt, ke) + "&" + mp.code + ", &" + kv + ", " + tv + ", {n.line}); }}")
         return false
   let kr = key_ref(&g, ke, key, n.line)
-  emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; vu_mset_" + mg(g, mt) + "(&" + mp.code + ", " + kr + ", " + tv + ", {n.line}); }}")
+  emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; " + mfn(g, "mset", mt, ke) + "&" + mp.code + ", " + kr + ", " + tv + ", {n.line}); }}")
   return false
 
 fn s_return(var g: G, n: Node) -> Bool:
@@ -1224,6 +1227,52 @@ fn s_if(var g: G, n: Node) -> Bool:
   if_chain(&g, n, &ends)
   return finish_ends(&g, ends)
 
+# ---- Str keys' hash cache
+# A Str variable that can't change (a let, a loop's variable, a read-only parameter) and is the key of
+# two or more map lookups in its function (m[k], k in m, m.get(k, d), m.remove(k), m[k] = v...) gets a
+# vu_hc beside it: its first lookup in a map with an index hashes it, and the later ones, in that map
+# or any other, take the hash from there (mfn picks the twins, rt/map_sc.c: vu_mhashc). Every map
+# hashes Str keys with the same per-run key, so one hash serves them all: a group-by that keeps a
+# count, a total and a maximum per key in three maps hashes each row's key once, not three times.
+# (Rust's HashMap keys each map with its own SipHash keys, and Go seeds each map on its own, so a
+# hash can't be shared between maps there.) A map on SipHash (the flood check) hashes as before.
+
+# How many times each name is a map lookup's key in e (counted by syntax: a list index or a substring
+# test counts too, which costs only an unused cache)
+fn hc_count(e: Node, var n: {Str: Int}):
+  # (m[k] = m.get(k, d) + x is one lookup: counter_update)
+  if e.k == "assign" and e.kids.len == 2 and e.kids[0].k == "index" and e.kids[0].kids.len == 2 and e.kids[0].kids[1].k == "name":
+    let r = e.kids[1]
+    if r.k == "bin" and (r.op == "+" or r.op == "-") and r.kids[0].k == "call" and r.kids[0].kids.len == 3 and r.kids[0].kids[0].k == "field" and r.kids[0].kids[0].name == "get":
+      let a = r.kids[0].kids[1]
+      if not a.flag and a.kids.len == 1 and a.kids[0].k == "name" and a.kids[0].name == e.kids[0].kids[1].name:
+        n[a.kids[0].name] = n.get(a.kids[0].name, 0) + 1
+        hc_count(r.kids[1], &n)
+        hc_count(r.kids[0].kids[2], &n)
+        return
+  if e.k == "index" and e.kids.len == 2 and e.kids[1].k == "name": n[e.kids[1].name] = n.get(e.kids[1].name, 0) + 1
+  elif e.k == "bin" and e.op == "in" and e.kids.len == 2 and e.kids[0].k == "name": n[e.kids[0].name] = n.get(e.kids[0].name, 0) + 1
+  elif e.k == "call" and e.kids.len >= 2 and e.kids[0].k == "field" and (e.kids[0].name == "get" or e.kids[0].name == "remove"):
+    let a = e.kids[1]
+    if not a.flag and a.kids.len == 1 and a.kids[0].k == "name": n[a.kids[0].name] = n.get(a.kids[0].name, 0) + 1
+  for x in e.kids: hc_count(x, &n)
+
+fn hc_names_of(body: Node) -> {Str: Bool}:
+  var n: {Str: Int} = {}
+  hc_count(body, &n)
+  var out: {Str: Bool} = {}
+  for k, c in n:
+    if c >= 2: out[k] = true
+  return out
+
+# After variable v's declaration: its hash cache, if it is a Str that can't change and a key of two
+# or more lookups in the function
+fn hc_decl(var g: G, v: Int):
+  if v < 0 or g.vars[v].ty != "Str" or g.vars[v].mutable or g.par_on or not (g.vars[v].name in g.hc_names): return
+  let c = tmp(&g)
+  emit(&g, "vu_hc " + c + " = {{0}};")
+  g.vars[v].hc = c
+
 # `if k in m:` whose block names m only as m[k] (and k can't change): the entry, found once
 fn in_fusion(var g: G, n: Node) -> Bool:
   let c = n.kids[0]
@@ -1250,7 +1299,7 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
     read_check(g, mp, n.line)
     read_check(g, kp, n.line)
     let ev = tmp(&g)
-    emit(&g, ct(g, map_val(mp.ty)) + " *" + ev + " = vu_mfindv_" + mg(g, mp.ty) + "(&" + mp.code + ", &" + kp.code + ");")
+    emit(&g, ct(g, map_val(mp.ty)) + " *" + ev + " = " + mfn(g, "mfindv", mp.ty, c.kids[0]) + "&" + mp.code + ", &" + kp.code + ");")
     let snap = snapshot(g)
     open(&g, "if (" + ev + ") {{")
     g.known_ents.push("{mp.root}|" + c.kids[0].name + "|" + ev)
@@ -3642,6 +3691,7 @@ fn each_slice(var g: G, n: Node) -> Bool:
   let vv = new_var(&g, n.name, et, vc, "ref", false, true, n.line)
   declare(&g, vv)
   emit(&g, ct(g, et) + " *" + vc + " = &" + lp + "->data[" + ix + "];")
+  hc_decl(&g, vv)
   let div = run_block(&g, n.kids[1])
   let lpi = g.loops.pop()
   g.vars[root].frozen.pop()
@@ -5504,6 +5554,7 @@ fn each_split(var g: G, n: Node) -> Bool:
   let vv = new_var(&g, n.name, et, vc, "ref", n.flag, true, n.line)
   declare(&g, vv)
   emit(&g, ct(g, et) + " *" + vc + " = &" + pc + ";")
+  hc_decl(&g, vv)
   let div = run_block(&g, n.kids[1])
   let lpi = g.loops.pop()
   if root >= 0: g.vars[root].frozen.pop()
@@ -5639,6 +5690,7 @@ fn s_each(var g: G, n: Node) -> Bool:
     let kv = new_var(&g, n.name, et, kc, "ref", false, true, n.line)
     declare(&g, kv)
     emit(&g, ct(g, et) + " *" + kc + " = &" + kref + ";")
+    hc_decl(&g, kv)
     let val = map_val(t)
     let vc = var_cname(&g, n.name2)
     let vv = new_var(&g, n.name2, val, vc, "ref", n.flag, true, n.line)
@@ -5658,6 +5710,7 @@ fn s_each(var g: G, n: Node) -> Bool:
           let mv = lookup(g, pm)
           emit(&g, "vu_mpfs_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", " + lp + "->data, " + ix + " + VU_SPF_AHEAD, " + ln + ");")
           rep_note(&g, "lookups in " + pm + " fetched {SPF_AHEAD} keys ahead")
+    hc_decl(&g, vv)
   let div = run_block(&g, n.kids[1])
   let lpi = g.loops.pop()
   if root >= 0: g.vars[root].frozen.pop()
