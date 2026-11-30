@@ -1233,7 +1233,7 @@ threads, and for the others why not.
 
 Only when it pays: the first chunk runs on the loop's own thread, timed, and the pool is woken only
 if the other chunks would take more than 0.2 ms at that rate; so a loop of at most 4096 passes, or
-a cheap one of a few hundred thousand, never wakes a thread (CHANGELOG.md, "Parallel unordered
+a one-term sum of a million (0.13 ms on an M1 Max), never wakes a thread (CHANGELOG.md, "Parallel unordered
 loops", has the measurements). A panic in a chunk on the pool is caught on its thread; the loop
 waits for the chunks before the first one that failed (not for later ones, which a loop in order
 never reaches, so a later pass that would run forever doesn't hold it up) and runs that one again on
