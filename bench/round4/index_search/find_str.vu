@@ -1,0 +1,26 @@
+# A hand-written search for a Str's first position: N names (default 50,000), Q searches (default
+# 50,000), about 40% of them found. The loop's time goes to stderr, the sum of positions (-1 when
+# not found) to stdout.
+fn main(os: Os):
+    var n = 50000
+    if os.env("N") != "": n = int(os.env("N")) else 50000
+    var q = 50000
+    if os.env("Q") != "": q = int(os.env("Q")) else 50000
+    var names: [Str] = []
+    var x = 12345
+    for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        names.push("user{(x >>> 33) % (2 * n)}")
+    let t0 = os.clock()
+    var total = 0
+    for i in 0..q:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        let key = "user{(x >>> 33) % (2 * n)}"
+        var pos = -1
+        for j in 0..names.len:
+            if names[j] == key:
+                pos = j
+                break
+        total += pos
+    eprint("lookup loop {os.clock() - t0:.3} s")
+    print("{total}")

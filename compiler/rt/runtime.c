@@ -2570,6 +2570,110 @@ static inline uint64_t vu_fhash(const uint8_t *p, size_t n) {
 static inline uint64_t vu_fhash(const uint8_t *p, size_t n) { return vu_siphash(p, n); }
 #endif
 
+/* Searches of a list a loop doesn't change (x in xs, or a hand-written search loop: lix in
+   c4_stmt.vu). Each search scans, as it always did, and counts the elements it looked at; once the
+   count passes VU_LIX_K times the list's length (a list of VU_LIX_MIN elements or more), the list's
+   positions go into a hash table (open addressing; a slot holds the first position of its value,
+   plus one), and the loop's later searches look there. The loop frees it when it ends (cleanup).
+   Equality is the scan's: Floats by ==, so NaN is never found and -0.0 finds 0.0 (both hashed as
+   +0.0); Strs byte for byte. The hashes are keyed by the per-run key; a table whose building probes
+   past 8 slots an element on average is dropped, and the searches go on scanning. */
+#ifndef VU_LIX_K
+#define VU_LIX_K 24
+#endif
+#ifndef VU_LIX_MIN
+#define VU_LIX_MIN 48
+#endif
+#ifndef VU_LIX_KS
+#define VU_LIX_KS 6
+#endif
+#ifndef VU_LIX_MINS
+#define VU_LIX_MINS 12
+#endif
+/* (-DVU_LIX_TRACE: each table built, and its list's length, to stderr) */
+#ifdef VU_LIX_TRACE
+#define VU_LIX_BUILT(n, ok) fprintf(stderr, "lix: %s %lld\n", (ok) ? "built" : "dropped", (long long)(n))
+#else
+#define VU_LIX_BUILT(n, ok) ((void)0)
+#endif
+/* on: the searches go through NAME (a list shorter than MIN scans as it always did, and so does one
+   whose table was dropped) */
+typedef struct { uint32_t *slot; uint64_t mask; int64_t work, lim; int sh; bool on; } vu_lix;
+static inline void vu_lix_drop(vu_lix *ix) { free(ix->slot); }
+static inline uint64_t vu_lix_hi(int64_t x) { return ((uint64_t)x ^ vu_sip_k0) * 0x9E3779B97F4A7C15ULL; }
+static inline uint64_t vu_lix_hf(double x) { int64_t b; if (x == 0) x = 0; memcpy(&b, &x, 8); return vu_lix_hi(b); }
+static inline uint64_t vu_lix_hs(const vu_str *s) { return vu_fhash(s->data, (size_t)s->len); }
+/* the first position of x in a[0..n), or -1: blocks of 32 compared without a branch each */
+#define VU_FIND_FN(NAME, T) \
+static int64_t NAME(const T *a, int64_t n, T x) { \
+    int64_t i = 0; \
+    for (; i + 32 <= n; i += 32) { \
+        int hit = 0; \
+        for (int j = 0; j < 32; j++) hit |= a[i + j] == x; \
+        if (hit) break; \
+    } \
+    for (; i < n; i++) if (a[i] == x) return i; \
+    return -1; \
+}
+VU_FIND_FN(vu_find_i64, int64_t)
+VU_FIND_FN(vu_find_f64, double)
+static int64_t vu_find_str(const vu_str *a, int64_t n, const vu_str *x) {
+    for (int64_t i = 0; i < n; i++) if (vu_str_eq(&a[i], x)) return i;
+    return -1;
+}
+/* the table: 2n slots or more; SKIP leaves element i out (a NaN) */
+#define VU_LIX_BUILD(NAME, T, HASH, EQ, SKIP) \
+static __attribute__((noinline)) void NAME(vu_lix *ix, const T *a, int64_t n) { \
+    ix->lim = INT64_MAX; \
+    ix->on = false; \
+    int lg = 4; \
+    while (((int64_t)1 << lg) < 2 * n) lg++; \
+    uint64_t mask = ((uint64_t)1 << lg) - 1; \
+    uint32_t *s = (uint32_t *)calloc(mask + 1, sizeof(uint32_t)); \
+    if (!s) return; \
+    int64_t budget = 8 * n + 64; \
+    for (int64_t i = 0; i < n; i++) { \
+        if (SKIP) continue; \
+        uint64_t h = (HASH) >> (64 - lg); \
+        for (;;) { \
+            uint32_t e = s[h]; \
+            if (!e) { s[h] = (uint32_t)(i + 1); break; } \
+            if (EQ) break; \
+            h = (h + 1) & mask; \
+            if (--budget < 0) { free(s); VU_LIX_BUILT(n, 0); return; } \
+        } \
+    } \
+    ix->slot = s; ix->mask = mask; ix->sh = 64 - lg; ix->on = true; \
+    VU_LIX_BUILT(n, 1); \
+}
+VU_LIX_BUILD(vu_lix_build_i64, int64_t, vu_lix_hi(a[i]), a[e - 1] == a[i], 0)
+VU_LIX_BUILD(vu_lix_build_f64, double, vu_lix_hf(a[i]), a[e - 1] == a[i], a[i] != a[i])
+VU_LIX_BUILD(vu_lix_build_str, vu_str, vu_lix_hs(&a[i]), vu_str_eq(&a[e - 1], &a[i]), 0)
+/* a search: the table's answer once there is one, else the scan's (counted) */
+#define VU_LIX_FN(NAME, T, XT, MISS, HASH, EQ, FIND, BUILD, K, MIN) \
+static __attribute__((noinline)) int64_t NAME##_scan(vu_lix *ix, const T *a, int64_t n, XT x) { \
+    int64_t p = FIND(a, n, x); \
+    ix->work += p < 0 ? n : p + 1; \
+    if (ix->work >= ix->lim) BUILD(ix, a, n); \
+    return p; \
+} \
+static inline void NAME##_init(vu_lix *ix, int64_t n) { \
+    ix->on = n >= MIN && n < INT32_MAX; \
+    ix->lim = K * n; \
+} \
+static __attribute__((noinline)) int64_t NAME(vu_lix *ix, const T *a, int64_t n, XT x) { \
+    if (__builtin_expect(ix->slot == NULL, 0)) return NAME##_scan(ix, a, n, x); \
+    if (MISS) return -1; \
+    for (uint64_t h = (HASH) >> ix->sh;; h = (h + 1) & ix->mask) { \
+        uint32_t e = ix->slot[h]; \
+        if (!e) return -1; \
+        if (EQ) return (int64_t)e - 1; \
+    } \
+}
+VU_LIX_FN(vu_lix_i64, int64_t, int64_t, 0, vu_lix_hi(x), a[e - 1] == x, vu_find_i64, vu_lix_build_i64, VU_LIX_K, VU_LIX_MIN)
+VU_LIX_FN(vu_lix_f64, double, double, x != x, vu_lix_hf(x), a[e - 1] == x, vu_find_f64, vu_lix_build_f64, VU_LIX_K, VU_LIX_MIN)
+VU_LIX_FN(vu_lix_str, vu_str, const vu_str *, 0, vu_lix_hs(x), vu_str_eq(&a[e - 1], x), vu_find_str, vu_lix_build_str, VU_LIX_KS, VU_LIX_MINS)
+
 /* A Str-key map keeps its keys' bytes in chunks of its own (a key is then a view, cap -1): one
    allocation per chunk instead of one per key, and the chunks freed together. A removed key's
    bytes stay until the map is reindexed with more than half its chunks' bytes dead, when the live

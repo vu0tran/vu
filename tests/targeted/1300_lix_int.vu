@@ -1,0 +1,65 @@
+# attack: searches of an [Int] the loop doesn't change, through the index built once they pay (lix_loop): x in xs, a hand-written search for the first position (xs[j] == x and x == xs[j]), for v in xs with the found value used; duplicates (the first position, also of a value repeated right before the build), the extremes of Int, negative values, 0, values hashing to one slot's neighbours (a run of consecutive Ints), misses next to hits; lists of 0, 1, 47, 48 (the shortest indexed) and 5,000; searches past the build and before it
+# expect: output 0:0/-820/0 1:7/-850/7 47:47/102388/3527 48:38/80258/1845 5000:3830/95249338343/22533101 | 1+ 2+ 3+ -1 0+ 7+ -1
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn make(n: Int) -> [Int]:
+  var xs: [Int] = []
+  var x = 99
+  for i in 0..n:
+    x = lcg(x)
+    if i % 7 == 3: xs.push(xs[i / 2])
+    elif i % 5 == 1: xs.push(i - 2 * n)
+    else: xs.push((x >>> 40) % (3 * n + 1))
+  return xs
+
+fn run(n: Int) -> Str:
+  let xs = make(n)
+  var hits = 0
+  var pos = 0
+  var vals = 0
+  var x = 7
+  for q in 0..4 * n + 40:
+    x = lcg(x)
+    var k = (x >>> 40) % (3 * n + 1)
+    if q % 3 == 0: k = q - 2 * n
+    if k in xs: hits += 1
+    var p = -1
+    for j in 0..xs.len:
+      if k == xs[j]:
+        p = j
+        break
+    var p2 = -1
+    for j in 0..xs.len:
+      if xs[j] == k:
+        p2 = j
+        break
+    if p2 != p: return "differ at {q}"
+    pos +%= p * (q + 1)
+    for v in xs:
+      if v == k:
+        vals += v
+        break
+  return "{n}:{hits}/{pos}/{vals}"
+
+fn ends() -> Str:
+  var xs: [Int] = [5, -9223372036854775807 - 1, 9223372036854775807, 0, 5, 0]
+  for i in 0..100: xs.push(i * 1000003)
+  var out = ""
+  for q in [-9223372036854775807 - 1, 9223372036854775807, 0, 1, 5, 1000003, 42]:
+    var last = 0
+    for t in 0..60:
+      var p = -1
+      for j in 0..xs.len:
+        if xs[j] == q:
+          p = j
+          break
+      last = p
+    out += " {last}"
+    if q in xs: out += "+"
+  return out
+
+fn main():
+  var parts: [Str] = []
+  for n in [0, 1, 47, 48, 5000]: parts.push(run(n))
+  print(" ".join(parts) + " |" + ends())

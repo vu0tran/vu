@@ -1,0 +1,103 @@
+# attack: loops that search a list they change, or could, must scan it as before (no index, whose table would go stale): a dedupe that pushes what it didn't find, an element written, the list replaced, sorted, swapped, passed with & to a function that pushes, changed through for var, named in a closure called in the loop; and hand-written searches the index can't stand for (a call in the value looked for, an else, a continue, a second statement after the if): each answer right (a run_cli.sh --checks check counts the loops given an index: 1)
+# expect: output 600 | 50 | 51 | 22 | 50 | 1 | 30 | 15 30 100 30
+fn grow(var xs: [Int]):
+  xs.push(xs.len * 1000)
+
+fn twice(x: Int) -> Int:
+  return x * 2
+
+fn main():
+  var out: [Str] = []
+  # dedupe: pushes what it didn't find
+  var seen: [Int] = []
+  for i in 0..3000:
+    let k = (i * 37) % 600
+    if not (k in seen): seen.push(k)
+  out.push("{seen.len}")
+  # an element written when found
+  var a: [Int] = []
+  for i in 0..100: a.push(i)
+  var c = 0
+  for q in 0..100:
+    if q * 2 in a:
+      c += 1
+      a[q * 2 % 100] = 1000 + q
+  out.push("{c}")
+  # replaced
+  var b: [Int] = []
+  for i in 0..60: b.push(i)
+  c = 0
+  for q in 0..120:
+    if q in b: c += 1
+    if q == 50: b = [1, 2, 3]
+  out.push("{c}")
+  # sorted, swapped
+  var s: [Int] = []
+  for i in 0..64: s.push(100 - i)
+  c = 0
+  for q in 0..64:
+    var p = -1
+    for j in 0..s.len:
+      if s[j] == q + 37:
+        p = j
+        break
+    if p >= 0 and p < 32: c += 1
+    if q == 10: s.sort()
+    if q == 20: s.swap(0, 63)
+  out.push("{c}")
+  # passed with & to a function that pushes
+  var g: [Int] = []
+  for i in 0..50: g.push(i * 3)
+  c = 0
+  for q in 0..100:
+    if q * 3 in g: c += 1
+    if q % 20 == 0: grow(&g)
+  out.push("{c}")
+  # changed through for var
+  var h: [Int] = []
+  for i in 0..80: h.push(i)
+  c = 0
+  for q in 0..80:
+    if q in h: c += 1
+    for var x in h:
+      if x == q + 1: x = -x
+  out.push("{c}")
+  # named in a closure called in the loop
+  var m: [Int] = []
+  for i in 0..60: m.push(i * 2)
+  c = 0
+  for q in 0..60:
+    let f = fn(x: Int) => x in m
+    if f(q): c += 1
+    if q in m: c += 0
+  out.push("{c}")
+  # searches the index can't stand for (the list is indexed for the x in xs beside them)
+  var r: [Int] = []
+  for i in 0..100: r.push(i % 30)
+  c = 0
+  var d = 0
+  var e = 0
+  var f2 = 0
+  for q in 0..300:
+    if q in r: d += 0
+    for j in 0..r.len:
+      if r[j] == twice(q):
+        c += 1
+        break
+    for j in 0..r.len:
+      if r[j] == q:
+        d += 1
+        break
+      else:
+        e += 0
+    for j in 0..r.len:
+      if r[j] == q:
+        e += 1
+        continue
+    for j in 0..r.len:
+      if r[j] == q:
+        f2 += 1
+        break
+      f2 += 0
+  out.push("{c} {d} {e} {f2}")
+  print(" | ".join(out))

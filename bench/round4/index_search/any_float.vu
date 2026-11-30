@@ -1,0 +1,26 @@
+# A hand-written search of Floats (for v in xs: if v == key: found; break): N Floats (default
+# 100,000), Q searches (default 100,000), about 40% of them found. The loop's time goes to stderr,
+# the count found to stdout.
+fn main(os: Os):
+    var n = 100000
+    if os.env("N") != "": n = int(os.env("N")) else 100000
+    var q = 100000
+    if os.env("Q") != "": q = int(os.env("Q")) else 100000
+    var xs: [Float] = []
+    var x = 12345
+    for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        xs.push(float((x >>> 33) % (2 * n)) * 0.25)
+    let t0 = os.clock()
+    var hits = 0
+    for i in 0..q:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        let key = float((x >>> 33) % (2 * n)) * 0.25
+        var found = false
+        for v in xs:
+            if v == key:
+                found = true
+                break
+        if found: hits += 1
+    eprint("lookup loop {os.clock() - t0:.3} s")
+    print("{hits}")
