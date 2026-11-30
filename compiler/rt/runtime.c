@@ -421,6 +421,27 @@ static inline int64_t vu_len(int64_t n) {
 }
 /* Integer arithmetic is checked: overflow stops the program instead of silently wrapping. */
 __attribute__((noreturn, cold, noinline)) static void vu_overflow(int line) { vu_fail(line, "integer overflow"); }
+/* An unordered loop's chunks' results added in its fixed tree (SPEC.md, "Unordered sums"): adjacent
+   pairs, level by level, an odd one out moving up a level as it is; in place, n >= 1. (Out of line:
+   written as Vu, it was copied with every copy of the loop around the unordered loop.) */
+__attribute__((noinline)) static double vu_ap_tree_f(double *p, int64_t n) {
+    while (n > 1) {
+        int64_t h = n / 2;
+        for (int64_t k = 0; k < h; k++) p[k] = p[2 * k] + p[2 * k + 1];
+        if (n % 2) p[h] = p[n - 1];
+        n = h + n % 2;
+    }
+    return p[0];
+}
+__attribute__((noinline)) static int64_t vu_ap_tree_i(int64_t *p, int64_t n, int line) {
+    while (n > 1) {
+        int64_t h = n / 2;
+        for (int64_t k = 0; k < h; k++) if (__builtin_add_overflow(p[2 * k], p[2 * k + 1], &p[k])) vu_overflow(line);
+        if (n % 2) p[h] = p[n - 1];
+        n = h + n % 2;
+    }
+    return p[0];
+}
 /* (always inline: in a big function gcc may call it instead) */
 static inline __attribute__((always_inline)) int64_t vu_add(int64_t a, int64_t b, int line) {
     /* With a constant step (i += 1) the check is a plain comparison, which the C compiler can prove

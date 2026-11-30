@@ -1462,13 +1462,14 @@ fn unord_lanes(var p: Parser, lo_e: Node, hi_e: Node, lv: Str, body: Node, accs:
 #         if C == 0: Q = s
 #         <the 8 partials over CLO..CHI, of the body with s renamed Q>
 #         P[C] = Q
-#       var W = NCH
-#       while W > 1:
-#         let H = W / 2
-#         for K in 0..H: P[K] = P[K * 2] + P[K * 2 + 1]
-#         if W % 2 == 1: P[H] = P[W - 1]
-#         W = H + W % 2
-#       s = P[0]
+#       s = unordered__tree(P)                   (vu_ap_tree_f/_i in the runtime:)
+#         var W = NCH
+#         while W > 1:
+#           let H = W / 2
+#           for K in 0..H: P[K] = P[K * 2] + P[K * 2 + 1]
+#           if W % 2 == 1: P[H] = P[W - 1]
+#           W = H + W % 2
+#         s = P[0]
 const UNORD_CH = 4096
 
 # Nodes without ids yet (unordered_loop gives every node of its result a new one at the end).
@@ -1543,9 +1544,6 @@ fn unordered_loop(var p: Parser, node: Node) -> Node:
   let c = "unordered__c{id}"
   let clo = "unordered__CLO{id}"
   let chi = "unordered__CHI{id}"
-  let w = "unordered__W{id}"
-  let h = "unordered__H{id}"
-  let kk = "unordered__K{id}"
   var ps: [Str] = []
   var qs: [Str] = []
   for a in accs:
@@ -1603,40 +1601,15 @@ fn unordered_loop(var p: Parser, node: Node) -> Node:
     pb.kids.push(aasg("=", aidx(ps[j], an(c, line), line), an(qs[j], line), line))
   pl.kids.push(pb)
   eb.kids.push(pl)
-  # the tree of the chunks' results
-  eb.kids.push(alet(w, true, an(nch, line), line))
-  var wl = anode("while", line)
-  wl.kids.push(ab(">", an(w, line), ai(1, line), line))
-  var wb = anode("block", line)
-  wb.kids.push(alet(h, false, ab("/", an(w, line), ai(2, line), line), line))
-  var kl = anode("range", line)
-  kl.name = kk
-  kl.kids.push(ai(0, line))
-  kl.kids.push(an(h, line))
-  var kb = anode("block", line)
+  # the tree of the chunks' results (unordered__tree: a loop in the runtime, vu_ap_tree_f/_i, rather
+  # than a while loop here, copied with every copy of the loop around)
   for j in 0..accs.len:
-    let i0 = ab("*", an(kk, line), ai(2, line), line)
-    let i0b = ab("*", an(kk, line), ai(2, line), line)
-    let i1 = ab("+", i0b, ai(1, line), line)
-    let pair = ab("+", aidx(ps[j], i0, line), aidx(ps[j], i1, line), line)
-    kb.kids.push(aasg("=", aidx(ps[j], an(kk, line), line), pair, line))
-  kl.kids.push(kb)
-  wb.kids.push(kl)
-  var odd = anode("if", line)
-  let wm = ab("%", an(w, line), ai(2, line), line)
-  odd.kids.push(ab("==", wm, ai(1, line), line))
-  var ob = anode("block", line)
-  for j in 0..accs.len:
-    let last = ab("-", an(w, line), ai(1, line), line)
-    ob.kids.push(aasg("=", aidx(ps[j], an(h, line), line), aidx(ps[j], last, line), line))
-  odd.kids.push(ob)
-  wb.kids.push(odd)
-  let wm2 = ab("%", an(w, line), ai(2, line), line)
-  wb.kids.push(aasg("=", an(w, line), ab("+", an(h, line), wm2, line), line))
-  wl.kids.push(wb)
-  eb.kids.push(wl)
-  for j in 0..accs.len:
-    eb.kids.push(aasg("=", an(accs[j], line), aidx(ps[j], ai(0, line), line), line))
+    var tc = anode("call", line)
+    tc.kids.push(an("unordered__tree", line))
+    var ta = anode("arg", line)
+    ta.kids.push(an(ps[j], line))
+    tc.kids.push(ta)
+    eb.kids.push(aasg("=", an(accs[j], line), tc, line))
   sel.kids.push(eb)
   outer.push(sel)
   var r0 = anode("if", line)

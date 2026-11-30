@@ -5477,7 +5477,7 @@ value recomputed with the Python model of the new rule.
 
 **How.** The parser's rewrite (`unordered_loop`, c1_front.vu) now emits both shapes: the 8 partials
 for one chunk, and for more a `par for` over chunk indexes whose body is the 8 partials over one
-chunk, writing the chunk's result into a list, then the tree. The checker (`autopar` in c4_stmt.vu)
+chunk, writing the chunk's result into a list, then the tree (a loop in the runtime). The checker (`autopar` in c4_stmt.vu)
 keeps that `par for` only when the body writes nothing it doesn't declare (and its sums), passes `&`
 only to its own variables, calls only effect-free built-ins and functions `autopar_info` (c5_build.vu,
 from `vu check --pure`) finds pure, pure but may panic, or writing a var parameter, never one that
@@ -5570,10 +5570,16 @@ the memory bandwidth one thread nearly uses; sqrt-and-divide, bound by the arith
 
 **Not fixed: spectral-norm is 10% slower (20% more instructions) than with main**, at 4096 passes a
 row too (6.57 G against 5.77 G: one chunk, so the chunks' code never runs). The C of its 8 partials'
-loop is the same as main's apart from the code around it, and stripping the chunks' branch out of
-the C (`if (1)`) changes nothing; what differs is clang's code for the loop: main's divides
-`(i + j) * (i + j + 1) / 2` as an unsigned shift, knowing it isn't negative, and this branch's as a
-signed one (74 instructions per 8 passes against 66). Not found why clang loses that fact here.
+loop is main's; what differs is clang's code for it: main's divides `(i + j) * (i + j + 1) / 2` as an
+unsigned shift, knowing it isn't negative, and this one's as a signed one (74 instructions per 8
+passes against 66). Bisected on the emitted C: replacing the chunks' branch by nothing in both copies
+of the row loop (its hoisted copy, which runs, and its checked one, which doesn't) gives main's 5.77 G
+back; in the hoisted copy alone, nothing. So it is the size of the cold copy that changes what clang
+does with the hot one. Not enough to fix it: the chunks' tree moved out of line (`unordered__tree`,
+vu_ap_tree_f/_i in the runtime, instead of a while loop copied with each copy), the pool's counter
+atomics removed, the chunks called directly instead of through vu_par_run_auto, the arguments' addresses
+taken from copies: each left 6.56-6.57 G. (The tables were measured before the tree moved out of
+line; after it, sn 4096 is 6.567 G and red's kernels the same instructions.)
 
 Attack rounds:
 

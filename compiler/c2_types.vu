@@ -851,7 +851,7 @@ fn define(var g: G, name: Str, line: Int):
   g.top[name] = line
 
 fn is_builtin(n: Str) -> Bool:
-  return is_crypto_builtin(n) or n == "assert" or n == "ord" or n == "chr" or n == "share" or n == "print" or n == "panic" or n == "sqrt" or n == "fma" or n == "float" or n == "int" or n == "min" or n == "max" or n == "abs" or n == "arg" or n == "byte" or n == "write" or n == "str" or n == "bytes" or n == "exit" or n == "eprint" or n == "args" or n == "swap" or n == "sorted" or n == "chan" or n == "memo" or n == "shared_map" or n == "to_json" or n == "from_json"
+  return is_crypto_builtin(n) or n == "assert" or n == "ord" or n == "chr" or n == "share" or n == "print" or n == "panic" or n == "sqrt" or n == "fma" or n == "float" or n == "int" or n == "min" or n == "max" or n == "abs" or n == "arg" or n == "byte" or n == "write" or n == "str" or n == "bytes" or n == "exit" or n == "eprint" or n == "args" or n == "swap" or n == "sorted" or n == "chan" or n == "memo" or n == "shared_map" or n == "to_json" or n == "from_json" or n == "unordered__tree"
 
 fn is_crypto_builtin(n: Str) -> Bool:
   return n == "sha256" or n == "sha1" or n == "hmac_sha256" or n == "pbkdf2_sha256" or n == "random_bytes" or n == "b64encode" or n == "b64decode" or n == "from_hex"

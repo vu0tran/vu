@@ -1318,6 +1318,17 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
       return CT("vu_ftoi(" + c.code + ", {e.line})", "Int")
     if not is_integer(c.ty): err(g, e.line, "int() converts a Float or Byte, not a " + tn(c.ty))
     return CT("((int64_t)(" + c.code + "))", "Int")
+  if n == "unordered__tree":
+    # (an unordered loop's chunks' results added in its fixed tree: unordered_loop in c1_front.vu)
+    let a = e.kids[1].kids[0]
+    let b = bw_begin(&g, a, "")
+    var code = ""
+    var ty = "Float"
+    if b.ty == "[Float]": code = "vu_ap_tree_f((" + b.code + ").data, (" + b.code + ").len)"
+    else:
+      code = "vu_ap_tree_i((" + b.code + ").data, (" + b.code + ").len, {e.line})"
+      ty = "Int"
+    return bw_end(&g, a, b, code, ty)
   if n == "abs":
     nargs(g, e, 1, "abs")
     let c = value(&g, e.kids[1].kids[0], "")

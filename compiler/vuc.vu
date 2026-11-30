@@ -1462,13 +1462,14 @@ fn unord_lanes(var p: Parser, lo_e: Node, hi_e: Node, lv: Str, body: Node, accs:
 #         if C == 0: Q = s
 #         <the 8 partials over CLO..CHI, of the body with s renamed Q>
 #         P[C] = Q
-#       var W = NCH
-#       while W > 1:
-#         let H = W / 2
-#         for K in 0..H: P[K] = P[K * 2] + P[K * 2 + 1]
-#         if W % 2 == 1: P[H] = P[W - 1]
-#         W = H + W % 2
-#       s = P[0]
+#       s = unordered__tree(P)                   (vu_ap_tree_f/_i in the runtime:)
+#         var W = NCH
+#         while W > 1:
+#           let H = W / 2
+#           for K in 0..H: P[K] = P[K * 2] + P[K * 2 + 1]
+#           if W % 2 == 1: P[H] = P[W - 1]
+#           W = H + W % 2
+#         s = P[0]
 const UNORD_CH = 4096
 
 # Nodes without ids yet (unordered_loop gives every node of its result a new one at the end).
@@ -1543,9 +1544,6 @@ fn unordered_loop(var p: Parser, node: Node) -> Node:
   let c = "unordered__c{id}"
   let clo = "unordered__CLO{id}"
   let chi = "unordered__CHI{id}"
-  let w = "unordered__W{id}"
-  let h = "unordered__H{id}"
-  let kk = "unordered__K{id}"
   var ps: [Str] = []
   var qs: [Str] = []
   for a in accs:
@@ -1603,40 +1601,15 @@ fn unordered_loop(var p: Parser, node: Node) -> Node:
     pb.kids.push(aasg("=", aidx(ps[j], an(c, line), line), an(qs[j], line), line))
   pl.kids.push(pb)
   eb.kids.push(pl)
-  # the tree of the chunks' results
-  eb.kids.push(alet(w, true, an(nch, line), line))
-  var wl = anode("while", line)
-  wl.kids.push(ab(">", an(w, line), ai(1, line), line))
-  var wb = anode("block", line)
-  wb.kids.push(alet(h, false, ab("/", an(w, line), ai(2, line), line), line))
-  var kl = anode("range", line)
-  kl.name = kk
-  kl.kids.push(ai(0, line))
-  kl.kids.push(an(h, line))
-  var kb = anode("block", line)
+  # the tree of the chunks' results (unordered__tree: a loop in the runtime, vu_ap_tree_f/_i, rather
+  # than a while loop here, copied with every copy of the loop around)
   for j in 0..accs.len:
-    let i0 = ab("*", an(kk, line), ai(2, line), line)
-    let i0b = ab("*", an(kk, line), ai(2, line), line)
-    let i1 = ab("+", i0b, ai(1, line), line)
-    let pair = ab("+", aidx(ps[j], i0, line), aidx(ps[j], i1, line), line)
-    kb.kids.push(aasg("=", aidx(ps[j], an(kk, line), line), pair, line))
-  kl.kids.push(kb)
-  wb.kids.push(kl)
-  var odd = anode("if", line)
-  let wm = ab("%", an(w, line), ai(2, line), line)
-  odd.kids.push(ab("==", wm, ai(1, line), line))
-  var ob = anode("block", line)
-  for j in 0..accs.len:
-    let last = ab("-", an(w, line), ai(1, line), line)
-    ob.kids.push(aasg("=", aidx(ps[j], an(h, line), line), aidx(ps[j], last, line), line))
-  odd.kids.push(ob)
-  wb.kids.push(odd)
-  let wm2 = ab("%", an(w, line), ai(2, line), line)
-  wb.kids.push(aasg("=", an(w, line), ab("+", an(h, line), wm2, line), line))
-  wl.kids.push(wb)
-  eb.kids.push(wl)
-  for j in 0..accs.len:
-    eb.kids.push(aasg("=", an(accs[j], line), aidx(ps[j], ai(0, line), line), line))
+    var tc = anode("call", line)
+    tc.kids.push(an("unordered__tree", line))
+    var ta = anode("arg", line)
+    ta.kids.push(an(ps[j], line))
+    tc.kids.push(ta)
+    eb.kids.push(aasg("=", an(accs[j], line), tc, line))
   sel.kids.push(eb)
   outer.push(sel)
   var r0 = anode("if", line)
@@ -3171,7 +3144,7 @@ fn define(var g: G, name: Str, line: Int):
   g.top[name] = line
 
 fn is_builtin(n: Str) -> Bool:
-  return is_crypto_builtin(n) or n == "assert" or n == "ord" or n == "chr" or n == "share" or n == "print" or n == "panic" or n == "sqrt" or n == "fma" or n == "float" or n == "int" or n == "min" or n == "max" or n == "abs" or n == "arg" or n == "byte" or n == "write" or n == "str" or n == "bytes" or n == "exit" or n == "eprint" or n == "args" or n == "swap" or n == "sorted" or n == "chan" or n == "memo" or n == "shared_map" or n == "to_json" or n == "from_json"
+  return is_crypto_builtin(n) or n == "assert" or n == "ord" or n == "chr" or n == "share" or n == "print" or n == "panic" or n == "sqrt" or n == "fma" or n == "float" or n == "int" or n == "min" or n == "max" or n == "abs" or n == "arg" or n == "byte" or n == "write" or n == "str" or n == "bytes" or n == "exit" or n == "eprint" or n == "args" or n == "swap" or n == "sorted" or n == "chan" or n == "memo" or n == "shared_map" or n == "to_json" or n == "from_json" or n == "unordered__tree"
 
 fn is_crypto_builtin(n: Str) -> Bool:
   return n == "sha256" or n == "sha1" or n == "hmac_sha256" or n == "pbkdf2_sha256" or n == "random_bytes" or n == "b64encode" or n == "b64decode" or n == "from_hex"
@@ -7603,6 +7576,17 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
       return CT("vu_ftoi(" + c.code + ", {e.line})", "Int")
     if not is_integer(c.ty): err(g, e.line, "int() converts a Float or Byte, not a " + tn(c.ty))
     return CT("((int64_t)(" + c.code + "))", "Int")
+  if n == "unordered__tree":
+    # (an unordered loop's chunks' results added in its fixed tree: unordered_loop in c1_front.vu)
+    let a = e.kids[1].kids[0]
+    let b = bw_begin(&g, a, "")
+    var code = ""
+    var ty = "Float"
+    if b.ty == "[Float]": code = "vu_ap_tree_f((" + b.code + ").data, (" + b.code + ").len)"
+    else:
+      code = "vu_ap_tree_i((" + b.code + ").data, (" + b.code + ").len, {e.line})"
+      ty = "Int"
+    return bw_end(&g, a, b, code, ty)
   if n == "abs":
     nargs(g, e, 1, "abs")
     let c = value(&g, e.kids[1].kids[0], "")
@@ -20243,6 +20227,27 @@ fn rt_runtime() -> Str:
   s += "}}\n"
   s += "/* Integer arithmetic is checked: overflow stops the program instead of silently wrapping. */\n"
   s += "__attribute__((noreturn, cold, noinline)) static void vu_overflow(int line) {{ vu_fail(line, \"integer overflow\"); }}\n"
+  s += "/* An unordered loop's chunks' results added in its fixed tree (SPEC.md, \"Unordered sums\"): adjacent\n"
+  s += "   pairs, level by level, an odd one out moving up a level as it is; in place, n >= 1. (Out of line:\n"
+  s += "   written as Vu, it was copied with every copy of the loop around the unordered loop.) */\n"
+  s += "__attribute__((noinline)) static double vu_ap_tree_f(double *p, int64_t n) {{\n"
+  s += "    while (n > 1) {{\n"
+  s += "        int64_t h = n / 2;\n"
+  s += "        for (int64_t k = 0; k < h; k++) p[k] = p[2 * k] + p[2 * k + 1];\n"
+  s += "        if (n % 2) p[h] = p[n - 1];\n"
+  s += "        n = h + n % 2;\n"
+  s += "    }}\n"
+  s += "    return p[0];\n"
+  s += "}}\n"
+  s += "__attribute__((noinline)) static int64_t vu_ap_tree_i(int64_t *p, int64_t n, int line) {{\n"
+  s += "    while (n > 1) {{\n"
+  s += "        int64_t h = n / 2;\n"
+  s += "        for (int64_t k = 0; k < h; k++) if (__builtin_add_overflow(p[2 * k], p[2 * k + 1], &p[k])) vu_overflow(line);\n"
+  s += "        if (n % 2) p[h] = p[n - 1];\n"
+  s += "        n = h + n % 2;\n"
+  s += "    }}\n"
+  s += "    return p[0];\n"
+  s += "}}\n"
   s += "/* (always inline: in a big function gcc may call it instead) */\n"
   s += "static inline __attribute__((always_inline)) int64_t vu_add(int64_t a, int64_t b, int line) {{\n"
   s += "    /* With a constant step (i += 1) the check is a plain comparison, which the C compiler can prove\n"
