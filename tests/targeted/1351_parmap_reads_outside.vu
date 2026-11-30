@@ -1,0 +1,69 @@
+# attack: map bodies that read everything a pass may read from outside, each compiled as chunks on threads: a Str prefix, a map's lookups and a loop over it, a struct's field (a view inside the pass), an optional bound with if, an enum matched, a nested list indexed, a slice of an outside list, a tuple-like struct of lists, a var local passed with & to a function writing it, a Str built with += and methods, and a sort of a list the pass makes; every list checked against the Python model
+# expect: output 20000 6895250 | 20000 5654350 | 20000 485000 | 20000 459994
+type Shape:
+  Circle(r: Int)
+  Square(s: Int)
+
+type Conf:
+  scale: Int
+  names: [Str]
+
+fn area(sh: Shape) -> Int:
+  match sh:
+    Circle(r): return 3 * r * r
+    Square(s): return s * s
+
+fn bump(var v: [Int], x: Int):
+  v.push(x)
+  v.push(x + 1)
+
+fn main():
+  let prefix = "id-"
+  var m: {Str: Int} = {}
+  for i in 0..50: m["k{i}"] = i * 3
+  let conf = Conf(7, ["a", "bb", "ccc"])
+  let lim: Int? = 42
+  let shapes = [Circle(2), Square(3), Circle(1)]
+  var grid: [[Int]] = []
+  for i in 0..10:
+    var r: [Int] = []
+    for j in 0..10: r.push(i * j)
+    grid.push(r)
+  let base = [5, 6, 7, 8, 9]
+  let n = 20000
+  var a: [Str] = []
+  for i in 0..n:
+    var s = prefix + "{i % 97}"
+    s += conf.names[i % 3].upper()
+    a.push(s)
+  var sa = 0
+  for k in 0..a.len: sa = (sa + a[k].len * (k % 101)) % 10000019
+  write("{a.len} {sa} | ")
+  var b: [Int] = []
+  for i in 0..n:
+    var t = m.get("k{i % 60}", 1000)
+    for k, v in m:
+      if v == 3: t += k.len
+    let c = conf.names
+    if l = lim: t += l + c.len
+    b.push(t + area(shapes[i % 3]))
+  var sb = 0
+  for v in b: sb += v
+  write("{b.len} {sb} | ")
+  var c2: [Int] = []
+  for i in 0..n:
+    let w = base[1..4]
+    var v: [Int] = []
+    bump(&v, grid[i % 10][(i / 10) % 10])
+    c2.push(v[1] + w[i % 3] * 0 + w.len)
+  var sc = 0
+  for v in c2: sc = (sc + v) % 1000003
+  write("{c2.len} {sc} | ")
+  var d: [Int] = []
+  for i in 0..n:
+    var tmp = [i % 5, (i * 7) % 5, (i * 3) % 5]
+    tmp.sort()
+    d.push(tmp[0] * 100 + tmp[1] * 10 + tmp[2])
+  var sd = 0
+  for v in d: sd = (sd + v) % 1000003
+  print("{d.len} {sd}")

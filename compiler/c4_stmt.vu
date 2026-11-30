@@ -294,6 +294,7 @@ fn ap_effect_builtin(n: Str) -> Bool:
 # Why the body e can't run on threads ("" when it can). decls: the names it declares.
 fn ap_walk(g: G, e: Node, decls: {Str: Bool}) -> Str:
   let k = e.k
+  if k == "if" and e.op == "parmap": return ap_walk(g, e.kids[1].kids[0], decls)
   if k == "spawn" or k == "select" or k == "lambda" or k == "fnstmt": return "it has a " + k
   if k == "range" and e.is_par and not e.name.startswith("unordered__c"): return "it has a par loop"
   if k == "field" and e.name == "unique": return "it writes a Shared value"
@@ -354,6 +355,102 @@ fn ap_walk(g: G, e: Node, decls: {Str: Bool}) -> Str:
     if w != "": return w
   return ""
 
+# ---- parallel maps and filters (parmap_wrap in c1_front.vu): the loop as written, or its chunks,
+# which run on the pool when the first shows they're worth it. Only when nothing a pass does can be
+# seen by another (autopar's rules: ap_walk) other than its pushes onto the outputs, which are lists.
+fn s_parmap(var g: G, n: Node) -> Bool:
+  var why = pm_why(&g, n)
+  if n.id in g.pm_prev and why == "" and not g.pm_prev[n.id]: why = "?"
+  g.pm_pick[n.id] = why == ""
+  if why != "":
+    pm_note(&g, n.line, "a map or filter: runs in order on one thread: " + why)
+    # (the loop as written, a statement of a block of its own as in the wrapper: what's keyed by its
+    # id, prefetches and the like, as without the wrapper)
+    return stmts(&g, n.kids[1])
+  pm_note(&g, n.line, "a map or filter: its chunks run on threads when the first shows the rest would take over 0.2 ms; pushed in order")
+  # the parallel form, its loop of one chunk the loop as written (the same node)
+  var f = copy_node(n.kids[2])
+  f.kids[1].kids[1].kids.push(copy_node(n.kids[1].kids[0]))
+  open(&g, "{{")
+  let div = block(&g, f, false)
+  close(&g)
+  return div
+
+# A parallel map's chunk of a loop over a list of plain elements (numbers, plain structs: a let
+# copies them, as each_as_range does for the loop as written), outside a par loop: for x in
+# xs[lo..hi] as for $x in lo..hi: let x = xs[$x], unchecked (lo..hi is within 0..xs.len, and nothing
+# in the body can change xs), so it keeps what the loop as written gets from each_as_range, a push of
+# many elements at once among them.
+fn pm_as_index(var g: G, n: Node) -> Bool:
+  if g.par_on or n.flag or n.name2 != "" or n.kids[0].kids[0].k != "name": return false
+  let sl = n.kids[0]
+  let ln = sl.kids[0].name + ""
+  let v = lookup(g, ln)
+  if v < 0 or tkind(g, g.vars[v].ty) != "list": return false
+  let et = inner_of(g.vars[v].ty)
+  let plain = tkind(g, et) == "struct" and is_copy(g, et)
+  if not (et == "Int" or et == "Float" or et == "Bool" or et == "Byte" or plain): return false
+  let cv = "$" + n.name
+  if names_node(n.kids[1], ln) or names_node(n.kids[1], cv): return false
+  var r = synth_node(&g, "range", n.line)
+  r.name = cv
+  r.kids.push(copy_node(sl.kids[1]))
+  r.kids.push(copy_node(sl.kids[2]))
+  var lnode = synth_node(&g, "name", n.line)
+  lnode.name = ln + ""
+  var cnode = synth_node(&g, "name", n.line)
+  cnode.name = cv + ""
+  var ix = synth_node(&g, "index", n.line)
+  ix.kids.push(lnode)
+  ix.kids.push(cnode)
+  let ixid = ix.id
+  var lt = synth_node(&g, "let", n.line)
+  lt.name = n.name + ""
+  lt.kids.push(ix)
+  var body = synth_node(&g, "block", n.kids[1].line)
+  body.kids.push(lt)
+  for st in n.kids[1].kids: body.kids.push(copy_node(st))
+  r.kids.push(body)
+  g.plain_idx[ixid] = "*"
+  g.fn_lets[n.name] = copy_node(r.kids[2].kids[0].kids[0])
+  s_range(&g, r)
+  g.fn_lets.remove(n.name)
+  return true
+
+# (vu check --checks: a loop that pushes onto a list from outside but the parser left as it is)
+fn pm_note_kept(var g: G, n: Node):
+  if n.line in g.pm_notes or n.name.startswith("parmap__") or n.name.startswith("unordered__"): return
+  let outs = pm_outs(n)
+  if outs.len == 0: return
+  let why = pm_cant(n, outs)
+  if why != "": pm_note(&g, n.line, "a map or filter: runs in order on one thread: " + why)
+
+fn pm_note(var g: G, line: Int, note: Str):
+  if not g.rep_on: return
+  if line in g.pm_notes: return
+  g.pm_notes[line] = note + ""
+
+fn pm_why(var g: G, n: Node) -> Str:
+  if n.v != "": return n.v + ""
+  if n.kids.len < 3: return "?"
+  if g.par_on: return "inside a par loop"
+  if g.par_omp: return "par loops are OpenMP's here"
+  if g.pm_off: return "VU_PARMAP=off"
+  let lp = n.kids[1].kids[0]
+  if lp.k == "each":
+    let t = probe_type(&g, lp.kids[0])
+    if tkind(g, t) != "list": return "it doesn't go through a list"
+  let body = lp.kids[lp.kids.len - 1]
+  var decls: {Str: Bool} = {}
+  unord_decls(body, &decls)
+  decls[lp.name] = true
+  for o in n.names:
+    let v = lookup(g, o)
+    if v < 0: return "?"
+    if tkind(g, g.vars[v].ty) != "list": return o + " isn't a list"
+    decls[o] = true
+  return ap_walk(g, body, decls)
+
 fn stmt(var g: G, n: Node) -> Bool:
   let k = n.k
   if k == "let": return s_let(&g, n)
@@ -364,6 +461,7 @@ fn stmt(var g: G, n: Node) -> Bool:
   if k == "fail": return s_fail(&g, n)
   if k == "break" or k == "continue": return loop_exit(&g, n, k)
   if k == "if":
+    if n.op == "parmap": return s_parmap(&g, n)
     if n.op == "unordered":
       var m = unordered_sums(g, n)
       if n.name2 == "chunks": autopar_pick(&g, &m)
@@ -1597,6 +1695,7 @@ fn node_count(n: Node, have: Int) -> Int:
   return c
 
 fn s_range(var g: G, n: Node) -> Bool:
+  if g.rep_on and not n.is_par: pm_note_kept(&g, n)
   # (a loop whose passes each call a chase: chase_loop)
   if chase_loop(&g, n): return false
   # (inserts into a big map fetched ahead: two copies, each made by s_range)
@@ -1760,7 +1859,7 @@ fn s_range(var g: G, n: Node) -> Bool:
         if g.vars[v].ptr: cty = cty + " *"
         # (restrict as in the function around it: distinct Vu variables never share what they point
         # at while one of them changes it)
-        if g.vars[v].ptr and n.name.startswith("unordered__c") and tkind(g, g.vars[v].ty) == "list":
+        if g.vars[v].ptr and (n.name.startswith("unordered__c") or n.name.startswith("parmap__c")) and tkind(g, g.vars[v].ty) == "list":
           # (a parallel unordered loop's chunks read a list from outside through a copy of its header,
           # a local: clang's SLP vectorizer kept a dot product's 8 partials in vector registers then,
           # not through the pointer: 0.057 -> 0.040 s, 823M -> 449M instructions, bench/design/autopar.
@@ -1811,8 +1910,8 @@ fn s_range(var g: G, n: Node) -> Bool:
       emit(&g, "void *" + av + "[] = {{" + join(addrs, ", ") + "}};")
       # (par_roots, for the par loops' reach of C calls, reads the block after this line)
       emit(&g, "/* #pragma omp parallel: Vu's pool */")
-      if n.name.startswith("unordered__c"):
-        # a parallel unordered loop's chunks (autopar): on the pool when they're worth it, each on its
+      if n.name.startswith("unordered__c") or n.name.startswith("parmap__c"):
+        # a parallel unordered loop's chunks (or a parallel map's) (autopar): on the pool when they're worth it, each on its
         # own, a panic caught (vu_par_run_auto)
         emit(&g, "vu_par_run_auto(" + wf + "_t, " + av + ", " + cnt_of_par + ", VU_PAR_TOPP(" + top_of_par + "));")
       else: emit(&g, "{{ vu_par_run(" + wf + "_t, " + av + ", " + cnt_of_par + ", (uint64_t)" + ck_of_par + ", VU_PAR_TOPP(" + top_of_par + ")); }}")
@@ -1942,6 +2041,7 @@ fn rep_text(g: G, skip: Str) -> Str:
     else: t += "{r.checks.len} checks on each pass"
     for nt in r.notes: t += "\n    (" + nt + ")"
     if r.line in g.ap_notes: t += "\n    (" + g.ap_notes[r.line] + ")"
+    if r.line in g.pm_notes: t += "\n    (" + g.pm_notes[r.line] + ")"
     for i in 0..r.checks.len: t += "\n  line {lnum(r.lines[i])}: " + r.checks[i]
     var key = "{r.line}"
     while key.len < 20: key = "0" + key
@@ -2074,7 +2174,7 @@ fn vscan(e: Node, lv: Str, depth: Int, var s: VScan):
   # vf_stmt anyway)
   # (an unordered loop's chunk loop is a par for, generated with each copy like any loop: refusing it
   # cost the loop around an unordered loop its hoisted copy, spectral-norm 14% more instructions)
-  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "match" or k == "select" or (k == "range" and e.is_par and not e.name.startswith("unordered__c")):
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "match" or k == "select" or (k == "range" and e.is_par and not e.name.startswith("unordered__c") and not e.name.startswith("parmap__c")):
     s.bad = true
     return
   if k == "let" or k == "range" or k == "each" or (k == "if" and e.flag2): s.decl[e.name] = true
@@ -3856,6 +3956,7 @@ fn vf_prepare(var g: G, items: [Node]):
 
 # for x in xs[a..b]: over a view of the elements (read-only; xs is frozen during the loop).
 fn each_slice(var g: G, n: Node) -> Bool:
+  if n.op == "parmap" and pm_as_index(&g, n): return false
   if n.flag: err(g, n.line, "for var x in xs[a..b] would change elements through a view; loop over the indexes instead: for i in a..b: xs[i] = ...")
   if n.name2 != "": err(g, n.line, "'for " + n.name + ", " + n.name2 + " in ...' goes through a map's keys and values, not a list slice")
   open(&g, "{{")
@@ -5652,6 +5753,7 @@ fn each_split(var g: G, n: Node) -> Bool:
   return false
 
 fn s_each(var g: G, n: Node) -> Bool:
+  if g.rep_on: pm_note_kept(&g, n)
   if each_as_range(&g, n): return false
   if n.name2 == "" and split_call(&g, n.kids[0]): return each_split(&g, n)
   if each_str_pf(&g, n): return false

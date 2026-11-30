@@ -1,0 +1,34 @@
+# attack: six tasks at once, each running maps and filters of 60000 heavy passes three times, on the task threads while the pool is busy with another's loop: whichever gets the pool, a loop runs its chunks there or in order on its own thread, onto its own lists in order; the results come back over a channel and are printed in task order, each equal to the Python model's
+# expect: output 0:60000/29999/445156788,60000/29999/445156788,60000/29999/445156788 1:60000/29999/445156788,60000/29999/445156788,60000/29999/445156788 2:60000/29999/445156788,60000/29999/445156788,60000/29999/445156788 3:60000/29999/445156788,60000/29999/445156788,60000/29999/445156788 4:60000/29999/445156788,60000/29999/445156788,60000/29999/445156788 5:60000/29999/445156788,60000/29999/445156788,60000/29999/445156788
+fn heavy(x: Int) -> Int:
+  var h = x
+  for k in 0..30:
+    h = (h * 31 + k) % 999983
+  return h
+
+fn work(n: Int) -> Str:
+  var ms: [Int] = []
+  for i in 0..n: ms.push(heavy(i))
+  var ev: [Int] = []
+  for v in ms:
+    if v % 2 == 0: ev.push(v)
+  var s = 0
+  for k in 0..ev.len: s = (s * 131 + ev[k] + k) % 1000000007
+  return "{ms.len}/{ev.len}/{s}"
+
+fn task(id: Int, own ch: Chan[Str]):
+  var parts: [Str] = []
+  for r in 0..3: parts.push(work(60000))
+  ch.send("{id}:" + ",".join(parts))
+
+fn main():
+  let ch: Chan[Str] = chan(6)
+  for id in 0..6:
+    spawn task(id, ch)
+  var got: [Str] = []
+  for _ in 0..6: got.push("")
+  for _ in 0..6:
+    let m = ch.recv() else "?:"
+    let id = int(m[0..1]) else 0
+    got[id] = m
+  print(" ".join(got))

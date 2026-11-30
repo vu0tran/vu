@@ -1,0 +1,34 @@
+# attack: maps and filters cut into chunks of 4096 passes, some on the pool (a pass costs about 60 ns, so from 2 chunks the first says the rest is worth waking it for): lengths 0, a range ending before it starts, 1, 4095, 4096, 4097 (one chunk, then two, the second of one pass), 8192, 8193, 40961 from -3000 (negative counters) and 100003 from 5; a map of Ints, a filter of the counter and a map of new Strs, each checked in order against the Python model (a checksum weighting each element by its position), the same with any thread count
+# expect: output 0 0 0 0 0 - | 0 0 0 0 0 - | 1 922032213 0 0 5 0:220 | 4095 637414474 1366 280586622 31202 4094:930 | 4096 507325796 1366 280586622 31210 4095:147 | 4097 759633665 1367 698190688 31217 4096:12 | 8192 914418605 2731 985049833 63528 8191:939 | 8193 490012541 2731 985049833 63536 8192:804 | 40961 723375121 13654 -816515422 351943 37960:652 | 100003 768175251 33334 741973171 877944 100007:715
+fn h(i: Int) -> Int:
+  var x = abs(i)
+  for k in 0..24:
+    x = (x * 1103515245 + 12345 + k) % 2147483648
+  return x
+
+fn ck(xs: [Int]) -> Int:
+  var s = 0
+  for k in 0..xs.len:
+    s = (s * 31 + xs[k] + k) % 1000000007
+  return s
+
+fn run(lo: Int, n: Int) -> Str:
+  var out: [Int] = []
+  for i in lo..lo + n:
+    out.push(h(i))
+  var ev: [Int] = []
+  for i in lo..lo + n:
+    if h(i) % 3 == 0: ev.push(i)
+  var ss: [Str] = []
+  for i in lo..lo + n: ss.push("{i}:{h(i) % 1000}")
+  var sl = 0
+  for s in ss: sl += s.len
+  var last = "-"
+  if ss.len > 0: last = ss[ss.len - 1]
+  return "{out.len} {ck(out)} {ev.len} {ck(ev)} {sl} {last}"
+
+fn main():
+  let cases = [[0, 0], [5, -3], [0, 1], [0, 4095], [0, 4096], [0, 4097], [0, 8192], [0, 8193], [-3000, 40961], [5, 100003]]
+  var res: [Str] = []
+  for cs in cases: res.push(run(cs[0], cs[1]))
+  print(" | ".join(res))

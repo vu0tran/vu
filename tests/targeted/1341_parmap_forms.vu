@@ -1,0 +1,60 @@
+# attack: the other forms on 30011 elements (8 chunks): for x in xs over Strs and over structs (x a view, as in the loop as written), xs a field of a struct; a partition onto two lists in one loop; a filter pushing the element itself; outputs that already hold elements (pushed after them) and one that is a var parameter; structs holding lists and optionals as elements; Floats and Bools; every list checked in order against the Python model
+# expect: output 30011 30011 16977 13034 7506 22511 30011 30011 | 3319782 8 c8:10 | 2.25 94.95 | 15005 1527 | 5
+type Rec:
+  name: Str
+  tags: [Int]
+  best: Int?
+
+type Bag:
+  label: Str
+  words: [Str]
+
+fn mix(i: Int) -> Int:
+  var x = i + 7
+  for k in 0..16:
+    x = (x * 48271 + k) % 2147483647
+  return x
+
+fn tagged(i: Int) -> Rec:
+  var best: Int? = nil
+  if i % 4 == 0: best = mix(i) % 100
+  return Rec("r{i}", [i % 3, mix(i) % 7], best)
+
+fn grow(var into: [Int], ws: [Str]):
+  for w in ws:
+    into.push(w.len + mix(w.len) % 3)
+
+fn main():
+  let n = 30011
+  var ws: [Str] = []
+  for i in 0..n: ws.push("w{mix(i) % 1000}")
+  let bag = Bag("b", ws)
+  var lens: [Int] = []
+  for w in bag.words: lens.push(w.len * 10 + int(w[1]))
+  var recs: [Rec] = []
+  for i in 0..n: recs.push(tagged(i))
+  var odd: [Str] = []
+  var even: [Str] = []
+  for r in recs:
+    if r.tags[0] == 1 or r.tags[0] == 2 and r.name.len % 2 == 0: odd.push(r.name + "!")
+    else: even.push(r.name)
+  var picked: [Rec] = []
+  for r in recs:
+    if r.best == nil: picked.push(tagged(r.tags[1]))
+  var withb: [Int] = [1, 2, 3]
+  for r in recs:
+    if b = r.best: withb.push(b)
+  var into: [Int] = []
+  grow(&into, bag.words)
+  var fl: [Float] = []
+  for i in 0..n: fl.push(float(mix(i) % 8) * 0.25 + 0.5)
+  var bs: [Bool] = []
+  for x in fl: bs.push(x > 1.25)
+  var t = 0
+  for v in lens: t += v
+  var nt = 0
+  for b in bs:
+    if b: nt += 1
+  var sb = 0
+  for i in 0..withb.len: sb = (sb * 7 + withb[i] + i) % 1000003
+  print("{lens.len} {recs.len} {odd.len} {even.len} {withb.len} {picked.len + 3} {into.len} {fl.len} | {t + sb} {picked[5].tags.len + picked[9].tags[1] + 4} c{odd[13].len * 2}:{even[7].len + 7} | {fl[3]} {fl[n - 1] * 42.2} | {nt} {sb % 10007} | {into[100]}")

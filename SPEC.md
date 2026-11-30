@@ -1243,6 +1243,39 @@ handled: a pass that overflows the stack of the loop's own thread, while it runs
 reports the stack overflow even when an earlier pass would have panicked; and what a failed chunk
 had allocated isn't freed (the program is stopping).
 
+### Parallel maps and filters
+
+A plain `for` loop that builds lists runs on the thread pool by itself when nothing could tell,
+with the same lists, in the same order, as in order:
+
+```
+for x in xs: out.push(f(x))           # a map
+for i in 0..n: out.push(g(i))         # a map of a range
+for x in xs:
+  if p(x): out.push(x)                # a filter
+for r in rows:
+  if ok(r): good.push(r.id)           # a partition: several outputs, each in order
+  else: bad.push(r.id)
+```
+
+The loop is `for i in a..b` (`a` and `b` names, numbers, fields and `+ - *` of those) or
+`for x in xs` over a list (`xs` a variable or fields of one; not `for var`). Its outputs are lists
+from outside that it pushes onto in statements (`out.push(v)`) and names nowhere else; its body
+follows the rules for an unordered loop on threads (above: it changes only its own variables, calls
+only pure functions and built-ins without effects, names no handle) and has no `break`, `continue`,
+`return`, `?`, `fail` or closure. The passes are cut into chunks of 4096, as an unordered loop's:
+a loop of at most 4096 passes runs as written. Otherwise chunk 0 runs in place, timed, onto the
+outputs; if the others would take more than 0.2 ms at its rate (and the program has more than one
+thread, isn't in a `par` loop's chunk, an exported function or an OpenMP build), they run on the
+pool, each onto lists of its own, which are then moved onto the outputs in chunk order; else they
+run in order onto the outputs. Either way each output gets the same elements in the same order. A
+panic stops the program with the first failing pass's message, as an unordered loop's chunks do,
+and the same limits apply (a stack overflow of the loop's own thread while the pool runs, what a
+failed chunk allocated). `vu check --checks` says which loops run on threads and, for a loop that
+pushes onto a list from outside but stays in order, why. Not in this version: a loop whose
+outputs are fields (`s.items.push(x)`), `for i in a..=b` and `by`, maps of maps, and loops in a
+program whose lists of structs are kept as a list per field, where that rewrite changes the loop.
+
 ## Built-ins
 
 `print(s)` prints a string and a newline; `print("x = {x}, e = {e:.9}")` interpolates.

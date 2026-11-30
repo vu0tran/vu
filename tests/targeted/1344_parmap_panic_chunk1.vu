@@ -1,0 +1,18 @@
+# attack: a map over 100000 passes whose pass 4096 (the first of chunk 1, which the pool's timing runs on the loop's own thread) divides by zero and whose passes 4097, 8200 and 99999 (on the pool, maybe finished first) index past the end: the program stops at pass 4096's division, as in order
+# expect: panic division by zero
+fn heavy(x: Int) -> Int:
+  var h = x
+  for k in 0..30:
+    h = (h * 31 + k) % 999983
+  return h
+
+fn main():
+  let small = [5, 6]
+  var out: [Int] = []
+  for i in 0..100000:
+    var d = 1
+    var j = 0
+    if i == 4096: d = 0
+    if i == 4097 or i == 8200 or i == 99999: j = i
+    out.push(heavy(i) / d + small[j])
+  print("not reached {out.len}")

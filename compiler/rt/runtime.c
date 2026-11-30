@@ -2334,6 +2334,27 @@ static void vu_par_run_auto(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
     pthread_mutex_unlock(&vu_par_busy);
     free(st);
 }
+/* ---- parallel maps and filters (parmap_wrap in the compiler; SPEC.md, "Parallel maps and filters").
+   The chunks of a loop over a..b (4096 passes each, as autopar's): 1 for a span so big the loop as
+   written may as well run (it couldn't end), so its passes keep their order without a list a chunk. */
+static inline int64_t vu_pm_nch(int64_t a, int64_t b) {
+    if (b <= a) return 0;
+    uint64_t s = (uint64_t)b - (uint64_t)a;
+    if (s > ((uint64_t)1 << 40)) return 1;
+    return (int64_t)((s - 1) / 4096 + 1);
+}
+/* After chunk 0 ran in place from t0: whether the other nch - 1 chunks are worth the pool, at its
+   rate (as vu_par_run_auto judges the chunks it is given). Not on one thread, in a par loop's chunk,
+   in an exported function or once a worker is parked; then the rest runs in order, onto the lists. */
+static bool vu_pm_go(int64_t t0, int64_t nch) {
+    /* (one chunk left would run on this thread anyway: vu_par_run_auto) */
+    if (nch < 3 || vu_par_threads() == 1 || vu_par_inside || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) return false;
+#ifndef __wasi__
+    if (vu_lib_jmp != NULL) return false;
+#endif
+    uint64_t dt = vu_ap_now() - (uint64_t)t0;
+    return dt * (uint64_t)(nch - 1) >= (uint64_t)VU_AP_WAKE;
+}
 #endif
 #ifdef VU_WASI
 static void vu_guard_init(void *top) { vu_stack_top = (uintptr_t)top; }

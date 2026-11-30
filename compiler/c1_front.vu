@@ -1189,7 +1189,9 @@ fn parse_stmt(var p: Parser) -> Node:
     let body = parse_block(&p)
     w.kids.push(body)
     return w
-  if t.k == "kw" and t.v == "for": return parse_for(&p)
+  if t.k == "kw" and t.v == "for":
+    let fl = parse_for(&p)
+    return parmap_wrap(&p, fl)
   if t.k == "kw" and t.v == "match": return parse_match(&p)
   if t.k == "name" and t.v == "select" and peek_k(p, 1) == "op" and peek_v(p, 1) == ":": return parse_select(&p)
   if t.k == "kw" and t.v == "fn" and peek_k(p, 1) == "name":
@@ -1253,7 +1255,7 @@ fn unord_decls(e: Node, var d: {Str: Bool}):
 # The sums: names changed by += or -= that the body doesn't declare. Reports what the rewrite can't keep.
 fn unord_scan(p: Parser, e: Node, lv: Str, decls: {Str: Bool}, var accs: [Str]):
   let k = e.k
-  if k == "break" or k == "continue" or k == "return" or k == "fail" or k == "try" or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or (k == "range" and e.is_par and not e.name.startswith("unordered__c")) or (k == "orelse" and e.flag):
+  if k == "break" or k == "continue" or k == "return" or k == "fail" or k == "try" or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or (k == "range" and e.is_par and not e.name.startswith("unordered__c") and not e.name.startswith("parmap__c")) or (k == "orelse" and e.flag):
     var what = k
     if k == "try": what = "?"
     elif k == "fnstmt": what = "a nested function"
@@ -1625,6 +1627,268 @@ fn unordered_loop(var p: Parser, node: Node) -> Node:
   r.name2 = "chunks"
   r.names = copy_strs(accs)
   return r
+
+# ---- parallel maps and filters (SPEC.md, "Parallel maps and filters"; pm_pick in c4_stmt.vu)
+# A for loop whose only effect outside its own variables is pushing onto lists from outside (its
+# outputs: `for x in xs: out.push(f(x))`, `for i in a..b: if p(i): out.push(i)`) is kept as written
+# and, beside it, cut into chunks of PM_CH passes that can run on threads, each pushing onto lists of
+# its own, which are then moved onto the outputs in chunk order: the same lists as in order. The
+# checker picks one of the two (pm_pick: the outputs are lists and the body can't conflict with
+# anything, the autopar rules) and compiles only that one.
+#   for i in a..b: B                              (or for x in xs: B, xs a name or fields of one)
+# becomes
+#   if true:                                      (op "parmap", names: the outputs)
+#     for i in a..b: B                            (as written: what runs when pm_pick says no)
+#   else:                                         (the parallel form)
+#     let NCH = parmap__nch(a, b)                 (0..xs.len for xs: the chunks; 1 for a huge span)
+#     if NCH <= 1: for i in a..b: B               (op "likely": a loop of one chunk runs as written)
+#     else:
+#       let LO = a
+#       let HI = b
+#       let HS = LO + PM_CH
+#       let T0 = parmap__now()
+#       for i in LO..HS: B'                       (chunk 0 in place, onto the outputs, timed:)
+#       if parmap__go(T0, NCH):                   (the others would take over 0.2 ms at its rate)
+#         var P = parmap__parts(out, NCH)         ([[T]]: a list a chunk, one per output)
+#         par for C in 1..NCH:                    (parmap__c...: vu_par_run_auto, as autopar's chunks)
+#           let CLO = LO + C * PM_CH
+#           var CHI = HI
+#           if HI - CLO > PM_CH: CHI = CLO + PM_CH
+#           var Q = parmap__empty(out)
+#           for i in CLO..CHI: B' with out renamed Q
+#           P[C] = Q
+#         parmap__join(out, P)                    (moved onto out in order, P left empty)
+#       else: for i in HS..HI: B'                 (the rest in order)
+# (B': B with any loop inside it of the same kind left as written, so copies don't multiply. For xs,
+# each loop is `for x in xs[lo..hi]`, a view, which binds x as `for x in xs` does.)
+const PM_CH = 4096
+
+# Why a loop can't be cut (a break, a return, ...), "" when it can. Another loop of this kind inside
+# is judged by its form as written.
+fn pm_bad(e: Node) -> Str:
+  let k = e.k
+  if k == "if" and e.op == "parmap": return pm_bad(e.kids[1].kids[0])
+  if k == "break" or k == "continue" or k == "return" or k == "fail" or k == "try" or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or (k == "orelse" and e.flag):
+    var what = "a " + k
+    if k == "try": what = "a ?"
+    elif k == "fnstmt": what = "a nested function"
+    elif k == "lambda": what = "a closure"
+    elif k == "orelse": what = "else " + e.kids[1].k
+    return "it has " + what
+  if k == "range" and e.is_par and not e.name.startswith("unordered__c") and not e.name.startswith("parmap__c"): return "it has a par loop"
+  for x in e.kids:
+    let w = pm_bad(x)
+    if w != "": return w
+  return ""
+
+# The outputs: names the body pushes onto (a statement x.push(v)) that it doesn't declare.
+fn pm_scan(e: Node, lv: Str, decls: {Str: Bool}, var outs: [Str]):
+  if e.k == "if" and e.op == "parmap":
+    pm_scan(e.kids[1].kids[0], lv, decls, &outs)
+    return
+  if e.k == "exprstmt" and e.kids.len == 1:
+    let c = e.kids[0]
+    if c.k == "call" and c.kids.len == 2 and c.kids[0].k == "field" and c.kids[0].name == "push" and c.kids[0].kids.len == 1 and c.kids[0].kids[0].k == "name":
+      let nm = c.kids[0].kids[0].name
+      if nm != lv and not (nm in decls) and not has_str(outs, nm) and not nm.startswith("parmap__") and not nm.startswith("unordered__"): outs.push(nm + "")
+  for x in e.kids: pm_scan(x, lv, decls, &outs)
+
+# Every mention of an output must be a push statement's list; "" when it is.
+fn pm_uses(e: Node, outs: [Str]) -> Str:
+  if e.k == "if" and e.op == "parmap": return pm_uses(e.kids[1].kids[0], outs)
+  if e.k == "exprstmt" and e.kids.len == 1:
+    let c = e.kids[0]
+    if c.k == "call" and c.kids.len == 2 and c.kids[0].k == "field" and c.kids[0].name == "push" and c.kids[0].kids.len == 1 and c.kids[0].kids[0].k == "name" and has_str(outs, c.kids[0].kids[0].name):
+      if c.kids[1].name != "" or c.kids[1].flag: return "it pushes onto " + c.kids[0].kids[0].name + " in another way"
+      return pm_uses(c.kids[1], outs)
+  if e.k == "name" and has_str(outs, e.name): return "it uses " + e.name + " other than to push onto it"
+  for x in e.kids:
+    let w = pm_uses(x, outs)
+    if w != "": return w
+  return ""
+
+# A range end that can be evaluated again with the same result and no cost to speak of.
+fn pm_simple(e: Node) -> Bool:
+  if e.k == "int" or e.k == "name": return true
+  if e.k == "field" and e.kids.len == 1: return pm_simple(e.kids[0])
+  if e.k == "bin" and (e.op == "+" or e.op == "-" or e.op == "*"): return pm_simple(e.kids[0]) and pm_simple(e.kids[1])
+  if e.k == "un" and e.op == "-": return pm_simple(e.kids[0])
+  return false
+
+fn pm_chain(e: Node) -> Bool:
+  if e.k == "name": return true
+  if e.k == "field" and e.kids.len == 1: return pm_chain(e.kids[0])
+  return false
+
+# A copy of e with new ids, each output outs[j] renamed news[j] and, when strip, any loop of this kind
+# inside left as written.
+fn pm_copy(var p: Parser, e: Node, outs: [Str], news: [Str], strip: Bool) -> Node:
+  if strip and e.k == "if" and e.op == "parmap": return pm_copy(&p, e.kids[1].kids[0], outs, news, strip)
+  var kids: [Node] = []
+  for x in e.kids: kids.push(pm_copy(&p, x, outs, news, strip))
+  p.nid += 1
+  var name = e.name + ""
+  if e.k == "name":
+    for j in 0..outs.len:
+      if outs[j] == name: name = news[j] + ""
+  return Node(e.k + "", e.line, p.nid, name, e.name2 + "", e.op + "", e.v + "", e.ty + "", e.ret + "", e.ival, e.prec, e.big, e.flag, e.flag2, e.elif_, e.is_par, kids, copy_strs(e.names))
+
+# The loop over lo..hi (for xs: over the view xs[lo..hi]) with body b.
+fn pm_loop(node: Node, lo: Node, hi: Node, b: Node) -> Node:
+  let line = node.line
+  if node.k == "range":
+    var r = anode("range", line)
+    r.name = node.name + ""
+    r.kids.push(copy_node(lo))
+    r.kids.push(copy_node(hi))
+    r.kids.push(copy_node(b))
+    return r
+  var r = anode("each", line)
+  r.name = node.name + ""
+  r.op = "parmap"   # (pm_as_index in c4_stmt.vu: over plain elements, an index loop)
+  var s = anode("slice", line)
+  s.kids.push(copy_node(node.kids[0]))
+  s.kids.push(copy_node(lo))
+  s.kids.push(copy_node(hi))
+  r.kids.push(s)
+  r.kids.push(copy_node(b))
+  return r
+
+fn pm_call(f: Str, args: [Node], line: Int) -> Node:
+  var c = anode("call", line)
+  c.kids.push(an(f, line))
+  for a in args:
+    var w = anode("arg", line)
+    w.kids.push(copy_node(a))
+    c.kids.push(w)
+  return c
+
+fn parmap_wrap(var p: Parser, own node: Node) -> Node:
+  if node.k != "range" and node.k != "each": return node
+  let outs = pm_outs(node)
+  if outs.len == 0: return node
+  let line = node.line
+  if pm_cant(node, outs) != "": return node
+  var w = new_node(&p, "if", line)
+  w.op = "parmap"
+  w.names = copy_strs(outs)
+  var tc = new_node(&p, "bool", line)
+  tc.flag = true
+  w.kids.push(tc)
+  var fb = new_node(&p, "block", line)
+  let par = pm_form(&p, node, outs)
+  fb.kids.push(node)
+  w.kids.push(fb)
+  w.kids.push(par)
+  return w
+
+fn pm_outs(node: Node) -> [Str]:
+  let body = node.kids[node.kids.len - 1]
+  var decls: {Str: Bool} = {}
+  unord_decls(body, &decls)
+  decls[node.name] = true
+  if node.k == "each" and node.name2 != "": decls[node.name2] = true
+  var outs: [Str] = []
+  pm_scan(body, node.name, decls, &outs)
+  return outs
+
+# Why the loop can't be cut, "" when it can.
+fn pm_cant(node: Node, outs: [Str]) -> Str:
+  let isr = node.k == "range"
+  let body = node.kids[node.kids.len - 1]
+  if isr and (node.flag or node.flag2): return "it steps with ..= or by"
+  if not isr and node.flag: return "it is a for var loop"
+  if not isr and node.name2 != "": return "it goes through a map"
+  if isr and not (pm_simple(node.kids[0]) and pm_simple(node.kids[1])): return "its range has a call or an index"
+  if not isr and not pm_chain(node.kids[0]): return "it goes through a value that isn't a variable"
+  let why = pm_bad(body)
+  if why != "": return why
+  return pm_uses(body, outs)
+
+# The parallel form (else block of the wrapper).
+fn pm_form(var p: Parser, node: Node, outs: [Str]) -> Node:
+  let isr = node.k == "range"
+  let line = node.line
+  let body = node.kids[node.kids.len - 1]
+  let id = p.nid + 1
+  let nch = "parmap__NCH{id}"
+  let lo = "parmap__LO{id}"
+  let hi = "parmap__HI{id}"
+  let hs = "parmap__HS{id}"
+  let t0 = "parmap__T{id}"
+  let c = "parmap__c{id}"
+  let clo = "parmap__CLO{id}"
+  let chi = "parmap__CHI{id}"
+  var ps: [Str] = []
+  var qs: [Str] = []
+  for j in 0..outs.len:
+    ps.push("parmap__P{j}x{id}")
+    qs.push("parmap__Q{j}x{id}")
+  var a0 = ai(0, line)
+  var b0 = blank_node()
+  if isr:
+    a0 = copy_node(node.kids[0])
+    b0 = copy_node(node.kids[1])
+  else:
+    b0 = anode("field", line)
+    b0.name = "len"
+    b0.kids.push(copy_node(node.kids[0]))
+  let stripped = pm_copy(&p, body, [], [], true)
+  var outer: [Node] = []
+  outer.push(alet(nch, false, pm_call("parmap__nch", [copy_node(a0), copy_node(b0)], line), line))
+  var sel = anode("if", line)
+  sel.op = "likely"
+  sel.names = copy_strs(outs)   # (what cold_else in c4_stmt.vu writes back)
+  sel.kids.push(ab("<=", an(nch, line), ai(1, line), line))
+  sel.kids.push(anode("block", line))   # (the loop as written, its own node: put there by s_parmap)
+  var eb = anode("block", line)
+  eb.kids.push(alet(lo, false, a0, line))
+  eb.kids.push(alet(hi, false, b0, line))
+  eb.kids.push(alet(hs, false, ab("+", an(lo, line), ai(PM_CH, line), line), line))
+  eb.kids.push(alet(t0, false, pm_call("parmap__now", [], line), line))
+  eb.kids.push(pm_loop(node, an(lo, line), an(hs, line), stripped))
+  var go = anode("if", line)
+  go.kids.push(pm_call("parmap__go", [an(t0, line), an(nch, line)], line))
+  var gb = anode("block", line)
+  for j in 0..outs.len:
+    gb.kids.push(alet(ps[j], true, pm_call("parmap__parts", [an(outs[j], line), an(nch, line)], line), line))
+  var pl = anode("range", line)
+  pl.name = c
+  pl.is_par = true
+  pl.kids.push(ai(1, line))
+  pl.kids.push(an(nch, line))
+  var pb = anode("block", line)
+  pb.kids.push(alet(clo, false, ab("+", an(lo, line), ab("*", an(c, line), ai(PM_CH, line), line), line), line))
+  pb.kids.push(alet(chi, true, an(hi, line), line))
+  var cut = anode("if", line)
+  cut.kids.push(ab(">", ab("-", an(hi, line), an(clo, line), line), ai(PM_CH, line), line))
+  var cutb = anode("block", line)
+  cutb.kids.push(aasg("=", an(chi, line), ab("+", an(clo, line), ai(PM_CH, line), line), line))
+  cut.kids.push(cutb)
+  pb.kids.push(cut)
+  for j in 0..outs.len:
+    pb.kids.push(alet(qs[j], true, pm_call("parmap__empty", [an(outs[j], line)], line), line))
+  let renamed = pm_copy(&p, stripped, outs, qs, true)
+  pb.kids.push(pm_loop(node, an(clo, line), an(chi, line), renamed))
+  for j in 0..outs.len:
+    pb.kids.push(aasg("=", aidx(ps[j], an(c, line), line), an(qs[j], line), line))
+  pl.kids.push(pb)
+  gb.kids.push(pl)
+  for j in 0..outs.len:
+    var js = anode("exprstmt", line)
+    js.kids.push(pm_call("parmap__join", [an(outs[j], line), an(ps[j], line)], line))
+    gb.kids.push(js)
+  go.kids.push(gb)
+  var rest = anode("block", line)
+  rest.kids.push(pm_loop(node, an(hs, line), an(hi, line), stripped))
+  go.kids.push(rest)
+  eb.kids.push(go)
+  sel.kids.push(eb)
+  outer.push(sel)
+  var pf = anode("block", line)
+  move_nodes(&outer, &pf.kids)
+  # (every node of the parallel form a new id: those made here have none yet)
+  return pm_copy(&p, pf, [], [], false)
 
 fn parse_if(var p: Parser) -> Node:
   let t = advance(&p)
