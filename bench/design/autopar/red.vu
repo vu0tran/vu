@@ -1,0 +1,52 @@
+# usage: red N REPS sum|dot|ssq|heavy   (unordered loops: on Vu's pool when they're worth it, CHANGELOG.md,
+# "Parallel unordered loops"; VU_THREADS=1 runs them in order on one thread, with the same result)
+fn sum8(a: [Float]) -> Float:
+  var s = 0.0
+  unordered for i in 0..a.len:
+    s += a[i]
+  return s
+
+fn dot8(a: [Float], b: [Float]) -> Float:
+  var s = 0.0
+  unordered for i in 0..a.len:
+    s += a[i] * b[i]
+  return s
+
+fn ssq8(a: [Float]) -> Float:
+  var s = 0.0
+  unordered for i in 0..a.len:
+    s += a[i] * a[i]
+  return s
+
+fn heavy8(a: [Float], b: [Float]) -> Float:
+  var s = 0.0
+  unordered for i in 0..a.len:
+    s += sqrt(a[i] * a[i] + 1.0) / (1.0 + b[i] * b[i])
+  return s
+
+fn main(os: Os):
+  let n = arg(1, 1000)
+  let reps = arg(2, 1)
+  let which = arg(3, "sum")
+  var a = [0.0] * n
+  var b = [0.0] * n
+  var x = 88172645463325252
+  for i in 0..n:
+    x = x ^ (x << 13)
+    x = x ^ (x >>> 7)
+    x = x ^ (x << 17)
+    a[i] = float(x >>> 11) / 9007199254740992.0 - 0.5
+    x = x ^ (x << 13)
+    x = x ^ (x >>> 7)
+    x = x ^ (x << 17)
+    b[i] = float(x >>> 11) / 9007199254740992.0 - 0.5
+  var acc = 0.0
+  let t0 = os.clock()
+  for r in 0..reps:
+    a[r % n] += 0.000000001
+    if which == "sum": acc += sum8(a)
+    elif which == "dot": acc += dot8(a, b)
+    elif which == "ssq": acc += ssq8(a)
+    else: acc += heavy8(a, b)
+  eprint("{which} vu {os.clock() - t0:.4} s")
+  print("{acc:.6} {acc}")

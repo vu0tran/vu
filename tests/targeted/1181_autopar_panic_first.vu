@@ -1,0 +1,16 @@
+# attack: a parallel unordered loop (250000 passes of about 15 ns: 62 chunks on the pool) whose passes 230001, 150000, 61447 and 200003 panic, in chunks the threads take in any order: the program stops with pass 61447's panic, the first in order, as the loop in order would, and nothing after it runs (the line after the loop never prints)
+# expect: panic pass 61447 failed
+fn term(i: Int, bad: [Int]) -> Float:
+  for b in bad:
+    if i == b: panic("pass {i} failed")
+  var x = float(i % 1000) * 0.001 + 0.5
+  for k in 0..12:
+    x = x * 0.75 + 0.125
+  return x
+
+fn main():
+  let bad = [230001, 150000, 61447, 200003]
+  var s = 0.0
+  unordered for i in 0..250000:
+    s += term(i, bad)
+  print("not reached {s}")

@@ -1,0 +1,32 @@
+# A var parameter doesn't hide what the rest of the body does: the reason found first used to be the
+# only one kept, so a function that wrote a var parameter and printed was "deterministic, but writes a
+# var parameter", and a parallel unordered loop (autopar) could have called it on threads.
+
+# var: only writes its var parameter
+fn bump(var c: Int):
+  c += 1
+
+# impure: writes its var parameter and prints
+fn bump_loud(var c: Int):
+  c += 1
+  print("bumped")
+
+# impure: writes its var parameter and calls a function that prints
+fn bump_via(var c: Int):
+  bump_loud(&c)
+
+# impure: writes its var parameter and spawns
+fn bump_spawn(var c: Int):
+  c += 1
+  spawn bump_task(c)
+
+# impure: prints
+fn bump_task(n: Int):
+  print("{n}")
+
+fn main():
+  var c = 0
+  bump(&c)
+  bump_loud(&c)
+  bump_via(&c)
+  bump_spawn(&c)

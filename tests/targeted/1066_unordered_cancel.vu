@@ -1,5 +1,5 @@
-# attack: unordered sums with heavy cancellation (magnitudes 2^-30 to 2^30, each value followed by almost its negative, which lands in the next lane): the error against Python's math.fsum stays within the documented bound gamma(n/8 + 11) * sum |x| (gamma(d) = d u / (1 - d u), u = 2^-53), for 100003, 4099 and 77 terms, and every result's bits equal the Python model's. (Split sums are not always closer: at 4099 terms the split error is 4.4e-6 against 6.9e-8 in order, since each value meets its near-negative only in the tree.)
-# expect: output -289.57831323767795 -2490.3396648558332 13.167310032518337 | true true true
+# attack: unordered sums with heavy cancellation (magnitudes 2^-30 to 2^30, each value followed by almost its negative, which lands in the next lane): the error against Python's math.fsum stays within the documented bound gamma(min(n, 4096)/8 + 11 + ceil(log2(chunks))) * sum |x| (gamma(d) = d u / (1 - d u), u = 2^-53; 100003 terms are 25 chunks of 4096), for 100003, 4099 and 77 terms, and every result's bits equal the Python model's. (Split sums are not always closer: at 4099 terms the split error is 4.4e-6 against 6.9e-8 in order, since each value meets its near-negative only in the tree; at 100003 terms 3.1e-6 against 7.8e-7.)
+# expect: output -289.57831621791 -2490.3396648558332 13.167310032518337 | true true true
 fn gen_cancel(n: Int, seed: Int) -> [Float]:
   var xs: [Float] = []
   var x = seed
@@ -25,7 +25,12 @@ fn usum(xs: [Float]) -> Float:
 
 fn within(n: Int, got: Float, exact: Float, sum_abs: Float) -> Bool:
   let u = 1.0 / 9007199254740992.0
-  let d = float(n / 8 + 11)
+  var chunks = (n - 1) / 4096 + 1
+  var levels = 0
+  while chunks > 1:
+    chunks = (chunks + 1) / 2
+    levels += 1
+  let d = float(min(n, 4096) / 8 + 11 + levels)
   return abs(got - exact) <= d * u / (1.0 - d * u) * sum_abs
 
 fn main():

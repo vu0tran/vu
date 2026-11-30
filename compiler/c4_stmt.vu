@@ -214,14 +214,134 @@ fn unordered_sums(g: G, n: Node) -> Node:
       err(g, n.line, "an unordered loop splits sums of Floats and Ints; '" + name + "' is " + tn(ty))
   var m = copy_node(n)
   if ints.len == 0: return m
-  for i in 0..m.kids[1].kids.len:
-    var lane = false
-    if m.kids[1].kids[i].k == "let" and m.kids[1].kids[i].kids.len == 1 and m.kids[1].kids[i].kids[0].k == "un":
-      lane = has_str(ints, m.kids[1].kids[i].kids[0].v)
-    if lane:
-      m.kids[1].kids[i].kids[0].kids[0].k = "int"
-      m.kids[1].kids[i].kids[0].kids[0].ival = 0
+  unord_int_starts(&m.kids[1], ints)
   return m
+
+# (the starts of the chunks' sums too, but not into a nested unordered loop: its partials are its own)
+fn unord_int_starts(var b: Node, ints: [Str]):
+  for i in 0..b.kids.len:
+    if b.kids[i].k == "let" and b.kids[i].kids.len == 1 and b.kids[i].kids[0].k == "un" and has_str(ints, b.kids[i].kids[0].v):
+      b.kids[i].kids[0].kids[0].k = "int"
+      b.kids[i].kids[0].kids[0].ival = 0
+    elif not (b.kids[i].k == "if" and b.kids[i].op == "unordered"):
+      unord_int_starts(&b.kids[i], ints)
+
+# ---- autopar: an unordered loop's chunks (unordered_loop in c1_front.vu) run on the pool when the
+# body can't conflict with anything: it writes only what it declares itself (and its sums), passes &
+# only to those, calls only built-ins without effects and functions autopar_info finds pure (a panic is
+# fine: vu_par_run_auto catches it and the first failing pass in order stops the program, as in order),
+# and names no handle (Fs, Os, Net, Chan, ...). Otherwise, or inside a par loop (the pool is busy with
+# it) or in an OpenMP build, the chunk loop is a plain for: the same chunks in order, the same result.
+# The par loop's own checks (rule 6) still judge the body, so a wrong yes here is a compile error,
+# never a race.
+fn autopar_pick(var g: G, var m: Node):
+  let last = m.kids[1].kids.len - 1
+  if last < 0 or m.kids[1].kids[last].kids.len < 3: return
+  let ne = m.kids[1].kids[last].kids[2].kids.len
+  for i in 0..ne:
+    if m.kids[1].kids[last].kids[2].kids[i].k == "range" and m.kids[1].kids[last].kids[2].kids[i].name.startswith("unordered__c"):
+      let why = autopar_why(g, m.kids[1].kids[last].kids[2].kids[i])
+      if why != "":
+        m.kids[1].kids[last].kids[2].kids[i].is_par = false
+        rep_ap(&g, m.line, "runs in order on one thread: " + why)
+      else: rep_ap(&g, m.line, "its chunks run on threads when the first shows the rest would take over 0.2 ms: its body can't conflict with anything")
+
+# (vu check --checks: a note on the loop the report lists for the unordered loop's line)
+# (a loop nested in a parallel one's body is compiled twice, for one chunk and for the chunks: both
+# notes are said)
+fn rep_ap(var g: G, line: Int, note: Str):
+  if not g.rep_on: return
+  let inner = "inside a par loop"
+  if line in g.ap_notes and g.ap_notes[line] != note:
+    var keep = note + ""
+    if note.endswith(inner): keep = g.ap_notes[line] + ""
+    if keep.endswith(inner) or keep.endswith("runs on threads"): return
+    g.ap_notes[line] = keep + "; in order on one thread inside the chunks of a loop that runs on threads"
+    return
+  g.ap_notes[line] = note + ""
+
+fn autopar_why(g: G, pl: Node) -> Str:
+  if g.par_on: return "inside a par loop"
+  if g.par_omp: return "par loops are OpenMP's here"
+  let body = pl.kids[pl.kids.len - 1]
+  var decls: {Str: Bool} = {}
+  unord_decls(body, &decls)
+  return ap_walk(g, body, decls)
+
+# The variable a place starts from ("?" when it isn't one).
+fn ap_root(e: Node) -> Str:
+  if e.k == "name": return e.name + ""
+  if (e.k == "index" or e.k == "field" or e.k == "slice") and e.kids.len > 0: return ap_root(e.kids[0])
+  return "?"
+
+fn ap_mutating(m: Str) -> Bool:
+  return m == "push" or m == "reserve" or m == "pop" or m == "truncate" or m == "copy_within" or m == "take_str" or m == "sort" or m == "swap" or m == "sift_up" or m == "sift_down" or m == "remove"
+
+fn ap_effect_builtin(n: Str) -> Bool:
+  return n == "print" or n == "write" or n == "eprint" or n == "exit" or n == "args" or n == "arg" or n == "random_bytes" or n == "share" or n == "chan" or n == "memo" or n == "shared_map"
+
+# Why the body e can't run on threads ("" when it can). decls: the names it declares.
+fn ap_walk(g: G, e: Node, decls: {Str: Bool}) -> Str:
+  let k = e.k
+  if k == "spawn" or k == "select" or k == "lambda" or k == "fnstmt": return "it has a " + k
+  if k == "range" and e.is_par and not e.name.startswith("unordered__c"): return "it has a par loop"
+  if k == "field" and e.name == "unique": return "it writes a Shared value"
+  if k == "assign":
+    let r = ap_root(e.kids[0])
+    if not (r in decls) and not r.startswith("unordered__"): return "it writes " + r
+  if k == "ref":
+    let r = ap_root(e.kids[0])
+    if not (r in decls): return "it passes &" + r
+  if (k == "each" or (k == "if" and e.flag2)) and e.flag:
+    let r = ap_root(e.kids[0])
+    if not (r in decls): return "it changes " + r + " in place"
+  if k == "name":
+    if not (e.name in decls) and not e.name.startswith("unordered__"):
+      let v = lookup(g, e.name)
+      if v >= 0:
+        let b = pure_bad_type(g.vars[v].ty, g.ap_held)
+        if b != "": return "it uses " + e.name + " (" + b + ")"
+      elif e.name in g.fns or e.name in g.ap_fns: return "it uses the function " + e.name + " as a value"
+    return ""
+  if k == "call" and e.kids.len > 0:
+    let c = e.kids[0]
+    if c.k == "name":
+      let nm = c.name + ""
+      if nm in decls or lookup(g, nm) >= 0: return "it calls a function value (" + nm + ")"
+      if is_builtin(nm):
+        if ap_effect_builtin(nm): return "it calls " + nm + "()"
+      elif not (nm in g.structs or nm in g.variants):
+        let w = g.ap_fns.get(nm, "not a function it knows")
+        if w != "": return "it calls " + nm + " (" + w + ")"
+      for i in 1..e.kids.len:
+        let w = ap_walk(g, e.kids[i], decls)
+        if w != "": return w
+      return ""
+    if c.k == "field" and c.kids.len > 0:
+      let mn = c.name + ""
+      var cands: [Str] = []
+      if c.name2 != "" and c.name2 in g.ap_fns: cands.push(c.name2 + "")
+      if mn in g.ap_methods:
+        for x in g.ap_methods[mn]: cands.push(x + "")
+      let r = ap_root(c.kids[0])
+      let outside = not (r in decls) and not r.startswith("unordered__")
+      for x in cands:
+        let w = g.ap_fns.get(x, "?")
+        if w != "": return "it calls " + x + " (" + w + ")"
+        if outside and g.ap_varself.get(x, false): return "it changes " + r + " (" + x + ")"
+      if cands.len == 0:
+        if not (is_str_method(mn) or is_float_method(mn) or builtin_method("list", mn) or builtin_method("map", mn)): return "it calls the method " + mn
+        if outside and ap_mutating(mn): return "it changes " + r + " (." + mn + ")"
+      for i in 0..e.kids.len:
+        let w = ap_walk(g, e.kids[i], decls)
+        if w != "": return w
+      # (the receiver, walked as c's kid above: c itself is a field node)
+      return ""
+    return "it calls a function it computes"
+  for x in e.kids:
+    let w = ap_walk(g, x, decls)
+    if w != "": return w
+  return ""
 
 fn stmt(var g: G, n: Node) -> Bool:
   let k = n.k
@@ -234,7 +354,8 @@ fn stmt(var g: G, n: Node) -> Bool:
   if k == "break" or k == "continue": return loop_exit(&g, n, k)
   if k == "if":
     if n.op == "unordered":
-      let m = unordered_sums(g, n)
+      var m = unordered_sums(g, n)
+      if n.name2 == "chunks": autopar_pick(&g, &m)
       return s_if(&g, m)
     return s_if(&g, n)
   if k == "while":
@@ -1246,7 +1367,10 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
   if not n.flag2:
     let c = value(&g, n.kids[0], "Bool")
     let snap = snapshot(g)
-    open(&g, "if (" + c.code + ") {{")
+    # (an unordered loop of one chunk, unordered_loop in c1_front.vu: the branch to lay out first; with
+    # the chunks' code beside it as an equal, clang scheduled spectral-norm's 8 lanes 12% worse)
+    if n.op == "likely": open(&g, "if (__builtin_expect(" + c.code + ", 1)) {{")
+    else: open(&g, "if (" + c.code + ") {{")
     let div = block(&g, n.kids[1], false)
     if not div: ends.push(snapshot(g))
     restore(&g, snap)
@@ -1510,17 +1634,34 @@ fn s_range(var g: G, n: Node) -> Bool:
     var ps: [Str] = []
     var tys: [Str] = []
     var args: [Str] = []
+    var hdrs: [Str] = []
     var seen: {Str: Bool} = {}
     for si in 0..g.scopes.len:
       for v in copy_ints(g.scopes[si].order):
         let c = g.vars[v].cname + ""
+        if c.startswith("env->") and g.lam_envs_ty.len > 0 and g.lam_envs_ty[g.lam_envs_ty.len - 1] != "":
+          # a closure's capture (env->c<i>): the loop's function takes the closure's env pointer
+          if "env" in seen or not has_word(text, "env"): continue
+          seen["env"] = true
+          let ety = g.lam_envs_ty[g.lam_envs_ty.len - 1] + " *"
+          ps.push(ety + "env")
+          tys.push(ety + "")
+          args.push("env")
+          continue
         if c == "" or c in seen or c == cn or not has_word(text, c): continue
         seen[c] = true
         var cty = ct(g, g.vars[v].ty)
         if g.vars[v].ptr: cty = cty + " *"
         # (restrict as in the function around it: distinct Vu variables never share what they point
         # at while one of them changes it)
-        if g.vars[v].ptr: ps.push(cty + "restrict " + c)
+        if g.vars[v].ptr and n.name.startswith("unordered__c") and tkind(g, g.vars[v].ty) == "list":
+          # (a parallel unordered loop's chunks read a list from outside through a copy of its header,
+          # a local: clang's SLP vectorizer kept a dot product's 8 partials in vector registers then,
+          # not through the pointer: 0.057 -> 0.040 s, 823M -> 449M instructions, bench/design/autopar.
+          # The loop can't change the list: in a par loop it is read-only.)
+          ps.push(cty + "restrict " + c + "__p")
+          hdrs.push("    " + ct(g, g.vars[v].ty) + " " + c + "__l = *" + c + "__p; " + cty + "const restrict " + c + " = &" + c + "__l;")
+        elif g.vars[v].ptr: ps.push(cty + "restrict " + c)
         else: ps.push(cty + " " + c)
         tys.push(cty + "")
         args.push(c + "")
@@ -1535,7 +1676,8 @@ fn s_range(var g: G, n: Node) -> Bool:
     ps.push("uint64_t " + lo)
     ps.push("uint64_t " + hi)
     g.sigs.push("static __attribute__((noinline)) void " + wf + "(" + join(ps, ", ") + ")")
-    g.bodies.push(text)
+    if hdrs.len > 0: g.bodies.push(join(hdrs, "\n") + "\n" + text)
+    else: g.bodies.push(text)
     if g.par_omp:
       let nch = tmp(&g)
       let c = tmp(&g)
@@ -1563,7 +1705,11 @@ fn s_range(var g: G, n: Node) -> Bool:
       emit(&g, "void *" + av + "[] = {{" + join(addrs, ", ") + "}};")
       # (par_roots, for the par loops' reach of C calls, reads the block after this line)
       emit(&g, "/* #pragma omp parallel: Vu's pool */")
-      emit(&g, "{{ vu_par_run(" + wf + "_t, " + av + ", " + cnt_of_par + ", (uint64_t)" + ck_of_par + ", VU_PAR_TOPP(" + top_of_par + ")); }}")
+      if n.name.startswith("unordered__c"):
+        # a parallel unordered loop's chunks (autopar): on the pool when they're worth it, each on its
+        # own, a panic caught (vu_par_run_auto)
+        emit(&g, "vu_par_run_auto(" + wf + "_t, " + av + ", " + cnt_of_par + ", VU_PAR_TOPP(" + top_of_par + "));")
+      else: emit(&g, "{{ vu_par_run(" + wf + "_t, " + av + ", " + cnt_of_par + ", (uint64_t)" + ck_of_par + ", VU_PAR_TOPP(" + top_of_par + ")); }}")
     g.lines[par_marks[0]] = "bool " + g.par_ok + " = " + par_check_owned(g, ta, cnt_of_par, step) + ";"
     g.par_owned = {}
     for v in frozen: g.vars[v].frozen.pop()
@@ -1675,14 +1821,20 @@ fn rep_text(g: G, skip: Str) -> Str:
   for r in g.reports:
     let path = file_of(g, r.line).path
     if skip != "" and path.startswith(skip): continue
-    var t = path + ":{lnum(r.line)}: " + r.what + ": "
+    var what = r.what + ""
+    if what.startswith("for unordered__t"): what = "unordered for"   # (the 8 partials' loop: unordered_loop)
+    var t = path + ":{lnum(r.line)}: " + what + ": "
     if r.checks.len == 0: t += "no checks on each pass"
     elif r.checks.len == 1: t += "1 check on each pass"
     else: t += "{r.checks.len} checks on each pass"
     for nt in r.notes: t += "\n    (" + nt + ")"
+    if r.line in g.ap_notes: t += "\n    (" + g.ap_notes[r.line] + ")"
     for i in 0..r.checks.len: t += "\n  line {lnum(r.lines[i])}: " + r.checks[i]
     var key = "{r.line}"
     while key.len < 20: key = "0" + key
+    # (one loop a line: the first finished, which for an unordered loop is its 8 partials' loop, not
+    # the tail, chunk or tree loops the rewrite adds on the same line)
+    if key in texts: continue
     keys.push(key + "")
     texts[key] = t
   var out = ""
@@ -1807,7 +1959,9 @@ fn vscan(e: Node, lv: Str, depth: Int, var s: VScan):
     s.refd[e.kids[0].name] = true
   # (?, else and fail are fine: a copy is generated like any code, and the tried copies refuse them in
   # vf_stmt anyway)
-  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "match" or k == "select" or (k == "range" and e.is_par):
+  # (an unordered loop's chunk loop is a par for, generated with each copy like any loop: refusing it
+  # cost the loop around an unordered loop its hoisted copy, spectral-norm 14% more instructions)
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "match" or k == "select" or (k == "range" and e.is_par and not e.name.startswith("unordered__c")):
     s.bad = true
     return
   if k == "let" or k == "range" or k == "each" or (k == "if" and e.flag2): s.decl[e.name] = true

@@ -1,0 +1,81 @@
+# attack: bodies the compiler must find can't conflict with anything, though they touch outside values in many ways: an own parameter given an outside Str (copied), a function on an outside list's struct element, a borrowed optional, a match on an outside enum, an interface value's method, Float methods, map lookups (in, [], get) with keys built in the body, a local struct changed through a var function and a var method, sorted() of an outside list and a local list sorted: each loop compiles as a parallel one (vu check --checks says so), runs on the pool where the time says so, and gives the exact sums (every term an integer or a quarter, so any order gives the same bits)
+# expect: output 300000 5000250000 6250812500 16663749260 5000150000 55
+type Pt:
+  x: Float
+  y: Float
+
+type Shape:
+  Circle(r: Float)
+  Sq(s: Float)
+
+interface Area:
+  fn area(s: Self) -> Float
+
+type Disk:
+  r: Float
+
+impl Area for Disk:
+  fn area(k: Disk) -> Float:
+    return 3.0 * k.r * k.r
+
+fn take(own s: Str) -> Int:
+  return s.len
+
+fn width(p: Pt) -> Float:
+  return p.x
+
+fn grow(var p: Pt):
+  p.x += 1.0
+
+fn main():
+  let n = 100000
+  var xs: [Float] = []
+  var names: [Str] = []
+  var pts: [Pt] = []
+  var m: {Str: Int} = {}
+  for i in 0..n:
+    xs.push(float(i))
+    names.push("k{i % 50}")
+    pts.push(Pt(float(i), 1.0))
+    m["k{i % 50}"] = i
+  let opt: Pt? = Pt(2.0, 3.0)
+  let sh = Circle(2.0)
+  let d: Area = Disk(1.5)
+  let label = "abc"
+  # 1 an own parameter given an outside Str (copied)
+  var a = 0
+  unordered for i in 0..n:
+    a += take(label)
+  # 2 a struct method on an outside list element (UFCS), a borrowed binding
+  var b = 0.0
+  unordered for i in 0..n:
+    b += pts[i].width()
+    if o = opt: b += o.y
+  # 3 match on an outside enum, an interface method, Float methods
+  var c = 0.0
+  unordered for i in 0..n:
+    match sh:
+      Circle(r): c += r
+      Sq(s): c += s
+    c += d.area() + xs[i].floor() + xs[i].ceil() * 0.25
+  # 4 a map lookup with a Str key built in the body, in, get
+  var e = 0
+  unordered for i in 0..n:
+    let k = "k{i % 60}"
+    if k in m: e += m[k]
+    e += m.get(k, 0)
+  # 5 a local struct changed through a var function and a var method
+  var f = 0.0
+  unordered for i in 0..n:
+    var p = Pt(xs[i], 0.0)
+    grow(&p)
+    p.grow()
+    f += p.x
+  # 6 sorted() of an outside list (a copy), a local list sorted
+  var g = 0.0
+  unordered for i in 0..10:
+    let ys = sorted(xs)
+    var zs = [3.0, 1.0, 2.0]
+    zs.sort()
+    g += ys[i] + zs[0]
+  print("{a} {b} {c} {e} {f} {g}")

@@ -90,7 +90,8 @@ With K = 8, for a loop of n passes and a sum s:
   against gamma(n) in order. It is a bound, not a promise of more accuracy: in
   `tests/targeted/1066` (each term followed by almost its negative, so the pair meets only in the
   tree) the split sum of 4099 terms is further from math.fsum than the in-order one (4.4e-6 against
-  6.9e-8), and closer at 100,003 terms (8.7e-8 against 7.8e-7).
+  6.9e-8). (At 100,003 terms it was closer, 8.7e-8 against 7.8e-7, before loops past 4096 passes
+  were cut into chunks; now 3.1e-6: see Threads, below.)
 - **Int sums** are split too (a counter next to a Float sum is common). Int addition is associative,
   so the result is exact either way; checked overflow is not: a partial can overflow where the running
   sum doesn't (MAX, -1, ..., 1 in lane 4: `tests/targeted/1073`) or the other way round. The
@@ -121,19 +122,53 @@ it, 0.53 s without, the same as the hand-written C). The lane copies keep Int ar
   -0.0 against 0.0. Worth defining as "the same fixed tree" rather than promising the in-order answer.
 - **`unordered for x in xs`.** A rewrite to an index loop over a list variable; refused for now
   (`tests/targeted/1070`).
-- **Threads** (`par unordered for`, or a build flag): split the range into a fixed number of chunks
-  (say 64, independent of the thread count), each reduced with the 8 lanes, the chunk results combined
-  in a fixed tree. The result then depends on neither the thread count nor the scheduling. Today
-  `par for` over rows with an unordered sum inside each row already uses every core
-  (spectral-norm below).
 - **`break`/`continue`.** `continue` could be allowed (a pass that skips adds nothing); `break`
   needs a rule for the half-finished block.
 
+## Threads (branch idea-auto-par)
+
+Built, without a keyword: an unordered loop whose body can't conflict with anything runs its chunks
+on Vu's pool by itself (SPEC.md, "Unordered sums"; CHANGELOG.md, "Parallel unordered loops").
+
+- **Chunks of a fixed size, not a fixed count.** The range is cut into chunks of 4096 passes, each
+  reduced with the 8 lanes (chunk 0's lane 0 starting at the sum, everything else at -0.0), and the
+  chunk results are added in a tree of adjacent pairs, level by level. A fixed count (64 chunks) was the
+  first design; a fixed size was chosen instead because a loop of at most 4096 passes then keeps the
+  exact semantics it had (one chunk: the 8 lanes), so the existing tests and every short loop are
+  unchanged, and because the pool needs enough chunks to balance at any size. The result depends
+  only on n: the same for 1 thread or 10, and the same when the body has effects and the chunks run
+  in order. The error bound gains the tree's levels and loses the long lanes:
+  gamma(min(n, 4096)/8 + 11 + ceil(log2(chunks))) * sum |x|.
+- **Which loops.** The compiler (autopar in `compiler/c4_stmt.vu`) reads the chunk loop's body: it
+  must write only names it declares (and the generated partials), pass `&` only to those, call only
+  effect-free built-ins and functions `autopar_info` (c5_build.vu, from `vu check --pure`) finds pure,
+  pure but may panic, or writing a var parameter, and name no handle. The rewrite already has the
+  chunk loop as a `par for` over chunk indexes; a body that fails is turned back into a plain `for`.
+  The `par for` rules (rule 6) still check the loop that stays a `par for`, so a mistake in autopar
+  would be a compile error, not a race.
+- **When.** The first chunk runs on the caller's thread and is timed; the pool is woken only if the
+  remaining chunks would take more than 0.2 ms at that rate (VU_AP_WAKE). Waking 9 threads and
+  waiting for them cost about 40 us a loop on the loaded M1 Max, and the measured break-even was
+  100-200 us of work. A compile-time threshold from the body's size was tried first and mispredicted
+  by 10x either way (a call with a small loop counted as cheap, a vectorized sum as dear).
+- **Panics.** Each chunk on the pool runs under a sigsetjmp (`vu_ap_jmp`, checked first by
+  `vu_report`); the first failing chunk index is kept, the caller waits only for the chunks before it
+  and runs it again uncaught, so the program stops as the loop in order would, with the same message
+  and backtrace. A worker's stack overflow parks the worker forever (it can't safely jump out of the
+  handler: the fault may be inside malloc) and the caller reruns that chunk the same way; pool threads
+  now have main's 256 MB of stack so that a pass that fits in order fits on the pool.
+- **Cost outside the pool.** A program with such a loop is a threaded program (-pthread, VU_PAR, the
+  runtime's per-thread state in TLS), as one with `par for` is. The chunk path costs a list of
+  partial results per loop of more than 4096 passes; at 4104 to 32768 passes it measured 0.25 s
+  against 0.26 s for main's single 8-lane loop (2.1-2.3 G instructions against 3.5 G: the chunk's
+  function, with restrict parameters, compiles tighter).
+
 ## Caveats
 
-- The rewrite copies the body 9 times (8 lanes and the tail); an unordered loop nested in another
-  copies 81 times. The C compiler copes with small bodies; a big one costs compile time.
-- `vu check --checks` lists an unordered loop twice (its main loop and its tail).
+- The rewrite copies the body 18 times (8 lanes and the tail, once for a loop of one chunk and once
+  for the chunks); an unordered loop nested in another copies 324 times. The C compiler copes with
+  small bodies; a big one costs compile time.
+- `vu check --checks` lists an unordered loop once (its 8 lanes' loop), with a note on threads.
 - Numbers are from Apple M1 Max only (NEON, 2 doubles a vector). On AVX2 (4 a vector) 8 partials are 2
   vectors, fewer chains than the 2 FMA ports x 4 cycles could take, so the gain may be smaller there
   than here; not measured.

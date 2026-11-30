@@ -147,6 +147,11 @@ type Bw:
 type G:
   ctx: Ctx
   unord_lanes: Bool = false   # proving ranges for the lane copies of an unordered loop (unordered_loop in c1_front.vu)
+  ap_fns: {Str: Str} = {}      # autopar (c4_stmt.vu): why each function can't run in a parallel unordered loop ("" when it can)
+  ap_varself: {Str: Bool} = {}  # functions and Type.method whose first parameter is var
+  ap_methods: {Str: [Str]} = {} # method name -> every Type.method of that name
+  ap_held: {Str: Str} = {}      # types holding a handle (pure_bad_type)
+  ap_notes: {Int: Str} = {}     # vu check --checks: whether the unordered loop on a line runs on threads, and why not
   bits_ok: {Int: Bool} = {}   # var xs = [b] * n whose name the rest of its block only indexes (bits_scan)
   rgn_ok: {Int: Bool} = {}   # lets whose name the rest of their block only reads (rgn_reads)
   boxret: Str = ""   # compiling a function's boxing copy (box_variants): its node type's box name
@@ -240,6 +245,7 @@ type G:
   lam_drops: {Int: Str} = {} # n -> its env's drop function (own closures)
   lam_caps: {Int: [Int]} = {} # closure node id -> the variables a borrowing closure points to
   lam_names: [Str] = []     # the nested functions being generated, innermost last ("" for a closure)
+  lam_envs_ty: [Str] = []   # their captures' C struct (vu_env<n>), innermost last ("" for none)
   thunks: [Str] = []        # named functions used as values: each gets vu_th_<name>
   # closure specialization (kspec, in c3b_calls.vu): copies of a function for the C functions known to
   # be passed to its read-only function parameters

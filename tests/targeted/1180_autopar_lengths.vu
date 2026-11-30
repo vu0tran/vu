@@ -1,0 +1,24 @@
+# attack: unordered loops cut into chunks of 4096 passes, some run on the pool (a pass costs about 15 ns, so from about 4 chunks the first chunk's time says the rest is worth waking the pool for): lengths 0, 1, 4095, 4096, 4097 (one chunk, then two: the second of one pass), 8192, 8193, 40961 from -3000 (negative counters), 100003 from 5 and 250001, each with a Float sum started at 0.25, a Float sum -= in a branch started at -1.5 and an Int counter: every Float result's bits equal the Python model of the chunk rule (8 partials a chunk, chunk 0 starting at the sum, a tree of adjacent pairs), whatever the thread count, and the Int counter is exact
+# expect: output 0.25 -1.5 7 | 0.25510204081632654 -1.5025510204081634 7 | 15.301585143929278 -4.008794454532821 8197 | 15.3058121124456 -4.010907938790982 8197 | 15.310004120193886 -4.010907938790982 8198 | 30.346849652543334 -6.517085147134848 16388 | 30.350413609301 -6.517085147134848 16390 | 201.44973776302777 -35.04451954933915 69927 | 367.4868118605144 -62.704994463849594 200010 | 918.3614710132779 -154.5194778406123 500007
+fn term(i: Int) -> Float:
+  var x = float(i % 1000) * 0.001 + 0.5
+  for k in 0..12:
+    x = x * 0.75 + 0.125
+  return x / float(i % 97 + 98)
+
+fn run(lo: Int, n: Int) -> Str:
+  var s = 0.25
+  var d = -1.5
+  var c = 7
+  unordered for i in lo..lo + n:
+    let t = term(i)
+    s += t
+    if i % 3 == 0: d -= t * 0.5
+    c += i % 5
+  return "{s} {d} {c}"
+
+fn main():
+  let cases = [[0, 0], [0, 1], [0, 4095], [0, 4096], [0, 4097], [0, 8192], [0, 8193], [-3000, 40961], [5, 100003], [0, 250001]]
+  var out: [Str] = []
+  for cs in cases: out.push(run(cs[0], cs[1]))
+  print(" | ".join(out))

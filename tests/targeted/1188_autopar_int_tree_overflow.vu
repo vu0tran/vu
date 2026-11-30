@@ -1,0 +1,17 @@
+# attack: an Int sum whose chunks (4096 passes each, 2^50 or -2^50 a pass) total -2^62, -2^62 + 5, 2^62 and 2^62: in order the running sum stays within an Int (it falls to -2^63 + 5 and comes back to 5), but the fixed tree adds chunks 2 and 3 first, which overflows; that add is checked like any other (SPEC.md: a partial can overflow where the running sum wouldn't), so the program stops with an overflow at the loop's line, on threads or not, instead of wrapping
+# expect: panic integer overflow
+fn term(i: Int) -> Int:
+  let c = i / 4096
+  var v = 1125899906842624
+  if c < 2: v = 0 - v
+  if i == 4096: v += 5
+  var x = 0
+  for k in 0..40:
+    x = (x * 3 + k) % 1000
+  return v + x - x
+
+fn main():
+  var s = 0
+  unordered for i in 0..16384:
+    s += term(i)
+  print("not reached {s}")

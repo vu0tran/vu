@@ -2120,6 +2120,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   g.ety_on = (soa and soa_any(items)) or check_report == "on"
   g.par_omp = par_omp
   memo_setup(&g, memo)
+  autopar_info(&g, items)
   collect(&g, items)
   var csrc = build(&g, items)
   # lists of plain structs kept as a list per field (c4b_soa.vu): the program as written has passed
@@ -2139,6 +2140,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       g2.file_caps = copy_strs(g.file_caps)
       if not versions: g2.vdepth = 1000
       memo_setup(&g2, memo)
+      autopar_info(&g2, items2)
       collect(&g2, items2)
       csrc = build(&g2, items2)
       swap(&g, &g2)
@@ -2411,7 +2413,10 @@ fn pure_one(f: Node, held: {Str: Str}, methods: {Str: [Str]}, var callees: [Str]
     if b == "fn": fparams[pa.name] = true
     elif b != "" and (w == "" or w.startswith("has var")): w = "takes " + b
     if w == "" and pa.flag: w = "has var parameter " + pa.name
-  pure_walk(f.kids[1], methods, fparams, &w, &callees)
+  # (what the body does counts over a var parameter: a function that writes one and prints is impure)
+  var ww = ""
+  pure_walk(f.kids[1], methods, fparams, &ww, &callees)
+  if ww != "" and (w == "" or w.startswith("has var")): w = ww
   # eprint then exit (a compile error's report) or panic: the call may end the program with a message,
   # deterministically. eprint without exit is output.
   if w == "" and "(eprint)" in callees and not ("(exit)" in callees): w = "uses eprint()"
@@ -2499,6 +2504,81 @@ fn pure_why(items: [Node], local: Bool) -> {Str: Str}:
   var res: {Str: Str} = {}
   for i in 0..names.len: res[names[i]] = why[i] + ""
   return res
+
+# ---- autopar (c4_stmt.vu): which functions a parallel unordered loop's body may call. Those pure_why
+# finds pure, deterministic but writing a var parameter (the call's & arguments are judged where it
+# is), or aborting only by a panic (which the pool catches: SPEC.md, "Unordered sums"); not one that
+# can reach exit or eprint, whose effect a later pass's panic wouldn't undo.
+fn autopar_info(var g: G, items: [Node]):
+  let pw = pure_why(items, false)
+  var held: {Str: Str} = {}
+  var tdefs: {Str: [Str]} = {}
+  for it in items:
+    if it.k == "type" or it.k == "enum":
+      var ts: [Str] = []
+      for i in 0..it.kids.len: pure_types_of(it.kids[i], &ts)
+      tdefs[it.name] = ts
+  var changed = true
+  while changed:
+    changed = false
+    for tn, ts in tdefs:
+      if tn in held: continue
+      for t in ts:
+        let b = pure_bad_type(t, held)
+        if b != "":
+          held[tn] = b
+          changed = true
+          break
+  var methods: {Str: [Str]} = {}
+  for it in items:
+    if it.k == "impl":
+      for m in it.kids:
+        if m.k == "fn" and m.kids.len >= 2:
+          if not (m.name in methods): methods[m.name] = []
+          methods[m.name].push(it.ty + "." + m.name)
+  var names: [Str] = []
+  var idx: {Str: Int} = {}
+  var calls: [[Str]] = []
+  var exits: [Bool] = []
+  for it in items:
+    if it.k == "fn" and it.op != "extern" and it.op != "sig" and it.kids.len >= 2 and it.v != "(library)":
+      var cs: [Str] = []
+      pure_one(it, held, methods, &cs)
+      idx[it.name] = names.len
+      names.push(it.name + "")
+      exits.push("(exit)" in cs or "(eprint)" in cs)
+      calls.push(cs)
+      g.ap_varself[it.name] = it.kids[0].kids.len > 0 and it.kids[0].kids[0].flag
+    elif it.k == "impl":
+      for m in it.kids:
+        if m.k != "fn" or m.kids.len < 2: continue
+        var cs: [Str] = []
+        pure_one(m, held, methods, &cs)
+        let key = it.ty + "." + m.name
+        idx[key] = names.len
+        names.push(key)
+        exits.push("(exit)" in cs or "(eprint)" in cs)
+        calls.push(cs)
+        g.ap_varself[key] = m.kids[0].kids.len > 0 and m.kids[0].kids[0].flag
+  changed = true
+  while changed:
+    changed = false
+    for i in 0..names.len:
+      if exits[i]: continue
+      for c in calls[i]:
+        if c in idx and exits[idx[c]]:
+          exits[i] = true
+          changed = true
+          break
+  for i in 0..names.len:
+    let w = pw.get(names[i], "?")
+    if exits[i]: g.ap_fns[names[i]] = "can exit"
+    elif w == "" or w.startswith("has var") or w.startswith("aborts"): g.ap_fns[names[i]] = ""
+    else: g.ap_fns[names[i]] = w + ""
+  for it in items:
+    if (it.k == "type" or it.k == "enum") and not (it.name in g.ap_fns): g.ap_fns[it.name] = ""
+  swap(&g.ap_methods, &methods)
+  swap(&g.ap_held, &held)
 
 fn pure_text(items: [Node], files: [Ctx], stdd: Str, verbose: Bool) -> Str:
   let pw = pure_why(items, false)

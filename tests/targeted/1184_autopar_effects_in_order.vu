@@ -1,0 +1,64 @@
+# attack: unordered loops of 40000 heavy passes (worth threads by time) whose bodies have effects, each of which must keep the loop on one thread with its passes in order: a print, a call of a function that prints, a variable from outside assigned (last = i), a push to a list from outside, &cnt to a var parameter, a method with a var receiver on a struct from outside, eprint, and a call through a function value; the printed lines, last, the list and the counters are exactly the in-order ones, and every sum's bits equal the Python model's chunk rule (the same chunks, run in order)
+# expect: output at 0 | at 20000 | noisy 7 | noisy 39998 | 39999 [5, 10005, 20005, 30005] 1200 3334 | 146.92264506542296 146.92264506542296 146.92264506542296 146.92264506542296 146.92264506542296 146.92264506542296 146.92264506542296 146.92264506542296
+type Tally:
+  n: Int
+
+fn add(var t: Tally, k: Int):
+  t.n += k
+
+fn bump(var c: Int):
+  c += 3
+
+fn noisy(i: Int) -> Float:
+  if i == 7 or i == 39998: write("noisy {i} | ")
+  return 0.0
+
+fn term(i: Int) -> Float:
+  var x = float(i % 1000) * 0.001 + 0.5
+  for k in 0..12:
+    x = x * 0.75 + 0.125
+  return x / float(i % 97 + 98)
+
+fn twice(f: fn(Int) -> Float, i: Int) -> Float:
+  return f(i)
+
+fn main():
+  let n = 40000
+  var out: [Str] = []
+  var s1 = 0.0
+  unordered for i in 0..n:
+    s1 += term(i)
+    if i % 20000 == 0: write("at {i} | ")
+  var s2 = 0.0
+  unordered for i in 0..n:
+    s2 += term(i) + noisy(i)
+  var last = -1
+  var s3 = 0.0
+  unordered for i in 0..n:
+    s3 += term(i)
+    last = i
+  var log: [Int] = []
+  var s4 = 0.0
+  unordered for i in 0..n:
+    s4 += term(i)
+    if i % 10000 == 5: log.push(i)
+  var cnt = 0
+  var s5 = 0.0
+  unordered for i in 0..n:
+    s5 += term(i)
+    if i % 100 == 0: bump(&cnt)
+  var t = Tally(0)
+  var s6 = 0.0
+  unordered for i in 0..n:
+    s6 += term(i)
+    if i % 12 == 0: t.add(1)
+  var s7 = 0.0
+  unordered for i in 0..n:
+    s7 += term(i)
+    if i == 3: eprint("to stderr")
+  var s8 = 0.0
+  unordered for i in 0..n:
+    s8 += twice(term, i)
+  var ls: [Str] = []
+  for v in log: ls.push("{v}")
+  print("{last} [" + ", ".join(ls) + "] {cnt} {t.n} | {s1} {s2} {s3} {s4} {s5} {s6} {s7} {s8}")

@@ -5458,3 +5458,157 @@ The prefetch tests were renumbered 1082-1086 (main took 1064-1081); one of them 
 nested loop isn't fetched ahead. All 1003 targeted tests passed (`run_quick.sh ""`) after the tree
 change; 121 map/dense/prefetch/tree/json tests after the rebuild change; try.sh (ASan/UBSan, C
 audit) on every new test. Not measured on Linux.
+
+## Parallel unordered loops (branch idea-auto-par)
+
+An `unordered for` whose body can't conflict with anything now runs on Vu's thread pool by itself,
+without `par`, with a result that doesn't depend on the threads. Rust needs rayon and an explicit
+`par_iter()` for this, and rayon's sum isn't the same from one run to the next.
+
+**The rule (SPEC.md, "Unordered sums").** The passes are cut into chunks of 4096 (fixed by the
+language, not by the thread count). Each chunk is summed by the 8-partial rule (partial 0 of chunk 0
+starts at the sum's value, every other partial at -0.0), and the chunks' results are added in a tree
+of adjacent pairs, level by level, an odd one out moving up a level as it is. A loop of at most 4096
+passes is one chunk, so its result is exactly what it was; a longer one's last bits change (the
+error bound becomes gamma(min(n, 4096)/8 + 11 + ceil(log2(chunks))) * sum |x|), and the result is
+then the same for 1 thread or 10, and the same when the body has effects and the chunks run in order.
+targeted/1066's 100,003-term sum changed (-289.57831323767795 to -289.57831621791), its expected
+value recomputed with the Python model of the new rule.
+
+**How.** The parser's rewrite (`unordered_loop`, c1_front.vu) now emits both shapes: the 8 partials
+for one chunk, and for more a `par for` over chunk indexes whose body is the 8 partials over one
+chunk, writing the chunk's result into a list, then the tree. The checker (`autopar` in c4_stmt.vu)
+keeps that `par for` only when the body writes nothing it doesn't declare (and its sums), passes `&`
+only to its own variables, calls only effect-free built-ins and functions `autopar_info` (c5_build.vu,
+from `vu check --pure`) finds pure, pure but may panic, or writing a var parameter, never one that
+can reach `exit` or `eprint`, and names no handle; otherwise it becomes a plain `for` over the same
+chunks. The `par for` checks (rule 6) still judge what stays parallel, so a mistake in autopar would
+be a compile error, not a race. Inside a `par for` (the pool is busy with it), in an OpenMP build,
+in an exported function (a panic must go back to the caller), in a task while another loop has the
+pool, the chunks run in order. `vu check --checks` says which loops can run on threads and why the
+others can't ("runs in order on one thread: it calls print()", "it writes last", "it passes &cnt").
+
+**Only when it pays.** The first chunk runs on the caller's thread, timed (clock_gettime_nsec_np on
+macOS, CLOCK_MONOTONIC elsewhere); the pool is woken only if the other chunks would take more than
+0.2 ms at that rate (VU_AP_WAKE, in ns, VU_CDEFS to change it). A first version decided at compile
+time from the size of the body (a pass of N nodes, a call counting 8) and mispredicted by 10x either
+way: a call with an 8-step loop inside counted as cheap, a vectorized one-term sum as dear. Measured
+on the loaded M1 Max (load 9-12, median of 5, the pool always on against never, bench threshold
+kernels th.vu, not kept): waking 9 threads and waiting for them cost about 40 us a loop; a one-term
+sum broke even near 1M passes (130 us of work), a 13-operation body near 250K (180 us), a call with
+a small loop near 32K (80 us). With the timed first chunk the default build followed the better of
+the two everywhere measured, within noise (one-term sums of 262K to 4M passes, 13 operations at 32K
+to 524K, the call at 8K to 131K), the worst miss 0.69 s against 0.62 s at 131K passes of 13 operations.
+
+**Panics.** A chunk on the pool runs under a sigsetjmp (`vu_ap_jmp`, which `vu_report` checks first);
+a panic notes the chunk as failed if it's the first so far. The caller waits only for the chunks
+before the first failed one (later ones are skipped, and one still running isn't waited for: a pass
+that would run for hours after a failing one doesn't hold the program up) and then runs the failed
+chunk again on its own thread, uncaught: the body is pure, so the program stops with the panic,
+message and backtrace the loop in order gives. A worker whose stack overflows is parked forever (it
+can't jump out of the signal handler safely: the fault may be inside malloc) and its chunk is run
+again the same way; pool threads now get main's 256 MB of stack (they had 64 MB), so a pass that fits
+in order fits there. Should the run again pass (a pool thread's own stack), the rest of the chunks run
+in order on the caller and the pool is retired (`vu_par_broken`: later par loops run in order).
+
+**Found on the way, fixed (they were in main):**
+
+- `par for` inside a nested function that reads a captured variable didn't compile: the loop's C
+  function was declared with a parameter named `env->c0`. It now takes the closure's env pointer
+  (targeted/1187).
+- `vu check --pure` let a var parameter hide everything else a function did: `fn f(var c: Int):
+  c += 1; print("x")` was "deterministic, but writes a var parameter" (and autopar would have called
+  it on threads). The body's own reason now counts (tests/pure/03_var_and_effects.vu).
+- `vu check --checks` printed the last of several loops on one line once for each of them (an
+  unordered loop showed its tail loop's checks twice). Each line's loop is now listed once, the first
+  one finished (for an unordered loop, its 8 partials' loop, named "unordered for").
+
+**Costs found by measuring, and fixed.** With the sum itself as partial 0, clang's SLP vectorizer
+paired a dot product's lanes badly in a bigger function (4096-pass dot 0.0289 s, 529M instructions,
+against main's 0.0240 s, 425M): partial 0 is now a local of its own like the others (0.0240 s, 375M).
+The chunks' function read the lists through pointers and clang kept only 6 of the 8 partials in
+vector registers (100K-pass dot 0.057 s, 823M instructions, against 0.039 s): it now reads a local copy
+of each list's header (0.040 s, 449M). The `par for` inside every unordered loop made the loop around it
+lose its hoisted copy (vscan refused any par loop: matrix-vector 2.56G instructions against 2.24G);
+an unordered loop's chunk loop is now allowed (2.25G).
+
+**Measured** (Apple M1 Max, 10 cores: 8 performance and 2 efficiency; machine load 1.3 to 2.5 during
+these runs, from other sessions; median of 5 alternated runs; kernels timed by the programs
+themselves, instructions retired for the whole run from /usr/bin/time -l; Vu clang -O3 -mcpu=native,
+Rust -C opt-level=3 -C target-cpu=native -C codegen-units=1; rayon 1.5.3 built from the local cargo
+cache, nothing downloaded; bench/design/autopar/run.sh). "main" is origin/main's compiler (the same
+`unordered for`, on one thread); Vu's outputs are the same bits with 10 threads and with
+VU_THREADS=1, every run; rayon's last digits changed between runs in every row (VARIES):
+
+| kernel | main | auto-par | auto-par, 1 thread | Rust in order | rayon | vs main | vs Rust | vs rayon |
+|---|---|---|---|---|---|---|---|---|
+| sum, 10M x 20 | 0.0261 s | 0.0165 | 0.0263 | 0.1875 | 0.0248 | 1.58x | 11.4x | 1.50x |
+| dot, 10M x 20 | 0.0519 | 0.0295 | 0.0516 | 0.1884 | 0.0299 | 1.76x | 6.4x | 1.01x |
+| sum of squares, 10M x 20 | 0.0262 | 0.0166 | 0.0265 | 0.1877 | 0.0247 | 1.58x | 11.3x | 1.49x |
+| sqrt and divide, 10M x 20 | 0.1169 | 0.0340 | 0.1175 | 0.1951 | 0.0335 | 3.44x | 5.7x | 0.99x |
+| sum, 1M x 200 | 0.0251 | 0.0235 | 0.0238 | 0.1874 | 0.0405 | 1.07x | 8.0x | 1.72x |
+| dot, 1M x 200 | 0.0493 | 0.0320 | 0.0490 | 0.1865 | 0.0401 | 1.54x | 5.8x | 1.25x |
+| sum of squares, 1M x 200 | 0.0240 | 0.0241 | 0.0239 | 0.1864 | 0.0385 | 1.00x | 7.7x | 1.60x |
+| sqrt and divide, 1M x 200 | 0.1158 | 0.0342 | 0.1160 | 0.1909 | 0.0420 | 3.39x | 5.6x | 1.23x |
+| sum, 100K x 2000 | 0.0234 | 0.0225 | 0.0224 | 0.1862 | 0.1772 | 1.04x | 8.3x | 7.9x |
+| dot, 100K x 2000 | 0.0375 | 0.0382 | 0.0382 | 0.1864 | 0.1829 | 0.98x | 4.9x | 4.8x |
+| sqrt and divide, 100K x 2000 | 0.1122 | 0.1131 | 0.1130 | 0.1891 | 0.1881 | 0.99x | 1.7x | 1.7x |
+
+Instructions retired (whole runs, G): sum 10M 0.461 main, 0.485 auto-par, 0.649 Rust, 0.698 rayon;
+dot 10M 0.660, 0.711, 0.802, 0.865; sqrt and divide 10M 1.674, 1.704, 1.291, 1.362; sum 100K x 2000
+0.215, 0.223, 0.417, 3.142 (rayon's splitting of a 100K sum costs it 7x the instructions). A 1M-pass
+sum (0.13 ms) and sum of squares stay on one thread by the 0.2 ms rule; at 100K passes every kernel
+does, and costs what main's did (0.98x to 1.04x). The memory-bound sums gain 1.6x: 10 threads share
+the memory bandwidth one thread nearly uses; sqrt-and-divide, bound by the arithmetic, gains 3.4x
+(short of 10x; 2 of the 10 cores are efficiency cores; not broken down further).
+
+| whole programs | main | auto-par | Rust |
+|---|---|---|---|
+| spectral-norm 5500, one thread (unordered rows of 5500: 2 chunks, in order) | 0.524 s, 10.40 G | 0.576 s, 12.50 G | 1.154 s, 13.33 G |
+| spectral-norm 8000, par for rows (each row in order) | 0.146 s, 21.48 G | 0.160 s, 25.48 G | 0.403 s (10 threads), 28.23 G |
+| matrix-vector 2000 x 2000 x 300 (rows of 2000: one chunk) | 0.194 s, 2.24 G | 0.196 s, 2.25 G | 1.070 s, 3.39 G |
+
+**Not fixed: spectral-norm is 10% slower (20% more instructions) than with main**, at 4096 passes a
+row too (6.57 G against 5.77 G: one chunk, so the chunks' code never runs). The C of its 8 partials'
+loop is the same as main's apart from the code around it, and stripping the chunks' branch out of
+the C (`if (1)`) changes nothing; what differs is clang's code for the loop: main's divides
+`(i + j) * (i + j + 1) / 2` as an unsigned shift, knowing it isn't negative, and this branch's as a
+signed one (74 instructions per 8 passes against 66). Not found why clang loses that fact here.
+
+Attack rounds:
+
+1. Lengths and boundaries (1180: 0, 1, 4095, 4096, 4097, 8192, 8193, 40961 from -3000, 100003, 250001
+   passes, two Float sums and an Int counter), panics (1181: four failing passes in different chunks,
+   the first in order wins; 1182: a pass that would run for hours after the failing one; 1183: a
+   stack overflow in a later chunk), bodies with effects (1184: print, a printing callee, `last = i`,
+   a push, `&cnt`, a var receiver, eprint, a function value: all in order, output exact), nesting
+   (1185: inside par for rows, a par for in a callee, unordered in unordered, a task beside main),
+   six tasks at once (1186), closures (1187), the chunks' tree overflowing an Int sum where the running
+   sum wouldn't (1188), division by zero before an overflow and an index out of bounds (1189). Every
+   Float result's bits equal a Python model of the chunk rule. Found: **a hang** (1183, in a debug
+   build): when the caller's own chunk overflowed its stack, `vu_report` jumped out of the signal
+   handler to the chunk's catch, leaving SIGSEGV blocked, and the next overflow spun forever; the
+   handler now never jumps (a worker parks, the caller reports). **par for in a nested function**
+   (1187's first draft: the compile error above, in main too). And the --pure masking above, while
+   designing which functions may run on threads.
+2. Speed (red.vu, sn.vu, mv.vu against main): the three costs above (lane 0, list headers, the lost
+   hoisted copy), fixed; the spectral-norm one remains.
+3. Bodies that read outside values every way the checker must allow (1190: an own parameter given an
+   outside Str, a struct function on an outside element, a borrowed optional, a match on an outside
+   enum, an interface value's method, Float methods, map lookups with keys built in the body, a local
+   struct changed through var functions, sorted() of an outside list). Found: Float methods
+   (`x.floor()`) kept a loop on one thread ("it calls the method floor"), too cautious; now allowed.
+4. Many chunks (1191: 489, 301 and 1025 chunks, an odd one out on many levels, a start of 1e16), an
+   exported function in a --lib build whose loop panics (caught, returned as its error, and the next
+   call works), `--memo-force term` on 1180, an OpenMP build (VU_PAR_OMP=1: in order, the same
+   output): found nothing.
+
+All 12 new tests pass run_targeted (ASan/UBSan with malloc and with Vu's pools) and tests/try.sh (ASan,
+same output, no C warnings); all of them and the changed unordered tests (1064-1067, 1073-1075) pass
+under ThreadSanitizer (`CC=clang vu build --tsan`) with all threads and with 2, exit codes checked,
+except 1183, which TSan kills on macOS as it does the existing stack-overflow tests (348). run_mt.sh
+and run_targeted.sh now include unordered loops in their TSan runs. The C main's compiler and this
+one emit for the 620 targeted tests and examples without an unordered loop differs only in the
+runtime's text (one identical diff for all). Not measured on Linux or x86; wasm builds not tried
+(no zig here). Memory: a loop of n passes keeps n/4096 partial results a sum (and n/4096 bytes on the
+pool): 2 GB for a loop of 2^40 passes.

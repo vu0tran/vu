@@ -56,8 +56,9 @@ one() {
           if [ "$pgot" = "$want" ] && [ $prc -eq 0 ] && [ "$(grep -c 'ERROR\|runtime error' "$work/perr")" -eq 0 ]; then why="$why (malloc and pool)"
           else ok=0; why="POOL MODE: exit $prc, output [$pgot], $(grep -m1 'ERROR\|runtime error' "$work/perr" | cut -c1-120)$(where "$work/perr")"; fi
         else ok=0; why="failed to build with --san-pool"; fi
-        # par and spawn programs also run under ThreadSanitizer (clang's OpenMP + Archer), when available
-        if grep -q "par for\|spawn " "$f" && [ -f "$ARCHER" ] && command -v clang >/dev/null; then
+        # par, spawn and unordered programs (whose chunks may run on the pool) also run under
+        # ThreadSanitizer (clang's OpenMP + Archer), when available
+        if grep -q "par for\|spawn \|unordered for" "$f" && [ -f "$ARCHER" ] && command -v clang >/dev/null; then
           if CC=clang $VU build "$f" --tsan -o "$work/tprog" >/dev/null 2>&1; then
             tgot=$(cd "$work" && OMP_TOOL_LIBRARIES="$ARCHER" OMP_NUM_THREADS=2 TSAN_OPTIONS="suppressions=$supp" timeout 60 ./tprog $args 2>"$work/terr"); trc=$?
             races=$(grep -c 'WARNING: ThreadSanitizer' "$work/terr")

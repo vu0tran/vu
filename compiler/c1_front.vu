@@ -1253,7 +1253,7 @@ fn unord_decls(e: Node, var d: {Str: Bool}):
 # The sums: names changed by += or -= that the body doesn't declare. Reports what the rewrite can't keep.
 fn unord_scan(p: Parser, e: Node, lv: Str, decls: {Str: Bool}, var accs: [Str]):
   let k = e.k
-  if k == "break" or k == "continue" or k == "return" or k == "fail" or k == "try" or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or (k == "range" and e.is_par) or (k == "orelse" and e.flag):
+  if k == "break" or k == "continue" or k == "return" or k == "fail" or k == "try" or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or (k == "range" and e.is_par and not e.name.startswith("unordered__c")) or (k == "orelse" and e.flag):
     var what = k
     if k == "try": what = "?"
     elif k == "fnstmt": what = "a nested function"
@@ -1332,38 +1332,58 @@ fn unord_tree(var p: Parser, parts: [Str], lo: Int, cnt: Int, stride: Int, line:
   let b = unord_tree(&p, parts, lo + stride, cnt / 2, stride * 2, line)
   return unord_bin(&p, "+", a, b, line)
 
-fn unordered_loop(var p: Parser, node: Node) -> Node:
-  let line = node.line
-  if node.k != "range": report(p.ctx, line, "unordered loops run over a range of indexes: unordered for i in 0..xs.len:")
-  if node.flag or node.flag2: report(p.ctx, line, "an unordered loop runs over a plain range, a..b (no ..= or 'by')")
-  let lv = node.name + ""
-  let body = node.kids[node.kids.len - 1]
-  var decls: {Str: Bool} = {}
-  unord_decls(body, &decls)
-  var accs: [Str] = []
-  unord_scan(p, body, lv, decls, &accs)
-  if accs.len == 0: report(p.ctx, line, "an unordered loop needs a sum to split: a variable from outside the loop changed only by += or -= (s += xs[i])")
-  unord_uses(p, body, accs)
+fn unord_call(var p: Parser, f: Str, a: Node, b: Node, line: Int) -> Node:
+  var c = new_node(&p, "call", line)
+  c.kids.push(unord_name(&p, f, line))
+  var a1 = new_node(&p, "arg", line)
+  a1.kids.push(copy_node(a))
+  c.kids.push(a1)
+  var a2 = new_node(&p, "arg", line)
+  a2.kids.push(copy_node(b))
+  c.kids.push(a2)
+  return c
+
+fn unord_assign(var p: Parser, op: Str, target: Node, e: Node, line: Int) -> Node:
+  var asg = new_node(&p, "assign", line)
+  asg.op = op
+  asg.kids.push(copy_node(target))
+  asg.kids.push(copy_node(e))
+  return asg
+
+fn unord_index(var p: Parser, list: Str, i: Node, line: Int) -> Node:
+  var n = new_node(&p, "index", line)
+  n.kids.push(unord_name(&p, list, line))
+  n.kids.push(copy_node(i))
+  return n
+
+# A partial's start: -0.0 (x + -0.0 is x for every x, -0.0 too), which stmt in c4_stmt.vu makes -0
+# for an Int sum (unordered_sums knows the type; v names the sum whose type it takes).
+fn unord_zero(var p: Parser, sum: Str, line: Int) -> Node:
+  var z = new_node(&p, "un", line)
+  z.op = "-"
+  z.v = sum + ""
+  var f = new_node(&p, "float", line)
+  f.v = "0.0"
+  z.kids.push(f)
+  return z
+
+# The 8 partials of one run of passes lo..hi (lo_e and hi_e: evaluated once), sums accs: the rewrite
+# described above. The tail loop takes body's own ids (a caller using one body twice copies it first).
+fn unord_lanes(var p: Parser, lo_e: Node, hi_e: Node, lv: Str, body: Node, accs: [Str], line: Int) -> Node:
   let id = p.nid + 1
   let lo = "unordered__lo{id}"
   let hi = "unordered__hi{id}"
   let m = "unordered__m{id}"
   let t = "unordered__t{id}"
   var outer: [Node] = []
-  outer.push(unord_let(&p, lo, false, node.kids[0], line))
-  outer.push(unord_let(&p, hi, false, node.kids[1], line))
+  outer.push(unord_let(&p, lo, false, lo_e, line))
+  outer.push(unord_let(&p, hi, false, hi_e, line))
   # m = lo + max(hi - lo, 0) / K * K
-  var mx = new_node(&p, "call", line)
-  mx.kids.push(unord_name(&p, "max", line))
   let nhi = unord_name(&p, hi, line)
   let nlo = unord_name(&p, lo, line)
   let span = unord_bin(&p, "-", nhi, nlo, line)
-  var a1 = new_node(&p, "arg", line)
-  a1.kids.push(span)
-  mx.kids.push(a1)
-  var a2 = new_node(&p, "arg", line)
-  a2.kids.push(unord_int(&p, 0, line))
-  mx.kids.push(a2)
+  let zero = unord_int(&p, 0, line)
+  let mx = unord_call(&p, "max", span, zero, line)
   let k1 = unord_int(&p, UNORD_K, line)
   let k2 = unord_int(&p, UNORD_K, line)
   let quo = unord_bin(&p, "/", mx, k1, line)
@@ -1371,23 +1391,19 @@ fn unordered_loop(var p: Parser, node: Node) -> Node:
   let nlo2 = unord_name(&p, lo, line)
   let mv = unord_bin(&p, "+", nlo2, blocks, line)
   outer.push(unord_let(&p, m, false, mv, line))
-  # the partials: lane 0 is the sum itself
+  # the partials: lane 0 starts at the sum's value, the others at -0.0 (8 locals alike: clang's SLP
+  # vectorizer then keeps them in vector registers more often than with the sum itself as lane 0)
   var lanes: [[Str]] = []
   for k in 0..UNORD_K:
     var row: [Str] = []
-    for a in accs:
-      if k == 0: row.push(a + "")
-      else: row.push("unordered__{a}{k}x{id}")
+    for a in accs: row.push("unordered__{a}{k}x{id}")
     lanes.push(row)
+  for j in 0..accs.len:
+    let sv = unord_name(&p, accs[j], line)
+    outer.push(unord_let(&p, lanes[0][j], true, sv, line))
   for k in 1..UNORD_K:
     for j in 0..accs.len:
-      # (-0.0 for a Float sum; for an Int sum, stmt in c4_stmt.vu makes it -0, as it knows the type)
-      var z = new_node(&p, "un", line)
-      z.op = "-"
-      z.v = accs[j] + ""
-      var f = new_node(&p, "float", line)
-      f.v = "0.0"
-      z.kids.push(f)
+      let z = unord_zero(&p, accs[j], line)
       outer.push(unord_let(&p, lanes[k][j], true, z, line))
   # for t in lo..m by K: K copies of the body
   var main = new_node(&p, "range", line)
@@ -1410,11 +1426,9 @@ fn unordered_loop(var p: Parser, node: Node) -> Node:
   for j in 0..accs.len:
     var parts: [Str] = []
     for k in 0..UNORD_K: parts.push(lanes[k][j] + "")
-    var asg = new_node(&p, "assign", line)
-    asg.op = "="
-    asg.kids.push(unord_name(&p, accs[j], line))
-    asg.kids.push(unord_tree(&p, parts, 0, UNORD_K, 1, line))
-    outer.push(asg)
+    let target = unord_name(&p, accs[j], line)
+    let tree = unord_tree(&p, parts, 0, UNORD_K, 1, line)
+    outer.push(unord_assign(&p, "=", target, tree, line))
   # for i in m..hi: the body as written
   var tail = new_node(&p, "range", line)
   tail.name = lv
@@ -1424,6 +1438,218 @@ fn unordered_loop(var p: Parser, node: Node) -> Node:
   outer.push(tail)
   var r = unord_scope(&p, outer, line)
   r.op = "unordered"
+  r.names = copy_strs(accs)
+  return r
+
+# ---- chunks (SPEC.md, "Unordered sums"): a loop of more than UNORD_CH passes is cut into chunks of
+# UNORD_CH passes (the last one shorter), each summed by the 8 partials above (chunk 0 starting at
+# the sum's value, the others at -0.0), and the chunks' results are added in a fixed tree: adjacent
+# pairs, level by level, an odd one out moving up a level as it is. That depends on the pass count
+# only, so the chunks can run on threads (when the checker finds that the body can't conflict with
+# anything: autopar in c4_stmt.vu) or in order on one, with the same result.
+#   if true:                                      (op "unordered", name2 "chunks", names: the sums)
+#     let LO = a
+#     let HI = b
+#     if HI - LO <= UNORD_CH: <the 8 partials over LO..HI>
+#     else:
+#       let NCH = (HI - LO - 1) / UNORD_CH + 1
+#       var P = [s] * NCH                        (a list a sum)
+#       par for C in 0..NCH:                     (unordered__c...: made a plain for unless autopar says so)
+#         let CLO = LO + C * UNORD_CH
+#         var CHI = HI
+#         if HI - CLO > UNORD_CH: CHI = CLO + UNORD_CH
+#         var Q = -0.0
+#         if C == 0: Q = s
+#         <the 8 partials over CLO..CHI, of the body with s renamed Q>
+#         P[C] = Q
+#       var W = NCH
+#       while W > 1:
+#         let H = W / 2
+#         for K in 0..H: P[K] = P[K * 2] + P[K * 2 + 1]
+#         if W % 2 == 1: P[H] = P[W - 1]
+#         W = H + W % 2
+#       s = P[0]
+const UNORD_CH = 4096
+
+# Nodes without ids yet (unordered_loop gives every node of its result a new one at the end).
+fn anode(k: Str, line: Int) -> Node:
+  var n = blank_node()
+  n.k = k
+  n.line = line
+  return n
+
+fn an(name: Str, line: Int) -> Node:
+  var n = anode("name", line)
+  n.name = name
+  return n
+
+fn ai(v: Int, line: Int) -> Node:
+  var n = anode("int", line)
+  n.ival = v
+  return n
+
+fn ab(op: Str, a: Node, b: Node, line: Int) -> Node:
+  var n = anode("bin", line)
+  n.op = op
+  n.kids.push(copy_node(a))
+  n.kids.push(copy_node(b))
+  return n
+
+fn aidx(list: Str, i: Node, line: Int) -> Node:
+  var n = anode("index", line)
+  n.kids.push(an(list, line))
+  n.kids.push(copy_node(i))
+  return n
+
+fn aasg(op: Str, target: Node, e: Node, line: Int) -> Node:
+  var n = anode("assign", line)
+  n.op = op
+  n.kids.push(copy_node(target))
+  n.kids.push(copy_node(e))
+  return n
+
+fn alet(name: Str, mut: Bool, e: Node, line: Int) -> Node:
+  var n = anode("let", line)
+  n.name = name
+  n.flag = mut
+  n.kids.push(copy_node(e))
+  return n
+
+fn azero(sum: Str, line: Int) -> Node:
+  var z = anode("un", line)
+  z.op = "-"
+  z.v = sum + ""
+  var f = anode("float", line)
+  f.v = "0.0"
+  z.kids.push(f)
+  return z
+
+fn unordered_loop(var p: Parser, node: Node) -> Node:
+  let line = node.line
+  if node.k != "range": report(p.ctx, line, "unordered loops run over a range of indexes: unordered for i in 0..xs.len:")
+  if node.flag or node.flag2: report(p.ctx, line, "an unordered loop runs over a plain range, a..b (no ..= or 'by')")
+  let lv = node.name + ""
+  let body = node.kids[node.kids.len - 1]
+  var decls: {Str: Bool} = {}
+  unord_decls(body, &decls)
+  var accs: [Str] = []
+  unord_scan(p, body, lv, decls, &accs)
+  if accs.len == 0: report(p.ctx, line, "an unordered loop needs a sum to split: a variable from outside the loop changed only by += or -= (s += xs[i])")
+  unord_uses(p, body, accs)
+  let id = p.nid + 1
+  let lo = "unordered__LO{id}"
+  let hi = "unordered__HI{id}"
+  let nch = "unordered__NCH{id}"
+  let c = "unordered__c{id}"
+  let clo = "unordered__CLO{id}"
+  let chi = "unordered__CHI{id}"
+  let w = "unordered__W{id}"
+  let h = "unordered__H{id}"
+  let kk = "unordered__K{id}"
+  var ps: [Str] = []
+  var qs: [Str] = []
+  for a in accs:
+    ps.push("unordered__P{a}x{id}")
+    qs.push("unordered__Q{a}x{id}")
+  var outer: [Node] = []
+  outer.push(alet(lo, false, node.kids[0], line))
+  outer.push(alet(hi, false, node.kids[1], line))
+  # if HI - LO <= UNORD_CH: one chunk, the 8 partials
+  var sel = anode("if", line)
+  sel.op = "likely"
+  let span = ab("-", an(hi, line), an(lo, line), line)
+  sel.kids.push(ab("<=", span, ai(UNORD_CH, line), line))
+  var sb = anode("block", line)
+  sb.kids.push(unord_lanes(&p, an(lo, line), an(hi, line), lv, body, accs, line))
+  sel.kids.push(sb)
+  # else: the chunks
+  var eb = anode("block", line)
+  let span2 = ab("-", an(hi, line), an(lo, line), line)
+  let less = ab("-", span2, ai(1, line), line)
+  let per = ab("/", less, ai(UNORD_CH, line), line)
+  eb.kids.push(alet(nch, false, ab("+", per, ai(1, line), line), line))
+  for j in 0..accs.len:
+    var lst = anode("list", line)
+    lst.kids.push(an(accs[j], line))
+    eb.kids.push(alet(ps[j], true, ab("*", lst, an(nch, line), line), line))
+  var pl = anode("range", line)
+  pl.name = c
+  pl.is_par = true
+  pl.kids.push(ai(0, line))
+  pl.kids.push(an(nch, line))
+  var pb = anode("block", line)
+  let off = ab("*", an(c, line), ai(UNORD_CH, line), line)
+  pb.kids.push(alet(clo, false, ab("+", an(lo, line), off, line), line))
+  pb.kids.push(alet(chi, true, an(hi, line), line))
+  var cut = anode("if", line)
+  let left = ab("-", an(hi, line), an(clo, line), line)
+  cut.kids.push(ab(">", left, ai(UNORD_CH, line), line))
+  var cutb = anode("block", line)
+  let cend = ab("+", an(clo, line), ai(UNORD_CH, line), line)
+  cutb.kids.push(aasg("=", an(chi, line), cend, line))
+  cut.kids.push(cutb)
+  pb.kids.push(cut)
+  for j in 0..accs.len:
+    pb.kids.push(alet(qs[j], true, azero(accs[j], line), line))
+    var first = anode("if", line)
+    first.kids.push(ab("==", an(c, line), ai(0, line), line))
+    var fb = anode("block", line)
+    fb.kids.push(aasg("=", an(qs[j], line), an(accs[j], line), line))
+    first.kids.push(fb)
+    pb.kids.push(first)
+  let renamed = unord_copy(&p, body, lv, blank_node(), accs, qs)
+  pb.kids.push(unord_lanes(&p, an(clo, line), an(chi, line), lv, renamed, qs, line))
+  for j in 0..accs.len:
+    pb.kids.push(aasg("=", aidx(ps[j], an(c, line), line), an(qs[j], line), line))
+  pl.kids.push(pb)
+  eb.kids.push(pl)
+  # the tree of the chunks' results
+  eb.kids.push(alet(w, true, an(nch, line), line))
+  var wl = anode("while", line)
+  wl.kids.push(ab(">", an(w, line), ai(1, line), line))
+  var wb = anode("block", line)
+  wb.kids.push(alet(h, false, ab("/", an(w, line), ai(2, line), line), line))
+  var kl = anode("range", line)
+  kl.name = kk
+  kl.kids.push(ai(0, line))
+  kl.kids.push(an(h, line))
+  var kb = anode("block", line)
+  for j in 0..accs.len:
+    let i0 = ab("*", an(kk, line), ai(2, line), line)
+    let i0b = ab("*", an(kk, line), ai(2, line), line)
+    let i1 = ab("+", i0b, ai(1, line), line)
+    let pair = ab("+", aidx(ps[j], i0, line), aidx(ps[j], i1, line), line)
+    kb.kids.push(aasg("=", aidx(ps[j], an(kk, line), line), pair, line))
+  kl.kids.push(kb)
+  wb.kids.push(kl)
+  var odd = anode("if", line)
+  let wm = ab("%", an(w, line), ai(2, line), line)
+  odd.kids.push(ab("==", wm, ai(1, line), line))
+  var ob = anode("block", line)
+  for j in 0..accs.len:
+    let last = ab("-", an(w, line), ai(1, line), line)
+    ob.kids.push(aasg("=", aidx(ps[j], an(h, line), line), aidx(ps[j], last, line), line))
+  odd.kids.push(ob)
+  wb.kids.push(odd)
+  let wm2 = ab("%", an(w, line), ai(2, line), line)
+  wb.kids.push(aasg("=", an(w, line), ab("+", an(h, line), wm2, line), line))
+  wl.kids.push(wb)
+  eb.kids.push(wl)
+  for j in 0..accs.len:
+    eb.kids.push(aasg("=", an(accs[j], line), aidx(ps[j], ai(0, line), line), line))
+  sel.kids.push(eb)
+  outer.push(sel)
+  var r0 = anode("if", line)
+  var tc = anode("bool", line)
+  tc.flag = true
+  r0.kids.push(tc)
+  var ob0 = anode("block", line)
+  move_nodes(&outer, &ob0.kids)
+  r0.kids.push(ob0)
+  # (every node a new id: those made here have none yet)
+  var r = unord_copy(&p, r0, "", blank_node(), [], [])
+  r.op = "unordered"
+  r.name2 = "chunks"
   r.names = copy_strs(accs)
   return r
 

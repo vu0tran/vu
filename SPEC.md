@@ -610,7 +610,7 @@ ends of `while lo < hi`) are checked once before it starts, and so are sums that
 so much (`s += int(b)`); a loop that only computes numbers runs first with its checks recorded
 instead of stopping it (so the C compiler can vectorize it), then again checked if any failed. Either way the program stops at the
 same check, with the same message, as when each operation is checked in order. Recursion too deep for the stack
-(on the main thread or a `par` worker) also stops with `panic: stack overflow` and exit
+(on the main thread or a `par` worker, whose stack is 256 MB too) also stops with `panic: stack overflow` and exit
 code 101, as in Rust, instead of crashing with a signal.
 
 One sum is proved instead of checked (the tree-sum rule). Trees are owned, so no node is reachable
@@ -1155,7 +1155,7 @@ for i in 1..=n by 2: ... # inclusive, step 2
 for x in xs: ...         # read each element
 for var x in xs: ...     # modify each element
 par for i in 0..n: ...   # iterations run in parallel, on every core (OMP_NUM_THREADS or VU_THREADS: fewer) (see rule 6)
-unordered for i in 0..n: s += x(i)   # its sums may be split and reassociated (Unordered sums, below)
+unordered for i in 0..n: s += x(i)   # its sums may be split and reassociated, its chunks run on threads (Unordered sums, below)
 break / continue / return
 ```
 
@@ -1182,17 +1182,21 @@ unordered for i in 0..xs.len:
   s += xs[i] * ys[i]
 ```
 
-`unordered for i in a..b:` runs its passes in order, as a `for` does; only its sums change. A sum is
-a variable from outside the loop that the body changes only with `+=` or `-=` (Float or Int; any
-number of them, in branches or inner loops too). Each sum is split into 8 partial sums: pass t
-(counting from 0) adds into partial t mod 8, the first partial starting at the sum's value and the
-others at -0.0; after the last full block of 8 passes the partials are combined as
-`((p0 + p4) + (p2 + p6)) + ((p1 + p5) + (p3 + p7))`, and the last (n mod 8) passes add to that in
-order. That order is fixed, so the result is the same on every run, thread count and machine
-(the same IEEE operations; Vu still never fuses them). It can differ from the plain loop's in the
-last bits, and its error is bounded the usual way: at most gamma(n/8 + 11) * sum |x| for n passes
-(gamma(d) = d u / (1 - d u), u = 2^-53), against gamma(n) in order. Split sums are often but not
-always closer to the exact sum. Rules:
+`unordered for i in a..b:` runs its passes as a `for` does (in order, or on threads when nothing
+could tell: below); only its sums change. A sum is a variable from outside the loop that the body
+changes only with `+=` or `-=` (Float or Int; any number of them, in branches or inner loops too).
+The passes are cut into chunks of 4096 (the last one shorter), and in each chunk each sum is split
+into 8 partial sums: pass t of the chunk (counting from 0) adds into partial t mod 8, partial 0 of
+chunk 0 starting at the sum's value and every other partial at -0.0; after the chunk's last full block of 8 passes the partials are combined as
+`((p0 + p4) + (p2 + p6)) + ((p1 + p5) + (p3 + p7))`, and the chunk's last (its length mod 8) passes
+add to that in order. The chunks' results are then added in a tree: adjacent pairs, level by level
+(c0 + c1, c2 + c3, ...), an odd one out moving up a level as it is, until one is left. A loop of at
+most 4096 passes is one chunk, its result the 8 partials'. That order depends only on the number of
+passes, so the result is the same on every run, thread count and machine (the same IEEE operations;
+Vu still never fuses them). It can differ from the plain loop's in the last bits, and its error is
+bounded the usual way: at most gamma(min(n, 4096)/8 + 11 + ceil(log2(chunks))) * sum |x| for n
+passes (gamma(d) = d u / (1 - d u), u = 2^-53), against gamma(n) in order. Split sums are often but
+not always closer to the exact sum. Rules:
 
 - The body may not read a sum, or change it other than by `+=` and `-=` (`t = s * 0.5` is an error),
   and it may not leave early: no `break`, `continue`, `return`, `?` or `fail`, no closures.
@@ -1200,14 +1204,44 @@ always closer to the exact sum. Rules:
 - Signed zeros, infinities and NaN come out as in order (a sum is -0.0 only when every term and its
   start are; inf + -inf is NaN either way), except an overflow: finite terms can reach infinity in
   one order and not the other (MAX, MAX, -MAX, -MAX is inf in order and 0 split).
-- An Int sum is exact either way, but whether an overflow stops the program can differ: a partial
-  can overflow where the running sum wouldn't (and the other way round).
+- An Int sum is exact either way, but whether an overflow stops the program can differ: a partial,
+  or an add in the chunks' tree, can overflow where the running sum wouldn't (and the other way
+  round). Every add is checked.
 - Inside `par for`, each pass's unordered sum is its own, so threads change nothing.
 
 The C compiler may then keep the 8 partials in registers or SIMD lanes: a sum of 100,000 Floats
 ran 7.9 times as fast as Rust's `iter().sum()`, which must keep the order (CHANGELOG.md, "Unordered
-sums"). `*=`, `min` and `max` reductions, `unordered for x in xs` and splitting across threads are
-not in this version.
+sums"). `*=`, `min` and `max` reductions and `unordered for x in xs` are not in this version.
+
+**On threads, without `par`.** When nothing a pass does can be seen by another, an unordered loop's
+chunks run on Vu's thread pool (the one `par for` uses) by themselves, with the same result: the
+chunks and their tree are the same however many threads run them. The compiler decides from the
+body, which must:
+
+- change only variables it declares, and its sums (no `last = i`, `xs[i] = v`, `log.push(x)`,
+  `t.add(1)` on a `var` receiver from outside, or `&x` of an outside variable to a `var` parameter);
+- call only built-ins without effects (not `print`, `write`, `eprint`, `exit`, `args`, `arg`,
+  `random_bytes`, `chan`, `share`, `memo`, `shared_map`) and functions `vu check --pure` finds pure,
+  pure but may panic, or deterministic but writing a `var` parameter (it's handed one of the body's
+  own), never one that can reach `exit` or `eprint`; not a function value;
+- name no handle (`Fs`, `Os`, `Net`, `Chan`, a `SharedMap`, ...) and not write a `Shared` (`.unique`).
+
+Otherwise the chunks run in order on the loop's thread. They do too inside a `par for` (its threads
+are the pool's), in a task while another loop has the pool, in an exported function (a panic must
+return to its caller), and in an OpenMP build. `vu check --checks` says which loops can run on
+threads, and for the others why not.
+
+Only when it pays: the first chunk runs on the loop's own thread, timed, and the pool is woken only
+if the other chunks would take more than 0.2 ms at that rate; so a loop of at most 4096 passes, or
+a cheap one of a few hundred thousand, never wakes a thread (CHANGELOG.md, "Parallel unordered
+loops", has the measurements). A panic in a chunk on the pool is caught on its thread; the loop
+waits for the chunks before the first one that failed (not for later ones, which a loop in order
+never reaches, so a later pass that would run forever doesn't hold it up) and runs that one again on
+its own thread, where it panics with the message and backtrace the loop in order gives. A pass whose
+recursion overflows a pool thread's stack (256 MB, as `main`'s) is handled the same way. Not
+handled: a pass that overflows the stack of the loop's own thread, while it runs a chunk on the pool,
+reports the stack overflow even when an earlier pass would have panicked; and what a failed chunk
+had allocated isn't freed (the program is stopping).
 
 ## Built-ins
 

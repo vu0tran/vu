@@ -130,6 +130,17 @@ out2=$($VU check --checks targeted/1090_tree_plain_loops.vu 2>&1)
 [ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'searches run 16 at a time')" -eq 5 ] && [ "$(echo "$out2" | grep -c 'searches run 16 at a time')" -eq 1 ]
 check "check --checks: names the loops whose tree searches are interleaved (only those of the form)" $? "rc=$rc out=[$out] out2=[$out2]"
 
+# --checks says which unordered loops run their chunks on threads (autopar, c4_stmt.vu) and why the
+# others don't: 1184's eight loops with effects, none on threads; 1185's four that can, the one in a
+# par loop's rows that can't, and the one nested in a parallel loop's body that can only where that runs in order
+out=$($VU check --checks targeted/1184_autopar_effects_in_order.vu 2>&1); rc=$?
+out2=$($VU check --checks targeted/1185_autopar_nesting.vu 2>&1)
+[ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'runs in order on one thread: it ')" -eq 8 ] && ! echo "$out" | grep -q "run on threads" \
+  && [ "$(echo "$out2" | grep -c 'its chunks run on threads')" -eq 4 ] && [ "$(echo "$out2" | grep -c 'unordered for: ')" -eq 5 ] \
+  && echo "$out2" | grep -q "1185_autopar_nesting.vu:6: unordered for" && echo "$out2" | grep -q "runs in order on one thread: inside a par loop" \
+  && echo "$out2" | grep -q "in order on one thread inside the chunks of a loop that runs on threads"
+check "check --checks: says which unordered loops run on threads, and why the others don't" $? "rc=$rc out=[$out] out2=[$out2]"
+
 printf 'fn main(os: Os) throws:\n  let s = os.read_stdin()?\n  print("{s.len}")\n' > "$work/rd.vu"
 out=$(head -c 200000 /dev/zero | $VU run "$work/rd.vu" 2>&1); rc=$?
 [ $rc -eq 0 ] && [ "$out" = "200000" ]; check "os.read_stdin(): all of standard input" $? "rc=$rc out=[$out]"
