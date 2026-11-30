@@ -124,7 +124,7 @@ always on (Intel 1.07-1.69x from 0.3 MB). Gathers at M1's 4 MB on Intel: within 
 | threshold | Apple's cores | x86-64 | ARM on Linux |
 |---|---|---|---|
 | Int-map lookups (VU_PF_BYTES) | 8 MB x r | never (VU_PF_ON 0) | 8 MB x r |
-| inserts (VU_IPF_BYTES, VU_PF_KEYS) | 8 MB x r, 131,072 keys x r | always | always |
+| inserts (VU_IPF_BYTES, VU_PF_KEYS) | 8 MB x r, 131,072 keys x r | one copy; tables from 256 KB, 131,072 keys | the same |
 | Str-map lookups (VU_SPF_BYTES, VU_PFS_BYTES) | 8 MB x r | 4 MB | 8 MB x r |
 | gathers (VU_GPF_BYTES; lists of lists VU_GPF_LBYTES) | 4 MB x r; 256 KB x r | 4 MB; 256 KB | 4 MB; 256 KB |
 | tree searches (VU_CHASE_HOPS) | 23 + ln r links | 21 | 21 |
@@ -136,7 +136,51 @@ constant origin/main has (checked: 8388608, 8388608, 131072, 8388608, 4194304, 2
 can't run is left out of the binary; the rest are read at run time. Apple's cores are told apart by
 `__APPLE__ && __aarch64__`; an Intel Mac is x86-64.
 
-ROUND4
+## Round 4: the model on five CPUs
+
+The runners this time: AMD EPYC 9V45 (Zen 5: L2 1 MB, L3 32 MB), Intel Xeon Platinum 8573C (L2 2 MB,
+L3 260 MB), Neoverse-N2. auto picked the faster copy, or came within 3%, at every size of every
+program, with two exceptions: tree searches of 64,000-128,000 nodes on Zen 5 (0.77x and 0.94x: Zen 5's
+crossover is about 256,000 nodes, M1's, though Zen 3's and Intel's are about 100,000 with the same kind
+of caches) and of 64,000 on Intel (0.87x). Inserts, auto against M1's thresholds (origin/main):
+1.04-1.14x on all three. compare.py (origin/main, branch, Rust, Go; loop seconds; instructions where
+the runner counts them):
+
+| | machine | origin/main | branch | Rust | Go |
+|---|---|---|---|---|---|
+| map 16M | Zen 5 | 0.545 | 0.521 | 0.313 | 0.871 |
+| map 16M | N2 | 2.419 (3.61 G) | 0.870 (3.59 G) | 0.639 | 2.174 |
+| insert 16M | Zen 5 | 1.142 | 1.004 | 0.811 | 1.872 |
+| insert 16M | Intel 8573C | 1.821 | 1.592 | 1.029 | 3.685 |
+| insert 16M | N2 | 1.732 (3.17 G) | 1.453 (2.83 G) | 1.027 | 4.127 |
+| strmap 100K | N2 | 0.454 | 0.206 | 0.552 | 0.429 |
+| strmap 1M | Intel 8573C | 0.340 | 0.336 | 1.048 | 0.683 |
+| tree 10M | Intel 8573C | 0.983 | 0.989 | 3.930 | 4.494 |
+| chain 16M | Intel 8573C | 0.272 | 0.257 | 0.801 (Rust) | |
+| count 1K | Intel 8573C | 0.018 | 0.023 | | |
+| count 100K | N2 | 0.064 (0.65 G) | 0.070 (0.69 G) | | |
+
+(N2's origin/main map 16M at 2.4 s repeated in every run; its M1 thresholds fetch the 16M inserts and
+lookups as the branch's do, so the difference is elsewhere, not understood.) The two count rows were
+this round's finding: with every insert fetched for, counting into 1,000 groups was 28% slower on
+Intel and into 100,000 groups 9% slower on N2. Now the one copy still skips tables under 256 KB and
+keeps the 1,024-key sampler (131,072 keys) that sends few-group counting to the plain copy; not
+re-measured on the runners after that change.
+
+On the M1 Max (load 12-21) the branch matches origin/main on every case within noise, with the same
+or fewer instructions:
+
+| | origin/main | branch | Rust | Go |
+|---|---|---|---|---|
+| map 16M | 0.162 s, 5.28 G | 0.159 s, 5.17 G | 0.238 s, 3.32 G | 0.795 s, 11.98 G |
+| insert 16M | 0.506 s, 3.93 G | 0.509 s, 3.93 G | 0.548 s, 2.70 G | 2.342 s, 9.79 G |
+| gather 16M | 0.055 s, 0.65 G | 0.056 s, 0.65 G | 0.069 s, 0.67 G | 0.060 s, 1.89 G |
+| strmap 1M | 0.259 s, 5.81 G | 0.254 s, 5.81 G | 0.617 s, 13.57 G | 0.590 s, 14.41 G |
+| strmap 100K | 0.236 s, 4.62 G | 0.236 s, 4.62 G | 0.284 s | 0.318 s |
+| tree 10M | 0.690 s, 5.07 G | 0.693 s, 5.06 G | 3.621 s | 3.866 s |
+| tree 200K | 1.052 s, 4.21 G | 1.046 s, 4.17 G | 1.347 s | 1.791 s |
+| ins_small (1,000 groups) | 0.015 s, 0.79 G | 0.015 s, 0.79 G | | |
+
 
 ## Cost
 

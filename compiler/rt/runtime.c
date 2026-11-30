@@ -474,14 +474,18 @@ enum { VU_T_PF, VU_T_IPF, VU_T_KEYS, VU_T_SPF, VU_T_GPF, VU_T_GPFL, VU_T_CHASE, 
 #endif
 /* Decided where the C is compiled, so that a loop's other copy is left out of the binary: on the
    machines other than Apple's, inserts are always fetched ahead (on Linux, gcc's loop of the one copy
-   beat both copies at every size, 4-16%, and the fetches themselves paid 4-7% from 1M keys), and on
+   beat both copies at every size, 4-16%, and the fetches themselves paid 4-7% from 1M keys; tables
+   under 256 KB and loops counting into few groups still aren't fetched for, VU_IPF_PASS), and on
    x86 Int-key map lookups never are (they never paid, to 256 MB). */
 #if !VU_TUNE_APPLE
 #ifndef VU_IPF_BYTES
 #define VU_IPF_BYTES 1
+/* (the copy that fetches is the only one, and within it a table under VU_T_IPF isn't fetched for, nor
+   is a loop whose sampled keys say it counts into fewer than VU_PF_KEYS groups: counting into 1,000
+   groups was 28% slower on Intel when every insert was fetched for) */
+#ifndef VU_IPF_PASS
+#define VU_IPF_PASS vu_tune(VU_T_IPF)
 #endif
-#ifndef VU_PF_KEYS
-#define VU_PF_KEYS 1
 #endif
 #endif
 #ifndef VU_PF_ON
@@ -583,8 +587,8 @@ static __attribute__((noinline, cold, unused)) void vu_tune_init(void) {
     v[VU_T_PF] = (uint64_t)((double)((uint64_t)8 << 20) * r);
     v[VU_T_SPF] = v[VU_T_PF];
 #endif
-    v[VU_T_IPF] = 1;
-    v[VU_T_KEYS] = 1;
+    v[VU_T_IPF] = (uint64_t)256 << 10;
+    v[VU_T_KEYS] = 131072;
     v[VU_T_GPF] = (uint64_t)4 << 20;
     v[VU_T_GPFL] = (uint64_t)256 << 10;
     (void)llc;
