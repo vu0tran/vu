@@ -1,0 +1,29 @@
+# attack: a gather from a list of 300,000 Ints (2.4 MB: under M1's 4 MB threshold, over the one vu_tune gives a machine with a 2 MB L2, so the two kinds of machine run different copies of the loop) whose index list holds an index out of range at pass 150,000, the body printing every 50,000th pass: the same lines, then the same panic, on every machine
+# expect: panic index 300007 out of bounds for a list of length 300000
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn gsum(xs: [Int], idx: [Int]) -> Int:
+  var s = 0
+  var c = 0
+  for j in idx:
+    s +%= xs[j]
+    c += 1
+    if c % 50000 == 0: print("{c} {s}")
+  return s
+
+fn main():
+  let n = 300000
+  var xs: [Int] = []
+  var x = 5
+  for i in 0..n:
+    x = lcg(x)
+    xs.push(x >> 7)
+  var idx: [Int] = []
+  for i in 0..250000:
+    x = lcg(x)
+    if i == 150000:
+      idx.push(n + 7)
+    else:
+      idx.push(((x >> 33) % n + n) % n)
+  print("not reached {gsum(xs, idx)}")

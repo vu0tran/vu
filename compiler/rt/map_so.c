@@ -53,7 +53,7 @@ static inline @@VC@@ *vu_mfindv_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
    cache. Only a hint: it reads m's header and the key, and a prefetch never faults; the loop runs as
    it would without it. */
 #ifndef VU_PFS_BYTES
-#define VU_PFS_BYTES (8 << 20)
+#define VU_PFS_BYTES vu_tune(VU_T_SPF)
 #endif
 static inline void vu_mpfs_@@M@@(const @@M@@ *m, const @@KC@@ *ks, int64_t j, int64_t n) {
     if (j >= n || !m->nidx || (uint64_t)m->nidx * sizeof(uint32_t) + (uint64_t)m->nents * sizeof(ME_@@M@@) < (uint64_t)VU_PFS_BYTES) return;
@@ -187,8 +187,8 @@ static void drop_@@M@@(@@M@@ *p) {
    checked against the entries there are now: the loop's body may have changed m) and prefetch,
    which never faults. A ring keeps each key's hash and entry between its stages. Measured:
    bench/strmap/NOTES.md. */
-#ifndef VU_PF_BYTES
-#define VU_PF_BYTES (8 << 20)
+#ifndef VU_SPF_BYTES
+#define VU_SPF_BYTES vu_tune(VU_T_SPF)
 #endif
 #ifndef VU_SPF_RING
 #ifndef VU_SPF_D
@@ -198,9 +198,9 @@ static void drop_@@M@@(@@M@@ *p) {
 typedef struct { uint64_t h[VU_SPF_RING]; int64_t e[VU_SPF_RING]; uint8_t sip[VU_SPF_RING]; } vu_spf;
 _Static_assert(3 * VU_SPF_D < VU_SPF_RING && VU_SPF_D > 0, "VU_SPF_D: from 1 to 21");
 #endif
-/* (the index and the entries take at least VU_PF_BYTES: a smaller map is mostly in cache) */
+/* (the index and the entries take at least VU_SPF_BYTES, 8 MB on M1, vu_tune: a smaller map is mostly in cache) */
 static inline bool vu_mpf_big_@@M@@(const @@M@@ *m) {
-    return (uint64_t)m->nidx * sizeof(uint32_t) + (uint64_t)m->nents * sizeof(ME_@@M@@) >= (uint64_t)VU_PF_BYTES;
+    return (uint64_t)m->nidx * sizeof(uint32_t) + (uint64_t)m->nents * sizeof(ME_@@M@@) >= (uint64_t)VU_SPF_BYTES;
 }
 /* (A runs for every key, also while m has no index, so every key from the loop's start has its hash) */
 static inline void vu_spfa_@@M@@(const @@M@@ *m, vu_spf *r, const @@KC@@ *ks, int64_t j, int64_t n) {

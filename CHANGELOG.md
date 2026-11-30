@@ -5811,3 +5811,65 @@ targeted tests pass (`run_quick.sh ""`). Not run here: the full gate.
 Not handled: trees in parameters, fields, list elements or globals; nodes in a list linked by index
 (their indices are visible); while loops; generic and mutually recursive searches; the memory of the
 old nodes. Not measured on Linux.
+## Thresholds for every machine (branch idea-self-tune)
+
+The memory-latency transformations (each_prefetch, ins_prefetch, each_str_prefetch, the gather
+prefetch, chase_loop) had size thresholds measured on the M1 Max only. This branch measured them on
+CI's Linux runners (Intel Xeon 6975P-C, AMD EPYC 7763, Neoverse-N2) with `bench/tune/sweep.py` (each
+benchmark built with its threshold forced on, forced off, M1's and the new default, over sizes from
+cache-resident to 256 MB) and made the program pick them for the machine it runs on. Details, every
+table, and the reasoning: bench/tune/NOTES.md.
+
+**vu_tune (rt/runtime.c).** The first loop that asks reads the caches, once per process: sysctlbyname
+on macOS (the performance cores' L2), the cpu0 cache files in /sys on Linux. One thread reads; others
+that ask meanwhile wait for it; until then the values are M1's. Programs with no such loop read
+nothing. The model, from the measurements:
+- Apple's cores: M1's thresholds scaled by L2 / 12 MB (exactly origin/main's constants on an M1 Max:
+  checked value by value).
+- Elsewhere (x86-64, and ARM on Linux): Int-key map lookups are never fetched ahead on x86 (they never
+  paid on any of the four x86 CPUs, to 256 MB: 0.81-1.02x), and inserts get one copy, the fetching one
+  (with any threshold but a compile-time one, gcc kept both copies, and the one-copy loop was 4-16%
+  faster at every size; inside it, tables under 256 KB and few-group counting still aren't fetched
+  for: fetching every insert made counting into 1,000 groups 28% slower on Intel); both are decided
+  where the C is compiled, so the unused copy is left out of the binary; Str-key lookups from 4 MB on x86 (crossover 3.4-6.7 MB on both CPUs, whose
+  L2s differ fourfold) and from 2/3 of the L2 on ARM (N2: 0.67 MB, crossover 0.4-0.8 MB); tree
+  searches interleaved from 21 links a search (about 100,000 nodes; M1: 23); chases through lists from
+  8 MB x sqrt(L2 / 12 MB) (Intel 3.3 MB, AMD 1.6 MB, N2 2.3 MB: each at its crossover); gathers from M1's
+  4 MB and lists of lists from M1's 256 KB (gathers are a wash off M1; BFS gains everywhere from 256 KB).
+- The distances (16 ahead, 32-64 for gathers, D=8 for Str stages) were the best or tied on every
+  machine, so they stay constants. VU_CDEFS can still fix every threshold and distance, to measure
+  (VU_PF_BYTES, VU_IPF_BYTES, VU_SPF_BYTES, VU_GPF_BYTES, VU_CHASE_BYTES, VU_CHASE_HOPS, VU_PF_AHEAD,
+  VU_IPF_AHEAD, VU_SPF_AHEAD; VU_TUNE_L2 and VU_TUNE_LLC fix the caches).
+
+The insert loops' per-pass size test reads a local set before the loop (read from the global on every
+pass, it cost ins_small.vu 1.4% more instructions; now 1% fewer than origin/main, the same time).
+
+Measured (medians of 5 alternated runs, identical output; bench/tune/compare.py, loop seconds):
+on the M1 Max (load 12-21), origin/main and this branch are the same within noise on every case,
+with the same or fewer instructions (map 16M 5.28 G to 5.17 G, insert 16M 3.93 G both, ins_small 0.79 G
+both; Rust and Go columns in NOTES.md). On Linux the branch's gains are where the thresholds moved:
+on the AMD EPYC 7763, map 16M lookups 0.687 s to 0.557 (no fetching), on Zen 5 (EPYC 9V45) insert 16M
+1.142 to 1.004 s, on Neoverse-N2 strmap 100K 0.486 to 0.205 s and tree searches of 128,000-256,000 nodes
+1.35-1.7x (sweep.py); the cost: Zen 5 wants M1's 23 links for trees, and 21 loses 9-25% there at
+64,000-128,000 nodes. NOTES.md has every machine's table.
+
+Attack rounds. Round 1 (1480-1487: Int-map, gather, Str-map, insert, tree and list-chase loops over
+sizes that machines split on, and panics in the middle of a gather and of a map loop; tests/run_tune.sh
+runs every prefetch, chase, gather, insert, Str-map and tune test as built, with every threshold forced
+on, and with the smallest and the largest caches vu_tune takes): forcing the thresholds to 0 crashed 12
+tests (UBSan: ctz(0) on an empty map), a harness mistake, not a finding: vu_tune never gives 0 (its
+smallest real threshold is 128 KB, and 1 is the floor), and with 1 all passed. Two of my tests weren't
+transformed at first (a key from a call, which ins_prefetch doesn't take; fixed). Round 2 (1488: eight
+tasks whose first loops ask for thresholds at once; ThreadSanitizer, forced on and default; split
+builds; the x86 code path run under Rosetta): found nothing. Round 3 (1489: a search that overflows
+mid-loop in a tree machines split on; 1490: a BFS that panics on its third level; run_tune.sh over the
+66 tests and over 94 map, data and counting tests): found nothing. Round 4, CI's split job: vu_tune's
+state was static in the header every part includes, so each part of a split build had its own copy
+(each would read the caches again); now VU_G, as the runtime's other state. Benchmarks found the rest:
+the first model's x86 losses, the per-pass global read, and the two-copy cost of inserts on gcc.
+Not done: a measuring `vu tune` command or per-program tuning (option b/c): the per-class model already
+picks the faster copy at most sizes on the six CPUs measured; Zen 5's tree crossover (about 250,000
+nodes, like M1) differs from Zen 3's and Intel's (about 100,000) with nothing in the cache sizes to tell
+them apart, so only a measurement would get both. vu_mrehash's and the dense maps' constants, and
+--memo-train (which measures on the machine already), are unchanged. `vu check --checks` still notes
+"fetched 16 keys ahead" for Int-map lookups on x86, where that copy is compiled out.

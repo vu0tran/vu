@@ -3784,14 +3784,13 @@ fn each_as_range(var g: G, n: Node) -> Bool:
 # for a check the tried code fails too eagerly, just goes on).
 #
 # Small inputs lose nothing: a call over lists starts interleaved only when the lists it reads take
-# CHASE_BYTES or more (smaller ones are in cache), and otherwise (trees) the first CHASE_SAMPLE calls
+# VU_CHASE_BYTES or more (8 MB on M1, scaled to the machine's cache by vu_tune, rt/runtime.c; smaller ones are in cache), and otherwise (trees) the first CHASE_SAMPLE calls
 # count their links, and when they took fewer than CHASE_HOPS each, the plain loop does the rest.
 const CHASE_G_LINK = 32   # calls at a time for a chase down links (measured: 8, 16, 32, 64 slots)
 const CHASE_G_LIST = 64   # and for one through lists' elements
 const CHASE_W = 128       # passes between the oldest unfinished one and the next started, at most
 const CHASE_SAMPLE = 64
-const CHASE_HOPS = 23
-const CHASE_BYTES = 8388608
+const CHASE_HOPS = 23     # (VU_CHASE_HOPS in the C: 23 on M1's 12 MB L2, scaled to the machine's cache by vu_tune)
 
 type Chase:
   ok: Bool
@@ -4303,7 +4302,7 @@ fn chase_loop(var g: G, n: Node) -> Bool:
     var terms: [Str] = []
     for i in 0..lists.len:
       terms.push("(uint64_t)" + lists[i] + "->len * sizeof(*" + lists[i] + "->data)")
-    big = "(" + join(terms, " + ") + " >= (uint64_t){CHASE_BYTES})"
+    big = "(" + join(terms, " + ") + " >= VU_CHASE_BYTES)"
   var haslink = false
   for t in st:
     if chase_link(g, t): haslink = true
@@ -4315,7 +4314,7 @@ fn chase_loop(var g: G, n: Node) -> Bool:
   let pf = chase_prefetches(g, ch, ren, sn, sc, lists, linv)
   let before = snapshot(g)
   open(&g, "for (int " + ph + " = 0; " + ph + " < 2; " + ph + "++) {{")
-  emit(&g, "if (" + ph + " == 1 && !(" + go + " || " + hops + " >= (int64_t){CHASE_HOPS} * (" + ip + " - " + lo + "))) break;")
+  emit(&g, "if (" + ph + " == 1 && !(" + go + " || " + hops + " >= (int64_t)VU_CHASE_HOPS * (" + ip + " - " + lo + "))) break;")
   emit(&g, lim + " = " + ph + " == 0 && " + hi + " - " + lo + " > {CHASE_SAMPLE} && !" + go + " ? " + lo + " + {CHASE_SAMPLE} : " + hi + ";")
   open(&g, "for (;;) {{")
   open(&g, "for (int " + j + " = 0; " + j + " < {gn}; " + j + "++) {{")
@@ -4628,7 +4627,7 @@ fn emit_prefetch(var g: G, spec: Str):
       # (one map's copy: its flag is known true; with two, the other one's key is past the end)
       var n = "(" + xs + ").len"
       if ws.len > 4: n = "(" + ws[j + 1] + " ? (" + xs + ").len : 0)"
-      emit(&g, "vu_mpf_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", (" + xs + ").data, " + i + " + {PF_AHEAD}, " + n + ");")
+      emit(&g, "vu_mpf_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", (" + xs + ").data, " + i + " + VU_PF_AHEAD, " + n + ");")
       rep_note(&g, "lookups in " + ws[j] + " fetched {PF_AHEAD} keys ahead")
     j += 2
 
@@ -5293,7 +5292,9 @@ fn ins_prefetch(var g: G, n: Node) -> Bool:
   let a = tmp(&g)
   let f = tmp(&g)
   let trips = tmp(&g)
-  emit(&g, "uint64_t " + a + " = " + ipf_c(n.kids[0], benv) + "; int64_t " + trips + " = (int64_t)(" + ipf_c(n.kids[1], benv) + " - " + a + "); bool " + f + " = vu_mpf_grow_" + mg(g, mt) + "(&" + var_lv(g, mv) + ", " + trips + ");")
+  # (lim: the table size the passes test, read once here: vu_mpf_grow has just called vu_tune)
+  let lim = tmp(&g)
+  emit(&g, "uint64_t " + a + " = " + ipf_c(n.kids[0], benv) + "; int64_t " + trips + " = (int64_t)(" + ipf_c(n.kids[1], benv) + " - " + a + "); bool " + f + " = vu_mpf_grow_" + mg(g, mt) + "(&" + var_lv(g, mv) + ", " + trips + "); const uint64_t " + lim + " = VU_IPF_PASS;")
   var sets = false
   for name in p.kinds:
     if p.kinds[name] == "set": sets = true
@@ -5305,7 +5306,7 @@ fn ins_prefetch(var g: G, n: Node) -> Bool:
     let sm = tmp(&g)
     let si = tmp(&g)
     let ss = ipf_step(&g, n, p, a + " + " + si + " * ((uint64_t)" + trips + " / VU_PF_SAMPLE)", false, "vu_pf_smp_add(&" + sm + ", ")
-    emit(&g, "if (" + f + " && !vu_mpf_on_" + mg(g, mt) + "(&" + var_lv(g, mv) + ") && " + trips + " >= 4 * VU_PF_SAMPLE) {{ vu_pf_smp " + sm + "; memset(&" + sm + ", 0, sizeof " + sm + "); for (uint64_t " + si + " = 0; " + si + " < VU_PF_SAMPLE; " + si + "++) " + ss + " " + f + " = vu_pf_smp_many(&" + sm + ", " + trips + "); }}")
+    emit(&g, "if (" + f + " && !vu_mpf_on_" + mg(g, mt) + "(&" + var_lv(g, mv) + ", " + lim + ") && " + trips + " >= 4 * VU_PF_SAMPLE) {{ vu_pf_smp " + sm + "; memset(&" + sm + ", 0, sizeof " + sm + "); for (uint64_t " + si + " = 0; " + si + " < VU_PF_SAMPLE; " + si + "++) " + ss + " " + f + " = vu_pf_smp_many(&" + sm + ", " + trips + "); }}")
   let before = snapshot(g)
   open(&g, "if (" + f + ") {{")
   # (the copies of the variables the key's computation steps, set when the table is first found big:
@@ -5320,6 +5321,7 @@ fn ins_prefetch(var g: G, n: Node) -> Bool:
     let live = tmp(&g)
     emit(&g, "bool " + live + " = false;")
     sv["$live"] = live
+  sv["$lim"] = lim
   g.ipf_sv = sv
   g.ipf_pre[body.kids[0].id] = copy_node(n)
   g.ipf_on = true
@@ -5357,8 +5359,8 @@ fn ipf_emit(var g: G, id: Int):
   if cv < 0: return
   let cn = "(uint64_t)" + var_lv(g, cv)
   let mv = lookup(g, p.map)
-  let on = "vu_mpf_on_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ")"
-  let st = ipf_step(&g, n, p, cn + " + {IPF_AHEAD}", true, "")
+  let on = "vu_mpf_on_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", " + g.ipf_sv["$lim"] + ")"
+  let st = ipf_step(&g, n, p, cn + " + VU_IPF_AHEAD", true, "")
   if not ("$live" in g.ipf_sv):
     # (nothing to step: while the table is small, only the test of its size runs)
     emit(&g, "if (" + on + ") " + st)
@@ -5372,7 +5374,7 @@ fn ipf_emit(var g: G, id: Int):
     var sync = ""
     for name in p.kinds:
       if p.kinds[name] == "set": sync += g.ipf_sv[name] + " = (uint64_t)" + var_lv(g, lookup(g, name)) + "; "
-    emit(&g, "if (" + on + ") {{ if (!" + live + ") {{ " + sync + "for (uint64_t " + j + " = 0; " + j + " < {IPF_AHEAD}; " + j + "++) " + pre + " " + live + " = true; }} " + st + " }} else " + live + " = false;")
+    emit(&g, "if (" + on + ") {{ if (!" + live + ") {{ " + sync + "for (uint64_t " + j + " = 0; " + j + " < VU_IPF_AHEAD; " + j + "++) " + pre + " " + live + " = true; }} " + st + " }} else " + live + " = false;")
   rep_note(&g, "inserts into " + p.map + " fetched {IPF_AHEAD} keys ahead")
 
 # ---- Str keys fetched ahead
@@ -5625,7 +5627,7 @@ fn s_each(var g: G, n: Node) -> Bool:
         let pm = each_str_prefetch(g, n.kids[1], n.name)
         if pm != "":
           let mv = lookup(g, pm)
-          emit(&g, "vu_mpfs_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", " + lp + "->data, " + ix + " + {SPF_AHEAD}, " + ln + ");")
+          emit(&g, "vu_mpfs_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", " + lp + "->data, " + ix + " + VU_SPF_AHEAD, " + ln + ");")
           rep_note(&g, "lookups in " + pm + " fetched {SPF_AHEAD} keys ahead")
   let div = run_block(&g, n.kids[1])
   let lpi = g.loops.pop()

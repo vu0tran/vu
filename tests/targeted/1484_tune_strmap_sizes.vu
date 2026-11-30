@@ -1,0 +1,24 @@
+# attack: Str-key lookups fetched ahead (each_str_prefetch, three stages) from 100,000 keys drawn from twice the map's keys, in maps of 500 to 300,000 keys (about 22 KB to 13 MB), across M1's 8 MB threshold and the smaller one vu_tune gives a machine with a smaller cache: the same sums whichever copy each size runs
+# expect: output 12437908 499253405 1500938879 3760616033 7478951070
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn lookups(m: {Str: Int}, ps: [Str]) -> Int:
+  var s = 0
+  for k in ps:
+    s += m.get(k, 0)
+  return s
+
+fn main():
+  var res = ""
+  for n in [500, 20000, 60000, 150000, 300000]:
+    var m: {Str: Int} = {}
+    for i in 0..n: m["k{i}"] = i
+    var ps: [Str] = []
+    var x = n
+    for i in 0..100000:
+      x = lcg(x)
+      ps.push("k{(x >>> 33) % (2 * n)}")
+    if res != "": res += " "
+    res += "{lookups(m, ps)}"
+  print(res)

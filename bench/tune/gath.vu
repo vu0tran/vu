@@ -1,0 +1,24 @@
+# A gather for bench/tune/sweep.py: Q (default 16M) reads xs[idx[i]] of a list of N Ints (default 16M)
+# at random places, so the loop's work is the same at every N. The loop's time goes to stderr.
+fn total(xs: [Int], idx: [Int]) -> Int:
+    var s = 0
+    for j in idx:
+        s +%= xs[j]
+    return s
+
+fn main(os: Os):
+    let n = int(os.env("N")) else 16000000
+    let q = int(os.env("Q")) else 16000000
+    var xs: [Int] = []
+    var idx: [Int] = []
+    var x = 12345
+    for i in 0..n:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        xs.push(x >> 7)
+    for i in 0..q:
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        idx.push(((x >> 33) % n + n) % n)
+    let t0 = os.clock()
+    let s = total(xs, idx)
+    eprint("lookup loop {os.clock() - t0:.3} s")
+    print("{s}")

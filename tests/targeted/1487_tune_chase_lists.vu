@@ -1,0 +1,57 @@
+# attack: chases through lists (chase_loop: 64 walks at a time once the lists they read take VU_CHASE_BYTES, 8 MB on M1, scaled to the machine's cache by vu_tune) over random cycles and forests of 1,000 to 1,200,000 slots (8 KB to 9.6 MB), so different machines run different copies at the middle sizes: the same sums
+# expect: output 15042005:0 1507320372:2292000 4488876106:9984000 17967138062:35246000
+fn walk(next: [Int], start: Int, steps: Int) -> Int:
+  var c = start
+  var s = 0
+  while s < steps:
+    c = next[c]
+    s += 1
+  return c
+
+fn find(parent: [Int], x: Int) -> Int:
+  var r = x
+  while parent[r] != r:
+    r = parent[r]
+  return r
+
+fn walks(next: [Int], starts: [Int]) -> Int:
+  var a = 0
+  for s in starts: a += walk(next, s, 12)
+  return a
+
+fn finds(parent: [Int], starts: [Int]) -> Int:
+  var b = 0
+  for s in starts: b += find(parent, s)
+  return b
+
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn main():
+  var res = ""
+  for n in [1000, 100000, 300000, 1200000]:
+    var perm: [Int] = []
+    for i in 0..n: perm.push(i)
+    var x = n
+    var i = n - 1
+    while i > 0:
+      x = lcg(x)
+      let j = (x >>> 33) % (i + 1)
+      let t = perm[i]
+      perm[i] = perm[j]
+      perm[j] = t
+      i -= 1
+    var next = [0] * n
+    for k in 0..n: next[perm[k]] = perm[(k + 1) % n]
+    var parent = [0] * n
+    for k in 1..n:
+      x = lcg(x)
+      if k % 1000 == 0: parent[k] = k
+      else: parent[k] = (x >>> 33) % k
+    var starts: [Int] = []
+    for _ in 0..30000:
+      x = lcg(x)
+      starts.push((x >>> 33) % n)
+    if res != "": res += " "
+    res += "{walks(next, starts)}:{finds(parent, starts)}"
+  print(res)

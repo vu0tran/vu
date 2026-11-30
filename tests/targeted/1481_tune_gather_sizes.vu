@@ -1,0 +1,26 @@
+# attack: gathers fetched ahead (xs[idx[i]], 200,000 random reads) from lists of 1,000 to 700,000 Ints (8 KB to 5.6 MB), across the 4 MB threshold of M1 and the smaller one vu_tune gives a machine with a smaller cache: the same wrapping sums whichever copy of the loop each size runs
+# expect: output 6438498710203014418 -471580383002161205 -917873525932285068 4349532573281068553 -6915249000163260332
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn gsum(xs: [Int], idx: [Int]) -> Int:
+  var s = 0
+  for j in idx:
+    s +%= xs[j]
+  return s
+
+fn main():
+  var res = ""
+  for n in [1000, 40000, 100000, 300000, 700000]:
+    var xs: [Int] = []
+    var x = n
+    for i in 0..n:
+      x = lcg(x)
+      xs.push(x >> 7)
+    var idx: [Int] = []
+    for i in 0..200000:
+      x = lcg(x)
+      idx.push(((x >> 33) % n + n) % n)
+    if res != "": res += " "
+    res += "{gsum(xs, idx)}"
+  print(res)
