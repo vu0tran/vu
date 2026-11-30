@@ -5684,3 +5684,101 @@ check counts the insert notes. All targeted tests pass (`run_quick.sh ""`: 1011,
 Str and prefetch tests after the last change); try.sh (ASan/UBSan, C audit) clean on every new test.
 run_cli.sh's `build --static` and run_selfhost.sh's r22_13 (clang crashes on a 20,000-term chain) fail
 on this Mac with origin/main's compiler too. Not run here: the full gate.
+
+## Pure calls computed once (branch idea-pure-hoist)
+
+A call in a loop of a pure function whose arguments the loop never changes gives the same value on
+every pass, and the same call written twice in one pass gives the same value twice. A C compiler can
+use neither fact for a function it doesn't inline or that reads memory: it can't tell that a function
+is pure, or that a list passed in stays the same while the loop writes other memory. Vu knows both:
+`vu check --pure`'s analysis (pure_why) says which functions are pure, and values never alias, so a
+variable changes only where its name is written.
+
+**What it does (ph_enter, ph_gen in c4_stmt.vu).** Before a loop's code, its calls of qualifying
+functions get a slot: a flag and the value, declared in a block around the loop. The call stays where
+it's written, behind the flag: the first time it runs it computes the value, later ones read it. So it
+runs exactly when the loop would first have run it: not at all when the loop has no passes or never
+reaches it, and a call that panics panics on the same pass with the same message. Skipped calls can't
+be observed: the function is deterministic and writes nothing.
+
+- For the loop: arguments read only variables declared before the loop that its body never writes
+  (assigned, passed with `&`, a method called on, `for var`, `if var`, `match var`, bound again),
+  literals (a Str without interpolation too), consts, fields, elements, arithmetic and such calls.
+  A while loop's condition counts.
+- For a pass (range and for-in loops): the same call written twice or more, whose arguments also read
+  the loop's own variables or a `let` of the body's top level that's bound once; the flag is cleared at
+  the top of each pass. Not when every pair of the calls sits in different branches of one if or
+  match (no pass could reuse the value: the flag would only cost).
+- Functions: pure by pure_why (or pure but may abort, unless something under them may `eprint` and
+  return: see round 3), not `throws`, no `var` or `own` parameters, no function-typed parameters,
+  returning a plain value (Int, Float, Bool, Byte, or a struct or enum of them), and not short: a
+  function with no loop, no call of the program's functions and fewer than 60 nodes is left alone
+  (the C compiler inlines those and keeps their values itself where it can; vlint's accessors like
+  `k(l, n)` got flags that only cost).
+- Not in par loops (passes run on several threads at once), nor in closures, nested functions, tasks
+  or selects inside a loop (their code is another C function). In a tried copy (checks deferred), the
+  flag is set only when the tried code has recorded no failure, so the plain copy that redoes a failed
+  pass never reads a value computed on a failed path. chase_loop leaves a call kept this way alone.
+- `vu check --checks` lists each kept call under its loop: `line 26: mean(...) is pure: computed
+  once before the loop`, `... computed once in each pass (2 calls)`.
+
+**Measured** (bench/round4/pure_hoist, NOTES.md has the tables; M1 Max at load 14 to 43 from other
+sessions, medians of 5 alternating runs, identical output; instruction counts are the reliable column
+at this load). The twins call the function in the loop as the Vu programs do.
+
+| program | origin/main | branch | Rust | Go |
+|---|---|---|---|---|
+| outlier (`abs(xs[i] - mean(xs)) > 2.0 * stdev(xs)`, 20,000 readings) | 1.24 s, 2,817 M instr | 0.009 s, 13.8 M | 1.30 s, 4,819 M | 1.40 s, 6,430 M |
+| rows (`steps(r)`, a Collatz count, in a 3000 x 2000 grid's inner loop) | 2.98 s, 19,188 M | 0.063 s, 201 M | 1.76 s, 5,924 M | 1.75 s, 6,139 M |
+| heavy (`if weight(w) > 300: total += weight(w)`, 2M words) | 0.28 s, 1,902 M | 0.27 s, 1,744 M | 0.25 s, 2,206 M | 0.69 s, 4,035 M |
+| worst (weight in two ifs that never both run) | 0.26 s, 1,746.3 M | 0.27 s, 1,754.2 M | 0.26 s, 2,055 M | 0.72 s, 3,826 M |
+
+Neither rustc nor Go moved the calls (outlier's loop pushes to a Vec; steps may not terminate, so
+running it early or once isn't provable to them). heavy: 8.3% fewer instructions, most of the run being
+the words' construction. worst is the cost case: about 4 instructions a pass (+0.45%) for a flag no pass
+reuses. Small inputs (N=50, a 3 x 3 grid; 11 runs): 12.9-13.4 M instructions either way, which is the
+process's start; the loops' own work is under 0.01 M.
+
+**Realistic code: applies rarely, and changes nothing measurable.** Calls kept: vlint 17 (10 for the
+loop, 7 for a pass), vgolint 13 (9 / 4), vtsc 5, the compiler 5. Most loops in these programs change
+what their calls read (a parser's position, a context passed with `&`), or call short accessors that
+are left alone. vgolint over Go's go/..., strings and bytes packages (one worker, no cache, 3 runs
+each): 4.096-4.103 G instructions on origin/main, 4.083-4.096 G on this branch; vlint over npm's lib
+and pnpm's dist (563 files, one job): 2.77-2.84 G against 2.74-2.79 G; the compiler (built by each
+compiler) generating vlint's C: 22.49-22.50 G against 22.50-22.56 G. Outputs identical. The cost to
+compile: generating vlint's C takes 18.17 G instructions on origin/main and 18.47 G here (+1.6%, most of
+it pure_why over 6,200 functions); the C itself grew 0.03%.
+
+Attack rounds. Round 1 (1320-1327): kept calls over lists while the loop pushes elsewhere, in a while
+condition, over an outer counter in an inner loop, under an if, nested; loops that never reach a call
+that would panic (zero passes, a false while, an unmet condition); a call that panics on the pass that
+first reaches it after passes that printed; every way to change an argument (push, element assigned,
+`&`, a field, a variable, `for var`, sort, a write only inside an inner loop); calls shared in a pass
+over the counter, an element, a map's key and value, a top-level let, with continue around them, and a
+let bound in two branches; tried loops that finish and that fail late on an overflow; an index panic on
+an earlier pass than the kept call's; struct, Float and Bool results, closures, par loops, both
+branches of an if, recursion, consts and fields as arguments. Found nothing wrong in the output (my own
+test mistakes aside); found by measuring: wrapping every loop in a block made vlint's C 5% larger
+(now only loops with a slot), and slots on short accessors (now left alone). Round 2 (1328, and
+reading what writes a variable): **an argument changed by `match var` was kept from the first pass**
+(an enum's field grown in its arm: 48 instead of 162). Fixed; chase_written (chase_loop's list of what a body
+changes) had the same gap and now counts `match var` too (not shown to matter there: no test of it).
+Round 3 (reading pure_why): **a function that `eprint`s a warning on one path and exits on another
+counts as "pure but may abort"**, so its warning was printed once instead of every pass (tests/
+run_cli.sh's new check). Fixed: such a function counts only when nothing under it may eprint
+(ph_eprint). Round 4 (1329-1331, tests/modules/62): method-call syntax reaching the program's own
+functions that take `var` (s.grow() on a Str, a user get and contains), slots that must start fresh
+(inner loops per outer pass, a function returning from its loop called again, recursion, a loop left
+by break and run again), tasks running kept loops and a par loop's inner loops. **A Str receiver's
+method call that reaches a module's function taking var (`s.grow()` with grow in another file) counted
+as a read** (the check looked the bare name up among the functions; module functions are keyed by
+their module): 24 instead of 52. Fixed with the name the call resolved to. Round 5 (1332, the module
+test again): a read-only Shared argument, an enum result matched twice in a pass, a kept call nested
+in one that changes every pass, a Str literal argument. Found nothing.
+
+Tests: the 13 targeted tests (1320-1332) and the module test pass under try.sh (ASan/UBSan, C audit
+clean); all 1,062 targeted tests pass (run_targeted.sh; then the 121 chase, pure, memo, hoist, tried, prefetch, loop-shape and new ones again after chase_written's change); the module suite 57/57 (run with detect_leaks=0: LeakSanitizer isn't on
+macOS); tests/run_cli.sh passes but for `build --static`, which fails on this Mac with origin/main's
+compiler too. Not run here: the full gate. Not done: method calls (`x.f()`), generic functions, Str
+or list results (a kept Str would have to be copied out for each use), calls in par loops (a slot
+per thread would do), and calls whose arguments a loop changes only after its last use of them.

@@ -4098,12 +4098,12 @@ fn chase_reaches(e: Node, id: Int, top: Bool) -> Bool:
     if chase_reaches(k, id, false): return true
   return false
 
-# names the body may change: assigned, passed with &, a method called on, changed by for-var or if-var
+# names the body may change: assigned, passed with &, a method called on, changed by for-var, if-var or match-var
 fn chase_written(e: Node, var out: {Str: Bool}):
   if e.k == "assign" and e.kids.len > 0: out[root_name_node(e.kids[0])] = true
   if e.k == "ref" and e.kids.len > 0: out[root_name_node(e.kids[0])] = true
   if e.k == "call" and e.kids[0].k == "field": out[root_name_node(e.kids[0].kids[0])] = true
-  if (e.k == "each" or e.k == "if") and e.flag and e.kids.len > 0: out[root_name_node(e.kids[0])] = true
+  if (e.k == "each" or e.k == "if" or e.k == "match") and e.flag and e.kids.len > 0: out[root_name_node(e.kids[0])] = true
   if e.k == "let" and e.name != "": out[e.name] = true
   for k in e.kids: chase_written(k, &out)
 
@@ -5881,6 +5881,11 @@ fn ph_arg(g: G, e: Node, bad: {Str: Bool}, passv: {Str: Bool}, depth: Int) -> In
   if depth > 30: return 0
   let k = e.k
   if k == "int" or k == "float" or k == "bool" or k == "char": return 1
+  if k == "str":
+    # (a literal with nothing interpolated)
+    for x in e.kids:
+      if x.k != "text": return 0
+    return 1
   if k == "name":
     if e.name in passv: return 2
     if e.name in bad: return 0
