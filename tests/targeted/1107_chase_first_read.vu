@@ -1,0 +1,19 @@
+# attack: a chase's first read past the end at pass 6 (its local set from the list, index 1100006), while pass 9's walk reads past the end later in pass order but sooner in time: the program must stop at pass 6 with its own index
+# expect: panic index 1100006 out of bounds
+fn first(next: [Int], i: Int, steps: Int) -> Int:
+  var c = next[i]
+  var s = 0
+  while s < steps:
+    c = next[c]
+    s += 1
+  return c
+
+fn main():
+  let n = 1100000
+  var next = [0] * n
+  for i in 0..n: next[i] = (i + 1) % n
+  next[50] = n + 9
+  let ks = [20, 21, 22, 23, 24, 25, 1100006, 27, 28, 48, 30, 31]
+  var t = 0
+  for k in ks: t += first(next, k, 3)
+  print("not reached {t}")

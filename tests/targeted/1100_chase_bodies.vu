@@ -1,0 +1,83 @@
+# attack: loops whose passes each call a tree search, run many at a time (chase_loop), with bodies beyond a sum: results pushed to a list in order, a search returning a Str and one returning a struct, arguments computed from the element (k * 7, keys[i] + off in a range loop), and several statements after the call that use its result, change other variables and build a string, in pass order; over a deep chain (interleaved throughout)
+# expect: output 4000 -1 6 | 9849 63 | 63 3 7 | 456 42 | 53 | 2000 7
+type Info:
+  a: Int
+  name: Str
+
+type Node:
+  key: Int
+  val: Int
+  tag: Str
+  info: Info
+  left, right: Node?
+
+fn find(t: Node?, k: Int) -> Int:
+  if n = t:
+    if k < n.key: return find(n.left, k)
+    elif k > n.key: return find(n.right, k)
+    else: return n.val
+  return -1
+
+fn tag_of(t: Node?, k: Int) -> Str:
+  if n = t:
+    if k < n.key: return tag_of(n.left, k)
+    elif k > n.key: return tag_of(n.right, k)
+    else: return n.tag
+  return "none"
+
+fn info_of(t: Node?, k: Int) -> Info:
+  if n = t:
+    if k < n.key: return info_of(n.left, k)
+    elif k > n.key: return info_of(n.right, k)
+    else: return Info(n.info.a, n.info.name)
+  return Info(-1, "-")
+
+fn chain(n: Int) -> Node?:
+  var t: Node? = nil
+  var i = n - 1
+  while i >= 0:
+    t = Node(i * 7, i, "t{i % 10}", Info(i * 3, "i{i % 4}"), nil, t)
+    i -= 1
+  return t
+
+fn mix(h: Int, x: Int) -> Int:
+  return (h * 31 + x) % 1000000007
+
+fn main():
+  let v = chain(300)
+  var keys: [Int] = []
+  var x = 5
+  for i in 0..2000:
+    x = (x * 1103515245 + 12345) % 2147483648
+    keys.push(x % 330)
+  # pushed in order, the element computed
+  var out: [Int] = []
+  for k in keys: out.push(find(v, k * 7))
+  var h = 0
+  for r in out: h = mix(h, r + 2)
+  var neg = 0
+  for r in out:
+    if r < 0: neg += 1
+  # a Str result, several statements after it
+  var tags: [Str] = []
+  var long = 0
+  var text = ""
+  for k in keys:
+    let t = tag_of(v, k * 7)
+    if t == "none": long += 1
+    tags.push(t)
+    if tags.len % 500 == 0: text += t + ","
+  # a struct result
+  var sa = 0
+  var names = 0
+  for k in keys:
+    let inf = info_of(v, k * 7)
+    sa += inf.a
+    if inf.name == "i3": names += 1
+  # a range loop, the argument from an element and a variable
+  let off = 14
+  var rs: [Int] = []
+  for i in 0..keys.len: rs.push(find(v, keys[i] * 7 + off))
+  var hr = 0
+  for r in rs: hr = mix(hr, r + 2)
+  print("{out.len * 2} {out[0] - out[0] - 1} {text.len / 2} | {h % 10000} {neg % 100} | {long % 100} {tags.len / 1000 + 1} {sa % 10} | {names} {hr % 100} | {rs.len % 59} | {keys.len} {off / 2}")

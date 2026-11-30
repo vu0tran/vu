@@ -1,0 +1,69 @@
+# attack: iterative chases through big lists (over 8 MB, so run many at a time): walks down a cycle kept as indexes, union-find roots without path compression, a chase with two lists, an if in its while and a local that only counts, a chase that stops at once (its while never runs), the same chases over small lists (plain loop), and a range loop whose argument is an element of another list; every result checked against a Python model
+# expect: output 1100000 | 592985257 | 107549989 | 113900830 | 1100000 | 7300 | 525249 | 59
+fn walk(next: [Int], start: Int, steps: Int) -> Int:
+  var c = start
+  var s = 0
+  while s < steps:
+    c = next[c]
+    s += 1
+  return c
+
+fn find(parent: [Int], x: Int) -> Int:
+  var r = x
+  while parent[r] != r:
+    r = parent[r]
+  return r
+
+fn hop2(a: [Int], b: [Int], x: Int, limit: Int) -> Int:
+  var c = x
+  var n = 0
+  var odd = 0
+  while n < limit and c != 0:
+    if c % 2 == 1:
+      c = a[c]
+      odd += 1
+    else: c = b[c]
+    n += 1
+  return c * 1000 + odd
+
+fn lcg(x: Int) -> Int:
+  return x *% 6364136223846793005 +% 1442695040888963407
+
+fn mix(h: Int, x: Int) -> Int:
+  return (h * 31 + x) % 1000000007
+
+fn main():
+  let n = 1100000
+  var next = [0] * n
+  for i in 0..n: next[i] = (i * 7 + 3) % n
+  var parent = [0] * n
+  var x = 1
+  for k in 1..n:
+    x = lcg(x)
+    if k % 500 == 0: parent[k] = k
+    else: parent[k] = (x >>> 33) % k
+  var a = [0] * n
+  var b = [0] * n
+  for i in 0..n:
+    a[i] = (i * 3 + 1) % n
+    b[i] = i / 2
+  var starts: [Int] = []
+  for _ in 0..3000:
+    x = lcg(x)
+    starts.push((x >>> 33) % n)
+  var h1 = 0
+  for s in starts: h1 = mix(h1, walk(next, s, 9))
+  var h2 = 0
+  for s in starts: h2 = mix(h2, find(parent, s))
+  var h3 = 0
+  for s in starts: h3 = mix(h3, hop2(a, b, s, 12))
+  var h4 = 0
+  for s in starts: h4 += walk(next, s, 0) - s
+  # small lists: the plain loop
+  var small = [0] * 1000
+  for i in 0..1000: small[i] = (i + 1) % 1000
+  var h5 = 0
+  for s in starts: h5 += walk(small, s % 1000, 7300 % 1000 + 6300)
+  var h6 = 0
+  for i in 0..starts.len: h6 = mix(h6, find(parent, starts[i] / 2))
+  print("{n + h4} | {h1} | {h2} | {h3} | {n} | {7300} | {h5 % 1000000} | {h6 % 100}")

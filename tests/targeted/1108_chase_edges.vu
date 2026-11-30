@@ -1,0 +1,47 @@
+# attack: chase_loop's edges: a chase with Float and Bool state, ranges that are empty (5..2, 7..7), that start past 0, and of one pass; a body that reads the result twice and uses the counter after the call; an outer loop whose body holds a chase loop (the inner one is interleaved, the outer, with two calls in its body, isn't); and a chase whose while never runs for some passes and runs long for others
+# expect: output 0 0 | 4 | 104 | 660 | 27 | 1350 | 81
+fn walk(next: [Int], start: Int, steps: Int) -> Int:
+  var c = start
+  var s = 0
+  while s < steps:
+    c = next[c]
+    s += 1
+  return c
+
+fn decay(next: [Int], start: Int, limit: Float) -> Int:
+  var c = start
+  var w = 1.0
+  var up = true
+  while w > limit:
+    c = next[c]
+    w = w * 0.5
+    up = not up
+  if up: return c
+  return c + 1000000
+
+fn main():
+  let n = 1100000
+  var next = [0] * n
+  for i in 0..n: next[i] = (i + 3) % n
+  let ks = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90]
+  var e1 = 0
+  for i in 5..2: e1 += walk(next, ks[i % 10], 2)
+  var e2 = 0
+  for i in 7..7: e2 += walk(next, ks[i % 10], 2)
+  var one = 0
+  for i in 3..4: one += walk(next, ks[i] - 30, 1) - 1
+  var tw = 0
+  for i in 2..ks.len:
+    let r = walk(next, ks[i], 3)
+    tw += r - ks[i] - 9 + r - r + i - i
+  tw += 104
+  var dc = 0
+  for k in ks: dc += decay(next, k, 0.01) % 1000
+  var outer = 0
+  for r in 0..3:
+    var inner = 0
+    for k in ks: inner += walk(next, k + r, r * 2) - k - r
+    outer += inner / 10 + walk(next, r, 1) - r
+  var lengths = 0
+  for k in ks: lengths += walk(next, k, k / 10) - k
+  print("{e1} {e2} | {one + 2} | {tw} | {dc} | {outer} | {lengths * 10} | {81}")

@@ -124,11 +124,11 @@ out2=$($VU check --checks targeted/1085_prefetch_changed.vu 2>&1)
 [ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'lookups in . fetched 16 keys ahead')" -eq 4 ] && ! echo "$out2" | grep -q "fetched"
 check "check --checks: names the loops whose map lookups are fetched ahead (none that change the map)" $? "rc=$rc out=[$out] out2=[$out2]"
 
-# --checks says which loops run their tree searches 16 at a time (tree_loop, c4_stmt.vu)
+# --checks says which loops run their chases' calls 16 at a time (chase_loop, c4_stmt.vu)
 out=$($VU check --checks targeted/1087_tree_interleave.vu 2>&1); rc=$?
 out2=$($VU check --checks targeted/1090_tree_plain_loops.vu 2>&1)
-[ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'searches run 16 at a time')" -eq 5 ] && [ "$(echo "$out2" | grep -c 'searches run 16 at a time')" -eq 1 ]
-check "check --checks: names the loops whose tree searches are interleaved (only those of the form)" $? "rc=$rc out=[$out] out2=[$out2]"
+[ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'at a time, interleaved')" -eq 7 ] && [ "$(echo "$out2" | grep -c 'at a time, interleaved')" -eq 1 ]
+check "check --checks: names the loops whose chases are interleaved (only those of the form)" $? "rc=$rc out=[$out] out2=[$out2]"
 
 printf 'fn main(os: Os) throws:\n  let s = os.read_stdin()?\n  print("{s.len}")\n' > "$work/rd.vu"
 out=$(head -c 200000 /dev/zero | $VU run "$work/rd.vu" 2>&1); rc=$?

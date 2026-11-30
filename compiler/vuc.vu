@@ -2365,7 +2365,9 @@ type G:
   file_caps: [Str] = []     # each file: "*" (the program), "std" or "pkgname:fs,net" (what a package may get)
   # loop versioning (s_range): see "loop versioning" in c4_stmt.vu
   plain_idx: {Int: Str} = {} # index node id -> its index in C, for reads and writes checked before the loop
-  tree_fns: {Str: Node} = {}  # searches down a tree a loop may run 16 at a time (tree_prepare, c4_stmt.vu)
+  chase_fns: {Str: Node} = {}  # functions a loop may run several calls of at once (chase_prepare, c4_stmt.vu)
+  chase_skip: {Int: Bool} = {} # range loops whose plain copy is being generated (chase_loop)
+  call_subst: {Int: Str} = {}  # call node id -> the C value that stands for it (chase_loop's ring)
   pf_lets: {Int: Str} = {}  # let node id -> "list counter map...": after it, the maps' lookups of keys ahead are started (each_prefetch)
   spec: Bool = false        # generating a tried copy: failures are recorded in *spec_flag, nothing stops
   spec_flag: Str = ""       # the C pointer to the flag
@@ -4284,6 +4286,11 @@ fn static_type_uncached(var g: G, e: Node) -> Str:
   return ""
 
 fn gen(var g: G, e: Node, expect: Str) -> GR:
+  # (a chase's result, computed before its pass: chase_loop)
+  if e.k == "call" and g.call_subst.len > 0 and e.id in g.call_subst:
+    let rt = g.fns[e.kids[0].name].ret + ""
+    g.tcache[e.id] = rt + ""
+    return GR(g.call_subst[e.id] + "", rt, no_place())
   let p = place(&g, e)
   if p.ok:
     read_check(g, p, e.line)
@@ -9689,6 +9696,8 @@ fn node_count(n: Node, have: Int) -> Int:
   return c
 
 fn s_range(var g: G, n: Node) -> Bool:
+  # (a loop whose passes each call a chase: chase_loop)
+  if chase_loop(&g, n): return false
   let a = value(&g, n.kids[0], "Int")
   let b = value(&g, n.kids[1], "Int")
   open(&g, "{{")
@@ -11980,16 +11989,13 @@ fn each_as_range(var g: G, n: Node) -> Bool:
   g.plain_idx[ixid] = "*"
   # (lookups of the elements in big Int-key maps: fetched ahead, each_prefetch)
   let ltid = r.kids[2].kids[0].id
-  # (a search down a tree for each element, interleaved: tree_loop)
-  if tree_loop(&g, n, r, ln):
-    g.plain_idx.remove(ixid)
-    g.fn_lets.remove(n.name)
-    return true
   # (only a loop not inside another one of this function: an outer loop's body holds both copies,
   # and the C compiler then gives the plain one fewer registers, 7 more instructions a lookup in a
   # small map's loop: bench/interleave/NOTES.md)
   var pf = ""
-  if g.loops.len == 0 and g.vdepth < VMAX_DEPTH: pf = each_prefetch(&g, n.kids[1], n.name, et)
+  var chased: [Node] = []
+  chase_calls(g, n.kids[1], &chased)
+  if g.loops.len == 0 and g.vdepth < VMAX_DEPTH and chased.len == 0: pf = each_prefetch(&g, n.kids[1], n.name, et)
   if pf == "": s_range(&g, r)
   else:
     # two copies, chosen before the loop by whether a map is big: the one that fetches ahead, and
@@ -12051,129 +12057,598 @@ fn each_as_range(var g: G, n: Node) -> Bool:
   g.fn_lets.remove(n.name)
   return true
 
-# ---- searches down a tree, interleaved
-# A loop over a list of Ints that searches a tree for each one (`for k in keys: hits += find(root, k)`)
-# waits on every hop of every search: each node is a cache miss, and a search's next node is known only
-# when its current one arrives, so neither the core nor a prefetch can get ahead within one search. The
-# searches of different passes are independent, though, so the loop can run 16 at once (AMAC, from the
-# database literature): each turn advances one search by one hop, starts fetching its next node, and
-# goes on to the next search, so 16 misses are in flight instead of one. A finished search's result
-# goes into the accumulator and its slot takes the next element. Measured: bench/interleave/NOTES.md.
+# ---- independent chases, interleaved (chase_loop)
+# A loop whose passes each call a pure function that follows a chain of dependent reads (a search
+# down a tree, `next[i]` down a list held in an array, `parent[x]` up a union-find forest) waits on
+# every link of every chain: each read is a cache miss whose address is known only when the one
+# before it arrives, so neither the core nor a prefetch gets ahead within one call. The calls of
+# different passes are independent, though, so the loop runs several of them at once (AMAC, from the
+# database literature): each turn advances one call by one link and starts fetching what its next
+# link reads, then goes on to the next call, so that many misses are in flight instead of one
+# (CHASE_G_LINK for trees, CHASE_G_LIST for lists: bench/interleave/NOTES.md).
 #
-# The search: a function f(t: T?, ...) -> R (tree_shape): R and the other parameters plain numbers or
-# Bools, and the body `if n = t:` over a chain of conditions whose every branch returns either a
-# value or f(n.child, the same other parameters), then `return value` for an empty tree. The
-# conditions and values only read n's fields, the parameters and literals, with arithmetic and
-# comparisons: no calls, so the search changes nothing and can run in any order. The loop: its body
-# is `acc += f(root, ...)` (R Int) or `if f(root, ...): acc += c` (R Bool, c a literal), with acc an
-# Int variable, root a variable, and the other arguments the element, other variables or literals.
-# The body changes nothing but acc, so the tree can't change while the loop runs.
+# The function (chase_shape) is a state machine Vu can see: either recursive, a body of `if` / `if n
+# = t:` chains whose every branch returns a value or f(new arguments) (the arguments are the state),
+# or iterative, `var` locals, one `while cond:` whose body only assigns them (with ifs), and `return
+# value` (the locals and parameters are the state). Conditions, values and new states only read
+# parameters, locals, fields, list elements and literals, with arithmetic, comparisons, and/or/not
+# and struct constructors: no other calls, so a call changes nothing and can run in any order.
 #
-# Order and failures: the searches finish in another order, so the accumulator's adds and any check
-# that fails in a search (an overflow, a division by zero) can't stop the program where the plain loop
-# would. The interleaved loop runs as a tried copy: its checks record failures in a flag (vu_vf_*), and
-# when one is set, acc is put back and the plain loop runs from the start, stopping at the first
-# failure in order with the usual message. The sum's adds commute, so without a failure the result is
-# the plain loop's.
-const TREE_G = 16
-const TREE_SAMPLE = 64   # searches counted before choosing (see tree_loop)
-const TREE_HOPS = 23     # hops a search, at least, for the interleaved loop to do the rest
+# The loop (chase_site): a range loop (for-in over a list becomes one) whose body calls f once,
+# unconditionally (not under and/or/else, not in a nested block), with arguments that read only the
+# counter, the body's earlier lets of such values, and variables the body never changes; no break,
+# continue, return, ? or fail. The body itself runs as written, pass by pass, in order: only the
+# calls run early and out of order, each pass's result kept in a ring until its turn. So pushes,
+# prints and sums happen in the plain loop's order, and a panic in the body comes from the same pass.
+#
+# Failures inside a call: the calls run as tried code, each slot with its own flag (vu_vf_*). A slot
+# whose flag is set stops; no pass after it is started; the passes before it finish and their bodies
+# run; then the plain loop runs from the failed pass, which stops there with the usual message (or,
+# for a check the tried code fails too eagerly, just goes on).
+#
+# Small inputs lose nothing: a call over lists starts interleaved only when the lists it reads take
+# CHASE_BYTES or more (smaller ones are in cache), and otherwise (trees) the first CHASE_SAMPLE calls
+# count their links, and when they took fewer than CHASE_HOPS each, the plain loop does the rest.
+const CHASE_G_LINK = 32   # calls at a time for a chase down links (measured: 8, 16, 32, 64 slots)
+const CHASE_G_LIST = 64   # and for one through lists' elements
+const CHASE_W = 128       # passes between the oldest unfinished one and the next started, at most
+const CHASE_SAMPLE = 64
+const CHASE_HOPS = 23
+const CHASE_BYTES = 8388608
 
-# Which functions are searches tree_loop can interleave (g.tree_fns: name -> definition)
-fn tree_prepare(var g: G, items: [Node]):
+type Chase:
+  ok: Bool
+  iter: Bool
+  pnames: [Str]
+  ptys: [Str]
+  vnames: [Str]      # (iterative) the locals, in order
+  vtys: [Str]
+  vinit: [Node]
+  cond: Node         # (iterative) the while condition, its body and the result
+  wbody: Node
+  ret: Node
+  step: Node         # (recursive) the body as $if / $iflet / $cont / $done nodes
+
+fn no_chase() -> Chase:
+  return Chase(false, false, [], [], [], [], [], blank_node(), blank_node(), blank_node(), blank_node())
+
+fn chase_scalar(t: Str) -> Bool:
+  return t == "Int" or t == "Bool" or t == "Float" or t == "Byte"
+
+# (an optional of a struct held as a pointer: a tree link)
+fn chase_link(g: G, t: Str) -> Bool:
+  return t.len > 1 and t[t.len - 1] == '?' and not opt_inline(g, t) and tkind(g, t[0..t.len - 1]) == "struct"
+
+# Which functions are chases chase_loop can interleave (g.chase_fns: name -> definition)
+fn chase_prepare(var g: G, items: [Node]):
   var found: [Str] = []
   for name, f in g.fns:
     if name == "main" or f.item < 0 or f.fails or name in g.extern_fns or name in g.fn_inst: continue
     if items[f.item].op == "extern" or items[f.item].k != "fn": continue
-    if tree_shape(g, items[f.item], name).ok: found.push(name + "")
-  for name in found: g.tree_fns[name] = copy_node(items[g.fns[name].item])
+    if chase_shape(g, items[f.item], name).ok: found.push(name + "")
+  for name in found: g.chase_fns[name] = copy_node(items[g.fns[name].item])
 
-type TShape:
-  ok: Bool
-  tp: Int        # the tree parameter
-  bind: Str      # the name `if n = t:` binds
-  body: Node     # what runs when t isn't nil: a return or an if chain of returns
-  e0: Node       # the value for an empty tree
-
-fn no_shape() -> TShape:
-  return TShape(false, -1, "", blank_node(), blank_node())
-
-fn tree_scalar(t: Str) -> Bool:
-  return t == "Int" or t == "Bool" or t == "Float" or t == "Byte"
-
-fn tree_shape(g: G, f: Node, name: Str) -> TShape:
-  let fi = g.fns[name]
-  if not tree_scalar(fi.ret): return no_shape()
-  var tp = -1
-  for i in 0..fi.params.len:
-    let pa = fi.params[i]
-    if pa.is_var or pa.is_own or pa.is_const: return no_shape()
-    if tree_scalar(pa.ty): continue
+fn chase_shape(g: G, f: Node, name: Str) -> Chase:
+  let fret = g.fns[name].ret + ""
+  if fret == "" or fret == "~void" or fret.startswith("!"): return no_chase()
+  if not (chase_scalar(fret) or fret == "Str" or tkind(g, fret) == "struct"): return no_chase()
+  var pn: [Str] = []
+  var pt: [Str] = []
+  var scope: {Str: Str} = {}
+  for pa in g.fns[name].params:
+    if pa.is_var or pa.is_own or pa.is_const: return no_chase()
     let t = pa.ty
-    if tp >= 0 or t.len < 2 or t[t.len - 1] != '?' or opt_inline(g, t) or tkind(g, t[0..t.len - 1]) != "struct": return no_shape()
-    tp = i
-  if tp < 0: return no_shape()
-  let tn0 = fi.params[tp].name
+    let lst = t.len > 2 and t[0] == '[' and t[t.len - 1] == ']'
+    if not (chase_scalar(t) or chase_link(g, t) or lst): return no_chase()
+    pn.push(pa.name + "")
+    pt.push(t + "")
+    scope[pa.name] = t + ""
   let b = f.kids[f.kids.len - 1]
-  if b.k != "block" or b.kids.len == 0: return no_shape()
-  let ifl = b.kids[0]
-  if ifl.k != "if" or not ifl.flag2 or ifl.flag or ifl.kids[0].k != "name" or ifl.kids[0].name != tn0: return no_shape()
-  if ifl.kids[1].kids.len != 1: return no_shape()
-  var e0 = blank_node()
-  if b.kids.len == 2 and ifl.kids.len == 2 and b.kids[1].k == "return" and b.kids[1].kids.len == 1: e0 = copy_node(b.kids[1].kids[0])
-  elif b.kids.len == 1 and ifl.kids.len == 3 and ifl.kids[2].kids.len == 1 and ifl.kids[2].kids[0].k == "return" and ifl.kids[2].kids[0].kids.len == 1: e0 = copy_node(ifl.kids[2].kids[0].kids[0])
-  else: return no_shape()
-  var names: {Str: Bool} = {}
-  for i in 0..fi.params.len:
-    if i != tp: names[fi.params[i].name] = true
-  if not tree_pure(e0, names, ""): return no_shape()
-  let n = ifl.name
-  if n in names or n == tn0: return no_shape()
-  let st = ifl.kids[1].kids[0]
-  if not tree_branch(st, name, fi.params, tp, n, names): return no_shape()
-  return TShape(true, tp, n + "", copy_node(st), e0)
+  if b.k != "block" or b.kids.len == 0: return no_chase()
+  # iterative: lets and vars, one while, a return
+  var wi = -1
+  for i in 0..b.kids.len:
+    if b.kids[i].k == "while": wi = i
+  if wi >= 0:
+    if wi != b.kids.len - 2 or b.kids[b.kids.len - 1].k != "return" or b.kids[b.kids.len - 1].kids.len != 1: return no_chase()
+    var vn: [Str] = []
+    var vt: [Str] = []
+    var vi: [Node] = []
+    var vars: {Str: Bool} = {}
+    for i in 0..wi:
+      let d = b.kids[i]
+      if d.k != "let" or d.kids.len != 1 or d.name in scope: return no_chase()
+      if not chase_pure(g, d.kids[0], scope, name): return no_chase()
+      let ty = chase_static(g, d, scope)
+      if not chase_scalar(ty): return no_chase()
+      vn.push(d.name + "")
+      vt.push(ty + "")
+      vi.push(copy_node(d.kids[0]))
+      scope[d.name] = ty + ""
+      if d.flag: vars[d.name] = true
+    let w = b.kids[wi]
+    if w.kids.len != 2 or w.flag2 or not chase_pure(g, w.kids[0], scope, name): return no_chase()
+    if not chase_assigns(g, w.kids[1], scope, vars, name): return no_chase()
+    if not chase_pure(g, b.kids[wi + 1].kids[0], scope, name): return no_chase()
+    if vars.len == 0: return no_chase()
+    return Chase(true, true, pn, pt, vn, vt, vi, copy_node(w.kids[0]), copy_node(w.kids[1]), copy_node(b.kids[wi + 1].kids[0]), blank_node())
+  var ok = true
+  let st = chase_conv(g, b, 0, name, pn, scope, &ok)
+  if not ok: return no_chase()
+  # (a recursive chase must recurse: else it's an ordinary function)
+  if not chase_has_cont(st): return no_chase()
+  return Chase(true, false, pn, pt, [], [], [], blank_node(), blank_node(), blank_node(), st)
 
-# a return of a value or of a descent, or an if chain whose every branch is one (ending with else)
-fn tree_branch(st: Node, f: Str, ps: [Param], tp: Int, n: Str, names: {Str: Bool}) -> Bool:
-  if st.k == "return":
-    if st.kids.len != 1: return false
-    let e = st.kids[0]
-    if tree_descent(e, f, ps, tp, n): return true
-    return tree_pure(e, names, n)
-  if st.k != "if" or st.flag2 or st.kids.len != 3: return false
-  if not tree_pure(st.kids[0], names, n): return false
-  if st.kids[1].kids.len != 1 or not tree_branch(st.kids[1].kids[0], f, ps, tp, n, names): return false
-  let els = st.kids[2]
-  if els.kids.len != 1: return false
-  return tree_branch(els.kids[0], f, ps, tp, n, names)
-
-# f(n.field, the same other parameters)
-fn tree_descent(e: Node, f: Str, ps: [Param], tp: Int, n: Str) -> Bool:
-  if e.k != "call" or e.kids[0].k != "name" or e.kids[0].name != f or e.kids.len != ps.len + 1: return false
-  for i in 0..ps.len:
-    let a = e.kids[i + 1]
-    if a.flag or a.kids.len != 1: return false
-    let x = a.kids[0]
-    if i == tp:
-      if x.k != "field" or x.kids[0].k != "name" or x.kids[0].name != n: return false
-    elif x.k != "name" or x.name != ps[i].name: return false
-  return true
-
-# literals, the parameters, n's fields, arithmetic, comparisons, and/or/not: nothing that calls
-fn tree_pure(e: Node, names: {Str: Bool}, n: Str) -> Bool:
-  if e.k == "int" or e.k == "float" or e.k == "bool": return true
-  if e.k == "name": return e.name in names
-  if e.k == "field": return n != "" and e.kids[0].k == "name" and e.kids[0].name == n
-  if e.k == "un": return (e.op == "-" or e.op == "not") and tree_pure(e.kids[0], names, n)
-  if e.k == "bin":
-    let ops = ["+", "-", "*", "/", "%", "<", ">", "<=", ">=", "==", "!=", "and", "or", "&", "|", "^"]
-    if not has_str(ops, e.op): return false
-    return tree_pure(e.kids[0], names, n) and tree_pure(e.kids[1], names, n)
+fn chase_has_cont(s: Node) -> Bool:
+  if s.k == "$cont": return true
+  for k in s.kids:
+    if chase_has_cont(k): return true
   return false
 
-# e with the names in ren renamed (the search's names, bound to the slot's values while generating),
-# with new ids
-fn tree_rename(var g: G, e: Node, ren: {Str: Str}) -> Node:
+# The type a local's declaration gives it (written, or of a literal or simple expression), or ""
+fn chase_static(g: G, d: Node, scope: {Str: Str}) -> Str:
+  if d.ty != "": return d.ty + ""
+  return chase_ety(g, d.kids[0], scope)
+
+fn chase_ety(g: G, e: Node, scope: {Str: Str}) -> Str:
+  if e.k == "int": return "Int"
+  if e.k == "float": return "Float"
+  if e.k == "bool": return "Bool"
+  if e.k == "char": return "Byte"
+  if e.k == "name": return scope.get(e.name, "") + ""
+  if e.k == "index":
+    let t = chase_ety(g, e.kids[0], scope)
+    if t.len > 2 and t[0] == '[': return t[1..t.len - 1]
+    return ""
+  if e.k == "un": return chase_ety(g, e.kids[0], scope)
+  if e.k == "bin":
+    if has_str(["<", ">", "<=", ">=", "==", "!=", "and", "or"], e.op): return "Bool"
+    return chase_ety(g, e.kids[0], scope)
+  if e.k == "field" and e.name == "len": return "Int"
+  return ""
+
+# (iterative) a while body that only assigns the vars, with ifs
+fn chase_assigns(g: G, b: Node, scope: {Str: Str}, vars: {Str: Bool}, f: Str) -> Bool:
+  if b.kids.len == 0: return false
+  for st in b.kids:
+    if st.k == "assign":
+      if st.kids[0].k != "name" or not (st.kids[0].name in vars): return false
+      if not has_str(["=", "+=", "-=", "*=", "|=", "&=", "^="], st.op): return false
+      if not chase_pure(g, st.kids[1], scope, f): return false
+    elif st.k == "if":
+      if st.flag2 or not chase_pure(g, st.kids[0], scope, f): return false
+      if not chase_assigns(g, st.kids[1], scope, vars, f): return false
+      if st.kids.len == 3:
+        let els = st.kids[2]
+        if els.kids.len == 1 and els.kids[0].k == "if" and els.kids[0].elif_:
+          var one = blank_node()
+          one.k = "block"
+          one.kids.push(copy_node(els.kids[0]))
+          if not chase_assigns(g, one, scope, vars, f): return false
+        elif not chase_assigns(g, els, scope, vars, f): return false
+    else: return false
+  return true
+
+# (recursive) the statements of block b from i on as a step: $if (cond, then, else), $iflet (name;
+# the link parameter, then, else), $cont (the new arguments), $done (the value)
+fn chase_conv(g: G, b: Node, i: Int, f: Str, pn: [Str], scope: {Str: Str}, var ok: Bool) -> Node:
+  var out = blank_node()
+  if i >= b.kids.len:
+    ok = false
+    return out
+  let st = b.kids[i]
+  if st.k == "return":
+    if st.kids.len != 1:
+      ok = false
+      return out
+    let e = st.kids[0]
+    if e.k == "call" and e.kids[0].k == "name" and e.kids[0].name == f:
+      if e.kids.len != pn.len + 1:
+        ok = false
+        return out
+      out.k = "$cont"
+      for a in 1..e.kids.len:
+        let x = e.kids[a]
+        if x.flag or x.kids.len != 1 or not chase_pure(g, x.kids[0], scope, f):
+          ok = false
+          return out
+        # (a list goes down unchanged: it's read once for all)
+        let pty = scope.get(pn[a - 1], "")
+        if pty.len > 0 and pty[0] == '[' and not (x.kids[0].k == "name" and x.kids[0].name == pn[a - 1]):
+          ok = false
+          return out
+        out.kids.push(copy_node(x.kids[0]))
+      return out
+    if not chase_pure(g, e, scope, f):
+      ok = false
+      return out
+    out.k = "$done"
+    out.kids.push(copy_node(e))
+    return out
+  if st.k != "if" or st.flag:
+    ok = false
+    return out
+  var inner: {Str: Str} = {}
+  for k, v in scope: inner[k] = v + ""
+  if st.flag2:
+    let c = st.kids[0]
+    if c.k != "name" or not (c.name in scope) or not chase_link(g, scope[c.name]) or st.name in scope:
+      ok = false
+      return out
+    out.k = "$iflet"
+    out.name = st.name + ""
+    let lt = scope[c.name]
+    inner[st.name] = "&" + lt[0..lt.len - 1]
+    out.kids.push(copy_node(c))
+  else:
+    if not chase_pure(g, st.kids[0], scope, f):
+      ok = false
+      return out
+    out.k = "$if"
+    out.kids.push(copy_node(st.kids[0]))
+  out.kids.push(chase_conv(g, st.kids[1], 0, f, pn, inner, &ok))
+  if st.kids.len == 3: out.kids.push(chase_conv(g, st.kids[2], 0, f, pn, scope, &ok))
+  else: out.kids.push(chase_conv(g, b, i + 1, f, pn, scope, &ok))
+  return out
+
+# A value a chase may compute: literals, names in scope (a binding only under a field), fields,
+# list elements, arithmetic, comparisons, and/or/not, struct constructors; no other calls.
+fn chase_pure(g: G, e: Node, scope: {Str: Str}, f: Str) -> Bool:
+  if e.k == "int" or e.k == "float" or e.k == "bool" or e.k == "char": return true
+  if e.k == "str": return all_text(e)
+  if e.k == "name": return e.name in scope and not scope[e.name].startswith("&")
+  if e.k == "field":
+    let o = e.kids[0]
+    if o.k == "name" and o.name in scope: return true
+    return chase_pure(g, o, scope, f)
+  if e.k == "index": return e.kids.len == 2 and chase_pure(g, e.kids[0], scope, f) and chase_pure(g, e.kids[1], scope, f)
+  if e.k == "un": return (e.op == "-" or e.op == "not") and chase_pure(g, e.kids[0], scope, f)
+  if e.k == "bin":
+    if not has_str(["+", "-", "*", "/", "%", "<", ">", "<=", ">=", "==", "!=", "and", "or", "&", "|", "^", "+%", "-%", "*%", "<<", ">>", ">>>"], e.op): return false
+    return chase_pure(g, e.kids[0], scope, f) and chase_pure(g, e.kids[1], scope, f)
+  if e.k == "call" and e.kids[0].k == "name" and e.kids[0].name in g.structs and e.kids[0].name != f:
+    for a in 1..e.kids.len:
+      if e.kids[a].kids.len != 1 or not chase_pure(g, e.kids[a].kids[0], scope, f): return false
+    return true
+  return false
+
+# ---- the loop
+
+type CSite:
+  ok: Bool
+  call: Node        # the call of the chase
+  fname: Str
+  args: [Node]      # its arguments, the body's earlier lets put in
+
+fn no_site() -> CSite:
+  return CSite(false, blank_node(), "", [])
+
+# A call of a chase in loop n's body that chase_loop can run early (see above)
+fn chase_site(var g: G, n: Node) -> CSite:
+  let body = n.kids[n.kids.len - 1]
+  if g.par_on or g.spec or g.chase_fns.len == 0: return no_site()
+  var calls: [Node] = []
+  chase_calls(g, body, &calls)
+  if calls.len != 1: return no_site()
+  if chase_exits(body, 0): return no_site()
+  let call = calls[0]
+  let fname = call.kids[0].name + ""
+  if lookup(g, fname) >= 0 or call.kids.len != g.fns[fname].params.len + 1: return no_site()
+  # (the statement it's in, through which only plain expressions lead to it)
+  var si = -1
+  for i in 0..body.kids.len:
+    if si < 0 and chase_reaches(body.kids[i], call.id, true): si = i
+  if si < 0: return no_site()
+  var written: {Str: Bool} = {}
+  chase_written(body, &written)
+  var lets: {Str: Node} = {}
+  for i in 0..si:
+    let st = body.kids[i]
+    if st.k == "let" and not st.flag and st.kids.len == 1 and st.name != "": lets[st.name] = copy_node(st.kids[0])
+  var args: [Node] = []
+  for a in 1..call.kids.len:
+    let x = call.kids[a]
+    if x.flag or x.kids.len != 1: return no_site()
+    var ok = true
+    let e = chase_inline(g, x.kids[0], lets, n.name, written, 0, &ok)
+    if not ok: return no_site()
+    args.push(e)
+  return CSite(true, copy_node(call), fname, args)
+
+fn chase_calls(g: G, e: Node, var out: [Node]):
+  if e.k == "call" and e.kids[0].k == "name" and e.kids[0].name in g.chase_fns: out.push(copy_node(e))
+  for k in e.kids: chase_calls(g, k, &out)
+
+# break, continue (not inside a loop of their own), return, fail, ?, or a nested function
+fn chase_exits(e: Node, depth: Int) -> Bool:
+  if e.k == "return" or e.k == "fail" or e.k == "try" or e.k == "fnstmt" or e.k == "spawn" or e.k == "select": return true
+  if (e.k == "break" or e.k == "continue") and depth == 0: return true
+  var d = depth
+  if e.k == "while" or e.k == "range" or e.k == "each": d = depth + 1
+  for k in e.kids:
+    if chase_exits(k, d): return true
+  return false
+
+# whether node id is reached from e, a statement, through plain expressions (always evaluated)
+fn chase_reaches(e: Node, id: Int, top: Bool) -> Bool:
+  if e.id == id: return true
+  if top:
+    if e.k == "let" or e.k == "exprstmt":
+      return e.kids.len > 0 and chase_reaches(e.kids[0], id, false)
+    if e.k == "assign": return e.kids.len == 2 and chase_reaches(e.kids[1], id, false)
+    if e.k == "if" and not e.flag2: return chase_reaches(e.kids[0], id, false)
+    return false
+  if e.k == "orelse" or e.k == "lambda" or e.k == "block" or e.k == "if": return false
+  if e.k == "bin" and (e.op == "and" or e.op == "or"): return false
+  for k in e.kids:
+    if chase_reaches(k, id, false): return true
+  return false
+
+# names the body may change: assigned, passed with &, a method called on, changed by for-var or if-var
+fn chase_written(e: Node, var out: {Str: Bool}):
+  if e.k == "assign" and e.kids.len > 0: out[root_name_node(e.kids[0])] = true
+  if e.k == "ref" and e.kids.len > 0: out[root_name_node(e.kids[0])] = true
+  if e.k == "call" and e.kids[0].k == "field": out[root_name_node(e.kids[0].kids[0])] = true
+  if (e.k == "each" or e.k == "if") and e.flag and e.kids.len > 0: out[root_name_node(e.kids[0])] = true
+  if e.k == "let" and e.name != "": out[e.name] = true
+  for k in e.kids: chase_written(k, &out)
+
+# e with the body's earlier lets put in, when it reads only the counter, those, and names the body
+# doesn't change, with literals, fields, elements and arithmetic
+fn chase_inline(g: G, e: Node, lets: {Str: Node}, ctr: Str, written: {Str: Bool}, depth: Int, var ok: Bool) -> Node:
+  if depth > 20:
+    ok = false
+    return blank_node()
+  if e.k == "name":
+    if e.name in lets: return chase_inline(g, lets[e.name], lets, ctr, written, depth + 1, &ok)
+    if e.name != ctr and (e.name in written or lookup(g, e.name) < 0): ok = false
+    return copy_node(e)
+  if e.k == "int" or e.k == "float" or e.k == "bool" or e.k == "char": return copy_node(e)
+  if e.k == "field" or e.k == "index" or e.k == "un" or (e.k == "bin" and e.op != "and" and e.op != "or"):
+    var c = copy_node(e)
+    c.kids = []
+    for k in e.kids: c.kids.push(chase_inline(g, k, lets, ctr, written, depth, &ok))
+    return c
+  ok = false
+  return blank_node()
+
+fn chase_mentions(e: Node, name: Str) -> Bool:
+  if e.k == "name" and e.name == name: return true
+  for k in e.kids:
+    if chase_mentions(k, name): return true
+  return false
+
+# The interleaved form of range loop n (see above); false when it isn't one
+fn chase_loop(var g: G, n: Node) -> Bool:
+  if n.is_par or n.flag or n.flag2 or n.id in g.chase_skip: return false
+  let site = chase_site(&g, n)
+  if not site.ok: return false
+  let fname = site.fname + ""
+  let ch = chase_shape(g, g.chase_fns[fname], fname)
+  if not ch.ok: return false
+  let fret = g.fns[fname].ret + ""
+  let np = ch.pnames.len
+  # (list and link arguments must not change with the pass: they're read once)
+  for i in 0..np:
+    if not chase_scalar(ch.ptys[i]) and chase_mentions(site.args[i], n.name): return false
+  let body = n.kids[n.kids.len - 1]
+  var gn = CHASE_G_LIST
+  for t in ch.ptys:
+    if chase_link(g, t): gn = CHASE_G_LINK
+  let W = CHASE_W
+  let a = value(&g, n.kids[0], "Int")
+  let b = value(&g, n.kids[1], "Int")
+  open(&g, "{{   /* " + fname + "(): {gn} calls at a time (chase_loop) */")
+  let lo = tmp(&g)
+  let hi = tmp(&g)
+  emit(&g, "int64_t " + lo + " = " + a.code + ", " + hi + " = " + b.code + ";")
+  # the state, a slot each: the parameters (lists once for all), then the locals
+  var sn: [Str] = []
+  var st: [Str] = []
+  var sc: [Str] = []
+  var ren: {Str: Str} = {}
+  let j = tmp(&g)
+  var lists: [Str] = []
+  var linv: [Str] = []
+  for i in 0..np:
+    let t = ch.ptys[i]
+    let nm = "$c" + tmp(&g)
+    ren[ch.pnames[i]] = nm
+    if not chase_scalar(t) and not chase_link(g, t):
+      let lp = place(&g, site.args[i])
+      if not lp.ok: return chase_undo(&g)
+      read_check(g, lp, n.line)
+      let lt = tmp(&g)
+      emit(&g, ct(g, t) + " *" + lt + " = &" + lp.code + ";")
+      linv.push(nm + "")
+      lists.push(lt + "")
+      sn.push(nm + "")
+      st.push(t + "")
+      sc.push("(*" + lt + ")")
+      continue
+    let arr = tmp(&g)
+    emit(&g, ct(g, t) + " " + arr + "[{gn}];")
+    sn.push(nm + "")
+    st.push(t + "")
+    sc.push(arr + "[" + j + "]")
+  for i in 0..ch.vnames.len:
+    let nm = "$c" + tmp(&g)
+    ren[ch.vnames[i]] = nm
+    let arr = tmp(&g)
+    emit(&g, ct(g, ch.vtys[i]) + " " + arr + "[{gn}];")
+    sn.push(nm + "")
+    st.push(ch.vtys[i] + "")
+    sc.push(arr + "[" + j + "]")
+  let bad = tmp(&g)
+  let pass = tmp(&g)
+  let on = tmp(&g)
+  let ring = tmp(&g)
+  let rdy = tmp(&g)
+  let ip = tmp(&g)
+  let q = tmp(&g)
+  let failv = tmp(&g)
+  let live = tmp(&g)
+  let lim = tmp(&g)
+  let hops = tmp(&g)
+  let ph = tmp(&g)
+  let go = tmp(&g)
+  let res = tmp(&g)
+  let rt = ct(g, fret)
+  emit(&g, "uint64_t " + bad + "[{gn}]; int64_t " + pass + "[{gn}]; bool " + on + "[{gn}] = {{0}};")
+  emit(&g, rt + " " + ring + "[{W}]; bool " + rdy + "[{W}] = {{0}};")
+  emit(&g, "int64_t " + ip + " = " + lo + ", " + q + " = " + lo + ", " + failv + " = " + hi + ", " + lim + " = 0, " + hops + " = 0; int " + live + " = 0;")
+  # (lists the calls read: interleaved from the start when they're big; a tree: after the sample)
+  var big = "false"
+  if lists.len > 0:
+    var terms: [Str] = []
+    for i in 0..lists.len:
+      terms.push("(uint64_t)" + lists[i] + "->len * sizeof(*" + lists[i] + "->data)")
+    big = "(" + join(terms, " + ") + " >= (uint64_t){CHASE_BYTES})"
+  var haslink = false
+  for t in st:
+    if chase_link(g, t): haslink = true
+  emit(&g, "bool " + go + " = " + big + ";")
+  if lists.len > 0 and not haslink:
+    # (no link to sample: small lists go to the plain loop at once)
+    emit(&g, "if (!" + go + ") " + failv + " = " + lo + ";")
+  if not ch.iter: chase_binds(&g, ch.step, &ren)
+  let pf = chase_prefetches(g, ch, ren, sn, sc, lists, linv)
+  let before = snapshot(g)
+  open(&g, "for (int " + ph + " = 0; " + ph + " < 2; " + ph + "++) {{")
+  emit(&g, "if (" + ph + " == 1 && !(" + go + " || " + hops + " >= (int64_t){CHASE_HOPS} * (" + ip + " - " + lo + "))) break;")
+  emit(&g, lim + " = " + ph + " == 0 && " + hi + " - " + lo + " > {CHASE_SAMPLE} && !" + go + " ? " + lo + " + {CHASE_SAMPLE} : " + hi + ";")
+  open(&g, "for (;;) {{")
+  open(&g, "for (int " + j + " = 0; " + j + " < {gn}; " + j + "++) {{")
+  emit(&g, rt + " " + res + "; memset(&" + res + ", 0, sizeof " + res + ");")
+  open(&g, "if (!" + on + "[" + j + "]) {{")
+  # issue: the next pass's arguments (tried code, the slot's flag), its locals' first values
+  emit(&g, "if (" + ip + " >= " + lim + " || " + ip + " >= " + failv + " || " + ip + " - " + q + " >= {W}) continue;")
+  emit(&g, bad + "[" + j + "] = 0; " + pass + "[" + j + "] = " + ip + ";")
+  let sspec = g.spec
+  let sflag = g.spec_flag + ""
+  g.spec = true
+  g.spec_flag = "&" + bad + "[" + j + "]"
+  push_scope(&g, false)
+  let cv = new_var(&g, n.name, "Int", ip, "local", false, false, n.line)
+  declare(&g, cv)
+  for i in 0..np:
+    if has_str(linv, sn[i]): continue
+    let t = ch.ptys[i]
+    if chase_link(g, t):
+      let lp = place(&g, site.args[i])
+      if not lp.ok:
+        g.spec = sspec
+        g.spec_flag = sflag
+        return chase_undo(&g)
+      emit(&g, sc[i] + " = " + lp.code + ";")
+    else:
+      let v = value(&g, site.args[i], t)
+      emit(&g, sc[i] + " = " + v.code + ";")
+  g.scopes.pop()
+  push_scope(&g, false)
+  for i in 0..sn.len:
+    let sv = new_var(&g, sn[i], st[i], sc[i], "local", i >= np, false, n.line)
+    declare(&g, sv)
+  for i in 0..ch.vnames.len:
+    let vn0 = chase_rename(&g, ch.vinit[i], ren)
+    let v = value(&g, vn0, ch.vtys[i])
+    emit(&g, sc[np + i] + " = " + v.code + ";")
+  g.scopes.pop()
+  emit(&g, on + "[" + j + "] = 1; " + live + "++; " + ip + "++;")
+  emit(&g, "if (" + bad + "[" + j + "]) goto " + res + "_end;")
+  if pf != "": emit(&g, pf)
+  emit(&g, "continue;")
+  close(&g)
+  # a step: one link of the slot's call
+  open(&g, "{{")
+  push_scope(&g, false)
+  for i in 0..sn.len:
+    let sv = new_var(&g, sn[i], st[i], sc[i], "local", i >= np, false, n.line)
+    declare(&g, sv)
+  if ch.iter:
+    let cn0 = chase_rename(&g, ch.cond, ren)
+    let c = value(&g, cn0, "Bool")
+    open(&g, "if (" + c.code + ") {{")
+    let wb0 = chase_rename(&g, ch.wbody, ren)
+    block(&g, wb0, false)
+    emit(&g, hops + "++; if (!" + bad + "[" + j + "]) {{ " + pf + "continue; }}")
+    close(&g)
+    open(&g, "else {{")
+    let rn0 = chase_rename(&g, ch.ret, ren)
+    let rv = value(&g, rn0, fret)
+    emit(&g, res + " = " + rv.code + ";")
+    close(&g)
+  else:
+    let sp0 = chase_rename(&g, ch.step, ren)
+    chase_gen(&g, sp0, sn, sc, np, fret, res, hops, bad + "[" + j + "]", pf)
+  g.scopes.pop()
+  close(&g)
+  g.spec = sspec
+  g.spec_flag = sflag
+  # done: the result into the ring, or the pass failed
+  emit(&g, res + "_end:;")
+  emit(&g, on + "[" + j + "] = 0; " + live + "--;")
+  var dropres = ""
+  if not is_copy(g, fret): dropres = " " + drop_code(g, fret, res)
+  emit(&g, "if (" + bad + "[" + j + "]) {{ if (" + pass + "[" + j + "] < " + failv + ") " + failv + " = " + pass + "[" + j + "];" + dropres + " }}")
+  emit(&g, "else {{ " + ring + "[" + pass + "[" + j + "] & {W - 1}] = " + res + "; " + rdy + "[" + pass + "[" + j + "] & {W - 1}] = 1; }}")
+  close(&g)
+  # the bodies of the passes whose calls are done, in order
+  g.call_subst[site.call.id] = ring + "[" + q + " & {W - 1}]"
+  open(&g, "while (" + q + " < " + ip + " && " + q + " < " + failv + " && " + rdy + "[" + q + " & {W - 1}]) {{")
+  emit(&g, rdy + "[" + q + " & {W - 1}] = 0;")
+  push_scope(&g, false)
+  let qv = new_var(&g, n.name, "Int", q, "local", false, false, n.line)
+  declare(&g, qv)
+  g.loops.push(Loop([], [], false))
+  block(&g, body, false)
+  g.loops.pop()
+  g.scopes.pop()
+  emit(&g, q + "++;")
+  close(&g)
+  g.call_subst.remove(site.call.id)
+  emit(&g, "if (" + live + " == 0 && (" + ip + " >= " + lim + " || " + ip + " >= " + failv + ") && (" + q + " >= " + ip + " || " + q + " >= " + failv + ")) break;")
+  close(&g)
+  close(&g)
+  restore(&g, before)
+  # (results of passes after a failure, never used)
+  if not is_copy(g, fret):
+    emit(&g, "for (int " + j + " = 0; " + j + " < {W}; " + j + "++) if (" + rdy + "[" + j + "]) {{ " + drop_code(g, fret, ring + "[" + j + "]") + " }}")
+  # the rest in the plain loop: after a failure (from it) or a sample of a small input
+  let from = tmp(&g)
+  emit(&g, "int64_t " + from + " = " + failv + " < " + ip + " ? " + failv + " : " + ip + ";")
+  push_scope(&g, false)
+  let fv = "$c" + tmp(&g)
+  let hv = "$c" + tmp(&g)
+  let fvi = new_var(&g, fv, "Int", from, "local", false, false, n.line)
+  declare(&g, fvi)
+  let hvi = new_var(&g, hv, "Int", hi, "local", false, false, n.line)
+  declare(&g, hvi)
+  var r2 = copy_node(n)
+  var e0 = synth_node(&g, "name", n.line)
+  e0.name = fv
+  var e1 = synth_node(&g, "name", n.line)
+  e1.name = hv
+  r2.kids[0] = e0
+  r2.kids[1] = e1
+  g.chase_skip[n.id] = true
+  s_range(&g, r2)
+  g.chase_skip.remove(n.id)
+  g.scopes.pop()
+  close(&g)
+  if g.rep_on and g.rep_mute == 0 and g.reports.len > 0:
+    let last = g.reports.len - 1
+    g.reports[last].notes.push(fname + "() calls run {gn} at a time, interleaved")
+  return true
+
+# (each binding of the recursive form under a new name, so none meets the loop's)
+fn chase_binds(var g: G, s: Node, var ren: {Str: Str}):
+  if s.k == "$iflet" and not (s.name in ren): ren[s.name] = "$c" + tmp(&g)
+  for k in s.kids: chase_binds(&g, k, &ren)
+
+# e with the names in ren renamed (the chase's names, bound to the slot's values while generating;
+# bindings too), with new ids
+fn chase_rename(var g: G, e: Node, ren: {Str: Str}) -> Node:
   var c = synth_node(&g, e.k, e.line)
   c.name = e.name + ""
   c.name2 = e.name2 + ""
@@ -12186,192 +12661,97 @@ fn tree_rename(var g: G, e: Node, ren: {Str: Str}) -> Node:
   c.flag = e.flag
   c.flag2 = e.flag2
   c.elif_ = e.elif_
-  if e.k == "name" and e.name in ren: c.name = ren[e.name] + ""
-  for k in e.kids: c.kids.push(tree_rename(&g, k, ren))
+  if (e.k == "name" or e.k == "$iflet") and e.name in ren: c.name = ren[e.name] + ""
+  for k in e.kids: c.kids.push(chase_rename(&g, k, ren))
   return c
 
-# The interleaved loop for each_as_range's loop n (r: its range form, ln: the list), or false when the
-# loop isn't one (see above)
-fn tree_loop(var g: G, n: Node, r: Node, ln: Str) -> Bool:
-  let body = n.kids[1]
-  if body.kids.len != 1: return false
-  let st = body.kids[0]
-  var call = blank_node()
-  var form = ""
-  var acc = ""
-  var lit = 0
-  if st.k == "assign" and st.op == "+=" and st.kids[0].k == "name" and st.kids[1].k == "call":
-    form = "sum"
-    acc = st.kids[0].name + ""
-    call = copy_node(st.kids[1])
-  elif st.k == "if" and not st.flag2 and st.kids.len == 2 and st.kids[0].k == "call" and st.kids[1].kids.len == 1:
-    let a = st.kids[1].kids[0]
-    if a.k != "assign" or a.op != "+=" or a.kids[0].k != "name" or a.kids[1].k != "int" or a.kids[1].big: return false
-    form = "count"
-    acc = a.kids[0].name + ""
-    lit = a.kids[1].ival
-    call = copy_node(st.kids[0])
-  else: return false
-  if call.kids[0].k != "name": return false
-  let fname = call.kids[0].name + ""
-  if not (fname in g.tree_fns) or lookup(g, fname) >= 0: return false
-  let fret = g.fns[fname].ret + ""
-  var pnames: [Str] = []
-  var ptys: [Str] = []
-  for pa in g.fns[fname].params:
-    pnames.push(pa.name + "")
-    ptys.push(pa.ty + "")
-  if (form == "sum" and fret != "Int") or (form == "count" and fret != "Bool"): return false
-  let av = lookup(g, acc)
-  if av < 0 or g.vars[av].ty != "Int" or not g.vars[av].mutable: return false
-  if call.kids.len != pnames.len + 1: return false
-  let sh = tree_shape(g, g.tree_fns[fname], fname)
-  if not sh.ok: return false
-  # the arguments: the tree a variable, the others the element, a variable or a literal
-  for i in 0..pnames.len:
-    let a = call.kids[i + 1]
-    if a.flag or a.kids.len != 1: return false
-    let x = a.kids[0]
-    if i == sh.tp:
-      if x.k != "name" or x.name == acc or x.name == n.name: return false
-      let rv = lookup(g, x.name)
-      if rv < 0 or g.vars[rv].ty != ptys[i]: return false
-    elif x.k == "name":
-      if x.name == acc: return false
-      if x.name == n.name:
-        if ptys[i] != "Int": return false
-      elif lookup(g, x.name) < 0: return false
-    elif not (x.k == "int" or x.k == "float" or x.k == "bool"): return false
-  let tty = ptys[sh.tp] + ""
-  let nty = tty[0..tty.len - 1]
-  let ct_t = ct(g, tty)
-  let lv = var_lv(g, lookup(g, ln))
-  let accl = var_lv(g, av)
-  open(&g, "{{   /* " + fname + "(): {TREE_G} searches at a time (tree_loop) */")
-  let bad = tmp(&g)
-  let acc0 = tmp(&g)
-  let root = tmp(&g)
-  let cur = tmp(&g)
-  let kp = tmp(&g)
-  let on = tmp(&g)
-  let nx = tmp(&g)
-  let nn = tmp(&g)
-  let live = tmp(&g)
-  let j = tmp(&g)
-  let tc = tmp(&g)
-  let res = tmp(&g)
-  emit(&g, "uint64_t " + bad + " = 0; int64_t " + acc0 + " = " + accl + ";")
-  # (read where they are, as a call borrows them)
-  let rp = place(&g, call.kids[sh.tp + 1].kids[0])
-  read_check(g, rp, n.line)
-  emit(&g, ct_t + " " + root + " = " + rp.code + ";")
-  # (the search's names, renamed so they can't meet the loop's, bound to the slot's values)
-  var ren: {Str: Str} = {}
-  var binds: [Str] = []
-  var btys: [Str] = []
-  var bcs: [Str] = []
-  for i in 0..pnames.len:
-    if i == sh.tp: continue
-    let pn = pnames[i] + ""
-    let x = call.kids[i + 1].kids[0]
-    let nm = "$il" + tmp(&g)
-    ren[pn] = nm
-    binds.push(nm)
-    btys.push(ptys[i] + "")
-    if x.k == "name" and x.name == n.name: bcs.push(kp + "[" + j + "]")
-    else:
-      let iv = tmp(&g)
-      let xc = value(&g, x, ptys[i])
-      emit(&g, ct(g, ptys[i]) + " " + iv + " = " + xc.code + ";")
-      bcs.push(iv)
-  let nb = "$il" + tmp(&g)
-  ren[sh.bind] = nb
-  let lim = tmp(&g)
-  let hops = tmp(&g)
-  let ph = tmp(&g)
-  let from = tmp(&g)
-  emit(&g, ct_t + " " + cur + "[{TREE_G}]; int64_t " + kp + "[{TREE_G}]; bool " + on + "[{TREE_G}];")
-  emit(&g, "int64_t " + nx + " = 0, " + nn + " = (" + lv + ").len, " + lim + " = 0, " + hops + " = 0; int " + live + " = 0;")
-  # (the first TREE_SAMPLE searches, interleaved, also count their hops: a tree they cross in fewer
-  # than TREE_HOPS each is mostly in cache, where the plain loop is faster, so it does the rest)
-  open(&g, "for (int " + ph + " = 0; " + ph + " < 2 && !" + bad + "; " + ph + "++) {{")
-  emit(&g, "if (" + ph + " == 1 && (" + hops + " < (int64_t){TREE_HOPS} * " + nx + " || " + nx + " >= " + nn + ")) break;")
-  emit(&g, lim + " = " + ph + " == 0 && " + nn + " > {TREE_SAMPLE} ? {TREE_SAMPLE} : " + nn + ";")
-  emit(&g, "for (int " + j + " = 0; " + j + " < {TREE_G}; " + j + "++) {{ " + on + "[" + j + "] = " + nx + " < " + lim + "; if (" + on + "[" + j + "]) {{ " + cur + "[" + j + "] = " + root + "; " + kp + "[" + j + "] = (" + lv + ").data[" + nx + "++]; " + live + "++; }} }}")
-  open(&g, "while (" + live + " > 0 && !" + bad + ") {{")
-  open(&g, "for (int " + j + " = 0; " + j + " < {TREE_G}; " + j + "++) {{")
-  emit(&g, "if (!" + on + "[" + j + "]) continue;")
-  emit(&g, ct_t + " " + tc + " = " + cur + "[" + j + "]; " + ct(g, fret) + " " + res + ";")
-  push_scope(&g, false)
-  for i in 0..binds.len:
-    let bv = new_var(&g, binds[i], btys[i], bcs[i], "local", false, false, n.line)
-    declare(&g, bv)
-  let sspec = g.spec
-  let sflag = g.spec_flag + ""
-  g.spec = true
-  g.spec_flag = "&" + bad
-  open(&g, "if (" + tc + ") {{")
-  push_scope(&g, false)
-  let nv = new_var(&g, nb, nty, tc, "ref", false, true, n.line)
-  declare(&g, nv)
-  let sb = tree_rename(&g, sh.body, ren)
-  tree_gen(&g, sb, fname, sh.tp, cur + "[" + j + "]", res, tty, fret, hops)
-  g.scopes.pop()
-  close(&g)
-  open(&g, "else {{")
-  let e0n = tree_rename(&g, sh.e0, ren)
-  let e0 = value(&g, e0n, fret)
-  emit(&g, res + " = " + e0.code + ";")
-  close(&g)
-  g.spec = sspec
-  g.spec_flag = sflag
-  g.scopes.pop()
-  if form == "sum": emit(&g, accl + " = vu_vf_add(" + accl + ", " + res + ", &" + bad + ");")
-  else: emit(&g, "if (" + res + ") " + accl + " = vu_vf_add(" + accl + ", {lit}, &" + bad + ");")
-  emit(&g, "if (" + nx + " < " + lim + ") {{ " + cur + "[" + j + "] = " + root + "; " + kp + "[" + j + "] = (" + lv + ").data[" + nx + "++]; }} else {{ " + on + "[" + j + "] = 0; " + live + "--; }}")
-  close(&g)
-  close(&g)
-  close(&g)
-  # (the plain loop does the rest after a sample of a small tree, and all of it after a failure: from
-  # the start, so it stops where it always would)
-  emit(&g, "int64_t " + from + " = " + nx + ";")
-  emit(&g, "if (" + bad + ") {{ " + accl + " = " + acc0 + "; " + from + " = 0; }}")
-  open(&g, "if (" + from + " < " + nn + ") {{")
-  push_scope(&g, false)
-  let fv = "$il" + tmp(&g)
-  let fvi = new_var(&g, fv, "Int", from, "local", false, false, n.line)
-  declare(&g, fvi)
-  var r2 = copy_node(r)
-  var st0 = synth_node(&g, "name", n.line)
-  st0.name = fv
-  r2.kids[0] = st0
-  s_range(&g, r2)
-  g.scopes.pop()
-  close(&g)
-  close(&g)
-  if g.rep_on and g.rep_mute == 0 and g.reports.len > 0:
-    let last = g.reports.len - 1
-    g.reports[last].notes.push(fname + "() searches run {TREE_G} at a time, interleaved")
-  return true
+fn chase_undo(var g: G) -> Bool:
+  err(g, 0, "internal error: chase_loop gave up after starting")
+  return false
 
-# A branch of the search: a descent moves the slot to the child and goes on to the next slot; a value
-# is the search's result
-fn tree_gen(var g: G, st: Node, f: Str, tp: Int, slot: Str, res: Str, tty: Str, rty: Str, hops: Str):
-  if st.k == "return":
-    let e = st.kids[0]
-    if e.k == "call" and e.kids[0].k == "name" and e.kids[0].name == f:
-      let d = place(&g, e.kids[tp + 1].kids[0])
-      emit(&g, slot + " = " + d.code + "; __builtin_prefetch(" + slot + "); " + hops + "++; continue;")
-      return
-    let v = value(&g, e, rty)
+# What the next link reads first, to fetch: a link's node, and list[i] for each list parameter read at
+# an index that is just a state variable
+fn chase_prefetches(g: G, ch: Chase, ren: {Str: Str}, sn: [Str], sc: [Str], lists: [Str], linv: [Str]) -> Str:
+  var out = ""
+  var pairs: [Str] = []
+  if ch.iter:
+    chase_ipairs(ch.cond, &pairs)
+    chase_ipairs(ch.wbody, &pairs)
+  else: chase_ipairs(ch.step, &pairs)
+  for i in 0..sn.len:
+    var orig = ""
+    for k, v in ren:
+      if v == sn[i]: orig = k + ""
+    if i < ch.ptys.len and chase_link(g, ch.ptys[i]): out += "__builtin_prefetch(" + sc[i] + "); "
+    for pr in pairs:
+      let ws = pr.split("|")
+      if ws[1] != orig: continue
+      # (the list's place, when it's one of the parameters read once)
+      for li in 0..linv.len:
+        var lo = ""
+        for k, v in ren:
+          if v == linv[li]: lo = k + ""
+        if lo == ws[0]: out += "__builtin_prefetch(&" + lists[li] + "->data[" + sc[i] + "]); "
+  return out
+
+# "list|index" for each list[index] in e with both names
+fn chase_ipairs(e: Node, var out: [Str]):
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[1].k == "name":
+    let p = e.kids[0].name + "|" + e.kids[1].name
+    if not has_str(out, p): out.push(p)
+  for k in e.kids: chase_ipairs(k, &out)
+
+# (recursive) a step: $cont gives the slot its new state and goes on to the next slot; $done is the
+# call's result
+fn chase_gen(var g: G, s: Node, sn: [Str], sc: [Str], np: Int, rty: Str, res: Str, hops: Str, flag: Str, pf: Str):
+  if s.k == "$cont":
+    var ts: [Str] = []
+    for i in 0..np:
+      let t = tmp(&g)
+      let ty = g.vars[lookup(g, sn[i])].ty + ""
+      if s.kids[i].k == "name" and s.kids[i].name == sn[i]: ts.push("")   # (unchanged)
+      elif chase_scalar(ty):
+        let v = value(&g, s.kids[i], ty)
+        emit(&g, ct(g, ty) + " " + t + " = " + v.code + ";")
+        ts.push(t + "")
+      elif chase_link(g, ty):
+        let p = place(&g, s.kids[i])
+        if p.ok: emit(&g, ct(g, ty) + " " + t + " = " + p.code + ";")
+        else:
+          let v = value(&g, s.kids[i], ty)
+          emit(&g, ct(g, ty) + " " + t + " = " + v.code + ";")
+        ts.push(t + "")
+      else: ts.push("")
+    for i in 0..np:
+      if ts[i] != "": emit(&g, sc[i] + " = " + ts[i] + ";")
+    emit(&g, hops + "++; if (!" + flag + ") {{ " + pf + "continue; }}")
+    return
+  if s.k == "$done":
+    let v = value(&g, s.kids[0], rty)
     emit(&g, res + " = " + v.code + ";")
     return
-  let c = value(&g, st.kids[0], "Bool")
+  if s.k == "$iflet":
+    let lv = lookup(g, s.kids[0].name)
+    let lt = g.vars[lv].ty + ""
+    let bn = tmp(&g)
+    emit(&g, ct(g, lt) + " " + bn + " = " + var_lv(g, lv) + ";")
+    open(&g, "if (" + bn + ") {{")
+    push_scope(&g, false)
+    let bv = new_var(&g, s.name, lt[0..lt.len - 1], bn, "ref", false, true, s.line)
+    declare(&g, bv)
+    chase_gen(&g, s.kids[1], sn, sc, np, rty, res, hops, flag, pf)
+    g.scopes.pop()
+    close(&g)
+    open(&g, "else {{")
+    chase_gen(&g, s.kids[2], sn, sc, np, rty, res, hops, flag, pf)
+    close(&g)
+    return
+  let c = value(&g, s.kids[0], "Bool")
   open(&g, "if (" + c.code + ") {{")
-  tree_gen(&g, st.kids[1].kids[0], f, tp, slot, res, tty, rty, hops)
+  chase_gen(&g, s.kids[1], sn, sc, np, rty, res, hops, flag, pf)
   close(&g)
   open(&g, "else {{")
-  tree_gen(&g, st.kids[2].kids[0], f, tp, slot, res, tty, rty, hops)
+  chase_gen(&g, s.kids[2], sn, sc, np, rty, res, hops, flag, pf)
   close(&g)
 
 # ---- lookups fetched ahead
@@ -15014,7 +15394,7 @@ fn build(var g: G, items: [Node]) -> Str:
   thread_scan(&g, items)
   let consts = gen_consts(&g, items)
   vf_prepare(&g, items)
-  tree_prepare(&g, items)
+  chase_prepare(&g, items)
   len_prepare(&g, items)
   field_ranges(&g, items)
   var qi = 0
