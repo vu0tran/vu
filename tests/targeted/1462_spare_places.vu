@@ -1,0 +1,113 @@
+# attack: buffers reused across passes in every kind of loop and place: while, for over a list and a map, nested loops (each with its own spare), a let inside an if branch and an else branch, a generic function, a closure's loop, a method, a loop in a task, a sequential loop inside a par loop's body (one spare per pass of the par loop, on any thread), a [Str] made in a loop whose function fails out of it (the spare freed on that path), and a value captured by a closure (no reuse)
+# expect: output 494 100 220 249 19 18 -1 390 412 10
+type Bag:
+  items: [Int]
+
+fn spread(b: Bag) -> Int:
+  var t = 0
+  for x in b.items:
+    var ds: [Int] = []
+    for k in 0..x % 5:
+      ds.push(k)
+    t += ds.len
+  return t
+
+fn count_twice[T](xs: [T]) -> Int:
+  var n = 0
+  for x in xs:
+    var tmp: [Int] = []
+    tmp.push(1)
+    tmp.push(2)
+    n += tmp.len
+  return n
+
+fn fails_at(n: Int) -> Int throws:
+  var total = 0
+  for i in 0..n:
+    var ws: [Str] = []
+    for j in 0..i:
+      ws.push("w{j}")
+    if i == 7:
+      fail "stopped at {i} with {ws.len}"
+    total += ws.len
+  return total
+
+fn keys_task(own ch: Chan[Int]):
+  var t = 0
+  for q in 0..100:
+    let key = "t{q}" + "-"
+    t += key.len
+  ch.send(t)
+
+fn main():
+  var a = 0
+  var i = 0
+  while i < 50:
+    let s = "row{i}:" + "{i * i}"
+    var parts: [Int] = []
+    for j in 0..s.len:
+      if s[j] == ':':
+        parts.push(1)
+    a += s.len + parts.len
+    i += 1
+  var m: {Str: Int} = {}
+  for k in 0..20:
+    m["k{k}"] = k
+  var b = 0
+  for k, v in m:
+    let line = k + "=" + "{v}"
+    b += line.len
+  var c = 0
+  for x in 0..12:
+    var outer: [Int] = []
+    for y in 0..x:
+      var inner = ""
+      for z in 0..y:
+        inner += "{z}"
+      outer.push(inner.len)
+    for o in outer:
+      c += o
+  var d = 0
+  for x in 0..30:
+    if x % 3 == 0:
+      var evens: [Int] = []
+      for y in 0..x:
+        evens.push(y * 2)
+      d += evens.len
+    else:
+      let label = "odd{x}" + "!"
+      d += label.len
+  let bag = Bag([3, 9, 14, 22])
+  let e = bag.spread() + count_twice(["a", "b", "c"])
+  fn f(n: Int) -> Int:
+    var t = 0
+    for q in 0..n:
+      var r: [Int] = []
+      r.push(q)
+      r.push(q)
+      t += r.len
+    return t
+  let g = f(9)
+  let h = fails_at(20) else -1
+  let ch: Chan[Int] = chan(1)
+  spawn keys_task(ch)
+  let tv = ch.recv() else -1
+  var pr = [0] * 8
+  par for w in 0..8:
+    var acc = 0
+    for q in 0..w * 10:
+      var tmp: [Int] = []
+      for z in 0..q % 4:
+        tmp.push(z)
+      acc += tmp.len
+    pr[w] = acc
+  var p = 0
+  for x in pr:
+    p += x
+  var caps = 0
+  for x in 0..5:
+    var held: [Int] = []
+    held.push(x)
+    let get = fn() => held.len + 1
+    caps += get()
+  print("{a} {b} {c} {d} {e} {g} {h} {tv} {p} {caps}")

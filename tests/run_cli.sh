@@ -158,6 +158,13 @@ out2=$($VU check --checks targeted/1090_tree_plain_loops.vu 2>&1)
 [ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'at a time, interleaved')" -eq 7 ] && [ "$(echo "$out2" | grep -c 'at a time, interleaved')" -eq 1 ]
 check "check --checks: names the loops whose chases are interleaved (only those of the form)" $? "rc=$rc out=[$out] out2=[$out2]"
 
+# --checks says which values made on each pass reuse the buffer of the pass before (spare_prep,
+# c4_stmt.vu): in 1465 only ys, which is lent; not xs or s, which are given to own parameters by
+# method syntax and kept
+out=$($VU check --checks targeted/1465_spare_method_own.vu 2>&1); rc=$?
+[ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'reuses the buffer of the pass before')" -eq 1 ] && echo "$out" | grep -q "'ys' (line 33) reuses the buffer"
+check "check --checks: names the values that reuse the buffer of the pass before (none that may be kept)" $? "rc=$rc out=[$out]"
+
 printf 'fn main(os: Os) throws:\n  let s = os.read_stdin()?\n  print("{s.len}")\n' > "$work/rd.vu"
 out=$(head -c 200000 /dev/zero | $VU run "$work/rd.vu" 2>&1); rc=$?
 [ $rc -eq 0 ] && [ "$out" = "200000" ]; check "os.read_stdin(): all of standard input" $? "rc=$rc out=[$out]"

@@ -1,0 +1,43 @@
+# attack: a value made per pass and given away by method syntax, xs.keep() with keep's parameter own (it's kept past the pass, so it must not take a buffer an earlier pass sized), beside one only lent by method syntax, xs.sum2(), which reuses; and a string kept the same way
+# expect: output 10 12049 29976
+type Box:
+  xs: [Int]
+  label: Str
+
+fn keep(own xs: [Int], label: Str) -> Box:
+  return Box(xs, label)
+
+fn sum2(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs:
+    t += x
+  return t
+
+fn tag(own s: Str) -> Box:
+  return Box([], s)
+
+fn main():
+  var boxes: [Box] = []
+  var lent = 0
+  for i in 0..40:
+    var xs: [Int] = []
+    var n = 3
+    if i % 10 == 0:
+      n = 5000
+    for j in 0..n:
+      xs.push(j)
+    if i % 10 == 1:
+      boxes.push(xs.keep("k{i}"))
+    else:
+      lent += xs.len
+    var ys: [Int] = []
+    for j in 0..i:
+      ys.push(j)
+    lent += ys.sum2()
+    let s = "s{i}" + "-" + "{i * i}"
+    if i % 7 == 0:
+      boxes.push(s.tag())
+  var kept = 0
+  for b in boxes:
+    kept += b.xs.len * 1000 + b.label.len
+  print("{boxes.len} {kept} {lent}")

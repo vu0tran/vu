@@ -254,6 +254,14 @@ type G:
   split_views: {Int: Bool} = {}
   stack_lets: {Int: Bool} = {}  # let/var node id -> its list lives on the stack (stack_list_ok)
   stack_vars: {Int: Bool} = {}
+  # buffers reused across a loop's passes (spare_prep): let node id -> the hidden variable before the
+  # loop that keeps a buffer between passes; variable index -> that hidden variable (its drop gives
+  # the buffer back to it, spare_put); a Str built by the let's initializer starts from it (str_seed)
+  spare_lets: {Int: Int} = {}
+  spare_of: {Int: Int} = {}
+  str_seed: Str = ""
+  str_seed_id: Int = 0
+  str_seed_used: Bool = false
   stack_bytes: Int = 0          # the stack lists' bytes in the function being generated
   stack_budget: Int = 1024      # ... at most (256 in a function that calls itself)
   const_int: {Str: Int} = {}    # const NAME = <int literal>: its value (a stack list's length)  # variable index -> a list on the stack: never dropped
@@ -1810,6 +1818,11 @@ fn local_drop(g: G, v: Int) -> Str:
   # (var_lv: a local map that a loop fetching ahead reaches through a pointer, each_as_range and
   # each_str_pf, is dropped through it when the loop returns)
   let lv = var_lv(g, v)
+  if v in g.spare_of:
+    # (a value made fresh on each pass gives its buffer to the loop's spare instead: spare_prep)
+    let sp = g.vars[g.spare_of[v]].cname
+    if g.vars[v].ty == "Str": return "vu_spare_put_str(&" + sp + ", &" + lv + ");"
+    return "vu_spare_put_" + mg(g, g.vars[v].ty) + "(&" + sp + ", &" + lv + ");"
   if g.vars[v].bits: return "vu_bits_free(&" + lv + ");"
   let dc = drop_code(g, g.vars[v].ty, lv)
   if g.vars[v].rgn != "" and g.vars[v].state == "no": return "VU_RGN_DROP(" + g.vars[v].rgn + ", " + dc[0..dc.len - 1] + ");"

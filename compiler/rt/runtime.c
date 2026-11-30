@@ -873,6 +873,23 @@ __attribute__((noinline)) static void vu_sfree_(uint8_t *p, int64_t cap) {
     free(p);
 }
 static inline void drop_Str(vu_str *s) { if (s->cap > 0) vu_sfree_(s->data, s->cap); }
+/* A buffer kept between the passes of a loop (the compiler's spare_prep): a Str made fresh on each pass
+   starts from the buffer the pass before left, and its drop gives the buffer back instead of freeing
+   it. A buffer past VU_SPARE_MAX bytes is kept only while at least a quarter of it was used, so one
+   huge pass doesn't leave its buffer held for every pass after it. (Lists have the same pair of
+   functions for each element type, written by the compiler.) */
+#ifndef VU_SPARE_MAX
+#define VU_SPARE_MAX ((size_t)1 << 18)
+#endif
+static inline vu_str vu_spare_take_str(vu_str *s) { vu_str r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
+static inline void vu_spare_put_str(vu_str *s, vu_str *x) {
+    if (x->cap <= 0) return;
+    if (s->cap == 0 && ((size_t)x->cap <= VU_SPARE_MAX || (size_t)x->len >= (size_t)x->cap / 4)) {
+        s->data = x->data; s->len = 0; s->cap = x->cap;
+        return;
+    }
+    vu_sfree_(x->data, x->cap);
+}
 /* Lists' and maps' buffers up to VU_LMAX bytes are kept on per-thread free lists by their exact size
    (a multiple of 8) and reused for a buffer of the same size. A buffer is freed knowing only its
    capacity, which never says more than it holds, so any malloc'd buffer can go on the list for the

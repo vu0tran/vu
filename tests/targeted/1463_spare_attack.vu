@@ -1,0 +1,109 @@
+# attack: reused buffers against the corners: a generic [T] made per pass, lists of structs owning strings, of optionals and of enums with payloads (their elements dropped, the buffer kept), a list truncated and pushed again, a string given a new value mid-pass, the same name declared in sibling branches, a pass a fallback continues before the string is built (inside the interpolation it leaks the partial string with origin/main's compiler too, CHANGELOG), a recursive function whose loop makes a list on every frame, a string built from pieces of a split line
+# expect: output 120 1236 12092 3990 54 105 41 13 375 88
+type Item:
+  name: Str
+  tags: [Str]
+
+type Tok:
+  Word(text: Str)
+  Num(v: Int)
+  End
+
+fn pick(i: Int) -> Int throws:
+  if i % 4 == 3: fail "no {i}"
+  return i * 2
+
+fn gen_count[T](xs: [T], reps: Int) -> Int:
+  var n = 0
+  for r in 0..reps:
+    var tmp: [T] = []
+    for x in xs:
+      if r % 2 == 0:
+        tmp.push(x)
+    n += tmp.len
+  return n
+
+fn depth_sum(d: Int) -> Int:
+  if d == 0: return 1
+  var t = 0
+  for k in 0..3:
+    var ks: [Int] = []
+    for q in 0..k + d:
+      ks.push(q)
+    t += ks.len + depth_sum(d - 1)
+  return t
+
+fn main():
+  var a = 0
+  for i in 0..20:
+    var items: [Item] = []
+    for j in 0..i % 4:
+      items.push(Item("n{j}", ["t{i}", "u{j}"]))
+    for it in items:
+      a += it.name.len + it.tags.len
+  var b = 0
+  for i in 0..15:
+    var opts: [Str?] = []
+    for j in 0..i % 5:
+      if j % 2 == 0:
+        opts.push("o{j}")
+      else:
+        opts.push(nil)
+    for o in opts:
+      if s = o:
+        b += s.len
+      else:
+        b += 100
+  var c = 0
+  for i in 0..12:
+    var toks: [Tok] = []
+    toks.push(Word("w{i}"))
+    toks.push(Num(i))
+    toks.push(End)
+    for t in toks:
+      match t:
+        Word(text): c += text.len
+        Num(v): c += v
+        End: c += 1000
+  var d = 0
+  for i in 0..10:
+    var xs: [Int] = []
+    for j in 0..i:
+      xs.push(j)
+    xs.truncate(i / 2)
+    xs.push(99)
+    d += xs.len * 100 + xs[xs.len - 1]
+  var e = 0
+  for i in 0..10:
+    var s = ""
+    s += "abc{i}"
+    if i % 3 == 0:
+      s = "reset"
+    s += "!"
+    e += s.len
+  var f = 0
+  for i in 0..10:
+    if i % 2 == 0:
+      var tmp: [Int] = []
+      tmp.push(i)
+      f += tmp.len
+    else:
+      var tmp: [Int] = []
+      tmp.push(i)
+      tmp.push(i)
+      f += tmp.len * 10
+  var g = 0
+  for i in 0..12:
+    let pv = pick(i) else continue
+    let s = "v{pv}" + "-x"
+    g += s.len
+  let h = gen_count(["a", "b", "c"], 5) + gen_count([1, 2], 4)
+  let k = depth_sum(4)
+  var l = 0
+  for i in 0..8:
+    let line = "a,bb,ccc,{i}"
+    var joined = ""
+    for p in line.split(","):
+      joined += p + "|"
+    l += joined.len
+  print("{a} {b} {c} {d} {e} {f} {g} {h} {k} {l}")

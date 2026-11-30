@@ -1,0 +1,30 @@
+# attack: a loop with buffers reused across passes (spare_prep) that also searches a list through an index (lix_loop, two copies) and calls a pure function once (ph_enter): one spare shared by both copies, freed on break and on the index's copy
+# expect: output 92568 10 2
+fn cost(x: Int) -> Int:
+  var s = 0
+  for i in 0..x: s += i
+  return s
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..3000: xs.push((i * 7919) % 10007)
+  var total = 0
+  var longest = 0
+  let k = 20
+  for q in 0..30000:
+    var parts: [Int] = []
+    let label = "q{q}-{cost(k)}"
+    if (q * 13) % 10007 in xs:
+      parts.push(q)
+      parts.push(label.len)
+    var s = ""
+    for p in parts: s += "{p},"
+    total += parts.len + s.len
+    if label.len > longest: longest = label.len
+    if q == 29990: break
+  var found = 0
+  for q in 0..5:
+    var tmp: [Str] = []
+    tmp.push("x{q}")
+    if q in [1, 3]: found += tmp.len
+  print("{total} {longest} {found}")

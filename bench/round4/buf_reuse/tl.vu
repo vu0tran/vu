@@ -1,0 +1,17 @@
+# A temporary [Int] per pass, grown by push (a filter, so its length isn't known up front), read,
+# dropped at the end of the pass.
+fn main():
+  let n = arg(1, 200000)
+  let k = arg(2, 300)
+  var total = 0
+  for i in 0..n:
+    var xs: [Int] = []
+    for j in 0..k:
+      let v = (i * 7 + j * 13) % 17
+      if v != 3:
+        xs.push(v)
+    var s = 0
+    for x in xs:
+      s += x
+    total += s % 1000 + xs.len
+  print("{total}")
