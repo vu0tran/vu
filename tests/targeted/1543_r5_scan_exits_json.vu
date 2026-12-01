@@ -1,0 +1,77 @@
+# attack: leaving a loop from inside a 16-byte scan: a return from a for loop the scan runs, of a slice of a string the pass made, a break out of the outer loop and a continue from inside a scanning while, a `?` on a call that fails mid-pass, and a decoded JSON string (a view of the text, the only field read) returned from inside a scan of it; each function runs many times
+# expect: output a=z37-tail b=126 c=126 d=fail:7 e=k-q41 f=150 n=17400
+type Kv:
+  k: Str
+  skip: [Int]
+
+fn line(i: Int) -> Str:
+  var s = ""
+  for k in 0..(i * 7) % 50:
+    s += "ab"
+  return s + "z{i}-tail"
+
+fn first_z(from: Int, n: Int) -> Str:
+  for i in from..n:
+    let s = line(i)
+    let parts = [s + "", "x"]
+    for k in 0..parts[0].len:
+      if parts[0][k] == 'z' and i % 37 == 0: return parts[0][k..parts[0].len]
+  return "none"
+
+fn count_until(n: Int) -> Int:
+  var c = 0
+  for i in 0..n:
+    let s = line(i)
+    var j = 0
+    while j < s.len and s[j] != 'z':
+      j += 1
+    if j > 90: break
+    if j % 4 == 0: continue
+    c += j
+  return c
+
+fn check(i: Int) -> Int throws:
+  if i == 7: fail "fail:{i}"
+  return i
+
+fn with_try(n: Int) -> Int throws:
+  var t = 0
+  for i in 0..n:
+    let s = line(i)
+    var j = 0
+    while j < s.len and s[j] != 'z':
+      j += 1
+    t += check(i)? + j
+  return t
+
+fn find_key(n: Int) -> Str:
+  for i in 0..n:
+    let text = "{{\"k\": \"k-q{i}\", \"skip\": [1, 2, {i}]}}"
+    match from_json(text, Kv):
+      ok(kv):
+        for k in 0..kv.k.len:
+          if kv.k[k] == 'q' and i == 41: return kv.k
+      err(e): return e
+  return "none"
+
+fn main():
+  var a = ""
+  var b = 0
+  var c = 0
+  var d = ""
+  var e = ""
+  var f = 0
+  var n = 0
+  for rep in 0..300:
+    a = first_z(1, 60)
+    b = count_until(40)
+    c = count_until(200)
+    match with_try(20):
+      ok(v): d = "ok:{v}"
+      err(m): d = m
+    match with_try(5):
+      ok(v): f = v
+      err(m): f = -1
+    e = find_key(60)
+    n += a.len + e.len + d.len + 39
+  print("a={a} b={b} c={c} d={d} e={e} f={f} n={n}")

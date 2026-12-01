@@ -1,0 +1,39 @@
+# attack: byte scans that step 16 bytes (a while stopping at a byte, a for returning one, a skip over a set) over strings and lists each pass of a loop just made, of every length 0 to 80, the byte at every place, none, or past a 16-byte chunk; slices from a scan's position kept past the pass, and a scan in a function the pass calls on a copy held in a list
+# expect: output found=11338 skip=14978 any=12249 kept=z0|z50|z100||z200|z250 last=[z2,z299!] n=300
+fn find_bang(s: Str, from: Int) -> Int:
+  for k in from..s.len:
+    if s[k] == '!': return k
+  return s.len
+
+fn main():
+  var found = 0
+  var skip = 0
+  var anyp = 0
+  var kept: [Str] = []
+  var last: [Str] = []
+  var n = 0
+  for i in 0..300:
+    var s = ""
+    for k in 0..i % 81:
+      if k % 3 == 0: s += " "
+      else: s += "a"
+    if i % 7 != 3: s += "z{i}"
+    if i % 2 == 1: s += "!"
+    var parts: [Str] = []
+    parts.push(s + "")
+    parts.push("p{i}")
+    var j = 0
+    while j < s.len and s[j] != 'z':
+      j += 1
+    found += j
+    var w = 0
+    while w < s.len and (s[w] == ' ' or s[w] == 'a'):
+      w += 1
+    skip += w - j + 50
+    let b = find_bang(parts[0], 0)
+    anyp += b
+    if i % 50 == 0: kept.push(s[j..s.len])
+    if j < s.len:
+      last = [s[j..j + 2], s[j..s.len]]
+    n += 1
+  print("found={found} skip={skip} any={anyp} kept=" + "|".join(kept) + " last=[" + ",".join(last) + "] n={n}")

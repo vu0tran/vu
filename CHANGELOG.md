@@ -7101,3 +7101,54 @@ the run_cli.sh check caught by counting; their tests now call a function in them
 Tests: all 1207 targeted tests, run_cli.sh with a check for the --checks note (all 66 others pass but
 `build --static`, which fails on macOS), try.sh (ASan/UBSan, the C audit) clean on every new test.
 Not run here: the full gate, Linux (CI).
+
+## Round 5 integrated (branch integrate-round5)
+
+Three round-5 branches merged onto main (c5ec5ffa), one at a time: idea-tls-hoist, idea-used-fields,
+idea-early-exit-vec. idea-regions was left out of this round. The only conflicts were CHANGELOG.md
+(each branch adds its own section: all kept) and vuc_seed.c (taken from one side, then rebuilt by
+compiler/build.sh, which reached its fixed point in one build). No source file conflicted: the
+branches touch separate code (rt/runtime.c's thread-locals; c3_expr.vu and rt/json.c's decoding;
+c4d_scan.vu, s_while and s_range in c4_stmt.vu, vu_b16 in rt/runtime.c). tls-hoist keeps its test
+numbers 1529-1532.
+
+Attack round on the interactions (tests 1540-1545; every one passes try.sh, ASan/UBSan clean and the C
+audit without warnings, and gives the same output built with `VU_SCAN=0` and with `-DVU_NO_FTL`; the
+task tests also pass 3 rounds under ThreadSanitizer): scans over strings made on each pass with slices
+of them kept (1540); from_json in a loop, fields never read but still checked, views kept past the
+pass (1541); 24 tasks scanning, decoding and allocating while they switch mid-pass, so a thread's free
+lists (VU_FTL) serve many tasks in turn (1542); returns, break, continue and `?` from inside scanning
+loops, and a decoded view returned from inside a scan of it (1543); a task panicking after a scan and
+a yield while the others allocate (1544); 16-byte scans over from_json's views (they start anywhere in
+the text and end just before it), every length 0 to 70, compared with an unscanned loop (1545). Found:
+nothing. (An earlier version of this round, written while regions were still in, found nothing either.)
+
+Measured on the shared M1 Max (load 1.3-3.8 from other sessions): instructions retired and peak RSS
+from `/usr/bin/time -l`, medians of 5 alternated runs; old = main c5ec5ffa's compiler (built with
+build.sh), new = this branch's; every output the same.
+
+| program | old | new |
+|---|---|---|
+| the compiler checking main's vuc.vu (the same input) | 5.097 G, 398 MB | 5.136 G (+0.8%), 399 MB |
+| the compiler checking its own source | 5.097 G | 5.115 G (+0.3%) |
+| bench/scan/findbyte.vu | 15.77 G, 0.83 s | **1.52 G** (-90%), 0.07 s |
+| bench/scan/header.vu | 24.01 G, 1.63 s | **15.10 G** (-37%), 0.98 s |
+| bench/scan/skipws.vu | 3.54 G | **1.29 G** (-64%) |
+| bench/scan/tokens.vu | 7.39 G | **5.35 G** (-28%) |
+| examples: binarytrees 18, nbody 1e7, spectralnorm 3000 | 2.871 / 1.754 / 2.745 G | the same (±0.05%) |
+| examples/json.vu on a 30 MB pretty-printed file | 1.832 G, 182 MB | 1.842 G (+0.5%), 182 MB |
+| bench/mem recs 200000 10 | 2.350 G, 139 MB | 2.286 G (-2.7%), 150 MB (see below) |
+| bench/mem btp 20 (a par loop) | 16.25 G | **14.99 G** (-7.8%; -7.6% against this branch built with `-DVU_NO_FTL`) |
+| bench/http hello, req/s (wrk -t1 -c50 -d10s, VU_THREADS=1) | 184.8k | 185.2k (noise) |
+| bench/http json, req/s | 70.4k | **82.0k** (+16%; 4 of 5 rounds above every old one) |
+
+What got worse: examples/json.vu +0.5% instructions (it has no from_json; idea-used-fields measured
++0.2% on it); the compiler +0.3-0.8% (noise level). recs's peak memory varies run to run with main's
+compiler (120 to 172 MB over 9 runs), so its +7.6% median is within that spread. The HTTP rates are
+lower than the ~221k/73k measured on main earlier because the machine was busier (load 3.5); old and
+new alternated, so the comparison stands. An earlier hello run at load 1.3, 5 alternated rounds:
+220.2k old, 223.0k new.
+
+Tests: tests/run_quick.sh '' (1226 targeted, all pass), run_cli.sh (66 of 67: `build --static` can't
+link on macOS), run_memory.sh (8 of 8), the compiler built with `--san` compiles itself to the same C
+as the seed. Not run here: the full gate; Linux is CI's.

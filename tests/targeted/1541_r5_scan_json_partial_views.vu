@@ -1,0 +1,62 @@
+# attack: from_json in a loop: the text made each pass, fields the program never reads (skipped, but still checked: a bad unread field fails the decode), strings decoded as views of the text; decoded strings kept past the pass (pushed, assigned out, map keys and values, an enum payload, a slice), each of which must be a copy; a callee that decodes its borrowed text; a nested list of structs; an error message kept
+# expect: output sum=22690 names=it-36-b,it-37-a,it-37-b,it-73-b,it-74-a,it-74-b,it-110-b,it-111-a,it-111-b,it-147-b,it-148-a,it-148-b,it-184-b,it-185-a,it-185-b last=t199 errs=4:junk.a: expected a number at byte 154 m=4:k0=it-0-a,k50=it-50-a,k100=it-100-a,k150=it-150-a ev=Name(it-199-b) cut=it-1 calls=2922
+type Item:
+  name: Str
+  n: Int
+  tags: [Str]
+  extra: Str
+
+type Doc:
+  id: Int
+  items: [Item]
+  junk: {Str: Int}
+  note: Str?
+
+type Ev:
+  Name(s: Str)
+  Nothing
+
+fn doc_text(i: Int) -> Str:
+  var junk = "{{\"a\": 1, \"b\": 2}}"
+  if i % 50 == 7: junk = "{{\"a\": \"no\"}}"
+  return "{{\"id\": {i}, \"items\": [{{\"name\": \"it-{i}-a\", \"n\": {i}, \"tags\": [\"t{i}\", \"u\"], \"extra\": \"x\\n{i}\"}}, {{\"name\": \"it-{i}-b\", \"n\": 1, \"tags\": [], \"extra\": \"\"}}], \"junk\": " + junk + ", \"note\": null}}"
+
+fn count_names(text: Str) -> Int:
+  match from_json(text, Doc):
+    ok(d):
+      var c = 0
+      for it in d.items: c += it.name.len
+      return c
+    err(e): return e.len - e.len
+
+fn main():
+  var sum = 0
+  var names: [Str] = []
+  var last = ""
+  var errs: [Str] = []
+  var m: {Str: Str} = {}
+  var ev = Nothing
+  var cut = ""
+  var calls = 0
+  for i in 0..200:
+    let text = doc_text(i)
+    calls += count_names(text)
+    match from_json(text, Doc):
+      ok(d):
+        for it in d.items:
+          sum += it.n + it.name.len
+          if (it.n + i) % 37 == 0 and it.n > 0: names.push(it.name)
+          if it.n == 1 and i % 37 == 0 and i > 0: names.push(it.name)
+        if d.items[0].tags.len > 0: last = d.items[0].tags[0]
+        if i % 50 == 0: m["k{i}"] = d.items[0].name
+        ev = Name(d.items[1].name)
+        if i == 1: cut = d.items[0].name[0..4]
+      err(e): errs.push(e)
+  var md: [Str] = []
+  for k in ["k0", "k50", "k100", "k150"]:
+    md.push(k + "=" + m.get(k, "-"))
+  var evs = ""
+  match ev:
+    Name(s): evs = "Name(" + s + ")"
+    Nothing: evs = "Nothing"
+  print("sum={sum} names=" + ",".join(names) + " last={last} errs={errs.len}:" + errs[0] + " m={md.len}:" + ",".join(md) + " ev=" + evs + " cut=" + cut + " calls={calls}")

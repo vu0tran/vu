@@ -1,0 +1,51 @@
+# attack: 16-byte scans over strings from_json decoded as views of its text (not their own buffers: they start anywhere in the text and end a few bytes before its end), of every length 0 to 70 with the byte looked for at every place or none, a field read and one never read beside it, and a view of an escaped string (decoded into its own buffer); a while stopping at the byte and a for returning it, compared with an index loop the scan can't change
+# expect: output mismatches 0 sum 119280 n 5112
+type Kv:
+  k: Str
+  unused: Str
+
+fn is_z(b: Byte) -> Bool:
+  return b == 'z'
+
+fn find_while(s: Str) -> Int:
+  var i = 0
+  while i < s.len and s[i] != 'z':
+    i += 1
+  return i
+
+fn find_for(s: Str) -> Int:
+  for i in 0..s.len:
+    if s[i] == 'z': return i
+  return s.len
+
+fn ref_find(s: Str) -> Int:
+  var i = 0
+  while i < s.len and not is_z(s[i]):
+    i += 1
+  return i
+
+fn main():
+  var bad = 0
+  var sum = 0
+  var n = 0
+  for len in 0..71:
+    for at in -1..len:
+      var body = ""
+      for k in 0..len:
+        if k == at: body += "z"
+        elif k % 9 == 4: body += "\\n"
+        else: body += "a"
+      for esc in 0..2:
+        var b = body + ""
+        if esc == 0: b = b.replace("\\n", "b")
+        let text = "{{\"unused\": \"" + b + "\", \"k\": \"" + b + "\"}}"
+        match from_json(text, Kv):
+          ok(kv):
+            let w = find_while(kv.k)
+            let f = find_for(kv.k)
+            let r = ref_find(kv.k)
+            if w != r or f != r: bad += 1
+            sum += r
+            n += 1
+          err(e): bad += 1000
+  print("mismatches {bad} sum {sum} n {n}")

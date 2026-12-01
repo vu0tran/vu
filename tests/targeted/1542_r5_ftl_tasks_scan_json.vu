@@ -1,0 +1,71 @@
+# attack: the free lists and the scheduler behind the fast thread-local path (VU_FTL on arm64 macOS) while 24 tasks over every thread each run a loop that builds strings and lists, scans them 16 bytes a step, decodes JSON from them (fields never read, string views), and gives other tasks a turn mid-pass (a channel round trip and a sleep inside callees, pbkdf2 inside another), so a thread's free lists and current task change under a pass that is half done; values kept past the pass go back over a channel
+# expect: output tasks=24 total=107400 kept=72 first=n0-0 last=n23-58
+type Rec:
+  name: Str
+  n: Int
+  pad: Str
+
+fn mk(id: Int, i: Int) -> Str:
+  var s = ""
+  for k in 0..(id + i) % 40:
+    s += "-"
+  return s + "{{\"name\": \"n{id}-{i}\", \"n\": {i}, \"pad\": \"" + s + "\"}}"
+
+fn turn(os: Os, ping: Chan[Int], pong: Chan[Int], i: Int) -> Int:
+  ping.send(i)
+  let r = pong.recv() else 0
+  if i % 9 == 0: os.sleep(0.0003)
+  return r - i
+
+# (pbkdf2_sha256 gives other tasks on the thread a turn from inside it)
+fn slow(id: Int, i: Int) -> Int:
+  let words = ["w{id}", "v{i}"]
+  let h = pbkdf2_sha256(words[0] + words[1], "salt", 3000)
+  return h.len - 32 + words.len - 2
+
+fn echo(own ping: Chan[Int], own pong: Chan[Int]):
+  for i in 0..60:
+    let v = ping.recv() else 0
+    pong.send(v)
+
+fn work(os: Os, id: Int, own out: Chan[Int], own names: Chan[Str]):
+  let ping: Chan[Int] = chan(1)
+  let pong: Chan[Int] = chan(1)
+  spawn echo(ping, pong)
+  var total = 0
+  for i in 0..60:
+    let s = mk(id, i)
+    var j = 0
+    while j < s.len and s[j] != '{':
+      j += 1
+    var parts: [Str] = []
+    parts.push(s[0..j])
+    if i % 6 == 0: total += slow(id, i)
+    total += turn(os, ping, pong, i)
+    let body = s[j..s.len]
+    match from_json(body, Rec):
+      ok(r):
+        total += r.n + j + r.name.len + parts[0].len
+        if i % 20 == 0 or i == 58: names.send(r.name)
+      err(e): total -= 1000000 + e.len
+  out.send(total)
+
+fn main(os: Os):
+  let out: Chan[Int] = chan(24)
+  let names: Chan[Str] = chan(200)
+  for id in 0..24:
+    spawn work(os, id, out, names)
+  var total = 0
+  for id in 0..24:
+    total += out.recv() else 0
+  var got: [Str] = []
+  for k in 0..96:
+    got.push(names.recv() else "?")
+  var first = ""
+  var last = ""
+  var kept = 0
+  for g in got:
+    if g.startswith("n0-") and first == "": first = g
+    if g == "n23-58": last = g
+    if g.endswith("-0") or g.endswith("-20") or g.endswith("-40"): kept += 1
+  print("tasks=24 total={total} kept={kept} first={first} last={last}")

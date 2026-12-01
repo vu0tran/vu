@@ -1,0 +1,42 @@
+# attack: a task panics after it gave other tasks a turn (pbkdf2 in a callee) and scanned a string it made, while tasks on every thread scan, allocate and free (free lists and scheduler behind VU_FTL): the panic's report and exit code, nothing else
+# expect: panic index 12 out of bounds for a list of length 12
+fn slow(i: Int) -> Int:
+  let w = ["a{i}", "b"]
+  let h = pbkdf2_sha256(w[0] + w[1], "s", 2000)
+  return h.len - 32
+
+fn churn(id: Int, own out: Chan[Int]):
+  var t = 0
+  for i in 0..400:
+    let s = "{id}:" + "row-{i}-end"
+    var j = 0
+    while j < s.len and s[j] != 'e':
+      j += 1
+    var xs: [Str] = []
+    for k in 0..3: xs.push(s[0..j] + "{k}")
+    t += xs.len + slow(i) * (i % 50)
+  out.send(t)
+
+fn bad(own go: Chan[Int]):
+  let k = go.recv() else return
+  for i in 0..20:
+    let s = "row-{i}-" + "q"
+    var xs: [Int] = []
+    for c in 0..12: xs.push(c)
+    var j = 0
+    while j < s.len and s[j] != 'q':
+      j += 1
+    let v = slow(i)
+    print("{xs[j + k + v]}")
+
+fn main() throws:
+  let out: Chan[Int] = chan(16)
+  for id in 0..10:
+    spawn churn(id, out)
+  let go: Chan[Int] = chan(1)
+  spawn bad(go)
+  go.send(6)
+  var s = 0
+  for id in 0..10:
+    s += out.recv()?
+  print("{s}")
