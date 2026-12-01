@@ -1,0 +1,26 @@
+# Built-in string methods on mixed-case text lines (lower, upper, strip, split, replace, find,
+# count), R rounds (default 300), and a checksum.
+fn main(os: Os):
+  let r = int(os.env("R")) else 300
+  var lines: [Str] = []
+  var x = 7
+  for i in 0..2000:
+    var s = "   "
+    for k in 0..12:
+      x = x *% 6364136223846793005 +% 1442695040888963407
+      let w = (x >> 40) % 5
+      if w == 0: s += "Hello"
+      elif w == 1: s += "WORLD,"
+      elif w == 2: s += "quick-Brown"
+      elif w == 3: s += "fox_JUMPS"
+      else: s += "over the lazy DOG"
+      s += " "
+    lines.push(s + "\t\n")
+  var sum = 0
+  for k in 0..r:
+    for l in lines:
+      let t = l.strip()
+      sum += t.lower().len + t.upper().find("LAZY") + t.count("o")
+      sum += t.split(" ").len
+      sum += t.replace("fox", "cat").len
+  print("{sum}")

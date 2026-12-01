@@ -1,0 +1,28 @@
+# Decodes bench/http's order (5.8 KB, pretty-printed) into types N times (default 100000), as the
+# HTTP bench's JSON endpoint does, and prints a checksum.
+type Customer:
+  name: Str
+
+type Item:
+  sku: Str
+  qty: Int
+  price_cents: Int
+  gift: Bool?
+
+type Order:
+  id: Str
+  customer: Customer
+  coupon: Str?
+  items: [Item]
+
+fn main(os: Os, fs: Fs):
+  let n = int(os.env("N")) else 100000
+  let text = fs.read("bench/rtscan/order.json") else ""
+  var sum = 0
+  for i in 0..n:
+    match from_json(text, Order):
+      ok(o):
+        sum += o.items.len + o.customer.name.len
+        for it in o.items: sum += it.qty + it.sku.len
+      err(e): print(e)
+  print("{sum}")

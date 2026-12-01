@@ -1,0 +1,42 @@
+# attack: JSON strings scanned 8 bytes a time (vu_jplain_end) and whitespace 8 spaces a time: every length 0..40 with each special (quote, backslash, escapes, a lone surrogate, a bad escape, control bytes, DEL, UTF-8, tab, newline) at the start, middle and end, the string ending at the text's end (unterminated, and a trailing backslash), keys and unknown fields skipped without copying (vu_jstr NULL), and to_json's round trip; ok and lens checked against Python's json (lone surrogates rejected), the error hash against main's decoder
+# expect: output 9840 ok=2128 lens=45672 errs=7712 eh=222010766
+type Doc:
+  name: Str
+  tags: [Str]
+
+fn pad(n: Int, c: Str) -> Str:
+  var s = ""
+  for i in 0..n: s += c
+  return s
+
+fn main():
+  let specials = ["\"", "\\", "\\\"", "\\n", "\\u00e9", "\\ud83d\\ude00", "\\ud800", "\\q", chr(1), chr(31), chr(127), "é", "😀", "\t", "\n", " "]
+  var ok = 0
+  var lens = 0
+  var errs = 0
+  var eh = 0
+  var round = 0
+  var k = 0
+  for n in 0..41:
+    for sp in specials:
+      for at in [0, n / 2, n]:
+        let body = pad(at, "a") + sp + pad(n - at, "b")
+        let ws = pad(n % 19, " ") + pad(n % 3, "\n") + pad(n % 11, " ")
+        let texts = ["{{" + ws + "\"name\"" + ws + ":" + ws + "\"" + body + "\"" + ws + "," + ws + "\"tags\":[]}}",
+                     "{{\"zz\":{{\"" + body + "\":[\"" + body + "\"]}},\"name\":\"" + pad(n, "x") + "\",\"tags\":[\"" + body + "\"]}}",
+                     "{{\"name\":\"" + body, "{{\"tags\":[],\"name\":\"" + body + "\"", ws + "{{\"name\":\"" + body + "\\"]
+        for t in texts:
+          k += 1
+          match from_json(t, Doc):
+            ok(d):
+              ok += 1
+              lens += d.name.len + d.tags.len
+              let back = to_json(d)
+              match from_json(back, Doc):
+                ok(d2):
+                  if d2.name != d.name: print("roundtrip differs at {k}")
+                err(e): print("roundtrip failed at {k}: {e}")
+            err(e):
+              errs += 1
+              eh = (eh * 31 + e.len * k) % 1000000007
+  print("{k} ok={ok} lens={lens} errs={errs} eh={eh}")

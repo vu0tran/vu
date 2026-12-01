@@ -1632,6 +1632,23 @@ static inline vu_str vu_str_slice(const vu_str *s, int64_t a, int64_t b, int lin
     vu_copy_small(r.data, s->data + a, n);
     return r;
 }
+/* s = s[a..b], s a variable (the assignment drops its old value): the same check as s[a..b]. When s
+   owns its buffer the bytes stay in it, moved to the front (s = s[0..k] only shortens it): no
+   allocation, and a loop trimming one end no longer copies the rest each time. A static or view s,
+   or a big buffer that would keep less than a quarter of itself, gets a new string as before. */
+static inline void vu_str_reslice(vu_str *s, int64_t a, int64_t b, int line) {
+    if (__builtin_expect(a < 0 || b < a || b > s->len, 0))
+        vu_fail(line, "slice %lld..%lld out of bounds for a string of length %lld", (long long)a, (long long)b, (long long)s->len);
+    int64_t n = b - a;
+    if (s->cap > 0 && (s->cap <= 256 || n >= s->cap / 4)) {
+        if (a && n) memmove(s->data, s->data + a, (size_t)n);
+        s->len = n;
+        return;
+    }
+    vu_str r = vu_str_slice(s, a, b, line);
+    drop_Str(s);
+    *s = r;
+}
 /* s[a..b] read once where it is (s[a..b].find(x), s[a..b] == t...): the same check, and a view (cap
    -1: s owns the bytes) instead of a copy. */
 static inline vu_str vu_str_slice_view(const vu_str *s, int64_t a, int64_t b, int line) {

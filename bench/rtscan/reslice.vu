@@ -1,0 +1,28 @@
+# s = s[a..b] in a loop: a tokenizer that cuts each word off the front of the rest of its line
+# (rest = rest[k..rest.len]) and trims trailing dots one at a time (w = w[0..w.len - 1]), over
+# 20,000 lines of 12 words, R rounds (default 20). Prints a checksum.
+fn main(os: Os):
+  let r = int(os.env("R")) else 20
+  var lines: [Str] = []
+  var x = 3
+  for i in 0..20000:
+    var s = ""
+    for k in 0..12:
+      x = x *% 6364136223846793005 +% 1442695040888963407
+      s += "word{(x >> 40) % 1000}"
+      for d in 0..(x >> 50) % 4: s += "."
+      s += " "
+    lines.push(s)
+  var sum = 0
+  for k in 0..r:
+    for l in lines:
+      var rest = l + ""
+      while rest.len > 0:
+        var i = 0
+        while i < rest.len and rest[i] != 32: i += 1
+        var w = rest[0..i]
+        while w.len > 0 and w[w.len - 1] == 46: w = w[0..w.len - 1]
+        sum += w.len
+        if i < rest.len: i += 1
+        rest = rest[i..rest.len]
+  print("{sum}")

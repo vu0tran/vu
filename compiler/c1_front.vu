@@ -246,12 +246,10 @@ fn replace_all(s: Str, old: Str, new_text: Str) -> Str:
   out += s[start..s.len]
   return out
 
+# (the built-in: it measures the whole first and copies each piece once, where appending grew the
+# buffer step by step; join was 17% of the front end's time on vlint, whose C is 86 MB)
 fn join(xs: [Str], sep: Str) -> Str:
-  var out = ""
-  for i in 0..xs.len:
-    if i > 0: out += sep
-    out += xs[i]
-  return out
+  return sep.join(xs)
 
 fn split_lines(s: Str) -> [Str]:
   var out: [Str] = []

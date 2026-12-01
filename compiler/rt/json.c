@@ -5,6 +5,28 @@ static inline void vu_jcat(vu_str *o, const char *s, int64_t n) {
     if (__builtin_expect(o->cap - o->len >= n, 1)) { memcpy(o->data + o->len, s, (size_t)n); o->len += n; }
     else vu_str_cat_bytes(o, (const uint8_t *)s, n);
 }
+static inline bool vu_jisws(uint8_t c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t'; }
+/* The end of the run of plain bytes in a string from p (printable ASCII but '"' and '\\'): the scan
+   every string, key and skipped value goes through, and to_json's escaping. 8 bytes at a time in a
+   register, with the usual has-a-zero-byte trick (its lowest flagged byte is exact). NEON measured
+   slower (M1: 30% fewer instructions, 35% more time: each 16-byte step waits on moving its result back
+   to a general register, and JSON's runs are mostly shorter than 16 bytes). */
+static inline const uint8_t *vu_jplain(const uint8_t *p, const uint8_t *e) {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    const uint64_t L = 0x0101010101010101ULL, H = 0x8080808080808080ULL;
+    while (e - p >= 8) {
+        uint64_t w, q, b;
+        memcpy(&w, p, 8);
+        q = w ^ (0x22 * L);
+        b = w ^ (0x5C * L);
+        uint64_t m = (((w - 0x20 * L) & ~w) | w | ((q - L) & ~q) | ((b - L) & ~b)) & H;
+        if (m) return p + (__builtin_ctzll(m) >> 3);
+        p += 8;
+    }
+#endif
+    while (p < e && *p >= 0x20 && *p != '"' && *p != '\\' && *p < 0x80) p++;
+    return p;
+}
 /* A JSON string: quotes, backslashes and control characters escaped; bytes that aren't UTF-8 become U+FFFD. */
 static void vu_jenc_bytes(vu_str *o, const uint8_t *s, int64_t n) {
     static const char hex[] = "0123456789abcdef";
@@ -12,8 +34,9 @@ static void vu_jenc_bytes(vu_str *o, const uint8_t *s, int64_t n) {
     vu_jcat(o, "\"", 1);
     int64_t i = 0, run = 0;
     while (i < n) {
+        i = vu_jplain(s + i, s + n) - s;
+        if (i >= n) break;
         uint8_t c = s[i];
-        if (c >= 0x20 && c < 0x80 && c != '"' && c != '\\') { i++; continue; }
         if (i > run) vu_str_cat_bytes(o, s + run, i - run);
         if (c == '"' || c == '\\') { char e[2] = {'\\', (char)c}; vu_jcat(o, e, 2); i++; }
         else if (c < 0x20) {
@@ -79,9 +102,20 @@ static void vu_jpath(vu_jp *j, const char *name, int64_t n, int64_t index) {
     drop_Str(&j->path);
     j->path = p;
 }
+/* Whitespace: most calls start on a token (inline, one compare); a run's first two bytes one by one
+   (": ", ",\n"), then 8 spaces at a time (indentation). (Finding the first non-space of a word with
+   a count of trailing zeros measured slower: each step's address waits on the last one's result,
+   where the byte loop runs ahead on prediction. Not inlined measured slower too: the call cost more
+   than it saved, M1, bench/rtscan/jdec 0.61 s against 0.52 s inlined.) */
+static inline void vu_jws_run(vu_jp *j) {
+    const uint8_t *p = j->p, *e = j->end;
+    for (int k = 0; k < 2; k++) { if (p >= e || !vu_jisws(*p)) { j->p = p; return; } p++; }
+    for (uint64_t w; e - p >= 8 && (memcpy(&w, p, 8), w == 0x2020202020202020ULL);) p += 8;
+    while (p < e && vu_jisws(*p)) p++;
+    j->p = p;
+}
 static inline void vu_jws(vu_jp *j) {
-    if (j->p < j->end && *j->p > ' ') return;   /* (most values follow without a space) */
-    while (j->p < j->end && (*j->p == ' ' || *j->p == '\n' || *j->p == '\r' || *j->p == '\t')) j->p++;
+    if (j->p < j->end && *j->p <= ' ') vu_jws_run(j);
 }
 static bool vu_jword(vu_jp *j, const char *w, size_t n) {
     if ((size_t)(j->end - j->p) >= n && memcmp(j->p, w, n) == 0) { j->p += n; return true; }
@@ -188,12 +222,6 @@ static void vu_jutf8(vu_str *o, int cp) {
     else if (cp < 0x10000) { b[0] = (uint8_t)(0xE0 | (cp >> 12)); b[1] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F)); b[2] = (uint8_t)(0x80 | (cp & 0x3F)); n = 3; }
     else { b[0] = (uint8_t)(0xF0 | (cp >> 18)); b[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F)); b[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F)); b[3] = (uint8_t)(0x80 | (cp & 0x3F)); n = 4; }
     vu_str_cat_bytes(o, b, n);
-}
-/* The end of the run of plain bytes in a string from p (printable ASCII but '"' and '\\'): the scan
-   every string, key and skipped value goes through. */
-static inline const uint8_t *vu_jplain(const uint8_t *p, const uint8_t *e) {
-    while (p < e && *p >= 0x20 && *p != '"' && *p != '\\' && *p < 0x80) p++;
-    return p;
 }
 /* A string (the opening quote is next): escapes decoded, UTF-8 checked. */
 static bool vu_jdec_Str(vu_jp *j, vu_str *out) {

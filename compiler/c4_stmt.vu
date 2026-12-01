@@ -1707,6 +1707,21 @@ fn s_assign(var g: G, n: Node) -> Bool:
       m.op = "+="
       m.kids[1] = rest
       return s_assign(&g, m)
+  if n.op == "=" and target.k == "name" and rhs.k == "slice" and rhs.kids[0].k == "name" and rhs.kids[0].name == target.name and probe_type(&g, target) == "Str":
+    # s = s[a..b]: in place (vu_str_reslice), the bytes kept in s's buffer instead of copied out of it
+    let p = place(&g, target)
+    if p.ok and p.is_name and p.nlw == "" and p.bits == "" and p.ty == "Str":
+      write_check(&g, p, n.line, true)
+      let b = bw_begin(&g, rhs.kids[0], "")
+      pure_index(&g, rhs.kids[1])
+      pure_index(&g, rhs.kids[2])
+      let lo = value(&g, rhs.kids[1], "Int")
+      let hi = value(&g, rhs.kids[2], "Int")
+      let r = bw_end(&g, rhs.kids[0], b, "vu_str_reslice(&" + b.code + ", " + lo.code + ", " + hi.code + ", {n.line})", "~void")
+      emit(&g, r.code + ";")
+      g.vars[p.root].state = "no"
+      g.vars[p.root].moved_line = 0
+      return false
   let p = place(&g, target)
   if not p.ok:
     if target.k == "index" and probe_type(&g, target.kids[0]) == "Str":

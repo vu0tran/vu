@@ -7152,3 +7152,84 @@ new alternated, so the comparison stands. An earlier hello run at load 1.3, 5 al
 Tests: tests/run_quick.sh '' (1226 targeted, all pass), run_cli.sh (66 of 67: `build --static` can't
 link on macOS), run_memory.sh (8 of 8), the compiler built with `--san` compiles itself to the same C
 as the seed. Not run here: the full gate; Linux is CI's.
+
+## JSON scanned a word at a time (branch idea-rt-simd)
+
+The decoder's two hot scans in `rt/json.c` now read 8 bytes at a time in a register: the end of a
+plain run of a string (`vu_jplain`, which every string, key, skipped value and to_json's escaping
+goes through: the first quote, backslash, control character or byte from 0x80, found with the usual
+has-a-zero-byte trick, whose lowest flagged byte is exact) and runs of spaces in whitespace
+(`vu_jws`: one compare when the next byte is a token, the first two bytes of a run one by one, then
+8 spaces at a time).
+
+Tried and measured slower: NEON (30% fewer instructions and 35% more time on M1: each 16-byte step
+waits on moving its result back to a general register, and JSON's runs are mostly under 16 bytes);
+finding the first non-space of a word with a count of trailing zeros (each step's address waits on
+the last result, where a byte loop runs ahead on prediction); and the whitespace loop in a function
+of its own (the call cost more than it saved: 0.61 s against 0.52 s).
+
+Measured against main after round 5 (which already checks unread fields without copying them): M1
+Max shared with other sessions, user time, medians of 3 alternating runs, all outputs identical:
+
+| program | main | branch |
+|---|---|---|
+| bench/rtscan/jdocs R=1500 (256 different orders: indentation 2, 4, tabs or none; 3 to 40 items; `python3 bench/rtscan/gen_docs.py` first) | 2.03 s, 33.78 G instructions | 1.57 s (1.30x), 25.88 G |
+| bench/rtscan/jdec (bench/http's order, the same document every time) | 0.56 s, 10.41 G | 0.52 s (1.08x), 9.29 G |
+
+The single-document number is smaller because the branch predictor learns one document's byte
+loops; the varied documents are the honest measure. The string built-ins were looked at too:
+`lower`/`upper` already go 8 bytes at a time, and `find`, `count` and `split` use libc's memchr,
+so nothing changed there.
+
+Attack round 1: a differential fuzz, 48,000 generated documents (escapes, lone surrogates, bad
+escapes, control bytes, invalid UTF-8, whitespace runs of every length, deleted bytes; about a third
+decoding), decoded and re-encoded by main's build and this one: identical output and error messages,
+and clean under ASan. Every length 0..40 with each special byte at the start, middle and end and the
+string ending at the text's end: identical. Found nothing. Test 1700 keeps the length sweep, with
+its counts checked against Python's json.
+
+## s = s[a..b] in place (branch idea-rt-simd)
+
+The memory-reuse idea, narrowed by measuring what Vu code actually does: across the compiler, the
+tools, the standard library, the examples and the benchmarks (220,000 lines), `x = x.map(...)` and
+`x = x.filter(...)` never appear, and lists can't be sliced into themselves, but `s = s[a..b]` on a
+Str appears 280 times (parsers cutting a word off the front of the rest, trims). It now compiles to
+`vu_str_reslice`: the same bounds check and panic, and when the variable owns its buffer the bytes
+stay in it, moved to the front (`s = s[0..k]` only sets the length): no allocation and no free. A
+static or view string, or a buffer over 256 bytes that would keep less than a quarter of itself (so a
+huge string cut to a sliver still gives its memory back), gets a new string as before.
+
+| program (M1, user time, medians of 3; main after round 5) | main | branch |
+|---|---|---|
+| bench/rtscan/reslice (a tokenizer: rest = rest[k..rest.len], w = w[0..w.len - 1]) | 0.62 s, 6.40 G | 0.50 s (1.24x), 4.37 G |
+| the compiler checking itself (19 such assignments) | 4.625 G | 4.623 G |
+
+Short strings stored inline (the other allocation idea) was measured and dropped: the compiler checking
+itself makes 7.3 million short-string allocations (6.1 million of 16 bytes or less), each a pop from a
+per-thread free list, about 4.7% of its instructions at most; inline storage would put a branch in the
+400-odd places that read a string's bytes and would break views of a short string whose owner moves.
+
+Attack round: tests 1701 (a literal, owned strings cut at both ends, bounds that read s and call
+functions on it, a var parameter, emptied and regrown from the kept buffer, both sides of the
+quarter rule, loops read by a closure, every cut of a 6-byte string; checked against Python) and 1702
+(the out-of-bounds panic, unchanged). Found nothing. All 1229 targeted tests pass (on main after round 5).
+
+## One read less a request, measured and dropped
+
+`net.recv` reads until the socket says it would block, so a keep-alive connection spent a read
+that returned EAGAIN on every request before waiting. A version that skipped that read after a short
+one (the socket is watched edge-triggered, so no wakeup can be lost) did what it meant to: under wrk
+(-t1 -c50, hello), 600,000 requests made 23 such reads instead of about one each. But the HTTP bench
+didn't move: six alternating rounds, VU_THREADS=1, M1, median 215k req/s with it against 220k without
+(the spread of each is about 10k). A failed read on an empty socket costs too little against the
+rest of a request (about 4.7 µs), so the change was taken out.
+
+## Build time, looked at again
+
+Release builds of big programs were already split: vlint (1.13 million lines of C) builds in 24.7 s on
+10 cores (184 s of CPU; one C file would take 110 s), and again unchanged in 3.3 s, of which 2.6 s is
+the front end. The front end's profile on vlint put 17% in the compiler's own `join`, a loop that
+grew its result piece by piece; it now calls the built-in `sep.join`, which measures first and
+copies once. That measured smaller than the profile suggested: checking vlint, 19.71 G instructions
+to 19.60 G (0.6%, 5 alternating runs), since most of that time was the bytes themselves. Nothing else in
+the front end's profile stands out (the next lines are 6% and below).

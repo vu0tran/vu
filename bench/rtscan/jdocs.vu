@@ -1,0 +1,30 @@
+# Decodes 256 different orders (made by python3 bench/rtscan/gen_docs.py first: varied indentation and string lengths)
+# into types, in turn, R rounds (default 400), and prints a checksum. Unlike jdec.vu, the branch
+# predictor can't learn one document.
+type Customer:
+  name: Str
+
+type Item:
+  sku: Str
+  qty: Int
+  price_cents: Int
+  gift: Bool?
+
+type Order:
+  id: Str
+  customer: Customer
+  coupon: Str?
+  items: [Item]
+
+fn main(os: Os, fs: Fs):
+  let r = int(os.env("R")) else 400
+  let docs = (fs.read("bench/rtscan/docs.txt") else "").split(chr(30))
+  var sum = 0
+  for k in 0..r:
+    for text in docs:
+      match from_json(text, Order):
+        ok(o):
+          sum += o.items.len + o.customer.name.len
+          for it in o.items: sum += it.qty + it.sku.len
+        err(e): print(e)
+  print("{sum}")

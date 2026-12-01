@@ -1,0 +1,65 @@
+# attack: s = s[a..b] done in place (vu_str_reslice): a literal, owned strings cut at the front and the back, bounds that read s and call functions on it, a var parameter (the caller's string changes), emptied and grown again from the kept buffer, a big buffer cut to a sliver (a new string) and to most of itself (in place), trims in loops read by a closure, every cut of a 6-byte string, bounds from s.find after an append; checked against Python
+# expect: output world,orld!,0123456789,3456789012,yz2,0123456789,9998001234,<ab.cd>,595,cdef
+fn cut(var s: Str, a: Int, b: Int):
+  s = s[a..b]
+
+fn mid(s: Str) -> Int:
+  return s.len / 2
+
+fn big(n: Int) -> Str:
+  var s = ""
+  for i in 0..n: s += "{i % 10}"
+  return s
+
+fn main():
+  var out = ""
+  # a literal (static), then owned, then views of it
+  var a = "hello world"
+  a = a[6..a.len]
+  out += a + ","
+  var b = a + "!!"
+  b = b[0..b.len - 1]
+  b = b[1..b.len]
+  out += b + ","
+  # bounds that read s, and a call that reads it
+  var c = big(40)
+  c = c[mid(c)..c.len - mid(c) / 2]
+  out += c + ","
+  # a var parameter: the caller's string changes
+  var d = big(30)
+  cut(&d, 3, 13)
+  out += d + ","
+  # emptied, then grown again from the kept buffer
+  var e = big(100)
+  e = e[50..50]
+  e += "xyz"
+  e = e[1..e.len]
+  out += e + "{e.len},"
+  # a big buffer cut to a sliver (a new string) and to most of itself (in place)
+  var f = big(100000)
+  f = f[99990..100000]
+  out += f + ","
+  var h = big(100000)
+  h = h[10..99990]
+  out += "{h.len}{h[0..5]},"
+  # in a loop, both ends, with a closure reading the result after
+  var t = "....ab.cd...."
+  while t.len > 0 and t[0] == 46: t = t[1..t.len]
+  while t.len > 0 and t[t.len - 1] == 46: t = t[0..t.len - 1]
+  let show = fn() => "<" + t + ">"
+  out += show() + ","
+  # every cut of a 6-byte owned string
+  var n = 0
+  for i in 0..7:
+    for j in i..7:
+      var s = big(6)
+      s = s[i..j]
+      n += s.len * 10
+      if s.len > 0: n += int(s[0]) - 48
+  out += "{n},"
+  # the old value of s used in the bounds after an append
+  var g = "abc"
+  g += "def"
+  g = g[g.find("c")..g.len]
+  out += g
+  print(out)

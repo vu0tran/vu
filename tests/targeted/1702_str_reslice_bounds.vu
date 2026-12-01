@@ -1,0 +1,9 @@
+# attack: s = s[a..b] in place out of bounds: the same panic as s[a..b] (and s unchanged before it)
+# expect: panic slice 2..5 out of bounds for a string of length 3
+fn main():
+  var z = "abc"
+  z += "d"
+  z = z[0..3]
+  print(z)
+  z = z[2..5]
+  print(z)
