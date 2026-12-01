@@ -6830,3 +6830,90 @@ new tests with every threshold forced and with the smallest and largest caches, 
 the par, autopar and parmap tests and 1523/1526/1527 (2 rounds, TSan and optimized), try.sh on ten of the
 branches' tests and every new one. Duplicate test numbers: only the old 827-847 ones and main's 1122
 (a stray binary and C file committed beside 1122_gather_overflow.vu). Not run here: the full gate.
+
+## from_json reads what the program reads (branch idea-used-fields)
+
+Demand-driven decoding: the compiler knows which fields of each decoded struct the whole program can
+read, and `from_json` fills only those. The rest are checked as before (same errors, same bytes,
+same paths) but nothing is built for them, and when the text provably outlives everything decoded
+from it, strings without escapes are views of the text instead of copies. Observable behavior is
+unchanged: SPEC.md says unknown fields are skipped and every field is checked, and both still hold.
+
+- **Which fields are read** (`g.fread`, recorded in `place` and `g_field` in c3_expr.vu, the only two
+  places the compiler emits a struct field read): every `x.f` the program's generated functions
+  contain (only reachable functions are generated, generic instances with their concrete types,
+  closures, interface methods and tasks included), any place through a field (`o.n += 1` is a read:
+  it can overflow), and every field of every type `to_json` writes (`json_full`). Enum payloads are
+  always read in full. Nothing else in Vu sees a struct's fields: there is no struct `==`, printing,
+  hashing or FFI of structs, and drops and moves don't care what a field holds, so an unread field is
+  left zero. pg's `query_as` goes through `from_json` in a generic function and gets the same; there
+  is no other generated decoder (CSV, forms and query strings are hand-written in std).
+- **Checking without building** (rt/json.c, `vu_jchk_T` generated in c3b_calls.vu): `vu_jchk_Str`
+  checks escapes, surrogates, control characters and UTF-8 as `vu_jdec_Str` does with no buffer;
+  lists, maps, optionals and structs have generated checkers (a struct checker still reports missing
+  fields; a map checker names an empty key `[0]`, as the decoder always has); an enum is read and
+  dropped. Skipping an unknown field (`vu_jskip`) now goes through the same checkers: it used to
+  decode and free every string and key it skipped.
+- **Key dispatch** (`jfind`): each struct gets `vu_jf_T(key, len, nx)`: first the field after the last
+  one matched (objects mostly list fields in order), then a switch on the key's length with a
+  constant-size `memcmp` per name of that length. It replaces a chain of compares over every field.
+- **Strings as views** (`jview_scan`, run per function before it's generated; `vu_jp.views`): for
+  `let o = from_json(text, T)?` (or `else`) where `text` is a borrowed `Str` parameter or a `let` made
+  by a call, and every use of `o` and of names bound from it (`for it in o.items`, `if c = o.coupon`,
+  `let x = o.f`) is one that can't keep a string past the function: operands, conditions,
+  interpolation, `+=` onto a string, borrowed arguments of user functions, `print`/`to_json`, Str
+  methods that only look (`find`, `startswith`, ...), indexes, and anything whose type holds no Str.
+  Returning, storing (`=`, `push`, a map key, a constructor, a list literal), `own`/`var` arguments,
+  `&`, closures, `spawn`, other methods, `match` payloads and anything unknown count as escapes; the
+  names must be declared once in the function, and the text a `let` that nothing moves or stores.
+  Then a string with no escapes (UTF-8 included) is `{text bytes, len, cap -1}`: the runtime's
+  existing view form, never freed and copied by anything that keeps it. Escaped strings and empty
+  strings are decoded as before. The HTTP benchmark's `order()` qualifies; the compiler's own and
+  std's uses don't (they return or store decoded strings), and get copies as before.
+
+Measured on the M1 Max (shared, load 2.5-5.5), old = main at c5ec5ffa, medians of 5 alternating runs,
+instructions retired from `/usr/bin/time -l`, identical output:
+
+| program | instructions old -> new | wall old -> new |
+|---|---|---|
+| bench/http's order() (5.8 KB pretty JSON, all its fields read, 20,000 times) | 2,562M -> 2,287M (1.12x) | 0.14 -> 0.12 s |
+| 50,000 records of 10 fields, 2 read (16 MB, indented), 5 times | 1,766M -> 1,372M (1.29x) | 0.12 -> 0.09 s |
+| the same, every field read | 1,755M -> 1,658M (1.06x) | 0.12 -> 0.12 s |
+| 50,000 records compact, 2 fields read | 1,606M -> 1,207M (1.33x) | 0.11 -> 0.08 s |
+| 50,000 records compact, every field read | 1,594M -> 1,492M (1.07x) | 0.11 -> 0.10 s |
+| examples/json.vu (its own parser, no from_json) on 2.4 MB | 204M -> 204M | same C |
+
+Of the order() gain, views are 3% (2,357M without them): the rest is skipping without building
+(the order has email, address, currency, item names and tags the program never asks for) and the key
+dispatch. bench/http server.vu, POST /order, VU_THREADS=1, wrk -t1 -c50 -d10s on the same Mac, 5
+alternating rounds: 69,703 -> 76,744 requests/s median (1.10x), the server at one full core in every
+round. Programs without from_json/to_json compile to the same C (checked: nbody, binarytrees, json).
+What's left in order(): sampled with the decoders kept out of line, 56% is the byte scans (whitespace
+29%, string runs 27%, now one function each, `vu_jws` and `vu_jplain`), which this branch leaves to the
+vectorization work; key matching is 4%, string copies 7%.
+
+Not done: views for `match from_json(...)` and for a text that's a field or a slice (the text must be
+a parameter or a `let` made by a call); names declared twice in a function stop the views when one
+of them is bound from the decoded value (taint is by name); an unread field of a struct inside an enum
+payload's own fields is still read (payloads are read in full).
+
+Attack rounds. Round 1 (typed_part.vu and typed_part2.vu in tests/json, which read complementary
+halves of typed.vu's Order: every error must be typed.vu's byte for byte, every value its fields, on
+the model's mutated and ill-typed documents, 3,000-20,000 per seed, plain and pool+ASan builds; tests
+1661-1665, module test 63): **found** that the map checker named an empty key `m` where the decoder
+names it `m[0]` (the decoder's empty key has no bytes, so `vu_jpath` takes it for an index; the view
+the checker had was a pointer). Fixed by naming it as the decoder does; 77 of 20,000 lines differed
+before. Round 2 (strings as views, 1666-1668, under try.sh's ASan/UBSan/LSan with the text a temporary
+freed and its memory reused before the results are read): returned, pushed, stored in a struct,
+assigned out, moved to `own`, a map key (**found**: `m[d.id] = 1` was taken as a read of `d.id`; an
+assignment's index into another value is now a store), sliced and returned, the `else` default, an
+enum payload, a popped element, borrowing callees that return slices, strips and splits of the view
+or store it; texts moved, stored, sliced or `var`. Round 3 (1669; typed_part2's output path moved
+into a function so it decodes with views, run against typed.vu on all 8 seeds, plain and pool+ASan):
+fields read only through an interface (dynamic and bound), a function value, a `Shared` value in a
+task, a struct in an enum payload; a borrowing callee building a struct from a view: nothing found.
+
+Tests: tests/run_quick.sh '' (1197 targeted, all pass), tests/run_json.sh (109, with
+`detect_leaks=0`: macOS's ASan has no leak checker, so the script as written aborts every sanitizer
+run here), tests/run_modules.py (58, the same change), tests/run_cli.sh (65 of 66: `build --static`
+can't link on macOS, as before). Not run: the full gate.

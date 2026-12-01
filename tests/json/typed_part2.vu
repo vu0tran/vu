@@ -37,27 +37,31 @@ fn shape(s: Shape) -> Str:
       for p in parts: ps.push(shape(p))
       return "{{\"Named\":{{\"name\":" + q(name) + ",\"parts\":[" + ",".join(ps) + "]}}}}"
 
+# The value as JSON made by hand. o is used up here, so its strings are views of line (jview_scan in
+# c3b_calls.vu): this checks them against typed.vu too.
+fn render(line: Str) -> Str:
+  let o = from_json(line, Order) else return ""
+  var items: [Str] = []
+  for it in o.items:
+    var b = "null"
+    if bx = it.b: b = "{bx}"
+    items.push("{{\"sku\":" + q(it.sku) + ",\"price\":{to_json(it.price)},\"b\":" + b + "}}")
+  var note = "null"
+  if n = o.note: note = q(n)
+  var tags: [Str] = []
+  for k, v in o.tags: tags.push(q(k) + ":{v}")
+  var nested: [Str] = []
+  for row in o.nested:
+    var xs: [Str] = []
+    for x in row:
+      if xv = x: xs.push("{xv}")
+      else: xs.push("null")
+    nested.push("[" + ",".join(xs) + "]")
+  return "{{\"customer\":" + q(o.customer) + ",\"items\":[" + ",".join(items) + "],\"note\":" + note + ",\"tags\":{{" + ",".join(tags) + "}},\"shape\":" + shape(o.shape) + ",\"ok\":{o.ok},\"nested\":[" + ",".join(nested) + "]}}"
+
 fn main(fs: Fs):
   let text = fs.read(arg(1, "in.txt")) else ""
   for line in text.split("\n"):
     match from_json(line, Order):
-      ok(o):
-        var items: [Str] = []
-        for it in o.items:
-          var b = "null"
-          if x = it.b: b = "{x}"
-          items.push("{{\"sku\":" + q(it.sku) + ",\"price\":{to_json(it.price)},\"b\":" + b + "}}")
-        var note = "null"
-        if n = o.note: note = q(n)
-        var tags: [Str] = []
-        for k, v in o.tags: tags.push(q(k) + ":{v}")
-        var nested: [Str] = []
-        for row in o.nested:
-          var xs: [Str] = []
-          for x in row:
-            if v = x: xs.push("{v}")
-            else: xs.push("null")
-          nested.push("[" + ",".join(xs) + "]")
-        print("{{\"customer\":" + q(o.customer) + ",\"items\":[" + ",".join(items) + "],\"note\":" + note + ",\"tags\":{{" + ",".join(tags) + "}},\"shape\":" + shape(o.shape) + ",\"ok\":{o.ok},\"nested\":[" + ",".join(nested) + "]}}")
-      err(e):
-        print("ERR {e}")
+      ok(o): print(render(line))
+      err(e): print("ERR {e}")
