@@ -1,0 +1,80 @@
+# attack: pass regions, round 2: a field of a struct of the pass copied out, a list of the pass as an outer map's value, swap with an outer struct's field, an element of an outer list's field given a Str of the pass, for var over an outer list given values made in the pass, interface values made in the pass pushed outside, a Str of the pass sent on a channel, a deep recursion with a region at every level (each level's region must stay small), a while loop with a region left by break
+# expect: output f=n3 mv=2 sw=t4 el=e3 fv=v0,v1,v2 if=sq2 ch=m2 rec=2000 wh=7 sum=61
+type Rec:
+  name: Str
+  n: Int
+
+type Box:
+  items: [Str]
+
+interface Shape:
+  fn label(s: Self) -> Str
+
+type Sq:
+  side: Int
+
+impl Shape for Sq:
+  fn label(s: Sq) -> Str:
+    return "sq{s.side}"
+
+fn deep(n: Int) -> Int:
+  if n == 0: return 0
+  var t = 0
+  for i in 0..1:
+    let s = "level {n} {i}"
+    let parts = s.split(" ")
+    t += deep(n - 1) + parts.len - 2
+  return t
+
+fn main():
+  var f = ""
+  for i in 0..4:
+    let r = Rec("n{i}", i)
+    f = r.name
+  var mv: {Str: [Str]} = {}
+  for i in 0..3:
+    var xs: [Str] = []
+    xs.push("x{i}")
+    let k = "k{i}"
+    if i > 0: mv[k] = xs
+  var sw = Box(["start"])
+  for i in 0..5:
+    var t = ["t{i}"]
+    if i == 4: swap(&sw.items, &t)
+  var el = Box(["a", "b"])
+  for i in 0..4:
+    let e = "e{i}"
+    el.items[1] = e
+  var fv = ["?", "?", "?"]
+  var round = 0
+  for i in 0..3:
+    let mark = "m{i}"
+    for var x in fv:
+      if x == "?":
+        x = "v{round}"
+        round += 1
+        break
+    f = f + mark[0..0]
+  var shapes: [Shape] = []
+  for i in 0..3:
+    let s = Sq(i)
+    let tag = "t{i}"
+    shapes.push(s)
+    f = f + tag[0..0]
+  let ch: Chan[Str] = chan(10)
+  for i in 0..3:
+    let m = "m{i}"
+    ch.send(m)
+  var last = ""
+  for i in 0..3:
+    last = ch.recv() else ""
+  let rec = deep(2000)
+  var wh = 0
+  var j = 0
+  while true:
+    let w = "w{j}"
+    if j == 7: break
+    wh += w.len - 1
+    j += 1
+  let sum = f.len + mv.len * 10 + sw.items[0].len + el.items[1].len + fv.len + shapes.len + last.len + wh + rec / 100
+  print("f={f[0..2]} mv={mv.len} sw={sw.items[0]} el={el.items[1]} fv={",".join(fv)} if={shapes[2].label()} ch={last} rec={rec} wh={wh} sum={sum}")

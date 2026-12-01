@@ -175,6 +175,7 @@ struct vu_task {
     void *fake_stack;             /* AddressSanitizer's per-fiber state */
     void *tsan_fiber;
     vu_rg *rg;                    /* its pass region while switched out (vu_rg in the runtime) */
+    int64_t rgdepth;              /* and how deep its passes with regions are nested */
 };
 /* A socket. It is watched by the poller of the thread whose task last waited on it (loop), and
    reader/writer/rpend/wpend are shared with pollers, so they are only touched atomically. */
@@ -500,7 +501,9 @@ static void vu_switch_to(vu_task *t) {
     bool dying = from == vu_dead;
     /* (a region belongs to the task that runs its loop: another task never carves from it) */
     from->rg = vu_mem.rg;
+    from->rgdepth = vu_mem.rgdepth;
     vu_rg_set(NULL);
+    vu_mem.rgdepth = 0;
     from->top = vu_top;
     vu_top = t->top;
     vu_t_lo = t->lo;
@@ -523,6 +526,7 @@ static void vu_switch_to(vu_task *t) {
     __sanitizer_finish_switch_fiber(from->fake_stack, NULL, NULL);
 #endif
     vu_rg_set(from->rg);
+    vu_mem.rgdepth = from->rgdepth;
     vu_reap();
 }
 static __attribute__((noreturn, cold)) void vu_deadlock(int line) {

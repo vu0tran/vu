@@ -1,0 +1,30 @@
+# Pass regions in a recursion through loops (rt/runtime.c VU_RG_DEPTH): every level's loop has a
+# region, and each region on holds a chunk; past 16 nested ones a pass runs with none, so 5,000 levels
+# don't hold 5,000 chunks.
+fn rss_kb(fs: Fs) -> Int:
+  let st = fs.read("/proc/self/status") else ""
+  for line in st.split("\n"):
+    if line.startswith("VmRSS:"):
+      let parts = line.split()
+      return int(parts[1]) else 0
+  return 0
+
+fn deep(fs: Fs, n: Int, var at: Int) -> Int:
+  if n == 0:
+    at = rss_kb(fs)
+    return 0
+  var t = 0
+  for i in 0..1:
+    let s = "level {n} {i} with some words to split"
+    let parts = s.split(" ")
+    t += deep(fs, n - 1, &at) + parts.len - 7
+  return t
+
+fn main(fs: Fs):
+  let before = rss_kb(fs)
+  var at = 0
+  let t = deep(fs, 5000, &at)
+  # (5,000 frames of the recursion itself take a few MB of stack; 5,000 chunks would be 20 to 80 MB)
+  if t != 5000: print("total {t}")
+  elif at > before + 12000: print("grew from {before} KB to {at} KB at the deepest level")
+  else: print("ok")

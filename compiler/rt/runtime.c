@@ -897,7 +897,12 @@ static void *vu_malloc(size_t n) { void *p = malloc(n); if (!p) vu_oom(); return
    where the next buffer goes; first is the chunk each pass starts in (kept between passes); more, the
    chunks a pass needed past it (given back at the pass's end); prev, the region that was on before
    this pass (an enclosing loop's, or a calling function's). */
-typedef struct vu_rg { char *cur, *end, *first, *more; struct vu_rg *prev; } vu_rg;
+typedef struct vu_rg { char *cur, *end, *first, *more; struct vu_rg *prev; int off; } vu_rg;
+/* (passes with regions nested deeper than this, a recursion through loops, run with none: each region
+   on holds a chunk, and 2,000 of them held 32 MB) */
+#ifndef VU_RG_DEPTH
+#define VU_RG_DEPTH 16
+#endif
 /* (the reserved range; before the first region it's a range no pointer is in: p - base wraps) */
 VU_G uintptr_t vu_rg_base VU_GI((uintptr_t)0 - VU_RG_SPAN);
 VU_G uintptr_t vu_rg_top;            /* chunks carved from the range so far, in bytes */
@@ -1107,7 +1112,7 @@ typedef struct { void *free[VU_LMAX / 8 + 1]; uint32_t num[VU_LMAX / 8 + 1]; } v
 /* (the string and list free lists and the thread's pass region, vu_rg, in one thread-local: on macOS
    each thread-local's address is a call, and an allocation, a free or a pass's start then finds all
    three with one) */
-typedef struct { vu_spool s; vu_lpool l; vu_rg *rg; } vu_mem_t;
+typedef struct { vu_spool s; vu_lpool l; vu_rg *rg; int64_t rgdepth; } vu_mem_t;
 VU_G VU_TL vu_mem_t vu_mem;
 #define vu_sp (vu_mem.s)
 #define vu_lp (vu_mem.l)
@@ -1275,6 +1280,8 @@ static inline void vu_rg_set(vu_rg *r) { vu_mem.rg = r; }
 /* A pass begins: r is on, carving from the start of its first chunk. */
 static inline void vu_rg_enter(vu_rg *r) {
     r->prev = vu_mem.rg;
+    r->off = ++vu_mem.rgdepth > VU_RG_DEPTH;
+    if (__builtin_expect(r->off, 0)) { vu_rg_set(NULL); return; }   /* (too deep: no region; see VU_RG_DEPTH) */
     if (r->first) { r->cur = r->first + VU_RG_HDR; r->end = r->first + VU_RG_CHUNK; }
     vu_rg_set(r);
 }
@@ -1282,6 +1289,8 @@ static inline void vu_rg_enter(vu_rg *r) {
    again, and everything the pass carved is given back (chunks past the first to the pool). */
 static inline void vu_rg_leave(vu_rg *r) {
     vu_rg_set(r->prev);
+    vu_mem.rgdepth--;
+    if (__builtin_expect(r->off, 0)) return;
 #ifdef VU_RG_ASAN
     /* (every chunk goes back, to wait poisoned: the next pass carves fresh memory) */
     if (r->first) { memcpy(r->first, &r->more, sizeof(void *)); vu_rg_unchunk(r->first); r->first = NULL; r->more = NULL; }

@@ -1,0 +1,16 @@
+# attack: a panic in the middle of a pass with a region (an index out of range inside a function the pass calls, with values of the pass and of the passes before alive): the report and the exit code are a panic's, nothing else
+# expect: panic index 3 out of bounds for a list of length 3
+fn pick(xs: [Str], i: Int) -> Str:
+  let tmp = "picking {i}"
+  return xs[i] + tmp[0..0]
+
+fn main():
+  var total = 0
+  var kept: [Str] = []
+  for i in 0..10:
+    let parts = "a{i},b{i},c{i}".split(",")
+    let label = "pass {i}"
+    let p = pick(parts, i)
+    total += p.len + label.len
+    if i == 2: kept.push(label)
+  print("{total} {kept.len}")
