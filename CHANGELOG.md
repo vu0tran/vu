@@ -6888,9 +6888,9 @@ Of the order() gain, views are 3% (2,357M without them): the rest is skipping wi
 dispatch. bench/http server.vu, POST /order, VU_THREADS=1, wrk -t1 -c50 -d10s on the same Mac, 5
 alternating rounds: 69,703 -> 76,744 requests/s median (1.10x), the server at one full core in every
 round. Programs without from_json/to_json compile to the same C (checked: nbody, binarytrees, json).
-What's left in order(): sampled with the decoders kept out of line, 56% is the byte scans (whitespace
-29%, string runs 27%, now one function each, `vu_jws` and `vu_jplain`), which this branch leaves to the
-vectorization work; key matching is 4%, string copies 7%.
+What's left in order(): sampled (before the views) with the decoders kept out of line, 54% is the
+byte scans (whitespace 28%, string runs 26%, now one function each, `vu_jws` and `vu_jplain`), which
+this branch leaves to the vectorization work; key matching was 4%, string copies 7%.
 
 Not done: views for `match from_json(...)` and for a text that's a field or a slice (the text must be
 a parameter or a `let` made by a call); names declared twice in a function stop the views when one
