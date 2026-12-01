@@ -1,0 +1,57 @@
+# The HTTP server's header scans (bench/http/server.vu's head_end and content_length) on two request
+# heads: the one wrk sends (about 40 bytes) and a browser's (about 600 bytes, 12 headers), each
+# scanned R times (default 2M; from the environment). Prints a checksum; the time goes to stderr.
+fn head_end(buf: Str, from: Int) -> Int:
+  var i = from
+  while i + 3 < buf.len:
+    if buf[i + 3] != '\n':
+      i += 1
+    elif buf[i] == '\r' and buf[i + 1] == '\n' and buf[i + 2] == '\r':
+      return i + 4
+    else:
+      i += 1
+  return -1
+
+fn lower(b: Byte) -> Byte:
+  if b >= 'A' and b <= 'Z': return b + 32
+  return b
+
+fn content_length(buf: Str, a: Int, b: Int) -> Int:
+  let name = "\r\ncontent-length:"
+  var i = a
+  while i + name.len <= b:
+    var j = 0
+    while j < name.len and lower(buf[i + j]) == name[j]:
+      j += 1
+    if j == name.len:
+      var k = i + j
+      while k < b and buf[k] == ' ':
+        k += 1
+      var n = 0
+      var digits = 0
+      while k < b and buf[k] >= '0' and buf[k] <= '9' and digits < 10:
+        n = n * 10 + int(buf[k]) - 48
+        k += 1
+        digits += 1
+      if digits == 0: return -1
+      return n
+    i += 1
+  return 0
+
+fn main(os: Os):
+  let r = int(os.env("R")) else 2000000
+  let small = "GET / HTTP/1.1\r\nHost: 127.0.0.1:18080\r\n\r\n"
+  var big = "POST /api/v1/orders?expand=items HTTP/1.1\r\nHost: shop.example.com\r\n"
+  big += "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15\r\n"
+  big += "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9\r\n"
+  big += "Accept-Encoding: gzip, deflate, br\r\nConnection: keep-alive\r\nCookie: session=8f2a9c1e4b7d3f6a0e5c2b9d8a7f6e5d; theme=dark\r\n"
+  big += "Referer: https://shop.example.com/cart\r\nContent-Type: application/json\r\nCache-Control: no-cache\r\n"
+  big += "Content-Length: 5821\r\n\r\n{{\"items\": []}}"
+  let t0 = os.clock()
+  var sum = 0
+  for k in 0..r:
+    let e1 = head_end(small, k % 3)
+    let e2 = head_end(big, k % 5)
+    sum += e1 + e2 + content_length(big, 0, e2) + content_length(small, 0, e1)
+  eprint("header scans {os.clock() - t0:.3} s")
+  print("{sum}")

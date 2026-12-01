@@ -1,0 +1,157 @@
+# attack: scans (c4d_scan.vu) through `let c = s[i + k]` (the name standing for the read), a let in one branch only, a typed let, a var (not followed), a let whose value is then counted (those passes never skipped); range loops with continue and break; a scan nested in another's slow path; a scan in a closure and over a var parameter counter; a Byte compared that the slow path changes; each against a loop whose test calls a function
+# expect: output mismatches 0 sum 1454598
+fn yes(b: Bool) -> Bool:
+  return b
+
+fn first_word(s: Str) -> Int:
+  for i in 0..s.len:
+    let c = s[i]
+    if c == ' ' or c == '\t':
+      continue
+    if c == '#': break
+    return i
+  return -1
+
+fn ref_first_word(s: Str) -> Int:
+  for i in 0..s.len:
+    let c = s[i]
+    if yes(c == ' ' or c == '\t'):
+      continue
+    if c == '#': break
+    return i
+  return -1
+
+fn next_pair(s: Str) -> Int:
+  var i = 0
+  while i + 1 < s.len:
+    let a = s[i]
+    if a == 'q':
+      let b: Byte = s[i + 1]
+      if b == 'u': return i
+    i += 1
+  return -1
+
+fn ref_next_pair(s: Str) -> Int:
+  var i = 0
+  while i + 1 < s.len:
+    if yes(s[i] == 'q' and s[i + 1] == 'u'): return i
+    i += 1
+  return -1
+
+fn with_var(s: Str) -> Int:
+  var i = 0
+  var n = 0
+  while i < s.len:
+    var c = s[i]
+    if c == 'a': c = 'b'
+    if c == 'b': n += 1
+    i += 1
+  return n
+
+fn ref_with_var(s: Str) -> Int:
+  var n = 0
+  for i in 0..s.len:
+    if yes(s[i] == 'a' or s[i] == 'b'): n += 1
+  return n
+
+fn counted(s: Str) -> Int:
+  var i = 0
+  var t = 0
+  while i < s.len and s[i] != '#':
+    let c = s[i]
+    t += int(c)
+    i += 1
+  return t + i
+
+fn ref_counted(s: Str) -> Int:
+  var i = 0
+  var t = 0
+  while i < s.len and yes(s[i] != '#'):
+    t += int(s[i])
+    i += 1
+  return t + i
+
+fn lines(s: Str) -> Int:
+  var i = 0
+  var n = 0
+  while i < s.len:
+    if s[i] == '\n':
+      n += 1
+      var j = i + 1
+      while j < s.len and s[j] == ' ':
+        j += 1
+      n += 100 * (j - i - 1)
+    i += 1
+  return n
+
+fn ref_lines(s: Str) -> Int:
+  var i = 0
+  var n = 0
+  while i < s.len:
+    if yes(s[i] == '\n'):
+      n += 1
+      var j = i + 1
+      while j < s.len and yes(s[j] == ' '):
+        j += 1
+      n += 100 * (j - i - 1)
+    i += 1
+  return n
+
+fn advance(var i: Int, s: Str):
+  while i < s.len and s[i] != ';':
+    i += 1
+
+fn ref_advance(var i: Int, s: Str):
+  while i < s.len and yes(s[i] != ';'):
+    i += 1
+
+fn hop(s: Str) -> Int:
+  var c: Byte = 'a'
+  var i = 0
+  var n = 0
+  while i < s.len:
+    if s[i] == c:
+      c = c + 1
+      n += 1
+    i += 1
+  return n * 1000 + int(c)
+
+fn ref_hop(s: Str) -> Int:
+  var c: Byte = 'a'
+  var i = 0
+  var n = 0
+  while i < s.len:
+    if yes(s[i] == c):
+      c = c + 1
+      n += 1
+    i += 1
+  return n * 1000 + int(c)
+
+fn main():
+  let pieces = ["   ", "\t", "word", "#c", "qu", "q", "u", "aabb", "\n   ", ";", "abcdefghijklmnopqrstuvwxyz", "\n", "xxxxxxxxxxxxxxxxxxxx"]
+  var bad = 0
+  var sum = 0
+  for a in 0..pieces.len:
+    for b in 0..pieces.len:
+      for c in 0..pieces.len:
+        let s = pieces[a] + pieces[b] + pieces[c] + pieces[(a + 2 * b) % pieces.len]
+        let f = fn(t: Str) -> Int => first_word(t) + 1
+        let r1 = ref_first_word(s)
+        if f(s) != r1 + 1: bad += 1
+        let r2 = ref_next_pair(s)
+        if next_pair(s) != r2: bad += 1
+        let r3 = ref_with_var(s)
+        if with_var(s) != r3: bad += 1
+        let r4 = ref_counted(s)
+        if counted(s) != r4: bad += 1
+        let r5 = ref_lines(s)
+        if lines(s) != r5: bad += 1
+        var p = 1
+        var q = 1
+        advance(&p, s)
+        ref_advance(&q, s)
+        if p != q: bad += 1
+        let r6 = ref_hop(s)
+        if hop(s) != r6: bad += 1
+        sum += r1 + r2 + r3 + r4 % 1000 + r5 + q + r6 % 1000
+  print("mismatches {bad} sum {sum}")

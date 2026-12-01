@@ -1,0 +1,13 @@
+# attack: a scanning loop (c4d_scan.vu) bounded by n past the string's end, with no match: the blocks stop where a read would leave the string, and the pass as written reads s[40] and stops with the message it always gave
+# expect: panic index 40 out of bounds for a string of length 40
+fn find(s: Str, c: Byte, n: Int) -> Int:
+  var i = 0
+  while i < n and s[i] != c:
+    i += 1
+  return i
+
+fn main():
+  var s = ""
+  for k in 0..40: s += "abcdefgh"[k % 8..k % 8 + 1]
+  print("{find(s, 'c', 40)}")
+  print("{find(s, 'z', s.len + 7)}")

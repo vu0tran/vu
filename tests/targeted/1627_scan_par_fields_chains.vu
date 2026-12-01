@@ -1,0 +1,76 @@
+# attack: scans (c4d_scan.vu) inside a par loop's body (its own function on the pool), over a struct's Str field (not tested 16 at a time: only variables are), and a pass made of a long elif chain each stepping (the test grows with every branch, up to its limit); the same results as loops whose test calls a function
+# expect: output mismatches 0 sum 30002
+type Doc:
+  name: Str
+  text: Str
+
+fn yes(b: Bool) -> Bool:
+  return b
+
+fn field_scan(d: Doc) -> Int:
+  var i = 0
+  while i < d.text.len and d.text[i] != '.':
+    i += 1
+  return i
+
+fn chain(s: Str) -> Int:
+  var i = 0
+  var n = 0
+  while i < s.len:
+    if s[i] == 'a':
+      i += 1
+    elif s[i] == 'b':
+      i += 1
+    elif s[i] == 'c':
+      i += 1
+    elif s[i] == 'd':
+      i += 1
+    elif s[i] == 'e':
+      i += 1
+    elif s[i] == 'f':
+      i += 1
+    elif s[i] == 'g':
+      i += 1
+    elif s[i] == 'h':
+      i += 1
+    elif s[i] == 'i':
+      i += 1
+    elif s[i] == 'j':
+      i += 1
+    elif s[i] == 'k':
+      i += 1
+    elif s[i] == 'l':
+      i += 1
+    else:
+      n += 1
+      i += 1
+  return n
+
+fn ref_chain(s: Str) -> Int:
+  var n = 0
+  for i in 0..s.len:
+    if yes(s[i] < 'a' or s[i] > 'l'): n += 1
+  return n
+
+fn main():
+  var texts: [Str] = []
+  for k in 0..64:
+    var t = ""
+    for j in 0..k * 3: t += "abcdefghijklmnopq"[(j * k) % 17..(j * k) % 17 + 1]
+    texts.push(t + "." + t)
+  var outs = [0] * texts.len
+  par for k in 0..texts.len:
+    let t = texts[k]
+    var i = 0
+    while i < t.len and t[i] != '.':
+      i += 1
+    outs[k] = i
+  var bad = 0
+  var sum = 0
+  for k in 0..texts.len:
+    let d = Doc("d", texts[k] + "")
+    if field_scan(d) != outs[k] or outs[k] != k * 3: bad += 1
+    let r = ref_chain(texts[k])
+    if chain(texts[k]) != r: bad += 1
+    sum += outs[k] + r * 7
+  print("mismatches {bad} sum {sum}")

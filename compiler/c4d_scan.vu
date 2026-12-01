@@ -1,0 +1,525 @@
+# ============================================================================ scans 16 bytes a step
+#
+# A loop over a counter i (a while loop bounded by `i + c < B`, or a range loop) whose pass, for the
+# bytes it reads, often does nothing but step i by 1, gets a skip at the top of each pass: from the
+# current i, blocks of 16 positions are tested at once with the C compiler's vector types (SSE2,
+# NEON, or 64-bit words: vu_b16 in the runtime), and i moves past every position whose pass would only
+# have stepped i, stopping at the first that would do anything else. The pass at that position then
+# runs as written. This is general, not a list of idioms: find a byte (`while i < n and s[i] != c`),
+# find one of several, find a mismatch (`if a[i] != b[i]: return i`), skip a set (whitespace,
+# identifier bytes), find the end of a request head (`if buf[i + 3] != '\n': i += 1 elif ...`).
+#
+# Which passes only step i: the body is followed statement by statement for each position at once,
+# keeping three masks: the positions still running that haven't stepped (U), that have (S), and whose
+# pass is over after one step (D, through `continue` or the body's end). `i += 1` moves U to S (S
+# stepping twice is dropped); an `if` splits both by its condition and joins its branches' results;
+# `continue` ends S's passes; `let c = s[i + k]` makes c stand for that read; any other statement (a
+# call, an assignment, a return, a break, another let, an inner loop) drops the positions that reach
+# it. A range loop starts with S (its step is implicit).
+# The skippable positions are D, and the loop condition's other conjuncts.
+#
+# What may be tested: and, or, not, and comparisons (== != < <= > >=) between Bytes, each side a read
+# s[i + k] of a Str or [Byte] variable (k an Int literal) or a Byte that is the same on every skipped
+# pass (a literal, a Byte variable, a const). A condition with anything else (a call, a read at an
+# index that isn't i + k, an Int) makes the positions that reach it unskippable, so a loop whose
+# passes call a function is never changed.
+#
+# Exact behavior: a block is tested only when every position in it satisfies the loop's bounds
+# (i + c < B for each bound; B a variable, a const, a literal or a length, within +-2^60) and every
+# read in it is inside its string (i + k >= 0, i + 15 + k < s.len), so no skipped pass could have
+# failed: its reads are in range, its comparisons can't fail, and `i += 1` can't overflow. The skipped
+# passes would each have only added 1 to i, so the program sees what it would have; a pass that
+# would fail (a read past the end) is never skipped, and runs as written. The skip reads only the
+# state at the top of a pass, so what the rest of the body does (even to i) doesn't matter.
+
+const SCAN_MASK_MAX = 6000   # a test longer than this (in C) isn't made
+
+type ScanPlan:
+  ok: Bool
+  ctr: Str               # the counter's name
+  bounds: [Str]          # each bound's B, in C
+  subs: [Int]            # what's taken from it: the last block's start is at most B - sub
+  seqs: [Str]            # the Str or [Byte] variables read, in C
+  snames: [Str]
+  smin, smax: [Int]      # the smallest and largest k each is read at
+  lseq, loff: [Int]      # each read: its variable (an index into seqs) and k
+  mask: Str              # the test, in C (reads as vu_sl<j>)
+  what: Str              # for vu check --checks
+  bnames: [Str]          # the variables the bounds read
+  limv: Str              # the last block start, computed once before the loop when nothing in it can change it ("" if not)
+  alias: {Str: Str}      # `let c = s[i + k]` in the body: c -> that read (a local can't shadow another, so no scopes)
+
+fn no_scan() -> ScanPlan:
+  return ScanPlan(false, "", [], [], [], [], [], [], [], [], "", "", [], "", {})
+
+# masks: "*" every position, "" none, else a vu_b16 in C
+fn sm_and(a: Str, b: Str) -> Str:
+  if a == "" or b == "": return ""
+  if a == "*": return b + ""
+  if b == "*": return a + ""
+  return "(" + a + " & " + b + ")"
+
+fn sm_or(a: Str, b: Str) -> Str:
+  if a == "*" or b == "*": return "*"
+  if a == "": return b + ""
+  if b == "": return a + ""
+  return "(" + a + " | " + b + ")"
+
+fn sm_not(a: Str) -> Str:
+  if a == "*": return ""
+  if a == "": return "*"
+  return "(~" + a + ")"
+
+fn sm_c(a: Str) -> Str:
+  if a == "*": return "vu_b16_splat(255)"
+  if a == "": return "vu_b16_splat(0)"
+  return a + ""
+
+# k when e is the counter plus Int literals (i, i + 3, i - 1, 2 + i), else no
+fn scan_off(e: Node, ctr: Str, var ok: Bool) -> Int:
+  var t = VSum(0, 0, "", 0, 0, true)
+  lv_sum(e, ctr, 1, &t)
+  ok = t.ok and t.lvs == 1 and t.name == ""
+  return t.off
+
+# One side of a comparison: a read s[i + k] (registered in p) or a Byte the same on every pass, as a
+# vu_b16 in C; "!" if neither.
+fn scan_operand(g: G, var p: ScanPlan, e: Node) -> Str:
+  if e.k == "char" or (e.k == "int" and not e.big):
+    if e.ival < 0 or e.ival > 255: return "!"
+    return "vu_b16_splat({e.ival})"
+  if e.k == "name":
+    if e.name in p.alias: return p.alias[e.name] + ""
+    if e.name == p.ctr: return "!"
+    let v = lookup(g, e.name)
+    if v >= 0:
+      if g.vars[v].ty == "Byte": return "vu_b16_splat(" + var_lv(g, v) + ")"
+      return "!"
+    if e.name in g.consts and g.consts[e.name] == "Byte": return "vu_b16_splat(C_" + e.name + ")"
+    return "!"
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name":
+    let v = lookup(g, e.kids[0].name)
+    if v < 0 or (g.vars[v].ty != "Str" and g.vars[v].ty != "[Byte]") or g.vars[v].bits or g.vars[v].nlw != "": return "!"
+    var ok = false
+    let k = scan_off(e.kids[1], p.ctr, &ok)
+    if not ok: return "!"
+    var si = -1
+    for j in 0..p.snames.len:
+      if p.snames[j] == e.kids[0].name: si = j
+    if si < 0:
+      si = p.snames.len
+      p.snames.push(e.kids[0].name + "")
+      p.seqs.push(var_lv(g, v))
+      p.smin.push(k)
+      p.smax.push(k)
+    if k < p.smin[si]: p.smin[si] = k
+    if k > p.smax[si]: p.smax[si] = k
+    for j in 0..p.lseq.len:
+      if p.lseq[j] == si and p.loff[j] == k: return "vu_sl{j}"
+    p.lseq.push(si)
+    p.loff.push(k)
+    return "vu_sl{p.lseq.len - 1}"
+  return "!"
+
+# A condition as a mask in C ("*", "" or a vu_b16), or "!" when it can't be tested 16 at a time.
+fn scan_test(g: G, var p: ScanPlan, e: Node) -> Str:
+  let k = e.k
+  if k == "bool":
+    if e.flag: return "*"
+    return ""
+  if k == "un" and e.op == "not" and e.kids.len == 1:
+    let a = scan_test(g, &p, e.kids[0])
+    if a == "!": return "!"
+    return sm_not(a)
+  if k != "bin" or e.kids.len != 2: return "!"
+  if e.op == "and" or e.op == "or":
+    let a = scan_test(g, &p, e.kids[0])
+    if a == "!": return "!"
+    let b = scan_test(g, &p, e.kids[1])
+    if b == "!": return "!"
+    if e.op == "and": return sm_and(a, b)
+    return sm_or(a, b)
+  let op = e.op
+  if op != "==" and op != "!=" and op != "<" and op != "<=" and op != ">" and op != ">=": return "!"
+  let a = scan_operand(g, &p, e.kids[0])
+  if a == "!": return "!"
+  let b = scan_operand(g, &p, e.kids[1])
+  if b == "!": return "!"
+  # (at least one side read at the counter: a test of loop-invariant Bytes alone isn't worth one)
+  if not a.startswith("vu_sl") and not b.startswith("vu_sl"): return "!"
+  return "((vu_b16)(" + a + " " + op + " " + b + "))"
+
+# The masks while following a body: U (running, not stepped), S (running, stepped once), D (done).
+type ScanFlow:
+  u, s, d: Str
+  bad: Bool
+
+fn scan_block(g: G, var p: ScanPlan, b: Node, var f: ScanFlow):
+  for st in b.kids:
+    if f.bad: return
+    if f.u == "" and f.s == "": return
+    scan_stmt(g, &p, st, &f)
+    if f.u.len + f.s.len + f.d.len > SCAN_MASK_MAX: f.bad = true
+
+fn scan_stmt(g: G, var p: ScanPlan, st: Node, var f: ScanFlow):
+  let k = st.k
+  if k == "assign" and st.op == "+=" and st.kids.len == 2 and st.kids[0].k == "name" and st.kids[0].name == p.ctr and st.kids[1].k == "int" and st.kids[1].ival == 1 and not st.kids[1].big:
+    # (stepping twice isn't a skippable pass)
+    f.s = f.u + ""
+    f.u = ""
+    return
+  if k == "continue":
+    f.d = sm_or(f.d, f.s)
+    f.u = ""
+    f.s = ""
+    return
+  if k == "if" and not st.flag2 and st.kids.len >= 2:
+    let c = scan_test(g, &p, st.kids[0])
+    if c == "!":
+      f.u = ""
+      f.s = ""
+      return
+    var a = ScanFlow(sm_and(f.u, c), sm_and(f.s, c), "", false)
+    scan_block(g, &p, st.kids[1], &a)
+    var b = ScanFlow(sm_and(f.u, sm_not(c)), sm_and(f.s, sm_not(c)), "", false)
+    if st.kids.len == 3: scan_block(g, &p, st.kids[2], &b)
+    if a.bad or b.bad:
+      f.bad = true
+      return
+    f.u = sm_or(a.u, b.u)
+    f.s = sm_or(a.s, b.s)
+    f.d = sm_or(f.d, sm_or(a.d, b.d))
+    return
+  # `let c = s[i + k]`: c stands for the read in what follows (the let itself can't fail where the
+  # blocks run, every read being inside its string)
+  if k == "let" and not st.flag and (st.ty == "" or st.ty == "Byte") and st.kids.len == 1 and st.kids[0].k == "index":
+    let r = scan_operand(g, &p, st.kids[0])
+    if r != "!" and r.startswith("vu_sl"):
+      p.alias[st.name] = r
+      return
+  # (anything else: those positions' passes do more than step)
+  f.u = ""
+  f.s = ""
+
+# c and B for a bound `i + c < B` (le: <=) on the counter ctr; ok false if cond isn't one. B: a
+# variable, a const, a literal, a length, or one of these plus or minus a literal.
+type ScanBound:
+  ok, le: Bool
+  c: Int
+  b: Str
+  name: Str   # the variable B reads ("" for none)
+
+fn scan_bound(g: G, e: Node, ctr: Str) -> ScanBound:
+  var r = ScanBound(false, false, 0, "", "")
+  if e.k != "bin" or e.kids.len != 2: return r
+  var lhs = 0
+  var op = e.op
+  if op == ">" or op == ">=":
+    lhs = 1
+    if op == ">": op = "<"
+    else: op = "<="
+  if op != "<" and op != "<=": return r
+  var ok = false
+  let c = scan_off(e.kids[lhs], ctr, &ok)
+  if not ok: return r
+  let full = e.kids[1 - lhs]
+  var bo = 0
+  var bc = ""
+  if full.k == "bin" and full.kids.len == 2 and (full.op == "+" or full.op == "-") and full.kids[1].k == "int" and not full.kids[1].big and full.kids[1].ival <= VMAX_OFF:
+    bo = full.kids[1].ival
+    if full.op == "-": bo = 0 - bo
+    bc = scan_base(g, full.kids[0], ctr)
+  else: bc = scan_base(g, full, ctr)
+  if bc == "": return r
+  r.ok = true
+  r.le = op == "<="
+  r.c = c - bo
+  r.b = bc
+  let bn = e.kids[1 - lhs]
+  if bn.k == "bin" and bn.kids.len == 2: r.name = scan_bname(bn.kids[0])
+  else: r.name = scan_bname(bn)
+  return r
+
+fn scan_bname(e: Node) -> Str:
+  if e.k == "name": return e.name + ""
+  if e.k == "field" and e.kids.len == 1 and e.kids[0].k == "name": return e.kids[0].name + ""
+  return ""
+
+# A bound's B in C: a literal, an Int variable or const, a length; "" if none of these.
+fn scan_base(g: G, be: Node, ctr: Str) -> Str:
+  if be.k == "int" and not be.big and be.ival <= VMAX_OFF: return "((int64_t){be.ival})"
+  if be.k == "name" and be.name != ctr:
+    let v = lookup(g, be.name)
+    if v >= 0 and g.vars[v].ty == "Int": return var_lv(g, v)
+    if v < 0 and be.name in g.consts and g.consts[be.name] == "Int": return "C_" + be.name
+    return ""
+  if be.k == "field" and be.name == "len" and be.kids.len == 1 and be.kids[0].k == "name":
+    let v = lookup(g, be.kids[0].name)
+    if v >= 0 and (g.vars[v].ty == "Str" or tkind(g, g.vars[v].ty) == "list"): return "(" + var_lv(g, v) + ").len"   # (a narrow list or bits: a len too)
+  return ""
+
+fn scan_conjuncts(e: Node, var out: [Node]):
+  if e.k == "bin" and e.op == "and" and e.kids.len == 2:
+    scan_conjuncts(e.kids[0], &out)
+    scan_conjuncts(e.kids[1], &out)
+  else: out.push(copy_node(e))
+
+fn scan_add_bound(var p: ScanPlan, b: ScanBound):
+  p.bounds.push(b.b + "")
+  if b.name != "": p.bnames.push(b.name + "")
+  if b.le: p.subs.push(b.c + 15)
+  else: p.subs.push(b.c + 16)
+
+# The plan for while loop n: its counter is the first conjunct's `i` in `i + c < B`.
+fn scan_while(g: G, n: Node) -> ScanPlan:
+  var p = no_scan()
+  if g.spec or not g.scan_on or node_count(n, 0) > 400: return p
+  var cs: [Node] = []
+  scan_conjuncts(n.kids[0], &cs)
+  # the counter: the name in the first conjunct that is a bound
+  for c in cs:
+    if p.ctr != "": break
+    if c.k == "bin" and c.kids.len == 2 and (c.op == "<" or c.op == "<=" or c.op == ">" or c.op == ">="):
+      var side = 0
+      if c.op == ">" or c.op == ">=": side = 1
+      var t = VSum(0, 0, "", 0, 0, true)
+      lv_sum(c.kids[side], "", 1, &t)
+      if t.ok and t.name != "" and t.sign == 1:
+        let v = lookup(g, t.name)
+        if v >= 0 and g.vars[v].ty == "Int" and g.vars[v].mutable and scan_bound(g, c, t.name).ok: p.ctr = t.name + ""
+  if p.ctr == "": return p
+  var rest = "*"
+  for c in cs:
+    let b = scan_bound(g, c, p.ctr)
+    if b.ok: scan_add_bound(&p, b)
+    else:
+      let m = scan_test(g, &p, c)
+      if m == "!": return no_scan()
+      rest = sm_and(rest, m)
+  var f = ScanFlow("*", "", "", false)
+  scan_block(g, &p, n.kids[1], &f)
+  if f.bad: return no_scan()
+  p.mask = sm_and(rest, sm_or(f.d, f.s))
+  scan_finish(&p)
+  return p
+
+# The plan for range loop n (a..b, step 1) with b in C: the body's end and continue step.
+fn scan_range(g: G, n: Node, tb: Str) -> ScanPlan:
+  var p = no_scan()
+  if g.spec or n.is_par or n.flag or n.flag2 or n.name.startswith("$") or not g.scan_on or node_count(n, 0) > 400: return p
+  p.ctr = n.name + ""
+  p.bounds.push(tb + "")
+  p.subs.push(16)
+  var f = ScanFlow("", "*", "", false)
+  scan_block(g, &p, n.kids[n.kids.len - 1], &f)
+  if f.bad: return no_scan()
+  p.mask = sm_or(f.d, f.s)
+  scan_finish(&p)
+  return p
+
+fn scan_finish(var p: ScanPlan):
+  # (nothing read, or no position skippable: nothing to gain)
+  if p.lseq.len == 0 or p.mask == "" or p.mask == "*" or p.mask.len > SCAN_MASK_MAX:
+    p.ok = false
+    return
+  p.what = join(p.snames, ", ")
+  p.ok = true
+
+# The skip, at the top of a pass, as lines of C; ctr is the counter in C. The blocks are tried only
+# when the pass at the counter itself would only step (tested on its bytes first, as written): a
+# pass that does more (the first byte after a single space, the end of a short token) then costs a
+# byte's test, not a block's, whose result comes through a chain of several instructions; measured on
+# bench/scan/tokens.vu, where most whitespace runs are one byte (without it 0.61 -> 0.79 s).
+fn scan_lim(p: ScanPlan) -> Str:
+  var lim = "((int64_t)1 << 60)"
+  for j in 0..p.bounds.len: lim = "vu_scan_lim(" + lim + ", " + p.bounds[j] + ", {p.subs[j]})"
+  for j in 0..p.seqs.len: lim = "vu_scan_lim(" + lim + ", (" + p.seqs[j] + ").len, {p.smax[j] + 16})"
+  return lim
+
+# The last block start computed once, before loop n, when the loop can't change what it depends on
+# (the bounds' variables and the lengths of the strings read: none assigned, passed with &, changed
+# by a method or declared in the loop).
+fn scan_hoist(var g: G, n: Node, var p: ScanPlan):
+  var s = VScan(0, false, {}, {}, [], [], {}, {}, {}, [], {})
+  for c in n.kids: vscan(c, "", 0, &s)
+  if s.bad or s.count > VMAX_NODES: return
+  var names = copy_strs(p.bnames)
+  for x in p.snames: names.push(x + "")
+  for x in names:
+    if x in s.changed or x in s.inc or x in s.dec or x in s.decl or x in s.refd: return
+  let v = tmp(&g)
+  emit(&g, "int64_t " + v + " = " + scan_lim(p) + ";")
+  p.limv = v
+
+fn scan_code(p: ScanPlan, ctr: Str) -> [Str]:
+  var lim = p.limv + ""
+  if lim == "": lim = scan_lim(p)
+  var kmin = 0
+  for j in 0..p.seqs.len:
+    if j == 0 or p.smin[j] < kmin: kmin = p.smin[j]
+  # the test on one position: the same expression on bytes
+  var one = replace_all(p.mask, "vu_sl", "vu_sc")
+  one = replace_all(one, "vu_b16_splat(", "(")
+  one = replace_all(one, "(vu_b16)", "")
+  one = replace_all(one, "(~", "(!")
+  var out: [Str] = []
+  out.push("{{ /* the passes that only step " + p.ctr + ", skipped 16 at a time */")
+  out.push("    int64_t vu_si = " + ctr + ", vu_lim = " + lim + ";")
+  out.push("    if (vu_si >= {0 - kmin} && vu_si <= vu_lim) {{")
+  for j in 0..p.lseq.len: out.push("        uint8_t vu_sc{j} = (" + p.seqs[p.lseq[j]] + ").data[vu_si + {p.loff[j]}];")
+  out.push("        if (" + one + ") {{")
+  out.push("            do {{")
+  for j in 0..p.lseq.len: out.push("                vu_b16 vu_sl{j} = vu_b16_load((" + p.seqs[p.lseq[j]] + ").data + (vu_si + {p.loff[j]}));")
+  # (the next block's address doesn't wait for this block's test: the test only branches, and the
+  # branch is predicted, so blocks overlap; computing the stop from the test each block made a chain
+  # of about 15 cycles a block: bench/scan/findbyte.vu 0.84 -> 1.12 s, against 0.06 s now)
+  out.push("                vu_b16 vu_m = " + p.mask + ";")
+  out.push("                if (__builtin_expect(!vu_b16_all(vu_m), 0)) {{ vu_si += vu_b16_run(vu_m); break; }}")
+  out.push("                vu_si += 16;")
+  out.push("            }} while (vu_si <= vu_lim);")
+  out.push("            " + ctr + " = vu_si;")
+  out.push("        }}")
+  out.push("    }}")
+  out.push("}}")
+  return out
+
+fn scan_emit(var g: G, id: Int, ctr: Str):
+  let lines = scan_code(g.scan_plans[id], ctr)
+  for l in lines: emit(&g, l)
+
+# ============================================================================ counters that only step
+# A while loop bounded by `i + c < B` (or <=) whose body changes i only by `i += 1`, at most once on any
+# path through a pass (not inside an inner loop), keeps i in [i0, B - c]: at the top of each pass
+# i + c < B, and a pass adds at most 1. So with B steady (a variable the loop doesn't change, a const, a
+# literal, or the length of a Str or list it doesn't resize), checked once before the loop:
+# - a read xs[i + k] (xs not resized) is in range when i0 + k >= 0 and B <= xs.len, if k <= c - 1 (k <= c
+#   where no `i += 1` can come before it in the pass; one less for <=); the hoisted copy reads it
+#   unchecked. Reads in conjuncts of the condition before the bound aren't protected by it, and stay.
+# - i + k and i - k (k a literal), and `i += 1`, can't overflow when i0 >= -2^60 and B <= 2^60: they are
+#   plain C arithmetic in the hoisted copy.
+# (bench/http/server.vu's head_end: `while i + 3 < buf.len` reads buf[i + 3] before stepping and
+# buf[i], buf[i + 1], buf[i + 2] in its else branch: 8 checks a pass before, none now.)
+
+# The number of `ctr += 1` on the longest path through block b (inner loops count as none: the caller
+# makes sure they don't change ctr); the index nodes that may run after one go in after.
+fn sh_block(b: Node, ctr: Str, stepped: Bool, var after: {Int: Bool}) -> Int:
+  var cur = 0
+  for st in b.kids:
+    let now = stepped or cur > 0
+    if st.k == "assign" and st.op == "+=" and st.kids.len == 2 and st.kids[0].k == "name" and st.kids[0].name == ctr:
+      sh_mark(st.kids[1], now, &after)
+      cur += 1
+    elif st.k == "if" and not st.flag2 and st.kids.len >= 2:
+      sh_mark(st.kids[0], now, &after)
+      let a = sh_block(st.kids[1], ctr, now, &after)
+      var b2 = 0
+      if st.kids.len == 3: b2 = sh_block(st.kids[2], ctr, now, &after)
+      cur += max(a, b2)
+    elif sh_has_step(st, ctr): return 1000   # (a step inside anything else isn't followed)
+    else: sh_mark(st, now, &after)
+  return cur
+
+fn sh_has_step(e: Node, ctr: Str) -> Bool:
+  if e.k == "assign" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == ctr: return true
+  for c in e.kids:
+    if sh_has_step(c, ctr): return true
+  return false
+
+# Whether condition e can be generated twice (once for each copy): names, literals, reads, lengths
+# and operators only.
+fn sh_simple(e: Node) -> Bool:
+  let k = e.k
+  # (and calls of functions by name: a loop's condition can't move anything, it runs again)
+  if k == "call" and (e.kids.len == 0 or e.kids[0].k != "name"): return false
+  if k != "bin" and k != "un" and k != "name" and k != "int" and k != "char" and k != "bool" and k != "index" and k != "call" and not (k == "field" and e.name == "len"): return false
+  for c in e.kids:
+    if not sh_simple(c): return false
+  return true
+
+fn sh_mark(e: Node, now: Bool, var after: {Int: Bool}):
+  if now and e.k == "index": after[e.id] = true
+  for c in e.kids: sh_mark(c, now, &after)
+
+fn sh_ids(e: Node, var out: {Int: Bool}):
+  out[e.id] = true
+  for c in e.kids: sh_ids(c, &out)
+
+# i + k sums (every + and - in them) as plain C arithmetic ("#")
+fn sh_sums(e: Node, ctr: Str, var plan: VPlan):
+  if e.k == "bin" and e.kids.len == 2 and (e.op == "+" or e.op == "-"):
+    var t = VSum(0, 0, "", 0, 0, true)
+    lv_sum(e, ctr, 1, &t)
+    if t.ok and t.lvs == 1 and t.name == "":
+      sh_sum_all(e, &plan)
+      return
+  if e.k == "lambda" or e.k == "fnstmt": return
+  for c in e.kids: sh_sums(c, ctr, &plan)
+
+fn sh_sum_all(e: Node, var plan: VPlan):
+  if e.k == "bin" and (e.op == "+" or e.op == "-"):
+    plan.ids[e.id] = "#"
+    for c in e.kids: sh_sum_all(c, &plan)
+
+fn sh_steps(e: Node, ctr: Str, var plan: VPlan):
+  if e.k == "assign" and e.op == "+=" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == ctr and e.kids[1].k == "int" and e.kids[1].ival == 1: plan.ids[e.id] = "#"
+  if e.k == "lambda" or e.k == "fnstmt": return
+  for c in e.kids: sh_steps(c, ctr, &plan)
+
+# Adds to plan (and its checks to conds) what while loop n's stepping counter allows; true if it did.
+fn step_hoist(g: G, n: Node, var plan: VPlan, var conds: [Str]) -> Bool:
+  if not g.scan_on: return false
+  var cs: [Node] = []
+  scan_conjuncts(n.kids[0], &cs)
+  var ctr = ""
+  var bi = -1
+  for j in 0..cs.len:
+    if bi >= 0: break
+    if cs[j].k == "bin" and cs[j].kids.len == 2 and (cs[j].op == "<" or cs[j].op == "<=" or cs[j].op == ">" or cs[j].op == ">="):
+      var side = 0
+      if cs[j].op == ">" or cs[j].op == ">=": side = 1
+      var t = VSum(0, 0, "", 0, 0, true)
+      lv_sum(cs[j].kids[side], "", 1, &t)
+      if t.ok and t.name != "" and t.sign == 1:
+        let v = lookup(g, t.name)
+        if v >= 0 and g.vars[v].ty == "Int" and g.vars[v].mutable and scan_bound(g, cs[j], t.name).ok:
+          ctr = t.name + ""
+          bi = j
+  if ctr == "": return false
+  let b = scan_bound(g, cs[bi], ctr)
+  var s = VScan(0, false, {}, {}, [], [], {}, {}, {}, [], {})
+  vscan(n.kids[0], ctr, 0, &s)
+  for c in n.kids[1].kids: vscan(c, ctr, 0, &s)
+  if s.bad or s.count > VMAX_NODES: return false
+  # the counter: only `i += 1`, outside inner loops; B: steady
+  if ctr in s.changed or ctr in s.decl or s.dec.get(ctr, 0) > 0 or s.inc.get(ctr, 0) == 0: return false
+  if b.name != "" and (b.name in s.changed or b.name in s.decl or b.name in s.inc or b.name in s.dec): return false
+  if b.b.find(").len", 0) >= 0 and not stable_list(g, s, b.name): return false
+  var after: {Int: Bool} = {}
+  if sh_block(n.kids[1], ctr, false, &after) > 1: return false
+  # (reads in conjuncts before the bound: not protected by it)
+  var early: {Int: Bool} = {}
+  for j in 0..bi: sh_ids(cs[j], &early)
+  let cv = var_lv(g, lookup(g, ctr))
+  var lim = b.c
+  if b.le: lim -= 1
+  var kmins: {Str: Int} = {}
+  var order: [Str] = []
+  for x in s.idx:
+    if x.kind != 0 or x.name != "" or x.id in early or not stable_list(g, s, x.list): continue
+    if g.plain_idx.get(x.id, "") == "*": continue
+    var top = lim
+    if x.id in after: top -= 1
+    if x.off > top: continue
+    plan.ids[x.id] = "*"
+    if not (x.list in kmins):
+      kmins[x.list] = x.off
+      order.push(x.list + "")
+    if x.off < kmins[x.list]: kmins[x.list] = x.off
+  conds.push("(" + cv + " >= -((int64_t)1 << 60) && " + b.b + " <= ((int64_t)1 << 60))")
+  for l in order:
+    conds.push("(" + cv + " >= {0 - kmins[l]} && " + b.b + " <= (" + list_lv(g, l) + ").len)")
+  sh_sums(n.kids[0], ctr, &plan)
+  for c in n.kids[1].kids:
+    sh_sums(c, ctr, &plan)
+    sh_steps(c, ctr, &plan)
+  return true

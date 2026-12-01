@@ -1,0 +1,13 @@
+# attack: a range loop that returns at a byte (scanned 16 a step, c4d_scan.vu) run to an end past the string with no match: the blocks stop inside the string and the pass at i = 45 reads s[45] and stops as written; before it, the same loop finding the byte in the last block and the last position
+# expect: panic index 45 out of bounds for a string of length 45
+fn find(s: Str, c: Byte, n: Int) -> Int:
+  for i in 0..n:
+    if s[i] == c: return i
+  return -1
+
+fn main():
+  var s = ""
+  for k in 0..44: s += "abcdefghijklmnop"[k % 16..k % 16 + 1]
+  s += "!"
+  print("{find(s, '!', s.len)} {find(s, 'p', s.len)} {find(s, '!', 44)} {find(s, '?', 3)}")
+  print("{find(s, '?', 60)}")

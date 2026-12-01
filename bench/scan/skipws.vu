@@ -1,0 +1,32 @@
+# Skipping whitespace: a text of words separated by runs of 1 to 32 spaces, tabs and newlines (as in
+# indented source or pretty-printed JSON); each pass counts the words by skipping the space between
+# them and the letters of each, R times (default 2000; from the environment). Prints a checksum;
+# the time goes to stderr.
+fn count_words(s: Str, from: Int) -> Int:
+  var i = from
+  var n = 0
+  while i < s.len:
+    while i < s.len and (s[i] == ' ' or s[i] == '\t' or s[i] == '\n' or s[i] == '\r'):
+      i += 1
+    if i < s.len: n += 1
+    while i < s.len and s[i] != ' ' and s[i] != '\t' and s[i] != '\n' and s[i] != '\r':
+      i += 1
+  return n
+
+fn main(os: Os):
+  let r = int(os.env("R")) else 2000
+  var s = ""
+  var x = 11
+  let ws = " \t\n"
+  for w in 0..8000:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    let gap = 1 + ((x >> 33) & 31)
+    for g in 0..gap: s += ws[(g * 7 + w) % 3..(g * 7 + w) % 3 + 1]
+    let wl = 2 + ((x >> 40) & 7)
+    s += "abcdefghij"[0..wl]
+  let t0 = os.clock()
+  var sum = 0
+  for k in 0..r:
+    sum += count_words(s, k % 3)
+  eprint("skip whitespace {os.clock() - t0:.3} s")
+  print("{sum}")

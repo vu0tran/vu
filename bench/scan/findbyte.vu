@@ -1,0 +1,36 @@
+# Finding a byte in a long Str: a while loop that stops at it, a for loop that returns at it, and a
+# mismatch search between two Strs, each over a 64 KB string, R times (default 20000; from the
+# environment). Prints a checksum; the time goes to stderr.
+fn find_while(s: Str, c: Byte, from: Int) -> Int:
+  var i = from
+  while i < s.len and s[i] != c:
+    i += 1
+  return i
+
+fn find_for(s: Str, c: Byte, from: Int) -> Int:
+  for i in from..s.len:
+    if s[i] == c: return i
+  return -1
+
+fn mismatch(a: Str, b: Str) -> Int:
+  var i = 0
+  while i < a.len and i < b.len:
+    if a[i] != b[i]: return i
+    i += 1
+  return i
+
+fn main(os: Os):
+  let r = int(os.env("R")) else 20000
+  var s = ""
+  var x = 7
+  for i in 0..65536:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    s += "abcdefghijklmnop"[(x >> 33) & 15..((x >> 33) & 15) + 1]
+  s += "z"
+  let t = s[0..60000] + "!" + s[60001..s.len]
+  let t0 = os.clock()
+  var sum = 0
+  for k in 0..r:
+    sum += find_while(s, 'z', k % 7) + find_for(s, 'z', k % 5) + mismatch(s, t)
+  eprint("find byte {os.clock() - t0:.3} s")
+  print("{sum}")

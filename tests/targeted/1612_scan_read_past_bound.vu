@@ -1,0 +1,16 @@
+# attack: a scanning loop (c4d_scan.vu) bounded by i + 3 < s.len that reads s[i + 5], past what the bound protects: blocks only where every read is inside the string, and with no 'x' the pass at i = 33 reads s[38] and stops as written
+# expect: panic index 38 out of bounds for a string of length 38
+fn find_x(s: Str) -> Int:
+  var i = 0
+  while i + 3 < s.len:
+    if s[i + 5] != 'x':
+      i += 1
+    else:
+      return i
+  return -1
+
+fn main():
+  var s = ""
+  for k in 0..38: s += "abcdefghijklmnopqrstuvw"[k % 23..k % 23 + 1]
+  print("{find_x(s[0..30] + "x" + s[31..38])}")
+  print("{find_x(s)}")

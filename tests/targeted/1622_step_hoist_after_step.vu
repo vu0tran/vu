@@ -1,0 +1,31 @@
+# attack: a counter that only steps (step_hoist, c4d_scan.vu): reads after the step are protected one less than before it, so s[i + 1] after `i += 1` under `i + 1 < s.len` stays checked and stops at s[30]; before it, sums over a bound <= n, a bound past the string (the checked copy) and reads before the step at the bound's edge
+# expect: panic index 30 out of bounds for a string of length 30
+fn sum_le(s: Str, n: Int) -> Int:
+  var i = 0
+  var t = 0
+  while i <= n:
+    t += int(s[i])
+    i += 1
+  return t
+
+fn sum_before(s: Str) -> Int:
+  var i = 0
+  var t = 0
+  while i + 2 < s.len:
+    t += int(s[i + 2]) - int(s[i])
+    i += 1
+  return t
+
+fn sum_after(s: Str) -> Int:
+  var i = 0
+  var t = 0
+  while i + 1 < s.len:
+    i += 1
+    t += int(s[i + 1])
+  return t
+
+fn main():
+  var s = ""
+  for k in 0..30: s += "0123456789"[k % 10..k % 10 + 1]
+  print("{sum_le(s, s.len - 1)} {sum_before(s)} {sum_le(s, 3)}")
+  print("{sum_after(s)}")

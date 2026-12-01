@@ -1,0 +1,67 @@
+# attack: scanning loops over lists: a [Byte] (scanned 16 a step, c4d_scan.vu) found, skipped and compared with another of a different length, and an [Int] kept narrow (1 byte an element here, then widened by a big value in the middle of the run) and a plain [Int], which the scan leaves as written; the same indexes as loops the scan can't change
+# expect: output mismatches 0 sum 371409
+fn is_zero(b: Byte) -> Bool:
+  return b == 0
+
+fn skip_zero(bs: [Byte], from: Int) -> Int:
+  var i = from
+  while i < bs.len and bs[i] == 0:
+    i += 1
+  return i
+
+fn ref_skip_zero(bs: [Byte], from: Int) -> Int:
+  var i = from
+  while i < bs.len and is_zero(bs[i]):
+    i += 1
+  return i
+
+fn diff_at(a: [Byte], b: [Byte]) -> Int:
+  var i = 0
+  while i < a.len and i < b.len:
+    if a[i] != b[i]: return i
+    i += 1
+  return i
+
+fn ref_diff_at(a: [Byte], b: [Byte]) -> Int:
+  var i = 0
+  while i < a.len and i < b.len:
+    if a[i] != b[i] or is_zero(1): return i
+    i += 1
+  return i
+
+fn find_int(xs: [Int], v: Int, from: Int) -> Int:
+  var i = from
+  while i < xs.len and xs[i] != v:
+    i += 1
+  return i
+
+fn main():
+  var bad = 0
+  var sum = 0
+  for n in 0..60:
+    for at in -1..n:
+      var bs: [Byte] = []
+      for k in 0..n:
+        if k == at: bs.push(byte(1 + k % 200))
+        else: bs.push(0)
+      var cs: [Byte] = []
+      for k in 0..n + at % 3:
+        if k < n: cs.push(bs[k])
+        else: cs.push(5)
+      if at >= 0 and at + 1 < cs.len: cs[at + 1] = 9
+      for from in [0, 1, 15, 16, n]:
+        if from > n: continue
+        let r = ref_skip_zero(bs, from)
+        if skip_zero(bs, from) != r: bad += 1
+        sum += r
+      let d = ref_diff_at(bs, cs)
+      if diff_at(bs, cs) != d: bad += 1
+      sum += 3 * d
+  var xs: [Int] = []
+  for k in 0..100: xs.push(k % 50)
+  var ys: [Int] = []
+  for k in 0..100: ys.push(k % 50)
+  sum += find_int(xs, 49, 0) + find_int(xs, 7, 10) + find_int(xs, 99, 3)
+  ys[60] = 1 << 40
+  sum += find_int(ys, 1 << 40, 0) + find_int(ys, 12, 70) + find_int(ys, -1, 0)
+  print("mismatches {bad} sum {sum}")

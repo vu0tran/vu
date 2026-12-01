@@ -1,0 +1,19 @@
+# attack: scanning loops (c4d_scan.vu, step_hoist) whose counter starts where its sums overflow: i + 3 in the bound at the first test, and a bound of Int max with the reads running off the string; no skip or hoisted copy may hide either, so the first stops with integer overflow
+# expect: panic integer overflow
+fn scan_from(s: Str, from: Int) -> Int:
+  var i = from
+  while i + 3 < s.len and s[i] == 'a':
+    i += 1
+  return i
+
+fn to_max(s: Str) -> Int:
+  let n = 9223372036854775807
+  var i = 0
+  while i < n and s[i] == 'a':
+    i += 1
+  return i
+
+fn main():
+  print("{scan_from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab", 0)}")
+  print("{to_max("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab")}")
+  print("{scan_from("aaaa", 9223372036854775806)}")

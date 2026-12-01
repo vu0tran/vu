@@ -1,0 +1,77 @@
+# attack: loops that scan 16 bytes a step (c4d_scan.vu) on strings of every length from 0 to 70 with the byte looked for at every position, at none, only at the last, and twice: a while loop stopping at it, a for loop returning it, one of three bytes, a skip while in a set, each from every start; the same index as a loop the scan can't change (its test calls a function)
+# expect: output mismatches 0 sum 9703208
+fn is_z(b: Byte) -> Bool:
+  return b == 'z'
+
+fn ref_find(s: Str, from: Int) -> Int:
+  var i = from
+  while i < s.len and not is_z(s[i]):
+    i += 1
+  return i
+
+fn find_while(s: Str, from: Int) -> Int:
+  var i = from
+  while i < s.len and s[i] != 'z':
+    i += 1
+  return i
+
+fn find_for(s: Str, from: Int) -> Int:
+  for i in from..s.len:
+    if s[i] == 'z': return i
+  return s.len
+
+fn find_any(s: Str, from: Int) -> Int:
+  var i = from
+  while i < s.len:
+    if s[i] == 'z' or s[i] == 'q' or s[i] == '!': return i
+    i += 1
+  return i
+
+fn ref_any(s: Str, from: Int) -> Int:
+  var i = from
+  while i < s.len:
+    let b = s[i]
+    if is_z(b) or b == 'q' or b == '!': return i
+    i += 1
+  return i
+
+fn skip_ab(s: Str, from: Int) -> Int:
+  var i = from
+  while i < s.len and (s[i] == 'a' or s[i] == 'b'):
+    i += 1
+  return i
+
+fn ref_skip_ab(s: Str, from: Int) -> Int:
+  var i = from
+  while i < s.len:
+    let b = s[i]
+    if is_z(b) or (b != 'a' and b != 'b'): return i
+    i += 1
+  return i
+
+fn make(n: Int, at: Int, at2: Int, fill: Byte) -> Str:
+  var bs: [Byte] = []
+  for k in 0..n:
+    if k == at or k == at2: bs.push('z')
+    elif k % 7 == 3: bs.push('b')
+    else: bs.push(fill)
+  return str(bs)
+
+fn main():
+  var bad = 0
+  var sum = 0
+  for n in 0..71:
+    for at in -1..n:
+      for fill in ['a', 'q']:
+        let s = make(n, at, (at * 3) % (n + 1), fill)
+        for from in [0, 1, 5, 16, 17, n - 1, n]:
+          if from < 0 or from > n: continue
+          let r = ref_find(s, from)
+          if find_while(s, from) != r: bad += 1
+          if find_for(s, from) != r: bad += 1
+          let ra = ref_any(s, from)
+          if find_any(s, from) != ra: bad += 1
+          let rs = ref_skip_ab(s, from)
+          if skip_ab(s, from) != rs: bad += 1
+          sum += r + 3 * ra + 7 * rs
+  print("mismatches {bad} sum {sum}")

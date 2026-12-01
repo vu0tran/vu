@@ -1,0 +1,20 @@
+# attack: a scanning loop (c4d_scan.vu) started at a negative index: the skip runs only from where every read is inside the string (i + k >= 0), so the pass as written reads s[-2] and stops with the usual message; before it, a start of -3 reading at i + 3 runs fine
+# expect: panic index -2 out of bounds for a string of length 30
+fn skip_a(s: Str, from: Int) -> Int:
+  var i = from
+  while i < s.len and s[i] == 'a':
+    i += 1
+  return i
+
+fn skip_a3(s: Str, from: Int) -> Int:
+  var i = from
+  while i + 3 < s.len and s[i + 3] == 'a':
+    i += 1
+  return i
+
+fn main():
+  var s = ""
+  for k in 0..29: s += "a"
+  s += "b"
+  print("{skip_a3(s, -3)} {skip_a(s, 0)} {skip_a(s, 29)}")
+  print("{skip_a(s, -2)}")
