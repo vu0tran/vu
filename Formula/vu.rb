@@ -5,25 +5,26 @@
 class Vu < Formula
   desc "Compiled, memory-safe language with Python-style syntax that compiles to C"
   homepage "https://vulang.org"
-  version "0.3.0"
+  license "MIT"
+  version "0.4.0"
 
   on_macos do
     depends_on arch: :arm64
     depends_on "libomp"
     depends_on "openssl@3"
-    url "https://github.com/vu0tran/vu/releases/download/v0.3.0/vu-0.3.0-macos-arm64.tar.gz"
-    sha256 "3a419836e9737925f47b4bd4d4f6cf518e1a8fb5752246df1db133a6cec9dc06"
+    url "https://github.com/vu0tran/vu/releases/download/v0.4.0/vu-0.4.0-macos-arm64.tar.gz"
+    sha256 "c4f37b8d7680d5f178be4701b45a079406a1d28c1c533cbda22ccc2352b43b41"
   end
 
   on_linux do
     depends_on "openssl@3"
     on_intel do
-      url "https://github.com/vu0tran/vu/releases/download/v0.3.0/vu-0.3.0-linux-x64.tar.gz"
-      sha256 "8140376430596e8ce7de1268388d422f96046f7831548c54ea8ba75eabf75baf"
+      url "https://github.com/vu0tran/vu/releases/download/v0.4.0/vu-0.4.0-linux-x64.tar.gz"
+      sha256 "7c398b4e6be7fc67040f1b08c5ba6528460fb931748715e0f22ea75dba624167"
     end
     on_arm do
-      url "https://github.com/vu0tran/vu/releases/download/v0.3.0/vu-0.3.0-linux-arm64.tar.gz"
-      sha256 "8b000e024dbbb9dab3969c35029403264af934fa73538d3f90f3e4756fda2355"
+      url "https://github.com/vu0tran/vu/releases/download/v0.4.0/vu-0.4.0-linux-arm64.tar.gz"
+      sha256 "b1918348697b983929717718d9dab33440a0ceaffef0a28346988b63b0f91224"
     end
   end
 
