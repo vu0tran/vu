@@ -9,7 +9,7 @@ The first sections (Results through LLM tokens) are the comparison from rounds 1
 
 ## Releases
 
-**0.4.0** (2026-11-01): rounds 31 to 33. Every web route says who may call it (`web.Anyone`,
+**0.4.0** (2026-12-01): rounds 31 to 34 and the speed rounds after them. Every web route says who may call it (`web.Anyone`,
 `web.SignedIn`, `web.Only`), or it doesn't compile; packages can't get a capability they weren't
 granted through callbacks, interfaces, closures or the command line; the HTTP client never connects
 to cloud metadata addresses, and `get_public` keeps user URLs off private networks. **Breaking:**
@@ -24,6 +24,20 @@ that throws returns a panic as its error instead of ending the program that load
 prepared statement per SQL text (point selects 2.90 s to 1.66 s), and under concurrent load it served
 1.1 to 1.26 times the queries of Go's pgx on a third less CPU (`bench/pg/concurrent.sh`). CI runs in
 parallel (47 minutes to about 10).
+
+Since the first notes for 0.4.0 (round 34, and the speed rounds): struct fields take defaults (`limit: Int = 10`),
+so a field added at the end needs no change where the struct is built; `vu def NAME FILE.vu` finds a
+definition in every module a program loads and `vu check --dups` lists functions defined in several;
+`vu check --pure` and read-only `Shared` values. Most of the work went into making the same programs
+faster without changing them, each measured against the release before it (instructions retired on
+an Apple M1 Max): a loop that searches a list through an index (14.5 G instructions to 0.024 G), pure
+calls computed once outside the loop (19.2 G to 0.2 G), loop nests tiled (a 1024 matrix product
+22.6 G to 2.2 G), maps and unordered loops run in parallel, Int lists kept narrow, byte scans 16
+bytes a step (a byte search 90% fewer instructions, header parsing 37%), `from_json` reading only the
+fields the program reads (an HTTP server answering JSON +16% requests a second), JSON decoded a word
+at a time (1.30x on varied documents), `s = s[a..b]` reusing the string's own buffer (a tokenizer
+1.24x), bounds checks taken out of loops whose counters step by a constant (a two-list strided loop
+1.15x with clang, 1.38x with gcc), and thread-locals reached without a call on macOS.
 
 **0.3.0** (2026-10-31): rounds 25 to 30. The first release with prebuilt binaries (Linux x86-64
 and ARM64, and macOS on Apple silicon, all three tested in CI on every push), an installer
@@ -7258,3 +7272,11 @@ hoisted and 4097 not, a Str stepped by 2; lengths 0 to 31, starts at and past th
 against Python and main's build), 1704 (a read past the end on an odd length: the same panic) and
 1705 (a negative start: the check before the loop fails and the checked loop panics at the first
 read, as before). Found nothing.
+
+Full gate before the merge, on the M1 Max (tests/gate.sh, 52 minutes): GATE FAILED, and every failure
+was this machine's: AddressSanitizer can't detect leaks on macOS (run_json, run_modules, run_ffi, the
+servers' suites), Apple clang has no OpenSSL headers (the 11 programs run_differential reported, all
+TLS or web programs, and 754 under TSan) and crashes on r22_13_chain_20000's 20,000-term expression,
+and the Python references differ in version (the fetch server's tokenizer and guard, time zones,
+Unicode 15.1 in run_norm). main (dfada2f7) fails run_mcp_fetch.sh with the same counts (16, 30, 1421,
+1500 of 3000), and run_json.sh with leak detection off passes 109 of 109. Linux is CI's.
