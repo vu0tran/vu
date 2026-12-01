@@ -6,7 +6,7 @@ fn run_block(var g: G, b: Node) -> Bool:
   # (a pass of a loop with a region, rg_prep: it starts here, and its hidden local's drop ends it)
   let rk0 = g.rg_k
   let rv0 = g.rg_v0
-  if b.id in g.rg_body and g.rg_k < 0 and not g.spec: rg_begin(&g, g.rg_body[b.id], b.line)
+  if b.id in g.rg_body and g.rg_k < 0 and not g.spec and not g.par_on and g.lam_names.len == 0: rg_begin(&g, g.rg_body[b.id], b.line)
   let div = stmts(&g, b)
   if not div:
     let si = g.scopes.len - 1
@@ -747,13 +747,13 @@ fn stmt0(var g: G, n: Node) -> Bool:
     if vs.len > 0:
       # (the loop's spares before its copies, which share them: as for lix_loop below)
       var sp: [Int] = []
-      var rb = -1
+      var rb = false
       if k != "if":
         sp = spare_prep(&g, n)
         rb = rg_prep(&g, n)
       let dv = nl_versions(&g, n, vs)
       for id in sp: g.spare_lets.remove(id)
-      if rb >= 0: g.rg_body.remove(rb)
+      if rb: rg_unprep(&g, n)
       return dv
   if k == "let": return s_let(&g, n)
   if k == "exprstmt": return s_exprstmt(&g, n)
@@ -779,7 +779,7 @@ fn stmt0(var g: G, n: Node) -> Bool:
     let lr = lix_loop(&g, n)
     if lr > 0:
       for id in spares: g.spare_lets.remove(id)
-      if rb >= 0: g.rg_body.remove(rb)
+      if rb: rg_unprep(&g, n)
       return lr == 2
     # (pure calls computed once: ph_enter)
     var ph: [Int] = []
@@ -799,7 +799,7 @@ fn stmt0(var g: G, n: Node) -> Bool:
     if ph.len > 0: ph_leave(&g, n, ph)
     if wrap: close(&g)
     for id in spares: g.spare_lets.remove(id)
-    if rb >= 0: g.rg_body.remove(rb)
+    if rb: rg_unprep(&g, n)
     return d
   if k == "match": return s_match(&g, n)
   if k == "select": return s_select(&g, n)
@@ -1817,13 +1817,13 @@ fn rg_alloc_scan(var g: G, items: [Node]):
   swap(&found, &g.rg_alloc)
 
 # Before a loop is generated: a region for its passes when it may pay (its body makes something on
-# the heap) and nothing rules it out. Returns the body's id when this call prepared it (forgotten
-# once the loop is generated), else -1.
-fn rg_prep(var g: G, n: Node) -> Int:
-  if not g.rg_on or n.is_par or g.par_on or g.rg_k >= 0 or g.spec or g.lam_names.len > 0 or n.kids.len == 0: return -1
+# the heap) and nothing rules it out. Whether this call prepared it (rg_unprep forgets it once the
+# loop is generated; a body's id may be negative, a node the compiler made).
+fn rg_prep(var g: G, n: Node) -> Bool:
+  if not g.rg_on or n.is_par or g.par_on or g.rg_k >= 0 or g.spec or g.lam_names.len > 0 or n.kids.len == 0: return false
   let body = n.kids[n.kids.len - 1]
-  if body.k != "block" or body.id in g.rg_body: return -1
-  if rg_has_kind(body, "lambda") or rg_has_kind(body, "fnstmt") or rg_has_kind(body, "spawn") or rg_has_kind(body, "select"): return -1
+  if body.k != "block" or body.id in g.rg_body: return false
+  if rg_has_kind(body, "lambda") or rg_has_kind(body, "fnstmt") or rg_has_kind(body, "spawn") or rg_has_kind(body, "select"): return false
   # (a pass that makes nothing on the heap gains nothing, and one whose statements mostly pause the
   # region loses: each pause costs a little; rg_weigh)
   var pw = 0
@@ -1833,7 +1833,7 @@ fn rg_prep(var g: G, n: Node) -> Int:
   swap(&sp, &g.rg_spared)
   rg_weigh(g, body, &pw, &pz)
   swap(&sp, &g.rg_spared)
-  if pw == 0 or pw < pz: return -1
+  if pw == 0 or pw < pz: return false
   let k = g.rg_n
   g.rg_n += 1
   let cname = tmp(&g)
@@ -1844,7 +1844,11 @@ fn rg_prep(var g: G, n: Node) -> Int:
   g.rg_hold.push(cname)
   g.rg_lines.push(n.line)
   g.rg_body[body.id] = k
-  return body.id
+  return true
+
+fn rg_unprep(var g: G, n: Node):
+  let bid = n.kids[n.kids.len - 1].id
+  g.rg_body.remove(bid)
 
 # The start of a pass of a loop with a region (run_block): the hidden local whose drop ends it.
 fn rg_begin(var g: G, k: Int, line: Int):

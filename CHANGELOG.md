@@ -6863,7 +6863,8 @@ and from what generating it did:
   counts: a loop's own code may change what its body changes (round 1);
 - it *does something a region can't see the end of* (rg_mark_bad, recorded as code is generated):
   network, files, OS, channels, Shared values and `.share()`, Memo and SharedMap values, interface calls,
-  calls through function values, C (`extern`), memoized functions; `?` (its error leaves the function);
+  calls through function values, C (`extern`); `?` (its error leaves the function). (A memoized
+  function needs nothing: its cache keeps copies made with malloc and hands out new copies, vu_am_keep);
 - it *calls functions of the program* (rg_note_call). Once every function is generated (rg_decide), a
   function is unclean if it does something unseen or calls a function that does (or one with no body).
 A statement of the first two kinds pauses unconditionally, one of the third when a callee turns out
@@ -7007,11 +7008,23 @@ code layout), so programs with no region keep the exact old line.
    through `.unique`, else return of a Str of the pass, an optional struct given to an outer variable):
    nothing found.
 
+5. CI's first run (Linux x86-64 and ARM64, macOS): **std/http's `stream` didn't compile** (an undeclared
+   region holder in the C) in a copy the compiler makes of a generic function for a known function
+   value: the loop's body had a negative node id (a node the compiler makes), and rg_prep returned the
+   id as "prepared" with -1 for "not", so the loop was never forgotten and the next copy of the function
+   used a holder declared in the first. rg_prep returns a Bool now, and a function's generation starts
+   with no loop prepared. 1539 makes such copies (it doesn't reproduce the failure: its bodies' ids are
+   positive; tests/run_ai.sh and run_saas.sh do). **The adaptive memoization tests failed**: marking
+   memoized functions unclean changed region decisions (`VU_RGS_<n>`) in the C those tests require to
+   be the same with and without the caches; a memoized function needs nothing (its cache keeps
+   malloc'd copies), so it isn't marked any more. Linux ran all 1199 targeted tests clean, with
+   LeakSanitizer and TSan.
+
 Each test was run with tests/try.sh (quick run, ASan/UBSan, the C audited) and, built with
-`VU_RG=force`, must fail (all ten do: use-after-poison, or a wrong output); the compiler built with
+`VU_RG=force`, must fail (the ten that test escapes do: use-after-poison); the compiler built with
 `--san` and `--san-pool` compiled itself and the examples cleanly.
 
-Tests: all 1199 targeted tests (1529-1538 new), run_cli.sh (65 of 66: `build --static` can't link on
+Tests: all 1200 targeted tests (1529-1539 new), run_cli.sh (65 of 66: `build --static` can't link on
 macOS), run_mt.sh (73 of 74: 754_http_ssrf doesn't build under TSan here with either compiler, OpenSSL's
 headers aren't found by clang), run_memory.sh (10, with region_pass and region_deep new: they read
 /proc, so on macOS they pass trivially; max RSS checked by hand instead). Not run: the full gate (CI

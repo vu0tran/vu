@@ -1,0 +1,28 @@
+# attack: pass regions in functions the compiler makes copies of: a generic function with a region loop (its body's nodes are the compiler's own, with negative ids) instantiated for two types, each also copied for a known function value passed to it, and called again after; a loop after them in another function
+# expect: output 36 14 36 x=b1
+fn each_label[T](xs: [T], f: fn(T) -> Str) -> Int:
+  var n = 0
+  for x in xs:
+    let s = f(x) + "!"
+    let t = "{s}{s}"
+    n += t.len
+  return n
+
+fn lab_i(x: Int) -> Str:
+  return "i{x}"
+
+fn lab_s(x: Str) -> Str:
+  return "s" + x
+
+fn last_of(xs: [Str]) -> Str:
+  var out = ""
+  for x in xs:
+    let y = x + "1"
+    out = y
+  return out
+
+fn main():
+  let a = each_label([1, 22, 333, 4444], lab_i)
+  let b = each_label(["a", "bb"], lab_s)
+  let c = each_label([1, 22, 333, 4444], fn(x: Int) => "i{x}")
+  print("{a} {b} {c} x={last_of(["a", "b"])}")

@@ -299,10 +299,13 @@ fn gen_fn(var g: G, items: [Node], name: Str):
 
 fn gen_fn_node(var g: G, node: Node, name: Str):
   # (pass regions: what this function calls and does, rg_unclean)
+  if g.rg_body.len > 0: eprint("DEBUG rg leftover entering " + name + " after " + g.cur_fn)
   g.cur_fn = name + ""
   if not (name in g.rg_calls): g.rg_calls[name] = []
   g.rg_k = -1
   g.rg_sids = []
+  if g.rg_body.len > 0: eprint("DEBUG rg leftover entering " + name + " from " + g.cur_fn)
+  g.rg_body = {}   # (a loop's region and its holder belong to one function's C: a copy of the function makes its own)
   g.tmpn = 0   # (temporaries are numbered within a function, so a change to one leaves the others' C as it was)
   let params = copy_params(g.fns[name].params)
   let ret = g.fns[name].ret
@@ -2253,6 +2256,9 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       var g2 = new_gen(ctx, &files2)
       g2.file_caps = copy_strs(g.file_caps)
       g2.pm_off = g.pm_off
+      g2.rg_on = g.rg_on
+      g2.rg_force = g.rg_force
+      g2.rg_why = g.rg_why
       swap(&g2.pm_prev, &g.pm_pick)   # (each parallel map as the first pass picked it: s_parmap)
       if not versions:
         g2.vdepth = 1000
@@ -2874,8 +2880,6 @@ fn memo_pass(var g: G, items: [Node]):
   for name, why in mw:
     if why == "" and (train or name in g.memo_picks): names.push(name + "")
   names.sort()
-  for name in names:
-    g.rg_bad[name] = true   # (its cache keeps what it returns: pass regions pause for it)
   for name in names:
     var si = -1
     for i in 0..g.sigs.len:
