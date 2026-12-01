@@ -1,0 +1,73 @@
+# attack: pass regions, round 4: a list of the pass given to an outer struct's field, match bindings taken out of a call's result and pushed outside, an element popped from a list of the pass and pushed outside, a push onto an outer list of lists' element, a Shared value built in place through .unique with values of the pass, an else that returns a Str of the pass, an optional of a struct of the pass given to an outer variable
+# expect: output box=b0,b1 m=w2,w4 pop=p2 ll=q1 sh=s2 ret=r3 opt=o2 n=19
+type Box:
+  items: [Str]
+
+type Tok:
+  Word(s: Str)
+  Num(n: Int)
+
+type Pt:
+  name: Str
+
+fn tok(i: Int) -> Tok:
+  if i % 2 == 0: return Word("w{i}")
+  return Num(i)
+
+fn maybe(i: Int) -> Str?:
+  if i == 3: return nil
+  return "x{i}"
+
+fn first_missing(n: Int) -> Str:
+  for i in 0..n:
+    let label = "r{i}"
+    let v = maybe(i) else return label
+    if v.len > 9: return "long"
+  return "none"
+
+fn main():
+  var box = Box([])
+  for i in 0..2:
+    var xs: [Str] = []
+    for old in box.items: xs.push(old + "")
+    xs.push("b{i}")
+    box.items = xs
+  var words: [Str] = []
+  for i in 1..5:
+    match tok(i):
+      Word(s): words.push(s)
+      Num(n): words.push("")
+  var w2: [Str] = []
+  for w in words:
+    if w != "": w2.push(w)
+  var popped: [Str] = []
+  for i in 0..3:
+    var tmp = ["p{i}", "q{i}"]
+    let got = tmp.pop()
+    let first = tmp.pop()
+    if i == 2: popped.push(first)
+    let unused = got + ""
+  var n0 = 0
+  var ll: [[Str]] = [[], []]
+  for i in 0..2:
+    let q = "q{i}"
+    let pad = maybe(i) else "?"
+    ll[i].push(q)
+    n0 += pad.len - 2
+  var sh = share(Box([]))
+  for i in 0..3:
+    let s = "s{i}"
+    let pad = maybe(i + 4) else "?"
+    sh.unique.items.push(s)
+    n0 += pad.len - 2
+  let ret = first_missing(10)
+  var opt: Pt? = nil
+  for i in 0..3:
+    let p: Pt? = Pt("o{i}")
+    let pad = maybe(i + 4) else "?"
+    if i == 2: opt = p
+    n0 += pad.len - 2
+  var oname = ""
+  if o = opt: oname = o.name + ""
+  let n = box.items.len + w2.len + popped.len + ll[1].len + sh.value.items.len + ret.len + oname.len + 6 + n0
+  print("box={",".join(box.items)} m={",".join(w2)} pop={popped[0]} ll={ll[1][0]} sh={sh.value.items[2]} ret={ret} opt={oname} n={n}")

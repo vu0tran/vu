@@ -6830,3 +6830,196 @@ new tests with every threshold forced and with the smallest and largest caches, 
 the par, autopar and parmap tests and 1523/1526/1527 (2 rounds, TSan and optimized), try.sh on ten of the
 branches' tests and every new one. Duplicate test numbers: only the old 827-847 ones and main's 1122
 (a stray binary and C file committed beside 1122_gather_overflow.vu). Not run here: the full gate.
+
+## Pass regions (branch idea-regions)
+
+A loop whose passes make values that all die by the end of the pass (a request handled, a line parsed,
+a record built and summed) can run each pass with a **region** on: the Str, list, map, interface and
+closure buffers made during the pass, by the loop's own code and by every function it calls, are carved
+in order from 64 KB chunks; a free of a region's buffer is a range test that does nothing; the end of
+the pass gives everything back at once. Nothing visible to programs changes (SPEC.md is unchanged):
+values are dropped exactly as before, so whatever the region didn't take (too big, made while the region
+was paused) is ordinary memory and is freed as always. `VU_RG=0` at build time turns regions off.
+
+### Design
+
+**Which loops.** A `for` or `while` loop (not `par`, not in a closure, not inside another region of the
+same function; none with a closure, nested function, `spawn` or `select` in its body) whose body is
+worth it by a syntactic weighing before it's generated (rg_weigh in c4_stmt.vu): a statement that won't
+pause the region counts 4 for each call of a function that may allocate (rg_alloc_scan, over the call
+graph) and 1 for any other allocation it makes; a statement that will pause counts 1 against, and so does
+a let whose value such a statement then uses (that value is made for something outside the pass). Lets
+that take buf-reuse's spare, and the appends and pushes onto them, count nothing (the spare already
+reuses their buffer). The loop needs at least as much for as against.
+
+**Escape, decided statement by statement as the pass is generated** (rg_stmt). The variables declared
+in the pass after its start are the pass's own (`g.rg_v0`). Each statement is classified from its syntax
+and from what generating it did:
+- it *writes outside the pass*: an assignment whose target is part of a variable from before the pass
+  (or a for/if/match binding, a view, a parameter, which may point into one), unless the target is a
+  plain value in a field or list element; an `&` argument or a changing method (push, pop, remove,
+  insert, sort, a program function whose first parameter is var or own...) on such a variable; a return
+  or fail with a value; spawn; select. For a loop statement in the pass, a write anywhere in its body
+  counts: a loop's own code may change what its body changes (round 1);
+- it *does something a region can't see the end of* (rg_mark_bad, recorded as code is generated):
+  network, files, OS, channels, Shared values and `.share()`, Memo and SharedMap values, interface calls,
+  calls through function values, C (`extern`), memoized functions; `?` (its error leaves the function);
+- it *calls functions of the program* (rg_note_call). Once every function is generated (rg_decide), a
+  function is unclean if it does something unseen or calls a function that does (or one with no body).
+A statement of the first two kinds pauses unconditionally, one of the third when a callee turns out
+unclean (`VU_RGS_<n>`, decided at the end like `VU_RON_<k>`). Pausing (`vu_rg_pause`) turns the thread's
+region off for that statement: what it makes is ordinary memory. A let made entirely while paused holds
+ordinary memory and may go anywhere (`let data = net.recv(c) else ""`, then `buf = data`).
+
+**What a pausing statement may do with the pass's values** (rg_bok): name them only where they're lent
+(operands, interpolations, borrowed arguments of the program's functions, receivers and arguments of
+reading methods, receivers of methods that change a list without taking anything out of it, fields and
+elements read), never where they could be moved or taken from (a list literal's element, a constructor's
+argument, an own parameter, `pop()`, `split()`, whose pieces may point into the text, an `else` fallback,
+`swap`, `&`). A Str is the exception: in a statement that writes outside the pass, move_place copies the
+pass's Strs that it would have moved (`(VU_RON_k ? vu_str_dup(&s) : VU_MV(s))`: moved as before when the
+loop's region turns out off), and the copy, made while paused, is ordinary. Any other use, or a non-Str
+value moved there, turns the loop's region off. **A doubt costs the region, never safety.** `VU_RG=why`
+prints each loop whose region was turned off and the statement that did it; `VU_RG=force` (every region
+on and nothing paused, whatever the statements do) exists to check that tests catch escapes.
+
+**Runtime** (rt/runtime.c, "Pass regions"). Chunks come from one 16 GB range of address space, reserved
+at the first use (PROT_NONE, each chunk made writable when first carved), so "is this a region's buffer"
+is one subtraction and compare against a global (vu_rg_in), made by every free (vu_sfree_, vu_lfree,
+vu_free) and every growth (vu_lgrow, vu_str_reserve's realloc branch): a region's buffer is never handed
+to free() or realloc(). A loop's region (`vu_rg`) is a hidden local before the loop; each pass starts with
+`vu_rg_enter` and ends with `vu_rg_leave`, which is the drop of a hidden local of the pass, so `continue`,
+`break`, `return`, `fail` and `?` end the pass as they drop any value. Without tasks the chunk a pass
+starts in stays with the loop between passes; with tasks it goes back to the thread's last four (each of
+50 connections' tasks keeping its own made the HTTP benchmark 9% slower: the next task's pass now takes
+the warm one); chunks a pass needed past its first go back to a shared pool, which past 256 chunks gives
+their pages back to the system (madvise). Allocation: vu_salloc and vu_lalloc carve from the region when
+one is on, up to VU_RG_BIG (16 KB); a region's small string is carved in line. Growth: a region's buffer
+grows in place when it's the last thing carved, else into a new region buffer, or into ordinary memory
+when the region is paused or the size passes 16 KB (copied out); an ordinary buffer stays ordinary as it
+grows. buf-reuse's spares never keep a region's buffer, and in a pass with a region an empty spare hands
+out an ordinary first buffer, which it then keeps. The thread's region, its nesting depth and its few
+chunks are fields of vu_mem, the one thread-local that also holds the string and list free lists (vu_sp
+and vu_lp were two). Passes nested deeper than 16 regions (a recursion through loops) run with none: each
+region on holds a chunk, and a 2,000-deep recursion held 32 MB.
+
+**Tasks.** A region belongs to the task running its loop: vu_switch_to saves the thread's region and
+depth in the task, clears them, and puts them back when the task runs again, so a task that yields
+inside a pass (pbkdf2_sha256 gives other tasks a turn from inside a function the pass calls) never lets
+another task carve from or reset its region. A `par` loop's pool threads have no region.
+
+**Panics** end the process. A library's exported function catches a panic with longjmp; its landing puts
+back the region and depth that were on at the call (the abandoned passes' chunks are lost).
+
+**AddressSanitizer** (`--san`, `--san-pool`; clang says so only through `__has_feature`). A reset region
+is poisoned and its chunks wait in a first-in-first-out quarantine of 256 before reuse (no pass keeps a
+chunk), a buffer freed in a pass is poisoned, buffers are carved with a 16-byte poisoned gap after them,
+and sanitizer builds put a list's first buffer in the region as release builds do. A value that escapes
+its pass is reported where it's read.
+
+### Measured
+
+M1 Max, shared with other sessions; old = origin/main's compiler (c5ec5ffa, built from its seed), new =
+this branch's; medians of 5 alternated runs, instructions retired, wall and max RSS from `/usr/bin/time
+-l`; every output identical. Region counts are the loops whose region stayed on.
+
+| program | regions | old | new |
+|---|---|---|---|
+| render: a page of ~2 KB built by += in a called function, and a 300-Int list, per pass | 1 | 2.469 G, 0.13 s, 1.55 MB | **1.949 G** (-21%), 0.10 s, 1.38 MB |
+| recs: a line parsed into a struct with a [Str], a key, a scratch {Str: Int} per pass | 1 | 5.993 G, 0.39 s, 1.45 MB | **5.670 G** (-5.4%), 0.37 s, 1.48 MB |
+| lines: split, strip, lower, a record string and an [Int] per line, words counted in an outer map | 1 | 0.905 G, 0.05 s | **0.869 G** (-4.0%), 0.05 s |
+| bench/mem recs (three lists of 200,000 records per pass) | 1 | 2.316 G, 0.17 s, 134 MB | **1.923 G** (-17%), **0.12 s**, **169 MB (+27%)** |
+| bench/mem clos | 1 | 1.661 G, 0.06 s, 16.6 MB | **1.551 G** (-6.7%), 0.05 s, 18.5 MB |
+| bench/mem llist | 1 | 0.439 G | **0.423 G** (-3.6%) |
+| round 4 tw ([Str] of a line's words) | 1 | 0.405 G | **0.365 G** (-9.8%) |
+| round 4 tm (scratch {Int: Int} per pass) | 1 | 0.655 G | **0.613 G** (-6.5%) |
+| round 4 tl, ts, tk | 0 | 1.320, 0.697, 0.837 G | the same |
+| examples: binarytrees 18, nsieve 11 | 1 each | 2.849 G, 0.720 G | the same (±0.05%) |
+| examples: nbody, spectralnorm, fannkuch, mandelbrot, json | 0 | | the same (json +0.2%) |
+| bench/mem bt, bst, expr | 1 each | | the same (±0.1%) |
+| bench/mem grid, points, rows, memo, rays, shapes | 0 | | the same (shapes +0.2%) |
+| bench/http server, hello (wrk -t1 -c50 -d10s, VU_THREADS=1) | 1 | 220,867 req/s, 2.1 MB | 221,363 req/s (+0.2%), 2.1 MB |
+| bench/http server, json (POST /order: from_json, to_json) | 1 | 72,944 req/s, 2.2 MB | **75,927 req/s (+4.1%)**, 2.2 MB |
+| the compiler checking itself (`vuc check compiler/vuc.vu`) | 241 | 4.69 G, 0.52 s, 376 MB | **5.30 G (+13%)**, 0.57 s, 384 MB |
+
+Where it pays: allocations past the free lists' sizes (strings over 256 bytes, lists over 1 KB, which
+went to malloc) and strings that grow by appending (in place at the region's end). Where it doesn't:
+Vu's per-thread free lists already serve small temporaries in a few instructions, and buf-reuse's spares
+already reuse a pass's own lets, so a pass made only of those gains little, and the weighing leaves
+such loops alone (tl, ts, tk). bench/mem recs shows the cost: what a pass frees isn't reused until the
+pass ends (keep_even drops half of 200,000 records mid-pass), so its peak memory is 27% higher; clos is
+the same in small. The HTTP server (its connection loop is the one with the region: each request's
+from_json, to_json and reply are carved from it) is mostly system calls, 9.7 s of CPU for 10 s of load
+either way; its JSON route still gains 4% (every one of 5 alternated rounds above every old one), hello
+nothing (its requests make almost nothing). The HTTP numbers are medians of 5 alternated rounds.
+
+**The compiler itself loses**: 13% more instructions checking its own source (10% more wall time). With
+regions off in its own binary (built with `VU_RG=0`) it takes 4.93 G, so 5% is the new analysis (rg_stmt
+on every statement of 241 loops, the weighing, the call graph) and 7% is running with regions: the range
+test in every free and growth and the region test in every allocation (3.5%, measured by taking them out
+of its C one at a time), and passes that mostly pause (the compiler's loops write `g` in most
+statements). A stricter weighing (at least 4, and twice what pauses) kept 170 of its loops and saved
+only 0.8%, while it took the regions of llist, tw, tm and the HTTP server, so it wasn't kept.
+
+Fixed on the way (each measured, none visible to programs): vu_str_reserve with a region test in its
+growth stopped being inlined into appends (19% more instructions in lines); the region test now sits in
+the realloc branch (vu_rg_srealloc) and the small branch's allocation is out of line under regions.
+vu_lgrow's growth taking ordinary or region memory changed nothing but made bench/mem grid's max RSS 49%
+higher without regions (64 to 96 MB, with identical program code: the same malloc calls in a different
+code layout), so programs with no region keep the exact old line.
+
+### Attack rounds
+
+1. 1529 (returned, pushed onto an outer list, a map's key and value, a struct field, an outer var on some
+   passes, swapped out, an own parameter that keeps it, optionals and results, a slice, a var parameter),
+   1530 (return, break, continue, fail and `?` mid-pass, nested loops, recursion, a generic function, a
+   closure), 1531 (callees: their own region loops, var parameters, own parameters, Shared, Memo, a
+   channel, interfaces, function values, methods), and the compiler itself, 330 of whose loops got
+   regions. Found: **the compiler built with regions crashed** compiling a program with a parallel map
+   (a garbage index read from a list): an inner loop's pushes onto a list from before the pass were
+   reserved by the inner loop's own code before its body, so the reserve ran unpaused and that outer
+   list's buffer came from the region, and was carved over after the reset (found under `--san-pool` as
+   memcpy-param-overlap in vu_rg_regrow). A loop statement in a pass now pauses whole when its body
+   writes outside the pass. **`?` hoisted before its statement** (hoist_tries) ran outside the
+   statement's pause, so a callee's error made in the region could leave the function: the hoisting is
+   now inside. **ASan's poisoning was silently off on macOS** (clang defines no `__SANITIZE_ADDRESS__`):
+   `VU_RG=force` builds of the tests ran clean; now detected with `__has_feature`, and with the chunk
+   quarantine (a chunk reused at once hid a stale pointer) every test fails under `VU_RG=force`. **`--san`
+   builds never put a list's first buffer in a region** (VU_MALLOC's realloc(NULL) path), so the tests'
+   sanitizer runs exercised less than release builds: fixed.
+2. 1532 (twelve tasks on the threads, passes that yield inside pbkdf2 in a callee, 1 to 3 times a pass,
+   values sent on a channel and given to spawned tasks), 1533 (passes past one chunk, buffers past 16 KB,
+   growth from region size past it, take_str, 3,000 passes), 1534 (slices, split pieces, strip views and
+   characters of strings of the pass kept outside, maps of the pass, an outer map written and removed
+   from, enums and optionals of the pass), 1535 (a reserve hoisted by an inner loop, regions on top of
+   each other through calls, recursion, generics, an interface method's loop, `?`, else continue/break,
+   an if whose condition pauses, a paused let moved out). Found: my first version of 1532 couldn't tell
+   whether the task switch saves the region (tasks yielding once a pass in round robin made the
+   interleaving harmless); with 1 to 3 yields a pass, taking the save out of vu_switch_to (by editing the
+   C) is reported by ASan in every run with VU_THREADS=1. Nothing in the compiler.
+3. 1536 (a struct's field, a list as an outer map's value, swap with an outer struct's field, an outer
+   list's element, for var over an outer list, interface values, a channel, a 2,000-deep recursion through
+   loops, while with break), 1537 (a panic mid-pass: the panic's report and exit code). Found: **a
+   recursion through loops held a chunk at every level** (2,000 levels: 35 MB max RSS against 2.2 MB):
+   VU_RG_DEPTH. tests/memory/region_deep.vu checks it (on Linux, as the other memory tests).
+4. 1538 (a list given to an outer struct's field, match bindings of a call's result pushed outside, an
+   element popped and pushed outside, a push onto an element of an outer list of lists, a Shared built
+   through `.unique`, else return of a Str of the pass, an optional struct given to an outer variable):
+   nothing found.
+
+Each test was run with tests/try.sh (quick run, ASan/UBSan, the C audited) and, built with
+`VU_RG=force`, must fail (all ten do: use-after-poison, or a wrong output); the compiler built with
+`--san` and `--san-pool` compiled itself and the examples cleanly.
+
+Tests: all 1199 targeted tests (1529-1538 new), run_cli.sh (65 of 66: `build --static` can't link on
+macOS), run_mt.sh (73 of 74: 754_http_ssrf doesn't build under TSan here with either compiler, OpenSSL's
+headers aren't found by clang), run_memory.sh (10, with region_pass and region_deep new: they read
+/proc, so on macOS they pass trivially; max RSS checked by hand instead). Not run: the full gate (CI
+runs it), Linux timings.
+
+Not done: drops inside a region still run (a list of strings is still visited to free each, which now
+does nothing): skipping them needs every allocation in a pass, nodes and buffers past 16 KB included, to
+be the region's, which isn't so yet (tree nodes come from their per-type pools). Regions for a function
+call (rather than a loop's pass), for loops inside a region of the same function, and for loops with
+closures. A runtime check that turns a loop's region off when its passes carve little. The compiler's own
+slowdown above.
