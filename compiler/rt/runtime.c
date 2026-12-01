@@ -1449,6 +1449,55 @@ static inline uint8_t vu_str_at(const vu_str *s, int64_t i, int line) {
         vu_fail(line, "index %lld out of bounds for a string of length %lld", (long long)i, (long long)s->len);
     return s->data[i];
 }
+/* Scans 16 bytes a step (scan_plan in the compiler, c4d_scan.vu): a loop whose pass, while a test of
+   the bytes it reads holds, only adds 1 to its counter skips those passes 16 at a time. The test is
+   computed for 16 positions at once with the C compiler's vector types (SSE2, NEON, or plain 64-bit
+   words where there are none), each lane 0xFF where it holds; vu_b16_run says how many lanes from
+   the first hold. */
+typedef uint8_t vu_b16 __attribute__((vector_size(16)));
+static inline vu_b16 vu_b16_load(const uint8_t *p) { vu_b16 v; memcpy(&v, p, 16); return v; }
+static inline vu_b16 vu_b16_splat(uint8_t c) { vu_b16 v = {0}; return v + c; }
+#if defined(__SSE2__)
+#include <emmintrin.h>
+static inline int vu_b16_run(vu_b16 m) {
+    unsigned miss = (unsigned)_mm_movemask_epi8((__m128i)m) ^ 0xFFFFu;
+    return miss ? __builtin_ctz(miss) : 16;
+}
+static inline int vu_b16_all(vu_b16 m) { return _mm_movemask_epi8((__m128i)m) == 0xFFFF; }
+#elif defined(__ARM_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#include <arm_neon.h>
+static inline int vu_b16_run(vu_b16 m) {
+    /* 4 bits a lane: the narrowing shift keeps the middle of each 16-bit pair */
+    uint64_t miss = ~vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8((uint8x16_t)m), 4)), 0);
+    return miss ? __builtin_ctzll(miss) >> 2 : 16;
+}
+static inline int vu_b16_all(vu_b16 m) { return vminvq_u8((uint8x16_t)m) == 0xFF; }
+#else
+static inline int vu_b16_all(vu_b16 m) {
+    uint64_t w[2];
+    memcpy(w, &m, 16);
+    return (w[0] & w[1]) == ~(uint64_t)0;
+}
+static inline int vu_b16_run(vu_b16 m) {
+    uint64_t w[2];
+    memcpy(w, &m, 16);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if (~w[0]) return __builtin_ctzll(~w[0]) >> 3;
+    if (~w[1]) return 8 + (__builtin_ctzll(~w[1]) >> 3);
+    return 16;
+#else
+    int n = 0;
+    while (n < 16 && m[n]) n++;
+    return n;
+#endif
+}
+#endif
+/* The last block start a bound allows: lim, or b - sub if less; none (a start below any counter the
+   skip runs from) for a b outside +-2^60, where b - sub might not fit (sub is within +-2^44). */
+static inline int64_t vu_scan_lim(int64_t lim, int64_t b, int64_t sub) {
+    if (b < -((int64_t)1 << 60) || b > ((int64_t)1 << 60)) return -((int64_t)1 << 62);
+    return b - sub < lim ? b - sub : lim;
+}
 /* n bytes from p to d, a short run without a call: two overlapping loads and stores */
 static inline void vu_copy_small(uint8_t *d, const uint8_t *p, int64_t n) {
     if (n >= 8 && n <= 16) {

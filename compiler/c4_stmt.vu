@@ -2235,10 +2235,30 @@ fn ends_of(g: G, div: Bool, cont: [Snap]) -> [Snap]:
 fn s_while(var g: G, n: Node) -> Bool:
   let before = snapshot(g)
   let forever = n.kids[0].k == "bool" and n.kids[0].flag
+  var plan = while_hoist(&g, n)
+  # (passes that only step the counter skipped 16 at a time: c4d_scan.vu)
+  var sp = scan_while(g, n)
+  let sp_ok = sp.ok
+  # (a counter that only steps: its reads and sums checked once, step_hoist in c4d_scan.vu; not in a
+  # loop that skips, whose passes as written are few for each time it starts, so the test before it
+  # costs more than the checks it saves: bench/scan/tokens.vu 7% more instructions with both)
+  var sconds: [Str] = []
+  let stepped = not sp_ok and g.vdepth < VMAX_DEPTH and not g.spec and step_hoist(g, n, &plan, &sconds)
+  if stepped:
+    if plan.pre != "": plan.pre = plan.pre + " && "
+    plan.pre = plan.pre + join(sconds, " && ")
+  # (the condition made again in the hoisted copy, with its sums unchecked; the checked copy's isn't
+  # reported, as its body isn't)
+  let regen = stepped and sh_simple(n.kids[0])
+  if regen: g.rep_mute += 1
   let c = value(&g, n.kids[0], "Bool")
+  if regen: g.rep_mute -= 1
   var lp = Loop([], [], false)
   var div = false
-  let plan = while_hoist(&g, n)
+  if sp_ok:
+    scan_hoist(&g, n, &sp)
+    rep_note(&g, "passes that only add 1 to " + sp.ctr + " skipped 16 at a time, testing " + sp.what + " in blocks")
+    g.scan_plans[n.id] = sp
   if plan.pre == "": div = while_copy(&g, n, c.code, &lp)
   else:
     # (see "loop versioning" below)
@@ -2247,7 +2267,9 @@ fn s_while(var g: G, n: Node) -> Bool:
     rep_note(&g, "indexes it can show are in range are checked once before it")
     open(&g, "if (" + plan.pre + ") {{")
     plain_on(&g, plan)
-    while_copy(&g, n, c.code, &lp)
+    var cc = c.code + ""
+    if regen: cc = value(&g, n.kids[0], "Bool").code
+    while_copy(&g, n, cc, &lp)
     plain_off(&g, plan)
     close(&g)
     restore(&g, mid)
@@ -2257,6 +2279,7 @@ fn s_while(var g: G, n: Node) -> Bool:
     g.rep_mute -= 1
     close(&g)
     g.vdepth -= 1
+  if sp_ok: g.scan_plans.remove(n.id)
   let ends = ends_of(g, div, lp.cont)
   loop_check(&g, before, ends)
   if forever and lp.brk.len == 0: return true
@@ -2576,7 +2599,17 @@ fn s_range(var g: G, n: Node) -> Bool:
       open(&g, "else {{")
       div = versioned(&g, n, header, cn, ta, tb, step, before, &lp)
       close(&g)
-    else: div = versioned(&g, n, header, cn, ta, tb, step, before, &lp)
+    else:
+      # (passes that do nothing skipped 16 at a time: c4d_scan.vu)
+      var sp = no_scan()
+      if not n.flag and step == "1": sp = scan_range(g, n, tb)
+      let sp_ok = sp.ok
+      if sp_ok:
+        scan_hoist(&g, n, &sp)
+        rep_note(&g, "passes that do nothing skipped 16 at a time, testing " + sp.what + " in blocks")
+        g.scan_plans[n.id] = sp
+      div = versioned(&g, n, header, cn, ta, tb, step, before, &lp)
+      if sp_ok: g.scan_plans.remove(n.id)
   if gpf_at >= 0: g.gpf_pre.remove(gpf_at)
   close(&g)
   let ends = ends_of(g, div, lp.cont)
@@ -2589,7 +2622,12 @@ fn s_range(var g: G, n: Node) -> Bool:
   return false
 
 fn while_copy(var g: G, n: Node, cond: Str, var lp: Loop) -> Bool:
-  open(&g, "while (" + cond + ") {{")
+  if n.id in g.scan_plans:
+    open(&g, "while (1) {{")
+    let sctr = var_lv(g, lookup(g, g.scan_plans[n.id].ctr))
+    scan_emit(&g, n.id, sctr)
+    emit(&g, "if (!(" + cond + ")) break;")
+  else: open(&g, "while (" + cond + ") {{")
   g.loops.push(Loop([], [], false))
   let div = block(&g, n.kids[1], true)
   lp = g.loops.pop()
@@ -2661,6 +2699,11 @@ fn loop_copy(var g: G, n: Node, header: Str, cn: Str, decl: Str, var lp: Loop) -
   let lv_id = new_var(&g, n.name, "Int", cn, "loop", false, false, n.line)
   declare(&g, lv_id)
   if decl != "": emit(&g, decl)
+  elif n.id in g.scan_plans and not g.spec:
+    # (passes that do nothing skipped 16 at a time: c4d_scan.vu)
+    scan_emit(&g, n.id, cn)
+    let sb = g.scan_plans[n.id].bounds[0] + ""
+    emit(&g, "if (!(" + cn + " < " + sb + ")) break;")
   let div = run_block(&g, n.kids[n.kids.len - 1])
   lp = g.loops.pop()
   close(&g)

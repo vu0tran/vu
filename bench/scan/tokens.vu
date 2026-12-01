@@ -1,0 +1,58 @@
+# A tokenizer's loop: identifiers, numbers, strings, comments and punctuation in generated source
+# text (about 200 KB), each token's end found by a loop over its bytes; counts the tokens of each
+# kind, R times (default 3000; from the environment). Prints a checksum; the time goes to stderr.
+fn tokenize(s: Str, from: Int) -> Int:
+  var i = from
+  var idents = 0
+  var nums = 0
+  var strs = 0
+  var other = 0
+  let n = s.len
+  while i < n:
+    let c = s[i]
+    if c == ' ' or c == '\n' or c == '\t':
+      i += 1
+      while i < n and (s[i] == ' ' or s[i] == '\n' or s[i] == '\t'):
+        i += 1
+    elif (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_':
+      i += 1
+      while i < n and ((s[i] >= 'a' and s[i] <= 'z') or (s[i] >= 'A' and s[i] <= 'Z') or (s[i] >= '0' and s[i] <= '9') or s[i] == '_'):
+        i += 1
+      idents += 1
+    elif c >= '0' and c <= '9':
+      i += 1
+      while i < n and s[i] >= '0' and s[i] <= '9':
+        i += 1
+      nums += 1
+    elif c == '"':
+      i += 1
+      while i < n and s[i] != '"' and s[i] != '\\':
+        i += 1
+      i += 1
+      strs += 1
+    elif c == '#':
+      while i < n and s[i] != '\n':
+        i += 1
+    else:
+      i += 1
+      other += 1
+  return idents * 1000003 + nums * 1009 + strs * 101 + other
+
+fn main(os: Os):
+  let r = int(os.env("R")) else 3000
+  let words = ["count", "index_of", "parse_header", "x", "value", "buffer_length", "next_token", "i"]
+  var s = ""
+  var x = 5
+  while s.len < 200000:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    let k = (x >> 33) & 15
+    if k < 6: s += words[k] + " = " + words[(k + 3) % 8] + "({(x >> 20) & 65535}, " + words[(k + 1) % 8] + ")\n    "
+    elif k < 9: s += "\"a string literal of some length {k}\" + "
+    elif k == 9: s += "# a comment that runs to the end of the line, as comments do\n"
+    else: s += words[k % 8] + "[{k}] "
+  let t0 = os.clock()
+  var sum = 0
+  for k in 0..r:
+    sum += tokenize(s, k % 3)
+  eprint("tokenize {os.clock() - t0:.3} s")
+  print("{sum}")
