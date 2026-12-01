@@ -18505,9 +18505,10 @@ type ScanPlan:
   what: Str              # for vu check --checks
   bnames: [Str]          # the variables the bounds read
   limv: Str              # the last block start, computed once before the loop when nothing in it can change it ("" if not)
+  alias: {Str: Str}      # `let c = s[i + k]` in the body: c -> that read (a local can't shadow another, so no scopes)
 
 fn no_scan() -> ScanPlan:
-  return ScanPlan(false, "", [], [], [], [], [], [], [], [], "", "", [], "")
+  return ScanPlan(false, "", [], [], [], [], [], [], [], [], "", "", [], "", {})
 
 # masks: "*" every position, "" none, else a vu_b16 in C
 fn sm_and(a: Str, b: Str) -> Str:
@@ -18546,6 +18547,7 @@ fn scan_operand(g: G, var p: ScanPlan, e: Node) -> Str:
     if e.ival < 0 or e.ival > 255: return "!"
     return "vu_b16_splat({e.ival})"
   if e.k == "name":
+    if e.name in p.alias: return p.alias[e.name] + ""
     if e.name == p.ctr: return "!"
     let v = lookup(g, e.name)
     if v >= 0:
@@ -18646,6 +18648,13 @@ fn scan_stmt(g: G, var p: ScanPlan, st: Node, var f: ScanFlow):
     f.s = sm_or(a.s, b.s)
     f.d = sm_or(f.d, sm_or(a.d, b.d))
     return
+  # `let c = s[i + k]`: c stands for the read in what follows (the let itself can't fail where the
+  # blocks run, every read being inside its string)
+  if k == "let" and not st.flag and (st.ty == "" or st.ty == "Byte") and st.kids.len == 1 and st.kids[0].k == "index":
+    let r = scan_operand(g, &p, st.kids[0])
+    if r != "!" and r.startswith("vu_sl"):
+      p.alias[st.name] = r
+      return
   # (anything else: those positions' passes do more than step)
   f.u = ""
   f.s = ""

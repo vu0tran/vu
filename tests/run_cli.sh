@@ -171,6 +171,17 @@ out2=$($VU check --checks targeted/1392_nl_kept_as_list.vu 2>&1)
 [ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'is kept narrow: 1, 2, 4 or 8 bytes an element')" -eq 12 ] && echo "$out" | grep -q '(e is kept narrow' && ! echo "$out2" | grep -q 'kept narrow'
 check "check --checks: notes the loops that read [Int]s kept narrow (none for lists used as lists)" $? "rc=$rc out=[$out] out2=[$out2]"
 
+# --checks says which loops skip the passes that only step their counter 16 at a time (c4d_scan.vu):
+# the four scans in 1610 (a while, a for, one of three bytes, a skip in a set), not their references
+# (whose tests call a function), and none of 1621's loops, which all call one
+out=$($VU check --checks targeted/1610_scan_find_positions.vu 2>&1); rc=$?
+out2=$($VU check --checks targeted/1621_scan_call_in_test.vu 2>&1)
+[ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'skipped 16 at a time, testing s in blocks')" -eq 4 ] \
+  && echo "$out" | grep -A1 '1610_scan_find_positions.vu:19: for i' | grep -q 'passes that do nothing skipped 16 at a time' \
+  && ! echo "$out" | grep -A1 '1610_scan_find_positions.vu:8: while' | grep -q 'skipped' \
+  && ! echo "$out2" | grep -q 'skipped 16'
+check "check --checks: names the loops that skip passes 16 at a time (none whose test calls a function)" $? "rc=$rc out=[$out] out2=[$out2]"
+
 # --checks says which loops run their chases' calls 16 at a time (chase_loop, c4_stmt.vu)
 out=$($VU check --checks targeted/1087_tree_interleave.vu 2>&1); rc=$?
 out2=$($VU check --checks targeted/1090_tree_plain_loops.vu 2>&1)
