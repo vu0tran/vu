@@ -1523,34 +1523,21 @@ fn rg_none(g: G, e: Node) -> Bool:
     if not rg_none(g, x): return false
   return true
 
-# The expressions of statement n that run as part of it (a loop's or if's body is statements of its own).
-fn rg_own(n: Node) -> [Node]:
-  var out: [Node] = []
+# The expressions of statement n that run as part of it (a loop's or if's body is statements of its
+# own): for an if, the conditions of its chain; a while's or match's first; a range's or each's all but
+# the body; nothing for a block; all of anything else. (A count and a picker, so nothing is copied.)
+fn rg_own_k(n: Node) -> Int:
   let k = n.k
-  if k == "if":
-    var c = copy_node(n)
-    while true:
-      if c.kids.len > 0: out.push(copy_node(c.kids[0]))
-      if c.kids.len == 3 and c.kids[2].k == "if":
-        c = copy_node(c.kids[2])
-      else: break
-    return out
-  if k == "while" or k == "match":
-    if n.kids.len > 0: out.push(copy_node(n.kids[0]))
-    return out
-  if k == "range" or k == "each":
-    for i in 0..n.kids.len - 1: out.push(copy_node(n.kids[i]))
-    return out
-  if k == "block": return out
-  for x in n.kids: out.push(copy_node(x))
-  return out
+  if k == "if" or k == "block": return 0
+  if k == "while" or k == "match": return min(1, n.kids.len)
+  if k == "range" or k == "each": return max(0, n.kids.len - 1)
+  return n.kids.len
 
 # What statement n of a pass does, from its syntax (before it's generated): it writes outside the
 # pass (outer), must pause whatever it calls (uncond), and could hand the pass's values to what
 # outlives it (viol).
 fn rg_syn(var g: G, n: Node, var st: RgSt):
   let k = n.k
-  let own = rg_own(n)
   if k == "assign":
     let r = rg_root(g, n.kids[0])
     if (r < 0 or rg_outside(g, r)) and not rg_plain_target(&g, n.kids[0]): st.outer = true
@@ -1558,26 +1545,39 @@ fn rg_syn(var g: G, n: Node, var st: RgSt):
   if k == "fail" or k == "spawn" or k == "select":
     st.outer = true
     st.uncond = true
-  for x in own:
-    if rg_writes(g, x): st.outer = true
-    if rg_has_kind(x, "try"): st.uncond = true
+  if k == "if": rg_syn_if(g, n, &st)
+  for i in 0..rg_own_k(n):
+    if rg_writes(g, n.kids[i]): st.outer = true
+    if rg_has_kind(n.kids[i], "try"): st.uncond = true
   # (a loop's own code may change what its body changes, before or around the body's statements: a
   # list its pushes fill is reserved before it, say; so a loop whose body writes outside the pass
   # pauses whole)
   if k == "while" or k == "range" or k == "each" or (k == "if" and n.op != ""):
     if rg_deep_writes(g, n): st.outer = true
   # (where the pass's values may appear: a let's value is the pass's own; so is an assignment's into
-  # the pass's own variable)
+  # the pass's own variable; an if's, while's or match's conditions only read)
   var ok = false
   if k == "let" or k == "if" or k == "while" or k == "match" or k == "range" or k == "each": ok = true
   if k == "assign": ok = not st.outer
-  for i in 0..own.len:
-    var xok = ok
+  if k == "if":
+    if not rg_bok_if(g, n, st.outer): st.viol = true
+  for i in 0..rg_own_k(n):
     if k == "assign" and i == 0:
       # (the target: a map key written may be kept, and an index or field of it is read)
-      if not rg_target_ok(g, own[0], st.outer): st.viol = true
-      continue
-    if not rg_bok(g, own[i], xok, st.outer): st.viol = true
+      if not rg_target_ok(g, n.kids[0], st.outer): st.viol = true
+    elif not rg_bok(g, n.kids[i], ok, st.outer): st.viol = true
+
+# (an if chain's conditions: rg_syn)
+fn rg_syn_if(g: G, n: Node, var st: RgSt):
+  if n.kids.len > 0:
+    if rg_writes(g, n.kids[0]): st.outer = true
+    if rg_has_kind(n.kids[0], "try"): st.uncond = true
+  if n.kids.len == 3 and n.kids[2].k == "if": rg_syn_if(g, n.kids[2], &st)
+
+fn rg_bok_if(g: G, n: Node, outer: Bool) -> Bool:
+  if n.kids.len > 0 and not rg_bok(g, n.kids[0], true, outer): return false
+  if n.kids.len == 3 and n.kids[2].k == "if": return rg_bok_if(g, n.kids[2], outer)
+  return true
 
 # A plain value (an Int, a plain struct) in a field or a list's element: writing it there keeps
 # nothing the pass made (a map's element would keep its key).
@@ -1626,11 +1626,9 @@ fn rg_stmt(var g: G, n: Node, hoist: Bool) -> Bool:
   rg_syn(&g, n, &st)
   g.rg_st.push(st)
   let k = g.rg_k
-  let mark = "/*vu_rgs{sid}*/"
   let l0 = g.lines.len
   var pad = ""
   for i in 0..g.ind: pad += "    "
-  g.lines.push(pad + mark)
   g.rg_sids.push(sid)
   if hoist:
     # (a ? inside the statement is a hidden let just before it, hoist_tries: made with the region
@@ -1642,11 +1640,23 @@ fn rg_stmt(var g: G, n: Node, hoist: Bool) -> Bool:
   g.rg_sids.pop()
   let su = g.rg_st[sid].uncond or g.rg_st[sid].outer
   let pauses = su or g.rg_st[sid].calls.len > 0
-  # (the mark is where the statement's C starts; it stays only as the pause)
-  if l0 < g.lines.len and g.lines[l0].endswith(mark):
-    if pauses: g.lines[l0] = pad + "vu_rg *vu_rgs{sid} = (VU_RON_{k} && VU_RGS_{sid}) ? vu_rg_pause() : NULL;"
-    else: g.lines[l0] = ""
-  if pauses and not d: emit(&g, "if (vu_rgs{sid}) vu_rg_resume(vu_rgs{sid});")
+  if pauses:
+    # (the pause goes before the statement's first line of C, on that line: one more line for each
+    # statement of every pass made the C 7% bigger, and the compiler that much slower writing it)
+    let decl = "vu_rg *vu_rgs{sid} = (VU_RON_{k} && VU_RGS_{sid}) ? vu_rg_pause() : NULL;"
+    var i = l0
+    while i < g.lines.len and g.lines[i].lstrip().startswith("#line"): i += 1
+    if i < g.lines.len and not g.lines[i].lstrip().startswith("#"):
+      g.lines[i] = pad + decl + " " + g.lines[i].lstrip()
+    else:
+      # (a directive first, or no C at all: a line of its own, before it)
+      g.lines.push("")
+      var j = g.lines.len - 1
+      while j > l0:
+        g.lines[j] = g.lines[j - 1] + ""
+        j -= 1
+      g.lines[l0] = pad + decl
+    if not d: emit(&g, "if (vu_rgs{sid}) vu_rg_resume(vu_rgs{sid});")
   # (a let made with the region paused, whatever it calls, holds ordinary memory: it may go anywhere)
   if n.k == "let" and not n.flag and su:
     let v = lookup(g, n.name)
@@ -1669,8 +1679,14 @@ fn rg_allocs(g: G, e: Node, var calls: [Str]) -> Bool:
       if p.k == "part": return true
   if k == "list" or k == "map" or k == "lambda" or k == "fnstmt" or k == "spawn": return true
   if k == "bin" and e.op == "+" and plus_text(e): return true
-  # (s += "..." appends to a Str, which may grow it)
-  if k == "assign" and e.op == "+=" and e.kids.len == 2 and (e.kids[1].k == "str" or e.kids[1].k == "slice" or plus_text(e.kids[1])): return true
+  # (s += "..." appends to a Str, which may grow it; not one that takes the loop's spare: rg_spared)
+  if k == "assign" and e.op == "+=" and e.kids.len == 2 and (e.kids[1].k == "str" or e.kids[1].k == "slice" or plus_text(e.kids[1])):
+    if not (e.kids[0].k == "name" and e.kids[0].name in g.rg_spared): return true
+    # (the pieces are appended in place, append_fused: only what they call may allocate)
+    rg_calls_in(g, e.kids[1], &calls)
+    return false
+  # (a slice of a Str is a copy where it's kept)
+  if k == "slice": return true
   if k == "call":
     let c = e.kids[0]
     if c.k == "name":
@@ -1682,7 +1698,8 @@ fn rg_allocs(g: G, e: Node, var calls: [Str]) -> Bool:
       elif n in g.gfn_nodes: return true
       elif has_str(["str", "bytes", "sorted", "to_json", "from_json", "chr", "b64encode", "b64decode", "from_hex", "args", "random_bytes"], n): return true
     elif c.k == "field":
-      if has_str(["split", "upper", "lower", "replace", "join", "strip", "lstrip", "rstrip", "chars", "codes", "hex", "push", "take_str", "get"], c.name): return true
+      let spared = c.name == "push" and c.kids.len > 0 and c.kids[0].k == "name" and c.kids[0].name in g.rg_spared
+      if not spared and has_str(["split", "upper", "lower", "replace", "join", "strip", "lstrip", "rstrip", "chars", "codes", "hex", "push", "take_str", "get"], c.name): return true
       if g.prefix + c.name in g.fns: calls.push(g.prefix + c.name)
       elif c.name in g.fns: calls.push(c.name + "")
     else: return true
@@ -1757,6 +1774,24 @@ fn rg_pre_writes(g: G, e: Node) -> Bool:
     if rg_pre_writes(g, x): return true
   return false
 
+# the program's functions e calls (rg_allocs' calls)
+fn rg_calls_in(g: G, e: Node, var calls: [Str]):
+  if e.k == "call" and e.kids[0].k == "name":
+    if g.prefix + e.kids[0].name in g.fns: calls.push(g.prefix + e.kids[0].name)
+    elif e.kids[0].name in g.fns: calls.push(e.kids[0].name + "")
+  if e.k == "call" and e.kids[0].k == "field":
+    if g.prefix + e.kids[0].name in g.fns: calls.push(g.prefix + e.kids[0].name)
+    elif e.kids[0].name in g.fns: calls.push(e.kids[0].name + "")
+  for x in e.kids: rg_calls_in(g, x, &calls)
+
+# (the lets of a loop's body that take its spare, spare_kind: their appends and pushes reuse its buffer)
+fn rg_spared_lets(b: Node, var out: {Str: Bool}):
+  for st in b.kids:
+    if st.k == "if":
+      for x in st.kids:
+        if x.k == "block": rg_spared_lets(x, &out)
+    if spare_kind(st) != "": out[st.name] = true
+
 # Which functions of the program may make something on the heap (by their syntax and what they call;
 # a generic one, or one without a body here, may): before any is generated.
 fn rg_alloc_scan(var g: G, items: [Node]):
@@ -1793,7 +1828,11 @@ fn rg_prep(var g: G, n: Node) -> Int:
   # region loses: each pause costs a little; rg_weigh)
   var pw = 0
   var pz = 0
+  var sp: {Str: Bool} = {}
+  rg_spared_lets(body, &sp)
+  swap(&sp, &g.rg_spared)
   rg_weigh(g, body, &pw, &pz)
+  swap(&sp, &g.rg_spared)
   if pw == 0 or pw < pz: return -1
   let k = g.rg_n
   g.rg_n += 1
@@ -2000,7 +2039,9 @@ fn nl_let(var g: G, n: Node) -> Bool:
     if lookup(g, g.vars[s0].name) == s0 and g.vars[s0].ty == "[Int]": sv = s0
   if sv >= 0:
     let sc = g.vars[sv].cname
-    emit(&g, "vu_nl " + cname + " = {{ " + sc + ".data, 0, " + sc + ".cap }}; " + sc + ".data = NULL; " + sc + ".len = 0; " + sc + ".cap = 0; unsigned " + w + " = 3;")
+    # (in a pass with a region, an empty spare gives an ordinary first buffer, which it can then keep:
+    # see vu_spare_take_str)
+    emit(&g, "vu_nl " + cname + " = {{ " + sc + ".data, 0, " + sc + ".cap }}; " + sc + ".data = NULL; " + sc + ".len = 0; " + sc + ".cap = 0; unsigned " + w + " = 3; if (VU_RG_ON && !" + cname + ".p && vu_mem.rg) {{ " + cname + ".p = vu_lalloc_n(32); " + cname + ".cap = 4; }}")
   elif e.k == "list":
     emit(&g, "vu_nl " + cname + " = {{0}}; unsigned " + w + " = 3;")
   else:

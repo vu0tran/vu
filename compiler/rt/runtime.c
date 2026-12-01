@@ -1150,7 +1150,19 @@ __attribute__((noinline)) static uint8_t *vu_rg_salloc(int64_t *cap, bool grow) 
 static inline uint8_t *vu_salloc_g(int64_t *cap, bool grow) {
 #ifdef VU_RG
     vu_spool *sp = &vu_sp;
-    if (__builtin_expect(vu_mem.rg != NULL, 0)) return vu_rg_salloc(cap, grow);
+    vu_rg *r = vu_mem.rg;
+    if (__builtin_expect(r != NULL, 0)) {
+        /* (the common case in line: a new buffer of up to 256 bytes carved from the region's chunk) */
+        size_t n = ((size_t)*cap + 7) & ~(size_t)7;
+        if (!grow && n - 8 < 256 && (size_t)(r->end - r->cur) >= n + VU_RG_RZ) {
+            uint8_t *p = (uint8_t *)r->cur;
+            r->cur += n + VU_RG_RZ;
+            VU_RG_UNPOISON(p, n);
+            *cap = (int64_t)n;
+            return p;
+        }
+        return vu_rg_salloc(cap, grow);
+    }
     return vu_salloc_p(sp, cap);
 #else
     (void)grow;
@@ -1158,6 +1170,7 @@ static inline uint8_t *vu_salloc_g(int64_t *cap, bool grow) {
 #endif
 }
 static inline uint8_t *vu_salloc(int64_t *cap) { return vu_salloc_g(cap, false); }
+__attribute__((noinline, unused)) static uint8_t *vu_salloc_ni(int64_t *cap, bool grow) { return vu_salloc_g(cap, grow); }
 /* (not inlined: a program frees strings in many places, and the C compiler spent a third of its time on
    a string-building function's copies of this; the call costs a few instructions per free) */
 __attribute__((noinline)) static void vu_sfree_(uint8_t *p, int64_t cap) {
@@ -1492,8 +1505,12 @@ static void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {
 #endif
 #if !defined(VU_MALLOC) && !defined(VU_LGROW_REALLOC)
     if (VU_LSIZE(nb) || (p && VU_LSIZE(ob))) {
+#ifdef VU_RG
         /* (an ordinary buffer stays ordinary as it grows: a pass region takes only new buffers) */
         void *d = p ? vu_lalloc_n(nb) : vu_lalloc(nb);
+#else
+        void *d = vu_lalloc(nb);
+#endif
         if (used) memcpy(d, p, used);
         vu_lfree(p, ob);
         return d;
@@ -1551,7 +1568,13 @@ static void vu_str_reserve(vu_str *s, int64_t extra) {
     } else {
         /* (an ordinary buffer stays ordinary as it grows, and a region's in its region: a pass region
            takes only new buffers) */
-        d = vu_salloc_g(&c, s->cap > 0 && !vu_rg_in(s->data));
+#ifdef VU_RG
+        /* (out of line here: vu_str_reserve stays as small as it was without regions, so the C
+           compiler inlines it into appends as it did) */
+        d = vu_salloc_ni(&c, s->cap > 0 && !vu_rg_in(s->data));
+#else
+        d = vu_salloc_g(&c, s->cap > 0);
+#endif
         if (s->len) memcpy(d, s->data, (size_t)s->len);
         if (s->cap > 0) vu_sfree_(s->data, s->cap);
     }
@@ -2388,6 +2411,14 @@ static inline int64_t vu_vf_nget(const vu_nl *l, unsigned w, int64_t i, uint64_t
     *f |= (uint64_t)!in;
     return in ? vu_nat(l->p, w, i) : 0;
 }
+/* (a buffer replacing old: ordinary when old is, as vu_lgrow's: a pass region takes only new buffers) */
+static inline void *vu_lalloc_like(void *old, size_t b) {
+#ifdef VU_RG
+    if (old && !vu_rg_in(old)) return vu_lalloc_n(b);
+#endif
+    (void)old;
+    return vu_lalloc(b);
+}
 /* The list at width to (wider than w), every element copied; its new width. */
 __attribute__((noinline)) static unsigned vu_nl_widen(vu_nl *l, unsigned w, unsigned to) {
     unsigned b = VU_NLB(w);
@@ -2397,7 +2428,7 @@ __attribute__((noinline)) static unsigned vu_nl_widen(vu_nl *l, unsigned w, unsi
         int64_t c = l->cap, want = l->len + l->len / 2 + 4;
         if (c > want) c = want;
         if (c > (int64_t)(PTRDIFF_MAX >> to)) vu_oom();
-        void *d = vu_lalloc((size_t)c << to);
+        void *d = vu_lalloc_like(l->p, (size_t)c << to);
         for (int64_t i = 0; i < l->len; i++) vu_nput(d, to, i, vu_nat(l->p, b, i));
         vu_lfree(l->p, (size_t)l->cap << b);
         l->p = d;
@@ -2438,7 +2469,7 @@ __attribute__((noinline)) static unsigned vu_npush_slow(vu_nl *l, unsigned w, in
             unsigned nw = vu_nl_span(s, l->len);
             if (vu_nl_need(v) > nw) nw = vu_nl_need(v);
             if (nw < 3) {
-                void *d = vu_lalloc((size_t)c << nw);
+                void *d = vu_lalloc_like(l->p, (size_t)c << nw);
                 for (int64_t i = 0; i < l->len; i++) vu_nput(d, nw, i, s[i]);
                 vu_lfree(l->p, (size_t)l->cap << 3);
                 l->p = d;

@@ -311,6 +311,7 @@ type G:
   rg_why: Bool = false          # (VU_RG=why: each loop whose region is turned off, and the statement that did it, on stderr)
   rg_force: Bool = false        # (VU_RG=force: every region on and no statement paused, whatever it does: to check that the tests catch it)
   rg_alloc: {Str: Bool} = {}    # functions that may make something on the heap (rg_alloc_scan)
+  rg_spared: {Str: Bool} = {}   # (rg_prep: the lets of the loop being weighed that take its spare)
   rg_any: Bool = false          # some loop's region stays on (rg_decide): the runtime's VU_RG
   rg_n: Int = 0
   rg_body: {Int: Int} = {}
