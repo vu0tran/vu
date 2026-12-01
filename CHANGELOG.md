@@ -6830,3 +6830,108 @@ new tests with every threshold forced and with the smallest and largest caches, 
 the par, autopar and parmap tests and 1523/1526/1527 (2 rounds, TSan and optimized), try.sh on ten of the
 branches' tests and every new one. Duplicate test numbers: only the old 827-847 ones and main's 1122
 (a stray binary and C file committed beside 1122_gather_overflow.vu). Not run here: the full gate.
+
+## Scans 16 bytes a step; counters that only step checked once (branch idea-early-exit-vec)
+
+Loops that walk a string one byte at a time until something happens (parsers, tokenizers, searches,
+validators) now test 16 positions at once where the language can show that is exact, and while loops
+whose counter only steps have their reads and sums checked once before the loop. Both are general
+transformations of a loop's shape, not idioms: c4d_scan.vu.
+
+- **Scans** (scan_while, scan_range): a while loop bounded by `i + c < B` (or `<=`, either way round,
+  several bounds allowed: `i < a.len and i < b.len`) or a range loop `for i in a..b` gets, at the top
+  of each pass, a skip over every position whose pass would only have stepped the counter. Which
+  passes those are is worked out from the body itself, statement by statement for all positions at once
+  (three masks: running and not yet stepped, stepped once, done): `i += 1` steps, `if`/`elif`/`else`
+  split by their conditions, `continue` ends a stepped pass, `let c = s[i + k]` names a read, and any
+  other statement (a call, an assignment, return, break, an inner loop) makes the positions that reach
+  it unskippable. The conditions may be `and`/`or`/`not` and Byte comparisons whose sides are reads
+  `s[i + k]` of a Str or `[Byte]` variable or Bytes that are the same on every pass (literals, Byte
+  variables, consts). So `while i < n and s[i] != c`, `for i in a..b: if s[i] == c: return i`, a
+  search for one of several bytes, a mismatch between two strings, a skip over whitespace or identifier
+  bytes, a count that only does something at some bytes (`if s[i] == 'a': n += 1`, skipping the
+  others), and bench/http's `head_end` (`if buf[i + 3] != '\n': i += 1 elif ...`) are all handled by
+  the same code. Not handled: loops whose test calls a function (never changed: each call happens
+  once a position, in order), reads at an index that isn't the counter plus a literal, struct fields,
+  `[Int]` lists (narrow or not), Int comparisons in the test, a `var` binding the read.
+- **The skip** (scan_code, vu_b16 in rt/runtime.c): GCC/clang vector types, so one C source serves
+  SSE2 (x86-64), NEON (ARM64) and plain 64-bit words elsewhere (the same code, in two words); only
+  "do all 16 hold" and "how many from the first" use intrinsics, under #ifdef with a portable fallback.
+  The blocks run only when every position in them satisfies the loop's bounds and every read is inside
+  its string, so no skipped pass could have failed or overflowed; the pass at the stop runs as written,
+  and so does any pass whose reads might leave the string: an index or overflow failure happens at
+  the same pass with the same message. The skip is tried only when the pass at the counter itself
+  would only step (one byte's test first: a one-byte whitespace run then costs a byte, not a block),
+  and the next block's address never waits for this block's test (the first version did, a chain of
+  about 15 cycles a block: findbyte.vu got slower, 0.84 to 1.12 s, with 8 times fewer instructions).
+  The last block start is computed once before the loop when the loop can't change what it depends
+  on. `vu check --checks` notes "passes that only add 1 to i skipped 16 at a time, testing s in
+  blocks" (for a range loop "passes that do nothing ..."); `VU_SCAN=0` builds without scans or the
+  hoisting below.
+- **Counters that only step** (step_hoist): a while loop bounded by `i + c < B` whose body changes i
+  only by `i += 1`, at most once on any path through a pass and never in an inner loop, keeps i within
+  [i0, B - c]. With B steady and checked against the lists' lengths once before the loop, reads
+  `xs[i + k]` are unchecked in the hoisted copy (k <= c - 1, or k <= c where no step can come before
+  the read in the pass; one less for `<=`; reads in conjuncts before the bound stay checked), and so
+  are `i + k`, `i - k` and `i += 1` (i0 >= -2^60, B <= 2^60). The condition is generated again inside
+  the hoisted copy so its sums are unchecked too. Not applied to loops that already skip: their passes
+  as written are few each time the loop starts, and the test before the loop cost more than it saved
+  (bench/scan/tokens.vu 7% more instructions with both).
+- `vu_str_at` was already inlined in release builds (no call in the optimized code of server.vu, with
+  or without `--profile`'s flags); its cost was the two comparisons each read made, which the above
+  removes or skips.
+
+Measured on the M1 Max (load 6-7: other sessions running), medians of 5 alternating runs, the same
+output, origin/main's compiler (c5ec5ffa) against this branch's (bench/scan/*.vu are new):
+
+| program | main | branch | time | instructions main / branch |
+|---|---|---|---|---|
+| bench/scan/findbyte.vu (find a byte, a for that returns, a mismatch; 64 KB) | 0.85 s | 0.06 s | **14.2x** | 15.75 / 1.49 G |
+| bench/scan/header.vu (head_end and content_length on a 40- and a 600-byte head) | 1.69 s | 1.02 s | **1.66x** | 23.99 / 15.08 G |
+| bench/scan/skipws.vu (word count over runs of 1-32 spaces) | 0.36 s | 0.32 s | 1.12x | 3.52 / 1.27 G |
+| bench/scan/tokens.vu (a tokenizer: tokens of 1-13 bytes, strings, comments) | 0.61 s | 0.61 s | 1.00x | 7.37 / 5.33 G |
+| ts/toks.vu (vlint's lexer alone on the repo's 2,115 .ts/.js files, 3 times) | 0.56 s | 0.55 s | 1.02x | 7.40 / 7.42 G |
+| examples/json.vu on a 26 MB pretty-printed file | 0.08 s | 0.08 s | 1.00x | 1.442 / 1.449 G |
+| binarytrees 18, nbody 1e7, spectralnorm 3000, nsieve 12, fannkuch 10, mandelbrot 4000, bench/memo | | | 1.00x each | within 0.1% |
+| the compiler checking itself (vuc check vuc.vu) | 0.53 s | 0.53 s | 1.00x | 4.67 / 4.66 G |
+
+bench/http (VU_THREADS=1, wrk -t1 -c50 -d10s, 5 alternating rounds, medians; the machine's load made
+single runs vary by 40%, so read these as "no worse"): hello 103,084 to 109,598 requests/s
+(117,140 to 124,789 per CPU-second), json 71,775 to 73,170 (72,500 to 73,909); server_std hello
+101,759 to 103,736, json 61,979 to 65,811. A wrk request head is 40 bytes, so the scans have little to
+skip there; the 600-byte head in header.vu is where they show.
+
+Where it doesn't pay: tokens a few bytes long. The block's result comes through a chain of several
+instructions (compare, reduce, count), longer than a few bytes' loop as written whose loads overlap;
+tokens.vu runs 28% fewer instructions in the same time (its whitespace loop alone was 0.61 to 0.79 s
+before the one-byte test first; its number loop, tokens of 1-5 digits, is still 4% slower on its own,
+its string and comment loops faster). vlint's lexer: neutral. A pass counter that waited a few passes
+before trying blocks (tried with 2, 4, 8 and 16) was slower everywhere than the one-byte test.
+
+Attack rounds. Round 1 (1610-1625): every length 0-70 with the byte at every position, none, the last,
+twice, from every start, for a while, a for, one of three bytes and a skip in a set; a bound past the
+string with no match (the same panic at s[40]); a read at i + 5 past what `i + 3 < s.len` protects
+(panic at s[38]); counters where i + 3 overflows and a bound of Int max (and Int min) that only the
+reads can stop; UTF-8 contents (bytes above 127 unsigned, lead bytes, letters stopping at a
+character); `[Byte]` lists found, skipped and compared at different lengths, a plain `[Int]` and one
+kept narrow past 2^20 elements widened between scans; head_end's shape at the ends of strings and with
+\r\n\r\r\n\r\n; continue and break in the step path, a pass that also counts, two steps in a pass, a
+step of 5, a bound and a string the slow path changes, a Byte const, a counter starting at -3 with
+reads at i + 3; a range loop past the end (panic at s[45]); a negative start (panic at s[-2]); tests
+that call a function, through a var parameter, a method, a Byte function (each call made once a
+position, in order); step_hoist's reads after the step (s[i + 1] after `i += 1` stays checked: panic at
+s[30]), `<=` bounds, a bound past the string, i - 1000 near Int min (overflow); a test reading before
+its bound, two adjacent bytes compared, a second string shorter than the bound (panic at b[37]). Found
+nothing in the compiler (my own expected values were wrong three times). Round 2 (1626-1627), after
+`let c = s[i + k]`: lets in one branch, typed, a var (not followed), a let then counted, range loops
+with continue and break, a scan nested in another's slow path, a scan called from a closure, a var
+parameter counter, a Byte the slow path changes, a scan in a par loop's body, a struct field, a
+12-branch elif chain: found nothing. Every new test was also built with the portable path (NEON off),
+with gcc 14, and for x86-64 (run under Rosetta: the SSE2 path): the same output.
+
+Following `let` made two of round 1's reference loops (written with a let) scans themselves, which
+the run_cli.sh check caught by counting; their tests now call a function in them, as the others do.
+
+Tests: all 1207 targeted tests, run_cli.sh with a check for the --checks note (all 66 others pass but
+`build --static`, which fails on macOS), try.sh (ASan/UBSan, the C audit) clean on every new test.
+Not run here: the full gate, Linux (CI).

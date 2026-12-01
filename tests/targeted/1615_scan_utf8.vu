@@ -49,7 +49,7 @@ fn ref_letters(s: Str, from: Int) -> Int:
   var i = from
   while i < s.len:
     let b = s[i]
-    if not ((b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')): return i
+    if high(b) or not ((b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')): return i
     i += 1
   return i
 

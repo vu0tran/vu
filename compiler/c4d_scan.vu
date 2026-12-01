@@ -13,8 +13,9 @@
 # keeping three masks: the positions still running that haven't stepped (U), that have (S), and whose
 # pass is over after one step (D, through `continue` or the body's end). `i += 1` moves U to S (S
 # stepping twice is dropped); an `if` splits both by its condition and joins its branches' results;
-# `continue` ends S's passes; any other statement (a call, an assignment, a return, a break, a let,
-# an inner loop) drops the positions that reach it. A range loop starts with S (its step is implicit).
+# `continue` ends S's passes; `let c = s[i + k]` makes c stand for that read; any other statement (a
+# call, an assignment, a return, a break, another let, an inner loop) drops the positions that reach
+# it. A range loop starts with S (its step is implicit).
 # The skippable positions are D, and the loop condition's other conjuncts.
 #
 # What may be tested: and, or, not, and comparisons (== != < <= > >=) between Bytes, each side a read

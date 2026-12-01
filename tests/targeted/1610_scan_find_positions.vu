@@ -45,7 +45,7 @@ fn ref_skip_ab(s: Str, from: Int) -> Int:
   var i = from
   while i < s.len:
     let b = s[i]
-    if b != 'a' and b != 'b': return i
+    if is_z(b) or (b != 'a' and b != 'b'): return i
     i += 1
   return i
 
