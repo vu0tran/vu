@@ -3,6 +3,10 @@
 
 # Runs a block whose scope the caller has already pushed (after declaring any bindings in it).
 fn run_block(var g: G, b: Node) -> Bool:
+  # (a pass of a loop with a region, rg_prep: it starts here, and its hidden local's drop ends it)
+  let rk0 = g.rg_k
+  let rv0 = g.rg_v0
+  if b.id in g.rg_body and g.rg_k < 0 and not g.spec: rg_begin(&g, g.rg_body[b.id], b.line)
   let div = stmts(&g, b)
   if not div:
     let si = g.scopes.len - 1
@@ -18,6 +22,8 @@ fn run_block(var g: G, b: Node) -> Bool:
   while u >= 0:
     g.vars[sc.unfreeze[u]].frozen.pop()
     u -= 1
+  g.rg_k = rk0
+  g.rg_v0 = rv0
   return div
 
 fn block(var g: G, b: Node, loop: Bool) -> Bool:
@@ -460,8 +466,11 @@ fn stmts(var g: G, b: Node) -> Bool:
     elif not g.par_on: emit(&g, "VU_AT_TOP({st.line});")
     if g.ph_pre.len > 0 and st.id in g.ph_pre and not g.par_on: emit(&g, g.ph_pre[st.id] + "")
     if g.gpf_pre.len > 0 and st.id in g.gpf_pre: emit(&g, g.gpf_pre[st.id] + "")
-    hoist_tries(&g, st)
-    div = stmt(&g, st)
+    # (in a pass with a region, the hoisted ?s are part of the statement: rg_stmt)
+    if g.rg_k >= 0: div = rg_stmt(&g, st, true)
+    else:
+      hoist_tries(&g, st)
+      div = stmt(&g, st)
     if g.pf_lets.len > 0 and st.id in g.pf_lets:
       let spec = g.pf_lets[st.id] + ""
       emit_prefetch(&g, spec)
@@ -727,15 +736,24 @@ fn pm_why(var g: G, n: Node) -> Str:
   return w
 
 fn stmt(var g: G, n: Node) -> Bool:
+  # (a statement of a pass with a region: rg_stmt)
+  if g.rg_k >= 0 and n.k != "break" and n.k != "continue": return rg_stmt(&g, n, false)
+  return stmt0(&g, n)
+
+fn stmt0(var g: G, n: Node) -> Bool:
   let k = n.k
   if g.nl_n > 0 and n.id != g.nl_cur and (k == "range" or k == "each" or k == "while" or (k == "if" and n.op == "unordered")):
     let vs = nl_loop_vars(g, n)
     if vs.len > 0:
       # (the loop's spares before its copies, which share them: as for lix_loop below)
       var sp: [Int] = []
-      if k != "if": sp = spare_prep(&g, n)
+      var rb = -1
+      if k != "if":
+        sp = spare_prep(&g, n)
+        rb = rg_prep(&g, n)
       let dv = nl_versions(&g, n, vs)
       for id in sp: g.spare_lets.remove(id)
+      if rb >= 0: g.rg_body.remove(rb)
       return dv
   if k == "let": return s_let(&g, n)
   if k == "exprstmt": return s_exprstmt(&g, n)
@@ -755,10 +773,13 @@ fn stmt(var g: G, n: Node) -> Bool:
     # (buffers kept between passes, declared before the loop and any copies of it: spare_prep. Its
     # lets keep their spares when a copy of the loop comes back here: lix_loop's two copies share them)
     let spares = spare_prep(&g, n)
+    # (a region for its passes, rg_prep, declared before it and any copies of it as the spares are)
+    let rb = rg_prep(&g, n)
     # (a list it searches and doesn't change: an index, lix_loop)
     let lr = lix_loop(&g, n)
     if lr > 0:
       for id in spares: g.spare_lets.remove(id)
+      if rb >= 0: g.rg_body.remove(rb)
       return lr == 2
     # (pure calls computed once: ph_enter)
     var ph: [Int] = []
@@ -778,6 +799,7 @@ fn stmt(var g: G, n: Node) -> Bool:
     if ph.len > 0: ph_leave(&g, n, ph)
     if wrap: close(&g)
     for id in spares: g.spare_lets.remove(id)
+    if rb >= 0: g.rg_body.remove(rb)
     return d
   if k == "match": return s_match(&g, n)
   if k == "select": return s_select(&g, n)
@@ -1039,6 +1061,7 @@ fn match_result(var g: G, n: Node) -> Bool:
 # part), then runs that arm's block. A send arm's value moves only if that arm runs: a variable stays
 # in the others; any other expression is computed first and freed if it isn't sent.
 fn s_select(var g: G, n: Node) -> Bool:
+  rg_mark_bad(&g)
   let usage = "a select arm is  let v = ch.recv():  ch.send(value):  ch.closed():  net.readable(conn):  or  timeout seconds:"
   if n.kids.len == 0: err(g, n.line, "a select needs at least one arm: " + usage)
   g.uses_tasks = true
@@ -1339,6 +1362,457 @@ fn spare_let(var g: G, n: Node, ty: Str) -> Bool:
   spare_note(&g, n)
   return true
 
+# ---- pass regions
+# A loop whose passes make values that all die by the end of the pass runs each pass with a region on
+# (vu_rg in the runtime): the buffers made in the pass, by its code and by the functions it calls,
+# are carved in order from the region's chunks, frees in it cost a range test, and the pass's end
+# gives everything back at once. Which values qualify is decided statement by statement as the pass
+# is generated (rg_stmt): a statement that writes something made before the pass (a variable, an
+# element or field of one, a var parameter; not a plain value such as an Int), returns or fails with
+# a value, spawns, or does something a region can't see the end of (the network, files, a channel, a
+# function value or interface, C, a value shared with tasks: rg_bad) runs with the region paused, so
+# what it makes is ordinary memory; so does one that calls a function of the program that does any
+# of that or calls one that does (rg_unclean, decided once every function is generated). A statement
+# that pauses must not hand a value made in the pass to what it writes: the pass's values may appear
+# in it only where they're lent (rg_bok); its Strs are copied there rather than moved (move_place).
+# If any statement breaks that rule the loop gets no region at all (VU_RON_<k> is 0), so a doubt
+# costs only the speed. Everything else about the values is unchanged: they're freed as before (a
+# free of a region's buffer does nothing), so a value made with the region paused, or too big for
+# it, is freed as always. The region's holder is a hidden local before the loop (its drop gives the
+# first chunk back), and the pass's start declares a hidden local whose drop is the pass's end
+# (vu_rg_leave), so continue, break, return and fail end the pass like any other value's drop.
+
+# The built-in methods that only read the value they're called on (and their arguments) and return a
+# plain value or a new one.
+fn rg_read_method(m: Str) -> Bool:
+  return has_str(["len", "find", "count", "contains", "startswith", "endswith", "upper", "lower", "replace", "join", "hex", "is_alpha", "is_digit", "is_space", "is_alnum", "is_upper", "is_lower", "is_decimal", "char_count", "is_utf8", "read_le", "read_be"], m)
+
+# The built-in methods that change the list they're called on without taking anything out of it.
+fn rg_keep_method(m: Str) -> Bool:
+  return has_str(["push", "reserve", "sort", "truncate", "swap", "copy_within", "sift_up", "sift_down"], m)
+
+# Whether method m called on a value may change it: a built-in that does, or the program's function
+# whose first parameter is var or own (or one not known here).
+fn rg_mut_method(g: G, m: Str) -> Bool:
+  let mk = g.prefix + m
+  if mk in g.fns: return rg_first_mut(g.fns[mk].params)
+  if m in g.fns: return rg_first_mut(g.fns[m].params)
+  return has_str(["push", "pop", "truncate", "reserve", "sort", "swap", "copy_within", "sift_up", "sift_down", "take_str", "remove", "send", "recv", "close", "add", "insert", "clear", "extend", "unique"], m)
+
+fn rg_first_mut(ps: [Param]) -> Bool:
+  return ps.len == 0 or ps[0].is_var or ps[0].is_own
+
+# A variable of the pass (declared in it, after its region's start) that may hold its memory.
+fn rg_watched(g: G, v: Int) -> Bool:
+  if g.rg_k < 0 or v < g.rg_v0 or v in g.rg_norm: return false
+  return not is_copy(g, g.vars[v].ty)
+
+# Whether writing through variable v writes something that outlives the pass: v was declared before
+# the pass, or may point into such a value (a for/if/match binding, a view, a parameter).
+fn rg_outside(g: G, v: Int) -> Bool:
+  if is_copy(g, g.vars[v].ty): return false
+  if v < g.rg_v0: return true
+  let kd = g.vars[v].kind
+  return kd != "local"
+
+# The variable a place expression is part of (-1 if it isn't a place).
+fn rg_root(g: G, e: Node) -> Int:
+  if e.k == "name": return lookup(g, e.name)
+  if (e.k == "field" or e.k == "index" or e.k == "slice") and e.kids.len > 0: return rg_root(g, e.kids[0])
+  return -1
+
+# Does e change something that outlives the pass: an &argument of it, or a method that isn't a
+# reader called on it?
+fn rg_writes(g: G, e: Node) -> Bool:
+  if e.k == "ref" and e.kids.len > 0:
+    let r = rg_root(g, e.kids[0])
+    if r < 0 or rg_outside(g, r): return true
+  if e.k == "call" and e.kids[0].k == "field" and e.kids[0].kids.len > 0 and rg_mut_method(g, e.kids[0].name):
+    let r = rg_root(g, e.kids[0].kids[0])
+    if r >= 0 and rg_outside(g, r): return true
+  for k in e.kids:
+    if rg_writes(g, k): return true
+  return false
+
+# rg_writes, and assignments, anywhere in statement n: a name not declared yet is one the statement
+# declares (names can't be redeclared in a function).
+fn rg_deep_writes(g: G, n: Node) -> Bool:
+  if n.k == "assign" and n.kids.len > 0:
+    let r = rg_root(g, n.kids[0])
+    if r >= 0 and rg_outside(g, r): return true
+  if n.k == "ref" and n.kids.len > 0:
+    let r = rg_root(g, n.kids[0])
+    if r >= 0 and rg_outside(g, r): return true
+  if n.k == "call" and n.kids[0].k == "field" and n.kids[0].kids.len > 0 and rg_mut_method(g, n.kids[0].name):
+    let r = rg_root(g, n.kids[0].kids[0])
+    if r >= 0 and rg_outside(g, r): return true
+  if n.k == "fail" or n.k == "spawn": return true
+  if n.k == "return" and n.kids.len > 0 and not is_copy(g, g.ret): return true
+  for x in n.kids:
+    if rg_deep_writes(g, x): return true
+  return false
+
+fn rg_has_kind(e: Node, k: Str) -> Bool:
+  if e.k == k: return true
+  for x in e.kids:
+    if rg_has_kind(x, k): return true
+  return false
+
+# Does every variable of the pass that e names appear only where it's lent (ok: e itself is such a
+# place)? A use that could move it, or take something out of it, answers false; a Str in a statement
+# that writes outside the pass (outer) is copied there instead of moved (move_place), so it's fine.
+fn rg_bok(g: G, e: Node, ok: Bool, outer: Bool) -> Bool:
+  let k = e.k
+  if k == "name":
+    let v = lookup(g, e.name)
+    if v < 0 or ok or not rg_watched(g, v): return true
+    # (a Str that isn't a local, a view or a binding, is always copied where it's kept)
+    return outer and g.vars[v].ty == "Str"
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or k == "ref": return rg_none(g, e)
+  if k == "call":
+    let c = e.kids[0]
+    var aok = false
+    if c.k == "field":
+      let m = c.name
+      let mk = g.prefix + m
+      if mk in g.fns:
+        # (x.f(...) with f the program's: its first parameter borrowed, and the rest as below)
+        let ps = g.fns[mk].params
+        if ps.len == 0 or ps[0].is_own or ps[0].is_var:
+          if not rg_none(g, c.kids[0]): return false
+        elif not rg_bok(g, c.kids[0], true, outer): return false
+        for i in 1..e.kids.len:
+          let a = e.kids[i]
+          let pok = i < ps.len and not ps[i].is_own and not ps[i].is_var
+          if a.kids.len > 0 and not rg_bok(g, a.kids[0], pok, outer): return false
+        return true
+      let rv = rg_root(g, c.kids[0])
+      if rg_read_method(m) or (rv >= 0 and tkind(g, g.vars[rv].ty) == "cap"): aok = true
+      elif not rg_keep_method(m):
+        if not rg_none(g, c.kids[0]): return false
+      if (rg_read_method(m) or rg_keep_method(m)) and not rg_bok(g, c.kids[0], true, outer): return false
+    elif c.k == "name":
+      let fk = g.prefix + c.name
+      if fk in g.fns and lookup(g, c.name) < 0:
+        let ps = g.fns[fk].params
+        for i in 1..e.kids.len:
+          let a = e.kids[i]
+          let pok = i - 1 < ps.len and not ps[i - 1].is_own and not ps[i - 1].is_var
+          if a.kids.len > 0 and not rg_bok(g, a.kids[0], pok, outer): return false
+        return true
+      if has_str(["print", "eprint", "len", "str", "int", "float", "ord", "chr", "abs", "min", "max", "byte", "write", "assert", "panic", "sha256", "sha1", "hmac_sha256", "b64encode", "b64decode", "from_hex", "to_json", "from_json"], c.name): aok = true
+    elif not rg_bok(g, c, false, outer): return false
+    for i in 1..e.kids.len:
+      let a = e.kids[i]
+      if a.kids.len > 0 and not rg_bok(g, a.kids[0], aok, outer): return false
+    return true
+  var kok = false
+  if k == "field" or k == "index" or k == "slice" or k == "un" or k == "str" or k == "part": kok = true
+  if k == "bin" and e.op != "*" and e.op != "+": kok = true
+  if k == "bin" and e.op == "+" and plus_text(e): kok = true
+  for x in e.kids:
+    if not rg_bok(g, x, kok, outer): return false
+  return true
+
+# e names no variable of the pass that may hold its memory
+fn rg_none(g: G, e: Node) -> Bool:
+  if e.k == "name":
+    let v = lookup(g, e.name)
+    return v < 0 or not rg_watched(g, v)
+  for x in e.kids:
+    if not rg_none(g, x): return false
+  return true
+
+# The expressions of statement n that run as part of it (a loop's or if's body is statements of its own).
+fn rg_own(n: Node) -> [Node]:
+  var out: [Node] = []
+  let k = n.k
+  if k == "if":
+    var c = copy_node(n)
+    while true:
+      if c.kids.len > 0: out.push(copy_node(c.kids[0]))
+      if c.kids.len == 3 and c.kids[2].k == "if":
+        c = copy_node(c.kids[2])
+      else: break
+    return out
+  if k == "while" or k == "match":
+    if n.kids.len > 0: out.push(copy_node(n.kids[0]))
+    return out
+  if k == "range" or k == "each":
+    for i in 0..n.kids.len - 1: out.push(copy_node(n.kids[i]))
+    return out
+  if k == "block": return out
+  for x in n.kids: out.push(copy_node(x))
+  return out
+
+# What statement n of a pass does, from its syntax (before it's generated): it writes outside the
+# pass (outer), must pause whatever it calls (uncond), and could hand the pass's values to what
+# outlives it (viol).
+fn rg_syn(g: G, n: Node, var st: RgSt):
+  let k = n.k
+  let own = rg_own(n)
+  if k == "assign":
+    let r = rg_root(g, n.kids[0])
+    if r < 0 or rg_outside(g, r): st.outer = true
+  if k == "return" and n.kids.len > 0 and not is_copy(g, g.ret): st.outer = true
+  if k == "fail" or k == "spawn" or k == "select":
+    st.outer = true
+    st.uncond = true
+  for x in own:
+    if rg_writes(g, x): st.outer = true
+    if rg_has_kind(x, "try"): st.uncond = true
+  # (a loop's own code may change what its body changes, before or around the body's statements: a
+  # list its pushes fill is reserved before it, say; so a loop whose body writes outside the pass
+  # pauses whole)
+  if k == "while" or k == "range" or k == "each" or (k == "if" and n.op != ""):
+    if rg_deep_writes(g, n): st.outer = true
+  # (where the pass's values may appear: a let's value is the pass's own; so is an assignment's into
+  # the pass's own variable)
+  var ok = false
+  if k == "let" or k == "if" or k == "while" or k == "match" or k == "range" or k == "each": ok = true
+  if k == "assign": ok = not st.outer
+  for i in 0..own.len:
+    var xok = ok
+    if k == "assign" and i == 0:
+      # (the target: a map key written may be kept, and an index or field of it is read)
+      if not rg_target_ok(g, own[0], st.outer): st.viol = true
+      continue
+    if not rg_bok(g, own[i], xok, st.outer): st.viol = true
+
+fn rg_target_ok(g: G, t: Node, outer: Bool) -> Bool:
+  if t.k == "name": return true
+  if t.k == "index" and t.kids.len > 1:
+    return rg_target_ok(g, t.kids[0], outer) and rg_bok(g, t.kids[1], not outer, outer)
+  if (t.k == "field" or t.k == "slice") and t.kids.len > 0:
+    for i in 1..t.kids.len:
+      if not rg_bok(g, t.kids[i], true, outer): return false
+    return rg_target_ok(g, t.kids[0], outer)
+  return rg_bok(g, t, false, outer)
+
+# A function or the statement being made does something no region may be on for (rg_bad).
+fn rg_mark_bad(var g: G):
+  g.rg_bad[g.cur_fn] = true
+  if g.rg_sids.len > 0: g.rg_st[g.rg_sids[g.rg_sids.len - 1]].uncond = true
+
+# A call to function name of the program (for rg_unclean, and the statement's pause).
+fn rg_note_call(var g: G, name: Str):
+  if not (g.cur_fn in g.rg_calls): g.rg_calls[g.cur_fn] = []
+  g.rg_calls[g.cur_fn].push(name + "")
+  if name in g.extern_fns: g.rg_bad[g.cur_fn] = true
+  if g.rg_sids.len > 0: g.rg_st[g.rg_sids[g.rg_sids.len - 1]].calls.push(name + "")
+
+# One statement of a pass with a region: generated, then given its pause if it may need one.
+fn rg_stmt(var g: G, n: Node, hoist: Bool) -> Bool:
+  let sid = g.rg_st.len
+  var parent = -1
+  if g.rg_sids.len > 0: parent = g.rg_sids[g.rg_sids.len - 1]
+  var st = RgSt(g.rg_k, parent, n.line, [], false, false, false, false)
+  rg_syn(g, n, &st)
+  g.rg_st.push(st)
+  let k = g.rg_k
+  let mark = "/*vu_rgs{sid}*/"
+  let l0 = g.lines.len
+  var pad = ""
+  for i in 0..g.ind: pad += "    "
+  g.lines.push(pad + mark)
+  g.rg_sids.push(sid)
+  if hoist:
+    # (a ? inside the statement is a hidden let just before it, hoist_tries: made with the region
+    # paused, as the statement is, so it's ordinary memory)
+    let v0 = g.vars.len
+    hoist_tries(&g, n)
+    for v in v0..g.vars.len: g.rg_norm[v] = true
+  let d = stmt0(&g, n)
+  g.rg_sids.pop()
+  let su = g.rg_st[sid].uncond or g.rg_st[sid].outer
+  let pauses = su or g.rg_st[sid].calls.len > 0
+  # (the mark is where the statement's C starts; it stays only as the pause)
+  if l0 < g.lines.len and g.lines[l0].endswith(mark):
+    if pauses: g.lines[l0] = pad + "vu_rg *vu_rgs{sid} = (VU_RON_{k} && VU_RGS_{sid}) ? vu_rg_pause() : NULL;"
+    else: g.lines[l0] = ""
+  if pauses and not d: emit(&g, "if (vu_rgs{sid}) vu_rg_resume(vu_rgs{sid});")
+  # (a let made with the region paused, whatever it calls, holds ordinary memory: it may go anywhere)
+  if n.k == "let" and not n.flag and su:
+    let v = lookup(g, n.name)
+    if v >= g.rg_v0: g.rg_norm[v] = true
+  return d
+
+# Whether e makes something on the heap, by its syntax (calls: the program's functions it calls,
+# whose own answer is in g.rg_alloc). A let whose value takes the loop's spare (spare_kind) doesn't.
+fn rg_allocs(g: G, e: Node, var calls: [Str]) -> Bool:
+  let k = e.k
+  if k == "let" and spare_kind(e) != "" and e.kids.len == 1:
+    let x = e.kids[0]
+    if x.k == "str":
+      for p in x.kids:
+        if p.k == "part" and p.kids.len > 0 and rg_allocs(g, p.kids[0], &calls): return true
+      return false
+    if x.k == "list": return false
+  if k == "str":
+    for p in e.kids:
+      if p.k == "part": return true
+  if k == "list" or k == "map" or k == "lambda" or k == "fnstmt" or k == "spawn": return true
+  if k == "bin" and e.op == "+" and plus_text(e): return true
+  if k == "call":
+    let c = e.kids[0]
+    if c.k == "name":
+      let n = c.name
+      if n in g.structs: return not is_copy(g, n)
+      if n in g.variants: return not is_copy(g, g.variants[n])
+      if g.prefix + n in g.fns: calls.push(g.prefix + n)
+      elif n in g.fns: calls.push(n + "")
+      elif n in g.gfn_nodes: return true
+      elif has_str(["str", "bytes", "sorted", "to_json", "from_json", "chr", "b64encode", "b64decode", "from_hex", "args", "random_bytes"], n): return true
+    elif c.k == "field":
+      if has_str(["split", "upper", "lower", "replace", "join", "strip", "lstrip", "rstrip", "chars", "codes", "hex", "push", "take_str", "get"], c.name): return true
+      if g.prefix + c.name in g.fns: calls.push(g.prefix + c.name)
+      elif c.name in g.fns: calls.push(c.name + "")
+    else: return true
+  for x in e.kids:
+    if rg_allocs(g, x, &calls): return true
+  return false
+
+# Whether a loop's body makes something on the heap in a statement that won't pause its region:
+# one that writes a variable from before the loop (not a plain one), returns or fails pauses anyway.
+fn rg_pays(g: G, b: Node, var calls: [Str]) -> Bool:
+  for st in b.kids:
+    if rg_pays_st(g, st, &calls): return true
+  return false
+
+fn rg_pays_st(g: G, st: Node, var calls: [Str]) -> Bool:
+  let k = st.k
+  if k == "block": return rg_pays(g, st, &calls)
+  if k == "return" or k == "fail": return false
+  if k == "assign":
+    let r = rg_root(g, st.kids[0])
+    if r >= 0 and not is_copy(g, g.vars[r].ty): return false
+  if k == "exprstmt" and rg_pre_writes(g, st): return false
+  if k == "if" or k == "while" or k == "range" or k == "each" or k == "match" or k == "arm":
+    for x in st.kids:
+      if rg_pays_st(g, x, &calls): return true
+    return false
+  return rg_allocs(g, st, &calls)
+
+# (rg_writes before the loop's variables exist: any variable found is from before the loop)
+fn rg_pre_writes(g: G, e: Node) -> Bool:
+  if e.k == "ref" and e.kids.len > 0:
+    let r = rg_root(g, e.kids[0])
+    if r >= 0 and not is_copy(g, g.vars[r].ty): return true
+  if e.k == "call" and e.kids[0].k == "field" and e.kids[0].kids.len > 0 and rg_mut_method(g, e.kids[0].name):
+    let r = rg_root(g, e.kids[0].kids[0])
+    if r >= 0 and not is_copy(g, g.vars[r].ty): return true
+  for x in e.kids:
+    if rg_pre_writes(g, x): return true
+  return false
+
+# Which functions of the program may make something on the heap (by their syntax and what they call;
+# a generic one, or one without a body here, may): before any is generated.
+fn rg_alloc_scan(var g: G, items: [Node]):
+  var calls: {Str: [Str]} = {}
+  var found: {Str: Bool} = {}
+  for name, f in g.fns:
+    var cs: [Str] = []
+    var a = true
+    if f.item >= 0 and f.item < items.len and items[f.item].op != "extern":
+      a = rg_allocs(g, items[f.item], &cs)
+    found[name] = a
+    calls[name] = cs
+  var changed = true
+  while changed:
+    changed = false
+    for name, cs in calls:
+      if found[name]: continue
+      for c in cs:
+        if found.get(c, true):
+          found[name] = true
+          changed = true
+          break
+  swap(&found, &g.rg_alloc)
+
+# Before a loop is generated: a region for its passes when it may pay (its body makes something on
+# the heap) and nothing rules it out. Returns the body's id when this call prepared it (forgotten
+# once the loop is generated), else -1.
+fn rg_prep(var g: G, n: Node) -> Int:
+  if not g.rg_on or n.is_par or g.par_on or g.rg_k >= 0 or g.spec or g.lam_names.len > 0 or n.kids.len == 0: return -1
+  let body = n.kids[n.kids.len - 1]
+  if body.k != "block" or body.id in g.rg_body: return -1
+  if rg_has_kind(body, "lambda") or rg_has_kind(body, "fnstmt") or rg_has_kind(body, "spawn") or rg_has_kind(body, "select"): return -1
+  var calls: [Str] = []
+  var pays = rg_pays(g, body, &calls)
+  for c in calls:
+    if g.rg_alloc.get(c, true): pays = true
+  if not pays: return -1
+  let k = g.rg_n
+  g.rg_n += 1
+  let cname = tmp(&g)
+  let hv = new_var(&g, "$", "Str", cname, "local", true, false, n.line)
+  g.vars[hv].rgx = "drop"
+  order_push(&g, hv)
+  emit(&g, "vu_rg " + cname + " = {{0}};")
+  g.rg_hold.push(cname)
+  g.rg_lines.push(n.line)
+  g.rg_body[body.id] = k
+  return body.id
+
+# The start of a pass of a loop with a region (run_block): the hidden local whose drop ends it.
+fn rg_begin(var g: G, k: Int, line: Int):
+  let cname = g.rg_hold[k] + ""
+  let mv = new_var(&g, "$", "Str", cname, "local", true, false, line)
+  g.vars[mv].rgx = "leave{k}"
+  order_push(&g, mv)
+  emit(&g, "if (VU_RON_{k}) vu_rg_enter(&" + cname + ");")
+  g.rg_k = k
+  g.rg_v0 = g.vars.len
+
+# Once every function is generated: which functions might keep a value somewhere a region can't see
+# (rg_bad, or calling one that does, or one generated nowhere here), so which statements pause, and
+# which loops' regions stay on. Their #defines, for the C before the functions.
+fn rg_decide(var g: G) -> [Str]:
+  var out: [Str] = []
+  if g.rg_n == 0: return out
+  var uc: {Str: Bool} = {}
+  for name, cs in g.rg_calls: uc[name] = g.rg_bad.get(name, false) or name in g.extern_fns
+  var changed = true
+  while changed:
+    changed = false
+    for name, cs in g.rg_calls:
+      if uc[name]: continue
+      for c in cs:
+        if uc.get(c, true):
+          uc[name] = true
+          changed = true
+          break
+  var eff: [Bool] = []
+  var off: [Bool] = []
+  for i in 0..g.rg_n: off.push(false)
+  for i in 0..g.rg_st.len:
+    let s = g.rg_st[i]
+    var p = s.uncond or s.outer
+    for c in s.calls:
+      if uc.get(c, true): p = true
+    if g.rg_force: p = false
+    if s.calls.len > 0 or s.uncond or s.outer:
+      if p: out.push("#define VU_RGS_{i} 1")
+      else: out.push("#define VU_RGS_{i} 0")
+    var e = p
+    if s.parent >= 0 and s.parent < i and eff[s.parent]: e = true
+    eff.push(e)
+    if e and (s.viol or s.moves):
+      if g.rg_why and not off[s.k]:
+        var what = "moves a value of the pass while writing outside it"
+        if s.viol: what = "could hand a value of the pass to what outlives it"
+        eprint("vu: the loop on line {lnum(g.rg_lines[s.k])} has no region: line {lnum(s.line)} " + what + " (and pauses the region)")
+      off[s.k] = true
+  var any = false
+  for i in 0..g.rg_n:
+    let where = "   /* the loop on line {lnum(g.rg_lines[i])} */"
+    if off[i]: out.push("#define VU_RON_{i} 0" + where)
+    else:
+      out.push("#define VU_RON_{i} 1" + where)
+      any = true
+  g.rg_any = any
+  return out
+
 fn s_let(var g: G, n: Node) -> Bool:
   var ty = ""
   if n.ty != "": ty = resolve(&g, n.ty, n.line)
@@ -1623,6 +2097,7 @@ fn slice_let(var g: G, n: Node) -> Bool:
 # spawn f(args): run f as a new task. The arguments move into it, so every parameter that isn't plain
 # data or a capability is 'own'; f can't fail and returns nothing.
 fn s_spawn(var g: G, n: Node) -> Bool:
+  rg_mark_bad(&g)
   let e = n.kids[0]
   if e.k == "call" and e.kids[0].k == "name": not_shadowed(g, e)
   if e.k == "call" and e.kids[0].k == "name" and lookup(g, e.kids[0].name) >= 0:
@@ -7650,4 +8125,7 @@ fn ph_gen(var g: G, e: Node, expect: Str) -> GR:
   if r.ty != rt: return GR(r.code, r.ty, no_place())
   var fill = sl[0] + " = 1;"
   if g.spec and g.spec_flag != "": fill = sl[0] + " = !*(" + g.spec_flag + ");"
+  if g.rg_k >= 0 and not is_copy(g, rt):
+    # (in a pass with a region: the slot outlives the pass, so its value is made with the region paused)
+    return GR("({{ if (__builtin_expect(!" + sl[0] + ", 0)) {{ vu_rg *vu_phs = VU_RON_{g.rg_k} ? vu_rg_pause() : NULL; " + sl[1] + " = " + r.code + "; if (vu_phs) vu_rg_resume(vu_phs); " + fill + " }} " + sl[1] + "; }})", rt, no_place())
   return GR("({{ if (__builtin_expect(!" + sl[0] + ", 0)) {{ " + sl[1] + " = " + r.code + "; " + fill + " }} " + sl[1] + "; }})", rt, no_place())

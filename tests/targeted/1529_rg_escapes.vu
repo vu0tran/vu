@@ -1,0 +1,92 @@
+# attack: pass regions: values made in a pass that leave it (returned, pushed onto an outer list, a map key and value, a struct field, an outer var on some passes only, swapped out, given to an own parameter that keeps it, an optional and a result holding one, a slice or view of one, a value moved out of the pass by a var parameter) must not be in the region: each one is read after the loop, so a region freed under it is a use after free
+# expect: output r=n7:x7 kept=a1,b2,c3 keys=k0,k3,k6 rec=w4:5 last=s6 sw=t5 own=o0,o2,o4 opt=p6 res=q5 sl=lo4 var=v0v1v2v3v4 total=106
+type Rec:
+  name: Str
+  n: Int
+
+type Box:
+  items: [Str]
+
+fn keep(var b: Box, own s: Str):
+  b.items.push(s)
+
+fn pick(i: Int) -> Str?:
+  if i % 2 == 0: return "p{i}"
+  return nil
+
+fn res(i: Int) -> Str throws:
+  if i == 5: return "q{i}"
+  fail "no {i}"
+
+fn first_long(n: Int) -> Str:
+  for i in 0..n:
+    let s = "n{i}"
+    let t = s + ":x{i}"
+    if i == 7: return t
+  return "none"
+
+fn into(var out: Str, i: Int):
+  let piece = "v{i}"
+  out += piece
+
+fn main():
+  # returned from inside the pass
+  let r = first_long(20)
+  # pushed onto a list from before the loop
+  var kept: [Str] = []
+  let names = ["a", "b", "c"]
+  for i in 0..3:
+    let s = names[i] + "{i + 1}"
+    kept.push(s)
+  # map keys and values
+  var m: {Str: Str} = {}
+  for i in 0..9:
+    let k = "k{i}"
+    let v = "val{i}"
+    if i % 3 == 0: m[k] = v
+  var keys: [Str] = []
+  for k, _ in m: keys.push(k)
+  keys.sort()
+  # a struct field, on some passes only
+  var rec = Rec("none", 0)
+  for i in 0..6:
+    let w = "w{i}"
+    if i == 4: rec = Rec(w, i + 1)
+  # an outer var given a value made in the pass, on some passes
+  var last = ""
+  for i in 0..7:
+    let s = "s{i}"
+    if i % 2 == 0: last = s
+  # swapped out
+  var sw = "start"
+  for i in 0..6:
+    var t = "t{i}"
+    if i == 5: swap(&sw, &t)
+  # an own parameter that keeps it
+  var b = Box([])
+  for i in 0..5:
+    let o = "o{i}"
+    if i % 2 == 0: keep(&b, o)
+  # optionals and results holding one
+  var opt = "none"
+  for i in 0..7:
+    if p = pick(i): opt = p
+  var rs = "none"
+  for i in 0..7:
+    let q = res(i) else continue
+    rs = q
+  # a slice of a string made in the pass
+  var sl = ""
+  for i in 0..5:
+    let whole = "hello{i}"
+    sl = whole[3..whole.len]
+  # through a var parameter
+  var acc = ""
+  for i in 0..5:
+    into(&acc, i)
+  var total = 0
+  for k in kept: total += k.len
+  for k in keys: total += m[k].len
+  total += rec.name.len + last.len + sw.len + opt.len + rs.len + sl.len + acc.len + r.len
+  for o in b.items: total += o.len * 10
+  print("r={r} kept={",".join(kept)} keys={",".join(keys)} rec={rec.name}:{rec.n} last={last} sw={sw} own={",".join(b.items)} opt={opt} res={rs} sl={sl} var={acc} total={total}")

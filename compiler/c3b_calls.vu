@@ -1,6 +1,7 @@
 # ============================================================================ calls, methods, built-ins
 
 fn fs_call(var g: G, e: Node, handled: Bool) -> CT:
+  rg_mark_bad(&g)   # (pass regions: what it makes or keeps outlives the pass, rg_mark_bad)
   let name = e.kids[0].name
   if not handled and (name == "read" or name == "write" or name == "temp_dir" or name == "list" or name == "mkdir" or name == "remove" or name == "rename") and probe_type(&g, e.kids[0].kids[0]) == "Fs":
     err(g, e.line, "fs." + name + "() can fail, so handle its error: fs." + name + "(...)? passes it on, fs." + name + "(...) else <default> replaces it, or match fs." + name + "(...): with ok(v) and err(e) arms")
@@ -64,6 +65,7 @@ fn fs_call(var g: G, e: Node, handled: Bool) -> CT:
 # os.run(args) -> Int (can fail), os.env(name) -> Str, os.clock() -> Float (monotonic seconds),
 # os.time() -> Float (seconds since 1970, UTC), os.sleep(seconds).
 fn os_call(var g: G, e: Node, handled: Bool) -> CT:
+  rg_mark_bad(&g)   # (pass regions: what it makes or keeps outlives the pass, rg_mark_bad)
   let name = e.kids[0].name
   if not handled and (name == "run" or name == "output" or name == "read_stdin") and probe_type(&g, e.kids[0].kids[0]) == "Os":
     err(g, e.line, "os.run() can fail, so handle its error: os.run(...)? passes it on, os.run(...) else <default> replaces it, or match os.run(...): with ok(v) and err(e) arms")
@@ -150,6 +152,7 @@ fn timeout_code(var g: G, e: Node, ti: Int) -> Str:
 # -> Conn, net.recv(conn) -> Str ("" once it's closed), net.send(conn, data). accept, connect, recv and send
 # also take timeout: seconds. net.port(listener) -> Int.
 fn net_call(var g: G, e: Node, handled: Bool) -> CT:
+  rg_mark_bad(&g)   # (pass regions: what it makes or keeps outlives the pass, rg_mark_bad)
   let name = e.kids[0].name
   if not handled and net_fails(name):
     err(g, e.line, "net." + name + "() can fail, so handle its error: net." + name + "(...)? passes it on, net." + name + "(...) else <default> replaces it, or match net." + name + "(...): with ok(v) and err(e) arms")
@@ -358,6 +361,7 @@ fn tls_call(var g: G, e: Node, name: Str, code: Str) -> CT:
 # ch.send(v) (moves v in; waits while the channel is full), ch.recv() -> T (can fail: closed, or timeout:
 # seconds passed), ch.close(), ch.share() -> another handle to the same channel.
 fn chan_method(var g: G, e: Node, handled: Bool) -> CT:
+  rg_mark_bad(&g)   # (pass regions: what it makes or keeps outlives the pass, rg_mark_bad)
   let name = e.kids[0].name
   if not handled and name == "recv":
     err(g, e.line, "recv() can fail (the channel is closed, or the timeout passed), so handle its error: ch.recv()? passes it on, ch.recv() else <default> replaces it, or match ch.recv(): with ok(v) and err(e) arms")
@@ -421,6 +425,7 @@ fn b_memo(var g: G, e: Node, expect0: Str) -> CT:
 # while it's computed waits for it), then frozen, as a Shared value every task reads. m.share(): another
 # handle to the same Memo; m.len(): how many values it has.
 fn memo_method(var g: G, e: Node) -> CT:
+  rg_mark_bad(&g)   # (pass regions: what it makes or keeps outlives the pass, rg_mark_bad)
   let name = e.kids[0].name
   let ce = e.kids[0].kids[0]
   if any_named(e): err(g, e.line, "." + name + "() takes positional arguments")
@@ -477,6 +482,7 @@ fn smap_key(g: G, kb: Bw, key: Str) -> Str:
 # may not be seen). m.add(key, value): adds value unless key has one, and returns the value key has
 # (value, or what another thread added first). m.len(), m.share(): its size, another handle to it.
 fn smap_method(var g: G, e: Node) -> CT:
+  rg_mark_bad(&g)   # (pass regions: what it makes or keeps outlives the pass, rg_mark_bad)
   let name = e.kids[0].name
   let ce = e.kids[0].kids[0]
   if any_named(e): err(g, e.line, "." + name + "() takes positional arguments")
@@ -977,6 +983,7 @@ fn call_user(var g: G, e: Node, name: Str, allow_throw: Bool) -> CT:
   return call_user_or_spawn(&g, e, name, allow_throw, 0)
 
 fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_line: Int) -> CT:
+  rg_note_call(&g, name)
   let params = copy_params(g.fns[name].params)
   var ret = g.fns[name].ret + ""
   if g.fns[name].fails:
@@ -1291,6 +1298,8 @@ fn b_decode(var g: G, e: Node) -> CT:
   return bw_end(&g, a, b, "({{ " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_" + n + "(&(" + b.code + "), &" + r + ".val, &" + r + ".err); " + r + "; }})", rt)
 
 fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
+  # (shared with tasks: pass regions pause for these, rg_mark_bad)
+  if n == "share" or n == "chan" or n == "memo" or n == "shared_map": rg_mark_bad(&g)
   if n == "share": return b_share(&g, e, expect)
   if n == "print": return b_print(&g, e)
   if n == "chan": return b_chan(&g, e, expect)

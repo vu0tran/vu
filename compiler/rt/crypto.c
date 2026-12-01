@@ -102,7 +102,7 @@ static vu_str vu_pbkdf2_sha256(const vu_str *pw, const vu_str *salt, int64_t ite
     vu_str_cat_bytes(&first, salt->data, salt->len);
     vu_str_cat_bytes(&first, (const uint8_t *)"\x00\x00\x00\x01", 4);
     vu_hmac_run(&m, first.data, (size_t)first.len, u);
-    free(first.data);
+    vu_free(first.data);
     memcpy(t, u, 32);
     for (int64_t i = 1; i < iters; i++) {
         vu_hmac_run(&m, u, 32, u);
@@ -162,8 +162,8 @@ static bool vu_b64decode(const vu_str *s, vu_str *out, vu_str *err) {
             else if (c == '+') x = 62;
             else if (c == '/') x = 63;
             else if (c == '=' && i + 4 == s->len && j >= 2 && (j == 3 || s->data[i + 3] == '=')) { x = 0; pad++; }
-            else { free(out->data); *out = (vu_str){0}; *err = vu_errf("not base64: byte %lld", (long long)(i + j)); return false; }
-            if (pad && c != '=') { free(out->data); *out = (vu_str){0}; *err = vu_errf("not base64: byte %lld", (long long)(i + j)); return false; }
+            else { vu_free(out->data); *out = (vu_str){0}; *err = vu_errf("not base64: byte %lld", (long long)(i + j)); return false; }
+            if (pad && c != '=') { vu_free(out->data); *out = (vu_str){0}; *err = vu_errf("not base64: byte %lld", (long long)(i + j)); return false; }
             v = v << 6 | (uint32_t)x;
         }
         uint8_t o[3] = {(uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v};
@@ -190,7 +190,7 @@ static bool vu_from_hex(const vu_str *s, vu_str *out, vu_str *err) {
             if (c >= '0' && c <= '9') v[j] = c - '0';
             else if (c >= 'a' && c <= 'f') v[j] = c - 'a' + 10;
             else if (c >= 'A' && c <= 'F') v[j] = c - 'A' + 10;
-            else { free(out->data); *out = (vu_str){0}; *err = vu_errf("not hex: byte %lld", (long long)(i + j)); return false; }
+            else { vu_free(out->data); *out = (vu_str){0}; *err = vu_errf("not hex: byte %lld", (long long)(i + j)); return false; }
         }
         uint8_t b = (uint8_t)(v[0] << 4 | v[1]);
         vu_str_cat_bytes(out, &b, 1);

@@ -1,0 +1,95 @@
+# attack: pass regions left early: return of a value built in the pass, break and continue mid-pass (the pass's values dropped, the region given back), fail with a message built in the pass, ? passing on a callee's error made in the pass, else return, a pass that panics never runs here; nested loops (the inner one in the outer's region), recursion where every frame has its own region, a generic function's loop, a loop with a closure (no region)
+# expect: output found=key13:13 brk=7 cont=50 err=bad 7: x7 q=no 4 k4 found? nested=45 rec=5050 gen=w0w1w2 clo=12 depth=3
+type Item:
+  name: Str
+  n: Int
+
+fn find(items: [Item], want: Int) -> Str:
+  for it in items:
+    let label = "{it.name}:{it.n}"
+    if it.n == want: return label
+  return "none"
+
+fn check(n: Int) -> Int throws:
+  for i in 0..n:
+    let msg = "x{i}"
+    if i == 7: fail "bad {i}: " + msg
+  return n
+
+fn parse_one(i: Int) -> Int throws:
+  let text = "v{i}"
+  if i == 4: fail "no {i}"
+  return text.len
+
+fn sum_parsed(n: Int) -> Int throws:
+  var t = 0
+  for i in 0..n:
+    let words = ["a{i}", "b{i}"]
+    t += parse_one(i)? + words.len
+  return t
+
+fn first_missing(n: Int) -> Str:
+  for i in 0..n:
+    let k = "k{i}"
+    let v = parse_one(i) else return k + " found?"
+    if v < 0: return "neg"
+  return "all"
+
+fn tri(n: Int) -> Int:
+  if n == 0: return 0
+  var s = 0
+  for i in 0..1:
+    let tmp = "t{n}"
+    s += tri(n - 1) + n + tmp.len - tmp.len
+  return s
+
+fn names[T](xs: [T], f: fn(T) -> Str) -> Str:
+  var out = ""
+  for x in xs:
+    let s = f(x)
+    out += s
+  return out
+
+fn depth(n: Int) -> Int:
+  var best = 0
+  for i in 0..n:
+    let parts = "a,b,c".split(",")
+    if parts.len > best: best = parts.len
+  return best
+
+fn main():
+  var items: [Item] = []
+  for i in 0..20: items.push(Item("key{i}", i))
+  let found = find(items, 13)
+  var brk = 0
+  for i in 0..100:
+    let s = "s{i}"
+    if i == 7: break
+    brk += s.len - 1
+  var cont = 0
+  for i in 0..100:
+    let s = "c{i}"
+    if i % 2 == 1: continue
+    cont += 1
+  var em = ""
+  match check(10):
+    ok(v): em = "{v}"
+    err(m): em = m
+  var qs = ""
+  match sum_parsed(10):
+    ok(v): qs = "{v}"
+    err(m): qs = m
+  let fm = first_missing(10)
+  var nested = 0
+  for i in 0..10:
+    let outer = "o{i}"
+    for j in 0..i:
+      let inner = outer + "i{j}"
+      nested += inner.len - inner.len + 1
+  let rec = tri(100)
+  let gen = names([0, 1, 2], fn(x: Int) => "w{x}")
+  var clo = 0
+  for i in 0..3:
+    let f = fn(x: Int) => "z{x}{i}"
+    clo += f(i).len + 1
+  print("found={found} brk={brk} cont={cont} err={em} q={qs} {fm} nested={nested} rec={rec} gen={gen} clo={clo} depth={depth(5)}")

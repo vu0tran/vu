@@ -166,7 +166,7 @@ static bool vu_mremove_@@M@@(@@M@@ *m, const @@KC@@ *k) {
 static void vu_dropents_@@M@@(ME_@@M@@ *ents, int64_t n) {
     for (int64_t i = 0; i < n; i++) { ME_@@M@@ *en = &ents[i]; if (!vu_mlive_@@M@@(en)) continue; drop_Str(&en->key);drop_@@VM@@(&en->val);}
 }
-static void vu_freeents_@@M@@(void *v, int64_t n) { vu_dropents_@@M@@((ME_@@M@@ *)v, n); free(v); }
+static void vu_freeents_@@M@@(void *v, int64_t n) { vu_dropents_@@M@@((ME_@@M@@ *)v, n); vu_free(v); }
 static void vu_freeak_@@M@@(void *v, int64_t n) { (void)n; vu_afree(v); }
 static void drop_@@M@@(@@M@@ *p) {
     vu_lfree(p->idx, (size_t)p->nidx * sizeof(uint32_t));

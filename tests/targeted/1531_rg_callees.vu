@@ -1,0 +1,106 @@
+# attack: pass regions through calls: a callee's values made in the caller's region (returned, kept in a var parameter of the pass, given to an own parameter), a callee with a region loop of its own inside the caller's pass, a callee that writes a var parameter from before the pass (paused), a callee keeping a value in a Shared, a memo, a channel or a closure it was given (paused: a region can't see their end), an interface call and a function value (paused), methods
+# expect: output a=r0r1r2r3 b=12 c=x0,x1,x2 d=30 e=v3 f=m9 g=s4 h=c2 i=iface5 j=fn6 k=meth:7 l=30
+type Shape:
+  name: Str
+
+interface Named:
+  fn label(s: Self) -> Str
+
+impl Named for Shape:
+  fn label(s: Shape) -> Str:
+    return "iface" + s.name
+
+type Acc:
+  parts: [Str]
+
+fn add(var self: Acc, s: Str):
+  self.parts.push(s + "")
+
+fn show(self: Acc) -> Str:
+  return "meth:{self.parts.len}"
+
+fn make(i: Int) -> Str:
+  var s = ""
+  for j in 0..2:
+    let piece = "p{j}"
+    s += piece
+  return "r{i}" + s[0..0]
+
+fn grow(var xs: [Str], i: Int):
+  xs.push("x{i}")
+
+fn inner_loops(n: Int) -> Int:
+  var t = 0
+  for i in 0..n:
+    let w = "w{i}{i}"
+    t += w.len
+  return t
+
+fn keep_into(var out: [Str], own s: Str):
+  out.push(s)
+
+fn put(ch: Chan[Str], s: Str):
+  ch.send(s + "!")
+
+fn main():
+  var a = ""
+  for i in 0..4:
+    let r = make(i)
+    a += r
+  var b = 0
+  for i in 0..3:
+    var xs: [Str] = []
+    grow(&xs, i)
+    grow(&xs, i + 1)
+    b += xs.len * 2
+  var c: [Str] = []
+  for i in 0..3:
+    let tag = "t{i}"
+    grow(&c, i)
+    b += tag.len - 2
+  var d = 0
+  for i in 0..4:
+    let s = "q{i}"
+    d += inner_loops(i + 1) + s.len - s.len
+  var kept: [Str] = []
+  for i in 0..4:
+    let v = "v{i}"
+    keep_into(&kept, v)
+  let sh = share(["first"])
+  var shared_last = ""
+  for i in 0..3:
+    let m = "s{i + 2}"
+    if i == 2: shared_last = m
+  let mm: Memo[Int, Str] = memo()
+  var mres = ""
+  for i in 0..10:
+    let key = "k{i}"
+    let got = mm.get(i % 10, fn(k) => "m{k}")
+    mres = got.value + key[0..0]
+  let ch: Chan[Str] = chan(10)
+  for i in 0..3:
+    let s = "c{i}"
+    put(ch, s)
+  var last_ch = ""
+  for i in 0..3:
+    last_ch = ch.recv() else ""
+  var shapes: [Named] = []
+  for i in 0..6: shapes.push(Shape("{i}"))
+  var ilast = ""
+  for s in shapes:
+    let l = label(s)
+    ilast = l
+  let f = fn(x: Int) => "fn{x}"
+  var flast = ""
+  for i in 0..7:
+    let fl = f(i)
+    flast = fl
+  var acc = Acc([])
+  for i in 0..7:
+    let p = "a{i}"
+    acc.add(p)
+  var l = 0
+  for i in 0..5:
+    let x = make(i)
+    l += x.len * 3
+  print("a={a} b={b} c={",".join(c)} d={d} e={kept[kept.len - 1]} f={mres} g={shared_last} h={last_ch[0..2]} i={ilast} j={flast} k={acc.show()} l={l}")

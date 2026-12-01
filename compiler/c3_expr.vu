@@ -1487,6 +1487,7 @@ fn g_call(var g: G, e: Node, expect: Str) -> CT:
     var recv_ty = ""
     if fname == "share": recv_ty = probe_type(&g, f.kids[0])
     if fname == "share" and tkind(g, recv_ty) == "shared":
+      rg_mark_bad(&g)
       if nargs_of(e) != 0: err(g, e.line, ".share() takes no arguments")
       let sb = bw_begin(&g, f.kids[0], "")
       return bw_end(&g, f.kids[0], sb, "VU_SHUP(" + sb.code + ")", sb.ty)
@@ -1567,6 +1568,7 @@ fn giface_key(var g: G, e: Node) -> Str:
   return ""
 
 fn giface_call(var g: G, e: Node, allow_throw: Bool) -> CT:
+  rg_mark_bad(&g)   # (a function not known here: pass regions pause for it, rg_mark_bad)
   let n = e.kids[0].name + ""
   let key = giface_key(&g, e)
   if key == "":
@@ -1582,6 +1584,7 @@ fn giface_call(var g: G, e: Node, allow_throw: Bool) -> CT:
 # A call to interface function n: to the implementing function of the first argument's type, or through
 # the table of functions of an interface value.
 fn iface_call(var g: G, e: Node, allow_throw: Bool) -> CT:
+  rg_mark_bad(&g)   # (a function not known here: pass regions pause for it, rg_mark_bad)
   let n = e.kids[0].name + ""
   let iname = g.ifns[n].iface + ""
   let idx = g.ifns[n].idx
@@ -2009,6 +2012,7 @@ fn lam_inline_code(var g: G, e: Node, num: Int) -> CT:
 
 # A call through a function value: vu_call_<type>(f, args...).
 fn call_value(var g: G, e: Node, allow_throw: Bool) -> CT:
+  rg_mark_bad(&g)   # (a function not known here: pass regions pause for it, rg_mark_bad)
   let f = e.kids[0]
   if g.spec or g.plain_idx.get(e.id, "") == "@":
     let num = lam_inline(g, e)

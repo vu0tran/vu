@@ -2613,6 +2613,18 @@ type Var:
   bits: Bool = false   # a [Bool] kept as bits (vu_bits: see bits_ok)
   hc: Str = ""   # a Str that can't change, a key of two or more lookups: its hash cache's C variable (hc_decl)
   nlw: Str = ""   # an [Int] kept narrow (vu_nl: see nl_ok): the C variable holding its width
+  rgx: Str = ""   # a pass region's hidden variables (rg_prep): "drop" its holder, else "leave" + its id (the pass's end)
+
+# A statement of a loop's pass that has a region (rg_stmt): k, the region; parent, the statement
+# around it in the pass (-1: none); calls, the program's functions it calls itself (it pauses the
+# region if one of them might keep a value, rg_unclean); uncond, it pauses whatever they are; outer,
+# it writes something outside the pass (or returns, fails or spawns); viol, it could hand a value made
+# in the pass to something outliving it if it paused (rg_bok), and moves, it moved one of the pass's
+# values while writing outside the pass: either turns the region off when the statement pauses.
+type RgSt:
+  k, parent, line: Int
+  calls: [Str]
+  uncond, outer, viol, moves: Bool
 
 # What the language server knows about a name: a top-level item (k: fn, type, enum, const, iface,
 # variant), or a variable (k: var; sig is its type; line its declaration).
@@ -2878,6 +2890,28 @@ type G:
   # the buffer back to it, spare_put); a Str built by the let's initializer starts from it (str_seed)
   spare_lets: {Int: Int} = {}
   spare_of: {Int: Int} = {}
+  # pass regions (rg_prep): loop body node id -> its region; each region's holder (its C variable);
+  # the region whose pass is being made (-1: none) and its first variable (later ones are the pass's
+  # own); the pass's lets made with the region paused (ordinary memory); the statements being made in
+  # a pass (innermost last) and every such statement (RgSt); what each function does that a region
+  # must be paused for, and the functions it calls (rg_unclean); the function being made
+  rg_on: Bool = true            # (VU_RG=0 in the environment turns pass regions off, to measure)
+  rg_why: Bool = false          # (VU_RG=why: each loop whose region is turned off, and the statement that did it, on stderr)
+  rg_force: Bool = false        # (VU_RG=force: every region on and no statement paused, whatever it does: to check that the tests catch it)
+  rg_alloc: {Str: Bool} = {}    # functions that may make something on the heap (rg_alloc_scan)
+  rg_any: Bool = false          # some loop's region stays on (rg_decide): the runtime's VU_RG
+  rg_n: Int = 0
+  rg_body: {Int: Int} = {}
+  rg_hold: [Str] = []
+  rg_lines: [Int] = []
+  rg_k: Int = -1
+  rg_v0: Int = 0
+  rg_norm: {Int: Bool} = {}
+  rg_sids: [Int] = []
+  rg_st: [RgSt] = []
+  rg_bad: {Str: Bool} = {}
+  rg_calls: {Str: [Str]} = {}
+  cur_fn: Str = ""
   str_seed: Str = ""
   str_seed_id: Int = 0
   str_seed_used: Bool = false
@@ -4448,6 +4482,8 @@ fn local_drop(g: G, v: Int) -> Str:
     if g.vars[v].nlw != "": return "{{ int64_t *vu_sp_d; int64_t vu_sp_c; if (vu_nl_spare_put(&" + lv + ", " + g.vars[v].nlw + ", " + sp + ".data != NULL, &vu_sp_d, &vu_sp_c)) {{ " + sp + ".data = vu_sp_d; " + sp + ".len = 0; " + sp + ".cap = vu_sp_c; }} }}"
     if g.vars[v].ty == "Str": return "vu_spare_put_str(&" + sp + ", &" + lv + ");"
     return "vu_spare_put_" + mg(g, g.vars[v].ty) + "(&" + sp + ", &" + lv + ");"
+  if g.vars[v].rgx == "drop": return "vu_rg_drop(&" + g.vars[v].cname + ");"
+  if g.vars[v].rgx != "": return "if (VU_RON_" + g.vars[v].rgx[5..g.vars[v].rgx.len] + ") vu_rg_leave(&" + g.vars[v].cname + ");"
   if g.vars[v].bits: return "vu_bits_free(&" + lv + ");"
   if g.vars[v].nlw != "": return "vu_nl_free(&" + lv + ", " + g.vars[v].nlw + ");"
   let dc = drop_code(g, g.vars[v].ty, lv)
@@ -4570,6 +4606,14 @@ fn str_copies(g: G, p: Place) -> Bool:
 
 fn move_place(var g: G, p: Place, line: Int) -> Str:
   let v = p.root
+  # (in a pass with a region, a statement that writes outside the pass copies the pass's strings it
+  # would move there: the copy is made with the region paused, so it's ordinary memory; moving any
+  # other value of the pass there turns the region off: rg_stmt)
+  if g.rg_sids.len > 0 and rg_watched(g, v):
+    let si = g.rg_sids[g.rg_sids.len - 1]
+    if g.rg_st[si].outer:
+      if p.ty == "Str": return "vu_str_dup(&" + p.code + ")"
+      g.rg_st[si].moves = true
   if p.ty == "Str" and (not p.is_name or g.vars[v].kind != "local" or g.vars[v].frozen.len > 0):
     return "vu_str_dup(&" + p.code + ")"
   # A Str variable is moved only where that's its last use (in the block that declared it, not mentioned
@@ -6087,6 +6131,7 @@ fn g_call(var g: G, e: Node, expect: Str) -> CT:
     var recv_ty = ""
     if fname == "share": recv_ty = probe_type(&g, f.kids[0])
     if fname == "share" and tkind(g, recv_ty) == "shared":
+      rg_mark_bad(&g)
       if nargs_of(e) != 0: err(g, e.line, ".share() takes no arguments")
       let sb = bw_begin(&g, f.kids[0], "")
       return bw_end(&g, f.kids[0], sb, "VU_SHUP(" + sb.code + ")", sb.ty)
@@ -6167,6 +6212,7 @@ fn giface_key(var g: G, e: Node) -> Str:
   return ""
 
 fn giface_call(var g: G, e: Node, allow_throw: Bool) -> CT:
+  rg_mark_bad(&g)   # (a function not known here: pass regions pause for it, rg_mark_bad)
   let n = e.kids[0].name + ""
   let key = giface_key(&g, e)
   if key == "":
@@ -6182,6 +6228,7 @@ fn giface_call(var g: G, e: Node, allow_throw: Bool) -> CT:
 # A call to interface function n: to the implementing function of the first argument's type, or through
 # the table of functions of an interface value.
 fn iface_call(var g: G, e: Node, allow_throw: Bool) -> CT:
+  rg_mark_bad(&g)   # (a function not known here: pass regions pause for it, rg_mark_bad)
   let n = e.kids[0].name + ""
   let iname = g.ifns[n].iface + ""
   let idx = g.ifns[n].idx
@@ -6609,6 +6656,7 @@ fn lam_inline_code(var g: G, e: Node, num: Int) -> CT:
 
 # A call through a function value: vu_call_<type>(f, args...).
 fn call_value(var g: G, e: Node, allow_throw: Bool) -> CT:
+  rg_mark_bad(&g)   # (a function not known here: pass regions pause for it, rg_mark_bad)
   let f = e.kids[0]
   if g.spec or g.plain_idx.get(e.id, "") == "@":
     let num = lam_inline(g, e)
@@ -6778,6 +6826,7 @@ fn field_inits(var g: G, e: Node, name: Str, fields: [Fld]) -> Inits:
 # ============================================================================ calls, methods, built-ins
 
 fn fs_call(var g: G, e: Node, handled: Bool) -> CT:
+  rg_mark_bad(&g)   # (pass regions: what it makes or keeps outlives the pass, rg_mark_bad)
   let name = e.kids[0].name
   if not handled and (name == "read" or name == "write" or name == "temp_dir" or name == "list" or name == "mkdir" or name == "remove" or name == "rename") and probe_type(&g, e.kids[0].kids[0]) == "Fs":
     err(g, e.line, "fs." + name + "() can fail, so handle its error: fs." + name + "(...)? passes it on, fs." + name + "(...) else <default> replaces it, or match fs." + name + "(...): with ok(v) and err(e) arms")
@@ -6841,6 +6890,7 @@ fn fs_call(var g: G, e: Node, handled: Bool) -> CT:
 # os.run(args) -> Int (can fail), os.env(name) -> Str, os.clock() -> Float (monotonic seconds),
 # os.time() -> Float (seconds since 1970, UTC), os.sleep(seconds).
 fn os_call(var g: G, e: Node, handled: Bool) -> CT:
+  rg_mark_bad(&g)   # (pass regions: what it makes or keeps outlives the pass, rg_mark_bad)
   let name = e.kids[0].name
   if not handled and (name == "run" or name == "output" or name == "read_stdin") and probe_type(&g, e.kids[0].kids[0]) == "Os":
     err(g, e.line, "os.run() can fail, so handle its error: os.run(...)? passes it on, os.run(...) else <default> replaces it, or match os.run(...): with ok(v) and err(e) arms")
@@ -6927,6 +6977,7 @@ fn timeout_code(var g: G, e: Node, ti: Int) -> Str:
 # -> Conn, net.recv(conn) -> Str ("" once it's closed), net.send(conn, data). accept, connect, recv and send
 # also take timeout: seconds. net.port(listener) -> Int.
 fn net_call(var g: G, e: Node, handled: Bool) -> CT:
+  rg_mark_bad(&g)   # (pass regions: what it makes or keeps outlives the pass, rg_mark_bad)
   let name = e.kids[0].name
   if not handled and net_fails(name):
     err(g, e.line, "net." + name + "() can fail, so handle its error: net." + name + "(...)? passes it on, net." + name + "(...) else <default> replaces it, or match net." + name + "(...): with ok(v) and err(e) arms")
@@ -7135,6 +7186,7 @@ fn tls_call(var g: G, e: Node, name: Str, code: Str) -> CT:
 # ch.send(v) (moves v in; waits while the channel is full), ch.recv() -> T (can fail: closed, or timeout:
 # seconds passed), ch.close(), ch.share() -> another handle to the same channel.
 fn chan_method(var g: G, e: Node, handled: Bool) -> CT:
+  rg_mark_bad(&g)   # (pass regions: what it makes or keeps outlives the pass, rg_mark_bad)
   let name = e.kids[0].name
   if not handled and name == "recv":
     err(g, e.line, "recv() can fail (the channel is closed, or the timeout passed), so handle its error: ch.recv()? passes it on, ch.recv() else <default> replaces it, or match ch.recv(): with ok(v) and err(e) arms")
@@ -7198,6 +7250,7 @@ fn b_memo(var g: G, e: Node, expect0: Str) -> CT:
 # while it's computed waits for it), then frozen, as a Shared value every task reads. m.share(): another
 # handle to the same Memo; m.len(): how many values it has.
 fn memo_method(var g: G, e: Node) -> CT:
+  rg_mark_bad(&g)   # (pass regions: what it makes or keeps outlives the pass, rg_mark_bad)
   let name = e.kids[0].name
   let ce = e.kids[0].kids[0]
   if any_named(e): err(g, e.line, "." + name + "() takes positional arguments")
@@ -7254,6 +7307,7 @@ fn smap_key(g: G, kb: Bw, key: Str) -> Str:
 # may not be seen). m.add(key, value): adds value unless key has one, and returns the value key has
 # (value, or what another thread added first). m.len(), m.share(): its size, another handle to it.
 fn smap_method(var g: G, e: Node) -> CT:
+  rg_mark_bad(&g)   # (pass regions: what it makes or keeps outlives the pass, rg_mark_bad)
   let name = e.kids[0].name
   let ce = e.kids[0].kids[0]
   if any_named(e): err(g, e.line, "." + name + "() takes positional arguments")
@@ -7754,6 +7808,7 @@ fn call_user(var g: G, e: Node, name: Str, allow_throw: Bool) -> CT:
   return call_user_or_spawn(&g, e, name, allow_throw, 0)
 
 fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_line: Int) -> CT:
+  rg_note_call(&g, name)
   let params = copy_params(g.fns[name].params)
   var ret = g.fns[name].ret + ""
   if g.fns[name].fails:
@@ -8068,6 +8123,8 @@ fn b_decode(var g: G, e: Node) -> CT:
   return bw_end(&g, a, b, "({{ " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_" + n + "(&(" + b.code + "), &" + r + ".val, &" + r + ".err); " + r + "; }})", rt)
 
 fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
+  # (shared with tasks: pass regions pause for these, rg_mark_bad)
+  if n == "share" or n == "chan" or n == "memo" or n == "shared_map": rg_mark_bad(&g)
   if n == "share": return b_share(&g, e, expect)
   if n == "print": return b_print(&g, e)
   if n == "chan": return b_chan(&g, e, expect)
@@ -9150,6 +9207,10 @@ fn mentions_except(e: Node, skip: Int, name: Str) -> Bool:
 
 # Runs a block whose scope the caller has already pushed (after declaring any bindings in it).
 fn run_block(var g: G, b: Node) -> Bool:
+  # (a pass of a loop with a region, rg_prep: it starts here, and its hidden local's drop ends it)
+  let rk0 = g.rg_k
+  let rv0 = g.rg_v0
+  if b.id in g.rg_body and g.rg_k < 0 and not g.spec: rg_begin(&g, g.rg_body[b.id], b.line)
   let div = stmts(&g, b)
   if not div:
     let si = g.scopes.len - 1
@@ -9165,6 +9226,8 @@ fn run_block(var g: G, b: Node) -> Bool:
   while u >= 0:
     g.vars[sc.unfreeze[u]].frozen.pop()
     u -= 1
+  g.rg_k = rk0
+  g.rg_v0 = rv0
   return div
 
 fn block(var g: G, b: Node, loop: Bool) -> Bool:
@@ -9607,8 +9670,11 @@ fn stmts(var g: G, b: Node) -> Bool:
     elif not g.par_on: emit(&g, "VU_AT_TOP({st.line});")
     if g.ph_pre.len > 0 and st.id in g.ph_pre and not g.par_on: emit(&g, g.ph_pre[st.id] + "")
     if g.gpf_pre.len > 0 and st.id in g.gpf_pre: emit(&g, g.gpf_pre[st.id] + "")
-    hoist_tries(&g, st)
-    div = stmt(&g, st)
+    # (in a pass with a region, the hoisted ?s are part of the statement: rg_stmt)
+    if g.rg_k >= 0: div = rg_stmt(&g, st, true)
+    else:
+      hoist_tries(&g, st)
+      div = stmt(&g, st)
     if g.pf_lets.len > 0 and st.id in g.pf_lets:
       let spec = g.pf_lets[st.id] + ""
       emit_prefetch(&g, spec)
@@ -9874,15 +9940,24 @@ fn pm_why(var g: G, n: Node) -> Str:
   return w
 
 fn stmt(var g: G, n: Node) -> Bool:
+  # (a statement of a pass with a region: rg_stmt)
+  if g.rg_k >= 0 and n.k != "break" and n.k != "continue": return rg_stmt(&g, n, false)
+  return stmt0(&g, n)
+
+fn stmt0(var g: G, n: Node) -> Bool:
   let k = n.k
   if g.nl_n > 0 and n.id != g.nl_cur and (k == "range" or k == "each" or k == "while" or (k == "if" and n.op == "unordered")):
     let vs = nl_loop_vars(g, n)
     if vs.len > 0:
       # (the loop's spares before its copies, which share them: as for lix_loop below)
       var sp: [Int] = []
-      if k != "if": sp = spare_prep(&g, n)
+      var rb = -1
+      if k != "if":
+        sp = spare_prep(&g, n)
+        rb = rg_prep(&g, n)
       let dv = nl_versions(&g, n, vs)
       for id in sp: g.spare_lets.remove(id)
+      if rb >= 0: g.rg_body.remove(rb)
       return dv
   if k == "let": return s_let(&g, n)
   if k == "exprstmt": return s_exprstmt(&g, n)
@@ -9902,10 +9977,13 @@ fn stmt(var g: G, n: Node) -> Bool:
     # (buffers kept between passes, declared before the loop and any copies of it: spare_prep. Its
     # lets keep their spares when a copy of the loop comes back here: lix_loop's two copies share them)
     let spares = spare_prep(&g, n)
+    # (a region for its passes, rg_prep, declared before it and any copies of it as the spares are)
+    let rb = rg_prep(&g, n)
     # (a list it searches and doesn't change: an index, lix_loop)
     let lr = lix_loop(&g, n)
     if lr > 0:
       for id in spares: g.spare_lets.remove(id)
+      if rb >= 0: g.rg_body.remove(rb)
       return lr == 2
     # (pure calls computed once: ph_enter)
     var ph: [Int] = []
@@ -9925,6 +10003,7 @@ fn stmt(var g: G, n: Node) -> Bool:
     if ph.len > 0: ph_leave(&g, n, ph)
     if wrap: close(&g)
     for id in spares: g.spare_lets.remove(id)
+    if rb >= 0: g.rg_body.remove(rb)
     return d
   if k == "match": return s_match(&g, n)
   if k == "select": return s_select(&g, n)
@@ -10186,6 +10265,7 @@ fn match_result(var g: G, n: Node) -> Bool:
 # part), then runs that arm's block. A send arm's value moves only if that arm runs: a variable stays
 # in the others; any other expression is computed first and freed if it isn't sent.
 fn s_select(var g: G, n: Node) -> Bool:
+  rg_mark_bad(&g)
   let usage = "a select arm is  let v = ch.recv():  ch.send(value):  ch.closed():  net.readable(conn):  or  timeout seconds:"
   if n.kids.len == 0: err(g, n.line, "a select needs at least one arm: " + usage)
   g.uses_tasks = true
@@ -10486,6 +10566,457 @@ fn spare_let(var g: G, n: Node, ty: Str) -> Bool:
   spare_note(&g, n)
   return true
 
+# ---- pass regions
+# A loop whose passes make values that all die by the end of the pass runs each pass with a region on
+# (vu_rg in the runtime): the buffers made in the pass, by its code and by the functions it calls,
+# are carved in order from the region's chunks, frees in it cost a range test, and the pass's end
+# gives everything back at once. Which values qualify is decided statement by statement as the pass
+# is generated (rg_stmt): a statement that writes something made before the pass (a variable, an
+# element or field of one, a var parameter; not a plain value such as an Int), returns or fails with
+# a value, spawns, or does something a region can't see the end of (the network, files, a channel, a
+# function value or interface, C, a value shared with tasks: rg_bad) runs with the region paused, so
+# what it makes is ordinary memory; so does one that calls a function of the program that does any
+# of that or calls one that does (rg_unclean, decided once every function is generated). A statement
+# that pauses must not hand a value made in the pass to what it writes: the pass's values may appear
+# in it only where they're lent (rg_bok); its Strs are copied there rather than moved (move_place).
+# If any statement breaks that rule the loop gets no region at all (VU_RON_<k> is 0), so a doubt
+# costs only the speed. Everything else about the values is unchanged: they're freed as before (a
+# free of a region's buffer does nothing), so a value made with the region paused, or too big for
+# it, is freed as always. The region's holder is a hidden local before the loop (its drop gives the
+# first chunk back), and the pass's start declares a hidden local whose drop is the pass's end
+# (vu_rg_leave), so continue, break, return and fail end the pass like any other value's drop.
+
+# The built-in methods that only read the value they're called on (and their arguments) and return a
+# plain value or a new one.
+fn rg_read_method(m: Str) -> Bool:
+  return has_str(["len", "find", "count", "contains", "startswith", "endswith", "upper", "lower", "replace", "join", "hex", "is_alpha", "is_digit", "is_space", "is_alnum", "is_upper", "is_lower", "is_decimal", "char_count", "is_utf8", "read_le", "read_be"], m)
+
+# The built-in methods that change the list they're called on without taking anything out of it.
+fn rg_keep_method(m: Str) -> Bool:
+  return has_str(["push", "reserve", "sort", "truncate", "swap", "copy_within", "sift_up", "sift_down"], m)
+
+# Whether method m called on a value may change it: a built-in that does, or the program's function
+# whose first parameter is var or own (or one not known here).
+fn rg_mut_method(g: G, m: Str) -> Bool:
+  let mk = g.prefix + m
+  if mk in g.fns: return rg_first_mut(g.fns[mk].params)
+  if m in g.fns: return rg_first_mut(g.fns[m].params)
+  return has_str(["push", "pop", "truncate", "reserve", "sort", "swap", "copy_within", "sift_up", "sift_down", "take_str", "remove", "send", "recv", "close", "add", "insert", "clear", "extend", "unique"], m)
+
+fn rg_first_mut(ps: [Param]) -> Bool:
+  return ps.len == 0 or ps[0].is_var or ps[0].is_own
+
+# A variable of the pass (declared in it, after its region's start) that may hold its memory.
+fn rg_watched(g: G, v: Int) -> Bool:
+  if g.rg_k < 0 or v < g.rg_v0 or v in g.rg_norm: return false
+  return not is_copy(g, g.vars[v].ty)
+
+# Whether writing through variable v writes something that outlives the pass: v was declared before
+# the pass, or may point into such a value (a for/if/match binding, a view, a parameter).
+fn rg_outside(g: G, v: Int) -> Bool:
+  if is_copy(g, g.vars[v].ty): return false
+  if v < g.rg_v0: return true
+  let kd = g.vars[v].kind
+  return kd != "local"
+
+# The variable a place expression is part of (-1 if it isn't a place).
+fn rg_root(g: G, e: Node) -> Int:
+  if e.k == "name": return lookup(g, e.name)
+  if (e.k == "field" or e.k == "index" or e.k == "slice") and e.kids.len > 0: return rg_root(g, e.kids[0])
+  return -1
+
+# Does e change something that outlives the pass: an &argument of it, or a method that isn't a
+# reader called on it?
+fn rg_writes(g: G, e: Node) -> Bool:
+  if e.k == "ref" and e.kids.len > 0:
+    let r = rg_root(g, e.kids[0])
+    if r < 0 or rg_outside(g, r): return true
+  if e.k == "call" and e.kids[0].k == "field" and e.kids[0].kids.len > 0 and rg_mut_method(g, e.kids[0].name):
+    let r = rg_root(g, e.kids[0].kids[0])
+    if r >= 0 and rg_outside(g, r): return true
+  for k in e.kids:
+    if rg_writes(g, k): return true
+  return false
+
+# rg_writes, and assignments, anywhere in statement n: a name not declared yet is one the statement
+# declares (names can't be redeclared in a function).
+fn rg_deep_writes(g: G, n: Node) -> Bool:
+  if n.k == "assign" and n.kids.len > 0:
+    let r = rg_root(g, n.kids[0])
+    if r >= 0 and rg_outside(g, r): return true
+  if n.k == "ref" and n.kids.len > 0:
+    let r = rg_root(g, n.kids[0])
+    if r >= 0 and rg_outside(g, r): return true
+  if n.k == "call" and n.kids[0].k == "field" and n.kids[0].kids.len > 0 and rg_mut_method(g, n.kids[0].name):
+    let r = rg_root(g, n.kids[0].kids[0])
+    if r >= 0 and rg_outside(g, r): return true
+  if n.k == "fail" or n.k == "spawn": return true
+  if n.k == "return" and n.kids.len > 0 and not is_copy(g, g.ret): return true
+  for x in n.kids:
+    if rg_deep_writes(g, x): return true
+  return false
+
+fn rg_has_kind(e: Node, k: Str) -> Bool:
+  if e.k == k: return true
+  for x in e.kids:
+    if rg_has_kind(x, k): return true
+  return false
+
+# Does every variable of the pass that e names appear only where it's lent (ok: e itself is such a
+# place)? A use that could move it, or take something out of it, answers false; a Str in a statement
+# that writes outside the pass (outer) is copied there instead of moved (move_place), so it's fine.
+fn rg_bok(g: G, e: Node, ok: Bool, outer: Bool) -> Bool:
+  let k = e.k
+  if k == "name":
+    let v = lookup(g, e.name)
+    if v < 0 or ok or not rg_watched(g, v): return true
+    # (a Str that isn't a local, a view or a binding, is always copied where it's kept)
+    return outer and g.vars[v].ty == "Str"
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or k == "ref": return rg_none(g, e)
+  if k == "call":
+    let c = e.kids[0]
+    var aok = false
+    if c.k == "field":
+      let m = c.name
+      let mk = g.prefix + m
+      if mk in g.fns:
+        # (x.f(...) with f the program's: its first parameter borrowed, and the rest as below)
+        let ps = g.fns[mk].params
+        if ps.len == 0 or ps[0].is_own or ps[0].is_var:
+          if not rg_none(g, c.kids[0]): return false
+        elif not rg_bok(g, c.kids[0], true, outer): return false
+        for i in 1..e.kids.len:
+          let a = e.kids[i]
+          let pok = i < ps.len and not ps[i].is_own and not ps[i].is_var
+          if a.kids.len > 0 and not rg_bok(g, a.kids[0], pok, outer): return false
+        return true
+      let rv = rg_root(g, c.kids[0])
+      if rg_read_method(m) or (rv >= 0 and tkind(g, g.vars[rv].ty) == "cap"): aok = true
+      elif not rg_keep_method(m):
+        if not rg_none(g, c.kids[0]): return false
+      if (rg_read_method(m) or rg_keep_method(m)) and not rg_bok(g, c.kids[0], true, outer): return false
+    elif c.k == "name":
+      let fk = g.prefix + c.name
+      if fk in g.fns and lookup(g, c.name) < 0:
+        let ps = g.fns[fk].params
+        for i in 1..e.kids.len:
+          let a = e.kids[i]
+          let pok = i - 1 < ps.len and not ps[i - 1].is_own and not ps[i - 1].is_var
+          if a.kids.len > 0 and not rg_bok(g, a.kids[0], pok, outer): return false
+        return true
+      if has_str(["print", "eprint", "len", "str", "int", "float", "ord", "chr", "abs", "min", "max", "byte", "write", "assert", "panic", "sha256", "sha1", "hmac_sha256", "b64encode", "b64decode", "from_hex", "to_json", "from_json"], c.name): aok = true
+    elif not rg_bok(g, c, false, outer): return false
+    for i in 1..e.kids.len:
+      let a = e.kids[i]
+      if a.kids.len > 0 and not rg_bok(g, a.kids[0], aok, outer): return false
+    return true
+  var kok = false
+  if k == "field" or k == "index" or k == "slice" or k == "un" or k == "str" or k == "part": kok = true
+  if k == "bin" and e.op != "*" and e.op != "+": kok = true
+  if k == "bin" and e.op == "+" and plus_text(e): kok = true
+  for x in e.kids:
+    if not rg_bok(g, x, kok, outer): return false
+  return true
+
+# e names no variable of the pass that may hold its memory
+fn rg_none(g: G, e: Node) -> Bool:
+  if e.k == "name":
+    let v = lookup(g, e.name)
+    return v < 0 or not rg_watched(g, v)
+  for x in e.kids:
+    if not rg_none(g, x): return false
+  return true
+
+# The expressions of statement n that run as part of it (a loop's or if's body is statements of its own).
+fn rg_own(n: Node) -> [Node]:
+  var out: [Node] = []
+  let k = n.k
+  if k == "if":
+    var c = copy_node(n)
+    while true:
+      if c.kids.len > 0: out.push(copy_node(c.kids[0]))
+      if c.kids.len == 3 and c.kids[2].k == "if":
+        c = copy_node(c.kids[2])
+      else: break
+    return out
+  if k == "while" or k == "match":
+    if n.kids.len > 0: out.push(copy_node(n.kids[0]))
+    return out
+  if k == "range" or k == "each":
+    for i in 0..n.kids.len - 1: out.push(copy_node(n.kids[i]))
+    return out
+  if k == "block": return out
+  for x in n.kids: out.push(copy_node(x))
+  return out
+
+# What statement n of a pass does, from its syntax (before it's generated): it writes outside the
+# pass (outer), must pause whatever it calls (uncond), and could hand the pass's values to what
+# outlives it (viol).
+fn rg_syn(g: G, n: Node, var st: RgSt):
+  let k = n.k
+  let own = rg_own(n)
+  if k == "assign":
+    let r = rg_root(g, n.kids[0])
+    if r < 0 or rg_outside(g, r): st.outer = true
+  if k == "return" and n.kids.len > 0 and not is_copy(g, g.ret): st.outer = true
+  if k == "fail" or k == "spawn" or k == "select":
+    st.outer = true
+    st.uncond = true
+  for x in own:
+    if rg_writes(g, x): st.outer = true
+    if rg_has_kind(x, "try"): st.uncond = true
+  # (a loop's own code may change what its body changes, before or around the body's statements: a
+  # list its pushes fill is reserved before it, say; so a loop whose body writes outside the pass
+  # pauses whole)
+  if k == "while" or k == "range" or k == "each" or (k == "if" and n.op != ""):
+    if rg_deep_writes(g, n): st.outer = true
+  # (where the pass's values may appear: a let's value is the pass's own; so is an assignment's into
+  # the pass's own variable)
+  var ok = false
+  if k == "let" or k == "if" or k == "while" or k == "match" or k == "range" or k == "each": ok = true
+  if k == "assign": ok = not st.outer
+  for i in 0..own.len:
+    var xok = ok
+    if k == "assign" and i == 0:
+      # (the target: a map key written may be kept, and an index or field of it is read)
+      if not rg_target_ok(g, own[0], st.outer): st.viol = true
+      continue
+    if not rg_bok(g, own[i], xok, st.outer): st.viol = true
+
+fn rg_target_ok(g: G, t: Node, outer: Bool) -> Bool:
+  if t.k == "name": return true
+  if t.k == "index" and t.kids.len > 1:
+    return rg_target_ok(g, t.kids[0], outer) and rg_bok(g, t.kids[1], not outer, outer)
+  if (t.k == "field" or t.k == "slice") and t.kids.len > 0:
+    for i in 1..t.kids.len:
+      if not rg_bok(g, t.kids[i], true, outer): return false
+    return rg_target_ok(g, t.kids[0], outer)
+  return rg_bok(g, t, false, outer)
+
+# A function or the statement being made does something no region may be on for (rg_bad).
+fn rg_mark_bad(var g: G):
+  g.rg_bad[g.cur_fn] = true
+  if g.rg_sids.len > 0: g.rg_st[g.rg_sids[g.rg_sids.len - 1]].uncond = true
+
+# A call to function name of the program (for rg_unclean, and the statement's pause).
+fn rg_note_call(var g: G, name: Str):
+  if not (g.cur_fn in g.rg_calls): g.rg_calls[g.cur_fn] = []
+  g.rg_calls[g.cur_fn].push(name + "")
+  if name in g.extern_fns: g.rg_bad[g.cur_fn] = true
+  if g.rg_sids.len > 0: g.rg_st[g.rg_sids[g.rg_sids.len - 1]].calls.push(name + "")
+
+# One statement of a pass with a region: generated, then given its pause if it may need one.
+fn rg_stmt(var g: G, n: Node, hoist: Bool) -> Bool:
+  let sid = g.rg_st.len
+  var parent = -1
+  if g.rg_sids.len > 0: parent = g.rg_sids[g.rg_sids.len - 1]
+  var st = RgSt(g.rg_k, parent, n.line, [], false, false, false, false)
+  rg_syn(g, n, &st)
+  g.rg_st.push(st)
+  let k = g.rg_k
+  let mark = "/*vu_rgs{sid}*/"
+  let l0 = g.lines.len
+  var pad = ""
+  for i in 0..g.ind: pad += "    "
+  g.lines.push(pad + mark)
+  g.rg_sids.push(sid)
+  if hoist:
+    # (a ? inside the statement is a hidden let just before it, hoist_tries: made with the region
+    # paused, as the statement is, so it's ordinary memory)
+    let v0 = g.vars.len
+    hoist_tries(&g, n)
+    for v in v0..g.vars.len: g.rg_norm[v] = true
+  let d = stmt0(&g, n)
+  g.rg_sids.pop()
+  let su = g.rg_st[sid].uncond or g.rg_st[sid].outer
+  let pauses = su or g.rg_st[sid].calls.len > 0
+  # (the mark is where the statement's C starts; it stays only as the pause)
+  if l0 < g.lines.len and g.lines[l0].endswith(mark):
+    if pauses: g.lines[l0] = pad + "vu_rg *vu_rgs{sid} = (VU_RON_{k} && VU_RGS_{sid}) ? vu_rg_pause() : NULL;"
+    else: g.lines[l0] = ""
+  if pauses and not d: emit(&g, "if (vu_rgs{sid}) vu_rg_resume(vu_rgs{sid});")
+  # (a let made with the region paused, whatever it calls, holds ordinary memory: it may go anywhere)
+  if n.k == "let" and not n.flag and su:
+    let v = lookup(g, n.name)
+    if v >= g.rg_v0: g.rg_norm[v] = true
+  return d
+
+# Whether e makes something on the heap, by its syntax (calls: the program's functions it calls,
+# whose own answer is in g.rg_alloc). A let whose value takes the loop's spare (spare_kind) doesn't.
+fn rg_allocs(g: G, e: Node, var calls: [Str]) -> Bool:
+  let k = e.k
+  if k == "let" and spare_kind(e) != "" and e.kids.len == 1:
+    let x = e.kids[0]
+    if x.k == "str":
+      for p in x.kids:
+        if p.k == "part" and p.kids.len > 0 and rg_allocs(g, p.kids[0], &calls): return true
+      return false
+    if x.k == "list": return false
+  if k == "str":
+    for p in e.kids:
+      if p.k == "part": return true
+  if k == "list" or k == "map" or k == "lambda" or k == "fnstmt" or k == "spawn": return true
+  if k == "bin" and e.op == "+" and plus_text(e): return true
+  if k == "call":
+    let c = e.kids[0]
+    if c.k == "name":
+      let n = c.name
+      if n in g.structs: return not is_copy(g, n)
+      if n in g.variants: return not is_copy(g, g.variants[n])
+      if g.prefix + n in g.fns: calls.push(g.prefix + n)
+      elif n in g.fns: calls.push(n + "")
+      elif n in g.gfn_nodes: return true
+      elif has_str(["str", "bytes", "sorted", "to_json", "from_json", "chr", "b64encode", "b64decode", "from_hex", "args", "random_bytes"], n): return true
+    elif c.k == "field":
+      if has_str(["split", "upper", "lower", "replace", "join", "strip", "lstrip", "rstrip", "chars", "codes", "hex", "push", "take_str", "get"], c.name): return true
+      if g.prefix + c.name in g.fns: calls.push(g.prefix + c.name)
+      elif c.name in g.fns: calls.push(c.name + "")
+    else: return true
+  for x in e.kids:
+    if rg_allocs(g, x, &calls): return true
+  return false
+
+# Whether a loop's body makes something on the heap in a statement that won't pause its region:
+# one that writes a variable from before the loop (not a plain one), returns or fails pauses anyway.
+fn rg_pays(g: G, b: Node, var calls: [Str]) -> Bool:
+  for st in b.kids:
+    if rg_pays_st(g, st, &calls): return true
+  return false
+
+fn rg_pays_st(g: G, st: Node, var calls: [Str]) -> Bool:
+  let k = st.k
+  if k == "block": return rg_pays(g, st, &calls)
+  if k == "return" or k == "fail": return false
+  if k == "assign":
+    let r = rg_root(g, st.kids[0])
+    if r >= 0 and not is_copy(g, g.vars[r].ty): return false
+  if k == "exprstmt" and rg_pre_writes(g, st): return false
+  if k == "if" or k == "while" or k == "range" or k == "each" or k == "match" or k == "arm":
+    for x in st.kids:
+      if rg_pays_st(g, x, &calls): return true
+    return false
+  return rg_allocs(g, st, &calls)
+
+# (rg_writes before the loop's variables exist: any variable found is from before the loop)
+fn rg_pre_writes(g: G, e: Node) -> Bool:
+  if e.k == "ref" and e.kids.len > 0:
+    let r = rg_root(g, e.kids[0])
+    if r >= 0 and not is_copy(g, g.vars[r].ty): return true
+  if e.k == "call" and e.kids[0].k == "field" and e.kids[0].kids.len > 0 and rg_mut_method(g, e.kids[0].name):
+    let r = rg_root(g, e.kids[0].kids[0])
+    if r >= 0 and not is_copy(g, g.vars[r].ty): return true
+  for x in e.kids:
+    if rg_pre_writes(g, x): return true
+  return false
+
+# Which functions of the program may make something on the heap (by their syntax and what they call;
+# a generic one, or one without a body here, may): before any is generated.
+fn rg_alloc_scan(var g: G, items: [Node]):
+  var calls: {Str: [Str]} = {}
+  var found: {Str: Bool} = {}
+  for name, f in g.fns:
+    var cs: [Str] = []
+    var a = true
+    if f.item >= 0 and f.item < items.len and items[f.item].op != "extern":
+      a = rg_allocs(g, items[f.item], &cs)
+    found[name] = a
+    calls[name] = cs
+  var changed = true
+  while changed:
+    changed = false
+    for name, cs in calls:
+      if found[name]: continue
+      for c in cs:
+        if found.get(c, true):
+          found[name] = true
+          changed = true
+          break
+  swap(&found, &g.rg_alloc)
+
+# Before a loop is generated: a region for its passes when it may pay (its body makes something on
+# the heap) and nothing rules it out. Returns the body's id when this call prepared it (forgotten
+# once the loop is generated), else -1.
+fn rg_prep(var g: G, n: Node) -> Int:
+  if not g.rg_on or n.is_par or g.par_on or g.rg_k >= 0 or g.spec or g.lam_names.len > 0 or n.kids.len == 0: return -1
+  let body = n.kids[n.kids.len - 1]
+  if body.k != "block" or body.id in g.rg_body: return -1
+  if rg_has_kind(body, "lambda") or rg_has_kind(body, "fnstmt") or rg_has_kind(body, "spawn") or rg_has_kind(body, "select"): return -1
+  var calls: [Str] = []
+  var pays = rg_pays(g, body, &calls)
+  for c in calls:
+    if g.rg_alloc.get(c, true): pays = true
+  if not pays: return -1
+  let k = g.rg_n
+  g.rg_n += 1
+  let cname = tmp(&g)
+  let hv = new_var(&g, "$", "Str", cname, "local", true, false, n.line)
+  g.vars[hv].rgx = "drop"
+  order_push(&g, hv)
+  emit(&g, "vu_rg " + cname + " = {{0}};")
+  g.rg_hold.push(cname)
+  g.rg_lines.push(n.line)
+  g.rg_body[body.id] = k
+  return body.id
+
+# The start of a pass of a loop with a region (run_block): the hidden local whose drop ends it.
+fn rg_begin(var g: G, k: Int, line: Int):
+  let cname = g.rg_hold[k] + ""
+  let mv = new_var(&g, "$", "Str", cname, "local", true, false, line)
+  g.vars[mv].rgx = "leave{k}"
+  order_push(&g, mv)
+  emit(&g, "if (VU_RON_{k}) vu_rg_enter(&" + cname + ");")
+  g.rg_k = k
+  g.rg_v0 = g.vars.len
+
+# Once every function is generated: which functions might keep a value somewhere a region can't see
+# (rg_bad, or calling one that does, or one generated nowhere here), so which statements pause, and
+# which loops' regions stay on. Their #defines, for the C before the functions.
+fn rg_decide(var g: G) -> [Str]:
+  var out: [Str] = []
+  if g.rg_n == 0: return out
+  var uc: {Str: Bool} = {}
+  for name, cs in g.rg_calls: uc[name] = g.rg_bad.get(name, false) or name in g.extern_fns
+  var changed = true
+  while changed:
+    changed = false
+    for name, cs in g.rg_calls:
+      if uc[name]: continue
+      for c in cs:
+        if uc.get(c, true):
+          uc[name] = true
+          changed = true
+          break
+  var eff: [Bool] = []
+  var off: [Bool] = []
+  for i in 0..g.rg_n: off.push(false)
+  for i in 0..g.rg_st.len:
+    let s = g.rg_st[i]
+    var p = s.uncond or s.outer
+    for c in s.calls:
+      if uc.get(c, true): p = true
+    if g.rg_force: p = false
+    if s.calls.len > 0 or s.uncond or s.outer:
+      if p: out.push("#define VU_RGS_{i} 1")
+      else: out.push("#define VU_RGS_{i} 0")
+    var e = p
+    if s.parent >= 0 and s.parent < i and eff[s.parent]: e = true
+    eff.push(e)
+    if e and (s.viol or s.moves):
+      if g.rg_why and not off[s.k]:
+        var what = "moves a value of the pass while writing outside it"
+        if s.viol: what = "could hand a value of the pass to what outlives it"
+        eprint("vu: the loop on line {lnum(g.rg_lines[s.k])} has no region: line {lnum(s.line)} " + what + " (and pauses the region)")
+      off[s.k] = true
+  var any = false
+  for i in 0..g.rg_n:
+    let where = "   /* the loop on line {lnum(g.rg_lines[i])} */"
+    if off[i]: out.push("#define VU_RON_{i} 0" + where)
+    else:
+      out.push("#define VU_RON_{i} 1" + where)
+      any = true
+  g.rg_any = any
+  return out
+
 fn s_let(var g: G, n: Node) -> Bool:
   var ty = ""
   if n.ty != "": ty = resolve(&g, n.ty, n.line)
@@ -10770,6 +11301,7 @@ fn slice_let(var g: G, n: Node) -> Bool:
 # spawn f(args): run f as a new task. The arguments move into it, so every parameter that isn't plain
 # data or a capability is 'own'; f can't fail and returns nothing.
 fn s_spawn(var g: G, n: Node) -> Bool:
+  rg_mark_bad(&g)
   let e = n.kids[0]
   if e.k == "call" and e.kids[0].k == "name": not_shadowed(g, e)
   if e.k == "call" and e.kids[0].k == "name" and lookup(g, e.kids[0].name) >= 0:
@@ -16797,6 +17329,9 @@ fn ph_gen(var g: G, e: Node, expect: Str) -> GR:
   if r.ty != rt: return GR(r.code, r.ty, no_place())
   var fill = sl[0] + " = 1;"
   if g.spec and g.spec_flag != "": fill = sl[0] + " = !*(" + g.spec_flag + ");"
+  if g.rg_k >= 0 and not is_copy(g, rt):
+    # (in a pass with a region: the slot outlives the pass, so its value is made with the region paused)
+    return GR("({{ if (__builtin_expect(!" + sl[0] + ", 0)) {{ vu_rg *vu_phs = VU_RON_{g.rg_k} ? vu_rg_pause() : NULL; " + sl[1] + " = " + r.code + "; if (vu_phs) vu_rg_resume(vu_phs); " + fill + " }} " + sl[1] + "; }})", rt, no_place())
   return GR("({{ if (__builtin_expect(!" + sl[0] + ", 0)) {{ " + sl[1] + " = " + r.code + "; " + fill + " }} " + sl[1] + "; }})", rt, no_place())
 # ============================================================================ struct-of-arrays lists
 #
@@ -18620,8 +19155,9 @@ fn export_code(g: G, name: Str) -> [Str]:
   w.push("    jmp_buf vu_jb;")
   w.push("    jmp_buf *volatile vu_saved = vu_lib_jmp;")
   w.push("    vu_frame *volatile vu_top0 = vu_top;")
+  w.push("    vu_rg *volatile vu_rg0 = vu_sp.rg;")
   w.push("    if (setjmp(vu_jb)) {{")
-  w.push("        vu_lib_jmp = vu_saved; vu_top = vu_top0;")
+  w.push("        vu_lib_jmp = vu_saved; vu_top = vu_top0; vu_rg_set(vu_rg0);   /* (a pass region the panic left: off) */")
   w.push("        if (vu_err) *vu_err = vu_lib_msg; else free(vu_lib_msg);")
   w.push("        vu_lib_msg = NULL;")
   if big: w.push("        if (vu_out_len) *vu_out_len = 0;")
@@ -18711,6 +19247,11 @@ fn gen_fn(var g: G, items: [Node], name: Str):
   gen_fn_node(&g, items[ii], name)
 
 fn gen_fn_node(var g: G, node: Node, name: Str):
+  # (pass regions: what this function calls and does, rg_unclean)
+  g.cur_fn = name + ""
+  if not (name in g.rg_calls): g.rg_calls[name] = []
+  g.rg_k = -1
+  g.rg_sids = []
   g.tmpn = 0   # (temporaries are numbered within a function, so a change to one leaves the others' C as it was)
   let params = copy_params(g.fns[name].params)
   let ret = g.fns[name].ret
@@ -19738,6 +20279,7 @@ fn unbox_calls(s: Str, pat: Str, rep: Str) -> Str:
 
 fn build(var g: G, items: [Node]) -> Str:
   thread_scan(&g, items)
+  rg_alloc_scan(&g, items)
   let consts = gen_consts(&g, items)
   vf_prepare(&g, items)
   chase_prepare(&g, items)
@@ -19775,9 +20317,13 @@ fn build(var g: G, items: [Node]) -> Str:
   gen_tried_copies(&g, items, &vi)
   check_grants(g, items)
   if g.memo != "": memo_pass(&g, items)
+  # (pass regions: which stay on, which statements pause; VU_RG turns the runtime's side on)
+  let rg_defs = rg_decide(&g)
   var out: [Str] = []
   if g.uses_tasks: out.push("#define VU_MT 1   /* tasks run on several threads */")
+  if g.rg_any: out.push("#define VU_RG 1   /* some loop's passes have a region (rg_prep) */")
   out.push(rt_runtime())
+  for d in rg_defs: out.push(d)
   if g.uses_case: out.push(rt_case())
   if g.uses_norm: out.push(rt_norm())
   if g.uses_crypto: out.push(rt_crypto())
@@ -20087,17 +20633,18 @@ fn build(var g: G, items: [Node]) -> Str:
       # (a buffer kept between a loop's passes, spare_prep: taken by the next pass's value, given back by
       # its drop, which frees it instead when it's past VU_SPARE_MAX bytes and less than a quarter full)
       let lt = ct(g, t)
-      out.push("static inline " + lt + " vu_spare_take_" + m + "(" + lt + " *s) {{ " + lt + " r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }}")
+      # (in a pass with a region: an ordinary first buffer, for the spare to keep: see vu_spare_take_str)
+      out.push("static inline " + lt + " vu_spare_take_" + m + "(" + lt + " *s) {{ " + lt + " r = *s; s->data = NULL; s->len = 0; s->cap = 0; if (VU_RG_ON && !r.data && vu_lp.rg) {{ r.cap = sizeof(" + ec + ") >= 4 ? 4 : (int64_t)(16 / (sizeof(" + ec + ") ? sizeof(" + ec + ") : 1)); r.data = (" + ec + " *)vu_lalloc_n((size_t)r.cap * sizeof(" + ec + ")); }} return r; }}")
       var sp_items = ""
       if not is_copy(g, et): sp_items = "vu_dropitems_" + m + "(x->data, x->len); "
-      let put = "static inline void vu_spare_put_" + m + "(" + lt + " *s, " + lt + " *x) {{ if (!x->data) return; " + sp_items + "size_t b = (size_t)x->cap * sizeof(" + ec + "); if (!s->data && (b <= VU_SPARE_MAX || (size_t)x->len * sizeof(" + ec + ") >= b / 4)) {{ s->data = x->data; s->len = 0; s->cap = x->cap; return; }} vu_lfree(x->data, b); }}"
+      let put = "static inline void vu_spare_put_" + m + "(" + lt + " *s, " + lt + " *x) {{ if (!x->data) return; " + sp_items + "size_t b = (size_t)x->cap * sizeof(" + ec + "); if (!s->data && !vu_rg_in(x->data) && (b <= VU_SPARE_MAX || (size_t)x->len * sizeof(" + ec + ") >= b / 4)) {{ s->data = x->data; s->len = 0; s->cap = x->cap; return; }} vu_lfree(x->data, b); }}"
       if is_copy(g, et):
         out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ vu_lfree(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}")
         out.push(put)
         continue
       out.push("static void vu_dropitems_" + m + "(" + ec + " *d, int64_t n) {{ for (int64_t i = 0; i < n; i++) " + drop_code(g, et, "d[i]") + " }}")
       out.push(put)
-      out.push("static void vu_freeitems_" + m + "(void *v, int64_t n) {{ vu_dropitems_" + m + "((" + ec + " *)v, n); free(v); }}")
+      out.push("static void vu_freeitems_" + m + "(void *v, int64_t n) {{ vu_dropitems_" + m + "((" + ec + " *)v, n); vu_free(v); }}")
       out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfree(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len); }}")
   for en in g.err_enums: out.push(etext(g, en))
   for jc in json_code(&g): out.push(jc)
@@ -20611,7 +21158,7 @@ fn copy_names(m: {Str: Str}) -> {Str: Str}:
 # links: the libraries extern blocks need; has_ext: whether the program has extern blocks at all.
 # versions: loops may be generated in several copies (see "loop versioning" in c4_stmt.vu, and
 # c4c_tile.vu's nests); off with VU_NO_VERSIONING=1, which tests use to compare the two.
-fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str, par_omp: Bool, memo: Str, pm_off: Bool, nl_on: Bool) -> Str:
+fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str, par_omp: Bool, memo: Str, pm_off: Bool, nl_on: Bool, rg_mode: Str) -> Str:
   # Panic locations pack the line into 24 bits (the file into the rest).
   # (a final newline doesn't start another line)
   var nlines = ctx.lines.len
@@ -20632,6 +21179,9 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   g.par_omp = par_omp
   g.pm_off = pm_off
   g.nl_on = nl_on
+  g.rg_on = rg_mode != "0"
+  g.rg_force = rg_mode == "force"
+  g.rg_why = rg_mode == "why"
   memo_setup(&g, memo)
   autopar_info(&g, items)
   collect(&g, items)
@@ -21273,6 +21823,8 @@ fn memo_pass(var g: G, items: [Node]):
   for name, why in mw:
     if why == "" and (train or name in g.memo_picks): names.push(name + "")
   names.sort()
+  for name in names:
+    g.rg_bad[name] = true   # (its cache keeps what it returns: pass regions pause for it)
   for name in names:
     var si = -1
     for i in 0..g.sigs.len:
@@ -22398,7 +22950,7 @@ fn main(fs: Fs, os: Os):
   if checks: report = "on"
   if index: report = "index"
   if caps: report = "caps"
-  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, os.env("VU_NO_VERSIONING") != "1", &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1", memo, os.env("VU_PARMAP") == "off", os.env("VU_NL") != "0")
+  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, os.env("VU_NO_VERSIONING") != "1", &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1", memo, os.env("VU_PARMAP") == "off", os.env("VU_NL") != "0", os.env("VU_RG"))
   let t1 = os.clock()
   if cmd == "check":
     # Every error comes from the front end, so stopping here gives the full answer without gcc.
@@ -24232,6 +24784,7 @@ fn rt_runtime() -> Str:
   s += "#include <sys/resource.h>\n"
   s += "#include <spawn.h>\n"
   s += "#include <sys/wait.h>\n"
+  s += "#include <sys/mman.h>\n"
   s += "#endif\n"
   s += "#include <dirent.h>\n"
   s += "#include <sys/stat.h>\n"
@@ -25035,6 +25588,82 @@ fn rt_runtime() -> Str:
   s += "#define VU_POISON(p, n) ((void)0)\n"
   s += "#define VU_UNPOISON(p, n) ((void)0)\n"
   s += "#endif\n"
+  s += "/* ---- Pass regions (rg_prep in c4_stmt.vu; CHANGELOG \"Pass regions\").\n"
+  s += "   A loop whose passes make values that all die by the end of the pass (none is stored anywhere that\n"
+  s += "   outlives the pass, returned, sent or kept by a task) runs each pass with a region on: the Str,\n"
+  s += "   list, map, interface and closure buffers made during the pass, by its code and by the functions it\n"
+  s += "   calls, are carved in order from 64 KB chunks, a free inside the region costs only a range test, and\n"
+  s += "   the end of the pass gives everything back at once by resetting the region. A statement of the pass\n"
+  s += "   that writes something outside it, or calls a function that might keep a value somewhere (tasks,\n"
+  s += "   channels, the network, files, an unknown function), runs with the region paused, so what it makes\n"
+  s += "   is ordinary memory. Chunks come from one range of address space reserved at the first use, so\n"
+  s += "   \"is this a region's buffer\" is one subtraction and compare, made by every free and realloc of a\n"
+  s += "   buffer (vu_rg_in), which therefore never hands a region's buffer to free() or realloc(). Buffers\n"
+  s += "   larger than VU_RG_BIG, and any when the range is used up, are ordinary memory. Each region belongs\n"
+  s += "   to the task (or thread) running the loop: a task switch saves and clears the thread's region and\n"
+  s += "   restores it when the task runs again (vu_switch_to). Under AddressSanitizer a reset region is\n"
+  s += "   poisoned, so a value that escaped its pass is reported where it's used, and so is a freed buffer\n"
+  s += "   in a pass. */\n"
+  s += "#if defined(VU_RG) && (defined(__wasi__) || defined(VU_NO_RG))\n"
+  s += "#undef VU_RG\n"
+  s += "#endif\n"
+  s += "/* (VU_RG_ASAN: built with AddressSanitizer; clang says so through __has_feature) */\n"
+  s += "#if defined(__SANITIZE_ADDRESS__)\n"
+  s += "#define VU_RG_ASAN 1\n"
+  s += "#elif defined(__has_feature)\n"
+  s += "#if __has_feature(address_sanitizer)\n"
+  s += "#define VU_RG_ASAN 1\n"
+  s += "#endif\n"
+  s += "#endif\n"
+  s += "#if defined(VU_RG_ASAN) && defined(VU_RG)\n"
+  s += "#include <sanitizer/asan_interface.h>\n"
+  s += "#include <sanitizer/lsan_interface.h>\n"
+  s += "#define VU_RG_POISON(p, n) ASAN_POISON_MEMORY_REGION((p), (n))\n"
+  s += "#define VU_RG_UNPOISON(p, n) ASAN_UNPOISON_MEMORY_REGION((p), (n))\n"
+  s += "#else\n"
+  s += "#define VU_RG_POISON(p, n) ((void)0)\n"
+  s += "#define VU_RG_UNPOISON(p, n) ((void)0)\n"
+  s += "#endif\n"
+  s += "#define VU_RG_CHUNK ((size_t)1 << 16)\n"
+  s += "#define VU_RG_HDR ((size_t)16)\n"
+  s += "#ifndef VU_RG_BIG\n"
+  s += "#define VU_RG_BIG ((size_t)1 << 14)\n"
+  s += "#endif\n"
+  s += "#define VU_RG_SPAN ((uintptr_t)1 << 34)\n"
+  s += "#ifdef VU_RG_ASAN\n"
+  s += "#define VU_RG_RZ ((size_t)16)   /* (a poisoned gap after each buffer: an overrun into the next is reported) */\n"
+  s += "#else\n"
+  s += "#define VU_RG_RZ ((size_t)0)\n"
+  s += "#endif\n"
+  s += "/* A loop's region (declared before the loop, given back with the block around it): cur..end is\n"
+  s += "   where the next buffer goes; first is the chunk each pass starts in (kept between passes); more, the\n"
+  s += "   chunks a pass needed past it (given back at the pass's end); prev, the region that was on before\n"
+  s += "   this pass (an enclosing loop's, or a calling function's). */\n"
+  s += "typedef struct vu_rg {{ char *cur, *end, *first, *more; struct vu_rg *prev; }} vu_rg;\n"
+  s += "/* (the reserved range; before the first region it's a range no pointer is in: p - base wraps) */\n"
+  s += "VU_G uintptr_t vu_rg_base VU_GI((uintptr_t)0 - VU_RG_SPAN);\n"
+  s += "VU_G uintptr_t vu_rg_top;            /* chunks carved from the range so far, in bytes */\n"
+  s += "VU_G void *vu_rg_pool;               /* chunks given back, linked through their first word */\n"
+  s += "VU_G void *vu_rg_pool_tail;          /* (its last, under AddressSanitizer) */\n"
+  s += "#ifdef VU_RG_ASAN\n"
+  s += "#define VU_RG_QUAR 256\n"
+  s += "#else\n"
+  s += "#define VU_RG_QUAR 0\n"
+  s += "#endif\n"
+  s += "VU_G int64_t vu_rg_npool;\n"
+  s += "VU_G pthread_mutex_t vu_rg_lock VU_GI(PTHREAD_MUTEX_INITIALIZER);\n"
+  s += "#ifdef VU_RG\n"
+  s += "#define VU_RG_ON 1\n"
+  s += "#else\n"
+  s += "#define VU_RG_ON 0\n"
+  s += "#endif\n"
+  s += "#ifdef VU_RG\n"
+  s += "static inline bool vu_rg_in(const void *p) {{ return (uintptr_t)p - vu_rg_base < VU_RG_SPAN; }}\n"
+  s += "#else\n"
+  s += "static inline bool vu_rg_in(const void *p) {{ (void)p; return false; }}\n"
+  s += "#endif\n"
+  s += "/* free() for a buffer that may be a region's (a deferred drop's, an error path's) */\n"
+  s += "static inline void vu_free(void *p) {{ if (!vu_rg_in(p)) free(p); }}\n"
   s += "/* Each thread carves tree nodes from its own blocks and keeps its own free lists, so no locking is needed. */\n"
   s += "VU_G VU_TL char *vu_cur, *vu_end;\n"
   s += "VU_G VU_TL void *vu_rspare;   /* regions' chunks no region uses (see vu_rgn below): carved here first */\n"
@@ -25082,16 +25711,130 @@ fn rt_runtime() -> Str:
   s += "#endif\n"
   s += "/* (one thread-local: on macOS each thread-local's address is a call to _tlv_get_addr, so the lists\n"
   s += "   and their counts are found with one per allocation or free, not two) */\n"
-  s += "typedef struct {{ void *free[5]; int32_t num[5]; }} vu_spool;\n"
+  s += "/* A chunk for a region (NULL when the reserved range can't be had or is used up): from the chunks\n"
+  s += "   given back, else the next one carved from the range. */\n"
+  s += "__attribute__((noinline)) static char *vu_rg_chunk(void) {{\n"
+  s += "#ifdef VU_RG\n"
+  s += "    pthread_mutex_lock(&vu_rg_lock);\n"
+  s += "    char *c = (char *)vu_rg_pool;\n"
+  s += "#ifdef VU_RG_ASAN\n"
+  s += "    if (vu_rg_npool < VU_RG_QUAR) c = NULL;   /* (a chunk given back waits poisoned: see vu_rg_unchunk) */\n"
+  s += "#endif\n"
+  s += "    if (c) {{\n"
+  s += "        memcpy(&vu_rg_pool, c, sizeof(void *));\n"
+  s += "        if (!vu_rg_pool) vu_rg_pool_tail = NULL;\n"
+  s += "        vu_rg_npool--;\n"
+  s += "        pthread_mutex_unlock(&vu_rg_lock);\n"
+  s += "        return c;\n"
+  s += "    }}\n"
+  s += "    if (vu_rg_base == (uintptr_t)0 - VU_RG_SPAN) {{\n"
+  s += "        void *m = mmap(NULL, VU_RG_SPAN, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);\n"
+  s += "        if (m == MAP_FAILED) {{ vu_rg_top = VU_RG_SPAN; vu_rg_base = 0; m = NULL; }}   /* (none: every region carves nothing) */\n"
+  s += "        else __atomic_store_n(&vu_rg_base, (uintptr_t)m, __ATOMIC_RELEASE);\n"
+  s += "    }}\n"
+  s += "    c = NULL;\n"
+  s += "    if (vu_rg_top + VU_RG_CHUNK <= VU_RG_SPAN) {{\n"
+  s += "        char *at = (char *)(vu_rg_base + vu_rg_top);\n"
+  s += "        if (mprotect(at, VU_RG_CHUNK, PROT_READ | PROT_WRITE) == 0) {{\n"
+  s += "            vu_rg_top += VU_RG_CHUNK;\n"
+  s += "            c = at;\n"
+  s += "#if defined(VU_RG_ASAN) && defined(__linux__)\n"
+  s += "            __lsan_register_root_region(c, VU_RG_CHUNK);   /* (what a live region holds points to ordinary memory too) */\n"
+  s += "#endif\n"
+  s += "            VU_RG_POISON(c + VU_RG_HDR, VU_RG_CHUNK - VU_RG_HDR);\n"
+  s += "        }}\n"
+  s += "    }}\n"
+  s += "    pthread_mutex_unlock(&vu_rg_lock);\n"
+  s += "    return c;\n"
+  s += "#else\n"
+  s += "    return NULL;\n"
+  s += "#endif\n"
+  s += "}}\n"
+  s += "/* Chunks back to the pool (linked through their first word, from c to its last). Past 256 of them\n"
+  s += "   (16 MB) a chunk's pages go back to the system too: a pass that once needed a lot doesn't keep it\n"
+  s += "   resident. */\n"
+  s += "__attribute__((noinline)) static void vu_rg_unchunk(char *c) {{\n"
+  s += "#ifdef VU_RG\n"
+  s += "    pthread_mutex_lock(&vu_rg_lock);\n"
+  s += "    while (c) {{\n"
+  s += "        char *next;\n"
+  s += "        memcpy(&next, c, sizeof(void *));\n"
+  s += "        VU_RG_POISON(c + VU_RG_HDR, VU_RG_CHUNK - VU_RG_HDR);\n"
+  s += "        if (vu_rg_npool >= 256 + VU_RG_QUAR) {{\n"
+  s += "#ifdef MADV_FREE\n"
+  s += "            madvise(c, VU_RG_CHUNK, MADV_FREE);\n"
+  s += "#else\n"
+  s += "            madvise(c, VU_RG_CHUNK, MADV_DONTNEED);\n"
+  s += "#endif\n"
+  s += "        }}\n"
+  s += "#ifdef VU_RG_ASAN\n"
+  s += "        /* (first in, first out: under AddressSanitizer a chunk is reused only after VU_RG_QUAR others,\n"
+  s += "           so a value that escaped its pass is still poisoned when it's read) */\n"
+  s += "        memset(c, 0, sizeof(void *));\n"
+  s += "        if (vu_rg_pool_tail) memcpy(vu_rg_pool_tail, &c, sizeof(void *));\n"
+  s += "        else vu_rg_pool = c;\n"
+  s += "        vu_rg_pool_tail = c;\n"
+  s += "#else\n"
+  s += "        memcpy(c, &vu_rg_pool, sizeof(void *));\n"
+  s += "        vu_rg_pool = c;\n"
+  s += "#endif\n"
+  s += "        vu_rg_npool++;\n"
+  s += "        c = next;\n"
+  s += "    }}\n"
+  s += "    pthread_mutex_unlock(&vu_rg_lock);\n"
+  s += "#else\n"
+  s += "    (void)c;\n"
+  s += "#endif\n"
+  s += "}}\n"
+  s += "/* n bytes (a multiple of 8) from r, past the end of its chunk: a new chunk (NULL if none, or if n is\n"
+  s += "   more than a chunk holds: the caller then uses ordinary memory). */\n"
+  s += "__attribute__((noinline)) static void *vu_rg_slow(vu_rg *r, size_t n) {{\n"
+  s += "    if (n + VU_RG_RZ > VU_RG_CHUNK - VU_RG_HDR) return NULL;\n"
+  s += "    char *c = vu_rg_chunk();\n"
+  s += "    if (!c) return NULL;\n"
+  s += "    if (!r->first) {{ r->first = c; memset(c, 0, sizeof(void *)); }}\n"
+  s += "    else {{ memcpy(c, &r->more, sizeof(void *)); r->more = c; }}\n"
+  s += "    r->cur = c + VU_RG_HDR + n + VU_RG_RZ;\n"
+  s += "    r->end = c + VU_RG_CHUNK;\n"
+  s += "    VU_RG_UNPOISON(c + VU_RG_HDR, n);\n"
+  s += "    return c + VU_RG_HDR;\n"
+  s += "}}\n"
+  s += "static inline void *vu_rg_alloc(vu_rg *r, size_t n) {{\n"
+  s += "    char *p = r->cur;\n"
+  s += "    if (__builtin_expect((size_t)(r->end - p) >= n + VU_RG_RZ, 1)) {{\n"
+  s += "        r->cur = p + n + VU_RG_RZ;\n"
+  s += "        VU_RG_UNPOISON(p, n);\n"
+  s += "        return p;\n"
+  s += "    }}\n"
+  s += "    return vu_rg_slow(r, n);\n"
+  s += "}}\n"
+  s += "/* A region's buffer p of ob bytes (used of them in use) made nb bytes: in place when it's the last\n"
+  s += "   thing carved and there's room, else a new buffer (from the region when r is on, NULL when it\n"
+  s += "   isn't or nb is too big: the caller then makes an ordinary one and copies). */\n"
+  s += "static void *vu_rg_regrow(vu_rg *r, void *p, size_t ob, size_t nb, size_t used) {{\n"
+  s += "    if (!r) return NULL;\n"
+  s += "    size_t o8 = (ob + 7) & ~(size_t)7, n8 = (nb + 7) & ~(size_t)7;\n"
+  s += "    if ((char *)p + o8 + VU_RG_RZ == r->cur && n8 >= o8 && (size_t)(r->end - (char *)p) >= n8 + VU_RG_RZ) {{\n"
+  s += "        r->cur = (char *)p + n8 + VU_RG_RZ;\n"
+  s += "        VU_RG_UNPOISON(p, nb);\n"
+  s += "        return p;\n"
+  s += "    }}\n"
+  s += "    if (nb > VU_RG_BIG) return NULL;\n"
+  s += "    void *d = vu_rg_alloc(r, n8);\n"
+  s += "    if (d && used) memcpy(d, p, used);\n"
+  s += "    return d;\n"
+  s += "}}\n"
+  s += "typedef struct {{ void *free[5]; int32_t num[5]; vu_rg *rg; }} vu_spool;\n"
   s += "VU_G VU_TL vu_spool vu_sp;\n"
   s += "static inline int vu_sclass(int64_t c) {{ return c <= 16 ? 0 : c <= 32 ? 1 : c <= 64 ? 2 : c <= 128 ? 3 : c <= 256 ? 4 : -1; }}\n"
-  s += "/* A buffer of at least *cap bytes; *cap becomes its real size. */\n"
-  s += "static inline uint8_t *vu_salloc(int64_t *cap) {{\n"
+  s += "/* A buffer of at least *cap bytes; *cap becomes its real size. (vu_salloc_n: never a region's) */\n"
+  s += "/* (sp: the thread's lists, found once: on macOS each thread-local's address is a call) */\n"
+  s += "static inline uint8_t *vu_salloc_p(vu_spool *sp, int64_t *cap) {{\n"
+  s += "    (void)sp;\n"
   s += "#ifndef VU_MALLOC\n"
   s += "    int k = vu_sclass(*cap);\n"
   s += "    if (k >= 0) {{\n"
   s += "        *cap = (int64_t)16 << k;\n"
-  s += "        vu_spool *sp = &vu_sp;\n"
   s += "        void *p = sp->free[k];\n"
   s += "        if (p) {{\n"
   s += "            VU_UNPOISON(p, (size_t)*cap);\n"
@@ -25105,9 +25848,35 @@ fn rt_runtime() -> Str:
   s += "    if (!d) vu_oom();\n"
   s += "    return d;\n"
   s += "}}\n"
+  s += "static inline uint8_t *vu_salloc_n(int64_t *cap) {{ return vu_salloc_p(&vu_sp, cap); }}\n"
+  s += "/* (a region is on: its buffer, or an ordinary one when it's too big or grow says the buffer replaces\n"
+  s += "   an ordinary one, which stays ordinary: a pass region takes only new buffers. Out of line, so the\n"
+  s += "   allocations the C compiler inlines everywhere grow by a test only.) */\n"
+  s += "__attribute__((noinline)) static uint8_t *vu_rg_salloc(int64_t *cap, bool grow) {{\n"
+  s += "    vu_rg *r = vu_sp.rg;\n"
+  s += "    if (!grow && (uint64_t)*cap <= VU_RG_BIG) {{\n"
+  s += "        size_t n = ((size_t)*cap + 7) & ~(size_t)7;\n"
+  s += "        if (!n) n = 8;\n"
+  s += "        uint8_t *p = (uint8_t *)vu_rg_alloc(r, n);\n"
+  s += "        if (p) {{ *cap = (int64_t)n; return p; }}\n"
+  s += "    }}\n"
+  s += "    return vu_salloc_n(cap);\n"
+  s += "}}\n"
+  s += "static inline uint8_t *vu_salloc_g(int64_t *cap, bool grow) {{\n"
+  s += "#ifdef VU_RG\n"
+  s += "    vu_spool *sp = &vu_sp;\n"
+  s += "    if (__builtin_expect(sp->rg != NULL, 0)) return vu_rg_salloc(cap, grow);\n"
+  s += "    return vu_salloc_p(sp, cap);\n"
+  s += "#else\n"
+  s += "    (void)grow;\n"
+  s += "    return vu_salloc_n(cap);\n"
+  s += "#endif\n"
+  s += "}}\n"
+  s += "static inline uint8_t *vu_salloc(int64_t *cap) {{ return vu_salloc_g(cap, false); }}\n"
   s += "/* (not inlined: a program frees strings in many places, and the C compiler spent a third of its time on\n"
   s += "   a string-building function's copies of this; the call costs a few instructions per free) */\n"
   s += "__attribute__((noinline)) static void vu_sfree_(uint8_t *p, int64_t cap) {{\n"
+  s += "    if (vu_rg_in(p)) {{ VU_RG_POISON(p, (size_t)cap); return; }}   /* (a region's: given back with it) */\n"
   s += "#ifndef VU_MALLOC\n"
   s += "    int k = vu_sclass(cap);\n"
   s += "    vu_spool *sp = &vu_sp;\n"
@@ -25134,9 +25903,17 @@ fn rt_runtime() -> Str:
   s += "#ifndef VU_SPARE_MAX\n"
   s += "#define VU_SPARE_MAX ((size_t)1 << 18)\n"
   s += "#endif\n"
-  s += "static inline vu_str vu_spare_take_str(vu_str *s) {{ vu_str r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }}\n"
+  s += "static inline vu_str vu_spare_take_str(vu_str *s) {{\n"
+  s += "    vu_str r = *s; s->data = NULL; s->len = 0; s->cap = 0;\n"
+  s += "#ifdef VU_RG\n"
+  s += "    /* (in a pass with a region: an ordinary first buffer, which the spare can then keep for the passes\n"
+  s += "       after: a region's it would have to give up at the pass's end) */\n"
+  s += "    if (!r.data && vu_sp.rg) {{ r.cap = 16; r.data = vu_salloc_n(&r.cap); }}\n"
+  s += "#endif\n"
+  s += "    return r;\n"
+  s += "}}\n"
   s += "static inline void vu_spare_put_str(vu_str *s, vu_str *x) {{\n"
-  s += "    if (x->cap <= 0) return;\n"
+  s += "    if (x->cap <= 0 || vu_rg_in(x->data)) return;   /* (a region's buffer goes with its pass) */\n"
   s += "    if (s->cap == 0 && ((size_t)x->cap <= VU_SPARE_MAX || (size_t)x->len >= (size_t)x->cap / 4)) {{\n"
   s += "        s->data = x->data; s->len = 0; s->cap = x->cap;\n"
   s += "        return;\n"
@@ -25161,14 +25938,15 @@ fn rt_runtime() -> Str:
   s += "#define VU_LKEEP ((size_t)1 << 20)\n"
   s += "#endif\n"
   s += "#endif\n"
-  s += "typedef struct {{ void *free[VU_LMAX / 8 + 1]; uint32_t num[VU_LMAX / 8 + 1]; }} vu_lpool;\n"
+  s += "typedef struct {{ void *free[VU_LMAX / 8 + 1]; uint32_t num[VU_LMAX / 8 + 1]; vu_rg *rg; }} vu_lpool;\n"
   s += "VU_G VU_TL vu_lpool vu_lp;\n"
   s += "/* (b - 8 < VU_LMAX: 8 <= b <= VU_LMAX, as unsigned) */\n"
   s += "#define VU_LSIZE(b) ((((b) & 7) == 0) & ((size_t)(b) - 8 < (size_t)VU_LMAX))\n"
-  s += "__attribute__((noinline)) static void *vu_lalloc(size_t b) {{\n"
+  s += "/* (vu_lalloc_n: never a region's) */\n"
+  s += "static inline void *vu_lalloc_p(vu_lpool *lp, size_t b) {{\n"
+  s += "    (void)lp;\n"
   s += "#ifndef VU_MALLOC\n"
   s += "    if (VU_LSIZE(b)) {{\n"
-  s += "        vu_lpool *lp = &vu_lp;\n"
   s += "        size_t k = b >> 3;\n"
   s += "        void *p = lp->free[k];\n"
   s += "        if (p) {{\n"
@@ -25183,8 +25961,21 @@ fn rt_runtime() -> Str:
   s += "    if (!p) vu_oom();\n"
   s += "    return p;\n"
   s += "}}\n"
+  s += "static void *vu_lalloc_n(size_t b) {{ return vu_lalloc_p(&vu_lp, b); }}\n"
+  s += "__attribute__((noinline)) static void *vu_lalloc(size_t b) {{\n"
+  s += "    vu_lpool *lp = &vu_lp;\n"
+  s += "#ifdef VU_RG\n"
+  s += "    vu_rg *r = lp->rg;\n"
+  s += "    if (r && b <= VU_RG_BIG) {{\n"
+  s += "        void *p = vu_rg_alloc(r, b ? (b + 7) & ~(size_t)7 : 8);\n"
+  s += "        if (p) return p;\n"
+  s += "    }}\n"
+  s += "#endif\n"
+  s += "    return vu_lalloc_p(lp, b);\n"
+  s += "}}\n"
   s += "/* Frees a buffer that holds at least b bytes (NULL: nothing). */\n"
   s += "__attribute__((noinline)) static void vu_lfree(void *p, size_t b) {{\n"
+  s += "    if (vu_rg_in(p)) {{ VU_RG_POISON(p, b); return; }}   /* (a region's: given back with it) */\n"
   s += "#ifndef VU_MALLOC\n"
   s += "    if (VU_LSIZE(b)) {{\n"
   s += "        vu_lpool *lp = &vu_lp;\n"
@@ -25200,6 +25991,36 @@ fn rt_runtime() -> Str:
   s += "#endif\n"
   s += "    free(p);\n"
   s += "}}\n"
+  s += "/* (pass regions: see vu_rg above) The thread's region is in both pools' thread-locals, so an\n"
+  s += "   allocation reads it from the one it already has. */\n"
+  s += "static inline void vu_rg_set(vu_rg *r) {{ vu_sp.rg = r; vu_lp.rg = r; }}\n"
+  s += "/* A pass begins: r is on, carving from the start of its first chunk. */\n"
+  s += "static inline void vu_rg_enter(vu_rg *r) {{\n"
+  s += "    r->prev = vu_sp.rg;\n"
+  s += "    if (r->first) {{ r->cur = r->first + VU_RG_HDR; r->end = r->first + VU_RG_CHUNK; }}\n"
+  s += "    vu_rg_set(r);\n"
+  s += "}}\n"
+  s += "/* A pass ends (at its end, continue, break, return or fail): the region that was on before is on\n"
+  s += "   again, and everything the pass carved is given back (chunks past the first to the pool). */\n"
+  s += "static inline void vu_rg_leave(vu_rg *r) {{\n"
+  s += "    vu_rg_set(r->prev);\n"
+  s += "#ifdef VU_RG_ASAN\n"
+  s += "    /* (every chunk goes back, to wait poisoned: the next pass carves fresh memory) */\n"
+  s += "    if (r->first) {{ memcpy(r->first, &r->more, sizeof(void *)); vu_rg_unchunk(r->first); r->first = NULL; r->more = NULL; }}\n"
+  s += "#endif\n"
+  s += "    if (r->more) {{\n"
+  s += "        vu_rg_unchunk(r->more);\n"
+  s += "        r->more = NULL;\n"
+  s += "        VU_RG_POISON(r->first + VU_RG_HDR, VU_RG_CHUNK - VU_RG_HDR);\n"
+  s += "    }} else if (r->first) VU_RG_POISON(r->first + VU_RG_HDR, (size_t)(r->cur - (r->first + VU_RG_HDR)));\n"
+  s += "    r->cur = r->end = NULL;\n"
+  s += "}}\n"
+  s += "/* The block around the loop ends: its first chunk back to the pool. */\n"
+  s += "static inline void vu_rg_drop(vu_rg *r) {{ if (r->first) {{ vu_rg_unchunk(r->first); r->first = NULL; }} }}\n"
+  s += "/* A statement that writes outside the pass, or calls what might keep a value, runs with no region on\n"
+  s += "   (what it makes is ordinary memory); resumed after it. */\n"
+  s += "static inline vu_rg *vu_rg_pause(void) {{ vu_rg *r = vu_sp.rg; vu_rg_set(NULL); return r; }}\n"
+  s += "static inline void vu_rg_resume(vu_rg *r) {{ vu_rg_set(r); }}\n"
   s += "/* Regions. A call whose arguments are plain values and whose result, a tree of one node type, is\n"
   s += "   only lent to another call (check(make(d))) builds that whole tree while a region is on for its node\n"
   s += "   type: its nodes are carved in order from chunks of their own, and when the lent value's drop comes,\n"
@@ -25391,10 +26212,23 @@ fn rt_runtime() -> Str:
   s += "#define VU_DYNSZ(T) ((sizeof(T) + 7) & ~(size_t)7)\n"
   s += "/* A buffer of nb bytes in place of p (ob bytes, used of them in use, kept): realloc when neither is\n"
   s += "   a size the free lists keep. */\n"
+  s += "/* (vu_lgrow of a region's buffer: grown in the region, or copied out when the region is paused; or a\n"
+  s += "   first buffer while a region is on: the region's) */\n"
+  s += "__attribute__((noinline)) static void *vu_rg_lgrow(void *p, size_t ob, size_t nb, size_t used) {{\n"
+  s += "    if (!p) return vu_lalloc(nb);\n"
+  s += "    void *d = vu_rg_regrow(vu_lp.rg, p, ob, nb, used);\n"
+  s += "    if (!d) {{ d = vu_lalloc_n(nb); if (used) memcpy(d, p, used); }}\n"
+  s += "    return d;\n"
+  s += "}}\n"
   s += "static void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {{\n"
+  s += "#ifdef VU_RG\n"
+  s += "    if (!p) return vu_lalloc(nb);   /* (a first buffer: the region's when one is on) */\n"
+  s += "    if (vu_rg_in(p)) return vu_rg_lgrow(p, ob, nb, used);\n"
+  s += "#endif\n"
   s += "#if !defined(VU_MALLOC) && !defined(VU_LGROW_REALLOC)\n"
   s += "    if (VU_LSIZE(nb) || (p && VU_LSIZE(ob))) {{\n"
-  s += "        void *d = vu_lalloc(nb);\n"
+  s += "        /* (an ordinary buffer stays ordinary as it grows: a pass region takes only new buffers) */\n"
+  s += "        void *d = p ? vu_lalloc_n(nb) : vu_lalloc(nb);\n"
   s += "        if (used) memcpy(d, p, used);\n"
   s += "        vu_lfree(p, ob);\n"
   s += "        return d;\n"
@@ -25411,6 +26245,19 @@ fn rt_runtime() -> Str:
   s += "    return d;\n"
   s += "}}\n"
   s += "static vu_str vu_str_lit(const char *p, int64_t n) {{ vu_str s = {{ (uint8_t *)p, n, 0 }}; return s; }}\n"
+  s += "/* (vu_str_reserve's realloc of a large buffer p of cap bytes, len of them in use, to *c bytes: a pass\n"
+  s += "   region's is grown in the region, in place when it can, or copied out when the region is paused) */\n"
+  s += "__attribute__((noinline)) static uint8_t *vu_rg_srealloc(uint8_t *p, int64_t cap, int64_t *c, int64_t len) {{\n"
+  s += "    uint8_t *d;\n"
+  s += "    if (vu_rg_in(p)) {{\n"
+  s += "        d = (uint8_t *)vu_rg_regrow(vu_sp.rg, p, (size_t)cap, (size_t)*c, (size_t)len);\n"
+  s += "        if (!d) {{ d = vu_salloc_n(c); if (len) memcpy(d, p, (size_t)len); }}\n"
+  s += "        return d;\n"
+  s += "    }}\n"
+  s += "    d = (uint8_t *)realloc(p, (size_t)*c);\n"
+  s += "    if (!d) vu_oom();\n"
+  s += "    return d;\n"
+  s += "}}\n"
   s += "static void vu_str_reserve(vu_str *s, int64_t extra) {{\n"
   s += "    if (extra < 0 || s->len > INT64_MAX / 2 - extra) vu_oom();\n"
   s += "    int64_t need = s->len + extra;\n"
@@ -25427,10 +26274,19 @@ fn rt_runtime() -> Str:
   s += "    bool small = vu_sclass(s->cap) >= 0;\n"
   s += "#endif\n"
   s += "    if (s->cap > 0 && !small) {{   /* a large buffer grows in place when it can */\n"
+  s += "#ifdef VU_RG\n"
+  s += "        /* (a pass region's is never realloc'd: vu_rg_srealloc grows it in the region, in place when\n"
+  s += "           it can, or copies it out when the region is paused. Nothing else is added here: a bigger\n"
+  s += "           vu_str_reserve stopped being inlined into appends, 19% more instructions in one program) */\n"
+  s += "        d = vu_rg_srealloc(s->data, s->cap, &c, s->len);\n"
+  s += "#else\n"
   s += "        d = (uint8_t *)realloc(s->data, (size_t)c);\n"
   s += "        if (!d) vu_oom();\n"
+  s += "#endif\n"
   s += "    }} else {{\n"
-  s += "        d = vu_salloc(&c);\n"
+  s += "        /* (an ordinary buffer stays ordinary as it grows, and a region's in its region: a pass region\n"
+  s += "           takes only new buffers) */\n"
+  s += "        d = vu_salloc_g(&c, s->cap > 0 && !vu_rg_in(s->data));\n"
   s += "        if (s->len) memcpy(d, s->data, (size_t)s->len);\n"
   s += "        if (s->cap > 0) vu_sfree_(s->data, s->cap);\n"
   s += "    }}\n"
@@ -25610,7 +26466,7 @@ fn rt_runtime() -> Str:
   s += "    vu_str s;\n"
   s += "    if (*cap > 256 && *len > 256) {{\n"
   s += "        s.data = *data; s.len = *len; s.cap = *cap;\n"
-  s += "        if (*cap - *len > *len / 16) {{   /* (a list that grew by doubling: give the unused end back) */\n"
+  s += "        if (*cap - *len > *len / 16 && !vu_rg_in(s.data)) {{   /* (a list that grew by doubling: give the unused end back) */\n"
   s += "            uint8_t *d = (uint8_t *)realloc(s.data, (size_t)*len);\n"
   s += "            if (d) {{ s.data = d; s.cap = *len; }}\n"
   s += "        }}\n"
@@ -26434,7 +27290,7 @@ fn rt_runtime() -> Str:
   s += "static inline bool vu_nl_spare_put(vu_nl *x, unsigned w, bool full, int64_t **sp, int64_t *scap) {{\n"
   s += "    if (!x->p) return false;\n"
   s += "    size_t b = (size_t)x->cap << VU_NLB(w);\n"
-  s += "    if (!full && (b & 7) == 0 && (b <= VU_SPARE_MAX || ((size_t)x->len << VU_NLB(w)) >= b / 4)) {{\n"
+  s += "    if (!full && (b & 7) == 0 && !vu_rg_in(x->p) && (b <= VU_SPARE_MAX || ((size_t)x->len << VU_NLB(w)) >= b / 4)) {{\n"
   s += "        *sp = (int64_t *)x->p; *scap = (int64_t)(b >> 3);\n"
   s += "        return true;\n"
   s += "    }}\n"
@@ -33205,7 +34061,7 @@ fn rt_crypto() -> Str:
   s += "    vu_str_cat_bytes(&first, salt->data, salt->len);\n"
   s += "    vu_str_cat_bytes(&first, (const uint8_t *)\"\\x00\\x00\\x00\\x01\", 4);\n"
   s += "    vu_hmac_run(&m, first.data, (size_t)first.len, u);\n"
-  s += "    free(first.data);\n"
+  s += "    vu_free(first.data);\n"
   s += "    memcpy(t, u, 32);\n"
   s += "    for (int64_t i = 1; i < iters; i++) {{\n"
   s += "        vu_hmac_run(&m, u, 32, u);\n"
@@ -33265,8 +34121,8 @@ fn rt_crypto() -> Str:
   s += "            else if (c == '+') x = 62;\n"
   s += "            else if (c == '/') x = 63;\n"
   s += "            else if (c == '=' && i + 4 == s->len && j >= 2 && (j == 3 || s->data[i + 3] == '=')) {{ x = 0; pad++; }}\n"
-  s += "            else {{ free(out->data); *out = (vu_str){{0}}; *err = vu_errf(\"not base64: byte %lld\", (long long)(i + j)); return false; }}\n"
-  s += "            if (pad && c != '=') {{ free(out->data); *out = (vu_str){{0}}; *err = vu_errf(\"not base64: byte %lld\", (long long)(i + j)); return false; }}\n"
+  s += "            else {{ vu_free(out->data); *out = (vu_str){{0}}; *err = vu_errf(\"not base64: byte %lld\", (long long)(i + j)); return false; }}\n"
+  s += "            if (pad && c != '=') {{ vu_free(out->data); *out = (vu_str){{0}}; *err = vu_errf(\"not base64: byte %lld\", (long long)(i + j)); return false; }}\n"
   s += "            v = v << 6 | (uint32_t)x;\n"
   s += "        }}\n"
   s += "        uint8_t o[3] = {{(uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v}};\n"
@@ -33293,7 +34149,7 @@ fn rt_crypto() -> Str:
   s += "            if (c >= '0' && c <= '9') v[j] = c - '0';\n"
   s += "            else if (c >= 'a' && c <= 'f') v[j] = c - 'a' + 10;\n"
   s += "            else if (c >= 'A' && c <= 'F') v[j] = c - 'A' + 10;\n"
-  s += "            else {{ free(out->data); *out = (vu_str){{0}}; *err = vu_errf(\"not hex: byte %lld\", (long long)(i + j)); return false; }}\n"
+  s += "            else {{ vu_free(out->data); *out = (vu_str){{0}}; *err = vu_errf(\"not hex: byte %lld\", (long long)(i + j)); return false; }}\n"
   s += "        }}\n"
   s += "        uint8_t b = (uint8_t)(v[0] << 4 | v[1]);\n"
   s += "        vu_str_cat_bytes(out, &b, 1);\n"
@@ -33511,6 +34367,7 @@ fn rt_tasks() -> Str:
   s += "    int sel_state;                /* a select waiting on channels only: 1 while waiting, 2 once woken */\n"
   s += "    void *fake_stack;             /* AddressSanitizer's per-fiber state */\n"
   s += "    void *tsan_fiber;\n"
+  s += "    vu_rg *rg;                    /* its pass region while switched out (vu_rg in the runtime) */\n"
   s += "}};\n"
   s += "/* A socket. It is watched by the poller of the thread whose task last waited on it (loop), and\n"
   s += "   reader/writer/rpend/wpend are shared with pollers, so they are only touched atomically. */\n"
@@ -33834,6 +34691,9 @@ fn rt_tasks() -> Str:
   s += "    if (t == from) return;\n"
   s += "    if (!vu_has_started(t)) __atomic_store_n(&t->started, true, __ATOMIC_RELAXED);\n"
   s += "    bool dying = from == vu_dead;\n"
+  s += "    /* (a region belongs to the task that runs its loop: another task never carves from it) */\n"
+  s += "    from->rg = vu_sp.rg;\n"
+  s += "    vu_rg_set(NULL);\n"
   s += "    from->top = vu_top;\n"
   s += "    vu_top = t->top;\n"
   s += "    vu_t_lo = t->lo;\n"
@@ -33855,6 +34715,7 @@ fn rt_tasks() -> Str:
   s += "#ifdef VU_ASAN_FIBERS\n"
   s += "    __sanitizer_finish_switch_fiber(from->fake_stack, NULL, NULL);\n"
   s += "#endif\n"
+  s += "    vu_rg_set(from->rg);\n"
   s += "    vu_reap();\n"
   s += "}}\n"
   s += "static __attribute__((noreturn, cold)) void vu_deadlock(int line) {{\n"
@@ -38931,7 +39792,7 @@ fn map_code_sc(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "static void vu_dropents_{m}(ME_{m} *ents, int64_t n) {{\n"
   s += "    for (int64_t i = 0; i < n; i++) {{ ME_{m} *en = &ents[i]; if (!vu_mlive_{m}(en)) continue; drop_Str(&en->key);}}\n"
   s += "}}\n"
-  s += "static void vu_freeents_{m}(void *v, int64_t n) {{ vu_dropents_{m}((ME_{m} *)v, n); free(v); }}\n"
+  s += "static void vu_freeents_{m}(void *v, int64_t n) {{ vu_dropents_{m}((ME_{m} *)v, n); vu_free(v); }}\n"
   s += "static void vu_freeak_{m}(void *v, int64_t n) {{ (void)n; vu_afree(v); }}\n"
   s += "static void drop_{m}({m} *p) {{\n"
   s += "    vu_lfree(p->idx, (size_t)p->nidx * sizeof(uint32_t));\n"
@@ -39320,7 +40181,7 @@ fn map_code_so(m: Str, kc: Str, vc: Str, vm: Str) -> Str:
   s += "static void vu_dropents_{m}(ME_{m} *ents, int64_t n) {{\n"
   s += "    for (int64_t i = 0; i < n; i++) {{ ME_{m} *en = &ents[i]; if (!vu_mlive_{m}(en)) continue; drop_Str(&en->key);drop_{vm}(&en->val);}}\n"
   s += "}}\n"
-  s += "static void vu_freeents_{m}(void *v, int64_t n) {{ vu_dropents_{m}((ME_{m} *)v, n); free(v); }}\n"
+  s += "static void vu_freeents_{m}(void *v, int64_t n) {{ vu_dropents_{m}((ME_{m} *)v, n); vu_free(v); }}\n"
   s += "static void vu_freeak_{m}(void *v, int64_t n) {{ (void)n; vu_afree(v); }}\n"
   s += "static void drop_{m}({m} *p) {{\n"
   s += "    vu_lfree(p->idx, (size_t)p->nidx * sizeof(uint32_t));\n"

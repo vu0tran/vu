@@ -42,6 +42,7 @@ static ssize_t getrandom(void *buf, size_t n, unsigned flags) {
 #include <sys/resource.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
 #endif
 #include <dirent.h>
 #include <sys/stat.h>
@@ -845,6 +846,82 @@ static void *vu_malloc(size_t n) { void *p = malloc(n); if (!p) vu_oom(); return
 #define VU_POISON(p, n) ((void)0)
 #define VU_UNPOISON(p, n) ((void)0)
 #endif
+/* ---- Pass regions (rg_prep in c4_stmt.vu; CHANGELOG "Pass regions").
+   A loop whose passes make values that all die by the end of the pass (none is stored anywhere that
+   outlives the pass, returned, sent or kept by a task) runs each pass with a region on: the Str,
+   list, map, interface and closure buffers made during the pass, by its code and by the functions it
+   calls, are carved in order from 64 KB chunks, a free inside the region costs only a range test, and
+   the end of the pass gives everything back at once by resetting the region. A statement of the pass
+   that writes something outside it, or calls a function that might keep a value somewhere (tasks,
+   channels, the network, files, an unknown function), runs with the region paused, so what it makes
+   is ordinary memory. Chunks come from one range of address space reserved at the first use, so
+   "is this a region's buffer" is one subtraction and compare, made by every free and realloc of a
+   buffer (vu_rg_in), which therefore never hands a region's buffer to free() or realloc(). Buffers
+   larger than VU_RG_BIG, and any when the range is used up, are ordinary memory. Each region belongs
+   to the task (or thread) running the loop: a task switch saves and clears the thread's region and
+   restores it when the task runs again (vu_switch_to). Under AddressSanitizer a reset region is
+   poisoned, so a value that escaped its pass is reported where it's used, and so is a freed buffer
+   in a pass. */
+#if defined(VU_RG) && (defined(__wasi__) || defined(VU_NO_RG))
+#undef VU_RG
+#endif
+/* (VU_RG_ASAN: built with AddressSanitizer; clang says so through __has_feature) */
+#if defined(__SANITIZE_ADDRESS__)
+#define VU_RG_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define VU_RG_ASAN 1
+#endif
+#endif
+#if defined(VU_RG_ASAN) && defined(VU_RG)
+#include <sanitizer/asan_interface.h>
+#include <sanitizer/lsan_interface.h>
+#define VU_RG_POISON(p, n) ASAN_POISON_MEMORY_REGION((p), (n))
+#define VU_RG_UNPOISON(p, n) ASAN_UNPOISON_MEMORY_REGION((p), (n))
+#else
+#define VU_RG_POISON(p, n) ((void)0)
+#define VU_RG_UNPOISON(p, n) ((void)0)
+#endif
+#define VU_RG_CHUNK ((size_t)1 << 16)
+#define VU_RG_HDR ((size_t)16)
+#ifndef VU_RG_BIG
+#define VU_RG_BIG ((size_t)1 << 14)
+#endif
+#define VU_RG_SPAN ((uintptr_t)1 << 34)
+#ifdef VU_RG_ASAN
+#define VU_RG_RZ ((size_t)16)   /* (a poisoned gap after each buffer: an overrun into the next is reported) */
+#else
+#define VU_RG_RZ ((size_t)0)
+#endif
+/* A loop's region (declared before the loop, given back with the block around it): cur..end is
+   where the next buffer goes; first is the chunk each pass starts in (kept between passes); more, the
+   chunks a pass needed past it (given back at the pass's end); prev, the region that was on before
+   this pass (an enclosing loop's, or a calling function's). */
+typedef struct vu_rg { char *cur, *end, *first, *more; struct vu_rg *prev; } vu_rg;
+/* (the reserved range; before the first region it's a range no pointer is in: p - base wraps) */
+VU_G uintptr_t vu_rg_base VU_GI((uintptr_t)0 - VU_RG_SPAN);
+VU_G uintptr_t vu_rg_top;            /* chunks carved from the range so far, in bytes */
+VU_G void *vu_rg_pool;               /* chunks given back, linked through their first word */
+VU_G void *vu_rg_pool_tail;          /* (its last, under AddressSanitizer) */
+#ifdef VU_RG_ASAN
+#define VU_RG_QUAR 256
+#else
+#define VU_RG_QUAR 0
+#endif
+VU_G int64_t vu_rg_npool;
+VU_G pthread_mutex_t vu_rg_lock VU_GI(PTHREAD_MUTEX_INITIALIZER);
+#ifdef VU_RG
+#define VU_RG_ON 1
+#else
+#define VU_RG_ON 0
+#endif
+#ifdef VU_RG
+static inline bool vu_rg_in(const void *p) { return (uintptr_t)p - vu_rg_base < VU_RG_SPAN; }
+#else
+static inline bool vu_rg_in(const void *p) { (void)p; return false; }
+#endif
+/* free() for a buffer that may be a region's (a deferred drop's, an error path's) */
+static inline void vu_free(void *p) { if (!vu_rg_in(p)) free(p); }
 /* Each thread carves tree nodes from its own blocks and keeps its own free lists, so no locking is needed. */
 VU_G VU_TL char *vu_cur, *vu_end;
 VU_G VU_TL void *vu_rspare;   /* regions' chunks no region uses (see vu_rgn below): carved here first */
@@ -892,16 +969,130 @@ typedef struct { uint8_t *data; int64_t len, cap; } vu_str;
 #endif
 /* (one thread-local: on macOS each thread-local's address is a call to _tlv_get_addr, so the lists
    and their counts are found with one per allocation or free, not two) */
-typedef struct { void *free[5]; int32_t num[5]; } vu_spool;
+/* A chunk for a region (NULL when the reserved range can't be had or is used up): from the chunks
+   given back, else the next one carved from the range. */
+__attribute__((noinline)) static char *vu_rg_chunk(void) {
+#ifdef VU_RG
+    pthread_mutex_lock(&vu_rg_lock);
+    char *c = (char *)vu_rg_pool;
+#ifdef VU_RG_ASAN
+    if (vu_rg_npool < VU_RG_QUAR) c = NULL;   /* (a chunk given back waits poisoned: see vu_rg_unchunk) */
+#endif
+    if (c) {
+        memcpy(&vu_rg_pool, c, sizeof(void *));
+        if (!vu_rg_pool) vu_rg_pool_tail = NULL;
+        vu_rg_npool--;
+        pthread_mutex_unlock(&vu_rg_lock);
+        return c;
+    }
+    if (vu_rg_base == (uintptr_t)0 - VU_RG_SPAN) {
+        void *m = mmap(NULL, VU_RG_SPAN, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        if (m == MAP_FAILED) { vu_rg_top = VU_RG_SPAN; vu_rg_base = 0; m = NULL; }   /* (none: every region carves nothing) */
+        else __atomic_store_n(&vu_rg_base, (uintptr_t)m, __ATOMIC_RELEASE);
+    }
+    c = NULL;
+    if (vu_rg_top + VU_RG_CHUNK <= VU_RG_SPAN) {
+        char *at = (char *)(vu_rg_base + vu_rg_top);
+        if (mprotect(at, VU_RG_CHUNK, PROT_READ | PROT_WRITE) == 0) {
+            vu_rg_top += VU_RG_CHUNK;
+            c = at;
+#if defined(VU_RG_ASAN) && defined(__linux__)
+            __lsan_register_root_region(c, VU_RG_CHUNK);   /* (what a live region holds points to ordinary memory too) */
+#endif
+            VU_RG_POISON(c + VU_RG_HDR, VU_RG_CHUNK - VU_RG_HDR);
+        }
+    }
+    pthread_mutex_unlock(&vu_rg_lock);
+    return c;
+#else
+    return NULL;
+#endif
+}
+/* Chunks back to the pool (linked through their first word, from c to its last). Past 256 of them
+   (16 MB) a chunk's pages go back to the system too: a pass that once needed a lot doesn't keep it
+   resident. */
+__attribute__((noinline)) static void vu_rg_unchunk(char *c) {
+#ifdef VU_RG
+    pthread_mutex_lock(&vu_rg_lock);
+    while (c) {
+        char *next;
+        memcpy(&next, c, sizeof(void *));
+        VU_RG_POISON(c + VU_RG_HDR, VU_RG_CHUNK - VU_RG_HDR);
+        if (vu_rg_npool >= 256 + VU_RG_QUAR) {
+#ifdef MADV_FREE
+            madvise(c, VU_RG_CHUNK, MADV_FREE);
+#else
+            madvise(c, VU_RG_CHUNK, MADV_DONTNEED);
+#endif
+        }
+#ifdef VU_RG_ASAN
+        /* (first in, first out: under AddressSanitizer a chunk is reused only after VU_RG_QUAR others,
+           so a value that escaped its pass is still poisoned when it's read) */
+        memset(c, 0, sizeof(void *));
+        if (vu_rg_pool_tail) memcpy(vu_rg_pool_tail, &c, sizeof(void *));
+        else vu_rg_pool = c;
+        vu_rg_pool_tail = c;
+#else
+        memcpy(c, &vu_rg_pool, sizeof(void *));
+        vu_rg_pool = c;
+#endif
+        vu_rg_npool++;
+        c = next;
+    }
+    pthread_mutex_unlock(&vu_rg_lock);
+#else
+    (void)c;
+#endif
+}
+/* n bytes (a multiple of 8) from r, past the end of its chunk: a new chunk (NULL if none, or if n is
+   more than a chunk holds: the caller then uses ordinary memory). */
+__attribute__((noinline)) static void *vu_rg_slow(vu_rg *r, size_t n) {
+    if (n + VU_RG_RZ > VU_RG_CHUNK - VU_RG_HDR) return NULL;
+    char *c = vu_rg_chunk();
+    if (!c) return NULL;
+    if (!r->first) { r->first = c; memset(c, 0, sizeof(void *)); }
+    else { memcpy(c, &r->more, sizeof(void *)); r->more = c; }
+    r->cur = c + VU_RG_HDR + n + VU_RG_RZ;
+    r->end = c + VU_RG_CHUNK;
+    VU_RG_UNPOISON(c + VU_RG_HDR, n);
+    return c + VU_RG_HDR;
+}
+static inline void *vu_rg_alloc(vu_rg *r, size_t n) {
+    char *p = r->cur;
+    if (__builtin_expect((size_t)(r->end - p) >= n + VU_RG_RZ, 1)) {
+        r->cur = p + n + VU_RG_RZ;
+        VU_RG_UNPOISON(p, n);
+        return p;
+    }
+    return vu_rg_slow(r, n);
+}
+/* A region's buffer p of ob bytes (used of them in use) made nb bytes: in place when it's the last
+   thing carved and there's room, else a new buffer (from the region when r is on, NULL when it
+   isn't or nb is too big: the caller then makes an ordinary one and copies). */
+static void *vu_rg_regrow(vu_rg *r, void *p, size_t ob, size_t nb, size_t used) {
+    if (!r) return NULL;
+    size_t o8 = (ob + 7) & ~(size_t)7, n8 = (nb + 7) & ~(size_t)7;
+    if ((char *)p + o8 + VU_RG_RZ == r->cur && n8 >= o8 && (size_t)(r->end - (char *)p) >= n8 + VU_RG_RZ) {
+        r->cur = (char *)p + n8 + VU_RG_RZ;
+        VU_RG_UNPOISON(p, nb);
+        return p;
+    }
+    if (nb > VU_RG_BIG) return NULL;
+    void *d = vu_rg_alloc(r, n8);
+    if (d && used) memcpy(d, p, used);
+    return d;
+}
+typedef struct { void *free[5]; int32_t num[5]; vu_rg *rg; } vu_spool;
 VU_G VU_TL vu_spool vu_sp;
 static inline int vu_sclass(int64_t c) { return c <= 16 ? 0 : c <= 32 ? 1 : c <= 64 ? 2 : c <= 128 ? 3 : c <= 256 ? 4 : -1; }
-/* A buffer of at least *cap bytes; *cap becomes its real size. */
-static inline uint8_t *vu_salloc(int64_t *cap) {
+/* A buffer of at least *cap bytes; *cap becomes its real size. (vu_salloc_n: never a region's) */
+/* (sp: the thread's lists, found once: on macOS each thread-local's address is a call) */
+static inline uint8_t *vu_salloc_p(vu_spool *sp, int64_t *cap) {
+    (void)sp;
 #ifndef VU_MALLOC
     int k = vu_sclass(*cap);
     if (k >= 0) {
         *cap = (int64_t)16 << k;
-        vu_spool *sp = &vu_sp;
         void *p = sp->free[k];
         if (p) {
             VU_UNPOISON(p, (size_t)*cap);
@@ -915,9 +1106,35 @@ static inline uint8_t *vu_salloc(int64_t *cap) {
     if (!d) vu_oom();
     return d;
 }
+static inline uint8_t *vu_salloc_n(int64_t *cap) { return vu_salloc_p(&vu_sp, cap); }
+/* (a region is on: its buffer, or an ordinary one when it's too big or grow says the buffer replaces
+   an ordinary one, which stays ordinary: a pass region takes only new buffers. Out of line, so the
+   allocations the C compiler inlines everywhere grow by a test only.) */
+__attribute__((noinline)) static uint8_t *vu_rg_salloc(int64_t *cap, bool grow) {
+    vu_rg *r = vu_sp.rg;
+    if (!grow && (uint64_t)*cap <= VU_RG_BIG) {
+        size_t n = ((size_t)*cap + 7) & ~(size_t)7;
+        if (!n) n = 8;
+        uint8_t *p = (uint8_t *)vu_rg_alloc(r, n);
+        if (p) { *cap = (int64_t)n; return p; }
+    }
+    return vu_salloc_n(cap);
+}
+static inline uint8_t *vu_salloc_g(int64_t *cap, bool grow) {
+#ifdef VU_RG
+    vu_spool *sp = &vu_sp;
+    if (__builtin_expect(sp->rg != NULL, 0)) return vu_rg_salloc(cap, grow);
+    return vu_salloc_p(sp, cap);
+#else
+    (void)grow;
+    return vu_salloc_n(cap);
+#endif
+}
+static inline uint8_t *vu_salloc(int64_t *cap) { return vu_salloc_g(cap, false); }
 /* (not inlined: a program frees strings in many places, and the C compiler spent a third of its time on
    a string-building function's copies of this; the call costs a few instructions per free) */
 __attribute__((noinline)) static void vu_sfree_(uint8_t *p, int64_t cap) {
+    if (vu_rg_in(p)) { VU_RG_POISON(p, (size_t)cap); return; }   /* (a region's: given back with it) */
 #ifndef VU_MALLOC
     int k = vu_sclass(cap);
     vu_spool *sp = &vu_sp;
@@ -944,9 +1161,17 @@ static inline void drop_Str(vu_str *s) { if (s->cap > 0) vu_sfree_(s->data, s->c
 #ifndef VU_SPARE_MAX
 #define VU_SPARE_MAX ((size_t)1 << 18)
 #endif
-static inline vu_str vu_spare_take_str(vu_str *s) { vu_str r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }
+static inline vu_str vu_spare_take_str(vu_str *s) {
+    vu_str r = *s; s->data = NULL; s->len = 0; s->cap = 0;
+#ifdef VU_RG
+    /* (in a pass with a region: an ordinary first buffer, which the spare can then keep for the passes
+       after: a region's it would have to give up at the pass's end) */
+    if (!r.data && vu_sp.rg) { r.cap = 16; r.data = vu_salloc_n(&r.cap); }
+#endif
+    return r;
+}
 static inline void vu_spare_put_str(vu_str *s, vu_str *x) {
-    if (x->cap <= 0) return;
+    if (x->cap <= 0 || vu_rg_in(x->data)) return;   /* (a region's buffer goes with its pass) */
     if (s->cap == 0 && ((size_t)x->cap <= VU_SPARE_MAX || (size_t)x->len >= (size_t)x->cap / 4)) {
         s->data = x->data; s->len = 0; s->cap = x->cap;
         return;
@@ -971,14 +1196,15 @@ static inline void vu_spare_put_str(vu_str *s, vu_str *x) {
 #define VU_LKEEP ((size_t)1 << 20)
 #endif
 #endif
-typedef struct { void *free[VU_LMAX / 8 + 1]; uint32_t num[VU_LMAX / 8 + 1]; } vu_lpool;
+typedef struct { void *free[VU_LMAX / 8 + 1]; uint32_t num[VU_LMAX / 8 + 1]; vu_rg *rg; } vu_lpool;
 VU_G VU_TL vu_lpool vu_lp;
 /* (b - 8 < VU_LMAX: 8 <= b <= VU_LMAX, as unsigned) */
 #define VU_LSIZE(b) ((((b) & 7) == 0) & ((size_t)(b) - 8 < (size_t)VU_LMAX))
-__attribute__((noinline)) static void *vu_lalloc(size_t b) {
+/* (vu_lalloc_n: never a region's) */
+static inline void *vu_lalloc_p(vu_lpool *lp, size_t b) {
+    (void)lp;
 #ifndef VU_MALLOC
     if (VU_LSIZE(b)) {
-        vu_lpool *lp = &vu_lp;
         size_t k = b >> 3;
         void *p = lp->free[k];
         if (p) {
@@ -993,8 +1219,21 @@ __attribute__((noinline)) static void *vu_lalloc(size_t b) {
     if (!p) vu_oom();
     return p;
 }
+static void *vu_lalloc_n(size_t b) { return vu_lalloc_p(&vu_lp, b); }
+__attribute__((noinline)) static void *vu_lalloc(size_t b) {
+    vu_lpool *lp = &vu_lp;
+#ifdef VU_RG
+    vu_rg *r = lp->rg;
+    if (r && b <= VU_RG_BIG) {
+        void *p = vu_rg_alloc(r, b ? (b + 7) & ~(size_t)7 : 8);
+        if (p) return p;
+    }
+#endif
+    return vu_lalloc_p(lp, b);
+}
 /* Frees a buffer that holds at least b bytes (NULL: nothing). */
 __attribute__((noinline)) static void vu_lfree(void *p, size_t b) {
+    if (vu_rg_in(p)) { VU_RG_POISON(p, b); return; }   /* (a region's: given back with it) */
 #ifndef VU_MALLOC
     if (VU_LSIZE(b)) {
         vu_lpool *lp = &vu_lp;
@@ -1010,6 +1249,36 @@ __attribute__((noinline)) static void vu_lfree(void *p, size_t b) {
 #endif
     free(p);
 }
+/* (pass regions: see vu_rg above) The thread's region is in both pools' thread-locals, so an
+   allocation reads it from the one it already has. */
+static inline void vu_rg_set(vu_rg *r) { vu_sp.rg = r; vu_lp.rg = r; }
+/* A pass begins: r is on, carving from the start of its first chunk. */
+static inline void vu_rg_enter(vu_rg *r) {
+    r->prev = vu_sp.rg;
+    if (r->first) { r->cur = r->first + VU_RG_HDR; r->end = r->first + VU_RG_CHUNK; }
+    vu_rg_set(r);
+}
+/* A pass ends (at its end, continue, break, return or fail): the region that was on before is on
+   again, and everything the pass carved is given back (chunks past the first to the pool). */
+static inline void vu_rg_leave(vu_rg *r) {
+    vu_rg_set(r->prev);
+#ifdef VU_RG_ASAN
+    /* (every chunk goes back, to wait poisoned: the next pass carves fresh memory) */
+    if (r->first) { memcpy(r->first, &r->more, sizeof(void *)); vu_rg_unchunk(r->first); r->first = NULL; r->more = NULL; }
+#endif
+    if (r->more) {
+        vu_rg_unchunk(r->more);
+        r->more = NULL;
+        VU_RG_POISON(r->first + VU_RG_HDR, VU_RG_CHUNK - VU_RG_HDR);
+    } else if (r->first) VU_RG_POISON(r->first + VU_RG_HDR, (size_t)(r->cur - (r->first + VU_RG_HDR)));
+    r->cur = r->end = NULL;
+}
+/* The block around the loop ends: its first chunk back to the pool. */
+static inline void vu_rg_drop(vu_rg *r) { if (r->first) { vu_rg_unchunk(r->first); r->first = NULL; } }
+/* A statement that writes outside the pass, or calls what might keep a value, runs with no region on
+   (what it makes is ordinary memory); resumed after it. */
+static inline vu_rg *vu_rg_pause(void) { vu_rg *r = vu_sp.rg; vu_rg_set(NULL); return r; }
+static inline void vu_rg_resume(vu_rg *r) { vu_rg_set(r); }
 /* Regions. A call whose arguments are plain values and whose result, a tree of one node type, is
    only lent to another call (check(make(d))) builds that whole tree while a region is on for its node
    type: its nodes are carved in order from chunks of their own, and when the lent value's drop comes,
@@ -1201,10 +1470,23 @@ static __attribute__((noinline, unused)) void vu_gpf_l3(const void *ls, int64_t 
 #define VU_DYNSZ(T) ((sizeof(T) + 7) & ~(size_t)7)
 /* A buffer of nb bytes in place of p (ob bytes, used of them in use, kept): realloc when neither is
    a size the free lists keep. */
+/* (vu_lgrow of a region's buffer: grown in the region, or copied out when the region is paused; or a
+   first buffer while a region is on: the region's) */
+__attribute__((noinline)) static void *vu_rg_lgrow(void *p, size_t ob, size_t nb, size_t used) {
+    if (!p) return vu_lalloc(nb);
+    void *d = vu_rg_regrow(vu_lp.rg, p, ob, nb, used);
+    if (!d) { d = vu_lalloc_n(nb); if (used) memcpy(d, p, used); }
+    return d;
+}
 static void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {
+#ifdef VU_RG
+    if (!p) return vu_lalloc(nb);   /* (a first buffer: the region's when one is on) */
+    if (vu_rg_in(p)) return vu_rg_lgrow(p, ob, nb, used);
+#endif
 #if !defined(VU_MALLOC) && !defined(VU_LGROW_REALLOC)
     if (VU_LSIZE(nb) || (p && VU_LSIZE(ob))) {
-        void *d = vu_lalloc(nb);
+        /* (an ordinary buffer stays ordinary as it grows: a pass region takes only new buffers) */
+        void *d = p ? vu_lalloc_n(nb) : vu_lalloc(nb);
         if (used) memcpy(d, p, used);
         vu_lfree(p, ob);
         return d;
@@ -1221,6 +1503,19 @@ static void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {
     return d;
 }
 static vu_str vu_str_lit(const char *p, int64_t n) { vu_str s = { (uint8_t *)p, n, 0 }; return s; }
+/* (vu_str_reserve's realloc of a large buffer p of cap bytes, len of them in use, to *c bytes: a pass
+   region's is grown in the region, in place when it can, or copied out when the region is paused) */
+__attribute__((noinline)) static uint8_t *vu_rg_srealloc(uint8_t *p, int64_t cap, int64_t *c, int64_t len) {
+    uint8_t *d;
+    if (vu_rg_in(p)) {
+        d = (uint8_t *)vu_rg_regrow(vu_sp.rg, p, (size_t)cap, (size_t)*c, (size_t)len);
+        if (!d) { d = vu_salloc_n(c); if (len) memcpy(d, p, (size_t)len); }
+        return d;
+    }
+    d = (uint8_t *)realloc(p, (size_t)*c);
+    if (!d) vu_oom();
+    return d;
+}
 static void vu_str_reserve(vu_str *s, int64_t extra) {
     if (extra < 0 || s->len > INT64_MAX / 2 - extra) vu_oom();
     int64_t need = s->len + extra;
@@ -1237,10 +1532,19 @@ static void vu_str_reserve(vu_str *s, int64_t extra) {
     bool small = vu_sclass(s->cap) >= 0;
 #endif
     if (s->cap > 0 && !small) {   /* a large buffer grows in place when it can */
+#ifdef VU_RG
+        /* (a pass region's is never realloc'd: vu_rg_srealloc grows it in the region, in place when
+           it can, or copies it out when the region is paused. Nothing else is added here: a bigger
+           vu_str_reserve stopped being inlined into appends, 19% more instructions in one program) */
+        d = vu_rg_srealloc(s->data, s->cap, &c, s->len);
+#else
         d = (uint8_t *)realloc(s->data, (size_t)c);
         if (!d) vu_oom();
+#endif
     } else {
-        d = vu_salloc(&c);
+        /* (an ordinary buffer stays ordinary as it grows, and a region's in its region: a pass region
+           takes only new buffers) */
+        d = vu_salloc_g(&c, s->cap > 0 && !vu_rg_in(s->data));
         if (s->len) memcpy(d, s->data, (size_t)s->len);
         if (s->cap > 0) vu_sfree_(s->data, s->cap);
     }
@@ -1420,7 +1724,7 @@ static vu_str vu_take_str(uint8_t **data, int64_t *len, int64_t *cap) {
     vu_str s;
     if (*cap > 256 && *len > 256) {
         s.data = *data; s.len = *len; s.cap = *cap;
-        if (*cap - *len > *len / 16) {   /* (a list that grew by doubling: give the unused end back) */
+        if (*cap - *len > *len / 16 && !vu_rg_in(s.data)) {   /* (a list that grew by doubling: give the unused end back) */
             uint8_t *d = (uint8_t *)realloc(s.data, (size_t)*len);
             if (d) { s.data = d; s.cap = *len; }
         }
@@ -2244,7 +2548,7 @@ static inline void vu_nl_free(vu_nl *l, unsigned w) { vu_lfree(l->p, (size_t)l->
 static inline bool vu_nl_spare_put(vu_nl *x, unsigned w, bool full, int64_t **sp, int64_t *scap) {
     if (!x->p) return false;
     size_t b = (size_t)x->cap << VU_NLB(w);
-    if (!full && (b & 7) == 0 && (b <= VU_SPARE_MAX || ((size_t)x->len << VU_NLB(w)) >= b / 4)) {
+    if (!full && (b & 7) == 0 && !vu_rg_in(x->p) && (b <= VU_SPARE_MAX || ((size_t)x->len << VU_NLB(w)) >= b / 4)) {
         *sp = (int64_t *)x->p; *scap = (int64_t)(b >> 3);
         return true;
     }
