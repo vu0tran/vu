@@ -1,0 +1,62 @@
+# attack: pass regions in tasks: twelve tasks on the threads each running a loop with a region whose passes switch tasks in the middle (a channel receive, sleep and pbkdf2 inside a function the pass calls, which yields), so another task runs while a pass is half done and must never carve from or reset the first one's region; values made in a pass sent on a channel (copied with the region paused) and given to a spawned task; a pass that spawns
+# expect: output sum=96576 sent=120 kept=t3-39 spawned=50 hash=64
+fn work(os: Os, id: Int, i: Int) -> Int:
+  let label = "w{id}:{i}"
+  if i % 7 == 0: os.sleep(0.0005)
+  return label.len - label.len + 1
+
+# (makes values in the caller's region, then pbkdf2_sha256 gives the other tasks on its thread a turn
+# from inside it: this function does nothing a region pauses for, so the region stays on meanwhile)
+fn slow_hash(id: Int, i: Int) -> Str:
+  let label = "h{id}:{i}"
+  let words = [label + "a", label + "b"]
+  let h = pbkdf2_sha256(label, "salt", 20000)
+  return "{h.len - 32 + words.len - 1}:" + label
+
+fn worker(os: Os, id: Int, own out: Chan[Int], own names: Chan[Str]):
+  var total = 0
+  for i in 0..40:
+    let a = "a{id}-{i}"
+    let parts = a.split("-")
+    var b: [Str] = []
+    for p in parts: b.push(p + "!")
+    total += work(os, id, i) + b.len * 100 + parts[0].len - parts[0].len
+    if i % 5 == 0:
+      # (made after a turn given to other tasks, and read after others: tasks give 1 to 3 turns a
+      # pass, so one task's pass ends while another's is half done)
+      var got: [Str] = []
+      for k in 0..(id + i) % 3 + 1:
+        got.push(slow_hash(id, i + 1000 * k))
+      for x in got: total += int(x[0..1]) else 99
+      total += b[0].len - b[0].len - got.len + 1
+    names.send(a + "")
+  out.send(total)
+
+fn sink(own s: Str, own done: Chan[Int]):
+  done.send(s.len)
+
+fn main(os: Os):
+  let out: Chan[Int] = chan(8)
+  let names: Chan[Str] = chan(1000)
+  for id in 0..12:
+    spawn worker(os, id, out, names)
+  var sum = 0
+  for id in 0..12:
+    sum += out.recv() else 0
+  var sent = 0
+  var last = ""
+  for i in 0..480:
+    let n = names.recv() else ""
+    if n.startswith("a3-"):
+      last = n
+    sent += 1
+  sent -= 360
+  let done: Chan[Int] = chan(100)
+  for i in 0..20:
+    let s = "spawn{i}"
+    spawn sink(s, done)
+  var spawned = 0
+  for i in 0..20:
+    spawned += (done.recv() else 0) - 4
+  let h = sha256("x")
+  print("sum={sum} sent={sent} kept=t3-{last[3..last.len]} spawned={spawned} hash={h.len * 2}")

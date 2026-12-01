@@ -4609,11 +4609,12 @@ fn move_place(var g: G, p: Place, line: Int) -> Str:
   # (in a pass with a region, a statement that writes outside the pass copies the pass's strings it
   # would move there: the copy is made with the region paused, so it's ordinary memory; moving any
   # other value of the pass there turns the region off: rg_stmt)
+  var rg_copy = false
   if g.rg_sids.len > 0 and rg_watched(g, v):
     let si = g.rg_sids[g.rg_sids.len - 1]
     if g.rg_st[si].outer:
-      if p.ty == "Str": return "vu_str_dup(&" + p.code + ")"
-      g.rg_st[si].moves = true
+      if p.ty == "Str": rg_copy = true
+      else: g.rg_st[si].moves = true
   if p.ty == "Str" and (not p.is_name or g.vars[v].kind != "local" or g.vars[v].frozen.len > 0):
     return "vu_str_dup(&" + p.code + ")"
   # A Str variable is moved only where that's its last use (in the block that declared it, not mentioned
@@ -4639,6 +4640,9 @@ fn move_place(var g: G, p: Place, line: Int) -> Str:
     err(g, line, "'" + g.vars[v].name + "' can't be moved while the loop/binding on line {lnum(g.vars[v].frozen[nf - 1].line)} is borrowing it")
   soft_copy(&g, v)
   own_list_views(&g, v)
+  # (copied only when the loop's region stays on: else moved as always, and the drop at the end of
+  # its block, of a variable VU_MV emptied, does nothing)
+  if rg_copy: return "(VU_RON_{g.rg_k} ? vu_str_dup(&" + p.code + ") : VU_MV(" + g.vars[v].cname + "))"
   g.vars[v].state = "yes"
   g.vars[v].moved_line = line
   return "VU_MV(" + g.vars[v].cname + ")"
@@ -10752,12 +10756,12 @@ fn rg_own(n: Node) -> [Node]:
 # What statement n of a pass does, from its syntax (before it's generated): it writes outside the
 # pass (outer), must pause whatever it calls (uncond), and could hand the pass's values to what
 # outlives it (viol).
-fn rg_syn(g: G, n: Node, var st: RgSt):
+fn rg_syn(var g: G, n: Node, var st: RgSt):
   let k = n.k
   let own = rg_own(n)
   if k == "assign":
     let r = rg_root(g, n.kids[0])
-    if r < 0 or rg_outside(g, r): st.outer = true
+    if (r < 0 or rg_outside(g, r)) and not rg_plain_target(&g, n.kids[0]): st.outer = true
   if k == "return" and n.kids.len > 0 and not is_copy(g, g.ret): st.outer = true
   if k == "fail" or k == "spawn" or k == "select":
     st.outer = true
@@ -10782,6 +10786,22 @@ fn rg_syn(g: G, n: Node, var st: RgSt):
       if not rg_target_ok(g, own[0], st.outer): st.viol = true
       continue
     if not rg_bok(g, own[i], xok, st.outer): st.viol = true
+
+# A plain value (an Int, a plain struct) in a field or a list's element: writing it there keeps
+# nothing the pass made (a map's element would keep its key).
+fn rg_plain_target(var g: G, t: Node) -> Bool:
+  if t.k != "field" and t.k != "index": return false
+  let tt = probe_type(&g, t)
+  if not is_copy(g, tt): return false
+  var c = copy_node(t)
+  while c.k == "field" or c.k == "index":
+    if c.k == "index":
+      if c.kids.len < 2: return false
+      let bt = probe_type(&g, c.kids[0])
+      let it = probe_type(&g, c.kids[1])
+      if tkind(g, bt) != "list" or not is_copy(g, it): return false
+    c = copy_node(c.kids[0])
+  return c.k == "name"
 
 fn rg_target_ok(g: G, t: Node, outer: Bool) -> Bool:
   if t.k == "name": return true
@@ -10811,7 +10831,7 @@ fn rg_stmt(var g: G, n: Node, hoist: Bool) -> Bool:
   var parent = -1
   if g.rg_sids.len > 0: parent = g.rg_sids[g.rg_sids.len - 1]
   var st = RgSt(g.rg_k, parent, n.line, [], false, false, false, false)
-  rg_syn(g, n, &st)
+  rg_syn(&g, n, &st)
   g.rg_st.push(st)
   let k = g.rg_k
   let mark = "/*vu_rgs{sid}*/"
@@ -10857,6 +10877,8 @@ fn rg_allocs(g: G, e: Node, var calls: [Str]) -> Bool:
       if p.k == "part": return true
   if k == "list" or k == "map" or k == "lambda" or k == "fnstmt" or k == "spawn": return true
   if k == "bin" and e.op == "+" and plus_text(e): return true
+  # (s += "..." appends to a Str, which may grow it)
+  if k == "assign" and e.op == "+=" and e.kids.len == 2 and (e.kids[1].k == "str" or e.kids[1].k == "slice" or plus_text(e.kids[1])): return true
   if k == "call":
     let c = e.kids[0]
     if c.k == "name":
@@ -10878,24 +10900,58 @@ fn rg_allocs(g: G, e: Node, var calls: [Str]) -> Bool:
 
 # Whether a loop's body makes something on the heap in a statement that won't pause its region:
 # one that writes a variable from before the loop (not a plain one), returns or fails pauses anyway.
-fn rg_pays(g: G, b: Node, var calls: [Str]) -> Bool:
-  for st in b.kids:
-    if rg_pays_st(g, st, &calls): return true
-  return false
+# A loop's body weighed for a region (pw: what it makes on the heap in statements that won't pause the
+# region, a call to a function that may make something counting 4 and anything else 1; pz: statements
+# that will pause it, which cost a little each pass: one that writes a variable from before the loop
+# (not a plain one), returns, fails, or calls the network, files or the OS). A let whose name such a
+# statement then uses makes what it makes for something outside the pass (its Str is copied there):
+# that counts against the region too. (uses: the names the pausing statements mention)
+fn rg_weigh(g: G, b: Node, var pw: Int, var pz: Int):
+  var uses: {Str: Bool} = {}
+  for st in b.kids: rg_pause_names(g, st, &uses)
+  for st in b.kids: rg_weigh_st(g, st, uses, &pw, &pz)
 
-fn rg_pays_st(g: G, st: Node, var calls: [Str]) -> Bool:
+fn rg_pauses_st(g: G, st: Node) -> Bool:
   let k = st.k
-  if k == "block": return rg_pays(g, st, &calls)
-  if k == "return" or k == "fail": return false
+  if k == "return" or k == "fail": return true
   if k == "assign":
     let r = rg_root(g, st.kids[0])
-    if r >= 0 and not is_copy(g, g.vars[r].ty): return false
-  if k == "exprstmt" and rg_pre_writes(g, st): return false
+    if r >= 0 and not is_copy(g, g.vars[r].ty): return true
+  return (k == "exprstmt" or k == "let" or k == "assign") and (rg_pre_writes(g, st) or rg_cap_call(g, st))
+
+fn rg_pause_names(g: G, st: Node, var uses: {Str: Bool}):
+  if st.k == "block" or st.k == "if" or st.k == "while" or st.k == "range" or st.k == "each" or st.k == "match" or st.k == "arm":
+    for x in st.kids: rg_pause_names(g, x, &uses)
+    return
+  if rg_pauses_st(g, st): collect_names(st, &uses)
+
+fn rg_weigh_st(g: G, st: Node, uses: {Str: Bool}, var pw: Int, var pz: Int):
+  let k = st.k
+  if k == "block":
+    for x in st.kids: rg_weigh_st(g, x, uses, &pw, &pz)
+    return
+  if rg_pauses_st(g, st):
+    pz += 1
+    return
   if k == "if" or k == "while" or k == "range" or k == "each" or k == "match" or k == "arm":
-    for x in st.kids:
-      if rg_pays_st(g, x, &calls): return true
-    return false
-  return rg_allocs(g, st, &calls)
+    for x in st.kids: rg_weigh_st(g, x, uses, &pw, &pz)
+    return
+  var calls: [Str] = []
+  var w = 0
+  if rg_allocs(g, st, &calls): w += 1
+  for c in calls:
+    if g.rg_alloc.get(c, true): w += 4
+  if w > 0 and k == "let" and st.name in uses: pz += 1
+  else: pw += w
+
+# a call of a method of the network, files or the OS (a capability) in e
+fn rg_cap_call(g: G, e: Node) -> Bool:
+  if e.k == "call" and e.kids[0].k == "field" and e.kids[0].kids.len > 0 and e.kids[0].kids[0].k == "name":
+    let v = lookup(g, e.kids[0].kids[0].name)
+    if v >= 0 and tkind(g, g.vars[v].ty) == "cap": return true
+  for x in e.kids:
+    if rg_cap_call(g, x): return true
+  return false
 
 # (rg_writes before the loop's variables exist: any variable found is from before the loop)
 fn rg_pre_writes(g: G, e: Node) -> Bool:
@@ -10941,11 +10997,12 @@ fn rg_prep(var g: G, n: Node) -> Int:
   let body = n.kids[n.kids.len - 1]
   if body.k != "block" or body.id in g.rg_body: return -1
   if rg_has_kind(body, "lambda") or rg_has_kind(body, "fnstmt") or rg_has_kind(body, "spawn") or rg_has_kind(body, "select"): return -1
-  var calls: [Str] = []
-  var pays = rg_pays(g, body, &calls)
-  for c in calls:
-    if g.rg_alloc.get(c, true): pays = true
-  if not pays: return -1
+  # (a pass that makes nothing on the heap gains nothing, and one whose statements mostly pause the
+  # region loses: each pause costs a little; rg_weigh)
+  var pw = 0
+  var pz = 0
+  rg_weigh(g, body, &pw, &pz)
+  if pw == 0 or pw < pz: return -1
   let k = g.rg_n
   g.rg_n += 1
   let cname = tmp(&g)
@@ -19155,7 +19212,7 @@ fn export_code(g: G, name: Str) -> [Str]:
   w.push("    jmp_buf vu_jb;")
   w.push("    jmp_buf *volatile vu_saved = vu_lib_jmp;")
   w.push("    vu_frame *volatile vu_top0 = vu_top;")
-  w.push("    vu_rg *volatile vu_rg0 = vu_sp.rg;")
+  w.push("    vu_rg *volatile vu_rg0 = vu_mem.rg;")
   w.push("    if (setjmp(vu_jb)) {{")
   w.push("        vu_lib_jmp = vu_saved; vu_top = vu_top0; vu_rg_set(vu_rg0);   /* (a pass region the panic left: off) */")
   w.push("        if (vu_err) *vu_err = vu_lib_msg; else free(vu_lib_msg);")
@@ -20634,7 +20691,7 @@ fn build(var g: G, items: [Node]) -> Str:
       # its drop, which frees it instead when it's past VU_SPARE_MAX bytes and less than a quarter full)
       let lt = ct(g, t)
       # (in a pass with a region: an ordinary first buffer, for the spare to keep: see vu_spare_take_str)
-      out.push("static inline " + lt + " vu_spare_take_" + m + "(" + lt + " *s) {{ " + lt + " r = *s; s->data = NULL; s->len = 0; s->cap = 0; if (VU_RG_ON && !r.data && vu_lp.rg) {{ r.cap = sizeof(" + ec + ") >= 4 ? 4 : (int64_t)(16 / (sizeof(" + ec + ") ? sizeof(" + ec + ") : 1)); r.data = (" + ec + " *)vu_lalloc_n((size_t)r.cap * sizeof(" + ec + ")); }} return r; }}")
+      out.push("static inline " + lt + " vu_spare_take_" + m + "(" + lt + " *s) {{ " + lt + " r = *s; s->data = NULL; s->len = 0; s->cap = 0; if (VU_RG_ON && !r.data && vu_mem.rg) {{ r.cap = sizeof(" + ec + ") >= 4 ? 4 : (int64_t)(16 / (sizeof(" + ec + ") ? sizeof(" + ec + ") : 1)); r.data = (" + ec + " *)vu_lalloc_n((size_t)r.cap * sizeof(" + ec + ")); }} return r; }}")
       var sp_items = ""
       if not is_copy(g, et): sp_items = "vu_dropitems_" + m + "(x->data, x->len); "
       let put = "static inline void vu_spare_put_" + m + "(" + lt + " *s, " + lt + " *x) {{ if (!x->data) return; " + sp_items + "size_t b = (size_t)x->cap * sizeof(" + ec + "); if (!s->data && !vu_rg_in(x->data) && (b <= VU_SPARE_MAX || (size_t)x->len * sizeof(" + ec + ") >= b / 4)) {{ s->data = x->data; s->len = 0; s->cap = x->cap; return; }} vu_lfree(x->data, b); }}"
@@ -25651,7 +25708,9 @@ fn rt_runtime() -> Str:
   s += "#define VU_RG_QUAR 0\n"
   s += "#endif\n"
   s += "VU_G int64_t vu_rg_npool;\n"
+  s += "#ifdef VU_RG\n"
   s += "VU_G pthread_mutex_t vu_rg_lock VU_GI(PTHREAD_MUTEX_INITIALIZER);\n"
+  s += "#endif\n"
   s += "#ifdef VU_RG\n"
   s += "#define VU_RG_ON 1\n"
   s += "#else\n"
@@ -25761,10 +25820,10 @@ fn rt_runtime() -> Str:
   s += "        memcpy(&next, c, sizeof(void *));\n"
   s += "        VU_RG_POISON(c + VU_RG_HDR, VU_RG_CHUNK - VU_RG_HDR);\n"
   s += "        if (vu_rg_npool >= 256 + VU_RG_QUAR) {{\n"
-  s += "#ifdef MADV_FREE\n"
+  s += "#if defined(MADV_FREE) && !defined(__linux__)\n"
   s += "            madvise(c, VU_RG_CHUNK, MADV_FREE);\n"
   s += "#else\n"
-  s += "            madvise(c, VU_RG_CHUNK, MADV_DONTNEED);\n"
+  s += "            madvise(c, VU_RG_CHUNK, MADV_DONTNEED);   /* (Linux: given back at once, as resident memory shows) */\n"
   s += "#endif\n"
   s += "        }}\n"
   s += "#ifdef VU_RG_ASAN\n"
@@ -25824,8 +25883,33 @@ fn rt_runtime() -> Str:
   s += "    if (d && used) memcpy(d, p, used);\n"
   s += "    return d;\n"
   s += "}}\n"
-  s += "typedef struct {{ void *free[5]; int32_t num[5]; vu_rg *rg; }} vu_spool;\n"
-  s += "VU_G VU_TL vu_spool vu_sp;\n"
+  s += "typedef struct {{ void *free[5]; int32_t num[5]; }} vu_spool;\n"
+  s += "/* Lists' and maps' buffers up to VU_LMAX bytes are kept on per-thread free lists by their exact size\n"
+  s += "   (a multiple of 8) and reused for a buffer of the same size. A buffer is freed knowing only its\n"
+  s += "   capacity, which never says more than it holds, so any malloc'd buffer can go on the list for the\n"
+  s += "   size its capacity says, whoever made it, and one from a list can be freed with free() (they are\n"
+  s += "   all malloc's). Each list keeps at most VU_LKEEP bytes (less with several threads, where buffers\n"
+  s += "   made on one thread and freed on another stay on the freeing thread's lists); past that, and for\n"
+  s += "   other sizes, malloc and free. (Sanitizer and --malloc builds call malloc and free for every\n"
+  s += "   buffer.) */\n"
+  s += "#ifndef VU_LMAX\n"
+  s += "#define VU_LMAX 1024\n"
+  s += "#endif\n"
+  s += "#ifndef VU_LKEEP\n"
+  s += "#if defined(_OPENMP) || defined(VU_MT)\n"
+  s += "#define VU_LKEEP ((size_t)1 << 18)\n"
+  s += "#else\n"
+  s += "#define VU_LKEEP ((size_t)1 << 20)\n"
+  s += "#endif\n"
+  s += "#endif\n"
+  s += "typedef struct {{ void *free[VU_LMAX / 8 + 1]; uint32_t num[VU_LMAX / 8 + 1]; }} vu_lpool;\n"
+  s += "/* (the string and list free lists and the thread's pass region, vu_rg, in one thread-local: on macOS\n"
+  s += "   each thread-local's address is a call, and an allocation, a free or a pass's start then finds all\n"
+  s += "   three with one) */\n"
+  s += "typedef struct {{ vu_spool s; vu_lpool l; vu_rg *rg; }} vu_mem_t;\n"
+  s += "VU_G VU_TL vu_mem_t vu_mem;\n"
+  s += "#define vu_sp (vu_mem.s)\n"
+  s += "#define vu_lp (vu_mem.l)\n"
   s += "static inline int vu_sclass(int64_t c) {{ return c <= 16 ? 0 : c <= 32 ? 1 : c <= 64 ? 2 : c <= 128 ? 3 : c <= 256 ? 4 : -1; }}\n"
   s += "/* A buffer of at least *cap bytes; *cap becomes its real size. (vu_salloc_n: never a region's) */\n"
   s += "/* (sp: the thread's lists, found once: on macOS each thread-local's address is a call) */\n"
@@ -25853,7 +25937,7 @@ fn rt_runtime() -> Str:
   s += "   an ordinary one, which stays ordinary: a pass region takes only new buffers. Out of line, so the\n"
   s += "   allocations the C compiler inlines everywhere grow by a test only.) */\n"
   s += "__attribute__((noinline)) static uint8_t *vu_rg_salloc(int64_t *cap, bool grow) {{\n"
-  s += "    vu_rg *r = vu_sp.rg;\n"
+  s += "    vu_rg *r = vu_mem.rg;\n"
   s += "    if (!grow && (uint64_t)*cap <= VU_RG_BIG) {{\n"
   s += "        size_t n = ((size_t)*cap + 7) & ~(size_t)7;\n"
   s += "        if (!n) n = 8;\n"
@@ -25865,7 +25949,7 @@ fn rt_runtime() -> Str:
   s += "static inline uint8_t *vu_salloc_g(int64_t *cap, bool grow) {{\n"
   s += "#ifdef VU_RG\n"
   s += "    vu_spool *sp = &vu_sp;\n"
-  s += "    if (__builtin_expect(sp->rg != NULL, 0)) return vu_rg_salloc(cap, grow);\n"
+  s += "    if (__builtin_expect(vu_mem.rg != NULL, 0)) return vu_rg_salloc(cap, grow);\n"
   s += "    return vu_salloc_p(sp, cap);\n"
   s += "#else\n"
   s += "    (void)grow;\n"
@@ -25908,7 +25992,7 @@ fn rt_runtime() -> Str:
   s += "#ifdef VU_RG\n"
   s += "    /* (in a pass with a region: an ordinary first buffer, which the spare can then keep for the passes\n"
   s += "       after: a region's it would have to give up at the pass's end) */\n"
-  s += "    if (!r.data && vu_sp.rg) {{ r.cap = 16; r.data = vu_salloc_n(&r.cap); }}\n"
+  s += "    if (!r.data && vu_mem.rg) {{ r.cap = 16; r.data = vu_salloc_n(&r.cap); }}\n"
   s += "#endif\n"
   s += "    return r;\n"
   s += "}}\n"
@@ -25920,26 +26004,7 @@ fn rt_runtime() -> Str:
   s += "    }}\n"
   s += "    vu_sfree_(x->data, x->cap);\n"
   s += "}}\n"
-  s += "/* Lists' and maps' buffers up to VU_LMAX bytes are kept on per-thread free lists by their exact size\n"
-  s += "   (a multiple of 8) and reused for a buffer of the same size. A buffer is freed knowing only its\n"
-  s += "   capacity, which never says more than it holds, so any malloc'd buffer can go on the list for the\n"
-  s += "   size its capacity says, whoever made it, and one from a list can be freed with free() (they are\n"
-  s += "   all malloc's). Each list keeps at most VU_LKEEP bytes (less with several threads, where buffers\n"
-  s += "   made on one thread and freed on another stay on the freeing thread's lists); past that, and for\n"
-  s += "   other sizes, malloc and free. (Sanitizer and --malloc builds call malloc and free for every\n"
-  s += "   buffer.) */\n"
-  s += "#ifndef VU_LMAX\n"
-  s += "#define VU_LMAX 1024\n"
-  s += "#endif\n"
-  s += "#ifndef VU_LKEEP\n"
-  s += "#if defined(_OPENMP) || defined(VU_MT)\n"
-  s += "#define VU_LKEEP ((size_t)1 << 18)\n"
-  s += "#else\n"
-  s += "#define VU_LKEEP ((size_t)1 << 20)\n"
-  s += "#endif\n"
-  s += "#endif\n"
-  s += "typedef struct {{ void *free[VU_LMAX / 8 + 1]; uint32_t num[VU_LMAX / 8 + 1]; vu_rg *rg; }} vu_lpool;\n"
-  s += "VU_G VU_TL vu_lpool vu_lp;\n"
+  s += "\n"
   s += "/* (b - 8 < VU_LMAX: 8 <= b <= VU_LMAX, as unsigned) */\n"
   s += "#define VU_LSIZE(b) ((((b) & 7) == 0) & ((size_t)(b) - 8 < (size_t)VU_LMAX))\n"
   s += "/* (vu_lalloc_n: never a region's) */\n"
@@ -25965,7 +26030,7 @@ fn rt_runtime() -> Str:
   s += "__attribute__((noinline)) static void *vu_lalloc(size_t b) {{\n"
   s += "    vu_lpool *lp = &vu_lp;\n"
   s += "#ifdef VU_RG\n"
-  s += "    vu_rg *r = lp->rg;\n"
+  s += "    vu_rg *r = vu_mem.rg;\n"
   s += "    if (r && b <= VU_RG_BIG) {{\n"
   s += "        void *p = vu_rg_alloc(r, b ? (b + 7) & ~(size_t)7 : 8);\n"
   s += "        if (p) return p;\n"
@@ -25991,12 +26056,11 @@ fn rt_runtime() -> Str:
   s += "#endif\n"
   s += "    free(p);\n"
   s += "}}\n"
-  s += "/* (pass regions: see vu_rg above) The thread's region is in both pools' thread-locals, so an\n"
-  s += "   allocation reads it from the one it already has. */\n"
-  s += "static inline void vu_rg_set(vu_rg *r) {{ vu_sp.rg = r; vu_lp.rg = r; }}\n"
+  s += "/* (pass regions: see vu_rg above) The thread's region is in vu_mem, with the free lists. */\n"
+  s += "static inline void vu_rg_set(vu_rg *r) {{ vu_mem.rg = r; }}\n"
   s += "/* A pass begins: r is on, carving from the start of its first chunk. */\n"
   s += "static inline void vu_rg_enter(vu_rg *r) {{\n"
-  s += "    r->prev = vu_sp.rg;\n"
+  s += "    r->prev = vu_mem.rg;\n"
   s += "    if (r->first) {{ r->cur = r->first + VU_RG_HDR; r->end = r->first + VU_RG_CHUNK; }}\n"
   s += "    vu_rg_set(r);\n"
   s += "}}\n"
@@ -26019,7 +26083,7 @@ fn rt_runtime() -> Str:
   s += "static inline void vu_rg_drop(vu_rg *r) {{ if (r->first) {{ vu_rg_unchunk(r->first); r->first = NULL; }} }}\n"
   s += "/* A statement that writes outside the pass, or calls what might keep a value, runs with no region on\n"
   s += "   (what it makes is ordinary memory); resumed after it. */\n"
-  s += "static inline vu_rg *vu_rg_pause(void) {{ vu_rg *r = vu_sp.rg; vu_rg_set(NULL); return r; }}\n"
+  s += "static inline vu_rg *vu_rg_pause(void) {{ vu_rg *r = vu_mem.rg; vu_rg_set(NULL); return r; }}\n"
   s += "static inline void vu_rg_resume(vu_rg *r) {{ vu_rg_set(r); }}\n"
   s += "/* Regions. A call whose arguments are plain values and whose result, a tree of one node type, is\n"
   s += "   only lent to another call (check(make(d))) builds that whole tree while a region is on for its node\n"
@@ -26216,7 +26280,7 @@ fn rt_runtime() -> Str:
   s += "   first buffer while a region is on: the region's) */\n"
   s += "__attribute__((noinline)) static void *vu_rg_lgrow(void *p, size_t ob, size_t nb, size_t used) {{\n"
   s += "    if (!p) return vu_lalloc(nb);\n"
-  s += "    void *d = vu_rg_regrow(vu_lp.rg, p, ob, nb, used);\n"
+  s += "    void *d = vu_rg_regrow(vu_mem.rg, p, ob, nb, used);\n"
   s += "    if (!d) {{ d = vu_lalloc_n(nb); if (used) memcpy(d, p, used); }}\n"
   s += "    return d;\n"
   s += "}}\n"
@@ -26250,7 +26314,7 @@ fn rt_runtime() -> Str:
   s += "__attribute__((noinline)) static uint8_t *vu_rg_srealloc(uint8_t *p, int64_t cap, int64_t *c, int64_t len) {{\n"
   s += "    uint8_t *d;\n"
   s += "    if (vu_rg_in(p)) {{\n"
-  s += "        d = (uint8_t *)vu_rg_regrow(vu_sp.rg, p, (size_t)cap, (size_t)*c, (size_t)len);\n"
+  s += "        d = (uint8_t *)vu_rg_regrow(vu_mem.rg, p, (size_t)cap, (size_t)*c, (size_t)len);\n"
   s += "        if (!d) {{ d = vu_salloc_n(c); if (len) memcpy(d, p, (size_t)len); }}\n"
   s += "        return d;\n"
   s += "    }}\n"
@@ -34692,7 +34756,7 @@ fn rt_tasks() -> Str:
   s += "    if (!vu_has_started(t)) __atomic_store_n(&t->started, true, __ATOMIC_RELAXED);\n"
   s += "    bool dying = from == vu_dead;\n"
   s += "    /* (a region belongs to the task that runs its loop: another task never carves from it) */\n"
-  s += "    from->rg = vu_sp.rg;\n"
+  s += "    from->rg = vu_mem.rg;\n"
   s += "    vu_rg_set(NULL);\n"
   s += "    from->top = vu_top;\n"
   s += "    vu_top = t->top;\n"

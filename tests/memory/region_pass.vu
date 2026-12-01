@@ -1,0 +1,40 @@
+# Pass regions (rg_prep, rt/runtime.c vu_rg): each pass's region gives its chunks back at the pass's
+# end. 20,000 passes of a few KB each stay flat; one pass that makes 64 MB of small strings, then small
+# passes: past 256 chunks (16 MB) the ones given back go back to the system (vu_rg_unchunk).
+fn rss_kb(fs: Fs) -> Int:
+  let st = fs.read("/proc/self/status") else ""
+  for line in st.split("\n"):
+    if line.startswith("VmRSS:"):
+      let parts = line.split()
+      return int(parts[1]) else 0
+  return 0
+
+fn piece(i: Int, j: Int) -> Str:
+  return "piece {i}:{j} of a pass, long enough to be a few dozen bytes"
+
+fn main(fs: Fs):
+  var total = 0
+  var at = 0
+  for i in 0..20000:
+    var parts: [Str] = []
+    for j in 0..50: parts.push(piece(i, j))
+    total += parts.len
+    if i == 1000: at = rss_kb(fs)
+  let after = rss_kb(fs)
+  var bad = ""
+  if after > at + 2000: bad += "small passes: grew from {at} KB to {after} KB; "
+  var at2 = 0
+  for i in 0..300:
+    var parts: [Str] = []
+    var n = 20
+    if i == 0: n = 1000000
+    for j in 0..n: parts.push(piece(i, j))
+    total += parts.len
+    if i == 100: at2 = rss_kb(fs)
+  let peak = rss_kb(fs)
+  # (the big pass's 64 MB of chunks: at most 16 MB of them stay resident after it)
+  if at2 > after + 40000: bad += "after a big pass: {at2} KB resident, {after} KB before it; "
+  if peak > at2 + 2000: bad += "small passes after the big one: grew from {at2} KB to {peak} KB; "
+  if total != 20000 * 50 + 1000000 + 299 * 20: bad += "total {total}"
+  if bad == "": print("ok")
+  else: print(bad)

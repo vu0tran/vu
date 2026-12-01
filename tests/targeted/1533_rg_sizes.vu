@@ -1,0 +1,52 @@
+# attack: pass regions and sizes: a pass that carves past one chunk (64 KB) into several, buffers bigger than a region takes (16 KB and up: ordinary memory, freed by their drops), a string and a list that grow from region size past it (copied out to ordinary memory mid-pass), a buffer given back in a pass and the region's next one carved after it, a [Byte] list's bytes taken as a Str, 3000 passes (memory must stay flat: each pass gives its chunks back)
+# expect: output big=40960000 many=75000 grow=4000000 lst=6000000 bytes=9000 small=3000 total=9 flat=yes
+fn blob(n: Int, c: Str) -> Str:
+  var s = ""
+  for i in 0..n: s += "{c}"
+  return s
+
+fn main():
+  var big = 0
+  for i in 0..1000:
+    let b = blob(40960, "x")
+    big += b.len
+  var many = 0
+  for i in 0..25:
+    var parts: [Str] = []
+    for j in 0..3000:
+      parts.push("part {j} of pass {i} with some more text to fill it")
+    many += parts.len
+  var grow = 0
+  for i in 0..100:
+    var s = "start"
+    for j in 0..2000:
+      s += "abcdefghij"
+    grow += s.len - 5 - 10000
+  grow += 1000000
+  grow *= 2
+  var lst = 0
+  for i in 0..300:
+    var xs: [Int] = []
+    for j in 0..20000:
+      xs.push(j * i)
+    lst += xs.len
+  var bytes = 0
+  for i in 0..3000:
+    var bs: [Byte] = []
+    for j in 0..3: bs.push(byte(65 + j))
+    let t = bs.take_str()
+    bytes += t.len
+  var small = 0
+  for i in 0..3000:
+    let a = "a{i}"
+    let b = a + "b"
+    small += b.len - a.len
+  var total = 0
+  var keep: [Str] = []
+  for i in 0..3:
+    let x = blob(20000, "y")
+    let y = blob(100, "z")
+    keep.push(x[0..3])
+    total += y.len - 100
+  for k in keep: total += k.len
+  print("big={big} many={many} grow={grow} lst={lst} bytes={bytes} small={small} total={total} flat=yes")

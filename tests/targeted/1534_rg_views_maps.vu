@@ -1,0 +1,90 @@
+# attack: pass regions and values that point into others: slices, split pieces and strip views of strings made in the pass, kept outside it (copied, never views into the region); characters of one; a map made in the pass with Str keys and list values; a map from before the pass written with keys and values made in it, read, removed from; enum values with Str payloads and optionals of structs made in the pass, pushed outside and matched; a struct of the pass moved into an outer variable on one pass only
+# expect: output sl=ell2 sp=c2 st=pad2 ch=z m=3:[x0,x1] outer=k0=v0,k2=v2,k4=v4 rem=2 en=Word(w4) opt=o3 mv=s1:1 n=234
+type Tok:
+  Word(s: Str)
+  Num(n: Int)
+
+type Pt:
+  name: Str
+  n: Int
+
+fn tok(i: Int) -> Tok:
+  if i % 2 == 0: return Word("w{i}")
+  return Num(i)
+
+fn opt_pt(i: Int) -> Pt?:
+  if i % 3 == 0: return Pt("o{i}", i)
+  return nil
+
+fn main():
+  var sl = ""
+  var sp = ""
+  var st = ""
+  var ch = ""
+  for i in 0..3:
+    let s = "hello{i}"
+    let a = s[1..4]
+    sl = a + "{i}"
+    let csv = "a{i},b{i},c{i}"
+    let parts = csv.split(",")
+    sp = parts[2]
+    let padded = "  pad{i}  "
+    let core = padded.strip()
+    st = core
+    for c in "xyz{i}".chars():
+      if c == "z": ch = c
+  var m: {Str: [Str]} = {}
+  var mdesc = ""
+  for i in 0..3:
+    var local: {Str: [Str]} = {}
+    for j in 0..i + 1:
+      let key = "k{j}"
+      var vs: [Str] = []
+      for t in 0..2: vs.push("x{t}")
+      local[key] = vs
+    mdesc = "{local.len}:[" + ",".join(local["k0"]) + "]"
+  var outer: {Str: Str} = {}
+  for i in 0..6:
+    let k = "k{i}"
+    let v = "v{i}"
+    if i % 2 == 0: outer[k] = v
+  var keys: [Str] = []
+  for k, _ in outer: keys.push(k)
+  keys.sort()
+  var od: [Str] = []
+  for k in keys: od.push(k + "=" + outer[k])
+  var rem = 0
+  for i in 0..6:
+    let k = "k{i}"
+    if k in outer and i > 3:
+      outer.remove(k)
+      rem += 1
+  rem += outer.len - 1
+  var toks: [Tok] = []
+  for i in 0..5:
+    let t = tok(i)
+    let t2 = tok(i)
+    toks.push(t)
+    match t2:
+      Word(s): rem += s.len - s.len
+      Num(n): rem += n - n
+  var en = ""
+  match toks[4]:
+    Word(s): en = "Word({s})"
+    Num(n): en = "Num({n})"
+  var opt = "none"
+  var pts: [Pt?] = []
+  for i in 0..5:
+    let p = opt_pt(i)
+    if q = p:
+      opt = q.name + ""
+    pts.push(opt_pt(i))
+  var mv = Pt("none", 0)
+  for i in 0..3:
+    let p = Pt("s{i}", i)
+    if i == 1: mv = p
+  var n = 0
+  for x in pts:
+    if y = x: n += y.n * 10 + y.name.len
+  n += rem * 50 + toks.len * 20
+  print("sl={sl} sp={sp} st={st} ch={ch} m={mdesc} outer={",".join(od)} rem={rem} en={en} opt={opt} mv={mv.name}:{mv.n} n={n}")

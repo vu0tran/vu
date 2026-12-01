@@ -499,7 +499,7 @@ static void vu_switch_to(vu_task *t) {
     if (!vu_has_started(t)) __atomic_store_n(&t->started, true, __ATOMIC_RELAXED);
     bool dying = from == vu_dead;
     /* (a region belongs to the task that runs its loop: another task never carves from it) */
-    from->rg = vu_sp.rg;
+    from->rg = vu_mem.rg;
     vu_rg_set(NULL);
     from->top = vu_top;
     vu_top = t->top;

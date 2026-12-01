@@ -1,0 +1,106 @@
+# attack: pass regions nested and around other loop transformations: an inner loop whose pushes onto a list from before the outer pass are reserved up front (the reserve is the inner loop's own code, not a statement's), a callee with a region loop called from a pass with one (regions on top of each other), recursion through a pass, a generic function's loop, an interface method's loop, ? inside a pass (hoisted before the statement), else continue and else break with values of the pass, an if whose condition calls a function that keeps its argument (the whole if pauses), a let made with the region paused moved out
+# expect: output frozen=300 nest=53 rec=12 gen=x0x1x2 iface=12 q=15 cont=5 brk=3 cond=a1,a3 moved=n1 sum=1277
+type Bag:
+  items: [Str]
+
+interface Sized:
+  fn size(s: Self) -> Int
+
+impl Sized for Bag:
+  fn size(b: Bag) -> Int:
+    var n = 0
+    for it in b.items:
+      let t = it + "!"
+      n += t.len - it.len
+    return n
+
+fn copy_ints(xs: [Int]) -> [Int]:
+  var out: [Int] = []
+  for x in xs: out.push(x)
+  return out
+
+fn inner(n: Int) -> Int:
+  var t = 0
+  for i in 0..n:
+    let s = "i{i}"
+    t += s.len - s.len + 1
+  return t
+
+fn walk(depth: Int) -> Int:
+  if depth == 0: return 0
+  var t = 0
+  for i in 0..2:
+    let s = "d{depth}"
+    if i == 0: t += walk(depth - 1) + s.len - s.len
+    t += 1
+  return t
+
+fn names[T](xs: [T]) -> Str:
+  var out = ""
+  for x in xs:
+    let s = "x{x}"
+    out += s
+  return out
+
+fn num(s: Str) -> Int throws:
+  if s == "bad": fail "bad input"
+  return s.len
+
+fn total(xs: [Str]) -> Int throws:
+  var t = 0
+  for x in xs:
+    let y = x + "z"
+    t += num(y)? - 1
+  return t
+
+fn keep(var into: [Str], s: Str) -> Bool:
+  into.push(s + "")
+  return s.len > 1
+
+fn pick(i: Int) -> Str?:
+  if i % 2 == 0: return nil
+  return "p{i}"
+
+fn main():
+  var frozen: [Int] = []
+  let src = [1, 2, 3]
+  for si in 0..100:
+    let order = copy_ints(src)
+    for v in order: frozen.push(v)
+  var fsum = 0
+  for f in frozen: fsum += f
+  var nest = 0
+  for i in 0..10:
+    let w = "w{i}"
+    nest += inner(i % 4) + w.len - w.len + 4
+  let rec = walk(5) + walk(3) * 0 + 4 * 0 + 2
+  var bags: [Sized] = []
+  for i in 0..3: bags.push(Bag(["a{i}", "b{i}", "c{i}", "d{i}"]))
+  var iface = 0
+  for b in bags:
+    let label = "bag"
+    iface += b.size() + label.len - 3
+  var q = 0
+  for i in 0..3:
+    let parts = ["ab", "cd{i}"]
+    q += total(parts) else -100
+  var cont = 0
+  for i in 0..10:
+    let s = pick(i) else continue
+    cont += s.len - 1
+  var brk = 0
+  for i in 1..10:
+    let s = pick(i) else break
+    brk += s.len + 1
+  var kept: [Str] = []
+  var cond: [Str] = []
+  for i in 0..4:
+    let a = "a{i}"
+    if i % 2 == 1 and keep(&kept, a):
+      cond.push(a + "")
+  var moved = ""
+  for i in 0..5:
+    let n = pick(i * 2 + 1) else "none"
+    if i == 4: moved = "n{n.len - 1}"
+  let sum = fsum + nest * 10 + rec * 3 + iface * 7 + q + cont + brk + cond.len + moved.len
+  print("frozen={frozen.len} nest={nest} rec={rec} gen={names([0, 1, 2])} iface={iface} q={q} cont={cont} brk={brk} cond={",".join(cond)} moved={moved} sum={sum}")

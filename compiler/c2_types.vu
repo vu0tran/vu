@@ -2021,11 +2021,12 @@ fn move_place(var g: G, p: Place, line: Int) -> Str:
   # (in a pass with a region, a statement that writes outside the pass copies the pass's strings it
   # would move there: the copy is made with the region paused, so it's ordinary memory; moving any
   # other value of the pass there turns the region off: rg_stmt)
+  var rg_copy = false
   if g.rg_sids.len > 0 and rg_watched(g, v):
     let si = g.rg_sids[g.rg_sids.len - 1]
     if g.rg_st[si].outer:
-      if p.ty == "Str": return "vu_str_dup(&" + p.code + ")"
-      g.rg_st[si].moves = true
+      if p.ty == "Str": rg_copy = true
+      else: g.rg_st[si].moves = true
   if p.ty == "Str" and (not p.is_name or g.vars[v].kind != "local" or g.vars[v].frozen.len > 0):
     return "vu_str_dup(&" + p.code + ")"
   # A Str variable is moved only where that's its last use (in the block that declared it, not mentioned
@@ -2051,6 +2052,9 @@ fn move_place(var g: G, p: Place, line: Int) -> Str:
     err(g, line, "'" + g.vars[v].name + "' can't be moved while the loop/binding on line {lnum(g.vars[v].frozen[nf - 1].line)} is borrowing it")
   soft_copy(&g, v)
   own_list_views(&g, v)
+  # (copied only when the loop's region stays on: else moved as always, and the drop at the end of
+  # its block, of a variable VU_MV emptied, does nothing)
+  if rg_copy: return "(VU_RON_{g.rg_k} ? vu_str_dup(&" + p.code + ") : VU_MV(" + g.vars[v].cname + "))"
   g.vars[v].state = "yes"
   g.vars[v].moved_line = line
   return "VU_MV(" + g.vars[v].cname + ")"

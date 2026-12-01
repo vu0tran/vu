@@ -1548,12 +1548,12 @@ fn rg_own(n: Node) -> [Node]:
 # What statement n of a pass does, from its syntax (before it's generated): it writes outside the
 # pass (outer), must pause whatever it calls (uncond), and could hand the pass's values to what
 # outlives it (viol).
-fn rg_syn(g: G, n: Node, var st: RgSt):
+fn rg_syn(var g: G, n: Node, var st: RgSt):
   let k = n.k
   let own = rg_own(n)
   if k == "assign":
     let r = rg_root(g, n.kids[0])
-    if r < 0 or rg_outside(g, r): st.outer = true
+    if (r < 0 or rg_outside(g, r)) and not rg_plain_target(&g, n.kids[0]): st.outer = true
   if k == "return" and n.kids.len > 0 and not is_copy(g, g.ret): st.outer = true
   if k == "fail" or k == "spawn" or k == "select":
     st.outer = true
@@ -1578,6 +1578,22 @@ fn rg_syn(g: G, n: Node, var st: RgSt):
       if not rg_target_ok(g, own[0], st.outer): st.viol = true
       continue
     if not rg_bok(g, own[i], xok, st.outer): st.viol = true
+
+# A plain value (an Int, a plain struct) in a field or a list's element: writing it there keeps
+# nothing the pass made (a map's element would keep its key).
+fn rg_plain_target(var g: G, t: Node) -> Bool:
+  if t.k != "field" and t.k != "index": return false
+  let tt = probe_type(&g, t)
+  if not is_copy(g, tt): return false
+  var c = copy_node(t)
+  while c.k == "field" or c.k == "index":
+    if c.k == "index":
+      if c.kids.len < 2: return false
+      let bt = probe_type(&g, c.kids[0])
+      let it = probe_type(&g, c.kids[1])
+      if tkind(g, bt) != "list" or not is_copy(g, it): return false
+    c = copy_node(c.kids[0])
+  return c.k == "name"
 
 fn rg_target_ok(g: G, t: Node, outer: Bool) -> Bool:
   if t.k == "name": return true
@@ -1607,7 +1623,7 @@ fn rg_stmt(var g: G, n: Node, hoist: Bool) -> Bool:
   var parent = -1
   if g.rg_sids.len > 0: parent = g.rg_sids[g.rg_sids.len - 1]
   var st = RgSt(g.rg_k, parent, n.line, [], false, false, false, false)
-  rg_syn(g, n, &st)
+  rg_syn(&g, n, &st)
   g.rg_st.push(st)
   let k = g.rg_k
   let mark = "/*vu_rgs{sid}*/"
@@ -1653,6 +1669,8 @@ fn rg_allocs(g: G, e: Node, var calls: [Str]) -> Bool:
       if p.k == "part": return true
   if k == "list" or k == "map" or k == "lambda" or k == "fnstmt" or k == "spawn": return true
   if k == "bin" and e.op == "+" and plus_text(e): return true
+  # (s += "..." appends to a Str, which may grow it)
+  if k == "assign" and e.op == "+=" and e.kids.len == 2 and (e.kids[1].k == "str" or e.kids[1].k == "slice" or plus_text(e.kids[1])): return true
   if k == "call":
     let c = e.kids[0]
     if c.k == "name":
@@ -1674,24 +1692,58 @@ fn rg_allocs(g: G, e: Node, var calls: [Str]) -> Bool:
 
 # Whether a loop's body makes something on the heap in a statement that won't pause its region:
 # one that writes a variable from before the loop (not a plain one), returns or fails pauses anyway.
-fn rg_pays(g: G, b: Node, var calls: [Str]) -> Bool:
-  for st in b.kids:
-    if rg_pays_st(g, st, &calls): return true
-  return false
+# A loop's body weighed for a region (pw: what it makes on the heap in statements that won't pause the
+# region, a call to a function that may make something counting 4 and anything else 1; pz: statements
+# that will pause it, which cost a little each pass: one that writes a variable from before the loop
+# (not a plain one), returns, fails, or calls the network, files or the OS). A let whose name such a
+# statement then uses makes what it makes for something outside the pass (its Str is copied there):
+# that counts against the region too. (uses: the names the pausing statements mention)
+fn rg_weigh(g: G, b: Node, var pw: Int, var pz: Int):
+  var uses: {Str: Bool} = {}
+  for st in b.kids: rg_pause_names(g, st, &uses)
+  for st in b.kids: rg_weigh_st(g, st, uses, &pw, &pz)
 
-fn rg_pays_st(g: G, st: Node, var calls: [Str]) -> Bool:
+fn rg_pauses_st(g: G, st: Node) -> Bool:
   let k = st.k
-  if k == "block": return rg_pays(g, st, &calls)
-  if k == "return" or k == "fail": return false
+  if k == "return" or k == "fail": return true
   if k == "assign":
     let r = rg_root(g, st.kids[0])
-    if r >= 0 and not is_copy(g, g.vars[r].ty): return false
-  if k == "exprstmt" and rg_pre_writes(g, st): return false
+    if r >= 0 and not is_copy(g, g.vars[r].ty): return true
+  return (k == "exprstmt" or k == "let" or k == "assign") and (rg_pre_writes(g, st) or rg_cap_call(g, st))
+
+fn rg_pause_names(g: G, st: Node, var uses: {Str: Bool}):
+  if st.k == "block" or st.k == "if" or st.k == "while" or st.k == "range" or st.k == "each" or st.k == "match" or st.k == "arm":
+    for x in st.kids: rg_pause_names(g, x, &uses)
+    return
+  if rg_pauses_st(g, st): collect_names(st, &uses)
+
+fn rg_weigh_st(g: G, st: Node, uses: {Str: Bool}, var pw: Int, var pz: Int):
+  let k = st.k
+  if k == "block":
+    for x in st.kids: rg_weigh_st(g, x, uses, &pw, &pz)
+    return
+  if rg_pauses_st(g, st):
+    pz += 1
+    return
   if k == "if" or k == "while" or k == "range" or k == "each" or k == "match" or k == "arm":
-    for x in st.kids:
-      if rg_pays_st(g, x, &calls): return true
-    return false
-  return rg_allocs(g, st, &calls)
+    for x in st.kids: rg_weigh_st(g, x, uses, &pw, &pz)
+    return
+  var calls: [Str] = []
+  var w = 0
+  if rg_allocs(g, st, &calls): w += 1
+  for c in calls:
+    if g.rg_alloc.get(c, true): w += 4
+  if w > 0 and k == "let" and st.name in uses: pz += 1
+  else: pw += w
+
+# a call of a method of the network, files or the OS (a capability) in e
+fn rg_cap_call(g: G, e: Node) -> Bool:
+  if e.k == "call" and e.kids[0].k == "field" and e.kids[0].kids.len > 0 and e.kids[0].kids[0].k == "name":
+    let v = lookup(g, e.kids[0].kids[0].name)
+    if v >= 0 and tkind(g, g.vars[v].ty) == "cap": return true
+  for x in e.kids:
+    if rg_cap_call(g, x): return true
+  return false
 
 # (rg_writes before the loop's variables exist: any variable found is from before the loop)
 fn rg_pre_writes(g: G, e: Node) -> Bool:
@@ -1737,11 +1789,12 @@ fn rg_prep(var g: G, n: Node) -> Int:
   let body = n.kids[n.kids.len - 1]
   if body.k != "block" or body.id in g.rg_body: return -1
   if rg_has_kind(body, "lambda") or rg_has_kind(body, "fnstmt") or rg_has_kind(body, "spawn") or rg_has_kind(body, "select"): return -1
-  var calls: [Str] = []
-  var pays = rg_pays(g, body, &calls)
-  for c in calls:
-    if g.rg_alloc.get(c, true): pays = true
-  if not pays: return -1
+  # (a pass that makes nothing on the heap gains nothing, and one whose statements mostly pause the
+  # region loses: each pause costs a little; rg_weigh)
+  var pw = 0
+  var pz = 0
+  rg_weigh(g, body, &pw, &pz)
+  if pw == 0 or pw < pz: return -1
   let k = g.rg_n
   g.rg_n += 1
   let cname = tmp(&g)
