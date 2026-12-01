@@ -893,10 +893,11 @@ static void *vu_malloc(size_t n) { void *p = malloc(n); if (!p) vu_oom(); return
 #else
 #define VU_RG_RZ ((size_t)0)
 #endif
-/* A loop's region (declared before the loop, given back with the block around it): cur..end is
-   where the next buffer goes; first is the chunk each pass starts in (kept between passes); more, the
-   chunks a pass needed past it (given back at the pass's end); prev, the region that was on before
-   this pass (an enclosing loop's, or a calling function's). */
+/* A loop's region (a hidden local before the loop): cur..end is where the next buffer goes; first, the
+   chunk a pass starts in (in a program with tasks, given back to the thread's few at the pass's end,
+   vu_rg_give; else kept for the next pass, and given back with the loop); more, the chunks a pass
+   needed past that (given back to the pool); prev, the region that was on before this pass (an
+   enclosing loop's, or a calling function's); off, a pass nested too deep to have one (VU_RG_DEPTH). */
 typedef struct vu_rg { char *cur, *end, *first, *more; struct vu_rg *prev; int off; } vu_rg;
 /* (passes with regions nested deeper than this, a recursion through loops, run with none: each region
    on holds a chunk, and 2,000 of them held 32 MB) */
@@ -1053,9 +1054,10 @@ __attribute__((noinline)) static void vu_rg_unchunk(char *c) {
 }
 /* n bytes (a multiple of 8) from r, past the end of its chunk: a new chunk (NULL if none, or if n is
    more than a chunk holds: the caller then uses ordinary memory). */
+static char *vu_rg_take(void);
 __attribute__((noinline)) static void *vu_rg_slow(vu_rg *r, size_t n) {
     if (n + VU_RG_RZ > VU_RG_CHUNK - VU_RG_HDR) return NULL;
-    char *c = vu_rg_chunk();
+    char *c = vu_rg_take();
     if (!c) return NULL;
     if (!r->first) { r->first = c; memset(c, 0, sizeof(void *)); }
     else { memcpy(c, &r->more, sizeof(void *)); r->more = c; }
@@ -1112,7 +1114,7 @@ typedef struct { void *free[VU_LMAX / 8 + 1]; uint32_t num[VU_LMAX / 8 + 1]; } v
 /* (the string and list free lists and the thread's pass region, vu_rg, in one thread-local: on macOS
    each thread-local's address is a call, and an allocation, a free or a pass's start then finds all
    three with one) */
-typedef struct { vu_spool s; vu_lpool l; vu_rg *rg; int64_t rgdepth; } vu_mem_t;
+typedef struct { vu_spool s; vu_lpool l; vu_rg *rg; int64_t rgdepth; char *rgc[4]; int rgn; } vu_mem_t;
 VU_G VU_TL vu_mem_t vu_mem;
 #define vu_sp (vu_mem.s)
 #define vu_lp (vu_mem.l)
@@ -1275,18 +1277,34 @@ __attribute__((noinline)) static void vu_lfree(void *p, size_t b) {
 #endif
     free(p);
 }
-/* (pass regions: see vu_rg above) The thread's region is in vu_mem, with the free lists. */
+/* (pass regions: see vu_rg above) The thread's region is in vu_mem, with the free lists, and so are
+   the last chunks its passes gave back: the next pass on the thread, of whichever loop or task, takes
+   the one given back last, which is in cache (each of 50 connections' tasks keeping its own chunk
+   between requests made an HTTP server 9% slower). */
+static char *vu_rg_take(void) {
+    vu_mem_t *m = &vu_mem;
+    if (m->rgn > 0) return m->rgc[--m->rgn];
+    return vu_rg_chunk();
+}
+static void vu_rg_give(char *c) {
+    vu_mem_t *m = &vu_mem;
+    memset(c, 0, sizeof(void *));
+    if (m->rgn < 4) { m->rgc[m->rgn++] = c; return; }
+    vu_rg_unchunk(c);
+}
 static inline void vu_rg_set(vu_rg *r) { vu_mem.rg = r; }
 /* A pass begins: r is on, carving from the start of its first chunk. */
 static inline void vu_rg_enter(vu_rg *r) {
     r->prev = vu_mem.rg;
     r->off = ++vu_mem.rgdepth > VU_RG_DEPTH;
     if (__builtin_expect(r->off, 0)) { vu_rg_set(NULL); return; }   /* (too deep: no region; see VU_RG_DEPTH) */
+#if !defined(VU_MT) && !defined(VU_RG_ASAN)
     if (r->first) { r->cur = r->first + VU_RG_HDR; r->end = r->first + VU_RG_CHUNK; }
+#endif
     vu_rg_set(r);
 }
 /* A pass ends (at its end, continue, break, return or fail): the region that was on before is on
-   again, and everything the pass carved is given back (chunks past the first to the pool). */
+   again, and everything the pass carved is given back. */
 static inline void vu_rg_leave(vu_rg *r) {
     vu_rg_set(r->prev);
     vu_mem.rgdepth--;
@@ -1295,15 +1313,14 @@ static inline void vu_rg_leave(vu_rg *r) {
     /* (every chunk goes back, to wait poisoned: the next pass carves fresh memory) */
     if (r->first) { memcpy(r->first, &r->more, sizeof(void *)); vu_rg_unchunk(r->first); r->first = NULL; r->more = NULL; }
 #endif
-    if (r->more) {
-        vu_rg_unchunk(r->more);
-        r->more = NULL;
-        VU_RG_POISON(r->first + VU_RG_HDR, VU_RG_CHUNK - VU_RG_HDR);
-    } else if (r->first) VU_RG_POISON(r->first + VU_RG_HDR, (size_t)(r->cur - (r->first + VU_RG_HDR)));
+    if (r->more) { vu_rg_unchunk(r->more); r->more = NULL; }
+#if defined(VU_MT)
+    if (r->first) { vu_rg_give(r->first); r->first = NULL; }
+#endif
     r->cur = r->end = NULL;
 }
-/* The block around the loop ends: its first chunk back to the pool. */
-static inline void vu_rg_drop(vu_rg *r) { if (r->first) { vu_rg_unchunk(r->first); r->first = NULL; } }
+/* The block around the loop ends: the chunk its passes started in goes back to the thread's few. */
+static inline void vu_rg_drop(vu_rg *r) { if (r->first) { vu_rg_give(r->first); r->first = NULL; } }
 /* A statement that writes outside the pass, or calls what might keep a value, runs with no region on
    (what it makes is ordinary memory); resumed after it. */
 static inline vu_rg *vu_rg_pause(void) { vu_rg *r = vu_mem.rg; vu_rg_set(NULL); return r; }
