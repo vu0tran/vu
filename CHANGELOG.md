@@ -6830,3 +6830,82 @@ new tests with every threshold forced and with the smallest and largest caches, 
 the par, autopar and parmap tests and 1523/1526/1527 (2 rounds, TSan and optimized), try.sh on ten of the
 branches' tests and every new one. Duplicate test numbers: only the old 827-847 ones and main's 1122
 (a stray binary and C file committed beside 1122_gather_overflow.vu). Not run here: the full gate.
+
+## Thread-locals without _tlv_get_addr on macOS (branch idea-tls-hoist)
+
+On macOS a `__thread` variable's address is a call through its descriptor to `_tlv_get_addr` (12
+instructions with two indirect branches) in every function that uses it. Profiling
+bench/http/server.vu (VU_THREADS=1, wrk -t1 -c50) with `sample` put `_tlv_get_addr` at 140 of about
+3,950 worker-thread samples for the JSON request (3.5%) and 56 for hello (1.4%), called from
+`vu_sfree_`, `vu_str_reserve` (the string free lists), `vu_block`, `vu_wait_fd`, `vu_drain` and
+`vu_wake` (the scheduler). Programs whose Vu code runs on one thread already keep that state in plain
+statics (VU_ONE_THREAD), and on Linux an executable's thread-locals are one instruction away, so this
+is for macOS arm64 programs with tasks, par loops or exported functions.
+
+The hot thread-locals are now VU_FTL variables (rt/runtime.c): the string and list free lists
+(`vu_sp`, `vu_lp`), the bump allocator (`vu_bm`), the stack bounds (`vu_th`), the scheduler state
+(`vu_sch`, tasks.c: the current task, the timer heap, the stack pool...), and the generated node free
+lists and drop floor (`vu_tl`, c5_build.vu). Each is still a `__thread` variable; a constructor also
+makes a pthread key for it, checks that the slot written by `pthread_setspecific` is the one read
+inline (TPIDRRO_EL0's table, what `pthread_getspecific` reads), and stores the variable's address
+there for the main thread; the threads the runtime starts (task loops, the par pool, main's thread,
+signals, DNS) fill their slots first thing (`vu_ftl_fill`). `name_p()` is one asm statement: load the
+key, read the slot (six instructions, no call), and only if the key or the slot is empty (a thread C
+code started, a thread whose key destructors have run, a failed check) fall back to the
+`_tlv_get_addr` call clang itself would write. The asm has no inputs and no memory operands, so the C
+compiler treats it as it treats a thread-local's address: computed once per function and hoisted out
+of loops.
+
+Why it's safe with tasks: the value may stay in a register across calls, exactly as the address of
+a `__thread` variable already does with clang and gcc. That was already the rule the runtime depends
+on: a task that has started never moves to another thread (`vu_steal` takes only tasks that haven't
+run), and a par loop's body is a function of its own on each pool thread (OpenMP's threads are
+foreign threads and take the fallback). So nothing new can be cached across a switch.
+
+Two first versions measured worse and were dropped: a volatile slot read at every use (no CSE: a drop
+read it four times where one `_tlv_get_addr` call had served the function), and a non-volatile read
+with a C null check and slow path (strtasks +8.5% instructions: the check at each of 26 inlined
+allocation sites could not be folded, where the `_tlv_get_addr` call had been hoisted out of the
+loop).
+
+Measured on the shared M1 Max (medians of 5 alternated runs, instructions retired and times from
+`/usr/bin/time -l`; old = main's compiler c5ec5ffa, new = this branch; same output):
+
+| program | old | new |
+|---|---|---|
+| strtasks (4 tasks building and dropping strings and lists, VU_THREADS=1) | 22.45 G, 1.27 s | **21.74 G** (-3.2%), 1.22 s |
+| pingpong (17 tasks in a ring of channels, VU_THREADS=1) | 5.84 G, 0.58 s | **5.38 G** (-7.9%), 0.48 s |
+| pingpong, every thread | 28.43 G, 4.82 s | **26.12 G** (-8.1%), 4.41 s |
+| bench/mem/btp.vu 20 (binary-trees, depths in a par loop) | 16.28 G, 1.30 s CPU | **15.03 G** (-7.7%), 1.20 s CPU |
+| bench/http hello: user CPU per request | 785 ns | **730 ns** (-7%) |
+| bench/http json: user CPU per request | 9,461 ns | **9,080 ns** (-4%) |
+| examples binarytrees 18, nbody, fannkuch 10 (one thread) | 2.849 / 0.873 / 1.346 G | the same (±0.02%) |
+| the compiler checking itself | 4.906 G | 4.911 G (noise) |
+
+The HTTP server's instructions per request are mostly the kernel's (`sendto`, `read`, `kevent`):
+-0.7% (hello) and -0.9% (json) of the total; its requests per second moved within the noise of a
+machine whose load halved them between two runs (hello 97.6k -> 98.5k, json 57.3k -> 57.7k). Not
+measured on Linux: nothing changes there (`name_p()` is the variable's address, the same code as
+before), which CI checks.
+
+Attack rounds:
+1. Targeted 1529-1532: 48 tasks on every thread allocating, sleeping and waiting on channels between
+   allocations and frees; par loops inside six tasks and in main (pool threads' slots); a task that
+   panics after a wait while eight others churn; own closures sent to task threads that build and
+   drop 100,000-node chains (the drop floor and to-do list) and recurse 2,000 deep. Found nothing
+   (try.sh: ASan/UBSan clean; run_mt.sh: TSan and optimized, 3 rounds each, clean).
+2. Every thread on the fallback (the constructor's key creation skipped, then the fill skipped, in the
+   emitted C, under ASan, on 1529/1530/1532/483/484): **a link error**: when the C code never took the
+   variable's address, clang dropped the static `__thread` variable the asm still named. The variable
+   (and the key, which only the asm reads) is now `used`. Also: the fallback call now runs 128 bytes
+   below the stack pointer, in case a compiler keeps a red zone in a function it thinks makes no calls
+   (clang and gcc don't on arm64; cheap insurance on a path taken once per foreign thread).
+3. Split builds (run_split.sh, every targeted test in 2 to 40 parts), --lib from 1 and 8 C threads with
+   ASan (run_lib.sh: the fallback on foreign threads, slots cleared as they end), --profile with tasks
+   (run_profile.sh), memo builds (run_memo.sh: per-thread caches dropped by a key destructor) and debug
+   builds (run_debug.sh): found nothing new.
+
+Tests: run_quick.sh '' (1189 targeted, before 1529-1532 were added) passed; run_mt.sh 75 of 76 (754_http_ssrf
+doesn't build with Apple clang here, no OpenSSL headers: the same with main's compiler); run_cli.sh all
+but `build --static` (known on macOS); run_profile.sh's three hot.vu checks fail on this loaded machine
+with main's compiler too (4 samples); run_net.sh needs Linux's /proc. Not run here: the full gate.
