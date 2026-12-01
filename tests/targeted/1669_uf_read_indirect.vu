@@ -1,0 +1,69 @@
+# attack: fields read only through an interface (dynamic and bound), a function value, a Shared value from a task, a struct in an enum's payload, and a borrowing callee that builds a struct from a view
+# expect: output cat! dog! 4 2 7 click 9 key 5 owner-one-long
+interface Named:
+  fn label(x: Self) -> Str
+
+type Pet:
+  name: Str
+  legs: Int
+  owner: Str
+
+impl Named for Pet:
+  fn label(p: Pet) -> Str:
+    return p.name + "!"
+
+type Cfg:
+  limit: Int
+  host: Str
+  unused: [Str]
+
+type Spot:
+  x: Int
+  y: Int
+
+type Ev:
+  Click(at: Spot)
+  Key(code: Int)
+
+type Holder:
+  s: Str
+
+fn legs_of(p: Pet) -> Int:
+  return p.legs
+
+fn wrap(s: Str) -> Holder:
+  return Holder(s)
+
+fn bound_label[T: Named](x: T) -> Str:
+  return label(x)
+
+fn work(own c: Shared[Cfg], own ch: Chan[Str]):
+  ch.send("{c.value.limit}")
+
+fn holders(text: Str) -> [Holder] throws:
+  let pets = from_json(text, [Pet])?
+  var hs: [Holder] = []
+  for p in pets: hs.push(wrap(p.owner))
+  return hs
+
+fn main() throws:
+  let pets = from_json("[{{\"name\": \"rex\", \"legs\": 4, \"owner\": \"ann\"}}, {{\"name\": \"tweety\", \"legs\": 2, \"owner\": \"bob\"}}]", [Pet])?
+  let ns: [Named] = [from_json("{{\"name\": \"cat\", \"legs\": 4, \"owner\": \"c\"}}", Pet)?]
+  let dog = from_json("{{\"name\": \"dog\", \"legs\": 4, \"owner\": \"d\"}}", Pet)?
+  var out = label(ns[0]) + " " + bound_label(dog)
+  let f = legs_of
+  for p in pets: out += " {f(p)}"
+  let cfg = share(from_json("{{\"limit\": 7, \"host\": \"h\", \"unused\": [\"u\"]}}", Cfg)?)
+  let ch: Chan[Str] = chan(1)
+  spawn work(cfg.share(), ch.share())
+  out += " " + (ch.recv() else "")
+  let evs = from_json("[{{\"Click\": {{\"at\": {{\"x\": 3, \"y\": 9}}}}}}, {{\"Key\": {{\"code\": 5}}}}]", [Ev])?
+  for e in evs:
+    match e:
+      Click(at): out += " click {at.y}"
+      Key(code): out += " key {code}"
+  var junk: [Str] = []
+  let hs = holders("[{{\"name\": \"a\", \"legs\": 1, \"owner\": \"owner-one-long\"}}]" + " ")?
+  for j in 0..10: junk.push("XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX{j}")
+  out += " " + hs[0].s
+  print(out)

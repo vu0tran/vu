@@ -54,6 +54,8 @@ typedef struct {
     int depth;
     vu_str err;    /* what went wrong, and where */
     vu_str path;   /* where in the value: items[3].qty (built as the decoders return) */
+    bool views;    /* a string with no escapes may be a view of the text, which outlives the value
+                      (the compiler proves it: jview_scan) */
 } vu_jp;
 static bool vu_jfail(vu_jp *j, const char *what) {
     if (!j->err.len) {
@@ -77,7 +79,8 @@ static void vu_jpath(vu_jp *j, const char *name, int64_t n, int64_t index) {
     drop_Str(&j->path);
     j->path = p;
 }
-static void vu_jws(vu_jp *j) {
+static inline void vu_jws(vu_jp *j) {
+    if (j->p < j->end && *j->p > ' ') return;   /* (most values follow without a space) */
     while (j->p < j->end && (*j->p == ' ' || *j->p == '\n' || *j->p == '\r' || *j->p == '\t')) j->p++;
 }
 static bool vu_jword(vu_jp *j, const char *w, size_t n) {
@@ -186,15 +189,33 @@ static void vu_jutf8(vu_str *o, int cp) {
     else { b[0] = (uint8_t)(0xF0 | (cp >> 18)); b[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F)); b[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F)); b[3] = (uint8_t)(0x80 | (cp & 0x3F)); n = 4; }
     vu_str_cat_bytes(o, b, n);
 }
+/* The end of the run of plain bytes in a string from p (printable ASCII but '"' and '\\'): the scan
+   every string, key and skipped value goes through. */
+static inline const uint8_t *vu_jplain(const uint8_t *p, const uint8_t *e) {
+    while (p < e && *p >= 0x20 && *p != '"' && *p != '\\' && *p < 0x80) p++;
+    return p;
+}
 /* A string (the opening quote is next): escapes decoded, UTF-8 checked. */
 static bool vu_jdec_Str(vu_jp *j, vu_str *out) {
     vu_jws(j);
     if (j->p >= j->end || *j->p != '"') return vu_jfail(j, "expected a string");
     const uint8_t *p = ++j->p, *e = j->end;
+    if (j->views) {
+        /* (an empty string stays {0}, as below: an empty map key is named [0] in an error's path) */
+        const uint8_t *q = p;
+        for (;;) {
+            q = vu_jplain(q, e);
+            if (q >= e || *q < 0x80) break;
+            size_t k = vu_utf8_len(q, (size_t)(e - q));
+            if (!k) break;
+            q += k;
+        }
+        if (q < e && *q == '"' && q > p) { *out = (vu_str){(uint8_t *)p, (int64_t)(q - p), -1}; j->p = q + 1; return true; }
+    }
     vu_str s = {0};
     for (;;) {
         const uint8_t *run = p;
-        while (p < e && *p >= 0x20 && *p != '"' && *p != '\\' && *p < 0x80) p++;
+        p = vu_jplain(p, e);
         if (p > run) vu_str_cat_bytes(&s, run, (int64_t)(p - run));
         if (p >= e) { j->p = p; drop_Str(&s); return vu_jfail(j, "unterminated string"); }
         uint8_t c = *p;
@@ -226,6 +247,44 @@ static bool vu_jdec_Str(vu_jp *j, vu_str *out) {
         vu_jutf8(&s, cp);
     }
 }
+/* Checks a string as vu_jdec_Str reads it (the same errors at the same bytes), keeping nothing: for
+   values the program never reads (a field it has no use for, an unknown key). */
+static bool vu_jchk_Str(vu_jp *j) {
+    vu_jws(j);
+    if (j->p >= j->end || *j->p != '"') return vu_jfail(j, "expected a string");
+    const uint8_t *p = ++j->p, *e = j->end;
+    for (;;) {
+        p = vu_jplain(p, e);
+        if (p >= e) { j->p = p; return vu_jfail(j, "unterminated string"); }
+        uint8_t c = *p;
+        if (c == '"') { j->p = p + 1; return true; }
+        if (c < 0x20) { j->p = p; return vu_jfail(j, "control character in a string"); }
+        if (c >= 0x80) {
+            size_t k = vu_utf8_len(p, (size_t)(e - p));
+            if (!k) { j->p = p; return vu_jfail(j, "invalid UTF-8 in a string"); }
+            p += k;
+            continue;
+        }
+        if (p + 1 >= e) { j->p = p; return vu_jfail(j, "unterminated string"); }
+        uint8_t x = p[1];
+        if (x == '"' || x == '\\' || x == '/' || x == 'n' || x == 't' || x == 'r' || x == 'b' || x == 'f') { p += 2; continue; }
+        if (x != 'u') { j->p = p; return vu_jfail(j, "bad escape in a string"); }
+        int cp = e - p >= 6 ? vu_jhex4(p + 2) : -1;
+        if (cp < 0) { j->p = p; return vu_jfail(j, "bad \\u escape"); }
+        p += 6;
+        if (cp >= 0xD800 && cp < 0xDC00) {
+            int lo = e - p >= 6 && p[0] == '\\' && p[1] == 'u' ? vu_jhex4(p + 2) : -1;
+            if (lo < 0xDC00 || lo >= 0xE000) { j->p = p - 6; return vu_jfail(j, "unpaired surrogate in a string"); }
+            p += 6;
+        } else if (cp >= 0xDC00 && cp < 0xE000) { j->p = p - 6; return vu_jfail(j, "unpaired surrogate in a string"); }
+    }
+}
+/* The other plain values, checked the same way */
+static bool vu_jchk_Int(vu_jp *j) { int64_t v; return vu_jdec_Int(j, &v); }
+static bool vu_jchk_I32(vu_jp *j) { int64_t v; return vu_jdec_I32(j, &v); }
+static bool vu_jchk_Byte(vu_jp *j) { uint8_t v; return vu_jdec_Byte(j, &v); }
+static bool vu_jchk_Bool(vu_jp *j) { bool v; return vu_jdec_Bool(j, &v); }
+static bool vu_jchk_Float(vu_jp *j) { double v; return vu_jdec_Float(j, &v); }
 static bool vu_jdeeper(vu_jp *j) {
     if (++j->depth > VU_JSON_DEPTH) return vu_jfail(j, "nested deeper than 1000 levels");
     return true;
@@ -278,9 +337,7 @@ static int vu_jobj_key(vu_jp *j, bool first, vu_str *key) {
         vu_jws(j);
     }
     const uint8_t *q = j->p + 1;
-    if (j->p < j->end && *j->p == '"') {
-        while (q < j->end && *q >= 0x20 && *q < 0x80 && *q != '"' && *q != '\\') q++;
-    }
+    if (j->p < j->end && *j->p == '"') q = vu_jplain(q, j->end);
     if (q < j->end && *q == '"' && *j->p == '"') {
         *key = (vu_str){(uint8_t *)(j->p + 1), (int64_t)(q - j->p - 1), -1};
         j->p = q + 1;
@@ -291,12 +348,29 @@ static int vu_jobj_key(vu_jp *j, bool first, vu_str *key) {
     return 1;
 }
 static bool vu_jkey(const vu_str *k, const char *name, int64_t n) { return k->len == n && memcmp(k->data, name, (size_t)n) == 0; }
-/* Skips any value (a field the type doesn't have). */
+/* vu_jobj_key for an object whose keys are only checked (a skipped value): 1 when a key and its ':'
+   were read, 0 at the end '}', -1 on an error. */
+static int vu_jobj_skipkey(vu_jp *j, bool first) {
+    vu_jws(j);
+    if (j->p < j->end && *j->p == '}') { j->p++; j->depth--; return 0; }
+    if (!first) {
+        if (j->p >= j->end || *j->p != ',') { vu_jfail(j, "expected ',' or '}'"); return -1; }
+        j->p++;
+        vu_jws(j);
+    }
+    if (!vu_jchk_Str(j)) return -1;
+    vu_jws(j);
+    if (j->p >= j->end || *j->p != ':') { vu_jfail(j, "expected ':'"); return -1; }
+    j->p++;
+    return 1;
+}
+/* Skips any value (a field the type doesn't have, or one the program never reads), checking it as
+   reading it would but building nothing. */
 static bool vu_jskip(vu_jp *j) {
     vu_jws(j);
     if (j->p >= j->end) return vu_jfail(j, "expected a value");
     uint8_t c = *j->p;
-    if (c == '"') { vu_str s = {0}; if (!vu_jdec_Str(j, &s)) return false; drop_Str(&s); return true; }
+    if (c == '"') return vu_jchk_Str(j);
     if (c == 't' || c == 'f') { bool b; return vu_jdec_Bool(j, &b); }
     if (c == 'n') { if (vu_jnull(j)) return true; return vu_jfail(j, "expected a value"); }
     if (c == '[') {
@@ -310,10 +384,8 @@ static bool vu_jskip(vu_jp *j) {
     if (c == '{') {
         if (!vu_jobj_begin(j)) return false;
         for (bool first = true;; first = false) {
-            vu_str k = {0};
-            int r = vu_jobj_next(j, first, &k);
+            int r = vu_jobj_skipkey(j, first);
             if (r <= 0) return r == 0;
-            drop_Str(&k);
             if (!vu_jskip(j)) return false;
         }
     }

@@ -1,0 +1,59 @@
+# attack: fields the program never reads still give from_json's errors, the same message at the same byte (wrong kinds, too large, out of range, missing, bad escapes, invalid UTF-8, deep nesting)
+# expect: output ok 1 | name: expected a string at byte 18 | n: number too large for an Int at byte 28 | n: expected a whole number at byte 28 | f: number too large for a Float at byte 36 | b: expected a number from 0 to 255 at byte 44 | ok: expected true or false at byte 53 | xs[1]: expected a number at byte 69 | m.a: expected a string at byte 80 | m[0]: expected a string at byte 79 | o: expected a string at byte 83 | missing field 'm' at byte 68 | name: bad escape in a string at byte 20 | name: unpaired surrogate in a string at byte 20 | name: bad \u escape at byte 20 | name: control character in a string at byte 20 | name: invalid UTF-8 in a string at byte 20 | name: unterminated string at byte 22 | m: expected ':' at byte 79 | m: expected a string at byte 84 | xs: expected ',' or ']' at byte 68 | name: expected a string at byte 9 | name: expected a string at byte 31 | nested deeper than 1000 levels at byte 1016 | xs[0]: expected a number at byte 17 | bad escape in a string at byte 19 | unpaired surrogate in a string at byte 17 | expected true or false at byte 17 | expected a number at byte 16 | expected a digit after '.' at byte 18 | expected a value at byte 16 | extra data after the JSON value at byte 109
+type R:
+  id: Int
+  name: Str
+  n: Int
+  f: Float
+  b: Byte
+  ok: Bool
+  xs: [Int]
+  m: {Str: Str}
+  o: Str?
+
+fn rep(s: Str, n: Int) -> Str:
+  var r = ""
+  for i in 0..n: r += s
+  return r
+
+fn try1(s: Str) -> Str:
+  match from_json(s, R):
+    ok(r): return "ok {r.id}"
+    err(e): return e
+
+fn main():
+  let good = "\"name\": \"x\", \"n\": 1, \"f\": 1.5, \"b\": 7, \"ok\": true, \"xs\": [1], \"m\": {{\"k\": \"v\"}}, \"o\": null"
+  var out: [Str] = []
+  out.push(try1("{{\"id\": 1, " + good + "}}"))
+  out.push(try1("{{\"id\": 1, \"name\": 5, \"n\": 1, \"f\": 1, \"b\": 1, \"ok\": true, \"xs\": [], \"m\": {{}}}}"))
+  out.push(try1("{{\"id\": 1, \"name\": \"x\", \"n\": 99999999999999999999, \"f\": 1, \"b\": 1, \"ok\": true, \"xs\": [], \"m\": {{}}}}"))
+  out.push(try1("{{\"id\": 1, \"name\": \"x\", \"n\": 1.5, \"f\": 1, \"b\": 1, \"ok\": true, \"xs\": [], \"m\": {{}}}}"))
+  out.push(try1("{{\"id\": 1, \"name\": \"x\", \"n\": 1, \"f\": 1e999, \"b\": 1, \"ok\": true, \"xs\": [], \"m\": {{}}}}"))
+  out.push(try1("{{\"id\": 1, \"name\": \"x\", \"n\": 1, \"f\": 1, \"b\": 256, \"ok\": true, \"xs\": [], \"m\": {{}}}}"))
+  out.push(try1("{{\"id\": 1, \"name\": \"x\", \"n\": 1, \"f\": 1, \"b\": 1, \"ok\": 1, \"xs\": [], \"m\": {{}}}}"))
+  out.push(try1("{{\"id\": 1, \"name\": \"x\", \"n\": 1, \"f\": 1, \"b\": 1, \"ok\": true, \"xs\": [1, \"2\"], \"m\": {{}}}}"))
+  out.push(try1("{{\"id\": 1, \"name\": \"x\", \"n\": 1, \"f\": 1, \"b\": 1, \"ok\": true, \"xs\": [], \"m\": {{\"a\": 1}}}}"))
+  out.push(try1("{{\"id\": 1, \"name\": \"x\", \"n\": 1, \"f\": 1, \"b\": 1, \"ok\": true, \"xs\": [], \"m\": {{\"\": 1}}}}"))
+  out.push(try1("{{\"id\": 1, \"name\": \"x\", \"n\": 1, \"f\": 1, \"b\": 1, \"ok\": true, \"xs\": [], \"m\": {{}}, \"o\": 3}}"))
+  out.push(try1("{{\"id\": 1, \"name\": \"x\", \"n\": 1, \"f\": 1, \"b\": 1, \"ok\": true, \"xs\": []}}"))
+  out.push(try1("{{\"id\": 1, \"name\": \"a\\qb\", \"n\": 1, \"f\": 1, \"b\": 1, \"ok\": true, \"xs\": [], \"m\": {{}}}}"))
+  out.push(try1("{{\"id\": 1, \"name\": \"a\\ud800b\", \"n\": 1, \"f\": 1, \"b\": 1, \"ok\": true, \"xs\": [], \"m\": {{}}}}"))
+  out.push(try1("{{\"id\": 1, \"name\": \"a\\u12\", \"n\": 1, \"f\": 1, \"b\": 1, \"ok\": true, \"xs\": [], \"m\": {{}}}}"))
+  out.push(try1("{{\"id\": 1, \"name\": \"a" + str([1]) + "b\", \"n\": 1, \"f\": 1, \"b\": 1, \"ok\": true, \"xs\": [], \"m\": {{}}}}"))
+  out.push(try1("{{\"id\": 1, \"name\": \"a" + str([0xC3, 0x28]) + "\", \"n\": 1, \"f\": 1, \"b\": 1, \"ok\": true, \"xs\": [], \"m\": {{}}}}"))
+  out.push(try1("{{\"id\": 1, \"name\": \"abc"))
+  out.push(try1("{{\"id\": 1, \"name\": \"x\", \"n\": 1, \"f\": 1, \"b\": 1, \"ok\": true, \"xs\": [], \"m\": {{\"k\" \"v\"}}}}"))
+  out.push(try1("{{\"id\": 1, \"name\": \"x\", \"n\": 1, \"f\": 1, \"b\": 1, \"ok\": true, \"xs\": [], \"m\": {{\"k\": \"v\",}}}}"))
+  out.push(try1("{{\"id\": 1, \"name\": \"x\", \"n\": 1, \"f\": 1, \"b\": 1, \"ok\": true, \"xs\": [1 2], \"m\": {{}}}}"))
+  out.push(try1("{{\"name\": 1, \"id\": 1}}"))
+  out.push(try1("{{\"id\": 1, \"name\": \"x\", \"name\": 2, " + good + "}}"))
+  out.push(try1("{{\"id\": 1, \"zz\": " + rep("[", 1001) + rep("]", 1001) + ", " + good + "}}"))
+  out.push(try1("{{\"id\": 1, \"xs\": " + rep("[", 1001) + rep("]", 1001) + ", " + good + "}}"))
+  out.push(try1("{{\"id\": 1, \"zz\": {{\"a\\x\": 1}}, " + good + "}}"))
+  out.push(try1("{{\"id\": 1, \"zz\": \"\\uDC00\", " + good + "}}"))
+  out.push(try1("{{\"id\": 1, \"zz\": [tru], " + good + "}}"))
+  out.push(try1("{{\"id\": 1, \"zz\": -, " + good + "}}"))
+  out.push(try1("{{\"id\": 1, \"zz\": 1.e5, " + good + "}}"))
+  out.push(try1("{{\"id\": 1, \"zz\": nul, " + good + "}}"))
+  out.push(try1("{{\"id\": 1, \"zz\": 1, " + good + "}} x"))
+  print(" | ".join(out))

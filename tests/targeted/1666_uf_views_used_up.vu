@@ -1,0 +1,37 @@
+# attack: from_json's strings as views of a borrowed text, used only in ways that end before the call does (compared, joined, interpolated, measured, searched, copied into a list with + ""): the caller's text is a temporary freed right after, and escaped, non-ASCII and empty strings are mixed in
+# expect: output doc-0|Łódź 0!|b0,é|6|k0=v0;x=y;|14|4|1|"doc-0" # doc-0|Łódź 0!|b0,é|6|k0=v0;x=y;|14|4|1|"doc-0" # doc-1|Łódź 1!|b1,é|6|k1=v1;x=y;|14|4|1|"doc-1" # doc-1|Łódź 1!|b1,é|6|k1=v1;x=y;|14|4|1|"doc-1" # doc-2|Łódź 2!|b2,é|6|k2=v2;x=y;|14|4|1|"doc-2" # doc-2|Łódź 2!|b2,é|6|k2=v2;x=y;|14|4|1|"doc-2"
+type Tag:
+  name: Str
+  w: Int
+
+type Doc:
+  id: Str
+  title: Str?
+  tags: [Tag]
+  meta: {Str: Str}
+  esc: Str
+  empty: Str
+
+fn summary(text: Str) -> Str throws:
+  let d = from_json(text, Doc)?
+  var names: [Str] = []
+  var w = 0
+  for t in d.tags:
+    w += t.w
+    if t.name.startswith("b") or t.name == "é": names.push(t.name + "")
+  var title = "-"
+  if tt = d.title:
+    title = tt + "!"
+  var keys = ""
+  for k, v in d.meta: keys += k + "=" + v + ";"
+  let n = d.id.len + d.esc.len + d.empty.len
+  let at = d.esc.find("\n")
+  return "{d.id}|" + title + "|" + ",".join(names) + "|{w}|" + keys + "|{n}|{at}|{d.esc.count("\n")}|" + to_json(d.id)
+
+fn main() throws:
+  var outs: [Str] = []
+  for i in 0..3:
+    let doc = "{{\"id\": \"doc-{i}\", \"title\": \"Łódź {i}\", \"tags\": [{{\"name\": \"a{i}\", \"w\": 1}}, {{\"name\": \"b{i}\", \"w\": 2}}, {{\"name\": \"\\u00e9\", \"w\": 3}}], \"meta\": {{\"k{i}\": \"v{i}\", \"x\": \"y\"}}, \"esc\": \"line\\nnext\", \"empty\": \"\"}}"
+    outs.push(summary(doc[0..doc.len])?)
+    outs.push(summary(doc + " ")?)
+  print(" # ".join(outs))

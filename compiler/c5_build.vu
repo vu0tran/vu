@@ -307,6 +307,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.src_line = node.line   # the function's own setup and cleanup belong to its 'fn' line
   # its module's prefix (geo__ for geo__area): a local named like one of the module's types is rejected
   g.prefix = module_prefix(g.kbase.get(name, name))
+  jview_scan(&g, node, params)
   g.scopes = []
   push_scope(&g, false)
   elem_facts(&g, node.kids[1])

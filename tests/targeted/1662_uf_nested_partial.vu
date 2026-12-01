@@ -1,0 +1,49 @@
+# attack: nested structs read in part (inner unused fields still checked), lists of structs with an error in an unused field of a later element, optionals, enums nobody matches on
+# expect: output 9 4 2 | items[1].sku: expected a string at byte 84 | items[1].addr.lines[0]: expected a string at byte 141 | items[1].addr: missing field 'zip' at byte 133 | items[0].shape: expected one of: Dot (Rect, Named are written as an object, like {"Rect": {...}}) at byte 54 | items[0].shape.Rect: missing field 'h' at byte 71 | shapes[1].Named.parts[0].Rect.h: expected a number at byte 156 | shapes[0]: expected one variant at byte 125 | ship.city: expected a string at byte 42 | ship.lines[1]: unpaired surrogate in a string at byte 84 | missing field 'id' at byte 83 | id: expected a string at byte 7
+type Shape:
+  Dot
+  Rect(w: Int, h: Int)
+  Named(name: Str, parts: [Shape])
+
+type Addr:
+  city: Str
+  zip: Int
+  lines: [Str]
+
+type Item:
+  sku: Str
+  qty: Int
+  addr: Addr?
+  shape: Shape
+
+type Order:
+  id: Str
+  items: [Item]
+  ship: Addr
+  shapes: [Shape]
+
+fn one(s: Str) -> Str:
+  match from_json(s, Order):
+    ok(o):
+      var t = 0
+      for it in o.items: t += it.qty
+      return "{o.ship.zip} {t} {o.items.len}"
+    err(e): return e
+
+fn main():
+  let ship = "\"ship\": {{\"city\": \"c\", \"zip\": 9, \"lines\": [\"a\", \"b\\n\"]}}"
+  let it = "{{\"sku\": \"s\", \"qty\": 2, \"addr\": null, \"shape\": \"Dot\"}}"
+  var out: [Str] = []
+  out.push(one("{{\"id\": \"o\", \"items\": [" + it + ", " + it + "], " + ship + ", \"shapes\": []}}"))
+  out.push(one("{{\"id\": \"o\", \"items\": [" + it + ", {{\"sku\": 5, \"qty\": 1, \"shape\": \"Dot\"}}], " + ship + ", \"shapes\": []}}"))
+  out.push(one("{{\"id\": \"o\", \"items\": [" + it + ", {{\"sku\": \"x\", \"qty\": 1, \"addr\": {{\"city\": \"c\", \"zip\": 1, \"lines\": [1]}}, \"shape\": \"Dot\"}}], " + ship + ", \"shapes\": []}}"))
+  out.push(one("{{\"id\": \"o\", \"items\": [" + it + ", {{\"sku\": \"x\", \"qty\": 1, \"addr\": {{\"city\": \"c\", \"lines\": []}}, \"shape\": \"Dot\"}}], " + ship + ", \"shapes\": []}}"))
+  out.push(one("{{\"id\": \"o\", \"items\": [{{\"sku\": \"x\", \"qty\": 1, \"shape\": \"Circle\"}}], " + ship + ", \"shapes\": []}}"))
+  out.push(one("{{\"id\": \"o\", \"items\": [{{\"sku\": \"x\", \"qty\": 1, \"shape\": {{\"Rect\": {{\"w\": 1}}}}}}], " + ship + ", \"shapes\": []}}"))
+  out.push(one("{{\"id\": \"o\", \"items\": [], " + ship + ", \"shapes\": [\"Dot\", {{\"Named\": {{\"name\": \"n\", \"parts\": [{{\"Rect\": {{\"w\": 1, \"h\": \"2\"}}}}]}}}}]}}"))
+  out.push(one("{{\"id\": \"o\", \"items\": [], " + ship + ", \"shapes\": [{{\"Rect\": {{\"w\": 1, \"h\": 2}}, \"Dot\": 1}}]}}"))
+  out.push(one("{{\"id\": \"o\", \"items\": [], \"ship\": {{\"city\": 1, \"zip\": 9, \"lines\": []}}, \"shapes\": []}}"))
+  out.push(one("{{\"id\": \"o\", \"items\": [], \"ship\": {{\"city\": \"c\", \"zip\": 9, \"lines\": [\"\\ud83d\\ude00\", \"\\ud83d\"]}}, \"shapes\": []}}"))
+  out.push(one("{{\"items\": [], " + ship + ", \"shapes\": []}}"))
+  out.push(one("{{\"id\": null, \"items\": [], " + ship + ", \"shapes\": []}}"))
+  print(" | ".join(out))

@@ -1,0 +1,36 @@
+# typed.vu's Order, of which this program reads only some fields: from_json checks the others without
+# keeping them (CHANGELOG, "from_json reads what the program reads"). For each line of the input it
+# prints id and every item's qty, or ERR and the message, which must be the message typed.vu prints
+# (tests/run_json.sh compares the two with typed_part_check.py).
+type Item:
+  sku: Str
+  qty: Int
+  price: Float
+  b: Byte?
+
+type Shape:
+  Dot
+  Circle(r: Float)
+  Rect(w: Int, h: Int)
+  Named(name: Str, parts: [Shape])
+
+type Order:
+  id: Int
+  customer: Str
+  items: [Item]
+  note: Str?
+  tags: {Str: Int}
+  shape: Shape
+  ok: Bool
+  nested: [[Int?]]
+
+fn main(fs: Fs):
+  let text = fs.read(arg(1, "in.txt")) else ""
+  for line in text.split("\n"):
+    match from_json(line, Order):
+      ok(o):
+        var s = "{o.id}"
+        for it in o.items: s += " {it.qty}"
+        print(s)
+      err(e):
+        print("ERR {e}")
