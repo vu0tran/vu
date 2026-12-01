@@ -241,6 +241,9 @@ type G:
   err_enums: [Str] = []
   jtypes: [Str] = []    # types that to_json / from_json need code for
   jset: {Str: Bool} = {}
+  # fields the program reads (Type.field, recorded as reads are generated, and every field of a type
+  # to_json writes): from_json only checks the others, and leaves them zero (jdec in c3b_calls.vu)
+  fread: {Str: Bool} = {}
   uses_tls: Bool = false
   # generics: templates by name; each instance (Pair__G3_Int3_Str) is an ordinary struct, enum or
   # function made from its template with the type parameters bound (see instantiate_type / _fn)

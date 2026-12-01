@@ -37,6 +37,7 @@ fn place_at(var g: G, e: Node) -> Place:
     # (.unique: writable while it's the only handle, checked when used: before it's shared with tasks)
     if bk == "shared" and e.name == "unique": return Place(true, b.root, "(VU_SHUNIQ(" + b.code + ", {e.line}))->v", ft, false, b.ro)
     if bk == "shared": return Place(true, b.root, "(" + b.code + ")->v", ft, false, true)   # read-only, from any thread
+    if bk == "struct": g.fread[b.ty + "." + e.name] = true
     return Place(true, b.root, b.code + "." + cf(e.name), ft, false, b.ro, n32_name(g, bk, b.ty, e.name))
   if e.k == "uindex":
     # (only the struct-of-arrays rewrite makes one, for a loop's counter over the list's own length)
@@ -923,6 +924,7 @@ fn g_field(var g: G, e: Node) -> CT:
     rt = "Int"
   else:
     let ft = field_type(g, t, e.name, e.line)
+    if k == "struct": g.fread[t + "." + e.name] = true
     if not b.p.ok and not is_copy(g, t) and ft == "Str":
       rc = "vu_str_dup(&(" + b.code + ")." + cf(e.name) + ")"
     else:

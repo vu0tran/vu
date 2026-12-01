@@ -43,6 +43,17 @@ for run in "1 3000" "2 3000" "3 0 3000" "4 0 3000"; do
     check "typed $run ($b)" sh -c "cd '$work' && ./$b in.txt > tout && python3 '$T/typed_check.py' tout | tail -1 | grep -q ' 0 mismatches'"
   done
 done
+# The same Order read by programs that use only some of its fields (the rest are checked, not kept):
+# every error must be typed.vu's message, byte for byte, and every value the fields typed.vu reads.
+for p in typed_part typed_part2; do
+  $VU build json/$p.vu -o "$work/${p}_fast" && $VU build json/$p.vu --san-pool -o "$work/${p}_pool" || exit 1
+done
+for run in "1 3000" "2 3000" "3 0 3000" "4 0 3000" "5 20000" "6 0 20000"; do
+  (cd "$work" && python3 "$T/typed_model.py" $run && ./tfast in.txt > full.out) || exit 1
+  for b in fast pool; do
+    check "typed parts $run ($b)" sh -c "cd '$work' && ./typed_part_$b in.txt > p1 && ./typed_part2_$b in.txt > p2 && python3 '$T/typed_part_check.py' full.out p1 p2 | tail -1 | grep -q ' 0 mismatches'"
+  done
+done
 $VU build json/typed_deep.vu --san -o "$work/tdeep" || exit 1
 python3 json/typed_deep_gen.py "$work/tdeep.txt"
 check "typed deep nesting" sh -c "'$work/tdeep' '$work/tdeep.txt' | cut -c1-90 | diff - json/typed_deep.expect"

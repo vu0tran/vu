@@ -2829,6 +2829,9 @@ type G:
   err_enums: [Str] = []
   jtypes: [Str] = []    # types that to_json / from_json need code for
   jset: {Str: Bool} = {}
+  # fields the program reads (Type.field, recorded as reads are generated, and every field of a type
+  # to_json writes): from_json only checks the others, and leaves them zero (jdec in c3b_calls.vu)
+  fread: {Str: Bool} = {}
   uses_tls: Bool = false
   # generics: templates by name; each instance (Pair__G3_Int3_Str) is an ordinary struct, enum or
   # function made from its template with the type parameters bound (see instantiate_type / _fn)
@@ -4637,6 +4640,7 @@ fn place_at(var g: G, e: Node) -> Place:
     # (.unique: writable while it's the only handle, checked when used: before it's shared with tasks)
     if bk == "shared" and e.name == "unique": return Place(true, b.root, "(VU_SHUNIQ(" + b.code + ", {e.line}))->v", ft, false, b.ro)
     if bk == "shared": return Place(true, b.root, "(" + b.code + ")->v", ft, false, true)   # read-only, from any thread
+    if bk == "struct": g.fread[b.ty + "." + e.name] = true
     return Place(true, b.root, b.code + "." + cf(e.name), ft, false, b.ro, n32_name(g, bk, b.ty, e.name))
   if e.k == "uindex":
     # (only the struct-of-arrays rewrite makes one, for a loop's counter over the list's own length)
@@ -5523,6 +5527,7 @@ fn g_field(var g: G, e: Node) -> CT:
     rt = "Int"
   else:
     let ft = field_type(g, t, e.name, e.line)
+    if k == "struct": g.fread[t + "." + e.name] = true
     if not b.p.ok and not is_copy(g, t) and ft == "Str":
       rc = "vu_str_dup(&(" + b.code + ")." + cf(e.name) + ")"
     else:
@@ -8786,6 +8791,24 @@ fn json_need1(var g: G, t: Str, line: Int):
   var seen: {Str: Bool} = {}
   json_need(&g, t, line, &seen, "")
 
+# Every field of t and of what it holds counts as read: to_json writes them all.
+fn json_full(var g: G, t: Str, var seen: {Str: Bool}):
+  if t in seen: return
+  seen[t] = true
+  let k = tkind(g, t)
+  if k == "list" or k == "opt": json_full(&g, inner_of(t), &seen)
+  elif k == "map": json_full(&g, map_val(t), &seen)
+  elif k == "struct":
+    let fs = copy_flds(g.structs[t].fields)
+    for f in fs:
+      g.fread[t + "." + f.name] = true
+      json_full(&g, f.ty, &seen)
+  elif k == "enum":
+    let n = g.enums[t].variants.len
+    for vi in 0..n:
+      let fs = copy_flds(g.enums[t].variants[vi].fields)
+      for f in fs: json_full(&g, f.ty, &seen)
+
 # from_json's second argument, which the parser reads as a type.
 fn type_from_expr(var g: G, x: Node) -> Str:
   if x.k != "typearg": err(g, x.line, "from_json(text, Type): the second argument is the type to read, like Order, [Order] or {{Str: Order}}")
@@ -8798,6 +8821,8 @@ fn b_to_json(var g: G, e: Node) -> CT:
   let b = bw_begin(&g, a, "")
   let t = b.ty + ""
   json_need1(&g, t, e.line)
+  var fseen: {Str: Bool} = {}
+  json_full(&g, t, &fseen)   # (it writes every field: from_json must read them all)
   g.uses_float_parse = true   # the JSON runtime's decoders read numbers with it
   let m = mg(g, t)
   let tv = tmp(&g)
@@ -8827,20 +8852,86 @@ fn b_from_json(var g: G, e: Node, handled: Bool) -> CT:
   code += r + "; }})"
   return bw_end(&g, a, b, code, rt)
 
-# vu_jenc_T / vu_jdec_T for every type that to_json / from_json use.
+# vu_jenc_T / vu_jdec_T for every type that to_json / from_json use, and vu_jchk_T for the types of
+# struct fields the program never reads (from_json checks those as it would read them, the same errors
+# at the same bytes, but builds nothing and leaves the field zero: no code can see it).
 fn json_code(var g: G) -> [Str]:
   var protos: [Str] = []
   var defs: [Str] = []
   let ts = copy_strs(g.jtypes)
+  var chk: [Str] = []
+  var cset: {Str: Bool} = {}
+  for t in ts:
+    if tkind(g, t) == "struct":
+      let fs = copy_flds(g.structs[t].fields)
+      for f in fs:
+        if not jused(g, t, f.name): jchk_need(g, f.ty, &chk, &cset)
   for t in ts:
     let m = mg(g, t)
     let c = ct(g, t)
     protos.push("static void vu_jenc_" + m + "(vu_str *o, " + c + " const *v);")
     protos.push("static bool vu_jdec_" + m + "(vu_jp *j, " + c + " *out);")
+    if tkind(g, t) == "struct": protos.push(jfind("vu_jf_" + m, g.structs[t].fields))
     defs.push(jenc(g, t))
     defs.push(jdec(g, t))
+  for t in chk:
+    protos.push("static bool vu_jchk_" + mg(g, t) + "(vu_jp *j);")
+    defs.push(jchk(g, t))
   for d in defs: protos.push(d)
   return protos
+
+# Whether the program reads field f of struct t (as a value, a place, or through to_json).
+fn jused(g: G, t: Str, f: Str) -> Bool:
+  return (t + "." + f) in g.fread
+
+# t and what it holds, for vu_jchk_ (plain values and Str have theirs in the runtime; an enum is read
+# and dropped, so it needs nothing more).
+fn jchk_need(g: G, t: Str, var out: [Str], var seen: {Str: Bool}):
+  if is_scalar(t) or t == "Str" or t in seen: return
+  let k = tkind(g, t)
+  seen[t] = true
+  out.push(t + "")
+  if k == "list" or k == "opt": jchk_need(g, inner_of(t), &out, &seen)
+  elif k == "map": jchk_need(g, map_val(t), &out, &seen)
+  elif k == "struct":
+    for f in g.structs[t].fields: jchk_need(g, f.ty, &out, &seen)
+
+# vu_jchk_T: checks a T as vu_jdec_T would read it, keeping nothing.
+fn jchk(g: G, t: Str) -> Str:
+  let m = mg(g, t)
+  let k = tkind(g, t)
+  let head = "static bool vu_jchk_" + m + "(vu_jp *j) {{ "
+  if k == "list":
+    return head + "if (!vu_jarr_begin(j)) return false; for (int64_t i = 0;; i++) {{ int k = vu_jarr_next(j, i == 0); if (k == 0) return true; if (k < 0 || !vu_jchk_" + mg(g, inner_of(t)) + "(j)) {{ if (k > 0) vu_jpath(j, NULL, 0, i); return false; }} }} }}"
+  if k == "map":
+    # (a key is a view into the text unless it has escapes, as vu_jobj_next would read it; an empty key is
+    # named as vu_jdec_Str leaves it, with no bytes: [0] in the path)
+    return head + "if (!vu_jobj_begin(j)) return false; for (bool first = true;; first = false) {{ vu_str key = {{0}}; int k = vu_jobj_key(j, first, &key); if (k == 0) return true; if (k < 0) return false; if (!vu_jchk_" + mg(g, map_val(t)) + "(j)) {{ vu_jpath(j, key.len ? (const char *)key.data : NULL, key.len, 0); drop_Str(&key); return false; }} drop_Str(&key); }} }}"
+  if k == "opt":
+    return head + "if (vu_jnull(j)) return true; return vu_jchk_" + mg(g, inner_of(t)) + "(j); }}"
+  if k == "struct":
+    return head + jdec_fields(g, t, g.structs[t].fields, "", "vu_jf_" + m, true) + " }}"
+  var dr = ""
+  if not is_copy(g, t): dr = drop_code(g, t, "v") + " "
+  return head + ct(g, t) + " v = {{0}}; if (!vu_jdec_" + m + "(j, &v)) return false; " + dr + "return true; }}"
+
+# vu_jf_...(key, n, nx): which of the fields fs a key names (-1 for none). Field nx, the one after the
+# last one matched, is tried first (objects mostly list fields in the type's order), then a switch on
+# the key's length compares only the names that long.
+fn jfind(name: Str, fs: [Fld]) -> Str:
+  var guess: [Str] = []
+  var lens: [Int] = []
+  var bylen: {Int: [Str]} = {}
+  for i in 0..fs.len:
+    let f = fs[i].name
+    guess.push("case {i}: if (n == {f.len} && memcmp(k, " + cstr(f) + ", {f.len}) == 0) return {i}; break;")
+    if not (f.len in bylen):
+      bylen[f.len] = []
+      lens.push(f.len)
+    bylen[f.len].push("if (memcmp(k, " + cstr(f) + ", {f.len}) == 0) return {i};")
+  var cases: [Str] = []
+  for n in lens: cases.push("case {n}: " + join(bylen[n], " ") + " break;")
+  return "static inline int " + name + "(const uint8_t *k, int64_t n, int nx) {{ (void)k; switch (nx) {{ " + join(guess, " ") + " default: break; }} switch (n) {{ " + join(cases, " ") + " default: break; }} return -1; }}"
 
 fn jlit(s: Str) -> Str:
   return cstr(s) + ", {s.len}"
@@ -8888,6 +8979,14 @@ fn vlist(fs: [Fld]) -> Str:
   for i in 0..fs.len: xs.push("." + cf(fs[i].name) + " = v{i}")
   return join(xs, ", ")
 
+# vlist of the fields of struct t the program reads (the others stay zero)
+fn vlist_used(g: G, t: Str, fs: [Fld]) -> Str:
+  var xs: [Str] = []
+  for i in 0..fs.len:
+    if jused(g, t, fs[i].name): xs.push("." + cf(fs[i].name) + " = v{i}")
+  if xs.len == 0: return "0"
+  return join(xs, ", ")
+
 fn jdec(g: G, t: Str) -> Str:
   let m = mg(g, t)
   let c = ct(g, t)
@@ -8905,7 +9004,7 @@ fn jdec(g: G, t: Str) -> Str:
     return head + "if (vu_jnull(j)) {{ *out = NULL; return true; }} " + ct(g, it) + " x = {{0}}; if (!vu_jdec_" + mg(g, it) + "(j, &x)) return false; *out = vu_box_" + box_name(g, it) + "(x); return true; }}"
   if k == "struct":
     let fs = g.structs[t].fields
-    return head + jdec_fields(g, t, fs, "*out = (T_" + t + "){{" + vlist(fs) + "}};") + " }}"
+    return head + jdec_fields(g, t, fs, "*out = (T_" + t + "){{" + vlist_used(g, t, fs) + "}};", "vu_jf_" + m, false) + " }}"
   let vs = g.enums[t].variants
   var plain: [Str] = []
   var names: [Str] = []
@@ -8938,7 +9037,8 @@ fn jdec(g: G, t: Str) -> Str:
       build = "*out = (T_" + t + "){{.tag = {kk}, .u.b{kk} = vu_box_{kk}_" + t + "((T_{kk}_" + t + "){{" + vlist(fs) + "}})}};"
     else:
       build = "*out = (T_" + t + "){{.tag = {kk}, .u.v{kk} = {{" + vlist(fs) + "}}}};"
-    helpers += "static bool vu_jdec_" + m + "_{kk}(vu_jp *j, " + c + " *out) {{ " + jdec_fields(g, "", fs, build) + " }}\n"
+    helpers += jfind("vu_jf_" + m + "_{kk}", fs) + "\n"
+    helpers += "static bool vu_jdec_" + m + "_{kk}(vu_jp *j, " + c + " *out) {{ " + jdec_fields(g, "", fs, build, "vu_jf_" + m + "_{kk}", false) + " }}\n"
     var dr = ""
     if not is_copy(g, t): dr = drop_code(g, t, "(*out)")
     body += "if (vu_jkey(&key, " + jlit(name) + ")) {{ drop_Str(&key); bool ok = vu_jdec_" + m + "_{kk}(j, out); if (!ok) {{ vu_jpath(j, " + jlit(name) + ", 0); return false; }} vu_str k2 = {{0}}; int e = vu_jobj_key(j, false, &k2); if (e != 0) {{ if (e > 0) {{ drop_Str(&k2); vu_jfail(j, \"expected one variant\"); }} " + dr + " *out = (T_" + t + "){{0}}; return false; }} return true; }} "
@@ -8948,8 +9048,10 @@ fn jdec(g: G, t: Str) -> Str:
   return helpers + head + body
 
 # Reads an object into one local per field (v0, v1...), then runs build. Missing fields are errors,
-# except optionals (nil); unknown fields are skipped; a repeated field keeps its last value.
-fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str) -> Str:
+# except optionals (nil); unknown fields are skipped; a repeated field keeps its last value. The key
+# picks its field with find (jfind). A field of a struct (sn) that the program never reads is only
+# checked (vu_jchk_), and with check every field is: then nothing is kept and build is empty.
+fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> Str:
   var decl: [Str] = []
   var drops: [Str] = []
   var arms: [Str] = []
@@ -8957,17 +9059,31 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str) -> Str:
   for i in 0..fs.len:
     let f = fs[i].name
     let ft = fs[i].ty
-    decl.push(ct(g, ft) + " v{i} = {{0}}; bool s{i} = false;")
+    let keep = not check and (sn == "" or jused(g, sn, f))
+    let opt = tkind(g, ft) == "opt"
     var again = ""
-    if not is_copy(g, ft):
-      drops.push(drop_code(g, ft, "v{i}"))
-      again = "if (s{i}) {{ " + drop_code(g, ft, "v{i}") + " v{i} = (" + ct(g, ft) + "){{0}}; }} "
-    var dec = "vu_jdec_" + mg(g, ft)
-    if sn != "" and is_n32(g, sn, f): dec = "vu_jdec_I32"   # (into an Int, checked to fit in 32 bits)
-    arms.push("if (vu_jkey(&key, " + jlit(f) + ")) {{ " + again + "if (!" + dec + "(j, &v{i})) {{ vu_jpath(j, " + jlit(f) + ", 0); drop_Str(&key); goto fail; }} s{i} = true; }}")
-    if tkind(g, ft) != "opt": need.push("if (!s{i}) {{ vu_jfail(j, " + cstr("missing field '" + f + "'") + "); goto fail; }}")
-  arms.push("if (!vu_jskip(j)) {{ drop_Str(&key); goto fail; }}")
-  return join(decl, " ") + " if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) {{ vu_str key = {{0}}; int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; " + join(arms, " else ") + " drop_Str(&key); }} " + join(need, " ") + " " + build + " return true; fail: " + join(drops, " ") + " return false;"
+    if keep:
+      decl.push(ct(g, ft) + " v{i} = {{0}}; bool s{i} = false;")
+      if not is_copy(g, ft):
+        drops.push(drop_code(g, ft, "v{i}"))
+        again = "if (s{i}) {{ " + drop_code(g, ft, "v{i}") + " v{i} = (" + ct(g, ft) + "){{0}}; }} "
+    elif not opt: decl.push("bool s{i} = false;")
+    var call = ""
+    let n32 = sn != "" and is_n32(g, sn, f)   # (into an Int, checked to fit in 32 bits)
+    if keep:
+      call = "vu_jdec_" + mg(g, ft) + "(j, &v{i})"
+      if n32: call = "vu_jdec_I32(j, &v{i})"
+    else:
+      call = "vu_jchk_" + mg(g, ft) + "(j)"
+      if n32: call = "vu_jchk_I32(j)"
+    var seen = ""
+    if keep or not opt: seen = " s{i} = true;"
+    arms.push("case {i}: " + again + "if (!" + call + ") {{ vu_jpath(j, " + jlit(f) + ", 0); drop_Str(&key); goto fail; }}" + seen + " nx = {i + 1}; break;")
+    if not opt: need.push("if (!s{i}) {{ vu_jfail(j, " + cstr("missing field '" + f + "'") + "); goto fail; }}")
+  arms.push("default: if (!vu_jskip(j)) {{ drop_Str(&key); goto fail; }}")
+  var done = build + " return true;"
+  if check: done = "return true;"
+  return join(decl, " ") + " int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) {{ vu_str key = {{0}}; int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; switch (" + find + "(key.data, key.len, nx)) {{ " + join(arms, " ") + " }} drop_Str(&key); }} " + join(need, " ") + " " + done + " fail: " + join(drops, " ") + " return false;"
 
 
 # ============================================================================ generic calls
@@ -35958,7 +36074,8 @@ fn rt_json() -> Str:
   s += "    drop_Str(&j->path);\n"
   s += "    j->path = p;\n"
   s += "}}\n"
-  s += "static void vu_jws(vu_jp *j) {{\n"
+  s += "static inline void vu_jws(vu_jp *j) {{\n"
+  s += "    if (j->p < j->end && *j->p > ' ') return;   /* (most values follow without a space) */\n"
   s += "    while (j->p < j->end && (*j->p == ' ' || *j->p == '\\n' || *j->p == '\\r' || *j->p == '\\t')) j->p++;\n"
   s += "}}\n"
   s += "static bool vu_jword(vu_jp *j, const char *w, size_t n) {{\n"
@@ -36067,6 +36184,12 @@ fn rt_json() -> Str:
   s += "    else {{ b[0] = (uint8_t)(0xF0 | (cp >> 18)); b[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F)); b[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F)); b[3] = (uint8_t)(0x80 | (cp & 0x3F)); n = 4; }}\n"
   s += "    vu_str_cat_bytes(o, b, n);\n"
   s += "}}\n"
+  s += "/* The end of the run of plain bytes in a string from p (printable ASCII but '\"' and '\\\\'): the scan\n"
+  s += "   every string, key and skipped value goes through. */\n"
+  s += "static inline const uint8_t *vu_jplain(const uint8_t *p, const uint8_t *e) {{\n"
+  s += "    while (p < e && *p >= 0x20 && *p != '\"' && *p != '\\\\' && *p < 0x80) p++;\n"
+  s += "    return p;\n"
+  s += "}}\n"
   s += "/* A string (the opening quote is next): escapes decoded, UTF-8 checked. */\n"
   s += "static bool vu_jdec_Str(vu_jp *j, vu_str *out) {{\n"
   s += "    vu_jws(j);\n"
@@ -36075,7 +36198,7 @@ fn rt_json() -> Str:
   s += "    vu_str s = {{0}};\n"
   s += "    for (;;) {{\n"
   s += "        const uint8_t *run = p;\n"
-  s += "        while (p < e && *p >= 0x20 && *p != '\"' && *p != '\\\\' && *p < 0x80) p++;\n"
+  s += "        p = vu_jplain(p, e);\n"
   s += "        if (p > run) vu_str_cat_bytes(&s, run, (int64_t)(p - run));\n"
   s += "        if (p >= e) {{ j->p = p; drop_Str(&s); return vu_jfail(j, \"unterminated string\"); }}\n"
   s += "        uint8_t c = *p;\n"
@@ -36107,6 +36230,44 @@ fn rt_json() -> Str:
   s += "        vu_jutf8(&s, cp);\n"
   s += "    }}\n"
   s += "}}\n"
+  s += "/* Checks a string as vu_jdec_Str reads it (the same errors at the same bytes), keeping nothing: for\n"
+  s += "   values the program never reads (a field it has no use for, an unknown key). */\n"
+  s += "static bool vu_jchk_Str(vu_jp *j) {{\n"
+  s += "    vu_jws(j);\n"
+  s += "    if (j->p >= j->end || *j->p != '\"') return vu_jfail(j, \"expected a string\");\n"
+  s += "    const uint8_t *p = ++j->p, *e = j->end;\n"
+  s += "    for (;;) {{\n"
+  s += "        p = vu_jplain(p, e);\n"
+  s += "        if (p >= e) {{ j->p = p; return vu_jfail(j, \"unterminated string\"); }}\n"
+  s += "        uint8_t c = *p;\n"
+  s += "        if (c == '\"') {{ j->p = p + 1; return true; }}\n"
+  s += "        if (c < 0x20) {{ j->p = p; return vu_jfail(j, \"control character in a string\"); }}\n"
+  s += "        if (c >= 0x80) {{\n"
+  s += "            size_t k = vu_utf8_len(p, (size_t)(e - p));\n"
+  s += "            if (!k) {{ j->p = p; return vu_jfail(j, \"invalid UTF-8 in a string\"); }}\n"
+  s += "            p += k;\n"
+  s += "            continue;\n"
+  s += "        }}\n"
+  s += "        if (p + 1 >= e) {{ j->p = p; return vu_jfail(j, \"unterminated string\"); }}\n"
+  s += "        uint8_t x = p[1];\n"
+  s += "        if (x == '\"' || x == '\\\\' || x == '/' || x == 'n' || x == 't' || x == 'r' || x == 'b' || x == 'f') {{ p += 2; continue; }}\n"
+  s += "        if (x != 'u') {{ j->p = p; return vu_jfail(j, \"bad escape in a string\"); }}\n"
+  s += "        int cp = e - p >= 6 ? vu_jhex4(p + 2) : -1;\n"
+  s += "        if (cp < 0) {{ j->p = p; return vu_jfail(j, \"bad \\\\u escape\"); }}\n"
+  s += "        p += 6;\n"
+  s += "        if (cp >= 0xD800 && cp < 0xDC00) {{\n"
+  s += "            int lo = e - p >= 6 && p[0] == '\\\\' && p[1] == 'u' ? vu_jhex4(p + 2) : -1;\n"
+  s += "            if (lo < 0xDC00 || lo >= 0xE000) {{ j->p = p - 6; return vu_jfail(j, \"unpaired surrogate in a string\"); }}\n"
+  s += "            p += 6;\n"
+  s += "        }} else if (cp >= 0xDC00 && cp < 0xE000) {{ j->p = p - 6; return vu_jfail(j, \"unpaired surrogate in a string\"); }}\n"
+  s += "    }}\n"
+  s += "}}\n"
+  s += "/* The other plain values, checked the same way */\n"
+  s += "static bool vu_jchk_Int(vu_jp *j) {{ int64_t v; return vu_jdec_Int(j, &v); }}\n"
+  s += "static bool vu_jchk_I32(vu_jp *j) {{ int64_t v; return vu_jdec_I32(j, &v); }}\n"
+  s += "static bool vu_jchk_Byte(vu_jp *j) {{ uint8_t v; return vu_jdec_Byte(j, &v); }}\n"
+  s += "static bool vu_jchk_Bool(vu_jp *j) {{ bool v; return vu_jdec_Bool(j, &v); }}\n"
+  s += "static bool vu_jchk_Float(vu_jp *j) {{ double v; return vu_jdec_Float(j, &v); }}\n"
   s += "static bool vu_jdeeper(vu_jp *j) {{\n"
   s += "    if (++j->depth > VU_JSON_DEPTH) return vu_jfail(j, \"nested deeper than 1000 levels\");\n"
   s += "    return true;\n"
@@ -36159,9 +36320,7 @@ fn rt_json() -> Str:
   s += "        vu_jws(j);\n"
   s += "    }}\n"
   s += "    const uint8_t *q = j->p + 1;\n"
-  s += "    if (j->p < j->end && *j->p == '\"') {{\n"
-  s += "        while (q < j->end && *q >= 0x20 && *q < 0x80 && *q != '\"' && *q != '\\\\') q++;\n"
-  s += "    }}\n"
+  s += "    if (j->p < j->end && *j->p == '\"') q = vu_jplain(q, j->end);\n"
   s += "    if (q < j->end && *q == '\"' && *j->p == '\"') {{\n"
   s += "        *key = (vu_str){{(uint8_t *)(j->p + 1), (int64_t)(q - j->p - 1), -1}};\n"
   s += "        j->p = q + 1;\n"
@@ -36172,12 +36331,29 @@ fn rt_json() -> Str:
   s += "    return 1;\n"
   s += "}}\n"
   s += "static bool vu_jkey(const vu_str *k, const char *name, int64_t n) {{ return k->len == n && memcmp(k->data, name, (size_t)n) == 0; }}\n"
-  s += "/* Skips any value (a field the type doesn't have). */\n"
+  s += "/* vu_jobj_key for an object whose keys are only checked (a skipped value): 1 when a key and its ':'\n"
+  s += "   were read, 0 at the end '}}', -1 on an error. */\n"
+  s += "static int vu_jobj_skipkey(vu_jp *j, bool first) {{\n"
+  s += "    vu_jws(j);\n"
+  s += "    if (j->p < j->end && *j->p == '}}') {{ j->p++; j->depth--; return 0; }}\n"
+  s += "    if (!first) {{\n"
+  s += "        if (j->p >= j->end || *j->p != ',') {{ vu_jfail(j, \"expected ',' or '}}'\"); return -1; }}\n"
+  s += "        j->p++;\n"
+  s += "        vu_jws(j);\n"
+  s += "    }}\n"
+  s += "    if (!vu_jchk_Str(j)) return -1;\n"
+  s += "    vu_jws(j);\n"
+  s += "    if (j->p >= j->end || *j->p != ':') {{ vu_jfail(j, \"expected ':'\"); return -1; }}\n"
+  s += "    j->p++;\n"
+  s += "    return 1;\n"
+  s += "}}\n"
+  s += "/* Skips any value (a field the type doesn't have, or one the program never reads), checking it as\n"
+  s += "   reading it would but building nothing. */\n"
   s += "static bool vu_jskip(vu_jp *j) {{\n"
   s += "    vu_jws(j);\n"
   s += "    if (j->p >= j->end) return vu_jfail(j, \"expected a value\");\n"
   s += "    uint8_t c = *j->p;\n"
-  s += "    if (c == '\"') {{ vu_str s = {{0}}; if (!vu_jdec_Str(j, &s)) return false; drop_Str(&s); return true; }}\n"
+  s += "    if (c == '\"') return vu_jchk_Str(j);\n"
   s += "    if (c == 't' || c == 'f') {{ bool b; return vu_jdec_Bool(j, &b); }}\n"
   s += "    if (c == 'n') {{ if (vu_jnull(j)) return true; return vu_jfail(j, \"expected a value\"); }}\n"
   s += "    if (c == '[') {{\n"
@@ -36191,10 +36367,8 @@ fn rt_json() -> Str:
   s += "    if (c == '{{') {{\n"
   s += "        if (!vu_jobj_begin(j)) return false;\n"
   s += "        for (bool first = true;; first = false) {{\n"
-  s += "            vu_str k = {{0}};\n"
-  s += "            int r = vu_jobj_next(j, first, &k);\n"
+  s += "            int r = vu_jobj_skipkey(j, first);\n"
   s += "            if (r <= 0) return r == 0;\n"
-  s += "            drop_Str(&k);\n"
   s += "            if (!vu_jskip(j)) return false;\n"
   s += "        }}\n"
   s += "    }}\n"
