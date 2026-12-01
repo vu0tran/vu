@@ -1479,7 +1479,8 @@ fn build(var g: G, items: [Node]) -> Str:
       out.push("struct vu_fls_" + bx + " {{ " + ct(g, inner_of(t)) + " *head; int64_t n, own; char *rcur, *rend; void *rchunks, *rfree; int ron; }};")
       tl.push("struct vu_fls_" + bx + " fl_" + bx + ";")
   out.push("struct vu_tl_s {{ " + join(tl, " ") + " }};")
-  out.push("VU_G VU_TL struct vu_tl_s vu_tl;")
+  out.push("VU_FTL(struct vu_tl_s, vu_tl)")
+  out.push("#define vu_tl (*vu_tl_p())")
   out.push("#define vu_drop_floor (vu_tl.floor)")
   for t in g.types:
     if tkind(g, t) == "shared":

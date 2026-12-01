@@ -1,0 +1,48 @@
+# attack: per-thread allocator state reached through the pthread-key slot (VU_FTL on macOS): 48 tasks spread over every thread build strings, lists and tree nodes, then wait (a sleep, a channel round trip) between allocations and frees, so what a task allocated before a wait is freed after it and each thread's free lists serve many tasks in turn; the checksums come back over a channel (the total computed in Python)
+# expect: output 48 605742
+type Node:
+  key: Int
+  left, right: Node?
+
+fn build(lo: Int, hi: Int) -> Node?:
+  if lo >= hi: return nil
+  let mid = (lo + hi) / 2
+  return Node(mid, build(lo, mid), build(mid + 1, hi))
+
+fn total(t: Node?) -> Int:
+  if n = t: return n.key + total(n.left) + total(n.right)
+  return 0
+
+fn work(os: Os, id: Int, own ping: Chan[Int], own pong: Chan[Int], own out: Chan[Int]):
+  var keep: [Str] = []
+  var sum = 0
+  for round in 0..6:
+    let t = build(0, 40 + id)
+    for i in 0..20: keep.push("t{id}-r{round}-{i}")
+    os.sleep(0.001)
+    sum += total(t)
+    ping.send(id)
+    let back = pong.recv() else return
+    sum += back
+    var parts: [Str] = []
+    for s in keep: parts.push(s.upper())
+    sum += parts.len
+    keep = []
+  out.send(sum)
+
+fn main(os: Os) throws:
+  let n = 48
+  let out: Chan[Int] = chan(n)
+  let ping: Chan[Int] = chan(4)
+  let pong: Chan[Int] = chan(4)
+  for id in 0..n:
+    spawn work(os, id, ping, pong, out)
+  for _ in 0..n * 6:
+    let v = ping.recv()?
+    pong.send(v % 7)
+  var got = 0
+  var sum = 0
+  for _ in 0..n:
+    sum += out.recv()?
+    got += 1
+  print("{got} {sum}")

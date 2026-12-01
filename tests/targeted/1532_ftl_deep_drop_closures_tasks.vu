@@ -1,0 +1,44 @@
+# attack: per-thread drop state (the drop floor, a field of vu_tl, a VU_FTL) and free lists from tasks: own closures sent to worker tasks build a chain of 100,000 nodes each and drop it (nesting far past the floor, so the to-do list takes over on the task's own stack) and recurse 2,000 deep; sums computed in Python
+# expect: output 8 871144
+type Node:
+  key: Int
+  next: Node?
+
+fn chain(n: Int, base: Int) -> Node?:
+  var t: Node? = nil
+  for i in 0..n: t = Node(base + i, t)
+  return t
+
+fn depth(n: Int) -> Int:
+  if n == 0: return 0
+  let s = "d{n}"
+  return s.len + depth(n - 1)
+
+fn runner(own jobs: Chan[fn(Int) -> Int], own out: Chan[Int]):
+  var k = 0
+  while true:
+    let f = jobs.recv() else return
+    out.send(f(k))
+    k += 1
+
+fn main() throws:
+  let jobs: Chan[fn(Int) -> Int] = chan(2)
+  let out: Chan[Int] = chan(8)
+  for _ in 0..4:
+    spawn runner(jobs, out)
+  for j in 0..8:
+    let base = j * 1000
+    jobs.send(own fn(k: Int) -> Int =>
+      count(base) + depth(2000) + base - base + k - k)
+  var sum = 0
+  var got = 0
+  for _ in 0..8:
+    sum += out.recv()?
+    got += 1
+  jobs.close()
+  print("{got} {sum}")
+
+fn count(base: Int) -> Int:
+  let t = chain(100000, base)
+  if x = t: return x.key - base + 1
+  return 0

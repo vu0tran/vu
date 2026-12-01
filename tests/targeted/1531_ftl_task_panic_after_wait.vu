@@ -1,0 +1,30 @@
+# attack: a task that allocated, waited on a channel and resumed panics while other tasks on every thread keep allocating and freeing (per-thread state through VU_FTL); the panic still stops the program with its message
+# expect: panic index 40 out of bounds for a list of length 40
+fn churn(own inp: Chan[Int], own out: Chan[Int]):
+  while true:
+    let v = inp.recv() else return
+    var xs: [Str] = []
+    for i in 0..30: xs.push("v{v}-{i}")
+    out.send(xs.len + v)
+
+fn bad(own go: Chan[Int]):
+  var xs: [Int] = []
+  for i in 0..40: xs.push(i)
+  let k = go.recv() else return
+  var s = ""
+  for i in 0..k: s = s + "{xs[i]}"
+  print(s)
+
+fn main() throws:
+  let inp: Chan[Int] = chan(8)
+  let out: Chan[Int] = chan(8)
+  for _ in 0..8:
+    spawn churn(inp, out)
+  let go: Chan[Int] = chan(1)
+  spawn bad(go)
+  var s = 0
+  for i in 0..2000:
+    inp.send(i)
+    s += out.recv()?
+    if i == 1000: go.send(41)
+  print("{s}")

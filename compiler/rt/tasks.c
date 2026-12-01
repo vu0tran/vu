@@ -206,13 +206,27 @@ VU_G bool vu_workers_started;
 VU_G uint32_t vu_next_loop;
 VU_G int64_t vu_nactive;        /* tasks that can still run: every task not waiting forever on a channel */
 VU_G int vu_last_wait_line;
-VU_G __thread vu_loop *vu_my;
-VU_G __thread vu_task vu_base_task;   /* the thread's own context */
-VU_G __thread vu_task *vu_cur_task, *vu_dead;
-VU_G __thread vu_task **vu_heap;
-VU_G __thread int64_t vu_nheap, vu_capheap, vu_polls;
-VU_G __thread char *vu_stack_pool[16];
-VU_G __thread int vu_nstack_pool;
+/* This thread's scheduler state: one VU_FTL (a few instructions to reach on macOS, not a call each) */
+typedef struct {
+    vu_loop *my;
+    vu_task base_task;            /* the thread's own context */
+    vu_task *cur_task, *dead;
+    vu_task **heap;
+    int64_t nheap, capheap, polls;
+    char *stack_pool[16];
+    int nstack_pool;
+} vu_sched;
+VU_FTL(vu_sched, vu_sch)
+#define vu_my (vu_sch_p()->my)
+#define vu_base_task (vu_sch_p()->base_task)
+#define vu_cur_task (vu_sch_p()->cur_task)
+#define vu_dead (vu_sch_p()->dead)
+#define vu_heap (vu_sch_p()->heap)
+#define vu_nheap (vu_sch_p()->nheap)
+#define vu_capheap (vu_sch_p()->capheap)
+#define vu_polls (vu_sch_p()->polls)
+#define vu_stack_pool (vu_sch_p()->stack_pool)
+#define vu_nstack_pool (vu_sch_p()->nstack_pool)
 VU_G __thread uint8_t vu_iobuf[65536];
 
 static int64_t vu_now_ns(void) {
@@ -727,6 +741,7 @@ static void vu_task_boot(void) {
     vu_task_exit();
 }
 static void *vu_worker(void *p) {
+    vu_ftl_fill();
     vu_thread_tasks((vu_loop *)p);
     vu_base_task.wait_kind = VU_W_SLEEP;   /* never woken: this thread's own context only waits */
     vu_block();
@@ -1021,6 +1036,7 @@ static void vu_sig_handler(int sig) {
 }
 static void *vu_sig_thread(void *p) {
     (void)p;
+    vu_ftl_fill();
     for (;;) {
         unsigned char b;
         ssize_t n = read(vu_sig_pipe[0], &b, 1);
@@ -1272,6 +1288,7 @@ static void vu_dns_free(vu_dns *d) {
 }
 static void *vu_dns_thread(void *p) {
     vu_dns *d = (vu_dns *)p;
+    vu_ftl_fill();
     struct addrinfo hints;
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_UNSPEC;

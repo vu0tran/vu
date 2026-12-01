@@ -81,6 +81,94 @@ VU_G char **vu_argv;
 #else
 #define VU_TL __thread
 #endif
+/* VU_FTL(T, name): a thread-local T, reached by name##_p(), for the state touched on every allocation,
+   free, nested drop and task switch. On macOS a __thread variable's address is a call to
+   _tlv_get_addr (12 instructions, two of them branches through registers). On arm64 macOS each
+   thread also keeps the variable's address in a pthread key, and name##_p() reads that key's slot
+   straight from the thread's own table (TPIDRRO_EL0: what pthread_getspecific itself reads), inline:
+   six instructions, no call. The key is made, and the slot's layout checked (set, then read back), by
+   a constructor before main; the threads the runtime starts fill their slots first thing
+   (vu_ftl_fill). When the slot is empty (a thread started by C code, or once its pthread keys'
+   destructors have run as it ends), or the check failed (name##_i is 0), the same asm falls back to
+   the __thread variable's own lookup (_tlv_get_addr, which brings the variable back if dyld had
+   freed it), so every thread gets its own variable either way.
+   The asm has no inputs and touches no memory the C compiler can see, so the compiler treats it as it
+   treats a __thread variable's address: computed once and kept in a register for the rest of a
+   function, across calls, and hoisted out of loops. That is safe for the same reason it is for every
+   thread-local: a task that has started never moves to another thread (vu_steal), and a par loop's
+   body runs as a function of its own on each thread.
+   Elsewhere (Linux: an executable's thread-locals are one instruction away; x86-64 macOS) and in
+   programs on one thread (VU_TL is static), name##_p() is the variable's address. */
+#if defined(__APPLE__) && defined(__aarch64__) && !defined(VU_NO_FTL) && \
+    !(defined(VU_ONE_THREAD) && !defined(VU_MT) && !defined(_OPENMP) && !defined(VU_PROF))
+#define VU_FTL_ON 1
+/* (the constructor's check: read every time) */
+static inline void *vu_tsd_read(uintptr_t k) {
+    uintptr_t b;
+    __asm__ volatile("mrs %0, TPIDRRO_EL0" : "=r"(b));
+    return ((void *volatile *)(b & ~(uintptr_t)7))[k];
+}
+__attribute__((unused)) static void vu_tsd_noop(void *p) { (void)p; }
+/* every VU_FTL's key and a function that answers its variable's address on the calling thread */
+typedef struct { pthread_key_t k; void *(*addr)(void); } vu_ftl_ent;
+VU_G vu_ftl_ent vu_ftl_tab[16];
+VU_G int vu_ftl_n;
+/* (first thing on a thread the runtime starts) */
+__attribute__((unused)) static void vu_ftl_fill(void) {
+    for (int j = 0; j < vu_ftl_n; j++) pthread_setspecific(vu_ftl_tab[j].k, vu_ftl_tab[j].addr());
+}
+#if defined(VU_PART)
+#define VU_FTL_CTOR(name)
+#define VU_FTL_USED
+#else
+/* (used: only the asm reads name##_i) */
+#define VU_FTL_USED __attribute__((used))
+#define VU_FTL_CTOR(name) \
+    static void *name##_addr(void) { return &name##_v; } \
+    __attribute__((constructor)) static void name##_ctor(void) { \
+        pthread_key_t k; \
+        if (vu_ftl_n >= 16 || pthread_key_create(&k, vu_tsd_noop) != 0) return; \
+        int probe; \
+        bool ok = pthread_setspecific(k, &probe) == 0 && vu_tsd_read((uintptr_t)k) == (void *)&probe; \
+        pthread_setspecific(k, NULL); \
+        if (!ok || vu_tsd_read((uintptr_t)k) != NULL) return; \
+        vu_ftl_tab[vu_ftl_n].k = k; \
+        vu_ftl_tab[vu_ftl_n++].addr = name##_addr; \
+        pthread_setspecific(k, &name##_v); \
+        __atomic_store_n(&name##_i, (uintptr_t)k + 1, __ATOMIC_RELEASE); \
+    }
+#endif
+/* (name##_i: the key + 1 once it's made and checked, 0 before or if the check failed. The fallback
+   is the code clang writes for a thread-local: _tlv_get_addr keeps every register but x0, x16, x17.) */
+#define VU_FTL(T, name) \
+    VU_G __thread T name##_v __asm__("_" #name "_v"); \
+    VU_G uintptr_t name##_i __asm__("_" #name "_i") VU_FTL_USED; \
+    VU_FTL_CTOR(name) \
+    __attribute__((always_inline, unused)) static inline T *name##_p(void) { \
+        register void *p __asm__("x0"); \
+        __asm__("adrp x16, _" #name "_i@PAGE\n\t" \
+                "ldr x16, [x16, _" #name "_i@PAGEOFF]\n\t" \
+                "cbz x16, 1f\n\t" \
+                "mrs x17, TPIDRRO_EL0\n\t" \
+                "and x17, x17, #0xfffffffffffffff8\n\t" \
+                "add x17, x17, x16, lsl #3\n\t" \
+                "ldur x0, [x17, #-8]\n\t" \
+                "cbnz x0, 2f\n" \
+                "1:\n\t" \
+                "adrp x0, _" #name "_v@TLVPPAGE\n\t" \
+                "ldr x0, [x0, _" #name "_v@TLVPPAGEOFF]\n\t" \
+                "ldr x16, [x0]\n\t" \
+                "blr x16\n" \
+                "2:" \
+                : "=r"(p) : : "x16", "x17", "x30", "cc"); \
+        return (T *)p; \
+    }
+#else
+#define vu_ftl_fill() ((void)0)
+#define VU_FTL(T, name) \
+    VU_G VU_TL T name##_v; \
+    __attribute__((always_inline, unused)) static inline T *name##_p(void) { return &name##_v; }
+#endif
 /* Where a panic happened. A location is (file index << 24) | line; vu_files names the files.
    Quick builds (vu run, --debug) define VU_TRACE: every function then keeps a frame on a per-thread
    shadow stack holding the line it is running, so a panic can print the whole chain of calls.
@@ -846,8 +934,14 @@ static void *vu_malloc(size_t n) { void *p = malloc(n); if (!p) vu_oom(); return
 #define VU_UNPOISON(p, n) ((void)0)
 #endif
 /* Each thread carves tree nodes from its own blocks and keeps its own free lists, so no locking is needed. */
-VU_G VU_TL char *vu_cur, *vu_end;
-VU_G VU_TL void *vu_rspare;   /* regions' chunks no region uses (see vu_rgn below): carved here first */
+typedef struct {
+    char *cur, *end;
+    void *rspare;   /* regions' chunks no region uses (see vu_rgn below): carved here first */
+} vu_bmp;
+VU_FTL(vu_bmp, vu_bm)
+#define vu_cur (vu_bm_p()->cur)
+#define vu_end (vu_bm_p()->end)
+#define vu_rspare (vu_bm_p()->rspare)
 #define VU_RCHUNK ((size_t)1 << 16)
 /* n bytes aligned to al (a power of two, at least 8): a node of 24 bytes takes 24, not 32 */
 static void *vu_bump(size_t n, size_t al) {
@@ -890,10 +984,10 @@ typedef struct { uint8_t *data; int64_t len, cap; } vu_str;
 #ifndef VU_SKEEP
 #define VU_SKEEP 4096
 #endif
-/* (one thread-local: on macOS each thread-local's address is a call to _tlv_get_addr, so the lists
-   and their counts are found with one per allocation or free, not two) */
+/* (one thread-local, a VU_FTL: the lists and their counts are found with one lookup per allocation or
+   free, not two) */
 typedef struct { void *free[5]; int32_t num[5]; } vu_spool;
-VU_G VU_TL vu_spool vu_sp;
+VU_FTL(vu_spool, vu_sp)
 static inline int vu_sclass(int64_t c) { return c <= 16 ? 0 : c <= 32 ? 1 : c <= 64 ? 2 : c <= 128 ? 3 : c <= 256 ? 4 : -1; }
 /* A buffer of at least *cap bytes; *cap becomes its real size. */
 static inline uint8_t *vu_salloc(int64_t *cap) {
@@ -901,7 +995,7 @@ static inline uint8_t *vu_salloc(int64_t *cap) {
     int k = vu_sclass(*cap);
     if (k >= 0) {
         *cap = (int64_t)16 << k;
-        vu_spool *sp = &vu_sp;
+        vu_spool *sp = vu_sp_p();
         void *p = sp->free[k];
         if (p) {
             VU_UNPOISON(p, (size_t)*cap);
@@ -920,7 +1014,7 @@ static inline uint8_t *vu_salloc(int64_t *cap) {
 __attribute__((noinline)) static void vu_sfree_(uint8_t *p, int64_t cap) {
 #ifndef VU_MALLOC
     int k = vu_sclass(cap);
-    vu_spool *sp = &vu_sp;
+    vu_spool *sp = vu_sp_p();
 #if defined(_OPENMP) || defined(VU_MT)
     if (k >= 0 && sp->num[k] < VU_SKEEP) {
 #else
@@ -972,13 +1066,13 @@ static inline void vu_spare_put_str(vu_str *s, vu_str *x) {
 #endif
 #endif
 typedef struct { void *free[VU_LMAX / 8 + 1]; uint32_t num[VU_LMAX / 8 + 1]; } vu_lpool;
-VU_G VU_TL vu_lpool vu_lp;
+VU_FTL(vu_lpool, vu_lp)
 /* (b - 8 < VU_LMAX: 8 <= b <= VU_LMAX, as unsigned) */
 #define VU_LSIZE(b) ((((b) & 7) == 0) & ((size_t)(b) - 8 < (size_t)VU_LMAX))
 __attribute__((noinline)) static void *vu_lalloc(size_t b) {
 #ifndef VU_MALLOC
     if (VU_LSIZE(b)) {
-        vu_lpool *lp = &vu_lp;
+        vu_lpool *lp = vu_lp_p();
         size_t k = b >> 3;
         void *p = lp->free[k];
         if (p) {
@@ -997,7 +1091,7 @@ __attribute__((noinline)) static void *vu_lalloc(size_t b) {
 __attribute__((noinline)) static void vu_lfree(void *p, size_t b) {
 #ifndef VU_MALLOC
     if (VU_LSIZE(b)) {
-        vu_lpool *lp = &vu_lp;
+        vu_lpool *lp = vu_lp_p();
         size_t k = b >> 3;
         if ((size_t)lp->num[k] * b < VU_LKEEP && p) {
             memcpy(p, &lp->free[k], sizeof(void *));
@@ -2545,9 +2639,17 @@ VU_G uint64_t vu_sip_k0, vu_sip_k1;
 /* Deep recursion runs into the guard page below the stack. Like Rust, catch that on a separate
    signal stack and stop with a clear message (exit 101) instead of dying from a bare signal. */
 VU_G uintptr_t vu_stack_top, vu_stack_size;
-VU_G __thread uintptr_t vu_t_lo, vu_t_hi;   /* this par worker's stack, once guarded */
-VU_G __thread void *vu_t_alt;
-VU_G __thread bool vu_t_guarded;
+/* (a VU_FTL: a task switch sets lo and hi) */
+typedef struct {
+    uintptr_t lo, hi;   /* this par worker's stack, once guarded (or the running task's) */
+    void *alt;
+    bool guarded;
+} vu_thr;
+VU_FTL(vu_thr, vu_th)
+#define vu_t_lo (vu_th_p()->lo)
+#define vu_t_hi (vu_th_p()->hi)
+#define vu_t_alt (vu_th_p()->alt)
+#define vu_t_guarded (vu_th_p()->guarded)
 __attribute__((cold, noinline)) static void vu_thread_guard_slow(void) {
     vu_t_guarded = true;
 #ifndef VU_WASI
@@ -2623,6 +2725,7 @@ static void vu_par_chunks(vu_par_job *j) {
 }
 static void *vu_par_worker(void *arg) {
     (void)arg;
+    vu_ftl_fill();
     uint64_t seen = 0;
     for (;;) {
         pthread_mutex_lock(&vu_par_mu);
@@ -3088,7 +3191,7 @@ static void vu_prof_start(void) {
     setitimer(ITIMER_PROF, &it, NULL);
 }
 #endif
-static void *vu_main_thread(void *arg) { (void)arg; vu_thread_guard(); vu_main_rc = vu_main_fn(); vu_report_lock(); vu_oflush(); exit(vu_main_rc); }
+static void *vu_main_thread(void *arg) { (void)arg; vu_ftl_fill(); vu_thread_guard(); vu_main_rc = vu_main_fn(); vu_report_lock(); vu_oflush(); exit(vu_main_rc); }
 #if defined(VU_ONE_THREAD) && defined(__linux__)
 #include <ucontext.h>
 #include <sys/mman.h>

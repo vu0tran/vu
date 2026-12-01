@@ -1,0 +1,43 @@
+# attack: per-thread allocator state (VU_FTL) from par loops' worker threads: six tasks each run a par loop whose iterations build strings, lists and tree nodes and keep some in their own element, while main runs one too; every pool thread fills its slots when it starts, and the strings made on one thread are freed on another (sums computed in Python)
+# expect: output 6 5664 1008
+type Node:
+  key: Int
+  next: Node?
+
+fn chain(n: Int) -> Node?:
+  var t: Node? = nil
+  for i in 0..n: t = Node(i, t)
+  return t
+
+fn total(t: Node?) -> Int:
+  if n = t: return n.key + total(n.next)
+  return 0
+
+fn crunch(id: Int) -> Int:
+  var out: [[Str]] = []
+  for _ in 0..64: out.push([])
+  par for i in 0..64:
+    let t = chain(50 + i % 9)
+    out[i].push("{id}:{i}:{total(t)}")
+    var w = ""
+    for k in 0..i % 5: w = w + "ab{k}"
+    out[i].push(w)
+  var s = 0
+  for xs in out:
+    for x in xs: s += x.len
+  return s
+
+fn work(id: Int, own out: Chan[Int]):
+  out.send(crunch(id))
+
+fn main() throws:
+  let out: Chan[Int] = chan(6)
+  for id in 0..6:
+    spawn work(id, out)
+  let mine = crunch(99)
+  var sum = 0
+  var got = 0
+  for _ in 0..6:
+    sum += out.recv()?
+    got += 1
+  print("{got} {sum} {mine}")
