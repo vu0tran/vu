@@ -1,0 +1,31 @@
+# attack: a counter that only steps (step_hoist, c4d_scan.vu) starting near Int min: its i - 1000 can overflow, so the test before the loop (i >= -2^60) fails and the pass as written stops at the first subtraction
+# expect: panic integer overflow
+fn total(s: Str, n: Int) -> Int:
+  var i = 0
+  var t = 0
+  while i < n:
+    t += int(s[i]) * 3
+    i += 1
+  return t
+
+fn back(from: Int) -> Int:
+  var i = from
+  var t = 0
+  while i < 0:
+    t = i - 1000
+    i += 1
+  return t
+
+fn upto(s: Str) -> Int:
+  var i = 0
+  var t = 0
+  while i <= s.len:
+    t += int(s[i])
+    i += 1
+  return t
+
+fn main():
+  let s = "hello world!"
+  print("{total(s, 12)} {back(-5)}")
+  print("{back(-1000)}")
+  print("{back(-9223372036854775807 - 1)}")

@@ -1,0 +1,73 @@
+# attack: scanning loops (c4d_scan.vu) over strings with multi-byte UTF-8 contents: bytes above 127 compared as Bytes (unsigned: 0xC3 > 'z'), a search for a lead byte, a skip of ASCII letters that stops at the first byte of a character, and a skip of everything >= 0x80; the same indexes as loops the scan can't change
+# expect: output mismatches 0 sum 470904
+fn high(b: Byte) -> Bool:
+  return b >= 128
+
+fn first_high(s: Str, from: Int) -> Int:
+  var i = from
+  while i < s.len and s[i] < 128:
+    i += 1
+  return i
+
+fn ref_first_high(s: Str, from: Int) -> Int:
+  var i = from
+  while i < s.len and not high(s[i]):
+    i += 1
+  return i
+
+fn skip_high(s: Str, from: Int) -> Int:
+  var i = from
+  while i < s.len and s[i] >= 0x80:
+    i += 1
+  return i
+
+fn ref_skip_high(s: Str, from: Int) -> Int:
+  var i = from
+  while i < s.len and high(s[i]):
+    i += 1
+  return i
+
+fn find_byte(s: Str, c: Byte, from: Int) -> Int:
+  for i in from..s.len:
+    if s[i] == c: return i
+  return -1
+
+fn ref_find_byte(s: Str, c: Byte, from: Int) -> Int:
+  var i = from
+  while i < s.len:
+    if s[i] == c and i >= 0: return i
+    i += 1
+  return -1
+
+fn letters(s: Str, from: Int) -> Int:
+  var i = from
+  while i < s.len and ((s[i] >= 'a' and s[i] <= 'z') or (s[i] >= 'A' and s[i] <= 'Z')):
+    i += 1
+  return i
+
+fn ref_letters(s: Str, from: Int) -> Int:
+  var i = from
+  while i < s.len:
+    let b = s[i]
+    if not ((b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')): return i
+    i += 1
+  return i
+
+fn main():
+  let parts = ["héllo", " wörld ", "日本語のテキスト", "abcdefghijklmnopqrstuvwxyz", "ÀÉÎÕÜ", "😀😃😄", "plain ascii text here", "ß"]
+  var bad = 0
+  var sum = 0
+  for a in 0..parts.len:
+    for b in 0..parts.len:
+      let s = parts[a] + parts[b] + parts[(a + b) % parts.len] + parts[a]
+      for from in 0..s.len + 1:
+        let r1 = ref_first_high(s, from)
+        if first_high(s, from) != r1: bad += 1
+        let r2 = ref_skip_high(s, from)
+        if skip_high(s, from) != r2: bad += 1
+        let r3 = ref_find_byte(s, 0xC3, from)
+        if find_byte(s, 0xC3, from) != r3: bad += 1
+        let r4 = ref_letters(s, from)
+        if letters(s, from) != r4: bad += 1
+        sum += r1 + r2 + r3 + r4
+  print("mismatches {bad} sum {sum}")

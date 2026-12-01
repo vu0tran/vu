@@ -1,0 +1,26 @@
+# attack: scans (c4d_scan.vu) whose reads the bound doesn't protect: a test that reads before its bound (s[i] != c and i < s.len), two adjacent bytes compared with each other, and a second string read under the first one's bound only; the blocks stay inside both strings, so the last loop, b shorter than a, stops at b[37] as written
+# expect: panic index 37 out of bounds for a string of length 37
+fn read_first(s: Str, c: Byte) -> Int:
+  var i = 0
+  while s[i] != c and i < s.len:
+    i += 1
+  return i
+
+fn pair(s: Str) -> Int:
+  var i = 0
+  while i + 1 < s.len and s[i] != s[i + 1]:
+    i += 1
+  return i
+
+fn same(a: Str, b: Str) -> Int:
+  var i = 0
+  while i < a.len and a[i] == b[i]:
+    i += 1
+  return i
+
+fn main():
+  var a = ""
+  for k in 0..50: a += "abcdefghijklm"[k % 13..k % 13 + 1]
+  let p = a[0..40] + "xx" + a[40..50]
+  print("{read_first(a, 'm')} {read_first(a + "!", '!')} {pair(p)} {pair(a)} {same(a, a[0..20] + "?" + a[21..50])}")
+  print("{same(a, a[0..37])}")

@@ -1,0 +1,14 @@
+# attack: a scanning loop (c4d_scan.vu) bounded by a variable holding Int max, so the bound never stops it and only the reads can: the skip refuses a bound outside +-2^60 (where its arithmetic could overflow) and the loop runs as written to s[37], past the end
+# expect: panic index 37 out of bounds for a string of length 37
+fn to_max(s: Str, n: Int) -> Int:
+  var i = 0
+  while i < n and s[i] == 'a':
+    i += 1
+  return i
+
+fn main():
+  var s = ""
+  for k in 0..37: s += "a"
+  print("{to_max(s + "b", 9223372036854775807)}")
+  print("{to_max(s, -9223372036854775807 - 1)}")
+  print("{to_max(s, 9223372036854775807)}")

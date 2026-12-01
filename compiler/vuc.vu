@@ -18704,7 +18704,7 @@ fn scan_base(g: G, be: Node, ctr: Str) -> Str:
     return ""
   if be.k == "field" and be.name == "len" and be.kids.len == 1 and be.kids[0].k == "name":
     let v = lookup(g, be.kids[0].name)
-    if v >= 0 and (g.vars[v].ty == "Str" or (tkind(g, g.vars[v].ty) == "list" and g.vars[v].nlw == "" and not g.vars[v].bits)): return "(" + var_lv(g, v) + ").len"
+    if v >= 0 and (g.vars[v].ty == "Str" or tkind(g, g.vars[v].ty) == "list"): return "(" + var_lv(g, v) + ").len"   # (a narrow list or bits: a len too)
   return ""
 
 fn scan_conjuncts(e: Node, var out: [Node]):

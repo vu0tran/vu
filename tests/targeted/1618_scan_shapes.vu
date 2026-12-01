@@ -1,0 +1,170 @@
+# attack: loop shapes around the scan (c4d_scan.vu): a request head's end (reads at i..i + 3, the match at the very end, overlapping \r\n\r\r\n\r\n, none), continue in the step path, a break, a pass that also counts (never skipped), two steps in one pass, a step of 5 in the slow path, a bound and a string the slow path changes, a Byte variable and a const compared, a counter starting below 0 with reads at i + 3; each against a loop whose test calls a function
+# expect: output mismatches 0 sum 94437353
+const SEMI = ';'
+
+fn yes(b: Bool) -> Bool:
+  return b
+
+fn head_end(buf: Str, from: Int) -> Int:
+  var i = from
+  while i + 3 < buf.len:
+    if buf[i + 3] != '\n':
+      i += 1
+    elif buf[i] == '\r' and buf[i + 1] == '\n' and buf[i + 2] == '\r':
+      return i + 4
+    else:
+      i += 1
+  return -1
+
+fn ref_head_end(buf: Str, from: Int) -> Int:
+  var i = from
+  while i + 3 < buf.len:
+    if yes(buf[i] == '\r' and buf[i + 1] == '\n' and buf[i + 2] == '\r' and buf[i + 3] == '\n'): return i + 4
+    i += 1
+  return -1
+
+fn words(s: Str) -> Int:
+  var i = 0
+  var n = 0
+  while i < s.len:
+    if s[i] == ' ':
+      i += 1
+      continue
+    if s[i] == '#': break
+    n += 1
+    i += 1
+  return n * 1000 + i
+
+fn ref_words(s: Str) -> Int:
+  var i = 0
+  var n = 0
+  while i < s.len:
+    if yes(s[i] == ' '):
+      i += 1
+      continue
+    if s[i] == '#': break
+    n += 1
+    i += 1
+  return n * 1000 + i
+
+fn count_a(s: Str) -> Int:
+  var i = 0
+  var c = 0
+  while i < s.len and s[i] != '#':
+    if s[i] == 'a': c += 1
+    i += 1
+  return c * 1000 + i
+
+fn ref_count_a(s: Str) -> Int:
+  var i = 0
+  var c = 0
+  while i < s.len and yes(s[i] != '#'):
+    if s[i] == 'a': c += 1
+    i += 1
+  return c * 1000 + i
+
+fn two_steps(s: Str) -> Int:
+  var i = 0
+  while i < s.len and s[i] != 'z':
+    if s[i] == 'q':
+      i += 1
+      i += 1
+    else:
+      i += 1
+  return i
+
+fn ref_two_steps(s: Str) -> Int:
+  var i = 0
+  while i < s.len and yes(s[i] != 'z'):
+    if s[i] == 'q':
+      i += 1
+      i += 1
+    else:
+      i += 1
+  return i
+
+fn jump(s: Str) -> Int:
+  var i = 0
+  var hops = 0
+  while i < s.len:
+    if s[i] == 'x':
+      i += 5
+      hops += 1
+    else:
+      i += 1
+  return hops * 1000 + i
+
+fn ref_jump(s: Str) -> Int:
+  var i = 0
+  var hops = 0
+  while i < s.len:
+    if yes(s[i] == 'x'):
+      i += 5
+      hops += 1
+    else:
+      i += 1
+  return hops * 1000 + i
+
+fn shrink(s0: Str) -> Int:
+  var s = s0 + ""
+  var n = s.len
+  var i = 0
+  while i < n and i < s.len:
+    if s[i] == SEMI:
+      n -= 3
+      s = s[0..s.len - 1]
+    i += 1
+  return n * 1000 + i
+
+fn ref_shrink(s0: Str) -> Int:
+  var s = s0 + ""
+  var n = s.len
+  var i = 0
+  while i < n and i < s.len:
+    if yes(s[i] == SEMI):
+      n -= 3
+      s = s[0..s.len - 1]
+    i += 1
+  return n * 1000 + i
+
+fn behind(s: Str, c: Byte, from: Int) -> Int:
+  var i = from
+  while i < s.len - 3 and s[i + 3] != c:
+    i += 1
+  return i
+
+fn ref_behind(s: Str, c: Byte, from: Int) -> Int:
+  var i = from
+  while i < s.len - 3 and yes(s[i + 3] != c):
+    i += 1
+  return i
+
+fn main():
+  let pieces = ["GET / HTTP/1.1\r\n", "Host: x\r\n", "\r\n", "abc def ", "#tail", ";", "aaaa", "q", "z", "x", "\r\n\r", "                 ", "0123456789abcdef"]
+  var bad = 0
+  var sum = 0
+  for a in 0..pieces.len:
+    for b in 0..pieces.len:
+      for c in 0..pieces.len:
+        let s = pieces[a] + pieces[b] + pieces[c] + pieces[(a * 7 + b) % pieces.len]
+        for from in [0, 1, 2, 3, 17]:
+          let r = ref_head_end(s, from)
+          if head_end(s, from) != r: bad += 1
+          sum += r
+        let r2 = ref_words(s)
+        if words(s) != r2: bad += 1
+        let r3 = ref_count_a(s)
+        if count_a(s) != r3: bad += 1
+        let r4 = ref_two_steps(s)
+        if two_steps(s) != r4: bad += 1
+        let r5 = ref_jump(s)
+        if jump(s) != r5: bad += 1
+        let r6 = ref_shrink(s)
+        if shrink(s) != r6: bad += 1
+        let ch = s[s.len / 2]
+        for from in [-3, -1, 0, 4]:
+          let r7 = ref_behind(s, ch, from)
+          if behind(s, ch, from) != r7: bad += 1
+          sum += r7
+        sum += r2 + r3 + r4 + r5 + r6
+  print("mismatches {bad} sum {sum}")

@@ -1,0 +1,35 @@
+# attack: loops whose test calls a function (counting its calls through a var parameter, a method on the string, a function of the byte) must run every pass as written: the scan (c4d_scan.vu) can't test a call 16 at a time, so each call happens once for each position, in order
+# expect: output 30 31 | 25 26 | 40 | 24
+fn seen(var calls: Int, b: Byte) -> Bool:
+  calls += 1
+  return b != '!'
+
+fn lower(b: Byte) -> Byte:
+  if b >= 'A' and b <= 'Z': return b + 32
+  return b
+
+fn main():
+  var s = ""
+  for k in 0..30: s += "x"
+  s += "!" + s
+  var calls = 0
+  var i = 0
+  while i < s.len and seen(&calls, s[i]):
+    i += 1
+  var out = "{i} {calls} | "
+  calls = 0
+  var j = 0
+  while j < s.len:
+    if not seen(&calls, s[j]) or j == 25: break
+    j += 1
+  out += "{j} {calls} | "
+  let t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmn" + "?"
+  var k = 0
+  while k < t.len and lower(t[k]) >= 'a':
+    k += 1
+  out += "{k} | "
+  var m = 0
+  while m < t.len and not t[m..m + 1].startswith("Y"):
+    m += 1
+  out += "{m}"
+  print(out)

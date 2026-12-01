@@ -1,0 +1,28 @@
+# attack: while loops over an [Int] kept narrow (past 2^20 elements: 1 byte an element, then widened to 4 by a value pushed between the scans) whose counter only steps (step_hoist: reads xs[i] and xs[i + 1] checked once before the loop), searching to the last element, to none, and running a read past the end at the last search, which must stop as written
+# expect: panic index 1100001 out of bounds for a list of length 1100001
+fn main():
+  var xs: [Int] = []
+  for k in 0..1100000: xs.push(k % 100)
+  var out = ""
+  var i = 0
+  while i < xs.len and xs[i] != 99:
+    i += 1
+  out += "{i} "
+  i = 5
+  while i + 1 < xs.len and xs[i] + xs[i + 1] != 197:
+    i += 1
+  out += "{i} "
+  i = 0
+  while i < xs.len and xs[i] != 1000:
+    i += 1
+  out += "{i} "
+  xs.push(100000)
+  i = 1099990
+  while i < xs.len and xs[i] != 100000:
+    i += 1
+  out += "{i} "
+  print(out)
+  i = 1000000
+  while i < xs.len + 1 and xs[i] >= 0:
+    i += 1
+  print("{i}")
