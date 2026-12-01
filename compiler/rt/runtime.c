@@ -121,7 +121,7 @@ __attribute__((unused)) static void vu_ftl_fill(void) {
 #define VU_FTL_CTOR(name)
 #define VU_FTL_USED
 #else
-/* (used: only the asm reads name##_i) */
+/* (used: only the asm reads name##_i, and it may be all that refers to name##_v) */
 #define VU_FTL_USED __attribute__((used))
 #define VU_FTL_CTOR(name) \
     static void *name##_addr(void) { return &name##_v; } \
@@ -139,9 +139,11 @@ __attribute__((unused)) static void vu_ftl_fill(void) {
     }
 #endif
 /* (name##_i: the key + 1 once it's made and checked, 0 before or if the check failed. The fallback
-   is the code clang writes for a thread-local: _tlv_get_addr keeps every register but x0, x16, x17.) */
+   is the code clang writes for a thread-local: _tlv_get_addr keeps every register but x0, x16, x17.
+   It runs 128 bytes below the stack pointer, in case a compiler ever kept something in a red zone
+   there in a function it thinks makes no calls.) */
 #define VU_FTL(T, name) \
-    VU_G __thread T name##_v __asm__("_" #name "_v"); \
+    VU_G __thread T name##_v __asm__("_" #name "_v") VU_FTL_USED; \
     VU_G uintptr_t name##_i __asm__("_" #name "_i") VU_FTL_USED; \
     VU_FTL_CTOR(name) \
     __attribute__((always_inline, unused)) static inline T *name##_p(void) { \
@@ -158,7 +160,9 @@ __attribute__((unused)) static void vu_ftl_fill(void) {
                 "adrp x0, _" #name "_v@TLVPPAGE\n\t" \
                 "ldr x0, [x0, _" #name "_v@TLVPPAGEOFF]\n\t" \
                 "ldr x16, [x0]\n\t" \
-                "blr x16\n" \
+                "sub sp, sp, #128\n\t" \
+                "blr x16\n\t" \
+                "add sp, sp, #128\n" \
                 "2:" \
                 : "=r"(p) : : "x16", "x17", "x30", "cc"); \
         return (T *)p; \
