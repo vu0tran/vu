@@ -1,0 +1,13 @@
+# attack: a while loop stepping by 2 reads xs[i + 1] past the end on an odd length: the same panic as without the hoisted check
+# expect: panic index 5 out of bounds for a list of length 5
+fn pairs(xs: [Int]) -> Int:
+  var s = 0
+  var i = 0
+  while i < xs.len:
+    s += xs[i] + xs[i + 1]
+    i += 2
+  return s
+
+fn main():
+  print("{pairs([1, 2, 3, 4])}")
+  print("{pairs([1, 2, 3, 4, 5])}")

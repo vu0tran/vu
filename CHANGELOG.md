@@ -7233,3 +7233,28 @@ grew its result piece by piece; it now calls the built-in `sep.join`, which meas
 copies once. That measured smaller than the profile suggested: checking vlint, 19.71 G instructions
 to 19.60 G (0.6%, 5 alternating runs), since most of that time was the bytes themselves. Nothing else in
 the front end's profile stands out (the next lines are 6% and below).
+
+## Counters stepping by a literal checked once (branch idea-step-k)
+
+step_hoist (round 5: a while loop whose counter only steps by 1 has its reads and sums checked once
+before it) now follows a counter that steps by any literal from 1 to 4096 (`i += 2`, `i += 3`, steps
+of different sizes in the branches of an if). A read after the step is in range up to the bound minus
+the largest step, so only reads that far in are checked before the loop; the rest keep their checks.
+A step of 4097 or more, a step by a variable, or a counter passed with `&` leaves the loop as before.
+
+The C compilers already drop the checks of a loop that only reads the list its bound names (`while i <
+xs.len: s += xs[i]; i += 2`: the same instructions with and without this, clang and gcc 14). What
+they can't drop is a read of another list:
+
+| bench/rtscan/stride (xs[i] * ys[i] + ys[i + 1], i += 2; M1, user time) | main | branch |
+|---|---|---|
+| clang | 0.30 s, 6.07 G | 0.26 s (1.15x), 5.17 G |
+| gcc 14 | 0.29 s, 5.48 G | 0.21 s (1.38x), 4.28 G |
+
+Loops counting down (`while i >= 0: ...; i -= 1`) aren't followed yet.
+
+Attack round: 1703 (steps of 3, of 2 with reads after the step, of 1 or 5 in two branches, 4096
+hoisted and 4097 not, a Str stepped by 2; lengths 0 to 31, starts at and past the end; checked
+against Python and main's build), 1704 (a read past the end on an odd length: the same panic) and
+1705 (a negative start: the check before the loop fails and the checked loop panics at the first
+read, as before). Found nothing.

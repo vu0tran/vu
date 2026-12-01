@@ -1,0 +1,13 @@
+# attack: a while loop stepping by 3 from a negative start: the check before the loop fails, so the loop runs with its checks and panics at the first read
+# expect: panic index -2 out of bounds for a list of length 7
+fn from(xs: [Int], start: Int) -> Int:
+  var s = 0
+  var i = start
+  while i < xs.len:
+    s += xs[i]
+    i += 3
+  return s
+
+fn main():
+  print("{from([1, 2, 3, 4, 5, 6, 7], 1)}")
+  print("{from([1, 2, 3, 4, 5, 6, 7], -2)}")

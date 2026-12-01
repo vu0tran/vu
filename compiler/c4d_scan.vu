@@ -460,8 +460,15 @@ fn sh_sum_all(e: Node, var plan: VPlan):
     plan.ids[e.id] = "#"
     for c in e.kids: sh_sum_all(c, &plan)
 
+# The step i += k that step_hoist follows: k a literal from 1 to SH_MAX_STEP
+const SH_MAX_STEP = 4096
+
+fn sh_step_of(e: Node, ctr: Str) -> Int:
+  if e.k == "assign" and e.op == "+=" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == ctr and e.kids[1].k == "int" and not e.kids[1].big and e.kids[1].ival >= 1 and e.kids[1].ival <= SH_MAX_STEP: return e.kids[1].ival
+  return 0
+
 fn sh_steps(e: Node, ctr: Str, var plan: VPlan):
-  if e.k == "assign" and e.op == "+=" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == ctr and e.kids[1].k == "int" and e.kids[1].ival == 1: plan.ids[e.id] = "#"
+  if sh_step_of(e, ctr) > 0: plan.ids[e.id] = "#"
   if e.k == "lambda" or e.k == "fnstmt": return
   for c in e.kids: sh_steps(c, ctr, &plan)
 
@@ -490,8 +497,16 @@ fn step_hoist(g: G, n: Node, var plan: VPlan, var conds: [Str]) -> Bool:
   vscan(n.kids[0], ctr, 0, &s)
   for c in n.kids[1].kids: vscan(c, ctr, 0, &s)
   if s.bad or s.count > VMAX_NODES: return false
-  # the counter: only `i += 1`, outside inner loops; B: steady
-  if ctr in s.changed or ctr in s.decl or s.dec.get(ctr, 0) > 0 or s.inc.get(ctr, 0) == 0: return false
+  # the counter: only steps `i += k` (k a literal, 1 to SH_MAX_STEP; the largest is `step`), outside
+  # inner loops; B: steady
+  var step = 0
+  var nsteps = 0
+  for a in s.accs:
+    if a.name == ctr:
+      if a.op != "+=" or a.depth != 0 or a.rhs.k != "int" or a.rhs.big or a.rhs.ival < 1 or a.rhs.ival > SH_MAX_STEP: return false
+      nsteps += 1
+      if a.rhs.ival > step: step = a.rhs.ival
+  if nsteps == 0 or ctr in s.refd or ctr in s.decl or s.dec.get(ctr, 0) > 0: return false
   if b.name != "" and (b.name in s.changed or b.name in s.decl or b.name in s.inc or b.name in s.dec): return false
   if b.b.find(").len", 0) >= 0 and not stable_list(g, s, b.name): return false
   var after: {Int: Bool} = {}
@@ -508,7 +523,7 @@ fn step_hoist(g: G, n: Node, var plan: VPlan, var conds: [Str]) -> Bool:
     if x.kind != 0 or x.name != "" or x.id in early or not stable_list(g, s, x.list): continue
     if g.plain_idx.get(x.id, "") == "*": continue
     var top = lim
-    if x.id in after: top -= 1
+    if x.id in after: top -= step
     if x.off > top: continue
     plan.ids[x.id] = "*"
     if not (x.list in kmins):

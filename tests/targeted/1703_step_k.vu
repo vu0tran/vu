@@ -1,0 +1,60 @@
+# attack: while loops whose counter steps by a literal k (i += 3, i += 2 with reads after the step, steps of 1 and 5 in two branches, 4096 hoisted and 4097 not, a Str stepped by 2) checked once before the loop (step_hoist): lengths 0 to 31, starts at the end and past it; checked against Python and main's build
+# expect: output 0,0,0,0;0,0,0,0;0,0,0,-2;0,-2,-4,-4;0,-2,-4,-4;0,-2,-2,0;0,8,-2,10;18,8,46,28;72,48,180,150;72,48,440,220;2970,2680,18770,8060;138;5;0;8;0
+fn step3(xs: [Int], k0: Int) -> Int:
+  var s = 0
+  var i = k0
+  while i < xs.len:
+    s += xs[i]
+    i += 3
+  return s
+
+fn after(xs: [Int]) -> Int:
+  var s = 0
+  var i = 0
+  while i + 2 < xs.len:
+    s += xs[i] * 3 + xs[i + 2]
+    i += 2
+    s += xs[i]
+  return s
+
+fn branches(xs: [Int]) -> Int:
+  var s = 0
+  var i = 0
+  while i < xs.len:
+    if xs[i] % 2 == 0:
+      i += 1
+    else:
+      i += 5
+    if i < xs.len: s += xs[i]
+  return s
+
+fn big(xs: [Int]) -> Int:
+  var s = 0
+  var i = 0
+  while i < xs.len:
+    s += xs[i]
+    i += 4096
+  var j = 1
+  while j < xs.len:
+    s += xs[j]
+    j += 4097
+  return s
+
+fn odd_as(t: Str) -> Int:
+  var n = 0
+  var i = 0
+  while i < t.len:
+    if t[i] == 'a': n += 1
+    i += 2
+  return n
+
+fn main():
+  var out = ""
+  for n in [0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 31]:
+    var xs: [Int] = []
+    for k in 0..n: xs.push(k * k - 3 * k)
+    out += "{step3(xs, 0)},{step3(xs, 2)},{after(xs)},{branches(xs)};"
+  var ys: [Int] = []
+  for k in 0..10000: ys.push(k % 97)
+  out += "{big(ys)};{odd_as("abababaXa")};{odd_as("")};{step3(ys, 9999)};{step3(ys, 10000)}"
+  print(out)

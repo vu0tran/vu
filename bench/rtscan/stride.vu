@@ -1,0 +1,24 @@
+# A while loop stepping by 2 over one list (its length the bound) that also reads a second list:
+# xs[i] * ys[i] + ys[i + 1] over 2,000,000 elements, R rounds (default 300). Prints a checksum. (The C
+# compilers already drop the checks on a loop that reads only the list its bound names.)
+fn dot2(xs: [Int], ys: [Int]) -> Int:
+  var s = 0
+  var i = 0
+  while i < xs.len:
+    s += xs[i] * ys[i] + ys[i + 1]
+    i += 2
+  return s
+
+fn main(os: Os):
+  let r = int(os.env("R")) else 300
+  var xs: [Int] = []
+  var ys: [Int] = []
+  for k in 0..2000000:
+    xs.push(k % 1000)
+    ys.push(k % 7)
+  ys.push(1)
+  var sum = 0
+  for k in 0..r:
+    xs[k] += 1
+    sum += dot2(xs, ys)
+  print("{sum}")
