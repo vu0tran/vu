@@ -244,6 +244,7 @@ type G:
   # fields the program reads (Type.field, recorded as reads are generated, and every field of a type
   # to_json writes): from_json only checks the others, and leaves them zero (jdec in c3b_calls.vu)
   fread: {Str: Bool} = {}
+  jview: {Int: Bool} = {}   # the from_json calls of the function being generated whose strings may be views (jview_scan)
   uses_tls: Bool = false
   # generics: templates by name; each instance (Pair__G3_Int3_Str) is an ordinary struct, enum or
   # function made from its template with the type parameters bound (see instantiate_type / _fn)

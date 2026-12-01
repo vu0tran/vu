@@ -1,0 +1,47 @@
+# attack: fields read only far from from_json: in another function, through a closure, in a spawned task, by to_json of the whole value, inside a generic struct and a generic function, after a move into a list, through .len and a var parameter
+# expect: output why/bee 20 2 42 {"a":4,"b":"q","c":[5,6]} t 7 bee task!
+type Inner:
+  a: Int
+  b: Str
+  c: [Int]
+
+type Box[T]:
+  v: T
+  tag: Str
+
+type Rec:
+  x: Int
+  y: Str
+  inner: Inner
+  only_json: Inner
+  via_len: [Str]
+  via_var: Int
+  via_task: Str
+
+fn show(r: Rec) -> Str:
+  return r.y + "/" + r.inner.b
+
+fn bump(var r: Rec):
+  r.via_var += 1
+
+fn tag_of[T](b: Box[T]) -> Str:
+  return b.tag
+
+fn work(own r: Rec, own ch: Chan[Str]):
+  ch.send(r.via_task + "!")
+
+fn main() throws:
+  let text = "{{\"x\": 1, \"y\": \"why\", \"inner\": {{\"a\": 2, \"b\": \"bee\", \"c\": [3]}}, \"only_json\": {{\"a\": 4, \"b\": \"q\", \"c\": [5, 6]}}, \"via_len\": [\"p\", \"q\"], \"via_var\": 41, \"via_task\": \"task\"}}"
+  var r = from_json(text, Rec)?
+  bump(&r)
+  let f = fn() => r.inner.a * 10
+  var out = show(r) + " {f()} {r.via_len.len} {r.via_var} " + to_json(r.only_json)
+  let bx = from_json("{{\"v\": {{\"a\": 7, \"b\": \"g\", \"c\": []}}, \"tag\": \"t\"}}", Box[Inner])?
+  out += " " + tag_of(bx) + " {bx.v.a}"
+  var keep: [Rec] = []
+  keep.push(from_json(text, Rec)?)
+  out += " " + keep[0].inner.b
+  let ch: Chan[Str] = chan(1)
+  spawn work(from_json(text, Rec)?, ch.share())
+  out += " " + (ch.recv() else "")
+  print(out)

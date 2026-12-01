@@ -1,0 +1,13 @@
+# attack: fields read only in another module (label, extra, parts' weight in rec.vu; part names here), a struct decoded in one module and read in another, and an unused field's error kept
+# expect: output L:E 7 ab id: expected a number at byte 57
+import rec
+
+fn main() throws:
+  let text = "{{\"id\": 3, \"label\": \"L\", \"parts\": [{{\"name\": \"a\", \"weight\": 2}}, {{\"name\": \"b\", \"weight\": 5}}], \"extra\": \"E\"}}"
+  let r = from_json(text, rec.Rec)?
+  let r2 = rec.parse(text)?
+  var names = ""
+  for p in r2.parts: names += p.name
+  match rec.parse("{{\"id\": 3, \"label\": \"L\", \"parts\": [], \"extra\": \"E\", \"id\": \"x\"}}"):
+    ok(v): print("?")
+    err(e): print(rec.label_of(r) + " {rec.weight(r)} " + names + " " + e)

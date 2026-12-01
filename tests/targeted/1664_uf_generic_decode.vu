@@ -1,0 +1,50 @@
+# attack: from_json inside a generic function (as pg.query_as does) for two types, each read in part; a type decoded both alone and inside a list; a struct with no field read at all
+# expect: output [1].s: expected a string at byte 35 | [1].n[1]: expected a number at byte 43 | B q | A1 5 | [1]: missing field 'b' at byte 29 | N 2
+type A:
+  x: Int
+  s: Str
+
+type B:
+  y: Str
+  n: [Int]
+
+type C:
+  big: Int
+  unused: Str
+
+type Nothing:
+  a: Int
+  b: Str
+
+fn parse[T](text: Str) -> [T] throws:
+  return from_json(text, [T])?
+
+fn pa(text: Str) -> [A] throws:
+  let v: [A] = parse(text)?
+  return v
+
+fn pb(text: Str) -> [B] throws:
+  let v: [B] = parse(text)?
+  return v
+
+fn main():
+  var out: [Str] = []
+  match pa("[{{\"x\": 1, \"s\": \"a\"}}, {{\"x\": 2, \"s\": 3}}]"):
+    ok(v): out.push("A {v[0].x}")
+    err(e): out.push(e)
+  match pb("[{{\"y\": \"q\", \"n\": [1]}}, {{\"y\": \"r\", \"n\": [1, true]}}]"):
+    ok(v): out.push("B " + v[0].y)
+    err(e): out.push(e)
+  match pb("[{{\"y\": \"q\", \"n\": [1]}}]"):
+    ok(v): out.push("B " + v[0].y)
+    err(e): out.push(e)
+  match from_json("{{\"x\": 5, \"s\": \"z\"}}", A):
+    ok(a): out.push("A1 {a.x}")
+    err(e): out.push(e)
+  match from_json("[{{\"a\": 1, \"b\": \"c\"}}, {{\"a\": 1}}]", [Nothing]):
+    ok(v): out.push("N {v.len}")
+    err(e): out.push(e)
+  match from_json("[{{\"a\": 1, \"b\": \"c\"}}, {{\"a\": 1, \"b\": \"d\"}}]", [Nothing]):
+    ok(v): out.push("N {v.len}")
+    err(e): out.push(e)
+  print(" | ".join(out))

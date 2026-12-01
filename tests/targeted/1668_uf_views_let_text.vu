@@ -1,0 +1,57 @@
+# attack: from_json's text held by a let made by a call: views while the text stays put; copies when the text is moved to an own parameter or stored after decoding, when it's a view of another string (a slice, a field), or a var
+# expect: output rec-number-0/0,rec-number-0/32,rec-number-0,rec-number-0,rec-number-0 {"name": "rec-number-50", "n": 50},rec-number-1/1,rec-number-1/32,rec-number-1,rec-number-1,rec-number-1 {"name": "rec-number-51", "n": 51},rec-number-2/2,rec-number-2/32,rec-number-2,rec-number-2,rec-number-2 {"name": "rec-number-52", "n": 52} 3
+type Rec:
+  name: Str
+  n: Int
+
+fn make(i: Int) -> Str:
+  return "{{\"name\": \"rec-number-{i}\", \"n\": {i}}}"
+
+fn eat(own s: Str) -> Int:
+  return s.len
+
+type Box:
+  s: Str
+
+fn fresh(i: Int) -> Str throws:
+  let text = make(i)
+  let r = from_json(text, Rec)?
+  return r.name + "/{r.n}"
+
+fn moved(i: Int) -> Str throws:
+  let text = make(i)
+  let r = from_json(text, Rec)?
+  let k = eat(text)
+  var junk: [Str] = []
+  for j in 0..10: junk.push(make(j + 100))
+  return r.name + "/{k}"
+
+fn stored(i: Int, var keep: [Box]) -> Str throws:
+  let text = make(i)
+  let r = from_json(text, Rec)?
+  keep.push(Box(text))
+  return r.name
+
+fn sliced(big: Str) -> Str throws:
+  let text = big[1..big.len]
+  let r = from_json(text, Rec)?
+  return r.name + ""
+
+fn var_text(i: Int) -> Str throws:
+  var text = make(i)
+  let r = from_json(text, Rec)?
+  text = make(i + 50)
+  var junk: [Str] = []
+  for j in 0..10: junk.push(make(j + 200))
+  return r.name + " " + text
+
+fn main() throws:
+  var keep: [Box] = []
+  var out: [Str] = []
+  for i in 0..3:
+    out.push(fresh(i)?)
+    out.push(moved(i)?)
+    out.push(stored(i, &keep)?)
+    out.push(sliced(" " + make(i))?)
+    out.push(var_text(i)?)
+  print(",".join(out) + " {keep.len}")

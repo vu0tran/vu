@@ -2065,7 +2065,9 @@ fn b_from_json(var g: G, e: Node, handled: Bool) -> CT:
   let v = tmp(&g)
   let ok = tmp(&g)
   let c = b.code
-  var code = "({{ " + ct(g, rt) + " " + r + " = {{0}}; vu_jp " + j + " = {{(" + c + ").data, (" + c + ").data, (" + c + ").data + (" + c + ").len, 0, {{0}}, {{0}}}}; " + ct(g, t) + " " + v + " = {{0}}; bool " + ok + " = vu_jdec_" + mg(g, t) + "(&" + j + ", &" + v + "); " + r + ".bad = !vu_jdone(&" + j + ", " + ok + ", &" + r + ".err); if (!" + r + ".bad) " + r + ".val = " + v + "; "
+  var views = ""
+  if e.id in g.jview: views = ", .views = true"   # (its strings may point into the text: jview_scan)
+  var code = "({{ " + ct(g, rt) + " " + r + " = {{0}}; vu_jp " + j + " = {{(" + c + ").data, (" + c + ").data, (" + c + ").data + (" + c + ").len, 0, {{0}}, {{0}}" + views + "}}; " + ct(g, t) + " " + v + " = {{0}}; bool " + ok + " = vu_jdec_" + mg(g, t) + "(&" + j + ", &" + v + "); " + r + ".bad = !vu_jdone(&" + j + ", " + ok + ", &" + r + ".err); if (!" + r + ".bad) " + r + ".val = " + v + "; "
   if not is_copy(g, t): code += "else if (" + ok + ") " + drop_code(g, t, v) + " "
   code += r + "; }})"
   return bw_end(&g, a, b, code, rt)
@@ -2303,6 +2305,294 @@ fn jdec_fields(g: G, sn: Str, fs: [Fld], build: Str, find: Str, check: Bool) -> 
   if check: done = "return true;"
   return join(decl, " ") + " int nx = 0; if (!vu_jobj_begin(j)) goto fail; for (bool first = true;; first = false) {{ vu_str key = {{0}}; int k = vu_jobj_key(j, first, &key); if (k == 0) break; if (k < 0) goto fail; switch (" + find + "(key.data, key.len, nx)) {{ " + join(arms, " ") + " }} drop_Str(&key); }} " + join(need, " ") + " " + done + " fail: " + join(drops, " ") + " return false;"
 
+# ---------------------------------------------------------------------------- from_json's strings as views
+# A string with no escapes can be a view of the text from_json reads (vu_jp.views: its bytes, not a
+# copy) when the text outlives everything decoded from it. That's proved here, from the function's
+# source, for `let o = from_json(text, T)?` (or `else ...`) where text is a Str parameter the function
+# borrows (the caller keeps it, unchanged, until the call returns) or a `let` made by a call, and o is
+# used only in ways that can't keep a string past the function: no value that may hold one of o's
+# strings is returned, stored (in a list, a map, a struct, a variable declared before, a var
+# parameter), moved, given to an own or var parameter, a closure, a task or a channel, or passed to a
+# method that could keep or return it. Names bound from o (for it in o.items, if c = o.coupon, let x =
+# o.customer) are followed the same way. Each name must be declared once in the function. Anything
+# the rules don't know is taken as an escape: then the strings are copies, as always.
+type Jz:
+  taint: {Str: Str}   # names that may hold o's strings -> their type ("" when not known)
+  ok, grew: Bool
+
+fn jview_scan(var g: G, node: Node, params: [Param]):
+  g.jview = {}
+  if node.kids.len < 2: return
+  var decls: {Str: Int} = {}
+  for pa in params: decls[pa.name] = decls.get(pa.name, 0) + 1
+  jz_decls(node.kids[1], &decls)
+  var cands: [Node] = []
+  jz_lets(node.kids[1], &cands)
+  for c in cands:
+    if c.flag or decls.get(c.name, 0) != 1 or c.kids.len != 1: continue
+    let init = c.kids[0]
+    if (init.k != "try" and init.k != "orelse") or init.kids.len == 0: continue
+    let call = init.kids[0]
+    if not (call.k == "call" and call.kids.len == 3 and call.kids[0].k == "name" and call.kids[0].name == "from_json"): continue
+    if call.kids[1].kids.len != 1 or call.kids[1].kids[0].k != "name" or call.kids[2].kids.len != 1: continue
+    let x = call.kids[1].kids[0].name
+    if decls.get(x, 0) != 1: continue
+    var st = Jz({}, true, false)
+    var src = ""   # how the text is held: a borrowed parameter, or a let made by a call
+    for pa in params:
+      if pa.name == x and not pa.is_own and not pa.is_var and pa.ty == "Str": src = "param"
+    if src == "":
+      if not jz_fresh_let(node.kids[1], x): continue
+      st.taint[x] = "Str"   # (the text itself mustn't be moved or stored while o lives)
+    let t = resolve(&g, call.kids[2].kids[0].ty, call.kids[2].kids[0].line)
+    st.taint[c.name] = t
+    var rounds = 0
+    st.grew = true
+    while st.grew and st.ok and rounds < 20:
+      st.grew = false
+      rounds += 1
+      jz(g, node.kids[1], true, &st)
+    if st.ok and not st.grew: g.jview[call.id] = true
+
+# every name the function declares, and how many times (lambdas and nested functions included)
+fn jz_decls(n: Node, var d: {Str: Int}):
+  let k = n.k
+  if (k == "let" or k == "range" or k == "each" or (k == "if" and n.flag2) or k == "param" or k == "fnstmt") and n.name != "": d[n.name] = d.get(n.name, 0) + 1
+  if k == "each" and n.name2 != "": d[n.name2] = d.get(n.name2, 0) + 1
+  if k == "arm" or k == "sarm":
+    if k == "sarm" and n.name != "": d[n.name] = d.get(n.name, 0) + 1
+    for nm in n.names: d[nm] = d.get(nm, 0) + 1
+  for c in n.kids: jz_decls(c, &d)
+
+# the lets that read from_json, outside closures and nested functions
+fn jz_lets(n: Node, var out: [Node]):
+  if n.k == "lambda" or n.k == "fnstmt": return
+  if n.k == "let" and n.kids.len == 1 and n.kids[0].kids.len > 0 and (n.kids[0].k == "try" or n.kids[0].k == "orelse"):
+    let c = n.kids[0].kids[0]
+    if c.k == "call" and c.kids.len > 0 and c.kids[0].k == "name" and c.kids[0].name == "from_json": out.push(copy_node(n))
+  for c in n.kids: jz_lets(c, &out)
+
+# whether name is a let (not var) whose value is made by a call: its own string, which nothing else
+# points into
+fn jz_fresh_let(n: Node, name: Str) -> Bool:
+  if n.k == "let" and n.name == name:
+    if n.flag or n.kids.len != 1: return false
+    return jz_made(n.kids[0])
+  for c in n.kids:
+    if jz_fresh_let(c, name): return true
+  return false
+
+# a call's result (with ? or else, whose default is made too, or leaves): not a view of another string
+fn jz_made(e: Node) -> Bool:
+  if e.k == "try" and e.kids.len == 1: return jz_made(e.kids[0])
+  if e.k == "orelse" and e.kids.len == 2:
+    if not jz_made(e.kids[0]): return false
+    if e.flag: return true
+    return jz_made(e.kids[1]) or e.kids[1].k == "str"
+  return e.k == "call"
+
+fn jz_mentions(n: Node, st: Jz) -> Bool:
+  if n.k == "name" and n.name in st.taint: return true
+  for c in n.kids:
+    if jz_mentions(c, st): return true
+  return false
+
+fn jz_taint(var st: Jz, name: Str, t: Str):
+  if not (name in st.taint):
+    st.taint[name] = t
+    st.grew = true
+  elif st.taint[name] != t and st.taint[name] != "":
+    st.taint[name] = ""
+    st.grew = true
+
+# The type of n when it is a path into a tainted value (name, .field, [index], [a..b]): "?" when the
+# type isn't known, "" when n isn't one.
+fn jz_chain(g: G, n: Node, st: Jz) -> Str:
+  if n.k == "name":
+    if not (n.name in st.taint): return ""
+    if st.taint[n.name] == "": return "?"
+    return st.taint[n.name] + ""
+  if (n.k == "field" and n.kids.len == 1) or ((n.k == "index" or n.k == "slice") and n.kids.len >= 2):
+    let b = jz_chain(g, n.kids[0], st)
+    if b == "" or b == "?": return b
+    let bk = tkind(g, b)
+    if n.k == "slice": return b
+    if n.k == "index":
+      if bk == "list": return inner_of(b)
+      if bk == "map": return map_val(b)
+      if b == "Str": return "Byte"
+      return "?"
+    if n.name == "len" and (bk == "list" or bk == "map" or b == "Str"): return "Int"
+    if bk == "struct":
+      let ft = struct_field(g, b, n.name)
+      if ft != "": return ft
+    return "?"
+  return ""
+
+# whether a value of type t can hold a Str
+fn jz_strs(g: G, t: Str) -> Bool:
+  var seen: {Str: Bool} = {}
+  return jz_strs1(g, t, &seen)
+
+fn jz_strs1(g: G, t: Str, var seen: {Str: Bool}) -> Bool:
+  if t == "?" or t == "" or t == "Str": return true
+  if is_scalar(t) or t in seen: return false
+  seen[t] = true
+  let k = tkind(g, t)
+  if k == "list" or k == "opt": return jz_strs1(g, inner_of(t), &seen)
+  if k == "struct":
+    for f in g.structs[t].fields:
+      if jz_strs1(g, f.ty, &seen): return true
+    return false
+  if k == "enum":
+    for v in g.enums[t].variants:
+      for f in v.fields:
+        if jz_strs1(g, f.ty, &seen): return true
+    return false
+  return true
+
+# whether e's value may be (or hold) one of the tainted values' strings
+fn jz_alias(g: G, e: Node, st: Jz) -> Bool:
+  let ct = jz_chain(g, e, st)
+  if ct != "": return jz_strs(g, ct)
+  let k = e.k
+  if k == "try" and e.kids.len > 0: return jz_alias(g, e.kids[0], st)
+  if k == "orelse":
+    for c in e.kids:
+      if jz_alias(g, c, st): return true
+    return false
+  if k == "bin" or k == "un" or k == "str" or k == "int" or k == "float" or k == "bool" or k == "char" or k == "nil" or k == "call": return false
+  if (k == "index" or k == "field" or k == "slice") and e.kids.len > 0: return jz_alias(g, e.kids[0], st)
+  return jz_mentions(e, st)
+
+fn jz_type(g: G, e: Node, st: Jz) -> Str:
+  let ct = jz_chain(g, e, st)
+  if ct != "" and ct != "?": return ct
+  if e.k == "try" and e.kids.len > 0: return jz_type(g, e.kids[0], st)
+  return ""
+
+fn jz_kids(g: G, n: Node, safe: Bool, var st: Jz):
+  for c in n.kids: jz(g, c, safe, &st)
+
+# Checks every use of a tainted name in n; safe says n's value is used up where it is (an operand, a
+# condition, a borrowed argument) rather than kept.
+fn jz(g: G, n: Node, safe: Bool, var st: Jz):
+  if not st.ok: return
+  let k = n.k
+  let ct = jz_chain(g, n, st)
+  if ct != "":
+    if not safe and jz_strs(g, ct): st.ok = false
+    jz_path(g, n, &st)
+    return
+  if k == "name" or k == "int" or k == "float" or k == "bool" or k == "char" or k == "nil" or k == "text" or k == "typearg" or k == "break" or k == "continue": return
+  if k == "bin" or k == "un" or k == "str" or k == "part" or k == "block" or k == "exprstmt" or k == "while" or k == "range" or k == "arm":
+    jz_kids(g, n, true, &st)
+    return
+  if k == "let":
+    if n.kids.len > 0:
+      if jz_alias(g, n.kids[0], st): jz_taint(&st, n.name, jz_type(g, n.kids[0], st))
+    jz_kids(g, n, true, &st)
+    return
+  if k == "each":
+    if n.kids.len > 0 and jz_alias(g, n.kids[0], st):
+      let at = jz_type(g, n.kids[0], st)
+      var et = ""
+      var vt = ""
+      if at != "" and tkind(g, at) == "list": et = inner_of(at)
+      if at != "" and tkind(g, at) == "map":
+        et = "Str"
+        vt = map_val(at)
+      jz_taint(&st, n.name, et)
+      if n.name2 != "": jz_taint(&st, n.name2, vt)
+    jz_kids(g, n, true, &st)
+    return
+  if k == "if":
+    if n.flag2 and n.kids.len > 0 and jz_alias(g, n.kids[0], st):
+      let at = jz_type(g, n.kids[0], st)
+      var it = ""
+      if at != "" and tkind(g, at) == "opt": it = inner_of(at)
+      jz_taint(&st, n.name, it)
+    jz_kids(g, n, true, &st)
+    return
+  if k == "match":
+    if n.kids.len > 0 and jz_alias(g, n.kids[0], st):
+      for i in 1..n.kids.len:
+        for nm in n.kids[i].names: jz_taint(&st, nm, "")
+    jz_kids(g, n, true, &st)
+    return
+  if k == "assign" and n.kids.len == 2:
+    jz_target(g, n.kids[0], &st)
+    jz(g, n.kids[1], n.op != "=", &st)   # (x += s appends a copy; x = s keeps it)
+    return
+  if k == "try" or k == "orelse" or ((k == "index" or k == "field" or k == "slice") and n.kids.len > 0):
+    for i in 0..n.kids.len:
+      jz(g, n.kids[i], safe or (i > 0 and k != "orelse"), &st)
+    return
+  if k == "return" or k == "fail" or k == "list" or k == "map" or k == "pair":
+    jz_kids(g, n, false, &st)
+    return
+  if k == "call":
+    jz_call(g, n, &st)
+    return
+  # (closures, tasks, &, select and anything else: only when no tainted name is in them)
+  if jz_mentions(n, st): st.ok = false
+
+# what an assignment writes to: a path into a tainted value may be written; an index into another
+# value is kept (m[key] = v stores the key in the map)
+fn jz_target(g: G, n: Node, var st: Jz):
+  if jz_chain(g, n, st) != "":
+    jz_path(g, n, &st)
+    return
+  if (n.k == "index" or n.k == "field" or n.k == "slice") and n.kids.len > 0:
+    jz_target(g, n.kids[0], &st)
+    for i in 1..n.kids.len: jz(g, n.kids[i], false, &st)
+    return
+  if n.k != "name" and jz_mentions(n, st): st.ok = false
+
+# the indexes and bounds along a path: values used up
+fn jz_path(g: G, n: Node, var st: Jz):
+  if n.k == "name" or n.kids.len == 0: return
+  for i in 1..n.kids.len: jz(g, n.kids[i], true, &st)
+  jz_path(g, n.kids[0], &st)
+
+fn jz_call(g: G, n: Node, var st: Jz):
+  let f = n.kids[0]
+  var named = false
+  for i in 1..n.kids.len:
+    if n.kids[i].flag: named = true
+  if f.k == "name" and not (f.name in st.taint):
+    let nm = f.name
+    if nm == "print" or nm == "eprint" or nm == "to_json" or nm == "from_json":
+      for i in 1..n.kids.len: jz_kids(g, n.kids[i], true, &st)
+      return
+    if nm in g.fns and not named and not (nm in g.structs) and not is_builtin(nm):
+      let ps = g.fns[nm].params
+      for i in 1..n.kids.len:
+        var keep = true
+        if i - 1 < ps.len: keep = ps[i - 1].is_own or ps[i - 1].is_var
+        jz_kids(g, n.kids[i], not keep, &st)
+      return
+    for i in 1..n.kids.len: jz_kids(g, n.kids[i], false, &st)
+    return
+  if f.k == "field" and f.kids.len == 1:
+    let rt = jz_chain(g, f.kids[0], st)
+    if rt != "":
+      # a method of a tainted value: Str's that only look at it, or any method of a value with no Str
+      let m = f.name
+      let looks = rt == "Str" and (m == "find" or m == "startswith" or m == "endswith" or m == "count" or m == "char_count" or m == "is_utf8")
+      if not looks and jz_strs(g, rt):
+        st.ok = false
+        return
+      jz(g, f.kids[0], true, &st)
+      for i in 1..n.kids.len: jz_kids(g, n.kids[i], true, &st)
+      return
+    if jz_mentions(f.kids[0], st):
+      st.ok = false
+      return
+    # (a method of another value may keep its arguments: xs.push(it.sku))
+    for i in 1..n.kids.len: jz_kids(g, n.kids[i], false, &st)
+    return
+  if jz_mentions(n, st): st.ok = false
 
 # ============================================================================ generic calls
 

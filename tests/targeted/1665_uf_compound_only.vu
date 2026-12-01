@@ -1,0 +1,13 @@
+# attack: a field read only by a compound assignment (which checks for overflow) is read: from_json keeps its value, so += 1 on the largest Int still stops the program
+# expect: panic integer overflow
+type C:
+  big: Int
+  unused: Str
+
+fn main():
+  match from_json("{{\"big\": 9223372036854775807, \"unused\": \"u\"}}", C):
+    ok(c):
+      var cc = c
+      cc.big += 1
+      print("not reached")
+    err(e): print(e)

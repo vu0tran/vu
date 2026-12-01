@@ -54,6 +54,8 @@ typedef struct {
     int depth;
     vu_str err;    /* what went wrong, and where */
     vu_str path;   /* where in the value: items[3].qty (built as the decoders return) */
+    bool views;    /* a string with no escapes may be a view of the text, which outlives the value
+                      (the compiler proves it: jview_scan) */
 } vu_jp;
 static bool vu_jfail(vu_jp *j, const char *what) {
     if (!j->err.len) {
@@ -198,6 +200,18 @@ static bool vu_jdec_Str(vu_jp *j, vu_str *out) {
     vu_jws(j);
     if (j->p >= j->end || *j->p != '"') return vu_jfail(j, "expected a string");
     const uint8_t *p = ++j->p, *e = j->end;
+    if (j->views) {
+        /* (an empty string stays {0}, as below: an empty map key is named [0] in an error's path) */
+        const uint8_t *q = p;
+        for (;;) {
+            q = vu_jplain(q, e);
+            if (q >= e || *q < 0x80) break;
+            size_t k = vu_utf8_len(q, (size_t)(e - q));
+            if (!k) break;
+            q += k;
+        }
+        if (q < e && *q == '"' && q > p) { *out = (vu_str){(uint8_t *)p, (int64_t)(q - p), -1}; j->p = q + 1; return true; }
+    }
     vu_str s = {0};
     for (;;) {
         const uint8_t *run = p;

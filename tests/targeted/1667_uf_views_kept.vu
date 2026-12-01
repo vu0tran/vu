@@ -1,0 +1,138 @@
+# attack: from_json's strings kept past the call that decoded them (returned, pushed, stored, assigned out, moved to an own parameter, used as a map key, sliced and returned, the else default, an enum payload, a popped element, a borrowing callee that stores a copy): each must be its own copy, since the caller's text is a temporary freed and overwritten right after
+# expect: output doc-0-plain,doc-0-plain,doc-0-plain,doc,title-0-plain,shape-0,tag-0-b,doc-0+doc-0-plain,doc-1-plain,doc-1-plain,doc-1-plain,doc,title-1-plain,shape-1,tag-1-b,doc-1+doc-1-plain,doc-2-plain,doc-2-plain,doc-2-plain,doc,title-2-plain,shape-2,tag-2-b,doc-2+doc-2-plain | tag-0-a,tag-0-b,doc-0-plain,tag-0-a,tag-0-b,doc,0,plain,tag-1-a,tag-1-b,doc-1-plain,tag-1-a,tag-1-b,doc,1,plain,tag-2-a,tag-2-b,doc-2-plain,tag-2-a,tag-2-b,doc,2,plain | doc-2-plain | doc-0-plain,doc-1-plain,doc-2-plain | doc-0-plain,doc-1-plain,doc-2-plain | tag-0-a,tag-0-b,tag-1-a,tag-1-b,tag-2-a,tag-2-b
+type Tag:
+  name: Str
+  w: Int
+
+type Shape:
+  Dot
+  Named(name: Str)
+
+type Doc:
+  id: Str
+  title: Str?
+  tags: [Tag]
+  shape: Shape
+
+type Holder:
+  s: Str
+
+fn ret_id(text: Str) -> Str throws:
+  let d = from_json(text, Doc)?
+  return d.id
+
+fn push_out(text: Str, var out: [Str]) throws:
+  let d = from_json(text, Doc)?
+  for t in d.tags: out.push(t.name)
+
+fn holder(text: Str) -> Holder throws:
+  let d = from_json(text, Doc)?
+  return Holder(d.id)
+
+fn let_then_ret(text: Str) -> Str throws:
+  let d = from_json(text, Doc)?
+  let s = d.id
+  return s
+
+fn assign_out(text: Str, var res: Str) throws:
+  let d = from_json(text, Doc)?
+  res = d.id
+
+fn keep(own s: Str) -> Str:
+  return s
+
+fn own_arg(text: Str) -> Str throws:
+  let d = from_json(text, Doc)?
+  return keep(d.id)
+
+fn map_key(text: Str, var m: {Str: Int}) throws:
+  let d = from_json(text, Doc)?
+  m[d.id] = 1
+
+fn slice_ret(text: Str) -> Str throws:
+  let d = from_json(text, Doc)?
+  let p = d.id[0..3]
+  return p
+
+fn else_default(text: Str) -> Str throws:
+  let d = from_json(text, Doc)?
+  let t = d.title else "none"
+  return t
+
+fn payload(text: Str) -> Str throws:
+  let d = from_json(text, Doc)?
+  match d.shape:
+    Named(n): return n
+    Dot: return "dot"
+
+fn popped(text: Str) -> Str throws:
+  var d = from_json(text, Doc)?
+  let t = d.tags.pop()
+  return t.name
+
+fn stash(s: Str, var out: [Str]):
+  out.push(s)
+
+fn borrow_store(text: Str, var out: [Str]) throws:
+  let d = from_json(text, Doc)?
+  stash(d.id, &out)
+
+fn pre(s: Str) -> Str:
+  return s[0..5]
+
+fn st(s: Str) -> Str:
+  return s.strip()
+
+fn parts(s: Str) -> [Str]:
+  return s.split("-")
+
+fn collect(d: Doc, var out: [Str]):
+  for t in d.tags: out.push(t.name)
+
+# borrowing callees whose results and stores must not point into d
+fn callees(text: Str, var out: [Str]) -> Str throws:
+  let d = from_json(text, Doc)?
+  collect(d, &out)
+  for p in parts(d.id): out.push(p)
+  return pre(d.id) + "+" + st(d.id)
+
+fn whole(text: Str) -> Doc throws:
+  let d = from_json(text, Doc)?
+  return d
+
+fn doc(i: Int) -> Str:
+  return "{{\"id\": \"doc-{i}-plain\", \"title\": \"title-{i}-plain\", \"tags\": [{{\"name\": \"tag-{i}-a\", \"w\": 1}}, {{\"name\": \"tag-{i}-b\", \"w\": 2}}], \"shape\": {{\"Named\": {{\"name\": \"shape-{i}\"}}}}}}"
+
+fn main() throws:
+  var outs: [Str] = []
+  var pushed: [Str] = []
+  var res = ""
+  var m: {Str: Int} = {}
+  var hs: [Holder] = []
+  var tags: [Tag] = []
+  for i in 0..3:
+    outs.push(ret_id(doc(i) + " ")?)
+    push_out(doc(i) + " ", &pushed)?
+    hs.push(holder(doc(i) + " ")?)
+    outs.push(let_then_ret(doc(i) + " ")?)
+    assign_out(doc(i) + " ", &res)?
+    outs.push(own_arg(doc(i) + " ")?)
+    map_key(doc(i) + " ", &m)?
+    outs.push(slice_ret(doc(i) + " ")?)
+    outs.push(else_default(doc(i) + " ")?)
+    outs.push(payload(doc(i) + " ")?)
+    outs.push(popped(doc(i) + " ")?)
+    borrow_store(doc(i) + " ", &pushed)?
+    outs.push(callees(doc(i) + " ", &pushed)?)
+    let w = whole(doc(i) + " ")?
+    for t in w.tags: tags.push(Tag(t.name, t.w))
+    # (the freed texts' memory is reused here)
+    var junk: [Str] = []
+    for j in 0..20: junk.push("{{\"id\": \"XXXXXXXXXXXXXXX\", \"title\": \"YYYYYYYYYYYY\", \"tags\": [{{\"name\": \"ZZZZZZZZ\", \"w\": {j}}}]}}" + " ")
+  var ks: [Str] = []
+  for k in m: ks.push(k)
+  var hn: [Str] = []
+  for h in hs: hn.push(h.s)
+  var tn: [Str] = []
+  for t in tags: tn.push(t.name)
+  print(",".join(outs) + " | " + ",".join(pushed) + " | " + res + " | " + ",".join(sorted(ks)) + " | " + ",".join(hn) + " | " + ",".join(tn))
