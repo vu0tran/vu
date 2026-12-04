@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+cc=${VU_REACT_CC:-cc}
+for arg do
+  case "$arg" in
+    -c|-E|-S|--version|-v|-print-*) exec "$cc" -DVU_LINK_REACT "$@" ;;
+  esac
+done
+exec "$cc" -DVU_LINK_REACT "$@" "$VU_REACT_LIB"

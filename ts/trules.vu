@@ -443,14 +443,13 @@ fn run(var c: C, root: Int, src: Str, cf: Cfg, var out: [RDiag]) -> Bool:
       if un >= 0 and un < c.t.value.nd.len: wh = c.bd.value.files[c.t.value.nd[un].file] + ":{c.t.value.nd[un].pos} k{c.t.value.nd[un].k}"
       c.rule_why = "reached: " + types.umsg_get(c, lu, "?") + " (" + wh + ")"
   var bad = false
-  var dropped = false
+  var approximate = false
   var err_typed = false
   for d in r.out:
     if d.pos < 0 or d.end < 0 or d.end > src.len: bad = true
     for x in d.labs:
       if x < 0 or x > src.len: bad = true
-    # (a type in the message not printed as tsc prints it: that diagnostic left out, the file's
-    # others kept)
+    # An approximate type display must not erase a rule violation.
     var noshow = false
     if d.msg.find("@@NOSHOW@@") >= 0 or d.msg.find("@@NOAL@@") >= 0:
       noshow = true
@@ -458,7 +457,12 @@ fn run(var c: C, root: Int, src: Str, cf: Cfg, var out: [RDiag]) -> Bool:
     for x in d.ltext:
       if x.find("@@NOSHOW@@") >= 0 or x.find("@@NOAL@@") >= 0: noshow = true
     if noshow:
-      dropped = true
+      approximate = true
+      var shown = copy_diag(d)
+      shown.msg = shown.msg.replace("@@NOSHOW@@", "").replace("@@NOAL@@", "")
+      for j in 0..shown.ltext.len:
+        shown.ltext[j] = shown.ltext[j].replace("@@NOSHOW@@", "").replace("@@NOAL@@", "")
+      out.push(shown)
       continue
     if d.msg.find("error typed") >= 0 or d.msg.find("of type error") >= 0 or d.msg.find("`error` type") >= 0:
       err_typed = true
@@ -466,7 +470,7 @@ fn run(var c: C, root: Int, src: Str, cf: Cfg, var out: [RDiag]) -> Bool:
     out.push(copy_diag(d))
   # (and an error type in another message too: the file's types are off where tsc's aren't, held
   # back as a whole)
-  if dropped and err_typed and not missing_modules_only(c, f0):
+  if approximate and err_typed and not missing_modules_only(c, f0):
     bad = true
     if c.rule_why == "": c.rule_why = "a message printing a type not printed as tsc does, and error types"
   return c.unsup_seq == seq0 and not bad
@@ -653,6 +657,10 @@ fn type_at(var c: C, n: Int) -> Int:
       types.nm_set(&c.ntype, n, tp)
       t = tp
   if t < 0:
+    let up = c.bd.value.parent[n]
+    if up >= 0 and c.t.value.nd[up].k == ast.N_ENUMMEMBER and c.t.value.nd[up].b == n:
+      return chk.check_expr(&c, n, -1)
+    if c.t.value.nd[n].k == ast.N_PAREN: return type_at(&c, c.t.value.nd[n].a)
     # (never checked: not something this checker models here)
     # (a name of a function or class, the callee of a call memoized before its name was looked at:
     # its declared type, which no narrowing changes)
@@ -660,7 +668,7 @@ fn type_at(var c: C, n: Int) -> Int:
       let fs0 = bind.lookup_value(&c, n, c.t.value.nd[n].s)
       if fs0 >= 0:
         let fs = bind.resolve_alias(&c, fs0)
-        if fs >= 0 and (types.ct4_at(c.ffi, c.hsk, fs) & (types.S_FUNC | types.S_CLASS)) != 0 and (types.ct4_at(c.ffi, c.hsk, fs) & (types.S_VAR | types.S_LET)) == 0:
+        if fs >= 0 and (types.ct4_at(c.ffi, c.hsk, fs) & (types.S_FUNC | types.S_CLASS | types.S_ENUM)) != 0 and (types.ct4_at(c.ffi, c.hsk, fs) & (types.S_VAR | types.S_LET)) == 0:
           let ft = bind.type_of_sym(&c, fs)
           types.nt_put(&c, n, ft)
           return ft
@@ -2366,7 +2374,7 @@ fn pattern_ctx_free(c: C, e0: Int) -> Bool:
     if op >= scan.T_ASSIGN and op <= scan.T_QQEQ: return false
     if not pattern_ctx_free(c, c.t.value.nd[e].a): return false
     let rt = unparen(c, c.t.value.nd[e].b)
-    if (op == scan.T_QQ or op == scan.T_OR) and c.t.value.nd[rt].k == ast.N_OBJECT and ast.count(c.t.value, c.t.value.nd[rt].a) == 0: return true
+    if (op == scan.T_QQ or op == scan.T_OR) and (c.t.value.nd[rt].k == ast.N_OBJECT or c.t.value.nd[rt].k == ast.N_ARRAY) and ast.count(c.t.value, c.t.value.nd[rt].a) == 0: return true
     return pattern_ctx_free(c, rt)
   return true
 
@@ -2403,6 +2411,8 @@ fn pattern_flat(c: C, pat: Int) -> Bool:
 fn pattern_init_ok(c: C, pat: Int, e0: Int) -> Bool:
   let e = unparen(c, e0)
   if c.t.value.nd[e].k == ast.N_COND: return pattern_init_ok(c, pat, c.t.value.nd[e].b) and pattern_init_ok(c, pat, c.t.value.nd[e].c)
+  if c.t.value.nd[e].k == ast.N_BINARY and (c.t.value.nd[e].f == scan.T_QQ or c.t.value.nd[e].f == scan.T_OR):
+    if pattern_ctx_free(c, c.t.value.nd[e].a) and plain_object_init(c, pat, unparen(c, c.t.value.nd[e].b)): return true
   return pattern_ctx_free(c, e) or plain_object_init(c, pat, e)
 
 fn pattern_has_default(c: C, pat: Int) -> Bool:

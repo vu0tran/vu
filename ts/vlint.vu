@@ -16,6 +16,8 @@ import ast
 import parse
 import rules
 import rc_shapes
+import rmore10
+import linked_rules
 import lmod
 import rimport
 import lcache
@@ -590,6 +592,24 @@ fn spec_conf(fs: Fs, m: lmeta.Meta, path: Str, a: Args, root: Bool) -> SpecC:
   let c = lconf.build(m, rc, a.filters, on, off, &err)
   if err.len > 0: return SpecC(bad, js)
   return SpecC(c, js)
+# Category and default changes between the 1.79 and current rule catalogs.
+# Newer rules remain available when explicitly requested.
+fn rule_metadata(os: Os) -> lmeta.Meta:
+  var m = lmeta.load()
+  let profile = os.env("VLINT_COMPAT")
+  if profile == "": return m
+  if profile != "1.79":
+    eprint("vlint: unknown VLINT_COMPAT profile: " + profile)
+    exit(2)
+  m.cat[lmeta.M_NODE_NO_EXPORTS_ASSIGN] = "style"
+  m.cat[lmeta.M_UNICORN_NO_USELESS_ERROR_CAPTURE_STACK_TRACE] = "restriction"
+  for id in [lmeta.M_TYPESCRIPT_NO_GENERATED_EMPTY_OBJECT_TYPE, lmeta.M_TYPESCRIPT_NO_UNSAFE_ENUM_ASSIGNMENT]:
+    m.cat[id] = "nursery"
+    m.dflt[id] = false
+  for id in [lmeta.M_ESLINT_NO_IMPLIED_EVAL, lmeta.M_TYPESCRIPT_PREFER_STRING_STARTS_ENDS_WITH, lmeta.M_VUE_NO_DUPE_KEYS]:
+    m.dflt[id] = true
+  return m
+
 
 # The type-aware run's inputs (ta_work) as main will find them, computed before the configuration's
 # JS plugins are loaded, so that the programs' checks start that much sooner: the first answer of
@@ -602,7 +622,7 @@ fn spec_conf(fs: Fs, m: lmeta.Meta, path: Str, a: Args, root: Bool) -> SpecC:
 fn spec_ta(fs: Fs, os: Os, ffi: Ffi, a: Args, o: lout.Opts, root_path: Str, files: [Str]) -> Work:
   let none = Work([], [], [], [], [], rules.Cx(o, lmeta.Meta([], [], [], [], [], [], [], [], [], [], {}, {}, [], {}, {}), 1, lmod.new_graph(), false, ffi))
   if a.type_check_only or a.rules or a.debug_files or a.print_config or os.env("VLINT_TYPE_AWARE") == "0" or os.env("VLINT_TA_EARLY") == "0": return none
-  var m = lmeta.load()
+  var m = rule_metadata(os)
   m.x_lenient = true
   var r0 = spec_conf(fs, m, root_path, a, true)
   if r0.c.nrules < 0: return none
@@ -1695,7 +1715,7 @@ fn run(fs: Fs, os: Os, ffi: Ffi, av: [Str], var sk: Sink) -> Int throws:
   elif os.env("NO_COLOR") != "" and os.env("NO_COLOR") != "0": theme = 2
   else: theme = 1
   let o = lout.Opts(lout.format_of(fmt), theme, tty)
-  var m = lmeta.load()
+  var m = rule_metadata(os)
   let cwd = lcache.cwd(ffi)
   var threads = a.threads
   if threads == 0: threads = cpu_count(os, ffi)
@@ -2004,6 +2024,9 @@ fn run(fs: Fs, os: Os, ffi: Ffi, av: [Str], var sk: Sink) -> Int throws:
   # left to report nothing quietly)
   if phase != 0:
     var impl = limpl.implemented(m.name.len)
+    if os.env("VLINT_COMPAT") == "1.79" and rmore10.vl_react_linked(ffi):
+      impl[lmeta.M_REACT_PRESERVE_MANUAL_MEMOIZATION] = true
+      for id in linked_rules.ids(): impl[id] = true
     # (a type-aware rule runs in vtsc once it's ported there; without type-aware linting none runs,
     # as in oxlint)
     for ti in 0..m.name.len:
@@ -2088,7 +2111,7 @@ fn run(fs: Fs, os: Os, ffi: Ffi, av: [Str], var sk: Sink) -> Int throws:
     if need_cycle: rimport.cycle_components(&mg)
   var xframes: [Str] = []
   if m.xsite.len > 0: xframes = ljs.throw_frames(fs, os, ffi)
-  let cx = rules.Cx(o: o, m: m, fixmask: fixmask, mg: mg, jsd: os.env("VLINT_ESTREE") != "", ffi: ffi, rcb: [rc_shapes.shared_base()], xframes: xframes)
+  let cx = rules.Cx(o: o, m: m, fixmask: fixmask, mg: mg, jsd: os.env("VLINT_ESTREE") != "", ffi: ffi, rcb: [rc_shapes.shared_base()], xframes: xframes, ox179: os.env("VLINT_COMPAT") == "1.79")
   var work = Work(kept, shown, sevs, optss, sev_of, cx)
   var shown2: [Str] = []
   for s in work.shown: shown2.push(s + "")

@@ -818,11 +818,12 @@ fn bind_pattern(var c: C, pat: Int, src0: Int, mutable: Bool):
             # (a rest element is a mutable array or tuple)
             rt = bind.array_of(&c, types.cl_at(c.ffi, c.ho_args, so, nfix))
           else:
-            rt = types.new_obj(&c, OK_TUPLE, -1, e)
-            let ro = types.ct4_at(c.ffi, c.hta, rt)
-            for j in i..types.cl_len(c.ffi, c.ho_args, so):
-              types.cl_add(c.ffi, c.ho_args, ro, types.cl_at(c.ffi, c.ho_args, so, j))
-              types.cl_add(c.ffi, c.ho_eflags, ro, types.cl_at(c.ffi, c.ho_eflags, so, j))
+            rt = tuple_tail(&c, so, i, e)
+        elif types.ct4_at(c.ffi, c.htk, src) == TK_UNION and fixed_tuples(c, src):
+          var tails: [Int] = []
+          for member in types.members(c, src):
+            tails.push(tuple_tail(&c, types.ct4_at(c.ffi, c.hta, member), i, e))
+          rt = types.union_of(&c, tails)
         elif rel.is_array_ref(&c, src):
           rt = bind.array_of(&c, types.cl_at(c.ffi, c.ho_args, types.ct4_at(c.ffi, c.hta, src), 0))
         elif union_of_arrays(&c, src):
@@ -1641,8 +1642,8 @@ fn promised_type(var c: C, t: Int) -> Int:
     let msg = bind.sigs_of(&c, m, false)
     if msg.len == 0: return -1
     for sg2 in msg:
-      if types.cl_len(c.ffi, c.hs_ptypes, sg2) == 0: return -1
-      vs.push(param_at(&c, sg2, 0))
+      if types.cl_len(c.ffi, c.hs_ptypes, sg2) == 0: vs.push(c.never_t)
+      else: vs.push(param_at(&c, sg2, 0))
   if vs.len == 0: return -1
   let r = types.union_of(&c, vs)
   if tyops.is_generic(&c, r) and not tyops.is_generic(&c, t): return -1
@@ -1660,10 +1661,10 @@ fn awaited_generic(var c: C, t: Int) -> Int:
     var body = c.t.value.nd[ad].b
     while body >= 0 and c.t.value.nd[body].k == ast.N_TPAREN: body = c.t.value.nd[body].a
     if types.ct4_at(c.ffi, c.hta, t) == body: return t
-    return -1
+    if not is_lib_alias(&c, t, "Extract"): return -1
   var b = -1
   # (a generic intersection, T & {} of a narrowed T | undefined: by its base constraint too)
-  if types.ct4_at(c.ffi, c.htk, t) == TK_INTER: b = tyops.base_of(&c, t, 0)
+  if types.ct4_at(c.ffi, c.htk, t) == TK_INTER or types.ct4_at(c.ffi, c.htk, t) == types.TK_COND: b = tyops.base_of(&c, t, 0)
   else: b = base_constraint(&c, t, 0)
   var needed = b < 0 or b == t or is_any(c, b) or types.ct4_at(c.ffi, c.htk, b) == TK_UNKNOWN or rel.is_empty_obj(&c, b)
   if not needed:
@@ -8038,6 +8039,11 @@ fn spread_into(var c: C, t: Int, st0: Int, var written: {Int: Bool}) -> Bool:
           for mi_k in 0..types.nmem(c, mk0):
             if types.ct4_at(c.ffi, c.htk, types.mem(c, mk0, mi_k)) != types.TK_COND: all_cond = false
           if all_cond: continue
+      if types.ct4_at(c.ffi, c.htk, m) == types.TK_COND:
+        am = tyops.cond_constraint(&c, m, 0)
+        if am < 0: return false
+        if types.ct4_at(c.ffi, c.htk, am) == TK_UNION:
+          am = subtype_reduce(&c, types.members(c, am))
       if types.ct4_at(c.ffi, c.htk, am) != TK_OBJ or rel.generic_object(c, am): return false
       subst.push(am)
     st = types.inter_of(&c, subst)
@@ -8683,6 +8689,17 @@ fn array_literal(var c: C, n: Int, ctx: Int) -> Int:
         types.nt_put(&c, el, st0)
         # (an array as the last element: a rest element, [A, ...B[]])
         let els0 = kids(c, c.t.value.nd[n].a)
+        if types.ct4_at(c.ffi, c.htk, st0) == TK_UNION and els0.len == 1:
+          var values: [Int] = []
+          for member in types.members(c, st0):
+            if types.ct4_at(c.ffi, c.htk, member) != TK_OBJ: break
+            if types.ct4_at(c.ffi, c.ho_kind, types.ct4_at(c.ffi, c.hta, member)) == OK_TUPLE and bind.tuple_fixed(c, member) > 0: break
+            let value = iterated(&c, member)
+            if value < 0: break
+            values.push(value)
+          if values.len == types.nmem(c, st0):
+            rest_el = types.union_of(&c, values)
+            continue
         if rel.is_array_ref(&c, st0) and mid_rest >= 0:
           # (the fixed elements since the rest element join it too, widened)
           var jn: [Int] = [ts[mid_rest]]
@@ -9899,6 +9916,14 @@ fn fresh_tparams_sig(var c: C, sg: Int) -> Int:
 
 # isAritySmaller: the contextual signature has fewer parameters than the function requires.
 # A union whose members are all tuples without a rest element.
+fn tuple_tail(var c: C, so: Int, start: Int, node: Int) -> Int:
+  let t = types.new_obj(&c, OK_TUPLE, -1, node)
+  let o = types.ct4_at(c.ffi, c.hta, t)
+  for j in start..types.cl_len(c.ffi, c.ho_args, so):
+    types.cl_add(c.ffi, c.ho_args, o, types.cl_at(c.ffi, c.ho_args, so, j))
+    types.cl_add(c.ffi, c.ho_eflags, o, types.cl_at(c.ffi, c.ho_eflags, so, j))
+  return t
+
 fn fixed_tuples(c: C, t: Int) -> Bool:
   for m in types.members(c, t):
     if types.ct4_at(c.ffi, c.htk, m) != TK_OBJ or types.ct4_at(c.ffi, c.ho_kind, types.ct4_at(c.ffi, c.hta, m)) != OK_TUPLE or bind.tuple_has_rest(c, m): return false
@@ -10327,6 +10352,28 @@ fn expand_tuple_rest(var c: C, sg: Int) -> Int:
   cp.min = mn
   return types.sig_push(&c, cp)
 
+# Another member of the union can require a conditional singleton rest.
+# Keep its indexed type deferred until the call supplies type arguments.
+fn expand_required_rest(var c: C, sg: Int, members: [[Int]]) -> Int:
+  let np = types.cl_len(c.ffi, c.hs_ptypes, sg)
+  if np == 0 or types.cl_at(c.ffi, c.hs_pflags, sg, np - 1) != 2: return sg
+  let rt = types.cl_at(c.ffi, c.hs_ptypes, sg, np - 1)
+  if types.ct4_at(c.ffi, c.htk, rt) != types.TK_COND: return sg
+  var required = false
+  for other in members:
+    if other.len == 1 and other[0] != sg and types.ct_at(c.ffi, c.hs_min, other[0]) >= np: required = true
+  if not required: return sg
+  let bound = tyops.cond_constraint(&c, rt, 0)
+  if bound < 0 or not fixed_tuples(c, bound): return sg
+  for part in types.members(c, bound):
+    if types.cl_len(c.ffi, c.ho_args, types.ct4_at(c.ffi, c.hta, part)) != 1: return sg
+  var cp = types.sig_copy(c, sg)
+  let zero = types.num_lit(&c, 0.0, false)
+  cp.ptypes[np - 1] = tyops.indexed_of(&c, rt, zero)
+  cp.pflags[np - 1] = 0
+  cp.min = np
+  return types.sig_push(&c, cp)
+
 fn combined_union_sig(var c: C, per0: [[Int]]) -> [Int]:
   if per0.len < 2 or per0.len > 32: return []
   # (the master list: the one member with several signatures, else the first; when several
@@ -10361,8 +10408,9 @@ fn combined_union_sig(var c: C, per0: [[Int]]) -> [Int]:
   for ss0 in per0:
     var ss1: [Int] = []
     for sg0 in ss0:
-      let e = expand_tuple_rest(&c, sg0)
+      var e = expand_tuple_rest(&c, sg0)
       if e < 0: return []
+      e = expand_required_rest(&c, e, per0)
       ss1.push(e)
     per.push(ss1)
   # (rest parameters: only one last in each, at the same place; their elements intersected)
@@ -11751,10 +11799,7 @@ fn args_fit_skip(var c: C, sg: Int, args: [Int], sub: Bool) -> Bool:
 fn infer_obj_skip(var c: C, a: Int, pt: Int, var inf: Inf, sg: Int):
   let x = skip_parens(c, a)
   if c.t.value.nd[x].k != ast.N_OBJECT or pt < 0: return
-  var ap = rel.apparent(&c, pt)
-  # (a type parameter's constraint, of a signature seen through an instantiation: instantiated
-  # by it, as the signature's parameter types are)
-  if types.ct4_at(c.ffi, c.htk, pt) == TK_TPARAM and ap != pt and types.cx_has(c.ffi, c.hs_outer, sg): ap = bind.instantiate(&c, ap, types.cx_at(c.ffi, c.hs_outer, sg))
+  let ap = apparent_param(&c, pt, sg)
   # (a homomorphic mapped type itself: the literal's keys infer, its functions non-inferrable)
   if types.ct4_at(c.ffi, c.htk, ap) == TK_OBJ and types.ct4_at(c.ffi, c.ho_kind, types.ct4_at(c.ffi, c.hta, ap)) == types.OK_MAPPED and infer_skel_mapped(&c, x, ap, &inf): return
   if types.ct4_at(c.ffi, c.htk, ap) != TK_OBJ and types.ct4_at(c.ffi, c.htk, ap) != TK_INTER and types.ct4_at(c.ffi, c.htk, ap) != TK_UNION: return
@@ -11860,7 +11905,7 @@ fn infer_skel_mapped(var c: C, v0: Int, ptp0: Int, var inf: Inf) -> Bool:
 fn intra_obj(var c: C, a: Int, pt: Int, var inf: Inf, sg: Int):
   let x = skip_parens(c, a)
   if c.t.value.nd[x].k != ast.N_OBJECT or pt < 0: return
-  let ap = rel.apparent(&c, pt)
+  let ap = apparent_param(&c, pt, sg)
   if types.ct4_at(c.ffi, c.htk, ap) != TK_OBJ and types.ct4_at(c.ffi, c.htk, ap) != TK_INTER and types.ct4_at(c.ffi, c.htk, ap) != TK_UNION: return
   let qs = kids(c, c.t.value.nd[x].a)
   var sens: [Int] = []
@@ -12434,7 +12479,7 @@ fn const_arg(var c: C, e: Int, tp: Int, sg: Int) -> Int:
     var con0 = rel.constraint_of(&c, tp)
     if c.t.value.nd[x0].k != ast.N_OBJECT or con0 < 0 or con0 == tp: return unsup(&c, e, "a context-sensitive argument for a const type parameter")
     if sg >= 0 and types.cx_has(c.ffi, c.hs_outer, sg): con0 = bind.instantiate(&c, con0, types.cx_at(c.ffi, c.hs_outer, sg))
-    if could_contain_tvars(&c, con0) and tyops.is_generic(&c, con0): return unsup(&c, e, "a context-sensitive argument for a const type parameter")
+    if types.ct4_at(c.ffi, c.htk, con0) != TK_OBJ and types.ct4_at(c.ffi, c.htk, con0) != TK_INTER and could_contain_tvars(&c, con0) and tyops.is_generic(&c, con0): return unsup(&c, e, "a context-sensitive argument for a const type parameter")
     let dl0 = c.diags.len
     t = const_type_ctx(&c, e, con0)
     # (a callback the constraint gives no parameter types: implicitly any, where tsc's inference
@@ -22187,3 +22232,10 @@ fn nt_import(var c: C, root: Int):
     if not (types.nm_has(c.call_sig, n)):
       let sg = c.csig_pub.get(n, types.SM_NONE)
       if sg != types.SM_NONE: types.nm_set(&c.call_sig, n, sg)
+
+fn apparent_param(var c: C, pt: Int, sg: Int) -> Int:
+  var ap = rel.apparent(&c, pt)
+  # (a type parameter's constraint, of a signature seen through an instantiation: instantiated
+  # by it, as the signature's parameter types are)
+  if types.ct4_at(c.ffi, c.htk, pt) == TK_TPARAM and ap != pt and types.cx_has(c.ffi, c.hs_outer, sg): ap = bind.instantiate(&c, ap, types.cx_at(c.ffi, c.hs_outer, sg))
+  return ap

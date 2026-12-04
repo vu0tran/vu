@@ -1,5 +1,13 @@
 # vlint
 
+Use `CI=1 VLINT_COMPAT=1.79 vlint --type-aware` for the Oxlint 1.79
+profile. Release archives link the native React compiler and selected JSX
+and Next.js rules. Building these archives requires Rust 1.97.1 and downloads
+locked sources. Running them requires neither Cargo nor an Oxlint or
+tsgolint executable. Keep CI mode enabled to fail on incomplete coverage.
+Compare results with your existing checks before switching projects.
+
+
 An oxlint-compatible linter written in [Vu](https://github.com/vu0tran/vu), meant as a drop-in
 replacement for oxlint 1.94.0, with tsgolint 7.0.2008's type-aware rules run without tsgolint: the
 same command line, configuration files, output and exit codes.

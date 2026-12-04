@@ -160,6 +160,14 @@ parameter constrained to `{}` against a union.
 
 # vlint: an oxlint-compatible linter written in Vu
 
+Use `CI=1 VLINT_COMPAT=1.79 vlint --type-aware` for the Oxlint 1.79
+profile. Release archives link the native React compiler and selected JSX
+and Next.js rules. Building these archives requires Rust 1.97.1 and downloads
+locked sources. Running them requires neither Cargo nor an Oxlint or
+tsgolint executable. Keep CI mode enabled to fail on incomplete coverage.
+Compare results with your existing checks before switching projects.
+
+
 `vlint` is meant as a drop-in replacement for oxlint 1.94.0: the same command line, the same
 configuration files, the same output bytes and exit codes. It checks `.js .mjs .cjs .jsx .ts .mts
 .cts .tsx` and the script sections of `.vue`, `.astro` and `.svelte` files. It reuses vtsc's

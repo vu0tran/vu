@@ -272,6 +272,9 @@ fn indexed_of(var c: C, o: Int, i0: Int) -> Int:
   if types.ct4_at(c.ffi, c.htk, i) == TK_ERROR: i = c.any_t
   let ok = types.ct4_at(c.ffi, c.htk, o)
   let ik = types.ct4_at(c.ffi, c.htk, i)
+  if ok == types.TK_NOINFER:
+    let value = indexed_of(&c, types.ct4_at(c.ffi, c.hta, o), i)
+    return types.noinfer_of(&c, value)
   if ok == TK_UNSUP: return o
   if ik == TK_UNSUP: return i
   if ok == TK_ANY or ok == TK_ERROR: return o
@@ -1172,6 +1175,9 @@ fn cond_one_fc(var c: C, n: Int, m0: Int, ct: Int, depth: Int) -> Int:
 fn mapped_at(var c: C, mt: Int, keys: Int) -> Int:
   let n = types.ct4_at(c.ffi, c.ho_node, types.ct4_at(c.ffi, c.hta, mt))
   if n < 0 or c.t.value.nd[n].b >= 0: return -1
+  return mapped_value(&c, mt, keys, n)
+
+fn mapped_value(var c: C, mt: Int, keys: Int, n: Int) -> Int:
   let m = types.ct4_at(c.ffi, c.ho_mapper, types.ct4_at(c.ffi, c.hta, mt))
   let tps0 = bind.tparam_sym(&c, c.t.value.nd[n].a)
   let tp = types.dty(c, tps0)

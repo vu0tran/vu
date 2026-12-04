@@ -118,6 +118,7 @@ type L:
   hk: rhooks.Cx         # react-hooks(exhaustive-deps)' per-file tables
   mc: rmore.Cfg         # rmore's rules: on, and their options
   abs: Str = ""         # the file's absolute path (JS plugins see it)
+  ox179: Bool = false
   jbase: Int = 0        # a .vue/.svelte/.astro section: where it starts and ends (else 0, -1)
   jend: Int = 0
 
@@ -346,6 +347,7 @@ type Cx:
   jsd: Bool        # (debugging) print each file's tree as the JS plugins' host gets it
   ffi: Ffi         # (the JS plugins' host)
   rcb: [Shared[rc_shapes.Base]] = []   # the React Compiler's shapes (rc_shapes.shared_base; none: built for each file)
+  ox179: Bool = false
   xframes: [Str] = []  # (rxcomments.vu) the host's stack frames around a rule's, for the error it throws (ljs.throw_frames)
 
 # phase (for timing): 1 parse only, 2 and scopes, 9 everything. t is a tree from new_tree,
@@ -433,6 +435,7 @@ fn lint_src(c: Cx, sev: [Int], opts: [Str], path: Str, abs: Str, kind: Str, own 
   var t2 = ast.blank()
   swap(&t2, &t)
   var l = L(t: t2, sc: sc, ts: kind.endswith(".ts") or kind.endswith(".tsx") or kind.endswith(".mts") or kind.endswith(".cts"), dts: kind.endswith(".d.ts") or kind.endswith(".d.mts") or kind.endswith(".d.cts"), cs_first: -1, fatal_at: -1, uv: uv_default(), nc: new_cfg(), jsx: not (kind.endswith(".ts") or kind.endswith(".mts") or kind.endswith(".cts")), respect_eslint: true, disp: disp, hk: rhooks.new_cx(), mc: rmore.new_cfg(), abs: abs + "", jbase: jbase, jend: jend)
+  l.ox179 = c.ox179
   l.cont = [false] * l.t.nd.len
   l.tagged = [false] * l.t.nd.len
   swap(&l.src, &src)
@@ -545,7 +548,7 @@ fn lint_l(c: Cx, sev: [Int], opts: [Str], var l: L, path: Str, root: Int, fixing
     return out
   scope_rules(&l)
   file_rules(&l, root)
-  if l.mc.on: rmore.file_end(&l, root, path, c.rcb)
+  if l.mc.on: rmore.file_end(&l, root, path, c)
   if l.mc.on and l.mc.ic.on: rimport.file_end(&l, c.mg, root, path)
   if l.fatal != "":
     out.push(plain_error(c, path, shown_src(l.src, l.disp), l.fatal_at, l.fatal_at, l.fatal, ""))

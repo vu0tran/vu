@@ -3309,6 +3309,23 @@ fn unnecessary_type_args(var c: C, var r: Run, n: Int):
           let qtpl = tparams_of_sym(&c, types.cx_at(c.ffi, c.ht_static, et), false)
           uta_check(&c, &r, n, argl, qtpl)
           return
+      if not in_type and c.t.value.nd[e].k == ast.N_PROPACCESS:
+        let target = trules.type_at(&c, e)
+        if types.ct4_at(c.ffi, c.htk, target) == TK_OBJ:
+          let sigs = bind.sigs_of(&c, target, false)
+          if sigs.len == 1:
+            let decl = types.ct_at(c.ffi, c.hs_node, sigs[0])
+            if decl >= 0:
+              let tpl = decl_tparams(c, decl)
+              uta_check(&c, &r, n, argl, tpl)
+              return
+      if in_type and (c.t.value.nd[e].k == ast.N_PROPACCESS or c.t.value.nd[e].k == ast.N_QNAME):
+        let qs = bind.qualified_left(&c, n, c.t.value.nd[e].a)
+        let bs = bind.qualified_base_symbol(&c, n, e, qs)
+        if bs >= 0:
+          let tpl = tparams_of_sym(&c, bs, true)
+          uta_check(&c, &r, n, argl, tpl)
+          return
       unsup_here(&c, n, "no-unnecessary-type-arguments: a qualified heritage name")
       return
     var s = -1

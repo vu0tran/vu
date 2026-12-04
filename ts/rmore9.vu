@@ -1400,7 +1400,9 @@ fn sort_imports(var l: L, root: Int):
   var prev = -1
   for i in 0..ast.count(l.t, root):
     let d = ast.item(l.t, root, i)
-    if k(l, d) != ast.N_IMPORT: continue
+    if k(l, d) != ast.N_IMPORT:
+      if l.ox179 and not (k(l, d) == ast.N_EXPRSTMT and k(l, l.t.nd[d].a) == ast.N_STR and prev < 0): break
+      continue
     if not l.mc.c9.si_ignore_decl:
       if l.mc.c9.si_separated and prev > 0 and si_lines_between(l, prev, d) > 0: prev = -1
       if prev > 0:

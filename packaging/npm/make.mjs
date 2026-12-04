@@ -155,8 +155,9 @@ for (const p of PLATFORMS) {
   const bin = path.join(dir, "bin", tool);
   fs.copyFileSync(path.join(tmp, t.folder ? t.folder(version, p) : folder, tool), bin);
   fs.chmodSync(bin, 0o755);
+  const platformLicense = tool === "vlint" ? path.join(tmp, folder, "LICENSE") : license;
+  fs.copyFileSync(platformLicense, path.join(dir, "LICENSE"));
   fs.rmSync(tmp, { recursive: true, force: true });
-  fs.copyFileSync(license, path.join(dir, "LICENSE"));
   const name = `${opts.scope}/${tool}-${p.name}`;
   fs.writeFileSync(
     path.join(dir, "README.md"),

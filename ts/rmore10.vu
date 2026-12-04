@@ -11,6 +11,9 @@ import rc_sem
 import rc_build
 import rc_prog
 import rc_shapes
+import linked_rules
+import lconf
+import rmore
 from rules import L, D
 from rc_env import Diag
 
@@ -21,6 +24,7 @@ type C10:
   # L.xr_id (their diagnostics go to L.xr_d)
   xcat: [Int] = []
   xid: [Int] = []
+  config: Str = ""
 
 fn new_c10() -> C10:
   return C10(false, [])
@@ -48,6 +52,8 @@ fn mine() -> [Int]:
   return m
 
 fn any_on(sev: [Int]) -> Bool:
+  for id in linked_rules.ids():
+    if sev[id] > 0: return true
   for m in mine():
     if sev[m] > 0: return true
   return false
@@ -63,6 +69,21 @@ fn setup(var l: L, sev: [Int], opts: [Str], var nk: [Bool]) -> Bool:
   c.on = true
   for r in rule_ids():
     c.sev.push(r >= 0 and sev[r] > 0)
+  if not l.ox179 and c.xcat.len == 0 and not (true in c.sev): return false
+  if l.ox179:
+    let compiler = c.xcat.len > 0 or true in c.sev
+    let ids = linked_rules.ids()
+    var active: [Str] = []
+    for i in 0..ids.len:
+      if sev[ids[i]] <= 0: continue
+      var raw = opts[ids[i]] + ""
+      if raw == "": raw = "[]"
+      active.push("\"{i}\":" + raw)
+    if active.len == 0: c.config = "{{\"compiler\":true}}"
+    else:
+      var settings = rmore.extra(opts, 3)
+      if settings == "": settings = "{{}}"
+      c.config = "{{\"compiler\":{compiler},\"settings\":" + settings + ",\"rules\":{{" + ",".join(active) + "}}}}"
   l.mc.c10 = c
   return true
 
@@ -73,8 +94,58 @@ fn should_run(path: Str) -> Bool:
     if path.endswith(ext): return false
   return true
 
-fn file_end(var l: L, root: Int, path: Str, rcb: [Shared[rc_shapes.Base]]):
-  if not should_run(path): return
+extern "linked_react.c":
+  fn vl_react_linked(ffi: Ffi) -> Bool
+  fn vl_react_diagnostics(ffi: Ffi, src: Str, path: Str, config: Str, js_rules: Bool) -> Str
+
+fn linked_checked(ffi: Ffi, src: Str, path: Str, config: Str, js_rules: Bool) -> [Diag]:
+  let raw = vl_react_diagnostics(ffi, src, path, config, js_rules)
+  if raw == "[]": return []
+  let js = lconf.parse_json(raw)
+  if js.err != "" or js.v.len == 0 or js.v[0].k != lconf.J_ARR:
+    eprint("vlint: React compiler could not check " + path)
+    exit(2)
+  var ds: [Diag] = []
+  for i in js.v[0].kids:
+    let category = int(js.v[js.v[i].kids[0]].s) else -1
+    let primary = int(js.v[js.v[i].kids[1]].s) else 0
+    let entry = js.v[i].kids[2]
+    var d = rc_env.diag(category, rmore.ostr(js, entry, "message", ""))
+    d.help = rmore.ostr(js, entry, "help", "")
+    d.note = rmore.ostr(js, entry, "note", "")
+    d.url = rmore.ostr(js, entry, "url", "")
+    let labels = lconf.get(js, entry, "labels")
+    for lab in js.v[labels].kids:
+      let span = lconf.get(js, lab, "span")
+      let pos = int(js.v[lconf.get(js, span, "offset")].s) else 0
+      let len = int(js.v[lconf.get(js, span, "length")].s) else 0
+      let label = rmore.ostr(js, lab, "label", "")
+      d.labels.push(rc_env.Lab(pos, pos + len, label, lconf.get(js, lab, "label") >= 0, d.labels.len == primary))
+    ds.push(d)
+  return ds
+
+fn file_end(var l: L, root: Int, path: Str, cx: rules.Cx):
+  if not l.ox179 and not should_run(path): return
+  if l.ox179:
+    if not vl_react_linked(cx.ffi):
+      eprint("vlint: React rules in the 1.79 profile require a build with the linked React compiler")
+      exit(2)
+    var ds = linked_checked(cx.ffi, l.src, path, l.mc.c10.config, false)
+    # React Hooks JS still checks functions the native hook suppressions skip.
+    var suppressed = false
+    for d in ds:
+      if d.category == rc_env.EC_SUPPRESSION: suppressed = true
+    if suppressed and l.mc.c10.xcat.len > 0:
+      for i in 0..ds.len: ds[i].only = 1
+      var js = linked_checked(cx.ffi, l.src, path, l.mc.c10.config, true)
+      for i in 0..js.len: js[i].only = 2
+      route(&l, js)
+    let ids = linked_rules.ids()
+    for d in ds:
+      if d.category >= 24:
+        emit_named(&l, d, cx.m.code[ids[d.category - 24]])
+    route(&l, ds)
+    return
   rules.parent(&l, root)
   var c = Ctx0()
   swap(&c.t, &l.t)
@@ -99,9 +170,12 @@ fn file_end(var l: L, root: Int, path: Str, rcb: [Shared[rc_shapes.Base]]):
     supp = 2
     for x in l.mc.c10.sev:
       if x: supp = 1
-  ds = rc_prog.lint(c, root, comments, rcb, supp)
+  ds = rc_prog.lint(c, root, comments, cx.rcb, supp)
   swap(&c.t, &l.t)
   swap(&c.par, &l.par)
+  route(&l, ds)
+
+fn route(var l: L, ds: [Diag]):
   for d in ds:
     if d.category < 0 or d.category >= l.mc.c10.sev.len: continue
     if l.mc.c10.sev[d.category] and d.only != 2: emit(&l, d)
@@ -110,6 +184,11 @@ fn file_end(var l: L, root: Int, path: Str, rcb: [Shared[rc_shapes.Base]]):
       if l.mc.c10.xcat[k] == d.category:
         emit(&l, d)
         var x = l.ds.pop()
+        # The JS hooks rule labels the entire ref write, including its base.
+        if l.ox179 and d.category == rc_env.EC_REFS and x.xs.len == 3 and x.xs[1] == x.pos:
+          x.pos = x.xs[0]
+          x.xs = []
+          x.xl = []
         # (reported from the rule's create: by the file's rule order, then as found)
         let xk = l.mc.c10.xid[k]
         l.xr_o.push((xk << 32) + l.xr_d.len)
@@ -123,6 +202,9 @@ fn Ctx0() -> rc_build.Ctx:
   return rc_build.Ctx(ast.blank(), "", rc_sem.Sem(), [], false)
 
 fn emit(var l: L, d: Diag):
+  emit_named(&l, d, rule_name(d.category))
+
+fn emit_named(var l: L, d: Diag, code: Str):
   var pos = 0
   var end = -1
   var lab = ""
@@ -148,4 +230,4 @@ fn emit(var l: L, d: Diag):
   if d.url != "":
     note = "Additional guidance: " + d.url
     if d.note != "": note = d.note + ". " + note
-  l.ds.push(D(pos, rule_name(d.category), d.message + "", d.help + "", -1, 0, "", end, lab, has, xs, xl, l.cur, note, p0, 1))
+  l.ds.push(D(pos, code + "", d.message + "", d.help + "", -1, 0, "", end, lab, has, xs, xl, l.cur, note, p0, 1))

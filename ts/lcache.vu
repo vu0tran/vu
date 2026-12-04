@@ -295,10 +295,12 @@ fn exe_hash(fs: Fs, ffi: Ffi) -> Str:
 # bytes, its workers inherit it), else the executable's state (size, times, inode; vtsc alone)
 fn build_key(os: Os, ffi: Ffi) -> Str:
   let b = os.env("VLINT_BUILD_ID")
-  if b != "": return b
+  var suffix = ""
+  if os.env("VLINT_COMPAT") == "1.79": suffix = "-179"
+  if b != "": return b + suffix
   var st: [Int] = [0, 0, 0, 0, 0]
   stat(ffi, vl_self_exe(ffi), &st)
-  return "{st[0]}-{st[1]}-{st[2]}-{st[3]}"
+  return "{st[0]}-{st[1]}-{st[2]}-{st[3]}" + suffix
 
 fn cpu_budget(os: Os, ffi: Ffi) -> Int:
   let n = int(os.env("VLINT_CPUS")) else 0

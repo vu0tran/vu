@@ -213,7 +213,7 @@ fn node(var l: L, n: Int, kd: Int):
 fn file_end(var l: L, root: Int, path: Str):
   if on(l, lmeta.M_ESLINT_NO_SHADOW): no_shadow(&l, path)
   if on(l, lmeta.M_ESLINT_NO_USE_BEFORE_DEFINE): use_before_define(&l)
-  if on(l, lmeta.M_UNICORN_CONSISTENT_FUNCTION_SCOPING) and not l.dts: fn_scoping(&l)
+  if not l.ox179 and on(l, lmeta.M_UNICORN_CONSISTENT_FUNCTION_SCOPING) and not l.dts: fn_scoping(&l)
 
 fn is_fn(kd: Int) -> Bool:
   return kd == ast.N_FUNC or kd == ast.N_FUNCEXPR or kd == ast.N_ARROW or kd == ast.N_METHOD or kd == ast.N_GET or kd == ast.N_SET or kd == ast.N_CTOR
