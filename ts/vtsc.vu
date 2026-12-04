@@ -13,6 +13,7 @@ import parse
 import tsconf
 import tsprog
 import trules
+import lvtsc
 import lconf
 import bind
 
@@ -94,6 +95,8 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     let p1 = os.clock()
     print("vtsc parse: {files.len} files, {bytes} bytes, {t1.nd.len} nodes, {(p1 - p0) * 1000.0} ms")
     return
+  if lint == "" and upstream.required(os, "VTSC_TSC"):
+    exit(upstream.delegate(os, "VTSC_TSC", tsc_args))
   let fallback = lint == "" and os.env("VTSC_TSC") != ""
   if project != "" and files.len > 0: fail "cannot mix --project and source files"
   # a tsconfig: -p, or the current folder's when no files are named
@@ -125,6 +128,7 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   if dir == "" and fs.exists("node_modules/typescript/lib/lib.es5.d.ts"): dir = "node_modules/typescript/lib"
   if files.len == 0: fail "no input files to check"
   if dir == "" and fallback: exit(upstream.delegate(os, "VTSC_TSC", tsc_args))
+  if dir == "": dir = lvtsc.bundled_lib(fs, os)
   if dir == "": fail "can't find TypeScript's lib files: pass --lib DIR (node_modules/typescript/lib) or set VTSC_LIB"
   let tm0 = os.clock()
   pg.lint = lint + ""

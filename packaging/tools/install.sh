@@ -6,7 +6,7 @@
 #
 # Usage: install.sh TOOL [-b BINDIR] [-d] [-f] [-n] [VERSION]
 #   TOOL     vsc (installs vsc and shellcheck), vjq (vjq and jq), vknip (vknip and knip) or vlint
-#            (vlint and oxlint); vgolint has its own installer, golint/install.sh
+#            (vlint, oxlint and vtsc); vgolint has its own installer, golint/install.sh
 #   -b       where to put the commands (default ~/.local/bin)
 #   -d       debug output
 #   -f       replace a command of the original's name that is already in BINDIR (by default it is
@@ -142,14 +142,18 @@ mkdir -p "$bindir"
 install -m 755 "$tmp/$name/$tool" "$bindir/$tool" 2>/dev/null || { cp "$tmp/$name/$tool" "$bindir/$tool" && chmod 755 "$bindir/$tool"; }
 say "installed $bindir/$tool"
 if [ "$alias" = 1 ]; then
-  g="$bindir/$orig"
-  if [ -e "$g" ] && [ "$(readlink "$g" 2>/dev/null || true)" != "$tool" ] && [ "$force" != 1 ]; then
-    say "$g is already there (not $tool's): left alone; -f replaces it, or run $tool"
-  else
-    rm -f "$g"
-    ln -s "$tool" "$g"
-    say "installed $g (a link to $tool)"
-  fi
+  set -- "$orig"
+  if [ "$tool" = vlint ] && [ -L "$tmp/$name/vtsc" ]; then set -- "$@" vtsc; fi
+  for command in "$@"; do
+    g="$bindir/$command"
+    if [ -e "$g" ] && [ "$(readlink "$g" 2>/dev/null || true)" != "$tool" ] && [ "$force" != 1 ]; then
+      say "$g is already there (not $tool's): left alone; -f replaces it, or run $tool"
+    else
+      rm -f "$g"
+      ln -s "$tool" "$g"
+      say "installed $g (a link to $tool)"
+    fi
+  done
 fi
 case ":${PATH:-}:" in
   *":$bindir:"*) ;;

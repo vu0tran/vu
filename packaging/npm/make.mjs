@@ -200,6 +200,13 @@ if (t.launcher.shared) {
     files.push(`bin/${c}.js`);
   }
 }
+if (tool === "vlint") {
+  // The native binary selects the checker by argv[0].
+  const checker = fs.readFileSync(path.join(here, "launcher.js"), "utf8");
+  fs.writeFileSync(path.join(main, "bin/vtsc.js"), fill(checker), { mode: 0o755 });
+  bins.vtsc = "bin/vtsc.js";
+  files.push("bin/vtsc.js");
+}
 fs.writeFileSync(path.join(main, "README.md"), fs.readFileSync(path.join(own, "README.md"), "utf8").replaceAll("@vu0tran/", `${opts.scope}/`));
 fs.copyFileSync(license, path.join(main, "LICENSE"));
 for (const f of t.extra ?? []) {

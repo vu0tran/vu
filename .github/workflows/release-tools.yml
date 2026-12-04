@@ -152,6 +152,9 @@ jobs:
           d=$(ls -d "$RUNNER_TEMP"/u/*/)
           ls -l "$d"
           sh packaging/tools/smoke.sh "$TOOL" "$d$TOOL"
+          case "$TOOL" in
+            vknip|vgolint|vlint) python3 tools/test_ci_compat.py "$d" "$TOOL" ;;
+          esac
           # vjq's bare binary, named as jq's release assets
           for b in dist/jq-*; do
             if [ -f "$b" ]; then chmod +x "$b"; sh packaging/tools/smoke.sh vjq "$b"; fi
@@ -226,7 +229,7 @@ jobs:
           if [ "$TOOL" = vlint ]; then
             cp -R "$GITHUB_WORKSPACE"/packaging/tools/fixtures/vlint/. .
             AI_AGENT=1 npx --no-install oxlint a.ts b.jsx | sort | diff "$GITHUB_WORKSPACE/packaging/tools/fixtures/vlint.expected" -
-            AI_AGENT=1 npx --no-install vlint a.ts b.jsx | sort | diff "$GITHUB_WORKSPACE/packaging/tools/fixtures/vlint.expected" -
+            sh "$GITHUB_WORKSPACE/packaging/tools/smoke.sh" vlint "$p/node_modules/.bin/vlint"
             npx --no-install vlint --version
           else
             # (the fixture is copied outside this project: vknip then loads its config with the

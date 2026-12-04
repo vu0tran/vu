@@ -55,6 +55,13 @@ case "$tool" in
     sort "$tmp/out2" | diff "$fx/vlint.expected" - || fail "output differs (no paths)"
     # (an option it doesn't have is refused, not read as a path)
     if "$bin" --no-such-option >/dev/null 2>&1; then fail "accepted an unknown option"; fi
+    checker="$(dirname "$bin")/vtsc"
+    printf 'export const answer: number = 42;\n' > check.ts
+    "$checker" --noEmit check.ts || fail "vtsc rejected a valid file"
+    printf 'export const answer: number = "wrong";\n' > check.ts
+    if "$checker" --noEmit check.ts > "$tmp/diagnostic"; then fail "vtsc accepted a type error"; fi
+    grep -q TS2322 "$tmp/diagnostic" || fail "vtsc missed the assignment diagnostic"
+    [ ! -e check.js ] || fail "vtsc emitted a file"
     ;;
   vgolint)
     cp -R "$fx/vgolint" "$tmp/m"

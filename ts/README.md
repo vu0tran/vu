@@ -34,8 +34,12 @@ the project or file arguments and `--noEmit`. Its diagnostics and exit code
 replace the native result. The native checker uses `VTSC_LIB` or discovers
 installed TypeScript libraries, including the pnpm `typescript-7` alias.
 
-A native clean result does not invoke `tsc`. The fallback cannot detect
-errors that the native checker misses without flagging a coverage gap.
+With `CI=true` or `CI=1` and `VTSC_TSC` set, every project check goes
+straight to the pinned compiler. Set `VU_REQUIRE_UPSTREAM=1` to fail if
+the executable is missing, even outside CI. Otherwise a native clean result
+does not invoke `tsc`, so the fallback cannot catch silent misses.
+
+The vlint release archive and npm package include the `vtsc` command.
 
 ## Speed
 

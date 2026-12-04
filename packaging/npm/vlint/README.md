@@ -15,7 +15,9 @@ incomplete type-aware coverage return a failing exit status, even with
 Oxlint installation to run typed checks, fixes, suppression updates and
 configurations with missing rules upstream. Install the matching tsgolint
 alongside Oxlint. Delegation forwards the arguments and exit status and
-requires a standalone invocation. Supported untyped runs remain native.
+requires a standalone invocation. In CI with `VLINT_OXLINT` configured,
+all checks run upstream. Set `VU_REQUIRE_UPSTREAM=1` to require the pinned
+binary and fail if its path is missing.
 
 ## Install
 
@@ -24,9 +26,20 @@ npm install --save-dev @vu0tran/vlint
 npx vlint src/
 ```
 
+### TypeScript checking
+
+The same platform binary also provides `vtsc --noEmit -p tsconfig.json`.
+The checker loads installed TypeScript libraries or the bundled declarations.
+Set `VTSC_TSC` to the absolute path of a pinned compiler to recheck native
+diagnostics and coverage gaps locally. In CI this setting delegates every
+project check. `VU_REQUIRE_UPSTREAM=1` requires the compiler path.
+Keep TypeScript installed for compilation,
+its JavaScript API and authoritative checks. This package leaves the `tsc`
+command to TypeScript.
+
 ### In place of oxlint
 
-The package has two commands, `vlint` and `oxlint`. To switch a project that runs `oxlint` in its
+The package has two lint commands, `vlint` and `oxlint`. To switch a project that runs `oxlint` in its
 scripts, change one line in `package.json`:
 
 ```diff

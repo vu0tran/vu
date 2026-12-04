@@ -1,3 +1,8 @@
+# CI can require an authoritative result even when native analysis is clean.
+fn required(os: Os, variable: Str) -> Bool:
+  if os.env("VU_REQUIRE_UPSTREAM") == "1": return true
+  return os.env("CI") in ["true", "1"] and os.env(variable) != ""
+
 # Explicit paths avoid resolving an npm alias back to this executable.
 fn delegate(os: Os, variable: Str, argv: [Str]) -> Int:
   let bin = os.env(variable)

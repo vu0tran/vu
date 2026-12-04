@@ -1,4 +1,4 @@
-"""Run against a directory of built tools. Requires go, node and VTSC_LIB."""
+"""Run against a directory of built tools. An optional second argument selects the release archive."""
 import json
 import os
 from pathlib import Path
@@ -19,7 +19,7 @@ def run(cwd, command, *args, status=0, **env):
     return result
 
 
-def knip(d):
+def knip(d, reference):
     (d / "package.json").write_text(json.dumps({
         "name": "example", "type": "module", "devDependencies": {"vite": "*"},
         "scripts": {"check": "scripts/check.sh"},
@@ -34,6 +34,9 @@ def knip(d):
     def check(**kw):
         return json.loads(run(d, "vknip", *args, **kw).stdout)["issues"]
 
+    run(d, "vknip", *args, status=2, VU_REQUIRE_UPSTREAM="1")
+    result = run(d, "vknip", *args, status=17, VKNIP_KNIP=reference)
+    assert result.stdout.splitlines() == args
     assert not check(VKNIP_COMPAT="6.16")
     assert check(VKNIP_COMPAT="6.44", status=1)
     pin = d / "node_modules/knip"
@@ -64,6 +67,8 @@ def golint(d, reference):
     result = run(d, "vgolint", "run", "./...", status=1, VGOLINT_REQUIRE_ALL="1")
     assert "cannot use" in result.stderr
     run(d, "vgolint", "run", "--tests=false", "./...")
+    run(d, "vgolint", "run", "--tests=false", "./...", status=2, VU_REQUIRE_UPSTREAM="1")
+    run(d, "vgolint", "run", "--tests=false", "./...", status=17, VGOLINT_GOLANGCI_LINT=reference)
     run(d, "vgolint", "run", "--fix", status=3)
     with (d / ".golangci.yml").open("a") as f:
         f.write("issues:\n  fix: true\n")
@@ -79,6 +84,7 @@ def lint(d, reference):
         "plugins": ["react"], "rules": {"react/preserve-manual-memoization": "error"},
     }))
     (d / "example.ts").write_text("export const x = 1")
+    run(d, "vlint", "--quiet", "example.ts", status=2, VU_REQUIRE_UPSTREAM="1")
     result = run(d, "vlint", "--quiet", "example.ts", status=2)
     assert "preserve-manual-memoization" in result.stderr
     result = run(d, "vlint", "--type-aware", "--quiet", "a b.ts", status=17, VLINT_OXLINT=reference)
@@ -112,6 +118,8 @@ export function make() {
 make().set('closed');
 """)
     run(d, "vtsc", "--noEmit", "-p", "tsconfig.json")
+    run(d, "vtsc", "--noEmit", status=2, VU_REQUIRE_UPSTREAM="1")
+    run(d, "vtsc", "--noEmit", status=17, VTSC_TSC=reference)
     source.write_text("""
 export class Box {
   value: number;
@@ -135,11 +143,10 @@ with tempfile.TemporaryDirectory() as tmp:
     reference = root / "upstream tool"
     reference.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\nexit 17\n')
     reference.chmod(0o755)
-    for check in [knip, golint, lint, tsc]:
+    suites = {"vknip": [knip], "vgolint": [golint], "vlint": [lint, tsc]}
+    checks = suites[sys.argv[2]] if len(sys.argv) > 2 else [knip, golint, lint, tsc]
+    for check in checks:
         folder = root / check.__name__
         folder.mkdir()
-        if check == knip:
-            knip(folder)
-        else:
-            check(folder, str(reference))
+        check(folder, str(reference))
         print(check.__name__, "passed")
