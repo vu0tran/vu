@@ -1,0 +1,25 @@
+# attack: parallel recursion: a call queued to another thread fails there (its own queued calls taken back or waited for), while a node the calls in order reach first fails too: that one's panic is the one reported
+# expect: panic index 308791666 out of bounds for a list of length 2
+type T:
+  v: Int
+  left: T?
+  right: T?
+fn build(d: Int, s: Int) -> T:
+  if d == 0: return T(v: s, left: nil, right: nil)
+  return T(v: s, left: build(d - 1, s * 2 + 1), right: build(d - 1, s * 2 + 2))
+fn work(t: T, bad: Int, bad2: Int) -> Int:
+  var h = t.v
+  for k in 0..60: h = (h * 1103515245 + 12345) & 2147483647
+  if t.v == bad or t.v == bad2: h = [1, 2][h]
+  var n = h & 1023
+  if l = t.left: n += work(l, bad, bad2)
+  if r = t.right: n += work(r, bad, bad2)
+  return n
+fn main():
+  let t = build(13, 0)
+  var tot = 0
+  for r in 0..8: tot += work(t, -1, -1)
+  print("{tot}")
+  # two nodes that fail: one deep in the right half (run on another thread, and its queued calls taken
+  # back or waited for when it fails there), one at the left half's last leaf, which comes first
+  print("{work(t, 14000, 12286)}")

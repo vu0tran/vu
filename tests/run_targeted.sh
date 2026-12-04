@@ -61,8 +61,8 @@ one() {
         else ok=0; why="failed to build with --san-pool"; fi
         # par, spawn and unordered programs (whose chunks may run on the pool) also run under
         # ThreadSanitizer (clang's OpenMP + Archer), when available; so do the parallel maps' tests
-        # (plain for loops, which the compiler may run on the pool: parmap_wrap)
-        if { grep -q "par for\|spawn \|unordered for" "$f" || [ "${f#*parmap}" != "$f" ]; } && [ -f "$ARCHER" ] && command -v clang >/dev/null; then
+        # (plain for loops, which the compiler may run on the pool: parmap_wrap), and parallel recursion's (_fj_)
+        if { grep -q "par for\|spawn \|unordered for" "$f" || [ "${f#*parmap}" != "$f" ] || [ "${f#*_fj_}" != "$f" ]; } && [ -f "$ARCHER" ] && command -v clang >/dev/null; then
           if CC=clang $VU build "$f" --tsan -o "$work/tprog" >/dev/null 2>&1; then
             tgot=$(cd "$work" && OMP_TOOL_LIBRARIES="$ARCHER" OMP_NUM_THREADS=2 TSAN_OPTIONS="suppressions=$supp" timeout 60 ./tprog $args 2>"$work/terr"); trc=$?
             races=$(grep -c 'WARNING: ThreadSanitizer' "$work/terr")

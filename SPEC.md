@@ -1328,6 +1328,42 @@ pushes onto a list from outside but stays in order, why. Not in this version: a 
 outputs are fields (`s.items.push(x)`), `for i in a..=b` and `by`, a range end with a call or an index, and loops in a
 program whose lists of structs are kept as a list per field, where that rewrite changes the loop.
 
+### Parallel recursion
+
+A pure function that sums over a tree's two links runs the second call on another thread while the
+first runs, by itself:
+
+```
+fn work(t: Node, seed: Int) -> Int:
+  var n = cost(t.v, seed)
+  if l = t.left: n += work(l, seed)
+  if r = t.right: n += work(r, seed)
+  return n
+```
+
+The compiler looks for two statements in a row of the form `if x = t.link: n += f(x, a...)` (no
+`else`, nothing else in the block, the same `n`) in a function `f(t, a...) -> Int` that can't fail
+and that `vu check --pure` finds pure (or pure but may panic), whose first parameter `t` is a
+borrowed struct whose links are fields of its own type, optional (`left: Node?`), and whose other
+parameters (at most 6) are Int, Float or Bool. The second call's arguments are worked out before the
+first call: each must be a name (not `n`, the binding or `t`), a literal, `not` of a Bool, or Float
+arithmetic, none of which can panic. The tree can't change while `t` is borrowed, and a tree is owned,
+so the calls reach separate nodes: the result is the same as in order. Panics come out as in order
+too: a call on another thread that panics is caught there, and run again on the caller's thread when
+the calls in order would reach it; it panics there with the same message. A panic in the first call
+comes first, as it would in order.
+
+Only when it pays: the calls run on Vu's pool (the one `par for` uses) only while a call at that place
+takes more than 0.3 ms. One call in 64 runs in order, timed, and turns the place on; a call that then
+took less turns it off. Below the first 7 levels of forks, and whenever the place isn't forking, the
+calls go to a copy of `f` without the check, so a call that doesn't fork costs about what it did
+without this. Not in debug builds, `--lib`, `--wasm` and OpenMP builds, programs that `spawn`, or
+inside `par for` or a parallel loop's chunk. `VU_FJ=0` at build time turns it off.
+
+A depth-21 tree's 16 subtrees (with 200 steps of work a node) took 0.62 s instead of 4.09 s on a
+10-core M1 Max; 3 million calls on a 7-node tree took the same 0.05 s (7% more instructions:
+CHANGELOG.md, "Parallel recursion").
+
 ## Built-ins
 
 `print(s)` prints a string and a newline; `print("x = {x}, e = {e:.9}")` interpolates.

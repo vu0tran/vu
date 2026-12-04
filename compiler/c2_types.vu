@@ -169,6 +169,12 @@ type G:
   ap_notes: {Int: Str} = {}     # vu check --checks: whether the unordered loop on a line runs on threads, and why not
   bits_ok: {Int: Bool} = {}   # var xs = [b] * n whose name the rest of its block only indexes (bits_scan)
   nl_on: Bool = true
+  fj_on: Bool = false   # recursive calls on a tree's two links may run at once (fj_find; optimized builds)
+  fj_first: {Int: Str} = {}    # the first statement of a fork-join site (fj_find) -> "C type of the node pointer|trampoline"
+  fj_main: Bool = false   # making a function in build's own pass (fj_find looks only then)
+  fj_fns: {Str: Bool} = {}     # the functions with a site, which get a copy without (fn_f__fjs: gen_fjs_fn)
+  fj_cur: Str = ""             # the function whose sites are being made
+  fj_second: {Int: Str} = {}   # its second statement -> the C names fj_begin made: "mode|task|site|t0|result's variable"
   nl_n: Int = 0   # [Int]s kept narrow made so far (none: no loop looks for them)
   nl_mult: Int = 1   # the copies of loops around the loop being made (nl_versions)
   nl_fn_copies: Int = 0   # the loop copies nl_versions has made in the function being made (at most NL_FN_COPIES)

@@ -2761,6 +2761,9 @@ static inline void vu_thread_guard(void) {
     vu_share_free();
 #endif
 }
+/* a fork-join site's state and a queued call (vu_fj_begin) */
+typedef struct { uint64_t on, n; } vu_fj_site;
+typedef struct vu_fj_task { void (*fn)(void *); int depth, st, ix; uint64_t c[8]; } vu_fj_task;   /* c: the result, then the arguments */
 /* ---- par loops on Vu's own pool of threads (a program built with OpenMP, VU_PAR_OMP=1, uses its
    runtime instead). A par loop hands the pool a function that runs a chunk of passes (lo to hi) and
    the chunk size; every thread, the caller's included, takes the next chunk from one counter until
@@ -3008,6 +3011,235 @@ static bool vu_pm_go(int64_t t0, int64_t nch) {
     uint64_t dt = vu_ap_now() - (uint64_t)t0;
     return dt * (uint64_t)(nch - 1) >= (uint64_t)VU_AP_WAKE;
 }
+/* ---- fork-join of a pure function's recursive calls on a tree's links (fj_find in the compiler;
+   SPEC.md, "Parallel recursion"). At `if l = t.left: n += f(l, ...)` followed by the same for another
+   link, the second call is queued (vu_fj_begin) while the first runs in place; then the caller takes it
+   back if no thread has (vu_fj_join), or helps with deeper ones until it's done. Only the first
+   VU_FJ_DEPTH levels of forks queue anything (at most 2^VU_FJ_DEPTH - 1 calls a session).
+   Order is kept as calls in order would keep it: the first call runs before anything waits on the
+   second; a queued call that panics on another thread is caught there and run again in place,
+   uncaught, when its caller reaches it (f is pure: it panics the same way, with the same message); a
+   panic in place stops the program at once (nothing before it is still to come), or, on a thread
+   running a queued call, is caught there, after the calls it queued are taken back or finished.
+   A site starts a session (the pool's threads taking queued calls) only while its calls are worth
+   it: one call in 64 of an idle site runs in order, timed, and a session or a timed call that took
+   less than VU_FJ_ON ns turns the site off again. A call that doesn't fork pays for vu_fj_want only:
+   a queued call's record (its arguments and result) is on its thread's stack of them, not the
+   caller's frame, so the C compiler keeps that frame as small as without the site. */
+#ifndef VU_FJ_DEPTH
+#define VU_FJ_DEPTH 7
+#endif
+#ifndef VU_FJ_ON
+#define VU_FJ_ON 300000
+#endif
+#define VU_FJ_CAP 256
+VU_G vu_fj_task *vu_fj_q[VU_FJ_CAP];
+VU_G int vu_fj_top;
+VU_G int vu_fj_done;
+VU_G int vu_fj_any;     /* a session is on (vu_fj_want looks no further while none is and its site is off) */
+VU_G int vu_fj_avail;   /* calls on the queue (read without the lock, by threads looking for one) */
+VU_G uint64_t vu_fj_t0; /* when the session started */
+VU_G pthread_mutex_t vu_fj_mu VU_GI(PTHREAD_MUTEX_INITIALIZER);
+VU_G __thread int vu_fj_in;      /* this thread is in a session (its root's caller or a worker) */
+VU_G __thread int vu_fj_depth;   /* forks above the code running on this thread */
+VU_G __thread vu_fj_task vu_fj_rec[VU_FJ_CAP];   /* the calls this thread queued and hasn't joined, then a free one */
+VU_G __thread int vu_fj_nmine;
+static void vu_fj_pause(int *k) {
+    if (++*k < 256) {
+#if defined(__aarch64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__)
+        __asm__ __volatile__("pause" ::: "memory");
+#endif
+        return;
+    }
+    struct timespec ts = {0, 50000};
+    nanosleep(&ts, NULL);
+}
+/* (under vu_fj_mu) a queued call off the queue */
+static void vu_fj_take(vu_fj_task *t) {
+    vu_fj_q[t->ix] = NULL;
+    while (vu_fj_top > 0 && vu_fj_q[vu_fj_top - 1] == NULL) vu_fj_top--;
+    __atomic_store_n(&t->st, 1, __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&vu_fj_avail, 1, __ATOMIC_RELAXED);
+}
+/* a queued call deeper than `above` (the shallowest: the most work), taken off the queue */
+static vu_fj_task *vu_fj_steal(int above) {
+    vu_fj_task *t = NULL;
+    if (__atomic_load_n(&vu_fj_avail, __ATOMIC_RELAXED) == 0) return NULL;
+    pthread_mutex_lock(&vu_fj_mu);
+    for (int i = 0; i < vu_fj_top; i++) {
+        vu_fj_task *o = vu_fj_q[i];
+        if (o && o->depth > above && (!t || o->depth < t->depth)) t = o;
+    }
+    if (t) vu_fj_take(t);
+    pthread_mutex_unlock(&vu_fj_mu);
+    return t;
+}
+static void vu_fj_exec(vu_fj_task *t);
+static void vu_fj_wait(vu_fj_task *t, int help) {
+    int k = 0;
+    while (__atomic_load_n(&t->st, __ATOMIC_ACQUIRE) < 2) {
+        vu_fj_task *o = help ? vu_fj_steal(t->depth) : NULL;
+        if (o) { vu_fj_exec(o); k = 0; }
+        else vu_fj_pause(&k);
+    }
+}
+/* a queued call run by another thread than its caller's: a panic is caught and noted */
+static void vu_fj_exec(vu_fj_task *t) {
+    sigjmp_buf jb;
+    sigjmp_buf *prev = vu_ap_jmp;
+    int d = vu_fj_depth, nm = vu_fj_nmine;
+#if defined(VU_TRACE)
+    vu_frame *top = vu_top;
+#endif
+    if (sigsetjmp(jb, 0)) {
+        vu_ap_jmp = prev;
+#if defined(VU_TRACE)
+        vu_top = top;
+#endif
+        /* (calls the abandoned frames queued: taken back, or waited for) */
+        while (vu_fj_nmine > nm) {
+            vu_fj_task *o = &vu_fj_rec[--vu_fj_nmine];
+            bool mine = false;
+            pthread_mutex_lock(&vu_fj_mu);
+            if (__atomic_load_n(&o->st, __ATOMIC_RELAXED) == 0) { vu_fj_take(o); mine = true; }
+            pthread_mutex_unlock(&vu_fj_mu);
+            if (!mine) vu_fj_wait(o, 0);
+        }
+        vu_fj_depth = d;
+        __atomic_store_n(&vu_ap_lost, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&t->st, 3, __ATOMIC_RELEASE);
+        return;
+    }
+    vu_ap_jmp = &jb;
+    vu_fj_depth = t->depth;
+    t->fn(t->c);
+    vu_ap_jmp = prev;
+    vu_fj_depth = d;
+    __atomic_store_n(&t->st, 2, __ATOMIC_RELEASE);
+}
+static void vu_fj_worker(void *ctx, uint64_t lo, uint64_t hi) {
+    (void)ctx; (void)lo; (void)hi;
+    vu_fj_in = 1;
+    int k = 0;
+    while (!__atomic_load_n(&vu_fj_done, __ATOMIC_ACQUIRE)) {
+        vu_fj_task *t = vu_fj_steal(0);
+        if (t) { vu_fj_exec(t); k = 0; }
+        else vu_fj_pause(&k);
+    }
+    vu_fj_in = 0;
+}
+static int vu_fj_push(vu_fj_task *t, void (*fn)(void *)) {
+    t->fn = fn; t->depth = vu_fj_depth + 1;
+    __atomic_store_n(&t->st, 0, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&vu_fj_mu);
+    int i = 0;
+    while (i < vu_fj_top && vu_fj_q[i] != NULL) i++;   /* (a slot a call was taken from, or the top) */
+    if (i >= VU_FJ_CAP) { pthread_mutex_unlock(&vu_fj_mu); return 0; }
+    t->ix = i;
+    vu_fj_q[i] = t;
+    if (i == vu_fj_top) vu_fj_top++;
+    __atomic_add_fetch(&vu_fj_avail, 1, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&vu_fj_mu);
+    vu_fj_nmine++;
+    vu_fj_depth++;   /* (the first call, in place, is a level down too) */
+    return 1;
+}
+/* (every call at a site, inline) 0: run the second call in order; 2: in order, timed (vu_fj_timed
+   after); 1: fill in a record (vu_fj_slot) and ask vu_fj_begin */
+static inline int vu_fj_want(vu_fj_site *s, uint64_t *t0) {
+    if (__builtin_expect(!__atomic_load_n(&vu_fj_any, __ATOMIC_RELAXED) && !__atomic_load_n(&s->on, __ATOMIC_RELAXED), 1)) {
+        uint64_t n = __atomic_load_n(&s->n, __ATOMIC_RELAXED) + 1;   /* (a count, so a lost update doesn't matter) */
+        __atomic_store_n(&s->n, n, __ATOMIC_RELAXED);
+        if (__builtin_expect((n & 63) != 1, 1)) return 0;
+        *t0 = vu_ap_now();
+        return 2;
+    }
+    if (vu_fj_in && vu_fj_depth >= VU_FJ_DEPTH) return 0;
+    return 1;
+}
+/* the record a queued call of this thread's would take (NULL: none left; in order) */
+static inline vu_fj_task *vu_fj_slot(void) {
+    return vu_fj_nmine < VU_FJ_CAP ? &vu_fj_rec[vu_fj_nmine] : NULL;
+}
+/* 0: run the second call in order; 1: queued; 3: queued, and this call started the session (vu_fj_join
+   ends it) */
+static __attribute__((noinline)) int vu_fj_begin(vu_fj_site *s, vu_fj_task *t, void (*fn)(void *)) {
+    if (vu_fj_in) return vu_fj_depth < VU_FJ_DEPTH ? vu_fj_push(t, fn) : 0;
+    if (vu_par_inside || vu_ap_jmp != NULL || !__atomic_load_n(&s->on, __ATOMIC_RELAXED)) return 0;
+#ifndef __wasi__
+    if (vu_lib_jmp != NULL) return 0;
+#endif
+    if (vu_par_threads() == 1 || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED) || pthread_mutex_trylock(&vu_par_busy) != 0) return 0;
+    if (!vu_par_started) vu_par_start();
+    int nw = __atomic_load_n(&vu_par_n, __ATOMIC_RELAXED) - 1;
+    if (nw < 1) { pthread_mutex_unlock(&vu_par_busy); return 0; }
+    vu_fj_t0 = vu_ap_now();
+    __atomic_store_n(&vu_fj_done, 0, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&vu_fj_mu);
+    vu_fj_top = 0;
+    __atomic_store_n(&vu_fj_avail, 0, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&vu_fj_mu);
+    vu_fj_in = 1;
+    vu_fj_depth = 0;
+    __atomic_store_n(&vu_fj_any, 1, __ATOMIC_RELAXED);
+    vu_fj_push(t, fn);
+    pthread_mutex_lock(&vu_par_mu);
+    vu_pj.fn = vu_fj_worker; vu_pj.ctx = NULL; vu_pj.cnt = (uint64_t)nw; vu_pj.ck = 1; vu_pj.nch = (uint64_t)nw;
+#if defined(VU_TRACE)
+    vu_pj.top = vu_top;
+#else
+    vu_pj.top = NULL;
+#endif
+    __atomic_store_n(&vu_pj.next, 0, __ATOMIC_RELAXED);
+    vu_pj.working = nw;
+    vu_pj.gen++;
+    pthread_cond_broadcast(&vu_par_go);
+    pthread_mutex_unlock(&vu_par_mu);
+    return 3;
+}
+/* (the record stays this thread's until the end: a call it helps with meanwhile queues above it) */
+static __attribute__((noinline)) void vu_fj_join(vu_fj_task *t, int m, vu_fj_site *s) {
+    bool mine = false;
+    pthread_mutex_lock(&vu_fj_mu);
+    if (__atomic_load_n(&t->st, __ATOMIC_RELAXED) == 0) { vu_fj_take(t); mine = true; }
+    pthread_mutex_unlock(&vu_fj_mu);
+    if (mine) {
+        /* in place, at its own depth (a level down, as the first call was): a panic is this call's, in
+           order (and if a queued call's thread catches it, vu_fj_exec finds this record done) */
+        __atomic_store_n(&t->st, 2, __ATOMIC_RELAXED);
+        t->fn(t->c);
+    } else {
+        vu_fj_wait(t, 1);
+        if (__atomic_load_n(&t->st, __ATOMIC_ACQUIRE) == 3) t->fn(t->c);   /* its panic, in order */
+    }
+    vu_fj_depth--;
+    vu_fj_nmine--;
+    if (m == 3) {
+        __atomic_store_n(&vu_fj_done, 1, __ATOMIC_RELEASE);
+        pthread_mutex_lock(&vu_par_mu);
+        while (vu_pj.working > 0) pthread_cond_wait(&vu_par_done, &vu_par_mu);
+        pthread_mutex_unlock(&vu_par_mu);
+        vu_fj_in = 0;
+        vu_fj_depth = 0;
+        __atomic_store_n(&vu_fj_any, 0, __ATOMIC_RELAXED);
+        uint64_t dt = vu_ap_now() - vu_fj_t0;
+        pthread_mutex_unlock(&vu_par_busy);
+        if (dt < (uint64_t)VU_FJ_ON) __atomic_store_n(&s->on, 0, __ATOMIC_RELAXED);
+    }
+}
+static void vu_fj_timed(vu_fj_site *s, uint64_t t0) {
+    if (vu_ap_now() - t0 >= (uint64_t)VU_FJ_ON) __atomic_store_n(&s->on, 1, __ATOMIC_RELAXED);
+}
+#endif
+#if !(defined(VU_PAR) && !defined(_OPENMP))
+/* (no pool of Vu's own: every recursive call runs in order) */
+static inline int vu_fj_want(vu_fj_site *s, uint64_t *t0) { (void)s; (void)t0; return 0; }
+static inline vu_fj_task *vu_fj_slot(void) { return NULL; }
+static inline int vu_fj_begin(vu_fj_site *s, vu_fj_task *t, void (*fn)(void *)) { (void)s; (void)t; (void)fn; return 0; }
+static inline void vu_fj_join(vu_fj_task *t, int m, vu_fj_site *s) { (void)t; (void)m; (void)s; }
+static inline void vu_fj_timed(vu_fj_site *s, uint64_t t0) { (void)s; (void)t0; }
 #endif
 #ifdef VU_WASI
 static void vu_guard_init(void *top) { vu_stack_top = (uintptr_t)top; }

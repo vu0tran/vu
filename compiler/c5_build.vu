@@ -384,6 +384,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   for pa in params:
     if not pa.is_own and not pa.is_var: hc_decl(&g, lookup(g, pa.name))
   tree_sum_unchecked(&g, node, name)
+  fj_find(&g, node, name)
   # (the boxing copy: its node first, so a tree is laid out parent before children, as it's read)
   # (with --malloc and --san, at the return instead: a panic before it then leaves nothing for
   # LeakSanitizer to report)
@@ -1283,6 +1284,123 @@ fn ts_returns(e: Node, vn: Str, var rmax: Int, var ok: Bool):
     return
   for c in e.kids: ts_returns(c, vn, &rmax, &ok)
 
+# Parallel recursion (SPEC.md, "Parallel recursion"). In a function f(t, a...) -> Int that can't fail
+# and is pure (ap_fns: it changes nothing outside itself and can run on any thread), with t a borrowed
+# struct that has links (fields of its own type, optional) and a... scalars, two statements in a row
+#   if l = t.link1: n += f(l, a...)
+#   if r = t.link2: n += f(r, a...)
+# make calls on separate parts of one tree that nothing can change meanwhile (t is borrowed): the
+# second call may run on another thread while the first runs here (vu_fj_begin and vu_fj_join, in the
+# runtime, which keep the order of panics and decide when it pays). Its arguments are names (read
+# before the first call, which changes only n) and its result is added to n where the second
+# statement would have added it.
+fn fj_find(var g: G, node: Node, name: Str):
+  g.fj_cur = ""
+  if not g.fj_on or not g.fj_main or g.spec or g.index_on or g.par_on or g.uses_tasks or g.cur_kbase != "" or g.boxret != "" or node.kids.len < 2: return
+  if not (name in g.fns) or g.fns[name].fails or g.fns[name].ret != "Int" or name in g.fn_inst or g.ap_fns.get(name, "?") != "": return
+  let params = copy_params(g.fns[name].params)
+  if params.len == 0 or params.len > 7: return
+  for pa in params:
+    if pa.is_var or pa.is_own: return
+  let base = params[0].ty + ""
+  if tkind(g, base) != "struct": return
+  var links: {Str: Bool} = {}
+  for f in g.structs[base].fields:
+    if f.ty == base + "?": links[f.name] = true
+  if links.len == 0: return
+  for i in 1..params.len:
+    let t = params[i].ty
+    if t != "Int" and t != "Float" and t != "Bool": return
+  g.fj_cur = name + ""
+  fj_scan(&g, node.kids[1], name, params, links)
+
+fn fj_scan(var g: G, b: Node, fname: Str, params: [Param], links: {Str: Bool}):
+  var i = 0
+  while i + 1 < b.kids.len:
+    let n1 = fj_stmt(b.kids[i], fname, params, links)
+    if n1 != "" and n1 == fj_stmt(b.kids[i + 1], fname, params, links):
+      let base = params[0].ty
+      # (the arguments in words: the node's pointer, then the others, each copied in and out by its bytes)
+      var lets = ["    uint64_t *vu_c = (uint64_t *)vu_ctx;"]
+      var arg0 = "(" + ct(g, base) + " *)(uintptr_t)vu_c[1]"
+      if by_value(g, base): arg0 = "*" + arg0
+      var args = [arg0]
+      for j in 1..params.len:
+        if params[j].ty == "Float":
+          lets.push("    double vu_a{j}; memcpy(&vu_a{j}, &vu_c[{j + 1}], 8);")
+          args.push("vu_a{j}")
+        elif params[j].ty == "Bool": args.push("(bool)vu_c[{j + 1}]")
+        else: args.push("(int64_t)vu_c[{j + 1}]")
+      let tr = "vu_fjf_" + fname + tmp(&g)
+      g.sigs.push("static void " + tr + "(void *vu_ctx)")
+      g.bodies.push(join(lets, "\n") + "\n    vu_c[0] = (uint64_t)fn_" + fname + "(" + join(args, ", ") + ");")
+      g.fj_first[b.kids[i].id] = ct(g, base) + " *|" + tr
+      g.fj_second[b.kids[i + 1].id] = ""
+      g.fj_fns[fname] = true
+      g.uses_par = true
+      i += 2
+    else: i += 1
+  for k in b.kids:
+    if k.k != "lambda" and k.k != "fnstmt": fj_scan(&g, k, fname, params, links)
+
+# fn_f__fjs: f without its sites, which the calls that don't fork go to (the first and second calls of
+# a site that isn't offering, and every call under it): one vu_fj_want per call from outside, not one
+# per node of the tree.
+fn gen_fjs_fn(var g: G, items: [Node], name: Str):
+  gen_fn(&g, items, name)
+  var sig = g.sigs.pop()
+  var body = g.bodies.pop()
+  g.sigs.push(fj_seq_calls(sig, name))
+  g.bodies.push(fj_seq_calls(body, name))
+
+# C with its calls of fn_f (f: name) made calls of fn_f__fjs
+fn fj_seq_calls(c: Str, name: Str) -> Str:
+  let pat = "fn_" + name + "("
+  var out = ""
+  var at = 0
+  var i = c.find(pat, 0)
+  while i >= 0:
+    if i == 0 or not is_name_char(c[i - 1]):
+      out += c[at..i] + "fn_" + name + "__fjs("
+      at = i + pat.len
+    i = c.find(pat, i + pat.len)
+  return out + c[at..c.len]
+
+# `if l = t.link: n += f(l, a...)` with t f's first parameter and each a a name other than n, l and
+# t: n, else ""
+fn fj_stmt(s: Node, fname: Str, params: [Param], links: {Str: Bool}) -> Str:
+  if s.k != "if" or not s.flag2 or s.flag or s.kids.len != 2: return ""
+  let c = s.kids[0]
+  if c.k != "field" or not (c.name in links) or c.kids.len != 1 or c.kids[0].k != "name" or c.kids[0].name != params[0].name: return ""
+  if s.kids[1].kids.len != 1: return ""
+  let a = s.kids[1].kids[0]
+  if a.k != "assign" or a.op != "+=" or a.kids.len != 2 or a.kids[0].k != "name": return ""
+  let n = a.kids[0].name
+  let r = a.kids[1]
+  if r.k != "call" or r.kids[0].k != "name" or r.kids[0].name != fname or r.kids.len != params.len + 1: return ""
+  for j in 1..r.kids.len:
+    let w = r.kids[j]
+    if w.k != "arg" or w.name != "" or w.flag or w.kids.len != 1: return ""
+    if j == 1:
+      if w.kids[0].k != "name" or w.kids[0].name != s.name: return ""
+    elif not fj_arg(w.kids[0], params[j - 1].ty, n, s.name, params[0].name): return ""
+  return n + ""
+
+# An argument of the second call, worked out before the first call runs: it must read nothing the
+# first call changes (n) and be unable to panic, which would put its panic first: names (not n, nor l
+# or t), literals, `not` of a Bool, and Float arithmetic (which never panics).
+fn fj_arg(e: Node, ty: Str, n: Str, l: Str, t: Str) -> Bool:
+  if e.k == "name": return e.name != n and e.name != l and e.name != t
+  if ty == "Int": return e.k == "int" and not e.big
+  if ty == "Bool":
+    if e.k == "bool": return true
+    return e.k == "un" and e.op == "not" and e.kids.len == 1 and fj_arg(e.kids[0], ty, n, l, t)
+  if ty == "Float":
+    if e.k == "float": return true
+    if e.k == "un" and e.op == "-" and e.kids.len == 1: return fj_arg(e.kids[0], ty, n, l, t)
+    if e.k == "bin" and (e.op == "+" or e.op == "-" or e.op == "*" or e.op == "/") and e.kids.len == 2: return fj_arg(e.kids[0], ty, n, l, t) and fj_arg(e.kids[1], ty, n, l, t)
+  return false
+
 # vu_box_X(fn_f(...)): a function returning a struct or enum whose result is boxed where it's called
 # gets a copy that takes the node first and returns it filled (fnb_f), as Rust's return slot: one
 # copy of the value fewer, and a tree's nodes laid out in the order it's built and read (parent, then
@@ -1389,7 +1507,10 @@ fn build(var g: G, items: [Node]) -> Str:
       g.note = ""
       swap(&saved, &g.tenv)
     else:
+      g.fj_main = true
       gen_fn(&g, items, name)
+      g.fj_main = false
+      if name in g.fj_fns: gen_fjs_fn(&g, items, name)
       if name in g.len_spec: gen_len_fn(&g, items, name)
   # the tried copies of functions that tried loops call (they may call more)
   # and the copies with proven arithmetic unchecked (rprove in c4_stmt.vu), which may need more of either
@@ -2241,7 +2362,7 @@ fn copy_names(m: {Str: Str}) -> {Str: Str}:
 # links: the libraries extern blocks need; has_ext: whether the program has extern blocks at all.
 # versions: loops may be generated in several copies (see "loop versioning" in c4_stmt.vu, and
 # c4c_tile.vu's nests); off with VU_NO_VERSIONING=1, which tests use to compare the two.
-fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str, par_omp: Bool, memo: Str, pm_off: Bool, nl_on: Bool, scan_on: Bool) -> Str:
+fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str, par_omp: Bool, memo: Str, pm_off: Bool, nl_on: Bool, scan_on: Bool, fj_on: Bool) -> Str:
   # Panic locations pack the line into 24 bits (the file into the rest).
   # (a final newline doesn't start another line)
   var nlines = ctx.lines.len
@@ -2262,6 +2383,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   g.par_omp = par_omp
   g.pm_off = pm_off
   g.nl_on = nl_on
+  g.fj_on = fj_on
   g.scan_on = scan_on
   memo_setup(&g, memo)
   autopar_info(&g, items)
@@ -4040,7 +4162,7 @@ fn main(fs: Fs, os: Os):
   if checks: report = "on"
   if index: report = "index"
   if caps: report = "caps"
-  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, os.env("VU_NO_VERSIONING") != "1", &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1", memo, os.env("VU_PARMAP") == "off", os.env("VU_NL") != "0", os.env("VU_SCAN") != "0")
+  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, os.env("VU_NO_VERSIONING") != "1", &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1", memo, os.env("VU_PARMAP") == "off", os.env("VU_NL") != "0", os.env("VU_SCAN") != "0", cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and not wasm and not lib and os.env("VU_PAR_OMP") != "1" and os.env("VU_FJ") != "0")
   let t1 = os.clock()
   if cmd == "check":
     # Every error comes from the front end, so stopping here gives the full answer without gcc.

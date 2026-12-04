@@ -1,0 +1,58 @@
+# attack: parallel recursion (fork-join of a pure function's calls on two links): sums over trees, a third link left in order, Float and Bool arguments worked out before the first call, a site in a loop, a chain 20000 deep
+# expect: output 67039884 40289500 413321897630 10230416
+type T:
+  v: Int
+  left: T?
+  right: T?
+type N:
+  v: Int
+  a: N?
+  b: N?
+  c: N?
+fn build(d: Int, s: Int) -> T:
+  if d == 0: return T(v: s, left: nil, right: nil)
+  return T(v: s, left: build(d - 1, s * 2 + 1), right: build(d - 1, s * 2 + 2))
+fn build3(d: Int, s: Int) -> N:
+  if d == 0: return N(v: s, a: nil, b: nil, c: nil)
+  return N(v: s, a: build3(d - 1, s * 3 + 1), b: build3(d - 1, s * 3 + 2), c: build3(d - 1, s * 3 + 3))
+fn chain(n: Int) -> T:
+  var t = T(v: 0, left: nil, right: nil)
+  for i in 1..n: t = T(v: i, left: nil, right: t)
+  return t
+fn work(t: T, seed: Int) -> Int:
+  var h = t.v + seed
+  for k in 0..60: h = (h * 1103515245 + 12345) & 2147483647
+  var n = h & 1023
+  if l = t.left: n += work(l, seed)
+  if r = t.right: n += work(r, seed)
+  return n
+fn w3(t: N, f: Float, neg: Bool) -> Int:
+  var h = t.v
+  for k in 0..60: h = (h * 1103515245 + 12345) & 2147483647
+  if neg: h = -h
+  h += int(f)
+  var n = h & 4095
+  if x = t.a: n += w3(x, f * 1.5, neg)
+  if y = t.b: n += w3(y, f, not neg)
+  if z = t.c: n += w3(z, f + 1.0, neg)
+  return n
+fn inloop(t: T, k: Int) -> Int:
+  var tot = 0
+  for i in 0..2:
+    var n = t.v * i + k
+    for q in 0..30: n = (n * 31 + 7) & 1048575
+    let ki = k + i
+    if x = t.left: n += inloop(x, ki)
+    if y = t.right: n += inloop(y, k)
+    tot += n
+  return tot
+fn main():
+  let t = build(13, 0)
+  var s = 0
+  for r in 0..8: s += work(t, r)
+  let t3 = build3(7, 0)
+  var s3 = 0
+  for r in 0..6: s3 += w3(t3, 0.5 * float(r), r % 2 == 0)
+  let s4 = inloop(build(9, 0), 3)
+  let s5 = work(chain(20000), 1)
+  print("{s} {s3} {s4} {s5}")

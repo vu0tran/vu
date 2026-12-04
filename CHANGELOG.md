@@ -7376,8 +7376,8 @@ took 0.99 G instructions and 0.09 s for 50 passes over a million, the same as an
 0.04 s). Two changes:
 
 - **Kept in place.** When every type that implements an interface is plain data of at most 4 words,
-  its values are the table and a union of those types (`struct D_Shape {{ const void *vt; union {{
-  T_Circle a0; T_Rect a1; }} u; }}`), as an enum's variants are, instead of a pointer to a heap block.
+  its values are the table and a union of those types (`struct D_Shape { const void *vt; union {
+  T_Circle a0; T_Rect a1; } u; }`), as an enum's variants are, instead of a pointer to a heap block.
   Making one allocates nothing. A value lent to a borrowed parameter is copied into one (it's only
   read) instead of pointing at the argument; the drop has nothing to free.
 - **Called directly.** An interface with at most 4 types tests the table's `id` (1, 2, ... in impl
@@ -7396,3 +7396,47 @@ compiler before the change, under the sanitizers too, and in a build split into 
 found my own test's mistake (lending to a `var` parameter isn't allowed); round 2 found the first
 version's extra word (a pointer kept for lent values: 67 MB), removed by copying lent values. New tests
 1708 and 1709; the 65 targeted tests about interfaces pass.
+
+## Parallel recursion (branch fj-recursion)
+
+The second of the five ideas: a pure function that sums over a tree's two links
+(`if l = t.left: n += f(l, ...)` then the same for `t.right`) runs the second call on another
+thread while the first runs (SPEC.md, "Parallel recursion"). Nothing in the program says so: the
+compiler finds the pattern (`fj_find`), and the function's purity, the borrowed tree (nothing can
+change it meanwhile, and its nodes are reached once) and arguments that can't panic make the result
+and the panics the same as in order.
+
+- **Runtime** (`vu_fj_*` in `rt/runtime.c`, on the pool `par for` uses): the second call goes on a
+  queue with its arguments in a record on the thread's own stack of them; the caller takes it back
+  if no thread has, or helps with deeper ones until it's done. Forks stop after 7 levels (127 calls a
+  session). A call that panics on another thread is caught there (the calls it had queued taken back
+  or waited for) and run again on the caller's thread, uncaught, where the calls in order reach it.
+- **When it pays**: one call in 64 of an idle place runs in order, timed; a call or a session over
+  0.3 ms turns the place on, one under turns it off.
+- **What a call that doesn't fork costs**: the function gets a copy without its places
+  (`fn_f__fjs`), which every call goes to while the place isn't forking and below the 7 levels. The
+  first version, with the check at every node, ran 3 million calls on a 7-node tree in 0.16 s
+  instead of 0.05 (an atomic count at every call, then the queued call's record in every frame);
+  the copy brought it to the same 0.05 s, 1.006 G instructions against 0.937 G.
+
+Measured (M1 Max, 10 cores, median of 3): 16 subtrees of depth 17, each node 200 steps of an LCG,
+summed 3 times: 4.09 s to 0.62 s (4.08 s to 4.64 s of CPU); the 3 million calls on a 7-node tree,
+0.05 s either way. The compiler, vlint and vtsc have no such function, so their C is unchanged.
+
+Attack rounds:
+- Round 1: the first runtime's queue never shrank (a slot was cleared, its top never came down),
+  so after 512 queued calls nothing more was queued and every look scanned the 512 slots: 2.7 s and
+  11 s of system time instead of 0.6 s. Fixed: slots are reused and the top comes down. The calls
+  taken back also ran a level too high, so more than 7 levels forked.
+- Round 2: panics in the second call only, in both (the first's must win), in a queued call whose
+  own calls were queued, and 150 pairs of random nodes failing, against the build without forks:
+  the same message, line and exit code every time (120 more runs of the fixed cases too). The same
+  under AddressSanitizer and UndefinedBehaviorSanitizer and under ThreadSanitizer (no reports), and in
+  a build split into 40-line parts.
+- Round 3: arguments of the second call that weren't names (`f * 1.5`, `not neg`) left a function
+  without its place; Float arithmetic, literals and `not` are now allowed (Int arithmetic can
+  overflow, which would put its panic first). Two functions with places got trampolines of the same
+  name (temporaries are numbered per function): the function's name is in it now. A function that
+  prints gets no place; three links fork the first two; a place in a loop; a chain a million deep.
+New tests 1710 and 1711 (also under ThreadSanitizer, by name); the 246 targeted tests about trees,
+par loops, unordered loops, recursion and interfaces pass.

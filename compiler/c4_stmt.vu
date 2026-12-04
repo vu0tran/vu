@@ -526,12 +526,84 @@ fn stmts(var g: G, b: Node) -> Bool:
     if g.ph_pre.len > 0 and st.id in g.ph_pre and not g.par_on: emit(&g, g.ph_pre[st.id] + "")
     if g.gpf_pre.len > 0 and st.id in g.gpf_pre: emit(&g, g.gpf_pre[st.id] + "")
     hoist_tries(&g, st)
-    div = stmt(&g, st)
+    if g.fj_first.len > 0 and st.id in g.fj_first and i + 1 < b.kids.len and g.fj_cur != "":
+      fj_begin(&g, st, b.kids[i + 1])
+      div = fj_first(&g, st, b.kids[i + 1])
+    elif g.fj_second.len > 0 and g.fj_cur != "" and st.id in g.fj_second and g.fj_second[st.id] != "": div = fj_join(&g, st)
+    else: div = stmt(&g, st)
     if g.pf_lets.len > 0 and st.id in g.pf_lets:
       let spec = g.pf_lets[st.id] + ""
       emit_prefetch(&g, spec)
     g.src_line = outer
   g.rest.pop()
+  return div
+
+# A fork-join site (fj_find in c5_build.vu): before its first statement, the second call is offered to
+# the pool's threads (vu_fj_begin) with its arguments as they are now; the first statement runs as
+# usual; then the second one either takes the call's result (vu_fj_join) and adds it to n as it would
+# have, or, when the call wasn't offered, runs as usual.
+fn fj_begin(var g: G, s1: Node, s2: Node):
+  let spec = g.fj_first[s1.id].split("|")
+  let x = tmp(&g)
+  let r = gen(&g, s2.kids[0], "")
+  var xc = r.code + ""
+  if r.p.ok: xc = r.p.code + ""
+  emit(&g, spec[0] + x + " = " + xc + ";")
+  let m = tmp(&g)
+  let tk = tmp(&g)
+  let site = tmp(&g)
+  let t0 = tmp(&g)
+  # (the call's arguments go into the record's words: the node's pointer, then the others as they are
+  # now, a Float by its bits)
+  let call = s2.kids[1].kids[0].kids[1]
+  var sets = [tk + "->c[1] = (uint64_t)(uintptr_t)" + x + ";"]
+  let pty = copy_params(g.fns[g.fj_cur].params)
+  for j in 2..call.kids.len:
+    let ty = pty[j - 1].ty
+    let av = value(&g, call.kids[j].kids[0], ty)
+    if ty == "Float": sets.push("{{ double vu_f = " + av.code + "; memcpy(&" + tk + "->c[{j}], &vu_f, 8); }}")
+    else: sets.push(tk + "->c[{j}] = (uint64_t)(" + av.code + ");")
+  emit(&g, "int " + m + " = 0; uint64_t " + t0 + " = 0; vu_fj_task *" + tk + " = NULL; static vu_fj_site " + site + ";")
+  emit(&g, "if (" + x + ") " + m + " = vu_fj_want(&" + site + ", &" + t0 + ");")
+  emit(&g, "if (" + m + " == 1) {{ " + m + " = 0; " + tk + " = vu_fj_slot(); if (" + tk + ") {{ " + join(sets, " ") + " " + m + " = vu_fj_begin(&" + site + ", " + tk + ", " + spec[1] + "); }} }}")
+  g.fj_second[s2.id] = m + "|" + tk + "|" + site + "|" + t0
+
+# the first statement: its call to f in the session when the second was offered, or else to f's copy
+# without sites (fn_f__fjs)
+fn fj_first(var g: G, s1: Node, s2: Node) -> Bool:
+  let c = g.fj_second[s2.id].split("|")
+  open(&g, "if (" + c[0] + " & 1) {{")
+  stmt(&g, s1)
+  close(&g)
+  open(&g, "else {{")
+  let a = g.lines.len
+  let div = stmt(&g, s1)
+  for k in a..g.lines.len: g.lines[k] = fj_seq_calls(g.lines[k], g.fj_cur)
+  close(&g)
+  return div
+
+fn fj_join(var g: G, s2: Node) -> Bool:
+  let c = g.fj_second[s2.id].split("|")
+  open(&g, "if (" + c[0] + " & 1) {{")
+  emit(&g, "vu_fj_join(" + c[1] + ", " + c[0] + ", &" + c[2] + ");")
+  push_scope(&g, false)
+  let res = tmp(&g)
+  emit(&g, "int64_t " + res + " = (int64_t)" + c[1] + "->c[0];")
+  let rv = new_var(&g, "$fj" + res, "Int", res, "local", false, false, s2.line)
+  declare(&g, rv)
+  var add = copy_node(s2.kids[1].kids[0])
+  var nm = synth_node(&g, "name", s2.line)
+  nm.name = "$fj" + res
+  add.kids[1] = nm
+  stmt(&g, add)
+  g.scopes.pop()
+  close(&g)
+  open(&g, "else {{")
+  let a = g.lines.len
+  let div = stmt(&g, s2)
+  for k in a..g.lines.len: g.lines[k] = fj_seq_calls(g.lines[k], g.fj_cur)
+  emit(&g, "if (" + c[0] + " == 2) vu_fj_timed(&" + c[2] + ", " + c[3] + ");")
+  close(&g)
   return div
 
 # An unordered loop (rewritten by the parser: unordered_loop) splits sums of Floats and Ints. Its
