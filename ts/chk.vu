@@ -319,6 +319,11 @@ fn widen_obj_ctx(var c: C, t: Int, ctx: Int) -> Int:
   return r
 
 fn widen_deep(var c: C, t: Int) -> Int:
+  if types.ct4_at(c.ffi, c.htk, t) == TK_OBJ and rel.is_array_ref(&c, t) and not rel.is_readonly_array(&c, t):
+    let el = types.cl_at(c.ffi, c.ho_args, types.ct4_at(c.ffi, c.hta, t), 0)
+    if types.ct4_at(c.ffi, c.htk, el) == TK_OBJ and types.ct4_at(c.ffi, c.ho_fresh, types.ct4_at(c.ffi, c.hta, el)) != 0:
+      let we = widen_obj(&c, el)
+      return bind.array_of(&c, we)
   let w = widen(&c, t)
   return w
 
@@ -7661,11 +7666,17 @@ fn object_literal(var c: C, n: Int, ctx0: Int) -> Int:
         # (and a function's, where the uninstantiated type has no such property: the contextual
         # signature, instantiateContextualType with ContextFlags.Signature)
         let fn_v = (pvk == ast.N_ARROW or pvk == ast.N_FUNCEXPR) and pctx < 0
-        if fn_v or pvk == ast.N_OBJECT or pvk == ast.N_ARRAY or pvk == ast.N_STR or pvk == ast.N_NUM or pvk == ast.N_NOSUBTEMPL or pvk == ast.N_TRUE or pvk == ast.N_FALSE:
+        if fn_v or pvk == ast.N_COND or pvk == ast.N_OBJECT or pvk == ast.N_ARRAY or pvk == ast.N_STR or pvk == ast.N_NUM or pvk == ast.N_NOSUBTEMPL or pvk == ast.N_TRUE or pvk == ast.N_FALSE:
           let ictx = bind.instantiate(&c, ctx, c.ret_mapper)
           if ictx >= 0 and types.ct4_at(c.ffi, c.htk, ictx) != TK_UNSUP and not (could_contain_tvars(&c, ictx) and (not fn_v or mentions_outer(&c, ictx))):
             let ip = ctx_prop(&c, ictx, name)
             if ip >= 0: pctx = ip
+      # A mapped property's signature may depend on an earlier argument.
+      if pctx >= 0 and c.outer_map >= 0 and c.t.value.nd[skip_parens(c, c.t.value.nd[p].b)].k == ast.N_ARROW:
+        for member in types.members(c, pctx):
+          if types.ct4_at(c.ffi, c.htk, member) == types.TK_INDEXED:
+            pctx = bind.instantiate(&c, pctx, c.outer_map)
+            break
       var raw = check_expr(&c, c.t.value.nd[p].b, pctx)
       # (a generic function as the value, inside a generic call's inference: instantiated in the
       # property's contextual signature, instantiateTypeWithSingleGenericCallSignature)
@@ -8950,7 +8961,7 @@ fn template_ctx(var c: C, ctx: Int) -> Bool:
       for mi98_ in 0..types.nmem(c, b):
         let bm = types.mem(c, b, mi98_)
         let bk = types.ct4_at(c.ffi, c.htk, bm)
-        if bk == TK_STRING or bk == TK_STRLIT or bk == types.TK_TEMPLATE or bk == TK_UNKNOWN: return true
+        if bk == TK_STRING or bk == TK_STRLIT or bk == types.TK_TEMPLATE: return true
   return false
 
 # A template expression's template literal type (getTemplateLiteralType): string where a span
@@ -12764,6 +12775,11 @@ fn instantiate_call(var c: C, sg: Int, args: [Int], ctx0: Int) -> Int:
           # parameters come from the context alone; a call with arguments of its own to infer from
           # keeps the outer type parameters as they are, not modeled)
           var inner_sens = false
+          if ak2 == ast.N_OBJECT and i > 0:
+            for prop in kids(c, c.t.value.nd[skip_parens(c, args[i])].a):
+              if c.t.value.nd[prop].k != ast.N_PROPASSIGN: continue
+              let value = skip_parens(c, c.t.value.nd[prop].b)
+              if c.t.value.nd[value].k == ast.N_ARROW: inner_sens = true
           if ak2 == ast.N_CALL or ak2 == ast.N_NEW:
             let iargs = kids(c, c.t.value.nd[skip_parens(c, args[i])].c)
             inner_sens = iargs.len > 0
@@ -12958,6 +12974,12 @@ fn clear_ctx_params(var c: C, e: Int):
 
 fn rest_type_at(var c: C, sg: Int, i: Int) -> Int:
   let n = types.cl_len(c.ffi, c.hs_ptypes, sg)
+  if i >= n and sig_has_rest(c, sg):
+    let expanded = expand_tuple_rest(&c, sg)
+    if expanded >= 0 and expanded != sg: return rest_type_at(&c, expanded, i)
+    let rt = types.cl_at(c.ffi, c.hs_ptypes, sg, n - 1)
+    if rel.is_array_ref(&c, rt): return rt
+    return -1
   if i == n - 1 and types.cl_at(c.ffi, c.hs_pflags, sg, i) == 2: return types.cl_at(c.ffi, c.hs_ptypes, sg, i)
   let tup = types.new_obj(&c, OK_TUPLE, -1, -1)
   let to = types.ct4_at(c.ffi, c.hta, tup)
@@ -13023,6 +13045,7 @@ type Inf:
   contra: [[Int]]
   prio: [Int]
   top: [Bool]
+  matched_prio: Int = 1048576
 
 const P_NONE = 1048576
 const P_NAKED = 1
@@ -13913,6 +13936,7 @@ fn infer_in1(var c: C, p: Int, a: Int, var inf: Inf, contra: Bool, prio: Int, or
         inf.prio[i] = prio
         inf.top[i] = true
       if prio == inf.prio[i]:
+        if prio < inf.matched_prio: inf.matched_prio = prio
         if contra:
           if not types.has_int(inf.contra[i], a): inf.contra[i].push(a)
         elif not types.has_int(inf.cov[i], a):
@@ -14154,11 +14178,12 @@ fn infer_in2(var c: C, p: Int, a: Int, var inf: Inf, contra: Bool, prio: Int, or
         if ams0[j] == m:
           took[j] = true
           continue
-        var lens: [Int] = []
-        for i in 0..inf.tps.len: lens.push(inf.cov[i].len + inf.contra[i].len)
+        # Replacing a contextual candidate or matching a duplicate leaves the count unchanged.
+        let outer = inf.matched_prio
+        inf.matched_prio = P_NONE
         infer_in(&c, m, ams0[j], &inf, contra, prio, orig, &seen)
-        for i in 0..inf.tps.len:
-          if inf.cov[i].len + inf.contra[i].len > lens[i] and inf.prio[i] == prio: took[j] = true
+        if inf.matched_prio == prio: took[j] = true
+        if outer < inf.matched_prio: inf.matched_prio = outer
     if naked.len == 1:
       var rest: [Int] = []
       for j in 0..ams0.len:

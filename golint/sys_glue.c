@@ -47,3 +47,26 @@ int64_t gl_ncpu(void) {
   long n = sysconf(_SC_NPROCESSORS_ONLN);
   return n > 0 ? (int64_t)n : 1;
 }
+
+// Rename a complete, same-directory temporary file. Never truncate the
+// source on a short write or replace a symlink with an ordinary file.
+bool gl_replace(const vu_str *path, const vu_str *src) {
+  char *p = vu_cstr(path);
+  if (!p) return false;
+  struct stat st;
+  char tmp[PATH_MAX];
+  bool ok = false;
+  if (lstat(p, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
+      snprintf(tmp, sizeof tmp, "%s.XXXXXX", p) < (int)sizeof tmp) {
+    int fd = mkstemp(tmp);
+    if (fd >= 0) {
+      ok = write(fd, src->data, (size_t)src->len) == src->len &&
+           fchmod(fd, st.st_mode & 0777) == 0;
+      if (close(fd) != 0) ok = false;
+      if (ok) ok = rename(tmp, p) == 0;
+      if (!ok) unlink(tmp);
+    }
+  }
+  free(p);
+  return ok;
+}

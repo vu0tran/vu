@@ -9,10 +9,23 @@ import lmeta
 import rules
 import rmore
 import rmore3
+import rmore5
+import rmore6
+import rmore9
+import lglob
 import lmod
 import lconf
 import scope
 from rules import L, k, name_of, addn, text, is_global, id_is, parent
+
+type ForbiddenProp:
+  name: Str
+  pattern: Bool = false
+  tags: [Str] = []
+  patterns: [Str] = []
+  disallow: Bool = false
+  custom: Bool = false
+  message: Str = ""
 
 type C4:
   on: Bool
@@ -24,6 +37,25 @@ type C4:
   ae_done: Bool         # (symbol -> its declaring function or declarator)
   ae_decl: {Int: Int}
   pe_allowed: [Str] = []      # no-process-env: allowedVariables
+  ret_names: [Str] = []
+  ret_expressions: Bool = false
+  ret_typed: Bool = true
+  ret_const: Bool = true
+  ret_void: Bool = false
+  ret_nongeneric: Bool = false
+  ret_iife: Bool = false
+  ret_higher: Bool = true
+  ret_scanned: Bool = false
+  ret_functions: {Int: Bool} = {}
+  import_mode: Str = ""
+  component_props: [ForbiddenProp] = []
+  braces_props: Str = "never"
+  braces_children: Str = "never"
+  braces_elements: Str = "ignore"
+  fragment_element: Bool = false
+  bool_always: Bool = false
+  bool_exceptions: [Str] = []
+  bool_false: Bool = false
   fd_names: [Str] = []        # forbid-dom-props: each forbidden prop, its disallowedFor (\n-joined),
   fd_for: [Str] = []          # disallowedValues (\n-joined; has_vals false: any value) and message
   fd_vals: [Str] = []
@@ -35,7 +67,7 @@ fn new_c4() -> C4:
   return C4(false, false, {}, {}, {}, [], false, {})
 
 fn mine() -> [Int]:
-  return [lmeta.M_UNICORN_NO_INSTANCEOF_ARRAY, lmeta.M_NODE_NO_EXPORTS_ASSIGN, lmeta.M_ESLINT_NO_THROW_LITERAL, lmeta.M_ESLINT_NO_NEW_WRAPPERS, lmeta.M_UNICORN_PREFER_STRING_SLICE, lmeta.M_UNICORN_PREFER_DATE_NOW, lmeta.M_ESLINT_BLOCK_SCOPED_VAR, lmeta.M_OXC_NO_ASYNC_ENDPOINT_HANDLERS, lmeta.M_NODE_NO_PROCESS_ENV, lmeta.M_REACT_FORBID_DOM_PROPS, lmeta.M_REACT_NO_ARRAY_INDEX_KEY, lmeta.M_NEXTJS_NO_DUPLICATE_HEAD]
+  return [lmeta.M_TYPESCRIPT_EXPLICIT_FUNCTION_RETURN_TYPE, lmeta.M_REACT_JSX_CURLY_BRACE_PRESENCE, lmeta.M_REACT_FORBID_COMPONENT_PROPS, lmeta.M_IMPORT_CONSISTENT_TYPE_SPECIFIER_STYLE, lmeta.M_TYPESCRIPT_NO_IMPORT_TYPE_SIDE_EFFECTS, lmeta.M_REACT_JSX_BOOLEAN_VALUE, lmeta.M_REACT_JSX_FRAGMENTS, lmeta.M_UNICORN_NO_INSTANCEOF_ARRAY, lmeta.M_NODE_NO_EXPORTS_ASSIGN, lmeta.M_ESLINT_NO_THROW_LITERAL, lmeta.M_ESLINT_NO_NEW_WRAPPERS, lmeta.M_UNICORN_PREFER_STRING_SLICE, lmeta.M_UNICORN_PREFER_DATE_NOW, lmeta.M_ESLINT_BLOCK_SCOPED_VAR, lmeta.M_OXC_NO_ASYNC_ENDPOINT_HANDLERS, lmeta.M_NODE_NO_PROCESS_ENV, lmeta.M_REACT_FORBID_DOM_PROPS, lmeta.M_REACT_NO_ARRAY_INDEX_KEY, lmeta.M_NEXTJS_NO_DUPLICATE_HEAD]
 
 fn any_on(sev: [Int]) -> Bool:
   for m in mine():
@@ -52,6 +84,52 @@ fn setup(var l: L, sev: [Int], opts: [Str], var nk: [Bool]) -> Bool:
   if not any_on(sev): return false
   var c = new_c4()
   c.on = true
+  if sev[lmeta.M_TYPESCRIPT_EXPLICIT_FUNCTION_RETURN_TYPE] > 0:
+    want(&nk, [ast.N_FUNC, ast.N_FUNCEXPR, ast.N_ARROW, ast.N_METHOD, ast.N_GET])
+    var js = lconf.Json([], "", "")
+    let o = rmore.first_obj(opts[lmeta.M_TYPESCRIPT_EXPLICIT_FUNCTION_RETURN_TYPE], &js)
+    c.ret_names = rmore.ostrs(js, o, "allowedNames")
+    c.ret_expressions = rmore.obool(js, o, "allowExpressions", false)
+    c.ret_typed = rmore.obool(js, o, "allowTypedFunctionExpressions", true)
+    c.ret_const = rmore.obool(js, o, "allowDirectConstAssertionInArrowFunctions", true)
+    c.ret_void = rmore.obool(js, o, "allowConciseArrowFunctionExpressionsStartingWithVoid", false)
+    c.ret_nongeneric = rmore.obool(js, o, "allowFunctionsWithoutTypeParameters", false)
+    c.ret_iife = rmore.obool(js, o, "allowIIFEs", false)
+    c.ret_higher = rmore.obool(js, o, "allowHigherOrderFunctions", true)
+  if sev[lmeta.M_IMPORT_CONSISTENT_TYPE_SPECIFIER_STYLE] > 0 or sev[lmeta.M_TYPESCRIPT_NO_IMPORT_TYPE_SIDE_EFFECTS] > 0:
+    want(&nk, [ast.N_IMPORT])
+    c.import_mode = rule_mode(opts[lmeta.M_IMPORT_CONSISTENT_TYPE_SPECIFIER_STYLE])
+  if sev[lmeta.M_REACT_FORBID_COMPONENT_PROPS] > 0:
+    want(&nk, [ast.N_JSXELEM])
+    c.component_props = forbidden_props(opts[lmeta.M_REACT_FORBID_COMPONENT_PROPS])
+  if sev[lmeta.M_REACT_JSX_CURLY_BRACE_PRESENCE] > 0:
+    want(&nk, [ast.N_JSXELEM, ast.N_JSXATTR])
+    let raw = opts[lmeta.M_REACT_JSX_CURLY_BRACE_PRESENCE]
+    var js = lconf.Json([], "", "")
+    let o = rmore.first_obj(raw, &js)
+    if o >= 0:
+      c.braces_props = rmore.ostr(js, o, "props", "never")
+      c.braces_children = rmore.ostr(js, o, "children", "never")
+      c.braces_elements = rmore.ostr(js, o, "propElementValues", "ignore")
+    elif rule_mode(raw) != "":
+      c.braces_props = rule_mode(raw)
+      c.braces_children = c.braces_props + ""
+      c.braces_elements = c.braces_props + ""
+  if sev[lmeta.M_REACT_JSX_FRAGMENTS] > 0:
+    want(&nk, [ast.N_JSXELEM])
+    c.fragment_element = rule_mode(opts[lmeta.M_REACT_JSX_FRAGMENTS]) == "element"
+  if sev[lmeta.M_REACT_JSX_BOOLEAN_VALUE] > 0:
+    want(&nk, [ast.N_JSXATTR])
+    let raw = opts[lmeta.M_REACT_JSX_BOOLEAN_VALUE]
+    c.bool_always = rule_mode(raw) == "always"
+    if raw != "":
+      let js = lconf.parse_json(raw)
+      if js.err == "" and js.v[0].kids.len > 1:
+        let obj = js.v[0].kids[1]
+        var key = "always"
+        if c.bool_always: key = "never"
+        c.bool_exceptions = rmore.ostrs(js, obj, key)
+        c.bool_false = rmore.obool(js, obj, "assumeUndefinedIsFalse", false)
   if sev[lmeta.M_UNICORN_NO_INSTANCEOF_ARRAY] > 0: want(&nk, [ast.N_BINARY])
   if sev[lmeta.M_NODE_NO_EXPORTS_ASSIGN] > 0: want(&nk, [ast.N_BINARY])
   if sev[lmeta.M_ESLINT_NO_THROW_LITERAL] > 0: want(&nk, [ast.N_THROW])
@@ -138,6 +216,12 @@ fn node(var l: L, n: Int, kd: Int):
   elif kd == ast.N_VAR:
     if l.t.nd[n].f == 0 and on(l, lmeta.M_ESLINT_BLOCK_SCOPED_VAR): block_scoped_var(&l, n)
   if (kd == ast.N_PROPACCESS or kd == ast.N_ELEMACCESS) and on(l, lmeta.M_NODE_NO_PROCESS_ENV): process_env(&l, n)
+  if l.ts and on(l, lmeta.M_TYPESCRIPT_EXPLICIT_FUNCTION_RETURN_TYPE) and rmore5.is_fn_kind(kd): explicit_return(&l, n)
+  if kd == ast.N_IMPORT and l.ts and (on(l, lmeta.M_IMPORT_CONSISTENT_TYPE_SPECIFIER_STYLE) or on(l, lmeta.M_TYPESCRIPT_NO_IMPORT_TYPE_SIDE_EFFECTS)): type_import(&l, n)
+  if kd == ast.N_JSXELEM and l.jsx and on(l, lmeta.M_REACT_FORBID_COMPONENT_PROPS): component_props(&l, n)
+  if (kd == ast.N_JSXELEM or kd == ast.N_JSXATTR) and l.jsx and on(l, lmeta.M_REACT_JSX_CURLY_BRACE_PRESENCE): jsx_braces(&l, n)
+  if kd == ast.N_JSXATTR and l.jsx and on(l, lmeta.M_REACT_JSX_BOOLEAN_VALUE): boolean_attr(&l, n)
+  if kd == ast.N_JSXELEM and l.jsx and on(l, lmeta.M_REACT_JSX_FRAGMENTS): fragment_style(&l, n)
   if kd == ast.N_JSXELEM and l.jsx and on(l, lmeta.M_REACT_FORBID_DOM_PROPS) and l.mc.c4.fd_names.len > 0: forbid_dom_props(&l, n)
   if kd == ast.N_JSXELEM and on(l, lmeta.M_REACT_NO_ARRAY_INDEX_KEY): index_key_jsx(&l, n)
   if kd == ast.N_CALL and on(l, lmeta.M_REACT_NO_ARRAY_INDEX_KEY): index_key_clone(&l, n)
@@ -761,3 +845,272 @@ fn ae_function(var l: L, call: Int, endpoint: Str, rs: Int, re: Int, id_name: St
   if rs >= 0:
     rules.more(&l, rs, re, "and is registered here" + note, true)
     rules.primary_more(&l)
+
+fn rule_mode(raw: Str) -> Str:
+  if raw == "": return ""
+  let js = lconf.parse_json(raw)
+  if js.err != "" or js.v[0].kids.len == 0: return ""
+  let first = js.v[0].kids[0]
+  if js.v[first].k == lconf.J_STR: return js.v[first].s + ""
+  return rmore.ostr(js, first, "mode", "")
+
+fn type_import(var l: L, n: Int):
+  let specs = l.t.nd[n].d
+  if specs <= 0 or ast.count(l.t, specs) == 0: return
+  let src = name_of(l, l.t.nd[n].a)
+  let path = src.split("/")
+  let file = path[path.len - 1]
+  let decl = (file.endswith(".ts") and file.find(".d.") >= 0) or file.endswith(".d.cts") or file.endswith(".d.mts")
+  let style = on(l, lmeta.M_IMPORT_CONSISTENT_TYPE_SPECIFIER_STYLE)
+  let mode = l.mc.c4.import_mode + ""
+  let rule = "import(consistent-type-specifier-style)"
+  if (l.t.nd[n].f & ast.M_TYPEONLY) != 0:
+    if style and mode == "prefer-inline" and not decl:
+      addn(&l, n, rule, "Prefer using inline type specifiers instead of a top-level type-only import.", "Replace top‐level import type with an inline type specifier.")
+    return
+  var only = l.t.nd[n].b <= 0 and l.t.nd[n].c <= 0
+  for i in 0..ast.count(l.t, specs):
+    let sp = ast.item(l.t, specs, i)
+    if (l.t.nd[sp].f & ast.M_TYPEONLY) == 0:
+      only = false
+    elif style and decl:
+      addn(&l, sp, rule, "Type imports from declaration files must use top-level `import type` syntax.", "Replace inline type specifiers with a top-level import type statement.")
+    elif style and (mode == "" or mode == "prefer-top-level"):
+      addn(&l, sp, rule, "Prefer using a top-level type-only import instead of inline type specifiers.", "Replace inline type specifiers with a top‐level import type statement.")
+  if not only: return
+  if style and not decl and mode == "prefer-top-level-if-only-type-imports":
+    addn(&l, n, rule, "Prefer using a top-level type-only import instead of inline type specifiers when there are only type imports.", "Replace inline type specifiers with a top‐level import type statement.")
+  if on(l, lmeta.M_TYPESCRIPT_NO_IMPORT_TYPE_SIDE_EFFECTS):
+    addn(&l, n, "typescript(no-import-type-side-effects)", "TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.", "Convert this to a top-level type qualifier to properly remove the entire import.")
+
+fn boolean_attr(var l: L, n: Int):
+  let a = l.t.nd[n].a
+  let prop = name_of(l, a)
+  if prop.find(":") >= 0: return
+  let always = l.mc.c4.bool_always != (prop in l.mc.c4.bool_exceptions)
+  let v = l.t.nd[n].b
+  let end = l.t.nd[a].end
+  let rule = "react(jsx-boolean-value)"
+  if v <= 0 and always:
+    rules.addn_fix(&l, a, rule, "Value must be set for boolean attribute \"{prop}\"", "", end, end, "={{true}}")
+  if always or k(l, v) != ast.N_JSXEXPR: return
+  if l.t.nd[v].a <= 0: return
+  let value = k(l, rules.unparen(l, l.t.nd[v].a))
+  if value == ast.N_TRUE:
+    rules.add_fix(&l, end, rule, "Value must be omitted for boolean attribute \"{prop}\"", "", end, l.t.nd[n].end, "")
+  elif value == ast.N_FALSE and l.mc.c4.bool_false:
+    rules.addn_fix(&l, n, rule, "Value must be omitted for `false` attribute \"{prop}\"", "", l.t.nd[n].pos, l.t.nd[n].end, "")
+
+fn fragment_style(var l: L, n: Int):
+  let tag = l.t.nd[n].a
+  let rule = "react(jsx-fragments)"
+  if l.mc.c4.fragment_element:
+    if tag <= 0: addn(&l, n, rule, "Standard form for React fragments is preferred.", "Use `<React.Fragment></React.Fragment>` instead of `<></>`.")
+  elif tag > 0 and rmore9.uf_is_fragment_name(l, n) and l.t.nd[n].c > 0:
+    let attrs = l.t.nd[n].b
+    if attrs <= 0 or ast.count(l.t, attrs) == 0:
+      addn(&l, tag, rule, "Shorthand form for React fragments is preferred.", "Use `<></>` instead of `<React.Fragment></React.Fragment>`.")
+
+fn forbidden_props(raw: Str) -> [ForbiddenProp]:
+  var js = lconf.Json([], "", "")
+  let obj = rmore.first_obj(raw, &js)
+  var items = -1
+  if obj >= 0: items = lconf.get(js, obj, "forbid")
+  if items < 0 or js.v[items].kids.len == 0:
+    return [ForbiddenProp("className"), ForbiddenProp("style")]
+  var out: [ForbiddenProp] = []
+  for it in js.v[items].kids:
+    if js.v[it].k == lconf.J_STR:
+      out.push(ForbiddenProp(js.v[it].s + ""))
+      continue
+    var p = ForbiddenProp(rmore.ostr(js, it, "propName", ""))
+    p.pattern = lconf.get(js, it, "propNamePattern") >= 0
+    if p.pattern: p.name = rmore.ostr(js, it, "propNamePattern", "")
+    p.tags = rmore.ostrs(js, it, "disallowedFor")
+    p.patterns = rmore.ostrs(js, it, "disallowedForPatterns")
+    p.disallow = p.tags.len > 0 or p.patterns.len > 0
+    if not p.disallow:
+      p.tags = rmore.ostrs(js, it, "allowedFor")
+      p.patterns = rmore.ostrs(js, it, "allowedForPatterns")
+    p.custom = lconf.get(js, it, "message") >= 0
+    p.message = rmore.ostr(js, it, "message", "")
+    out.push(p)
+  return out
+
+fn component_props(var l: L, n: Int):
+  var tag = l.t.nd[n].a
+  if k(l, tag) == ast.N_EXPRTARGS: tag = l.t.nd[tag].a
+  if tag <= 0 or l.t.nd[tag].s < 0: return
+  let parts = name_of(l, tag).split(":")
+  let last = parts[parts.len - 1]
+  if last.len == 0 or last[0] < 'A' or last[0] > 'Z': return
+  let full = text(l, tag)
+  let attrs = l.t.nd[n].b
+  if attrs <= 0: return
+  for i in 0..ast.count(l.t, attrs):
+    let attr = ast.item(l.t, attrs, i)
+    if k(l, attr) != ast.N_JSXATTR: continue
+    let a = l.t.nd[attr].a
+    let names = name_of(l, a).split(":")
+    let prop = names[names.len - 1]
+    var forbidden = false
+    var msg = ""
+    for j in 0..l.mc.c4.component_props.len:
+      let p = l.mc.c4.component_props[j]
+      if p.pattern:
+        if not lglob.glob_match(p.name, prop): continue
+      elif p.name != prop: continue
+      var matched = full in p.tags
+      for pattern in p.patterns:
+        if lglob.glob_match(pattern, full): matched = true
+      if matched != p.disallow: break
+      forbidden = true
+      msg = "Prop \"{prop}\" is forbidden on Components"
+      if p.custom: msg = p.message + ""
+      break
+    if forbidden: addn(&l, a, "react(forbid-component-props)", msg, "")
+
+fn without_entities(s: Str) -> Str:
+  var start = 0
+  var out = ""
+  for i in 0..s.len:
+    if s[i] != '&': continue
+    var j = i + 1
+    while j < s.len:
+      let b = s[j]
+      if not ((b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '#'): break
+      j += 1
+    if j > i + 1 and j < s.len and s[j] == ';':
+      out = out + s[start..i]
+      start = j + 1
+  return out + s[start..s.len]
+
+fn needs_jsx_escape(s: Str, prop: Bool, template: Bool) -> Bool:
+  if s != "" and s.strip() == "": return true
+  if s.find("&") >= 0 and without_entities(s) != s: return true
+  for marker in ["\n", "\r", "\\n", "\\r", "\\u", "/*", "*/"]:
+    if s.find(marker) >= 0: return true
+  let single = s.find("'") >= 0
+  let double = s.find("\"") >= 0
+  if prop: return single and double
+  if template and (single or double): return true
+  if s.strip() != s: return true
+  for marker in ["<", ">", "{{", "}}", "\\"]:
+    if s.find(marker) >= 0: return true
+  return false
+
+fn brace_value(var l: L, n: Int, prop: Bool):
+  let rule = "react(jsx-curly-brace-presence)"
+  var mode = l.mc.c4.braces_children + ""
+  if prop: mode = l.mc.c4.braces_props + ""
+  let kind = k(l, n)
+  if kind != ast.N_JSXEXPR:
+    if prop and kind == ast.N_JSXELEM: mode = l.mc.c4.braces_elements + ""
+    elif kind != ast.N_STR and kind != ast.N_JSXTEXT: return
+    if mode != "always": return
+    if kind == ast.N_JSXTEXT and without_entities(text(l, n)).strip() == "": return
+    addn(&l, n, rule, "Curly braces are required here.", "Wrap this value in curly braces")
+    return
+  let inner = l.t.nd[n].a
+  if inner <= 0 or rules.has_comment(l, l.t.nd[n].pos, l.t.nd[n].end): return
+  let ik = k(l, inner)
+  if ik == ast.N_JSXELEM:
+    if prop:
+      if l.t.nd[inner].a <= 0 or l.t.nd[inner].c > 0: return
+      mode = l.mc.c4.braces_elements + ""
+  elif ik == ast.N_STR or ik == ast.N_NOSUBTEMPL:
+    let raw = text(l, inner)
+    if raw.len < 2 or needs_jsx_escape(raw[1..raw.len - 1], prop, ik == ast.N_NOSUBTEMPL): return
+  else: return
+  if mode == "never": addn(&l, inner, rule, "Curly braces are unnecessary here.", "")
+
+fn jsx_braces(var l: L, n: Int):
+  if k(l, n) == ast.N_JSXATTR:
+    let value = l.t.nd[n].b
+    if value > 0: brace_value(&l, value, true)
+    return
+  let kids = rmore9.uf_children(l, n)
+  for i in 0..kids.len:
+    if k(l, kids[i]) == ast.N_JSXEXPR:
+      if i > 0 and k(l, kids[i - 1]) == ast.N_JSXEXPR: continue
+      if i + 1 < kids.len and k(l, kids[i + 1]) == ast.N_JSXEXPR: continue
+    brace_value(&l, kids[i], false)
+
+fn signature_node(l: L, n: Int) -> Int:
+  if k(l, n) in [ast.N_METHOD, ast.N_GET, ast.N_SET, ast.N_CTOR]: return l.t.nd[n].b
+  return n
+
+fn outer_parent(var l: L, n: Int) -> Int:
+  var p = parent(&l, n)
+  while k(l, p) == ast.N_PAREN: p = parent(&l, p)
+  return p
+
+fn returns_function(var l: L, n: Int, body: Int) -> Bool:
+  if k(l, body) != ast.N_BLOCK: return k(l, rules.inner_expr(l, body)) in [ast.N_ARROW, ast.N_FUNCEXPR]
+  if not l.mc.c4.ret_scanned:
+    l.mc.c4.ret_scanned = true
+    for x in 1..l.t.nd.len:
+      if k(l, x) != ast.N_RETURN: continue
+      var owner = parent(&l, x)
+      while owner > 0 and not rmore5.is_fn_kind(k(l, owner)): owner = parent(&l, owner)
+      if owner <= 0: continue
+      var expr = l.t.nd[x].a
+      if expr > 0: expr = rules.inner_expr(l, expr)
+      let fun = k(l, expr) in [ast.N_ARROW, ast.N_FUNCEXPR]
+      l.mc.c4.ret_functions[owner] = fun and l.mc.c4.ret_functions.get(owner, true)
+  return l.mc.c4.ret_functions.get(n, false)
+
+fn typed_return_parent(var l: L, n: Int, p: Int) -> Bool:
+  let kd = k(l, p)
+  if kd in [ast.N_AS, ast.N_JSXEXPR, ast.N_JSXSPREAD]: return true
+  if kd in [ast.N_DECL, ast.N_PROP, ast.N_PARAM]: return l.t.nd[p].b > 0
+  if kd == ast.N_CALL: return rules.unparen(l, l.t.nd[p].a) != n
+  var obj = p
+  if kd == ast.N_PROPASSIGN: obj = parent(&l, p)
+  if k(l, obj) != ast.N_OBJECT: return false
+  let up = outer_parent(&l, obj)
+  return typed_return_parent(&l, obj, up)
+
+fn typed_return_ancestor(var l: L, p: Int) -> Bool:
+  var x = p
+  while x > 0:
+    let kd = k(l, x)
+    if kd == ast.N_DECL or kd == ast.N_PROP: return l.t.nd[x].b > 0
+    if kd == ast.N_EXPRSTMT and k(l, l.t.nd[x].a) != ast.N_ARROW: return false
+    if rmore5.is_fn_kind(kd):
+      let sg = signature_node(l, x)
+      if sg > 0 and l.t.nd[sg].c > 0: return true
+    x = parent(&l, x)
+  return false
+
+fn explicit_return(var l: L, n: Int):
+  let kd = k(l, n)
+  if kd == ast.N_CTOR or kd == ast.N_SET: return
+  let sg = signature_node(l, n)
+  let body = rmore6.fn_body(l, n)
+  if body <= 0 or sg <= 0 or l.t.nd[sg].c > 0: return
+  if l.mc.c4.ret_nongeneric and l.t.nd[sg].a <= 0: return
+  let p = outer_parent(&l, n)
+  let pk = k(l, p)
+  if l.mc.c4.ret_iife and pk == ast.N_CALL and rules.unparen(l, l.t.nd[p].a) == n: return
+  var key = -1
+  var name = ""
+  if (kd == ast.N_FUNC or kd == ast.N_FUNCEXPR) and l.t.nd[n].s >= 0: name = name_of(l, n)
+  if kd == ast.N_METHOD or kd == ast.N_GET: key = l.t.nd[n].a
+  elif pk in [ast.N_DECL, ast.N_PROP, ast.N_PROPASSIGN]: key = l.t.nd[p].a
+  if name == "" and k(l, key) == ast.N_ID: name = name_of(l, key)
+  if name != "" and name in l.mc.c4.ret_names: return
+  if kd == ast.N_ARROW:
+    if l.mc.c4.ret_void and k(l, body) == ast.N_VOIDEXPR: return
+    var expr = body
+    while k(l, expr) == ast.N_SATISFIES: expr = l.t.nd[expr].a
+    if l.mc.c4.ret_const and k(l, expr) == ast.N_AS and text(l, l.t.nd[expr].b) == "const": return
+  if kd != ast.N_FUNC and l.mc.c4.ret_typed:
+    if pk == ast.N_NEW or typed_return_parent(&l, n, p) or typed_return_ancestor(&l, p): return
+    let method = (kd == ast.N_METHOD or kd == ast.N_GET) and pk != ast.N_OBJECT
+    let immediate = parent(&l, n)
+    if l.mc.c4.ret_expressions and not method and not (k(l, immediate) in [ast.N_DECL, ast.N_PROP, ast.N_EXPORTDEFAULT]): return
+  if l.mc.c4.ret_higher and returns_function(&l, n, body): return
+  var start = l.t.nd[n].pos
+  if pk == ast.N_PROP or pk == ast.N_PROPASSIGN: start = l.t.nd[p].pos
+  rules.add(&l, start, "typescript(explicit-function-return-type)", "Missing return type on function.", "Require explicit return types on functions and class methods.")

@@ -40,9 +40,57 @@ fn name_and_kind(var g: tc.Prog, fs: Fs, pi: Int, p: P, call: Int) -> NK:
       if full == "fmt.Errorf": pk = K_ERRORF
       elif g.oname[o2].endswith("f"): pk = K_PRINTF
       else: pk = K_PRINT
+    elif g.opkg[o2] >= 0 and g.opkg[o2] != pi:
+      pk = imported_kind(&g, fs, o2, full)
     g.pkinds[o2] = pk
   if pk >= 0: return NK(pk, o2)
   return NK(p.kinds.get(o2, 0), o2)
+
+# Imported declarations omit bodies. Resolve forwarding facts only when a
+# caller actually uses a variadic function in the main module.
+fn imported_kind(var g: tc.Prog, fs: Fs, obj: Int, full: Str) -> Int:
+  let dep = g.opkg[obj]
+  let dpi = g.pk[dep].dpi
+  if dpi < 0 or g.pk[dep].std or g.mod_path == "": return -1
+  let path = g.pk[dep].path + ""
+  if path != g.mod_path and not path.startswith(g.mod_path + "/"): return -1
+  if path in g.print_packages: return g.print_wrappers.get(full, -1)
+  let ft = tc.obj_type(&g, fs, obj)
+  if not tc.is_variadic(g, ft): return -1
+  let params = tc.tlist(g, g.ta[ft])
+  if params.len == 0: return -1
+  let last = params[params.len - 1]
+  if g.tk[last] != tc.TY_SLICE or not empty_iface(&g, fs, g.ta[last]): return -1
+  let files = g.dps[dpi].share()
+  var sources: [Str] = []
+  for i in 0..tc.nfiles(files.value):
+    var src = tc.src_of(files.value, i)
+    if src == "" and i < files.value.paths.len:
+      src = fs.read(files.value.paths[i]) else ""
+    if src == "":
+      eprint("vgolint: cannot load printf wrapper source for " + path)
+      exit(3)
+    sources.push(src)
+  var child = tc.new_prog(g.goroot, g.modcache)
+  child.dsrc = g.dsrc.share()
+  child.dast = g.dast.share()
+  for tag in g.tags: child.tags.push(tag + "")
+  tc.read_gomod(fs, &child, g.mod_dir)
+  let pi = tc.add_target(&child, fs, path, g.pk[dep].dir, sources)
+  var roots: [Int] = []
+  for root in child.pk[pi].roots: roots.push(root)
+  g.print_packages[path] = true
+  swap(&child.print_packages, &g.print_packages)
+  swap(&child.print_wrappers, &g.print_wrappers)
+  var wrappers = P({}, [])
+  find_wrappers(&child, fs, pi, &wrappers, roots)
+  for o, kind in wrappers.kinds:
+    if o < 0: continue
+    let name = errcheck.full_name(&child, fs, o)
+    child.print_wrappers[name] = kind
+  swap(&child.print_packages, &g.print_packages)
+  swap(&child.print_wrappers, &g.print_wrappers)
+  return g.print_wrappers.get(full, -1)
 
 fn empty_iface(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
   if t <= 0: return false
