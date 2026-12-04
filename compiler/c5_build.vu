@@ -3610,6 +3610,7 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   fs.write(pdir + "/head.h", head) else 0
   var objs: [Str] = []
   var jobs = 0
+  var job_size: [Int] = []   # (each job's C, in bytes, by job number: the biggest start first)
   # (the header and options, hashed once; with a glue header, which every part includes, its text)
   var hglue = ""
   if head.find(".h\"\n", 0) >= 0: hglue = glue
@@ -3653,10 +3654,20 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
     if i > 0 and pch != "": cmd += "-DVU_PART -include-pch " + shq(pch) + " "
     cmd += "-c " + shq(c) + " -o " + shq(tmp) + " && mv " + shq(tmp) + " " + shq(obj)
     fs.write(pdir + "/job{i}.sh", cmd + "\n") else 0
+    job_size.push(src.len * 1000000 + i)
     jobs += 1
   var rc = 0
   if jobs > 0:
-    rc = os.run(["sh", "-c", "find \"$0\" -name 'job*.sh' -print0 | xargs -0 -P {max(ncpu, 1)} -n 1 sh", pdir]) else 127
+    # (the biggest parts first: a big part started last, after the pool had drained the small ones, was
+    # alone at the end, as vlint's 26,000-line part was 14 s into a 23 s build)
+    job_size.sort()
+    var list = ""
+    var k2 = job_size.len - 1
+    while k2 >= 0:
+      list += pdir + "/job{job_size[k2] % 1000000}.sh\n"
+      k2 -= 1
+    fs.write(pdir + "/order", list) else 0
+    rc = os.run(["sh", "-c", "xargs -P {max(ncpu, 1)} -n 1 sh < \"$0/order\"", pdir]) else 127
   if rc == 0:
     var link = copy_strs(cflags)
     for o in objs: link.push(o)

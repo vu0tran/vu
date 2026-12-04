@@ -26,10 +26,13 @@ fn lit(text: Str) -> Str throws:
   out += text[start..text.len]
   return out
 
-# Vu statements appending text to `s`, one source line per statement, with each @@HOLE@@ of holes
-# (pairs: the marker's name, the variable) as an interpolation.
+# Vu statements appending text to `s`, with each @@HOLE@@ of holes (pairs: the marker's name, the
+# variable) as an interpolation. Lines are joined into statements of about 32 KB: one statement a
+# line made functions of 15,000 statements, which the C compiler took 14-18 s to optimize (the
+# critical path of a cold build of vuc).
 fn body(text: Str, holes: [Str]) -> Str throws:
   var out = ""
+  var cur = ""
   var start = 0
   var i = 0
   while i <= text.len:
@@ -42,9 +45,13 @@ fn body(text: Str, holes: [Str]) -> Str throws:
         while k < holes.len:
           v = replace_all(v, "@@" + holes[k] + "@@", "{{" + holes[k + 1] + "}}")
           k += 2
-        out += "  s += \"" + v + "\"\n"
+        cur += v
+        if cur.len >= 32000:
+          out += "  s += \"" + cur + "\"\n"
+          cur = ""
       start = i + 1
     i += 1
+  if cur != "": out += "  s += \"" + cur + "\"\n"
   return out
 
 fn replace_all(s: Str, old: Str, new_text: Str) -> Str:

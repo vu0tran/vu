@@ -7345,3 +7345,26 @@ instead of searching every body for the mark.
   few of their functions return boxed values.
 - The generated C is byte for byte the same as before on the compiler, vlint and the seven
   benchmark examples (binarytrees, fannkuch, json, mandelbrot, nbody, nsieve, spectralnorm).
+
+## Building the compiler three times as fast (branch compile-speed)
+
+A cold release build of `compiler/vuc.vu` took 22.9 s on the M1 Max (85 s of CPU) though its parts
+took under 6 s each, except two: 17.7 s and 14.0 s. They held the runtime's text, which
+tools/gen_runtime.vu wrote as one `s += "..."` statement a line: `rt_runtime` was a function of 15,830
+lines of C, `rt_norm` 13,030, and the C compiler's inliner and back end grow faster than a function's
+size. The generator now joins lines into statements of about 32 KB (the text is the same, byte for
+byte; the C of json, nbody and vtsc compiled by both compilers is identical).
+
+- The compiler's own cold release build: 22.9 s to 7.6 s (85 s to 51 s of CPU); its C 283,600 lines
+  to 214,500. `compiler/build.sh`: 91 s to 51 s.
+- A split build now starts its parts biggest first (vlint's 26,000-line part, with a 16,750-line
+  function, had been started 14.5 s into the build): vlint's cold build 26.4-26.8 s to 25.6-25.9 s
+  with the same C. Small; programs whose time is spread over many parts don't change.
+- tests/run_split.sh: the rebuild check compares the C compiler's share (each time less the unchanged
+  rebuild's), since a quick build of the compiler is now 2.8 s, a third of it the front end.
+
+Measured and not changed: `-O2` for release builds compiles the compiler with 10% less CPU and runs it
+the same (3.74 G instructions checking itself), but saves vlint only 7%; `-O1` saves 26% and costs 9%
+more instructions. The precompiled header costs a part 0.05 s. Since the compiler of November 29,
+vlint's C grew from 897,000 lines of functions to 1,057,000 (and its build from 153 s of CPU to 194 s);
+`VU_NL=0` takes back 4% of that, `VU_NO_VERSIONING=1` 5%: the rest is spread, not found here.
