@@ -116,6 +116,107 @@ def golint(d, reference):
         if forward:
             assert "wrong type string" in result.stdout
 
+    (d / ".golangci.yml").write_text("""version: "2"
+linters:
+  default: none
+  enable: [staticcheck, govet, misspell]
+  settings:
+    staticcheck:
+      checks: [SA4017, SA4018, SA4023, SA5012, S1002]
+""")
+    inner.write_text("""package inner
+import "strings"
+func Double(x int) int { return x*2 }
+func Stop() { panic("stop") }
+func Pairs(xs ...string) *strings.Replacer { return strings.NewReplacer(xs...) }
+func Box(x int) any { if x>0 { return &x }; return (*int)(nil) }
+""")
+    app = d / "app" / "main.go"
+    app.write_text("""package app
+import ("example.org/check/inner"; "context")
+func Check(x int, xs []int) bool {
+  inner.Double(x)
+  xs[inner.Double(x)] = xs[inner.Double(x)]
+  inner.Pairs("key")
+  return inner.Box(x) == nil
+}
+func Done(flag bool) {
+  _, cancel := context.WithCancel(context.Background())
+  if flag { inner.Stop(); return }
+  cancel()
+}
+""")
+    cache = d / "cache"
+    for corrupt in (False, True):
+        if corrupt:
+            entries = list((cache / "vgolint").glob("p*"))
+            assert entries
+            for entry in entries:
+                entry.write_bytes(entry.read_bytes().split(b"\n", 2)[0] + b"\n")
+        result = run(d, "vgolint", "run", "./app", status=1, XDG_CACHE_HOME=str(cache))
+        for code in ("SA4017", "SA4018", "SA5012", "SA4023"):
+            assert code in result.stdout, result.stdout
+        assert "lostcancel" not in result.stdout, result.stdout
+
+    inner.write_text(inner.read_text().replace('panic("stop")', 'println("back")')
+                     .replace("return (*int)(nil)", "return nil")
+                     .replace("return x*2", "println(x); return x*2")
+                     .replace("strings.NewReplacer(xs...)", "strings.NewReplacer()"))
+    result = run(d, "vgolint", "run", "./app", status=1, XDG_CACHE_HOME=str(cache))
+    assert "lostcancel" in result.stdout and "staticcheck" not in result.stdout, result.stdout
+
+    app.write_text("""package app
+// Check recieves teh input.
+func Check(b bool) bool { return b == true }
+//nolint:staticcheck
+func Suppressed(b bool) bool { return b == false }
+""")
+    for _ in range(2):
+        run(d, "vgolint", "run", "--fix", "./app")
+        assert "receives the input" in app.read_text()
+        assert "== true" not in app.read_text() and "== false" in app.read_text()
+
+    (d / ".golangci.yml").write_text("""version: "2"
+linters:
+  default: none
+  enable: [staticcheck]
+  settings:
+    staticcheck:
+      checks: [S1025, ST1017, QF1003, QF1004, QF1008, S1001, S1005, SA1006]
+""")
+    app.write_text("""package app
+import ("fmt"; "time"; "strings")
+type Clock struct { time.Time }
+func ClockZero(x Clock) bool { return x.Time.IsZero() }
+func Show(x time.Duration) string { return fmt.Sprintf("%s", x) }
+func Compare(x string) bool { return "yes" == x }
+func Change(s string) string { return strings.Replace(s, "-", "/", -1) }
+func Clone(xs []string) []string {
+  out := make([]string, len(xs))
+  for i, v := range xs { out[i] = v }
+  return out
+}
+func Size(x int) int {
+  if x == 1 { return 4 } else if x == 2 { return 6 }
+  return 0
+}
+""")
+    printer = app.with_name("print.go")
+    printer.write_text('package app\nimport "fmt"\nfunc Print(s string) { fmt.Printf(s) }')
+    run(d, "vgolint", "run", "--fix", "./app")
+    for expected in ("x.IsZero()", "x.String()", 'x == "yes"', "strings.ReplaceAll", "switch x", "copy(out, xs)"):
+        assert expected in app.read_text(), app.read_text()
+    assert '"fmt"' not in app.read_text() and "fmt.Print(s)" in printer.read_text()
+
+    (d / "go.mod").write_text("module example.org/check\ngo 1.24\n")
+    config = d / ".golangci.yml"
+    for linters, expected in [("govet", 'fmt.Printf("%s", s)'), ("govet, staticcheck", "fmt.Print(s)")]:
+        config.write_text(f'version: "2"\nlinters:\n  default: none\n  enable: [{linters}]\n'
+                          '  settings:\n    staticcheck:\n      checks: [SA1006]\n')
+        printer.write_text('package app\nimport "fmt"\nfunc Print(s string) { fmt.Printf(s) }')
+        run(d, "vgolint", "run", "--fix", "./app")
+        assert expected in printer.read_text(), printer.read_text()
+
 
 def lint(d, reference):
     (d / ".oxlintrc.json").write_text(json.dumps({

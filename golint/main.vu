@@ -269,15 +269,58 @@ fn rewrite_rules(c: cfg.Cfg) -> [gofmt.Rule]:
     for it in c.d.kids[rr]: rules.push(gofmt.Rule(doc.str_of(c.d, doc.get(c.d, it, "pattern"), ""), doc.str_of(c.d, doc.get(c.d, it, "replacement"), "")))
   return rules
 
-# Apply only formatters that survived the exclusion and nolint filters. A
+type Edit:
+  start: Int
+  end: Int
+  after: Str
+
+# Native analyzer suggestions replace one contiguous source range.
+fn suggestion(issue: proc.Iss) -> Edit throws:
+  let d = doc.parse_json("{{" + issue.fix[1..issue.fix.len] + "}}")
+  let fixes = doc.get(d, d.root, "SuggestedFixes")
+  if fixes < 0 or d.kids[fixes].len != 1: fail "invalid suggested fix"
+  let edits = doc.get(d, d.kids[fixes][0], "TextEdits")
+  if edits < 0 or d.kids[edits].len != 1: fail "invalid suggested edits"
+  let ed = d.kids[edits][0]
+  let start = doc.int_of(d, doc.get(d, ed, "Pos"), -1)
+  let end = doc.int_of(d, doc.get(d, ed, "End"), -1)
+  if start < 0 or end < start: fail "invalid suggested range"
+  let text = b64decode(doc.str_of(d, doc.get(d, ed, "NewText"), ""))?
+  return Edit(start, end, text)
+
+fn edited_source(src: Str, var edits: [Edit]) -> Str throws:
+  edits.sort(key: fn(e) => e.start)
+  var pos = 0
+  var result = ""
+  var last_start = -1
+  for e in edits:
+    if e.start < pos or e.start == last_start: continue
+    last_start = e.start
+    if e.end > src.len: fail "invalid suggested range"
+    result += src[pos..e.start] + e.after
+    pos = e.end
+  return result + src[pos..src.len]
+
+# Apply only suggestions that survived the exclusion and nolint filters. A
 # file can occur in both the package and its test variant.
-fn fix_formatted(fs: Fs, os: Os, ffi: Ffi, c: cfg.Cfg, issues: [proc.Iss], package_args: [Str]) -> Bool throws:
+fn apply_fixes(fs: Fs, os: Os, ffi: Ffi, c: cfg.Cfg, issues: [proc.Iss], package_args: [Str]) -> Bool throws:
+  var check_fmt: {Str: Bool} = {}
+  var hashes: {Str: Str} = {}
+  var edits: {Str: [Edit]} = {}
   var formatters: {Str: Int} = {}
   for issue in issues:
     var bit = 0
     if issue.linter == "gofmt": bit = 1
     elif issue.linter == "goimports": bit = 2
+    elif issue.fix != "" and issue.linter in ["govet", "misspell", "staticcheck"]:
+      if issue.msg.startswith("S1025:"): check_fmt[issue.path] = true
+      let edit = suggestion(issue)?
+      if not (issue.path in edits): edits[issue.path] = []
+      edits[issue.path].push(edit)
     else: continue
+    if issue.source_hash == "": fail "missing source hash for fix"
+    if issue.path in hashes and hashes[issue.path] != issue.source_hash: fail "source changed during lint"
+    hashes[issue.path] = issue.source_hash + ""
     formatters[issue.path] = formatters.get(issue.path, 0) | bit
   let rules = rewrite_rules(c)
   let gs = cfg.lsettings(c, "gofmt")
@@ -293,23 +336,32 @@ fn fix_formatted(fs: Fs, os: Os, ffi: Ffi, c: cfg.Cfg, issues: [proc.Iss], packa
     for line in packages.split("\n"):
       let pair = line.split(" ")
       if pair.len == 2: names[pair[0]] = pair[1] + ""
+    if names.len == 0: fail "go list returned no import names"
     break
-  var changed = false
+  var replacements: {Str: Str} = {}
   for path, mask in formatters:
     let src = fs.read(path)?
+    if sha256(src).hex() != hashes[path]: fail path + ": changed during lint"
     var text = src + ""
+    if path in edits: text = edited_source(src, &edits[path])?
+    if path in check_fmt: text = goimports.drop_unused_fmt(text)?
     var err = ""
+    if mask == 0:
+      text = gofmt.format(text, false, [], &err)
+      if err != "": fail path + ": " + err
     if (mask & 1) != 0:
       text = gofmt.format(text, simplify, rules, &err)
       if err != "": fail path + ": " + err
     if (mask & 2) != 0:
       text = goimports.process(text, local, names, &err)
       if err != "": fail path + ": " + err
-    if text == src: continue
-    if fs.read(path)? != src: fail path + ": changed during formatting"
+    if text != src: replacements[path] = text
+  # Parse and format every proposed change before replacing any file.
+  for path, text in replacements:
+    let current = fs.read(path)?
+    if sha256(current).hex() != hashes[path]: fail path + ": changed during formatting"
     if not gl_replace(ffi, path, text): fail path + ": could not replace file"
-    changed = true
-  return changed
+  return replacements.len > 0
 
 # gofmt's issues for the package's files (not the generated ones whose issues are dropped anyway)
 fn gofmt_issues(c: cfg.Cfg, p: pkg.Pkg, var issues: [pkg.Issue]):
@@ -570,7 +622,7 @@ fn stream_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, shc: Shared[cfg.Cfg], own dirs
   let nd = dirs0.len
   var jobs = o.jobs
   if jobs == 0: jobs = c.concurrency
-  if jobs == 0: jobs = cpu_count(fs, ffi)
+  if jobs == 0: jobs = cpu_count(fs, os, ffi)
   if jobs > nd: jobs = nd
   if jobs < 1: jobs = 1
   var wt: [Int] = []
@@ -830,6 +882,11 @@ fn read_counts(l: Str, var c: proc.Counts) -> Bool:
   return true
 
 # Two 32-bit FNV-style lanes over s (four bytes at a time), then its length.
+fn cache_digest(text: Str) -> Str:
+  var h = [2166136261, 84696351]
+  hash_feed(&h, text)
+  return hex8(h[0]) + hex8(h[1])
+
 fn hash_feed(var h: [Int], s: Str):
   var a = h[0]
   var b = h[1]
@@ -861,12 +918,21 @@ fn hex8(x: Int) -> Str:
     i -= 1
   return s
 
-fn cpu_count(fs: Fs, ffi: Ffi) -> Int:
+fn cpu_count(fs: Fs, os: Os, ffi: Ffi) -> Int:
+  let maxprocs = int(os.env("GOMAXPROCS")) else 0
+  if maxprocs > 0: return maxprocs
   let info = fs.read("/proc/cpuinfo") else ""
   var n = 0
   for l in info.split("\n"):
     if l.startswith("processor"): n += 1
-  if n < 1: return gl_ncpu(ffi)
+  if n < 1: n = gl_ncpu(ffi)
+  let limits = (fs.read("/sys/fs/cgroup/cpu.max") else "").split()
+  if limits.len == 2:
+    let quota = int(limits[0]) else 0
+    let period = int(limits[1]) else 0
+    if quota > 0 and period > 0:
+      let cpus = (quota + period - 1) / period
+      if cpus < n: return cpus
   return n
 
 # The package clause's name, read with the scanner.
@@ -1398,17 +1464,11 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   package_args.push("--")
   if o.args.len == 0: package_args.push("./...")
   for pattern in o.args: package_args.push(pattern + "")
-  var load_cmd = ["go", "list", "-export", "-f", "{{{{\"\"}}}}"]
-  for arg in package_args: load_cmd.push(arg + "")
-  if strict:
-    # The native front end can analyze invalid packages. Ask the compiler
-    # for export data, including test variants, before accepting cached issues.
-    let status = os.run(load_cmd)?
-    if status != 0: exit(status)
   # (the build context, as golangci-lint's loader gets it from the go command: GOOS, GOARCH, cgo, the
   # tool tags (GOEXPERIMENT's, on by default or not, and the GOARCH level) and the release tags; the
   # environment's GOOS and friends override as they do for go)
   let bc = (os.output(["go", "list", "-e", "-f", "{{{{context.GOOS}}}} {{{{context.GOARCH}}}} {{{{context.CgoEnabled}}}} {{{{join context.ToolTags \",\"}}}} {{{{join context.ReleaseTags \",\"}}}}", "runtime"]) else "").strip().split(" ")
+  if strict and bc.len < 5: fail "go list did not return a build context"
   if bc.len >= 5 and bc[0].len > 0:
     c.build_tags.push("@goos=" + bc[0])
     c.build_tags.push("@goarch=" + bc[1])
@@ -1425,14 +1485,19 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     if gmax > 0: c.build_tags.push("@gover={gmax}")
   let shc = share(c)
   if fix:
-    # A successful rewrite returns for a fresh pass at the new line positions.
-    run_lint(fs, os, ffi, o, shc.share(), package_args)?
-    if strict:
-      let status = os.run(load_cmd)?
-      if status != 0: exit(status)
-  run_lint(fs, os, ffi, o, shc, [])?
+    # A successful rewrite returns for a fresh compiler and lint pass.
+    run_lint(fs, os, ffi, o, shc.share(), package_args, strict, true)?
+  run_lint(fs, os, ffi, o, shc, package_args, strict, false)?
 
-fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], fix_args: [Str]) throws:
+fn compile_packages(os: Os, own args: [Str], own result: Chan[Int]):
+  let status = os.run(args) else 3
+  result.send(status)
+
+fn require_compiled(result: Chan[Int]) throws:
+  let status = result.recv()?
+  if status != 0: exit(status)
+
+fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package_args: [Str], strict: Bool, fix: Bool) throws:
   let c = shc.value
   # (VGOLINT_T=1: each phase's time on stderr, and each package that takes over 0.3 s)
   let tm = os.env("VGOLINT_T") == "1"
@@ -1482,6 +1547,13 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], fix_arg
   let diff = c.new or c.new_from_rev.len > 0 or c.new_from_merge_base.len > 0 or c.new_from_patch.len > 0
   var ch = proc.Changed([], [])
   if diff: ch = git_changes(os, c, fs)
+  # Overlap compiler validation with dependency hashing and cache reads.
+  # Wait before running analyzers, accepting cached results or editing files.
+  let compiled: Chan[Int] = chan(1)
+  if strict:
+    var cmd = ["go", "list", "-export", "-f", "{{{{\"\"}}}}"]
+    for arg in package_args: cmd.push(arg + "")
+    spawn compile_packages(os, cmd, compiled)
   var use_cache = not o.no_cache and not diff
   var h = [2166136261, 84696351]
   var rmods: [Str] = []
@@ -1577,6 +1649,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], fix_arg
   let dast: Memo[Str, tc.DepFile] = memo()
   let rxc: Memo[Str, rx.Rx] = memo()
   let keep: Chan[tc.Prog] = chan(1024)
+  if stream and strict: require_compiled(compiled)?
   if stream: stream_lint(fs, os, ffi, o, shc, dirs, modpath, goroot, modcache, ch, diff, tm, t0, mf, dsrc, dast, rxc, keep, &results, &perrs, &tot)?
   else:
     var specs: [Spec] = []
@@ -1674,26 +1747,29 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], fix_arg
           var t = ""
           swap(&t, &ct[q][x])
           ctext.push(t)
+    if strict: require_compiled(compiled)?
     for k in 0..n:
       var hit = false
       if use_cache:
         let text = ctext[k]
-        if text.startswith("vgolint3\n"):
-          let lines = text[9..text.len].split("\n")
+        if text.len >= 17 and text[16] == '\n' and text[0..16] == cache_digest(text[17..text.len]):
+          let lines = text[17..text.len].split("\n")
           if lines.len > 0:
             var cnt = proc.new_counts(c)
             if read_counts(lines[0], &cnt):
               hit = true
               for li in 1..lines.len:
-                if lines[li].len == 0: continue
-                let is = proc.from_record(lines[li]) else continue
-                results[k].push(is)
-              add_counts(&tot, cnt)
+                let record = proc.from_record(lines[li]) else break
+                results[k].push(record)
+              if results[k].len != lines.len - 1:
+                hit = false
+                results[k] = []
+              else: add_counts(&tot, cnt)
       if not hit: pending.push(k)
     if pending.len > 0:
       var jobs = o.jobs
       if jobs == 0: jobs = c.concurrency
-      if jobs == 0: jobs = cpu_count(fs, ffi)
+      if jobs == 0: jobs = cpu_count(fs, os, ffi)
       if jobs > pending.len: jobs = pending.len
       if jobs < 1: jobs = 1
       var gover = minor_of(c.go_ver)
@@ -1782,7 +1858,8 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], fix_arg
           var lines: [Str] = [counts_line(r.cnt)]
           for is in r.issues: lines.push(proc.to_record(is))
           let file = cdir + "/p" + keys[si]
-          fs.write(file + ".tmp", "vgolint3\n" + "\n".join(lines)) else 0
+          let payload = "\n".join(lines)
+          fs.write(file + ".tmp", cache_digest(payload) + "\n" + payload) else 0
           fs.rename(file + ".tmp", file) else 0
         add_counts(&tot, r.cnt)
         swap(&results[si], &r.issues)
@@ -1821,8 +1898,8 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], fix_arg
   if results.len == 0 and perrs.len == 0 and not test_pkg:
     eprint("level=error msg=\"Running error: context loading failed: no go files to analyze: running `go mod tidy` may solve the problem\"")
     exit(5)
-  if fix_args.len > 0 and perrs.len == 0:
-    if fix_formatted(fs, os, ffi, c, all, fix_args)?: return
+  if fix and perrs.len == 0:
+    if apply_fixes(fs, os, ffi, c, all, package_args)?: return
   for e in perrs: eprint("level=error msg=\"[linters_context] typechecking error: " + e + "\"")
   var wi = 0
   while wi + 1 < warnings.len:

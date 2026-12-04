@@ -124,6 +124,30 @@ fn file_imports(t: FT) -> [Int]:
     for i in 0..llen(t, t.b[d]): out.push(at(t, t.b[d], i))
   return out
 
+# S1025 can remove the last qualified reference to fmt.
+fn drop_unused_fmt(src: Str) -> Str throws:
+  var err = ""
+  let t = fparse.parse(src, &err)
+  if err != "": fail err
+  let dl = t.c[t.root]
+  for di in 0..llen(t, dl):
+    let d = at(t, dl, di)
+    if t.k[d] != GENDECL or t.tok[d] != K_IMPORT: continue
+    for i in 0..llen(t, t.b[d]):
+      let sp = at(t, t.b[d], i)
+      if spec_path(t, sp) != "fmt": continue
+      var name = gofmt.import_name(t, sp)
+      if name == "." or name == "_": continue
+      if name == "": name = "fmt"
+      for n in 0..t.k.len:
+        if t.k[n] == fparse.SELECTOR and t.k[t.a[n]] == IDENT and t.s[t.a[n]] == name: return src + ""
+      var node = sp
+      if llen(t, t.b[d]) == 1: node = d
+      var end = nend(t, node) - 1
+      if end < src.len and src[end] == ';': end += 1
+      return src[0..npos(t, node) - 1] + src[end..src.len]
+  return src + ""
+
 # The third pass's SetImportName fixes, in sortFixes' order, applied.
 fn set_import_names(var t: FT, names: {Str: Str}):
   if names.len == 0: return
@@ -634,6 +658,6 @@ fn file_issues(src: Str, fi: Int, local: Str, names: {Str: Str}, var out: [pkg.I
     let start = starts[from - 1]
     var endo = src.len
     if c.to < lc: endo = starts[c.to] - 1
-    let fix = ",\"SuggestedFixes\":[{{\"Message\":\"\",\"TextEdits\":[{{\"Pos\":{start},\"End\":{endo},\"NewText\":\"" + b64encode("\n".join(c.lines)) + "\"}}]}}]"
+    let fix = pkg.text_fix(start, endo, "\n".join(c.lines), "")
     out.push(pkg.Issue(fi, start, "goimports", "File is not properly formatted", 0, -1, "", false, fix))
   return ""

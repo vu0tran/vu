@@ -829,6 +829,6 @@ fn file_issues(src: Str, fi: Int, simplify: Bool, rules: [Rule], var out: [pkg.I
     let start = starts[from - 1]
     var endo = src.len
     if c.to < lc: endo = starts[c.to] - 1
-    let fix = ",\"SuggestedFixes\":[{{\"Message\":\"\",\"TextEdits\":[{{\"Pos\":{start},\"End\":{endo},\"NewText\":\"" + b64encode("\n".join(c.lines)) + "\"}}]}}]"
+    let fix = pkg.text_fix(start, endo, "\n".join(c.lines), "")
     out.push(pkg.Issue(fi, start, "gofmt", "File is not properly formatted", 0, -1, "", false, fix))
   return ""

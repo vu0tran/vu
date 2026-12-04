@@ -249,7 +249,7 @@ fn in_prefix(s: Str, l: [Str]) -> [Int]:
   return [0, idx]
 
 # "" when the import is allowed, else the message
-fn verdict(r: Rule, imp: Str) -> Str:
+fn verdict(r: Rule, imp: Str, var suggestion: Str) -> Str:
   let a = in_prefix(imp, r.allow)
   let dd = in_prefix(imp, r.deny)
   var in_a = a[0] == 1
@@ -262,5 +262,7 @@ fn verdict(r: Rule, imp: Str) -> Str:
   else: ok = not in_d or (in_a and r.allow[a[1]].len > r.deny[dd[1]].len)
   if ok: return ""
   var msg = "import '{imp}' is not allowed from list '{r.name}'"
-  if in_d and dd[1] >= 0 and r.sugg[dd[1]] != "": msg = msg + ": " + r.sugg[dd[1]]
+  if in_d and dd[1] >= 0 and r.sugg[dd[1]] != "":
+    suggestion = r.sugg[dd[1]] + ""
+    msg = msg + ": " + suggestion
   return msg

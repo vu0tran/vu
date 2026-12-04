@@ -26,6 +26,7 @@ import ast
 import tc
 import vet
 import errcheck
+import depbody
 import ssadata
 from scan import T_ASSIGN, T_DEFINE, T_AND, T_ARROW, T_NOT, T_LAND, T_LOR, T_EQL, T_NEQ, T_MUL
 from scan import K_VAR, K_BREAK, K_CONTINUE, K_GOTO, K_FALLTHROUGH
@@ -228,8 +229,29 @@ fn noreturn_call(var g: tc.Prog, fs: Fs, var e: E, call: Int) -> Bool:
   if not static_fn(g, o): return false
   if g.opkg[o] == pi: return fn_noret(&g, fs, &e, o)
   let pk = g.opkg[o]
-  if not g.pk[pk].std: return false
+  if not g.pk[pk].std: return body_fact(&g, fs, &e, o, false)
   return errcheck.full_name(&g, fs, o) in e.std_noret
+
+fn body_fact(var g: tc.Prog, fs: Fs, var e: E, o: Int, pure: Bool) -> Bool:
+  if pure and o in g.body_pure: return g.body_pure[o] == 1
+  if not pure and o in g.body_noret: return g.body_noret[o] == 1
+  let obj = depbody.body_func(&g, fs, o)
+  if obj < 0: return false
+  var child = new_e(g.opkg[obj], [])
+  swap(&child.std_pure, &e.std_pure)
+  swap(&child.std_noret, &e.std_noret)
+  var result = false
+  if pure:
+    g.body_pure[o] = 0
+    result = pure_fn(&g, fs, &child, obj)
+    if result: g.body_pure[o] = 1
+  else:
+    g.body_noret[o] = 0
+    result = fn_noret(&g, fs, &child, obj)
+    if result: g.body_noret[o] = 1
+  swap(&child.std_pure, &e.std_pure)
+  swap(&child.std_noret, &e.std_noret)
+  return result
 
 fn fn_noret(var g: tc.Prog, fs: Fs, var e: E, o: Int) -> Bool:
   if o in e.noret: return e.noret[o] == 1
@@ -1057,7 +1079,7 @@ fn sa4017(var g: tc.Prog, fs: Fs, var e: E, call: Int):
 fn pure_fn(var g: tc.Prog, fs: Fs, var e: E, o: Int) -> Bool:
   let pk = g.opkg[o]
   if pk != e.pi:
-    if not g.pk[pk].std: return false
+    if not g.pk[pk].std: return body_fact(&g, fs, &e, o, true)
     return errcheck.full_name(&g, fs, o) in e.std_pure
   if g.pk[pk].std and errcheck.full_name(&g, fs, o) in e.std_pure: return true
   if o in e.pure: return e.pure[o] == 1
@@ -1149,7 +1171,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, roots: [Int], tests: [Bool]) -> [Rep]:
   var e = new_e(pi, tests)
   if g.ssa_noret.len == 0:
     g.ssa_noret = ssadata.std_noreturn()
-    g.ssa_pure = ssadata.std_pure()
+  if g.ssa_pure.len == 0: g.ssa_pure = ssadata.std_pure()
   swap(&e.std_noret, &g.ssa_noret)
   swap(&e.std_pure, &g.ssa_pure)
   var fns: [Int] = []
