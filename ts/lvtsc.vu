@@ -25,7 +25,7 @@ fn lib_for(fs: Fs, os: Os, ffi: Ffi, dir: Str) -> Str:
   if env != "": return env
   let b = bundled_lib(fs, os)
   if b != "": return b
-  return installed_lib(fs, os, ffi, dir)
+  return tsprog.installed_lib(fs, ffi, dir)
 
 # The carried lib files' folder: $XDG_CACHE_HOME/vlint (~/.cache/vlint), else the temporary
 # folder, tslib-HASH ("" when neither can be written).
@@ -54,51 +54,6 @@ fn bundled_lib(fs: Fs, os: Os) -> Str:
       for nm in names: fs.remove(part + "/" + nm) else 0
       fs.remove(part) else 0
     if fs.exists(f + "/lib.es5.d.ts"): return f
-  return ""
-
-# The nearest node_modules' TypeScript 7 lib (its platform package's) or 6 ("" none).
-fn installed_lib(fs: Fs, os: Os, ffi: Ffi, dir: Str) -> Str:
-  var d = dir + ""
-  while true:
-    let nm = d + "/node_modules"
-    let x = platform_lib(fs, nm)
-    if x != "": return x
-    if fs.exists(nm + "/typescript/package.json"):
-      let txt = fs.read(nm + "/typescript/package.json") else ""
-      let js = lconf.parse_json(txt)
-      var ver = ""
-      if js.err == "" and js.v.len > 0:
-        let v = lconf.get(js, 0, "version")
-        if v >= 0 and js.v[v].k == lconf.J_STR: ver = js.v[v].s + ""
-      let major = int(ver.split(".")[0]) else 0
-      if major >= 7:
-        # (pnpm: the platform package beside the real typescript folder)
-        let real = lcache.realpath(ffi, nm + "/typescript")
-        if real != "":
-          let y = platform_lib(fs, tsconf.dirname(real))
-          if y != "": return y
-          let z = platform_lib(fs, real + "/node_modules")
-          if z != "": return z
-        return ""
-      if major == 6 and fs.exists(nm + "/typescript/lib/lib.es5.d.ts"): return nm + "/typescript/lib"
-      break
-    if d == "/" or d == "": break
-    d = tsconf.dirname(d)
-  # (a tslib/ folder beside vlint)
-  let exe = lcache.self_exe(ffi)
-  if exe != "":
-    let ed = tsconf.dirname(exe)
-    for cand in [ed + "/tslib", tsconf.dirname(ed) + "/tslib", tsconf.dirname(ed) + "/lib/tslib"]:
-      if fs.exists(cand + "/lib.es5.d.ts"): return cand
-  return ""
-
-# node_modules/@typescript/typescript-<platform>/lib ("" none)
-fn platform_lib(fs: Fs, nm: Str) -> Str:
-  let names = fs.list(nm + "/@typescript") else []
-  for n0 in names:
-    var n = n0 + ""
-    if n.endswith("/"): n = n[0..n.len - 1]
-    if n.startswith("typescript-") and fs.exists(nm + "/@typescript/" + n + "/lib/lib.es5.d.ts"): return nm + "/@typescript/" + n + "/lib"
   return ""
 
 type Plan:

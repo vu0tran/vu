@@ -16,11 +16,51 @@ import lconf
 import lglob
 import lprobe
 
-fn lib_dir(fs: Fs, os: Os) -> Str:
-  let env = os.env("VTSC_LIB")
-  if env != "": return env
-  for cand in ["node_modules/typescript/lib", "node_modules/@typescript/typescript-linux-x64/lib"]:
-    if fs.exists(cand + "/lib.es5.d.ts"): return cand
+fn installed_lib(fs: Fs, ffi: Ffi, dir: Str) -> Str:
+  var d = dir + ""
+  while true:
+    let nm = d + "/node_modules"
+    let x = platform_lib(fs, nm)
+    if x != "": return x
+    # A workspace can install the native compiler alongside typescript 6.
+    var pkg = nm + "/typescript"
+    if fs.exists(nm + "/typescript-7/package.json"): pkg = nm + "/typescript-7"
+    if fs.exists(pkg + "/package.json"):
+      let txt = fs.read(pkg + "/package.json") else ""
+      let js = lconf.parse_json(txt)
+      var ver = ""
+      if js.err == "" and js.v.len > 0:
+        let v = lconf.get(js, 0, "version")
+        if v >= 0 and js.v[v].k == lconf.J_STR: ver = js.v[v].s + ""
+      let major = int(ver.split(".")[0]) else 0
+      if major >= 7:
+        # (pnpm: the platform package beside the real typescript folder)
+        let real = lcache.realpath(ffi, pkg)
+        if real != "":
+          let y = platform_lib(fs, tsconf.dirname(real))
+          if y != "": return y
+          let z = platform_lib(fs, real + "/node_modules")
+          if z != "": return z
+        return ""
+      if fs.exists(pkg + "/lib/lib.es5.d.ts"): return pkg + "/lib"
+      break
+    if d == "/" or d == "": break
+    d = tsconf.dirname(d)
+  # (a tslib/ folder beside vlint)
+  let exe = lcache.self_exe(ffi)
+  if exe != "":
+    let ed = tsconf.dirname(exe)
+    for cand in [ed + "/tslib", tsconf.dirname(ed) + "/tslib", tsconf.dirname(ed) + "/lib/tslib"]:
+      if fs.exists(cand + "/lib.es5.d.ts"): return cand
+  return ""
+
+# node_modules/@typescript/typescript-<platform>/lib ("" none)
+fn platform_lib(fs: Fs, nm: Str) -> Str:
+  let names = fs.list(nm + "/@typescript") else []
+  for n0 in names:
+    var n = n0 + ""
+    if n.endswith("/"): n = n[0..n.len - 1]
+    if n.startswith("typescript-") and fs.exists(nm + "/@typescript/" + n + "/lib/lib.es5.d.ts"): return nm + "/@typescript/" + n + "/lib"
   return ""
 
 # Whether a node_modules directory above the file may hold the package (or its @types): then

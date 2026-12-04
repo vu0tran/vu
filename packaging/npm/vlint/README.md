@@ -7,6 +7,16 @@ It runs oxlint's default rules and about 215 of the rules projects most often tu
 `.oxlintrc.json`, and checks `.js .mjs .cjs .jsx .ts .mts .cts .tsx` plus the scripts in `.vue`,
 `.astro` and `.svelte` files.
 
+## CI coverage
+
+With `CI=true`, `CI=1` or `VLINT_REQUIRE_ALL=1`, missing enabled rules and
+incomplete type-aware coverage return a failing exit status, even with
+`--quiet`. Set `VLINT_OXLINT` to an absolute path to a separate, pinned
+Oxlint installation to run typed checks, fixes, suppression updates and
+configurations with missing rules upstream. Install the matching tsgolint
+alongside Oxlint. Delegation forwards the arguments and exit status and
+requires a standalone invocation. Supported untyped runs remain native.
+
 ## Install
 
 ```sh

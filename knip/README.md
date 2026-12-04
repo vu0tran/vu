@@ -7,6 +7,13 @@ JavaScript or TypeScript project or monorepo, and prints the report knip prints,
 meant as a drop-in replacement: the same command line, the same configuration files, the same
 reporters, the same exit codes.
 
+A project with Knip 6.16.x installed in `node_modules/knip` selects the
+6.16 compatibility profile. Set `VKNIP_COMPAT=6.16` when installing vknip
+under the Knip alias, or `VKNIP_COMPAT=6.44` to use the default target.
+The profile changes plugin entries, dependency resolution, script binaries,
+export references and configuration hints. Both hint-as-error flags still
+apply. Compare the report **and** exit status when changing versions.
+
 ```
 ./vu build knip/vknip.vu -o vknip
 cd my-project && /path/to/vknip                 # knip's default (symbols) report; exit 1 when it finds something
