@@ -371,9 +371,13 @@ fn generic_rel(var c: C, s: Int, t: Int) -> Int:
   # an intersection target: each member (typeRelatedToEachType); a concrete one that doesn't
   # take the source decides
   if tk == TK_INTER:
+    var matched = true
     for ii40_ in 0..types.ninter(c, t):
       let m = types.inter_at(c, t, ii40_)
-      if not tyops.is_generic(&c, m) and not assignable(&c, s, m): return 0
+      if not tyops.is_generic(&c, m):
+        if not assignable(&c, s, m): return 0
+      elif m != s and not same_alias(&c, s, m): matched = false
+    if matched and is_mapped(c, s): return 1
   # an intersection source: some member (someTypeRelatedToType), the target among them first
   if sk == TK_INTER and tk != TK_INTER:
     for ii41_ in 0..types.ninter(c, s):
@@ -1526,7 +1530,11 @@ fn same_alias(var c: C, s: Int, t: Int) -> Bool:
   let na = types.ckl_len(c.ffi, c.ht_aargs, s)
   if na == 0 or na != types.ckl_len(c.ffi, c.ht_aargs, t): return false
   for i in 0..na:
-    if types.ckl_at(c.ffi, c.ht_aargs, s, i) != types.ckl_at(c.ffi, c.ht_aargs, t, i): return false
+    var x = types.ckl_at(c.ffi, c.ht_aargs, s, i)
+    var y = types.ckl_at(c.ffi, c.ht_aargs, t, i)
+    if types.ct4_at(c.ffi, c.htk, x) == types.TK_NOINFER: x = types.ct4_at(c.ffi, c.hta, x)
+    if types.ct4_at(c.ffi, c.htk, y) == types.TK_NOINFER: y = types.ct4_at(c.ffi, c.hta, y)
+    if x != y: return false
   if a in c.alias_top: return c.alias_top[a]
   var top = true
   let d = types.ct4_at(c.ffi, c.hsdecl, a)
@@ -1696,6 +1704,7 @@ fn rel0(var c: C, s0: Int, t0: Int) -> Bool:
       if ty1.len > 0 and ty2.len > 0:
         if not ty1[0].startswith(ty2[0]) or not ty1[ty1.len - 1].endswith(ty2[ty2.len - 1]): return rfail(&c, "rel0: template texts that can't match", false)
     let gdb = dbg_types(&c, s, t)
+    if not c.comparable and sk == TK_STRING and tk == types.TK_TEMPLATE and types.tmpl_mapping(c, t) != "": return false
     let gu = bind.lazy_unsupported(&c, 0, "relating a template literal type with type parameters" + gdb)
     bind.touch(&c, gu)
     return true
@@ -1865,6 +1874,17 @@ fn rel0(var c: C, s0: Int, t0: Int) -> Bool:
       # mapped type indexed by X's constraint; neither relating, to a target no rule above reads
       # as generic: not related, structuredTypeRelatedTo's isMappedTypeGenericIndexedAccess)
       if sk == types.TK_INDEXED and tk != TK_TPARAM and tk < types.TK_KEYOF and not is_mapped(c, t):
+        let obj = types.ct4_at(c.ffi, c.hta, s)
+        let idx = types.ct4_at(c.ffi, c.htb, s)
+        if is_mapped(c, obj) and types.ct4_at(c.ffi, c.htk, idx) == types.TK_KEYOF and types.ct4_at(c.ffi, c.hta, idx) == obj:
+          let node = types.ct4_at(c.ffi, c.ho_node, types.ct4_at(c.ffi, c.hta, obj))
+          if node >= 0 and c.t.value.nd[node].b >= 0:
+            let param = bind.tparam_sym(&c, c.t.value.nd[node].a)
+            let key = types.dty(c, param)
+            let remap = tyops.raw(&c, c.t.value.nd[node].b)
+            if types.ct4_at(c.ffi, c.htk, remap) == TK_INTER and types.has_int(types.members_inter(c, remap), key) and types.has_int(types.members_inter(c, remap), c.string_t):
+              let value = tyops.mapped_value(&c, obj, remap, node)
+              if rel(&c, value, t): return true
         let mga = tyops.mapped_generic_access(&c, types.ct4_at(c.ffi, c.hta, s), types.ct4_at(c.ffi, c.htb, s))
         if mga >= 0 and types.ct4_at(c.ffi, c.htk, mga) != TK_UNSUP:
           let seq_m = c.unsup_seq

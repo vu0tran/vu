@@ -51,9 +51,27 @@ export VU_MARCH="$march"
 alias=""; ext=tar.gz; bare=""; folder=""
 case "$tool" in
   vlint)
+    # The React compiler crate is unpublished. Its upstream lockfile also
+    # covers the parser used by the static-library example.
+    rev=0db127cc16d28b97d84bac4ebeb302caf1a78c7e
+    digest=b01cee2797c2c3fc734dfc70ae6190f06aebc9fe88fd7c486074c7a91a86ee5b
+    curl --retry 3 --connect-timeout 20 --max-time 300 -fsSL "https://codeload.github.com/oxc-project/oxc/tar.gz/$rev" -o "$out/react.tgz"
+    (cd "$out" && echo "$digest  react.tgz" | shasum -a 256 -c -)
+    mkdir "$out/oxc"
+    tar xf "$out/react.tgz" --strip-components=1 -C "$out/oxc"
+    crate="$out/oxc/crates/oxc_react_compiler"
+    python3 packaging/tools/react-library.py "$out/oxc"
+    (cd "$out/oxc" && unset MACOSX_DEPLOYMENT_TARGET && cargo build --locked --release --target-dir "$out/rust" -p oxc_react_compiler --example vu_react)
+    export VU_REACT_LIB="$out/rust/release/examples/libvu_react.a"
+    export VU_REACT_CC="${CC:-cc}"
+    export CC="$root/packaging/tools/react-cc"
     # one C file, profile-guided: trained on linting ts/vtests (1,449 files), it runs 11% fewer
     # instructions on ts/probes (CHANGELOG.md, "vu build --pgo")
-    (cd ts && ../vu build $static vlint.vu -o "$out/vlint" --pgo vtests)
+    if [ "${VU_SPLIT:-}" = always ]; then
+      (cd ts && ../vu build $static --release vlint.vu -o "$out/vlint")
+    else
+      (cd ts && ../vu build $static vlint.vu -o "$out/vlint" --pgo vtests)
+    fi
     alias=vtsc; name="vlint-$v-$platform"; readme=packaging/npm/vlint/README.md ;;
   vgolint)
     # Strict checks need a module root. The tools directory has several independent modules.
@@ -105,6 +123,9 @@ mkdir -p "$d"
 cp "$out/$bin" "$d/"
 [ -n "$alias" ] && ln -s "$bin" "$d/$alias"
 cp LICENSE "$d/"
+if [ "$tool" = vlint ]; then
+  cat "$out/oxc/LICENSE" "$crate/LICENSE" "$out/oxc/THIRD-PARTY-LICENSE" >> "$d/LICENSE"
+fi
 [ -f NOTICE ] && cp NOTICE "$d/"
 cp "$readme" "$d/README.md"
 case "$ext" in

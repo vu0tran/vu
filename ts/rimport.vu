@@ -1235,7 +1235,7 @@ fn no_barrel_file(var l: L, var q: Seq, g: Graph, ri: Int, root: Int):
       let x = ast.item(l.t, root, i)
       if k(l, x) != ast.N_EXPORT: continue
       if l.t.nd[x].a <= 0:
-        if ps == 1 or l.t.nd[x].b <= 0 or nsi.len == 0: continue
+        if l.ox179 or ps == 1 or l.t.nd[x].b <= 0 or nsi.len == 0: continue
         for sp in ast.items(l.t, l.t.nd[x].b):
           if k(l, sp) != ast.N_SPEC: continue
           let so = nsi.get(spec_local(l, sp), -1)

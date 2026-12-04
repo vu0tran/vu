@@ -2737,6 +2737,17 @@ fn type_from2(var c: C, n: Int) -> Int:
   if k == ast.N_TINDEXED:
     let ot = type_from(&c, c.t.value.nd[n].a)
     let it = type_from(&c, c.t.value.nd[n].b)
+    # [T][T extends any ? 0 : never] is a pre-intrinsic NoInfer.
+    let index = c.t.value.nd[n].b
+    if types.ct4_at(c.ffi, c.htk, ot) == TK_OBJ and c.t.value.nd[index].k == ast.N_TCOND:
+      let tuple = types.ct4_at(c.ffi, c.hta, ot)
+      if types.ct4_at(c.ffi, c.ho_kind, tuple) == types.OK_TUPLE and types.cl_len(c.ffi, c.ho_args, tuple) == 1 and types.cl_at(c.ffi, c.ho_eflags, tuple, 0) == 0:
+        let param = types.cl_at(c.ffi, c.ho_args, tuple, 0)
+        if types.ct4_at(c.ffi, c.htk, param) == TK_TPARAM and type_from(&c, c.t.value.nd[index].a) == param and type_from(&c, c.t.value.nd[index].b) == c.any_t:
+          let zero = types.num_lit(&c, 0.0, false)
+          let fallback = type_from(&c, c.t.value.nd[index].d)
+          if type_from(&c, c.t.value.nd[index].c) == zero and (fallback == c.never_t or fallback == c.any_t):
+            return legacy_noinfer(&c, param)
     # (unknown[K] written with a non-literal K: not modeled; a literal key is TS2339, below)
     if types.ct4_at(c.ffi, c.htk, ot) == TK_UNKNOWN and not tyops.is_deferred(c, it) and types.ct4_at(c.ffi, c.htk, it) != TK_STRLIT and types.ct4_at(c.ffi, c.htk, it) != TK_NUMLIT: return unsupported(&c, n, "an indexed access type on unknown")
     # (M[any] written: tsc's error 2538 unless M is an array or tuple; not modeled)
@@ -5140,6 +5151,8 @@ fn class_base(var c: C, d: Int) -> Int:
 # in its own flow), its construct signatures' instance type. Other expressions aren't modeled.
 fn base_expr_ok(c: C, e: Int) -> Bool:
   var x = e
+  while c.t.value.nd[x].k == ast.N_PAREN: x = c.t.value.nd[x].a
+  if c.t.value.nd[x].k == ast.N_AS: return true
   while c.t.value.nd[x].k == ast.N_PROPACCESS or c.t.value.nd[x].k == ast.N_CALL or c.t.value.nd[x].k == ast.N_PAREN: x = c.t.value.nd[x].a
   if c.t.value.nd[x].k != ast.N_ID: return false
   return c.t.value.nd[e].k == ast.N_PROPACCESS or c.t.value.nd[e].k == ast.N_CALL
@@ -5274,31 +5287,8 @@ fn heritage_type(var c: C, h: Int) -> Int:
       let gname = c.t.value.nd[e].s
       if gname in c.bd.value.gtypes: return heritage_sym(&c, h, c.bd.value.gtypes[gname], gname)
     # extends ns.Base (a namespace, or a namespace import)
-    var qs = qualified_left(&c, h, c.t.value.nd[e].a)
-    var bs = -1
-    if qs >= 0: bs = ns_member(&c, qs, c.t.value.nd[e].s, false)
-    # (a namespace import of the name in an outer scope, the file's, before a global namespace
-    # without the member)
-    if bs < 0:
-      let mf = ns_import_file(&c, h, c.t.value.nd[e].a)
-      if mf >= 0:
-        let e0 = exp_type_of(&c, mf, c.t.value.nd[e].s)
-        if e0 >= 0: bs = resolve_alias_type(&c, e0)
-        # (export = a namespace, or a variable merged with one: the namespace's member)
-        if bs < 0 and mf in c.export_eq:
-          var es = resolve_alias(&c, c.export_eq[mf])
-          if es >= 0 and (types.ct4_at(c.ffi, c.hsk, es) & S_NAMESPACE) == 0 and types.cx_has(c.ffi, c.hy_mns, es): es = types.cx_at(c.ffi, c.hy_mns, es)
-          if es >= 0 and (types.ct4_at(c.ffi, c.hsk, es) & S_NAMESPACE) != 0: bs = ns_member(&c, es, c.t.value.nd[e].s, false)
-    # (import * as x of a module whose export = is a variable merged with a namespace: x is the
-    # variable, its namespace has the type)
-    if bs < 0 and c.t.value.nd[c.t.value.nd[e].a].k == ast.N_ID:
-      let fr2 = c.bd.value.roots[c.t.value.nd[h].file]
-      scope_names(&c, fr2)
-      let nid = c.t.value.nd[c.t.value.nd[e].a].s
-      if fr2 in c.bd.value.locals and nid in c.bd.value.locals[fr2]:
-        var vs = resolve_alias(&c, c.bd.value.locals[fr2][nid])
-        if vs >= 0 and (types.ct4_at(c.ffi, c.hsk, vs) & S_NAMESPACE) == 0 and types.cx_has(c.ffi, c.hy_mns, vs): vs = types.cx_at(c.ffi, c.hy_mns, vs)
-        if vs >= 0 and (types.ct4_at(c.ffi, c.hsk, vs) & S_NAMESPACE) != 0: bs = ns_member(&c, vs, c.t.value.nd[e].s, false)
+    let qs = qualified_left(&c, h, c.t.value.nd[e].a)
+    let bs = qualified_base_symbol(&c, h, e, qs)
     # (in a package's declaration file, a leftmost name that names nothing, as mapbox-gl's
     # GeoJSON.Feature without @types/geojson in the program: unresolved, an error skipLibCheck
     # doesn't report, so no base)
@@ -6212,6 +6202,7 @@ fn instantiate1(var c: C, t: Int, m: Int) -> Int:
   if k == types.TK_NOINFER:
     let nb = instantiate(&c, types.ct4_at(c.ffi, c.hta, t), m)
     if nb == types.ct4_at(c.ffi, c.hta, t): return t
+    if types.ct4_at(c.ffi, c.htb, t) == 1: return legacy_noinfer(&c, nb)
     return types.noinfer_of(&c, nb)
   # nothing to instantiate in a type without type parameters (and an alias keeps its name)
   if (k == TK_OBJ or k == TK_UNION or k == TK_INTER) and not chk.could_contain_tvars(&c, t): return t
@@ -7296,3 +7287,36 @@ fn im_cpairs_unused(var c: C):
       ns += x
   c.im[IM_CPAIRS_UNUSED] = c.im[IM_CPAIRS_UNUSED] + n
   c.im[IM_NS_CPAIRS_UNUSED] = c.im[IM_NS_CPAIRS_UNUSED] + ns
+
+fn qualified_base_symbol(var c: C, h: Int, e: Int, qs: Int) -> Int:
+  var bs = -1
+  if qs >= 0: bs = ns_member(&c, qs, c.t.value.nd[e].s, false)
+  # (a namespace import of the name in an outer scope, the file's, before a global namespace
+  # without the member)
+  if bs < 0:
+    let mf = ns_import_file(&c, h, c.t.value.nd[e].a)
+    if mf >= 0:
+      let e0 = exp_type_of(&c, mf, c.t.value.nd[e].s)
+      if e0 >= 0: bs = resolve_alias_type(&c, e0)
+      # (export = a namespace, or a variable merged with one: the namespace's member)
+      if bs < 0 and mf in c.export_eq:
+        var es = resolve_alias(&c, c.export_eq[mf])
+        if es >= 0 and (types.ct4_at(c.ffi, c.hsk, es) & S_NAMESPACE) == 0 and types.cx_has(c.ffi, c.hy_mns, es): es = types.cx_at(c.ffi, c.hy_mns, es)
+        if es >= 0 and (types.ct4_at(c.ffi, c.hsk, es) & S_NAMESPACE) != 0: bs = ns_member(&c, es, c.t.value.nd[e].s, false)
+  # (import * as x of a module whose export = is a variable merged with a namespace: x is the
+  # variable, its namespace has the type)
+  if bs < 0 and c.t.value.nd[c.t.value.nd[e].a].k == ast.N_ID:
+    let fr2 = c.bd.value.roots[c.t.value.nd[h].file]
+    scope_names(&c, fr2)
+    let nid = c.t.value.nd[c.t.value.nd[e].a].s
+    if fr2 in c.bd.value.locals and nid in c.bd.value.locals[fr2]:
+      var vs = resolve_alias(&c, c.bd.value.locals[fr2][nid])
+      if vs >= 0 and (types.ct4_at(c.ffi, c.hsk, vs) & S_NAMESPACE) == 0 and types.cx_has(c.ffi, c.hy_mns, vs): vs = types.cx_at(c.ffi, c.hy_mns, vs)
+      if vs >= 0 and (types.ct4_at(c.ffi, c.hsk, vs) & S_NAMESPACE) != 0: bs = ns_member(&c, vs, c.t.value.nd[e].s, false)
+  return bs
+
+# The tuple index resolves once its conditional check stops being deferred,
+# even when an object contains generic methods.
+fn legacy_noinfer(var c: C, t: Int) -> Int:
+  if not tyops.is_deferred(c, t) or types.ct4_at(c.ffi, c.htk, t) == types.TK_NOINFER: return t
+  return tyops.interned(&c, "legacyNoInfer:{t}", types.TK_NOINFER, 0, t, 1)

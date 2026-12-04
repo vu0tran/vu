@@ -269,6 +269,97 @@ def lint(d, reference):
     assert "incomplete type-aware analysis" in result.stdout
 
 
+def react_compiler(d, reference):
+    (d / ".oxlintrc.json").write_text(json.dumps({
+        "plugins": ["react"], "categories": {"correctness": "off"},
+        "rules": {"react/preserve-manual-memoization": "error", "react/purity": "error",
+                  "react/refs": "error"},
+    }))
+    source = d / "view.tsx"
+    source.write_text("""
+import {useMemo} from 'react';
+export function View({x}) {
+  const value = useMemo(() => x + 1, [x]);
+  return <div>{value} {new Date().getFullYear()}</div>;
+}
+""")
+    run(d, "vlint", "--quiet", "view.tsx", VLINT_COMPAT="1.79")
+    source.write_text("""
+import {useCallback, useRef} from 'react';
+export function useRows(value: string) {
+  const rows = [];
+  useOther();
+  rows.push(value);
+  return useCallback(() => rows, [rows]);
+}
+export function Clock() { return <div>{Date.now()}</div>; }
+export function Read() { const ref = useRef(1); return <div>{ref.current}</div>; }
+""")
+    result = run(d, "vlint", "--quiet", "-f", "json", "view.tsx", status=1, VLINT_COMPAT="1.79")
+    assert sorted(x["code"] for x in json.loads(result.stdout)["diagnostics"]) == [
+        "react(preserve-manual-memoization)", "react(purity)", "react(refs)",
+    ]
+    source.unlink()
+    (d / "tsconfig.json").write_text('{"compilerOptions":{"strict":true,"types":[]}}')
+    (d / ".oxlintrc.json").write_text(json.dumps({
+        "plugins": ["typescript"], "categories": {"correctness": "off"},
+        "rules": {"typescript/no-unnecessary-type-arguments": "error",
+                  "typescript/no-floating-promises": "error"},
+    }))
+    source = d / "typed.ts"
+    source.write_text("""
+declare namespace Types { interface Box<T = string> { value: T } }
+interface Item extends Types.Box<number> {}
+export const item: Item = {value: 3};
+type Frozen<T> = [T][T extends any ? 0 : never];
+type Tail<T extends unknown[]> = T extends [unknown, ...infer R] ? R : never;
+declare const job: Frozen<Tail<[number, () => Promise<void>]>>;
+void job[0]();
+type Runner<T> = { run: <const C extends {start: (x: T) => void; stop: (x: T) => void}>(c: C) => C };
+declare const runner: Runner<{fetch: () => Promise<void>}>;
+runner.run({ start: x => { void x.fetch(); }, stop: x => { void x.fetch(); } });
+""")
+    run(d, "vlint", "--type-aware", "--quiet", "typed.ts", VLINT_COMPAT="1.79")
+    source.write_text(source.read_text().replace("Box<number>", "Box<string>")
+                      .replace("value: 3", "value: 'ok'").replace("void job", "job")
+                      .replace("void x.fetch", "x.fetch"))
+    result = run(d, "vlint", "--type-aware", "--quiet", "-f", "stylish", "typed.ts", status=1,
+                 VLINT_COMPAT="1.79")
+    assert result.stdout.count("no-floating-promises") == 3, result.stdout
+    assert "no-unnecessary-type-arguments" in result.stdout
+
+
+def linked_syntax(d, reference):
+    (d / ".oxlintrc.json").write_text(json.dumps({
+        "plugins": ["react", "nextjs"], "categories": {"correctness": "off"},
+        "rules": {"nextjs/no-sync-scripts": "error",
+                  "react/no-unknown-property": ["error", {"ignore": ["custom"]}]},
+    }))
+    view = d / "view.tsx"
+    view.write_text('<div custom><script src="/app.js" async /></div>')
+    run(d, "vlint", "--quiet", "view.tsx", VLINT_COMPAT="1.79")
+    view.write_text('<div unknownProp><script src="/app.js" /></div>')
+    result = run(d, "vlint", "--quiet", "-f", "json", "view.tsx", status=1, VLINT_COMPAT="1.79")
+    assert sorted(item["code"] for item in json.loads(result.stdout)["diagnostics"]) == [
+        "next(no-sync-scripts)", "react(no-unknown-property)",
+    ]
+
+    (d / ".oxlintrc.json").write_text(json.dumps({
+        "plugins": ["typescript", "oxc"], "categories": {"correctness": "off"},
+        "rules": {"oxc/no-barrel-file": ["error", {"threshold": 0}],
+                  "typescript/explicit-module-boundary-types": "error",
+                  "no-restricted-globals": ["error", "event"]},
+    }))
+    (d / "data.ts").write_text("export const value = 1;")
+    view.write_text('import * as ns from "./data"; export {ns};')
+    run(d, "vlint", "--quiet", "view.tsx", VLINT_COMPAT="1.79")
+    view.write_text('export * as ns from "./data"; export const read = () => event;')
+    result = run(d, "vlint", "--quiet", "-f", "json", "view.tsx", status=1, VLINT_COMPAT="1.79")
+    assert sorted(item["code"] for item in json.loads(result.stdout)["diagnostics"]) == [
+        "eslint(no-restricted-globals)", "oxc(no-barrel-file)", "typescript(explicit-module-boundary-types)",
+    ], result.stdout
+
+
 def tsc(d, reference):
     (d / "tsconfig.json").write_text('{"compilerOptions":{"strict":true,"types":[]}}')
     source = d / "example.ts"
@@ -339,7 +430,7 @@ with tempfile.TemporaryDirectory() as tmp:
     reference = root / "upstream tool"
     reference.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\nexit 17\n')
     reference.chmod(0o755)
-    suites = {"vknip": [knip], "vgolint": [golint], "vlint": [lint, tsc]}
+    suites = {"vknip": [knip], "vgolint": [golint], "vlint": [lint, tsc, react_compiler, linked_syntax]}
     checks = suites[sys.argv[2]] if len(sys.argv) > 2 else [knip, golint, lint, tsc]
     for check in checks:
         folder = root / check.__name__
