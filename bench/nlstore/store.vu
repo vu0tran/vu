@@ -1,0 +1,15 @@
+fn main():
+  let n = 4000000
+  var xs: [Int] = []
+  var ys: [Int] = []
+  for i in 0..n:
+    xs.push((i * 7919) % 1000)
+    ys.push((i * 104729) % 1000)
+  var zs: [Int] = []
+  for i in 0..n: zs.push(0)
+  var total = 0
+  for r in 0..50:
+    var dot = 0
+    for i in 0..n: zs[i] = xs[i] * 3 + ys[i]
+    total += dot + zs[r]
+  print("{total}")

@@ -1,0 +1,46 @@
+# attack: [Int]s kept narrow (over 2^20 elements) stored element by element in a nested loop on each pass of an outer one, with values that widen them on later passes (to 2 bytes, 4, 8, negative), in a loop over three lists (the stored one gets no copies: widened to 8 bytes before the loop) and alone; one stored at an outer loop's counter from an inner loop, reading other lists at other places; one stored by a function through a var parameter; then pushed, sorted and read: every value as Python computes it
+# expect: output -9729023613568257 51089500000 10236580125 51106550000 153296379507700000 -500 3166 1100001 -2 333 8990995000
+fn fill(var zs: [Int], r: Int):
+  for i in 0..zs.len: zs[i] = (i % 1000) * r - 5000
+
+fn sum(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s +%= x * 31 +% 7
+  return s
+
+fn main():
+  let n = 1100000
+  var xs: [Int] = []
+  var ys: [Int] = []
+  for i in 0..n:
+    xs.push((i * 7919) % 1000)
+    ys.push((i * 104729) % 1000 - 500)
+  var zs = [0] * n
+  var total = 0
+  for r in 0..6:
+    var dot = 0
+    for i in 0..n: dot += xs[i] * ys[i]
+    var mul = 1
+    if r == 2: mul = 100
+    if r == 3: mul = 10000000
+    if r == 4: mul = -3000000000000
+    for i in 0..n: zs[i] = xs[i] * 3 * mul + ys[i]
+    total +%= dot + zs[r] + zs[n - 1 - r]
+  var a = sum(zs)
+  var ws = [0] * n
+  for r in 0..4:
+    for i in 0..n: ws[i] = (i + r) % (1 + r * 200)
+    total +%= ws[n - 1] + ws[12345]
+  var b = sum(ws)
+  var us = [0] * n
+  for i in 0..n:
+    for k in 0..2: us[i] = us[i] + xs[(i * 7 + k) % n] * (k + 1)
+  var c = sum(us)
+  var ts = [1] * n
+  fill(&ts, 3)
+  fill(&ts, 9000000)
+  var d = sum(ts)
+  zs.push(77)
+  zs.sort()
+  ws.push(-2)
+  print("{total} {a} {b} {c} {d} {zs[0]} {zs[zs.len - 1]} {zs.len} {ws[ws.len - 1]} {us[5]} {ts[999]}")

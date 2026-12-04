@@ -9832,6 +9832,53 @@ fn nl_writes(e: Node, name: Str) -> Bool:
     if nl_writes(k, name): return true
   return false
 
+# Whether e changes name's width (nl_writes) outside the loops nested in it
+fn nl_writes_here(e: Node, name: Str, top: Bool) -> Bool:
+  if not top and nl_loop(e): return false
+  if nl_method(e, name, "push") or nl_method(e, name, "sort"): return true
+  if e.k == "assign" and e.kids.len == 2 and e.kids[0].k == "index" and e.kids[0].kids.len == 2 and nl_is(e.kids[0].kids[0], name): return true
+  for k in e.kids:
+    if nl_writes_here(k, name, false): return true
+  return false
+
+# The lists of vs whose copies loop n makes: not one it changes only in the loops nested in it, by
+# storing each element in turn (nl_streams), which make that list's copies themselves, each time they
+# start, by the width it has then (a copy chosen once for the whole of n would be the general one for
+# the rest of n after a value that doesn't fit widened the list on its first pass: a list of zeros
+# given larger values in a nested loop on every pass of an outer one ran 2.4 times the instructions).
+# A list stored at other places stays with n: graph.vu's BFS, its distances and queue left to the
+# loop over a vertex's few edges, which then tested their widths each time it started, took 4.0 s
+# instead of 2.1.
+fn nl_here(g: G, n: Node, vs: [Int]) -> [Int]:
+  var out: [Int] = []
+  for v in vs:
+    let name = g.vars[v].name
+    # (by the counters of the nested loops, not n's own: stored at n's counter, n is the loop that
+    # goes through the list, however short the loop inside it that stores)
+    var ctrs: [Str] = []
+    var stores = 0
+    var streams = true
+    for k in n.kids:
+      if streams and not nl_streams(k, name, &ctrs, &stores): streams = false
+    if not nl_writes(n, name) or nl_writes_here(n, name, true) or not streams or stores == 0: out.push(v)
+  return out
+
+# Whether e changes name only by stores at the counter of a range loop around them (xs[i] = v in
+# for i in a..b, each element in turn), never by a push or a sort; stores counts them
+fn nl_streams(e: Node, name: Str, var ctrs: [Str], var stores: Int) -> Bool:
+  if nl_method(e, name, "push") or nl_method(e, name, "sort"): return false
+  if e.k == "assign" and e.kids.len == 2 and e.kids[0].k == "index" and e.kids[0].kids.len == 2 and nl_is(e.kids[0].kids[0], name):
+    let ix = e.kids[0].kids[1]
+    if ix.k != "name" or not has_str(ctrs, ix.name): return false
+    stores += 1
+    return nl_streams(e.kids[1], name, &ctrs, &stores)
+  if e.k == "range" and e.name != "": ctrs.push(e.name + "")
+  var ok = true
+  for k in e.kids:
+    if ok and not nl_streams(k, name, &ctrs, &stores): ok = false
+  if e.k == "range" and e.name != "": ctrs.pop()
+  return ok
+
 const NL_FN_COPIES = 32
 const NL_PROG_COPIES = 64
 
@@ -9856,11 +9903,27 @@ fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
     taken[best] = true
     chosen.push(vs[best])
     total = total * 4
+  # (a list the loop changes that gets no copies, only by storing each element in turn: at 8 bytes
+  # for good before the loop, so each store is a plain one the C compiler can vectorize instead of
+  # testing the width each time, as in the general copy: a list of zeros given larger values in a
+  # loop over three lists ran 2.5 times the instructions. Not a list stored at other places, such as
+  # a search's distances: graph.vu's BFS with them at 8 bytes took 2.9 s instead of 2.2, as more of
+  # its random reads missed the cache)
+  var wide: [Int] = []
+  for v in vs:
+    var ctrs: [Str] = []
+    var stores = 0
+    if not has_int(chosen, v) and nl_streams(n, g.vars[v].name, &ctrs, &stores) and stores > 0:
+      let w = g.vars[v].nlw
+      emit(&g, "if (" + w + " < 3) " + w + " = vu_nl_widen(&" + var_lv(g, v) + ", " + w + ", 3);")
+      g.nl_fix[v] = "3"
+      wide.push(v)
   if chosen.len == 0:
     let cur = g.nl_cur
     g.nl_cur = n.id
     let d0 = stmt(&g, n)
     g.nl_cur = cur
+    for v in wide: g.nl_fix.remove(v)
     return d0
   var wr: [Bool] = []
   for v in chosen: wr.push(nl_writes(n, g.vars[v].name))
@@ -9888,6 +9951,7 @@ fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
     restore(&g, before)
     close(&g)
     for v in vs: g.nl_fix.remove(v)
+    for v in wide: g.nl_fix[v] = "3"
     opened = true
   for c in 0..total:
     var conds: [Str] = []
@@ -9918,6 +9982,7 @@ fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
     close(&g)
   g.nl_mult = mult
   for v in chosen: g.nl_fix.remove(v)
+  for v in wide: g.nl_fix.remove(v)
   for v in vs:
     if nl_pushes(n, g.vars[v].name):
       let w = g.vars[v].nlw
@@ -10283,7 +10348,7 @@ fn pm_why(var g: G, n: Node) -> Str:
 fn stmt(var g: G, n: Node) -> Bool:
   let k = n.k
   if g.nl_n > 0 and n.id != g.nl_cur and (k == "range" or k == "each" or k == "while" or (k == "if" and n.op == "unordered")):
-    let vs = nl_loop_vars(g, n)
+    let vs = nl_here(g, n, nl_loop_vars(g, n))
     if vs.len > 0:
       # (the loop's spares before its copies, which share them: as for lix_loop below)
       var sp: [Int] = []

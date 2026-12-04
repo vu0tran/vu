@@ -1,0 +1,52 @@
+# attack: [Int]s kept narrow stored at a loop's counter: by a function through a var parameter (twice, the second widening to 8 bytes), a loop of no passes then a push past 4 bytes, a list stored from its own elements at other places while it widens, a stored list beside one pushed in the same loop, and a loop over three lists that widens the stored one before it and leaves it with break: every value as Python computes it
+# expect: output 57671044 27999999999994 100000000004 101380889 494708400000000000 629145000 777 77600000 2098
+fn mix(var zs: [Int], xs: [Int], ys: [Int], m: Int) -> Int:
+  var t = 0
+  for i in 0..zs.len:
+    zs[i] = xs[i] * m - ys[i]
+    t += xs[i] + ys[i]
+  return t
+
+fn early(var zs: [Int], stop: Int) -> Int:
+  for i in 0..zs.len:
+    if i == stop: return i
+    zs[i] = i * 100000
+  return -1
+
+fn main():
+  let n = 1048576
+  var xs: [Int] = []
+  var ys: [Int] = []
+  for i in 0..n:
+    xs.push(i % 50)
+    ys.push(i % 7)
+  var zs = [0] * n
+  var t = mix(&zs, xs, ys, 1)
+  t += mix(&zs, xs, ys, 1000000000000)
+  var a = zs[n - 1] + zs[3]
+  var es = [5] * n
+  for i in 0..0: es[i] = 1000
+  es.push(99999999999)
+  var b = es[0] + es[n]
+  var ss = [1] * n
+  for r in 0..3:
+    for i in 0..n: ss[i] = ss[(i * 13) % n] + ss[i] * 2 + r
+  var c = 0
+  for x in ss: c +%= x
+  var gs = [0] * n
+  var grow: [Int] = []
+  for r in 0..2:
+    for i in 0..n:
+      gs[i] = i * (r + 1) * 300
+      if i % 1000 == 0: grow.push(gs[i] * 1000000)
+  var d = 0
+  for x in grow: d +%= x
+  var ks = [0] * n
+  var e = -1
+  for i in 0..n:
+    if i == 777:
+      e = i
+      break
+    ks[i] = i * 100000 + xs[i] * ys[i] - xs[i] * ys[i]
+  var f = ks[776] + ks[777]
+  print("{t} {a} {b} {c} {d} {gs[n - 1]} {e} {f} {grow.len}")

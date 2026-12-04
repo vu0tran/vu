@@ -1,0 +1,9 @@
+fn main():
+  let n = 4000000
+  var zs: [Int] = []
+  for i in 0..n: zs.push(0)
+  var total = 0
+  for r in 0..50:
+    for i in 0..n: zs[i] = (i * 3 + r) % 4000
+    total += zs[r]
+  print("{total}")

@@ -7280,3 +7280,52 @@ TLS or web programs, and 754 under TSan) and crashes on r22_13_chain_20000's 20,
 and the Python references differ in version (the fetch server's tokenizer and guard, time zones,
 Unicode 15.1 in run_norm). main (dfada2f7) fails run_mcp_fetch.sh with the same counts (16, 30, 1421,
 1500 of 3000), and run_json.sh with leak detection off passes 109 of 109. Linux is CI's.
+
+## Narrow lists stored element by element (branch nl-store-widths)
+
+Found while measuring language ideas against C: `zs[i] = xs[i] * 3 + ys[i]` over three lists of 4M ran
+2.5 times the instructions of the same program with narrow lists off (VU_NL=0), and twice C's time.
+`var zs = [0] * n` is kept at 1 byte, and a loop's copies (nl_versions) are made for the lists it
+uses most, at most two of them (16 copies): the stored list, counted a quarter, got none, so every
+store tested the width and took the general way, never vectorized. With the list alone it did get
+copies, but they were chosen once for the outer loop: the first pass's values widened it to 2 bytes,
+and every later pass ran the general copy too.
+
+Two changes in c4_stmt.vu, for a list a loop changes only by storing each element in turn (`xs[i] = v`
+at the counter of a range loop around the store, and no push or sort: nl_streams):
+- nl_here: when only a loop nested in this one stores it so, at that nested loop's own counter, the
+  nested loop makes its copies, each time it starts, by the width the list has then.
+- nl_versions: one that still gets no copies is widened to 8 bytes for good before the loop
+  (vu_nl_widen to 3), and is a plain 8-byte list in every copy.
+A list stored at other places keeps what it had. Both were measured the wider way first, and both
+lost on bench/round4/narrow_lists/graph.vu: its distances and queue widened to 8 bytes took 2.9 s
+instead of 2.2 (more of the search's random reads missed the cache), and left to the loop over a
+vertex's few edges, which tested their widths each time it started, 4.0 s. A list stored by an inner
+loop at the outer loop's counter stays with the outer loop (outer.vu: the two-pass inner loop starts
+2M times).
+
+Measured on the M1 Max, `--release`, instructions retired and user time, median of 3, old = main
+(c91d9b76), outputs identical:
+
+| bench/nlstore | old | new |
+|---|---|---|
+| three.vu (C with int64_t arrays: 1.71 G, 0.12 s) | 5.32 G, 0.26 s | 2.14 G, 0.15 s |
+| store.vu (C: 0.91 G, 0.07 s) | 3.91 G, 0.17 s | 0.75 G, 0.06 s |
+| alone.vu | 3.12 G, 0.25 s | 1.31 G, 0.07 s |
+| outer.vu | 4.06 G, 0.20 s | 1.20 G, 0.07 s |
+
+bench/round4/narrow_lists (bench.py, 5 runs, main against this branch): sum, hist, gather, sort and
+graph the same instructions (to 0.1%) and times within the runs' spread; graph's C is the same size.
+The compiler checking itself: 4.802 G against 4.814 G.
+
+Attack rounds: (1) my own review: a list stored by a two-pass inner loop at the outer loop's counter
+was sent to the inner loop, which would test its width 2M times; the nested loop must store at its
+own counter (outer.vu, now 3.4 times fewer instructions instead of more). (2) tests 1706 and 1707,
+over 2^20 elements so the lists are narrow: widths grown pass by pass to 2, 4 and 8 bytes and
+negative, the stored list among three and alone, stored at an outer counter, from its own elements
+elsewhere while widening, beside a pushed list, a loop of no passes then a push, and `break` out of a
+loop that widened its list before starting: all as Python computes them, ASan/UBSan clean, no C
+warnings. Found nothing. (3) a narrow list as a parameter: only borrowed parameters take one, which a
+function can't store into, so the widening can't reach a caller's list. Found nothing.
+Tests: tests/run_quick.sh '' (1235 targeted, all pass). Not run here: the full gate (macOS can't run
+it, see 0.4.0's gate note); Linux is CI's.

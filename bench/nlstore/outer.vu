@@ -1,0 +1,11 @@
+fn main():
+  let n = 2000000
+  var xs: [Int] = []
+  for i in 0..n: xs.push((i * 7919) % 1000)
+  var us = [0] * n
+  for r in 0..20:
+    for i in 0..n:
+      for k in 0..2: us[i] = us[i] + xs[(i * 7 + k) % n] * (k + 1) - r
+  var s = 0
+  for x in us: s += x
+  print("{s}")
