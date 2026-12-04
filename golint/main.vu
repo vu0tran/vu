@@ -43,6 +43,7 @@ import gofmt
 import goimports
 
 extern "sys_glue.c":
+  fn gl_replace(ffi: Ffi, path: Str, src: Str) -> Bool
   fn gl_getcwd(ffi: Ffi) -> Str
   fn gl_isatty(ffi: Ffi, fd: Int) -> Bool
   fn gl_ncpu(ffi: Ffi) -> Int
@@ -260,14 +261,61 @@ fn fmt_debug(fs: Fs, argv: [Str]):
   write(gofmt.diff(src, out))
   for ch in gofmt.changes_of(gofmt.diff(src, out)): print("change {ch.from}-{ch.to}: " + "\n".join(ch.lines))
 
-# gofmt's issues for the package's files (not the generated ones whose issues are dropped anyway)
-fn gofmt_issues(c: cfg.Cfg, p: pkg.Pkg, var issues: [pkg.Issue]):
+fn rewrite_rules(c: cfg.Cfg) -> [gofmt.Rule]:
   let gs = cfg.lsettings(c, "gofmt")
-  let simplify = doc.bool_of(c.d, doc.get(c.d, gs, "simplify"), true)
   var rules: [gofmt.Rule] = []
   let rr = doc.get(c.d, gs, "rewrite-rules")
   if rr >= 0 and c.d.kind[rr] == doc.K_SEQ:
     for it in c.d.kids[rr]: rules.push(gofmt.Rule(doc.str_of(c.d, doc.get(c.d, it, "pattern"), ""), doc.str_of(c.d, doc.get(c.d, it, "replacement"), "")))
+  return rules
+
+# Apply only formatters that survived the exclusion and nolint filters. A
+# file can occur in both the package and its test variant.
+fn fix_formatted(fs: Fs, os: Os, ffi: Ffi, c: cfg.Cfg, issues: [proc.Iss], package_args: [Str]) -> Bool throws:
+  var formatters: {Str: Int} = {}
+  for issue in issues:
+    var bit = 0
+    if issue.linter == "gofmt": bit = 1
+    elif issue.linter == "goimports": bit = 2
+    else: continue
+    formatters[issue.path] = formatters.get(issue.path, 0) | bit
+  let rules = rewrite_rules(c)
+  let gs = cfg.lsettings(c, "gofmt")
+  let simplify = doc.bool_of(c.d, doc.get(c.d, gs, "simplify"), true)
+  let imports = cfg.lsettings(c, "goimports")
+  let local = ",".join(doc.strs_of(c.d, doc.get(c.d, imports, "local-prefixes")))
+  var names: {Str: Str} = {}
+  for path, mask in formatters:
+    if (mask & 2) == 0: continue
+    var cmd = ["go", "list", "-deps", "-f", "{{{{.ImportPath}}}} {{{{.Name}}}}"]
+    for arg in package_args: cmd.push(arg + "")
+    let packages = os.output(cmd)?
+    for line in packages.split("\n"):
+      let pair = line.split(" ")
+      if pair.len == 2: names[pair[0]] = pair[1] + ""
+    break
+  var changed = false
+  for path, mask in formatters:
+    let src = fs.read(path)?
+    var text = src + ""
+    var err = ""
+    if (mask & 1) != 0:
+      text = gofmt.format(text, simplify, rules, &err)
+      if err != "": fail path + ": " + err
+    if (mask & 2) != 0:
+      text = goimports.process(text, local, names, &err)
+      if err != "": fail path + ": " + err
+    if text == src: continue
+    if fs.read(path)? != src: fail path + ": changed during formatting"
+    if not gl_replace(ffi, path, text): fail path + ": could not replace file"
+    changed = true
+  return changed
+
+# gofmt's issues for the package's files (not the generated ones whose issues are dropped anyway)
+fn gofmt_issues(c: cfg.Cfg, p: pkg.Pkg, var issues: [pkg.Issue]):
+  let gs = cfg.lsettings(c, "gofmt")
+  let simplify = doc.bool_of(c.d, doc.get(c.d, gs, "simplify"), true)
+  let rules = rewrite_rules(c)
   for fi in 0..p.paths.len:
     if c.gen_mode == "strict" and p.strict_gen[fi]: continue
     if c.gen_mode == "lax" and (p.strict_gen[fi] or p.lax_gen[fi]): continue
@@ -638,7 +686,7 @@ fn spec_keys(fs: Fs, specs: [Spec], srcs: {Str: Str}, h: [Int], var kw: {Str: In
       for ip in file_imports(src, &kw):
         let j = byip.get(ip, -1)
         if j < 0 and rmods.len > 0:
-          # (a package of a locally replaced module: its files, and those it imports)
+          # (a local package outside the selected specs: its files, and those it imports)
           let eh = ext_hash(fs, ip, rmods, rdirs, &ext, &kw)
           if eh != "":
             if f.endswith("_test.go"): xt[i] = xt[i] + eh
@@ -1316,13 +1364,8 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   # an error before anything runs, so CI can't pass on a check that never ran)
   let quiet = os.env("VGOLINT_QUIET").len > 0
   let strict = os.env("VGOLINT_REQUIRE_ALL").len > 0 or os.env("CI") in ["true", "1"]
-  # Fixes and cross-package facts need the upstream analyzers. Delegate the
-  # original invocation before writing files or consulting the native cache.
   let fix = doc.bool_of(c.d, doc.at(c.d, c.d.root, "issues.fix"), false)
-  if fix or (strict and os.env("VGOLINT_GOLANGCI_LINT") != ""):
-    if os.env("VGOLINT_GOLANGCI_LINT") == "":
-      eprint("vgolint: --fix requires VGOLINT_GOLANGCI_LINT to name the upstream executable")
-      exit(3)
+  if (fix or strict) and os.env("VGOLINT_GOLANGCI_LINT") != "":
     exit(upstream.delegate(os, "VGOLINT_GOLANGCI_LINT", argv))
   var skipped: [Str] = []
   for n in c.enabled:
@@ -1347,17 +1390,19 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     if skipped.len > 0: eprint("level=warning msg=\"[vgolint] linters not implemented yet, skipped: " + ", ".join(skipped) + "\"")
     if vskip.len > 0: eprint("level=warning msg=\"[vgolint] govet analyzers not implemented yet, skipped: " + ", ".join(vskip) + "\"")
     if rskip.len > 0: eprint("level=warning msg=\"[vgolint] revive rules not implemented yet, skipped: " + ", ".join(rskip) + "\"")
+  var package_args: [Str] = []
+  if c.tests: package_args.push("-test")
+  if c.build_tags.len > 0: package_args.push("-tags=" + ",".join(c.build_tags))
+  let mode = doc.str_of(c.d, doc.at(c.d, c.d.root, "run.modules-download-mode"), "")
+  if mode != "": package_args.push("-mod=" + mode)
+  package_args.push("--")
+  if o.args.len == 0: package_args.push("./...")
+  for pattern in o.args: package_args.push(pattern + "")
+  var load_cmd = ["go", "list", "-export", "-f", "{{{{\"\"}}}}"]
+  for arg in package_args: load_cmd.push(arg + "")
   if strict:
     # The native front end can analyze invalid packages. Ask the compiler
     # for export data, including test variants, before accepting cached issues.
-    var load_cmd = ["go", "list", "-export", "-f", "{{{{\"\"}}}}"]
-    if c.tests: load_cmd.push("-test")
-    if c.build_tags.len > 0: load_cmd.push("-tags=" + ",".join(c.build_tags))
-    let mode = doc.str_of(c.d, doc.at(c.d, c.d.root, "run.modules-download-mode"), "")
-    if mode != "": load_cmd.push("-mod=" + mode)
-    load_cmd.push("--")
-    if o.args.len == 0: load_cmd.push("./...")
-    for pattern in o.args: load_cmd.push(pattern + "")
     let status = os.run(load_cmd)?
     if status != 0: exit(status)
   # (the build context, as golangci-lint's loader gets it from the go command: GOOS, GOARCH, cgo, the
@@ -1379,9 +1424,15 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
         if v > gmax: gmax = v
     if gmax > 0: c.build_tags.push("@gover={gmax}")
   let shc = share(c)
-  run_lint(fs, os, ffi, o, shc)?
+  if fix:
+    # A successful rewrite returns for a fresh pass at the new line positions.
+    run_lint(fs, os, ffi, o, shc.share(), package_args)?
+    if strict:
+      let status = os.run(load_cmd)?
+      if status != 0: exit(status)
+  run_lint(fs, os, ffi, o, shc, [])?
 
-fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg]) throws:
+fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], fix_args: [Str]) throws:
   let c = shc.value
   # (VGOLINT_T=1: each phase's time on stderr, and each package that takes over 0.3 s)
   let tm = os.env("VGOLINT_T") == "1"
@@ -1484,6 +1535,10 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg]) throws:
   var probe = tc.new_prog("", "")
   tc.read_gomod(fs, &probe, ".")
   let modpath = probe.mod_path + ""
+  # Scoped runs can import local packages outside the selected specs.
+  if use_cache and modpath != "":
+    rmods.push(modpath + "")
+    rdirs.push(".")
   var goroot = os.env("GOROOT")
   var modcache = os.env("GOMODCACHE")
   # as golangci-lint finds them: from the go command on PATH (setup-go, Homebrew, a GOPATH of its own)
@@ -1766,6 +1821,8 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg]) throws:
   if results.len == 0 and perrs.len == 0 and not test_pkg:
     eprint("level=error msg=\"Running error: context loading failed: no go files to analyze: running `go mod tidy` may solve the problem\"")
     exit(5)
+  if fix_args.len > 0 and perrs.len == 0:
+    if fix_formatted(fs, os, ffi, c, all, fix_args)?: return
   for e in perrs: eprint("level=error msg=\"[linters_context] typechecking error: " + e + "\"")
   var wi = 0
   while wi + 1 < warnings.len:

@@ -6759,6 +6759,10 @@ fn narrow_mapper_files(var c: C, n: Int, m: Int) -> Int:
 # several files shares its type parameters), or can't be told (no parents for its file)
 fn tp_owner_merged(var c: C, d: Int) -> Bool:
   if d >= c.bd.value.parent.len: return true
+  # Polymorphic this points directly to the interface or class declaration.
+  if c.t.value.nd[d].k in [ast.N_INTERFACE, ast.N_CLASS]:
+    let owner = types.nsym_get(c, d, -1)
+    return owner >= 0 and types.ckl_has(c.ffi, c.hy_more, owner)
   var container = c.bd.value.parent[d]
   if container >= 0 and container < c.bd.value.parent.len and c.t.value.nd[container].k == ast.N_LIST: container = c.bd.value.parent[container]
   if container < 0 or container >= c.t.value.nd.len: return true

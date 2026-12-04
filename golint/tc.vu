@@ -164,6 +164,8 @@ type Prog:
   ssa_pure: {Str: Bool} = {}
   trace: Bool = false   # (VGOLINT_T=1: each imported file parsed, on stderr)
   fnames: {Int: Str} = {}   # (errcheck.full_name of each object asked about)
+  print_packages: {Str: Bool} = {}
+  print_wrappers: {Str: Int} = {}
   pkinds: {Int: Int} = {}   # (printf.name_and_kind: each object's print kind, -1 none)
   stream: Bool = false      # the linted files are read through mfile (main.stream_lint)
   dps: [Shared[DepPkg]] = []   # (Pk.dpi: a package's files, from dsrc)
@@ -1099,6 +1101,15 @@ fn ident_at(s: Str, i: Int) -> Str:
 # index_file's result from the lines of a gofmt'ed file: top-level declarations start in column 0,
 # and the specs of a parenthesized group are indented by one tab.
 fn index_lines(src: Str) -> Index:
+  # Explicit semicolons can put several declarations on one line.
+  var semi = src.find(";")
+  while semi >= 0:
+    var at = semi + 1
+    while at < src.len and (src[at] == ' ' or src[at] == '\t'): at += 1
+    if at + 4 <= src.len and src[at..at + 4] in ["func", "type", "cons", "var ", "var\t", "var("]:
+      var kw = scan.keywords()
+      return index_file(src, &kw)
+    semi = src.find(";", at)
   var ix = Index("", [], [], "")
   var i = 0
   let n = src.len
@@ -2999,7 +3010,7 @@ fn go_minor(fs: Fs, dir: Str) -> Int:
 # significant first; a text is its length and its bytes.
 # Change DEP_FMT when the parser, the index or this format changes.
 
-const DEP_FMT = "vgolint-dep2"
+const DEP_FMT = "vgolint-dep3"
 
 fn key_hex(k: Str) -> Str:
   var a = 2166136261

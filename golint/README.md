@@ -10,12 +10,15 @@ error.
 `CI=true` and `CI=1` also enable strict checks. Strict native runs use
 `go list -export` with the selected packages, build tags and test setting
 before using lint results. This checks that the packages compile and can
-increase cold build time.
+increase cold build time. The native printf check follows forwarding functions
+across packages in the main module. Scoped cache keys include imported local
+source files. Other cross-package analyzer facts can differ from upstream.
 
 Set `VGOLINT_GOLANGCI_LINT` to an absolute path to a separate pinned
 golangci-lint executable for fixes and exact upstream cross-package
-analysis. Strict runs with this setting use the upstream analyzers. Fix
-requests require the setting and run upstream before any native mutation.
+analysis. Strict runs with this setting use the upstream analyzers. Native
+fixes reformat files with reported gofmt or goimports issues and rerun lint.
+Other analyzer fixes require the upstream executable.
 Set `VU_REQUIRE_UPSTREAM=1` to fail if the pinned linter path is missing.
 
 ```
@@ -401,7 +404,7 @@ it (`golangci-lint cache clean`) before comparing.
 | `--output.text.{print-linter-name,print-issued-lines,colors}`, `--output.tab.{print-linter-name,colors}`, `--output.junit-xml.extended` | supported |
 | `--max-issues-per-linter`, `--max-same-issues`, `--uniq-by-line` | supported, in golangci-lint's warm-cache order (below) |
 | `-n/--new`, `--new-from-rev`, `--new-from-merge-base`, `--new-from-patch`, `--whole-files` | supported (git diff, untracked files count as new) |
-| `--fix` | delegates to `VGOLINT_GOLANGCI_LINT` or fails |
+| `--fix` | native gofmt and goimports, or delegates when configured |
 | `--cpu-profile-path`, `--mem-profile-path`, `--trace-path` | accepted, ignored |
 | `--color`, `-v`, `-h` | `--color` supported (colors as fatih/color decides: a terminal, `TERM` not `dumb`, no `NO_COLOR`); `-v` accepted |
 
@@ -439,7 +442,7 @@ Each format byte-identical to golangci-lint's on the same issues: text (colors, 
 carets, the summary), tab (tabwriter alignment), json (report with the linters list and warnings),
 html, checkstyle, code-climate (MD5 fingerprints), junit-xml (plain and extended), teamcity and
 sarif. Checked on uuid with all nine at once (`--output.*.path`): eight identical, json identical
-except `SuggestedFixes` (vgolint has no fixes yet). Warnings go to stderr as
+except `SuggestedFixes` (formatter fixes only). Warnings go to stderr as
 `level=warning msg="[runner/...] ..."`.
 
 The per-linter and same-text limits keep the first issues in golangci-lint's processing order,

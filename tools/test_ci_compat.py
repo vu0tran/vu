@@ -69,14 +69,52 @@ def golint(d, reference):
     run(d, "vgolint", "run", "--tests=false", "./...")
     run(d, "vgolint", "run", "--tests=false", "./...", status=2, VU_REQUIRE_UPSTREAM="1")
     run(d, "vgolint", "run", "--tests=false", "./...", status=17, VGOLINT_GOLANGCI_LINT=reference)
-    run(d, "vgolint", "run", "--fix", status=3)
+    run(d, "vgolint", "run", "--fix", status=1)
     with (d / ".golangci.yml").open("a") as f:
         f.write("issues:\n  fix: true\n")
-    run(d, "vgolint", "run", status=3)
+    run(d, "vgolint", "run", status=1)
     run(d, "vgolint", "run", "--fix=false", "--tests=false", "./...")
+    with (d / ".golangci.yml").open("a") as f:
+        f.write("""formatters:
+  enable: [gofmt, goimports]
+  settings:
+    gofmt:
+      rewrite-rules:
+        - pattern: interface{}
+          replacement: any
+  exclusions:
+    paths: [ignored.go]
+""")
+    source = d / "check.go"
+    source.write_text("package check;func Demo(x interface{})interface{}{return x}\n")
+    source.chmod(0o640)
+    ignored = d / "ignored.go"
+    ignored.write_text("package check;var Other=1\n")
+    for _ in range(2):
+        run(d, "vgolint", "run", "--tests=false", "./...")
+        assert source.read_text() == "package check\n\nfunc Demo(x any) any { return x }\n"
+        assert source.stat().st_mode & 0o777 == 0o640
+        assert ignored.read_text() == "package check;var Other=1\n"
     result = run(d, "vgolint", "run", "--fix", "--issues-exit-code=0", "./...",
                  status=17, VGOLINT_GOLANGCI_LINT=reference)
     assert result.stdout.splitlines() == ["run", "--fix", "--issues-exit-code=0", "./..."]
+
+    (d / ".golangci.yml").write_text('version: "2"\nlinters:\n  default: none\n  enable: [govet]\n')
+    for package in ("inner", "outer", "app"):
+        (d / package).mkdir()
+    inner = d / "inner" / "say.go"
+    (d / "outer" / "report.go").write_text(
+        'package outer; import "example.org/check/inner"; func Report(f string, a ...any) { inner.Say(f, a...) }\n'
+    )
+    (d / "app" / "main.go").write_text(
+        'package app; import "example.org/check/outer"; func Demo() { outer.Report("%d", "wrong") }\n'
+    )
+    for forward in (False, True, False):
+        inner.write_text('package inner; import "fmt"; func Say(f string, a ...any) { fmt.Printf(f, a...) }\n'
+                         if forward else 'package inner; func Say(f string, a ...any) {}\n')
+        result = run(d, "vgolint", "run", "./app", status=int(forward))
+        if forward:
+            assert "wrong type string" in result.stdout
 
 
 def lint(d, reference):
@@ -90,6 +128,36 @@ def lint(d, reference):
     result = run(d, "vlint", "--type-aware", "--quiet", "a b.ts", status=17, VLINT_OXLINT=reference)
     assert result.stdout.splitlines() == ["--type-aware", "--quiet", "a b.ts"]
     run(d, "vlint", "--type-aware", status=2, VLINT_OXLINT=str(bins / "vlint"))
+
+    rules = {
+        "import/consistent-type-specifier-style": ["error", "prefer-top-level-if-only-type-imports"],
+        "typescript/no-import-type-side-effects": "error",
+        "typescript/explicit-function-return-type": ["error", {"allowedNames": ["load"]}],
+        "react/jsx-boolean-value": ["error", "never", {"always": ["active"]}],
+        "react/jsx-fragments": "error",
+        "react/jsx-curly-brace-presence": "error",
+        "react/forbid-component-props": ["error", {"forbid": [
+            {"propNamePattern": "data-*", "allowedFor": ["Box"]},
+        ]}],
+    }
+    (d / ".oxlintrc.json").write_text(json.dumps({
+        "categories": {"correctness": "off"}, "plugins": ["react", "import", "typescript"], "rules": rules,
+    }))
+    view = d / "view.tsx"
+    view.write_text('import {type A, B} from "a"; const load = () => 1; const x = <><Box active={true} data-x="a"/></>;')
+    run(d, "vlint", "--quiet", "view.tsx")
+    view.write_text('import {type A} from "a"; const x = function() { return; }; const y = <React.Fragment><UI.Box active data-x={"a"}/></React.Fragment>;')
+    result = run(d, "vlint", "--quiet", "-f", "stylish", "view.tsx", status=1)
+    for rule in rules:
+        assert rule.split("/")[1] in result.stdout, result.stdout
+    (d / ".oxlintrc.json").write_text(json.dumps({
+        "plugins": ["import"], "rules": {"import/consistent-type-specifier-style": ["error", "prefer-inline"]},
+    }))
+    view.write_text('import type {Foo} from "./app.d.css.ts"; export type X = Foo;')
+    run(d, "vlint", "--quiet", "view.tsx")
+    view.write_text('import {type Foo} from "./app.d.css.ts"; export type X = Foo;')
+    run(d, "vlint", "--quiet", "view.tsx", status=1)
+    view.unlink()
 
     (d / "tsconfig.json").write_text('{"compilerOptions":{"strict":true}}')
     (d / ".oxlintrc.json").write_text(json.dumps({
@@ -131,6 +199,33 @@ export function unsafe(value?: {time: Date}) {
 """)
     result = run(d, "vtsc", "--noEmit", status=2)
     assert "TS2564" in result.stdout and "TS18048" in result.stdout
+    (d / "first.d.ts").write_text("interface Chain<T> { value: T }")
+    (d / "second.d.ts").write_text("interface Chain<T> { fill(): this }")
+    source.write_text("""
+const stored = {items: [{id: 1, extra: true}]};
+stored satisfies {items: {id: number}[]};
+declare const chain: Chain<number>;
+export const value: {fill(): {value: number}} = chain;
+declare const f: () => number | Promise<number>;
+export const p: Promise<number> = Promise.resolve().then(f);
+export const commit: () => Promise<{kind: 'a', result: 'x' | 'y'} | {kind: 'b'}> =
+  () => Promise.resolve({kind: 'a', result: Math.random() ? 'x' : 'y'});
+declare const parts: string[];
+new Map(parts.map(x => [`key/${x}`, x])).get('key');
+type Call = (...args: [string, string?, ((x: number) => void)?]) => void;
+export const call: Call = (first, ...rest) => rest.find(x => typeof x === 'function')?.(1);
+type Handlers<T> = { [K in keyof T]: () => Promise<T[K]> | T[K] };
+declare function register<T>(spec: T, handlers: Partial<Handlers<T>>): void;
+register({read: 1}, {read: () => new Promise(() => {})});
+""")
+    run(d, "vtsc", "--noEmit")
+    source.write_text(source.read_text().replace("value: number", "value: string")
+                      .replace("p: Promise<number>", "p: Promise<string>")
+                      .replace("?.(1)", "?.('bad')").replace("? 'x' : 'y'", "? 'x' : 'z'"))
+    result = run(d, "vtsc", "--noEmit", status=2)
+    assert result.stdout.count("TS2322") >= 3 and "TS2345" in result.stdout, result.stdout
+    source.write_text("export const direct: {items: {id: number}[]} = {items: [{id: 1, extra: true}]};")
+    assert "TS2353" in run(d, "vtsc", "--noEmit", status=2).stdout
     source.write_text((repo / "ts/vtests/labeled-jumps/b.ts").read_text())
     assert "not checked" in run(d, "vtsc", "--noEmit", status=2).stderr
     result = run(d, "vtsc", "--jobs", "2", "-p", "tsconfig.json", status=17, VTSC_TSC=reference)
