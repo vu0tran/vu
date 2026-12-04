@@ -1,0 +1,298 @@
+# render: a path tracer. A closed box (red and green side walls, a light in the ceiling) holds a
+# mirror sphere, a glass sphere and a grid of small colored ones. Every diffuse hit samples the
+# light directly (next-event estimation); paths end by Russian roulette. The random numbers are
+# splitmix64 seeded by the pixel, and there's no trig or pow, so the image is the same bits on every
+# run, thread count and machine. Writes a binary PPM (P6) to stdout.
+#   render [SIZE] [SAMPLES]      a SIZE x SIZE image, SAMPLES paths per pixel
+const PI = 3.141592653589793
+const EPS = 0.0001
+const MAX_DEPTH = 12
+# the light: a square in the ceiling (y = 1), facing down
+const LX0 = 0.35
+const LZ0 = -0.65
+const LW = 0.3
+const LE = 14.0
+const MIRROR = 1
+const GLASS = 2
+
+type V:
+  x, y, z: Float
+
+fn add(a: V, b: V) -> V:
+  return V(a.x + b.x, a.y + b.y, a.z + b.z)
+
+fn sub(a: V, b: V) -> V:
+  return V(a.x - b.x, a.y - b.y, a.z - b.z)
+
+fn scale(a: V, s: Float) -> V:
+  return V(a.x * s, a.y * s, a.z * s)
+
+fn mul(a: V, b: V) -> V:
+  return V(a.x * b.x, a.y * b.y, a.z * b.z)
+
+fn dot(a: V, b: V) -> Float:
+  return a.x * b.x + a.y * b.y + a.z * b.z
+
+# dot(a, a), with one argument: gcc warns (-Wrestrict) when one value goes to two parameters
+fn norm2(a: V) -> Float:
+  return a.x * a.x + a.y * a.y + a.z * a.z
+
+fn unit(a: V) -> V:
+  return scale(a, 1.0 / sqrt(norm2(a)))
+
+# a sphere's shape, kept apart from its look: the loops that test every sphere read only this
+type Ball:
+  cx, cy, cz, r2: Float
+
+type Look:
+  cr, cg, cb: Float
+  mat: Int
+
+# splitmix64: the state steps by the golden ratio; the output is a mix of it
+fn rnd(var s: Int) -> Float:
+  s = s +% -7046029254386353131
+  var z = s
+  z = (z ^ (z >>> 30)) *% -4658895280553007687
+  z = (z ^ (z >>> 27)) *% -7723592293110705685
+  z = z ^ (z >>> 31)
+  return float(z >>> 11) * (1.0 / 9007199254740992.0)
+
+# a pixel's first state: its index, mixed (consecutive states would give neighbors the same
+# sequence, one step apart)
+fn seed(i: Int) -> Int:
+  var z = i *% -7046029254386353131
+  z = (z ^ (z >>> 30)) *% -4658895280553007687
+  z = (z ^ (z >>> 27)) *% -7723592293110705685
+  return z ^ (z >>> 31)
+
+fn scene(var ss: [Ball], var looks: [Look]):
+  ss.push(Ball(0.28, 0.2, -0.62, 0.04))
+  looks.push(Look(0.95, 0.95, 0.95, MIRROR))
+  ss.push(Ball(0.72, 0.2, -0.36, 0.04))
+  looks.push(Look(0.95, 0.95, 0.95, GLASS))
+  # a grid of small spheres on the floor, skipping those inside the big ones' footprints
+  for i in 0..8:
+    for j in 0..8:
+      let x = 0.08 + float(i) * 0.12
+      let z = -0.92 + float(j) * 0.12
+      let r = 0.035
+      let ax = x - 0.28
+      let az = z + 0.62
+      let bx = x - 0.72
+      let bz = z + 0.36
+      if ax * ax + az * az >= 0.0625 and bx * bx + bz * bz >= 0.0625:
+        let c = (i * 8 + j) % 6
+        ss.push(Ball(x, r, z, r * r))
+        looks.push(Look(0.2 + 0.12 * float(c), 0.85 - 0.11 * float(c), 0.3 + 0.1 * float((c * 5) % 6), 0))
+
+# the nearest sphere the ray o + t d meets past EPS and before tmax: its index, or -1 (t in tt)
+fn nearest(ss: [Ball], o: V, d: V, tmax: Float, var tt: Float) -> Int:
+  var best = -1
+  var tb = tmax
+  for k in 0..ss.len:
+    let ox = o.x - ss[k].cx
+    let oy = o.y - ss[k].cy
+    let oz = o.z - ss[k].cz
+    let b = ox * d.x + oy * d.y + oz * d.z
+    let c = ox * ox + oy * oy + oz * oz - ss[k].r2
+    let disc = b * b - c
+    if disc > 0.0:
+      let sq = sqrt(disc)
+      var t = -b - sq
+      if t <= EPS: t = -b + sq
+      if t > EPS and t < tb:
+        tb = t
+        best = k
+  tt = tb
+  return best
+
+# does any sphere block the segment from o along d (a unit vector) of length dist?
+fn blocked(ss: [Ball], o: V, d: V, dist: Float) -> Bool:
+  for k in 0..ss.len:
+    let ox = o.x - ss[k].cx
+    let oy = o.y - ss[k].cy
+    let oz = o.z - ss[k].cz
+    let b = ox * d.x + oy * d.y + oz * d.z
+    let c = ox * ox + oy * oy + oz * oz - ss[k].r2
+    let disc = b * b - c
+    if disc > 0.0:
+      let sq = sqrt(disc)
+      let t0 = -b - sq
+      let t1 = -b + sq
+      if (t0 > EPS and t0 < dist) or (t1 > EPS and t1 < dist): return true
+  return false
+
+# a cosine-weighted direction around the unit normal n: a point in the unit disk (by rejection,
+# so no trig) lifted onto the hemisphere, in a basis built from n (Duff et al. 2017)
+fn bounce(n: V, var s: Int) -> V:
+  var a = 0.0
+  var b = 0.0
+  while true:
+    a = rnd(&s) * 2.0 - 1.0
+    b = rnd(&s) * 2.0 - 1.0
+    if a * a + b * b < 1.0: break
+  let h = sqrt(1.0 - a * a - b * b)
+  var sign = 1.0
+  if n.z < 0.0: sign = -1.0
+  let p = -1.0 / (sign + n.z)
+  let q = n.x * n.y * p
+  let t1 = V(1.0 + sign * n.x * n.x * p, sign * q, -sign * n.x)
+  let t2 = V(q, sign + n.y * n.y * p, -n.y)
+  return add(add(scale(t1, a), scale(t2, b)), scale(n, h))
+
+fn radiance(ss: [Ball], looks: [Look], o0: V, d0: V, var s: Int) -> V:
+  var o = o0
+  var d = d0
+  var thr = V(1.0, 1.0, 1.0)
+  var col = V(0.0, 0.0, 0.0)
+  var specular = true
+  for depth in 0..MAX_DEPTH:
+    var tw = 1.0e30
+    # the walls: the box is convex and the ray is inside, so the nearest wall is the first one
+    # of the three it heads for; heading out through the open front ends the path
+    var wall = -1
+    if d.x > 0.0:
+      tw = (1.0 - o.x) / d.x
+      wall = 0
+    elif d.x < 0.0:
+      tw = -o.x / d.x
+      wall = 1
+    if d.y > 0.0:
+      let t = (1.0 - o.y) / d.y
+      if t < tw:
+        tw = t
+        wall = 2
+    elif d.y < 0.0:
+      let t = -o.y / d.y
+      if t < tw:
+        tw = t
+        wall = 3
+    if d.z < 0.0:
+      let t = (-1.0 - o.z) / d.z
+      if t < tw:
+        tw = t
+        wall = 4
+    elif d.z > 0.0:
+      let t = -o.z / d.z
+      if t < tw:
+        tw = t
+        wall = 5
+    var ts = 0.0
+    let k = nearest(ss, o, d, tw, &ts)
+    var n = V(0.0, 0.0, 0.0)
+    var alb = V(0.75, 0.75, 0.75)
+    var mat = 0
+    var p = o
+    if k >= 0:
+      p = add(o, scale(d, ts))
+      n = scale(V(p.x - ss[k].cx, p.y - ss[k].cy, p.z - ss[k].cz), 1.0 / sqrt(ss[k].r2))
+      alb = V(looks[k].cr, looks[k].cg, looks[k].cb)
+      mat = looks[k].mat
+    else:
+      if wall == 5: break
+      p = add(o, scale(d, tw))
+      if wall == 0:
+        n = V(-1.0, 0.0, 0.0)
+        alb = V(0.25, 0.75, 0.25)
+      elif wall == 1:
+        n = V(1.0, 0.0, 0.0)
+        alb = V(0.75, 0.25, 0.25)
+      elif wall == 2:
+        n = V(0.0, -1.0, 0.0)
+        if p.x > LX0 and p.x < LX0 + LW and p.z > LZ0 and p.z < LZ0 + LW:
+          if specular: col = add(col, scale(thr, LE))
+          break
+      elif wall == 3:
+        n = V(0.0, 1.0, 0.0)
+      else:
+        n = V(0.0, 0.0, 1.0)
+    if mat == 0:
+      if dot(n, d) > 0.0: n = scale(n, -1.0)
+      # the light, sampled directly
+      let l = V(LX0 + rnd(&s) * LW, 1.0, LZ0 + rnd(&s) * LW)
+      let w = sub(l, p)
+      let dist2 = norm2(w)
+      let dist = sqrt(dist2)
+      let wn = scale(w, 1.0 / dist)
+      let cs = dot(n, wn)
+      let cl = wn.y
+      if cs > 0.0 and cl > 0.0 and not blocked(ss, p, wn, dist):
+        let g = LE * cs * cl * (LW * LW) / (PI * dist2)
+        col = add(col, scale(mul(thr, alb), g))
+      thr = mul(thr, alb)
+      d = bounce(n, &s)
+      specular = false
+    elif mat == MIRROR:
+      d = sub(d, scale(n, 2.0 * dot(n, d)))
+      thr = mul(thr, alb)
+      specular = true
+    else:
+      let into = dot(n, d) < 0.0
+      var nl = n
+      var eta = 1.0 / 1.5
+      if not into:
+        nl = scale(n, -1.0)
+        eta = 1.5
+      let ddn = dot(d, nl)
+      let cos2t = 1.0 - eta * eta * (1.0 - ddn * ddn)
+      let refl = sub(d, scale(nl, 2.0 * ddn))
+      if cos2t < 0.0:
+        d = refl
+      else:
+        let tdir = unit(sub(scale(d, eta), scale(nl, ddn * eta + sqrt(cos2t))))
+        var c = 1.0 + ddn
+        if not into: c = 1.0 - dot(tdir, n)
+        let r0 = 0.04
+        let re = r0 + (1.0 - r0) * c * c * c * c * c
+        let pr = 0.25 + 0.5 * re
+        if rnd(&s) < pr:
+          d = refl
+          thr = scale(thr, re / pr)
+        else:
+          d = tdir
+          thr = scale(thr, (1.0 - re) / (1.0 - pr))
+      thr = mul(thr, alb)
+      specular = true
+    o = p
+    if depth >= 3:
+      let q = min(max(thr.x, max(thr.y, thr.z)), 0.95)
+      if rnd(&s) >= q: break
+      thr = scale(thr, 1.0 / q)
+  return col
+
+fn tone(v: Float) -> Byte:
+  let c = min(max(v, 0.0), 1.0)
+  return byte(int(sqrt(c) * 255.0 + 0.5))
+
+fn main():
+  let size = arg(1, 256)
+  let spp = arg(2, 16)
+  var ss: [Ball] = []
+  var looks: [Look] = []
+  scene(&ss, &looks)
+  # the camera: a pinhole in front of the box's open side, looking in
+  let eye = V(0.5, 0.5, 1.6)
+  let fov = 0.66
+  var rows: [[Byte]] = []
+  for _ in 0..size:
+    rows.push([0] * (size * 3))
+  par for y in 0..size:
+    for x in 0..size:
+      var s = seed(y * size + x + 1)
+      var acc = V(0.0, 0.0, 0.0)
+      for _ in 0..spp:
+        let u = (float(x) + rnd(&s)) / float(size) - 0.5
+        let v = 0.5 - (float(y) + rnd(&s)) / float(size)
+        let d = unit(V(u * fov, v * fov, -1.0))
+        # start where the ray enters the box's open side (z = 0); outside it, the pixel is black
+        let t = -eye.z / d.z
+        let o = add(eye, scale(d, t))
+        if o.x > 0.0 and o.x < 1.0 and o.y > 0.0 and o.y < 1.0:
+          acc = add(acc, radiance(ss, looks, o, d, &s))
+      let inv = 1.0 / float(spp)
+      rows[y][x * 3] = tone(acc.x * inv)
+      rows[y][x * 3 + 1] = tone(acc.y * inv)
+      rows[y][x * 3 + 2] = tone(acc.z * inv)
+  write("P6\n{size} {size}\n255\n")
+  for row in rows:
+    write(row)

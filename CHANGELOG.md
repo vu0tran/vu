@@ -7501,3 +7501,49 @@ Interned or hash-carrying map keys were measured and not done. The map already s
 hash, tags its index with part of it, and caches the last hash, so what remains is hashing the bytes
 and following the pointer to them. Reaching Int-key speed needs a different string representation,
 which every part of the runtime touches.
+
+## A path tracer (examples/render.vu)
+
+`examples/render.vu` is a CPU path tracer in about 300 lines: a closed box with a light in the
+ceiling, a mirror sphere, a glass sphere (Fresnel reflection and refraction) and a grid of small
+colored ones. Every diffuse hit samples the light directly, paths end by Russian roulette, and the
+rows run on threads with `par for`. The random numbers are splitmix64 seeded by the pixel, and there
+is no trig or pow, so the image is the same bytes on every run and thread count.
+
+The same algorithm, written the plain way in each language, is in `bench/rd.c`, `rd.rs` and
+`rd.go`, and `bench/render.sh` builds them, checks that every image is the same bytes as Vu's (they
+are, Go's too), and times them. On an M1 Max (10 cores), median of 5, with other work on the
+machine, so a few percent either way is noise:
+
+| | 512 x 512, 64 paths, 10 threads | 256 x 256, 64 paths, 1 thread |
+|---|---|---|
+| Vu | 0.848 s | 1.700 s |
+| C, Apple clang 21 (OpenMP from libomp) | 0.837 s | 1.689 s |
+| Rust 1.85, std threads | 0.858 s | 1.739 s |
+| C, gcc 14 (OpenMP) | 0.979 s | 2.003 s |
+| Go | 0.986 s | 1.986 s |
+
+Vu's C goes through clang, so for the same algorithm clang is the ceiling: Vu is within 1% of it
+(it runs 6% more instructions, its checks, in the same cycles: 2.721 G against 2.733 G at 256 x 256
+x 32 on one thread). It was 9% behind until two changes to the program, both about the list of
+spheres being kept as one list per field (struct-of-arrays):
+
+- With shape and color in one struct, the loops that test every sphere read 4 of its 8 fields, so
+  the layout cost model split it. The list is about 60 spheres, which fits in L1, so the split
+  bought no bandwidth and cost loads (one struct lets the C compiler load cx, cy and cz, r2 in pairs):
+  11.95 G instructions split, 10.94 G as one list. Shape and look are now two lists (`Ball` and `Look`),
+  as renderers usually keep them.
+- `Ball` was still split, by a setup loop that ran twice (the clearance test against the two big
+  spheres). The model weights a loop 4x per level of nesting, not by how often it runs, and that loop
+  sat three deep. It now uses the two centers directly.
+
+Both are limits of the cost model, which has no trip counts, and are left as they are here.
+
+Found while writing it: `vu fmt` moves a comment on the first line of a block out to the block's
+parent's indentation; and a call that passes one struct to two borrowed parameters (`dot(a, a)`)
+gets a `-Wrestrict` warning from gcc's audit (it is well-defined C: neither pointer writes). The
+example avoids both.
+
+Checked: `tests/try.sh` (ASan, UBSan, LSan clean, same output, no C warnings), the same image from
+the default, `--debug`, clang and `--malloc` builds (it's now in `run_differential.sh`), and
+`vu fmt` leaves the file as it is. Not measured: anything on the GPU.

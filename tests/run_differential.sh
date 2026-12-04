@@ -12,7 +12,8 @@ for f in targeted/*.vu; do
   grep -q "^# expect: output" "$f" && progs+=("$f|$(sed -n '3s/^# args: //p' "$f")")
 done
 progs+=("../examples/binarytrees.vu|12" "../examples/nbody.vu|10000" "../examples/spectralnorm.vu|200"
-        "../examples/nsieve.vu|6" "../examples/fannkuch.vu|8" "../examples/mandelbrot.vu|200")
+        "../examples/nsieve.vu|6" "../examples/fannkuch.vu|8" "../examples/mandelbrot.vu|200"
+        "../examples/render.vu|48 4")
 python3 json/gen.py 100 99 "$work/doc.json"
 progs+=("../examples/json.vu|$work/doc.json 1")
 for entry in "${progs[@]}"; do
