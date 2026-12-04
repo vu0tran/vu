@@ -3967,6 +3967,26 @@ fn implements(g: G, t: Str, i: Str) -> Bool:
 fn vt_name(g: G, i: Str, t: Str) -> Str:
   return "vt_" + mg(g, i) + "_" + mg(g, t)
 
+# Interface i's values are kept in place (in a union of its types, as an enum's variants are) instead of
+# on the heap, when every type that implements it is plain data of at most 4 words: a list of them is
+# then one block, and making one allocates nothing. (Lent values still point at the argument.)
+fn iface_inline(g: G, i: Str) -> Bool:
+  if not (i in g.impl_types) or g.impl_types[i].len == 0: return false
+  for t in g.impl_types[i]:
+    if not is_copy(g, t) or plain_words(g, t, 0) > 4: return false
+  return true
+
+# The 8-byte words a plain value takes, at most (5 for anything this doesn't measure).
+fn plain_words(g: G, t: Str, depth: Int) -> Int:
+  if is_scalar(t): return 1
+  if depth > 4: return 5
+  let k = tkind(g, t)
+  if k == "struct":
+    var n = 0
+    for f in g.structs[t].fields: n += plain_words(g, f.ty, depth + 1)
+    return max(n, 1)
+  return 5
+
 # Checks the bounds ("T=Shape;U=Show") of generic n for these type arguments (tps: its parameters).
 fn check_bounds(g: G, n: Str, bounds: Str, tps: [Str], targs: [Str], line: Int):
   if bounds == "": return
@@ -5009,6 +5029,8 @@ fn coerce(g: G, code: Str, t: Str, expect: Str, line: Int) -> CT:
 # An owned value (code, of type t) moved to the heap as a value of interface i.
 fn box_iface(g: G, code: Str, t: Str, i: Str) -> Str:
   let c = ct(g, t)
+  if iface_inline(g, i):
+    return "({{ " + mg(g, i) + " _vd = {{&" + vt_name(g, i, t) + "}}; *(" + c + " *)(void *)&_vd.u = " + code + "; _vd; }})"
   # (from the runtime's free lists by size, as lists' buffers are; the type's drop in the table gives it back)
   return "({{ " + c + " *_vb = (" + c + " *)vu_lalloc(VU_DYNSZ(" + c + ")); *_vb = " + code + "; (" + mg(g, i) + "){{(void *)_vb, &" + vt_name(g, i, t) + "}}; }})"
 
@@ -6233,7 +6255,18 @@ fn iface_call(var g: G, e: Node, allow_throw: Bool) -> CT:
   var rest = ""
   for i in 1..codes.len: rest += ", " + codes[i]
   let im = mg(g, iname)
-  let call = "((const VT_" + im + " *)" + dv + "->vt)->f{idx}(" + dv + "->p" + rest + ")"
+  var self = dv + "->p"
+  if iface_inline(g, iname): self = "(void *)&" + dv + "->u"
+  let vt = "((const VT_" + im + " *)" + dv + "->vt)"
+  var call = vt + "->f{idx}(" + self + rest + ")"
+  # (at most 4 types: each tested by its id and called directly, so the C compiler can inline it, as an
+  # enum's match would; the table's address can't be compared, since each part of a split build has its own)
+  if iname in g.impl_types and g.impl_types[iname].len <= 4:
+    let tys = g.impl_types[iname]
+    var k = tys.len - 1
+    while k >= 0:
+      call = "(" + vt + "->id == {k + 1} ? " + vt_name(g, iname, tys[k]) + "_f{idx}(" + self + rest + ") : " + call + ")"
+      k -= 1
   return wrap(&g, pre, "({{ " + im + " *" + dv + " = " + codes[0] + "; " + call + "; }})", post, ret)
 
 # ---- closures and function values
@@ -7655,12 +7688,14 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           root_line.push(a.line)
           ref_v.push(base_of(g, r.p.root))
           ref_arg.push(j)
-          pre.push(mg(g, pt) + " " + dvt + " = {{(void *)&" + r.p.code + ", &" + vt_name(g, pt, r.ty) + "}};")
+          if iface_inline(g, pt): pre.push(mg(g, pt) + " " + dvt + " = {{&" + vt_name(g, pt, r.ty) + "}}; *(" + ct(g, r.ty) + " *)(void *)&" + dvt + ".u = " + r.p.code + ";")
+          else: pre.push(mg(g, pt) + " " + dvt + " = {{(void *)&" + r.p.code + ", &" + vt_name(g, pt, r.ty) + "}};")
         else:
           let tv0 = tmp(&g)
           pre.push(ct(g, r.ty) + " " + tv0 + " = " + r.code + ";")
           if not is_copy(g, r.ty): post.push(drop_code(g, r.ty, tv0))
-          pre.push(mg(g, pt) + " " + dvt + " = {{(void *)&" + tv0 + ", &" + vt_name(g, pt, r.ty) + "}};")
+          if iface_inline(g, pt): pre.push(mg(g, pt) + " " + dvt + " = {{&" + vt_name(g, pt, r.ty) + "}}; *(" + ct(g, r.ty) + " *)(void *)&" + dvt + ".u = " + tv0 + ";")
+          else: pre.push(mg(g, pt) + " " + dvt + " = {{(void *)&" + tv0 + ", &" + vt_name(g, pt, r.ty) + "}};")
         codes.push("&" + dvt)
         continue
       if r.p.ok:
@@ -20304,6 +20339,20 @@ fn param_c(g: G, pa: Param, name: Str) -> Str:
 
 # Interface i's table type, the table of each type implementing it (with a small function per entry that
 # calls the implementing function), and the function that frees an interface value.
+# Each interface value's struct: the value's place (on the heap, or lent) and its type's table; one kept
+# in place (iface_inline) is the table and the value itself (a lent one is a copy: it's only read).
+fn iface_structs(g: G, var out: [Str]):
+  for t in g.types:
+    if tkind(g, t) != "iface": continue
+    if iface_inline(g, t):
+      var ms = ""
+      var k = 0
+      for it in g.impl_types[t]:
+        ms += ct(g, it) + " a{k}; "
+        k += 1
+      out.push("struct " + mg(g, t) + " {{ const void *vt; union {{ " + ms + "}} u; }};")
+    else: out.push("struct " + mg(g, t) + " {{ void *p; const void *vt; }};")
+
 fn iface_code(g: G, i: Str) -> [Str]:
   var out: [Str] = []
   let im = mg(g, i)
@@ -20319,10 +20368,13 @@ fn iface_code(g: G, i: Str) -> [Str]:
     var ps = ""
     for j in 1..f.params.len: ps += ", " + param_c(g, f.params[j], "").rstrip()
     fields.push(r + " (*f{k})(void *" + ps + ");")
+  fields.push("int id;")   # (1, 2, ... in impl order: calls test it to call the type's function directly)
   out.push("typedef struct {{ " + join(fields, " ") + " }} VT_" + im + ";")
   var tys: [Str] = []
   if i in g.impl_types: tys = copy_strs(g.impl_types[i])
+  var tid = 0
   for t in tys:
+    tid += 1
     let vn = vt_name(g, i, t)
     let tc = ct(g, t)
     var dbody = "(void)p;"
@@ -20349,9 +20401,14 @@ fn iface_code(g: G, i: Str) -> [Str]:
       if r == "void": rk = ""
       out.push("__attribute__((unused)) static " + r + " " + vn + "_f{k}(void *self" + decl + ") {{ " + rk + "fn_" + fnames[k] + "(" + join(cargs, ", ") + "); }}")
       entries.push(vn + "_f{k}")
+    entries.push("{tid}")
     out.push("__attribute__((unused)) static const VT_" + im + " " + vn + " = {{ " + join(entries, ", ") + " }};")
   # (past a depth, through the runtime's to-do list, so a long chain of them can't overflow the stack)
   out.push("static void vu_freedyn_" + im + "(void *v, int64_t vt) {{ ((const VT_" + im + " *)(intptr_t)vt)->drop(v); }}")
+  if iface_inline(g, i):
+    # (plain values in place: nothing to free, and a lent one is never dropped)
+    out.push("static void drop_" + im + "(" + im + " *p) {{ p->vt = NULL; }}")
+    return out
   out.push("static void drop_" + im + "(" + im + " *p) {{ void *v = p->p; if (!v) return; p->p = NULL; int64_t vt = (int64_t)(intptr_t)p->vt; VU_NEST(vu_freedyn_" + im + "(v, vt), vu_freedyn_" + im + ", v, vt); }}")
   return out
 
@@ -20913,7 +20970,7 @@ fn build(var g: G, items: [Node]) -> Str:
   for n in g.struct_order: out.push("typedef struct T_" + n + " T_" + n + ";")
   for t in g.types:
     # an interface value: the value (on the heap, or lent) and its type's table of functions
-    if tkind(g, t) == "iface": out.push("typedef struct {{ void *p; const void *vt; }} " + mg(g, t) + ";")
+    if tkind(g, t) == "iface": out.push("typedef struct " + mg(g, t) + " " + mg(g, t) + ";")
   let boxed = sorted_boxed(g)
   for key in boxed:
     let n = sk_name(key)
@@ -20947,7 +21004,11 @@ fn build(var g: G, items: [Node]) -> Str:
     if is_copy(g, n): tdefs.push(n + "")
   for n in g.struct_order:
     if not is_copy(g, n): tdefs.push(n + "")
+  var ifaces_out = false
   for n in tdefs:
+    if not ifaces_out and not is_copy(g, n):
+      iface_structs(g, &out)
+      ifaces_out = true
     if n in g.structs:
       out.push("struct T_" + n + " {{ " + field_decls(g, n, g.structs[n].fields) + " }};")
       if n in plain_opts:
@@ -20967,6 +21028,7 @@ fn build(var g: G, items: [Node]) -> Str:
       out.push("struct T_" + n + " {{ int32_t tag; " + u + "}};")
       if n in plain_opts:
         for t in plain_opts[n]: out.push(opt_def(g, t))
+  if not ifaces_out: iface_structs(g, &out)
   # Every node type's free list (box.c) and the drops' stack floor (VU_NEST) in one thread-local: on
   # macOS each thread-local's address is a call, and a drop needs both.
   var tl = ["uintptr_t floor;"]

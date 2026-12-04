@@ -404,6 +404,8 @@ fn coerce(g: G, code: Str, t: Str, expect: Str, line: Int) -> CT:
 # An owned value (code, of type t) moved to the heap as a value of interface i.
 fn box_iface(g: G, code: Str, t: Str, i: Str) -> Str:
   let c = ct(g, t)
+  if iface_inline(g, i):
+    return "({{ " + mg(g, i) + " _vd = {{&" + vt_name(g, i, t) + "}}; *(" + c + " *)(void *)&_vd.u = " + code + "; _vd; }})"
   # (from the runtime's free lists by size, as lists' buffers are; the type's drop in the table gives it back)
   return "({{ " + c + " *_vb = (" + c + " *)vu_lalloc(VU_DYNSZ(" + c + ")); *_vb = " + code + "; (" + mg(g, i) + "){{(void *)_vb, &" + vt_name(g, i, t) + "}}; }})"
 
@@ -1628,7 +1630,18 @@ fn iface_call(var g: G, e: Node, allow_throw: Bool) -> CT:
   var rest = ""
   for i in 1..codes.len: rest += ", " + codes[i]
   let im = mg(g, iname)
-  let call = "((const VT_" + im + " *)" + dv + "->vt)->f{idx}(" + dv + "->p" + rest + ")"
+  var self = dv + "->p"
+  if iface_inline(g, iname): self = "(void *)&" + dv + "->u"
+  let vt = "((const VT_" + im + " *)" + dv + "->vt)"
+  var call = vt + "->f{idx}(" + self + rest + ")"
+  # (at most 4 types: each tested by its id and called directly, so the C compiler can inline it, as an
+  # enum's match would; the table's address can't be compared, since each part of a split build has its own)
+  if iname in g.impl_types and g.impl_types[iname].len <= 4:
+    let tys = g.impl_types[iname]
+    var k = tys.len - 1
+    while k >= 0:
+      call = "(" + vt + "->id == {k + 1} ? " + vt_name(g, iname, tys[k]) + "_f{idx}(" + self + rest + ") : " + call + ")"
+      k -= 1
   return wrap(&g, pre, "({{ " + im + " *" + dv + " = " + codes[0] + "; " + call + "; }})", post, ret)
 
 # ---- closures and function values

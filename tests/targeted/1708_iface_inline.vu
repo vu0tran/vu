@@ -1,0 +1,73 @@
+# attack: interface values kept in place (all types plain) and called directly by type id: changed through var in a list, in a variable and in a field, moved, and five types (past the direct chain)
+# expect: output 410 492.5 12 20 1031 187499062587500
+type Circle:
+  r: Float
+type Rect:
+  w, h: Float
+type Tri:
+  a, b, c: Int
+interface Shape:
+  fn area(s: Self) -> Float
+  fn grow(var s: Self, d: Float)
+impl Shape for Circle:
+  fn area(c: Circle) -> Float:
+    return 3.0 * c.r * c.r
+  fn grow(var c: Circle, d: Float):
+    c.r += d
+impl Shape for Rect:
+  fn area(r: Rect) -> Float:
+    return r.w * r.h
+  fn grow(var r: Rect, d: Float):
+    r.w += d
+    r.h += d
+interface Num:
+  fn val(x: Self) -> Int
+impl Num for Int:
+  fn val(x: Int) -> Int:
+    return x * 2
+impl Num for Float:
+  fn val(x: Float) -> Int:
+    return int(x) + 1000
+impl Num for Bool:
+  fn val(x: Bool) -> Int:
+    if x: return 1
+    return 0
+impl Num for Tri:
+  fn val(t: Tri) -> Int:
+    return t.a + t.b + t.c
+impl Num for Byte:
+  fn val(b: Byte) -> Int:
+    return int(b) + 7
+type Holder:
+  s: Shape
+  tag: Int
+fn total(xs: [Shape]) -> Float:
+  var t = 0.0
+  for s in xs: t += area(s)
+  return t
+fn bump(var s: Shape):
+  grow(&s, 1.0)
+fn make(i: Int) -> Shape:
+  if i % 2 == 0: return Circle(r: float(i))
+  return Rect(w: float(i), h: 2.0)
+fn main():
+  var xs: [Shape] = []
+  for i in 0..10: xs.push(make(i))
+  let t1 = total(xs)
+  for var s in xs: grow(&s, 0.5)
+  let t2 = total(xs)
+  var sc: Shape = Circle(r: 1.0)
+  bump(&sc)
+  let moved = sc
+  var h = Holder(s: Rect(w: 3.0, h: 4.0), tag: 7)
+  grow(&h.s, 1.0)
+  var ns: [Num] = [3, 2.5, true, Tri(a: 1, b: 2, c: 3), byte(9)]
+  var nt = 0
+  for n in ns: nt += val(n)
+  var big: [Shape] = []
+  for i in 0..50000: big.push(make(i))
+  var bt = 0.0
+  for k in 0..3:
+    for var s in big: grow(&s, 0.25)
+    bt += total(big)
+  print("{t1} {t2} {area(moved)} {area(h.s)} {nt} {bt}")

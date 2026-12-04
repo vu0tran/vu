@@ -1,0 +1,39 @@
+# attack: a plain value lent as an interface value is read in place (its p points at it, not the union), and an interface whose types own strings stays on the heap but is called directly, including a function that fails
+# expect: output 3 18 x#5 -1 circle 1.5 7 ok
+type Circle:
+  r: Float
+type Named:
+  name: Str
+  k: Int
+interface Shape:
+  fn area(s: Self) -> Float
+  fn grow(var s: Self, d: Float)
+impl Shape for Circle:
+  fn area(c: Circle) -> Float:
+    return 3.0 * c.r * c.r
+  fn grow(var c: Circle, d: Float):
+    c.r += d
+interface Label:
+  fn label(x: Self) -> Str
+  fn check(x: Self, n: Int) -> Int throws
+impl Label for Named:
+  fn label(x: Named) -> Str:
+    return x.name + "#{x.k}"
+  fn check(x: Named, n: Int) -> Int throws:
+    if n > x.k: fail "too big: {n}"
+    return n + x.k
+impl Label for Circle:
+  fn label(x: Circle) -> Str:
+    return "circle {x.r}"
+  fn check(x: Circle, n: Int) -> Int throws:
+    return n
+fn lend(s: Shape) -> Float:
+  return area(s)
+fn main():
+  let c = Circle(r: 1.0)
+  var out = "{lend(c)} {area(Circle(r: 1.0)) * 6.0}"
+  var ls: [Label] = [Named(name: "x", k: 5), Circle(r: 1.5)]
+  for l in ls:
+    let v = check(l, 7) else -1
+    out += " {label(l)} {v}"
+  print(out + " ok")

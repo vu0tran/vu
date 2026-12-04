@@ -819,6 +819,20 @@ fn param_c(g: G, pa: Param, name: Str) -> Str:
 
 # Interface i's table type, the table of each type implementing it (with a small function per entry that
 # calls the implementing function), and the function that frees an interface value.
+# Each interface value's struct: the value's place (on the heap, or lent) and its type's table; one kept
+# in place (iface_inline) is the table and the value itself (a lent one is a copy: it's only read).
+fn iface_structs(g: G, var out: [Str]):
+  for t in g.types:
+    if tkind(g, t) != "iface": continue
+    if iface_inline(g, t):
+      var ms = ""
+      var k = 0
+      for it in g.impl_types[t]:
+        ms += ct(g, it) + " a{k}; "
+        k += 1
+      out.push("struct " + mg(g, t) + " {{ const void *vt; union {{ " + ms + "}} u; }};")
+    else: out.push("struct " + mg(g, t) + " {{ void *p; const void *vt; }};")
+
 fn iface_code(g: G, i: Str) -> [Str]:
   var out: [Str] = []
   let im = mg(g, i)
@@ -834,10 +848,13 @@ fn iface_code(g: G, i: Str) -> [Str]:
     var ps = ""
     for j in 1..f.params.len: ps += ", " + param_c(g, f.params[j], "").rstrip()
     fields.push(r + " (*f{k})(void *" + ps + ");")
+  fields.push("int id;")   # (1, 2, ... in impl order: calls test it to call the type's function directly)
   out.push("typedef struct {{ " + join(fields, " ") + " }} VT_" + im + ";")
   var tys: [Str] = []
   if i in g.impl_types: tys = copy_strs(g.impl_types[i])
+  var tid = 0
   for t in tys:
+    tid += 1
     let vn = vt_name(g, i, t)
     let tc = ct(g, t)
     var dbody = "(void)p;"
@@ -864,9 +881,14 @@ fn iface_code(g: G, i: Str) -> [Str]:
       if r == "void": rk = ""
       out.push("__attribute__((unused)) static " + r + " " + vn + "_f{k}(void *self" + decl + ") {{ " + rk + "fn_" + fnames[k] + "(" + join(cargs, ", ") + "); }}")
       entries.push(vn + "_f{k}")
+    entries.push("{tid}")
     out.push("__attribute__((unused)) static const VT_" + im + " " + vn + " = {{ " + join(entries, ", ") + " }};")
   # (past a depth, through the runtime's to-do list, so a long chain of them can't overflow the stack)
   out.push("static void vu_freedyn_" + im + "(void *v, int64_t vt) {{ ((const VT_" + im + " *)(intptr_t)vt)->drop(v); }}")
+  if iface_inline(g, i):
+    # (plain values in place: nothing to free, and a lent one is never dropped)
+    out.push("static void drop_" + im + "(" + im + " *p) {{ p->vt = NULL; }}")
+    return out
   out.push("static void drop_" + im + "(" + im + " *p) {{ void *v = p->p; if (!v) return; p->p = NULL; int64_t vt = (int64_t)(intptr_t)p->vt; VU_NEST(vu_freedyn_" + im + "(v, vt), vu_freedyn_" + im + ", v, vt); }}")
   return out
 
@@ -1428,7 +1450,7 @@ fn build(var g: G, items: [Node]) -> Str:
   for n in g.struct_order: out.push("typedef struct T_" + n + " T_" + n + ";")
   for t in g.types:
     # an interface value: the value (on the heap, or lent) and its type's table of functions
-    if tkind(g, t) == "iface": out.push("typedef struct {{ void *p; const void *vt; }} " + mg(g, t) + ";")
+    if tkind(g, t) == "iface": out.push("typedef struct " + mg(g, t) + " " + mg(g, t) + ";")
   let boxed = sorted_boxed(g)
   for key in boxed:
     let n = sk_name(key)
@@ -1462,7 +1484,11 @@ fn build(var g: G, items: [Node]) -> Str:
     if is_copy(g, n): tdefs.push(n + "")
   for n in g.struct_order:
     if not is_copy(g, n): tdefs.push(n + "")
+  var ifaces_out = false
   for n in tdefs:
+    if not ifaces_out and not is_copy(g, n):
+      iface_structs(g, &out)
+      ifaces_out = true
     if n in g.structs:
       out.push("struct T_" + n + " {{ " + field_decls(g, n, g.structs[n].fields) + " }};")
       if n in plain_opts:
@@ -1482,6 +1508,7 @@ fn build(var g: G, items: [Node]) -> Str:
       out.push("struct T_" + n + " {{ int32_t tag; " + u + "}};")
       if n in plain_opts:
         for t in plain_opts[n]: out.push(opt_def(g, t))
+  if not ifaces_out: iface_structs(g, &out)
   # Every node type's free list (box.c) and the drops' stack floor (VU_NEST) in one thread-local: on
   # macOS each thread-local's address is a call, and a drop needs both.
   var tl = ["uintptr_t floor;"]

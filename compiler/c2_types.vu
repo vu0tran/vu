@@ -1381,6 +1381,26 @@ fn implements(g: G, t: Str, i: Str) -> Bool:
 fn vt_name(g: G, i: Str, t: Str) -> Str:
   return "vt_" + mg(g, i) + "_" + mg(g, t)
 
+# Interface i's values are kept in place (in a union of its types, as an enum's variants are) instead of
+# on the heap, when every type that implements it is plain data of at most 4 words: a list of them is
+# then one block, and making one allocates nothing. (Lent values still point at the argument.)
+fn iface_inline(g: G, i: Str) -> Bool:
+  if not (i in g.impl_types) or g.impl_types[i].len == 0: return false
+  for t in g.impl_types[i]:
+    if not is_copy(g, t) or plain_words(g, t, 0) > 4: return false
+  return true
+
+# The 8-byte words a plain value takes, at most (5 for anything this doesn't measure).
+fn plain_words(g: G, t: Str, depth: Int) -> Int:
+  if is_scalar(t): return 1
+  if depth > 4: return 5
+  let k = tkind(g, t)
+  if k == "struct":
+    var n = 0
+    for f in g.structs[t].fields: n += plain_words(g, f.ty, depth + 1)
+    return max(n, 1)
+  return 5
+
 # Checks the bounds ("T=Shape;U=Show") of generic n for these type arguments (tps: its parameters).
 fn check_bounds(g: G, n: Str, bounds: Str, tps: [Str], targs: [Str], line: Int):
   if bounds == "": return

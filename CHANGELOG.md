@@ -7368,3 +7368,31 @@ the same (3.74 G instructions checking itself), but saves vlint only 7%; `-O1` s
 more instructions. The precompiled header costs a part 0.05 s. Since the compiler of November 29,
 vlint's C grew from 897,000 lines of functions to 1,057,000 (and its build from 153 s of CPU to 194 s);
 `VU_NL=0` takes back 4% of that, `VU_NO_VERSIONING=1` 5%: the rest is spread, not found here.
+
+## Interface values kept in place and called directly (branch iface-inline)
+
+The first of the five ideas measured against Vu's own programs (a `[Shape]` of Circle and Rect values
+took 0.99 G instructions and 0.09 s for 50 passes over a million, the same as an enum 0.42 G and
+0.04 s). Two changes:
+
+- **Kept in place.** When every type that implements an interface is plain data of at most 4 words,
+  its values are the table and a union of those types (`struct D_Shape {{ const void *vt; union {{
+  T_Circle a0; T_Rect a1; }} u; }}`), as an enum's variants are, instead of a pointer to a heap block.
+  Making one allocates nothing. A value lent to a borrowed parameter is copied into one (it's only
+  read) instead of pointing at the argument; the drop has nothing to free.
+- **Called directly.** An interface with at most 4 types tests the table's `id` (1, 2, ... in impl
+  order) and calls that type's function by name, which the C compiler inlines; the table's own entry
+  is the last case. The id, not the table's address: each part of a split build has its own copy of
+  the table.
+
+Measured (M1 Max, median of 3): the `[Shape]` benchmark 0.98 G / 0.09 s to 0.61 G / 0.05 s, the
+enum version's time. Its resident memory went from 36 MB to 51 MB, the same as the enum version's: a
+24-byte element in a list grown by pushing, where the heap version's list held 16-byte ones.
+
+Attack rounds: a program changing values through `var` in a list, a variable and a field, moving them,
+lending them, putting them in optionals, maps and channels, five types (past the direct chain), types
+that own strings (on the heap, called directly) and a function that fails printed the same as the
+compiler before the change, under the sanitizers too, and in a build split into 40-line parts. Round 1
+found my own test's mistake (lending to a `var` parameter isn't allowed); round 2 found the first
+version's extra word (a pointer kept for lent values: 67 MB), removed by copying lent values. New tests
+1708 and 1709; the 65 targeted tests about interfaces pass.

@@ -313,7 +313,11 @@ for s in shapes: print("{area(s)}")      # each calls its own type's area
   (on the heap) and calls that type's functions through a table, as Go's interface values and Rust's
   `Box<dyn Shape>` do. A value becomes one where a `Shape` is expected (`let`, a list, a field, an
   `own` parameter, `return`) and is moved in. Passed to a borrowed `Shape` parameter, it's lent:
-  nothing is moved, copied or allocated.
+  nothing is moved, copied or allocated. When every type that implements the interface is plain data
+  of at most 4 words (as `Circle` and `Rect` above), its values are kept in place instead, in a union
+  of those types as an enum's variants are: a `[Shape]` is one block and making a value allocates
+  nothing (lent to a borrowed parameter, such a value is copied: a few words). An interface with at most 4 types calls the value's own function directly, after testing
+  which type it holds, so it costs about what an enum's `match` does.
 - Interface functions can fail (`throws`, `throws E`) and take `var` and `own` parameters. An interface
   function isn't a value (wrap it: `fn(c: Circle) => area(c)`). Interface values can't be compared
   with `==`, matched, written as JSON, used as map keys, or put in a `Shared` value (the type behind

@@ -871,12 +871,14 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           root_line.push(a.line)
           ref_v.push(base_of(g, r.p.root))
           ref_arg.push(j)
-          pre.push(mg(g, pt) + " " + dvt + " = {{(void *)&" + r.p.code + ", &" + vt_name(g, pt, r.ty) + "}};")
+          if iface_inline(g, pt): pre.push(mg(g, pt) + " " + dvt + " = {{&" + vt_name(g, pt, r.ty) + "}}; *(" + ct(g, r.ty) + " *)(void *)&" + dvt + ".u = " + r.p.code + ";")
+          else: pre.push(mg(g, pt) + " " + dvt + " = {{(void *)&" + r.p.code + ", &" + vt_name(g, pt, r.ty) + "}};")
         else:
           let tv0 = tmp(&g)
           pre.push(ct(g, r.ty) + " " + tv0 + " = " + r.code + ";")
           if not is_copy(g, r.ty): post.push(drop_code(g, r.ty, tv0))
-          pre.push(mg(g, pt) + " " + dvt + " = {{(void *)&" + tv0 + ", &" + vt_name(g, pt, r.ty) + "}};")
+          if iface_inline(g, pt): pre.push(mg(g, pt) + " " + dvt + " = {{&" + vt_name(g, pt, r.ty) + "}}; *(" + ct(g, r.ty) + " *)(void *)&" + dvt + ".u = " + tv0 + ";")
+          else: pre.push(mg(g, pt) + " " + dvt + " = {{(void *)&" + tv0 + ", &" + vt_name(g, pt, r.ty) + "}};")
         codes.push("&" + dvt)
         continue
       if r.p.ok:
