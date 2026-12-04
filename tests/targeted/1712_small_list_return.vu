@@ -1,0 +1,63 @@
+# attack: small lists returned (every return a literal of n elements) kept on the stack and filled by the function's copy: reassigned from calls that read them (rot, swap), from literals, lent straight to calls, a recursive one, Bool and Byte elements, ones pushed to or kept in a list (heap, as before), and a 3-vector loop
+# expect: output 312 213:3 11,0,7,6 5,25,3 55,1024 false,true,false 65,66 4,34 1,1 0.649463113,0.324731556,0.162365778
+fn rot(a: [Int]) -> [Int]:
+  return [a[1], a[2], a[0]]
+fn pick(a: [Int], k: Int) -> [Int]:
+  if k > 0: return [a[0] + k, a[1], a[2]]
+  elif k < 0: return [a[2], a[1], a[0] - k]
+  return [0, 0, 0]
+fn mk(x: Int) -> [Int]:
+  var tmp = [x, x * 2]
+  tmp.push(x * 3)
+  return [tmp[0], tmp[1] + tmp[2], tmp.len]
+fn rec(n: Int) -> [Int]:
+  if n == 0: return [0, 1]
+  let r = rec(n - 1)
+  return [r[0] + n, r[1] * 2]
+fn flags(a: Bool, b: Bool) -> [Bool]:
+  return [a and b, a or b, not a]
+fn two(c: Byte) -> [Byte]:
+  return [c, c + 1]
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s += x
+  return s
+fn add(a: [Float], b: [Float]) -> [Float]:
+  return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+fn scale(a: [Float], k: Float) -> [Float]:
+  return [a[0] * k, a[1] * k, a[2] * k]
+fn main():
+  var out: [Str] = []
+  var p = [1, 2, 3]
+  for i in 0..5: p = rot(p)
+  out.push("{p[0]}{p[1]}{p[2]}")
+  p = [p[2], p[1], p[0]]
+  out.push("{p[0]}{p[1]}{p[2]}:{p.len}")
+  var q = pick(p, 3)
+  q = pick(q, -2)
+  let q1 = total(q)
+  q = pick(q, 0)
+  out.push("{q1},{total(q)},{total(pick(p, 1))},{total(rot(rot(p)))}")
+  let m = mk(5)
+  out.push("{m[0]},{m[1]},{m[2]}")
+  let r = rec(10)
+  out.push("{r[0]},{r[1]}")
+  let f = flags(true, false)
+  out.push("{f[0]},{f[1]},{f[2]}")
+  let b = two(65)
+  out.push("{b[0]},{b[1]}")
+  var h = rot([7, 8, 9])
+  h.push(10)
+  out.push("{h.len},{total(h)}")
+  var keep: [[Int]] = []
+  let k1 = rot([1, 1, 2])
+  keep.push(k1)
+  out.push("{keep.len},{keep[0][2]}")
+  var pos = [0.0, 0.0, 0.0]
+  var vel = [1.0, 0.5, 0.25]
+  for i in 0..100000:
+    let d = scale(vel, 0.001)
+    pos = add(pos, d)
+    vel = add(vel, scale(pos, -0.0001))
+  out.push("{pos[0]:.9},{pos[1]:.9},{pos[2]:.9}")
+  print(" ".join(out))

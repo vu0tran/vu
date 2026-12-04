@@ -558,6 +558,52 @@ fn small_leaf(lines: [Str]) -> Bool:
       i = t.find("fn_", i + 3)
   return true
 
+# Small lists returned (SPEC.md, "Lists on the stack"). A function returning [T] (T Int, Float, Byte
+# or Bool) whose every return is a list literal of the same n elements (at most 16) always returns a
+# list of exactly n: a caller that keeps the result in a list on the stack (stack_list_ok) calls its
+# copy fn_f__rs, which writes the n elements into the caller's buffer instead of making a list.
+fn rs_prepare(var g: G, items: [Node]):
+  for it in items:
+    if it.k != "fn" or it.op == "extern" or it.op == "sig" or it.kids.len < 2 or it.name == "main": continue
+    if not (it.name in g.fns) or it.name in g.gfn_nodes or g.fns[it.name].fails: continue
+    let r = g.fns[it.name].ret
+    if r.len < 3 or r[0] != '[' or r[r.len - 1] != ']': continue
+    let et = r[1..r.len - 1]
+    if et != "Int" and et != "Float" and et != "Byte" and et != "Bool": continue
+    var n = 0
+    var ok = true
+    rs_returns(it.kids[1], &n, &ok)
+    if ok and n > 0 and n <= 16: g.rs_n[it.name] = n
+
+fn rs_returns(e: Node, var n: Int, var ok: Bool):
+  if not ok or e.k == "lambda" or e.k == "fnstmt": return
+  if e.k == "return":
+    if e.kids.len != 1 or e.kids[0].k != "list" or e.kids[0].kids.len == 0 or (n > 0 and e.kids[0].kids.len != n):
+      ok = false
+      return
+    n = e.kids[0].kids.len
+  for c in e.kids: rs_returns(c, &n, &ok)
+
+# fn_f__rs(T *vu_o, f's parameters): f with its returns writing into vu_o (rs_out: s_return)
+fn gen_rs_copies(var g: G, items: [Node], var ri: Int):
+  while ri < g.rs_want.len:
+    let name = g.rs_want[ri] + ""
+    ri += 1
+    g.rs_out = g.rs_n[name]
+    gen_fn(&g, items, name)
+    g.rs_out = 0
+    var sig = g.sigs.pop()
+    let body = g.bodies.pop()
+    let r = g.fns[name].ret
+    let head = " fn_" + name + "("
+    let at = sig.find(head)
+    var ps = sig[at + head.len..sig.len - 1]
+    var np = ct(g, r[1..r.len - 1]) + " *restrict vu_o"
+    if ps != "void": np = np + ", " + ps
+    # (inline: a few stores the C compiler then keeps in registers in the caller)
+    g.sigs.push("static inline void fn_" + name + "__rs(" + np + ")")
+    g.bodies.push(body)
+
 # fn_<name>__vf: name generated as a tried copy (see "loop versioning" in c4_stmt.vu), with the flag as
 # its last parameter. If its C would call anything else, the copy only records a failure.
 fn gen_vf_fn(var g: G, items: [Node], name: Str):
@@ -1488,6 +1534,7 @@ fn build(var g: G, items: [Node]) -> Str:
   ph_prepare(&g, items)
   len_prepare(&g, items)
   nl_prepare(&g, items)
+  rs_prepare(&g, items)
   field_ranges(&g, items)
   var qi = 0
   while qi < g.fn_queue.len:   # registers types as it goes, and generic instances as they're used
@@ -1515,9 +1562,13 @@ fn build(var g: G, items: [Node]) -> Str:
   # the tried copies of functions that tried loops call (they may call more)
   # and the copies with proven arithmetic unchecked (rprove in c4_stmt.vu), which may need more of either
   var vi = 0
+  var ri = 0
+  gen_rs_copies(&g, items, &ri)
   gen_tried_copies(&g, items, &vi)
+  gen_rs_copies(&g, items, &ri)
   box_variants(&g, items)
   gen_tried_copies(&g, items, &vi)
+  gen_rs_copies(&g, items, &ri)
   check_grants(g, items)
   if g.memo != "": memo_pass(&g, items)
   var out: [Str] = []

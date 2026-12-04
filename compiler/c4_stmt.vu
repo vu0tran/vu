@@ -1830,6 +1830,9 @@ fn drop_leftmost(e: Node, name: Str) -> Node:
 fn s_assign(var g: G, n: Node) -> Bool:
   let target = n.kids[0]
   let rhs = n.kids[1]
+  if n.op == "=" and target.k == "name" and g.stack_vars.len > 0 and (rhs.k == "list" or rhs.k == "call"):
+    let sv = lookup(g, target.name)
+    if sv >= 0 and sv in g.stack_vars and stack_count(g, rhs) > 0: return stack_assign(&g, n, sv)
   if target.k != "name" and target.k != "field" and target.k != "index":
     err(g, n.line, "can only assign to a variable, field, or list element")
   if target.k == "index" and n.op == "=":
@@ -2091,6 +2094,22 @@ fn s_return(var g: G, n: Node) -> Bool:
     return true
   if g.ret == "~void": err(g, n.line, "this function doesn't return a value (add '-> Type' to its signature)")
   let ret = g.ret + ""
+  if g.rs_out > 0 and n.kids[0].k == "list" and n.kids[0].kids.len == g.rs_out:
+    # (a copy writing into the caller's buffer, gen_rs_copies: the elements in order, then the drops)
+    let et = ret[1..ret.len - 1]
+    let ec = ct(g, et)
+    open(&g, "{{")
+    var ts: [Str] = []
+    for x in n.kids[0].kids:
+      let c = value(&g, x, et)
+      let tv = tmp(&g)
+      emit(&g, ec + " " + tv + " = " + c.code + ";")
+      ts.push(tv)
+    emit_drops_from(&g, 0)
+    for k in 0..ts.len: emit(&g, "vu_o[{k}] = " + ts[k] + ";")
+    emit(&g, "return;")
+    close(&g)
+    return true
   let c = stmt_value(&g, n.kids[0], ret)
   let rv = tmp(&g)
   open(&g, "{{")
@@ -6950,15 +6969,22 @@ fn stack_list_ok(var g: G, b: Node, i: Int) -> Bool:
   let e = st.kids[0]
   let n = stack_count(g, e)
   if n <= 0 or n > 512: return false
-  var elems: [Node] = []
-  if e.k == "bin": elems.push(copy_node(e.kids[0].kids[0]))
+  var et = ""
+  if e.k == "call":
+    if st.ty != "": return false
+    let r = g.fns[e.kids[0].name].ret
+    et = r[1..r.len - 1]
   else:
-    for x in e.kids: elems.push(copy_node(x))
-  let et = stack_elem_type(&g, st.ty, elems)
+    var elems: [Node] = []
+    if e.k == "bin": elems.push(copy_node(e.kids[0].kids[0]))
+    else:
+      for x in e.kids: elems.push(copy_node(x))
+    et = stack_elem_type(&g, st.ty, elems)
   if et == "": return false
   # (each list at most 1 KB, and the function's together within its budget)
   let bytes = n * csize(g, et)
   if bytes > 1024 or g.stack_bytes + bytes > g.stack_budget: return false
+  g.stack_n = n
   for j in i + 1..b.kids.len:
     if not stack_uses_ok(g, b.kids[j], st.name): return false
   return true
@@ -6971,7 +6997,15 @@ fn stack_count(g: G, e: Node) -> Int:
     if c.k == "name" and c.name in g.const_int and lookup(g, c.name) < 0: return g.const_int[c.name]
     return 0
   if e.k == "list": return e.kids.len
-  return 0
+  return rs_count(g, e)
+
+# n, when e calls a function whose every return is a list literal of n elements (rs_prepare), or 0
+fn rs_count(g: G, e: Node) -> Int:
+  if e.k != "call" or e.kids.len == 0 or e.kids[0].k != "name" or not (e.kids[0].name in g.rs_n): return 0
+  if lookup(g, e.kids[0].name) >= 0: return 0
+  for k in 1..e.kids.len:
+    if e.kids[k].k != "arg" or e.kids[k].name != "": return 0
+  return g.rs_n[e.kids[0].name]
 
 # The element type (Int, Float, Byte, Bool or a plain struct), from the type written or from the
 # elements, or "". (Elements that are themselves lists, maps or closures: "" without looking.)
@@ -6997,6 +7031,12 @@ fn stack_elem_type(var g: G, ty: Str, elems: [Node]) -> Str:
   return ""
 
 fn stack_uses_ok(g: G, e: Node, w: Str) -> Bool:
+  # (w = [n elements] or w = f(...) of n (rs_count): the elements written into w's own (stack_assign))
+  if e.k == "assign" and e.op == "=" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == w:
+    let r = e.kids[1]
+    if r.k == "list" and r.kids.len == g.stack_n: return stack_uses_ok(g, r, w)
+    if rs_count(g, r) == g.stack_n: return stack_uses_ok(g, r, w)
+    return false
   if e.k == "name" and e.name == w: return false
   if (e.k == "let" or e.k == "each" or e.k == "range" or e.k == "param") and (e.name == w or e.name2 == w): return false
   if e.k == "lambda" and e.flag2 and mentions_name(e, w): return false
@@ -7029,6 +7069,20 @@ fn stack_uses_ok(g: G, e: Node, w: Str) -> Bool:
 # The stack form of such a let (false: not this time, the ordinary path makes it).
 fn stack_let(var g: G, n: Node, ty: Str) -> Bool:
   let e = n.kids[0]
+  if e.k == "call":
+    let cnt = rs_count(g, e)
+    if cnt <= 0: return false
+    let r = g.fns[e.kids[0].name].ret
+    let et = r[1..r.len - 1]
+    let bytes = cnt * csize(g, et)
+    if bytes > 1024 or g.stack_bytes + bytes > g.stack_budget: return false
+    g.stack_bytes += bytes
+    let lt = reg(&g, r)
+    let sb = tmp(&g)
+    emit(&g, ct(g, et) + " " + sb + "[{cnt}];")
+    rs_call(&g, e, sb, cnt)
+    n_stack_decl(&g, n, lt, sb, cnt)
+    return true
   var elems: [Node] = []
   if e.k == "bin": elems.push(copy_node(e.kids[0].kids[0]))
   else:
@@ -7054,6 +7108,57 @@ fn stack_let(var g: G, n: Node, ty: Str) -> Bool:
       emit(&g, sb + "[{k}] = " + c.code + ";")
   n_stack_decl(&g, n, lt, sb, cnt)
   return true
+
+# f(...)'s n elements into the C array buf: its copy fn_f__rs called with buf first (the call's own C
+# made as usual, its result's line taken out), or else the list made, copied and freed
+fn rs_call(var g: G, e: Node, buf: Str, cnt: Int):
+  let c = rs_call_code(&g, e, buf)
+  emit(&g, c)
+
+fn rs_call_code(var g: G, e: Node, buf: Str) -> Str:
+  let f = e.kids[0].name + ""
+  let r = g.fns[f].ret
+  let lt = reg(&g, r)
+  let code = value(&g, e, r).code
+  # ({ ... L_T _tR = fn_f(args); ... _tR; })
+  if code.startswith("({{") and code.endswith("; }})"):
+    let body = code[0..code.len - 4]
+    let sp = find_last(body, " ")
+    let tr = body[sp + 1..body.len]
+    let pat = ct(g, lt) + " " + tr + " = fn_" + f + "("
+    let at = find_last(code, pat)
+    if at > 0 and tr.len > 0 and is_name_start(tr[0]):
+      let rest = code[at + pat.len..sp + 1]
+      var lead = "fn_" + f + "__rs(" + buf
+      if not rest.startswith(")"): lead += ", "
+      if not (f in g.rs_done):
+        g.rs_done[f] = true
+        g.rs_want.push(f)
+      return code[0..at] + lead + rest + "}});"
+  let tv = tmp(&g)
+  return "{{ " + ct(g, lt) + " " + tv + " = " + code + "; memcpy(" + buf + ", " + tv + ".data, sizeof " + buf + "); drop_" + ct(g, lt) + "(&" + tv + "); }}"
+
+# w = [n elements] or w = f(...) for a list on the stack: the elements made into a C array (they may
+# read w), then copied into w's
+fn stack_assign(var g: G, n: Node, v: Int) -> Bool:
+  let p = place(&g, n.kids[0])
+  write_check(&g, p, n.line, false)
+  let lt = g.vars[v].ty
+  let et = lt[1..lt.len - 1]
+  let ec = ct(g, et)
+  let rhs = n.kids[1]
+  let cnt = stack_count(g, rhs)
+  let tb = tmp(&g)
+  open(&g, "{{")
+  emit(&g, ec + " " + tb + "[{cnt}];")
+  if rhs.k == "list":
+    for k in 0..rhs.kids.len:
+      let c = value(&g, rhs.kids[k], et)
+      emit(&g, tb + "[{k}] = " + c.code + ";")
+  else: rs_call(&g, rhs, tb, cnt)
+  emit(&g, "memcpy(" + var_lv(g, v) + ".data, " + tb + ", sizeof " + tb + ");")
+  close(&g)
+  return false
 
 fn n_stack_decl(var g: G, n: Node, lt: Str, sb: Str, cnt: Int):
   let cname = var_cname(&g, n.name)

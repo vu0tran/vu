@@ -671,6 +671,16 @@ element on Linux (a sieve's flags in an eighth of the memory, 1.2 to 2.1 times a
 there), and as a byte an element on macOS, where bytes measured faster; `VU_BITS=1` or `0` at build
 time chooses. Indexes are checked either way.
 
+A small list of plain values (Int, Float, Byte, Bool) that the rest of its block only reads, indexes,
+loops over and lends (never pushes to, moves, returns or stores) lives on the stack: a literal
+(`let v = [x, y, z]`), or the result of a function whose every `return` is a list literal of the
+same n elements (at most 16), which then writes them straight into the caller's array instead of
+making a list. Such a `var` may also be assigned another literal or call of n elements
+(`p = add(p, d)`), and a call like that lent to another call (`add(v, scale(p, k))`) is kept on the
+stack too. Nothing changes but where the elements live: their length is n, and indexes are checked
+against it. A 3-vector loop written with `[Float]` ran as fast as the same loop with a struct
+(CHANGELOG.md, "Small lists returned on the stack").
+
 An optional of a plain value (`Int?`, `Float?`, `Bool?`, `Byte?`, a struct or enum of plain data) is
 kept in place, as the value and whether there is one (as Rust's `Option`): a `[Int?]` or a result of
 `Hit?` allocates nothing. Other optionals (`Tree?`, `Str?`, a list) point to a node, so a recursive

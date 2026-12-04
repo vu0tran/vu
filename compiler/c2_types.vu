@@ -296,6 +296,11 @@ type G:
   split_views: {Int: Bool} = {}
   stack_lets: {Int: Bool} = {}  # let/var node id -> its list lives on the stack (stack_list_ok)
   stack_vars: {Int: Bool} = {}
+  rs_n: {Str: Int} = {}      # a function whose every return is a list literal of n plain elements -> n (rs_prepare)
+  rs_want: [Str] = []        # those whose copy writing into the caller's buffer is used (fn_f__rs: gen_rs_copies)
+  rs_done: {Str: Bool} = {}
+  rs_out: Int = 0            # making such a copy: its returns write vu_o[0..n]
+  stack_n: Int = 0           # the length of the stack list stack_uses_ok is checking
   # buffers reused across a loop's passes (spare_prep): let node id -> the hidden variable before the
   # loop that keeps a buffer between passes; variable index -> that hidden variable (its drop gives
   # the buffer back to it, spare_put); a Str built by the let's initializer starts from it (str_seed)

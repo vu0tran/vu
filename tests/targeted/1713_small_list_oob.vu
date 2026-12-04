@@ -1,0 +1,9 @@
+# attack: a small list returned into the stack (rs_call) indexed past its n elements: its length is n, so the read is checked as before
+# expect: panic index 3 out of bounds for a list of length 3
+fn rot(a: [Int]) -> [Int]:
+  return [a[1], a[2], a[0]]
+fn main():
+  var z = rot([4, 5, 6])
+  z = rot(z)
+  let a = args()
+  print("{z[0]} {z[a.len + 2]}")

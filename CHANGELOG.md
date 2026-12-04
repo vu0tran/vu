@@ -7440,3 +7440,41 @@ Attack rounds:
   prints gets no place; three links fork the first two; a place in a loop; a chain a million deep.
 New tests 1710 and 1711 (also under ThreadSanitizer, by name); the 246 targeted tests about trees,
 par loops, unordered loops, recursion and interfaces pass.
+
+## Small lists returned on the stack (branch small-lists)
+
+The third of the five ideas: 3-vectors as `[Float]` in a hot loop took 5.87 G instructions and
+0.37 s for 20 million passes, where the same loop with a struct took 0.29 G and 0.08 s. Each pass made
+four lists (two `scale`, two `add`) and freed them.
+
+- **Copies that write into the caller's array.** A function returning `[T]` (T Int, Float, Byte or
+  Bool) whose every `return` is a list literal of the same n elements (n at most 16) always returns
+  exactly n of them (`rs_prepare`). Where its result lands in a list on the stack, the call goes to
+  its copy `fn_f__rs(T *vu_o, ...)`, whose returns work out the elements in order, run the drops and
+  store them into `vu_o` (`gen_rs_copies`); the call's own C is made as usual and only its result's
+  line is changed (`rs_call_code`), with a list made, copied and freed as the fallback.
+- **Where it lands.** The lists on the stack (`stack_list_ok`, before only literals and `[v] * N`)
+  now also take a `let` of such a call, and a `var` assigned literals or calls of the same n
+  (`p = add(p, d)`: the elements go into a separate array first, since the call may read `p`, and
+  are then copied in; `write_check` as for any assignment). A call like that lent to a read-only
+  parameter (`add(v, scale(p, k))`) gets an array and a header of its own, with nothing to free.
+
+Measured (M1 Max, median of 3): the 3-vector loop 5.87 G / 0.37 s to 0.29 G / 0.08 s, the struct
+version's numbers, with the same output. vlint has 18 such functions (`line_col`, `prop_span`,
+`token_range`, ...): 2.279 G to 2.271 G instructions on its test folders, the same output on each
+probe folder. (A whole-folder run of vlint over `vtests` and `probes` together gives a different
+output from run to run with either build: not from this change, and not looked into here.)
+
+Attack rounds:
+- Round 1: reassigned from calls that read the list (`rot`, a swap written as a literal), from
+  literals, lent straight to calls, a function with several returns, one that builds a list first
+  (dropped after the elements are worked out), a recursive one, Bool and Byte elements, an argument
+  with an effect (printed in order), lists pushed to or kept in a list (on the heap, as before) and
+  an index past the end: the same output and panic as the compiler before, clean under the
+  sanitizers, no C warnings. My own model of the test had a wrong expected value (`rot([1, 1, 2])[2]`
+  is 1).
+- Round 2: assigning while a loop borrows the list, and assigning a `let`, are rejected with the
+  same messages as before; a closure can't assign a captured variable, so the assignment path never
+  meets one.
+New tests 1712 and 1713; the 113 targeted tests about stack lists, lists, spare buffers, regions and
+narrow lists pass.

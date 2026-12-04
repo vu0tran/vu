@@ -858,6 +858,17 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       let v = value(&g, a, pt)
       c = v.code
       cty = ct(g, pt)
+    elif rs_count(g, a) > 0 and g.fns[a.kids[0].name].ret == pt and g.stack_bytes + rs_count(g, a) * 8 <= g.stack_budget:
+      # a small list made by a function whose every return is a literal of n elements (rs_prepare), lent
+      # to this call: its elements in a C array, the list's header pointing at them, nothing to free
+      let cnt = rs_count(g, a)
+      g.stack_bytes += cnt * 8
+      let lt = reg(&g, pt)
+      let tb = tmp(&g)
+      let th = tmp(&g)
+      pre.push(ct(g, pt[1..pt.len - 1]) + " " + tb + "[{cnt}]; " + rs_call_code(&g, a, tb) + " " + ct(g, lt) + " " + th + " = {{ " + tb + ", {cnt}, {cnt} }};")
+      codes.push("&" + th)
+      continue
     else:
       let r = gen(&g, a, pt)
       # a borrowing closure can be passed where a function value is borrowed
