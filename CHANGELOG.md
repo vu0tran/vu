@@ -7329,3 +7329,19 @@ warnings. Found nothing. (3) a narrow list as a parameter: only borrowed paramet
 function can't store into, so the widening can't reach a caller's list. Found nothing.
 Tests: tests/run_quick.sh '' (1235 targeted, all pass). Not run here: the full gate (macOS can't run
 it, see 0.4.0's gate note); Linux is CI's.
+
+## The compiler's boxed-return pass in one read (branch box-variants-once)
+
+A profile of `vuc check compiler/vuc.vu` (Instruments' Time Profiler, M1 Max) put 10-13% of it in
+memchr, all from `box_variants`: for each function returning a struct or enum whose optional is
+boxed, it searched every generated function body (about 10 MB of C for the compiler) for
+`vu_box_B(fn_NAME(`, so the cost grew with the number of such functions times the size of the
+program. It now reads the bodies once, collecting every boxed call in a set (`boxed_calls`), and each
+function looks itself up. `ffi_reach` likewise returns at once when `ffi_entry` marked no function,
+instead of searching every body for the mark.
+
+- `vuc check compiler/vuc.vu`: 4.88 G instructions to 4.20 G (median of 3; both compilers built the
+  same way, without PGO). vlint (20.2 G) and vtsc (10.2 G) check in the same instructions as before:
+  few of their functions return boxed values.
+- The generated C is byte for byte the same as before on the compiler, vlint and the seven
+  benchmark examples (binarytrees, fannkuch, json, mandelbrot, nbody, nsieve, spectralnorm).

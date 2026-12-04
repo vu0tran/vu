@@ -2822,6 +2822,7 @@ type G:
   exttypes: {Str: Str} = {} # extern handle type -> the C function that frees one
   extern_fns: {Str: Bool} = {}
   ffi_ck: Int = 0  # the extern calls the function being generated makes (VU_FFI_CK)
+  ffi_marks: Int = 0  # the functions ffi_entry marked (VU_FFI_ENTRY): ffi_reach has work only then
   extern_where: {Str: Str} = {} # extern function -> its C name and line, as the par-loop check reports them
   fn_err: {Str: Str} = {} # function -> the enum it fails with (throws E); others fail with messages
   err_enums: [Str] = []
@@ -6418,7 +6419,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   let rett = g.rett + ""
   var lines: [Str] = []
   swap(&lines, &g.lines)
-  if g.ffi_ck > 0: ffi_entry(&lines)
+  if g.ffi_ck > 0: g.ffi_marks += ffi_entry(&lines)
   g.ffi_ck = s_ffi
   swap(&s_lines, &g.lines)
   swap(&s_scopes, &g.scopes)
@@ -19885,7 +19886,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.sigs.push(sig)
   var body: [Str] = []
   swap(&body, &g.lines)
-  if g.ffi_ck > 0: ffi_entry(&body)
+  if g.ffi_ck > 0: g.ffi_marks += ffi_entry(&body)
   g.ffi_ck = s_ffi
   if small_leaf(body):
     for bi in 0..body.len:
@@ -19905,6 +19906,7 @@ fn ffi_reach(var g: G, outside: [Str], nlam: Int):
   # (the line ffi_entry adds: a string literal in C never holds a newline)
   let mark = "\n    VU_FFI_ENTRY;"
   let nf = g.sigs.len
+  if g.ffi_marks == 0: return
   var any = false
   for b in g.bodies:
     if mark in b: any = true
@@ -20017,11 +20019,12 @@ fn c_refs(text: Str, ids: {Str: Int}, var refs: [Int], var vals: [Int]):
       i = text.find(pat, j)
 
 # A function whose body calls C (VU_FFI_CK) asks at its start whether it runs inside a par loop.
-fn ffi_entry(var lines: [Str]):
+fn ffi_entry(var lines: [Str]) -> Int:
   for i in 0..lines.len:
     if lines[i].find("VU_ENTER(", 0) >= 0:
       lines[i] = lines[i] + "\n    VU_FFI_ENTRY;"
-      return
+      return 1
+  return 0
 
 # Whether a function's C has no loop and calls none of the program's functions: in --profile builds it
 # then keeps no frame of its own (VU_ENTER_LEAF), whose cost would be counted as the function's.
@@ -20750,6 +20753,11 @@ fn ts_returns(e: Node, vn: Str, var rmax: Int, var ok: Bool):
 fn box_variants(var g: G, items: [Node]):
   var want: [Str] = []
   var boxes: [Str] = []
+  # (every boxed call in the program's C, read in one pass: searching all of it once per function was
+  # 10% of checking the compiler itself)
+  var calls: {Str: Bool} = {}
+  for b in g.bodies: boxed_calls(b, &calls)
+  for k2, b in g.lam_bodies: boxed_calls(b, &calls)
   for name, f in g.fns:
     if f.fails or f.item < 0 or f.item >= items.len or name == "main" or name in g.fn_inst: continue
     if items[f.item].op == "extern": continue
@@ -20757,13 +20765,7 @@ fn box_variants(var g: G, items: [Node]):
     if k != "struct" and k != "enum": continue
     let ot = f.ret + "?"
     if not (ot in g.typeset) or opt_inline(g, ot): continue
-    let pat = "vu_box_" + box_name(g, f.ret) + "(fn_" + name + "("
-    var used = false
-    for b in g.bodies:
-      if not used and pat in b: used = true
-    for k2, b in g.lam_bodies:
-      if not used and pat in b: used = true
-    if used:
+    if ("vu_box_" + box_name(g, f.ret) + "(fn_" + name + "(") in calls:
       want.push(name + "")
       boxes.push(box_name(g, f.ret))
   for i in 0..want.len:
@@ -20778,6 +20780,20 @@ fn box_variants(var g: G, items: [Node]):
     for k3, b in g.lam_bodies:
       if pat in b: ks.push(k3)
     for k3 in ks: g.lam_bodies[k3] = unbox_calls(g.lam_bodies[k3], pat, "fnb_" + want[i] + "(")
+
+# Adds each vu_box_B(fn_NAME( in the C text to calls (the text through the second parenthesis).
+fn boxed_calls(text: Str, var calls: {Str: Bool}):
+  var i = text.find("vu_box_", 0)
+  while i >= 0:
+    var j = i + 7
+    while j < text.len and is_name_char(text[j]): j += 1
+    var ok = j + 4 < text.len and text[j] == '(' and text[j + 1] == 'f' and text[j + 2] == 'n' and text[j + 3] == '_'
+    if ok:
+      j += 4
+      while j < text.len and is_name_char(text[j]): j += 1
+      ok = j < text.len and text[j] == '('
+    if ok: calls[text[i..j + 1]] = true
+    i = text.find("vu_box_", j)
 
 # s with every pat ARGS)) (a boxed call) as rep ARGS): the call's own closing parenthesis found by
 # counting, past C string and character literals; one not followed by the box's is left as it was.

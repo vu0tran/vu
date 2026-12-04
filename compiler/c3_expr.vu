@@ -1814,7 +1814,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   let rett = g.rett + ""
   var lines: [Str] = []
   swap(&lines, &g.lines)
-  if g.ffi_ck > 0: ffi_entry(&lines)
+  if g.ffi_ck > 0: g.ffi_marks += ffi_entry(&lines)
   g.ffi_ck = s_ffi
   swap(&s_lines, &g.lines)
   swap(&s_scopes, &g.scopes)
