@@ -5,6 +5,7 @@
 # It follows knip's own logic (ConfigurationChief, WorkspaceWorker, graph/build.js, graph/analyze.js,
 # DependencyDeputy, IssueCollector, the plugins), with vtsc's parser for the files.
 
+import upstream
 import json
 import scan
 import ast
@@ -9525,6 +9526,8 @@ fn ph(os: Os, name: Str):
   if os.env("VKNIP_PHASES") != "": eprint("PHASE {os.clock()} " + name)
 
 fn main(fs: Fs, os: Os, ffi: Ffi):
+  if upstream.required(os, "VKNIP_KNIP"):
+    exit(upstream.delegate(os, "VKNIP_KNIP", args()))
   ph(os, "start")
   let a = opts.parse(args())
   if a.err != "":

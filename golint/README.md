@@ -16,6 +16,7 @@ Set `VGOLINT_GOLANGCI_LINT` to an absolute path to a separate pinned
 golangci-lint executable for fixes and exact upstream cross-package
 analysis. Strict runs with this setting use the upstream analyzers. Fix
 requests require the setting and run upstream before any native mutation.
+Set `VU_REQUIRE_UPSTREAM=1` to fail if the pinned linter path is missing.
 
 ```
 vu build --release golint/main.vu -o vgolint

@@ -8,7 +8,7 @@
 # into dist/ (each archive holds one folder, named as the archive, or for vsc vsc-vVERSION as in
 # ShellCheck's archives, with the binary, LICENSE, NOTICE and README.md; the original's name is a
 # symbolic link to the binary):
-#   vlint:    vlint-VERSION-PLATFORM.tar.gz               vlint
+#   vlint:    vlint-VERSION-PLATFORM.tar.gz               vlint, vtsc -> vlint
 #   vgolint:  vgolint-VERSION-GOOS-GOARCH.tar.gz          vgolint (golangci-lint's names: linux-amd64, darwin-arm64, ...)
 #   vsc:      vsc-vVERSION.OS.ARCH.tar.xz                 vsc, shellcheck -> vsc (ShellCheck's names:
 #             linux.x86_64, linux.aarch64, darwin.x86_64, darwin.aarch64)
@@ -54,11 +54,10 @@ case "$tool" in
     # one C file, profile-guided: trained on linting ts/vtests (1,449 files), it runs 11% fewer
     # instructions on ts/probes (CHANGELOG.md, "vu build --pgo")
     (cd ts && ../vu build $static vlint.vu -o "$out/vlint" --pgo vtests)
-    name="vlint-$v-$platform"; readme=packaging/npm/vlint/README.md ;;
+    alias=vtsc; name="vlint-$v-$platform"; readme=packaging/npm/vlint/README.md ;;
   vgolint)
-    # profile-guided, trained on linting golint/tools (needs Go, as the smoke test does): on a copy
-    # of Go's encoding packages it then runs 14-15% fewer instructions (CHANGELOG.md, "vu build --pgo")
-    (cd golint/tools && ../../vu build $static ../main.vu -o "$out/vgolint" --pgo "run --no-cache ./...")
+    # Strict checks need a module root. The tools directory has several independent modules.
+    (cd golint/tools/astdump && ../../../vu build $static ../../main.vu -o "$out/vgolint" --pgo "run --no-cache ./...")
     name="vgolint-$v-$goname"; readme=golint/README.md ;;
   vsc)
     # Apple clang 17 crashes (a segfault in the compiler itself) on vsc's one big C file, on both

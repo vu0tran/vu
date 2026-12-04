@@ -10,6 +10,7 @@
 # It uses vtsc's scanner and parser; files are linted on all cores, each on its own.
 
 import upstream
+import vtsc
 import scan
 import ast
 import parse
@@ -1657,6 +1658,7 @@ fn reference_run(os: Os, av: [Str], var sk: Sink) -> Int:
 fn run(fs: Fs, os: Os, ffi: Ffi, av: [Str], var sk: Sink) -> Int throws:
   let t0 = os.clock()
   if os.env("VLINT_T") != "": eprint("vlint T@ start {t0}")
+  if upstream.required(os, "VLINT_OXLINT"): return reference_run(os, av, &sk)
   var a = parse_args(av)?
   let reference = os.env("VLINT_OXLINT") != ""
   # Let the pinned runner own typed checks and all mutations from the start.
@@ -2225,6 +2227,9 @@ fn run_main(fs: Fs, os: Os, ffi: Ffi, av: [Str], var sk: Sink) -> Int:
 
 fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   let av = args()
+  if av[0] == "vtsc" or av[0].endswith("/vtsc"):
+    vtsc.main(fs, os, ffi)?
+    return
   # (a vtsc program check in a child process: lvtsc.run_program)
   if av.len == 4 and av[1] == "--vtsc-worker": exit(lvtsc.worker(fs, os, ffi, av[2], av[3]))
   if av.len >= 2 and av[1] == "--batch": exit(batch(fs, os, ffi, av))

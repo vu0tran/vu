@@ -1231,6 +1231,8 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     print_help()
     return
   let cmd = argv[1]
+  if cmd == "run" and upstream.required(os, "VGOLINT_GOLANGCI_LINT"):
+    exit(upstream.delegate(os, "VGOLINT_GOLANGCI_LINT", argv))
   if cmd == "version" or cmd == "--version":
     print("golangci-lint has version 2.14.0 built with vgolint (Vu) from vu on 2026-11-24")
     return

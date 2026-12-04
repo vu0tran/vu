@@ -14,6 +14,11 @@ The profile changes plugin entries, dependency resolution, script binaries,
 export references and configuration hints. Both hint-as-error flags still
 apply. Compare the report **and** exit status when changing versions.
 
+To require an authoritative upstream result, set `VKNIP_KNIP` to the
+absolute path of the pinned Knip executable and `VU_REQUIRE_UPSTREAM=1`.
+In CI the executable path alone enables delegation. The requirement flag
+also fails the run if that path is missing.
+
 ```
 ./vu build knip/vknip.vu -o vknip
 cd my-project && /path/to/vknip                 # knip's default (symbols) report; exit 1 when it finds something
