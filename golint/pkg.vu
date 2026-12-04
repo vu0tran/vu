@@ -4,6 +4,7 @@
 import scan
 import ast
 import parse
+import printers
 
 type Pkg:
   dir: Str
@@ -33,7 +34,12 @@ type Issue:
   endp: Int = -1  # an issue with a line range (revive's): where it ends; its source lines are printed
   lsev: Str = ""  # the severity the linter gives it (revive's: warning or error), "" for none
   zoff: Bool = false  # its position has a line and column but no offset (JSON's Offset 0)
-  fix: Str = ""   # JSON of its SuggestedFixes (gofmt's), "" for none
+  fix: Str = ""   # JSON of its SuggestedFixes, "" for none
+
+fn text_fix(start: Int, end: Int, replacement: Str, label: Str) -> Str:
+  var text = "\"" + b64encode(replacement) + "\""
+  if replacement == "" and label != "": text = "null"
+  return ",\"SuggestedFixes\":[{{\"Message\":" + printers.json_str(label) + ",\"TextEdits\":[{{\"Pos\":{start},\"End\":{end},\"NewText\":{text}}}]}}]"
 
 fn new_pkg(dir: Str) -> Pkg:
   return Pkg(dir + "", "", ast.new_ast(), [], [], [], [], [], [], [], [], [], [], [], [], [])

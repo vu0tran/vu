@@ -789,7 +789,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue], gov
   unreachable(&g, &v, nodes)
   unusedresult(&g, fs, &v, nodes)
   swap(&nodes, &w.nodes)
-  for is in v.out: issues.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank))
+  for is in v.out: issues.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank, is.endp, is.lsev + "", is.zoff, is.fix + ""))
 
 # ---- tests
 

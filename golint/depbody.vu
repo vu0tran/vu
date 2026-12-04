@@ -1,0 +1,48 @@
+import ast
+import tc
+import errcheck
+
+# Import symbols must retain their declaration-only identities. A second
+# target holds checked bodies and shares the worker's dependency graph.
+fn package_body(var g: tc.Prog, fs: Fs, dep: Int) -> Int:
+  if dep < 0 or g.pk[dep].std or g.mod_path == "": return -1
+  if dep in g.body_packages: return g.body_packages[dep]
+  let dpi = g.pk[dep].dpi
+  if dpi < 0: return -1
+  let path = g.pk[dep].path + ""
+  if path != g.mod_path and not path.startswith(g.mod_path + "/"): return -1
+  let files = g.dps[dpi].share()
+  var sources: [Str] = []
+  for i in 0..tc.nfiles(files.value):
+    var src = tc.src_of(files.value, i)
+    if src == "" and i < files.value.paths.len:
+      src = fs.read(files.value.paths[i]) else ""
+    if src == "":
+      eprint("vgolint: cannot load function bodies for " + path)
+      exit(3)
+    sources.push(src)
+  let dir = g.pk[dep].dir + ""
+  let target = g.cur_target
+  var locals: [Int] = []
+  swap(&locals, &g.locals)
+  let pi = tc.add_target(&g, fs, path, dir, sources)
+  g.cur_target = target
+  swap(&locals, &g.locals)
+  g.body_locals[pi] = locals
+  g.body_packages[dep] = pi
+  for i in 0..g.pk[pi].roots.len:
+    let root = g.pk[pi].roots[i]
+    for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[root]):
+      if g.pk[pi].t.k[d] != ast.N_FUNCDECL: continue
+      let o = g.pk[pi].use[g.pk[pi].t.b[d]]
+      if o < 0: continue
+      let name = errcheck.full_name(&g, fs, o)
+      g.body_funcs[name] = o
+  return pi
+
+fn body_func(var g: tc.Prog, fs: Fs, o: Int) -> Int:
+  let dep = g.opkg[o]
+  if dep < 0 or g.odecl[o] < 0 or g.pk[dep].t.k[g.odecl[o]] != ast.N_FUNCDECL: return -1
+  if package_body(&g, fs, dep) < 0: return -1
+  let name = errcheck.full_name(&g, fs, o)
+  return g.body_funcs.get(name, -1)

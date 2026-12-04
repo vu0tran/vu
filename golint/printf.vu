@@ -8,6 +8,7 @@ import pkg
 import format
 import vet
 import errcheck
+import depbody
 from scan import T_ASSIGN, T_DEFINE, T_AND, T_STRING
 
 const K_PRINT = 1
@@ -61,35 +62,17 @@ fn imported_kind(var g: tc.Prog, fs: Fs, obj: Int, full: Str) -> Int:
   if params.len == 0: return -1
   let last = params[params.len - 1]
   if g.tk[last] != tc.TY_SLICE or not empty_iface(&g, fs, g.ta[last]): return -1
-  let files = g.dps[dpi].share()
-  var sources: [Str] = []
-  for i in 0..tc.nfiles(files.value):
-    var src = tc.src_of(files.value, i)
-    if src == "" and i < files.value.paths.len:
-      src = fs.read(files.value.paths[i]) else ""
-    if src == "":
-      eprint("vgolint: cannot load printf wrapper source for " + path)
-      exit(3)
-    sources.push(src)
-  var child = tc.new_prog(g.goroot, g.modcache)
-  child.dsrc = g.dsrc.share()
-  child.dast = g.dast.share()
-  for tag in g.tags: child.tags.push(tag + "")
-  tc.read_gomod(fs, &child, g.mod_dir)
-  let pi = tc.add_target(&child, fs, path, g.pk[dep].dir, sources)
+  let pi = depbody.package_body(&g, fs, dep)
+  if pi < 0: return -1
   var roots: [Int] = []
-  for root in child.pk[pi].roots: roots.push(root)
+  for root in g.pk[pi].roots: roots.push(root)
   g.print_packages[path] = true
-  swap(&child.print_packages, &g.print_packages)
-  swap(&child.print_wrappers, &g.print_wrappers)
   var wrappers = P({}, [])
-  find_wrappers(&child, fs, pi, &wrappers, roots)
+  find_wrappers(&g, fs, pi, &wrappers, roots)
   for o, kind in wrappers.kinds:
     if o < 0: continue
-    let name = errcheck.full_name(&child, fs, o)
-    child.print_wrappers[name] = kind
-  swap(&child.print_packages, &g.print_packages)
-  swap(&child.print_wrappers, &g.print_wrappers)
+    let name = errcheck.full_name(&g, fs, o)
+    g.print_wrappers[name] = kind
   return g.print_wrappers.get(full, -1)
 
 fn empty_iface(var g: tc.Prog, fs: Fs, t: Int) -> Bool:
@@ -512,6 +495,8 @@ fn check_printf(var g: tc.Prog, fs: Fs, var v: vet.V, pi: Int, p: P, kind: Int, 
   if cv.k != 2:
     if idx == args.len - 1 and gover >= 24:
       vet.report(g, &v, farg, "printf", "non-constant format string in call to " + name)
+      let pos = g.pk[pi].t.pos[farg]
+      v.out[v.out.len - 1].fix = pkg.text_fix(pos, pos, "\"%s\", ", "Insert \"%s\" format string")
     return
   let fmts = cv.s
   let first = idx + 1

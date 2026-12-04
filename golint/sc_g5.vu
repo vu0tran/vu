@@ -50,7 +50,7 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, var issues: [pkg.Issue], gov
   st1019(&g, &c, p)
   qf1005(&g, fs, &c, calls)
   qf1009(&g, fs, &c, binaries)
-  for is in c.out: issues.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank))
+  for is in c.out: issues.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank, is.endp, is.lsev + "", is.zoff, is.fix + ""))
 
 # ---- helpers
 
@@ -339,6 +339,14 @@ fn s1001(var g: tc.Prog, fs: Fs, var c: sc.C, p: pkg.Pkg, nodes: [Int], ranges: 
       if es[1] == 1: from = "from[:]"
       if ed[1] == 1: to = "to[:]"
       sc.report(g, &c, n, "S1001", "should use copy({to}, {from}) instead of a loop")
+      if es[1] == 1 or ed[1] == 1 or sc.k(g, pi, dst) != ast.N_IDENT or not (sc.k(g, pi, src) in [ast.N_IDENT, ast.N_STAR, ast.N_SELECTOR]): continue
+      let start = g.pk[pi].t.pos[n]
+      let end = g.pk[pi].t.end[n]
+      let original = p.srcs[g.pk[pi].t.file[n]][start..end]
+      if original.find("/") >= 0: continue
+      let source = p.srcs[g.pk[pi].t.file[n]][g.pk[pi].t.pos[src]..g.pk[pi].t.end[src]]
+      let call = "copy(" + sc.nm(g, pi, dst) + ", " + source + ")"
+      c.out[c.out.len - 1].fix = pkg.text_fix(start, end, call, "Replace loop with call to copy()")
 
 # ---- S1006: for true {}
 

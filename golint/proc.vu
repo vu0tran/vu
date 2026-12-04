@@ -23,6 +23,7 @@ type Iss:
   order: Int       # position in golangci-lint's processing order within the package
   lto: Int = 0     # the last line of its LineRange (0: it has none); src then holds the lines from line to lto
   fix: Str = ""    # JSON of its SuggestedFixes, "" for none
+  source_hash: Str = ""
 
 # The compiled patterns of the config.
 type Rxs:
@@ -394,7 +395,7 @@ fn process_pkg(c: cfg.Cfg, var rs: Rxs, p: pkg.Pkg, issues: [pkg.Issue], var cnt
       cexp.push(cd.expect + "")
     var ranges: [Range] = []
     var ranges_done = false
-    var seen: {Int: Bool} = {}
+    var source_hash = ""
     for ci in 0..cand.len:
       let is = cand[ci]
       let line = pkg.line_of(p.lines[f], is.pos)
@@ -438,9 +439,6 @@ fn process_pkg(c: cfg.Cfg, var rs: Rxs, p: pkg.Pkg, issues: [pkg.Issue], var cnt
             break
       if skip: continue
       if diff and not in_diff(ch, path, line): continue
-      if c.uniq:
-        if line in seen: continue
-        seen[line] = true
       let col = pkg.col_of(p.lines[f], is.pos)
       # (the linter's own severity, unless the severity rules or default replace it; @linter keeps it)
       var sev = is.lsev + ""
@@ -465,7 +463,8 @@ fn process_pkg(c: cfg.Cfg, var rs: Rxs, p: pkg.Pkg, issues: [pkg.Issue], var cnt
         for ln in line + 1..lto + 1: srcs = srcs + "\n" + line_text(p, f, ln)
       var off = is.pos
       if is.zoff: off = 0
-      out.push(Iss(path + "", rel, line, col, off, is.linter + "", is.msg + "", srcs, sev, exp, ckey[ci], lto, is.fix + ""))
+      if is.fix != "" and source_hash == "": source_hash = sha256(p.srcs[f]).hex()
+      out.push(Iss(path + "", rel, line, col, off, is.linter + "", is.msg + "", srcs, sev, exp, ckey[ci], lto, is.fix + "", source_hash + ""))
   # golangci-lint's order within the package: linter by linter, each as it reported
   out.sort(by: fn(a, b) => a.order < b.order)
   return out
@@ -473,14 +472,19 @@ fn process_pkg(c: cfg.Cfg, var rs: Rxs, p: pkg.Pkg, issues: [pkg.Issue], var cnt
 # ---- the run-wide steps
 
 fn dup(is: Iss) -> Iss:
-  return Iss(is.path + "", is.rel + "", is.line, is.col, is.off, is.linter + "", is.msg + "", is.src + "", is.sev + "", is.expect + "", is.order, is.lto, is.fix + "")
+  return Iss(is.path + "", is.rel + "", is.line, is.col, is.off, is.linter + "", is.msg + "", is.src + "", is.sev + "", is.expect + "", is.order, is.lto, is.fix + "", is.source_hash + "")
 
 fn limit(var all: [Iss], c: cfg.Cfg) -> [Iss]:
   var out: [Iss] = []
   var same: {Str: Int} = {}
   var per: {Str: Int} = {}
   var fmt_file: {Str: Bool} = {}
+  var seen: {Str: Bool} = {}
   for is in all:
+    if c.uniq:
+      let key = is.path + ":{is.line}"
+      if key in seen: continue
+      seen[key] = true
     # max-per-file-from-linter: formatters report once per file
     if cfg.is_formatter(is.linter):
       let k = is.linter + " " + is.path
@@ -549,17 +553,15 @@ fn esc(s: Str) -> Str:
 # (a record is one line of the cache file: the several source lines of an issue with a line range
 # are kept with chr(3) in place of their line breaks)
 fn to_record(is: Iss) -> Str:
-  return sep().join([esc(is.path), esc(is.rel), "{is.line}", "{is.col}", "{is.off}", esc(is.linter), esc(is.msg), esc(is.src).replace("\n", chr(3)), esc(is.sev), esc(is.expect), "{is.order}", "{is.lto}", esc(is.fix).replace("\n", chr(3))])
+  return sep().join([esc(is.path), esc(is.rel), "{is.line}", "{is.col}", "{is.off}", esc(is.linter), esc(is.msg), esc(is.src).replace("\n", chr(3)), esc(is.sev), esc(is.expect), "{is.order}", "{is.lto}", esc(is.fix).replace("\n", chr(3)), is.source_hash + ""])
 
 fn from_record(r: Str) -> Iss?:
   let f = r.split(sep())
-  if f.len < 11 or f.len > 13: return nil
+  if f.len != 14: return nil
   let line = int(f[2]) else 0
   let col = int(f[3]) else 0
   let off = int(f[4]) else 0
   let order = int(f[10]) else 0
-  var lto = 0
-  if f.len >= 12: lto = int(f[11]) else 0
-  var fix = ""
-  if f.len == 13: fix = f[12].replace(chr(3), "\n")
-  return Iss(f[0] + "", f[1] + "", line, col, off, f[5] + "", f[6] + "", f[7].replace(chr(3), "\n"), f[8] + "", f[9] + "", order, lto, fix)
+  let lto = int(f[11]) else 0
+  let fix = f[12].replace(chr(3), "\n")
+  return Iss(f[0] + "", f[1] + "", line, col, off, f[5] + "", f[6] + "", f[7].replace(chr(3), "\n"), f[8] + "", f[9] + "", order, lto, fix, f[13] + "")

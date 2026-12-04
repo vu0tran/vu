@@ -11,6 +11,7 @@ import rx
 import re
 import misspell_data
 import depguard
+import printers
 from scan import T_DEFINE, T_LAND, T_LOR, K_CONST, K_VAR, T_SHL, T_SHR, T_EQL, T_NEQ, T_LSS, T_GTR, T_LEQ, T_GEQ, T_ADD, T_SUB, T_MUL, T_QUO, T_REM, T_AND, T_OR, T_XOR, T_ANDNOT, T_NOT
 
 type L:
@@ -688,6 +689,7 @@ fn misspell_line(g: tc.Prog, var l: L, var d: Dict, s: Str, start: Int, node: In
       let nw = replace_word(d, word)
       if nw != word and case_style(word) != 0 and eq_fold(d.corr.get(lw, ""), nw):
         report(g, &l, node, start + i, "misspell", "`" + word + "` is a misspelling of `" + nw + "`")
+        l.out[l.out.len - 1].fix = pkg.text_fix(start + i, start + j, nw, "")
     i = j
 
 fn misspell(g: tc.Prog, var l: L, p: pkg.Pkg, var d: Dict, c: cfg.Cfg, roots: [Int]):
@@ -861,8 +863,12 @@ fn depguard_run(g: tc.Prog, fs: Fs, var l: L, p: pkg.Pkg, c: cfg.Cfg, roots: [In
       while imp.len > 0 and imp[0] == '"': imp = imp[1..imp.len]
       while imp.len > 0 and imp[imp.len - 1] == '"': imp = imp[0..imp.len - 1]
       for i in lists:
-        let m = depguard.verdict(rs[i], imp)
-        if m != "": report(g, &l, im, t.pos[im], "depguard", m)
+        var suggestion = ""
+        let m = depguard.verdict(rs[i], imp, &suggestion)
+        if m == "": continue
+        report(g, &l, im, t.pos[im], "depguard", m)
+        if suggestion != "":
+          l.out[l.out.len - 1].fix = ",\"SuggestedFixes\":[{{\"Message\":" + printers.json_str(suggestion) + ",\"TextEdits\":null}}]"
 
 # ---- running them
 
@@ -881,4 +887,4 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, p: pkg.Pkg, c: cfg.Cfg, var d: Dict, nod
   if cfg.is_enabled(c, "predeclared"): predeclared(g, &l, c, nodes)
   if cfg.is_enabled(c, "unconvert"): unconvert(&g, fs, &l, p, c, nodes)
   if cfg.is_enabled(c, "whitespace"): whitespace(g, &l, p, c, roots)
-  for is in l.out: issues.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank))
+  for is in l.out: issues.push(pkg.Issue(is.file, is.pos, is.linter + "", is.msg + "", is.rank, is.endp, is.lsev + "", is.zoff, is.fix + ""))

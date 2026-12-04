@@ -11,6 +11,7 @@ import ssa
 import ssadata
 import deprecated
 import errcheck
+import depbody
 import scan
 from scan import T_ASSIGN, T_DEFINE, T_EQL, T_NEQ, T_LSS, T_GTR, T_SUB, T_ADD, T_QUO, T_REM, T_AND, T_ARROW, T_INT, T_FLOAT, T_STRING, T_NOT, T_LAND, T_LOR
 from scan import K_VAR, K_BREAK, K_CONTINUE, K_GOTO, K_FALLTHROUGH
@@ -146,7 +147,7 @@ fn sa4018(var g: tc.Prog, fs: Fs, var c: sc.C, p: pkg.Pkg, nodes: [Int]):
         have = true
         if g.ssa_noret.len == 0:
           g.ssa_noret = ssadata.std_noreturn()
-          g.ssa_pure = ssadata.std_pure()
+        if g.ssa_pure.len == 0: g.ssa_pure = ssadata.std_pure()
         swap(&e.std_pure, &g.ssa_pure)
         swap(&e.std_noret, &g.ssa_noret)
       if mse(&g, fs, &e, pi, l) or mse(&g, fs, &e, pi, r): continue
@@ -1136,7 +1137,7 @@ fn sa4031(var g: tc.Prog, fs: Fs, var c: sc.C, p: pkg.Pkg, roots: [Int], nodes: 
   var e = ssa.new_e(pi, p.test)
   if g.ssa_noret.len == 0:
     g.ssa_noret = ssadata.std_noreturn()
-    g.ssa_pure = ssadata.std_pure()
+  if g.ssa_pure.len == 0: g.ssa_pure = ssadata.std_pure()
   swap(&e.std_pure, &g.ssa_pure)
   swap(&e.std_noret, &g.ssa_noret)
   # group the candidates by function
@@ -2056,7 +2057,8 @@ fn handle_ret(var g: tc.Prog, fs: Fs, var e: ssa.E, var ns: NS, call: Int, idx: 
 fn fn_facts(var g: tc.Prog, fs: Fs, var e: ssa.E, var ns: NS, o: Int) -> [Int]:
   let pk = g.opkg[o]
   if pk == e.pi: return nil_func(&g, fs, &e, &ns, o)
-  if pk < 0 or not g.pk[pk].std: return []
+  if pk < 0: return []
+  if not g.pk[pk].std: return imported_nil(&g, fs, &e, o)
   if not (o in ns.stdc):
     let name = errcheck.full_name(&g, fs, o)
     ns.stdc[o] = std_fact(&ns, name)
@@ -2496,19 +2498,7 @@ fn xpos(var g: tc.Prog, fs: Fs, var e: ssa.E, var ns: NS, var fx: Fx, a: Int) ->
     if sc.k(g, pi, x) == ast.N_COMPOSITE: return x
   return n
 
-fn sa4023(var g: tc.Prog, fs: Fs, var c: sc.C, p: pkg.Pkg, roots: [Int], nodes: [Int]):
-  let pi = c.pi
-  var cand: [Int] = []
-  for n in nodes:
-    if sc.k(g, pi, n) != ast.N_BINARY: continue
-    let op = g.pk[pi].t.f[n]
-    if op != T_EQL and op != T_NEQ: continue
-    if not is_univ(g, pi, fb(g, pi, n), "nil"): continue
-    let xt = vet.ty(g, pi, fa(g, pi, n))
-    if not is_iface(&g, fs, xt): continue
-    cand.push(n)
-  if cand.len == 0: return
-  var ns = NS({}, {}, "", false, {}, {}, {}, [], {}, {}, {}, {})
+fn nil_defs(g: tc.Prog, pi: Int, nodes: [Int], var ns: NS) -> {Int: [Int]}:
   for n in nodes:
     let nk = sc.k(g, pi, n)
     if nk == ast.N_ASSIGN:
@@ -2533,12 +2523,6 @@ fn sa4023(var g: tc.Prog, fs: Fs, var c: sc.C, p: pkg.Pkg, roots: [Int], nodes: 
         for i in 0..ls.len:
           ns.xrhs[ls[i]] = rs[0] * 16 + i
           ns.xstmt[ls[i]] = n
-  var e = ssa.new_e(pi, p.test)
-  if g.ssa_noret.len == 0:
-    g.ssa_noret = ssadata.std_noreturn()
-    g.ssa_pure = ssadata.std_pure()
-  swap(&e.std_pure, &g.ssa_pure)
-  swap(&e.std_noret, &g.ssa_noret)
   var defs: {Int: [Int]} = {}
   for id, _ in ns.rhs:
     let o = sc.obj_of(g, pi, id)
@@ -2554,14 +2538,9 @@ fn sa4023(var g: tc.Prog, fs: Fs, var c: sc.C, p: pkg.Pkg, roots: [Int], nodes: 
     var c2: [Int] = []
     for x in l: c2.push(x)
     ns.defs[o] = c2
-  var keep: [Int] = []
-  for cd in cand:
-    if x_may_flag(&g, fs, &ns, &e, false, pi, defs, fa(g, pi, cd)): keep.push(cd)
-  if keep.len == 0:
-    swap(&e.std_pure, &g.ssa_pure)
-    swap(&e.std_noret, &g.ssa_noret)
-    return
-  cand = keep
+  return defs
+
+fn nil_parents(var g: tc.Prog, fs: Fs, pi: Int, roots: [Int], var ns: NS):
   for _ in 0..g.pk[pi].t.k.len: ns.parent.push(-1)
   for root in roots:
     for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[root]):
@@ -2585,6 +2564,60 @@ fn sa4023(var g: tc.Prog, fs: Fs, var c: sc.C, p: pkg.Pkg, roots: [Int], nodes: 
         for j in before..stack.len:
           fstack.push(fx0)
           ns.parent[stack[j]] = x
+
+fn imported_nil(var g: tc.Prog, fs: Fs, var e: ssa.E, o: Int) -> [Int]:
+  if o in g.body_nil:
+    var cached: [Int] = []
+    for v in g.body_nil[o]: cached.push(v)
+    return cached
+  let obj = depbody.body_func(&g, fs, o)
+  if obj < 0: return []
+  g.body_nil[o] = []
+  let pi = g.opkg[obj]
+  var roots: [Int] = []
+  for r in g.pk[pi].roots: roots.push(r)
+  let nodes = vet.preorder(g.pk[pi].t, roots)
+  var ns = NS({}, {}, "", false, {}, {}, {}, [], {}, {}, {}, {})
+  nil_defs(g, pi, nodes, &ns)
+  nil_parents(&g, fs, pi, roots, &ns)
+  var child = ssa.new_e(pi, [])
+  swap(&child.std_noret, &e.std_noret)
+  swap(&child.std_pure, &e.std_pure)
+  let result = nil_func(&g, fs, &child, &ns, obj)
+  swap(&child.std_noret, &e.std_noret)
+  swap(&child.std_pure, &e.std_pure)
+  for v in result: g.body_nil[o].push(v)
+  return result
+
+fn sa4023(var g: tc.Prog, fs: Fs, var c: sc.C, p: pkg.Pkg, roots: [Int], nodes: [Int]):
+  let pi = c.pi
+  var cand: [Int] = []
+  for n in nodes:
+    if sc.k(g, pi, n) != ast.N_BINARY: continue
+    let op = g.pk[pi].t.f[n]
+    if op != T_EQL and op != T_NEQ: continue
+    if not is_univ(g, pi, fb(g, pi, n), "nil"): continue
+    let xt = vet.ty(g, pi, fa(g, pi, n))
+    if not is_iface(&g, fs, xt): continue
+    cand.push(n)
+  if cand.len == 0: return
+  var ns = NS({}, {}, "", false, {}, {}, {}, [], {}, {}, {}, {})
+  var e = ssa.new_e(pi, p.test)
+  if g.ssa_noret.len == 0:
+    g.ssa_noret = ssadata.std_noreturn()
+  if g.ssa_pure.len == 0: g.ssa_pure = ssadata.std_pure()
+  swap(&e.std_pure, &g.ssa_pure)
+  swap(&e.std_noret, &g.ssa_noret)
+  let defs = nil_defs(g, pi, nodes, &ns)
+  var keep: [Int] = []
+  for cd in cand:
+    if x_may_flag(&g, fs, &ns, &e, false, pi, defs, fa(g, pi, cd)): keep.push(cd)
+  if keep.len == 0:
+    swap(&e.std_pure, &g.ssa_pure)
+    swap(&e.std_noret, &g.ssa_noret)
+    return
+  cand = keep
+  nil_parents(&g, fs, pi, roots, &ns)
   var keep2: [Int] = []
   for cd in cand:
     if x_may_flag(&g, fs, &ns, &e, true, pi, defs, fa(g, pi, cd)): keep2.push(cd)
@@ -2677,7 +2710,8 @@ fn call_may_flag(var g: tc.Prog, fs: Fs, var ns: NS, pi: Int, o: Int, idx: Int) 
 fn call_may_flag0(var g: tc.Prog, fs: Fs, var ns: NS, pi: Int, o: Int, idx: Int) -> Bool:
   let pk = g.opkg[o]
   if pk == pi: return may_never(&g, fs, &ns, pi, o, idx, 0)
-  if pk < 0 or not g.pk[pk].std: return false
+  if pk < 0: return false
+  if not g.pk[pk].std: return depbody.body_func(&g, fs, o) >= 0
   if not (o in ns.stdc):
     let name = errcheck.full_name(&g, fs, o)
     ns.stdc[o] = std_fact(&ns, name)
@@ -2757,7 +2791,8 @@ fn call_flagged(var g: tc.Prog, fs: Fs, var ns: NS, var e: ssa.E, deep: Bool, pi
 fn may_never(var g: tc.Prog, fs: Fs, var ns: NS, pi: Int, o: Int, idx: Int, depth: Int) -> Bool:
   let pk = g.opkg[o]
   if pk != pi:
-    if pk < 0 or not g.pk[pk].std: return false
+    if pk < 0: return false
+    if not g.pk[pk].std: return depbody.body_func(&g, fs, o) >= 0
     if not (o in ns.stdc):
       let name = errcheck.full_name(&g, fs, o)
       ns.stdc[o] = std_fact(&ns, name)

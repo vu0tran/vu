@@ -18,6 +18,7 @@ import scan
 import format
 import resolve
 import errcheck
+import depbody
 import ssadata
 from scan import T_ASSIGN, T_DEFINE, T_AND, T_ADD, T_SUB, T_ANDNOT, T_INT
 from scan import K_VAR, K_BREAK, K_CONTINUE, K_GOTO, K_FALLTHROUGH
@@ -694,8 +695,7 @@ fn may_return(var g: tc.Prog, fs: Fs, var nr: {Int: Int}, pi: Int, call: Int) ->
 
 # Whether a function never returns (ctrlflow's noReturn fact): computed from its body for the
 # linted package; for the standard library, staticcheck's table of its functions that never
-# return; for other imported packages only ctrlflow's known ones (vgolint doesn't read their
-# function bodies).
+# return. Main-module calls use the same control-flow check as local calls.
 fn obj_noreturn(var g: tc.Prog, fs: Fs, var nr: {Int: Int}, o: Int) -> Bool:
   let opk = g.opkg[o]
   if opk < 0: return false
@@ -703,7 +703,14 @@ fn obj_noreturn(var g: tc.Prog, fs: Fs, var nr: {Int: Int}, o: Int) -> Bool:
   let ki = known_intrinsic(&g, o)
   if opk != nr.get(-1, opk):
     if ki >= 0: return ki == 1
-    if not g.pk[opk].std: return false
+    if not g.pk[opk].std:
+      let obj = depbody.body_func(&g, fs, o)
+      if obj < 0: return false
+      let saved = nr[-1]
+      nr[-1] = g.opkg[obj]
+      let r = obj_noreturn(&g, fs, &nr, obj)
+      nr[-1] = saved
+      return r
     if g.ssa_noret.len == 0: g.ssa_noret = ssadata.std_noreturn()
     let full = errcheck.full_name(&g, fs, o)
     return full in g.ssa_noret

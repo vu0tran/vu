@@ -1,24 +1,27 @@
 # vgolint: golangci-lint in Vu
 
-`vgolint` is a drop-in replacement for `golangci-lint run` (v2.14.0): same command line, same
-config files, same output in every format, same exit codes, **for the linters it implements**
-(Coverage below). A config that enables a linter vgolint doesn't have, or a revive rule it doesn't
-have, gets one warning on stderr naming it, and that linter reports nothing: check the warning
-before treating vgolint's output as golangci-lint's, or set `VGOLINT_REQUIRE_ALL=1` to make it an
-error.
+Native `vgolint` accepts the command line and configuration of
+`golangci-lint run` v2.14.0 for the linters listed under Coverage.
+Unsupported linters and rules can leave gaps. Set `VGOLINT_REQUIRE_ALL=1`
+to reject known gaps. `CI=true` and `CI=1` also enable strict checks.
 
-`CI=true` and `CI=1` also enable strict checks. Strict native runs use
-`go list -export` with the selected packages, build tags and test setting
-before using lint results. This checks that the packages compile and can
-increase cold build time. The native printf check follows forwarding functions
-across packages in the main module. Scoped cache keys include imported local
-source files. Other cross-package analyzer facts can differ from upstream.
+Strict runs use `go list -export` with the selected packages, build tags
+and test setting. Cache reads overlap compilation. Compiler failures stop
+the run before results are accepted or fixes applied. Scoped cache keys
+include local dependency sources. The default worker count honors
+`GOMAXPROCS` or the Linux cgroup v2 CPU quota.
+
+Native checks follow printf wrappers, purity, nilness, even-length arguments
+and non-returning functions across packages in the main module.
+Body analysis outside that module is limited to known standard library facts.
+
+Native `--fix` applies filtered gofmt, goimports, spelling, printf and
+selected Staticcheck edits. It checks source hashes before replacing files
+and reruns lint after edits. When SA1006 changes a formatted call to a
+print-style call, the overlapping printf format insertion is discarded.
 
 Set `VGOLINT_GOLANGCI_LINT` to an absolute path to a separate pinned
-golangci-lint executable for fixes and exact upstream cross-package
-analysis. Strict runs with this setting use the upstream analyzers. Native
-fixes reformat files with reported gofmt or goimports issues and rerun lint.
-Other analyzer fixes require the upstream executable.
+golangci-lint executable for upstream analysis and fixes in strict runs.
 Set `VU_REQUIRE_UPSTREAM=1` to fail if the pinned linter path is missing.
 
 ```
@@ -404,7 +407,7 @@ it (`golangci-lint cache clean`) before comparing.
 | `--output.text.{print-linter-name,print-issued-lines,colors}`, `--output.tab.{print-linter-name,colors}`, `--output.junit-xml.extended` | supported |
 | `--max-issues-per-linter`, `--max-same-issues`, `--uniq-by-line` | supported, in golangci-lint's warm-cache order (below) |
 | `-n/--new`, `--new-from-rev`, `--new-from-merge-base`, `--new-from-patch`, `--whole-files` | supported (git diff, untracked files count as new) |
-| `--fix` | native gofmt and goimports, or delegates when configured |
+| `--fix` | native formatter and selected analyzer fixes, or delegates when configured |
 | `--cpu-profile-path`, `--mem-profile-path`, `--trace-path` | accepted, ignored |
 | `--color`, `-v`, `-h` | `--color` supported (colors as fatih/color decides: a terminal, `TERM` not `dumb`, no `NO_COLOR`); `-v` accepted |
 
@@ -442,7 +445,7 @@ Each format byte-identical to golangci-lint's on the same issues: text (colors, 
 carets, the summary), tab (tabwriter alignment), json (report with the linters list and warnings),
 html, checkstyle, code-climate (MD5 fingerprints), junit-xml (plain and extended), teamcity and
 sarif. Checked on uuid with all nine at once (`--output.*.path`): eight identical, json identical
-except `SuggestedFixes` (formatter fixes only). Warnings go to stderr as
+except some `SuggestedFixes`. Warnings go to stderr as
 `level=warning msg="[runner/...] ..."`.
 
 The per-linter and same-text limits keep the first issues in golangci-lint's processing order,
@@ -573,12 +576,9 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
 - Formatters gofumpt, gci, golines (the printer, `printer.vu`, is the base for them).
 - revive's 82 non-default rules; gocritic, gosec, bodyclose, unparam and the rest of the long tail.
 - govet's non-default analyzers listed under Coverage, and `loopclosure` before Go 1.22.
-- Facts from other packages' function bodies (imported packages are type-checked without them):
-  SA4018's purity, SA4023's nilness, SA5012's even-length arguments and lostcancel's no-return
-  functions are known for the standard library (generated tables) but not for the module's own
-  packages.
+- Body-derived analyzer facts from third-party modules.
 - `//line` directives aren't followed (one S1006 case).
-- Native suggested fixes (json's `SuggestedFixes` only for the formatters).
+- Full suggested-fix coverage. Some native fixes combine upstream edits into one replacement.
 - errcheck's `check-type-assertions` and `check-blank`; unused's settings; staticcheck's
   `http-status-code-whitelist`.
 - Parse errors are printed as vgolint's own `typechecking error` lines, not as golangci-lint's

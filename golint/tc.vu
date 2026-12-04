@@ -164,6 +164,13 @@ type Prog:
   ssa_pure: {Str: Bool} = {}
   trace: Bool = false   # (VGOLINT_T=1: each imported file parsed, on stderr)
   fnames: {Int: Str} = {}   # (errcheck.full_name of each object asked about)
+  body_packages: {Int: Int} = {}
+  body_funcs: {Str: Int} = {}
+  body_locals: {Int: [Int]} = {}
+  body_noret: {Int: Int} = {}
+  body_pure: {Int: Int} = {}
+  body_nil: {Int: [Int]} = {}
+  body_even: {Str: Bool} = {}
   print_packages: {Str: Bool} = {}
   print_wrappers: {Str: Int} = {}
   pkinds: {Int: Int} = {}   # (printf.name_and_kind: each object's print kind, -1 none)

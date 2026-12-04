@@ -16,6 +16,7 @@ import sc
 import ssa
 import ssadata
 import errcheck
+import depbody
 from scan import T_AND, T_DEFINE, T_ASSIGN, T_NOT, T_LAND, T_LOR, T_ARROW, T_EQL, T_NEQ, T_SHL, T_SHR, T_SHL_ASSIGN, T_SHR_ASSIGN, T_REM, T_INT
 from scan import K_BREAK, K_CONTINUE, K_GOTO, K_FALLTHROUGH, K_VAR
 
@@ -497,7 +498,10 @@ fn new_x(g: tc.Prog, pi: Int, var w: vet.Walk, tests: [Bool]) -> X:
       for ch in kids: par[ch] = n
   var fnof = [-1] * g.pk[pi].t.k.len
   var locals: {Int: Bool} = {}
-  for o in g.locals: locals[o] = true
+  if pi in g.body_locals:
+    for o in g.body_locals[pi]: locals[o] = true
+  else:
+    for o in g.locals: locals[o] = true
   var ns: [Int] = []
   swap(&ns, &w.nodes)
   var x = X(pi, par, fnof, {}, {}, {}, {}, [], {}, {}, {}, {}, 0, [], [], [], [], [], [], [], {}, ssa.new_e(pi, tests), locals, ns)
@@ -2012,7 +2016,7 @@ fn indirect_checks(var g: tc.Prog, fs: Fs, var x: X, var sl: Sl, fi: Int):
       if pidx < 0: continue
       let pvt = tc.obj_type(&g, fs, pv.n)
       if not is_slice_t(&g, fs, pvt): continue
-      if not (fact_key(&g, fs, pi, oo, i) in sl.facts): continue
+      if not needs_pairs(&g, fs, sl, pi, oo, i): continue
       sl.facts["{fo}:{pidx}"] = true
 
 # findSliceLength: the number of elements a slice value has, -1 if unknown
@@ -2059,8 +2063,7 @@ fn slice_len(var g: tc.Prog, fs: Fs, var x: X, v: V, depth: Int) -> Int:
   if low == -1 or high == -1: return -1
   return high - low
 
-fn sa5012(var g: tc.Prog, fs: Fs, var c: sc.C, var x: X, calls: [Int]):
-  let pi = c.pi
+fn slice_facts(var g: tc.Prog, fs: Fs, var x: X, calls: [Int]) -> Sl:
   var sl = Sl({}, {}, {})
   sl.facts["strings.NewReplacer:0"] = true
   sl.facts["runtime/pprof.Labels:0"] = true
@@ -2071,6 +2074,30 @@ fn sa5012(var g: tc.Prog, fs: Fs, var c: sc.C, var x: X, calls: [Int]):
     else: sl.calls[fi] = [n]
   slice_len_checks(&g, fs, &x, &sl)
   for fi in 0..x.fgs.len: indirect_checks(&g, fs, &x, &sl, fi)
+  return sl
+
+fn needs_pairs(var g: tc.Prog, fs: Fs, sl: Sl, pi: Int, o: Int, i: Int) -> Bool:
+  if fact_key(&g, fs, pi, o, i) in sl.facts: return true
+  if g.opkg[o] == pi: return false
+  let obj = depbody.body_func(&g, fs, o)
+  if obj < 0: return false
+  let dep = g.opkg[obj]
+  let marker = "pkg:{dep}"
+  if not (marker in g.body_even):
+    g.body_even[marker] = true
+    var w = vet.walk_pkg(g.pk[dep].t, g.pk[dep].roots)
+    var calls: [Int] = []
+    for n in w.nodes:
+      if k(g, dep, n) == ast.N_CALL: calls.push(n)
+    var x = new_x(g, dep, &w, [])
+    build_all(&g, fs, &x)
+    let exported = slice_facts(&g, fs, &x, calls)
+    for key, _ in exported.facts: g.body_even[key] = true
+  return "{obj}:{i}" in g.body_even
+
+fn sa5012(var g: tc.Prog, fs: Fs, var c: sc.C, var x: X, calls: [Int]):
+  let pi = c.pi
+  let sl = slice_facts(&g, fs, &x, calls)
   for n in calls:
     if not live(x, n): continue
     let p = x.par[n]
@@ -2088,7 +2115,7 @@ fn sa5012(var g: tc.Prog, fs: Fs, var c: sc.C, var x: X, calls: [Int]):
     for i in 0..np:
       if i >= args.len: break
       if uk(&g, fs, ps[i]) != tc.TY_SLICE: continue
-      if not (fact_key(&g, fs, pi, oo, i) in sl.facts): continue
+      if not needs_pairs(&g, fs, sl, pi, oo, i): continue
       var ln = -1
       if variadic and i == np - 1 and nf(g, pi, n) != 1: ln = args.len - i
       else:
