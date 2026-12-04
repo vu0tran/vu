@@ -5,6 +5,10 @@ fn all_text(e: Node) -> Bool:
     if k.k != "text": return false
   return true
 
+# the literal ""
+fn empty_text(e: Node) -> Bool:
+  return e.k == "str" and all_text(e) and text_of(e) == ""
+
 fn text_of(e: Node) -> Str:
   var s = ""
   for k in e.kids: s += k.v
@@ -632,6 +636,14 @@ fn str_op(var g: G, e: Node) -> CT:
         rc = r.code
         k -= 1
       return CT(rc, "Str")
+  if e.op == "+" and not seeded:
+    # s + "" (or "" + s), the way Vu code copies a Str it keeps: vu_str_copy
+    var side = -1
+    if empty_text(e.kids[1]): side = 0
+    elif empty_text(e.kids[0]): side = 1
+    if side >= 0 and probe_type(&g, e.kids[side]) == "Str":
+      let b = bw_begin(&g, e.kids[side], "")
+      return bw_end(&g, e.kids[side], b, "vu_str_copy(&" + b.code + ")", "Str")
   if e.op != "+":
     slice_view_ok(&g, e.kids[0], e)
     slice_view_ok(&g, e.kids[1], e)

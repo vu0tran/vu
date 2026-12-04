@@ -7478,3 +7478,26 @@ Attack rounds:
   meets one.
 New tests 1712 and 1713; the 113 targeted tests about stack lists, lists, spare buffers, regions and
 narrow lists pass.
+
+## `s + ""` copies inline (branch str-copy)
+
+`s + ""` (or `"" + s`) is how Vu code keeps its own copy of a Str it only borrows: the compiler's
+source alone does it over 800 times. It went through `vu_str_concat`, a general concatenation. Now
+it is `vu_str_copy`, an inline function: when `s` is static text (a literal, capacity 0, never
+freed), the copy shares it, as `vu_str_concat` already did, with no call at all; otherwise it copies
+the bytes once.
+
+- A benchmark copying names into a list in a loop (id/str_copy): 5.78 G to 4.58 G instructions,
+  0.42 to 0.32 s.
+- `vuc check compiler/vuc.vu`: 3.73 G to 3.59 G instructions (-3.8%).
+
+Attack round 1: copies of literals, of built strings, of struct fields that change afterwards, of
+list elements, of slice elements, of map values, and of temporaries returned by calls (which must be
+freed), copies used in a loop and kept, and `"" + ""`. The results match the previous compiler.
+They are clean under ASan, UBSan and LSan, the C has no warnings, and 201 targeted tests (str, concat,
+copy, interp, move, borrow) pass. It found nothing (test 1714_str_copy).
+
+Interned or hash-carrying map keys were measured and not done. The map already stores each key's
+hash, tags its index with part of it, and caches the last hash, so what remains is hashing the bytes
+and following the pointer to them. Reaching Int-key speed needs a different string representation,
+which every part of the runtime touches.

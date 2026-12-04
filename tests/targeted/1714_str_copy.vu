@@ -1,0 +1,40 @@
+# attack: s + "" and "" + s copy a Str inline, sharing static text; the copy must outlive and ignore later changes to the original
+# expect: output abc|abcx|xyz|xyz!|q|<>|hihi|5|abc-def|ab
+type Box:
+  name: Str
+
+fn grow(s: Str) -> Str:
+  return s + "x"
+
+fn main():
+  var a = "abc"
+  let k = a + ""
+  a = grow(a)
+  var parts: [Str] = []
+  var d = "xy"
+  d = d + "z"
+  let e = "" + d
+  d = d + "!"
+  parts.push(k)
+  parts.push(a)
+  parts.push(e)
+  parts.push(d)
+  var b = Box("q")
+  let n = b.name + ""
+  b.name = "changed"
+  parts.push(n)
+  let empty = ""
+  parts.push("<" + (empty + "") + ">")
+  var h = "hi"
+  var hh = h + ""
+  hh = hh + h
+  parts.push(hh)
+  var keep: [Str] = []
+  for i in 0..5:
+    var t = "n"
+    t = t + "{i}"
+    keep.push(t + "")
+  parts.push("{keep.len}")
+  parts.push(("abc" + "") + "-" + ("" + "def"))
+  parts.push((parts[0] + "")[0..2])
+  print("|".join(parts))
