@@ -38,6 +38,7 @@ import doc
 import lintersdb
 import lints
 import rx
+import upstream
 import gofmt
 import goimports
 
@@ -988,6 +989,7 @@ fn flag_key(name: Str) -> Str:
   if name == "default": return "linters.default"
   if name == "fast-only": return "linters.fast-only"
   if name == "concurrency": return "run.concurrency"
+  if name == "fix": return "issues.fix"
   if name == "modules-download-mode": return "run.modules-download-mode"
   if name == "issues-exit-code": return "run.issues-exit-code"
   if name == "timeout": return "run.timeout"
@@ -1311,7 +1313,15 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   # (what the config turns on that vgolint doesn't do: warned about, or with VGOLINT_REQUIRE_ALL set,
   # an error before anything runs, so CI can't pass on a check that never ran)
   let quiet = os.env("VGOLINT_QUIET").len > 0
-  let strict = os.env("VGOLINT_REQUIRE_ALL").len > 0
+  let strict = os.env("VGOLINT_REQUIRE_ALL").len > 0 or os.env("CI") in ["true", "1"]
+  # Fixes and cross-package facts need the upstream analyzers. Delegate the
+  # original invocation before writing files or consulting the native cache.
+  let fix = doc.bool_of(c.d, doc.at(c.d, c.d.root, "issues.fix"), false)
+  if fix or (strict and os.env("VGOLINT_GOLANGCI_LINT") != ""):
+    if os.env("VGOLINT_GOLANGCI_LINT") == "":
+      eprint("vgolint: --fix requires VGOLINT_GOLANGCI_LINT to name the upstream executable")
+      exit(3)
+    exit(upstream.delegate(os, "VGOLINT_GOLANGCI_LINT", argv))
   var skipped: [Str] = []
   for n in c.enabled:
     if not (n in cfg.implemented()): skipped.push(n + "")
@@ -1335,6 +1345,19 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     if skipped.len > 0: eprint("level=warning msg=\"[vgolint] linters not implemented yet, skipped: " + ", ".join(skipped) + "\"")
     if vskip.len > 0: eprint("level=warning msg=\"[vgolint] govet analyzers not implemented yet, skipped: " + ", ".join(vskip) + "\"")
     if rskip.len > 0: eprint("level=warning msg=\"[vgolint] revive rules not implemented yet, skipped: " + ", ".join(rskip) + "\"")
+  if strict:
+    # The native front end can analyze invalid packages. Ask the compiler
+    # for export data, including test variants, before accepting cached issues.
+    var load_cmd = ["go", "list", "-export", "-f", "{{{{\"\"}}}}"]
+    if c.tests: load_cmd.push("-test")
+    if c.build_tags.len > 0: load_cmd.push("-tags=" + ",".join(c.build_tags))
+    let mode = doc.str_of(c.d, doc.at(c.d, c.d.root, "run.modules-download-mode"), "")
+    if mode != "": load_cmd.push("-mod=" + mode)
+    load_cmd.push("--")
+    if o.args.len == 0: load_cmd.push("./...")
+    for pattern in o.args: load_cmd.push(pattern + "")
+    let status = os.run(load_cmd)?
+    if status != 0: exit(status)
   # (the build context, as golangci-lint's loader gets it from the go command: GOOS, GOARCH, cgo, the
   # tool tags (GOEXPERIMENT's, on by default or not, and the GOARCH level) and the release tags; the
   # environment's GOOS and friends override as they do for go)

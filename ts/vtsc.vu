@@ -6,9 +6,11 @@
 #
 # A file using something the checker doesn't model yet is listed as unsupported instead of checked.
 
+import upstream
 import scan
 import ast
 import parse
+import tsconf
 import tsprog
 import trules
 import lconf
@@ -25,9 +27,20 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   var project = ""
   var lint = ""
   let argv = args()
+  var tsc_args = [argv[0] + "", "--noEmit"]
   var i = 1
   while i < argv.len:
     let a = argv[i]
+    if a == "--noEmit" or a == "--strict":
+      if a == "--strict": tsc_args.push(a + "")
+      i += 1
+      if i < argv.len and argv[i] == "true": i += 1
+      continue
+    if a == "--pretty" and i + 1 < argv.len and argv[i + 1] == "false":
+      tsc_args.push(a + "")
+      tsc_args.push("false")
+      i += 2
+      continue
     if a == "--lib" and i + 1 < argv.len:
       dir = argv[i + 1]
       i += 2
@@ -47,6 +60,8 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     if a == "--target" and i + 1 < argv.len:
       target = argv[i + 1].lower()
       target_set = true
+      tsc_args.push(a + "")
+      tsc_args.push(target + "")
       i += 2
       continue
     if a == "--lint" and i + 1 < argv.len:
@@ -55,8 +70,12 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
       continue
     if (a == "-p" or a == "--project") and i + 1 < argv.len:
       project = argv[i + 1] + ""
+      tsc_args.push(a + "")
+      tsc_args.push(project + "")
       i += 2
       continue
+    if a.startswith("-"): fail "unsupported option: " + a
+    tsc_args.push(a + "")
     files.push(a + "")
     i += 1
   if parse_only:
@@ -75,22 +94,25 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
     let p1 = os.clock()
     print("vtsc parse: {files.len} files, {bytes} bytes, {t1.nd.len} nodes, {(p1 - p0) * 1000.0} ms")
     return
+  let fallback = lint == "" and os.env("VTSC_TSC") != ""
+  if project != "" and files.len > 0: fail "cannot mix --project and source files"
   # a tsconfig: -p, or the current folder's when no files are named
+  var project_dir = os.env("PWD")
   var pg = tsprog.Prog()
   if project == "" and files.len == 0 and fs.exists(os.env("PWD") + "/tsconfig.json"): project = "tsconfig.json"
   if project != "":
     var pp = project + ""
     if not pp.startswith("/"): pp = bind.norm_path(os.env("PWD") + "/" + pp)
     if not pp.endswith(".json"): pp = pp + "/tsconfig.json"
+    project_dir = tsconf.dirname(pp)
     let cf = tsprog.read_config(fs, os, pp)
     if cf.err != "": fail cf.err
-    if cf.unmodeled != "":
-      eprint("vtsc: no file checked: uses the compiler option " + cf.unmodeled)
-      return
-    # (a strict flag off: vlint checks only the files it can't matter in; here, none)
-    if cf.loose != "":
-      eprint("vtsc: no file checked: uses the compiler option " + cf.loose)
-      return
+    var unsupported = cf.unmodeled + ""
+    if unsupported == "": unsupported = cf.loose + ""
+    if unsupported != "":
+      if fallback: exit(upstream.delegate(os, "VTSC_TSC", tsc_args))
+      eprint("vtsc: no file checked: uses the compiler option " + unsupported)
+      exit(2)
     if files.len == 0:
       let pre = os.env("PWD") + "/"
       for f in cf.files:
@@ -98,7 +120,11 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
         else: files.push(f + "")
     if cf.target != "" and not target_set: target = cf.target + ""
     pg = tsprog.copy_prog(cf.pg)
-  if dir == "": dir = tsprog.lib_dir(fs, os)
+  if dir == "": dir = os.env("VTSC_LIB")
+  if dir == "": dir = tsprog.installed_lib(fs, ffi, project_dir)
+  if dir == "" and fs.exists("node_modules/typescript/lib/lib.es5.d.ts"): dir = "node_modules/typescript/lib"
+  if files.len == 0: fail "no input files to check"
+  if dir == "" and fallback: exit(upstream.delegate(os, "VTSC_TSC", tsc_args))
   if dir == "": fail "can't find TypeScript's lib files: pass --lib DIR (node_modules/typescript/lib) or set VTSC_LIB"
   let tm0 = os.clock()
   pg.lint = lint + ""
@@ -106,6 +132,11 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   let km: Memo[Str, Int] = memo()
   let outs = tsprog.run_all(fs, os, ffi, files, dir, target, pg, jobs, fm, km)?
   let m = tsprog.merge(outs, os.env("VTSC_NO_PROPAGATE") != "")
+  var incomplete = m.rbad.len > 0
+  for fi in m.uf..m.names.len:
+    if fi in m.why and not m.pkgs[fi]: incomplete = true
+  if fallback and (incomplete or m.keys.len > 0):
+    exit(upstream.delegate(os, "VTSC_TSC", tsc_args))
   var idx: [Int] = []
   for ix in 0..m.keys.len: idx.push(ix)
   # as tsc's compareDiagnostics: file, start, length, code, message
@@ -129,7 +160,7 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   if timing:
     for o in outs: eprint(o.timing)
     eprint("vtsc: total {(os.clock() - tm0) * 1000.0:.1} ms")
-  if m.keys.len > 0: exit(2)
+  if incomplete or m.keys.len > 0: exit(2)
   # (now: the checkers' memory goes back with the process)
   exit(0)
 

@@ -4217,6 +4217,7 @@ fn facts1x(var c: C, e: Int, truth: Bool, var out: [Fact]):
       out.push(Fact(key, res))
       return
     if op == scan.W_INSTANCEOF:
+      if truth: chain_roots(&c, c.t.value.nd[e].a, &out)
       let key = fact_key(&c, c.t.value.nd[e].a)
       if key == "": return
       let rt = check_expr(&c, c.t.value.nd[e].b, -1)
@@ -18582,8 +18583,12 @@ fn da_stmt(c: C, st: Int, pre: {Int: Bool}, var exits: [{Int: Bool}]) -> {Int: B
     var t2: {Int: Bool} = {}
     t2[-1] = true
     return t2
-  if k == ast.N_IF:
-    let a = da_stmt(c, c.t.value.nd[st].b, out, &exits)
+  # A catch can begin before any assignment in the try block. Merge the
+  # two paths like an if/else, excluding a branch that always throws.
+  if k == ast.N_IF or (k == ast.N_TRY and c.t.value.nd[st].c >= 0 and c.t.value.nd[st].d < 0):
+    var first = c.t.value.nd[st].b
+    if k == ast.N_TRY: first = c.t.value.nd[st].a
+    let a = da_stmt(c, first, out, &exits)
     var b: {Int: Bool} = {}
     for x0, v0 in out: b[x0] = true
     if c.t.value.nd[st].c >= 0: b = da_stmt(c, c.t.value.nd[st].c, out, &exits)

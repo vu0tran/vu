@@ -231,6 +231,7 @@ type Proj:
   cfg_fresh: Bool = false      # (and everything they depended on is the same)
   cfg_new: {Str: Value} = {}   # configs loaded this run: mode:file -> {"args", "value"}
   cfg_track: Str = ""          # where the node processes write what they loaded (PREFIX.<pid>)
+  knip616: Bool = false
   dbg_glob: Bool = false
   dir_files: {Str: [Int]} = {}  # (index_files) a folder ("" the project's) -> the indexes in files of its files
   ign_pre: [Str] = []          # each ignore pattern's literal folders (glob.safe_prefix; "" none)
@@ -269,7 +270,7 @@ fn dir_ws_of(p: Proj, avail: {Str: Bool}, d: Str, var dws: {Str: Int}) -> Int:
 
 fn ws_of_slow(p: Proj, path: Str) -> Int:
   for n in p.avail_by_depth:
-    if n == "." or path.startswith(n + "/"):
+    if (n == "." and not path.startswith("../")) or path.startswith(n + "/"):
       if n in p.ws_ix: return p.ws_ix[n]
       return -1
   return -1
@@ -952,10 +953,10 @@ fn maybe_add_external_x(var p: Proj, wi: Int, name: Str, spec: Str, dev_or_type:
     return true
   if closest_t >= 0 and type_only: return true
   if name in p.ws[wi].engines: return true
-  if not p.strict and name in p.pkg_names and p.ws[wi].is_private:
+  if not p.strict and name in p.pkg_names and (p.knip616 or p.ws[wi].is_private):
     reference(&p, wi, name)
     return true
-  if not p.strict and resolved:
+  if not p.strict and (resolved or p.knip616):
     for c in chain:
       if host_in(p, c, name):
         reference(&p, c, name)
@@ -1772,6 +1773,8 @@ fn is_joinable(s: Str) -> Bool:
   return c != '#' and c != '~' and c != '@' and c != '/'
 
 const IGNORED_GLOBAL_BINARIES = " amplify aws az base64 basename bash bun bundle bunx cargo cat cd chmod chown cksum claude clear cmd cmd.exe code code-insiders codesign comm command corepack cp curl cut date defaults deno devtunnel df dir dirname docker dotnet echo env exec exit expand export expr factor false find fuser gem getconf gh git grep groups gzip head hg id join kill launchctl ln logname ls lsof md5sum mkdir mknod mv nc nice nl node nohup npm nproc npx nub nubx open osascript paste pnpm pnpx powershell powershell.exe pr printenv printf ps pulumi pwd python python3 raft railway rm rmdir rsync scp security sed seq set sh sha1sum sha512sum shred shuf sleep sort split ssh stat stty sudo sw_vers sync sysctl systemctl tac tar taskkill tee test time timeout tmux tmuxinator touch trap tr true tsort tty uname unexpand uniq unzip wc which who whoami xargs xcodebuild xcrun xvfb-run yarn yes zip zsh zstd "
+const GLOBALS_AFTER_616 = " az claude cmd.exe code code-insiders codesign defaults devtunnel dotnet fuser getconf gh launchctl lsof nub nubx open osascript powershell powershell.exe printf ps pulumi python python3 raft railway security sw_vers sysctl systemctl tar taskkill tmux tmuxinator which xcrun zsh zstd "
+
 
 # the folder an input's specifier is relative to (project-relative)
 fn input_base(inp: Input) -> Str:
@@ -1819,7 +1822,10 @@ fn handle_input(var p: Proj, fs: Fs, inp: Input) -> Str:
   let iw = input_ws(p, inp)
   if inp.kind == I_BIN:
     if maybe_add_binary(&p, iw, spec): return ""
-    if inp.optional or (p.ws[iw].ignore_global_bins and IGNORED_GLOBAL_BINARIES.find(" " + spec + " ") >= 0): return ""
+    if inp.optional: return ""
+    let bin = " " + spec + " "
+    if p.ws[iw].ignore_global_bins and IGNORED_GLOBAL_BINARIES.find(bin) >= 0:
+      if not p.knip616 or GLOBALS_AFTER_616.find(bin) < 0: return ""
     var i = issue("binaries", inp.file, spec)
     i.ws = p.ws[iw].name + ""
     add_issue(&p, i)
@@ -1909,10 +1915,10 @@ fn add_prod_entries(var p: Proj, pats: [Str], file: Str):
     i.skip_exports = true
     p.inputs.push(i)
 
-fn new_ctx(w: Ws, optional: Bool) -> Ctx:
+fn new_ctx(legacy: Bool, w: Ws, optional: Bool) -> Ctx:
   var names: {Str: Str} = {}
   for k, v in w.scripts: names[k] = v + ""
-  return Ctx(names, false, optional, {}, false, 0, "")
+  return Ctx(names, false, optional, {}, false, 0, "", legacy)
 
 # I_TRY inputs (bun x.ts): the file when it resolves, else what the rest of the command runs
 fn expand_tries(var p: Proj, fs: Fs, own inputs: [Input]) -> [Input]:
@@ -1947,7 +1953,7 @@ fn expand_tries(var p: Proj, fs: Fs, own inputs: [Input]) -> [Input]:
       out.push(b)
     elif x.plugin.startswith("S:"):
       var wi = input_ws(p, x)
-      for y in scripts.inputs_from_scripts([x.plugin[2..x.plugin.len]], new_ctx(p.ws[wi], x.optional)):
+      for y in scripts.inputs_from_scripts([x.plugin[2..x.plugin.len]], new_ctx(p.knip616, p.ws[wi], x.optional)):
         var z = scripts.cp(y)
         z.file = x.file + ""
         z.dir = x.dir + ""
@@ -2045,7 +2051,7 @@ fn add_script_inputs_(var p: Proj, scs: [Str], file: Str, optional: Bool, dir: S
     if d == ".": d = ""
     let k = ws_of(p, d + "/")
     if k >= 0: wi = k
-  for x in scripts.inputs_from_scripts(scs, new_ctx(p.ws[wi], optional)):
+  for x in scripts.inputs_from_scripts(scs, new_ctx(p.knip616, p.ws[wi], optional)):
     var y = scripts.cp(x)
     y.file = file + ""
     if dir != "": y.dir = dir + ""
@@ -2093,6 +2099,7 @@ fn determine_plugins(var p: Proj, fs: Fs):
   var on_keys: [Str] = []
   for pl in p.ptab:
     let key = pl.name
+    if p.knip616 and (key == "buf" or key == "vite-plugin-pwa"): continue
     if plugin_cfg_off(p.ws[wi], key): continue
     if p.ws[wi].dir != "" and pl.root_only: continue
     var on = plugin_cfg_on(p.ws[wi], key) or key in anc
@@ -2486,7 +2493,7 @@ fn lefthook_config(var p: Proj, os: Os, f: Str, v: Value):
   if not pkg.is_text(v): return
   let text = pkg.str_of(v)
   if text == "": return
-  for x in scripts.inputs_from_scripts([text], new_ctx(p.ws[p.cur], false)):
+  for x in scripts.inputs_from_scripts([text], new_ctx(p.knip616, p.ws[p.cur], false)):
     if x.spec in devs:
       var y = scripts.cp(x)
       y.file = f + ""
@@ -2696,7 +2703,7 @@ fn mise_config(var p: Proj, f: Str, v: Value):
       if not pkg.is_text(r): continue
       let sc_ = pkg.str_of(r)
       if has_template(sc_): continue
-      for x in scripts.mise_script(sc_, new_ctx(p.ws[wi], false), local):
+      for x in scripts.mise_script(sc_, new_ctx(p.knip616, p.ws[wi], false), local):
         var y = scripts.cp(x)
         y.file = f + ""
         if p.production: y.optional = true
@@ -2981,7 +2988,7 @@ fn relay_output(var p: Proj, ck: Str):
   let o = pkg.str_of(pkg.get(p.js[ck], "out"))
   let e = pkg.str_of(pkg.get(p.js[ck], "err"))
   if o == "" and e == "": return
-  if o != "": write(o)
+  if o != "" and not p.knip616: write(o)
   if e != "":
     if e.endswith("\n"): eprint(e[0..e.len - 1])
     else: eprint(e)
@@ -5825,8 +5832,9 @@ fn typescript_configs(var p: Proj, fs: Fs, queue0: [Str]):
       if n == "": continue
       var i = scripts.inp(I_DEFER, n)
       i.file = f + ""
-      i.dir = wsd + ""
-      i.also_owner = true
+      if not p.knip616:
+        i.dir = wsd + ""
+        i.also_owner = true
       p.inputs.push(i)
     let jsx = pkg.str_of(pkg.get(co, "jsxImportSource"))
     if jsx != "":
@@ -6343,6 +6351,7 @@ type Build:
   texps: {Int: [[Str]]}      # file -> its exports: [name, members...]
   tbind: {Int: [Str]}        # file -> its exports' bindings (extract's binds rows)
   text: {Int: [[Str]]}       # file -> its re-exports of packages and builtins: [specifier, identifier, alias, type-only]
+  knip616: Bool = false
   pre: [Res] = []            # (the file being linked: its imports resolved by the resolver threads)
   pre_on: Bool = false
   ign_dir: {Str: Bool} = {}    # (is_ignored_path_m) whether a gitignore pattern matches the folder or one above it
@@ -6355,8 +6364,8 @@ fn add_entry(var b: Build, path: Str, skip: Bool, explicit: Bool):
   b.project[path] = true
   if explicit:
     if skip:
-      if not (id in b.include): b.skip[id] = true
-    else:
+      if b.knip616 or not (id in b.include): b.skip[id] = true
+    elif not b.knip616:
       b.include[id] = true
       b.skip.remove(id)
   visit(&b, id)
@@ -6496,14 +6505,15 @@ fn link_file(var p: Proj, fs: Fs, var b: Build, id: Int):
   # unresolved imports that look like packages are external; the rest are reported
   for u in unres:
     if u.spec.startswith("http"): continue
-    let s = resolve.sanitize(u.spec)
+    var s = resolve.sanitize(u.spec)
+    if p.knip616 and s.startswith("cloudflare:"): s = "cloudflare"
     if starts_like_pkg(s):
       exts.push(Ext(s, pkg_from_spec(s), u.line, u.col, u.pos, u.type_only, false, u.tags, u.caught))
       continue
     let cand = resolve.join(resolve.dirname(path), s)
     let ext = resolve.extname(s)
     var ignored = is_ignored_path_m(&b, p, cand)
-    if not ignored:
+    if not ignored and not p.knip616:
       let al = resolve.alias_exts(ext)
       if al.len > 0:
         let base = cand[0..cand.len - ext.len]
@@ -6536,7 +6546,7 @@ fn link_file(var p: Proj, fs: Fs, var b: Build, id: Int):
     let saved = p.cur
     p.cur = wi
     var raw_in: [Input] = []
-    var fctx = new_ctx(p.ws[wi], false)
+    var fctx = new_ctx(p.knip616, p.ws[wi], false)
     fctx.mdir = p.ws[wi].dir + ""
     if fctx.mdir == "": fctx.mdir = "."
     for x in scripts.inputs_from_scripts(scs, fctx):
@@ -7469,7 +7479,7 @@ fn setup_workspaces(var p: Proj, fs: Fs, os: Os, root_manifest: Value, ws_args: 
     let man = pkg.parse_json(src)
     if not pkg.is_obj(man):
       # (knip's message: the absolute path and V8's JSON.parse error, asked of node)
-      let absf = abs_dir(&p, os) + "/" + mt
+      let absf = abs_dir(&p) + "/" + mt
       let why = os.output(["node", "-e", "try {{ JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8')); }} catch (e) {{ process.stdout.write(e.message); }}", absf]) else ""
       var tail = ""
       if why != "": tail = " (" + why + ")"
@@ -7839,7 +7849,7 @@ fn precompile(var p: Proj, fs: Fs, os: Os, paths: [Str], var comps: [Str], var p
         let arr = pkg.items(pkg.get(res[root], "ok"))
         if n < arr.len: info = json.copy(arr[n])
       if json.has(info, "error"):
-        let ad = abs_dir(&p, os)
+        let ad = abs_dir(&p)
         compiler_failed(p, ".vue", paths[k], pkg.str_of(pkg.get(info, "error")), ad)
       let src = fs.read(fspath(p, paths[k])) else ""
       comps[k] = "="
@@ -7869,12 +7879,9 @@ fn precompile(var p: Proj, fs: Fs, os: Os, paths: [Str], var comps: [Str], var p
 
 
 # the project folder as the OS has it (computed once)
-fn abs_dir(var p: Proj, os: Os) -> Str:
+fn abs_dir(var p: Proj) -> Str:
   if p.abs_root == "":
-    var d = fspath(p, "")
-    if d == "": d = "."
-    let out = os.output(["sh", "-c", "cd \"$1\" && pwd -P", "sh", d]) else ""
-    p.abs_root = out.strip()
+    p.abs_root = p.realp(fspath(p, "."))
   return p.abs_root + ""
 
 fn debug_compiled(p: Proj, paths: [Str], comps: [Str], pres: [Str]):
@@ -9357,7 +9364,7 @@ fn pattern_hints(var p: Proj, typ: Str, config: [Str], patterns: [Str], paths: [
         if opts.has(seen, e) or accepted_ext("x" + e) or opts.has(p.ws[w].cexts, e): continue
         seen.push(e + "")
         add_hint(&p, "project-extension-unregistered", e, name, "")
-    if pexts.len > 0:
+    if pexts.len > 0 and not p.knip616:
       for e in sc(p.ws[w].cexts):
         if not opts.has(pexts, e): add_hint(&p, "project-extension-excluded", e, name, "")
 
@@ -9498,6 +9505,7 @@ fn wave_tags(p: Proj, trace_on: Bool) -> [Str]:
     for w in p.ws:
       if v in w.plugins: on = true
     if on: utags.push("\0" + v)
+  if p.knip616: utags.push("\0knip616")
   # (ignoreExportsUsedInFile in some workspace: the files' local references are collected)
   var want_refs = false
   for w in p.ws:
@@ -9535,6 +9543,13 @@ fn main(fs: Fs, os: Os, ffi: Ffi):
     root = dir + ""
     if not root.endswith("/"): root += "/"
   var p = new_proj(root)
+  # Knip 6.16 keeps plugin-owned exports excluded even for explicit entries.
+  var compat = os.env("VKNIP_COMPAT")
+  if compat == "":
+    let installed = fs.read(fspath(p, "node_modules/knip/package.json")) else ""
+    compat = pkg.str_of(pkg.get(pkg.parse_json(installed), "version"))
+  p.knip616 = compat == "6.16" or compat.startswith("6.16.")
+  p.rs.prefer_runtime = p.knip616
   p.dbg_glob = os.env("VKNIP_DBG_GLOB") != ""
   p.clk = own fn() => os.clock()
   p.list_links = own fn(d: Str) => term.links(ffi, d)
@@ -9666,7 +9681,7 @@ fn main(fs: Fs, os: Os, ffi: Ffi):
   # preprocessors (the configuration's, or --preprocessor's; a configured one stays referenced)
   var pre_cfg: [Str] = []
   var pre_ad = ""
-  if json.has(p.cfg, "preprocessor") or opts.has_str(a, "preprocessor"): pre_ad = abs_dir(&p, os)
+  if json.has(p.cfg, "preprocessor") or opts.has_str(a, "preprocessor"): pre_ad = abs_dir(&p)
   for x in arrayify(pkg.get(p.cfg, "preprocessor")): pre_cfg.push(pre_spec(x, pre_ad))
   var pre_mods = sc(pre_cfg)
   let pre_cli = opts.strs_opt(a, "preprocessor")
@@ -9729,6 +9744,7 @@ fn main(fs: Fs, os: Os, ffi: Ffi):
   # the workspaces, each with its entry and project files
   let trace_on = opts.flag(a, "trace") or opts.has_str(a, "trace-file") or opts.has_str(a, "trace-export") or opts.has_str(a, "trace-dependency")
   var b = Build({}, Graph({}, []), {}, {}, {}, {}, {}, [], p.on["cycles"] or trace_on, [], {}, trace_on, {}, {}, {}, {}, {})
+  b.knip616 = p.knip616
   if p.config_file != "": add_entry(&b, p.config_file, true, true)
   let cli_inc_entry = opts.flag(a, "include-entry-exports")
   for wi in 0..p.ws.len:
@@ -9761,7 +9777,7 @@ fn main(fs: Fs, os: Os, ffi: Ffi):
   if p.gitignore:
     # (the .gitignore files of the folders above, to the git root: findAncestorGitignoreFiles)
     if not fs.exists(fspath(p, ".git")):
-      let absr = abs_dir(&p, os)
+      let absr = abs_dir(&p)
       var d = resolve.dirname_abs(absr)
       while d != "":
         let gf = d + "/.gitignore"
@@ -10184,7 +10200,7 @@ fn main(fs: Fs, os: Os, ffi: Ffi):
   # (project-relative "/x" specifiers knip shows as absolute paths: the folder as the OS has it)
   for k in 0..p.issues.len:
     if p.issues[k].symbol.startswith("\t"):
-      let sym = abs_dir(&p, os) + p.issues[k].symbol[1..p.issues[k].symbol.len]
+      let sym = abs_dir(&p) + p.issues[k].symbol[1..p.issues[k].symbol.len]
       p.issues[k].symbol = sym + ""
       if p.issues[k].display.startswith("\t"): p.issues[k].display = sym + ""
   if trace_on:
@@ -10196,7 +10212,7 @@ fn main(fs: Fs, os: Os, ffi: Ffi):
   var data = json.Null
   var pre_counters = json.Null
   if need_data:
-    let ad = abs_dir(&p, os)
+    let ad = abs_dir(&p)
     data = reporter_data(p, ad, n_analyzed, n_unused, opts.str_opt(a, "reporter-options"), pre_opts, no_hints, no_tag_hints, treat_hints, treat_tag_hints, max_show)
     if pre_mods.len > 0:
       var mods: [Value] = []
@@ -11051,7 +11067,7 @@ fn format_files(var p: Proj, fs: Fs, os: Os, files: [Str]):
   elif chosen == "dprint": args = ["fmt", "--allow-no-files"]
   elif chosen == "oxfmt": args = ["--no-error-on-unmatched-pattern"]
   else: args = ["--write", "--ignore-unknown"]
-  let ad = abs_dir(&p, os)
+  let ad = abs_dir(&p)
   for f in files: args.push(ad + "/" + f)
   var cmd: [Str] = []
   if chosen == "deno": cmd = ["deno"]
@@ -11992,7 +12008,8 @@ fn codegen_config(var p: Proj, f: Str, v: Value):
   for n in nested:
     if is_internal_spec(n): in_entry(&p, n, f, false, false)
     else: in_dep(&p, codegen_plugin_name(n), f, false)
-  for o in outputs: in_prod_entry(&p, o, f)
+  if not p.knip616:
+    for o in outputs: in_prod_entry(&p, o, f)
 
 # vite-plugin-pwa: the service worker of injectManifest (resolveFromAST)
 fn pwa_ast(var p: Proj, f: Str, x: asth.Tree):

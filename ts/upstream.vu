@@ -1,0 +1,12 @@
+# Explicit paths avoid resolving an npm alias back to this executable.
+fn delegate(os: Os, variable: Str, argv: [Str]) -> Int:
+  let bin = os.env(variable)
+  if not bin.startswith("/") or bin.find("=") >= 0:
+    eprint(variable + " must name an absolute executable path")
+    return 2
+  if os.env("VU_DELEGATING_" + variable) != "":
+    eprint(variable + " refers back to the Vu tool")
+    return 2
+  var cmd = ["/usr/bin/env", "VU_DELEGATING_" + variable + "=1", bin + ""]
+  for i in 1..argv.len: cmd.push(argv[i] + "")
+  return os.run(cmd) else 2

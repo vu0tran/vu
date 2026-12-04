@@ -635,6 +635,9 @@ fn has_return_type(t: Ast, n: Int) -> Bool:
 
 # _collectRefsInCallResult for a declaration (a N_DECL or a function)
 fn refs_in_call_result(var s: St, t: Ast, n: Int, exp: Str, seen: Int):
+  if "knip616" in s.vis:
+    collect_refs(&s, t, n, exp, true, seen, false, "")
+    return
   var annotated = -1
   if t.nd[n].k == ast.N_DECL: annotated = t.nd[n].b
   if annotated >= 0 and t.nd[annotated].k == ast.N_TFUNC:
@@ -1613,7 +1616,7 @@ fn is_numeric_key(v: Str) -> Bool:
 fn handle_call(var s: St, t: Ast, n: Int):
   let callee = t.nd[n].a
   # import('x').then(m => ...)
-  if kind(t, callee) == ast.N_PROPACCESS and kind(t, t.nd[callee].a) == ast.N_IMPORTCALL and nm_eq(t, callee, "then"):
+  if kind(t, callee) == ast.N_PROPACCESS and kind(t, t.nd[callee].a) == ast.N_IMPORTCALL and nm_eq(t, callee, "then") and not ("knip616" in s.vis):
     let ic = t.nd[callee].a
     if first_str_arg(t, ic) >= 0:
       let args = t.nd[n].c
@@ -1666,6 +1669,7 @@ fn handle_call(var s: St, t: Ast, n: Int):
     if method != "":
       let arg = ast.item(t, t.nd[n].c, 0)
       if method == "exec" or method == "execSync":
+        if "knip616" in s.vis and kind(t, arg) == ast.N_TEMPL: return
         let sc = script_from_arg(t, arg)
         if sc != "":
           s.scripts.push(sc)

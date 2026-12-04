@@ -9,16 +9,14 @@ cd ts && ../vu build --release vtsc.vu -o vtsc
 VTSC_LIB=node_modules/typescript/lib ./vtsc --target esnext src/**/*.ts
 ```
 
-Flags: `--lib DIR` (TypeScript's lib files; else `VTSC_LIB`, else `node_modules/typescript/lib`),
+Flags: `--noEmit`, `--strict`, `--pretty false`, `--lib DIR` (TypeScript's lib files; else `VTSC_LIB`, else `node_modules/typescript/lib`),
 `--target es2025|esnext|...`, `--jobs N` (workers; the default is the core count for 64 or more
 files), `--time` (phase times), `--parse-only` (parse the files and report the time).
 
 With no files named, vtsc reads the current folder's `tsconfig.json` (or `-p PATH`), as tsc
 does: `extends` (paths and packages), `files`/`include`/`exclude`, `target`, `lib`, `types`
-and `paths`. Strict mode is what vtsc models: a config that turns a strict option off (or turns
-on `exactOptionalPropertyTypes` or `noUncheckedIndexedAccess`) checks no file, and says which
-option. Options that only add errors (`noUnusedLocals`, `noImplicitReturns`, ...) aren't
-reported yet.
+and `paths`. The native checker targets strict no-emit checks. Compiler option
+coverage varies. See the project fixtures under `vtests/`.
 
 Imports of packages resolve to their declarations as TypeScript's `moduleResolution: "bundler"`
 finds them (`exports` conditions `types`/`import`/`default`/`node`, `typesVersions`, `types`,
@@ -29,9 +27,15 @@ off; `VTSC_PKG_LOG=1` prints each package import and what it resolved to). `expo
 `import x = require(...)`), ambient modules (`declare module "fs"`, as `@types/node` has them) and
 module augmentations are modeled.
 
-A file that uses something vtsc doesn't model yet isn't guessed at: it is listed on stderr as
-`not checked`, with the construct and where it is, and so is every file that imports it. Every
-file it does check gets exactly the errors tsc 7 reports for it.
+An unsupported file or compiler option makes the check fail. To have an
+installed compiler adjudicate a native diagnostic or incomplete check, set
+`VTSC_TSC` to the absolute path of the pinned `tsc` executable. It receives
+the project or file arguments and `--noEmit`. Its diagnostics and exit code
+replace the native result. The native checker uses `VTSC_LIB` or discovers
+installed TypeScript libraries, including the pnpm `typescript-7` alias.
+
+A native clean result does not invoke `tsc`. The fallback cannot detect
+errors that the native checker misses without flagging a coverage gap.
 
 ## Speed
 

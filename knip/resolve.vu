@@ -75,6 +75,7 @@ type Resolver:
   memo: {Str: Str}             # (find_package, to_source and ws_for answers, by their arguments)
   lister: fn(Str) -> [Str] throws  # fs.list (vknip's: each folder read once per run)
   kind: fn(Str) -> Int         # 0 nothing there, 1 a file, 2 a folder
+  prefer_runtime: Bool = false
 
 fn exts() -> [Str]:
   return [".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts", ".d.ts", ".d.mts", ".d.cts", ".json", ".jsonc"]
@@ -98,6 +99,7 @@ fn new_resolver(root: Str) -> Resolver:
 # it loads itself, as this one does. Its lister and kind are to be set by the thread.
 fn clone_cfg(r: Resolver) -> Resolver:
   var c = new_resolver(r.root)
+  c.prefer_runtime = r.prefer_runtime
   for m in r.paths: c.paths.push(PathMap(m.prefix + "", m.wildcard, sc_strs(m.values), m.scope + ""))
   c.base_url = r.base_url + ""
   c.has_base = r.has_base
@@ -506,9 +508,13 @@ fn resolve_in_pkg_u(var r: Resolver, fs: Fs, spec: Str, name: Str, pdir: Str) ->
     _:
       var key = "."
       if sub != "": key = "." + sub
+      var declaration = ""
       for tg in map_targets(ex, key):
         let f = join(pdir, tg)
-        if real_file(&r, fs, f): return Res(R_EXTERNAL, f, name)
+        if not real_file(&r, fs, f): continue
+        if not r.prefer_runtime or not is_dts_name(f): return Res(R_EXTERNAL, f, name)
+        if declaration == "": declaration = f + ""
+      if declaration != "": return Res(R_EXTERNAL, declaration, name)
       return Res(R_UNRESOLVED, "", "")
 
 # ---- the resolver

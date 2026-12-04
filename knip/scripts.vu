@@ -52,6 +52,7 @@ type Ctx:
   reset_opt: Bool              # nested commands (through a package manager) aren't optional
   mise: Int                    # (mise scripts: 0 no, 1 yes, 2 yes with node_modules/.bin on PATH)
   mdir: Str                    # a source file's workspace folder ("." the root): expanded scripts run there
+  knip616: Bool = false
 
 # ---- the shell
 
@@ -482,7 +483,7 @@ fn ctx_copy(c: Ctx) -> Ctx:
   for k, v in c.script_names: names[k] = v + ""
   var ex: {Str: Bool} = {}
   for k, _ in c.expanded: ex[k] = true
-  return Ctx(names, c.is_forwarded, c.optional_bins, ex, c.reset_opt, c.mise, c.mdir + "")
+  return Ctx(names, c.is_forwarded, c.optional_bins, ex, c.reset_opt, c.mise, c.mdir + "", c.knip616)
 
 # the context for commands nested in this one (fromArgs)
 fn nested(c: Ctx) -> Ctx:
@@ -541,6 +542,7 @@ fn deps_from_command(c: Cmd, ctx0: Ctx) -> [Input]:
   elif binary == "nub": res = resolve_nub(c.args, ctx)
   elif binary == "bunx" or binary == "nubx": res = resolve_x(c.args, ctx)
   elif binary == "find": res = resolve_find(c.args, ctx)
+  elif ctx.knip616 and (binary == "tailwindcss" or binary == "buf"): res = resolve_fallback(binary, c.args, ctx)
   elif has_plugin_args(binary): res = resolve_plugin(binary, c.args, ctx)
   elif binary == "cross-env" or binary == "retry-cli":
     res.push(bin_input(binary, ctx))
@@ -566,7 +568,7 @@ fn resolve_fallback(binary: Str, ws: [Word], ctx: Ctx) -> [Input]:
   var out: [Input] = []
   let end_of_cmd = binary == "dotenvx" or binary == "env-cmd" or binary == "op"
   let pa = parse_args(values_of(ws), ArgSpec([], ["quiet", "verbose"], [], end_of_cmd))
-  if binary.startswith(".") or (binary.find("/") >= 0 and not binary.startswith("/")):
+  if binary.startswith(".") or (not ctx.knip616 and binary.find("/") >= 0 and not binary.startswith("/")):
     out.push(inp(I_ENTRY, binary))
   elif valid_binary(binary):
     out.push(bin_input(binary, ctx))

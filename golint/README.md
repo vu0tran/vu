@@ -7,6 +7,16 @@ have, gets one warning on stderr naming it, and that linter reports nothing: che
 before treating vgolint's output as golangci-lint's, or set `VGOLINT_REQUIRE_ALL=1` to make it an
 error.
 
+`CI=true` and `CI=1` also enable strict checks. Strict native runs use
+`go list -export` with the selected packages, build tags and test setting
+before using lint results. This checks that the packages compile and can
+increase cold build time.
+
+Set `VGOLINT_GOLANGCI_LINT` to an absolute path to a separate pinned
+golangci-lint executable for fixes and exact upstream cross-package
+analysis. Strict runs with this setting use the upstream analyzers. Fix
+requests require the setting and run upstream before any native mutation.
+
 ```
 vu build --release golint/main.vu -o vgolint
 vgolint run                      # as golangci-lint run: finds .golangci.yml, lints ./...
@@ -390,7 +400,7 @@ it (`golangci-lint cache clean`) before comparing.
 | `--output.text.{print-linter-name,print-issued-lines,colors}`, `--output.tab.{print-linter-name,colors}`, `--output.junit-xml.extended` | supported |
 | `--max-issues-per-linter`, `--max-same-issues`, `--uniq-by-line` | supported, in golangci-lint's warm-cache order (below) |
 | `-n/--new`, `--new-from-rev`, `--new-from-merge-base`, `--new-from-patch`, `--whole-files` | supported (git diff, untracked files count as new) |
-| `--fix` | accepted; no fixes are applied yet |
+| `--fix` | delegates to `VGOLINT_GOLANGCI_LINT` or fails |
 | `--cpu-profile-path`, `--mem-profile-path`, `--trace-path` | accepted, ignored |
 | `--color`, `-v`, `-h` | `--color` supported (colors as fatih/color decides: a terminal, `TERM` not `dumb`, no `NO_COLOR`); `-v` accepted |
 
@@ -564,7 +574,7 @@ command line, both tools, stdout/stderr/exit code), `tools/freq_fetch.sh` + `too
   functions are known for the standard library (generated tables) but not for the module's own
   packages.
 - `//line` directives aren't followed (one S1006 case).
-- Suggested fixes (`--fix`; json's `SuggestedFixes` only for the formatters).
+- Native suggested fixes (json's `SuggestedFixes` only for the formatters).
 - errcheck's `check-type-assertions` and `check-blank`; unused's settings; staticcheck's
   `http-status-code-whitelist`.
 - Parse errors are printed as vgolint's own `typechecking error` lines, not as golangci-lint's

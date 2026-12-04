@@ -2622,6 +2622,15 @@ fn tquery_type(var c: C, n: Int) -> Int:
         return c.error_t
       # (a type query's name is an expression: a variable's narrowed type where it is)
       if (types.ct4_at(c.ffi, c.hsk, s) & (S_VAR | S_LET | S_CONST | S_PARAM)) != 0 and c.narrow.len > 0 and chk.enclosing_fn(c, n) >= 0:
+        # A callback parameter can be bound before its body. Outer flow
+        # facts are invalid if the captured variable can still be assigned.
+        let parent = up(c, n)
+        if parent >= 0 and c.t.value.nd[parent].k == ast.N_PARAM:
+          chk.scan_assigns(&c)
+          let callback = chk.enclosing_fn(c, n)
+          let decl = types.ct4_at(c.ffi, c.hsdecl, s)
+          if decl >= 0 and chk.enclosing_fn(c, decl) != callback and c.bd.value.last_assign.get(s, -1) >= c.t.value.nd[callback].pos:
+            return type_of_sym(&c, s)
         let v = chk.narrowed(c, "{s}")
         if v == -7: return unsupported(&c, n, "typeof a variable whose flow type isn't known here")
         if v >= 0: return v

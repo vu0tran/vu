@@ -9,6 +9,7 @@
 #
 # It uses vtsc's scanner and parser; files are linted on all cores, each on its own.
 
+import upstream
 import scan
 import ast
 import parse
@@ -1428,6 +1429,7 @@ fn type_aware_run(fs: Fs, os: Os, ffi: Ffi, cwd: Str, o: lout.Opts, w: Work, che
     var nf = "{skipped.len} files"
     if skipped.len == 1: nf = "1 file"
     se(&sk, "vlint: vtsc couldn't fully type {nf}, so their {what} didn't run: " + ", ".join(names) + more + " (VLINT_VTSC_DEBUG=2 says why).")
+    if require_all(os): return "vlint: incomplete type-aware analysis"
   let ms = lvtsc.merge(pl, files, check)
   if os.env("VLINT_T") != "": eprint("vlint T@ type-aware messages {ms.len} {os.clock()}")
   ta_records(fs, os, cwd, o, w, idx_of, ms, &results, &shown)
@@ -1643,10 +1645,23 @@ fn ta_rec_chunk(cwd: Str, o: lout.Opts, w: Work, idx_of: {Str: Int}, ms: [ltyped
 fn finish_info(o: lout.Opts, secs: Float, nfiles: Int, nrules: Int, threads: Int, shown_json: Bool, pre: Str, var sk: Sink):
   if o.fmt == lout.F_DEFAULT or o.fmt == lout.F_GITHUB: so(&sk, pre + lout.exec_summary(secs, nfiles, nrules, threads))
 
+fn require_all(os: Os) -> Bool:
+  return os.env("VLINT_REQUIRE_ALL") != "" or os.env("CI") in ["true", "1"]
+
+fn reference_run(os: Os, av: [Str], var sk: Sink) -> Int:
+  if sk.bat:
+    se(&sk, "vlint: upstream delegation requires a standalone invocation")
+    return 2
+  return upstream.delegate(os, "VLINT_OXLINT", av)
+
 fn run(fs: Fs, os: Os, ffi: Ffi, av: [Str], var sk: Sink) -> Int throws:
   let t0 = os.clock()
   if os.env("VLINT_T") != "": eprint("vlint T@ start {t0}")
   var a = parse_args(av)?
+  let reference = os.env("VLINT_OXLINT") != ""
+  # Let the pinned runner own typed checks and all mutations from the start.
+  if reference and (a.type_aware or a.type_check_only or a.fix or a.fix_other != "" or a.suppress_all or a.prune):
+    return reference_run(os, av, &sk)
   a.no_color_env = os.env("NO_COLOR") != ""
   if a.help:
     so(&sk, HELP + "\n\n")
@@ -1832,6 +1847,7 @@ fn run(fs: Fs, os: Os, ffi: Ffi, av: [Str], var sk: Sink) -> Int throws:
   # type-aware linting (vtsc): the flag or the root configuration's options.typeAware
   # (VLINT_TYPE_AWARE=0: without the type-aware part, for measuring the rest)
   let type_aware = (a.type_check_only or a.type_aware or cf.confs[0].type_aware == 1) and os.env("VLINT_TYPE_AWARE") != "0"
+  if reference and type_aware: return reference_run(os, av, &sk)
   let type_check = a.type_check_only or a.type_check or cf.confs[0].type_check == 1
   if type_check and not type_aware:
     so(&sk, "The `--type-check` option requires type-aware linting.\nUse `--type-aware --type-check` or enable `options.typeAware` in your config.\n")
@@ -1999,9 +2015,11 @@ fn run(fs: Fs, os: Os, ffi: Ffi, av: [Str], var sk: Sink) -> Int throws:
           seen_u[ui] = true
           unimpl.push(m.code[ui] + "")
     if unimpl.len > 0:
+      if reference: return reference_run(os, av, &sk)
       var what = "rules aren't"
       if unimpl.len == 1: what = "rule isn't"
       se(&sk, "vlint: {unimpl.len} enabled {what} implemented yet and won't report anything: " + ", ".join(unimpl) + ".")
+      if require_all(os): return 2
   # (the module graph, when an import rule that reads it is on for some file)
   var mg = lmod.new_graph()
   var texts: [Str] = []
