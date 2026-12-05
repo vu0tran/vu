@@ -7594,6 +7594,42 @@ now compares the culled distance with the full one at 200,000 random points per 
 (largest difference about 1e-16). Godot's headless import crashes on embedded textures unless
 they're loaded uncompressed (its own textured glTF files crash too).
 
+## `match` on values, if expressions, a quicker `vu check` (branch vu-match)
+
+**`vu check` makes no loop copies.** Without `--checks`, `--index` or `--caps` (whose reports describe
+the copies), checking skips loop versioning: the copies add no errors. vlint checks in 1.85 s
+instead of 2.02 s (user time, three runs each). All 398 reject tests give the same error under
+`vu check` as under a build.
+
+**If expressions: `a if c else b`.** Before, a value that depended on a condition took `var x = b`
+and an if statement. Parsed where an `else` fallback may follow a value (so in `let`, `return`,
+assignments, arguments, list and map items and interpolations); generated as C's `?:` over the two
+values, each on its own path, with the paths' moves merged as an if statement's are. A `?` in either
+value is refused (hoisted, it would run on both paths). The check that refused `"{"x"}"` (a brace meant
+literally) now refuses only a lone string inside, so `"{"yes" if ok else "no"}"` compiles.
+Attack rounds: (1) laziness (an index past the end, a logging call), owned Strs and a list moved on
+one path, nil to `T?`, Int literal to Float, chains, interpolation, struct fields, a while condition:
+right; two unclear messages (`g() else 0 if c else 1` said "expected end of line", an if expression
+as a statement said it "computes a value"), both rewritten. (2) Precedence (`1 + 2 if c else 3 * 4`),
+fallbacks inside values, closures, list items, Byte from an expected type, the same Str in both
+values: nothing found. (3) Loops the optimizer rewrites (an index guarded by the condition, run 5
+past the list's end, under the sanitizers), a par loop, `vu fmt` unchanged: nothing found. Tests
+1734 to 1738.
+
+**`match` on Int, Byte and Str values.** `match n:` with arms `0:`, `1, 2, 3:`, `4..=9:`, `-5..0:`,
+`'a'..='z':` or `"add", "+":`, and a `_` arm, which it requires. Before, an arm had to be an enum
+variant ("expected a pattern like Num(v) or _"). The checker turns it into an if chain over a
+temporary (a Str subject that isn't a variable is freed at every exit of the match), comparing a Str
+arm by length and then `memcmp`. Overlapping arms, a value of the wrong kind or out of a Byte's
+range, an arm after `_`, `match var` and a call that can fail are rejected with their own messages.
+Attack rounds: (1) extreme Ints (`INT64_MIN`, `INT64_MAX`), hex and `_` literals, Byte ranges, empty,
+short and 16+-byte Strs, against a Python model: right; two messages were unclear (`5..5` said
+"5 is more than 4", a Byte literal on an Int showed `'...'`), both rewritten. (2) A temporary Str
+subject left by return, break and continue (sanitizers: no leak), a subject call made once, arms
+changing the matched list element's fields, a generic instance, a nested function, an enum-making
+match in another module, `vu fmt` unchanged: nothing found. (3) Escapes, quotes, `}}{{` and
+non-ASCII text in arms: nothing found. Tests 1729 to 1733.
+
 ## Operators on your own types, `s.rfind`, `{x:e}` (branch vu-ergonomics)
 
 Writing the character pipeline (`char/`) in Vu showed where the language got in the way: 3D math
@@ -7633,40 +7669,6 @@ Tests: `tests/targeted/1715` to `1726`, `tests/modules/64_opfn_across`.
 `examples/render.vu`, the path tracer, now writes its vector math with operators
 (`t1 * a + t2 * b + n * h` for `add(add(scale(t1, a), scale(t2, b)), scale(n, h))`): the same image
 bytes, and 49.19 G instructions and 0.47 s for a 384² image at 64 paths, before and after.
-
-**`vu check` makes no loop copies.** Without `--checks`, `--index` or `--caps` (whose reports describe
-the copies), checking skips loop versioning: the copies add no errors. vlint checks in 1.85 s
-instead of 2.02 s (user time, three runs each). All 398 reject tests give the same error under
-`vu check` as under a build.
-
-**If expressions: `a if c else b`.** Before, a value that depended on a condition took `var x = b`
-and an if statement. Parsed where an `else` fallback may follow a value (so in `let`, `return`,
-assignments, arguments, list and map items and interpolations); generated as C's `?:` over the two
-values, each on its own path, with the paths' moves merged as an if statement's are. A `?` in either
-value is refused (hoisted, it would run on both paths). The check that refused `"{"x"}"` (a brace meant
-literally) now refuses only a lone string inside, so `"{"yes" if ok else "no"}"` compiles.
-Attack rounds: (1) laziness (an index past the end, a logging call), owned Strs and a list moved on
-one path, nil to `T?`, Int literal to Float, chains, interpolation, struct fields, a while condition:
-right; two unclear messages (`g() else 0 if c else 1` said "expected end of line", an if expression
-as a statement said it "computes a value"), both rewritten. (2) Precedence (`1 + 2 if c else 3 * 4`),
-fallbacks inside values, closures, list items, Byte from an expected type, the same Str in both
-values: nothing found. (3) Loops the optimizer rewrites (an index guarded by the condition, run 5
-past the list's end, under the sanitizers), a par loop, `vu fmt` unchanged: nothing found. Tests
-1734 to 1738.
-
-**`match` on Int, Byte and Str values.** `match n:` with arms `0:`, `1, 2, 3:`, `4..=9:`, `-5..0:`,
-`'a'..='z':` or `"add", "+":`, and a `_` arm, which it requires. Before, an arm had to be an enum
-variant ("expected a pattern like Num(v) or _"). The checker turns it into an if chain over a
-temporary (a Str subject that isn't a variable is freed at every exit of the match), comparing a Str
-arm by length and then `memcmp`. Overlapping arms, a value of the wrong kind or out of a Byte's
-range, an arm after `_`, `match var` and a call that can fail are rejected with their own messages.
-Attack rounds: (1) extreme Ints (`INT64_MIN`, `INT64_MAX`), hex and `_` literals, Byte ranges, empty,
-short and 16+-byte Strs, against a Python model: right; two messages were unclear (`5..5` said
-"5 is more than 4", a Byte literal on an Int showed `'...'`), both rewritten. (2) A temporary Str
-subject left by return, break and continue (sanitizers: no leak), a subject call made once, arms
-changing the matched list element's fields, a generic instance, a nested function, an enum-making
-match in another module, `vu fmt` unchanged: nothing found. (3) Escapes, quotes, `}}{{` and
-non-ASCII text in arms: nothing found. Tests 1729 to 1733.
 
 **`vu fmt` and a unary minus before a parenthesis:** `x = -(a + b)` came out as `x = - (a + b)`
 (the rule for `(` ran before the one for a unary `-`; interpolations aren't formatted, so tests rarely
