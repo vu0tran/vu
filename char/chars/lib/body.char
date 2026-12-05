@@ -1,0 +1,35 @@
+# body: a human body to dress, sized by the skeleton (every size is times 'unit'). Include it after
+# the skeleton and a 'skin' material. Its params, set before the include to change them:
+#   muscle (1: average; 0.6 thin, 1.4 strong), belly (0 flat .. 1 round), limbs (thickness of
+#   arms and legs), chest (width of the ribcage)
+param muscle 1.0
+param belly 0.2
+param limbs 1.0
+param chest 1.0
+# torso: one tube from the pelvis to the base of the neck, wider than deep, narrowest at the waist;
+# then the muscles over it
+part torso limb a=@hips b=@spine c=@chest+0,0.07,0 d=@neck+0,-0.045,-0.01 r=0.12*unit,0.155*unit,0.13*unit*chest,0.148*unit*chest,0.162*unit*chest,0.1*unit depth=0.68 color=skin blend=0.04*unit
+part belly ellipsoid at=@spine+0,-0.04,0.045 size=0.11*unit,0.1*unit,0.04*unit+0.06*unit*belly color=skin blend=0.06*unit
+part pec ellipsoid at=@chest+0.065,0.115,0.065 size=0.07*unit,0.055*unit,0.03*unit*muscle rot=0,0,-10 color=skin blend=0.05*unit mirror
+part trap capsule a=@neck+0,-0.01,-0.035 b=@upperarm_l+-0.05,0.03,-0.02 r=0.04*unit r2=0.03*unit*muscle color=skin blend=0.05*unit mirror
+part glute ellipsoid at=@hips+0.06,-0.065,-0.05 size=0.08*unit,0.09*unit,0.07*unit color=skin blend=0.05*unit mirror
+part neck capsule a=@neck+0,-0.02,-0.005 b=@head+0,0.04,0 r=0.055*unit r2=0.05*unit color=skin blend=0.035*unit
+# arms: a deltoid cap, then one limb from the shoulder through the elbow to the wrist (biceps, a
+# narrow elbow, the forearm's swell, a thin wrist)
+part deltoid ellipsoid at=@upperarm_l+0.01,-0.015,0 size=0.058*unit*muscle,0.08*unit,0.056*unit*muscle rot=0,0,-40 color=skin blend=0.045*unit mirror
+part arm limb a=@upperarm_l b=@forearm_l c=@hand_l r=0.056*unit*limbs,0.052*unit*limbs*muscle,0.046*unit*limbs*muscle,0.038*unit*limbs,0.043*unit*limbs*muscle,0.036*unit*limbs,0.029*unit*limbs color=skin blend=0.03*unit mirror
+# hands: a flat palm, four fingers, a thumb (the palm faces down and in, as the arm hangs)
+part palm ellipsoid at=@hand_l+0.032,-0.032,0 size=0.017*unit,0.052*unit,0.043*unit rot=0,0,45 color=skin blend=0.015*unit mirror
+part finger1 capsule a=@hand_l+0.068,-0.068,0.028 b=@fingertips_l+-0.024,0.004,0.03 r=0.0085*unit r2=0.007*unit color=skin blend=0.006*unit mirror
+part finger2 capsule a=@hand_l+0.07,-0.07,0.009 b=@fingertips_l+-0.01,-0.008,0.01 r=0.009*unit r2=0.0072*unit color=skin blend=0.006*unit mirror
+part finger3 capsule a=@hand_l+0.069,-0.069,-0.01 b=@fingertips_l+-0.014,-0.006,-0.01 r=0.009*unit r2=0.007*unit color=skin blend=0.006*unit mirror
+part finger4 capsule a=@hand_l+0.065,-0.065,-0.028 b=@fingertips_l+-0.032,0.01,-0.03 r=0.008*unit r2=0.0065*unit color=skin blend=0.006*unit mirror
+part thumb limb a=@hand_l+0.012,-0.022,0.032 b=@hand_l+0.035,-0.05,0.058 c=@hand_l+0.05,-0.075,0.065 r=0.013*unit,0.01*unit,0.0085*unit color=skin blend=0.01*unit mirror
+# legs: one limb from the hip through the knee to the ankle (a full thigh, a narrow knee, the calf
+# swelling behind the shin, a thin ankle), a kneecap, and feet
+part leg limb a=@thigh_l+0.005,0.02,0 b=@shin_l c=@foot_l r=0.088*unit*limbs,0.08*unit*limbs*muscle,0.068*unit*limbs*muscle,0.055*unit*limbs,0.046*unit*limbs,0.05*unit*limbs*muscle,0.046*unit*limbs,0.036*unit*limbs,0.03*unit*limbs color=skin blend=0.04*unit mirror
+part calf ellipsoid at=@shin_l+0.003,-0.12,-0.025 size=0.042*unit*limbs*muscle,0.085*unit,0.04*unit*limbs*muscle color=skin blend=0.03*unit mirror
+part kneecap ellipsoid at=@shin_l+0,0.01,0.035 size=0.03*unit,0.035*unit,0.02*unit color=skin blend=0.02*unit mirror
+part heel sphere at=@foot_l+0,-0.04,-0.035 r=0.035*unit color=skin blend=0.025*unit mirror
+part foot ellipsoid at=@foot_l+0.006,-0.05,0.075 size=0.045*unit,0.028*unit,0.11*unit color=skin blend=0.03*unit mirror
+cut ground box at=0,-0.1,0 size=1,0.1,1

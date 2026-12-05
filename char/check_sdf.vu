@@ -27,7 +27,7 @@ fn full(m: Model, q: V) -> Float:
 fn main(fs: Fs) throws:
   var s = 12345
   for name in ["knight", "goblin", "robot", "wizard", "fox"]:
-    let m = model.parse(fs.read("chars/" + name + ".char")?, {})?
+    let m = model.parse(model.load(fs, "chars/" + name + ".char")?, {})?
     var worst = 0.0
     var near = 0
     for _ in 0..200000:
@@ -50,6 +50,7 @@ fn main(fs: Fs) throws:
       let pt = m.parts[i]
       var c = pt.a
       if pt.kind == model.CAPSULE or pt.kind == model.CYLINDER: c = model.lerp(pt.a, pt.b, 0.5)
+      if pt.kind == model.LIMB: c = model.lerp(pt.pts[0], pt.pts[1], 0.5)
       if pt.kind == model.TORUS: c = model.add(pt.a, model.scale(V(pt.rx.x, pt.ry.x, pt.rz.x), 0.0))
       let d = model.sd_part(pt, c)
       if pt.kind != model.TORUS and d >= 0.0: fail "{name}: part {i}'s center is outside it ({d})"

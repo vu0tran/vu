@@ -20,6 +20,8 @@ const CAPSULE = 2
 const BOX = 3
 const CYLINDER = 4
 const TORUS = 5
+const LIMB = 6       # a tube through points whose radius changes along it
+const LIMB_SEGS = 6  # straight pieces per span between two of its points
 
 const ADD = 0
 const CUT = 1
@@ -106,6 +108,9 @@ type Part:
   bfreq: Float
   lo: V            # a box that holds the shape
   hi: V
+  pts: [V]         # a limb: the ends of its pieces, in order
+  rs: [Float]      # a limb: the radius at each of pts
+  depth: Float     # a limb: its depth (front to back, along z) as a share of its width
 
 type Material:
   col: V
@@ -293,6 +298,8 @@ fn humanoid(var m: Model, kv: {Str: Str}) throws:
   let headj = neckj + 0.045 * neck
   let top = headj + 0.125 * head
   let s = h / top
+  # 'unit': how much larger than a standard 1.8 m figure this skeleton is, for sizes in shared parts
+  if not ("unit" in m.params): m.params["unit"] = s * 1.02 / 1.8
   let sh = V(0.115 * shoulders, chest + 0.095 * torso, 0.0)
   let ua = 0.17 * arms
   let fa = 0.15 * arms
@@ -386,6 +393,9 @@ fn grow_part(var p: Part, c: V, f: Float):
   p.blend = p.blend * f
   p.bamp = p.bamp * f
   p.bfreq = p.bfreq / f
+  for i in 0..p.pts.len:
+    p.pts[i] = grow_point(p.pts[i], c, f)
+    p.rs[i] = p.rs[i] * f
   bounds(&p)
 
 # grows a bone's parts and those of the bones below it about its joint, and moves those bones'
@@ -440,6 +450,7 @@ fn shape_kind(s: Str) -> Int:
   if s == "box": return BOX
   if s == "cylinder": return CYLINDER
   if s == "torus": return TORUS
+  if s == "limb": return LIMB
   return -1
 
 fn bump_kind(s: Str) -> Int:
@@ -465,6 +476,15 @@ fn bounds(var p: Part):
   if p.kind == SPHERE:
     lo = sub(p.a, V(p.r1, p.r1, p.r1))
     hi = add(p.a, V(p.r1, p.r1, p.r1))
+  elif p.kind == LIMB:
+    lo = V(FAR, FAR, FAR)
+    hi = V(-FAR, -FAR, -FAR)
+    for i in 0..p.pts.len:
+      let q = p.pts[i]
+      let r = p.rs[i]
+      let rz = r * p.depth
+      lo = V(min(lo.x, q.x - r), min(lo.y, q.y - r), min(lo.z, q.z - rz))
+      hi = V(max(hi.x, q.x + r), max(hi.y, q.y + r), max(hi.z, q.z + rz))
   elif p.kind == CAPSULE or p.kind == CYLINDER:
     let r = max(p.r1, p.r2)
     lo = V(min(p.a.x, p.b.x) - r, min(p.a.y, p.b.y) - r, min(p.a.z, p.b.z) - r)
@@ -484,8 +504,16 @@ fn bounds(var p: Part):
   p.lo = sub(lo, V(g, g, g))
   p.hi = add(hi, V(g, g, g))
 
+fn copy_part(p: Part) -> Part:
+  var q = Part(kind: p.kind, op: p.op, bone: p.bone, a: p.a, b: p.b, r1: p.r1, r2: p.r2, size: p.size, round: p.round, rx: p.rx, ry: p.ry, rz: p.rz, blend: p.blend, col: p.col, paint: p.paint, rough: p.rough, metal: p.metal, bump: p.bump, bamp: p.bamp, bfreq: p.bfreq, lo: p.lo, hi: p.hi, pts: [], rs: [], depth: p.depth)
+  for v in p.pts: q.pts.push(v)
+  for r in p.rs: q.rs.push(r)
+  return q
+
 fn mirrored(p: Part, m: Model) -> Part:
-  var q = Part(kind: p.kind, op: p.op, bone: p.bone, a: V(-p.a.x, p.a.y, p.a.z), b: V(-p.b.x, p.b.y, p.b.z), r1: p.r1, r2: p.r2, size: p.size, round: p.round, rx: V(p.rx.x, -p.rx.y, -p.rx.z), ry: V(-p.ry.x, p.ry.y, p.ry.z), rz: V(-p.rz.x, p.rz.y, p.rz.z), blend: p.blend, col: p.col, paint: p.paint, rough: p.rough, metal: p.metal, bump: p.bump, bamp: p.bamp, bfreq: p.bfreq, lo: p.lo, hi: p.hi)
+  var q = Part(kind: p.kind, op: p.op, bone: p.bone, a: V(-p.a.x, p.a.y, p.a.z), b: V(-p.b.x, p.b.y, p.b.z), r1: p.r1, r2: p.r2, size: p.size, round: p.round, rx: V(p.rx.x, -p.rx.y, -p.rx.z), ry: V(-p.ry.x, p.ry.y, p.ry.z), rz: V(-p.rz.x, p.rz.y, p.rz.z), blend: p.blend, col: p.col, paint: p.paint, rough: p.rough, metal: p.metal, bump: p.bump, bamp: p.bamp, bfreq: p.bfreq, lo: p.lo, hi: p.hi, pts: [], rs: [], depth: p.depth)
+  for v in p.pts: q.pts.push(V(-v.x, v.y, v.z))
+  for r in p.rs: q.rs.push(r)
   let bn = mirror_name(m.bones[p.bone].name)
   let bi = bone_index(m, bn)
   if bi >= 0: q.bone = bi
@@ -495,10 +523,12 @@ fn mirrored(p: Part, m: Model) -> Part:
 fn parse_part(m: Model, toks: [Str], op: Int) -> Part throws:
   if toks.len < 3: fail "{toks[0]} needs a name and a shape"
   let kind = shape_kind(toks[2])
-  if kind < 0: fail "unknown shape '{toks[2]}' (sphere, ellipsoid, capsule, box, cylinder, torus)"
-  var p = Part(kind: kind, op: op, bone: -1, a: V(0.0, 0.0, 0.0), b: V(0.0, 0.0, 0.0), r1: 0.05, r2: -1.0, size: V(0.05, 0.05, 0.05), round: 0.0, rx: V(1.0, 0.0, 0.0), ry: V(0.0, 1.0, 0.0), rz: V(0.0, 0.0, 1.0), blend: 0.0, col: V(0.6, 0.6, 0.6), paint: false, rough: 0.6, metal: 0.0, bump: BUMP_NONE, bamp: 0.0, bfreq: 30.0, lo: V(0.0, 0.0, 0.0), hi: V(0.0, 0.0, 0.0))
+  if kind < 0: fail "unknown shape '{toks[2]}' (sphere, ellipsoid, capsule, box, cylinder, torus, limb)"
+  var p = Part(kind: kind, op: op, bone: -1, a: V(0.0, 0.0, 0.0), b: V(0.0, 0.0, 0.0), r1: 0.05, r2: -1.0, size: V(0.05, 0.05, 0.05), round: 0.0, rx: V(1.0, 0.0, 0.0), ry: V(0.0, 1.0, 0.0), rz: V(0.0, 0.0, 1.0), blend: 0.0, col: V(0.6, 0.6, 0.6), paint: false, rough: 0.6, metal: 0.0, bump: BUMP_NONE, bamp: 0.0, bfreq: 30.0, lo: V(0.0, 0.0, 0.0), hi: V(0.0, 0.0, 0.0), pts: [], rs: [], depth: 1.0)
   var bone_name = ""
   var bump_set = false
+  var lpts: [V] = []
+  var lrs: [Float] = []
   for i in 3..toks.len:
     let t = toks[i]
     if t == "mirror": continue
@@ -506,9 +536,19 @@ fn parse_part(m: Model, toks: [Str], op: Int) -> Part throws:
     if eq < 0: fail "expected key=value, got '{t}'"
     let k = t[0..eq]
     let v = t[eq + 1..t.len]
-    if k == "at" or k == "a": p.a = point(v, m)?
-    elif k == "b": p.b = point(v, m)?
+    if k == "at" or k == "a":
+      p.a = point(v, m)?
+      if kind == LIMB: lpts.push(p.a)
+    elif k == "b":
+      p.b = point(v, m)?
+      if kind == LIMB: lpts.push(p.b)
+    elif kind == LIMB and (k == "c" or k == "d" or k == "e" or k == "f"): lpts.push(point(v, m)?)
+    elif k == "r" and kind == LIMB:
+      for x in v.split(","): lrs.push(num(x, m.params)?)
     elif k == "r": p.r1 = num(v, m.params)?
+    elif k == "depth" and kind == LIMB:
+      p.depth = num(v, m.params)?
+      if p.depth <= 0.05 or p.depth > 20.0: fail "depth must be between 0.05 and 20"
     elif k == "r2": p.r2 = num(v, m.params)?
     elif k == "size": p.size = vec(v, m.params)?
     elif k == "round": p.round = num(v, m.params)?
@@ -534,6 +574,12 @@ fn parse_part(m: Model, toks: [Str], op: Int) -> Part throws:
   if bump_set and p.bamp == 0.0: p.bamp = 0.002
   if p.r2 < 0.0: p.r2 = p.r1
   if p.kind == TORUS and p.r2 == p.r1: p.r2 = p.r1 * 0.25
+  if kind == LIMB:
+    if lpts.len < 2: fail "a limb needs at least a= and b= (and c=..f= for more points, in order)"
+    if lrs.len == 0: lrs.push(p.r1)
+    for r in lrs:
+      if r <= 0.0: fail "a limb's radii must be above 0"
+    sweep(&p, lpts, lrs)
   bounds(&p)
   if bone_name != "":
     p.bone = bone_index(m, bone_name)
@@ -602,8 +648,9 @@ fn parse_line(var m: Model, kw: Str, toks: [Str], overrides: {Str: Float}) -> In
   elif kw == "param":
     if toks.len != 3: fail "param NAME VALUE"
     let n = toks[1] + ""
+    # the first declaration wins, so a file can set an included file's params before including it
     if n in overrides: m.params[n] = overrides[n]
-    else: m.params[n] = num(toks[2], m.params)?
+    elif not (n in m.params): m.params[n] = num(toks[2], m.params)?
   elif kw == "material":
     if toks.len < 3: fail "material NAME #rrggbb [rough=] [metal=]"
     var mat = Material(parse_hex(toks[2])?, 0.6, 0.0)
@@ -642,13 +689,17 @@ fn parse_line(var m: Model, kw: Str, toks: [Str], overrides: {Str: Float}) -> In
     var op = ADD
     if kw == "cut": op = CUT
     let p = parse_part(m, toks, op)?
+    var ps: [Part] = []
+    if p.kind == LIMB:
+      var fixed = false
+      for t in toks:
+        if t.startswith("bone="): fixed = true
+      ps = split_limb(m, p, fixed)
+    else: ps.push(p)
     let mir = "mirror" in toks
-    if mir:
-      let q = mirrored(p, m)
-      m.parts.push(p)
-      m.parts.push(q)
-    else:
-      m.parts.push(p)
+    for q in ps:
+      m.parts.push(copy_part(q))
+      if mir: m.parts.push(mirrored(q, m))
   else:
     fail "unknown line kind '{kw}' (name, param, material, skeleton, bone, part, cut)"
   return 0
@@ -659,28 +710,129 @@ fn local(p: Part, q: V) -> V:
   let d = sub(q, p.a)
   return V(dot(p.rx, d), dot(p.ry, d), dot(p.rz, d))
 
+# a round cone: spheres of radius r1 at a and r2 at b, and the cone that joins them (Quilez)
+fn round_cone(q: V, a: V, b: V, r1: Float, r2: Float) -> Float:
+  let ba = sub(b, a)
+  let l2 = norm2(ba)
+  if l2 < 1.0e-12: return length(sub(q, a)) - max(r1, r2)
+  let rr = r1 - r2
+  let a2 = l2 - rr * rr
+  if a2 <= 0.0:
+    # one sphere holds the other
+    return min(length(sub(q, a)) - r1, length(sub(q, b)) - r2)
+  let il2 = 1.0 / l2
+  let pa = sub(q, a)
+  let y = dot(pa, ba)
+  let z = y - l2
+  let xv = sub(scale(pa, l2), scale(ba, y))
+  let x2 = norm2(xv)
+  let y2 = y * y * l2
+  let z2 = z * z * l2
+  let k = sgn(rr) * rr * rr * x2
+  if sgn(z) * a2 * z2 > k: return sqrt(x2 + z2) * il2 - r2
+  if sgn(y) * a2 * y2 < k: return sqrt(x2 + y2) * il2 - r1
+  return (sqrt(x2 * a2 * il2) + y * rr) * il2 - r1
+
+# a limb's pieces: a smooth curve through its points (Catmull-Rom), LIMB_SEGS pieces a span, and
+# its radii, given evenly along its length, eased between (also Catmull-Rom)
+fn sweep(var p: Part, pts: [V], rs: [Float]):
+  let n = pts.len
+  var curve: [V] = []
+  for i in 0..n - 1:
+    let p0 = pts[max(i - 1, 0)]
+    let p1 = pts[i]
+    let p2 = pts[i + 1]
+    let p3 = pts[min(i + 2, n - 1)]
+    for s in 0..LIMB_SEGS:
+      let t = float(s) / float(LIMB_SEGS)
+      curve.push(catmull(p0, p1, p2, p3, t))
+  curve.push(pts[n - 1])
+  # the length along the curve to each point
+  var acc: [Float] = [0.0]
+  for i in 1..curve.len: acc.push(acc[i - 1] + length(sub(curve[i], curve[i - 1])))
+  let total = max(acc[acc.len - 1], 1.0e-9)
+  for i in 0..curve.len:
+    p.pts.push(curve[i])
+    p.rs.push(radius_at(rs, acc[i] / total))
+
+fn catmull(p0: V, p1: V, p2: V, p3: V, t: Float) -> V:
+  let t2 = t * t
+  let t3 = t2 * t
+  let a = -0.5 * t3 + t2 - 0.5 * t
+  let b = 1.5 * t3 - 2.5 * t2 + 1.0
+  let c = -1.5 * t3 + 2.0 * t2 + 0.5 * t
+  let d = 0.5 * t3 - 0.5 * t2
+  return add(add(scale(p0, a), scale(p1, b)), add(scale(p2, c), scale(p3, d)))
+
+# the radius at u (0 at the first point, 1 at the last) from radii spaced evenly along the limb
+fn radius_at(rs: [Float], u: Float) -> Float:
+  let n = rs.len
+  if n == 1: return rs[0]
+  let x = clamp(u, 0.0, 1.0) * float(n - 1)
+  var i = int(x)
+  if i >= n - 1: i = n - 2
+  let t = x - float(i)
+  let r0 = rs[max(i - 1, 0)]
+  let r1 = rs[i]
+  let r2 = rs[i + 1]
+  let r3 = rs[min(i + 2, n - 1)]
+  let t2 = t * t
+  let t3 = t2 * t
+  let r = r0 * (-0.5 * t3 + t2 - 0.5 * t) + r1 * (1.5 * t3 - 2.5 * t2 + 1.0) + r2 * (-1.5 * t3 + 2.0 * t2 + 0.5 * t) + r3 * (0.5 * t3 - 0.5 * t2)
+  # never thinner than the thinner of the two radii it lies between, by more than a little
+  return max(r, min(r1, r2) * 0.8)
+
+# a limb that runs over several bones becomes one part a bone (the pieces nearest each bone), so
+# its skin follows them; the first keeps the blend into what's there, the rest join it plainly
+fn split_limb(m: Model, p: Part, fixed: Bool) -> [Part]:
+  var out: [Part] = []
+  let ns = p.pts.len - 1
+  var bones: [Int] = []
+  for i in 0..ns:
+    if fixed: bones.push(p.bone)
+    else: bones.push(nearest_bone(m, lerp(p.pts[i], p.pts[i + 1], 0.5)))
+  var i = 0
+  while i < ns:
+    var j = i
+    while j < ns and bones[j] == bones[i]: j += 1
+    var q = copy_part(p)
+    q.pts = []
+    q.rs = []
+    for k in i..j + 1:
+      q.pts.push(p.pts[k])
+      q.rs.push(p.rs[k])
+    q.bone = bones[i]
+    if out.len > 0: q.blend = 0.0
+    bounds(&q)
+    out.push(q)
+    i = j
+  return out
+
 fn sd_part(p: Part, q: V) -> Float:
   if p.kind == SPHERE:
     return length(sub(q, p.a)) - p.r1
-  if p.kind == CAPSULE:
-    # a round cone: spheres of radius r1 at a and r2 at b, and the cone that joins them (Quilez)
-    let ba = sub(p.b, p.a)
-    let l2 = norm2(ba)
-    if l2 < 1.0e-12: return length(sub(q, p.a)) - max(p.r1, p.r2)
-    let rr = p.r1 - p.r2
-    let a2 = l2 - rr * rr
-    let il2 = 1.0 / l2
-    let pa = sub(q, p.a)
-    let y = dot(pa, ba)
-    let z = y - l2
-    let xv = sub(scale(pa, l2), scale(ba, y))
-    let x2 = norm2(xv)
-    let y2 = y * y * l2
-    let z2 = z * z * l2
-    let k = sgn(rr) * rr * rr * x2
-    if sgn(z) * a2 * z2 > k: return sqrt(x2 + z2) * il2 - p.r2
-    if sgn(y) * a2 * y2 < k: return sqrt(x2 + y2) * il2 - p.r1
-    return (sqrt(x2 * a2 * il2) + y * rr) * il2 - p.r1
+  if p.kind == CAPSULE: return round_cone(q, p.a, p.b, p.r1, p.r2)
+  if p.kind == LIMB:
+    var d = FAR
+    if p.depth == 1.0:
+      for i in 0..p.pts.len - 1:
+        d = min(d, round_cone(q, p.pts[i], p.pts[i + 1], p.rs[i], p.rs[i + 1]))
+      return d
+    # squashed (or stretched) along z: measured where z is divided by the depth, then scaled back
+    # by the smaller of 1 and the depth, so the distance is never overstated
+    let iz = 1.0 / p.depth
+    let qs = V(q.x, q.y, q.z * iz)
+    var a = p.pts[0]
+    a = V(a.x, a.y, a.z * iz)
+    for i in 0..p.pts.len - 1:
+      let b0 = p.pts[i + 1]
+      let b = V(b0.x, b0.y, b0.z * iz)
+      d = min(d, round_cone(qs, a, b, p.rs[i], p.rs[i + 1]))
+      a = b
+    # never nearer than its box either (the culling skips a part only by its box)
+    let ds = d * min(1.0, p.depth)
+    if ds > 0.0: return max(ds, box_dist(p.lo, p.hi, q))
+    return ds
   if p.kind == CYLINDER:
     let ba = sub(p.b, p.a)
     let pa = sub(q, p.a)
@@ -924,3 +1076,24 @@ fn project(m: Model, q0: V, detail: Bool) -> V:
     let n = normal(m, q, detail)
     q = sub(q, scale(n, d))
   return q
+
+# a character file with its 'include FILE' lines replaced by those files (found next to the file
+# that names them), so the parser sees one text
+fn load(fs: Fs, path: Str) -> Str throws:
+  return load_at(fs, path, 0)?
+
+fn load_at(fs: Fs, path: Str, depth: Int) -> Str throws:
+  if depth > 8: fail "{path}: includes nest too deep"
+  let text = fs.read(path)?
+  var dir = ""
+  var slash = path.len - 1
+  while slash >= 0 and path[slash] != '/': slash -= 1
+  if slash >= 0: dir = path[0..slash + 1]
+  var out: [Str] = []
+  for raw in text.split("\n"):
+    let line = strip_comment(raw).strip()
+    if line.startswith("include "):
+      let name = line[8..line.len].strip()
+      out.push(load_at(fs, dir + name, depth + 1)?)
+    else: out.push(raw + "")
+  return "\n".join(out)

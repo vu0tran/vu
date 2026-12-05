@@ -230,7 +230,7 @@ fn main(fs: Fs, os: Os) throws:
   if a.len < 3: usage()
   if a.len < 4 and a[1] != "joints" and a[1] != "fit": usage()
   let cmd = a[1]
-  let text = fs.read(a[2])?
+  let text = model.load(fs, a[2])?
   var from = 4
   if a[1] == "joints" or a[1] == "fit": from = 3
   var ov = overrides(from)?
