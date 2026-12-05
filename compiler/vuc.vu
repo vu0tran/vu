@@ -10983,7 +10983,7 @@ fn nl_uses(g: G, e: Node, name: Str) -> Bool:
     # (nor one whose passes do enough to be worth threads (a call, a loop: pm_work): there threads beat
     # reading fewer bytes; a sum over a list kept narrow ran 8 times slower on one thread)
     let lp = pm_loop_of(e)
-    if lp.kids.len > 0 and mentions(lp, name) and pm_work(lp.kids[lp.kids.len - 1], []): return false
+    if lp.kids.len > 0 and mentions(lp, name) and not nl_writes(lp, name) and pm_work(lp.kids[lp.kids.len - 1], []): return false
     return nl_uses(g, e.kids[1], name)
   if (e.k == "let" or (e.k == "if" and e.flag2)) and e.name == name: return false
   if (e.k == "each" or e.k == "range") and (e.name == name or e.name2 == name): return false

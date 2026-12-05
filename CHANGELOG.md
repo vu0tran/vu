@@ -7956,8 +7956,11 @@ keys than the shared level holds; TSan 3 rounds clean); run_memo 21/21.
 **A loop on threads lost to a list kept narrow.** In that same program the sum ran on one thread,
 4.8 s against 0.59 s on ten: `xs` was kept narrow (1-8 bytes an element), and a loop reading a list
 kept narrow stays on one thread (alone_why). A list read by a loop with a parallel form whose passes
-do enough to be worth threads (a call or a loop, pm_work) isn't kept narrow any more (nl_uses); loops
-whose passes do little still read it narrow. Narrow-list targeted tests 27/27, run_memory 8/8.
+do enough to be worth threads (a call or a loop, pm_work) and doesn't change it isn't kept narrow any
+more (nl_uses); loops whose passes do little, or that write the list (which keeps them on one thread
+anyway), still read it narrow. The first version left out that last condition and widened 1387's `d`,
+written by its outer loop: run_cli's report checks caught it. Narrow-list targeted tests 27/27,
+run_memory 8/8, run_cli as before.
 
 **Found by the gate.** (1) Adaptive memoization lost recursive functions (run_memo's fib and ed:
 "cached: none"): they now fork, and the copy without sites bypassed the cache. A function the memo
