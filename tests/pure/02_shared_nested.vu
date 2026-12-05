@@ -43,9 +43,18 @@ fn nested(s: Shared[Shared[Inner]]) -> Int:
 fn hidden_get(h: Hidden) -> Int:
   return h.l.value.ids.get("a", 0)
 
-# impure: a read-only Shared next to the Ffi capability
+# pure: a read-only Shared next to the Ffi capability, which it doesn't read (a struct holding a
+# handle only in its fields is no handle to a function reading none of them)
 fn with_ffi(w: WithFfi) -> Int:
   return w.s.value.xs.len
+
+# impure: the same struct, its Ffi field read (passed on)
+fn ffi_of(w: WithFfi) -> Int:
+  return uses_ffi(w.ffi)
+
+# impure: takes the capability
+fn uses_ffi(f: Ffi) -> Int:
+  return 1
 
 # impure: a Memo, shared or not
 fn memo_len(m: Shared[Memo[Int, Int]]) -> Int:

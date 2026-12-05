@@ -17,5 +17,6 @@ fn cold() -> Int:
 fn main():
   var s = 0
   for k in 0..arg(1, 20):
-    s = s +% hot(10000000) +% warm(10000000) +% cold()
+    # (k in the arguments: calls whose arguments don't change in the loop would be computed once)
+    s = s +% hot(10000000 + k) +% warm(10000000 + k) +% cold()
   print("{s % 1000}")
