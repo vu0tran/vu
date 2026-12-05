@@ -1,0 +1,62 @@
+# attack: match on values whose subject is a temporary Str (an arm returns, breaks or continues: it must still be freed), a call evaluated once, list elements' fields changed by the arm, a generic instance, a nested function
+# expect: output once 1|10 20 -1 5|kid adult ANNbob!|01|12|12
+type P:
+  name: Str
+  age: Int
+
+fn tag(n: Int) -> Str: return "t{n}"
+
+fn early(n: Int) -> Int:
+  match tag(n):
+    "t1": return 10
+    "t2", "t3": return 20
+    _: return -1
+
+fn loops() -> Int:
+  var c = 0
+  for i in 0..6:
+    match tag(i):
+      "t1": continue
+      "t4": break
+      _: c += i
+  return c
+
+fn count(var k: Int) -> Int:
+  k += 1
+  return k
+
+fn first[T](x: T, d: T) -> Int:
+  match x:
+    0: return 0
+    _: return 1
+
+fn main():
+  var k = 0
+  var r: [Str] = []
+  match count(&k):
+    1: r.push("once {k}")
+    _: r.push("again {k}")
+  r.push("{early(1)} {early(3)} {early(9)} {loops()}")
+  var ps = [P("ann", 3), P("bob", 70)]
+  var out = ""
+  for i in 0..ps.len:
+    match ps[i].name:
+      "ann": ps[i].name = "ANN"
+      _: ps[i].name += "!"
+    match ps[i].age:
+      0..18: out += "kid "
+      _: out += "adult "
+  r.push(out + ps[0].name + ps[1].name)
+  r.push("{first(0, 1)}{first(5, 1)}")
+  fn f(s: Str) -> Int:
+    match s:
+      "x": return 1
+      _: return 2
+  r.push("{f("x")}{f("y")}")
+  var n = 0
+  for w in ["a", "bb", "a"]:
+    match w:
+      "a": n += 1
+      _: n += 10
+  r.push("{n}")
+  print("|".join(r))

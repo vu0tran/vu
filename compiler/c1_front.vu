@@ -1280,7 +1280,8 @@ fn unord_decls(e: Node, var d: {Str: Bool}):
   if k == "each" and e.name2 != "": d[e.name2] = true
   if k == "arm" or k == "sarm":
     if e.name != "": d[e.name] = true
-    for nm in e.names: d[nm] = true
+    if e.op != "lit":
+      for nm in e.names: d[nm] = true
   for x in e.kids: unord_decls(x, &d)
 
 # The sums: names changed by += or -= that the body doesn't declare. Reports what the rewrite can't keep.
@@ -2026,7 +2027,19 @@ fn parse_match(var p: Parser) -> Node:
   expect_tok(&p, "NL", "", "")
   expect_tok(&p, "INDENT", "", "indented match arms, like  Num(v): ...")
   while not at(p, "DEDENT"):
-    let pt = expect_tok(&p, "name", "", "a pattern like Num(v) or _")
+    let k0 = peek_k(p, 0)
+    if k0 == "int" or k0 == "str" or k0 == "char" or (k0 == "op" and peek_v(p, 0) == "-"):
+      # an arm of values: 1, 2:  "a":  0..10:  'a'..='z':  (match on an Int, Byte or Str)
+      var la = new_node(&p, "arm", peek(p, 0).line)
+      la.op = "lit"
+      while true:
+        la.names.push(match_lit(&p))
+        if not accept_op(&p, ","): break
+      let lb = parse_block(&p)
+      la.kids.push(lb)
+      n.kids.push(la)
+      continue
+    let pt = expect_tok(&p, "name", "", "a pattern like Num(v), a value like 1 or \"a\", or _")
     var arm = new_node(&p, "arm", pt.line)
     arm.name = pt.v
     if at_op(p, ".") and peek_k(p, 1) == "name":
@@ -2043,6 +2056,56 @@ fn parse_match(var p: Parser) -> Node:
     n.kids.push(arm)
   advance(&p)
   return n
+
+# One value of a match arm, as text the checker reads: "i:N" (an Int), "c:N" (a Byte), "s:TEXT" (a
+# Str), "r:LO:HI" or "cr:LO:HI" (a range of Ints or Bytes, both ends included).
+fn match_lit(var p: Parser) -> Str:
+  let t = peek(p, 0)
+  if t.k == "str":
+    advance(&p)
+    var sn = new_node(&p, "str", t.line)
+    parse_interp(&p, t.v[1..t.v.len - 1], t.line, &sn)
+    if not all_text(sn): report(p.ctx, t.line, "a match arm's text can't interpolate: write the value itself")
+    return "s:" + text_of(sn)
+  let lo = match_num(&p)
+  var hi = lo[1..lo.len]
+  if at_op(p, "..") or at_op(p, "..="):
+    let incl = advance(&p).v == "..="
+    let h = match_num(&p)
+    if h[0..1] != lo[0..1]: report(p.ctx, t.line, "a range in a match arm has the same kind of value at both ends (1..5 or 'a'..='z')")
+    var hv = int(h[1..h.len]) else 0
+    if not incl and h == lo: report(p.ctx, t.line, "this range holds no values: its end isn't included (..= includes it)")
+    if not incl:
+      if hv == -9223372036854775807 - 1: report(p.ctx, t.line, "this range holds no values")
+      else: hv -= 1
+    var kind = "r:"
+    if lo[0..1] == "c": kind = "cr:"
+    return kind + lo[1..lo.len] + ":{hv}"
+  if lo[0..1] == "c": return "c:" + hi
+  return "i:" + hi
+
+# An Int (maybe negative) or a Byte literal in a match arm: "iN" or "cN".
+fn match_num(var p: Parser) -> Str:
+  let t = peek(p, 0)
+  var neg = false
+  if t.k == "op" and t.v == "-":
+    advance(&p)
+    neg = true
+  let u = advance(&p)
+  if u.k == "char" and not neg:
+    p.i -= 1
+    let c = parse_primary(&p)
+    return "c{c.ival}"
+  if u.k != "int":
+    report(p.ctx, u.line, "expected a value like 1, -1, 'a' or \"text\" in a match arm, found '" + u.v + "'")
+    return "i0"
+  var n = new_node(&p, "int", u.line)
+  int_literal(u.v, &n)
+  if n.big and not (neg and replace_all(u.v, "_", "") == "9223372036854775808"): report(p.ctx, u.line, u.v + " is too large for an Int")
+  if neg:
+    if n.big: return "i-9223372036854775808"
+    return "i-{n.ival}"
+  return "i{n.ival}"
 
 # `f(x) else default`: a statement-level fallback for a call that can fail. Replaces e with
 # orelse(e, default) when `else` follows. (Parameters are borrowed, so e is swapped, not moved.)

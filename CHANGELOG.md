@@ -7634,6 +7634,20 @@ Tests: `tests/targeted/1715` to `1726`, `tests/modules/64_opfn_across`.
 (`t1 * a + t2 * b + n * h` for `add(add(scale(t1, a), scale(t2, b)), scale(n, h))`): the same image
 bytes, and 49.19 G instructions and 0.47 s for a 384² image at 64 paths, before and after.
 
+**`match` on Int, Byte and Str values.** `match n:` with arms `0:`, `1, 2, 3:`, `4..=9:`, `-5..0:`,
+`'a'..='z':` or `"add", "+":`, and a `_` arm, which it requires. Before, an arm had to be an enum
+variant ("expected a pattern like Num(v) or _"). The checker turns it into an if chain over a
+temporary (a Str subject that isn't a variable is freed at every exit of the match), comparing a Str
+arm by length and then `memcmp`. Overlapping arms, a value of the wrong kind or out of a Byte's
+range, an arm after `_`, `match var` and a call that can fail are rejected with their own messages.
+Attack rounds: (1) extreme Ints (`INT64_MIN`, `INT64_MAX`), hex and `_` literals, Byte ranges, empty,
+short and 16+-byte Strs, against a Python model: right; two messages were unclear (`5..5` said
+"5 is more than 4", a Byte literal on an Int showed `'...'`), both rewritten. (2) A temporary Str
+subject left by return, break and continue (sanitizers: no leak), a subject call made once, arms
+changing the matched list element's fields, a generic instance, a nested function, an enum-making
+match in another module, `vu fmt` unchanged: nothing found. (3) Escapes, quotes, `}}{{` and
+non-ASCII text in arms: nothing found. Tests 1729 to 1733.
+
 **`vu fmt` and a unary minus before a parenthesis:** `x = -(a + b)` came out as `x = - (a + b)`
 (the rule for `(` ran before the one for a unary `-`; interpolations aren't formatted, so tests rarely
 showed it). Found by formatting test 1715; test 1728.

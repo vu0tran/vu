@@ -2381,7 +2381,8 @@ fn jz_decls(n: Node, var d: {Str: Int}):
   if k == "each" and n.name2 != "": d[n.name2] = d.get(n.name2, 0) + 1
   if k == "arm" or k == "sarm":
     if k == "sarm" and n.name != "": d[n.name] = d.get(n.name, 0) + 1
-    for nm in n.names: d[nm] = d.get(nm, 0) + 1
+    if n.op != "lit":
+      for nm in n.names: d[nm] = d.get(nm, 0) + 1
   for c in n.kids: jz_decls(c, &d)
 
 # the lets that read from_json, outside closures and nested functions
@@ -2537,6 +2538,7 @@ fn jz(g: G, n: Node, safe: Bool, var st: Jz):
   if k == "match":
     if n.kids.len > 0 and jz_alias(g, n.kids[0], st):
       for i in 1..n.kids.len:
+        if n.kids[i].op == "lit": continue
         for nm in n.kids[i].names: jz_taint(&st, nm, "")
     jz_kids(g, n, true, &st)
     return

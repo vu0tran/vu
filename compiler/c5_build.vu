@@ -2108,7 +2108,8 @@ fn res_stmt(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var st: Node):
     res_expr(&r, all_own, ctx, &st.kids[0])
     for ai in 1..st.kids.len:
       r.scopes.push({})
-      for b in st.kids[ai].names: res_declare(&r, ctx, b, st.kids[ai].line)
+      if st.kids[ai].op != "lit":
+        for b in st.kids[ai].names: res_declare(&r, ctx, b, st.kids[ai].line)
       res_block(&r, all_own, ctx, &st.kids[ai].kids[0])
       r.scopes.pop()
 
