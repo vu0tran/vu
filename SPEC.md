@@ -237,6 +237,26 @@ fn show(t: Token) -> Str:
   bindings (`Num(v): v += 1`).
 - Enums whose variants hold no values can be compared with `==` and `!=`; others are
   inspected with `match`.
+- `match` also works on an `Int`, a `Byte` or a `Str`, with arms of literal values, several to an
+  arm, ranges (`..` leaves the end out, `..=` includes it), and a `_` arm, which it always needs:
+
+  ```
+  match n:
+    0: return "none"
+    1, 2, 3: return "few"
+    4..=9: return "some"
+    _: return "many"
+  match b:
+    'a'..='z', '_': return true
+    _: return false
+  match cmd:
+    "add", "+": return Add
+    _: return Bad(cmd + "")
+  ```
+
+  Arms whose values overlap, or that can't match the type (`'a'` on an Int, 300 on a Byte), are
+  errors. It's an if chain that compares every value before any arm runs, so an arm may change the
+  matched variable.
 - An enum with only plain-data values is copied; otherwise it moves, like a struct. In an
   enum that moves, a variant holding more than 24 bytes is stored behind a pointer when
   another variant is smaller, so one big variant doesn't make every value big.
@@ -1243,6 +1263,14 @@ par for i in 0..n: ...   # iterations run in parallel, on every core (OMP_NUM_TH
 unordered for i in 0..n: s += x(i)   # its sums may be split and reassociated, its chunks run on threads (Unordered sums, below)
 break / continue / return
 ```
+
+`a if c else b` is a value: `a` when `c` is true, else `b`, and only the one chosen is computed
+(`xs[0] if xs.len > 0 else -1` is safe). It works anywhere a value does (`let`, arguments,
+interpolations, conditions), binds looser than `or`, and chains: `"neg" if n < 0 else "zero" if n
+== 0 else "pos"`. Its two values have one type, except that `nil` and a `T` make a `T?` and an Int
+literal beside a Float is a Float. A move in one value is a move on that path only, as in an if
+statement. A `?` can't be inside it, and an `else` fallback before its `if` needs parentheses:
+`(f(x) else 0) if c else 1`.
 
 Operators: `+ - * / %` (Int `/` truncates), `<< >> & | ^` (Int and Byte), `== != < > <= >=`,
 `and or not` (`and` and `or` stop as soon as the answer is known, so `i < xs.len and xs[i] > 0` is

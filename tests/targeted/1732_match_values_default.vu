@@ -1,0 +1,7 @@
+# attack: a match on Strs with no _ arm can't cover every Str
+# expect: reject a match on Str values needs a '_' arm
+fn main():
+  let s = "a"
+  match s:
+    "a": print("A")
+    "b": print("B")

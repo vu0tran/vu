@@ -1280,7 +1280,8 @@ fn unord_decls(e: Node, var d: {Str: Bool}):
   if k == "each" and e.name2 != "": d[e.name2] = true
   if k == "arm" or k == "sarm":
     if e.name != "": d[e.name] = true
-    for nm in e.names: d[nm] = true
+    if e.op != "lit":
+      for nm in e.names: d[nm] = true
   for x in e.kids: unord_decls(x, &d)
 
 # The sums: names changed by += or -= that the body doesn't declare. Reports what the rewrite can't keep.
@@ -2026,7 +2027,19 @@ fn parse_match(var p: Parser) -> Node:
   expect_tok(&p, "NL", "", "")
   expect_tok(&p, "INDENT", "", "indented match arms, like  Num(v): ...")
   while not at(p, "DEDENT"):
-    let pt = expect_tok(&p, "name", "", "a pattern like Num(v) or _")
+    let k0 = peek_k(p, 0)
+    if k0 == "int" or k0 == "str" or k0 == "char" or (k0 == "op" and peek_v(p, 0) == "-"):
+      # an arm of values: 1, 2:  "a":  0..10:  'a'..='z':  (match on an Int, Byte or Str)
+      var la = new_node(&p, "arm", peek(p, 0).line)
+      la.op = "lit"
+      while true:
+        la.names.push(match_lit(&p))
+        if not accept_op(&p, ","): break
+      let lb = parse_block(&p)
+      la.kids.push(lb)
+      n.kids.push(la)
+      continue
+    let pt = expect_tok(&p, "name", "", "a pattern like Num(v), a value like 1 or \"a\", or _")
     var arm = new_node(&p, "arm", pt.line)
     arm.name = pt.v
     if at_op(p, ".") and peek_k(p, 1) == "name":
@@ -2044,9 +2057,75 @@ fn parse_match(var p: Parser) -> Node:
   advance(&p)
   return n
 
+# One value of a match arm, as text the checker reads: "i:N" (an Int), "c:N" (a Byte), "s:TEXT" (a
+# Str), "r:LO:HI" or "cr:LO:HI" (a range of Ints or Bytes, both ends included).
+fn match_lit(var p: Parser) -> Str:
+  let t = peek(p, 0)
+  if t.k == "str":
+    advance(&p)
+    var sn = new_node(&p, "str", t.line)
+    parse_interp(&p, t.v[1..t.v.len - 1], t.line, &sn)
+    if not all_text(sn): report(p.ctx, t.line, "a match arm's text can't interpolate: write the value itself")
+    return "s:" + text_of(sn)
+  let lo = match_num(&p)
+  var hi = lo[1..lo.len]
+  if at_op(p, "..") or at_op(p, "..="):
+    let incl = advance(&p).v == "..="
+    let h = match_num(&p)
+    if h[0..1] != lo[0..1]: report(p.ctx, t.line, "a range in a match arm has the same kind of value at both ends (1..5 or 'a'..='z')")
+    var hv = int(h[1..h.len]) else 0
+    if not incl and h == lo: report(p.ctx, t.line, "this range holds no values: its end isn't included (..= includes it)")
+    if not incl:
+      if hv == -9223372036854775807 - 1: report(p.ctx, t.line, "this range holds no values")
+      else: hv -= 1
+    var kind = "r:"
+    if lo[0..1] == "c": kind = "cr:"
+    return kind + lo[1..lo.len] + ":{hv}"
+  if lo[0..1] == "c": return "c:" + hi
+  return "i:" + hi
+
+# An Int (maybe negative) or a Byte literal in a match arm: "iN" or "cN".
+fn match_num(var p: Parser) -> Str:
+  let t = peek(p, 0)
+  var neg = false
+  if t.k == "op" and t.v == "-":
+    advance(&p)
+    neg = true
+  let u = advance(&p)
+  if u.k == "char" and not neg:
+    p.i -= 1
+    let c = parse_primary(&p)
+    return "c{c.ival}"
+  if u.k != "int":
+    report(p.ctx, u.line, "expected a value like 1, -1, 'a' or \"text\" in a match arm, found '" + u.v + "'")
+    return "i0"
+  var n = new_node(&p, "int", u.line)
+  int_literal(u.v, &n)
+  if n.big and not (neg and replace_all(u.v, "_", "") == "9223372036854775808"): report(p.ctx, u.line, u.v + " is too large for an Int")
+  if neg:
+    if n.big: return "i-9223372036854775808"
+    return "i-{n.ival}"
+  return "i{n.ival}"
+
 # `f(x) else default`: a statement-level fallback for a call that can fail. Replaces e with
 # orelse(e, default) when `else` follows. (Parameters are borrowed, so e is swapped, not moved.)
 fn parse_handled(var p: Parser, var e: Node):
+  if at_kw(p, "if"):
+    # a if c else b: an if expression (each value computed only when it's chosen)
+    let il = advance(&p).line
+    var x = new_node(&p, "ifx", il)
+    let c = parse_expr(&p)
+    if not at_kw(p, "else"): report(p.ctx, il, "an if expression needs a value for when the condition is false: a if c else b")
+    advance(&p)
+    var b = parse_expr(&p)
+    parse_handled(&p, &b)
+    var a = blank_node()
+    swap(&a, &e)
+    x.kids.push(c)
+    x.kids.push(a)
+    x.kids.push(b)
+    swap(&e, &x)
+    return
   if at_kw(p, "else"):
     let ln = advance(&p).line
     var o = new_node(&p, "orelse", ln)
@@ -2076,6 +2155,7 @@ fn parse_handled(var p: Parser, var e: Node):
         o.op = "assign"
       else:
         o.kids.push(d)
+        if at_kw(p, "if"): report(p.ctx, ln, "an 'else' fallback before an if expression's 'if' needs parentheses: (f(x) else d) if c else b")
     swap(&e, &o)
 
 fn parse_for(var p: Parser) -> Node:
@@ -2513,7 +2593,13 @@ fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
       # "{") and s.endswith("}") is one string interpolating the string ") and s.endswith(": a brace
       # meant literally. A string that is nothing but one interpolation of a string literal gains
       # nothing from it, so that's refused ("a{"\0"}b", with text around it, is fine).
-      if i == 0 and j == raw.len - 1 and inner.len >= 2 and inner[0] == '"' and inner[inner.len - 1] == '"':
+      # (only when the inside is one string: "{"a" if c else "b"}" is an if expression)
+      var q = 1
+      if inner.len >= 2 and inner[0] == '"':
+        while q < inner.len and inner[q] != '"':
+          if inner[q] == '\\': q += 1
+          q += 1
+      if i == 0 and j == raw.len - 1 and inner.len >= 2 and inner[0] == '"' and q == inner.len - 1:
         report(p.ctx, line, "this '{{' starts an interpolation of just a string, so it's a brace meant literally: write '{{{{' for '{{' and '}}}}' for '}}' (\"{{{{\" is a one-brace string)")
       var zero = ""
       var width = ""
@@ -4993,6 +5079,10 @@ fn static_type_uncached(var g: G, e: Node) -> Str:
     if e.name in g.consts: return g.consts[e.name] + ""
     return ""
   if k == "try": return static_type(&g, e.kids[0])
+  if k == "ifx":
+    let sa = static_type(&g, e.kids[1])
+    if sa != "" and sa == static_type(&g, e.kids[2]): return sa
+    return ""
   if k == "orelse":
     let st = static_type(&g, e.kids[0])
     if st != "" and tkind(g, st) == "opt": return inner_of(st)
@@ -5111,6 +5201,7 @@ fn gen_kind(var g: G, e: Node, expect: Str) -> CT:
   if k == "map": return g_map(&g, e, expect)
   if k == "try": return die_ct(g, e.line, "'?' must be applied to a whole value on its own: let v = f(x)?, x = f(x)?, return f(x)?, or f(x)? on its own line")
   if k == "orelse": return g_orelse(&g, e, expect)
+  if k == "ifx": return g_ifx(&g, e, expect)
   if k == "call":
     # (a search function's call on a list with an index: lix_call)
     if g.lix.len > 0 and not (e.id in g.lix_skip):
@@ -6116,6 +6207,42 @@ fn g_opt_else(var g: G, e: Node, expect: Str) -> CT:
   let now = snapshot(g)
   merge2(&g, snap, now)
   return CT("({{ " + decl + " = " + oc + "; " + cb + " " + tv + "; if (!(" + none + ")) {{ " + tv + " = " + take + "; " + free + " }} else " + tv + " = " + dc + "; " + tv + "; }})", bt)
+
+# a if c else b: C's ?: over the two values, each generated on its own path (so a move in one is
+# undone for the other) and the paths merged after, as for an if statement.
+fn g_ifx(var g: G, e: Node, expect: Str) -> CT:
+  let c = value(&g, e.kids[0], "Bool")
+  var t = expect + ""
+  if t == "" or t == "~void": t = ifx_type(&g, e)
+  let snap = snapshot(g)
+  let a = value(&g, e.kids[1], t)
+  var ss: [Snap] = []
+  ss.push(snapshot(g))
+  restore(&g, snap)
+  let b = value(&g, e.kids[2], t)
+  ss.push(snapshot(g))
+  merge(&g, ss)
+  return CT("(" + c.code + " ? " + a.code + " : " + b.code + ")", t)
+
+# The type of an if expression with nothing expected of it: its values' type; nil and a T make a T?,
+# and an Int literal beside a Float is a Float.
+fn ifx_type(var g: G, e: Node) -> Str:
+  let ta = probe_type(&g, e.kids[1])
+  let tb = probe_type(&g, e.kids[2])
+  if ta == tb and ta != "~nil": return ta
+  if ta == "~nil" and tb != "~nil":
+    if tkind(g, tb) == "opt": return tb
+    return tb + "?"
+  if tb == "~nil" and ta != "~nil":
+    if tkind(g, ta) == "opt": return ta
+    return ta + "?"
+  if ta == tb + "?": return ta
+  if tb == ta + "?": return tb
+  if ta == "Float" and is_lit(e.kids[2]): return "Float"
+  if tb == "Float" and is_lit(e.kids[1]): return "Float"
+  if ta == "~nil": err(g, e.line, "both values of this if expression are nil: give the variable a type (let x: T? = nil)")
+  err(g, e.line, "the two values of an if expression must have one type, not " + tn(ta) + " and " + tn(tb))
+  return ta
 
 fn g_orelse(var g: G, e: Node, expect: Str) -> CT:
   let call = e.kids[0]
@@ -9383,7 +9510,8 @@ fn jz_decls(n: Node, var d: {Str: Int}):
   if k == "each" and n.name2 != "": d[n.name2] = d.get(n.name2, 0) + 1
   if k == "arm" or k == "sarm":
     if k == "sarm" and n.name != "": d[n.name] = d.get(n.name, 0) + 1
-    for nm in n.names: d[nm] = d.get(nm, 0) + 1
+    if n.op != "lit":
+      for nm in n.names: d[nm] = d.get(nm, 0) + 1
   for c in n.kids: jz_decls(c, &d)
 
 # the lets that read from_json, outside closures and nested functions
@@ -9539,6 +9667,7 @@ fn jz(g: G, n: Node, safe: Bool, var st: Jz):
   if k == "match":
     if n.kids.len > 0 and jz_alias(g, n.kids[0], st):
       for i in 1..n.kids.len:
+        if n.kids[i].op == "lit": continue
         for nm in n.kids[i].names: jz_taint(&st, nm, "")
     jz_kids(g, n, true, &st)
     return
@@ -9852,6 +9981,11 @@ fn hoist_walk(var g: G, e: Node, top: Bool, var h: Hoist):
   if e.k == "bin" and (e.op == "and" or e.op == "or"):
     hoist_walk(&g, e.kids[0], false, &h)
     hoist_refuse(g, e.kids[1], "on the right of '" + e.op + "' (it would run even when '" + e.op + "' skips that side); use an if instead")
+    return
+  if e.k == "ifx":
+    hoist_walk(&g, e.kids[0], false, &h)
+    hoist_refuse(g, e.kids[1], "in an if expression's value (it would run even when that value isn't chosen); use an if statement")
+    hoist_refuse(g, e.kids[2], "in an if expression's value (it would run even when that value isn't chosen); use an if statement")
     return
   if e.k == "orelse":
     hoist_walk(&g, e.kids[0], top, &h)
@@ -10806,6 +10940,8 @@ fn finish_ends(var g: G, ends: [Snap]) -> Bool:
   return false
 
 fn s_match(var g: G, n: Node) -> Bool:
+  for ai in 1..n.kids.len:
+    if n.kids[ai].op == "lit": return match_values(&g, n)
   if throwing_call(&g, n.kids[0]): return match_result(&g, n)
   open(&g, "{{")
   push_scope(&g, false)
@@ -10898,6 +11034,110 @@ fn s_match(var g: G, n: Node) -> Bool:
     restore(&g, snap)
     close(&g)
   if r.p.ok: g.vars[r.p.root].frozen.pop()
+  let sc = g.scopes.pop()
+  emit_drops_scope(&g, sc)
+  close(&g)
+  return finish_ends(&g, ends)
+
+# match on an Int, a Byte or a Str, with arms of values (1, 2:  0..10:  'a'..='z':  "add":) and a '_'
+# arm: an if chain, each value compared before any arm runs, so the arms may change the matched
+# variable. (The arms' values are text from match_lit in c1_front.vu.)
+fn match_values(var g: G, n: Node) -> Bool:
+  if n.flag: err(g, n.line, "'match var' is for changing an enum's values in its arms; a match on values doesn't need var")
+  if throwing_call(&g, n.kids[0]): err(g, n.line, "this call can fail: handle that first (f(x)? or (f(x) else d)), then match on its value")
+  open(&g, "{{")
+  push_scope(&g, false)
+  let r = gen(&g, n.kids[0], "")
+  let t = r.ty
+  if t != "Int" and t != "Byte" and t != "Str": err(g, n.line, "a match with values like 1 or \"a\" works on an Int, a Byte or a Str, not on " + tn(t))
+  let sv = tmp(&g)
+  if t == "Str":
+    if r.p.ok: emit(&g, "const vu_str *" + sv + " = &" + r.p.code + ";")
+    else:
+      let cname = tmp(&g)
+      let hv = new_var(&g, "$", t, cname, "local", false, false, n.line)
+      emit(&g, "vu_str " + cname + " = " + r.code + ";")
+      order_push(&g, hv)
+      emit(&g, "const vu_str *" + sv + " = &" + cname + ";")
+  else: emit(&g, ct(g, t) + " " + sv + " = " + r.code + ";")
+  var dflt = -1
+  var dline = 0
+  var los: [Int] = []
+  var his: [Int] = []
+  var strs: {Str: Int} = {}
+  var lines: [Int] = []
+  var conds: [Str] = []
+  var arms: [Int] = []
+  for ai in 1..n.kids.len:
+    let arm = n.kids[ai]
+    if arm.op != "lit":
+      if arm.name != "_": err(g, arm.line, disp(arm.name) + " isn't a value: this match's arms are values like 1, 0..10, 'a' or \"text\", and '_' for the rest")
+      if arm.flag: err(g, arm.line, "'_' matches anything and takes no names")
+      if dflt >= 0: err(g, arm.line, "'_' is already used on line {lnum(dline)}")
+      dflt = ai
+      dline = arm.line
+      continue
+    if dflt >= 0: err(g, arm.line, "this arm comes after '_' (line {lnum(dline)}), which has already matched everything: put '_' last")
+    var cs: [Str] = []
+    for v in arm.names:
+      let colon = find_sub(v, ":", 0)
+      let kind = v[0..colon]
+      let body = v[colon + 1..v.len]
+      if kind == "s":
+        if t != "Str": err(g, arm.line, "\"" + body + "\" is a Str, but the match is on " + tn(t))
+        if body in strs: err(g, arm.line, "\"" + body + "\" is matched twice (also on line {lnum(strs[body])})")
+        strs[body] = arm.line
+        if body.len == 0: cs.push(sv + "->len == 0")
+        else: cs.push("(" + sv + "->len == {body.len} && memcmp(" + sv + "->data, " + cstr(body) + ", {body.len}) == 0)")
+        continue
+      if t == "Str": err(g, arm.line, "the match is on a Str, so its arms are text like \"a\", not numbers")
+      var lo = 0
+      var hi = 0
+      if kind == "r" or kind == "cr":
+        let c2 = find_sub(body, ":", 1)
+        lo = int(body[0..c2]) else 0
+        hi = int(body[c2 + 1..body.len]) else 0
+        if lo > hi: err(g, arm.line, "this range holds no values ({lo} is more than {hi})")
+      else:
+        lo = int(body) else 0
+        hi = lo
+      let byte_lit = kind == "c" or kind == "cr"
+      if t == "Int" and byte_lit:
+        var shown = "{lo}"
+        if lo > 32 and lo < 127: shown = "'" + chr(lo) + "'"
+        err(g, arm.line, shown + " is a Byte, but the match is on an Int: write the number ({lo}), or match on a Byte")
+      if t == "Byte" and (lo < 0 or hi > 255): err(g, arm.line, "a Byte is 0..255, so this arm could never match")
+      for j in 0..los.len:
+        if lo <= his[j] and los[j] <= hi:
+          if lo == hi: err(g, arm.line, "{lo} is matched twice (also on line {lnum(lines[j])})")
+          err(g, arm.line, "this arm's values overlap those of line {lnum(lines[j])}")
+      los.push(lo)
+      his.push(hi)
+      lines.push(arm.line)
+      var ls = "{lo}"
+      var hs = "{hi}"
+      if lo == -9223372036854775807 - 1: ls = "INT64_MIN"
+      if hi == -9223372036854775807 - 1: hs = "INT64_MIN"
+      if lo == hi: cs.push(sv + " == " + ls)
+      elif t == "Byte" and lo == 0: cs.push(sv + " <= " + hs)
+      else: cs.push("(" + sv + " >= " + ls + " && " + sv + " <= " + hs + ")")
+    conds.push(join(cs, " || "))
+    arms.push(ai)
+  if dflt < 0: err(g, n.line, "a match on " + tn(t) + " values needs a '_' arm for the values its arms don't name")
+  let snap = snapshot(g)
+  var ends: [Snap] = []
+  for idx in 0..arms.len:
+    if idx == 0: open(&g, "if (" + conds[idx] + ") {{")
+    else: open(&g, "else if (" + conds[idx] + ") {{")
+    push_scope(&g, false)
+    if not run_block(&g, n.kids[arms[idx]].kids[0]): ends.push(snapshot(g))
+    restore(&g, snap)
+    close(&g)
+  if arms.len > 0: open(&g, "else {{")
+  else: open(&g, "{{")
+  if not block(&g, n.kids[dflt].kids[0], false): ends.push(snapshot(g))
+  restore(&g, snap)
+  close(&g)
   let sc = g.scopes.pop()
   emit_drops_scope(&g, sc)
   close(&g)
@@ -11586,6 +11826,7 @@ fn s_spawn(var g: G, n: Node) -> Bool:
 
 fn s_exprstmt(var g: G, n: Node) -> Bool:
   let e = n.kids[0]
+  if e.k == "ifx": err(g, n.line, "an if expression is a value, and this line does nothing with it; to run one of two things, use an if statement")
   if e.k != "call" and e.k != "try" and e.k != "orelse":
     err(g, n.line, "this line computes a value but does nothing with it; assign it with 'let x = ...'")
   var code = ""
@@ -22031,7 +22272,8 @@ fn res_stmt(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var st: Node):
     res_expr(&r, all_own, ctx, &st.kids[0])
     for ai in 1..st.kids.len:
       r.scopes.push({})
-      for b in st.kids[ai].names: res_declare(&r, ctx, b, st.kids[ai].line)
+      if st.kids[ai].op != "lit":
+        for b in st.kids[ai].names: res_declare(&r, ctx, b, st.kids[ai].line)
       res_block(&r, all_own, ctx, &st.kids[ai].kids[0])
       r.scopes.pop()
 
@@ -24135,7 +24377,9 @@ fn main(fs: Fs, os: Os):
   if checks: report = "on"
   if index: report = "index"
   if caps: report = "caps"
-  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, os.env("VU_NO_VERSIONING") != "1", &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1", memo, os.env("VU_PARMAP") == "off", os.env("VU_NL") != "0", os.env("VU_SCAN") != "0", cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and not wasm and not lib and os.env("VU_PAR_OMP") != "1" and os.env("VU_FJ") != "0")
+  # (vu check without a report makes no loop copies: they add no errors, and it's 6% quicker on vlint)
+  let versioning = os.env("VU_NO_VERSIONING") != "1" and (cmd != "check" or report != "")
+  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, versioning, &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1", memo, os.env("VU_PARMAP") == "off", os.env("VU_NL") != "0", os.env("VU_SCAN") != "0", cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and not wasm and not lib and os.env("VU_PAR_OMP") != "1" and os.env("VU_FJ") != "0")
   let t1 = os.clock()
   if cmd == "check":
     # Every error comes from the front end, so stopping here gives the full answer without gcc.

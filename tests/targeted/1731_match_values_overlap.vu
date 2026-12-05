@@ -1,0 +1,8 @@
+# attack: two arms of a match on Ints whose ranges overlap must be rejected, not run as the first
+# expect: reject this arm's values overlap those of line 6
+fn main():
+  let n = 4
+  match n:
+    0..=5: print("low")
+    5..9: print("mid")
+    _: print("high")

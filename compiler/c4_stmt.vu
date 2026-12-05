@@ -60,6 +60,11 @@ fn hoist_walk(var g: G, e: Node, top: Bool, var h: Hoist):
     hoist_walk(&g, e.kids[0], false, &h)
     hoist_refuse(g, e.kids[1], "on the right of '" + e.op + "' (it would run even when '" + e.op + "' skips that side); use an if instead")
     return
+  if e.k == "ifx":
+    hoist_walk(&g, e.kids[0], false, &h)
+    hoist_refuse(g, e.kids[1], "in an if expression's value (it would run even when that value isn't chosen); use an if statement")
+    hoist_refuse(g, e.kids[2], "in an if expression's value (it would run even when that value isn't chosen); use an if statement")
+    return
   if e.k == "orelse":
     hoist_walk(&g, e.kids[0], top, &h)
     if not e.flag: hoist_refuse(g, e.kids[1], "in an 'else' fallback (it would run even when the fallback isn't needed)")
@@ -1013,6 +1018,8 @@ fn finish_ends(var g: G, ends: [Snap]) -> Bool:
   return false
 
 fn s_match(var g: G, n: Node) -> Bool:
+  for ai in 1..n.kids.len:
+    if n.kids[ai].op == "lit": return match_values(&g, n)
   if throwing_call(&g, n.kids[0]): return match_result(&g, n)
   open(&g, "{{")
   push_scope(&g, false)
@@ -1105,6 +1112,110 @@ fn s_match(var g: G, n: Node) -> Bool:
     restore(&g, snap)
     close(&g)
   if r.p.ok: g.vars[r.p.root].frozen.pop()
+  let sc = g.scopes.pop()
+  emit_drops_scope(&g, sc)
+  close(&g)
+  return finish_ends(&g, ends)
+
+# match on an Int, a Byte or a Str, with arms of values (1, 2:  0..10:  'a'..='z':  "add":) and a '_'
+# arm: an if chain, each value compared before any arm runs, so the arms may change the matched
+# variable. (The arms' values are text from match_lit in c1_front.vu.)
+fn match_values(var g: G, n: Node) -> Bool:
+  if n.flag: err(g, n.line, "'match var' is for changing an enum's values in its arms; a match on values doesn't need var")
+  if throwing_call(&g, n.kids[0]): err(g, n.line, "this call can fail: handle that first (f(x)? or (f(x) else d)), then match on its value")
+  open(&g, "{{")
+  push_scope(&g, false)
+  let r = gen(&g, n.kids[0], "")
+  let t = r.ty
+  if t != "Int" and t != "Byte" and t != "Str": err(g, n.line, "a match with values like 1 or \"a\" works on an Int, a Byte or a Str, not on " + tn(t))
+  let sv = tmp(&g)
+  if t == "Str":
+    if r.p.ok: emit(&g, "const vu_str *" + sv + " = &" + r.p.code + ";")
+    else:
+      let cname = tmp(&g)
+      let hv = new_var(&g, "$", t, cname, "local", false, false, n.line)
+      emit(&g, "vu_str " + cname + " = " + r.code + ";")
+      order_push(&g, hv)
+      emit(&g, "const vu_str *" + sv + " = &" + cname + ";")
+  else: emit(&g, ct(g, t) + " " + sv + " = " + r.code + ";")
+  var dflt = -1
+  var dline = 0
+  var los: [Int] = []
+  var his: [Int] = []
+  var strs: {Str: Int} = {}
+  var lines: [Int] = []
+  var conds: [Str] = []
+  var arms: [Int] = []
+  for ai in 1..n.kids.len:
+    let arm = n.kids[ai]
+    if arm.op != "lit":
+      if arm.name != "_": err(g, arm.line, disp(arm.name) + " isn't a value: this match's arms are values like 1, 0..10, 'a' or \"text\", and '_' for the rest")
+      if arm.flag: err(g, arm.line, "'_' matches anything and takes no names")
+      if dflt >= 0: err(g, arm.line, "'_' is already used on line {lnum(dline)}")
+      dflt = ai
+      dline = arm.line
+      continue
+    if dflt >= 0: err(g, arm.line, "this arm comes after '_' (line {lnum(dline)}), which has already matched everything: put '_' last")
+    var cs: [Str] = []
+    for v in arm.names:
+      let colon = find_sub(v, ":", 0)
+      let kind = v[0..colon]
+      let body = v[colon + 1..v.len]
+      if kind == "s":
+        if t != "Str": err(g, arm.line, "\"" + body + "\" is a Str, but the match is on " + tn(t))
+        if body in strs: err(g, arm.line, "\"" + body + "\" is matched twice (also on line {lnum(strs[body])})")
+        strs[body] = arm.line
+        if body.len == 0: cs.push(sv + "->len == 0")
+        else: cs.push("(" + sv + "->len == {body.len} && memcmp(" + sv + "->data, " + cstr(body) + ", {body.len}) == 0)")
+        continue
+      if t == "Str": err(g, arm.line, "the match is on a Str, so its arms are text like \"a\", not numbers")
+      var lo = 0
+      var hi = 0
+      if kind == "r" or kind == "cr":
+        let c2 = find_sub(body, ":", 1)
+        lo = int(body[0..c2]) else 0
+        hi = int(body[c2 + 1..body.len]) else 0
+        if lo > hi: err(g, arm.line, "this range holds no values ({lo} is more than {hi})")
+      else:
+        lo = int(body) else 0
+        hi = lo
+      let byte_lit = kind == "c" or kind == "cr"
+      if t == "Int" and byte_lit:
+        var shown = "{lo}"
+        if lo > 32 and lo < 127: shown = "'" + chr(lo) + "'"
+        err(g, arm.line, shown + " is a Byte, but the match is on an Int: write the number ({lo}), or match on a Byte")
+      if t == "Byte" and (lo < 0 or hi > 255): err(g, arm.line, "a Byte is 0..255, so this arm could never match")
+      for j in 0..los.len:
+        if lo <= his[j] and los[j] <= hi:
+          if lo == hi: err(g, arm.line, "{lo} is matched twice (also on line {lnum(lines[j])})")
+          err(g, arm.line, "this arm's values overlap those of line {lnum(lines[j])}")
+      los.push(lo)
+      his.push(hi)
+      lines.push(arm.line)
+      var ls = "{lo}"
+      var hs = "{hi}"
+      if lo == -9223372036854775807 - 1: ls = "INT64_MIN"
+      if hi == -9223372036854775807 - 1: hs = "INT64_MIN"
+      if lo == hi: cs.push(sv + " == " + ls)
+      elif t == "Byte" and lo == 0: cs.push(sv + " <= " + hs)
+      else: cs.push("(" + sv + " >= " + ls + " && " + sv + " <= " + hs + ")")
+    conds.push(join(cs, " || "))
+    arms.push(ai)
+  if dflt < 0: err(g, n.line, "a match on " + tn(t) + " values needs a '_' arm for the values its arms don't name")
+  let snap = snapshot(g)
+  var ends: [Snap] = []
+  for idx in 0..arms.len:
+    if idx == 0: open(&g, "if (" + conds[idx] + ") {{")
+    else: open(&g, "else if (" + conds[idx] + ") {{")
+    push_scope(&g, false)
+    if not run_block(&g, n.kids[arms[idx]].kids[0]): ends.push(snapshot(g))
+    restore(&g, snap)
+    close(&g)
+  if arms.len > 0: open(&g, "else {{")
+  else: open(&g, "{{")
+  if not block(&g, n.kids[dflt].kids[0], false): ends.push(snapshot(g))
+  restore(&g, snap)
+  close(&g)
   let sc = g.scopes.pop()
   emit_drops_scope(&g, sc)
   close(&g)
@@ -1793,6 +1904,7 @@ fn s_spawn(var g: G, n: Node) -> Bool:
 
 fn s_exprstmt(var g: G, n: Node) -> Bool:
   let e = n.kids[0]
+  if e.k == "ifx": err(g, n.line, "an if expression is a value, and this line does nothing with it; to run one of two things, use an if statement")
   if e.k != "call" and e.k != "try" and e.k != "orelse":
     err(g, n.line, "this line computes a value but does nothing with it; assign it with 'let x = ...'")
   var code = ""

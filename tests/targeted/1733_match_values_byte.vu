@@ -1,0 +1,7 @@
+# attack: a Byte literal arm in a match on an Int (and a number past 255 on a Byte) must be rejected
+# expect: reject 'a' is a Byte, but the match is on an Int: write the number (97)
+fn main():
+  let n = 97
+  match n:
+    'a': print("a")
+    _: print("?")

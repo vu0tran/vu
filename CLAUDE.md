@@ -72,7 +72,8 @@ is in `SPEC.md`; `README.md` introduces it, and history and measurements are in 
   (`"{id("}}")}"`). Strings may appear inside `{...}`.
 - `else` (a fallback for a call that can fail, or for a nil optional) binds loosest: inside a
   larger expression, put it in parentheses: `print((f() else "?") + "!")`. Not in a condition.
-- `match` works on enums (and calls that can fail), not on Int or Str.
+- `a if c else b` is an if expression (only the chosen value is computed).
+- `match` works on enums, calls that can fail, and Int, Byte or Str values (literal arms and a `_`).
 - Moving: `let y = x` moves lists, structs and enums. `let y = s.field` of a non-Str value is
   a read-only view that freezes `s` until the block ends (so `s.push`/`s = ...` fail). Copy
   the fields you need (`let n = s.name + ""` for a Str, an index loop for lists) when you'll
@@ -82,7 +83,7 @@ is in `SPEC.md`; `README.md` introduces it, and history and measurements are in 
   (use a separate statement).
 - Locals may shadow functions and built-ins, but then those functions can't be called in that
   scope.
-- Not allowed as names: `type`, `throws`, `by` (keywords). Consts are numbers or Bools only.
+- Not allowed as names: `type`, `throws`, `by` (keywords). Consts are numbers, Bools or text.
   Code after `while true:` (with no break) is unreachable, and that's an error.
 
 ## Writing tests
