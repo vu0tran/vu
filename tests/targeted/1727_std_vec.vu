@@ -1,0 +1,30 @@
+# attack: std/vec through import: operators across the module, methods found through the type, += on a field, unit of zero, reflect, cross orientation, V2
+# expect: output -9 18 -9 | 32 | 0.267261 0.534522 0.801784 | 0 0 0 | 1 -1 0 | 5.196152 | -1 7 | 0.6 0.8 | 1 | 2.5 3.5 4.5
+import vec
+from vec import V3, V2
+
+type Ball:
+  pos: V3
+  vel: V3
+
+fn main():
+  let a = V3(1.0, 2.0, 3.0)
+  let b = V3(4.0, 5.0, 6.0)
+  let c = a.cross(b) * -3.0 / 1.0 * -1.0
+  var out = "{c.x} {c.y} {c.z} | {a.dot(b)}"
+  let u = a.unit()
+  out += " | {u.x:.6} {u.y:.6} {u.z:.6}"
+  let z = vec.zero3().unit()
+  out += " | {z.x} {z.y} {z.z}"
+  let r = V3(1.0, 1.0, 0.0).reflect(V3(0.0, 1.0, 0.0))
+  out += " | {r.x} {r.y} {r.z}"
+  out += " | {a.dist(b):.6}"
+  let p = V2(2.0, 1.0).perp() * 2.0 + V2(1.0, 1.0) * 1.0 + V2(0.0, 2.0)
+  out += " | {p.x} {p.y}"
+  let w = V2(3.0, 4.0).unit2d()
+  out += " | {w.x} {w.y} | {V2(1.0, 0.0).cross2d(V2(0.0, 1.0))}"
+  var ball = Ball(a, V3(0.5, 0.5, 0.5))
+  for _ in 0..3: ball.pos += ball.vel
+  ball.pos -= V3(0.0, 0.0, 0.0)
+  out += " | {ball.pos.x} {ball.pos.y} {ball.pos.z}"
+  print(out)

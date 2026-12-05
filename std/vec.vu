@@ -1,0 +1,69 @@
+# vec: 2D and 3D vectors of Floats, with operators and the usual geometry.
+#
+#   import vec
+#   from vec import V3
+#   let p = V3(1.0, 2.0, 3.0)
+#   let q = p + V3(0.0, 1.0, 0.0) * 2.0      # also -, / by a Float, Float * V3, -p
+#   let d = p.dot(q)                          # p.cross(q), p.length(), p.length_sq(), p.unit(), p.dist(q), p.lerp(q, t)
+#   var v = vec.zero3()
+#   v += q                                    # += -= *= /= as the operators give
+#
+# V2's functions end in 2d (dot2d, length2d, dist2d, lerp2d, unit2d, cross2d), and perp turns one a
+# quarter turn. Methods are found through the type, so p.dot(q) works with only `import vec`.
+# unit() of a zero vector is the zero vector.
+
+type V3:
+  x, y, z: Float
+
+type V2:
+  x, y: Float
+
+fn zero3() -> V3: return V3(0.0, 0.0, 0.0)
+fn zero2() -> V2: return V2(0.0, 0.0)
+
+fn +(a: V3, b: V3) -> V3: return V3(a.x + b.x, a.y + b.y, a.z + b.z)
+fn -(a: V3, b: V3) -> V3: return V3(a.x - b.x, a.y - b.y, a.z - b.z)
+fn -(a: V3) -> V3: return V3(-a.x, -a.y, -a.z)
+fn *(a: V3, s: Float) -> V3: return V3(a.x * s, a.y * s, a.z * s)
+fn *(s: Float, a: V3) -> V3: return V3(a.x * s, a.y * s, a.z * s)
+fn /(a: V3, s: Float) -> V3: return V3(a.x / s, a.y / s, a.z / s)
+
+fn +(a: V2, b: V2) -> V2: return V2(a.x + b.x, a.y + b.y)
+fn -(a: V2, b: V2) -> V2: return V2(a.x - b.x, a.y - b.y)
+fn -(a: V2) -> V2: return V2(-a.x, -a.y)
+fn *(a: V2, s: Float) -> V2: return V2(a.x * s, a.y * s)
+fn *(s: Float, a: V2) -> V2: return V2(a.x * s, a.y * s)
+fn /(a: V2, s: Float) -> V2: return V2(a.x / s, a.y / s)
+
+fn dot(a: V3, b: V3) -> Float: return a.x * b.x + a.y * b.y + a.z * b.z
+fn cross(a: V3, b: V3) -> V3: return V3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+fn length_sq(a: V3) -> Float: return a.x * a.x + a.y * a.y + a.z * a.z
+fn length(a: V3) -> Float: return sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+fn dist(a: V3, b: V3) -> Float: return length(a - b)
+fn lerp(a: V3, b: V3, t: Float) -> V3: return V3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t)
+# each component multiplied (a color times a color)
+fn mul(a: V3, b: V3) -> V3: return V3(a.x * b.x, a.y * b.y, a.z * b.z)
+fn vmin(a: V3, b: V3) -> V3: return V3(min(a.x, b.x), min(a.y, b.y), min(a.z, b.z))
+fn vmax(a: V3, b: V3) -> V3: return V3(max(a.x, b.x), max(a.y, b.y), max(a.z, b.z))
+
+fn unit(a: V3) -> V3:
+  let l = length(a)
+  if l == 0.0: return a
+  return V3(a.x / l, a.y / l, a.z / l)
+
+# a reflected off a surface with unit normal n
+fn reflect(a: V3, n: V3) -> V3: return a - n * (2.0 * dot(a, n))
+
+fn dot2d(a: V2, b: V2) -> Float: return a.x * b.x + a.y * b.y
+fn length2d(a: V2) -> Float: return sqrt(a.x * a.x + a.y * a.y)
+fn dist2d(a: V2, b: V2) -> Float: return length2d(a - b)
+fn lerp2d(a: V2, b: V2, t: Float) -> V2: return V2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+# a quarter turn counterclockwise
+fn perp(a: V2) -> V2: return V2(-a.y, a.x)
+# the z of the 3D cross product: positive when b is counterclockwise from a
+fn cross2d(a: V2, b: V2) -> Float: return a.x * b.y - a.y * b.x
+
+fn unit2d(a: V2) -> V2:
+  let l = length2d(a)
+  if l == 0.0: return a
+  return V2(a.x / l, a.y / l)

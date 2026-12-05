@@ -18,13 +18,13 @@ const GLASS = 2
 type V:
   x, y, z: Float
 
-fn add(a: V, b: V) -> V:
+fn +(a: V, b: V) -> V:
   return V(a.x + b.x, a.y + b.y, a.z + b.z)
 
-fn sub(a: V, b: V) -> V:
+fn -(a: V, b: V) -> V:
   return V(a.x - b.x, a.y - b.y, a.z - b.z)
 
-fn scale(a: V, s: Float) -> V:
+fn *(a: V, s: Float) -> V:
   return V(a.x * s, a.y * s, a.z * s)
 
 fn mul(a: V, b: V) -> V:
@@ -38,7 +38,7 @@ fn norm2(a: V) -> Float:
   return a.x * a.x + a.y * a.y + a.z * a.z
 
 fn unit(a: V) -> V:
-  return scale(a, 1.0 / sqrt(norm2(a)))
+  return a * (1.0 / sqrt(norm2(a)))
 
 # a sphere's shape, kept apart from its look: the loops that test every sphere read only this
 type Ball:
@@ -138,7 +138,7 @@ fn bounce(n: V, var s: Int) -> V:
   let q = n.x * n.y * p
   let t1 = V(1.0 + sign * n.x * n.x * p, sign * q, -sign * n.x)
   let t2 = V(q, sign + n.y * n.y * p, -n.y)
-  return add(add(scale(t1, a), scale(t2, b)), scale(n, h))
+  return t1 * a + t2 * b + n * h
 
 fn radiance(ss: [Ball], looks: [Look], o0: V, d0: V, var s: Int) -> V:
   var o = o0
@@ -184,13 +184,13 @@ fn radiance(ss: [Ball], looks: [Look], o0: V, d0: V, var s: Int) -> V:
     var mat = 0
     var p = o
     if k >= 0:
-      p = add(o, scale(d, ts))
-      n = scale(V(p.x - ss[k].cx, p.y - ss[k].cy, p.z - ss[k].cz), 1.0 / sqrt(ss[k].r2))
+      p = o + d * ts
+      n = V(p.x - ss[k].cx, p.y - ss[k].cy, p.z - ss[k].cz) * (1.0 / sqrt(ss[k].r2))
       alb = V(looks[k].cr, looks[k].cg, looks[k].cb)
       mat = looks[k].mat
     else:
       if wall == 5: break
-      p = add(o, scale(d, tw))
+      p = o + d * tw
       if wall == 0:
         n = V(-1.0, 0.0, 0.0)
         alb = V(0.25, 0.75, 0.25)
@@ -200,30 +200,30 @@ fn radiance(ss: [Ball], looks: [Look], o0: V, d0: V, var s: Int) -> V:
       elif wall == 2:
         n = V(0.0, -1.0, 0.0)
         if p.x > LX0 and p.x < LX0 + LW and p.z > LZ0 and p.z < LZ0 + LW:
-          if specular: col = add(col, scale(thr, LE))
+          if specular: col += thr * LE
           break
       elif wall == 3:
         n = V(0.0, 1.0, 0.0)
       else:
         n = V(0.0, 0.0, 1.0)
     if mat == 0:
-      if dot(n, d) > 0.0: n = scale(n, -1.0)
+      if dot(n, d) > 0.0: n = n * -1.0
       # the light, sampled directly
       let l = V(LX0 + rnd(&s) * LW, 1.0, LZ0 + rnd(&s) * LW)
-      let w = sub(l, p)
+      let w = l - p
       let dist2 = norm2(w)
       let dist = sqrt(dist2)
-      let wn = scale(w, 1.0 / dist)
+      let wn = w * (1.0 / dist)
       let cs = dot(n, wn)
       let cl = wn.y
       if cs > 0.0 and cl > 0.0 and not blocked(ss, p, wn, dist):
         let g = LE * cs * cl * (LW * LW) / (PI * dist2)
-        col = add(col, scale(mul(thr, alb), g))
+        col += mul(thr, alb) * g
       thr = mul(thr, alb)
       d = bounce(n, &s)
       specular = false
     elif mat == MIRROR:
-      d = sub(d, scale(n, 2.0 * dot(n, d)))
+      d = d - n * (2.0 * dot(n, d))
       thr = mul(thr, alb)
       specular = true
     else:
@@ -231,15 +231,15 @@ fn radiance(ss: [Ball], looks: [Look], o0: V, d0: V, var s: Int) -> V:
       var nl = n
       var eta = 1.0 / 1.5
       if not into:
-        nl = scale(n, -1.0)
+        nl = n * -1.0
         eta = 1.5
       let ddn = dot(d, nl)
       let cos2t = 1.0 - eta * eta * (1.0 - ddn * ddn)
-      let refl = sub(d, scale(nl, 2.0 * ddn))
+      let refl = d - nl * (2.0 * ddn)
       if cos2t < 0.0:
         d = refl
       else:
-        let tdir = unit(sub(scale(d, eta), scale(nl, ddn * eta + sqrt(cos2t))))
+        let tdir = unit(d * eta - nl * (ddn * eta + sqrt(cos2t)))
         var c = 1.0 + ddn
         if not into: c = 1.0 - dot(tdir, n)
         let r0 = 0.04
@@ -247,17 +247,17 @@ fn radiance(ss: [Ball], looks: [Look], o0: V, d0: V, var s: Int) -> V:
         let pr = 0.25 + 0.5 * re
         if rnd(&s) < pr:
           d = refl
-          thr = scale(thr, re / pr)
+          thr = thr * (re / pr)
         else:
           d = tdir
-          thr = scale(thr, (1.0 - re) / (1.0 - pr))
+          thr = thr * ((1.0 - re) / (1.0 - pr))
       thr = mul(thr, alb)
       specular = true
     o = p
     if depth >= 3:
       let q = min(max(thr.x, max(thr.y, thr.z)), 0.95)
       if rnd(&s) >= q: break
-      thr = scale(thr, 1.0 / q)
+      thr = thr * (1.0 / q)
   return col
 
 fn tone(v: Float) -> Byte:
@@ -286,9 +286,9 @@ fn main():
         let d = unit(V(u * fov, v * fov, -1.0))
         # start where the ray enters the box's open side (z = 0); outside it, the pixel is black
         let t = -eye.z / d.z
-        let o = add(eye, scale(d, t))
+        let o = eye + d * t
         if o.x > 0.0 and o.x < 1.0 and o.y > 0.0 and o.y < 1.0:
-          acc = add(acc, radiance(ss, looks, o, d, &s))
+          acc += radiance(ss, looks, o, d, &s)
       let inv = 1.0 / float(spp)
       rows[y][x * 3] = tone(acc.x * inv)
       rows[y][x * 3 + 1] = tone(acc.y * inv)

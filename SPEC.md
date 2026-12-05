@@ -1778,6 +1778,20 @@ let next = heap.pop(&q, first)          # removes and returns it (stops the prog
 heap.heapify(&xs, first)                # a list made into a heap in place
 ```
 
+**`vec`**: 2D and 3D vectors of Floats (`V2`, `V3`) with operators (Operators, above).
+
+```
+import vec
+from vec import V3
+let q = p + V3(0.0, 1.0, 0.0) * 2.0      # + - between vectors, * and / by a Float, Float * V3, -p
+v += q                                    # += -= *= /=
+p.dot(q)                                  # p.cross(q), p.length(), p.length_sq(), p.unit(), p.dist(q)
+p.lerp(q, 0.5)                            # p.mul(q) (each component), p.vmin(q), p.vmax(q), d.reflect(n)
+```
+
+V2's functions end in `2d` (`dot2d`, `length2d`, `dist2d`, `lerp2d`, `unit2d`, `cross2d`), and
+`a.perp()` turns one a quarter turn. `unit()` of a zero vector is the zero vector.
+
 **`data`** (a prototype): operations that say the result wanted, each choosing its algorithm from
 the rows it's given (a dense array for keys in a small range, one hash table for few keys, a
 radix-partitioned hash for many scattered ones; a heap or a sampled threshold for top-k).

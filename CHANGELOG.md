@@ -7629,6 +7629,11 @@ Attack rounds:
 
 Tests: `tests/targeted/1715` to `1726`, `tests/modules/64_opfn_across`.
 
+**`std/vec`** gives `V2` and `V3` with operators and the usual geometry (test 1727).
+`examples/render.vu`, the path tracer, now writes its vector math with operators
+(`t1 * a + t2 * b + n * h` for `add(add(scale(t1, a), scale(t2, b)), scale(n, h))`): the same image
+bytes, and 49.19 G instructions and 0.47 s for a 384² image at 64 paths, before and after.
+
 **The purity scan once a compile.** A profile of `vuc check vuc.vu` (Instruments, 20 runs) put 7.9% of
 its samples in `pure_one`: the walk over every function that finds what it calls and why it isn't
 pure ran three times a compile, from `autopar_info`, from `pure_why` called by `autopar_info`, and
