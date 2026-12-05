@@ -3215,16 +3215,23 @@ static void vu_par_run_auto_ck(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t c
    written does that, in order, from its start. */
 VU_G __thread bool vu_red_failed;
 typedef struct { vu_par_fn fn; void *ctx; int failed; } vu_rt_job;
+/* (searches' and sums' chunks, and the loop as written that a search runs from its first hit: the
+   searches and sums under them run as written, vu_red_nch) */
+VU_G __thread int vu_red_deep;
+static inline int vu_red_enter(void) { return vu_red_deep++; }
+static inline void vu_red_leave(int *was) { vu_red_deep = *was; }
 static void vu_rt_one(void *p, uint64_t c0, uint64_t c1) {
     vu_rt_job *j = (vu_rt_job *)p;
     if (__atomic_load_n(&j->failed, __ATOMIC_ACQUIRE)) return;
     sigjmp_buf jb;
     sigjmp_buf *prev = vu_ap_jmp;
+    int deep = vu_red_deep;
 #if defined(VU_TRACE)
     vu_frame *top = vu_top;
 #endif
     if (sigsetjmp(jb, 0)) {
         vu_ap_jmp = prev;
+        vu_red_deep = deep;
 #if defined(VU_TRACE)
         vu_top = top;
 #endif
@@ -3233,7 +3240,9 @@ static void vu_rt_one(void *p, uint64_t c0, uint64_t c1) {
         return;
     }
     vu_ap_jmp = &jb;
+    vu_red_deep = deep + 1;
     j->fn(j->ctx, c0, c1);
+    vu_red_deep = deep;
     vu_ap_jmp = prev;
 }
 static void vu_par_run_try(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
@@ -3257,7 +3266,7 @@ static int64_t vu_red_nch(int64_t a, int64_t b) {
 #ifndef __wasi__
     lib = vu_lib_jmp != NULL;
 #endif
-    if (n == 1 || vu_par_inside || lib || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) return 1;
+    if (n == 1 || vu_par_inside || vu_red_deep || lib || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) return 1;
     uint64_t s = (uint64_t)b - (uint64_t)a, c = (uint64_t)n * 16;
     return (int64_t)(s < c ? s : c);
 }

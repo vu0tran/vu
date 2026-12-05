@@ -904,6 +904,12 @@ fn s_parfind(var g: G, n: Node) -> Bool:
   close(&g)
   return div
 
+fn fn_calls(e: Node, f: Str) -> Bool:
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == f: return true
+  for k in e.kids:
+    if fn_calls(k, f): return true
+  return false
+
 fn pf_why(var g: G, n: Node) -> Str:
   if n.v != "": return n.v + ""
   if n.kids.len < 3: return "?"
@@ -918,6 +924,8 @@ fn pf_why(var g: G, n: Node) -> Str:
   var body = copy_node(lp.kids[lp.kids.len - 1])
   if n.ival < 0 or n.ival >= body.kids.len: return "?"
   body.kids[n.ival].kids[1].kids = []
+  # (a search that calls the function it's in: its first hit would run twice at every level)
+  if g.fn_now != "" and fn_calls(body, g.fn_now): return "it calls " + g.fn_now + ", the function it's in"
   var decls: {Str: Bool} = {}
   unord_decls(body, &decls)
   decls[lp.name] = true

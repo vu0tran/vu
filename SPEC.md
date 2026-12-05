@@ -1436,7 +1436,9 @@ Float sums keep their order: write `unordered for` to let them be split.
 parallel map's, has one `if COND:` at its top (no `elif`, `else` or binding) whose block ends in
 `break` or `return`. Its chunks look for their first pass with `COND` true, each stopping as soon as
 an earlier chunk has found one; then the loop as written runs from the first pass found, so the if's
-block, which may change anything, runs exactly as in order. When a chunk panics the loop runs as
+block, which may change anything, runs exactly as in order. Not a search that calls the function it's
+in (its first hit's pass would run twice at every level); searches and sums inside another search's
+chunks, or inside the pass it runs again, run as written. When a chunk panics the loop runs as
 written from its start, so a panic before the first hit stops the program as in order and one after
 it never happens.
 

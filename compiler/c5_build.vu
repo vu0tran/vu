@@ -319,6 +319,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.fails = g.fns[name].fails
   g.ret = ret + ""
   g.is_main = name == "main" and not g.fns[name].fails
+  g.fn_now = name + ""
   if g.fns[name].fails: g.rett = res_of(g, name, ret)
   else: g.rett = ret + ""
   var cps: [Str] = []

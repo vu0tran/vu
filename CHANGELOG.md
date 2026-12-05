@@ -7807,6 +7807,19 @@ the one in order. 400,000 passes of a 200-step function: a hit at pass 320,000 i
   (the index is built as the searches go; the outer loop's copy without one still gets the parallel
   search).
 
+- Round 7b (`run_selfhost.sh`, whose stage 1 is the compiler built with the parallel forms): stage 1
+  never finished building stage 2 (67 minutes, spinning in `rgn_reads`). `rgn_reads` is a search
+  that calls itself (`for k in e.kids: if not rgn_reads(..): return false`), and the runtime runs chunk
+  0, and the chunks it keeps in place, on the caller's thread without `vu_par_inside`: so the searches
+  under chunk 0 went to chunks of their own, and each level ran its first hit's pass twice (once in a
+  chunk, once in the loop as written), 2^depth. Fixed three ways: `vu_red_deep`, one more inside a
+  search's or sum's chunks (`vu_rt_one`, put back after a caught panic) and to the end of the block
+  after `parfind__deep()`, the statement before the loop as written from the first hit, makes the
+  searches and sums under them run as written (`vu_red_nch` gives 1); a search that calls the
+  function it's in stays on one thread; and through another function (1758: f calls g, which calls f
+  in a search) the work stays bounded (a tree of 2 million nodes: 0.024 s, 0.028 s on one thread).
+  Stage 1 then builds stage 2 in 42 s.
+
 **Parallel recursion without a tree** (`fj_find`, `fj_stmt_s`, `fj_begin` in c4_stmt.vu). A pure
 function whose parameters are all Ints, Floats and Bools gets a fork-join site at two statements in a
 row `n += f(a...)`, as a tree's function does at its two links. The second call's arguments may also

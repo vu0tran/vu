@@ -2380,6 +2380,7 @@ fn parred_wrap(var p: Parser, own node: Node, accs: [Str], kinds: [Str]) -> Node
 #            parfind__hit(PB, C))
 #       if OK: OK = parred__ok()
 #       if OK: ST = HI; for D in 0..NCH: if PH[D] < HI: ST = PH[D]; break
+#     parfind__deep()            (searches and sums inside what follows as written)
 #     <the loop as written over ST..HI>
 fn pf_find_at(node: Node) -> Int:
   let isr = node.k == "range"
@@ -2518,7 +2519,12 @@ fn parfind_wrap(var p: Parser, own node: Node, fi: Int) -> Node:
   gb.kids.push(fin)
   go.kids.push(gb)
   outer.push(go)
-  # (the loop as written from ST: its body the same nodes, as the loop as written's)
+  # (the loop as written from ST: its body the same nodes, as the loop as written's; with searches and
+  # sums inside it as written to the end of the block, vu_red_deep, so that one in the pass it runs
+  # again doesn't run its own first hit again)
+  var dp = anode("exprstmt", line)
+  dp.kids.push(pm_call("parfind__deep", [], line))
+  outer.push(dp)
   outer.push(pm_loop(node, an(st, line), an(hi, line), copy_node(body)))
   var par = anode("block", line)
   move_nodes(&outer, &par.kids)

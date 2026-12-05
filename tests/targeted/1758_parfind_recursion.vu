@@ -1,0 +1,34 @@
+# attack: searches in tree predicates: one that calls itself (kept on one thread: its first hit would run twice at every level) and one through another function (a search: those inside its chunks and inside the pass it runs again run as written, so the work stays bounded)
+# expect: output 22
+type T:
+  v: Int
+  kids: [T]
+
+fn build(d: Int, w: Int, s: Int) -> T:
+  var t = T(s % 1000, [])
+  if d > 0:
+    for i in 0..w: t.kids.push(build(d - 1, w, s * 7 + i))
+  return t
+
+fn ok_kid(t: T, lim: Int) -> Bool:
+  return all_ok(t, lim)
+
+fn all_ok(t: T, lim: Int) -> Bool:
+  if t.v > lim: return false
+  for k in t.kids:
+    if not ok_kid(k, lim): return false
+  return true
+
+fn direct(t: T, lim: Int) -> Bool:
+  if t.v > lim: return false
+  for k in t.kids:
+    if not direct(k, lim): return false
+  return true
+
+fn main():
+  let t = build(9, 5, 1)
+  var c = 0
+  for lim in [998, 999, 1000]:
+    if all_ok(t, lim): c += 1
+    if direct(t, lim): c += 10
+  print("{c}")
