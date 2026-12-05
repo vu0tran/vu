@@ -3250,6 +3250,29 @@ static void vu_par_run_try(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
     vu_par_run_auto(vu_rt_one, &j, cnt, top);
     if (__atomic_load_n(&j.failed, __ATOMIC_ACQUIRE)) vu_red_failed = true;
 }
+/* a pipeline's calls (s_parpipe): chunk 0 here, timed; when the rest wouldn't take VU_AP_WAKE, or a
+   chunk panics, it gives up (vu_red_failed: the loop as written, which makes the calls itself) */
+typedef struct { vu_par_fn fn; void *ctx; } vu_sh_job;
+static void vu_sh_one(void *p, uint64_t a, uint64_t b) { vu_sh_job *s = (vu_sh_job *)p; s->fn(s->ctx, a + 1, b + 1); }
+/* a pipeline's passes, set just before its chunks run (parpipe__passes); the nanoseconds a pass's call
+   must take for the pipeline to pay */
+VU_G __thread int64_t vu_pipe_n;
+#define VU_PIPE_MIN 15
+static void vu_par_run_pipe(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
+    vu_rt_job j = {fn, ctx, 0};
+    uint64_t np = vu_pipe_n > 0 ? (uint64_t)vu_pipe_n : cnt;
+    uint64_t t0 = vu_ap_now();
+    vu_rt_one(&j, 0, 1);
+    uint64_t dt = vu_ap_now() - t0;
+    /* chunk 0 has about np / cnt passes: under VU_PIPE_MIN a pass, storing each result and reading it
+       back in the loop costs about what running the calls on other threads saves */
+    bool cheap = (unsigned __int128)dt * cnt < (unsigned __int128)np * VU_PIPE_MIN;
+    if (__atomic_load_n(&j.failed, __ATOMIC_ACQUIRE) || cnt < 2 || cheap || dt * (cnt - 1) < (uint64_t)VU_AP_WAKE) { vu_red_failed = true; return; }
+    vu_sh_job sh = {fn, ctx};
+    vu_rt_job j2 = {vu_sh_one, &sh, 0};
+    vu_par_run_auto(vu_rt_one, &j2, cnt - 1, top);
+    if (__atomic_load_n(&j2.failed, __ATOMIC_ACQUIRE)) vu_red_failed = true;
+}
 /* an element loop that reads what it writes (s_parelem): chunks of ck passes, a panic caught and noted */
 static void vu_par_run_try_ck(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top) {
     if (ck < 1) ck = 1;

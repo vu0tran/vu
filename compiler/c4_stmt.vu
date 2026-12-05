@@ -119,7 +119,7 @@ fn bits_reads(e: Node, name: Str, in_par: Bool) -> Bool:
   if e.k == "lambda" or e.k == "fnstmt": return not mentions(e, name)
   if e.k == "range" and e.is_par: return not mentions(e, name)
   # (a loop with a parallel form beside it, parelem_wrap and parred_wrap: as written, as for nl_uses)
-  if e.k == "if" and e.op == "parmap" and (e.name2 == "elem" or e.name2 == "red" or e.name2 == "find") and e.kids.len == 3:
+  if e.k == "if" and e.op == "parmap" and (e.name2 == "elem" or e.name2 == "red" or e.name2 == "find" or e.name2 == "pipe") and e.kids.len == 3:
     if e.name2 == "elem" and has_str(e.names, name): return false
     return bits_reads(e.kids[1], name, in_par)
   if (e.k == "let" or (e.k == "if" and e.flag2)) and e.name == name: return false
@@ -159,7 +159,7 @@ fn nl_uses(g: G, e: Node, name: Str) -> Bool:
   # (a loop with a parallel form beside it, parelem_wrap and parred_wrap: as written. The parallel
   # form is picked only when no list it reads is kept narrow, alone_why; a list it writes at its
   # counter isn't kept narrow, so that it can be)
-  if e.k == "if" and e.op == "parmap" and (e.name2 == "elem" or e.name2 == "red" or e.name2 == "find") and e.kids.len == 3:
+  if e.k == "if" and e.op == "parmap" and (e.name2 == "elem" or e.name2 == "red" or e.name2 == "find" or e.name2 == "pipe") and e.kids.len == 3:
     if e.name2 == "elem" and has_str(e.names, name): return false
     return nl_uses(g, e.kids[1], name)
   if (e.k == "let" or (e.k == "if" and e.flag2)) and e.name == name: return false
@@ -816,6 +816,7 @@ fn s_parmap(var g: G, n: Node) -> Bool:
   if n.name2 == "elem": return s_parelem(&g, n)
   if n.name2 == "red": return s_parred(&g, n)
   if n.name2 == "find": return s_parfind(&g, n)
+  if n.name2 == "pipe": return s_parpipe(&g, n)
   var why = pm_why(&g, n)
   if n.id in g.pm_prev and why == "" and not g.pm_prev[n.id]: why = "?"
   g.pm_pick[n.id] = why == ""
@@ -904,6 +905,81 @@ fn s_parfind(var g: G, n: Node) -> Bool:
   close(&g)
   return div
 
+# ---- pipelines (parpipe_wrap in c1_front.vu): the loop as written, or a pure call of each pass
+# (n.v: its node's id) computed first for every pass in chunks, then the loop with its results, in
+# order; the loop as written when a chunk panicked or the first showed the rest wouldn't pay.
+fn s_parpipe(var g: G, n: Node) -> Bool:
+  var why = pp_why(&g, n)
+  if n.id in g.pm_prev and why == "" and not g.pm_prev[n.id]: why = "?"
+  g.pm_pick[n.id] = why == ""
+  if why != "": return stmts(&g, n.kids[1])
+  pm_note(&g, n.line, "a pipeline: " + n.name + "() for every pass first, in chunks on the pool when the first shows the rest would take over 0.2 ms, then the loop in order with the results")
+  var blk = synth_node(&g, "block", n.line)
+  for st in n.kids[2].kids: blk.kids.push(copy_node(st))
+  var nk = synth_node(&g, "if", n.line)
+  var nt = synth_node(&g, "un", n.line)
+  nt.op = "not"
+  var okn = synth_node(&g, "name", n.line)
+  okn.name = n.kids[2].kids[3].name + ""
+  nt.kids.push(okn)
+  nk.kids.push(nt)
+  nk.kids.push(copy_node(n.kids[1]))
+  blk.kids.push(nk)
+  open(&g, "{{")
+  let div = block(&g, blk, false)
+  close(&g)
+  return div
+
+fn pp_why(var g: G, n: Node) -> Str:
+  if n.kids.len < 3 or n.ret == "": return "?"
+  if g.par_on: return "inside a par loop"
+  if g.par_omp: return "par loops are OpenMP's here"
+  if g.pm_off: return "VU_PARMAP=off"
+  let lp = n.kids[1].kids[0]
+  if lp.k == "each":
+    let t = probe_type(&g, lp.kids[0])
+    if tkind(g, t) != "list": return "it doesn't go through a list"
+  # (the call, as the chunks make it: what they push onto their own list)
+  var es: [Node] = []
+  pp_pushed(n.kids[2], &es)
+  if es.len != 1: return "?"
+  # (a call that can fail: its error is handled where it's made, which the results list can't carry)
+  if es[0].k == "call" and es[0].kids.len > 0 and es[0].kids[0].k == "name":
+    let fnm = es[0].kids[0].name + ""
+    if (fnm in g.fns and g.fns[fnm].fails) or (fnm in g.gfn_nodes and g.gfn_nodes[fnm].flag): return fnm + "() can fail"
+  # (a generic function whose result's type its arguments don't decide: the results list, typed
+  # outside the loop, has nothing to decide it)
+  if es[0].k == "call" and es[0].kids.len > 0 and es[0].kids[0].k == "name" and es[0].kids[0].name in g.gfn_nodes:
+    let it = g.gfn_nodes[es[0].kids[0].name]
+    for tp in it.names:
+      var seen = false
+      for pn in it.kids[0].kids:
+        if ty_word(pn.ty, tp): seen = true
+      if not seen: return "the type of what " + es[0].kids[0].name + "() gives comes from where it's used"
+  var decls: {Str: Bool} = {}
+  decls[lp.name] = true
+  let w = ap_walk(g, es[0], decls)
+  if w != "": return w
+  return alone_why(&g, lp)
+
+# Whether type text t has the word w in it (T in [T] or {Str: T}, not in Tree)
+fn ty_word(t: Str, w: Str) -> Bool:
+  var i = 0
+  while i < t.len:
+    if is_name_start(t[i]) or is_digit(t[i]):
+      var j = i
+      while j < t.len and (is_name_start(t[j]) or is_digit(t[j])): j += 1
+      if t[i..j] == w: return true
+      i = j
+    else: i += 1
+  return false
+
+fn pp_pushed(e: Node, var out: [Node]):
+  if e.k == "call" and e.kids.len == 2 and e.kids[0].k == "field" and e.kids[0].name == "push" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name.startswith("parpipe__Q"):
+    out.push(copy_node(e.kids[1].kids[0]))
+    return
+  for k in e.kids: pp_pushed(k, &out)
+
 fn fn_calls(e: Node, f: Str) -> Bool:
   if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == f: return true
   for k in e.kids:
@@ -934,13 +1010,18 @@ fn pf_why(var g: G, n: Node) -> Str:
   if w == "": return alone_why(&g, lp)
   return w
 
+# The loop as written of a wrapper's loop as written: itself, or a pipeline's (a sum's loop is one)
+fn pm_loop_of(lp: Node) -> Node:
+  if lp.k == "if" and lp.op == "parmap" and lp.kids.len > 1 and lp.kids[1].kids.len == 1: return pm_loop_of(lp.kids[1].kids[0])
+  return copy_node(lp)
+
 fn pr_why(var g: G, n: Node) -> Str:
   if n.v != "": return n.v + ""
   if n.kids.len < 3: return "?"
   if g.par_on: return "inside a par loop"
   if g.par_omp: return "par loops are OpenMP's here"
   if g.pm_off: return "VU_PARMAP=off"
-  let lp = n.kids[1].kids[0]
+  let lp = pm_loop_of(n.kids[1].kids[0])
   if lp.k == "each":
     let t = probe_type(&g, lp.kids[0])
     if tkind(g, t) != "list": return "it doesn't go through a list"
@@ -3051,6 +3132,10 @@ fn s_range(var g: G, n: Node) -> Bool:
       elif n.op == "try":
         # an Int reduction's chunks (s_parred): a panic caught and noted (vu_red_failed), never run again
         emit(&g, "vu_par_run_try(" + wf + "_t, " + av + ", " + cnt_of_par + ", VU_PAR_TOPP(" + top_of_par + "));")
+      elif n.op == "pipe":
+        # a pipeline's calls (s_parpipe): as "try", and given up after the first chunk when the rest
+        # wouldn't pay (vu_red_failed: the loop as written)
+        emit(&g, "vu_par_run_pipe(" + wf + "_t, " + av + ", " + cnt_of_par + ", VU_PAR_TOPP(" + top_of_par + "));")
       elif n.op == "auto":
         # a loop that writes elements at its counter (s_parelem): chunks of the par loop's size, on
         # the pool when they're worth it, a panic caught and the first failing chunk run again in order
@@ -7669,7 +7754,7 @@ fn lix_scan(g: G, e: Node, xs: Str, var u: LixUse):
   if u.bad: return
   let k = e.k
   # (a loop with a parallel form beside it: as written; alone_why keeps it so where it reads xs)
-  if k == "if" and e.op == "parmap" and (e.name2 == "elem" or e.name2 == "red" or e.name2 == "find") and e.kids.len == 3:
+  if k == "if" and e.op == "parmap" and (e.name2 == "elem" or e.name2 == "red" or e.name2 == "find" or e.name2 == "pipe") and e.kids.len == 3:
     lix_scan(g, e.kids[1], xs, &u)
     return
   if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or (k == "range" and e.is_par):

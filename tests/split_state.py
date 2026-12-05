@@ -59,6 +59,8 @@ def scan(cfile, incs):
     with open(hp, "w") as f:
         f.write(head[:at + 1] + "\n".join(fni) + "\n")
     cmd = ["clang", "-fsyntax-only", "-w", "-DVU_PART", "-Xclang", "-ast-dump", "-fno-color-diagnostics"]
+    # (as vu build does for a program with loops on threads: a tried copy may hold one, a search or a sum)
+    if "vu_par_run" in head: cmd.append("-DVU_PAR")
     for i in incs: cmd += ["-I", i]
     for extra in ("/opt/homebrew/include", "/opt/homebrew/opt/openssl@3/include"):
         if os.path.isdir(extra): cmd += ["-I", extra]

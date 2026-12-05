@@ -2057,7 +2057,7 @@ fn par_wrap(var p: Parser, own node: Node) -> Node:
   if fi >= 0: return parfind_wrap(&p, node, fi)
   if sc.outs.len > 0 and node.k == "range" and sc.accs.len == 0: return parelem_wrap(&p, node, sc.outs)
   if sc.accs.len > 0 and sc.outs.len == 0 and not has_str(sc.kinds, "?"): return parred_wrap(&p, node, sc.accs, sc.kinds)
-  return node
+  return parpipe_wrap(&p, node)
 
 # for var x in xs: B, with xs a variable, is the element loop for I in 0..xs.len: B with x written
 # xs[I] (the same element, which nothing else in B can reach): its parallel form is that loop's, and the
@@ -2355,7 +2355,8 @@ fn parred_wrap(var p: Parser, own node: Node, accs: [Str], kinds: [Str]) -> Node
   tc.flag = true
   w.kids.push(tc)
   var fb = new_node(&p, "block", line)
-  fb.kids.push(node)
+  # (the loop as written: a pipeline when it is one, for a sum the checker refuses, a Float's)
+  fb.kids.push(parpipe_wrap(&p, node))
   w.kids.push(fb)
   w.kids.push(par)
   # (each accumulator's kind, for the checker: "+", "max" or "min")
@@ -2533,6 +2534,242 @@ fn parfind_wrap(var p: Parser, own node: Node, fi: Int) -> Node:
   w.op = "parmap"
   w.name2 = "find"
   w.ival = fi
+  w.v = ""
+  var tc = new_node(&p, "bool", line)
+  tc.flag = true
+  w.kids.push(tc)
+  var fb = new_node(&p, "block", line)
+  fb.kids.push(node)
+  w.kids.push(fb)
+  w.kids.push(par)
+  return w
+
+# ---- pipelines: a loop (no break, return, ? or nested function) one of whose statements, at its top,
+# calls a function f with arguments that read the loop's variable and otherwise only names the loop
+# neither declares nor changes, the call made on every pass (not under an if, a loop, an if
+# expression, the right of and/or, or else). The checker takes it when the call is pure (ap_walk):
+#   if true:                     (op "parmap", name2 "pipe", name: f)
+#     <the loop as written>
+#   else:
+#     let LO = a, HI = b; let NCH = parred__nch(LO, HI); var OK = NCH > 1; var V = parpipe__empty(E)
+#     if OK:
+#       var PS = parmap__parts(V, NCH)
+#       par for C in 0..NCH (op "pipe"): Q = []; for i in C's passes: Q.push(E); PS[C] = Q
+#       if OK: OK = parred__ok()
+#       if OK: parpipe__join(V, PS)
+#     if OK: <the loop with E as V[its pass's index]>
+#     (then, s_parpipe: if not OK: <the loop as written>)
+fn pp_exits(e: Node) -> Bool:
+  let k = e.k
+  if k == "break" or k == "return" or k == "fail" or k == "try" or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or (k == "orelse" and e.flag): return true
+  if k == "if" and e.op == "parmap": return pp_exits(e.kids[1])
+  for x in e.kids:
+    if pp_exits(x): return true
+  return false
+
+# The names e changes (assignment targets, & arguments, receivers of method calls, loops and matches
+# with var), into out
+fn pp_written(e: Node, var out: {Str: Bool}):
+  if e.k == "assign" and e.kids.len > 0: out[ap_root(e.kids[0])] = true
+  if e.k == "ref" and e.kids.len > 0: out[ap_root(e.kids[0])] = true
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len > 0: out[ap_root(e.kids[0].kids[0])] = true
+  if (e.k == "each" or e.k == "match" or (e.k == "if" and e.flag2)) and e.flag and e.kids.len > 0: out[ap_root(e.kids[0])] = true
+  for x in e.kids: pp_written(x, &out)
+
+fn pp_args_ok(e: Node, lv: Str, bad: {Str: Bool}) -> Bool:
+  if e.k == "name": return e.name == lv or not (e.name in bad)
+  if e.k == "lambda" or e.k == "fnstmt": return false
+  for x in e.kids:
+    if not pp_args_ok(x, lv, bad): return false
+  return true
+
+# The first call made on every pass in expression e: its id, else 0
+fn pp_call(e: Node, lv: Str, bad: {Str: Bool}) -> Int:
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "ifx" or e.k == "orelse": return 0
+  if e.k == "bin" and (e.op == "and" or e.op == "or"): return pp_call(e.kids[0], lv, bad)
+  if e.k == "call" and e.kids.len > 1 and e.kids[0].k == "name" and not is_builtin(e.kids[0].name) and not e.kids[0].name.startswith("par"):
+    var ok = true
+    var mention = false
+    for j in 1..e.kids.len:
+      let a = e.kids[j]
+      if a.name != "" or a.flag or a.kids.len != 1 or not pp_args_ok(a.kids[0], lv, bad): ok = false
+      elif names_node(a.kids[0], lv): mention = true
+    if ok and mention: return e.id
+  for x in e.kids:
+    let r = pp_call(x, lv, bad)
+    if r != 0: return r
+  return 0
+
+# The call to compute ahead in body (a statement at its top: the condition of an if, the subject of a
+# match, or any other statement but a loop): its id, else 0
+fn pp_pick(body: Node, lv: Str, bad: {Str: Bool}) -> Int:
+  for st in body.kids:
+    var r = 0
+    if st.k == "if" and st.op == "" and st.kids.len > 0: r = pp_call(st.kids[0], lv, bad)
+    elif st.k == "match" and st.kids.len > 0: r = pp_call(st.kids[0], lv, bad)
+    elif st.k != "range" and st.k != "each" and st.k != "while" and st.k != "if" and st.k != "block": r = pp_call(st, lv, bad)
+    if r != 0: return r
+    # (past a continue, a statement isn't run on every pass: its call would be made for passes that skip it)
+    if has_kind(st, "continue"): return 0
+  return 0
+
+fn pp_find(e: Node, id: Int) -> Node:
+  if e.id == id: return copy_node(e)
+  for x in e.kids:
+    let r = pp_find(x, id)
+    if r.k != "": return r
+  return blank_node()
+
+# A copy of e with new ids and the node with id `id` replaced by rep
+fn pp_copy(var p: Parser, e: Node, id: Int, rep: Node) -> Node:
+  if e.id == id: return pm_copy(&p, rep, [], [], false)
+  var kids: [Node] = []
+  for x in e.kids: kids.push(pp_copy(&p, x, id, rep))
+  p.nid += 1
+  return Node(e.k + "", e.line, p.nid, e.name + "", e.name2 + "", e.op + "", e.v + "", e.ty + "", e.ret + "", e.ival, e.prec, e.big, e.flag, e.flag2, e.elif_, e.is_par, kids, copy_strs(e.names))
+
+# A copy of e with new ids and every name nm replaced by rep
+fn pp_subst(var p: Parser, e: Node, nm: Str, rep: Node) -> Node:
+  if e.k == "name" and e.name == nm: return pm_copy(&p, rep, [], [], false)
+  var kids: [Node] = []
+  for x in e.kids: kids.push(pp_subst(&p, x, nm, rep))
+  p.nid += 1
+  return Node(e.k + "", e.line, p.nid, e.name + "", e.name2 + "", e.op + "", e.v + "", e.ty + "", e.ret + "", e.ival, e.prec, e.big, e.flag, e.flag2, e.elif_, e.is_par, kids, copy_strs(e.names))
+
+fn parpipe_wrap(var p: Parser, own node: Node) -> Node:
+  let isr = node.k == "range"
+  if isr and (node.flag or node.flag2 or not (pm_simple(node.kids[0]) and pm_simple(node.kids[1]))): return node
+  if not isr and (node.flag or node.name2 != "" or not pm_chain(node.kids[0])): return node
+  let body = copy_node(node.kids[node.kids.len - 1])
+  if pp_exits(body): return node
+  var bad: {Str: Bool} = {}
+  unord_decls(body, &bad)
+  pp_written(body, &bad)
+  if node.name in bad: return node
+  let eid = pp_pick(body, node.name, bad)
+  if eid == 0: return node
+  let e = pp_find(body, eid)
+  let line = node.line
+  let id = p.nid + 1
+  let lo = "parpipe__LO{id}"
+  let hi = "parpipe__HI{id}"
+  let nch = "parpipe__NCH{id}"
+  let ok = "parpipe__OK{id}"
+  let v = "parpipe__V{id}"
+  let ps = "parpipe__P{id}"
+  let c = "parpipe__C{id}"
+  let clo = "parpipe__CLO{id}"
+  let chi = "parpipe__CHI{id}"
+  let q = "parpipe__Q{id}"
+  let kk = "parpipe__K{id}"
+  var a0 = ai(0, line)
+  var b0 = blank_node()
+  if isr:
+    a0 = copy_node(node.kids[0])
+    b0 = copy_node(node.kids[1])
+  else:
+    b0 = anode("field", line)
+    b0.name = "len"
+    b0.kids.push(copy_node(node.kids[0]))
+  var outer: [Node] = []
+  outer.push(alet(lo, false, a0, line))
+  outer.push(alet(hi, false, b0, line))
+  outer.push(alet(nch, false, pm_call("parred__nch", [an(lo, line), an(hi, line)], line), line))
+  outer.push(alet(ok, true, ab(">", an(nch, line), ai(1, line), line), line))
+  # (V's type is the call's: typed outside the loop, with the loop's variable as LO or the list's first
+  # element, of the same type, since a generic function's type comes from its arguments)
+  var lvr = an(lo, line)
+  if not isr:
+    lvr = anode("index", line)
+    lvr.kids.push(copy_node(node.kids[0]))
+    lvr.kids.push(ai(0, line))
+  outer.push(alet(v, true, pm_call("parpipe__empty", [pp_subst(&p, e, node.name, lvr)], line), line))
+  var go = anode("if", line)
+  go.kids.push(an(ok, line))
+  var gb = anode("block", line)
+  gb.kids.push(alet(ps, true, pm_call("parmap__parts", [an(v, line), an(nch, line)], line), line))
+  # (the passes, for the pool's judge: a call too cheap a pass costs more stored and read back than it saves)
+  var pn = anode("exprstmt", line)
+  pn.kids.push(pm_call("parpipe__passes", [ab("-", an(hi, line), an(lo, line), line)], line))
+  gb.kids.push(pn)
+  var pl = anode("range", line)
+  pl.name = c
+  pl.is_par = true
+  pl.op = "pipe"
+  pl.kids.push(ai(0, line))
+  pl.kids.push(an(nch, line))
+  var pb = anode("block", line)
+  pb.kids.push(alet(clo, false, pm_call("parred__lo", [an(lo, line), an(hi, line), an(c, line), an(nch, line)], line), line))
+  pb.kids.push(alet(chi, false, pm_call("parred__lo", [an(lo, line), an(hi, line), ab("+", an(c, line), ai(1, line), line), an(nch, line)], line), line))
+  pb.kids.push(alet(q, true, pm_call("parmap__empty", [an(v, line)], line), line))
+  var cb = anode("block", line)
+  var pu = anode("exprstmt", line)
+  var pc = anode("call", line)
+  var pf = anode("field", line)
+  pf.name = "push"
+  pf.kids.push(an(q, line))
+  pc.kids.push(pf)
+  var pa = anode("arg", line)
+  pa.kids.push(pm_copy(&p, e, [], [], true))
+  pc.kids.push(pa)
+  pu.kids.push(pc)
+  cb.kids.push(pu)
+  pb.kids.push(pm_loop(node, an(clo, line), an(chi, line), cb))
+  pb.kids.push(aasg("=", aidx(ps, an(c, line), line), an(q, line), line))
+  pl.kids.push(pb)
+  gb.kids.push(pl)
+  var ck = anode("if", line)
+  ck.kids.push(an(ok, line))
+  var ckb = anode("block", line)
+  ckb.kids.push(aasg("=", an(ok, line), pm_call("parred__ok", [], line), line))
+  ck.kids.push(ckb)
+  gb.kids.push(ck)
+  var jn = anode("if", line)
+  jn.kids.push(an(ok, line))
+  var jb = anode("block", line)
+  var js = anode("exprstmt", line)
+  js.kids.push(pm_call("parpipe__join", [an(v, line), an(ps, line)], line))
+  jb.kids.push(js)
+  jn.kids.push(jb)
+  gb.kids.push(jn)
+  go.kids.push(gb)
+  outer.push(go)
+  # (the loop with the results: E as V[i - LO], or for a list V[K], K counted along, each moved out)
+  var fin = anode("if", line)
+  fin.kids.push(an(ok, line))
+  var fb2 = anode("block", line)
+  var ix = blank_node()
+  if isr: ix = ab("-", an(node.name, line), an(lo, line), line)
+  else:
+    fb2.kids.push(alet(kk, true, ai(-1, line), line))
+    ix = an(kk, line)
+  pr_ids(&p, &ix)
+  # (each result moved out of V by the one pass it's for, and V's buffer then freed without them)
+  let rep = pm_call("parpipe__take", [an(v, line), ix], line)
+  var nb = pp_copy(&p, body, eid, rep)
+  if not isr:
+    var ks = [aasg("+=", an(kk, line), ai(1, line), line)]
+    pr_ids(&p, &ks[0])
+    for x in nb.kids: ks.push(copy_node(x))
+    nb.kids = ks
+  if isr: fb2.kids.push(pm_loop(node, an(lo, line), an(hi, line), nb))
+  else:
+    var el = copy_node(node)
+    el.kids[el.kids.len - 1] = nb
+    fb2.kids.push(el)
+  var fg = anode("exprstmt", line)
+  fg.kids.push(pm_call("parpipe__forget", [an(v, line)], line))
+  fb2.kids.push(fg)
+  fin.kids.push(fb2)
+  outer.push(fin)
+  var par = anode("block", line)
+  move_nodes(&outer, &par.kids)
+  pr_ids(&p, &par)
+  var w = new_node(&p, "if", line)
+  w.op = "parmap"
+  w.name2 = "pipe"
+  w.name = e.kids[0].name + ""
+  w.ret = "pipe"
   w.v = ""
   var tc = new_node(&p, "bool", line)
   tc.flag = true

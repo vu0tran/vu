@@ -7842,6 +7842,33 @@ to 0.042 s; Fibonacci of 40: 0.402 s to 0.056 s, of 36: 0.059 s to 0.013 s, of 3
   and 1711 (the tree's sites, whose timed calls changed too) still pass. TSan clean. Found: the
   Fibonacci slowdown above, by measuring. My mistakes: `print` of an Int, an unsplit `$a` in zsh.
 
+**Pipelines** (`parpipe_wrap` in c1_front.vu, `s_parpipe` in c4_stmt.vu, `vu_par_run_pipe`). Any
+loop that the other forms don't take, but that makes a pure call on every pass whose arguments mention
+the loop variable and nothing the loop changes, gets its calls made first, for every pass, in chunks
+on the pool; then the loop runs as written, in order, with each pass's result moved in place of its
+call (`parpipe__take`; the results list's buffer is then freed without its elements). Folds, Float
+sums, loops that print, push or build maps keep everything but the call in order, so the result is
+the same bits. A sum's wrapper holds a pipeline as its loop as written, so a Float sum, which the
+reductions refuse, still gets one. A fold over 300,000 calls of a 150-step function: 0.22 s to
+0.028 s; a Float sum of the same calls: 0.215 s to 0.030 s. A call of a few nanoseconds made the loop
+slower (0.083 s to 0.11 s for 20 million passes: the results are stored and read back), so the first
+chunk also has to show 15 ns a pass (now 0.083 s both ways).
+
+- Round 9 (pipelines; 1759-1761): folds, Float sums, struct and Str results moved into lets, a
+  `continue` before the call, a call reading a list the loop changes, against Python; a panic on a
+  later chunk after prints (same output and message as built with `VU_PARMAP=off`); nested pipelines
+  inside a pipeline's call; TSan, ASan/UBSan and macOS `leaks` clean. Found: the results list lost
+  chunk 0's part (the parallel map's join skips part 0, which a map fills in place); a call's result
+  passed on to `push` was a move out of a list element, which the checker refused (1758's tree build
+  failed to compile), so results are now moved out one by one; a statement after `if ...: continue`
+  isn't run on every pass, so its call would be made for passes that skip it (a Collatz count of 0
+  would never end; found by reading, not run), and the scan now stops there; a generic call
+  (`pick(ws, h(i))`) failed to compile with "unknown name 'i'": the results list is typed outside
+  the loop and a generic's type comes from its arguments, so the loop variable is now LO there (or the
+  list's first element), and a generic whose result's type only its use decides
+  (`let xs: [Int] = none(i)`) is left in the loop; and the cheap-call slowdown above, by measuring. My
+  mistakes: `struct` for `type`, `+=` on a missing map key.
+
 **Looked at and left.** An Int loop writing a list (`ys[i] = (ys[i] * 3 + xs[i]) & mask`): Vu 0.356
 s for 409.6M elements, C without checks 0.159 s, C with the checks deferred into a flag 0.350 s, so a
 tried copy for list writes wouldn't help: ARM has no 64-bit vector multiply. Fork-join for any two

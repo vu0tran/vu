@@ -1399,7 +1399,7 @@ program whose lists of structs are kept as a list per field, where that rewrite 
 
 ### Parallel loops by themselves
 
-Three more kinds of plain loop run on the pool by themselves, with the result, and any panic, exactly
+Four more kinds of plain loop run on the pool by themselves, with the result, and any panic, exactly
 as in order:
 
 ```
@@ -1411,6 +1411,7 @@ for x in xs: total += cost(x)         # an Int sum or count (s += e, s -= e)
 for i in 0..n: best = max(best, score(i))   # an Int min or max
 for x in xs:                          # a search: one if that ends in break or return
   if matches(x, q): return x
+for i in 0..n: h = (h * 31 + f(i)) % m      # a pipeline: any loop, f(i) computed first for every i
 ```
 
 **Element loops.** The loop is `for i in a..b` (the ends as for a parallel map) or `for var x in xs`
@@ -1442,6 +1443,17 @@ chunks, or inside the pass it runs again, run as written. When a chunk panics th
 written from its start, so a panic before the first hit stops the program as in order and one after
 it never happens.
 
+**Pipelines.** Any other loop (`for i in a..b`, or `for x in xs` over a list, with no `break`,
+`return` or `try`) whose statements, before any one with a `continue` in it, make a call of a pure
+function on every pass, with arguments that mention the loop's variable and nothing the loop changes:
+in a statement, an if's condition or a match's subject (not after `and`/`or`, not in an if
+expression). The calls are made first, for every pass, in chunks; then the loop runs in order, as
+written, with each pass's result in place of its call. So a fold (`h = h * 31 + f(i)`), a Float sum,
+or a loop that prints or pushes gets its calls on the pool and keeps the rest in order. When a chunk
+panics, the loop runs as written from its start, and it stops as it would. A call that takes less
+than 15 ns a pass stays in the loop, since storing its results and reading them back costs about as
+much as running them on other threads saves.
+
 Only when it pays, as for a parallel map: the first chunk runs timed, and the others go to the pool if
 they would take more than 0.2 ms at its rate. A loop keeps what it gets on one thread instead when it
 reads a list kept narrow or as bits, when its nest is tiled or reordered, when it searches a list
@@ -1452,7 +1464,9 @@ A loop of 200,000 calls to a 200-step function writing `out[i]` took 0.02 s inst
 10-core M1 Max, and an Int sum of 300,000 such calls 0.06 s instead of 0.46 s. A search through
 400,000 passes of a 200-step function found its hit at pass 320,000 in 0.030 s instead of 0.266 s
 (at pass 30,000: 0.006 s instead of 0.023 s; at pass 1,000, in the first chunk: 1.0 ms instead of
-0.8 ms).
+0.8 ms). A fold `h = (h * 31 + f(i)) % m` over 300,000 calls of a 150-step function took 0.028 s
+instead of 0.22 s, and a Float sum of the same number of calls 0.030 s instead of 0.215 s, the same
+bits as in order.
 
 ### Parallel recursion
 

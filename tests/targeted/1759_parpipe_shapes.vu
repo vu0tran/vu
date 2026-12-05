@@ -1,0 +1,52 @@
+# attack: pipelines: a pure call of each pass computed first in chunks, then the loop in order (Float sums, folds, structs, strings, a continue before the call)
+# expect: output 45917915.89297844 523499396 462351968 p3 839811 754986
+type P:
+  a: Int
+  b: Str
+
+fn f(i: Int) -> Float:
+  var x = float(i % 977) + 0.5
+  for k in 0..60: x = x * 0.999 + float(k % 7) * 0.001
+  return x
+
+fn h(i: Int) -> Int:
+  var x = i
+  for k in 0..60: x = (x * 31 + k) % 1000003
+  return x
+
+fn mk(i: Int) -> P:
+  let x = h(i + 7)
+  return P(x, "p{x % 97}")
+
+fn collatz(n: Int) -> Int:
+  var m = n
+  var c = 0
+  while m != 1:
+    m = m / 2 if m % 2 == 0 else 3 * m + 1
+    c += 1
+  return c
+
+fn main():
+  let n = 100000
+  var s = 0.0
+  for i in 0..n: s += f(i)
+  var hh = 7
+  for i in 0..n: hh = (hh * 31 + h(i)) % 1000000007
+  var t = 0
+  for i in 0..n:
+    let p = mk(i)
+    t = (t * 3 + p.a + p.b.len) % 1000000007
+  var last = ""
+  for i in 0..n:
+    let p = mk(i)
+    if p.a % 5 == 0: last = p.b
+  var cz = 0
+  for i in 0..n:
+    if i == 0: continue
+    cz = (cz * 7 + collatz(i)) % 1000003
+  var xs = [3, 1, 4]
+  var g = 0
+  for i in 0..n:
+    g = (g * 5 + h(xs[i % 3] + i)) % 1000003
+    xs[(i + 1) % 3] += 1
+  print("{s} {hh} {t} {last} {cz} {g}")
