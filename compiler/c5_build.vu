@@ -1367,12 +1367,13 @@ fn fj_find(var g: G, node: Node, name: Str):
   if tkind(g, base) == "struct":
     for f in g.structs[base].fields:
       if f.ty == base + "?": links[f.name] = true
-    if links.len == 0: return
+    if links.len == 0: first = 0
   else: first = 0
-  # (a list it only reads, passed down as it is: by its pointer, the same list read on both threads)
+  # (a list, map, struct, enum or Str it only reads, passed down as it is: by its pointer, the same
+  # value read on both threads)
   for i in first..params.len:
     let t = params[i].ty
-    if t != "Int" and t != "Float" and t != "Bool" and not (first == 0 and tkind(g, t) == "list"): return
+    if t != "Int" and t != "Float" and t != "Bool" and not (first == 0 and fj_shared(g, t)): return
   g.fj_cur = name + ""
   fj_scan(&g, node.kids[1], name, params, links)
 
@@ -1462,9 +1463,15 @@ fn fj_could(g: G, name: Str, body: Node) -> Bool:
   var lists = false
   for pa in params:
     if pa.is_var or pa.is_own: return false
-    if tkind(g, pa.ty) == "list": lists = true
+    if fj_shared(g, pa.ty): lists = true
     elif pa.ty != "Int" and pa.ty != "Float" and pa.ty != "Bool": return false
   return lists and fj_pair(body, name, params)
+
+# A parameter type a forked call reads through the caller's pointer: a list, map, struct, enum or Str
+fn fj_shared(g: G, t: Str) -> Bool:
+  if t == "Str": return true
+  let k = tkind(g, t)
+  return k == "list" or k == "map" or k == "struct" or k == "enum"
 
 fn fj_pair(b: Node, fname: Str, params: [Param]) -> Bool:
   for i in 0..b.kids.len:
@@ -1508,7 +1515,9 @@ fn fj_scan(var g: G, b: Node, fname: Str, params: [Param], links: {Str: Bool}):
           lets.push("    double vu_a{j}; memcpy(&vu_a{j}, &vu_c[{j + 1}], 8);")
           args.push("vu_a{j}")
         elif params[j].ty == "Bool": args.push("(bool)vu_c[{j + 1}]")
-        elif tkind(g, params[j].ty) == "list": args.push("(" + ct(g, params[j].ty) + " *)(uintptr_t)vu_c[{j + 1}]")
+        elif fj_shared(g, params[j].ty):
+          if by_value(g, params[j].ty): args.push("*(" + ct(g, params[j].ty) + " *)(uintptr_t)vu_c[{j + 1}]")
+          else: args.push("(" + ct(g, params[j].ty) + " *)(uintptr_t)vu_c[{j + 1}]")
         else: args.push("(int64_t)vu_c[{j + 1}]")
       let tr = "vu_fjf_" + fname + tmp(&g)
       g.sigs.push("static void " + tr + "(void *vu_ctx)")

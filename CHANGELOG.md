@@ -7921,9 +7921,15 @@ And recursion returning a list, at two lets (merge sort: `let a = msort(xs, lo, 
 statements `$A = f(...)` and `$B = f(...)`; the trampoline moves the second list into a block of its
 own, which the join moves it out of and frees. Two million Ints: 0.17 s to 0.07 s (the last merge is
 in order); lists of Strs and of structs with Strs, built on the other thread, sanitizers and TSan clean
-(1770, 1771).
+(1770, 1771). Quicksort over filtered lists (`let a = qs(lo)`, `let b = qs(hi)`) forks the same way:
+0.21 s to 0.08 s.
 
-- Round 11 (parallel recursion over lists, lets, Floats, `return f() + f()` and lists returned; 1762-1771): against Python; panics in both halves
+Read-only parameters of forked recursion may be maps, structs (not a tree's first parameter), enums
+and Strs as well as lists, passed by the caller's pointer (`fj_shared`): a struct holding a list and a
+Str, a Str and a map, two million passes, 0.05 s to 0.02 s; TSan clean (1772). vlint's probes 135/135
+and vtsc's vtest 815/815 with this compiler: neither has a site.
+
+- Round 11 (parallel recursion over lists, lets, Floats, `return f() + f()`, lists returned and shared parameters; 1762-1772): against Python; panics in both halves
   (30 runs of 30, as `n +=` and as lets); a var first, a typed let, a second call reading the first's
   result (kept in order), a parameter passed on; TSan clean. Found: the narrow copies above, by
   measuring; and the copy of f without sites skipped the second let (it was marked done for the site

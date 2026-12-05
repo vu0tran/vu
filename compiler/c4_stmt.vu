@@ -660,8 +660,8 @@ fn fj_begin(var g: G, s1: Node, s2: Node):
       emit(&g, "int64_t " + w + "; " + ovf + " |= __builtin_" + bi + "_overflow(" + nv.code + ", (int64_t){a.kids[1].ival}, &" + w + ");")
       sets.push(tk + "->c[{j}] = (uint64_t)" + w + ";")
       continue
-    if tkind(g, ty) == "list":
-      # (the second call's list is a name, which the first call can't change: its pointer)
+    if fj_shared(g, ty):
+      # (the second call's list, map, struct or Str is a name, which the first call can't change: its pointer)
       let lp = place(&g, a)
       sets.push(tk + "->c[{j}] = (uint64_t)(uintptr_t)&(" + lp.code + ");")
       continue

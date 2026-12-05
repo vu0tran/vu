@@ -1,0 +1,37 @@
+# attack: forked recursion whose read-only parameters are a struct holding a list and a Str, a Str and a map, read by both threads through the caller's pointers; a Float sum over the struct
+# expect: output 802198705 673.5865430251806
+type Cfg:
+  w: [Int]
+  name: Str
+  k: Int
+
+fn score(c: Cfg, s: Str, m: {Str: Int}, lo: Int, hi: Int) -> Int:
+  if hi - lo < 256:
+    var t = 0
+    for i in lo..hi:
+      t = (t * 31 + c.w[i % c.w.len] * s.len + m.get(c.name, 0) + i * c.k) % 1000000007
+    return t
+  let mid = (lo + hi) / 2
+  let a = score(c, s, m, lo, mid)
+  let b = score(c, s, m, mid, hi)
+  return (a * 7 + b) % 1000000007
+
+fn walk(c: Cfg, lo: Int, hi: Int) -> Float:
+  if hi - lo < 256:
+    var t = 0.0
+    for i in lo..hi: t += float(c.w[i % c.w.len]) / float(i + 1)
+    return t
+  let mid = (lo + hi) / 2
+  return walk(c, lo, mid) + walk(c, mid, hi)
+
+fn main():
+  var w: [Int] = []
+  for i in 0..97: w.push(i * i % 101)
+  let c = Cfg(w, "abc", 13)
+  var m: {Str: Int} = {}
+  m["abc"] = 5
+  m["x"] = 9
+  let s = "hello there"
+  var t = 0
+  for r in 0..10: t = (t + score(c, s, m, r, 1000000)) % 1000000007
+  print("{t} {walk(c, 0, 2000000)}")

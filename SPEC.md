@@ -1528,7 +1528,8 @@ narrow. Summing a 40-step function over a million-element list in halves took 0.
 
 f may also return a list, when the two calls are two lets (`let a = msort(xs, lo, mid)`,
 `let b = msort(xs, mid, hi)`, then `return merge(a, b)`): the second list is built on another thread
-and moved back. Merge sort of two million Ints: 0.07 s instead of 0.17 s.
+and moved back. Merge sort of two million Ints: 0.07 s instead of 0.17 s. Read-only parameters may be maps, structs,
+enums and Strs as well as lists; the second call reads them through the caller's.
 
 Only when it pays: the calls run on Vu's pool (the one `par for` uses) only while a call at that place
 takes more than 0.3 ms. One call in 64 runs in order, timed, and turns the place on; a call that then
