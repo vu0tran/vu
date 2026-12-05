@@ -1526,6 +1526,10 @@ borrows it, so both threads read the same list. Such a function's lists are pass
 narrow. Summing a 40-step function over a million-element list in halves took 0.022 s instead of
 0.135 s.
 
+f may also return a list, when the two calls are two lets (`let a = msort(xs, lo, mid)`,
+`let b = msort(xs, mid, hi)`, then `return merge(a, b)`): the second list is built on another thread
+and moved back. Merge sort of two million Ints: 0.07 s instead of 0.17 s.
+
 Only when it pays: the calls run on Vu's pool (the one `par for` uses) only while a call at that place
 takes more than 0.3 ms. One call in 64 runs in order, timed, and turns the place on; a call that then
 took less turns it off. The calls under a timed one keep the place, and one in 64 of them looks at the

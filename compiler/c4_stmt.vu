@@ -563,11 +563,16 @@ fn fj_lets(var g: G, s1: Node, s2: Node) -> Bool:
   let hb = "$fjb" + tmp(&g)
   # (a Float's start is -0.0, which adds to any x as x itself, -0.0 and NaN too)
   let fl = g.fns[g.fj_cur].ret == "Float"
+  # (a list: var $A: [T] = [], the statements $A = f(...) and $B = f(...), each result moved in)
+  let lr = tkind(g, g.fns[g.fj_cur].ret) == "list"
   for h in [ha, hb]:
     var z = synth_node(&g, "let", s1.line)
     z.name = h + ""
     z.flag = true
-    if fl:
+    if lr:
+      z.ty = g.fns[g.fj_cur].ret + ""
+      z.kids.push(synth_node(&g, "list", s1.line))
+    elif fl:
       var zu = synth_node(&g, "un", s1.line)
       zu.op = "-"
       var zf = synth_node(&g, "float", s1.line)
@@ -580,13 +585,13 @@ fn fj_lets(var g: G, s1: Node, s2: Node) -> Bool:
       z.kids.push(zi)
     stmt(&g, z)
   var a1 = synth_node(&g, "assign", s1.line)
-  a1.op = "+="
+  a1.op = "=" if lr else "+="
   var an1 = synth_node(&g, "name", s1.line)
   an1.name = ha + ""
   a1.kids.push(an1)
   a1.kids.push(copy_node(s1.kids[0]))
   var a2 = synth_node(&g, "assign", s2.line)
-  a2.op = "+="
+  a2.op = "=" if lr else "+="
   var an2 = synth_node(&g, "name", s2.line)
   an2.name = hb + ""
   a2.kids.push(an2)
@@ -691,9 +696,15 @@ fn fj_join(var g: G, s2: Node) -> Bool:
   push_scope(&g, false)
   let res = tmp(&g)
   let fl = g.fns[g.fj_cur].ret == "Float"
-  if fl: emit(&g, "double " + res + "; memcpy(&" + res + ", &" + c[1] + "->c[0], 8);")
+  var rty = "Float" if fl else "Int"
+  if tkind(g, g.fns[g.fj_cur].ret) == "list":
+    # (a list: taken out of its block, which is freed; the statement moves it on)
+    rty = g.fns[g.fj_cur].ret + ""
+    let lt = ct(g, rty)
+    emit(&g, lt + " " + res + " = *(" + lt + " *)(uintptr_t)" + c[1] + "->c[0]; free((void *)(uintptr_t)" + c[1] + "->c[0]);")
+  elif fl: emit(&g, "double " + res + "; memcpy(&" + res + ", &" + c[1] + "->c[0], 8);")
   else: emit(&g, "int64_t " + res + " = (int64_t)" + c[1] + "->c[0];")
-  let rv = new_var(&g, "$fj" + res, "Float" if fl else "Int", res, "local", false, false, s2.line)
+  let rv = new_var(&g, "$fj" + res, rty, res, "local", false, false, s2.line)
   declare(&g, rv)
   var add = copy_node(s2)
   if s2.k == "if": add = copy_node(s2.kids[1].kids[0])

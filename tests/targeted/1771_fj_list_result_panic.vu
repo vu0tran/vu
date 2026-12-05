@@ -1,0 +1,44 @@
+# attack: recursion returning lists, forked, where only the last leaf reads past the end: the panic is the one a run in order gives, with the other thread's lists dropped
+# expect: panic index 2000000 out of bounds for a list of length 2000000
+fn merge(a: [Int], b: [Int]) -> [Int]:
+  var out: [Int] = []
+  var i = 0
+  var j = 0
+  while i < a.len and j < b.len:
+    if a[i] <= b[j]:
+      out.push(a[i])
+      i += 1
+    else:
+      out.push(b[j])
+      j += 1
+  while i < a.len:
+    out.push(a[i])
+    i += 1
+  while j < b.len:
+    out.push(b[j])
+    j += 1
+  return out
+
+fn msort(xs: [Int], lo: Int, hi: Int) -> [Int]:
+  if hi - lo <= 32:
+    var r: [Int] = []
+    for i in lo..hi: r.push(xs[i])
+    r.sort()
+    return r
+  let mid = (lo + hi) / 2
+  let a = msort(xs, lo, mid)
+  let b = msort(xs, mid, hi)
+  return merge(a, b)
+
+fn main():
+  var xs: [Int] = []
+  var x = 12345
+  for i in 0..2000000:
+    x = (x * 1103515245 + 12345) % 2147483648
+    xs.push(x % 1000000)
+  let ok = msort(xs, 0, xs.len)
+  print("{ok.len}")
+  let s = msort(xs, 0, xs.len + 3)
+  var h = 0
+  for v in s: h = (h * 31 + v) % 1000000007
+  print("{s.len} {s[0]} {s[s.len - 1]} {h}")

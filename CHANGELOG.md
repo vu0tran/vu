@@ -7916,7 +7916,14 @@ computes both sides or be another function's only two arguments, and sit first i
 (`max(f(a), f(b)) + 1`, `(f(a) * f(b) + 7) % m`, `f(a) - f(b) * 0.5`): those three over a million
 elements, 0.09 s to 0.02 s (1769).
 
-- Round 11 (parallel recursion over lists, lets, Floats and `return f() + f()`; 1762-1769): against Python; panics in both halves
+And recursion returning a list, at two lets (merge sort: `let a = msort(xs, lo, mid)`,
+`let b = msort(xs, mid, hi)`, `return merge(a, b)`): the hidden vars are empty lists and the site's
+statements `$A = f(...)` and `$B = f(...)`; the trampoline moves the second list into a block of its
+own, which the join moves it out of and frees. Two million Ints: 0.17 s to 0.07 s (the last merge is
+in order); lists of Strs and of structs with Strs, built on the other thread, sanitizers and TSan clean
+(1770, 1771).
+
+- Round 11 (parallel recursion over lists, lets, Floats, `return f() + f()` and lists returned; 1762-1771): against Python; panics in both halves
   (30 runs of 30, as `n +=` and as lets); a var first, a typed let, a second call reading the first's
   result (kept in order), a parameter passed on; TSan clean. Found: the narrow copies above, by
   measuring; and the copy of f without sites skipped the second let (it was marked done for the site

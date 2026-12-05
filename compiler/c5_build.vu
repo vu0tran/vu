@@ -1354,7 +1354,8 @@ fn fj_find(var g: G, node: Node, name: Str):
   g.fj_cur = ""
   if not g.fj_on or not g.fj_main or g.spec or g.index_on or g.par_on or g.uses_tasks or g.cur_kbase != "" or g.boxret != "" or node.kids.len < 2: return
   # (an Int or a Float: either way the results are added in order, the first call's then the second's)
-  if not (name in g.fns) or g.fns[name].fails or (g.fns[name].ret != "Int" and g.fns[name].ret != "Float") or name in g.fn_inst or g.ap_fns.get(name, "?") != "": return
+  # (or a list: then only at two lets, whose results are moved back, fj_lets)
+  if not (name in g.fns) or g.fns[name].fails or (g.fns[name].ret != "Int" and g.fns[name].ret != "Float" and tkind(g, g.fns[name].ret) != "list") or name in g.fn_inst or g.ap_fns.get(name, "?") != "": return
   let params = copy_params(g.fns[name].params)
   if params.len == 0 or params.len > 7: return
   for pa in params:
@@ -1455,7 +1456,7 @@ fn fj_split_call(e: Node, name: Str) -> Bool:
 # Whether fj_find would give function name sites without a tree: an Int result, parameters it only
 # reads that are numbers, Bools or lists, and two statements n += name(...) in a row somewhere in body
 fn fj_could(g: G, name: Str, body: Node) -> Bool:
-  if not g.fj_on or g.fns[name].fails or (g.fns[name].ret != "Int" and g.fns[name].ret != "Float") or g.ap_fns.get(name, "?") != "": return false
+  if not g.fj_on or g.fns[name].fails or (g.fns[name].ret != "Int" and g.fns[name].ret != "Float" and tkind(g, g.fns[name].ret) != "list") or g.ap_fns.get(name, "?") != "": return false
   let params = g.fns[name].params
   if params.len == 0 or params.len > 7: return false
   var lists = false
@@ -1489,7 +1490,8 @@ fn fj_scan(var g: G, b: Node, fname: Str, params: [Param], links: {Str: Bool}):
       n2 = fj_stmt_s(b.kids[i + 1], fname, params, true)
     # (or let a = f(...) and let b = f(...): run as two sums into hidden Ints, fj_lets in c4_stmt.vu)
     let lpair = not tree and fj_let_pair(b.kids[i], b.kids[i + 1], fname, params)
-    if (n1 != "" and n1 == n2) or lpair:
+    let lret = tkind(g, g.fns[fname].ret) == "list"
+    if (n1 != "" and n1 == n2 and not lret) or (lpair and not (lret and tree)):
       let base = params[0].ty
       # (the arguments in words: the node's pointer, then the others, each copied in and out by its
       # bytes; without a tree, all of them by their bytes)
@@ -1511,6 +1513,10 @@ fn fj_scan(var g: G, b: Node, fname: Str, params: [Param], links: {Str: Bool}):
       let tr = "vu_fjf_" + fname + tmp(&g)
       g.sigs.push("static void " + tr + "(void *vu_ctx)")
       if g.fns[fname].ret == "Float": g.bodies.push(join(lets, "\n") + "\n    double vu_r = fn_" + fname + "(" + join(args, ", ") + "); memcpy(&vu_c[0], &vu_r, 8);")
+      elif lret:
+        # (a list: moved into a block of its own, which the join takes it from and frees)
+        let lt = ct(g, g.fns[fname].ret)
+        g.bodies.push(join(lets, "\n") + "\n    " + lt + " *vu_r = (" + lt + " *)malloc(sizeof(" + lt + ")); if (!vu_r) vu_oom(); *vu_r = fn_" + fname + "(" + join(args, ", ") + "); vu_c[0] = (uint64_t)(uintptr_t)vu_r;")
       else: g.bodies.push(join(lets, "\n") + "\n    vu_c[0] = (uint64_t)fn_" + fname + "(" + join(args, ", ") + ");")
       if tree: g.fj_first[b.kids[i].id] = ct(g, base) + " *|" + tr + "|t"
       elif lpair: g.fj_first[b.kids[i].id] = "|" + tr + "|s|l"
@@ -1583,7 +1589,7 @@ fn fj_stmt_s(s: Node, fname: Str, params: [Param], second: Bool) -> Str:
 # let a = f(x...) then let b = f(y...), Ints, b's arguments as a second call's (fj_arg, not reading a)
 fn fj_let_pair(s1: Node, s2: Node, fname: Str, params: [Param]) -> Bool:
   if s1.k != "let" or s2.k != "let" or s1.kids.len != 1 or s2.kids.len != 1 or s1.name == s2.name: return false
-  if (s1.ty != "" and s1.ty != "Int" and s1.ty != "Float") or (s2.ty != "" and s2.ty != "Int" and s2.ty != "Float"): return false
+  if (s1.ty != "" and s1.ty != "Int" and s1.ty != "Float" and not s1.ty.startswith("[")) or (s2.ty != "" and s2.ty != "Int" and s2.ty != "Float" and not s2.ty.startswith("[")): return false
   if s1.name.startswith("$") or s2.name.startswith("$"): return false
   if not fj_self_call(s1.kids[0], fname, params) or not fj_self_call(s2.kids[0], fname, params): return false
   let r2 = s2.kids[0]
