@@ -1,0 +1,222 @@
+# raster: draws triangle meshes into images with a z-buffer, for the turnaround sheets and the
+# comparisons. The camera is orthographic (a character sheet's views keep their proportions).
+# Shading: a key light, a fill, a rim and a sky/ground ambient, Lambert plus a Blinn highlight whose
+# size follows the roughness; metals tint their highlight. A mesh is drawn either with colors and
+# normals at its vertices, or with textures (color, tangent-space normals, roughness/metal) read
+# through its UVs, as a game engine draws it.
+import model
+from model import V
+
+type Img:
+  w: Int
+  h: Int
+  rgb: [Float]      # linear light, 3 per pixel
+  z: [Float]
+
+type Cam:
+  center: V
+  right: V
+  up: V
+  fwd: V            # from the camera into the scene
+  ppm: Float        # pixels per meter
+
+type Tex:
+  w: Int
+  h: Int
+  px: [Float]       # 3 per texel, in 0..1
+
+type Draw:
+  pos: [V]
+  nrm: [V]
+  col: [V]          # linear color per vertex (when not textured)
+  rm: [V]           # x roughness, y metal, per vertex
+  tri: [Int]
+  textured: Bool
+  uv: [Float]       # 2 per vertex
+  tan: [V]          # tangent per vertex
+  tw: [Float]       # handedness per vertex (+1/-1)
+  tcol: Tex
+  tnrm: Tex
+  trm: Tex
+
+fn empty_tex() -> Tex:
+  return Tex(0, 0, [])
+
+fn image(w: Int, h: Int) -> Img:
+  var rgb: [Float] = [0.0] * (w * h * 3)
+  # a soft vertical gradient behind the character
+  for y in 0..h:
+    let t = float(y) / float(h)
+    for x in 0..w:
+      let i = (y * w + x) * 3
+      rgb[i] = 0.16 - 0.08 * t
+      rgb[i + 1] = 0.17 - 0.08 * t
+      rgb[i + 2] = 0.20 - 0.08 * t
+  return Img(w, h, rgb, [1.0e30] * (w * h))
+
+# a camera looking at center from the direction yaw (degrees; 0 = from the front, +z) and a little
+# from above (pitch degrees)
+fn view(center: V, yaw: Float, pitch: Float, ppm: Float) -> Cam:
+  let a = yaw * model.PI / 180.0
+  let p = pitch * model.PI / 180.0
+  let back = V(a.sin() * p.cos(), p.sin(), a.cos() * p.cos())
+  let fwd = model.scale(back, -1.0)
+  let right = model.unit(model.cross(fwd, V(0.0, 1.0, 0.0)))
+  let up = model.cross(right, fwd)
+  return Cam(center, right, up, fwd, ppm)
+
+fn sample(t: Tex, u: Float, v: Float) -> V:
+  # bilinear, clamped at the edges
+  let fx = u * float(t.w) - 0.5
+  let fy = v * float(t.h) - 0.5
+  let x0f = fx.floor()
+  let y0f = fy.floor()
+  let tx = fx - x0f
+  let ty = fy - y0f
+  let x0 = min(max(int(x0f), 0), t.w - 1)
+  let y0 = min(max(int(y0f), 0), t.h - 1)
+  let x1 = min(x0 + 1, t.w - 1)
+  let y1 = min(y0 + 1, t.h - 1)
+  let a = (y0 * t.w + x0) * 3
+  let b = (y0 * t.w + x1) * 3
+  let c = (y1 * t.w + x0) * 3
+  let d = (y1 * t.w + x1) * 3
+  let r = (t.px[a] * (1.0 - tx) + t.px[b] * tx) * (1.0 - ty) + (t.px[c] * (1.0 - tx) + t.px[d] * tx) * ty
+  let g = (t.px[a + 1] * (1.0 - tx) + t.px[b + 1] * tx) * (1.0 - ty) + (t.px[c + 1] * (1.0 - tx) + t.px[d + 1] * tx) * ty
+  let bl = (t.px[a + 2] * (1.0 - tx) + t.px[b + 2] * tx) * (1.0 - ty) + (t.px[c + 2] * (1.0 - tx) + t.px[d + 2] * tx) * ty
+  return V(r, g, bl)
+
+fn shade(n0: V, col: V, rough: Float, metal: Float, viewdir: V) -> V:
+  var n = model.unit(n0)
+  # a normal facing away from the camera (an inside seen through a gap) is turned around
+  if model.dot(n, viewdir) > 0.0: n = model.scale(n, -1.0)
+  let key = model.unit(V(-0.5, 0.75, 0.6))
+  let fill = model.unit(V(0.7, 0.2, 0.5))
+  let rim = model.unit(V(0.2, 0.5, -0.9))
+  let kd = max(model.dot(n, key), 0.0)
+  let fd = max(model.dot(n, fill), 0.0)
+  let rd = max(model.dot(n, rim), 0.0)
+  let sky = 0.5 + 0.5 * n.y
+  let amb = 0.10 + 0.12 * sky
+  let diff = 1.0 - metal * 0.85
+  var r = col.x * diff * (amb + 0.95 * kd + 0.30 * fd + 0.35 * rd)
+  var g = col.y * diff * (amb + 0.95 * kd + 0.30 * fd + 0.35 * rd)
+  var b = col.z * diff * (amb + 0.95 * kd + 0.30 * fd + 0.35 * rd)
+  # Blinn highlight from the key light
+  let vd = model.scale(viewdir, -1.0)
+  let hv = model.unit(model.add(key, vd))
+  let nh = max(model.dot(n, hv), 0.0)
+  let rr = model.clamp(rough, 0.05, 1.0)
+  let shin = 2.0 / (rr * rr * rr * rr) - 2.0
+  let spec = nh.pow(max(shin, 1.0)) * (shin + 8.0) / 25.0 * kd
+  let s = min(spec, 4.0) * (0.04 + 0.96 * metal)
+  # a metal's highlight takes its color, and it reflects the sky a little
+  let tint = model.lerp(V(1.0, 1.0, 1.0), col, metal)
+  let env = metal * 0.25 * sky * (1.0 - rr * 0.5)
+  r += tint.x * (s + env)
+  g += tint.y * (s + env)
+  b += tint.z * (s + env)
+  return V(r, g, b)
+
+fn draw(var im: Img, cam: Cam, d: Draw):
+  let w = im.w
+  let h = im.h
+  let cx = float(w) * 0.5
+  let cy = float(h) * 0.5
+  # every vertex in screen space once
+  var sx: [Float] = []
+  var sy: [Float] = []
+  var sz: [Float] = []
+  for p in d.pos:
+    let q = model.sub(p, cam.center)
+    sx.push(cx + model.dot(q, cam.right) * cam.ppm)
+    sy.push(cy - model.dot(q, cam.up) * cam.ppm)
+    sz.push(model.dot(q, cam.fwd))
+  let nt = d.tri.len / 3
+  for t in 0..nt:
+    let i0 = d.tri[t * 3]
+    let i1 = d.tri[t * 3 + 1]
+    let i2 = d.tri[t * 3 + 2]
+    let x0 = sx[i0]
+    let y0 = sy[i0]
+    let x1 = sx[i1]
+    let y1 = sy[i1]
+    let x2 = sx[i2]
+    let y2 = sy[i2]
+    let area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+    if abs(area) < 1.0e-12: continue
+    let xa = max(int(min(x0, min(x1, x2)).floor()), 0)
+    let xb = min(int(max(x0, max(x1, x2)).ceil()), w - 1)
+    let ya = max(int(min(y0, min(y1, y2)).floor()), 0)
+    let yb = min(int(max(y0, max(y1, y2)).ceil()), h - 1)
+    if xa > xb or ya > yb: continue
+    let ia = 1.0 / area
+    for py in ya..yb + 1:
+      let fy = float(py) + 0.5
+      for px in xa..xb + 1:
+        let fx = float(px) + 0.5
+        let w0 = ((x1 - fx) * (y2 - fy) - (x2 - fx) * (y1 - fy)) * ia
+        let w1 = ((x2 - fx) * (y0 - fy) - (x0 - fx) * (y2 - fy)) * ia
+        let w2 = 1.0 - w0 - w1
+        if w0 < 0.0 or w1 < 0.0 or w2 < 0.0: continue
+        let z = w0 * sz[i0] + w1 * sz[i1] + w2 * sz[i2]
+        let pi = py * w + px
+        if z >= im.z[pi]: continue
+        im.z[pi] = z
+        let n = interp(d.nrm[i0], d.nrm[i1], d.nrm[i2], w0, w1, w2)
+        var c = V(0.0, 0.0, 0.0)
+        var nn = n
+        var rough = 0.6
+        var metal = 0.0
+        if d.textured:
+          let u = w0 * d.uv[i0 * 2] + w1 * d.uv[i1 * 2] + w2 * d.uv[i2 * 2]
+          let v = w0 * d.uv[i0 * 2 + 1] + w1 * d.uv[i1 * 2 + 1] + w2 * d.uv[i2 * 2 + 1]
+          let tc = sample(d.tcol, u, v)
+          # the color texture holds sRGB, as glTF's does
+          c = V(tc.x.pow(2.2), tc.y.pow(2.2), tc.z.pow(2.2))
+          let tn = sample(d.tnrm, u, v)
+          let nz = model.unit(n)
+          let tg0 = interp(d.tan[i0], d.tan[i1], d.tan[i2], w0, w1, w2)
+          let tg = model.unit(model.sub(tg0, model.scale(nz, model.dot(nz, tg0))))
+          let sgn = w0 * d.tw[i0] + w1 * d.tw[i1] + w2 * d.tw[i2]
+          var bt = model.cross(nz, tg)
+          if sgn < 0.0: bt = model.scale(bt, -1.0)
+          let ntx = tn.x * 2.0 - 1.0
+          let nty = tn.y * 2.0 - 1.0
+          let ntz = tn.z * 2.0 - 1.0
+          nn = model.add(model.add(model.scale(tg, ntx), model.scale(bt, nty)), model.scale(nz, ntz))
+          let trm = sample(d.trm, u, v)
+          rough = trm.y
+          metal = trm.z
+        else:
+          c = interp(d.col[i0], d.col[i1], d.col[i2], w0, w1, w2)
+          let rm = interp(d.rm[i0], d.rm[i1], d.rm[i2], w0, w1, w2)
+          rough = rm.x
+          metal = rm.y
+        let o = shade(nn, c, rough, metal, cam.fwd)
+        im.rgb[pi * 3] = o.x
+        im.rgb[pi * 3 + 1] = o.y
+        im.rgb[pi * 3 + 2] = o.z
+
+fn interp(a: V, b: V, c: V, w0: Float, w1: Float, w2: Float) -> V:
+  return V(a.x * w0 + b.x * w1 + c.x * w2, a.y * w0 + b.y * w1 + c.y * w2, a.z * w0 + b.z * w1 + c.z * w2)
+
+fn to_byte(v: Float) -> Byte:
+  # a gentle tone curve, then sRGB
+  let t = v / (1.0 + v * 0.15)
+  let c = model.clamp(t, 0.0, 1.0)
+  return byte(int(c.pow(1.0 / 2.2) * 255.0 + 0.5))
+
+# images side by side into one RGB byte list (rows top to bottom); all the same height
+fn sheet(ims: [Img], var out: [Byte]) -> Int:
+  var w = 0
+  for im in ims: w += im.w
+  let h = ims[0].h
+  for y in 0..h:
+    for im in ims:
+      for x in 0..im.w:
+        let i = (y * im.w + x) * 3
+        out.push(to_byte(im.rgb[i]))
+        out.push(to_byte(im.rgb[i + 1]))
+        out.push(to_byte(im.rgb[i + 2]))
+  return w

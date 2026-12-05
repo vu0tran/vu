@@ -1,0 +1,158 @@
+# bake: the game model. The smooth shape's coarse mesh gets a texture atlas with one square tile per
+# quad (so there's no unwrapping to get wrong: every quad's UVs are its tile's corners), and three
+# maps are baked into it from the detailed shape: the color, the normals in tangent space (the
+# detail the coarse mesh doesn't have) and the roughness and metalness. Each texel is moved onto the
+# detailed surface along the gradient, and read there. Tiles have a one-texel border copied from
+# their edge, so filtering doesn't bleed between neighbors.
+import model
+import mesh
+from model import V, Model
+from mesh import Mesh
+
+type Asset:
+  pos: [V]
+  nrm: [V]
+  tan: [V]
+  tw: [Float]
+  uv: [Float]
+  tri: [Int]
+  src: [Int]        # each vertex's vertex in the coarse mesh (for weights)
+  tex_w: Int
+  tex_h: Int
+  col: [Byte]       # RGB, sRGB
+  nmap: [Byte]      # RGB, tangent-space normal, +y toward the image's top
+  rm: [Byte]        # RGB: occlusion (1), roughness, metalness, as glTF packs them
+
+type Layout:
+  tile: Int         # texels across a tile's inside
+  per_row: Int
+  w: Int
+  h: Int
+
+fn layout(nq: Int, w: Int) -> Layout:
+  var t = 8
+  # shrink the tiles until the atlas is at most square
+  while true:
+    let pr = w / (t + 2)
+    let rows = (nq + pr - 1) / pr
+    if rows * (t + 2) <= w or t <= 2:
+      var h = 1
+      while h < rows * (t + 2): h = h * 2
+      return Layout(t, pr, w, h)
+    t -= 1
+
+# weights of a quad's corners at (s, t) in its tile, for the diagonal its triangles use
+fn corner_w(s: Float, t: Float, diag02: Bool) -> [Float]:
+  if diag02:
+    if s >= t: return [1.0 - s, s - t, t, 0.0]
+    return [1.0 - t, 0.0, s, t - s]
+  if s + t <= 1.0: return [1.0 - s - t, s, 0.0, t]
+  return [0.0, 1.0 - t, s + t - 1.0, 1.0 - s]
+
+fn build(m: Model, me: Mesh, atlas_w: Int) -> Asset:
+  let nq = me.quads.len / 4
+  let lay = layout(nq, atlas_w)
+  let tl = lay.tile + 2
+  var a = Asset(pos: [], nrm: [], tan: [], tw: [], uv: [], tri: [], src: [], tex_w: lay.w, tex_h: lay.h, col: [], nmap: [], rm: [])
+  var diag: [Bool] = []
+  for q in 0..nq:
+    let c = [me.quads[q * 4], me.quads[q * 4 + 1], me.quads[q * 4 + 2], me.quads[q * 4 + 3]]
+    let p0 = me.pos[c[0]]
+    let p1 = me.pos[c[1]]
+    let p2 = me.pos[c[2]]
+    let p3 = me.pos[c[3]]
+    let d02 = model.norm2(model.sub(p0, p2)) <= model.norm2(model.sub(p1, p3))
+    diag.push(d02)
+    # along s (the tile's u) and along t (down the image)
+    let du = model.scale(model.add(model.sub(p1, p0), model.sub(p2, p3)), 0.5)
+    let dv = model.scale(model.add(model.sub(p3, p0), model.sub(p2, p1)), 0.5)
+    let ox = (q % lay.per_row) * tl
+    let oy = (q / lay.per_row) * tl
+    let base = a.pos.len
+    let cs = [0.0, 1.0, 1.0, 0.0]
+    let ct = [0.0, 0.0, 1.0, 1.0]
+    for k in 0..4:
+      let vi = c[k]
+      let n = me.nrm[vi]
+      a.pos.push(me.pos[vi])
+      a.nrm.push(n)
+      a.src.push(vi)
+      let tg = model.unit(model.sub(du, model.scale(n, model.dot(n, du))))
+      a.tan.push(tg)
+      # glTF's bitangent is cross(n, t) * w and should point up the image: against dv
+      var w = 1.0
+      if model.dot(model.cross(n, tg), dv) > 0.0: w = -1.0
+      a.tw.push(w)
+      a.uv.push((float(ox + 1) + cs[k] * float(lay.tile)) / float(lay.w))
+      a.uv.push((float(oy + 1) + ct[k] * float(lay.tile)) / float(lay.h))
+    if d02:
+      for k in [0, 1, 2, 0, 2, 3]: a.tri.push(base + k)
+    else:
+      for k in [0, 1, 3, 1, 2, 3]: a.tri.push(base + k)
+  # bake, a row of texels at a time
+  let tw = lay.w
+  let th = lay.h
+  var rows_c: [[Byte]] = []
+  var rows_n: [[Byte]] = []
+  var rows_m: [[Byte]] = []
+  for _ in 0..th:
+    rows_c.push([])
+    rows_n.push([])
+    rows_m.push([])
+  par for y in 0..th:
+    let ty = y / tl
+    for x in 0..tw:
+      let tx = x / tl
+      let q = ty * lay.per_row + tx
+      if tx >= lay.per_row or q >= nq:
+        for _ in 0..3:
+          rows_c[y].push(128)
+          rows_m[y].push(255)
+        rows_n[y].push(128)
+        rows_n[y].push(128)
+        rows_n[y].push(255)
+        continue
+      # the texel's place in the tile; the border repeats the edge
+      let lx = min(max(x - tx * tl - 1, 0), lay.tile - 1)
+      let ly = min(max(y - ty * tl - 1, 0), lay.tile - 1)
+      let s = (float(lx) + 0.5) / float(lay.tile)
+      let t = (float(ly) + 0.5) / float(lay.tile)
+      let cw = corner_w(s, t, diag[q])
+      var p = V(0.0, 0.0, 0.0)
+      var n = V(0.0, 0.0, 0.0)
+      var tg = V(0.0, 0.0, 0.0)
+      var hand = 0.0
+      for k in 0..4:
+        let vi = q * 4 + k
+        p = model.add(p, model.scale(a.pos[vi], cw[k]))
+        n = model.add(n, model.scale(a.nrm[vi], cw[k]))
+        tg = model.add(tg, model.scale(a.tan[vi], cw[k]))
+        hand += a.tw[vi] * cw[k]
+      let nz = model.unit(n)
+      let tgo = model.unit(model.sub(tg, model.scale(nz, model.dot(nz, tg))))
+      var bt = model.cross(nz, tgo)
+      if hand < 0.0: bt = model.scale(bt, -1.0)
+      let sp = model.project(m, p, true)
+      let tn = model.normal(m, sp, true)
+      let sf = model.surface(m, sp, true)
+      let ao = 1.0 - 0.35 * sf.cavity
+      rows_c[y].push(srgb(sf.col.x * ao))
+      rows_c[y].push(srgb(sf.col.y * ao))
+      rows_c[y].push(srgb(sf.col.z * ao))
+      rows_n[y].push(unorm(model.dot(tn, tgo)))
+      rows_n[y].push(unorm(model.dot(tn, bt)))
+      rows_n[y].push(unorm(model.dot(tn, nz)))
+      rows_m[y].push(255)
+      rows_m[y].push(byte(int(model.clamp(sf.rough, 0.0, 1.0) * 255.0 + 0.5)))
+      rows_m[y].push(byte(int(model.clamp(sf.metal, 0.0, 1.0) * 255.0 + 0.5)))
+  for y in 0..th:
+    for b in rows_c[y]: a.col.push(b)
+    for b in rows_n[y]: a.nmap.push(b)
+    for b in rows_m[y]: a.rm.push(b)
+  return a
+
+fn srgb(v: Float) -> Byte:
+  return byte(int(model.clamp(v, 0.0, 1.0).pow(1.0 / 2.2) * 255.0 + 0.5))
+
+fn unorm(v: Float) -> Byte:
+  return byte(int(model.clamp(v * 0.5 + 0.5, 0.0, 1.0) * 255.0 + 0.5))

@@ -1,0 +1,208 @@
+# glb: the game model as binary glTF 2.0: one skinned mesh, its skeleton (a node per bone, at rest
+# unrotated, so each inverse bind matrix is a translation), the walk cycle as an animation, and a
+# PBR material with color, normal and roughness/metal maps (PNG, inside the file).
+import model
+import rig
+import bake
+import png
+from model import V, Model
+from bake import Asset
+from rig import Weights
+
+# the bits of v as a 32-bit float (rounded to nearest; tiny values become 0)
+fn f32(v: Float) -> Int:
+  if v == 0.0: return 0
+  var sign = 0
+  var a = v
+  if v < 0.0:
+    sign = 1
+    a = -v
+  var e = int(a.log2().floor())
+  var mnt = a / 2.0.pow(float(e))
+  while mnt >= 2.0:
+    mnt = mnt / 2.0
+    e += 1
+  while mnt < 1.0:
+    mnt = mnt * 2.0
+    e -= 1
+  if e < -126: return sign << 31
+  if e > 127: return (sign << 31) | (255 << 23)
+  var frac = int((mnt - 1.0) * 8388608.0 + 0.5)
+  if frac >= 8388608:
+    frac = 0
+    e += 1
+  return (sign << 31) | ((e + 127) << 23) | frac
+
+type Buf:
+  bin: [Byte]
+  views: [Str]
+  accs: [Str]
+
+fn le32(var out: [Byte], v: Int):
+  out.push(byte(v & 255))
+  out.push(byte((v >> 8) & 255))
+  out.push(byte((v >> 16) & 255))
+  out.push(byte((v >> 24) & 255))
+
+fn align(var b: Buf):
+  while b.bin.len % 4 != 0: b.bin.push(0)
+
+fn view(var b: Buf, start: Int, target: Int) -> Int:
+  let n = b.bin.len - start
+  var t = ""
+  if target > 0: t = ", \"target\": {target}"
+  b.views.push("{{\"buffer\": 0, \"byteOffset\": {start}, \"byteLength\": {n}{t}}}")
+  return b.views.len - 1
+
+fn floats(var b: Buf, xs: [Float], kind: Str, count: Int, target: Int, minmax: Str) -> Int:
+  align(&b)
+  let start = b.bin.len
+  for x in xs: le32(&b.bin, f32(x))
+  let v = view(&b, start, target)
+  b.accs.push("{{\"bufferView\": {v}, \"componentType\": 5126, \"count\": {count}, \"type\": \"{kind}\"{minmax}}}")
+  return b.accs.len - 1
+
+fn ffmt(x: Float) -> Str:
+  return "{x:.6}"
+
+fn encode(m: Model, a: Asset, w: Weights) -> [Byte]:
+  var b = Buf([], [], [])
+  let nv = a.pos.len
+  # positions, with their bounds
+  var xs: [Float] = []
+  var lo = V(model.FAR, model.FAR, model.FAR)
+  var hi = V(-model.FAR, -model.FAR, -model.FAR)
+  for p in a.pos:
+    xs.push(p.x)
+    xs.push(p.y)
+    xs.push(p.z)
+    lo = V(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
+    hi = V(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
+  # the bounds as the floats will read back
+  let mm = ", \"min\": [{ffmt(lo.x - 0.0001)}, {ffmt(lo.y - 0.0001)}, {ffmt(lo.z - 0.0001)}], \"max\": [{ffmt(hi.x + 0.0001)}, {ffmt(hi.y + 0.0001)}, {ffmt(hi.z + 0.0001)}]"
+  let a_pos = floats(&b, xs, "VEC3", nv, 34962, mm)
+  xs = []
+  for n in a.nrm:
+    xs.push(n.x)
+    xs.push(n.y)
+    xs.push(n.z)
+  let a_nrm = floats(&b, xs, "VEC3", nv, 34962, "")
+  xs = []
+  for i in 0..nv:
+    xs.push(a.tan[i].x)
+    xs.push(a.tan[i].y)
+    xs.push(a.tan[i].z)
+    xs.push(a.tw[i])
+  let a_tan = floats(&b, xs, "VEC4", nv, 34962, "")
+  let a_uv = floats(&b, a.uv, "VEC2", nv, 34962, "")
+  # joints as bytes, weights as floats (per asset vertex, from its coarse mesh vertex)
+  align(&b)
+  var start = b.bin.len
+  for i in 0..nv:
+    let s = a.src[i]
+    for k in 0..4: b.bin.push(byte(w.joints[s * 4 + k]))
+  var v = view(&b, start, 34962)
+  b.accs.push("{{\"bufferView\": {v}, \"componentType\": 5121, \"count\": {nv}, \"type\": \"VEC4\"}}")
+  let a_jnt = b.accs.len - 1
+  xs = []
+  for i in 0..nv:
+    let s = a.src[i]
+    for k in 0..4: xs.push(w.w[s * 4 + k])
+  let a_wgt = floats(&b, xs, "VEC4", nv, 34962, "")
+  # indices
+  align(&b)
+  start = b.bin.len
+  for t in a.tri: le32(&b.bin, t)
+  v = view(&b, start, 34963)
+  b.accs.push("{{\"bufferView\": {v}, \"componentType\": 5125, \"count\": {a.tri.len}, \"type\": \"SCALAR\"}}")
+  let a_idx = b.accs.len - 1
+  # inverse bind matrices: a translation to each joint, column major
+  let nb = m.bones.len
+  xs = []
+  for bn in m.bones:
+    for k in [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]: xs.push(k)
+    xs.push(-bn.head.x)
+    xs.push(-bn.head.y)
+    xs.push(-bn.head.z)
+    xs.push(1.0)
+  let a_ibm = floats(&b, xs, "MAT4", nb, 0, "")
+  # the walk: key times, then each bone's rotations and the hips' positions
+  let nf = rig.WALK_FRAMES + 1
+  xs = []
+  for f in 0..nf: xs.push(float(f) * rig.WALK_SECONDS / float(rig.WALK_FRAMES))
+  let a_time = floats(&b, xs, "SCALAR", nf, 0, ", \"min\": [0.0], \"max\": [{ffmt(rig.WALK_SECONDS)}]")
+  var poses: [rig.Pose] = []
+  for f in 0..nf: poses.push(rig.walk(m, float(f) * rig.WALK_SECONDS / float(rig.WALK_FRAMES)))
+  var a_rot: [Int] = []
+  for bi in 0..nb:
+    xs = []
+    for f in 0..nf:
+      let q = poses[f].rot[bi]
+      xs.push(q.x)
+      xs.push(q.y)
+      xs.push(q.z)
+      xs.push(q.w)
+    a_rot.push(floats(&b, xs, "VEC4", nf, 0, ""))
+  xs = []
+  let root = m.bones[0].head
+  for f in 0..nf:
+    xs.push(root.x + poses[f].off.x)
+    xs.push(root.y + poses[f].off.y)
+    xs.push(root.z + poses[f].off.z)
+  let a_hips = floats(&b, xs, "VEC3", nf, 0, "")
+  # the three maps
+  var imgs: [Int] = []
+  for which in 0..3:
+    align(&b)
+    start = b.bin.len
+    var data: [Byte] = []
+    if which == 0: data = png.encode(a.col, a.tex_w, a.tex_h, 3)
+    elif which == 1: data = png.encode(a.nmap, a.tex_w, a.tex_h, 3)
+    else: data = png.encode(a.rm, a.tex_w, a.tex_h, 3)
+    for c in data: b.bin.push(c)
+    imgs.push(view(&b, start, 0))
+  align(&b)
+  # the JSON
+  var nodes: [Str] = []
+  for i in 0..nb:
+    let bn = m.bones[i]
+    var t = bn.head
+    if bn.parent >= 0: t = model.sub(bn.head, m.bones[bn.parent].head)
+    var kids: [Str] = []
+    for j in 0..nb:
+      if m.bones[j].parent == i: kids.push("{j}")
+    var ch = ""
+    if kids.len > 0: ch = ", \"children\": [{", ".join(kids)}]"
+    nodes.push("{{\"name\": \"{bn.name}\", \"translation\": [{ffmt(t.x)}, {ffmt(t.y)}, {ffmt(t.z)}]{ch}}}")
+  var mname = m.name
+  if mname == "": mname = "character"
+  nodes.push("{{\"name\": \"{mname}\", \"mesh\": 0, \"skin\": 0}}")
+  var roots: [Str] = []
+  var joints: [Str] = []
+  for i in 0..nb:
+    joints.push("{i}")
+    if m.bones[i].parent < 0: roots.push("{i}")
+  roots.push("{nb}")
+  var chans: [Str] = []
+  var samps: [Str] = []
+  for bi in 0..nb:
+    samps.push("{{\"input\": {a_time}, \"output\": {a_rot[bi]}, \"interpolation\": \"LINEAR\"}}")
+    chans.push("{{\"sampler\": {samps.len - 1}, \"target\": {{\"node\": {bi}, \"path\": \"rotation\"}}}}")
+  samps.push("{{\"input\": {a_time}, \"output\": {a_hips}, \"interpolation\": \"LINEAR\"}}")
+  chans.push("{{\"sampler\": {samps.len - 1}, \"target\": {{\"node\": 0, \"path\": \"translation\"}}}}")
+  var images: [Str] = []
+  for i in imgs: images.push("{{\"bufferView\": {i}, \"mimeType\": \"image/png\"}}")
+  let json = "{{\"asset\": {{\"version\": \"2.0\", \"generator\": \"vchar\"}}, \"scene\": 0, \"scenes\": [{{\"nodes\": [{", ".join(roots)}]}}], " + "\"nodes\": [{", ".join(nodes)}], " + "\"meshes\": [{{\"name\": \"{mname}\", \"primitives\": [{{\"attributes\": {{\"POSITION\": {a_pos}, \"NORMAL\": {a_nrm}, \"TANGENT\": {a_tan}, \"TEXCOORD_0\": {a_uv}, \"JOINTS_0\": {a_jnt}, \"WEIGHTS_0\": {a_wgt}}}, \"indices\": {a_idx}, \"material\": 0}}]}}], " + "\"skins\": [{{\"joints\": [{", ".join(joints)}], \"inverseBindMatrices\": {a_ibm}, \"skeleton\": 0}}], " + "\"animations\": [{{\"name\": \"walk\", \"channels\": [{", ".join(chans)}], \"samplers\": [{", ".join(samps)}]}}], " + "\"materials\": [{{\"name\": \"{mname}\", \"pbrMetallicRoughness\": {{\"baseColorTexture\": {{\"index\": 0}}, \"metallicRoughnessTexture\": {{\"index\": 2}}, \"metallicFactor\": 1.0, \"roughnessFactor\": 1.0}}, \"normalTexture\": {{\"index\": 1}}}}], " + "\"samplers\": [{{\"magFilter\": 9729, \"minFilter\": 9729, \"wrapS\": 33071, \"wrapT\": 33071}}], " + "\"textures\": [{{\"sampler\": 0, \"source\": 0}}, {{\"sampler\": 0, \"source\": 1}}, {{\"sampler\": 0, \"source\": 2}}], " + "\"images\": [{", ".join(images)}], " + "\"bufferViews\": [{", ".join(b.views)}], " + "\"accessors\": [{", ".join(b.accs)}], " + "\"buffers\": [{{\"byteLength\": {b.bin.len}}}]}}"
+  var jb = bytes(json)
+  while jb.len % 4 != 0: jb.push(' ')
+  var out: [Byte] = []
+  le32(&out, 0x46546C67)
+  le32(&out, 2)
+  le32(&out, 12 + 8 + jb.len + 8 + b.bin.len)
+  le32(&out, jb.len)
+  le32(&out, 0x4E4F534A)
+  for c in jb: out.push(c)
+  le32(&out, b.bin.len)
+  le32(&out, 0x004E4942)
+  for c in b.bin: out.push(c)
+  return out

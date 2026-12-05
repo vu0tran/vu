@@ -1,0 +1,172 @@
+# rig: skin weights, the walk cycle and posing. Every part belongs to a bone, so a vertex's weights
+# come from how close it is to each part: the parts it lies on decide, and where two parts of
+# different bones meet (an elbow, where the upper arm's shape meets the forearm's) the weights blend
+# over a short distance. Bones rest unrotated (their frames are the world's axes, moved to their
+# joints), so a pose is a rotation per bone, and the hips' offset.
+import model
+from model import V, Model
+
+const FALLOFF = 0.012     # meters over which a part's pull fades past the nearest one
+
+type Q:
+  w, x, y, z: Float
+
+fn qmul(a: Q, b: Q) -> Q:
+  return Q(a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z, a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x, a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w)
+
+fn qaxis(ax: V, deg: Float) -> Q:
+  let h = deg * model.PI / 360.0
+  let s = h.sin()
+  let u = model.unit(ax)
+  return Q(h.cos(), u.x * s, u.y * s, u.z * s)
+
+fn qrot(q: Q, v: V) -> V:
+  # v + 2 w (u x v) + 2 u x (u x v), u the vector part
+  let u = V(q.x, q.y, q.z)
+  let t = model.scale(model.cross(u, v), 2.0)
+  return model.add(model.add(v, model.scale(t, q.w)), model.cross(u, t))
+
+type Weights:
+  joints: [Int]     # 4 per vertex
+  w: [Float]        # 4 per vertex, summing to 1
+
+fn weights(m: Model, pos: [V]) -> Weights:
+  let nb = m.bones.len
+  var js: [[Int]] = []
+  var ws: [[Float]] = []
+  for _ in 0..pos.len:
+    js.push([])
+    ws.push([])
+  par for i in 0..pos.len:
+    let p = pos[i]
+    var dmin = model.FAR
+    var ds: [Float] = []
+    for part in m.parts:
+      var d = model.FAR
+      if part.op == model.ADD:
+        d = model.sd_part(part, p)
+        dmin = min(dmin, d)
+      ds.push(d)
+    var acc: [Float] = [0.0] * nb
+    for k in 0..m.parts.len:
+      if ds[k] < model.FAR:
+        let e = (ds[k] - dmin) / FALLOFF
+        if e < 12.0: acc[m.parts[k].bone] += (-e).exp()
+    # the four largest
+    for _ in 0..4:
+      var bi = -1
+      var bv = 0.0
+      for b in 0..nb:
+        if acc[b] > bv:
+          bv = acc[b]
+          bi = b
+      if bi < 0:
+        js[i].push(0)
+        ws[i].push(0.0)
+      else:
+        js[i].push(bi)
+        ws[i].push(bv)
+        acc[bi] = 0.0
+    var s = 0.0
+    for k in 0..4: s += ws[i][k]
+    if s <= 0.0:
+      ws[i][0] = 1.0
+      js[i][0] = model.nearest_bone(m, p)
+    else:
+      for k in 0..4: ws[i][k] = ws[i][k] / s
+  var out = Weights([], [])
+  for i in 0..pos.len:
+    for k in 0..4:
+      out.joints.push(js[i][k])
+      out.w.push(ws[i][k])
+  return out
+
+type Pose:
+  rot: [Q]          # each bone's rotation, relative to its parent
+  off: V            # the hips' offset from rest
+
+const WALK_FRAMES = 24
+const WALK_SECONDS = 1.0
+
+fn depth_of(m: Model, b: Int) -> Int:
+  var d = 0
+  var p = m.bones[b].parent
+  while p >= 0:
+    d += 1
+    p = m.bones[p].parent
+  return d
+
+# A walk: the legs swing 25 degrees each way, the knee folds while its leg swings forward, the arms
+# swing against the legs, the hips bob twice a step and turn a little, the spine turns back, and
+# bones that aren't a humanoid's (a tail, ears) sway, each a little behind its parent.
+fn walk(m: Model, t: Float) -> Pose:
+  let ph = 2.0 * model.PI * t / WALK_SECONDS
+  let s = ph.sin()
+  let c = ph.cos()
+  let xa = V(1.0, 0.0, 0.0)
+  let ya = V(0.0, 1.0, 0.0)
+  var rot: [Q] = []
+  for i in 0..m.bones.len:
+    let n = m.bones[i].name
+    var q = Q(1.0, 0.0, 0.0, 0.0)
+    if n == "thigh_l": q = qaxis(xa, -25.0 * s)
+    elif n == "thigh_r": q = qaxis(xa, 25.0 * s)
+    elif n == "shin_l": q = qaxis(xa, 5.0 + 45.0 * max(c, 0.0).pow(1.5))
+    elif n == "shin_r": q = qaxis(xa, 5.0 + 45.0 * max(-c, 0.0).pow(1.5))
+    elif n == "foot_l": q = qaxis(xa, -10.0 * max(c, 0.0) + 8.0 * s)
+    elif n == "foot_r": q = qaxis(xa, -10.0 * max(-c, 0.0) - 8.0 * s)
+    elif n == "upperarm_l": q = qaxis(xa, 20.0 * s)
+    elif n == "upperarm_r": q = qaxis(xa, -20.0 * s)
+    elif n == "forearm_l": q = qaxis(xa, -15.0 + 8.0 * s)
+    elif n == "forearm_r": q = qaxis(xa, -15.0 - 8.0 * s)
+    elif n == "hips": q = qaxis(ya, 5.0 * s)
+    elif n == "spine": q = qaxis(ya, -3.0 * s)
+    elif n == "chest": q = qaxis(ya, -3.0 * s)
+    elif n == "neck": q = qaxis(ya, 2.0 * s)
+    elif n == "head": q = qaxis(xa, 2.0 * (2.0 * ph).sin())
+    elif n.startswith("clavicle") or n.startswith("hand"): q = Q(1.0, 0.0, 0.0, 0.0)
+    else:
+      # a bone of the character's own: sway side to side, later down the chain
+      let dpt = float(depth_of(m, i))
+      q = qaxis(ya, 12.0 * (ph - 0.7 * dpt).sin())
+    rot.push(q)
+  let bob = 0.018 * (2.0 * ph).cos() - 0.006
+  return Pose(rot, V(0.0, bob, 0.0))
+
+fn rest(m: Model) -> Pose:
+  var rot: [Q] = []
+  for _ in 0..m.bones.len: rot.push(Q(1.0, 0.0, 0.0, 0.0))
+  return Pose(rot, V(0.0, 0.0, 0.0))
+
+# each bone's rotation and joint position in the world, parents first (bones are listed after
+# their parents)
+fn world(m: Model, p: Pose, var wq: [Q], var wt: [V]):
+  for i in 0..m.bones.len:
+    let b = m.bones[i]
+    if b.parent < 0:
+      wq.push(p.rot[i])
+      wt.push(model.add(b.head, p.off))
+    else:
+      let pq = wq[b.parent]
+      let ptt = wt[b.parent]
+      let off = model.sub(b.head, m.bones[b.parent].head)
+      wq.push(qmul(pq, p.rot[i]))
+      wt.push(model.add(ptt, qrot(pq, off)))
+
+# the posed positions and normals
+fn skin(m: Model, p: Pose, pos: [V], nrm: [V], w: Weights, var opos: [V], var onrm: [V]):
+  var wq: [Q] = []
+  var wt: [V] = []
+  world(m, p, &wq, &wt)
+  for i in 0..pos.len:
+    var acc = V(0.0, 0.0, 0.0)
+    var nac = V(0.0, 0.0, 0.0)
+    for k in 0..4:
+      let wk = w.w[i * 4 + k]
+      if wk <= 0.0: continue
+      let b = w.joints[i * 4 + k]
+      let lp = model.sub(pos[i], m.bones[b].head)
+      acc = model.add(acc, model.scale(model.add(wt[b], qrot(wq[b], lp)), wk))
+      nac = model.add(nac, model.scale(qrot(wq[b], nrm[i]), wk))
+    opos.push(acc)
+    onrm.push(model.unit(nac))

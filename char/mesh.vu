@@ -1,0 +1,223 @@
+# mesh: the surface of a model as quads, yb surface nets on a sparse grid. Only blocks of 8x8x8 cells
+# that the surface can pass through are sampled (a block whose center is farther from the surface
+# than its half-diagonal holds none), so the work grows with the surface's area, not the volume.
+# Each cell the surface crosses gets one vertex (the mean of where its edges cross, then moved onto
+# the surface), and each grid edge the surface crosses gets the quad of the four cells around it.
+import model
+from model import V, Model
+
+const B = 8
+const S = 9          # samples along a block's side
+const S3 = 729
+
+type Mesh:
+  pos: [V]
+  nrm: [V]
+  quads: [Int]       # four vertex indices per quad, counterclockwise seen from outside
+
+type Grid:
+  org: V
+  cell: Float
+  bx: Int
+  yb: Int
+  bz: Int
+
+fn corner(g: Grid, gx: Int, gy: Int, gz: Int) -> V:
+  return V(g.org.x + float(gx) * g.cell, g.org.y + float(gy) * g.cell, g.org.z + float(gz) * g.cell)
+
+# where the surface crosses the edge from a (value da) to b (value db)
+fn cross_at(a: V, b: V, da: Float, db: Float) -> V:
+  let t = da / (da - db)
+  return model.lerp(a, b, t)
+
+# samples one block and makes its cells' vertices: the block's samples, then for each of its 512
+# cells the vertex's index in this block's list or -1
+fn block_verts(m: Model, g: Grid, bx: Int, yb: Int, bz: Int, detail: Bool, polish: Int, var vs: [V], var ns: [V], var ids: [Int], var s: [Float]):
+  for _ in 0..S3: s.push(0.0)
+  let gx0 = bx * B
+  let gy0 = yb * B
+  let gz0 = bz * B
+  for k in 0..S:
+    for j in 0..S:
+      for i in 0..S:
+        s[(k * S + j) * S + i] = model.sdf(m, corner(g, gx0 + i, gy0 + j, gz0 + k), detail)
+  for i in 0..B * B * B: ids.push(-1)
+  for k in 0..B:
+    for j in 0..B:
+      for i in 0..B:
+        let i0 = (k * S + j) * S + i
+        let c0 = s[i0]
+        let c1 = s[i0 + 1]
+        let c2 = s[i0 + S]
+        let c3 = s[i0 + S + 1]
+        let c4 = s[i0 + S * S]
+        let c5 = s[i0 + S * S + 1]
+        let c6 = s[i0 + S * S + S]
+        let c7 = s[i0 + S * S + S + 1]
+        var inside = 0
+        if c0 < 0.0: inside += 1
+        if c1 < 0.0: inside += 1
+        if c2 < 0.0: inside += 1
+        if c3 < 0.0: inside += 1
+        if c4 < 0.0: inside += 1
+        if c5 < 0.0: inside += 1
+        if c6 < 0.0: inside += 1
+        if c7 < 0.0: inside += 1
+        if inside == 0 or inside == 8: continue
+        # the mean of the edge crossings
+        var sx = 0.0
+        var sy = 0.0
+        var sz = 0.0
+        var n = 0
+        let vals = [c0, c1, c2, c3, c4, c5, c6, c7]
+        for e in 0..12:
+          var a = 0
+          var b = 0
+          if e < 4:
+            a = e * 2
+            b = a + 1
+          elif e < 8:
+            let q = e - 4
+            a = (q / 2) * 4 + (q % 2)
+            b = a + 2
+          else:
+            a = e - 8
+            b = a + 4
+          let da = vals[a]
+          let db = vals[b]
+          if (da < 0.0) != (db < 0.0):
+            let t = da / (da - db)
+            let ax = float(a % 2)
+            let ay = float((a / 2) % 2)
+            let az = float(a / 4)
+            let bxf = float(b % 2)
+            let byf = float((b / 2) % 2)
+            let bzf = float(b / 4)
+            sx += ax + (bxf - ax) * t
+            sy += ay + (byf - ay) * t
+            sz += az + (bzf - az) * t
+            n += 1
+        let fnn = float(n)
+        var p = V(g.org.x + (float(gx0 + i) + sx / fnn) * g.cell, g.org.y + (float(gy0 + j) + sy / fnn) * g.cell, g.org.z + (float(gz0 + k) + sz / fnn) * g.cell)
+        for _ in 0..polish:
+          let d = model.sdf(m, p, detail)
+          let nn = model.normal(m, p, detail)
+          # stay inside the cell's neighborhood: a step at most a cell long
+          let st = model.clamp(d, -g.cell, g.cell)
+          p = model.sub(p, model.scale(nn, st))
+        ids[(k * B + j) * B + i] = vs.len
+        vs.push(p)
+        ns.push(model.normal(m, p, detail))
+
+fn build(m: Model, cell: Float, detail: Bool, polish: Int) -> Mesh:
+  let pad = 2.0 * cell
+  let org = model.sub(m.lo, V(pad, pad, pad))
+  let ext = model.sub(model.add(m.hi, V(pad, pad, pad)), org)
+  let bc = cell * float(B)
+  let g = Grid(org, cell, int((ext.x / bc).ceil()), int((ext.y / bc).ceil()), int((ext.z / bc).ceil()))
+  # the blocks the surface may cross
+  let half = bc * 0.8660254037844386
+  var margin = 0.0
+  for p in m.parts:
+    if detail: margin = max(margin, abs(p.bamp))
+  let nall = g.bx * g.yb * g.bz
+  var slot: [Int] = [-1] * nall
+  var act: [Int] = []
+  # test the block centers in parallel, a row of blocks at a time
+  var rows: [[Int]] = []
+  for _ in 0..g.bz * g.yb: rows.push([])
+  par for r in 0..g.bz * g.yb:
+    let bz = r / g.yb
+    let yb = r % g.yb
+    for bx in 0..g.bx:
+      let c = V(org.x + (float(bx) + 0.5) * bc, org.y + (float(yb) + 0.5) * bc, org.z + (float(bz) + 0.5) * bc)
+      let d = model.sdf(m, c, false)
+      if abs(d) <= half * 1.6 + margin + cell:
+        rows[r].push(bx)
+  for r in 0..rows.len:
+    let bz = r / g.yb
+    let yb = r % g.yb
+    for bx in rows[r]:
+      let id = (bz * g.yb + yb) * g.bx + bx
+      slot[id] = act.len
+      act.push(id)
+  # sample the blocks and make their vertices, in parallel
+  let na = act.len
+  var bvs: [[V]] = []
+  var bns: [[V]] = []
+  var bids: [[Int]] = []
+  var bsm: [[Float]] = []
+  for _ in 0..na:
+    bsm.push([])
+    bvs.push([])
+    bns.push([])
+    bids.push([])
+  par for a in 0..na:
+    let id = act[a]
+    let bx = id % g.bx
+    let yb = (id / g.bx) % g.yb
+    let bz = id / (g.bx * g.yb)
+    block_verts(m, g, bx, yb, bz, detail, polish, &bvs[a], &bns[a], &bids[a], &bsm[a])
+  var base: [Int] = []
+  var pos: [V] = []
+  var nrm: [V] = []
+  for a in 0..na:
+    base.push(pos.len)
+    for v in bvs[a]: pos.push(v)
+    for v in bns[a]: nrm.push(v)
+  # the quads: for each edge from a cell's low corner, the four cells around it
+  var quads: [Int] = []
+  for a in 0..na:
+    let id = act[a]
+    let bx = id % g.bx
+    let yb = (id / g.bx) % g.yb
+    let bz = id / (g.bx * g.yb)
+    for k in 0..B:
+      for j in 0..B:
+        for i in 0..B:
+          let me = bids[a][(k * B + j) * B + i]
+          if me < 0: continue
+          let gx = bx * B + i
+          let gy = yb * B + j
+          let gz = bz * B + k
+          # the cell's low corner and its three neighbors along the axes are this cell's corners 0,
+          # 1, 2, 4; the edge from corner 0 along an axis is shared with three cells on the low sides
+          let s0 = (k * S + j) * S + i
+          let c0 = bsm[a][s0]
+          edge(g, slot, bids, base, gx, gy, gz, 0, c0, bsm[a][s0 + 1], &quads)
+          edge(g, slot, bids, base, gx, gy, gz, 1, c0, bsm[a][s0 + S], &quads)
+          edge(g, slot, bids, base, gx, gy, gz, 2, c0, bsm[a][s0 + S * S], &quads)
+  return Mesh(pos, nrm, quads)
+
+fn cell_vert(g: Grid, slot: [Int], bids: [[Int]], base: [Int], gx: Int, gy: Int, gz: Int) -> Int:
+  if gx < 0 or gy < 0 or gz < 0: return -1
+  let bx = gx / B
+  let yb = gy / B
+  let bz = gz / B
+  if bx >= g.bx or yb >= g.yb or bz >= g.bz: return -1
+  let s = slot[(bz * g.yb + yb) * g.bx + bx]
+  if s < 0: return -1
+  let l = bids[s][((gz % B) * B + (gy % B)) * B + (gx % B)]
+  if l < 0: return -1
+  return base[s] + l
+
+fn edge(g: Grid, slot: [Int], bids: [[Int]], base: [Int], gx: Int, gy: Int, gz: Int, axis: Int, d0: Float, d1: Float, var quads: [Int]):
+  if (d0 < 0.0) == (d1 < 0.0): return
+  var q: [Int] = []
+  if axis == 0:
+    q = [cell_vert(g, slot, bids, base, gx, gy - 1, gz - 1), cell_vert(g, slot, bids, base, gx, gy, gz - 1), cell_vert(g, slot, bids, base, gx, gy, gz), cell_vert(g, slot, bids, base, gx, gy - 1, gz)]
+  elif axis == 1:
+    q = [cell_vert(g, slot, bids, base, gx - 1, gy, gz - 1), cell_vert(g, slot, bids, base, gx - 1, gy, gz), cell_vert(g, slot, bids, base, gx, gy, gz), cell_vert(g, slot, bids, base, gx, gy, gz - 1)]
+  else:
+    q = [cell_vert(g, slot, bids, base, gx - 1, gy - 1, gz), cell_vert(g, slot, bids, base, gx, gy - 1, gz), cell_vert(g, slot, bids, base, gx, gy, gz), cell_vert(g, slot, bids, base, gx - 1, gy, gz)]
+  if q[0] < 0 or q[1] < 0 or q[2] < 0 or q[3] < 0: return
+  if d0 < 0.0:
+    quads.push(q[0])
+    quads.push(q[1])
+    quads.push(q[2])
+    quads.push(q[3])
+  else:
+    quads.push(q[0])
+    quads.push(q[3])
+    quads.push(q[2])
+    quads.push(q[1])

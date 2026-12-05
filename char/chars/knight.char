@@ -1,0 +1,27 @@
+name Knight
+param build 1.15
+material steel #a7b0ba rough=0.3 metal=1
+material dark #3a3f46 rough=0.4 metal=1
+material cloth #7a1f2b rough=0.85
+material leather #5a3b22 rough=0.7
+material skin #c8956e rough=0.6
+skeleton humanoid height=1.85 shoulders=1.1 legs=1.0 head=1.0
+
+# body
+part torso capsule a=@spine b=@neck+0,-0.05,0 r=0.15*build r2=0.17*build color=steel blend=0.03
+part belly ellipsoid at=@spine+0,-0.02,0.01 size=0.15*build,0.12,0.12 color=steel blend=0.04
+part pelvis ellipsoid at=@hips size=0.16*build,0.1,0.11 color=cloth blend=0.03
+part tabard box at=@hips+0,-0.16,0.08 size=0.13,0.2,0.015 round=0.01 color=cloth blend=0.02
+part neck capsule a=@neck b=@head r=0.05 color=dark
+part helm capsule a=@head+0,0.03,0 b=@headtop+0,-0.07,0 r=0.11 r2=0.115 color=steel blend=0.01
+cut visor box at=@head+0,0.075,0.11 size=0.075,0.008,0.05 color=#101010 blend=0.003
+part crest box at=@headtop+0,-0.01,0 size=0.012,0.03,0.1 round=0.01 color=cloth blend=0.01
+part pauldron ellipsoid at=@upperarm_l+0.01,0.03,0 size=0.1,0.07,0.1 rot=0,0,-25 color=steel blend=0.01 mirror
+part upperarm capsule a=@upperarm_l b=@forearm_l r=0.055 r2=0.05 color=dark blend=0.02 mirror
+part forearm capsule a=@forearm_l b=@hand_l r=0.052 r2=0.045 color=steel blend=0.02 mirror
+part hand sphere at=@hand_l+0.03,-0.03,0 r=0.045 color=leather blend=0.02 mirror
+part thigh capsule a=@thigh_l b=@shin_l r=0.08 r2=0.06 color=dark blend=0.03 mirror
+part knee sphere at=@shin_l+0,0,0.03 r=0.055 color=steel blend=0.01 mirror
+part shin capsule a=@shin_l b=@foot_l r=0.06 r2=0.05 color=steel blend=0.02 mirror
+part boot capsule a=@heel_l+0,0.03,0 b=@toe_l+0,0.03,0 r=0.05 r2=0.045 color=leather blend=0.02 mirror
+part belt torus at=@hips+0,0.06,0 r=0.15*build r2=0.02 color=leather bump=noise amp=0.002 freq=200
