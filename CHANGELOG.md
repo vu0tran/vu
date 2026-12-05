@@ -7796,7 +7796,11 @@ the one in order. 400,000 passes of a 200-step function: a hit at pass 320,000 i
   pass (`for i in -50..-10`) counted as none, and the loop as written started at its end: the variable
   kept its first value. Fixed with `HI` as the mark (no pass is `HI`). My mistakes: a
   `sed` that left half a loop in a test, a model of a function that always returned 0 on a match.
-  ASan/UBSan and TSan clean.
+  ASan/UBSan and TSan clean. Then `run_cli.sh`: an outer loop in 1304 lost its index on `r`, because
+  `lix_scan` saw `r` read in the search's par loop. It now looks at such a loop as written, and
+  `alone_why` keeps a loop on one thread when a list it reads is searched through an index around it
+  (the index is built as the searches go; the outer loop's copy without one still gets the parallel
+  search).
 
 **Looked at and left.** An Int loop writing a list (`ys[i] = (ys[i] * 3 + xs[i]) & mask`): Vu 0.356
 s for 409.6M elements, C without checks 0.159 s, C with the checks deferred into a flag 0.350 s, so a

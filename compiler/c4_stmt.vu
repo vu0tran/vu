@@ -929,6 +929,7 @@ fn alone_why(var g: G, lp: Node) -> Str:
   var names: [Str] = []
   nl_names(lp, &names)
   for nm in names:
+    if g.lix.get(nm, "") != "": return "it reads " + nm + ", searched through an index around it"
     let v = lookup(g, nm)
     if v >= 0 and g.vars[v].nlw != "": return "it reads " + nm + ", kept narrow"
     if v >= 0 and g.vars[v].bits: return "it reads " + nm + ", kept as bits"
@@ -7630,6 +7631,10 @@ type LixUse:
 fn lix_scan(g: G, e: Node, xs: Str, var u: LixUse):
   if u.bad: return
   let k = e.k
+  # (a loop with a parallel form beside it: as written; alone_why keeps it so where it reads xs)
+  if k == "if" and e.op == "parmap" and (e.name2 == "elem" or e.name2 == "red" or e.name2 == "find") and e.kids.len == 3:
+    lix_scan(g, e.kids[1], xs, &u)
+    return
   if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or (k == "range" and e.is_par):
     if names_node(e, xs): u.bad = true
     return
