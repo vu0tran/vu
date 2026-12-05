@@ -7634,6 +7634,21 @@ Tests: `tests/targeted/1715` to `1726`, `tests/modules/64_opfn_across`.
 (`t1 * a + t2 * b + n * h` for `add(add(scale(t1, a), scale(t2, b)), scale(n, h))`): the same image
 bytes, and 49.19 G instructions and 0.47 s for a 384² image at 64 paths, before and after.
 
+**If expressions: `a if c else b`.** Before, a value that depended on a condition took `var x = b`
+and an if statement. Parsed where an `else` fallback may follow a value (so in `let`, `return`,
+assignments, arguments, list and map items and interpolations); generated as C's `?:` over the two
+values, each on its own path, with the paths' moves merged as an if statement's are. A `?` in either
+value is refused (hoisted, it would run on both paths). The check that refused `"{"x"}"` (a brace meant
+literally) now refuses only a lone string inside, so `"{"yes" if ok else "no"}"` compiles.
+Attack rounds: (1) laziness (an index past the end, a logging call), owned Strs and a list moved on
+one path, nil to `T?`, Int literal to Float, chains, interpolation, struct fields, a while condition:
+right; two unclear messages (`g() else 0 if c else 1` said "expected end of line", an if expression
+as a statement said it "computes a value"), both rewritten. (2) Precedence (`1 + 2 if c else 3 * 4`),
+fallbacks inside values, closures, list items, Byte from an expected type, the same Str in both
+values: nothing found. (3) Loops the optimizer rewrites (an index guarded by the condition, run 5
+past the list's end, under the sanitizers), a par loop, `vu fmt` unchanged: nothing found. Tests
+1734 to 1738.
+
 **`match` on Int, Byte and Str values.** `match n:` with arms `0:`, `1, 2, 3:`, `4..=9:`, `-5..0:`,
 `'a'..='z':` or `"add", "+":`, and a `_` arm, which it requires. Before, an arm had to be an enum
 variant ("expected a pattern like Num(v) or _"). The checker turns it into an if chain over a

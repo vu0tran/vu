@@ -72,6 +72,7 @@ is in `SPEC.md`; `README.md` introduces it, and history and measurements are in 
   (`"{id("}}")}"`). Strings may appear inside `{...}`.
 - `else` (a fallback for a call that can fail, or for a nil optional) binds loosest: inside a
   larger expression, put it in parentheses: `print((f() else "?") + "!")`. Not in a condition.
+- `a if c else b` is an if expression (only the chosen value is computed).
 - `match` works on enums, calls that can fail, and Int, Byte or Str values (literal arms and a `_`).
 - Moving: `let y = x` moves lists, structs and enums. `let y = s.field` of a non-Str value is
   a read-only view that freezes `s` until the block ends (so `s.push`/`s = ...` fail). Copy

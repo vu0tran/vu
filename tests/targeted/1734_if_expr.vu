@@ -1,0 +1,52 @@
+# attack: a if c else b computes only the value chosen (an index that would stop, a call that logs), keeps owned Strs and moves a list on one path, makes nil and T a T?, an Int literal beside a Float a Float, chains, and works in interpolation, arguments, struct fields and a while condition
+# expect: output -1|b b|negzeropos|keepkeep!|1|0|2.0|1|yes|bob2|3|1
+type P:
+  name: Str
+  n: Int
+
+fn noisy(var log: [Str], s: Str) -> Str:
+  log.push(s)
+  return s
+
+fn sign(n: Int) -> Str: return "neg" if n < 0 else "zero" if n == 0 else "pos"
+
+fn find(xs: [Int], x: Int) -> Int?:
+  for i in 0..xs.len:
+    if xs[i] == x: return i
+  return nil
+
+fn main():
+  var out: [Str] = []
+  let xs: [Int] = []
+  # the value not chosen isn't computed: xs[0] would stop the program
+  let first = xs[0] if xs.len > 0 else -1
+  out.push("{first}")
+  var log: [Str] = []
+  let w = noisy(&log, "a") if first > 0 else noisy(&log, "b")
+  out.push(w + " " + " ".join(log))
+  out.push(sign(-3) + sign(0) + sign(9))
+  # owned values: a Str kept, a list moved in one path only
+  var s = "keep"
+  let t = s if s.len > 2 else "short"
+  s += "!"
+  out.push(t + s)
+  var ys = [1, 2, 3]
+  var zs = [9]
+  let pick = ys if zs.len > 5 else zs
+  out.push("{pick.len}")
+  # nil and a value make an optional; an Int literal beside a Float is a Float
+  let o = nil if first < 0 else 5
+  out.push("{o else 0}")
+  let f = 2 if first < 0 else 0.5
+  out.push("{f:.1}")
+  let i = find([4, 5], 5) if true else nil
+  out.push("{i else -1}")
+  # in interpolation, arguments, conditions, struct fields, and as a return
+  out.push("{"yes" if pick.len == 1 else "no"}")
+  let p = P("ann" if pick.len > 1 else "bob", 1 if s == "x" else 2)
+  out.push(p.name + "{p.n}")
+  var k = 0
+  while (k if k < 3 else 100) < 50: k += 1
+  out.push("{k}")
+  out.push("{max(1 if k > 0 else 9, 0)}")
+  print("|".join(out))

@@ -1,0 +1,34 @@
+# attack: if expressions in loops the optimizer rewrites (an index guarded by the condition past the list's end, a Float clamp in place, a positive sum), owned temporaries only on the path taken, and a par loop
+# expect: output 5 -5 1617|1.5 0 3 0|S,S,S,big3,big4|0 -1 4 -3 16 -5 36 -7
+fn sum_guarded(xs: [Int], n: Int) -> Int:
+  var t = 0
+  for i in 0..n: t += xs[i] if i < xs.len else 1
+  return t
+
+fn clamp_all(var xs: [Float]):
+  for i in 0..xs.len: xs[i] = 0.0 if xs[i] < 0.0 else xs[i]
+
+fn pos_sum(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s += x if x > 0 else 0
+  return s
+
+fn label(i: Int) -> Str: return ("big" + "{i}") if i > 2 else "s".upper()
+
+fn main():
+  var out: [Str] = []
+  var xs: [Int] = []
+  for i in 0..1000: xs.push(i * 7 % 13 - 6)
+  out.push("{sum_guarded(xs, 1005)} {sum_guarded(xs, 10)} {pos_sum(xs)}")
+  var fs = [1.5, -2.0, 3.0, -0.5]
+  clamp_all(&fs)
+  out.push("{fs[0]} {fs[1]} {fs[2]} {fs[3]}")
+  var ls: [Str] = []
+  for i in 0..5: ls.push(label(i))
+  out.push(",".join(ls))
+  var sq = [0] * 8
+  par for i in 0..8: sq[i] = i * i if i % 2 == 0 else -i
+  var q = ""
+  for v in sq: q += "{v} "
+  out.push(q.strip())
+  print("|".join(out))

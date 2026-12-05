@@ -1,0 +1,7 @@
+# attack: an else fallback followed by if is ambiguous without parentheses
+# expect: reject an 'else' fallback before an if expression's 'if' needs parentheses
+fn g() -> Int?: return nil
+fn main():
+  let c = true
+  let v = g() else 0 if c else 1
+  print("{v}")

@@ -2110,6 +2110,22 @@ fn match_num(var p: Parser) -> Str:
 # `f(x) else default`: a statement-level fallback for a call that can fail. Replaces e with
 # orelse(e, default) when `else` follows. (Parameters are borrowed, so e is swapped, not moved.)
 fn parse_handled(var p: Parser, var e: Node):
+  if at_kw(p, "if"):
+    # a if c else b: an if expression (each value computed only when it's chosen)
+    let il = advance(&p).line
+    var x = new_node(&p, "ifx", il)
+    let c = parse_expr(&p)
+    if not at_kw(p, "else"): report(p.ctx, il, "an if expression needs a value for when the condition is false: a if c else b")
+    advance(&p)
+    var b = parse_expr(&p)
+    parse_handled(&p, &b)
+    var a = blank_node()
+    swap(&a, &e)
+    x.kids.push(c)
+    x.kids.push(a)
+    x.kids.push(b)
+    swap(&e, &x)
+    return
   if at_kw(p, "else"):
     let ln = advance(&p).line
     var o = new_node(&p, "orelse", ln)
@@ -2139,6 +2155,7 @@ fn parse_handled(var p: Parser, var e: Node):
         o.op = "assign"
       else:
         o.kids.push(d)
+        if at_kw(p, "if"): report(p.ctx, ln, "an 'else' fallback before an if expression's 'if' needs parentheses: (f(x) else d) if c else b")
     swap(&e, &o)
 
 fn parse_for(var p: Parser) -> Node:
@@ -2576,7 +2593,13 @@ fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
       # "{") and s.endswith("}") is one string interpolating the string ") and s.endswith(": a brace
       # meant literally. A string that is nothing but one interpolation of a string literal gains
       # nothing from it, so that's refused ("a{"\0"}b", with text around it, is fine).
-      if i == 0 and j == raw.len - 1 and inner.len >= 2 and inner[0] == '"' and inner[inner.len - 1] == '"':
+      # (only when the inside is one string: "{"a" if c else "b"}" is an if expression)
+      var q = 1
+      if inner.len >= 2 and inner[0] == '"':
+        while q < inner.len and inner[q] != '"':
+          if inner[q] == '\\': q += 1
+          q += 1
+      if i == 0 and j == raw.len - 1 and inner.len >= 2 and inner[0] == '"' and q == inner.len - 1:
         report(p.ctx, line, "this '{{' starts an interpolation of just a string, so it's a brace meant literally: write '{{{{' for '{{' and '}}}}' for '}}' (\"{{{{\" is a one-brace string)")
       var zero = ""
       var width = ""

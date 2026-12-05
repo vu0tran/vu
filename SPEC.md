@@ -1264,6 +1264,14 @@ unordered for i in 0..n: s += x(i)   # its sums may be split and reassociated, i
 break / continue / return
 ```
 
+`a if c else b` is a value: `a` when `c` is true, else `b`, and only the one chosen is computed
+(`xs[0] if xs.len > 0 else -1` is safe). It works anywhere a value does (`let`, arguments,
+interpolations, conditions), binds looser than `or`, and chains: `"neg" if n < 0 else "zero" if n
+== 0 else "pos"`. Its two values have one type, except that `nil` and a `T` make a `T?` and an Int
+literal beside a Float is a Float. A move in one value is a move on that path only, as in an if
+statement. A `?` can't be inside it, and an `else` fallback before its `if` needs parentheses:
+`(f(x) else 0) if c else 1`.
+
 Operators: `+ - * / %` (Int `/` truncates), `<< >> & | ^` (Int and Byte), `== != < > <= >=`,
 `and or not` (`and` and `or` stop as soon as the answer is known, so `i < xs.len and xs[i] > 0` is
 safe), and `+` to join strings. Arithmetic stops the program on overflow; for hashes, checksums and

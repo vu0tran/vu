@@ -1,0 +1,12 @@
+# attack: a ? inside an if expression's value would be hoisted and run even when the other value is chosen
+# expect: reject '?' can't be used in an if expression's value
+type E:
+  Bad
+fn f(n: Int) -> Int throws E:
+  if n < 0: fail Bad
+  return n
+fn g() -> Int throws E:
+  let c = false
+  return f(-1)? if c else 0
+fn main():
+  print("{g() else 9}")

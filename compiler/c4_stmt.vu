@@ -60,6 +60,11 @@ fn hoist_walk(var g: G, e: Node, top: Bool, var h: Hoist):
     hoist_walk(&g, e.kids[0], false, &h)
     hoist_refuse(g, e.kids[1], "on the right of '" + e.op + "' (it would run even when '" + e.op + "' skips that side); use an if instead")
     return
+  if e.k == "ifx":
+    hoist_walk(&g, e.kids[0], false, &h)
+    hoist_refuse(g, e.kids[1], "in an if expression's value (it would run even when that value isn't chosen); use an if statement")
+    hoist_refuse(g, e.kids[2], "in an if expression's value (it would run even when that value isn't chosen); use an if statement")
+    return
   if e.k == "orelse":
     hoist_walk(&g, e.kids[0], top, &h)
     if not e.flag: hoist_refuse(g, e.kids[1], "in an 'else' fallback (it would run even when the fallback isn't needed)")
@@ -1899,6 +1904,7 @@ fn s_spawn(var g: G, n: Node) -> Bool:
 
 fn s_exprstmt(var g: G, n: Node) -> Bool:
   let e = n.kids[0]
+  if e.k == "ifx": err(g, n.line, "an if expression is a value, and this line does nothing with it; to run one of two things, use an if statement")
   if e.k != "call" and e.k != "try" and e.k != "orelse":
     err(g, n.line, "this line computes a value but does nothing with it; assign it with 'let x = ...'")
   var code = ""
