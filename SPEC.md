@@ -1184,6 +1184,16 @@ vu build fib.vu --memo-train "30" -o fib    # trained on a run with the argument
 vu: memo: fib: cached (2692537 calls, 100.0% would hit, a hit saves 224 ns, a lookup costs 12 ns: net 565.1 ms)
 ```
 
+Without `--memo-*`, an optimized build (`vu build`, `vu run --release`) caches some functions by default,
+with no training: those that can be cached (below) whose arguments are Int, Bool or Byte and whose
+result is a number (a Float argument, from a continuous range, almost never repeats), and whose call
+does enough to beat a lookup: it calls itself, or its loops make about 256 passes or more (a loop to a
+literal bound counts its passes; any other, 1,000). A function whose recursion forks (Parallel
+recursion) isn't. Each cache turns itself off when fewer than 1 in 10 lookups hit, as below, so a
+function whose keys don't repeat pays a load and a branch a call from then on. `VU_MEMO=off` builds
+without. A loop on threads summing such a function over 400,000 keys, 20,000 distinct: 0.59 s and
+5.4 cpu-s uncached, 0.05 s and 0.28 cpu-s cached.
+
 `--memo-train ARGS` builds the program with every function that can be cached counted, runs it with
 those arguments, and builds it again with a cache in front of the functions where the training run's
 repeated calls cost clearly more than looking them up: the calls that would have hit, times what they

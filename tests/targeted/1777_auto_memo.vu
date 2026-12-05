@@ -1,0 +1,51 @@
+# attack: functions cached by default (no --memo-*): a loop on threads calling a pure function with a loop whose keys repeat across threads (found in the level they share), one called with keys that never repeat (its cache turns itself off), a recursive one with three Int parameters, a Bool result, and a function with a Float parameter (never cached)
+# expect: output 99822184 100096859 56 16796 true 19.0
+fn cost(k: Int) -> Int:
+  var h = k
+  for i in 0..2000: h = (h * 31 + i) % 1000003
+  return h % 1000
+
+fn uniq(k: Int) -> Int:
+  var h = k
+  for i in 0..k % 7 + 300: h = (h * 17 + i) % 10007
+  return h
+
+fn paths(a: Int, b: Int, m: Int) -> Int:
+  if a == 0 or b == 0: return 1
+  return (paths(a - 1, b, m) + paths(a, b - 1, m)) % m
+
+fn cat(n: Int) -> Int:
+  if n <= 1: return 1
+  var s = 0
+  for i in 0..n: s += cat(i) * cat(n - 1 - i)
+  return s
+
+fn even_steps(n: Int) -> Bool:
+  var c = n
+  var k = 0
+  while c != 1:
+    if c % 2 == 0: c = c / 2
+    else: c = 3 * c + 1
+    k += 1
+  return k % 2 == 0
+
+fn scale(x: Float) -> Float:
+  var s = 0.0
+  for i in 0..400: s += x / (float(i) + 1.0)
+  return s
+
+fn main():
+  var xs: [Int] = []
+  var x = 5
+  for i in 0..200000:
+    x = (x * 1103515245 + 12345) % 2147483648
+    xs.push(x % 5000)
+  var t = 0
+  for v in xs: t += cost(v)
+  var u = 0
+  for i in 0..20000: u += uniq(i)
+  var e = 0
+  for v in xs:
+    if even_steps(v % 100 + 1): e += 1
+  let s = scale(1.0) + scale(2.0)
+  print("{t} {u} {paths(12, 12, 1000) % 100} {cat(10)} {e > 0} {int(s * 100.0) / 100}.{int(s * 1000.0) % 100 / 10}")
