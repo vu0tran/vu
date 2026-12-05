@@ -1,27 +1,57 @@
 name Knight
-param build 1.15
-material steel #a7b0ba rough=0.3 metal=1
-material dark #3a3f46 rough=0.4 metal=1
-material cloth #7a1f2b rough=0.85
-material leather #5a3b22 rough=0.7
-material skin #c8956e rough=0.6
-skeleton humanoid height=1.85 shoulders=1.1 legs=1.0 head=1.0
+# a knight in plate over mail, a red tabard, a plumed great helm and a sword at the hip
+param build 1.1
+material steel #b4bcc6 rough=0.28 metal=1
+material mail #6d737b rough=0.45 metal=1
+material cloth #8c1d2c rough=0.85
+material gold #d4a640 rough=0.3 metal=1
+material leather #5b3a22 rough=0.7
+skeleton humanoid height=1.85 shoulders=1.08
 
-# body
-part torso capsule a=@spine b=@neck+0,-0.05,0 r=0.15*build r2=0.17*build color=steel blend=0.03
-part belly ellipsoid at=@spine+0,-0.02,0.01 size=0.15*build,0.12,0.12 color=steel blend=0.04
-part pelvis ellipsoid at=@hips size=0.16*build,0.1,0.11 color=cloth blend=0.03
-part tabard box at=@hips+0,-0.16,0.08 size=0.13,0.2,0.015 round=0.01 color=cloth blend=0.02
-part neck capsule a=@neck b=@head r=0.05 color=dark
-part helm capsule a=@head+0,0.03,0 b=@headtop+0,-0.07,0 r=0.11 r2=0.115 color=steel blend=0.01
-cut visor box at=@head+0,0.075,0.11 size=0.075,0.008,0.05 color=#101010 blend=0.003
-part crest box at=@headtop+0,-0.01,0 size=0.012,0.03,0.1 round=0.01 color=cloth blend=0.01
-part pauldron ellipsoid at=@upperarm_l+0.01,0.03,0 size=0.1,0.07,0.1 rot=0,0,-25 color=steel blend=0.01 mirror
-part upperarm capsule a=@upperarm_l b=@forearm_l r=0.055 r2=0.05 color=dark blend=0.02 mirror
-part forearm capsule a=@forearm_l b=@hand_l r=0.052 r2=0.045 color=steel blend=0.02 mirror
-part hand sphere at=@hand_l+0.03,-0.03,0 r=0.045 color=leather blend=0.02 mirror
-part thigh capsule a=@thigh_l b=@shin_l r=0.08 r2=0.06 color=dark blend=0.03 mirror
-part knee sphere at=@shin_l+0,0,0.03 r=0.055 color=steel blend=0.01 mirror
-part shin capsule a=@shin_l b=@foot_l r=0.06 r2=0.05 color=steel blend=0.02 mirror
-part boot capsule a=@heel_l+0,0.03,0 b=@toe_l+0,0.03,0 r=0.05 r2=0.045 color=leather blend=0.02 mirror
-part belt torus at=@hips+0,0.06,0 r=0.15*build r2=0.02 color=leather bump=noise amp=0.002 freq=200
+# mail under everything: torso, upper arms, thighs
+part mailtorso capsule a=@spine b=@neck+0,-0.07,0 r=0.13*build r2=0.13*build color=mail bump=scales amp=0.0015 freq=220 blend=0.03
+part mailhips ellipsoid at=@hips+0,-0.02,0 size=0.16*build,0.11,0.12 color=mail bump=scales amp=0.0015 freq=220 blend=0.03
+part upperarm capsule a=@upperarm_l b=@forearm_l r=0.06 r2=0.054 color=mail bump=scales amp=0.0015 freq=220 blend=0.02 mirror
+part thigh capsule a=@thigh_l b=@shin_l r=0.078 r2=0.058 color=mail bump=scales amp=0.0015 freq=220 blend=0.03 mirror
+# breastplate, a ridge down its middle, and a fauld of three lames over the belly
+part breast ellipsoid at=@chest+0,-0.02,0.04 size=0.19*build,0.18,0.14 color=steel blend=0.01
+part ridge capsule a=@chest+0,-0.16,0.172 b=@chest+0,0.1,0.168 r=0.012 color=steel blend=0.02
+part backplate ellipsoid at=@chest+0,-0.02,-0.03 size=0.185*build,0.18,0.12 color=steel blend=0.02
+part lame1 cylinder a=@spine+0,0.02,0.005 b=@spine+0,0.065,0.005 r=0.165*build round=0.008 color=steel blend=0.005
+part lame2 cylinder a=@spine+0,-0.035,0.005 b=@spine+0,0.01,0.005 r=0.17*build round=0.008 color=steel blend=0.005
+# tabard over the plate, open at the sides, with a gold band at the hem
+part tabard box at=@hips+0,-0.1,0.125 size=0.12,0.24,0.012 round=0.01 rot=-6,0,0 color=cloth bump=wrinkle amp=0.003 freq=25 blend=0.015
+part tabardback box at=@hips+0,-0.1,-0.115 size=0.12,0.24,0.012 round=0.01 rot=6,0,0 color=cloth bump=wrinkle amp=0.003 freq=25 blend=0.015
+part hem box at=@hips+0,-0.33,0.152 size=0.125,0.014,0.016 round=0.006 rot=-6,0,0 color=gold
+part hemback box at=@hips+0,-0.33,-0.142 size=0.125,0.014,0.016 round=0.006 rot=6,0,0 color=gold
+part belt torus at=@hips+0,0.05,0 r=0.165*build r2=0.018 color=leather bump=noise amp=0.0015 freq=150
+part buckle box at=@hips+0,0.05,0.185 size=0.03,0.025,0.01 round=0.005 color=gold
+# gorget and great helm: a flat-topped drum with a visor slit, breaths and a plume
+part gorget cylinder a=@neck+0,-0.04,0 b=@neck+0,0.05,0 r=0.085 round=0.02 color=steel blend=0.01
+part helm cylinder a=@head+0,-0.015,0.01 b=@headtop+0,-0.005,0.01 r=0.118 round=0.03 color=steel blend=0.01
+part helmrim torus at=@head+0,0.125,0.01 r=0.118 r2=0.01 color=steel blend=0.004
+cut slit box at=@head+0,0.1,0.13 size=0.085,0.008,0.04 color=#0b0b0d blend=0.002
+cut breath1 sphere at=@head+0.05,0.03,0.128 r=0.006 color=#0b0b0d
+cut breath2 sphere at=@head+0.07,0.045,0.12 r=0.006 color=#0b0b0d
+cut breath3 sphere at=@head+0.05,0.06,0.128 r=0.006 color=#0b0b0d
+part crossv box at=@head+0,0.08,0.124 size=0.01,0.06,0.006 round=0.004 color=gold blend=0.004
+part plume capsule a=@headtop+0,0.01,0.09 b=@headtop+0,0.03,-0.08 r=0.03 r2=0.04 color=cloth bump=wrinkle amp=0.004 freq=40 blend=0.006
+part plumetail capsule a=@headtop+0,0.03,-0.08 b=@headtop+0,-0.12,-0.2 r=0.04 r2=0.015 color=cloth bump=wrinkle amp=0.004 freq=40 blend=0.02
+# pauldrons, layered; couters at the elbows; vambraces; gauntlets
+part pauldron ellipsoid at=@upperarm_l+0.02,0.035,0 size=0.105,0.075,0.11 rot=0,0,-28 color=steel blend=0.005 mirror
+part pauldron2 ellipsoid at=@upperarm_l+0.05,-0.025,0 size=0.09,0.05,0.095 rot=0,0,-38 color=steel blend=0.004 mirror
+part couter sphere at=@forearm_l+0,0,-0.015 r=0.06 color=steel blend=0.005 mirror
+part vambrace capsule a=@forearm_l b=@hand_l r=0.058 r2=0.05 color=steel blend=0.01 mirror
+part cuff cylinder a=@hand_l+-0.03,0.03,0 b=@hand_l+0.01,-0.01,0 r=0.055 round=0.01 color=steel blend=0.004 mirror
+part gauntlet ellipsoid at=@hand_l+0.04,-0.04,0 size=0.05,0.06,0.035 rot=0,0,45 color=leather bump=noise amp=0.0015 freq=120 blend=0.01 mirror
+# legs: cuisses over the thighs, poleyns, greaves, sabatons
+part cuisse capsule a=@thigh_l+0,-0.05,0.015 b=@shin_l+0,0.06,0.015 r=0.088 r2=0.068 color=steel blend=0.01 mirror
+part poleyn sphere at=@shin_l+0,0.01,0.035 r=0.068 color=steel blend=0.005 mirror
+part greave capsule a=@shin_l+0,-0.03,0 b=@foot_l+0,0.05,0 r=0.068 r2=0.052 color=steel blend=0.01 mirror
+part sabaton capsule a=@heel_l+0,0.05,0.01 b=@toe_l+0,0.038,-0.01 r=0.06 r2=0.042 color=steel blend=0.015 mirror
+part sole box at=@foot_l+0,-0.07,0.07 size=0.055,0.012,0.14 round=0.01 color=leather blend=0.01 mirror
+# the sword in its scabbard, hung at the left hip
+part scabbard capsule a=@hips+0.2,0.0,0.06 b=@hips+0.29,-0.62,-0.12 r=0.025 r2=0.018 color=leather bone=hips bump=noise amp=0.001 freq=120
+part guard box at=@hips+0.195,0.03,0.065 size=0.1,0.012,0.015 round=0.006 rot=0,0,8 color=gold bone=hips
+part grip capsule a=@hips+0.19,0.04,0.07 b=@hips+0.175,0.15,0.1 r=0.014 color=leather bone=hips
+part pommel sphere at=@hips+0.172,0.165,0.104 r=0.022 color=gold bone=hips

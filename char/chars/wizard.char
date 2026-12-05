@@ -1,0 +1,56 @@
+name Wizard
+# an old wizard: a long blue robe with wide sleeves and gold trim, a tall pointed hat with a wide
+# brim and stars, a long white beard, a big nose and bushy brows, and a gnarled staff with a crystal
+material robe #2b3f8c rough=0.85
+material trim #d8b04a rough=0.35 metal=1
+material skin #e0aa88 rough=0.6
+material beard #ece8e0 rough=0.9
+material wood #5e3f24 rough=0.8
+material crystal #7fe0ff rough=0.05
+material eye #1b1410 rough=0.2
+material belt #6b2a1a rough=0.7
+skeleton humanoid height=1.8 shoulders=0.95 head=1.05
+
+# the robe: a cone from the chest to the ground, a collar, a sash
+part robetop capsule a=@chest+0,0.05,-0.01 b=@spine+0,-0.05,0 r=0.15 r2=0.16 color=robe bump=wrinkle amp=0.003 freq=20 blend=0.03
+part robe capsule a=@spine+0,0.0,0 b=@foot_l+-0.11,-0.05,0.0 r=0.16 r2=0.3 color=robe bump=wrinkle amp=0.005 freq=14 blend=0.05 bone=hips
+cut floor box at=@foot_l+-0.11,-0.4,0 size=0.6,0.35,0.6
+part hemtrim torus at=@foot_l+-0.11,-0.025,0.0 r=0.285 r2=0.02 color=trim bone=hips
+part collar torus at=@neck+0,-0.03,0 r=0.085 r2=0.03 color=trim blend=0.01
+part sash torus at=@spine+0,-0.04,0.005 r=0.165 r2=0.02 color=belt bump=noise amp=0.0015 freq=100 blend=0.01
+part sashend capsule a=@spine+0.06,-0.05,0.15 b=@spine+0.08,-0.3,0.2 r=0.02 r2=0.015 color=belt bone=hips
+# sleeves: wide at the wrist, with trim
+part upperarm capsule a=@upperarm_l b=@forearm_l r=0.06 r2=0.07 color=robe bump=wrinkle amp=0.003 freq=25 blend=0.03 mirror
+part sleeve capsule a=@forearm_l b=@hand_l+-0.02,0.02,0 r=0.075 r2=0.11 color=robe bump=wrinkle amp=0.003 freq=25 blend=0.02 mirror
+cut sleevehole capsule a=@hand_l+-0.04,0.04,0 b=@hand_l+0.03,-0.03,0 r=0.075 mirror
+part cufftrim torus at=@hand_l+-0.025,0.025,0 r=0.1 r2=0.012 rot=0,0,45 color=trim mirror
+part hand ellipsoid at=@hand_l+0.025,-0.03,0.0 size=0.035,0.05,0.022 rot=0,0,45 color=skin blend=0.01 mirror
+part fingers capsule a=@hand_l+0.04,-0.05,0 b=@fingertips_l r=0.018 r2=0.014 color=skin blend=0.01 mirror
+# head: a long face, big nose, brows, ears
+part neckp capsule a=@neck b=@head+0,0.04,0 r=0.045 color=skin blend=0.02
+part skull ellipsoid at=@head+0,0.12,0.0 size=0.085,0.105,0.1 color=skin blend=0.02
+part cheeks ellipsoid at=@head+0,0.09,0.035 size=0.075,0.06,0.07 color=skin blend=0.03
+part nose capsule a=@head+0,0.135,0.09 b=@head+0,0.09,0.125 r=0.015 r2=0.019 color=skin blend=0.015
+part ear ellipsoid at=@head+0.085,0.12,0.0 size=0.015,0.03,0.02 color=skin blend=0.01 mirror
+cut eyesock sphere at=@head+0.032,0.135,0.088 r=0.017 color=#7a4a38 blend=0.008 mirror
+part eye sphere at=@head+0.032,0.133,0.082 r=0.012 color=eye mirror
+part brow capsule a=@head+0.015,0.155,0.095 b=@head+0.06,0.16,0.08 r=0.012 r2=0.008 color=beard bump=noise amp=0.002 freq=200 blend=0.005 mirror
+# beard: a mustache and a long beard to the belly
+part mustache capsule a=@head+0,0.08,0.11 b=@head+0.05,0.06,0.085 r=0.015 r2=0.01 color=beard bump=wrinkle amp=0.002 freq=60 blend=0.01 mirror
+part beard capsule a=@head+0,0.035,0.075 b=@chest+0,-0.12,0.16 r=0.06 r2=0.025 color=beard bump=wrinkle amp=0.004 freq=40 blend=0.02 bone=head
+part beardside ellipsoid at=@head+0,0.045,0.03 size=0.08,0.045,0.07 color=beard bump=wrinkle amp=0.003 freq=40 blend=0.03
+# the hat: a wide brim and a tall cone that bends back at the tip
+part brim cylinder a=@head+0,0.17,0 b=@head+0,0.18,0 r=0.2 round=0.004 color=robe blend=0.01
+part hatband torus at=@head+0,0.19,0 r=0.098 r2=0.014 color=trim
+part hat capsule a=@head+0,0.19,0 b=@headtop+0,0.22,-0.04 r=0.1 r2=0.02 color=robe bump=wrinkle amp=0.003 freq=20 blend=0.02
+part hattip capsule a=@headtop+0,0.22,-0.04 b=@headtop+0,0.25,-0.16 r=0.02 r2=0.012 color=robe blend=0.02
+part star1 sphere at=@headtop+0.045,0.02,0.07 r=0.012 color=trim bone=head
+part star2 sphere at=@headtop+-0.03,0.12,0.04 r=0.01 color=trim bone=head
+part star3 sphere at=@headtop+-0.06,-0.02,0.06 r=0.011 color=trim bone=head
+# feet in pointed shoes, under the hem
+part shoe capsule a=@heel_l+0,0.03,0.01 b=@toe_l+0,0.025,0.03 r=0.04 r2=0.02 color=belt blend=0.02 mirror
+# the staff in the right hand, with a crystal held in its knot
+part staff capsule a=@hand_r+-0.05,-1.02,0.05 b=@hand_r+-0.05,0.42,0.05 r=0.022 r2=0.028 color=wood bump=wrinkle amp=0.003 freq=30 bone=hand_r
+part knot ellipsoid at=@hand_r+-0.05,0.45,0.05 size=0.055,0.07,0.055 color=wood bump=wrinkle amp=0.004 freq=30 blend=0.02 bone=hand_r
+cut knothole sphere at=@hand_r+-0.05,0.5,0.05 r=0.045 bone=hand_r
+part crystal ellipsoid at=@hand_r+-0.05,0.53,0.05 size=0.035,0.06,0.035 color=crystal bone=hand_r

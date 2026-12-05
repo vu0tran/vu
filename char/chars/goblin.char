@@ -1,0 +1,64 @@
+name Goblin
+# a goblin: a big head with long ears and a hooked nose, yellow eyes, a grin of crooked teeth,
+# a pot belly, long arms, a ragged leather vest and loincloth, a rope belt and a crude knife
+material skin #6f9a3c rough=0.65
+material dark #3e5a22 rough=0.7
+material eye #e8d040 rough=0.2
+material pupil #120c06 rough=0.2
+material tooth #e6dcb8 rough=0.4
+material leather #6b4a2b rough=0.8
+material rag #8a7a5a rough=0.9
+material rope #a88c5a rough=0.9
+material iron #707478 rough=0.5 metal=1
+skeleton humanoid height=1.05 head=1.9 legs=0.75 arms=1.15 shoulders=0.9 torso=0.9
+
+# head: a wide skull, heavy brow, long jaw
+part skull ellipsoid at=@head+0,0.14,-0.01 size=0.12,0.11,0.115 color=skin bump=wrinkle amp=0.0015 freq=30 blend=0.02
+part jaw ellipsoid at=@head+0,0.07,0.035 size=0.1,0.065,0.085 color=skin bump=wrinkle amp=0.0015 freq=30 blend=0.04
+part brow capsule a=@head+-0.07,0.17,0.085 b=@head+0.07,0.17,0.085 r=0.028 color=skin bump=wrinkle amp=0.002 freq=40 blend=0.03
+part nose capsule a=@head+0,0.15,0.105 b=@head+0,0.1,0.165 r=0.022 r2=0.014 color=skin blend=0.02
+part nosetip sphere at=@head+0,0.095,0.158 r=0.02 color=skin blend=0.015
+# ears: long, swept back and up
+part ear ellipsoid at=@head+0.15,0.15,-0.03 size=0.11,0.035,0.012 rot=0,25,28 color=skin bump=wrinkle amp=0.0015 freq=40 blend=0.02 mirror
+cut earhollow ellipsoid at=@head+0.15,0.152,-0.02 size=0.075,0.02,0.01 rot=0,25,28 color=dark blend=0.006 mirror
+# eyes under the brow
+cut socket sphere at=@head+0.048,0.135,0.105 r=0.03 color=dark blend=0.01 mirror
+part eye sphere at=@head+0.046,0.135,0.093 r=0.026 color=eye mirror
+part pupil sphere at=@head+0.046,0.135,0.11 r=0.014 color=pupil mirror
+# a wide grin with teeth
+cut mouth box at=@head+0,0.055,0.115 size=0.07,0.01,0.03 round=0.008 rot=10,0,0 color=#2a0e0c blend=0.008
+part tooth1 box at=@head+0.035,0.058,0.112 size=0.008,0.012,0.006 round=0.002 color=tooth mirror
+part tooth2 box at=@head+0.01,0.06,0.117 size=0.007,0.009,0.006 round=0.002 color=tooth
+part fang capsule a=@head+0.055,0.045,0.1 b=@head+0.058,0.085,0.098 r=0.007 r2=0.003 color=tooth mirror
+# body: thin neck, narrow chest, pot belly
+part neck capsule a=@neck b=@head+0,0.06,0 r=0.035 color=skin blend=0.03
+part chestb ellipsoid at=@chest+0,0.0,0.0 size=0.11,0.1,0.08 color=skin bump=wrinkle amp=0.0015 freq=30 blend=0.04
+part belly ellipsoid at=@spine+0,-0.01,0.03 size=0.12,0.11,0.11 color=skin bump=wrinkle amp=0.0015 freq=30 blend=0.04
+part hipsb ellipsoid at=@hips+0,0.0,0.0 size=0.1,0.07,0.08 color=skin blend=0.04
+# vest: open at the front, ragged hem
+part vestback ellipsoid at=@chest+0,-0.02,-0.03 size=0.12,0.12,0.07 color=leather bump=noise amp=0.002 freq=60 blend=0.01
+part vestl ellipsoid at=@chest+0.075,-0.02,0.04 size=0.055,0.115,0.055 rot=0,0,-8 color=leather bump=noise amp=0.002 freq=60 blend=0.01 mirror
+part stitch capsule a=@chest+0.035,0.07,0.085 b=@chest+0.04,-0.1,0.09 r=0.004 color=rope mirror
+# loincloth and rope belt
+part loin box at=@hips+0,-0.09,0.085 size=0.07,0.1,0.01 round=0.006 rot=-8,0,0 color=rag bump=wrinkle amp=0.003 freq=25 blend=0.01
+part loinback box at=@hips+0,-0.08,-0.08 size=0.075,0.09,0.01 round=0.006 rot=8,0,0 color=rag bump=wrinkle amp=0.003 freq=25 blend=0.01
+part belt torus at=@hips+0,0.03,0.005 r=0.105 r2=0.012 color=rope bump=bands amp=0.002 freq=150
+part knot sphere at=@hips+0.06,0.02,0.1 r=0.018 color=rope bump=noise amp=0.002 freq=120
+# arms: thin and long, knobby elbows, big hands with claws
+part upperarm capsule a=@upperarm_l b=@forearm_l r=0.032 r2=0.026 color=skin blend=0.02 mirror
+part elbow sphere at=@forearm_l r=0.03 color=skin blend=0.015 mirror
+part forearm capsule a=@forearm_l b=@hand_l r=0.028 r2=0.025 color=skin blend=0.02 mirror
+part hand ellipsoid at=@hand_l+0.03,-0.03,0.005 size=0.045,0.05,0.02 rot=0,0,45 color=skin blend=0.015 mirror
+part finger capsule a=@hand_l+0.05,-0.05,0.015 b=@fingertips_l+0.02,-0.02,0.02 r=0.01 r2=0.007 color=skin blend=0.01 mirror
+part finger2 capsule a=@hand_l+0.055,-0.045,-0.005 b=@fingertips_l+0.03,-0.01,-0.01 r=0.01 r2=0.007 color=skin blend=0.01 mirror
+part thumb capsule a=@hand_l+0.02,-0.03,0.025 b=@hand_l+0.04,-0.06,0.05 r=0.01 r2=0.008 color=skin blend=0.01 mirror
+# legs: bowed and skinny, big bare feet
+part thigh capsule a=@thigh_l b=@shin_l+0.01,0,0 r=0.04 r2=0.032 color=skin blend=0.03 mirror
+part knee sphere at=@shin_l+0.008,0,0.012 r=0.033 color=skin blend=0.015 mirror
+part shin capsule a=@shin_l+0.01,0,0 b=@foot_l r=0.03 r2=0.026 color=skin blend=0.02 mirror
+part foot ellipsoid at=@foot_l+0.005,-0.025,0.05 size=0.04,0.025,0.085 color=skin blend=0.02 mirror
+part toe capsule a=@toe_l+-0.015,0.0,-0.02 b=@toe_l+-0.015,0.0,0.015 r=0.013 color=skin blend=0.01 mirror
+part toe2 capsule a=@toe_l+0.02,0.0,-0.025 b=@toe_l+0.02,-0.002,0.005 r=0.011 color=skin blend=0.01 mirror
+# a crude knife tucked in the belt
+part blade box at=@hips+-0.11,-0.05,0.07 size=0.012,0.07,0.003 round=0.002 rot=0,0,-15 color=iron bone=hips
+part handle capsule a=@hips+-0.095,0.02,0.07 b=@hips+-0.085,0.07,0.075 r=0.011 color=leather bone=hips

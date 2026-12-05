@@ -425,13 +425,11 @@ fn bounds(var p: Part):
     # a rotated box or ellipsoid or torus: the box around its corners
     var e = p.size
     if p.kind == TORUS: e = V(p.r1 + p.r2, p.r2, p.r1 + p.r2)
-    # the shape's axes in world space are the columns of rx/ry/rz rows
-    let ax = V(p.rx.x, p.ry.x, p.rz.x)
-    let ay = V(p.rx.y, p.ry.y, p.rz.y)
-    let az = V(p.rx.z, p.ry.z, p.rz.z)
-    let ex = abs(ax.x) * e.x + abs(ay.x) * e.y + abs(az.x) * e.z
-    let ey = abs(ax.y) * e.x + abs(ay.y) * e.y + abs(az.y) * e.z
-    let ez = abs(ax.z) * e.x + abs(ay.z) * e.y + abs(az.z) * e.z
+    # rx, ry, rz are the shape's own axes in world space (the rows of the world-to-shape
+    # rotation), so its reach along world x is |rx.x| e.x + |ry.x| e.y + |rz.x| e.z
+    let ex = abs(p.rx.x) * e.x + abs(p.ry.x) * e.y + abs(p.rz.x) * e.z
+    let ey = abs(p.rx.y) * e.x + abs(p.ry.y) * e.y + abs(p.rz.y) * e.z
+    let ez = abs(p.rx.z) * e.x + abs(p.ry.z) * e.y + abs(p.rz.z) * e.z
     lo = sub(p.a, V(ex, ey, ez))
     hi = add(p.a, V(ex, ey, ez))
   let g = p.blend + abs(p.bamp) + 0.001
@@ -644,7 +642,14 @@ fn sd_part(p: Part, q: V) -> Float:
     let k0 = length(V(l.x / s.x, l.y / s.y, l.z / s.z))
     let k1 = length(V(l.x / (s.x * s.x), l.y / (s.y * s.y), l.z / (s.z * s.z)))
     if k1 < 1.0e-12: return -min(s.x, min(s.y, s.z))
-    return k0 * (k0 - 1.0) / k1
+    # Quilez's estimate runs short far away; the distance to the box around it never does
+    let bx = max(abs(l.x) - s.x, 0.0)
+    let byy = max(abs(l.y) - s.y, 0.0)
+    let bz = max(abs(l.z) - s.z, 0.0)
+    let est = k0 * (k0 - 1.0) / k1
+    let out = sqrt(bx * bx + byy * byy + bz * bz)
+    if out > 0.0: return max(est, out)
+    return est
   if p.kind == BOX:
     let r = p.round
     let qx = abs(l.x) - p.size.x + r
@@ -758,7 +763,8 @@ fn sdf(m: Model, q: V, detail: Bool) -> Float:
     let p = m.parts[i]
     let bd = box_dist(p.lo, p.hi, q)
     if p.op == ADD:
-      if bd > d + p.blend: continue
+      # skipped only from outside its box: there the part is at least bd away
+      if bd > 0.0 and bd > d + p.blend: continue
       var di = sd_part(p, q)
       if detail and p.bump != BUMP_NONE and di < p.bamp * 2.0 + 0.01:
         di -= p.bamp * bump_at(p, q)
@@ -768,7 +774,8 @@ fn sdf(m: Model, q: V, detail: Bool) -> Float:
         let h = clamp(0.5 + 0.5 * (d - di) / k, 0.0, 1.0)
         d = d + (di - d) * h - k * h * (1.0 - h)
     else:
-      if bd > p.blend - d: continue
+      # a cut can only be skipped from outside its box: inside, it may cut any surface
+      if bd > 0.0 and bd > p.blend - d: continue
       let di = -sd_part(p, q)
       let k = p.blend
       if k <= 0.0: d = max(d, di)
@@ -794,7 +801,8 @@ fn surface(m: Model, q: V, detail: Bool) -> Surf:
     let p = m.parts[i]
     let bd = box_dist(p.lo, p.hi, q)
     if p.op == ADD:
-      if bd > d + p.blend: continue
+      # skipped only from outside its box: there the part is at least bd away
+      if bd > 0.0 and bd > d + p.blend: continue
       var di = sd_part(p, q)
       var b = 0.0
       if detail and p.bump != BUMP_NONE and di < p.bamp * 2.0 + 0.01:
@@ -815,7 +823,8 @@ fn surface(m: Model, q: V, detail: Bool) -> Surf:
       if p.bump != BUMP_NONE: c = 1.0 - b
       cav = cav + (c - cav) * h
     else:
-      if bd > p.blend - d: continue
+      # a cut can only be skipped from outside its box: inside, it may cut any surface
+      if bd > 0.0 and bd > p.blend - d: continue
       let di = -sd_part(p, q)
       let k = p.blend
       var h = 0.0

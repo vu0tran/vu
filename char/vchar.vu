@@ -62,10 +62,13 @@ fn turnaround(m: Model, d: Draw, vw: Int, vh: Int) -> [Img]:
   let ppm = float(vh) * 0.9 / max(height, (m.hi.x - m.lo.x) * float(vh) / float(vw))
   var head = model.lerp(m.hi, m.lo, 0.12)
   head = V(mid.x, head.y, mid.z)
+  # the close view frames the head: from its joint to its top, with room around
+  var hsize = max(0.5, height * 0.3)
   if "head" in m.points:
     let hp = m.points["head"]
     let top = m.points.get("headtop", hp)
-    head = model.lerp(hp, top, 0.45)
+    head = model.lerp(hp, top, 0.5)
+    hsize = max(0.12, (top.y - hp.y) * 1.6)
   let yaws = [0.0, 40.0, 90.0, 180.0, 25.0]
   var ims: [Img] = []
   for _ in 0..5: ims.push(raster.image(vw, vh))
@@ -73,7 +76,7 @@ fn turnaround(m: Model, d: Draw, vw: Int, vh: Int) -> [Img]:
     if i < 4:
       raster.draw(&ims[i], raster.view(mid, yaws[i], 8.0, ppm), d)
     else:
-      raster.draw(&ims[i], raster.view(head, yaws[i], 5.0, float(vh) / max(0.5, height * 0.3)), d)
+      raster.draw(&ims[i], raster.view(head, yaws[i], 5.0, float(vw) / hsize), d)
   return ims
 
 fn tex(px: [Byte], w: Int, h: Int) -> raster.Tex:
@@ -175,7 +178,7 @@ fn main(fs: Fs, os: Os) throws:
   let m = model.parse(text, overrides(from)?)?
   if cmd == "joints":
     for k, p in m.points:
-      print("{k:14} {p.x:7.3} {p.y:7.3} {p.z:7.3}")
+      print(k + " {p.x:.3} {p.y:.3} {p.z:.3}")
     print("bounds {m.lo.x:.3} {m.lo.y:.3} {m.lo.z:.3} .. {m.hi.x:.3} {m.hi.y:.3} {m.hi.z:.3}")
   elif cmd == "preview":
     let t0 = os.clock()
