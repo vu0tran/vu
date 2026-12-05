@@ -3433,14 +3433,25 @@ static int vu_fj_push(vu_fj_task *t, void (*fn)(void *)) {
     vu_fj_depth++;   /* (the first call, in place, is a level down too) */
     return 1;
 }
+/* A timed call in progress on this thread (vu_fj_want's 2): when it started, 0 for none. The calls
+   under it keep their sites (4), and one in 64 of them looks at the clock: past VU_FJ_ON the site
+   turns on there, so a single long call forks from then on rather than run to its end in order. */
+VU_G __thread uint64_t vu_fj_tm0;
+VU_G __thread uint32_t vu_fj_tmn;
 /* (every call at a site, inline) 0: run the second call in order; 2: in order, timed (vu_fj_timed
-   after); 1: fill in a record (vu_fj_slot) and ask vu_fj_begin */
+   after); 4: in order, under a timed one; 1: fill in a record (vu_fj_slot) and ask vu_fj_begin */
 static inline int vu_fj_want(vu_fj_site *s, uint64_t *t0) {
     if (__builtin_expect(!__atomic_load_n(&vu_fj_any, __ATOMIC_RELAXED) && !__atomic_load_n(&s->on, __ATOMIC_RELAXED), 1)) {
+        if (vu_fj_tm0) {
+            if ((++vu_fj_tmn & 63) != 0 || vu_ap_now() - vu_fj_tm0 < (uint64_t)VU_FJ_ON) return 4;
+            __atomic_store_n(&s->on, 1, __ATOMIC_RELAXED);
+            return 1;
+        }
         uint64_t n = __atomic_load_n(&s->n, __ATOMIC_RELAXED) + 1;   /* (a count, so a lost update doesn't matter) */
         __atomic_store_n(&s->n, n, __ATOMIC_RELAXED);
         if (__builtin_expect((n & 63) != 1, 1)) return 0;
         *t0 = vu_ap_now();
+        vu_fj_tm0 = *t0;
         return 2;
     }
     if (vu_fj_in && vu_fj_depth >= VU_FJ_DEPTH) return 0;
@@ -3513,11 +3524,13 @@ static __attribute__((noinline)) void vu_fj_join(vu_fj_task *t, int m, vu_fj_sit
         __atomic_store_n(&vu_fj_any, 0, __ATOMIC_RELAXED);
         uint64_t dt = vu_ap_now() - vu_fj_t0;
         pthread_mutex_unlock(&vu_par_busy);
-        if (dt < (uint64_t)VU_FJ_ON) __atomic_store_n(&s->on, 0, __ATOMIC_RELAXED);
+        /* (not under a timed call that has run long: its later calls fork in sessions of their own) */
+        if (dt < (uint64_t)VU_FJ_ON && !vu_fj_tm0) __atomic_store_n(&s->on, 0, __ATOMIC_RELAXED);
     }
 }
 static void vu_fj_timed(vu_fj_site *s, uint64_t t0) {
     if (vu_ap_now() - t0 >= (uint64_t)VU_FJ_ON) __atomic_store_n(&s->on, 1, __ATOMIC_RELAXED);
+    if (vu_fj_tm0 == t0) vu_fj_tm0 = 0;
 }
 #endif
 #if !(defined(VU_PAR) && !defined(_OPENMP))

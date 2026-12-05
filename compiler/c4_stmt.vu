@@ -559,25 +559,48 @@ fn stmts(var g: G, b: Node) -> Bool:
 # have, or, when the call wasn't offered, runs as usual.
 fn fj_begin(var g: G, s1: Node, s2: Node):
   let spec = g.fj_first[s1.id].split("|")
-  let x = tmp(&g)
-  let r = gen(&g, s2.kids[0], "")
-  var xc = r.code + ""
-  if r.p.ok: xc = r.p.code + ""
-  emit(&g, spec[0] + x + " = " + xc + ";")
+  let tree = spec[2] == "t"
+  var x = "1"
+  if tree:
+    x = tmp(&g)
+    let r = gen(&g, s2.kids[0], "")
+    var xc = r.code + ""
+    if r.p.ok: xc = r.p.code + ""
+    emit(&g, spec[0] + x + " = " + xc + ";")
   let m = tmp(&g)
   let tk = tmp(&g)
   let site = tmp(&g)
   let t0 = tmp(&g)
   # (the call's arguments go into the record's words: the node's pointer, then the others as they are
-  # now, a Float by its bits)
-  let call = s2.kids[1].kids[0].kids[1]
-  var sets = [tk + "->c[1] = (uint64_t)(uintptr_t)" + x + ";"]
+  # now, a Float by its bits; without a tree, name + k and name - k computed here, and an overflow
+  # keeps the site from offering the call, which then panics in its place)
+  var call = copy_node(s2.kids[1])
+  var j0 = 1
+  var sets: [Str] = []
+  if tree:
+    call = copy_node(s2.kids[1].kids[0].kids[1])
+    j0 = 2
+    sets.push(tk + "->c[1] = (uint64_t)(uintptr_t)" + x + ";")
   let pty = copy_params(g.fns[g.fj_cur].params)
-  for j in 2..call.kids.len:
+  var ovf = ""
+  for j in j0..call.kids.len:
     let ty = pty[j - 1].ty
-    let av = value(&g, call.kids[j].kids[0], ty)
+    let a = call.kids[j].kids[0]
+    let op = fj_step(a, "")
+    if not tree and ty == "Int" and op != "":
+      if ovf == "":
+        ovf = tmp(&g)
+        emit(&g, "bool " + ovf + " = 0;")
+      let w = tmp(&g)
+      let nv = value(&g, a.kids[0], "Int")
+      let bi = "add" if op == "+" else "sub"
+      emit(&g, "int64_t " + w + "; " + ovf + " |= __builtin_" + bi + "_overflow(" + nv.code + ", (int64_t){a.kids[1].ival}, &" + w + ");")
+      sets.push(tk + "->c[{j}] = (uint64_t)" + w + ";")
+      continue
+    let av = value(&g, a, ty)
     if ty == "Float": sets.push("{{ double vu_f = " + av.code + "; memcpy(&" + tk + "->c[{j}], &vu_f, 8); }}")
     else: sets.push(tk + "->c[{j}] = (uint64_t)(" + av.code + ");")
+  if ovf != "": x = "!" + ovf
   emit(&g, "int " + m + " = 0; uint64_t " + t0 + " = 0; vu_fj_task *" + tk + " = NULL; static vu_fj_site " + site + ";")
   emit(&g, "if (" + x + ") " + m + " = vu_fj_want(&" + site + ", &" + t0 + ");")
   emit(&g, "if (" + m + " == 1) {{ " + m + " = 0; " + tk + " = vu_fj_slot(); if (" + tk + ") {{ " + join(sets, " ") + " " + m + " = vu_fj_begin(&" + site + ", " + tk + ", " + spec[1] + "); }} }}")
@@ -587,7 +610,8 @@ fn fj_begin(var g: G, s1: Node, s2: Node):
 # without sites (fn_f__fjs)
 fn fj_first(var g: G, s1: Node, s2: Node) -> Bool:
   let c = g.fj_second[s2.id].split("|")
-  open(&g, "if (" + c[0] + " & 1) {{")
+  # (with the site's calls when offered, timed or under a timed call: vu_fj_want's 1, 2 and 4)
+  open(&g, "if (" + c[0] + ") {{")
   stmt(&g, s1)
   close(&g)
   open(&g, "else {{")
@@ -606,18 +630,23 @@ fn fj_join(var g: G, s2: Node) -> Bool:
   emit(&g, "int64_t " + res + " = (int64_t)" + c[1] + "->c[0];")
   let rv = new_var(&g, "$fj" + res, "Int", res, "local", false, false, s2.line)
   declare(&g, rv)
-  var add = copy_node(s2.kids[1].kids[0])
+  var add = copy_node(s2)
+  if s2.k == "if": add = copy_node(s2.kids[1].kids[0])
   var nm = synth_node(&g, "name", s2.line)
   nm.name = "$fj" + res
   add.kids[1] = nm
   stmt(&g, add)
   g.scopes.pop()
   close(&g)
+  # (timed, or under a timed call: in order, with the site's calls, which may fork once it's on)
+  open(&g, "else if (" + c[0] + ") {{")
+  stmt(&g, s2)
+  emit(&g, "if (" + c[0] + " == 2) vu_fj_timed(&" + c[2] + ", " + c[3] + ");")
+  close(&g)
   open(&g, "else {{")
   let a = g.lines.len
   let div = stmt(&g, s2)
   for k in a..g.lines.len: g.lines[k] = fj_seq_calls(g.lines[k], g.fj_cur)
-  emit(&g, "if (" + c[0] + " == 2) vu_fj_timed(&" + c[2] + ", " + c[3] + ");")
   close(&g)
   return div
 

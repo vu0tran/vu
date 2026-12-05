@@ -1,0 +1,11 @@
+# attack: parallel recursion whose second call's argument k - 1 overflows after the first call has run: worked out before it, the overflow keeps the call from going to another thread, and it panics in its place
+# expect: panic integer overflow
+fn h(k: Int, d: Int, f: Bool, w: Float) -> Int:
+  if d == 0: return (1 if f else 2) + int(w)
+  var n = 0
+  n += h(k + 1, d - 1, not f, w * 0.5)
+  n += h(k - 1, d - 1, f, w + 1.0)
+  return n
+
+fn main():
+  print("{h(arg(1, -9223372036854775805), arg(2, 6), true, 3.0)}")

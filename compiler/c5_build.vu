@@ -1349,12 +1349,15 @@ fn fj_find(var g: G, node: Node, name: Str):
   for pa in params:
     if pa.is_var or pa.is_own: return
   let base = params[0].ty + ""
-  if tkind(g, base) != "struct": return
   var links: {Str: Bool} = {}
-  for f in g.structs[base].fields:
-    if f.ty == base + "?": links[f.name] = true
-  if links.len == 0: return
-  for i in 1..params.len:
+  # (or every parameter a number or a Bool: two statements n += f(a...) in a row, links empty)
+  var first = 1
+  if tkind(g, base) == "struct":
+    for f in g.structs[base].fields:
+      if f.ty == base + "?": links[f.name] = true
+    if links.len == 0: return
+  else: first = 0
+  for i in first..params.len:
     let t = params[i].ty
     if t != "Int" and t != "Float" and t != "Bool": return
   g.fj_cur = name + ""
@@ -1363,15 +1366,28 @@ fn fj_find(var g: G, node: Node, name: Str):
 fn fj_scan(var g: G, b: Node, fname: Str, params: [Param], links: {Str: Bool}):
   var i = 0
   while i + 1 < b.kids.len:
-    let n1 = fj_stmt(b.kids[i], fname, params, links)
-    if n1 != "" and n1 == fj_stmt(b.kids[i + 1], fname, params, links):
+    let tree = links.len > 0
+    var n1 = ""
+    var n2 = ""
+    if tree:
+      n1 = fj_stmt(b.kids[i], fname, params, links)
+      n2 = fj_stmt(b.kids[i + 1], fname, params, links)
+    else:
+      n1 = fj_stmt_s(b.kids[i], fname, params, false)
+      n2 = fj_stmt_s(b.kids[i + 1], fname, params, true)
+    if n1 != "" and n1 == n2:
       let base = params[0].ty
-      # (the arguments in words: the node's pointer, then the others, each copied in and out by its bytes)
+      # (the arguments in words: the node's pointer, then the others, each copied in and out by its
+      # bytes; without a tree, all of them by their bytes)
       var lets = ["    uint64_t *vu_c = (uint64_t *)vu_ctx;"]
-      var arg0 = "(" + ct(g, base) + " *)(uintptr_t)vu_c[1]"
-      if by_value(g, base): arg0 = "*" + arg0
-      var args = [arg0]
-      for j in 1..params.len:
+      var args: [Str] = []
+      var j0 = 0
+      if tree:
+        var arg0 = "(" + ct(g, base) + " *)(uintptr_t)vu_c[1]"
+        if by_value(g, base): arg0 = "*" + arg0
+        args.push(arg0)
+        j0 = 1
+      for j in j0..params.len:
         if params[j].ty == "Float":
           lets.push("    double vu_a{j}; memcpy(&vu_a{j}, &vu_c[{j + 1}], 8);")
           args.push("vu_a{j}")
@@ -1380,7 +1396,8 @@ fn fj_scan(var g: G, b: Node, fname: Str, params: [Param], links: {Str: Bool}):
       let tr = "vu_fjf_" + fname + tmp(&g)
       g.sigs.push("static void " + tr + "(void *vu_ctx)")
       g.bodies.push(join(lets, "\n") + "\n    vu_c[0] = (uint64_t)fn_" + fname + "(" + join(args, ", ") + ");")
-      g.fj_first[b.kids[i].id] = ct(g, base) + " *|" + tr
+      if tree: g.fj_first[b.kids[i].id] = ct(g, base) + " *|" + tr + "|t"
+      else: g.fj_first[b.kids[i].id] = "|" + tr + "|s"
       g.fj_second[b.kids[i + 1].id] = ""
       g.fj_fns[fname] = true
       g.uses_par = true
@@ -1431,6 +1448,26 @@ fn fj_stmt(s: Node, fname: Str, params: [Param], links: {Str: Bool}) -> Str:
       if w.kids[0].k != "name" or w.kids[0].name != s.name: return ""
     elif not fj_arg(w.kids[0], params[j - 1].ty, n, s.name, params[0].name): return ""
   return n + ""
+
+# `n += f(a...)` (f's parameters all numbers or Bools): n, else "". The second call's arguments are
+# worked out before the first call runs (fj_arg; and name + k or name - k for an Int, k a literal,
+# computed so that an overflow makes the site run in order, where it panics in its place).
+fn fj_stmt_s(s: Node, fname: Str, params: [Param], second: Bool) -> Str:
+  if s.k != "assign" or s.op != "+=" or s.kids.len != 2 or s.kids[0].k != "name": return ""
+  let n = s.kids[0].name
+  let r = s.kids[1]
+  if r.k != "call" or r.kids[0].k != "name" or r.kids[0].name != fname or r.kids.len != params.len + 1: return ""
+  for j in 1..r.kids.len:
+    let w = r.kids[j]
+    if w.k != "arg" or w.name != "" or w.flag or w.kids.len != 1: return ""
+    if second and not fj_arg(w.kids[0], params[j - 1].ty, n, n, n) and fj_step(w.kids[0], n) == "": return ""
+  return n + ""
+
+# name + k or name - k (k an Int literal, name not n): the operator, else ""
+fn fj_step(e: Node, n: Str) -> Str:
+  if e.k != "bin" or (e.op != "+" and e.op != "-") or e.kids.len != 2: return ""
+  if e.kids[0].k != "name" or e.kids[0].name == n or e.kids[1].k != "int" or e.kids[1].big: return ""
+  return e.op + ""
 
 # An argument of the second call, worked out before the first call runs: it must read nothing the
 # first call changes (n) and be unable to panic, which would put its panic first: names (not n, nor l

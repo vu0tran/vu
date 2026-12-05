@@ -7807,6 +7807,25 @@ the one in order. 400,000 passes of a 200-step function: a hit at pass 320,000 i
   (the index is built as the searches go; the outer loop's copy without one still gets the parallel
   search).
 
+**Parallel recursion without a tree** (`fj_find`, `fj_stmt_s`, `fj_begin` in c4_stmt.vu). A pure
+function whose parameters are all Ints, Floats and Bools gets a fork-join site at two statements in a
+row `n += f(a...)`, as a tree's function does at its two links. The second call's arguments may also
+be `name + k` or `name - k`, computed with `__builtin_add_overflow` before the first call: an overflow
+keeps the site from offering the call, and the in-order path then panics in its place. And a single
+long call now forks: the site's timed call (one in 64) used to run in order to its end with the calls
+under it in `f`'s copy without sites, so a program that calls `f` once never forked. Now the calls
+under a timed one keep their sites (`vu_fj_want`'s 4), one in 64 of them reads the clock, and past
+0.3 ms the site turns on there; a session that ends under such a call leaves it on (otherwise the next
+look at the clock turned it on again for a session of a few calls: Fibonacci of 32 took 2.5 s, 300
+times its time in order, until that was fixed). A million leaves of 50 steps split in halves: 0.336 s
+to 0.042 s; Fibonacci of 40: 0.402 s to 0.056 s, of 36: 0.059 s to 0.013 s, of 32: 8.6 ms to 5.5 ms.
+
+- Round 8 (parallel recursion without a tree; 1755-1757): Fibonacci, a range in halves, Bool and
+  Float arguments against Python; leaves panicking in both halves (the first half's message, 30 runs
+  of 30) and in the second only; a second call's `k - 1` overflowing after its first call ran; 1710
+  and 1711 (the tree's sites, whose timed calls changed too) still pass. TSan clean. Found: the
+  Fibonacci slowdown above, by measuring. My mistakes: `print` of an Int, an unsplit `$a` in zsh.
+
 **Looked at and left.** An Int loop writing a list (`ys[i] = (ys[i] * 3 + xs[i]) & mask`): Vu 0.356
 s for 409.6M elements, C without checks 0.159 s, C with the checks deferred into a flag 0.350 s, so a
 tried copy for list writes wouldn't help: ARM has no 64-bit vector multiply. Fork-join for any two

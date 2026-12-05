@@ -1477,16 +1477,37 @@ too: a call on another thread that panics is caught there, and run again on the 
 the calls in order would reach it; it panics there with the same message. A panic in the first call
 comes first, as it would in order.
 
+A function whose parameters (at most 7) are all Int, Float or Bool, with no tree, does the same for two
+statements in a row `n += f(a...)`:
+
+```
+fn count(lo: Int, hi: Int) -> Int:
+  if hi - lo <= 16: return leaves(lo, hi)
+  let mid = lo + (hi - lo) / 2
+  var n = 0
+  n += count(lo, mid)
+  n += count(mid, hi)
+  return n
+```
+
+f is pure, so the calls can't see each other. The second call's arguments follow the same rule, and
+may also be `name + k` or `name - k` for an Int (`k` a literal): worked out before the first call, an
+overflow there keeps the call from going to another thread, and it panics in its place as in order.
+
 Only when it pays: the calls run on Vu's pool (the one `par for` uses) only while a call at that place
 takes more than 0.3 ms. One call in 64 runs in order, timed, and turns the place on; a call that then
-took less turns it off. Below the first 7 levels of forks, and whenever the place isn't forking, the
+took less turns it off. The calls under a timed one keep the place, and one in 64 of them looks at the
+clock: past 0.3 ms the place turns on there, so a single long call forks from then on instead of
+running to its end in order. Below the first 7 levels of forks, and whenever the place isn't forking, the
 calls go to a copy of `f` without the check, so a call that doesn't fork costs about what it did
 without this. Not in debug builds, `--lib`, `--wasm` and OpenMP builds, programs that `spawn`, or
 inside `par for` or a parallel loop's chunk. `VU_FJ=0` at build time turns it off.
 
 A depth-21 tree's 16 subtrees (with 200 steps of work a node) took 0.62 s instead of 4.09 s on a
 10-core M1 Max; 3 million calls on a 7-node tree took the same 0.05 s (7% more instructions:
-CHANGELOG.md, "Parallel recursion").
+CHANGELOG.md, "Parallel recursion"). Without a tree, a range of a million leaves split in halves took
+0.042 s instead of 0.336 s, and Fibonacci of 40 (`n += fib(k - 1)`, `n += fib(k - 2)`) 0.056 s instead of
+0.402 s, each a single call.
 
 ## Built-ins
 

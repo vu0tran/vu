@@ -1,0 +1,22 @@
+# attack: parallel recursion without a tree whose leaves panic in both halves (the second half's on another thread, sooner): the first half's panic, as in order
+# expect: panic index 300000 out of bounds for a list of length 2
+fn leaf(i: Int, small: [Int], bad1: Int, bad2: Int) -> Int:
+  var x = i
+  for k in 0..40: x = (x * 31 + k) % 1000003
+  if i == bad1 or i == bad2: x += small[i]
+  return x
+
+fn dc(lo: Int, hi: Int, small: [Int], bad1: Int, bad2: Int) -> Int:
+  if hi - lo <= 16:
+    var s = 0
+    for i in lo..hi: s += leaf(i, small, bad1, bad2)
+    return s
+  let mid = lo + (hi - lo) / 2
+  var n = 0
+  n += dc(lo, mid, small, bad1, bad2)
+  n += dc(mid, hi, small, bad1, bad2)
+  return n
+
+fn main():
+  let small = [1, 2]
+  print("{dc(0, 1000000, small, arg(1, 300000), arg(2, 900000))}")
