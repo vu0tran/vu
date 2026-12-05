@@ -1223,7 +1223,7 @@ fn parse_stmt(var p: Parser) -> Node:
   if t.k == "kw" and t.v == "for":
     let fl = parse_for(&p)
     let pw = parmap_wrap(&p, fl)
-    return parelem_wrap(&p, pw)
+    return par_wrap(&p, pw)
   if t.k == "kw" and t.v == "match": return parse_match(&p)
   if t.k == "name" and t.v == "select" and peek_k(p, 1) == "op" and peek_v(p, 1) == ":": return parse_select(&p)
   if t.k == "kw" and t.v == "fn" and peek_k(p, 1) == "name":
@@ -1288,7 +1288,7 @@ fn unord_decls(e: Node, var d: {Str: Bool}):
 # The sums: names changed by += or -= that the body doesn't declare. Reports what the rewrite can't keep.
 fn unord_scan(p: Parser, e: Node, lv: Str, decls: {Str: Bool}, var accs: [Str]):
   let k = e.k
-  if k == "break" or k == "continue" or k == "return" or k == "fail" or k == "try" or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or (k == "range" and e.is_par and not e.name.startswith("unordered__c") and not e.name.startswith("parmap__c") and e.op != "auto") or (k == "orelse" and e.flag):
+  if k == "break" or k == "continue" or k == "return" or k == "fail" or k == "try" or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or (k == "range" and e.is_par and not e.name.startswith("unordered__c") and not e.name.startswith("parmap__c") and e.op == "") or (k == "orelse" and e.flag):
     var what = k
     if k == "try": what = "?"
     elif k == "fnstmt": what = "a nested function"
@@ -1708,7 +1708,7 @@ fn pm_bad(e: Node) -> Str:
     elif k == "lambda": what = "a closure"
     elif k == "orelse": what = "else " + e.kids[1].k
     return "it has " + what
-  if k == "range" and e.is_par and not e.name.startswith("unordered__c") and not e.name.startswith("parmap__c") and e.op != "auto": return "it has a par loop"
+  if k == "range" and e.is_par and not e.name.startswith("unordered__c") and not e.name.startswith("parmap__c") and e.op == "": return "it has a par loop"
   for x in e.kids:
     let w = pm_bad(x)
     if w != "": return w
@@ -1969,25 +1969,6 @@ fn pe_target(e: Node, lv: Str) -> Str:
   if (e.k == "index" or e.k == "field") and e.kids.len > 0: return pe_target(e.kids[0], lv)
   return ""
 
-fn pe_scan(e: Node, lv: Str, decls: {Str: Bool}, var outs: [Str]):
-  if e.k == "if" and e.op == "parmap":
-    pe_scan(e.kids[1].kids[0], lv, decls, &outs)
-    return
-  if e.k == "assign" and e.op == "=" and e.kids.len == 2:
-    let t = pe_target(e.kids[0], lv)
-    if t != "" and not (t in decls) and not has_str(outs, t): outs.push(t)
-  for x in e.kids: pe_scan(x, lv, decls, &outs)
-
-fn pe_outs(node: Node) -> [Str]:
-  var outs: [Str] = []
-  if node.k != "range" or node.is_par: return outs
-  let body = node.kids[node.kids.len - 1]
-  var decls: {Str: Bool} = {}
-  unord_decls(body, &decls)
-  decls[node.name] = true
-  pe_scan(body, node.name, decls, &outs)
-  return outs
-
 # The parts of a target other than its list and counter (the j of out[i][j]), walked by pe_uses.
 fn pe_tparts(e: Node, lv: Str, outs: [Str]) -> Str:
   if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and has_str(outs, e.kids[0].name): return ""
@@ -2026,10 +2007,53 @@ fn pe_cant(node: Node, outs: [Str]) -> Str:
   if not pm_work(body, outs): return "its passes do too little to be worth threads (no call, loop or string built)"
   return ""
 
-fn parelem_wrap(var p: Parser, own node: Node) -> Node:
-  if node.k != "range" or node.is_par: return node
-  let outs = pe_outs(node)
-  if outs.len == 0: return node
+# Ids for the nodes made without one (anode), in place: what pm_copy gives a copy, without copying.
+fn pr_ids(var p: Parser, var e: Node):
+  if e.id == 0:
+    p.nid += 1
+    e.id = p.nid
+  for var k in e.kids: pr_ids(&p, &k)
+
+# What a loop's body writes from outside: elements at the counter (outs) and accumulators (accs, with
+# their kinds), found in one walk for both rewrites.
+type PScan:
+  outs: [Str]
+  accs: [Str]
+  kinds: [Str]
+
+fn ps_walk(e: Node, lv: Str, decls: {Str: Bool}, var s: PScan):
+  if e.k == "if" and e.op == "parmap":
+    ps_walk(e.kids[1].kids[0], lv, decls, &s)
+    return
+  if e.k == "assign" and e.kids.len == 2:
+    if e.op == "=":
+      let t = pe_target(e.kids[0], lv)
+      if t != "" and not (t in decls) and not has_str(s.outs, t): s.outs.push(t)
+    let kd = pr_kind(e)
+    if kd != "":
+      let nm = e.kids[0].name
+      if nm != lv and not (nm in decls):
+        var at = -1
+        for j in 0..s.accs.len:
+          if s.accs[j] == nm: at = j
+        if at < 0:
+          s.accs.push(nm + "")
+          s.kinds.push(kd + "")
+        elif s.kinds[at] != kd: s.kinds[at] = "?"
+  for x in e.kids: ps_walk(x, lv, decls, &s)
+
+fn par_wrap(var p: Parser, own node: Node) -> Node:
+  if (node.k != "range" and node.k != "each") or node.is_par: return node
+  var decls: {Str: Bool} = {}
+  unord_decls(node.kids[node.kids.len - 1], &decls)
+  decls[node.name] = true
+  var sc = PScan([], [], [])
+  ps_walk(node.kids[node.kids.len - 1], node.name, decls, &sc)
+  if sc.outs.len > 0 and node.k == "range" and sc.accs.len == 0: return parelem_wrap(&p, node, sc.outs)
+  if sc.accs.len > 0 and sc.outs.len == 0 and not has_str(sc.kinds, "?"): return parred_wrap(&p, node, sc.accs, sc.kinds)
+  return node
+
+fn parelem_wrap(var p: Parser, own node: Node, outs: [Str]) -> Node:
   if pe_cant(node, outs) != "": return node
   let line = node.line
   var r = anode("range", line)
@@ -2039,9 +2063,9 @@ fn parelem_wrap(var p: Parser, own node: Node) -> Node:
   r.kids.push(copy_node(node.kids[0]))
   r.kids.push(copy_node(node.kids[1]))
   r.kids.push(pm_copy(&p, node.kids[node.kids.len - 1], [], [], true))
-  var pf = anode("block", line)
-  pf.kids.push(r)
-  let par = pm_copy(&p, pf, [], [], false)
+  var par = anode("block", line)
+  par.kids.push(r)
+  pr_ids(&p, &par)
   var w = new_node(&p, "if", line)
   w.op = "parmap"
   w.name2 = "elem"
@@ -2053,6 +2077,228 @@ fn parelem_wrap(var p: Parser, own node: Node) -> Node:
   fb.kids.push(node)
   w.kids.push(fb)
   w.kids.push(par)
+  return w
+
+# ---- Int sums, counts, mins and maxes on threads, the result and the panics exactly as in order
+# (SPEC.md, "Parallel loops by themselves"; s_parred in c4_stmt.vu). A loop whose only effect outside
+# its own variables is s += e, s -= e, m = max(m, e) or m = min(m, e) on names from outside (its
+# accumulators, read nowhere else in it) is kept as written and, beside it, cut into chunks that run on
+# the pool, each with sums of its own and the sum of the absolute values of what it adds. The chunks'
+# sums are added on only when |s| plus those absolute sums fits in an Int: then no order of the adds
+# can overflow, so the result is the one in order. Otherwise, or when a chunk panics (caught: the
+# accumulators haven't changed), the loop runs again as written, in order, from its start: the body is
+# pure, so it does what it would have done. (Mins and maxes of Ints have one answer in any order.)
+#   if true:                                    (op "parmap", name2 "red", names: the accumulators)
+#     for i in a..b: B                          (as written)
+#   else:
+#     if true:                                  (the statements below, in the else block itself)
+#       let LO = a; let HI = b                  (for x in xs: 0 and xs.len)
+#       let NCH = parred__nch(LO, HI)           (chunks: the threads times 16, at most a pass each)
+#       var OK = NCH > 1
+#       if OK:
+#         var PS = [0] * NCH; var PA = [0] * NCH    (each sum's chunk sums and absolute sums)
+#         var PM = [m] * NCH                        (each min or max)
+#         par for C in 0..NCH:                      (op "try": a panic caught, not run again)
+#           let CLO = parred__lo(LO, HI, C, NCH); let CHI = parred__lo(LO, HI, C + 1, NCH)
+#           var S = 0; var A = 0; var M = m
+#           for i in CLO..CHI: B'               (s += e: let T = e; S += T; A += abs(T); m = max(m, e): M = max(M, e))
+#           PS[C] = S; PA[C] = A; PM[C] = M
+#         if OK: OK = parred__ok()              (no chunk panicked, and the pool ran them)
+#         if OK: OK = parred__fits(s, PA)        (each sum)
+#         if OK: for C in 0..NCH: s += PS[C]; m = max(m, PM[C])
+#       if not OK: for i in a..b: B             (the loop as written: the wrapper's own, s_parred)
+#   (the else block holds the statements down to the last if OK; s_parred finds OK as the fourth one's name)
+
+# The accumulator a statement changes and how ("+" for += and -=, "max" or "min"), "" when none.
+fn pr_kind(e: Node) -> Str:
+  if e.k != "assign" or e.kids.len != 2 or e.kids[0].k != "name": return ""
+  if e.op == "+=" or e.op == "-=": return "+"
+  if e.op != "=": return ""
+  let v = e.kids[1]
+  if v.k == "call" and v.kids.len == 3 and v.kids[0].k == "name" and (v.kids[0].name == "max" or v.kids[0].name == "min"):
+    let nm = e.kids[0].name
+    if v.kids[1].kids.len == 1 and v.kids[1].kids[0].k == "name" and v.kids[1].kids[0].name == nm and v.kids[1].name == "": return v.kids[0].name + ""
+  return ""
+
+# Why an accumulator is used other than so ("" when it isn't).
+fn pr_uses(e: Node, accs: [Str]) -> Str:
+  if e.k == "if" and e.op == "parmap": return pr_uses(e.kids[1].kids[0], accs)
+  let kd = pr_kind(e)
+  if kd != "" and has_str(accs, e.kids[0].name):
+    if kd == "+": return pr_uses(e.kids[1], accs)
+    return pr_uses(e.kids[1].kids[2], accs)
+  if e.k == "name" and has_str(accs, e.name): return "it reads " + e.name
+  for x in e.kids:
+    let w = pr_uses(x, accs)
+    if w != "": return w
+  return ""
+
+fn pr_call(var p: Parser, f: Str, args: [Node], line: Int) -> Node:
+  var c = new_node(&p, "call", line)
+  let fnm = unord_name(&p, f, line)
+  c.kids.push(fnm)
+  for a in args:
+    var w = new_node(&p, "arg", line)
+    w.kids.push(copy_node(a))
+    c.kids.push(w)
+  return c
+
+# B': each accumulator's change made to the chunk's own (ss: its sum or min/max, as: its absolute
+# sum), loops of the parallel kinds inside left as written.
+fn pr_copy(var p: Parser, e: Node, accs: [Str], ss: [Str], as_: [Str]) -> Node:
+  if e.k == "if" and e.op == "parmap": return pr_copy(&p, e.kids[1].kids[0], accs, ss, as_)
+  let kd = pr_kind(e)
+  if kd != "":
+    var at = -1
+    for j in 0..accs.len:
+      if accs[j] == e.kids[0].name: at = j
+    if at >= 0:
+      let line = e.line
+      if kd == "+":
+        let t = "parred__T{p.nid + 1}"
+        var ks: [Node] = []
+        let v1 = pr_copy(&p, e.kids[1], accs, ss, as_)
+        ks.push(unord_let(&p, t, false, v1, line))
+        let n1 = unord_name(&p, ss[at], line)
+        let n2 = unord_name(&p, t, line)
+        ks.push(unord_assign(&p, e.op, n1, n2, line))
+        let n3 = unord_name(&p, as_[at], line)
+        let n4 = unord_name(&p, t, line)
+        let ab1 = pr_call(&p, "abs", [n4], line)
+        ks.push(unord_assign(&p, "+=", n3, ab1, line))
+        return unord_scope(&p, ks, line)
+      let other = pr_copy(&p, e.kids[1].kids[2].kids[0], accs, ss, as_)
+      let m1 = unord_name(&p, ss[at], line)
+      let m2 = unord_name(&p, ss[at], line)
+      let mc = pr_call(&p, kd, [m2, other], line)
+      return unord_assign(&p, "=", m1, mc, line)
+  var kids: [Node] = []
+  for x in e.kids: kids.push(pr_copy(&p, x, accs, ss, as_))
+  p.nid += 1
+  return Node(e.k + "", e.line, p.nid, e.name + "", e.name2 + "", e.op + "", e.v + "", e.ty + "", e.ret + "", e.ival, e.prec, e.big, e.flag, e.flag2, e.elif_, e.is_par, kids, copy_strs(e.names))
+
+fn parred_wrap(var p: Parser, own node: Node, accs: [Str], kinds: [Str]) -> Node:
+  let isr = node.k == "range"
+  if isr and (node.flag or node.flag2): return node
+  if not isr and (node.flag or node.name2 != "" or not pm_chain(node.kids[0])): return node
+  if isr and not (pm_simple(node.kids[0]) and pm_simple(node.kids[1])): return node
+  let body = copy_node(node.kids[node.kids.len - 1])
+  if pm_bad(body) != "" or pr_uses(body, accs) != "" or not pm_work(body, []): return node
+  let line = node.line
+  let id = p.nid + 1
+  let lo = "parred__LO{id}"
+  let hi = "parred__HI{id}"
+  let nch = "parred__NCH{id}"
+  let ok = "parred__OK{id}"
+  let c = "parred__C{id}"
+  let clo = "parred__CLO{id}"
+  let chi = "parred__CHI{id}"
+  var ps: [Str] = []
+  var pa: [Str] = []
+  var ss: [Str] = []
+  var as_: [Str] = []
+  for j in 0..accs.len:
+    ps.push("parred__P{j}x{id}")
+    pa.push("parred__Q{j}x{id}")
+    ss.push("parred__S{j}x{id}")
+    as_.push("parred__A{j}x{id}")
+  var a0 = ai(0, line)
+  var b0 = blank_node()
+  if isr:
+    a0 = copy_node(node.kids[0])
+    b0 = copy_node(node.kids[1])
+  else:
+    b0 = anode("field", line)
+    b0.name = "len"
+    b0.kids.push(copy_node(node.kids[0]))
+  var outer: [Node] = []
+  outer.push(alet(lo, false, a0, line))
+  outer.push(alet(hi, false, b0, line))
+  outer.push(alet(nch, false, pm_call("parred__nch", [an(lo, line), an(hi, line)], line), line))
+  outer.push(alet(ok, true, ab(">", an(nch, line), ai(1, line), line), line))
+  var go = anode("if", line)
+  go.kids.push(an(ok, line))
+  var gb = anode("block", line)
+  for j in 0..accs.len:
+    var z = anode("list", line)
+    if kinds[j] == "+": z.kids.push(ai(0, line))
+    else: z.kids.push(an(accs[j], line))
+    gb.kids.push(alet(ps[j], true, ab("*", z, an(nch, line), line), line))
+    if kinds[j] == "+":
+      var z2 = anode("list", line)
+      z2.kids.push(ai(0, line))
+      gb.kids.push(alet(pa[j], true, ab("*", z2, an(nch, line), line), line))
+  var pl = anode("range", line)
+  pl.name = c
+  pl.is_par = true
+  pl.op = "try"
+  pl.kids.push(ai(0, line))
+  pl.kids.push(an(nch, line))
+  var pb = anode("block", line)
+  pb.kids.push(alet(clo, false, pm_call("parred__lo", [an(lo, line), an(hi, line), an(c, line), an(nch, line)], line), line))
+  pb.kids.push(alet(chi, false, pm_call("parred__lo", [an(lo, line), an(hi, line), ab("+", an(c, line), ai(1, line), line), an(nch, line)], line), line))
+  for j in 0..accs.len:
+    if kinds[j] == "+":
+      pb.kids.push(alet(ss[j], true, ai(0, line), line))
+      pb.kids.push(alet(as_[j], true, ai(0, line), line))
+    else: pb.kids.push(alet(ss[j], true, an(accs[j], line), line))
+  let b2 = pr_copy(&p, body, accs, ss, as_)
+  pb.kids.push(pm_loop(node, an(clo, line), an(chi, line), b2))
+  for j in 0..accs.len:
+    pb.kids.push(aasg("=", aidx(ps[j], an(c, line), line), an(ss[j], line), line))
+    if kinds[j] == "+": pb.kids.push(aasg("=", aidx(pa[j], an(c, line), line), an(as_[j], line), line))
+  pl.kids.push(pb)
+  gb.kids.push(pl)
+  var ck = anode("if", line)
+  ck.kids.push(an(ok, line))
+  var ckb = anode("block", line)
+  ckb.kids.push(aasg("=", an(ok, line), pm_call("parred__ok", [], line), line))
+  ck.kids.push(ckb)
+  gb.kids.push(ck)
+  for j in 0..accs.len:
+    if kinds[j] == "+":
+      var fk = anode("if", line)
+      fk.kids.push(an(ok, line))
+      var fkb = anode("block", line)
+      fkb.kids.push(aasg("=", an(ok, line), pm_call("parred__fits", [an(accs[j], line), an(pa[j], line)], line), line))
+      fk.kids.push(fkb)
+      gb.kids.push(fk)
+  var fin = anode("if", line)
+  fin.kids.push(an(ok, line))
+  var fb2 = anode("block", line)
+  let c2 = "parred__D{id}"
+  var fl = anode("range", line)
+  fl.name = c2
+  fl.kids.push(ai(0, line))
+  fl.kids.push(an(nch, line))
+  var flb = anode("block", line)
+  for j in 0..accs.len:
+    if kinds[j] == "+": flb.kids.push(aasg("+=", an(accs[j], line), aidx(ps[j], an(c2, line), line), line))
+    else: flb.kids.push(aasg("=", an(accs[j], line), pm_call(kinds[j], [an(accs[j], line), aidx(ps[j], an(c2, line), line)], line), line))
+  fl.kids.push(flb)
+  fb2.kids.push(fl)
+  fin.kids.push(fb2)
+  gb.kids.push(fin)
+  go.kids.push(gb)
+  outer.push(go)
+  # (then, when OK is false, the loop as written: s_parred compiles the wrapper's own after these)
+  var par = anode("block", line)
+  move_nodes(&outer, &par.kids)
+  pr_ids(&p, &par)
+  var w = new_node(&p, "if", line)
+  w.op = "parmap"
+  w.name2 = "red"
+  w.names = copy_strs(accs)
+  w.v = ""
+  var tc = new_node(&p, "bool", line)
+  tc.flag = true
+  w.kids.push(tc)
+  var fb = new_node(&p, "block", line)
+  fb.kids.push(node)
+  w.kids.push(fb)
+  w.kids.push(par)
+  # (each accumulator's kind, for the checker: "+", "max" or "min")
+  w.ret = join(kinds, ",")
   return w
 
 fn parse_if(var p: Parser) -> Node:

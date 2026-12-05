@@ -1,0 +1,18 @@
+# attack: an Int sum on threads whose passes fail on several threads: the first failing pass in order (120007), every time
+# expect: panic index 120007 out of bounds for a list of length 2
+fn work(x: Int) -> Int:
+  var h = x
+  for k in 0..100:
+    h = (h * 31 + k) % 1000003
+  if x == 170001 or x == 120007 or x == 190000:
+    let small = [1, 2]
+    return small[x]
+  return h
+
+fn main():
+  var s = 0
+  var m = 0
+  for i in 0..200000:
+    s += work(i)
+    m = max(m, i)
+  print("{s} {m}")

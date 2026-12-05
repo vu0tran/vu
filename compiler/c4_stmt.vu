@@ -775,6 +775,7 @@ fn ap_walk(g: G, e: Node, decls: {Str: Bool}) -> Str:
 # seen by another (autopar's rules: ap_walk) other than its pushes onto the outputs, which are lists.
 fn s_parmap(var g: G, n: Node) -> Bool:
   if n.name2 == "elem": return s_parelem(&g, n)
+  if n.name2 == "red": return s_parred(&g, n)
   var why = pm_why(&g, n)
   if n.id in g.pm_prev and why == "" and not g.pm_prev[n.id]: why = "?"
   g.pm_pick[n.id] = why == ""
@@ -809,6 +810,57 @@ fn s_parelem(var g: G, n: Node) -> Bool:
   let div = block(&g, n.kids[2], false)
   close(&g)
   return div
+
+# ---- Int sums, counts, mins and maxes (parred_wrap in c1_front.vu): the loop as written, or its
+# chunks beside it, when the accumulators are Ints and nothing else a pass does can be seen by another
+# (autopar's rules, ap_walk, with the accumulators as the body's own).
+fn s_parred(var g: G, n: Node) -> Bool:
+  var why = pr_why(&g, n)
+  if n.id in g.pm_prev and why == "" and not g.pm_prev[n.id]: why = "?"
+  g.pm_pick[n.id] = why == ""
+  if why != "":
+    pm_note(&g, n.line, "an Int sum, count, min or max, kept in order on one thread: " + why)
+    return stmts(&g, n.kids[1])
+  pm_note(&g, n.line, "an Int sum, count, min or max: its chunks go to the pool when the first shows the rest would take over 0.2 ms; the result as in order")
+  # the chunks (setting OK, the block's fourth statement), then the loop as written when OK is false
+  var blk = synth_node(&g, "block", n.line)
+  for st in n.kids[2].kids: blk.kids.push(copy_node(st))
+  var nk = synth_node(&g, "if", n.line)
+  var nt = synth_node(&g, "un", n.line)
+  nt.op = "not"
+  var okn = synth_node(&g, "name", n.line)
+  okn.name = n.kids[2].kids[3].name + ""
+  nt.kids.push(okn)
+  nk.kids.push(nt)
+  nk.kids.push(copy_node(n.kids[1]))
+  blk.kids.push(nk)
+  open(&g, "{{")
+  let div = block(&g, blk, false)
+  close(&g)
+  return div
+
+fn pr_why(var g: G, n: Node) -> Str:
+  if n.v != "": return n.v + ""
+  if n.kids.len < 3: return "?"
+  if g.par_on: return "inside a par loop"
+  if g.par_omp: return "par loops are OpenMP's here"
+  if g.pm_off: return "VU_PARMAP=off"
+  let lp = n.kids[1].kids[0]
+  if lp.k == "each":
+    let t = probe_type(&g, lp.kids[0])
+    if tkind(g, t) != "list": return "it doesn't go through a list"
+  let body = lp.kids[lp.kids.len - 1]
+  var decls: {Str: Bool} = {}
+  unord_decls(body, &decls)
+  decls[lp.name] = true
+  for o in n.names:
+    let v = lookup(g, o)
+    if v < 0: return "?"
+    if g.vars[v].ty != "Int": return o + " isn't an Int"
+    decls[o] = true
+  let w = ap_walk(g, body, decls)
+  if w == "" and ph_hoists(g, lp): return "a pure call in it is computed once (for the loop, or a pass) where the chunks on other threads can't share it"
+  return w
 
 fn pe_why(var g: G, n: Node) -> Str:
   if n.v != "": return n.v + ""
@@ -2698,7 +2750,7 @@ fn s_range(var g: G, n: Node) -> Bool:
         g.vars[v].frozen.push(Frz(mode, n.line))
         frozen.push(v)
     g.par_on = true
-    g.par_auto = n.name.startswith("unordered__c") or n.name.startswith("parmap__c") or n.op == "auto"
+    g.par_auto = n.name.startswith("unordered__c") or n.name.startswith("parmap__c") or n.op != ""
     g.par_var = n.name + ""
     g.par_line = n.line
     g.par_elems = {}
@@ -2865,7 +2917,10 @@ fn s_range(var g: G, n: Node) -> Bool:
       emit(&g, "void *" + av + "[] = {{" + join(addrs, ", ") + "}};")
       # (par_roots, for the par loops' reach of C calls, reads the block after this line)
       emit(&g, "/* #pragma omp parallel: Vu's pool */")
-      if n.op == "auto":
+      if n.op == "try":
+        # an Int reduction's chunks (s_parred): a panic caught and noted (vu_red_failed), never run again
+        emit(&g, "vu_par_run_try(" + wf + "_t, " + av + ", " + cnt_of_par + ", VU_PAR_TOPP(" + top_of_par + "));")
+      elif n.op == "auto":
         # a loop that writes elements at its counter (s_parelem): chunks of the par loop's size, on
         # the pool when they're worth it, a panic caught and the first failing chunk run again in order
         # (its passes only write what they'd write again: parelem_wrap)
@@ -3164,7 +3219,7 @@ fn vscan(e: Node, lv: Str, depth: Int, var s: VScan):
   # vf_stmt anyway)
   # (an unordered loop's chunk loop is a par for, generated with each copy like any loop: refusing it
   # cost the loop around an unordered loop its hoisted copy, spectral-norm 14% more instructions)
-  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "match" or k == "select" or (k == "range" and e.is_par and not e.name.startswith("unordered__c") and not e.name.startswith("parmap__c") and e.op != "auto"):
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "match" or k == "select" or (k == "range" and e.is_par and not e.name.startswith("unordered__c") and not e.name.startswith("parmap__c") and e.op == ""):
     s.bad = true
     return
   if k == "let" or k == "range" or k == "each" or (k == "if" and e.flag2): s.decl[e.name] = true

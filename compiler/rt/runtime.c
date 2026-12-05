@@ -3209,6 +3209,61 @@ static void vu_par_run_auto_ck(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t c
     vu_ck_job j = {fn, ctx, cnt, ck};
     vu_par_run_auto(vu_ck_one, &j, cnt / ck + (cnt % ck != 0), top);
 }
+/* ---- Int sums, counts, mins and maxes (parred_wrap in the compiler; SPEC.md, "Parallel loops by
+   themselves"): the chunks run by vu_par_run_auto through vu_rt_one, which catches a chunk's panic
+   itself and notes it (vu_red_failed, read by parred__ok), so nothing is run again here: the loop as
+   written does that, in order, from its start. */
+VU_G __thread bool vu_red_failed;
+typedef struct { vu_par_fn fn; void *ctx; int failed; } vu_rt_job;
+static void vu_rt_one(void *p, uint64_t c0, uint64_t c1) {
+    vu_rt_job *j = (vu_rt_job *)p;
+    if (__atomic_load_n(&j->failed, __ATOMIC_ACQUIRE)) return;
+    sigjmp_buf jb;
+    sigjmp_buf *prev = vu_ap_jmp;
+#if defined(VU_TRACE)
+    vu_frame *top = vu_top;
+#endif
+    if (sigsetjmp(jb, 0)) {
+        vu_ap_jmp = prev;
+#if defined(VU_TRACE)
+        vu_top = top;
+#endif
+        __atomic_store_n(&vu_ap_lost, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&j->failed, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    vu_ap_jmp = &jb;
+    j->fn(j->ctx, c0, c1);
+    vu_ap_jmp = prev;
+}
+static void vu_par_run_try(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
+    vu_rt_job j = {fn, ctx, 0};
+    vu_par_run_auto(vu_rt_one, &j, cnt, top);
+    if (__atomic_load_n(&j.failed, __ATOMIC_ACQUIRE)) vu_red_failed = true;
+}
+/* the chunks: 16 a thread, at most one a pass; 1 (the loop as written) where the pool can't help */
+static int64_t vu_red_nch(int64_t a, int64_t b) {
+    if (b <= a) return 0;
+    int n = vu_par_threads();
+    bool lib = false;
+#ifndef __wasi__
+    lib = vu_lib_jmp != NULL;
+#endif
+    if (n == 1 || vu_par_inside || lib || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) return 1;
+    uint64_t s = (uint64_t)b - (uint64_t)a, c = (uint64_t)n * 16;
+    return (int64_t)(s < c ? s : c);
+}
+/* chunk c's first pass of a..b in nch chunks */
+static inline int64_t vu_red_lo(int64_t a, int64_t b, int64_t c, int64_t nch) {
+    return (int64_t)((uint64_t)a + (uint64_t)((unsigned __int128)((uint64_t)b - (uint64_t)a) * (uint64_t)c / (uint64_t)nch));
+}
+/* |s| plus the chunks' absolute sums fits in an Int: no order of the adds can overflow */
+static bool vu_red_fits(int64_t s, const int64_t *pa, int64_t n) {
+    unsigned __int128 t = s < 0 ? (unsigned __int128)0 - (unsigned __int128)(__int128)s : (unsigned __int128)s;
+    for (int64_t i = 0; i < n; i++) t += (uint64_t)pa[i];
+    return t <= (unsigned __int128)INT64_MAX;
+}
+static inline bool vu_red_ok(void) { bool f = vu_red_failed; vu_red_failed = false; return !f; }
 /* ---- parallel maps and filters (parmap_wrap in the compiler; SPEC.md, "Parallel maps and filters").
    The chunks of a loop over a..b (4096 passes each, as autopar's): 1 for a span so big the loop as
    written may as well run (it couldn't end), so its passes keep their order without a list a chunk. */
