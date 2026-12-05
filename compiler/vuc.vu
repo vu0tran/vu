@@ -11360,9 +11360,12 @@ fn stmts(var g: G, b: Node) -> Bool:
     if g.ph_pre.len > 0 and st.id in g.ph_pre and not g.par_on: emit(&g, g.ph_pre[st.id] + "")
     if g.gpf_pre.len > 0 and st.id in g.gpf_pre: emit(&g, g.gpf_pre[st.id] + "")
     hoist_tries(&g, st)
-    if g.fj_first.len > 0 and st.id in g.fj_first and i + 1 < b.kids.len and g.fj_cur != "":
+    if g.fj_first.len > 0 and st.id in g.fj_first and i + 1 < b.kids.len and g.fj_cur != "" and g.fj_first[st.id].endswith("|l"):
+      div = fj_lets(&g, st, b.kids[i + 1])
+    elif g.fj_first.len > 0 and st.id in g.fj_first and i + 1 < b.kids.len and g.fj_cur != "":
       fj_begin(&g, st, b.kids[i + 1])
       div = fj_first(&g, st, b.kids[i + 1])
+    elif g.fj_second.len > 0 and g.fj_cur != "" and st.id in g.fj_second and g.fj_second[st.id] == "|done": div = false
     elif g.fj_second.len > 0 and g.fj_cur != "" and st.id in g.fj_second and g.fj_second[st.id] != "": div = fj_join(&g, st)
     else: div = stmt(&g, st)
     if g.pf_lets.len > 0 and st.id in g.pf_lets:
@@ -11371,6 +11374,61 @@ fn stmts(var g: G, b: Node) -> Bool:
     g.src_line = outer
   g.rest.pop()
   return div
+
+# let a = f(...) and let b = f(...) at a site: var $A = 0 and var $B = 0, the site's two statements
+# $A += f(...) and $B += f(...), then let a = $A and let b = $B (as written: let or var, a's type)
+fn fj_lets(var g: G, s1: Node, s2: Node) -> Bool:
+  let ha = "$fja" + tmp(&g)
+  let hb = "$fjb" + tmp(&g)
+  # (a Float's start is -0.0, which adds to any x as x itself, -0.0 and NaN too)
+  let fl = g.fns[g.fj_cur].ret == "Float"
+  for h in [ha, hb]:
+    var z = synth_node(&g, "let", s1.line)
+    z.name = h + ""
+    z.flag = true
+    if fl:
+      var zu = synth_node(&g, "un", s1.line)
+      zu.op = "-"
+      var zf = synth_node(&g, "float", s1.line)
+      zf.v = "0.0"
+      zu.kids.push(zf)
+      z.kids.push(zu)
+    else:
+      var zi = synth_node(&g, "int", s1.line)
+      zi.ival = 0
+      z.kids.push(zi)
+    stmt(&g, z)
+  var a1 = synth_node(&g, "assign", s1.line)
+  a1.op = "+="
+  var an1 = synth_node(&g, "name", s1.line)
+  an1.name = ha + ""
+  a1.kids.push(an1)
+  a1.kids.push(copy_node(s1.kids[0]))
+  var a2 = synth_node(&g, "assign", s2.line)
+  a2.op = "+="
+  var an2 = synth_node(&g, "name", s2.line)
+  an2.name = hb + ""
+  a2.kids.push(an2)
+  a2.kids.push(copy_node(s2.kids[0]))
+  let sp = g.fj_first[s1.id]
+  g.fj_first[a1.id] = sp[0..sp.len - 2]
+  fj_begin(&g, a1, a2)
+  fj_first(&g, a1, a2)
+  fj_join(&g, a2)
+  g.fj_second[s2.id] = "|done"
+  fj_let_back(&g, s1, ha)
+  fj_let_back(&g, s2, hb)
+  return false
+
+fn fj_let_back(var g: G, src: Node, h: Str):
+  var l = synth_node(&g, "let", src.line)
+  l.name = src.name + ""
+  l.flag = src.flag
+  l.ty = src.ty + ""
+  var v = synth_node(&g, "name", src.line)
+  v.name = h + ""
+  l.kids.push(v)
+  stmt(&g, l)
 
 # A fork-join site (fj_find in c5_build.vu): before its first statement, the second call is offered to
 # the pool's threads (vu_fj_begin) with its arguments as they are now; the first statement runs as
@@ -11416,6 +11474,11 @@ fn fj_begin(var g: G, s1: Node, s2: Node):
       emit(&g, "int64_t " + w + "; " + ovf + " |= __builtin_" + bi + "_overflow(" + nv.code + ", (int64_t){a.kids[1].ival}, &" + w + ");")
       sets.push(tk + "->c[{j}] = (uint64_t)" + w + ";")
       continue
+    if tkind(g, ty) == "list":
+      # (the second call's list is a name, which the first call can't change: its pointer)
+      let lp = place(&g, a)
+      sets.push(tk + "->c[{j}] = (uint64_t)(uintptr_t)&(" + lp.code + ");")
+      continue
     let av = value(&g, a, ty)
     if ty == "Float": sets.push("{{ double vu_f = " + av.code + "; memcpy(&" + tk + "->c[{j}], &vu_f, 8); }}")
     else: sets.push(tk + "->c[{j}] = (uint64_t)(" + av.code + ");")
@@ -11446,8 +11509,10 @@ fn fj_join(var g: G, s2: Node) -> Bool:
   emit(&g, "vu_fj_join(" + c[1] + ", " + c[0] + ", &" + c[2] + ");")
   push_scope(&g, false)
   let res = tmp(&g)
-  emit(&g, "int64_t " + res + " = (int64_t)" + c[1] + "->c[0];")
-  let rv = new_var(&g, "$fj" + res, "Int", res, "local", false, false, s2.line)
+  let fl = g.fns[g.fj_cur].ret == "Float"
+  if fl: emit(&g, "double " + res + "; memcpy(&" + res + ", &" + c[1] + "->c[0], 8);")
+  else: emit(&g, "int64_t " + res + " = (int64_t)" + c[1] + "->c[0];")
+  let rv = new_var(&g, "$fj" + res, "Float" if fl else "Int", res, "local", false, false, s2.line)
   declare(&g, rv)
   var add = copy_node(s2)
   if s2.k == "if": add = copy_node(s2.kids[1].kids[0])
@@ -22240,6 +22305,8 @@ fn nl_prepare(var g: G, items: [Node]):
     # (one whose calls a loop may run several at a time, chase_loop, takes its lists as lists, and so
     # does one that takes a function, which a call may specialize for the closure it passes, kspec)
     if name in g.chase_fns: continue
+    # (nor one whose two calls in a row fork (fj_find): its copies for narrow lists would have no sites)
+    if fj_could(g, name, items[f.item].kids[1]): continue
     var takes_fn = false
     for pa in f.params:
       if tkind(g, pa.ty) == "fn" or tkind(g, pa.ty) == "lfn": takes_fn = true
@@ -22803,7 +22870,8 @@ fn ts_returns(e: Node, vn: Str, var rmax: Int, var ok: Bool):
 fn fj_find(var g: G, node: Node, name: Str):
   g.fj_cur = ""
   if not g.fj_on or not g.fj_main or g.spec or g.index_on or g.par_on or g.uses_tasks or g.cur_kbase != "" or g.boxret != "" or node.kids.len < 2: return
-  if not (name in g.fns) or g.fns[name].fails or g.fns[name].ret != "Int" or name in g.fn_inst or g.ap_fns.get(name, "?") != "": return
+  # (an Int or a Float: either way the results are added in order, the first call's then the second's)
+  if not (name in g.fns) or g.fns[name].fails or (g.fns[name].ret != "Int" and g.fns[name].ret != "Float") or name in g.fn_inst or g.ap_fns.get(name, "?") != "": return
   let params = copy_params(g.fns[name].params)
   if params.len == 0 or params.len > 7: return
   for pa in params:
@@ -22817,11 +22885,35 @@ fn fj_find(var g: G, node: Node, name: Str):
       if f.ty == base + "?": links[f.name] = true
     if links.len == 0: return
   else: first = 0
+  # (a list it only reads, passed down as it is: by its pointer, the same list read on both threads)
   for i in first..params.len:
     let t = params[i].ty
-    if t != "Int" and t != "Float" and t != "Bool": return
+    if t != "Int" and t != "Float" and t != "Bool" and not (first == 0 and tkind(g, t) == "list"): return
   g.fj_cur = name + ""
   fj_scan(&g, node.kids[1], name, params, links)
+
+# Whether fj_find would give function name sites without a tree: an Int result, parameters it only
+# reads that are numbers, Bools or lists, and two statements n += name(...) in a row somewhere in body
+fn fj_could(g: G, name: Str, body: Node) -> Bool:
+  if not g.fj_on or g.fns[name].fails or (g.fns[name].ret != "Int" and g.fns[name].ret != "Float") or g.ap_fns.get(name, "?") != "": return false
+  let params = g.fns[name].params
+  if params.len == 0 or params.len > 7: return false
+  var lists = false
+  for pa in params:
+    if pa.is_var or pa.is_own: return false
+    if tkind(g, pa.ty) == "list": lists = true
+    elif pa.ty != "Int" and pa.ty != "Float" and pa.ty != "Bool": return false
+  return lists and fj_pair(body, name, params)
+
+fn fj_pair(b: Node, fname: Str, params: [Param]) -> Bool:
+  for i in 0..b.kids.len:
+    if i + 1 < b.kids.len:
+      let n1 = fj_stmt_s(b.kids[i], fname, params, false)
+      if n1 != "" and n1 == fj_stmt_s(b.kids[i + 1], fname, params, true): return true
+      if fj_let_pair(b.kids[i], b.kids[i + 1], fname, params): return true
+    let k = b.kids[i]
+    if k.k != "lambda" and k.k != "fnstmt" and fj_pair(k, fname, params): return true
+  return false
 
 fn fj_scan(var g: G, b: Node, fname: Str, params: [Param], links: {Str: Bool}):
   var i = 0
@@ -22835,7 +22927,9 @@ fn fj_scan(var g: G, b: Node, fname: Str, params: [Param], links: {Str: Bool}):
     else:
       n1 = fj_stmt_s(b.kids[i], fname, params, false)
       n2 = fj_stmt_s(b.kids[i + 1], fname, params, true)
-    if n1 != "" and n1 == n2:
+    # (or let a = f(...) and let b = f(...): run as two sums into hidden Ints, fj_lets in c4_stmt.vu)
+    let lpair = not tree and fj_let_pair(b.kids[i], b.kids[i + 1], fname, params)
+    if (n1 != "" and n1 == n2) or lpair:
       let base = params[0].ty
       # (the arguments in words: the node's pointer, then the others, each copied in and out by its
       # bytes; without a tree, all of them by their bytes)
@@ -22852,11 +22946,14 @@ fn fj_scan(var g: G, b: Node, fname: Str, params: [Param], links: {Str: Bool}):
           lets.push("    double vu_a{j}; memcpy(&vu_a{j}, &vu_c[{j + 1}], 8);")
           args.push("vu_a{j}")
         elif params[j].ty == "Bool": args.push("(bool)vu_c[{j + 1}]")
+        elif tkind(g, params[j].ty) == "list": args.push("(" + ct(g, params[j].ty) + " *)(uintptr_t)vu_c[{j + 1}]")
         else: args.push("(int64_t)vu_c[{j + 1}]")
       let tr = "vu_fjf_" + fname + tmp(&g)
       g.sigs.push("static void " + tr + "(void *vu_ctx)")
-      g.bodies.push(join(lets, "\n") + "\n    vu_c[0] = (uint64_t)fn_" + fname + "(" + join(args, ", ") + ");")
+      if g.fns[fname].ret == "Float": g.bodies.push(join(lets, "\n") + "\n    double vu_r = fn_" + fname + "(" + join(args, ", ") + "); memcpy(&vu_c[0], &vu_r, 8);")
+      else: g.bodies.push(join(lets, "\n") + "\n    vu_c[0] = (uint64_t)fn_" + fname + "(" + join(args, ", ") + ");")
       if tree: g.fj_first[b.kids[i].id] = ct(g, base) + " *|" + tr + "|t"
+      elif lpair: g.fj_first[b.kids[i].id] = "|" + tr + "|s|l"
       else: g.fj_first[b.kids[i].id] = "|" + tr + "|s"
       g.fj_second[b.kids[i + 1].id] = ""
       g.fj_fns[fname] = true
@@ -22922,6 +23019,27 @@ fn fj_stmt_s(s: Node, fname: Str, params: [Param], second: Bool) -> Str:
     if w.k != "arg" or w.name != "" or w.flag or w.kids.len != 1: return ""
     if second and not fj_arg(w.kids[0], params[j - 1].ty, n, n, n) and fj_step(w.kids[0], n) == "": return ""
   return n + ""
+
+# let a = f(x...) then let b = f(y...), Ints, b's arguments as a second call's (fj_arg, not reading a)
+fn fj_let_pair(s1: Node, s2: Node, fname: Str, params: [Param]) -> Bool:
+  if s1.k != "let" or s2.k != "let" or s1.kids.len != 1 or s2.kids.len != 1 or s1.name == s2.name: return false
+  if (s1.ty != "" and s1.ty != "Int" and s1.ty != "Float") or (s2.ty != "" and s2.ty != "Int" and s2.ty != "Float"): return false
+  if s1.name.startswith("$") or s2.name.startswith("$"): return false
+  if not fj_self_call(s1.kids[0], fname, params) or not fj_self_call(s2.kids[0], fname, params): return false
+  let r2 = s2.kids[0]
+  let a = s1.name
+  for j in 1..r2.kids.len:
+    let w = r2.kids[j].kids[0]
+    if not fj_arg(w, params[j - 1].ty, a, a, a) and fj_step(w, a) == "": return false
+  return true
+
+# r is a call of fname with its parameters' number of plain arguments
+fn fj_self_call(r: Node, fname: Str, params: [Param]) -> Bool:
+  if r.k != "call" or r.kids[0].k != "name" or r.kids[0].name != fname or r.kids.len != params.len + 1: return false
+  for j in 1..r.kids.len:
+    let w = r.kids[j]
+    if w.k != "arg" or w.name != "" or w.flag or w.kids.len != 1: return false
+  return true
 
 # name + k or name - k (k an Int literal, name not n): the operator, else ""
 fn fj_step(e: Node, n: Str) -> Str:

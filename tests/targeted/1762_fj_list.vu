@@ -1,0 +1,65 @@
+# attack: parallel recursion with read-only list parameters (passed down by pointer): the same list, two lists swapped at each level, a list of Strs, a list of lists, against Python
+# expect: output 249114523500 249937791585 97834562196 99354756437
+fn work(x: Int) -> Int:
+  var y = x
+  for k in 0..40: y = (y * 31 + k) % 1000003
+  return y
+
+fn sum(xs: [Int], lo: Int, hi: Int) -> Int:
+  if hi - lo < 64:
+    var s = 0
+    for i in lo..hi: s += work(xs[i])
+    return s
+  let mid = (lo + hi) / 2
+  var n = 0
+  n += sum(xs, lo, mid)
+  n += sum(xs, mid, hi)
+  return n
+
+fn two(a: [Int], b: [Int], lo: Int, hi: Int, d: Int) -> Int:
+  if hi - lo < 64 or d == 0:
+    var s = 0
+    for i in lo..hi: s += work(a[i] + b[i])
+    return s
+  let mid = (lo + hi) / 2
+  var n = 0
+  n += two(b, a, lo, mid, d - 1)
+  n += two(a, b, mid, hi, d - 1)
+  return n
+
+fn lens(ws: [Str], lo: Int, hi: Int) -> Int:
+  if hi - lo < 32:
+    var s = 0
+    for i in lo..hi: s += work(ws[i].len)
+    return s
+  let mid = (lo + hi) / 2
+  var n = 0
+  n += lens(ws, lo, mid)
+  n += lens(ws, mid, hi)
+  return n
+
+fn rows(g: [[Int]], lo: Int, hi: Int) -> Int:
+  if hi - lo < 4:
+    var s = 0
+    for i in lo..hi:
+      for v in g[i]: s += work(v)
+    return s
+  let mid = (lo + hi) / 2
+  var n = 0
+  n += rows(g, lo, mid)
+  n += rows(g, mid, hi)
+  return n
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..500000: xs.push(i * 7 % 1000)
+  var ys: [Int] = []
+  for i in 0..500000: ys.push(i * 13 % 100000 + 5000000000)
+  var ws: [Str] = []
+  for i in 0..200000: ws.push("wwwwwwwww"[0..i % 9])
+  var g: [[Int]] = []
+  for i in 0..2000:
+    var r: [Int] = []
+    for j in 0..100: r.push(i * j)
+    g.push(r)
+  print("{sum(xs, 0, xs.len)} {two(xs, ys, 0, xs.len, 30)} {lens(ws, 0, ws.len)} {rows(g, 0, g.len)}")

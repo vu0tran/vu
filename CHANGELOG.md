@@ -7890,6 +7890,29 @@ its loop filters with `continue` before its expensive call.
   calls are right and as fast; from 8 threads at once; in a child of fork; ASan/UBSan clean. Found:
   the map in the jellyfish port wasn't a pipeline, as `.lower()` counted as a change to `names`.
 
+**Parallel recursion over lists, and at two lets.** Fork-join without a tree took only Int, Float
+and Bool parameters and two statements `n += f(...)`. A parameter may now also be a list that f
+only reads (not `var` or `own`): the task's word holds its pointer, and the second call's list must
+be a name, which the first call can't change. Two lets in a row (`let a = f(...)`, `let b =
+f(...)`, b's arguments not reading a) run as the same site: `fj_lets` makes them `$A += f(...)` and
+`$B += f(...)` on hidden Ints that start at 0, then `let a = $A` and `let b = $B` as written. A list
+of small Ints was kept narrow (`nl_prepare`), and the function's copy for narrow lists has no sites,
+so it never forked (a million-element sum in halves: 0.268 s either way); a function that would get
+sites (`fj_could`) now takes its lists as lists: 0.268 s to 0.040 s, and as two lets 0.135 s to
+0.022 s. Each of four such functions over lists of Ints, two lists swapped at each level, Strs and
+lists of lists: 5 to 6 times faster.
+
+A function returning a Float forks too (the trampoline stores the result's bits; a let pair's hidden
+sums start at -0.0, which adds to any x as x, so `let a = f()` keeps a -0.0): adaptive Simpson to
+depth 17, 0.248 s to 0.046 s; a Float sum over a list in halves, 0.321 s to 0.056 s; both bit for bit
+as Python.
+
+- Round 11 (parallel recursion over lists, lets and Floats; 1762-1766): against Python; panics in both halves
+  (30 runs of 30, as `n +=` and as lets); a var first, a typed let, a second call reading the first's
+  result (kept in order), a parameter passed on; TSan clean. Found: the narrow copies above, by
+  measuring; and the copy of f without sites skipped the second let (it was marked done for the site
+  and the copy has none), "unknown name 'b'". My mistakes: `"w" * n` (Vu has no Str repetition).
+
 **Looked at and left.** An Int loop writing a list (`ys[i] = (ys[i] * 3 + xs[i]) & mask`): Vu 0.356
 s for 409.6M elements, C without checks 0.159 s, C with the checks deferred into a flag 0.350 s, so a
 tried copy for list writes wouldn't help: ARM has no 64-bit vector multiply. Fork-join for any two

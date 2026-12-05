@@ -541,9 +541,12 @@ fn stmts(var g: G, b: Node) -> Bool:
     if g.ph_pre.len > 0 and st.id in g.ph_pre and not g.par_on: emit(&g, g.ph_pre[st.id] + "")
     if g.gpf_pre.len > 0 and st.id in g.gpf_pre: emit(&g, g.gpf_pre[st.id] + "")
     hoist_tries(&g, st)
-    if g.fj_first.len > 0 and st.id in g.fj_first and i + 1 < b.kids.len and g.fj_cur != "":
+    if g.fj_first.len > 0 and st.id in g.fj_first and i + 1 < b.kids.len and g.fj_cur != "" and g.fj_first[st.id].endswith("|l"):
+      div = fj_lets(&g, st, b.kids[i + 1])
+    elif g.fj_first.len > 0 and st.id in g.fj_first and i + 1 < b.kids.len and g.fj_cur != "":
       fj_begin(&g, st, b.kids[i + 1])
       div = fj_first(&g, st, b.kids[i + 1])
+    elif g.fj_second.len > 0 and g.fj_cur != "" and st.id in g.fj_second and g.fj_second[st.id] == "|done": div = false
     elif g.fj_second.len > 0 and g.fj_cur != "" and st.id in g.fj_second and g.fj_second[st.id] != "": div = fj_join(&g, st)
     else: div = stmt(&g, st)
     if g.pf_lets.len > 0 and st.id in g.pf_lets:
@@ -552,6 +555,61 @@ fn stmts(var g: G, b: Node) -> Bool:
     g.src_line = outer
   g.rest.pop()
   return div
+
+# let a = f(...) and let b = f(...) at a site: var $A = 0 and var $B = 0, the site's two statements
+# $A += f(...) and $B += f(...), then let a = $A and let b = $B (as written: let or var, a's type)
+fn fj_lets(var g: G, s1: Node, s2: Node) -> Bool:
+  let ha = "$fja" + tmp(&g)
+  let hb = "$fjb" + tmp(&g)
+  # (a Float's start is -0.0, which adds to any x as x itself, -0.0 and NaN too)
+  let fl = g.fns[g.fj_cur].ret == "Float"
+  for h in [ha, hb]:
+    var z = synth_node(&g, "let", s1.line)
+    z.name = h + ""
+    z.flag = true
+    if fl:
+      var zu = synth_node(&g, "un", s1.line)
+      zu.op = "-"
+      var zf = synth_node(&g, "float", s1.line)
+      zf.v = "0.0"
+      zu.kids.push(zf)
+      z.kids.push(zu)
+    else:
+      var zi = synth_node(&g, "int", s1.line)
+      zi.ival = 0
+      z.kids.push(zi)
+    stmt(&g, z)
+  var a1 = synth_node(&g, "assign", s1.line)
+  a1.op = "+="
+  var an1 = synth_node(&g, "name", s1.line)
+  an1.name = ha + ""
+  a1.kids.push(an1)
+  a1.kids.push(copy_node(s1.kids[0]))
+  var a2 = synth_node(&g, "assign", s2.line)
+  a2.op = "+="
+  var an2 = synth_node(&g, "name", s2.line)
+  an2.name = hb + ""
+  a2.kids.push(an2)
+  a2.kids.push(copy_node(s2.kids[0]))
+  let sp = g.fj_first[s1.id]
+  g.fj_first[a1.id] = sp[0..sp.len - 2]
+  fj_begin(&g, a1, a2)
+  fj_first(&g, a1, a2)
+  fj_join(&g, a2)
+  g.fj_second[s2.id] = "|done"
+  fj_let_back(&g, s1, ha)
+  fj_let_back(&g, s2, hb)
+  return false
+
+fn fj_let_back(var g: G, src: Node, h: Str):
+  var l = synth_node(&g, "let", src.line)
+  l.name = src.name + ""
+  l.flag = src.flag
+  l.ty = src.ty + ""
+  var v = synth_node(&g, "name", src.line)
+  v.name = h + ""
+  l.kids.push(v)
+  stmt(&g, l)
 
 # A fork-join site (fj_find in c5_build.vu): before its first statement, the second call is offered to
 # the pool's threads (vu_fj_begin) with its arguments as they are now; the first statement runs as
@@ -597,6 +655,11 @@ fn fj_begin(var g: G, s1: Node, s2: Node):
       emit(&g, "int64_t " + w + "; " + ovf + " |= __builtin_" + bi + "_overflow(" + nv.code + ", (int64_t){a.kids[1].ival}, &" + w + ");")
       sets.push(tk + "->c[{j}] = (uint64_t)" + w + ";")
       continue
+    if tkind(g, ty) == "list":
+      # (the second call's list is a name, which the first call can't change: its pointer)
+      let lp = place(&g, a)
+      sets.push(tk + "->c[{j}] = (uint64_t)(uintptr_t)&(" + lp.code + ");")
+      continue
     let av = value(&g, a, ty)
     if ty == "Float": sets.push("{{ double vu_f = " + av.code + "; memcpy(&" + tk + "->c[{j}], &vu_f, 8); }}")
     else: sets.push(tk + "->c[{j}] = (uint64_t)(" + av.code + ");")
@@ -627,8 +690,10 @@ fn fj_join(var g: G, s2: Node) -> Bool:
   emit(&g, "vu_fj_join(" + c[1] + ", " + c[0] + ", &" + c[2] + ");")
   push_scope(&g, false)
   let res = tmp(&g)
-  emit(&g, "int64_t " + res + " = (int64_t)" + c[1] + "->c[0];")
-  let rv = new_var(&g, "$fj" + res, "Int", res, "local", false, false, s2.line)
+  let fl = g.fns[g.fj_cur].ret == "Float"
+  if fl: emit(&g, "double " + res + "; memcpy(&" + res + ", &" + c[1] + "->c[0], 8);")
+  else: emit(&g, "int64_t " + res + " = (int64_t)" + c[1] + "->c[0];")
+  let rv = new_var(&g, "$fj" + res, "Float" if fl else "Int", res, "local", false, false, s2.line)
   declare(&g, rv)
   var add = copy_node(s2)
   if s2.k == "if": add = copy_node(s2.kids[1].kids[0])

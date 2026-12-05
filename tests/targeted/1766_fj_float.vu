@@ -1,0 +1,40 @@
+# attack: parallel recursion returning Floats: adaptive Simpson at two lets, a sum over a list of Floats in halves (n += ...), and lets of -0.0 (the hidden sum starts at -0.0, so 1.0 / z is -inf), bit for bit against Python
+# expect: output 2.923600279434137 487266.71323902323 -inf
+fn g(x: Float) -> Float:
+  var y = x
+  for k in 0..30: y = (y * 1.0001 + 0.37).sin()
+  return y
+
+fn integ(a: Float, b: Float, depth: Int) -> Float:
+  if depth == 0:
+    let m = (a + b) / 2.0
+    return (b - a) / 6.0 * (g(a) + 4.0 * g(m) + g(b))
+  let m = (a + b) / 2.0
+  let l = integ(a, m, depth - 1)
+  let r = integ(m, b, depth - 1)
+  return l + r
+
+fn fsum(xs: [Float], lo: Int, hi: Int) -> Float:
+  if hi - lo < 64:
+    var s = 0.0
+    for i in lo..hi: s += g(xs[i])
+    return s
+  let mid = (lo + hi) / 2
+  var n = 0.0
+  n += fsum(xs, lo, mid)
+  n += fsum(xs, mid, hi)
+  return n
+
+fn negz(d: Int) -> Float:
+  if d == 0: return -0.0
+  let a = negz(d - 1)
+  let b = negz(d - 1)
+  return a * b - 0.0 * float(d) if d > 100 else a
+
+fn main():
+  var xs: [Float] = []
+  for i in 0..500000: xs.push(float(i % 1000) * 0.001)
+  let v = integ(0.0, 3.0, 17)
+  let w = fsum(xs, 0, xs.len)
+  let z = negz(18)
+  print("{v} {w} {1.0 / z}")

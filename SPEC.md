@@ -1516,6 +1516,14 @@ fn count(lo: Int, hi: Int) -> Int:
 f is pure, so the calls can't see each other. The second call's arguments follow the same rule, and
 may also be `name + k` or `name - k` for an Int (`k` a literal): worked out before the first call, an
 overflow there keeps the call from going to another thread, and it panics in its place as in order.
+Two lets in a row do the same (`let a = f(lo, mid)` then `let b = f(mid, hi)`, with `var` or a
+type too), when the second call's arguments don't read `a`. f may return a Float as well as an Int:
+the results are added in the same order, so the sum has the same bits (adaptive Simpson to depth 17:
+0.046 s instead of 0.248 s). Parameters may also be lists that f only
+reads, passed down by name (`fn sum(xs: [Int], lo: Int, hi: Int)`): the list can't change while f
+borrows it, so both threads read the same list. Such a function's lists are passed as lists, not kept
+narrow. Summing a 40-step function over a million-element list in halves took 0.022 s instead of
+0.135 s.
 
 Only when it pays: the calls run on Vu's pool (the one `par for` uses) only while a call at that place
 takes more than 0.3 ms. One call in 64 runs in order, timed, and turns the place on; a call that then
