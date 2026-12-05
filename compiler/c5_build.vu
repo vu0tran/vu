@@ -3315,6 +3315,11 @@ fn memo_arg_c(pa: Param, k: Int) -> [Str]:
 fn memo_pass(var g: G, items: [Node]):
   let train = g.memo == "train"
   let mw = memo_why(g, items)
+  # (automatic, in every optimized build without --memo-*: memo_auto picks; each cache turns itself off
+  # when its hits are too few to pay for its lookups)
+  if g.memo == "auto":
+    for name, why in mw:
+      if why == "" and memo_auto(g, items, name): g.memo_picks[name] = "4096 6554 64"
   if not train:
     for name, _ in g.memo_picks:
       if not (name in mw): eprint("vu: memo: " + disp(name) + " isn't a function of this program; not cached")
@@ -3389,8 +3394,9 @@ fn memo_pass(var g: G, items: [Node]):
       let c = "vu_amc_" + name
       var d = "typedef struct {{ uint64_t h; " + join(fields, " ") + " " + vf + " uint8_t ref; }} " + e + ";\n"
       d += "typedef struct {{ vu_am_hdr hd; uint8_t *hand; " + e + " *e; }} " + c + ";\n"
-      d += "static VU_TL " + c + " *vu_amt_" + name + ";\n"
-      d += "static int vu_amo_" + name + ";\n"
+      # (VU_G: one for all of a split build's parts)
+      d += "VU_G VU_TL " + c + " *vu_amt_" + name + ";\n"
+      d += "VU_G int vu_amo_" + name + ";\n"
       var fr = join(frees, " ")
       if sret: fr += " free(e[w].vp);"
       d += "static void vu_amd_" + name + "(void *p) {{ " + c + " *c = (" + c + " *)p; " + e + " *e = c->e; for (uint64_t w = 0; w < (c->hd.mask + 1) * 4; w++) if (e[w].h) {{ " + fr + " }} free(c->e); free(c->hand); free(c); }}\n"
@@ -3425,8 +3431,11 @@ fn memo_pass(var g: G, items: [Node]):
           sset += " t[i].k{k} = k{k};"
         var sn = 4 * ents
         if sn < 4096: sn = 4096
+        # (by default, no training to size it: 65,536 entries, calloc'd when a value is first stored, so
+        # pages no entry lands on are never touched)
+        if g.memo == "auto" and sn < 65536: sn = 65536
         d += "\n#if VU_AMS_ON\ntypedef struct {{ uint64_t tag;" + sf + " " + rc + " v; }} " + se + ";\n"
-        d += "static " + se + " *vu_amst_" + name + ";\n"
+        d += "VU_G " + se + " *vu_amst_" + name + ";\n"
         d += "static inline bool vu_amsl_" + name + "(uint64_t h" + kp + ", " + rc + " *out) {{\n"
         d += "    " + se + " *t = __atomic_load_n(&vu_amst_" + name + ", __ATOMIC_ACQUIRE);\n    if (!t) return false;\n"
         d += "    uint64_t i = (h >> 7) & {sn - 1};\n"
@@ -3488,6 +3497,43 @@ fn memo_setup(var g: G, memo: Str):
     let sp = ln.find(" ", 0)
     if sp < 0: g.memo_picks[ln] = ""
     else: g.memo_picks[ln[0..sp]] = ln[sp + 1..ln.len]
+
+# A function cached by default (no training): what it takes and returns are numbers (a lookup costs a
+# few hashes and compares, a Str or a list key would cost its bytes), and a call does enough to beat a
+# lookup when it repeats: it has a loop or calls itself. Not one whose recursion forks (fj_find): a
+# fork splits work that doesn't repeat, which a cache would only slow, and the two can't share.
+fn memo_auto(g: G, items: [Node], name: Str) -> Bool:
+  if name == "main" or name in g.fj_fns or name in g.fn_inst or not (name in g.fns): return false
+  let f = g.fns[name]
+  if f.fails or f.item < 0 or f.item >= items.len or items[f.item].kids.len < 2: return false
+  if not has_str(["Int", "Float", "Bool", "Byte"], f.ret): return false
+  # (no Float argument: Floats from a continuous range, a pixel's or a body's, almost never repeat)
+  for pa in f.params:
+    if pa.is_var or pa.is_own or not has_str(["Int", "Bool", "Byte"], pa.ty): return false
+  let body = items[f.item].kids[1]
+  return names_call(body, name) or memo_work(body) >= 256
+
+# About how many loop passes e makes: a range with literal bounds its count, any other loop 1,000 (its
+# count isn't known), times the passes of the loops inside; 0 without loops. Mandelbrot's inside(),
+# 10 x 5 passes, isn't worth a lookup; a loop to n may be.
+fn memo_work(e: Node) -> Int:
+  var inner = 0
+  for k in e.kids: inner += memo_work(k)
+  if e.k == "range" or e.k == "while" or e.k == "each":
+    var n = 1000
+    if e.k == "range" and e.kids.len >= 3 and e.kids[0].k == "int" and e.kids[1].k == "int" and not e.kids[0].big and not e.kids[1].big:
+      n = e.kids[1].ival - e.kids[0].ival
+      if n < 1: n = 1
+    if inner < 1: inner = 1
+    if n * inner > 1000000: return 1000000
+    return n * inner
+  return inner
+
+fn names_call(e: Node, name: Str) -> Bool:
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == name: return true
+  for k in e.kids:
+    if names_call(k, name): return true
+  return false
 
 # --memo-train "ARGS": the program built with its candidates instrumented (this compiler, run again with
 # the same options and --memo-instrument), run once per --memo-train with those arguments (through sh,
@@ -4494,7 +4540,10 @@ fn main(fs: Fs, os: Os):
   if caps: report = "caps"
   # (vu check without a report makes no loop copies: they add no errors, and it's 6% quicker on vlint)
   let versioning = os.env("VU_NO_VERSIONING") != "1" and (cmd != "check" or report != "")
-  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, versioning, &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1", memo, os.env("VU_PARMAP") == "off", os.env("VU_NL") != "0", os.env("VU_SCAN") != "0", cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and not wasm and not lib and os.env("VU_PAR_OMP") != "1" and os.env("VU_FJ") != "0")
+  # (adaptive memoization by default in an optimized build: memo_auto; VU_MEMO=off for none)
+  var memo_c = memo
+  if memo == "" and cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and not wasm and not lib and os.env("VU_MEMO") != "off": memo_c = "auto"
+  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, versioning, &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1", memo_c, os.env("VU_PARMAP") == "off", os.env("VU_NL") != "0", os.env("VU_SCAN") != "0", cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and not wasm and not lib and os.env("VU_PAR_OMP") != "1" and os.env("VU_FJ") != "0")
   let t1 = os.clock()
   if cmd == "check":
     # Every error comes from the front end, so stopping here gives the full answer without gcc.

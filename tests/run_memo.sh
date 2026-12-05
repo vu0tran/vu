@@ -29,7 +29,7 @@ for f in memo/*.vu; do
   why=""
   d="$work/$b"; mkdir -p "$d"
   cp "$f" "$d/main.vu"
-  if ! $VU build "$d/main.vu" -o "$d/plain" --emit-c "$d/plain.c" > "$d/log" 2>&1; then why="plain build failed: $(head -3 "$d/log")"; fi
+  if ! VU_MEMO=off $VU build "$d/main.vu" -o "$d/plain" --emit-c "$d/plain.c" > "$d/log" 2>&1; then why="plain build failed: $(head -3 "$d/log")"; fi
   if [ -z "$why" ] && ! eval "$VU build \"$d/main.vu\" $opts -o \"$d/memo\" --emit-c \"$d/memo.c\"" > "$d/log" 2>&1; then why="memo build failed: $(head -3 "$d/log")"; fi
   if [ -z "$why" ] && ! eval "$VU build \"$d/main.vu\" --san $opts -o \"$d/san\"" > "$d/log" 2>&1; then why="sanitizer build failed: $(head -3 "$d/log")"; fi
   if [ -z "$why" ]; then

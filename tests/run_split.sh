@@ -129,5 +129,13 @@ echo "the copy: unchanged $t3 s, after an edit $t4 s"
 # the front end is a third of a quick build of the compiler since its runtime text compiles in seconds)
 python3 -c "import sys; sys.exit(0 if $t4 - $t3 < ($t1 - $t3) / 3 else 1)"; check "an edit compiles a third of the C or less" $? "first $t1 s, unchanged $t3 s, after an edit $t4 s"
 "$work/vuc4" check "$src"; check "the rebuilt compiler works" $? ""
+# an optimized build with functions cached by default (memo_auto) splits too: their caches are VU_G,
+# one for all the parts, and the wrapper and the function may land in different parts (1777, in parts
+# of 40 lines), on threads and on one
+o1=$(VU_SPLIT=off "$VU" run targeted/1777_auto_memo.vu 2>&1)
+VU_SPLIT=always VU_SPLIT_LINES=40 "$VU" build targeted/1777_auto_memo.vu -o "$work/am" > "$work/am.e" 2>&1; rc=$?
+o2=$("$work/am" 2>&1)
+[ $rc -eq 0 ] && [ "$o1" = "$o2" ] && grep -q "vu_amw_" <("$VU" build targeted/1777_auto_memo.vu --emit-c /dev/stdout -o "$work/am2" 2>/dev/null)
+check "functions cached by default split into parts" $? "rc=$rc [$o1] [$o2] $(head -3 "$work/am.e")"
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]

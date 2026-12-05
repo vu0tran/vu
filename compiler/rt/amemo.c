@@ -1,6 +1,7 @@
 /* -- Adaptive memoization (vu build --memo-train, --memo-use): see "adaptive memoization" in
    c5_build.vu. Only a program with a cached (or, in a training build, an instrumented) function
    includes this; every other program's C is as it was.
+   The state is VU_G, one for all of a split build's parts (functions cached by default split as any).
    A cached function's wrapper keeps a cache per thread (VU_TL: a plain static in a program whose Vu
    code runs on one thread): 4-way sets of entries, CLOCK eviction within a set, keys compared in
    full (a hash only picks the set and rejects most entries early). Over each window of lookups, a
@@ -57,7 +58,7 @@ static inline __attribute__((always_inline)) uintptr_t vu_am_sp(void) {
     return sp;
 }
 #if defined(VU_ONE_THREAD) && !defined(VU_MT) && !defined(_OPENMP) && !defined(VU_PROF)
-static uintptr_t vu_am_lim;
+VU_G uintptr_t vu_am_lim;
 static void vu_am_deep_init(void) { if (!vu_am_lim && vu_t_hi > vu_t_lo) vu_am_lim = vu_t_hi - (vu_t_hi - vu_t_lo) / 64; }
 static inline bool vu_am_deep(void) { return vu_am_sp() < vu_am_lim; }
 #else
@@ -96,9 +97,9 @@ static void vu_am_unregister(vu_am_reg *r) { (void)r; }
 #else
 /* Each thread's caches, freed when the thread ends (a pthread key's destructor gets the list) */
 struct vu_am_reg { void *c; void (*drop)(void *); vu_am_reg *next; };
-static pthread_key_t vu_am_key;
-static pthread_once_t vu_am_once = PTHREAD_ONCE_INIT;
-static VU_TL vu_am_reg *vu_am_regs;
+VU_G pthread_key_t vu_am_key;
+VU_G pthread_once_t vu_am_once VU_GI(PTHREAD_ONCE_INIT);
+VU_G VU_TL vu_am_reg *vu_am_regs;
 static void vu_am_thread_end(void *p) {
     for (vu_am_reg *r = (vu_am_reg *)p, *nx; r; r = nx) {
         nx = r->next;

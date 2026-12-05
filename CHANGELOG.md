@@ -7953,6 +7953,33 @@ On `t += cost(v)` over 400,000 keys, 20,000 distinct, `cost` 3,000 steps (`--mem
 4.8 s). memo test 21 (two Int keys, Float keys with 0.0, -0.0 and NaN, Float and Bool results, more
 keys than the shared level holds; TSan 3 rounds clean); run_memo 21/21.
 
+**Functions cached by default.** An optimized build without `--memo-*` now caches, with no training,
+the functions that can be cached whose arguments are Int, Bool or Byte, whose result is a number, and
+which call themselves or loop about 256 passes or more (memo_auto, memo_work: a literal-bounded loop
+counts its passes, any other 1,000), unless their recursion forks; 4,096 entries a thread and 65,536
+shared, each cache off below 1 hit in 10 (the existing switch). The program above, plain `vu build`:
+0.59 s and 5.4 cpu-s before, 0.05 s and 0.28 cpu-s now.
+What it cost, measured, and what changed because of it:
+- mandelbrot's inside(cr, ci) was cached in the first version: no hits, the cache off after 16,384
+  lookups, and 7.7% more instructions (3.50 G against 3.25 G) from the check left on every call. Float
+  arguments are out now (they come from continuous ranges), and a loop with literal bounds counts its
+  passes (inside's 10 x 5 is too few). No example program caches anything now.
+- vlint caches 7 functions (vtsc 4, vgolint none), its output the same on a code-master package, its
+  serial instructions within run-to-run noise (9.99-10.33 G against 10.18-10.23 G); none of its caches
+  turns off.
+- A build with caches wasn't split (`memo == ""` gated it), so vlint's release build took 130 s instead
+  of the split build's few. The caches' state is VU_G now, one for all of a split build's parts (the
+  wrapper and the function may land in different parts), and such builds split as any: vlint 28.5 s
+  cold, 3.6 s rebuilt; split_state.py finds no static state in the parts' header; run_split checks a
+  build in parts of 40 lines (1777).
+- The compiler's own optimized build is made with VU_MEMO=off, so that its C is its --debug build's
+  (build.sh's fixed point); built with caches (2 functions) it writes the same C and checks vuc.vu in
+  the same time.
+- run_memo's plain builds are made with VU_MEMO=off, so its C check still compares a build with
+  nothing cached.
+1777: cached functions on threads with repeating keys, one with keys that never repeat, a Bool
+result, a Float argument (not cached), a recursion that forks (not cached); sanitizers and TSan clean.
+
 **A loop on threads lost to a list kept narrow.** In that same program the sum ran on one thread,
 4.8 s against 0.59 s on ten: `xs` was kept narrow (1-8 bytes an element), and a loop reading a list
 kept narrow stays on one thread (alone_why). A list read by a loop with a parallel form whose passes
