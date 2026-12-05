@@ -1397,6 +1397,48 @@ pushes onto a list from outside but stays in order, why. Not in this version: a 
 outputs are fields (`s.items.push(x)`), `for i in a..=b` and `by`, a range end with a call or an index, and loops in a
 program whose lists of structs are kept as a list per field, where that rewrite changes the loop.
 
+### Parallel loops by themselves
+
+Two more kinds of plain loop run on the pool by themselves, with the result, and any panic, exactly
+as in order:
+
+```
+for i in 0..n: out[i] = f(i)          # writes elements at its counter
+for i in 0..n: grid[i][j] = g(i, j)   # (also out[i].x = v, and only on some passes: if p(i): out[i] = 1)
+for i in 0..n: hits[i] += f(i)        # reads what it writes (lists of plain elements)
+for var p in ps: p.x += p.vx * dt     # the same, as for i in 0..ps.len with ps[i]
+for x in xs: total += cost(x)         # an Int sum or count (s += e, s -= e)
+for i in 0..n: best = max(best, score(i))   # an Int min or max
+```
+
+**Element loops.** The loop is `for i in a..b` (the ends as for a parallel map) or `for var x in xs`
+(`xs` a variable). Its outputs are lists from outside that it uses only at exactly its counter
+(`out[i]` written, `out[i] += e`, `out[i]` read, `out[i].f`, `out[i][j]`; `out.len` too), never
+pushes onto, and its body follows a parallel map's rules otherwise (it changes nothing else from
+outside, calls only pure functions, does some work a pass, has no `break` or `return`). Passes that
+only write run on the pool as they are: when one fails, the first failing chunk in order runs again,
+writing what it wrote before, and stops the program with the first failing pass's message. A loop
+that reads its outputs' elements needs their elements plain (numbers, Bools, plain structs): each list
+is copied aside first, and when any chunk panics the lists are put back and the loop runs again as
+written, from its start, so it stops as it would in order.
+
+**Int sums, counts, mins and maxes.** A loop (`for i in a..b`, or `for x in xs` over a list) whose
+only effect outside its own variables is `s += e`, `s -= e`, `m = max(m, e)` or `m = min(m, e)` on
+Int variables from outside, which it reads nowhere else. Each chunk keeps its own sums and the sum of
+the absolute values it added; the sums are added on only if `|s|` plus those absolute sums fits in an
+Int, since then no order of the adds can overflow. Otherwise, or when a chunk panics, the loop runs
+again as written from its start (its body is pure, so the first run did nothing anyone could see).
+Float sums keep their order: write `unordered for` to let them be split.
+
+Only when it pays, as for a parallel map: the first chunk runs timed, and the others go to the pool if
+they would take more than 0.2 ms at its rate. A loop keeps what it gets on one thread instead when it
+reads a list kept narrow or as bits, when its nest is tiled or reordered, when it searches a list
+through an index, or when its lookups in an Int-key map are fetched ahead. `vu check --checks` says
+which loops run on threads. `VU_PARMAP=off` at build time turns these, and parallel maps, off.
+
+A loop of 200,000 calls to a 200-step function writing `out[i]` took 0.02 s instead of 0.15 s on a
+10-core M1 Max, and an Int sum of 300,000 such calls 0.06 s instead of 0.46 s.
+
 ### Parallel recursion
 
 A pure function that sums over a tree's two links runs the second call on another thread while the
@@ -1544,6 +1586,10 @@ let k = from_hex("00ff")?          # fails on anything but hex digits in pairs; 
   sorting also on Bool). Sorting is stable, including with `reverse: true`. Strings compare
   byte by byte, which for UTF-8 is the same as Python's order. A NaN sorts after every number
   (before them when reversed). `min` or `max` of an empty list stops the program.
+- A sort of at least 2^18 elements (of numbers, Bools, and the keys of a Str sort or a `key:` sort;
+  not `by:`) runs on every core, in 64 parts whatever the cores, with the same result: 4 million Ints
+  and 4 million Floats took 25 ms instead of 94 ms on a 10-core M1 Max. Its threads run no Vu code, so
+  a program whose own code runs on one thread keeps doing so.
 
 ## Tooling
 

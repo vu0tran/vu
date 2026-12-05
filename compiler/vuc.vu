@@ -10479,6 +10479,10 @@ fn bits_reads(e: Node, name: Str, in_par: Bool) -> Bool:
   if e.k == "name": return e.name != name
   if e.k == "lambda" or e.k == "fnstmt": return not mentions(e, name)
   if e.k == "range" and e.is_par: return not mentions(e, name)
+  # (a loop with a parallel form beside it, parelem_wrap and parred_wrap: as written, as for nl_uses)
+  if e.k == "if" and e.op == "parmap" and (e.name2 == "elem" or e.name2 == "red") and e.kids.len == 3:
+    if e.name2 == "elem" and has_str(e.names, name): return false
+    return bits_reads(e.kids[1], name, in_par)
   if (e.k == "let" or (e.k == "if" and e.flag2)) and e.name == name: return false
   if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == name: return bits_reads(e.kids[1], name, in_par)
   if e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == name: return true
@@ -10513,6 +10517,12 @@ fn nl_uses(g: G, e: Node, name: Str) -> Bool:
   if e.k == "name": return e.name != name
   if e.k == "lambda" or e.k == "fnstmt" or e.k == "ref" or e.k == "spawn": return not mentions(e, name)
   if e.k == "range" and e.is_par: return not mentions(e, name)
+  # (a loop with a parallel form beside it, parelem_wrap and parred_wrap: as written. The parallel
+  # form is picked only when no list it reads is kept narrow, alone_why; a list it writes at its
+  # counter isn't kept narrow, so that it can be)
+  if e.k == "if" and e.op == "parmap" and (e.name2 == "elem" or e.name2 == "red") and e.kids.len == 3:
+    if e.name2 == "elem" and has_str(e.names, name): return false
+    return nl_uses(g, e.kids[1], name)
   if (e.k == "let" or (e.k == "if" and e.flag2)) and e.name == name: return false
   if (e.k == "each" or e.k == "range") and (e.name == name or e.name2 == name): return false
   if e.k == "index" and e.kids.len == 2 and nl_is(e.kids[0], name): return nl_uses(g, e.kids[1], name)
@@ -11164,7 +11174,6 @@ fn s_parelem(var g: G, n: Node) -> Bool:
   if n.id in g.pm_prev and why == "" and not g.pm_prev[n.id]: why = "?"
   g.pm_pick[n.id] = why == ""
   if why != "":
-    pm_note(&g, n.line, "writes elements at its counter, kept in order on one thread: " + why)
     return stmts(&g, n.kids[1])
   pm_note(&g, n.line, "writes elements at its counter: its chunks go to the pool when the first shows the rest would take over 0.2 ms")
   var blk = copy_node(n.kids[2])
@@ -11193,7 +11202,6 @@ fn s_parred(var g: G, n: Node) -> Bool:
   if n.id in g.pm_prev and why == "" and not g.pm_prev[n.id]: why = "?"
   g.pm_pick[n.id] = why == ""
   if why != "":
-    pm_note(&g, n.line, "an Int sum, count, min or max, kept in order on one thread: " + why)
     return stmts(&g, n.kids[1])
   pm_note(&g, n.line, "an Int sum, count, min or max: its chunks go to the pool when the first shows the rest would take over 0.2 ms; the result as in order")
   # the chunks (setting OK, the block's fourth statement), then the loop as written when OK is false
@@ -11234,7 +11242,36 @@ fn pr_why(var g: G, n: Node) -> Str:
     decls[o] = true
   let w = ap_walk(g, body, decls)
   if w == "" and ph_hoists(g, lp): return "a pure call in it is computed once (for the loop, or a pass) where the chunks on other threads can't share it"
+  if w == "": return alone_why(&g, lp)
   return w
+
+# Why loop lp keeps what it gets on one thread rather than go to threads by itself: a list it reads
+# kept narrow or as bits (nl_let, bits_ok: a par loop can read neither), a nest tiled or reordered
+# (tile_loop), searches through an index (lix_loop), calls of tree or list searches interleaved
+# (chase_loop), lookups in big Int-key maps fetched ahead (each_prefetch); "" if none
+fn alone_why(var g: G, lp: Node) -> Str:
+  var names: [Str] = []
+  nl_names(lp, &names)
+  for nm in names:
+    let v = lookup(g, nm)
+    if v >= 0 and g.vars[v].nlw != "": return "it reads " + nm + ", kept narrow"
+    if v >= 0 and g.vars[v].bits: return "it reads " + nm + ", kept as bits"
+  if tile_would(g, lp): return "its nest is tiled or reordered on one thread"
+  if not (lp.id in g.lix_skip) and lix_names(g, lp).len > 0: return "its searches look in an index on one thread"
+  var calls: [Node] = []
+  chase_calls(g, lp.kids[lp.kids.len - 1], &calls)
+  if calls.len > 0: return "its calls of " + calls[0].kids[0].name + "() run interleaved on one thread"
+  if lp.k == "each" and not lp.flag and lp.name2 == "" and g.loops.len == 0 and g.vdepth < VMAX_DEPTH:
+    let t = probe_type(&g, lp.kids[0])
+    if t == "[Int]":
+      var found: [Str] = []
+      var other: {Str: Bool} = {}
+      pf_scan(lp.kids[1], lp.name, &found, &other, false)
+      for m in found:
+        if m in other: continue
+        let v = lookup(g, m)
+        if v >= 0 and tkind(g, g.vars[v].ty) == "map" and map_key(g.vars[v].ty) == "Int": return "its lookups in " + m + " are fetched ahead on one thread"
+  return ""
 
 fn pe_why(var g: G, n: Node) -> Str:
   if n.v != "": return n.v + ""
@@ -11255,6 +11292,7 @@ fn pe_why(var g: G, n: Node) -> Str:
     decls[o] = true
   let w = ap_walk(g, body, decls)
   if w == "" and ph_hoists(g, lp): return "a pure call in it is computed once (for the loop, or a pass) where the chunks on other threads can't share it"
+  if w == "": return alone_why(&g, lp)
   return w
 
 # A parallel map's chunk of a loop over a list of plain elements (numbers, plain structs: a let
@@ -17981,11 +18019,17 @@ fn lix_note(var g: G, line: Int, note: Str):
 # none, else 1, or 2 when it doesn't end (stmt's result)
 fn lix_loop(var g: G, n: Node) -> Int:
   if n.id in g.lix_skip or n.is_par or g.par_on: return 0
+  let names = lix_names(g, n)
+  if names.len == 0: return 0
+  return lix_gen(&g, n, names)
+
+# The lists loop n searches through an index (lix_loop)
+fn lix_names(g: G, n: Node) -> [Str]:
   var cands: [Str] = []
   for i in 0..n.kids.len:
     # (a range's bounds and an each's list are read once, before the loop)
     if n.k == "while" or i == n.kids.len - 1: lix_cands(g, n.kids[i], &cands)
-  if cands.len == 0: return 0
+  if cands.len == 0: return []
   var names: [Str] = []
   for name in cands:
     if name in g.lix: continue
@@ -18003,7 +18047,9 @@ fn lix_loop(var g: G, n: Node) -> Int:
     for i in 0..n.kids.len: lix_scan(g, n.kids[i], name, &u)
     if u.bad or u.sites == 0: continue
     names.push(name + "")
-  if names.len == 0: return 0
+  return names
+
+fn lix_gen(var g: G, n: Node, names: [Str]) -> Int:
   open(&g, "{{")
   var ixs: [Str] = []
   var on: [Str] = []
@@ -20083,12 +20129,9 @@ fn acc_shape(g: G, n: Node, var t: TNest, var a: TAcc3) -> Bool:
   a.store = copy_node(t.body)
   return true
 
-fn acc_loop(var g: G, n: Node) -> Bool:
-  var t = TNest([], [], [], Node("", 0, 0, "", "", "", "", "", "", 0, -1, false, false, false, false, false, [], []), true)
-  let nil_node = Node("", 0, 0, "", "", "", "", "", "", 0, -1, false, false, false, false, false, [], [])
-  var a = TAcc3(copy_node(nil_node), "", copy_node(nil_node), copy_node(nil_node))
-  if not acc_shape(g, n, &t, &a): return false
-  # worth it only when the sum's reads walk fewer rows across with j innermost than with k
+# Whether a nest's sums are worth keeping in a row (acc_loop): only when the sum's reads walk fewer
+# rows across with j innermost than with k
+fn acc_worth(t: TNest) -> Bool:
   var sj = 0
   var sk = 0
   var uj = 0
@@ -20096,7 +20139,26 @@ fn acc_loop(var g: G, n: Node) -> Bool:
     if t.accs[i].rv == 1: sj += 1
     if t.accs[i].rv == 2: sk += 1
     if t.accs[i].cv == 1: uj += 1
-  if sj >= sk or uj == 0: return false
+  return sj < sk and uj > 0
+
+# Whether tile_loop would take range loop n (its nest tiled, reordered, run in its own order or its
+# sums kept in a row), without generating anything: a loop that would be written on several threads
+# by itself (s_parelem, s_parred) keeps this instead
+fn tile_would(g: G, n: Node) -> Bool:
+  if g.tile_mute > 0 or g.spec or g.par_on or n.k != "range": return false
+  let nil_node = Node("", 0, 0, "", "", "", "", "", "", 0, -1, false, false, false, false, false, [], [])
+  var t3 = TNest([], [], [], copy_node(nil_node), true)
+  var a = TAcc3(copy_node(nil_node), "", copy_node(nil_node), copy_node(nil_node))
+  if acc_shape(g, n, &t3, &a) and acc_worth(t3): return true
+  var t = TNest([], [], [], copy_node(nil_node), false)
+  return t_nest(g, n, &t)
+
+fn acc_loop(var g: G, n: Node) -> Bool:
+  var t = TNest([], [], [], Node("", 0, 0, "", "", "", "", "", "", 0, -1, false, false, false, false, false, [], []), true)
+  let nil_node = Node("", 0, 0, "", "", "", "", "", "", 0, -1, false, false, false, false, false, [], [])
+  var a = TAcc3(copy_node(nil_node), "", copy_node(nil_node), copy_node(nil_node))
+  if not acc_shape(g, n, &t, &a): return false
+  if not acc_worth(t): return false
   let before = snapshot(g)
   let pushed = rep_enter(&g, n.line, "for " + n.name)
   open(&g, "{{")
