@@ -7778,6 +7778,26 @@ worktree bootstrapped from the seed since.
   main earlier; the 11 differential differences are as many as main's on this Mac. CI runs the gate
   on Linux.
 
+**Searches** (`parfind_wrap`, `s_parfind`). A loop whose body has one `if COND: T; break` (or
+`return`) at its top and is otherwise a parallel map's: the chunks (16 a thread) record their first
+pass with `COND` true (`PH[C]`, `HI` for none), and one cell, `PB[0]`, holds the lowest chunk that has
+found (`vu_find_hit`, a compare-and-swap); a chunk past it doesn't start, and one running stops at its
+next pass. Then the loop as written runs from the first pass found (from its start after a panic, from
+its end when nothing was found): `T` runs only there, so it may change anything, and the result is
+the one in order. 400,000 passes of a 200-step function: a hit at pass 320,000 in 0.030 s instead of
+0.266 s, at 30,000 in 0.006 s instead of 0.023 s; at 1,000, inside the first chunk, 1.0 ms instead of
+0.8 ms (the other chunks wake the pool to find they have nothing to do).
+
+- Round 7 (searches; 1751-1754): 40 targets in a range and past its end, `[Str]` searches in
+  functions that return from the if, a range of negative passes, an empty one, a condition that reads
+  what the if's block changes, searches nested in a loop, a list of structs through a field chain,
+  empty lists, 60 searches of random lengths against Python, a panic before the first hit on another
+  chunk and one after it. Found: the first form marked "nothing found" with -1, so a hit at a negative
+  pass (`for i in -50..-10`) counted as none, and the loop as written started at its end: the variable
+  kept its first value. Fixed with `HI` as the mark (no pass is `HI`). My mistakes: a
+  `sed` that left half a loop in a test, a model of a function that always returned 0 on a match.
+  ASan/UBSan and TSan clean.
+
 **Looked at and left.** An Int loop writing a list (`ys[i] = (ys[i] * 3 + xs[i]) & mask`): Vu 0.356
 s for 409.6M elements, C without checks 0.159 s, C with the checks deferred into a flag 0.350 s, so a
 tried copy for list writes wouldn't help: ARM has no 64-bit vector multiply. Fork-join for any two

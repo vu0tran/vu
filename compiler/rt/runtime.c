@@ -3272,6 +3272,11 @@ static bool vu_red_fits(int64_t s, const int64_t *pa, int64_t n) {
     return t <= (unsigned __int128)INT64_MAX;
 }
 static inline bool vu_red_ok(void) { bool f = vu_red_failed; vu_red_failed = false; return !f; }
+/* a search's chunk c found its first pass (parfind_wrap): *best becomes the lowest chunk that has */
+static inline void vu_find_hit(int64_t *best, int64_t c) {
+    int64_t cur = __atomic_load_n(best, __ATOMIC_RELAXED);
+    while (c < cur && !__atomic_compare_exchange_n(best, &cur, c, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
 /* ---- parallel maps and filters (parmap_wrap in the compiler; SPEC.md, "Parallel maps and filters").
    The chunks of a loop over a..b (4096 passes each, as autopar's): 1 for a span so big the loop as
    written may as well run (it couldn't end), so its passes keep their order without a list a chunk. */

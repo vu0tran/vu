@@ -1460,6 +1460,12 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   if n == "parmap__now": return CT("((int64_t)vu_ap_now())", "Int")
   # (an Int reduction's pieces: parred_wrap in c1_front.vu; vu_red_* in the runtime)
   if n == "parred__ok": return CT("vu_red_ok()", "Bool")
+  # (a search's pieces: parfind_wrap; PB[0] holds the lowest chunk that has found)
+  if n == "parfind__past" or n == "parfind__hit":
+    let pp = place(&g, e.kids[1].kids[0])
+    let cv = value(&g, e.kids[2].kids[0], "Int")
+    if n == "parfind__hit": return CT("vu_find_hit((" + pp.code + ").data, " + cv.code + ")", "~void")
+    return CT("(__atomic_load_n((" + pp.code + ").data, __ATOMIC_RELAXED) < " + cv.code + ")", "Bool")
   # (an element loop that reads what it writes: its outputs copied aside, and back after a panic)
   if n == "parelem__snap":
     let pp = place(&g, e.kids[1].kids[0])

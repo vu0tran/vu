@@ -1,0 +1,73 @@
+# attack: searches (a loop whose if ends in break or return) on threads by themselves: 40 targets in a range (some past it), [Str] searches in functions that return, a range of negative passes, an empty one, a condition reading what the if's block changes, searches nested in a loop
+# expect: output 984325883 20189 -31 1 250004 1 170002
+fn h(i: Int) -> Int:
+  var x = i
+  for k in 0..120: x = (x * 31 + k) % 1000003
+  return x
+
+fn word(i: Int) -> Str:
+  return "w{h(i) % 977}"
+
+fn find_word(ws: [Str], w: Str) -> Int:
+  var i = 0
+  for s in ws:
+    if s + "!" == w + "!": return i
+    i += 0
+  return -1
+
+fn pos(ws: [Str], w: Str) -> Int:
+  for i in 0..ws.len:
+    if ws[i] == w:
+      return i
+  return -1
+
+fn main():
+  let n = 200000
+  var targets: [Int] = []
+  var t = 5
+  for r in 0..40:
+    t = (t * 1103515245 + 12345) % 2147483648
+    targets.push(t % (n + n / 10))
+  var acc = 0
+  for tg in targets:
+    let want = h(tg)
+    var hit = -1
+    var tries = 0
+    for i in 0..n:
+      if h(i) == want:
+        hit = i
+        tries += 1
+        break
+    acc = (acc * 1000003 + hit + tries) % 1000000007
+  var ws: [Str] = []
+  for i in 0..n: ws.push(word(i))
+  var wsum = 0
+  for i in 0..40:
+    wsum += pos(ws, "w{i * 23}") + find_word(ws, "w{i * 23 + 1}")
+  var lo = -50
+  var neg = 99
+  for i in lo..-10:
+    if h(i + 100) % 7 == 3:
+      neg = i
+      break
+  var emp = 1
+  for i in 10..5:
+    if h(i) > 0:
+      emp = 2
+      break
+  var x = 4
+  var hits = 0
+  for i in 0..n:
+    if h(i) % 50000 == x:
+      x = h(i)
+      hits += 1
+      break
+  var nested = 0
+  for i in 0..300:
+    var inner = -1
+    for j in 0..2000:
+      if h(i * 2000 + j) % 1000 == i:
+        inner = j
+        break
+    nested += inner
+  print("{acc} {wsum} {neg} {emp} {x} {hits} {nested}")

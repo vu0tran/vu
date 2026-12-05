@@ -119,7 +119,7 @@ fn bits_reads(e: Node, name: Str, in_par: Bool) -> Bool:
   if e.k == "lambda" or e.k == "fnstmt": return not mentions(e, name)
   if e.k == "range" and e.is_par: return not mentions(e, name)
   # (a loop with a parallel form beside it, parelem_wrap and parred_wrap: as written, as for nl_uses)
-  if e.k == "if" and e.op == "parmap" and (e.name2 == "elem" or e.name2 == "red") and e.kids.len == 3:
+  if e.k == "if" and e.op == "parmap" and (e.name2 == "elem" or e.name2 == "red" or e.name2 == "find") and e.kids.len == 3:
     if e.name2 == "elem" and has_str(e.names, name): return false
     return bits_reads(e.kids[1], name, in_par)
   if (e.k == "let" or (e.k == "if" and e.flag2)) and e.name == name: return false
@@ -159,7 +159,7 @@ fn nl_uses(g: G, e: Node, name: Str) -> Bool:
   # (a loop with a parallel form beside it, parelem_wrap and parred_wrap: as written. The parallel
   # form is picked only when no list it reads is kept narrow, alone_why; a list it writes at its
   # counter isn't kept narrow, so that it can be)
-  if e.k == "if" and e.op == "parmap" and (e.name2 == "elem" or e.name2 == "red") and e.kids.len == 3:
+  if e.k == "if" and e.op == "parmap" and (e.name2 == "elem" or e.name2 == "red" or e.name2 == "find") and e.kids.len == 3:
     if e.name2 == "elem" and has_str(e.names, name): return false
     return nl_uses(g, e.kids[1], name)
   if (e.k == "let" or (e.k == "if" and e.flag2)) and e.name == name: return false
@@ -786,6 +786,7 @@ fn ap_walk(g: G, e: Node, decls: {Str: Bool}) -> Str:
 fn s_parmap(var g: G, n: Node) -> Bool:
   if n.name2 == "elem": return s_parelem(&g, n)
   if n.name2 == "red": return s_parred(&g, n)
+  if n.name2 == "find": return s_parfind(&g, n)
   var why = pm_why(&g, n)
   if n.id in g.pm_prev and why == "" and not g.pm_prev[n.id]: why = "?"
   g.pm_pick[n.id] = why == ""
@@ -859,6 +860,42 @@ fn s_parred(var g: G, n: Node) -> Bool:
   let div = block(&g, blk, false)
   close(&g)
   return div
+
+# ---- searches (parfind_wrap in c1_front.vu): the loop as written, or its chunks finding their first
+# pass that would take the if (n.ival: its place in the body) and then the loop as written from the
+# first one found, when the passes but for that if's block follow autopar's rules (ap_walk).
+fn s_parfind(var g: G, n: Node) -> Bool:
+  var why = pf_why(&g, n)
+  if n.id in g.pm_prev and why == "" and not g.pm_prev[n.id]: why = "?"
+  g.pm_pick[n.id] = why == ""
+  if why != "": return stmts(&g, n.kids[1])
+  pm_note(&g, n.line, "a search: its chunks go to the pool when the first shows the rest would take over 0.2 ms, each stopping once an earlier one has found; then the loop as written from the first found")
+  open(&g, "{{")
+  let div = block(&g, n.kids[2], false)
+  close(&g)
+  return div
+
+fn pf_why(var g: G, n: Node) -> Str:
+  if n.v != "": return n.v + ""
+  if n.kids.len < 3: return "?"
+  if g.par_on: return "inside a par loop"
+  if g.par_omp: return "par loops are OpenMP's here"
+  if g.pm_off: return "VU_PARMAP=off"
+  let lp = n.kids[1].kids[0]
+  if lp.k == "each":
+    let t = probe_type(&g, lp.kids[0])
+    if tkind(g, t) != "list": return "it doesn't go through a list"
+  # (the passes as the chunks run them: the if's block left out, as it runs only in the loop as written)
+  var body = copy_node(lp.kids[lp.kids.len - 1])
+  if n.ival < 0 or n.ival >= body.kids.len: return "?"
+  body.kids[n.ival].kids[1].kids = []
+  var decls: {Str: Bool} = {}
+  unord_decls(body, &decls)
+  decls[lp.name] = true
+  let w = ap_walk(g, body, decls)
+  if w == "" and ph_hoists(g, lp): return "a pure call in it is computed once (for the loop, or a pass) where the chunks on other threads can't share it"
+  if w == "": return alone_why(&g, lp)
+  return w
 
 fn pr_why(var g: G, n: Node) -> Str:
   if n.v != "": return n.v + ""

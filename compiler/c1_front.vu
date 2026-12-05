@@ -2053,6 +2053,8 @@ fn par_wrap(var p: Parser, own node: Node) -> Node:
   decls[node.name] = true
   var sc = PScan([], [], [])
   ps_walk(node.kids[node.kids.len - 1], node.name, decls, &sc)
+  let fi = pf_find_at(node)
+  if fi >= 0: return parfind_wrap(&p, node, fi)
   if sc.outs.len > 0 and node.k == "range" and sc.accs.len == 0: return parelem_wrap(&p, node, sc.outs)
   if sc.accs.len > 0 and sc.outs.len == 0 and not has_str(sc.kinds, "?"): return parred_wrap(&p, node, sc.accs, sc.kinds)
   return node
@@ -2358,6 +2360,181 @@ fn parred_wrap(var p: Parser, own node: Node, accs: [Str], kinds: [Str]) -> Node
   w.kids.push(par)
   # (each accumulator's kind, for the checker: "+", "max" or "min")
   w.ret = join(kinds, ",")
+  return w
+
+# ---- searches: a loop whose body, otherwise as a parallel map's (pm_bad, pm_work), has one statement
+# if COND: T; break (or return) at its top, the if with no elif, else or binding. Its chunks each find
+# their first pass with COND true (PH[C]), later chunks stopping once an earlier one has found one (the
+# lowest such chunk in PB[0], vu_find_hit); then the loop as written runs from the first pass found
+# (from its start after a panic, from its end when none was), so T, and everything else it does, is
+# done exactly as in order:
+#   if true:                     (op "parmap", name2 "find", ival: the if's place in the body)
+#     <the loop as written>
+#   else:
+#     let LO = a, HI = b; let NCH = parred__nch(LO, HI); var OK = NCH > 1; var ST = LO
+#     if OK:
+#       var PH = [HI] * NCH; let PB = [NCH]
+#       par for C in 0..NCH (op "try"):
+#         if not parfind__past(PB, C):
+#           (chunk C's passes: if parfind__past(PB, C): break first; the if's T as PH[C] = i;
+#            parfind__hit(PB, C))
+#       if OK: OK = parred__ok()
+#       if OK: ST = HI; for D in 0..NCH: if PH[D] < HI: ST = PH[D]; break
+#     <the loop as written over ST..HI>
+fn pf_find_at(node: Node) -> Int:
+  let isr = node.k == "range"
+  if isr and (node.flag or node.flag2 or not (pm_simple(node.kids[0]) and pm_simple(node.kids[1]))): return -1
+  if not isr and (node.flag or node.name2 != "" or not pm_chain(node.kids[0])): return -1
+  let body = node.kids[node.kids.len - 1]
+  var at = -1
+  for j in 0..body.kids.len:
+    let st = body.kids[j]
+    if st.k == "if" and st.op == "" and not st.flag2 and st.kids.len == 2 and st.kids[1].kids.len > 0:
+      let last = st.kids[1].kids[st.kids[1].kids.len - 1]
+      if last.k == "break" or last.k == "return":
+        if at >= 0: return -1
+        at = j
+  if at < 0: return -1
+  for j in 0..body.kids.len:
+    if j == at:
+      if pm_bad(body.kids[j].kids[0]) != "": return -1
+    elif pm_bad(body.kids[j]) != "": return -1
+  if not pm_work(body, []): return -1
+  return at
+
+fn parfind_wrap(var p: Parser, own node: Node, fi: Int) -> Node:
+  let isr = node.k == "range"
+  let line = node.line
+  let id = p.nid + 1
+  let lo = "parfind__LO{id}"
+  let hi = "parfind__HI{id}"
+  let nch = "parfind__NCH{id}"
+  let ok = "parfind__OK{id}"
+  let st = "parfind__ST{id}"
+  let ph = "parfind__PH{id}"
+  let pb = "parfind__PB{id}"
+  let c = "parfind__C{id}"
+  let clo = "parfind__CLO{id}"
+  let chi = "parfind__CHI{id}"
+  let kk = "parfind__K{id}"
+  let d = "parfind__D{id}"
+  var a0 = ai(0, line)
+  var b0 = blank_node()
+  if isr:
+    a0 = copy_node(node.kids[0])
+    b0 = copy_node(node.kids[1])
+  else:
+    b0 = anode("field", line)
+    b0.name = "len"
+    b0.kids.push(copy_node(node.kids[0]))
+  var outer: [Node] = []
+  outer.push(alet(lo, false, a0, line))
+  outer.push(alet(hi, false, b0, line))
+  outer.push(alet(nch, false, pm_call("parred__nch", [an(lo, line), an(hi, line)], line), line))
+  outer.push(alet(ok, true, ab(">", an(nch, line), ai(1, line), line), line))
+  outer.push(alet(st, true, an(lo, line), line))
+  var go = anode("if", line)
+  go.kids.push(an(ok, line))
+  var gb = anode("block", line)
+  # (HI where a chunk found nothing: no pass is HI)
+  var z = anode("list", line)
+  z.kids.push(an(hi, line))
+  gb.kids.push(alet(ph, true, ab("*", z, an(nch, line), line), line))
+  var z2 = anode("list", line)
+  z2.kids.push(an(nch, line))
+  gb.kids.push(alet(pb, false, z2, line))
+  var pl = anode("range", line)
+  pl.name = c
+  pl.is_par = true
+  pl.op = "try"
+  pl.kids.push(ai(0, line))
+  pl.kids.push(an(nch, line))
+  var pbk = anode("block", line)
+  var gk = anode("if", line)
+  var nt = anode("un", line)
+  nt.op = "not"
+  nt.kids.push(pm_call("parfind__past", [an(pb, line), an(c, line)], line))
+  gk.kids.push(nt)
+  var gkb = anode("block", line)
+  gkb.kids.push(alet(clo, false, pm_call("parred__lo", [an(lo, line), an(hi, line), an(c, line), an(nch, line)], line), line))
+  gkb.kids.push(alet(chi, false, pm_call("parred__lo", [an(lo, line), an(hi, line), ab("+", an(c, line), ai(1, line), line), an(nch, line)], line), line))
+  # (the pass's index: the counter, or for a list one counted along)
+  var ix = node.name + ""
+  if not isr:
+    ix = kk
+    gkb.kids.push(alet(kk, true, ab("-", an(clo, line), ai(1, line), line), line))
+  let body = copy_node(node.kids[node.kids.len - 1])
+  var b2 = anode("block", line)
+  if not isr: b2.kids.push(aasg("+=", an(kk, line), ai(1, line), line))
+  var stop = anode("if", line)
+  stop.kids.push(pm_call("parfind__past", [an(pb, line), an(c, line)], line))
+  var sb = anode("block", line)
+  sb.kids.push(anode("break", line))
+  stop.kids.push(sb)
+  b2.kids.push(stop)
+  for j in 0..body.kids.len:
+    if j == fi:
+      var hit = anode("if", line)
+      hit.kids.push(pm_copy(&p, body.kids[j].kids[0], [], [], true))
+      var hb = anode("block", line)
+      hb.kids.push(aasg("=", aidx(ph, an(c, line), line), an(ix, line), line))
+      var hs = anode("exprstmt", line)
+      hs.kids.push(pm_call("parfind__hit", [an(pb, line), an(c, line)], line))
+      hb.kids.push(hs)
+      hb.kids.push(anode("break", line))
+      hit.kids.push(hb)
+      b2.kids.push(hit)
+    else: b2.kids.push(pm_copy(&p, body.kids[j], [], [], true))
+  gkb.kids.push(pm_loop(node, an(clo, line), an(chi, line), b2))
+  gk.kids.push(gkb)
+  pbk.kids.push(gk)
+  pl.kids.push(pbk)
+  gb.kids.push(pl)
+  var ck = anode("if", line)
+  ck.kids.push(an(ok, line))
+  var ckb = anode("block", line)
+  ckb.kids.push(aasg("=", an(ok, line), pm_call("parred__ok", [], line), line))
+  ck.kids.push(ckb)
+  gb.kids.push(ck)
+  var fin = anode("if", line)
+  fin.kids.push(an(ok, line))
+  var fb2 = anode("block", line)
+  fb2.kids.push(aasg("=", an(st, line), an(hi, line), line))
+  var fl = anode("range", line)
+  fl.name = d
+  fl.kids.push(ai(0, line))
+  fl.kids.push(an(nch, line))
+  var flb = anode("block", line)
+  var fh = anode("if", line)
+  fh.kids.push(ab("<", aidx(ph, an(d, line), line), an(hi, line), line))
+  var fhb = anode("block", line)
+  fhb.kids.push(aasg("=", an(st, line), aidx(ph, an(d, line), line), line))
+  fhb.kids.push(anode("break", line))
+  fh.kids.push(fhb)
+  flb.kids.push(fh)
+  fl.kids.push(flb)
+  fb2.kids.push(fl)
+  fin.kids.push(fb2)
+  gb.kids.push(fin)
+  go.kids.push(gb)
+  outer.push(go)
+  # (the loop as written from ST: its body the same nodes, as the loop as written's)
+  outer.push(pm_loop(node, an(st, line), an(hi, line), copy_node(body)))
+  var par = anode("block", line)
+  move_nodes(&outer, &par.kids)
+  pr_ids(&p, &par)
+  var w = new_node(&p, "if", line)
+  w.op = "parmap"
+  w.name2 = "find"
+  w.ival = fi
+  w.v = ""
+  var tc = new_node(&p, "bool", line)
+  tc.flag = true
+  w.kids.push(tc)
+  var fb = new_node(&p, "block", line)
+  fb.kids.push(node)
+  w.kids.push(fb)
+  w.kids.push(par)
   return w
 
 fn parse_if(var p: Parser) -> Node:

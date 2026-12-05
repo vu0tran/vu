@@ -1399,7 +1399,7 @@ program whose lists of structs are kept as a list per field, where that rewrite 
 
 ### Parallel loops by themselves
 
-Two more kinds of plain loop run on the pool by themselves, with the result, and any panic, exactly
+Three more kinds of plain loop run on the pool by themselves, with the result, and any panic, exactly
 as in order:
 
 ```
@@ -1409,6 +1409,8 @@ for i in 0..n: hits[i] += f(i)        # reads what it writes (lists of plain ele
 for var p in ps: p.x += p.vx * dt     # the same, as for i in 0..ps.len with ps[i]
 for x in xs: total += cost(x)         # an Int sum or count (s += e, s -= e)
 for i in 0..n: best = max(best, score(i))   # an Int min or max
+for x in xs:                          # a search: one if that ends in break or return
+  if matches(x, q): return x
 ```
 
 **Element loops.** The loop is `for i in a..b` (the ends as for a parallel map) or `for var x in xs`
@@ -1430,6 +1432,14 @@ Int, since then no order of the adds can overflow. Otherwise, or when a chunk pa
 again as written from its start (its body is pure, so the first run did nothing anyone could see).
 Float sums keep their order: write `unordered for` to let them be split.
 
+**Searches.** A loop (`for i in a..b`, or `for x in xs` over a list) whose body, otherwise as a
+parallel map's, has one `if COND:` at its top (no `elif`, `else` or binding) whose block ends in
+`break` or `return`. Its chunks look for their first pass with `COND` true, each stopping as soon as
+an earlier chunk has found one; then the loop as written runs from the first pass found, so the if's
+block, which may change anything, runs exactly as in order. When a chunk panics the loop runs as
+written from its start, so a panic before the first hit stops the program as in order and one after
+it never happens.
+
 Only when it pays, as for a parallel map: the first chunk runs timed, and the others go to the pool if
 they would take more than 0.2 ms at its rate. A loop keeps what it gets on one thread instead when it
 reads a list kept narrow or as bits, when its nest is tiled or reordered, when it searches a list
@@ -1437,7 +1447,10 @@ through an index, or when its lookups in an Int-key map are fetched ahead. `vu c
 which loops run on threads. `VU_PARMAP=off` at build time turns these, and parallel maps, off.
 
 A loop of 200,000 calls to a 200-step function writing `out[i]` took 0.02 s instead of 0.15 s on a
-10-core M1 Max, and an Int sum of 300,000 such calls 0.06 s instead of 0.46 s.
+10-core M1 Max, and an Int sum of 300,000 such calls 0.06 s instead of 0.46 s. A search through
+400,000 passes of a 200-step function found its hit at pass 320,000 in 0.030 s instead of 0.266 s
+(at pass 30,000: 0.006 s instead of 0.023 s; at pass 1,000, in the first chunk: 1.0 ms instead of
+0.8 ms).
 
 ### Parallel recursion
 
