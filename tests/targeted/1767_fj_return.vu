@@ -1,0 +1,30 @@
+# attack: parallel recursion at return f(...) + f(...) and let t = f(...) + f(...) (split into two lets by fj_split), Int and Float, against Python
+# expect: output 498229047000 249114523500
+fn work(x: Int) -> Int:
+  var y = x
+  for k in 0..40: y = (y * 31 + k) % 1000003
+  return y
+
+fn sum(xs: [Int], lo: Int, hi: Int) -> Int:
+  if hi - lo < 64:
+    var s = 0
+    for i in lo..hi: s += work(xs[i])
+    return s
+  let mid = (lo + hi) / 2
+  return sum(xs, lo, mid) + sum(xs, mid, hi)
+
+fn wsum(xs: [Int], lo: Int, hi: Int) -> Float:
+  if hi - lo < 64:
+    var s = 0.0
+    for i in lo..hi: s += float(work(xs[i])) * 0.5
+    return s
+  let mid = (lo + hi) / 2
+  let t = wsum(xs, lo, mid) + wsum(xs, mid, hi)
+  return t
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..1000000: xs.push(i * 7 % 1000)
+  let a = sum(xs, 0, xs.len)
+  let b = wsum(xs, 0, xs.len)
+  print("{a} {b}")

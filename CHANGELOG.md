@@ -7907,7 +7907,16 @@ sums start at -0.0, which adds to any x as x, so `let a = f()` keeps a -0.0): ad
 depth 17, 0.248 s to 0.046 s; a Float sum over a list in halves, 0.321 s to 0.056 s; both bit for bit
 as Python.
 
-- Round 11 (parallel recursion over lists, lets and Floats; 1762-1766): against Python; panics in both halves
+And the most common way to write it, `return f(a) + f(b)` (or `let v = f(a) + f(b)`), in a function
+f returning an Int or a Float: optimized builds write it as `let fj__aN = f(a)`, `let fj__bN = f(b)`
+and the statement on them (`fj_split`, before checking: the same calls in the same order and the
+same add), which the let pairs then fork. A million-element sum in halves written so: 0.155 s to
+0.020 s; its Float twin, 0.130 s to 0.020 s. The two calls may be combined by any operator that
+computes both sides or be another function's only two arguments, and sit first in a larger expression
+(`max(f(a), f(b)) + 1`, `(f(a) * f(b) + 7) % m`, `f(a) - f(b) * 0.5`): those three over a million
+elements, 0.09 s to 0.02 s (1769).
+
+- Round 11 (parallel recursion over lists, lets, Floats and `return f() + f()`; 1762-1769): against Python; panics in both halves
   (30 runs of 30, as `n +=` and as lets); a var first, a typed let, a second call reading the first's
   result (kept in order), a parameter passed on; TSan clean. Found: the narrow copies above, by
   measuring; and the copy of f without sites skipped the second let (it was marked done for the site

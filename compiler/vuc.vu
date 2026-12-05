@@ -22892,6 +22892,83 @@ fn fj_find(var g: G, node: Node, name: Str):
   g.fj_cur = name + ""
   fj_scan(&g, node.kids[1], name, params, links)
 
+# In a function f returning an Int or a Float, a return or let that first computes two calls of f combined
+# (`return f(x...) + f(y...)`, `let v = max(f(x...), f(y...)) + 1`) is written as two lets and the
+# statement on them (let fj__aN = f(x...); let fj__bN = f(y...); return fj__aN + fj__bN): the same calls
+# in the same order, the same operator, and a pair fj_find can fork.
+fn fj_split(var items: [Node]):
+  var nid = 4000 << 32
+  for k in 0..items.len:
+    if items[k].k == "fn" and items[k].kids.len > 1 and (items[k].ret == "Int" or items[k].ret == "Float"):
+      let name = items[k].name + ""
+      fj_split_b(&items[k].kids[1], name, &nid)
+
+fn fj_split_b(var b: Node, name: Str, var nid: Int):
+  if b.k == "lambda" or b.k == "fnstmt": return
+  if b.k == "block":
+    var out: [Node] = []
+    for st in b.kids:
+      var e = blank_node()
+      if st.k == "return" and st.kids.len == 1: e = copy_node(st.kids[0])
+      elif st.k == "let" and st.kids.len == 1: e = copy_node(st.kids[0])
+      var ca = blank_node()
+      var cb = blank_node()
+      let an = "fj__a{nid + 1}"
+      let bn = "fj__b{nid + 1}"
+      if (st.k == "return" or st.k == "let") and fj_split_spot(&e, name, an, bn, &ca, &cb, &nid):
+        nid += 1
+        out.push(fj_split_let(an, ca, st.line, &nid))
+        out.push(fj_split_let(bn, cb, st.line, &nid))
+        var ns = copy_node(st)
+        ns.kids = [e]
+        out.push(ns)
+      else: out.push(copy_node(st))
+    b.kids = out
+  for j in 0..b.kids.len: fj_split_b(&b.kids[j], name, &nid)
+
+# The first thing e computes, if it is two calls of name combined (by an operator that computes both
+# sides, or as the only arguments of another function): those two calls, taken out into ca and cb and
+# replaced by the names an and bn. Walks down the left operand and the first argument only, so the
+# calls stay the first things computed.
+fn fj_split_spot(var e: Node, name: Str, an: Str, bn: Str, var ca: Node, var cb: Node, var nid: Int) -> Bool:
+  if e.k == "bin" and e.kids.len == 2 and e.op != "and" and e.op != "or" and e.op != "else":
+    if fj_split_call(e.kids[0], name) and fj_split_call(e.kids[1], name):
+      ca = copy_node(e.kids[0])
+      cb = copy_node(e.kids[1])
+      nid += 1
+      e.kids[0] = Node("name", e.line, nid, an + "", "", "", "", "", "", 0, 0, false, false, false, false, false, [], [])
+      nid += 1
+      e.kids[1] = Node("name", e.line, nid, bn + "", "", "", "", "", "", 0, 0, false, false, false, false, false, [], [])
+      nid += 1
+      return true
+    return fj_split_spot(&e.kids[0], name, an, bn, &ca, &cb, &nid)
+  if e.k == "call" and e.kids.len >= 2 and e.kids[0].k == "name" and e.kids[0].name != name:
+    for j in 1..e.kids.len:
+      if e.kids[j].k != "arg" or e.kids[j].name != "" or e.kids[j].flag or e.kids[j].kids.len != 1: return false
+    if e.kids.len == 3 and fj_split_call(e.kids[1].kids[0], name) and fj_split_call(e.kids[2].kids[0], name):
+      ca = copy_node(e.kids[1].kids[0])
+      cb = copy_node(e.kids[2].kids[0])
+      nid += 1
+      e.kids[1].kids[0] = Node("name", e.line, nid, an + "", "", "", "", "", "", 0, 0, false, false, false, false, false, [], [])
+      nid += 1
+      e.kids[2].kids[0] = Node("name", e.line, nid, bn + "", "", "", "", "", "", 0, 0, false, false, false, false, false, [], [])
+      nid += 1
+      return true
+    return fj_split_spot(&e.kids[1].kids[0], name, an, bn, &ca, &cb, &nid)
+  return false
+
+fn fj_split_let(nm: Str, v: Node, line: Int, var nid: Int) -> Node:
+  var l = Node("let", line, nid, nm + "", "", "", "", "", "", 0, 0, false, false, false, false, false, [], [])
+  nid += 1
+  l.kids.push(copy_node(v))
+  return l
+
+fn fj_split_call(e: Node, name: Str) -> Bool:
+  if e.k != "call" or e.kids.len < 2 or e.kids[0].k != "name" or e.kids[0].name != name: return false
+  for j in 1..e.kids.len:
+    if e.kids[j].k != "arg" or e.kids[j].name != "" or e.kids[j].flag or e.kids[j].kids.len != 1: return false
+  return true
+
 # Whether fj_find would give function name sites without a tree: an Int result, parameters it only
 # reads that are numbers, Bools or lists, and two statements n += name(...) in a row somewhere in body
 fn fj_could(g: G, name: Str, body: Node) -> Bool:
@@ -24037,7 +24114,8 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   if nlines > 16777215: report(ctx, 16777216, "a source file can have at most 16,777,215 lines")
   var files: [Ctx] = []
   var file_caps: [Str] = []
-  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps)
+  var items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps)
+  if fj_on: fj_split(&items)
   var g = new_gen(ctx, &files)
   swap(&g.file_caps, &file_caps)
   # (versioned() then makes one copy, and tile_loop none: c4c_tile.vu)
