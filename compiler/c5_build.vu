@@ -4213,7 +4213,9 @@ fn main(fs: Fs, os: Os):
   if checks: report = "on"
   if index: report = "index"
   if caps: report = "caps"
-  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, os.env("VU_NO_VERSIONING") != "1", &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1", memo, os.env("VU_PARMAP") == "off", os.env("VU_NL") != "0", os.env("VU_SCAN") != "0", cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and not wasm and not lib and os.env("VU_PAR_OMP") != "1" and os.env("VU_FJ") != "0")
+  # (vu check without a report makes no loop copies: they add no errors, and it's 6% quicker on vlint)
+  let versioning = os.env("VU_NO_VERSIONING") != "1" and (cmd != "check" or report != "")
+  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, versioning, &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1", memo, os.env("VU_PARMAP") == "off", os.env("VU_NL") != "0", os.env("VU_SCAN") != "0", cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and not wasm and not lib and os.env("VU_PAR_OMP") != "1" and os.env("VU_FJ") != "0")
   let t1 = os.clock()
   if cmd == "check":
     # Every error comes from the front end, so stopping here gives the full answer without gcc.

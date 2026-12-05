@@ -7634,6 +7634,11 @@ Tests: `tests/targeted/1715` to `1726`, `tests/modules/64_opfn_across`.
 (`t1 * a + t2 * b + n * h` for `add(add(scale(t1, a), scale(t2, b)), scale(n, h))`): the same image
 bytes, and 49.19 G instructions and 0.47 s for a 384² image at 64 paths, before and after.
 
+**`vu check` makes no loop copies.** Without `--checks`, `--index` or `--caps` (whose reports describe
+the copies), checking skips loop versioning: the copies add no errors. vlint checks in 1.85 s
+instead of 2.02 s (user time, three runs each). All 398 reject tests give the same error under
+`vu check` as under a build.
+
 **If expressions: `a if c else b`.** Before, a value that depended on a condition took `var x = b`
 and an if statement. Parsed where an `else` fallback may follow a value (so in `let`, `return`,
 assignments, arguments, list and map items and interpolations); generated as C's `?:` over the two
