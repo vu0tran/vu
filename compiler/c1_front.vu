@@ -1970,39 +1970,43 @@ fn pe_target(e: Node, lv: Str) -> Str:
   return ""
 
 # The parts of a target other than its list and counter (the j of out[i][j]), walked by pe_uses.
-fn pe_tparts(e: Node, lv: Str, outs: [Str]) -> Str:
+fn pe_tparts(e: Node, lv: Str, outs: [Str], var rmw: Bool) -> Str:
   if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and has_str(outs, e.kids[0].name): return ""
   if e.k == "index" and e.kids.len == 2:
-    let w = pe_uses(e.kids[1], lv, outs)
+    let w = pe_uses(e.kids[1], lv, outs, &rmw)
     if w != "": return w
-  if (e.k == "index" or e.k == "field") and e.kids.len > 0: return pe_tparts(e.kids[0], lv, outs)
-  return pe_uses(e, lv, outs)
+  if (e.k == "index" or e.k == "field") and e.kids.len > 0: return pe_tparts(e.kids[0], lv, outs, &rmw)
+  return pe_uses(e, lv, outs, &rmw)
 
-# Why the body uses an output other than to write it at the counter ("" when it doesn't).
-fn pe_uses(e: Node, lv: Str, outs: [Str]) -> Str:
-  if e.k == "if" and e.op == "parmap": return pe_uses(e.kids[1].kids[0], lv, outs)
+# Why the body uses an output other than at the counter ("" when it doesn't). rmw: it reads an output's
+# element (out[i] in a value, out[i] += e): then the parallel form copies the lists aside first.
+fn pe_uses(e: Node, lv: Str, outs: [Str], var rmw: Bool) -> Str:
+  if e.k == "if" and e.op == "parmap": return pe_uses(e.kids[1].kids[0], lv, outs, &rmw)
   if e.k == "assign" and e.kids.len == 2:
     let t = pe_target(e.kids[0], lv)
     if t != "" and has_str(outs, t):
-      if e.op != "=": return "it reads " + t + " (" + e.op + ")"
-      let w = pe_tparts(e.kids[0], lv, outs)
+      if e.op != "=": rmw = true
+      let w = pe_tparts(e.kids[0], lv, outs, &rmw)
       if w != "": return w
-      return pe_uses(e.kids[1], lv, outs)
+      return pe_uses(e.kids[1], lv, outs, &rmw)
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and has_str(outs, e.kids[0].name) and e.kids[1].k == "name" and e.kids[1].name == lv:
+    rmw = true
+    return ""
   if e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name" and has_str(outs, e.kids[0].name): return ""
-  if e.k == "name" and has_str(outs, e.name): return "it uses " + e.name + " other than to write " + e.name + "[" + lv + "]"
+  if e.k == "name" and has_str(outs, e.name): return "it uses " + e.name + " other than at " + e.name + "[" + lv + "]"
   if e.k == "assign" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == lv: return "it changes its counter"
   for x in e.kids:
-    let w = pe_uses(x, lv, outs)
+    let w = pe_uses(x, lv, outs, &rmw)
     if w != "": return w
   return ""
 
-fn pe_cant(node: Node, outs: [Str]) -> Str:
+fn pe_cant(node: Node, outs: [Str], var rmw: Bool) -> Str:
   let body = node.kids[node.kids.len - 1]
   if node.flag or node.flag2: return "it steps with ..= or by"
   if not (pm_simple(node.kids[0]) and pm_simple(node.kids[1])): return "its range has a call or an index"
   let why = pm_bad(body)
   if why != "": return why
-  let w2 = pe_uses(body, node.name, outs)
+  let w2 = pe_uses(body, node.name, outs, &rmw)
   if w2 != "": return w2
   if not pm_work(body, outs): return "its passes do too little to be worth threads (no call, loop or string built)"
   return ""
@@ -2026,9 +2030,8 @@ fn ps_walk(e: Node, lv: Str, decls: {Str: Bool}, var s: PScan):
     ps_walk(e.kids[1].kids[0], lv, decls, &s)
     return
   if e.k == "assign" and e.kids.len == 2:
-    if e.op == "=":
-      let t = pe_target(e.kids[0], lv)
-      if t != "" and not (t in decls) and not has_str(s.outs, t): s.outs.push(t)
+    let t = pe_target(e.kids[0], lv)
+    if t != "" and not (t in decls) and not has_str(s.outs, t): s.outs.push(t)
     let kd = pr_kind(e)
     if kd != "":
       let nm = e.kids[0].name
@@ -2043,6 +2046,7 @@ fn ps_walk(e: Node, lv: Str, decls: {Str: Bool}, var s: PScan):
   for x in e.kids: ps_walk(x, lv, decls, &s)
 
 fn par_wrap(var p: Parser, own node: Node) -> Node:
+  if node.k == "each" and node.flag and node.name2 == "" and node.kids[0].k == "name": return parvar_wrap(&p, node)
   if (node.k != "range" and node.k != "each") or node.is_par: return node
   var decls: {Str: Bool} = {}
   unord_decls(node.kids[node.kids.len - 1], &decls)
@@ -2053,8 +2057,40 @@ fn par_wrap(var p: Parser, own node: Node) -> Node:
   if sc.accs.len > 0 and sc.outs.len == 0 and not has_str(sc.kinds, "?"): return parred_wrap(&p, node, sc.accs, sc.kinds)
   return node
 
+# for var x in xs: B, with xs a variable, is the element loop for I in 0..xs.len: B with x written
+# xs[I] (the same element, which nothing else in B can reach): its parallel form is that loop's, and the
+# loop as written stays as it is.
+fn parvar_wrap(var p: Parser, own node: Node) -> Node:
+  let line = node.line
+  let lv = "$" + node.name
+  let xs = node.kids[0].name + ""
+  var ix = anode("index", line)
+  ix.kids.push(an(xs, line))
+  ix.kids.push(an(lv, line))
+  var r = anode("range", line)
+  r.name = lv
+  r.kids.push(ai(0, line))
+  var ln = anode("field", line)
+  ln.name = "len"
+  ln.kids.push(an(xs, line))
+  r.kids.push(ln)
+  r.kids.push(unord_copy(&p, node.kids[node.kids.len - 1], node.name, ix, [], []))
+  pr_ids(&p, &r)
+  var decls: {Str: Bool} = {}
+  unord_decls(r.kids[2], &decls)
+  decls[lv] = true
+  var sc = PScan([], [], [])
+  ps_walk(r.kids[2], lv, decls, &sc)
+  if sc.accs.len > 0 or sc.outs.len != 1 or sc.outs[0] != xs: return node
+  var w = parelem_wrap(&p, r, sc.outs)
+  if w.k != "if": return node
+  # (the loop as written in place of the index loop, which only made the parallel form)
+  w.kids[1].kids[0] = node
+  return w
+
 fn parelem_wrap(var p: Parser, own node: Node, outs: [Str]) -> Node:
-  if pe_cant(node, outs) != "": return node
+  var rmw = false
+  if pe_cant(node, outs, &rmw) != "": return node
   let line = node.line
   var r = anode("range", line)
   r.name = node.name + ""
@@ -2064,12 +2100,35 @@ fn parelem_wrap(var p: Parser, own node: Node, outs: [Str]) -> Node:
   r.kids.push(copy_node(node.kids[1]))
   r.kids.push(pm_copy(&p, node.kids[node.kids.len - 1], [], [], true))
   var par = anode("block", line)
+  let id = p.nid + 1
+  let ok = "parelem__OK{id}"
+  if rmw:
+    # (it reads what it writes: each output copied aside first; a panic in any chunk (caught) puts
+    # them back, and the loop as written runs, s_parelem: let S = parelem__snap(out) ...; par for
+    # (op "tryck"); let OK = parred__ok(); if not OK: parelem__back(out, S) ...)
+    r.op = "tryck"
+    for j in 0..outs.len: par.kids.push(alet("parelem__S{j}x{id}", false, pm_call("parelem__snap", [an(outs[j], line)], line), line))
   par.kids.push(r)
+  if rmw:
+    par.kids.push(alet(ok, false, pm_call("parred__ok", [], line), line))
+    var nk = anode("if", line)
+    var nt = anode("un", line)
+    nt.op = "not"
+    nt.kids.push(an(ok, line))
+    nk.kids.push(nt)
+    var nb = anode("block", line)
+    for j in 0..outs.len:
+      var es = anode("exprstmt", line)
+      es.kids.push(pm_call("parelem__back", [an(outs[j], line), an("parelem__S{j}x{id}", line)], line))
+      nb.kids.push(es)
+    nk.kids.push(nb)
+    par.kids.push(nk)
   pr_ids(&p, &par)
   var w = new_node(&p, "if", line)
   w.op = "parmap"
   w.name2 = "elem"
   w.names = copy_strs(outs)
+  if rmw: w.ret = ok + ""
   var tc = new_node(&p, "bool", line)
   tc.flag = true
   w.kids.push(tc)

@@ -1,0 +1,17 @@
+# attack: an element loop on threads that reads what it writes fails on several threads: its lists are put back and it runs again in order, so the message names the value in order (15 + 120007)
+# expect: panic index 120022 out of bounds for a list of length 2
+fn work(x: Int) -> Int:
+  var h = x
+  for k in 0..100:
+    h = (h * 31 + k) % 1000003
+  return h
+
+fn main():
+  let n = 200000
+  var a = [5] * n
+  let small = [1, 2]
+  for i in 0..n:
+    a[i] = a[i] * 3 + work(i) * 0
+    if i == 150001 or i == 120007 or i == 190000:
+      a[i] += small[a[i] + i]
+  print("{a[3]}")

@@ -1460,6 +1460,19 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   if n == "parmap__now": return CT("((int64_t)vu_ap_now())", "Int")
   # (an Int reduction's pieces: parred_wrap in c1_front.vu; vu_red_* in the runtime)
   if n == "parred__ok": return CT("vu_red_ok()", "Bool")
+  # (an element loop that reads what it writes: its outputs copied aside, and back after a panic)
+  if n == "parelem__snap":
+    let pp = place(&g, e.kids[1].kids[0])
+    let et = ct(g, inner_of(pp.ty))
+    let r = tmp(&g)
+    let src = tmp(&g)
+    return CT("({{ " + ct(g, pp.ty) + " *" + src + " = &" + pp.code + "; " + ct(g, pp.ty) + " " + r + " = {{0}}; vu_reserve_" + mg(g, pp.ty) + "(&" + r + ", " + src + "->len, {e.line}); if (" + src + "->len) memcpy(" + r + ".data, " + src + "->data, (size_t)" + src + "->len * sizeof(" + et + ")); " + r + ".len = " + src + "->len; " + r + "; }})", pp.ty)
+  if n == "parelem__back":
+    let po = place(&g, e.kids[1].kids[0])
+    write_check(&g, po, e.line, false)
+    let ps = place(&g, e.kids[2].kids[0])
+    let et = ct(g, inner_of(po.ty))
+    return CT("({{ if ((" + ps.code + ").len) memcpy((" + po.code + ").data, (" + ps.code + ").data, (size_t)(" + ps.code + ").len * sizeof(" + et + ")); }})", "~void")
   if n == "parred__nch":
     let a = value(&g, e.kids[1].kids[0], "Int")
     let b = value(&g, e.kids[2].kids[0], "Int")

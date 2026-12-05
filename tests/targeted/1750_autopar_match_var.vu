@@ -1,0 +1,20 @@
+# attack: a map whose body changes a variable from outside through match var: it can't run on threads, so it stays in order instead of failing to compile as a par loop (the parallel maps did before)
+# expect: output 28
+type Sh:
+  Circle(r: Int)
+  Square(q: Int)
+
+fn area(s: Sh) -> Int:
+  match s:
+    Circle(r): return r * r
+    Square(q): return q * q
+
+fn main():
+  var h = Circle(2)
+  var out: [Int] = []
+  for i in 0..4:
+    out.push(area(h) + i)
+    match var h:
+      Circle(r): r += 1
+      Square(q): q += 2
+  print("{out[3]}")

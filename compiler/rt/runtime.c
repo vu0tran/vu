@@ -3241,6 +3241,14 @@ static void vu_par_run_try(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
     vu_par_run_auto(vu_rt_one, &j, cnt, top);
     if (__atomic_load_n(&j.failed, __ATOMIC_ACQUIRE)) vu_red_failed = true;
 }
+/* an element loop that reads what it writes (s_parelem): chunks of ck passes, a panic caught and noted */
+static void vu_par_run_try_ck(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top) {
+    if (ck < 1) ck = 1;
+    vu_ck_job c = {fn, ctx, cnt, ck};
+    vu_rt_job j = {vu_ck_one, &c, 0};
+    vu_par_run_auto(vu_rt_one, &j, cnt / ck + (cnt % ck != 0), top);
+    if (__atomic_load_n(&j.failed, __ATOMIC_ACQUIRE)) vu_red_failed = true;
+}
 /* the chunks: 16 a thread, at most one a pass; 1 (the loop as written) where the pool can't help */
 static int64_t vu_red_nch(int64_t a, int64_t b) {
     if (b <= a) return 0;

@@ -719,7 +719,7 @@ fn ap_walk(g: G, e: Node, decls: {Str: Bool}) -> Str:
   if k == "ref":
     let r = ap_root(e.kids[0])
     if not (r in decls): return "it passes &" + r
-  if (k == "each" or (k == "if" and e.flag2)) and e.flag:
+  if (k == "each" or k == "match" or (k == "if" and e.flag2)) and e.flag and e.kids.len > 0:
     let r = ap_root(e.kids[0])
     if not (r in decls): return "it changes " + r + " in place"
   if k == "name":
@@ -806,8 +806,21 @@ fn s_parelem(var g: G, n: Node) -> Bool:
     pm_note(&g, n.line, "writes elements at its counter, kept in order on one thread: " + why)
     return stmts(&g, n.kids[1])
   pm_note(&g, n.line, "writes elements at its counter: its chunks go to the pool when the first shows the rest would take over 0.2 ms")
+  var blk = copy_node(n.kids[2])
+  if n.ret != "":
+    # (it reads what it writes: after the chunks, OK says whether they all ran; if not, the outputs
+    # are back as they were and the loop as written runs)
+    var nk = synth_node(&g, "if", n.line)
+    var nt = synth_node(&g, "un", n.line)
+    nt.op = "not"
+    var okn = synth_node(&g, "name", n.line)
+    okn.name = n.ret + ""
+    nt.kids.push(okn)
+    nk.kids.push(nt)
+    nk.kids.push(copy_node(n.kids[1]))
+    blk.kids.push(nk)
   open(&g, "{{")
-  let div = block(&g, n.kids[2], false)
+  let div = block(&g, blk, false)
   close(&g)
   return div
 
@@ -877,6 +890,7 @@ fn pe_why(var g: G, n: Node) -> Str:
     let v = lookup(g, o)
     if v < 0: return "?"
     if tkind(g, g.vars[v].ty) != "list": return o + " isn't a list"
+    if n.ret != "" and not is_copy(g, inner_of(g.vars[v].ty)): return "it reads " + o + "'s elements, which can't be copied aside (" + tn(inner_of(g.vars[v].ty)) + ")"
     decls[o] = true
   let w = ap_walk(g, body, decls)
   if w == "" and ph_hoists(g, lp): return "a pure call in it is computed once (for the loop, or a pass) where the chunks on other threads can't share it"
@@ -2917,7 +2931,11 @@ fn s_range(var g: G, n: Node) -> Bool:
       emit(&g, "void *" + av + "[] = {{" + join(addrs, ", ") + "}};")
       # (par_roots, for the par loops' reach of C calls, reads the block after this line)
       emit(&g, "/* #pragma omp parallel: Vu's pool */")
-      if n.op == "try":
+      if n.op == "tryck":
+        # an element loop that reads what it writes (s_parelem): chunks of the par loop's size, a panic
+        # caught and noted (vu_red_failed), never run again
+        emit(&g, "vu_par_run_try_ck(" + wf + "_t, " + av + ", " + cnt_of_par + ", (uint64_t)" + ck_of_par + ", VU_PAR_TOPP(" + top_of_par + "));")
+      elif n.op == "try":
         # an Int reduction's chunks (s_parred): a panic caught and noted (vu_red_failed), never run again
         emit(&g, "vu_par_run_try(" + wf + "_t, " + av + ", " + cnt_of_par + ", VU_PAR_TOPP(" + top_of_par + "));")
       elif n.op == "auto":
