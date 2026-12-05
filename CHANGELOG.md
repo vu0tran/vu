@@ -7547,3 +7547,49 @@ example avoids both.
 Checked: `tests/try.sh` (ASan, UBSan, LSan clean, same output, no C warnings), the same image from
 the default, `--debug`, clang and `--malloc` builds (it's now in `run_differential.sh`), and
 `vu fmt` leaves the file as it is. Not measured: anything on the GPU.
+
+## Characters as shapes on a skeleton (char/, branch char-proof)
+
+The question: can a model design 3D characters for games when vertices are the wrong thing for it
+to write? `char/` tries the other way. A character is a short text file: a skeleton with
+proportions, and named shapes on its joints, blended and carved (`char/README.md` has the format).
+`vchar` turns it into a turnaround sheet the model looks at, and into a `.glb` with a mesh, a rig,
+skin weights, a walk cycle and baked color, normal and roughness/metal maps. Everything is Vu:
+the distance function, surface nets on sparse blocks, a software rasterizer, a PNG encoder with its
+own deflate, the bake and the glTF writer. Measured on an Apple M1 Max.
+
+Six tests, all run:
+
+- **Recognizable:** a knight, a goblin, a robot, a wizard and a fox-folk traveler, written from a
+  one-line prompt each and fixed by looking at the sheets: 2 to 4 rounds each. Two of the fox's
+  four rounds were partly spent on what turned out to be vchar bugs (below).
+- **Game-ready:** all five `.glb` files load in Godot 4.7 (headless, through a throwaway project),
+  skinned (19 bones, 22 for the fox's tail), with the color, normal and ORM maps, tangents and
+  the walk; rendered walk frames show no tearing. The wizard's robe follows only the hips, so it
+  stays rigid while the legs move under it.
+- **Editable:** longer arms 1 changed line, a bigger helmet 1 line (`grow head 1.25`), a child 2
+  lines (`scale 0.7`, `grow head 1.2`), a tail 7 lines (3 bones, 4 parts; it sways in Godot), a
+  sword for the staff 5 lines. All five load in Godot with the walk.
+- **High fidelity cheaply:** the game model (15k to 23k triangles, 1024² maps) against the dense
+  surface (0.5 to 1.8 million triangles), five views each: SSIM 0.76 to 0.92 and PSNR 20.7 to
+  28.3 dB; the same mesh without maps SSIM 0.66 to 0.89 (the maps add 0.4 to 3.5 dB a view). Not good
+  enough on thin, sharp features: a helmet rim or a visor slit comes out jagged, because the
+  mesh is uniform. A finer mesh decimated by error would fix it; not tried.
+- **Fitting:** `vchar fit` finds params from pictures alone. Its pictures are soft thickness
+  images, which change smoothly with the params, so Levenberg-Marquardt can step them all at
+  once. The robot's height, shoulders, arms, legs and bulk, started 8 to 40% from the hidden
+  values, were found within 0.6% with 1 cm of noise a pixel, within 2.6% with 3 cm (arms, the
+  worst), in 1.5 to 1.9 s and 50 to 56 renders; the target pictures were drawn with the surface
+  bumps the fit's own leave out. The first version, sharp from the start, stuck on the far
+  starts (shoulders 95% off): a part that doesn't overlap the target's gives no gradient.
+  Starting with the surface smoothed over 8 cm, then 3 cm, 1.2 cm and 6 mm, fixed it. The knight's
+  `build` was found within 0.15% in 0.5 s.
+- **Speed:** a preview 0.24 to 0.55 s, an export 1.2 to 1.6 s.
+
+Bugs found while designing, each fixed: `copysign` used as a sign dropped tapered capsules;
+culling skipped cuts and parts when the point was inside their bounding box, leaving false
+surfaces and wrong interiors; the ellipsoid's distance estimate ran short far away, and its first
+fix hid small parts inside others; a rotated part's bounds were computed wrong. `check_sdf.vu`
+now compares the culled distance with the full one at 200,000 random points per character
+(largest difference about 1e-16). Godot's headless import crashes on embedded textures unless
+they're loaded uncompressed (its own textured glTF files crash too).
