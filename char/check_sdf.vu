@@ -1,0 +1,58 @@
+# check_sdf: the distance with parts skipped by their boxes (model.sdf) must equal the distance with
+# every part evaluated, at random points around each character. Run: vu run --release check_sdf.vu
+# (a part may only be skipped where it can't change the value; this found three ways it could)
+import model
+from model import V, Model
+
+fn full(m: Model, q: V) -> Float:
+  var d = model.FAR
+  for pt in m.parts:
+    var di = model.sd_part(pt, q)
+    if pt.op == model.ADD:
+      if pt.bump != 0 and di < pt.bamp * 2.0 + 0.01: di -= pt.bamp * model.bump_at(pt, q)
+      let k = pt.blend
+      if k <= 0.0: d = min(d, di)
+      else:
+        let h = model.clamp(0.5 + 0.5 * (d - di) / k, 0.0, 1.0)
+        d = d + (di - d) * h - k * h * (1.0 - h)
+    else:
+      let k = pt.blend
+      let c = -di
+      if k <= 0.0: d = max(d, c)
+      else:
+        let h = model.clamp(0.5 - 0.5 * (c - d) / k, 0.0, 1.0)
+        d = c + (d - c) * h + k * h * (1.0 - h)
+  return d
+
+fn main(fs: Fs) throws:
+  var s = 12345
+  for name in ["knight", "goblin", "robot", "wizard", "fox"]:
+    let m = model.parse(fs.read("chars/" + name + ".char")?, {})?
+    var worst = 0.0
+    var near = 0
+    for _ in 0..200000:
+      s = model.hash3(s, 1, 2, 3)
+      let a = float(s >>> 11) / 9007199254740992.0
+      s = model.hash3(s, 4, 5, 6)
+      let b = float(s >>> 11) / 9007199254740992.0
+      s = model.hash3(s, 7, 8, 9)
+      let c = float(s >>> 11) / 9007199254740992.0
+      let q = V(m.lo.x + (m.hi.x - m.lo.x) * a, m.lo.y + (m.hi.y - m.lo.y) * b, m.lo.z + (m.hi.z - m.lo.z) * c)
+      let f = full(m, q)
+      if abs(f) < 0.05:
+        near += 1
+        worst = max(worst, abs(model.sdf(m, q, true) - f))
+    print(name + ": {near} points near the surface, largest difference {worst}")
+    if worst > 1.0e-9: fail "{name}: the culled distance differs from the full one by {worst}"
+    # the shapes themselves: a shape's center is inside it, by about its smallest radius, and a
+    # point well outside its box is at least that far away (the culling relies on it)
+    for i in 0..m.parts.len:
+      let pt = m.parts[i]
+      var c = pt.a
+      if pt.kind == model.CAPSULE or pt.kind == model.CYLINDER: c = model.lerp(pt.a, pt.b, 0.5)
+      if pt.kind == model.TORUS: c = model.add(pt.a, model.scale(V(pt.rx.x, pt.ry.x, pt.rz.x), 0.0))
+      let d = model.sd_part(pt, c)
+      if pt.kind != model.TORUS and d >= 0.0: fail "{name}: part {i}'s center is outside it ({d})"
+      let far = model.add(pt.hi, V(0.1, 0.1, 0.1))
+      let df = model.sd_part(pt, far)
+      if df < model.box_dist(pt.lo, pt.hi, far) - 1.0e-9: fail "{name}: part {i} is nearer than its box"

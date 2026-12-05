@@ -1,0 +1,926 @@
+# model: a character as a list of shapes on a skeleton. The text format, its parser, the skeleton
+# and the signed distance function (negative inside, positive outside) that every other stage reads.
+#
+# A character file is lines of `KIND NAME key=value ...` (see README.md):
+#   param build 1.1                        a number other values can use (r=0.05*build)
+#   material steel #9aa3ad rough=0.3 metal=1
+#   skeleton humanoid height=1.8 legs=1 arms=1 shoulders=1 hips=1 neck=1 head=1
+#   bone tail parent=hips at=@hips+0,0,-0.12 tip=@hips+0,-0.3,-0.45
+#   part arm_l capsule a=@upperarm_l b=@forearm_l r=0.05 r2=0.04 color=cloth blend=0.02 mirror
+#   cut visor box at=@head+0,0.06,0.11 size=0.08,0.01,0.05 color=#111111
+#   grow head 1.3                          the head's parts (and bones below it) 30% bigger
+#   scale 0.7                              the whole character, feet on the ground
+# Shapes: sphere (at r), ellipsoid (at size rot), capsule (a b r r2), box (at size round rot),
+# cylinder (a b r round), torus (at r r2 rot). A point is x,y,z (meters; +y up, the character faces
+# +z, its left is +x) or @joint, or @joint+x,y,z: a joint of the skeleton plus an offset.
+
+const SPHERE = 0
+const ELLIPSOID = 1
+const CAPSULE = 2
+const BOX = 3
+const CYLINDER = 4
+const TORUS = 5
+
+const ADD = 0
+const CUT = 1
+
+const BUMP_NONE = 0
+const BUMP_NOISE = 1
+const BUMP_WRINKLE = 2
+const BUMP_SCALES = 3
+const BUMP_BANDS = 4
+
+const PI = 3.141592653589793
+const FAR = 1.0e9
+
+type V:
+  x, y, z: Float
+
+fn v3(x: Float, y: Float, z: Float) -> V:
+  return V(x, y, z)
+
+fn add(a: V, b: V) -> V:
+  return V(a.x + b.x, a.y + b.y, a.z + b.z)
+
+fn sub(a: V, b: V) -> V:
+  return V(a.x - b.x, a.y - b.y, a.z - b.z)
+
+fn scale(a: V, s: Float) -> V:
+  return V(a.x * s, a.y * s, a.z * s)
+
+fn dot(a: V, b: V) -> Float:
+  return a.x * b.x + a.y * b.y + a.z * b.z
+
+fn cross(a: V, b: V) -> V:
+  return V(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+
+fn norm2(a: V) -> Float:
+  return a.x * a.x + a.y * a.y + a.z * a.z
+
+fn length(a: V) -> Float:
+  return sqrt(norm2(a))
+
+fn unit(a: V) -> V:
+  let l = sqrt(norm2(a))
+  if l < 1.0e-20: return V(0.0, 1.0, 0.0)
+  return scale(a, 1.0 / l)
+
+fn lerp(a: V, b: V, t: Float) -> V:
+  return V(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t)
+
+fn sgn(x: Float) -> Float:
+  if x > 0.0: return 1.0
+  if x < 0.0: return -1.0
+  return 0.0
+
+fn clamp(x: Float, lo: Float, hi: Float) -> Float:
+  return min(max(x, lo), hi)
+
+type Bone:
+  name: Str
+  parent: Int
+  head: V          # where it turns (its joint), in the rest pose
+  tail: V          # where it ends: its first child's joint, or its tip
+
+type Part:
+  kind: Int
+  op: Int
+  bone: Int
+  a: V
+  b: V
+  r1: Float
+  r2: Float
+  size: V
+  round: Float
+  # world to the shape's own axes (the transpose of its rotation)
+  rx: V
+  ry: V
+  rz: V
+  blend: Float
+  col: V
+  paint: Bool      # a cut with a color paints the surface it makes
+  rough: Float
+  metal: Float
+  bump: Int
+  bamp: Float
+  bfreq: Float
+  lo: V            # a box that holds the shape
+  hi: V
+
+type Material:
+  col: V
+  rough: Float
+  metal: Float
+
+type Model:
+  name: Str
+  bones: [Bone]
+  parts: [Part]
+  points: {Str: V}
+  params: {Str: Float}
+  materials: {Str: Material}
+  lo: V
+  hi: V
+  grows: [Str]       # 'BONE FACTOR' lines, applied after the parts
+  scale: Float
+
+fn bone_index(m: Model, name: Str) -> Int:
+  for i in 0..m.bones.len:
+    if m.bones[i].name == name: return i
+  return -1
+
+# ---- the text format ----
+
+fn hexval(b: Byte) -> Int:
+  if b >= '0' and b <= '9': return int(b) - 48
+  if b >= 'a' and b <= 'f': return int(b) - 87
+  if b >= 'A' and b <= 'F': return int(b) - 55
+  return -1
+
+fn parse_hex(s: Str) -> V throws:
+  if s.len != 7 or s[0] != '#': fail "a color is #rrggbb: {s}"
+  var c: [Float] = []
+  for i in 0..3:
+    let h = hexval(s[1 + 2 * i])
+    let l = hexval(s[2 + 2 * i])
+    if h < 0 or l < 0: fail "a color is #rrggbb: {s}"
+    # sRGB text to linear light
+    let v = float(h * 16 + l) / 255.0
+    c.push(v.pow(2.2))
+  return V(c[0], c[1], c[2])
+
+# An expression: numbers, params, + - * / and parentheses.
+type Expr:
+  s: Str
+  i: Int
+
+fn skip_ws(var e: Expr):
+  while e.i < e.s.len and e.s[e.i] == ' ': e.i += 1
+
+fn is_word(c: Byte) -> Bool:
+  return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
+
+fn ex_atom(var e: Expr, params: {Str: Float}) -> Float throws:
+  skip_ws(&e)
+  if e.i >= e.s.len: fail "a number is missing in '{e.s}'"
+  let c = e.s[e.i]
+  if c == '(':
+    e.i += 1
+    let v = ex_sum(&e, params)?
+    skip_ws(&e)
+    if e.i >= e.s.len or e.s[e.i] != ')': fail "a ')' is missing in '{e.s}'"
+    e.i += 1
+    return v
+  if c == '-':
+    e.i += 1
+    return -ex_atom(&e, params)?
+  let start = e.i
+  if (c >= '0' and c <= '9') or c == '.':
+    while e.i < e.s.len and ((e.s[e.i] >= '0' and e.s[e.i] <= '9') or e.s[e.i] == '.' or e.s[e.i] == 'e'):
+      e.i += 1
+    let t = e.s[start..e.i]
+    return float(t) else fail "not a number: {t}"
+  while e.i < e.s.len and is_word(e.s[e.i]):
+    e.i += 1
+  if e.i == start: fail "unexpected '{e.s[start..start + 1]}' in '{e.s}'"
+  let name = e.s[start..e.i]
+  if name in params: return params[name]
+  fail "unknown param '{name}' in '{e.s}'"
+
+fn ex_prod(var e: Expr, params: {Str: Float}) -> Float throws:
+  var v = ex_atom(&e, params)?
+  while true:
+    skip_ws(&e)
+    if e.i >= e.s.len: return v
+    let c = e.s[e.i]
+    if c == '*':
+      e.i += 1
+      v = v * ex_atom(&e, params)?
+    elif c == '/':
+      e.i += 1
+      v = v / ex_atom(&e, params)?
+    else:
+      return v
+
+fn ex_sum(var e: Expr, params: {Str: Float}) -> Float throws:
+  var v = ex_prod(&e, params)?
+  while true:
+    skip_ws(&e)
+    if e.i >= e.s.len: return v
+    let c = e.s[e.i]
+    if c == '+':
+      e.i += 1
+      v = v + ex_prod(&e, params)?
+    elif c == '-':
+      e.i += 1
+      v = v - ex_prod(&e, params)?
+    else:
+      return v
+
+fn num(s: Str, params: {Str: Float}) -> Float throws:
+  var e = Expr(s, 0)
+  let v = ex_sum(&e, params)?
+  skip_ws(&e)
+  if e.i != e.s.len: fail "can't read '{s}' as a number"
+  return v
+
+fn vec(s: Str, params: {Str: Float}) -> V throws:
+  let p = s.split(",")
+  if p.len == 1:
+    let v = num(p[0], params)?
+    return V(v, v, v)
+  if p.len != 3: fail "a vector is x,y,z: {s}"
+  return V(num(p[0], params)?, num(p[1], params)?, num(p[2], params)?)
+
+# x,y,z, @joint or @joint+x,y,z (an offset may also start with '-')
+fn point(s: Str, m: Model) -> V throws:
+  if s.len == 0 or s[0] != '@': return vec(s, m.params)?
+  var j = 1
+  while j < s.len and s[j] != '+' and s[j] != '-': j += 1
+  let name = s[1..j]
+  if not (name in m.points): fail "unknown joint '@{name}'"
+  let base = m.points[name]
+  if j == s.len: return base
+  var off = s[j + 1..s.len]
+  if s[j] == '-': off = "-" + off
+  return add(base, vec(off, m.params)?)
+
+fn rot_rows(deg: V) -> [V]:
+  let ax = deg.x * PI / 180.0
+  let ay = deg.y * PI / 180.0
+  let az = deg.z * PI / 180.0
+  let cx = ax.cos()
+  let sx = ax.sin()
+  let cy = ay.cos()
+  let sy = ay.sin()
+  let cz = az.cos()
+  let sz = az.sin()
+  # R = Rz Ry Rx; its rows
+  let r0 = V(cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx)
+  let r1 = V(sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx)
+  let r2 = V(-sy, cy * sx, cy * cx)
+  # the transpose's rows are R's columns
+  return [V(r0.x, r1.x, r2.x), V(r0.y, r1.y, r2.y), V(r0.z, r1.z, r2.z)]
+
+fn humanoid(var m: Model, kv: {Str: Str}) throws:
+  var h = 1.8
+  var legs = 1.0
+  var arms = 1.0
+  var shoulders = 1.0
+  var hips = 1.0
+  var neck = 1.0
+  var head = 1.0
+  var torso = 1.0
+  for k, v in kv:
+    let x = num(v, m.params)?
+    if k == "height": h = x
+    elif k == "legs": legs = x
+    elif k == "arms": arms = x
+    elif k == "shoulders": shoulders = x
+    elif k == "hips": hips = x
+    elif k == "neck": neck = x
+    elif k == "head": head = x
+    elif k == "torso": torso = x
+    else: fail "skeleton humanoid has no '{k}'"
+  # heights in units of a standard 1.0 figure, scaled to the height at the end
+  let ankle = 0.045
+  let knee = ankle + 0.22 * legs
+  let hipj = knee + 0.235 * legs
+  let pelvis = hipj + 0.03
+  let spine = pelvis + 0.09 * torso
+  let chest = spine + 0.11 * torso
+  let neckj = chest + 0.12 * torso
+  let headj = neckj + 0.045 * neck
+  let top = headj + 0.125 * head
+  let s = h / top
+  let sh = V(0.115 * shoulders, chest + 0.095 * torso, 0.0)
+  let ua = 0.17 * arms
+  let fa = 0.15 * arms
+  let ha = 0.09 * arms
+  # arms hang 45 degrees below level (an A pose: shoulders deform better from there)
+  let dx = 0.7071067811865476
+  let dy = -0.7071067811865476
+  let elbow = V(sh.x + ua * dx, sh.y + ua * dy, -0.01)
+  let wrist = V(elbow.x + fa * dx, elbow.y + fa * dy, 0.0)
+  let tips = V(wrist.x + ha * dx, wrist.y + ha * dy, 0.0)
+  let hx = 0.055 * hips
+  # name, parent, joint (left side; the right is mirrored)
+  var names: [Str] = ["hips", "spine", "chest", "neck", "head"]
+  var parents: [Str] = ["", "hips", "spine", "chest", "neck"]
+  var joints: [V] = [V(0.0, pelvis, 0.0), V(0.0, spine, -0.005), V(0.0, chest, -0.01), V(0.0, neckj, -0.005), V(0.0, headj, 0.005)]
+  let side_names = ["clavicle", "upperarm", "forearm", "hand", "thigh", "shin", "foot"]
+  let side_parents = ["chest", "clavicle", "upperarm", "forearm", "hips", "thigh", "shin"]
+  let side_joints = [V(0.02, chest + 0.085 * torso, 0.0), sh, elbow, wrist, V(hx, hipj, 0.0), V(hx + 0.005, knee, 0.01), V(hx + 0.01, ankle, -0.005)]
+  for sd in ["_l", "_r"]:
+    for i in 0..side_names.len:
+      names.push(side_names[i] + sd)
+      if side_parents[i] == "chest" or side_parents[i] == "hips":
+        parents.push(side_parents[i])
+      else:
+        parents.push(side_parents[i] + sd)
+      var j = side_joints[i]
+      if sd == "_r": j = V(-j.x, j.y, j.z)
+      joints.push(j)
+  for i in 0..names.len:
+    let n = names[i] + ""
+    m.points[n] = scale(joints[i], s)
+  m.points["headtop"] = V(0.0, top * s, 0.0)
+  m.points["fingertips_l"] = scale(tips, s)
+  m.points["fingertips_r"] = scale(V(-tips.x, tips.y, tips.z), s)
+  m.points["toe_l"] = scale(V(hx + 0.015, 0.012, 0.11), s)
+  m.points["toe_r"] = scale(V(-hx - 0.015, 0.012, 0.11), s)
+  m.points["heel_l"] = scale(V(hx + 0.01, 0.012, -0.035), s)
+  m.points["heel_r"] = scale(V(-hx - 0.01, 0.012, -0.035), s)
+  for i in 0..names.len:
+    var pi = -1
+    if parents[i] != "": pi = bone_index(m, parents[i])
+    let n = names[i] + ""
+    m.bones.push(Bone(n, pi, m.points[n], m.points[n]))
+  fix_tails(&m)
+
+# a bone ends at its first child's joint, or at its tip point (NAME_tip, or the named ones)
+fn fix_tails(var m: Model):
+  for i in 0..m.bones.len:
+    let n = m.bones[i].name + ""
+    var tail = m.bones[i].head
+    var found = false
+    for j in 0..m.bones.len:
+      if not found and m.bones[j].parent == i:
+        tail = m.bones[j].head
+        found = true
+    if not found:
+      let tipname = n + "_tip"
+      if tipname in m.points: tail = m.points[tipname]
+      elif n == "head": tail = m.points.get("headtop", tail)
+      elif n == "hand_l": tail = m.points.get("fingertips_l", tail)
+      elif n == "hand_r": tail = m.points.get("fingertips_r", tail)
+      elif n == "foot_l": tail = m.points.get("toe_l", tail)
+      elif n == "foot_r": tail = m.points.get("toe_r", tail)
+    # a joint that matters for the chain (spine, neck) keeps its child's position; a chest with
+    # three children ends at the neck
+    if n == "chest":
+      let k = bone_index(m, "neck")
+      if k >= 0: tail = m.bones[k].head
+    if n == "hips":
+      let k = bone_index(m, "spine")
+      if k >= 0: tail = m.bones[k].head
+    m.bones[i].tail = tail
+
+fn is_under(m: Model, b: Int, top: Int) -> Bool:
+  var x = b
+  while x >= 0:
+    if x == top: return true
+    x = m.bones[x].parent
+  return false
+
+fn grow_point(p: V, c: V, f: Float) -> V:
+  return add(c, scale(sub(p, c), f))
+
+fn grow_part(var p: Part, c: V, f: Float):
+  p.a = grow_point(p.a, c, f)
+  p.b = grow_point(p.b, c, f)
+  p.r1 = p.r1 * f
+  p.r2 = p.r2 * f
+  p.size = scale(p.size, f)
+  p.round = p.round * f
+  p.blend = p.blend * f
+  p.bamp = p.bamp * f
+  p.bfreq = p.bfreq / f
+  bounds(&p)
+
+# grows a bone's parts and those of the bones below it about its joint, and moves those bones'
+# joints with them (a bigger head, longer claws)
+fn grow(var m: Model, top: Int, f: Float):
+  let c = m.bones[top].head
+  for i in 0..m.parts.len:
+    if is_under(m, m.parts[i].bone, top): grow_part(&m.parts[i], c, f)
+  for i in 0..m.bones.len:
+    if is_under(m, i, top):
+      m.bones[i].head = grow_point(m.bones[i].head, c, f)
+      m.bones[i].tail = grow_point(m.bones[i].tail, c, f)
+
+# the whole character about the origin (its feet stay on the ground)
+fn scale_all(var m: Model, f: Float):
+  let o = V(0.0, 0.0, 0.0)
+  for i in 0..m.parts.len: grow_part(&m.parts[i], o, f)
+  for i in 0..m.bones.len:
+    m.bones[i].head = scale(m.bones[i].head, f)
+    m.bones[i].tail = scale(m.bones[i].tail, f)
+  var keys: [Str] = []
+  for k in m.points: keys.push(k + "")
+  for k in keys: m.points[k] = scale(m.points[k], f)
+
+fn mirror_name(n: Str) -> Str:
+  if n.endswith("_l"): return n[0..n.len - 2] + "_r"
+  if n.endswith("_r"): return n[0..n.len - 2] + "_l"
+  return n
+
+fn dist_segment(p: V, a: V, b: V) -> Float:
+  let pa = sub(p, a)
+  let ba = sub(b, a)
+  let l2 = norm2(ba)
+  var t = 0.0
+  if l2 > 1.0e-12: t = clamp(dot(pa, ba) / l2, 0.0, 1.0)
+  return length(sub(pa, scale(ba, t)))
+
+fn nearest_bone(m: Model, p: V) -> Int:
+  var best = 0
+  var bd = FAR
+  for i in 0..m.bones.len:
+    let d = dist_segment(p, m.bones[i].head, m.bones[i].tail)
+    if d < bd:
+      bd = d
+      best = i
+  return best
+
+fn shape_kind(s: Str) -> Int:
+  if s == "sphere": return SPHERE
+  if s == "ellipsoid": return ELLIPSOID
+  if s == "capsule": return CAPSULE
+  if s == "box": return BOX
+  if s == "cylinder": return CYLINDER
+  if s == "torus": return TORUS
+  return -1
+
+fn bump_kind(s: Str) -> Int:
+  if s == "noise": return BUMP_NOISE
+  if s == "wrinkle": return BUMP_WRINKLE
+  if s == "scales": return BUMP_SCALES
+  if s == "bands": return BUMP_BANDS
+  return -1
+
+fn color_of(s: Str, m: Model, var p: Part) throws:
+  if s.len > 0 and s[0] == '#':
+    p.col = parse_hex(s)?
+    return
+  if not (s in m.materials): fail "unknown material '{s}'"
+  let mat = m.materials[s]
+  p.col = mat.col
+  p.rough = mat.rough
+  p.metal = mat.metal
+
+fn bounds(var p: Part):
+  var lo = V(0.0, 0.0, 0.0)
+  var hi = V(0.0, 0.0, 0.0)
+  if p.kind == SPHERE:
+    lo = sub(p.a, V(p.r1, p.r1, p.r1))
+    hi = add(p.a, V(p.r1, p.r1, p.r1))
+  elif p.kind == CAPSULE or p.kind == CYLINDER:
+    let r = max(p.r1, p.r2)
+    lo = V(min(p.a.x, p.b.x) - r, min(p.a.y, p.b.y) - r, min(p.a.z, p.b.z) - r)
+    hi = V(max(p.a.x, p.b.x) + r, max(p.a.y, p.b.y) + r, max(p.a.z, p.b.z) + r)
+  else:
+    # a rotated box or ellipsoid or torus: the box around its corners
+    var e = p.size
+    if p.kind == TORUS: e = V(p.r1 + p.r2, p.r2, p.r1 + p.r2)
+    # rx, ry, rz are the shape's own axes in world space (the rows of the world-to-shape
+    # rotation), so its reach along world x is |rx.x| e.x + |ry.x| e.y + |rz.x| e.z
+    let ex = abs(p.rx.x) * e.x + abs(p.ry.x) * e.y + abs(p.rz.x) * e.z
+    let ey = abs(p.rx.y) * e.x + abs(p.ry.y) * e.y + abs(p.rz.y) * e.z
+    let ez = abs(p.rx.z) * e.x + abs(p.ry.z) * e.y + abs(p.rz.z) * e.z
+    lo = sub(p.a, V(ex, ey, ez))
+    hi = add(p.a, V(ex, ey, ez))
+  let g = p.blend + abs(p.bamp) + 0.001
+  p.lo = sub(lo, V(g, g, g))
+  p.hi = add(hi, V(g, g, g))
+
+fn mirrored(p: Part, m: Model) -> Part:
+  var q = Part(kind: p.kind, op: p.op, bone: p.bone, a: V(-p.a.x, p.a.y, p.a.z), b: V(-p.b.x, p.b.y, p.b.z), r1: p.r1, r2: p.r2, size: p.size, round: p.round, rx: V(p.rx.x, -p.rx.y, -p.rx.z), ry: V(-p.ry.x, p.ry.y, p.ry.z), rz: V(-p.rz.x, p.rz.y, p.rz.z), blend: p.blend, col: p.col, paint: p.paint, rough: p.rough, metal: p.metal, bump: p.bump, bamp: p.bamp, bfreq: p.bfreq, lo: p.lo, hi: p.hi)
+  let bn = mirror_name(m.bones[p.bone].name)
+  let bi = bone_index(m, bn)
+  if bi >= 0: q.bone = bi
+  bounds(&q)
+  return q
+
+fn parse_part(m: Model, toks: [Str], op: Int) -> Part throws:
+  if toks.len < 3: fail "{toks[0]} needs a name and a shape"
+  let kind = shape_kind(toks[2])
+  if kind < 0: fail "unknown shape '{toks[2]}' (sphere, ellipsoid, capsule, box, cylinder, torus)"
+  var p = Part(kind: kind, op: op, bone: -1, a: V(0.0, 0.0, 0.0), b: V(0.0, 0.0, 0.0), r1: 0.05, r2: -1.0, size: V(0.05, 0.05, 0.05), round: 0.0, rx: V(1.0, 0.0, 0.0), ry: V(0.0, 1.0, 0.0), rz: V(0.0, 0.0, 1.0), blend: 0.0, col: V(0.6, 0.6, 0.6), paint: false, rough: 0.6, metal: 0.0, bump: BUMP_NONE, bamp: 0.0, bfreq: 30.0, lo: V(0.0, 0.0, 0.0), hi: V(0.0, 0.0, 0.0))
+  var bone_name = ""
+  var bump_set = false
+  for i in 3..toks.len:
+    let t = toks[i]
+    if t == "mirror": continue
+    let eq = t.find("=")
+    if eq < 0: fail "expected key=value, got '{t}'"
+    let k = t[0..eq]
+    let v = t[eq + 1..t.len]
+    if k == "at" or k == "a": p.a = point(v, m)?
+    elif k == "b": p.b = point(v, m)?
+    elif k == "r": p.r1 = num(v, m.params)?
+    elif k == "r2": p.r2 = num(v, m.params)?
+    elif k == "size": p.size = vec(v, m.params)?
+    elif k == "round": p.round = num(v, m.params)?
+    elif k == "rot":
+      let rr = rot_rows(vec(v, m.params)?)
+      p.rx = rr[0]
+      p.ry = rr[1]
+      p.rz = rr[2]
+    elif k == "blend": p.blend = num(v, m.params)?
+    elif k == "color":
+      color_of(v, m, &p)?
+      p.paint = true
+    elif k == "rough": p.rough = num(v, m.params)?
+    elif k == "metal": p.metal = num(v, m.params)?
+    elif k == "bone": bone_name = v + ""
+    elif k == "bump":
+      p.bump = bump_kind(v)
+      if p.bump < 0: fail "unknown bump '{v}' (noise, wrinkle, scales, bands)"
+      bump_set = true
+    elif k == "amp": p.bamp = num(v, m.params)?
+    elif k == "freq": p.bfreq = num(v, m.params)?
+    else: fail "unknown key '{k}'"
+  if bump_set and p.bamp == 0.0: p.bamp = 0.002
+  if p.r2 < 0.0: p.r2 = p.r1
+  if p.kind == TORUS and p.r2 == p.r1: p.r2 = p.r1 * 0.25
+  bounds(&p)
+  if bone_name != "":
+    p.bone = bone_index(m, bone_name)
+    if p.bone < 0: fail "unknown bone '{bone_name}'"
+  else:
+    p.bone = nearest_bone(m, lerp(p.lo, p.hi, 0.5))
+  return p
+
+fn parse_kv(toks: [Str], from: Int) -> {Str: Str} throws:
+  var kv: {Str: Str} = {}
+  for i in from..toks.len:
+    let t = toks[i]
+    let eq = t.find("=")
+    if eq < 0: fail "expected key=value, got '{t}'"
+    let k = t[0..eq]
+    kv[k] = t[eq + 1..t.len]
+  return kv
+
+# a comment starts with '#' at the start of a line or after a space, followed by a space or the end
+fn strip_comment(line: Str) -> Str:
+  for i in 0..line.len:
+    if line[i] == '#' and (i == 0 or line[i - 1] == ' ' or line[i - 1] == '\t'):
+      if i + 1 >= line.len or line[i + 1] == ' ' or line[i + 1] == '#' or i == 0:
+        return line[0..i]
+  return line
+
+fn parse(text: Str, overrides: {Str: Float}) -> Model throws:
+  var m = Model(name: "", bones: [], parts: [], points: {}, params: {}, materials: {}, lo: V(0.0, 0.0, 0.0), hi: V(0.0, 0.0, 0.0), grows: [], scale: 1.0)
+  var ln = 0
+  for raw in text.split("\n"):
+    ln += 1
+    let line = strip_comment(raw).strip()
+    if line.len == 0: continue
+    let toks = line.split()
+    let kw = toks[0]
+    match parse_line(&m, kw, toks, overrides):
+      ok(_): continue
+      err(e): fail "line {ln}: {e}"
+  if m.bones.len == 0: fail "no skeleton: add 'skeleton humanoid' or 'bone' lines"
+  if m.parts.len == 0: fail "no parts"
+  var gb: [Int] = []
+  var gf: [Float] = []
+  for g in m.grows:
+    let t = g.split()
+    let bi = bone_index(m, t[0])
+    if bi < 0: fail "grow: unknown bone '{t[0]}'"
+    gb.push(bi)
+    gf.push(num(t[1], m.params)?)
+  for i in 0..gb.len: grow(&m, gb[i], gf[i])
+  if m.scale != 1.0: scale_all(&m, m.scale)
+  var lo = V(FAR, FAR, FAR)
+  var hi = V(-FAR, -FAR, -FAR)
+  for p in m.parts:
+    if p.op == ADD:
+      lo = V(min(lo.x, p.lo.x), min(lo.y, p.lo.y), min(lo.z, p.lo.z))
+      hi = V(max(hi.x, p.hi.x), max(hi.y, p.hi.y), max(hi.z, p.hi.z))
+  m.lo = lo
+  m.hi = hi
+  return m
+
+fn parse_line(var m: Model, kw: Str, toks: [Str], overrides: {Str: Float}) -> Int throws:
+  if kw == "name":
+    var rest: [Str] = []
+    for i in 1..toks.len: rest.push(toks[i] + "")
+    m.name = " ".join(rest)
+  elif kw == "param":
+    if toks.len != 3: fail "param NAME VALUE"
+    let n = toks[1] + ""
+    if n in overrides: m.params[n] = overrides[n]
+    else: m.params[n] = num(toks[2], m.params)?
+  elif kw == "material":
+    if toks.len < 3: fail "material NAME #rrggbb [rough=] [metal=]"
+    var mat = Material(parse_hex(toks[2])?, 0.6, 0.0)
+    let kv = parse_kv(toks, 3)?
+    for k, v in kv:
+      if k == "rough": mat.rough = num(v, m.params)?
+      elif k == "metal": mat.metal = num(v, m.params)?
+      else: fail "material has no '{k}'"
+    let n = toks[1] + ""
+    m.materials[n] = mat
+  elif kw == "skeleton":
+    if toks.len < 2 or toks[1] != "humanoid": fail "skeleton humanoid [height=..]"
+    humanoid(&m, parse_kv(toks, 2)?)?
+  elif kw == "bone":
+    if toks.len < 2: fail "bone NAME parent=P at=POINT [tip=POINT]"
+    let n = toks[1] + ""
+    let kv = parse_kv(toks, 2)?
+    var pi = -1
+    if "parent" in kv:
+      pi = bone_index(m, kv["parent"])
+      if pi < 0: fail "unknown parent bone '{kv["parent"]}'"
+    let at = point(kv.get("at", "0,0,0"), m)?
+    m.points[n] = at
+    if "tip" in kv:
+      let tip = point(kv["tip"], m)?
+      m.points[n + "_tip"] = tip
+    m.bones.push(Bone(n, pi, at, at))
+    fix_tails(&m)
+  elif kw == "grow":
+    if toks.len != 3: fail "grow BONE FACTOR"
+    m.grows.push(toks[1] + " " + toks[2])
+  elif kw == "scale":
+    if toks.len != 2: fail "scale FACTOR"
+    m.scale = num(toks[1], m.params)?
+  elif kw == "part" or kw == "cut":
+    var op = ADD
+    if kw == "cut": op = CUT
+    let p = parse_part(m, toks, op)?
+    let mir = "mirror" in toks
+    if mir:
+      let q = mirrored(p, m)
+      m.parts.push(p)
+      m.parts.push(q)
+    else:
+      m.parts.push(p)
+  else:
+    fail "unknown line kind '{kw}' (name, param, material, skeleton, bone, part, cut)"
+  return 0
+
+# ---- distances ----
+
+fn local(p: Part, q: V) -> V:
+  let d = sub(q, p.a)
+  return V(dot(p.rx, d), dot(p.ry, d), dot(p.rz, d))
+
+fn sd_part(p: Part, q: V) -> Float:
+  if p.kind == SPHERE:
+    return length(sub(q, p.a)) - p.r1
+  if p.kind == CAPSULE:
+    # a round cone: spheres of radius r1 at a and r2 at b, and the cone that joins them (Quilez)
+    let ba = sub(p.b, p.a)
+    let l2 = norm2(ba)
+    if l2 < 1.0e-12: return length(sub(q, p.a)) - max(p.r1, p.r2)
+    let rr = p.r1 - p.r2
+    let a2 = l2 - rr * rr
+    let il2 = 1.0 / l2
+    let pa = sub(q, p.a)
+    let y = dot(pa, ba)
+    let z = y - l2
+    let xv = sub(scale(pa, l2), scale(ba, y))
+    let x2 = norm2(xv)
+    let y2 = y * y * l2
+    let z2 = z * z * l2
+    let k = sgn(rr) * rr * rr * x2
+    if sgn(z) * a2 * z2 > k: return sqrt(x2 + z2) * il2 - p.r2
+    if sgn(y) * a2 * y2 < k: return sqrt(x2 + y2) * il2 - p.r1
+    return (sqrt(x2 * a2 * il2) + y * rr) * il2 - p.r1
+  if p.kind == CYLINDER:
+    let ba = sub(p.b, p.a)
+    let pa = sub(q, p.a)
+    let baba = norm2(ba)
+    let paba = dot(pa, ba)
+    let r = p.r1 - p.round
+    let x = length(sub(scale(pa, baba), scale(ba, paba))) - r * baba
+    let y = abs(paba - baba * 0.5) - baba * 0.5 + p.round * sqrt(baba)
+    let x2 = x * x
+    let y2 = y * y * baba
+    var d = 0.0
+    if max(x, y) < 0.0: d = -min(x2, y2)
+    else:
+      var dx = 0.0
+      if x > 0.0: dx = x2
+      var dy = 0.0
+      if y > 0.0: dy = y2
+      d = dx + dy
+    return sgn(d) * sqrt(abs(d)) / baba - p.round
+  let l = local(p, q)
+  if p.kind == ELLIPSOID:
+    let s = p.size
+    let k0 = length(V(l.x / s.x, l.y / s.y, l.z / s.z))
+    let k1 = length(V(l.x / (s.x * s.x), l.y / (s.y * s.y), l.z / (s.z * s.z)))
+    if k1 < 1.0e-12: return -min(s.x, min(s.y, s.z))
+    # Quilez's estimate runs short far away; the distance to the box around it never does
+    let bx = max(abs(l.x) - s.x, 0.0)
+    let byy = max(abs(l.y) - s.y, 0.0)
+    let bz = max(abs(l.z) - s.z, 0.0)
+    let est = k0 * (k0 - 1.0) / k1
+    let out = sqrt(bx * bx + byy * byy + bz * bz)
+    if out > 0.0: return max(est, out)
+    return est
+  if p.kind == BOX:
+    let r = p.round
+    let qx = abs(l.x) - p.size.x + r
+    let qy = abs(l.y) - p.size.y + r
+    let qz = abs(l.z) - p.size.z + r
+    let o = length(V(max(qx, 0.0), max(qy, 0.0), max(qz, 0.0)))
+    return o + min(max(qx, max(qy, qz)), 0.0) - r
+  # torus: a ring of radius r1 around the shape's y axis, tube radius r2
+  let ql = sqrt(l.x * l.x + l.z * l.z) - p.r1
+  return sqrt(ql * ql + l.y * l.y) - p.r2
+
+fn box_dist(lo: V, hi: V, q: V) -> Float:
+  let dx = max(max(lo.x - q.x, q.x - hi.x), 0.0)
+  let dy = max(max(lo.y - q.y, q.y - hi.y), 0.0)
+  let dz = max(max(lo.z - q.z, q.z - hi.z), 0.0)
+  return sqrt(dx * dx + dy * dy + dz * dz)
+
+# ---- surface detail ----
+
+fn hash3(x: Int, y: Int, z: Int, seed: Int) -> Int:
+  var h = x *% -7046029254386353131 +% y *% -4658895280553007687 +% z *% -7723592293110705685 +% seed
+  h = (h ^ (h >>> 30)) *% -4658895280553007687
+  h = (h ^ (h >>> 27)) *% -7723592293110705685
+  return h ^ (h >>> 31)
+
+fn hashf(x: Int, y: Int, z: Int, seed: Int) -> Float:
+  return float(hash3(x, y, z, seed) >>> 11) * (1.0 / 9007199254740992.0)
+
+fn smooth(t: Float) -> Float:
+  return t * t * (3.0 - 2.0 * t)
+
+# value noise in 0..1
+fn vnoise(q: V, seed: Int) -> Float:
+  let fx = q.x.floor()
+  let fy = q.y.floor()
+  let fz = q.z.floor()
+  let ix = int(fx)
+  let iy = int(fy)
+  let iz = int(fz)
+  let tx = smooth(q.x - fx)
+  let ty = smooth(q.y - fy)
+  let tz = smooth(q.z - fz)
+  let c000 = hashf(ix, iy, iz, seed)
+  let c100 = hashf(ix + 1, iy, iz, seed)
+  let c010 = hashf(ix, iy + 1, iz, seed)
+  let c110 = hashf(ix + 1, iy + 1, iz, seed)
+  let c001 = hashf(ix, iy, iz + 1, seed)
+  let c101 = hashf(ix + 1, iy, iz + 1, seed)
+  let c011 = hashf(ix, iy + 1, iz + 1, seed)
+  let c111 = hashf(ix + 1, iy + 1, iz + 1, seed)
+  let x00 = c000 + (c100 - c000) * tx
+  let x10 = c010 + (c110 - c010) * tx
+  let x01 = c001 + (c101 - c001) * tx
+  let x11 = c011 + (c111 - c011) * tx
+  let y0 = x00 + (x10 - x00) * ty
+  let y1 = x01 + (x11 - x01) * ty
+  return y0 + (y1 - y0) * tz
+
+fn fbm(q: V, seed: Int) -> Float:
+  return 0.5 * vnoise(q, seed) + 0.3 * vnoise(scale(q, 2.03), seed + 1) + 0.2 * vnoise(scale(q, 4.01), seed + 2)
+
+# distance to the nearest of one random point per unit cell, 0..~1
+fn cells(q: V) -> Float:
+  let fx = q.x.floor()
+  let fy = q.y.floor()
+  let fz = q.z.floor()
+  let ix = int(fx)
+  let iy = int(fy)
+  let iz = int(fz)
+  var best = 9.0
+  for dz in -1..2:
+    for dy in -1..2:
+      for dx in -1..2:
+        let cx = ix + dx
+        let cy = iy + dy
+        let cz = iz + dz
+        let px = float(cx) + hashf(cx, cy, cz, 11)
+        let py = float(cy) + hashf(cx, cy, cz, 12)
+        let pz = float(cz) + hashf(cx, cy, cz, 13)
+        let ex = q.x - px
+        let ey = q.y - py
+        let ez = q.z - pz
+        best = min(best, ex * ex + ey * ey + ez * ez)
+  return sqrt(best)
+
+# how far the surface rises at q, 0..1 (times the part's amp)
+fn bump_at(p: Part, q: V) -> Float:
+  let s = scale(q, p.bfreq)
+  if p.bump == BUMP_NOISE: return fbm(s, 3)
+  if p.bump == BUMP_WRINKLE:
+    let n = fbm(V(s.x * 0.5, s.y * 2.0, s.z * 0.5), 5)
+    return 1.0 - abs(2.0 * n - 1.0)
+  if p.bump == BUMP_SCALES: return clamp(1.0 - cells(s) * 1.4, 0.0, 1.0)
+  # bands: rings around the y axis, a little uneven
+  let w = s.y + 0.6 * vnoise(scale(s, 0.7), 7)
+  return 0.5 + 0.5 * (w * 2.0 * PI).sin()
+
+# ---- the whole character ----
+
+fn smin_h(a: Float, b: Float, k: Float) -> Float:
+  if k <= 0.0:
+    if b < a: return 1.0
+    return 0.0
+  return clamp(0.5 + 0.5 * (a - b) / k, 0.0, 1.0)
+
+# The distance at q. With detail, the parts' bumps are added (the dense model, the baked maps);
+# without, the smooth shape the game mesh follows.
+fn sdf(m: Model, q: V, detail: Bool) -> Float:
+  var d = FAR
+  for i in 0..m.parts.len:
+    let p = m.parts[i]
+    let bd = box_dist(p.lo, p.hi, q)
+    if p.op == ADD:
+      # skipped only from outside its box: there the part is at least bd away
+      if bd > 0.0 and bd > d + p.blend: continue
+      var di = sd_part(p, q)
+      if detail and p.bump != BUMP_NONE and di < p.bamp * 2.0 + 0.01:
+        di -= p.bamp * bump_at(p, q)
+      let k = p.blend
+      if k <= 0.0: d = min(d, di)
+      else:
+        let h = clamp(0.5 + 0.5 * (d - di) / k, 0.0, 1.0)
+        d = d + (di - d) * h - k * h * (1.0 - h)
+    else:
+      # a cut can only be skipped from outside its box: inside, it may cut any surface
+      if bd > 0.0 and bd > p.blend - d: continue
+      let di = -sd_part(p, q)
+      let k = p.blend
+      if k <= 0.0: d = max(d, di)
+      else:
+        let h = clamp(0.5 - 0.5 * (di - d) / k, 0.0, 1.0)
+        d = di + (d - di) * h + k * h * (1.0 - h)
+  return d
+
+type Surf:
+  col: V
+  rough: Float
+  metal: Float
+  cavity: Float    # how deep in a bump's groove (0 top .. 1 bottom), for darkening
+
+# The color and finish at a surface point q: the parts blended as their distances are.
+fn surface(m: Model, q: V, detail: Bool) -> Surf:
+  var d = FAR
+  var col = V(0.5, 0.5, 0.5)
+  var rough = 0.6
+  var metal = 0.0
+  var cav = 0.0
+  for i in 0..m.parts.len:
+    let p = m.parts[i]
+    let bd = box_dist(p.lo, p.hi, q)
+    if p.op == ADD:
+      # skipped only from outside its box: there the part is at least bd away
+      if bd > 0.0 and bd > d + p.blend: continue
+      var di = sd_part(p, q)
+      var b = 0.0
+      if detail and p.bump != BUMP_NONE and di < p.bamp * 2.0 + 0.01:
+        b = bump_at(p, q)
+        di -= p.bamp * b
+      var h = 0.0
+      let k = p.blend
+      if k <= 0.0:
+        if di < d: h = 1.0
+        d = min(d, di)
+      else:
+        h = clamp(0.5 + 0.5 * (d - di) / k, 0.0, 1.0)
+        d = d + (di - d) * h - k * h * (1.0 - h)
+      col = lerp(col, p.col, h)
+      rough = rough + (p.rough - rough) * h
+      metal = metal + (p.metal - metal) * h
+      var c = 0.0
+      if p.bump != BUMP_NONE: c = 1.0 - b
+      cav = cav + (c - cav) * h
+    else:
+      # a cut can only be skipped from outside its box: inside, it may cut any surface
+      if bd > 0.0 and bd > p.blend - d: continue
+      let di = -sd_part(p, q)
+      let k = p.blend
+      var h = 0.0
+      if k <= 0.0:
+        if di > d: h = 1.0
+        d = max(d, di)
+      else:
+        h = clamp(0.5 - 0.5 * (di - d) / k, 0.0, 1.0)
+        d = di + (d - di) * h + k * h * (1.0 - h)
+        h = 1.0 - h
+      if p.paint:
+        col = lerp(col, p.col, h)
+        rough = rough + (p.rough - rough) * h
+        metal = metal + (p.metal - metal) * h
+        cav = cav * (1.0 - h)
+  return Surf(col, rough, metal, cav)
+
+# the outward normal at q (four samples, a tetrahedron's corners)
+fn normal(m: Model, q: V, detail: Bool) -> V:
+  let e = 0.0005
+  let a = sdf(m, V(q.x + e, q.y - e, q.z - e), detail)
+  let b = sdf(m, V(q.x - e, q.y - e, q.z + e), detail)
+  let c = sdf(m, V(q.x - e, q.y + e, q.z - e), detail)
+  let d = sdf(m, V(q.x + e, q.y + e, q.z + e), detail)
+  return unit(V(a - b - c + d, -a - b + c + d, -a + b - c + d))
+
+# moves q onto the surface along the gradient (a few Newton steps)
+fn project(m: Model, q0: V, detail: Bool) -> V:
+  var q = q0
+  for _ in 0..4:
+    let d = sdf(m, q, detail)
+    if abs(d) < 1.0e-6: return q
+    let n = normal(m, q, detail)
+    q = sub(q, scale(n, d))
+  return q

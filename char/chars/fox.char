@@ -1,0 +1,64 @@
+name Fox
+# a fox-folk traveler: an orange fox head with a long snout, white cheeks and big black-tipped ears,
+# amber eyes, white chest fur, a green tunic, a scarf, a satchel strap, dark paws and boots, and a
+# big bushy tail with a white tip on a three-bone chain that sways as it walks
+material fur #d8722c rough=0.85
+material white #f2ece2 rough=0.85
+material black #241a14 rough=0.7
+material eye #e8a020 rough=0.15
+material pupil #0c0806 rough=0.15
+material tunic #3f6b3a rough=0.8
+material scarf #b8323a rough=0.85
+material leather #6a4628 rough=0.7
+material brass #c9a44a rough=0.3 metal=1
+skeleton humanoid height=1.6 head=1.15 legs=1.0 arms=0.95 shoulders=0.9
+bone tail1 parent=hips at=@hips+0,-0.02,-0.1
+bone tail2 parent=tail1 at=@hips+0,-0.12,-0.3
+bone tail3 parent=tail2 at=@hips+0,-0.16,-0.52 tip=@hips+0,-0.1,-0.72
+
+# head: a round skull, a long snout with a black nose, white cheeks
+part skull ellipsoid at=@head+0,0.12,-0.01 size=0.095,0.09,0.095 color=fur bump=noise amp=0.0015 freq=90 blend=0.02
+part cheek ellipsoid at=@head+0.055,0.075,0.03 size=0.055,0.045,0.05 rot=0,0,20 color=white bump=noise amp=0.0015 freq=90 blend=0.03 mirror
+part snout capsule a=@head+0,0.1,0.04 b=@head+0,0.075,0.17 r=0.045 r2=0.022 color=fur bump=noise amp=0.001 freq=90 blend=0.03
+part jaw capsule a=@head+0,0.065,0.04 b=@head+0,0.055,0.14 r=0.035 r2=0.018 color=white blend=0.025
+part nose sphere at=@head+0,0.08,0.19 r=0.017 color=black blend=0.006
+cut mouthline capsule a=@head+0.0,0.06,0.15 b=@head+0.035,0.065,0.1 r=0.004 color=black mirror
+# eyes, set wide, with a dark rim
+cut socket ellipsoid at=@head+0.045,0.13,0.08 size=0.025,0.019,0.016 rot=0,0,-15 color=black blend=0.004 mirror
+part eye ellipsoid at=@head+0.045,0.13,0.074 size=0.021,0.016,0.016 rot=0,0,-15 color=eye mirror
+part pupil ellipsoid at=@head+0.046,0.13,0.088 size=0.006,0.012,0.005 color=pupil mirror
+# ears: tall, pointed, black tips, pale inside
+part ear capsule a=@head+0.055,0.19,-0.02 b=@head+0.095,0.31,-0.03 r=0.04 r2=0.008 color=fur blend=0.015 mirror
+part eartip capsule a=@head+0.083,0.27,-0.027 b=@head+0.096,0.31,-0.03 r=0.018 r2=0.008 color=black blend=0.01 mirror
+cut earin capsule a=@head+0.06,0.2,0.015 b=@head+0.088,0.285,0.0 r=0.022 r2=0.006 color=white blend=0.006 mirror
+# neck, chest fur, tunic
+part neckp capsule a=@neck b=@head+0,0.06,0 r=0.045 color=fur blend=0.03
+part torso capsule a=@spine b=@neck+0,-0.05,0 r=0.12 r2=0.13 color=tunic bump=wrinkle amp=0.003 freq=25 blend=0.03
+part chestfur ellipsoid at=@chest+0,0.07,0.08 size=0.07,0.08,0.05 color=white bump=wrinkle amp=0.003 freq=50 blend=0.03
+part tunicskirt capsule a=@spine+0,-0.02,0 b=@hips+0,-0.2,0 r=0.13 r2=0.16 color=tunic bump=wrinkle amp=0.004 freq=20 blend=0.03 bone=hips
+cut skirthem box at=@hips+0,-0.4,0 size=0.3,0.17,0.3
+part belt torus at=@hips+0,0.02,0 r=0.14 r2=0.014 color=leather
+part buckle box at=@hips+0,0.02,0.152 size=0.022,0.018,0.008 round=0.004 color=brass
+# scarf around the neck, one end hanging
+part scarf torus at=@neck+0,0.05,0.015 r=0.06 r2=0.03 rot=15,0,0 color=scarf bump=wrinkle amp=0.003 freq=40 blend=0.01
+part scarfend capsule a=@neck+0.04,0.03,0.07 b=@chest+0.08,-0.08,0.13 r=0.028 r2=0.022 color=scarf bump=wrinkle amp=0.003 freq=40 blend=0.01
+# satchel strap across the chest, the bag on the right hip
+part strap capsule a=@clavicle_l+0.06,0.05,0.09 b=@hips+-0.14,0.04,0.11 r=0.012 color=leather blend=0.004
+part strapback capsule a=@clavicle_l+0.06,0.05,-0.09 b=@hips+-0.14,0.04,-0.1 r=0.012 color=leather blend=0.004
+part satchel box at=@hips+-0.17,-0.05,0.0 size=0.035,0.08,0.1 round=0.025 color=leather bump=noise amp=0.0015 freq=80 bone=hips
+part flap box at=@hips+-0.2,-0.02,0.0 size=0.01,0.05,0.1 round=0.008 color=leather bone=hips
+# arms: tunic sleeves to the elbow, fur forearms, black paws
+part upperarm capsule a=@upperarm_l b=@forearm_l r=0.045 r2=0.04 color=tunic bump=wrinkle amp=0.002 freq=30 blend=0.03 mirror
+part forearm capsule a=@forearm_l b=@hand_l r=0.035 r2=0.03 color=fur bump=noise amp=0.0015 freq=90 blend=0.02 mirror
+part paw ellipsoid at=@hand_l+0.03,-0.03,0.0 size=0.035,0.045,0.022 rot=0,0,45 color=black blend=0.015 mirror
+part fingers capsule a=@hand_l+0.04,-0.045,0 b=@fingertips_l r=0.017 r2=0.012 color=black blend=0.01 mirror
+# legs: fur thighs under the tunic, black lower legs, boots
+part thigh capsule a=@thigh_l b=@shin_l r=0.065 r2=0.045 color=fur bump=noise amp=0.0015 freq=90 blend=0.008 mirror
+part shin capsule a=@shin_l b=@foot_l r=0.042 r2=0.035 color=black bump=noise amp=0.0015 freq=90 blend=0.02 mirror
+part boot capsule a=@foot_l+0,0.04,-0.02 b=@toe_l+0,0.03,-0.02 r=0.048 r2=0.038 color=leather blend=0.02 mirror
+part bootcuff torus at=@foot_l+0,0.07,0 r=0.048 r2=0.012 color=leather mirror
+# the tail: bushy, fattest in the middle, white at the tip
+part tailbase capsule a=@tail1 b=@tail2 r=0.05 r2=0.09 color=fur bump=wrinkle amp=0.005 freq=30 blend=0.008 bone=tail1
+part tailmid capsule a=@tail2 b=@tail3 r=0.09 r2=0.085 color=fur bump=wrinkle amp=0.005 freq=30 blend=0.03 bone=tail2
+part tailend capsule a=@tail3 b=@tail3_tip r=0.085 r2=0.02 color=fur bump=wrinkle amp=0.005 freq=30 blend=0.03 bone=tail3
+part tailtip capsule a=@tail3+0,0.03,-0.1 b=@tail3_tip r=0.07 r2=0.02 color=white bump=wrinkle amp=0.005 freq=30 blend=0.02 bone=tail3

@@ -1,0 +1,163 @@
+# png: PNG files (RGB or RGBA, 8 bits) with a small DEFLATE compressor: greedy LZ77 matches found
+# through a hash of the next three bytes, coded with the fixed Huffman codes. Rows are filtered with
+# None, Sub or Up, whichever gives the smallest sum of absolute values (the usual guess).
+import zlib
+
+fn t_lbase() -> [Int]:
+  return [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+fn t_lextra() -> [Int]:
+  return [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+fn t_dbase() -> [Int]:
+  return [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+fn t_dextra() -> [Int]:
+  return [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+
+type Bits:
+  out: [Byte]
+  acc: Int
+  n: Int
+
+fn put(var b: Bits, v: Int, n: Int):
+  b.acc = b.acc | (v << b.n)
+  b.n += n
+  while b.n >= 8:
+    b.out.push(byte(b.acc & 255))
+    b.acc = b.acc >> 8
+    b.n -= 8
+
+# a Huffman code goes out most significant bit first
+fn put_rev(var b: Bits, code: Int, n: Int):
+  var r = 0
+  for i in 0..n:
+    r = (r << 1) | ((code >> i) & 1)
+  put(&b, r, n)
+
+fn put_sym(var b: Bits, s: Int):
+  if s < 144: put_rev(&b, 48 + s, 8)
+  elif s < 256: put_rev(&b, 400 + s - 144, 9)
+  elif s < 280: put_rev(&b, s - 256, 7)
+  else: put_rev(&b, 192 + s - 280, 8)
+
+fn deflate(data: [Byte]) -> [Byte]:
+  let lbase = t_lbase()
+  let lextra = t_lextra()
+  let dbase = t_dbase()
+  let dextra = t_dextra()
+  var b = Bits([], 0, 0)
+  b.out.push(0x78)
+  b.out.push(0x01)
+  put(&b, 1, 1)
+  put(&b, 1, 2)
+  var head: [Int] = [-1] * 65536
+  let n = data.len
+  var i = 0
+  while i < n:
+    var best = 0
+    var bdist = 0
+    if i + 3 <= n:
+      let h = ((int(data[i]) << 8 ^ int(data[i + 1]) << 4 ^ int(data[i + 2])) *% 2654435761) & 65535
+      let c = head[h]
+      head[h] = i
+      if c >= 0 and i - c <= 32768:
+        var l = 0
+        let lim = min(258, n - i)
+        while l < lim and data[c + l] == data[i + l]: l += 1
+        if l >= 3:
+          best = l
+          bdist = i - c
+    if best == 0:
+      put_sym(&b, int(data[i]))
+      i += 1
+    else:
+      var lc = 28
+      while lbase[lc] > best: lc -= 1
+      put_sym(&b, 257 + lc)
+      if lextra[lc] > 0: put(&b, best - lbase[lc], lextra[lc])
+      var dc = 29
+      while dbase[dc] > bdist: dc -= 1
+      put_rev(&b, dc, 5)
+      if dextra[dc] > 0: put(&b, bdist - dbase[dc], dextra[dc])
+      # remember a few positions inside the match too
+      var k = i + 1
+      let e = min(i + best, n - 3)
+      while k < e:
+        let h2 = ((int(data[k]) << 8 ^ int(data[k + 1]) << 4 ^ int(data[k + 2])) *% 2654435761) & 65535
+        head[h2] = k
+        k += 1
+      i += best
+  put_sym(&b, 256)
+  if b.n > 0:
+    b.out.push(byte(b.acc & 255))
+    b.acc = 0
+    b.n = 0
+  let ad = zlib.adler32_of(data, data.len)
+  b.out.push(byte((ad >> 24) & 255))
+  b.out.push(byte((ad >> 16) & 255))
+  b.out.push(byte((ad >> 8) & 255))
+  b.out.push(byte(ad & 255))
+  var res: [Byte] = []
+  swap(&res, &b.out)
+  return res
+
+fn be32(var out: [Byte], v: Int):
+  out.push(byte((v >> 24) & 255))
+  out.push(byte((v >> 16) & 255))
+  out.push(byte((v >> 8) & 255))
+  out.push(byte(v & 255))
+
+fn chunk(var out: [Byte], kind: Str, data: [Byte]):
+  be32(&out, data.len)
+  let start = out.len
+  for c in bytes(kind): out.push(c)
+  for c in data: out.push(c)
+  be32(&out, zlib.crc_more(0, out, start, out.len))
+
+# px: w * h * ch bytes, rows top to bottom; ch is 3 (RGB) or 4 (RGBA)
+fn encode(px: [Byte], w: Int, h: Int, ch: Int) -> [Byte]:
+  let stride = w * ch
+  var raw: [Byte] = []
+  raw.reserve(h * (stride + 1))
+  for y in 0..h:
+    let r = y * stride
+    # the sums for None, Sub, Up
+    var s0 = 0
+    var s1 = 0
+    var s2 = 0
+    for x in 0..stride:
+      let v = int(px[r + x])
+      var a = 0
+      if x >= ch: a = int(px[r + x - ch])
+      var u = 0
+      if y > 0: u = int(px[r + x - stride])
+      s0 += min(v, 256 - v)
+      let d1 = (v - a) & 255
+      s1 += min(d1, 256 - d1)
+      let d2 = (v - u) & 255
+      s2 += min(d2, 256 - d2)
+    if s1 <= s0 and s1 <= s2:
+      raw.push(1)
+      for x in 0..stride:
+        var a = 0
+        if x >= ch: a = int(px[r + x - ch])
+        raw.push(byte((int(px[r + x]) - a) & 255))
+    elif s2 < s0:
+      raw.push(2)
+      for x in 0..stride:
+        raw.push(byte((int(px[r + x]) - int(px[r + x - stride])) & 255))
+    else:
+      raw.push(0)
+      for x in 0..stride: raw.push(px[r + x])
+  var out: [Byte] = [137, 80, 78, 71, 13, 10, 26, 10]
+  var hd: [Byte] = []
+  be32(&hd, w)
+  be32(&hd, h)
+  hd.push(8)
+  if ch == 4: hd.push(6)
+  else: hd.push(2)
+  hd.push(0)
+  hd.push(0)
+  hd.push(0)
+  chunk(&out, "IHDR", hd)
+  chunk(&out, "IDAT", deflate(raw))
+  chunk(&out, "IEND", [])
+  return out

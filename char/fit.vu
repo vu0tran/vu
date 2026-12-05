@@ -1,0 +1,192 @@
+# fit: finds a character's params from pictures of it. A picture here is a soft thickness image:
+# for each pixel, how much of the ray through it lies inside the character, with the surface
+# smoothed over a few millimeters. It changes smoothly as the params do (a hard silhouette jumps),
+# so the change of every pixel with each param can be measured by nudging the param, and
+# Levenberg-Marquardt steps all the params at once toward the pictures.
+import model
+from model import V, Model
+
+const SAMPLES = 48       # along each ray
+const W = 40
+const H = 80
+
+type Frame:
+  center: V
+  half: Float            # half the height the pictures cover
+
+fn sigmoid(x: Float) -> Float:
+  return 1.0 / (1.0 + (-x).exp())
+
+# three views: front, side, three quarters; orthographic, rays through the frame's center
+fn render(m: Model, f: Frame, detail: Bool, tau: Float) -> [Float]:
+  var rows: [[Float]] = []
+  for _ in 0..3 * H: rows.push([])
+  par for r in 0..3 * H:
+    let view = r / H
+    let py = r % H
+    var a = 0.0
+    if view == 1: a = 90.0
+    if view == 2: a = 40.0
+    let rad = a * model.PI / 180.0
+    let dirv = V(-rad.sin(), 0.0, -rad.cos())
+    let right = V(rad.cos(), 0.0, -rad.sin())
+    let y = f.center.y + f.half - (float(py) + 0.5) / float(H) * 2.0 * f.half
+    for px in 0..W:
+      let x = (float(px) + 0.5) / float(W) * 2.0 - 1.0
+      let base = model.add(model.add(f.center, model.scale(right, x * f.half * 0.5 * float(W) / float(H) * 2.0)), V(0.0, y - f.center.y, 0.0))
+      var t = 0.0
+      let step = 1.2 / float(SAMPLES)
+      for s in 0..SAMPLES:
+        let q = model.add(base, model.scale(dirv, -0.6 + (float(s) + 0.5) * step))
+        t += sigmoid(-model.sdf(m, q, detail) / tau) * step
+      rows[r].push(t)
+  var out: [Float] = []
+  for row in rows:
+    for v in row: out.push(v)
+  return out
+
+fn picture(text: Str, ps: {Str: Float}, f: Frame, tau: Float) -> [Float]:
+  let m = model.parse(text, ps) else panic("the params don't parse")
+  return render(m, f, false, tau)
+
+fn sq_err(a: [Float], b: [Float]) -> Float:
+  var s = 0.0
+  for i in 0..a.len:
+    let d = a[i] - b[i]
+    s += d * d
+  return s
+
+# solves the n x n system a x = b (Gaussian elimination with partial pivoting)
+fn solve(a0: [Float], b0: [Float], n: Int) -> [Float]:
+  var a: [Float] = []
+  for x in a0: a.push(x)
+  var b: [Float] = []
+  for x in b0: b.push(x)
+  for c in 0..n:
+    var p = c
+    for r in c + 1..n:
+      if abs(a[r * n + c]) > abs(a[p * n + c]): p = r
+    if p != c:
+      for k in 0..n: a.swap(c * n + k, p * n + k)
+      b.swap(c, p)
+    let d = a[c * n + c]
+    if abs(d) < 1.0e-30: continue
+    for r in c + 1..n:
+      let f = a[r * n + c] / d
+      for k in c..n: a[r * n + k] -= f * a[c * n + k]
+      b[r] -= f * b[c]
+  var x: [Float] = [0.0] * n
+  var c = n - 1
+  while c >= 0:
+    var s = b[c]
+    for k in c + 1..n: s -= a[c * n + k] * x[k]
+    let d = a[c * n + c]
+    if abs(d) > 1.0e-30: x[c] = s / d
+    c -= 1
+  return x
+
+type Report:
+  names: [Str]
+  start: [Float]
+  found: [Float]
+  target: [Float]
+  errs: [Float]      # the picture error after each step
+  stages: [Int]      # where each stage's steps end in errs
+  renders: Int
+
+# fits the params named in target (their values in the file are the start)
+# the target's pictures are drawn with the surface detail (bumps) the fit's own pictures leave out,
+# and noise of the given size is added to every pixel, so they never match exactly
+fn fit(text: Str, target: {Str: Float}, steps: Int, noise: Float) -> Report throws:
+  let m0 = model.parse(text, {})?
+  var names: [Str] = []
+  var x: [Float] = []
+  var tv: [Float] = []
+  for k, v in target:
+    if not (k in m0.params): fail "the file has no param '{k}' (declare it with: param {k} VALUE)"
+    names.push(k + "")
+    x.push(m0.params[k])
+    tv.push(v)
+  let n = names.len
+  let mt = model.parse(text, target)?
+  let span = max(mt.hi.y - mt.lo.y, m0.hi.y - m0.lo.y) * 0.62
+  let f = Frame(V(0.0, span, 0.0), span)
+  var rep = Report([], [], [], tv, [], [], 0)
+  for k in names: rep.names.push(k + "")
+  for v in x: rep.start.push(v)
+  # coarse to fine: the surface is first smoothed over 8 cm, so a part far from where the target
+  # has it still pulls toward it; then over 3 cm, 1.2 cm, and 6 mm for the exact fit
+  let taus = [0.08, 0.03, 0.012, 0.006]
+  for tau in taus:
+    var goal = render(mt, f, true, tau)
+    var seed = 12345
+    for i in 0..goal.len:
+      # a sum of four uniform numbers: close to a normal one, with the same size
+      var u = 0.0
+      for _ in 0..4:
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        u += float(seed) / 2147483648.0 - 0.5
+      goal[i] += u * noise * 1.732
+    rep.renders += 1
+    var lam = 0.001
+    var cur = picture(text, params(names, x), f, tau)
+    rep.renders += 1
+    var err = sq_err(cur, goal)
+    for _ in 0..steps:
+      # the change of every pixel with each param, by a nudge of 0.5%
+      var jac: [[Float]] = []
+      for i in 0..n:
+        var xs: [Float] = []
+        for v in x: xs.push(v)
+        let h = max(abs(x[i]) * 0.005, 0.0005)
+        xs[i] += h
+        let p = picture(text, params(names, xs), f, tau)
+        rep.renders += 1
+        var col: [Float] = []
+        for k in 0..p.len: col.push((p[k] - cur[k]) / h)
+        jac.push(col)
+      var jtj: [Float] = [0.0] * (n * n)
+      var jtr: [Float] = [0.0] * n
+      for i in 0..n:
+        for j in 0..n:
+          var s = 0.0
+          for k in 0..cur.len: s += jac[i][k] * jac[j][k]
+          jtj[i * n + j] = s
+        var s = 0.0
+        for k in 0..cur.len: s += jac[i][k] * (goal[k] - cur[k])
+        jtr[i] = s
+      # damp until a step lowers the error (Levenberg-Marquardt)
+      var moved = false
+      for _ in 0..8:
+        var a: [Float] = []
+        for v in jtj: a.push(v)
+        for i in 0..n: a[i * n + i] = a[i * n + i] * (1.0 + lam)
+        let dx = solve(a, jtr, n)
+        var xn: [Float] = []
+        for i in 0..n: xn.push(x[i] + dx[i])
+        let p = picture(text, params(names, xn), f, tau)
+        rep.renders += 1
+        let e = sq_err(p, goal)
+        if e < err:
+          x = xn
+          cur = p
+          lam = max(lam * 0.3, 1.0e-7)
+          moved = true
+          # stop this stage once a step gains less than 0.1%
+          let gain = (err - e) / err
+          err = e
+          if gain < 0.001: moved = false
+          break
+        lam = lam * 10.0
+      rep.errs.push(err)
+      if not moved: break
+    rep.stages.push(rep.errs.len)
+  for v in x: rep.found.push(v)
+  return rep
+
+fn params(names: [Str], x: [Float]) -> {Str: Float}:
+  var ps: {Str: Float} = {}
+  for i in 0..names.len:
+    let k = names[i] + ""
+    ps[k] = x[i]
+  return ps
