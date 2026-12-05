@@ -7628,3 +7628,17 @@ Attack rounds:
    the three code paths that format. Found nothing.
 
 Tests: `tests/targeted/1715` to `1726`, `tests/modules/64_opfn_across`.
+
+**The purity scan once a compile.** A profile of `vuc check vuc.vu` (Instruments, 20 runs) put 7.9% of
+its samples in `pure_one`: the walk over every function that finds what it calls and why it isn't
+pure ran three times a compile, from `autopar_info`, from `pure_why` called by `autopar_info`, and
+from `pure_why` called by `ph_prepare`. Now `pure_scan` walks once and each user reruns only the
+call-graph step (`pure_from`). The generated C is byte for byte the same (the compiler, vlint, vchar,
+the eight examples; `vu check --pure` too).
+
+- `vuc check vuc.vu`: 3.63 G to 3.58 G instructions, 0.414 s to 0.391 s of CPU (median of 21).
+- `vuc check ts/vlint.vu`: 19.03 G to 18.81 G instructions, 2.11 s to 2.01 s.
+- Looked at and left: incremental builds already recompile only the changed part (a one-line edit to
+  vchar's mesher: 0.81 s of CPU against 9.3 s cold; a first measurement that rebuilt everything had
+  another file changed too). The other whole-program walks (`jz_decls`, `len_literals`, `ph_calls`,
+  `fr_from_json`, `thr_walk`) each run once and cost about 2%: merging them is a larger change.

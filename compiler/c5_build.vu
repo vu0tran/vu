@@ -2749,7 +2749,23 @@ fn pure_one(f: Node, held: {Str: Str}, methods: {Str: [Str]}, var callees: [Str]
 # by name), not from free functions, for a caller that follows those through the C, which names the
 # function each call resolved to (memo_why).
 fn pure_why(items: [Node], local: Bool) -> {Str: Str}:
-  var held: {Str: Str} = {}
+  let ps = pure_scan(items)
+  return pure_from(ps, local)
+
+# What pure_why reads from the program, walked once: every function's own reason (before the call
+# graph), the names it calls, and the types holding handles. A compile keeps it (g.pscan) for its
+# three users: autopar_info, ph_prepare and memo_why.
+type PureScan:
+  names: [Str] = []
+  fns: {Str: Int} = {}
+  why0: [Str] = []
+  calls: [[Str]] = []
+  held: {Str: Str} = {}
+  methods: {Str: [Str]} = {}
+  ext: {Str: Bool} = {}
+
+fn pure_scan(items: [Node]) -> PureScan:
+  var ps = PureScan()
   var tdefs: {Str: [Str]} = {}
   for it in items:
     if it.k == "type" or it.k == "enum":
@@ -2761,49 +2777,56 @@ fn pure_why(items: [Node], local: Bool) -> {Str: Str}:
   while changed:
     changed = false
     for tn, ts in tdefs:
-      if tn in held: continue
+      if tn in ps.held: continue
       for t in ts:
-        let b = pure_bad_type(t, held)
+        let b = pure_bad_type(t, ps.held)
         if b != "":
-          held[tn] = b
+          ps.held[tn] = b
           changed = true
           break
-  var ext: {Str: Bool} = {}
-  var methods: {Str: [Str]} = {}
   for it in items:
-    if it.k == "fn" and it.op == "extern": ext[it.name] = true
+    if it.k == "fn" and it.op == "extern": ps.ext[it.name] = true
     if it.k == "impl":
       for m in it.kids:
         if m.k == "fn" and m.kids.len >= 2:
-          if not (m.name in methods): methods[m.name] = []
-          methods[m.name].push(it.ty + "." + m.name)
-  var names: [Str] = []
-  var fns: {Str: Int} = {}
-  var why: [Str] = []
-  var calls: [[Str]] = []
+          if not (m.name in ps.methods): ps.methods[m.name] = []
+          ps.methods[m.name].push(it.ty + "." + m.name)
   for it in items:
     if it.k == "fn" and it.op != "extern" and it.op != "sig" and it.kids.len >= 2 and it.v != "(library)":
       var cs: [Str] = []
-      why.push(pure_one(it, held, methods, &cs))
-      calls.push(cs)
-      fns[it.name] = names.len
-      names.push(it.name + "")
+      ps.why0.push(pure_one(it, ps.held, ps.methods, &cs))
+      ps.calls.push(cs)
+      ps.fns[it.name] = ps.names.len
+      ps.names.push(it.name + "")
     elif it.k == "impl":
       for m in it.kids:
         if m.k != "fn" or m.kids.len < 2: continue
         var cs: [Str] = []
-        why.push(pure_one(m, held, methods, &cs))
-        calls.push(cs)
-        fns[it.ty + "." + m.name] = names.len
-        names.push(it.ty + "." + m.name)
+        ps.why0.push(pure_one(m, ps.held, ps.methods, &cs))
+        ps.calls.push(cs)
+        ps.fns[it.ty + "." + m.name] = ps.names.len
+        ps.names.push(it.ty + "." + m.name)
+  return ps
+
+fn copy_strmap(m: {Str: Str}) -> {Str: Str}:
+  var r: {Str: Str} = {}
+  for k, v in m: r[k] = v + ""
+  return r
+
+# pure_why from a scan: calls to C, then impurity flowing up the call graph
+fn pure_from(ps: PureScan, local: Bool) -> {Str: Str}:
+  let names = ps.names
+  let calls = ps.calls
+  let fns = ps.fns
+  var why = copy_strs(ps.why0)
   for i in 0..names.len:
     if why[i] != "": continue
     for c in calls[i]:
-      if c in ext:
+      if c in ps.ext:
         why[i] = "calls C (" + c + ")"
         break
   # impurity flows up the call graph, to a fixed point
-  changed = true
+  var changed = true
   while changed:
     changed = false
     for i in 0..names.len:
@@ -2831,62 +2854,30 @@ fn pure_why(items: [Node], local: Bool) -> {Str: Str}:
 # is), or aborting only by a panic (which the pool catches: SPEC.md, "Unordered sums"); not one that
 # can reach exit or eprint, whose effect a later pass's panic wouldn't undo.
 fn autopar_info(var g: G, items: [Node]):
-  let pw = pure_why(items, false)
-  var held: {Str: Str} = {}
-  var tdefs: {Str: [Str]} = {}
-  for it in items:
-    if it.k == "type" or it.k == "enum":
-      var ts: [Str] = []
-      for i in 0..it.kids.len: pure_types_of(it.kids[i], &ts)
-      tdefs[it.name] = ts
-  var changed = true
-  while changed:
-    changed = false
-    for tn, ts in tdefs:
-      if tn in held: continue
-      for t in ts:
-        let b = pure_bad_type(t, held)
-        if b != "":
-          held[tn] = b
-          changed = true
-          break
-  var methods: {Str: [Str]} = {}
-  for it in items:
-    if it.k == "impl":
-      for m in it.kids:
-        if m.k == "fn" and m.kids.len >= 2:
-          if not (m.name in methods): methods[m.name] = []
-          methods[m.name].push(it.ty + "." + m.name)
+  g.pscan = pure_scan(items)
+  g.pscan_on = true
+  let pw = pure_from(g.pscan, false)
   var names: [Str] = []
   var idx: {Str: Int} = {}
-  var calls: [[Str]] = []
   var exits: [Bool] = []
+  for i in 0..g.pscan.names.len:
+    let cs = g.pscan.calls[i]
+    idx[g.pscan.names[i]] = names.len
+    names.push(g.pscan.names[i] + "")
+    exits.push("(exit)" in cs or "(eprint)" in cs)
   for it in items:
     if it.k == "fn" and it.op != "extern" and it.op != "sig" and it.kids.len >= 2 and it.v != "(library)":
-      var cs: [Str] = []
-      pure_one(it, held, methods, &cs)
-      idx[it.name] = names.len
-      names.push(it.name + "")
-      exits.push("(exit)" in cs or "(eprint)" in cs)
-      calls.push(cs)
       g.ap_varself[it.name] = it.kids[0].kids.len > 0 and it.kids[0].kids[0].flag
     elif it.k == "impl":
       for m in it.kids:
         if m.k != "fn" or m.kids.len < 2: continue
-        var cs: [Str] = []
-        pure_one(m, held, methods, &cs)
-        let key = it.ty + "." + m.name
-        idx[key] = names.len
-        names.push(key)
-        exits.push("(exit)" in cs or "(eprint)" in cs)
-        calls.push(cs)
-        g.ap_varself[key] = m.kids[0].kids.len > 0 and m.kids[0].kids[0].flag
-  changed = true
+        g.ap_varself[it.ty + "." + m.name] = m.kids[0].kids.len > 0 and m.kids[0].kids[0].flag
+  var changed = true
   while changed:
     changed = false
     for i in 0..names.len:
       if exits[i]: continue
-      for c in calls[i]:
+      for c in g.pscan.calls[i]:
         if c in idx and exits[idx[c]]:
           exits[i] = true
           changed = true
@@ -2898,8 +2889,14 @@ fn autopar_info(var g: G, items: [Node]):
     else: g.ap_fns[names[i]] = w + ""
   for it in items:
     if (it.k == "type" or it.k == "enum") and not (it.name in g.ap_fns): g.ap_fns[it.name] = ""
-  swap(&g.ap_methods, &methods)
-  swap(&g.ap_held, &held)
+  # (the scan's held and methods aren't read again: pure_from needs only its names and calls)
+  var tm: {Str: [Str]} = {}
+  swap(&tm, &g.pscan.methods)
+  swap(&g.ap_methods, &tm)
+  var th: {Str: Str} = {}
+  swap(&th, &g.pscan.held)
+  swap(&g.ap_held, &th)
+  g.pw_false = pw
 
 fn pure_text(items: [Node], files: [Ctx], stdd: Str, verbose: Bool) -> Str:
   let pw = pure_why(items, false)
@@ -2999,7 +2996,9 @@ fn memo_c_effect(body: Str) -> Bool:
 # throw, and its C must call only functions that are pure the same way (the C names the callee each
 # call resolved to, so this also checks what pure_why matched by name).
 fn memo_why(g: G, items: [Node]) -> {Str: Str}:
-  let pw = pure_why(items, true)
+  var pw: {Str: Str} = {}
+  if g.pscan_on: pw = pure_from(g.pscan, true)
+  else: pw = pure_why(items, true)
   var ids: {Str: Int} = {}
   for i in 0..g.sigs.len:
     let nm = c_fn_name(g.sigs[i])

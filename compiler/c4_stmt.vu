@@ -7636,7 +7636,9 @@ fn lix_call(var g: G, e: Node, expect: Str) -> CT:
 
 # Which functions qualify (g.ph_pure), from the program's items
 fn ph_prepare(var g: G, items: [Node]):
-  let pw = pure_why(items, false)
+  var pw: {Str: Str} = {}
+  if g.pscan_on: pw = copy_strmap(g.pw_false)
+  else: pw = pure_why(items, false)
   let ep = ph_eprint(items)
   var picks: [Str] = []
   for name, f in g.fns:

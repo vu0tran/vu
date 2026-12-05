@@ -157,7 +157,10 @@ type G:
   ap_fns: {Str: Str} = {}      # autopar (c4_stmt.vu): why each function can't run in a parallel unordered loop ("" when it can)
   ap_varself: {Str: Bool} = {}  # functions and Type.method whose first parameter is var
   ap_methods: {Str: [Str]} = {} # method name -> every Type.method of that name
-  opfns: {Str: Str} = {}        # operators on types: "add|V|V" (or "neg|V") -> the function
+  opfns: {Str: Str} = {}
+  pscan: PureScan = PureScan()  # the purity scan of the program (pure_scan), made once by autopar_info
+  pscan_on: Bool = false
+  pw_false: {Str: Str} = {}     # pure_from(pscan, false)        # operators on types: "add|V|V" (or "neg|V") -> the function
   ap_held: {Str: Str} = {}      # types holding a handle (pure_bad_type)
   par_auto: Bool = false       # compiling the chunks of an unordered loop or a parallel map: VU_AT_PAR (runtime.c)
   no_at: Bool = false          # compiling code moved out of its function (cold_else): no VU_AT, which names the frame
