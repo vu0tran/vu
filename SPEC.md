@@ -427,6 +427,37 @@ xs.largest(fn(a, b) => a > b)   # generic functions infer from the receiver
   not while it's borrowed, not twice in one call, not inside an index), or moved for `own`.
   A failing method is handled like any failing call (`x.f()?`, `else`, `match`).
 
+## Operators
+
+A program can define `+ - * / %` for its own structs and enums, and `-` alone (negation), with a
+function named by the operator. `v += w` is then `v = v + w`.
+
+```
+type V:
+  x, y, z: Float
+
+fn +(a: V, b: V) -> V: return V(a.x + b.x, a.y + b.y, a.z + b.z)
+fn *(a: V, s: Float) -> V: return V(a.x * s, a.y * s, a.z * s)
+fn *(s: Float, a: V) -> V: return a * s
+fn *(a: V, b: V) -> Float: return a.x * b.x + a.y * b.y + a.z * b.z   # a dot product
+fn -(a: V) -> V: return V(-a.x, -a.y, -a.z)
+
+let p = origin + dir * 2 - -offset     # precedence as for numbers
+vel += gravity * dt
+```
+
+- Which function runs depends on both operands' types, so `V * Float`, `Float * V` and `V * V` are
+  three functions; each pair of types has at most one. A number literal operand is a Float when
+  only a Float parameter fits (`v * 2`, `2 * v`).
+- At least one operand must be a struct or enum: the operators on numbers and Str can't be
+  redefined. `==`, `<` and the rest aren't operators that can be defined.
+- An operator's parameters are borrowed (never `var` or `own`), it returns a value, and it can't
+  fail or have type parameters. It's found by its types in any module the program loads, without importing it by name.
+- `xs[i] += v` on a struct reads the place, then assigns it, so the place can't call a function
+  (`xs[next()] += v` is an error: put the index in a variable).
+- It's an ordinary call: same code as writing `add(a, b)`, and the same rules for moving and
+  borrowing.
+
 ## Errors
 
 A function marked `throws` can stop with an error message instead of returning:
@@ -1378,7 +1409,8 @@ CHANGELOG.md, "Parallel recursion").
 
 `print(s)` prints a string and a newline; `print("x = {x}, e = {e:.9}")` interpolates.
 Format specs follow Python: `{n:8}` width (at most 1000), `{e:.9}` decimals (at most 100),
-`{b:02x}` zero-padded hex. A Float without a precision prints as the shortest text that
+`{b:02x}` zero-padded hex, `{e:.3e}` scientific notation (`1.235e+05`; 6 decimals without `.N`,
+for a Float or an Int). A Float without a precision prints as the shortest text that
 reads back as exactly the same number (`0.1`, `1e+21`, `0.30000000000000004`).
 `write(x)` outputs a Str or `[Byte]` exactly as is; `eprint(s)` prints a Str and a newline
 to standard error. `exit(code)` ends the program at once with that exit code, flushing
@@ -1440,6 +1472,7 @@ s.is_alpha()                # and is_digit, is_space, is_alnum, is_upper, is_low
 ord("é")                   # 233; chr(233) is "é"
 s.find("é")                # the byte index of the first "é" (for s[a..b]), or -1
 s.find("é", 10)            # the first at or after byte 10 (a negative start counts from the end)
+s.rfind("é")               # the byte index of the last "é", or -1 (s.rfind("") is s.len)
 s.count("ab")              # how many times, not overlapping
 s.replace("a", "b")        # every "a" replaced
 if "ab" in s: ...          # whether s contains "ab"

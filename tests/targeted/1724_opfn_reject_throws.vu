@@ -1,0 +1,8 @@
+# attack: an operator that can fail
+# expect: reject an operator can't fail (throws): write a named function and call it
+type V:
+  x: Float
+fn /(a: V, s: Float) -> V throws:
+  if s == 0.0: fail "zero"
+  return V(a.x / s)
+fn main(): print("x")

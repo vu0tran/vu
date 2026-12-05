@@ -1444,6 +1444,11 @@ static void vu_str_cat_fixed(vu_str *s, double v, int prec, int64_t w, bool zero
     else if (zero) vu_str_catf(s, "%0*.*f", (int)w, prec, v);
     else vu_str_catf(s, "%*.*f", (int)w, prec, v);
 }
+/* {v:.Ne}: scientific notation, as Python's format(v, '.Ne') (the same as C's %e) */
+static void vu_str_cat_sci(vu_str *s, double v, int prec, int64_t w, bool zero) {
+    if (zero) vu_str_catf(s, "%0*.*e", (int)w, prec, v);
+    else vu_str_catf(s, "%*.*e", (int)w, prec, v);
+}
 __attribute__((noinline)) static vu_str vu_str_concat(const vu_str *a, const vu_str *b) {
     /* static text (cap 0) plus nothing is the same static text: no copy (s + "" copies a Str) */
     if (b->len == 0 && a->cap == 0) return *a;
@@ -1928,6 +1933,18 @@ static int64_t vu_str_find(const vu_str *s, const vu_str *sub) {
     if (sub->len > s->len) return -1;
     const void *p = vu_memmem(s->data, (size_t)s->len, sub->data, (size_t)sub->len);
     return p ? (int64_t)((const uint8_t *)p - s->data) : -1;
+}
+/* s.rfind(sub): the byte index of the last sub in s, or -1 (sub "" is at s.len), as Python's. */
+static int64_t vu_str_rfind(const vu_str *s, const vu_str *sub) {
+    int64_t m = sub->len;
+    if (m == 0) return s->len;
+    if (m > s->len) return -1;
+    const uint8_t *d = s->data, *t = sub->data;
+    for (int64_t i = s->len - m; i >= 0; i--) {
+        const uint8_t *p = d + i;
+        if (p[0] == t[0] && p[m - 1] == t[m - 1] && memcmp(p, t, (size_t)m) == 0) return i;
+    }
+    return -1;
 }
 /* s.find(sub, start): Python's str.find with a start. */
 static int64_t vu_str_find_from(const vu_str *s, const vu_str *sub, int64_t start) {

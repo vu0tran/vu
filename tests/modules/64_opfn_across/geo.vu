@@ -1,0 +1,6 @@
+type V:
+  x, y: Float
+
+fn +(a: V, b: V) -> V: return V(a.x + b.x, a.y + b.y)
+fn *(a: V, s: Float) -> V: return V(a.x * s, a.y * s)
+fn twice(v: V) -> V: return v + v

@@ -1,0 +1,24 @@
+# attack: s.rfind(sub) at both ends, missing, empty, overlapping, multi-byte; {x:e} and {x:.Ne} with width, zero padding, negatives, zero, nan, inf, an Int, huge and tiny values, in print and in a built string
+# expect: output 7 0 -1 11 3 3 5 | 1.234568e+05 1.23e+05 -1.2e-07 0.000e+00    1.50e+10 -0001.5e+00 nan inf -inf 4.20e+01 1.797693e+308 4.9e-324 1e+00
+fn main():
+  let s = "abcabcxabc!"
+  let a = s.rfind("abc")
+  let b = "abc".rfind("abc")
+  let c = s.rfind("zz")
+  let d = s.rfind("")
+  let e = "aaaaa".rfind("aa")
+  let f = "héé".rfind("é")
+  let g = "xyzxyz".rfind("z")
+  var out = "{a} {b} {c} {d} {e} {f} {g} |"
+  let x = 123456.789
+  let neg = -0.00000012
+  let z = 0.0
+  let big = 15000000000.0
+  let m = -1.5
+  let nan = (0.0 / 0.0)
+  let inf = 1.0e308 * 10.0
+  let n = 42
+  let huge = 1.7976931348623157e308
+  let tiny = 5.0e-324
+  out += " {x:e} {x:.2e} {neg:.1e} {z:.3e} {big:11.2e} {m:011.1e} {nan:.2e} {inf:.1e} {-inf:.1e} {n:.2e} {huge:e} {tiny:.1e} {1.0:.0e}"
+  print(out)

@@ -1,0 +1,48 @@
+# attack: an operator on an enum, an operator used inside a generic function's instance, a sum over a big list (the unordered-sum and parallel rewrites must not treat it as numbers), and a par for writing struct results
+# expect: output 7 cents | 3.5 eur | 12 15 | 500500 1001000 | 30 60
+type Money:
+  Cents(n: Int)
+  Euros(e: Float)
+
+fn +(a: Money, b: Money) -> Money:
+  match a:
+    Cents(x):
+      match b:
+        Cents(y): return Cents(x + y)
+        Euros(e): return Euros(float(x) / 100.0 + e)
+    Euros(x):
+      match b:
+        Cents(y): return Euros(x + float(y) / 100.0)
+        Euros(e): return Euros(x + e)
+
+fn show(m: Money) -> Str:
+  match m:
+    Cents(x): return "{x} cents"
+    Euros(e): return "{e} eur"
+
+type P:
+  a, b: Int
+
+fn +(x: P, y: P) -> P: return P(x.a + y.a, x.b + y.b)
+
+fn total[T](xs: [T], zero: T) -> T:
+  var s = zero
+  for x in xs: s = s + x
+  return s
+
+fn main():
+  var out = show(Cents(3) + Cents(4))
+  out += " | " + show(Euros(1.5) + Cents(200))
+  let t = total([P(1, 2), P(4, 5), P(7, 8)], P(0, 0))
+  out += " | {t.a} {t.b}"
+  var ps: [P] = []
+  for i in 1..1001: ps.push(P(i, 2 * i))
+  var acc = P(0, 0)
+  for p in ps: acc += p
+  out += " | {acc.a} {acc.b}"
+  var rs: [P] = [P(0, 0)] * 4
+  par for i in 0..4: rs[i] = P(i, i) + P(i * 4, i * 9)
+  var r = P(0, 0)
+  for x in rs: r = r + x
+  out += " | {r.a} {r.b}"
+  print(out)

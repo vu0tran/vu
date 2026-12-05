@@ -1,0 +1,7 @@
+# attack: the same operator twice for the same types
+# expect: reject '+' is already defined for V and V (line 5)
+type V:
+  x, y: Float
+fn +(a: V, b: V) -> V: return V(a.x + b.x, a.y + b.y)
+fn +(a: V, b: V) -> V: return a
+fn main(): print("x")

@@ -237,6 +237,41 @@ fn static_type(var g: G, e: Node) -> Str:
     g.scache[e.id] = t
   return g.scache[e.id] + ""
 
+# the static type of an arithmetic expression when the program defines operators: the operator
+# function's result when one operand is a struct or enum, "" when that's not known
+fn op_static(var g: G, e: Node) -> Str:
+  var tys: [Str] = []
+  var user = false
+  var unknown = false
+  for kid in e.kids:
+    let t = static_type(&g, kid)
+    if t == "": unknown = true
+    elif tkind(g, t) == "struct" or tkind(g, t) == "enum": user = true
+    tys.push(t)
+  if not user:
+    # the same as without operators (below in static_type_uncached)
+    if e.k == "un": return tys[0]
+    if e.op == "*" and e.kids[0].k == "list": return ""
+    if is_lit(e.kids[0]):
+      var rt = "Int"
+      if not is_lit(e.kids[1]): rt = tys[1]
+      if rt == "": return ""
+      if rt == "Float" or rt == "Byte": return rt
+      return "Int"
+    return tys[0]
+  if unknown: return ""
+  var word = op_word(e.op)
+  if e.k == "un": word = "neg"
+  var key = word
+  for t in tys: key += "|" + t
+  if key in g.opfns: return g.fns[g.opfns[key]].ret + ""
+  var fkey = word
+  for i in 0..tys.len:
+    if tys[i] == "Int" and is_lit(e.kids[i]): fkey += "|Float"
+    else: fkey += "|" + tys[i]
+  if fkey in g.opfns: return g.fns[g.opfns[fkey]].ret + ""
+  return ""
+
 fn static_type_uncached(var g: G, e: Node) -> Str:
   let k = e.k
   if k == "int": return "Int"
@@ -260,7 +295,9 @@ fn static_type_uncached(var g: G, e: Node) -> Str:
     return st
   if k == "un":
     if e.op == "not": return "Bool"
+    if g.opfns.len > 0: return op_static(&g, e)
     return static_type(&g, e.kids[0])
+  if k == "bin" and g.opfns.len > 0 and op_word(e.op) != "": return op_static(&g, e)
   if k == "bin":
     let op = e.op
     if op == "and" or op == "or" or op == "==" or op == "!=" or op == "<" or op == ">" or op == "<=" or op == ">=" or op == "in": return "Bool"
@@ -665,6 +702,11 @@ fn str_op(var g: G, e: Node) -> CT:
   return bw_end(&g, e.kids[0], bl, inner.code, inner.ty)
 
 fn g_un(var g: G, e: Node, expect: Str) -> CT:
+  if e.op == "-" and g.opfns.len > 0:
+    let f = op_fn(&g, e)
+    if f != "":
+      let call = op_call(&g, e, f)
+      return g_call(&g, call, expect)
   if e.op == "-":
     var ex = ""
     if expect == "Int" or expect == "Float": ex = expect + ""
@@ -754,6 +796,53 @@ fn byte_op(op: Str) -> Str:
   if op == ">>": return "vu_bshr"
   return ""
 
+# The operator function a + b (or -a) calls, when one operand is a struct or enum with one defined
+# (fn +(a: V, b: V) -> V), or "". A number literal operand matches an Int or a Float parameter.
+fn op_fn(var g: G, e: Node) -> Str:
+  var tys: [Str] = []
+  var lits: [Bool] = []
+  var user = false
+  for kid in e.kids:
+    let t = probe_type(&g, kid)
+    let k = tkind(g, t)
+    if k == "struct" or k == "enum": user = true
+    tys.push(t)
+    lits.push(kid.k == "int" or (kid.k == "un" and kid.op == "-" and kid.kids[0].k == "int"))
+  if not user: return ""
+  var word = op_word(e.op)
+  if e.k == "un": word = "neg"
+  var key = word
+  for t in tys: key += "|" + t
+  if key in g.opfns: return g.opfns[key] + ""
+  # 2 * v with fn *(s: Float, v: V): an Int literal is a Float where a Float is wanted
+  var fkey = word
+  for i in 0..tys.len:
+    if lits[i] and tys[i] == "Int": fkey += "|Float"
+    else: fkey += "|" + tys[i]
+  if fkey in g.opfns: return g.opfns[fkey] + ""
+  var shown: [Str] = []
+  for t in tys: shown.push(tn(t))
+  var sym = e.op + ""
+  var what = "'" + sym + "' isn't defined for " + " and ".join(shown)
+  err(g, e.line, what + ": define it with fn " + sym + "(" + op_params(shown) + ") -> T")
+  return ""
+
+fn op_params(tys: [Str]) -> Str:
+  if tys.len == 1: return "a: " + tys[0]
+  return "a: " + tys[0] + ", b: " + tys[1]
+
+# the call f(a, b) (or f(a)) for the operator expression e
+fn op_call(var g: G, e: Node, f: Str) -> Node:
+  var c = synth_node(&g, "call", e.line)
+  var fnode = synth_node(&g, "name", e.line)
+  fnode.name = f + ""
+  c.kids.push(fnode)
+  for kid in e.kids:
+    var an = synth_node(&g, "arg", e.line)
+    an.kids.push(copy_node(kid))
+    c.kids.push(an)
+  return c
+
 fn g_bin(var g: G, e: Node, expect: Str) -> CT:
   let op = e.op
   if op == "and" or op == "or":
@@ -822,6 +911,11 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     let kb = key_begin(&g, e.kids[0], key)
     let inner = bw_end(&g, e.kids[0], kb, mfn(g, "mhas", bm.ty, e.kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ")", "Bool")
     return bw_end(&g, e.kids[1], bm, inner.code, inner.ty)
+  if g.opfns.len > 0 and op_word(op) != "":
+    let f = op_fn(&g, e)
+    if f != "":
+      let call = op_call(&g, e, f)
+      return g_call(&g, call, expect)
   if op == "+" or op == "==" or op == "!=" or op == "<" or op == ">" or op == "<=" or op == ">=":
     if probe_type(&g, e.kids[0]) == "Str": return str_op(&g, e)
   let o = operands(&g, e.kids[0], e.kids[1], expect)

@@ -1,0 +1,31 @@
+# attack: operators on an owning struct through list elements (+=), an optional binding, a closure with unary minus, a loop accumulator, a borrow then a move, a chain of temporaries
+# expect: output 11 15 14 4 26 26 3
+type S:
+  xs: [Int]
+fn +(a: S, b: S) -> S:
+  var o: [Int] = []
+  for x in a.xs: o.push(x)
+  for x in b.xs: o.push(x)
+  return S(o)
+fn -(a: S) -> S: return S([a.xs.len])
+type W:
+  s: S
+  tag: Int
+fn total(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs: t += x
+  return t
+fn main():
+  var ws = [W(S([1]), 1), W(S([2, 3]), 2)]
+  for i in 0..ws.len: ws[i].s += S([10])
+  var opt: S? = S([7])
+  var r = S([])
+  if o = opt: r = r + o + o
+  let f = fn(a: S, b: S) -> S => a + -b
+  let g = f(S([1, 2]), S([3]))
+  var acc = S([])
+  for w in ws: acc = acc + w.s
+  let keep = acc + S([])
+  let again = acc
+  let three = S([1]) + S([2]) + S([3])
+  print("{total(ws[0].s.xs)} {total(ws[1].s.xs)} {total(r.xs)} {total(g.xs)} {total(keep.xs)} {total(again.xs)} {three.xs.len}")

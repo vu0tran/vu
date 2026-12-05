@@ -1378,7 +1378,7 @@ fn plus_text(e: Node) -> Bool:
 
 # (the built-in methods of lists, strings and maps that borrow the value they're called on)
 fn spare_builtin(m: Str) -> Bool:
-  return has_str(["push", "pop", "truncate", "reserve", "sort", "swap", "copy_within", "sift_up", "sift_down", "read_le", "read_be", "get", "remove", "split", "join", "strip", "lstrip", "rstrip", "startswith", "endswith", "upper", "lower", "find", "count", "replace", "chars", "codes", "char_count", "is_utf8", "hex"], m)
+  return has_str(["push", "pop", "truncate", "reserve", "sort", "swap", "copy_within", "sift_up", "sift_down", "read_le", "read_be", "get", "remove", "split", "join", "strip", "lstrip", "rstrip", "startswith", "endswith", "upper", "lower", "find", "rfind", "count", "replace", "chars", "codes", "char_count", "is_utf8", "hex"], m)
 
 # Does e use name only where it's borrowed (ok: e itself is in such a place)? A use that could keep
 # the value (move it) answers false.
@@ -1398,7 +1398,7 @@ fn spare_uses(g: G, e: Node, name: Str, ok: Bool) -> Bool:
     let c = e.kids[0]
     var borrow = false
     if c.k == "name" and (c.name == "print" or c.name == "eprint"): borrow = true
-    if c.k == "field" and (c.name == "startswith" or c.name == "endswith" or c.name == "find" or c.name == "contains" or c.name == "count" or c.name == "split" or c.name == "replace"): borrow = true
+    if c.k == "field" and (c.name == "startswith" or c.name == "endswith" or c.name == "find" or c.name == "rfind" or c.name == "contains" or c.name == "count" or c.name == "split" or c.name == "replace"): borrow = true
     if c.k == "field" and c.name == "take_str" and mentions(c, name): return false
     if c.k == "field" and c.kids[0].k == "name" and c.kids[0].name == name and not spare_builtin(c.name):
       # (xs.f() with f a function of the program: unless it's found here and borrows its first
@@ -1813,6 +1813,13 @@ fn s_exprstmt(var g: G, n: Node) -> Bool:
     emit(&g, "{{ " + ct(g, t) + " " + tv + " = " + code + "; " + drop_code(g, t, tv) + " }}")
   return diverging_call(e)
 
+# whether e calls anything (v += w on a struct reads its place twice)
+fn calls_any(e: Node) -> Bool:
+  if e.k == "call": return true
+  for k in e.kids:
+    if calls_any(k): return true
+  return false
+
 # A chain name + a + b ... without its leftmost operand when that's the name (a + b ...), else a node
 # whose k is ""
 fn drop_leftmost(e: Node, name: Str) -> Node:
@@ -1830,6 +1837,20 @@ fn drop_leftmost(e: Node, name: Str) -> Node:
 fn s_assign(var g: G, n: Node) -> Bool:
   let target = n.kids[0]
   let rhs = n.kids[1]
+  if g.opfns.len > 0 and n.op.len == 2 and op_word(n.op[0..1]) != "":
+    # v += w on a struct or enum with fn +: v = v + w (the place is read, then written)
+    let tt = probe_type(&g, target)
+    let tk = tkind(g, tt)
+    if tk == "struct" or tk == "enum":
+      if calls_any(target): err(g, n.line, "'" + n.op + "' on " + tn(tt) + " reads its target and then assigns it, so the target can't call anything; put the index in a variable first")
+      var b = synth_node(&g, "bin", n.line)
+      b.op = n.op[0..1]
+      b.kids.push(copy_node(target))
+      b.kids.push(copy_node(rhs))
+      var m = copy_node(n)
+      m.op = "="
+      m.kids[1] = b
+      return s_assign(&g, m)
   if n.op == "=" and target.k == "name" and g.stack_vars.len > 0 and (rhs.k == "list" or rhs.k == "call"):
     let sv = lookup(g, target.name)
     if sv >= 0 and sv in g.stack_vars and stack_count(g, rhs) > 0: return stack_assign(&g, n, sv)

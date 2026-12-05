@@ -1,0 +1,8 @@
+# attack: an operator that would change its operand
+# expect: reject an operator's parameters are read as they are, never 'var' or 'own'
+type V:
+  x: Float
+fn -(var a: V, b: V) -> V:
+  a.x -= b.x
+  return V(a.x)
+fn main(): print("x")

@@ -1,0 +1,36 @@
+# attack: operators on structs that own memory (a list and a Str): operands are borrowed, the old value is freed on reassignment, results move; no leaks under LSan
+# expect: output [1, 2, 3, 4] ab | [1, 2, 3, 4, 1, 2, 3, 4] abab | 4 | [1, 2] a
+type Seq:
+  xs: [Int]
+  tag: Str
+
+fn +(a: Seq, b: Seq) -> Seq:
+  var out: [Int] = []
+  for x in a.xs: out.push(x)
+  for x in b.xs: out.push(x)
+  return Seq(out, a.tag + b.tag)
+
+fn *(a: Seq, n: Int) -> Seq:
+  var r = Seq([], "")
+  for _ in 0..n: r = r + a
+  return r
+
+fn -(a: Seq) -> Seq: return Seq([a.xs[0], a.xs[1]], a.tag[0..1])
+
+fn show(xs: [Int]) -> Str:
+  var parts: [Str] = []
+  for x in xs: parts.push("{x}")
+  return "[" + ", ".join(parts) + "]"
+
+fn main():
+  let a = Seq([1, 2], "a")
+  let b = Seq([3, 4], "b")
+  var s = a + b
+  var out = show(s.xs) + " {s.tag}"
+  s += s
+  out += " | " + show(s.xs) + " {s.tag}"
+  let t = (a + b) * 2
+  out += " | {t.xs[3]}"
+  let u = -(a * 1)
+  out += " | " + show(u.xs) + " {u.tag}"
+  print(out)

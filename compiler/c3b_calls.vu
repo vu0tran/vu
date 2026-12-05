@@ -1188,7 +1188,7 @@ fn fmt_parts(var g: G, e: Node, name: Str) -> Fmt:
     var cty = "const char *"
     if last == 'd': cty = "long long"
     elif last == 'x': cty = "unsigned long long"
-    elif last == 'f' or last == 'g': cty = "double"
+    elif last == 'f' or last == 'g' or last == 'e': cty = "double"
     var c = fo.ty + ""
     if hoist:
       let tv = tmp(&g)
@@ -1203,6 +1203,12 @@ fn fmt_one(var g: G, x: Node, spec: Node) -> CT:
   let width = spec.name2
   let r = gen(&g, x, "")
   let t = r.ty
+  if spec.op == "e":
+    # scientific notation, as Python's 'e': 1.235e+05 (6 decimals unless given)
+    if not is_integer(t) and t != "Float": err(g, x.line, "':e' (scientific notation) applies to numbers, not " + tn(t))
+    var p = spec.prec
+    if p == -1: p = 6
+    return CT("%" + zero + width + ".{p}e", "vu_nan_plain((double)(" + r.code + "))")
   if not is_integer(t) and spec.op != "": err(g, x.line, "':x' (hexadecimal) only applies to Int and Byte values")
   if is_integer(t):
     if spec.prec != -1: err(g, x.line, "precision (:.N) only applies to Float values")
@@ -1228,6 +1234,7 @@ fn fmt_cat(tv: Str, spec: Str, val: Str) -> Str:
   var w = spec[ws..i]
   if w == "": w = "0"
   if kind == 'f': return "vu_str_cat_fixed(&" + tv + ", " + val + ", " + spec[i + 1..spec.len - 1] + ", " + w + ", " + zero + ");"
+  if kind == 'e': return "vu_str_cat_sci(&" + tv + ", " + val + ", " + spec[i + 1..spec.len - 1] + ", " + w + ", " + zero + ");"
   if kind == 'x': return "vu_str_cat_hexw(&" + tv + ", " + val + ", " + w + ", " + zero + ");"
   if kind == 's': return "vu_str_cat_padded(&" + tv + ", " + val + ", " + w + ");"
   if spec == "%lld": return "vu_str_cat_int(&" + tv + ", " + val + ");"
@@ -1835,14 +1842,14 @@ fn float_method(var g: G, e: Node) -> CT:
 
 # Methods that read a Str as text: case, characters, searching.
 fn is_text_method(n: Str) -> Bool:
-  return n == "upper" or n == "lower" or n == "chars" or n == "codes" or n == "char_count" or n == "is_utf8" or n == "find" or n == "count" or n == "replace" or n == "hex" or n == "normalize" or is_class_method(n)
+  return n == "upper" or n == "lower" or n == "chars" or n == "codes" or n == "char_count" or n == "is_utf8" or n == "find" or n == "rfind" or n == "count" or n == "replace" or n == "hex" or n == "normalize" or is_class_method(n)
 
 fn text_method(var g: G, e: Node) -> CT:
   let name = e.kids[0].name
   if any_named(e): err(g, e.line, "." + name + "() takes positional arguments")
   let na = nargs_of(e)
   var want = 0
-  if name == "find" or name == "count" or name == "normalize": want = 1
+  if name == "find" or name == "rfind" or name == "count" or name == "normalize": want = 1
   if name == "replace": want = 2
   if name == "find" and na == 2: return find_from(&g, e)
   if na != want:
@@ -1853,7 +1860,7 @@ fn text_method(var g: G, e: Node) -> CT:
     err(g, e.line, "s.replace(old, new) takes two Str values")
   let recv = e.kids[0].kids[0]
   let tm = e.kids[0].name
-  if tm == "find" or tm == "count" or tm == "is_alpha" or tm == "is_digit" or tm == "is_space" or tm == "is_alnum" or tm == "is_upper" or tm == "is_lower" or tm == "is_decimal" or tm == "char_count" or tm == "is_utf8": slice_view_ok(&g, recv, e)
+  if tm == "find" or tm == "rfind" or tm == "count" or tm == "is_alpha" or tm == "is_digit" or tm == "is_space" or tm == "is_alnum" or tm == "is_upper" or tm == "is_lower" or tm == "is_decimal" or tm == "char_count" or tm == "is_utf8": slice_view_ok(&g, recv, e)
   let b = bw_begin(&g, recv, "")
   if b.ty != "Str": err(g, e.line, "." + name + "() is a Str method; this is " + tn(b.ty))
   let rc = b.code
@@ -2592,7 +2599,7 @@ fn jz_call(g: G, n: Node, var st: Jz):
     if rt != "":
       # a method of a tainted value: Str's that only look at it, or any method of a value with no Str
       let m = f.name
-      let looks = rt == "Str" and (m == "find" or m == "startswith" or m == "endswith" or m == "count" or m == "char_count" or m == "is_utf8")
+      let looks = rt == "Str" and (m == "find" or m == "rfind" or m == "startswith" or m == "endswith" or m == "count" or m == "char_count" or m == "is_utf8")
       if not looks and jz_strs(g, rt):
         st.ok = false
         return

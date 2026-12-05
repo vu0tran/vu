@@ -157,6 +157,7 @@ type G:
   ap_fns: {Str: Str} = {}      # autopar (c4_stmt.vu): why each function can't run in a parallel unordered loop ("" when it can)
   ap_varself: {Str: Bool} = {}  # functions and Type.method whose first parameter is var
   ap_methods: {Str: [Str]} = {} # method name -> every Type.method of that name
+  opfns: {Str: Str} = {}        # operators on types: "add|V|V" (or "neg|V") -> the function
   ap_held: {Str: Str} = {}      # types holding a handle (pure_bad_type)
   par_auto: Bool = false       # compiling the chunks of an unordered loop or a parallel map: VU_AT_PAR (runtime.c)
   no_at: Bool = false          # compiling code moved out of its function (cold_else): no VU_AT, which names the frame
@@ -1118,6 +1119,7 @@ fn collect(var g: G, items: [Node]):
     if items[idx].k == "fn" and items[idx].names.len > 0:
       if items[idx].name == "main": err(g, items[idx].line, "main can't have type parameters")
       if items[idx].op == "export": err(g, items[idx].line, "an exported function can't have type parameters (C needs one signature)")
+      if op_mark(items[idx].name) >= 0: err(g, items[idx].line, "an operator can't have type parameters yet: define it for each type (fn +(a: Box[Int], b: Box[Int]) -> Box[Int])")
       g.gfn_nodes[items[idx].name] = copy_node(items[idx])
     elif items[idx].k == "fn":
       let sig = fn_sig(&g, items[idx], items[idx].name)
@@ -1128,11 +1130,46 @@ fn collect(var g: G, items: [Node]):
         for pa in params:
           if tkind(g, pa.ty) != "cap" or pa.is_var or pa.is_own:
             err(g, pa.line, "main's parameters can only be capabilities, like 'fs: Fs' (read command-line numbers with arg(i, default))")
+      if op_mark(items[idx].name) >= 0: collect_op(&g, items[idx], params, ret)
       g.fns[items[idx].name] = FnInfo(params, ret, items[idx].flag, items[idx].line, idx)
   if not ("main" in g.fns): err(g, 1, "no 'fn main():' found")
   var q: [Str] = []
   for name, fi in g.fns: q.push(name + "")
   g.fn_queue = q
+
+# fn +(a: V, b: V) -> V: checks an operator function and files it under its operator and types
+fn collect_op(var g: G, it: Node, params: [Param], ret: Str):
+  let rest = it.name[op_mark(it.name) + 6..it.name.len]
+  var word = rest[0..find_byte(rest, '_', 0)]
+  let sym = op_sym(word)
+  if params.len == 1 and word == "sub": word = "neg"
+  if params.len < 1 or params.len > 2 or (params.len == 1 and word != "neg"):
+    var also = ""
+    if word == "sub": also = ", or one for negation (fn -(a: V))"
+    err(g, it.line, "fn " + sym + " takes two parameters (the left and right operands)" + also)
+    return
+  if it.op == "export": err(g, it.line, "an operator can't be exported to C; give a named function the same body")
+  if it.flag: err(g, it.line, "an operator can't fail (throws): write a named function and call it")
+  if ret == "~void": err(g, it.line, "an operator returns a value: fn " + sym + "(...) -> T")
+  var user = false
+  for pa in params:
+    if pa.is_var or pa.is_own: err(g, pa.line, "an operator's parameters are read as they are, never 'var' or 'own'")
+    let k = tkind(g, pa.ty)
+    if k == "struct" or k == "enum": user = true
+  if not user:
+    err(g, it.line, "an operator needs a struct or enum among its operands: '" + sym + "' on " + " and ".join(param_tys(params)) + " is the built-in one")
+    return
+  var key = word
+  for pa in params: key += "|" + pa.ty
+  if key in g.opfns:
+    err(g, it.line, "'" + sym + "' is already defined for " + " and ".join(param_tys(params)) + " (line {lnum(g.fns[g.opfns[key]].line)})")
+    return
+  g.opfns[key] = it.name + ""
+
+fn param_tys(params: [Param]) -> [Str]:
+  var out: [Str] = []
+  for pa in params: out.push(tn(pa.ty))
+  return out
 
 # An interface's functions: the first parameter of each is the value it works on (s: Self, or var s: Self
 # to change it); Self appears nowhere else, so a call through an interface value needs nothing but it.

@@ -7593,3 +7593,38 @@ fix hid small parts inside others; a rotated part's bounds were computed wrong. 
 now compares the culled distance with the full one at 200,000 random points per character
 (largest difference about 1e-16). Godot's headless import crashes on embedded textures unless
 they're loaded uncompressed (its own textured glTF files crash too).
+
+## Operators on your own types, `s.rfind`, `{x:e}` (branch vu-ergonomics)
+
+Writing the character pipeline (`char/`) in Vu showed where the language got in the way: 3D math
+read as `model.add(model.add(c, model.scale(r, x)), V(0.0, y, 0.0))`, and two small gaps needed
+workarounds. Measured on an Apple M1 Max.
+
+- **Operators:** `fn +(a: V, b: V) -> V` defines `+` for V (also `- * / %`, and `fn -(a: V)` for
+  negation); `v += w` becomes `v = v + w`. The function is chosen by both operands' types (`V * Float`,
+  `Float * V` and `V * V` are three functions), and a number literal fits a Float parameter. The
+  checker turns `a + b` into the call, so moving, borrowing and error messages work as for calls.
+  Operators are restricted: at least one struct or enum operand, borrowed parameters, a return value,
+  no `throws`, no type parameters (yet), no `==`/`<`.
+  - Cost: none when a program defines no operators (the checker only looks when it has some):
+    `vuc check vuc.vu` 3.63 G instructions before and after. At run time an operator is the same code
+    as a named call: a 200-million-step vector loop is 1.413 G instructions either way (0.19 s).
+- **`s.rfind(sub)`:** the byte index of the last `sub`, or -1, as Python's (`""` gives `s.len`).
+- **`{x:e}`, `{x:.3e}`:** scientific notation with width and zero padding, for Floats and Ints,
+  the same text as Python's `format(x, '.3e')` (checked on nan, ±inf, 0, the largest and the smallest
+  subnormal Float), in strings, `print` and `s += "..."`.
+
+Attack rounds:
+
+1. Operators on vectors, structs that own a list and a Str, enums, a generic function's instance, a
+   1000-element sum, `par for`, modules, 14 misuses. Found three: `s += s` on an owning struct was
+   refused (the check that `xs[f()] += v` doesn't call anything treated reading a variable as an
+   effect; it now looks for calls); `vu fmt` wrote `fn + (`; a generic operator `fn +[T]` was accepted
+   and silently never used (now an error).
+2. `+=` on list elements' fields, an operand from `if o = opt`, a closure using unary minus, a loop
+   accumulator, borrow then move, a chain of temporaries; `leaks` on macOS (ASan there has no leak
+   checker) reports 0 bytes for the owning tests. Found nothing.
+3. `rfind` and `:e` against Python (both ends, overlaps, multi-byte, empty; nan, inf, padding), and
+   the three code paths that format. Found nothing.
+
+Tests: `tests/targeted/1715` to `1726`, `tests/modules/64_opfn_across`.
