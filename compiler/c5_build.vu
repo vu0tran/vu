@@ -1398,11 +1398,14 @@ fn fj_split_b(var b: Node, name: Str, var nid: Int):
       elif st.k == "let" and st.kids.len == 1: e = copy_node(st.kids[0])
       var ca = blank_node()
       var cb = blank_node()
+      var mid = blank_node()
       let an = "fj__a{nid + 1}"
       let bn = "fj__b{nid + 1}"
-      if (st.k == "return" or st.k == "let") and fj_split_spot(&e, name, an, bn, &ca, &cb, &nid):
+      let ln = "fj__l{nid + 1}"
+      if (st.k == "return" or st.k == "let") and fj_split_spot(&e, name, an, bn, ln, &ca, &cb, &mid, &nid):
         nid += 1
         out.push(fj_split_let(an, ca, st.line, &nid))
+        if mid.k != "": out.push(fj_split_let(ln, mid, st.line, &nid))
         out.push(fj_split_let(bn, cb, st.line, &nid))
         var ns = copy_node(st)
         ns.kids = [e]
@@ -1412,35 +1415,74 @@ fn fj_split_b(var b: Node, name: Str, var nid: Int):
   for j in 0..b.kids.len: fj_split_b(&b.kids[j], name, &nid)
 
 # The first thing e computes, if it is two calls of name combined (by an operator that computes both
-# sides, or as the only arguments of another function): those two calls, taken out into ca and cb and
-# replaced by the names an and bn. Walks down the left operand and the first argument only, so the
-# calls stay the first things computed.
-fn fj_split_spot(var e: Node, name: Str, an: Str, bn: Str, var ca: Node, var cb: Node, var nid: Int) -> Bool:
-  if e.k == "bin" and e.kids.len == 2 and e.op != "and" and e.op != "or" and e.op != "else":
-    if fj_split_call(e.kids[0], name) and fj_split_call(e.kids[1], name):
-      ca = copy_node(e.kids[0])
-      cb = copy_node(e.kids[1])
-      nid += 1
-      e.kids[0] = Node("name", e.line, nid, an + "", "", "", "", "", "", 0, 0, false, false, false, false, false, [], [])
-      nid += 1
-      e.kids[1] = Node("name", e.line, nid, bn + "", "", "", "", "", "", 0, 0, false, false, false, false, false, [], [])
-      nid += 1
-      return true
-    return fj_split_spot(&e.kids[0], name, an, bn, &ca, &cb, &nid)
+# sides, or as another function's first two arguments): those two calls, taken out into ca and cb and
+# replaced by the names an and bn. Each must be the first thing its side computes (fj_spine: down the
+# left operand and the first argument); what the first side computes after its call (`f(a) * 7` in
+# `f(a) * 7 + f(b)`) goes into mid, a let named ln between the two calls, so everything is still
+# computed in the order written.
+fn fj_split_spot(var e: Node, name: Str, an: Str, bn: Str, ln: Str, var ca: Node, var cb: Node, var mid: Node, var nid: Int) -> Bool:
+  var li = -1
+  var ri = -1
+  if e.k == "bin" and e.kids.len == 2 and e.op != "and" and e.op != "or":
+    li = 0
+    ri = 1
+  elif e.k == "call" and e.kids.len >= 3 and e.kids[0].k == "name" and e.kids[0].name != name:
+    for j in 1..e.kids.len:
+      if e.kids[j].k != "arg" or e.kids[j].name != "" or e.kids[j].flag or e.kids[j].kids.len != 1: return false
+    li = 1
+    ri = 2
+  else: return false
+  # (a pair further in, on the first side, first: the first thing computed)
+  if li == 0:
+    if fj_split_spot(&e.kids[0], name, an, bn, ln, &ca, &cb, &mid, &nid): return true
+  elif fj_split_spot(&e.kids[1].kids[0], name, an, bn, ln, &ca, &cb, &mid, &nid): return true
+  var l = copy_node(e.kids[0]) if li == 0 else copy_node(e.kids[1].kids[0])
+  var r = copy_node(e.kids[1]) if li == 0 else copy_node(e.kids[2].kids[0])
+  if not fj_spine(l, name) or not fj_spine(r, name): return false
+  fj_spine_take(&l, name, an, &ca, &nid)
+  fj_spine_take(&r, name, bn, &cb, &nid)
+  if l.k != "name":
+    # (mid runs while the second call may be running on another thread: it mustn't change anything
+    # that call reads, so no & arguments, methods or lambdas)
+    if not fj_mid_ok(l): return false
+    mid = l
+    nid += 1
+    l = Node("name", e.line, nid, ln + "", "", "", "", "", "", 0, 0, false, false, false, false, false, [], [])
+    nid += 1
+  if li == 0:
+    e.kids[0] = l
+    e.kids[1] = r
+  else:
+    e.kids[1].kids[0] = l
+    e.kids[2].kids[0] = r
+  return true
+
+# The first thing e computes is a call of name (fj_split_call), down its left operands and first arguments
+fn fj_spine(e: Node, name: Str) -> Bool:
+  if fj_split_call(e, name): return true
+  if e.k == "bin" and e.kids.len == 2 and e.op != "and" and e.op != "or": return fj_spine(e.kids[0], name)
   if e.k == "call" and e.kids.len >= 2 and e.kids[0].k == "name" and e.kids[0].name != name:
     for j in 1..e.kids.len:
       if e.kids[j].k != "arg" or e.kids[j].name != "" or e.kids[j].flag or e.kids[j].kids.len != 1: return false
-    if e.kids.len == 3 and fj_split_call(e.kids[1].kids[0], name) and fj_split_call(e.kids[2].kids[0], name):
-      ca = copy_node(e.kids[1].kids[0])
-      cb = copy_node(e.kids[2].kids[0])
-      nid += 1
-      e.kids[1].kids[0] = Node("name", e.line, nid, an + "", "", "", "", "", "", 0, 0, false, false, false, false, false, [], [])
-      nid += 1
-      e.kids[2].kids[0] = Node("name", e.line, nid, bn + "", "", "", "", "", "", 0, 0, false, false, false, false, false, [], [])
-      nid += 1
-      return true
-    return fj_split_spot(&e.kids[1].kids[0], name, an, bn, &ca, &cb, &nid)
+    return fj_spine(e.kids[1].kids[0], name)
   return false
+
+# fj_spine's call taken out into c and replaced by the name nm
+fn fj_spine_take(var e: Node, name: Str, nm: Str, var c: Node, var nid: Int):
+  if fj_split_call(e, name):
+    c = copy_node(e)
+    nid += 1
+    e = Node("name", e.line, nid, nm + "", "", "", "", "", "", 0, 0, false, false, false, false, false, [], [])
+    nid += 1
+  elif e.k == "bin": fj_spine_take(&e.kids[0], name, nm, &c, &nid)
+  else: fj_spine_take(&e.kids[1].kids[0], name, nm, &c, &nid)
+
+fn fj_mid_ok(e: Node) -> Bool:
+  if e.k == "ref" or e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn": return false
+  if e.k == "call" and (e.kids.len == 0 or e.kids[0].k != "name"): return false
+  for k in e.kids:
+    if not fj_mid_ok(k): return false
+  return true
 
 fn fj_split_let(nm: Str, v: Node, line: Int, var nid: Int) -> Node:
   var l = Node("let", line, nid, nm + "", "", "", "", "", "", 0, 0, false, false, false, false, false, [], [])
@@ -1479,6 +1521,7 @@ fn fj_pair(b: Node, fname: Str, params: [Param]) -> Bool:
       let n1 = fj_stmt_s(b.kids[i], fname, params, false)
       if n1 != "" and n1 == fj_stmt_s(b.kids[i + 1], fname, params, true): return true
       if fj_let_pair(b.kids[i], b.kids[i + 1], fname, params): return true
+      if i + 2 < b.kids.len and fj_mid_triple(b.kids[i], b.kids[i + 1], b.kids[i + 2], fname, params): return true
     let k = b.kids[i]
     if k.k != "lambda" and k.k != "fnstmt" and fj_pair(k, fname, params): return true
   return false
@@ -1496,7 +1539,11 @@ fn fj_scan(var g: G, b: Node, fname: Str, params: [Param], links: {Str: Bool}):
       n1 = fj_stmt_s(b.kids[i], fname, params, false)
       n2 = fj_stmt_s(b.kids[i + 1], fname, params, true)
     # (or let a = f(...) and let b = f(...): run as two sums into hidden Ints, fj_lets in c4_stmt.vu)
-    let lpair = not tree and fj_let_pair(b.kids[i], b.kids[i + 1], fname, params)
+    var lpair = not tree and fj_let_pair(b.kids[i], b.kids[i + 1], fname, params)
+    # (or fj_split's three lets: fj__aN = f(...), fj__lN = what the first side computes after it, and
+    # fj__bN = f(...); the middle one runs between the two calls, fj_lets)
+    let mpair = not tree and not lpair and i + 2 < b.kids.len and fj_mid_triple(b.kids[i], b.kids[i + 1], b.kids[i + 2], fname, params)
+    if mpair: lpair = true
     let lret = tkind(g, g.fns[fname].ret) == "list"
     if (n1 != "" and n1 == n2 and not lret) or (lpair and not (lret and tree)):
       let base = params[0].ty
@@ -1528,12 +1575,13 @@ fn fj_scan(var g: G, b: Node, fname: Str, params: [Param], links: {Str: Bool}):
         g.bodies.push(join(lets, "\n") + "\n    " + lt + " *vu_r = (" + lt + " *)malloc(sizeof(" + lt + ")); if (!vu_r) vu_oom(); *vu_r = fn_" + fname + "(" + join(args, ", ") + "); vu_c[0] = (uint64_t)(uintptr_t)vu_r;")
       else: g.bodies.push(join(lets, "\n") + "\n    vu_c[0] = (uint64_t)fn_" + fname + "(" + join(args, ", ") + ");")
       if tree: g.fj_first[b.kids[i].id] = ct(g, base) + " *|" + tr + "|t"
+      elif mpair: g.fj_first[b.kids[i].id] = "|" + tr + "|s|m"
       elif lpair: g.fj_first[b.kids[i].id] = "|" + tr + "|s|l"
       else: g.fj_first[b.kids[i].id] = "|" + tr + "|s"
-      g.fj_second[b.kids[i + 1].id] = ""
+      g.fj_second[b.kids[i + (2 if mpair else 1)].id] = ""
       g.fj_fns[fname] = true
       g.uses_par = true
-      i += 2
+      i += 3 if mpair else 2
     else: i += 1
   for k in b.kids:
     if k.k != "lambda" and k.k != "fnstmt": fj_scan(&g, k, fname, params, links)
@@ -1607,6 +1655,10 @@ fn fj_let_pair(s1: Node, s2: Node, fname: Str, params: [Param]) -> Bool:
     let w = r2.kids[j].kids[0]
     if not fj_arg(w, params[j - 1].ty, a, a, a) and fj_step(w, a) == "": return false
   return true
+
+fn fj_mid_triple(s1: Node, m: Node, s2: Node, fname: Str, params: [Param]) -> Bool:
+  if m.k != "let" or m.kids.len != 1 or not m.name.startswith("fj__l") or not s1.name.startswith("fj__a") or not s2.name.startswith("fj__b"): return false
+  return fj_let_pair(s1, s2, fname, params)
 
 # r is a call of fname with its parameters' number of plain arguments
 fn fj_self_call(r: Node, fname: Str, params: [Param]) -> Bool:

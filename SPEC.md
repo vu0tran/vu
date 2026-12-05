@@ -1518,7 +1518,9 @@ may also be `name + k` or `name - k` for an Int (`k` a literal): worked out befo
 overflow there keeps the call from going to another thread, and it panics in its place as in order.
 Two lets in a row do the same (`let a = f(lo, mid)` then `let b = f(mid, hi)`, with `var` or a
 type too), when the second call's arguments don't read `a`. So does a return or let in f that first computes two calls of f combined (`return f(x) + f(y)`,
-`let v = max(f(x), f(y)) + 1`): an optimized build writes it as two lets and the rest. f may return a Float as well as an Int:
+`let v = max(f(x), f(y)) + 1`, `return f(x) * 7 + f(y)`, `return f(x) + 1 + f(y)`): an optimized build
+writes it as two lets and the rest, with what the first side computes after its call (`* 7`, `+ 1`)
+between them, so everything is still computed in the order written. f may return a Float as well as an Int:
 the results are added in the same order, so the sum has the same bits (adaptive Simpson to depth 17:
 0.046 s instead of 0.248 s). Parameters may also be lists that f only
 reads, passed down by name (`fn sum(xs: [Int], lo: Int, hi: Int)`): the list can't change while f

@@ -7914,7 +7914,13 @@ same add), which the let pairs then fork. A million-element sum in halves writte
 0.020 s; its Float twin, 0.130 s to 0.020 s. The two calls may be combined by any operator that
 computes both sides or be another function's only two arguments, and sit first in a larger expression
 (`max(f(a), f(b)) + 1`, `(f(a) * f(b) + 7) % m`, `f(a) - f(b) * 0.5`): those three over a million
-elements, 0.09 s to 0.02 s (1769).
+elements, 0.09 s to 0.02 s (1769). Each call need only be the first thing its side computes: what the
+first side computes after its call goes into a let between the two (`cnt(l) + 1 + cnt(r)`,
+`(h(l) * 7919 + h(r)) % m`, `max(w(l) * 0.5, w(r) - 1.0) + 0.25`), run once the first result is bound
+and before the join, while the second call may be running; a queued call that panics is run again in
+place at the join, so a panic in the middle let still comes first (30 runs of 30, 1774). The middle
+let may not hold `&` arguments, methods or lambdas, which could change what the second call reads.
+Those three over a million elements: 0.04 s to 0.01 s (1773).
 
 And recursion returning a list, at two lets (merge sort: `let a = msort(xs, lo, mid)`,
 `let b = msort(xs, mid, hi)`, `return merge(a, b)`): the hidden vars are empty lists and the site's
@@ -7929,7 +7935,7 @@ and Strs as well as lists, passed by the caller's pointer (`fj_shared`): a struc
 Str, a Str and a map, two million passes, 0.05 s to 0.02 s; TSan clean (1772). vlint's probes 135/135
 and vtsc's vtest 815/815 with this compiler: neither has a site.
 
-- Round 11 (parallel recursion over lists, lets, Floats, `return f() + f()`, lists returned and shared parameters; 1762-1772): against Python; panics in both halves
+- Round 11 (parallel recursion over lists, lets, Floats, `return f() + f()`, lists returned, shared parameters and work between the calls; 1762-1774): against Python; panics in both halves
   (30 runs of 30, as `n +=` and as lets); a var first, a typed let, a second call reading the first's
   result (kept in order), a parameter passed on; TSan clean. Found: the narrow copies above, by
   measuring; and the copy of f without sites skipped the second let (it was marked done for the site

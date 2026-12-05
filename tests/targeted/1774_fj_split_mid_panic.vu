@@ -1,0 +1,20 @@
+# attack: the work between two forked calls overflows at the top while the second call, on another thread, reads past the end: the overflow comes first, as in order
+# expect: panic integer overflow
+fn big(lo: Int, hi: Int, n: Int) -> Int:
+  if lo == 0 and hi == n: return 9223372036854775807
+  return 0
+
+fn g(xs: [Int], lo: Int, hi: Int, n: Int) -> Int:
+  if hi - lo < 128:
+    var s = xs[hi]
+    for i in lo..hi: s = (s + xs[i] * xs[i]) % 1000
+    return s + 1
+  let mid = (lo + hi) / 2
+  return (g(xs, lo, mid, n) + big(lo, hi, n)) % 1000 + g(xs, mid, hi, n)
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..400000: xs.push(i * 7 % 1000)
+  print("{g(xs, 0, 100000, 0)}")
+  print("{g(xs, 0, xs.len - 1, 0)}")
+  print("{g(xs, 0, xs.len, xs.len)}")

@@ -542,7 +542,9 @@ fn stmts(var g: G, b: Node) -> Bool:
     if g.gpf_pre.len > 0 and st.id in g.gpf_pre: emit(&g, g.gpf_pre[st.id] + "")
     hoist_tries(&g, st)
     if g.fj_first.len > 0 and st.id in g.fj_first and i + 1 < b.kids.len and g.fj_cur != "" and g.fj_first[st.id].endswith("|l"):
-      div = fj_lets(&g, st, b.kids[i + 1])
+      div = fj_lets(&g, st, b.kids[i + 1], st, false)
+    elif g.fj_first.len > 0 and st.id in g.fj_first and i + 2 < b.kids.len and g.fj_cur != "" and g.fj_first[st.id].endswith("|m"):
+      div = fj_lets(&g, st, b.kids[i + 2], b.kids[i + 1], true)
     elif g.fj_first.len > 0 and st.id in g.fj_first and i + 1 < b.kids.len and g.fj_cur != "":
       fj_begin(&g, st, b.kids[i + 1])
       div = fj_first(&g, st, b.kids[i + 1])
@@ -558,7 +560,8 @@ fn stmts(var g: G, b: Node) -> Bool:
 
 # let a = f(...) and let b = f(...) at a site: var $A = 0 and var $B = 0, the site's two statements
 # $A += f(...) and $B += f(...), then let a = $A and let b = $B (as written: let or var, a's type)
-fn fj_lets(var g: G, s1: Node, s2: Node) -> Bool:
+# (with a middle let m, has_m: fj_split's fj__lN, run between the two calls once a is bound)
+fn fj_lets(var g: G, s1: Node, s2: Node, m: Node, has_m: Bool) -> Bool:
   let ha = "$fja" + tmp(&g)
   let hb = "$fjb" + tmp(&g)
   # (a Float's start is -0.0, which adds to any x as x itself, -0.0 and NaN too)
@@ -600,9 +603,13 @@ fn fj_lets(var g: G, s1: Node, s2: Node) -> Bool:
   g.fj_first[a1.id] = sp[0..sp.len - 2]
   fj_begin(&g, a1, a2)
   fj_first(&g, a1, a2)
+  if has_m:
+    fj_let_back(&g, s1, ha)
+    g.fj_second[m.id] = "|done"
+    stmt(&g, m)
   fj_join(&g, a2)
   g.fj_second[s2.id] = "|done"
-  fj_let_back(&g, s1, ha)
+  if not has_m: fj_let_back(&g, s1, ha)
   fj_let_back(&g, s2, hb)
   return false
 
