@@ -3,6 +3,9 @@ plain build (plain.c) with only the cached functions wrapped. For each cached fu
 definition becomes fn_f__mb (the same text otherwise) and a wrapper named fn_f is added after the
 program's functions; the runtime part (from "/* -- Adaptive memoization" to "/* end of adaptive
 memoization */") and the wrappers' declarations are added. Everything else must be byte-identical.
+A cached function doesn't fork its recursion (fj_find): what the plain build has for that (fn_f's
+trampolines vu_fjf_f_N, its copy without sites fn_f__fjs, and the sites in fn_f's body) is dropped
+from the plain build, and fn_f__mb's body isn't compared.
   python3 memo_ccheck.py plain.c memo.c CACHED...   (prints what differs; exit 1 if anything does)"""
 import re
 import sys
@@ -23,6 +26,13 @@ def main():
     cached = sys.argv[3:]
     ph, pp = parts(plain)
     mh, mp = parts(memo)
+    forked = set()
+    for f in cached:
+        fj = re.compile(r"\bvu_fjf_%s_\w*\(|\bfn_%s__fjs\(" % (re.escape(f), re.escape(f)))
+        if any(fj.search(l) for l in ph.split("\n")):
+            forked.add(f)
+            ph = "\n".join(l for l in ph.split("\n") if not (fj.search(l) and l.endswith(");")))
+            pp = [part for part in pp if not re.match(r"^VU_FNI? [^\n]*?(\bvu_fjf_%s_\w*|\bfn_%s__fjs)\(" % (re.escape(f), re.escape(f)), part)]
     bad = []
     # the head: the runtime part out, each wrapper's declaration out, fn_f__mb's back to fn_f
     a = mh.find("/* -- Adaptive memoization")
@@ -58,7 +68,9 @@ def main():
         want = part
         for f in cached:
             m = re.match(r"^VU_FNI? [^\n]*?\bfn_%s\(" % re.escape(f), part)
-            if m:
+            if m and f in forked:
+                want = next((r for r in rest if re.match(r"^VU_FNI? [^\n]*?\bfn_%s__mb\(" % re.escape(f), r)), part)
+            elif m:
                 want = part.replace(" fn_%s(" % f, " fn_%s__mb(" % f, 1)
         if want in rest:
             rest.remove(want)

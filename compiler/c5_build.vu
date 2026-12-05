@@ -1353,6 +1353,9 @@ fn ts_returns(e: Node, vn: Str, var rmax: Int, var ok: Bool):
 fn fj_find(var g: G, node: Node, name: Str):
   g.fj_cur = ""
   if not g.fj_on or not g.fj_main or g.spec or g.index_on or g.par_on or g.uses_tasks or g.cur_kbase != "" or g.boxret != "" or node.kids.len < 2: return
+  # (nor a function adaptive memoization counts or caches: a cached recursion does less work than a
+  # forked one, and a training run's counts would include the forks)
+  if g.memo == "train" or name in g.memo_picks: return
   # (an Int or a Float: either way the results are added in order, the first call's then the second's)
   # (or a list: then only at two lets, whose results are moved back, fj_lets)
   if not (name in g.fns) or g.fns[name].fails or (g.fns[name].ret != "Int" and g.fns[name].ret != "Float" and tkind(g, g.fns[name].ret) != "list") or name in g.fn_inst or g.ap_fns.get(name, "?") != "": return

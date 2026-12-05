@@ -3080,7 +3080,10 @@ fn s_range(var g: G, n: Node) -> Bool:
   if n.is_par:
     if g.par_on: err(g, n.line, "par loops can't be nested (the outer one is on line {lnum(g.par_line)})")
     var split: {Str: Bool} = {}
-    par_split(g, body, n.name, &split)
+    # (a loop put on threads by the compiler splits only the lists it can change: one it only reads,
+    # a let or a parameter without var, may be read at any index by every thread)
+    let auto = n.name.startswith("unordered__c") or n.name.startswith("parmap__c") or n.op != ""
+    par_split(g, body, n.name, auto, &split)
     for si in 0..g.scopes.len:
       let order = copy_ints(g.scopes[si].order)
       for v in order:
@@ -5390,11 +5393,11 @@ fn each_slice(var g: G, n: Node) -> Bool:
   return false
 
 # Lists indexed by the loop counter inside a par loop are split between threads.
-fn par_split(g: G, e: Node, counter: Str, var split: {Str: Bool}):
+fn par_split(g: G, e: Node, counter: Str, auto: Bool, var split: {Str: Bool}):
   if e.k == "index" and e.kids[0].k == "name" and e.kids[1].k == "name" and e.kids[1].name == counter:
     let v = lookup(g, e.kids[0].name)
-    if v >= 0 and tkind(g, g.vars[v].ty) == "list": split[e.kids[0].name] = true
-  for k in e.kids: par_split(g, k, counter, &split)
+    if v >= 0 and tkind(g, g.vars[v].ty) == "list" and (g.vars[v].mutable or not auto): split[e.kids[0].name] = true
+  for k in e.kids: par_split(g, k, counter, auto, &split)
 
 # for x in xs over a list of numbers or plain-data structs that the body never names: the range loop
 # for $x in 0..xs.len: let x = xs[$x] ..., which loop versioning can work on (tried sums, range proofs).

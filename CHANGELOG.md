@@ -7941,6 +7941,15 @@ and vtsc's vtest 815/815 with this compiler: neither has a site.
   measuring; and the copy of f without sites skipped the second let (it was marked done for the site
   and the copy has none), "unknown name 'b'". My mistakes: `"w" * n` (Vu has no Str repetition).
 
+**Found by the gate.** (1) Adaptive memoization lost recursive functions (run_memo's fib and ed:
+"cached: none"): they now fork, and the copy without sites bypassed the cache. A function the memo
+counts (`--memo-train`) or caches doesn't fork: a cached recursion does less work than a forked one.
+memo_ccheck.py drops a cached function's fork pieces from the plain build before comparing.
+(2) A loop the compiler puts on threads failed to build when it read a list it can't change at
+another index (`a[j + 1]` beside `a[j]`, a parameter without var): every list indexed by the counter
+was treated as split between the threads. Only lists the loop can change are split now (run_tile.sh
+100/100 again, from 89; 1775).
+
 **Looked at and left.** An Int loop writing a list (`ys[i] = (ys[i] * 3 + xs[i]) & mask`): Vu 0.356
 s for 409.6M elements, C without checks 0.159 s, C with the checks deferred into a flag 0.350 s, so a
 tried copy for list writes wouldn't help: ARM has no 64-bit vector multiply. Fork-join for any two
