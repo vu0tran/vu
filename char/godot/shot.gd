@@ -7,6 +7,7 @@ var cam: Camera3D
 var ap: AnimationPlayer
 var shots := []
 var out_prefix := ""
+var look_y := 0.95
 
 func scan(n: Node) -> void:
 	if n is Skeleton3D:
@@ -69,7 +70,9 @@ func _initialize() -> void:
 	root.add_child(fill)
 	cam = Camera3D.new()
 	cam.projection = Camera3D.PROJECTION_ORTHOGONAL
-	cam.size = 2.2
+	var height = float(args[2]) if args.size() > 2 else 1.85
+	cam.size = height * 1.2
+	look_y = height * 0.5
 	root.add_child(cam)
 	root.size = Vector2i(600, 800)
 	# front, three quarters, side at rest; then the walk from the side
@@ -77,8 +80,8 @@ func _initialize() -> void:
 
 func place(yaw: float) -> void:
 	var a = deg_to_rad(yaw)
-	cam.position = Vector3(sin(a) * 4.0, 1.0, cos(a) * 4.0)
-	cam.look_at(Vector3(0, 0.95, 0), Vector3.UP)
+	cam.position = Vector3(sin(a) * 4.0, look_y + 0.05, cos(a) * 4.0)
+	cam.look_at(Vector3(0, look_y, 0), Vector3.UP)
 
 func _process(_d: float) -> bool:
 	frames += 1

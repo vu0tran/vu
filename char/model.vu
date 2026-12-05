@@ -8,6 +8,8 @@
 #   bone tail parent=hips at=@hips+0,0,-0.12 tip=@hips+0,-0.3,-0.45
 #   part arm_l capsule a=@upperarm_l b=@forearm_l r=0.05 r2=0.04 color=cloth blend=0.02 mirror
 #   cut visor box at=@head+0,0.06,0.11 size=0.08,0.01,0.05 color=#111111
+#   grow head 1.3                          the head's parts (and bones below it) 30% bigger
+#   scale 0.7                              the whole character, feet on the ground
 # Shapes: sphere (at r), ellipsoid (at size rot), capsule (a b r r2), box (at size round rot),
 # cylinder (a b r round), torus (at r r2 rot). A point is x,y,z (meters; +y up, the character faces
 # +z, its left is +x) or @joint, or @joint+x,y,z: a joint of the skeleton plus an offset.
@@ -119,6 +121,8 @@ type Model:
   materials: {Str: Material}
   lo: V
   hi: V
+  grows: [Str]       # 'BONE FACTOR' lines, applied after the parts
+  scale: Float
 
 fn bone_index(m: Model, name: Str) -> Int:
   for i in 0..m.bones.len:
@@ -362,6 +366,50 @@ fn fix_tails(var m: Model):
       if k >= 0: tail = m.bones[k].head
     m.bones[i].tail = tail
 
+fn is_under(m: Model, b: Int, top: Int) -> Bool:
+  var x = b
+  while x >= 0:
+    if x == top: return true
+    x = m.bones[x].parent
+  return false
+
+fn grow_point(p: V, c: V, f: Float) -> V:
+  return add(c, scale(sub(p, c), f))
+
+fn grow_part(var p: Part, c: V, f: Float):
+  p.a = grow_point(p.a, c, f)
+  p.b = grow_point(p.b, c, f)
+  p.r1 = p.r1 * f
+  p.r2 = p.r2 * f
+  p.size = scale(p.size, f)
+  p.round = p.round * f
+  p.blend = p.blend * f
+  p.bamp = p.bamp * f
+  p.bfreq = p.bfreq / f
+  bounds(&p)
+
+# grows a bone's parts and those of the bones below it about its joint, and moves those bones'
+# joints with them (a bigger head, longer claws)
+fn grow(var m: Model, top: Int, f: Float):
+  let c = m.bones[top].head
+  for i in 0..m.parts.len:
+    if is_under(m, m.parts[i].bone, top): grow_part(&m.parts[i], c, f)
+  for i in 0..m.bones.len:
+    if is_under(m, i, top):
+      m.bones[i].head = grow_point(m.bones[i].head, c, f)
+      m.bones[i].tail = grow_point(m.bones[i].tail, c, f)
+
+# the whole character about the origin (its feet stay on the ground)
+fn scale_all(var m: Model, f: Float):
+  let o = V(0.0, 0.0, 0.0)
+  for i in 0..m.parts.len: grow_part(&m.parts[i], o, f)
+  for i in 0..m.bones.len:
+    m.bones[i].head = scale(m.bones[i].head, f)
+    m.bones[i].tail = scale(m.bones[i].tail, f)
+  var keys: [Str] = []
+  for k in m.points: keys.push(k + "")
+  for k in keys: m.points[k] = scale(m.points[k], f)
+
 fn mirror_name(n: Str) -> Str:
   if n.endswith("_l"): return n[0..n.len - 2] + "_r"
   if n.endswith("_r"): return n[0..n.len - 2] + "_l"
@@ -513,7 +561,7 @@ fn strip_comment(line: Str) -> Str:
   return line
 
 fn parse(text: Str, overrides: {Str: Float}) -> Model throws:
-  var m = Model(name: "", bones: [], parts: [], points: {}, params: {}, materials: {}, lo: V(0.0, 0.0, 0.0), hi: V(0.0, 0.0, 0.0))
+  var m = Model(name: "", bones: [], parts: [], points: {}, params: {}, materials: {}, lo: V(0.0, 0.0, 0.0), hi: V(0.0, 0.0, 0.0), grows: [], scale: 1.0)
   var ln = 0
   for raw in text.split("\n"):
     ln += 1
@@ -526,6 +574,16 @@ fn parse(text: Str, overrides: {Str: Float}) -> Model throws:
       err(e): fail "line {ln}: {e}"
   if m.bones.len == 0: fail "no skeleton: add 'skeleton humanoid' or 'bone' lines"
   if m.parts.len == 0: fail "no parts"
+  var gb: [Int] = []
+  var gf: [Float] = []
+  for g in m.grows:
+    let t = g.split()
+    let bi = bone_index(m, t[0])
+    if bi < 0: fail "grow: unknown bone '{t[0]}'"
+    gb.push(bi)
+    gf.push(num(t[1], m.params)?)
+  for i in 0..gb.len: grow(&m, gb[i], gf[i])
+  if m.scale != 1.0: scale_all(&m, m.scale)
   var lo = V(FAR, FAR, FAR)
   var hi = V(-FAR, -FAR, -FAR)
   for p in m.parts:
@@ -574,6 +632,12 @@ fn parse_line(var m: Model, kw: Str, toks: [Str], overrides: {Str: Float}) -> In
       m.points[n + "_tip"] = tip
     m.bones.push(Bone(n, pi, at, at))
     fix_tails(&m)
+  elif kw == "grow":
+    if toks.len != 3: fail "grow BONE FACTOR"
+    m.grows.push(toks[1] + " " + toks[2])
+  elif kw == "scale":
+    if toks.len != 2: fail "scale FACTOR"
+    m.scale = num(toks[1], m.params)?
   elif kw == "part" or kw == "cut":
     var op = ADD
     if kw == "cut": op = CUT

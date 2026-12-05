@@ -193,7 +193,8 @@ fn main(fs: Fs, os: Os) throws:
     eprint("{m.parts.len} parts, {me.quads.len / 4} quads; mesh {t1 - t0:.2} s, sheet {t2 - t1:.2} s")
   elif cmd == "export":
     let t0 = os.clock()
-    let cell = float(os.env("VCHAR_CELL")) else 0.02
+    # about 90 cells from the feet to the top of the head, as 2 cm for a 1.8 m figure
+    let cell = float(os.env("VCHAR_CELL")) else (m.hi.y - m.lo.y) / 95.0
     let me = mesh.build(m, cell, false, 3)
     let t1 = os.clock()
     let w = rig.weights(m, me.pos)
