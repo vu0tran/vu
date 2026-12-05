@@ -828,7 +828,25 @@ fn s_parmap(var g: G, n: Node) -> Bool:
   pm_note(&g, n.line, "a map or filter: its chunks go to the pool when chunk 0 shows the rest would take over 0.2 ms; the lists joined in order")
   # the parallel form, its loop of one chunk the loop as written (the same node)
   var f = copy_node(n.kids[2])
-  f.kids[1].kids[1].kids.push(copy_node(n.kids[1].kids[0]))
+  f.kids[1].kids[1].kids.push(pm_loop_of(n.kids[1].kids[0]))
+  let lw = n.kids[1].kids[0]
+  if lw.k == "if" and lw.op == "parmap":
+    # (inside a library's function that can fail, whose panics go back to its caller, a map's chunks
+    # can't run on the pool: its loop as written, a pipeline, runs instead)
+    var sel = synth_node(&g, "if", n.line)
+    var lc = synth_node(&g, "call", n.line)
+    var lf = synth_node(&g, "name", n.line)
+    lf.name = "parmap__lib"
+    lc.kids.push(lf)
+    sel.kids.push(lc)
+    sel.kids.push(copy_node(n.kids[1]))
+    sel.kids.push(f)
+    var ob = synth_node(&g, "block", n.line)
+    ob.kids.push(sel)
+    open(&g, "{{")
+    let dv = block(&g, ob, false)
+    close(&g)
+    return dv
   open(&g, "{{")
   let div = block(&g, f, false)
   close(&g)
@@ -956,11 +974,41 @@ fn pp_why(var g: G, n: Node) -> Str:
       for pn in it.kids[0].kids:
         if ty_word(pn.ty, tp): seen = true
       if not seen: return "the type of what " + es[0].kids[0].name + "() gives comes from where it's used"
+  # (the loop's read-only method calls weren't counted as changes: their receivers' types, where the
+  # call reads them, must be the language's own, so the method is the built-in one)
+  var rcv: [Str] = []
+  pp_ro_roots(lp.kids[lp.kids.len - 1], &rcv)
+  for r in rcv:
+    if not names_node(es[0], r): continue
+    var rt = "?"
+    if r == lp.name:
+      rt = "Int" if lp.k == "range" else inner_of(probe_type(&g, lp.kids[0]))
+    else:
+      let v = lookup(g, r)
+      if v >= 0: rt = g.vars[v].ty + ""
+    if rt == "?" or not pp_plain_ty(rt): return "it calls a method of " + r + ", whose type is the program's own"
   var decls: {Str: Bool} = {}
   decls[lp.name] = true
   let w = ap_walk(g, es[0], decls)
   if w != "": return w
   return alone_why(&g, lp)
+
+fn pp_ro_roots(e: Node, var out: [Str]):
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len > 0 and pp_ro_method(e.kids[0].name): out.push(ap_root(e.kids[0].kids[0]))
+  for x in e.kids: pp_ro_roots(x, &out)
+
+# Whether type t is made only of Str, Int, Float, Bool and Byte, in lists, maps and optionals
+fn pp_plain_ty(t: Str) -> Bool:
+  var i = 0
+  while i < t.len:
+    if is_name_start(t[i]):
+      var j = i
+      while j < t.len and (is_name_start(t[j]) or is_digit(t[j])): j += 1
+      let w = t[i..j]
+      if w != "Str" and w != "Int" and w != "Float" and w != "Bool" and w != "Byte": return false
+      i = j
+    else: i += 1
+  return true
 
 # Whether type text t has the word w in it (T in [T] or {Str: T}, not in Tree)
 fn ty_word(t: Str, w: Str) -> Bool:
@@ -1150,7 +1198,7 @@ fn pm_why(var g: G, n: Node) -> Str:
   if g.par_on: return "inside a par loop"
   if g.par_omp: return "par loops are OpenMP's here"
   if g.pm_off: return "VU_PARMAP=off"
-  let lp = n.kids[1].kids[0]
+  let lp = pm_loop_of(n.kids[1].kids[0])
   if lp.k == "each":
     let t = probe_type(&g, lp.kids[0])
     if tkind(g, t) != "list": return "it doesn't go through a list"

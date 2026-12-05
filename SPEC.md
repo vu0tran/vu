@@ -1145,6 +1145,12 @@ print(lib.count_words(b"the quick brown fox", -1))   # 4
   the library; what the function had allocated by then isn't freed. Elsewhere (a function that
   can't fail, or a `par` loop's other threads) a panic prints its report and ends the process
   (exit 101), as it does a program.
+- Plain loops go on threads by themselves there too ("Parallel loops by themselves"): in a function
+  that `throws`, those whose chunks catch their own panics (sums, searches, pipelines, element loops
+  that read what they write) run on the pool, and a parallel map runs as a pipeline when it is one,
+  so a panic on another thread still comes back as the call's error. A child of `fork` runs its
+  loops on its own thread. A fold of 300,000 calls of a 300-step function in such a function took
+  0.05 s instead of 0.37 s.
 - Only the main file's functions can be exported, without type parameters, and with names that
   aren't C keywords or already the C library's (the C compiler names a clash). Exported functions
   are ordinary Vu functions too, and a library may have a `main` (it isn't run).
@@ -1445,7 +1451,8 @@ it never happens.
 
 **Pipelines.** Any other loop (`for i in a..b`, or `for x in xs` over a list, with no `break`,
 `return` or `try`) whose statements, before any one with a `continue` in it, make a call of a pure
-function on every pass, with arguments that mention the loop's variable and nothing the loop changes:
+function on every pass, with arguments that mention the loop's variable and nothing the loop changes
+(the built-in methods that only read, such as `s.lower()` or `m.get(k, 0)`, change nothing):
 in a statement, an if's condition or a match's subject (not after `and`/`or`, not in an if
 expression). The calls are made first, for every pass, in chunks; then the loop runs in order, as
 written, with each pass's result in place of its call. So a fold (`h = h * 31 + f(i)`), a Float sum,

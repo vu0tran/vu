@@ -3015,7 +3015,11 @@ static void *vu_par_worker(void *arg) {
     }
     return NULL;
 }
+/* a child of fork has none of the pool's threads: its loops run in order (a library in a Python that
+   forks, as multiprocessing does) */
+static void vu_par_forked(void) { __atomic_store_n(&vu_par_broken, 1, __ATOMIC_RELAXED); }
 static void vu_par_start(void) {
+    pthread_atfork(NULL, NULL, vu_par_forked);
     pthread_attr_t at;
     pthread_attr_init(&at);
     /* address space, used as it grows: as much as main's thread has, so a pass of a parallel
@@ -3126,11 +3130,22 @@ static void vu_ap_park(void) {
     for (;;) pause();
 }
 static void vu_ap_nap(void) { struct timespec ts = {0, 100000}; nanosleep(&ts, NULL); }
+static void vu_rt_one(void *p, uint64_t c0, uint64_t c1);
+/* inside a library's exported function that can fail (a map's chunks then stay off the pool) */
+static inline bool vu_in_lib(void) {
+#ifndef __wasi__
+    return vu_lib_jmp != NULL;
+#else
+    return false;
+#endif
+}
 static void vu_par_run_auto(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
     int n = vu_par_threads();
     bool lib = false;
 #ifndef __wasi__
-    lib = vu_lib_jmp != NULL;   /* (an exported function: a panic there goes back to its caller) */
+    /* (an exported function: a panic there goes back to its caller, so its chunks run on the pool only
+       when each catches its own, vu_rt_one, and the loop as written then runs on the caller's thread) */
+    lib = vu_lib_jmp != NULL && fn != vu_rt_one;
 #endif
     if (n == 1 || cnt < 2 || vu_par_inside || lib || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) {
         fn(ctx, 0, cnt);
@@ -3285,11 +3300,7 @@ static void vu_par_run_try_ck(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck
 static int64_t vu_red_nch(int64_t a, int64_t b) {
     if (b <= a) return 0;
     int n = vu_par_threads();
-    bool lib = false;
-#ifndef __wasi__
-    lib = vu_lib_jmp != NULL;
-#endif
-    if (n == 1 || vu_par_inside || vu_red_deep || lib || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) return 1;
+    if (n == 1 || vu_par_inside || vu_red_deep || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) return 1;
     uint64_t s = (uint64_t)b - (uint64_t)a, c = (uint64_t)n * 16;
     return (int64_t)(s < c ? s : c);
 }

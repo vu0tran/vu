@@ -1468,6 +1468,7 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
     return CT("((" + ct(g, lt) + "){{0}})", lt)
   # (a pipeline's result for pass K, moved out: no pass reads another's, and each is taken once, by the
   # statement it's for; parpipe__forget then frees V's buffer and none of its elements)
+  if n == "parmap__lib": return CT("vu_in_lib()", "Bool")
   if n == "parpipe__passes":
     let k = value(&g, e.kids[1].kids[0], "Int")
     return CT("(vu_pipe_n = " + k.code + ")", "~void")

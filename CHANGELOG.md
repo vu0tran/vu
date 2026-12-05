@@ -7869,6 +7869,27 @@ chunk also has to show 15 ns a pass (now 0.083 s both ways).
   (`let xs: [Int] = none(i)`) is left in the loop; and the cheap-call slowdown above, by measuring. My
   mistakes: `struct` for `type`, `+=` on a missing map key.
 
+**Loops on threads in libraries.** A library's function that `throws` turned every parallel form
+off, since a panic there goes back to the caller by `longjmp`, and a parallel map's failing chunk
+parks its thread for good (the caller's stack, which the other chunks read, would be gone). The
+forms whose chunks catch their own panics (`vu_rt_one`: sums, searches, pipelines, element loops
+that read what they write) wait for every chunk and then run the loop as written on the caller's
+thread, so they now run there. A parallel map's wrapper holds a pipeline as its loop as written, and
+inside such a function (`vu_in_lib()`) that runs instead. The search guard `vu_red_deep` is put back
+when a panic leaves the function, and a child of `fork` (a Python using multiprocessing) marks the
+pool broken, so its loops run in order rather than wait for threads it doesn't have. Pipelines also
+no longer count the built-in methods that only read (`names[i].lower()`) as changes to their
+receiver; a receiver the call reads must have a type of the language's own, so a method of the
+program's own named `lower` still counts. A fold of 300,000 calls in a library: 0.37 s to 0.05 s;
+the `vu speedup` port of jellyfish's closest names among 5,000: 1.15 ms to 0.89 ms a call (the rest is
+mostly passing the 5,000 strings in from Python). difflib's `get_close_matches` port isn't helped:
+its loop filters with `continue` before its expensive call.
+
+- Round 10 (libraries; `tests/run_lib.sh`, `tests/lib/par.vu`): a fold, a map of Strs, a search and
+  a sum in functions that throw, each with a panic on a later chunk: the error comes back, the next
+  calls are right and as fast; from 8 threads at once; in a child of fork; ASan/UBSan clean. Found:
+  the map in the jellyfish port wasn't a pipeline, as `.lower()` counted as a change to `names`.
+
 **Looked at and left.** An Int loop writing a list (`ys[i] = (ys[i] * 3 + xs[i]) & mask`): Vu 0.356
 s for 409.6M elements, C without checks 0.159 s, C with the checks deferred into a flag 0.350 s, so a
 tried copy for list writes wouldn't help: ARM has no 64-bit vector multiply. Fork-join for any two

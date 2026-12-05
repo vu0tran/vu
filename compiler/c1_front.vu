@@ -1810,7 +1810,9 @@ fn parmap_wrap(var p: Parser, own node: Node) -> Node:
   w.kids.push(tc)
   var fb = new_node(&p, "block", line)
   let par = pm_form(&p, node, outs)
-  fb.kids.push(node)
+  # (the loop as written: a pipeline when it is one, for a map the checker refuses and for one run
+  # inside a library's function that can fail, where a map's chunks can't run on the pool)
+  fb.kids.push(parpipe_wrap(&p, node))
   w.kids.push(fb)
   w.kids.push(par)
   return w
@@ -2572,9 +2574,14 @@ fn pp_exits(e: Node) -> Bool:
 fn pp_written(e: Node, var out: {Str: Bool}):
   if e.k == "assign" and e.kids.len > 0: out[ap_root(e.kids[0])] = true
   if e.k == "ref" and e.kids.len > 0: out[ap_root(e.kids[0])] = true
-  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len > 0: out[ap_root(e.kids[0].kids[0])] = true
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len > 0 and not pp_ro_method(e.kids[0].name): out[ap_root(e.kids[0].kids[0])] = true
   if (e.k == "each" or e.k == "match" or (e.k == "if" and e.flag2)) and e.flag and e.kids.len > 0: out[ap_root(e.kids[0])] = true
   for x in e.kids: pp_written(x, &out)
+
+# A built-in method that reads its receiver and changes nothing (on a Str, a list or a map; s_parpipe
+# checks that a receiver it relies on has no type of the program's own, whose methods may be named so)
+fn pp_ro_method(m: Str) -> Bool:
+  return m == "lower" or m == "upper" or m == "codes" or m == "strip" or m == "lstrip" or m == "rstrip" or m == "split" or m == "find" or m == "rfind" or m == "count" or m == "startswith" or m == "endswith" or m == "replace" or m == "hex" or m == "join" or m == "char_count" or m == "is_alnum" or m == "is_alpha" or m == "is_decimal" or m == "is_digit" or m == "is_lower" or m == "is_space" or m == "is_upper" or m == "get" or m == "keys" or m == "values"
 
 fn pp_args_ok(e: Node, lv: Str, bad: {Str: Bool}) -> Bool:
   if e.k == "name": return e.name == lv or not (e.name in bad)
