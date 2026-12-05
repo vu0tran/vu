@@ -1,0 +1,48 @@
+# attack: a loop on threads calling cached functions whose keys repeat across the threads: one thread's
+# value is found by the others in the level they share; two Int parameters, Float keys (0.0 and -0.0
+# are two keys, NaN's bits one), a Float result, a Bool result, and more distinct keys than the shared
+# level has room for (the values then stay in each thread's own cache)
+# memo: --memo-force cost:1024:0,fk:256:0,odd:256:0,many:64:0
+# cached: cost,fk,many,odd
+# tsan: yes
+fn cost(a: Int, b: Int) -> Int:
+  var h = a * 7 + b
+  for i in 0..400: h = (h * 31 + i) % 1000003
+  return h % 1000
+
+fn fk(x: Float) -> Float:
+  var s = x
+  for i in 0..200: s = s * 0.999 + 1.0 / (float(i) + 2.0)
+  if x == 0.0: return 1.0 / (x + 0.0 * s) + s
+  return s
+
+fn odd(n: Int) -> Bool:
+  var c = n
+  for i in 0..100: c = (c * 3 + 1) % 1000
+  return c % 2 == 1
+
+fn many(n: Int) -> Int:
+  var h = n
+  for i in 0..50: h = (h * 131 + i) % 999983
+  return h
+
+fn main():
+  var xs: [Int] = []
+  var x = 7
+  for i in 0..200000:
+    x = (x * 1103515245 + 12345) % 2147483648
+    xs.push(x % 3000)
+  var t = 0
+  for v in xs: t += cost(v % 50, v / 50)
+  var f = 0.0
+  let zs = [0.0, -0.0, 1.5, -1.5, 0.0 / 0.0, 2.25]
+  for v in xs:
+    let r = fk(zs[v % zs.len])
+    if r == r: f += r
+    else: f += 0.5
+  var c = 0
+  for v in xs:
+    if odd(v): c += 1
+  var m = 0
+  for i in 0..300000: m = (m + many(i)) % 1000000007
+  print("{t} {f} {c} {m}")

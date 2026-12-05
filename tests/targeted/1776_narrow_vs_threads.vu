@@ -1,0 +1,16 @@
+# attack: a sum over a list that could be kept narrow, calling a pure function with a loop: the list stays wide so the loop runs on threads, with the sum as in order
+# expect: output 199985013
+fn cost(k: Int) -> Int:
+  var h = k
+  for i in 0..3000: h = (h * 31 + i) % 1000003
+  return h % 1000
+
+fn main():
+  var xs: [Int] = []
+  var x = 99
+  for i in 0..400000:
+    x = (x * 1103515245 + 12345) % 2147483648
+    xs.push(x % 20000)
+  var t = 0
+  for v in xs: t += cost(v)
+  print("{t}")

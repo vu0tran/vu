@@ -1210,6 +1210,12 @@ has without the option, and a program with nothing worth caching is built exactl
   the training saw), in sets of 4 with CLOCK eviction. Over each window of lookups (at least 4,096), a
   hit rate under the break-even rate the training measured turns the cache off for every thread and
   frees it; from then on a call costs a load and a branch.
+- Behind each thread's cache, a function whose arguments and result are numbers (Int, Float, Bool,
+  Byte) has a second level every thread shares, in a program that runs threads: a value one thread
+  computed is found there by the others instead of computed again in each thread (four times the
+  entries, at least 4,096, never removed; found values count as hits). A loop on threads over 400,000
+  keys of which 20,000 differ: 0.27 s and 2.4 cpu-s with each thread's cache alone, 0.05 s and 0.28
+  cpu-s with the shared level.
 - A call deep in its stack (past its first 64th) skips the cache, so a recursion that fits without
   it fits with it, but for at most that 64th (where the cache's frames are bigger).
 - `--memo-force f,g:256:1000` caches named functions whatever a profile says (entries, and the hits

@@ -67,6 +67,28 @@ static inline bool vu_am_deep(void) {
     return hi && vu_am_sp() < hi - (hi - vu_t_lo) / 64;
 }
 #endif
+/* A second level shared by every thread (a function whose key and result are numbers, in a program that
+   runs threads): a value one thread computed is found by the others instead of computed again in each
+   thread's own cache. Open addressing, 8 probes; an entry's tag is 0 (empty), 2 (being written) or its
+   key's hash (odd: vu_am_fin), stored with release after the key and value, so a reader that sees the
+   hash sees them. Entries are never removed or changed; when the probes find no room, the value is
+   only in the thread's own cache. The functions are pure, so which thread wrote an entry never
+   changes what it holds. */
+#if !(defined(VU_ONE_THREAD) && !defined(VU_MT) && !defined(_OPENMP) && !defined(VU_PROF))
+#define VU_AMS_ON 1
+#else
+#define VU_AMS_ON 0
+#endif
+static void *vu_ams_table(void **slot, size_t n, size_t esz) {
+    void *t = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (t) return t;
+    void *mine = calloc(n, esz);
+    if (!mine) vu_oom();
+    void *none = NULL;
+    if (__atomic_compare_exchange_n(slot, &none, mine, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return mine;
+    free(mine);
+    return none;
+}
 #if defined(VU_ONE_THREAD) && !defined(VU_MT) && !defined(_OPENMP) && !defined(VU_PROF)
 /* (one thread: the caches are statics, reachable until the program ends) */
 static vu_am_reg *vu_am_register(void *c, void (*drop)(void *)) { (void)c; (void)drop; return NULL; }

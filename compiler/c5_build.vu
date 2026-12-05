@@ -3412,6 +3412,35 @@ fn memo_pass(var g: G, items: [Node]):
       d += "    e[w].h = h; e[w].ref = 0; " + join(keeps, " ")
       if sret: d += " e[w].vp = vu_am_keep(r->data, r->len); e[w].vn = r->len;\n}}"
       else: d += " e[w].v = r;\n}}"
+      # (the level shared by every thread, VU_AMS_ON in amemo.c: number keys and a number result)
+      let shared = kbytes.len == 0 and not sret
+      if shared:
+        let se = "vu_amse_" + name
+        var sf = ""
+        var seq = ""
+        var sset = ""
+        for k in 0..params.len:
+          sf += " uint64_t k{k};"
+          seq += " && t[i].k{k} == k{k}"
+          sset += " t[i].k{k} = k{k};"
+        var sn = 4 * ents
+        if sn < 4096: sn = 4096
+        d += "\n#if VU_AMS_ON\ntypedef struct {{ uint64_t tag;" + sf + " " + rc + " v; }} " + se + ";\n"
+        d += "static " + se + " *vu_amst_" + name + ";\n"
+        d += "static inline bool vu_amsl_" + name + "(uint64_t h" + kp + ", " + rc + " *out) {{\n"
+        d += "    " + se + " *t = __atomic_load_n(&vu_amst_" + name + ", __ATOMIC_ACQUIRE);\n    if (!t) return false;\n"
+        d += "    uint64_t i = (h >> 7) & {sn - 1};\n"
+        d += "    for (int p = 0; p < 8; p++, i = (i + 1) & {sn - 1}) {{\n"
+        d += "        uint64_t g = __atomic_load_n(&t[i].tag, __ATOMIC_ACQUIRE);\n        if (!g) return false;\n"
+        d += "        if (g == h" + seq + ") {{ *out = t[i].v; return true; }}\n    }}\n    return false;\n}}\n"
+        d += "static void vu_amss_" + name + "(uint64_t h" + kp + ", " + rc + " r) {{\n"
+        d += "    " + se + " *t = (" + se + " *)vu_ams_table((void **)&vu_amst_" + name + ", {sn}, sizeof *t);\n"
+        d += "    uint64_t i = (h >> 7) & {sn - 1};\n"
+        d += "    for (int p = 0; p < 8; p++, i = (i + 1) & {sn - 1}) {{\n"
+        d += "        uint64_t g = __atomic_load_n(&t[i].tag, __ATOMIC_ACQUIRE);\n"
+        d += "        if (g == h" + seq + ") return;\n"
+        d += "        if (!g && __atomic_compare_exchange_n(&t[i].tag, &g, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {{" + sset + " t[i].v = r; __atomic_store_n(&t[i].tag, h, __ATOMIC_RELEASE); return; }}\n"
+        d += "    }}\n}}\n#endif"
       g.memo_decls.push(d)
       var hit = "vu_e[vu_w].v"
       if sret: hit = "vu_am_str(vu_e[vu_w].vp, vu_e[vu_w].vn)"
@@ -3430,14 +3459,18 @@ fn memo_pass(var g: G, items: [Node]):
       w += "    " + c + " *vu_c = vu_amt_" + name + ";\n    if (__builtin_expect(!vu_c, 0) && !(vu_c = vu_amn_" + name + "())) return " + call + ";\n"
       w += "    " + e + " *vu_e = vu_c->e + ((vu_h >> 1) & vu_c->hd.mask) * 4;\n    vu_c->hd.look++;\n"
       w += "    for (int vu_w = 0; vu_w < 4; vu_w++)\n        if (" + eq + ") {{ vu_e[vu_w].ref = 1; vu_c->hd.hit++; return " + hit + "; }}\n"
-      w += "    if (__builtin_expect(vu_c->hd.look >= vu_c->hd.win, 0) && vu_am_window(&vu_c->hd)) {{ vu_amoff_" + name + "(); return " + call + "; }}\n"
-      w += "    " + rc + " vu_r = " + call + ";\n"
       var ra = "vu_r"
       if sret: ra = "&vu_r"
       var ka = ""
       for x in kargs: ka += ", " + x
+      # (missed here: the level every thread shares, then this thread's cache from it; counted as a hit)
+      if shared: w += "#if VU_AMS_ON\n    {{ " + rc + " vu_s; if (vu_amsl_" + name + "(vu_h" + ka + ", &vu_s)) {{ vu_c->hd.hit++; vu_ami_" + name + "(vu_c, vu_h" + ka + ", vu_s); return vu_s; }} }}\n#endif\n"
+      w += "    if (__builtin_expect(vu_c->hd.look >= vu_c->hd.win, 0) && vu_am_window(&vu_c->hd)) {{ vu_amoff_" + name + "(); return " + call + "; }}\n"
+      w += "    " + rc + " vu_r = " + call + ";\n"
       # (the cache again: the call may have turned it off)
-      w += "    if ((vu_c = vu_amt_" + name + ")) vu_ami_" + name + "(vu_c, vu_h" + ka + ", " + ra + ");\n    return vu_r;"
+      w += "    if ((vu_c = vu_amt_" + name + ")) {{\n        vu_ami_" + name + "(vu_c, vu_h" + ka + ", " + ra + ");\n"
+      if shared: w += "#if VU_AMS_ON\n        vu_amss_" + name + "(vu_h" + ka + ", vu_r);\n#endif\n"
+      w += "    }}\n    return vu_r;"
     front += "    return vu_amw_" + name + "(" + join(args, ", ") + ");"
     g.sigs.push(sig)
     g.bodies.push(front)

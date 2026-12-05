@@ -7941,6 +7941,24 @@ and vtsc's vtest 815/815 with this compiler: neither has a site.
   measuring; and the copy of f without sites skipped the second let (it was marked done for the site
   and the copy has none), "unknown name 'b'". My mistakes: `"w" * n` (Vu has no Str repetition).
 
+**Adaptive memoization shared between threads.** A loop on threads whose passes call a cached
+function with keys that repeat across threads computed each key once per thread: every thread's
+cache had its own copy of the work. Behind each thread's cache, a function whose key and result are
+numbers now has a level every thread shares (amemo.c, VU_AMS_ON: programs that run threads): open
+addressing, 8 probes, an entry's tag 0, 2 (being written) or the key's hash, stored with release after
+the key and value; entries are never removed, and a key with no room stays in the thread's cache. A
+pass that misses its thread's cache looks there before calling, and counts what it finds as a hit.
+On `t += cost(v)` over 400,000 keys, 20,000 distinct, `cost` 3,000 steps (`--memo-force cost`):
+0.27 s and 2.44 cpu-s with per-thread caches, 0.05 s and 0.28 cpu-s shared (one thread uncached:
+4.8 s). memo test 21 (two Int keys, Float keys with 0.0, -0.0 and NaN, Float and Bool results, more
+keys than the shared level holds; TSan 3 rounds clean); run_memo 21/21.
+
+**A loop on threads lost to a list kept narrow.** In that same program the sum ran on one thread,
+4.8 s against 0.59 s on ten: `xs` was kept narrow (1-8 bytes an element), and a loop reading a list
+kept narrow stays on one thread (alone_why). A list read by a loop with a parallel form whose passes
+do enough to be worth threads (a call or a loop, pm_work) isn't kept narrow any more (nl_uses); loops
+whose passes do little still read it narrow. Narrow-list targeted tests 27/27, run_memory 8/8.
+
 **Found by the gate.** (1) Adaptive memoization lost recursive functions (run_memo's fib and ed:
 "cached: none"): they now fork, and the copy without sites bypassed the cache. A function the memo
 counts (`--memo-train`) or caches doesn't fork: a cached recursion does less work than a forked one.
