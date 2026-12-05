@@ -2149,10 +2149,193 @@ static inline uint64_t vu_key_f64(double x) {
     memcpy(&b, &x, 8);
     return b >> 63 ? ~b : b | ((uint64_t)1 << 63);
 }
+/* ---- C kernels on several threads (the big sorts). Threads of their own that never run Vu code (no
+   allocator, no frames, no panics: plain C over plain memory), so a program whose Vu code runs on one
+   thread keeps VU_ONE_THREAD's statics, and the result never depends on the threads: each kernel
+   divides its work into the same parts however many threads take them. vu_kpar(fn, ctx, np) runs
+   fn(ctx, p) for p in 0..np, the calling thread taking parts too, and returns when all are done; one
+   kernel at a time in the process (another caller, a task on another thread, runs its parts itself),
+   and not inside a par loop's chunk (that thread's pool is busy). Workers start on first use, VU_KMAX
+   at most, and sleep between kernels. */
+#ifndef VU_WASI
+#define VU_KMAX 64
+typedef void (*vu_kfn)(void *, int64_t);
+/* one kernel's parts: next to take, left to finish, and the workers inside it (the caller waits for
+   both to reach 0 before the job, on its stack, goes away; a worker that wakes after that finds no job) */
+typedef struct { vu_kfn fn; void *ctx; int64_t np, next, left, inside; } vu_kjob;
+VU_G pthread_mutex_t vu_k_busy VU_GI(PTHREAD_MUTEX_INITIALIZER);
+VU_G pthread_mutex_t vu_k_mu VU_GI(PTHREAD_MUTEX_INITIALIZER);
+VU_G pthread_cond_t vu_k_go VU_GI(PTHREAD_COND_INITIALIZER);
+VU_G pthread_cond_t vu_k_done VU_GI(PTHREAD_COND_INITIALIZER);
+VU_G vu_kjob *vu_k_job;
+VU_G uint64_t vu_k_gen;
+VU_G int vu_k_started, vu_k_n;
+static int vu_kthreads(void) {
+    int n = __atomic_load_n(&vu_k_n, __ATOMIC_RELAXED);
+    if (n) return n;
+    const char *e = getenv("OMP_NUM_THREADS");
+    if (!e || !*e) e = getenv("VU_THREADS");
+    long v = e ? atol(e) : 0;
+    if (v <= 0) v = sysconf(_SC_NPROCESSORS_ONLN);
+    if (v <= 0) v = 1;
+    if (v > VU_KMAX) v = VU_KMAX;
+    __atomic_store_n(&vu_k_n, (int)v, __ATOMIC_RELAXED);
+    return (int)v;
+}
+/* parts taken until none are left (by the workers and the caller alike) */
+static void vu_k_take(vu_kjob *j) {
+    for (;;) {
+        int64_t p = __atomic_fetch_add(&j->next, 1, __ATOMIC_ACQ_REL);
+        if (p >= j->np) return;
+        j->fn(j->ctx, p);
+        if (__atomic_sub_fetch(&j->left, 1, __ATOMIC_ACQ_REL) == 0) {
+            pthread_mutex_lock(&vu_k_mu);
+            pthread_cond_broadcast(&vu_k_done);
+            pthread_mutex_unlock(&vu_k_mu);
+        }
+    }
+}
+static void *vu_k_worker(void *unused) {
+    (void)unused;
+    uint64_t seen = 0;
+    for (;;) {
+        pthread_mutex_lock(&vu_k_mu);
+        while (vu_k_gen == seen) pthread_cond_wait(&vu_k_go, &vu_k_mu);
+        seen = vu_k_gen;
+        vu_kjob *j = vu_k_job;
+        if (j) j->inside++;
+        pthread_mutex_unlock(&vu_k_mu);
+        if (!j) continue;
+        vu_k_take(j);
+        pthread_mutex_lock(&vu_k_mu);
+        if (--j->inside == 0) pthread_cond_broadcast(&vu_k_done);
+        pthread_mutex_unlock(&vu_k_mu);
+    }
+    return NULL;
+}
+/* whether kernels can run on threads now (else the caller runs every part, in order) */
+static bool vu_kpar_ok(void) {
+    if (vu_kthreads() < 2) return false;
+#if defined(VU_PAR) && !defined(_OPENMP)
+    if (vu_par_inside) return false;
+#endif
+    return true;
+}
+static void vu_kpar(vu_kfn fn, void *ctx, int64_t np) {
+    if (np <= 1 || !vu_kpar_ok() || pthread_mutex_trylock(&vu_k_busy) != 0) {
+        for (int64_t p = 0; p < np; p++) fn(ctx, p);
+        return;
+    }
+    if (!vu_k_started) {
+        vu_k_started = 1;
+        int n = vu_kthreads();
+        pthread_attr_t at;
+        pthread_attr_init(&at);
+        pthread_attr_setstacksize(&at, 256 * 1024);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        for (int i = 1; i < n; i++) {
+            pthread_t t;
+            if (pthread_create(&t, &at, vu_k_worker, NULL) != 0) break;
+        }
+        pthread_attr_destroy(&at);
+    }
+    vu_kjob j = {fn, ctx, np, 0, np, 0};
+    pthread_mutex_lock(&vu_k_mu);
+    vu_k_job = &j;
+    vu_k_gen++;
+    pthread_cond_broadcast(&vu_k_go);
+    pthread_mutex_unlock(&vu_k_mu);
+    vu_k_take(&j);
+    pthread_mutex_lock(&vu_k_mu);
+    while (__atomic_load_n(&j.left, __ATOMIC_ACQUIRE) > 0 || j.inside > 0) pthread_cond_wait(&vu_k_done, &vu_k_mu);
+    vu_k_job = NULL;
+    pthread_mutex_unlock(&vu_k_mu);
+    pthread_mutex_unlock(&vu_k_busy);
+}
+#else
+static bool vu_kpar_ok(void) { return false; }
+static int vu_kthreads(void) { return 1; }
+typedef void (*vu_kfn)(void *, int64_t);
+static void vu_kpar(vu_kfn fn, void *ctx, int64_t np) { for (int64_t p = 0; p < np; p++) fn(ctx, p); }
+#endif
+/* An LSD radix sort's passes over parts of the list (VU_PSORT_MIN elements and more, when kernels can
+   run on threads): each part counts its keys' byte, the counts give every part where each byte's
+   elements go (the parts in order, so equal bytes keep their order: stable, the same result as one
+   thread), and the parts move their elements there at once. VU_PSORT_PARTS parts, whatever the
+   threads. */
+#ifndef VU_PSORT_MIN
+#define VU_PSORT_MIN ((int64_t)1 << 18)
+#endif
+#define VU_PSORT_PARTS 64
+#define VU_PRADIX_FN(NAME, T, KEY, NB) \
+typedef struct { T *src, *dst; int64_t n; uint64_t flip; int b; int64_t (*cnt)[256]; int64_t (*all)[NB][256]; } NAME##_job; \
+/* (the first pass counts every byte, so bytes every key shares are skipped without a pass) */ \
+static void NAME##_count_all(void *p, int64_t part) { \
+    NAME##_job *j = (NAME##_job *)p; \
+    int64_t lo = j->n * part / VU_PSORT_PARTS, hi = j->n * (part + 1) / VU_PSORT_PARTS; \
+    int64_t (*c)[256] = j->all[part]; \
+    memset(c, 0, NB * 256 * sizeof(int64_t)); \
+    for (int64_t i = lo; i < hi; i++) { \
+        uint64_t k = KEY(j->src[i]) ^ j->flip; \
+        for (int b = 0; b < NB; b++) c[b][(k >> (8 * b)) & 255]++; \
+    } \
+} \
+static void NAME##_count(void *p, int64_t part) { \
+    NAME##_job *j = (NAME##_job *)p; \
+    int64_t lo = j->n * part / VU_PSORT_PARTS, hi = j->n * (part + 1) / VU_PSORT_PARTS; \
+    int64_t *c = j->cnt[part]; \
+    memset(c, 0, 256 * sizeof *c); \
+    int sh = 8 * j->b; \
+    for (int64_t i = lo; i < hi; i++) c[((KEY(j->src[i]) ^ j->flip) >> sh) & 255]++; \
+} \
+static void NAME##_move(void *p, int64_t part) { \
+    NAME##_job *j = (NAME##_job *)p; \
+    int64_t lo = j->n * part / VU_PSORT_PARTS, hi = j->n * (part + 1) / VU_PSORT_PARTS; \
+    int64_t *c = j->cnt[part]; \
+    int sh = 8 * j->b; \
+    for (int64_t i = lo; i < hi; i++) { \
+        T x = j->src[i]; \
+        j->dst[c[((KEY(x) ^ j->flip) >> sh) & 255]++] = x; \
+    } \
+} \
+static void NAME(T *a, T *buf, int64_t n, bool rev) { \
+    int64_t (*cnt)[256] = (int64_t (*)[256])malloc(VU_PSORT_PARTS * sizeof *cnt); \
+    int64_t (*all)[NB][256] = (int64_t (*)[NB][256])malloc(VU_PSORT_PARTS * sizeof *all); \
+    if (!cnt || !all) vu_oom(); \
+    NAME##_job j = {a, buf, n, rev ? UINT64_MAX : 0, 0, cnt, all}; \
+    vu_kpar(NAME##_count_all, &j, VU_PSORT_PARTS); \
+    bool fresh = true;   /* the counts in all are of the list as it is now */ \
+    for (int b = 0; b < NB; b++) { \
+        /* every key has this byte: nothing moves */ \
+        int64_t tot = 0, top = 0; \
+        for (int v = 0; v < 256; v++) { \
+            int64_t c = 0; \
+            for (int q = 0; q < VU_PSORT_PARTS; q++) c += all[q][b][v]; \
+            if (c > top) top = c; \
+            tot += c; \
+        } \
+        if (top == tot) continue; \
+        j.b = b; \
+        if (fresh) { for (int q = 0; q < VU_PSORT_PARTS; q++) memcpy(cnt[q], all[q][b], sizeof cnt[q]); } \
+        else vu_kpar(NAME##_count, &j, VU_PSORT_PARTS); \
+        /* where each part's elements of each byte go: bytes in order, parts in order within a byte */ \
+        int64_t at = 0; \
+        for (int v = 0; v < 256; v++) \
+            for (int q = 0; q < VU_PSORT_PARTS; q++) { int64_t c = cnt[q][v]; cnt[q][v] = at; at += c; } \
+        vu_kpar(NAME##_move, &j, VU_PSORT_PARTS); \
+        fresh = false; \
+        T *t = j.src; j.src = j.dst; j.dst = t; \
+    } \
+    if (j.src != a) memcpy(a, j.src, (size_t)n * sizeof(T)); \
+    free(all); \
+    free(cnt); \
+}
 /* An LSD radix sort of a (n elements of T) by KEY, through buf (room for n): stable. NB is how many
    low bytes of the keys can differ (sizeof the key's type). */
 #define VU_RADIX_FN(NAME, T, KEY, NB) \
+VU_PRADIX_FN(NAME##_par, T, KEY, NB) \
 static void NAME(T *a, T *buf, int64_t n, bool rev) { \
+    if (n >= VU_PSORT_MIN && vu_kpar_ok()) { NAME##_par(a, buf, n, rev); return; } \
     int64_t (*cnt)[256] = (int64_t (*)[256])calloc(NB, sizeof *cnt); \
     if (!cnt) vu_oom(); \
     uint64_t flip = rev ? UINT64_MAX : 0; \
