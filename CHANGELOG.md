@@ -7818,7 +7818,10 @@ the one in order. 400,000 passes of a 200-step function: a hit at pass 320,000 i
   searches and sums under them run as written (`vu_red_nch` gives 1); a search that calls the
   function it's in stays on one thread; and through another function (1758: f calls g, which calls f
   in a search) the work stays bounded (a tree of 2 million nodes: 0.024 s, 0.028 s on one thread).
-  Stage 1 then builds stage 2 in 42 s.
+  Stage 1 then builds stage 2 in 42 s. `run_selfhost.sh` also said the seed was stale: build.sh
+  builds with `VU_PARMAP=off` and the script didn't, so their C differed. It now builds its stages as
+  build.sh does, and has a step of its own for what found the hang: the compiler built with its loops
+  on threads must build the compiler to the same C (it does; 114 s for the whole script).
 
 **Parallel recursion without a tree** (`fj_find`, `fj_stmt_s`, `fj_begin` in c4_stmt.vu). A pure
 function whose parameters are all Ints, Floats and Bools gets a fork-join site at two statements in a

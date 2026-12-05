@@ -11,13 +11,18 @@ work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 export VU_STD="$PWD/std"
 fail=0
 cd compiler   # (built as build.sh does, so the #line paths in the C match the seed's)
-./vuc build vuc.vu --debug -o "$work/s1" || exit 1
-"$work/s1" build vuc.vu -o "$work/s2" --emit-c "$work/2.c" || exit 1
-"$work/s2" build vuc.vu --debug -o "$work/s3" --emit-c "$work/3.c" || exit 1
+# (and with VU_PARMAP=off, as build.sh: the seed builds with a plain cc, no -DVU_PAR -pthread)
+VU_PARMAP=off ./vuc build vuc.vu --debug -o "$work/s1" || exit 1
+VU_PARMAP=off "$work/s1" build vuc.vu -o "$work/s2" --emit-c "$work/2.c" || exit 1
+VU_PARMAP=off "$work/s2" build vuc.vu --debug -o "$work/s3" --emit-c "$work/3.c" || exit 1
 if cmp -s "$work/2.c" "$work/3.c"; then echo "ok   fixed point ($(wc -l <"$work/2.c") lines of C)"; else echo "FAIL no fixed point"; fail=1; fi
+# the compiler built with its loops on threads (parallel maps, element loops, sums, searches) builds
+# the same compiler
+./vuc build vuc.vu -o "$work/sp" || exit 1
+if VU_PARMAP=off timeout 600 "$work/sp" build vuc.vu --debug -o "$work/s5" --emit-c "$work/5.c" >/dev/null 2>&1 && cmp -s "$work/3.c" "$work/5.c"; then echo "ok   the compiler with its loops on threads builds the same compiler"; else echo "FAIL the compiler with its loops on threads doesn't build the same compiler"; fail=1; fi
 if cmp -s "$work/2.c" vuc_seed.c; then echo "ok   compiler/vuc_seed.c is up to date"; else echo "FAIL compiler/vuc_seed.c is stale: run compiler/build.sh"; fail=1; fi
 ${CC:-cc} -std=gnu11 -fwrapv -fno-math-errno -fno-trapping-math -ffp-contract=off -w -O1 vuc_seed.c -o "$work/seed" -lm
-"$work/seed" build vuc.vu --debug -o "$work/s4" --emit-c "$work/4.c" >/dev/null 2>&1
+VU_PARMAP=off "$work/seed" build vuc.vu --debug -o "$work/s4" --emit-c "$work/4.c" >/dev/null 2>&1
 if cmp -s "$work/2.c" "$work/4.c"; then echo "ok   the seed alone builds the same compiler"; else echo "FAIL the seed doesn't rebuild the compiler"; fail=1; fi
 pass=0; bad=0
 cd ../tests/selfhost
