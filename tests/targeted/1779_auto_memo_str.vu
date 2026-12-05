@@ -1,0 +1,55 @@
+# attack: Str arguments and results cached by default: an edit distance recursing on slices, a Str-returning recursion with far more keys than its 512 entries (evicted results must stay valid), keys over the 64-byte limit (not cached, computed as written), and a glob match passing its Strs on unchanged (not cached) with the same answers
+# expect: output 1578 66654 862708771 84 A_B|HELLO_WORLD|ABCD 15
+fn lev(a: Str, b: Str) -> Int:
+  if a.len == 0: return b.len
+  if b.len == 0: return a.len
+  if a[0] == b[0]: return lev(a[1..a.len], b[1..b.len])
+  let x = lev(a[1..a.len], b)
+  let y = lev(a, b[1..b.len])
+  let z = lev(a[1..a.len], b[1..b.len])
+  var m = x
+  if y < m: m = y
+  if z < m: m = z
+  return 1 + m
+
+# the Stern-Brocot path to n/d as a Str of L and R, built recursively
+fn path(n: Int, d: Int) -> Str:
+  if n == d: return ""
+  if n < d: return "L" + path(n, d - n)
+  return "R" + path(n - d, d)
+
+fn shout(s: Str) -> Str:
+  if s.len == 0: return ""
+  let c = s[0..1]
+  let up = c.upper() if c != "-" else "_"
+  return up + shout(s[1..s.len])
+
+fn glob(p: Str, i: Int, s: Str, j: Int) -> Bool:
+  if i == p.len: return j == s.len
+  if p[i] == '*': return glob(p, i + 1, s, j) or (j < s.len and glob(p, i, s, j + 1))
+  if j < s.len and (p[i] == '?' or p[i] == s[j]): return glob(p, i + 1, s, j + 1)
+  return false
+
+fn main():
+  let words = ["kitten", "sitting", "saturday", "sunday", "rosettacode", "raisethysword", "intention", "execution", ""]
+  var t = 0
+  for i in 0..words.len:
+    for j in 0..words.len: t += lev(words[i], words[j])
+  let long = "abcdefghijklmnopqrstuvwxyz0123456789-abcdefghijklmnopqrstuvwxyz"
+  t += lev(long, long + "!") * 1000
+  var h = 0
+  var tot = 0
+  for r in 0..3:
+    for n in 1..60:
+      for d in 1..40:
+        let p = path(n, d)
+        tot += p.len
+        for k in 0..p.len:
+          if p[k] == 'R': h = (h * 31 + k + 1) % 1000000007
+  var sh = ""
+  for w in ["a-b", "hello-world", long, "a-b"]: sh = sh + shout(w) + "|"
+  var g = 0
+  for s in ["abcabc", "aXbYc", "abc", "cab", "aaaaaaaaab"]:
+    for p in ["a*c", "*b*", "a?c", "*", "a*a*a*b"]:
+      if glob(p, 0, s, 0): g += 1
+  print("{t} {tot} {h} {sh.len} {sh[0..20]} {g}")

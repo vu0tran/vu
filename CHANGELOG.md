@@ -8003,3 +8003,37 @@ s for 409.6M elements, C without checks 0.159 s, C with the checks deferred into
 tried copy for list writes wouldn't help: ARM has no 64-bit vector multiply. Fork-join for any two
 pure calls in a row (the parallel recursion only takes a tree's two links): a larger change.
 n-body's remaining 29% to Rust needs the list's length known when compiling.
+
+**Purity through a context struct's fields.** A function taking a struct that holds a handle (a
+`Memo`, an `Ffi`, a channel, a closure) among its fields was impure even when it never touched the
+handle, so a typical checker or linter function, `ty(c: Ctx, node: Int)`, could never run on threads
+in a loop or be computed once. Now taking such a struct keeps a function pure while it reads none of
+the fields whose type holds a handle (pure_guarded, pure_bfield: by the field's name, so a same-named
+field of another type only makes more functions impure), and a loop on threads may use such a struct
+(ap_walk refuses a read of one of those fields from it, from a value the body made, or from one it
+computes). An enum carrying a handle stays impure to take (a `match` binds it with no field read), as
+does a generic struct whose type argument is a handle.
+- Pure functions, outside std (`vu check --pure`): vlint 2,404 → 2,568 of 6,252; vtsc 370 → 527 of
+  2,658; golint 709 → 944 of 2,204 (and 490 → 634 deterministic but writing a var parameter).
+- Loops on the pool: golint 35 → 68, vlint 64 → 66.
+- Speed: none measured on the tools. vgolint's output on x/tools is the same and it takes 0.33 s either
+  way; their hot loops change their context (`var c`) or go through C tables, which no purity rule
+  makes pure. What still keeps most loops of the three on one thread isn't purity: a map or filter
+  through a value that isn't a variable (`for x in c.items`), a range with a call or an index in it,
+  a `continue`.
+
+**Str arguments cached by default, for recursion on a different Str.** memo_auto took only numbers;
+it now takes Str arguments and results when the function calls itself with a different Str in one of
+those places: edit distance recursing on slices, 10.0 G instructions uncached and 21 M cached (eight
+words, every pair). 512 entries (its first window ends after 4,096 lookups); a key over 64 bytes isn't
+looked up. Two narrower first tries, measured on vlint's serial instructions (2,177 M uncached):
+- Every Str function that loops or calls itself: 230 functions cached in vlint, mostly scanners whose
+  Str is a whole file (too long a key, but the wrapper's checks stay on every call): 2,229 M, +2.4%.
+- Every Str function that calls itself: 3 glob matchers passing their pattern and path on unchanged
+  with indexes, hashing both whole Strs at each step to save a few compares: 2,190 M, +0.6%. A smaller
+  first window didn't change that; building vlint with just those 3 left out did (2,179 M).
+- Now: vlint caches the 8 it did, 2,180 M (+0.05%, noise), the same output.
+1778–1780: functions taking context structs with channels and closures among their fields, through a
+view, a nested struct, a list, a callee, an enum, a generic box and a list of closures (every send in
+order), a pure one summed on the pool; Str caching with eviction (a Stern-Brocot path for 2,301
+fractions, 3 rounds), keys over 64 bytes and a glob left uncached; sanitizers and TSan clean.

@@ -1,0 +1,72 @@
+# attack: a context struct with handles among its fields (a channel, in a nested struct too, and a closure): a function that reads only its other fields is pure (its loop may run on threads, its calls cached); one that reaches a handle (directly, through a local view, a nested struct, a list of contexts, a callee, or the closure) keeps every call, in order
+# expect: output 1059719200 10 330 200 10200 302 12920 15 1120 27716
+type Inner:
+  ch: Chan[Int]
+
+type Ctx:
+  w: [Int]
+  k: Int
+  ch: Chan[Int]
+  inner: Inner
+  f: fn(Int)
+
+fn weight(c: Ctx, i: Int) -> Int:
+  var t = 0
+  for j in 0..300: t += (c.w[(i + j) % c.w.len] * c.k + j) % 1000
+  return t
+
+fn via_direct(c: Ctx, i: Int) -> Int:
+  c.ch.send(i)
+  return 1
+
+fn via_view(c: Ctx, i: Int) -> Int:
+  let inn = c.inner
+  inn.ch.send(i)
+  return 1
+
+fn via_list(cs: [Ctx], i: Int) -> Int:
+  cs[0].inner.ch.send(i)
+  return 1
+
+fn via_callee(c: Ctx, i: Int) -> Int:
+  return via_direct(c, i) + 1
+
+fn via_closure(c: Ctx, i: Int) -> Int:
+  c.f(i)
+  return 1
+
+# the values in ch, n of them, in order: their sum weighted by position
+fn drain(ch: Chan[Int], n: Int) -> Int:
+  var t = 0
+  for k in 0..n:
+    let v = ch.recv() else -1000000
+    t += (k + 1) * v
+  return t
+
+fn main():
+  let ch: Chan[Int] = chan(1000)
+  let ich: Chan[Int] = chan(1000)
+  let side: Chan[Int] = chan(1000)
+  let side2 = side.share()
+  let side3 = side.share()
+  let c = Ctx([3, 1, 4, 1, 5, 9, 2, 6], 7, ch.share(), Inner(ich.share()), own fn(x) => side.send(x))
+  var s = 0
+  for i in 0..20000: s += weight(c, i % 50)
+  var a = 0
+  for i in 0..10: a += via_direct(c, i)
+  let d1 = drain(ch, 10)
+  var b = 0
+  for i in 0..100: b += via_view(c, i % 3)
+  for i in 0..100: b += via_direct(c, (i * 7) % 5)
+  let d2 = drain(ch, 100)
+  var cs: [Ctx] = []
+  cs.push(Ctx([1], 1, ch.share(), Inner(ich.share()), own fn(x) => side2.send(x + 100)))
+  var d = 0
+  for i in 0..100: d += via_list(cs, i % 4)
+  for i in 0..101: d += via_callee(c, i % 6)
+  let d3 = drain(ch, 101)
+  var e = 0
+  for i in 0..15: e += via_closure(c, i)
+  let d4 = drain(side3, 15)
+  let d5 = drain(ich, 200)
+  print("{s} {a} {d1} {b} {d2} {d} {d3} {e} {d4} {d5}")

@@ -839,6 +839,15 @@ fn ap_walk(g: G, e: Node, decls: {Str: Bool}) -> Str:
   if k == "spawn" or k == "select" or k == "lambda" or k == "fnstmt": return "it has a " + k
   if k == "range" and e.is_par and not e.name.startswith("unordered__c"): return "it has a par loop"
   if k == "field" and e.name == "unique": return "it writes a Shared value"
+  # (a field whose type holds a handle, read from a value that may hold one: one of the body's own, one
+  # it computes, or a context struct from outside, whose handles are reached only this way)
+  if k == "field" and e.name in g.ap_bfields and e.kids.len > 0:
+    let r = ap_root(e.kids[0])
+    var risky = r == "?" or r in decls or r.startswith("unordered__")
+    if not risky:
+      let v = lookup(g, r)
+      risky = v < 0 or pure_bad_type(g.vars[v].ty, g.ap_held) != ""
+    if risky: return "it reads the field " + e.name + " (it holds a handle)"
   if k == "assign":
     let r = ap_root(e.kids[0])
     if not (r in decls) and not r.startswith("unordered__"): return "it writes " + r
@@ -853,7 +862,7 @@ fn ap_walk(g: G, e: Node, decls: {Str: Bool}) -> Str:
       let v = lookup(g, e.name)
       if v >= 0:
         let b = pure_bad_type(g.vars[v].ty, g.ap_held)
-        if b != "": return "it uses " + e.name + " (" + b + ")"
+        if b != "" and not pure_guarded(g.vars[v].ty, g.ap_held, g.ap_structs): return "it uses " + e.name + " (" + b + ")"
       elif e.name in g.fns or e.name in g.ap_fns: return "it uses the function " + e.name + " as a value"
     return ""
   if k == "call" and e.kids.len > 0:
