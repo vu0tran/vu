@@ -1,0 +1,14 @@
+# attack: a pipeline whose call panics on a chunk past the first: the loop as written runs, its prints before the panic, then the panic of pass 70000
+# expect: panic index 70 out of bounds for a list of length 70
+fn h(xs: [Int], i: Int) -> Int:
+  var x = xs[i / 1000]
+  for k in 0..200: x = (x * 31 + k) % 1000003
+  return x
+
+fn main():
+  let xs = [1] * 70
+  var s = 0
+  for i in 0..100000:
+    if i % 10000 == 0: print("at {i}")
+    s = (s * 3 + h(xs, i)) % 1000000007
+  print("{s}")

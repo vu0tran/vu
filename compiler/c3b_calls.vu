@@ -1458,6 +1458,61 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
 # A parallel map's pieces (parmap_wrap in c1_front.vu; vu_pm_* in the runtime).
 fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   if n == "parmap__now": return CT("((int64_t)vu_ap_now())", "Int")
+  # (an Int reduction's pieces: parred_wrap in c1_front.vu; vu_red_* in the runtime)
+  if n == "parred__ok": return CT("vu_red_ok()", "Bool")
+  # (a search's pieces: parfind_wrap; PB[0] holds the lowest chunk that has found)
+  # (a pipeline's results: an empty list of what its call gives, the call not made)
+  if n == "parpipe__empty":
+    let t = probe_type(&g, e.kids[1].kids[0])
+    let lt = reg(&g, "[" + t + "]")
+    return CT("((" + ct(g, lt) + "){{0}})", lt)
+  # (a pipeline's result for pass K, moved out: no pass reads another's, and each is taken once, by the
+  # statement it's for; parpipe__forget then frees V's buffer and none of its elements)
+  if n == "parmap__lib": return CT("vu_in_lib()", "Bool")
+  if n == "parpipe__passes":
+    let k = value(&g, e.kids[1].kids[0], "Int")
+    return CT("(vu_pipe_n = " + k.code + ")", "~void")
+  if n == "parpipe__take":
+    let pv = place(&g, e.kids[1].kids[0])
+    let k = value(&g, e.kids[2].kids[0], "Int")
+    return CT("(" + pv.code + ".data[" + k.code + "])", inner_of(pv.ty))
+  if n == "parpipe__forget":
+    let pv = place(&g, e.kids[1].kids[0])
+    write_check(&g, pv, e.line, false)
+    let d = tmp(&g)
+    return CT("({{ " + ct(g, pv.ty) + " *" + d + " = &" + pv.code + "; if (" + d + "->cap) vu_lfree(" + d + "->data, (size_t)" + d + "->cap * sizeof(" + ct(g, inner_of(pv.ty)) + ")); " + d + "->data = NULL; " + d + "->len = 0; " + d + "->cap = 0; }})", "~void")
+  # (a declaration, as the statement it is: to the end of the block, vu_red_deep is one more)
+  if n == "parfind__deep": return CT("int " + tmp(&g) + " __attribute__((cleanup(vu_red_leave), unused)) = vu_red_enter()", "~void")
+  if n == "parfind__past" or n == "parfind__hit":
+    let pp = place(&g, e.kids[1].kids[0])
+    let cv = value(&g, e.kids[2].kids[0], "Int")
+    if n == "parfind__hit": return CT("vu_find_hit((" + pp.code + ").data, " + cv.code + ")", "~void")
+    return CT("(__atomic_load_n((" + pp.code + ").data, __ATOMIC_RELAXED) < " + cv.code + ")", "Bool")
+  # (an element loop that reads what it writes: its outputs copied aside, and back after a panic)
+  if n == "parelem__snap":
+    let pp = place(&g, e.kids[1].kids[0])
+    let et = ct(g, inner_of(pp.ty))
+    let r = tmp(&g)
+    let src = tmp(&g)
+    return CT("({{ " + ct(g, pp.ty) + " *" + src + " = &" + pp.code + "; " + ct(g, pp.ty) + " " + r + " = {{0}}; vu_reserve_" + mg(g, pp.ty) + "(&" + r + ", " + src + "->len, {e.line}); if (" + src + "->len) memcpy(" + r + ".data, " + src + "->data, (size_t)" + src + "->len * sizeof(" + et + ")); " + r + ".len = " + src + "->len; " + r + "; }})", pp.ty)
+  if n == "parelem__back":
+    let po = place(&g, e.kids[1].kids[0])
+    write_check(&g, po, e.line, false)
+    let ps = place(&g, e.kids[2].kids[0])
+    let et = ct(g, inner_of(po.ty))
+    return CT("({{ if ((" + ps.code + ").len) memcpy((" + po.code + ").data, (" + ps.code + ").data, (size_t)(" + ps.code + ").len * sizeof(" + et + ")); }})", "~void")
+  if n == "parred__nch":
+    let a = value(&g, e.kids[1].kids[0], "Int")
+    let b = value(&g, e.kids[2].kids[0], "Int")
+    return CT("vu_red_nch(" + a.code + ", " + b.code + ")", "Int")
+  if n == "parred__lo":
+    var cs: [Str] = []
+    for i in 1..5: cs.push(value(&g, e.kids[i].kids[0], "Int").code)
+    return CT("vu_red_lo(" + join(cs, ", ") + ")", "Int")
+  if n == "parred__fits":
+    let s = value(&g, e.kids[1].kids[0], "Int")
+    let pp = place(&g, e.kids[2].kids[0])
+    return CT("vu_red_fits(" + s.code + ", (" + pp.code + ").data, (" + pp.code + ").len)", "Bool")
   if n == "parmap__nch" or n == "parmap__go":
     let a = value(&g, e.kids[1].kids[0], "Int")
     let b = value(&g, e.kids[2].kids[0], "Int")
@@ -1485,10 +1540,12 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   let t = tmp(&g)
   let k = tmp(&g)
   let s = tmp(&g)
+  # (parpipe__join: every part, P[0] too, since a pipeline's chunk 0 fills its own part)
+  let k0 = "0" if n == "parpipe__join" else "1"
   var c = "({{ " + lt + " *" + d + " = &" + po.code + "; " + ct(g, pp.ty) + " *" + ps + " = &" + pp.code + "; int64_t " + t + " = 0; "
-  c += "for (int64_t " + k + " = 1; " + k + " < " + ps + "->len; " + k + "++) " + t + " += " + ps + "->data[" + k + "].len; "
+  c += "for (int64_t " + k + " = " + k0 + "; " + k + " < " + ps + "->len; " + k + "++) " + t + " += " + ps + "->data[" + k + "].len; "
   c += "vu_reserve_" + mg(g, po.ty) + "(" + d + ", " + t + ", {e.line}); "
-  c += "for (int64_t " + k + " = 1; " + k + " < " + ps + "->len; " + k + "++) {{ " + lt + " *" + s + " = &" + ps + "->data[" + k + "]; "
+  c += "for (int64_t " + k + " = " + k0 + "; " + k + " < " + ps + "->len; " + k + "++) {{ " + lt + " *" + s + " = &" + ps + "->data[" + k + "]; "
   c += "if (" + s + "->len) {{ memcpy(" + d + "->data + " + d + "->len, " + s + "->data, (size_t)" + s + "->len * sizeof(" + et + ")); " + d + "->len += " + s + "->len; }} "
   c += "if (" + s + "->cap) vu_lfree(" + s + "->data, (size_t)" + s + "->cap * sizeof(" + et + ")); " + s + "->data = NULL; " + s + "->len = 0; " + s + "->cap = 0; }} }})"
   return CT(c, "~void")

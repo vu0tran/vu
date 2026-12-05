@@ -1,0 +1,34 @@
+# attack: parallel recursion without a tree: n += f(a...) twice in a row in pure functions of Ints, Floats and Bools (Fibonacci, a range split in halves, name + k and name - k arguments, not of a Bool, Float arithmetic), single long calls that turn their sites on as they go
+# expect: output 196418 500001320166 803754
+fn fib(k: Int) -> Int:
+  if k < 2: return k
+  var n = 0
+  n += fib(k - 1)
+  n += fib(k - 2)
+  return n
+
+fn leaf(i: Int) -> Int:
+  var x = i
+  for k in 0..40: x = (x * 31 + k) % 1000003
+  return x
+
+fn dc(lo: Int, hi: Int) -> Int:
+  if hi - lo <= 16:
+    var s = 0
+    for i in lo..hi: s += leaf(i)
+    return s
+  let mid = lo + (hi - lo) / 2
+  var n = 0
+  n += dc(lo, mid)
+  n += dc(mid, hi)
+  return n
+
+fn h(k: Int, d: Int, f: Bool, w: Float) -> Int:
+  if d == 0: return (1 if f else 2) + int(w)
+  var n = 0
+  n += h(k + 1, d - 1, not f, w * 0.5)
+  n += h(k - 1, d - 1, f, w + 1.0)
+  return n
+
+fn main():
+  print("{fib(27)} {dc(0, 1000000)} {h(0, 18, true, 3.0)}")

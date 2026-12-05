@@ -7687,3 +7687,292 @@ the eight examples; `vu check --pure` too).
   vchar's mesher: 0.81 s of CPU against 9.3 s cold; a first measurement that rebuilt everything had
   another file changed too). The other whole-program walks (`jz_decls`, `len_literals`, `ph_calls`,
   `fr_from_json`, `thr_walk`) each run once and cost about 2%: merging them is a larger change.
+
+## Loops on threads by themselves, big sorts on every core (branch vu-beast)
+
+The question was where a 4x comes from now that one core runs at C's speed (every benchmark within
+1.16x of C). Not from the code generator: the cores and vector lanes a program leaves idle. This
+branch puts more plain loops on the pool, with their results and panics exactly as in order, and
+spreads big sorts over the cores. Measured on a 10-core M1 Max (load 1.3-2.9 from other sessions).
+
+**Element loops** (`parelem_wrap` in c1_front.vu, `s_parelem` in c4_stmt.vu). `for i in a..b:
+out[i] = f(i)` (and `grid[i][j] = v`, `ps[i].x = v`, writes on only some passes) is kept as written
+and, beside it, as a `par for` (op `auto`) that the checker picks when autopar's rules hold
+(`ap_walk`, with the outputs as the body's own) and the outputs are lists the body uses only at
+exactly the counter. Its chunks are the par loop's (16 a thread), run by `vu_par_run_auto_ck`: the
+first timed, the rest on the pool only if they'd take over 0.2 ms. A panic is caught, and the first
+failing chunk in order runs again: its passes only write what they'd write again. A loop that reads
+what it writes (`a[i] += e`, `b[i] = f(b[i])`) needs plain elements: each output is copied aside
+(`parelem__snap`), the chunks run with panics caught and noted (`vu_par_run_try_ck`), and after a
+panic the lists are put back (`parelem__back`) and the loop runs as written. `for var x in xs` is that
+loop over `0..xs.len` with `xs[$x]` for `x` (`parvar_wrap`); the loop as written stays.
+200,000 calls of a 200-step function into `out[i]`: 0.15 s on one thread, 0.02 s (median of 5).
+
+**Int reductions** (`parred_wrap`, `s_parred`). `s += e`, `s -= e`, `m = max(m, e)`, `m = min(m, e)`
+on Ints from outside, read nowhere else: chunks (16 a thread, at most one a pass) each keep their own
+sums and the sum of the absolute values they added (`A += abs(T)`), in lists indexed by the chunk.
+Afterwards the sums are added on only when `|s|` plus the absolute sums fits in an Int
+(`vu_red_fits`, in 128 bits): then every prefix of every order is in range, so the result is the one
+in order. Otherwise, or when a chunk panicked (caught by `vu_rt_one`, a trampoline inside
+`vu_par_run_auto`, which then never runs anything again), the loop as written runs from its start:
+the body is pure, and the accumulators haven't changed. An Int sum of 300,000 such calls: 0.46 s,
+0.06 s.
+
+**Sorts** (`VU_PRADIX_FN` in runtime.c). An LSD radix sort of at least 2^18 elements runs its passes
+in 64 parts on `vu_kpar`'s threads: one pass counts every byte for every part (bytes all keys share
+are skipped), and each moving pass gives every part its own offsets (bytes in order, parts in order
+within a byte), so it is stable and the result is one thread's. The threads are their own, run no Vu
+code (no allocator, frames or panics) and start on first use, so a program whose Vu code runs on one
+thread keeps `VU_ONE_THREAD`. Ints, Floats, Bytes, Bools, narrow lists and the keys of Str and `key:`
+sorts; not `by:` (its comparison is Vu code). 4M Ints and 4M Floats sorted: 94 -> 25 ms; 16M of each:
+350 -> 87 ms; 262,144: 10.2 -> 5.3 ms.
+
+**What it costs.** The parser scans every loop once more for both rewrites (one walk for
+declarations, one for outputs and accumulators): checking vuc.vu took 3.374 G instructions against
+3.383 G with the rewrites cut out, 3.392 G with the scan alone and 3.447 G with everything (+1.9%;
+vlint +1.3%). The 45 loops of the compiler's own source that get a parallel form account for 1.6%,
+and taking out the reduction's fallback copy and the second copy of each form changed nothing, so
+the cost is in the later walks over the forms; not found. The compiler itself is built with
+`VU_PARMAP=off`: its C must build with bootstrap.sh's plain `cc` (no `-DVU_PAR -pthread`). The first
+commit of this branch had broken that (three of the compiler's loops became par loops); a fresh
+worktree bootstrapped from the seed since.
+
+**Attack rounds.**
+
+- Round 1 (element loops; 1739-1741): fourteen shapes against Python (nested element loops, Str
+  elements, offset and empty ranges, a call from inside a `par for`, `+=` kept in order), panics on
+  several threads at once, a list shorter than the range. Nothing found; ASan/UBSan and TSan clean.
+  A counter shadowed in the body was my idea of an attack: Vu rejects the shadowing.
+- Round 2 (sorts; 1742): Ints both ways, Floats with NaN and -0.0, `key:` sorts with ties both ways,
+  Strs, a narrow list past 2^20, threads against one thread. Found: workers that woke late took a
+  part of the next kernel with the previous kernel's function and context (a crash about one run in
+  ten at 262,144 elements); fixed with a job on the caller's stack that workers join and leave under
+  the lock. Then 120 runs clean, TSan clean. My mistakes: a 64-bit LCG that overflows Vu's checked
+  Ints, and a Python model with floor `%`.
+- Round 3 (reductions; 1743-1746): partial sums that would overflow in another order, a term of
+  -2^63 (`abs` overflows in the chunk, the loop reruns), a sum that climbs past the top and comes
+  back, an overflow early with an index failure late on another thread, `var` parameters, mixed `+=`
+  and `max` (kept), Float sums (kept). Nothing found: results, messages and backtraces as in order.
+- Round 4 (the full targeted suite, 1273 tests): one failure, 1328: `match var h.sh:` changed `h`
+  from outside in a reduction's body, and `ap_walk` let it through, so the par loop's rule 6 rejected
+  the program. The same hole was in the parallel maps before this branch (a map with a `match var` on
+  an outside variable didn't compile; checked with main's compiler: 1750). Fixed in `ap_walk`.
+- Round 5 (read-modify-write and `for var`; 1747-1749): plain structs' fields, a `var`-parameter call
+  on the element, a `[Str]` (kept), and a panic whose message reads the element's value, so the
+  copy-back shows: in order it names 15 + 120007, and so does the threaded run.
+
+- Round 6 (the full gate, on this Mac): `vu check --checks` on four older tests showed that the
+  parallel form took loops away from what they already got on one thread. A list read by a loop with
+  a parallel form beside it was no longer kept narrow or as bits (`nl_uses` and `bits_reads` saw the
+  par loop in the wrapper), so the lists lost their narrow form for the whole block even when the
+  parallel form wasn't picked (1387, 1082). Nests that are tiled or reordered (1441, 1445, 1449),
+  lookups fetched ahead (1082) and searches through an index (1306) gave way to chunks without them.
+  Fixed: both walks look at the loop as written (a list an element loop writes at its counter still
+  isn't kept narrow, so that loop can go to threads), and `alone_why` keeps a loop on one thread when
+  it reads a list kept narrow or as bits, when `tile_would` take its nest, when it searches through an
+  index (`lix_names`, split out of `lix_loop`), or when its lookups would be fetched ahead. Notes for
+  loops kept in order were noise (every Float sum said "s isn't an Int"), and a note ahead of the
+  tiling one broke `grep -A1`: only picked loops get a note now. The rest of the Mac gate's failures
+  are this machine's (no LeakSanitizer, static linking, OpenSSL headers or Linux network stack;
+  Python's Unicode tables, HTML tokenizer and time zones differ from the reference models'), as on
+  main earlier; the 11 differential differences are as many as main's on this Mac. CI runs the gate
+  on Linux.
+
+**On the benchmarks.** binary-trees' `total += check(make(d))` is an Int sum the reductions take:
+binary-trees 21 on the M1 Max, 2.07 s to 0.35 s (three runs each, load about 5 from other sessions),
+peak memory 137 MB to 440 MB (ten threads each hold a tree). The other examples' hot loops are already
+`par for` (spectral-norm, mandelbrot) or have loop-carried state (n-body, fannkuch-redux, nsieve).
+
+**Searches** (`parfind_wrap`, `s_parfind`). A loop whose body has one `if COND: T; break` (or
+`return`) at its top and is otherwise a parallel map's: the chunks (16 a thread) record their first
+pass with `COND` true (`PH[C]`, `HI` for none), and one cell, `PB[0]`, holds the lowest chunk that has
+found (`vu_find_hit`, a compare-and-swap); a chunk past it doesn't start, and one running stops at its
+next pass. Then the loop as written runs from the first pass found (from its start after a panic, from
+its end when nothing was found): `T` runs only there, so it may change anything, and the result is
+the one in order. 400,000 passes of a 200-step function: a hit at pass 320,000 in 0.030 s instead of
+0.266 s, at 30,000 in 0.006 s instead of 0.023 s; at 1,000, inside the first chunk, 1.0 ms instead of
+0.8 ms (the other chunks wake the pool to find they have nothing to do).
+
+- Round 7 (searches; 1751-1754): 40 targets in a range and past its end, `[Str]` searches in
+  functions that return from the if, a range of negative passes, an empty one, a condition that reads
+  what the if's block changes, searches nested in a loop, a list of structs through a field chain,
+  empty lists, 60 searches of random lengths against Python, a panic before the first hit on another
+  chunk and one after it. Found: the first form marked "nothing found" with -1, so a hit at a negative
+  pass (`for i in -50..-10`) counted as none, and the loop as written started at its end: the variable
+  kept its first value. Fixed with `HI` as the mark (no pass is `HI`). My mistakes: a
+  `sed` that left half a loop in a test, a model of a function that always returned 0 on a match.
+  ASan/UBSan and TSan clean. Then `run_cli.sh`: an outer loop in 1304 lost its index on `r`, because
+  `lix_scan` saw `r` read in the search's par loop. It now looks at such a loop as written, and
+  `alone_why` keeps a loop on one thread when a list it reads is searched through an index around it
+  (the index is built as the searches go; the outer loop's copy without one still gets the parallel
+  search).
+
+- Round 7b (`run_selfhost.sh`, whose stage 1 is the compiler built with the parallel forms): stage 1
+  never finished building stage 2 (67 minutes, spinning in `rgn_reads`). `rgn_reads` is a search
+  that calls itself (`for k in e.kids: if not rgn_reads(..): return false`), and the runtime runs chunk
+  0, and the chunks it keeps in place, on the caller's thread without `vu_par_inside`: so the searches
+  under chunk 0 went to chunks of their own, and each level ran its first hit's pass twice (once in a
+  chunk, once in the loop as written), 2^depth. Fixed three ways: `vu_red_deep`, one more inside a
+  search's or sum's chunks (`vu_rt_one`, put back after a caught panic) and to the end of the block
+  after `parfind__deep()`, the statement before the loop as written from the first hit, makes the
+  searches and sums under them run as written (`vu_red_nch` gives 1); a search that calls the
+  function it's in stays on one thread; and through another function (1758: f calls g, which calls f
+  in a search) the work stays bounded (a tree of 2 million nodes: 0.024 s, 0.028 s on one thread).
+  Stage 1 then builds stage 2 in 42 s. `run_selfhost.sh` also said the seed was stale: build.sh
+  builds with `VU_PARMAP=off` and the script didn't, so their C differed. It now builds its stages as
+  build.sh does, and has a step of its own for what found the hang: the compiler built with its loops
+  on threads must build the compiler to the same C (it does; 114 s for the whole script).
+
+**Parallel recursion without a tree** (`fj_find`, `fj_stmt_s`, `fj_begin` in c4_stmt.vu). A pure
+function whose parameters are all Ints, Floats and Bools gets a fork-join site at two statements in a
+row `n += f(a...)`, as a tree's function does at its two links. The second call's arguments may also
+be `name + k` or `name - k`, computed with `__builtin_add_overflow` before the first call: an overflow
+keeps the site from offering the call, and the in-order path then panics in its place. And a single
+long call now forks: the site's timed call (one in 64) used to run in order to its end with the calls
+under it in `f`'s copy without sites, so a program that calls `f` once never forked. Now the calls
+under a timed one keep their sites (`vu_fj_want`'s 4), one in 64 of them reads the clock, and past
+0.3 ms the site turns on there; a session that ends under such a call leaves it on (otherwise the next
+look at the clock turned it on again for a session of a few calls: Fibonacci of 32 took 2.5 s, 300
+times its time in order, until that was fixed). A million leaves of 50 steps split in halves: 0.336 s
+to 0.042 s; Fibonacci of 40: 0.402 s to 0.056 s, of 36: 0.059 s to 0.013 s, of 32: 8.6 ms to 5.5 ms.
+
+- Round 8 (parallel recursion without a tree; 1755-1757): Fibonacci, a range in halves, Bool and
+  Float arguments against Python; leaves panicking in both halves (the first half's message, 30 runs
+  of 30) and in the second only; a second call's `k - 1` overflowing after its first call ran; 1710
+  and 1711 (the tree's sites, whose timed calls changed too) still pass. TSan clean. Found: the
+  Fibonacci slowdown above, by measuring. My mistakes: `print` of an Int, an unsplit `$a` in zsh.
+
+**Pipelines** (`parpipe_wrap` in c1_front.vu, `s_parpipe` in c4_stmt.vu, `vu_par_run_pipe`). Any
+loop that the other forms don't take, but that makes a pure call on every pass whose arguments mention
+the loop variable and nothing the loop changes, gets its calls made first, for every pass, in chunks
+on the pool; then the loop runs as written, in order, with each pass's result moved in place of its
+call (`parpipe__take`; the results list's buffer is then freed without its elements). Folds, Float
+sums, loops that print, push or build maps keep everything but the call in order, so the result is
+the same bits. A sum's wrapper holds a pipeline as its loop as written, so a Float sum, which the
+reductions refuse, still gets one. A fold over 300,000 calls of a 150-step function: 0.22 s to
+0.028 s; a Float sum of the same calls: 0.215 s to 0.030 s. A call of a few nanoseconds made the loop
+slower (0.083 s to 0.11 s for 20 million passes: the results are stored and read back), so the first
+chunk also has to show 15 ns a pass (now 0.083 s both ways).
+
+- Round 9 (pipelines; 1759-1761): folds, Float sums, struct and Str results moved into lets, a
+  `continue` before the call, a call reading a list the loop changes, against Python; a panic on a
+  later chunk after prints (same output and message as built with `VU_PARMAP=off`); nested pipelines
+  inside a pipeline's call; TSan, ASan/UBSan and macOS `leaks` clean. Found: the results list lost
+  chunk 0's part (the parallel map's join skips part 0, which a map fills in place); a call's result
+  passed on to `push` was a move out of a list element, which the checker refused (1758's tree build
+  failed to compile), so results are now moved out one by one; a statement after `if ...: continue`
+  isn't run on every pass, so its call would be made for passes that skip it (a Collatz count of 0
+  would never end; found by reading, not run), and the scan now stops there; a generic call
+  (`pick(ws, h(i))`) failed to compile with "unknown name 'i'": the results list is typed outside
+  the loop and a generic's type comes from its arguments, so the loop variable is now LO there (or the
+  list's first element), and a generic whose result's type only its use decides
+  (`let xs: [Int] = none(i)`) is left in the loop; and the cheap-call slowdown above, by measuring. My
+  mistakes: `struct` for `type`, `+=` on a missing map key.
+
+**Loops on threads in libraries.** A library's function that `throws` turned every parallel form
+off, since a panic there goes back to the caller by `longjmp`, and a parallel map's failing chunk
+parks its thread for good (the caller's stack, which the other chunks read, would be gone). The
+forms whose chunks catch their own panics (`vu_rt_one`: sums, searches, pipelines, element loops
+that read what they write) wait for every chunk and then run the loop as written on the caller's
+thread, so they now run there. A parallel map's wrapper holds a pipeline as its loop as written, and
+inside such a function (`vu_in_lib()`) that runs instead. The search guard `vu_red_deep` is put back
+when a panic leaves the function, and a child of `fork` (a Python using multiprocessing) marks the
+pool broken, so its loops run in order rather than wait for threads it doesn't have. Pipelines also
+no longer count the built-in methods that only read (`names[i].lower()`) as changes to their
+receiver; a receiver the call reads must have a type of the language's own, so a method of the
+program's own named `lower` still counts. A fold of 300,000 calls in a library: 0.37 s to 0.05 s;
+the `vu speedup` port of jellyfish's closest names among 5,000: 1.15 ms to 0.89 ms a call (the rest is
+mostly passing the 5,000 strings in from Python). difflib's `get_close_matches` port isn't helped:
+its loop filters with `continue` before its expensive call.
+
+- Round 10 (libraries; `tests/run_lib.sh`, `tests/lib/par.vu`): a fold, a map of Strs, a search and
+  a sum in functions that throw, each with a panic on a later chunk: the error comes back, the next
+  calls are right and as fast; from 8 threads at once; in a child of fork; ASan/UBSan clean. Found:
+  the map in the jellyfish port wasn't a pipeline, as `.lower()` counted as a change to `names`.
+
+**Parallel recursion over lists, and at two lets.** Fork-join without a tree took only Int, Float
+and Bool parameters and two statements `n += f(...)`. A parameter may now also be a list that f
+only reads (not `var` or `own`): the task's word holds its pointer, and the second call's list must
+be a name, which the first call can't change. Two lets in a row (`let a = f(...)`, `let b =
+f(...)`, b's arguments not reading a) run as the same site: `fj_lets` makes them `$A += f(...)` and
+`$B += f(...)` on hidden Ints that start at 0, then `let a = $A` and `let b = $B` as written. A list
+of small Ints was kept narrow (`nl_prepare`), and the function's copy for narrow lists has no sites,
+so it never forked (a million-element sum in halves: 0.268 s either way); a function that would get
+sites (`fj_could`) now takes its lists as lists: 0.268 s to 0.040 s, and as two lets 0.135 s to
+0.022 s. Each of four such functions over lists of Ints, two lists swapped at each level, Strs and
+lists of lists: 5 to 6 times faster.
+
+A function returning a Float forks too (the trampoline stores the result's bits; a let pair's hidden
+sums start at -0.0, which adds to any x as x, so `let a = f()` keeps a -0.0): adaptive Simpson to
+depth 17, 0.248 s to 0.046 s; a Float sum over a list in halves, 0.321 s to 0.056 s; both bit for bit
+as Python.
+
+And the most common way to write it, `return f(a) + f(b)` (or `let v = f(a) + f(b)`), in a function
+f returning an Int or a Float: optimized builds write it as `let fj__aN = f(a)`, `let fj__bN = f(b)`
+and the statement on them (`fj_split`, before checking: the same calls in the same order and the
+same add), which the let pairs then fork. A million-element sum in halves written so: 0.155 s to
+0.020 s; its Float twin, 0.130 s to 0.020 s. The two calls may be combined by any operator that
+computes both sides or be another function's only two arguments, and sit first in a larger expression
+(`max(f(a), f(b)) + 1`, `(f(a) * f(b) + 7) % m`, `f(a) - f(b) * 0.5`): those three over a million
+elements, 0.09 s to 0.02 s (1769). Each call need only be the first thing its side computes: what the
+first side computes after its call goes into a let between the two (`cnt(l) + 1 + cnt(r)`,
+`(h(l) * 7919 + h(r)) % m`, `max(w(l) * 0.5, w(r) - 1.0) + 0.25`), run once the first result is bound
+and before the join, while the second call may be running; a queued call that panics is run again in
+place at the join, so a panic in the middle let still comes first (30 runs of 30, 1774). The middle
+let may not hold `&` arguments, methods or lambdas, which could change what the second call reads.
+Those three over a million elements: 0.04 s to 0.01 s (1773).
+
+And recursion returning a list, at two lets (merge sort: `let a = msort(xs, lo, mid)`,
+`let b = msort(xs, mid, hi)`, `return merge(a, b)`): the hidden vars are empty lists and the site's
+statements `$A = f(...)` and `$B = f(...)`; the trampoline moves the second list into a block of its
+own, which the join moves it out of and frees. Two million Ints: 0.17 s to 0.07 s (the last merge is
+in order); lists of Strs and of structs with Strs, built on the other thread, sanitizers and TSan clean
+(1770, 1771). Quicksort over filtered lists (`let a = qs(lo)`, `let b = qs(hi)`) forks the same way:
+0.21 s to 0.08 s.
+
+Read-only parameters of forked recursion may be maps, structs (not a tree's first parameter), enums
+and Strs as well as lists, passed by the caller's pointer (`fj_shared`): a struct holding a list and a
+Str, a Str and a map, two million passes, 0.05 s to 0.02 s; TSan clean (1772). vlint's probes 135/135
+and vtsc's vtest 815/815 with this compiler: neither has a site.
+
+- Round 11 (parallel recursion over lists, lets, Floats, `return f() + f()`, lists returned, shared parameters and work between the calls; 1762-1774): against Python; panics in both halves
+  (30 runs of 30, as `n +=` and as lets); a var first, a typed let, a second call reading the first's
+  result (kept in order), a parameter passed on; TSan clean. Found: the narrow copies above, by
+  measuring; and the copy of f without sites skipped the second let (it was marked done for the site
+  and the copy has none), "unknown name 'b'". My mistakes: `"w" * n` (Vu has no Str repetition).
+
+**Adaptive memoization shared between threads.** A loop on threads whose passes call a cached
+function with keys that repeat across threads computed each key once per thread: every thread's
+cache had its own copy of the work. Behind each thread's cache, a function whose key and result are
+numbers now has a level every thread shares (amemo.c, VU_AMS_ON: programs that run threads): open
+addressing, 8 probes, an entry's tag 0, 2 (being written) or the key's hash, stored with release after
+the key and value; entries are never removed, and a key with no room stays in the thread's cache. A
+pass that misses its thread's cache looks there before calling, and counts what it finds as a hit.
+On `t += cost(v)` over 400,000 keys, 20,000 distinct, `cost` 3,000 steps (`--memo-force cost`):
+0.27 s and 2.44 cpu-s with per-thread caches, 0.05 s and 0.28 cpu-s shared (one thread uncached:
+4.8 s). memo test 21 (two Int keys, Float keys with 0.0, -0.0 and NaN, Float and Bool results, more
+keys than the shared level holds; TSan 3 rounds clean); run_memo 21/21.
+
+**A loop on threads lost to a list kept narrow.** In that same program the sum ran on one thread,
+4.8 s against 0.59 s on ten: `xs` was kept narrow (1-8 bytes an element), and a loop reading a list
+kept narrow stays on one thread (alone_why). A list read by a loop with a parallel form whose passes
+do enough to be worth threads (a call or a loop, pm_work) and doesn't change it isn't kept narrow any
+more (nl_uses); loops whose passes do little, or that write the list (which keeps them on one thread
+anyway), still read it narrow. The first version left out that last condition and widened 1387's `d`,
+written by its outer loop: run_cli's report checks caught it. Narrow-list targeted tests 27/27,
+run_memory 8/8, run_cli as before.
+
+**Found by the gate.** (1) Adaptive memoization lost recursive functions (run_memo's fib and ed:
+"cached: none"): they now fork, and the copy without sites bypassed the cache. A function the memo
+counts (`--memo-train`) or caches doesn't fork: a cached recursion does less work than a forked one.
+memo_ccheck.py drops a cached function's fork pieces from the plain build before comparing.
+(2) A loop the compiler puts on threads failed to build when it read a list it can't change at
+another index (`a[j + 1]` beside `a[j]`, a parameter without var): every list indexed by the counter
+was treated as split between the threads. Only lists the loop can change are split now (run_tile.sh
+100/100 again, from 89; 1775).
+
+**Looked at and left.** An Int loop writing a list (`ys[i] = (ys[i] * 3 + xs[i]) & mask`): Vu 0.356
+s for 409.6M elements, C without checks 0.159 s, C with the checks deferred into a flag 0.350 s, so a
+tried copy for list writes wouldn't help: ARM has no 64-bit vector multiply. Fork-join for any two
+pure calls in a row (the parallel recursion only takes a tree's two links): a larger change.
+n-body's remaining 29% to Rust needs the list's length known when compiling.

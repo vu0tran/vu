@@ -1,0 +1,24 @@
+# attack: a search whose condition panics at a pass before its first hit, on another chunk: the panic as in order (a search before it, with a panic after its hit, stops before it)
+# expect: panic index 120007 out of bounds for a list of length 2
+fn h(i: Int) -> Int:
+  var x = i
+  for k in 0..120: x = (x * 31 + k) % 1000003
+  return x
+
+fn g(i: Int, small: [Int], bad: Int) -> Int:
+  return h(i) + small[(0 if i != bad else i)]
+
+fn main():
+  let small = [1, 2]
+  let want = g(150000, small, -1)
+  var hit = -1
+  for i in 0..200000:
+    if g(i, small, 170001) == want:
+      hit = i
+      break
+  var hit2 = -1
+  for i in 0..200000:
+    if g(i, small, 120007) == want:
+      hit2 = i
+      break
+  print("{hit} {hit2}")

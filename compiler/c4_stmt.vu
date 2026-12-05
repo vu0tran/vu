@@ -118,6 +118,10 @@ fn bits_reads(e: Node, name: Str, in_par: Bool) -> Bool:
   if e.k == "name": return e.name != name
   if e.k == "lambda" or e.k == "fnstmt": return not mentions(e, name)
   if e.k == "range" and e.is_par: return not mentions(e, name)
+  # (a loop with a parallel form beside it, parelem_wrap and parred_wrap: as written, as for nl_uses)
+  if e.k == "if" and e.op == "parmap" and (e.name2 == "elem" or e.name2 == "red" or e.name2 == "find" or e.name2 == "pipe") and e.kids.len == 3:
+    if e.name2 == "elem" and has_str(e.names, name): return false
+    return bits_reads(e.kids[1], name, in_par)
   if (e.k == "let" or (e.k == "if" and e.flag2)) and e.name == name: return false
   if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == name: return bits_reads(e.kids[1], name, in_par)
   if e.k == "field" and e.name == "len" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == name: return true
@@ -152,6 +156,16 @@ fn nl_uses(g: G, e: Node, name: Str) -> Bool:
   if e.k == "name": return e.name != name
   if e.k == "lambda" or e.k == "fnstmt" or e.k == "ref" or e.k == "spawn": return not mentions(e, name)
   if e.k == "range" and e.is_par: return not mentions(e, name)
+  # (a loop with a parallel form beside it, parelem_wrap and parred_wrap: as written. The parallel
+  # form is picked only when no list it reads is kept narrow, alone_why; a list it writes at its
+  # counter isn't kept narrow, so that it can be)
+  if e.k == "if" and e.op == "parmap" and (e.name2 == "elem" or e.name2 == "red" or e.name2 == "find" or e.name2 == "pipe") and e.kids.len == 3:
+    if e.name2 == "elem" and has_str(e.names, name): return false
+    # (nor one whose passes do enough to be worth threads (a call, a loop: pm_work): there threads beat
+    # reading fewer bytes; a sum over a list kept narrow ran 8 times slower on one thread)
+    let lp = pm_loop_of(e)
+    if lp.kids.len > 0 and mentions(lp, name) and not nl_writes(lp, name) and pm_work(lp.kids[lp.kids.len - 1], []): return false
+    return nl_uses(g, e.kids[1], name)
   if (e.k == "let" or (e.k == "if" and e.flag2)) and e.name == name: return false
   if (e.k == "each" or e.k == "range") and (e.name == name or e.name2 == name): return false
   if e.k == "index" and e.kids.len == 2 and nl_is(e.kids[0], name): return nl_uses(g, e.kids[1], name)
@@ -531,9 +545,14 @@ fn stmts(var g: G, b: Node) -> Bool:
     if g.ph_pre.len > 0 and st.id in g.ph_pre and not g.par_on: emit(&g, g.ph_pre[st.id] + "")
     if g.gpf_pre.len > 0 and st.id in g.gpf_pre: emit(&g, g.gpf_pre[st.id] + "")
     hoist_tries(&g, st)
-    if g.fj_first.len > 0 and st.id in g.fj_first and i + 1 < b.kids.len and g.fj_cur != "":
+    if g.fj_first.len > 0 and st.id in g.fj_first and i + 1 < b.kids.len and g.fj_cur != "" and g.fj_first[st.id].endswith("|l"):
+      div = fj_lets(&g, st, b.kids[i + 1], st, false)
+    elif g.fj_first.len > 0 and st.id in g.fj_first and i + 2 < b.kids.len and g.fj_cur != "" and g.fj_first[st.id].endswith("|m"):
+      div = fj_lets(&g, st, b.kids[i + 2], b.kids[i + 1], true)
+    elif g.fj_first.len > 0 and st.id in g.fj_first and i + 1 < b.kids.len and g.fj_cur != "":
       fj_begin(&g, st, b.kids[i + 1])
       div = fj_first(&g, st, b.kids[i + 1])
+    elif g.fj_second.len > 0 and g.fj_cur != "" and st.id in g.fj_second and g.fj_second[st.id] == "|done": div = false
     elif g.fj_second.len > 0 and g.fj_cur != "" and st.id in g.fj_second and g.fj_second[st.id] != "": div = fj_join(&g, st)
     else: div = stmt(&g, st)
     if g.pf_lets.len > 0 and st.id in g.pf_lets:
@@ -543,31 +562,124 @@ fn stmts(var g: G, b: Node) -> Bool:
   g.rest.pop()
   return div
 
+# let a = f(...) and let b = f(...) at a site: var $A = 0 and var $B = 0, the site's two statements
+# $A += f(...) and $B += f(...), then let a = $A and let b = $B (as written: let or var, a's type)
+# (with a middle let m, has_m: fj_split's fj__lN, run between the two calls once a is bound)
+fn fj_lets(var g: G, s1: Node, s2: Node, m: Node, has_m: Bool) -> Bool:
+  let ha = "$fja" + tmp(&g)
+  let hb = "$fjb" + tmp(&g)
+  # (a Float's start is -0.0, which adds to any x as x itself, -0.0 and NaN too)
+  let fl = g.fns[g.fj_cur].ret == "Float"
+  # (a list: var $A: [T] = [], the statements $A = f(...) and $B = f(...), each result moved in)
+  let lr = tkind(g, g.fns[g.fj_cur].ret) == "list"
+  for h in [ha, hb]:
+    var z = synth_node(&g, "let", s1.line)
+    z.name = h + ""
+    z.flag = true
+    if lr:
+      z.ty = g.fns[g.fj_cur].ret + ""
+      z.kids.push(synth_node(&g, "list", s1.line))
+    elif fl:
+      var zu = synth_node(&g, "un", s1.line)
+      zu.op = "-"
+      var zf = synth_node(&g, "float", s1.line)
+      zf.v = "0.0"
+      zu.kids.push(zf)
+      z.kids.push(zu)
+    else:
+      var zi = synth_node(&g, "int", s1.line)
+      zi.ival = 0
+      z.kids.push(zi)
+    stmt(&g, z)
+  var a1 = synth_node(&g, "assign", s1.line)
+  a1.op = "=" if lr else "+="
+  var an1 = synth_node(&g, "name", s1.line)
+  an1.name = ha + ""
+  a1.kids.push(an1)
+  a1.kids.push(copy_node(s1.kids[0]))
+  var a2 = synth_node(&g, "assign", s2.line)
+  a2.op = "=" if lr else "+="
+  var an2 = synth_node(&g, "name", s2.line)
+  an2.name = hb + ""
+  a2.kids.push(an2)
+  a2.kids.push(copy_node(s2.kids[0]))
+  let sp = g.fj_first[s1.id]
+  g.fj_first[a1.id] = sp[0..sp.len - 2]
+  fj_begin(&g, a1, a2)
+  fj_first(&g, a1, a2)
+  if has_m:
+    fj_let_back(&g, s1, ha)
+    g.fj_second[m.id] = "|done"
+    stmt(&g, m)
+  fj_join(&g, a2)
+  g.fj_second[s2.id] = "|done"
+  if not has_m: fj_let_back(&g, s1, ha)
+  fj_let_back(&g, s2, hb)
+  return false
+
+fn fj_let_back(var g: G, src: Node, h: Str):
+  var l = synth_node(&g, "let", src.line)
+  l.name = src.name + ""
+  l.flag = src.flag
+  l.ty = src.ty + ""
+  var v = synth_node(&g, "name", src.line)
+  v.name = h + ""
+  l.kids.push(v)
+  stmt(&g, l)
+
 # A fork-join site (fj_find in c5_build.vu): before its first statement, the second call is offered to
 # the pool's threads (vu_fj_begin) with its arguments as they are now; the first statement runs as
 # usual; then the second one either takes the call's result (vu_fj_join) and adds it to n as it would
 # have, or, when the call wasn't offered, runs as usual.
 fn fj_begin(var g: G, s1: Node, s2: Node):
   let spec = g.fj_first[s1.id].split("|")
-  let x = tmp(&g)
-  let r = gen(&g, s2.kids[0], "")
-  var xc = r.code + ""
-  if r.p.ok: xc = r.p.code + ""
-  emit(&g, spec[0] + x + " = " + xc + ";")
+  let tree = spec[2] == "t"
+  var x = "1"
+  if tree:
+    x = tmp(&g)
+    let r = gen(&g, s2.kids[0], "")
+    var xc = r.code + ""
+    if r.p.ok: xc = r.p.code + ""
+    emit(&g, spec[0] + x + " = " + xc + ";")
   let m = tmp(&g)
   let tk = tmp(&g)
   let site = tmp(&g)
   let t0 = tmp(&g)
   # (the call's arguments go into the record's words: the node's pointer, then the others as they are
-  # now, a Float by its bits)
-  let call = s2.kids[1].kids[0].kids[1]
-  var sets = [tk + "->c[1] = (uint64_t)(uintptr_t)" + x + ";"]
+  # now, a Float by its bits; without a tree, name + k and name - k computed here, and an overflow
+  # keeps the site from offering the call, which then panics in its place)
+  var call = copy_node(s2.kids[1])
+  var j0 = 1
+  var sets: [Str] = []
+  if tree:
+    call = copy_node(s2.kids[1].kids[0].kids[1])
+    j0 = 2
+    sets.push(tk + "->c[1] = (uint64_t)(uintptr_t)" + x + ";")
   let pty = copy_params(g.fns[g.fj_cur].params)
-  for j in 2..call.kids.len:
+  var ovf = ""
+  for j in j0..call.kids.len:
     let ty = pty[j - 1].ty
-    let av = value(&g, call.kids[j].kids[0], ty)
+    let a = call.kids[j].kids[0]
+    let op = fj_step(a, "")
+    if not tree and ty == "Int" and op != "":
+      if ovf == "":
+        ovf = tmp(&g)
+        emit(&g, "bool " + ovf + " = 0;")
+      let w = tmp(&g)
+      let nv = value(&g, a.kids[0], "Int")
+      let bi = "add" if op == "+" else "sub"
+      emit(&g, "int64_t " + w + "; " + ovf + " |= __builtin_" + bi + "_overflow(" + nv.code + ", (int64_t){a.kids[1].ival}, &" + w + ");")
+      sets.push(tk + "->c[{j}] = (uint64_t)" + w + ";")
+      continue
+    if fj_shared(g, ty):
+      # (the second call's list, map, struct or Str is a name, which the first call can't change: its pointer)
+      let lp = place(&g, a)
+      sets.push(tk + "->c[{j}] = (uint64_t)(uintptr_t)&(" + lp.code + ");")
+      continue
+    let av = value(&g, a, ty)
     if ty == "Float": sets.push("{{ double vu_f = " + av.code + "; memcpy(&" + tk + "->c[{j}], &vu_f, 8); }}")
     else: sets.push(tk + "->c[{j}] = (uint64_t)(" + av.code + ");")
+  if ovf != "": x = "!" + ovf
   emit(&g, "int " + m + " = 0; uint64_t " + t0 + " = 0; vu_fj_task *" + tk + " = NULL; static vu_fj_site " + site + ";")
   emit(&g, "if (" + x + ") " + m + " = vu_fj_want(&" + site + ", &" + t0 + ");")
   emit(&g, "if (" + m + " == 1) {{ " + m + " = 0; " + tk + " = vu_fj_slot(); if (" + tk + ") {{ " + join(sets, " ") + " " + m + " = vu_fj_begin(&" + site + ", " + tk + ", " + spec[1] + "); }} }}")
@@ -577,7 +689,8 @@ fn fj_begin(var g: G, s1: Node, s2: Node):
 # without sites (fn_f__fjs)
 fn fj_first(var g: G, s1: Node, s2: Node) -> Bool:
   let c = g.fj_second[s2.id].split("|")
-  open(&g, "if (" + c[0] + " & 1) {{")
+  # (with the site's calls when offered, timed or under a timed call: vu_fj_want's 1, 2 and 4)
+  open(&g, "if (" + c[0] + ") {{")
   stmt(&g, s1)
   close(&g)
   open(&g, "else {{")
@@ -593,21 +706,34 @@ fn fj_join(var g: G, s2: Node) -> Bool:
   emit(&g, "vu_fj_join(" + c[1] + ", " + c[0] + ", &" + c[2] + ");")
   push_scope(&g, false)
   let res = tmp(&g)
-  emit(&g, "int64_t " + res + " = (int64_t)" + c[1] + "->c[0];")
-  let rv = new_var(&g, "$fj" + res, "Int", res, "local", false, false, s2.line)
+  let fl = g.fns[g.fj_cur].ret == "Float"
+  var rty = "Float" if fl else "Int"
+  if tkind(g, g.fns[g.fj_cur].ret) == "list":
+    # (a list: taken out of its block, which is freed; the statement moves it on)
+    rty = g.fns[g.fj_cur].ret + ""
+    let lt = ct(g, rty)
+    emit(&g, lt + " " + res + " = *(" + lt + " *)(uintptr_t)" + c[1] + "->c[0]; free((void *)(uintptr_t)" + c[1] + "->c[0]);")
+  elif fl: emit(&g, "double " + res + "; memcpy(&" + res + ", &" + c[1] + "->c[0], 8);")
+  else: emit(&g, "int64_t " + res + " = (int64_t)" + c[1] + "->c[0];")
+  let rv = new_var(&g, "$fj" + res, rty, res, "local", false, false, s2.line)
   declare(&g, rv)
-  var add = copy_node(s2.kids[1].kids[0])
+  var add = copy_node(s2)
+  if s2.k == "if": add = copy_node(s2.kids[1].kids[0])
   var nm = synth_node(&g, "name", s2.line)
   nm.name = "$fj" + res
   add.kids[1] = nm
   stmt(&g, add)
   g.scopes.pop()
   close(&g)
+  # (timed, or under a timed call: in order, with the site's calls, which may fork once it's on)
+  open(&g, "else if (" + c[0] + ") {{")
+  stmt(&g, s2)
+  emit(&g, "if (" + c[0] + " == 2) vu_fj_timed(&" + c[2] + ", " + c[3] + ");")
+  close(&g)
   open(&g, "else {{")
   let a = g.lines.len
   let div = stmt(&g, s2)
   for k in a..g.lines.len: g.lines[k] = fj_seq_calls(g.lines[k], g.fj_cur)
-  emit(&g, "if (" + c[0] + " == 2) vu_fj_timed(&" + c[2] + ", " + c[3] + ");")
   close(&g)
   return div
 
@@ -719,7 +845,7 @@ fn ap_walk(g: G, e: Node, decls: {Str: Bool}) -> Str:
   if k == "ref":
     let r = ap_root(e.kids[0])
     if not (r in decls): return "it passes &" + r
-  if (k == "each" or (k == "if" and e.flag2)) and e.flag:
+  if (k == "each" or k == "match" or (k == "if" and e.flag2)) and e.flag and e.kids.len > 0:
     let r = ap_root(e.kids[0])
     if not (r in decls): return "it changes " + r + " in place"
   if k == "name":
@@ -774,6 +900,10 @@ fn ap_walk(g: G, e: Node, decls: {Str: Bool}) -> Str:
 # which run on the pool when the first shows they're worth it. Only when nothing a pass does can be
 # seen by another (autopar's rules: ap_walk) other than its pushes onto the outputs, which are lists.
 fn s_parmap(var g: G, n: Node) -> Bool:
+  if n.name2 == "elem": return s_parelem(&g, n)
+  if n.name2 == "red": return s_parred(&g, n)
+  if n.name2 == "find": return s_parfind(&g, n)
+  if n.name2 == "pipe": return s_parpipe(&g, n)
   var why = pm_why(&g, n)
   if n.id in g.pm_prev and why == "" and not g.pm_prev[n.id]: why = "?"
   g.pm_pick[n.id] = why == ""
@@ -785,11 +915,315 @@ fn s_parmap(var g: G, n: Node) -> Bool:
   pm_note(&g, n.line, "a map or filter: its chunks go to the pool when chunk 0 shows the rest would take over 0.2 ms; the lists joined in order")
   # the parallel form, its loop of one chunk the loop as written (the same node)
   var f = copy_node(n.kids[2])
-  f.kids[1].kids[1].kids.push(copy_node(n.kids[1].kids[0]))
+  f.kids[1].kids[1].kids.push(pm_loop_of(n.kids[1].kids[0]))
+  let lw = n.kids[1].kids[0]
+  if lw.k == "if" and lw.op == "parmap":
+    # (inside a library's function that can fail, whose panics go back to its caller, a map's chunks
+    # can't run on the pool: its loop as written, a pipeline, runs instead)
+    var sel = synth_node(&g, "if", n.line)
+    var lc = synth_node(&g, "call", n.line)
+    var lf = synth_node(&g, "name", n.line)
+    lf.name = "parmap__lib"
+    lc.kids.push(lf)
+    sel.kids.push(lc)
+    sel.kids.push(copy_node(n.kids[1]))
+    sel.kids.push(f)
+    var ob = synth_node(&g, "block", n.line)
+    ob.kids.push(sel)
+    open(&g, "{{")
+    let dv = block(&g, ob, false)
+    close(&g)
+    return dv
   open(&g, "{{")
   let div = block(&g, f, false)
   close(&g)
   return div
+
+# ---- loops that write elements at their counter (parelem_wrap in c1_front.vu): the loop as written,
+# or the par loop beside it (op "auto"), when nothing a pass does can be seen by another but its
+# writes of the outputs' elements at the counter (autopar's rules, ap_walk, with the outputs as the
+# body's own) and the outputs are lists. The parser already saw that the outputs are used only so, and
+# the par loop's own checks (rule 6) judge the body again.
+fn s_parelem(var g: G, n: Node) -> Bool:
+  var why = pe_why(&g, n)
+  if n.id in g.pm_prev and why == "" and not g.pm_prev[n.id]: why = "?"
+  g.pm_pick[n.id] = why == ""
+  if why != "":
+    return stmts(&g, n.kids[1])
+  pm_note(&g, n.line, "writes elements at its counter: its chunks go to the pool when the first shows the rest would take over 0.2 ms")
+  var blk = copy_node(n.kids[2])
+  if n.ret != "":
+    # (it reads what it writes: after the chunks, OK says whether they all ran; if not, the outputs
+    # are back as they were and the loop as written runs)
+    var nk = synth_node(&g, "if", n.line)
+    var nt = synth_node(&g, "un", n.line)
+    nt.op = "not"
+    var okn = synth_node(&g, "name", n.line)
+    okn.name = n.ret + ""
+    nt.kids.push(okn)
+    nk.kids.push(nt)
+    nk.kids.push(copy_node(n.kids[1]))
+    blk.kids.push(nk)
+  open(&g, "{{")
+  let div = block(&g, blk, false)
+  close(&g)
+  return div
+
+# ---- Int sums, counts, mins and maxes (parred_wrap in c1_front.vu): the loop as written, or its
+# chunks beside it, when the accumulators are Ints and nothing else a pass does can be seen by another
+# (autopar's rules, ap_walk, with the accumulators as the body's own).
+fn s_parred(var g: G, n: Node) -> Bool:
+  var why = pr_why(&g, n)
+  if n.id in g.pm_prev and why == "" and not g.pm_prev[n.id]: why = "?"
+  g.pm_pick[n.id] = why == ""
+  if why != "":
+    return stmts(&g, n.kids[1])
+  pm_note(&g, n.line, "an Int sum, count, min or max: its chunks go to the pool when the first shows the rest would take over 0.2 ms; the result as in order")
+  # the chunks (setting OK, the block's fourth statement), then the loop as written when OK is false
+  var blk = synth_node(&g, "block", n.line)
+  for st in n.kids[2].kids: blk.kids.push(copy_node(st))
+  var nk = synth_node(&g, "if", n.line)
+  var nt = synth_node(&g, "un", n.line)
+  nt.op = "not"
+  var okn = synth_node(&g, "name", n.line)
+  okn.name = n.kids[2].kids[3].name + ""
+  nt.kids.push(okn)
+  nk.kids.push(nt)
+  nk.kids.push(copy_node(n.kids[1]))
+  blk.kids.push(nk)
+  open(&g, "{{")
+  let div = block(&g, blk, false)
+  close(&g)
+  return div
+
+# ---- searches (parfind_wrap in c1_front.vu): the loop as written, or its chunks finding their first
+# pass that would take the if (n.ival: its place in the body) and then the loop as written from the
+# first one found, when the passes but for that if's block follow autopar's rules (ap_walk).
+fn s_parfind(var g: G, n: Node) -> Bool:
+  var why = pf_why(&g, n)
+  if n.id in g.pm_prev and why == "" and not g.pm_prev[n.id]: why = "?"
+  g.pm_pick[n.id] = why == ""
+  if why != "": return stmts(&g, n.kids[1])
+  pm_note(&g, n.line, "a search: its chunks go to the pool when the first shows the rest would take over 0.2 ms, each stopping once an earlier one has found; then the loop as written from the first found")
+  open(&g, "{{")
+  let div = block(&g, n.kids[2], false)
+  close(&g)
+  return div
+
+# ---- pipelines (parpipe_wrap in c1_front.vu): the loop as written, or a pure call of each pass
+# (n.v: its node's id) computed first for every pass in chunks, then the loop with its results, in
+# order; the loop as written when a chunk panicked or the first showed the rest wouldn't pay.
+fn s_parpipe(var g: G, n: Node) -> Bool:
+  var why = pp_why(&g, n)
+  if n.id in g.pm_prev and why == "" and not g.pm_prev[n.id]: why = "?"
+  g.pm_pick[n.id] = why == ""
+  if why != "": return stmts(&g, n.kids[1])
+  pm_note(&g, n.line, "a pipeline: " + n.name + "() for every pass first, in chunks on the pool when the first shows the rest would take over 0.2 ms, then the loop in order with the results")
+  var blk = synth_node(&g, "block", n.line)
+  for st in n.kids[2].kids: blk.kids.push(copy_node(st))
+  var nk = synth_node(&g, "if", n.line)
+  var nt = synth_node(&g, "un", n.line)
+  nt.op = "not"
+  var okn = synth_node(&g, "name", n.line)
+  okn.name = n.kids[2].kids[3].name + ""
+  nt.kids.push(okn)
+  nk.kids.push(nt)
+  nk.kids.push(copy_node(n.kids[1]))
+  blk.kids.push(nk)
+  open(&g, "{{")
+  let div = block(&g, blk, false)
+  close(&g)
+  return div
+
+fn pp_why(var g: G, n: Node) -> Str:
+  if n.kids.len < 3 or n.ret == "": return "?"
+  if g.par_on: return "inside a par loop"
+  if g.par_omp: return "par loops are OpenMP's here"
+  if g.pm_off: return "VU_PARMAP=off"
+  let lp = n.kids[1].kids[0]
+  if lp.k == "each":
+    let t = probe_type(&g, lp.kids[0])
+    if tkind(g, t) != "list": return "it doesn't go through a list"
+  # (the call, as the chunks make it: what they push onto their own list)
+  var es: [Node] = []
+  pp_pushed(n.kids[2], &es)
+  if es.len != 1: return "?"
+  # (a call that can fail: its error is handled where it's made, which the results list can't carry)
+  if es[0].k == "call" and es[0].kids.len > 0 and es[0].kids[0].k == "name":
+    let fnm = es[0].kids[0].name + ""
+    if (fnm in g.fns and g.fns[fnm].fails) or (fnm in g.gfn_nodes and g.gfn_nodes[fnm].flag): return fnm + "() can fail"
+  # (a generic function whose result's type its arguments don't decide: the results list, typed
+  # outside the loop, has nothing to decide it)
+  if es[0].k == "call" and es[0].kids.len > 0 and es[0].kids[0].k == "name" and es[0].kids[0].name in g.gfn_nodes:
+    let it = g.gfn_nodes[es[0].kids[0].name]
+    for tp in it.names:
+      var seen = false
+      for pn in it.kids[0].kids:
+        if ty_word(pn.ty, tp): seen = true
+      if not seen: return "the type of what " + es[0].kids[0].name + "() gives comes from where it's used"
+  # (the loop's read-only method calls weren't counted as changes: their receivers' types, where the
+  # call reads them, must be the language's own, so the method is the built-in one)
+  var rcv: [Str] = []
+  pp_ro_roots(lp.kids[lp.kids.len - 1], &rcv)
+  for r in rcv:
+    if not names_node(es[0], r): continue
+    var rt = "?"
+    if r == lp.name:
+      rt = "Int" if lp.k == "range" else inner_of(probe_type(&g, lp.kids[0]))
+    else:
+      let v = lookup(g, r)
+      if v >= 0: rt = g.vars[v].ty + ""
+    if rt == "?" or not pp_plain_ty(rt): return "it calls a method of " + r + ", whose type is the program's own"
+  var decls: {Str: Bool} = {}
+  decls[lp.name] = true
+  let w = ap_walk(g, es[0], decls)
+  if w != "": return w
+  return alone_why(&g, lp)
+
+fn pp_ro_roots(e: Node, var out: [Str]):
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len > 0 and pp_ro_method(e.kids[0].name): out.push(ap_root(e.kids[0].kids[0]))
+  for x in e.kids: pp_ro_roots(x, &out)
+
+# Whether type t is made only of Str, Int, Float, Bool and Byte, in lists, maps and optionals
+fn pp_plain_ty(t: Str) -> Bool:
+  var i = 0
+  while i < t.len:
+    if is_name_start(t[i]):
+      var j = i
+      while j < t.len and (is_name_start(t[j]) or is_digit(t[j])): j += 1
+      let w = t[i..j]
+      if w != "Str" and w != "Int" and w != "Float" and w != "Bool" and w != "Byte": return false
+      i = j
+    else: i += 1
+  return true
+
+# Whether type text t has the word w in it (T in [T] or {Str: T}, not in Tree)
+fn ty_word(t: Str, w: Str) -> Bool:
+  var i = 0
+  while i < t.len:
+    if is_name_start(t[i]) or is_digit(t[i]):
+      var j = i
+      while j < t.len and (is_name_start(t[j]) or is_digit(t[j])): j += 1
+      if t[i..j] == w: return true
+      i = j
+    else: i += 1
+  return false
+
+fn pp_pushed(e: Node, var out: [Node]):
+  if e.k == "call" and e.kids.len == 2 and e.kids[0].k == "field" and e.kids[0].name == "push" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name.startswith("parpipe__Q"):
+    out.push(copy_node(e.kids[1].kids[0]))
+    return
+  for k in e.kids: pp_pushed(k, &out)
+
+fn fn_calls(e: Node, f: Str) -> Bool:
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == f: return true
+  for k in e.kids:
+    if fn_calls(k, f): return true
+  return false
+
+fn pf_why(var g: G, n: Node) -> Str:
+  if n.v != "": return n.v + ""
+  if n.kids.len < 3: return "?"
+  if g.par_on: return "inside a par loop"
+  if g.par_omp: return "par loops are OpenMP's here"
+  if g.pm_off: return "VU_PARMAP=off"
+  let lp = n.kids[1].kids[0]
+  if lp.k == "each":
+    let t = probe_type(&g, lp.kids[0])
+    if tkind(g, t) != "list": return "it doesn't go through a list"
+  # (the passes as the chunks run them: the if's block left out, as it runs only in the loop as written)
+  var body = copy_node(lp.kids[lp.kids.len - 1])
+  if n.ival < 0 or n.ival >= body.kids.len: return "?"
+  body.kids[n.ival].kids[1].kids = []
+  # (a search that calls the function it's in: its first hit would run twice at every level)
+  if g.fn_now != "" and fn_calls(body, g.fn_now): return "it calls " + g.fn_now + ", the function it's in"
+  var decls: {Str: Bool} = {}
+  unord_decls(body, &decls)
+  decls[lp.name] = true
+  let w = ap_walk(g, body, decls)
+  if w == "" and ph_hoists(g, lp): return "a pure call in it is computed once (for the loop, or a pass) where the chunks on other threads can't share it"
+  if w == "": return alone_why(&g, lp)
+  return w
+
+# The loop as written of a wrapper's loop as written: itself, or a pipeline's (a sum's loop is one)
+fn pm_loop_of(lp: Node) -> Node:
+  if lp.k == "if" and lp.op == "parmap" and lp.kids.len > 1 and lp.kids[1].kids.len == 1: return pm_loop_of(lp.kids[1].kids[0])
+  return copy_node(lp)
+
+fn pr_why(var g: G, n: Node) -> Str:
+  if n.v != "": return n.v + ""
+  if n.kids.len < 3: return "?"
+  if g.par_on: return "inside a par loop"
+  if g.par_omp: return "par loops are OpenMP's here"
+  if g.pm_off: return "VU_PARMAP=off"
+  let lp = pm_loop_of(n.kids[1].kids[0])
+  if lp.k == "each":
+    let t = probe_type(&g, lp.kids[0])
+    if tkind(g, t) != "list": return "it doesn't go through a list"
+  let body = lp.kids[lp.kids.len - 1]
+  var decls: {Str: Bool} = {}
+  unord_decls(body, &decls)
+  decls[lp.name] = true
+  for o in n.names:
+    let v = lookup(g, o)
+    if v < 0: return "?"
+    if g.vars[v].ty != "Int": return o + " isn't an Int"
+    decls[o] = true
+  let w = ap_walk(g, body, decls)
+  if w == "" and ph_hoists(g, lp): return "a pure call in it is computed once (for the loop, or a pass) where the chunks on other threads can't share it"
+  if w == "": return alone_why(&g, lp)
+  return w
+
+# Why loop lp keeps what it gets on one thread rather than go to threads by itself: a list it reads
+# kept narrow or as bits (nl_let, bits_ok: a par loop can read neither), a nest tiled or reordered
+# (tile_loop), searches through an index (lix_loop), calls of tree or list searches interleaved
+# (chase_loop), lookups in big Int-key maps fetched ahead (each_prefetch); "" if none
+fn alone_why(var g: G, lp: Node) -> Str:
+  var names: [Str] = []
+  nl_names(lp, &names)
+  for nm in names:
+    if g.lix.get(nm, "") != "": return "it reads " + nm + ", searched through an index around it"
+    let v = lookup(g, nm)
+    if v >= 0 and g.vars[v].nlw != "": return "it reads " + nm + ", kept narrow"
+    if v >= 0 and g.vars[v].bits: return "it reads " + nm + ", kept as bits"
+  if tile_would(g, lp): return "its nest is tiled or reordered on one thread"
+  if not (lp.id in g.lix_skip) and lix_names(g, lp).len > 0: return "its searches look in an index on one thread"
+  var calls: [Node] = []
+  chase_calls(g, lp.kids[lp.kids.len - 1], &calls)
+  if calls.len > 0: return "its calls of " + calls[0].kids[0].name + "() run interleaved on one thread"
+  if lp.k == "each" and not lp.flag and lp.name2 == "" and g.loops.len == 0 and g.vdepth < VMAX_DEPTH:
+    let t = probe_type(&g, lp.kids[0])
+    if t == "[Int]":
+      var found: [Str] = []
+      var other: {Str: Bool} = {}
+      pf_scan(lp.kids[1], lp.name, &found, &other, false)
+      for m in found:
+        if m in other: continue
+        let v = lookup(g, m)
+        if v >= 0 and tkind(g, g.vars[v].ty) == "map" and map_key(g.vars[v].ty) == "Int": return "its lookups in " + m + " are fetched ahead on one thread"
+  return ""
+
+fn pe_why(var g: G, n: Node) -> Str:
+  if n.v != "": return n.v + ""
+  if n.kids.len < 3: return "?"
+  if g.par_on: return "inside a par loop"
+  if g.par_omp: return "par loops are OpenMP's here"
+  if g.pm_off: return "VU_PARMAP=off"
+  let lp = n.kids[1].kids[0]
+  let body = lp.kids[lp.kids.len - 1]
+  var decls: {Str: Bool} = {}
+  unord_decls(body, &decls)
+  decls[lp.name] = true
+  for o in n.names:
+    let v = lookup(g, o)
+    if v < 0: return "?"
+    if tkind(g, g.vars[v].ty) != "list": return o + " isn't a list"
+    if n.ret != "" and not is_copy(g, inner_of(g.vars[v].ty)): return "it reads " + o + "'s elements, which can't be copied aside (" + tn(inner_of(g.vars[v].ty)) + ")"
+    decls[o] = true
+  let w = ap_walk(g, body, decls)
+  if w == "" and ph_hoists(g, lp): return "a pure call in it is computed once (for the loop, or a pass) where the chunks on other threads can't share it"
+  if w == "": return alone_why(&g, lp)
+  return w
 
 # A parallel map's chunk of a loop over a list of plain elements (numbers, plain structs: a let
 # copies them, as each_as_range does for the loop as written), outside a par loop: for x in
@@ -851,7 +1285,7 @@ fn pm_why(var g: G, n: Node) -> Str:
   if g.par_on: return "inside a par loop"
   if g.par_omp: return "par loops are OpenMP's here"
   if g.pm_off: return "VU_PARMAP=off"
-  let lp = n.kids[1].kids[0]
+  let lp = pm_loop_of(n.kids[1].kids[0])
   if lp.k == "each":
     let t = probe_type(&g, lp.kids[0])
     if tkind(g, t) != "list": return "it doesn't go through a list"
@@ -2650,7 +3084,10 @@ fn s_range(var g: G, n: Node) -> Bool:
   if n.is_par:
     if g.par_on: err(g, n.line, "par loops can't be nested (the outer one is on line {lnum(g.par_line)})")
     var split: {Str: Bool} = {}
-    par_split(g, body, n.name, &split)
+    # (a loop put on threads by the compiler splits only the lists it can change: one it only reads,
+    # a let or a parameter without var, may be read at any index by every thread)
+    let auto = n.name.startswith("unordered__c") or n.name.startswith("parmap__c") or n.op != ""
+    par_split(g, body, n.name, auto, &split)
     for si in 0..g.scopes.len:
       let order = copy_ints(g.scopes[si].order)
       for v in order:
@@ -2659,7 +3096,7 @@ fn s_range(var g: G, n: Node) -> Bool:
         g.vars[v].frozen.push(Frz(mode, n.line))
         frozen.push(v)
     g.par_on = true
-    g.par_auto = n.name.startswith("unordered__c") or n.name.startswith("parmap__c")
+    g.par_auto = n.name.startswith("unordered__c") or n.name.startswith("parmap__c") or n.op != ""
     g.par_var = n.name + ""
     g.par_line = n.line
     g.par_elems = {}
@@ -2826,7 +3263,23 @@ fn s_range(var g: G, n: Node) -> Bool:
       emit(&g, "void *" + av + "[] = {{" + join(addrs, ", ") + "}};")
       # (par_roots, for the par loops' reach of C calls, reads the block after this line)
       emit(&g, "/* #pragma omp parallel: Vu's pool */")
-      if n.name.startswith("unordered__c") or n.name.startswith("parmap__c"):
+      if n.op == "tryck":
+        # an element loop that reads what it writes (s_parelem): chunks of the par loop's size, a panic
+        # caught and noted (vu_red_failed), never run again
+        emit(&g, "vu_par_run_try_ck(" + wf + "_t, " + av + ", " + cnt_of_par + ", (uint64_t)" + ck_of_par + ", VU_PAR_TOPP(" + top_of_par + "));")
+      elif n.op == "try":
+        # an Int reduction's chunks (s_parred): a panic caught and noted (vu_red_failed), never run again
+        emit(&g, "vu_par_run_try(" + wf + "_t, " + av + ", " + cnt_of_par + ", VU_PAR_TOPP(" + top_of_par + "));")
+      elif n.op == "pipe":
+        # a pipeline's calls (s_parpipe): as "try", and given up after the first chunk when the rest
+        # wouldn't pay (vu_red_failed: the loop as written)
+        emit(&g, "vu_par_run_pipe(" + wf + "_t, " + av + ", " + cnt_of_par + ", VU_PAR_TOPP(" + top_of_par + "));")
+      elif n.op == "auto":
+        # a loop that writes elements at its counter (s_parelem): chunks of the par loop's size, on
+        # the pool when they're worth it, a panic caught and the first failing chunk run again in order
+        # (its passes only write what they'd write again: parelem_wrap)
+        emit(&g, "vu_par_run_auto_ck(" + wf + "_t, " + av + ", " + cnt_of_par + ", (uint64_t)" + ck_of_par + ", VU_PAR_TOPP(" + top_of_par + "));")
+      elif n.name.startswith("unordered__c") or n.name.startswith("parmap__c"):
         # a parallel unordered loop's chunks (or a parallel map's) (autopar): on the pool when they're worth it, each on its
         # own, a panic caught (vu_par_run_auto)
         emit(&g, "vu_par_run_auto(" + wf + "_t, " + av + ", " + cnt_of_par + ", VU_PAR_TOPP(" + top_of_par + "));")
@@ -3120,7 +3573,7 @@ fn vscan(e: Node, lv: Str, depth: Int, var s: VScan):
   # vf_stmt anyway)
   # (an unordered loop's chunk loop is a par for, generated with each copy like any loop: refusing it
   # cost the loop around an unordered loop its hoisted copy, spectral-norm 14% more instructions)
-  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "match" or k == "select" or (k == "range" and e.is_par and not e.name.startswith("unordered__c") and not e.name.startswith("parmap__c")):
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "match" or k == "select" or (k == "range" and e.is_par and not e.name.startswith("unordered__c") and not e.name.startswith("parmap__c") and e.op == ""):
     s.bad = true
     return
   if k == "let" or k == "range" or k == "each" or (k == "if" and e.flag2): s.decl[e.name] = true
@@ -4944,11 +5397,11 @@ fn each_slice(var g: G, n: Node) -> Bool:
   return false
 
 # Lists indexed by the loop counter inside a par loop are split between threads.
-fn par_split(g: G, e: Node, counter: Str, var split: {Str: Bool}):
+fn par_split(g: G, e: Node, counter: Str, auto: Bool, var split: {Str: Bool}):
   if e.k == "index" and e.kids[0].k == "name" and e.kids[1].k == "name" and e.kids[1].name == counter:
     let v = lookup(g, e.kids[0].name)
-    if v >= 0 and tkind(g, g.vars[v].ty) == "list": split[e.kids[0].name] = true
-  for k in e.kids: par_split(g, k, counter, &split)
+    if v >= 0 and tkind(g, g.vars[v].ty) == "list" and (g.vars[v].mutable or not auto): split[e.kids[0].name] = true
+  for k in e.kids: par_split(g, k, counter, auto, &split)
 
 # for x in xs over a list of numbers or plain-data structs that the body never names: the range loop
 # for $x in 0..xs.len: let x = xs[$x] ..., which loop versioning can work on (tried sums, range proofs).
@@ -7438,6 +7891,10 @@ type LixUse:
 fn lix_scan(g: G, e: Node, xs: Str, var u: LixUse):
   if u.bad: return
   let k = e.k
+  # (a loop with a parallel form beside it: as written; alone_why keeps it so where it reads xs)
+  if k == "if" and e.op == "parmap" and (e.name2 == "elem" or e.name2 == "red" or e.name2 == "find" or e.name2 == "pipe") and e.kids.len == 3:
+    lix_scan(g, e.kids[1], xs, &u)
+    return
   if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or (k == "range" and e.is_par):
     if names_node(e, xs): u.bad = true
     return
@@ -7503,11 +7960,17 @@ fn lix_note(var g: G, line: Int, note: Str):
 # none, else 1, or 2 when it doesn't end (stmt's result)
 fn lix_loop(var g: G, n: Node) -> Int:
   if n.id in g.lix_skip or n.is_par or g.par_on: return 0
+  let names = lix_names(g, n)
+  if names.len == 0: return 0
+  return lix_gen(&g, n, names)
+
+# The lists loop n searches through an index (lix_loop)
+fn lix_names(g: G, n: Node) -> [Str]:
   var cands: [Str] = []
   for i in 0..n.kids.len:
     # (a range's bounds and an each's list are read once, before the loop)
     if n.k == "while" or i == n.kids.len - 1: lix_cands(g, n.kids[i], &cands)
-  if cands.len == 0: return 0
+  if cands.len == 0: return []
   var names: [Str] = []
   for name in cands:
     if name in g.lix: continue
@@ -7525,7 +7988,9 @@ fn lix_loop(var g: G, n: Node) -> Int:
     for i in 0..n.kids.len: lix_scan(g, n.kids[i], name, &u)
     if u.bad or u.sites == 0: continue
     names.push(name + "")
-  if names.len == 0: return 0
+  return names
+
+fn lix_gen(var g: G, n: Node, names: [Str]) -> Int:
   open(&g, "{{")
   var ixs: [Str] = []
   var on: [Str] = []

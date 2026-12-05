@@ -1,0 +1,13 @@
+# attack: a loop on threads past the end of the list it writes: the first index in order out of range stops it, as in order
+# expect: panic index 1000 out of bounds for a list of length 1000
+fn work(x: Int) -> Int:
+  var h = x
+  for k in 0..100:
+    h = (h * 31 + k) % 1000003
+  return h
+
+fn main():
+  var out = [0] * 1000
+  for i in 0..90000:
+    out[i] = work(i)
+  print("{out[5]}")

@@ -1,0 +1,83 @@
+# attack: Int sums, counts, mins and maxes on threads by themselves: partials that would overflow in another order, a term of -2^63, a var parameter, inside a par loop's call, over structs, mixed + and max, read in the body, a Float sum, short ranges, += and -= together, nested in an element loop; all as in order (Python model)
+# expect: output 5254563 39996 19999730994 11998159036 18399770983 1125899906842624 19999730983 19999730983 6666576994.833333 183941 -508996 1000296801
+type P:
+  a: Int
+  b: Int
+
+fn work(x: Int) -> Int:
+  var h = x
+  for k in 0..30:
+    h = (h * 31 + k) % 1000003
+  return h
+
+fn big(i: Int) -> Int:
+  let h = work(i)
+  if i % 2 == 0: return 4611686018427387903 - h
+  return h - 4611686018427387903
+
+fn acc(var s: Int, n: Int):
+  for i in 0..n:
+    s += work(i)
+
+fn sumall(n: Int, r: Int) -> Int:
+  var s = 0
+  for i in 0..n:
+    s += work(i + r)
+  return s
+
+fn main():
+  let n = 40000
+  # partial sums that would overflow if added in another order: the in-order sum stays in range
+  var s1 = 0
+  for i in 0..n:
+    s1 += big(i)
+  # a term of -2^63: abs would overflow, the sum doesn't
+  var s2 = 0
+  for i in 0..n:
+    if i == 777: s2 += -9223372036854775807 - 1
+    elif i == 778: s2 += 9223372036854775807
+    else: s2 += work(i) % 3
+  var s3 = 11
+  acc(&s3, n)
+  var outs = [0] * 8
+  par for t in 0..8:
+    outs[t] = sumall(3000, t)
+  var ps: [P] = []
+  for i in 0..n: ps.push(P(i, i * 2))
+  var s4 = 0
+  var mx = 1 << 50
+  for p in ps:
+    s4 += work(p.a) - p.b
+    mx = max(mx, work(p.b))
+  var s5 = 0
+  for i in 0..n:
+    s5 += work(i)
+    s5 = max(s5, 3)
+  var s6 = 0
+  for i in 0..n:
+    s6 += work(i)
+    if s6 > 1000000000000: s6 = 0
+  var f = 0.5
+  for i in 0..n:
+    f += float(work(i)) / 3.0
+  var s7 = 0
+  for i in 5..5:
+    s7 += work(i)
+  for i in 9..10:
+    s7 += work(i)
+  var s8 = 100
+  for i in 0..n:
+    s8 += work(i)
+    s8 -= work(i + 1)
+  var grid: [[Int]] = []
+  for i in 0..50: grid.push([0] * 40)
+  for i in 0..50:
+    var rs = 0
+    for j in 0..40:
+      rs += work(i * 40 + j)
+    grid[i][0] = rs
+  var gs = 0
+  for row in grid: gs += row[0]
+  var o9 = 0
+  for t in outs: o9 += t
+  print("{s1} {s2} {s3} {o9} {s4} {mx} {s5} {s6} {f} {s7} {s8} {gs}")

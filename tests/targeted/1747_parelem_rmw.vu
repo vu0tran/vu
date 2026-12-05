@@ -1,0 +1,40 @@
+# attack: element loops on threads that read what they write (a[i] += e, b[i] = f(b[i]), ps[i].v and ps[i].x of plain structs); a [Str] one stays in order; all as in order (Python model)
+# expect: output 31833403540 300010 30003284270 120000
+type P:
+  x: Float
+  v: Int
+
+fn work(x: Int) -> Int:
+  var h = x
+  for k in 0..60:
+    h = (h * 31 + k) % 1000003
+  return h
+
+fn main():
+  let n = 60000
+  var a = [3] * n
+  for i in 0..n:
+    a[i] += work(i)
+  var b = [0] * n
+  for i in 0..n: b[i] = i
+  for i in 0..n:
+    b[i] = work(b[i]) % 1000 + b[i]
+  var ps: [P] = []
+  for i in 0..n: ps.push(P(0.5, i))
+  for i in 0..n:
+    ps[i].v = work(ps[i].v)
+    ps[i].x += float(ps[i].v % 10)
+  var ss: [Str] = []
+  for i in 0..n: ss.push("a")
+  for i in 0..n:
+    ss[i] = ss[i] + "{work(i) % 10}"
+  var t = 0
+  for i in 0..n: t += a[i] + b[i]
+  var px = 0.0
+  var pv = 0
+  for p in ps:
+    px += p.x
+    pv += p.v
+  var sl = 0
+  for s in ss: sl += s.len
+  print("{t} {px} {pv} {sl}")

@@ -1,0 +1,26 @@
+# attack: parallel recursion over a list whose leaves panic in both halves (at passes 120000, 300001 and 300500): the first in order, 30 runs of 30
+# expect: panic index 5555 out of bounds for a list of length 1000
+fn work(x: Int) -> Int:
+  var y = x
+  for k in 0..40: y = (y * 31 + k) % 1000003
+  return y
+
+fn sum(xs: [Int], tab: [Int], lo: Int, hi: Int) -> Int:
+  if hi - lo < 64:
+    var s = 0
+    for i in lo..hi: s += work(tab[xs[i]])
+    return s
+  let mid = (lo + hi) / 2
+  var n = 0
+  n += sum(xs, tab, lo, mid)
+  n += sum(xs, tab, mid, hi)
+  return n
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..400000: xs.push(i % 1000)
+  xs[300001] = 7777
+  xs[300500] = 8888
+  xs[120000] = 5555
+  let tab = [3] * 1000
+  print("{sum(xs, tab, 0, xs.len)}")

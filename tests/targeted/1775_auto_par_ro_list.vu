@@ -1,0 +1,28 @@
+# attack: a loop the compiler puts on threads, writing w[j], that reads a list it can't change (a parameter without var) at a[j + 1] and a[j]: it isn't split between the threads (the build failed with "'a' is split between the threads", found by run_tile.sh)
+# expect: output -333557990.8714374
+fn k1(var w: [[Float]], a: [[Float]], n: Int, m: Int):
+  for j in 2..n - 1:
+    for k in 2..m:
+      var s = 0.0
+      for i in 2..n:
+        s -= a[i][k - 1] * (a[j + 1][i % m] / a[j][m - 1])
+      w[j][k] = s
+
+fn main():
+  let n = 300
+  let m = 200
+  var a: [[Float]] = []
+  var w: [[Float]] = []
+  for i in 0..n:
+    var r: [Float] = []
+    var z: [Float] = []
+    for j in 0..m:
+      r.push(float((i * 37 + j * 11) % 101 + 1) / 7.0)
+      z.push(0.0)
+    a.push(r)
+    w.push(z)
+  k1(&w, a, n, m)
+  var t = 0.0
+  for r in w:
+    for v in r: t += v
+  print("{t}")

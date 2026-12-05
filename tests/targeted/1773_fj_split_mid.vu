@@ -1,0 +1,36 @@
+# attack: two recursive calls with work between them: cnt(l) + 1 + cnt(r), (h(l) * 7919 + h(r)) % m, max(w(l) * 0.5, w(r) - 1.0) + 0.25; what the first side computes after its call runs between the two, in order
+# expect: output 5689524076 5966.832999999998
+fn cnt(xs: [Int], lo: Int, hi: Int) -> Int:
+  if hi - lo < 128:
+    var c = 0
+    for i in lo..hi:
+      if xs[i] % 3 == 0: c += 1
+    return c
+  let mid = (lo + hi) / 2
+  return cnt(xs, lo, mid) + 1 + cnt(xs, mid, hi)
+
+fn hsh(xs: [Int], lo: Int, hi: Int) -> Int:
+  if hi - lo < 128:
+    var h = 0
+    for i in lo..hi: h = (h * 31 + xs[i]) % 1000003
+    return h
+  let mid = (lo + hi) / 2
+  return (hsh(xs, lo, mid) * 7919 + hsh(xs, mid, hi)) % 1000000007
+
+fn wav(xs: [Int], lo: Int, hi: Int) -> Float:
+  if hi - lo < 128:
+    var s = 0.0
+    for i in lo..hi: s += float(xs[i]) * 0.001
+    return s
+  let mid = (lo + hi) / 2
+  return max(wav(xs, lo, mid) * 0.5, wav(xs, mid, hi) - 1.0) + 0.25
+
+fn main():
+  var xs: [Int] = []
+  var x = 4242
+  for i in 0..1000000:
+    x = (x * 1103515245 + 12345) % 2147483648
+    xs.push(x % 100000)
+  var t = 0
+  for r in 0..10: t += cnt(xs, r, xs.len) + hsh(xs, r, xs.len)
+  print("{t} {wav(xs, 0, xs.len)}")
