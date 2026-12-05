@@ -1,0 +1,8 @@
+# attack: vu fmt kept a space after a unary minus before a parenthesis or bracket (x = - (a + b)); it must keep -(a + b) and -[1][0] together and a - (b) apart (run_fmt checks this file formats to itself)
+# expect: output -6 19 -1
+fn main():
+  let a = 1
+  let b = -(a + 2) * -[2, 1][1] * -2
+  let c = a - (b + -12)
+  let d = [a - (1), -(a)]
+  print("{b} {c} {d[1]}")

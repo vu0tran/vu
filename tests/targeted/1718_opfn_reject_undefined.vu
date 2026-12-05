@@ -1,0 +1,8 @@
+# attack: an operator used on types it isn't defined for names the missing function
+# expect: reject '*' isn't defined for V and Float: define it with fn *(a: V, b: Float) -> T
+type V:
+  x, y: Float
+fn +(a: V, b: V) -> V: return V(a.x + b.x, a.y + b.y)
+fn main():
+  let v = V(1.0, 2.0) + V(0.0, 1.0) * 2.0
+  print("{v.x}")

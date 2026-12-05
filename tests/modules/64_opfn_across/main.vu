@@ -1,0 +1,15 @@
+# attack: an operator defined in a module is found from the main file by its types (and one the main file adds for that type), through a field of another struct and a module function
+# expect: output 4 8
+import geo
+from geo import V
+
+type W:
+  v: geo.V
+
+fn *(s: Float, a: V) -> V: return a * s
+
+fn main():
+  let a = V(1.0, 2.0)
+  let w = W(a + a)
+  let b = 2 * (w.v + geo.twice(a)) * 0.5
+  print("{b.x} {b.y}")

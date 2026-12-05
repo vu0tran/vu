@@ -53,6 +53,11 @@ fn lnum(line: Int) -> Int:
 # Only names from modules start with a letter and contain '__', and the first '__' ends the module's
 # name (geo.__helper).
 fn disp(name: Str) -> Str:
+  let om = op_mark(name)
+  if om >= 0:
+    let rest = name[om + 6..name.len]
+    let us = find_byte(rest, '_', 0)
+    if us > 0: return "operator " + op_sym(rest[0..us])
   let im = impl_mark(name)
   if im > 0:
     let tdesc = demangle(name[im + 8..name.len])
@@ -384,6 +389,26 @@ fn hex_start(s: Str, from: Int) -> Bool:
 
 # Names from modules are module__name, and a module's name starts with a letter, so only a '__'
 # after leading underscores could clash.
+# The word in an operator function's name (fn +(a: V, b: V) is __op__add_N), or "" for other operators.
+fn op_word(op: Str) -> Str:
+  if op == "+": return "add"
+  if op == "-": return "sub"
+  if op == "*": return "mul"
+  if op == "/": return "div"
+  if op == "%": return "mod"
+  return ""
+
+fn op_sym(word: Str) -> Str:
+  if word == "add": return "+"
+  if word == "sub" or word == "neg": return "-"
+  if word == "mul": return "*"
+  if word == "div": return "/"
+  return "%"
+
+# where "__op__" starts in an operator function's name, or -1
+fn op_mark(name: Str) -> Int:
+  return find_sub(name, "__op__", 0)
+
 fn has_dunder(s: Str) -> Bool:
   var i = 0
   while i < s.len and s[i] == '_': i += 1
@@ -1093,7 +1118,10 @@ fn parse_type_params_b(var p: Parser, var bounds: [Str]) -> [Str]:
 fn parse_fn(var p: Parser) -> Node:
   let ln = advance(&p).line
   var f = new_node(&p, "fn", ln)
-  f.name = expect_tok(&p, "name", "", "").v
+  if at(p, "op") and op_word(p.toks[p.i].v) != "":
+    # fn +(a: V, b: V) -> V: an operator for a type; its name is made here (users can't write '__')
+    f.name = "__op__" + op_word(advance(&p).v) + "_{f.id}"
+  else: f.name = expect_tok(&p, "name", "", "").v
   var bounds: [Str] = []
   f.names = parse_type_params_b(&p, &bounds)
   f.ty = join(bounds, ";")   # the bounds on its type parameters: "T=Shape;U=Show"
@@ -2491,7 +2519,7 @@ fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
       var width = ""
       var prec = -1
       var hexa = ""
-      # Python-style format spec after the last ':': 0?\d*(\.\d+)?x?
+      # Python-style format spec after the last ':': 0?\d*(\.\d+)?[xe]?
       let colon = last_colon(inner)
       if colon >= 0:
         let spec = inner[colon + 1..inner.len]
@@ -2515,8 +2543,8 @@ fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
             prs = spec[p0..k]
             pr = 0
         var hx = ""
-        if okp and k < spec.len and spec[k] == 'x':
-          hx = "x"
+        if okp and k < spec.len and (spec[k] == 'x' or spec[k] == 'e'):
+          hx = spec[k..k + 1]
           k += 1
         if okp and k == spec.len and (z != "" or w != "" or pr != -2 or hx != ""):
           inner = strip(inner[0..colon])

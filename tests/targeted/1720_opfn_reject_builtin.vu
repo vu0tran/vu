@@ -1,0 +1,4 @@
+# attack: redefining a built-in operator on numbers
+# expect: reject an operator needs a struct or enum among its operands: '+' on Int and Int is the built-in one
+fn +(a: Int, b: Int) -> Int: return a - b
+fn main(): print("{1 + 2}")

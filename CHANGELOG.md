@@ -7593,3 +7593,61 @@ fix hid small parts inside others; a rotated part's bounds were computed wrong. 
 now compares the culled distance with the full one at 200,000 random points per character
 (largest difference about 1e-16). Godot's headless import crashes on embedded textures unless
 they're loaded uncompressed (its own textured glTF files crash too).
+
+## Operators on your own types, `s.rfind`, `{x:e}` (branch vu-ergonomics)
+
+Writing the character pipeline (`char/`) in Vu showed where the language got in the way: 3D math
+read as `model.add(model.add(c, model.scale(r, x)), V(0.0, y, 0.0))`, and two small gaps needed
+workarounds. Measured on an Apple M1 Max.
+
+- **Operators:** `fn +(a: V, b: V) -> V` defines `+` for V (also `- * / %`, and `fn -(a: V)` for
+  negation); `v += w` becomes `v = v + w`. The function is chosen by both operands' types (`V * Float`,
+  `Float * V` and `V * V` are three functions), and a number literal fits a Float parameter. The
+  checker turns `a + b` into the call, so moving, borrowing and error messages work as for calls.
+  Operators are restricted: at least one struct or enum operand, borrowed parameters, a return value,
+  no `throws`, no type parameters (yet), no `==`/`<`.
+  - Cost: none when a program defines no operators (the checker only looks when it has some):
+    `vuc check vuc.vu` 3.63 G instructions before and after. At run time an operator is the same code
+    as a named call: a 200-million-step vector loop is 1.413 G instructions either way (0.19 s).
+- **`s.rfind(sub)`:** the byte index of the last `sub`, or -1, as Python's (`""` gives `s.len`).
+- **`{x:e}`, `{x:.3e}`:** scientific notation with width and zero padding, for Floats and Ints,
+  the same text as Python's `format(x, '.3e')` (checked on nan, ±inf, 0, the largest and the smallest
+  subnormal Float), in strings, `print` and `s += "..."`.
+
+Attack rounds:
+
+1. Operators on vectors, structs that own a list and a Str, enums, a generic function's instance, a
+   1000-element sum, `par for`, modules, 14 misuses. Found three: `s += s` on an owning struct was
+   refused (the check that `xs[f()] += v` doesn't call anything treated reading a variable as an
+   effect; it now looks for calls); `vu fmt` wrote `fn + (`; a generic operator `fn +[T]` was accepted
+   and silently never used (now an error).
+2. `+=` on list elements' fields, an operand from `if o = opt`, a closure using unary minus, a loop
+   accumulator, borrow then move, a chain of temporaries; `leaks` on macOS (ASan there has no leak
+   checker) reports 0 bytes for the owning tests. Found nothing.
+3. `rfind` and `:e` against Python (both ends, overlaps, multi-byte, empty; nan, inf, padding), and
+   the three code paths that format. Found nothing.
+
+Tests: `tests/targeted/1715` to `1726`, `tests/modules/64_opfn_across`.
+
+**`std/vec`** gives `V2` and `V3` with operators and the usual geometry (test 1727).
+`examples/render.vu`, the path tracer, now writes its vector math with operators
+(`t1 * a + t2 * b + n * h` for `add(add(scale(t1, a), scale(t2, b)), scale(n, h))`): the same image
+bytes, and 49.19 G instructions and 0.47 s for a 384² image at 64 paths, before and after.
+
+**`vu fmt` and a unary minus before a parenthesis:** `x = -(a + b)` came out as `x = - (a + b)`
+(the rule for `(` ran before the one for a unary `-`; interpolations aren't formatted, so tests rarely
+showed it). Found by formatting test 1715; test 1728.
+
+**The purity scan once a compile.** A profile of `vuc check vuc.vu` (Instruments, 20 runs) put 7.9% of
+its samples in `pure_one`: the walk over every function that finds what it calls and why it isn't
+pure ran three times a compile, from `autopar_info`, from `pure_why` called by `autopar_info`, and
+from `pure_why` called by `ph_prepare`. Now `pure_scan` walks once and each user reruns only the
+call-graph step (`pure_from`). The generated C is byte for byte the same (the compiler, vlint, vchar,
+the eight examples; `vu check --pure` too).
+
+- `vuc check vuc.vu`: 3.63 G to 3.58 G instructions, 0.414 s to 0.391 s of CPU (median of 21).
+- `vuc check ts/vlint.vu`: 19.03 G to 18.81 G instructions, 2.11 s to 2.01 s.
+- Looked at and left: incremental builds already recompile only the changed part (a one-line edit to
+  vchar's mesher: 0.81 s of CPU against 9.3 s cold; a first measurement that rebuilt everything had
+  another file changed too). The other whole-program walks (`jz_decls`, `len_literals`, `ph_calls`,
+  `fr_from_json`, `thr_walk`) each run once and cost about 2%: merging them is a larger change.

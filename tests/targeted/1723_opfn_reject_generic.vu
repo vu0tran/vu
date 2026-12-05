@@ -1,0 +1,6 @@
+# attack: an operator with type parameters (not supported yet) must not be accepted and ignored
+# expect: reject an operator can't have type parameters yet
+type B[T]:
+  x: T
+fn +[T](a: B[T], b: B[T]) -> B[T]: return a
+fn main(): print("x")

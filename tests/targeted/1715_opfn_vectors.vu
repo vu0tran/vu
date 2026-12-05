@@ -1,0 +1,40 @@
+# attack: operators defined on a struct: precedence, chains, unary minus, literals as Floats, a different result type, +=, -=, *=, /= on fields and list elements
+# expect: output 7 2 -3 | 16 | -1.5 -0.5 2.5 | 24 | 4 8 12 | 1.5 3 4.5 | 2 3 4
+type V:
+  x, y, z: Float
+
+fn +(a: V, b: V) -> V: return V(a.x + b.x, a.y + b.y, a.z + b.z)
+fn -(a: V, b: V) -> V: return V(a.x - b.x, a.y - b.y, a.z - b.z)
+fn -(a: V) -> V: return V(-a.x, -a.y, -a.z)
+fn *(a: V, s: Float) -> V: return V(a.x * s, a.y * s, a.z * s)
+fn *(s: Float, a: V) -> V: return a * s
+fn *(a: V, b: V) -> Float: return a.x * b.x + a.y * b.y + a.z * b.z
+fn /(a: V, s: Float) -> V: return a * (1.0 / s)
+
+type Body:
+  pos: V
+  vel: V
+
+fn show(v: V) -> Str: return "{v.x} {v.y} {v.z}"
+
+fn main():
+  let a = V(1.0, 2.0, 3.0)
+  let b = V(2.0, 0.0, -2.0)
+  let c = a + b * 3 - -V(0.0, 0.0, 0.0) * 2.0 + V(0.0, 0.0, 0.0)
+  var out = show(c)
+  out += " | {a * b + 20}"
+  out += " | " + show(-(a + b) / 2 * 1 + V(0.0, 0.5, 3.0))
+  var bodies = [Body(a, b), Body(b, a)]
+  bodies[0].pos += bodies[0].vel * 2
+  bodies[1].pos -= V(1.0, 1.0, 1.0)
+  out += " | {bodies[0].pos * bodies[1].pos + 18}"
+  var m = a
+  m *= 4
+  out += " | " + show(m)
+  m /= 8
+  m *= 3.0
+  out += " | " + show(m)
+  var acc = V(0.0, 0.0, 0.0)
+  for i in 0..4: acc += V(0.5, 0.75, 1.0)
+  out += " | " + show(acc)
+  print(out)

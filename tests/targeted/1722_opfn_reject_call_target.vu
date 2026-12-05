@@ -1,0 +1,12 @@
+# attack: += on a struct whose target calls a function (it would run twice)
+# expect: reject '+=' on V reads its target and then assigns it, so the target can't call anything; put the index in a variable first
+type V:
+  x: Float
+fn +(a: V, b: V) -> V: return V(a.x + b.x)
+fn idx() -> Int:
+  print("called")
+  return 0
+fn main():
+  var vs = [V(1.0)]
+  vs[idx()] += V(2.0)
+  print("{vs[0].x}")
