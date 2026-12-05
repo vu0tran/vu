@@ -3010,6 +3010,22 @@ static void vu_par_run_auto(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
     pthread_mutex_unlock(&vu_par_busy);
     free(st);
 }
+/* ---- loops that write elements at their counter (parelem_wrap in the compiler; SPEC.md, "Parallel
+   loops by themselves"): vu_par_run_auto over chunks of ck passes, the par loop's chunks. Unlike an
+   unordered loop's, these chunks change nothing but which thread runs a pass: the passes are
+   independent and each writes only its own elements, so ck can follow the threads. */
+typedef struct { vu_par_fn fn; void *ctx; uint64_t cnt, ck; } vu_ck_job;
+static void vu_ck_one(void *p, uint64_t c0, uint64_t c1) {
+    vu_ck_job *j = (vu_ck_job *)p;
+    uint64_t lo = c0 * j->ck, hi = c1 * j->ck;
+    if (hi > j->cnt || hi < lo) hi = j->cnt;
+    j->fn(j->ctx, lo, hi);
+}
+static void vu_par_run_auto_ck(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top) {
+    if (ck < 1) ck = 1;
+    vu_ck_job j = {fn, ctx, cnt, ck};
+    vu_par_run_auto(vu_ck_one, &j, cnt / ck + (cnt % ck != 0), top);
+}
 /* ---- parallel maps and filters (parmap_wrap in the compiler; SPEC.md, "Parallel maps and filters").
    The chunks of a loop over a..b (4096 passes each, as autopar's): 1 for a span so big the loop as
    written may as well run (it couldn't end), so its passes keep their order without a list a chunk. */

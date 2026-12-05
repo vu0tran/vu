@@ -1,0 +1,85 @@
+# attack: loops that write elements at their counter run on threads by themselves (out[i], grid[i][j], ps[i].x, conditional writes, Str elements, two outputs, offset and empty ranges, nested, inside a par loop's call); += stays in order; every sum as in order (Python model)
+# expect: output 14996681102 7501164759 14980102 10001 15896681102 14996711102 90024 149981 195022 14992052124 0 44990798993 80200 8003151471
+type P:
+  x: Float
+  k: Int
+
+fn work(x: Int) -> Int:
+  var h = x
+  for k in 0..40:
+    h = (h * 31 + k) % 1000003
+  return h
+
+fn sum(xs: [Int]) -> Int:
+  var s = 0
+  for v in xs: s += v
+  return s
+
+fn fill(n: Int, r: Int) -> [Int]:
+  var o = [0] * n
+  for i in 0..n:
+    o[i] = work(i + r)
+  return o
+
+fn main():
+  let n = 30000
+  var a = [0] * n
+  for i in 0..n:
+    a[i] = work(i)
+  var grid: [[Int]] = []
+  for i in 0..300: grid.push([0] * 50)
+  for i in 0..300:
+    for j in 0..50:
+      grid[i][j] = work(i * 7 + j)
+  var gs = 0
+  for row in grid: gs += sum(row)
+  var ps: [P] = []
+  for i in 0..n: ps.push(P(0.0, i))
+  for i in 0..n:
+    ps[i].x = float(work(i) % 1000)
+  var pf = 0.0
+  for p in ps: pf += p.x
+  var d = [0] * n
+  for i in 0..n:
+    if work(i) % 3 == 0: d[i] = 1
+  var e = [0] * n
+  for i in 0..n:
+    e[i] = work(i) + e.len
+  var f = [1] * n
+  for i in 0..n:
+    f[i] += work(i)
+  var g1 = [0] * n
+  var g2 = [0] * n
+  for i in 0..n:
+    let w = work(i)
+    g1[i] = w % 7
+    g2[i] = w % 11
+  var h: [Str] = []
+  for i in 0..n: h.push("")
+  for i in 0..n:
+    h[i] = "x{work(i) % 10}"
+  var hl = 0
+  for s in h: hl += s.len + (int(s[1..2]) else 0)
+  var lo = 5
+  var hi = n - 3
+  var o2 = [0] * n
+  for i in lo..hi:
+    o2[i] = work(i)
+  var o3 = [0] * n
+  for i in hi..lo:
+    o3[i] = work(i)
+  var rs = 0
+  for r in 0..3:
+    let o = fill(n, r)
+    rs += sum(o)
+  var m: [[Int]] = []
+  for i in 0..200: m.push([0] * 200)
+  for i in 0..200:
+    for j in 0..200:
+      m[i][j] = work(j) % 5
+  var ms = 0
+  for row in m: ms += sum(row)
+  var outs = [0] * 8
+  par for t in 0..8:
+    outs[t] = sum(fill(2000, t))
+  print("{sum(a)} {gs} {pf} {sum(d)} {sum(e)} {sum(f)} {sum(g1)} {sum(g2)} {hl} {sum(o2)} {sum(o3)} {rs} {ms} {sum(outs)}")
