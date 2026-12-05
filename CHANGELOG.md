@@ -7778,6 +7778,11 @@ worktree bootstrapped from the seed since.
   main earlier; the 11 differential differences are as many as main's on this Mac. CI runs the gate
   on Linux.
 
+**On the benchmarks.** binary-trees' `total += check(make(d))` is an Int sum the reductions take:
+binary-trees 21 on the M1 Max, 2.07 s to 0.35 s (three runs each, load about 5 from other sessions),
+peak memory 137 MB to 440 MB (ten threads each hold a tree). The other examples' hot loops are already
+`par for` (spectral-norm, mandelbrot) or have loop-carried state (n-body, fannkuch-redux, nsieve).
+
 **Searches** (`parfind_wrap`, `s_parfind`). A loop whose body has one `if COND: T; break` (or
 `return`) at its top and is otherwise a parallel map's: the chunks (16 a thread) record their first
 pass with `COND` true (`PH[C]`, `HI` for none), and one cell, `PB[0]`, holds the lowest chunk that has
