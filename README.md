@@ -448,6 +448,11 @@ lower is better. (Earlier rounds measured on another VM, where every time was hi
 | Go | 16.04 s, 186 MB | 3.04 s | 2.80 s | 1.82 s | 1.92 s | 2.01 s |
 | **Vu** | **2.66 s, 66 MB** | 2.62 s | 2.79 s | 1.88 s | 1.84 s | **1.63 s** |
 
+- **binary-trees now runs on every core by itself.** Its loop `total += check(make(d))` is an Int
+  sum, which since the parallel loops of December runs on threads with the result as in order. The
+  table's Vu column is from before, on one thread like the other languages. On a 10-core M1 Max,
+  binary-trees 21 takes 0.35 s instead of 2.07 s (`VU_PARMAP=off`), with a peak of 440 MB instead of
+  137 MB, since ten threads hold a tree each.
 - **binary-trees is an allocator result.** Vu is 2.7x faster than C that calls `malloc` and `free`
   per node, in half the memory, because the compiler knows when each node dies: freed nodes go on a
   free list for their type and new ones are carved from big chunks, with no runtime checks. C written

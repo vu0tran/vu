@@ -1,0 +1,55 @@
+# attack: sorts big enough for threads (Ints both ways, Floats with NaN and -0.0, key sorts with ties both ways: stable, Strs, a narrow list past 2^20): the order a sort on one thread gives (Python model)
+# expect: output -367441139 277 -235766137 144361560 123690362 227307096
+type R:
+  k: Int
+  i: Int
+
+fn mix(c: Int, x: Int) -> Int: return (c * 1000003 + x) % 1000000007
+
+fn main():
+  let n = 300000
+  var h = 7
+  var xs: [Int] = []
+  var fs: [Float] = []
+  var rs: [R] = []
+  var ss: [Str] = []
+  for i in 0..n:
+    h = (h * 1103515245 + 12345) % 2147483648
+    xs.push(h % 2000001 - 1000000)
+    let q = (h >> 3) % 1000
+    if q == 0: fs.push(0.0 / 0.0)
+    elif q == 1: fs.push(-0.0)
+    else: fs.push(float((h >> 5) % 100000) / 8.0 - 6000.0)
+    rs.push(R((h >> 7) % 50, i))
+    ss.push("k{(h >> 4) % 9000}")
+  var a = sorted(xs)
+
+  var b = sorted(xs, reverse: true)
+
+  var c = 0
+  for i in 0..n by 7: c = mix(c, a[i])
+  for i in 0..n by 11: c = mix(c, b[i])
+  fs.sort()
+  var nan = 0
+  var fsum = 0
+  for i in 0..n:
+    if fs[i] != fs[i]: nan += 1
+    elif i % 13 == 0: fsum = mix(fsum, int(fs[i] * 8.0))
+  rs.sort(key: fn(r) => r.k)
+  var st = 0
+  for i in 0..n by 5: st = mix(st, rs[i].k * 1000000 + rs[i].i)
+  var r2: [R] = []
+  for r in rs: r2.push(r)
+  r2.sort(key: fn(r) => r.k, reverse: true)
+  for i in 0..n by 9: st = mix(st, r2[i].k * 1000000 + r2[i].i)
+  ss.sort()
+  var sh = 0
+  for i in 0..n by 17: sh = mix(sh, int(ss[i][1..ss[i].len]) else 0)
+  var big = [0] * 1100000
+  for i in 0..big.len:
+    h = (h * 1103515245 + 12345) % 2147483648
+    big[i] = (h >> 1) % 30000
+  big.sort()
+  var bg = 0
+  for i in 0..big.len by 101: bg = mix(bg, big[i])
+  print("{c} {nan} {fsum} {st} {sh} {bg}")

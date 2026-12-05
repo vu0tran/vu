@@ -1,0 +1,45 @@
+# attack: searches over a list of structs through a field chain (in a function that returns from the if), empty lists, and 60 searches of random lengths whose first hit falls anywhere, past the end included, the if's block reading a let of the pass
+# expect: output 445518575 159018924
+type P:
+  id: Int
+  w: Float
+
+type Bag:
+  items: [P]
+
+fn h(i: Int) -> Int:
+  var x = i
+  for k in 0..60: x = (x * 31 + k) % 1000003
+  return x
+
+fn heavy_first(b: Bag, m: Int) -> Int:
+  for p in b.items:
+    if h(p.id) % m == 0 and p.w > 0.5:
+      return p.id
+  return -1
+
+fn main():
+  var b = Bag([])
+  for i in 0..150000: b.items.push(P(i * 3, float(h(i) % 100) / 100.0))
+  let empty = Bag([])
+  var acc = 0
+  for m in [7, 1000, 99991, 400009, 1000003]:
+    acc = acc * 31 + heavy_first(b, m) + heavy_first(empty, m)
+  var t = 11
+  var fz = 0
+  for trial in 0..60:
+    t = (t * 1103515245 + 12345) % 2147483648
+    let n = 1000 + t % 200000
+    t = (t * 1103515245 + 12345) % 2147483648
+    let at = t % (n + 50)
+    let want = h(at)
+    var hit = -2
+    var extra = 0
+    for i in 0..n:
+      let v = h(i)
+      if v == want:
+        hit = i
+        extra = v % 13
+        break
+    fz = (fz * 1000003 + hit * 7 + extra) % 1000000007
+  print("{acc} {fz}")

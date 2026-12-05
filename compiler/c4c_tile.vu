@@ -578,12 +578,9 @@ fn acc_shape(g: G, n: Node, var t: TNest, var a: TAcc3) -> Bool:
   a.store = copy_node(t.body)
   return true
 
-fn acc_loop(var g: G, n: Node) -> Bool:
-  var t = TNest([], [], [], Node("", 0, 0, "", "", "", "", "", "", 0, -1, false, false, false, false, false, [], []), true)
-  let nil_node = Node("", 0, 0, "", "", "", "", "", "", 0, -1, false, false, false, false, false, [], [])
-  var a = TAcc3(copy_node(nil_node), "", copy_node(nil_node), copy_node(nil_node))
-  if not acc_shape(g, n, &t, &a): return false
-  # worth it only when the sum's reads walk fewer rows across with j innermost than with k
+# Whether a nest's sums are worth keeping in a row (acc_loop): only when the sum's reads walk fewer
+# rows across with j innermost than with k
+fn acc_worth(t: TNest) -> Bool:
   var sj = 0
   var sk = 0
   var uj = 0
@@ -591,7 +588,26 @@ fn acc_loop(var g: G, n: Node) -> Bool:
     if t.accs[i].rv == 1: sj += 1
     if t.accs[i].rv == 2: sk += 1
     if t.accs[i].cv == 1: uj += 1
-  if sj >= sk or uj == 0: return false
+  return sj < sk and uj > 0
+
+# Whether tile_loop would take range loop n (its nest tiled, reordered, run in its own order or its
+# sums kept in a row), without generating anything: a loop that would be written on several threads
+# by itself (s_parelem, s_parred) keeps this instead
+fn tile_would(g: G, n: Node) -> Bool:
+  if g.tile_mute > 0 or g.spec or g.par_on or n.k != "range": return false
+  let nil_node = Node("", 0, 0, "", "", "", "", "", "", 0, -1, false, false, false, false, false, [], [])
+  var t3 = TNest([], [], [], copy_node(nil_node), true)
+  var a = TAcc3(copy_node(nil_node), "", copy_node(nil_node), copy_node(nil_node))
+  if acc_shape(g, n, &t3, &a) and acc_worth(t3): return true
+  var t = TNest([], [], [], copy_node(nil_node), false)
+  return t_nest(g, n, &t)
+
+fn acc_loop(var g: G, n: Node) -> Bool:
+  var t = TNest([], [], [], Node("", 0, 0, "", "", "", "", "", "", 0, -1, false, false, false, false, false, [], []), true)
+  let nil_node = Node("", 0, 0, "", "", "", "", "", "", 0, -1, false, false, false, false, false, [], [])
+  var a = TAcc3(copy_node(nil_node), "", copy_node(nil_node), copy_node(nil_node))
+  if not acc_shape(g, n, &t, &a): return false
+  if not acc_worth(t): return false
   let before = snapshot(g)
   let pushed = rep_enter(&g, n.line, "for " + n.name)
   open(&g, "{{")

@@ -1,0 +1,15 @@
+# attack: an Int sum on threads that climbs past the top and comes back: no chunk overflows, the sum in order does at the first pass that crosses
+# expect: panic integer overflow
+fn work(x: Int) -> Int:
+  var h = x
+  for k in 0..100:
+    h = (h * 31 + k) % 1000003
+  return h
+
+fn main():
+  # up past the top and back: in order it overflows at the first pass that crosses
+  var s = 9223372036854775807 - 300000000
+  for i in 0..200000:
+    if i < 1000: s += work(i)
+    else: s -= work(i)
+  print("{s}")

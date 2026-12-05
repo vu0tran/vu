@@ -1,0 +1,34 @@
+# A library whose functions that can fail run loops on threads (a fold, a map, a search, a sum): a
+# panic in a chunk on another thread comes back as the call's error, and later calls still run on
+# threads (run_lib.sh, with par_driver.c; the expected values from the same loops in Python)
+fn h(i: Int, bad: Int) -> Int:
+  let xs = [1, 2]
+  var x = i
+  for k in 0..300: x = (x * 31 + k) % 1000003
+  if i == bad: return xs[5]
+  return x
+
+fn hs(i: Int, bad: Int) -> Str:
+  return "w{h(i, bad) % 1000}"
+
+export fn fold(n: Int, bad: Int) -> Int throws:
+  var a = 7
+  for i in 0..n: a = (a * 31 + h(i, bad)) % 1000000007
+  return a
+
+export fn words(n: Int, bad: Int) -> Int throws:
+  var out: [Str] = []
+  for i in 0..n: out.push(hs(i, bad))
+  var t = 0
+  for w in out: t += w.len
+  return t
+
+export fn first(n: Int, bad: Int, want: Int) -> Int throws:
+  for i in 0..n:
+    if h(i, bad) == want: return i
+  return -1
+
+export fn total(n: Int, bad: Int) -> Int throws:
+  var s = 0
+  for i in 0..n: s += h(i, bad)
+  return s

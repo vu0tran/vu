@@ -1,0 +1,16 @@
+# attack: an Int sum on threads that overflows at pass 3 in order while a pass far later fails an index: the overflow, as in order
+# expect: panic integer overflow
+fn work(x: Int) -> Int:
+  var h = x
+  for k in 0..100:
+    h = (h * 31 + k) % 1000003
+  return h
+
+fn main():
+  # the sum overflows at pass 3 in order; a pass far later fails an index on another thread
+  var s = 9223372036854775807 - 2000000
+  let small = [1, 2]
+  for i in 0..200000:
+    s += work(i)
+    if i == 150000: s += small[i]
+  print("{s}")

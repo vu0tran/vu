@@ -1145,6 +1145,12 @@ print(lib.count_words(b"the quick brown fox", -1))   # 4
   the library; what the function had allocated by then isn't freed. Elsewhere (a function that
   can't fail, or a `par` loop's other threads) a panic prints its report and ends the process
   (exit 101), as it does a program.
+- Plain loops go on threads by themselves there too ("Parallel loops by themselves"): in a function
+  that `throws`, those whose chunks catch their own panics (sums, searches, pipelines, element loops
+  that read what they write) run on the pool, and a parallel map runs as a pipeline when it is one,
+  so a panic on another thread still comes back as the call's error. A child of `fork` runs its
+  loops on its own thread. A fold of 300,000 calls of a 300-step function in such a function took
+  0.05 s instead of 0.37 s.
 - Only the main file's functions can be exported, without type parameters, and with names that
   aren't C keywords or already the C library's (the C compiler names a clash). Exported functions
   are ordinary Vu functions too, and a library may have a `main` (it isn't run).
@@ -1397,6 +1403,78 @@ pushes onto a list from outside but stays in order, why. Not in this version: a 
 outputs are fields (`s.items.push(x)`), `for i in a..=b` and `by`, a range end with a call or an index, and loops in a
 program whose lists of structs are kept as a list per field, where that rewrite changes the loop.
 
+### Parallel loops by themselves
+
+Four more kinds of plain loop run on the pool by themselves, with the result, and any panic, exactly
+as in order:
+
+```
+for i in 0..n: out[i] = f(i)          # writes elements at its counter
+for i in 0..n: grid[i][j] = g(i, j)   # (also out[i].x = v, and only on some passes: if p(i): out[i] = 1)
+for i in 0..n: hits[i] += f(i)        # reads what it writes (lists of plain elements)
+for var p in ps: p.x += p.vx * dt     # the same, as for i in 0..ps.len with ps[i]
+for x in xs: total += cost(x)         # an Int sum or count (s += e, s -= e)
+for i in 0..n: best = max(best, score(i))   # an Int min or max
+for x in xs:                          # a search: one if that ends in break or return
+  if matches(x, q): return x
+for i in 0..n: h = (h * 31 + f(i)) % m      # a pipeline: any loop, f(i) computed first for every i
+```
+
+**Element loops.** The loop is `for i in a..b` (the ends as for a parallel map) or `for var x in xs`
+(`xs` a variable). Its outputs are lists from outside that it uses only at exactly its counter
+(`out[i]` written, `out[i] += e`, `out[i]` read, `out[i].f`, `out[i][j]`; `out.len` too), never
+pushes onto, and its body follows a parallel map's rules otherwise (it changes nothing else from
+outside, calls only pure functions, does some work a pass, has no `break` or `return`). Passes that
+only write run on the pool as they are: when one fails, the first failing chunk in order runs again,
+writing what it wrote before, and stops the program with the first failing pass's message. A loop
+that reads its outputs' elements needs their elements plain (numbers, Bools, plain structs): each list
+is copied aside first, and when any chunk panics the lists are put back and the loop runs again as
+written, from its start, so it stops as it would in order.
+
+**Int sums, counts, mins and maxes.** A loop (`for i in a..b`, or `for x in xs` over a list) whose
+only effect outside its own variables is `s += e`, `s -= e`, `m = max(m, e)` or `m = min(m, e)` on
+Int variables from outside, which it reads nowhere else. Each chunk keeps its own sums and the sum of
+the absolute values it added; the sums are added on only if `|s|` plus those absolute sums fits in an
+Int, since then no order of the adds can overflow. Otherwise, or when a chunk panics, the loop runs
+again as written from its start (its body is pure, so the first run did nothing anyone could see).
+Float sums keep their order: write `unordered for` to let them be split.
+
+**Searches.** A loop (`for i in a..b`, or `for x in xs` over a list) whose body, otherwise as a
+parallel map's, has one `if COND:` at its top (no `elif`, `else` or binding) whose block ends in
+`break` or `return`. Its chunks look for their first pass with `COND` true, each stopping as soon as
+an earlier chunk has found one; then the loop as written runs from the first pass found, so the if's
+block, which may change anything, runs exactly as in order. Not a search that calls the function it's
+in (its first hit's pass would run twice at every level); searches and sums inside another search's
+chunks, or inside the pass it runs again, run as written. When a chunk panics the loop runs as
+written from its start, so a panic before the first hit stops the program as in order and one after
+it never happens.
+
+**Pipelines.** Any other loop (`for i in a..b`, or `for x in xs` over a list, with no `break`,
+`return` or `try`) whose statements, before any one with a `continue` in it, make a call of a pure
+function on every pass, with arguments that mention the loop's variable and nothing the loop changes
+(the built-in methods that only read, such as `s.lower()` or `m.get(k, 0)`, change nothing):
+in a statement, an if's condition or a match's subject (not after `and`/`or`, not in an if
+expression). The calls are made first, for every pass, in chunks; then the loop runs in order, as
+written, with each pass's result in place of its call. So a fold (`h = h * 31 + f(i)`), a Float sum,
+or a loop that prints or pushes gets its calls on the pool and keeps the rest in order. When a chunk
+panics, the loop runs as written from its start, and it stops as it would. A call that takes less
+than 15 ns a pass stays in the loop, since storing its results and reading them back costs about as
+much as running them on other threads saves.
+
+Only when it pays, as for a parallel map: the first chunk runs timed, and the others go to the pool if
+they would take more than 0.2 ms at its rate. A loop keeps what it gets on one thread instead when it
+reads a list kept narrow or as bits, when its nest is tiled or reordered, when it searches a list
+through an index, or when its lookups in an Int-key map are fetched ahead. `vu check --checks` says
+which loops run on threads. `VU_PARMAP=off` at build time turns these, and parallel maps, off.
+
+A loop of 200,000 calls to a 200-step function writing `out[i]` took 0.02 s instead of 0.15 s on a
+10-core M1 Max, and an Int sum of 300,000 such calls 0.06 s instead of 0.46 s. A search through
+400,000 passes of a 200-step function found its hit at pass 320,000 in 0.030 s instead of 0.266 s
+(at pass 30,000: 0.006 s instead of 0.023 s; at pass 1,000, in the first chunk: 1.0 ms instead of
+0.8 ms). A fold `h = (h * 31 + f(i)) % m` over 300,000 calls of a 150-step function took 0.028 s
+instead of 0.22 s, and a Float sum of the same number of calls 0.030 s instead of 0.215 s, the same
+bits as in order.
+
 ### Parallel recursion
 
 A pure function that sums over a tree's two links runs the second call on another thread while the
@@ -1422,16 +1500,50 @@ too: a call on another thread that panics is caught there, and run again on the 
 the calls in order would reach it; it panics there with the same message. A panic in the first call
 comes first, as it would in order.
 
+A function whose parameters (at most 7) are all Int, Float or Bool, with no tree, does the same for two
+statements in a row `n += f(a...)`:
+
+```
+fn count(lo: Int, hi: Int) -> Int:
+  if hi - lo <= 16: return leaves(lo, hi)
+  let mid = lo + (hi - lo) / 2
+  var n = 0
+  n += count(lo, mid)
+  n += count(mid, hi)
+  return n
+```
+
+f is pure, so the calls can't see each other. The second call's arguments follow the same rule, and
+may also be `name + k` or `name - k` for an Int (`k` a literal): worked out before the first call, an
+overflow there keeps the call from going to another thread, and it panics in its place as in order.
+Two lets in a row do the same (`let a = f(lo, mid)` then `let b = f(mid, hi)`, with `var` or a
+type too), when the second call's arguments don't read `a`. So does a return or let in f that first computes two calls of f combined (`return f(x) + f(y)`,
+`let v = max(f(x), f(y)) + 1`): an optimized build writes it as two lets and the rest. f may return a Float as well as an Int:
+the results are added in the same order, so the sum has the same bits (adaptive Simpson to depth 17:
+0.046 s instead of 0.248 s). Parameters may also be lists that f only
+reads, passed down by name (`fn sum(xs: [Int], lo: Int, hi: Int)`): the list can't change while f
+borrows it, so both threads read the same list. Such a function's lists are passed as lists, not kept
+narrow. Summing a 40-step function over a million-element list in halves took 0.022 s instead of
+0.135 s.
+
+f may also return a list, when the two calls are two lets (`let a = msort(xs, lo, mid)`,
+`let b = msort(xs, mid, hi)`, then `return merge(a, b)`): the second list is built on another thread
+and moved back. Merge sort of two million Ints: 0.07 s instead of 0.17 s.
+
 Only when it pays: the calls run on Vu's pool (the one `par for` uses) only while a call at that place
 takes more than 0.3 ms. One call in 64 runs in order, timed, and turns the place on; a call that then
-took less turns it off. Below the first 7 levels of forks, and whenever the place isn't forking, the
+took less turns it off. The calls under a timed one keep the place, and one in 64 of them looks at the
+clock: past 0.3 ms the place turns on there, so a single long call forks from then on instead of
+running to its end in order. Below the first 7 levels of forks, and whenever the place isn't forking, the
 calls go to a copy of `f` without the check, so a call that doesn't fork costs about what it did
 without this. Not in debug builds, `--lib`, `--wasm` and OpenMP builds, programs that `spawn`, or
 inside `par for` or a parallel loop's chunk. `VU_FJ=0` at build time turns it off.
 
 A depth-21 tree's 16 subtrees (with 200 steps of work a node) took 0.62 s instead of 4.09 s on a
 10-core M1 Max; 3 million calls on a 7-node tree took the same 0.05 s (7% more instructions:
-CHANGELOG.md, "Parallel recursion").
+CHANGELOG.md, "Parallel recursion"). Without a tree, a range of a million leaves split in halves took
+0.042 s instead of 0.336 s, and Fibonacci of 40 (`n += fib(k - 1)`, `n += fib(k - 2)`) 0.056 s instead of
+0.402 s, each a single call.
 
 ## Built-ins
 
@@ -1544,6 +1656,10 @@ let k = from_hex("00ff")?          # fails on anything but hex digits in pairs; 
   sorting also on Bool). Sorting is stable, including with `reverse: true`. Strings compare
   byte by byte, which for UTF-8 is the same as Python's order. A NaN sorts after every number
   (before them when reversed). `min` or `max` of an empty list stops the program.
+- A sort of at least 2^18 elements (of numbers, Bools, and the keys of a Str sort or a `key:` sort;
+  not `by:`) runs on every core, in 64 parts whatever the cores, with the same result: 4 million Ints
+  and 4 million Floats took 25 ms instead of 94 ms on a 10-core M1 Max. Its threads run no Vu code, so
+  a program whose own code runs on one thread keeps doing so.
 
 ## Tooling
 

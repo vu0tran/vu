@@ -1,0 +1,43 @@
+# attack: pipelines over generic calls (the results' type from the arguments, typed outside the loop; one whose type only its use decides is left in the loop), optional results bound by an if, a closure call (left in the loop), over a list of lists
+# expect: output 415206 620639 817266 701076 49998
+fn h(i: Int) -> Int:
+  var x = i
+  for k in 0..100: x = (x * 31 + k) % 1000003
+  return x
+
+fn pick[T](xs: [T], i: Int) -> T:
+  return xs[i % xs.len]
+
+fn opt(i: Int) -> Int?:
+  if h(i) % 3 == 0: return nil
+  return h(i)
+
+fn many[T](i: Int, v: T) -> [T]:
+  var r: [T] = []
+  for k in 0..h(i) % 3: r.push(v)
+  return r
+
+fn none[T](i: Int) -> [T]:
+  var r: [T] = []
+  return r
+
+fn main():
+  let n = 60000
+  let g = fn(x: Int) => h(x) + 1
+  var a = 0
+  for i in 0..n: a = (a * 3 + g(i)) % 1000003
+  let ws = ["a", "bb", "ccc"]
+  var b = 0
+  for i in 0..n: b = (b * 3 + pick(ws, h(i)).len) % 1000003
+  var c = 0
+  for i in 0..n:
+    if v = opt(i): c = (c * 7 + v) % 1000003
+  var rows: [[Int]] = []
+  for i in 0..20000: rows.push([i, i * 2, i * 3])
+  var e = 0
+  for r in rows: e = (e * 5 + h(pick(r, r[0]))) % 1000003
+  var f = 0
+  for i in 0..50000:
+    let xs: [Int] = none(i)
+    f += xs.len + many(i, 1).len
+  print("{a} {b} {c} {e} {f}")

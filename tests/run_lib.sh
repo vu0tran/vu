@@ -34,6 +34,17 @@ $cc -fsanitize=address,undefined -g -I"$work/san" "$d/lib/driver.c" -o "$work/dr
 out=$("$work/drvs" 2>&1); rc=$?
 [ $rc -eq 0 ] && echo "$out" | grep -q "checks passed" && ! echo "$out" | grep -q "Sanitizer"; check "the same with AddressSanitizer, LeakSanitizer and UBSan" $? "rc=$rc $(echo "$out" | head -20) $(head -5 "$work/cc.err")"
 
+# loops on threads in a library's functions that can fail: a chunk's panic on another thread comes back
+# as the call's error, the calls after it are right and still on threads, from 8 threads at once, and
+# in a child of fork (which has none of the pool's threads). The expected values: lib/par.vu's loops
+# in Python (983068583 777994 150003246990).
+mkdir "$work/par"
+cp "$d/lib/par.vu" "$work/par/"
+out=$(cd "$work/par" && $VU build --lib par.vu 2>&1); rc=$?
+$cc -O1 -I"$work/par" "$d/lib/par_driver.c" -o "$work/pdrv" -L"$work/par" -lpar -Wl,-rpath,"$work/par" -lpthread 2>"$work/cc.err"
+out=$("$work/pdrv" 983068583 777994 150003246990 2>&1); rc=$?
+[ $rc -eq 0 ] && echo "$out" | grep -q "checks passed"; check "loops on threads in a library: panics come back as errors, from 8 threads, after fork" $? "rc=$rc $out $(head -5 "$work/cc.err")"
+
 for s in 1 2 3; do
   out=$(python3 "$d/lib/model.py" "$work/plain/libwords.$ext" --seed $s 2>&1); rc=$?
   [ $rc -eq 0 ]; check "Python (ctypes) against the same functions in Python, seed $s" $? "$out"

@@ -1,0 +1,37 @@
+# attack: for var loops on threads by themselves (fields of plain structs, Ints, a var-parameter call on the element): as in order (Python model)
+# expect: output 25007614042 1250012500 694850000
+type P:
+  x: Float
+  vx: Float
+  n: Int
+
+fn work(x: Int) -> Int:
+  var h = x
+  for k in 0..60:
+    h = (h * 31 + k) % 1000003
+  return h
+
+fn step(var p: P):
+  p.n += 1
+
+fn main():
+  let n = 50000
+  var ps: [P] = []
+  for i in 0..n: ps.push(P(float(i), 0.25, i))
+  for var p in ps:
+    p.n = work(p.n)
+    p.x += p.vx * float(p.n % 7)
+  var xs = [1] * n
+  for var x in xs:
+    x = work(x + 3) + x
+  for var p in ps:
+    step(&p)
+    p.n += work(p.n) % 3
+  var t = 0
+  var fx = 0.0
+  for p in ps:
+    t += p.n
+    fx += p.x
+  var u = 0
+  for x in xs: u += x
+  print("{t} {fx} {u}")

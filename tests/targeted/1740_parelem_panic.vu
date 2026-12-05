@@ -1,0 +1,17 @@
+# attack: passes that fail on several threads at once: the program stops at the first failing pass in order (120007), every time
+# expect: panic index 120007 out of bounds for a list of length 2
+fn work(x: Int) -> Int:
+  var h = x
+  for k in 0..200:
+    h = (h * 31 + k) % 1000003
+  if x == 150001 or x == 190000 or x == 120007 or x == 199999:
+    let small = [1, 2]
+    return small[x]
+  return h
+
+fn main():
+  let n = 200000
+  var out = [0] * n
+  for i in 0..n:
+    out[i] = work(i)
+  print("{out[5]}")
