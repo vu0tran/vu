@@ -765,8 +765,9 @@ to annotate. The compiler enforces five rules:
    A `par for` can't be written inside another, but the body may call a function that has one:
    that inner loop runs on the thread running the pass, and once some of the pool's threads are
    idle (the outer loop has fewer passes left than threads, as in `par for p in 0..3` on 16
-   cores), they take its chunks too, so the inner loops keep every core busy. The chunks are the
-   same either way, and each runs whole on one thread. Inside an unordered loop's chunk, a
+   cores), they take its chunks too, so the inner loops keep every core busy (par loops in several
+   tasks at once share the pool's threads the same way). The chunks are the same either way, and
+   each runs whole on one thread. Inside an unordered loop's chunk, a
    search's, or an exported function, an inner `par for` runs in order on its thread.
 
 At runtime, indexing and slicing are bounds-checked, and integer arithmetic checks for

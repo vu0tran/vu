@@ -27,8 +27,7 @@ fn mid(own out: Chan[Int], k: Int):
   for j in 0..3:
     s += inner.recv() else -1000000000
     got += 1
-  out.send(got)
-  out.send(s)
+  out.send(got * 100000000 + s)   # (one message: two mids' pairs would interleave)
 
 fn main() throws:
   let out: Chan[Int] = chan(8)
@@ -37,8 +36,9 @@ fn main() throws:
   var counts = 0
   var t = 0
   for k in 0..4:
-    let a = out.recv()?
-    let b = out.recv()?
+    let v = out.recv()?
+    let a = v / 100000000
+    let b = v % 100000000
     if a == 3: counts += 1
     t += b
   print("3 3 3 {t if counts == 4 else -1}")
