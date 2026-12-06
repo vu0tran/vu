@@ -2597,8 +2597,14 @@ __attribute__((noinline)) static unsigned vu_nl_widen(vu_nl *l, unsigned w, unsi
     }
     return to >= 3 ? 4 : to;
 }
+/* The calls out of line below that change a list's header get a copy of it, put back after: the
+   list's own address is then never passed out of the function using it (the fast paths are inlined),
+   so the C compiler can keep its length, buffer and capacity in registers, and knows its element
+   stores don't change them. A stack machine's pushes and pops on a local [Int]: 11% fewer
+   instructions (bench/workloads/vm.vu). */
+#define VU_NL_OUT(l, call) ({ vu_nl vu_lc_ = *(l); unsigned vu_lr_ = call; *(l) = vu_lc_; vu_lr_; })
 static inline unsigned vu_nset_u(vu_nl *l, unsigned w, int64_t i, int64_t v) {
-    if (__builtin_expect(!vu_nfits(v, w), 0)) w = vu_nl_widen(l, w, vu_nl_need(v));
+    if (__builtin_expect(!vu_nfits(v, w), 0)) w = VU_NL_OUT(l, vu_nl_widen(&vu_lc_, w, vu_nl_need(v)));
     vu_nput(l->p, w, i, v);
     return w;
 }
@@ -2651,7 +2657,7 @@ static inline __attribute__((always_inline)) unsigned vu_npush(vu_nl *l, unsigne
         vu_nput(l->p, w, l->len++, v);
         return w;
     }
-    return vu_npush_slow(l, w, v);
+    return VU_NL_OUT(l, vu_npush_slow(&vu_lc_, w, v));
 }
 /* In a loop's copy that guesses width k for a list it changes (nl_versions, k a constant there): k's
    way while the list still has width k (one test, which a widening store or push makes fail for the
@@ -2673,7 +2679,7 @@ static inline __attribute__((always_inline)) unsigned vu_nsetk(vu_nl *l, unsigne
 }
 static inline __attribute__((always_inline)) unsigned vu_npushk(vu_nl *l, unsigned w, unsigned k, int64_t v) {
     if (__builtin_expect(w == k && l->len < l->cap && vu_nfits(v, k), 1)) { vu_nput(l->p, k, l->len++, v); return k; }
-    return vu_npush_slow(l, w, v);
+    return VU_NL_OUT(l, vu_npush_slow(&vu_lc_, w, v));
 }
 /* In a loop's copy for 8-byte elements (nl_versions): a push as a list's, never narrowing; the list is
    looked at after the loop (vu_nl_settle). */
@@ -2684,7 +2690,7 @@ __attribute__((noinline)) static void vu_nl_grow_w(vu_nl *l) {
     l->cap = c;
 }
 static inline __attribute__((always_inline)) void vu_npush_w(vu_nl *l, int64_t v) {
-    if (__builtin_expect(l->len == l->cap, 0)) vu_nl_grow_w(l);
+    if (__builtin_expect(l->len == l->cap, 0)) (void)VU_NL_OUT(l, (vu_nl_grow_w(&vu_lc_), 0u));
     ((int64_t *)l->p)[l->len++] = v;
 }
 /* A list at 8 bytes that has VU_NL_MIN elements, looked at once: narrowed if every value allows it,
@@ -2707,10 +2713,12 @@ __attribute__((noinline)) static unsigned vu_nl_look(vu_nl *l) {
     return nw;
 }
 static inline unsigned vu_nl_settle(vu_nl *l, unsigned w) {
-    return w == 3 && l->len >= VU_NL_MIN ? vu_nl_look(l) : w;
+    return w == 3 && l->len >= VU_NL_MIN ? VU_NL_OUT(l, vu_nl_look(&vu_lc_)) : w;
 }
 /* [v] * n: as narrow as v allows when n is at least VU_NL_MIN (the checks and messages are a list's). */
-static unsigned vu_nrep(vu_nl *l, int64_t v, int64_t n, int line) {
+static unsigned vu_nrep_(vu_nl *l, int64_t v, int64_t n, int line);
+static inline unsigned vu_nrep(vu_nl *l, int64_t v, int64_t n, int line) { return VU_NL_OUT(l, vu_nrep_(&vu_lc_, v, n, line)); }
+static unsigned vu_nrep_(vu_nl *l, int64_t v, int64_t n, int line) {
     l->p = NULL;
     l->len = l->cap = 0;
     if (n <= 0) return 3;
