@@ -301,16 +301,20 @@ fn py_repr(s: Str) -> Str:
 fn cstr(text: Str) -> Str:
   var out = "\""
   out.reserve(text.len + 2)
+  var run = 0   # (the start of the printable characters not yet added: added as one slice)
   for i in 0..text.len:
     let c = text[i]
+    if c >= ' ' and c <= '~' and c != '\\' and c != '"': continue
+    if run < i: out += text[run..i]
+    run = i + 1
     if c == '\\': out += "\\\\"
     elif c == '"': out += "\\\""
     elif c == '\n': out += "\\n"
     elif c == '\t': out += "\\t"
-    elif c >= ' ' and c <= '~': out += str([c])
     else:
       let n = int(c)
       out += "\\" + str([byte(48 + n / 64), byte(48 + n / 8 % 8), byte(48 + n % 8)])
+  if run < text.len: out += text[run..text.len]
   out += "\""
   return out
 

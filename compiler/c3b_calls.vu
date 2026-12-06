@@ -2400,11 +2400,12 @@ type Jz:
 fn jview_scan(var g: G, node: Node, params: [Param]):
   g.jview = {}
   if node.kids.len < 2: return
+  var cands: [Node] = []
+  jz_lets(node.kids[1], &cands)
+  if cands.len == 0: return
   var decls: {Str: Int} = {}
   for pa in params: decls[pa.name] = decls.get(pa.name, 0) + 1
   jz_decls(node.kids[1], &decls)
-  var cands: [Node] = []
-  jz_lets(node.kids[1], &cands)
   for c in cands:
     if c.flag or decls.get(c.name, 0) != 1 or c.kids.len != 1: continue
     let init = c.kids[0]

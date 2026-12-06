@@ -301,16 +301,20 @@ fn py_repr(s: Str) -> Str:
 fn cstr(text: Str) -> Str:
   var out = "\""
   out.reserve(text.len + 2)
+  var run = 0   # (the start of the printable characters not yet added: added as one slice)
   for i in 0..text.len:
     let c = text[i]
+    if c >= ' ' and c <= '~' and c != '\\' and c != '"': continue
+    if run < i: out += text[run..i]
+    run = i + 1
     if c == '\\': out += "\\\\"
     elif c == '"': out += "\\\""
     elif c == '\n': out += "\\n"
     elif c == '\t': out += "\\t"
-    elif c >= ' ' and c <= '~': out += str([c])
     else:
       let n = int(c)
       out += "\\" + str([byte(48 + n / 64), byte(48 + n / 8 % 8), byte(48 + n % 8)])
+  if run < text.len: out += text[run..text.len]
   out += "\""
   return out
 
@@ -6314,24 +6318,22 @@ fn str_build_to(var g: G, e: Node, print: Bool) -> CT:
 # a + b + c + ...: the operands of a chain of Str +, left to right, when every one is a Str (else
 # nothing: the chain is compiled a + at a time, which reports the error).
 fn str_chain(var g: G, e: Node) -> [Node]:
-  var rev: [Node] = []
-  var spine: [Node] = [copy_node(e)]
-  while true:
-    let n = spine.len - 1
-    if probe_type(&g, spine[n].kids[1]) != "Str": return []
-    rev.push(copy_node(spine[n].kids[1]))
-    let l = copy_node(spine[n].kids[0])
-    if l.k == e.k and l.op == "+" and probe_type(&g, l.kids[0]) == "Str": spine.push(l)
-    else:
-      if probe_type(&g, l) != "Str": return []
-      rev.push(l)
-      break
   var ops: [Node] = []
-  var i = rev.len - 1
-  while i >= 0:
-    ops.push(copy_node(rev[i]))
-    i -= 1
+  if not str_chain_into(&g, e, e.k, &ops): return []
   return ops
+
+# (str_chain's walk down the left spine, copying only the pieces: the leftmost first, then each right
+# side from the bottom up; the types probed in the same order as a loop from the top would)
+fn str_chain_into(var g: G, e: Node, k: Str, var ops: [Node]) -> Bool:
+  if probe_type(&g, e.kids[1]) != "Str": return false
+  let l = e.kids[0]
+  if l.k == k and l.op == "+" and probe_type(&g, l.kids[0]) == "Str":
+    if not str_chain_into(&g, l, k, &ops): return false
+  else:
+    if probe_type(&g, l) != "Str": return false
+    ops.push(copy_node(l))
+  ops.push(copy_node(e.kids[1]))
+  return true
 
 # A string being built starts empty, or from a loop's spare buffer when it's the value of a let that
 # takes one (s_let sets str_seed for that expression only).
@@ -10425,11 +10427,12 @@ type Jz:
 fn jview_scan(var g: G, node: Node, params: [Param]):
   g.jview = {}
   if node.kids.len < 2: return
+  var cands: [Node] = []
+  jz_lets(node.kids[1], &cands)
+  if cands.len == 0: return
   var decls: {Str: Int} = {}
   for pa in params: decls[pa.name] = decls.get(pa.name, 0) + 1
   jz_decls(node.kids[1], &decls)
-  var cands: [Node] = []
-  jz_lets(node.kids[1], &cands)
   for c in cands:
     if c.flag or decls.get(c.name, 0) != 1 or c.kids.len != 1: continue
     let init = c.kids[0]
