@@ -1762,6 +1762,8 @@ static vu_str vu_str_dup(const vu_str *s) { vu_str r = {0}; vu_str_cat_bytes(&r,
 /* s + "" (str_op): a copy of s, sharing static text (cap 0), which is never freed, as vu_str_concat
    does, inline instead of through the general concatenation */
 static inline vu_str vu_str_copy(const vu_str *s) { return s->cap == 0 ? *s : vu_str_dup(s); }
+/* s lent (a lending copy's return, gen_vr_copies): a view of its bytes, never freed; static text as it is */
+static inline vu_str vu_str_lend(const vu_str *s) { vu_str r = *s; if (r.cap != 0) r.cap = -1; return r; }
 /* ---- Unicode. Strings are bytes; where characters matter (s.chars(), ord, chr, s.upper()) they're
    read as UTF-8, as Python's decode(errors="replace") reads them: a byte that can't start a character,
    or the cut-off start of one, is one unit, shown as U+FFFD. */

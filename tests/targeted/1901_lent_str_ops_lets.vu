@@ -1,0 +1,74 @@
+# attack: lent strings (fn_f__v) as operands of ==, <, + and s + "", and as let views whose owner then changes, moves, grows or is captured
+# expect: output true false true alpha!|cab|cab|banana:ALPHA|alpha|q|zz|r?|n9|banana|x5|beta
+type T:
+  names: [Str]
+  s: [Int]
+
+fn nm(t: T, n: Int) -> Str:
+  return t.names[t.s[n]] + ""
+
+fn pick(var t: T, n: Int) -> Str:
+  if n < t.s.len: return t.names[t.s[n]]
+  let x = "n{n}"
+  t.names.push(x)
+  t.s.push(t.names.len - 1)
+  return x
+
+fn pop_name(var t: T) -> Str:
+  let k = t.s.pop()
+  return t.names[k] + ""
+
+fn take(own t: T) -> Int:
+  return t.s.len
+
+fn apply(f: fn(Str) -> Str, s: Str) -> Str:
+  return f(s)
+
+fn main():
+  var t = T(["alpha", "banana", "cab"], [2, 0, 1])
+  # operands: the other side changes t (pop_name): the plain call
+  let a = nm(t, 2) == pop_name(&t)
+  t.s.push(1)
+  let b = nm(t, 0) < nm(t, 1)
+  let c = nm(t, 1) + "" == "alpha"
+  var out: [Str] = ["{a} {b} {c} {nm(t, 1) + "!"}"]
+  # a let view, then its owner's element changes: it keeps the old text
+  let v1 = nm(t, 0)
+  t.names[2] = "CAB"
+  out.push(v1)
+  t.names[2] = "cab"
+  # through a var parameter
+  let v2 = nm(t, 0)
+  let v3 = pick(&t, 9)
+  out.push(v2)
+  # several views at once, the owner changed in a loop
+  let v4 = nm(t, 2)
+  let v5 = nm(t, 1)
+  for i in 0..t.names.len:
+    if t.names[i] == "alpha": t.names[i] = "ALPHA"
+  out.push(v4 + ":" + nm(t, 1))
+  out.push(v5)
+  # the owner moved away while the view lives
+  var u = T(["p", "q", "r"], [1, 2, 0])
+  let w = nm(u, 0)
+  let n = take(u)
+  out.push(w)
+  # the owner replaced whole
+  var z = T(["zz"], [0])
+  let w2 = nm(z, 0)
+  z = T(["other"], [0])
+  out.push(w2)
+  # captured by a closure, and kept in a list
+  var z2 = T(["r", "s"], [0, 1])
+  let w3 = nm(z2, 0)
+  out.push(apply(fn(x) => x + "?", w3))
+  z2.names[0] = "R"
+  out.push(v3)
+  out.push(v4)
+  out.push("x{n + z.s.len + 1}")
+  var keep: [Str] = []
+  for i in 0..1:
+    let k = nm(T(["beta"], [0]), i)
+    keep.push(k)
+  out.push(keep[0])
+  print("|".join(out))

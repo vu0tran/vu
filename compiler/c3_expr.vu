@@ -466,6 +466,25 @@ fn bw_begin(var g: G, e: Node, expect: Str) -> Bw:
   let tv = tmp(&g)
   return Bw(3, tv + "", r.ty, r.code, tv, copy_place(r.p))
 
+# bw_begin for a Str operand e of an operation whose other operand is other: a call whose result is
+# only read here calls its function's lending copy (vr_roots) when other changes none of the variables
+# it would lend from (vr_bw_check, after other is made, takes the plain call back if other moved one).
+fn vr_bw_begin(var g: G, e: Node, other: Node) -> Bw:
+  let roots = vr_roots(&g, e)
+  if roots.len == 0 or vr_touches(&g, other, roots): return bw_begin(&g, e, "")
+  g.vr_ids[e.id] = true
+  var b = bw_begin(&g, e, "")
+  g.vr_ids.remove(e.id)
+  vr_bw_check(&g, e, &b)
+  return b
+
+fn vr_bw_check(var g: G, e: Node, var b: Bw):
+  if b.mode != 3 or e.k != "call" or e.kids.len == 0 or e.kids[0].k != "name": return
+  let f = e.kids[0].name
+  if b.gcode.find("fn_" + f + "__v(", 0) < 0: return
+  let roots = vr_roots(&g, e)
+  if vr_moved(g, roots): b.gcode = b.gcode.replace("fn_" + f + "__v(", "fn_" + f + "(")
+
 fn bw_end(var g: G, e: Node, b: Bw, rc: Str, rt: Str) -> CT:
   if b.mode == 1:
     if g.vars[b.p.root].state != "no":
@@ -684,13 +703,14 @@ fn str_op(var g: G, e: Node) -> CT:
     if empty_text(e.kids[1]): side = 0
     elif empty_text(e.kids[0]): side = 1
     if side >= 0 and probe_type(&g, e.kids[side]) == "Str":
-      let b = bw_begin(&g, e.kids[side], "")
+      let b = vr_bw_begin(&g, e.kids[side], e.kids[1 - side])
       return bw_end(&g, e.kids[side], b, "vu_str_copy(&" + b.code + ")", "Str")
   if e.op != "+":
     slice_view_ok(&g, e.kids[0], e)
     slice_view_ok(&g, e.kids[1], e)
-  let bl = bw_begin(&g, e.kids[0], "")
-  let br = bw_begin(&g, e.kids[1], "")
+  var bl = vr_bw_begin(&g, e.kids[0], e.kids[1])
+  let br = vr_bw_begin(&g, e.kids[1], e.kids[0])
+  vr_bw_check(&g, e.kids[0], &bl)
   if br.ty == "Str?" or bl.ty == "Str?":
     err(g, e.line, "can't use '" + e.op + "' on " + tn(bl.ty) + " and " + tn(br.ty) + ": a Str? may be nil; give a default for nil in parentheses, (x else \"\"), or unwrap it first: if x = ...:")
   if br.ty != "Str":
@@ -1961,6 +1981,8 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   else: g.rett = ret + ""
   let s_boxret = g.boxret + ""
   g.boxret = ""
+  let s_vr = g.vr_on
+  g.vr_on = false
   var fname = "closure"
   if e.name != "": fname = e.name + ""
   emit(&g, "VU_ENTER(" + cstr(fname) + ");")
@@ -1987,6 +2009,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.rett = s_rett
   g.boxret = s_boxret
   g.is_main = s_main
+  g.vr_on = s_vr
   g.src_line = s_src
   g.lam_names.pop()
   g.lam_envs_ty.pop()

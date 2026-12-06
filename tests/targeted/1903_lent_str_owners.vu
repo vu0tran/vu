@@ -1,0 +1,63 @@
+# attack: lent let views whose owner is an own parameter returned (moved), swapped, a map value, a Shared value, a Str parameter, or changed through a for var binding
+# expect: output cab cab|one 1|b|m1 m2|s1 s1|p:z|KEEP|x
+type T:
+  names: [Str]
+  s: [Int]
+
+fn nm(t: T, n: Int) -> Str:
+  return t.names[t.s[n]] + ""
+
+fn mv(m: {Str: Str}, k: Str) -> Str:
+  return m[k]
+
+fn sv(h: Shared[T], n: Int) -> Str:
+  return h.value.names[h.value.s[n]]
+
+fn same(s: Str) -> Str:
+  return s
+
+fn keep_back(own t: T, var out: [Str]) -> T:
+  let n = nm(t, 0)
+  out.push(n)
+  let m = nm(t, 0)
+  return t
+
+fn main():
+  var out: [Str] = []
+  var got: [Str] = []
+  var t = keep_back(T(["alpha", "banana", "cab"], [2, 0, 1]), &got)
+  let a = nm(t, 0)
+  out.push("{got[0]} {a}")
+  var u = T(["one"], [0])
+  let b = nm(u, 0)
+  swap(&t, &u)
+  u.names[0] = "zap"
+  out.push("{b} {t.names.len}")
+  var m = {"a": "b", "c": "d"}
+  let ka = "a"
+  let c = mv(m, ka)
+  m["a"] = "B"
+  m.remove("a")
+  out.push(c)
+  var m2 = {"k": "m1"}
+  let kk = "k"
+  let d = mv(m2, kk)
+  m2[kk] = "m2"
+  out.push("{d} {mv(m2, kk)}")
+  let h = share(T(["s1", "s2"], [0, 1]))
+  let e = sv(h, 0)
+  let f = sv(h, 0)
+  out.push("{e} {f}")
+  var s = "p"
+  let g = same(s)
+  s = "z"
+  out.push(g + ":" + s)
+  var ts = [T(["keep"], [0])]
+  let k = nm(ts[0], 0)
+  for var x in ts: x.names[0] = "gone"
+  out.push(k.upper())
+  var w = "x"
+  let w2 = same(w)
+  w += "yz"
+  out.push(w2)
+  print("|".join(out))

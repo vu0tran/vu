@@ -310,6 +310,12 @@ type G:
   rs_want: [Str] = []        # those whose copy writing into the caller's buffer is used (fn_f__rs: gen_rs_copies)
   rs_done: {Str: Bool} = {}
   rs_out: Int = 0            # making such a copy: its returns write vu_o[0..n]
+  vr_ok: {Str: Bool} = {}    # a function returning Str that returns a parameter's string somewhere (vr_prepare)
+  vr_want: [Str] = []        # those whose lending copy is used (fn_f__v: gen_vr_copies)
+  vr_done: {Str: Bool} = {}
+  vr_on: Bool = false        # making such a copy: a return of a parameter's string lends it
+  vr_params: {Str: Bool} = {}   # (its parameters that aren't own)
+  vr_ids: {Int: Bool} = {}   # call node ids whose result may be a lent string (vr_call_ok)
   stack_n: Int = 0           # the length of the stack list stack_uses_ok is checking
   # buffers reused across a loop's passes (spare_prep): let node id -> the hidden variable before the
   # loop that keeps a buffer between passes; variable index -> that hidden variable (its drop gives
