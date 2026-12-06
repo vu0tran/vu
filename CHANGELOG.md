@@ -8478,3 +8478,450 @@ body and their debug information into vuc's C. They are now forced inline only u
 (VU_AINL); the older always_inline helpers (checked arithmetic, narrow lists) are unchanged. The debug
 build: 5.9 s (main before this batch: 7.1 s); instructions retired in release builds unchanged on every
 workload.
+
+## Allocation from slabs, throwing mains' exit, vlint's walk listings (branch vu-faster3)
+
+Profiling vlint (`vlint vtests probes`) and examples/json found these:
+
+- Short strings' buffers (the 16-256 byte classes) and small lists' (multiples of 8 up to 1,024
+  bytes) are carved from 64 KB slabs when their free list is empty, instead of malloc'd (about 100
+  instructions a call on macOS). The slabs are cut, in order, from one 32 GB reservation made with
+  `MAP_NORESERVE` the first time one is needed, so a carved buffer is told by its address alone.
+  `free` and `realloc` are redirected after the runtime's allocator (`vu_free_any`,
+  `vu_realloc_any`): a carved buffer goes back on a free list of its slab's size, and realloc moves
+  it to malloc'd memory. Every other buffer goes to the C library. A carved buffer is never given back
+  to the system. With several threads, one that a thread's full list can't take goes to a shared list
+  under a mutex, and threads take from that list before they carve more. On one thread, the thread's
+  own list takes it. Carving is off in `--malloc` and sanitizer builds, in WebAssembly, for programs
+  with C glue or exported functions (`VU_NO_CARVE`: C code may free the buffers itself), and when the
+  reservation fails.
+- A `main` that throws skips its last drops too, as one that returns already did (values that hold
+  only memory; sanitizer and `--malloc` builds still free them). Returns inside a lambda in main
+  don't count.
+- examples/json: a string with an escape no longer scans the rest of the string first to size its
+  buffer.
+- vlint: the file walk's folder listings (one `opendir` each, as before) go into the table the
+  module graph's `kind_of` reads. Looking up configuration files (`config_in`) and vtsc's `stat_kind`
+  ask that table first. They use only folders already listed and never list one just to answer.
+  The serial module graph (one thread, or fewer than 8 files) resolves from the listings, as the
+  workers do. On vtests+probes, stats fell from 6,059 to 655 and opendirs from 1,333 to 1,207.
+  The output is identical: md5 6e01feca, `oxprobe --saved` 135/135, vtest.sh and batch_test.
+
+Measured against the branch point, 422d9d7c (instructions retired, median of 5, Apple M1 Max; every
+output's md5 the same):
+
+| workload | before (G) | after (G) | change |
+|---|---|---|---|
+| json | 3.035 | 2.359 | -22% |
+| vuc check | 2.143 | 1.963 | -8.4% |
+| vuc building C | 2.487 | 2.313 | -7.0% |
+| vgolint | 16.784 | 16.645 | |
+
+json fell step by step: 3.07 → 2.84 (exit drops), → 2.72 (json.vu), → 2.36 (carving). vlint went
+from 2.09 to 1.91 G, but half of its count is kernel work and it varies by about 10% between runs,
+so this is the stat counts more than a measurement. vjq, vjq_big, bt and the other benchmarks
+stayed within 0.3%.
+
+On bench/workloads:
+
+| workload | before (G) | after (G) |
+|---|---|---|
+| calc | 4.98 | 4.70 |
+| csvroll | 3.48 | 3.22 |
+| graph | 1.96 | 1.71 |
+| sortrecs | 2.97 | 2.73 |
+| vm | 1.54 | 1.40 |
+| hof | 4.25 | 4.21 |
+| wordfreq | 2.61 | 2.67 (+2.3%) |
+| life | 1.91 | 1.91 |
+| lru | 4.00 | 4.01 |
+
+I compared each program's C built as is with the same C built with `VU_NO_CARVE`:
+
+- csvroll (1.5 M carved buffers) and sortrecs (1.2 M) gained from carving itself.
+- vm carves 7 buffers and wordfreq 7,115, so their changes (-9% and +2%) are the C compiler's
+  inlining. Whether `vu_free_any` is inlined changes how vm's interpreter loop is compiled, and the
+  free-list fallbacks' register saves change wordfreq's. Making the carving paths noinline gave
+  wordfreq back half of its 2% and took all of vm's gain, so the inline version stayed.
+- calc and graph use parallel loops and weren't separated this way.
+
+Not kept:
+
+- Carving in programs with C glue, with `free` and `realloc` redirected in the glue too and
+  `<malloc.h>` included first. It made no difference to vlint: 1.848 G before, 1.861 G after, at
+  the low end of its spread.
+- `malloc_zone_batch_malloc` to fill the free lists: +1.3%.
+
+Attack rounds:
+1. Exit drops in a throwing main: throws from nested blocks, loops, a match arm, and after early
+   returns, with lists, maps, structs and strings live (2350, 2351). The error path is clean under
+   ASan, and the five exit-drop tests pass. Nothing found.
+2. Carving:
+   - Every size class mixed, with growth past 256 and 1,024 bytes, so buffers are realloc'd out of
+     the slabs and freed back into them, with contents checked (2352). Strings taken and grown and
+     lists of every carved size (2353). Instrumentation confirmed both the realloc and the free of
+     carved buffers.
+   - Tasks: four producers whose lists and strings a consumer on another thread frees past its
+     lists' caps (2354). In one run, 462,930 buffers went to the shared lists and 57,056 were carved
+     again from them. Its peak memory is the same as before (about 28 MB), with 18% fewer
+     instructions.
+   - A failed reservation and a reservation of only a few slabs, both forced by editing the C: the
+     output was the same, falling back to malloc.
+   - run_quick on carve, exit_drop, 235*, str_, list_, map_, chan and task: 236 passed.
+     run_json.sh: 109/109 with `detect_leaks=0`, since macOS's LeakSanitizer can't run it.
+   - Nothing found.
+3. vlint's listings: the output is identical on vtests+probes with the default threads and with
+   `--threads 1`, `oxprobe --saved` 135/135, vtest.sh and batch_test. Nothing found.
+
+My own mistakes in tests (not findings):
+- `.copy()` on a list.
+- A slice passed to `str()` without a name.
+- `Str * Int`.
+- A borrow error in an `if x = c` binding.
+- Hand-computed expected values (all replaced by Python's).
+- Loops that the compiler parallelized, which turned off the one-thread build the tests meant to
+  cover.
+
+Not checked:
+- The full gate (not run for this batch).
+- Linux and arm64, including the memory suite, which reads /proc.
+- `run_ffi.py` and ASan's leak checks on macOS.
+- vlint against a live oxlint (not installed; only the saved outputs).
+
+## Allocation across threads: bounded free lists for par loops, batches handed over, inlined list buffers (bench/workloads)
+
+Profiling the allocation-heavy workloads (calc, lru, hof, wordfreq, sortrecs) found that calc's par
+pipeline (the sources lexed on the pool, parsed in order) spent 0.65 G of its 5.1 G on threads: run
+with `VU_THREADS=1` it took 4.46 G. The cause was general:
+
+- **Programs with par loops never had the multi-thread free lists.** Those paths were written for
+  OpenMP and tasks (`_OPENMP || VU_MT`) and were never switched on when par loops moved to Vu's own
+  pool (VU_PAR). So strings and list buffers made on a worker and freed on the main thread piled up on
+  the main thread's lists without limit while the workers called malloc for new ones, and boxed nodes
+  that each par loop hands to the shared pool were never taken back. Resident memory on macOS
+  (`/usr/bin/time -l`; the tests in `tests/memory` read `/proc`, so they pass on macOS whatever
+  happens): calc 45 MB for 300 rounds and 152 MB for 1,200 (now 8 and 9 MB), tests/memory/str_par
+  602 MB (now 12 MB), node_par 413 MB (now 4 MB). `VU_SEVERAL` (tasks, par loops on either pool) now
+  selects them.
+- **Full lists are handed between threads in batches.** Each thread keeps, per size, its list and one
+  spare batch. A full list (VU_SKEEP strings, VU_LKEEP bytes of list buffers) becomes the spare, and a
+  spare already there goes to a shared stack for that size; an empty list takes the spare, or a batch
+  from the stack, before malloc. Before, a program with tasks called malloc and free for every buffer
+  past the limit. Buffers come from malloc only when a thread's two lists and the stack are empty, so
+  together they never outnumber what was alive at once plus two batches a thread. With several threads
+  VU_LKEEP is 64 KB (was 256 KB): tests/memory/list_par took 231 MB with 256 KB, 129 MB with 128 KB
+  and 73 MB with 64 KB (158 MB before this change), for the same instructions. The slow paths are calls
+  that the fast paths end with, so `vu_sfree_` still saves no registers, and `vu_give_chunk` is out of
+  line (inlined into every node's release it stopped the C compiler inlining a type's drop into its
+  list's: 4% more instructions in calc).
+- **List literals, escaping closure environments and list drops** get and give their buffers by an
+  inlined copy of the free-list path (`vu_lalloc_in`, `vu_lfree_in`, VU_AINL); other sites still call
+  `vu_lalloc` and `vu_lfree`. calc's parser builds a two-element list for every operator: 4.61 → 4.47 G
+  on one thread.
+
+Measured against 422d9d7c (instructions retired, median of 5 for calc, 3 for the others, Apple M1 Max,
+a loaded machine; every output's md5 the same): calc 5.07 → 4.59 G (-9.6%; 4.75 G after the first
+change), lru 4.00 → 4.00 G, wordfreq 2.61 → 2.61 G, sortrecs 2.96 → 2.97 G, and hof 4.24 → 4.31 G
+(+1.6%: hof's strings stay on one thread, and the bounded lists cost it a compare on every free
+and a call on each of its 675,000 mallocs; with all the multi-thread paths cut out of its C it measures
+4.25 G). The benchmark suite: vuc check 2.16 → 2.08 G (vuc has par loops), vuc building C 2.49 →
+2.42 G (vuc's peak resident memory checking itself 274 → 270 MB), json, vjq, vjq_big, vlint and
+the benchmarks within noise (vlint and vgolint vary by 2-10%
+between runs). Attack rounds:
+1. Batches between threads: strings in all five size classes and list buffers of many sizes made on
+   par workers and dropped on the main thread, round after round (2300), and made by one task and
+   dropped by another (2301), each value checked against Python; also under `--san-pool` (the pools
+   with freed buffers poisoned), ThreadSanitizer, and release builds with 1, 3 and 10 threads.
+   Nothing found. The first version handed the whole list over when full and took a batch when
+   empty, with a cap on the shared stack: hof, whose 700,000 live labels passed the cap, freed and
+   re-malloced 344,000 of them (+4.6%); and a list going back and forth across full handed a batch
+   over and took it back on every step. Both were mine and are fixed (the spare batch, no cap).
+2. The same three programs built with `VU_CDEFS="VU_SKEEP=3 VU_LKEEP=48"`, so nearly every free and
+   allocation goes through the hand-over paths: `--san-pool`, ThreadSanitizer and 10-thread release
+   runs all clean, the same output; calc the same output. Nothing found.
+3. Inlined list buffers: list literals of Int, Str, list and Float elements and escaping closures made
+   and dropped in loops, checked against Python, in malloc and pool sanitizer modes (2302). Nothing
+   found. One of my expected values was wrong (computed by hand; Python's agreed with the program).
+
+run_quick on par_, task, spawn, box, drop, chan, autopar, pipe, node and parmap (185 passed) and on
+closure, lambda, lit, drop, env, box, enum, list_, map_, sort and memo (321 passed); run_mt.sh (2
+rounds, TSan and optimized): 80 passed, 754_http_ssrf doesn't build here (no OpenSSL headers on this
+machine, before the change too). The full gate was not run, and the memory tests weren't run on Linux.
+
+## Str + interpolation built in one buffer (bench/workloads)
+
+hof's profile showed that `"n" + "{i}"`-style sums cost more than the interpolation alone: a `+` chain
+with an interpolated operand built each interpolation into its own string (a stack buffer copied
+out with `vu_str_unstack`) and then concatenated the pieces. Now a `+` chain of Str values where
+any operand is an interpolation with code in it becomes one interpolation (`a + "#{i}" + ","` is
+built like `"{a}#{i},"`): one buffer, the spare seed a loop reuses, no intermediate strings. And
+`s += a + "{x}"` puts the pieces into `s` one by one, as `s += "{a}{x}"` already did. Chains of plain
+text keep the old path.
+
+One behaviour changed, to what the spec says: the old `+` built the interpolation before reading the
+variable on its left, so `a + "{f(&a)}"`, where `f` appends `!` to `a` and
+returns its length, gave `ab!3`; now operands are read in the order written, `ab3`, as
+interpolation and function arguments already were.
+
+Measured against the previous commit (instructions retired, median of 3, every output's md5 the
+same): hof 4.31 → 3.74 G (-13%), sortrecs 2.97 → 2.86 G (-3.6%), calc, lru and wordfreq the same.
+Against 422d9d7c, after both changes: calc 5.15 → 4.59, hof 4.25 → 3.74, sortrecs 2.96 → 2.86,
+lru 4.00 → 4.00, wordfreq 2.61 → 2.60 G. The benchmark suite is unchanged (vuc check 2.09 G, vuc building C 2.42 G; vlint and json measured
+alternately with the previous build, 5 and 3 runs each: 2.35 and 3.08 G for both).
+
+Attack rounds:
+
+1. Folded `+` where pieces borrow or change: a variable changed through `&` by a later piece, a let
+   in a loop taking the spare buffer, values kept in a list past the loop, a slice view, a map value,
+   a variable assigned its own sum and then `"{d.len}" + d + d`, long strings past the stack buffer
+   (2303, 2304, values from Python). Found the evaluation order above (`ab!3`, the old compiler).
+2. `s += a + "{x}"`: list elements, negative numbers, non-ASCII text, a `&` change in the middle of
+   the chain, a target that outgrows its buffer many times (2305). Nothing found.
+3. Every output test in tests/targeted whose source adds a Str and an interpolation (169), run with
+   `vu run` and compared: all pass. run_quick on str, interp, concat, fmt, spare, chain, format, text,
+   plus, last, move, own_, lend and append: 268 passed. The full gate was not run.
+
+**Merging the two allocator changes.** Carved buffers (the json and vlint branch) and free lists handed
+between threads (the allocation branch) each passed their own tests, but merged, the compiler's own
+stage-2 build aborted now and then: free and realloc were redirected to vu_free_any only after the
+hand-over code and the one-thread full-list path, which still called the C library's free, and that
+aborts on a carved buffer. The redirect now comes right after vu_free_any's declaration, before any
+code that frees. 2355 (200,000 one-element lists and short byte lists freed past the free-list limit)
+aborted with exit 134 on the merge and passes now.
+
+## vgolint profiled again (branch r3v): lazy package bodies, shared answers, map copies
+
+vgolint spent most of its extra work on packages imported from the same module. Each worker checked
+every function body of such a package before any analysis asked for it. And each worker worked out
+the same cross-package answers again: an imported function's SA4023 nilness and its SA5012 slice
+facts.
+
+- **Bodies checked when reached** (golint/tc.vu `check_body`, `check_bodies`): an imported package's
+  declarations are checked as before, but a function body only when an analysis reads it (ssa's
+  noreturn and pure, vet's noreturn), or the whole package when an analysis walks all of it.
+- **Shared cross-package answers** (sc_g3 `imported_nil`, sc_g4 `needs_pairs`): published in the
+  workers' shared fact map, keyed by the package's variant (`Pk.lkey`: `x [test]` and `p [x.test]`
+  see different files, so they get different answers) and the function's full name. A linted target
+  also publishes its own SA5012 facts (non-test files of in-module, non-std packages) for the
+  workers that import it later.
+- **One worker lints imports first** (`deps_first`): with -j 1 the folders are linted in import
+  order, so the facts a package publishes are there when its importers need them.
+- sc_g4's IR model keeps each node's block, order and graph in arrays instead of maps. SA4023's
+  nilness gives a block's last successor edge the block's state by a swap instead of a copy. govet
+  stdversion builds its symbol table once per worker instead of once per package.
+- **Map copy loops** (compiler, all programs): `for k, v in SRC: DST[k] = v`, where the map has Str
+  keys and plain (copyable) values and the body is nothing else, becomes one call to
+  `vu_mcopy_M`. When DST is empty and SRC has no removed entries, that call allocates the entries
+  and one key chunk of the exact size, and copies keys, values, hashes and the index directly.
+  Otherwise it adds entry by entry, as the loop did. DST and SRC are names or field chains (SRC may
+  also be indexed: `hs[i].m`), with different roots. The usual borrow and frozen checks apply.
+
+Measured against r3v_base (origin/vu-faster3 422d9d7c), instructions retired, Apple M1 Max, every
+output's md5 the same:
+
+- vgolint -j 10, median of 5: 17.03 → 13.88 G (-18%). In the run.sh suite (two interleaved rounds
+  of 3): 16.56 → 13.74 G and 16.80 → 14.07 G.
+- vgolint -j 1, lowest of 5: 13.31 → 11.78 G (-11%).
+- Step by step (-j 1 unless noted): lazy bodies and shared answers, -j 10 16.8 → 15.1; node
+  arrays 13.31 → 13.09; map copies 13.06 → 12.74; the nilness swap 12.71 → 12.61; the stdversion
+  table and the target's shared facts 12.35 → 12.0 (-j 10 14.3 → 13.7); imports first 11.96 → 11.78.
+- The rest of the suite: unchanged within 0.3% (vuc check 2.149, vuc building C 2.49, vjq 1.93,
+  vjq_big 4.80, bt, nbody, fannkuch, nsieve, mandel, spectral, json, render). vlint runs on several
+  threads and moved 2.02 → 2.05 and 2.02 → 2.35 between rounds. It doesn't use map copies in a hot
+  path, and its numbers are noise.
+
+Lazy bodies alone saved nothing at first: sc_g3 and sc_g4 still walked 115 of the 154 imported
+packages whole. They only paid off once those answers were shared (-j 10, without lazy bodies:
+15.54 G; with them: 15.11 G).
+
+Output checks for every vgolint change:
+- golint/xtools at -j 1, 3 and 10.
+- A generated module of cross-package SA4023/SA5012 cases at -j 1, 2, 3, 4 and 8, with the
+  standard checks and with all of them.
+- x/net, x/text and x/crypto, with standard and with all, at -j 1, 4 and 10, against the output
+  from before.
+- golint/tools/variants.sh at -j 1 to 4.
+
+All the same.
+
+Attack rounds:
+1. Map copies, first version: it set the new map's capacity to its entry count. With one entry,
+   growth (`cap + cap/2`) left the capacity at 1, and the next add wrote past the end. An ASan build
+   of vgolint found it (it segfaulted without ASan). Fixed: the capacity is at least 4. Tests:
+   copies into empty and non-empty maps, one entry and then grown, a source with removals (2250);
+   the borrow check while looping over the destination (2251) and over a frozen map (2252); copies
+   through `var` parameters, returns, closures, recursion and nested map values (2253).
+2. Map copies: struct and enum values, a list element's field as the source, a destination that had
+   entries and lost them all, copies of copies with removals between them, and 3000 keys (2254).
+   Five programs that must be rejected (copies into the map being looped over, into a frozen
+   map, into a field of the source's root) gave the same messages from the old and new compilers.
+   run_quick on map, each, copy, borrow and frozen: 105 passed. An ASan build of vgolint printed
+   the same output with no reports. Nothing found.
+
+The whole targeted suite (run_targeted.sh with the new compiler): 1,392 passed, 0 failed.
+Tried and dropped: finding the end of a `//` comment in vgolint's scanner with `find` instead of a
+byte loop (12.138 → 12.148 G, no gain).
+
+Not checked: the full gate (not run for this batch).
+
+## vjq's number literals and intern table, buffers taken at once (branch vu-faster4, r4j)
+
+vjq_big (`vjq -c '[..|numbers]|add'` on a 65 MB document) spent most of its parse on number
+literals, not on strings: a 17-digit fraction (`0.5802282732638497`) cost 6,800 instructions and one
+with an exponent (`1.6933647436740774e+25`) 8,900, against 780 for a six-digit integer. Each went
+through `canon_lit`, which built jq's canonical text in three byte lists and then formatted the
+double (`fmt_num`, three more lists) to compare the two.
+
+- **fmt_num** (jq/jv.vu): when Vu's shortest repr of a double with a fraction has no exponent, it
+  is jq's text already (repr writes plain only with the point at most 3 places left of the first
+  digit and 16 right of it, inside jq's plain range; a fraction means no trailing zeros). Checked
+  against the old function on 600,000 doubles from about 1e-31 to 1e36: all the same.
+- **canon_lit**: a plain decimal that is its own canonical text (`plain_canon`: no '+', no extra
+  leading zeros, a digit after the point, the first nonzero digit at most 6 places right of it) is
+  compared with the double's text in place. One already in canon_lit's scientific form
+  (`d.dddE+n`, or with 'e', which becomes 'E') is kept as it is without formatting the double:
+  canon_lit's scientific text has an 'E' and fmt_num's an 'e', so they never matched anyway.
+- **parse_num_token**: a literal of digits, a point between digits and an exponent goes to
+  `float()` as its own bytes instead of being rebuilt as digits plus `e{exp}` (anything float()
+  refuses still takes the old path, `num_text`).
+- **Intern table**: each interned key keeps its hash (`ihash`, beside `ilog`), so growing the table
+  and undoing a parse don't hash every key again, and the table grows at one key per bucket instead
+  of two (648,814 distinct keys in vjq_big).
+- **Buffers taken at once** (runtime, all programs): `lower()`/`upper()`, string copies
+  (`vu_str_dup`, behind `s + ""` and copies of views) and two-piece concatenation (`vu_str_concat`)
+  take their buffer from `vu_salloc` at its final size and copy short strings inline, instead of
+  growing an empty string through `vu_str_grow`.
+- **Short tails in lower()/upper()**: after the 8-bytes-a-step loop, a 4- to 7-byte ASCII tail
+  (most of a short word) is mapped as two 4-byte words that may overlap, instead of byte by byte.
+  Checked in C against the byte rule on 24 million strings, every ASCII byte at every place
+  (wordfreq 2.525 → 2.510 G).
+
+Measured against origin/vu-faster4 (390680a3), instructions retired, Apple M1 Max, every output's md5
+the same:
+
+| workload | before | after |
+|---|---|---|
+| vjq_big | 4.787 G | 4.288 G (-10.4%) |
+| wordfreq | 2.665 G | 2.510 G (-5.8%) |
+| lru | 4.023 G | 3.791 G (-5.8%) |
+| calc | 4.625 G | 4.538 G (-1.9%) |
+| vuc check | 1.980 G | 1.903 G (-3.9%) |
+| vuc building C | 2.315 G | 2.237 G (-3.4%) |
+| vjq (jq's tests) | 1.916 G | 1.890 G |
+
+Step by step on vjq_big: the intern table 4.84 → 4.71 G, fmt_num and plain literals in place
+4.71 → 4.64, float() on the literal's bytes 4.64 → 4.60, scientific literals kept 4.60 → 4.30. Per
+literal (300,000 of a kind): 17-digit fractions 6,800 → 3,080 instructions, scientific 8,900 →
+3,080, three-decimal fractions 1,690 → 1,180. The rest of the run.sh suite and bench/workloads
+(csvroll, graph, hof, life, sortrecs, vm, bt, nbody, fannkuch, nsieve, mandel, spectral, json,
+render) are unchanged within 0.6%. vgolint (13.61/13.87/13.80 → 13.88/13.68/13.65 G over three
+runs each) and vlint run on several threads, and their numbers are noise.
+
+Output checks for the vjq changes: jq/test.sh (all 721 of jq's tests pass); 1,200,000 generated
+literals (plain decimals with leading and trailing zeros, signs, 0 to 22 fraction digits; and
+scientific ones with either 'e', signs, leading zeros in the exponent, exponents past the double's
+range) printed with `.`, `tostring`, `tojson` and `.*1` by the old and new vjq: identical. On a dozen
+edge cases both also print what /usr/bin/jq prints, except `9e1234567890123`, which both print as
+`9E+123456789012` (jq: the largest double), as before; several inputs streamed through a pipe in 777-byte
+pieces (undoing parses), keys collected with `keys`: the same as the old vjq and jq.
+
+Attack rounds:
+1. lower()/upper(), copies and concatenation at every length from empty to 70 characters, ASCII
+   and two-byte characters, the results grown afterwards (2400). Nothing found.
+2. The same past the small-buffer classes (a 120,000-byte string), static text on either side,
+   empty pieces, a loop of concatenations each cased again (2401); copies of views (split pieces,
+   strip results, slices) kept in a list and a map while the source is overwritten (2402). Nothing
+   found (one test of mine first used `Str * Int`, which Vu doesn't have).
+3. run_quick on lower, upper, case, concat, copy, carve, dup (34 passed) and on str, interp,
+   split, strip, map (249 passed).
+
+4. The short tails: every ASCII byte at every place of a 4- to 7-byte tail, after no prefix, an
+   8-byte prefix and a two-byte character (2403); run_quick on the 18 targeted tests that call
+   lower() or upper() (23 passed). Nothing found.
+
+The whole targeted suite (run_targeted.sh, before the short tails): 1,407 passed, 0 failed.
+
+Tried and dropped: a separate scan for runs of spaces in jq's skip_ws (4.30 → 4.37 G: the
+compiler already scanned that loop 16 bytes a step), and writing is_delim out in parse_literal so
+the delimiter scan could be vectorized (it wasn't; no gain).
+
+Not checked: the full gate (not run for this batch).
+
+## Sort comparators, per-pass buffers for split lists and counted keys, number formatting (bench/workloads, branch r4c)
+
+Profiling csvroll and sortrecs again found these, all general:
+
+- **A Str comparator's `a < b or (a == b and ...)`** (also `>`, the `==` with its sides swapped, a
+  longer `and` chain, and nested comparators) computes `vu_str_cmp` once and keeps its result for
+  the `==` (`lex_or` in c3_expr.vu). `a` and `b` must be names or field chains (`x.dept`, `p.i.tag`);
+  indexes and calls are compared as before. The C compiler couldn't merge the two calls itself.
+- **`let f = line.split(sep)` made on each pass of a loop** takes the loop's spare list buffer
+  (spare_prep), as `var xs: [T] = []` already did: the list of views grew from nothing (several
+  reallocations for five fields) and was freed on every pass. Same rules as the other spares: a list
+  that may be kept past its pass (moved, returned, pushed, captured) doesn't take it.
+- **A Str key only counted in a map** (`m[k] = m.get(k, d) + x`, map_insert's counter_update, which
+  copies a new key into the map) no longer stops `k` from taking the loop's spare buffer
+  (`spare_counter` in c4_stmt.vu). The map must be a variable declared before the loop with Str keys
+  and Int or Float values, and d and x literals or other variables.
+- **Joins and stack-built strings copied out** copy 17 to 32 bytes with four overlapping 8-byte
+  loads instead of calling memcpy (`vu_copy_mid`). Putting the same case in `vu_copy_small`, which is
+  inlined at every append, cost lru 2.4%, calc 1.9% and hof 1.8%, so it's only in those two places.
+- **`{x:.N}` without a width** writes its digits straight into the string: `vu_fixed_fast` returns
+  the length, so there is no strlen and no padding pass.
+
+Measured against origin/vu-faster4 390680a3 (instructions retired, Apple M1 Max, median of 5 for the
+workloads and of 3 for run.sh; every output's md5 the same):
+
+| workload | before (G) | after (G) | change |
+|---|---|---|---|
+| csvroll | 3.190 | 2.586 | -18.9% |
+| sortrecs | 2.613 | 2.421 | -7.3% |
+| calc | 4.618 | 4.616 | 0 |
+| wordfreq | 2.662 | 2.665 | +0.1% |
+| hof | 3.637 | 3.653 | +0.4% |
+| lru | 4.013 | 4.025 | +0.3% |
+
+csvroll step by step: counted keys 3.19 → 3.10, vu_copy_mid 3.10 → 2.99, `{x:.N}` 2.99 → 2.90,
+split lists 2.90 → 2.58. sortrecs: 2.613 → 2.415 from the comparator alone. hof's and lru's C is
+the same but for the runtime (vu_copy_mid in vu_str_unstack, the fixed formatting); their 0.3-0.4%
+is that, or layout, and wasn't looked into further.
+
+The run.sh suite, both compilers building and running the base tree's sources (so vuc check reads
+the same vuc.vu): vuc check 2.011 → 2.011 G, vuc building C 2.351 → 2.340, vgolint 13.887 → 13.890,
+vjq 1.918 → 1.916, vjq_big 4.814 → 4.823, json 2.382 → 2.380, bt, nbody, fannkuch, nsieve, mandel,
+spectral and render within 0.3%. vlint (several threads) read 1.979 → 2.392 in that run and
+1.983/1.972 → 1.980/1.980 in two more of 5 each: noise. Wall times moved within the noise of a
+machine running a test gate (vuc building C 6.34 → 6.49 s in one run). The compiler's own check is
+unchanged: its profile has none of these patterns hot.
+
+Attack rounds:
+1. The comparator: sorts of 400 records by a comparator with strings of 0 to 17 bytes (around the
+   8- and 16-byte paths of vu_str_cmp), `>`, swapped `==`, an `and` chain, a nested comparator, plain
+   names, and an `==` on other operands (no sharing), against Python's sorted (2450). Nothing found.
+2. The comparator in an if, a while condition, a closure capturing a name, a const, a var
+   parameter changed between calls, and index operands (not shared) (2451). Nothing found.
+3. Counted keys: short, 16+ and 300-byte keys, Float values with `-`, continue and break, a key
+   also pushed (not reused), a key read after the update (2452); maps declared inside the loop (one of
+   Str values, where the key may move into the map) and a var parameter (2453). A program that
+   shadowed the map's name inside the loop, meant to fool the map lookup, is rejected by the language
+   (locals can't shadow), so that case can't happen. Nothing found.
+4. vu_copy_mid: every length from 0 to 40 as join items, a 24-byte separator, and interpolations
+   kept in a list (2454). Nothing found.
+5. `{x:.N}`: precisions 0 to 17 on 22 values (-0.0, halves, 1e18, past 1e19, subnormals), nan,
+   -inf, widths and zero padding, and an append right at the end of a 128-byte stack buffer, against
+   Python's format (2455). Nothing found.
+6. Split lists: field counts growing and shrinking from 1 to 40, continue and break, pieces used as
+   map keys and pushed, the split string changed after the split (its pieces copied first), nested
+   loops, and a split list kept in a list of lists (not reused) (2456). Nothing found.
+
+Each test passed tests/try.sh (ASan, UBSan and LSan clean, the C audited). run_quick on sort, cmp,
+compar, str_, lex, order, closure, lambda (180 passed); spare, map, count, key, word, freq (153);
+join, interp, unstack, concat, build_ (16); str_, text, fmt, format (68); float, fmt, format, fixed,
+prec, interp (36); split, spare, view, soft, own_, each, loop (159). Every compiler change rebuilt to
+a fixed point (the compiler's own C uses the split spares and counted keys). The whole targeted suite
+(run_quick.sh _): 1,411 passed, 0 failed.
+
+Tried and dropped: vu_copy_small itself up to 32 bytes (above).
+
+Not checked: the full gate (not run for this batch); Linux and arm64, including the memory suite,
+which reads /proc (the new spares keep at most what the existing ones do, VU_SPARE_MAX).

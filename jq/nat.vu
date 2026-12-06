@@ -3107,12 +3107,14 @@ fn gc_compact(var it: It, m: [Int]) -> Int:
     it.st.sl.push(g.psl[i])
     it.st.knext.push(-2)
     if g.pint[i]:
-      let h = jv.hash_span(it.st, g.pso[i], g.psl[i] >> jv.SF_SHIFT) & it.st.hmask
+      let hf = jv.hash_span(it.st, g.pso[i], g.psl[i] >> jv.SF_SHIFT)
+      let h = hf & it.st.hmask
       it.st.knext[id] = it.st.heads[h]
       it.st.heads[h] = id
       it.st.ilog.push(id)
+      it.st.ihash.push(hf)
       it.st.nint += 1
-      if it.st.nint > it.st.heads.len * 2: jv.grow_heads(&it.st)
+      if it.st.nint > it.st.heads.len: jv.grow_heads(&it.st)
   for x in g.pav: it.st.av.push(x)
   for i in 0..g.pao.len:
     it.st.ao.push(g.pao[i])

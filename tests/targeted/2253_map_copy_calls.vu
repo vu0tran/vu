@@ -1,0 +1,57 @@
+# attack: map copies through var parameters, returned copies, copies in closures and recursion, a copy then the source changed, nested maps' values copied out and back
+# expect: output a=7,b=2,c=3|a=7,b=2,c=3|a=7,z=26;c=3,a=7,z=26|31|3|q=1,r=2|66 3789 1
+fn fill(var d: {Str: Int}, s: {Str: Int}):
+  for k, v in s: d[k] = v
+
+fn cloned(s: {Str: Int}) -> {Str: Int}:
+  var out: {Str: Int} = {}
+  for k, v in s: out[k] = v
+  return out
+
+fn depth(s: {Str: Int}, n: Int) -> Int:
+  if n == 0: return s.len
+  var c: {Str: Int} = {}
+  for k, v in s: c[k] = v
+  c["d{n}"] = n
+  return depth(c, n - 1)
+
+fn show(m: {Str: Int}) -> Str:
+  var parts: [Str] = []
+  for k, v in m: parts.push("{k}={v}")
+  return ",".join(parts)
+
+fn main():
+  var out: [Str] = []
+  var m: {Str: Int} = {"a": 1, "b": 2}
+  var src: {Str: Int} = {"c": 3, "a": 7}
+  fill(&m, src)
+  out.push(show(m))
+  var e: {Str: Int} = {}
+  fill(&e, m)
+  src["z"] = 26
+  out.push(show(e))
+  var c = cloned(src)
+  c.remove("c")
+  out.push(show(c) + ";" + show(src))
+  out.push("{depth({"x": 0}, 30)}")
+  let f = fn(s: {Str: Int}) => cloned(s).len
+  out.push("{f(m)}")
+  var nest: {Str: {Str: Int}} = {}
+  nest["p"] = {"q": 1}
+  var tmp: {Str: Int} = {}
+  for k, v in nest["p"]: tmp[k] = v
+  tmp["r"] = 2
+  nest["p"] = tmp
+  out.push(show(nest["p"]))
+  # a big source with removals, copied into an empty map (entry by entry) and grown
+  var big: {Str: Int} = {}
+  for i in 0..40: big["n{i}"] = i
+  for i in 0..40:
+    if i % 3 == 0: big.remove("n{i}")
+  var bc: {Str: Int} = {}
+  for k, v in big: bc[k] = v
+  for i in 0..40: bc["m{i}"] = i
+  var s = 0
+  for k, v in bc: s += v * k.len
+  out.push("{bc.len} {s} {bc["n1"]}")
+  print("|".join(out))

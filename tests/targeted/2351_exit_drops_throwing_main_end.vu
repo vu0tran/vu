@@ -1,0 +1,31 @@
+# attack: a main that throws (with a capability) reaching its end: the file it wrote is complete and read back, values in nested scopes and an optional tree are skipped or dropped as their kind says
+# expect: output 4 hello|world 2 15 end
+type Node:
+  v: Int
+  next: Node?
+
+fn chain(n: Int) -> Node?:
+  var cur: Node? = nil
+  for i in 0..n: cur = Node(i, cur)
+  return cur
+
+fn sum(n: Node?) -> Int:
+  if x = n: return x.v + sum(x.next)
+  return 0
+
+fn main(fs: Fs) throws:
+  let dir = fs.temp_dir()?
+  let path = dir + "/out.txt"
+  fs.write(path, "hello\nworld\n")?
+  let text = fs.read(path)?
+  let lines = text.strip().split("\n")
+  let c = chain(6)
+  let total = sum(c)
+  var outer: [{Str: Int}] = []
+  for i in 0..4:
+    var inner: {Str: Int} = {}
+    inner["i"] = i
+    outer.push(inner)
+  fs.remove(path)?
+  fs.remove(dir)?
+  print("{outer.len} {"|".join(lines)} {lines.len} {total} end")

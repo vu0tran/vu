@@ -862,7 +862,11 @@ static vu_str vu_case(const vu_str *s, bool upper) {
     const unsigned char *pool = upper ? vu_upper_pool : vu_lower_pool;
     int64_t n = upper ? VU_NUPPER : VU_NLOWER;
     vu_str r = {0};
-    vu_str_reserve(&r, s->len);
+    if (s->len <= 0) return r;
+    /* (the buffer taken at once, not through vu_str_grow: most strings cased are short words) */
+    int64_t c0 = s->len;
+    r.data = vu_salloc(&c0);
+    r.cap = c0;
     const unsigned char *d = s->data;
     int64_t i = 0;
     while (i < s->len) {
@@ -884,6 +888,23 @@ static vu_str vu_case(const vu_str *s, bool upper) {
                 w ^= ((lo & ~hi) & high) >> 2;
                 memcpy(o + (j - i), &w, 8);
                 j += 8;
+            }
+            if (s->len - j >= 4 && s->len - j < 8) {
+                /* the last 4 to 7 bytes (most of a short word) as two 4-byte words that may overlap:
+                   a byte in both is mapped the same way in each */
+                uint32_t x, y;
+                memcpy(&x, d + j, 4);
+                memcpy(&y, d + s->len - 4, 4);
+                if (!((x | y) & 0x80808080u)) {
+                    const uint32_t ones4 = 0x01010101u, high4 = 0x80808080u;
+                    uint32_t lx = x + ones4 * (uint32_t)(0x80 - from), hx = x + ones4 * (uint32_t)(0x80 - from - 26);
+                    uint32_t ly = y + ones4 * (uint32_t)(0x80 - from), hy = y + ones4 * (uint32_t)(0x80 - from - 26);
+                    x ^= ((lx & ~hx) & high4) >> 2;
+                    y ^= ((ly & ~hy) & high4) >> 2;
+                    memcpy(o + (j - i), &x, 4);
+                    memcpy(o + (s->len - 4 - i), &y, 4);
+                    j = s->len;
+                }
             }
             for (; j < s->len && d[j] < 0x80; j++) {
                 unsigned char b = d[j];

@@ -35,6 +35,7 @@ type St:
   hmask: Int
   nint: Int
   ilog: [Int]
+  ihash: [Int]       # each ilog entry's hash_span (grow_heads and undoing need it again)
   av: [V]
   ao: [Int]
   an: [Int]
@@ -84,7 +85,7 @@ type St:
   esc_tab: [Int]     # per byte: 1 when JSON output escapes it (controls, quote, backslash, DEL)
 
 fn new_store() -> St:
-  var st = St(b: [], so: [], sl: [], knext: [], heads: [0] * 1024, hmask: 1023, nint: 0, ilog: [], av: [], ao: [], an: [], ok: [], ov: [], oo: [], on: [], tv: [], tk: [], tw: [], seen: [], seenat: [], stamp: 1, mb: 0, ms: 0, mav: 0, ma: 0, mok: 0, mo: 0, mil: 0, pp: 0, pend: 0, perr: "", pline: 1, plinestart: 0, depth: 0, out: [], indent: 2, tab: false, sortkeys: false, ascii: false, color: false, colors: [], lit_ok: true, nanv: V(K_NUM, 0.0 / 0.0), oix_at: [], oix: [], mix: 0, maxdepth: 256, keepdups: false, numid: 0, esc_tab: [0] * 256)
+  var st = St(b: [], so: [], sl: [], knext: [], heads: [0] * 1024, hmask: 1023, nint: 0, ilog: [], ihash: [], av: [], ao: [], an: [], ok: [], ov: [], oo: [], on: [], tv: [], tk: [], tw: [], seen: [], seenat: [], stamp: 1, mb: 0, ms: 0, mav: 0, ma: 0, mok: 0, mo: 0, mil: 0, pp: 0, pend: 0, perr: "", pline: 1, plinestart: 0, depth: 0, out: [], indent: 2, tab: false, sortkeys: false, ascii: false, color: false, colors: [], lit_ok: true, nanv: V(K_NUM, 0.0 / 0.0), oix_at: [], oix: [], mix: 0, maxdepth: 256, keepdups: false, numid: 0, esc_tab: [0] * 256)
   for i in 0..1024: st.heads[i] = -1
   for i in 0..32: st.esc_tab[i] = 1
   st.esc_tab[34] = 1
@@ -149,11 +150,12 @@ fn undo_to(var st: St, e: [Int]):
   var i = st.ilog.len - 1
   while i >= e[6]:
     let id = st.ilog[i]
-    let h = hash_span(st, st.so[id], st.sl[id] >> SF_SHIFT) & st.hmask
+    let h = st.ihash[i] & st.hmask
     st.heads[h] = st.knext[id]
     st.nint -= 1
     i -= 1
   st.ilog.truncate(e[6])
+  st.ihash.truncate(e[6])
   st.b.truncate(e[0])
   st.so.truncate(e[1])
   st.sl.truncate(e[1])
@@ -176,11 +178,12 @@ fn reset(var st: St):
   var i = st.ilog.len - 1
   while i >= st.mil:
     let id = st.ilog[i]
-    let h = hash_span(st, st.so[id], st.sl[id] >> SF_SHIFT) & st.hmask
+    let h = st.ihash[i] & st.hmask
     st.heads[h] = st.knext[id]
     st.nint -= 1
     i -= 1
   st.ilog.truncate(st.mil)
+  st.ihash.truncate(st.mil)
   st.b.truncate(st.mb)
   st.so.truncate(st.ms)
   st.sl.truncate(st.ms)
@@ -377,14 +380,15 @@ fn grow_heads(var st: St):
   st.hmask = nb - 1
   for q in 0..st.ilog.len:
     let id = st.ilog[q]
-    let h = hash_span(st, st.so[id], st.sl[id] >> SF_SHIFT) & st.hmask
+    let h = st.ihash[q] & st.hmask
     st.knext[id] = st.heads[h]
     st.heads[h] = id
 
 # The canonical id of the string at b[off..off+n], adding it as a new string (over those bytes)
 # when it isn't interned yet.
 fn intern_span(var st: St, off: Int, n: Int, flags: Int) -> Int:
-  let h = hash_span(st, off, n) & st.hmask
+  let hf = hash_span(st, off, n)
+  let h = hf & st.hmask
   var id = st.heads[h]
   while id >= 0:
     if st.sl[id] >> SF_SHIFT == n:
@@ -400,8 +404,9 @@ fn intern_span(var st: St, off: Int, n: Int, flags: Int) -> Int:
   st.knext[nid] = st.heads[h]
   st.heads[h] = nid
   st.ilog.push(nid)
+  st.ihash.push(hf)
   st.nint += 1
-  if st.nint > st.heads.len * 2: grow_heads(&st)
+  if st.nint > st.heads.len: grow_heads(&st)
   return nid
 
 # The canonical (interned) id for string id s.
@@ -831,6 +836,10 @@ fn fmt_num(x: Float) -> Str:
   if x == x.trunc() and x < 1e16 and x > -1e16: return "{int(x)}"
   # digits and exponent from the shortest repr
   let r = "{x}"
+  # (without an exponent it's jq's text already: repr writes plain only with the point at most 3
+  # places left of the first digit and at most 16 right of it, inside jq's plain range, and x has a
+  # fraction here, so no trailing zeros)
+  if r.find("e") < 0: return r
   var neg = false
   var digits: [Byte] = []
   var exp = 0
@@ -890,11 +899,84 @@ fn fmt_num(x: Float) -> Str:
     for j in decpt..nd: o.push(d[j])
   return o.take_str()
 
+# 1 when the literal b[off..off+n] is a plain decimal that canon_lit would give back unchanged:
+# an optional '-', digits with no leading zero (or a single 0) before a point, at least one digit
+# after it, no exponent, a digit other than 0, and the first of those at most 6 places right of
+# the point (canon_lit's adjusted exponent >= -6). 2 for its scientific form (sci_canon); else 0.
+fn plain_canon(st: St, off: Int, n: Int) -> Int:
+  var i = off
+  let e = off + n
+  if i < e and st.b[i] == '-': i += 1
+  if i >= e or st.b[i] < '0' or st.b[i] > '9': return 0
+  if st.b[i] == '0' and (i + 1 >= e or st.b[i + 1] != '.'): return 0
+  var nz = -1          # the first nonzero digit's place
+  var point = -1
+  var j = i
+  while j < e:
+    let c = st.b[j]
+    if c == '.':
+      if point >= 0: return 0
+      point = j
+    elif c >= '0' and c <= '9':
+      if nz < 0 and c != '0': nz = j
+    elif (c == 'E' or c == 'e') and ((point == i + 1 and point < j - 1) or (point < 0 and j == i + 1)):
+      return sci_canon(st, i, j, e)
+    else:
+      return 0
+    j += 1
+  if point < 0 or point == e - 1 or nz < 0: return 0
+  if nz > point and nz - point > 6: return 0
+  return 1
+
+# 2 when b[i..e] (after any '-') is a nonzero digit, then a point and digits (when b[i + 1] is one),
+# then at j an 'E' (or 'e'), a sign and an exponent without leading zeros: canon_lit's scientific
+# form (with 'E'), when canon_lit would choose it; else 0.
+fn sci_canon(st: St, i: Int, j: Int, e: Int) -> Int:
+  if st.b[i] == '0': return 0
+  var k = j + 1
+  if k >= e or (st.b[k] != '+' and st.b[k] != '-'): return 0
+  let eneg = st.b[k] == '-'
+  k += 1
+  if k >= e or e - k > 9: return 0
+  if st.b[k] == '0' and e - k > 1: return 0
+  var ev = 0
+  while k < e:
+    let c = st.b[k]
+    if c < '0' or c > '9': return 0
+    ev = ev * 10 + int(c) - 48
+    k += 1
+  if eneg: ev = -ev
+  if eneg and ev == 0: return 0
+  # (adj is ev; canon_lit writes plain when exp = ev - (digits after the first) <= 0 and adj >= -6)
+  var nd = j - i
+  if nd > 1: nd -= 1
+  if ev - (nd - 1) <= 0 and ev >= -6: return 0
+  return 2
+
 # The canonical text jq 1.7 keeps for a number literal (decNumber's to-scientific-string):
 # coefficient digits and exponent, plain when the exponent is <= 0 and the adjusted exponent
 # >= -6, else d.dddE+n. Returns "" when the literal isn't worth keeping (its double prints the
 # same). lit is the literal's bytes in b[off..off+n].
 fn canon_lit(st: St, off: Int, n: Int, x: Float) -> Str:
+  let q = plain_canon(st, off, n)
+  if q == 2:
+    # its own canonical text (with an 'E') in scientific form: never the double's, which writes 'e'
+    let part = st.b[off..off + n]
+    let t = str(part)
+    if t.find("e") >= 0: return t.replace("e", "E")
+    return t
+  if q == 1:
+    # the literal is its own canonical text: compared with the double's in place
+    let f = fmt_num(x)
+    if f.len == n:
+      var same = true
+      for i in 0..n:
+        if f[i] != st.b[off + i]:
+          same = false
+          break
+      if same: return ""
+    let part = st.b[off..off + n]
+    return str(part)
   var neg = false
   var i = off
   let e = off + n
@@ -1136,23 +1218,13 @@ fn parse_num_token(var st: St, s: Int, e: Int) -> V:
     x = float(mant)
     if e10 < 0: x = x / pow10(-e10)
     elif e10 > 0: x = x * pow10(e10)
+  elif st.b[ds] >= '0' and st.b[ds] <= '9' and (point_at < 0 or (point_at + 1 < e and st.b[point_at + 1] >= '0' and st.b[point_at + 1] <= '9')):
+    # the literal's own bytes are text float() reads as it reads num_text's (digits, a point
+    # between digits, an exponent)
+    let part = st.b[ds..e]
+    x = float(str(part)) else num_text(st, ds, e, exp)
   else:
-    # digits and an exponent, for the correctly rounding float()
-    var t: [Byte] = []
-    var fr = 0
-    var seen_point = false
-    for q in ds..e:
-      let c = st.b[q]
-      if c >= '0' and c <= '9':
-        t.push(c)
-        if seen_point: fr += 1
-      elif c == '.':
-        seen_point = true
-      else:
-        break
-    let ex2 = exp - fr
-    let txt = t.take_str() + "e{ex2}"
-    x = float(txt) else parse_big(txt)
+    x = num_text(st, ds, e, exp)
   if neg: x = -x
   if plain_int and ndig <= 15 and (ndig == 1 or st.b[ds] != '0') and not (neg and mant == 0) and st.b[s] != '+':
     return lit_num(&st, x)
@@ -1168,6 +1240,25 @@ fn parse_num_token(var st: St, s: Int, e: Int) -> V:
   if c == "": return lit_num(&st, x)
   let sv = new_str(&st, c)
   return V(K_LIT + ((sv.k >> 4) << 4), x)
+
+# The number b[ds..e] (digits with an optional point, then an optional exponent whose value is
+# exp) through its digits and an exponent, for the correctly rounding float().
+fn num_text(st: St, ds: Int, e: Int, exp: Int) -> Float:
+  var t: [Byte] = []
+  var fr = 0
+  var seen_point = false
+  for q in ds..e:
+    let c = st.b[q]
+    if c >= '0' and c <= '9':
+      t.push(c)
+      if seen_point: fr += 1
+    elif c == '.':
+      seen_point = true
+    else:
+      break
+  let ex2 = exp - fr
+  let txt = t.take_str() + "e{ex2}"
+  return float(txt) else parse_big(txt)
 
 # float() refuses out-of-range text; jq gives the nearest double (overflow becomes the largest).
 # t is "DIGITSeEXP".

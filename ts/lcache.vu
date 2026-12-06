@@ -42,6 +42,7 @@ extern "lcache_glue.c":
   fn vl_srealpath(ffi: Ffi, path: Str) -> Str
   fn vl_read_text(ffi: Ffi, path: Str, var ok: [Int]) -> Str
   fn vl_lkind(ffi: Ffi, path: Str) -> Int
+  fn vl_wkind(ffi: Ffi, path: Str) -> Int
   fn vl_llink(ffi: Ffi, path: Str) -> Int
 
 const VERSION = "vlint-cache-1"
@@ -383,6 +384,11 @@ fn readdir(ffi: Ffi, p: Str) -> [Str]:
 # folding), -2 the folder couldn't be listed
 fn listed_kind(ffi: Ffi, path: Str) -> Int:
   return vl_lkind(ffi, path)
+
+# listed_kind's answer only when the folder is listed already (the file walk lists the folders it
+# walks): -1 otherwise, and the folder isn't listed for it
+fn walked_kind(ffi: Ffi, path: Str) -> Int:
+  return vl_wkind(ffi, path)
 
 fn kind(ffi: Ffi, path: Str) -> Int:
   return vl_kind(ffi, path)

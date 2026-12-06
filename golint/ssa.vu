@@ -276,6 +276,7 @@ fn body_fact(var g: tc.Prog, fs: Fs, var e: E, o: Int, pure: Bool) -> Bool:
 fn fn_noret(var g: tc.Prog, fs: Fs, var e: E, o: Int) -> Bool:
   if o in e.noret: return e.noret[o] == 1
   e.noret[o] = -1
+  tc.check_body(&g, fs, o)
   let d = g.odecl[o]
   let pi = e.pi
   var r = 0
@@ -1104,6 +1105,7 @@ fn pure_fn(var g: tc.Prog, fs: Fs, var e: E, o: Int) -> Bool:
   if g.pk[pk].std and errcheck.full_name(&g, fs, o) in e.std_pure: return true
   if o in e.pure: return e.pure[o] == 1
   e.pure[o] = -1
+  tc.check_body(&g, fs, o)
   var r = 0
   if pure_body(&g, fs, &e, o): r = 1
   e.pure[o] = r

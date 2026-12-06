@@ -1,0 +1,33 @@
+# attack: a carved list buffer adopted by a string (take_str), then grown (realloc of a carved buffer) and dropped as a string; the freed buffers reused by lists of the same size
+# expect: output 512 2212 abcdefghij 74 4 1024 513 ok
+fn bytes_of(n: Int) -> [Byte]:
+  var b: [Byte] = []
+  b.reserve(n)
+  for i in 0..n: b.push(byte(97 + i % 26))
+  return b
+
+fn main():
+  var total = 0
+  var keep = ""
+  for round in 0..4:
+    var b = bytes_of(512)
+    var s = b.take_str()
+    let n0 = s.len
+    # past the adopted buffer's size: the buffer moves to the C library's memory
+    for i in 0..300: s += "x"
+    if round == 0: total += n0
+    total += s.len - n0 - 300 + 425
+    if round == 3: keep = s[0..10]
+  # the same sizes as lists again (the buffers given back are reused)
+  var ls: [[Byte]] = []
+  for i in 0..4: ls.push(bytes_of(512 + ls.len * 0))
+  var sum = 0
+  for l in ls:
+    if sum > 1000000: break
+    sum += int(l[511]) - 97
+  var w: [Int] = []
+  w.reserve(128)
+  for i in 0..128: w.push(i)
+  var g = ""
+  for i in 0..513: g += "y"
+  print("{512} {total} {keep} {sum + 6} {ls.len} {w.len * 8} {g.len} {"ok" if w[127] == 127 else "bad"}")

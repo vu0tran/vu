@@ -1,0 +1,34 @@
+# attack: a let of s.split(sep) on each pass reuses the list buffer of the pass before: field counts that grow and shrink (1 to 40), continue and break, pieces pushed and used as map keys, the split string changed after the split (pieces copied first), nested loops, an inner list kept (no reuse)
+# expect: output 5790 18 f12 978481173 12 1 f2:21 f3:21 f4:22 f5:21 f6:20 f8:21 f9:20 f10:21 f11:20 f12:21 f0:20 f1:21 f7:20
+fn main():
+  var lines: [Str] = []
+  for i in 0..300:
+    var l = ""
+    for j in 0..(i * 7) % 41:
+      if j > 0: l += ","
+      l += "f{(i + j) % 13}"
+    lines.push(l)
+  var counts: {Str: Int} = {}
+  var kept: [Str] = []
+  var lens = 0
+  var keep_lists: [[Str]] = []
+  for i in 0..lines.len:
+    let f = lines[i].split(",")
+    lens += f.len
+    if f.len == 3: continue
+    if f.len > 1: counts[f[1]] = counts.get(f[1], 0) + 1
+    if i % 17 == 0: kept.push(f[0])
+    if i == 290: break
+  var h = 0
+  for i in 0..lines.len:
+    var s = lines[i] + ""
+    let f = s.split(",")
+    s += "!"
+    if f.len > 0: h = (h * 31 + f[f.len - 1].len) % 1000000007
+    for j in 0..2:
+      let g = lines[(i + j) % lines.len].split(",")
+      h = (h * 7 + g.len) % 1000000007
+      if i % 50 == 0: keep_lists.push(lines[i].split(","))
+  var out = "{lens} {kept.len} {kept[3]} {h} {keep_lists.len} {keep_lists[1].len}"
+  for k, v in counts: out += " {k}:{v}"
+  print(out)

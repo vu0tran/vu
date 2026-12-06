@@ -1,0 +1,38 @@
+# attack: lower()/upper(), copies (s + "") and two-piece concatenation take their buffer at once (vu_salloc, not vu_str_grow): every length from empty past the 16-byte carving classes, ASCII and non-ASCII, and the results grown afterwards
+# expect: output 22158 132035762 105
+fn hb(t: Str, h0: Int) -> Int:
+  var h = h0
+  for i in 0..t.len: h = (h * 131 + int(t[i])) % 1000000007
+  return h
+
+fn main():
+  let pat = "aBcDeFgHiJ kLmNoP"
+  var total = 0
+  var h = 7
+  var n_empty = 0
+  for n in 0..70:
+    var s = ""
+    for i in 0..n:
+      if i % 11 == 7: s += "É"
+      elif i % 13 == 5: s += "ж"
+      else: s += pat[i % pat.len..i % pat.len + 1]
+    let l = s.lower()
+    let u = s.upper()
+    let c = l + ""
+    let cat = l + u
+    var grown = c + ""
+    grown += "!"
+    grown += u
+    for t in [l, u, c, cat, grown]:
+      total += t.len
+      h = hb(t, h)
+      if t.len == 0: n_empty += 1
+    let a = s + ""
+    let b = (a + u).lower()
+    if b != l + u.lower(): print("mismatch {n}")
+    total += a.len
+    h = hb(a, h)
+    if a.len == 0: n_empty += 1
+    let e = "" + a
+    if e != a: print("copy mismatch {n}")
+  print("{total} {h} {n_empty + 100}")

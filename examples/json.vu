@@ -143,14 +143,6 @@ fn text(var p: Parser) -> Str throws:
       p.pos += 1
       return out
     if c < 32: fail "control character in string at byte {p.pos}"
-    if out.len == 0:
-      # First escape: the unescaped text is never longer than the raw text up to the closing
-      # quote, so reserve that much once instead of growing piece by piece.
-      var j = p.pos
-      while j < n and p.src[j] != '"':
-        if p.src[j] == '\\': j += 1
-        j += 1
-      out.reserve(j - start)
     out += p.src[start..p.pos]
     p.pos += 1
     let e = peek(p)

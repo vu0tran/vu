@@ -1,0 +1,31 @@
+# attack: Str + interpolation folded into one build where the pieces borrow: a variable changed through & by a later piece (read before, as the order written says), a let in a loop that takes a spare buffer, values kept in a list, a slice view, a map value, a variable assigned its own sum
+# expect: output ab3 ab3ab! 18490 key0:0,key0:400,key0:800,key0:1200,key0:1600 bcd<6> vx{1} 2q1q1
+fn f(var s: Str) -> Int:
+  s += "!"
+  return s.len
+
+fn main():
+  var a = "ab"
+  let b = a + "{f(&a)}"
+  var a3 = "ab"
+  let y = a3 + "{f(&a3)}" + a3
+  var keep: [Str] = []
+  var total = 0
+  for i in 0..2000:
+    let k = "key{i % 50}"
+    let v = k + ":{i}"
+    total += v.len
+    if i % 400 == 0: keep.push(v)
+  let s = "abcdef"
+  let view = s[1..4]
+  let w = view + "<{s.len}>"
+  let m = {"x": "vx"}
+  let mv = m["x"] + "{{{m.len}}}"
+  var d = "q"
+  d = d + "{d.len}"
+  d = "{d.len}" + d + d
+  var ks = ""
+  for j in 0..keep.len:
+    if j > 0: ks += ","
+    ks += keep[j]
+  print(b + " " + y + " {total} " + ks + " " + w + " " + mv + " " + d)

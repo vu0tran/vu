@@ -64,6 +64,7 @@ fn imported_kind(var g: tc.Prog, fs: Fs, obj: Int, full: Str) -> Int:
   if g.tk[last] != tc.TY_SLICE or not empty_iface(&g, fs, g.ta[last]): return -1
   let pi = depbody.package_body(&g, fs, dep)
   if pi < 0: return -1
+  tc.check_bodies(&g, fs, pi)
   var roots: [Int] = []
   for root in g.pk[pi].roots: roots.push(root)
   g.print_packages[path] = true

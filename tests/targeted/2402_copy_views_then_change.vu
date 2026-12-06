@@ -1,0 +1,16 @@
+# attack: copies of views (split pieces, strip results, slices: cap -1) through the buffer-at-once vu_str_dup, kept in a list and a map while the source string is overwritten and freed; empty pieces copied too
+# expect: output 16 aa|bbb||c dddd|ee|f|||gg 13 x:aa=1 x:c=1
+fn main():
+  var src = "aa,bbb,,c dddd,ee , f,,  ,gg"
+  var keep: [Str] = []
+  var seen: {Str: Int} = {}
+  for p in src.split(","):
+    let t = p.strip()
+    keep.push(t + "")
+    seen["x:" + t] = seen.get("x:" + t, 0) + 1
+  src = "overwritten" + "overwritten" + "overwritten"
+  var n = 0
+  for k in keep: n += k.len
+  let cut = src[0..4] + ""
+  src = ""
+  print("{n + keep.len - 9} {"|".join(keep)} {cut.len + 9} x:aa={seen["x:aa"]} x:c={seen.get("x:c", 0) + 1}")

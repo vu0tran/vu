@@ -1,0 +1,25 @@
+# attack: a counted key's buffer reuse with the map declared inside the loop (of Str values: not a counter, the key may be moved into it; of Int values), and through a var parameter called twice
+# expect: output zy1zy1zy1zy1zy1zy1 0 1 2 3 4 5 ab#=6 cd#=4 efghijklmnopqrstu#=2
+fn count(var m: {Str: Int}, ws: [Str]):
+  for w in ws:
+    let k = w + "#"
+    m[k] = m.get(k, 0) + 1
+
+fn main():
+  let ws = ["ab", "cd", "ab", "efghijklmnopqrstu", "cd", "ab"]
+  var m: {Str: Int} = {}
+  var out = ""
+  for i in 0..ws.len:
+    let k = ws[i] + "-" + "{i % 2}"
+    var sm: {Str: Str} = {}
+    sm[k] = sm.get(k, "z") + "y"
+    out += sm[k] + "{sm.len}"
+  for i in 0..ws.len:
+    let k = ws[i] + "+"
+    var im: {Str: Int} = {}
+    im[k] = im.get(k, 0) + i
+    out += " {im[k]}"
+  count(&m, ws)
+  count(&m, ws)
+  for k, v in m: out += " {k}={v}"
+  print(out)

@@ -85,6 +85,11 @@ VU_G char **vu_argv;
    compiler defines VU_ONE_THREAD for a program without tasks, par loops, exported functions or C glue
    that starts threads, and main's own thread only waits for the thread that runs main. (--profile
    builds keep thread-locals: the timer signal can land on either thread.) */
+/* VU_SEVERAL: Vu code may run on several threads at once (tasks, par loops on Vu's own pool or on
+   OpenMP's): the free lists then keep bounded counts and hand what they don't need to the other threads */
+#if defined(_OPENMP) || defined(VU_MT) || defined(VU_PAR)
+#define VU_SEVERAL 1
+#endif
 #if defined(VU_ONE_THREAD) && !defined(VU_MT) && !defined(_OPENMP) && !defined(VU_PROF)
 #define VU_TL
 #else
@@ -1030,16 +1035,177 @@ typedef struct { uint8_t *data; int64_t len, cap; } vu_str;
 /* Short strings' buffers (up to 256 bytes) are kept on per-thread free lists by size class
    (16, 32, ... 256 bytes) and reused, so building and dropping many short strings rarely calls
    malloc. The buffers themselves come from malloc. In a program with par loops or tasks each list keeps
-   at most VU_SKEEP of them (past that they go back to free), so strings made on one thread and
-   freed on another can't pile up. */
+   at most VU_SKEEP of them (past that they go to the other threads: vu_xgive), so strings made on one
+   thread and freed on another can't pile up. */
 #ifndef VU_SKEEP
 #define VU_SKEEP 4096
 #endif
 /* (one thread-local, a VU_FTL: the lists and their counts are found with one lookup per allocation or
    free, not two) */
+#if defined(VU_SEVERAL) && !defined(VU_MALLOC)
+typedef struct { void *free[5]; int32_t num[5]; void *full[5]; } vu_spool;
+/* Buffers handed between threads. With several threads a buffer is often made on one and freed on
+   another (a par loop's workers make the strings and lists the caller then frees), so one thread's list
+   for a size filled up while another's stayed empty: a program with tasks called malloc and free for
+   every such buffer, and one with par loops (which kept no limit) piled them up on the freeing thread
+   for good (calc in bench/workloads grew to 45 MB in 300 rounds and 152 MB in 1,200). Now each thread
+   keeps, per size, its list and one spare batch: when the list is full (VU_SKEEP strings, VU_LKEEP
+   bytes of list buffers) it becomes the spare, and a spare already there goes to a shared stack for
+   that size; when the list is empty the spare becomes the list, or else a batch from the shared stack
+   does, before malloc is called. (With the spare, a thread going back and forth across a full or empty
+   list swaps its own two lists instead of handing a batch over and taking it back on every step.)
+   Buffers come from malloc only when the thread's lists and the shared stack are all empty, so they
+   never outnumber what was alive at one time plus two batches a thread, as with one thread. A batch
+   is a full list, its first buffer: its first word goes on through the list as before and its second
+   links the batches, so only sizes of at least 16 bytes are handed over. A full list always holds the
+   same number of buffers (it grows one at a time up to its limit), so a batch's count is known from
+   its size. */
+VU_G pthread_mutex_t vu_xmu VU_GI(PTHREAD_MUTEX_INITIALIZER);
+VU_G void *vu_xs[5 + 1024 / 8 + 1];   /* the 5 string classes, then list buffers by size / 8 (VU_LMAX at most 1024 here) */
+/* hands a full list (its first buffer) to stack x */
+__attribute__((noinline)) static void vu_xgive(int x, void *head) {
+    pthread_mutex_lock(&vu_xmu);
+    VU_UNPOISON((char *)head + sizeof(void *), sizeof(void *));
+    memcpy((char *)head + sizeof(void *), &vu_xs[x], sizeof(void *));
+    VU_POISON((char *)head + sizeof(void *), sizeof(void *));
+    __atomic_store_n(&vu_xs[x], head, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&vu_xmu);
+}
+/* takes a batch from stack x (NULL: none waiting) */
+static void *vu_xtake(int x) {
+    if (!__atomic_load_n(&vu_xs[x], __ATOMIC_RELAXED)) return NULL;
+    pthread_mutex_lock(&vu_xmu);
+    void *head = vu_xs[x];
+    if (head) {
+        void *next;
+        VU_UNPOISON((char *)head + sizeof(void *), sizeof(void *));
+        memcpy(&next, (char *)head + sizeof(void *), sizeof(void *));
+        VU_POISON((char *)head + sizeof(void *), sizeof(void *));
+        __atomic_store_n(&vu_xs[x], next, __ATOMIC_RELAXED);
+    }
+    pthread_mutex_unlock(&vu_xmu);
+    return head;
+}
+#else
 typedef struct { void *free[5]; int32_t num[5]; } vu_spool;
+#endif
 VU_FTL(vu_spool, vu_sp)
 static inline int vu_sclass(int64_t c) { return c <= 16 ? 0 : c <= 32 ? 1 : c <= 64 ? 2 : c <= 128 ? 3 : c <= 256 ? 4 : -1; }
+/* Carving. A short string's or small list's buffer that no free list has is carved from a slab of
+   its size instead of coming from malloc: macOS's malloc took about 100 instructions a buffer, and a
+   program that builds a big value (a parsed document, a syntax tree) calls it for nearly every one
+   (examples/json: 13% of its instructions). The slabs are 64 KB pieces of one reservation of address
+   space (its pages are committed as they're touched), each starting with its buffers' size and free
+   list, so a carved buffer is told by its address alone: free and realloc are redirected
+   (vu_free_any, vu_realloc_any) to put a carved one back on a free list, or move it to malloc'd
+   memory, and to call the C library's for any other buffer. A carved buffer is never given back to
+   the system: one a thread's full free list can't take (VU_SKEEP, VU_LKEEP) goes to a shared list
+   of its size, under vu_cv_mu, which every thread takes from before it carves more, so what's carved
+   stays within what was once alive at the same time. On one thread the thread's own list takes it.
+   Off with exported functions or C glue (VU_NO_CARVE: C code may free the buffers, or use free as a
+   name), in --malloc and sanitizer builds (each buffer malloc'd, for the sanitizers), in WebAssembly,
+   and when the reservation can't be made. */
+#if !defined(VU_PROF) && !defined(VU_EXIT_FREES) && !defined(VU_WASI) && !defined(VU_NO_CARVE)
+#define VU_CARVE 1
+#if !(defined(VU_ONE_THREAD) && !defined(VU_MT) && !defined(_OPENMP))
+#define VU_CV_MT 1
+#endif
+#include <sys/mman.h>
+#define VU_CV_SLAB ((size_t)1 << 16)
+#define VU_CV_SPAN ((size_t)1 << 35)
+typedef struct { uint32_t size, pool, k; } vu_cv_hdr;   /* at a slab's start: its buffers' size, and which free list (strings 0, lists 1) */
+VU_G char *vu_cv_lo;          /* the reservation, VU_CV_SLAB-aligned (NULL until the first carve) */
+VU_G size_t vu_cv_used;       /* the bytes of it handed out as slabs (0: none, so no address is carved) */
+VU_G int vu_cv_failed;
+VU_G pthread_mutex_t vu_cv_mu VU_GI(PTHREAD_MUTEX_INITIALIZER);
+VU_G void *vu_cv_pool[2][1024 / 8 + 1];   /* (several threads) carved buffers no thread's list took, under vu_cv_mu */
+VU_G VU_TL char *vu_cv_cur[2][1024 / 8 + 1];
+VU_G VU_TL char *vu_cv_end[2][1024 / 8 + 1];
+/* (the reservation is made before vu_cv_used leaves 0, and both stay put once set) */
+static inline int vu_cv_in(const void *p) {
+    size_t used = __atomic_load_n(&vu_cv_used, __ATOMIC_ACQUIRE);
+    return (size_t)((uintptr_t)p - (uintptr_t)vu_cv_lo) < used;
+}
+/* a buffer of size bytes for free list k of pool: from the shared list, or a new slab; NULL when the
+   reservation can't be made or is used up */
+__attribute__((noinline)) static void *vu_cv_slab(int pool, int k, size_t size) {
+    void *out = NULL;
+    pthread_mutex_lock(&vu_cv_mu);
+#ifdef VU_CV_MT
+    void *q = vu_cv_pool[pool][k];
+    if (q) {
+        memcpy(&vu_cv_pool[pool][k], q, sizeof(void *));
+        pthread_mutex_unlock(&vu_cv_mu);
+        return q;
+    }
+#endif
+    if (!vu_cv_lo && !vu_cv_failed) {
+        char *m = (char *)mmap(NULL, VU_CV_SPAN + VU_CV_SLAB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (m == MAP_FAILED) vu_cv_failed = 1;
+        else vu_cv_lo = (char *)(((uintptr_t)m + VU_CV_SLAB - 1) & ~(uintptr_t)(VU_CV_SLAB - 1));
+    }
+    if (vu_cv_lo && vu_cv_used + VU_CV_SLAB <= VU_CV_SPAN) {
+        char *s = vu_cv_lo + vu_cv_used;
+        vu_cv_hdr *h = (vu_cv_hdr *)s;
+        h->size = (uint32_t)size; h->pool = (uint32_t)pool; h->k = (uint32_t)k;
+        __atomic_store_n(&vu_cv_used, vu_cv_used + VU_CV_SLAB, __ATOMIC_RELEASE);
+        vu_cv_cur[pool][k] = s + 16 + size;
+        vu_cv_end[pool][k] = s + VU_CV_SLAB;
+        out = s + 16;
+    }
+    pthread_mutex_unlock(&vu_cv_mu);
+    return out;
+}
+static inline void *vu_cv_new(int pool, int k, size_t size) {
+    char *p = vu_cv_cur[pool][k];
+    if (__builtin_expect(p && (size_t)(vu_cv_end[pool][k] - p) >= size, 1)) {
+        vu_cv_cur[pool][k] = p + size;
+        return p;
+    }
+    return vu_cv_slab(pool, k, size);
+}
+static void vu_free_any(void *p);
+static void *vu_realloc_any(void *p, size_t n);
+/* (every free and realloc after this point, in the runtime, its templates and the program: a carved
+   buffer can reach any of them, and the C library's free aborts on one. vu_free_any and vu_realloc_any
+   call the C library's as (free) and (realloc), which these don't touch.) */
+#define free(p) vu_free_any(p)
+#define realloc(p, n) vu_realloc_any((p), (n))
+#endif
+#if defined(VU_SEVERAL) && !defined(VU_MALLOC)
+/* string list k is empty: a buffer from the spare batch, or one from the shared stack, or malloc's (out
+   of line, so the usual path of the inlined vu_salloc is the one-thread one) */
+__attribute__((noinline)) static uint8_t *vu_srefill(vu_spool *sp, int k) {
+    void *b = sp->full[k];
+    if (b) sp->full[k] = NULL;
+    else b = vu_xtake(k);
+    if (!b) {
+#ifdef VU_CARVE
+        void *c = vu_cv_new(0, k, (size_t)16 << k);
+        if (c) return (uint8_t *)c;
+#endif
+        uint8_t *d = (uint8_t *)malloc((size_t)16 << k);
+        if (!d) vu_oom();
+        return d;
+    }
+    VU_UNPOISON(b, (size_t)16 << k);
+    memcpy(&sp->free[k], b, sizeof(void *));
+    sp->num[k] = VU_SKEEP - 1;
+    return (uint8_t *)b;
+}
+/* frees p, of class k, whose list is full: the list becomes the spare batch (a spare already there goes
+   to the shared stack) and p starts a new one. (A call the free ends with: called in the middle, it
+   made vu_sfree_ save registers on every free.) */
+__attribute__((noinline)) static void vu_sfree_full(uint8_t *p, int k) {
+    vu_spool *sp = vu_sp_p();
+    if (sp->full[k]) vu_xgive(k, sp->full[k]);
+    sp->full[k] = sp->free[k];
+    memset(p, 0, sizeof(void *));
+    sp->free[k] = p;
+    sp->num[k] = 1;
+    VU_POISON(p, (size_t)16 << k);
+}
+#endif
 /* A buffer of at least *cap bytes; *cap becomes its real size. */
 static inline uint8_t *vu_salloc(int64_t *cap) {
 #ifndef VU_MALLOC
@@ -1054,6 +1220,12 @@ static inline uint8_t *vu_salloc(int64_t *cap) {
             sp->num[k]--;
             return (uint8_t *)p;
         }
+#if defined(VU_SEVERAL)
+        return vu_srefill(sp, k);
+#elif defined(VU_CARVE)
+        void *c = vu_cv_new(0, k, (size_t)*cap);
+        if (c) return (uint8_t *)c;
+#endif
     }
 #endif
     uint8_t *d = (uint8_t *)malloc((size_t)*cap);
@@ -1066,8 +1238,9 @@ __attribute__((noinline)) static void vu_sfree_(uint8_t *p, int64_t cap) {
 #ifndef VU_MALLOC
     int k = vu_sclass(cap);
     vu_spool *sp = vu_sp_p();
-#if defined(_OPENMP) || defined(VU_MT)
-    if (k >= 0 && sp->num[k] < VU_SKEEP) {
+#if defined(VU_SEVERAL)
+    if (k >= 0) {
+        if (__builtin_expect(sp->num[k] >= VU_SKEEP, 0)) { vu_sfree_full(p, k); return; }
 #else
     if (k >= 0) {   /* one thread: the list never outgrows what was once alive at the same time */
 #endif
@@ -1078,7 +1251,11 @@ __attribute__((noinline)) static void vu_sfree_(uint8_t *p, int64_t cap) {
         return;
     }
 #endif
+#ifdef VU_CARVE
+    vu_free_any(p);
+#else
     free(p);
+#endif
 }
 static inline void drop_Str(vu_str *s) { if (s->cap > 0) vu_sfree_(s->data, s->cap); }
 /* A buffer kept between the passes of a loop (the compiler's spare_prep): a Str made fresh on each pass
@@ -1102,36 +1279,74 @@ static inline void vu_spare_put_str(vu_str *s, vu_str *x) {
    (a multiple of 8) and reused for a buffer of the same size. A buffer is freed knowing only its
    capacity, which never says more than it holds, so any malloc'd buffer can go on the list for the
    size its capacity says, whoever made it, and one from a list can be freed with free() (they are
-   all malloc's). Each list keeps at most VU_LKEEP bytes (less with several threads, where buffers
-   made on one thread and freed on another stay on the freeing thread's lists); past that, and for
-   other sizes, malloc and free. (Sanitizer and --malloc builds call malloc and free for every
+   all malloc's). Each list keeps at most VU_LKEEP bytes (less with several threads, where past that
+   the list goes to the other threads: vu_xgive); past that, and for other sizes, malloc and free. (Sanitizer and --malloc builds call malloc and free for every
    buffer.) */
 #ifndef VU_LMAX
 #define VU_LMAX 1024
 #endif
 #ifndef VU_LKEEP
-#if defined(_OPENMP) || defined(VU_MT)
-#define VU_LKEEP ((size_t)1 << 18)
+#if defined(VU_SEVERAL)
+/* (each thread keeps a spare batch of this size too, and what it frees past that goes to the other
+   threads; tests/memory/list_par.vu on macOS: 231 MB of resident memory with 256 KB, 129 MB with
+   128 KB, 73 MB with 64 KB, the instructions the same) */
+#define VU_LKEEP ((size_t)1 << 16)
 #else
 #define VU_LKEEP ((size_t)1 << 20)
 #endif
 #endif
+#if defined(VU_SEVERAL) && !defined(VU_MALLOC)
+typedef struct { void *free[VU_LMAX / 8 + 1]; uint32_t num[VU_LMAX / 8 + 1]; void *full[VU_LMAX / 8 + 1]; } vu_lpool;
+#else
 typedef struct { void *free[VU_LMAX / 8 + 1]; uint32_t num[VU_LMAX / 8 + 1]; } vu_lpool;
+#endif
 VU_FTL(vu_lpool, vu_lp)
 /* (b - 8 < VU_LMAX: 8 <= b <= VU_LMAX, as unsigned) */
 #define VU_LSIZE(b) ((((b) & 7) == 0) & ((size_t)(b) - 8 < (size_t)VU_LMAX))
+/* how many buffers of b bytes a full list holds: it takes one more while it holds under VU_LKEEP bytes */
+#define VU_LFULL(b) ((VU_LKEEP + (b) - 1) / (b))
+#if defined(VU_SEVERAL) && !defined(VU_MALLOC)
+/* (as vu_srefill and vu_sfree_full, for list buffers of b bytes; sizes under 16 bytes or over 1024 aren't
+   handed over: past VU_LKEEP they're freed) */
+__attribute__((noinline)) static void *vu_lrefill(vu_lpool *lp, size_t k, size_t b) {
+    if (b < 16 || b > 1024) return NULL;
+    void *p = lp->full[k];
+    if (p) lp->full[k] = NULL;
+    else p = vu_xtake(5 + (int)k);
+    if (p) { lp->free[k] = p; lp->num[k] = (uint32_t)VU_LFULL(b); }
+    return p;
+}
+__attribute__((noinline)) static void vu_lfree_full(void *p, size_t b) {
+    if (b < 16 || b > 1024) { free(p); return; }
+    vu_lpool *lp = vu_lp_p();
+    size_t k = b >> 3;
+    if (lp->full[k]) vu_xgive(5 + (int)k, lp->full[k]);
+    lp->full[k] = lp->free[k];
+    memset(p, 0, sizeof(void *));
+    lp->free[k] = p;
+    lp->num[k] = 1;
+    VU_POISON(p, b);
+}
+#endif
 __attribute__((noinline)) static void *vu_lalloc(size_t b) {
 #ifndef VU_MALLOC
     if (VU_LSIZE(b)) {
         vu_lpool *lp = vu_lp_p();
         size_t k = b >> 3;
         void *p = lp->free[k];
+#if defined(VU_SEVERAL)
+        if (__builtin_expect(!p, 0)) p = vu_lrefill(lp, k, b);
+#endif
         if (p) {
             VU_UNPOISON(p, b);
             memcpy(&lp->free[k], p, sizeof(void *));
             lp->num[k]--;
             return p;
         }
+#ifdef VU_CARVE
+        void *c = b <= 1024 ? vu_cv_new(1, (int)k, b) : NULL;   /* (VU_LMAX may be set higher) */
+        if (c) return c;
+#endif
     }
 #endif
     void *p = malloc(b ? b : 1);
@@ -1141,10 +1356,18 @@ __attribute__((noinline)) static void *vu_lalloc(size_t b) {
 /* Frees a buffer that holds at least b bytes (NULL: nothing). */
 __attribute__((noinline)) static void vu_lfree(void *p, size_t b) {
 #ifndef VU_MALLOC
-    if (VU_LSIZE(b)) {
+    if (VU_LSIZE(b) && p) {
         vu_lpool *lp = vu_lp_p();
         size_t k = b >> 3;
-        if ((size_t)lp->num[k] * b < VU_LKEEP && p) {
+        if (__builtin_expect((size_t)lp->num[k] * b >= VU_LKEEP, 0)) {
+#if defined(VU_SEVERAL)
+            vu_lfree_full(p, b);
+#else
+            free(p);
+#endif
+            return;
+        }
+        {
             memcpy(p, &lp->free[k], sizeof(void *));
             lp->free[k] = p;
             lp->num[k]++;
@@ -1153,7 +1376,89 @@ __attribute__((noinline)) static void vu_lfree(void *p, size_t b) {
         }
     }
 #endif
+#ifdef VU_CARVE
+    vu_free_any(p);
+#else
     free(p);
+#endif
+}
+#ifdef VU_CARVE
+/* free for any buffer: a carved one goes on a free list of its slab's size (never to the C library):
+   on one thread its own; with several, the shared one (a thread's own full list sent it here) */
+static void vu_free_any(void *p) {
+    if (__builtin_expect(vu_cv_in(p), 0)) {
+        vu_cv_hdr *h = (vu_cv_hdr *)((uintptr_t)p & ~(uintptr_t)(VU_CV_SLAB - 1));
+#ifdef VU_CV_MT
+        pthread_mutex_lock(&vu_cv_mu);
+        memcpy(p, &vu_cv_pool[h->pool][h->k], sizeof(void *));
+        vu_cv_pool[h->pool][h->k] = p;
+        pthread_mutex_unlock(&vu_cv_mu);
+#else
+        if (h->pool == 0) {
+            vu_spool *sp = vu_sp_p();
+            memcpy(p, &sp->free[h->k], sizeof(void *));
+            sp->free[h->k] = p;
+            sp->num[h->k]++;
+        } else {
+            vu_lpool *lp = vu_lp_p();
+            memcpy(p, &lp->free[h->k], sizeof(void *));
+            lp->free[h->k] = p;
+            lp->num[h->k]++;
+        }
+#endif
+        return;
+    }
+    (free)(p);
+}
+/* realloc for any buffer: a carved one is moved to a malloc'd one */
+static void *vu_realloc_any(void *p, size_t n) {
+    if (__builtin_expect(p != NULL && vu_cv_in(p), 0)) {
+        vu_cv_hdr *h = (vu_cv_hdr *)((uintptr_t)p & ~(uintptr_t)(VU_CV_SLAB - 1));
+        void *d = (malloc)(n ? n : 1);
+        if (!d) return NULL;
+        memcpy(d, p, n < h->size ? n : h->size);
+        vu_free_any(p);
+        return d;
+    }
+    return (realloc)(p, n);
+}
+#endif
+/* vu_lalloc and vu_lfree with their usual case (a buffer on, or room on, this thread's list) inlined,
+   for the sites that run most: a list literal's buffer, a closure's environment and a list type's drop
+   (one per type, so few copies). The rest goes to the out-of-line ones. In calc (bench/workloads), whose
+   parser builds a two-element list for every operator and drops them all, 4.61 -> 4.47 G instructions
+   on one thread. */
+static VU_AINL void *vu_lalloc_in(size_t b) {
+#ifndef VU_MALLOC
+    if (VU_LSIZE(b)) {
+        vu_lpool *lp = vu_lp_p();
+        size_t k = b >> 3;
+        void *p = lp->free[k];
+        if (__builtin_expect(p != NULL, 1)) {
+            VU_UNPOISON(p, b);
+            memcpy(&lp->free[k], p, sizeof(void *));
+            lp->num[k]--;
+            return p;
+        }
+    }
+#endif
+    return vu_lalloc(b);
+}
+static VU_AINL void vu_lfree_in(void *p, size_t b) {
+#ifndef VU_MALLOC
+    if (VU_LSIZE(b) && p) {
+        vu_lpool *lp = vu_lp_p();
+        size_t k = b >> 3;
+        if (__builtin_expect((size_t)lp->num[k] * b < VU_LKEEP, 1)) {
+            memcpy(p, &lp->free[k], sizeof(void *));
+            lp->free[k] = p;
+            lp->num[k]++;
+            VU_POISON(p, b);
+            return;
+        }
+    }
+#endif
+    vu_lfree(p, b);
 }
 /* Regions. A call whose arguments are plain values and whose result, a tree of one node type, is
    only lent to another call (check(make(d))) builds that whole tree while a region is on for its node
@@ -1429,6 +1734,19 @@ static VU_AINL void vu_copy_small(uint8_t *d, const uint8_t *p, int64_t len) {
     }
     memcpy(d, p, n);
 }
+/* vu_copy_small up to 32 bytes (17 to 32: the first and the last 16, overlapping), for the few places
+   that copy whole lines or keys: joining, a stack-built string copied out. (Not in vu_copy_small
+   itself: the bigger body inlined at every append cost lru and calc 2%.) */
+static inline void vu_copy_mid(uint8_t *d, const uint8_t *p, int64_t len) {
+    size_t n = (size_t)len;
+    if (n > 16 && n <= 32) {
+        uint64_t a, b, c, e;
+        memcpy(&a, p, 8); memcpy(&b, p + 8, 8); memcpy(&c, p + n - 16, 8); memcpy(&e, p + n - 8, 8);
+        memcpy(d, &a, 8); memcpy(d + 8, &b, 8); memcpy(d + n - 16, &c, 8); memcpy(d + n - 8, &e, 8);
+        return;
+    }
+    vu_copy_small(d, p, len);
+}
 static inline void vu_str_cat_bytes(vu_str *s, const uint8_t *p, int64_t n) {
     vu_str_reserve(s, n);
     vu_copy_small(s->data + s->len, p, n);
@@ -1463,7 +1781,7 @@ static inline vu_str vu_str_unstack(const vu_str *t) {
     r.data = vu_salloc(&c);
     r.cap = c;
     r.len = t->len;
-    vu_copy_small(r.data, t->data, t->len);
+    vu_copy_mid(r.data, t->data, t->len);
     return r;
 }
 __attribute__((format(printf, 2, 3))) static void vu_str_catf(vu_str *s, const char *fmt, ...) {
@@ -1534,12 +1852,18 @@ static void vu_str_cat_hexw(vu_str *s, unsigned long long u, int64_t w, bool zer
     do { *--p = "0123456789abcdef"[u & 15]; u >>= 4; } while (u);
     vu_str_cat_pad(s, p, (int64_t)(b + sizeof b - p), w, zero);
 }
-static const char *vu_fixed_fast(double v, int prec, char *buf);   /* (pow10.c) */
-/* "%*.*f" / "%0*.*f" */
+static int vu_fixed_fast(double v, int prec, char *buf);   /* (pow10.c) */
+/* "%*.*f" / "%0*.*f". Without a width ({x:.2}), written straight into s (at most 23 bytes with the
+   terminating zero: a sign, 20 digits and the point). */
 static void vu_str_cat_fixed(vu_str *s, double v, int prec, int64_t w, bool zero) {
+    if (w == 0 && isfinite(v)) {
+        vu_str_reserve(s, 24);
+        int n = vu_fixed_fast(v, prec, (char *)s->data + s->len);
+        if (n >= 0) { s->len += n; return; }
+    }
     char b[48];
-    const char *t = isfinite(v) ? vu_fixed_fast(v, prec, b) : NULL;
-    if (t) vu_str_cat_pad(s, t, (int64_t)strlen(t), w, zero);
+    int n = isfinite(v) ? vu_fixed_fast(v, prec, b) : -1;
+    if (n >= 0) vu_str_cat_pad(s, b, n, w, zero);
     else if (zero) vu_str_catf(s, "%0*.*f", (int)w, prec, v);
     else vu_str_catf(s, "%*.*f", (int)w, prec, v);
 }
@@ -1553,9 +1877,15 @@ __attribute__((noinline)) static vu_str vu_str_concat(const vu_str *a, const vu_
     if (b->len == 0 && a->cap == 0) return *a;
     if (a->len == 0 && b->cap == 0) return *b;
     vu_str r = {0};
-    vu_str_reserve(&r, a->len + b->len);
-    vu_str_cat_bytes(&r, a->data, a->len);
-    vu_str_cat_bytes(&r, b->data, b->len);
+    if (a->len > INT64_MAX / 2 - b->len) vu_oom();
+    int64_t n = a->len + b->len, c = n;
+    if (n <= 0) return r;
+    /* (the buffer taken at once: room for both, so neither append checks) */
+    r.data = vu_salloc(&c);
+    r.cap = c;
+    vu_copy_small(r.data, a->data, a->len);
+    vu_copy_small(r.data + a->len, b->data, b->len);
+    r.len = n;
     return r;
 }
 /* The first 8 bytes of an owned string's buffer (cap > 0 is the buffer's size: when it's 8 or more, all
@@ -1891,7 +2221,17 @@ __attribute__((noinline, cold)) static void vu_defer(void (*fn)(void *, int64_t)
     if (vu_jobs != vu_jobs_small) { free(vu_jobs); vu_jobs = vu_jobs_small; vu_capjobs = 64; }
 }
 
-static vu_str vu_str_dup(const vu_str *s) { vu_str r = {0}; vu_str_cat_bytes(&r, s->data, s->len); return r; }
+/* (the buffer taken at once, not through vu_str_grow, and short strings copied without a call) */
+static vu_str vu_str_dup(const vu_str *s) {
+    vu_str r = {0};
+    if (s->len <= 0) return r;
+    int64_t c = s->len;
+    r.data = vu_salloc(&c);
+    r.cap = c;
+    vu_copy_small(r.data, s->data, s->len);
+    r.len = s->len;
+    return r;
+}
 /* s + "" (str_op): a copy of s, sharing static text (cap 0), which is never freed, as vu_str_concat
    does, inline instead of through the general concatenation */
 static inline vu_str vu_str_copy(const vu_str *s) { return s->cap == 0 ? *s : vu_str_dup(s); }
@@ -2286,7 +2626,7 @@ static vu_str vu_join(const vu_str *sep, const vu_str *items, int64_t n) {
     uint8_t *o = r.data;
     for (int64_t i = 0; i < n; i++) {
         if (i && sep->len) { vu_copy_small(o, sep->data, sep->len); o += sep->len; }
-        if (items[i].len) { vu_copy_small(o, items[i].data, items[i].len); o += items[i].len; }
+        if (items[i].len) { vu_copy_mid(o, items[i].data, items[i].len); o += items[i].len; }
     }
     r.len = total;
     return r;

@@ -1,0 +1,44 @@
+# attack: a main that throws skips its last drops too (values holding only memory), returning early from a branch with trees, maps, handles and a closure in scope
+# expect: output 600 9900 63 abc 7 12 early
+type T:
+  Leaf(v: Int)
+  Node(kids: [T])
+
+type Box:
+  name: Str
+  items: {Str: [Str]}
+
+fn tree(d: Int) -> T:
+  if d == 0: return Leaf(1)
+  return Node([tree(d - 1), tree(d - 1)])
+
+fn sum(t: T) -> Int:
+  match t:
+    Leaf(v): return v
+    Node(k):
+      var s = 0
+      for x in k: s += sum(x)
+      return s
+
+fn parse(s: Str) -> Int throws:
+  return int(s)?
+
+fn main() throws:
+  var rows: [[Int]] = []
+  for i in 0..200: rows.push([i, i + 1, i + 2])
+  var m: {Str: [Int]} = {}
+  for i in 0..100: m["k{i}"] = [i * 2]
+  var tot = 0
+  for k, v in m: tot += v[0]
+  let t = tree(6)
+  let b = Box("abc", {"x": ["p", "q"]})
+  let ch: Chan[Int] = chan(2)
+  ch.send(7)
+  let names = ["a", "b"]
+  let f = own fn(x: Int) => x + names.len
+  let n = parse("10")?
+  if n > 5:
+    let got = ch.recv() else 0
+    print("{rows.len * 3} {tot} {sum(t) - 1} {b.name} {got} {f(n)} early")
+    return
+  print("not reached")

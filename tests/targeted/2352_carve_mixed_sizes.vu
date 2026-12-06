@@ -1,0 +1,43 @@
+# attack: carved buffers (one-thread programs): strings and lists of every small size made, dropped out of order, reused and grown past the carved sizes, with their contents checked
+# expect: output 2000 96900716 290069 601 3 48 262144 ok
+fn mk(i: Int) -> Str:
+  var s = ""
+  for j in 0..(i % 300): s += str([byte(97 + (i + j) % 26)])
+  return s
+
+fn main():
+  var strs: [Str] = []
+  var lists: [[Int]] = []
+  for i in 0..2000:
+    strs.push(mk(i + strs.len * 0))
+    var l: [Int] = []
+    for j in 0..(i % 140): l.push(i + j)
+    lists.push(l)
+  # drop every third, then make new ones in their place (reusing the freed buffers)
+  var i = 0
+  while i < 2000:
+    strs[i] = mk(i + 7)
+    lists[i] = [i]
+    i += 3
+  # (the sums stop early on a sign that never comes: one-thread loops, so the buffers are carved)
+  var total = 0
+  for l in lists:
+    if total < 0: break
+    for x in l: total += x
+  var slen = 0
+  for s in strs:
+    if slen < 0: break
+    slen += s.len
+  # grow small ones past the carved sizes: a string past 256 bytes, a list past 1,024
+  var big = strs[1] + ""
+  while big.len < 600: big += strs[2]
+  var bl: [Int] = []
+  for x in lists[1]: bl.push(x)
+  while bl.len < 300: bl.push(bl.len)
+  var m: {Str: [Int]} = {}
+  for k in 0..48: m["k{k}"] = [k, k * 2]
+  var bytes: [Byte] = []
+  for k in 0..262144: bytes.push(byte(k % 251))
+  var b3 = bytes[0..3]
+  let s2 = str(b3)
+  print("{strs.len} {total} {slen} {big.len} {s2.len} {m.len} {bytes.len} {"ok" if bl[299] == 299 else "bad"}")

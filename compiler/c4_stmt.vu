@@ -1936,11 +1936,13 @@ fn s_fnstmt(var g: G, n: Node) -> Bool:
 # take the spare, so a kept value never holds a buffer sized by an earlier pass (spare_uses).
 
 # What a statement can take from a loop's spare: "list" (var xs: [T] = []), "str0" (var s = ""),
-# "strb" (a Str built by an interpolation or a + chain with a string literal in it), or "".
+# "strb" (a Str built by an interpolation or a + chain with a string literal in it), "split" (let f =
+# line.split(sep): its list of views, split_let), or "".
 fn spare_kind(n: Node) -> Str:
   if n.k != "let" or n.kids.len != 1: return ""
   let e = n.kids[0]
   if e.k == "list" and e.kids.len == 0 and n.flag and n.ty.startswith("["): return "list"
+  if e.k == "call" and e.kids[0].k == "field" and e.kids[0].name == "split" and e.kids.len == 2 and not n.flag and (n.ty == "" or n.ty == "[Str]"): return "split"
   if n.ty != "" and n.ty != "Str": return ""
   if e.k == "str":
     if not all_text(e): return "strb"
@@ -1970,7 +1972,7 @@ fn spare_uses(g: G, e: Node, name: Str, ok: Bool) -> Bool:
     # written, m[name] = ..., may keep it)
     let t = e.kids[0]
     if not (t.k == "name" and t.name == name):
-      if t.k == "index" and t.kids.len > 1 and t.kids[1].k == "name" and t.kids[1].name == name: return false
+      if t.k == "index" and t.kids.len > 1 and t.kids[1].k == "name" and t.kids[1].name == name: return spare_counter(g, e, name)
       if not spare_uses(g, t, name, false): return false
     return spare_uses(g, e.kids[1], name, e.op != "=")
   if k == "call":
@@ -2003,6 +2005,30 @@ fn spare_uses(g: G, e: Node, name: Str, ok: Bool) -> Bool:
     if not spare_uses(g, e.kids[i], name, kok): return false
   return true
 
+# m[name] = m.get(name, d) + x (or - x), with d and x literals or other variables, on a map variable
+# declared before the loop with Str keys and Int or Float values: map_insert's counter_update, which
+# copies the key into the map when it's new and never keeps name's own buffer.
+fn spare_counter(g: G, e: Node, name: Str) -> Bool:
+  if e.op != "=": return false
+  let t = e.kids[0]
+  if t.kids[0].k != "name": return false
+  let mn = t.kids[0].name
+  let mv = lookup(g, mn)
+  if mv < 0: return false
+  let mt = g.vars[mv].ty
+  if tkind(g, mt) != "map" or map_key(mt) != "Str" or (map_val(mt) != "Int" and map_val(mt) != "Float"): return false
+  let rhs = e.kids[1]
+  if rhs.k != "bin" or (rhs.op != "+" and rhs.op != "-"): return false
+  let call = rhs.kids[0]
+  if call.k != "call" or call.kids.len != 3 or call.kids[1].flag or call.kids[2].flag: return false
+  let f = call.kids[0]
+  if f.k != "field" or f.name != "get" or f.kids[0].k != "name" or f.kids[0].name != mn: return false
+  let k = call.kids[1].kids[0]
+  if k.k != "name" or k.name != name: return false
+  let d = call.kids[2].kids[0]
+  let x = rhs.kids[1]
+  return plain_operand(d, mn) and plain_operand(x, mn) and not (d.k == "name" and d.name == name) and not (x.k == "name" and x.name == name)
+
 # Before a loop (not a par loop) is generated: a spare for each let of its body that can take one.
 # Returns the lets' ids (forgotten once the loop is generated).
 fn spare_prep(var g: G, n: Node) -> [Int]:
@@ -2026,6 +2052,7 @@ fn spare_collect(var g: G, body: Node, var ids: [Int]):
       if ok and not spare_uses(g, body.kids[j], st.name, false): ok = false
     if not ok: continue
     var ty = "Str"
+    if kind == "split": ty = "[Str]"
     if kind == "list":
       ty = resolve(&g, st.ty, st.line)
       if tkind(g, ty) != "list": continue
@@ -2067,7 +2094,7 @@ fn s_let(var g: G, n: Node) -> Bool:
     if sk == "list" and n.id in g.nl_ok: return nl_let(&g, n)
     if sk == "list" or sk == "str0":
       if spare_let(&g, n, ty): return false
-    elif lookup(g, g.vars[g.spare_lets[n.id]].name) == g.spare_lets[n.id]:
+    elif sk != "split" and lookup(g, g.vars[g.spare_lets[n.id]].name) == g.spare_lets[n.id]:
       spare = g.spare_lets[n.id]
   if n.id in g.stack_lets and stack_let(&g, n, ty): return false
   if e.k == "lambda":
@@ -2325,9 +2352,20 @@ fn split_let(var g: G, n: Node) -> Bool:
   let cname = var_cname(&g, n.name)
   let pos = tmp(&g)
   let piece = tmp(&g)
-  emit(&g, ct(g, lt) + " " + cname + " = {{0}}; {{ int64_t " + pos + " = 0; vu_str " + piece + "; while (vu_split_view(&(" + b.code + "), " + sep + ", &" + pos + ", &" + piece + ", {n.line})) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
+  # (made on each pass of a loop: the list starts in the buffer the pass before gave back, spare_prep)
+  var init = "{{0}}"
+  var spare = -1
+  if n.id in g.spare_lets and not (n.id in g.stack_lets):
+    let sv = g.spare_lets[n.id]
+    if lookup(g, g.vars[sv].name) == sv and g.vars[sv].ty == lt:
+      spare = sv
+      init = "vu_spare_take_" + mg(g, lt) + "(&" + g.vars[sv].cname + ")"
+  emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ int64_t " + pos + " = 0; vu_str " + piece + "; while (vu_split_view(&(" + b.code + "), " + sep + ", &" + pos + ", &" + piece + ", {n.line})) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
   let v = new_var(&g, n.name, lt, cname, "local", false, false, n.line)
   declare(&g, v)
+  if spare >= 0:
+    g.spare_of[v] = spare
+    spare_note(&g, n)
   let si = g.scopes.len - 1
   g.scopes[si].softs.push(v)
   g.scopes[si].soft_roots.push(soft_root(g, b.root))
@@ -2738,7 +2776,7 @@ fn s_return(var g: G, n: Node) -> Bool:
   if g.par_on: err(g, n.line, "'return' can't leave the par loop on line {lnum(g.par_line)} early; every iteration runs")
   if n.kids.len == 0:
     if g.ret != "~void": err(g, n.line, "this function must return a " + tn(g.ret))
-    g.main_exit = g.is_main
+    g.main_exit = g.main_fn
     emit_drops_from(&g, 0)
     g.main_exit = false
     if g.fails: emit(&g, "return (" + ct(g, g.rett) + "){{0}};")
@@ -6993,6 +7031,48 @@ fn gpf_plan(var g: G, n: Node, cn: Str):
 # inside another loop of its function, and only while m's index and entries take at least
 # VU_PF_BYTES: two copies of the loop, the plain one first; when the body adds to m, it checks every
 # 4,096 passes whether m has grown that big and goes on in the other copy from that pass.
+# for k, v in src: dst[k] = v, with Str keys and plain values (rt/map_sc.c), src and dst variables or
+# fields of different variables (src may also be one map's value, outs[key]): one call, vu_mcopy,
+# which copies the entries with their hashes (and the index) into an empty dst instead of hashing and
+# inserting each key, and inserts them one by one otherwise. dst is reached only to write it, as the
+# loop would on its first pass (a name or fields, nothing that can fail); src is read as the loop
+# reads it.
+fn map_copy(var g: G, n: Node) -> Bool:
+  if n.flag or n.name2 == "" or n.kids.len != 2 or g.par_on: return false
+  let body = n.kids[1]
+  if body.k != "block" or body.kids.len != 1: return false
+  let a = body.kids[0]
+  if a.k != "assign" or a.op != "=" or a.kids.len != 2: return false
+  let t = a.kids[0]
+  if t.k != "index" or t.kids.len != 2 or t.kids[1].k != "name" or t.kids[1].name != n.name: return false
+  if a.kids[1].k != "name" or a.kids[1].name != n.name2: return false
+  let dr = mc_root(t.kids[0], false)
+  let sr = mc_root(n.kids[0], true)
+  if dr == "" or sr == "" or dr == sr or dr == n.name or dr == n.name2 or sr == n.name or sr == n.name2: return false
+  let mt = probe_type(&g, n.kids[0])
+  if mt == "" or tkind(g, mt) != "map" or map_key(mt) != "Str" or not is_copy(g, map_val(mt)): return false
+  if probe_type(&g, t.kids[0]) != mt: return false
+  let sp = place(&g, n.kids[0])
+  if not sp.ok: return false
+  let dp = place(&g, t.kids[0])
+  if not dp.ok: return false
+  let pushed = rep_enter(&g, n.line, "for " + n.name + ", " + n.name2 + " in ...")
+  rep_note(&g, "a copy of the map: its entries, hashes and index copied as they are into an empty map")
+  read_check(g, sp, n.line)
+  write_check(&g, dp, n.line, false)
+  emit(&g, "vu_mcopy_" + mg(g, mt) + "(&" + dp.code + ", &" + sp.code + ");")
+  rep_leave(&g, pushed)
+  return true
+
+# The variable a name or a chain of fields starts from ("" for anything else); with idx, a map's value
+# m[k] (k a name or a literal) of such a chain too
+fn mc_root(e: Node, idx: Bool) -> Str:
+  if e.k == "name": return e.name + ""
+  if e.k == "field" and e.kids.len == 1: return mc_root(e.kids[0], idx)
+  if idx and e.k == "index" and e.kids.len == 2 and (e.kids[1].k == "name" or e.kids[1].k == "int" or (e.kids[1].k == "str" and all_text(e.kids[1]))):
+    return mc_root(e.kids[0], false)
+  return ""
+
 fn each_str_pf(var g: G, n: Node) -> Bool:
   if n.flag or n.name2 != "" or n.kids.len != 2 or n.kids[0].k != "name" or g.par_on: return false
   if g.loops.len > 0 or g.vdepth >= VMAX_DEPTH: return false
@@ -7639,6 +7719,7 @@ fn lit_array(var g: G, e: Node, t: Str) -> Str:
 
 fn s_each(var g: G, n: Node) -> Bool:
   if g.rep_on: pm_note_kept(&g, n)
+  if map_copy(&g, n): return false
   if each_as_range(&g, n): return false
   if g.lix.len > 0:
     let lr = lix_each(&g, n)
@@ -7838,6 +7919,12 @@ fn append_fused(var g: G, n: Node, target: Str) -> Bool:
   let root = root_name_node(n.kids[0])
   if root == "" or mentions_name(rhs, root) or has_try(rhs) or has_orelse(rhs): return false
   if rhs.k == "bin" and rhs.op == "+":
+    # (s += a + "...{x}...": every piece of the interpolation put into s too, as for s += "{a}...{x}...")
+    let f = str_fold(&g, rhs)
+    if f.k == "str":
+      append_interp(&g, f, target)
+      return true
+  if rhs.k == "bin" and rhs.op == "+":
     let ops = str_chain(&g, rhs)
     if ops.len < 2: return false
     # (a literal piece is put with its length known to the C compiler, with no temporary)
@@ -7880,24 +7967,28 @@ fn append_fused(var g: G, n: Node, target: Str) -> Bool:
     emit(&g, "{{ vu_str_room(&" + target + ", {text.len}); vu_str_put(&" + target + ", (const uint8_t *)" + cstr(text) + ", {text.len}); }}")
     return true
   if rhs.k == "str" and not all_text(rhs):
-    var sl: [Str] = []
-    for part in rhs.kids:
-      if part.k == "text":
-        sl.push("vu_str_room(&" + target + ", {part.v.len}); vu_str_put(&" + target + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
-        continue
-      let x = part.kids[0]
-      if probe_type(&g, x) == "Str":
-        if part.name != "" or part.name2 != "" or part.op != "" or part.prec != -1:
-          err(g, x.line, "format specs like :8 apply to numbers, not strings")
-        let b = bw_begin(&g, x, "")
-        let r = bw_end(&g, x, b, "({{ vu_str_room(&" + target + ", (" + b.code + ").len); vu_str_put(&" + target + ", (" + b.code + ").data, (" + b.code + ").len); }})", "~void")
-        sl.push(r.code + ";")
-      else:
-        let fo = fmt_one(&g, x, part)
-        sl.push(fmt_cat(target, fo.code, fo.ty))
-    emit(&g, "{{ " + join(sl, " ") + " }}")
+    append_interp(&g, rhs, target)
     return true
   return false
+
+# s += "...{x}...": each piece put into s
+fn append_interp(var g: G, rhs: Node, target: Str):
+  var sl: [Str] = []
+  for part in rhs.kids:
+    if part.k == "text":
+      sl.push("vu_str_room(&" + target + ", {part.v.len}); vu_str_put(&" + target + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
+      continue
+    let x = part.kids[0]
+    if probe_type(&g, x) == "Str":
+      if part.name != "" or part.name2 != "" or part.op != "" or part.prec != -1:
+        err(g, x.line, "format specs like :8 apply to numbers, not strings")
+      let b = bw_begin(&g, x, "")
+      let r = bw_end(&g, x, b, "({{ vu_str_room(&" + target + ", (" + b.code + ").len); vu_str_put(&" + target + ", (" + b.code + ").data, (" + b.code + ").len); }})", "~void")
+      sl.push(r.code + ";")
+    else:
+      let fo = fmt_one(&g, x, part)
+      sl.push(fmt_cat(target, fo.code, fo.ty))
+  emit(&g, "{{ " + join(sl, " ") + " }}")
 
 fn has_orelse(e: Node) -> Bool:
   if e.k == "orelse": return true
