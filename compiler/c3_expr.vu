@@ -713,6 +713,25 @@ fn str_op(var g: G, e: Node) -> CT:
     if side >= 0 and probe_type(&g, e.kids[side]) == "Str":
       let b = vr_bw_begin(&g, e.kids[side], e.kids[1 - side])
       return bw_end(&g, e.kids[side], b, "vu_str_copy(&" + b.code + ")", "Str")
+  if e.op == "==" or e.op == "!=":
+    # s == "text": compared with the literal's bytes as constants (vu_str_eq_lit, inlined: the length,
+    # then one or two loads), without a Str for the literal
+    var li = -1
+    if e.kids[1].k == "str" and all_text(e.kids[1]): li = 1
+    elif e.kids[0].k == "str" and all_text(e.kids[0]) and probe_type(&g, e.kids[1]) == "Str": li = 0
+    if li >= 0:
+      let o = 1 - li
+      slice_view_ok(&g, e.kids[o], e)
+      var b = vr_bw_begin(&g, e.kids[o], e.kids[li])
+      if o == 0: vr_bw_check(&g, e.kids[0], &b)
+      if b.ty == "Str?":
+        let pair = (tn(b.ty) + " and Str") if o == 0 else ("Str and " + tn(b.ty))
+        err(g, e.line, "can't use '" + e.op + "' on " + pair + ": a Str? may be nil; give a default for nil in parentheses, (x else \"\"), or unwrap it first: if x = ...:")
+      if b.ty != "Str" and o == 1:
+        err(g, e.line, "can't use '" + e.op + "' on Str and " + tn(b.ty) + "; put values in a string with \"{{x}}\"")
+      let text = text_of(e.kids[li])
+      let neg = "!" if e.op == "!=" else ""
+      return bw_end(&g, e.kids[o], b, "(" + neg + "vu_str_eq_lit(&" + b.code + ", " + cstr(text) + ", {text.len}))", "Bool")
   if e.op != "+":
     slice_view_ok(&g, e.kids[0], e)
     slice_view_ok(&g, e.kids[1], e)
