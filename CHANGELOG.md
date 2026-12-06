@@ -8539,5 +8539,8 @@ Attack rounds:
    run_quick on map, each, copy, borrow and frozen: 105 passed. An ASan build of vgolint printed
    the same output with no reports. Nothing found.
 
-Not checked: the full gate (not run for this batch). Only the map-related targeted tests ran,
-not the whole targeted suite.
+The whole targeted suite (run_targeted.sh with the new compiler): 1,392 passed, 0 failed.
+Tried and dropped: finding the end of a `//` comment in vgolint's scanner with `find` instead of a
+byte loop (12.138 → 12.148 G, no gain).
+
+Not checked: the full gate (not run for this batch).
