@@ -1,0 +1,13 @@
+# attack: a range counter from a negative start computed from lets >= 0, and one stepping by 2 from 0 past the end, as string and list indexes
+# expect: panic index -1 out of bounds for a string of length 4
+fn main():
+  let s = "abcd"
+  let xs = [1, 2, 3, 4]
+  var t = 0
+  let a = 0
+  for i in 0..8 by 2:
+    t += xs[i] if i < 4 else 0
+  for i in (a - 1)..3:
+    t += xs[i] if i >= 0 else 0
+    t += int(s[i])
+  print("{t}")

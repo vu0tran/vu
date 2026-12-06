@@ -1,0 +1,120 @@
+# attack: s == "text" (compared with the literal's bytes as constants) for literals of 0 to 20 bytes, views and copies differing in the first, middle or last byte, the literal on the left, !=, escapes, NUL and UTF-8
+# expect: output 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 | 77 77 77 77 77 77 77 77 77 77 77 77 77 77 77 77 77 77 77 77 77 | 1 1 1 1 1 1 1
+fn cands(src: Str) -> [Str]:
+  var cs: [Str] = []
+  for m in 0..21:
+    cs.push(src[0..m] + "")
+    if m > 0:
+      var js: [Int] = [0]
+      if m / 2 != 0: js.push(m / 2)
+      if m - 1 != 0 and m - 1 != m / 2: js.push(m - 1)
+      for j in js: cs.push(src[0..j] + "Z" + src[j + 1..m])
+  return cs
+
+fn main():
+  let src = "abcdefghijklmnopqrstu" + "{args().len}"[0..0]
+  let cs = cands(src)
+  var eq: [Int] = []
+  var ne: [Int] = []
+  for i in 0..21:
+    eq.push(0)
+    ne.push(0)
+  for c in cs:
+    if c == "": eq[0] += 1
+    if "" != c: ne[0] += 1
+    if c == "a": eq[1] += 1
+    if "a" != c: ne[1] += 1
+    if c == "ab": eq[2] += 1
+    if "ab" != c: ne[2] += 1
+    if c == "abc": eq[3] += 1
+    if "abc" != c: ne[3] += 1
+    if c == "abcd": eq[4] += 1
+    if "abcd" != c: ne[4] += 1
+    if c == "abcde": eq[5] += 1
+    if "abcde" != c: ne[5] += 1
+    if c == "abcdef": eq[6] += 1
+    if "abcdef" != c: ne[6] += 1
+    if c == "abcdefg": eq[7] += 1
+    if "abcdefg" != c: ne[7] += 1
+    if c == "abcdefgh": eq[8] += 1
+    if "abcdefgh" != c: ne[8] += 1
+    if c == "abcdefghi": eq[9] += 1
+    if "abcdefghi" != c: ne[9] += 1
+    if c == "abcdefghij": eq[10] += 1
+    if "abcdefghij" != c: ne[10] += 1
+    if c == "abcdefghijk": eq[11] += 1
+    if "abcdefghijk" != c: ne[11] += 1
+    if c == "abcdefghijkl": eq[12] += 1
+    if "abcdefghijkl" != c: ne[12] += 1
+    if c == "abcdefghijklm": eq[13] += 1
+    if "abcdefghijklm" != c: ne[13] += 1
+    if c == "abcdefghijklmn": eq[14] += 1
+    if "abcdefghijklmn" != c: ne[14] += 1
+    if c == "abcdefghijklmno": eq[15] += 1
+    if "abcdefghijklmno" != c: ne[15] += 1
+    if c == "abcdefghijklmnop": eq[16] += 1
+    if "abcdefghijklmnop" != c: ne[16] += 1
+    if c == "abcdefghijklmnopq": eq[17] += 1
+    if "abcdefghijklmnopq" != c: ne[17] += 1
+    if c == "abcdefghijklmnopqr": eq[18] += 1
+    if "abcdefghijklmnopqr" != c: ne[18] += 1
+    if c == "abcdefghijklmnopqrs": eq[19] += 1
+    if "abcdefghijklmnopqrs" != c: ne[19] += 1
+    if c == "abcdefghijklmnopqrst": eq[20] += 1
+    if "abcdefghijklmnopqrst" != c: ne[20] += 1
+  # views: a slice of src compared without a copy
+  var views = 0
+  for m in 0..21:
+    let v = src[0..m]
+    if v == "": views += 1
+    if v == "a": views += 1
+    if v == "ab": views += 1
+    if v == "abc": views += 1
+    if v == "abcd": views += 1
+    if v == "abcde": views += 1
+    if v == "abcdef": views += 1
+    if v == "abcdefg": views += 1
+    if v == "abcdefgh": views += 1
+    if v == "abcdefghi": views += 1
+    if v == "abcdefghij": views += 1
+    if v == "abcdefghijk": views += 1
+    if v == "abcdefghijkl": views += 1
+    if v == "abcdefghijklm": views += 1
+    if v == "abcdefghijklmn": views += 1
+    if v == "abcdefghijklmno": views += 1
+    if v == "abcdefghijklmnop": views += 1
+    if v == "abcdefghijklmnopq": views += 1
+    if v == "abcdefghijklmnopqr": views += 1
+    if v == "abcdefghijklmnopqrs": views += 1
+    if v == "abcdefghijklmnopqrst": views += 1
+  if views != 21: print("views {views}")
+  let extra = ["a\nb", "\"q\"", "{{x}}", "\0z", "é", "日本語", "ab\0", "ab", "e", "日本", "\0"]
+  var sc: [Int] = []
+  sc.push(0)
+  for x in extra:
+    if x == "a\nb": sc[0] += 1
+  sc.push(0)
+  for x in extra:
+    if x == "\"q\"": sc[1] += 1
+  sc.push(0)
+  for x in extra:
+    if x == "{{x}}": sc[2] += 1
+  sc.push(0)
+  for x in extra:
+    if x == "\0z": sc[3] += 1
+  sc.push(0)
+  for x in extra:
+    if x == "é": sc[4] += 1
+  sc.push(0)
+  for x in extra:
+    if x == "日本語": sc[5] += 1
+  sc.push(0)
+  for x in extra:
+    if x == "ab\0": sc[6] += 1
+  var parts: [Str] = []
+  for x in eq: parts.push("{x}")
+  parts.push("|")
+  for x in ne: parts.push("{x}")
+  parts.push("|")
+  for x in sc: parts.push("{x}")
+  print(" ".join(parts))

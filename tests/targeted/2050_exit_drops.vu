@@ -1,0 +1,47 @@
+# attack: main's last drops are skipped for values holding only memory; other values still dropped
+# expect: output 3000 4950 15 9 true 7 done
+type T:
+  Leaf(v: Int)
+  Node(kids: [T])
+
+type Rec:
+  name: Str
+  tags: [Str]
+  sub: Rec2?
+
+type Rec2:
+  m: {Str: [Int]}
+
+fn tree(d: Int) -> T:
+  if d == 0: return Leaf(1)
+  return Node([tree(d - 1), tree(d - 1)])
+
+fn sum(t: T) -> Int:
+  match t:
+    Leaf(v): return v
+    Node(k):
+      var s = 0
+      for x in k: s += sum(x)
+      return s
+
+fn main():
+  var rows: [[Int]] = []
+  for i in 0..1000: rows.push([i, i + 1, i + 2])
+  var m: {Str: [Int]} = {}
+  for i in 0..100: m["k{i}"] = [i]
+  var tot = 0
+  for k, v in m: tot += v[0]
+  let t = tree(4)
+  var bits = [false] * 10
+  bits[3] = true
+  let r = Rec("x", ["a", "b"], Rec2({"q": [1, 2, 3, 4, 5, 6, 7, 8, 9]}))
+  var n9 = 0
+  if s = r.sub: n9 = s.m["q"].len
+  let ch: Chan[Int] = chan(4)
+  ch.send(7)
+  for i in 0..5:
+    if i == 3:
+      let got = ch.recv() else 0
+      var tmp = [got]
+      print("{rows.len * 3} {tot} {sum(t) - 1} {n9} {bits[3]} {tmp[0]} done")
+      return

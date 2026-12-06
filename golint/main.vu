@@ -461,9 +461,10 @@ fn rank_of(is: pkg.Issue) -> Int:
     if names[i] == is.linter: return 10000000 + i * 100000 + local
   return 90000000 + local
 
-fn worker(fs: Fs, os: Os, tm: Bool, own msrc: Shared[{Str: Str}], own dsrc: Memo[Str, tc.DepPkg], own dast: Memo[Str, tc.DepFile], own rxc: Memo[Str, rx.Rx], own specs: Shared[[Spec]], own conf: Shared[cfg.Cfg], own chg: Shared[proc.Changed], diff: Bool, own jobs: [Chan[Int]], own res: Chan[Res], own modroot: Str, own goroot: Str, own modcache: Str, gover: Int):
+fn worker(fs: Fs, os: Os, tm: Bool, own msrc: Shared[{Str: Str}], own dsrc: Memo[Str, tc.DepPkg], own dast: Memo[Str, tc.DepFile], own rxc: Memo[Str, rx.Rx], own specs: Shared[[Spec]], own conf: Shared[cfg.Cfg], own chg: Shared[proc.Changed], diff: Bool, own jobs: [Chan[Int]], own res: Chan[Res], own modroot: Str, own goroot: Str, own modcache: Str, gover: Int, own facts: SharedMap[Str, Int]):
   var kw = scan.keywords()
   var g = tc.new_prog(goroot, modcache)
+  g.facts = facts
   for ev in ["TMPDIR", "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]: g.env[ev] = os.env(ev)
   g.msrc = msrc
   g.dsrc = dsrc
@@ -557,9 +558,10 @@ fn dir_specs(fs: Fs, d: load.Dir, c: cfg.Cfg, modpath: Str, var kw: {Str: Int}, 
   if x_files.len > 0: out.push(Spec(d.path + "", x_files, ip + "_test"))
   return out
 
-fn dworker(fs: Fs, os: Os, tm: Bool, own dirs: Shared[[load.Dir]], own modpath: Str, own mf: Memo[Str, tc.Src], own dsrc: Memo[Str, tc.DepPkg], own dast: Memo[Str, tc.DepFile], own rxc: Memo[Str, rx.Rx], own conf: Shared[cfg.Cfg], own chg: Shared[proc.Changed], diff: Bool, own jobs: [Chan[Int]], own res: Chan[DRes], own keep: Chan[tc.Prog], own goroot: Str, own modcache: Str, gover: Int):
+fn dworker(fs: Fs, os: Os, tm: Bool, own dirs: Shared[[load.Dir]], own modpath: Str, own mf: Memo[Str, tc.Src], own dsrc: Memo[Str, tc.DepPkg], own dast: Memo[Str, tc.DepFile], own rxc: Memo[Str, rx.Rx], own conf: Shared[cfg.Cfg], own chg: Shared[proc.Changed], diff: Bool, own jobs: [Chan[Int]], own res: Chan[DRes], own keep: Chan[tc.Prog], own goroot: Str, own modcache: Str, gover: Int, own facts: SharedMap[Str, Int]):
   var kw = scan.keywords()
   var g = tc.new_prog(goroot, modcache)
+  g.facts = facts
   for ev in ["TMPDIR", "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]: g.env[ev] = os.env(ev)
   g.mfile = mf.share()
   g.dsrc = dsrc
@@ -607,7 +609,7 @@ fn dworker(fs: Fs, os: Os, tm: Bool, own dirs: Shared[[load.Dir]], own modpath: 
 # loader shares, and linting them; the results are then put in golist_order's order, from the
 # imports the workers report. (Run_lint reads every file and orders the packages first otherwise:
 # the cache keys need the sources.)
-fn stream_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, shc: Shared[cfg.Cfg], own dirs0: [load.Dir], modpath: Str, goroot: Str, modcache: Str, own ch: proc.Changed, diff: Bool, tm: Bool, t0: Float, mf: Memo[Str, tc.Src], dsrc: Memo[Str, tc.DepPkg], dast: Memo[Str, tc.DepFile], rxc: Memo[Str, rx.Rx], keep: Chan[tc.Prog], var results: [[proc.Iss]], var perrs: [Str], var tot: proc.Counts) throws:
+fn stream_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, shc: Shared[cfg.Cfg], own dirs0: [load.Dir], modpath: Str, goroot: Str, modcache: Str, own ch: proc.Changed, diff: Bool, tm: Bool, t0: Float, mf: Memo[Str, tc.Src], dsrc: Memo[Str, tc.DepPkg], dast: Memo[Str, tc.DepFile], rxc: Memo[Str, rx.Rx], keep: Chan[tc.Prog], facts: SharedMap[Str, Int], var results: [[proc.Iss]], var perrs: [Str], var tot: proc.Counts) throws:
   let c = shc.value
   # (folders in path order, handed out in regions of about the same number of files, the two
   # biggest of each first: see run_lint)
@@ -669,7 +671,7 @@ fn stream_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, shc: Shared[cfg.Cfg], own dirs
   for k in 0..jobs:
     var mine: [Chan[Int]] = []
     for q in 0..jobs: mine.push(chs[(k + q) % jobs].share())
-    spawn dworker(fs, os, tm, dirs, modpath + "", mf, dsrc, dast, rxc, shc, sch, diff, mine, rc, keep, goroot + "", modcache + "", gover)
+    spawn dworker(fs, os, tm, dirs, modpath + "", mf, dsrc, dast, rxc, shc, sch, diff, mine, rc, keep, goroot + "", modcache + "", gover, facts)
   var got: [DRes] = []
   for _ in 0..nd: got.push(DRes(-1, [], [], []))
   for _ in 0..nd:
@@ -735,7 +737,7 @@ fn spec_keys(fs: Fs, specs: [Spec], srcs: {Str: Str}, h: [Int], var kw: {Str: In
     var al: [Int] = []
     for f in specs[i].files:
       let src = srcs.get(f, "")
-      for ip in file_imports(src, &kw):
+      for ip in tc.file_imports(src, &kw):
         let j = byip.get(ip, -1)
         if j < 0 and rmods.len > 0:
           # (a local package outside the selected specs: its files, and those it imports)
@@ -823,7 +825,7 @@ fn ext_hash(fs: Fs, ip: Str, rmods: [Str], rdirs: [Str], var memo: {Str: Str}, v
     let src = fs.read(dir + "/" + nm) else ""
     hash_feed(&hx, nm)
     hash_feed(&hx, src)
-    for dep in file_imports(src, &kw):
+    for dep in tc.file_imports(src, &kw):
       let d = ext_hash(fs, dep, rmods, rdirs, &memo, &kw)
       if d != "": hash_feed(&hx, d)
   let r = hex8(hx[0]) + hex8(hx[1])
@@ -948,32 +950,6 @@ fn package_name(src: Str, var kw: {Str: Int}) -> Str:
   swap(&scn.kw, &kw)
   return name
 
-# The import paths a file imports, read with the scanner.
-fn file_imports(src: Str, var kw: {Str: Int}) -> [Str]:
-  var k2: {Str: Int} = {}
-  swap(&k2, &kw)
-  var scn = scan.scanner(src + "", k2)
-  var out: [Str] = []
-  scan.next(&scn)
-  while scn.tok != scan.K_IMPORT and scn.tok != scan.T_EOF:
-    if scn.tok == scan.T_IDENT or scn.tok == scan.K_PACKAGE or scn.tok == scan.T_SEMI: scan.next(&scn)
-    else: break
-  while scn.tok == scan.K_IMPORT:
-    scan.next(&scn)
-    if scn.tok == scan.T_LPAREN:
-      scan.next(&scn)
-      while scn.tok != scan.T_RPAREN and scn.tok != scan.T_EOF:
-        if scn.tok == scan.T_STRING: out.push(scn.src[scn.ts + 1..scn.te - 1])
-        scan.next(&scn)
-      scan.next(&scn)
-    else:
-      while scn.tok != scan.T_STRING and scn.tok != scan.T_SEMI and scn.tok != scan.T_EOF: scan.next(&scn)
-      if scn.tok == scan.T_STRING: out.push(scn.src[scn.ts + 1..scn.te - 1])
-      scan.next(&scn)
-    while scn.tok == scan.T_SEMI: scan.next(&scn)
-  swap(&scn.kw, &kw)
-  return out
-
 fn gl_visit(i: Int, specs: [Spec], imps: [[Int]], var seen: [Bool], var out: [Int]):
   if seen[i]: return
   seen[i] = true
@@ -993,7 +969,7 @@ fn golist_order(fs: Fs, own specs: [Spec], var kw: {Str: Int}, srcs: {Str: Str})
       var src = ""
       if f in srcs: src = srcs[f] + ""
       else: src = fs.read(f) else continue
-      for ip in file_imports(src, &kw):
+      for ip in tc.file_imports(src, &kw):
         if not (ip in ds): ds.push(ip)
     ds.sort()
     deps.push(ds)
@@ -1014,7 +990,7 @@ fn spec_deps(fs: Fs, sp: Spec, var kw: {Str: Int}, mf: Memo[Str, tc.Src]) -> [St
     if f.endswith("_test.go"): continue
     let sv = mf.get(f, fn(p) => tc.read_src(fs, p))
     if not sv.value.ok: continue
-    for ip in file_imports(sv.value.text, &kw):
+    for ip in tc.file_imports(sv.value.text, &kw):
       if not (ip in ds): ds.push(ip)
   ds.sort()
   return ds
@@ -1649,8 +1625,9 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   let dast: Memo[Str, tc.DepFile] = memo()
   let rxc: Memo[Str, rx.Rx] = memo()
   let keep: Chan[tc.Prog] = chan(1024)
+  let facts: SharedMap[Str, Int] = shared_map()
   if stream and strict: require_compiled(compiled)?
-  if stream: stream_lint(fs, os, ffi, o, shc, dirs, modpath, goroot, modcache, ch, diff, tm, t0, mf, dsrc, dast, rxc, keep, &results, &perrs, &tot)?
+  if stream: stream_lint(fs, os, ffi, o, shc, dirs, modpath, goroot, modcache, ch, diff, tm, t0, mf, dsrc, dast, rxc, keep, facts, &results, &perrs, &tot)?
   else:
     var specs: [Spec] = []
     var srcs: {Str: Str} = {}
@@ -1849,7 +1826,7 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
       for k in 0..jobs:
         var mine: [Chan[Int]] = []
         for q in 0..jobs: mine.push(chs[(k + q) % jobs].share())
-        spawn worker(fs, os, tm, msrc, dsrc, dast, rxc, shared, shc, sch, diff, mine, rc, ".", goroot + "", modcache + "", gover)
+        spawn worker(fs, os, tm, msrc, dsrc, dast, rxc, shared, shc, sch, diff, mine, rc, ".", goroot + "", modcache + "", gover, facts)
       for k in 0..np:
         var r = rc.recv()?
         let si = pending[r.idx]

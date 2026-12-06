@@ -1,0 +1,30 @@
+# attack: narrow [Int]s changed by out-of-line calls on a copy of their header (push growing past capacity, widening by a push and by a store, narrowing past 2^20 elements, [v] * n): every change kept, in a loop with pops
+# expect: output 1048580 70000000001 -3 4194311 4194310 2199023255550 1048576
+fn main():
+  var st: [Int] = []
+  var slots = [0] * 8
+  var acc = 0
+  for i in 0..1048580:
+    st.push(i % 100)
+  var n = st.len
+  # a push and a store that need 8 bytes, then pops
+  st.push(70000000000)
+  slots[3] = 70000000001
+  st[0] = -3
+  let big = st.pop()
+  acc += big
+  var s2: [Int] = []
+  for k in 0..4194311:
+    s2.push(k % 3)
+    if k % 1000 == 999:
+      let a = s2.pop()
+      let b = s2.pop()
+      s2.push(a + b)
+      s2.push(0)
+  var t = 0
+  for x in s2: t += x
+  var reps = [2] * 1048576
+  reps[5] = 1099511627775
+  var r = 0
+  for x in reps: r += x
+  print("{n} {slots[3]} {st[0]} {s2.len} {t} {r - 2 * 1048575 + 2 * 1048575 + 1099511627775 - 1048576 * 2 + 2} {reps.len}")

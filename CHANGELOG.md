@@ -8285,3 +8285,196 @@ values read from other lists; calc's time is mostly allocating its tree nodes. A
 4. Row proofs: rows shorter than the first, a row replaced or pushed to inside the loop, a row
    index that moves in the inner loop, a row chosen by a field, a row index past the end (2007-2010;
    the panics match the compiler before the change). Nothing found. The full gate was not run.
+
+## vgolint, vjq and json profiled again (branch r2v)
+
+Profiled after the previous speed rounds (lent strings, nilness facts per package, byte scans
+through field chains and the rest). What was left, with the general fixes first:
+
+- **Pushes onto a list in a field** (`t.k.push(e)`, `t.a.b.push(e)`) in a counted loop are made
+  room for once and stored in place, as pushes onto a list variable already were, when the loop
+  names the struct nowhere else (nothing else in it can reach the list). Lists in a `for var`
+  element or a map value are left as written.
+- **Copy loops grow their list by doubling.** `for i in a..b: out.push(src[i])`, turned into one
+  memmove, made room for exactly b - a more elements: a copy loop run again and again onto one list
+  (a few elements each time) copied the whole list each time. A loop copying 7 elements 200,000
+  times: 132 M → 43 M instructions.
+- `s += t[a..b]` copies a short slice with two overlapping loads instead of calling memmove (json
+  3.086 → 3.063 G, median of 7).
+- vgolint: the workers share the facts `ssa.body_fact` works out from the bodies of the module's
+  own functions (does it return, is it pure), in a SharedMap keyed by the function's full name. Each
+  worker had worked out, and type-checked bodies for, every one it needed: 18.8 G with 10 workers
+  against 13.4 G with one, most of the difference in `depbody.package_body`. An answer depends only
+  on the function (its package's functions are worked out afresh for each answer, and the packages
+  it calls can't call back: Go has no import cycles), so whichever worker shares it first, it's the
+  one any other would have found; one that read an answer still being worked out (which those rules
+  rule out) stays with its worker. `ast.append` copies a file's tree a column at a time, each column
+  a memmove or a fused push. Computing every fact of a package once its bodies are checked (to save
+  other workers checking them) measured worse (17.9-18.0 G) and was dropped.
+- vjq: `type` gives one of six strings made before the first input, not a new string each call
+  (`numbers` is `select(type == "number")`): vjq_big 5.38 → 4.90 G. A string with escapes is checked
+  for bad UTF-8 only when a raw byte of 128 or more follows its first escape (escapes only make valid
+  sequences, and the bytes before were checked by the scan): 5.57 → 5.37 G. `fed_lines` counts the
+  whole lines of a file in one loop: 4.89 → 4.82 G. Copying the runs between escapes in one move,
+  and skipping indentation 16 bytes at a time, measured worse on these short runs and were dropped.
+
+Measured against 7d298ae3 (instructions retired, median of 5, Apple M1 Max, every output's md5 the
+same): vgolint 18.72 → 16.65 G (-11%), vjq_big 5.58 → 4.83 G (-13.5%), vjq 2.04 → 1.97 G (-3%),
+json 3.05 → 3.06 G in the suite's run (3.086 → 3.063 G interleaved, median of 7), vuc check 2.64 →
+2.60 G, vuc building C 2.95 → 2.92 G, vlint 2.14 → 2.06 G (it varies by about that between runs), the
+benchmarks unchanged. vgolint with one worker: 13.39 → about 13.1 G.
+
+Attack rounds:
+1. Field pushes and copy loops: values, empty and backwards ranges, a var parameter, nested fields,
+   a list that already had room, a copy loop run 200,000 times onto a field and onto a variable, a
+   list copied onto itself, an element that panics midway (2150-2152). Nothing found.
+2. Elements that are structs, Bools (also with `VU_BITS=1`), Bytes and Floats, a let before the
+   push, a recursive struct's field, loops that name the struct elsewhere, `for var` elements, map
+   values, a fused push in a par loop's body, a range too long to make room for (2153, 2154).
+   Nothing found; two mistakes were mine (`by` is a keyword, a hand-computed sum).
+3. vgolint's shared facts: the same output (md5) on x/tools with 1, 3, 7 and 10 workers and
+   `--default=all`, and through the result cache, before and after; repeated runs give the same
+   output. vjq: jq's own tests (721 of 721), `-c .` on the 65 MB document, 3,000 strings mixing
+   escapes, surrogates and bad UTF-8, `type` as keys, under `--seq`, `--stream`, `--run-tests` and
+   `inputs`, and line numbers over several files, long lines, CRLF and standard input, all the same
+   as before. Nothing found.
+
+Found and not fixed: vgolint's output depends on how many workers run on x/tools (a govet
+ifaceassert report in go/callgraph/cha/cha.go:63 appears with `-j 3`, not with 10), in the
+compiler before these changes as after. The full targeted suite passed (1367); the full gate was
+not run.
+
+**vgolint: packages compiled again for an external test (2026-12-06).** The worker-count dependence
+above was in vgolint, not the compiler. When an external test package `x_test` imports a package `p`
+that imports `x`, go test compiles `p` again against `x` with its in-package test files
+(`p [x.test]`). vgolint gave `x` that variant (`load_pkg`'s `x [test]`) but kept one `p` per worker
+for every target: a worker that linted `ssa_test` and then `cha` gave `cha` the `ssautil` bound to
+`ssa [test]`, so `ssa.Instruction`'s `Block() *BasicBlock` (from `b.Instrs`) and
+`ssa.CallInstruction`'s (from the plain `ssa`) named two different `BasicBlock`s, and ifaceassert
+reported an impossible assertion (the other direction, a `p` loaded for a plain target reused by
+`x_test`, was wrong the same way). Now, in an external test's run, a module package that imports the
+tested one (directly or not, by its non-test files, read with the scanner once per worker) gets its
+own key, `p [x.test]`, as go test's. The finding was wrong: `CallInstruction` embeds `Instruction`,
+and `go vet -ifaceassert ./go/callgraph/cha/` is clean. On x/tools (`--no-cache --no-config
+--default=standard`, `VGOLINT_DEP_CACHE=0`): `-j 1, 2, 3, 4, 7, 10`, and `-j 3` through a cold and a
+warm result cache, give the same output (115 issues; `-j 1, 3, 4` had given 116 before, `-j 2, 7, 10`
+115). Instructions retired (median of 3, interleaved, `/usr/bin/time -l`): -j 1 12.79 → 13.07 G (+2.2%:
+the packages importing a tested one are checked again for its external test, as go test compiles
+them again), -j 3 14.38 → 14.42 G, -j 10 16.52 → 16.77 G. `golint/tools/variants.sh VGOLINT` lints a
+module of both directions (`tools/variants/`, which `go vet` passes) with -j 1 to 4 and fails on any
+finding: the old vgolint fails with -j 1 (two findings), and so did a first version of the fix that
+reused a `p` already loaded under its plain key. The full gate was not run.
+
+## Ordinary programs, round 2: index checks, list headers, exit, lent fields (bench/workloads)
+
+Profiling the nine workloads again found these, all general:
+
+- Indexes known never negative get one signed comparison (`vu_atn`, `vu_str_atn`) instead of the
+  unsigned one. They cost the same, but the C compiler drops the signed one under a test of the same
+  index (`if l >= h.len: break`, `l + 1 < h.len and h[l + 1] ...`), which it can't do for the unsigned
+  one. An index counts when it is built from literals, `.len`, and Int locals bound only by `let`
+  and range loops (and assigned only such values) with `+ * / | ^ % >> & max min`; parameters,
+  consts, names changed through `&` or as a method's receiver, and names bound any other way don't.
+  `.len` doesn't count in a program where some struct or enum (generic ones included) has a field
+  named `len`. `vu check` skips the analysis.
+- A narrow `[Int]`'s out-of-line changes (growing, widening, narrowing past 2^20 elements,
+  `[v] * n`) work on a copy of its header, so the C compiler keeps a local list's length and buffer
+  in registers in the loop around them instead of reloading them after every call.
+- Main's last drops are left out of release builds for values that hold only memory (strings,
+  lists, maps, structs and enums of those): the process exits next. Sanitizer and `--malloc` builds
+  keep them, so leak checks still see every free.
+- A struct literal made only to be lent to a call (`csv_line(Sale(i, regions[r], ...))`) lends its
+  Str fields' bytes from the variables they're read from instead of copying them, when the callee is
+  a Vu function with no `var` or `own` parameters and the arguments contain no `&`, call, closure or
+  method call that could change or free what's lent.
+- A call of `main` is now an error: its C (`fn_main()`) never compiled.
+
+Measured against 7d298ae3 (instructions retired, median of 3, Apple M1 Max; every output's md5 the
+same): graph 2.366 → 1.960 G (-17%), vm 1.741 → 1.542 G (-11%), csvroll 3.533 → 3.487 G (-1.3%),
+sortrecs 2.991 → 2.970 G (-0.7%); calc 5.02-5.19 G both before and after (it runs on threads, and
+varies by 3% from run to run), lru 3.99 → 4.00 G, hof 4.26 → 4.25 G, wordfreq 2.61 G, life 1.900 →
+1.919 G. The life difference doesn't come from the C: the C of every commit in the round, compiled
+the same way, measures 1.922-1.924 G. The benchmark suite: vgolint 18.63 → 18.44 G, bt 1.526 →
+1.515 G, vuc check 2.639 → 2.647 G, vuc building C 2.965 → 3.005 G (+1.3%: it does the analyses
+above), the rest within 0.3%. Attack rounds:
+1. Exit drops: values made in nested scopes and loops, main returning from a match arm, a while
+   and nested blocks, with channels, a Shared value and an own closure in scope (2050, 2052). Found a bug older than the change: a call of `main` made C that
+   didn't compile; it's rejected now (2051). Round 2 found nothing.
+2. Never-negative indexes: a match binder, a const named like a local, a closure parameter, `&`,
+   a method's receiver and `-=`, a range counting down from a negative start, a struct field named
+   `len`, an index one past the end, swap with an index from `find`, and a heap and a scan checked
+   against Python (2053-2061). Nothing found in two rounds. A third round, after the analysis was made
+   cheaper, found a bug in this round's own change: a generic struct's field named `len`, first used
+   in a function generated after another one, didn't count, so an index made from it lost its
+   `i < 0` check and could read before the list (2065). Fixed; the panic matches the compiler before
+   the change.
+3. List headers: pushes past capacity, widening by a push and by a store, narrowing past 2^20
+   elements, `[v] * n`, all in loops with pops (2062). Nothing found.
+4. Lent fields: the callee copying the fields, returning one, keeping one in a list, a map, a struct
+   it returns, a closure or an optional, growing a copy, with the strings lent then replaced so the
+   sanitizers would see a freed one read (2063 and a scratch program); and literals that must keep
+   copying: an `own` parameter, `&` or a method call in another argument, a nested literal, writing
+   through a `Shared` value's `.unique` (rejected: it needs a `var` parameter) (2064). Nothing found
+   in two rounds. My own mistakes in tests (not findings): `by` used as a name, a closure written
+   with `:`, a borrowed struct returned without copying, a hand-computed expected value. The full gate
+   was not run.
+
+## A faster compiler: literal compares, the parser's tokens, lean check and debug builds
+
+Profiling `vuc check vuc.vu` and `vuc build vuc.vu --debug --emit-c` (xctrace, and a call counter
+built with `-finstrument-functions`) found these:
+
+- `s == "text"` and `s != "text"`, with the literal on either side, compare the string's length and
+  then its bytes against the literal's bytes as constants (`vu_str_eq_lit`, inlined: one or two
+  loads up to 16 bytes, memcmp past that). No Str is made for the literal. This applies to every
+  program; the compiler's own source has thousands of these compares on token kinds and node kinds.
+- The parser no longer copies a token it only skips, or one where it only reads the line or the
+  text (`skip`, `take_line`, `take_v`, `expect`, `expect_v`).
+- Lean builds: `vu check` (without `--checks`), debug builds and plain `vu run` skip the analyses
+  that only optimizations read: thread_scan, the `*_prepare` passes, field ranges, autopar facts,
+  from_json views, element facts, hash caches, tree sums, bits, narrow lists and regions. Release
+  builds (and `--profile`) run them all, and their C is the same, byte for byte. A debug build's
+  C is about 5% smaller (no specialized copies).
+- Finding a Str's last use in a block (where a copy can become a move) follows only the names that
+  can be in the block's scope, plus the compiler's own `$` names. It used to count every name
+  mentioned anywhere in the block, including field and function names.
+
+Measured against 7d298ae3 (instructions retired, median of 3 to 5 runs, Apple M1 Max; every
+output's md5 the same): vuc check 2.600 → 2.161 G (-17%), vuc building C (debug) 2.932 → 2.459 G
+(-16%). Step by step, for check and building C: literal compares 2.60 → 2.46 and 2.93 → 2.79; the
+parser 2.46 and 2.79 (2.477 → 2.460 for check); lean builds 2.46 → 2.18 and 2.79 → 2.49; last use
+2.18 → 2.16 and 2.49 → 2.46. The rest of the suite: vjq 2.038 → 1.998 G, json, bt, nbody, fannkuch,
+nsieve, mandel, spectral, render and vjq_big within 0.5%. vlint (2.08 → 1.98) and vgolint
+(18.58 → 18.73) run on several threads, and their counts move about 10% between runs, so they show
+nothing either way. Attack rounds:
+1. Literal compares: literals of 0 to 20 bytes (every size class of the loads), copies and views
+   changed at the first, middle and last byte, the literal on the left, `!=`, escapes, a zero byte
+   and UTF-8 (2100); call results, interpolations, pops, chars, slices, concatenations and map
+   values, with side effects counted (2101). run_quick on str, match, eq, cmp and text: 158 passed.
+   Nothing found.
+2. The parser: run_selfhost.sh unchanged (only the two known macOS failures); the C of vuc.vu the
+   same. Nothing found.
+3. Lean builds: `vu check` gave the same output and exit code with the old and new compilers on
+   1,367 targeted programs, and every output test run with `vu run` (a lean debug build) printed
+   what it expects. The release C of every targeted test, example, module program and tool
+   (vlint, vgolint, vjq, vuc) is the same as before. A debug-built vuc checks vuc.vu. Nothing found.
+4. Last use: the first version changed the release C of 8 programs (1666-1668, 487-489, 501, 758):
+   the compiler's own `$t` names (a hoisted `?`), which are declared while the block is generated,
+   weren't followed, so a move became a copy. Fixed by following every `$` name. After that, release
+   and debug C were the same as before for all 1,446 programs, check output the same on 1,367, and
+   there is a new test of last uses in nested blocks, loops, hoisted `?` and `own` arguments (2102).
+   run_quick on move, last, str, own, hoist and try: 296 passed. run_debug.py passed; run_cli.sh
+   passed except the known macOS `--static` failure. Nothing more found.
+
+Not checked: the full gate (not run for this batch). A `--profile` build of vuc hung once (99% CPU)
+on its eighth `check` run in a loop. That build was only for profiling, and the hang wasn't
+investigated or reproduced.
+
+**Literal compares inlined only when optimizing.** Merging the round showed the compiler's debug build
+(`vuc build vuc.vu --debug`) taking 8.8 s instead of 6.6 s, with fewer instructions in vuc itself and
+7% less C: `vu_str_eq_lit` (s == "text"), `vu_copy_small` and `vu_str_cat_slice` were
+`always_inline`, and at -O0, where nothing folds, clang pasted 6330 copies of the literal compare's
+body and their debug information into vuc's C. They are now forced inline only under `__OPTIMIZE__`
+(VU_AINL); the older always_inline helpers (checked arithmetic, narrow lists) are unchanged. The debug
+build: 5.9 s (main before this batch: 7.1 s); instructions retired in release builds unchanged on every
+workload.

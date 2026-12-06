@@ -68,6 +68,15 @@ extern char **environ;
 #define VU_FN static
 #define VU_FNI static inline
 #endif
+/* VU_AINL: small helpers whose arguments are mostly constants at the call (s == "text", short copies),
+   inlined so the C compiler folds them. Only when optimizing: at -O0 (quick and debug builds) nothing
+   folds, and forcing 6000 copies of the body (and their debug information) into the compiler's own C
+   made its debug build's C compile 32% slower. */
+#if defined(__OPTIMIZE__)
+#define VU_AINL inline __attribute__((always_inline))
+#else
+#define VU_AINL inline
+#endif
 VU_G int vu_argc;
 VU_G char **vu_argv;
 /* VU_TL: the per-thread state that every allocation, free and nested drop touches (the free lists,
@@ -960,6 +969,21 @@ static void *vu_malloc(size_t n) { void *p = malloc(n); if (!p) vu_oom(); return
 #define VU_POISON(p, n) ((void)0)
 #define VU_UNPOISON(p, n) ((void)0)
 #endif
+/* The drops of main's locals that hold only memory, as main ends (exit_drop in the compiler): the
+   process exits next and its memory goes back with it, so they're skipped; kept in sanitizer and
+   --malloc builds (LeakSanitizer would report what they free). */
+#if defined(VU_MALLOC) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define VU_EXIT_FREES 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define VU_EXIT_FREES 1
+#endif
+#endif
+#ifdef VU_EXIT_FREES
+#define VU_EXIT_DROP(...) __VA_ARGS__
+#else
+#define VU_EXIT_DROP(...)
+#endif
 /* Each thread carves tree nodes from its own blocks and keeps its own free lists, so no locking is needed. */
 typedef struct {
     char *cur, *end;
@@ -1384,7 +1408,7 @@ static void vu_str_reserve_n(vu_str *s, int64_t n, int line) {
 /* n bytes from p to d, a short run without a call: two overlapping loads and stores (every load
    before its store). Most appends to a string are a few bytes (a word, a number, a separator), where
    a call of memcpy costs more than the copy. */
-static inline __attribute__((always_inline)) void vu_copy_small(uint8_t *d, const uint8_t *p, int64_t len) {
+static VU_AINL void vu_copy_small(uint8_t *d, const uint8_t *p, int64_t len) {
     size_t n = (size_t)len;
     if (n <= 16) {
         if (n >= 8) {
@@ -1542,7 +1566,28 @@ static inline uint64_t vu_str_head8(const vu_str *s, int64_t n) {
     v = __builtin_bswap64(v);
     return n >= 8 ? v : v & ~(UINT64_MAX >> (8 * n));
 }
-/* Short strings (up to 8 bytes, in buffers of 8 or more) compare as one number each, without memcmp. */
+/* s == "text": n and the bytes at q are constants, so once inlined this is the length test and one or
+   two loads of s compared with numbers the C compiler works out (memcmp for literals over 16 bytes). */
+static VU_AINL bool vu_str_eq_lit(const vu_str *a, const char *lit, int64_t n) {
+    if (a->len != n) return false;
+    const uint8_t *p = a->data, *q = (const uint8_t *)lit;
+    if (n == 0) return true;
+    if (n > 16) return memcmp(p, q, (size_t)n) == 0;
+    if (n >= 8) {
+        uint64_t x0, y0, x1, y1;
+        memcpy(&x0, p, 8); memcpy(&y0, q, 8); memcpy(&x1, p + n - 8, 8); memcpy(&y1, q + n - 8, 8);
+        return ((x0 ^ y0) | (x1 ^ y1)) == 0;
+    }
+    if (n >= 4) {
+        uint32_t x0, y0, x1, y1;
+        memcpy(&x0, p, 4); memcpy(&y0, q, 4); memcpy(&x1, p + n - 4, 4); memcpy(&y1, q + n - 4, 4);
+        return ((x0 ^ y0) | (x1 ^ y1)) == 0;
+    }
+    if (n == 1) return p[0] == q[0];
+    uint16_t x, y;
+    memcpy(&x, p + n - 2, 2); memcpy(&y, q + n - 2, 2);
+    return p[0] == q[0] && x == y;
+}
 /* Strings up to 16 bytes compare with two overlapping loads each, without memcmp. */
 static inline bool vu_str_eq(const vu_str *a, const vu_str *b) {
     int64_t n = a->len;
@@ -1646,6 +1691,12 @@ static inline uint8_t vu_str_at(const vu_str *s, int64_t i, int line) {
     /* Two signed comparisons rather than one unsigned: a loop condition like i < s.len then
        removes the second, leaving only i < 0. */
     if (__builtin_expect(i < 0 || i >= s->len, 0))
+        vu_fail(line, "index %lld out of bounds for a string of length %lld", (long long)i, (long long)s->len);
+    return s->data[i];
+}
+/* s[i] where the compiler knows i is never negative (nn_names): the one comparison left */
+static inline uint8_t vu_str_atn(const vu_str *s, int64_t i, int line) {
+    if (__builtin_expect(i >= s->len, 0))
         vu_fail(line, "index %lld out of bounds for a string of length %lld", (long long)i, (long long)s->len);
     return s->data[i];
 }
@@ -1756,12 +1807,14 @@ static inline vu_str vu_str_slice_view(const vu_str *s, int64_t a, int64_t b, in
 }
 /* s += t[a..b] in one copy, with no temporary string. When t is s itself, growing s moves its bytes,
    so the source is addressed by offset after growing. */
-static void vu_str_cat_slice(vu_str *s, const vu_str *t, int64_t a, int64_t b, int line) {
+static VU_AINL void vu_str_cat_slice(vu_str *s, const vu_str *t, int64_t a, int64_t b, int line) {
     if (a < 0 || b < a || b > t->len)
         vu_fail(line, "slice %lld..%lld out of bounds for a string of length %lld", (long long)a, (long long)b, (long long)t->len);
     int64_t n = b - a;
     vu_str_reserve(s, n);
-    if (n) memmove(s->data + s->len, t->data + a, (size_t)n);
+    /* (the source ends at or before t's end, and when t is s that is where the copy starts, so the
+       two never overlap; most slices appended are short: no call of memcpy for those) */
+    vu_copy_small(s->data + s->len, t->data + a, n);
     s->len += n;
 }
 static void vu_write(const uint8_t *p, int64_t n) { if (n) vu_out(p, (size_t)n, false); }
@@ -2576,8 +2629,14 @@ __attribute__((noinline)) static unsigned vu_nl_widen(vu_nl *l, unsigned w, unsi
     }
     return to >= 3 ? 4 : to;
 }
+/* The calls out of line below that change a list's header get a copy of it, put back after: the
+   list's own address is then never passed out of the function using it (the fast paths are inlined),
+   so the C compiler can keep its length, buffer and capacity in registers, and knows its element
+   stores don't change them. A stack machine's pushes and pops on a local [Int]: 11% fewer
+   instructions (bench/workloads/vm.vu). */
+#define VU_NL_OUT(l, call) ({ vu_nl vu_lc_ = *(l); unsigned vu_lr_ = call; *(l) = vu_lc_; vu_lr_; })
 static inline unsigned vu_nset_u(vu_nl *l, unsigned w, int64_t i, int64_t v) {
-    if (__builtin_expect(!vu_nfits(v, w), 0)) w = vu_nl_widen(l, w, vu_nl_need(v));
+    if (__builtin_expect(!vu_nfits(v, w), 0)) w = VU_NL_OUT(l, vu_nl_widen(&vu_lc_, w, vu_nl_need(v)));
     vu_nput(l->p, w, i, v);
     return w;
 }
@@ -2630,7 +2689,7 @@ static inline __attribute__((always_inline)) unsigned vu_npush(vu_nl *l, unsigne
         vu_nput(l->p, w, l->len++, v);
         return w;
     }
-    return vu_npush_slow(l, w, v);
+    return VU_NL_OUT(l, vu_npush_slow(&vu_lc_, w, v));
 }
 /* In a loop's copy that guesses width k for a list it changes (nl_versions, k a constant there): k's
    way while the list still has width k (one test, which a widening store or push makes fail for the
@@ -2652,7 +2711,7 @@ static inline __attribute__((always_inline)) unsigned vu_nsetk(vu_nl *l, unsigne
 }
 static inline __attribute__((always_inline)) unsigned vu_npushk(vu_nl *l, unsigned w, unsigned k, int64_t v) {
     if (__builtin_expect(w == k && l->len < l->cap && vu_nfits(v, k), 1)) { vu_nput(l->p, k, l->len++, v); return k; }
-    return vu_npush_slow(l, w, v);
+    return VU_NL_OUT(l, vu_npush_slow(&vu_lc_, w, v));
 }
 /* In a loop's copy for 8-byte elements (nl_versions): a push as a list's, never narrowing; the list is
    looked at after the loop (vu_nl_settle). */
@@ -2663,7 +2722,7 @@ __attribute__((noinline)) static void vu_nl_grow_w(vu_nl *l) {
     l->cap = c;
 }
 static inline __attribute__((always_inline)) void vu_npush_w(vu_nl *l, int64_t v) {
-    if (__builtin_expect(l->len == l->cap, 0)) vu_nl_grow_w(l);
+    if (__builtin_expect(l->len == l->cap, 0)) (void)VU_NL_OUT(l, (vu_nl_grow_w(&vu_lc_), 0u));
     ((int64_t *)l->p)[l->len++] = v;
 }
 /* A list at 8 bytes that has VU_NL_MIN elements, looked at once: narrowed if every value allows it,
@@ -2686,10 +2745,12 @@ __attribute__((noinline)) static unsigned vu_nl_look(vu_nl *l) {
     return nw;
 }
 static inline unsigned vu_nl_settle(vu_nl *l, unsigned w) {
-    return w == 3 && l->len >= VU_NL_MIN ? vu_nl_look(l) : w;
+    return w == 3 && l->len >= VU_NL_MIN ? VU_NL_OUT(l, vu_nl_look(&vu_lc_)) : w;
 }
 /* [v] * n: as narrow as v allows when n is at least VU_NL_MIN (the checks and messages are a list's). */
-static unsigned vu_nrep(vu_nl *l, int64_t v, int64_t n, int line) {
+static unsigned vu_nrep_(vu_nl *l, int64_t v, int64_t n, int line);
+static inline unsigned vu_nrep(vu_nl *l, int64_t v, int64_t n, int line) { return VU_NL_OUT(l, vu_nrep_(&vu_lc_, v, n, line)); }
+static unsigned vu_nrep_(vu_nl *l, int64_t v, int64_t n, int line) {
     l->p = NULL;
     l->len = l->cap = 0;
     if (n <= 0) return 3;

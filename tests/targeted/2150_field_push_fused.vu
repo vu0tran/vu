@@ -1,0 +1,52 @@
+# attack: pushes onto a list in a field (t.k.push, t.in.xs.push) in a counted loop, made room for once: values, empty and backwards ranges, a var parameter, nested fields, an element read from another field
+# expect: output 4000 5000 1542500 | 0 0 | 3 7,8,9, | 6 21 | 1,2,3,1,2,3,
+type In:
+  xs: [Int]
+  fs: [Float]
+
+type T:
+  k: [Int]
+  pos: [Int]
+  inner: In
+  name: Str
+
+fn add(var t: T, src: [Int], base: Int):
+  for i in 1..src.len: t.k.push(src[i] + base if src[i] > 2 else src[i])
+  for i in 0..src.len: t.pos.push(src[i] * 2)
+
+fn show(xs: [Int]) -> Str:
+  var r = ""
+  for x in xs: r += "{x},"
+  return r
+
+fn main():
+  var t = T([], [], In([], []), "x")
+  let src = [1, 2, 3, 4, 5]
+  for r in 0..1000: add(&t, src, r)
+  var s = 0
+  for x in t.k: s += x
+  for x in t.pos: s += x
+  var line = "{t.k.len} {t.pos.len} {s}"
+  # empty and backwards ranges push nothing
+  var e = T([], [], In([], []), "")
+  let a = 5
+  let b = 2
+  for i in a..b: e.k.push(i)
+  for i in 3..3: e.pos.push(i)
+  line += " | {e.k.len} {e.pos.len}"
+  # nested field, starting from a list that already has room
+  e.inner.xs.reserve(10)
+  for i in 7..10: e.inner.xs.push(i)
+  line += " | {e.inner.xs.len} {show(e.inner.xs)}"
+  # the element computed from another list of the same struct's sibling (read before the loop)
+  let ys = [1, 2, 3, 4, 5, 6]
+  for i in 0..ys.len: e.inner.fs.push(float(ys[i]))
+  var fsum = 0.0
+  for f in e.inner.fs: fsum += f
+  line += " | {e.inner.fs.len} {int(fsum)}"
+  # a list in a field grown by a loop run many times (room doubling, not exact)
+  var w = In([], [])
+  for _ in 0..2:
+    for i in 1..4: w.xs.push(i)
+  line += " | {show(w.xs)}"
+  print(line)

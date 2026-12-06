@@ -1242,16 +1242,16 @@ fn parse_string(var st: St, key: Bool) -> V:
       i += n
   # slow path: decode into a fresh span at the end of b
   let out = st.b.len
-  var j = start
-  while j < i:
-    st.b.push(st.b[j])
-    j += 1
+  for j in start..i: st.b.push(st.b[j])
+  # (what's decoded is valid UTF-8, as the scan above found the bytes before i and escapes make only
+  # valid sequences, unless a raw byte of 128 or more came after: only then is it checked)
+  var raw_hi = false
   while i < e:
     let c = st.b[i]
     if c == '"':
       st.pp = i + 1
       var n = st.b.len - out
-      if not valid_utf8(st, out, n):
+      if raw_hi and not valid_utf8(st, out, n):
         let r = repair_utf8(&st, out, n)
         let m = st.b.len - r
         st.b.copy_within(out, r, m)
@@ -1306,6 +1306,7 @@ fn parse_string(var st: St, key: Bool) -> V:
       return vnull()
     else:
       # raw bytes as they are; bad UTF-8 is repaired over the whole string at its end
+      if c >= 128: raw_hi = true
       st.b.push(c)
       i += 1
   st.pp = e

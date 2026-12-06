@@ -1,0 +1,15 @@
+# attack: x.len of a struct with its own field named len (negative) as an index, next to lengths of lists
+# expect: panic index -4 out of bounds for a list of length 3
+type Seg:
+  start: Int
+  len: Int
+
+fn main():
+  let xs = [7, 8, 9]
+  let n = xs.len
+  var s = xs[n - 1]
+  let g = Seg(0, -4)
+  let j = g.len
+  print("{s}")
+  s += xs[j]
+  print("{s}")

@@ -1,0 +1,16 @@
+# attack: swap(i, j) with one index >= 0 known and the other from find (-1 when missing); a string index from find
+# expect: panic swap(0, -1) on a list of length 3
+fn main():
+  var xs = [3, 1, 2]
+  let s = "hello"
+  var a = 0
+  var t = 0
+  for k in 0..2:
+    a = k
+    xs.swap(a, k + 1)
+  let p = s.find("l")
+  t += int(s[p])
+  print("{xs[0]} {xs[1]} {xs[2]} {t}")
+  let q = s.find("z")
+  xs.swap(0, q)
+  print("{xs[0]}")

@@ -1,0 +1,10 @@
+# attack: a fused push onto a field whose element panics midway (an index out of range): the program stops with the index's message, as the plain loop would
+# expect: panic index 3 out of bounds
+type T:
+  k: [Int]
+
+fn main():
+  var t = T([])
+  let src = [10, 20, 30]
+  for i in 0..5: t.k.push(src[i])
+  print("{t.k.len}")

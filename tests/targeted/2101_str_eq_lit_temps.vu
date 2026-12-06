@@ -1,0 +1,35 @@
+# attack: s == "text" where s is a fresh string (a call's result, an interpolation, a pop, a concatenation) that must be dropped once, a call with a side effect evaluated once, characters and slices as views, and the literal on the left
+# expect: output 19 2 3 2 3 3 0 2 1
+fn make(var calls: Int, i: Int) -> Str:
+  calls += 1
+  return "item{i}"
+
+fn main():
+  var calls = 0
+  var hits = 0
+  for i in 0..10:
+    if make(&calls, i) == "item3": hits += 1
+    elif "item7" == make(&calls, i): hits += 1
+  var n = 0
+  for i in 0..30:
+    if "{i % 10}" == "4": n += 1
+  var xs = ["b", "a", "a", "c"]
+  var popped = 0
+  while xs.len > 0:
+    if xs.pop() == "a": popped += 1
+  var accents = 0
+  for c in "héllo wörld é".chars():
+    if c == "é" or c == "ö": accents += 1
+  var slices = 0
+  let s = "abcabcabcab"
+  for i in 0..s.len - 2:
+    if s[i..i + 3] == "cab": slices += 1
+  var cat = 0
+  for w in ["ab", "abc", "a"]:
+    if w + "c" == "abc": cat += 1
+    if w + "cd" != "abcd": cat += 1
+  let m = {"k": "value-of-k-long-enough!", "j": "short"}
+  var mv = 0
+  if m["k"] == "value-of-k-long-enough!": mv += 1
+  if m["j"] != "value-of-k-long-enough!": mv += 1
+  print("{calls} {hits} {n} {popped} {slices} {accents} {cat - 3} {mv} {(1 if "" == "" else 0)}")

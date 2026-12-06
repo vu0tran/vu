@@ -158,26 +158,19 @@ fn append(var t: Ast, f: Ast, fi: Int) -> Int:
   let lbase = t.L.len
   let nbase = t.names.len
   for x in f.names: t.names.push(x + "")
-  # (no reserve: room for exactly this file would make the next file's append copy everything again)
+  # (one column at a time: each loop only pushes onto one list, so the compiler makes room once (growing
+  # as pushes would) and copies or stores in place)
   let n = f.k.len
-  for i in 1..n:
-    let k = f.k[i]
-    t.k.push(k)
-    t.pos.push(f.pos[i])
-    t.end.push(f.end[i])
-    if k == N_LIST:
-      t.a.push(f.a[i] + lbase)
-      t.b.push(f.b[i])
-    else:
-      t.a.push(reloc(f.a[i], base))
-      t.b.push(reloc(f.b[i], base))
-    t.c.push(reloc(f.c[i], base))
-    t.d.push(reloc(f.d[i], base))
-    t.f.push(f.f[i])
-    var s = f.s[i]
-    if (k == N_IDENT or k == N_BASICLIT) and s >= 0: s += nbase
-    t.s.push(s)
-    t.file.push(fi)
+  for i in 1..n: t.k.push(f.k[i])
+  for i in 1..n: t.pos.push(f.pos[i])
+  for i in 1..n: t.end.push(f.end[i])
+  for i in 1..n: t.a.push(f.a[i] + lbase if f.k[i] == N_LIST else reloc(f.a[i], base))
+  for i in 1..n: t.b.push(f.b[i] if f.k[i] == N_LIST else reloc(f.b[i], base))
+  for i in 1..n: t.c.push(reloc(f.c[i], base))
+  for i in 1..n: t.d.push(reloc(f.d[i], base))
+  for i in 1..n: t.f.push(f.f[i])
+  for i in 1..n: t.s.push(f.s[i] + nbase if (f.k[i] == N_IDENT or f.k[i] == N_BASICLIT) and f.s[i] >= 0 else f.s[i])
+  for i in 1..n: t.file.push(fi)
   for x in f.L: t.L.push(reloc(x, base))
   return base
 

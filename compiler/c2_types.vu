@@ -144,6 +144,10 @@ type Rest:
   idx: Int
   last: {Str: Int}
   cur: {Str: Int}   # how many times the current statement mentions each name
+  # the names last and cur follow: those that can be in the block's scope (declared there before it
+  # or by one of its statements), and the compiler's own ($t1: a hoisted '?'); any other name is never
+  # moved (str_last_use), so it isn't counted
+  want: {Str: Bool} = {}
 
 # with_borrow, split in two: begin generates the expression, the caller builds its code from b.code,
 # end wraps it (evaluating a place with side effects once, or freeing a temporary afterwards).
@@ -181,6 +185,7 @@ type G:
   nl_on: Bool = true
   pads: [Str] = []      # emit's indents, by depth
   c_off: Bool = false   # vu check: the C is thrown away, so emit leaves out indents and #line lines
+  lean: Bool = false    # vu check and debug builds: no analyses only optimizations read (build, compile_source)
   fj_on: Bool = false   # recursive calls on a tree's two links may run at once (fj_find; optimized builds)
   fj_first: {Int: Str} = {}    # the first statement of a fork-join site (fj_find) -> "C type of the node pointer|trampoline"
   fj_main: Bool = false   # making a function in build's own pass (fj_find looks only then)
@@ -239,6 +244,11 @@ type G:
   fails: Bool = false
   ret, rett: Str = ""
   is_main: Bool = false
+  lend_lit: Int = 0         # the struct literal being made only to be lent to a call (lend_fields_ok)
+  nn: {Str: Bool} = {}      # never-negative Int locals of the function being generated (nn_names)
+  len_field: Bool = false   # some struct or enum has a field named len (x.len may then be negative)
+  len_field_known: Bool = false
+  main_exit: Bool = false   # the drops being emitted are main's last (the program ends): exit_drop
   sigs: [Str] = []
   bodies: [Str] = []
   src_line: Int = 0 # the Vu line being generated (0: none); every C line is tagged with it via #line
@@ -1970,6 +1980,31 @@ fn local_drop(g: G, v: Int) -> Str:
   if g.vars[v].rgn != "" and g.vars[v].state == "no": return "VU_RGN_DROP(" + g.vars[v].rgn + ", " + dc[0..dc.len - 1] + ");"
   return dc
 
+# Whether dropping a value of type t only gives memory back (Str, lists, maps, optionals, and structs
+# and enums of those): nothing is closed, flushed, joined or woken.
+fn mem_only(g: G, t: Str, var seen: {Str: Bool}) -> Bool:
+  if is_scalar(t) or t == "Str": return true
+  if t in seen: return true
+  seen[t] = true
+  let k = tkind(g, t)
+  if k == "list" or k == "opt": return mem_only(g, inner_of(t), &seen)
+  if k == "map": return mem_only(g, map_key(t), &seen) and mem_only(g, map_val(t), &seen)
+  if k == "struct" or k == "enum":
+    for f in info_fields(g, t):
+      if not mem_only(g, f.ty, &seen): return false
+    return true
+  return false
+
+# A local's drop as main ends: the process exits right after, and its memory goes back with it, so a
+# value that holds only memory isn't freed piece by piece (VU_EXIT_DROP: freed anyway in sanitizer
+# builds, for LeakSanitizer). Graph's 600,000 adjacency lists took
+# 10% of its instructions to free.
+fn exit_drop(g: G, v: Int) -> Str:
+  let d = local_drop(g, v)
+  var seen: {Str: Bool} = {}
+  if not g.main_exit or v in g.spare_of or not mem_only(g, g.vars[v].ty, &seen): return d
+  return "VU_EXIT_DROP(" + d + ")"
+
 fn emit_drops_from(var g: G, first: Int):
   var i = g.scopes.len - 1
   while i >= first:
@@ -1978,7 +2013,7 @@ fn emit_drops_from(var g: G, first: Int):
     while j >= 0:
       let v = order[j]
       if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes" and not (v in g.stack_vars):
-        emit(&g, local_drop(g, v))
+        emit(&g, exit_drop(g, v))
       j -= 1
     i -= 1
 
@@ -2104,7 +2139,7 @@ fn str_last_use(g: G, v: Int) -> Bool:
   let name = g.vars[v].name
   if g.scopes[g.scopes.len - 1].vars.get(name, -1) != v: return false
   let r = g.rest[g.rest.len - 1]
-  if r.last.get(name, -1) > r.idx: return false
+  if not (name in r.want or name.startswith("$")) or r.last.get(name, -1) > r.idx: return false
   return r.cur.get(name, 0) <= 1
 
 # Whether moving place p (a Str) would copy it: it's part of something, borrowed, frozen, or a local
