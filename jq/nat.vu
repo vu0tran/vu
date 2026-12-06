@@ -129,6 +129,16 @@ fn call(var it: It, id: Int, n: Int, v: V, p: Int, env: Int, k: Int) -> Int:
 fn sv(it: It, v: V) -> Str:
   return jv.str_of(it.st, v)
 
+# kname's index among the six type names (It.tnames)
+fn tname_ix(v: V) -> Int:
+  let k = v.k & 15
+  if k == K_NULL: return 0
+  if k == K_FALSE or k == K_TRUE: return 1
+  if k == K_NUM or k == K_LIT: return 2
+  if k == K_STR: return 3
+  if k == K_ARR: return 4
+  return 5
+
 fn mkstr(var it: It, s: Str) -> V:
   return jv.new_str(&it.st, s)
 
@@ -378,7 +388,9 @@ fn call_val(var it: It, id: Int, n: Int, v: V) -> V:
     if k == K_NULL: return vint(0)
     return type_err(&it, v, "has no length")
   if id == I.not_: return vbool(not truthy(v))
-  if id == I.type_: return mkstr(&it, kname(v))
+  if id == I.type_:
+    if it.tnames.len == 6: return it.tnames[tname_ix(v)]
+    return mkstr(&it, kname(v))
   if id == I.tostring: return run.tostring(&it, v)
   if id == I.tojson:
     let s = jv.to_json_str(&it.st, v)

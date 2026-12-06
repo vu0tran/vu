@@ -369,6 +369,8 @@ fn located(msg: Str, src: Str, at: Int) -> Str:
 fn compile(var it: It, fs: Fs, src: Str, names: [Str], vals: [V], libdirs: [Str], home: Str) -> Int:
   for d in libdirs: it.libdirs.push(d)
   it.home = home
+  # (the strings `type` gives, below the store's mark: kept for the whole run)
+  for tn in ["null", "boolean", "number", "string", "array", "object"]: it.tnames.push(jv.new_str(&it.st, tn))
   it.has_home = nat.vjq_has_env(it.ffi, "HOME") != 0
   # globals ($ENV, then the named arguments) are frames at fixed places, not on any chain
   var sc = run.Scope([], [], [], [], 0)
