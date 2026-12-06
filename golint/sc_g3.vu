@@ -2579,10 +2579,23 @@ fn imported_nil(var g: tc.Prog, fs: Fs, var e: ssa.E, o: Int) -> [Int]:
     var cached: [Int] = []
     for v in g.body_nil[o]: cached.push(v)
     return cached
+  # (an answer depends only on the function and its package's variant (lkey: a global's nilness comes
+  # from the assignments in all the package's files, test files too in "x [test]", and from the
+  # variants it imports): one any worker worked out is the one this one would)
+  let dep0 = g.opkg[o]
+  let skey = "N" + g.pk[dep0].lkey + "\n" + errcheck.full_name(&g, fs, o)
+  let known = g.facts.get(skey, -1)
+  if known >= 0:
+    let got = nil_dec(known)
+    var keep: [Int] = []
+    for v in got: keep.push(v)
+    g.body_nil[o] = keep
+    return got
   let obj = depbody.body_func(&g, fs, o)
   if obj < 0: return []
   g.body_nil[o] = []
   let pi = g.opkg[obj]
+  tc.check_bodies(&g, fs, pi)
   var ns = NS({}, {}, "", false, {}, {}, {}, [], {}, {}, {}, {})
   # (the package's assignments and parents are the same for each of its functions: built once, kept in
   # g.nil_pk and lent to ns while this one is analysed)
@@ -2606,7 +2619,29 @@ fn imported_nil(var g: tc.Prog, fs: Fs, var e: ssa.E, o: Int) -> [Int]:
     nil_pk_swap(&g.nil_pk[pi], &ns)
     g.nil_pk[pi].busy = false
   for v in result: g.body_nil[o].push(v)
+  let enc = nil_enc(result)
+  if enc >= 0 and g.pk[dep0].lkey.len > 0: g.facts.add(skey, enc)
   return result
+
+# imported_nil's answer as one Int for g.facts: the values (each under 64) 6 bits each, then the count
+# in 4 bits; -1 (not shared) for more than 9 values
+fn nil_enc(l: [Int]) -> Int:
+  if l.len > 9: return -1
+  var v = 0
+  var i = l.len - 1
+  while i >= 0:
+    if l[i] < 0 or l[i] >= 64: return -1
+    v = v * 64 + l[i]
+    i -= 1
+  return v * 16 + l.len
+
+fn nil_dec(x: Int) -> [Int]:
+  var out: [Int] = []
+  var v = x / 16
+  for _ in 0..x % 16:
+    out.push(v % 64)
+    v = v / 64
+  return out
 
 fn sa4023(var g: tc.Prog, fs: Fs, var c: sc.C, p: pkg.Pkg, roots: [Int], nodes: [Int]):
   let pi = c.pi

@@ -107,6 +107,7 @@ type Pk:
   dpi: Int = -1          # its files in Prog.dps (an imported package), or -1
   flf: [Int] = []        # per file: which of its lazy files it is (an imported package's), or -1
   etn: {Int: Int} = {}  # an embedded field's identifier -> the type name it names (use[] has the field)
+  lkey: Str = ""         # load_pkg's key (an imported package's): which variant it is, for answers shared by the workers
 
 type Prog:
   pk: [Pk]
@@ -167,6 +168,9 @@ type Prog:
   body_packages: {Int: Int} = {}
   body_funcs: {Str: Int} = {}
   body_locals: {Int: [Int]} = {}
+  # (depbody's packages whose function bodies are checked one by one as analyses reach them: check_body)
+  body_lazy: {Int: Bool} = {}
+  body_done: {Int: Bool} = {}
   body_noret: {Int: Int} = {}
   body_pure: {Int: Int} = {}
   # (ssa.body_fact's answers, shared by the workers: one found by any worker isn't worked out again)
@@ -713,6 +717,7 @@ fn load_pkg(var g: Prog, fs: Fs, path: Str, from_std: Bool) -> Int:
   g.pk[pi].dpi = g.dps.len
   g.dps.push(dp)
   g.pk[pi].ok = true
+  g.pk[pi].lkey = key + ""
   return pi
 
 # The files of the package in dir (dkey: dir, or dir and a line "[test]"), read once for the run.
@@ -2681,6 +2686,10 @@ fn push_tparams_into_top(var g: Prog, o: Int):
 
 # Loads, parses and checks the package made of the given files (the one being linted).
 fn check_target(var g: Prog, fs: Fs, pi: Int):
+  check_decls(&g, fs, pi, true)
+
+# check_target, with the function bodies (bodies) or without them (a depbody package's: check_body)
+fn check_decls(var g: Prog, fs: Fs, pi: Int, bodies: Bool):
   g.cur_target = pi
   ensure(&g, pi)
   let nf = g.pk[pi].roots.len
@@ -2693,7 +2702,7 @@ fn check_target(var g: Prog, fs: Fs, pi: Int):
         let o = g.pk[pi].use[id]
         if o < 0: continue
         obj_type(&g, fs, o)
-        func_body(&g, fs, pi, fi, o, g.pk[pi].t.a[d], g.pk[pi].t.c[d], g.pk[pi].t.d[d])
+        if bodies: func_body(&g, fs, pi, fi, o, g.pk[pi].t.a[d], g.pk[pi].t.c[d], g.pk[pi].t.d[d])
       elif k == ast.N_GENDECL:
         let tok = g.pk[pi].t.f[d]
         if tok == K_IMPORT: continue
@@ -2758,8 +2767,41 @@ fn add_target_shared(var g: Prog, fs: Fs, path: Str, dir: Str, paths: [Str], src
       g.pk[pi].name = g.pk[pi].t.names[nmid] + ""
   ensure(&g, pi)
   collect(&g, pi)
-  check_target(&g, fs, pi)
+  check_decls(&g, fs, pi, false)
+  g.body_lazy[pi] = true
   return pi
+
+# The body of function o of a depbody package (add_target_shared), checked on first need, as
+# check_target checks it. Analyses reaching into such a package's functions call this first; one
+# that walks the whole package calls check_bodies. (A function's body types the same whichever
+# others were checked before it: Go infers nothing across functions.)
+fn check_body(var g: Prog, fs: Fs, o: Int):
+  if o < 0: return
+  let pi = g.opkg[o]
+  if pi < 0 or not (pi in g.body_lazy) or o in g.body_done: return
+  let d = g.odecl[o]
+  if d < 0 or g.pk[pi].t.k[d] != ast.N_FUNCDECL: return
+  g.body_done[o] = true
+  let saved = save_scopes(&g)
+  let target = g.cur_target
+  g.cur_target = pi
+  var locals: [Int] = []
+  if pi in g.body_locals: swap(&locals, &g.body_locals[pi])
+  swap(&locals, &g.locals)
+  func_body(&g, fs, pi, g.pk[pi].t.file[d], o, g.pk[pi].t.a[d], g.pk[pi].t.c[d], g.pk[pi].t.d[d])
+  swap(&locals, &g.locals)
+  g.body_locals[pi] = locals
+  g.cur_target = target
+  restore_scopes(&g, saved)
+
+# Every function body of depbody package pi not checked yet, in check_target's order.
+fn check_bodies(var g: Prog, fs: Fs, pi: Int):
+  if pi < 0 or not (pi in g.body_lazy): return
+  for fi in 0..g.pk[pi].roots.len:
+    let root = g.pk[pi].roots[fi]
+    for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[root]):
+      if g.pk[pi].t.k[d] == ast.N_FUNCDECL: check_body(&g, fs, g.pk[pi].use[g.pk[pi].t.b[d]])
+  g.body_lazy.remove(pi)
 
 # A file parsed whole on its own (add_target_shared), as add_src parses it
 fn parse_full(src: Str) -> DepFile:

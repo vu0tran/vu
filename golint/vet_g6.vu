@@ -720,6 +720,7 @@ fn obj_noreturn(var g: tc.Prog, fs: Fs, var nr: {Int: Int}, o: Int) -> Bool:
   var r = ki
   if r < 0:
     r = 0
+    tc.check_body(&g, fs, o)
     let body = g.pk[opk].t.d[d]
     if body > 0:
       let cb = build_cfg(&g, fs, &nr, opk, body)

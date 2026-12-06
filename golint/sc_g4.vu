@@ -2079,12 +2079,22 @@ fn slice_facts(var g: tc.Prog, fs: Fs, var x: X, calls: [Int]) -> Sl:
 fn needs_pairs(var g: tc.Prog, fs: Fs, sl: Sl, pi: Int, o: Int, i: Int) -> Bool:
   if fact_key(&g, fs, pi, o, i) in sl.facts: return true
   if g.opkg[o] == pi: return false
+  # (the facts of a package's functions, worked out from all of its bodies, depend only on the package's
+  # variant (lkey): the first worker to work them out shares them, keyed by function, and then the
+  # package's key "E" + lkey)
+  let dep0 = g.opkg[o]
+  if dep0 < 0: return false
+  let lkey = g.pk[dep0].lkey + ""
+  if lkey.len > 0 and g.facts.get("E" + lkey, -1) == 1:
+    if g.odecl[o] < 0 or g.pk[dep0].t.k[g.odecl[o]] != ast.N_FUNCDECL: return false
+    return g.facts.get("e" + lkey + "\n" + errcheck.full_name(&g, fs, o) + ":{i}", 0) == 1
   let obj = depbody.body_func(&g, fs, o)
   if obj < 0: return false
   let dep = g.opkg[obj]
   let marker = "pkg:{dep}"
   if not (marker in g.body_even):
     g.body_even[marker] = true
+    tc.check_bodies(&g, fs, dep)
     var w = vet.walk_pkg(g.pk[dep].t, g.pk[dep].roots)
     var calls: [Int] = []
     for n in w.nodes:
@@ -2092,7 +2102,15 @@ fn needs_pairs(var g: tc.Prog, fs: Fs, sl: Sl, pi: Int, o: Int, i: Int) -> Bool:
     var x = new_x(g, dep, &w, [])
     build_all(&g, fs, &x)
     let exported = slice_facts(&g, fs, &x, calls)
-    for key, _ in exported.facts: g.body_even[key] = true
+    for key, _ in exported.facts:
+      g.body_even[key] = true
+      if lkey.len == 0: continue
+      let c = key.find(":")
+      if c <= 0: continue
+      let fo = int(key[0..c]) else -1
+      if fo < 0 or fo >= g.opkg.len or g.opkg[fo] != dep: continue
+      g.facts.add("e" + lkey + "\n" + errcheck.full_name(&g, fs, fo) + key[c..key.len], 1)
+    if lkey.len > 0: g.facts.add("E" + lkey, 1)
   return "{obj}:{i}" in g.body_even
 
 fn sa5012(var g: tc.Prog, fs: Fs, var c: sc.C, var x: X, calls: [Int]):
