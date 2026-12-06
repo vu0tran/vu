@@ -1,0 +1,20 @@
+# attack: a par loop inside a pass of a parallel unordered loop's first chunk (which runs on the loop's own thread, with the chunk's panic caught there, before the pool is woken): pass 2 of the outer loop panics in the inner par loop on the inner loop's caller thread, so the caller jumps out while its job is on the pool's list; the job must leave the list (and its threads leave it) before the jump, so the outer loop, run again in order, reports the panic, and nothing reads the dead frame
+# expect: panic inner 2 at 700
+fn inner(k: Int) -> Int:
+  var xs = [0] * 4000
+  par for i in 0..xs.len:
+    var h = i + k
+    for j in 0..20:
+      h = (h * 1103515245 + 12345) & 2147483647
+    if k == 2 and i == 700: panic("inner {k} at {i}")
+    xs[i] = h & 15
+  var s = 0
+  for v in xs:
+    s += v
+  return s
+
+fn main():
+  var s = 0
+  for k in 0..5000:
+    s += inner(k)
+  print("not reached {s}")

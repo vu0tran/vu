@@ -1,0 +1,40 @@
+# attack: parallel unordered sums (Float, whose bits depend on how the terms are grouped, and Int) in four tasks at once, their chunks jobs on the pool together, each taken by whatever threads are free: the chunks and their tree are fixed by the language, so every task's Float sum has the bits of the same loop run first in main alone, and the Int sums are the ones in order
+# expect: output 4 4 1249997500000
+fn fsum(n: Int, k: Int) -> Float:
+  var s = 0.0
+  unordered for i in 0..n:
+    var x = float((i + k * 0) % 1000) * 0.001 + 0.5
+    for j in 0..12:
+      x = x * 0.75 + 0.125
+    s += x * 1.0000001
+  return s
+
+fn isum(n: Int) -> Int:
+  var s = 0
+  unordered for i in 0..n:
+    var h = i
+    for j in 0..12:
+      h = (h * 3 + 1) % 1000003
+    s += i
+  return s
+
+fn job(own out: Chan[Float], own ints: Chan[Int], k: Int):
+  out.send(fsum(400000, k))
+  ints.send(isum(500000))
+
+fn main() throws:
+  let alone = fsum(400000, 0)
+  let out: Chan[Float] = chan(4)
+  let ints: Chan[Int] = chan(4)
+  for k in 0..4:
+    spawn job(out, ints, k)
+  var same = 0
+  var isame = 0
+  var last = 0
+  for k in 0..4:
+    let f = out.recv()?
+    if f == alone: same += 1
+    let s = ints.recv()?
+    if s == 124999750000: isame += 1
+    last = s * 10
+  print("{same} {isame} {last}")

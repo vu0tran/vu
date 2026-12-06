@@ -1,0 +1,26 @@
+# attack: Int sums that the compiler runs on the pool by themselves, whose passes call a function with a par loop, in three tasks and main at once: the sums' first chunks run on their callers' threads with a panic catcher set, so each inner par loop is a job whose caller guards its own chunks (and puts the catcher back after); every sum is the one in order
+# expect: output 2558 2558 2558 2558
+fn inner(k: Int) -> Int:
+  var xs = [0] * 3000
+  par for i in 0..xs.len:
+    var h = i + k
+    for j in 0..10:
+      h = (h * 1103515245 + 12345) & 2147483647
+    xs[i] = h & 15
+  return xs[k % 3000] + xs[(k * 7) % 3000]
+
+fn total(n: Int) -> Int:
+  var s = 0
+  for k in 0..n:
+    s += inner(k)
+  return s
+
+fn job(own out: Chan[Int]):
+  out.send(total(150000 / 1000))
+
+fn main() throws:
+  let out: Chan[Int] = chan(3)
+  for k in 0..3:
+    spawn job(out)
+  let mine = total(150)
+  print("{mine} {out.recv()?} {out.recv()?} {out.recv()?}")

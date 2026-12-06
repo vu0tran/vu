@@ -1,0 +1,29 @@
+# attack: `exit(0)` reached in chunks of two par loops running at once (two tasks', passes 50000 and 50001) while main runs a third: the program exits 0 with what main printed before, whichever exit comes first, never a hang (a caller waiting for a thread that left by exit) or a crash
+# expect: output started
+fn spin(k: Int, seed: Int) -> Int:
+  var x = seed
+  for _ in 0..k:
+    x = (x *% 6364136223846793005 +% 1442695040888963407) >>> 1
+  return x
+
+fn work(own out: Chan[Int], k: Int):
+  var xs = [0] * 100000
+  par for i in 0..xs.len:
+    if i == 50000 + k: exit(0)
+    xs[i] = spin(300, i)
+  out.send(xs[5])
+
+fn main() throws:
+  print("started")
+  let out: Chan[Int] = chan(2)
+  for k in 0..2:
+    spawn work(out, k)
+  var s = 0
+  for r in 0..1000:
+    var zs = [0] * 20000
+    par for i in 0..zs.len:
+      zs[i] = spin(100, i + r)
+    s += zs[r] % 1000
+  s += out.recv()?
+  s += out.recv()?
+  print("not reached {s}")

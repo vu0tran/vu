@@ -765,8 +765,9 @@ to annotate. The compiler enforces five rules:
    A `par for` can't be written inside another, but the body may call a function that has one:
    that inner loop runs on the thread running the pass, and once some of the pool's threads are
    idle (the outer loop has fewer passes left than threads, as in `par for p in 0..3` on 16
-   cores), they take its chunks too, so the inner loops keep every core busy. The chunks are the
-   same either way, and each runs whole on one thread. Inside an unordered loop's chunk, a
+   cores), they take its chunks too, so the inner loops keep every core busy (par loops in several
+   tasks at once share the pool's threads the same way). The chunks are the same either way, and
+   each runs whole on one thread. Inside an unordered loop's chunk, a
    search's, or an exported function, an inner `par for` runs in order on its thread.
 
 At runtime, indexing and slicing are bounds-checked, and integer arithmetic checks for
@@ -1534,7 +1535,8 @@ ran 7.9 times as fast as Rust's `iter().sum()`, which must keep the order (CHANG
 sums"). `*=`, `min` and `max` reductions and `unordered for x in xs` are not in this version.
 
 **On threads, without `par`.** When nothing a pass does can be seen by another, an unordered loop's
-chunks run on Vu's thread pool (the one `par for` uses) by themselves, with the same result: the
+chunks run on Vu's thread pool (the one `par for` uses; loops started at the same time, in several tasks,
+share its threads) by themselves, with the same result: the
 chunks and their tree are the same however many threads run them. The compiler decides from the
 body, which must:
 
@@ -1547,7 +1549,7 @@ body, which must:
 - name no handle (`Fs`, `Os`, `Net`, `Chan`, a `SharedMap`, ...) and not write a `Shared` (`.unique`).
 
 Otherwise the chunks run in order on the loop's thread. They do too inside a `par for` (its threads
-are the pool's: only a nested `par for` shares its chunks out, rule 6), in a task while another loop has the pool, in an exported function (a panic must
+are the pool's: only a nested `par for` shares its chunks out, rule 6), while as many tasks run as the pool has threads (every core already has work), in an exported function (a panic must
 return to its caller), in an OpenMP build, and when the loop in order computes a pure call once
 (for the whole loop, or once a pass for a call in a nested loop) that the chunks would each make on
 every pass. `vu check --checks` says which loops can run on

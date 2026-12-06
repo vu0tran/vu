@@ -4627,7 +4627,8 @@ are left, and the pool's threads, started at the first par loop, park on a condi
 loops instead of spinning. The thread count is `OMP_NUM_THREADS` (as before), else `VU_THREADS`, else
 the cores online; the chunk rule is unchanged. One par loop uses the pool at a time: one started
 meanwhile (from a task on another thread) runs on its own thread, chunk by chunk, which is one of the
-orders a par loop may run in. `VU_PAR_OMP=1` builds with OpenMP as before (the fallback, until the
+orders a par loop may run in (**Later**: loops started at the same time share the pool, "Par loops at
+the same time share the pool"). `VU_PAR_OMP=1` builds with OpenMP as before (the fallback, until the
 pool is measured everywhere). On this Mac (median of 3; pool / OpenMP / Rust with scoped threads):
 
 | | 1 thread | 2 | 4 | 8 |
@@ -9589,6 +9590,8 @@ without OpenMP, which is what compiles this code). Every runtime change rebuilt 
 
 Not checked: the full gate (not run for this batch); Linux, arm64 Linux and x86-64 (the slots use
 64-bit compare-and-swap and posix_memalign only); wall times on an idle machine.
+(**Later**: the slots belong to each par for's job on the pool's list, and a chunk of one pass gets
+none: "One pool for concurrent, split and nested par loops".)
 ## Nested par loops share the pool (branch vu-par-nested)
 
 A `par for` can't be written inside another, but a par body may call a function that has one, and
@@ -9653,7 +9656,8 @@ output checked, no reports); tests/run_mt.sh now includes them. run_quick on par
 passed, 0 failed; tests/run_lib.sh (par loops in exported functions): 16 passed; tests/try.sh on
 2621 (sanitizers clean, C audited), and the generated C of the pool path (`-DVU_PAR`, no OpenMP)
 audited with gcc-14 -Wall -Wextra: no warnings. Not checked: the full gate, Linux and arm64, and
-wall times on a quiet machine.
+wall times on a quiet machine. (**Later**: a nested loop is a job on the pool's list, shared only
+once its chunks left are worth 50 us: "One pool for concurrent, split and nested par loops".)
 ## Comprehensions (and why there is no .map/.filter)
 
 `[x * 2 for x in xs]`, `[x for x in xs if x > 1]`, `[i * i for i in 0..n by 2]`, `["{k}={v}" for k,
@@ -9718,3 +9722,173 @@ release builds; the whole targeted suite passed (1,441 passed, 0 failed), and ru
 the script's seed check differs because it builds without build.sh's VU_MEMO=off; neither was rerun before this
 change). Not checked: the full gate (not run), Linux and arm64. Seen and left alone: `vu fmt` writes
 `0..(n % 7)` as `0.. (n % 7)` (in any range, not only a comprehension's; the C is the same).
+
+## Par loops at the same time share the pool (branch vu-faster6, pool-share)
+
+Vu's pool ran one par loop at a time: `vu_par_run` took a trylock on the pool, and a loop started
+meanwhile (from a task on another thread) ran all its chunks on its own thread, even after the
+first loop ended and the pool sat idle. Two busy tasks each running a par loop didn't share the
+cores. Now every loop on the pool (`par for`, the loops the compiler runs on threads by itself
+through `vu_par_run_auto`, and a parallel recursion's session) is a job on a list under the pool's
+mutex. Its caller takes its chunks too; a free pool thread takes the job the fewest threads are in
+(then the one with the most chunks left) and stays in it until its chunks run out, then picks
+again; a caller waits only for the threads in its own job. Threads still park on a condition
+variable (no spinning), the chunks are the same (an unordered sum's bits don't change), and a
+parallel recursion's sessions stay one at a time (their queue is global). The pool's threads now
+start through `pthread_once`, since two loops may start them at once.
+
+A thread doesn't leave a job while it has chunks: a loop that starts while every pool thread is in
+a long one gets threads only as other loops end (its caller always works on it). Moving threads
+between jobs between chunks would need a check in `vu_par_chunks`'s loop, which was left alone
+here.
+
+Measured on an Apple M1 Max (10 cores) against a65bca67, while a test gate and other sessions kept
+the load average between 30 and 90: the wall times are noisy (median and best of 5), the
+instruction counts and CPU times much less so. `bench/workloads/par_tasks.vu TASKS ROWS [LOOPS]`:
+TASKS tasks each run a par loop over mandelbrot rows, task k's k times as long as task 1's.
+
+| run | before: wall median / best | after: wall median / best | CPU (user+sys) before / after |
+|---|---|---|---|
+| 2 tasks, 1500 | 0.60 / 0.59 s | 0.15 / 0.13 s | 0.91 / 0.96 s |
+| 4 tasks, 1500 | 1.28 / 1.22 s | 0.53 / 0.50 s | 3.01 / 3.17 s |
+| 4 tasks, 1500, 3 loops each | 4.21 / 3.91 s | 2.40 / 2.16 s | 9.54 / 9.47 s |
+| 1 task, 3000 | 0.36 / 0.31 s | 0.27 / 0.23 s | 1.24 / 1.26 s |
+
+So CPU over wall went from 1.5 to 6.4 cores with two tasks and from 2.4 to 6.0 with four (on a
+machine whose other load took a share of the cores); the results' md5s are the same. Single loops,
+instructions retired (median of 7, every output's md5 the same): mandelbrot 2000 0.826 → 0.826 G,
+mandelbrot 8000 12.978 → 12.989, nbody 0.874 → 0.875, spectralnorm 0.702 → 0.702, binarytrees
+1.515 → 1.514, fannkuch 1.338 → 1.337. 2,000 short par loops in a row (1028's): 0.436 → 0.132 G and
+0.28 → 0.07 s of CPU, since a caller no longer waits for every pool thread to check in, only for
+those that joined its job. The cost: eight tasks and main each running 400 loops of 17 to 80 passes
+(2604's program) went from 0.070 to 0.161 G and 0.01 to 0.17 s of CPU (wall 0.01 → 0.02 s): those
+loops ran on their own threads before, as the pool was busy, and now each one joins the list and
+wakes threads for a few microseconds of work. Not addressed in this round.
+
+Attack rounds:
+1. Four tasks and main running 30 par loops each at once (2600); a panic in one of two concurrent
+   loops (2601); a parallel unordered loop's first-in-order panic (2602) and an `exit` in a chunk
+   (2603) beside tasks' par loops; eight tasks and main running 400 loops of 17 to 80 passes (2604);
+   parallel recursion in main and two tasks beside par loops (2605); tasks spawning tasks whose par
+   loops call functions with par loops (2606); unordered Float sums in four tasks with the bits of
+   the same loop alone (2607). Nothing found.
+2. A par loop whose caller jumps out of its own chunk to a catcher on the same thread: a panic in a
+   par loop inside the first chunk of an Int sum the compiler runs on the pool (that chunk runs on
+   the sum's thread, with a catcher). The job, on the caller's stack, stayed on the list: a
+   segmentation fault in 4 of 5 runs (2608); the old pool left its trylock held and ran the loop on.
+   Fixed: `vu_par_mine` catches the jump (vu_ap_jmp, or an exported function's vu_lib_jmp), stops the
+   job's chunks, takes it off the list, waits for its threads, and jumps on. 10 of 10 runs right.
+3. A pool thread parked by a stack overflow inside an unordered loop's job beside tasks' loops
+   (2609: the caller waits for every thread in the job but the parked one); Int sums whose passes
+   run par loops, in three tasks and main (2610). Nothing found.
+4. `eprint` in chunks of unordered sums in three tasks beside par loops (2611: every message once,
+   each sum right, as with the old compiler). Nothing found.
+
+Every new test passed tests/try.sh (ASan, UBSan, LSan, the C audited) and ThreadSanitizer builds
+(`CC=clang ./vu build --tsan`, 3 runs each with OMP_NUM_THREADS 2 and 4, exit code and output
+checked: 2600-2608, 2610, 2611). 2609 and the old 1183 (stack overflows) time out under TSan on
+macOS with the old compiler too, so they weren't TSan-checked. tests/run_quick.sh par task chan
+_fj_ autopar parmap unordered parred, after the last change: 263 passed. tests/run_lib.sh (loops in a library from 8 threads, and after fork): 16 passed.
+
+Not checked: the full gate (not run for this batch: another gate was running on the machine);
+Linux, arm64 and OpenMP builds (the `#if VU_PAR && !_OPENMP` path is the only one changed); the
+exported-function half of `vu_par_mine` (a panic there on a pool thread still ends the process, so
+no test can make it land on the caller reliably).
+## One pool for concurrent, split and nested par loops (merge of pool-share into vu-features1)
+
+Three changes to Vu's pool were made apart, and the two already merged ("par for: a chunk split after
+it is taken", "Nested par loops share the pool") assumed the pool's single job (`vu_pj`, under the
+trylock `vu_par_busy`) that the third ("Par loops at the same time share the pool") replaced with a
+list. Merged (compiler/rt/runtime.c, the `#if VU_PAR && !_OPENMP` part only), they fit as one pool:
+
+- **Every loop on the pool is a job on one list** (`vu_par_q`, under `vu_par_mu`): a `par for`, an
+  unordered loop, element loop or Int sum run through `vu_par_run_auto`, a parallel recursion's
+  session, and now a nested par loop. A pool thread that is free takes the job the fewest threads
+  are in, then the one with the most left, and runs it until nothing in it is left; it parks on
+  `vu_par_go` when no job has anything left (no spinning). A job's caller always works on it and
+  waits only for the threads in its own job. `vu_par_mine` (a jump out of the caller's own chunk
+  takes its job off the list first, test 2608) is unchanged.
+- **Split chunks: the slots are the job's.** A `par for` job carries its own slots; slot i belongs to
+  the pool's thread i and slot 0 to the caller (`vu_par_me`, a thread-local), so a thread that leaves
+  a job and comes back finds its slot, and loops in several tasks each have their own. A free thread
+  also joins a job whose chunks are all taken when a slot still holds passes worth stealing (the
+  same test `vu_par_steal` uses). A loop whose chunks are one pass each (cnt / (threads * 16) under
+  2, as in loops of a few dozen passes) gets no slots: nothing in a chunk can be split, and eight
+  tasks running 400 such loops each (2604) paid twice the instructions for them (0.34 G against 0.17
+  G without).
+- **Nested loops are jobs too**, with `root` set to the top-level job they run in. Help first,
+  publish late, as before: the inner loop runs its chunks from its own counter and, once a thread is
+  idle, times one chunk and goes on the list only if the chunks left at that rate are worth
+  `VU_NEST_WAKE` (50 us); a loop too short to share is timed again after 1, 2, 4... chunks, so it
+  costs a handful of clock reads. Without the timing, nine callers each running 300 outer loops of 3
+  passes with an inner loop of 20 one-line passes (2672) published thousands of tiny loops: 0.22-0.26 G
+  against 0.15 G with it. The publisher takes the job off the list once no chunk is left and waits
+  for its helpers; helpers never wait on what they help (a thread waits only on jobs it started, and
+  those started after any job it is helping), so nests of any depth end.
+- **A caller waiting for its job's threads helps only the jobs nested in it** (`vu_par_pick(root)`):
+  its outer loop's tail still gets the caller's thread, as in the nested change, but a task's loop
+  never waits on another task's loop. Not where a panic would jump back past the wait (`vu_ap_jmp`,
+  `vu_lib_jmp`), and not in unordered loops' or fork-join jobs (their callers wait as before).
+- `vu_par_go` is broadcast only when a pool thread is waiting on it, and `vu_par_done` at a nested
+  job's start only when a caller is waiting there to help.
+
+Unchanged: chunk boundaries (an unordered loop's chunks are still 4096 passes, and its sums' bits the
+same), panic, `exit` and `eprint` in chunks (vu_ap_*), VU_TRACE backtraces through stolen halves and
+nested chunks (checked by hand on 2670's --debug build), fork (the child runs loops in order), the
+OpenMP build.
+
+Measured on the Apple M1 Max (10 cores) against 50889eb2 (split and nested, one job at a time), the
+machine mostly quiet (load average 3 to 14 from other sessions); median of 5 interleaved runs, wall /
+user+sys CPU / instructions, every output's md5 the same:
+
+| run | before | after |
+|---|---|---|
+| par_tasks 2 1500 | 0.56 s / 0.88 s / 3.955 G | 0.10 s / 0.95 s / 3.957 G |
+| par_tasks 4 1500 | 1.19 s / 2.97 s / 13.146 G | 0.33 s / 3.19 s / 13.152 G |
+| par_tasks 4 1500 3 | 1.57 s / 9.42 s / 39.420 G | 0.99 s / 9.60 s / 39.424 G |
+| par_tasks 1 3000 | 0.13 s / 1.27 s / 5.268 G | 0.13 s / 1.27 s / 5.268 G |
+| par_nested 2 / 3 / 4 (4000 x 100000) | 0.20 / 0.30 / 0.41 s | 0.21 / 0.31 / 0.41 s |
+| par_skew cluster 2000 1000000 | 0.63 s / 15.966 G | 0.63 s / 15.965 G |
+| par_skew tri 3000 2000 | 1.30 s / 36.045 G | 1.31 s / 36.047 G |
+| par_skew fine 200000 2000 | 0.21 s / 7.007 G | 0.21 s / 7.045 G |
+
+`fine` is +0.5% instructions (7 interleaved runs each: 6.99-7.01 against 7.00-7.05 G), its wall time
+the same; not tracked down (a free thread now also scans a job's slots under the mutex when it picks
+one). Instructions of the examples, median of 5, twice: binarytrees 1.518 / 1.518 G, nbody 0.873 /
+0.873, fannkuch 1.335 / 1.335, mandelbrot 2000 0.825 / 0.825-0.826, spectralnorm 1500 0.706 / 0.706.
+Small loops against the pool-share branch alone (conc, no slots and no nesting): 2,000 loops of
+1,000 passes in a row (1028) 0.482 G before, 0.158 G conc, 0.326 G after (the slots' bookkeeping on
+a loop of a few microseconds; still a third under before); 2604 0.055 / 0.160 / 0.171 G; 2672 0.052 /
+0.110 / 0.149 G (wall at most 0.02 s each). Before, those loops ran on their own threads whenever
+another one had the pool.
+
+A limit of the timing: an inner loop whose first chunks are cheap and whose heavy passes come only in
+its last few chunks may never be shared (the retimes come at chunks 1, 3, 7, 15...). As with the
+split's cheap-then-heavy cluster, kept.
+
+Attack rounds:
+1. 2670 (three tasks and main; in task 0's loop the 8 heavy passes in one chunk are split, each runs
+   a nested loop, and one nested pass panics: that panic, exit 101), 2671 (`exit(0)` in chunks of two
+   tasks' loops at once beside main's: exit 0), 2672 (above), 2673 (four tasks and main, par loops
+   nested six deep), 2674 (main's outer loop of 2 nested passes while three tasks run long split
+   loops: main helps only its own). My first 2670 and 2671 overflowed an Int in main's sum (test
+   mistakes). Found: 2606 (from the pool-share branch) printed `3 3 3 -1` once under ThreadSanitizer
+   at 64 threads: four tasks each sent two messages to one channel, and two tasks' pairs interleaved;
+   the test's mistake, not the pool's (now one message each). The cost of tiny loops (2604, 2672)
+   above, fixed by the one-pass rule and the timing.
+2. Every nested test (2620-2633, 2670-2674) built with VU_NEST_WAKE=0, so every inner loop is shared
+   as soon as a thread is idle (the old rule, the path the timing now mostly skips), at 2, 3, 10 and
+   64 threads and under ThreadSanitizer at 3, 4 and 16; 2670-2674 and 2600-2610, 2621-2630, 2641, 2650
+   8 rounds each at 2, 3, 4, 7, 10, 16 and 33 threads (on the final runtime). Nothing found.
+
+Every test of the three changes (2600-2611, 2620-2633, 2640-2652) and 2670-2674 ran in a release and a
+ThreadSanitizer build (`CC=clang ./vu build --tsan`) at VU_THREADS and OMP_NUM_THREADS 1, 2, 3, 10 and
+64: exit code and output as expected, no reports (2609, 2632 and 1183, stack overflows, in release
+builds only: TSan on macOS never ends on them, as before). tests/run_quick.sh par task chan _fj_
+autopar parmap unordered parred: 306 passed, 0 failed; tests/run_lib.sh: 16 passed; tests/run_mt.sh:
+108 passed, 1 failed (754_http_ssrf: clang can't find openssl/ssl.h for its TSan build here, the same
+with 50889eb2's compiler); tests/try.sh on
+2673, 2674 and 2641 (sanitizers clean, the C audited); the pool's C (`-DVU_PAR`, no OpenMP, release
+and VU_TRACE) with gcc-14 -Wall -Wextra: no warnings from it. Not checked: the full gate (not run for
+this batch), Linux, arm64 and OpenMP builds, and the exported-function half of `vu_par_mine` (as
+before).

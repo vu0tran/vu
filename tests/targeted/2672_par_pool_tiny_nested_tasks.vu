@@ -1,0 +1,31 @@
+# attack: eight tasks and main each run 300 outer par loops of 3 passes, every pass a nested par loop of 20 one-line passes: thousands of tiny top-level and nested jobs on the list at once, nested ones published as threads go idle and retired as soon as their chunks run out; every sum is right
+# expect: output 971980
+fn small(p: Int) -> Int:
+  var xs = [0] * 20
+  par for i in 0..20:
+    xs[i] = (i * 7 + p) % 13
+  var s = 0
+  for v in xs:
+    s += v
+  return s
+
+fn total(k: Int) -> Int:
+  var t = 0
+  for r in 0..300:
+    var ys = [0] * 3
+    par for p in 0..3:
+      ys[p] = small(p + r * 3 + k * 1000)
+    t += ys[0] + ys[1] + ys[2]
+  return t
+
+fn job(own out: Chan[Int], k: Int):
+  out.send(total(k))
+
+fn main() throws:
+  let out: Chan[Int] = chan(8)
+  for k in 0..8:
+    spawn job(out, k)
+  var s = total(8)
+  for k in 0..8:
+    s += out.recv()?
+  print("{s}")
