@@ -1,0 +1,47 @@
+# attack: byte scans through a chain of struct fields (it.st.b[i], a.b.c.s[i + k]): a [Byte] and a Str two and three levels down, bounded by a nested field's length, a var parameter's chain, the list replaced through the chain inside the loop (shorter), the inner struct replaced, and a read one past the end that must fail as written
+# expect: panic index 40 out of bounds for a list of length 40
+type In:
+  b: [Byte]
+  s: Str
+
+type Mid:
+  inn: In
+  n: Int
+
+type Top:
+  m: Mid
+  tag: Str
+
+fn nl(var t: Top, from: Int) -> Int:
+  var i = from
+  while i < t.m.inn.b.len and t.m.inn.b[i] != '\n': i += 1
+  return i
+
+fn to_b(s: Str) -> [Byte]:
+  var out: [Byte] = []
+  for i in 0..s.len: out.push(s[i])
+  return out
+
+fn main():
+  let text = "abcdefghijklmnopqrstuvwxyz0123456789ABC\n"
+  var t = Top(Mid(In(to_b(text), text), 0), "t")
+  let a = nl(&t, 0)
+  # a Str two levels down, with an offset read
+  var j = 0
+  while j + 1 < t.m.inn.s.len and t.m.inn.s[j + 1] != 'Z' and t.m.inn.s[j] != '\n': j += 1
+  # the list replaced through the chain in the loop: shorter, so the bound changes
+  var k = 0
+  while k < t.m.inn.b.len and t.m.inn.b[k] != '!':
+    if t.m.inn.b[k] == 'u': t.m.inn.b = to_b("short text with no bang")
+    k += 1
+  # the inner struct replaced mid-loop
+  var q = 0
+  while q < t.m.inn.s.len and t.m.inn.s[q] != '#':
+    if t.m.inn.s[q] == 's': t.m = Mid(In([], "0123456789012345678901234#"), 1)
+    q += 1
+  print("{a} {j} {k} {q}")
+  # past the end: the read fails as written
+  var u = Top(Mid(In(to_b(text), text), 0), "u")
+  var r = 0
+  while u.m.inn.b[r] != '!': r += 1
+  print("{r}")

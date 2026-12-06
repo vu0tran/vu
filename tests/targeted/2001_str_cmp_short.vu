@@ -1,0 +1,41 @@
+# attack: < and sorting with short strings (0 to 20 bytes) in every kind of buffer (static text, exact-size copies under 8 bytes, slices, views), differing at each position, with bytes 0 and 255, and one a prefix of the other
+# expect: output 308 7278 7 1 1 1 1 446033855 446033855
+fn h(xs: [Str]) -> Int:
+  var v = 0
+  for s in xs:
+    for i in 0..s.len: v = (v * 31 + int(s[i])) % 1000000007
+    v = (v * 7 + s.len) % 1000000007
+  return v
+
+fn main():
+  let base = "abcdefghijklmnopqrstu"
+  var xs: [Str] = []
+  for n in 0..21:
+    let p = base[0..n]
+    xs.push(p)
+    # differ at each position: lower and higher bytes, and 0 / 255
+    for k in 0..n:
+      if k % 3 == 0:
+        xs.push(p[0..k] + str([byte(0)]) + p[k + 1..n])
+        xs.push(p[0..k] + str([byte(255)]) + p[k + 1..n])
+      else:
+        xs.push(p[0..k] + "A" + p[k + 1..n])
+  var lt = 0
+  var pairs = 0
+  for i in 0..xs.len:
+    for j in 0..xs.len:
+      if xs[i] < xs[j]: lt += 1
+      if xs[i] < xs[j] and xs[j] < xs[i]: pairs += 1
+  let s = sorted(xs)
+  var ok = 1
+  for i in 1..s.len:
+    if s[i] < s[i - 1]: ok = 0
+  var t: [Str] = []
+  for x in xs: t.push(x)
+  t.sort(by: fn(a, b) => a < b)
+  var same = 1
+  for i in 0..s.len:
+    if s[i] != t[i]: same = 0
+  let lits = ["b", "ab", "abc", "abd", "", "a", "abcdefgh", "abcdefg", "abcdefgi"]
+  let ls = sorted(lits)
+  print("{xs.len} {lt % 10000} {ls.len - 2} {ok} {same} {1 if pairs == 0 else 0} {1 if ls[0] == "" and ls[1] == "a" and ls[8] == "b" else 0} {h(s)} {h(t)}")

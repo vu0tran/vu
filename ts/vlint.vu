@@ -364,6 +364,18 @@ type Walker:
   use_ignore: Bool
   ignore_name: Str
 
+# Whether a folder listing (lcache.readdir) may hold the file nm: listed as it is, or a name that
+# could be it under the file system's case folding (one equal ignoring ASCII case, or any name that
+# isn't ASCII); a name with a "/" in it, a path, may be anywhere
+fn may_list(names: [Str], nm: Str) -> Bool:
+  if nm.find("/") >= 0: return true
+  for x in names:
+    if x == nm: return true
+    if x.len == nm.len and x.lower() == nm.lower(): return true
+    for i in 0..x.len:
+      if x[i] >= 128: return true
+  return false
+
 fn load_ignore_file(fs: Fs, dir: Str, name: Str, var w: Walker) -> Bool:
   let text = fs.read(dir + "/" + name) else return false
   var g = lglob.gi_new(dir)
@@ -388,9 +400,10 @@ fn ignored(w: Walker, path: Str, is_dir: Bool) -> Bool:
 fn walk(fs: Fs, ffi: Ffi, dir: Str, var w: Walker, var out: [Str]):
   let names = lcache.readdir(ffi, dir)
   var pushed = 0
-  if load_ignore_file(fs, dir, ".gitignore", &w): pushed += 1
+  # (an ignore file is read only where the folder's listing may hold it: no failed open per folder)
+  if may_list(names, ".gitignore") and load_ignore_file(fs, dir, ".gitignore", &w): pushed += 1
   let iname = w.ignore_name + ""
-  if w.use_ignore and iname != "" and load_ignore_file(fs, dir, iname, &w): pushed += 1
+  if w.use_ignore and iname != "" and may_list(names, iname) and load_ignore_file(fs, dir, iname, &w): pushed += 1
   var k = names.len - 1
   while k >= 0:
     let nm = names[k]

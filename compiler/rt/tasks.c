@@ -510,6 +510,9 @@ static void vu_switch_to(vu_task *t) {
     vu_task *from = vu_cur_task;
     if (t == from) return;
     if (!vu_has_started(t)) __atomic_store_n(&t->started, true, __ATOMIC_RELAXED);
+    /* (a thread's own context only waits for a task to run: switching out of it, a task starts running) */
+    if (from == &vu_base_task) __atomic_add_fetch(&vu_tasks_on, 1, __ATOMIC_RELAXED);
+    else if (t == &vu_base_task) __atomic_sub_fetch(&vu_tasks_on, 1, __ATOMIC_RELAXED);
     bool dying = from == vu_dead;
     from->top = vu_top;
     vu_top = t->top;
@@ -1384,7 +1387,14 @@ static bool vu_connect_to(const char *h, int64_t port, int64_t deadline, void **
                     *out = s;
                     return true;
                 }
-                if (errno != ENOTCONN) { soerr = errno; }
+                if (errno != ENOTCONN) {
+                    /* a refusal that came between the two calls: macOS answers getpeername with
+                       EINVAL then, and the real error is waiting in SO_ERROR */
+                    int ge = errno, se = 0;
+                    socklen_t sl2 = sizeof se;
+                    getsockopt(fd, SOL_SOCKET, SO_ERROR, &se, &sl2);
+                    soerr = se ? se : ge;
+                }
             }
             if (soerr != 0) { last = soerr; break; }
             if ((deadline >= 0 && vu_now_ns() >= deadline) || !vu_wait_fd(s, true, deadline, line)) {

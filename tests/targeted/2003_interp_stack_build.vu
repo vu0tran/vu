@@ -1,0 +1,31 @@
+# attack: interpolations of several pieces built on the stack and copied out at their size: results of 0 to 300 bytes (across the 128-byte buffer at every length), nested ones, ones in recursion, kept in lists and maps, appended to afterwards, and returned
+# expect: output 301 45150 5b 6|ab|ab12|ab12xy 24 1d 35 5 x8-x9-
+fn h(s: Str) -> Int:
+  var v = 0
+  for i in 0..s.len: v = (v * 31 + int(s[i])) % 1000000007
+  return v
+
+fn rec(n: Int) -> Str:
+  if n == 0: return ""
+  return "{rec(n - 1)}{n % 10}-"
+
+fn pair(a: Str, b: Int) -> Str:
+  return "{a}{b}"
+
+fn main():
+  var keep: [Str] = []
+  var m: {Str: Int} = {}
+  var total = 0
+  var pad = ""
+  for n in 0..301:
+    let s = "{pad}{""}"
+    keep.push(s)
+    total += s.len
+    m["{n}:{s.len}"] = n
+    pad += "a"
+  var grown = "{keep[3]}{"b"}"
+  grown += "c"
+  let nested = "{"{"a"}{"b"}"}{1}{"{2}{"xy"}"}"
+  var last = "{pair("x", 8)}-{pair("x", 9)}-"
+  let r = rec(12)
+  print("{keep.len} {total} {grown.len}{"b"} {nested.len}|{nested[0..2]}|{nested[0..4]}|{nested} {r.len} {m.len % 100}{"d"} {r.len + 2 * 0 + 11} {h(r) % 10} {last}")

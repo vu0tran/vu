@@ -1,0 +1,87 @@
+# attack: `return s` of a local Str moves it out even from inside a loop or an inner block (not its last use by position): built in a loop and returned from it, returned from a nested if after later uses in the loop, a literal that was never grown, a string returned while a borrowing closure and a for loop read it (copied), a parameter (copied), a let view of a field (copied), and the caller keeping each result
+# expect: output abcabcabc|x=7|lit|hello!|3:abc|hey|fld|q12345|ok|f9|0123|?
+type Box:
+  name: Str
+
+fn build(n: Int) -> Str:
+  var out = ""
+  var i = 0
+  while true:
+    out += "abc"
+    i += 1
+    if i == n: return out
+
+fn nested(k: Int) -> Str:
+  var s = "x="
+  for i in 0..10:
+    if i == k:
+      s += "{i}"
+      if s.len > 2:
+        return s
+    let t = s + "?"
+    if t.len > 100: return t
+  return "none"
+
+fn lit(b: Bool) -> Str:
+  let s = "lit"
+  while b:
+    return s
+  return "no"
+
+fn frozen(s0: Str) -> Str:
+  var s = s0 + "!"
+  for c in s.chars():
+    if c == "!": return s
+  return ""
+
+fn borrowed(s: Str) -> Str:
+  let f = fn() => s.len
+  var r = "{f()}:" + s
+  if f() > 0:
+    return r
+  return s
+
+fn param(s: Str) -> Str:
+  while s.len > 0:
+    return s
+  return "empty"
+
+fn view(b: Box) -> Str:
+  let n = b.name
+  if n.len > 0:
+    return n
+  return "-"
+
+fn digits(n: Int) -> Str:
+  var out = "q"
+  for i in 1..n + 1:
+    out += "{i}"
+    if i == n:
+      return out
+  return out
+
+fn frozen2(n: Int) -> Str:
+  var s = "f" + "{n}"
+  let f = fn() => s.len
+  while f() > 0:
+    return s
+  return ""
+
+fn fails(n: Int) -> Str throws:
+  var s = ""
+  for i in 0..n:
+    s += "{i}"
+    if i == 3: return s
+  fail "short {s}"
+
+fn main():
+  let a = build(3)
+  let b = nested(7)
+  let c = lit(true)
+  let d = frozen("hello")
+  let e = borrowed("abc")
+  let p = param("hey")
+  let bx = Box("fld")
+  let v = view(bx)
+  let q = digits(5)
+  print(a + "|" + b + "|" + c + "|" + d + "|" + e + "|" + p + "|" + v + "|" + q + "|" + ("ok" if bx.name == "fld" else "bad") + "|" + frozen2(9) + "|" + (fails(9) else "?") + "|" + (fails(2) else "?"))

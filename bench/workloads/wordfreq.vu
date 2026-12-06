@@ -1,0 +1,59 @@
+# Word frequencies: generate text from a vocabulary, split it into words, count them in a map,
+# then print the most common ones (by count, then word).
+
+fn next(var seed: Int) -> Int:
+  seed = (seed * 1103515245 + 12345) % 2147483648
+  return seed >> 8
+
+fn make_vocab(n: Int) -> [Str]:
+  let syll = ["ka", "lo", "mi", "ne", "ru", "ta", "shi", "po", "ve", "do", "an", "el"]
+  var seed = 7
+  var words: [Str] = []
+  for i in 0..n:
+    var w = ""
+    let k = 1 + next(&seed) % 4
+    for j in 0..k:
+      let r = next(&seed) % syll.len
+      w += syll[r]
+    if i % 7 == 3: w = w.upper()
+    words.push(w)
+  return words
+
+fn make_text(vocab: [Str], nwords: Int) -> Str:
+  var seed = 42
+  var s = ""
+  for i in 0..nwords:
+    # skewed: low indices are more common
+    let r = next(&seed) % vocab.len
+    let r2 = next(&seed) % (r + 1)
+    s += vocab[r2]
+    if i % 17 == 16: s += ".\n"
+    elif i % 5 == 4: s += ", "
+    else: s += " "
+  return s
+
+fn main():
+  let n = arg(1, 5000000)
+  let vocab = make_vocab(5000)
+  let text = make_text(vocab, n)
+  var counts: {Str: Int} = {}
+  var total = 0
+  for line in text.split("\n"):
+    for raw in line.split():
+      let w = raw.strip(".,").lower()
+      if w.len == 0: continue
+      counts[w] = counts.get(w, 0) + 1
+      total += 1
+  var keys: [Str] = []
+  for k in counts: keys.push(k)
+  keys.sort(by: fn(a, b) => counts[a] > counts[b] or (counts[a] == counts[b] and a < b))
+  print("words {total} distinct {counts.len}")
+  for i in 0..10:
+    print("{keys[i]} {counts[keys[i]]}")
+  var lens: {Int: Int} = {}
+  for k, c in counts:
+    lens[k.len] = lens.get(k.len, 0) + c
+  var ls: [Int] = []
+  for l in lens: ls.push(l)
+  ls.sort()
+  for l in ls: print("len {l}: {lens[l]}")

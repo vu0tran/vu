@@ -1,0 +1,23 @@
+# attack: a Str's bytes pushed onto a [Byte] one by one (one block copy when the range is inside the string): a literal, a string built at run time, a view of part of one (s[a..b]), a range starting past a prefix, a field's Str onto a field's list, an empty range, and then a range one past the end (the loop as written, failing with the string's message)
+# expect: panic index 5 out of bounds for a string of length 5
+type B:
+  src: Str
+  out: [Byte]
+
+fn main():
+  var o: [Byte] = []
+  let lit = "hello"
+  for i in 0..lit.len: o.push(lit[i])
+  var built = ""
+  for k in 0..300: built += "{k % 10}"
+  for i in 3..built.len: o.push(built[i])
+  let v = built[10..40]
+  for i in 0..v.len: o.push(v[i])
+  var b = B("xyzjson", [1, 2])
+  for i in 3..b.src.len: b.out.push(b.src[i])
+  for i in 2..2: o.push(lit[i])
+  var t = 0
+  for x in o: t += int(x)
+  for x in b.out: t += int(x)
+  print("{o.len} {b.out.len} {t}")
+  for i in 1..lit.len + 1: o.push(lit[i])

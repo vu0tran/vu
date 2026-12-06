@@ -1,0 +1,41 @@
+# attack: s.strip() (lstrip, rstrip, literal chars) and s[a..b] read in place by methods that only read them (lower, upper, replace, find, hex, codes, normalize), comparisons, in, map get and map reads, on variables, fields and list elements, chained (slice then strip then lower), and with an argument that changes s (must copy)
+# expect: output hello|HELLO|  hi|hi  |xyz|a-b|2|6869|104 105|2 0 1 1|7 3 0|9 5|abc|q?|x|1
+type Rec:
+  name: Str
+  tags: [Str]
+
+fn grow(var s: Str) -> Str:
+  s += "!!"
+  return "!"
+
+fn main():
+  let w = "  HeLLo  "
+  let pad = "  hi  "
+  let t = "..xyz,,"
+  var m: {Str: Int} = {"hello": 7, "abc": 3, "q": 9}
+  let r = Rec(" ABC ", ["  q  ", "zz"])
+  let a = w.strip().lower()
+  let b = w.strip().upper()
+  let c = pad.rstrip()
+  let d = pad.lstrip()
+  let e = t.strip(".,")
+  let f = " a b ".strip().replace(" ", "-")
+  let g = t.strip(".,").find("z")
+  let h = pad.strip().hex()
+  let k = pad.strip().codes()
+  var eq = 0
+  if w.strip() == "HeLLo": eq += 1
+  if pad.strip() < "hj": eq += 1
+  if "zz" in t.strip(".,"): eq += 10
+  if "yz" in t.strip(".,"): eq += 100
+  let g1 = m.get(w.strip().lower(), 0)
+  let g2 = m.get(r.name.strip().lower(), 0)
+  let g3 = m.get(pad.strip(), 0)
+  let g4 = m.get(r.tags[0].strip(), 0)
+  let g5 = m.get(w[2..7].strip().lower(), 0) - 2
+  let s1 = r.name.strip().lower()
+  # an argument that changes the variable the view would point into: copied first
+  var v = "  q  "
+  let s2 = v.strip() + grow(&v)
+  let s3 = v[0..1].strip()
+  print("{a}|{b}|{c}|{d}|{e}|{f}|{g}|{h}|{k[0]} {k[1]}|{eq % 10} {eq / 10 % 10} {eq / 100 % 10} {1 if m.len == 3 else 0}|{g1} {g2} {g3}|{g4} {g5}|{s1}|{s2.replace("!", "?")}|x|{s3.len + 1}")

@@ -8098,3 +8098,190 @@ Attack rounds, and what each found:
 5. The full gate on macOS: as the last one, or better (targeted 1324/1324, run_tile 100/100, the same
    11 differential differences), except run_tools: `vu test` left a debug build's .dSYM folder in
    TMPDIR, since its build no longer takes the path parallel forms took (fixed: rm_tree).
+
+**Byte scans through struct fields.** The 16-bytes-a-step skip (c4d_scan.vu) took reads of a Str or
+[Byte] variable only, so a scanner keeping its text in a struct (`p.src[i]`, the usual shape of a
+parser) ran byte by byte. It now takes a Str or [Byte] field of a struct variable, in reads and in
+bounds (`while i + 1 < p.raw.len`). The last block's start is computed once before the loop only when
+the loop writes nothing through that struct: vscan counted only assignments to names, so the first
+version hoisted it past `p.src = "short"` and tested blocks of the freed string (a panic at index 37
+instead of 21, found by the attack test, 1799; fixed by also taking every root the loop writes,
+pp_written). Measured against the commit before (instructions, median of 3; outputs the same):
+vjq's tests 15.71 → 14.22 G (-9.5%), json 3.95 → 3.82 G (-3.4%), vjq_big -0.8%; the other workloads
+within 0.4%. 1798 (two fields, an offset, a field length bound, the struct changed on passes not
+skipped), 1799 (a field replaced by a shorter string mid-loop).
+
+**Copy loops as one block copy.** `for i in a..b: out.push(src[i])` with plain elements (Int, Float,
+Byte, Bool), src a list of the same type or a Str onto a [Byte], now checks `0 <= a <= b <= src.len`
+once, makes room for `b - a` more in out and copies with one memmove; otherwise (and for lists kept
+narrow or as bits) the loop runs as written, with every check it does, so a range past the end fails
+on the same index with the same message. src may be out itself: only its first len elements are read,
+after the room is made (a self-copy whose range reaches past the old length, which reads elements the
+loop itself pushes, takes the loop as written). a and b are names, numbers, fields and + - * of those.
+vjq's input reading appends each chunk this way: vjq_big 6.67 → 5.94 G (-10.9%, 0.73 → 0.59 s); the
+other workloads within 0.6%. Attack rounds: (1) the first version never fired: the loop's statement
+is wrapped in an expression statement node (my own mistake, not a finding); (2) 1800 (distinct lists
+of four kinds, a self-copy through a struct field within the old length and one past it, a > b,
+a == b, an empty source, a list element's field), 1801 (a range past the end, after an empty range
+with a negative bound), 1802 (a negative start), 1803 (Str sources: a literal, a built string, a view
+s[a..b], a struct field, then one past the end): nothing found.
+
+**Fewer copies of strings, and splits of fixed text at compile time.** A batch of small cuts found by
+profiling json, vjq and vlint. `return NAME` of a local Str moves it out from inside a loop or block
+instead of copying it. Appends reserve room inline (`vu_str_reserve`'s common case at the call, the
+rest in `vu_str_grow`), and `s += "text"` and `s += str([b0, b1, ...])` put their bytes straight into
+s (`str([...])` of at most 16 Bytes no longer builds a list). A `let` view of a struct's Str field is
+copied only when the field it views (or a path containing it) is written, not any field of the
+struct (`let s = p.src` while a tokenizer sets `p.pos`). Pieces of static text (split and slice of a
+const or a literal) are that text in place, and `s.split(sep)` of fixed text is split when compiling,
+into a static table. Searches' and sums' chunk bounds (`vu_red_lo`) use 64-bit arithmetic unless the
+range passes 2^32, not a 128-bit division per chunk. Byte scans (c4d_scan.vu) now take chains of
+fields (`it.st.b[i]`) and spans at a variable start (`s[i + v + k]`, `b[o1 + i] != b[o2 + i]`). In
+jq/: `line_at` counts on from its last answer, a native's id is found in the NATIVES text with one
+search, and `fed_lines` finds a line's end with a scannable loop. In ts/vlint: a folder's ignore files
+are opened only when its listing may hold them (about 2,400 failed opens fewer on vtests + probes).
+Measured against aa0d425d (instructions, median of 3; every output's md5 the same): vjq's tests
+14.28 → 2.11 G (-85%; the static pieces and compile-time splits alone take it 11.95 → 3.39 G, since
+its natives table was split on every lookup), json 3.78 → 3.05 G (-19%), vuc check 4.06 → 3.78 G
+(-7%), vuc building C 4.54 → 4.25 G (-6%), vjq_big 5.93 → 5.58 G (-6%), vlint 2.14 → 2.10 G (within
+its noise: its count includes the kernel's work), vgolint 19.97 → 20.18 G (+1%, threaded, and earlier
+pairs measured +0.4%: not shown to be real or noise), the rest within 0.8%. Attack rounds:
+1. return-move: nested functions, captures, match arms, forced memoization (1850). Nothing found.
+2. Views of other fields: methods, list-field views, element structs (round 1); swap and closures
+   over views (round 2) (1852). Nothing found.
+3. The other changes: each one's tests passed clean under the sanitizers on the first run (1851,
+   1853-1860; 1858 checks `str([300])` still panics, 1860 a span read past its end still stops at the
+   bound). Nothing found; the mistakes were mine (test syntax, one expected value computed by hand,
+   then from Python). jq/test.sh passed after every jq change; vlint's outputs on folders with
+   ignore files (exact, upper-case, `--ignore-path`) are the same as before. The full gate and
+   vlint's oxprobe were not run.
+
+**vgolint, 20.2 → 18.6 G.** Four changes, each measured against the one before (instructions, on
+xtools; the output's md5 the same throughout):
+- *Lent strings.* A function that returns one of its parameters' strings (`return t.names[i]`,
+  with or without `+ ""`) gets a second copy, `fn_f__v`, returning a view instead of a copy. A
+  caller uses it where it only reads the result: as an argument, as an operand of `==`, `<` or `+`,
+  or in a `let` (a view that is copied when its owner changes or moves, like other soft views). It
+  falls back to the copying call when another argument changes the owner, when the owner goes to an
+  `own` parameter, or inside a par loop. vgolint -j 1 13.91 → 13.59 G (-2.3%).
+- *vgolint: nilness facts per package.* An imported package's assignments and parents (sc_g3) are
+  built once for the package, not again for every function analyzed in it. -j 1 13.61 → 13.28 G
+  (-2.4%).
+- *vgolint: in-module packages parsed once.* Each worker re-checked these packages' function
+  bodies (depbody) from a fresh parse. The full parse is now kept in the shared tree cache (`full:`
+  keys) and appended. -j 10 19.7 → 18.9 G.
+- *Crowded pool.* Loops the compiler made parallel by itself (vu_par_run_auto, vu_red_nch,
+  vu_pm_go) run in place while running tasks already fill the pool's threads (`vu_tasks_on`,
+  counted where a thread switches into and out of tasks). vgolint's workers are tasks, and the
+  pipelines in their loops only took turns with the other workers on the same cores. -j 10
+  19.0 → 18.8 G, the same as a build with automatic parallel maps turned off. The count costs one
+  atomic add per switch: a channel ping-pong of 1.28 M switches went from 1.045 to 1.056 G (+1%).
+
+Whole suite (run.sh, median of 3, two interleaved runs each): vgolint 20.16/20.19 → 18.66/18.63 G
+(-7.6%). The other workloads moved by under 1% (vlint, json and vuc_c, within run-to-run noise),
+with the same outputs. A smaller try, reserving the body package's tree lists before appending
+(ast.append is 13% of vgolint), saved 0.3% and was dropped.
+
+Attack rounds:
+1. Lent strings, 1900–1902: the owner changed through another argument or a var parameter, moved
+   into an `own` parameter, replaced whole, grown in a loop or captured by a closure while a view
+   lives; views of views, loops with break and early returns, recursion. Nothing found.
+2. Lent strings, 1903: an `own` parameter returned (moved), swap, a map value removed, `Shared`
+   values, a Str parameter reassigned or appended to, a `for var` binding. Nothing found.
+3. Crowded pool, 1904: 24 tasks (more than threads) each running a pipeline, a sum and a filtered
+   push loop, with the same loops outside tasks. Nothing found. Running in place is always allowed
+   (it's what a loop does when the pool is busy), so a wrong count can only cost speed.
+
+Suites: targeted (1333 tests), run_differential (the same 11 differences as before on macOS),
+run_memo, run_tests, run_mt (79 of 80; 754_http_ssrf doesn't build here without OpenSSL headers).
+run_modules and run_json fail on this machine before running anything (ASan's detect_leaks isn't
+supported on macOS). The full gate wasn't run.
+
+**The compiler checking and building itself, 36% fewer instructions.** What changed:
+- `vu check` and debug builds parse loops without their parallel forms (the parser's plain mode),
+  instead of building every wrapper and then never choosing it. Debug builds (`vu run`,
+  `build --debug`) also make no loop versions or tiles, as `vu check` already didn't, so a debug
+  build's C is no longer the optimized build's C (vuc's own: 10% less C). `compiler/build.sh` now
+  takes its fixed point from an optimized build's C, emitted without running the C compiler, and
+  `tests/run_selfhost.sh` does the same.
+- `vu check` (without `--checks`) stops after its last check and doesn't indent or keep `#line`
+  lines of C it throws away.
+- `str([b1, b2, ...])` of 1 to 64 Bytes builds the string from a C array, with no list: a loop of
+  `out += str([c])` and `str([c, c + 1])` 916 M to 661 M instructions.
+- `s.is_utf8()` skips ASCII 8 bytes at a time.
+- In the compiler's own source: the lexer matches operators on bytes and keywords with an `in`
+  list (a switch), the from_json view scan runs only in functions with a from_json let, string
+  chains and C string literals copy less, and a source is checked with `is_utf8` before the
+  byte-by-byte scan that finds where it goes wrong.
+
+Measured (instructions retired, median of 3, Apple M1 Max), the start of this batch against its end:
+
+| workload | before | after |
+|---|---|---|
+| vuc check vuc.vu | 4.046 G, 0.53 s | 2.583 G, 0.33 s |
+| vuc's own C, --debug build | 4.541 G, 7.5 s | 2.895 G, 7.0 s |
+| vlint, vgolint, vjq, vjq_big, json, binarytrees, nbody, fannkuch, nsieve, mandelbrot, spectralnorm, render | | within 1% (the same output) |
+
+Checks and attack rounds:
+1. Debug builds without parallel forms or versions: old and new compilers built and ran 1,350
+   programs (targeted, valid, examples) as debug builds; the only differences were stack-depth
+   counts in deep-recursion tests and races between tasks. `vu check` and `vu check --checks` gave
+   the same output on 1,427 programs. run_cli.sh gained `cli/par_loops.vu` (maps, filters,
+   element loops, sums, searches, pipelines, `for var`): a debug run prints what `--release`
+   prints, and three broken versions of it give the same error from check and build. Nothing found.
+2. `str([...])` of Bytes: element order with side effects, 64 and 65 elements, a zero byte, map
+   keys, chains, `?` and `else` inside the list, Ints that are not Bytes (rejected), 256 (doesn't
+   fit), every place a value can go (1950 to 1954). Three rounds, nothing found.
+3. The lexer: `vu check` and `--checks` of 1,494 programs (the selfhost lexer cases included) the
+   same before and after; run_selfhost.sh unchanged. Nothing found.
+4. `is_utf8`: a bad or cut-off sequence at every offset in and across a word, after a good one and
+   near zero bytes (1955), and 20,000 random strings against Python's strict decoding; 123 sources
+   with a bad byte at different places, and CRLF sources, checked by the old and new compilers.
+   Nothing found.
+
+Not checked: the full gate (not run for this batch); on macOS, run_selfhost.sh's stale-seed check
+and r22_13_chain_20000, and run_cli.sh's `--static` check, fail before and after this batch.
+
+## Ordinary programs: short strings, interpolations, strip, rows of grids (bench/workloads)
+
+Nine new workloads in `bench/workloads/`, each making its own input and running 0.05 to 0.6 s:
+wordfreq (split, lower, strip, count in a map), sortrecs (parse records, sort by several keys),
+csvroll (CSV lines into per-key running sums), calc (an expression tokenizer, parser and evaluator),
+graph (BFS and Dijkstra on an adjacency list), lru (an LRU cache over a map and a list), vm (a
+bytecode interpreter), hof (map, filter and closures over lists of records) and life (the game of
+life on a wrapping `[[Int]]` grid, plus a flood fill). Profiling them found these, all general:
+
+- Short copies and compares without a call: appends, slices and copies of at most 16 bytes use two
+  overlapping loads (`vu_copy_small`), and `<`, `==` and sorts compare strings under 17 bytes with
+  two big-endian loads, in any buffer. `s += "{n}"` writes an Int's digits straight into s.
+- An interpolation of several pieces (`"{a}:{b}"`, not printed) is built in a 128-byte buffer on
+  the stack and copied out once at its size, not grown piece by piece.
+- One-byte searches (`split` on a one-byte separator, `find`) compare the first 16 bytes at once
+  before calling memchr: most fields are shorter than that.
+- `s.strip()` (and `lstrip`, `rstrip`, with literal chars) is read in place when it is only read:
+  by `lower`, `upper`, `replace`, `find` and the other reading methods, comparisons, `in`, and map
+  lookups. Slices are read in place as map keys too (`m[line[a..b]]`, `m.get(s[..k])`).
+- Indexes into a row of a list of lists (`g[up][(x + w - 1) % w]`, `b.rows[y][...]`) are proven in
+  range once before the loop, as they already were for a list variable, when the loop leaves the row
+  index and the rows alone; otherwise they stay checked.
+
+Measured against 7655d76b (instructions retired, median of 3, Apple M1 Max; every output's md5 the
+same): wordfreq 3.037 → 2.606 G (-14%), sortrecs 3.419 → 2.985 G (-13%), csvroll 3.756 → 3.528 G
+(-6%), calc 5.237 → 5.174 G (-1%), lru 4.363 → 3.998 G (-8%), hof 4.624 → 4.247 G (-8%), life
+2.497 → 1.930 G (-23%, all from the row proofs); graph (2.35 G) and vm (1.74 G) unchanged. The
+benchmark suite: vgolint 20.66 → 20.08-20.33 G, vjq 2.12 → 2.05 G, vuc check 3.82 → 3.80 G, vuc
+building C 4.30 → 4.28 G, the rest within 1% (the counts drifted by about 1% during the session:
+the same binaries measured 3.80 and 3.85 G for vuc check an hour apart). Gaps left: graph's hand-written C
+(same algorithm) runs 1.48 G against Vu's 2.36 G, mostly bounds checks on adjacency lists indexed by
+values read from other lists; calc's time is mostly allocating its tree nodes. Attack rounds:
+1. Short copies: print-buffer boundaries and appends that exactly fill a reserve (2000-2002).
+   Nothing found.
+2. Stack-built interpolations: contents checked against Python, shorter and longer than the 128-byte
+   buffer, in loops and nested (2003, 2004). Nothing found. One-byte searches: split and find on
+   all 256 byte values (2005). Nothing found.
+3. Strip and slice views: a default that changes the root, `&` arguments, map keys, loops (round
+   1); sort keys, while conditions, closures (round 2) (2006). Nothing found; two mistakes were
+   mine (a slice past the end that Python clamps, an interpolated list).
+4. Row proofs: rows shorter than the first, a row replaced or pushed to inside the loop, a row
+   index that moves in the inner loop, a row chosen by a field, a row index past the end (2007-2010;
+   the panics match the compiler before the change). Nothing found. The full gate was not run.

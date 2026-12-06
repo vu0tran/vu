@@ -1,0 +1,20 @@
+# attack: a wrapping index into rows of a list of lists where one row is shorter than the first: the proof must fail and the checked loop panic as before
+# expect: panic index 6 out of bounds for a list of length 6
+fn wrapsum(g: [[Int]]) -> Int:
+  let h = g.len
+  let w = g[0].len
+  var t = 0
+  for y in 0..h:
+    let up = (y + h - 1) % h
+    for x in 0..w:
+      let l = (x + w - 1) % w
+      t += g[up][l] + g[y][(x + 1) % w]
+  return t
+
+fn main():
+  var g: [[Int]] = []
+  for y in 0..5:
+    var row: [Int] = []
+    for x in 0..(8 if y != 3 else 6): row.push(x + y)
+    g.push(row)
+  print("{wrapsum(g)}")

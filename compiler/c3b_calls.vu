@@ -784,6 +784,8 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
     root_line.push(cline)
     ref_v.push(base_of(g, croot))
     ref_arg.push(-1)
+  var vr_js: [Int] = []   # (arguments that call a lending copy, and their line in pre: vr_call_ok)
+  var vr_at: [Int] = []
   var def_idx: [Int] = []
   var def_place: [Place] = []
   var def_line: [Int] = []
@@ -870,7 +872,13 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       codes.push("&" + th)
       continue
     else:
+      # (a call whose string result may be lent: its function's lending copy, vr_call_ok)
+      var vr = pt == "Str" and vr_call_ok(&g, e, params, j, a)
+      if vr: g.vr_ids[a.id] = true
       let r = gen(&g, a, pt)
+      if vr:
+        g.vr_ids.remove(a.id)
+        vr = not r.p.ok and r.code.find("fn_" + a.kids[0].name + "__v(", 0) >= 0
       # a borrowing closure can be passed where a function value is borrowed
       let lent = tkind(g, r.ty) == "lfn" and owned_fn(r.ty) == pt
       if tkind(g, pt) == "iface" and r.ty != pt and implements(g, r.ty, pt):
@@ -933,6 +941,9 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           post.push("VU_RGN_DROP(" + rv + ", " + dc[0..dc.len - 1] + ");")
         else:
           pre.push(ct(g, pt) + " " + tv + " = " + code + ";")
+          if vr:
+            vr_js.push(j)
+            vr_at.push(pre.len - 1)
           if not is_copy(g, pt) and not lent: post.push(drop_code(g, pt, tv))
         if by_value(g, pt): codes.push(tv)
         else: codes.push("&" + tv)
@@ -951,6 +962,11 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       pre.push(ct(g, def_ty[di]) + " " + tv + " = " + mc + ";")
       mc = tv
     codes[def_idx[di]] = mc
+  # (a lent string whose variables another argument moved after all: the plain call, which copies)
+  for q in 0..vr_js.len:
+    let a = e.kids[vr_js[q] + 1].kids[0]
+    let roots = vr_roots(&g, a)
+    if vr_moved(g, roots): pre[vr_at[q]] = pre[vr_at[q]].replace("fn_" + a.kids[0].name + "__v(", "fn_" + a.kids[0].name + "(")
   for i in 0..root_v.len:
     if root_mut[i]:
       var count = 0
@@ -1060,6 +1076,12 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
     return wrap(&g, pre, "(" + ck + g.extern_where[name] + "), fn_" + name + "(" + join(codes, ", ") + "))", post, ret)
   let ks = kspec(&g, name, params, codes, pre)
   if ks != "": return wrap(&g, pre, "fn_" + ks + "(" + join(codes, ", ") + ")", post, ret)
+  if spawn_line == 0 and ret == "Str" and g.vr_ids.get(e.id, false) and g.vr_ok.get(name, false):
+    # (its result is only lent: the copy that lends a parameter's string instead of copying it)
+    if not (name in g.vr_done):
+      g.vr_done[name] = true
+      g.vr_want.push(name + "")
+    return wrap(&g, pre, "fn_" + name + "__v(" + join(codes, ", ") + ")", post, ret)
   return wrap(&g, pre, "fn_" + name + "(" + join(codes, ", ") + ")", post, ret)
 
 # The copy of function name for a call passing [Int]s kept narrow to the parameters in m (made once
@@ -1341,6 +1363,11 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
   if n == "str":
     nargs(g, e, 1, "str")
     let a = e.kids[1].kids[0]
+    # str([b0, b1, ...]) of Bytes: the string made from them directly, with no list
+    let bl = byte_list_lit(&g, a)
+    if bl.len > 0:
+      let tv0 = tmp(&g)
+      return CT("({{ " + bl[0] + " vu_str " + tv0 + " = {{0}}; vu_str_cat_bytes(&" + tv0 + ", vu_bl, {bl.len - 1}); " + tv0 + "; }})", "Str")
     let lt = reg(&g, "[Byte]")
     let b = bw_begin(&g, a, lt)
     if b.ty != "[Byte]": err(g, e.line, "str() makes a Str from a [Byte] list; put other values in a string with \"{{x}}\"")
@@ -1917,7 +1944,7 @@ fn text_method(var g: G, e: Node) -> CT:
     err(g, e.line, "s.replace(old, new) takes two Str values")
   let recv = e.kids[0].kids[0]
   let tm = e.kids[0].name
-  if tm == "find" or tm == "rfind" or tm == "count" or tm == "is_alpha" or tm == "is_digit" or tm == "is_space" or tm == "is_alnum" or tm == "is_upper" or tm == "is_lower" or tm == "is_decimal" or tm == "char_count" or tm == "is_utf8": slice_view_ok(&g, recv, e)
+  if tm == "find" or tm == "rfind" or tm == "count" or tm == "is_alpha" or tm == "is_digit" or tm == "is_space" or tm == "is_alnum" or tm == "is_upper" or tm == "is_lower" or tm == "is_decimal" or tm == "char_count" or tm == "is_utf8" or tm == "upper" or tm == "lower" or tm == "hex" or tm == "codes" or tm == "normalize" or tm == "replace": slice_view_ok(&g, recv, e)
   let b = bw_begin(&g, recv, "")
   if b.ty != "Str": err(g, e.line, "." + name + "() is a Str method; this is " + tn(b.ty))
   let rc = b.code
@@ -1985,6 +2012,73 @@ fn split_code(var g: G, rc: Str, sep: Str, line: Int, view: Bool) -> CT:
   let piece = tmp(&g)
   return CT("({{ " + ct(g, lt) + " " + r + " = {{0}}; int64_t " + pos + " = 0; vu_str " + piece + "; while (" + next + "(&(" + rc + "), " + sep + ", &" + pos + ", &" + piece + ", {line})) vu_push_" + mg(g, lt) + "(&" + r + ", " + piece + "); " + r + "; }})", lt)
 
+# A list literal of at most 16 Bytes (Byte values, Byte or Int literals 0..255) as C: first a
+# declaration of them in order, `uint8_t vu_bl[] = {...};`, then one entry per byte; empty when a
+# is anything else
+fn byte_list_lit(var g: G, a: Node) -> [Str]:
+  var out: [Str] = []
+  if a.k != "list" or a.kids.len == 0 or a.kids.len > 16: return out
+  for x in a.kids:
+    let lit = (x.k == "int" and not x.big and x.ival >= 0 and x.ival <= 255) or x.k == "char"
+    if not lit and probe_type(&g, x) != "Byte": return out
+  var cs: [Str] = []
+  for x in a.kids:
+    if x.k == "int": cs.push("{x.ival}")
+    else:
+      let c = value(&g, x, "Byte")
+      cs.push(c.code)
+  out.push("uint8_t vu_bl[] = {{" + join(cs, ", ") + "}};")
+  for c in cs: out.push(c)
+  return out
+
+# Whether e is text fixed when the program is written: a literal, a text const, or those joined with +
+fn fixed_text(g: G, e: Node) -> Bool:
+  if e.k == "str": return all_text(e)
+  if e.k == "bin" and e.op == "+": return fixed_text(g, e.kids[0]) and fixed_text(g, e.kids[1])
+  if e.k == "name" and lookup(g, e.name) < 0 and e.name in g.str_consts: return fixed_text(g, g.str_consts[e.name])
+  return false
+
+# fixed_text's text
+fn fixed_text_of(g: G, e: Node) -> Str:
+  if e.k == "str": return text_of(e)
+  if e.k == "bin": return fixed_text_of(g, e.kids[0]) + fixed_text_of(g, e.kids[1])
+  return fixed_text_of(g, g.str_consts[e.name])
+
+# s.split(sep) and s.split() of fixed text, split here as vu_split_next would at run time (sep "":
+# split on whitespace runs)
+fn split_fixed(t: Str, sep: Str) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  if sep == "":
+    while true:
+      while i < t.len and (t[i] == ' ' or (t[i] >= 9 and t[i] <= 13)): i += 1
+      if i >= t.len: return out
+      var j = i
+      while j < t.len and not (t[j] == ' ' or (t[j] >= 9 and t[j] <= 13)): j += 1
+      out.push(t[i..j])
+      i = j
+  while true:
+    let j = t.find(sep, i)
+    if j < 0:
+      out.push(t[i..t.len])
+      return out
+    out.push(t[i..j])
+    i = j + sep.len
+
+# The list of a fixed text's pieces: copied from a static table of them, each static text in place
+fn split_fixed_code(var g: G, t: Str, sep: Str, line: Int) -> CT:
+  let lt = reg(&g, "[Str]")
+  let ps = split_fixed(t, sep)
+  if ps.len == 0: return CT("((" + ct(g, lt) + "){{0}})", lt)
+  var items: [Str] = []
+  for x in ps: items.push("{{(uint8_t *)" + cstr(x) + ", {x.len}, 0}}")
+  # (named for the whole program, not with tmp(): a split build's check for runtime state copied into
+  # several parts reads function statics by name, and every function's _t2 would look like one)
+  g.split_tabs += 1
+  let tb = "vu_split_tab{g.split_tabs}"
+  let r = tmp(&g)
+  return CT("({{ static const vu_str " + tb + "[] = {{" + join(items, ", ") + "}}; " + ct(g, lt) + " " + r + " = {{0}}; vu_reserve_" + mg(g, lt) + "(&" + r + ", {ps.len}, {line}); memcpy(" + r + ".data, " + tb + ", sizeof " + tb + "); " + r + ".len = {ps.len}; " + r + "; }})", lt)
+
 fn strip_code(name: Str, rc: Str, chars: Str) -> Str:
   var l = "1"
   var r = "1"
@@ -2008,12 +2102,25 @@ fn str_method(var g: G, e: Node) -> CT:
   let na = nargs_of(e)
   if na > 1 or (na == 0 and not optional): err(g, e.line, usage)
   let recv = e.kids[0].kids[0]
-  if name == "startswith" or name == "endswith": slice_view_ok(&g, recv, e)
+  if name == "split" and fixed_text(g, recv):
+    if na == 0: return split_fixed_code(&g, fixed_text_of(g, recv), "", e.line)
+    let sa = e.kids[1].kids[0]
+    if fixed_text(g, sa) and fixed_text_of(g, sa) != "": return split_fixed_code(&g, fixed_text_of(g, recv), fixed_text_of(g, sa), e.line)
+  let stripping = name == "strip" or name == "lstrip" or name == "rstrip"
+  if name == "startswith" or name == "endswith" or stripping: slice_view_ok(&g, recv, e)
   let b = bw_begin(&g, recv, "")
   if b.ty != "Str":
     if name == "join" and b.ty == "[Str]": err(g, e.line, "join is called on the separator, as in Python: \", \".join(items)")
     err(g, e.line, "." + name + "() is a Str method; this is " + tn(b.ty))
   let rc = b.code
+  # (read where it is, by a method or comparison that only reads it: slice_view_ok; a receiver that
+  # is itself such a view is in the same variable's bytes)
+  if stripping and e.id in g.slice_views and (b.p.ok or is_view_code(b)) and na <= 1:
+    var chars = "NULL"
+    if na == 1:
+      let lt = text_of(e.kids[1].kids[0])
+      chars = "&(vu_str){{(uint8_t *)" + cstr(lt) + ", {lt.len}, 0}}"
+    return bw_end(&g, recv, b, strip_code(name, rc, chars).replace("vu_strip(&(", "vu_strip_view(&("), "Str")
   if na == 0:
     if name == "split":
       let sc = split_code(&g, rc, "NULL", e.line, e.id in g.split_views)
@@ -2400,11 +2507,12 @@ type Jz:
 fn jview_scan(var g: G, node: Node, params: [Param]):
   g.jview = {}
   if node.kids.len < 2: return
+  var cands: [Node] = []
+  jz_lets(node.kids[1], &cands)
+  if cands.len == 0: return
   var decls: {Str: Int} = {}
   for pa in params: decls[pa.name] = decls.get(pa.name, 0) + 1
   jz_decls(node.kids[1], &decls)
-  var cands: [Node] = []
-  jz_lets(node.kids[1], &cands)
   for c in cands:
     if c.flag or decls.get(c.name, 0) != 1 or c.kids.len != 1: continue
     let init = c.kids[0]
@@ -2834,12 +2942,35 @@ fn split_args(var g: G, e: Node, params: [Param]):
 # ==, < or in: the slice can be read where it is in s, when s is a variable (or a field or element of
 # one) and nothing else in the expression names it (an argument passing it with & could change it
 # while the view points in).
+#
+# s.strip() (lstrip, rstrip; with no argument or a literal one) is read where it is the same way: the
+# bytes of s without the stripped ends, instead of a copy of them (vu_strip_view).
 fn slice_view_ok(var g: G, x: Node, whole: Node):
+  if x.k == "call" and strip_viewable(x):
+    let sroot = root_name_node(x.kids[0].kids[0])
+    if sroot == "" or mentions_except(whole, x.id, sroot): return
+    g.slice_views[x.id] = true
+    return
   if x.k != "slice": return
   let root = root_name_node(x.kids[0])
   if root == "": return
   if mentions_except(whole, x.id, root): return
   g.slice_views[x.id] = true
+
+# A borrowed Str that is a view into a variable's bytes (a slice or strip read where it is), which a
+# view of it may point into as well: dropping it frees nothing.
+fn is_view_code(b: Bw) -> Bool:
+  return b.mode == 3 and (b.gcode.startswith("vu_str_slice_view(") or b.gcode.startswith("vu_strip_view("))
+
+# x is s.strip(), s.lstrip() or s.rstrip(), with no argument or one of literal text
+fn strip_viewable(x: Node) -> Bool:
+  if x.kids.len == 0 or x.kids[0].k != "field": return false
+  let m = x.kids[0].name
+  if m != "strip" and m != "lstrip" and m != "rstrip": return false
+  if x.kids.len == 1: return true
+  if x.kids.len != 2: return false
+  let a = x.kids[1]
+  return a.name == "" and a.kids.len == 1 and a.kids[0].k == "str" and all_text(a.kids[0])
 
 # Whether e names `name` anywhere outside the node with id skip.
 fn mentions_except(e: Node, skip: Int, name: Str) -> Bool:

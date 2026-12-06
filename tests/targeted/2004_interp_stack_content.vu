@@ -1,0 +1,29 @@
+# attack: stack-built interpolations with distinct bytes and format specs (.3, width, hex) across the 128-byte buffer, a string rebuilt from itself, kept in a list
+# expect: output 806680659 836623577 501
+type P:
+  name: Str
+  n: Int
+  f: Float
+
+fn h(s: Str) -> Int:
+  var v = 0
+  for i in 0..s.len: v = (v * 31 + int(s[i])) % 1000000007
+  return v
+
+fn label(p: P) -> Str:
+  return "{p.name}#{p.n}:{p.f:.3}|{p.n:5}|{p.n:x}"
+
+fn main():
+  var alpha = ""
+  for i in 0..300: alpha += str([byte(33 + i % 90)])
+  var acc = 0
+  var all: [Str] = []
+  for n in 0..200:
+    let s = "{alpha[0..n]}#{n}{alpha[n..n + n % 7]}"
+    acc = (acc + h(s)) % 1000000007
+    all.push(s)
+    let t = label(P(alpha[0..n], n * 1000003, float(n) / 7.0))
+    acc = (acc + h(t)) % 1000000007
+  var big = ""
+  for s in all: big = "{big}{s.len}"
+  print("{acc} {h(big)} {big.len}")

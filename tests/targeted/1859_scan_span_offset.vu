@@ -1,0 +1,52 @@
+# attack: byte scans reading spans at a variable start (s[i + v], b[o1 + i] against b[o2 + i], const and literal parts added): mismatch at every distance from 0 to 40 in a long [Byte], equal spans to their end, a negative counter with a positive start, a start that changes inside the loop (on a pass that isn't skipped), a const start, a Str, a search past the span's end that stops at the bound, and a start beyond 2^60 that never reads
+# expect: output 292|-1|15|51|2|27|30|-4
+const BASE = 7
+
+fn mism(b: [Byte], o1: Int, o2: Int, n: Int) -> Int:
+  for i in 0..n:
+    if b[o1 + i] != b[o2 + i]: return i
+  return -1
+
+fn main():
+  var b: [Byte] = []
+  for r in 0..3:
+    for k in 0..100: b.push(byte(97 + k % 23))
+  # every mismatch distance: b[200 + d] changed, compared against the copy at 0 + 23 * 4 = 92 (same bytes)
+  var total = 0
+  for d in 0..41:
+    var c = b[0..b.len]
+    c[69 + 23 + d] = '#'
+    total += mism(c, 69, 69 + 23, 60) - 0 * d
+  # equal to the end
+  let eq = mism(b, 0, 23, 77)
+  # a negative counter, positive start
+  let s = "..............................xxxxxxxxxxxxxxxxxxxx!yz"
+  var i = -10
+  let st = 15
+  while i < 20 and s[i + st] != 'x': i += 1
+  # the start moving: on a pass that finds '!' it jumps ahead
+  var j = 0
+  var o = 4
+  var hits = 0
+  let t = "abcdefghijklmnop!qrstuvwxyz0123456789!ABCDEFGHIJKLMNOPQRSTU"
+  let tl = t.len - 8
+  while j < tl and t[j + o] != 'A':
+    if t[j + o] == '!':
+      hits += 1
+      o += 1
+    j += 1
+  # a const start, and a literal part
+  let u = "0123456789abcdefghijklmnopqrstuvwxyzXYZ"
+  var q = 0
+  let ul = u.len - 9
+  while q < ul and u[q + BASE + 2] != 'X': q += 1
+  # past the span's end: the bound stops it
+  var w = 0
+  let lim = 30
+  while w < lim and u[w + 3] != '?': w += 1
+  # a start beyond 2^60: the loop is never entered, so nothing is read
+  let far = 1 << 61
+  var z = -4
+  let zl = 0 - 4
+  while z < zl and u[z + far] != 'q': z += 1
+  print("{total}|{eq}|{i}|{j}|{hits}|{q}|{w}|{z}")

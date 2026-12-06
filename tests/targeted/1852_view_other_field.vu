@@ -1,0 +1,66 @@
+# attack: a let view of a struct's Str field (let s = p.src, a slice, a strip, a split) is not copied when another field is written (p.text, p.pos), but is when its own field, a field it's under, the whole struct, a var parameter (&p, &p.src) or an element's struct changes; each view must still read the text it had
+# expect: output abcdef|cd|xy|c:3|abcdef!|n1/n1-2|in/in+|w1/w2|v1/v1:|src/src.|e0/e0#|ab/d
+type In:
+  name: Str
+  k: Int
+
+type P:
+  src: Str
+  text: Str
+  pos: Int
+  inner: In
+
+fn grow(var s: Str):
+  s += "!"
+
+fn bump(var p: P):
+  p.src += "+"
+
+fn main():
+  var p = P("abcdef", "", 0, In("n1", 0))
+  let s = p.src
+  let t = p.src[2..4]
+  let u = "  xy ".strip()
+  let parts = p.src.split("c")
+  for i in 0..3:
+    p.text = s[i..i + 1]
+    p.pos += 1
+    p.inner.k += 1
+  let r1 = s + "|" + t + "|" + u + "|" + p.text + ":{p.pos}"
+  # its own field: copied first
+  let s2 = p.src
+  grow(&p.src)
+  let r2 = s2 + "!" if s2 == "abcdef" else "bad"
+  # a field the view is under
+  let n = p.inner.name
+  p.inner = In("n1-2", 5)
+  let r3 = n + "/" + p.inner.name
+  # the whole struct through a var parameter
+  var q = P("in", "", 0, In("", 0))
+  let qs = q.src
+  bump(&q)
+  let r4 = qs + "/" + q.src
+  # the whole struct replaced
+  var w = P("w1", "", 0, In("", 0))
+  let ws = w.src
+  w = P("w2", "", 0, In("", 0))
+  let r5 = ws + "/" + w.src
+  # a nested field beside the view's
+  var v = P("v1", "", 0, In("v1", 0))
+  let vn = v.inner.name
+  v.inner.k = 9
+  v.inner.name += ":"
+  let r6 = vn + "/" + v.inner.name
+  # a split's pieces while the field they're in changes
+  var z = P("src", "", 0, In("", 0))
+  let zs = z.src.split(",")
+  z.text = "t"
+  z.src += "."
+  let r7 = zs[0] + "/" + z.src
+  # an element's struct
+  var es = [P("e0", "", 0, In("", 0))]
+  let e0 = es[0].src
+  es[0].text = "x"
+  es[0].src += "#"
+  let r8 = e0 + "/" + es[0].src
+  print(r1 + "|" + r2 + "|" + r3 + "|" + r4 + "|" + r5 + "|" + r6 + "|" + r7 + "|" + r8 + "|" + parts[0] + "/" + parts[1][0..1])

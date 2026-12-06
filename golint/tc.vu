@@ -170,6 +170,8 @@ type Prog:
   body_noret: {Int: Int} = {}
   body_pure: {Int: Int} = {}
   body_nil: {Int: [Int]} = {}
+  # (sc_g3.imported_nil: an imported package's assignments and parents, built once for all its functions)
+  nil_pk: {Int: NilPk} = {}
   body_even: {Str: Bool} = {}
   print_packages: {Str: Bool} = {}
   print_wrappers: {Str: Int} = {}
@@ -975,6 +977,18 @@ fn methods_of(var g: Prog, fs: Fs, o: Int) -> [Int]:
   if name in g.pk[pi].mbyname:
     for m in g.pk[pi].mbyname[name]: out.push(m)
   return out
+
+# What sc_g3's nilness reads of a whole package (sc_g3.NS's fields of the same names): built once per
+# imported package, lent to each of its functions' analysis
+type NilPk:
+  rhs: {Int: Int} = {}
+  xrhs: {Int: Int} = {}
+  xstmt: {Int: Int} = {}
+  parent: [Int] = []
+  encl: {Int: Int} = {}
+  outer: {Int: Int} = {}
+  defs: {Int: [Int]} = {}
+  busy: Bool = false
 
 # A file's text, or ok false when it can't be read
 type Src:
@@ -2636,6 +2650,45 @@ fn add_target(var g: Prog, fs: Fs, path: Str, dir: Str, srcs: [Str]) -> Int:
   collect(&g, pi)
   check_target(&g, fs, pi)
   return pi
+
+# add_target for an in-module package's function bodies (depbody), its files given by path and text:
+# each file parsed whole once for the run (Prog.dast, keyed "full:" + its path: every worker needing the
+# package's bodies shares the tree) and copied in by ast.append, as an imported package's files are.
+fn add_target_shared(var g: Prog, fs: Fs, path: Str, dir: Str, paths: [Str], srcs: [Str]) -> Int:
+  let pi = g.pk.len
+  var p = new_pk(path, dir)
+  p.target = true
+  g.pk.push(p)
+  for i in 0..srcs.len:
+    let src = srcs[i]
+    let pf = g.dast.get("full:" + paths[i], fn(k) => parse_full(src))
+    let fi = g.pk[pi].roots.len
+    let base = ast.append(&g.pk[pi].t, pf.value.t, fi)
+    let root = pf.value.root + base
+    var cm: [Int] = []
+    for x in pf.value.cmts: cm.push(x)
+    g.pk[pi].cmts.push(cm)
+    g.pk[pi].roots.push(root)
+    g.pk[pi].srcs.push(src + "")
+    g.pk[pi].imps.push(ast.items(g.pk[pi].t, g.pk[pi].t.b[root]))
+    g.pk[pi].iname.push({})
+    if g.pk[pi].name.len == 0:
+      let nmid = g.pk[pi].t.s[g.pk[pi].t.a[root]]
+      g.pk[pi].name = g.pk[pi].t.names[nmid] + ""
+  ensure(&g, pi)
+  collect(&g, pi)
+  check_target(&g, fs, pi)
+  return pi
+
+# A file parsed whole on its own (add_target_shared), as add_src parses it
+fn parse_full(src: Str) -> DepFile:
+  var ps = parse.parser(scan.scanner(src + "", scan.keywords()), ast.new_ast(), 0)
+  let root = parse.parse_file(&ps)
+  var t = ast.new_ast()
+  swap(&t, &ps.t)
+  var cm: [Int] = []
+  swap(&cm, &ps.sc.comments)
+  return DepFile(t, root, cm)
 
 # The same for a package already parsed (its tree moves in; take it back with swap).
 fn add_target_ast(var g: Prog, fs: Fs, path: Str, dir: Str, var t: ast.Ast, roots: [Int]) -> Int:

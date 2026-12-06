@@ -1,0 +1,37 @@
+# attack: pieces of static text (a const's or a literal's split, by a separator and by whitespace, and its slices) are that text in place, never freed: kept in a list past the function, appended to (each copies first), made a map key, put in a struct, re-sliced (s = s[1..]), a slice of a slice, an empty piece, and the same for a string built at run time (copied pieces), with the source dropped while the pieces live on
+# expect: output abc/de!/f|abc,de,f,|2|xbc|bc:c|x|ab|z!|abc de|7|[]|ok
+const WORDS = "abc de f"
+
+type Keep:
+  w: Str
+
+fn pieces() -> [Str]:
+  return WORDS.split(" ")
+
+fn tail(s: Str) -> Str:
+  return s[1..s.len]
+
+fn main():
+  var ps = pieces()
+  ps[1] += "!"
+  let r1 = ps[0] + "/" + ps[1] + "/" + ps[2]
+  var csv = "abc,de,f,".split(",")
+  let r2 = csv[0] + "," + csv[1] + "," + csv[2] + "," + csv[3]
+  var m: {Str: Int} = {}
+  for w in WORDS.split():
+    m[w] = w.len
+  var k = Keep(WORDS[0..3])
+  k.w = "x" + k.w[1..3]
+  var t = WORDS[0..3]
+  t = t[1..t.len]
+  let tt = tail(tail(WORDS[0..3]))
+  var built = ("x" + "yz ab").split(" ")
+  let one = built[0][0..1]
+  built = []
+  var lit = "z"[0..1]
+  lit += "!"
+  let joined = WORDS[0..6]
+  var total = 0
+  for w in "a bb cccc".split(" "): total += w.len
+  let empty = WORDS[3..3]
+  print(r1 + "|" + r2 + "|{m["de"]}|" + k.w + "|" + t + ":" + tt + "|" + one + "|" + ps[0][0..2] + "|" + lit + "|" + joined + "|{total}|[" + empty + "]|" + ("ok" if csv[3] == "" and m.len == 3 else "bad"))

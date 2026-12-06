@@ -1,0 +1,65 @@
+# CSV round trip: build lines of a sales report with formatting, join them into a document,
+# then parse it back (split, int, float), aggregate by region and product, and print a report.
+
+type Sale:
+  id: Int
+  region: Str
+  product: Str
+  qty: Int
+  price: Float
+
+fn next(var seed: Int) -> Int:
+  seed = (seed * 1103515245 + 12345) % 2147483648
+  return seed >> 8
+
+fn csv_line(s: Sale) -> Str:
+  return "{s.id},{s.region},{s.product},{s.qty},{s.price:.2}"
+
+fn main():
+  let n = arg(1, 1500000)
+  let regions = ["north", "south", "east", "west", "central"]
+  let products = ["widget", "gadget", "doohickey", "gizmo", "sprocket", "flange", "bolt"]
+  var seed = 3
+  var lines: [Str] = ["id,region,product,qty,price"]
+  for i in 0..n:
+    let r = next(&seed) % regions.len
+    let p = next(&seed) % products.len
+    let q = 1 + next(&seed) % 50
+    let pr = float(100 + next(&seed) % 9900) / 100.0
+    lines.push(csv_line(Sale(i, regions[r], products[p], q, pr)))
+  let doc = "\n".join(lines)
+  print("doc bytes {doc.len}")
+
+  var by_region: {Str: Float} = {}
+  var by_product: {Str: Int} = {}
+  var by_pair: {Str: Int} = {}
+  var bad = 0
+  var first = true
+  for line in doc.split("\n"):
+    if first:
+      first = false
+      continue
+    let f = line.split(",")
+    if f.len != 5:
+      bad += 1
+      continue
+    let q = int(f[3]) else -1
+    let price = float(f[4]) else -1.0
+    if q < 0 or price < 0.0:
+      bad += 1
+      continue
+    by_region[f[1]] = by_region.get(f[1], 0.0) + float(q) * price
+    by_product[f[2]] = by_product.get(f[2], 0) + q
+    let key = f[1] + "/" + f[2]
+    by_pair[key] = by_pair.get(key, 0) + 1
+  var out = ""
+  for r, v in by_region: out += "{r}: {v:.2}\n"
+  for p, q in by_product: out += "{p}: {q}\n"
+  var top = ""
+  var topn = 0
+  for k, c in by_pair:
+    if c > topn:
+      topn = c
+      top = k + ""
+  out += "pairs {by_pair.len}, top {top} {topn}, bad {bad}"
+  print(out)

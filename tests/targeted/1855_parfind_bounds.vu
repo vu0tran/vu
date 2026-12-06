@@ -1,0 +1,24 @@
+# attack: searches on threads split their range into chunks (vu_red_lo, 64-bit arithmetic unless the range is over 2^32 passes): a range of 2^41 passes and one of nearly 2^64 (the 128-bit path) with early hits, a short range far from 0, one past 2^62, and a range of 150 passes (one pass a chunk) hit at its end and missed
+# expect: output -1099511627771 -9223372036854775790 8589934892 4611686018427388615 149 -1
+fn h(i: Int) -> Int:
+  var x = i % 1000003
+  if x < 0: x += 1000003
+  for k in 0..60: x = (x * 31 + k) % 1000003
+  return x
+
+fn first(lo: Int, hi: Int, want: Int) -> Int:
+  for i in lo..hi:
+    if h(i) == want: return i
+  return -1
+
+fn main():
+  let big = 1 << 40
+  let a = first(-big, big, h(-big + 5))
+  let mn = -9223372036854775807 - 1
+  let mx = 9223372036854775807
+  let b = first(mn + 10, mx - 10, h(mn + 18))
+  let c = first((1 << 33) + 200, (1 << 33) + 1200, h((1 << 33) + 300))
+  let d = first((1 << 62) + 300, (1 << 62) + 900, h((1 << 62) + 711))
+  let e = first(0, 150, h(149))
+  let f = first(0, 150, -5)
+  print("{a} {b} {c} {d} {e} {f}")

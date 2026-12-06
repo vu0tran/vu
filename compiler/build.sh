@@ -22,12 +22,14 @@ cat c1_front.vu c2_types.vu c3_expr.vu c3b_calls.vu c4_stmt.vu c4b_soa.vu c4c_ti
 # that can't do it gets the plain build. The releases' compiler is built that way.)
 pgo=""
 [ "${VU_PGO:-0}" = 1 ] && pgo="--pgo"
-# (VU_MEMO=off: no functions cached by default, so that this optimized build's C is the --debug one's)
+# (VU_MEMO=off: no functions cached by default, here and in stage 3's build below, whose C must equal this)
 VU_MEMO=off "$work/s1" build vuc.vu -o "$work/s2" --emit-c "$work/2.c" ${pgo:+--pgo "check vuc.vu"} \
   || { [ -n "$pgo" ] && echo "build.sh: the profile-guided build failed; building without it" \
        && VU_MEMO=off "$work/s1" build vuc.vu -o "$work/s2" --emit-c "$work/2.c"; } \
   || { echo "FAIL: stage 1 can't build vuc.vu"; exit 1; }
-"$work/s2" build vuc.vu --debug -o "$work/s3" --emit-c "$work/3.c" || { echo "FAIL: stage 2 can't build vuc.vu"; exit 1; }
+# (stage 3's C only, with no C compiler run (CC=true): an optimized build's, as stage 2's is, since a
+# --debug build makes no loop copies)
+VU_MEMO=off CC=true "$work/s2" build vuc.vu -o "$work/s3" --emit-c "$work/3.c" || { echo "FAIL: stage 2 can't build vuc.vu"; exit 1; }
 if ! cmp -s "$work/2.c" "$work/3.c"; then echo "FAIL: no fixed point (stage 2 and stage 3 make different C)"; exit 1; fi
 cp "$work/s2" vuc.new && mv vuc.new vuc
 cp "$work/2.c" vuc_seed.c

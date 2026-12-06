@@ -612,6 +612,49 @@ fn gen_rs_copies(var g: G, items: [Node], var ri: Int):
     g.sigs.push("static inline void fn_" + name + "__rs(" + np + ")")
     g.bodies.push(body)
 
+# Lent strings (see c4_stmt.vu): a function returning Str (not failing, not generic) with a return of
+# a string inside a parameter that isn't own (return p.name, return t.names[i] + "")
+fn vr_prepare(var g: G, items: [Node]):
+  for it in items:
+    if it.k != "fn" or it.op == "extern" or it.op == "sig" or it.kids.len < 2 or it.name == "main": continue
+    if not (it.name in g.fns) or it.name in g.gfn_nodes or g.fns[it.name].fails or g.fns[it.name].ret != "Str": continue
+    var ps: {Str: Bool} = {}
+    for pa in g.fns[it.name].params:
+      if not pa.is_own: ps[pa.name] = true
+    if ps.len > 0 and vr_returns(it.kids[1], ps): g.vr_ok[it.name] = true
+
+fn vr_returns(e: Node, ps: {Str: Bool}) -> Bool:
+  if e.k == "lambda" or e.k == "fnstmt": return false
+  if e.k == "return" and e.kids.len == 1:
+    var x = e.kids[0].k == "bin" and e.kids[0].op == "+" and e.kids[0].kids[1].k == "str" and all_text(e.kids[0].kids[1]) and text_of(e.kids[0].kids[1]) == ""
+    if x: x = vr_syn_place(e.kids[0].kids[0]) and root_name_node(e.kids[0].kids[0]) in ps
+    else: x = vr_syn_place(e.kids[0]) and root_name_node(e.kids[0]) in ps
+    if x: return true
+  for c in e.kids:
+    if vr_returns(c, ps): return true
+  return false
+
+# fn_f__v: f with its returns of a parameter's string lending it (vr_on: s_return)
+fn gen_vr_copies(var g: G, items: [Node], var wi: Int):
+  while wi < g.vr_want.len:
+    let name = g.vr_want[wi] + ""
+    wi += 1
+    var ps: {Str: Bool} = {}
+    for pa in g.fns[name].params:
+      if not pa.is_own: ps[pa.name] = true
+    g.vr_params = ps
+    g.vr_on = true
+    gen_fn(&g, items, name)
+    g.vr_on = false
+    g.vr_params = {}
+    var sig = g.sigs.pop()
+    let body = g.bodies.pop()
+    let head = " fn_" + name + "("
+    let at = sig.find(head)
+    sig = sig[0..at] + " fn_" + name + "__v(" + sig[at + head.len..sig.len]
+    g.sigs.push(sig)
+    g.bodies.push(body)
+
 # fn_<name>__vf: name generated as a tried copy (see "loop versioning" in c4_stmt.vu), with the flag as
 # its last parameter. If its C would call anything else, the copy only records a failure.
 fn gen_vf_fn(var g: G, items: [Node], name: Str):
@@ -1780,6 +1823,7 @@ fn build(var g: G, items: [Node]) -> Str:
   len_prepare(&g, items)
   nl_prepare(&g, items)
   rs_prepare(&g, items)
+  vr_prepare(&g, items)
   field_ranges(&g, items)
   var qi = 0
   while qi < g.fn_queue.len:   # registers types as it goes, and generic instances as they're used
@@ -1808,14 +1852,20 @@ fn build(var g: G, items: [Node]) -> Str:
   # and the copies with proven arithmetic unchecked (rprove in c4_stmt.vu), which may need more of either
   var vi = 0
   var ri = 0
+  var wi = 0
   gen_rs_copies(&g, items, &ri)
+  gen_vr_copies(&g, items, &wi)
   gen_tried_copies(&g, items, &vi)
   gen_rs_copies(&g, items, &ri)
+  gen_vr_copies(&g, items, &wi)
   box_variants(&g, items)
   gen_tried_copies(&g, items, &vi)
   gen_rs_copies(&g, items, &ri)
+  gen_vr_copies(&g, items, &wi)
   check_grants(g, items)
   if g.memo != "": memo_pass(&g, items)
+  # (vu check: every error has been found; the rest only puts the C together)
+  if g.c_off: return ""
   var out: [Str] = []
   if g.uses_tasks: out.push("#define VU_MT 1   /* tasks run on several threads */")
   out.push(rt_runtime())
@@ -2469,7 +2519,7 @@ fn norm_path(p: Str) -> Str:
   if body == "": return "."
   return body
 
-fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, var file_caps: [Str]) -> [Node]:
+fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, var file_caps: [Str], plain: Bool) -> [Node]:
   var items: [[Node]] = []
   var mod_names = [""]
   var index: {Str: Int} = {}      # a module's path -> its index
@@ -2478,7 +2528,7 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
   var owners = [-1]                  # each file: the package it's in (-1 the program, -2 std)
   files.push(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json))
   let toks = lex(ctx, src, 0, 0)
-  var p0 = Parser(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), toks, 0, 0, 0)
+  var p0 = Parser(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), toks, 0, 0, 0, plain)
   items.push(parse_program(&p0))
   # A library (export fn and no main) gets an empty main, so it builds like a program.
   var has_main = false
@@ -2488,7 +2538,7 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
     if it.k == "fn" and it.op == "export": has_export = true
   if has_export and not has_main:
     let mtoks = lex(ctx, "fn main():\n  return\n", 0, 0)
-    var pm = Parser(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), mtoks, 0, p0.nid, 0)
+    var pm = Parser(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), mtoks, 0, p0.nid, 0, plain)
     var mi = parse_program(&pm)
     mi[0].v = "(library)"   # (not in vu check --index)
     move_nodes(&mi, &items[0])
@@ -2560,7 +2610,7 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
       mod_names.push(iname + "")
       let mtoks = lex(mctx, msrc, 0, k << 24)
       # node ids must be unique across files: the caches are keyed by them
-      var pm = Parser(Ctx(mctx.path, copy_strs(mctx.lines), mctx.json), mtoks, 0, k << 32, 0)
+      var pm = Parser(Ctx(mctx.path, copy_strs(mctx.lines), mctx.json), mtoks, 0, k << 32, 0, plain)
       items.push(parse_program(&pm))
     fi += 1
   # what each file may receive: everything for the program and std ("std" marks std, which may also
@@ -2659,7 +2709,7 @@ fn copy_names(m: {Str: Str}) -> {Str: Str}:
 # links: the libraries extern blocks need; has_ext: whether the program has extern blocks at all.
 # versions: loops may be generated in several copies (see "loop versioning" in c4_stmt.vu, and
 # c4c_tile.vu's nests); off with VU_NO_VERSIONING=1, which tests use to compare the two.
-fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str, par_omp: Bool, memo: Str, pm_off: Bool, nl_on: Bool, scan_on: Bool, fj_on: Bool) -> Str:
+fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str, par_omp: Bool, memo: Str, pm_off: Bool, nl_on: Bool, scan_on: Bool, fj_on: Bool, c_off: Bool) -> Str:
   # Panic locations pack the line into 24 bits (the file into the rest).
   # (a final newline doesn't start another line)
   var nlines = ctx.lines.len
@@ -2667,7 +2717,8 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   if nlines > 16777215: report(ctx, 16777216, "a source file can have at most 16,777,215 lines")
   var files: [Ctx] = []
   var file_caps: [Str] = []
-  var items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps)
+  # (with every parallel map off, the parser makes no parallel forms for the generator to skip)
+  var items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps, pm_off)
   if fj_on: fj_split(&items)
   var g = new_gen(ctx, &files)
   swap(&g.file_caps, &file_caps)
@@ -2681,6 +2732,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   g.par_omp = par_omp
   g.pm_off = pm_off
   g.nl_on = nl_on
+  g.c_off = c_off
   g.fj_on = fj_on
   g.scan_on = scan_on
   memo_setup(&g, memo)
@@ -3775,7 +3827,7 @@ fn pure_cmd(fs: Fs, os: Os, path: Str, verbose: Bool) -> Int:
   var files: [Ctx] = []
   var caps: [Str] = []
   let stdd = std_dir(os)
-  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps)
+  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false)
   write(pure_text(items, files, stdd, verbose))
   return 0
 
@@ -3848,6 +3900,7 @@ fn without_ext(path: Str) -> Str:
 # Where the first byte of an invalid UTF-8 sequence is, or -1. The same rules as Python's strict
 # decoder (Unicode table 3-7): no overlong forms, no surrogates, nothing above U+10FFFF.
 fn utf8_error(s: Str) -> Int:
+  if s.is_utf8(): return -1
   var i = 0
   while i < s.len:
     let b = s[i]
@@ -4007,7 +4060,7 @@ fn def_cmd(fs: Fs, os: Os, name: Str, path: Str, dups: Bool) -> Int:
   var files: [Ctx] = []
   var caps: [Str] = []
   let stdd = std_dir(os)
-  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps)
+  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false)
   # (name, where, the definition's first line), in the order found
   var names: [Str] = []
   var wheres: [Str] = []
@@ -4637,13 +4690,16 @@ fn main(fs: Fs, os: Os):
   # (vu check without a report makes no loop copies: they add no errors, and it's 6% quicker on vlint)
   # (nor the parallel forms of loops: checking takes each loop as written, which the forms only copy;
   # a debug build has none either, as it has no parallel recursion: its C compiled quickly matters more)
-  let versioning = os.env("VU_NO_VERSIONING") != "1" and (cmd != "check" or report != "")
+  # (and a debug build (vu run, build --debug) makes no loop copies either: they run as the loop as
+  # written does, and at -O0 they're only more C to compile; the compiler's own --debug build: 8% less
+  # of the front end's work, 10% less C)
+  let versioning = os.env("VU_NO_VERSIONING") != "1" and (cmd != "check" or report != "") and not ((debug or (cmd == "run" and not release)) and not profile)
   # (adaptive memoization by default in an optimized build: memo_auto; VU_MEMO=off for none)
   var memo_c = memo
   if memo == "" and cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and not wasm and not lib and os.env("VU_MEMO") != "off":
     memo_c = "auto"
     if os.env("VU_MEMO_REPORT") == "auto": memo_c = "autoreport"
-  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, versioning, &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1", memo_c, os.env("VU_PARMAP") == "off" or (cmd == "check" and report == "") or (cmd != "check" and (debug or (cmd == "run" and not release)) and not profile), os.env("VU_NL") != "0", os.env("VU_SCAN") != "0", cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and not wasm and not lib and os.env("VU_PAR_OMP") != "1" and os.env("VU_FJ") != "0")
+  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, versioning, &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1", memo_c, os.env("VU_PARMAP") == "off" or (cmd == "check" and report == "") or (cmd != "check" and (debug or (cmd == "run" and not release)) and not profile), os.env("VU_NL") != "0", os.env("VU_SCAN") != "0", cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and not wasm and not lib and os.env("VU_PAR_OMP") != "1" and os.env("VU_FJ") != "0", cmd == "check" and report == "")
   let t1 = os.clock()
   if cmd == "check":
     # Every error comes from the front end, so stopping here gives the full answer without gcc.

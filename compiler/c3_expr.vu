@@ -466,6 +466,25 @@ fn bw_begin(var g: G, e: Node, expect: Str) -> Bw:
   let tv = tmp(&g)
   return Bw(3, tv + "", r.ty, r.code, tv, copy_place(r.p))
 
+# bw_begin for a Str operand e of an operation whose other operand is other: a call whose result is
+# only read here calls its function's lending copy (vr_roots) when other changes none of the variables
+# it would lend from (vr_bw_check, after other is made, takes the plain call back if other moved one).
+fn vr_bw_begin(var g: G, e: Node, other: Node) -> Bw:
+  let roots = vr_roots(&g, e)
+  if roots.len == 0 or vr_touches(&g, other, roots): return bw_begin(&g, e, "")
+  g.vr_ids[e.id] = true
+  var b = bw_begin(&g, e, "")
+  g.vr_ids.remove(e.id)
+  vr_bw_check(&g, e, &b)
+  return b
+
+fn vr_bw_check(var g: G, e: Node, var b: Bw):
+  if b.mode != 3 or e.k != "call" or e.kids.len == 0 or e.kids[0].k != "name": return
+  let f = e.kids[0].name
+  if b.gcode.find("fn_" + f + "__v(", 0) < 0: return
+  let roots = vr_roots(&g, e)
+  if vr_moved(g, roots): b.gcode = b.gcode.replace("fn_" + f + "__v(", "fn_" + f + "(")
+
 fn bw_end(var g: G, e: Node, b: Bw, rc: Str, rt: Str) -> CT:
   if b.mode == 1:
     if g.vars[b.p.root].state != "no":
@@ -604,10 +623,19 @@ fn str_build(var g: G, e: Node) -> CT:
 fn str_build_to(var g: G, e: Node, print: Bool) -> CT:
   let tv = tmp(&g)
   var sl: [Str] = []
+  # (a new string of several pieces is built on the stack and copied out once at its final size,
+  # rather than allocated for its first piece and grown: vu_str_unstack)
+  var stacked = false
   if print:
     let sb = tmp(&g)
     sl.push("uint8_t " + sb + "[VU_PRINT_BUF]; vu_str " + tv + " = {{" + sb + ", 0, -VU_PRINT_BUF - 1}};")
-  else: sl.push("vu_str " + tv + " = " + str_seed_take(&g, e) + ";")
+  else:
+    let seed = str_seed_take(&g, e)
+    if seed == "{{0}}" and e.kids.len >= 2:
+      let sb = tmp(&g)
+      sl.push("uint8_t " + sb + "[VU_BUILD_BUF]; vu_str " + tv + " = {{" + sb + ", 0, -VU_BUILD_BUF - 1}};")
+      stacked = true
+    else: sl.push("vu_str " + tv + " = " + seed + ";")
   for part in e.kids:
     if part.k == "text":
       sl.push("vu_str_cat_bytes(&" + tv + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
@@ -623,29 +651,28 @@ fn str_build_to(var g: G, e: Node, print: Bool) -> CT:
       let fo = fmt_one(&g, x, part)
       sl.push(fmt_cat(tv, fo.code, fo.ty))
   if print: return CT("({{ " + join(sl, " ") + " vu_print_tmp(&" + tv + "); }})", "~void")
+  if stacked: return CT("({{ " + join(sl, " ") + " vu_str_unstack(&" + tv + "); }})", "Str")
   return CT("({{ " + join(sl, " ") + " " + tv + "; }})", "Str")
 
 # a + b + c + ...: the operands of a chain of Str +, left to right, when every one is a Str (else
 # nothing: the chain is compiled a + at a time, which reports the error).
 fn str_chain(var g: G, e: Node) -> [Node]:
-  var rev: [Node] = []
-  var spine: [Node] = [copy_node(e)]
-  while true:
-    let n = spine.len - 1
-    if probe_type(&g, spine[n].kids[1]) != "Str": return []
-    rev.push(copy_node(spine[n].kids[1]))
-    let l = copy_node(spine[n].kids[0])
-    if l.k == e.k and l.op == "+" and probe_type(&g, l.kids[0]) == "Str": spine.push(l)
-    else:
-      if probe_type(&g, l) != "Str": return []
-      rev.push(l)
-      break
   var ops: [Node] = []
-  var i = rev.len - 1
-  while i >= 0:
-    ops.push(copy_node(rev[i]))
-    i -= 1
+  if not str_chain_into(&g, e, e.k, &ops): return []
   return ops
+
+# (str_chain's walk down the left spine, copying only the pieces: the leftmost first, then each right
+# side from the bottom up; the types probed in the same order as a loop from the top would)
+fn str_chain_into(var g: G, e: Node, k: Str, var ops: [Node]) -> Bool:
+  if probe_type(&g, e.kids[1]) != "Str": return false
+  let l = e.kids[0]
+  if l.k == k and l.op == "+" and probe_type(&g, l.kids[0]) == "Str":
+    if not str_chain_into(&g, l, k, &ops): return false
+  else:
+    if probe_type(&g, l) != "Str": return false
+    ops.push(copy_node(l))
+  ops.push(copy_node(e.kids[1]))
+  return true
 
 # A string being built starts empty, or from a loop's spare buffer when it's the value of a let that
 # takes one (s_let sets str_seed for that expression only).
@@ -684,13 +711,14 @@ fn str_op(var g: G, e: Node) -> CT:
     if empty_text(e.kids[1]): side = 0
     elif empty_text(e.kids[0]): side = 1
     if side >= 0 and probe_type(&g, e.kids[side]) == "Str":
-      let b = bw_begin(&g, e.kids[side], "")
+      let b = vr_bw_begin(&g, e.kids[side], e.kids[1 - side])
       return bw_end(&g, e.kids[side], b, "vu_str_copy(&" + b.code + ")", "Str")
   if e.op != "+":
     slice_view_ok(&g, e.kids[0], e)
     slice_view_ok(&g, e.kids[1], e)
-  let bl = bw_begin(&g, e.kids[0], "")
-  let br = bw_begin(&g, e.kids[1], "")
+  var bl = vr_bw_begin(&g, e.kids[0], e.kids[1])
+  let br = vr_bw_begin(&g, e.kids[1], e.kids[0])
+  vr_bw_check(&g, e.kids[0], &bl)
   if br.ty == "Str?" or bl.ty == "Str?":
     err(g, e.line, "can't use '" + e.op + "' on " + tn(bl.ty) + " and " + tn(br.ty) + ": a Str? may be nil; give a default for nil in parentheses, (x else \"\"), or unwrap it first: if x = ...:")
   if br.ty != "Str":
@@ -1066,6 +1094,7 @@ fn g_index(var g: G, e: Node) -> CT:
   if k == "map":
     let key = map_key(t)
     let val = map_val(t)
+    slice_view_ok(&g, e.kids[1], e)
     if not b.p.ok and val == "Str":
       let kb = key_begin(&g, e.kids[1], key)
       let inner = bw_end(&g, e.kids[1], kb, "vu_str_copy(" + mfn(g, "mget", t, e.kids[1]) + "&" + b.code + ", " + key_ptr(g, kb, key) + ", {e.line}))", "Str")
@@ -1234,6 +1263,8 @@ fn map_method(var g: G, e: Node) -> CT:
   let val = map_val(mt)
   if not is_copy(g, val) and val != "Str": err(g, e.line, "m.get(key, default) needs plain values or Str; for " + tn(val) + " values use 'if k in m' and m[k]")
   let key = map_key(mt)
+  # (a key only looked up: a slice or strip of a variable is read where it is)
+  slice_view_ok(&g, e.kids[1].kids[0], e)
   let kb = key_begin(&g, e.kids[1].kids[0], key)
   let d = value(&g, e.kids[2].kids[0], val)
   if val == "Str":
@@ -1961,6 +1992,8 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   else: g.rett = ret + ""
   let s_boxret = g.boxret + ""
   g.boxret = ""
+  let s_vr = g.vr_on
+  g.vr_on = false
   var fname = "closure"
   if e.name != "": fname = e.name + ""
   emit(&g, "VU_ENTER(" + cstr(fname) + ");")
@@ -1987,6 +2020,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.rett = s_rett
   g.boxret = s_boxret
   g.is_main = s_main
+  g.vr_on = s_vr
   g.src_line = s_src
   g.lam_names.pop()
   g.lam_envs_ty.pop()

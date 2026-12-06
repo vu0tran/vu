@@ -1,0 +1,35 @@
+# attack: loops the compiler runs in parallel by itself (a pipeline pushing f(i), a sum, a filtered map) inside 24 tasks at once, more tasks than threads, so the pool is crowded and each loop runs in place on its task's thread, and the same loops outside tasks
+# expect: output 2491082129 2491082129 true
+fn f(i: Int, k: Int) -> Int:
+  return (i * 7 + k) % 1000
+
+fn work(k: Int) -> Int:
+  let n = 30000 + k * 101
+  var xs: [Int] = []
+  for i in 0..n:
+    xs.push(f(i, k))
+  var s = 0
+  for i in 0..xs.len:
+    s += xs[i] * (i % 13)
+  var ys: [Int] = []
+  for v in xs:
+    if v % 3 == 0: ys.push(v * 2 + k)
+  var t = 0
+  for v in ys:
+    t += v
+  return s + t + xs.len
+
+fn job(own out: Chan[Int], k: Int):
+  out.send(work(k))
+
+fn main() throws:
+  let out: Chan[Int] = chan(32)
+  for k in 0..24:
+    spawn job(out, k)
+  var a = 0
+  for k in 0..24:
+    a += out.recv()?
+  var b = 0
+  for k in 0..24:
+    b += work(k)
+  print("{a} {b} {a == b}")
