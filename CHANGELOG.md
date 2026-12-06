@@ -9081,3 +9081,63 @@ namespace, export, no-cycle... on .ts and .tsx files with types holding braces i
 types, comments, mapped types, newline-separated members, `import.meta` and keywords as types, and
 unclosed or broken object types): the output the same as before, one and several threads. vtsc
 (which never parses in lite mode) rebuilt: vtest.sh 815 ok, 0 FAIL.
+
+## while v = opt:, if v = opt and cond:, optional chaining x?.name
+
+Three forms for optionals (SPEC.md, "Control flow"):
+
+- `while v = opt:` (and `while var v = opt:`) is read by the parser as `while true:` / `if v = opt:
+  ...` / `else: break` (parse_while_let, c1_front.vu), so the optional is evaluated on every pass,
+  break and continue are a loop's, and the binding borrows exactly as `if v = opt` does: a place it
+  binds stays frozen for the body; a call's value (`while v = pop_front(&q)`) is the pass's own, so the
+  body may change q. A `?` in it runs on every pass (it's hoisted inside the loop, before the if).
+- `if v = opt and cond:` (and elif): the if node's first kid is a `letand` (the optional, then the
+  conditions); if_chain evaluates the condition in the binding's scope, the block in a scope of its
+  own, and with an else, a flag says whether the block ran (`if (!ok) { else }`), so the else runs
+  when either test fails. What the condition moves is merged as moved on some paths for the else and
+  after (it runs only when the optional isn't nil). Several bindings, `if a = f() and b = g(a):`,
+  become an if inside the first one's block, so they can't have an elif or else (that block would
+  also be the else of the later bindings: an error that says to nest them). `or` after a binding is an
+  error that says why.
+- `x?.name` and `x?.m(args)`. `?.` is a token (`?` then `.`, not `..`). `f()?.name` already meant "pass
+  f's error on, then read the field" (compiler/c6_pkg.vu, std/mail.vu, mcp/git and three more use
+  it), so the parser keeps that tree, a field (op "?.") of a try (op "?."), and the checker tells the
+  two apart by type: after a call that can fail, the try is hoisted as any `?` is (old meaning);
+  after anything else, it's optional chaining (oc_gen, c3_expr.vu). `f()??.name` does both. The value
+  is the field as an optional (an optional field isn't wrapped again, so `a?.b?.c` chains); the next
+  `.` applies to the optional. Plain data, Str and Str? are copied; any other field gives a read-only
+  view (a place in x's variable, as a field read is), and one of a temporary is an error. A method
+  call's arguments run only when x isn't nil (their moves are merged as some-paths); a method that
+  changes its receiver (a var first parameter, or push/pop/sort... on a list) binds x for writing, as
+  `if var` does; one that can fail is an error. The whole thing is one C statement expression, so
+  it runs where it's read. Messages added: `?.` on a non-optional, assigning or pushing through `?.`,
+  `x? .name` on an optional (says to drop the space), and the "may be nil" message for `x.name`
+  now mentions `x?.name`.
+
+Attack rounds:
+
+1. (While writing it) inline optional result types (`Int?` that the program never names) weren't
+   registered, so their C struct was missing: the result type is now registered (reg). A method that
+   changes its receiver failed with "'q?' is a read-only binding": such methods now bind x for
+   writing.
+2. Moves in a call's arguments and in a condition after a binding (freed exactly once, ASan/LSan),
+   closures (one capturing a local), a generic struct's field, a par loop over `[Q?]`, a `?.` call
+   nested in a `?.` call's arguments, functions returning optionals, `while v = next(&i)?`. Found: a
+   `?.` in a while condition was emitted once before the loop (an endless loop), and one on the side
+   of `and`/`or`/an if expression that isn't taken still ran its method: oc_gen's code is now one
+   `({ ... })` expression (a view's is `(*({ ...; &r; }))`, its variable declared outside).
+3. Plain-struct (inline) optionals with `while var`, an interface value's method, an enum's method,
+   map and Str optionals (`m?.get(k, 0)`, `s?.upper()`), two bindings with conditions between them;
+   misuse: `&x?.n`, `for x in x?.items`, `x?.n` alone on a line, unknown fields and methods, `.len.len`,
+   a `T?` given where `T` is expected, the binding used after a while. Nothing found.
+
+Tests: 2780-2799 (7 output, 13 reject), each output test through tests/try.sh (ASan, UBSan and LSan
+clean, the C audited, release run the same); tests/selfhost r40_* (7 lexer and parser cases). The
+whole targeted suite: 1,441 passed, 0 failed. run_selfhost.sh: fixed point, the seed alone rebuilds
+the compiler, 73 of 74 edge cases; the one that isn't, r22_13_chain_20000.vu, is this machine's clang
+crashing (Illegal instruction) on its C, which is byte for byte what the compiler before this change
+makes; its "seed is stale" line compares with a build without VU_MEMO=off, which build.sh sets (the
+compiler before this change differs from its seed the same way). run_tools.py (vu test, vu lsp) 31
+passed. vu fmt prints the new tests back unchanged (a comment as a block's first line is moved to
+column 0 by vu fmt, as it was before this change). Not checked: the full gate (not run: other gates
+were using the machine), Linux, arm64, vu lsp with the new forms open.
