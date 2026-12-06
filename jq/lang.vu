@@ -158,6 +158,8 @@ type P:
   line_base: Int
   ast: Ast
   fname: Str
+  lc_pos: Int = 0    # line_at's last answer: the line at lc_pos (later positions count on from there)
+  lc_line: Int = 0
 
 fn new_ast() -> Ast:
   return Ast([N(0, 0, 0, 0, 0, 0, 0, vnull(), 0)], [], [""], [], [], [], -1, [])
@@ -167,12 +169,17 @@ fn node(var p: P, k: Int, a: Int, b: Int, c: Int) -> Int:
   p.ast.ns.push(N(k, a, b, c, -1, -1, -1, vnull(), p.ts))
   return id
 
-fn line_at(p: P, pos: Int) -> Int:
+fn line_at(var p: P, pos: Int) -> Int:
   var n = p.line_base
   var i = 0
+  if pos >= p.lc_pos and p.lc_pos > 0:
+    n = p.lc_line
+    i = p.lc_pos
   while i < pos and i < p.src.len:
     if p.src[i] == '\n': n += 1
     i += 1
+  p.lc_pos = i
+  p.lc_line = n
   return n
 
 fn name_id(var p: P, s: Str) -> Int:
@@ -191,7 +198,8 @@ fn set_e(var p: P, n: Int, e: Int):
 fn perror(var p: P, msg: Str):
   if p.err == "":
     p.err = msg
-    p.errline = line_at(p, p.ts)
+    let line = line_at(&p, p.ts)
+    p.errline = line
     p.errpos = p.ts
 
 # Bison's names for tokens, as jq's syntax errors print them.
@@ -790,7 +798,7 @@ fn parse_term(var p: P, var st: St) -> Int:
     next(&p)
     return n
   if t == T_LOC:
-    let line = line_at(p, p.ts)
+    let line = line_at(&p, p.ts)
     next(&p)
     return loc_node(&p, &st, line)
   if t == T_IDENT:
@@ -867,7 +875,7 @@ fn parse_if(var p: P, var st: St) -> Int:
   return node(&p, N_IF, cond, then, els)
 
 fn parse_def(var p: P, var st: St) -> Int:
-  let line = line_at(p, p.ts)
+  let line = line_at(&p, p.ts)
   next(&p)
   var name = ""
   if p.tk == T_IDENT or p.tk >= T_DEF:
@@ -940,7 +948,7 @@ fn parse_object(var p: P, var st: St) -> Int:
         kv.push(lit_node(&p, jv.new_str(&st, name)))
         kv.push(vn)
     elif t == T_LOC:
-      let line = line_at(p, p.ts)
+      let line = line_at(&p, p.ts)
       next(&p)
       kv.push(lit_node(&p, jv.new_str(&st, "__loc__")))
       kv.push(loc_node(&p, &st, line))
