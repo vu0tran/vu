@@ -3600,6 +3600,46 @@ static void vu_par_retire(vu_par_job *j) {
     while (j->working > 0) pthread_cond_wait(&vu_par_done, &vu_par_mu);
     pthread_mutex_unlock(&vu_par_mu);
 }
+/* The caller's own chunks of a job on the pool. A panic, exit or eprint that jumps out of one, to a
+   catcher further up this thread (a chunk's, vu_ap_jmp, as in the first chunk of an Int sum that runs
+   here, or an exported function's, vu_lib_jmp), first stops the job's chunks, takes it off the list
+   and waits for its threads, which may be running chunks that read this frame; then it goes on up. */
+static void vu_par_mine(vu_par_job *job) {
+    /* (volatile: read again after a jump) */
+    vu_par_job *volatile j = job;
+    sigjmp_buf *volatile ap = vu_ap_jmp;
+#ifndef __wasi__
+    jmp_buf *volatile lib = vu_lib_jmp;
+#else
+    void *lib = NULL;
+#endif
+    if (!ap && !lib) { vu_par_chunks(j); return; }
+    sigjmp_buf jb;
+#ifndef __wasi__
+    jmp_buf lb;
+    if (!ap) {
+        if (setjmp(lb)) {
+            vu_par_inside = 0;
+            __atomic_store_n(&j->next, j->nch, __ATOMIC_RELAXED);
+            vu_par_retire(j);
+            longjmp(*lib, 1);   /* (vu_lib_msg holds the message) */
+        }
+        vu_lib_jmp = &lb;
+        vu_par_chunks(j);
+        vu_lib_jmp = lib;
+        return;
+    }
+#endif
+    if (sigsetjmp(jb, 0)) {
+        vu_par_inside = 0;
+        __atomic_store_n(&j->next, j->nch, __ATOMIC_RELAXED);
+        vu_par_retire(j);
+        siglongjmp(*ap, 1);
+    }
+    vu_ap_jmp = &jb;
+    vu_par_chunks(j);
+    vu_ap_jmp = ap;
+}
 static void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top) {
     if (cnt == 0) return;
     uint64_t nch = cnt / ck + (cnt % ck != 0);
@@ -3612,7 +3652,7 @@ static void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void 
         return;
     }
     vu_par_submit(&j);
-    vu_par_chunks(&j);
+    vu_par_mine(&j);
     vu_par_retire(&j);
 }
 /* ---- parallel unordered loops (autopar in the compiler; SPEC.md, "Unordered sums"). The loop's
