@@ -2115,6 +2115,7 @@ fn s_let(var g: G, n: Node) -> Bool:
       g.scopes[si].softs.push(v)
       g.scopes[si].soft_roots.push(soft_root(g, r.p.root))
       g.scopes[si].soft_owns.push(ot)
+      soft_path_push(&g, si, r.p)
       return false
     if r.p.ok and not is_copy(g, r.ty) and r.ty != "Str" and (not r.p.is_name or g.vars[r.p.root].kind != "local" or g.vars[r.p.root].frozen.len > 0):
       # The value can't be moved (it's part of something, or borrowed), so `let` names it instead:
@@ -2232,7 +2233,15 @@ fn str_slice_let(var g: G, n: Node) -> Bool:
   g.scopes[si].softs.push(v)
   g.scopes[si].soft_roots.push(soft_root(g, b.root))
   g.scopes[si].soft_owns.push(ot)
+  soft_path_push(&g, si, b)
   return false
+
+# A string view's source path (soft_path), kept beside it in scope si: a view of a view counts as "?"
+fn soft_path_push(var g: G, si: Int, p: Place):
+  while g.scopes[si].soft_paths.len < g.scopes[si].softs.len - 1: g.scopes[si].soft_paths.push("?")
+  var sp = "?"
+  if p.ok and soft_root(g, p.root) == p.root: sp = soft_path(g, p.root, p.code)
+  g.scopes[si].soft_paths.push(sp)
 
 fn bool_c(b: Bool) -> Str:
   if b: return "1"
@@ -2278,6 +2287,7 @@ fn split_let(var g: G, n: Node) -> Bool:
   g.scopes[si].softs.push(v)
   g.scopes[si].soft_roots.push(soft_root(g, b.root))
   g.scopes[si].soft_owns.push("!" + fl)
+  soft_path_push(&g, si, b)
   return false
 
 # The view (or copy) of list slice e = xs[a..b]: the list's place, and C for an L_T value.
