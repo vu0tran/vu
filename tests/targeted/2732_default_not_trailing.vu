@@ -1,0 +1,7 @@
+# attack: a parameter without a default after one with a default
+# expect: reject parameter 'b' of h() needs a default too: it comes after 'a'
+fn h(a: Int = 1, b: Int) -> Int:
+  return a + b
+
+fn main():
+  print("{h(1, 2)}")

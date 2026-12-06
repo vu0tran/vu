@@ -1,0 +1,7 @@
+# attack: a named argument that isn't one of the function's parameters
+# expect: reject f() has no parameter 'z' (its parameters: a, b)
+fn f(a: Int, b: Int = 1) -> Int:
+  return a + b
+
+fn main():
+  print("{f(1, z: 2)}")

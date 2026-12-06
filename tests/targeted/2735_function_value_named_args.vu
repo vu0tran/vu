@@ -1,0 +1,8 @@
+# attack: named arguments through a function value of a function with defaults (its value has the full signature)
+# expect: reject is a function value, whose arguments are given by position
+fn f(a: Int, b: Int = 1) -> Int:
+  return a + b
+
+fn main():
+  let h = f
+  print("{h(1, b: 2)}")

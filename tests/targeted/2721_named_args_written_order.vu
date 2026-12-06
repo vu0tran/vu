@@ -1,0 +1,48 @@
+# attack: named arguments out of parameter order are evaluated in the order written (calls with effects, an own argument moved after the others are read, a var argument changed after another reads it), then passed in parameter order
+# expect: output 1,2,3 1302 x,y,z 6540 6 2 [3, 1] 7 c,a,b 321
+fn tag(var log: [Str], s: Str, n: Int) -> Int:
+  log.push(s)
+  return n
+
+fn f(a: Int, b: Int, c: Int = 0, d: Int = 0) -> Int:
+  return a * 1000 + b * 100 + c * 10 + d
+
+fn take(own a: [Int], n: Int) -> Int:
+  return a.len + n
+
+fn grow(var a: [Int], n: Int = 0):
+  a.push(n)
+
+fn three(x: Str, y: Str, z: Str) -> Str:
+  return x + y + z
+
+fn note(var log: [Str], s: Str) -> Str:
+  log.push(s)
+  return s
+
+fn main():
+  var log: [Str] = []
+  var out: [Str] = []
+  let r = f(tag(&log, "1", 1), d: tag(&log, "2", 2), b: tag(&log, "3", 3))
+  out.push(",".join(log))
+  out.push("{r}")
+  log = []
+  let s = f(c: tag(&log, "x", 4), b: tag(&log, "y", 5), a: tag(&log, "z", 6))
+  out.push(",".join(log))
+  out.push("{s}")
+  let xs = [1, 2, 3]
+  out.push("{take(n: xs.len, a: xs)}")
+  var ys = [3]
+  grow(n: ys.len, a: &ys)
+  out.push("{ys.len}")
+  out.push("[{ys[0]}, {ys[1]}]")
+  var zs = [1, 2]
+  grow(&zs, n: zs.len + 5)
+  out.push("{zs[2]}")
+  log = []
+  let w = three(z: note(&log, "c"), x: note(&log, "a"), y: note(&log, "b"))
+  out.push(",".join(log))
+  let v = f(d: 1, c: 2, b: 3, a: 0)
+  out.push("{v}")
+  if w != "abc": out.push("bad")
+  print(" ".join(out))

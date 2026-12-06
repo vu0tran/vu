@@ -1837,6 +1837,19 @@ fn method_call(var g: G, e: Node) -> Node?:
     a0.kids.push(copy_node(f.kids[0]))
   c.kids.push(a0)
   for i in 1..e.kids.len: c.kids.push(copy_node(e.kids[i]))
+  # (named arguments and defaults, as np_items fills calls by name)
+  if target in g.psigs:
+    if g.psigs[target].kids.len > 0:
+      let p0 = g.psigs[target].kids[0].name
+      for i in 1..e.kids.len:
+        if e.kids[i].flag and e.kids[i].name == p0: err(g, e.kids[i].line, "'" + p0 + "' is the value x." + disp(f.name) + "() is called on (x), so it can't be named too")
+    var nid = g.np_nid
+    var line = 0
+    let msg = np_fill(&c, g.psigs[target], disp(target) + "()", &nid, &line)
+    g.np_nid = nid
+    if msg != "": err(g, line, msg)
+    for a in c.kids:
+      if a.op == "default": default_unhidden(g, a.kids[0], "parameter '" + a.name2 + "'", disp(target) + "()", e.line)
   return c
 
 fn g_call(var g: G, e: Node, expect: Str) -> CT:
@@ -1964,7 +1977,7 @@ fn iface_call(var g: G, e: Node, allow_throw: Bool) -> CT:
   let fails = g.ifns[n].fails
   var params = copy_params(g.ifns[n].params)
   let d = disp(ifn_bare(n))
-  if any_named(e): err(g, e.line, "named arguments are only used when creating a struct")
+  if any_named(e): err(g, e.line, d + "() can't take named arguments here")
   let na = nargs_of(e)
   if na != params.len:
     var pl: [Str] = []
@@ -2416,7 +2429,7 @@ fn call_value(var g: G, e: Node, allow_throw: Bool) -> CT:
   if ft.fails:
     if not allow_throw: err(g, e.line, what + " can fail, so handle its error: (...)? passes it on, (...) else <default> replaces it, or match with ok(v) and err(e) arms")
     rt = reg(&g, "!" + ft.ret)
-  if any_named(e): err(g, e.line, "named arguments are only used when creating a struct")
+  if any_named(e): err(g, e.line, what + " is a function value, whose arguments are given by position: parameter names and defaults belong to a function's declaration (call the function by its name to use them)")
   let n = nargs_of(e)
   if n != ft.params.len: err(g, e.line, what + " takes {ft.params.len} argument(s) but got {n}")
   var params: [Param] = []
@@ -2476,6 +2489,14 @@ fn idiom_hint(kind: Str, m: Str) -> Str:
     if m == "set" or m == "insert" or m == "put": return ": use m[key] = value"
     if m == "size" or m == "length" or m == "len": return ": use m.len"
   return ""
+
+# A default copied in where it's used (a parameter's or a field's) names constants and types where it
+# was written: a local of the same name in scope here would take its place.
+fn default_unhidden(g: G, d: Node, what: Str, owner: Str, line: Int):
+  var used: [Str] = []
+  default_names(d, &used)
+  for u in used:
+    if lookup(g, u) >= 0: err(g, line, default_hidden_msg(u, what, owner))
 
 fn construct(var g: G, e: Node, name: Str) -> CT:
   var fields: [Fld] = []
@@ -2563,6 +2584,7 @@ fn field_inits(var g: G, e: Node, name: Str, fields: [Fld]) -> Inits:
     else:
       let dk = name + "." + fname
       let d = copy_node(g.fdefs[dk])
+      default_unhidden(g, d, "field '" + fname + "'", disp(name), e.line)
       c = value(&g, d, ftypes[fname])
     var code = c.code + ""
     if hoist:

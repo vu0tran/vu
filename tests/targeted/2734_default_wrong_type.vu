@@ -1,0 +1,7 @@
+# attack: a default of the wrong type, checked even though every call passes the argument
+# expect: reject expected Int, found Str
+fn h(a: Int = "s") -> Int:
+  return a
+
+fn main():
+  print("{h(1)}")

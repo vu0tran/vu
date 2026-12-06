@@ -1,0 +1,7 @@
+# attack: a positional argument after a named one
+# expect: reject a positional argument can't follow a named one
+fn f(a: Int, b: Int = 1) -> Int:
+  return a + b
+
+fn main():
+  print("{f(b: 1, 2)}")

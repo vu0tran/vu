@@ -1,0 +1,9 @@
+# attack: a var parameter passed by name without &
+# expect: reject parameter 'a' is 'var', so mark the argument with '&'
+fn h(var a: Int, b: Int = 1):
+  a += b
+
+fn main():
+  var x = 1
+  h(b: 2, a: x)
+  print("{x}")

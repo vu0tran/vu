@@ -1106,7 +1106,33 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
     swap(&saved, &g.lines)
     let _c = value(&g, d, dty[i])
     swap(&saved, &g.lines)
+  # parameters' defaults: constants too, of the parameter's type (np_fill copies one into each call
+  # that leaves its argument out; a type parameter's is checked at each call)
+  var pfs: [Str] = []
+  for pf, _ in g.psigs: pfs.push(pf + "")
+  for pf in pfs:
+    let ps = copy_node(g.psigs[pf])
+    for j in 0..ps.kids.len:
+      if ps.kids[j].kids.len == 0: continue
+      default_check(&g, ps.kids[j], pf + "()", np_param_ty(g, pf, j))
   return out
+
+# The resolved type of parameter j of function or interface function f ("" for a generic one's).
+fn np_param_ty(g: G, f: Str, j: Int) -> Str:
+  if f in g.fns and j < g.fns[f].params.len: return g.fns[f].params[j].ty + ""
+  if f in g.ifns and j < g.ifns[f].params.len and g.ifns[f].params[j].ty != "Self": return g.ifns[f].params[j].ty + ""
+  return ""
+
+# A parameter's default (pn.kids[0]): a constant, and of type pt (when known).
+fn default_check(var g: G, pn: Node, what: Str, pt: Str):
+  let d = copy_node(pn.kids[0])
+  if not default_const(g, d): err(g, d.line, "the default of parameter '" + pn.name + "' of " + disp(what) + " must be a constant: a literal, a const, [] or {{}}, nil, or a struct or variant built from those (it's made again at each call that leaves it out)")
+  if pn.op == "const" and not str_const_expr(g, d): err(g, d.line, "parameter '" + pn.name + "' of " + disp(what) + " is const, so its default must be text written into the program")
+  if pt == "": return
+  var saved: [Str] = []
+  swap(&saved, &g.lines)
+  let _c = value(&g, d, pt)
+  swap(&saved, &g.lines)
 
 # The structs a default builds (calls of a struct's name, at any depth).
 fn default_builds(g: G, e: Node, var out: [Str]):
@@ -2467,6 +2493,8 @@ fn res_expr(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var e: Node):
     for pi in 0..e.kids[0].kids.len:
       e.kids[0].kids[pi].ty = res_ty(r, all_own, ctx, e.kids[0].kids[pi].ty, e.kids[0].kids[pi].line)
     e.ret = res_ty(r, all_own, ctx, e.ret, e.line)
+    for pi in 0..e.kids[0].kids.len:
+      if e.kids[0].kids[pi].kids.len > 0: res_expr(&r, all_own, ctx, &e.kids[0].kids[pi].kids[0])
     r.scopes.push({})
     for pn in e.kids[0].kids: res_declare(&r, ctx, pn.name, pn.line)
     if e.is_par: res_block(&r, all_own, ctx, &e.kids[1])
@@ -2494,6 +2522,9 @@ fn res_fn(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var f: Node):
     f.kids[0].kids[pi].ty = res_ty(r, all_own, ctx, f.kids[0].kids[pi].ty, f.kids[0].kids[pi].line)
   f.ret = res_ty(r, all_own, ctx, f.ret, f.line)
   if f.name2 != "": f.name2 = res_ty(r, all_own, ctx, f.name2, f.line)
+  # (parameters' defaults: constants, named where the function is written)
+  for pi in 0..f.kids[0].kids.len:
+    if f.kids[0].kids[pi].kids.len > 0: res_expr(&r, all_own, ctx, &f.kids[0].kids[pi].kids[0])
   if f.op == "extern" or f.op == "sig": return
   r.scopes = [{}]
   for pn in f.kids[0].kids: res_declare(&r, ctx, pn.name, pn.line)
@@ -2538,6 +2569,259 @@ fn res_items(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var its: [Node]):
         for fi in 0..its[ii].kids[vi].kids.len:
           its[ii].kids[vi].kids[fi].ty = res_ty(r, all_own, ctx, its[ii].kids[vi].kids[fi].ty, its[ii].kids[vi].kids[fi].line)
     elif k == "const": res_expr(&r, all_own, ctx, &its[ii].kids[0])
+
+# ============================================================================ defaults and named arguments
+# A call that names arguments or leaves trailing ones out (f(1, scale: 2.0)) becomes, right after the
+# modules' names are resolved, the call with every argument in parameter order, each one left out
+# replaced by a copy of its parameter's default (a constant, checked once in gen_consts). So every later
+# pass (purity, memoizing, specialization, the checker) sees a plain call. Arguments named out of order
+# keep the order they were written in: each argument's ival is then its place in the call as written,
+# and call_args evaluates them in that order (defaults are constants: their place doesn't matter).
+# x.f(...) needs x's type to find f: method_call fills those calls the same way (np_fill).
+
+type NpScan:
+  sigs: {Str: Node}        # a top-level or interface function -> its params node
+  scopes: [{Str: Int}]     # the locals in scope: -1, or a nested function's index in nest
+  nest: [Node]             # nested functions' params nodes
+  nid: Int
+
+fn np_report(files: [Ctx], line: Int, msg: Str):
+  var fi = line >> 24
+  if fi >= files.len: fi = 0
+  report(files[fi], line, msg)
+
+# The rules for a parameter list's defaults: on trailing parameters, and not on var ones.
+fn np_check_params(files: [Ctx], ps: Node, what: Str):
+  var first = ""
+  for pn in ps.kids:
+    if pn.kids.len > 0:
+      if pn.flag: np_report(files, pn.line, "parameter '" + pn.name + "' of " + what + " is var, so it can't have a default: the caller passes the variable it changes, with &")
+      if first == "": first = pn.name + ""
+    elif first != "":
+      np_report(files, pn.line, "parameter '" + pn.name + "' of " + what + " needs a default too: it comes after '" + first + "', which has one (parameters with defaults go last)")
+
+fn np_items(var items: [Node], files: [Ctx]):
+  var s = NpScan({}, [], [], 5000 << 32)
+  for it in items:
+    if it.k == "fn":
+      np_check_params(files, it.kids[0], disp(it.name) + "()")
+      s.sigs[it.name] = copy_node(it.kids[0])
+    elif it.k == "iface":
+      for sg in it.kids:
+        np_check_params(files, sg.kids[0], disp(sg.name) + "()")
+        s.sigs[sg.name] = copy_node(sg.kids[0])
+    elif it.k == "impl":
+      for f in it.kids:
+        for pn in f.kids[0].kids:
+          if pn.kids.len > 0: np_report(files, pn.line, "a function in an impl block can't give defaults: calls go through the interface, so give them in its signature (fn " + f.name + "(...) in interface " + disp(it.name) + ")")
+  for ii in 0..items.len:
+    if items[ii].k == "fn" and items[ii].op != "extern": np_fn(&s, files, &items[ii])
+    elif items[ii].k == "impl":
+      for fi in 0..items[ii].kids.len: np_fn(&s, files, &items[ii].kids[fi])
+
+fn np_fn(var s: NpScan, files: [Ctx], var f: Node):
+  if f.kids.len < 2: return
+  s.scopes = [{}]
+  for pn in f.kids[0].kids: np_declare(&s, pn.name, -1)
+  np_block(&s, files, &f.kids[1])
+  s.scopes = []
+
+fn np_declare(var s: NpScan, name: Str, v: Int):
+  if s.scopes.len == 0: s.scopes.push({})
+  s.scopes[s.scopes.len - 1][name] = v
+
+# -2: not a local; -1: a local value; else the nested function's index in s.nest
+fn np_lookup(s: NpScan, name: Str) -> Int:
+  var i = s.scopes.len - 1
+  while i >= 0:
+    if name in s.scopes[i]: return s.scopes[i][name]
+    i -= 1
+  return -2
+
+fn np_block(var s: NpScan, files: [Ctx], var b: Node):
+  s.scopes.push({})
+  for i in 0..b.kids.len: np_stmt(&s, files, &b.kids[i])
+  s.scopes.pop()
+
+fn np_stmt(var s: NpScan, files: [Ctx], var st: Node):
+  let k = st.k
+  if k == "let":
+    for i in 0..st.kids.len: np_expr(&s, files, &st.kids[i])
+    np_declare(&s, st.name, -1)
+  elif k == "fnstmt":
+    let what = st.kids[0].name + "()"
+    np_check_params(files, st.kids[0].kids[0], what)
+    np_expr(&s, files, &st.kids[0])
+    s.nest.push(copy_node(st.kids[0].kids[0]))
+    np_declare(&s, st.kids[0].name, s.nest.len - 1)
+  elif k == "if":
+    np_expr(&s, files, &st.kids[0])
+    s.scopes.push({})
+    if st.flag2: np_declare(&s, st.name, -1)
+    np_block(&s, files, &st.kids[1])
+    s.scopes.pop()
+    if st.kids.len > 2: np_block(&s, files, &st.kids[2])
+  elif k == "while":
+    np_expr(&s, files, &st.kids[0])
+    np_block(&s, files, &st.kids[1])
+  elif k == "range":
+    let last = st.kids.len - 1
+    for i in 0..last: np_expr(&s, files, &st.kids[i])
+    s.scopes.push({})
+    np_declare(&s, st.name, -1)
+    np_block(&s, files, &st.kids[last])
+    s.scopes.pop()
+  elif k == "each":
+    np_expr(&s, files, &st.kids[0])
+    s.scopes.push({})
+    np_declare(&s, st.name, -1)
+    if st.name2 != "": np_declare(&s, st.name2, -1)
+    np_block(&s, files, &st.kids[1])
+    s.scopes.pop()
+  elif k == "select":
+    for ai in 0..st.kids.len:
+      np_expr(&s, files, &st.kids[ai].kids[0])
+      if st.kids[ai].flag: np_expr(&s, files, &st.kids[ai].kids[2])
+      s.scopes.push({})
+      if st.kids[ai].op == "recv": np_declare(&s, st.kids[ai].name, -1)
+      np_block(&s, files, &st.kids[ai].kids[1])
+      s.scopes.pop()
+  elif k == "match":
+    np_expr(&s, files, &st.kids[0])
+    for ai in 1..st.kids.len:
+      s.scopes.push({})
+      if st.kids[ai].op != "lit":
+        for b in st.kids[ai].names: np_declare(&s, b, -1)
+      np_block(&s, files, &st.kids[ai].kids[0])
+      s.scopes.pop()
+  else:
+    for i in 0..st.kids.len: np_expr(&s, files, &st.kids[i])
+
+fn np_expr(var s: NpScan, files: [Ctx], var e: Node):
+  if e.k == "block":
+    np_block(&s, files, &e)
+    return
+  if e.k == "match" and e.kids.len > 1 and e.kids[1].k == "arm":
+    np_stmt(&s, files, &e)
+    return
+  if e.k == "lambda":
+    s.scopes.push({})
+    for pn in e.kids[0].kids: np_declare(&s, pn.name, -1)
+    if e.is_par: np_block(&s, files, &e.kids[1])
+    else: np_expr(&s, files, &e.kids[1])
+    s.scopes.pop()
+    return
+  for i in 0..e.kids.len: np_expr(&s, files, &e.kids[i])
+  if e.k != "call" or e.kids[0].k != "name": return
+  let n = e.kids[0].name + ""
+  let at = np_lookup(s, n)
+  if at == -1: return
+  var ps = blank_node()
+  if at >= 0: ps = copy_node(s.nest[at])
+  elif n in s.sigs: ps = copy_node(s.sigs[n])
+  else: return
+  var nid = s.nid
+  var line = 0
+  let msg = np_fill(&e, ps, disp(n) + "()", &nid, &line)
+  s.nid = nid
+  if msg != "": np_report(files, line, msg)
+  # (a default names constants and types where the function is written: a local of the same name here
+  # would take its place)
+  for a in e.kids:
+    if a.op == "default":
+      var used: [Str] = []
+      default_names(a.kids[0], &used)
+      for u in used:
+        if np_lookup(s, u) != -2: np_report(files, e.line, default_hidden_msg(u, "parameter '" + a.name2 + "'", disp(n) + "()"))
+
+# The names a default uses.
+fn default_names(e: Node, var out: [Str]):
+  if e.k == "name": out.push(e.name + "")
+  for x in e.kids: default_names(x, &out)
+
+fn default_hidden_msg(name: Str, p: Str, what: Str) -> Str:
+  return "the default of " + p + " (of " + what + ") uses '" + disp(name) + "', but a local variable here has that name; rename the variable, or give the value yourself"
+
+fn np_renum(var n: Node, var nid: Int):
+  n.id = nid
+  nid += 1
+  for i in 0..n.kids.len: np_renum(&n.kids[i], &nid)
+
+# Call c of a function with parameters ps (what names it in messages): its arguments put in parameter
+# order and the ones left out filled with their defaults. "" when that's done (or when the call isn't
+# one to fill: too many arguments, or none left out and none named, which the checker judges); else
+# what's wrong, at line.
+fn np_fill(var c: Node, ps: Node, what: Str, var nid: Int, var line: Int) -> Str:
+  let np = ps.kids.len
+  var named = false
+  for i in 1..c.kids.len:
+    if c.kids[i].flag: named = true
+  if not named:
+    if c.kids.len - 1 >= np: return ""
+    var anydef = false
+    for pn in ps.kids:
+      if pn.kids.len > 0: anydef = true
+    if not anydef: return ""
+  var pnames: [Str] = []
+  for pn in ps.kids: pnames.push(pn.name + "")
+  var slot = [-1] * np
+  var pc = 0
+  var after = false
+  for i in 1..c.kids.len:
+    if c.kids[i].flag: after = true
+    elif after:
+      line = c.kids[i].line
+      return "a positional argument can't follow a named one (in this call of " + what + "): write the positional ones first"
+    else: pc += 1
+  if pc > np: return ""
+  for i in 0..pc: slot[i] = i + 1
+  for i in pc + 1..c.kids.len:
+    let an = c.kids[i].name
+    var k = -1
+    for j in 0..np:
+      if pnames[j] == an: k = j
+    if k < 0:
+      line = c.kids[i].line
+      if np == 0: return what + " has no parameters, so it has no '" + an + "'"
+      return what + " has no parameter '" + an + "' (its parameters: " + join(pnames, ", ") + ")"
+    if slot[k] >= 0:
+      line = c.kids[i].line
+      if k < pc: return "argument '" + an + "' of " + what + " is given twice: by position and by name"
+      return "argument '" + an + "' of " + what + " is given twice"
+    slot[k] = i
+  var missing: [Str] = []
+  for j in 0..np:
+    if slot[j] < 0 and ps.kids[j].kids.len == 0: missing.push(pnames[j] + "")
+  if missing.len > 0:
+    line = c.line
+    return "missing argument(s) for " + what + ": " + join(missing, ", ") + " (only parameters with defaults can be left out)"
+  var inorder = true
+  var last = 0
+  for j in 0..np:
+    if slot[j] >= 0:
+      if slot[j] < last: inorder = false
+      last = slot[j]
+  var old: [Node] = []
+  swap(&old, &c.kids)
+  var callee = blank_node()
+  swap(&callee, &old[0])
+  c.kids.push(callee)
+  for j in 0..np:
+    if slot[j] >= 0:
+      var a = blank_node()
+      swap(&a, &old[slot[j]])
+      a.flag = false
+      a.name = ""
+      if not inorder: a.ival = slot[j]
+      c.kids.push(a)
+    else:
+      var a = anode("arg", c.line)
+      a.op = "default"
+      a.name2 = pnames[j] + ""
+      a.kids.push(copy_node(ps.kids[j].kids[0]))
+      np_renum(&a, &nid)
+      c.kids.push(a)
+  return ""
 
 # Parse the main file and every module it imports, resolve module names, and return all items.
 # Where `import http` looks when there is no http.vu next to the importing file: $VU_STD, or the std
@@ -2740,6 +3024,7 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
         var x = blank_node()
         swap(&items[k][ii], &x)
         all.push(x)
+  np_items(&all, files)
   return all
 
 fn visit_file(deps: [[Int]], k: Int, var seen: [Bool], var order: [Int]):

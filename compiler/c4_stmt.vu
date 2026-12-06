@@ -1915,6 +1915,10 @@ fn freeze_caps(var g: G, lam: Node, line: Int):
 # fn name(...): ... inside a function: a closure bound to name, like a let.
 fn s_fnstmt(var g: G, n: Node) -> Bool:
   let lam = n.kids[0]
+  for pn in lam.kids[0].kids:
+    if pn.kids.len > 0:
+      let pt = resolve(&g, pn.ty, pn.line)
+      default_check(&g, pn, lam.name + "()", pt)
   let c = g_lambda(&g, lam, "")
   let cname = var_cname(&g, lam.name)
   let v = new_var(&g, lam.name, c.ty, cname, "local", false, false, n.line)

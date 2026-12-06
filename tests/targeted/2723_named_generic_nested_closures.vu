@@ -1,0 +1,47 @@
+# attack: defaults and named arguments for generic functions (a default of type T, inferred per call), nested functions (shadowing a top-level function, called in loops and from closures), a closure argument passed by name, calls inside closures and par loops, and a function with defaults used as a value (its full signature)
+# expect: output 1 2.5 3 6 | 10 0 0 5 3 3 | 6 11 13 | 14850 | 9 9
+fn plus[T](x: T, y: T = 0) -> T:
+  return x + y
+
+fn count[T](xs: [T], start: Int = 0) -> Int:
+  return start + xs.len
+
+fn inner(a: Int) -> Int:
+  return a
+
+fn apply(f: fn(Int) -> Int, x: Int = 2, times: Int = 1) -> Int:
+  var v = x
+  for _ in 0..times: v = f(v)
+  return v
+
+fn f(a: Int, b: Int = 10) -> Int:
+  return a + b
+
+fn sq(x: Int, k: Int = 2) -> Int:
+  return x * k
+
+fn main():
+  var out: [Str] = []
+  out.push("{plus(1)} {plus(2.5)} {plus(y: 2, x: 1)} {count(xs: ["a"], start: 5)}")
+  fn inner(a: Int, b: Int = 5) -> Int:
+    return a * b
+  var parts: [Str] = ["{inner(2)}"]
+  fn k(a: Int, b: Int = 5) -> Int:
+    return a * b
+  for i in 0..2:
+    parts.push("{k(i)} {k(b: i, a: 3)}")
+  parts.push("{inner(b: 1, a: 3)}")
+  out.push(" ".join(parts))
+  let m = 3
+  let g = fn(x: Int) -> Int => f(x) + f(b: 1, a: x)
+  out.push("{apply(fn(a: Int) -> Int => a * m)} {apply(times: 3, f: fn(a: Int) -> Int => a + m)} {g(1)}")
+  var res = [0] * 100
+  par for i in 0..100:
+    res[i] = sq(i) + sq(k: 1, x: i)
+  var t = 0
+  for v in res: t += v
+  out.push("{t}")
+  let h = f
+  let h2: fn(Int, Int) -> Int = f
+  out.push("{h(4, 5)} {h2(9, 0)}")
+  print(" | ".join(out))

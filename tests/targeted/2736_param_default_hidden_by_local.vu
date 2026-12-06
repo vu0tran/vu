@@ -1,0 +1,10 @@
+# attack: a call where a local variable has the name of the const the default uses
+# expect: reject the default of parameter 'x' (of lim()) uses 'LIM', but a local variable here has that name
+const LIM = 5
+
+fn lim(x: Int = LIM) -> Int:
+  return x
+
+fn main():
+  let LIM = 2
+  print("{lim()} {LIM}")
