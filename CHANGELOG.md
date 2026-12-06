@@ -8925,3 +8925,159 @@ Tried and dropped: vu_copy_small itself up to 32 bytes (above).
 
 Not checked: the full gate (not run for this batch); Linux and arm64, including the memory suite,
 which reads /proc (the new spares keep at most what the existing ones do, VU_SPARE_MAX).
+
+## vgolint profiled again (round 5, branch r5v)
+
+Profiled at -j 1 (xctrace) on x/tools (`run --no-cache --no-config --default=standard ./...`), golint/
+only, no compiler change. Instructions retired, median of 5 interleaved runs on a machine shared with
+five other sessions:
+
+- **SA4023's block merge** (sc_g3 `in_state`): a block's in-state merged its predecessors' through a
+  set of every key; a key only in the state so far keeps its value (`pmerge(v, 0)` is `v`), so only
+  the predecessor's keys are merged in, in the same order. -j 1 12.33 → 11.76 G.
+- **`ast.items`** copies the list slice (one allocation of the right size and a memcpy) instead of
+  pushing item by item. 11.78 → 11.60.
+- **Subtrees from the package walk** (`vet.sub`): `walk_pkg`'s preorder is kept on the target's `Pk`
+  with each node's place and subtree size (a node's subtree is a run of the preorder), and 21 checks'
+  `preorder(t, [n])` copy that run instead of walking again. Nodes outside the walk (generated files,
+  imported packages) and a tree where a node is reached twice fall back to walking. 11.84 → 11.24.
+- **An in-module imported package's tree made its full size once** (`ast.reserve` in
+  `add_target_shared`): every file's tree first, then the columns reserved for all of them. 11.36 →
+  11.17 (noisy; -j 10 13.03 → 12.94).
+
+Together: -j 1 12.33 → 11.48 G (-6.9%), -j 10 14.12 → 12.98 G (-8.1%). Output byte-identical at -j 1,
+3 and 10 (and with `--default=all --max-issues-per-linter=0 --max-same-issues=0`, 13,928 lines), and
+`golint/tools/variants.sh` passes, after each change. No compiler or runtime change, so no targeted
+tests or attack rounds; not checked: the 21-repo and x/ module comparisons with golangci-lint
+(`tools/gd.py`, `gox/cmp.py`), and Linux.
+
+### vjq: numbers and the parser's small steps (vjq_big 4.29 → 3.97 G)
+
+All in jq/ (no compiler or runtime change). Per value of an array, measured on generated inputs
+(instructions retired, M1 Max): `true` 442 → 328, an integer 701 → 554, a 16 to 17 digit float
+2983 → 1369, and `..|numbers` on top of parsing 802 → 736.
+
+- `skip_ws` returns at once when the next byte isn't whitespace (most calls: after a value, after a
+  comma in compact input), before setting up its 16-byte scan.
+- A plain decimal that is its own canonical text is kept as a literal over the input's bytes
+  whatever its double prints (a K_LIT whose text is the double's behaves as lit_num's K_NUM: both
+  compare through `lit_text`), so 16 and 17 digit floats no longer format their double to compare
+  it, and the condition comes from what the number scan already knows (no second scan).
+- Clinger's exact case for any mantissa up to 2^53 (it took 15 digits at most), with a table of
+  powers of ten: most 16 digit floats skip `float(str(...))`.
+- Generator natives without value arguments (`select`, `recurse`, `path`) are called directly,
+  not through `gen_args`.
+- A literal's bytes are tested for a digit before the eleven delimiter compares.
+
+vjq_big 4.288 → 3.972 G (-7.4%, 0.53 → 0.50 s), the same output; vjq's tests 1.886 → 1.890 G (noise).
+jq/test.sh: 721 of 721. Checked old against new: 12,528 runs (literal number forms of every kind,
+long and short floats, exponents, overflow, leading zeros, random nested documents with strings
+and escapes, 30 filters including sort, unique, group_by, `==`, tojson, paths, select and
+recurse, each with -c, pretty, --stream, --seq, -r and -n) and 125 runs on malformed input
+(errors and messages): no difference. Tried and dropped: a separate scan over a string's
+printable ASCII run (no change: strings here are about 6 bytes).
+
+Then the interpreter's share of `..|numbers` (736 → 663 instructions per value on top of parsing):
+a call to a top-level def without parameters (`numbers`, `scalars`, `values`...) runs its body
+directly instead of through call_user's setup, `select(f)` with a simple `f` is evaluated in ev_call
+(not through nat.call, the generator dispatch and nat.gen), and binop tests `==` and `!=` before the
+arithmetic operators. vjq_big 3.972 → 3.868 G (-2.6%); vjq's tests 1.890 → 1.893 G (noise).
+jq/test.sh 721 of 721; old against new, 14,688 more runs with no difference: user defs with and
+without arguments, a redefined `numbers`, nested defs, recursion, closures over `$vars`, path
+expressions (`path`, `paths(f)`, `|=` on selected values, `del`), try/catch, reduce, foreach,
+label/break, `limit`, `first`, `any`/`all`, `$__loc__`, each with -c, --stream, -n with inputs and -s.
+
+## A faster compiler, round 5: variable snapshots as lists, one name walk a block, plain resolution (branch r5c)
+
+Profiling `vuc check vuc.vu` again (xctrace, eight runs merged, inclusive counts) showed three
+kinds of waste in the compiler's own source:
+
+- The variables' states saved at every branch and loop (`snapshot`, `restore`, `merge`, used to find
+  moved values on some path) were two maps keyed by variable, each state a copied Str. A snapshot is
+  now three lists side by side (ids, a state code, the moved line); comparing two snapshots looks at
+  the same position first (they are nearly always taken with the same scopes) and searches only when
+  that misses. `merge2` no longer copies both snapshots to call `merge`.
+- A block's statements were walked twice for their names (`last_names` over the block, then
+  `count_names` again for each statement as it was generated), and the names it follows
+  (`rest_want`) were computed twice. One walk a statement now gives both.
+- Module resolution looked through every scope for every name, even when the name resolves to
+  itself (always, in the main file of a program with no other modules). Such a name is now left
+  alone without the scope lookup, and that main file keeps no scopes and looks up no names.
+
+Measured against a65bca67 (instructions retired, median of 5, Apple M1 Max, a machine shared with
+other sessions): vuc check vuc.vu 1.793 → 1.517 G (-15%), vuc building its own C (debug) 2.101 →
+1.845 G (-12%), before the last step below. Step by step for check (built the same way, each against
+the one before): resolution 1.893 → 1.882, one name walk 1.882 → 1.852, snapshots 1.852 → 1.639,
+no name lookups in a plain file 1.624 → 1.611. The C is unchanged,
+so the debug build's wall time (mostly clang at -O0) moves only by vuc's own share; on the loaded
+machine it measured 6.7 and 8.0 s, which says nothing either way. Attack rounds:
+1. Old and new compilers on every targeted, reject and valid program (1,458): `vu check` output and
+   exit code, release C and debug C byte for byte the same (1,021 of them produce C). Release, debug
+   C and check output of vuc, vlint, vgolint (multi-module), vjq (multi-module), json and render
+   the same; for the last step again (1,022 producing C), and check output and release C of the 54
+   module programs in tests/modules the same. Nothing found.
+2. Moves on some paths: breaks and continues from inner scopes, if-bindings, match arms, a hoisted
+   `?` in a condition, closures capturing a branch's let, moves in nested loops; check output the
+   same as the old compiler's on each, and two new tests (2457, 2458). run_quick on move, loop,
+   break, continue, match, iflet, own_, shadow, scope and maybe: 180 passed. Nothing found.
+
+Not checked: the full gate (not run for this batch); Linux and arm64.
+
+## Lent sort keys, a Str key's map entry kept (bench/workloads, branch r5m)
+
+- **`xs.sort(key: fn(e) => e.name)`**, a key that is a Str field of the element (or `fn(s) => s` on
+  a `[Str]`), no longer calls the closure and copies every key: `vu_sort_key_strf` reads each
+  element's string in place as a view (the field's offset in the element), computes the order from
+  those, frees only the key array, then moves the elements. Other keys (nested fields, captured
+  values, a closure stored in a variable) are computed and copied as before.
+- **A Str variable's hash cache (vu_hc)** also keeps the map and entry of its last hit. A later
+  lookup, set or slot of that key in the same map checks that entry first (a live entry whose key is
+  equal is the one, whatever happened to the map in between) and skips the probe of the index, a
+  likely cache miss in a big map: `if k in m: let i = m[k]` probes once.
+
+Measured against origin/main a65bca67 (instructions retired, Apple M1 Max, median of 5; outputs the
+same): sortrecs 2.409 → 2.352 G (-2.4%), lru 3.785 → 3.723 (-1.6%), hof 3.652 → 3.650, wordfreq
+2.507 → 2.508 (its count is already one lookup). The run.sh suite (median of 3, then 5 for the
+ones that moved in the first run while tests ran beside it): vuc check 1.910 → 1.914, vuc building C
+2.243 → 2.251, vjq_big 4.289 → 4.293, vgolint 13.552 → 13.565, json 2.383 → 2.388, vjq, bt, nbody,
+fannkuch, nsieve, mandel, spectral and render within 0.2%; vlint (several threads) 2.294 → 2.301
+in the second run, 1.912 → 2.231 in the first: noise.
+
+Attack rounds:
+1. Lent keys: empty strings, a slice of another string as a key, keys with long shared prefixes
+   (past the 8-byte radix step), reverse, a generic struct, `[Str]` sorted by itself, the names
+   changed after the sort, and the cases not lent (a nested field, a captured prefix changed after
+   the sort, a closure in a variable), against Python's sorted (2560); a list inside a struct field,
+   elements with optional and list fields, reverse from an expression, one and zero elements (2561).
+   Nothing found.
+2. The kept entry: the key's entry removed, the map grown past and compacted below its index,
+   replaced by another big map at the same address, another map in between, Str values (2562); one
+   key across three maps in a list that are swapped between places, with entries removed and added
+   (2563). Nothing found.
+
+Each test passed tests/try.sh (ASan, UBSan and LSan clean, the C audited). run_quick on sort (24),
+map (107), str/count/lookup/key (175), and the whole targeted suite (1,419 passed, 0 failed). Not checked: the full gate (not run), Linux and arm64, and
+tasks sharing a key's cache (vu_hc is a local of one function, so it never crosses threads).
+
+## vlint's module graph skips plain object types (branch r5l)
+
+The module graph parses every TypeScript file's top level (function bodies are already skipped), and
+on vlint's own cases most of that went into object types: `vtests/distributive-omit-count/a.ts`
+(931 KB of `{ p0: 0; p1: 0; ... }`) was parsed member by member twice, once for its module record
+and once for the lint. An object type or interface body whose members are all `name: T;` /
+`name?: T,` with T a number, a plain string or a name that isn't a keyword (`simple_members`,
+ts/parse.vu, on in the graph's lite parse only) is now stepped over byte by byte. Anything else is
+parsed as before, so a syntax error inside a type still drops the file's record as it did: an
+earlier version that skipped every object type whole (as function bodies are) changed import(default)
+on two files with an error inside a type (`typeof import.meta`, `{ a: import }`), and was dropped.
+
+Measured against origin/main a65bca67 (instructions retired, Apple M1 Max, median of 5 or 7, output
+md5 the same): `vlint --threads 1 vtests probes` 1.83 → 1.70 G; `vlint vtests probes` (run.sh)
+1.919 → 1.801 G.
+
+Checked: `./oxprobe.sh --saved probes/*` (135 the same; oxlint itself isn't installed here),
+batch_test.sh (0 failed), and two attack rounds of import-plugin cases (import/default, named,
+namespace, export, no-cycle... on .ts and .tsx files with types holding braces in strings, template
+types, comments, mapped types, newline-separated members, `import.meta` and keywords as types, and
+unclosed or broken object types): the output the same as before, one and several threads. vtsc
+(which never parses in lite mode) rebuilt: vtest.sh 815 ok, 0 FAIL.

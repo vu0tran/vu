@@ -1,0 +1,23 @@
+# attack: lent sort keys on a list inside a struct field, elements with optional and list fields, reverse from an expression, one and zero elements
+# expect: output a2tb1-c0-cbaz0
+type It:
+  tag: Str?
+  name: Str
+  xs: [Int]
+
+type Box:
+  items: [It]
+
+fn main():
+  var b = Box([It(nil, "b", [1]), It("t", "a", [2, 3]), It(nil, "c", [])])
+  b.items.sort(key: fn(e) => e.name)
+  var s = ""
+  for it in b.items: s = s + it.name + "{it.xs.len}" + (it.tag else "-")
+  var ee = "outer"
+  b.items.sort(key: fn(e) => e.name, reverse: ee == "outer")
+  for it in b.items: s = s + it.name
+  var one: [It] = [It(nil, "z", [])]
+  one.sort(key: fn(x) => x.name)
+  var none: [It] = []
+  none.sort(key: fn(x) => x.name)
+  print(s + one[0].name + "{none.len}")

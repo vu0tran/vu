@@ -126,7 +126,7 @@ fn find_wrappers(var g: tc.Prog, fs: Fs, pi: Int, var p: P, roots: [Int]):
       ws.push(W(o, d, fmt_o, args, [], false))
   for wi in 0..ws.len:
     let body = g.pk[pi].t.d[ws[wi].decl]
-    let nodes = vet.preorder(g.pk[pi].t, [body])
+    let nodes = vet.sub(g, pi, body)
     for n in nodes:
       if ws[wi].failed: break
       let k = g.pk[pi].t.k[n]

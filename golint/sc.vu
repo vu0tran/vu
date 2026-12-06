@@ -240,7 +240,7 @@ fn sa5001(var g: tc.Prog, fs: Fs, var c: C, nodes: [Int]):
 # ---- QF1001: De Morgan's law
 
 fn has_floats(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
-  for x in vet.preorder(g.pk[pi].t, [n]):
+  for x in vet.sub(g, pi, n):
     let t = vet.ty(g, pi, x)
     if t <= 0: continue
     let u = tc.under(&g, fs, t)
@@ -323,7 +323,7 @@ fn switch_pairs(g: tc.Prog, pi: Int, e: Int, var pairs: [Int]) -> Bool:
   return false
 
 fn has_branch(g: tc.Prog, pi: Int, body: Int) -> Bool:
-  for x in vet.preorder(g.pk[pi].t, [body]):
+  for x in vet.sub(g, pi, body):
     if k(g, pi, x) == ast.N_BRANCH and g.pk[pi].t.f[x] != K_GOTO: return true
   return false
 
@@ -871,7 +871,7 @@ fn st1012(var g: tc.Prog, fs: Fs, var c: C, roots: [Int]):
 # ---- S1021: var declaration followed by an assignment
 
 fn refers_to(g: tc.Prog, pi: Int, n: Int, o: Int) -> Bool:
-  for x in vet.preorder(g.pk[pi].t, [n]):
+  for x in vet.sub(g, pi, n):
     if k(g, pi, x) == ast.N_IDENT and obj_of(g, pi, x) == o: return true
   return false
 
@@ -898,7 +898,7 @@ fn s1021(var g: tc.Prog, var c: C, p: pkg.Pkg, nodes: [Int]):
       if o < 0 or obj_of(g, pi, lhs[0]) != o: continue
       if refers_to(g, pi, rhs[0], o): continue
       var num = 0
-      for x in vet.preorder(g.pk[pi].t, [n]):
+      for x in vet.sub(g, pi, n):
         if k(g, pi, x) != ast.N_ASSIGN: continue
         for l in ast.items(g.pk[pi].t, g.pk[pi].t.a[x]):
           if k(g, pi, l) == ast.N_IDENT and obj_of(g, pi, l) == o: num += 1
@@ -1223,7 +1223,7 @@ fn redundant_type(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg, nodes: [Int], pa
 
 fn truly_const(var g: tc.Prog, fs: Fs, pi: Int, n: Int) -> Bool:
   if not tc.is_const(&g, fs, pi, n): return false
-  for x in vet.preorder(g.pk[pi].t, [n]):
+  for x in vet.sub(g, pi, n):
     if k(g, pi, x) == ast.N_IDENT: return false
   return true
 
@@ -1349,7 +1349,7 @@ fn sa9003(var g: tc.Prog, var c: C, p: pkg.Pkg, nodes: [Int], roots: [Int]):
     if not p.test[fi]: continue
     for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[root]):
       if k(g, pi, d) == ast.N_FUNCDECL and nm(g, pi, g.pk[pi].t.b[d]).startswith("Example"):
-        for x in vet.preorder(g.pk[pi].t, [d]): skip[x] = true
+        for x in vet.sub(g, pi, d): skip[x] = true
   for n in nodes:
     if k(g, pi, n) != ast.N_IF or n in skip: continue
     if p.hgen[g.pk[pi].t.file[n]]: continue
@@ -1427,7 +1427,7 @@ fn sa1019(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg, roots: [Int], gover: Int
   for root in roots:
     for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[root]):
       let tfn_depr = d in local_depr
-      for n in vet.preorder(g.pk[pi].t, [d]):
+      for n in vet.sub(g, pi, d):
         if k(g, pi, n) == ast.N_COMPOSITE:
           # the keys of a struct literal, as selectors of its type (code.SelectorName with no selection)
           let te = g.pk[pi].t.a[n]
@@ -2923,7 +2923,7 @@ fn sa9004(var g: tc.Prog, fs: Fs, var c: C, p: pkg.Pkg, roots: [Int]):
   let pi = c.pi
   for root in roots:
     let fi = g.pk[pi].t.file[root]
-    for d in vet.preorder(g.pk[pi].t, [root]):
+    for d in vet.sub(g, pi, root):
       if k(g, pi, d) != ast.N_GENDECL or g.pk[pi].t.f[d] != K_CONST or g.pk[pi].t.s[d] != 1: continue
       let specs = ast.items(g.pk[pi].t, g.pk[pi].t.a[d])
       # groups: specs on consecutive lines
@@ -3234,7 +3234,7 @@ fn sa9008_read(g: tc.Prog, var c: C, pi: Int, m: Int, shadow: Int, def: Int, sx:
   if m <= 0 or k(g, pi, m) != ast.N_IDENT or obj_of(g, pi, m) != shadow: return
   # inside a loop that assigns x, the read is a phi
   for lp in loops:
-    let ns = vet.preorder(g.pk[pi].t, [lp])
+    let ns = vet.sub(g, pi, lp)
     var inside = false
     for q in ns:
       if q == m: inside = true

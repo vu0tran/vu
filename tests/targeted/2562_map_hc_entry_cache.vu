@@ -1,0 +1,59 @@
+# attack: a Str key's cached map entry (vu_hc) after the entry is removed, the map grows, compacts, is replaced by another map at the same place, and in a second map; Str values too
+# expect: output 84n-1n77n-5377y-2n10|absent|12300|10|v5v5xgoneback128
+fn probe(var m: {Str: Int}, var other: {Str: Int}, key: Str) -> Str:
+  var s = ""
+  if key in m:
+    s = s + "{m[key]}"
+    m.remove(key)
+    s = s + ("y" if key in m else "n")
+    s = s + "{m.get(key, -1)}"
+    for i in 0..300: m["f{i}"] = i
+    for i in 0..290: m.remove("f{i}")
+    s = s + ("y" if key in m else "n")
+    m[key] = 77
+    for i in 0..500: m["g{i}"] = i
+    s = s + "{m[key]}"
+    s = s + ("y" if key in other else "n") + "{other.get(key, -5)}"
+    other[key] = 3
+    s = s + "{other[key]}{m[key]}"
+    m = {}
+    for i in 0..200: m["h{i}"] = i
+    s = s + ("y" if "h7" in m else "n") + "{m.get(key, -2)}"
+    s = s + ("y" if key in m else "n")
+    m[key] = 9
+    m[key] = m[key] + 1
+    s = s + "{m[key]}"
+  else:
+    s = "absent"
+  return s
+
+fn owned(key: Str) -> Str:
+  var m: {Str: Str} = {}
+  for i in 0..64: m["s{i}"] = "v{i}"
+  var s = ""
+  if key in m:
+    s = m[key] + ""
+    m[key] = m[key] + "x"
+    s = s + m[key]
+    m.remove(key)
+    for i in 0..64: m["t{i}"] = "w{i}"
+    s = s + m.get(key, "gone")
+    m[key] = "back"
+    s = s + m[key] + "{m.len}"
+  return s
+
+fn main():
+  var m: {Str: Int} = {}
+  for i in 0..100: m["k{i}"] = i * 2
+  var o: {Str: Int} = {}
+  for i in 0..50: o["z{i}"] = i
+  var res = probe(&m, &o, "k42") + "|" + probe(&m, &o, "nope")
+  var w: {Str: Int} = {}
+  let words = "a b a c b a d e f g h i j a b"
+  for x in words.split(" "):
+    let k = x + ""
+    w[k] = w.get(k, 0) + 1
+    if k in w: w[k] = w[k] * 10
+  var t = 0
+  for k, v in w: t += v * k.len
+  print(res + "|{t}|{w.len}|" + owned("s5") + owned("q"))

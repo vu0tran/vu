@@ -1,0 +1,67 @@
+# attack: sort(key: fn(e) => e.name) lends the elements' strings as keys: empty, sliced, long shared prefixes, reverse, generic structs, [Str] itself, keys changed after the sort, capturing and nested keys (not lent)
+# expect: output /99,a/9,alpha/1,alpha/3,alpha/50,alphabet/6,alphabetic/5,alphabetical/7,beta/4,mike/2,zeta/0,zz/8,|zz/8,zeta/0,mike/2,beta/4,alphabetical/7,alphabetic/5,alphabet/6,alpha/1,alpha/3,alpha/50,a/9,/99,|q/8,zeta!/0,mike!/2,beta!/4,alphabetical!/7,alphabetic!/5,alphabet!/6,alpha!/1,alpha!/3,alpha!/50,a!/9,!/99,|apple,apple pie long text,apple pie long text here,fig,pear|changed,apple pie long text,apple pie long text here,fig,pear|1a 0a 2b 3c |213|!/99,a!/9,alpha!/1,alpha!/3,alpha!/50,alphabet!/6,alphabetic!/5,alphabetical!/7,beta!/4,mike!/2,q/8,zeta!/0,<|!/99,a!/9,alpha!/1,alpha!/3,alpha!/50,alphabet!/6,alphabetic!/5,alphabetical!/7,beta!/4,mike!/2,q/8,zeta!/0,|873324600 k0x2 k9x6|
+type P:
+  name: Str
+  n: Int
+
+type Pair[T]:
+  a: T
+  tag: Str
+
+type W:
+  inner: P
+  id: Int
+
+fn show(ps: [P]) -> Str:
+  var s = ""
+  for p in ps: s = s + p.name + "/{p.n},"
+  return s
+
+fn main():
+  var res = ""
+  let src = "zeta alpha mike alpha beta alphabetic alphabet alphabetical zz a"
+  var ps: [P] = []
+  var i = 0
+  for w in src.split(" "):
+    ps.push(P(w, i))
+    i += 1
+  ps.push(P("", 99))
+  ps.push(P(src[5..10], 50))
+  ps.sort(key: fn(e) => e.name)
+  res = res + show(ps) + "|"
+  ps.sort(key: fn(e) => e.name, reverse: true)
+  res = res + show(ps) + "|"
+  # change the keys' source after sorting: no sharing
+  for j in 0..ps.len: ps[j].name = ps[j].name + "!"
+  ps[0].name = "q"
+  res = res + show(ps) + "|"
+  var ws: [Str] = ["pear", "apple", "fig", "apple pie long text here", "apple pie long text"]
+  ws.sort(key: fn(s) => s)
+  res = res + ",".join(ws) + "|"
+  ws[0] = "changed"
+  res = res + ",".join(ws) + "|"
+  var gs: [Pair[Int]] = [Pair(3, "c"), Pair(1, "a"), Pair(2, "b"), Pair(0, "a")]
+  gs.sort(key: fn(x) => x.tag)
+  var t = ""
+  for g in gs: t = t + "{g.a}{g.tag} "
+  res = res + t + "|"
+  var nest: [W] = [W(P("m", 1), 1), W(P("b", 2), 2), W(P("x", 3), 3)]
+  nest.sort(key: fn(w) => w.inner.name)
+  res = res + "{nest[0].id}{nest[1].id}{nest[2].id}" + "|"
+  var pre = ">"
+  ps.sort(key: fn(e) => pre + e.name)
+  pre = "<"
+  res = res + show(ps) + pre + "|"
+  let k = fn(e: P) -> Str => e.name
+  ps.sort(key: k)
+  res = res + show(ps) + "|"
+  var big: [P] = []
+  var seed = 7
+  for j in 0..3000:
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    big.push(P("k{seed % 500}x{seed % 7}", j))
+  big.sort(key: fn(e) => e.name)
+  var h = 0
+  for p in big: h = (h * 31 + p.n) % 1000000007
+  res = res + "{h} {big[0].name} {big[2999].name}" + "|"
+  print(res)
