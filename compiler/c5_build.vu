@@ -340,6 +340,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.fails = g.fns[name].fails
   g.ret = ret + ""
   g.is_main = name == "main" and not g.fns[name].fails
+  g.main_fn = name == "main"
   g.fn_now = name + ""
   if g.fns[name].fails: g.rett = res_of(g, name, ret)
   else: g.rett = ret + ""
@@ -431,7 +432,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   let div = stmts(&g, node.kids[1])
   if not div:
     if ret != "~void": err(g, node.line, "function '" + disp(name) + "' must end with a return (it returns " + tn(ret) + ")")
-    g.main_exit = g.is_main
+    g.main_exit = g.main_fn
     emit_drops_from(&g, 0)
     g.main_exit = false
     if g.is_main: emit(&g, "return 0;")
@@ -2803,6 +2804,10 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       csrc = build(&g2, items2)
       swap(&g, &g2)
   if one_thread(fs, g, csrc): csrc = "#define VU_ONE_THREAD 1   /* Vu code runs on one thread: VU_TL state is static */\n" + csrc
+  # (carved buffers, rt/runtime.c VU_CARVE, redirect free and realloc by macro, which C glue's own
+  # code, such as a struct member named free, may not survive; and a library's buffers may be freed
+  # by the program that loaded it, or should go back to it)
+  if g.has_extern or csrc.find("\n#line 1 \"(exported functions)\"\n", 0) >= 0: csrc = "#define VU_NO_CARVE 1\n" + csrc
   if g.rep_on:
     var ety: {Int: Str} = {}
     swap(&ety, &g.ety)

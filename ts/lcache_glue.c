@@ -265,7 +265,7 @@ bool vl_is_link(const vu_str *path) {
 // A folder's entries in the order the file system gives them (as oxlint's walker sees them), each
 // followed by "\n"; folders end with "/" (symbolic links are followed). "" when it can't be read.
 #include <dirent.h>
-vu_str vl_readdir(const vu_str *path) {
+static vu_str vl_readdir_raw(const vu_str *path) {
   char *p = vu_cstr(path);
   if (!p) return vu_str_from("", 0);
   DIR *d = opendir(p);
@@ -498,10 +498,14 @@ static char *vl_kpath(const char *p, size_t n, char *buf, size_t bn) {
   return c;
 }
 
+int64_t vl_wkind(const vu_str *path);
+
 int64_t vl_skind(const vu_str *path) {
   const char *p = (const char *)path->data;
   size_t n = (size_t)path->len;
   if (n == 0 || memchr(p, 0, n)) return 0;
+  int64_t w = vl_wkind(path);   // (a folder the walk listed answers from its listing)
+  if (w >= 0) return w;
   uint64_t h = vl_khash(p, n);
   int part = (int)(h % VL_KPARTS);
   pthread_mutex_lock(&vl_kmu[part]);
@@ -683,14 +687,15 @@ static void vl_list(vl_dir *d) {
 }
 
 // the listing of path's folder (path[0..plen]), listed now if it's been asked about often
-// enough; NULL while it hasn't
-static vl_dir *vl_dir_of(const char *path, size_t plen) {
+// enough; NULL while it hasn't (ask 0: only a folder listed already, either way, is returned)
+static vl_dir *vl_dir_of(const char *path, size_t plen, int ask) {
   uint64_t h = vl_fnv(path, plen, 0);
   int part = (int)(h % VL_PARTS);
   size_t b = (size_t)((h >> 6) % VL_BUCKETS);
   pthread_mutex_lock(&vl_dmu[part]);
   vl_dir *d = vl_dtab[part][b];
   while (d && !(d->h == h && d->plen == plen && memcmp(d->path, path, plen) == 0)) d = d->next;
+  if (!d && !ask) { pthread_mutex_unlock(&vl_dmu[part]); return NULL; }
   if (!d) {
     d = calloc(1, sizeof *d);
     d->path = malloc(plen + 1); memcpy(d->path, path, plen); d->path[plen] = 0;
@@ -698,7 +703,7 @@ static vl_dir *vl_dir_of(const char *path, size_t plen) {
     d->next = vl_dtab[part][b];
     vl_dtab[part][b] = d;
   }
-  if (!d->listed && ++d->asked >= VL_LIST_AFTER) vl_list(d);
+  if (ask && !d->listed && ++d->asked >= VL_LIST_AFTER) vl_list(d);
   vl_dir *out = d->listed ? d : NULL;
   pthread_mutex_unlock(&vl_dmu[part]);
   return out;
@@ -751,13 +756,14 @@ static int vl_split(const vu_str *path, size_t *dl) {
 // What stat says path is (0 nothing, 1 not a folder, 2 a folder, links followed), from its
 // folder's listing: -1 when the listing can't say (a folder of links, a name it could match
 // under case folding), -2 when the folder couldn't be listed.
-int64_t vl_lkind(const vu_str *path) {
+// (ask 0: only from a folder listed already, without counting the question toward listing it)
+static int64_t vl_lkind_q(const vu_str *path, int ask) {
   size_t dl;
   if (!vl_split(path, &dl)) return -1;
   const char *p = (const char *)path->data;
   size_t n = (size_t)path->len;
   if (!vl_listable(p, dl)) return -1;
-  vl_dir *d = vl_dir_of(p, dl);
+  vl_dir *d = vl_dir_of(p, dl, ask);
   if (!d) return -1;
   if (!d->ok) return -2;
   size_t bs = dl == 1 ? 1 : dl + 1;
@@ -778,6 +784,13 @@ int64_t vl_lkind(const vu_str *path) {
   return kd;
 }
 
+int64_t vl_lkind(const vu_str *path) { return vl_lkind_q(path, 1); }
+
+// vl_lkind's answer when path's folder is listed already (by the file walk's vl_readdir, or for
+// vl_lkind); -1 otherwise, and the question doesn't count toward listing it (the configuration
+// files looked for in the folders above the linted ones: a home folder isn't listed for them)
+int64_t vl_wkind(const vu_str *path) { return vl_lkind_q(path, 0); }
+
 // Whether path is a symbolic link, from its folder's listing: 1 yes, 0 no, -1 it can't say.
 int64_t vl_llink(const vu_str *path) {
   size_t dl;
@@ -785,7 +798,7 @@ int64_t vl_llink(const vu_str *path) {
   const char *p = (const char *)path->data;
   size_t n = (size_t)path->len;
   if (!vl_listable(p, dl)) return -1;
-  vl_dir *d = vl_dir_of(p, dl);
+  vl_dir *d = vl_dir_of(p, dl, 1);
   if (!d || !d->ok) return -1;
   size_t bs = dl == 1 ? 1 : dl + 1;
   int ci;
@@ -795,4 +808,53 @@ int64_t vl_llink(const vu_str *path) {
   if (t == DT_LNK) return 1;
   if (t == DT_UNKNOWN) return -1;
   return 0;
+}
+
+// A folder's entries for the file walk (as vl_readdir_raw gives them), listed into the table
+// vl_lkind reads: what's asked about a walked folder afterwards (each folder's configuration
+// files, the module graph's requests) is answered from its listing, not by a stat a name.
+vu_str vl_readdir(const vu_str *path) {
+  const char *p = (const char *)path->data;
+  size_t plen = (size_t)path->len;
+  if (plen < 2 || p[0] != '/' || p[plen - 1] == '/' || memchr(p, 0, plen) || !vl_listable(p, plen))
+    return vl_readdir_raw(path);
+  uint64_t h = vl_fnv(p, plen, 0);
+  int part = (int)(h % VL_PARTS);
+  size_t b = (size_t)((h >> 6) % VL_BUCKETS);
+  pthread_mutex_lock(&vl_dmu[part]);
+  vl_dir *d = vl_dtab[part][b];
+  while (d && !(d->h == h && d->plen == plen && memcmp(d->path, p, plen) == 0)) d = d->next;
+  if (!d) {
+    d = calloc(1, sizeof *d);
+    d->path = malloc(plen + 1); memcpy(d->path, p, plen); d->path[plen] = 0;
+    d->plen = plen; d->h = h;
+    d->next = vl_dtab[part][b];
+    vl_dtab[part][b] = d;
+  }
+  if (!d->listed) vl_list(d);
+  pthread_mutex_unlock(&vl_dmu[part]);
+  if (!d->ok) return vu_str_from("", 0);
+  size_t cap = 4096, len = 0;
+  char *buf = malloc(cap);
+  for (uint32_t k = 0; k < d->n; k++) {
+    vl_dent *e = &d->e[k];
+    int8_t kd = __atomic_load_n(&e->kind, __ATOMIC_RELAXED);
+    if (kd < 0) {   // a link, or a file system that doesn't say: stat (links followed)
+      size_t n = plen + 1 + e->len + 1;
+      char *full = malloc(n);
+      snprintf(full, n, "%s/%s", d->path, e->name);
+      struct stat st;
+      int r = stat(full, &st);
+      free(full);
+      kd = r != 0 ? 0 : (S_ISDIR(st.st_mode) ? 2 : 1);
+      __atomic_store_n(&e->kind, kd, __ATOMIC_RELAXED);
+    }
+    while (len + e->len + 3 > cap) { cap *= 2; buf = realloc(buf, cap); }
+    memcpy(buf + len, e->name, e->len); len += e->len;
+    if (kd == 2) buf[len++] = '/';
+    buf[len++] = '\n';
+  }
+  vu_str r = vu_str_from(buf, (int64_t)len);
+  free(buf);
+  return r;
 }

@@ -1040,6 +1040,81 @@ typedef struct { uint8_t *data; int64_t len, cap; } vu_str;
 typedef struct { void *free[5]; int32_t num[5]; } vu_spool;
 VU_FTL(vu_spool, vu_sp)
 static inline int vu_sclass(int64_t c) { return c <= 16 ? 0 : c <= 32 ? 1 : c <= 64 ? 2 : c <= 128 ? 3 : c <= 256 ? 4 : -1; }
+/* Carving. A short string's or small list's buffer that no free list has is carved from a slab of
+   its size instead of coming from malloc: macOS's malloc took about 100 instructions a buffer, and a
+   program that builds a big value (a parsed document, a syntax tree) calls it for nearly every one
+   (examples/json: 13% of its instructions). The slabs are 64 KB pieces of one reservation of address
+   space (its pages are committed as they're touched), each starting with its buffers' size and free
+   list, so a carved buffer is told by its address alone: free and realloc are redirected
+   (vu_free_any, vu_realloc_any) to put a carved one back on a free list, or move it to malloc'd
+   memory, and to call the C library's for any other buffer. A carved buffer is never given back to
+   the system: one a thread's full free list can't take (VU_SKEEP, VU_LKEEP) goes to a shared list
+   of its size, under vu_cv_mu, which every thread takes from before it carves more, so what's carved
+   stays within what was once alive at the same time. On one thread the thread's own list takes it.
+   Off with exported functions or C glue (VU_NO_CARVE: C code may free the buffers, or use free as a
+   name), in --malloc and sanitizer builds (each buffer malloc'd, for the sanitizers), in WebAssembly,
+   and when the reservation can't be made. */
+#if !defined(VU_PROF) && !defined(VU_EXIT_FREES) && !defined(VU_WASI) && !defined(VU_NO_CARVE)
+#define VU_CARVE 1
+#if !(defined(VU_ONE_THREAD) && !defined(VU_MT) && !defined(_OPENMP))
+#define VU_CV_MT 1
+#endif
+#include <sys/mman.h>
+#define VU_CV_SLAB ((size_t)1 << 16)
+#define VU_CV_SPAN ((size_t)1 << 35)
+typedef struct { uint32_t size, pool, k; } vu_cv_hdr;   /* at a slab's start: its buffers' size, and which free list (strings 0, lists 1) */
+VU_G char *vu_cv_lo;          /* the reservation, VU_CV_SLAB-aligned (NULL until the first carve) */
+VU_G size_t vu_cv_used;       /* the bytes of it handed out as slabs (0: none, so no address is carved) */
+VU_G int vu_cv_failed;
+VU_G pthread_mutex_t vu_cv_mu VU_GI(PTHREAD_MUTEX_INITIALIZER);
+VU_G void *vu_cv_pool[2][1024 / 8 + 1];   /* (several threads) carved buffers no thread's list took, under vu_cv_mu */
+VU_G VU_TL char *vu_cv_cur[2][1024 / 8 + 1];
+VU_G VU_TL char *vu_cv_end[2][1024 / 8 + 1];
+/* (the reservation is made before vu_cv_used leaves 0, and both stay put once set) */
+static inline int vu_cv_in(const void *p) {
+    size_t used = __atomic_load_n(&vu_cv_used, __ATOMIC_ACQUIRE);
+    return (size_t)((uintptr_t)p - (uintptr_t)vu_cv_lo) < used;
+}
+/* a buffer of size bytes for free list k of pool: from the shared list, or a new slab; NULL when the
+   reservation can't be made or is used up */
+__attribute__((noinline)) static void *vu_cv_slab(int pool, int k, size_t size) {
+    void *out = NULL;
+    pthread_mutex_lock(&vu_cv_mu);
+#ifdef VU_CV_MT
+    void *q = vu_cv_pool[pool][k];
+    if (q) {
+        memcpy(&vu_cv_pool[pool][k], q, sizeof(void *));
+        pthread_mutex_unlock(&vu_cv_mu);
+        return q;
+    }
+#endif
+    if (!vu_cv_lo && !vu_cv_failed) {
+        char *m = (char *)mmap(NULL, VU_CV_SPAN + VU_CV_SLAB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (m == MAP_FAILED) vu_cv_failed = 1;
+        else vu_cv_lo = (char *)(((uintptr_t)m + VU_CV_SLAB - 1) & ~(uintptr_t)(VU_CV_SLAB - 1));
+    }
+    if (vu_cv_lo && vu_cv_used + VU_CV_SLAB <= VU_CV_SPAN) {
+        char *s = vu_cv_lo + vu_cv_used;
+        vu_cv_hdr *h = (vu_cv_hdr *)s;
+        h->size = (uint32_t)size; h->pool = (uint32_t)pool; h->k = (uint32_t)k;
+        __atomic_store_n(&vu_cv_used, vu_cv_used + VU_CV_SLAB, __ATOMIC_RELEASE);
+        vu_cv_cur[pool][k] = s + 16 + size;
+        vu_cv_end[pool][k] = s + VU_CV_SLAB;
+        out = s + 16;
+    }
+    pthread_mutex_unlock(&vu_cv_mu);
+    return out;
+}
+static inline void *vu_cv_new(int pool, int k, size_t size) {
+    char *p = vu_cv_cur[pool][k];
+    if (__builtin_expect(p && (size_t)(vu_cv_end[pool][k] - p) >= size, 1)) {
+        vu_cv_cur[pool][k] = p + size;
+        return p;
+    }
+    return vu_cv_slab(pool, k, size);
+}
+static void vu_free_any(void *p);
+#endif
 /* A buffer of at least *cap bytes; *cap becomes its real size. */
 static inline uint8_t *vu_salloc(int64_t *cap) {
 #ifndef VU_MALLOC
@@ -1054,6 +1129,10 @@ static inline uint8_t *vu_salloc(int64_t *cap) {
             sp->num[k]--;
             return (uint8_t *)p;
         }
+#ifdef VU_CARVE
+        void *c = vu_cv_new(0, k, (size_t)*cap);
+        if (c) return (uint8_t *)c;
+#endif
     }
 #endif
     uint8_t *d = (uint8_t *)malloc((size_t)*cap);
@@ -1078,7 +1157,11 @@ __attribute__((noinline)) static void vu_sfree_(uint8_t *p, int64_t cap) {
         return;
     }
 #endif
+#ifdef VU_CARVE
+    vu_free_any(p);
+#else
     free(p);
+#endif
 }
 static inline void drop_Str(vu_str *s) { if (s->cap > 0) vu_sfree_(s->data, s->cap); }
 /* A buffer kept between the passes of a loop (the compiler's spare_prep): a Str made fresh on each pass
@@ -1132,6 +1215,10 @@ __attribute__((noinline)) static void *vu_lalloc(size_t b) {
             lp->num[k]--;
             return p;
         }
+#ifdef VU_CARVE
+        void *c = b <= 1024 ? vu_cv_new(1, (int)k, b) : NULL;   /* (VU_LMAX may be set higher) */
+        if (c) return c;
+#endif
     }
 #endif
     void *p = malloc(b ? b : 1);
@@ -1153,8 +1240,56 @@ __attribute__((noinline)) static void vu_lfree(void *p, size_t b) {
         }
     }
 #endif
+#ifdef VU_CARVE
+    vu_free_any(p);
+#else
     free(p);
+#endif
 }
+#ifdef VU_CARVE
+/* free for any buffer: a carved one goes on a free list of its slab's size (never to the C library):
+   on one thread its own; with several, the shared one (a thread's own full list sent it here) */
+static void vu_free_any(void *p) {
+    if (__builtin_expect(vu_cv_in(p), 0)) {
+        vu_cv_hdr *h = (vu_cv_hdr *)((uintptr_t)p & ~(uintptr_t)(VU_CV_SLAB - 1));
+#ifdef VU_CV_MT
+        pthread_mutex_lock(&vu_cv_mu);
+        memcpy(p, &vu_cv_pool[h->pool][h->k], sizeof(void *));
+        vu_cv_pool[h->pool][h->k] = p;
+        pthread_mutex_unlock(&vu_cv_mu);
+#else
+        if (h->pool == 0) {
+            vu_spool *sp = vu_sp_p();
+            memcpy(p, &sp->free[h->k], sizeof(void *));
+            sp->free[h->k] = p;
+            sp->num[h->k]++;
+        } else {
+            vu_lpool *lp = vu_lp_p();
+            memcpy(p, &lp->free[h->k], sizeof(void *));
+            lp->free[h->k] = p;
+            lp->num[h->k]++;
+        }
+#endif
+        return;
+    }
+    (free)(p);
+}
+/* realloc for any buffer: a carved one is moved to a malloc'd one */
+static void *vu_realloc_any(void *p, size_t n) {
+    if (__builtin_expect(p != NULL && vu_cv_in(p), 0)) {
+        vu_cv_hdr *h = (vu_cv_hdr *)((uintptr_t)p & ~(uintptr_t)(VU_CV_SLAB - 1));
+        void *d = (malloc)(n ? n : 1);
+        if (!d) return NULL;
+        memcpy(d, p, n < h->size ? n : h->size);
+        vu_free_any(p);
+        return d;
+    }
+    return (realloc)(p, n);
+}
+/* (every free and realloc after this point, in the runtime, its templates and the program) */
+#define free(p) vu_free_any(p)
+#define realloc(p, n) vu_realloc_any((p), (n))
+#endif
 /* Regions. A call whose arguments are plain values and whose result, a tree of one node type, is
    only lent to another call (check(make(d))) builds that whole tree while a region is on for its node
    type: its nodes are carved in order from chunks of their own, and when the lent value's drop comes,

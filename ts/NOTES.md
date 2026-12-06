@@ -480,6 +480,7 @@ What landed (phase 1, G instructions; the largest invocation cold, the 18-file o
 | a folder listed once it's been asked about four times, under its part's lock | 22.2 | 9.7 / 3.4 |
 | a dependency's named re-exports not loaded (dep_follow) | 20.0 (19.6 measured again) | 3.4 / 1.6 |
 | the main task's resolver (resolve_rest) with the listings too: only where no-barrel-file follows dependencies whole (the 107-file package below: 10.9 / 4.85 -> 10.5 / 4.3) | | |
+| (later, branch vu-faster3) the file walk's listings (vl_readdir) go into the same table; config_in and vtsc's vl_skind ask vl_wkind first (a folder already listed, never one listed for the question); the serial graph (one thread, under 8 files) resolves from listings too | vtests+probes: 6,059 stats -> 655 | |
 
 The records of 12,003 JSX-capable files of the monorepo and 24,235 JavaScript files of its
 node_modules are identical with the JSX skipping and without (the session's scratch `m9/tsb/cmprec.vu`).

@@ -1,0 +1,34 @@
+# attack: carved buffers with tasks: producers make strings and lists that a consumer on another thread frees (past its free lists' caps, so they go to the shared carved lists and are carved again), contents checked throughout
+# expect: output 4 80000 39960000 8477702 ok
+fn make(i: Int) -> [Str]:
+  var out: [Str] = []
+  let xs = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  for j in 0..(i % 9 + 1): out.push("v{i}-{j}" + xs[0..j * 7 % 40])
+  return out
+
+fn producer(id: Int, own ch: Chan[[Str]]):
+  for i in 0..20000:
+    ch.send(make(id * 20000 + i))
+  ch.close()
+
+fn main():
+  var chans: [Chan[[Str]]] = []
+  for p in 0..4:
+    let ch: Chan[[Str]] = chan(64)
+    chans.push(ch)
+  for p in 0..4: spawn producer(p, chans[p])
+  var got = 0
+  var idsum = 0
+  var bytes = 0
+  var bad = 0
+  for p in 0..4:
+    while true:
+      let v = chans[p].recv() else break
+      got += 1
+      let first = v[0]
+      let dash = first.find("-")
+      let id = int(first[1..dash]) else -1
+      idsum += id % 1000
+      for s in v: bytes += s.len
+      if v.len != id % 9 + 1: bad += 1
+  print("{chans.len} {got} {idsum} {bytes} {"ok" if bad == 0 else "bad {bad}"}")
