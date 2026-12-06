@@ -9002,4 +9002,11 @@ Attack rounds:
    a Float literal and a struct, and a borrowed element given to an own parameter. Nothing found.
 
 Each output test passed tests/try.sh (ASan, UBSan and LSan clean, the C audited with the gate's warning
-flags); the probes also ran with `vu run --release`. run_quick on `_tuple_` (20 passed).
+flags); the probes also ran with `vu run --release`. The whole targeted suite (run_quick.sh _): 1,435
+passed, 0 failed. run_fmt.sh: 2,706 passed, 0 failed. run_selfhost.sh: fixed point, and the eight new
+edge cases as recorded; on this Mac it also reported the seed stale (it builds stage 2 without
+build.sh's `VU_MEMO=off`) and `r22_13_chain_20000.vu` different (Apple clang crashes on its 20,000-term
+expression), neither from this change. run_modules.py can't run its output cases on macOS (it asks for
+LeakSanitizer); 65_tuples_across passed tests/try.sh instead.
+
+Not checked: the full gate (not run for this batch), Linux and arm64.
