@@ -1,0 +1,47 @@
+# attack: parallel maps through a call's list, a split, an element of a list of lists and a field's list, and over ranges ending at function calls: each value and end computed once (counted through a list the calls push to), the lists in order, as on one thread
+# expect: output 200000 60000 150000 179995 q978331 636392527 200000 -5 -180000
+type T:
+  rows: [[Int]]
+  names: [Str]
+
+fn work(x: Int) -> Int:
+  var h = x
+  for k in 0..25: h = (h * 31 + k) % 1000003
+  return h
+
+fn mk(n: Int, var log: [Int]) -> [Int]:
+  log.push(n)
+  var r: [Int] = []
+  for i in 0..n: r.push(i * 3 % 1000)
+  return r
+
+fn count(n: Int, var log: [Int]) -> Int:
+  log.push(-n)
+  return n
+
+fn main():
+  var log: [Int] = []
+  var a: [Int] = []
+  for x in mk(200000, &log): a.push(work(x))
+  var text = ""
+  for i in 0..60000: text += "w{i % 977},"
+  var b: [Int] = []
+  for w in text.split(","):
+    if w.len == 0: continue
+    b.push(work(w.len * 1000 + int(w[1])))
+  var t = T([[], []], ["p", "q"])
+  for i in 0..150000: t.rows[1].push(i)
+  var c: [Int] = []
+  for x in t.rows[1]: c.push(work(x) % 1000)
+  var d: [Int] = []
+  for i in count(5, &log)..count(180000, &log): d.push(work(i))
+  var e: [Str] = []
+  for nm in t.names: e.push(nm + "{work(nm.len)}")
+  var h = 0
+  for x in a: h = (h * 31 + x) % 1000000007
+  for x in b: h = (h * 31 + x) % 1000000007
+  for x in c: h = (h * 31 + x) % 1000000007
+  for x in d: h = (h * 31 + x) % 1000000007
+  var lg = ""
+  for x in log: lg += "{x} "
+  print("{a.len} {b.len} {c.len} {d.len} {e[1]} {h} {lg.strip()}")

@@ -1701,7 +1701,9 @@ const PM_CH = 4096
 fn pm_bad(e: Node) -> Str:
   let k = e.k
   if k == "if" and e.op == "parmap": return pm_bad(e.kids[1].kids[0])
-  if k == "break" or k == "continue" or k == "return" or k == "fail" or k == "try" or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or (k == "orelse" and e.flag):
+  # (a continue is fine: every form runs the body as the body of a loop over part of the range, where
+  # it skips to that loop's next pass, as it does in the loop as written)
+  if k == "break" or k == "return" or k == "fail" or k == "try" or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or (k == "orelse" and e.flag):
     var what = "a " + k
     if k == "try": what = "a ?"
     elif k == "fnstmt": what = "a nested function"
@@ -1741,11 +1743,20 @@ fn pm_uses(e: Node, outs: [Str]) -> Str:
   return ""
 
 # A range end that can be evaluated again with the same result and no cost to speak of.
+# (an index, / and % too: evaluated again, each gives the same value, or stops the program the same way at
+# its first evaluation, before anything else runs; and min, max and abs of such ends, which are
+# always the built-ins: a function can't take their names, and a local that does can't be called)
 fn pm_simple(e: Node) -> Bool:
   if e.k == "int" or e.k == "name": return true
   if e.k == "field" and e.kids.len == 1: return pm_simple(e.kids[0])
-  if e.k == "bin" and (e.op == "+" or e.op == "-" or e.op == "*"): return pm_simple(e.kids[0]) and pm_simple(e.kids[1])
+  if e.k == "bin" and (e.op == "+" or e.op == "-" or e.op == "*" or e.op == "/" or e.op == "%"): return pm_simple(e.kids[0]) and pm_simple(e.kids[1])
   if e.k == "un" and e.op == "-": return pm_simple(e.kids[0])
+  if e.k == "index" and e.kids.len == 2: return pm_simple(e.kids[0]) and pm_simple(e.kids[1])
+  if e.k == "call" and e.kids.len >= 2 and e.kids[0].k == "name" and (e.kids[0].name == "min" or e.kids[0].name == "max" or e.kids[0].name == "abs"):
+    for i in 1..e.kids.len:
+      let a = e.kids[i]
+      if a.k != "arg" or a.flag or a.name != "" or a.kids.len != 1 or not pm_simple(a.kids[0]): return false
+    return true
   return false
 
 fn pm_chain(e: Node) -> Bool:
@@ -1801,7 +1812,12 @@ fn parmap_wrap(var p: Parser, own node: Node) -> Node:
   let outs = pm_outs(node)
   if outs.len == 0: return node
   let line = node.line
-  if pm_cant(node, outs) != "": return node
+  # A loop through a value that isn't a variable (for x in f(y), for w in s.split(" ")) or over a range
+  # with other ends (0..ast.count(t, n)): in the parallel form, the value or the ends in variables
+  # first, each computed once, and the loop through those (its one-chunk form too: pm_form's cold).
+  var pre: [Node] = []
+  let pnode = pm_bound(node, p.nid + 1, &pre)
+  if pm_cant(pnode, outs) != "": return node
   var w = new_node(&p, "if", line)
   w.op = "parmap"
   w.names = copy_strs(outs)
@@ -1809,7 +1825,7 @@ fn parmap_wrap(var p: Parser, own node: Node) -> Node:
   tc.flag = true
   w.kids.push(tc)
   var fb = new_node(&p, "block", line)
-  let par = pm_form(&p, node, outs)
+  let par = pm_form(&p, pnode, outs, pre)
   # (the loop as written: a pipeline when it is one, for a map the checker refuses and for one run
   # inside a library's function that can fail, where a map's chunks can't run on the pool)
   fb.kids.push(parpipe_wrap(&p, node))
@@ -1826,6 +1842,32 @@ fn pm_outs(node: Node) -> [Str]:
   var outs: [Str] = []
   pm_scan(body, node.name, decls, &outs)
   return outs
+
+# The loop through variables holding its value (for x in E) or its ends (a..b) when those aren't
+# variables or simple: the lets in pre (named by id), the loop through them returned.
+# (an expression with a ? or an else in it stays where it is: those are checked where they're written)
+fn pm_movable(e: Node) -> Bool:
+  let k = e.k
+  if k == "try" or k == "orelse" or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select": return false
+  for c in e.kids:
+    if not pm_movable(c): return false
+  return true
+
+fn pm_bound(node: Node, id: Int, var pre: [Node]) -> Node:
+  let line = node.line
+  var pnode = copy_node(node)
+  if node.k == "each" and not node.flag and node.name2 == "" and not pm_chain(node.kids[0]) and pm_movable(node.kids[0]):
+    let xn = "parmap__X{id}"
+    pre.push(alet(xn, false, node.kids[0], line))
+    pnode.kids[0] = an(xn, line)
+  if node.k == "range" and not node.flag and not node.flag2 and not (pm_simple(node.kids[0]) and pm_simple(node.kids[1])) and pm_movable(node.kids[0]) and pm_movable(node.kids[1]):
+    let an_ = "parmap__A{id}"
+    let bn = "parmap__B{id}"
+    pre.push(alet(an_, false, node.kids[0], line))
+    pre.push(alet(bn, false, node.kids[1], line))
+    pnode.kids[0] = an(an_, line)
+    pnode.kids[1] = an(bn, line)
+  return pnode
 
 # Why the loop can't be cut, "" when it can.
 fn pm_cant(node: Node, outs: [Str]) -> Str:
@@ -1867,7 +1909,7 @@ fn pm_work(e: Node, outs: [Str]) -> Bool:
   return false
 
 # The parallel form (else block of the wrapper).
-fn pm_form(var p: Parser, node: Node, outs: [Str]) -> Node:
+fn pm_form(var p: Parser, node: Node, outs: [Str], pre: [Node]) -> Node:
   let isr = node.k == "range"
   let line = node.line
   let body = node.kids[node.kids.len - 1]
@@ -1896,12 +1938,17 @@ fn pm_form(var p: Parser, node: Node, outs: [Str]) -> Node:
     b0.kids.push(copy_node(node.kids[0]))
   let stripped = pm_copy(&p, body, [], [], true)
   var outer: [Node] = []
+  for x in pre: outer.push(copy_node(x))
   outer.push(alet(nch, false, pm_call("parmap__nch", [copy_node(a0), copy_node(b0)], line), line))
   var sel = anode("if", line)
   sel.op = "likely"
   sel.names = copy_strs(outs)   # (what cold_else in c4_stmt.vu writes back)
   sel.kids.push(ab("<=", an(nch, line), ai(1, line), line))
-  sel.kids.push(anode("block", line))   # (the loop as written, its own node: put there by s_parmap)
+  # (the loop as written, its own node: put there by s_parmap; or, when its value or ends are in
+  # variables first (pre), the loop through those)
+  var cold = anode("block", line)
+  if pre.len > 0: cold.kids.push(copy_node(node))
+  sel.kids.push(cold)
   var eb = anode("block", line)
   eb.kids.push(alet(lo, false, a0, line))
   eb.kids.push(alet(hi, false, b0, line))
@@ -2614,7 +2661,8 @@ fn pp_pick(body: Node, lv: Str, bad: {Str: Bool}) -> Int:
     var r = 0
     if st.k == "if" and st.op == "" and st.kids.len > 0: r = pp_call(st.kids[0], lv, bad)
     elif st.k == "match" and st.kids.len > 0: r = pp_call(st.kids[0], lv, bad)
-    elif st.k != "range" and st.k != "each" and st.k != "while" and st.k != "if" and st.k != "block": r = pp_call(st, lv, bad)
+    # (a call alone as a statement: what it gives isn't used, so nothing is worth computing ahead)
+    elif st.k != "range" and st.k != "each" and st.k != "while" and st.k != "if" and st.k != "block" and st.k != "call": r = pp_call(st, lv, bad)
     if r != 0: return r
     # (past a continue, a statement isn't run on every pass: its call would be made for passes that skip it)
     if has_kind(st, "continue"): return 0

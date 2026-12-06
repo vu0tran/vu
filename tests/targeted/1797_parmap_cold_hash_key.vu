@@ -1,0 +1,26 @@
+# attack: a parallel map whose range end is a map lookup with a Str parameter key (computed once before the loop): the loop as written, outlined cold, must not use the caller's key hash cache
+# expect: output 10000 [v9999]9999
+type V:
+  name: Str
+  fields: [Str]
+
+type E:
+  variants: [V]
+
+fn show(x: Str) -> Str:
+  return "[" + x + "]"
+
+fn etext(m: {Str: E}, n: Str) -> [Str]:
+  var cases: [Str] = []
+  for k in 0..m[n].variants.len:
+    let vn = show(m[n].variants[k].name)
+    cases.push(vn + "{k}")
+  return cases
+
+fn main():
+  var m: {Str: E} = {}
+  var vs: [V] = []
+  for i in 0..10000: vs.push(V("v{i}", []))
+  m["a"] = E(vs)
+  let c = etext(m, "a")
+  print("{c.len} {c[9999]}")

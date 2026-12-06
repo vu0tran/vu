@@ -1,0 +1,11 @@
+# attack: m[k] = m.get(k, d) + amount where both the key and the amount fail: the key's error comes first, as written (the key is read before the amount)
+# expect: panic index 5 out of bounds for a list of length 2
+fn main():
+  var m: {Str: Int} = {}
+  let f = ["a", "b"]
+  let xs = [1, 2, 3]
+  let i = 5
+  m[f[0]] = m.get(f[0], 0) + xs[1]
+  print("{m["a"]}")
+  m[f[i]] = m.get(f[i], 0) + xs[i + 4]
+  print("{m.len}")

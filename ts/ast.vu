@@ -304,6 +304,13 @@ fn clear_nodes(var t: Ast):
   t.sv.q.truncate(0)
   t.sv.nscopes = 0
   t.sv.jsx = false
+  # (keyed by node or by file and position: what a file before left would answer for this one's)
+  t.deco_files = {}
+  t.deprec = {}
+  t.mod_start = {}
+  t.pend_decos.truncate(0)
+  t.cdecos = {}
+  t.mdecos = {}
 
 # A hash of s[a..b] (names are hashed often; SipHash's protection isn't needed for them): FNV-1a
 # over the bytes of a short name, over 8-byte words for a longer one (the last word overlapping the

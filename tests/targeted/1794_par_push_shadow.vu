@@ -1,0 +1,28 @@
+# attack: a program function named push that exits; out.push in a loop is the list's push, and the user push still runs serially where called
+# expect: output 3 a!b!c! 1 2
+fn push(var xs: [Int], v: Int):
+  if v < 0: exit(3)
+  xs.push(v)
+
+type Bag:
+  items: [Int]
+
+interface Adder:
+  fn add(var s: Self, v: Int)
+
+impl Adder for Bag:
+  fn add(var b: Bag, v: Int):
+    if v > 100: exit(4)
+    b.items.push(v)
+
+fn main():
+  let xs = ["a", "b", "c"]
+  var out: [Str] = []
+  for x in xs: out.push(x + "!")
+  var ys: [Int] = []
+  push(&ys, 1)
+  var b = Bag([])
+  for i in 0..2: b.add(i + 1)
+  var s = ""
+  for o in out: s = s + o
+  print("{out.len} {s} {ys.len} {b.items.len}")

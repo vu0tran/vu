@@ -830,7 +830,8 @@ fn ap_mutating(m: Str) -> Bool:
   return m == "push" or m == "reserve" or m == "pop" or m == "truncate" or m == "copy_within" or m == "take_str" or m == "sort" or m == "swap" or m == "sift_up" or m == "sift_down" or m == "remove"
 
 fn ap_effect_builtin(n: Str) -> Bool:
-  return n == "print" or n == "write" or n == "eprint" or n == "exit" or n == "args" or n == "arg" or n == "random_bytes" or n == "share" or n == "chan" or n == "memo" or n == "shared_map"
+  # (eprint and exit jump out of a chunk on the pool, which runs again in order: vu_ap_effect)
+  return n == "print" or n == "write" or n == "args" or n == "arg" or n == "random_bytes" or n == "share" or n == "chan" or n == "memo" or n == "shared_map"
 
 # Why the body e can't run on threads ("" when it can). decls: the names it declares.
 fn ap_walk(g: G, e: Node, decls: {Str: Bool}) -> Str:
@@ -885,6 +886,14 @@ fn ap_walk(g: G, e: Node, decls: {Str: Bool}) -> Str:
       if c.name2 != "" and c.name2 in g.ap_fns: cands.push(c.name2 + "")
       if mn in g.ap_methods:
         for x in g.ap_methods[mn]: cands.push(x + "")
+      # (built-in methods come first: xs.push(v) on a list variable is the list's push, whatever
+      # functions named push the program has)
+      if c.kids[0].k == "name":
+        let rv = lookup(g, c.kids[0].name)
+        if rv >= 0:
+          let rt = g.vars[rv].ty
+          let rk = tkind(g, rt)
+          if (rk == "list" and builtin_method("list", mn)) or (rt == "Str" and is_str_method(mn)) or (rk == "map" and builtin_method("map", mn)): cands = []
       let r = ap_root(c.kids[0])
       let outside = not (r in decls) and not r.startswith("unordered__")
       for x in cands:
@@ -924,7 +933,9 @@ fn s_parmap(var g: G, n: Node) -> Bool:
   pm_note(&g, n.line, "a map or filter: its chunks go to the pool when chunk 0 shows the rest would take over 0.2 ms; the lists joined in order")
   # the parallel form, its loop of one chunk the loop as written (the same node)
   var f = copy_node(n.kids[2])
-  f.kids[1].kids[1].kids.push(pm_loop_of(n.kids[1].kids[0]))
+  # (the selector is the form's last statement: after the variables of a value or ends computed first)
+  let si = f.kids.len - 1
+  if f.kids[si].kids[1].kids.len == 0: f.kids[si].kids[1].kids.push(pm_loop_of(n.kids[1].kids[0]))
   let lw = n.kids[1].kids[0]
   if lw.k == "if" and lw.op == "parmap":
     # (inside a library's function that can fail, whose panics go back to its caller, a map's chunks
@@ -1061,6 +1072,7 @@ fn pp_why(var g: G, n: Node) -> Str:
   if es[0].k == "call" and es[0].kids.len > 0 and es[0].kids[0].k == "name":
     let fnm = es[0].kids[0].name + ""
     if (fnm in g.fns and g.fns[fnm].fails) or (fnm in g.gfn_nodes and g.gfn_nodes[fnm].flag): return fnm + "() can fail"
+    if fnm in g.fns and (g.fns[fnm].ret == "" or g.fns[fnm].ret == "~void"): return fnm + "() gives nothing"
   # (a generic function whose result's type its arguments don't decide: the results list, typed
   # outside the loop, has nothing to decide it)
   if es[0].k == "call" and es[0].kids.len > 0 and es[0].kids[0].k == "name" and es[0].kids[0].name in g.gfn_nodes:
@@ -1280,7 +1292,8 @@ fn pm_note_kept(var g: G, n: Node):
   if n.line in g.pm_notes or n.name.startswith("parmap__") or n.name.startswith("unordered__"): return
   let outs = pm_outs(n)
   if outs.len == 0: return
-  let why = pm_cant(n, outs)
+  var pre: [Node] = []
+  let why = pm_cant(pm_bound(n, 0, &pre), outs)
   if why != "": pm_note(&g, n.line, "a map or filter, kept in order on one thread: " + why)
 
 fn pm_note(var g: G, line: Int, note: Str):
@@ -2586,7 +2599,7 @@ fn n32_wrap(var g: G, p: Place, code: Str, line: Int) -> Str:
 # Is n `m[k] = m.get(k, d) + x` (or `- x`) on a map variable of Int or Float values, with the same
 # key both times (a variable, text, a literal, or a list element or field of those) and d and x
 # literals or variables? (map_insert does it with one lookup.)
-fn counter_update(g: G, n: Node, val: Str) -> Bool:
+fn counter_update(var g: G, n: Node, val: Str) -> Bool:
   if val != "Int" and val != "Float": return false
   let rhs = n.kids[1]
   if rhs.k != "bin" or (rhs.op != "+" and rhs.op != "-"): return false
@@ -2597,7 +2610,11 @@ fn counter_update(g: G, n: Node, val: Str) -> Bool:
   let target = n.kids[0]
   if target.kids[0].k != "name" or f.kids[0].k != "name" or f.kids[0].name != target.kids[0].name: return false
   if not same_key(call.kids[1].kids[0], target.kids[1]): return false
-  return plain_operand(call.kids[2].kids[0], target.kids[0].name) and plain_operand(rhs.kids[1], target.kids[0].name)
+  # (the default and the amount are computed before the lookup either way; an amount that names the map
+  # could see it change)
+  let mn = target.kids[0].name
+  let x = rhs.kids[1]
+  return plain_operand(call.kids[2].kids[0], mn) and (plain_operand(x, mn) or (not mentions_name(x, mn) and not has_try(x) and not has_orelse(x) and not effects(&g, x)))
 
 fn same_key(a: Node, b: Node) -> Bool:
   if a.k == "name" and b.k == "name": return a.name == b.name
@@ -2622,19 +2639,22 @@ fn map_insert(var g: G, n: Node, mt: Str) -> Bool:
   let ke = target.kids[1]
   let key = map_key(mt)
   let val = map_val(mt)
-  if counter_update(g, n, val):
+  if counter_update(&g, n, val):
     # m[k] = m.get(k, d) + x: one lookup, which adds k with d when it's missing, then the sum in place
     let rhs = n.kids[1]
     let d = value(&g, rhs.kids[0].kids[2].kids[0], val)
-    let x = value(&g, rhs.kids[1], val)
     let kr = key_ref(&g, ke, key, n.line)
+    let x = value(&g, rhs.kids[1], val)
     read_check(g, mp, n.line)
     let pv = tmp(&g)
     let dv = tmp(&g)
     let xv = tmp(&g)
+    let kv = tmp(&g)
     var upd = "*" + pv + " " + rhs.op + " " + xv
     if val == "Int": upd = int_call(&g, int_op(rhs.op), "*" + pv, xv, n.line)
-    emit(&g, "{{ " + ct(g, val) + " " + dv + " = " + d.code + "; " + ct(g, val) + " " + xv + " = " + x.code + "; " + ct(g, val) + " *" + pv + " = " + mfn(g, "mslot", mt, ke) + "&" + mp.code + ", " + kr + ", " + dv + ", false); *" + pv + " = " + upd + "; }}")
+    # (the key first, as m.get(k, d) reads it before the amount: a key that can't be read stops the
+    # program before the amount is computed)
+    emit(&g, "{{ " + ct(g, val) + " " + dv + " = " + d.code + "; __typeof__(" + kr + ") " + kv + " = " + kr + "; " + ct(g, val) + " " + xv + " = " + x.code + "; " + ct(g, val) + " *" + pv + " = " + mfn(g, "mslot", mt, ke) + "&" + mp.code + ", " + kv + ", " + dv + ", false); *" + pv + " = " + upd + "; }}")
     return false
   let c = stmt_value(&g, n.kids[1], val)
   read_check(g, mp, n.line)
@@ -2651,7 +2671,7 @@ fn map_insert(var g: G, n: Node, mt: Str) -> Bool:
       let kp = place(&g, ke)
       let kc = move_place(&g, kp, n.line)
       # (a key that must be copied anyway is copied by the map, and only when it's new)
-      if not kc.startswith("vu_str_dup("):
+      if not kc.startswith("vu_str_dup(") and not kc.startswith("vu_str_copy("):
         let kv = tmp(&g)
         emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; vu_str " + kv + " = " + kc + "; " + mfn(g, "mtake", mt, ke) + "&" + mp.code + ", &" + kv + ", " + tv + ", {n.line}); }}")
         return false
@@ -2895,8 +2915,18 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
   let sck = g.chunk_keys
   g.no_at = true
   g.chunk_keys = true
+  # (the keys' hash caches are the caller's locals, not handed over: lookups there go without them)
+  var hcs: [Int] = []
+  var hcn: [Str] = []
+  for si in 0..g.scopes.len:
+    for v in copy_ints(g.scopes[si].order):
+      if g.vars[v].hc != "":
+        hcs.push(v)
+        hcn.push(g.vars[v].hc + "")
+        g.vars[v].hc = ""
   let div = block(&g, n.kids[2], false)
   if not div: ends.push(snapshot(g))
+  for i in 0..hcs.len: g.vars[hcs[i]].hc = hcn[i] + ""
   g.no_at = sat
   g.chunk_keys = sck
   var wl: [Str] = []

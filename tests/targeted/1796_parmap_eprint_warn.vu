@@ -1,0 +1,27 @@
+# attack: eprint without exit in a parallel map, sum and search: each chunk that reaches one runs again in order on the loop's thread; results and stdout as in order, nothing leaked
+# expect: output 102080754 102081348 -1
+fn work(x: Int) -> Int:
+  var h = x
+  for i in 0..200:
+    h = (h *% 6364136223846793005 +% 1442695040888963407) ^ (h >>> 29)
+  return h & 1023
+
+fn warn(x: Int) -> Int:
+  if x % 40000 == 39999: eprint("warn {x}")
+  return work(x)
+
+fn find_big(xs: [Int]) -> Int:
+  for x in xs:
+    if warn(x) == 5000: return x
+  return -1
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..200000: xs.push(i)
+  var out: [Int] = []
+  for x in xs: out.push(warn(x))
+  var t = 0
+  for x in out: t += x
+  var s = 0
+  for x in xs: s += warn(x + 1)
+  print("{t} {s} {find_big(xs)}")
