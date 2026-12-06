@@ -8791,6 +8791,10 @@ double (`fmt_num`, three more lists) to compare the two.
   (`vu_str_dup`, behind `s + ""` and copies of views) and two-piece concatenation (`vu_str_concat`)
   take their buffer from `vu_salloc` at its final size and copy short strings inline, instead of
   growing an empty string through `vu_str_grow`.
+- **Short tails in lower()/upper()**: after the 8-bytes-a-step loop, a 4- to 7-byte ASCII tail
+  (most of a short word) is mapped as two 4-byte words that may overlap, instead of byte by byte.
+  Checked in C against the byte rule on 24 million strings, every ASCII byte at every place
+  (wordfreq 2.525 → 2.510 G).
 
 Measured against origin/vu-faster4 (390680a3), instructions retired, Apple M1 Max, every output's md5
 the same:
@@ -8798,7 +8802,7 @@ the same:
 | workload | before | after |
 |---|---|---|
 | vjq_big | 4.787 G | 4.288 G (-10.4%) |
-| wordfreq | 2.665 G | 2.529 G (-5.1%) |
+| wordfreq | 2.665 G | 2.510 G (-5.8%) |
 | lru | 4.023 G | 3.791 G (-5.8%) |
 | calc | 4.625 G | 4.538 G (-1.9%) |
 | vuc check | 1.980 G | 1.903 G (-3.9%) |
@@ -8831,7 +8835,11 @@ Attack rounds:
 3. run_quick on lower, upper, case, concat, copy, carve, dup (34 passed) and on str, interp,
    split, strip, map (249 passed).
 
-The whole targeted suite (run_targeted.sh with the new compiler): 1,407 passed, 0 failed.
+4. The short tails: every ASCII byte at every place of a 4- to 7-byte tail, after no prefix, an
+   8-byte prefix and a two-byte character (2403); run_quick on the 18 targeted tests that call
+   lower() or upper() (23 passed). Nothing found.
+
+The whole targeted suite (run_targeted.sh, before the short tails): 1,407 passed, 0 failed.
 
 Tried and dropped: a separate scan for runs of spaces in jq's skip_ws (4.30 → 4.37 G: the
 compiler already scanned that loop 16 bytes a step), and writing is_delim out in parse_literal so
