@@ -8951,3 +8951,13 @@ and escapes, 30 filters including sort, unique, group_by, `==`, tojson, paths, s
 recurse, each with -c, pretty, --stream, --seq, -r and -n) and 125 runs on malformed input
 (errors and messages): no difference. Tried and dropped: a separate scan over a string's
 printable ASCII run (no change: strings here are about 6 bytes).
+
+Then the interpreter's share of `..|numbers` (736 → 663 instructions per value on top of parsing):
+a call to a top-level def without parameters (`numbers`, `scalars`, `values`...) runs its body
+directly instead of through call_user's setup, `select(f)` with a simple `f` is evaluated in ev_call
+(not through nat.call, the generator dispatch and nat.gen), and binop tests `==` and `!=` before the
+arithmetic operators. vjq_big 3.972 → 3.868 G (-2.6%); vjq's tests 1.890 → 1.893 G (noise).
+jq/test.sh 721 of 721; old against new, 14,688 more runs with no difference: user defs with and
+without arguments, a redefined `numbers`, nested defs, recursion, closures over `$vars`, path
+expressions (`path`, `paths(f)`, `|=` on selected values, `del`), try/catch, reduce, foreach,
+label/break, `limit`, `first`, `any`/`all`, `$__loc__`, each with -c, --stream, -n with inputs and -s.
