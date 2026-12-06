@@ -1,0 +1,7 @@
+# attack: using a tuple after destructuring moved its elements out
+# expect: reject 't' was moved on line 5
+fn main():
+  let t = ([1], "a")
+  let (a, b) = t
+  print("{a.len} {b}")
+  print(t.1)

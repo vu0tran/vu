@@ -1314,7 +1314,7 @@ fn default_const(g: G, e: Node) -> Bool:
     return true
   # (shared_map() makes a new, empty table for each value built, as {} makes a new map)
   if k == "call" and e.kids[0].k == "name" and e.kids[0].name == "shared_map" and e.kids.len == 1: return true
-  if k == "call" and e.kids[0].k == "name" and (e.kids[0].name in g.structs or e.kids[0].name in g.variants):
+  if k == "call" and e.kids[0].k == "name" and (e.kids[0].name in g.structs or e.kids[0].name in g.variants or is_digit(e.kids[0].name[0])):
     for i in 1..e.kids.len:
       if e.kids[i].kids.len == 0 or not default_const(g, e.kids[i].kids[0]): return false
     return true

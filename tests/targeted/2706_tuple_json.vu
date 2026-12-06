@@ -1,0 +1,15 @@
+# attack: to_json writes a tuple as an array, from_json reads one back (nested, optional, in lists) and fails on the wrong number of elements, a wrong element type and an object
+# expect: output [["a",1],["b",2]] | 2 r 6 | [[1,[2,3]],null,["x",true]] | ok | expected an array of 2 elements at byte 3 | expected an array of 2 elements at byte 8 | [0]: expected a number at byte 1 | expected an array of 2 elements at byte 0
+fn main():
+  var out: [Str] = []
+  let ps = [("a", 1), ("b", 2)]
+  out.push(to_json(ps))
+  let back = from_json("[[\"q\", 5], [\"r\", 6]]", [(Str, Int)]) else []
+  out.push("{back.len} {back[1].0} {back[1].1}")
+  let t = from_json("[[1, [2, 3]], null, [\"x\", true]]", ((Int, [Int]), (Str, Bool)?, (Str, Bool))) else ((0, []), nil, ("", false))
+  out.push(to_json(t))
+  for text in ["[1, \"a\"]", "[1]", "[1, \"a\", 3]", "[\"a\", 1]", "{{\"0\": 1}}"]:
+    match from_json(text, (Int, Str)):
+      ok(v): out.push("ok")
+      err(e): out.push(e)
+  print(" | ".join(out))

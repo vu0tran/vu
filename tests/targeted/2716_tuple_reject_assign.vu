@@ -1,0 +1,7 @@
+# attack: assigning to a tuple of variables (not a pattern Vu has) names the alternatives
+# expect: reject can't assign to a tuple (a, b)
+fn main():
+  var x = 1
+  var y = 2
+  (x, y) = (y, x)
+  print("{x} {y}")

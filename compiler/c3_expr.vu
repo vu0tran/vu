@@ -1740,7 +1740,8 @@ fn g_orelse(var g: G, e: Node, expect: Str) -> CT:
     if t == "~void":
       return CT("({{ " + ct(g, rt) + " " + rv + " = " + cr.code + "; if (" + rv + ".bad) {{ " + drop_err(g, rt, rv) + " " + dstmt + " }} }})", "~void")
     return CT("({{ " + ct(g, rt) + " " + rv + " = " + cr.code + "; if (" + rv + ".bad) {{ " + drop_err(g, rt, rv) + " " + dstmt + " }} " + rv + ".val; }})", t)
-  if expect == "" and d.k == "call" and probe_type(&g, d) == "~void":
+  # (not probed when it builds a generic struct or variant, a tuple too: its types may come from t)
+  if expect == "" and d.k == "call" and not (d.kids[0].k == "name" and (d.kids[0].name in g.gtype_nodes or d.kids[0].name in g.variants)) and probe_type(&g, d) == "~void":
     # call() else log(...): a statement; on failure the other call runs, on success the value is freed
     let dr = gen(&g, d, "")
     let now0 = snapshot(g)

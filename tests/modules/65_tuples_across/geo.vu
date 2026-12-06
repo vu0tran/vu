@@ -1,0 +1,18 @@
+type Point:
+  x, y: Int
+
+fn bounds(ps: [Point]) -> (Point, Point):
+  var lo = Point(ps[0].x, ps[0].y)
+  var hi = Point(ps[0].x, ps[0].y)
+  for p in ps:
+    lo = Point(min(lo.x, p.x), min(lo.y, p.y))
+    hi = Point(max(hi.x, p.x), max(hi.y, p.y))
+  return lo, hi
+
+fn labeled(ps: [Point]) -> [(Str, Point)]:
+  var out: [(Str, Point)] = []
+  for i in 0..ps.len: out.push(("p{i}", Point(ps[i].x, ps[i].y)))
+  return out
+
+fn pairs() -> [(Int, Str)]:
+  return [(1, "one"), (2, "two")]

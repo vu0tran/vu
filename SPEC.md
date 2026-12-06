@@ -49,6 +49,7 @@ fn main():
 | `[T]` | growable list: `xs.len`, `xs.push(v)`, `xs.pop()` (removes and returns the last element; stops the program if empty), `xs.truncate(n)` (keeps the first n), `xs.copy_within(to, from, n)` (as memmove; plain values only), `xs[i]` (bounds-checked), `xs[a..b]` (a slice, below), `xs.reserve(n)` |
 | `T?` | optional: either a `T` or `nil` (`Int?`, `Str?`, `[T]?`, a struct or enum...; not a capability or another optional). Recursive types must use it (or a list or map). Read it with `if x = opt:` or `opt else default` (see Errors). |
 | `{K: V}` | map from Int, Byte, Bool or Str keys to any value (see Maps) |
+| `(A, B)` | tuple: two to 16 values, elements `t.0`, `t.1`... (see Tuples, below) |
 | `type Name:` | a struct, fields listed below it (`x, y: Float` declares two fields) |
 | `type Name:` with variants | an enum (see Enums) |
 | `Fs` | the capability to read and write files (see Capabilities) |
@@ -165,6 +166,32 @@ let c = r"""
   int main(void) { printf("%d\n", 1); }
   """
 ```
+
+**Tuples** hold a few values without naming a struct for them: a function returns two values in one.
+
+```
+fn divmod(a: Int, b: Int) -> (Int, Int):
+  return a / b, a % b                # the same as return (a / b, a % b)
+
+let (q, r) = divmod(17, 5)           # q is 3, r is 2; var (q, r) = ... to change them
+let (_, r2) = divmod(7, 2)           # _ skips an element: r2 is 1
+let t = divmod(9, 4)
+print("{t.0} {t.1}")                 # 2 1; t.0.1 is element 1 of element 0
+var scores: [(Str, Int)] = [("ann", 3)]
+let pos: {Str: (Int, Int)} = {"a": (1, 2)}
+```
+
+A tuple type `(A, B)` has two to 16 elements (`(T)` is just `T`), written in any type: lists, maps,
+optionals, fields, generics (`fn flip[A, B](t: (A, B)) -> (B, A)`), channels. A tuple is a struct
+whose fields are its elements, so it moves, copies (when every element is plain data), lays out and
+frees as one, and `t.0` follows the rules of a field (`let v = t.0` of a list is a view that freezes
+`t`; `t.0 = x` needs a `var t`). `let (a, b) = t` moves the tuple's elements into `a` and `b` (`t`
+can't be used after), without copying them; when the tuple isn't the function's to move (a parameter,
+a field: `let (xs, n) = h.pair`), each name is a `let` of its element instead: a view or a copy. A
+tuple's element types come from its values, or from the type expected where it goes (`f() else (nil,
+"")`). Tuples have no `==` and can't be put in a string, as structs can't; JSON writes one as an
+array (`[1,"a"]`) and reads exactly as many elements back. Not yet: nested patterns (`let ((a, b), c)`),
+`for (k, v) in ...`, and assigning to `(a, b)` (use `swap(&a, &b)`).
 
 Constants are numbers, `true`/`false`, or text: `const MAX = 64`, `const SCALE = 2.5 * MAX`,
 `const GREETING = "hello"`, `const PAGE = """...""" + FOOTER`. A text constant can't interpolate, and
@@ -624,9 +651,11 @@ print(to_json(o.items[0]))                  # {"sku":"A-1","qty":2,"gift":null}
 let counts = from_json(text, {Str: [Int]}) else {}
 ```
 
-- Types: `Int`, `Float`, `Byte`, `Bool`, `Str`, lists, maps with `Str` keys, structs, enums and
-  optionals of those. Anything else (a capability, a channel, a connection, a map with other
+- Types: `Int`, `Float`, `Byte`, `Bool`, `Str`, lists, maps with `Str` keys, structs, tuples, enums
+  and optionals of those. Anything else (a capability, a channel, a connection, a map with other
   keys) is a compile error that names the field.
+- A tuple is an array of its elements: `(1, "a")` is `[1,"a"]`, and reading one needs exactly
+  that many elements.
 - A struct is an object with its fields in order. A field that is missing is an error unless
   it's optional (then `nil`); fields the type doesn't have are skipped; a field that appears
   twice must be valid both times, and the last one is kept.

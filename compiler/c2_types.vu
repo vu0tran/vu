@@ -623,6 +623,10 @@ fn tn(t: Str) -> Str:
     let si = t[10..t.len - 1]
     return "SharedMap[" + tn(map_key(si)) + ", " + tn(map_val(si)) + "]"
   if t[0] == '[': return "[" + tn(t[1..t.len - 1]) + "]"
+  if is_digit(t[0]) and t[t.len - 1] == ']' and is_tuple_name(t):
+    var es: [Str] = []
+    for x in split_targs(t[find_byte(t, '[', 0) + 1..t.len - 1]): es.push(tn(x))
+    return "(" + join(es, ", ") + ")"
   if t[0] == '{':
     let s = map_split(t)
     return "{{" + tn(t[1..s]) + ": " + tn(t[s + 2..t.len - 1]) + "}}"
@@ -1094,6 +1098,21 @@ fn collect(var g: G, items: [Node]):
     if it.k == "exttype":
       let bad = c_name_problem(it.v)
       if bad != "": err(g, it.line, bad + ", so it can't be the C function that frees a " + disp(it.name))
+  # the tuples (A, B) ... : generic structs 2tuple[T0, T1] ... with fields 0, 1 ... (tuple_ty)
+  if not ("2tuple" in g.gtype_nodes):
+    for n in 2..TUPLE_MAX + 1:
+      var tt = blank_node()
+      tt.k = "type"
+      tt.name = "{n}tuple"
+      for i in 0..n:
+        tt.names.push("T{i}")
+        var fl = blank_node()
+        fl.k = "field"
+        fl.name = "{i}"
+        fl.ty = "T{i}"
+        tt.kids.push(fl)
+      let tname = tt.name + ""
+      g.gtype_nodes[tname] = tt
   for it in items:
     if (it.k == "type" or it.k == "enum") and it.names.len > 0:
       g.gtype_nodes[it.name] = copy_node(it)
@@ -1597,6 +1616,10 @@ fn inst_name(g: G, n: Str, targs: [Str]) -> Str:
 fn instantiate_type(var g: G, n: Str, targs: [Str], line: Int) -> Str:
   let node = copy_node(g.gtype_nodes[n])
   if targs.len != node.names.len: err(g, line, disp(n) + " takes {node.names.len} type argument(s) (" + join(node.names, ", ") + "), not {targs.len}")
+  if is_digit(n[0]):
+    for a in targs:
+      let ak = tkind(g, a)
+      if ak == "cap" or ak == "void" or ak == "res" or ak == "nil" or ak == "lfn": err(g, line, "a tuple can't hold " + tn(a) + " (an element is a value of its own, as a struct's field is)")
   for a in targs: type_arg_check(&g, a, line)
   check_bounds(g, n, node.ty, node.names, targs, line)
   let inst = inst_name(g, n, targs)
@@ -1859,7 +1882,8 @@ fn field_type(g: G, bt: Str, name: Str, line: Int) -> Str:
   if ft == "":
     var names: [Str] = []
     for f in g.structs[bt].fields: names.push(f.name)
-    err(g, line, "type " + bt + " has no field '" + name + "' (it has: " + join(names, ", ") + ")")
+    if is_tuple_name(bt): err(g, line, "the tuple " + tn(bt) + " has no element ." + name + " (it has ." + join(names, ", .") + ")")
+    err(g, line, "type " + tn(bt) + " has no field '" + name + "' (it has: " + join(names, ", ") + ")")
   return ft
 
 # ============================================================================ output
@@ -1920,7 +1944,7 @@ fn declare(var g: G, v: Int):
     # and variants stay reserved, since a bare variant name is also a value.
     let tkey = g.prefix + name
     if tkey in g.structs or tkey in g.enums or tkey in g.variants or tkey in g.gtype_nodes: err(g, g.vars[v].line, "'" + name + "' is already defined at top level (line {lnum(g.top[tkey])})")
-  if g.index_on and name != "_" and g.vars[v].line >> 24 == 0 and not name.startswith("$") and g.vars[v].kind != "const":
+  if g.index_on and name != "_" and g.vars[v].line >> 24 == 0 and not name.startswith("$") and g.vars[v].kind != "const" and not name.startswith("tup__"):
     g.index.push(IndexEntry("var", name + "", "", "", lnum(g.vars[v].line), 0, tn(g.vars[v].ty), "", []))
   var key = name + ""
   if name == "_": key = g.vars[v].cname + ""
