@@ -8972,7 +8972,10 @@ runs, base = the branch before this change:
 (cluster, tri and fine: before and after run in turn, 5 times each, load average 25 to 33.) `half`
 can't get faster: its one pass is half the work, and the wall time is that pass (the thread running
 it already had little else). `tri` had a tail of about one chunk; its 7% is inside this machine's
-noise today, so it isn't claimed.
+noise today, so it isn't claimed. The par examples, run in turn the same way: soa_par 0.22 s
+both, spectralnorm 5500 0.25 to 0.21 s, mandelbrot 8000 0.635 to 0.66 s over 10 runs each (the same
+C built with and without slots, so only the runtime differs: 1.07 to 1.04 s); their CPU time is the
+same before and after, and these differences are inside the noise both ways.
 
 Instructions (G, median of 5; the loops that don't change get the same count within noise):
 
