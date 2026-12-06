@@ -2105,7 +2105,10 @@ fn split_fixed_code(var g: G, t: Str, sep: Str, line: Int) -> CT:
   if ps.len == 0: return CT("((" + ct(g, lt) + "){{0}})", lt)
   var items: [Str] = []
   for x in ps: items.push("{{(uint8_t *)" + cstr(x) + ", {x.len}, 0}}")
-  let tb = tmp(&g)
+  # (named for the whole program, not with tmp(): a split build's check for runtime state copied into
+  # several parts reads function statics by name, and every function's _t2 would look like one)
+  g.split_tabs += 1
+  let tb = "vu_split_tab{g.split_tabs}"
   let r = tmp(&g)
   return CT("({{ static const vu_str " + tb + "[] = {{" + join(items, ", ") + "}}; " + ct(g, lt) + " " + r + " = {{0}}; vu_reserve_" + mg(g, lt) + "(&" + r + ", {ps.len}, {line}); memcpy(" + r + ".data, " + tb + ", sizeof " + tb + "); " + r + ".len = {ps.len}; " + r + "; }})", lt)
 
