@@ -1,0 +1,69 @@
+# attack: indexes into a row of a list of lists (g[up][(x + w - 1) % w], b.rows[y][...]) proven in range once per loop: the same sums as Python, with a row pushed to, replaced, or chosen by an index that moves inside the loop (those stay checked)
+# expect: output 5391 1872 513 12 22
+type Board:
+  rows: [[Int]]
+  name: Str
+
+fn wrapsum(g: [[Int]]) -> Int:
+  let h = g.len
+  let w = g[0].len
+  var t = 0
+  for y in 0..h:
+    let up = (y + h - 1) % h
+    for x in 0..w:
+      let l = (x + w - 1) % w
+      let r = (x + 1) % w
+      t += g[up][l] * 3 + g[y][r] * 5 + g[up][x] * 7 + x * y
+  return t
+
+fn fieldsum(b: Board) -> Int:
+  let h = b.rows.len
+  let w = b.rows[0].len
+  var t = 0
+  for y in 0..h:
+    for x in 0..w:
+      t += b.rows[y][(x + 1) % w] * (x + 1) + b.rows[(y + 1) % h][(x + w - 1) % w]
+  return t
+
+fn grow(var g: [[Int]]) -> Int:
+  # the row is pushed to inside the loop: lengths change
+  let w = g[0].len
+  var t = 0
+  for x in 0..w:
+    t += g[0][(x + 1) % w]
+    g[0].push(x)
+  return t + g[0].len
+
+fn shift(g: [[Int]]) -> Int:
+  # the row index changes inside the loop
+  let w = g[0].len
+  var t = 0
+  var y = 0
+  for x in 0..w * 3:
+    t += g[y][(x + 2) % w] * (y + 1)
+    y = (y + 1) % g.len
+  return t
+
+fn rowswap(var g: [[Int]]) -> Int:
+  # the rows are replaced inside the loop by shorter ones
+  let w = g[1].len
+  var t = 0
+  for x in 0..w:
+    t += g[1][(x + w - 1) % w]
+    if x == 1: g[1] = [7, 8, 9]
+  return t
+
+fn main():
+  var g: [[Int]] = []
+  for y in 0..7:
+    var row: [Int] = []
+    for x in 0..9: row.push((y * 31 + x * 17) % 11)
+    g.push(row)
+  let a = wrapsum(g)
+  let c = shift(g)
+  var g2: [[Int]] = [[1, 2, 3], [4, 5, 6]]
+  let d = grow(&g2)
+  var g3: [[Int]] = [[1], [1, 2, 3, 4]]
+  let e = rowswap(&g3)
+  let b = Board(rows: g, name: "b")
+  print("{a} {fieldsum(b)} {c} {d} {e}")

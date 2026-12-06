@@ -1,0 +1,39 @@
+# attack: a row picked by a field (g[p.y][(x + p.x) % w]) or by an index that moves in the inner loop, and a row longer than the first
+# expect: output 1200 580 160
+type P:
+  y: Int
+  x: Int
+
+fn byfield(g: [[Int]], p: P) -> Int:
+  let w = g[0].len
+  var t = 0
+  for x in 0..w * 2:
+    t += g[p.y][(x + p.x) % w] * (x + 1)
+  return t
+
+fn bump(g: [[Int]]) -> Int:
+  # the row index moves inside the inner loop
+  let w = g[0].len
+  var t = 0
+  var y = 0
+  for k in 0..3:
+    for x in 0..w:
+      t += g[y][(x + 1) % w] * (k + 1)
+      if x == 2: y = (y + 1) % g.len
+  return t
+
+fn far(g: [[Int]], y: Int) -> Int:
+  let w = g[0].len
+  var t = 0
+  for x in 0..w:
+    t += g[y][(x + w - 1) % w]
+  return t
+
+fn main():
+  var g: [[Int]] = []
+  for y in 0..4:
+    var row: [Int] = []
+    for x in 0..5: row.push(y * 10 + x)
+    g.push(row)
+  g[2].push(99)
+  print("{byfield(g, P(y: 2, x: 3))} {bump(g)} {far(g, 3)}")

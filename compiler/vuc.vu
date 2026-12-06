@@ -15314,15 +15314,18 @@ fn rp_expr(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
     rp_expr(g, &c, s, e.kids[0], &env)
     if c.depth == 0 and e.kids[0].k == "name" and not (e.kids[0].name in env) and e.kids[0].name in g.elem_iv: return iv_copy(g.elem_iv[e.kids[0].name])
     return iv_top()
-  if k == "index" and e.kids.len == 2 and c.depth == 0 and e.kids[0].k == "name" and not (e.kids[0].name in env):
+  if k == "index" and e.kids.len == 2 and c.depth == 0 and rp_list_ok(e.kids[0], env):
+    # (the list: a variable, a field of one, or a row of a list of lists by an index the loop leaves
+    # alone, as list_key reads them: grid[y][(x + w - 1) % w])
+    if e.kids[0].k != "name": rp_expr(g, &c, s, e.kids[0], &env)
     let r = rp_expr(g, &c, s, e.kids[1], &env)
-    let ln = e.kids[0].name
+    let ln = list_key(e.kids[0])
     var ev = iv_top()
-    if ln in g.elem_iv: ev = iv_copy(g.elem_iv[ln])
+    if e.kids[0].k == "name" and ln in g.elem_iv: ev = iv_copy(g.elem_iv[ln])
     # (only small ranges: a check that the list is longer than a large one would often fail, and
     # take the hoisted copy's other proofs with it)
     if stable_list(g, s, ln):
-      let len = "(" + var_lv(g, lookup(g, ln)) + ").len"
+      let len = list_len(g, ln)
       let ix = e.kids[1]
       if r.ok and r.lo >= 0 and r.hi < 4096:
         c.idx.push(RIdx(e.id, len + " > {r.hi}", copy_strs(r.deps)))
@@ -15360,6 +15363,17 @@ fn rp_expr(g: G, var c: RCtx, s: VScan, e: Node, var env: {Str: IV}) -> IV:
     return iv_top()
   rp_exprs(g, &c, s, e, &env)
   return iv_top()
+
+# Whether rp_expr may prove indexes into list x in range: x is a list_key whose names aren't the
+# loop body's own.
+fn rp_list_ok(x: Node, env: {Str: IV}) -> Bool:
+  if list_key(x) == "": return false
+  if x.k == "name": return not (x.name in env)
+  if x.k == "field": return not (x.kids[0].name in env)
+  if x.kids[0].name in env: return false
+  let ix = x.kids[1]
+  if ix.k == "name": return not (ix.name in env)
+  return not (ix.kids[0].name in env)
 
 # The range of a op b, marking node id with m when it can't overflow (m "": no mark).
 fn rp_bin(var c: RCtx, id: Int, m: Str, op: Str, a: IV, b: IV) -> IV:
