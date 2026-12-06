@@ -3628,7 +3628,7 @@ static void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void 
     uint64_t nch = cnt / ck + (cnt % ck != 0);
     int n = vu_par_threads();
     if (n == 1 || nch == 1 || vu_par_inside || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED) || pthread_mutex_trylock(&vu_par_busy) != 0) {
-        vu_par_job j = {fn, ctx, cnt, ck, nch, 0, 0, 0, top};
+        vu_par_job j = {fn, ctx, cnt, ck, nch, 0, 0, 0, top, NULL, 0, 0, 0, 0};
         int was = vu_par_inside;
         vu_par_chunks(&j);
         vu_par_inside = was;
