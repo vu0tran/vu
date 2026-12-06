@@ -1,0 +1,8 @@
+# attack: a copy loop with a negative start (no block copy: the first pass reads src[-2] and fails with the list's message)
+# expect: panic index -2 out of bounds for a list of length 5
+fn main():
+  var src = [1.5, 2.5, 3.5, 4.5, 5.5]
+  var d: [Float] = []
+  var lo = -2
+  for i in lo..3: d.push(src[i])
+  print("{d.len}")

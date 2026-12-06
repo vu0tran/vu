@@ -1,0 +1,51 @@
+# attack: for i in a..b: L.push(M[i]) with plain elements copied in one block when a..b is inside M: distinct lists of Byte, Int, Float and Bool, a self-copy through a struct field within the old length, a self-copy past the old length (the list grows as it reads, so it must run as written), a > b and a == b, an empty source, a target that already holds items, and a target that is a list element's field
+# expect: output 99990 4743 12 3 1995 8 0 0 7 21
+type S:
+  b: [Byte]
+
+type R:
+  xs: [Int]
+
+fn main():
+  var a: [Byte] = []
+  for i in 0..100000: a.push(byte(i % 251))
+  var o: [Byte] = []
+  for i in 10..a.len: o.push(a[i])
+  var ints: [Int] = []
+  for i in 0..100: ints.push(i * 3)
+  var oi: [Int] = [1, 2]
+  for i in 20..60: oi.push(ints[i])
+  var si = 0
+  for v in oi: si += v
+  var fs: [Float] = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5]
+  var of: [Float] = []
+  for i in 1..5: of.push(fs[i])
+  var sf = 0.0
+  for v in of: sf += v
+  var bs = [true, false, true, true, false]
+  var ob: [Bool] = []
+  for i in 0..bs.len: ob.push(bs[i])
+  var nb = 0
+  for v in ob:
+    if v: nb += 1
+  var s = S(a)
+  for i in 5..1000: s.b.push(s.b[i])
+  var g: [Int] = [1]
+  for i in 0..7: g.push(g[i])
+  var e: [Int] = []
+  for i in 9..3: e.push(ints[i])
+  for i in 4..4: e.push(ints[i])
+  var z: [Int] = []
+  var z2: [Int] = []
+  for i in 0..z.len: z2.push(z[i])
+  var rs = [R([7]), R([])]
+  for i in 0..1: rs[1].xs.push(rs[0].xs[i])
+  var t = 0
+  for v in rs[1].xs: t += v
+  var w: [Int] = [5, 6, 7, 8, 9]
+  var lo = 1
+  var hi = 4
+  for i in lo..hi: w.push(w[i])
+  var sw = 0
+  for i in 5..w.len: sw += w[i]
+  print("{o.len} {si} {sf} {nb} {s.b.len - 100000 + 1000} {g.len} {e.len} {z2.len} {t} {sw}")

@@ -3756,6 +3756,7 @@ type G:
   no_at: Bool = false          # compiling code moved out of its function (cold_else): no VU_AT, which names the frame
   chunk_keys: Bool = false     # compiling an unordered loop's chunks: copies of their own for range-proved calls (rp_plan)
   ncold: Int = 0               # blocks moved out of their function so far (fn_vu_cold<n>)
+  cf_skip: Int = 0             # the loop copy_fused is generating as written (its fallback)
   pm_off: Bool = false          # VU_PARMAP=off: every parallel map runs as written (for measuring)
   pm_pick: {Int: Bool} = {}     # s_parmap: each parallel map's wrapper id -> whether its chunks were compiled
   pm_prev: {Int: Bool} = {}     # ... as the first pass picked them (the struct-of-arrays pass follows it)
@@ -13946,7 +13947,7 @@ fn node_count(n: Node, have: Int) -> Int:
   return c
 
 fn s_range(var g: G, n: Node) -> Bool:
-  if g.rep_on and not n.is_par: pm_note_kept(&g, n)
+  if g.rep_on and not n.is_par and n.id != g.cf_skip: pm_note_kept(&g, n)
   # (a hand-written search of a list with an index: lix_range)
   if g.lix.len > 0:
     let lr = lix_range(&g, n)
@@ -13957,6 +13958,8 @@ fn s_range(var g: G, n: Node) -> Bool:
   if not g.ipf_on and ins_prefetch(&g, n): return false
   # (a nest over lists of lists walked in the order of their rows, or in tiles: tile_loop, c4c_tile.vu)
   if tile_loop(&g, n): return false
+  # (for i in a..b: out.push(src[i]) of numbers: one copy, copy_fused)
+  if copy_fused(&g, n): return false
   let a = value(&g, n.kids[0], "Int")
   let b = value(&g, n.kids[1], "Int")
   open(&g, "{{")
@@ -18439,6 +18442,71 @@ fn s_each(var g: G, n: Node) -> Bool:
   for s in lpi.brk: ms.push(snap_copy(s))
   merge(&g, ms)
   rep_leave(&g, pushed)
+  return false
+
+# `for i in a..b: out.push(src[i])` with elements that are plain numbers (Int, Float, Byte, Bool): when
+# 0 <= a <= b <= src.len, room for b - a more in out and one memmove (src may be out itself: its first
+# len elements are read, after the room is made; src may be a Str when out is a [Byte]); otherwise, or when either list is kept narrow or as
+# bits, the loop as written, which also does every check the loop does. a and b are names, numbers,
+# fields and + - * of those, so computing them twice changes nothing.
+fn copy_fused(var g: G, n: Node) -> Bool:
+  if n.id == g.cf_skip or n.is_par or n.flag or n.flag2 or n.name.startswith("$") or n.kids.len < 3: return false
+  if not (cf_simple(n.kids[0]) and cf_simple(n.kids[1])): return false
+  let body = n.kids[n.kids.len - 1]
+  if body.k != "block" or body.kids.len != 1: return false
+  let s0 = body.kids[0]
+  if s0.k == "exprstmt" and s0.kids.len == 1: return cf_push(&g, n, s0.kids[0])
+  return cf_push(&g, n, s0)
+
+fn cf_push(var g: G, n: Node, st: Node) -> Bool:
+  if st.k != "call" or st.kids.len != 2 or st.kids[0].k != "field" or st.kids[0].name != "push" or st.kids[0].kids.len != 1: return false
+  let rn = st.kids[0].kids[0]
+  let arg = st.kids[1]
+  if arg.k != "arg" or arg.name != "" or arg.flag or arg.kids.len != 1: return false
+  let ix = arg.kids[0]
+  if ix.k != "index" or ix.kids.len != 2 or ix.kids[1].k != "name" or ix.kids[1].name != n.name: return false
+  let mn = ix.kids[0]
+  if not cf_chain(rn) or not cf_chain(mn) or mentions_name(rn, n.name) or mentions_name(mn, n.name): return false
+  if mentions_name(n.kids[0], n.name) or mentions_name(n.kids[1], n.name): return false
+  for rt in [root_name_node(rn), root_name_node(mn)]:
+    let v = lookup(g, rt)
+    if v < 0 or g.vars[v].bits or g.vars[v].nlw != "": return false
+  let rt_ = probe_type(&g, rn)
+  let mt = probe_type(&g, mn)
+  if (rt_ != mt and not (rt_ == "[Byte]" and mt == "Str")) or tkind(g, rt_) != "list": return false
+  let et = inner_of(rt_)
+  if et != "Int" and et != "Float" and et != "Byte" and et != "Bool": return false
+  let rp = place(&g, rn)
+  let mp = place(&g, mn)
+  if not rp.ok or not mp.ok or rp.n32 != "" or mp.n32 != "": return false
+  let a = value(&g, n.kids[0], "Int")
+  let b = value(&g, n.kids[1], "Int")
+  let av = tmp(&g)
+  let bv = tmp(&g)
+  emit(&g, "int64_t " + av + " = " + a.code + ", " + bv + " = " + b.code + ";")
+  open(&g, "if (" + av + " >= 0 && " + av + " <= " + bv + " && " + bv + " <= (" + mp.code + ").len) {{")
+  emit(&g, "int64_t vu_cn = " + bv + " - " + av + ";")
+  emit(&g, "vu_reserve_" + mg(g, rt_) + "(&" + rp.code + ", vu_cn, {n.line});")
+  emit(&g, "if (vu_cn) memmove((" + rp.code + ").data + (" + rp.code + ").len, (" + mp.code + ").data + " + av + ", (size_t)vu_cn * sizeof(*(" + mp.code + ").data));")
+  emit(&g, "(" + rp.code + ").len += vu_cn;")
+  close(&g)
+  open(&g, "else {{")
+  let was = g.cf_skip
+  g.cf_skip = n.id
+  s_range(&g, n)
+  g.cf_skip = was
+  close(&g)
+  return true
+
+fn cf_simple(e: Node) -> Bool:
+  if e.k == "int" or e.k == "name": return true
+  if e.k == "field" and e.kids.len == 1: return cf_simple(e.kids[0])
+  if e.k == "bin" and (e.op == "+" or e.op == "-" or e.op == "*"): return cf_simple(e.kids[0]) and cf_simple(e.kids[1])
+  return false
+
+fn cf_chain(e: Node) -> Bool:
+  if e.k == "name": return true
+  if e.k == "field" and e.kids.len == 1: return cf_chain(e.kids[0])
   return false
 
 # s += a + b + c and s += "...{x}...": each piece appended to s itself, with its length reserved once,

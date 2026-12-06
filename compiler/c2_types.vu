@@ -169,6 +169,7 @@ type G:
   no_at: Bool = false          # compiling code moved out of its function (cold_else): no VU_AT, which names the frame
   chunk_keys: Bool = false     # compiling an unordered loop's chunks: copies of their own for range-proved calls (rp_plan)
   ncold: Int = 0               # blocks moved out of their function so far (fn_vu_cold<n>)
+  cf_skip: Int = 0             # the loop copy_fused is generating as written (its fallback)
   pm_off: Bool = false          # VU_PARMAP=off: every parallel map runs as written (for measuring)
   pm_pick: {Int: Bool} = {}     # s_parmap: each parallel map's wrapper id -> whether its chunks were compiled
   pm_prev: {Int: Bool} = {}     # ... as the first pass picked them (the struct-of-arrays pass follows it)

@@ -1,0 +1,11 @@
+# attack: a copy loop whose range runs past the source's end (no block copy: the loop runs as written and fails on the first index past the end, with the list's message), after a copy with a negative start that is guarded out by its range being empty
+# expect: panic index 50 out of bounds for a list of length 50
+fn main():
+  var src: [Int] = []
+  for i in 0..50: src.push(i)
+  var d: [Int] = []
+  var lo = -3
+  for i in 0..lo: d.push(src[i])
+  var hi = 60
+  for i in 40..hi: d.push(src[i])
+  print("{d.len}")
