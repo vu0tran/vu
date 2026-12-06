@@ -1,0 +1,12 @@
+# attack: a map copy into a field of a variable a view freezes is refused, as the loop's insert is
+# expect: reject 'b' can't be modified while the loop/binding on line 10 is borrowing it
+type Box:
+  m: {Str: Int}
+  n: Int
+
+fn main():
+  var b = Box({}, 1)
+  let src: {Str: Int} = {"a": 1}
+  let view = b.m
+  for k, v in src: b.m[k] = v
+  print("{view.len}")
