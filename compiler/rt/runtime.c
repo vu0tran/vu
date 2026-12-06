@@ -3284,6 +3284,24 @@ static void vu_sort_key_str(void *base, int64_t n, size_t sz, vu_str (*key)(void
     for (int64_t i = 0; i < n; i++) drop_Str(&keys[i]);
     free(keys);
 }
+/* xs.sort(key: fn(e) => e.name), a key that is a Str field of the element (off: where it is in an
+   element; 0 with the element itself a Str): the keys are views of the elements' own strings, lent
+   for the sort instead of copied. Only the order is computed from them; moving the elements doesn't
+   move their strings' bytes. */
+static void vu_sort_key_strf(void *base, int64_t n, size_t sz, size_t off, bool rev) {
+    if (n < 2) return;
+    if (n > (int64_t)(PTRDIFF_MAX / (2 * (int64_t)sizeof(vu_kix))) || n > (int64_t)(PTRDIFF_MAX / (int64_t)sz)) vu_oom();
+    vu_str *keys = (vu_str *)vu_malloc((size_t)n * sizeof(vu_str));
+    char *a = (char *)base + off;
+    for (int64_t i = 0; i < n; i++) {
+        const vu_str *s = (const vu_str *)(const void *)(a + (size_t)i * sz);
+        keys[i] = (vu_str){s->data, s->len, -1};
+    }
+    int64_t *ix = vu_order_strs(keys, n, rev);
+    free(keys);
+    vu_apply_order(base, n, sz, ix);
+    free(ix);
+}
 /* xs.sort(by: before), written out where it's called for the element type T: whether the element at
    x goes before the one at y is CALL(F, x, y) (of *x and *y for a type passed by value: DEREF is *
    then), so the C compiler sees which function the comparison calls and can inline it, and elements
