@@ -174,6 +174,21 @@ fn append(var t: Ast, f: Ast, fi: Int) -> Int:
   for x in f.L: t.L.push(reloc(x, base))
   return base
 
+# Room for n more nodes, nl more list items and nnm more names (before appending trees of that size).
+fn reserve(var t: Ast, n: Int, nl: Int, nnm: Int):
+  t.k.reserve(n)
+  t.pos.reserve(n)
+  t.end.reserve(n)
+  t.a.reserve(n)
+  t.b.reserve(n)
+  t.c.reserve(n)
+  t.d.reserve(n)
+  t.f.reserve(n)
+  t.s.reserve(n)
+  t.file.reserve(n)
+  t.L.reserve(nl)
+  t.names.reserve(nnm)
+
 fn reloc(x: Int, base: Int) -> Int:
   if x > 0: return x + base
   return x

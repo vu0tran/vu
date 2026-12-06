@@ -2754,9 +2754,22 @@ fn add_target_shared(var g: Prog, fs: Fs, path: Str, dir: Str, paths: [Str], src
   var p = new_pk(path, dir)
   p.target = true
   g.pk.push(p)
+  # (every file's tree first, so the package's columns are made the size they end at once)
+  var pfs: [Shared[DepFile]] = []
+  var nn = 0
+  var nl = 0
+  var nnm = 0
   for i in 0..srcs.len:
     let src = srcs[i]
-    let pf = g.dast.get("full:" + paths[i], fn(k) => parse_full(src))
+    let one = g.dast.get("full:" + paths[i], fn(k) => parse_full(src))
+    nn += one.value.t.k.len - 1
+    nl += one.value.t.L.len
+    nnm += one.value.t.names.len
+    pfs.push(one)
+  ast.reserve(&g.pk[pi].t, nn, nl, nnm)
+  for i in 0..srcs.len:
+    let src = srcs[i]
+    let pf = pfs[i]
     let fi = g.pk[pi].roots.len
     let base = ast.append(&g.pk[pi].t, pf.value.t, fi)
     let root = pf.value.root + base
