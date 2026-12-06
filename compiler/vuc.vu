@@ -23829,6 +23829,7 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
 fn agg_const_expr(g: G, e: Node) -> Bool:
   if e.k == "list" or e.k == "map": return true
   if e.k == "name": return e.name in g.agg_consts
+  if e.k == "bin": return agg_const_expr(g, e.kids[0]) or agg_const_expr(g, e.kids[1])   # ([1] + [2], [0] * 256)
   if e.k == "call" and e.kids[0].k == "name" and (e.kids[0].name in g.structs or e.kids[0].name in g.variants or e.kids[0].name in g.gtype_nodes): return true
   return false
 

@@ -1,9 +1,10 @@
-# attack: consts built from other consts (written in any order, at depth, a text const inside a list), and a field default naming a list const (each value gets its own copy)
-# expect: output 3 7 5 hi! 2 11 a,b,c 4 4 3
+# attack: consts built from other consts (written in any order, at depth, a text const inside a list, a repeated list), and a field default naming a list const (each value gets its own copy)
+# expect: output 3 7 5 hi! 2 11 a,b,c 4 4 3 5 0
 const ALL = [SMALL, BIG, [MID]]
 const SMALL = [1, 2]
 const BIG = [MID, MID * 2, 7]
 const MID = 3 + 2
+const ZEROS = [0] * MID
 const GREETING = "hi" + "!"
 const TEXTS = [GREETING, "x"]
 const LETTERS: [Str] = ["a", "b", "c"]
@@ -23,4 +24,4 @@ fn main():
     s += t
   var sum = 0
   for x in ALL[1]: sum += x
-  print("{ALL.len} {ALL[1][2]} {ALL[2][0]} {TEXTS[0]} {BY_SIZE["small"].len} {BY_SIZE["big"][1] + 1} {s} {o.tags.len} {sum - 18} {LETTERS.len}")
+  print("{ALL.len} {ALL[1][2]} {ALL[2][0]} {TEXTS[0]} {BY_SIZE["small"].len} {BY_SIZE["big"][1] + 1} {s} {o.tags.len} {sum - 18} {LETTERS.len} {ZEROS.len} {ZEROS[4]}")

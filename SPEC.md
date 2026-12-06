@@ -156,6 +156,29 @@ Constants are numbers, `true`/`false`, or text: `const MAX = 64`, `const SCALE =
 using it is the same as writing its text, so it can be passed to a `const` parameter (a SQL query, a
 template). Constants are evaluated in the order they use each other, across modules (`geo.ORIGIN`).
 
+A constant can also be a list, map, struct or variant built from constants, at any depth:
+
+```
+const PRIMES = [2, 3, 5, 7]
+const WORDS: [Str] = ["if", "else", "while"]     # a type, when the value doesn't say it ([] or {})
+const KW = {"if": 1, "else": 2, "while": MAX}
+const ORIGIN = Point(x: 0, y: 0)
+const TABLE = [PRIMES, [1, 2]]                    # each const that names another gets its own copy
+
+fn is_kw(w: Str) -> Bool:
+  return w in KW                                  # read anywhere, on any thread, without passing it
+```
+
+It's deeply read-only and every function reads it as it reads a borrowed parameter: indexing,
+`.len`, `in`, `for x in PRIMES`, slices (`let part = PRIMES[1..3]`), `let v = ORIGIN`, and passing
+it to a read-only parameter all work; changing it (`PRIMES.push(1)`, `KW[k] = v`, `&PRIMES`) or moving
+it (`var xs = PRIMES`, an `own` parameter, `[PRIMES]` in a function) doesn't compile. A Str read out of
+one is copied, as from any borrowed value; a list of plain values copies with `var xs = PRIMES[0..PRIMES.len]`. Par loops
+and tasks read it directly, and a closure doesn't capture it. A list of number or text literals is
+static data; anything else is built once before `main` starts. It holds only plain data (no closures,
+channels or `Shared` values), and its parts are literals, other constants, and structs and variants
+(no calls, interpolation, or indexing into another constant). Reading one is pure.
+
 ## Variables and functions
 
 - `let` is immutable, `var` is mutable. Every variable is initialized when declared. Types
