@@ -1,20 +1,20 @@
-# attack: parallel unordered Int sums whose passes 90000 and 170001 write to stderr (a chunk on the pool stops before the message and runs again in order on the loop's thread, and the chunks after it then run in order), in three tasks at once beside a task's par loops: each loop's caller waits for the threads still in its own job before it returns, and every sum is the one in order
+# attack: parallel unordered Int sums whose passes 90000 and 170001 write to stderr in the first task (only one, so stderr's order is fixed) (a chunk on the pool stops before the message and runs again in order on the loop's thread, and the chunks after it then run in order), in three tasks at once beside a task's par loops: each loop's caller waits for the threads still in its own job before it returns, and every sum is the one in order
 # expect: output 31249875000 31249875000 31249875000 2457600
-fn term(i: Int) -> Int:
-  if i == 90000 or i == 170001: eprint("pass {i}")
+fn term(i: Int, t: Int) -> Int:
+  if t == 0 and (i == 90000 or i == 170001): eprint("pass {i}")
   var h = i
   for k in 0..8:
     h = (h * 3 + 1) % 1000003
   return i + h * 0
 
-fn usum(n: Int) -> Int:
+fn usum(n: Int, t: Int) -> Int:
   var s = 0
   unordered for i in 0..n:
-    s += term(i)
+    s += term(i, t)
   return s
 
-fn job(own out: Chan[Int]):
-  out.send(usum(250000))
+fn job(own out: Chan[Int], t: Int):
+  out.send(usum(250000, t))
 
 fn spin(own out: Chan[Int]):
   var s = 0
@@ -31,5 +31,5 @@ fn main() throws:
   let b: Chan[Int] = chan(1)
   spawn spin(b)
   for k in 0..3:
-    spawn job(a)
+    spawn job(a, k)
   print("{a.recv()?} {a.recv()?} {a.recv()?} {b.recv()?}")
