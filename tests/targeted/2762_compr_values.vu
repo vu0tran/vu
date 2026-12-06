@@ -1,5 +1,5 @@
-# attack: comprehensions of Str fields of structs (copied out of the borrowed element), method calls, plain structs, a generic function's [T] built from a [T], map lookups, an if expression and an else fallback as the element; the list looped over is still whole after
-# expect: output ["ann","cy"] ["ANN","BO","CY"] [1,2] ["q","r"] [3,-1,2] [4,0] [11,0,13] 3 6 bo
+# attack: comprehensions of Str fields of structs (copied out of the borrowed element), method calls, plain structs, a generic function's [T] built from a [T], map lookups, an if expression and an else fallback as the element; a slice of a list looped over, slices of Str as elements; the list looped over is still whole after
+# expect: output ["ann","cy"] ["ANN","BO","CY"] [1,2] ["q","r"] [3,-1,2] [4,0] [11,0,13] 3 6 bo [12,14]["bc","xy"]
 type P:
   name: Str
   x: Int
@@ -20,6 +20,9 @@ fn main():
   let ints = [(int(s) else 0) for s in ["4", "z"]]
   let m = {"a": 11, "c": 13}
   let got = [m.get(k, 0) for k in ["a", "b", "c"]]
+  let q = [5, 6, 7, 8]
+  let sl = [x * 2 for x in q[1..3]]
+  let ss = [w[1..3] for w in ["abcd", "wxyz"]]
   var tot = 0
   for p in pts: tot += p.x
-  print(to_json(ns) + " " + to_json(up) + " " + to_json(same([1, 2])) + " " + to_json(same(["q", "r"])) + " " + to_json(ab) + " " + to_json(ints) + " " + to_json(got) + " {ps.len} {sx[1] + sx[2]} " + ps[1].name)
+  print(to_json(ns) + " " + to_json(up) + " " + to_json(same([1, 2])) + " " + to_json(same(["q", "r"])) + " " + to_json(ab) + " " + to_json(ints) + " " + to_json(got) + " {ps.len} {sx[1] + sx[2]} " + ps[1].name + " " + to_json(sl) + to_json(ss))

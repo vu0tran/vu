@@ -11684,14 +11684,21 @@ fn compr_loop(e: Node) -> Node:
   if e.k == "if" and e.op == "parmap" and e.kids.len >= 2: return compr_loop(e.kids[1].kids[0])
   return copy_node(e)
 
+# The type of a comprehension's value (a slice of a list is a list: static_type takes any slice for a Str).
+fn compr_probe(var g: G, e: Node) -> Str:
+  if e.k == "slice":
+    let bt = probe_type(&g, e.kids[0])
+    if tkind(g, bt) == "list": return bt
+  return probe_type(&g, e)
+
 # The type a comprehension builds: its loop's variables declared in a scope of their own for as long
 # as it takes to find the type of each value it adds ("" if it can't be known).
 fn compr_type(var g: G, n: Node) -> Str:
   if n.k == "if": return compr_type(&g, n.kids[1].kids[0])
-  if n.k == "exprstmt": return "[" + probe_type(&g, n.kids[0].kids[1].kids[0]) + "]"
+  if n.k == "exprstmt": return "[" + compr_probe(&g, n.kids[0].kids[1].kids[0]) + "]"
   if n.k == "assign":
-    let kt = probe_type(&g, n.kids[0].kids[1])
-    let vt = probe_type(&g, n.kids[1])
+    let kt = compr_probe(&g, n.kids[0].kids[1])
+    let vt = compr_probe(&g, n.kids[1])
     if kt == "" or vt == "": return ""
     return "{{" + kt + ": " + vt + "}}"
   if n.k != "range" and n.k != "each": return ""
@@ -11701,7 +11708,12 @@ fn compr_type(var g: G, n: Node) -> Str:
     names.push(n.name + "")
     tys.push("Int")
   else:
-    let t = probe_type(&g, n.kids[0])
+    var t = ""
+    # (a slice of a list is a list of its elements: static_type takes every slice for a Str)
+    if n.kids[0].k == "slice":
+      let bt = probe_type(&g, n.kids[0].kids[0])
+      if tkind(g, bt) == "list": t = bt
+    if t == "": t = probe_type(&g, n.kids[0])
     let tk = tkind(g, t)
     if tk == "list":
       names.push(n.name + "")
