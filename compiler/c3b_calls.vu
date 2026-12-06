@@ -798,9 +798,12 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
   var def_ty: [Str] = []
   for _ in 0..params.len: codes.push("")
   # (arguments named out of order are evaluated in the order written: written_order)
+  let note0 = g.note + ""
   for oj in written_order(e):
     if oj == 0: continue
     let j = oj - 1
+    g.note = note0 + ""
+    if e.kids[j + 1].op == "default": g.note = " (in the default of parameter '" + e.kids[j + 1].name2 + "')" + note0
     let pn = params[j].name
     let pt = params[j].ty
     let a = e.kids[j + 1].kids[0]
@@ -965,6 +968,7 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       c = tv
     if j in nla: c = c + ", " + nl_wv(g, lookup(g, a.name))
     codes[j] = c
+  g.note = note0
   for di in 0..def_idx.len:
     read_check(g, def_place[di], def_line[di])   # another argument may have moved it meanwhile
     var mc = move_place(&g, def_place[di], def_line[di])

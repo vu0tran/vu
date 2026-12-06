@@ -9237,9 +9237,12 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
   var def_ty: [Str] = []
   for _ in 0..params.len: codes.push("")
   # (arguments named out of order are evaluated in the order written: written_order)
+  let note0 = g.note + ""
   for oj in written_order(e):
     if oj == 0: continue
     let j = oj - 1
+    g.note = note0 + ""
+    if e.kids[j + 1].op == "default": g.note = " (in the default of parameter '" + e.kids[j + 1].name2 + "')" + note0
     let pn = params[j].name
     let pt = params[j].ty
     let a = e.kids[j + 1].kids[0]
@@ -9404,6 +9407,7 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       c = tv
     if j in nla: c = c + ", " + nl_wv(g, lookup(g, a.name))
     codes[j] = c
+  g.note = note0
   for di in 0..def_idx.len:
     read_check(g, def_place[di], def_line[di])   # another argument may have moved it meanwhile
     var mc = move_place(&g, def_place[di], def_line[di])
@@ -25512,10 +25516,13 @@ fn default_names(e: Node, var out: [Str]):
 fn default_hidden_msg(name: Str, p: Str, what: Str) -> Str:
   return "the default of " + p + " (of " + what + ") uses '" + disp(name) + "', but a local variable here has that name; rename the variable, or give the value yourself"
 
-fn np_renum(var n: Node, var nid: Int):
+# (a copied default gets ids of its own, and the call's line: what's wrong with it there, a hidden
+# name or a type parameter's type, is said at the call)
+fn np_renum(var n: Node, var nid: Int, line: Int):
   n.id = nid
+  n.line = line
   nid += 1
-  for i in 0..n.kids.len: np_renum(&n.kids[i], &nid)
+  for i in 0..n.kids.len: np_renum(&n.kids[i], &nid, line)
 
 # Call c of a function with parameters ps (what names it in messages): its arguments put in parameter
 # order and the ones left out filled with their defaults. "" when that's done (or when the call isn't
@@ -25589,7 +25596,7 @@ fn np_fill(var c: Node, ps: Node, what: Str, var nid: Int, var line: Int) -> Str
       a.op = "default"
       a.name2 = pnames[j] + ""
       a.kids.push(copy_node(ps.kids[j].kids[0]))
-      np_renum(&a, &nid)
+      np_renum(&a, &nid, c.line)
       c.kids.push(a)
   return ""
 

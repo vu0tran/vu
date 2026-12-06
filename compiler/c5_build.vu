@@ -2742,10 +2742,13 @@ fn default_names(e: Node, var out: [Str]):
 fn default_hidden_msg(name: Str, p: Str, what: Str) -> Str:
   return "the default of " + p + " (of " + what + ") uses '" + disp(name) + "', but a local variable here has that name; rename the variable, or give the value yourself"
 
-fn np_renum(var n: Node, var nid: Int):
+# (a copied default gets ids of its own, and the call's line: what's wrong with it there, a hidden
+# name or a type parameter's type, is said at the call)
+fn np_renum(var n: Node, var nid: Int, line: Int):
   n.id = nid
+  n.line = line
   nid += 1
-  for i in 0..n.kids.len: np_renum(&n.kids[i], &nid)
+  for i in 0..n.kids.len: np_renum(&n.kids[i], &nid, line)
 
 # Call c of a function with parameters ps (what names it in messages): its arguments put in parameter
 # order and the ones left out filled with their defaults. "" when that's done (or when the call isn't
@@ -2819,7 +2822,7 @@ fn np_fill(var c: Node, ps: Node, what: Str, var nid: Int, var line: Int) -> Str
       a.op = "default"
       a.name2 = pnames[j] + ""
       a.kids.push(copy_node(ps.kids[j].kids[0]))
-      np_renum(&a, &nid)
+      np_renum(&a, &nid, c.line)
       c.kids.push(a)
   return ""
 
