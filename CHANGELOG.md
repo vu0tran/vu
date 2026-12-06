@@ -8318,8 +8318,8 @@ varies by 3% from run to run), lru 3.99 → 4.00 G, hof 4.26 → 4.25 G, wordfre
 the same way, measures 1.922-1.924 G. The benchmark suite: vgolint 18.63 → 18.44 G, bt 1.526 →
 1.515 G, vuc check 2.639 → 2.647 G, vuc building C 2.965 → 3.005 G (+1.3%: it does the analyses
 above), the rest within 0.3%. Attack rounds:
-1. Exit drops: values made in nested scopes and loops, early returns from main, channels and tasks
-   still running (2050, 2052). Found a bug older than the change: a call of `main` made C that
+1. Exit drops: values made in nested scopes and loops, main returning from a match arm, a while
+   and nested blocks, with channels, a Shared value and an own closure in scope (2050, 2052). Found a bug older than the change: a call of `main` made C that
    didn't compile; it's rejected now (2051). Round 2 found nothing.
 2. Never-negative indexes: a match binder, a const named like a local, a closure parameter, `&`,
    a method's receiver and `-=`, a range counting down from a negative start, a struct field named
