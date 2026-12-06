@@ -67,6 +67,10 @@ fn disp(name: Str) -> Str:
   let i = find_sub(name, "__", 0)
   if i <= 0: return name
   let c = name[0]
+  if is_digit(c):
+    let tup = inst_disp(name, i)   # a tuple: (Int, Str)
+    if tup != "": return tup
+    return name
   if not ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')): return name
   let inst = inst_disp(name, i)
   if inst != "": return inst
@@ -176,6 +180,7 @@ fn inst_disp(name: Str, i: Int) -> Str:
     targs.push(d)
     j = k + 1 + n
   if targs.len == 0: return ""
+  if is_digit(name[0]): return "(" + join(targs, ", ") + ")"
   return disp(name[0..i]) + "[" + join(targs, ", ") + "]"
 
 fn report(ctx: Ctx, where: Int, msg: Str):
@@ -595,6 +600,11 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
       elif c == '#':
         end = line.len
         kind = "comment"
+      elif is_digit(c) and toks.len > 0 and toks[toks.len - 1].k == "op" and toks[toks.len - 1].v == "." and pos > 0 and line[pos - 1] == '.':
+        # a tuple's element after '.': t.0.1 is t.0 then .1, never t and the Float 0.1
+        end = pos
+        while end < line.len and is_digit(line[end]): end += 1
+        kind = "int"
       elif is_digit(c):
         let d1 = digits_run(line, pos)
         var fend = -1
@@ -1084,6 +1094,14 @@ fn parse_type(var p: Parser) -> Str:
     return "<" + th + "(" + join(ps, ", ") + ")" + ret + ">"
   if accept_op(&p, "("):
     ty = parse_type(&p)   # (fn(Int) -> Int)? : parentheses group a type
+    if at_op(p, ","):
+      # a tuple type (Int, Str): kept as the instance of a generic struct, "2tuple[Int, Str]"
+      let tl = cur_line(p)
+      var parts: [Str] = [ty]
+      while accept_op(&p, ","):
+        if at_op(p, ")"): break
+        parts.push(parse_type(&p))
+      ty = tuple_ty(p.ctx, tl, parts)
     expect(&p, "op", ")", "")
   elif accept_op(&p, "["):
     let inner = parse_type(&p)
@@ -1222,13 +1240,15 @@ fn parse_block(var p: Parser) -> Node:
     skip(&p)
     expect(&p, "INDENT", "", "an indented block")
     while not at(p, "DEDENT"):
-      let st = parse_stmt(&p)
-      b.kids.push(st)
+      var st = parse_stmt(&p)
+      if st.k == "dlet": move_nodes(&st.kids, &b.kids)   # let (a, b) = ...: its lets (parse_destructure)
+      else: b.kids.push(st)
     skip(&p)
     p.depth -= 1
     return b
-  let st = parse_simple(&p)
-  b.kids.push(st)
+  var st = parse_simple(&p)
+  if st.k == "dlet": move_nodes(&st.kids, &b.kids)
+  else: b.kids.push(st)
   expect(&p, "NL", "", "")
   p.depth -= 1
   return b
@@ -3117,6 +3137,8 @@ fn is_assign_op(v: Str) -> Bool:
 
 fn parse_simple(var p: Parser) -> Node:
   let t = peek(p, 0)
+  if t.k == "kw" and (t.v == "let" or t.v == "var") and peek_k(p, 1) == "op" and peek_v(p, 1) == "(":
+    return parse_destructure(&p)
   if t.k == "kw" and (t.v == "let" or t.v == "var"):
     skip(&p)
     var n = new_node(&p, "let", t.line)
@@ -3134,7 +3156,16 @@ fn parse_simple(var p: Parser) -> Node:
     if not at(p, "NL"):
       var e = parse_expr(&p)
       parse_handled(&p, &e)
-      n.kids.push(e)
+      if at_op(p, ","):
+        # return a, b: one tuple (a, b)
+        var elems: [Node] = [e]
+        while accept_op(&p, ","):
+          var x = parse_expr(&p)
+          parse_handled(&p, &x)
+          elems.push(x)
+        let tv = tuple_value(&p, t.line, &elems)
+        n.kids.push(tv)
+      else: n.kids.push(e)
     return n
   if t.k == "kw" and t.v == "fail":
     skip(&p)
@@ -3167,6 +3198,86 @@ fn parse_simple(var p: Parser) -> Node:
   parse_handled(&p, &e)
   n.kids.push(e)
   return n
+
+# ---- tuples: (a, b) is a value of the generic struct "2tuple" (fields named 0 and 1), which no one
+# can write by name (a name can't start with a digit); its type (A, B) is "2tuple[A, B]" (tuple_ty)
+
+const TUPLE_MAX = 16
+
+fn tuple_ty(ctx: Ctx, line: Int, parts: [Str]) -> Str:
+  if parts.len < 2: report(ctx, line, "a tuple type has at least two elements, like (Int, Str); (T) is just T")
+  if parts.len > TUPLE_MAX: report(ctx, line, "a tuple has at most {TUPLE_MAX} elements; use a struct, whose fields have names")
+  return "{parts.len}tuple[" + join(parts, ", ") + "]"
+
+# Whether type text or a type's name is a tuple's: "2tuple[Int, Str]" or the instance "2tuple__G...".
+fn is_tuple_name(t: Str) -> Bool:
+  return t.len > 5 and is_digit(t[0]) and (find_sub(t, "tuple[", 0) > 0 or find_sub(t, "tuple__G", 0) > 0)
+
+# The element after '.' in t.0 (a plain number: no 0x, _ or leading zeros).
+fn tuple_index(var p: Parser) -> Str:
+  let tk = advance(&p)
+  var ok = tk.v.len > 0 and not (tk.v.len > 1 and tk.v[0] == '0')
+  for c in bytes(tk.v):
+    if not is_digit(c): ok = false
+  if not ok: report(p.ctx, tk.line, "a tuple's elements are t.0, t.1, ...: '" + tk.v + "' isn't one")
+  return tk.v + ""
+
+# (a, b, ...) as the call 2tuple(a, b, ...), which makes the struct (its types from the elements').
+fn tuple_value(var p: Parser, line: Int, var elems: [Node]) -> Node:
+  if elems.len > TUPLE_MAX: report(p.ctx, line, "a tuple has at most {TUPLE_MAX} elements; use a struct, whose fields have names")
+  var c = new_node(&p, "call", line)
+  var callee = new_node(&p, "name", line)
+  callee.name = "{elems.len}tuple"
+  c.kids.push(callee)
+  for i in 0..elems.len:
+    var a = new_node(&p, "arg", elems[i].line)
+    var x = blank_node()
+    swap(&elems[i], &x)
+    a.kids.push(x)
+    c.kids.push(a)
+  return c
+
+# let (a, b) = e and var (x, _) = e: the tuple goes to a hidden let (tup__N: no one can write a name
+# with __), then each name takes its element, let a = tup__N.0 with op "take" (s_let moves the element
+# out when the hidden let owns the tuple; when it's a view, the lets are as written). _ skips an element.
+# The "dlet" returned holds those lets; parse_block puts them in the block one after another.
+fn parse_destructure(var p: Parser) -> Node:
+  let t = advance(&p)
+  skip(&p)
+  var names: [Str] = []
+  while true:
+    if at_op(p, "("): report(p.ctx, cur_line(p), "a destructuring let takes names, not nested tuples: name the inner tuple, then take it apart in a second let")
+    let nm = expect_v(&p, "name", "", "a name (or _ to skip an element)")
+    if nm != "_" and has_str(names, nm): report(p.ctx, t.line, "'" + nm + "' is named twice in this let")
+    names.push(nm)
+    if not accept_op(&p, ","): break
+    if at_op(p, ")"): break
+  expect(&p, "op", ")", "")
+  if names.len < 2: report(p.ctx, t.line, "let (a, b) = ... takes a tuple apart into two or more names; for one value, write: " + t.v + " " + names[0] + " = ...")
+  var d = new_node(&p, "dlet", t.line)
+  var h = new_node(&p, "let", t.line)
+  h.name = "tup__{h.id}"
+  if accept_op(&p, ":"): h.ty = parse_type(&p)
+  expect(&p, "op", "=", "'=' (variables must be given a value)")
+  var e = parse_expr(&p)
+  parse_handled(&p, &e)
+  h.kids.push(e)
+  let hn = h.name + ""
+  d.kids.push(h)
+  for i in 0..names.len:
+    var tk = new_node(&p, "let", t.line)
+    tk.name = names[i] + ""
+    tk.flag = t.v == "var"
+    tk.op = "take"
+    tk.ival = names.len
+    var src = new_node(&p, "name", t.line)
+    src.name = hn + ""
+    var f = new_node(&p, "field", t.line)
+    f.name = "{i}"
+    f.kids.push(src)
+    tk.kids.push(f)
+    d.kids.push(tk)
+  return d
 
 # ---- expressions, lowest to highest precedence
 
@@ -3299,7 +3410,8 @@ fn parse_postfix(var p: Parser) -> Node:
     elif at_op(p, "."):
       let ln = take_line(&p)
       var f = new_node(&p, "field", ln)
-      f.name = expect_v(&p, "name", "", "")
+      if at(p, "int"): f.name = tuple_index(&p)   # t.0: a tuple's first element
+      else: f.name = expect_v(&p, "name", "", "")
       f.kids.push(e)
       e = f
     elif at_op(p, "["):
@@ -3396,8 +3508,19 @@ fn parse_primary(var p: Parser) -> Node:
     return n
   if t.k == "kw" and t.v == "nil": return new_node(&p, "nil", t.line)
   if t.k == "op" and t.v == "(":
+    if at_op(p, ")"): report(p.ctx, t.line, "() isn't a value: a tuple has at least two elements, like (a, b)")
     var e = parse_expr(&p)
     parse_handled(&p, &e)
+    if at_op(p, ","):
+      # a tuple (a, b): a call that builds the generic struct "2tuple" (tuple_ty)
+      var elems: [Node] = [e]
+      while accept_op(&p, ","):
+        if at_op(p, ")"): break
+        var x = parse_expr(&p)
+        parse_handled(&p, &x)
+        elems.push(x)
+      expect(&p, "op", ")", "")
+      return tuple_value(&p, t.line, &elems)
     expect(&p, "op", ")", "")
     return e
   if t.k == "op" and t.v == "[":

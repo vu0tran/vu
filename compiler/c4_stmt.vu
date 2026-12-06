@@ -469,6 +469,7 @@ fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
 # Whether e only reads name: as the start of a field, or as an argument to a function's borrowed
 # parameter. Anything else (a move, &, a method call on it, a closure, an if or match on it) says no.
 fn rgn_reads(g: G, e: Node, name: Str) -> Bool:
+  if e.k == "let" and e.op == "take" and mentions(e, name): return false   # (its elements are moved out)
   if e.k == "name": return e.name != name
   if e.k == "lambda": return not mentions(e, name)
   if e.k == "field" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == name: return true
@@ -2083,6 +2084,7 @@ fn spare_let(var g: G, n: Node, ty: Str) -> Bool:
   return true
 
 fn s_let(var g: G, n: Node) -> Bool:
+  if n.op == "take": return take_let(&g, n)
   var ty = ""
   if n.ty != "": ty = resolve(&g, n.ty, n.line)
   let e = n.kids[0]
@@ -2204,6 +2206,42 @@ fn s_let(var g: G, n: Node) -> Bool:
     emit(&g, "VU_RGN_ON(" + rb + ", " + rv + "); " + ct(g, c.ty) + " " + cname + " = " + c.code + "; VU_RGN_OFF(" + rb + ", " + rv + ");")
   else: emit(&g, ct(g, c.ty) + " " + cname + " = " + c.code + ";")
   hc_decl(&g, v)
+  return false
+
+# One name of let (a, b) = e (parse_destructure): `let a = tup__N.0`, n.ival names in all. When the
+# hidden let owns the tuple, a takes the element (moved out, no copy) and _ drops it; after the last
+# one the tuple counts as moved (every element has gone somewhere). When it's a view (e was part of
+# something), each name is an ordinary let of its element (a view or a copy), and _ is nothing.
+fn take_let(var g: G, n: Node) -> Bool:
+  let src = n.kids[0]
+  let hv = lookup(g, src.kids[0].name)
+  if hv < 0: return false   # (the hidden let failed: reported there)
+  let tt = g.vars[hv].ty + ""
+  if tkind(g, tt) != "struct" or not is_tuple_name(tt):
+    var hint = ""
+    if tkind(g, tt) == "struct": hint = " (a struct's fields are read by name: let v = s.field)"
+    err(g, n.line, "let (a, b) = ... takes a tuple apart, but this is " + a_an(tn(tt)) + hint)
+  let cnt = g.structs[tt].fields.len
+  if cnt != n.ival: err(g, n.line, "this tuple " + tn(tt) + " has {cnt} elements, but the let names {n.ival}; name each one (_ skips one)")
+  let owns = g.vars[hv].kind == "local" and not is_copy(g, tt) and not g.vars[hv].ptr
+  let last = src.name == "{n.ival - 1}"
+  if not owns:
+    if n.name == "_": return false
+    var plain = copy_node(n)
+    plain.op = ""
+    return s_let(&g, plain)
+  if g.vars[hv].state == "yes": err(g, n.line, "internal error: tuple taken twice")
+  let ft = struct_field(g, tt, src.name)
+  let from = g.vars[hv].cname + "." + cf(src.name)
+  if n.name == "_":
+    if not is_copy(g, ft): emit(&g, drop_code(g, ft, from))
+  else:
+    let cname = var_cname(&g, n.name)
+    let v = new_var(&g, n.name, ft, cname, "local", n.flag, false, n.line)
+    declare(&g, v)
+    emit(&g, ct(g, ft) + " " + cname + " = " + from + ";")
+    hc_decl(&g, v)
+  if last: g.vars[hv].state = "yes"
   return false
 
 # var xs: [Int] = [] or var xs = [v] * n kept narrow (see nl_init): a vu_nl, and its width in a local

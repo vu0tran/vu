@@ -67,6 +67,10 @@ fn disp(name: Str) -> Str:
   let i = find_sub(name, "__", 0)
   if i <= 0: return name
   let c = name[0]
+  if is_digit(c):
+    let tup = inst_disp(name, i)   # a tuple: (Int, Str)
+    if tup != "": return tup
+    return name
   if not ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')): return name
   let inst = inst_disp(name, i)
   if inst != "": return inst
@@ -176,6 +180,7 @@ fn inst_disp(name: Str, i: Int) -> Str:
     targs.push(d)
     j = k + 1 + n
   if targs.len == 0: return ""
+  if is_digit(name[0]): return "(" + join(targs, ", ") + ")"
   return disp(name[0..i]) + "[" + join(targs, ", ") + "]"
 
 fn report(ctx: Ctx, where: Int, msg: Str):
@@ -595,6 +600,11 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
       elif c == '#':
         end = line.len
         kind = "comment"
+      elif is_digit(c) and toks.len > 0 and toks[toks.len - 1].k == "op" and toks[toks.len - 1].v == "." and pos > 0 and line[pos - 1] == '.':
+        # a tuple's element after '.': t.0.1 is t.0 then .1, never t and the Float 0.1
+        end = pos
+        while end < line.len and is_digit(line[end]): end += 1
+        kind = "int"
       elif is_digit(c):
         let d1 = digits_run(line, pos)
         var fend = -1
@@ -1084,6 +1094,14 @@ fn parse_type(var p: Parser) -> Str:
     return "<" + th + "(" + join(ps, ", ") + ")" + ret + ">"
   if accept_op(&p, "("):
     ty = parse_type(&p)   # (fn(Int) -> Int)? : parentheses group a type
+    if at_op(p, ","):
+      # a tuple type (Int, Str): kept as the instance of a generic struct, "2tuple[Int, Str]"
+      let tl = cur_line(p)
+      var parts: [Str] = [ty]
+      while accept_op(&p, ","):
+        if at_op(p, ")"): break
+        parts.push(parse_type(&p))
+      ty = tuple_ty(p.ctx, tl, parts)
     expect(&p, "op", ")", "")
   elif accept_op(&p, "["):
     let inner = parse_type(&p)
@@ -1222,13 +1240,15 @@ fn parse_block(var p: Parser) -> Node:
     skip(&p)
     expect(&p, "INDENT", "", "an indented block")
     while not at(p, "DEDENT"):
-      let st = parse_stmt(&p)
-      b.kids.push(st)
+      var st = parse_stmt(&p)
+      if st.k == "dlet": move_nodes(&st.kids, &b.kids)   # let (a, b) = ...: its lets (parse_destructure)
+      else: b.kids.push(st)
     skip(&p)
     p.depth -= 1
     return b
-  let st = parse_simple(&p)
-  b.kids.push(st)
+  var st = parse_simple(&p)
+  if st.k == "dlet": move_nodes(&st.kids, &b.kids)
+  else: b.kids.push(st)
   expect(&p, "NL", "", "")
   p.depth -= 1
   return b
@@ -3117,6 +3137,8 @@ fn is_assign_op(v: Str) -> Bool:
 
 fn parse_simple(var p: Parser) -> Node:
   let t = peek(p, 0)
+  if t.k == "kw" and (t.v == "let" or t.v == "var") and peek_k(p, 1) == "op" and peek_v(p, 1) == "(":
+    return parse_destructure(&p)
   if t.k == "kw" and (t.v == "let" or t.v == "var"):
     skip(&p)
     var n = new_node(&p, "let", t.line)
@@ -3134,7 +3156,16 @@ fn parse_simple(var p: Parser) -> Node:
     if not at(p, "NL"):
       var e = parse_expr(&p)
       parse_handled(&p, &e)
-      n.kids.push(e)
+      if at_op(p, ","):
+        # return a, b: one tuple (a, b)
+        var elems: [Node] = [e]
+        while accept_op(&p, ","):
+          var x = parse_expr(&p)
+          parse_handled(&p, &x)
+          elems.push(x)
+        let tv = tuple_value(&p, t.line, &elems)
+        n.kids.push(tv)
+      else: n.kids.push(e)
     return n
   if t.k == "kw" and t.v == "fail":
     skip(&p)
@@ -3167,6 +3198,86 @@ fn parse_simple(var p: Parser) -> Node:
   parse_handled(&p, &e)
   n.kids.push(e)
   return n
+
+# ---- tuples: (a, b) is a value of the generic struct "2tuple" (fields named 0 and 1), which no one
+# can write by name (a name can't start with a digit); its type (A, B) is "2tuple[A, B]" (tuple_ty)
+
+const TUPLE_MAX = 16
+
+fn tuple_ty(ctx: Ctx, line: Int, parts: [Str]) -> Str:
+  if parts.len < 2: report(ctx, line, "a tuple type has at least two elements, like (Int, Str); (T) is just T")
+  if parts.len > TUPLE_MAX: report(ctx, line, "a tuple has at most {TUPLE_MAX} elements; use a struct, whose fields have names")
+  return "{parts.len}tuple[" + join(parts, ", ") + "]"
+
+# Whether type text or a type's name is a tuple's: "2tuple[Int, Str]" or the instance "2tuple__G...".
+fn is_tuple_name(t: Str) -> Bool:
+  return t.len > 5 and is_digit(t[0]) and (find_sub(t, "tuple[", 0) > 0 or find_sub(t, "tuple__G", 0) > 0)
+
+# The element after '.' in t.0 (a plain number: no 0x, _ or leading zeros).
+fn tuple_index(var p: Parser) -> Str:
+  let tk = advance(&p)
+  var ok = tk.v.len > 0 and not (tk.v.len > 1 and tk.v[0] == '0')
+  for c in bytes(tk.v):
+    if not is_digit(c): ok = false
+  if not ok: report(p.ctx, tk.line, "a tuple's elements are t.0, t.1, ...: '" + tk.v + "' isn't one")
+  return tk.v + ""
+
+# (a, b, ...) as the call 2tuple(a, b, ...), which makes the struct (its types from the elements').
+fn tuple_value(var p: Parser, line: Int, var elems: [Node]) -> Node:
+  if elems.len > TUPLE_MAX: report(p.ctx, line, "a tuple has at most {TUPLE_MAX} elements; use a struct, whose fields have names")
+  var c = new_node(&p, "call", line)
+  var callee = new_node(&p, "name", line)
+  callee.name = "{elems.len}tuple"
+  c.kids.push(callee)
+  for i in 0..elems.len:
+    var a = new_node(&p, "arg", elems[i].line)
+    var x = blank_node()
+    swap(&elems[i], &x)
+    a.kids.push(x)
+    c.kids.push(a)
+  return c
+
+# let (a, b) = e and var (x, _) = e: the tuple goes to a hidden let (tup__N: no one can write a name
+# with __), then each name takes its element, let a = tup__N.0 with op "take" (s_let moves the element
+# out when the hidden let owns the tuple; when it's a view, the lets are as written). _ skips an element.
+# The "dlet" returned holds those lets; parse_block puts them in the block one after another.
+fn parse_destructure(var p: Parser) -> Node:
+  let t = advance(&p)
+  skip(&p)
+  var names: [Str] = []
+  while true:
+    if at_op(p, "("): report(p.ctx, cur_line(p), "a destructuring let takes names, not nested tuples: name the inner tuple, then take it apart in a second let")
+    let nm = expect_v(&p, "name", "", "a name (or _ to skip an element)")
+    if nm != "_" and has_str(names, nm): report(p.ctx, t.line, "'" + nm + "' is named twice in this let")
+    names.push(nm)
+    if not accept_op(&p, ","): break
+    if at_op(p, ")"): break
+  expect(&p, "op", ")", "")
+  if names.len < 2: report(p.ctx, t.line, "let (a, b) = ... takes a tuple apart into two or more names; for one value, write: " + t.v + " " + names[0] + " = ...")
+  var d = new_node(&p, "dlet", t.line)
+  var h = new_node(&p, "let", t.line)
+  h.name = "tup__{h.id}"
+  if accept_op(&p, ":"): h.ty = parse_type(&p)
+  expect(&p, "op", "=", "'=' (variables must be given a value)")
+  var e = parse_expr(&p)
+  parse_handled(&p, &e)
+  h.kids.push(e)
+  let hn = h.name + ""
+  d.kids.push(h)
+  for i in 0..names.len:
+    var tk = new_node(&p, "let", t.line)
+    tk.name = names[i] + ""
+    tk.flag = t.v == "var"
+    tk.op = "take"
+    tk.ival = names.len
+    var src = new_node(&p, "name", t.line)
+    src.name = hn + ""
+    var f = new_node(&p, "field", t.line)
+    f.name = "{i}"
+    f.kids.push(src)
+    tk.kids.push(f)
+    d.kids.push(tk)
+  return d
 
 # ---- expressions, lowest to highest precedence
 
@@ -3299,7 +3410,8 @@ fn parse_postfix(var p: Parser) -> Node:
     elif at_op(p, "."):
       let ln = take_line(&p)
       var f = new_node(&p, "field", ln)
-      f.name = expect_v(&p, "name", "", "")
+      if at(p, "int"): f.name = tuple_index(&p)   # t.0: a tuple's first element
+      else: f.name = expect_v(&p, "name", "", "")
       f.kids.push(e)
       e = f
     elif at_op(p, "["):
@@ -3396,8 +3508,19 @@ fn parse_primary(var p: Parser) -> Node:
     return n
   if t.k == "kw" and t.v == "nil": return new_node(&p, "nil", t.line)
   if t.k == "op" and t.v == "(":
+    if at_op(p, ")"): report(p.ctx, t.line, "() isn't a value: a tuple has at least two elements, like (a, b)")
     var e = parse_expr(&p)
     parse_handled(&p, &e)
+    if at_op(p, ","):
+      # a tuple (a, b): a call that builds the generic struct "2tuple" (tuple_ty)
+      var elems: [Node] = [e]
+      while accept_op(&p, ","):
+        if at_op(p, ")"): break
+        var x = parse_expr(&p)
+        parse_handled(&p, &x)
+        elems.push(x)
+      expect(&p, "op", ")", "")
+      return tuple_value(&p, t.line, &elems)
     expect(&p, "op", ")", "")
     return e
   if t.k == "op" and t.v == "[":
@@ -4228,6 +4351,10 @@ fn tn(t: Str) -> Str:
     let si = t[10..t.len - 1]
     return "SharedMap[" + tn(map_key(si)) + ", " + tn(map_val(si)) + "]"
   if t[0] == '[': return "[" + tn(t[1..t.len - 1]) + "]"
+  if is_digit(t[0]) and t[t.len - 1] == ']' and is_tuple_name(t):
+    var es: [Str] = []
+    for x in split_targs(t[find_byte(t, '[', 0) + 1..t.len - 1]): es.push(tn(x))
+    return "(" + join(es, ", ") + ")"
   if t[0] == '{':
     let s = map_split(t)
     return "{{" + tn(t[1..s]) + ": " + tn(t[s + 2..t.len - 1]) + "}}"
@@ -4699,6 +4826,21 @@ fn collect(var g: G, items: [Node]):
     if it.k == "exttype":
       let bad = c_name_problem(it.v)
       if bad != "": err(g, it.line, bad + ", so it can't be the C function that frees a " + disp(it.name))
+  # the tuples (A, B) ... : generic structs 2tuple[T0, T1] ... with fields 0, 1 ... (tuple_ty)
+  if not ("2tuple" in g.gtype_nodes):
+    for n in 2..TUPLE_MAX + 1:
+      var tt = blank_node()
+      tt.k = "type"
+      tt.name = "{n}tuple"
+      for i in 0..n:
+        tt.names.push("T{i}")
+        var fl = blank_node()
+        fl.k = "field"
+        fl.name = "{i}"
+        fl.ty = "T{i}"
+        tt.kids.push(fl)
+      let tname = tt.name + ""
+      g.gtype_nodes[tname] = tt
   for it in items:
     if (it.k == "type" or it.k == "enum") and it.names.len > 0:
       g.gtype_nodes[it.name] = copy_node(it)
@@ -10687,7 +10829,7 @@ fn json_code(var g: G) -> [Str]:
     let c = ct(g, t)
     protos.push("static void vu_jenc_" + m + "(vu_str *o, " + c + " const *v);")
     protos.push("static bool vu_jdec_" + m + "(vu_jp *j, " + c + " *out);")
-    if tkind(g, t) == "struct": protos.push(jfind("vu_jf_" + m, g.structs[t].fields))
+    if tkind(g, t) == "struct" and not is_tuple_name(t): protos.push(jfind("vu_jf_" + m, g.structs[t].fields))
     defs.push(jenc(g, t))
     defs.push(jdec(g, t))
   for t in chk:
@@ -10725,7 +10867,7 @@ fn jchk(g: G, t: Str) -> Str:
     return head + "if (!vu_jobj_begin(j)) return false; for (bool first = true;; first = false) {{ vu_str key = {{0}}; int k = vu_jobj_key(j, first, &key); if (k == 0) return true; if (k < 0) return false; if (!vu_jchk_" + mg(g, map_val(t)) + "(j)) {{ vu_jpath(j, key.len ? (const char *)key.data : NULL, key.len, 0); drop_Str(&key); return false; }} drop_Str(&key); }} }}"
   if k == "opt":
     return head + "if (vu_jnull(j)) return true; return vu_jchk_" + mg(g, inner_of(t)) + "(j); }}"
-  if k == "struct":
+  if k == "struct" and not is_tuple_name(t):
     return head + jdec_fields(g, t, g.structs[t].fields, "", "vu_jf_" + m, true) + " }}"
   var dr = ""
   if not is_copy(g, t): dr = drop_code(g, t, "v") + " "
@@ -10764,6 +10906,15 @@ fn jenc(g: G, t: Str) -> Str:
     return head + "if (!v->has) vu_jcat(o, \"null\", 4); else vu_jenc_" + mg(g, inner_of(t)) + "(o, &v->v); }}"
   if k == "opt":
     return head + "if (!*v) vu_jcat(o, \"null\", 4); else vu_jenc_" + mg(g, inner_of(t)) + "(o, *v); }}"
+  if k == "struct" and is_tuple_name(t):
+    # a tuple is an array: [a, b]
+    var parts: [Str] = []
+    let fs = g.structs[t].fields
+    for i in 0..fs.len:
+      var lit = ","
+      if i == 0: lit = "["
+      parts.push("vu_jcat(o, " + jlit(lit) + "); vu_jenc_" + mg(g, fs[i].ty) + "(o, &v->" + cf(fs[i].name) + ");")
+    return head + join(parts, " ") + " vu_jcat(o, \"]\", 1); }}"
   if k == "struct":
     return head + jenc_fields(g, t, g.structs[t].fields, "v->") + " }}"
   var cases: [Str] = []
@@ -10818,6 +10969,16 @@ fn jdec(g: G, t: Str) -> Str:
     let it = inner_of(t)
     if opt_inline(g, t): return head + "if (vu_jnull(j)) {{ *out = (" + c + "){{0}}; return true; }} " + ct(g, it) + " x = {{0}}; if (!vu_jdec_" + mg(g, it) + "(j, &x)) return false; *out = (" + c + "){{.v = x, .has = true}}; return true; }}"
     return head + "if (vu_jnull(j)) {{ *out = NULL; return true; }} " + ct(g, it) + " x = {{0}}; if (!vu_jdec_" + mg(g, it) + "(j, &x)) return false; *out = vu_box_" + box_name(g, it) + "(x); return true; }}"
+  if k == "struct" and is_tuple_name(t):
+    # an array of exactly as many elements as the tuple has
+    let fs = g.structs[t].fields
+    let want = cstr("expected an array of {fs.len} elements")
+    var body = c + " r = {{0}}; int k = 0; if (!vu_jarr_begin(j)) return false; "
+    for i in 0..fs.len:
+      body += "k = vu_jarr_next(j, " + bool_c(i == 0) + "); if (k == 0) {{ vu_jfail(j, " + want + "); goto fail; }} if (k < 0) goto fail; if (!vu_jdec_" + mg(g, fs[i].ty) + "(j, &r." + cf(fs[i].name) + ")) {{ vu_jpath(j, NULL, 0, {i}); goto fail; }} "
+    body += "k = vu_jarr_next(j, false); if (k > 0) {{ vu_jfail(j, " + want + "); goto fail; }} if (k < 0) goto fail; *out = r; return true; fail: "
+    if not is_copy(g, t): body += drop_code(g, t, "r") + " "
+    return head + body + "return false; }}"
   if k == "struct":
     let fs = g.structs[t].fields
     return head + jdec_fields(g, t, fs, "*out = (T_" + t + "){{" + vlist_used(g, t, fs) + "}};", "vu_jf_" + m, false) + " }}"
@@ -11319,6 +11480,7 @@ fn ginfer(var g: G, e: Node, n: Str, fields: [Fld], what: Str, expect: Str) -> S
       unify(g, syn, at, tps, &b)
   var targs: [Str] = []
   for tp in tps:
+    if not (tp in b) and is_digit(n[0]): err(g, e.line, "can't tell the type of element " + tp[1..tp.len] + " of this tuple from its value; give the tuple a type, like: let t: (Int?, [Str]) = (nil, [])")
     if not (tp in b): err(g, e.line, "can't tell what " + tp + " is in this " + what + "; the values don't say, so give it a type, like: let x: " + disp(n) + "[" + join(tps, ", ") + "] = ... (with real types)")
     targs.push(b[tp] + "")
   return instantiate_type(&g, n, targs, e.line)
@@ -11862,6 +12024,7 @@ fn nl_versions(var g: G, n: Node, vs: [Int]) -> Bool:
 # Whether e only reads name: as the start of a field, or as an argument to a function's borrowed
 # parameter. Anything else (a move, &, a method call on it, a closure, an if or match on it) says no.
 fn rgn_reads(g: G, e: Node, name: Str) -> Bool:
+  if e.k == "let" and e.op == "take" and mentions(e, name): return false   # (its elements are moved out)
   if e.k == "name": return e.name != name
   if e.k == "lambda": return not mentions(e, name)
   if e.k == "field" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == name: return true
@@ -13476,6 +13639,7 @@ fn spare_let(var g: G, n: Node, ty: Str) -> Bool:
   return true
 
 fn s_let(var g: G, n: Node) -> Bool:
+  if n.op == "take": return take_let(&g, n)
   var ty = ""
   if n.ty != "": ty = resolve(&g, n.ty, n.line)
   let e = n.kids[0]
@@ -13597,6 +13761,42 @@ fn s_let(var g: G, n: Node) -> Bool:
     emit(&g, "VU_RGN_ON(" + rb + ", " + rv + "); " + ct(g, c.ty) + " " + cname + " = " + c.code + "; VU_RGN_OFF(" + rb + ", " + rv + ");")
   else: emit(&g, ct(g, c.ty) + " " + cname + " = " + c.code + ";")
   hc_decl(&g, v)
+  return false
+
+# One name of let (a, b) = e (parse_destructure): `let a = tup__N.0`, n.ival names in all. When the
+# hidden let owns the tuple, a takes the element (moved out, no copy) and _ drops it; after the last
+# one the tuple counts as moved (every element has gone somewhere). When it's a view (e was part of
+# something), each name is an ordinary let of its element (a view or a copy), and _ is nothing.
+fn take_let(var g: G, n: Node) -> Bool:
+  let src = n.kids[0]
+  let hv = lookup(g, src.kids[0].name)
+  if hv < 0: return false   # (the hidden let failed: reported there)
+  let tt = g.vars[hv].ty + ""
+  if tkind(g, tt) != "struct" or not is_tuple_name(tt):
+    var hint = ""
+    if tkind(g, tt) == "struct": hint = " (a struct's fields are read by name: let v = s.field)"
+    err(g, n.line, "let (a, b) = ... takes a tuple apart, but this is " + a_an(tn(tt)) + hint)
+  let cnt = g.structs[tt].fields.len
+  if cnt != n.ival: err(g, n.line, "this tuple " + tn(tt) + " has {cnt} elements, but the let names {n.ival}; name each one (_ skips one)")
+  let owns = g.vars[hv].kind == "local" and not is_copy(g, tt) and not g.vars[hv].ptr
+  let last = src.name == "{n.ival - 1}"
+  if not owns:
+    if n.name == "_": return false
+    var plain = copy_node(n)
+    plain.op = ""
+    return s_let(&g, plain)
+  if g.vars[hv].state == "yes": err(g, n.line, "internal error: tuple taken twice")
+  let ft = struct_field(g, tt, src.name)
+  let from = g.vars[hv].cname + "." + cf(src.name)
+  if n.name == "_":
+    if not is_copy(g, ft): emit(&g, drop_code(g, ft, from))
+  else:
+    let cname = var_cname(&g, n.name)
+    let v = new_var(&g, n.name, ft, cname, "local", n.flag, false, n.line)
+    declare(&g, v)
+    emit(&g, ct(g, ft) + " " + cname + " = " + from + ";")
+    hc_decl(&g, v)
+  if last: g.vars[hv].state = "yes"
   return false
 
 # var xs: [Int] = [] or var xs = [v] * n kept narrow (see nl_init): a vu_nl, and its width in a local
