@@ -9081,3 +9081,55 @@ namespace, export, no-cycle... on .ts and .tsx files with types holding braces i
 types, comments, mapped types, newline-separated members, `import.meta` and keywords as types, and
 unclosed or broken object types): the output the same as before, one and several threads. vtsc
 (which never parses in lite mode) rebuilt: vtest.sh 815 ok, 0 FAIL.
+
+## Tasks held up by a task that never waits: what pins a started task, and placement tried (branch vu-faster6)
+
+A task that has started stays on its thread, so a task woken from a channel or a timer waits behind
+a task on its thread that computes without waiting, even while other cores are idle.
+`bench/workloads/tasks_skew.vu` measures it: one task that computes for about 1.0 s, and PAIRS
+ping-pong pairs over one-place channels (`tasks_skew PAIRS ROUNDS N FIRST`; FIRST=1 spawns the
+computation before the pairs); the time the pairs finish goes to stderr. With 4 pairs of 2,000
+rounds (about 0.003 to 0.05 s on their own) on 10 threads, the pairs finished at about 1.0 s, held
+behind the computation, in 5 of 8 runs with FIRST=1 and 3 of 8 with FIRST=0; with 8 pairs (17 tasks
+on 10 threads, so some pair must share a thread with it) in 7 of 8 with FIRST=0 and 5 of 8 with FIRST=1. No runtime change came
+out of this round; what was found:
+
+- **Why a started task can't move.** Not the allocator: a block freed on another thread goes to that
+  thread's free lists (rebalanced through the shared stacks), and a carved slab's under `vu_cv_mu`, as
+  channels and par loops already need. It's the C compiler: it treats a thread-local's address as
+  fixed for the whole function. Checked with clang: on arm64 macOS both a `__thread` variable's
+  address and a VU_FTL accessor's (the asm in runtime.c) stay in x19 across a call it can't see
+  into; for x86-64 Linux it folds `&v == &v` across such a call to true, and keeps the address glibc's
+  `__errno_location` (declared const) returns in rbx. Every frame of a waiting task (the program's
+  functions, the runtime's) may hold such an address: the free lists, `vu_top`, `vu_iobuf`, errno,
+  Memo's state, `--profile`'s `tp` in each frame. Moved to another thread, it would go on using the
+  first thread's free lists while that thread does. So no point where a task waits is safe to move it
+  from, and making one would need every thread-local reached through an accessor that is computed
+  again after every call that may switch (an asm with a memory input the switch is seen to change),
+  for every one of them (on Linux too, where it's one instruction now), plus errno: not attempted.
+- **Placing new tasks apart, tried and dropped.** A count of the tasks that belong to each thread,
+  and new tasks started on a thread none belong to (or an idle one), a task about to start on a busy
+  thread handed to an idle thread with none, and a thread with tasks of its own stealing only tasks
+  that would wait behind another. On tasks_skew it worked when there are fewer tasks than threads
+  (4 pairs: 0 of 8 held up, either order; 8 pairs: 4 of 8 with FIRST=0, 7 of 8 with FIRST=1). But
+  tasks that talk over channels share a thread today because a thread that steals a new task, then
+  waits, steals its partner next; spread out, every message wakes another thread. Instructions retired
+  (medians, 3 runs, while a full gate ran): main reading a million Ints from one producer (chan(16))
+  0.34 → 3.03 G, 300,000 through chan(1) 0.39 → 13.5 G, 8 workers over two chan(64) 0.56 → 2.51 G,
+  4 ping-pong pairs (50,000 rounds) 2.50 → 9.88 G. Each part alone was no better: only protecting
+  main's thread still split main from its producer (3.07 G, 13.6 G); only the stealing rule kept the
+  producer but lost the pairs (5 runs: 7.2 to 9.8 G against 0.34 G in 3 of 5 before) and the workers
+  (1.4 to 3.5 G against 0.56 to 1.4 G).
+
+What would fix it, left for later: moving started tasks (the accessors above), or yielding at loop
+back edges in programs that use tasks (sound, since the task stays on its thread, but a check in every
+loop costs instructions and vectorization).
+
+Tests: 2660 (a never-waiting task spawned before and after six ping-pong pairs: every pair and the
+computation come back), 2661 (a task spawns 40 tasks and then computes; all of them come back). Both
+passed tests/try.sh (ASan, UBSan and LSan clean, the C audited) and 3 ThreadSanitizer runs each
+(`CC=clang ./vu build --tsan`: exit 0, the expected output, no reports). run_quick on
+2660 2661 task chan spawn select: 79 passed, 0 failed. The policy experiment's outputs were the
+same in every run (about 200). Not run: the full gate, Linux and arm64 (the x86-64 Linux check above
+is of clang's generated assembly, not a run). Wall times were taken while a full gate used every core,
+so only the instruction counts and the held-up counts are worth comparing.
