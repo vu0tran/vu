@@ -3326,7 +3326,10 @@ static int64_t vu_red_nch(int64_t a, int64_t b) {
 }
 /* chunk c's first pass of a..b in nch chunks */
 static inline int64_t vu_red_lo(int64_t a, int64_t b, int64_t c, int64_t nch) {
-    return (int64_t)((uint64_t)a + (uint64_t)((unsigned __int128)((uint64_t)b - (uint64_t)a) * (uint64_t)c / (uint64_t)nch));
+    uint64_t s = (uint64_t)b - (uint64_t)a;
+    /* (s * c fits in 64 bits unless the range is over 2^32 passes: no 128-bit division, a library call) */
+    if (__builtin_expect(s <= UINT32_MAX && (uint64_t)c <= UINT32_MAX, 1)) return (int64_t)((uint64_t)a + s * (uint64_t)c / (uint64_t)nch);
+    return (int64_t)((uint64_t)a + (uint64_t)((unsigned __int128)s * (uint64_t)c / (uint64_t)nch));
 }
 /* |s| plus the chunks' absolute sums fits in an Int: no order of the adds can overflow */
 static bool vu_red_fits(int64_t s, const int64_t *pa, int64_t n) {
