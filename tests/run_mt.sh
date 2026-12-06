@@ -1,7 +1,8 @@
 #!/bin/bash
 # Tasks on several threads, run many times, since a race shows up only sometimes:
-#   - every targeted test of tasks (targeted/*mt_*, and the others that spawn) and of unordered loops
-#     (whose chunks may run on the pool) that expects output, ROUNDS times each under ThreadSanitizer
+#   - every targeted test of tasks (targeted/*mt_*, and the others that spawn), of unordered loops
+#     (whose chunks may run on the pool) and of nested par loops (targeted/*_par_nest_*: inner chunks
+#     on idle pool threads) that expects output, ROUNDS times each under ThreadSanitizer
 #     and ROUNDS times in an optimized build: same output, no race reported;
 #   - mt/print_lines.vu: 8 tasks printing 2,000 lines each at once; every line must arrive whole.
 cd "$(dirname "$0")" || exit 1
@@ -14,7 +15,7 @@ pass=0; fail=0
 check() {  # name, ok (0/1), detail
   if [ "$2" -eq 0 ]; then pass=$((pass+1)); echo "ok    $1"; else fail=$((fail+1)); echo "FAIL  $1: $3"; fi
 }
-for f in $(grep -l "^spawn \|  spawn \|unordered for" targeted/*.vu); do
+for f in $( (grep -l "^spawn \|  spawn \|unordered for" targeted/*.vu; ls targeted/*_par_nest_*.vu) | sort -u); do
   kind=$(sed -n '2s/^# expect: \([a-z]*\) .*/\1/p' "$f")
   [ "$kind" = output ] || continue
   want=$(sed -n '2s/^# expect: [a-z]* //p' "$f")

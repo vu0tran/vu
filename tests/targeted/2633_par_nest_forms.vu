@@ -1,0 +1,41 @@
+# attack: nested par loops of other forms: an inner loop stepping by 3 (its chunks count steps, not indexes) and one writing fields of struct elements, each inside an outer par for of a few passes
+# expect: output 8500144471
+type P:
+  a: Int
+  b: Int
+
+fn mix(i: Int, p: Int, kn: Int) -> Int:
+  var x = i * 7 + p
+  for k in 0..kn:
+    x = (x * 31 + k) % 1000003
+  return x
+
+fn stepped(p: Int, n: Int) -> Int:
+  var xs = [0] * n
+  par for i in 0..n by 3:
+    xs[i] = mix(i, p, 60)
+  var s = 0
+  for v in xs:
+    s += v
+  return s
+
+fn fields(p: Int, n: Int) -> Int:
+  var ps: [P] = []
+  for i in 0..n:
+    ps.push(P(0, 0))
+  par for i in 0..n:
+    ps[i].a = mix(i, p, 30)
+    ps[i].b = i % 5
+  var s = 0
+  for q in ps:
+    s += q.a + 2 * q.b
+  return s
+
+fn main():
+  var out = [0] * 3
+  par for p in 0..3:
+    out[p] = stepped(p, 9001)
+  var two = [0] * 2
+  par for p in 0..2:
+    two[p] = fields(p, 4000)
+  print("{out[0] + out[1] + out[2] + two[0] + two[1]}")
