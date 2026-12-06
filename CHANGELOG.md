@@ -8959,5 +8959,5 @@ Attack rounds:
    (2563). Nothing found.
 
 Each test passed tests/try.sh (ASan, UBSan and LSan clean, the C audited). run_quick on sort (24),
-map (107), str/count/lookup/key (175). Not checked: the full gate (not run), Linux and arm64, and
+map (107), str/count/lookup/key (175), and the whole targeted suite (1,419 passed, 0 failed). Not checked: the full gate (not run), Linux and arm64, and
 tasks sharing a key's cache (vu_hc is a local of one function, so it never crosses threads).
