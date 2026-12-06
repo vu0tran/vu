@@ -64,10 +64,9 @@ fn names() -> [Str]:
 
 # The id of native name/arity, or -1.
 fn lookup(name: Str, arity: Int) -> Int:
-  let key = name + "/{arity}:"
-  let ns = names()
-  for i in 0..ns.len:
-    if ns[i].startswith(key): return i
+  # (found in the text itself: the entry's id is how many entries come before it)
+  let at = (" " + NATIVES).find(" " + name + "/{arity}:")
+  if at >= 0: return NATIVES[0..at].count(" ")
   if arity == 0:
     let m1 = MATH1.split(" ")
     for i in 0..m1.len:
