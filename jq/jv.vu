@@ -1185,23 +1185,13 @@ fn parse_num_token(var st: St, s: Int, e: Int) -> V:
     x = float(mant)
     if e10 < 0: x = x / pow10(-e10)
     elif e10 > 0: x = x * pow10(e10)
+  elif st.b[ds] >= '0' and st.b[ds] <= '9' and (point_at < 0 or (point_at + 1 < e and st.b[point_at + 1] >= '0' and st.b[point_at + 1] <= '9')):
+    # the literal's own bytes are text float() reads as it reads num_text's (digits, a point
+    # between digits, an exponent)
+    let part = st.b[ds..e]
+    x = float(str(part)) else num_text(st, ds, e, exp)
   else:
-    # digits and an exponent, for the correctly rounding float()
-    var t: [Byte] = []
-    var fr = 0
-    var seen_point = false
-    for q in ds..e:
-      let c = st.b[q]
-      if c >= '0' and c <= '9':
-        t.push(c)
-        if seen_point: fr += 1
-      elif c == '.':
-        seen_point = true
-      else:
-        break
-    let ex2 = exp - fr
-    let txt = t.take_str() + "e{ex2}"
-    x = float(txt) else parse_big(txt)
+    x = num_text(st, ds, e, exp)
   if neg: x = -x
   if plain_int and ndig <= 15 and (ndig == 1 or st.b[ds] != '0') and not (neg and mant == 0) and st.b[s] != '+':
     return lit_num(&st, x)
@@ -1217,6 +1207,25 @@ fn parse_num_token(var st: St, s: Int, e: Int) -> V:
   if c == "": return lit_num(&st, x)
   let sv = new_str(&st, c)
   return V(K_LIT + ((sv.k >> 4) << 4), x)
+
+# The number b[ds..e] (digits with an optional point, then an optional exponent whose value is
+# exp) through its digits and an exponent, for the correctly rounding float().
+fn num_text(st: St, ds: Int, e: Int, exp: Int) -> Float:
+  var t: [Byte] = []
+  var fr = 0
+  var seen_point = false
+  for q in ds..e:
+    let c = st.b[q]
+    if c >= '0' and c <= '9':
+      t.push(c)
+      if seen_point: fr += 1
+    elif c == '.':
+      seen_point = true
+    else:
+      break
+  let ex2 = exp - fr
+  let txt = t.take_str() + "e{ex2}"
+  return float(txt) else parse_big(txt)
 
 # float() refuses out-of-range text; jq gives the nearest double (overflow becomes the largest).
 # t is "DIGITSeEXP".
