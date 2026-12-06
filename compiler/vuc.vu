@@ -13363,7 +13363,7 @@ fn spare_uses(g: G, e: Node, name: Str, ok: Bool) -> Bool:
     # written, m[name] = ..., may keep it)
     let t = e.kids[0]
     if not (t.k == "name" and t.name == name):
-      if t.k == "index" and t.kids.len > 1 and t.kids[1].k == "name" and t.kids[1].name == name: return false
+      if t.k == "index" and t.kids.len > 1 and t.kids[1].k == "name" and t.kids[1].name == name: return spare_counter(g, e, name)
       if not spare_uses(g, t, name, false): return false
     return spare_uses(g, e.kids[1], name, e.op != "=")
   if k == "call":
@@ -13395,6 +13395,30 @@ fn spare_uses(g: G, e: Node, name: Str, ok: Bool) -> Bool:
     if k == "each" and i == 0: kok = true
     if not spare_uses(g, e.kids[i], name, kok): return false
   return true
+
+# m[name] = m.get(name, d) + x (or - x), with d and x literals or other variables, on a map variable
+# declared before the loop with Str keys and Int or Float values: map_insert's counter_update, which
+# copies the key into the map when it's new and never keeps name's own buffer.
+fn spare_counter(g: G, e: Node, name: Str) -> Bool:
+  if e.op != "=": return false
+  let t = e.kids[0]
+  if t.kids[0].k != "name": return false
+  let mn = t.kids[0].name
+  let mv = lookup(g, mn)
+  if mv < 0: return false
+  let mt = g.vars[mv].ty
+  if tkind(g, mt) != "map" or map_key(mt) != "Str" or (map_val(mt) != "Int" and map_val(mt) != "Float"): return false
+  let rhs = e.kids[1]
+  if rhs.k != "bin" or (rhs.op != "+" and rhs.op != "-"): return false
+  let call = rhs.kids[0]
+  if call.k != "call" or call.kids.len != 3 or call.kids[1].flag or call.kids[2].flag: return false
+  let f = call.kids[0]
+  if f.k != "field" or f.name != "get" or f.kids[0].k != "name" or f.kids[0].name != mn: return false
+  let k = call.kids[1].kids[0]
+  if k.k != "name" or k.name != name: return false
+  let d = call.kids[2].kids[0]
+  let x = rhs.kids[1]
+  return plain_operand(d, mn) and plain_operand(x, mn) and not (d.k == "name" and d.name == name) and not (x.k == "name" and x.name == name)
 
 # Before a loop (not a par loop) is generated: a spare for each let of its body that can take one.
 # Returns the lets' ids (forgotten once the loop is generated).
