@@ -2738,7 +2738,7 @@ fn s_return(var g: G, n: Node) -> Bool:
   if g.par_on: err(g, n.line, "'return' can't leave the par loop on line {lnum(g.par_line)} early; every iteration runs")
   if n.kids.len == 0:
     if g.ret != "~void": err(g, n.line, "this function must return a " + tn(g.ret))
-    g.main_exit = g.is_main
+    g.main_exit = g.main_fn
     emit_drops_from(&g, 0)
     g.main_exit = false
     if g.fails: emit(&g, "return (" + ct(g, g.rett) + "){{0}};")

@@ -3856,6 +3856,7 @@ type G:
   fails: Bool = false
   ret, rett: Str = ""
   is_main: Bool = false
+  main_fn: Bool = false     # the function being generated is main (failing or not; is_main: not): exit_drop
   lend_lit: Int = 0         # the struct literal being made only to be lent to a call (lend_fields_ok)
   nn: {Str: Bool} = {}      # never-negative Int locals of the function being generated (nn_names)
   len_field: Bool = false   # some struct or enum has a field named len (x.len may then be negative)
@@ -7842,11 +7843,13 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   let s_ret = g.ret + ""
   let s_rett = g.rett + ""
   let s_main = g.is_main
+  let s_main_fn = g.main_fn
   let s_src = g.src_line
   g.ind = 1
   g.par_on = false
   g.fails = lfails
   g.is_main = false
+  g.main_fn = false
   g.src_line = e.line
   g.lam_names.push(e.name + "")
   # (a par loop in the body reaches the captures through env: s_range passes it to the loop's function)
@@ -7935,6 +7938,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.rett = s_rett
   g.boxret = s_boxret
   g.is_main = s_main
+  g.main_fn = s_main_fn
   g.vr_on = s_vr
   g.src_line = s_src
   g.lam_names.pop()
@@ -14050,7 +14054,7 @@ fn s_return(var g: G, n: Node) -> Bool:
   if g.par_on: err(g, n.line, "'return' can't leave the par loop on line {lnum(g.par_line)} early; every iteration runs")
   if n.kids.len == 0:
     if g.ret != "~void": err(g, n.line, "this function must return a " + tn(g.ret))
-    g.main_exit = g.is_main
+    g.main_exit = g.main_fn
     emit_drops_from(&g, 0)
     g.main_exit = false
     if g.fails: emit(&g, "return (" + ct(g, g.rett) + "){{0}};")
@@ -22836,6 +22840,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.fails = g.fns[name].fails
   g.ret = ret + ""
   g.is_main = name == "main" and not g.fns[name].fails
+  g.main_fn = name == "main"
   g.fn_now = name + ""
   if g.fns[name].fails: g.rett = res_of(g, name, ret)
   else: g.rett = ret + ""
@@ -22927,7 +22932,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   let div = stmts(&g, node.kids[1])
   if not div:
     if ret != "~void": err(g, node.line, "function '" + disp(name) + "' must end with a return (it returns " + tn(ret) + ")")
-    g.main_exit = g.is_main
+    g.main_exit = g.main_fn
     emit_drops_from(&g, 0)
     g.main_exit = false
     if g.is_main: emit(&g, "return 0;")

@@ -2049,11 +2049,13 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   let s_ret = g.ret + ""
   let s_rett = g.rett + ""
   let s_main = g.is_main
+  let s_main_fn = g.main_fn
   let s_src = g.src_line
   g.ind = 1
   g.par_on = false
   g.fails = lfails
   g.is_main = false
+  g.main_fn = false
   g.src_line = e.line
   g.lam_names.push(e.name + "")
   # (a par loop in the body reaches the captures through env: s_range passes it to the loop's function)
@@ -2142,6 +2144,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.rett = s_rett
   g.boxret = s_boxret
   g.is_main = s_main
+  g.main_fn = s_main_fn
   g.vr_on = s_vr
   g.src_line = s_src
   g.lam_names.pop()

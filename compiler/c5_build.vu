@@ -340,6 +340,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.fails = g.fns[name].fails
   g.ret = ret + ""
   g.is_main = name == "main" and not g.fns[name].fails
+  g.main_fn = name == "main"
   g.fn_now = name + ""
   if g.fns[name].fails: g.rett = res_of(g, name, ret)
   else: g.rett = ret + ""
@@ -431,7 +432,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   let div = stmts(&g, node.kids[1])
   if not div:
     if ret != "~void": err(g, node.line, "function '" + disp(name) + "' must end with a return (it returns " + tn(ret) + ")")
-    g.main_exit = g.is_main
+    g.main_exit = g.main_fn
     emit_drops_from(&g, 0)
     g.main_exit = false
     if g.is_main: emit(&g, "return 0;")
