@@ -604,10 +604,19 @@ fn str_build(var g: G, e: Node) -> CT:
 fn str_build_to(var g: G, e: Node, print: Bool) -> CT:
   let tv = tmp(&g)
   var sl: [Str] = []
+  # (a new string of several pieces is built on the stack and copied out once at its final size,
+  # rather than allocated for its first piece and grown: vu_str_unstack)
+  var stacked = false
   if print:
     let sb = tmp(&g)
     sl.push("uint8_t " + sb + "[VU_PRINT_BUF]; vu_str " + tv + " = {{" + sb + ", 0, -VU_PRINT_BUF - 1}};")
-  else: sl.push("vu_str " + tv + " = " + str_seed_take(&g, e) + ";")
+  else:
+    let seed = str_seed_take(&g, e)
+    if seed == "{{0}}" and e.kids.len >= 2:
+      let sb = tmp(&g)
+      sl.push("uint8_t " + sb + "[VU_BUILD_BUF]; vu_str " + tv + " = {{" + sb + ", 0, -VU_BUILD_BUF - 1}};")
+      stacked = true
+    else: sl.push("vu_str " + tv + " = " + seed + ";")
   for part in e.kids:
     if part.k == "text":
       sl.push("vu_str_cat_bytes(&" + tv + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
@@ -623,6 +632,7 @@ fn str_build_to(var g: G, e: Node, print: Bool) -> CT:
       let fo = fmt_one(&g, x, part)
       sl.push(fmt_cat(tv, fo.code, fo.ty))
   if print: return CT("({{ " + join(sl, " ") + " vu_print_tmp(&" + tv + "); }})", "~void")
+  if stacked: return CT("({{ " + join(sl, " ") + " vu_str_unstack(&" + tv + "); }})", "Str")
   return CT("({{ " + join(sl, " ") + " " + tv + "; }})", "Str")
 
 # a + b + c + ...: the operands of a chain of Str +, left to right, when every one is a Str (else

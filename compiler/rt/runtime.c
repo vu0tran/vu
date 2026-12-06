@@ -1332,11 +1332,13 @@ static void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {
     return d;
 }
 static vu_str vu_str_lit(const char *p, int64_t n) { vu_str s = { (uint8_t *)p, n, 0 }; return s; }
-/* Room for extra more bytes: the common case (an owned buffer with room) inline at every append,
-   the rest (a first allocation, growing, a borrowed or stack buffer, a bad count) in vu_str_grow. */
+/* Room for extra more bytes: the common case (an owned buffer with room, or a stack buffer with room:
+   cap below -1, a buffer of -cap - 1 bytes, as print's) inline at every append, the rest (a first
+   allocation, growing, a borrowed buffer, a bad count) in vu_str_grow. */
 static void vu_str_grow(vu_str *s, int64_t extra);
 static inline void vu_str_reserve(vu_str *s, int64_t extra) {
     if (__builtin_expect(s->cap > 0 && extra >= 0 && s->len <= s->cap - extra, 1)) return;
+    if (s->cap < -1 && extra >= 0 && s->len <= -s->cap - 1 - extra) return;
     vu_str_grow(s, extra);
 }
 static void vu_str_grow(vu_str *s, int64_t extra) {
@@ -1414,6 +1416,21 @@ static inline void vu_str_cat(vu_str *s, const vu_str *t) {
         return;
     }
     vu_str_cat_bytes(s, t->data, t->len);
+}
+/* A string built in a buffer on the stack (str_build_to: "{a},{b}" with several pieces), as a string
+   of its own: one buffer of its final size, instead of one for its first piece that then grows. One
+   that outgrew the stack buffer is on the heap already, and is returned as it is. */
+#define VU_BUILD_BUF 128
+static inline vu_str vu_str_unstack(const vu_str *t) {
+    if (t->cap > 0) return *t;
+    vu_str r = {0};
+    if (t->len == 0) return r;
+    int64_t c = t->len;
+    r.data = vu_salloc(&c);
+    r.cap = c;
+    r.len = t->len;
+    vu_copy_small(r.data, t->data, t->len);
+    return r;
 }
 __attribute__((format(printf, 2, 3))) static void vu_str_catf(vu_str *s, const char *fmt, ...) {
     /* usually one pass into a stack buffer; a second only for long output */
@@ -1968,6 +1985,18 @@ static const uint8_t vu_byte_rank[256] = {
     54, 103, 159, 143, 131, 125, 139, 92, 132, 55, 81, 56, 82, 83, 57, 151,
     146, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72,
 };
+/* memchr, with the first 16 bytes compared at once without a call: the pieces of a split line, the
+   words between spaces, are mostly short, and a call costs more than such a search. */
+static inline const uint8_t *vu_find_byte(const uint8_t *p, uint8_t c, size_t n) {
+    if (n >= 16) {
+        int k = vu_b16_run((vu_b16)(vu_b16_load(p) != vu_b16_splat(c)));
+        if (k < 16) return p + k;
+        return (const uint8_t *)memchr(p + 16, c, n - 16);
+    }
+    for (size_t i = 0; i < n; i++)
+        if (p[i] == c) return p + i;
+    return NULL;
+}
 /* memmem, faster on the needles programs search for: memchr (vectorized in every C library) finds
    each place the needle's rarest byte (by vu_byte_rank) could be, and one comparison checks the
    needle there. Text where those places keep failing, and needles over 32 bytes, go to the C
@@ -1976,7 +2005,7 @@ static const void *vu_memmem(const void *hay, size_t n, const void *nd, size_t m
     const uint8_t *h = (const uint8_t *)hay, *s = (const uint8_t *)nd;
     if (m == 0) return hay;
     if (m > n) return NULL;
-    if (m == 1) return memchr(h, s[0], n);
+    if (m == 1) return vu_find_byte(h, s[0], n);
     if (m > 32) return memmem(hay, n, nd, m);
     size_t j = 0;
     for (size_t i = 1; i < m; i++) if (vu_byte_rank[s[i]] < vu_byte_rank[s[j]]) j = i;
@@ -1984,7 +2013,7 @@ static const void *vu_memmem(const void *hay, size_t n, const void *nd, size_t m
     const uint8_t *p = h + j, *last = h + (n - m) + j;   /* where the rare byte can be */
     size_t misses = 0;
     while (p <= last) {
-        p = (const uint8_t *)memchr(p, rare, (size_t)(last - p) + 1);
+        p = vu_find_byte(p, rare, (size_t)(last - p) + 1);
         if (!p) return NULL;
         const uint8_t *at = p - j;
         if (at[0] == s[0] && memcmp(at, s, m) == 0) return at;
@@ -2123,10 +2152,10 @@ static bool vu_split_next(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
     int64_t j = i;
     const uint8_t *hit = NULL;
     while (j + sep->len <= s->len) {
-        hit = memchr(s->data + j, sep->data[0], (size_t)(s->len - sep->len - j + 1));
+        hit = vu_find_byte(s->data + j, sep->data[0], (size_t)(s->len - sep->len - j + 1));
         if (!hit) break;
         j = hit - s->data;
-        if (memcmp(hit, sep->data, (size_t)sep->len) == 0) break;
+        if (sep->len == 1 || memcmp(hit, sep->data, (size_t)sep->len) == 0) break;
         hit = NULL;
         j++;
     }
@@ -2153,10 +2182,10 @@ static bool vu_split_view(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
     int64_t j = i;
     const uint8_t *hit = NULL;
     while (j + sep->len <= s->len) {
-        hit = memchr(s->data + j, sep->data[0], (size_t)(s->len - sep->len - j + 1));
+        hit = vu_find_byte(s->data + j, sep->data[0], (size_t)(s->len - sep->len - j + 1));
         if (!hit) break;
         j = hit - s->data;
-        if (memcmp(hit, sep->data, (size_t)sep->len) == 0) break;
+        if (sep->len == 1 || memcmp(hit, sep->data, (size_t)sep->len) == 0) break;
         hit = NULL;
         j++;
     }

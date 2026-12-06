@@ -1,0 +1,24 @@
+# attack: one-byte searches compared 16 at a time: split on a byte with pieces of 0 to 40 bytes (the separator at 15, 16, 17 and past them), none, first and last; find, in and count of one byte and of needles whose rare byte is in the first 16 bytes
+# expect: output 861 39 41 11440 0 -1 15 16 17 18 39 1 1 10 -1 29 82
+fn main():
+  var line = ""
+  var pieces = 0
+  var total = 0
+  for n in 0..41:
+    var row = ""
+    for k in 0..n:
+      for j in 0..k: row += "x"
+      row += ","
+    pieces += row.split(",").len
+    for p in row.split(","): total += p.len
+    line += row
+  let parts = line.split(",")
+  var longest = 0
+  for p in parts:
+    if p.len > longest: longest = p.len
+  var s16 = ""
+  for i in 0..40: s16 += "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN"[i..i + 1]
+  let nolf = s16.split("\n")
+  var acc = 0
+  for i in 0..s16.len: acc += s16.find(s16[i..i + 1])
+  print("{pieces} {longest} {nolf[0].len + 1} {acc + total} {s16.find("a")} {s16.find(",")} {s16.find("p")} {s16.find("q")} {s16.find("r")} {s16.find("s")} {s16.find("N")} {1 if "N" in s16 else 0} {s16.count("N")} {s16.find("klm")} {s16.find("klx")} {s16.find("DEF")} {"a,b,,c".split(",").len * 10 + ",,".split(",").len + ",a,".split(",")[1].len * 40 - 1}")
