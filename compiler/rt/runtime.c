@@ -1332,7 +1332,14 @@ static void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {
     return d;
 }
 static vu_str vu_str_lit(const char *p, int64_t n) { vu_str s = { (uint8_t *)p, n, 0 }; return s; }
-static void vu_str_reserve(vu_str *s, int64_t extra) {
+/* Room for extra more bytes: the common case (an owned buffer with room) inline at every append,
+   the rest (a first allocation, growing, a borrowed or stack buffer, a bad count) in vu_str_grow. */
+static void vu_str_grow(vu_str *s, int64_t extra);
+static inline void vu_str_reserve(vu_str *s, int64_t extra) {
+    if (__builtin_expect(s->cap > 0 && extra >= 0 && s->len <= s->cap - extra, 1)) return;
+    vu_str_grow(s, extra);
+}
+static void vu_str_grow(vu_str *s, int64_t extra) {
     if (extra < 0 || s->len > INT64_MAX / 2 - extra) vu_oom();
     int64_t need = s->len + extra;
     /* (cap below -1: a buffer of -cap - 1 bytes that isn't the string's to free, as print's on the stack) */
@@ -1362,23 +1369,20 @@ static void vu_str_reserve_n(vu_str *s, int64_t n, int line) {
     if (n < 0) vu_fail(line, "reserve(%lld): the count can't be negative", (long long)n);
     vu_str_reserve(s, n);
 }
-static void vu_str_cat_bytes(vu_str *s, const uint8_t *p, int64_t n) {
+static inline void vu_str_cat_bytes(vu_str *s, const uint8_t *p, int64_t n) {
     vu_str_reserve(s, n);
     if (n) memcpy(s->data + s->len, p, (size_t)n);
     s->len += n;
 }
 /* s += a + b + ... (append_fused): room for extra more bytes, with the common case (an owned buffer
    with room) inline; then each piece is put with no check of its own. */
-static inline void vu_str_room(vu_str *s, int64_t extra) {
-    if (__builtin_expect(s->cap > 0 && extra >= 0 && s->len <= s->cap - extra, 1)) return;
-    vu_str_reserve(s, extra);
-}
+static inline void vu_str_room(vu_str *s, int64_t extra) { vu_str_reserve(s, extra); }
 static inline void vu_str_put(vu_str *s, const uint8_t *p, int64_t n) {
     if (n) memcpy(s->data + s->len, p, (size_t)n);
     s->len += n;
 }
-static void vu_str_cat(vu_str *s, const vu_str *t) {
-    if (s == t) {  /* s += s: copy the length first, since growing s moves its bytes */
+static inline void vu_str_cat(vu_str *s, const vu_str *t) {
+    if (__builtin_expect(s == t, 0)) {  /* s += s: copy the length first, since growing s moves its bytes */
         int64_t n = s->len;
         vu_str_reserve(s, n);
         memcpy(s->data + n, s->data, (size_t)n);

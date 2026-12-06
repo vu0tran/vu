@@ -1,0 +1,32 @@
+# attack: s += "text" put straight into s (room reserved inline, no temporary): onto a literal never grown, onto "", the empty literal (nothing), onto a struct's field, a list element and a map value, past a let view of s (it keeps the old text), with escapes and a multi-byte character, growing a string across many doublings, and s += s
+# expect: output lit!|-e|ab|f.x|[0]|{a}|abc/abcd|q"\é|200000|xyxy
+type T:
+  name: Str
+
+fn main():
+  var a = "lit"
+  a += "!"
+  var b = ""
+  b += "-"
+  b += ""
+  b += "e"
+  var c = "ab"
+  c += ""
+  var t = T("f")
+  t.name += ".x"
+  var xs = ["", "z"]
+  xs[0] += "[0]"
+  var m: {Str: Str} = {"k": "{{"}
+  m["k"] += "a}}"
+  var s = "ab" + "c"
+  let v = s
+  s += "d"
+  var e = "q"
+  e += "\"\\é"
+  var big = ""
+  for i in 0..100000:
+    big += "ab"
+  var w = "x"
+  w += "y"
+  w += w
+  print(a + "|" + b + "|" + c + "|" + t.name + "|" + xs[0] + "|" + m["k"] + "|" + v + "/" + s + "|" + e + "|{big.len}|" + w)

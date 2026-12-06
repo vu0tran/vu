@@ -7681,6 +7681,12 @@ fn append_fused(var g: G, n: Node, target: Str) -> Bool:
       k -= 1
     emit(&g, rc + ";")
     return true
+  if rhs.k == "str" and all_text(rhs):
+    # (s += "text": put with its length known to the C compiler, no temporary string)
+    let text = text_of(rhs)
+    if text.len == 0: return true
+    emit(&g, "{{ vu_str_room(&" + target + ", {text.len}); vu_str_put(&" + target + ", (const uint8_t *)" + cstr(text) + ", {text.len}); }}")
+    return true
   if rhs.k == "str" and not all_text(rhs):
     var sl: [Str] = []
     for part in rhs.kids:
