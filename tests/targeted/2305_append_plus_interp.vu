@@ -1,0 +1,29 @@
+# attack: s += a + "{x}" put piece by piece into s: list elements, negative numbers, non-ASCII text, a piece that reads s's sibling after it changed through &, a target that outgrows its buffer many times
+# expect: output a#0,bb#1,ccc#2,a#3,bb#4, T<-4>a0<5>bb17<14>ccc34 é0üccc1übb2üa wzz:3:zz! 498 yyyy39000117
+fn f(var s: Str) -> Int:
+  s += "!"
+  return s.len
+
+fn ys(n: Int) -> Str:
+  var r = ""
+  for _ in 0..n: r += "y"
+  return r
+
+fn main():
+  let names = ["a", "bb", "ccc"]
+  var s = ""
+  for i in 0..5:
+    s += names[i % 3] + "#{i}" + ","
+  var t = "T"
+  for i in 0..3:
+    t += "<" + "{i * 9 - 4}>" + names[i] + "{i * 17}"
+  var u = "é"
+  for i in 0..3:
+    u += "{i}ü" + names[2 - i]
+  var w = "w"
+  var z = "zz"
+  w += z + ":{f(&z)}:" + z
+  var big = ""
+  for i in 0..40:
+    big += names[i % 3] + ys(i % 7) + "{i * 1000003}"
+  print(s + " " + t + " " + u + " " + w + " {big.len} " + big[big.len - 12..big.len])

@@ -1,0 +1,31 @@
+# attack: a Str + an interpolation (either side, inside chains, with format specs, calls with side effects in both, UTF-8, a result past the 128-byte stack buffer, an empty literal in the chain) built as one interpolation: the same text and the same order of evaluation
+# expect: output ann#0|<0>ann|ann bob 0|ann-0.00-0-0000|L0[M0]R0|éannü0|154|xx0|ann0;bob#1|<1>bob|bob cy 1|bob-1.50-ff-0001|L1[M1]R1|ébobü1|154|xx1|bob1;cy#2|<2>cy|cy ann 0|cy-3.00-1fe-0002|L2[M2]R2|écyü2|153|xx2|cy2 L0,M0,R0,L1,M1,R1,L2,M2,R2
+fn tag(var log: [Str], s: Str) -> Str:
+  log.push(s)
+  return s + ""
+
+fn main():
+  var log: [Str] = []
+  var out: [Str] = []
+  let names = ["ann", "bob", "cy"]
+  var xs = ""
+  for k in 0..150: xs += "x"
+  for i in 0..3:
+    let a = names[i] + "#{i}"
+    let b = "<{i}>" + names[i]
+    let c = names[i] + " " + names[(i + 1) % 3] + " {i % 2}"
+    let d = names[i] + "-{float(i) * 1.5:.2}-" + "{i * 255:x}" + "-{i:04}"
+    let e = tag(&log, "L{i}") + "[{tag(&log, "M{i}")}]" + tag(&log, "R{i}")
+    let f = "é" + names[i] + "ü{i}"
+    let g = names[i] + xs + "{i}"
+    let h = names[i] + "" + "{i}"
+    out.push(a + "|" + b + "|" + c + "|" + d + "|" + e + "|" + f + "|{g.len}|" + g[g.len - 3..g.len] + "|" + h)
+  var s = ""
+  for j in 0..out.len:
+    if j > 0: s += ";"
+    s += out[j]
+  var l = ""
+  for j in 0..log.len:
+    if j > 0: l += ","
+    l += log[j]
+  print(s + " " + l)

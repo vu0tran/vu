@@ -683,9 +683,36 @@ fn str_seed_take(var g: G, e: Node) -> Str:
   g.str_seed_used = true
   return s
 
+# a + "...{x}..." (and a chain of + with such pieces in it): one interpolation of all the pieces, built
+# once (on the stack, copied out at its size, as any interpolation) instead of the interpolation made as
+# a string of its own and then copied into the sum (hof's labels: orders[i].customer + "#{id}"). The
+# pieces are read in the same order. A node of kind "" when there's nothing to fold: no piece is an
+# interpolation, or the operands aren't all Strs (the + reports that). It has e's id, so a let's spare
+# buffer (str_seed) still goes to it.
+fn str_fold(var g: G, e: Node) -> Node:
+  var none = synth_node(&g, "", e.line)
+  let ops = str_chain(&g, e)
+  var any = false
+  for x in ops:
+    if x.k == "str" and not all_text(x): any = true
+  if not any: return none
+  var s = synth_node(&g, "str", e.line)
+  s.id = e.id
+  for x in ops:
+    if x.k == "str":
+      for part in x.kids: s.kids.push(copy_node(part))
+    else:
+      var part = synth_node(&g, "part", x.line)
+      part.kids.push(copy_node(x))
+      s.kids.push(part)
+  return s
+
 # Str + Str (a new string) and string comparisons, without taking ownership of either side.
 fn str_op(var g: G, e: Node) -> CT:
   let seeded = g.str_seed != "" and e.id == g.str_seed_id
+  if e.op == "+":
+    let f = str_fold(&g, e)
+    if f.k == "str": return str_build_to(&g, f, false)
   if e.op == "+" and (seeded or (e.kids[0].k == e.k and e.kids[0].op == "+")):
     # a chain: one new string, its length reserved once, instead of a string for every +
     let ops = str_chain(&g, e)

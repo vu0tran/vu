@@ -8538,3 +8538,36 @@ run_quick on par_, task, spawn, box, drop, chan, autopar, pipe, node and parmap 
 closure, lambda, lit, drop, env, box, enum, list_, map_, sort and memo (321 passed); run_mt.sh (2
 rounds, TSan and optimized): 80 passed, 754_http_ssrf doesn't build here (no OpenSSL headers on this
 machine, before the change too). The full gate was not run, and the memory tests weren't run on Linux.
+
+## Str + interpolation built in one buffer (bench/workloads)
+
+hof's profile showed that `"n" + "{i}"`-style sums cost more than the interpolation alone: a `+` chain
+with an interpolated operand built each interpolation into its own string (a stack buffer copied
+out with `vu_str_unstack`) and then concatenated the pieces. Now a `+` chain of Str values where
+any operand is an interpolation with code in it becomes one interpolation (`a + "#{i}" + ","` is
+built like `"{a}#{i},"`): one buffer, the spare seed a loop reuses, no intermediate strings. And
+`s += a + "{x}"` puts the pieces into `s` one by one, as `s += "{a}{x}"` already did. Chains of plain
+text keep the old path.
+
+One behaviour changed, to what the spec says: the old `+` built the interpolation before reading the
+variable on its left, so `a + "{f(&a)}"`, where `f` appends `!` to `a` and
+returns its length, gave `ab!3`; now operands are read in the order written, `ab3`, as
+interpolation and function arguments already were.
+
+Measured against the previous commit (instructions retired, median of 3, every output's md5 the
+same): hof 4.31 → 3.74 G (-13%), sortrecs 2.97 → 2.86 G (-3.6%), calc, lru and wordfreq the same.
+Against 422d9d7c, after both changes: calc 5.15 → 4.59, hof 4.25 → 3.74, sortrecs 2.96 → 2.86,
+lru 4.00 → 4.00, wordfreq 2.61 → 2.60 G. The benchmark suite is unchanged (vuc check 2.09 G, vuc building C 2.42 G; vlint and json measured
+alternately with the previous build, 5 and 3 runs each: 2.35 and 3.08 G for both).
+
+Attack rounds:
+
+1. Folded `+` where pieces borrow or change: a variable changed through `&` by a later piece, a let
+   in a loop taking the spare buffer, values kept in a list past the loop, a slice view, a map value,
+   a variable assigned its own sum and then `"{d.len}" + d + d`, long strings past the stack buffer
+   (2303, 2304, values from Python). Found the evaluation order above (`ab!3`, the old compiler).
+2. `s += a + "{x}"`: list elements, negative numbers, non-ASCII text, a `&` change in the middle of
+   the chain, a target that outgrows its buffer many times (2305). Nothing found.
+3. Every output test in tests/targeted whose source adds a Str and an interpolation (169), run with
+   `vu run` and compared: all pass. run_quick on str, interp, concat, fmt, spare, chain, format, text,
+   plus, last, move, own_, lend and append: 268 passed. The full gate was not run.
