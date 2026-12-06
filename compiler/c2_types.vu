@@ -144,6 +144,10 @@ type Rest:
   idx: Int
   last: {Str: Int}
   cur: {Str: Int}   # how many times the current statement mentions each name
+  # the names last and cur follow: those that can be in the block's scope (declared there before it
+  # or by one of its statements), and the compiler's own ($t1: a hoisted '?'); any other name is never
+  # moved (str_last_use), so it isn't counted
+  want: {Str: Bool} = {}
 
 # with_borrow, split in two: begin generates the expression, the caller builds its code from b.code,
 # end wraps it (evaluating a place with side effects once, or freeing a temporary afterwards).
@@ -2104,7 +2108,7 @@ fn str_last_use(g: G, v: Int) -> Bool:
   let name = g.vars[v].name
   if g.scopes[g.scopes.len - 1].vars.get(name, -1) != v: return false
   let r = g.rest[g.rest.len - 1]
-  if r.last.get(name, -1) > r.idx: return false
+  if not (name in r.want or name.startswith("$")) or r.last.get(name, -1) > r.idx: return false
   return r.cur.get(name, 0) <= 1
 
 # Whether moving place p (a Str) would copy it: it's part of something, borrowed, frozen, or a local
