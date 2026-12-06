@@ -9821,7 +9821,7 @@ list. Merged (compiler/rt/runtime.c, the `#if VU_PAR && !_OPENMP` part only), th
   idle, times one chunk and goes on the list only if the chunks left at that rate are worth
   `VU_NEST_WAKE` (50 us); a loop too short to share is timed again after 1, 2, 4... chunks, so it
   costs a handful of clock reads. Without the timing, nine callers each running 300 outer loops of 3
-  passes with an inner loop of 20 one-line passes (2672) published thousands of tiny loops: 0.26 G
+  passes with an inner loop of 20 one-line passes (2672) published thousands of tiny loops: 0.22-0.26 G
   against 0.15 G with it. The publisher takes the job off the list once no chunk is left and waits
   for its helpers; helpers never wait on what they help (a thread waits only on jobs it started, and
   those started after any job it is helping), so nests of any depth end.
