@@ -1557,7 +1557,28 @@ static inline uint64_t vu_str_head8(const vu_str *s, int64_t n) {
     v = __builtin_bswap64(v);
     return n >= 8 ? v : v & ~(UINT64_MAX >> (8 * n));
 }
-/* Short strings (up to 8 bytes, in buffers of 8 or more) compare as one number each, without memcmp. */
+/* s == "text": n and the bytes at q are constants, so once inlined this is the length test and one or
+   two loads of s compared with numbers the C compiler works out (memcmp for literals over 16 bytes). */
+static inline __attribute__((always_inline)) bool vu_str_eq_lit(const vu_str *a, const char *lit, int64_t n) {
+    if (a->len != n) return false;
+    const uint8_t *p = a->data, *q = (const uint8_t *)lit;
+    if (n == 0) return true;
+    if (n > 16) return memcmp(p, q, (size_t)n) == 0;
+    if (n >= 8) {
+        uint64_t x0, y0, x1, y1;
+        memcpy(&x0, p, 8); memcpy(&y0, q, 8); memcpy(&x1, p + n - 8, 8); memcpy(&y1, q + n - 8, 8);
+        return ((x0 ^ y0) | (x1 ^ y1)) == 0;
+    }
+    if (n >= 4) {
+        uint32_t x0, y0, x1, y1;
+        memcpy(&x0, p, 4); memcpy(&y0, q, 4); memcpy(&x1, p + n - 4, 4); memcpy(&y1, q + n - 4, 4);
+        return ((x0 ^ y0) | (x1 ^ y1)) == 0;
+    }
+    if (n == 1) return p[0] == q[0];
+    uint16_t x, y;
+    memcpy(&x, p + n - 2, 2); memcpy(&y, q + n - 2, 2);
+    return p[0] == q[0] && x == y;
+}
 /* Strings up to 16 bytes compare with two overlapping loads each, without memcmp. */
 static inline bool vu_str_eq(const vu_str *a, const vu_str *b) {
     int64_t n = a->len;

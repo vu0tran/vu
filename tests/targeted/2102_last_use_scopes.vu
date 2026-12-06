@@ -1,0 +1,40 @@
+# attack: a Str's last use in a block nested in its scope, copied into an inner let, in a loop, and through a hoisted '?' (moved or copied correctly)
+# expect: output abc abc|xyz|q q q|abcd ab|hi7 i7|ok ok
+fn parse(s: Str) -> Int throws:
+  if s == "": fail "empty"
+  return s.len + 5
+
+fn take(own s: Str) -> Str:
+  return s + ""
+
+fn both(s: Str) -> Str throws:
+  let n = parse(s)?
+  let t = s
+  return "{t}{n}"
+
+fn main():
+  var out: [Str] = []
+  let a = "a" + "bc"
+  var b = ""
+  if a.len > 0:
+    b = take(a)
+  out.push("{a} {b}")
+  let c = "x" + "yz"
+  if true:
+    let c2 = c + ""
+    out.push(c2)
+  var q = "q" + ""
+  var acc: [Str] = []
+  for i in 0..3:
+    acc.push(q)
+  out.push(" ".join(acc))
+  let d = "ab" + "cd"
+  var e = ""
+  while e.len < 2:
+    e = d[0..2]
+  out.push("{d} {e}")
+  out.push((both("hi") else "?") + " " + (both("hi") else "?")[1..3])
+  let f = "o" + "k"
+  let g = f
+  out.push("{g} " + take(g))
+  print("|".join(out))

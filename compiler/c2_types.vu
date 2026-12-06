@@ -144,6 +144,10 @@ type Rest:
   idx: Int
   last: {Str: Int}
   cur: {Str: Int}   # how many times the current statement mentions each name
+  # the names last and cur follow: those that can be in the block's scope (declared there before it
+  # or by one of its statements), and the compiler's own ($t1: a hoisted '?'); any other name is never
+  # moved (str_last_use), so it isn't counted
+  want: {Str: Bool} = {}
 
 # with_borrow, split in two: begin generates the expression, the caller builds its code from b.code,
 # end wraps it (evaluating a place with side effects once, or freeing a temporary afterwards).
@@ -180,6 +184,7 @@ type G:
   nl_on: Bool = true
   pads: [Str] = []      # emit's indents, by depth
   c_off: Bool = false   # vu check: the C is thrown away, so emit leaves out indents and #line lines
+  lean: Bool = false    # vu check and debug builds: no analyses only optimizations read (build, compile_source)
   fj_on: Bool = false   # recursive calls on a tree's two links may run at once (fj_find; optimized builds)
   fj_first: {Int: Str} = {}    # the first statement of a fork-join site (fj_find) -> "C type of the node pointer|trampoline"
   fj_main: Bool = false   # making a function in build's own pass (fj_find looks only then)
@@ -2133,7 +2138,7 @@ fn str_last_use(g: G, v: Int) -> Bool:
   let name = g.vars[v].name
   if g.scopes[g.scopes.len - 1].vars.get(name, -1) != v: return false
   let r = g.rest[g.rest.len - 1]
-  if r.last.get(name, -1) > r.idx: return false
+  if not (name in r.want or name.startswith("$")) or r.last.get(name, -1) > r.idx: return false
   return r.cur.get(name, 0) <= 1
 
 # Whether moving place p (a Str) would copy it: it's part of something, borrowed, frozen, or a local
