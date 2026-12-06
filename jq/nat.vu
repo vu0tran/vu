@@ -2541,6 +2541,23 @@ fn fed_lines(var it: It) -> Int:
     if f != it.lc_file:
       it.lc_file = f
       it.lc_lines = 0
+    # (the whole lines of this file that start before c, each ending within its piece, in one loop:
+    # each counts as the piece-by-piece loop below would count it)
+    var p = it.lc_end
+    var nl = 0
+    let stop = min(c, fend)
+    while p < stop:
+      let pl = min(p + 4095, fend)
+      var q = p
+      while q < pl and it.st.b[q] != '\n': q += 1
+      if q >= pl: break
+      nl += 1
+      p = q + 1
+    it.lc_end = p
+    it.lc_lines += nl
+    if p >= c: break
+    # (at the end of a file another follows: it's found again from the top)
+    if p >= fend and f + 1 < it.istarts.len: continue
     let start = it.lc_end
     var lim = start + 4095
     if lim > fend: lim = fend
