@@ -8991,8 +8991,8 @@ Attack rounds:
 Every new test passed tests/try.sh (ASan, UBSan, LSan, the C audited) and ThreadSanitizer builds
 (`CC=clang ./vu build --tsan`, 3 runs each with OMP_NUM_THREADS 2 and 4, exit code and output
 checked: 2600-2608, 2610, 2611). 2609 and the old 1183 (stack overflows) time out under TSan on
-macOS with the old compiler too, so they weren't TSan-checked. tests/run_quick.sh par task chan:
-231 passed. tests/run_lib.sh (loops in a library from 8 threads, and after fork): 16 passed.
+macOS with the old compiler too, so they weren't TSan-checked. tests/run_quick.sh par task chan
+_fj_ autopar parmap unordered parred, after the last change: 263 passed. tests/run_lib.sh (loops in a library from 8 threads, and after fork): 16 passed.
 
 Not checked: the full gate (not run for this batch: another gate was running on the machine);
 Linux, arm64 and OpenMP builds (the `#if VU_PAR && !_OPENMP` path is the only one changed); the
