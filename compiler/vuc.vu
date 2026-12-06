@@ -980,6 +980,7 @@ fn parse_const(var p: Parser) -> Node:
   let ln = take_line(&p)
   var n = new_node(&p, "const", ln)
   n.name = expect_v(&p, "name", "", "")
+  if accept_op(&p, ":"): n.ty = parse_type(&p)   # (const WORDS: [Str] = [...])
   expect(&p, "op", "=", "")
   let e = parse_expr(&p)
   n.kids.push(e)
@@ -4082,6 +4083,11 @@ type G:
   field_rng: {Str: [Int]} = {} # "Type.field" -> [lo, hi]: every value an Int field ever holds (field_ranges, c5_build.vu)
   fn_lets: {Str: Node} = {}    # and its lets (declared once): name -> the value
   str_consts: {Str: Node} = {} # const NAME = "text": the literal it stands for, inlined where it's used
+  agg_consts: {Str: Str} = {}  # const NAME = [...] / {...} / Struct(...): its type (a read-only variable of kind const in each function that names it)
+  agg_nodes: {Str: Node} = {}  # (its expression, with the aggregate consts it names written out: what another const's expression gets)
+  agg_lines: {Str: Int} = {}   # (its line)
+  const_decls: [Str] = []      # their C globals
+  const_init: [Str] = []       # the C that builds the aggregate consts, once, before main runs (vu_consts_init)
   # vu check --checks: the checks left on every pass of each loop (rep_check, in c4_stmt.vu)
   rep_on: Bool = false
   rep_mute: Int = 0         # generating a copy that runs only as a fallback: not reported
@@ -5585,18 +5591,31 @@ fn declare(var g: G, v: Int):
   let name = g.vars[v].name
   if name != "_":
     let prev = lookup(g, name)
-    if prev >= 0: err(g, g.vars[v].line, "'" + name + "' is already defined on line {lnum(g.vars[prev].line)}; use a different name")
+    if prev >= 0 and g.vars[prev].kind != "const": err(g, g.vars[v].line, "'" + name + "' is already defined on line {lnum(g.vars[prev].line)}; use a different name")
     # A local may shadow a function, a constant or a built-in (let text = ..., let max = ...); types
     # and variants stay reserved, since a bare variant name is also a value.
     let tkey = g.prefix + name
     if tkey in g.structs or tkey in g.enums or tkey in g.variants or tkey in g.gtype_nodes: err(g, g.vars[v].line, "'" + name + "' is already defined at top level (line {lnum(g.top[tkey])})")
-  if g.index_on and name != "_" and g.vars[v].line >> 24 == 0 and not name.startswith("$"):
+  if g.index_on and name != "_" and g.vars[v].line >> 24 == 0 and not name.startswith("$") and g.vars[v].kind != "const":
     g.index.push(IndexEntry("var", name + "", "", "", lnum(g.vars[v].line), 0, tn(g.vars[v].ty), "", []))
   var key = name + ""
   if name == "_": key = g.vars[v].cname + ""
   let si = g.scopes.len - 1
   g.scopes[si].vars[key] = v
   g.scopes[si].order.push(v)
+
+# The aggregate consts a function's or closure's body names, as read-only variables of kind const (a
+# local may shadow one): C_NAME points at the value, built before main runs (agg_const).
+fn declare_consts(var g: G, body: Node):
+  if g.agg_consts.len == 0: return
+  var ns: {Str: Bool} = {}
+  collect_names(body, &ns)
+  var names: [Str] = []
+  for n, t in g.agg_consts:
+    if n in ns: names.push(n + "")
+  for n in names:
+    let v = new_var(&g, n, g.agg_consts[n] + "", "C_" + n, "const", false, true, g.agg_lines[n])
+    declare(&g, v)
 
 fn push_scope(var g: G, loop: Bool):
   g.scopes.push(Scope({}, [], loop, [], [], [], []))
@@ -5829,6 +5848,7 @@ fn write_check(var g: G, p: Place, line: Int, whole_ok: Bool):
     elif kind == "view": err(g, line, "'" + name + "' is a read-only view into another value (a `let` of a field or element); modify that value directly once this block ends")
     elif kind == "loop": err(g, line, "loop counter '" + name + "' can't be modified")
     elif kind == "capture": err(g, line, "'" + name + "' is captured by this closure, which can only read it; to change state, return the new value, or pass it to a function with a 'var' parameter")
+    elif kind == "const": err(g, line, "'" + name + "' is a const, which can't be changed (every function, on any thread, may be reading it); build a new value from it instead")
     else: err(g, line, "'" + name + "' can't be modified; declare it with 'var' instead of 'let'")
   let nf = g.vars[v].frozen.len
   if nf > 0:
@@ -5870,6 +5890,8 @@ fn move_place(var g: G, p: Place, line: Int) -> Str:
     err(g, line, "can't move '" + g.vars[v].name + "': it's a read-only view into another value (a `let` of a field or element); pass that value itself, or build a new one")
   if g.vars[v].kind == "param":
     err(g, line, "can't move '" + g.vars[v].name + "': this function only borrows it. Declare the parameter 'own " + g.vars[v].name + ": " + tn(g.vars[v].ty) + "' to take ownership, or return or store a new value instead")
+  if g.vars[v].kind == "const":
+    err(g, line, "can't move const '" + g.vars[v].name + "': it stays where it is, for every function to read. Pass it where it's only read, or build a new value from it")
   if g.vars[v].kind == "capture":
     err(g, line, "can't move '" + g.vars[v].name + "' out of this closure: it can be called again, so what it captured stays in it. Build a new value instead")
   if g.vars[v].kind != "local":
@@ -7991,7 +8013,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   var caps: [Int] = []
   for nm in sorted(names):
     let ov = lookup(g, nm)
-    if ov >= 0: caps.push(ov)
+    if ov >= 0 and g.vars[ov].kind != "const": caps.push(ov)
   # generate the body as a function of its own
   var s_lines: [Str] = []
   swap(&s_lines, &g.lines)
@@ -8022,6 +8044,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   let s_ffi = g.ffi_ck
   g.ffi_ck = 0
   push_scope(&g, false)
+  declare_consts(&g, e.kids[1])
   for i in 0..caps.len:
     let cname = g.vars[caps[i]].name + ""
     let cty = g.vars[caps[i]].ty + ""
@@ -23132,6 +23155,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   else: jview_scan(&g, node, params)
   g.scopes = []
   push_scope(&g, false)
+  declare_consts(&g, node.kids[1])
   if not g.lean:
     elem_facts(&g, node.kids[1])
     g.hc_names = hc_names_of(node.kids[1])
@@ -23223,6 +23247,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   var dname = name + ""
   if g.cur_kbase != "": dname = g.cur_kbase + ""
   emit(&g, "VU_ENTER(" + cstr(disp(dname)) + ");")
+  if g.main_fn and g.const_decls.len > 0: emit(&g, "vu_consts_init();")
   for pa in params:
     if not pa.is_own and not pa.is_var: hc_decl(&g, lookup(g, pa.name))
   if not g.lean: tree_sum_unchecked(&g, node, name)
@@ -23856,14 +23881,25 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
     if items[i].k == "const": visit_const(&g, items, i, by_name, &state, &order)
   for oi in order:
     let it = items[oi]
-    if str_const_expr(g, it.kids[0]):
+    var cty = ""
+    if it.ty != "": cty = resolve(&g, it.ty, it.line)
+    if (cty == "" or cty == "Str") and str_const_expr(g, it.kids[0]):
       # text: each use is the literal itself (so it's also text written into the program, for const parameters)
       g.consts[it.name] = "Str"
       g.str_consts[it.name] = copy_node(it.kids[0])
       continue
     if it.kids[0].k == "str": err(g, it.line, "a const string can't interpolate: its text is fixed when the program is written ({{{{ for a literal brace)")
-    if has_call(it.kids[0]): err(g, it.line, "a const must be a number, true/false, text (a string literal, or literals and other text consts joined with +), or arithmetic on other consts")
-    let c = value(&g, it.kids[0], "")
+    if agg_const_expr(g, it.kids[0]) or (cty != "" and agg_kind(g, cty)):
+      agg_const(&g, it, cty)
+      continue
+    if g.agg_consts.len > 0:
+      var ns: {Str: Bool} = {}
+      collect_names(it.kids[0], &ns)
+      for n, t in g.agg_consts:
+        if n in ns: err(g, it.line, "const '" + disp(it.name) + "' reads const '" + disp(n) + "', a " + tn(t) + ": another const can hold it whole (const B = [" + disp(n) + "]) but can't read its parts or length; compute it in a function instead")
+    if has_call(it.kids[0]): err(g, it.line, "a const must be a number, true/false, text (a string literal, or literals and other text consts joined with +), arithmetic on other consts, or a list, map, struct or variant built from those")
+    let c = value(&g, it.kids[0], cty)
+    if cty != "" and c.ty != cty: err(g, it.line, "const '" + disp(it.name) + "' is declared " + tn(cty) + ", but its value is " + tn(c.ty))
     g.consts[it.name] = c.ty + ""
     let ce = it.kids[0]
     if c.ty == "Int" and ce.k == "int" and not ce.big: g.const_ival[it.name] = ce.ival
@@ -23881,6 +23917,11 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
         dsn.push(sn + "")
         dfn.push(f.name + "")
         dty.push(f.ty + "")
+  # (an aggregate const in a default is written out: each construction builds its own copy)
+  if g.agg_nodes.len > 0:
+    for i in 0..dsn.len:
+      let key = dsn[i] + "." + dfn[i]
+      g.fdefs[key] = agg_expand(g, g.fdefs[key])
   # (a default that builds a struct whose defaults build it again would never end)
   var deps: {Str: [Str]} = {}
   for i in 0..dsn.len:
@@ -23909,6 +23950,163 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
     let _c = value(&g, d, dty[i])
     swap(&saved, &g.lines)
   return out
+
+# ---- aggregate consts: const PRIMES = [2, 3, 5], const KW = {"if": 1}, const ORIGIN = Point(x: 0, y: 0)
+# Deeply read-only values that every function (on any thread) reads without passing them. Each is a C
+# global built once before main runs (vu_consts_init), or, for a list of numbers or text literals,
+# static data: the elements in a read-only array and a list header whose capacity is 0, as a view's,
+# so nothing ever frees or grows it. Neither is ever freed: a task may still read one as the program
+# ends, and LeakSanitizer counts what a global reaches as reachable. In a function each is a variable
+# of kind const (declare_consts): read like a borrowed parameter, never changed, moved or dropped.
+
+# Whether a const's expression builds a list, map, struct or variant with values (or names such a const).
+fn agg_const_expr(g: G, e: Node) -> Bool:
+  if e.k == "list" or e.k == "map": return true
+  if e.k == "name": return e.name in g.agg_consts
+  if e.k == "bin": return agg_const_expr(g, e.kids[0]) or agg_const_expr(g, e.kids[1])   # ([1] + [2], [0] * 256)
+  if e.k == "call" and e.kids[0].k == "name" and (e.kids[0].name in g.structs or e.kids[0].name in g.variants or e.kids[0].name in g.gtype_nodes): return true
+  return false
+
+fn agg_kind(g: G, t: Str) -> Bool:
+  let k = tkind(g, t)
+  return k == "list" or k == "map" or k == "struct" or k == "enum"
+
+# Why a const can't hold a value of type t ("" if it can): only plain data, all of it read-only.
+fn const_type_bad(g: G, t: Str, var seen: {Str: Bool}) -> Str:
+  if t in seen: return ""
+  seen[t] = true
+  let k = tkind(g, t)
+  if is_scalar(t) or k == "str" or t == "Int32": return ""
+  if k == "opt" or k == "list": return const_type_bad(g, inner_of(t), &seen)
+  if k == "map":
+    let kb = const_type_bad(g, map_key(t), &seen)
+    if kb != "": return kb
+    return const_type_bad(g, map_val(t), &seen)
+  if k == "struct":
+    for f in g.structs[t].fields:
+      let fb = const_type_bad(g, f.ty, &seen)
+      if fb != "": return fb
+    return ""
+  if k == "enum":
+    for va in g.enums[t].variants:
+      for f in va.fields:
+        let fb = const_type_bad(g, f.ty, &seen)
+        if fb != "": return fb
+    return ""
+  return tn(t)
+
+# The const's expression with each aggregate const it names written out (a copy of its expression),
+# so const B = [A, A] builds its own copies of A.
+fn agg_expand(g: G, e: Node) -> Node:
+  if e.k == "name" and e.name in g.agg_nodes: return copy_node(g.agg_nodes[e.name])
+  var r = copy_node(e)
+  for i in 0..r.kids.len: r.kids[i] = agg_expand(g, e.kids[i])
+  return r
+
+# The first part of a const's expression that isn't a constant (nil if all of it is).
+fn agg_bad(g: G, e: Node) -> Node?:
+  let k = e.k
+  if k == "int" or k == "float" or k == "char" or k == "bool" or k == "nil": return nil
+  if k == "str":
+    if all_text(e): return nil
+    return copy_node(e)
+  if k == "name":
+    if e.name in g.consts or e.name in g.variants: return nil
+    return copy_node(e)
+  if k == "un" or k == "bin" or k == "list" or k == "pair" or k == "map":
+    for x in e.kids:
+      let b = agg_bad(g, x)
+      if b != nil: return b
+    return nil
+  if k == "call" and e.kids[0].k == "name" and (e.kids[0].name in g.structs or e.kids[0].name in g.variants or e.kids[0].name in g.gtype_nodes):
+    for i in 1..e.kids.len:
+      let a = e.kids[i]
+      if a.kids.len == 0: return copy_node(a)
+      let b = agg_bad(g, a.kids[0])
+      if b != nil: return b
+    return nil
+  return copy_node(e)
+
+# A list element C can write as static data: a number, Byte, Bool or text literal, or an Int const
+# written as a literal.
+fn static_elem(g: G, e: Node) -> Bool:
+  let k = e.k
+  if k == "int": return not e.big
+  if k == "float" or k == "char" or k == "bool": return true
+  if k == "un" and e.op == "-": return e.kids[0].k == "int" or e.kids[0].k == "float"
+  if k == "str": return all_text(e)
+  return false
+
+fn agg_const(var g: G, it: Node, cty: Str):
+  let name = it.name + ""
+  let e = agg_expand(g, it.kids[0])
+  let bad = agg_bad(g, e)
+  if bad != nil:
+    let b = bad else copy_node(e)
+    var what = "an expression that isn't a constant"
+    if b.k == "call": what = "a call"
+    elif b.k == "index" or b.k == "slice": what = "an index or slice"
+    elif b.k == "field": what = "a field or method"
+    elif b.k == "name": what = "'" + disp(b.name) + "'"
+    elif b.k == "str": what = "a string that interpolates"
+    elif b.k == "lambda": what = "a closure"
+    err(g, it.line, "const '" + disp(name) + "' must be built from constants (literals, other consts, lists, maps, and structs or variants of those), but it uses " + what + "; compute it in a function instead")
+  # (a default it leaves out may name an aggregate const made before it: written out, as in gen_consts)
+  var dkeys: [Str] = []
+  for k, d in g.fdefs: dkeys.push(k + "")
+  for k in dkeys: g.fdefs[k] = agg_expand(g, g.fdefs[k])
+  var lines: [Str] = []
+  swap(&lines, &g.lines)
+  let c = value(&g, e, cty)
+  swap(&lines, &g.lines)
+  if cty != "" and c.ty != cty: err(g, it.line, "const '" + disp(name) + "' is declared " + tn(cty) + ", but its value is " + tn(c.ty))
+  if not agg_kind(g, c.ty): err(g, it.line, "const '" + disp(name) + "' is " + tn(c.ty) + "; a const is a number, true/false, text, or a list, map, struct or variant")
+  var seen: {Str: Bool} = {}
+  let why = const_type_bad(g, c.ty, &seen)
+  if why != "": err(g, it.line, "const '" + disp(name) + "' can't hold " + tn(c.ty) + ": a const is plain data that every thread reads, and a " + why + " isn't")
+  let t = c.ty + ""
+  g.agg_consts[name] = t
+  g.agg_nodes[name] = copy_node(e)
+  g.agg_lines[name] = it.line
+  let tc = ct(g, t)
+  if g.const_decls.len == 0: g.const_decls.push("#define VU_CONSTS 1")
+  var stat = tkind(g, t) == "list" and e.k == "list"
+  if stat:
+    let et = inner_of(t)
+    stat = is_scalar(et) or et == "Str"
+    for x in e.kids:
+      if not static_elem(g, x): stat = false
+  if stat:
+    let et = inner_of(t)
+    let ec = ct(g, et)
+    var elems: [Str] = []
+    for x in e.kids:
+      if et == "Str":
+        let text = text_of(x)
+        elems.push("{{(uint8_t *)" + cstr(text) + ", {text.len}, 0}}")
+      else:
+        var ls: [Str] = []
+        swap(&ls, &g.lines)
+        # (-5 is checked arithmetic in an expression; here, a negative literal)
+        if x.k == "un":
+          let nc = value(&g, x.kids[0], et)
+          elems.push("(-" + nc.code + ")")
+        else:
+          let xc = value(&g, x, et)
+          elems.push(xc.code)
+        swap(&ls, &g.lines)
+    if elems.len == 0:
+      g.const_decls.push("VU_G " + tc + " VC_" + name + ";")
+    else:
+      g.const_decls.push("VU_G " + ec + " const VCd_" + name + "[{elems.len}] VU_GI({{" + join(elems, ", ") + "}});")
+      g.const_decls.push("VU_G " + tc + " VC_" + name + " VU_GI({{(" + ec + " *)VCd_" + name + ", {elems.len}, 0}});")
+  else:
+    g.const_decls.push("VU_G " + tc + " VC_" + name + ";")
+    g.const_init.push("    {{")
+    for l in lines: g.const_init.push("    " + l)
+    g.const_init.push("        VC_" + name + " = " + c.code + ";")
+    g.const_init.push("    }}")
+  g.const_decls.push("VU_G " + tc + " *const C_" + name + " VU_GI(&VC_" + name + ");")
 
 # The structs a default builds (calls of a struct's name, at any depth).
 fn default_builds(g: G, e: Node, var out: [Str]):
@@ -23954,9 +24152,16 @@ fn str_const_expr(g: G, e: Node) -> Bool:
   if e.k == "name": return e.name in g.str_consts
   return false
 
-fn const_refs(e: Node, consts: {Str: Int}, var out: [Int]):
+# (and those the defaults of the structs it builds use: const C = Opts() with tags: [Str] = LETTERS)
+fn const_refs(g: G, e: Node, consts: {Str: Int}, var out: [Int], var built: {Str: Bool}):
   if e.k == "name" and e.name in consts: out.push(consts[e.name])
-  for k in e.kids: const_refs(k, consts, &out)
+  if e.k == "call" and e.kids[0].k == "name" and e.kids[0].name in g.structs and not (e.kids[0].name in built):
+    let sn = e.kids[0].name + ""
+    built[sn] = true
+    for f in g.structs[sn].fields:
+      let key = sn + "." + f.name
+      if key in g.fdefs: const_refs(g, g.fdefs[key], consts, &out, &built)
+  for k in e.kids: const_refs(g, k, consts, &out, &built)
 
 # A constant comes after the constants it uses, wherever (and in whichever module) they are.
 fn visit_const(var g: G, items: [Node], idx: Int, consts: {Str: Int}, var state: {Int: Int}, var order: [Int]):
@@ -23965,7 +24170,8 @@ fn visit_const(var g: G, items: [Node], idx: Int, consts: {Str: Int}, var state:
   if st == 1: err(g, items[idx].line, "constant '" + disp(items[idx].name) + "' depends on itself")
   state[idx] = 1
   var refs: [Int] = []
-  const_refs(items[idx].kids[0], consts, &refs)
+  var built: {Str: Bool} = {}
+  const_refs(g, items[idx].kids[0], consts, &refs, &built)
   for r in refs: visit_const(&g, items, r, consts, &state, &order)
   state[idx] = 2
   order.push(idx)
@@ -24886,11 +25092,15 @@ fn build(var g: G, items: [Node]) -> Str:
         else:
           # (as a key that compares as an unsigned number: see the radix sort in the runtime)
           out.push("static inline uint64_t vu_keyof_" + mg(g, t) + "(void *ctx, const void *x) {{ return vu_key_" + sort_fn(f.ret) + "(" + call + x + ")); }}")
+  if g.const_decls.len > 0:
+    g.sigs.push("static void vu_consts_init(void)")
+    g.bodies.push(join(g.const_init, "\n"))
   let nlam = g.lam_ids.len
   for k in 1..nlam + 1:
     if k in g.lam_envs and g.lam_envs[k] != "": out.push(g.lam_envs[k] + "")
   for k in 1..nlam + 1:
     if k in g.lam_drops: out.push(g.lam_drops[k] + "")
+  for d in g.const_decls: out.push(d)
   for sig in g.sigs:
     if starts_with(sig, "static"): out.push(vis(sig) + ";")
   for k in 1..nlam + 1:
@@ -25339,7 +25549,9 @@ fn res_items(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var its: [Node]):
       for vi in 0..its[ii].kids.len:
         for fi in 0..its[ii].kids[vi].kids.len:
           its[ii].kids[vi].kids[fi].ty = res_ty(r, all_own, ctx, its[ii].kids[vi].kids[fi].ty, its[ii].kids[vi].kids[fi].line)
-    elif k == "const": res_expr(&r, all_own, ctx, &its[ii].kids[0])
+    elif k == "const":
+      if its[ii].ty != "": its[ii].ty = res_ty(r, all_own, ctx, its[ii].ty, its[ii].line)
+      res_expr(&r, all_own, ctx, &its[ii].kids[0])
 
 # Parse the main file and every module it imports, resolve module names, and return all items.
 # Where `import http` looks when there is no http.vu next to the importing file: $VU_STD, or the std
@@ -27579,7 +27791,7 @@ fn main(fs: Fs, os: Os):
       eprint("vu: " + why)
       exit(2)
     lib_head = csrc[hs + 17..csrc.find("\nvu-lib-header */", hs)]
-    csrc = csrc.replace("int main(int argc, char **argv) {{ return vu_start(argc, argv, vu_main, vu_file_names); }}", "static char *vu_lib_argv[] = {{(char *)\"lib\", NULL}};\n__attribute__((constructor)) static void vu_lib_init(void) {{ vu_argc = 1; vu_argv = vu_lib_argv; vu_files = vu_file_names; vu_seed_init(); (void)vu_main; (void)vu_start; }}")
+    csrc = csrc.replace("int main(int argc, char **argv) {{ return vu_start(argc, argv, vu_main, vu_file_names); }}", "static char *vu_lib_argv[] = {{(char *)\"lib\", NULL}};\n__attribute__((constructor)) static void vu_lib_init(void) {{ vu_argc = 1; vu_argv = vu_lib_argv; vu_files = vu_file_names; vu_seed_init();\n#ifdef VU_CONSTS\n    vu_consts_init();\n#endif\n    (void)vu_main; (void)vu_start; }}")
     mac = (os.output(["uname", "-s"]) else "").strip() == "Darwin"
   let work = fs.temp_dir() else ""
   if work == "":

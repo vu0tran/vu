@@ -1,0 +1,7 @@
+# attack: an interpolating string inside a const list
+# expect: reject it uses a string that interpolates
+const N = 3
+const WORDS = ["n={N}"]
+
+fn main():
+  print(WORDS[0])

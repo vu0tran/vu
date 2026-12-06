@@ -1,0 +1,10 @@
+# attack: assigning into a map const from another function
+# expect: reject 'KW' is a const, which can't be changed
+const KW = {"if": 1}
+
+fn add():
+  KW["else"] = 2
+
+fn main():
+  add()
+  print("{KW.len}")

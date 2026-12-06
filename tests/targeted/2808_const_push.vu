@@ -1,0 +1,7 @@
+# attack: pushing onto a list const
+# expect: reject 'PRIMES' is a const, which can't be changed
+const PRIMES = [2, 3, 5]
+
+fn main():
+  PRIMES.push(7)
+  print("{PRIMES.len}")

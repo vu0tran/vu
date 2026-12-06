@@ -980,6 +980,7 @@ fn parse_const(var p: Parser) -> Node:
   let ln = take_line(&p)
   var n = new_node(&p, "const", ln)
   n.name = expect_v(&p, "name", "", "")
+  if accept_op(&p, ":"): n.ty = parse_type(&p)   # (const WORDS: [Str] = [...])
   expect(&p, "op", "=", "")
   let e = parse_expr(&p)
   n.kids.push(e)

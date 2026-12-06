@@ -1,0 +1,28 @@
+# attack: copies out of consts (a Str element, a copied slice that grows, a struct's text into a new struct, let views) leave them unchanged; a pure function reading a const, called in a loop
+# expect: output alpha! alpha 6 5 bob 3 100 2 true
+const PRIMES = [2, 3, 5, 7, 11]
+const WORDS: [Str] = ["alpha", "beta"]
+
+type User:
+  name: Str
+  age: Int
+
+const OWNER = User(name: "bob", age: 3)
+
+fn weight(i: Int) -> Int:
+  var s = 0
+  for k in 0..PRIMES.len:
+    if PRIMES[k] <= i: s += PRIMES[k]
+  return s
+
+fn main():
+  var w = WORDS[0]
+  w += "!"
+  var more = PRIMES[0..PRIMES.len]
+  more.push(13)
+  let u = User(name: OWNER.name, age: OWNER.age)
+  let view = OWNER
+  var t = 0
+  for i in 0..10: t += weight(4)
+  let first = PRIMES
+  print("{w} {WORDS[0]} {more.len} {PRIMES.len} {u.name} {view.age} {t * 2} {first[0]} {PRIMES[PRIMES.len - 1] == 11}")

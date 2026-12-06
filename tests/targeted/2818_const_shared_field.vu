@@ -1,0 +1,10 @@
+# attack: a struct const whose left-out field defaults to a SharedMap (changeable through any handle, so not plain data)
+# expect: reject can't hold Registry
+type Registry:
+  name: Str
+  ids: SharedMap[Str, Int] = shared_map()
+
+const REG = Registry(name: "r")
+
+fn main():
+  print(REG.name)

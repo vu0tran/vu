@@ -9206,3 +9206,63 @@ passed tests/try.sh (ASan, UBSan and LSan clean, the C audited) and 3 ThreadSani
 same in every run (about 200). Not run: the full gate, Linux and arm64 (the x86-64 Linux check above
 is of clang's generated assembly, not a run). Wall times were taken while a full gate used every core,
 so only the instruction counts and the held-up counts are worth comparing.
+## Const lists, maps, structs and variants (branch vu-faster6)
+
+`const NAMES = ["a", "b"]` used to fail ("a const must be a number, true/false, text ..."), and with
+no global state a lookup table was built in `main` and passed down to every function that read it.
+Now a const can be a list, map, struct or variant built from constants, at any depth, naming other
+consts (`const TABLE = [PRIMES, [1, 2]]`, written in any order, across modules as `geo.NAMES`), with a
+type when the value doesn't give one (`const WORDS: [Str] = []`); `[0] * N` works too.
+
+- **Semantics: a borrowed parameter that every function has.** Each function (and closure) that names
+  one gets a read-only variable of a new kind, `const`, so indexing, `.len`, `in`, `for`, slices,
+  `let v = C`, `match`, JSON and read-only parameters (generic ones too) work as they do on a
+  parameter, and so do the refusals: changing it (`push`, `C[k] = v`, `&C`, `for var`) says "'C' is a
+  const, which can't be changed"; moving it (`var xs = C`, an `own` parameter, `return C`, `[C]` in a
+  function) says "can't move const 'C'". A Str read out of one is copied, as from any borrowed value. A
+  local or parameter may shadow it. Closures don't capture it (a closure that reads only consts stays a
+  plain function value), and par loops and tasks read it directly. It holds only plain data: a
+  closure, channel or `Shared` value (even a left-out field defaulting to `shared_map()`) is refused.
+  Reading one is pure: `vu check --checks` shows a function that reads a const computed once outside a
+  loop.
+- **Code.** A list of number or text literals is static data: the elements in a `const` C array and a
+  list header whose capacity is 0 (a view's: nothing frees or grows it). Anything else is a C global
+  built once by `vu_consts_init`, called first in `main` (and from a `--lib` library's constructor),
+  before any thread starts. Neither is ever freed: a task may still be reading one as the program
+  ends, and what a global points to is reachable for LeakSanitizer. In a split build the globals are
+  `VU_G`, one copy for every part. A struct field's default may name one (each value gets its own copy).
+- **Measured** (instructions retired, Apple M1 Max): a keyword map and a weight list read 20 million
+  times from a function, as consts 2.699 G, passed as parameters 2.728 G (the same work, two fewer
+  arguments a call). The compiler doesn't use the feature, so its own C is unchanged apart from the
+  new code.
+
+Attack rounds (each new program through tests/try.sh: ASan and UBSan clean, the C audited; TSan on
+the thread test):
+
+1. Lists of every element type, maps, structs and enums, nesting, refs in any order, threads, closures,
+   generics, shadowing, copies, purity, the refusals (2800-2819, modules/65). Found: a negative literal
+   in a static list made C that didn't compile (`vu_neg(3, 9)` isn't a constant initializer: now
+   written `(-3)`); a const reading another's parts (`const N = P.len`) said "unknown name 'P'" (now
+   says a const can hold another whole but not read its parts); `[P[0]]` was called "a constant" in
+   the error (now "an index or slice"); a const struct that leaves out a field whose default names a
+   list const said "unknown name" (defaults are now written out, and ordered among the consts); a
+   generic struct (`Pair(a: 1, b: "x")`) was refused as a call.
+2. Str elements pushed into owned lists, optional and Byte lists, Int-keyed and empty maps, deep
+   nesting, 5,000- and 3,000-element static lists, duplicate keys, overflow in a const's arithmetic
+   (panics at startup, as a scalar const's does), `--lib` (a C program calling an exported function
+   that reads a const map), split builds (VU_SPLIT=always, four parts). Found: `const Z = [0] * 4` got
+   the generic "a const must be" error (a repeated list now counts as an aggregate).
+3. Loops the optimizer rewrites (a list of structs summed in a nested loop, a byte scan over a const
+   [Byte], a matrix product over a const [[Float]], indirection through a const index list, Str
+   methods in a loop), return and if-expression moves, `vu test` on consts. Nothing found.
+4. `--debug` builds, `vu test`, `vu def`, `vu fmt` (typed and multi-line consts print back the same,
+   idempotently). Nothing found.
+
+run_quick on const, default, closure, lambda, par_, spawn, task, generic, shadow, struct, enum, map_:
+380 passed, 0 failed. run_tools.py (vu test, vu lsp): 31 passed. Selfhost cases r40_* (a typed
+multi-line const, `const X: = ...`, `const X: [Int]` with no value, `[1] [2]`).
+
+Not checked: the full gate (not run for this batch); Linux and arm64; LeakSanitizer itself (macOS's
+ASan doesn't support detect_leaks, so try.sh's leak check and run_modules.py, which fails 40 module cases
+here (two checked by hand: the abort is ASan's "detect_leaks is not supported"), couldn't run it; the globals keep what they hold reachable, which is
+why LSan shouldn't report them, but that's reasoned, not run).

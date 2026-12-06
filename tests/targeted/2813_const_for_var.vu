@@ -1,0 +1,10 @@
+# attack: changing a field of a struct const, through for var over a list of structs const
+# expect: reject 'PTS' is a const, which can't be changed
+type P:
+  x: Int
+
+const PTS = [P(x: 1), P(x: 2)]
+
+fn main():
+  for var p in PTS: p.x += 1
+  print("{PTS[0].x}")
