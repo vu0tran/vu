@@ -341,6 +341,11 @@ type G:
   str_seed: Str = ""
   str_seed_id: Int = 0
   str_seed_used: Bool = false
+  # a < b or (a == b and ...) on Strs (lex_or in c3_expr.vu): the C int holding the one comparison, the
+  # id of the < (which stores into it) and of the == (which reads it)
+  lex_tmp: Str = ""
+  lex_lt_id: Int = 0
+  lex_eq_id: Int = 0
   stack_bytes: Int = 0          # the stack lists' bytes in the function being generated
   stack_budget: Int = 1024      # ... at most (256 in a function that calls itself)
   const_int: {Str: Int} = {}    # const NAME = <int literal>: its value (a stack list's length)  # variable index -> a list on the stack: never dropped

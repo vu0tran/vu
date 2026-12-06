@@ -774,8 +774,10 @@ fn str_op(var g: G, e: Node) -> CT:
   if e.op == "+":
     rc = "vu_str_concat(&" + bl.code + ", &" + br.code + ")"
     rt = "Str"
+  elif e.op == "==" and g.lex_tmp != "" and e.id == g.lex_eq_id: rc = "(" + g.lex_tmp + " == 0)"
   elif e.op == "==": rc = "(vu_str_eq(&" + bl.code + ", &" + br.code + "))"
   elif e.op == "!=": rc = "(!vu_str_eq(&" + bl.code + ", &" + br.code + "))"
+  elif g.lex_tmp != "" and e.id == g.lex_lt_id: rc = "((" + g.lex_tmp + " = vu_str_cmp(&" + bl.code + ", &" + br.code + ")) " + e.op + " 0)"
   else: rc = "(vu_str_cmp(&" + bl.code + ", &" + br.code + ") " + e.op + " 0)"
   let inner = bw_end(&g, e.kids[1], br, rc, rt)
   return bw_end(&g, e.kids[0], bl, inner.code, inner.ty)
@@ -1024,8 +1026,51 @@ fn op_call(var g: G, e: Node, f: Str) -> Node:
     c.kids.push(an)
   return c
 
+# The sort comparator's a < b or (a == b and ...), with a and b Strs read from names or fields: one
+# vu_str_cmp, its result kept for the ==, which the C compiler can't do on its own. The < (or >) is
+# always computed before the ==, so the == reads what the < stored.
+fn lex_or(var g: G, e: Node) -> CT:
+  let l = e.kids[0]
+  if l.k != "bin" or (l.op != "<" and l.op != ">") or e.kids[1].k != "bin" or e.kids[1].op != "and": return CT("", "")
+  if not lex_path(l.kids[0]) or not lex_path(l.kids[1]): return CT("", "")
+  let eq_id = lex_eq(e.kids[1], l)
+  if eq_id == 0: return CT("", "")
+  if probe_type(&g, l.kids[0]) != "Str" or probe_type(&g, l.kids[1]) != "Str": return CT("", "")
+  let t = tmp(&g)
+  # (a comparator nested in the rest saves and restores the outer one's)
+  let o_tmp = g.lex_tmp + ""
+  let o_lt = g.lex_lt_id
+  let o_eq = g.lex_eq_id
+  g.lex_tmp = t + ""
+  g.lex_lt_id = l.id
+  g.lex_eq_id = eq_id
+  let lc = value(&g, l, "Bool")
+  let snap = snapshot(g)
+  let rc = value(&g, e.kids[1], "Bool")
+  let now = snapshot(g)
+  merge2(&g, snap, now)
+  g.lex_tmp = o_tmp
+  g.lex_lt_id = o_lt
+  g.lex_eq_id = o_eq
+  return CT("({{ int " + t + " = 0; (" + lc.code + " || " + rc.code + "); }})", "Bool")
+
+# the id of the == first in the and chain r when it compares l's two sides (in either order), else 0
+fn lex_eq(r: Node, l: Node) -> Int:
+  if r.k != "bin": return 0
+  if r.op == "and": return lex_eq(r.kids[0], l)
+  if r.op != "==" or r.id == 0: return 0
+  if (same_key(l.kids[0], r.kids[0]) and same_key(l.kids[1], r.kids[1])) or (same_key(l.kids[0], r.kids[1]) and same_key(l.kids[1], r.kids[0])): return r.id
+  return 0
+
+fn lex_path(e: Node) -> Bool:
+  if e.k == "name": return true
+  return e.k == "field" and lex_path(e.kids[0])
+
 fn g_bin(var g: G, e: Node, expect: Str) -> CT:
   let op = e.op
+  if op == "or":
+    let lx = lex_or(&g, e)
+    if lx.ty != "": return lx
   if op == "and" or op == "or":
     let l = value(&g, e.kids[0], "Bool")
     let snap = snapshot(g)
