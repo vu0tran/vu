@@ -99,20 +99,20 @@ fn scan_operand(g: G, var p: ScanPlan, e: Node) -> Str:
     if e.name in g.consts and g.consts[e.name] == "Byte": return "vu_b16_splat(C_" + e.name + ")"
     return "!"
   if e.k == "index" and e.kids.len == 2 and (e.kids[0].k == "name" or scan_fld(e.kids[0])):
-    # (a Str or [Byte] variable, or such a field of a struct variable, p.src: its root's name is kept
-    # among the bounds' names, so a loop that changes the struct computes the last block each pass)
+    # (a Str or [Byte] variable, or such a field of a struct variable, p.src or it.st.b: its root's
+    # name is kept among the bounds' names, so a loop that changes the struct computes the last block
+    # each pass)
     let isf = e.kids[0].k == "field"
-    let rn = e.kids[0].kids[0].name + "" if isf else e.kids[0].name + ""
+    let rn = scan_bname(e.kids[0])
     let v = lookup(g, rn)
     if v < 0: return "!"
     var key = rn + ""
     var cseq = ""
     if isf:
-      if tkind(g, g.vars[v].ty) != "struct" or not (g.vars[v].ty in g.structs): return "!"
-      let ft = struct_field(g, g.vars[v].ty, e.kids[0].name)
-      if (ft != "Str" and ft != "[Byte]") or is_n32(g, g.vars[v].ty, e.kids[0].name): return "!"
-      key = rn + "." + e.kids[0].name
-      cseq = "(" + var_lv(g, v) + ")." + cf(e.kids[0].name)
+      var ft = ""
+      cseq = scan_fchain(g, e.kids[0], &ft)
+      if cseq == "" or (ft != "Str" and ft != "[Byte]"): return "!"
+      key = cseq + ""
     else:
       if (g.vars[v].ty != "Str" and g.vars[v].ty != "[Byte]") or g.vars[v].bits or g.vars[v].nlw != "": return "!"
       cseq = var_lv(g, v)
@@ -138,8 +138,27 @@ fn scan_operand(g: G, var p: ScanPlan, e: Node) -> Str:
     return "vu_sl{p.lseq.len - 1}"
   return "!"
 
+# A field of a struct variable, or of such a field (p.src, it.st.b)
 fn scan_fld(e: Node) -> Bool:
-  return e.k == "field" and e.kids.len == 1 and e.kids[0].k == "name"
+  if e.k != "field" or e.kids.len != 1: return false
+  return e.kids[0].k == "name" or scan_fld(e.kids[0])
+
+# The C for a chain of struct fields from a variable (it.st.b: "((*v_it).f_st).f_b"), with ty set to
+# its type; "" when some link isn't a struct's own field (a Shared value, an Int32 field, a length)
+fn scan_fchain(g: G, e: Node, var ty: Str) -> Str:
+  if e.k == "name":
+    let v = lookup(g, e.name)
+    if v < 0: return ""
+    ty = g.vars[v].ty + ""
+    return var_lv(g, v)
+  if e.k != "field" or e.kids.len != 1: return ""
+  var bt = ""
+  let base = scan_fchain(g, e.kids[0], &bt)
+  if base == "" or tkind(g, bt) != "struct" or not (bt in g.structs) or is_n32(g, bt, e.name): return ""
+  let ft = struct_field(g, bt, e.name)
+  if ft == "": return ""
+  ty = ft
+  return "(" + base + ")." + cf(e.name)
 
 # A condition as a mask in C ("*", "" or a vu_b16), or "!" when it can't be tested 16 at a time.
 fn scan_test(g: G, var p: ScanPlan, e: Node) -> Str:
@@ -278,10 +297,9 @@ fn scan_base(g: G, be: Node, ctr: Str) -> Str:
     if v >= 0 and (g.vars[v].ty == "Str" or tkind(g, g.vars[v].ty) == "list"): return "(" + var_lv(g, v) + ").len"   # (a narrow list or bits: a len too)
   # (a Str or [Byte] field's length, p.src.len)
   if be.k == "field" and be.name == "len" and be.kids.len == 1 and scan_fld(be.kids[0]):
-    let v = lookup(g, be.kids[0].kids[0].name)
-    if v >= 0 and tkind(g, g.vars[v].ty) == "struct" and g.vars[v].ty in g.structs:
-      let ft = struct_field(g, g.vars[v].ty, be.kids[0].name)
-      if (ft == "Str" or ft == "[Byte]") and not is_n32(g, g.vars[v].ty, be.kids[0].name): return "((" + var_lv(g, v) + ")." + cf(be.kids[0].name) + ").len"
+    var ft = ""
+    let fc = scan_fchain(g, be.kids[0], &ft)
+    if fc != "" and (ft == "Str" or ft == "[Byte]"): return "(" + fc + ").len"
   return ""
 
 fn scan_conjuncts(e: Node, var out: [Node]):
