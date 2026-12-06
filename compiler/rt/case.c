@@ -889,6 +889,23 @@ static vu_str vu_case(const vu_str *s, bool upper) {
                 memcpy(o + (j - i), &w, 8);
                 j += 8;
             }
+            if (s->len - j >= 4 && s->len - j < 8) {
+                /* the last 4 to 7 bytes (most of a short word) as two 4-byte words that may overlap:
+                   a byte in both is mapped the same way in each */
+                uint32_t x, y;
+                memcpy(&x, d + j, 4);
+                memcpy(&y, d + s->len - 4, 4);
+                if (!((x | y) & 0x80808080u)) {
+                    const uint32_t ones4 = 0x01010101u, high4 = 0x80808080u;
+                    uint32_t lx = x + ones4 * (uint32_t)(0x80 - from), hx = x + ones4 * (uint32_t)(0x80 - from - 26);
+                    uint32_t ly = y + ones4 * (uint32_t)(0x80 - from), hy = y + ones4 * (uint32_t)(0x80 - from - 26);
+                    x ^= ((lx & ~hx) & high4) >> 2;
+                    y ^= ((ly & ~hy) & high4) >> 2;
+                    memcpy(o + (j - i), &x, 4);
+                    memcpy(o + (s->len - 4 - i), &y, 4);
+                    j = s->len;
+                }
+            }
             for (; j < s->len && d[j] < 0x80; j++) {
                 unsigned char b = d[j];
                 o[j - i] = (unsigned char)(b - from) < 26 ? b ^ 0x20 : b;

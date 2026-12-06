@@ -1,0 +1,29 @@
+# attack: lower()/upper() of a 4- to 7-byte ASCII tail as two overlapping 4-byte words: every ASCII byte at every place of the tail (the letters' edges @ A Z [ ` a z { included), after no prefix, an 8-byte prefix and a two-byte character
+# expect: output 151892 7978 536331066
+fn hb(t: Str, h0: Int) -> Int:
+  var h = h0
+  for i in 0..t.len: h = (h * 131 + int(t[i])) % 1000000007
+  return h
+
+fn main():
+  let prefixes = ["", "AbCdEfGh", "é"]
+  let base = "qQ5~mN!x"
+  var total = 0
+  var changed = 0
+  var h = 3
+  for pre in prefixes:
+    for n in 4..8:
+      for pos in 0..n:
+        for c in 1..128:
+          var bs: [Byte] = []
+          for k in 0..n:
+            if k == pos: bs.push(byte(c))
+            else: bs.push(byte(int(base[k])))
+          let s = pre + str(bs)
+          let l = s.lower()
+          let u = s.upper()
+          total += l.len + u.len
+          if l != s: changed += 1
+          h = hb(l, h)
+          h = hb(u, h)
+  print("{total} {changed} {h}")
