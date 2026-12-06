@@ -737,7 +737,7 @@ fn spec_keys(fs: Fs, specs: [Spec], srcs: {Str: Str}, h: [Int], var kw: {Str: In
     var al: [Int] = []
     for f in specs[i].files:
       let src = srcs.get(f, "")
-      for ip in file_imports(src, &kw):
+      for ip in tc.file_imports(src, &kw):
         let j = byip.get(ip, -1)
         if j < 0 and rmods.len > 0:
           # (a local package outside the selected specs: its files, and those it imports)
@@ -825,7 +825,7 @@ fn ext_hash(fs: Fs, ip: Str, rmods: [Str], rdirs: [Str], var memo: {Str: Str}, v
     let src = fs.read(dir + "/" + nm) else ""
     hash_feed(&hx, nm)
     hash_feed(&hx, src)
-    for dep in file_imports(src, &kw):
+    for dep in tc.file_imports(src, &kw):
       let d = ext_hash(fs, dep, rmods, rdirs, &memo, &kw)
       if d != "": hash_feed(&hx, d)
   let r = hex8(hx[0]) + hex8(hx[1])
@@ -950,32 +950,6 @@ fn package_name(src: Str, var kw: {Str: Int}) -> Str:
   swap(&scn.kw, &kw)
   return name
 
-# The import paths a file imports, read with the scanner.
-fn file_imports(src: Str, var kw: {Str: Int}) -> [Str]:
-  var k2: {Str: Int} = {}
-  swap(&k2, &kw)
-  var scn = scan.scanner(src + "", k2)
-  var out: [Str] = []
-  scan.next(&scn)
-  while scn.tok != scan.K_IMPORT and scn.tok != scan.T_EOF:
-    if scn.tok == scan.T_IDENT or scn.tok == scan.K_PACKAGE or scn.tok == scan.T_SEMI: scan.next(&scn)
-    else: break
-  while scn.tok == scan.K_IMPORT:
-    scan.next(&scn)
-    if scn.tok == scan.T_LPAREN:
-      scan.next(&scn)
-      while scn.tok != scan.T_RPAREN and scn.tok != scan.T_EOF:
-        if scn.tok == scan.T_STRING: out.push(scn.src[scn.ts + 1..scn.te - 1])
-        scan.next(&scn)
-      scan.next(&scn)
-    else:
-      while scn.tok != scan.T_STRING and scn.tok != scan.T_SEMI and scn.tok != scan.T_EOF: scan.next(&scn)
-      if scn.tok == scan.T_STRING: out.push(scn.src[scn.ts + 1..scn.te - 1])
-      scan.next(&scn)
-    while scn.tok == scan.T_SEMI: scan.next(&scn)
-  swap(&scn.kw, &kw)
-  return out
-
 fn gl_visit(i: Int, specs: [Spec], imps: [[Int]], var seen: [Bool], var out: [Int]):
   if seen[i]: return
   seen[i] = true
@@ -995,7 +969,7 @@ fn golist_order(fs: Fs, own specs: [Spec], var kw: {Str: Int}, srcs: {Str: Str})
       var src = ""
       if f in srcs: src = srcs[f] + ""
       else: src = fs.read(f) else continue
-      for ip in file_imports(src, &kw):
+      for ip in tc.file_imports(src, &kw):
         if not (ip in ds): ds.push(ip)
     ds.sort()
     deps.push(ds)
@@ -1016,7 +990,7 @@ fn spec_deps(fs: Fs, sp: Spec, var kw: {Str: Int}, mf: Memo[Str, tc.Src]) -> [St
     if f.endswith("_test.go"): continue
     let sv = mf.get(f, fn(p) => tc.read_src(fs, p))
     if not sv.value.ok: continue
-    for ip in file_imports(sv.value.text, &kw):
+    for ip in tc.file_imports(sv.value.text, &kw):
       if not (ip in ds): ds.push(ip)
   ds.sort()
   return ds

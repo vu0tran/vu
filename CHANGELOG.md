@@ -8343,3 +8343,24 @@ Found and not fixed: vgolint's output depends on how many workers run on x/tools
 ifaceassert report in go/callgraph/cha/cha.go:63 appears with `-j 3`, not with 10), in the
 compiler before these changes as after. The full targeted suite passed (1367); the full gate was
 not run.
+
+**vgolint: packages compiled again for an external test (2026-12-06).** The worker-count dependence
+above was in vgolint, not the compiler. When an external test package `x_test` imports a package `p`
+that imports `x`, go test compiles `p` again against `x` with its in-package test files
+(`p [x.test]`). vgolint gave `x` that variant (`load_pkg`'s `x [test]`) but kept one `p` per worker
+for every target: a worker that linted `ssa_test` and then `cha` gave `cha` the `ssautil` bound to
+`ssa [test]`, so `ssa.Instruction`'s `Block() *BasicBlock` (from `b.Instrs`) and
+`ssa.CallInstruction`'s (from the plain `ssa`) named two different `BasicBlock`s, and ifaceassert
+reported an impossible assertion (the other direction, a `p` loaded for a plain target reused by
+`x_test`, was wrong the same way). Now, in an external test's run, a module package that imports the
+tested one (directly or not, by its non-test files, read with the scanner once per worker) gets its
+own key, `p [x.test]`, as go test's. The finding was wrong: `CallInstruction` embeds `Instruction`,
+and `go vet -ifaceassert ./go/callgraph/cha/` is clean. On x/tools (`--no-cache --no-config
+--default=standard`, `VGOLINT_DEP_CACHE=0`): `-j 1, 2, 3, 4, 7, 10`, and `-j 3` through a cold and a
+warm result cache, give the same output (115 issues; `-j 1, 3, 4` had given 116 before, `-j 2, 7, 10`
+115). Instructions retired (median of 3, interleaved, `/usr/bin/time -l`): -j 1 12.79 → 13.07 G (+2.2%:
+the packages importing a tested one are checked again for its external test, as go test compiles
+them again), -j 3 14.38 → 14.42 G, -j 10 16.52 → 16.77 G. `golint/tools/variants.sh VGOLINT` lints a
+module of both directions (`tools/variants/`, which `go vet` passes) with -j 1 to 4 and fails on any
+finding: the old vgolint fails with -j 1 (two findings), and so did a first version of the fix that
+reused a `p` already loaded under its plain key. The full gate was not run.

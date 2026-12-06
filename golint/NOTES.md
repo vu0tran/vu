@@ -16,7 +16,7 @@ this file says where things are. Keep it current when you move things.
 | `cfg.vu`, `doc.vu`, `rx.vu` | golangci-lint's config file (YAML/TOML/JSON into one tree), Go regexps |
 | `load.vu`, `pkg.vu` | finding packages as `go list ./...` does; a package's files and issues |
 | `scan.vu`, `parse.vu`, `ast.vu`, `resolve.vu` | the Go scanner, parser, flat tree, go/parser's object resolution |
-| `tc.vu` | the type checker: `expr(&g, fs, pi, fi, n, hint)` gives an expression's type, `obj_type`, `under`, `core`, `type_str`, `load_pkg`; imported packages' cache on disk (`read_dep`, `ensure_file`, `# ---- the imported packages' cache`) |
+| `tc.vu` | the type checker: `expr(&g, fs, pi, fi, n, hint)` gives an expression's type, `obj_type`, `under`, `core`, `type_str`, `load_pkg` (keyed by import path; in an external test `x_test`'s run, `x [test]` for x with its test files and `p [x.test]` for a package importing x, as go test recompiles them: `imports_xtest`); imported packages' cache on disk (`read_dep`, `ensure_file`, `# ---- the imported packages' cache`) |
 | `vet.vu`, `printf.vu` | govet's analyzers; `vet.Walk` (all nodes and parents of a package, shared with staticcheck) |
 | `sc.vu` | staticcheck's AST checks; `run` (`# ---- the driver`) calls each check; sections `# ---- CODE: what`. SA1000's pattern comes from `ir_const` (a constant, or a local the IR lifts to one) |
 | `sc_g1.vu` .. `sc_g5.vu` | staticcheck v0.8.1's checks that came later: SA1xxx (g1, with text/template, time and url parsing), SA2xxx-SA4015 (g2), SA4018-SA4032 (g3, nilness over the IR model, `nil_std` table), SA5/6/9xxx (g4, its own IR model: dominators, reaching definitions, partial lifting), S1/ST/QF (g5); each `run` is called after sc.run with the package's nodes, `codes()` lists its checks |
@@ -112,5 +112,6 @@ These read the session's scratch folder (`tools/env.sh` sets `$S` and Go's envir
 | `scen.sh DIR ARGS...` | one command line, both tools: stdout, stderr, exit code |
 | `bench2.sh DIR...`, `bench_edit.sh` | wall time, cold and cached; after editing one file |
 | `gen_lintersdb.py`, `gen_misspell.py`, `gen_ssadata.py` | generated tables |
+| `variants.sh VGOLINT` | `tools/variants/` (an external test importing a package that imports the tested one) with -j 1 to 4: must find nothing |
 
 The x/ modules comparison (`gox/cmp.py`) is in the scratch folder too.

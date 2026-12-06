@@ -187,6 +187,8 @@ type Prog:
   dkey: Str = ""
   env: {Str: Str} = {}  # TMPDIR, HOME, XDG_CACHE_HOME, XDG_CONFIG_HOME as vgolint sees them (SA9007)
   xtest_of: Str = ""  # the package the target external test package tests: imported with its in-package test files
+  xdeps: {Str: Int} = {}    # (imports_xtest's answers for xtest_of: 1 imports it, 0 doesn't)
+  pimps: {Str: [Str]} = {}  # (imports_xtest: a module package's imports, by its non-test files)
   tp_depth: Int = 0   # inside a generic type's declared type (named_origin): its fields are typed while T is in scope
   mod_go: Str = ""         # mod_dir/go.mod's text, read once by read_gomod (vet_g6.module_go)
   mod_go_read: Bool = false
@@ -680,6 +682,11 @@ fn load_pkg(var g: Prog, fs: Fs, path: Str, from_std: Bool) -> Int:
   # a package of the test that imports it gets that variant too, as go test recompiles it)
   let with_tests = g.xtest_of.len > 0 and path == g.xtest_of
   if with_tests: key = path + " [test]"
+  if not with_tests and g.xtest_of.len > 0 and not path_is_std(g, path, from_std) and imports_xtest(&g, fs, path):
+    # (a package importing the tested one, directly or not, is its own variant in the test too, as
+    # go test recompiles it ("P [X.test]"): one loaded for another target would give the tested
+    # package's types from the other variant)
+    key = path + " [" + g.xtest_of + ".test]"
   let found = g.bypath.get(key, -2)
   if found != -2: return found
   if path == "C":
@@ -696,6 +703,20 @@ fn load_pkg(var g: Prog, fs: Fs, path: Str, from_std: Bool) -> Int:
   p.std = dir.startswith(g.goroot + "/")
   g.pk.push(p)
   g.pk[pi].lazy = true
+  var dkey = dir + ""
+  if with_tests: dkey = dir + "\n[test]"
+  let dp = dep_files(&g, fs, dkey, dir)
+  for lf in 0..dp.value.ixs.len:
+    if g.pk[pi].name.len == 0: g.pk[pi].name = dp.value.ixs[lf].pkgname + ""
+    add_lazy(&g, pi, dp.value.ixs[lf])
+    g.pk[pi].lsrc.push("")
+  g.pk[pi].dpi = g.dps.len
+  g.dps.push(dp)
+  g.pk[pi].ok = true
+  return pi
+
+# The files of the package in dir (dkey: dir, or dir and a line "[test]"), read once for the run.
+fn dep_files(var g: Prog, fs: Fs, dkey: Str, dir: Str) -> Shared[DepPkg]:
   var tags: [Str] = []
   for x in g.tags: tags.push(x + "")
   let ms = g.msrc.share()
@@ -705,17 +726,74 @@ fn load_pkg(var g: Prog, fs: Fs, path: Str, from_std: Bool) -> Int:
   var dc = ""
   if g.dcache.len > 0 and (dir.startswith(g.goroot + "/") or (g.modcache.len > 0 and dir.startswith(g.modcache + "/"))): dc = g.dcache + ""
   let dk = g.dkey + ""
-  var dkey = dir + ""
-  if with_tests: dkey = dir + "\n[test]"
-  let dp = g.dsrc.get(dkey, fn(d) => read_dep(fs, d, tags, ms, mf, dc, dk))
-  for lf in 0..dp.value.ixs.len:
-    if g.pk[pi].name.len == 0: g.pk[pi].name = dp.value.ixs[lf].pkgname + ""
-    add_lazy(&g, pi, dp.value.ixs[lf])
-    g.pk[pi].lsrc.push("")
-  g.pk[pi].dpi = g.dps.len
-  g.dps.push(dp)
-  g.pk[pi].ok = true
-  return pi
+  return g.dsrc.get(dkey, fn(d) => read_dep(fs, d, tags, ms, mf, dc, dk))
+
+# Whether the import path names a standard library package (which never imports a module's).
+fn path_is_std(g: Prog, path: Str, from_std: Bool) -> Bool:
+  if from_std: return true
+  let slash = path.find("/")
+  var first = path + ""
+  if slash >= 0: first = path[0..slash]
+  if first.find(".") >= 0: return false
+  return not (g.mod_path.len > 0 and (path == g.mod_path or path.startswith(g.mod_path + "/")))
+
+# Whether the package at path imports g.xtest_of (the package the target external test package tests),
+# directly or through others, by its non-test files: such a package is compiled again for the test.
+# (Packages read from the imported packages' cache have no sources here: the standard library's and
+# the module cache's, which can't import a package of the module.)
+fn imports_xtest(var g: Prog, fs: Fs, path: Str) -> Bool:
+  if path == g.xtest_of: return true
+  let known = g.xdeps.get(path, -1)
+  if known >= 0: return known == 1
+  g.xdeps[path + ""] = 0
+  let dir = pkg_dir(g, path, false)
+  if dir.len == 0 or dir.startswith(g.goroot + "/"): return false
+  var imps: [Str] = []
+  if path in g.pimps:
+    for x in g.pimps[path]: imps.push(x + "")
+  else:
+    let dp = dep_files(&g, fs, dir, dir)
+    var seen: {Str: Bool} = {}
+    for src in dp.value.srcs:
+      for ip in file_imports(src, &g.kw):
+        if not (ip in seen):
+          seen[ip + ""] = true
+          imps.push(ip + "")
+    var cp: [Str] = []
+    for x in imps: cp.push(x + "")
+    g.pimps[path + ""] = cp
+  for ip in imps:
+    if path_is_std(g, ip, false): continue
+    if imports_xtest(&g, fs, ip):
+      g.xdeps[path + ""] = 1
+      return true
+  return false
+
+# The import paths a file imports, read with the scanner.
+fn file_imports(src: Str, var kw: {Str: Int}) -> [Str]:
+  var k2: {Str: Int} = {}
+  swap(&k2, &kw)
+  var scn = scan.scanner(src + "", k2)
+  var out: [Str] = []
+  scan.next(&scn)
+  while scn.tok != scan.K_IMPORT and scn.tok != scan.T_EOF:
+    if scn.tok == scan.T_IDENT or scn.tok == scan.K_PACKAGE or scn.tok == scan.T_SEMI: scan.next(&scn)
+    else: break
+  while scn.tok == scan.K_IMPORT:
+    scan.next(&scn)
+    if scn.tok == scan.T_LPAREN:
+      scan.next(&scn)
+      while scn.tok != scan.T_RPAREN and scn.tok != scan.T_EOF:
+        if scn.tok == scan.T_STRING: out.push(scn.src[scn.ts + 1..scn.te - 1])
+        scan.next(&scn)
+      scan.next(&scn)
+    else:
+      while scn.tok != scan.T_STRING and scn.tok != scan.T_SEMI and scn.tok != scan.T_EOF: scan.next(&scn)
+      if scn.tok == scan.T_STRING: out.push(scn.src[scn.ts + 1..scn.te - 1])
+      scan.next(&scn)
+    while scn.tok == scan.T_SEMI: scan.next(&scn)
+  swap(&scn.kw, &kw)
+  return out
 
 # The files of the package in dir that build with tags: their sources (the module's from ms, read
 # already) and what each declares.
@@ -2696,8 +2774,10 @@ fn parse_full(src: Str) -> DepFile:
 # The same for a package already parsed (its tree moves in; take it back with swap).
 fn add_target_ast(var g: Prog, fs: Fs, path: Str, dir: Str, var t: ast.Ast, roots: [Int]) -> Int:
   g.locals = []
+  let was = g.xtest_of + ""
   g.xtest_of = ""
   if path.endswith("_test"): g.xtest_of = path[0..path.len - 5]
+  if g.xtest_of != was: g.xdeps = {}
   g.fmcache = {}
   let pi = g.pk.len
   var p = new_pk(path, dir)
