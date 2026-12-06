@@ -8925,3 +8925,28 @@ Tried and dropped: vu_copy_small itself up to 32 bytes (above).
 
 Not checked: the full gate (not run for this batch); Linux and arm64, including the memory suite,
 which reads /proc (the new spares keep at most what the existing ones do, VU_SPARE_MAX).
+
+## vgolint profiled again (round 5, branch r5v)
+
+Profiled at -j 1 (xctrace) on x/tools (`run --no-cache --no-config --default=standard ./...`), golint/
+only, no compiler change. Instructions retired, median of 5 interleaved runs on a machine shared with
+five other sessions:
+
+- **SA4023's block merge** (sc_g3 `in_state`): a block's in-state merged its predecessors' through a
+  set of every key; a key only in the state so far keeps its value (`pmerge(v, 0)` is `v`), so only
+  the predecessor's keys are merged in, in the same order. -j 1 12.33 → 11.76 G.
+- **`ast.items`** copies the list slice (one allocation of the right size and a memcpy) instead of
+  pushing item by item. 11.78 → 11.60.
+- **Subtrees from the package walk** (`vet.sub`): `walk_pkg`'s preorder is kept on the target's `Pk`
+  with each node's place and subtree size (a node's subtree is a run of the preorder), and 21 checks'
+  `preorder(t, [n])` copy that run instead of walking again. Nodes outside the walk (generated files,
+  imported packages) and a tree where a node is reached twice fall back to walking. 11.84 → 11.24.
+- **An in-module imported package's tree made its full size once** (`ast.reserve` in
+  `add_target_shared`): every file's tree first, then the columns reserved for all of them. 11.36 →
+  11.17 (noisy; -j 10 13.03 → 12.94).
+
+Together: -j 1 12.33 → 11.48 G (-6.9%), -j 10 14.12 → 12.98 G (-8.1%). Output byte-identical at -j 1,
+3 and 10 (and with `--default=all --max-issues-per-linter=0 --max-same-issues=0`, 13,928 lines), and
+`golint/tools/variants.sh` passes, after each change. No compiler or runtime change, so no targeted
+tests or attack rounds; not checked: the 21-repo and x/ module comparisons with golangci-lint
+(`tools/gd.py`, `gox/cmp.py`), and Linux.

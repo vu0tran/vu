@@ -89,7 +89,7 @@ settings.
 `k(g, pi, n)` (kind), `nm(g, pi, n)` (name), `unparen`, `fmt_expr` (as go/printer prints it),
 `obj_of(g, pi, n)` (the object an identifier refers to), `callee_name(&g, fs, &c, call)`
 (`"strings.TrimSpace"`, `"(*bytes.Buffer).Write"`), `is_blank`, `may_side_effect`, `refers_to`,
-`report(g, &c, n, code, msg)`. `vet.callee(g, pi, call)` gives the called function's object.
+`report(g, &c, n, code, msg)`. `vet.callee(g, pi, call)` gives the called function's object. `vet.sub(g, pi, n)` is n's subtree in preorder (a run of the target's kept `walk_pkg`, else walked): use it rather than `vet.preorder(g.pk[pi].t, [n])`.
 Several names repeat across modules (`report` in sc.vu, lints.vu and pkg.vu): check the module
 you're in; `../vu check --dups main.vu` lists every such name.
 
