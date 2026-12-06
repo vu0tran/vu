@@ -1872,6 +1872,17 @@ fn sort_key(var g: G, e: Node, p: Place, key_at: Int) -> CT:
   let fv = tmp(&g)
   var drop = ""
   if temp and k == "fn": drop = " vu_fn_drop(&" + fv + ");"
+  # fn(e) => e.name (a Str field of the element, or a Str element itself): the keys are lent views
+  # of the elements' strings, not copies, and the closure isn't called
+  if f.ret == "Str" and fe.k == "lambda" and not fe.is_par and fe.kids[0].kids.len == 1:
+    let pn = fe.kids[0].kids[0].name
+    let body = fe.kids[1]
+    var off = ""
+    if body.k == "name" and body.name == pn and et == "Str": off = "0"
+    elif body.k == "field" and body.kids[0].k == "name" and body.kids[0].name == pn and tkind(g, et) == "struct" and struct_field(g, et, body.name) != "" and field_type(g, et, body.name, body.line) == "Str":
+      off = "__builtin_offsetof(" + ct(g, et) + ", " + cf(body.name) + ")"
+    if off != "":
+      return CT("({{ vu_fn " + fv + " = " + code + "; (void)" + fv + "; vu_sort_key_strf((" + p.code + ").data, (" + p.code + ").len, sizeof(" + ct(g, et) + "), " + off + ", " + rev + "); }})", "~void")
   var sorter = "vu_sort_key_num"
   if f.ret == "Str": sorter = "vu_sort_key_str"
   return CT("({{ vu_fn " + fv + " = " + code + "; " + sorter + "((" + p.code + ").data, (" + p.code + ").len, sizeof(" + ct(g, et) + "), vu_keyof_" + mg(g, ft) + ", &" + fv + ", " + rev + ");" + drop + " }})", "~void")

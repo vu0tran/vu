@@ -1,0 +1,30 @@
+# attack: one Str key's cached entry used across three maps in a list, maps swapped between places, entries removed and added in between
+# expect: output 55738912 762681570 42296517
+type Holder:
+  m: {Str: Int}
+
+fn look(var hs: [Holder], key: Str) -> Int:
+  var t = 0
+  for r in 0..4:
+    for i in 0..hs.len:
+      if key in hs[i].m:
+        t = t * 7 + hs[i].m[key]
+        hs[i].m[key] = hs[i].m[key] + r
+      else:
+        t = t * 3 + 1
+        hs[i].m[key] = i
+    let j = r % hs.len
+    hs[j].m.remove(key)
+    hs.swap(0, hs.len - 1)
+  return t % 1000000007
+
+fn main():
+  var hs: [Holder] = []
+  for i in 0..3:
+    var m: {Str: Int} = {}
+    for k in 0..40 + i * 30: m["x{k}"] = k * (i + 1)
+    hs.push(Holder(m))
+  let a = look(&hs, "x5")
+  let b = look(&hs, "x65")
+  let c = look(&hs, "zz")
+  print("{a} {b} {c}")

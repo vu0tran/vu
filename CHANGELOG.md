@@ -9022,3 +9022,39 @@ machine it measured 6.7 and 8.0 s, which says nothing either way. Attack rounds:
    break, continue, match, iflet, own_, shadow, scope and maybe: 180 passed. Nothing found.
 
 Not checked: the full gate (not run for this batch); Linux and arm64.
+
+## Lent sort keys, a Str key's map entry kept (bench/workloads, branch r5m)
+
+- **`xs.sort(key: fn(e) => e.name)`**, a key that is a Str field of the element (or `fn(s) => s` on
+  a `[Str]`), no longer calls the closure and copies every key: `vu_sort_key_strf` reads each
+  element's string in place as a view (the field's offset in the element), computes the order from
+  those, frees only the key array, then moves the elements. Other keys (nested fields, captured
+  values, a closure stored in a variable) are computed and copied as before.
+- **A Str variable's hash cache (vu_hc)** also keeps the map and entry of its last hit. A later
+  lookup, set or slot of that key in the same map checks that entry first (a live entry whose key is
+  equal is the one, whatever happened to the map in between) and skips the probe of the index, a
+  likely cache miss in a big map: `if k in m: let i = m[k]` probes once.
+
+Measured against origin/main a65bca67 (instructions retired, Apple M1 Max, median of 5; outputs the
+same): sortrecs 2.409 → 2.352 G (-2.4%), lru 3.785 → 3.723 (-1.6%), hof 3.652 → 3.650, wordfreq
+2.507 → 2.508 (its count is already one lookup). The run.sh suite (median of 3, then 5 for the
+ones that moved in the first run while tests ran beside it): vuc check 1.910 → 1.914, vuc building C
+2.243 → 2.251, vjq_big 4.289 → 4.293, vgolint 13.552 → 13.565, json 2.383 → 2.388, vjq, bt, nbody,
+fannkuch, nsieve, mandel, spectral and render within 0.2%; vlint (several threads) 2.294 → 2.301
+in the second run, 1.912 → 2.231 in the first: noise.
+
+Attack rounds:
+1. Lent keys: empty strings, a slice of another string as a key, keys with long shared prefixes
+   (past the 8-byte radix step), reverse, a generic struct, `[Str]` sorted by itself, the names
+   changed after the sort, and the cases not lent (a nested field, a captured prefix changed after
+   the sort, a closure in a variable), against Python's sorted (2560); a list inside a struct field,
+   elements with optional and list fields, reverse from an expression, one and zero elements (2561).
+   Nothing found.
+2. The kept entry: the key's entry removed, the map grown past and compacted below its index,
+   replaced by another big map at the same address, another map in between, Str values (2562); one
+   key across three maps in a list that are swapped between places, with entries removed and added
+   (2563). Nothing found.
+
+Each test passed tests/try.sh (ASan, UBSan and LSan clean, the C audited). run_quick on sort (24),
+map (107), str/count/lookup/key (175), and the whole targeted suite (1,419 passed, 0 failed). Not checked: the full gate (not run), Linux and arm64, and
+tasks sharing a key's cache (vu_hc is a local of one function, so it never crosses threads).

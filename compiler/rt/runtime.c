@@ -3284,6 +3284,24 @@ static void vu_sort_key_str(void *base, int64_t n, size_t sz, vu_str (*key)(void
     for (int64_t i = 0; i < n; i++) drop_Str(&keys[i]);
     free(keys);
 }
+/* xs.sort(key: fn(e) => e.name), a key that is a Str field of the element (off: where it is in an
+   element; 0 with the element itself a Str): the keys are views of the elements' own strings, lent
+   for the sort instead of copied. Only the order is computed from them; moving the elements doesn't
+   move their strings' bytes. */
+static void vu_sort_key_strf(void *base, int64_t n, size_t sz, size_t off, bool rev) {
+    if (n < 2) return;
+    if (n > (int64_t)(PTRDIFF_MAX / (2 * (int64_t)sizeof(vu_kix))) || n > (int64_t)(PTRDIFF_MAX / (int64_t)sz)) vu_oom();
+    vu_str *keys = (vu_str *)vu_malloc((size_t)n * sizeof(vu_str));
+    char *a = (char *)base + off;
+    for (int64_t i = 0; i < n; i++) {
+        const vu_str *s = (const vu_str *)(const void *)(a + (size_t)i * sz);
+        keys[i] = (vu_str){s->data, s->len, -1};
+    }
+    int64_t *ix = vu_order_strs(keys, n, rev);
+    free(keys);
+    vu_apply_order(base, n, sz, ix);
+    free(ix);
+}
 /* xs.sort(by: before), written out where it's called for the element type T: whether the element at
    x goes before the one at y is CALL(F, x, y) (of *x and *y for a type passed by value: DEREF is *
    then), so the C compiler sees which function the comparison calls and can inline it, and elements
@@ -4179,7 +4197,10 @@ static void vu_guard_init(void *top) {
    beats comparing it with each: 16 before, with SipHash) */
 #define VU_SMALL_MAP 8
 /* A Str variable's hash, kept once computed (ok) for its later lookups in maps (vu_mhashc, map_sc.c) */
-typedef struct { uint64_t h; bool ok; } vu_hc;
+/* and the entry it was last found at in a map (m, e): a later lookup in the same map checks that
+   entry's key first (a live entry with an equal key is the one, whatever changed in between), skipping
+   the probe of the index, a likely cache miss in a big map */
+typedef struct { uint64_t h; bool ok; const void *m; int64_t e; } vu_hc;
 /* main runs on a thread with a 256 MB stack (reserved, not committed), so deeply recursive code such
    as parsers and compilers works; recursion past that still stops cleanly with "stack overflow". */
 #define VU_MAIN_STACK ((size_t)256 << 20)
