@@ -8478,3 +8478,63 @@ body and their debug information into vuc's C. They are now forced inline only u
 (VU_AINL); the older always_inline helpers (checked arithmetic, narrow lists) are unchanged. The debug
 build: 5.9 s (main before this batch: 7.1 s); instructions retired in release builds unchanged on every
 workload.
+
+## Allocation across threads: bounded free lists for par loops, batches handed over, inlined list buffers (bench/workloads)
+
+Profiling the allocation-heavy workloads (calc, lru, hof, wordfreq, sortrecs) found that calc's par
+pipeline (the sources lexed on the pool, parsed in order) spent 0.65 G of its 5.1 G on threads: run
+with `VU_THREADS=1` it took 4.46 G. The cause was general:
+
+- **Programs with par loops never had the multi-thread free lists.** Those paths were written for
+  OpenMP and tasks (`_OPENMP || VU_MT`) and were never switched on when par loops moved to Vu's own
+  pool (VU_PAR). So strings and list buffers made on a worker and freed on the main thread piled up on
+  the main thread's lists without limit while the workers called malloc for new ones, and boxed nodes
+  that each par loop hands to the shared pool were never taken back. Resident memory on macOS
+  (`/usr/bin/time -l`; the tests in `tests/memory` read `/proc`, so they pass on macOS whatever
+  happens): calc 45 MB for 300 rounds and 152 MB for 1,200 (now 8 and 9 MB), tests/memory/str_par
+  602 MB (now 12 MB), node_par 413 MB (now 4 MB). `VU_SEVERAL` (tasks, par loops on either pool) now
+  selects them.
+- **Full lists are handed between threads in batches.** Each thread keeps, per size, its list and one
+  spare batch. A full list (VU_SKEEP strings, VU_LKEEP bytes of list buffers) becomes the spare, and a
+  spare already there goes to a shared stack for that size; an empty list takes the spare, or a batch
+  from the stack, before malloc. Before, a program with tasks called malloc and free for every buffer
+  past the limit. Buffers come from malloc only when a thread's two lists and the stack are empty, so
+  together they never outnumber what was alive at once plus two batches a thread. With several threads
+  VU_LKEEP is 64 KB (was 256 KB): tests/memory/list_par took 231 MB with 256 KB, 129 MB with 128 KB
+  and 73 MB with 64 KB (158 MB before this change), for the same instructions. The slow paths are calls
+  that the fast paths end with, so `vu_sfree_` still saves no registers, and `vu_give_chunk` is out of
+  line (inlined into every node's release it stopped the C compiler inlining a type's drop into its
+  list's: 4% more instructions in calc).
+- **List literals, escaping closure environments and list drops** get and give their buffers by an
+  inlined copy of the free-list path (`vu_lalloc_in`, `vu_lfree_in`, VU_AINL); other sites still call
+  `vu_lalloc` and `vu_lfree`. calc's parser builds a two-element list for every operator: 4.61 → 4.47 G
+  on one thread.
+
+Measured against 422d9d7c (instructions retired, median of 5 for calc, 3 for the others, Apple M1 Max,
+a loaded machine; every output's md5 the same): calc 5.07 → 4.59 G (-9.6%; 4.75 G after the first
+change), lru 4.00 → 4.00 G, wordfreq 2.61 → 2.61 G, sortrecs 2.96 → 2.97 G, and hof 4.24 → 4.31 G
+(+1.6%: hof's strings stay on one thread, and the bounded lists cost it a compare on every free
+and a call on each of its 675,000 mallocs; with all the multi-thread paths cut out of its C it measures
+4.25 G). The benchmark suite: vuc check 2.16 → 2.08 G (vuc has par loops), vuc building C 2.49 →
+2.42 G (vuc's peak resident memory checking itself 274 → 270 MB), json, vjq, vjq_big, vlint and
+the benchmarks within noise (vlint and vgolint vary by 2-10%
+between runs). Attack rounds:
+1. Batches between threads: strings in all five size classes and list buffers of many sizes made on
+   par workers and dropped on the main thread, round after round (2300), and made by one task and
+   dropped by another (2301), each value checked against Python; also under `--san-pool` (the pools
+   with freed buffers poisoned), ThreadSanitizer, and release builds with 1, 3 and 10 threads.
+   Nothing found. The first version handed the whole list over when full and took a batch when
+   empty, with a cap on the shared stack: hof, whose 700,000 live labels passed the cap, freed and
+   re-malloced 344,000 of them (+4.6%); and a list going back and forth across full handed a batch
+   over and took it back on every step. Both were mine and are fixed (the spare batch, no cap).
+2. The same three programs built with `VU_CDEFS="VU_SKEEP=3 VU_LKEEP=48"`, so nearly every free and
+   allocation goes through the hand-over paths: `--san-pool`, ThreadSanitizer and 10-thread release
+   runs all clean, the same output; calc the same output. Nothing found.
+3. Inlined list buffers: list literals of Int, Str, list and Float elements and escaping closures made
+   and dropped in loops, checked against Python, in malloc and pool sanitizer modes (2302). Nothing
+   found. One of my expected values was wrong (computed by hand; Python's agreed with the program).
+
+run_quick on par_, task, spawn, box, drop, chan, autopar, pipe, node and parmap (185 passed) and on
+closure, lambda, lit, drop, env, box, enum, list_, map_, sort and memo (321 passed); run_mt.sh (2
+rounds, TSan and optimized): 80 passed, 754_http_ssrf doesn't build here (no OpenSSL headers on this
+machine, before the change too). The full gate was not run, and the memory tests weren't run on Linux.
