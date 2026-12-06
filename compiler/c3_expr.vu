@@ -25,7 +25,7 @@ fn place(var g: G, e: Node) -> Place:
   return p
 
 fn place_at(var g: G, e: Node) -> Place:
-  if e.k == "try" and e.id in g.hoisted:
+  if (e.k == "try" or e.k == "compr") and e.id in g.hoisted:
     let hv = lookup(g, g.hoisted[e.id])
     return Place(true, hv, var_lv(g, hv), g.vars[hv].ty + "", true, false)
   if e.k == "name":
@@ -226,7 +226,9 @@ fn probe_type(var g: G, e: Node) -> Str:
   let snap = snapshot(g)
   let seed = g.str_seed + ""   # (a probe's code is thrown away: it mustn't take the spare)
   g.str_seed = ""
+  g.probing += 1
   let r = gen(&g, e, "")
+  g.probing -= 1
   g.str_seed = seed
   restore(&g, snap)
   return r.ty
@@ -410,6 +412,12 @@ fn gen_kind(var g: G, e: Node, expect: Str) -> CT:
   if k == "list": return g_list(&g, e, expect)
   if k == "map": return g_map(&g, e, expect)
   if k == "try": return die_ct(g, e.line, "'?' must be applied to a whole value on its own: let v = f(x)?, x = f(x)?, return f(x)?, or f(x)? on its own line")
+  if k == "compr" and g.probing > 0:
+    let snap = snapshot(g)
+    let ct_ = compr_type(&g, compr_loop(e.kids[1]))
+    restore(&g, snap)
+    return CT("0", ct_)
+  if k == "compr": return die_ct(g, e.line, "a comprehension can't be used here (its loop runs just before the statement holding it: not in an elif condition, a constant or a default value); compute it on a line of its own first: let ys = [...]")
   if k == "orelse": return g_orelse(&g, e, expect)
   if k == "ifx": return g_ifx(&g, e, expect)
   if k == "call":
@@ -514,7 +522,7 @@ fn wrap(var g: G, pre: [Str], expr: Str, post: [Str], ret: Str) -> CT:
 
 # True if evaluating e could change state (calls, moves), so evaluation order matters.
 fn effects(var g: G, e: Node) -> Bool:
-  if e.k == "try" and e.id in g.hoisted: return false   # already evaluated, into its hidden variable
+  if (e.k == "try" or e.k == "compr") and e.id in g.hoisted: return false   # already evaluated, into its hidden variable
   if e.id in g.ecache: return g.ecache[e.id]
   let r = effects_uncached(&g, e)
   g.ecache[e.id] = r

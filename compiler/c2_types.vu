@@ -261,6 +261,7 @@ type G:
   own_str: Bool = false # some function has an 'own' Str parameter: blocks then track each name's last use
   prefix: Str = "" # the module prefix of the function being generated (geo__ for geo__area)
   hoisted: {Int: Str} = {} # ? node id -> the hidden variable holding its value (see hoist_tries)
+  probing: Int = 0         # inside probe_type: a comprehension not yet run gives its type (comprs)
   ntry: Int = 0
   spawned: [Str] = []   # functions run by spawn, each once
   ext_paths: [Str] = [] # the C files of extern blocks, in order, each once

@@ -46,10 +46,32 @@ type Hoist:
 
 fn hoist_refuse(g: G, e: Node, where: Str):
   if e.k == "try": err(g, e.line, "'?' can't be used " + where)
+  if e.k == "compr":
+    var w = where
+    let semi = find_sub(where, ";", 0)
+    if semi >= 0: w = where[0..semi]
+    err(g, e.line, "a comprehension can't be used " + w + "; compute it on a line of its own first: let ys = [...]")
+    return
   for k in e.kids: hoist_refuse(g, k, where)
+
+# Whether a comprehension calls something that may change state (then it can't move ahead of a call).
+fn compr_effect(e: Node) -> Bool:
+  if e.k == "lambda": return false
+  if e.k == "call" and not (e.kids[0].k == "name" and is_pure_builtin(e.kids[0].name)):
+    if not (e.kids[0].k == "field" and e.kids[0].name == "push" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name.startswith("$c")): return true
+  for k in e.kids:
+    if compr_effect(k): return true
+  return false
 
 fn hoist_walk(var g: G, e: Node, top: Bool, var h: Hoist):
   if e.k == "lambda": return   # its ? run when it's called, inside its own function
+  if e.k == "compr":
+    # (its loop runs just before the statement, as a hoisted '?': comprs; a ? inside it is the loop's)
+    let eff = compr_effect(e)
+    if h.effect and eff: err(g, e.line, "this comprehension is inside an expression that already did something before it (a call to its left), and it calls functions itself; move that part to its own statement first")
+    if eff: h.effect = false
+    h.found.push(copy_node(e))
+    return
   if e.k == "try":
     # what its call evaluates first: the receiver and the arguments (not the call itself). They move
     # with it, ahead of the statement and in order, so calls among them (f(g(os.env("X"))?)) reorder
@@ -105,6 +127,11 @@ fn hoist_tries(var g: G, st: Node):
   elif k == "each" or k == "match": hoist_walk(&g, st.kids[0], false, &h)
   # Inner ones come first (an outer ?'s call then reads the inner one's variable).
   for t in h.found:
+    if t.k == "compr":
+      var want = ""
+      if k == "let" and st.ty != "" and st.kids.len > 0 and st.kids[0].id == t.id: want = st.ty + ""
+      comprs(&g, t, want)
+      continue
     g.ntry += 1
     let name = "$t{g.ntry}"
     var hl = synth_node(&g, "let", t.line)
@@ -112,6 +139,75 @@ fn hoist_tries(var g: G, st: Node):
     hl.kids.push(copy_node(t))
     s_let(&g, hl)
     g.hoisted[t.id] = name
+
+# The loop of a comprehension as written (any parallel form beside it left out).
+fn compr_loop(e: Node) -> Node:
+  if e.k == "if" and e.op == "parmap" and e.kids.len >= 2: return compr_loop(e.kids[1].kids[0])
+  return copy_node(e)
+
+# The type a comprehension builds: its loop's variables declared in a scope of their own for as long
+# as it takes to find the type of each value it adds ("" if it can't be known).
+fn compr_type(var g: G, n: Node) -> Str:
+  if n.k == "if": return compr_type(&g, n.kids[1].kids[0])
+  if n.k == "exprstmt": return "[" + probe_type(&g, n.kids[0].kids[1].kids[0]) + "]"
+  if n.k == "assign":
+    let kt = probe_type(&g, n.kids[0].kids[1])
+    let vt = probe_type(&g, n.kids[1])
+    if kt == "" or vt == "": return ""
+    return "{{" + kt + ": " + vt + "}}"
+  if n.k != "range" and n.k != "each": return ""
+  var names: [Str] = []
+  var tys: [Str] = []
+  if n.k == "range":
+    names.push(n.name + "")
+    tys.push("Int")
+  else:
+    let t = probe_type(&g, n.kids[0])
+    let tk = tkind(g, t)
+    if tk == "list":
+      names.push(n.name + "")
+      tys.push(inner_of(t))
+    elif tk == "map":
+      names.push(n.name + "")
+      tys.push(map_key(t))
+      if n.name2 != "":
+        names.push(n.name2 + "")
+        tys.push(map_val(t))
+    else: err(g, n.line, "'for " + n.name + " in ...' needs a list, a map or a range like 0..n, but this is " + tn(t))
+  push_scope(&g, false)
+  let si = g.scopes.len - 1
+  for j in 0..names.len:
+    if names[j] != "_" and lookup(g, names[j]) < 0:
+      let cn = "u" + tmp(&g)
+      let v = new_var(&g, names[j], tys[j], cn, "local", false, false, n.line)
+      g.scopes[si].vars[names[j]] = v
+  let body = n.kids[n.kids.len - 1]
+  var r = ""
+  if body.kids.len > 0: r = compr_type(&g, body.kids[0])
+  g.scopes.pop()
+  return r
+
+# A comprehension, just before the statement holding it: var $cN: T = [] (or {}) and its loop, run as
+# if written there; the comprehension's value is then $cN (place_at), moved out where it's used.
+fn comprs(var g: G, e: Node, want: Str):
+  let lp = compr_loop(e.kids[1])
+  var t = want
+  if t == "":
+    let snap = snapshot(g)
+    t = compr_type(&g, lp)
+    restore(&g, snap)
+  var lt = synth_node(&g, "let", e.line)
+  lt.name = e.name + ""
+  lt.flag = true
+  if contains(t, "~void"): err(g, e.line, "this comprehension's value has no value (it calls a function that returns nothing); write the loop out")
+  if t == "" or contains(t, "~") or contains(t, "[]") or contains(t, "{{: ") or contains(t, ": }}"):
+    err(g, e.line, "can't tell the type of this comprehension's elements; give it one: let xs: [T] = [...]")
+  lt.ty = t
+  lt.kids.push(copy_node(e.kids[0].kids[0]))
+  s_let(&g, lt)
+  hoist_tries(&g, e.kids[1])
+  stmt(&g, e.kids[1])
+  g.hoisted[e.id] = e.name + ""
 
 # A [Bool] kept as bits (vu_bits in the runtime: a bit an element where that's faster, a byte
 # elsewhere; see VU_BITS): var xs = [true] * n (or false) whose name the rest of its block uses only as
