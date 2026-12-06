@@ -1,0 +1,11 @@
+# attack: a list field of a temporary optional (a call's value) can't be handed out as a view of something about to be freed
+# expect: reject can't take field 'items' out of a temporary
+type Q:
+  items: [Int]
+
+fn mk() -> Q?:
+  return Q([1])
+
+fn main():
+  let xs = mk()?.items
+  print("{xs?.len else 0}")

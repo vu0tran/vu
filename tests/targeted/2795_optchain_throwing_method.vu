@@ -1,0 +1,12 @@
+# attack: a method that can fail, called through ?., is rejected (its error and the nil would mix): unwrap first
+# expect: reject which can fail
+type Q:
+  n: Int
+
+fn check(q: Q) -> Int throws:
+  if q.n < 0: fail "neg"
+  return q.n
+
+fn main():
+  let q: Q? = Q(1)
+  print("{q?.check() else 0}")

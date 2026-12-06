@@ -630,6 +630,7 @@ fn push(var g: G, e: Node) -> CT:
   if not p.ok:
     if computed_key(&g, e.kids[0].kids[0]):
       err(g, e.line, "to change a map value, put the key in a variable first: let k = ...; m[k].push(...)")
+    oc_change(g, e.kids[0].kids[0], e.line)
     err(g, e.line, "can only push to a list stored in a variable")
   if tkind(g, p.ty) != "list": err(g, e.line, tn(p.ty) + " has no .push")
   write_check(&g, p, e.line, false)

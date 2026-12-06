@@ -1,0 +1,12 @@
+# attack: while v = p.field (a place) borrows p for the body, so assigning p inside the loop is rejected, as with if v = p.field
+# expect: reject can't be modified while the loop/binding
+type Q:
+  items: [Int]
+
+type P:
+  q: Q?
+
+fn main():
+  var p = P(Q([1]))
+  while xs = p.q?.items:
+    p.q = nil

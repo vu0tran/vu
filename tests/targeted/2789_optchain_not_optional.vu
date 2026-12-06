@@ -1,0 +1,8 @@
+# attack: ?. on a value that isn't an optional is rejected, pointing at '.'
+# expect: reject not an optional, so '?.' has nothing to skip
+type Q:
+  n: Int
+
+fn main():
+  let q = Q(1)
+  print("{q?.n}")

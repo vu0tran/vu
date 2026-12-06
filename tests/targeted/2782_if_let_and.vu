@@ -1,0 +1,30 @@
+# attack: if v = opt and cond (several conditions, the binding used in them), elif v = opt and cond, else after either test fails, and several bindings if a = f() and b = g(a)
+# expect: output adult:ann short:bo minor:cyd none ann! cyd>ann cyd@2 zed!
+type User:
+  name: Str
+  age: Int
+  boss: User?
+
+fn find(us: [User], name: Str) -> Int?:
+  for i in 0..us.len:
+    if us[i].name == name: return i
+  return nil
+
+fn kind(u: User?) -> Str:
+  if v = u and v.age >= 18 and v.name.len > 2: return "adult:" + v.name
+  elif v = u and v.age < 18: return "minor:" + v.name
+  elif v = u: return "short:" + v.name
+  else: return "none"
+
+fn main():
+  let us = [User("ann", 40, nil), User("bo", 30, nil), User("cyd", 9, User("ann", 40, nil))]
+  let os: [User?] = [User("ann", 40, nil), User("bo", 30, nil), User("cyd", 9, nil), nil]
+  var out = kind(os[0]) + " " + kind(os[1]) + " " + kind(os[2]) + " " + kind(os[3])
+  for name in ["ann", "cyd", "zed"]:
+    if i = find(us, name) and b = us[i].boss and b.age > i:
+      out += " {name}>{b.name}"
+    if i = find(us, name) and i > 0:
+      out += " {name}@{i}"
+    else:
+      out += " {name}!"
+  print(out)

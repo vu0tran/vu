@@ -47,7 +47,7 @@ fn main():
 | `Int32` | a struct field's type only: an `Int` kept in 4 bytes (see below) |
 | `Str` | an owned string of bytes: `s.len`, `s[i]` (a Byte), `s[a..b]` (a new Str), `+`, `+=`, `== <`, `s.reserve(n)` |
 | `[T]` | growable list: `xs.len`, `xs.push(v)`, `xs.pop()` (removes and returns the last element; stops the program if empty), `xs.truncate(n)` (keeps the first n), `xs.copy_within(to, from, n)` (as memmove; plain values only), `xs[i]` (bounds-checked), `xs[a..b]` (a slice, below), `xs.reserve(n)` |
-| `T?` | optional: either a `T` or `nil` (`Int?`, `Str?`, `[T]?`, a struct or enum...; not a capability or another optional). Recursive types must use it (or a list or map). Read it with `if x = opt:` or `opt else default` (see Errors). |
+| `T?` | optional: either a `T` or `nil` (`Int?`, `Str?`, `[T]?`, a struct or enum...; not a capability or another optional). Recursive types must use it (or a list or map). Read it with `if x = opt:`, `opt else default` (see Errors) or `opt?.field` (Control flow). |
 | `{K: V}` | map from Int, Byte, Bool or Str keys to any value (see Maps) |
 | `(A, B)` | tuple: two to 16 values, elements `t.0`, `t.1`... (see Tuples, below) |
 | `type Name:` | a struct, fields listed below it (`x, y: Float` declares two fields) |
@@ -599,7 +599,8 @@ print((lookup(k) else "?") + "!")             # else binds loosest: parentheses 
 
 - An optional held in a field or list element whose value isn't plain data or a `Str` (a list, a
   struct) can't be taken out by `else` (that would move it out of its owner): unwrap it in place
-  with `if x = ...:`. A whole local variable is moved out, as `let` would.
+  with `if x = ...:`, or read a field of it with `x?.name` (Control flow). A whole local variable is
+  moved out, as `let` would.
 
 ### Typed errors
 
@@ -1355,7 +1356,9 @@ elif cond: ...
 else: ...
 if v = opt: ...          # unwrap an optional (read-only binding)
 if var v = opt: ...      # unwrap with write access
+if v = opt and v > 0: ...    # conditions after a binding see it
 while cond: ...
+while v = opt: ...       # unwrap again on every pass; the loop ends at the first nil
 for i in 0..n: ...       # 0 to n-1
 for i in 1..=n by 2: ... # inclusive, step 2
 for x in xs: ...         # read each element
@@ -1379,6 +1382,37 @@ interpolations, conditions), binds looser than `or`, and chains: `"neg" if n < 0
 literal beside a Float is a Float. A move in one value is a move on that path only, as in an if
 statement. A `?` can't be inside it, and an `else` fallback before its `if` needs parentheses:
 `(f(x) else 0) if c else 1`.
+
+**Bindings in conditions.** `if v = opt and cond:` (and `elif`) tests `cond` with `v` bound; the
+else runs when opt is nil or cond is false. More bindings may follow, `if a = f() and b = g(a):`,
+but then not an elif or else (it would be the else of the later bindings too: nest the ifs). `or`
+can't follow a binding, and a `?` can't be in a condition after one (it would run before the
+binding is made). What the condition
+moves is moved on some paths only. `while v = opt:` (and `while var v`, with the same `and` forms)
+is `while true:` / `if v = opt: ...` / `else: break`: opt is evaluated again on every pass, `break`
+and `continue` work as in any loop, and `v` borrows as in an `if`: a place it binds can't change in
+the body (`while x = s.next` freezes `s`), while a call's value is the pass's own, so
+`while x = pop_front(&q):` may change `q`. A `?` in it runs on every pass.
+
+**Optional chaining.** `x?.name` reads a field of an optional `x: T?`: the field's value as an
+optional, nil when x is nil. A field that is already optional isn't wrapped again, so chains work:
+`p.boss?.address?.city`. `x?.m(args)` calls a method the same way (its arguments run only when x
+isn't nil). With `else`: `p.q?.n else 0`.
+
+```
+let n = user.boss?.age            # Int?
+let city = user.boss?.home?.city else "?"
+cart?.push(item)                  # a method that changes its receiver binds x for writing, as if var
+```
+
+- What it gives follows a field read: plain data and `Str` are copied; a list or struct field is a
+  read-only view into x (x can't change while it lives; one of a call's value can't be taken: store
+  it first). Nothing can be assigned or pushed through it: unwrap with `if var v = x:`.
+- The `.` after it applies to the optional: `x?.items.len` is an error, `x?.items?.len` an `Int?`.
+- A method that can fail can't be called through `?.`.
+- `?.` is one token, and after a call that can fail it keeps the meaning it had: `f()?.name` passes
+  f's error on, then reads the field (the type tells the two apart: a call that can fail, or an
+  optional). `f()??.name`, for a call that can fail returning an optional, does both.
 
 Operators: `+ - * / %` (Int `/` truncates), `<< >> & | ^` (Int and Byte), `== != < > <= >=`,
 `and or not` (`and` and `or` stop as soon as the answer is known, so `i < xs.len and xs[i] > 0` is

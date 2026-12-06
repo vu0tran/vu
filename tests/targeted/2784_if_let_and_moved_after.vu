@@ -1,0 +1,10 @@
+# attack: a list moved by the condition after a binding is moved on some paths, so using it after the if is rejected
+# expect: reject may have been moved
+fn eat(own xs: [Str]) -> Bool:
+  return xs.len > 1
+
+fn main():
+  let o: Int? = 3
+  let xs = ["a", "b"]
+  if v = o and eat(xs): print("{v}")
+  print("{xs.len}")

@@ -1,0 +1,11 @@
+# attack: a method that changes its receiver, called through ?. on an optional held by a let, is rejected as a write to the let
+# expect: reject can't be modified; declare it with 'var'
+type Q:
+  n: Int
+
+fn add(var q: Q, x: Int):
+  q.n += x
+
+fn main():
+  let q: Q? = Q(1)
+  q?.add(5)

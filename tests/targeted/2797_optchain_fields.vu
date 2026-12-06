@@ -1,0 +1,36 @@
+# attack: x?.field of every kind of field (Int, Str copied, Str? copied, a nested optional not wrapped twice, a list as a view, .len), chains a?.b?.c, with else, if v = x?.f, on a list element, on a call's value (freed after), and nil at each step
+# expect: output 3 0 a=3 three none tri 4 -1 -2 items=2 2 0 5 two! ? 1 105 v_
+type Q:
+  n: Int
+  name: Str
+  nick: Str?
+  items: [Int]
+  inner: Q?
+
+type P:
+  q: Q?
+  k: Int
+
+fn find(qs: [Q], n: Int) -> Q?:
+  for q in qs:
+    if q.n == n: return Q(q.n, q.name + "!", nil, [q.n], nil)
+  return nil
+
+fn main():
+  let p = P(Q(3, "three", "tri", [1, 2], Q(4, "four", nil, [], nil)), 1)
+  let e = P(nil, 2)
+  var out = "{p.q?.n else 0} {e.q?.n else 0}"
+  let a = p.q?.n
+  if v = a: out += " a={v}"
+  let s = p.q?.name
+  out += " " + (s else "?") + " " + (e.q?.name else "none") + " " + (p.q?.nick else "-")
+  out += " {p.q?.inner?.n else -1} {p.q?.inner?.inner?.n else -1} {p.q?.inner?.nick?.len else -2}"
+  if xs = p.q?.items: out += " items={xs.len}"
+  out += " {p.q?.items?.len else 0} {e.q?.items?.len else 0} {p.q?.name?.len else 0}"
+  let qs = [Q(1, "one", nil, [], nil), Q(2, "two", nil, [7], nil)]
+  out += " " + (find(qs, 2)?.name else "?") + " " + (find(qs, 5)?.name else "?") + " {find(qs, 1)?.n else 0}"
+  let os: [Q?] = [Q(5, "five", "v", [], nil), nil]
+  var tot = 0
+  for i in 0..os.len: tot += os[i]?.n else 100
+  out += " {tot} " + (os[0]?.nick else "") + (os[1]?.nick else "_")
+  print(out)

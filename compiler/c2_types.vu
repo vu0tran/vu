@@ -1863,7 +1863,7 @@ fn payload(g: G, en: Str, k: Int, ptr: Str) -> Str:
 
 fn field_type(g: G, bt: Str, name: Str, line: Int) -> Str:
   let k = tkind(g, bt)
-  if k == "opt": err(g, line, "this value is a " + tn(bt) + " and may be nil; unwrap it first (if x = ...:) or give a default for nil: (x else default)")
+  if k == "opt": err(g, line, "this value is a " + tn(bt) + " and may be nil; unwrap it first (if x = ...:), give a default for nil: (x else default), or read the field as an optional: x?." + name)
   if k == "list": err(g, line, "lists have .len and .push(x), not ." + name)
   if bt == "Str": err(g, line, "strings have .len, not ." + name)
   if bt == "Os": err(g, line, "Os has the methods .run(args), .output(args), .env(name), .read_stdin(n), .clock(), .time(), .sleep(seconds) and .signals()")

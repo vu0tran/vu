@@ -1,0 +1,25 @@
+# attack: while v = f(&q) evaluated again on every pass while the body changes q (the call's value is its own, so nothing stays borrowed), with continue and break
+# expect: output 3,4,5,41, 6 6 0
+type Queue:
+  items: [Int]
+  head: Int
+
+fn pop_front(var q: Queue) -> Int?:
+  if q.head >= q.items.len: return nil
+  q.head += 1
+  return q.items[q.head - 1]
+
+fn main():
+  var q = Queue([3, 1, 4, 1, 5], 0)
+  var out = ""
+  var passes = 0
+  while v = pop_front(&q):
+    passes += 1
+    if v == 1: continue
+    out += "{v},"
+    if v % 2 == 0 and q.items.len < 9: q.items.push(v * 10 + 1)
+    if v > 40: break
+  var empty = Queue([], 0)
+  var n = 0
+  while v = pop_front(&empty): n += v
+  print(out + " {passes} {q.head} {n}")

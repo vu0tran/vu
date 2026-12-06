@@ -44,12 +44,23 @@ type Hoist:
   found: [Node]
   effect: Bool
 
-fn hoist_refuse(g: G, e: Node, where: Str):
-  if e.k == "try": err(g, e.line, "'?' can't be used " + where)
-  for k in e.kids: hoist_refuse(g, k, where)
+fn hoist_refuse(var g: G, e: Node, where: Str):
+  if e.k == "try" and not oc_try(&g, e): err(g, e.line, "'?' can't be used " + where)
+  for k in e.kids: hoist_refuse(&g, k, where)
+
+# the try under x?.name when that's optional chaining (oc_chain), not a ? to hoist
+fn oc_try(var g: G, e: Node) -> Bool:
+  return e.k == "try" and e.op == "?." and e.kids.len == 1 and not throwing_call(&g, e.kids[0])
 
 fn hoist_walk(var g: G, e: Node, top: Bool, var h: Hoist):
   if e.k == "lambda": return   # its ? run when it's called, inside its own function
+  if oc_try(&g, e):
+    hoist_walk(&g, e.kids[0], false, &h)
+    return
+  if e.k == "letand":
+    hoist_walk(&g, e.kids[0], false, &h)
+    hoist_refuse(&g, e.kids[1], "in a condition after a binding (it would run before the binding is made); test it inside the block")
+    return
   if e.k == "try":
     # what its call evaluates first: the receiver and the arguments (not the call itself). They move
     # with it, ahead of the statement and in order, so calls among them (f(g(os.env("X"))?)) reorder
@@ -66,18 +77,18 @@ fn hoist_walk(var g: G, e: Node, top: Bool, var h: Hoist):
     return
   if e.k == "bin" and (e.op == "and" or e.op == "or"):
     hoist_walk(&g, e.kids[0], false, &h)
-    hoist_refuse(g, e.kids[1], "on the right of '" + e.op + "' (it would run even when '" + e.op + "' skips that side); use an if instead")
+    hoist_refuse(&g, e.kids[1], "on the right of '" + e.op + "' (it would run even when '" + e.op + "' skips that side); use an if instead")
     return
   if e.k == "ifx":
     hoist_walk(&g, e.kids[0], false, &h)
-    hoist_refuse(g, e.kids[1], "in an if expression's value (it would run even when that value isn't chosen); use an if statement")
-    hoist_refuse(g, e.kids[2], "in an if expression's value (it would run even when that value isn't chosen); use an if statement")
+    hoist_refuse(&g, e.kids[1], "in an if expression's value (it would run even when that value isn't chosen); use an if statement")
+    hoist_refuse(&g, e.kids[2], "in an if expression's value (it would run even when that value isn't chosen); use an if statement")
     return
   if e.k == "orelse":
     hoist_walk(&g, e.kids[0], top, &h)
-    if not e.flag: hoist_refuse(g, e.kids[1], "in an 'else' fallback (it would run even when the fallback isn't needed)")
+    if not e.flag: hoist_refuse(&g, e.kids[1], "in an 'else' fallback (it would run even when the fallback isn't needed)")
     elif (e.kids[1].k == "return" or e.kids[1].k == "fail") and e.kids[1].kids.len > 0:
-      hoist_refuse(g, e.kids[1].kids[0], "in an 'else " + e.kids[1].k + "' value (it would run even when the call succeeds)")
+      hoist_refuse(&g, e.kids[1].kids[0], "in an 'else " + e.kids[1].k + "' value (it would run even when the call succeeds)")
     return
   if e.k == "call":
     for i in 0..e.kids.len: hoist_walk(&g, e.kids[i], false, &h)
@@ -97,7 +108,7 @@ fn hoist_tries(var g: G, st: Node):
     hoist_walk(&g, st.kids[1], true, &h)   # the value is computed before the target's index
     hoist_walk(&g, st.kids[0], false, &h)
   elif k == "if": hoist_walk(&g, st.kids[0], false, &h)
-  elif k == "while": hoist_refuse(g, st.kids[0], "in a while condition, which runs again on every pass; write 'while true:', then 'let c = ...?' and 'if not c: break' inside")
+  elif k == "while": hoist_refuse(&g, st.kids[0], "in a while condition, which runs again on every pass; write 'while true:', then 'let c = ...?' and 'if not c: break' inside")
   elif k == "range":
     hoist_walk(&g, st.kids[0], false, &h)
     hoist_walk(&g, st.kids[1], false, &h)
@@ -1418,6 +1429,8 @@ fn stmt_value(var g: G, e: Node, expect: Str) -> CT:
   if e.k != "try": return value(&g, e, expect)
   let call = e.kids[0]
   if not throwing_call(&g, call):
+    let st = static_type(&g, call)
+    if st != "" and tkind(g, st) == "opt": err(g, e.line, "'?' passes on the error of a call to a function marked throws, and this is an optional (" + tn(st) + "); to read its field when it isn't nil, write ?. with no space (x?.name)")
     err(g, e.line, "'?' passes on the error of a call to a function marked throws, and this isn't one")
   if not g.fails and g.lam_names.len > 0:
     err(g, e.line, "'?' can only be used inside a closure that can fail: mark it (fn(x: T) -> R throws => ...) or pass it where a function that throws is expected; or handle the error with 'else'")
@@ -2592,6 +2605,7 @@ fn s_assign(var g: G, n: Node) -> Bool:
       err(g, n.line, "strings can't be changed in place; build a new one, or use a [Byte] list")
     if computed_key(&g, target):
       err(g, n.line, "to change part of a map value, put the key in a variable first: let k = ...; m[k].x = ...")
+    oc_change(g, target, n.line)
     err(g, n.line, "can't assign to this (constants can't change)")
   write_check(&g, p, n.line, n.op == "=")
   if p.nlw != "": return nl_assign(&g, n, p)
@@ -3071,9 +3085,15 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
     return
   open(&g, "{{")
   push_scope(&g, false)
-  let r = gen(&g, n.kids[0], "")
+  # (if v = opt and cond: kids[0] is a "letand": the optional, then the condition, read with v bound)
+  let la = n.kids[0].k == "letand"
+  var r = GR("", "", no_place())
+  if la: r = gen(&g, n.kids[0].kids[0], "")
+  else: r = gen(&g, n.kids[0], "")
   let t = r.ty
-  if tkind(g, t) != "opt": err(g, n.line, "'if " + n.name + " = ...' needs an optional value (T?), but this is " + tn(t))
+  var word = "if"
+  if n.op == "while": word = "while"
+  if tkind(g, t) != "opt": err(g, n.line, "'" + word + " " + n.name + " = ...' needs an optional value (T?), but this is " + tn(t))
   var subj = ""
   let inl = opt_inline(g, t)
   if not r.p.ok:
@@ -3093,6 +3113,11 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
     else: emit(&g, ct(g, t) + " " + subj + " = " + r.p.code + ";")
   let bt = inner_of(t)
   let snap = snapshot(g)
+  # (with a condition, an else runs when either test fails: a flag says whether the block ran)
+  var okv = ""
+  if la and n.kids.len == 3:
+    okv = tmp(&g)
+    emit(&g, "bool " + okv + " = false;")
   if inl: open(&g, "if (" + subj + "->has) {{")
   else: open(&g, "if (" + subj + ") {{")
   if r.p.ok:
@@ -3105,21 +3130,50 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
   declare(&g, v)
   if inl: emit(&g, ct(g, bt) + " *" + vc + " = &" + subj + "->v;")
   else: emit(&g, ct(g, bt) + " *" + vc + " = " + subj + ";")
-  let div = run_block(&g, n.kids[1])
-  if r.p.ok: g.vars[r.p.root].frozen.pop()
-  if not div: ends.push(snapshot(g))
-  restore(&g, snap)
-  close(&g)
-  else_part(&g, n, &ends)
+  if not la:
+    let div = run_block(&g, n.kids[1])
+    if r.p.ok: g.vars[r.p.root].frozen.pop()
+    if not div: ends.push(snapshot(g))
+    restore(&g, snap)
+    close(&g)
+    else_part(&g, n, &ends)
+  else:
+    # the condition, in v's scope (what it makes is dropped after the block, on both paths); the
+    # block in a scope of its own
+    let c = value(&g, n.kids[0].kids[1], "Bool")
+    let snapc = snapshot(g)
+    open(&g, "if (" + c.code + ") {{")
+    if okv != "": emit(&g, okv + " = true;")
+    let div = block(&g, n.kids[1], false)
+    if not div: ends.push(snapshot(g))
+    restore(&g, snapc)
+    close(&g)
+    let sc = g.scopes.pop()
+    emit_drops_scope(&g, sc)
+    var u = sc.unfreeze.len - 1
+    while u >= 0:
+      g.vars[sc.unfreeze[u]].frozen.pop()
+      u -= 1
+    if r.p.ok: g.vars[r.p.root].frozen.pop()
+    close(&g)
+    # (the else: what the condition moves is moved on some paths there, as it runs only when opt isn't nil)
+    let after = snapshot(g)
+    restore(&g, snap)
+    merge(&g, [snap_copy(snap), after])
+    if okv == "": ends.push(snapshot(g))
+    else: else_open(&g, n, &ends, "if (!" + okv + ") {{")
   let sc = g.scopes.pop()
   emit_drops_scope(&g, sc)
   close(&g)
 
 fn else_part(var g: G, n: Node, var ends: [Snap]):
+  else_open(&g, n, &ends, "else {{")
+
+fn else_open(var g: G, n: Node, var ends: [Snap], head: Str):
   if n.kids.len < 3:
     ends.push(snapshot(g))
     return
-  open(&g, "else {{")
+  open(&g, head)
   let els = n.kids[2]
   # An elif whose condition has a ? is an if statement in an else block, so the ? is moved to just
   # before it, inside the else (it runs only when the earlier conditions were false).
