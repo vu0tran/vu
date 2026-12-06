@@ -163,6 +163,7 @@ type Prog:
   # (staticcheck's facts about the standard library, built on first use: ssa.run)
   ssa_noret: {Str: Bool} = {}
   ssa_pure: {Str: Bool} = {}
+  std_syms: {Str: [Str]} = {}   # (govet stdversion's table of newer standard library symbols, built on first use)
   trace: Bool = false   # (VGOLINT_T=1: each imported file parsed, on stderr)
   fnames: {Int: Str} = {}   # (errcheck.full_name of each object asked about)
   body_packages: {Int: Int} = {}
