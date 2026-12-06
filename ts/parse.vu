@@ -571,6 +571,68 @@ fn skip_body(var p: Parser) -> Int:
   expect(&p, T_RBRACE)
   return fin(&p, id)
 
+# (the module graph reads a file's top level only: an object type or interface body whose members
+# are all `name: T;` or `name?: T,` with T a number, a plain string or a name, so that it can't hold
+# a syntax error that would drop the file's record, is skipped at once. -1: parse it)
+fn simple_members(p: Parser) -> Int:
+  if p.t.lite <= 0 or p.sc.tok != T_LBRACE: return -1
+  let n = p.sc.src.len
+  var i = p.sc.ts + 1
+  while true:
+    while i < n and (p.sc.src[i] == ' ' or p.sc.src[i] == '\n' or p.sc.src[i] == '\t' or p.sc.src[i] == '\r'): i += 1
+    if i >= n: return -1
+    if p.sc.src[i] == '}': return i
+    # a name
+    let c = p.sc.src[i]
+    if not ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' or c == '$'): return -1
+    let m0 = i
+    i = scan.name_end(p.sc.src, i + 1)
+    let mn = i - m0
+    if (mn == 3 and (p.sc.src[m0..i] == "new" or p.sc.src[m0..i] == "get" or p.sc.src[m0..i] == "set")) or (mn == 8 and p.sc.src[m0..i] == "readonly"): return -1
+    while i < n and (p.sc.src[i] == ' ' or p.sc.src[i] == '\t'): i += 1
+    if i < n and p.sc.src[i] == '?': i += 1
+    if i >= n or p.sc.src[i] != ':': return -1
+    i += 1
+    while i < n and (p.sc.src[i] == ' ' or p.sc.src[i] == '\t'): i += 1
+    if i >= n: return -1
+    # its type
+    let v = p.sc.src[i]
+    if v >= '0' and v <= '9':
+      while i < n and p.sc.src[i] >= '0' and p.sc.src[i] <= '9': i += 1
+    elif v == '"' or v == '\'':
+      i += 1
+      while i < n and p.sc.src[i] != v and p.sc.src[i] != '\\' and p.sc.src[i] != '\n': i += 1
+      if i >= n or p.sc.src[i] != v: return -1
+      i += 1
+    elif (v >= 'a' and v <= 'z') or (v >= 'A' and v <= 'Z') or v == '_' or v == '$':
+      let s0 = i
+      i = scan.name_end(p.sc.src, i + 1)
+      let w = p.sc.src[s0..i]
+      if not simple_type_name(w): return -1
+    else: return -1
+    while i < n and (p.sc.src[i] == ' ' or p.sc.src[i] == '\t'): i += 1
+    if i >= n: return -1
+    if p.sc.src[i] == ';' or p.sc.src[i] == ',': i += 1
+    elif p.sc.src[i] != '}': return -1
+  return -1
+
+# (a name that is a whole type: not a keyword that starts a longer one or a reserved word)
+fn simple_type_name(w: Str) -> Bool:
+  if w.len < 2 or w.len > 10 or w[0] < 'a' or w[0] > 'z': return true
+  for r in ["typeof", "keyof", "infer", "unique", "readonly", "new", "import", "asserts", "abstract", "is", "extends", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum", "export", "finally", "for", "function", "if", "in", "instanceof", "return", "super", "switch", "throw", "try", "var", "while", "with", "let", "yield", "await", "static", "implements", "interface", "package", "private", "protected", "public", "declare", "module", "namespace", "type", "out", "accessor", "satisfies", "as", "asserts", "get", "set"]:
+    if w == r: return false
+  return true
+
+fn skip_simple(var p: Parser, e: Int) -> Int:
+  let pos = p.sc.ts
+  let id = n(&p, ast.N_BLOCK, pos)
+  p.sc.i = e
+  next(&p)
+  let none = take_list(&p)
+  p.t.nd[id].a = lst_put(&p, none, pos)
+  expect(&p, T_RBRACE)
+  return fin(&p, id)
+
 fn block(var p: Parser) -> Int:
   return block_s(&p, true)
 
@@ -1736,7 +1798,9 @@ fn interface_decl(var p: Parser, mods: Int, pos: Int) -> Int:
       hs.push(heritage(&p, true, -1))
       if not eat(&p, T_COMMA): break
     p.t.nd[id].b = lst_put(&p, hs, hpos)
-  p.t.nd[id].c = type_members(&p)
+  let se = simple_members(p)
+  if se >= 0: p.t.nd[id].c = skip_simple(&p, se)
+  else: p.t.nd[id].c = type_members(&p)
   sv_close(&p, ts0)
   return fin(&p, id)
 
@@ -2155,6 +2219,8 @@ fn primary_type(var p: Parser) -> Int:
     p.t.nd[id].a = lst_put(&p, els, pos)
     return fin(&p, id)
   if k == T_LBRACE:
+    let se = simple_members(p)
+    if se >= 0: return skip_simple(&p, se)
     if is_mapped_type(&p):
       # (a conditional type is allowed again inside, as in an object type)
       let wasm = p.no_cond
