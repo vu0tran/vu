@@ -1618,6 +1618,11 @@ static inline int64_t vu_scan_lim(int64_t lim, int64_t b, int64_t sub) {
     if (b < -((int64_t)1 << 60) || b > ((int64_t)1 << 60)) return -((int64_t)1 << 62);
     return b - sub < lim ? b - sub : lim;
 }
+/* the length past a span's start v (s[i + v + k]): len - v, or out of range for vu_scan_lim when v is */
+static inline int64_t vu_scan_rel(int64_t len, int64_t v) {
+    if (v < -((int64_t)1 << 60) || v > ((int64_t)1 << 60)) return -((int64_t)1 << 62);
+    return len - v;
+}
 /* n bytes from p to d, a short run without a call: two overlapping loads and stores */
 static inline void vu_copy_small(uint8_t *d, const uint8_t *p, int64_t n) {
     if (n >= 8 && n <= 16) {
