@@ -1,0 +1,9 @@
+# attack: a scan of a span at a variable start whose bound lets it run past the string's end: the blocks stop short of the end, and the pass that reads past it fails as written
+# expect: panic index 40 out of bounds for a string of length 40
+fn main():
+  let s = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN"
+  let o = 5
+  let n = 100
+  var i = 0
+  while i < n and s[i + o] != '#': i += 1
+  print("{i}")

@@ -1,0 +1,8 @@
+# attack: s += str([...]) whose byte() fails part way: the panic is byte()'s, from the element as written, before anything is appended
+# expect: panic 300 does not fit in a Byte (0..255)
+fn main():
+  var s = "ab"
+  let n = 300
+  for k in 0..2:
+    s += str(['x', byte(n - 300 + 300 * k), 'y'])
+  print(s)

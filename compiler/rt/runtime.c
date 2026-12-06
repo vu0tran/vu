@@ -1332,7 +1332,14 @@ static void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {
     return d;
 }
 static vu_str vu_str_lit(const char *p, int64_t n) { vu_str s = { (uint8_t *)p, n, 0 }; return s; }
-static void vu_str_reserve(vu_str *s, int64_t extra) {
+/* Room for extra more bytes: the common case (an owned buffer with room) inline at every append,
+   the rest (a first allocation, growing, a borrowed or stack buffer, a bad count) in vu_str_grow. */
+static void vu_str_grow(vu_str *s, int64_t extra);
+static inline void vu_str_reserve(vu_str *s, int64_t extra) {
+    if (__builtin_expect(s->cap > 0 && extra >= 0 && s->len <= s->cap - extra, 1)) return;
+    vu_str_grow(s, extra);
+}
+static void vu_str_grow(vu_str *s, int64_t extra) {
     if (extra < 0 || s->len > INT64_MAX / 2 - extra) vu_oom();
     int64_t need = s->len + extra;
     /* (cap below -1: a buffer of -cap - 1 bytes that isn't the string's to free, as print's on the stack) */
@@ -1362,23 +1369,20 @@ static void vu_str_reserve_n(vu_str *s, int64_t n, int line) {
     if (n < 0) vu_fail(line, "reserve(%lld): the count can't be negative", (long long)n);
     vu_str_reserve(s, n);
 }
-static void vu_str_cat_bytes(vu_str *s, const uint8_t *p, int64_t n) {
+static inline void vu_str_cat_bytes(vu_str *s, const uint8_t *p, int64_t n) {
     vu_str_reserve(s, n);
     if (n) memcpy(s->data + s->len, p, (size_t)n);
     s->len += n;
 }
 /* s += a + b + ... (append_fused): room for extra more bytes, with the common case (an owned buffer
    with room) inline; then each piece is put with no check of its own. */
-static inline void vu_str_room(vu_str *s, int64_t extra) {
-    if (__builtin_expect(s->cap > 0 && extra >= 0 && s->len <= s->cap - extra, 1)) return;
-    vu_str_reserve(s, extra);
-}
+static inline void vu_str_room(vu_str *s, int64_t extra) { vu_str_reserve(s, extra); }
 static inline void vu_str_put(vu_str *s, const uint8_t *p, int64_t n) {
     if (n) memcpy(s->data + s->len, p, (size_t)n);
     s->len += n;
 }
-static void vu_str_cat(vu_str *s, const vu_str *t) {
-    if (s == t) {  /* s += s: copy the length first, since growing s moves its bytes */
+static inline void vu_str_cat(vu_str *s, const vu_str *t) {
+    if (__builtin_expect(s == t, 0)) {  /* s += s: copy the length first, since growing s moves its bytes */
         int64_t n = s->len;
         vu_str_reserve(s, n);
         memcpy(s->data + n, s->data, (size_t)n);
@@ -1614,6 +1618,11 @@ static inline int64_t vu_scan_lim(int64_t lim, int64_t b, int64_t sub) {
     if (b < -((int64_t)1 << 60) || b > ((int64_t)1 << 60)) return -((int64_t)1 << 62);
     return b - sub < lim ? b - sub : lim;
 }
+/* the length past a span's start v (s[i + v + k]): len - v, or out of range for vu_scan_lim when v is */
+static inline int64_t vu_scan_rel(int64_t len, int64_t v) {
+    if (v < -((int64_t)1 << 60) || v > ((int64_t)1 << 60)) return -((int64_t)1 << 62);
+    return len - v;
+}
 /* n bytes from p to d, a short run without a call: two overlapping loads and stores */
 static inline void vu_copy_small(uint8_t *d, const uint8_t *p, int64_t n) {
     if (n >= 8 && n <= 16) {
@@ -1636,19 +1645,24 @@ static inline vu_str vu_str_view(const vu_str *s, int64_t a, int64_t b, int line
     vu_str r = {s->data ? s->data + a : NULL, b - a, -1};
     return r;
 }
-/* s[a..b]: a new string of exactly those bytes */
-static inline vu_str vu_str_slice(const vu_str *s, int64_t a, int64_t b, int line) {
-    if (__builtin_expect(a < 0 || b < a || b > s->len, 0))
-        vu_fail(line, "slice %lld..%lld out of bounds for a string of length %lld", (long long)a, (long long)b, (long long)s->len);
+/* n bytes of s from a (in bounds) as a string of their own: a new buffer of exactly those bytes, or,
+   when s is static text (cap 0: never freed), those bytes where they are, static text too. */
+static inline vu_str vu_str_piece(const vu_str *s, int64_t a, int64_t n) {
     vu_str r = {0};
-    int64_t n = b - a;
     if (n == 0) return r;
+    if (s->cap == 0) { r.data = s->data + a; r.len = n; return r; }
     int64_t c = n;
     r.data = vu_salloc(&c);
     r.len = n;
     r.cap = c;
     vu_copy_small(r.data, s->data + a, n);
     return r;
+}
+/* s[a..b]: a new string of exactly those bytes */
+static inline vu_str vu_str_slice(const vu_str *s, int64_t a, int64_t b, int line) {
+    if (__builtin_expect(a < 0 || b < a || b > s->len, 0))
+        vu_fail(line, "slice %lld..%lld out of bounds for a string of length %lld", (long long)a, (long long)b, (long long)s->len);
+    return vu_str_piece(s, a, b - a);
 }
 /* s = s[a..b], s a variable (the assignment drops its old value): the same check as s[a..b]. When s
    owns its buffer the bytes stay in it, moved to the front (s = s[0..k] only shortens it): no
@@ -2062,8 +2076,7 @@ static bool vu_split_next(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
         if (i >= s->len) { *pos = -1; return false; }
         int64_t j = i;
         while (j < s->len && !vu_is_ws(s->data[j])) j++;
-        *out = (vu_str){0};
-        vu_str_cat_bytes(out, s->data + i, j - i);
+        *out = vu_str_piece(s, i, j - i);
         *pos = j;
         return true;
     }
@@ -2079,8 +2092,7 @@ static bool vu_split_next(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
         j++;
     }
     int64_t end = hit ? j : s->len;
-    *out = (vu_str){0};
-    vu_str_cat_bytes(out, s->data ? s->data + i : NULL, end - i);
+    *out = vu_str_piece(s, i, end - i);
     *pos = hit ? end + sep->len : -1;
     return true;
 }
@@ -3319,7 +3331,10 @@ static int64_t vu_red_nch(int64_t a, int64_t b) {
 }
 /* chunk c's first pass of a..b in nch chunks */
 static inline int64_t vu_red_lo(int64_t a, int64_t b, int64_t c, int64_t nch) {
-    return (int64_t)((uint64_t)a + (uint64_t)((unsigned __int128)((uint64_t)b - (uint64_t)a) * (uint64_t)c / (uint64_t)nch));
+    uint64_t s = (uint64_t)b - (uint64_t)a;
+    /* (s * c fits in 64 bits unless the range is over 2^32 passes: no 128-bit division, a library call) */
+    if (__builtin_expect(s <= UINT32_MAX && (uint64_t)c <= UINT32_MAX, 1)) return (int64_t)((uint64_t)a + s * (uint64_t)c / (uint64_t)nch);
+    return (int64_t)((uint64_t)a + (uint64_t)((unsigned __int128)s * (uint64_t)c / (uint64_t)nch));
 }
 /* |s| plus the chunks' absolute sums fits in an Int: no order of the adds can overflow */
 static bool vu_red_fits(int64_t s, const int64_t *pa, int64_t n) {

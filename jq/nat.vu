@@ -64,10 +64,9 @@ fn names() -> [Str]:
 
 # The id of native name/arity, or -1.
 fn lookup(name: Str, arity: Int) -> Int:
-  let key = name + "/{arity}:"
-  let ns = names()
-  for i in 0..ns.len:
-    if ns[i].startswith(key): return i
+  # (found in the text itself: the entry's id is how many entries come before it)
+  let at = (" " + NATIVES).find(" " + name + "/{arity}:")
+  if at >= 0: return NATIVES[0..at].count(" ")
   if arity == 0:
     let m1 = MATH1.split(" ")
     for i in 0..m1.len:
@@ -2534,9 +2533,7 @@ fn fed_lines(var it: It) -> Int:
     var lim = start + 4095
     if lim > fend: lim = fend
     var i = start
-    for ch in it.st.b[start..lim]:
-      if ch == '\n': break
-      i += 1
+    while i < lim and it.st.b[i] != '\n': i += 1
     if i == lim and lim == it.iend and lim < start + 4095 and f + 1 >= it.istarts.len and it.st.b.len == it.iend and more_input(&it):
       # jq reads its piece of the line whole: the rest of it is still to come
       continue

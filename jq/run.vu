@@ -253,10 +253,10 @@ fn new_it(ffi: Ffi, fs: Fs, os: Os) -> It:
 
 fn nat_kinds() -> [Int]:
   var ks: [Int] = []
-  let ns = nat.names()
-  for i in 0..ns.len:
-    if nat.is_val(i): ks.push(0)
-    else: ks.push(1 + nat.nvals(i))
+  for e in nat.names():
+    let k = e[e.find(":") + 1..e.len]
+    if k == "v": ks.push(0)
+    else: ks.push(1 + (int(k[1..k.len]) else 0))
   return ks
 
 fn append_bytes(var it: It, s: V):
@@ -2852,7 +2852,7 @@ fn is_simple(it: It, n: Int) -> Bool:
       if not it.simple[it.ast.kids[nd.b + i]]: return false
     return true
   if k == lang.N_CALL:
-    if nd.d != CT_NATIVE or not nat.is_val(nd.e): return false
+    if nd.d != CT_NATIVE or not (nd.e >= nat.NM_MATH1 or it.nkind[nd.e] == 0): return false
     for i in 0..nd.c:
       if not it.simple[it.ast.kids[nd.b + i]]: return false
     return true

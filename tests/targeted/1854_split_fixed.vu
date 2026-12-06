@@ -1,0 +1,44 @@
+# attack: s.split(sep) and s.split() of fixed text (a literal, a const, consts joined with +) split when compiling, into a static table: a separator at both ends and twice in a row, overlapping matches ("aaa" by "aa"), a separator longer than the text, empty text, whitespace of every kind and only whitespace, non-ASCII bytes and escapes; each the same as splitting the same text built at run time, the list changed afterwards (push, element append) and moved
+# expect: output 4:,a,,b|2:,a|1:ab|1:|4:x,y,z,w|0:|3:é,ü,√|3:"q",\,|5:k1,k2,v,x,y|b|same 9|5:,a,,b,!|ok
+const A = "k1=k2"
+const B = "=v=x=y"
+const AB = A + B
+
+fn show(xs: [Str]) -> Str:
+  return "{xs.len}:" + ",".join(xs)
+
+fn rt(s: Str) -> Str:
+  return "" + s
+
+fn main():
+  var outs: [Str] = []
+  outs.push(show(",a,,b".split(",")))
+  outs.push(show("aaa".split("aa")))
+  outs.push(show("ab".split("abc")))
+  outs.push(show("".split(",")))
+  outs.push(show(" \tx\ny\rz\r\nw  ".split()))
+  outs.push(show(" \t\n ".split()))
+  outs.push(show("é--ü--√".split("--")))
+  outs.push(show("\"q\"|\\|".split("|")))
+  outs.push(show(AB.split("=")))
+  outs.push("{"a\0b".split("\0")[1]}")
+  # the same texts built at run time
+  var same = 0
+  if show(",a,,b".split(",")) == show(rt(",a,,b").split(",")): same += 1
+  if show("aaa".split("aa")) == show(rt("aaa").split("aa")): same += 1
+  if show("ab".split("abc")) == show(rt("ab").split("abc")): same += 1
+  if show("".split(",")) == show(rt("").split(",")): same += 1
+  if show(" \tx\ny\rz\r\nw  ".split()) == show(rt(" \tx\ny\rz\r\nw  ").split()): same += 1
+  if show(" \t\n ".split()) == show(rt(" \t\n ").split()): same += 1
+  if show("é--ü--√".split("--")) == show(rt("é--ü--√").split("--")): same += 1
+  if show(AB.split("=")) == show(rt(AB).split("=")): same += 1
+  if show("a\0b".split("\0")) == show(rt("a\0b").split("\0")): same += 1
+  outs.push("same {same}")
+  var ps = ",a,,b".split(",")
+  ps.push("!")
+  ps[1] += ""
+  let moved = ps
+  outs.push(show(moved))
+  let empty = "  ".split()
+  outs.push("ok" if empty.len == 0 else "bad")
+  print("|".join(outs))

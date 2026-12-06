@@ -49,6 +49,7 @@ type ScanPlan:
   bnames: [Str]          # the variables the bounds read
   limv: Str              # the last block start, computed once before the loop when nothing in it can change it ("" if not)
   alias: {Str: Str}      # `let c = s[i + k]` in the body: c -> that read (a local can't shadow another, so no scopes)
+  sbase: [Str] = []      # each seq's base in C: "" or an Int variable or const v, read as s[i + v + k] (a span at v)
 
 fn no_scan() -> ScanPlan:
   return ScanPlan(false, "", [], [], [], [], [], [], [], [], "", "", [], "", {})
@@ -99,26 +100,36 @@ fn scan_operand(g: G, var p: ScanPlan, e: Node) -> Str:
     if e.name in g.consts and g.consts[e.name] == "Byte": return "vu_b16_splat(C_" + e.name + ")"
     return "!"
   if e.k == "index" and e.kids.len == 2 and (e.kids[0].k == "name" or scan_fld(e.kids[0])):
-    # (a Str or [Byte] variable, or such a field of a struct variable, p.src: its root's name is kept
-    # among the bounds' names, so a loop that changes the struct computes the last block each pass)
+    # (a Str or [Byte] variable, or such a field of a struct variable, p.src or it.st.b: its root's
+    # name is kept among the bounds' names, so a loop that changes the struct computes the last block
+    # each pass)
     let isf = e.kids[0].k == "field"
-    let rn = e.kids[0].kids[0].name + "" if isf else e.kids[0].name + ""
+    let rn = scan_bname(e.kids[0])
     let v = lookup(g, rn)
     if v < 0: return "!"
     var key = rn + ""
     var cseq = ""
     if isf:
-      if tkind(g, g.vars[v].ty) != "struct" or not (g.vars[v].ty in g.structs): return "!"
-      let ft = struct_field(g, g.vars[v].ty, e.kids[0].name)
-      if (ft != "Str" and ft != "[Byte]") or is_n32(g, g.vars[v].ty, e.kids[0].name): return "!"
-      key = rn + "." + e.kids[0].name
-      cseq = "(" + var_lv(g, v) + ")." + cf(e.kids[0].name)
+      var ft = ""
+      cseq = scan_fchain(g, e.kids[0], &ft)
+      if cseq == "" or (ft != "Str" and ft != "[Byte]"): return "!"
+      key = cseq + ""
     else:
       if (g.vars[v].ty != "Str" and g.vars[v].ty != "[Byte]") or g.vars[v].bits or g.vars[v].nlw != "": return "!"
       cseq = var_lv(g, v)
-    var ok = false
-    let k = scan_off(e.kids[1], p.ctr, &ok)
-    if not ok: return "!"
+    # (the index: i + k, or i + v + k with v an Int variable or const, a span's start)
+    var t = VSum(0, 0, "", 0, 0, true)
+    lv_sum(e.kids[1], p.ctr, 1, &t)
+    if not t.ok or t.lvs != 1: return "!"
+    let k = t.off
+    var base = ""
+    if t.name != "":
+      if t.sign != 1: return "!"
+      let bv = lookup(g, t.name)
+      if bv >= 0 and g.vars[bv].ty == "Int" and not g.vars[bv].bits and g.vars[bv].nlw == "": base = var_lv(g, bv)
+      elif bv < 0 and t.name in g.consts and g.consts[t.name] == "Int": base = "C_" + t.name
+      else: return "!"
+      key = key + "@" + t.name
     var si = -1
     for j in 0..p.snames.len:
       if p.snames[j] == key: si = j
@@ -126,6 +137,9 @@ fn scan_operand(g: G, var p: ScanPlan, e: Node) -> Str:
       si = p.snames.len
       p.snames.push(key + "")
       if isf and not has_str(p.bnames, rn): p.bnames.push(rn + "")
+      if base != "" and not has_str(p.bnames, t.name): p.bnames.push(t.name + "")
+      while p.sbase.len < si: p.sbase.push("")
+      p.sbase.push(base)
       p.seqs.push(cseq)
       p.smin.push(k)
       p.smax.push(k)
@@ -138,8 +152,27 @@ fn scan_operand(g: G, var p: ScanPlan, e: Node) -> Str:
     return "vu_sl{p.lseq.len - 1}"
   return "!"
 
+# A field of a struct variable, or of such a field (p.src, it.st.b)
 fn scan_fld(e: Node) -> Bool:
-  return e.k == "field" and e.kids.len == 1 and e.kids[0].k == "name"
+  if e.k != "field" or e.kids.len != 1: return false
+  return e.kids[0].k == "name" or scan_fld(e.kids[0])
+
+# The C for a chain of struct fields from a variable (it.st.b: "((*v_it).f_st).f_b"), with ty set to
+# its type; "" when some link isn't a struct's own field (a Shared value, an Int32 field, a length)
+fn scan_fchain(g: G, e: Node, var ty: Str) -> Str:
+  if e.k == "name":
+    let v = lookup(g, e.name)
+    if v < 0: return ""
+    ty = g.vars[v].ty + ""
+    return var_lv(g, v)
+  if e.k != "field" or e.kids.len != 1: return ""
+  var bt = ""
+  let base = scan_fchain(g, e.kids[0], &bt)
+  if base == "" or tkind(g, bt) != "struct" or not (bt in g.structs) or is_n32(g, bt, e.name): return ""
+  let ft = struct_field(g, bt, e.name)
+  if ft == "": return ""
+  ty = ft
+  return "(" + base + ")." + cf(e.name)
 
 # A condition as a mask in C ("*", "" or a vu_b16), or "!" when it can't be tested 16 at a time.
 fn scan_test(g: G, var p: ScanPlan, e: Node) -> Str:
@@ -278,10 +311,9 @@ fn scan_base(g: G, be: Node, ctr: Str) -> Str:
     if v >= 0 and (g.vars[v].ty == "Str" or tkind(g, g.vars[v].ty) == "list"): return "(" + var_lv(g, v) + ").len"   # (a narrow list or bits: a len too)
   # (a Str or [Byte] field's length, p.src.len)
   if be.k == "field" and be.name == "len" and be.kids.len == 1 and scan_fld(be.kids[0]):
-    let v = lookup(g, be.kids[0].kids[0].name)
-    if v >= 0 and tkind(g, g.vars[v].ty) == "struct" and g.vars[v].ty in g.structs:
-      let ft = struct_field(g, g.vars[v].ty, be.kids[0].name)
-      if (ft == "Str" or ft == "[Byte]") and not is_n32(g, g.vars[v].ty, be.kids[0].name): return "((" + var_lv(g, v) + ")." + cf(be.kids[0].name) + ").len"
+    var ft = ""
+    let fc = scan_fchain(g, be.kids[0], &ft)
+    if fc != "" and (ft == "Str" or ft == "[Byte]"): return "(" + fc + ").len"
   return ""
 
 fn scan_conjuncts(e: Node, var out: [Node]):
@@ -359,8 +391,21 @@ fn scan_finish(var p: ScanPlan):
 fn scan_lim(p: ScanPlan) -> Str:
   var lim = "((int64_t)1 << 60)"
   for j in 0..p.bounds.len: lim = "vu_scan_lim(" + lim + ", " + p.bounds[j] + ", {p.subs[j]})"
-  for j in 0..p.seqs.len: lim = "vu_scan_lim(" + lim + ", (" + p.seqs[j] + ").len, {p.smax[j] + 16})"
+  for j in 0..p.seqs.len:
+    let b = scan_sbase(p, j)
+    if b == "": lim = "vu_scan_lim(" + lim + ", (" + p.seqs[j] + ").len, {p.smax[j] + 16})"
+    else: lim = "vu_scan_lim(" + lim + ", vu_scan_rel((" + p.seqs[j] + ").len, " + b + "), {p.smax[j] + 16})"
   return lim
+
+fn scan_sbase(p: ScanPlan, j: Int) -> Str:
+  if j < p.sbase.len: return p.sbase[j] + ""
+  return ""
+
+# A read's index past the counter in C: its seq's base (if any) and k
+fn scan_roff(p: ScanPlan, j: Int) -> Str:
+  let b = scan_sbase(p, p.lseq[j])
+  if b == "": return "{p.loff[j]}"
+  return b + " + {p.loff[j]}"
 
 # The last block start computed once, before loop n, when the loop can't change what it depends on
 # (the bounds' variables and the lengths of the strings read: none assigned, passed with &, changed
@@ -384,8 +429,11 @@ fn scan_code(p: ScanPlan, ctr: Str) -> [Str]:
   var lim = p.limv + ""
   if lim == "": lim = scan_lim(p)
   var kmin = 0
+  var low = ""   # (a span's reads: i + v + k >= 0, tested once the last block's start bounds i, and so v)
   for j in 0..p.seqs.len:
-    if j == 0 or p.smin[j] < kmin: kmin = p.smin[j]
+    let b = scan_sbase(p, j)
+    if b != "": low += " && vu_si + " + b + " >= {0 - p.smin[j]}"
+    elif j == 0 or p.smin[j] < kmin: kmin = p.smin[j]
   # the test on one position: the same expression on bytes
   var one = replace_all(p.mask, "vu_sl", "vu_sc")
   one = replace_all(one, "vu_b16_splat(", "(")
@@ -394,11 +442,11 @@ fn scan_code(p: ScanPlan, ctr: Str) -> [Str]:
   var out: [Str] = []
   out.push("{{ /* the passes that only step " + p.ctr + ", skipped 16 at a time */")
   out.push("    int64_t vu_si = " + ctr + ", vu_lim = " + lim + ";")
-  out.push("    if (vu_si >= {0 - kmin} && vu_si <= vu_lim) {{")
-  for j in 0..p.lseq.len: out.push("        uint8_t vu_sc{j} = (" + p.seqs[p.lseq[j]] + ").data[vu_si + {p.loff[j]}];")
+  out.push("    if (vu_si >= {0 - kmin} && vu_si <= vu_lim" + low + ") {{")
+  for j in 0..p.lseq.len: out.push("        uint8_t vu_sc{j} = (" + p.seqs[p.lseq[j]] + ").data[vu_si + " + scan_roff(p, j) + "];")
   out.push("        if (" + one + ") {{")
   out.push("            do {{")
-  for j in 0..p.lseq.len: out.push("                vu_b16 vu_sl{j} = vu_b16_load((" + p.seqs[p.lseq[j]] + ").data + (vu_si + {p.loff[j]}));")
+  for j in 0..p.lseq.len: out.push("                vu_b16 vu_sl{j} = vu_b16_load((" + p.seqs[p.lseq[j]] + ").data + (vu_si + " + scan_roff(p, j) + "));")
   # (the next block's address doesn't wait for this block's test: the test only branches, and the
   # branch is predicted, so blocks overlap; computing the stop from the test each block made a chain
   # of about 15 cycles a block: bench/scan/findbyte.vu 0.84 -> 1.12 s, against 0.06 s now)

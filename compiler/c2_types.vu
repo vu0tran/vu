@@ -49,6 +49,7 @@ type Scope:
   softs: [Int]
   soft_roots: [Int]
   soft_owns: [Str]
+  soft_paths: [Str] = []   # the fields the view's string is under in its variable (".f_a.f_b"), or "?" (soft_path)
 
 type Place:
   ok: Bool
@@ -208,6 +209,7 @@ type G:
   struct_order: [Str] = []
   tmpn: Int = 0
   par_on: Bool = false
+  ret_mv: Int = -1   # the local Str a `return NAME` is moving out (s_return): moved even when not its last use in the block
   par_var: Str = ""
   par_line: Int = 0
   par_elems: {Int: Int} = {}
@@ -1996,9 +1998,39 @@ fn soft_root(g: G, v: Int) -> Int:
 # earlier than needed is harmless, so this runs wherever the write is generated, even in a branch or
 # a loop's condition.
 fn soft_copy(var g: G, root: Int):
+  soft_copy_at(&g, root, "")
+
+# The fields place code pc names under variable root's value, as C member accesses (".f_src.f_x"),
+# or "?" when it's anything else (an element, a pointer followed, a view of a view): "" is the whole
+# variable.
+fn soft_path(g: G, root: Int, pc: Str) -> Str:
+  if root < 0: return "?"
+  let lv = var_lv(g, root)
+  if not pc.startswith(lv): return "?"
+  let rest = pc[lv.len..pc.len]
+  var i = 0
+  while i < rest.len:
+    if i + 3 > rest.len or rest[i] != '.' or rest[i + 1] != 'f' or rest[i + 2] != '_': return "?"
+    i += 3
+    let st = i
+    while i < rest.len and is_name_char(rest[i]): i += 1
+    if i == st: return "?"
+  return rest
+
+# Whether a write under field path w (soft_path; "" the whole variable) can change the string a view
+# under path v points at: unless both are field paths and neither is under the other
+fn soft_overlap(v: Str, w: Str) -> Bool:
+  if v == "?" or w == "?": return true
+  return (w + ".").startswith(v + ".") or (v + ".").startswith(w + ".")
+
+# soft_copy for a write to the place under field path w of root: a view of a different field (a
+# tokenizer's `let s = p.src` while it sets p.text and p.pos) keeps pointing where it does
+fn soft_copy_at(var g: G, root: Int, w: Str):
   for si in 0..g.scopes.len:
     for k in 0..g.scopes[si].softs.len:
-      if g.scopes[si].soft_roots[k] == root:
+      var vp = "?"
+      if k < g.scopes[si].soft_paths.len: vp = g.scopes[si].soft_paths[k] + ""
+      if g.scopes[si].soft_roots[k] == root and soft_overlap(vp, w):
         let vc = g.vars[g.scopes[si].softs[k]].cname + ""
         let own = g.scopes[si].soft_owns[k] + ""
         if own.startswith("!"): emit(&g, own_views_code(vc, own))
@@ -2029,7 +2061,7 @@ fn soft_own_now(var g: G, v: Int):
 
 fn write_check(var g: G, p: Place, line: Int, whole_ok: Bool):
   let v = p.root
-  soft_copy(&g, v)
+  soft_copy_at(&g, v, soft_path(g, v, p.code))
   let name = g.vars[v].name
   if p.ro: err(g, line, "this is part of a Shared value, which can't be changed: tasks on other threads may be reading it at the same time. Build a new value and share that instead")
   if not g.vars[v].mutable:
@@ -2070,7 +2102,7 @@ fn move_place(var g: G, p: Place, line: Int) -> Str:
     return "vu_str_copy(&" + p.code + ")"
   # A Str variable is moved only where that's its last use (in the block that declared it, not mentioned
   # again there or elsewhere in this statement); anywhere else it's copied, so using it again is fine.
-  if p.ty == "Str" and not str_last_use(g, v):
+  if p.ty == "Str" and not str_last_use(g, v) and not (p.is_name and v == g.ret_mv):
     return "vu_str_copy(&" + p.code + ")"
   if not p.is_name and p.ro:
     err(g, line, "can't move a " + tn(p.ty) + " out of a Shared value: it stays shared. Pass it where it's only read, or build a new value")
