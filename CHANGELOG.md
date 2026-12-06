@@ -8110,3 +8110,48 @@ pp_written). Measured against the commit before (instructions, median of 3; outp
 vjq's tests 15.71 → 14.22 G (-9.5%), json 3.95 → 3.82 G (-3.4%), vjq_big -0.8%; the other workloads
 within 0.4%. 1798 (two fields, an offset, a field length bound, the struct changed on passes not
 skipped), 1799 (a field replaced by a shorter string mid-loop).
+
+**The compiler checking and building itself, 36% fewer instructions.** What changed:
+- `vu check` and debug builds parse loops without their parallel forms (the parser's plain mode),
+  instead of building every wrapper and then never choosing it. Debug builds (`vu run`,
+  `build --debug`) also make no loop versions or tiles, as `vu check` already didn't, so a debug
+  build's C is no longer the optimized build's C (vuc's own: 10% less C). `compiler/build.sh` now
+  takes its fixed point from an optimized build's C, emitted without running the C compiler, and
+  `tests/run_selfhost.sh` does the same.
+- `vu check` (without `--checks`) stops after its last check and doesn't indent or keep `#line`
+  lines of C it throws away.
+- `str([b1, b2, ...])` of 1 to 64 Bytes builds the string from a C array, with no list: a loop of
+  `out += str([c])` and `str([c, c + 1])` 916 M to 661 M instructions.
+- `s.is_utf8()` skips ASCII 8 bytes at a time.
+- In the compiler's own source: the lexer matches operators on bytes and keywords with an `in`
+  list (a switch), the from_json view scan runs only in functions with a from_json let, string
+  chains and C string literals copy less, and a source is checked with `is_utf8` before the
+  byte-by-byte scan that finds where it goes wrong.
+
+Measured (instructions retired, median of 3, Apple M1 Max), the start of this batch against its end:
+
+| workload | before | after |
+|---|---|---|
+| vuc check vuc.vu | 4.046 G, 0.53 s | 2.583 G, 0.33 s |
+| vuc's own C, --debug build | 4.541 G, 7.5 s | 2.895 G, 7.0 s |
+| vlint, vgolint, vjq, vjq_big, json, binarytrees, nbody, fannkuch, nsieve, mandelbrot, spectralnorm, render | | within 1% (the same output) |
+
+Checks and attack rounds:
+1. Debug builds without parallel forms or versions: old and new compilers built and ran 1,350
+   programs (targeted, valid, examples) as debug builds; the only differences were stack-depth
+   counts in deep-recursion tests and races between tasks. `vu check` and `vu check --checks` gave
+   the same output on 1,427 programs. run_cli.sh gained `cli/par_loops.vu` (maps, filters,
+   element loops, sums, searches, pipelines, `for var`): a debug run prints what `--release`
+   prints, and three broken versions of it give the same error from check and build. Nothing found.
+2. `str([...])` of Bytes: element order with side effects, 64 and 65 elements, a zero byte, map
+   keys, chains, `?` and `else` inside the list, Ints that are not Bytes (rejected), 256 (doesn't
+   fit), every place a value can go (1950 to 1954). Three rounds, nothing found.
+3. The lexer: `vu check` and `--checks` of 1,494 programs (the selfhost lexer cases included) the
+   same before and after; run_selfhost.sh unchanged. Nothing found.
+4. `is_utf8`: a bad or cut-off sequence at every offset in and across a word, after a good one and
+   near zero bytes (1955), and 20,000 random strings against Python's strict decoding; 123 sources
+   with a bad byte at different places, and CRLF sources, checked by the old and new compilers.
+   Nothing found.
+
+Not checked: the full gate (not run for this batch); on macOS, run_selfhost.sh's stale-seed check
+and r22_13_chain_20000, and run_cli.sh's `--static` check, fail before and after this batch.
