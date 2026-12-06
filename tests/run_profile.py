@@ -22,7 +22,8 @@ def check(name, ok, detail=''):
 
 def build(name):
     exe = os.path.join(work, name)
-    r = subprocess.run(VU + ['build', '--profile', os.path.join(HERE, 'profile', name + '.vu'), '-o', exe], capture_output=True, text=True)
+    # (VU_MEMO=off: hot(), warm() and burn() would be cached by default, leaving too little to sample)
+    r = subprocess.run(VU + ['build', '--profile', os.path.join(HERE, 'profile', name + '.vu'), '-o', exe], capture_output=True, text=True, env=dict(os.environ, VU_MEMO='off'))
     if r.returncode:
         print(f'FAIL  build {name}\n{r.stderr}')
         sys.exit(1)

@@ -1,0 +1,64 @@
+# attack: where a handle hides without a field read naming it: an enum carrying a channel (a match binds it), a generic struct holding one, a struct field named like a plain field of another type, a struct holding a list of closures; each call that sends must run, in order
+# expect: output 400 15045 25146 32950 204600 39494864
+type Sink:
+  Quiet
+  Loud(ch: Chan[Int])
+
+type Box[T]:
+  v: T
+  n: Int
+
+type Plain:
+  ch: Int
+
+type Holder:
+  sink: Sink
+  fs: [fn(Int)]
+
+fn emit(s: Sink, i: Int) -> Int:
+  match s:
+    Quiet: return 0
+    Loud(ch):
+      ch.send(i)
+      return 1
+
+fn via_holder(h: Holder, i: Int) -> Int:
+  return emit(h.sink, i)
+
+fn via_box(b: Box[Chan[Int]], i: Int) -> Int:
+  b.v.send(i + b.n)
+  return 1
+
+fn plain_ch(p: Plain, i: Int) -> Int:
+  var t = 0
+  for j in 0..300: t += (p.ch * j + i) % 97
+  return t
+
+fn via_fs(h: Holder, i: Int) -> Int:
+  for f in h.fs: f(i)
+  return h.fs.len
+
+fn drain(ch: Chan[Int], n: Int) -> Int:
+  var t = 0
+  for k in 0..n:
+    let v = ch.recv() else -1000000
+    t += (k + 1) * v
+  return t
+
+fn main():
+  let ch: Chan[Int] = chan(2000)
+  let s2 = ch.share()
+  let h = Holder(Loud(ch.share()), [own fn(x) => s2.send(x * 10)])
+  var a = 0
+  for i in 0..100: a += emit(Loud(ch.share()), i % 7)
+  let d1 = drain(ch, 100)
+  for i in 0..100: a += via_holder(h, (i * 3) % 11)
+  let d2 = drain(ch, 100)
+  let b = Box(ch.share(), 5)
+  for i in 0..100: a += via_box(b, i % 4)
+  let d3 = drain(ch, 100)
+  for i in 0..100: a += via_fs(h, i % 9)
+  let d4 = drain(ch, 100)
+  var p = 0
+  for i in 0..3000: p += plain_ch(Plain(i % 13), i % 5)
+  print("{a} {d1} {d2} {d3} {d4} {p}")

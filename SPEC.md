@@ -1189,7 +1189,11 @@ with no training: those that can be cached (below) whose arguments are Int, Bool
 result is a number (a Float argument, from a continuous range, almost never repeats), and whose call
 does enough to beat a lookup: it calls itself, or its loops make about 256 passes or more (a loop to a
 literal bound counts its passes; any other, 1,000). A function whose recursion forks (Parallel
-recursion) isn't. Each cache turns itself off when fewer than 1 in 10 lookups hit, as below, so a
+recursion) isn't. Str arguments and results count too, for a recursion on a different Str
+(`lev(a[1..a.len], b)`, 512 entries; a key over 64 bytes isn't looked up): a loop over a Str is mostly
+a scanner going through a whole file, and a recursion passing its Strs on unchanged with indexes
+(`match(p, i + 1, s, j)`) would hash both whole Strs to save one cheap step. Edit distance recursing
+on slices of eight words: 10.0 billion instructions uncached, 21 million cached. Each cache turns itself off when fewer than 1 in 10 lookups hit, as below, so a
 function whose keys don't repeat pays a load and a branch a call from then on. `VU_MEMO=off` builds
 without. A loop on threads summing such a function over 400,000 keys, 20,000 distinct: 0.59 s and
 5.4 cpu-s uncached, 0.05 s and 0.28 cpu-s cached.
@@ -1213,6 +1217,14 @@ has without the option, and a program with nothing worth caching is built exactl
   added to, a `Chan` inside still sends, a closure inside is a function value). What the memo caches
   doesn't change: a function taking a `Shared` isn't a candidate (its key would be a handle), and one
   taking only plain values can reach a `Shared` only by making one with `share()`, which isn't pure.
+- A struct with handles among its fields (a context holding a `Memo`, an `Ffi`, a channel or a closure
+  next to its data) is no handle to a function that reads none of those fields: such a function is
+  pure, so its calls can run on threads in a loop or be computed once (it isn't cached: its key would
+  be the struct). Reading such a field (a field whose type holds a handle, matched by name), or
+  calling a function that does, makes it impure. The struct must hold its handles only in fields: an
+  enum carrying one is impure to take (a `match` binds the handle with no field read), and so is a
+  generic struct whose type argument is a handle (`Box[Chan[Int]]`). On vlint 2,404 of its 6,252
+  functions were pure and 2,568 are; golint 709 of 2,204 and 944; golint's loops on threads, 35 and 68.
 - The key is the arguments, compared in full (Floats by their bits: `0.0` and `-0.0` are two keys); a
   Str or list is hashed and copied into the cache. A key bigger than four times the biggest the
   training saw (at least 256 bytes) isn't looked up.

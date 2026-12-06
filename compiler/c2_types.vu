@@ -161,6 +161,8 @@ type G:
   pscan: PureScan = PureScan()  # the purity scan of the program (pure_scan), made once by autopar_info
   pscan_on: Bool = false
   pw_false: {Str: Str} = {}     # pure_from(pscan, false)        # operators on types: "add|V|V" (or "neg|V") -> the function
+  ap_structs: {Str: Bool} = {}  # struct types (pure_guarded)
+  ap_bfields: {Str: Bool} = {}  # field names whose type holds a handle (pure_bfield)
   ap_held: {Str: Str} = {}      # types holding a handle (pure_bad_type)
   par_auto: Bool = false       # compiling the chunks of an unordered loop or a parallel map: VU_AT_PAR (runtime.c)
   no_at: Bool = false          # compiling code moved out of its function (cold_else): no VU_AT, which names the frame
@@ -212,6 +214,7 @@ type G:
   par_ok: Str = ""          # the C flag: every owned list holds every index the loop gives
   par_owned: {Int: Int} = {} # in a par loop's body: list variable -> the line of its first xs[i] (checked once, before the loop)
   uses_par, uses_float_parse, uses_tasks, uses_memo, uses_smap: Bool = false
+  memo_rep: Bool = false    # VU_MEMO_REPORT=auto: why each function is or isn't cached by default
   memo: Str = ""            # adaptive memoization: "train" (instrument the candidates) or "use" (cache memo_picks)
   memo_picks: {Str: Str} = {}   # function -> "entries threshold maxkey" (memo_decide)
   memo_decls: [Str] = []    # what the wrappers need, after the runtime
