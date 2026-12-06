@@ -1,0 +1,28 @@
+# attack: a copy loop (for i in a..b: out.push(src[i])) run again and again onto the same list, a field and a variable, with a list copied onto itself: room grows by doubling and every element lands
+# expect: output 1400000 7 4200000 | 21 1,2,3,1,2,3,1,2,3, | 8 1,2,3,4,1,2,3,4,
+type B:
+  xs: [Int]
+
+fn show(xs: [Int]) -> Str:
+  var r = ""
+  for x in xs: r += "{x},"
+  return r
+
+fn main():
+  let src = [1, 2, 3, 4, 5, 6, 7]
+  var out: [Int] = []
+  var b = B([])
+  for k in 0..200000:
+    for i in 0..src.len: out.push(src[i])
+    for i in 1..4: b.xs.push(src[i])
+  var line = "{out.len} {out[out.len - 1]} {b.xs.len * 7}"
+  var c = B([])
+  for _ in 0..3:
+    for i in 0..3: c.xs.push(src[i])
+  var s = 0
+  for x in c.xs: s += x
+  line += " | {s + 3} {show(c.xs)}"
+  var d = [1, 2, 3, 4]
+  for i in 0..4: d.push(d[i])
+  line += " | {d.len} {show(d)}"
+  print(line)

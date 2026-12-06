@@ -3510,13 +3510,18 @@ fn s_range(var g: G, n: Node) -> Bool:
       # for i in a..b: xs.push(e), xs not otherwise named: room for every element made once, and each
       # stored in place (the C compiler can then copy or vectorize it); for more than 2^32 passes the
       # ordinary loop (it would run out of memory where the ordinary one might first stop otherwise)
-      let lv = var_lv(g, lookup(g, fl))
-      let lt = g.vars[lookup(g, fl)].ty + ""
+      let pb0 = n.kids[n.kids.len - 1]
+      let recv = pb0.kids[push_at(pb0)].kids[0].kids[0].kids[0]
+      var lv = var_lv(g, lookup(g, fl))
+      var lt = g.vars[lookup(g, fl)].ty + ""
+      if recv.k != "name":
+        lt = chain_ty(g, recv)
+        lv = "(" + place(&g, recv).code + ")"
       let trips = tmp(&g)
       let dv = tmp(&g)
       emit(&g, "uint64_t " + trips + " = " + ta + " < " + tb + " ? (uint64_t)" + tb + " - (uint64_t)" + ta + " : 0;")
       open(&g, "if (" + trips + " <= 4294967296u) {{")
-      if g.vars[lookup(g, fl)].nlw != "":
+      if recv.k == "name" and g.vars[lookup(g, fl)].nlw != "":
         emit(&g, "if ((uint64_t)((" + lv + ").cap - (" + lv + ").len) < " + trips + ") vu_nreserve(&" + lv + ", 3, (int64_t)" + trips + " > (" + lv + ").cap ? (int64_t)" + trips + " : (" + lv + ").cap, {n.line});")
         emit(&g, "int64_t *" + dv + " = (int64_t *)(" + lv + ").p + (" + lv + ").len;")
       else:
@@ -5151,9 +5156,17 @@ fn push_fusable(g: G, n: Node) -> Str:
   let at = push_at(b)
   if at < 0: return ""
   let c = b.kids[at].kids[0]
-  let x = c.kids[0].kids[0].name
+  let recv = c.kids[0].kids[0]
+  let x = root_name_node(recv)
   let v = lookup(g, x)
-  if v < 0 or tkind(g, g.vars[v].ty) != "list" or not is_copy(g, inner_of(g.vars[v].ty)): return ""
+  if v < 0: return ""
+  if recv.k == "name":
+    if tkind(g, g.vars[v].ty) != "list" or not is_copy(g, inner_of(g.vars[v].ty)): return ""
+  else:
+    # (a list in a field, t.k.push(e) or t.a.b.push(e): t named nowhere else in the loop, so nothing
+    # else in it can reach the list)
+    let lt = chain_ty(g, recv)
+    if lt == "" or tkind(g, lt) != "list" or not is_copy(g, inner_of(lt)): return ""
   if has_frozen(g, v, "part") or g.vars[v].frozen.len > 0 or g.vars[v].bits: return ""
   # (an [Int] kept narrow only in a loop's copy for 8-byte elements, where it's pushed to as a list is)
   if g.vars[v].nlw != "" and nl_wv(g, v) != "3": return ""
@@ -5166,14 +5179,27 @@ fn push_fusable(g: G, n: Node) -> Str:
   if names_node(c.kids[1], x): return ""
   return x + ""
 
-# The index in block b of its statement xs.push(e) (xs a name, one argument), or -1: the first such.
+# The type of a chain of fields of a variable (t.a.b), "" when a link isn't a struct's field held in
+# place (a narrow Int field, a box).
+fn chain_ty(g: G, e: Node) -> Str:
+  if e.k == "name":
+    let v = lookup(g, e.name)
+    if v < 0: return ""
+    return g.vars[v].ty
+  if e.k != "field" or e.kids.len != 1: return ""
+  let bt = chain_ty(g, e.kids[0])
+  if bt == "" or tkind(g, bt) != "struct" or is_n32(g, bt, e.name): return ""
+  return struct_field(g, bt, e.name)
+
+# The index in block b of its statement xs.push(e) (xs a name or a chain of fields of one, one
+# argument), or -1: the first such.
 fn push_at(b: Node) -> Int:
   for i in 0..b.kids.len:
     let st = b.kids[i]
     if st.k != "exprstmt" or st.kids.len != 1: continue
     let c = st.kids[0]
     if c.k != "call" or c.kids.len != 2 or c.kids[0].k != "field" or c.kids[0].name != "push": continue
-    if c.kids[0].kids.len != 1 or c.kids[0].kids[0].k != "name" or c.kids[1].flag or c.kids[1].kids.len != 1: continue
+    if c.kids[0].kids.len != 1 or not cf_chain(c.kids[0].kids[0]) or c.kids[1].flag or c.kids[1].kids.len != 1: continue
     return i
   return -1
 
@@ -7764,7 +7790,9 @@ fn cf_push(var g: G, n: Node, st: Node) -> Bool:
   emit(&g, "int64_t " + av + " = " + a.code + ", " + bv + " = " + b.code + ";")
   open(&g, "if (" + av + " >= 0 && " + av + " <= " + bv + " && " + bv + " <= (" + mp.code + ").len) {{")
   emit(&g, "int64_t vu_cn = " + bv + " - " + av + ";")
-  emit(&g, "vu_reserve_" + mg(g, rt_) + "(&" + rp.code + ", vu_cn, {n.line});")
+  # (room as the pushes would make it: at least doubling when it grows, so a copy loop run again and
+  # again onto the same list (a few elements each time) doesn't copy the whole list each time)
+  emit(&g, "if (vu_cn > (" + rp.code + ").cap - (" + rp.code + ").len) vu_reserve_" + mg(g, rt_) + "(&" + rp.code + ", vu_cn > (" + rp.code + ").cap ? vu_cn : (" + rp.code + ").cap, {n.line});")
   emit(&g, "if (vu_cn) memmove((" + rp.code + ").data + (" + rp.code + ").len, (" + mp.code + ").data + " + av + ", (size_t)vu_cn * sizeof(*(" + mp.code + ").data));")
   emit(&g, "(" + rp.code + ").len += vu_cn;")
   close(&g)

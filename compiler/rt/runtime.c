@@ -1756,12 +1756,14 @@ static inline vu_str vu_str_slice_view(const vu_str *s, int64_t a, int64_t b, in
 }
 /* s += t[a..b] in one copy, with no temporary string. When t is s itself, growing s moves its bytes,
    so the source is addressed by offset after growing. */
-static void vu_str_cat_slice(vu_str *s, const vu_str *t, int64_t a, int64_t b, int line) {
+static inline __attribute__((always_inline)) void vu_str_cat_slice(vu_str *s, const vu_str *t, int64_t a, int64_t b, int line) {
     if (a < 0 || b < a || b > t->len)
         vu_fail(line, "slice %lld..%lld out of bounds for a string of length %lld", (long long)a, (long long)b, (long long)t->len);
     int64_t n = b - a;
     vu_str_reserve(s, n);
-    if (n) memmove(s->data + s->len, t->data + a, (size_t)n);
+    /* (the source ends at or before t's end, and when t is s that is where the copy starts, so the
+       two never overlap; most slices appended are short: no call of memcpy for those) */
+    vu_copy_small(s->data + s->len, t->data + a, n);
     s->len += n;
 }
 static void vu_write(const uint8_t *p, int64_t n) { if (n) vu_out(p, (size_t)n, false); }

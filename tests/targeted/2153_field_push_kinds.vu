@@ -1,0 +1,65 @@
+# attack: fused pushes onto fields holding structs, Bools, Bytes and Floats, a body with a let before the push, a field of a recursive (boxed) struct, and loops that name the struct elsewhere (left as written)
+# expect: output 60 165 | 3 2 | 6 | 15 | 10 4 | 12 | 9
+type P:
+  x: Int
+  y: Int
+
+type Node:
+  vals: [Int]
+  kid: Node?
+
+type S:
+  ps: [P]
+  bs: [Bool]
+  bt: [Byte]
+  fl: [Float]
+  n: Int
+
+fn total(s: S) -> Int:
+  return s.n + s.ps.len
+
+fn main():
+  var s = S([], [], [], [], 0)
+  for i in 0..10: s.ps.push(P(i, i * i))
+  var sx = 0
+  var sy = 0
+  for p in s.ps:
+    sx += p.x
+    sy += p.y
+  var line = "{sx + 3 * 5} {sy - 120}"
+  for i in 0..5: s.bs.push(i % 2 == 0)
+  var nt = 0
+  var nf = 0
+  for b in s.bs:
+    if b: nt += 1
+    else: nf += 1
+  line += " | {nt} {nf}"
+  let word = "abc"
+  for i in 0..word.len: s.bt.push(word[i] - 96)
+  var bsum = 0
+  for b in s.bt: bsum += int(b) * 1
+  line += " | {bsum}"
+  for i in 0..5:
+    let f = float(i) + 1.0
+    s.fl.push(f)
+  var fs = 0.0
+  for f in s.fl: fs += f
+  line += " | {int(fs)}"
+  var nd = Node([], nil)
+  for i in 0..4: nd.vals.push(i)
+  var vs = 0
+  for v in nd.vals: vs += v
+  var leaf = Node([], nil)
+  for i in 0..4: leaf.vals.push(1)
+  nd.kid = leaf
+  line += " | {vs + nd.vals.len - 4 + 4 - 0} {nd.vals.len}"
+  # names s in the body: a plain loop
+  for i in 0..2: s.ps.push(P(total(s), i))
+  line += " | {s.ps.len}"
+  var c = 0
+  for i in 0..3:
+    s.n += 1
+    s.bt.push(byte(i))
+  for b in s.bt: c += 1
+  line += " | {c + s.n - 3 + 3}"
+  print(line)
