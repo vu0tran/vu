@@ -1,0 +1,26 @@
+# attack: a par loop whose middle pass (of 4001) does as much work as all the others together: idle threads split what is left of that pass's chunk; every pass runs exactly once (a count per pass) and writes its own result
+# expect: output 723636553 4001
+fn spin(k: Int, seed: Int) -> Int:
+  var x = seed
+  for _ in 0..k:
+    x = (x *% 6364136223846793005 +% 1442695040888963407) >>> 1
+  return x
+
+fn hsh(xs: [Int]) -> Int:
+  var h = 0
+  for v in xs: h = (h * 31 + v % 1000003) % 1000000007
+  return h
+
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for v in xs: s += v
+  return s
+
+fn main():
+  let n = 4001
+  var out = [0] * n
+  var runs = [0] * n
+  par for i in 0..n:
+    out[i] = spin(2000 * (n - 1) if i == n / 2 else 2000, i)
+    runs[i] += 1
+  print("{hsh(out)} {total(runs)}")

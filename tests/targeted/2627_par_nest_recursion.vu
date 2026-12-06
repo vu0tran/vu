@@ -1,0 +1,17 @@
+# attack: a recursive function with a par for of 4 passes, 4 levels deep (256 leaves): every level's loop is nested in the one above it, published while threads are idle, and waits only for its own chunks
+# expect: output 127825213
+fn mix(i: Int, p: Int, kn: Int) -> Int:
+  var x = i * 7 + p
+  for k in 0..kn:
+    x = (x * 31 + k) % 1000003
+  return x
+
+fn tree(d: Int, p: Int) -> Int:
+  if d == 0: return mix(p, p, 2000)
+  var xs = [0] * 4
+  par for i in 0..4:
+    xs[i] = tree(d - 1, p * 4 + i)
+  return xs[0] + xs[1] + xs[2] + xs[3]
+
+fn main():
+  print("{tree(4, 0)}")

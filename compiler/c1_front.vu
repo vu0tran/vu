@@ -67,6 +67,10 @@ fn disp(name: Str) -> Str:
   let i = find_sub(name, "__", 0)
   if i <= 0: return name
   let c = name[0]
+  if is_digit(c):
+    let tup = inst_disp(name, i)   # a tuple: (Int, Str)
+    if tup != "": return tup
+    return name
   if not ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')): return name
   let inst = inst_disp(name, i)
   if inst != "": return inst
@@ -176,6 +180,7 @@ fn inst_disp(name: Str, i: Int) -> Str:
     targs.push(d)
     j = k + 1 + n
   if targs.len == 0: return ""
+  if is_digit(name[0]): return "(" + join(targs, ", ") + ")"
   return disp(name[0..i]) + "[" + join(targs, ", ") + "]"
 
 fn report(ctx: Ctx, where: Int, msg: Str):
@@ -445,6 +450,10 @@ fn triple_at(line: Str) -> Int:
   while i < line.len:
     let c = line[i]
     if c == '#': return -1
+    if c == 'r' and raw_end(line, i) != -1:
+      i = raw_end(line, i)
+      if i < 0: return -1
+      continue
     if c == '"':
       if i + 3 <= line.len and line[i..i + 3] == "\"\"\"": return i
       let e = scan_string(line, i)
@@ -533,9 +542,13 @@ fn expand_triple(ctx: Ctx, src: Str, base: Int) -> Str:
       if b < w: report(ctx, k + 1 + base, "this line of a \"\"\" string is indented less than its closing \"\"\" (which sets the indentation removed from every line)")
       content.push(t[w..t.len])
     var ok = true
-    let body = block_body("\n".join(content), &ok)
+    # (r""": raw, its text as written)
+    let raw = at > 0 and line[at - 1] == 'r' and (at == 1 or not is_name_char(line[at - 2]))
+    var body = ""
+    if raw: body = raw_plain("\n".join(content))
+    else: body = block_body("\n".join(content), &ok)
     if not ok: report(ctx, i + 1 + base, "an interpolation in a \"\"\" string must close on the line where it opens")
-    out.push(line[0..at] + "\"" + body + "\"" + cl[w + 3..cl.len])
+    out.push(line[0..at - (1 if raw else 0)] + "\"" + body + "\"" + cl[w + 3..cl.len])
     for k in i + 1..close + 1: out.push("")
     i = close + 1
   return "\n".join(out)
@@ -551,6 +564,7 @@ fn op_len(line: Str, pos: Int) -> Int:
   let c2 = byte_or_space(line, pos + 2)
   if c == '>' and c1 == '>' and c2 == '>': return 4 if byte_or_space(line, pos + 3) == '=' else 3
   if c == '.' and c1 == '.' and c2 == '=': return 3
+  if c == '?' and c1 == '.' and c2 != '.': return 2   # x?.name: optional chaining (not x? ..y)
   if (c == '+' or c == '-' or c == '*') and c1 == '%': return 3 if c2 == '=' else 2
   if c1 == '=' and (c == '=' or c == '!' or c == '<' or c == '>' or c == '+' or c == '-' or c == '*' or c == '/' or c == '%' or c == '|' or c == '&' or c == '^'): return 2
   if (c == '.' and c1 == '.') or (c == '-' and c1 == '>') or (c == '=' and c1 == '>') or (c == '<' and c1 == '<') or (c == '>' and c1 == '>'): return 2
@@ -588,13 +602,23 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
       var kind = ""
       var end = pos
       let str_end = scan_string(line, pos) if c == '"' else 0
-      if c == ' ' or c == '\t':
+      let raw_e = raw_end(line, pos) if c == 'r' else -1
+      if raw_e == -2: report(ctx, ln, "this raw string isn't closed on its line: end it with \"" + line[pos + 1..find_byte(line, '"', pos)] + " (a raw string has no escapes: it ends at the first \" followed by as many # as follow its r, so r#\"...\"# holds a \"; text over several lines goes in an r\"\"\" string)")
+      if raw_e > 0:
+        kind = "raw"
+        end = raw_e
+      elif c == ' ' or c == '\t':
         end = pos
         while end < line.len and (line[end] == ' ' or line[end] == '\t'): end += 1
         kind = "ws"
       elif c == '#':
         end = line.len
         kind = "comment"
+      elif is_digit(c) and toks.len > 0 and toks[toks.len - 1].k == "op" and toks[toks.len - 1].v == "." and pos > 0 and line[pos - 1] == '.':
+        # a tuple's element after '.': t.0.1 is t.0 then .1, never t and the Float 0.1
+        end = pos
+        while end < line.len and is_digit(line[end]): end += 1
+        kind = "int"
       elif is_digit(c):
         let d1 = digits_run(line, pos)
         var fend = -1
@@ -658,9 +682,15 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
           kind = "op"
       if kind == "":
         report(ctx, ln, "unexpected character " + char_desc(line[pos..min(pos + utf8_len(c), line.len)]))
-      let text = line[pos..end]
+      var text = line[pos..end]
       pos = end
       if kind == "ws" or kind == "comment": continue
+      if kind == "raw":
+        # (the ordinary literal of the same text: raw_plain)
+        var h = 1
+        while text[h] == '#': h += 1
+        text = "\"" + raw_plain(text[h + 1..text.len - h]) + "\""
+        kind = "str"
       if kind == "name" and has_dunder(text): report(ctx, ln, "'" + text + "': names can't contain '__' (Vu uses it to name things from modules)")
       if kind == "name" and is_keyword(text): kind = "kw"
       # par is a keyword only before for (par for i in ...): elsewhere it's a name like any other
@@ -961,6 +991,7 @@ fn parse_const(var p: Parser) -> Node:
   let ln = take_line(&p)
   var n = new_node(&p, "const", ln)
   n.name = expect_v(&p, "name", "", "")
+  if accept_op(&p, ":"): n.ty = parse_type(&p)   # (const WORDS: [Str] = [...])
   expect(&p, "op", "=", "")
   let e = parse_expr(&p)
   n.kids.push(e)
@@ -997,6 +1028,10 @@ fn typed_names(var p: Parser, allow_var: Bool, close_k: Str, close_v: Str, kind:
       for var q in pending: q.ty = ty + ""
       # a struct field's default (`n: Int = 0`): used when a construction leaves the field out
       if kind == "field" and close_k == "NL" and accept_op(&p, "="):
+        let d = parse_expr(&p)
+        for var q in pending: q.kids.push(copy_node(d))
+      # a parameter's default (`n: Int = 0`): used when a call leaves the argument out (np_fill)
+      if kind == "param" and accept_op(&p, "="):
         let d = parse_expr(&p)
         for var q in pending: q.kids.push(copy_node(d))
       move_nodes(&pending, &items)
@@ -1084,6 +1119,14 @@ fn parse_type(var p: Parser) -> Str:
     return "<" + th + "(" + join(ps, ", ") + ")" + ret + ">"
   if accept_op(&p, "("):
     ty = parse_type(&p)   # (fn(Int) -> Int)? : parentheses group a type
+    if at_op(p, ","):
+      # a tuple type (Int, Str): kept as the instance of a generic struct, "2tuple[Int, Str]"
+      let tl = cur_line(p)
+      var parts: [Str] = [ty]
+      while accept_op(&p, ","):
+        if at_op(p, ")"): break
+        parts.push(parse_type(&p))
+      ty = tuple_ty(p.ctx, tl, parts)
     expect(&p, "op", ")", "")
   elif accept_op(&p, "["):
     let inner = parse_type(&p)
@@ -1191,6 +1234,11 @@ fn parse_closure(var p: Parser, own: Bool, named: Bool) -> Node:
     pn.flag = var_p
     if accept_op(&p, ":"): pn.ty = parse_type(&p)
     elif named: report(p.ctx, nt.line, "missing type for '" + nt.v + "' (write '" + nt.v + ": Type')")
+    if at_op(p, "="):
+      if not named: report(p.ctx, nt.line, "a closure's parameters can't have defaults: it's called through a function value, whose arguments are all given (a nested function, fn name(...):, can have them)")
+      skip(&p)
+      let d = parse_expr(&p)
+      pn.kids.push(d)
     ps.kids.push(pn)
     if not accept_op(&p, ","): break
   expect(&p, "op", ")", "")
@@ -1222,13 +1270,15 @@ fn parse_block(var p: Parser) -> Node:
     skip(&p)
     expect(&p, "INDENT", "", "an indented block")
     while not at(p, "DEDENT"):
-      let st = parse_stmt(&p)
-      b.kids.push(st)
+      var st = parse_stmt(&p)
+      if st.k == "dlet": move_nodes(&st.kids, &b.kids)   # let (a, b) = ...: its lets (parse_destructure)
+      else: b.kids.push(st)
     skip(&p)
     p.depth -= 1
     return b
-  let st = parse_simple(&p)
-  b.kids.push(st)
+  var st = parse_simple(&p)
+  if st.k == "dlet": move_nodes(&st.kids, &b.kids)
+  else: b.kids.push(st)
   expect(&p, "NL", "", "")
   p.depth -= 1
   return b
@@ -1237,6 +1287,8 @@ fn parse_stmt(var p: Parser) -> Node:
   let t = peek(p, 0)
   if t.k == "kw" and t.v == "if": return parse_if(&p)
   if t.k == "kw" and t.v == "while":
+    if peek_k(p, 1) == "name" and peek_k(p, 2) == "op" and peek_v(p, 2) == "=": return parse_while_let(&p)
+    if peek_k(p, 1) == "kw" and peek_v(p, 1) == "var": return parse_while_let(&p)
     skip(&p)
     var w = new_node(&p, "while", t.line)
     let cond = parse_expr(&p)
@@ -1313,7 +1365,8 @@ fn unord_decls(e: Node, var d: {Str: Bool}):
 # The sums: names changed by += or -= that the body doesn't declare. Reports what the rewrite can't keep.
 fn unord_scan(p: Parser, e: Node, lv: Str, decls: {Str: Bool}, var accs: [Str]):
   let k = e.k
-  if k == "break" or k == "continue" or k == "return" or k == "fail" or k == "try" or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or (k == "range" and e.is_par and not e.name.startswith("unordered__c") and not e.name.startswith("parmap__c") and e.op == "") or (k == "orelse" and e.flag):
+  # (x?.name's try is optional chaining, unless x is a call that can fail: told apart by the checker)
+  if k == "break" or k == "continue" or k == "return" or k == "fail" or (k == "try" and e.op != "?.") or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or (k == "range" and e.is_par and not e.name.startswith("unordered__c") and not e.name.startswith("parmap__c") and e.op == "") or (k == "orelse" and e.flag):
     var what = k
     if k == "try": what = "?"
     elif k == "fnstmt": what = "a nested function"
@@ -1900,7 +1953,7 @@ fn pm_cant(node: Node, outs: [Str]) -> Str:
   let body = node.kids[node.kids.len - 1]
   if isr and (node.flag or node.flag2): return "it steps with ..= or by"
   if not isr and node.flag: return "it is a for var loop"
-  if not isr and node.name2 != "": return "it goes through a map"
+  if not isr and node.name2 != "": return "it goes through a map, or a list with its indexes"
   if isr and not (pm_simple(node.kids[0]) and pm_simple(node.kids[1])): return "its range has a call or an index"
   if not isr and not pm_chain(node.kids[0]): return "it goes through a value that isn't a variable"
   let why = pm_bad(body)
@@ -2861,23 +2914,121 @@ fn parpipe_wrap(var p: Parser, own node: Node) -> Node:
   return w
 
 fn parse_if(var p: Parser) -> Node:
+  return parse_if_as(&p, false)
+
+# At 'name =' or 'var name =' (after if, elif, while or and): a binding.
+fn at_binding(p: Parser) -> Bool:
+  if at_kw(p, "var"): return peek_k(p, 1) == "name" and peek_k(p, 2) == "op" and peek_v(p, 2) == "="
+  return at(p, "name") and peek_k(p, 1) == "op" and peek_v(p, 1) == "="
+
+# A binding's optional, alone, or (with conditions after it) a "letand" node: the optional, then the
+# conditions joined by and, read with the binding in scope.
+fn bind_cond(var p: Parser, var opt: Node, var c: Node, has: Bool) -> Node:
+  var o = blank_node()
+  swap(&o, &opt)
+  if not has: return o
+  var cc = blank_node()
+  swap(&cc, &c)
+  var la = new_node(&p, "letand", cc.line)
+  la.kids.push(o)
+  la.kids.push(cc)
+  return la
+
+# if (and elif, and while with w): a condition, or bindings: if v = opt:, if var v = opt:, with
+# conditions that may use them: if v = opt and v > 0:, and more bindings: if a = f() and b = g(a):,
+# which become an if in the first one's block (so no elif or else for those, as that block would be
+# its else too). With w (while v = opt:), every if made has 'else: break' and op "while".
+fn parse_if_as(var p: Parser, w: Bool) -> Node:
   let t = advance(&p)
   var n = new_node(&p, "if", t.line)
-  var mut = false
-  if at_kw(p, "var") and peek_k(p, 1) == "name" and peek_k(p, 2) == "op" and peek_v(p, 2) == "=":
+  if not at_binding(p):
+    if at_kw(p, "var"): report(p.ctx, t.line, "expected '" + t.v + " var name = optional:'")
+    let cond = parse_expr(&p)
+    n.kids.push(cond)
+    let body = parse_block(&p)
+    n.kids.push(body)
+    if not w: parse_else(&p, &n)
+    return n
+  var names: [Str] = []
+  var muts: [Bool] = []
+  var opts: [Node] = []
+  var conds: [Node] = []
+  var has: [Bool] = []
+  var cur = blank_node()
+  var hc = false
+  while true:
+    var bm = false
+    if at_kw(p, "var"):
+      skip(&p)
+      bm = true
+    if at_binding(p) and names.len > 0:
+      conds.push(cur)
+      has.push(hc)
+      cur = blank_node()
+      hc = false
+    if at_binding(p):
+      names.push(take_v(&p))
+      muts.push(bm)
+      skip(&p)
+      let o = parse_not(&p)
+      opts.push(o)
+    else:
+      if bm: report(p.ctx, t.line, "expected 'var name = optional' after 'and'")
+      var c = parse_not(&p)
+      if hc:
+        var nb = new_node(&p, "bin", c.line)
+        nb.op = "and"
+        nb.kids.push(cur)
+        nb.kids.push(c)
+        cur = nb
+      else:
+        swap(&cur, &c)
+        hc = true
+    if not at_kw(p, "and"): break
     skip(&p)
-    mut = true
-  if at(p, "name") and peek_k(p, 1) == "op" and peek_v(p, 1) == "=":
-    n.name = take_v(&p)
-    n.flag2 = true
-    skip(&p)
-  elif mut:
-    report(p.ctx, t.line, "expected 'if var name = optional:'")
-  n.flag = mut
-  let cond = parse_expr(&p)
-  n.kids.push(cond)
-  let body = parse_block(&p)
-  n.kids.push(body)
+  conds.push(cur)
+  has.push(hc)
+  if at_kw(p, "or"):
+    report(p.ctx, t.line, "'" + t.v + " " + names[0] + " = ...' can't be combined with 'or' (when the optional is nil, " + names[0] + " has no value for the other side); use 'and', or an elif, or a default: (opt else value)")
+    while at_kw(p, "or"):
+      skip(&p)
+      let rest = parse_and(&p)
+      if rest.k == "": break
+  var inner = parse_block(&p)
+  var gi = names.len - 1
+  while gi >= 0:
+    var nn = new_node(&p, "if", t.line)
+    if gi == 0: swap(&nn, &n)
+    nn.name = names[gi] + ""
+    nn.flag = muts[gi]
+    nn.flag2 = true
+    if w: nn.op = "while"
+    var o = blank_node()
+    swap(&o, &opts[gi])
+    var c = blank_node()
+    swap(&c, &conds[gi])
+    let bc = bind_cond(&p, &o, &c, has[gi])
+    nn.kids.push(bc)
+    nn.kids.push(inner)
+    if w:
+      var eb = new_node(&p, "block", t.line)
+      let brk = new_node(&p, "break", t.line)
+      eb.kids.push(brk)
+      nn.kids.push(eb)
+    if gi == 0:
+      swap(&nn, &n)
+      break
+    var b = new_node(&p, "block", t.line)
+    b.kids.push(nn)
+    inner = b
+    gi -= 1
+  if not w:
+    if names.len > 1 and (at_kw(p, "elif") or at_kw(p, "else")):
+      report(p.ctx, t.line, "an if with several bindings can't have an elif or else (it would also be the else of the bindings after the first): nest the ifs, or bind one value")
+    parse_else(&p, &n)
+  return n
+
+fn parse_else(var p: Parser, var n: Node):
   if at_kw(p, "elif"):
     var inner = parse_if(&p)
     inner.elif_ = true
@@ -2888,7 +3039,23 @@ fn parse_if(var p: Parser) -> Node:
     skip(&p)
     let eb = parse_block(&p)
     n.kids.push(eb)
-  return n
+
+# while v = opt: (and while var v, and the forms of if bindings) is read as
+#   while true:
+#     if v = opt: ...
+#     else: break
+# so the optional is evaluated again on every pass, and break and continue work as in any loop.
+fn parse_while_let(var p: Parser) -> Node:
+  let ln = cur_line(p)
+  let ifn = parse_if_as(&p, true)
+  var w = new_node(&p, "while", ln)
+  var tr = new_node(&p, "bool", ln)
+  tr.flag = true
+  w.kids.push(tr)
+  var wb = new_node(&p, "block", ln)
+  wb.kids.push(ifn)
+  w.kids.push(wb)
+  return w
 
 # select: with arms that each wait for something; the first that can go ahead runs:
 #   let v = ch.recv():   ch.send(x):   ch.closed():   net.readable(conn):   timeout 1.5:
@@ -3079,7 +3246,7 @@ fn parse_for(var p: Parser) -> Node:
   let name = expect_v(&p, "name", "", "")
   var name2 = ""
   if accept_op(&p, ","):
-    if mut: report(p.ctx, t.line, "a map's keys can't be changed in a loop; to change the values write: for k, var v in m")
+    if mut: report(p.ctx, t.line, "a map's keys can't be changed in a loop, nor a list's indexes; to change the values write: for k, var v in m (or for i, var x in xs)")
     if at_kw(p, "var"):
       skip(&p)
       mut = true
@@ -3112,11 +3279,105 @@ fn parse_for(var p: Parser) -> Node:
   n.kids.push(body)
   return n
 
+# [e for x in xs if c] (and {k: v for ...}): the loop people write today, kept as a node "compr"
+# (name: its hidden list or map, $cN) whose kids are `var $cN = []` (typed by the checker, comprs in
+# c4_stmt.vu) and the loop that fills it, with any parallel form beside it as for a loop written out:
+#   for x in xs:           (one clause per for, in order, outermost first; an `if c` clause wraps
+#     if c: $cN.push(e)     what follows it; a map's innermost statement is $cN[k] = v)
+# The checker runs both just before the statement holding the comprehension, as for a hoisted '?'.
+fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool) -> Node:
+  var c = new_node(&p, "compr", line)
+  c.name = "$c{c.id}"
+  if is_map: c.op = "map"
+  var heads: [Node] = []
+  while at_kw(p, "for") or (heads.len > 0 and at_kw(p, "if")):
+    let ft = advance(&p)
+    if ft.v == "if":
+      var f = new_node(&p, "if", ft.line)
+      let cnd = parse_expr(&p)
+      f.kids.push(cnd)
+      heads.push(f)
+      continue
+    if at_kw(p, "var"): report(p.ctx, ft.line, "a comprehension's loop can't change elements ('for var'); write the loop out")
+    let name = expect_v(&p, "name", "", "")
+    var name2 = ""
+    if accept_op(&p, ","): name2 = expect_v(&p, "name", "", "")
+    expect(&p, "kw", "in", "")
+    let a = parse_expr(&p)
+    if at_op(p, "..") or at_op(p, "..="):
+      if name2 != "": report(p.ctx, ft.line, "a range loop has one counter: for i in a..b")
+      var r = new_node(&p, "range", ft.line)
+      r.name = name
+      r.flag = take_v(&p) == "..="
+      r.kids.push(a)
+      let b = parse_expr(&p)
+      r.kids.push(b)
+      if at_kw(p, "by"):
+        skip(&p)
+        r.flag2 = true
+        let step = parse_expr(&p)
+        r.kids.push(step)
+      heads.push(r)
+    else:
+      var n = new_node(&p, "each", ft.line)
+      n.name = name
+      n.name2 = name2
+      n.kids.push(a)
+      heads.push(n)
+  if is_map: expect(&p, "op", "}}", "'}}' to end the map comprehension")
+  else: expect(&p, "op", "]", "']' to end the list comprehension")
+  var st = blank_node()
+  if is_map:
+    st = new_node(&p, "assign", line)
+    st.op = "="
+    var ix = new_node(&p, "index", line)
+    var hn = new_node(&p, "name", line)
+    hn.name = c.name + ""
+    ix.kids.push(hn)
+    ix.kids.push(e)
+    st.kids.push(ix)
+    st.kids.push(v)
+  else:
+    st = new_node(&p, "exprstmt", line)
+    var call = new_node(&p, "call", line)
+    var f = new_node(&p, "field", line)
+    f.name = "push"
+    var hn = new_node(&p, "name", line)
+    hn.name = c.name + ""
+    f.kids.push(hn)
+    call.kids.push(f)
+    var arg = new_node(&p, "arg", line)
+    arg.kids.push(e)
+    call.kids.push(arg)
+    st.kids.push(call)
+  var i = heads.len - 1
+  while i >= 0:
+    var b = new_node(&p, "block", heads[i].line)
+    b.kids.push(st)
+    var h = blank_node()
+    swap(&h, &heads[i])
+    h.kids.push(b)
+    st = h
+    i -= 1
+  var lt = new_node(&p, "let", line)
+  lt.name = c.name + ""
+  lt.flag = true
+  if is_map: lt.kids.push(new_node(&p, "map", line))
+  else: lt.kids.push(new_node(&p, "list", line))
+  c.kids.push(lt)
+  if p.plain: c.kids.push(st)
+  else:
+    let pw = parmap_wrap(&p, st)
+    c.kids.push(par_wrap(&p, pw))
+  return c
+
 fn is_assign_op(v: Str) -> Bool:
   return v == "=" or v == "+=" or v == "-=" or v == "*=" or v == "/=" or v == "%=" or v == "&=" or v == "|=" or v == "^=" or v == "+%=" or v == "-%=" or v == "*%=" or v == ">>>="
 
 fn parse_simple(var p: Parser) -> Node:
   let t = peek(p, 0)
+  if t.k == "kw" and (t.v == "let" or t.v == "var") and peek_k(p, 1) == "op" and peek_v(p, 1) == "(":
+    return parse_destructure(&p)
   if t.k == "kw" and (t.v == "let" or t.v == "var"):
     skip(&p)
     var n = new_node(&p, "let", t.line)
@@ -3134,7 +3395,16 @@ fn parse_simple(var p: Parser) -> Node:
     if not at(p, "NL"):
       var e = parse_expr(&p)
       parse_handled(&p, &e)
-      n.kids.push(e)
+      if at_op(p, ","):
+        # return a, b: one tuple (a, b)
+        var elems: [Node] = [e]
+        while accept_op(&p, ","):
+          var x = parse_expr(&p)
+          parse_handled(&p, &x)
+          elems.push(x)
+        let tv = tuple_value(&p, t.line, &elems)
+        n.kids.push(tv)
+      else: n.kids.push(e)
     return n
   if t.k == "kw" and t.v == "fail":
     skip(&p)
@@ -3167,6 +3437,86 @@ fn parse_simple(var p: Parser) -> Node:
   parse_handled(&p, &e)
   n.kids.push(e)
   return n
+
+# ---- tuples: (a, b) is a value of the generic struct "2tuple" (fields named 0 and 1), which no one
+# can write by name (a name can't start with a digit); its type (A, B) is "2tuple[A, B]" (tuple_ty)
+
+const TUPLE_MAX = 16
+
+fn tuple_ty(ctx: Ctx, line: Int, parts: [Str]) -> Str:
+  if parts.len < 2: report(ctx, line, "a tuple type has at least two elements, like (Int, Str); (T) is just T")
+  if parts.len > TUPLE_MAX: report(ctx, line, "a tuple has at most {TUPLE_MAX} elements; use a struct, whose fields have names")
+  return "{parts.len}tuple[" + join(parts, ", ") + "]"
+
+# Whether type text or a type's name is a tuple's: "2tuple[Int, Str]" or the instance "2tuple__G...".
+fn is_tuple_name(t: Str) -> Bool:
+  return t.len > 5 and is_digit(t[0]) and (find_sub(t, "tuple[", 0) > 0 or find_sub(t, "tuple__G", 0) > 0)
+
+# The element after '.' in t.0 (a plain number: no 0x, _ or leading zeros).
+fn tuple_index(var p: Parser) -> Str:
+  let tk = advance(&p)
+  var ok = tk.v.len > 0 and not (tk.v.len > 1 and tk.v[0] == '0')
+  for c in bytes(tk.v):
+    if not is_digit(c): ok = false
+  if not ok: report(p.ctx, tk.line, "a tuple's elements are t.0, t.1, ...: '" + tk.v + "' isn't one")
+  return tk.v + ""
+
+# (a, b, ...) as the call 2tuple(a, b, ...), which makes the struct (its types from the elements').
+fn tuple_value(var p: Parser, line: Int, var elems: [Node]) -> Node:
+  if elems.len > TUPLE_MAX: report(p.ctx, line, "a tuple has at most {TUPLE_MAX} elements; use a struct, whose fields have names")
+  var c = new_node(&p, "call", line)
+  var callee = new_node(&p, "name", line)
+  callee.name = "{elems.len}tuple"
+  c.kids.push(callee)
+  for i in 0..elems.len:
+    var a = new_node(&p, "arg", elems[i].line)
+    var x = blank_node()
+    swap(&elems[i], &x)
+    a.kids.push(x)
+    c.kids.push(a)
+  return c
+
+# let (a, b) = e and var (x, _) = e: the tuple goes to a hidden let (tup__N: no one can write a name
+# with __), then each name takes its element, let a = tup__N.0 with op "take" (s_let moves the element
+# out when the hidden let owns the tuple; when it's a view, the lets are as written). _ skips an element.
+# The "dlet" returned holds those lets; parse_block puts them in the block one after another.
+fn parse_destructure(var p: Parser) -> Node:
+  let t = advance(&p)
+  skip(&p)
+  var names: [Str] = []
+  while true:
+    if at_op(p, "("): report(p.ctx, cur_line(p), "a destructuring let takes names, not nested tuples: name the inner tuple, then take it apart in a second let")
+    let nm = expect_v(&p, "name", "", "a name (or _ to skip an element)")
+    if nm != "_" and has_str(names, nm): report(p.ctx, t.line, "'" + nm + "' is named twice in this let")
+    names.push(nm)
+    if not accept_op(&p, ","): break
+    if at_op(p, ")"): break
+  expect(&p, "op", ")", "")
+  if names.len < 2: report(p.ctx, t.line, "let (a, b) = ... takes a tuple apart into two or more names; for one value, write: " + t.v + " " + names[0] + " = ...")
+  var d = new_node(&p, "dlet", t.line)
+  var h = new_node(&p, "let", t.line)
+  h.name = "tup__{h.id}"
+  if accept_op(&p, ":"): h.ty = parse_type(&p)
+  expect(&p, "op", "=", "'=' (variables must be given a value)")
+  var e = parse_expr(&p)
+  parse_handled(&p, &e)
+  h.kids.push(e)
+  let hn = h.name + ""
+  d.kids.push(h)
+  for i in 0..names.len:
+    var tk = new_node(&p, "let", t.line)
+    tk.name = names[i] + ""
+    tk.flag = t.v == "var"
+    tk.op = "take"
+    tk.ival = names.len
+    var src = new_node(&p, "name", t.line)
+    src.name = hn + ""
+    var f = new_node(&p, "field", t.line)
+    f.name = "{i}"
+    f.kids.push(src)
+    tk.kids.push(f)
+    d.kids.push(tk)
+  return d
 
 # ---- expressions, lowest to highest precedence
 
@@ -3299,7 +3649,8 @@ fn parse_postfix(var p: Parser) -> Node:
     elif at_op(p, "."):
       let ln = take_line(&p)
       var f = new_node(&p, "field", ln)
-      f.name = expect_v(&p, "name", "", "")
+      if at(p, "int"): f.name = tuple_index(&p)   # t.0: a tuple's first element
+      else: f.name = expect_v(&p, "name", "", "")
       f.kids.push(e)
       e = f
     elif at_op(p, "["):
@@ -3325,6 +3676,19 @@ fn parse_postfix(var p: Parser) -> Node:
       var t = new_node(&p, "try", ln)
       t.kids.push(e)
       e = t
+    elif at_op(p, "?."):
+      # x?.name, x?.m(...): the field of an optional, nil when x is (optional chaining); or, after a
+      # call that can fail, its error passed on and then the field (f()?.x, as before). Both are a
+      # field (op "?.") of a try (op "?."): the checker tells them apart by the call (oc_chain).
+      let ln = take_line(&p)
+      var t = new_node(&p, "try", ln)
+      t.op = "?."
+      t.kids.push(e)
+      var f = new_node(&p, "field", ln)
+      f.op = "?."
+      f.name = expect_v(&p, "name", "", "a field or method name after '?.'")
+      f.kids.push(t)
+      e = f
     else:
       return e
 
@@ -3396,8 +3760,19 @@ fn parse_primary(var p: Parser) -> Node:
     return n
   if t.k == "kw" and t.v == "nil": return new_node(&p, "nil", t.line)
   if t.k == "op" and t.v == "(":
+    if at_op(p, ")"): report(p.ctx, t.line, "() isn't a value: a tuple has at least two elements, like (a, b)")
     var e = parse_expr(&p)
     parse_handled(&p, &e)
+    if at_op(p, ","):
+      # a tuple (a, b): a call that builds the generic struct "2tuple" (tuple_ty)
+      var elems: [Node] = [e]
+      while accept_op(&p, ","):
+        if at_op(p, ")"): break
+        var x = parse_expr(&p)
+        parse_handled(&p, &x)
+        elems.push(x)
+      expect(&p, "op", ")", "")
+      return tuple_value(&p, t.line, &elems)
     expect(&p, "op", ")", "")
     return e
   if t.k == "op" and t.v == "[":
@@ -3405,6 +3780,9 @@ fn parse_primary(var p: Parser) -> Node:
     while not at_op(p, "]"):
       var x = parse_expr(&p)
       parse_handled(&p, &x)
+      if at_kw(p, "for"):
+        if n.kids.len > 0: report(p.ctx, cur_line(p), "a list comprehension has one value before its 'for': [e for x in xs]")
+        return parse_compr(&p, t.line, x, blank_node(), false)
       n.kids.push(x)
       if not accept_op(&p, ","): break
     expect(&p, "op", "]", "")
@@ -3414,10 +3792,11 @@ fn parse_primary(var p: Parser) -> Node:
     while not at_op(p, "}}"):
       var pair = new_node(&p, "pair", cur_line(p))
       let k = parse_expr(&p)
-      pair.kids.push(k)
       expect(&p, "op", ":", "")
       var v = parse_expr(&p)
       parse_handled(&p, &v)
+      if n.kids.len == 0 and at_kw(p, "for"): return parse_compr(&p, t.line, k, v, true)
+      pair.kids.push(k)
       pair.kids.push(v)
       n.kids.push(pair)
       if not accept_op(&p, ","): break
@@ -3434,6 +3813,47 @@ fn escape_char(c: Byte) -> Int:
   if c == '"': return 34
   if c == '0': return 0
   return -1
+
+# ---- raw strings: r"C:\dir\{name}", r#"{"a": 1}"#, and r""" over several lines (expand_triple)
+# No escapes and no interpolation: the text is what's written. r"..." ends at the first ", and
+# r#"..."# at the first "# (as many # as opened it), so a raw string holds " with one #. The lexer
+# turns each into the ordinary string literal of the same text (raw_plain), so everything that takes a
+# literal (consts, match arms, SQL, extern names) takes a raw one.
+
+# A raw string at s[i]: one past its end; -1 if none starts there (r""" is the block form, not this);
+# -2 if one starts there but doesn't close on this line.
+fn raw_end(s: Str, i: Int) -> Int:
+  if s[i] != 'r' or (i > 0 and is_name_char(s[i - 1])): return -1
+  var j = i + 1
+  while j < s.len and s[j] == '#': j += 1
+  if j >= s.len or s[j] != '"': return -1
+  let h = j - i - 1
+  if h == 0 and j + 2 < s.len and s[j + 1] == '"' and s[j + 2] == '"': return -1
+  var k = j + 1
+  while k < s.len:
+    if s[k] == '"':
+      var m = 0
+      while m < h and k + 1 + m < s.len and s[k + 1 + m] == '#': m += 1
+      if m == h: return k + 1 + h
+    k += 1
+  return -2
+
+# Raw text as the body of an ordinary string literal of the same text.
+fn raw_plain(t: Str) -> Str:
+  var out: [Byte] = []
+  for i in 0..t.len:
+    let c = t[i]
+    if c == '\\' or c == '"':
+      out.push('\\')
+      out.push(c)
+    elif c == '\n':
+      out.push('\\')
+      out.push('n')
+    elif c == '{' or c == '}':
+      out.push(c)
+      out.push(c)
+    else: out.push(c)
+  return str(out)
 
 # Splits a string literal body into text pieces and {expression:spec} pieces (kids of n).
 # One past the closing quote of the string literal starting at s[i], or -1 if it isn't closed on this
@@ -3463,6 +3883,9 @@ fn scan_interp(s: Str, from: Int) -> Int:
     if c == '"':
       j = scan_string(s, j)
       if j < 0: return -1
+      continue
+    if c == 'r' and raw_end(s, j) > 0:
+      j = raw_end(s, j)
       continue
     if c == '\'':
       j += 1

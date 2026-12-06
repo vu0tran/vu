@@ -1,0 +1,7 @@
+# attack: a comprehension's counter named like a local in scope (a for loop's counter can't shadow one either)
+# expect: reject 'x' is already defined
+fn main():
+  let x = 1
+  let xs = [1, 2]
+  let ys = [x for x in xs]
+  print("{ys.len} {x}")

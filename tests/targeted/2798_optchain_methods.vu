@@ -1,0 +1,59 @@
+# attack: x?.m(args) for methods that read, change (var receiver, list push) or return nothing; arguments (moved ones too) run only when x isn't nil; a ?. call runs only when it's reached (not in the unchosen side of an if expression, and, or), and a ?. in a while condition runs on every pass; f()?.x after a call that can fail still passes the error on, and f()??.x passes it on and then chains
+# expect: output 6 0 3 16 0 2 -1 304 299 -9 -9 1 true false 6 3 10
+type Q:
+  n: Int
+  tags: [Str]
+
+fn add(var q: Q, x: Int):
+  q.n += x
+
+fn bump(var q: Q) -> Int:
+  q.n += 1
+  return q.n
+
+fn total(q: Q, more: Int) -> Int:
+  return q.n + more
+
+fn keep(var q: Q, own xs: [Str]) -> Int:
+  for x in xs: q.tags.push(x)
+  return q.tags.len
+
+fn parse(s: Str) -> Int throws:
+  if s == "": fail "empty"
+  return s.len
+
+fn wrap(s: Str) -> Q throws:
+  return Q(parse(s)?, [])
+
+fn maybe(s: Str) -> Q? throws:
+  if s == "x": return nil
+  return Q(parse(s)?, [])
+
+fn run(a: Str, b: Str) -> Int throws:
+  let x = wrap(a)?.n
+  let y = maybe(b)??.n else -1
+  return x * 100 + y
+
+fn main():
+  var some: Q? = Q(1, [])
+  var none: Q? = nil
+  some?.add(5)
+  none?.add(5)
+  var xs: [Int]? = [1, 2]
+  xs?.push(3)
+  var out = "{some?.n else 0} {none?.n else 0} {xs?.len else 0}"
+  out += " {some?.total(10) else 0} {none?.total(10) else 0}"
+  let a = ["x", "y"]
+  let b = ["z"]
+  out += " {some?.keep(a) else -1} {none?.keep(b) else -1}"
+  some?.total(1)
+  out += " {run("abc", "abcd") else -9} {run("abc", "x") else -9} {run("", "x") else -9} {run("ab", "") else -9}"
+  let c = true
+  let x1 = 1 if c else (some?.bump() else 0)
+  let x2 = c or (some?.bump() else 0) > 0
+  let x3 = not c and (some?.bump() else 0) > 0
+  out += " {x1} {x2} {x3} {some?.n else 0}"
+  var steps = 0
+  while (some?.bump() else 99) < 10: steps += 1
+  out += " {steps} {some?.n else 0}"
+  print(out)

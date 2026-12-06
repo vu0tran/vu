@@ -1,0 +1,37 @@
+# par loops whose work is uneven across passes, for how a par loop divides its passes among threads:
+#   half N W     N passes, pass N/2 does half of all the work
+#   tri N W      pass i costs i (a triangular loop: the last passes are the heaviest)
+#   cluster N W  a run of 8 adjacent passes in the middle holds half of the work
+#   fine N R     R rounds of a par loop over N cheap passes (the per-chunk overhead)
+# W scales the work (inner steps per unit of cost). Prints a checksum of every pass's result.
+
+fn spin(k: Int, seed: Int) -> Int:
+  var x = seed
+  for _ in 0..k:
+    x = (x *% 6364136223846793005 +% 1442695040888963407) >>> 1
+  return x
+
+fn main():
+  let mode = arg(1, "tri")
+  let n = arg(2, 2000)
+  let w = arg(3, 200)
+  var out: [Int] = []
+  for _ in 0..n: out.push(0)
+  if mode == "fine":
+    for r in 0..w:
+      par for i in 0..n:
+        out[i] = (out[i] + i * 7 + r) % 1000003
+  elif mode == "half":
+    # every other pass costs w, pass n/2 as much as all of them together
+    par for i in 0..n:
+      out[i] = spin(w * (n - 1) if i == n / 2 else w, i)
+  elif mode == "cluster":
+    let c = n / 2
+    par for i in 0..n:
+      out[i] = spin(w * (n - 8) / 8 if i >= c and i < c + 8 else w, i)
+  else:
+    par for i in 0..n:
+      out[i] = spin(w * i, i)
+  var h = 0
+  for v in out: h = (h *% 31 +% v) % 1000000007
+  print("{h}")

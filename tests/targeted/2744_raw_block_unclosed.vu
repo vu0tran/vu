@@ -1,0 +1,7 @@
+# attack: an r""" string with no closing """ on a line of its own
+# expect: reject 4: error: this """ string isn't closed
+fn main():
+  let s = r"""
+    text {x} \n
+    still text """
+  print(s)

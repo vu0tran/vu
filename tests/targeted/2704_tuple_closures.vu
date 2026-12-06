@@ -1,0 +1,22 @@
+# attack: closures taking, returning and capturing tuples, a tuple of closures, destructuring inside a nested function
+# expect: output 3 6 | 6 | 6 10 | 12 | 7 x
+fn apply[T](f: fn(T) -> Int, x: T) -> Int:
+  return f(x)
+
+fn main():
+  var out: [Str] = []
+  let t = (3, "abc")
+  let f = fn(p: (Int, Str)) => p.0 + p.1.len
+  out.push("{apply(f, (1, "xy"))} {f(t)}")
+  let g = fn() => t.0 * 2
+  out.push("{g()}")
+  let ops = (fn(a: Int) => a + 1, fn(a: Int) => a * 2)
+  out.push("{ops.0(5)} {ops.1(5)}")
+  fn h(n: Int) -> Int:
+    let (u, v) = (n, n * 2)
+    return u + v
+  out.push("{h(4)}")
+  let mk = fn(n: Int) => (n + 4, "x")
+  let (a, b) = mk(3)
+  out.push("{a} {b}")
+  print(" | ".join(out))

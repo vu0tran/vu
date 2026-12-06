@@ -1,0 +1,6 @@
+# attack: a comprehension in an elif condition (it runs only when the conditions before it fail)
+# expect: reject a comprehension can't be used here
+fn main():
+  let xs = [1, 2]
+  if xs.len > 5: print("a")
+  elif [x for x in xs].len > 1: print("b")

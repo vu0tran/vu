@@ -1,0 +1,5 @@
+# attack: reading an element past the end of a tuple
+# expect: reject the tuple (Int, Str) has no element .2 (it has .0, .1)
+fn main():
+  let t = (1, "a")
+  print(t.2)

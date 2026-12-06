@@ -1,0 +1,21 @@
+# attack: nested par loops whose chunks allocate (a Str and a list each pass, kept in owned elements) on whichever thread runs them, freed later by the outer chunk's thread and by main's: the per-thread free lists hand memory across threads correctly (sanitizers clean)
+# expect: output 159116
+fn names(p: Int, n: Int) -> Int:
+  var ns: [Str] = []
+  for i in 0..n:
+    ns.push("")
+  var xs = [0] * n
+  par for i in 0..n:
+    ns[i] = "{p}-{i}"
+    var parts = [ns[i].len, i % 3]
+    xs[i] = parts[0] + parts[1]
+  var s = 0
+  for v in xs:
+    s += v
+  return s + ",".join(ns).len
+
+fn main():
+  var out = [0] * 4
+  par for p in 0..4:
+    out[p] = names(p, 3000)
+  print("{out[0] + out[1] + out[2] + out[3]}")

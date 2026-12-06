@@ -1,0 +1,39 @@
+# attack: a task that computes without ever waiting, spawned before and after six ping-pong pairs over one-place channels (so it shares a thread with some of them, or with main): every pair still finishes with the right count, and the long task's value comes back
+# expect: output 18873 18873
+fn hog(n: Int, own done: Chan[Int]):
+  var x = 1
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    x = x ^ (x >> 29)
+  done.send(x & 1023)
+
+fn ping(rounds: Int, own inbox: Chan[Int], own outbox: Chan[Int], own done: Chan[Int]):
+  var last = 0
+  for r in 0..rounds:
+    outbox.send(r)
+    last = inbox.recv() else return
+  done.send(last)
+
+fn pong(rounds: Int, own inbox: Chan[Int], own outbox: Chan[Int]):
+  for r in 0..rounds:
+    let v = inbox.recv() else return
+    outbox.send(v + 1)
+
+fn run(first: Bool) -> Int:
+  let pairs = 6
+  let rounds = 3000
+  let done: Chan[Int] = chan(pairs + 1)
+  if first: spawn hog(2000000, done.share())
+  for p in 0..pairs:
+    let a: Chan[Int] = chan(1)
+    let b: Chan[Int] = chan(1)
+    spawn pong(rounds, a.share(), b.share())
+    spawn ping(rounds, b, a, done.share())
+  if not first: spawn hog(2000000, done.share())
+  var total = 0
+  for k in 0..pairs + 1:
+    total += done.recv() else -1000000
+  return total
+
+fn main():
+  print("{run(true)} {run(false)}")

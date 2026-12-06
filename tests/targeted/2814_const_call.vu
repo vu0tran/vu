@@ -1,0 +1,9 @@
+# attack: a const list built with a function call
+# expect: reject const 'SQUARES' must be built from constants
+fn sq(x: Int) -> Int:
+  return x * x
+
+const SQUARES = [sq(1), sq(2)]
+
+fn main():
+  print("{SQUARES.len}")

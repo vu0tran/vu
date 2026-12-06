@@ -1,0 +1,9 @@
+# attack: several bindings in one if with an else (it would also be the else of the later bindings) are rejected
+# expect: reject several bindings can't have an elif or else
+fn main():
+  let a: Int? = 3
+  let b: Int? = 4
+  if x = a and y = b:
+    print("{x + y}")
+  else:
+    print("none")

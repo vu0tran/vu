@@ -47,8 +47,9 @@ fn main():
 | `Int32` | a struct field's type only: an `Int` kept in 4 bytes (see below) |
 | `Str` | an owned string of bytes: `s.len`, `s[i]` (a Byte), `s[a..b]` (a new Str), `+`, `+=`, `== <`, `s.reserve(n)` |
 | `[T]` | growable list: `xs.len`, `xs.push(v)`, `xs.pop()` (removes and returns the last element; stops the program if empty), `xs.truncate(n)` (keeps the first n), `xs.copy_within(to, from, n)` (as memmove; plain values only), `xs[i]` (bounds-checked), `xs[a..b]` (a slice, below), `xs.reserve(n)` |
-| `T?` | optional: either a `T` or `nil` (`Int?`, `Str?`, `[T]?`, a struct or enum...; not a capability or another optional). Recursive types must use it (or a list or map). Read it with `if x = opt:` or `opt else default` (see Errors). |
+| `T?` | optional: either a `T` or `nil` (`Int?`, `Str?`, `[T]?`, a struct or enum...; not a capability or another optional). Recursive types must use it (or a list or map). Read it with `if x = opt:`, `opt else default` (see Errors) or `opt?.field` (Control flow). |
 | `{K: V}` | map from Int, Byte, Bool or Str keys to any value (see Maps) |
+| `(A, B)` | tuple: two to 16 values, elements `t.0`, `t.1`... (see Tuples, below) |
 | `type Name:` | a struct, fields listed below it (`x, y: Float` declares two fields) |
 | `type Name:` with variants | an enum (see Enums) |
 | `Fs` | the capability to read and write files (see Capabilities) |
@@ -130,7 +131,8 @@ Integer literals become a Float or Byte where one is expected. Other conversions
 String literals are `Str` values and can interpolate: `let msg = "{n} items"`. Escapes are
 `\n \t \r \0 \\ \"`, and Byte literals take the same ones (`'\r'`). An interpolation can hold
 any expression, including other strings, as in Python 3.12: `"{m["k"]} {", ".join(xs)}"`. Every
-Vu string interpolates, so a literal brace is always doubled, inside nested strings too (`{{`).
+Vu string but a raw one (below) interpolates, so a literal brace is always doubled, inside nested
+strings too (`{{`).
 A string that is nothing but one interpolation of a string literal (`"{"x"}"`) is an error: it's
 almost always a brace meant literally (`s.startswith("{") and s.endswith("}")` is one string), and
 the message says to double it. With other text around it (`"a{"\0"}b"`) it's fine.
@@ -151,10 +153,73 @@ let page = """
   """                                  # "<h1 class=\"title\">...</h1>\n<p>... items</p>"
 ```
 
+A raw string, `r"..."`, has no escapes and no interpolation: its text is exactly what's written, for
+regexes, Windows paths, JSON and C. It ends at the first `"`; to hold a `"`, put `#`s after the `r`
+and as many after the closing quote (`r#"..."#` ends at the first `"#`). `r"""` is the raw form over
+several lines, with the same rules for lines and indentation as `"""`. A raw string is a literal like
+any other (a `const`, a match arm, a `const` parameter's argument).
+
+```
+let pat = re.compile(r"(\w+)@(\w+)\.com")?   # "(\\w+)@(\\w+)\\.com"
+let body = r#"{"name": "vu", "tags": []}"#     # no {{ }} and no \"
+let c = r"""
+  int main(void) { printf("%d\n", 1); }
+  """
+```
+
+**Tuples** hold a few values without naming a struct for them: a function returns two values in one.
+
+```
+fn divmod(a: Int, b: Int) -> (Int, Int):
+  return a / b, a % b                # the same as return (a / b, a % b)
+
+let (q, r) = divmod(17, 5)           # q is 3, r is 2; var (q, r) = ... to change them
+let (_, r2) = divmod(7, 2)           # _ skips an element: r2 is 1
+let t = divmod(9, 4)
+print("{t.0} {t.1}")                 # 2 1; t.0.1 is element 1 of element 0
+var scores: [(Str, Int)] = [("ann", 3)]
+let pos: {Str: (Int, Int)} = {"a": (1, 2)}
+```
+
+A tuple type `(A, B)` has two to 16 elements (`(T)` is just `T`), written in any type: lists, maps,
+optionals, fields, generics (`fn flip[A, B](t: (A, B)) -> (B, A)`), channels. A tuple is a struct
+whose fields are its elements, so it moves, copies (when every element is plain data), lays out and
+frees as one, and `t.0` follows the rules of a field (`let v = t.0` of a list is a view that freezes
+`t`; `t.0 = x` needs a `var t`). `let (a, b) = t` moves the tuple's elements into `a` and `b` (`t`
+can't be used after), without copying them; when the tuple isn't the function's to move (a parameter,
+a field: `let (xs, n) = h.pair`), each name is a `let` of its element instead: a view or a copy. A
+tuple's element types come from its values, or from the type expected where it goes (`f() else (nil,
+"")`). Tuples have no `==` and can't be put in a string, as structs can't; JSON writes one as an
+array (`[1,"a"]`) and reads exactly as many elements back. Not yet: nested patterns (`let ((a, b), c)`),
+`for (k, v) in ...`, and assigning to `(a, b)` (use `swap(&a, &b)`).
+
 Constants are numbers, `true`/`false`, or text: `const MAX = 64`, `const SCALE = 2.5 * MAX`,
 `const GREETING = "hello"`, `const PAGE = """...""" + FOOTER`. A text constant can't interpolate, and
 using it is the same as writing its text, so it can be passed to a `const` parameter (a SQL query, a
 template). Constants are evaluated in the order they use each other, across modules (`geo.ORIGIN`).
+
+A constant can also be a list, map, struct or variant built from constants, at any depth:
+
+```
+const PRIMES = [2, 3, 5, 7]
+const WORDS: [Str] = ["if", "else", "while"]     # a type, when the value doesn't say it ([] or {})
+const KW = {"if": 1, "else": 2, "while": MAX}
+const ORIGIN = Point(x: 0, y: 0)
+const TABLE = [PRIMES, [1, 2]]                    # each const that names another gets its own copy
+
+fn is_kw(w: Str) -> Bool:
+  return w in KW                                  # read anywhere, on any thread, without passing it
+```
+
+It's deeply read-only and every function reads it as it reads a borrowed parameter: indexing,
+`.len`, `in`, `for x in PRIMES`, slices (`let part = PRIMES[1..3]`), `let v = ORIGIN`, and passing
+it to a read-only parameter all work; changing it (`PRIMES.push(1)`, `KW[k] = v`, `&PRIMES`) or moving
+it (`var xs = PRIMES`, an `own` parameter, `[PRIMES]` in a function) doesn't compile. A Str read out of
+one is copied, as from any borrowed value; a list of plain values copies with `var xs = PRIMES[0..PRIMES.len]`. Par loops
+and tasks read it directly, and a closure doesn't capture it. A list of number or text literals is
+static data; anything else is built once before `main` starts. It holds only plain data (no closures,
+channels or `Shared` values), and its parts are literals, other constants, and structs and variants
+(no calls, interpolation, or indexing into another constant). Reading one is pure.
 
 ## Variables and functions
 
@@ -196,6 +261,30 @@ template). Constants are evaluated in the order they use each other, across modu
   run_sql(&db, "delete from t where id = " + id, [])       # error: built at run time
   ```
 
+- **Defaults and named arguments.** Trailing parameters can have a default, and a call can name
+  its arguments after the positional ones, as a struct construction can:
+
+  ```
+  fn render(page: Page, indent: Int = 2, title: Str = "", tags: [Str] = []) -> Str: ...
+  render(p)                         # indent 2, title "", tags [] (each call gets its own list)
+  render(p, 4)
+  render(p, title: "Home")          # positional first, then any named ones, in any order
+  render(title: "Home", page: p)
+  ```
+
+  A default is a constant, by the rule for fields' defaults (a literal, a const, `[]`, `{}`, `nil`,
+  or a struct or variant built from those), checked once where it's written and made again at each
+  call that leaves the argument out; it can't use the earlier parameters. It names consts and types
+  where the function is written (another module's private const works), so a call where a local
+  variable has the name the default uses is an error. Once one parameter has a default, every one
+  after it needs one; a `var` parameter can't have one (the caller passes the variable, `f(x: &v)`),
+  and an `own` or `const` one can (a `const` one's must be text). Arguments are evaluated in the
+  order written, then the defaults. Naming works for every call of a function by name:
+  methods (`x.f(k: 1)`, the receiver being the first parameter), interface functions (the defaults
+  go in the interface's signature, not the impl), generic, nested and extern functions, and `spawn`.
+  A function used as a value has its whole signature (`let h = render` is a `fn(Page, Int, Str,
+  [Str]) -> Str`): calls through a value pass every argument, by position. A closure can't have
+  defaults.
 - **Locals may shadow** a function, a constant or a built-in: `let text = ...` and
   `let max = 10` are fine. Calling the shadowed function in that scope is an error that says
   so. Type and variant names stay reserved.
@@ -408,7 +497,8 @@ fn main():
   throws is handled like any call that can fail: `f(x)?`, `f(x) else d`, `match f(x):`.
 - **Named functions as values**: `let f = double`, `apply(double, 3)`, `util.parse`. A function
   that fails with typed errors (`throws E`) can't be a value; wrap it in a closure. A generic function becomes a value given a type:
-  `let f: fn(Int) -> Int = identity`.
+  `let f: fn(Int) -> Int = identity`. A function with defaults is a value of its whole signature:
+  its defaults and parameter names stay with calls by its name.
 - A closure that captures a capability (`os`, `net`) carries it: whoever holds the closure can
   use that capability through it.
 - Function values can't be compared, printed or converted to JSON. A call through one is an
@@ -534,7 +624,8 @@ print((lookup(k) else "?") + "!")             # else binds loosest: parentheses 
 
 - An optional held in a field or list element whose value isn't plain data or a `Str` (a list, a
   struct) can't be taken out by `else` (that would move it out of its owner): unwrap it in place
-  with `if x = ...:`. A whole local variable is moved out, as `let` would.
+  with `if x = ...:`, or read a field of it with `x?.name` (Control flow). A whole local variable is
+  moved out, as `let` would.
 
 ### Typed errors
 
@@ -586,9 +677,11 @@ print(to_json(o.items[0]))                  # {"sku":"A-1","qty":2,"gift":null}
 let counts = from_json(text, {Str: [Int]}) else {}
 ```
 
-- Types: `Int`, `Float`, `Byte`, `Bool`, `Str`, lists, maps with `Str` keys, structs, enums and
-  optionals of those. Anything else (a capability, a channel, a connection, a map with other
+- Types: `Int`, `Float`, `Byte`, `Bool`, `Str`, lists, maps with `Str` keys, structs, tuples, enums
+  and optionals of those. Anything else (a capability, a channel, a connection, a map with other
   keys) is a compile error that names the field.
+- A tuple is an array of its elements: `(1, "a")` is `[1,"a"]`, and reading one needs exactly
+  that many elements.
 - A struct is an object with its fields in order. A field that is missing is an error unless
   it's optional (then `nil`); fields the type doesn't have are skipped; a field that appears
   twice must be valid both times, and the last one is kept.
@@ -669,6 +762,13 @@ to annotate. The compiler enforces five rules:
    Inside the loop, everything from outside is read-only, except list elements indexed by
    exactly the loop counter: iteration `i` owns `xs[i]` and may read, write, or push to it.
    Any other access to `xs` in the loop is rejected, and so are `break` and `return`.
+   A `par for` can't be written inside another, but the body may call a function that has one:
+   that inner loop runs on the thread running the pass, and once some of the pool's threads are
+   idle (the outer loop has fewer passes left than threads, as in `par for p in 0..3` on 16
+   cores), they take its chunks too, so the inner loops keep every core busy (par loops in several
+   tasks at once share the pool's threads the same way). The chunks are the same either way, and
+   each runs whole on one thread. Inside an unordered loop's chunk, a
+   search's, or an exported function, an inner `par for` runs in order on its thread.
 
 At runtime, indexing and slicing are bounds-checked, and integer arithmetic checks for
 overflow and division by zero. A failed check stops the program with a message and exit
@@ -1288,15 +1388,24 @@ elif cond: ...
 else: ...
 if v = opt: ...          # unwrap an optional (read-only binding)
 if var v = opt: ...      # unwrap with write access
+if v = opt and v > 0: ...    # conditions after a binding see it
 while cond: ...
+while v = opt: ...       # unwrap again on every pass; the loop ends at the first nil
 for i in 0..n: ...       # 0 to n-1
 for i in 1..=n by 2: ... # inclusive, step 2
 for x in xs: ...         # read each element
 for var x in xs: ...     # modify each element
+for i, x in xs: ...      # each element and its index (0, 1, ...); for i, var x too
 par for i in 0..n: ...   # iterations run in parallel, on every core (OMP_NUM_THREADS or VU_THREADS: fewer) (see rule 6)
 unordered for i in 0..n: s += x(i)   # its sums may be split and reassociated, its chunks run on threads (Unordered sums, below)
 break / continue / return
 ```
+
+`for i, x in xs` works on lists, slices (`xs[a..b]`: `i` counts from 0, as Python's `enumerate`),
+and the pieces of `s.split()`, `s.chars()` and `s.codes()`; on a map the same form gives keys and
+values. The index is a read-only `Int`, and the loop is the index loop `for i in 0..xs.len` with the
+element borrowed as in `for x in xs` (the list can't change while it runs). A `Str` isn't looped over
+directly: `for i in 0..s.len` with `s[i]` gives its bytes.
 
 `a if c else b` is a value: `a` when `c` is true, else `b`, and only the one chosen is computed
 (`xs[0] if xs.len > 0 else -1` is safe). It works anywhere a value does (`let`, arguments,
@@ -1305,6 +1414,37 @@ interpolations, conditions), binds looser than `or`, and chains: `"neg" if n < 0
 literal beside a Float is a Float. A move in one value is a move on that path only, as in an if
 statement. A `?` can't be inside it, and an `else` fallback before its `if` needs parentheses:
 `(f(x) else 0) if c else 1`.
+
+**Bindings in conditions.** `if v = opt and cond:` (and `elif`) tests `cond` with `v` bound; the
+else runs when opt is nil or cond is false. More bindings may follow, `if a = f() and b = g(a):`,
+but then not an elif or else (it would be the else of the later bindings too: nest the ifs). `or`
+can't follow a binding, and a `?` can't be in a condition after one (it would run before the
+binding is made). What the condition
+moves is moved on some paths only. `while v = opt:` (and `while var v`, with the same `and` forms)
+is `while true:` / `if v = opt: ...` / `else: break`: opt is evaluated again on every pass, `break`
+and `continue` work as in any loop, and `v` borrows as in an `if`: a place it binds can't change in
+the body (`while x = s.next` freezes `s`), while a call's value is the pass's own, so
+`while x = pop_front(&q):` may change `q`. A `?` in it runs on every pass.
+
+**Optional chaining.** `x?.name` reads a field of an optional `x: T?`: the field's value as an
+optional, nil when x is nil. A field that is already optional isn't wrapped again, so chains work:
+`p.boss?.address?.city`. `x?.m(args)` calls a method the same way (its arguments run only when x
+isn't nil). With `else`: `p.q?.n else 0`.
+
+```
+let n = user.boss?.age            # Int?
+let city = user.boss?.home?.city else "?"
+cart?.push(item)                  # a method that changes its receiver binds x for writing, as if var
+```
+
+- What it gives follows a field read: plain data and `Str` are copied; a list or struct field is a
+  read-only view into x (x can't change while it lives; one of a call's value can't be taken: store
+  it first). Nothing can be assigned or pushed through it: unwrap with `if var v = x:`.
+- The `.` after it applies to the optional: `x?.items.len` is an error, `x?.items?.len` an `Int?`.
+- A method that can fail can't be called through `?.`.
+- `?.` is one token, and after a call that can fail it keeps the meaning it had: `f()?.name` passes
+  f's error on, then reads the field (the type tells the two apart: a call that can fail, or an
+  optional). `f()??.name`, for a call that can fail returning an optional, does both.
 
 Operators: `+ - * / %` (Int `/` truncates), `<< >> & | ^` (Int and Byte), `== != < > <= >=`,
 `and or not` (`and` and `or` stop as soon as the answer is known, so `i < xs.len and xs[i] > 0` is
@@ -1317,6 +1457,40 @@ Float math is strict IEEE: never fused, so results are identical on every machin
 ask for it: `fma(a, b, c)` is `a * b + c` rounded once (one instruction on most CPUs, and the same
 result on every machine).
 Comparisons can't be chained.
+
+### Comprehensions
+
+```
+let ys = [x * 2 for x in xs]                  # a list built by a loop
+let big = [p.name for p in people if p.age > 30]
+let sq = [i * i for i in 0..n by 2]           # ranges as in for: .., ..=, by
+let kv = ["{k}={v}" for k, v in m]            # a map's keys and values
+let pairs = [x * 10 + y for x in 0..3 for y in 0..x if y > 0]   # clauses nest left to right
+let lens = {w: w.len for w in words}          # a map comprehension
+```
+
+A comprehension is the loop you would write, run just before the statement that holds it:
+`[e for x in xs if c]` is `var ys: [T] = []` then `for x in xs: if c: ys.push(e)`, and its value is
+`ys`, moved to where it's used (`{k: v for ...}` assigns `m[k] = v`; a key seen again keeps the last
+value). So everything a loop does applies: it goes through what `for` goes through (lists, slices,
+maps, ranges, `s.chars()` and `s.split(sep)`), it borrows the list as `for x in xs`
+does (an element that would move `x` out of a list of lists, or change the list, is refused as in
+the loop), its counters follow the loop's naming rules (no shadowing a local) and are gone after it,
+a `?` in it fails the function at the first failing pass, and it is a parallel map or filter (below)
+whenever the loop would be one, with room reserved before pushing where the loop gets that. `T` is
+the type of `e` (of `k` and `v`); a `let` with a type, or a `return` from a function whose result is
+a list or map, gives it instead (`let fs: [Float] = [1 for x in xs]`). An element whose type can't be
+told (`nil`, `[]`) needs that annotation; one with no value (a call returning nothing) is an error.
+
+Since it runs before its statement, a comprehension can't be where the statement might not compute
+it: on the right of `and`/`or`, in an `if` expression's value, an `else` fallback, an `elif` or `while`
+condition, a constant or a default; and one that calls functions can't come after a call in the same
+expression (`f(g(), [h(x) for x in xs])` would run `h` before `g`). Name it on a line of its own there.
+
+There is no `xs.map(f)` or `xs.filter(f)`: a comprehension says the same, and as the loop it is, its
+element is computed inline and the loop can run on the pool, where a function taking `f` calls a
+function value on each pass and stays in order. A generic function written in Vu still works as a
+method, with known closures called directly: `fn map[T, U](xs: [T], f: fn(T) -> U) -> [U]`.
 
 ### Unordered sums
 
@@ -1361,7 +1535,8 @@ ran 7.9 times as fast as Rust's `iter().sum()`, which must keep the order (CHANG
 sums"). `*=`, `min` and `max` reductions and `unordered for x in xs` are not in this version.
 
 **On threads, without `par`.** When nothing a pass does can be seen by another, an unordered loop's
-chunks run on Vu's thread pool (the one `par for` uses) by themselves, with the same result: the
+chunks run on Vu's thread pool (the one `par for` uses; loops started at the same time, in several tasks,
+share its threads) by themselves, with the same result: the
 chunks and their tree are the same however many threads run them. The compiler decides from the
 body, which must:
 
@@ -1374,7 +1549,7 @@ body, which must:
 - name no handle (`Fs`, `Os`, `Net`, `Chan`, a `SharedMap`, ...) and not write a `Shared` (`.unique`).
 
 Otherwise the chunks run in order on the loop's thread. They do too inside a `par for` (its threads
-are the pool's), in a task while another loop has the pool, in an exported function (a panic must
+are the pool's: only a nested `par for` shares its chunks out, rule 6), while as many tasks run as the pool has threads (every core already has work), in an exported function (a panic must
 return to its caller), in an OpenMP build, and when the loop in order computes a pure call once
 (for the whole loop, or once a pass for a call in a nested loop) that the chunks would each make on
 every pass. `vu check --checks` says which loops can run on
@@ -1400,8 +1575,8 @@ and it then ends without the leak check).
 
 ### Parallel maps and filters
 
-A plain `for` loop that builds lists runs on the thread pool by itself when nothing could tell,
-with the same lists, in the same order, as in order:
+A plain `for` loop that builds lists (a comprehension too: it is such a loop) runs on the thread pool
+by itself when nothing could tell, with the same lists, in the same order, as in order:
 
 ```
 for x in xs: out.push(f(x))           # a map

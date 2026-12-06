@@ -65,3 +65,47 @@ r26_lonecr.vu	r26_lonecr.vu:1: error: unexpected character U+000D	-
 r27_bom.vu	-	3cbdb7e6ff9b
 r27_nul_digit.vu	-	6d7fce9fee47
 r31_nul_in_error_line.vu	r31_nul_in_error_line.vu:2: error: expected Int, found Str	-
+r40_raw_unclosed.vu	r40_raw_unclosed.vu:2: error: this raw string isn't closed on its line: end it with " (a raw string has no escapes: it ends at the first " followed by as many # as follow its r, so r#"..."# holds a "; text over several lines goes in an r""" string)	-
+r40_raw_block_unclosed.vu	r40_raw_block_unclosed.vu:2: error: this """ string isn't closed: end it with """ on a line of its own, indented where its text starts	-
+r40_raw_after_text.vu	r40_raw_after_text.vu:2: error: the text of a """ string starts on the next line: nothing may follow the opening """	-
+r40_enum_range.vu	r40_enum_range.vu:2: error: a range loop has one counter: for i in a..b	-
+r40_raw_chars.vu	-	586964f85a24
+r40_const_colon_no_type.vu	r40_const_colon_no_type.vu:1: error: expected a type, found '='	-
+r40_const_trailing.vu	r40_const_trailing.vu:1: error: const 'X' must be built from constants (literals, other consts, lists, maps, and structs or variants of those), but it uses an index or slice; compute it in a function instead	-
+r40_const_type_no_value.vu	r40_const_type_no_value.vu:1: error: expected '=', found end of line	-
+r40_const_typed_multiline.vu	-	b6e27c35b426
+t27_tuple_dot_float.vu	-	78b87f72bb09
+t27_tuple_dot_space.vu	t27_tuple_dot_space.vu:3: error: expected a name, found '0.1'	-
+t27_tuple_hex_index.vu	t27_tuple_hex_index.vu:3: error: expected ')', found 'x1'	-
+t27_tuple_nested_let.vu	t27_tuple_nested_let.vu:2: error: a destructuring let takes names, not nested tuples: name the inner tuple, then take it apart in a second let	-
+t27_tuple_paren_type.vu	-	6d2d0869a765
+t27_tuple_return_trailing.vu	t27_tuple_return_trailing.vu:2: error: expected an expression, found end of line	-
+t27_tuple_trailing_comma.vu	-	c7278e33ef0f
+t27_tuple_unit.vu	t27_tuple_unit.vu:2: error: () isn't a value: a tuple has at least two elements, like (a, b)	-
+r40_optchain_noname.vu	r40_optchain_noname.vu:3: error: expected a field or method name after '?.', found end of line	-
+r40_optchain_space.vu	r40_optchain_space.vu:6: error: '?' passes on the error of a call to a function marked throws, and this is an optional (Q?); to read its field when it isn't nil, write ?. with no space (x?.name)	-
+r40_optchain_range.vu	-	996dc30fa92a
+r40_optchain_tight.vu	-	373b26238888
+r40_while_var_noname.vu	r40_while_var_noname.vu:3: error: expected 'while var name = optional:'	-
+r40_if_and_var_cond.vu	r40_if_and_var_cond.vu:3: error: expected 'var name = optional' after 'and'	-
+r40_while_let_or.vu	r40_while_let_or.vu:3: error: 'while v = ...' can't be combined with 'or' (when the optional is nil, v has no value for the other side); use 'and', or an elif, or a default: (opt else value)	-
+np_closure_default.vu	np_closure_default.vu:2: error: a closure's parameters can't have defaults: it's called through a function value, whose arguments are all given (a nested function, fn name(...):, can have them)	-
+np_default_no_expr.vu	np_default_no_expr.vu:1: error: expected an expression, found ')'	-
+np_grouped_defaults.vu	-	314947d10279
+np_method_missing.vu	np_method_missing.vu:8: error: missing argument(s) for m(): j (only parameters with defaults can be left out)	-
+np_method_named_receiver.vu	np_method_named_receiver.vu:9: error: 'a' is the value x.m() is called on (x), so it can't be named too	-
+np_named_keyword.vu	np_named_keyword.vu:5: error: f() has no parameter 'by' (its parameters: a, b)	-
+np_nested_not_trailing.vu	np_nested_not_trailing.vu:2: error: parameter 'b' of g() needs a default too: it comes after 'a', which has one (parameters with defaults go last)	-
+np_default_newline_args.vu	-	aa6ed9e0f26a
+r40_compr_deep.vu	-	94453ce5f096
+r40_compr_empty_if.vu	r40_compr_empty_if.vu:2: error: expected an expression, found ']'	-
+r40_compr_if_first.vu	r40_compr_if_first.vu:2: error: an if expression needs a value for when the condition is false: a if c else b	-
+r40_compr_keywords.vu	-	f74fb0d70c21
+r40_compr_lead_for.vu	r40_compr_lead_for.vu:2: error: expected an expression, found 'for'	-
+r40_compr_map_unclosed.vu	r40_compr_map_unclosed.vu:2: error: expected '}' to end the map comprehension, found ']'	-
+r40_compr_multiline.vu	-	35c5ce651165
+r40_compr_no_list.vu	r40_compr_no_list.vu:2: error: expected an expression, found ']'	-
+r40_compr_no_name.vu	r40_compr_no_name.vu:2: error: expected a name, found 'in'	-
+r40_compr_range_two.vu	r40_compr_range_two.vu:2: error: a range loop has one counter: for i in a..b	-
+r40_compr_second.vu	r40_compr_second.vu:2: error: a list comprehension has one value before its 'for': [e for x in xs]	-
+r40_compr_unclosed.vu	r40_compr_unclosed.vu:4: error: expected ']' to end the list comprehension, found 'print'	-

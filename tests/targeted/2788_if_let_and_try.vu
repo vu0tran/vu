@@ -1,0 +1,11 @@
+# attack: ? in a condition after a binding would be hoisted before the binding is made: rejected
+# expect: reject in a condition after a binding
+fn f(x: Int) -> Int throws:
+  return x
+
+fn g() throws:
+  let a: Int? = 1
+  if v = a and f(v)? > 0: print("x")
+
+fn main():
+  g() else print("e")

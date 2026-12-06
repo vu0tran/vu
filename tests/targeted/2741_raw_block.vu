@@ -1,0 +1,27 @@
+# attack: r""" over several lines: indentation removed, quotes, braces, backslashes, # and """ inside a line, blank lines, a call around it, a const made of one, beside an interpolating """
+# expect: output int main(void) {~  printf("%d\n", 1); # not a comment~}|{"k": "v", "path": "C:\x\{y}"}~~  say """hi""" \|3 {literal}|<one~two>|55
+const TPL = r"""
+  int main(void) {
+    printf("%d\n", 1); # not a comment
+  }
+  """
+
+fn wrap(s: Str) -> Str:
+  return "<" + s + ">"
+
+fn main():
+  let n = 3
+  let a = r"""
+    {"k": "v", "path": "C:\x\{y}"}
+
+      say """hi""" \
+    """
+  let b = """
+    {n} {{literal}}
+    """
+  let c = wrap(r"""
+    one
+    two
+    """)
+  let all = TPL + "|" + a + "|" + b + "|" + c + "|{TPL.len}"
+  print(all.replace("\n", "~"))

@@ -1,0 +1,20 @@
+# attack: a condition after a binding that moves a list runs only when the optional isn't nil, so in the else (and after the if) the list is moved on some paths only: it must be freed exactly once either way (the sanitizer run checks), and using it after is an error
+# expect: output kept1,ate3,nil,nil,
+fn eat(own xs: [Str]) -> Bool:
+  return xs.len > 1
+
+fn try_one(o: Int?, n: Int) -> Str:
+  var xs: [Str] = []
+  for i in 0..n: xs.push("s{i}")
+  if v = o and eat(xs): return "ate{v}"
+  elif v = o: return "kept{v}"
+  else: return "nil"
+
+fn main():
+  var out = ""
+  for o in [1, 0]:
+    for n in [1, 3]:
+      var opt: Int? = nil
+      if o == 1: opt = n
+      out += try_one(opt, n) + ","
+  print(out)

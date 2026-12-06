@@ -1,0 +1,14 @@
+# attack: an unordered sum (its chunks on the pool, each catching its own panic) whose passes call a function with a par for, and pass 52345's inner loop panics at its pass 3: the inner loops stay on their chunk's thread (never published, so the panic is caught there), and the first failing chunk runs again in order, giving that pass's panic
+# expect: panic inner 52345 3
+fn row(p: Int) -> Int:
+  var xs = [0] * 8
+  par for i in 0..8:
+    if p == 52345 and i == 3: panic("inner {p} {i}")
+    xs[i] = (p * 7 + i) % 13
+  return xs[0] + xs[3] + xs[7]
+
+fn main():
+  var s = 0
+  unordered for p in 0..60000:
+    s += row(p)
+  print("not reached {s}")

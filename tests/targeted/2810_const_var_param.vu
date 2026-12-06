@@ -1,0 +1,10 @@
+# attack: a list const passed to a var parameter with &
+# expect: reject 'PRIMES' is a const, which can't be changed
+const PRIMES = [2, 3, 5]
+
+fn grow(var xs: [Int]):
+  xs.push(1)
+
+fn main():
+  grow(&PRIMES)
+  print("{PRIMES.len}")

@@ -1,0 +1,31 @@
+# attack: three tasks at once, each running an outer par for of 2 passes with nested par loops: one task's loop has the pool (its nested loops may be published), the others run on their own threads with their nested loops in order; every sum is right
+# expect: output 6000719564
+fn mix(i: Int, p: Int, kn: Int) -> Int:
+  var x = i * 7 + p
+  for k in 0..kn:
+    x = (x * 31 + k) % 1000003
+  return x
+
+fn row_sum(p: Int, n: Int, kn: Int) -> Int:
+  var xs = [0] * n
+  par for i in 0..n:
+    xs[i] = mix(i, p, kn)
+  var s = 0
+  for v in xs:
+    s += v
+  return s
+
+fn job(own out: Chan[Int], k: Int):
+  var ys = [0] * 2
+  par for p in 0..2:
+    ys[p] = row_sum(p + 10 * k, 2000, 100)
+  out.send(ys[0] + ys[1])
+
+fn main() throws:
+  let out: Chan[Int] = chan(3)
+  for k in 0..3:
+    spawn job(out, k)
+  var s = 0
+  for k in 0..3:
+    s += out.recv()?
+  print("{s}")

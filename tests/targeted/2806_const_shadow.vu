@@ -1,0 +1,26 @@
+# attack: names that shadow a list const: a parameter, a let after the const was read, a loop variable, a closure parameter, and a captured local of the same name
+# expect: output 4 3 x 9 10 30 3 2
+const ITEMS = [1, 2, 3]
+
+fn count(ITEMS: Str) -> Int:
+  return ITEMS.len
+
+fn outer() -> Int:
+  let n = ITEMS.len
+  let ITEMS = [10, 20]
+  return n + ITEMS.len
+
+fn loopy() -> Str:
+  var last = ""
+  for ITEMS in ["a", "x"]: last = ITEMS
+  return last
+
+fn main():
+  let f = fn(ITEMS: Int) => ITEMS * 3
+  let g = fn(i: Int) => ITEMS[i] + 1
+  var r = 0
+  if true:
+    let ITEMS = 10
+    let h = fn(k: Int) => ITEMS * k
+    r = h(3)
+  print("{count("abcd")} {ITEMS.len} {loopy()} {f(3)} {f(3) + 1} {r} {g(1)} {outer() - 3}")

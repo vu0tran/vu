@@ -1,0 +1,24 @@
+# attack: four tasks and main each run a par for nested six deep (recursion, 3 passes a level): nested jobs of five roots on the list at once, each helped by idle threads and by its root's caller, a helper publishing deeper jobs while it helps; every result is right and the program ends
+# expect: output 2147966820
+fn level(d: Int, p: Int) -> Int:
+  if d == 0:
+    var x = p
+    for k in 0..3000:
+      x = (x * 31 + k) % 1000003
+    return x
+  var xs = [0] * 3
+  par for i in 0..3:
+    xs[i] = level(d - 1, p * 3 + i)
+  return (xs[0] + xs[1] * 7 + xs[2] * 13) % 1000000007
+
+fn job(own out: Chan[Int], k: Int):
+  out.send(level(6, k + 1))
+
+fn main() throws:
+  let out: Chan[Int] = chan(4)
+  for k in 0..4:
+    spawn job(out, k)
+  var s = level(6, 100)
+  for k in 0..4:
+    s += out.recv()?
+  print("{s}")

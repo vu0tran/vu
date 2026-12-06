@@ -42,6 +42,8 @@ fn main():
 - Conversions are explicit: `float(i)`, `int(f)`, `int(b)`, `byte(i)`, `str(bytes)`, `bytes(s)`.
 - Top level holds only `fn`, `type`, `const`, `interface`, `impl`, `import`. No global variables.
 - A literal brace in a string is doubled: `"{{"`. `"{x}"` interpolates x; `"{x:.3}"` formats.
+  Raw strings don't interpolate or escape: `r"\d+{2}"`, `r#"{"a": "b"}"#`, `r"""` over lines.
+- `for i, x in xs` gives index and element (lists, slices, split pieces); on a map, key and value.
 
 ## Ownership (the rules the checker enforces)
 

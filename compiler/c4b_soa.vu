@@ -286,7 +286,8 @@ fn soa_pvars(var s: Soa, n: Node):
     if n.k == "let" and t == "" and n.kids.len > 0: t = s.ety.get(n.kids[0].id, "")
     for q in soa_mentions(s, t): s.pvars[n.name] = q + ""
   if n.k == "each" and n.kids.len > 0:
-    for q in soa_mentions(s, s.ety.get(n.kids[0].id, "")): s.pvars[n.name] = q + ""
+    let en = n.name2 if n.name2 != "" else n.name
+    for q in soa_mentions(s, s.ety.get(n.kids[0].id, "")): s.pvars[en] = q + ""
   for k in n.kids: soa_pvars(&s, k)
 
 fn soa_check(var s: Soa, n: Node, ctx: Str, up: Node):
@@ -321,7 +322,7 @@ fn soa_check(var s: Soa, n: Node, ctx: Str, up: Node):
       if gather and ctx == "field": soa_mark(&s, q)
   if n.k == "each":
     let q = soa_of(s, n.kids[0])
-    if q != "" and (n.flag or n.name2 != "" or not soa_simple(n.kids[0])): soa_mark(&s, q)
+    if q != "" and (n.flag or not soa_simple(n.kids[0])): soa_mark(&s, q)
   if n.k == "exprstmt" and n.kids[0].k == "call" and n.kids[0].kids[0].k == "field":
     # e.push(v), e.pop(), e.reserve(n), e.truncate(n) as statements: made per part
     let c = n.kids[0]
@@ -504,7 +505,7 @@ fn soa_loops(var s: Soa, n: Node, depth: Int):
     var pushes = false
     if n.k == "each":
       let q = soa_of(s, n.kids[0])
-      if q != "": s.xvars[n.name] = q
+      if q != "": s.xvars[(n.name2 if n.name2 != "" else n.name)] = q
     for k in n.kids: soa_touch(&s, k, &pushes)
     if not pushes:
       var w = 1
@@ -534,7 +535,7 @@ fn soa_touch(var s: Soa, n: Node, var pushes: Bool):
   if n.k == "return": return   # (runs once, not on every pass)
   if n.k == "each":
     let q = soa_of(s, n.kids[0])
-    if q != "": s.xvars[n.name] = q
+    if q != "": s.xvars[(n.name2 if n.name2 != "" else n.name)] = q
   if n.k == "field" and n.kids.len > 0 and n.kids[0].k == "index":
     let q = soa_of(s, n.kids[0].kids[0])
     if q != "" and soa_is_field(s, q, n.name):
@@ -796,12 +797,13 @@ fn soa_stmt(var s: Soa, st: Node, var out: [Node]):
         let rk = bits[1] + "." + bits[2]
         s.parsub.remove(rk)
       return
-  # for x in e: body
+  # for x in e: body (for i, x in e: i is the counter, x the element)
   if st.k == "each" and soa_of(s, st.kids[0]) != "":
     let p = soa_of(s, st.kids[0])
     let base = soa_expr(&s, st.kids[0], "")
     s.nt += 1
-    let iv = "soa__i{s.nt}"
+    let iv = st.name + "" if st.name2 != "" and st.name != "_" else "soa__i{s.nt}"
+    let en = st.name2 + "" if st.name2 != "" else st.name + ""
     var r = soa_node(&s, "range", ln)
     r.name = iv + ""
     var zero = soa_node(&s, "int", ln)
@@ -813,21 +815,21 @@ fn soa_stmt(var s: Soa, st: Node, var out: [Node]):
     lenf.kids.push(soa_field(&s, base, first, ln))
     r.kids.push(lenf)
     var body = soa_node(&s, "block", ln)
-    if soa_only_fields(s, st.kids[1], st.name, p, false):
+    if soa_only_fields(s, st.kids[1], en, p, false):
       # x used only as x.f: each read goes to its part (base.f[i]), so the loop reads only those
-      s.subp[st.name] = p + ""
-      s.subb[st.name] = copy_node(base)
-      s.subi[st.name] = iv + ""
+      s.subp[en] = p + ""
+      s.subb[en] = copy_node(base)
+      s.subi[en] = iv + ""
     else:
       var lt = soa_node(&s, "let", ln)
-      lt.name = st.name + ""
+      lt.name = en + ""
       let ivn = soa_name(&s, iv, ln)
       lt.kids.push(soa_gather(&s, p, base, ivn, ln, true))
       body.kids.push(lt)
     let inner = soa_expr(&s, st.kids[1], "")
     for k in inner.kids: body.kids.push(copy_node(k))
-    if st.name in s.subp:
-      s.subp.remove(st.name)
+    if en in s.subp:
+      s.subp.remove(en)
     r.kids.push(body)
     out.push(r)
     return

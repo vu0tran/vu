@@ -1,0 +1,7 @@
+# attack: a par loop of 2^31 + 5 passes (a slot counts units of 2 passes, the last unit one pass): its last pass runs and prints its counter, and a pass past the end never runs
+# expect: output last 2147483652
+fn main():
+  let n = (1 << 31) + 5
+  par for i in 0..n:
+    if i == n - 1: print("last {i}")
+    if i >= n: print("past the end {i}")

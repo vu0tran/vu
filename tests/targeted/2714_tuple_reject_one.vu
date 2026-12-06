@@ -1,0 +1,6 @@
+# attack: a one-element tuple type (Int,) is rejected; (Int) is just Int
+# expect: reject a tuple type has at least two elements
+fn main():
+  let x: (Int) = 5
+  let y: (Int,) = 5
+  print("{x} {y}")

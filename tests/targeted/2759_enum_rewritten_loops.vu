@@ -1,0 +1,59 @@
+# attack: for i, x in the shapes other loop rewrites look for: list literals (Int and Str, no list made for for x in), a byte scan with break, a running sum stored at i, a copy src[i] pushed, a matrix nest writing c[i][j], a body that reads the list it walks (xs[i - 1]), small Ints a list could keep narrow, and an unordered sum over the same list
+# expect: output 111 | 9 26 | 0 7551 14968 | 300 | 275892 | 190 | true 29936
+fn main():
+  var out: [Str] = []
+  var lit = 0
+  for i, x in [3, 1, 2]: lit += (i + 1) * x
+  for i, s in ["ab", "c"]: lit += i * s.len * 100
+  out.push("{lit}")
+  let data = bytes("key=value,other=1,last")
+  var cut = -1
+  for i, b in data:
+    if b == ',':
+      cut = i
+      break
+  var commas = 0
+  for i, b in data:
+    if b == ',': commas += i
+  out.push("{cut} {commas}")
+  var xs: [Int] = []
+  for i in 0..300: xs.push((i * 37) % 101)
+  var pre: [Int] = []
+  for i in 0..xs.len: pre.push(0)
+  var acc = 0
+  for i, x in xs:
+    acc += x
+    pre[i] = acc
+  out.push("{pre[0]} {pre[150]} {pre[299]}")
+  var cp: [Int] = []
+  for i, x in xs: cp.push(xs[i])
+  var same = 0
+  for i, x in cp:
+    if x == xs[i]: same += 1
+  out.push("{same}")
+  var a: [[Int]] = []
+  var c: [[Int]] = []
+  for i in 0..20:
+    var row: [Int] = []
+    var zr: [Int] = []
+    for j in 0..30:
+      row.push(i * j % 11)
+      zr.push(0)
+    a.push(row)
+    c.push(zr)
+  for i, row in a:
+    for j, v in row: c[i][j] = v * 2 + i - j
+  var cs = 0
+  for i, row in c:
+    for j, v in row: cs += v * (i + 1) * (j + 1)
+  out.push("{cs}")
+  var ups = 0
+  for i, x in xs:
+    if i > 0 and xs[i - 1] < x: ups += 1
+  out.push("{ups}")
+  var u = 0
+  unordered for i in 0..xs.len: u += xs[i] * 2
+  var e = 0
+  for i, x in xs: e += x * 2
+  out.push("{u == e} {e}")
+  print(" | ".join(out))

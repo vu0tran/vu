@@ -1,0 +1,24 @@
+const SCALE = 3
+const LABEL = "box"
+
+type Box:
+  w, h: Int
+
+type Unit:
+  Cm
+  Inch
+
+fn area(b: Box, scale: Int = SCALE, unit: Unit = Cm) -> Int:
+  match unit:
+    Cm: return b.w * b.h * scale
+    Inch: return b.w * b.h * scale * 6
+
+fn label(b: Box, name: Str = LABEL, sep: Str = ":") -> Str:
+  return name + sep + "{b.w}x{b.h}"
+
+interface Sized:
+  fn size(s: Self, pad: Int = SCALE) -> Int
+
+impl Sized for Box:
+  fn size(s: Box, pad: Int) -> Int:
+    return s.w + s.h + pad

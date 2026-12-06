@@ -1,0 +1,9 @@
+# attack: a list const passed to an own parameter (it would be freed by the callee)
+# expect: reject can't move const 'PRIMES'
+const PRIMES = [2, 3, 5]
+
+fn eat(own xs: [Int]) -> Int:
+  return xs.len
+
+fn main():
+  print("{eat(PRIMES)}")

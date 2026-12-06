@@ -1,0 +1,8 @@
+# attack: pushing to a list read through ?. (q?.items.push, the push applied to an optional) is rejected, not done on a copy
+# expect: reject can't change a value read through '?.'
+type Q:
+  items: [Int]
+
+fn main():
+  var q: Q? = Q([1])
+  q?.items.push(3)

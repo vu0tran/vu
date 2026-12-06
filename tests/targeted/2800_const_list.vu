@@ -1,0 +1,32 @@
+# attack: list consts (numbers, Floats, Bytes, Bools, text, typed and empty) read from several functions: index, .len, in, for, slices, read-only parameters
+# expect: output 28 5 7 true false beta,gamma 2.5 3 true 0 13 alphabetagamma 6
+const PRIMES = [2, 3, 5, 7, 11]
+const WORDS: [Str] = ["alpha", "beta", "gamma"]
+const HALF = [0.5, -2.0, 4.0]
+const BYTES: [Byte] = [1, 2, 255]
+const FLAGS = [true, false, true]
+const NONE: [Int] = []
+const NEG = [-3, 16]
+
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s += x
+  return s
+
+fn joined() -> Str:
+  var out = ""
+  for w in WORDS: out += w
+  return out
+
+fn main():
+  let tail = WORDS[1..WORDS.len]
+  var shown = ""
+  for w in tail:
+    if shown != "": shown += ","
+    shown += w
+  var h = 0.0
+  for x in HALF: h += x
+  var bs = 0
+  for b in BYTES[0..2]: bs += int(b)
+  let first3 = PRIMES[0..3]
+  print("{total(PRIMES)} {PRIMES.len} {PRIMES[3]} {7 in PRIMES} {4 in PRIMES} {shown} {h} {bs} {FLAGS[2]} {NONE.len} {total(NEG)} {joined()} {total(first3) - 4}")

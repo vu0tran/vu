@@ -1,0 +1,7 @@
+# attack: a default on a var parameter (the caller must pass the variable with &)
+# expect: reject parameter 'a' of h() is var, so it can't have a default
+fn h(var a: Int = 1):
+  a += 1
+
+fn main():
+  h()

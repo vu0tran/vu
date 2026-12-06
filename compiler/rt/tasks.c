@@ -361,7 +361,16 @@ static vu_task *vu_ready_pop(void) {
 /* Takes a ready task from another thread's queue, to run here (it moves here for good). Only a task
    that hasn't started moves: C compilers may keep the address of a thread-local variable (the
    allocator's free lists, the call stack for backtraces) in a register across a call, so a task that
-   stopped partway through a function must resume on the thread it stopped on. */
+   stopped partway through a function must resume on the thread it stopped on. (Checked: clang on
+   arm64 macOS keeps both a __thread variable's address and a VU_FTL accessor's in x19 across a call
+   it can't see into; clang for x86-64 Linux folds &v == &v across one to true, and keeps glibc's
+   errno address, from a const __errno_location, in rbx. Every frame of a waiting task may hold such
+   an address, so no point where it waits is safe to move it from. Values themselves may move: a
+   block freed on another thread goes to that thread's free lists, or a carved slab's under its lock.)
+   Placing new tasks so that one that never waits starts alone, on a thread no other task belongs to,
+   was tried (tasks_skew: no pair held up when there are fewer tasks than threads), and dropped: tasks
+   that talk over channels then rarely share a thread, and a main that reads a producer's values ran
+   9 to 35 times the instructions, ping-pong pairs 3.5 times (CHANGELOG). */
 static bool vu_steal(void) {
     vu_loop *me = vu_my;
     int nl = __atomic_load_n(&vu_nloops, __ATOMIC_ACQUIRE);

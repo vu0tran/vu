@@ -1,0 +1,5 @@
+# attack: a var index (for var i, x in xs): indexes can't be changed, said with the form that changes the elements
+# expect: reject 5: error: a map's keys can't be changed in a loop, nor a list's indexes; to change the values write: for k, var v in m (or for i, var x in xs)
+fn main():
+  var xs = [1, 2]
+  for var i, x in xs: print("{i} {x}")

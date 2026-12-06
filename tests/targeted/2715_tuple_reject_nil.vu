@@ -1,0 +1,5 @@
+# attack: a tuple whose element is nil with no type to say what it is
+# expect: reject can't tell the type of element 0 of this tuple from its value
+fn main():
+  let t = (nil, 1)
+  print("{t.1}")

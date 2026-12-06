@@ -1,0 +1,11 @@
+# attack: an index past the end of a list const kept as static data, from a function that does not see the list built
+# expect: panic index 3 out of bounds for a list of length 3
+const PRIMES = [2, 3, 5]
+
+fn at(i: Int) -> Int:
+  return PRIMES[i]
+
+fn main():
+  var s = 0
+  for i in 0..4: s += at(i)
+  print("{s}")

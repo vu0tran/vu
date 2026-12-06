@@ -1,0 +1,57 @@
+# attack: for i, x in a generic function over [T] (Int and Str), in a closure's body, in a function that throws with ? and a fail inside the loop, a match on an enum element, and an index reused as a list index into another list
+# expect: output 2 1 -1 | 2 2 | 8 | 15 | bad number at 1: x | 0c21s32c5 | 65
+type Pt:
+  x: Int
+  y: Int
+
+type Shape:
+  Circle(r: Int)
+  Square(s: Int)
+
+fn find_at[T](xs: [T], want: T) -> Int:
+  for i, x in xs:
+    if x == want: return i
+  return -1
+
+fn count_if[T](xs: [T], keep: fn(Int, T) -> Bool) -> Int:
+  var n = 0
+  for i, x in xs:
+    if keep(i, x): n += 1
+  return n
+
+fn parse_all(ws: [Str]) -> Int throws:
+  var total = 0
+  for i, w in ws:
+    let v = int(w) else fail "bad number at {i}: {w}"
+    total += v * (i + 1)
+  return total
+
+fn sum_all(ws: [Str]) -> Int throws:
+  return parse_all(ws)? + 1
+
+fn main():
+  var out: [Str] = []
+  out.push("{find_at([4, 5, 6], 6)} {find_at(["a", "b"], "b")} {find_at([1], 9)}")
+  out.push("{count_if([3, 4, 5, 6], fn(i: Int, x: Int) -> Bool => (i + x) % 3 == 0)} {count_if(["a", "bb", "c"], fn(i: Int, s: Str) -> Bool => s.len > i)}")
+  fn f(xs: [Int]) -> Int:
+    var s = 0
+    for i, x in xs: s += i * x
+    return s
+  out.push("{f([1, 2, 3])}")
+  out.push("{sum_all(["1", "2", "3"]) else -1}")
+  match sum_all(["1", "x"]):
+    ok(v): out.push("ok {v}")
+    err(e): out.push(e)
+  let shapes = [Circle(2), Square(3), Circle(5)]
+  var d = ""
+  for i, sh in shapes:
+    match sh:
+      Circle(r): d += "{i}c{r}"
+      Square(s): d += "{i}s{s}"
+  out.push(d)
+  let ws = [1.0, 2.0, 0.5]
+  let vs = [10.0, 20.0, 30.0]
+  var dot = 0.0
+  for i, w in ws: dot += w * vs[i]
+  out.push("{dot}")
+  print(" | ".join(out))

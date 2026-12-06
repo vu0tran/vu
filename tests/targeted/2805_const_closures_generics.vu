@@ -1,0 +1,25 @@
+# attack: consts in closures (borrowing, own, returned from a function, passed to a generic) and passed to generic functions as read-only [T] and {K: V}
+# expect: output 5 13 22 gamma 3 3 9 11
+const PRIMES = [2, 3, 5, 7, 11]
+const WORDS: [Str] = ["alpha", "beta", "gamma"]
+const KW = {"x": 1, "y": 2, "z": 3}
+
+fn last[T](xs: [T]) -> T:
+  return xs[xs.len - 1]
+
+fn size[K, V](m: {K: V}) -> Int:
+  return m.len
+
+fn apply(f: fn(Int) -> Int, x: Int) -> Int:
+  return f(x)
+
+fn adder() -> fn(Int) -> Int:
+  return own fn(x: Int) => x + PRIMES[2]
+
+fn main():
+  let a = fn(i: Int) => PRIMES[i] + KW["y"]
+  let b = own fn(i: Int) -> Int => PRIMES[i] * 2 + KW["z"] - 3
+  let add = adder()
+  var f = 0
+  for w in WORDS: f += w.len
+  print("{a(1)} {apply(add, 8)} {b(4)} {last(WORDS)} {size(KW)} {WORDS.len} {apply(fn(x: Int) => x + PRIMES.len, 4)} {last(PRIMES)}")

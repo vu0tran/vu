@@ -53,6 +53,13 @@ fn fmt_tokens(line: Str, start: Int, var depth: Int) -> [FTok]:
       out.push(FTok("num", line[i..j], 0))
       i = j
       continue
+    if c == 'r' and raw_end(line, i) != -1:
+      # (a raw string, as written: r"...", r#"..."#)
+      var e = raw_end(line, i)
+      if e < 0: e = line.len
+      out.push(FTok("str", line[i..e], 0))
+      i = e
+      continue
     if is_name_start(c):
       var j = i
       while j < line.len and is_name_char(line[j]): j += 1
@@ -174,10 +181,12 @@ fn fmt_source(src: Str) -> Str:
           break
         k += 1
       if close >= 0:
-        let pre = fmt_tokens(line[0..ta], b0, &depth)
+        # (r""": raw, the r kept against its quotes)
+        let rw = 1 if ta > 0 and line[ta - 1] == 'r' and (ta == 1 or not is_name_char(line[ta - 2])) else 0
+        let pre = fmt_tokens(line[0..ta - rw], b0, &depth)
         var head = fmt_line(pre)
         if head != "" and not head.endswith("(") and not head.endswith("["): head += " "
-        out.push(lead + head + "\"\"\"")
+        out.push(lead + head + ("r" if rw == 1 else "") + "\"\"\"")
         let cl = lines[close].rstrip()
         var w = 0
         while w < cl.len and cl[w] == ' ': w += 1

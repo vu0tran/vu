@@ -261,6 +261,7 @@ type G:
   own_str: Bool = false # some function has an 'own' Str parameter: blocks then track each name's last use
   prefix: Str = "" # the module prefix of the function being generated (geo__ for geo__area)
   hoisted: {Int: Str} = {} # ? node id -> the hidden variable holding its value (see hoist_tries)
+  probing: Int = 0         # inside probe_type: a comprehension not yet run gives its type (comprs)
   ntry: Int = 0
   spawned: [Str] = []   # functions run by spawn, each once
   ext_paths: [Str] = [] # the C files of extern blocks, in order, each once
@@ -407,6 +408,11 @@ type G:
   field_rng: {Str: [Int]} = {} # "Type.field" -> [lo, hi]: every value an Int field ever holds (field_ranges, c5_build.vu)
   fn_lets: {Str: Node} = {}    # and its lets (declared once): name -> the value
   str_consts: {Str: Node} = {} # const NAME = "text": the literal it stands for, inlined where it's used
+  agg_consts: {Str: Str} = {}  # const NAME = [...] / {...} / Struct(...): its type (a read-only variable of kind const in each function that names it)
+  agg_nodes: {Str: Node} = {}  # (its expression, with the aggregate consts it names written out: what another const's expression gets)
+  agg_lines: {Str: Int} = {}   # (its line)
+  const_decls: [Str] = []      # their C globals
+  const_init: [Str] = []       # the C that builds the aggregate consts, once, before main runs (vu_consts_init)
   # vu check --checks: the checks left on every pass of each loop (rep_check, in c4_stmt.vu)
   rep_on: Bool = false
   rep_mute: Int = 0         # generating a copy that runs only as a fallback: not reported
@@ -422,6 +428,8 @@ type G:
   giface_insts: {Str: [Str]} = {}
   uses_norm: Bool = false   # s.normalize(): the normalization tables (rt/norm.c)
   fdefs: {Str: Node} = {}   # "Struct.field" -> the field's default (a constant expression)
+  psigs: {Str: Node} = {}   # a function's or interface function's params node (defaults in kids): method_call's np_fill
+  np_nid: Int = 6000 << 32  # (ids of the defaults method_call copies into calls)
   n32: {Str: Bool} = {}     # "Struct.field" of the fields declared Int32 (stored as int32_t, typed Int)
   known_ents: [Str] = []    # "var|key|cvar": inside `if key in m:`, m[key] is *cvar, found once (if_chain)
   hc_names: {Str: Bool} = {}   # names that are the key of two or more map lookups in the function being made (hc_decl)
@@ -618,6 +626,10 @@ fn tn(t: Str) -> Str:
     let si = t[10..t.len - 1]
     return "SharedMap[" + tn(map_key(si)) + ", " + tn(map_val(si)) + "]"
   if t[0] == '[': return "[" + tn(t[1..t.len - 1]) + "]"
+  if is_digit(t[0]) and t[t.len - 1] == ']' and is_tuple_name(t):
+    var es: [Str] = []
+    for x in split_targs(t[find_byte(t, '[', 0) + 1..t.len - 1]): es.push(tn(x))
+    return "(" + join(es, ", ") + ")"
   if t[0] == '{':
     let s = map_split(t)
     return "{{" + tn(t[1..s]) + ": " + tn(t[s + 2..t.len - 1]) + "}}"
@@ -1062,6 +1074,9 @@ fn collect(var g: G, items: [Node]):
         if not have: g.links.push(l + "")
     elif it.k == "exttype": g.exttypes[it.name] = it.v + ""
   for it in items:
+    if it.k == "fn": g.psigs[it.name] = copy_node(it.kids[0])
+    elif it.k == "iface":
+      for sg in it.kids: g.psigs[sg.name] = copy_node(sg.kids[0])
     if it.k == "extern" or it.k == "impl": continue
     define(&g, it.name, it.line)
     if it.k == "iface" and it.names.len > 0:
@@ -1089,6 +1104,21 @@ fn collect(var g: G, items: [Node]):
     if it.k == "exttype":
       let bad = c_name_problem(it.v)
       if bad != "": err(g, it.line, bad + ", so it can't be the C function that frees a " + disp(it.name))
+  # the tuples (A, B) ... : generic structs 2tuple[T0, T1] ... with fields 0, 1 ... (tuple_ty)
+  if not ("2tuple" in g.gtype_nodes):
+    for n in 2..TUPLE_MAX + 1:
+      var tt = blank_node()
+      tt.k = "type"
+      tt.name = "{n}tuple"
+      for i in 0..n:
+        tt.names.push("T{i}")
+        var fl = blank_node()
+        fl.k = "field"
+        fl.name = "{i}"
+        fl.ty = "T{i}"
+        tt.kids.push(fl)
+      let tname = tt.name + ""
+      g.gtype_nodes[tname] = tt
   for it in items:
     if (it.k == "type" or it.k == "enum") and it.names.len > 0:
       g.gtype_nodes[it.name] = copy_node(it)
@@ -1592,6 +1622,10 @@ fn inst_name(g: G, n: Str, targs: [Str]) -> Str:
 fn instantiate_type(var g: G, n: Str, targs: [Str], line: Int) -> Str:
   let node = copy_node(g.gtype_nodes[n])
   if targs.len != node.names.len: err(g, line, disp(n) + " takes {node.names.len} type argument(s) (" + join(node.names, ", ") + "), not {targs.len}")
+  if is_digit(n[0]):
+    for a in targs:
+      let ak = tkind(g, a)
+      if ak == "cap" or ak == "void" or ak == "res" or ak == "nil" or ak == "lfn": err(g, line, "a tuple can't hold " + tn(a) + " (an element is a value of its own, as a struct's field is)")
   for a in targs: type_arg_check(&g, a, line)
   check_bounds(g, n, node.ty, node.names, targs, line)
   let inst = inst_name(g, n, targs)
@@ -1835,7 +1869,7 @@ fn payload(g: G, en: Str, k: Int, ptr: Str) -> Str:
 
 fn field_type(g: G, bt: Str, name: Str, line: Int) -> Str:
   let k = tkind(g, bt)
-  if k == "opt": err(g, line, "this value is a " + tn(bt) + " and may be nil; unwrap it first (if x = ...:) or give a default for nil: (x else default)")
+  if k == "opt": err(g, line, "this value is a " + tn(bt) + " and may be nil; unwrap it first (if x = ...:), give a default for nil: (x else default), or read the field as an optional: x?." + name)
   if k == "list": err(g, line, "lists have .len and .push(x), not ." + name)
   if bt == "Str": err(g, line, "strings have .len, not ." + name)
   if bt == "Os": err(g, line, "Os has the methods .run(args), .output(args), .env(name), .read_stdin(n), .clock(), .time(), .sleep(seconds) and .signals()")
@@ -1854,7 +1888,8 @@ fn field_type(g: G, bt: Str, name: Str, line: Int) -> Str:
   if ft == "":
     var names: [Str] = []
     for f in g.structs[bt].fields: names.push(f.name)
-    err(g, line, "type " + bt + " has no field '" + name + "' (it has: " + join(names, ", ") + ")")
+    if is_tuple_name(bt): err(g, line, "the tuple " + tn(bt) + " has no element ." + name + " (it has ." + join(names, ", .") + ")")
+    err(g, line, "type " + tn(bt) + " has no field '" + name + "' (it has: " + join(names, ", ") + ")")
   return ft
 
 # ============================================================================ output
@@ -1910,18 +1945,31 @@ fn declare(var g: G, v: Int):
   let name = g.vars[v].name
   if name != "_":
     let prev = lookup(g, name)
-    if prev >= 0: err(g, g.vars[v].line, "'" + name + "' is already defined on line {lnum(g.vars[prev].line)}; use a different name")
+    if prev >= 0 and g.vars[prev].kind != "const": err(g, g.vars[v].line, "'" + name + "' is already defined on line {lnum(g.vars[prev].line)}; use a different name")
     # A local may shadow a function, a constant or a built-in (let text = ..., let max = ...); types
     # and variants stay reserved, since a bare variant name is also a value.
     let tkey = g.prefix + name
     if tkey in g.structs or tkey in g.enums or tkey in g.variants or tkey in g.gtype_nodes: err(g, g.vars[v].line, "'" + name + "' is already defined at top level (line {lnum(g.top[tkey])})")
-  if g.index_on and name != "_" and g.vars[v].line >> 24 == 0 and not name.startswith("$"):
+  if g.index_on and name != "_" and g.vars[v].line >> 24 == 0 and not name.startswith("$") and g.vars[v].kind != "const" and not name.startswith("tup__"):
     g.index.push(IndexEntry("var", name + "", "", "", lnum(g.vars[v].line), 0, tn(g.vars[v].ty), "", []))
   var key = name + ""
   if name == "_": key = g.vars[v].cname + ""
   let si = g.scopes.len - 1
   g.scopes[si].vars[key] = v
   g.scopes[si].order.push(v)
+
+# The aggregate consts a function's or closure's body names, as read-only variables of kind const (a
+# local may shadow one): C_NAME points at the value, built before main runs (agg_const).
+fn declare_consts(var g: G, body: Node):
+  if g.agg_consts.len == 0: return
+  var ns: {Str: Bool} = {}
+  collect_names(body, &ns)
+  var names: [Str] = []
+  for n, t in g.agg_consts:
+    if n in ns: names.push(n + "")
+  for n in names:
+    let v = new_var(&g, n, g.agg_consts[n] + "", "C_" + n, "const", false, true, g.agg_lines[n])
+    declare(&g, v)
 
 fn push_scope(var g: G, loop: Bool):
   g.scopes.push(Scope({}, [], loop, [], [], [], []))
@@ -2154,6 +2202,7 @@ fn write_check(var g: G, p: Place, line: Int, whole_ok: Bool):
     elif kind == "view": err(g, line, "'" + name + "' is a read-only view into another value (a `let` of a field or element); modify that value directly once this block ends")
     elif kind == "loop": err(g, line, "loop counter '" + name + "' can't be modified")
     elif kind == "capture": err(g, line, "'" + name + "' is captured by this closure, which can only read it; to change state, return the new value, or pass it to a function with a 'var' parameter")
+    elif kind == "const": err(g, line, "'" + name + "' is a const, which can't be changed (every function, on any thread, may be reading it); build a new value from it instead")
     else: err(g, line, "'" + name + "' can't be modified; declare it with 'var' instead of 'let'")
   let nf = g.vars[v].frozen.len
   if nf > 0:
@@ -2195,6 +2244,8 @@ fn move_place(var g: G, p: Place, line: Int) -> Str:
     err(g, line, "can't move '" + g.vars[v].name + "': it's a read-only view into another value (a `let` of a field or element); pass that value itself, or build a new one")
   if g.vars[v].kind == "param":
     err(g, line, "can't move '" + g.vars[v].name + "': this function only borrows it. Declare the parameter 'own " + g.vars[v].name + ": " + tn(g.vars[v].ty) + "' to take ownership, or return or store a new value instead")
+  if g.vars[v].kind == "const":
+    err(g, line, "can't move const '" + g.vars[v].name + "': it stays where it is, for every function to read. Pass it where it's only read, or build a new value from it")
   if g.vars[v].kind == "capture":
     err(g, line, "can't move '" + g.vars[v].name + "' out of this closure: it can be called again, so what it captured stays in it. Build a new value instead")
   if g.vars[v].kind != "local":

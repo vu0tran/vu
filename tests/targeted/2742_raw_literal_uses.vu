@@ -1,0 +1,37 @@
+# attack: raw strings wherever literals go: const parameters (one, joined with +, a const of one, r"""), match arms, re patterns with backslashes, map keys, list literals, a default in else
+# expect: output select {a} from t where id = $1 <- 7 # select 1 -- \x <-  # select * from t where name like '%\_x' escape '\' <-  # select "x"~from t <- a, b # backslash-n brace newline other # bob/example # a|b|c|d # 11 2 # \default\v
+import re
+
+const Q = r"select * from t where name like '%\_x' escape '\'"
+
+fn run_sql(const sql: Str, args: [Str]) -> Str:
+  return sql + " <- " + ", ".join(args)
+
+fn kind(s: Str) -> Str:
+  match s:
+    r"\n": return "backslash-n"
+    r#"{"#: return "brace"
+    "\n": return "newline"
+    _: return "other"
+
+fn main() throws:
+  var out: [Str] = []
+  out.push(run_sql(r"select {a} from t where id = $1", ["7"]))
+  out.push(run_sql(r"select 1" + r" -- \x", []))
+  out.push(run_sql(Q, []))
+  out.push(run_sql(r"""
+    select "x"
+    from t
+    """, ["a", "b"]))
+  out.push(kind(r"\n") + " " + kind("{{") + " " + kind("\n") + " " + kind("x"))
+  let pat = re.compile(r"(\w+)@(\w+)\.com")?
+  if m = re.search(pat, "mail bob@example.com now"):
+    out.push((re.group(m, "mail bob@example.com now", 1) else "?") + "/" + (re.group(m, "mail bob@example.com now", 2) else "?"))
+  let parts = re.split(re.compile(r",\s*")?, "a, b,c,   d")
+  out.push("|".join(parts))
+  var m: {Str: Int} = {r"\k": 1, r"{k}": 2}
+  m[r"\k"] += 10
+  out.push("{m[r"\k"]} {m[r"{k}"]}")
+  let opts: [Str?] = [nil, r"\v"]
+  out.push((opts[0] else r"\default") + (opts[1] else "?"))
+  print(" # ".join(out).replace("\n", "~"))

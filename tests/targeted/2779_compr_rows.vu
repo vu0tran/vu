@@ -1,0 +1,20 @@
+# attack: a comprehension of rows of different lengths (the inner one run on each pass), a parallel map whose element is a sum over its row, and a map comprehension with a step and a filter built from the result
+# expect: output 10000 88616184 909 -1 -1
+fn work(x: Int) -> Int:
+  var h = x
+  for k in 0..50:
+    h = (h * 31 + k) % 1000003
+  return h
+
+fn row_sum(r: [Int]) -> Int:
+  var s = 0
+  for v in r: s += work(v)
+  return s
+
+fn main():
+  let rows = [[(i * 7 + j * 3) % 11 for j in 0..(i % 5)] for i in 0..10000]
+  let tot = [row_sum(r) for r in rows]
+  let mp = {"k{i}": tot[i] for i in 0..tot.len by 7 if tot[i] % 2 == 0}
+  var h = 0
+  for t in tot: h = (h * 31 + t) % 1000000007
+  print("{tot.len} {h} {mp.len} {mp.get("k7", -1)} {mp.get("k14", -1)}")

@@ -1,0 +1,7 @@
+# attack: leaving out a parameter that has no default, with named arguments for the rest
+# expect: reject missing argument(s) for g(): a, b (only parameters with defaults can be left out)
+fn g(a: Int, b: Int, c: Int = 1) -> Int:
+  return a + b + c
+
+fn main():
+  print("{g(c: 1)}")

@@ -1,0 +1,11 @@
+# attack: a struct construction where a local variable has the name of the const a field's default uses (it read the local, or failed on its type)
+# expect: reject the default of field 'x' (of P) uses 'LIM', but a local variable here has that name
+const LIM = 5
+
+type P:
+  x: Int = LIM
+
+fn main():
+  let LIM = "s"
+  let p = P()
+  print("{p.x} {LIM}")

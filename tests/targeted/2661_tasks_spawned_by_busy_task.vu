@@ -1,0 +1,25 @@
+# attack: a task spawns 40 tasks and then computes without waiting (the ones that went to its own thread can only start elsewhere, taken while new), then collects their values: the sum of i*i for i below 40 plus the computation's value
+# expect: output 21413
+fn spin(n: Int) -> Int:
+  var x = 1
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    x = x ^ (x >> 29)
+  return x & 1023
+
+fn square(i: Int, own out: Chan[Int]):
+  out.send(i * i)
+
+fn boss(own out: Chan[Int]):
+  let mine: Chan[Int] = chan(64)
+  for i in 0..40:
+    spawn square(i, mine.share())
+  var s = spin(2000000)
+  for i in 0..40:
+    s += mine.recv() else -1000000
+  out.send(s)
+
+fn main():
+  let out: Chan[Int] = chan(1)
+  spawn boss(out.share())
+  print("{out.recv() else -1}")

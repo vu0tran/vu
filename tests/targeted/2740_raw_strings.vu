@@ -1,0 +1,24 @@
+# attack: raw strings: backslashes, braces, # inside, hashes to hold quotes, empty ones, a raw string inside an interpolation, beside escapes, lengths, comparisons with the escaped form
+# expect: output C:\new\table | C:\new\table\{x} | {name} | }{ | #not a comment | {"a": 1, "b": [2, "x\n"]} | one "# two | <> | 12 2 1 | [}{] | true true true | 7 | \t\\1 | tab	inside | üñí{ç}ødé
+const WIN = r"C:\new\table"
+const BOTH = WIN + r"\{x}"
+
+fn main():
+  var out: [Str] = []
+  out.push(WIN)
+  out.push(BOTH)
+  out.push(r"{name}")
+  out.push(r"}{")
+  out.push(r"#not a comment")    # but this is
+  out.push(r#"{"a": 1, "b": [2, "x\n"]}"#)
+  out.push(r##"one "# two"##)
+  out.push(r"" + "<>" + r#""#)
+  out.push("{WIN.len} {r"\n".len} {"\n".len}")
+  out.push("[{r"}{"}]")
+  out.push("{r"a\b" == "a\\b"} {r"{{" == "{{{{"} {r#"""# == "\""}")
+  let r = 7
+  out.push("{r}")
+  out.push(r"\t\\" + "{"\t".len}")
+  out.push(r"tab	inside")
+  out.push(r"üñí{ç}ødé")
+  print(" | ".join(out))

@@ -4627,7 +4627,8 @@ are left, and the pool's threads, started at the first par loop, park on a condi
 loops instead of spinning. The thread count is `OMP_NUM_THREADS` (as before), else `VU_THREADS`, else
 the cores online; the chunk rule is unchanged. One par loop uses the pool at a time: one started
 meanwhile (from a task on another thread) runs on its own thread, chunk by chunk, which is one of the
-orders a par loop may run in. `VU_PAR_OMP=1` builds with OpenMP as before (the fallback, until the
+orders a par loop may run in (**Later**: loops started at the same time share the pool, "Par loops at
+the same time share the pool"). `VU_PAR_OMP=1` builds with OpenMP as before (the fallback, until the
 pool is measured everywhere). On this Mac (median of 3; pool / OpenMP / Rust with scoped threads):
 
 | | 1 thread | 2 | 4 | 8 |
@@ -9081,3 +9082,815 @@ namespace, export, no-cycle... on .ts and .tsx files with types holding braces i
 types, comments, mapped types, newline-separated members, `import.meta` and keywords as types, and
 unclosed or broken object types): the output the same as before, one and several threads. vtsc
 (which never parses in lite mode) rebuilt: vtest.sh 815 ok, 0 FAIL.
+
+## Raw strings and for i, x in xs
+
+**Raw strings.** Every Vu string interpolated, so a regex, a Windows path, a JSON document or a piece
+of C needed every brace doubled and every backslash and quote escaped. `r"..."` has no escapes and no
+interpolation: `r"(\w+)@(\w+)\.com"`, `r"C:\new\table"`. It ends at the first `"`; to hold one, put
+`#`s after the `r` and as many after the closing quote, as in Rust: `r#"{"a": [1, "x\n"]}"#` ends at
+the first `"#`. `r"""` is the raw form over several lines, with `"""`'s rules for lines and
+indentation. The lexer turns each raw string into the ordinary literal of the same text (backslashes,
+quotes and braces escaped or doubled), so everything that takes a literal takes a raw one with no
+change elsewhere: `const`s, match arms, `const` parameters (the SQL APIs: a raw string joined with
+run-time text is still refused), `re.compile`, map keys. A raw string inside an interpolation
+(`"{r"}"}"`) and a `"""` inside a one-line raw string are scanned past correctly; `vu fmt`
+prints raw strings as written (`r"""` keeps its `r`). Only one program could read differently: a
+variable named `r` followed, with no space, by a comment that starts with a quote (`r#"...`), which
+is now an unclosed raw string; nothing in the repository does that.
+
+**for i, x in xs.** `for i, x in xs` was an error on a list ("goes through a map's keys and values").
+It now gives each element and its index on lists, slices (`xs[a..b]`: `i` counts from 0, as Python's
+`enumerate(xs[a:b])`), list literals, and the pieces of `s.split()`, `s.chars()` and `s.codes()`
+(still taken one at a time, `i` counting the pieces); `for i, var x` changes elements in place, and
+`_` can stand for either name. A `Str` stays not iterable (as `for b in s` is): the message now says
+`for i in 0..s.len` with `s[i]`, or `s.chars()`. The index is the loop's own C counter, read-only (`i
++= 1` is "loop counter 'i' can't be modified"), and the element is borrowed exactly as in `for x in
+xs`, so the borrow rules are the same (pushing to `xs` inside is refused; moving `x` out is refused).
+
+What the loop optimizations see: a loop over a list of numbers or plain structs whose body doesn't
+name the list was already rewritten into a range loop (`for $x in 0..xs.len: let x = xs[$x]`);
+for `for i, x` the counter is `i` itself, so it's the index loop the program would have written, with
+loop versioning and range proofs (`ys[i]` unchecked when `ys.len >= xs.len` is checked once before
+the loop). A dot product written three ways (200 passes over 1M Floats, instructions retired, M1
+Max): `for i, x in xs` 598.8 M, `for i in 0..xs.len` 600.8 M, `for x in xs` with a counter 601.4 M.
+Lists of plain structs are still split per field (struct-of-arrays) with the index as the rewritten
+loop's counter, list literals stay on the stack, big-map lookups of the elements are still fetched
+ahead. Parallel maps and filters and narrow Int lists don't apply to `for i, x` loops (the parser
+can't tell a list's from a map's two names; `for i in 0..xs.len` gets them), and the passes that look
+at a list loop's element name were checked to use the element, not the index, or to leave the loop
+alone (the JSON-alias walk, the grouped-prefetch walk, a search through an index, the struct-of-arrays
+scan). Two name counters missed a map loop's second name (`ef_decls`, `fr_lets`): fixed, though no
+wrong range came of it in a probe (a sibling `let v = 0` and then `xs[v]` in `for k, v in m` still
+stopped with its index error).
+
+Tests 2740–2759 (raw strings: forms, blocks, literal uses, unclosed ones, const parameters; enumerate:
+lists, `var`, slices and split pieces, borrow and move rejections, a var index, assigning the index,
+a Str, generics, closures, throws, maps beside lists, par loops, struct-of-arrays, rewritten loop
+shapes), and five lexer cases in tests/selfhost (an unclosed raw string and raw block, text after
+`r"""`, two names on a range, a raw string with braces, backslashes, `#` and a variable `r` before a
+comment). The C of every other program (examples, golint, vjq, vknip, vlint, and all 1,025 targeted
+and valid tests that compile) is byte for byte what the compiler before this change made.
+
+Attack rounds: (1) the tests above, with `vu check --checks`, found that list literals and struct
+lists lost their optimizations under `for i, x` (lit_fusable and the struct-of-arrays check refused
+any loop with two names: now allowed; a slice loop or `for var` over a struct list keeps it whole, as
+before); (2) `_` as the index (`for _, x in xs`) failed with
+"unknown name '_'" in the rewritten range loop (and would have in the struct-of-arrays one): it now
+gets a hidden counter; also tried there and fine: `"""` inside a raw string on one line, raw strings in
+an interpolating `"""` block, `own fn` closures capturing `i` and `x` stored and called later, a
+5,000-element [Bool] list read at `i + 1`, a field view, generic `for i, var x` through a var parameter; (3) the
+message for `for var i, x` was reworded so that the old "keys can't be changed" still appears
+(targeted 155 checks it); `for i, x in f()?` and `in (f() else [...])`, `for i, var o` over
+optionals, spawn in the loop, big Int- and Str-key maps looked up from the elements (fetched ahead,
+right sums), debug builds of every new output test, and `vu check --index` (the index and element
+get their types for hover): found nothing new; (4) raw consts and `r"""` in an imported module (and
+their error lines there), a generic `for i, x` from another module, `r"...".len` and `.split` on a
+raw string, returning an element or a list built from two indexes out of nested loops, `for i, var sh`
+with `match var` on enum elements: nothing found.
+
+Checked: the targeted tests above and 349 others on loops, slices, splits, literals, strings and the
+struct-of-arrays rewrite (all passed, ThreadSanitizer runs of the par ones included);
+tests/run_fmt.sh (2,713 passed: formatting twice changes nothing, the same C after formatting);
+tests/run_selfhost.sh (fixed point, the seed alone rebuilds it, 71 of 72 edge cases; its two failures
+aren't from this change: r22_13_chain_20000 crashes this machine's clang with the old compiler too, and
+"vuc_seed.c is stale" because the script builds stage 2 without build.sh's `VU_MEMO=off`).
+Not run: the full gate (the machine was shared), arm64, Linux.
+## Tasks held up by a task that never waits: what pins a started task, and placement tried (branch vu-faster6)
+
+A task that has started stays on its thread, so a task woken from a channel or a timer waits behind
+a task on its thread that computes without waiting, even while other cores are idle.
+`bench/workloads/tasks_skew.vu` measures it: one task that computes for about 1.0 s, and PAIRS
+ping-pong pairs over one-place channels (`tasks_skew PAIRS ROUNDS N FIRST`; FIRST=1 spawns the
+computation before the pairs); the time the pairs finish goes to stderr. With 4 pairs of 2,000
+rounds (about 0.003 to 0.05 s on their own) on 10 threads, the pairs finished at about 1.0 s, held
+behind the computation, in 5 of 8 runs with FIRST=1 and 3 of 8 with FIRST=0; with 8 pairs (17 tasks
+on 10 threads, so some pair must share a thread with it) in 7 of 8 with FIRST=0 and 5 of 8 with FIRST=1. No runtime change came
+out of this round; what was found:
+
+- **Why a started task can't move.** Not the allocator: a block freed on another thread goes to that
+  thread's free lists (rebalanced through the shared stacks), and a carved slab's under `vu_cv_mu`, as
+  channels and par loops already need. It's the C compiler: it treats a thread-local's address as
+  fixed for the whole function. Checked with clang: on arm64 macOS both a `__thread` variable's
+  address and a VU_FTL accessor's (the asm in runtime.c) stay in x19 across a call it can't see
+  into; for x86-64 Linux it folds `&v == &v` across such a call to true, and keeps the address glibc's
+  `__errno_location` (declared const) returns in rbx. Every frame of a waiting task (the program's
+  functions, the runtime's) may hold such an address: the free lists, `vu_top`, `vu_iobuf`, errno,
+  Memo's state, `--profile`'s `tp` in each frame. Moved to another thread, it would go on using the
+  first thread's free lists while that thread does. So no point where a task waits is safe to move it
+  from, and making one would need every thread-local reached through an accessor that is computed
+  again after every call that may switch (an asm with a memory input the switch is seen to change),
+  for every one of them (on Linux too, where it's one instruction now), plus errno: not attempted.
+- **Placing new tasks apart, tried and dropped.** A count of the tasks that belong to each thread,
+  and new tasks started on a thread none belong to (or an idle one), a task about to start on a busy
+  thread handed to an idle thread with none, and a thread with tasks of its own stealing only tasks
+  that would wait behind another. On tasks_skew it worked when there are fewer tasks than threads
+  (4 pairs: 0 of 8 held up, either order; 8 pairs: 4 of 8 with FIRST=0, 7 of 8 with FIRST=1). But
+  tasks that talk over channels share a thread today because a thread that steals a new task, then
+  waits, steals its partner next; spread out, every message wakes another thread. Instructions retired
+  (medians, 3 runs, while a full gate ran): main reading a million Ints from one producer (chan(16))
+  0.34 → 3.03 G, 300,000 through chan(1) 0.39 → 13.5 G, 8 workers over two chan(64) 0.56 → 2.51 G,
+  4 ping-pong pairs (50,000 rounds) 2.50 → 9.88 G. Each part alone was no better: only protecting
+  main's thread still split main from its producer (3.07 G, 13.6 G); only the stealing rule kept the
+  producer but lost the pairs (5 runs: 7.2 to 9.8 G against 0.34 G in 3 of 5 before) and the workers
+  (1.4 to 3.5 G against 0.56 to 1.4 G).
+
+What would fix it, left for later: moving started tasks (the accessors above), or yielding at loop
+back edges in programs that use tasks (sound, since the task stays on its thread, but a check in every
+loop costs instructions and vectorization).
+
+Tests: 2660 (a never-waiting task spawned before and after six ping-pong pairs: every pair and the
+computation come back), 2661 (a task spawns 40 tasks and then computes; all of them come back). Both
+passed tests/try.sh (ASan, UBSan and LSan clean, the C audited) and 3 ThreadSanitizer runs each
+(`CC=clang ./vu build --tsan`: exit 0, the expected output, no reports). run_quick on
+2660 2661 task chan spawn select: 79 passed, 0 failed. The policy experiment's outputs were the
+same in every run (about 200). Not run: the full gate, Linux and arm64 (the x86-64 Linux check above
+is of clang's generated assembly, not a run). Wall times were taken while a full gate used every core,
+so only the instruction counts and the held-up counts are worth comparing.
+## Const lists, maps, structs and variants (branch vu-faster6)
+
+`const NAMES = ["a", "b"]` used to fail ("a const must be a number, true/false, text ..."), and with
+no global state a lookup table was built in `main` and passed down to every function that read it.
+Now a const can be a list, map, struct or variant built from constants, at any depth, naming other
+consts (`const TABLE = [PRIMES, [1, 2]]`, written in any order, across modules as `geo.NAMES`), with a
+type when the value doesn't give one (`const WORDS: [Str] = []`); `[0] * N` works too.
+
+- **Semantics: a borrowed parameter that every function has.** Each function (and closure) that names
+  one gets a read-only variable of a new kind, `const`, so indexing, `.len`, `in`, `for`, slices,
+  `let v = C`, `match`, JSON and read-only parameters (generic ones too) work as they do on a
+  parameter, and so do the refusals: changing it (`push`, `C[k] = v`, `&C`, `for var`) says "'C' is a
+  const, which can't be changed"; moving it (`var xs = C`, an `own` parameter, `return C`, `[C]` in a
+  function) says "can't move const 'C'". A Str read out of one is copied, as from any borrowed value. A
+  local or parameter may shadow it. Closures don't capture it (a closure that reads only consts stays a
+  plain function value), and par loops and tasks read it directly. It holds only plain data: a
+  closure, channel or `Shared` value (even a left-out field defaulting to `shared_map()`) is refused.
+  Reading one is pure: `vu check --checks` shows a function that reads a const computed once outside a
+  loop.
+- **Code.** A list of number or text literals is static data: the elements in a `const` C array and a
+  list header whose capacity is 0 (a view's: nothing frees or grows it). Anything else is a C global
+  built once by `vu_consts_init`, called first in `main` (and from a `--lib` library's constructor),
+  before any thread starts. Neither is ever freed: a task may still be reading one as the program
+  ends, and what a global points to is reachable for LeakSanitizer. In a split build the globals are
+  `VU_G`, one copy for every part. A struct field's default may name one (each value gets its own copy).
+- **Measured** (instructions retired, Apple M1 Max): a keyword map and a weight list read 20 million
+  times from a function, as consts 2.699 G, passed as parameters 2.728 G (the same work, two fewer
+  arguments a call). The compiler doesn't use the feature, so its own C is unchanged apart from the
+  new code.
+
+Attack rounds (each new program through tests/try.sh: ASan and UBSan clean, the C audited; TSan on
+the thread test):
+
+1. Lists of every element type, maps, structs and enums, nesting, refs in any order, threads, closures,
+   generics, shadowing, copies, purity, the refusals (2800-2819, modules/65). Found: a negative literal
+   in a static list made C that didn't compile (`vu_neg(3, 9)` isn't a constant initializer: now
+   written `(-3)`); a const reading another's parts (`const N = P.len`) said "unknown name 'P'" (now
+   says a const can hold another whole but not read its parts); `[P[0]]` was called "a constant" in
+   the error (now "an index or slice"); a const struct that leaves out a field whose default names a
+   list const said "unknown name" (defaults are now written out, and ordered among the consts); a
+   generic struct (`Pair(a: 1, b: "x")`) was refused as a call.
+2. Str elements pushed into owned lists, optional and Byte lists, Int-keyed and empty maps, deep
+   nesting, 5,000- and 3,000-element static lists, duplicate keys, overflow in a const's arithmetic
+   (panics at startup, as a scalar const's does), `--lib` (a C program calling an exported function
+   that reads a const map), split builds (VU_SPLIT=always, four parts). Found: `const Z = [0] * 4` got
+   the generic "a const must be" error (a repeated list now counts as an aggregate).
+3. Loops the optimizer rewrites (a list of structs summed in a nested loop, a byte scan over a const
+   [Byte], a matrix product over a const [[Float]], indirection through a const index list, Str
+   methods in a loop), return and if-expression moves, `vu test` on consts. Nothing found.
+4. `--debug` builds, `vu test`, `vu def`, `vu fmt` (typed and multi-line consts print back the same,
+   idempotently). Nothing found.
+
+run_quick on const, default, closure, lambda, par_, spawn, task, generic, shadow, struct, enum, map_:
+380 passed, 0 failed. run_tools.py (vu test, vu lsp): 31 passed. Selfhost cases r40_* (a typed
+multi-line const, `const X: = ...`, `const X: [Int]` with no value, `[1] [2]`).
+
+Not checked: the full gate (not run for this batch); Linux and arm64; LeakSanitizer itself (macOS's
+ASan doesn't support detect_leaks, so try.sh's leak check and run_modules.py, which fails 40 module cases
+here (two checked by hand: the abort is ASan's "detect_leaks is not supported"), couldn't run it; the globals keep what they hold reachable, which is
+why LSan shouldn't report them, but that's reasoned, not run).
+
+CI on Linux found a leak in test 2803 that macOS's sanitizer can't see (it has no leak checker). A const built at start-up and named only by other consts' values (`BIG` there) is written and never read. In a one-file build its global is `static`, so gcc drops it, along with the only pointer to its list. Such globals are now marked `used`. gcc-14 at -O1 keeps `VC_BIG` with the change and dropped it before.
+## Tuples and multiple return values (branch worktree-agent-abfd03c909291033a)
+
+`fn f() -> (Int, Str)` used to be rejected, and a function that returned two things needed a
+`type Pair[A, B]` of its own. Now:
+
+```
+fn divmod(a: Int, b: Int) -> (Int, Int):
+  return a / b, a % b                 # or return (a / b, a % b)
+let (q, r) = divmod(17, 5)            # var (q, r) to change them; _ skips one
+let t = divmod(9, 4)                  # t.0, t.1; t.0.1 for nested ones
+var scores: [(Str, Int)] = []         # in lists, maps, optionals, fields, generics, channels
+```
+
+How it's built: a tuple type `(A, B)` is the instance of a generic struct `2tuple[T0, T1]` with fields
+named `0` and `1` (templates for 2 to 16 elements, made by `collect`; a name can't start with a digit,
+so no program can write or redefine one, and nothing had to be reserved). Its type text is
+`2tuple[A, B]`, which the existing generic machinery resolves to an instance, so moves, copies (a tuple
+of plain values is plain), C layout, freeing, optionals kept in place, generics, closures and channels
+needed no new code. `(a, b)` is a call that builds the struct, its type arguments inferred from the
+elements or the expected type; `t.0` is a field read with the field rules (`let v = t.0` of a list is a
+view that freezes `t`). Messages show `(Int, Str)`, never the instance's C name (`disp`, `tn`).
+
+- Both `return a, b` and `return (a, b)`: the first is the multiple-return form people expect from
+  Python and Go, the second is just a tuple value, so it comes free; neither is ambiguous, since a
+  `return` takes one expression.
+- `let (a, b) = e` is parsed into a hidden `let tup__N = e` (a name no program can write) and one
+  `let a = tup__N.0` per name marked as a take. When the hidden let owns the tuple, each take moves its
+  element out (a plain C copy of the field, no copy of the list or string), `_` frees what it skips, and
+  after the last one the tuple counts as moved. When the tuple isn't the function's (a parameter, a
+  struct's field, a loop binding) the hidden let is a view, and each name is the ordinary `let` of its
+  element (a view or a copy), so the rules and messages are the ones a field already has. Because the
+  names are ordinary lets, every pass that looks at a block's declarations sees them. The hidden let is
+  never built in a region (its elements leave it).
+- The lexer reads digits right after a `.` as an element index, so `t.0.1` is two elements, not
+  `t` and the Float `0.1`; `t.01` and `t.0x1` are errors.
+- JSON: a tuple is an array of its elements; reading needs exactly that many.
+- Structs have no `==` and can't be interpolated, so tuples don't either (the task said "if structs
+  support it"; they don't). Not done: nested patterns (`let ((a, b), c)`, an error that says to take it
+  apart in two lets), `for (k, v) in`, assigning to `(a, b)` (an error that suggests `swap`), an `impl`
+  for a tuple type, and tuples as SOA candidates (only struct items are, as with other generic
+  instances).
+
+Tests: targeted 2700 to 2719 (10 output tests, 10 rejects), tests/modules/65_tuples_across (a module's
+tuple types and functions used from main), and eight lexer and parser cases in tests/selfhost
+(`t27_tuple_*`). `vu fmt` prints the new syntax back unchanged and is idempotent on all of them, and
+formatting keeps their C the same (checked as run_fmt.sh does, on these files).
+
+Attack rounds:
+
+1. Misuse, as messages: destructuring an Int or a struct, the wrong number of names, an element past
+   the end, `(nil, 1)`, `(Int,)`, `()`, assigning to a tuple, `t.01`, a frozen tuple pushed to, a moved
+   tuple used again. Found: a missing element said `type 2tuple__G3_Int3_Str has no field '2'` (the C
+   name; the same line printed a generic struct's C name, `Pair__G...`, as the code shows: fixed for both
+   with `tn`); assigning to
+   `(x, y)` gave only the generic "can only assign to a variable" (now says to assign each or use swap).
+2. Behavior under the sanitizers and in release builds: owned lists, strings, maps and optionals moved
+   out of tuples in loops and branches, skipped elements freed, tuples of tuples, tuples in lists, maps,
+   optionals, structs (with defaults) and enum variants, generic functions and structs over tuples,
+   closures over and returning tuples, typed and message errors, a channel of tuples, par and unordered
+   loops. Found: `f() else (nil, "y")` couldn't tell the type of `nil` (the fallback was probed with no
+   expected type before being given the call's; generic structs had it too: `else Pair(nil, "")`);
+   a loop that builds a list of tuples wasn't run as a parallel map (`vu check --checks`: "it calls
+   2tuple"), because the auto-parallel check didn't know a generic struct's construction is pure (so
+   neither was one building a `Pair`, by reading the check); a struct field's default
+   couldn't be a tuple (`size: (Int, Int) = (80, 24)`). All fixed.
+3. Less likely uses: own and var parameters of tuple type, fork-join shaped recursion returning tuples,
+   trees holding tuples (regions), destructuring a loop binding and a list element (views), a Str element
+   moved to an own parameter, a list element popped, Shared, 17 elements, capabilities and borrowing
+   closures in a tuple, tuple map keys, match on a tuple, modules. Found: `(fs, 1)` said "Fs can't be a
+   type argument" (now: "a tuple can't hold Fs"). `from_json` of an object where a tuple was expected
+   said "expected a list" (now "expected an array of 2 elements").
+4. Optional tuple results, function types returning tuples, typed errors with tuple results, a list of
+   300,000 plain tuples read one element at a time (also with `VU_SOA=full`), `.0` on an optional, a list,
+   a Float literal and a struct, and a borrowed element given to an own parameter. Nothing found.
+
+Each output test passed tests/try.sh (ASan, UBSan and LSan clean, the C audited with the gate's warning
+flags); the probes also ran with `vu run --release`. The whole targeted suite (run_quick.sh _): 1,435
+passed, 0 failed. run_fmt.sh: 2,706 passed, 0 failed. run_selfhost.sh: fixed point, and the eight new
+edge cases as recorded; on this Mac it also reported the seed stale (it builds stage 2 without
+build.sh's `VU_MEMO=off`) and `r22_13_chain_20000.vu` different (Apple clang crashes on its 20,000-term
+expression), neither from this change. run_modules.py can't run its output cases on macOS (it asks for
+LeakSanitizer); 65_tuples_across passed tests/try.sh instead.
+
+Not checked: the full gate (not run for this batch), Linux and arm64.
+## while v = opt:, if v = opt and cond:, optional chaining x?.name
+
+Three forms for optionals (SPEC.md, "Control flow"):
+
+- `while v = opt:` (and `while var v = opt:`) is read by the parser as `while true:` / `if v = opt:
+  ...` / `else: break` (parse_while_let, c1_front.vu), so the optional is evaluated on every pass,
+  break and continue are a loop's, and the binding borrows exactly as `if v = opt` does: a place it
+  binds stays frozen for the body; a call's value (`while v = pop_front(&q)`) is the pass's own, so the
+  body may change q. A `?` in it runs on every pass (it's hoisted inside the loop, before the if).
+- `if v = opt and cond:` (and elif): the if node's first kid is a `letand` (the optional, then the
+  conditions); if_chain evaluates the condition in the binding's scope, the block in a scope of its
+  own, and with an else, a flag says whether the block ran (`if (!ok) { else }`), so the else runs
+  when either test fails. What the condition moves is merged as moved on some paths for the else and
+  after (it runs only when the optional isn't nil). Several bindings, `if a = f() and b = g(a):`,
+  become an if inside the first one's block, so they can't have an elif or else (that block would
+  also be the else of the later bindings: an error that says to nest them). `or` after a binding is an
+  error that says why.
+- `x?.name` and `x?.m(args)`. `?.` is a token (`?` then `.`, not `..`). `f()?.name` already meant "pass
+  f's error on, then read the field" (compiler/c6_pkg.vu, std/mail.vu, mcp/git and three more use
+  it), so the parser keeps that tree, a field (op "?.") of a try (op "?."), and the checker tells the
+  two apart by type: after a call that can fail, the try is hoisted as any `?` is (old meaning);
+  after anything else, it's optional chaining (oc_gen, c3_expr.vu). `f()??.name` does both. The value
+  is the field as an optional (an optional field isn't wrapped again, so `a?.b?.c` chains); the next
+  `.` applies to the optional. Plain data, Str and Str? are copied; any other field gives a read-only
+  view (a place in x's variable, as a field read is), and one of a temporary is an error. A method
+  call's arguments run only when x isn't nil (their moves are merged as some-paths); a method that
+  changes its receiver (a var first parameter, or push/pop/sort... on a list) binds x for writing, as
+  `if var` does; one that can fail is an error. The whole thing is one C statement expression, so
+  it runs where it's read. Messages added: `?.` on a non-optional, assigning or pushing through `?.`,
+  `x? .name` on an optional (says to drop the space), and the "may be nil" message for `x.name`
+  now mentions `x?.name`.
+
+Attack rounds:
+
+1. (While writing it) inline optional result types (`Int?` that the program never names) weren't
+   registered, so their C struct was missing: the result type is now registered (reg). A method that
+   changes its receiver failed with "'q?' is a read-only binding": such methods now bind x for
+   writing.
+2. Moves in a call's arguments and in a condition after a binding (freed exactly once, ASan/LSan),
+   closures (one capturing a local), a generic struct's field, a par loop over `[Q?]`, a `?.` call
+   nested in a `?.` call's arguments, functions returning optionals, `while v = next(&i)?`. Found: a
+   `?.` in a while condition was emitted once before the loop (an endless loop), and one on the side
+   of `and`/`or`/an if expression that isn't taken still ran its method: oc_gen's code is now one
+   `({ ... })` expression (a view's is `(*({ ...; &r; }))`, its variable declared outside).
+3. Plain-struct (inline) optionals with `while var`, an interface value's method, an enum's method,
+   map and Str optionals (`m?.get(k, 0)`, `s?.upper()`), two bindings with conditions between them;
+   misuse: `&x?.n`, `for x in x?.items`, `x?.n` alone on a line, unknown fields and methods, `.len.len`,
+   a `T?` given where `T` is expected, the binding used after a while. Nothing found.
+
+Tests: 2780-2799 (7 output, 13 reject), each output test through tests/try.sh (ASan, UBSan and LSan
+clean, the C audited, release run the same); tests/selfhost r40_* (7 lexer and parser cases). The
+whole targeted suite: 1,441 passed, 0 failed. run_selfhost.sh: fixed point, the seed alone rebuilds
+the compiler, 73 of 74 edge cases; the one that isn't, r22_13_chain_20000.vu, is this machine's clang
+crashing (Illegal instruction) on its C, which is byte for byte what the compiler before this change
+makes; its "seed is stale" line compares with a build without VU_MEMO=off, which build.sh sets (the
+compiler before this change differs from its seed the same way). run_tools.py (vu test, vu lsp) 31
+passed. vu fmt prints the new tests back unchanged (a comment as a block's first line is moved to
+column 0 by vu fmt, as it was before this change). Not checked: the full gate (not run: other gates
+were using the machine), Linux, arm64, vu lsp with the new forms open.
+## Default parameter values and named arguments (branch vu-faster6 + defaults)
+
+`fn f(a: Int, b: Int = 2, c: Str = "x")` gives trailing parameters defaults, and a call can name its
+arguments after the positional ones: `f(1, c: "y")`, `f(c: "z", a: 7)`. Until now the first was a
+parse error and the second "named arguments are only used when creating a struct".
+
+The rules are the struct fields' (SPEC, "Variables and functions"): a default is a constant (a
+literal, a const, `[]`, `{}`, `nil`, or a struct or variant built from those), checked once where
+it's written and made again at each call that leaves it out, so it can't read earlier parameters.
+Once one parameter has a default the rest need one; a `var` parameter can't (the caller passes the
+variable, `f(x: &v)`), `own` and `const` ones can. Arguments are evaluated in the order written, then
+the defaults. Naming works for top-level, generic, nested and extern functions, method syntax
+(`x.f(k: 1)`, the receiver being the first parameter), interface functions (called by name, as a
+method, through an interface value, under a bound; the defaults go in the interface's signature, an
+impl's function can't have them) and `spawn`. A function used as a value has its whole signature, and
+calls through values stay positional (named arguments there say so). Closures can't have defaults.
+Structs keep their rule (all named or all positional).
+
+How: a pass right after module names are resolved (`np_items`, c5_build.vu) walks every function
+body with its scopes and rewrites each call by name of a function it knows (top-level, interface,
+or a nested function in scope) into the plain call: arguments in parameter order, the ones left out
+replaced by copies of their defaults (with fresh ids and the call's line). So purity analysis,
+memoization (`rec(n - 1) + rec(n - 2, m: m)` is still cached), closure specialization, const-parameter
+checks, extern calls, fork-join and the struct-of-arrays pass all see an ordinary call and needed no
+change. `x.f(...)` needs x's type, so `method_call` fills those with the same `np_fill`. An argument
+moved out of written order carries its written place (in its node's `ival`); `call_args` and
+`hoist_tries` (the `?` calls moved ahead of a statement) evaluate in that order (`written_order`), and
+`lam_inline` leaves such calls alone. Defaults' names are resolved in the module that writes them,
+so a module's default can use its private consts.
+
+Fixed on the way: a struct field's default that names a const read a local variable of the same
+name where the struct was built (or failed on its type). Now that's an error naming both, for fields'
+defaults and parameters' ("the default of parameter 'x' (of lim()) uses 'LIM', but a local variable
+here has that name").
+
+Cost: `vuc check compiler/vuc.vu` retired 1.60-1.62 G instructions before and 1.62 G after (two runs
+each, a machine shared with other builds: within noise; the pass is one walk of the tree).
+
+Tests: targeted 2720-2725 (defaults of every kind, written order with effects, moves, `&` and `?`,
+methods and interfaces, generics, nested functions and closures, par loops, recursion and memoizing,
+throws and spawn, corners) and 2726-2739 (unknown, repeated and positional-after-named arguments, a
+missing required one, defaults on var parameters, not trailing, not constant, of the wrong type,
+named arguments through a function value, a default hidden by a local, for fields too, impl
+defaults, a var argument named without `&`); tests/modules/65_defaults_named (private consts and
+variants as defaults, qualified, from-imported and method calls); tests/ffi/47_defaults_named;
+tests/selfhost np_* (8 parser and checker edge cases). 597's expectation changed: named arguments
+reordered with run-time text for a const parameter are now rejected by the const check.
+
+Attack rounds:
+1. Basic calls and every error: a default naming a const that a local hides at the call read the
+   local (an old bug of fields' defaults too). Fixed as above.
+2. Generics, nested functions, interfaces (plain, generic, bounds, values), modules, extern, par
+   loops, spawn, memoizing: naming the receiver of a method call said "given twice: by position and
+   by name"; it now says it's the value the method is called on. Nothing else (my own test mistakes
+   aside).
+3. SoA lists, exported functions, `else`, function values' signatures, locals shadowing a function
+   (lambda parameters, match bindings, loop variables, a fn value), built-in methods named like user
+   functions (`m.get`, `xs.push`, `s.split`), TSan: nothing. Then evaluation order: `f(b: p()?,
+   a: q()?)` ran q first (hoist_tries walked arguments in parameter order). Fixed; reading the code
+   for other evaluators found lam_inline, now skipped for such calls.
+4. `?` and effects in method-syntax calls, struct defaults inside parameter defaults, duplicate
+   parameters, mutual recursion, calls before the definition, coercions in defaults: a hidden name
+   inside a struct a default builds was reported at the declaration, not the call. Copied defaults
+   now carry the call's line, and errors in them add "(in the default of parameter 'i')" (a type
+   parameter's default of the wrong type now points at the call too).
+5. A generic interface's default of type T (right and wrong instance), loops with parallel forms
+   (release builds), generic functions over SoA lists, built-ins and variants with named arguments,
+   `vu fmt` (unchanged and idempotent on messy input): nothing found.
+
+Checked: tests/try.sh on every new program (ASan, UBSan, LSan clean, C audited), the whole targeted
+suite (1,441 passed, 0 failed, before rounds 3-5's fixes; after them the 313 matching named, default,
+own_, struct, method, iface, generic, nested, closure, try_ and the new numbers: 313 passed),
+run_selfhost.sh (the 8 new cases pass; r22_13_chain_20000 fails here because Apple clang crashes on
+its C, with the old compiler too, and "the seed is stale" because the script builds without
+VU_MEMO=off: with it, the compiler's C equals the seed), run_pure, run_memo, run_tests, run_tools
+(lsp, vu test) and run_fmt (2,714 passed) as they are, and run_modules (60 passed) and run_ffi (50 of
+53: the three par-loop checks fail on this Mac with the old compiler too) with leak detection off,
+which macOS's ASan doesn't have. Not checked: the full gate, Linux and arm64, the debugger suite.
+## par for: a chunk split after it is taken (bench/workloads/par_skew.vu, branch vu-faster6)
+
+A `par for` hands its passes out in chunks of cnt / (threads * 16) from one counter, and a chunk,
+once taken, ran to its end on that thread. When the work sits in a few passes the thread holding
+their chunk finished long after the rest: in `par_skew cluster` (8 adjacent passes holding half of
+the work, all in one chunk) one thread ran all 8 while the others waited.
+
+Now each thread on the pool publishes what is left of its chunk in a slot of its own (cur and hi
+packed in one 64-bit word, so it changes with one compare-and-swap) and runs it a batch at a time; a
+thread that finds no chunk left takes the upper half of the slot with the most left, instead of
+stopping, and runs that the same way. In the runtime only (`vu_par_split_chunks` in rt/runtime.c):
+the compiler's chunk size and the order chunks are handed out are unchanged.
+
+- **Batches by the clock.** A batch starts at one pass and doubles while it takes under 10 us,
+  halving past 40 us (VU_PAR_BATCH, 20 us), and a thread starts from half its last batch when it ran
+  the same loop last (a loop in a loop doesn't ramp up each time). A pass under a batch's time is
+  claimed with the others (one compare-and-swap on the thread's own cache line a batch, no shared
+  counter a pass, so soa_par's fine-grained case stays as it was); a heavier pass is claimed alone,
+  so what is left after it can move.
+- **Only what's worth moving.** A slot holding less than half its owner's batch (about 10 us of
+  work at its rate) isn't taken, so the end of a fine-grained loop doesn't move a few passes'
+  cache lines between cores.
+- **Units.** Slots count units of u = cnt / 2^31 + 1 passes, so their bounds fit in 32 bits: 1 pass
+  below 2^31 passes, 2^33 for the whole Int range.
+- **Left as they were**: unordered loops' chunks (4096 passes, fixed by the language: their
+  boundaries are part of the sums' order), element loops and reductions on vu_par_run_auto, fork-join
+  jobs (all with no slots, `vu_pj.sl` NULL, whole chunks as before), a par loop that runs on its own
+  thread (nested, one thread, the pool busy), and the OpenMP build. A panic or exit in a pass stops
+  the program as before, whichever thread runs it; nothing waits by spinning (a thread that finds
+  nothing to take returns to the pool).
+
+Measured on the Apple M1 Max (10 cores) **while full test gates of other branches ran** (load
+averages 10 to 90), so the wall times are noisy; instructions retired are steadier. Median of 5
+runs, base = the branch before this change:
+
+| workload | wall before | after | CPU use before | after |
+|---|---|---|---|---|
+| par_skew cluster 2000 1000000 | 2.98 s | 0.94 s | 184% | 589% |
+| par_skew cluster, 4 threads (3 runs each) | 3.30-3.76 s | 1.50-1.96 s | 146-165% | 283-359% |
+| par_skew tri 3000 2000 (pass i costs i) | 2.63 s | 2.45 s | 474% | 509% |
+| par_skew fine 200000 2000 | 0.23 s | 0.22 s | 404% | 441% |
+| par_skew half 2000 1000000 (one pass = half), 3 runs | 3.24 s | 3.05 s | 171% | 178% |
+
+(cluster, tri and fine: before and after run in turn, 5 times each, load average 25 to 33.) `half`
+can't get faster: its one pass is half the work, and the wall time is that pass (the thread running
+it already had little else). `tri` had a tail of about one chunk; its 7% is inside this machine's
+noise today, so it isn't claimed. The par examples, run in turn the same way: soa_par 0.22 s
+both, spectralnorm 5500 0.25 to 0.21 s, mandelbrot 8000 0.635 to 0.66 s over 10 runs each (the same
+C built with and without slots, so only the runtime differs: 1.07 to 1.04 s); their CPU time is the
+same before and after, and these differences are inside the noise both ways.
+
+Instructions (G, median of 5; the loops that don't change get the same count within noise):
+
+| | before | after |
+|---|---|---|
+| mandelbrot 16000 | 52.339 | 52.299 |
+| spectralnorm 5500 | 9.145 | 9.177 |
+| soa_par 4000000 50 (bench/design) | 3.834 | 3.835 |
+| par_skew fine 200000 2000 | 6.817 | 6.899 |
+| par_skew tri / half / cluster | 36.35 / 16.23 / 16.17 | 36.44 / 16.22 / 16.14 |
+| nbody 5000000, fannkuch 10 (no par loop) | 0.877, 1.343 | 0.877, 1.342 |
+
+`fine` (2,000 par loops of 200,000 one-line passes, 160 chunks of about 1 us each a loop) is the
+worst case: +1.2% instructions (7 interleaved runs each), about half of it the two clock reads a
+batch (taking them out: 6.92 to 6.88 G) and half the slot's bookkeeping. Its wall time didn't
+change (above).
+
+Not done: a cluster of heavy passes among passes a thousand times cheaper is still run by one
+thread when one batch, sized by the cheap passes before it, covers the whole cluster (test 2641's
+first version, light passes of 10 steps around 8 of 20,000: no split at 2, 3 or 10 threads). Capping a batch at half of what
+is left would split it, but makes every chunk at least log2(chunk) batches, which `fine` pays
+for in full.
+
+Attack rounds:
+
+1. Targeted tests 2640-2649: one pass half the work (2640), 8 heavy adjacent passes in one chunk
+   (2641), triangular loops heaviest last and first (2642), 0, 1, 2, 3, 5 and 7 passes (2643),
+   steps by 3, 5 and 7 and inclusive ranges (2644), negative counters (2645, 2649), a panic in the
+   heaviest pass (2646), exit(0) from the upper half of a heavy chunk (2647), one loop run 40 times
+   cheap then heavy (2648); each pass also counts its runs, so a pass run twice or never shows. My
+   first versions had 1-pass chunks at 10 threads (nothing to split: a count of steals said 0) and
+   two test mistakes (an Int overflow in 2644, two printed lines in 2645), not findings. Found: gcc
+   -Wextra's missing-field-initializers on the serial path's job (fixed), and the cheap-then-heavy
+   cluster above (a limit, kept).
+2. 2650 (a panic in the half a thief takes), 2651 (the whole Int range: units of 2^33 passes, a
+   panic in pass 5 comes at once), 2652 (2^31 + 5 passes: units of 2); by hand, 2^31 + 5 passes
+   each setting its own byte (all exactly 1) and 2^32 passes by 256; every test at 1, 2, 7, 64 and
+   256 threads and 60 times each at 3, 10 and 16; a --debug build's backtrace from a split pass; a
+   random loop checker (lengths to 6000, steps 1-5, inclusive or not, a run of 1-40 heavy passes
+   anywhere) against the same loop in order, 24 seeds x 40 loops at 2, 5, 10 and 33 threads and
+   under ThreadSanitizer at 2, 4 and 7 (a deliberately broken steal, taking one pass too many, gave
+   12 and 32 errors, so it catches that). Nothing found.
+
+ThreadSanitizer (CC=clang vu build --tsan; this Mac has no Archer, so run_targeted skips it here):
+tests 2640-2652 at 2, 3 and 4 threads, and all 100 targeted tests with a `par for` at 3 threads:
+exit codes and output as expected, no reports (95_deep_recursion_par doesn't overflow under TSan,
+the same with the compiler before this change). run_targeted on every test named `par` (180 passed,
+0 failed); tests/try.sh on par_skew (sanitizers clean, the C audited, also with gcc-14 -Wall -Wextra
+without OpenMP, which is what compiles this code). Every runtime change rebuilt to a fixed point.
+
+Not checked: the full gate (not run for this batch); Linux, arm64 Linux and x86-64 (the slots use
+64-bit compare-and-swap and posix_memalign only); wall times on an idle machine.
+(**Later**: the slots belong to each par for's job on the pool's list, and a chunk of one pass gets
+none: "One pool for concurrent, split and nested par loops".)
+## Nested par loops share the pool (branch vu-par-nested)
+
+A `par for` can't be written inside another, but a par body may call a function that has one, and
+until now that inner loop always ran in order on the thread running the pass (`vu_par_inside`). An
+outer loop with fewer passes than threads (`par for p in 0..3` on 10 cores, each pass a big inner
+loop) used 3 cores. Now (runtime only, `vu_nest_run` in compiler/rt/runtime.c):
+
+- A par loop reached in a chunk of a par loop on Vu's pool takes its chunks from a counter of its
+  own, and before each chunk reads `vu_par_idle`, the count of pool threads waiting for work (workers
+  out of outer chunks, and the outer loop's own thread waiting for them). Once one is idle it
+  publishes the loop on a list (`vu_nests`) and wakes them; they take chunks from the same counter.
+  Help first, publish late: an inner loop started while every thread was busy still gets help in
+  the outer loop's tail, and while all are busy an inner loop costs one atomic add a chunk, as
+  before.
+- The chunks are the ones the loop computed (`cnt / (threads * 16)` passes), each runs whole on one
+  thread, and the publisher, once no chunk is left, takes the loop off the list and waits for the
+  threads still running one of its chunks. Helpers never wait on the loops they help, so nests of any
+  depth (and recursion with a par loop) end.
+- Not inside a chunk that catches its own panic (an unordered loop's, a search's: `vu_ap_jmp`) or in
+  an exported function that can fail (`vu_lib_jmp`): a panic there jumps back on its thread, past the
+  loop's wait, so those inner loops run in order as before. Unordered loops, maps and searches inside
+  a `par for` still run in order (SPEC.md's rule unchanged); a `par for` in an in-order loop that is
+  itself in a pool chunk can still be shared. OpenMP builds are untouched.
+- `vu_par_done` is now broadcast rather than signalled when the last worker finishes (a publisher may
+  wait on it too, for its helpers).
+
+Measured on an Apple M1 Max (10 cores) with other sessions running beside it (load average 20 to 50:
+first while a full test gate ran, then after it ended), so wall times are noisy; instructions retired
+are not. bench/workloads/par_nested.vu (an outer par for of P passes, each a par for of 4000 passes
+of 100,000 steps), median of 5, each run as wall time and CPU (user + sys over wall):
+
+| P | before, during the gate | after, during the gate | before, after it | after, after it | instructions |
+|---|---|---|---|---|---|
+| 2 | 3.04 s, 64% | 0.63 s, 306% | 0.94 s, 197% | 0.28 s, 689% | 8.02 → 8.06 G |
+| 3 | 1.11 s, 250% | 0.47 s, 617% | 1.04 s, 282% | 0.57 s, 512% | 12.03 → 12.04 G |
+| 4 | 1.01 s, 374% | 0.65 s, 592% | 1.06 s, 361% | 0.77 s, 505% | 16.05 → 16.04 G |
+
+Single-level par loops, instructions (median of 5, outputs the same; two runs): mandelbrot 2000
+0.832 → 0.830 G and 0.826 → 0.825 G, nbody 5000000 0.875 → 0.874 G and 0.874 → 0.874 G,
+spectralnorm 1500 0.704 → 0.705 G and 0.701 → 0.701 G. An outer loop of 2000
+passes, each a nested par for of 37 short passes (2623): 0.037 → 0.039 G (publishing in the outer
+loop's tail, thousands of times).
+
+Attack rounds:
+1. A panic in an inner chunk (on a helper or the loop's own thread: that panic, exit 101, the
+   backtrace through the inner and outer functions in a debug build, 2624), exit(0) and eprint in
+   inner chunks (2625), three levels deep (2621), inner loops of 0 to 5 passes (one chunk: in order;
+   a few one-pass chunks: published, 2622), an outer loop of 2000 passes (2623), 13 uneven outer
+   passes (inner loops publishing mid-loop, 2626), recursion with a par for 4 levels deep (2627),
+   chunks allocating Strs and lists freed on other threads (2628), an unordered sum in inner passes
+   (2629), three tasks with nested loops at once (2630), a stack overflow in an inner chunk (2632).
+   Nothing found in the change. On macOS, ThreadSanitizer builds of a stack overflow on the pool
+   never end (2632 and the existing 1183 alike): TSan's, not the pool's.
+2. An unordered loop on the pool whose passes run a par for, one of which panics (the inner loops stay
+   on their chunk's thread and the first failing chunk runs again in order, 2631), an inner loop
+   stepping by 3 and one writing struct fields (2633), VU_THREADS 1, 2, 3 and 64 on every test, 40
+   rounds of 2621/2623/2627/2630 at varying thread counts, ThreadSanitizer at 3 and 16 threads.
+   Nothing found.
+
+Each test ran in a release and a ThreadSanitizer build (`CC=clang ./vu build --tsan`, exit code and
+output checked, no reports); tests/run_mt.sh now includes them. run_quick on par and unordered: 196
+passed, 0 failed; tests/run_lib.sh (par loops in exported functions): 16 passed; tests/try.sh on
+2621 (sanitizers clean, C audited), and the generated C of the pool path (`-DVU_PAR`, no OpenMP)
+audited with gcc-14 -Wall -Wextra: no warnings. Not checked: the full gate, Linux and arm64, and
+wall times on a quiet machine. (**Later**: a nested loop is a job on the pool's list, shared only
+once its chunks left are worth 50 us: "One pool for concurrent, split and nested par loops".)
+## Comprehensions (and why there is no .map/.filter)
+
+`[x * 2 for x in xs]`, `[x for x in xs if x > 1]`, `[i * i for i in 0..n by 2]`, `["{k}={v}" for k,
+v in m]`, nested clauses (`[x * 10 + y for x in 0..3 for y in 0..x if y > 0]`) and map comprehensions
+(`{w: w.len for w in words}`) were parse errors; now they're the loop people write. The parser turns
+one into a node `compr` holding `var $cN = []` and the loop that fills it (`for x in xs: if c:
+$cN.push(e)`, or `$cN[k] = v`), and wraps that loop as it wraps any loop written out (parmap_wrap,
+par_wrap), so the comprehension is a parallel map or filter exactly when the loop would be. The
+checker runs the two just before the statement holding the comprehension, at the same point as a
+hoisted `?` (hoist_tries, c4_stmt.vu: `comprs`), and the comprehension's value is `$cN` moved out.
+The element type comes from probing the element with the loop's counters declared in a throwaway
+scope (`compr_type`); a `let` with a type or a `return` from a function returning a list or map gives
+it instead (`let fs: [Float] = [1 for x in xs]`). Everything else (borrowing the list looped over,
+the for loop's move rules for the element, counters that can't shadow locals, a `?` failing at the
+first failing pass, reserve before pushing, `vu check --checks`) is the loop's own.
+
+Measured: `let ys = [work(x) for x in xs if x % 3 == 0]` and the same three lines written out compile
+to the same C, line for line (6,539 lines each, release build), up to temporary names and the source
+line numbers in `VU_AT`; both are parallel filters.
+
+Where a statement might not compute it (the right of `and`/`or`, an if expression's value, an `else`
+fallback, an `elif` or `while` condition, a const or a field default) a comprehension is refused with
+a hint to name it on a line of its own, as `?` is; and one that calls functions is refused after a
+call in the same expression (it would run first).
+
+**No `.map(f)`/`.filter(f)`.** They can't be cheap where it counts: a function taking `f` calls a
+function value on each pass, and a loop that does is kept in order (`vu check --checks` on a generic
+`fn map[T, U](xs: [T], f: fn(T) -> U) -> [U]`: "kept in order on one thread: it calls a function value
+(f)"), where the comprehension is a parallel map. Rewriting `xs.map(fn(x) => e)` into a comprehension
+would hijack programs that define their own `map` or `filter`, as tests/targeted/428_closure_basics.vu
+and ts/lsupp.vu do (methods are any function
+whose first parameter takes the receiver). Such a generic function written in Vu keeps working as a
+method, with known closures called directly; SPEC says comprehensions are the way.
+
+Attack rounds (tests 2760-2779, 12 parser cases r40_compr_* in tests/selfhost):
+1. Lists, ranges with `by` and `..=`, map keys and values, nested and filtered clauses, map
+   comprehensions, Str fields of structs, generics, closures (an expression body, nested functions,
+   closures as elements), `?` in the element and the filter, typed lets and returns, empty
+   iterables, a panicking parallel comprehension, nested comprehensions as element and as iterable,
+   one inside a loop that is itself a parallel map, misuse (moves, shadowing, `and`, `while`, `elif`,
+   `nil`, void elements, order of calls, Str, `for var`, changing the list). Found: a comprehension
+   as another's element failed ("can't be used here": probing the outer element generated the inner
+   one; a probe now types it without running it, `g.probing`); doubled hints in the refusals; a Str
+   looped over reported "can't tell the type of an empty list" (now the for loop's message); a
+   second element before `for` (`[1, x for x in xs]`) reported "expected ']'" (now says a
+   comprehension has one value).
+2. Fields and slices looped over, a comprehension as the list of a parallel map, `&` arguments in
+   the element, `else return` in the element, `?` and comprehensions in one statement, Int lists kept
+   narrow, a comprehension inside `par for`, `for var`, `match`, repeated map keys, modules, `vu
+   lsp` hover and definition on a comprehension's counter, a generic function moving struct
+   elements. Found: a slice of a list looped over (`[f(x) for x in b.items[10..20000]]`) was typed as
+   a Str (static_type takes every slice for one), so the loop reported "needs a list"; the probe now
+   types a list's slice as the list.
+3. Comprehensions inside sums, searches, unordered loops and pipelines (each loop kind's parallel
+   form copies the body with the comprehension in it), a parallel comprehension under ThreadSanitizer
+   (clang, macOS), fmt of multi-line comprehensions (unchanged, and a second run changes nothing).
+   Nothing found.
+
+Each output test passed tests/try.sh (ASan, UBSan and LSan clean, the C audited), in debug and
+release builds; the whole targeted suite passed (1,441 passed, 0 failed), and run_selfhost's edge cases
+(the 12 new ones as recorded; r22_13_chain_20000 differs here because Apple clang crashes on it, and
+the script's seed check differs because it builds without build.sh's VU_MEMO=off; neither was rerun before this
+change). Not checked: the full gate (not run), Linux and arm64. Seen and left alone: `vu fmt` writes
+`0..(n % 7)` as `0.. (n % 7)` (in any range, not only a comprehension's; the C is the same).
+
+## Par loops at the same time share the pool (branch vu-faster6, pool-share)
+
+Vu's pool ran one par loop at a time: `vu_par_run` took a trylock on the pool, and a loop started
+meanwhile (from a task on another thread) ran all its chunks on its own thread, even after the
+first loop ended and the pool sat idle. Two busy tasks each running a par loop didn't share the
+cores. Now every loop on the pool (`par for`, the loops the compiler runs on threads by itself
+through `vu_par_run_auto`, and a parallel recursion's session) is a job on a list under the pool's
+mutex. Its caller takes its chunks too; a free pool thread takes the job the fewest threads are in
+(then the one with the most chunks left) and stays in it until its chunks run out, then picks
+again; a caller waits only for the threads in its own job. Threads still park on a condition
+variable (no spinning), the chunks are the same (an unordered sum's bits don't change), and a
+parallel recursion's sessions stay one at a time (their queue is global). The pool's threads now
+start through `pthread_once`, since two loops may start them at once.
+
+A thread doesn't leave a job while it has chunks: a loop that starts while every pool thread is in
+a long one gets threads only as other loops end (its caller always works on it). Moving threads
+between jobs between chunks would need a check in `vu_par_chunks`'s loop, which was left alone
+here.
+
+Measured on an Apple M1 Max (10 cores) against a65bca67, while a test gate and other sessions kept
+the load average between 30 and 90: the wall times are noisy (median and best of 5), the
+instruction counts and CPU times much less so. `bench/workloads/par_tasks.vu TASKS ROWS [LOOPS]`:
+TASKS tasks each run a par loop over mandelbrot rows, task k's k times as long as task 1's.
+
+| run | before: wall median / best | after: wall median / best | CPU (user+sys) before / after |
+|---|---|---|---|
+| 2 tasks, 1500 | 0.60 / 0.59 s | 0.15 / 0.13 s | 0.91 / 0.96 s |
+| 4 tasks, 1500 | 1.28 / 1.22 s | 0.53 / 0.50 s | 3.01 / 3.17 s |
+| 4 tasks, 1500, 3 loops each | 4.21 / 3.91 s | 2.40 / 2.16 s | 9.54 / 9.47 s |
+| 1 task, 3000 | 0.36 / 0.31 s | 0.27 / 0.23 s | 1.24 / 1.26 s |
+
+So CPU over wall went from 1.5 to 6.4 cores with two tasks and from 2.4 to 6.0 with four (on a
+machine whose other load took a share of the cores); the results' md5s are the same. Single loops,
+instructions retired (median of 7, every output's md5 the same): mandelbrot 2000 0.826 → 0.826 G,
+mandelbrot 8000 12.978 → 12.989, nbody 0.874 → 0.875, spectralnorm 0.702 → 0.702, binarytrees
+1.515 → 1.514, fannkuch 1.338 → 1.337. 2,000 short par loops in a row (1028's): 0.436 → 0.132 G and
+0.28 → 0.07 s of CPU, since a caller no longer waits for every pool thread to check in, only for
+those that joined its job. The cost: eight tasks and main each running 400 loops of 17 to 80 passes
+(2604's program) went from 0.070 to 0.161 G and 0.01 to 0.17 s of CPU (wall 0.01 → 0.02 s): those
+loops ran on their own threads before, as the pool was busy, and now each one joins the list and
+wakes threads for a few microseconds of work. Not addressed in this round.
+
+Attack rounds:
+1. Four tasks and main running 30 par loops each at once (2600); a panic in one of two concurrent
+   loops (2601); a parallel unordered loop's first-in-order panic (2602) and an `exit` in a chunk
+   (2603) beside tasks' par loops; eight tasks and main running 400 loops of 17 to 80 passes (2604);
+   parallel recursion in main and two tasks beside par loops (2605); tasks spawning tasks whose par
+   loops call functions with par loops (2606); unordered Float sums in four tasks with the bits of
+   the same loop alone (2607). Nothing found.
+2. A par loop whose caller jumps out of its own chunk to a catcher on the same thread: a panic in a
+   par loop inside the first chunk of an Int sum the compiler runs on the pool (that chunk runs on
+   the sum's thread, with a catcher). The job, on the caller's stack, stayed on the list: a
+   segmentation fault in 4 of 5 runs (2608); the old pool left its trylock held and ran the loop on.
+   Fixed: `vu_par_mine` catches the jump (vu_ap_jmp, or an exported function's vu_lib_jmp), stops the
+   job's chunks, takes it off the list, waits for its threads, and jumps on. 10 of 10 runs right.
+3. A pool thread parked by a stack overflow inside an unordered loop's job beside tasks' loops
+   (2609: the caller waits for every thread in the job but the parked one); Int sums whose passes
+   run par loops, in three tasks and main (2610). Nothing found.
+4. `eprint` in chunks of unordered sums in three tasks beside par loops (2611: every message once,
+   each sum right, as with the old compiler). Nothing found.
+
+Every new test passed tests/try.sh (ASan, UBSan, LSan, the C audited) and ThreadSanitizer builds
+(`CC=clang ./vu build --tsan`, 3 runs each with OMP_NUM_THREADS 2 and 4, exit code and output
+checked: 2600-2608, 2610, 2611). 2609 and the old 1183 (stack overflows) time out under TSan on
+macOS with the old compiler too, so they weren't TSan-checked. tests/run_quick.sh par task chan
+_fj_ autopar parmap unordered parred, after the last change: 263 passed. tests/run_lib.sh (loops in a library from 8 threads, and after fork): 16 passed.
+
+Not checked: the full gate (not run for this batch: another gate was running on the machine);
+Linux, arm64 and OpenMP builds (the `#if VU_PAR && !_OPENMP` path is the only one changed); the
+exported-function half of `vu_par_mine` (a panic there on a pool thread still ends the process, so
+no test can make it land on the caller reliably).
+## One pool for concurrent, split and nested par loops (merge of pool-share into vu-features1)
+
+Three changes to Vu's pool were made apart, and the two already merged ("par for: a chunk split after
+it is taken", "Nested par loops share the pool") assumed the pool's single job (`vu_pj`, under the
+trylock `vu_par_busy`) that the third ("Par loops at the same time share the pool") replaced with a
+list. Merged (compiler/rt/runtime.c, the `#if VU_PAR && !_OPENMP` part only), they fit as one pool:
+
+- **Every loop on the pool is a job on one list** (`vu_par_q`, under `vu_par_mu`): a `par for`, an
+  unordered loop, element loop or Int sum run through `vu_par_run_auto`, a parallel recursion's
+  session, and now a nested par loop. A pool thread that is free takes the job the fewest threads
+  are in, then the one with the most left, and runs it until nothing in it is left; it parks on
+  `vu_par_go` when no job has anything left (no spinning). A job's caller always works on it and
+  waits only for the threads in its own job. `vu_par_mine` (a jump out of the caller's own chunk
+  takes its job off the list first, test 2608) is unchanged.
+- **Split chunks: the slots are the job's.** A `par for` job carries its own slots; slot i belongs to
+  the pool's thread i and slot 0 to the caller (`vu_par_me`, a thread-local), so a thread that leaves
+  a job and comes back finds its slot, and loops in several tasks each have their own. A free thread
+  also joins a job whose chunks are all taken when a slot still holds passes worth stealing (the
+  same test `vu_par_steal` uses). A loop whose chunks are one pass each (cnt / (threads * 16) under
+  2, as in loops of a few dozen passes) gets no slots: nothing in a chunk can be split, and eight
+  tasks running 400 such loops each (2604) paid twice the instructions for them (0.34 G against 0.17
+  G without).
+- **Nested loops are jobs too**, with `root` set to the top-level job they run in. Help first,
+  publish late, as before: the inner loop runs its chunks from its own counter and, once a thread is
+  idle, times one chunk and goes on the list only if the chunks left at that rate are worth
+  `VU_NEST_WAKE` (50 us); a loop too short to share is timed again after 1, 2, 4... chunks, so it
+  costs a handful of clock reads. Without the timing, nine callers each running 300 outer loops of 3
+  passes with an inner loop of 20 one-line passes (2672) published thousands of tiny loops: 0.22-0.26 G
+  against 0.15 G with it. The publisher takes the job off the list once no chunk is left and waits
+  for its helpers; helpers never wait on what they help (a thread waits only on jobs it started, and
+  those started after any job it is helping), so nests of any depth end.
+- **A caller waiting for its job's threads helps only the jobs nested in it** (`vu_par_pick(root)`):
+  its outer loop's tail still gets the caller's thread, as in the nested change, but a task's loop
+  never waits on another task's loop. Not where a panic would jump back past the wait (`vu_ap_jmp`,
+  `vu_lib_jmp`), and not in unordered loops' or fork-join jobs (their callers wait as before).
+- `vu_par_go` is broadcast only when a pool thread is waiting on it, and `vu_par_done` at a nested
+  job's start only when a caller is waiting there to help.
+
+Unchanged: chunk boundaries (an unordered loop's chunks are still 4096 passes, and its sums' bits the
+same), panic, `exit` and `eprint` in chunks (vu_ap_*), VU_TRACE backtraces through stolen halves and
+nested chunks (checked by hand on 2670's --debug build), fork (the child runs loops in order), the
+OpenMP build.
+
+Measured on the Apple M1 Max (10 cores) against 50889eb2 (split and nested, one job at a time), the
+machine mostly quiet (load average 3 to 14 from other sessions); median of 5 interleaved runs, wall /
+user+sys CPU / instructions, every output's md5 the same:
+
+| run | before | after |
+|---|---|---|
+| par_tasks 2 1500 | 0.56 s / 0.88 s / 3.955 G | 0.10 s / 0.95 s / 3.957 G |
+| par_tasks 4 1500 | 1.19 s / 2.97 s / 13.146 G | 0.33 s / 3.19 s / 13.152 G |
+| par_tasks 4 1500 3 | 1.57 s / 9.42 s / 39.420 G | 0.99 s / 9.60 s / 39.424 G |
+| par_tasks 1 3000 | 0.13 s / 1.27 s / 5.268 G | 0.13 s / 1.27 s / 5.268 G |
+| par_nested 2 / 3 / 4 (4000 x 100000) | 0.20 / 0.30 / 0.41 s | 0.21 / 0.31 / 0.41 s |
+| par_skew cluster 2000 1000000 | 0.63 s / 15.966 G | 0.63 s / 15.965 G |
+| par_skew tri 3000 2000 | 1.30 s / 36.045 G | 1.31 s / 36.047 G |
+| par_skew fine 200000 2000 | 0.21 s / 7.007 G | 0.21 s / 7.045 G |
+
+`fine` is +0.5% instructions (7 interleaved runs each: 6.99-7.01 against 7.00-7.05 G), its wall time
+the same; not tracked down (a free thread now also scans a job's slots under the mutex when it picks
+one). Instructions of the examples, median of 5, twice: binarytrees 1.518 / 1.518 G, nbody 0.873 /
+0.873, fannkuch 1.335 / 1.335, mandelbrot 2000 0.825 / 0.825-0.826, spectralnorm 1500 0.706 / 0.706.
+Small loops against the pool-share branch alone (conc, no slots and no nesting): 2,000 loops of
+1,000 passes in a row (1028) 0.482 G before, 0.158 G conc, 0.326 G after (the slots' bookkeeping on
+a loop of a few microseconds; still a third under before); 2604 0.055 / 0.160 / 0.171 G; 2672 0.052 /
+0.110 / 0.149 G (wall at most 0.02 s each). Before, those loops ran on their own threads whenever
+another one had the pool.
+
+A limit of the timing: an inner loop whose first chunks are cheap and whose heavy passes come only in
+its last few chunks may never be shared (the retimes come at chunks 1, 3, 7, 15...). As with the
+split's cheap-then-heavy cluster, kept.
+
+Attack rounds:
+1. 2670 (three tasks and main; in task 0's loop the 8 heavy passes in one chunk are split, each runs
+   a nested loop, and one nested pass panics: that panic, exit 101), 2671 (`exit(0)` in chunks of two
+   tasks' loops at once beside main's: exit 0), 2672 (above), 2673 (four tasks and main, par loops
+   nested six deep), 2674 (main's outer loop of 2 nested passes while three tasks run long split
+   loops: main helps only its own). My first 2670 and 2671 overflowed an Int in main's sum (test
+   mistakes). Found: 2606 (from the pool-share branch) printed `3 3 3 -1` once under ThreadSanitizer
+   at 64 threads: four tasks each sent two messages to one channel, and two tasks' pairs interleaved;
+   the test's mistake, not the pool's (now one message each). The cost of tiny loops (2604, 2672)
+   above, fixed by the one-pass rule and the timing.
+2. Every nested test (2620-2633, 2670-2674) built with VU_NEST_WAKE=0, so every inner loop is shared
+   as soon as a thread is idle (the old rule, the path the timing now mostly skips), at 2, 3, 10 and
+   64 threads and under ThreadSanitizer at 3, 4 and 16; 2670-2674 and 2600-2610, 2621-2630, 2641, 2650
+   8 rounds each at 2, 3, 4, 7, 10, 16 and 33 threads (on the final runtime). Nothing found.
+
+Every test of the three changes (2600-2611, 2620-2633, 2640-2652) and 2670-2674 ran in a release and a
+ThreadSanitizer build (`CC=clang ./vu build --tsan`) at VU_THREADS and OMP_NUM_THREADS 1, 2, 3, 10 and
+64: exit code and output as expected, no reports (2609, 2632 and 1183, stack overflows, in release
+builds only: TSan on macOS never ends on them, as before). tests/run_quick.sh par task chan _fj_
+autopar parmap unordered parred: 306 passed, 0 failed; tests/run_lib.sh: 16 passed; tests/run_mt.sh:
+108 passed, 1 failed (754_http_ssrf: clang can't find openssl/ssl.h for its TSan build here, the same
+with 50889eb2's compiler); tests/try.sh on
+2673, 2674 and 2641 (sanitizers clean, the C audited); the pool's C (`-DVU_PAR`, no OpenMP, release
+and VU_TRACE) with gcc-14 -Wall -Wextra: no warnings from it. Not checked: the full gate (not run for
+this batch), Linux, arm64 and OpenMP builds, and the exported-function half of `vu_par_mine` (as
+before).

@@ -1,0 +1,62 @@
+# attack: consts with generic structs, recursive enums, a struct whose left-out default names a list const, JSON of consts, consts inside an interface implementation, nested closures and a par loop
+# expect: output 0rex1fido leaf7 5 2 x 6 fido {"tags":["a","b"],"n":5}{"Node":{"kids":[{"Leaf":{"v":1}},{"Node":{"kids":[{"Leaf":{"v":2}},{"Leaf":{"v":3}}]}}]}} 140 REX 13 -9223372036854775807 fido 1990 3
+type Opts:
+  tags: [Str] = LETTERS
+  n: Int = 2
+
+type Pair[A, B]:
+  a: A
+  b: B
+
+type Tree:
+  Leaf(v: Int)
+  Node(kids: [Tree])
+
+interface Named:
+  fn name(x: Self) -> Str
+
+type Dog:
+  id: Int
+
+impl Named for Dog:
+  fn name(d: Dog) -> Str:
+    return WORDS[d.id]
+
+const LETTERS: [Str] = ["a", "b"]
+const WORDS: [Str] = ["rex", "fido"]
+const CONF = Opts(n: 5)
+const PAIR: Pair[Int, Str] = Pair(a: 1, b: "x")
+const TREE = Node(kids: [Leaf(v: 1), Node(kids: [Leaf(v: 2), Leaf(v: 3)])])
+const ONE: Tree = Leaf(v: 7)
+const DENSE = {1: 10, 2: 20, 3: 30}
+const BIG = [1000000000000, -9223372036854775807, 0]
+
+fn sum(t: Tree) -> Int:
+  match t:
+    Leaf(v): return v
+    Node(kids):
+      var s = 0
+      for k in kids: s += sum(k)
+      return s
+
+fn mk() -> fn(Int) -> Int:
+  return own fn(x: Int) => (fn(y: Int) => y + DENSE[1])(x) + WORDS.len
+
+fn main():
+  var s = ""
+  for i in 0..WORDS.len: s += "{i}{WORDS[i]}"
+  match ONE:
+    Leaf(v): s += " leaf{v}"
+    _: s += " other"
+  let d = Dog(id: 1)
+  let t = to_json(CONF) + to_json(TREE)
+  var dk = 0
+  for k, v in DENSE: dk += k * v
+  let up = WORDS[0].upper()
+  var out = [0] * 100
+  par for i in 0..100:
+    let f = fn(j: Int) => DENSE[1 + j % 3]
+    out[i] = f(i)
+  var total = 0
+  for o in out: total += o
+  print("{s} {CONF.n} {CONF.tags.len} {PAIR.b} {sum(TREE)} {name(d)} {t} {dk} {up} {mk()(1)} {BIG[1]} {sorted(WORDS)[0]} {total} {DENSE.len if DENSE.len > 2 else 0}")

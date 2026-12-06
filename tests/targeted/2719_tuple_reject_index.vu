@@ -1,0 +1,5 @@
+# attack: an element written with a leading zero (t.01) isn't an element
+# expect: reject a tuple's elements are t.0, t.1, ...: '01' isn't one
+fn main():
+  let t = (1, 2)
+  print("{t.01}")

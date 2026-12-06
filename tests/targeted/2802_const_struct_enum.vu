@@ -1,0 +1,44 @@
+# attack: struct and enum consts, nested (a struct holding a list and a map, a list of variants, an optional field, a defaulted field left out), read through fields, match and read-only parameters
+# expect: output 640 480 dark 3 15.75 none 2 7 rgb 9
+type Size:
+  w, h: Int
+
+type Theme:
+  name: Str
+  size: Size
+  colors: [Str]
+  weights: {Str: Int}
+  accent: Str? = nil
+  depth: Int = 9
+
+type Shape:
+  Circle(r: Float)
+  Rect(w: Float, h: Float)
+  Dot
+
+const DEFAULT = Theme(name: "dark", size: Size(w: 640, h: 480), colors: ["red", "green", "blue"], weights: {"bold": 7, "thin": 1})
+const SHAPES = [Circle(r: 1.5), Rect(w: 2.0, h: 3.0), Dot]
+const ONE: Shape = Rect(w: 1.0, h: 1.0)
+
+fn area(s: Shape) -> Float:
+  match s:
+    Circle(r): return 3.0 * r * r
+    Rect(w, h): return w * h
+    Dot: return 0.0
+
+fn describe(t: Theme) -> Str:
+  var s = ""
+  for c in t.colors: s += c[0..1]
+  return s
+
+fn main():
+  var a = 0.0
+  for s in SHAPES: a += area(s)
+  a += area(ONE) * 0.0
+  let acc = DEFAULT.accent else "none"
+  var dots = 0
+  for s in SHAPES:
+    match s:
+      Dot: dots += 2
+      _: dots += 0
+  print("{DEFAULT.size.w} {DEFAULT.size.h} {DEFAULT.name} {DEFAULT.colors.len} {a + 3.0} {acc} {dots} {DEFAULT.weights["bold"]} {describe(DEFAULT)} {DEFAULT.depth}")

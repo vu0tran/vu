@@ -1,0 +1,37 @@
+# attack: map loops (for k, v and for k, var v) beside list ones: a map of lists walked with for i, x over each value, a list of maps, a map built from for i, w (keys the index) and copied back by for k, v, the same names reused by sibling loops of both kinds (with an earlier let of the element's name)
+# expect: output a01 a12 b03  | 1,12,3, | 0x11y21z3 | 99 | 0p2q4r | 8
+fn main():
+  var out: [Str] = []
+  var m: {Str: [Int]} = {}
+  m["a"] = [1, 2]
+  m["b"] = [3]
+  var s = ""
+  for k, v in m:
+    for i, x in v: s += "{k}{i}{x} "
+  out.push(s)
+  for k, var v in m:
+    for i, var x in v: x += i * 10
+  var s2 = ""
+  for k, v in m:
+    for i, x in v: s2 += "{x},"
+  out.push(s2)
+  let ms = [{"x": 1}, {"y": 2, "z": 3}]
+  var s3 = ""
+  for i, mp in ms:
+    for k, v in mp: s3 += "{i}{k}{v}"
+  out.push(s3)
+  if true:
+    let v = 99
+    out.push("{v}")
+  var byi: {Int: Str} = {}
+  for i, w in ["p", "q", "r"]: byi[i * 2] = w
+  var cp: {Int: Str} = {}
+  for k, v in byi: cp[k] = v
+  var s4 = ""
+  for k, v in cp: s4 += "{k}{v}"
+  out.push(s4)
+  let v = [7, 8]
+  var s5 = 0
+  for k, x in v: s5 += k * x
+  out.push("{s5}")
+  print(" | ".join(out))

@@ -1,0 +1,8 @@
+# attack: a raw string joined with text built at run time is still built at run time: a const parameter refuses it
+# expect: reject const
+fn run_sql(const sql: Str) -> Str:
+  return sql
+
+fn main():
+  let id = "7"
+  print(run_sql(r"select \x where id = " + id))

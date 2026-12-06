@@ -1,0 +1,11 @@
+# attack: x?.m(...) with a method that changes x binds x for writing, as if var does: reading x in the arguments is rejected
+# expect: reject has exclusive access
+type Q:
+  n: Int
+
+fn add(var q: Q, x: Int):
+  q.n += x
+
+fn main():
+  var q: Q? = Q(1)
+  q?.add(q?.n else 0)

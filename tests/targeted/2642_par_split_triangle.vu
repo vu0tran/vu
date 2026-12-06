@@ -1,0 +1,30 @@
+# attack: triangular par loops (pass i costs i, then n-1-i): the last chunks, the heaviest, are split while they run; both loops' results and pass counts
+# expect: output 532827026 164305097 4000
+fn spin(k: Int, seed: Int) -> Int:
+  var x = seed
+  for _ in 0..k:
+    x = (x *% 6364136223846793005 +% 1442695040888963407) >>> 1
+  return x
+
+fn hsh(xs: [Int]) -> Int:
+  var h = 0
+  for v in xs: h = (h * 31 + v % 1000003) % 1000000007
+  return h
+
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for v in xs: s += v
+  return s
+
+fn main():
+  let n = 2000
+  var a = [0] * n
+  var b = [0] * n
+  var runs = [0] * n
+  par for i in 0..n:
+    a[i] = spin(i * 20, i)
+    runs[i] += 1
+  par for i in 0..n:
+    b[i] = spin((n - 1 - i) * 20, i + 7)
+    runs[i] += 1
+  print("{hsh(a)} {hsh(b)} {total(runs)}")

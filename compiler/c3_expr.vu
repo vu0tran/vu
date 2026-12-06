@@ -25,7 +25,7 @@ fn place(var g: G, e: Node) -> Place:
   return p
 
 fn place_at(var g: G, e: Node) -> Place:
-  if e.k == "try" and e.id in g.hoisted:
+  if (e.k == "try" or e.k == "compr") and e.id in g.hoisted:
     let hv = lookup(g, g.hoisted[e.id])
     return Place(true, hv, var_lv(g, hv), g.vars[hv].ty + "", true, false)
   if e.k == "name":
@@ -226,7 +226,9 @@ fn probe_type(var g: G, e: Node) -> Str:
   let snap = snapshot(g)
   let seed = g.str_seed + ""   # (a probe's code is thrown away: it mustn't take the spare)
   g.str_seed = ""
+  g.probing += 1
   let r = gen(&g, e, "")
+  g.probing -= 1
   g.str_seed = seed
   restore(&g, snap)
   return r.ty
@@ -313,6 +315,13 @@ fn static_type_uncached(var g: G, e: Node) -> Str:
       if rt == "Float" or rt == "Byte": return rt
       return "Int"
     return static_type(&g, e.kids[0])
+  if k == "field" and e.op == "?." and oc_chain(&g, e):
+    let ot = static_type(&g, e.kids[0].kids[0])
+    if ot == "" or tkind(g, ot) != "opt": return ""
+    let ib = inner_of(ot)
+    if (tkind(g, ib) == "list" or tkind(g, ib) == "map" or ib == "Str") and e.name == "len": return "Int?"
+    if tkind(g, ib) != "struct" or struct_field(g, ib, e.name) == "": return ""
+    return oc_result(g, struct_field(g, ib, e.name))
   if k == "field":
     let bt = static_type(&g, e.kids[0])
     if bt == "": return ""
@@ -376,6 +385,9 @@ fn gen(var g: G, e: Node, expect: Str) -> GR:
   # parallel map's chunks, whose copy of the call has the same node: the slot isn't in scope there,
   # and the chunks run at once, so the call is made as written)
   if e.k == "call" and g.ph_at.len > 0 and e.id in g.ph_at and not g.par_on: return ph_gen(&g, e, expect)
+  # (x?.name and x?.m(...) of an optional: optional chaining, oc_gen)
+  if e.k == "field" and e.op == "?." and oc_chain(&g, e): return oc_gen(&g, e, e.kids[0].kids[0], false)
+  if e.k == "call" and e.kids[0].k == "field" and e.kids[0].op == "?." and oc_chain(&g, e.kids[0]): return oc_gen(&g, e, e.kids[0].kids[0].kids[0], true)
   let p = place(&g, e)
   if p.ok:
     read_check(g, p, e.line)
@@ -409,7 +421,17 @@ fn gen_kind(var g: G, e: Node, expect: Str) -> CT:
   if k == "slice": return g_slice(&g, e)
   if k == "list": return g_list(&g, e, expect)
   if k == "map": return g_map(&g, e, expect)
+  if k == "try" and e.op == "?." and not throwing_call(&g, e.kids[0]):
+    # (x of x?.name, probed alone, as by method_call: the optional)
+    let r = gen(&g, e.kids[0], "")
+    return CT(r.code, r.ty)
   if k == "try": return die_ct(g, e.line, "'?' must be applied to a whole value on its own: let v = f(x)?, x = f(x)?, return f(x)?, or f(x)? on its own line")
+  if k == "compr" and g.probing > 0:
+    let snap = snapshot(g)
+    let ct_ = compr_type(&g, compr_loop(e.kids[1]))
+    restore(&g, snap)
+    return CT("0", ct_)
+  if k == "compr": return die_ct(g, e.line, "a comprehension can't be used here (its loop runs just before the statement holding it: not in an elif condition, a constant or a default value); compute it on a line of its own first: let ys = [...]")
   if k == "orelse": return g_orelse(&g, e, expect)
   if k == "ifx": return g_ifx(&g, e, expect)
   if k == "call":
@@ -514,7 +536,7 @@ fn wrap(var g: G, pre: [Str], expr: Str, post: [Str], ret: Str) -> CT:
 
 # True if evaluating e could change state (calls, moves), so evaluation order matters.
 fn effects(var g: G, e: Node) -> Bool:
-  if e.k == "try" and e.id in g.hoisted: return false   # already evaluated, into its hidden variable
+  if (e.k == "try" or e.k == "compr") and e.id in g.hoisted: return false   # already evaluated, into its hidden variable
   if e.id in g.ecache: return g.ecache[e.id]
   let r = effects_uncached(&g, e)
   g.ecache[e.id] = r
@@ -1740,7 +1762,8 @@ fn g_orelse(var g: G, e: Node, expect: Str) -> CT:
     if t == "~void":
       return CT("({{ " + ct(g, rt) + " " + rv + " = " + cr.code + "; if (" + rv + ".bad) {{ " + drop_err(g, rt, rv) + " " + dstmt + " }} }})", "~void")
     return CT("({{ " + ct(g, rt) + " " + rv + " = " + cr.code + "; if (" + rv + ".bad) {{ " + drop_err(g, rt, rv) + " " + dstmt + " }} " + rv + ".val; }})", t)
-  if expect == "" and d.k == "call" and probe_type(&g, d) == "~void":
+  # (not probed when it builds a generic struct or variant, a tuple too: its types may come from t)
+  if expect == "" and d.k == "call" and not (d.kids[0].k == "name" and (d.kids[0].name in g.gtype_nodes or d.kids[0].name in g.variants)) and probe_type(&g, d) == "~void":
     # call() else log(...): a statement; on failure the other call runs, on success the value is freed
     let dr = gen(&g, d, "")
     let now0 = snapshot(g)
@@ -1837,6 +1860,19 @@ fn method_call(var g: G, e: Node) -> Node?:
     a0.kids.push(copy_node(f.kids[0]))
   c.kids.push(a0)
   for i in 1..e.kids.len: c.kids.push(copy_node(e.kids[i]))
+  # (named arguments and defaults, as np_items fills calls by name)
+  if target in g.psigs:
+    if g.psigs[target].kids.len > 0:
+      let p0 = g.psigs[target].kids[0].name
+      for i in 1..e.kids.len:
+        if e.kids[i].flag and e.kids[i].name == p0: err(g, e.kids[i].line, "'" + p0 + "' is the value x." + disp(f.name) + "() is called on (x), so it can't be named too")
+    var nid = g.np_nid
+    var line = 0
+    let msg = np_fill(&c, g.psigs[target], disp(target) + "()", &nid, &line)
+    g.np_nid = nid
+    if msg != "": err(g, line, msg)
+    for a in c.kids:
+      if a.op == "default": default_unhidden(g, a.kids[0], "parameter '" + a.name2 + "'", disp(target) + "()", e.line)
   return c
 
 fn g_call(var g: G, e: Node, expect: Str) -> CT:
@@ -1964,7 +2000,7 @@ fn iface_call(var g: G, e: Node, allow_throw: Bool) -> CT:
   let fails = g.ifns[n].fails
   var params = copy_params(g.ifns[n].params)
   let d = disp(ifn_bare(n))
-  if any_named(e): err(g, e.line, "named arguments are only used when creating a struct")
+  if any_named(e): err(g, e.line, d + "() can't take named arguments here")
   let na = nargs_of(e)
   if na != params.len:
     var pl: [Str] = []
@@ -2105,7 +2141,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   var caps: [Int] = []
   for nm in sorted(names):
     let ov = lookup(g, nm)
-    if ov >= 0: caps.push(ov)
+    if ov >= 0 and g.vars[ov].kind != "const": caps.push(ov)
   # generate the body as a function of its own
   var s_lines: [Str] = []
   swap(&s_lines, &g.lines)
@@ -2136,6 +2172,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   let s_ffi = g.ffi_ck
   g.ffi_ck = 0
   push_scope(&g, false)
+  declare_consts(&g, e.kids[1])
   for i in 0..caps.len:
     let cname = g.vars[caps[i]].name + ""
     let cty = g.vars[caps[i]].ty + ""
@@ -2355,7 +2392,7 @@ fn lam_inline(g: G, e: Node) -> Int:
     let pk = ln.kids[0].kids[i]
     if pk.flag or pk.flag2 or lookup(g, pk.name) >= 0: return -1
     let a = e.kids[i + 1]
-    if a.flag or a.kids.len != 1: return -1
+    if a.flag or a.ival > 0 or a.kids.len != 1: return -1   # (named out of order: call_args keeps the written order)
     let t = g.lam_ptys[num][i]
     if not (t == "Int" or t == "Float" or t == "Bool" or vf_plain(g, t)): return -1
   for i in 0..np:
@@ -2416,7 +2453,7 @@ fn call_value(var g: G, e: Node, allow_throw: Bool) -> CT:
   if ft.fails:
     if not allow_throw: err(g, e.line, what + " can fail, so handle its error: (...)? passes it on, (...) else <default> replaces it, or match with ok(v) and err(e) arms")
     rt = reg(&g, "!" + ft.ret)
-  if any_named(e): err(g, e.line, "named arguments are only used when creating a struct")
+  if any_named(e): err(g, e.line, what + " is a function value, whose arguments are given by position: parameter names and defaults belong to a function's declaration (call the function by its name to use them)")
   let n = nargs_of(e)
   if n != ft.params.len: err(g, e.line, what + " takes {ft.params.len} argument(s) but got {n}")
   var params: [Param] = []
@@ -2476,6 +2513,14 @@ fn idiom_hint(kind: Str, m: Str) -> Str:
     if m == "set" or m == "insert" or m == "put": return ": use m[key] = value"
     if m == "size" or m == "length" or m == "len": return ": use m.len"
   return ""
+
+# A default copied in where it's used (a parameter's or a field's) names constants and types where it
+# was written: a local of the same name in scope here would take its place.
+fn default_unhidden(g: G, d: Node, what: Str, owner: Str, line: Int):
+  var used: [Str] = []
+  default_names(d, &used)
+  for u in used:
+    if lookup(g, u) >= 0: err(g, line, default_hidden_msg(u, what, owner))
 
 fn construct(var g: G, e: Node, name: Str) -> CT:
   var fields: [Fld] = []
@@ -2563,6 +2608,7 @@ fn field_inits(var g: G, e: Node, name: Str, fields: [Fld]) -> Inits:
     else:
       let dk = name + "." + fname
       let d = copy_node(g.fdefs[dk])
+      default_unhidden(g, d, "field '" + fname + "'", disp(name), e.line)
       c = value(&g, d, ftypes[fname])
     var code = c.code + ""
     if hoist:
@@ -2578,3 +2624,178 @@ fn field_inits(var g: G, e: Node, name: Str, fields: [Fld]) -> Inits:
         code = n32_store(&g, dn, code, w)
     res.inits.push("." + cf(fname) + " = " + code)
   return res
+
+# ---- optional chaining: x?.name, x?.m(args)
+# The parser reads x?.name as a field (op "?.") of a try (op "?."), the shape f()?.name had before ?. was
+# a token. After a call that can fail it still means that (the error passed on, then the field: the try
+# is hoisted like any ?); after anything else it's optional chaining: x is a T?, and x?.name is the
+# field's value as an optional (a field that is itself optional isn't wrapped again), nil when x is.
+fn oc_chain(var g: G, f: Node) -> Bool:
+  return f.k == "field" and f.op == "?." and f.kids.len == 1 and f.kids[0].k == "try" and f.kids[0].kids.len == 1 and not throwing_call(&g, f.kids[0].kids[0])
+
+fn oc_result(g: G, ft: Str) -> Str:
+  if ft == "~void" or tkind(g, ft) == "opt": return ft
+  return ft + "?"
+
+# How an optional's field is handed on: copied (plain data, an optional of plain data, a Str or Str?), or
+# else a read-only view into the value (what a field read gives: x?.items, a [T]?, points at the list).
+fn oc_copied(g: G, ft: Str) -> Bool:
+  return is_copy(g, ft) or opt_inline(g, ft) or ft == "Str" or ft == "Str?"
+
+# x as written, for messages: p.q in p.q?.n
+fn oc_desc(e: Node) -> Str:
+  if e.k == "name": return e.name + ""
+  if e.k == "field" and e.kids.len == 1:
+    if e.op == "?." and e.kids[0].k == "try" and e.kids[0].kids.len == 1: return oc_desc(e.kids[0].kids[0]) + "?." + e.name
+    return oc_desc(e.kids[0]) + "." + e.name
+  if e.k == "call" and e.kids.len > 0: return oc_desc(e.kids[0]) + "(...)"
+  return "the value"
+
+# e: x?.name (call false) or x?.m(args) (call true), x the optional. The value is made in a temporary,
+# nil to start with; when x isn't nil, x's value is bound (read-only, as if v = x: binds it, under a name
+# no program can write) and the field read or the method called through it:
+#   T? r = nil; if (x) {{ T *b = x; r = b.name; }}
+# A field that isn't copied (oc_copied) gives a view: a place in x's variable, pointing into it.
+fn oc_gen(var g: G, e: Node, x: Node, call: Bool) -> GR:
+  let line = e.line
+  var fname = e.name + ""
+  if call: fname = e.kids[0].name + ""
+  let r = gen(&g, x, "")
+  let t = r.ty
+  if tkind(g, t) == "res" or t == "~void":
+    err(g, line, "'?.' reads a field of an optional value; this call's value isn't one")
+  if tkind(g, t) != "opt":
+    err(g, line, "'" + oc_desc(x) + "' is a " + tn(t) + ", not an optional, so '?.' has nothing to skip; use '." + fname + "'")
+  let bt = inner_of(t)
+  let inl = opt_inline(g, t)
+  # (a method that changes its receiver, x?.push(v), x?.grow() with a var first parameter: x is bound
+  # for writing, as if var v = x: binds it)
+  var mut = false
+  if call:
+    let bk = tkind(g, bt)
+    if bk == "list" or bk == "map" or bt == "Str": mut = ap_mutating(fname)
+    else:
+      let target = method_fn(g, bt, e.kids[0])
+      if target in g.fns and g.fns[target].params.len > 0: mut = g.fns[target].params[0].is_var
+      elif target in g.gfn_nodes and g.gfn_nodes[target].kids[0].kids.len > 0: mut = g.gfn_nodes[target].kids[0].kids[0].flag
+  if mut and r.p.ok: write_check(&g, r.p, line, false)
+  # (all of it is one C expression, ({ ... }), so it runs where the value is read: in a while
+  # condition on every pass, on the right of and/or only when that side is)
+  var outer: [Str] = []
+  swap(&outer, &g.lines)
+  let sind = g.ind
+  g.ind = 0
+  var subj = ""
+  var owned = ""
+  if not r.p.ok:
+    let cname = tmp(&g)
+    emit(&g, ct(g, t) + " " + cname + " = " + r.code + ";")
+    if not inl: owned = cname
+    subj = cname
+  else:
+    let sv = tmp(&g)
+    if inl:
+      emit(&g, ct(g, t) + " *" + sv + " = &" + r.p.code + ";")
+      subj = "(*" + sv + ")"
+    else:
+      emit(&g, ct(g, t) + " " + sv + " = " + r.p.code + ";")
+      subj = sv
+  var has = subj + ""
+  var ip = subj + ""
+  if inl:
+    has = subj + ".has"
+    ip = "&" + subj + ".v"
+  # (what's done when x isn't nil, made apart and put inside the if once the value's type is known)
+  let res = tmp(&g)
+  var head: [Str] = []
+  swap(&head, &g.lines)
+  let before = snapshot(g)
+  if r.p.ok:
+    var mode = "read"
+    if mut: mode = "lock"
+    g.vars[r.p.root].frozen.push(Frz(mode, line))
+  push_scope(&g, false)
+  var hname = oc_desc(x) + "?"
+  while lookup(g, hname) >= 0: hname += "?"
+  let vc = tmp(&g)
+  let hv = new_var(&g, hname, bt, vc, "ref", mut, true, line)
+  declare(&g, hv)
+  emit(&g, ct(g, bt) + " *" + vc + " = " + ip + ";")
+  var nm = synth_node(&g, "name", line)
+  nm.name = hname + ""
+  var fx = synth_node(&g, "field", line)
+  fx.name = fname + ""
+  fx.kids.push(nm)
+  var rt = ""
+  var code = ""
+  var view = false
+  if not call:
+    let fr = gen(&g, fx, "")
+    let ft = fr.ty
+    rt = oc_result(g, ft)
+    if fr.p.ok and not oc_copied(g, ft):
+      if owned != "": err(g, line, "can't take field '" + fname + "' out of a temporary " + tn(t) + "; store it in a variable first")
+      view = true
+      code = fr.code + ""
+      if tkind(g, ft) != "opt": code = "&(" + fr.code + ")"
+    elif ft == "Str?":
+      code = res + ""
+      emit(&g, "if (" + fr.code + ") " + res + " = " + coerce(g, "vu_str_copy(" + fr.code + ")", "Str", "Str?", line).code + ";")
+    elif ft == "Str" and fr.p.ok: code = coerce(g, "vu_str_copy(&(" + fr.code + "))", "Str", rt, line).code
+    else: code = coerce(g, fr.code, ft, rt, line).code
+  else:
+    var c = synth_node(&g, "call", line)
+    c.kids.push(fx)
+    for i in 1..e.kids.len: c.kids.push(copy_node(e.kids[i]))
+    if throwing_call(&g, c): err(g, line, "'?.' can't call " + fname + "(), which can fail: unwrap the optional first (if v = " + oc_desc(x) + ":) and handle the error there")
+    let cr = gen(&g, c, "")
+    rt = oc_result(g, cr.ty)
+    if rt == "~void": emit(&g, cr.code + ";")
+    else:
+      var cc = cr.code + ""
+      if cr.p.ok and not is_copy(g, cr.ty): cc = move_place(&g, cr.p, line)
+      code = coerce(g, cc, cr.ty, rt, line).code
+  if rt != "~void":
+    reg(&g, rt)
+    if code != res: emit(&g, res + " = " + code + ";")
+  let sc = g.scopes.pop()
+  emit_drops_scope(&g, sc)
+  var u = sc.unfreeze.len - 1
+  while u >= 0:
+    g.vars[sc.unfreeze[u]].frozen.pop()
+    u -= 1
+  if r.p.ok: g.vars[r.p.root].frozen.pop()
+  # (the call's arguments run only when x isn't nil: what they move is moved on that path only)
+  if call: merge(&g, [before, snapshot(g)])
+  var inner: [Str] = []
+  swap(&inner, &g.lines)
+  swap(&outer, &g.lines)
+  g.ind = sind
+  var parts: [Str] = []
+  for l in head: oc_part(&parts, l)
+  if rt != "~void": parts.push(res + " = " + coerce(g, "NULL", "~nil", rt, line).code + ";")
+  parts.push("if (" + has + ") {{")
+  for l in inner: oc_part(&parts, l)
+  parts.push("}}")
+  if owned != "": parts.push(drop_code(g, t, owned))
+  let body = join(parts, " ")
+  g.tcache[e.id] = rt + ""
+  if rt == "~void": return GR("({{ " + body + " }})", rt, no_place())
+  # (the value's variable is declared here, outside: a view points at it after the expression)
+  emit(&g, ct(g, rt) + " " + res + ";")
+  if view:
+    let pc = "(*({{ " + body + " &" + res + "; }}))"
+    return GR(pc, rt, Place(true, r.p.root, pc, rt, false, r.p.ro))
+  return GR("({{ " + body + " " + res + "; }})", rt, no_place())
+
+fn oc_part(var parts: [Str], l: Str):
+  let s = l.strip()
+  if s != "" and not s.startswith("#line"): parts.push(s)
+
+# What x?.name gives is read-only (a copy, or a view): changing something reached through it is an error.
+fn oc_change(g: G, e: Node, line: Int):
+  var at = e.k == "field" and e.op == "?."
+  if (e.k == "field" or e.k == "index" or e.k == "try") and e.kids.len > 0 and not at:
+    oc_change(g, e.kids[0], line)
+    return
+  if at: err(g, line, "can't change a value read through '?.' (" + oc_desc(e) + "): unwrap the optional with 'if var v = ...:' and change it through v")

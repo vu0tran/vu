@@ -1,0 +1,7 @@
+# attack: the same named argument given twice
+# expect: reject argument 'b' of f() is given twice
+fn f(a: Int, b: Int = 1) -> Int:
+  return a + b
+
+fn main():
+  print("{f(1, b: 2, b: 3)}")

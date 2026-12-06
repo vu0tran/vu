@@ -1,0 +1,19 @@
+# attack: comprehensions inside closures (an expression body, and a nested function with a block) capturing outer variables, closures as comprehension elements called later, a known closure passed to a function from inside a comprehension, and a comprehension in a nested function
+# expect: output [0,5,10] 4 [10,11,12] [2,4,6] [9,16] 7
+fn apply(f: fn(Int) -> Int, x: Int) -> Int:
+  return f(x)
+
+fn main():
+  let k = 10
+  let f = fn(n: Int) => [i * n for i in 0..3]
+  let g = fn(n: Int) => [i + k for i in 0..n].len
+  fn h(n: Int) -> [Int]:
+    let base = [i + k for i in 0..n]
+    return base
+  let adders = [fn(x: Int) => x * 2 for _ in 0..3]
+  var got: [Int] = []
+  for i in 0..adders.len: got.push(adders[i](i + 1))
+  let sq = [apply(fn(x: Int) => x * x, v) for v in [3, 4]]
+  fn inner(n: Int) -> Int:
+    return [i for i in 0..n if i % 2 == 1].len
+  print(to_json(f(5)) + " {g(4)} " + to_json(h(3)) + " " + to_json(got) + " " + to_json(sq) + " {inner(14)}")

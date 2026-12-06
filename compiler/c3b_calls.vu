@@ -630,6 +630,7 @@ fn push(var g: G, e: Node) -> CT:
   if not p.ok:
     if computed_key(&g, e.kids[0].kids[0]):
       err(g, e.line, "to change a map value, put the key in a variable first: let k = ...; m[k].push(...)")
+    oc_change(g, e.kids[0].kids[0], e.line)
     err(g, e.line, "can only push to a list stored in a variable")
   if tkind(g, p.ty) != "list": err(g, e.line, tn(p.ty) + " has no .push")
   write_check(&g, p, e.line, false)
@@ -667,7 +668,7 @@ fn root_name_node(e: Node) -> Str:
 
 # Variables that evaluating e may change: arguments marked '&' and lists given .push(...) and similar.
 fn mutated_roots(var g: G, e: Node, var out: {Int: Bool}):
-  if e.k == "try" and e.id in g.hoisted: return   # moved before the statement: it has run already
+  if (e.k == "try" or e.k == "compr") and e.id in g.hoisted: return   # moved before the statement: it has run already
   var target = ""
   if e.k == "ref":
     target = root_name_node(e.kids[0])
@@ -796,7 +797,14 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
   var def_place: [Place] = []
   var def_line: [Int] = []
   var def_ty: [Str] = []
-  for j in 0..params.len:
+  for _ in 0..params.len: codes.push("")
+  # (arguments named out of order are evaluated in the order written: written_order)
+  let note0 = g.note + ""
+  for oj in written_order(e):
+    if oj == 0: continue
+    let j = oj - 1
+    g.note = note0 + ""
+    if e.kids[j + 1].op == "default": g.note = " (in the default of parameter '" + e.kids[j + 1].name2 + "')" + note0
     let pn = params[j].name
     let pt = params[j].ty
     let a = e.kids[j + 1].kids[0]
@@ -834,11 +842,10 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           elif tkind(g, pt) == "smap": c = "vu_smap_share(" + r.p.code + ")"   # another handle to the same SharedMap
           elif pt == "Str" and keep < 0: c = "vu_str_copy(&" + r.p.code + ")"
           else:
-            def_idx.push(codes.len)
+            def_idx.push(j)
             def_place.push(copy_place(r.p))
             def_line.push(a.line)
             def_ty.push(pt + "")
-            codes.push("")
             continue
         else:
           let co = coerce(g, r.code, r.ty, pt, a.line)
@@ -875,7 +882,7 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       let tb = tmp(&g)
       let th = tmp(&g)
       pre.push(ct(g, pt[1..pt.len - 1]) + " " + tb + "[{cnt}]; " + rs_call_code(&g, a, tb) + " " + ct(g, lt) + " " + th + " = {{ " + tb + ", {cnt}, {cnt} }};")
-      codes.push("&" + th)
+      codes[j] = "&" + th
       continue
     else:
       # (a call whose string result may be lent: its function's lending copy, vr_call_ok)
@@ -906,7 +913,7 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           if not is_copy(g, r.ty): post.push(drop_code(g, r.ty, tv0))
           if iface_inline(g, pt): pre.push(mg(g, pt) + " " + dvt + " = {{&" + vt_name(g, pt, r.ty) + "}}; *(" + ct(g, r.ty) + " *)(void *)&" + dvt + ".u = " + tv0 + ";")
           else: pre.push(mg(g, pt) + " " + dvt + " = {{(void *)&" + tv0 + ", &" + vt_name(g, pt, r.ty) + "}};")
-        codes.push("&" + dvt)
+        codes[j] = "&" + dvt
         continue
       if r.p.ok:
         if r.ty != pt and not lent: err(g, a.line, "expected " + tn(pt) + ", found " + tn(r.ty))
@@ -953,15 +960,16 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
             vr_js.push(j)
             vr_at.push(pre.len - 1)
           if not is_copy(g, pt) and not lent: post.push(drop_code(g, pt, tv))
-        if by_value(g, pt): codes.push(tv)
-        else: codes.push("&" + tv)
+        if by_value(g, pt): codes[j] = tv
+        else: codes[j] = "&" + tv
         continue
     if hoist:
       let tv = tmp(&g)
       pre.push(cty + " " + tv + " = " + c + ";")
       c = tv
     if j in nla: c = c + ", " + nl_wv(g, lookup(g, a.name))
-    codes.push(c)
+    codes[j] = c
+  g.note = note0
   for di in 0..def_idx.len:
     read_check(g, def_place[di], def_line[di])   # another argument may have moved it meanwhile
     var mc = move_place(&g, def_place[di], def_line[di])
@@ -2319,7 +2327,7 @@ fn json_code(var g: G) -> [Str]:
     let c = ct(g, t)
     protos.push("static void vu_jenc_" + m + "(vu_str *o, " + c + " const *v);")
     protos.push("static bool vu_jdec_" + m + "(vu_jp *j, " + c + " *out);")
-    if tkind(g, t) == "struct": protos.push(jfind("vu_jf_" + m, g.structs[t].fields))
+    if tkind(g, t) == "struct" and not is_tuple_name(t): protos.push(jfind("vu_jf_" + m, g.structs[t].fields))
     defs.push(jenc(g, t))
     defs.push(jdec(g, t))
   for t in chk:
@@ -2357,7 +2365,7 @@ fn jchk(g: G, t: Str) -> Str:
     return head + "if (!vu_jobj_begin(j)) return false; for (bool first = true;; first = false) {{ vu_str key = {{0}}; int k = vu_jobj_key(j, first, &key); if (k == 0) return true; if (k < 0) return false; if (!vu_jchk_" + mg(g, map_val(t)) + "(j)) {{ vu_jpath(j, key.len ? (const char *)key.data : NULL, key.len, 0); drop_Str(&key); return false; }} drop_Str(&key); }} }}"
   if k == "opt":
     return head + "if (vu_jnull(j)) return true; return vu_jchk_" + mg(g, inner_of(t)) + "(j); }}"
-  if k == "struct":
+  if k == "struct" and not is_tuple_name(t):
     return head + jdec_fields(g, t, g.structs[t].fields, "", "vu_jf_" + m, true) + " }}"
   var dr = ""
   if not is_copy(g, t): dr = drop_code(g, t, "v") + " "
@@ -2396,6 +2404,15 @@ fn jenc(g: G, t: Str) -> Str:
     return head + "if (!v->has) vu_jcat(o, \"null\", 4); else vu_jenc_" + mg(g, inner_of(t)) + "(o, &v->v); }}"
   if k == "opt":
     return head + "if (!*v) vu_jcat(o, \"null\", 4); else vu_jenc_" + mg(g, inner_of(t)) + "(o, *v); }}"
+  if k == "struct" and is_tuple_name(t):
+    # a tuple is an array: [a, b]
+    var parts: [Str] = []
+    let fs = g.structs[t].fields
+    for i in 0..fs.len:
+      var lit = ","
+      if i == 0: lit = "["
+      parts.push("vu_jcat(o, " + jlit(lit) + "); vu_jenc_" + mg(g, fs[i].ty) + "(o, &v->" + cf(fs[i].name) + ");")
+    return head + join(parts, " ") + " vu_jcat(o, \"]\", 1); }}"
   if k == "struct":
     return head + jenc_fields(g, t, g.structs[t].fields, "v->") + " }}"
   var cases: [Str] = []
@@ -2450,6 +2467,16 @@ fn jdec(g: G, t: Str) -> Str:
     let it = inner_of(t)
     if opt_inline(g, t): return head + "if (vu_jnull(j)) {{ *out = (" + c + "){{0}}; return true; }} " + ct(g, it) + " x = {{0}}; if (!vu_jdec_" + mg(g, it) + "(j, &x)) return false; *out = (" + c + "){{.v = x, .has = true}}; return true; }}"
     return head + "if (vu_jnull(j)) {{ *out = NULL; return true; }} " + ct(g, it) + " x = {{0}}; if (!vu_jdec_" + mg(g, it) + "(j, &x)) return false; *out = vu_box_" + box_name(g, it) + "(x); return true; }}"
+  if k == "struct" and is_tuple_name(t):
+    # an array of exactly as many elements as the tuple has
+    let fs = g.structs[t].fields
+    let want = cstr("expected an array of {fs.len} elements")
+    var body = c + " r = {{0}}; int k = 0; vu_jws(j); if (j->p >= j->end || *j->p != '[') return vu_jfail(j, " + want + "); if (!vu_jarr_begin(j)) return false; "
+    for i in 0..fs.len:
+      body += "k = vu_jarr_next(j, " + bool_c(i == 0) + "); if (k == 0) {{ vu_jfail(j, " + want + "); goto fail; }} if (k < 0) goto fail; if (!vu_jdec_" + mg(g, fs[i].ty) + "(j, &r." + cf(fs[i].name) + ")) {{ vu_jpath(j, NULL, 0, {i}); goto fail; }} "
+    body += "k = vu_jarr_next(j, false); if (k > 0) {{ vu_jfail(j, " + want + "); goto fail; }} if (k < 0) goto fail; *out = r; return true; fail: "
+    if not is_copy(g, t): body += drop_code(g, t, "r") + " "
+    return head + body + "return false; }}"
   if k == "struct":
     let fs = g.structs[t].fields
     return head + jdec_fields(g, t, fs, "*out = (T_" + t + "){{" + vlist_used(g, t, fs) + "}};", "vu_jf_" + m, false) + " }}"
@@ -2732,8 +2759,11 @@ fn jz(g: G, n: Node, safe: Bool, var st: Jz):
       if at != "" and tkind(g, at) == "map":
         et = "Str"
         vt = map_val(at)
-      jz_taint(&st, n.name, et)
-      if n.name2 != "": jz_taint(&st, n.name2, vt)
+      # (for i, x in xs: x is the element; a map's key is a Str of its own)
+      if n.name2 != "" and at != "" and tkind(g, at) == "list": jz_taint(&st, n.name2, et)
+      else:
+        jz_taint(&st, n.name, et)
+        if n.name2 != "": jz_taint(&st, n.name2, vt)
     jz_kids(g, n, true, &st)
     return
   if k == "if":
@@ -2951,6 +2981,7 @@ fn ginfer(var g: G, e: Node, n: Str, fields: [Fld], what: Str, expect: Str) -> S
       unify(g, syn, at, tps, &b)
   var targs: [Str] = []
   for tp in tps:
+    if not (tp in b) and is_digit(n[0]): err(g, e.line, "can't tell the type of element " + tp[1..tp.len] + " of this tuple from its value; give the tuple a type, like: let t: (Int?, [Str]) = (nil, [])")
     if not (tp in b): err(g, e.line, "can't tell what " + tp + " is in this " + what + "; the values don't say, so give it a type, like: let x: " + disp(n) + "[" + join(tps, ", ") + "] = ... (with real types)")
     targs.push(b[tp] + "")
   return instantiate_type(&g, n, targs, e.line)
