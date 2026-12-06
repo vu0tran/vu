@@ -3515,6 +3515,8 @@ type VScan:
   changed: {Str: Bool} # names assigned otherwise, passed with &, or stepped inside an inner loop
   accs: [VAcc]         # every assignment to a name
   refd: {Str: Bool}    # names passed with &
+  rowuse: {Str: Bool} = {}   # lists of lists (or of Str) a row of which is used other than as xs[r][...] or xs[r].len
+  inner: {Int: Int} = {}     # xs[r][i]'s node -> xs[r]'s node, for the rows list_key names
 
 type VAcc:
   id: Int
@@ -3597,6 +3599,10 @@ fn vscan(e: Node, lv: Str, depth: Int, var s: VScan):
   if k == "index" and e.kids.len == 2 and list_key(e.kids[0]) != "":
     let ln = list_key(e.kids[0])
     let ix = e.kids[1]
+    if ln.find("[") >= 0:
+      s.inner[e.id] = e.kids[0].id
+      vscan(e.kids[0].kids[1], lv, depth, &s)
+    elif e.kids[0].k == "name" and ln.find(".") < 0: s.rowuse[ln] = true
     var t = VSum(0, 0, "", 0, 0, lv != "")
     if lv != "": lv_sum(ix, lv, 1, &t)
     let m = mask_of(ix)
@@ -3611,6 +3617,8 @@ fn vscan(e: Node, lv: Str, depth: Int, var s: VScan):
   var d = depth
   if k == "range" or k == "while" or k == "each": d += 1
   if k == "each" and e.kids[0].k == "name":
+    # (for var r in rows changes rows' lengths: rows[k] isn't stable)
+    s.rowuse[e.kids[0].name] = true
     for i in 1..e.kids.len: vscan(e.kids[i], lv, d, &s)
     return
   if k == "name": s.other[e.name] = true
@@ -3626,7 +3634,47 @@ type VPlan:
 fn list_key(e: Node) -> Str:
   if e.k == "name": return e.name + ""
   if e.k == "field" and e.kids.len == 1 and e.kids[0].k == "name" and e.name != "len": return e.kids[0].name + "." + e.name
+  # a row of a list of lists (or of Str), by a name or a name plus or minus a literal: rows[r],
+  # rows[r + 1], rows[r - 1] (stable_list says whether the loop leaves it alone)
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name":
+    let ix = e.kids[1]
+    if ix.k == "name": return e.kids[0].name + "[" + ix.name + "]"
+    if ix.k == "bin" and (ix.op == "+" or ix.op == "-") and ix.kids.len == 2 and ix.kids[0].k == "name" and ix.kids[1].k == "int" and not ix.kids[1].big and ix.kids[1].ival <= VMAX_OFF:
+      return e.kids[0].name + "[" + ix.kids[0].name + ix.op + "{ix.kids[1].ival}]"
   return ""
+
+type RowKey:
+  ok: Bool
+  base, name: Str
+  off: Int
+
+# list_key's rows[r + c]: the list, the name and c ("" base for any other key).
+fn row_key(key: Str) -> RowKey:
+  let b = key.find("[")
+  if b < 0: return RowKey(false, "", "", 0)
+  let inner = key[b + 1..key.len - 1]
+  var i = 0
+  while i < inner.len and inner[i] != '+' and inner[i] != '-': i += 1
+  var off = 0
+  if i < inner.len:
+    off = int(inner[i + 1..inner.len]) else 0
+    if inner[i] == '-': off = 0 - off
+  return RowKey(true, key[0..b], inner[0..i], off)
+
+# The C of a row's index, given the C of its name.
+fn row_ix(rk: RowKey, cv: Str) -> Str:
+  if rk.off == 0: return cv
+  return "(" + cv + " + ({rk.off}))"
+
+# The C of a list_key's length: a row's is 0 when its index is out of range (so every check of an
+# index in it fails, and the loop runs its checked copy).
+fn list_len(g: G, key: Str) -> Str:
+  let rk = row_key(key)
+  if not rk.ok: return "(" + list_lv(g, key) + ").len"
+  let bl = var_lv(g, lookup(g, rk.base))
+  var cv = "C_" + rk.name
+  if lookup(g, rk.name) >= 0: cv = var_lv(g, lookup(g, rk.name))
+  return "(((__int128)" + cv + " + ({rk.off}) >= 0 && (__int128)" + cv + " + ({rk.off}) < (__int128)(" + bl + ").len) ? (" + bl + ").data[" + row_ix(rk, cv) + "].len : 0)"
 
 # The C of a list_key.
 fn list_lv(g: G, key: Str) -> Str:
@@ -3638,6 +3686,16 @@ fn list_lv(g: G, key: Str) -> Str:
 # p.xs: when p is a struct variable the loop names only as p.xs[...] and p.xs.len (any other use of p
 # is in s.other).
 fn stable_list(g: G, s: VScan, name: Str) -> Bool:
+  let rk = row_key(name)
+  if rk.ok:
+    # the list itself is left alone, no row of it is used as a whole (assigned, passed with &, looped
+    # over...), and the row's index doesn't change
+    if rk.base in s.other or rk.base in s.decl or rk.base in s.changed or rk.base in s.rowuse or rk.name in s.refd: return false
+    if steady_int(g, s, rk.name) == "": return false
+    let bv = lookup(g, rk.base)
+    if bv < 0 or tkind(g, g.vars[bv].ty) != "list" or has_frozen(g, bv, "part"): return false
+    let et = inner_of(g.vars[bv].ty)
+    return et == "Str" or (tkind(g, et) == "list" and et != "[Bool]")
   let d = name.find(".")
   if d >= 0:
     let base = name[0..d]
@@ -3667,16 +3725,22 @@ fn vhoist(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> 
     if x.kind == 2 or not stable_list(g, s, x.list): continue
     # (already unchecked in every copy: for x in xs's own index, each_as_range)
     if g.plain_idx.get(x.id, "") == "*": continue
-    let llv = list_lv(g, x.list)
+    # (a row by the counter changes every pass)
+    let rk = row_key(x.list)
+    if rk.ok and rk.name == n.name: continue
+    let llv = list_len(g, x.list)
+    if rk.ok: plan.ids[s.inner[x.id]] = "*"
     if x.kind == 1 or x.kind == 3:
       if x.kind == 1: plan.ids[x.id] = "{x.off}"
       else: plan.ids[x.id] = "*"   # (the index is computed as written; only its range check goes)
-      consts.push("{x.off} < (" + llv + ").len")
+      consts.push("{x.off} < " + llv)
       continue
     var sc = ""
     if x.name != "":
       let c = steady_int(g, s, x.name)
-      if c == "": continue
+      if c == "":
+        if rk.ok: plan.ids.remove(s.inner[x.id])
+        continue
       if x.sign > 0: sc = " + " + c
       else: sc = " - " + c
     let key = x.list + "|" + sc
@@ -3696,6 +3760,16 @@ fn vhoist(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> 
   var held: {Str: Bool} = {}
   for x in s.idx:
     if x.kind != 2 or not stable_list(g, s, x.list) or g.plain_idx.get(x.id, "") == "*": continue
+    let rk = row_key(x.list)
+    if rk.ok and rk.name == n.name: continue
+    # xs[k] where the loop doesn't change k: k in range once
+    if x.name != n.name and not (x.name in s.refd):
+      let kc = steady_int(g, s, x.name)
+      if kc != "":
+        plan.ids[x.id] = "*"
+        if rk.ok: plan.ids[s.inner[x.id]] = "*"
+        consts.push("(uint64_t)" + kc + " < (uint64_t)" + list_len(g, x.list))
+        continue
     if not (x.name in s.changed) or x.name in s.refd or x.name in s.decl or x.name == n.name or x.name in s.inc or x.name in s.dec: continue
     let v = lookup(g, x.name)
     if v < 0 or g.vars[v].ty != "Int" or (g.vars[v].kind != "local" and g.vars[v].kind != "param"): continue
@@ -3703,12 +3777,13 @@ fn vhoist(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> 
     for a in s.accs:
       if a.name == x.name and (a.op != "=" or a.rhs.k != "name" or a.rhs.name != n.name): only = false
     if not only: continue
-    let llv = list_lv(g, x.list)
+    let llv = list_len(g, x.list)
     plan.ids[x.id] = "*"
+    if rk.ok: plan.ids[s.inner[x.id]] = "*"
     let key = x.list + "|=" + x.name
     if not (key in held):
       held[key] = true
-      consts.push("(uint64_t)" + var_lv(g, v) + " < (uint64_t)(" + llv + ").len")
+      consts.push("(uint64_t)" + var_lv(g, v) + " < (uint64_t)" + llv)
     # (and the counter's range, as for xs[lv])
     let ck = x.list + "|"
     if not (ck in lo):
@@ -3725,7 +3800,7 @@ fn vhoist(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> 
     var last = "(__int128)" + tb + " - 1"
     if n.flag: last = "(__int128)" + tb
     if step != "1": last = "((__int128)" + ta + " + (" + last + " - " + ta + ") / " + step + " * " + step + ")"
-    conds.push("(__int128)" + ta + w2 + " + ({lo[key]}) >= 0 && " + last + w2 + " + ({hi[key]}) < (__int128)(" + lists[key] + ").len")
+    conds.push("(__int128)" + ta + w2 + " + ({lo[key]}) >= 0 && " + last + w2 + " + ({hi[key]}) < (__int128)" + lists[key])
   var empty = ta + " >= " + tb
   if n.flag: empty = ta + " > " + tb
   if conds.len > 0: plan.pre = "(" + empty + " || (" + join(conds, " && ") + "))"
@@ -3994,19 +4069,19 @@ fn while_hoist(var g: G, n: Node) -> VPlan:
   var lists: [Str] = []
   for x in s.idx:
     if not stable_list(g, s, x.list): continue
-    let lv = list_lv(g, x.list)
+    let lv = list_len(g, x.list)
     if x.kind == 1 or x.kind == 3:
       if x.kind == 1: plan.ids[x.id] = "{x.off}"
       else: plan.ids[x.id] = "*"
-      conds.push("{x.off} < (" + lv + ").len")
+      conds.push("{x.off} < " + lv)
     elif x.kind == 2 and a != "" and (x.name == a or x.name == b):
       plan.ids[x.id] = var_lv(g, lookup(g, x.name))
       lists.push(x.list + "")
   for name in dedup(lists):
-    let lv = list_lv(g, name)
+    let lv = list_len(g, name)
     let ca = var_lv(g, lookup(g, a))
     let cb = var_lv(g, lookup(g, b))
-    conds.push("(" + ca + " >= " + cb + " || (" + ca + " >= 0 && " + cb + " < (" + lv + ").len))")
+    conds.push("(" + ca + " >= " + cb + " || (" + ca + " >= 0 && " + cb + " < " + lv + "))")
   if conds.len > 0: plan.pre = join(dedup(conds), " && ")
   return plan
 
@@ -7518,8 +7593,7 @@ fn append_fused(var g: G, n: Node, target: Str) -> Bool:
         sl.push(r.code + ";")
       else:
         let fo = fmt_one(&g, x, part)
-        if fo.code == "%lld": sl.push("vu_str_cat_int(&" + target + ", " + fo.ty + ");")
-        else: sl.push("vu_str_catf(&" + target + ", " + cstr(fo.code) + ", " + fo.ty + ");")
+        sl.push(fmt_cat(target, fo.code, fo.ty))
     emit(&g, "{{ " + join(sl, " ") + " }}")
     return true
   return false

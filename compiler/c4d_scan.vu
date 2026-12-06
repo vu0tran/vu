@@ -532,7 +532,7 @@ fn step_hoist(g: G, n: Node, var plan: VPlan, var conds: [Str]) -> Bool:
     if x.off < kmins[x.list]: kmins[x.list] = x.off
   conds.push("(" + cv + " >= -((int64_t)1 << 60) && " + b.b + " <= ((int64_t)1 << 60))")
   for l in order:
-    conds.push("(" + cv + " >= {0 - kmins[l]} && " + b.b + " <= (" + list_lv(g, l) + ").len)")
+    conds.push("(" + cv + " >= {0 - kmins[l]} && " + b.b + " <= " + list_len(g, l) + ")")
   sh_sums(n.kids[0], ctr, &plan)
   for c in n.kids[1].kids:
     sh_sums(c, ctr, &plan)

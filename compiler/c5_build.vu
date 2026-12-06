@@ -280,7 +280,7 @@ fn etext(g: G, n: Str) -> Str:
       let fv = payload(g, n, k, "v") + cf(fs[i].name)
       let ft = fs[i].ty
       if ft == "Str": parts.push("vu_str_cat_bytes(&s, " + fv + ".data, " + fv + ".len);")
-      elif ft == "Int" or ft == "Byte": parts.push("{{ char b[32]; int m = snprintf(b, sizeof b, \"%lld\", (long long)" + fv + "); vu_str_cat_bytes(&s, (const uint8_t *)b, m); }}")
+      elif ft == "Int" or ft == "Byte": parts.push("vu_str_cat_int(&s, (long long)" + fv + ");")
       elif ft == "Float": parts.push("{{ char b[40]; const char *q = vu_shortest(" + fv + ", b); vu_str_cat_bytes(&s, (const uint8_t *)q, (int64_t)strlen(q)); }}")
       elif ft == "Bool": parts.push("vu_str_cat_bytes(&s, (const uint8_t *)(" + fv + " ? \"true\" : \"false\"), " + fv + " ? 4 : 5);")
       else: parts.push("vu_str_cat_bytes(&s, (const uint8_t *)\"...\", 3);")

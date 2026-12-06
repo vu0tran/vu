@@ -1,0 +1,13 @@
+# attack: a row by a name minus a literal at 0 (index -1), with an invariant plain index read in the same loop
+# expect: panic index -1 out of bounds for a list of length 2
+fn main():
+  var b: [[Int]] = [[1, 2], [3, 4]]
+  let xs = [5, 6, 7]
+  let k = 0
+  let p = 2
+  var s = 0
+  for j in 0..2:
+    s += xs[p]
+    print("{s}")
+    s += b[k - 1][j]
+  print("{s}")

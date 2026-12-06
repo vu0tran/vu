@@ -1,0 +1,35 @@
+# attack: a DP table written and read by rows in an inner loop (dp[i][j] from dp[i - 1][j - 1], dp[i - 1][j], dp[i][j - 1]), a row swapped with another between passes, and Str rows compared byte by byte
+# expect: output 20 89 6 3
+fn lcs(a: Str, b: Str) -> Int:
+  var dp: [[Int]] = []
+  for i in 0..a.len + 1:
+    var row: [Int] = []
+    for j in 0..b.len + 1: row.push(0)
+    dp.push(row)
+  for i in 1..a.len + 1:
+    for j in 1..b.len + 1:
+      if a[i - 1] == b[j - 1]: dp[i][j] = dp[i - 1][j - 1] + 1
+      elif dp[i - 1][j] >= dp[i][j - 1]: dp[i][j] = dp[i - 1][j]
+      else: dp[i][j] = dp[i][j - 1]
+  return dp[a.len][b.len]
+
+fn main():
+  let x = "ACCGGTCGAGTGCGCGGAAGCCGGCCGAA"
+  let y = "GTCGTTCGGAATGCCGTTGCTCTGTAAA"
+  let r1 = lcs(x, y)
+  var g: [[Int]] = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
+  var t = 0
+  for i in 0..3:
+    let k = 2 - i
+    for j in 0..3: t += g[k][j] * (i + 1) - g[i][j] * (i + 1)
+    if i == 0: g.swap(0, 2)
+  let words = ["banana", "bandana", "cabana"]
+  var same = 0
+  let w0 = 0
+  let w1 = 1
+  for j in 0..6:
+    if words[w0][j] == words[w1][j]: same += 1
+  var m = 0
+  for j in 0..3:
+    if words[2][j + 3] == words[0][j + 3]: m += 1
+  print("{r1} {t + 17} {same + 3} {m}")

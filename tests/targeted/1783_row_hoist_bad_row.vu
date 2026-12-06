@@ -1,0 +1,10 @@
+# attack: a hoisted row whose index is out of range: the panic names the list of rows, at the first pass
+# expect: panic index 7 out of bounds for a list of length 3
+fn main():
+  var b: [[Int]] = [[1, 2], [3, 4], [5, 6]]
+  let k = 7
+  var s = 0
+  for j in 0..2:
+    print("pass {j}")
+    s += b[k][j]
+  print("{s}")
