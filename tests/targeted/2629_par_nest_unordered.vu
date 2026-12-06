@@ -1,0 +1,22 @@
+# attack: an unordered Int sum in each pass of a nested par loop (inside par for, its chunks run in order on the thread running the pass, which may be a helper): the sums are exact
+# expect: output 7325226
+fn inner(i: Int, p: Int) -> Int:
+  var s = 0
+  unordered for k in 0..3000:
+    s += (k * i + p) % 7
+  return s
+
+fn row(p: Int, n: Int) -> Int:
+  var xs = [0] * n
+  par for i in 0..n:
+    xs[i] = inner(i, p)
+  var s = 0
+  for v in xs:
+    s += v
+  return s
+
+fn main():
+  var out = [0] * 3
+  par for p in 0..3:
+    out[p] = row(p, 300)
+  print("{out[0] + out[1] + out[2]}")

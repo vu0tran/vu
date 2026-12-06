@@ -1,0 +1,22 @@
+# attack: nested par loops: an outer par for of 3 passes (fewer than the pool's threads) whose body calls a function with its own par for of 20000 heavy passes; the inner loops' chunks go to the idle threads, and every element is the one the loops in order give
+# expect: output 10000526625 10000499968 9999473308 30000499901
+fn mix(i: Int, p: Int, kn: Int) -> Int:
+  var x = i * 7 + p
+  for k in 0..kn:
+    x = (x * 31 + k) % 1000003
+  return x
+
+fn row_sum(p: Int, n: Int, kn: Int) -> Int:
+  var xs = [0] * n
+  par for i in 0..n:
+    xs[i] = mix(i, p, kn)
+  var s = 0
+  for v in xs:
+    s += v
+  return s
+
+fn main():
+  var out = [0] * 3
+  par for p in 0..3:
+    out[p] = row_sum(p, 20000, 200)
+  print("{out[0]} {out[1]} {out[2]} {out[0] + out[1] + out[2]}")

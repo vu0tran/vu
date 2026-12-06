@@ -1,0 +1,25 @@
+# attack: an outer par for of 2000 passes, each running a short nested par for of 37 passes: while every thread has outer chunks the inner loops run in order; in the outer loop's tail, with threads idle, they are published, thousands of times, and each waits for its helpers
+# expect: output 37039875144
+fn mix(i: Int, p: Int, kn: Int) -> Int:
+  var x = i * 7 + p
+  for k in 0..kn:
+    x = (x * 31 + k) % 1000003
+  return x
+
+fn row_sum(p: Int, n: Int, kn: Int) -> Int:
+  var xs = [0] * n
+  par for i in 0..n:
+    xs[i] = mix(i, p, kn)
+  var s = 0
+  for v in xs:
+    s += v
+  return s
+
+fn main():
+  var out = [0] * 2000
+  par for p in 0..out.len:
+    out[p] = row_sum(p, 37, 20)
+  var s = 0
+  for v in out:
+    s += v
+  print("{s}")

@@ -1,0 +1,31 @@
+# Nested par loops: an outer `par for` of a few passes, each calling a function whose heavy `par for`
+# runs inside the outer loop's chunk. With fewer outer passes than threads, the inner loops' chunks
+# keep the other threads busy.
+# usage: par_nested [passes] [n] [iters]
+
+fn work(p: Int, i: Int, iters: Int) -> Float:
+  var x = float(i % 1000) * 0.001 + float(p)
+  var acc = 0.0
+  for k in 0..iters:
+    x = x * 0.999 + 0.5
+    acc += x / (1.0 + float(k & 7))
+  return acc
+
+fn pass_sum(p: Int, n: Int, iters: Int) -> Float:
+  var row = [0.0] * n
+  par for i in 0..n:
+    row[i] = work(p, i, iters)
+  var s = 0.0
+  for v in row: s += v
+  return s
+
+fn main():
+  let passes = arg(1, 3)
+  let n = arg(2, 4000)
+  let iters = arg(3, 20000)
+  var out = [0.0] * passes
+  par for p in 0..passes:
+    out[p] = pass_sum(p, n, iters)
+  var total = 0.0
+  for v in out: total += v
+  print("{total:.6}")
