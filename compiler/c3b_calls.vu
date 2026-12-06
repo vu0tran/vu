@@ -1006,6 +1006,8 @@ fn call_user(var g: G, e: Node, name: Str, allow_throw: Bool) -> CT:
   return call_user_or_spawn(&g, e, name, allow_throw, 0)
 
 fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_line: Int) -> CT:
+  # (main runs once, as the program starts: its last drops are the program's end, exit_drop)
+  if name == "main": err(g, e.line, "main can't be called: it runs once, when the program starts; move what it does into a function both can call")
   let params = copy_params(g.fns[name].params)
   var ret = g.fns[name].ret + ""
   if g.fns[name].fails:

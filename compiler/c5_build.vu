@@ -400,7 +400,9 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   let div = stmts(&g, node.kids[1])
   if not div:
     if ret != "~void": err(g, node.line, "function '" + disp(name) + "' must end with a return (it returns " + tn(ret) + ")")
+    g.main_exit = g.is_main
     emit_drops_from(&g, 0)
+    g.main_exit = false
     if g.is_main: emit(&g, "return 0;")
     elif g.fails: emit(&g, "return (" + ct(g, g.rett) + "){{0}};")
   g.src_line = 0

@@ -960,6 +960,21 @@ static void *vu_malloc(size_t n) { void *p = malloc(n); if (!p) vu_oom(); return
 #define VU_POISON(p, n) ((void)0)
 #define VU_UNPOISON(p, n) ((void)0)
 #endif
+/* The drops of main's locals that hold only memory, as main ends (exit_drop in the compiler): the
+   process exits next and its memory goes back with it, so they're skipped; kept in sanitizer and
+   --malloc builds (LeakSanitizer would report what they free). */
+#if defined(VU_MALLOC) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define VU_EXIT_FREES 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define VU_EXIT_FREES 1
+#endif
+#endif
+#ifdef VU_EXIT_FREES
+#define VU_EXIT_DROP(...) __VA_ARGS__
+#else
+#define VU_EXIT_DROP(...)
+#endif
 /* Each thread carves tree nodes from its own blocks and keeps its own free lists, so no locking is needed. */
 typedef struct {
     char *cur, *end;
