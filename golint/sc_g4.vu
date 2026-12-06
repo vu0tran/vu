@@ -465,9 +465,9 @@ type X:
   after: {Int: {Int: Bool}}   # (graph, block) -> the blocks reachable from its successors
   fgs: [Fg]
   fgi: {Int: Int}       # function node -> its graph
-  nblk: {Int: Int}      # node -> block
-  nsq: {Int: Int}       # node -> order
-  nfg: {Int: Int}       # node -> graph
+  nblk: [Int]           # node -> block (by node: every node the graphs hold is recorded, rec)
+  nsq: [Int]            # node -> order
+  nfg: [Int]            # node -> graph, -1 for a node in none (has_n)
   seq: Int
   dobj: [Int]
   dval: [Int]
@@ -504,7 +504,8 @@ fn new_x(g: tc.Prog, pi: Int, var w: vet.Walk, tests: [Bool]) -> X:
     for o in g.locals: locals[o] = true
   var ns: [Int] = []
   swap(&ns, &w.nodes)
-  var x = X(pi, par, fnof, {}, {}, {}, {}, [], {}, {}, {}, {}, 0, [], [], [], [], [], [], [], {}, ssa.new_e(pi, tests), locals, ns)
+  let nn = g.pk[pi].t.k.len
+  var x = X(pi, par, fnof, {}, {}, {}, {}, [], {}, [-1] * nn, [-1] * nn, [-1] * nn, 0, [], [], [], [], [], [], [], {}, ssa.new_e(pi, tests), locals, ns)
   x.lent_par = lent
   return x
 
@@ -612,7 +613,7 @@ fn escapes(var g: tc.Prog, fs: Fs, var x: X):
 fn in_memory(var x: X, o: Int, use: Int) -> Bool:
   if not (o in x.esc): return false
   if o in x.evall: return true
-  if not (use in x.nblk): return true
+  if not has_n(x, use): return true
   let fi = x.nfg[use]
   let b = x.nblk[use]
   let s = x.nsq[use]
@@ -620,7 +621,7 @@ fn in_memory(var x: X, o: Int, use: Int) -> Bool:
   var evs: [Int] = []
   for e in x.ev[o]: evs.push(e)
   for e in evs:
-    if not (e in x.nblk) or x.nfg[e] != fi: continue
+    if not has_n(x, e) or x.nfg[e] != fi: continue
     let eb = x.nblk[e]
     if not x.fgs[fi].reach[eb]: continue
     if eb == b and x.nsq[e] < s: return true
@@ -666,10 +667,18 @@ fn label_block(var f: Fg, l: Str) -> Int:
   return b
 
 fn rec(var x: X, f: Fg, n: Int):
+  while n >= x.nfg.len:
+    x.nblk.push(-1)
+    x.nsq.push(-1)
+    x.nfg.push(-1)
   x.nblk[n] = f.cur
   x.nsq[n] = x.seq
   x.nfg[n] = x.fgs.len
   x.seq += 1
+
+# Whether node n is in one of the graphs (rec recorded it)
+fn has_n(x: X, n: Int) -> Bool:
+  return n >= 0 and n < x.nfg.len and x.nfg[n] >= 0
 
 fn def(var x: X, f: Fg, o: Int, v: Int, i: Int, n: Int):
   let d = x.dobj.len
@@ -1149,7 +1158,7 @@ type V:
 # The definitions of local o that reach node use (in its graph)
 fn reaching(x: X, o: Int, use: Int) -> [Int]:
   var out: [Int] = []
-  if not (use in x.nblk) or not (o in x.byobj): return out
+  if not has_n(x, use) or not (o in x.byobj): return out
   let b0 = x.nblk[use]
   let s0 = x.nsq[use]
   let f = x.fgs[x.nfg[use]]
@@ -1272,7 +1281,7 @@ fn const_of(var g: tc.Prog, fs: Fs, var x: X, v: V) -> tc.Cv:
 
 # Whether node n is in code the IR has (a reachable block)
 fn live(x: X, n: Int) -> Bool:
-  if not (n in x.nblk): return false
+  if not has_n(x, n): return false
   return x.fgs[x.nfg[n]].reach[x.nblk[n]]
 
 # The function a call statically calls (not through an interface), -1 if none
@@ -1742,7 +1751,7 @@ fn sa6001(var g: tc.Prog, fs: Fs, var c: sc.C, var x: X):
     if a <= 0 or vet.ty(g, pi, e) != tc.B_STRING: continue
     let at = vet.ty(g, pi, a)
     if not bytes_in_set(&g, fs, at, 0): continue
-    if not (x.dnode[d] in x.nblk) and x.dnode[d] != g.onode[x.dobj[d]]: continue
+    if not has_n(x, x.dnode[d]) and x.dnode[d] != g.onode[x.dobj[d]]: continue
     let o = x.dobj[d]
     if not (o in uses): continue
     var any = false
@@ -2079,12 +2088,22 @@ fn slice_facts(var g: tc.Prog, fs: Fs, var x: X, calls: [Int]) -> Sl:
 fn needs_pairs(var g: tc.Prog, fs: Fs, sl: Sl, pi: Int, o: Int, i: Int) -> Bool:
   if fact_key(&g, fs, pi, o, i) in sl.facts: return true
   if g.opkg[o] == pi: return false
+  # (the facts of a package's functions, worked out from all of its bodies, depend only on the package's
+  # variant (lkey): the first worker to work them out shares them, keyed by function, and then the
+  # package's key "E" + lkey)
+  let dep0 = g.opkg[o]
+  if dep0 < 0: return false
+  let lkey = g.pk[dep0].lkey + ""
+  if lkey.len > 0 and g.facts.get("E" + lkey, -1) == 1:
+    if g.odecl[o] < 0 or g.pk[dep0].t.k[g.odecl[o]] != ast.N_FUNCDECL: return false
+    return g.facts.get("e" + lkey + "\n" + errcheck.full_name(&g, fs, o) + ":{i}", 0) == 1
   let obj = depbody.body_func(&g, fs, o)
   if obj < 0: return false
   let dep = g.opkg[obj]
   let marker = "pkg:{dep}"
   if not (marker in g.body_even):
     g.body_even[marker] = true
+    tc.check_bodies(&g, fs, dep)
     var w = vet.walk_pkg(g.pk[dep].t, g.pk[dep].roots)
     var calls: [Int] = []
     for n in w.nodes:
@@ -2092,12 +2111,21 @@ fn needs_pairs(var g: tc.Prog, fs: Fs, sl: Sl, pi: Int, o: Int, i: Int) -> Bool:
     var x = new_x(g, dep, &w, [])
     build_all(&g, fs, &x)
     let exported = slice_facts(&g, fs, &x, calls)
-    for key, _ in exported.facts: g.body_even[key] = true
+    for key, _ in exported.facts:
+      g.body_even[key] = true
+      if lkey.len == 0: continue
+      let c = key.find(":")
+      if c <= 0: continue
+      let fo = int(key[0..c]) else -1
+      if fo < 0 or fo >= g.opkg.len or g.opkg[fo] != dep: continue
+      g.facts.add("e" + lkey + "\n" + errcheck.full_name(&g, fs, fo) + key[c..key.len], 1)
+    if lkey.len > 0: g.facts.add("E" + lkey, 1)
   return "{obj}:{i}" in g.body_even
 
 fn sa5012(var g: tc.Prog, fs: Fs, var c: sc.C, var x: X, calls: [Int]):
   let pi = c.pi
   let sl = slice_facts(&g, fs, &x, calls)
+  share_facts(&g, fs, x, sl)
   for n in calls:
     if not live(x, n): continue
     let p = x.par[n]
@@ -2129,6 +2157,28 @@ fn sa5012(var g: tc.Prog, fs: Fs, var c: sc.C, var x: X, calls: [Int]):
       if i < names.len: pname = names[i]
       sc.report(g, &c, args[i], "SA5012", "{label} \"{pname}\" is expected to have even number of elements, but has {ln} elements")
 
+
+# A linted package's facts for its non-test files' functions are the ones needs_pairs would work out
+# for it as an import (its plain variant, keyed by its import path): the same bodies, files in the same
+# order (test files come after them, and no other function calls theirs), so they're shared for the
+# workers that haven't worked them out yet, as needs_pairs shares its own.
+fn share_facts(var g: tc.Prog, fs: Fs, x: X, sl: Sl):
+  let pi = x.pi
+  let path = g.pk[pi].path + ""
+  if g.mod_path == "" or path.endswith("_test") or g.pk[pi].std: return
+  if path != g.mod_path and not path.startswith(g.mod_path + "/"): return
+  if g.facts.get("E" + path, -1) == 1: return
+  for key, _ in sl.facts:
+    let c = key.find(":")
+    if c <= 0: continue
+    let fo = int(key[0..c]) else -1
+    if fo < 0 or fo >= g.opkg.len or g.opkg[fo] != pi: continue
+    let d = g.odecl[fo]
+    if d < 0 or g.pk[pi].t.k[d] != ast.N_FUNCDECL: continue
+    let fi = g.pk[pi].t.file[d]
+    if fi < x.e.tests.len and x.e.tests[fi]: continue
+    g.facts.add("e" + path + "\n" + errcheck.full_name(&g, fs, fo) + key[c..key.len], 1)
+  g.facts.add("E" + path, 1)
 # ---- SA5009: Printf calls whose format doesn't match their arguments
 
 # A verb as staticcheck's printf.ParseVerb gives it: width and precision 0 default, 1 literal,

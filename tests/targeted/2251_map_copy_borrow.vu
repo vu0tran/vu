@@ -1,0 +1,10 @@
+# attack: a map copy loop whose source and destination are fields of one variable is still the loop (not one copy), which can't change what it reads
+# expect: reject 'b' can't be modified while the loop/binding on line 9 is borrowing it
+type Box:
+  m: {Str: Int}
+  other: {Str: Int}
+
+fn main():
+  var b = Box({"a": 1}, {})
+  for k, v in b.m: b.other[k] = v
+  print("{b.other.len}")

@@ -1,0 +1,70 @@
+# attack: map copies of plain struct and enum values, from a list element's field, into a map that had entries and lost them all, copies of copies with removals between, and keys that collide in the index's low bits
+# expect: output 1 9 1.5|11|2 3|2 2 false|20 19 18 19 225 w18w19w4|3000 3001 false
+type P:
+  x: Int
+  y: Float
+
+type Dir:
+  North
+  South
+
+type Holder:
+  m: {Str: Int}
+
+fn main():
+  var out: [Str] = []
+  var ps: {Str: P} = {"a": P(1, 0.5), "b": P(2, 1.5)}
+  var ps2: {Str: P} = {}
+  for k, v in ps: ps2[k] = v
+  ps2["a"] = P(9, 9.5)
+  out.push("{ps["a"].x} {ps2["a"].x} {ps2["b"].y}")
+  var ds: {Str: Dir} = {"n": North, "s": South}
+  var ds2: {Str: Dir} = {}
+  for k, v in ds: ds2[k] = v
+  var dn = 0
+  for _, v in ds2:
+    match v:
+      North: dn += 1
+      South: dn += 10
+  out.push("{dn}")
+  var hs = [Holder({"p": 1}), Holder({"q": 2, "r": 3})]
+  let i = 1
+  var h2: {Str: Int} = {}
+  for k, v in hs[i].m: h2[k] = v
+  out.push("{h2.len} {h2["r"]}")
+  # a map that had entries and lost them all
+  var gone: {Str: Int} = {}
+  for j in 0..30: gone["g{j}"] = j
+  for j in 0..30: gone.remove("g{j}")
+  var srcs: {Str: Int} = {"s1": 1, "s2": 2}
+  for k, v in srcs: gone[k] = v
+  out.push("{gone.len} {gone["s2"]} {("g3" in gone)}")
+  # copies of copies, removing between
+  var a: {Str: Int} = {}
+  for j in 0..20: a["w{j}"] = j
+  var b: {Str: Int} = {}
+  for k, v in a: b[k] = v
+  b.remove("w4")
+  var c: {Str: Int} = {}
+  for k, v in b: c[k] = v
+  c.remove("w5")
+  var d: {Str: Int} = {}
+  for k, v in c: d[k] = v
+  d["w4"] = 44
+  var sd = 0
+  var order = ""
+  for k, v in d:
+    sd += v
+    if v > 17: order += k
+  out.push("{a.len} {b.len} {c.len} {d.len} {sd} {order}")
+  # many keys (the index probes past collisions), copied, then each looked up
+  var many: {Str: Int} = {}
+  for j in 0..3000: many["{j * 7919 % 10007}"] = j
+  var mc: {Str: Int} = {}
+  for k, v in many: mc[k] = v
+  var ok = 0
+  for j in 0..3000:
+    if mc["{j * 7919 % 10007}"] == j: ok += 1
+  mc["fresh"] = 1
+  out.push("{ok} {mc.len} {("fresh" in many)}")
+  print("|".join(out))

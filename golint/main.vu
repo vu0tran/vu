@@ -575,7 +575,40 @@ fn dworker(fs: Fs, os: Os, tm: Bool, own dirs: Shared[[load.Dir]], own modpath: 
   var rs_ready = false
   var dict = lints.Dict({}, {}, {}, [], [])
   if cfg.is_enabled(conf.value, "misspell"): dict = lints.new_dict(conf.value)
+  # (the only worker: it takes every folder, then lints the packages imports first, so the facts a
+  # linted package shares (sc_g4.share_facts) are there for the packages importing it; the results
+  # don't depend on the order)
+  if jobs.len == 1:
+    var drs: [DRes] = []
+    while true:
+      let di = jobs[0].recv() else -1
+      if di < 0: break
+      var dr = DRes(di, dir_specs(fs, dirs.value[di], conf.value, modpath, &kw, mf), [], [])
+      for si in 0..dr.specs.len:
+        dr.deps.push(spec_deps(fs, dr.specs[si], &kw, mf))
+        dr.res.push(Res(0, [], proc.new_counts(conf.value), []))
+      drs.push(dr)
+    var flat: [Spec] = []
+    var fdeps: [[Str]] = []
+    var at: [Int] = []
+    for k in 0..drs.len:
+      for si in 0..drs[k].specs.len:
+        flat.push(Spec(drs[k].specs[si].dir + "", copy_strs(drs[k].specs[si].files), drs[k].specs[si].path + ""))
+        fdeps.push(copy_strs(drs[k].deps[si]))
+        at.push(k * 1048576 + si)
+    for q in deps_first(flat, fdeps):
+      let k = at[q] / 1048576
+      let si = at[q] % 1048576
+      let ts = os.clock()
+      var r = lint_one(fs, drs[k].specs[si], &g, &kw, gover, conf.value, &rs, &rs_ready, diff, chg.value, &dict)
+      if tm and os.clock() - ts > 0.3: eprint("T package {drs[k].specs[si].path}: {os.clock() - ts} (ends at {os.clock()})")
+      swap(&drs[k].res[si], &r)
+    for k in 0..drs.len:
+      var dr = DRes(-1, [], [], [])
+      swap(&dr, &drs[k])
+      res.send(dr)
   var ri = 0
+  if jobs.len == 1: ri = 1
   while ri < jobs.len:
     let di = jobs[ri].recv() else -1
     if di < 0:
@@ -949,6 +982,32 @@ fn package_name(src: Str, var kw: {Str: Int}) -> Str:
     if scn.tok == scan.T_IDENT: name = scn.src[scn.ts..scn.te]
   swap(&scn.kw, &kw)
   return name
+
+# The packages, each after the module's packages it imports (by import path), external test packages last
+fn deps_first(specs: [Spec], deps: [[Str]]) -> [Int]:
+  let n = specs.len
+  var byip: {Str: Int} = {}
+  for i in 0..n:
+    if not specs[i].path.endswith("_test"): byip[specs[i].path] = i
+  var imps: [[Int]] = []
+  for i in 0..n:
+    var js: [Int] = []
+    for ip in deps[i]:
+      let j = byip.get(ip, -1)
+      if j >= 0 and j != i: js.push(j)
+    imps.push(js)
+  var seen = [false] * n
+  var post: [Int] = []
+  for i in 0..n:
+    if not specs[i].path.endswith("_test"): gl_visit(i, specs, imps, &seen, &post)
+  for i in 0..n:
+    if specs[i].path.endswith("_test"): post.push(i)
+  return post
+
+fn copy_strs(xs: [Str]) -> [Str]:
+  var out: [Str] = []
+  for x in xs: out.push(x + "")
+  return out
 
 fn gl_visit(i: Int, specs: [Spec], imps: [[Int]], var seen: [Bool], var out: [Int]):
   if seen[i]: return

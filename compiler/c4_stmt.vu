@@ -6993,6 +6993,48 @@ fn gpf_plan(var g: G, n: Node, cn: Str):
 # inside another loop of its function, and only while m's index and entries take at least
 # VU_PF_BYTES: two copies of the loop, the plain one first; when the body adds to m, it checks every
 # 4,096 passes whether m has grown that big and goes on in the other copy from that pass.
+# for k, v in src: dst[k] = v, with Str keys and plain values (rt/map_sc.c), src and dst variables or
+# fields of different variables (src may also be one map's value, outs[key]): one call, vu_mcopy,
+# which copies the entries with their hashes (and the index) into an empty dst instead of hashing and
+# inserting each key, and inserts them one by one otherwise. dst is reached only to write it, as the
+# loop would on its first pass (a name or fields, nothing that can fail); src is read as the loop
+# reads it.
+fn map_copy(var g: G, n: Node) -> Bool:
+  if n.flag or n.name2 == "" or n.kids.len != 2 or g.par_on: return false
+  let body = n.kids[1]
+  if body.k != "block" or body.kids.len != 1: return false
+  let a = body.kids[0]
+  if a.k != "assign" or a.op != "=" or a.kids.len != 2: return false
+  let t = a.kids[0]
+  if t.k != "index" or t.kids.len != 2 or t.kids[1].k != "name" or t.kids[1].name != n.name: return false
+  if a.kids[1].k != "name" or a.kids[1].name != n.name2: return false
+  let dr = mc_root(t.kids[0], false)
+  let sr = mc_root(n.kids[0], true)
+  if dr == "" or sr == "" or dr == sr or dr == n.name or dr == n.name2 or sr == n.name or sr == n.name2: return false
+  let mt = probe_type(&g, n.kids[0])
+  if mt == "" or tkind(g, mt) != "map" or map_key(mt) != "Str" or not is_copy(g, map_val(mt)): return false
+  if probe_type(&g, t.kids[0]) != mt: return false
+  let sp = place(&g, n.kids[0])
+  if not sp.ok: return false
+  let dp = place(&g, t.kids[0])
+  if not dp.ok: return false
+  let pushed = rep_enter(&g, n.line, "for " + n.name + ", " + n.name2 + " in ...")
+  rep_note(&g, "a copy of the map: its entries, hashes and index copied as they are into an empty map")
+  read_check(g, sp, n.line)
+  write_check(&g, dp, n.line, false)
+  emit(&g, "vu_mcopy_" + mg(g, mt) + "(&" + dp.code + ", &" + sp.code + ");")
+  rep_leave(&g, pushed)
+  return true
+
+# The variable a name or a chain of fields starts from ("" for anything else); with idx, a map's value
+# m[k] (k a name or a literal) of such a chain too
+fn mc_root(e: Node, idx: Bool) -> Str:
+  if e.k == "name": return e.name + ""
+  if e.k == "field" and e.kids.len == 1: return mc_root(e.kids[0], idx)
+  if idx and e.k == "index" and e.kids.len == 2 and (e.kids[1].k == "name" or e.kids[1].k == "int" or (e.kids[1].k == "str" and all_text(e.kids[1]))):
+    return mc_root(e.kids[0], false)
+  return ""
+
 fn each_str_pf(var g: G, n: Node) -> Bool:
   if n.flag or n.name2 != "" or n.kids.len != 2 or n.kids[0].k != "name" or g.par_on: return false
   if g.loops.len > 0 or g.vdepth >= VMAX_DEPTH: return false
@@ -7639,6 +7681,7 @@ fn lit_array(var g: G, e: Node, t: Str) -> Str:
 
 fn s_each(var g: G, n: Node) -> Bool:
   if g.rep_on: pm_note_kept(&g, n)
+  if map_copy(&g, n): return false
   if each_as_range(&g, n): return false
   if g.lix.len > 0:
     let lr = lix_each(&g, n)

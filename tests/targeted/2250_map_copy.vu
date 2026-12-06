@@ -1,0 +1,107 @@
+# attack: for k, v in src: dst[k] = v as one copy (vu_mcopy): an empty or a filled dst, removed entries, one entry then grown, indexed maps, long and empty keys, fields, a map's value, Bool and Float
+# expect: output a=1,b=2,c=3|c=9,z=0,a=1,b=2|b=2,c=3|x=1,y=2,z=3,w=4,v=5|k1=1,new=99|59 50 k49 true false 39|3 1 3 300|#0|p=1,q=2|p=1,q=2|true,false,0.5|q=5|20200 -1 300|zz=1,a=1,b=2,c=3
+type Box:
+  m: {Str: Int}
+  other: {Str: Int}
+
+fn show(m: {Str: Int}) -> Str:
+  var parts: [Str] = []
+  for k, v in m: parts.push("{k}={v}")
+  if parts.len == 0: return "#0"
+  return ",".join(parts)
+
+fn main():
+  var out: [Str] = []
+  var src: {Str: Int} = {"a": 1, "b": 2, "c": 3}
+  var d1: {Str: Int} = {}
+  for k, v in src: d1[k] = v
+  out.push(show(d1))
+  # into a map with entries: merged in the loop's order, values replaced
+  var d2: {Str: Int} = {"c": 9, "z": 0}
+  for k, v in src: d2[k] = v
+  d2["c"] = 9
+  out.push(show(d2))
+  # a source with a removed entry
+  src.remove("a")
+  var d3: {Str: Int} = {}
+  for k, v in src: d3[k] = v
+  out.push(show(d3))
+  # one entry copied, then grown past every capacity step
+  var one: {Str: Int} = {"x": 1}
+  var g: {Str: Int} = {}
+  for k, v in one: g[k] = v
+  g["y"] = 2
+  g["z"] = 3
+  g["w"] = 4
+  g["v"] = 5
+  out.push(show(g))
+  # copied, then entries removed and added
+  var two: {Str: Int} = {"k0": 0, "k1": 1}
+  var h: {Str: Int} = {}
+  for k, v in two: h[k] = v
+  h.remove("k0")
+  h["new"] = 99
+  out.push(show(h))
+  # an indexed map (more entries than a small map has): copied, then changed, the source unchanged
+  var big: {Str: Int} = {}
+  for i in 0..50: big["k{i}"] = i
+  var c: {Str: Int} = {}
+  for k, v in big: c[k] = v
+  for i in 50..60: c["k{i}"] = i
+  c.remove("k0")
+  var last = ""
+  for k, _ in big: last = k + ""
+  out.push("{c.len} {big.len} {last} {("k55" in c)} {("k55" in big)} {c["k39"]}")
+  # long and empty keys
+  var long = ""
+  for _ in 0..300: long += "x"
+  var sm: {Str: Int} = {"": 1, "a": 2}
+  sm[long] = 3
+  var d4: {Str: Int} = {}
+  for k, v in sm: d4[k] = v
+  var klen = 0
+  for k, _ in d4: klen += k.len
+  out.push("{d4.len} {d4[""]} {d4[long]} {klen - 1}")
+  var e: {Str: Int} = {}
+  var d5: {Str: Int} = {}
+  for k, v in e: d5[k] = v
+  out.push(show(d5))
+  # fields, and a map's value as the source
+  var b = Box({}, {})
+  var mm: {Int: {Str: Int}} = {}
+  mm[3] = {"p": 1, "q": 2}
+  let key = 3
+  for k, v in mm[key]: b.m[k] = v
+  var b2 = Box({}, {})
+  for k, v in b.m: b2.other[k] = v
+  out.push(show(b.m))
+  out.push(show(b2.other))
+  var fb: {Str: Bool} = {"t": true, "f": false}
+  var fb2: {Str: Bool} = {}
+  for k, v in fb: fb2[k] = v
+  var ff: {Str: Float} = {"h": 0.5}
+  var ff2: {Str: Float} = {}
+  for k, v in ff: ff2[k] = v
+  out.push("{fb2["t"]},{fb2["f"]},{ff2["h"]}")
+  # a map emptied by removals (its entries' slots still there): entry by entry
+  var em: {Str: Int} = {"p": 1}
+  em.remove("p")
+  var src2: {Str: Int} = {"q": 5}
+  for k, v in src2: em[k] = v
+  out.push(show(em))
+  # copied in a loop, the copies changed
+  var base: {Str: Int} = {}
+  for i in 0..100: base["key {i}"] = i
+  var tot = 0
+  for r in 0..200:
+    var cp: {Str: Int} = {}
+    for k, v in base: cp[k] = v
+    cp["key {r % 100}"] = -1
+    cp["extra"] = r
+    tot += cp.len
+    if r == 199: out.push("{tot} {cp["key 99"]} {cp.len + cp["extra"]}")
+  # the copy reads the source as the loop would: copying into a filled map keeps its order
+  var f: {Str: Int} = {"zz": 1}
+  for k, v in d1: f[k] = v
+  out.push(show(f))
+  print("|".join(out))

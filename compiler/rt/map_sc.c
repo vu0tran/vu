@@ -398,4 +398,49 @@ static @@VC@@ *vu_mslotc_@@M@@(vu_hc *c, @@M@@ *m, @@KC@@ *k, @@VC@@ d, bool tak
     e = vu_madd0_@@M@@(m, k, h, at, take);
     m->ents[e].val = d;
     return &m->ents[e].val;
+}/* for k, v in src: dst[k] = v (codegen's map_copy, c4_stmt.vu). Into a map with no entries, src's
+   live entries are copied in order with the hashes they have, its index too when every entry is live
+   (the same slots fit the same entries), and their keys' bytes into one chunk the size they need,
+   instead of each key hashed, probed for and inserted. Otherwise entry by entry, as the loop does. */
+static void vu_mcopy_@@M@@(@@M@@ *dst, const @@M@@ *src) {
+    int64_t n = src->nents;
+    if (dst == src || n == 0) return;
+    if (dst->nents != 0 || dst->nidx != 0 || src->live != n) {
+        for (int64_t i = 0; i < n; i++) {
+            const ME_@@M@@ *en = &src->ents[i];
+            if (vu_mlive_@@M@@(en)) vu_mset_@@M@@(dst, &en->key, en->val, 0);
+        }
+        return;
+    }
+    if (dst->cap < n) {
+        /* (at least 4: vu_madd grows a capacity c to c + c / 2, which is c for 1) */
+        int64_t c = n < 4 ? 4 : n;
+        if (c > (int64_t)(PTRDIFF_MAX / sizeof(ME_@@M@@) / 2)) vu_oom();
+        dst->ents = (ME_@@M@@ *)vu_lgrow(dst->ents, (size_t)dst->cap * sizeof(ME_@@M@@), (size_t)c * sizeof(ME_@@M@@), 0);
+        dst->cap = c;
+    }
+    int64_t bytes = 0;
+    for (int64_t i = 0; i < n; i++) { int64_t l = src->ents[i].key.len; if (l > 0 && l <= 256) bytes += l; }
+    if (bytes > dst->aleft) {
+        vu_achunk *c = (vu_achunk *)vu_malloc(sizeof(vu_achunk) + (size_t)bytes);
+        c->next = (vu_achunk *)dst->ak;
+        dst->ak = c;
+        dst->ap = (uint8_t *)(c + 1);
+        dst->aleft = bytes;
+    }
+    for (int64_t i = 0; i < n; i++) {
+        const ME_@@M@@ *en = &src->ents[i];
+        ME_@@M@@ *d = &dst->ents[i];
+        d->key = vu_akey(&dst->ak, &dst->ap, &dst->aleft, &dst->aused, &en->key);
+        d->val = en->val;
+        d->hash = en->hash;
+    }
+    dst->nents = n;
+    dst->live = n;
+    dst->sip = src->sip;
+    if (src->nidx) {
+        dst->idx = (uint32_t *)vu_lalloc((size_t)src->nidx * sizeof(uint32_t));
+        memcpy(dst->idx, src->idx, (size_t)src->nidx * sizeof(uint32_t));
+        dst->nidx = src->nidx;
+    }
 }

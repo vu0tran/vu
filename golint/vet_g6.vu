@@ -720,6 +720,7 @@ fn obj_noreturn(var g: tc.Prog, fs: Fs, var nr: {Int: Int}, o: Int) -> Bool:
   var r = ki
   if r < 0:
     r = 0
+    tc.check_body(&g, fs, o)
     let body = g.pk[opk].t.d[d]
     if body > 0:
       let cb = build_cfg(&g, fs, &nr, opk, body)
@@ -1548,7 +1549,6 @@ fn stdversion(var g: tc.Prog, fs: Fs, var v: vet.V, p: pkg.Pkg, roots: [Int]):
   let pkgver = module_go(fs, g)
   let pmin = go_minor(pkgver)
   if pmin < 21: return
-  var syms: {Str: [Str]} = {}
   var memo: {Str: {Int: Str}} = {}
   for r in roots:
     let fi = g.pk[pi].t.file[r]
@@ -1572,12 +1572,14 @@ fn stdversion(var g: tc.Prog, fs: Fs, var v: vet.V, p: pkg.Pkg, roots: [Int]):
       let o = g.oorig[o0]
       let q = g.opkg[o]
       if q < 0 or q == pi or not g.pk[q].std: continue
-      if syms.len == 0: syms = std_symbols()
+      if g.std_syms.len == 0: g.std_syms = std_symbols()
       let path = g.pk[q].path + ""
-      if not (path in syms): continue
+      if not (path in g.std_syms): continue
       let key = "{q}|{fmin}"
       if not (key in memo):
-        let tn = too_new(&g, fs, q, fmin, syms[path])
+        var syms: [Str] = []
+        for x in g.std_syms[path]: syms.push(x + "")
+        let tn = too_new(&g, fs, q, fmin, syms)
         memo[key] = tn
       if not (o in memo[key]): continue
       let sp = memo[key][o].split(" ")

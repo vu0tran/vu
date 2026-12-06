@@ -8688,3 +8688,78 @@ hand-over code and the one-thread full-list path, which still called the C libra
 aborts on a carved buffer. The redirect now comes right after vu_free_any's declaration, before any
 code that frees. 2355 (200,000 one-element lists and short byte lists freed past the free-list limit)
 aborted with exit 134 on the merge and passes now.
+
+## vgolint profiled again (branch r3v): lazy package bodies, shared answers, map copies
+
+vgolint spent most of its extra work on packages imported from the same module. Each worker checked
+every function body of such a package before any analysis asked for it. And each worker worked out
+the same cross-package answers again: an imported function's SA4023 nilness and its SA5012 slice
+facts.
+
+- **Bodies checked when reached** (golint/tc.vu `check_body`, `check_bodies`): an imported package's
+  declarations are checked as before, but a function body only when an analysis reads it (ssa's
+  noreturn and pure, vet's noreturn), or the whole package when an analysis walks all of it.
+- **Shared cross-package answers** (sc_g3 `imported_nil`, sc_g4 `needs_pairs`): published in the
+  workers' shared fact map, keyed by the package's variant (`Pk.lkey`: `x [test]` and `p [x.test]`
+  see different files, so they get different answers) and the function's full name. A linted target
+  also publishes its own SA5012 facts (non-test files of in-module, non-std packages) for the
+  workers that import it later.
+- **One worker lints imports first** (`deps_first`): with -j 1 the folders are linted in import
+  order, so the facts a package publishes are there when its importers need them.
+- sc_g4's IR model keeps each node's block, order and graph in arrays instead of maps. SA4023's
+  nilness gives a block's last successor edge the block's state by a swap instead of a copy. govet
+  stdversion builds its symbol table once per worker instead of once per package.
+- **Map copy loops** (compiler, all programs): `for k, v in SRC: DST[k] = v`, where the map has Str
+  keys and plain (copyable) values and the body is nothing else, becomes one call to
+  `vu_mcopy_M`. When DST is empty and SRC has no removed entries, that call allocates the entries
+  and one key chunk of the exact size, and copies keys, values, hashes and the index directly.
+  Otherwise it adds entry by entry, as the loop did. DST and SRC are names or field chains (SRC may
+  also be indexed: `hs[i].m`), with different roots. The usual borrow and frozen checks apply.
+
+Measured against r3v_base (origin/vu-faster3 422d9d7c), instructions retired, Apple M1 Max, every
+output's md5 the same:
+
+- vgolint -j 10, median of 5: 17.03 → 13.88 G (-18%). In the run.sh suite (two interleaved rounds
+  of 3): 16.56 → 13.74 G and 16.80 → 14.07 G.
+- vgolint -j 1, lowest of 5: 13.31 → 11.78 G (-11%).
+- Step by step (-j 1 unless noted): lazy bodies and shared answers, -j 10 16.8 → 15.1; node
+  arrays 13.31 → 13.09; map copies 13.06 → 12.74; the nilness swap 12.71 → 12.61; the stdversion
+  table and the target's shared facts 12.35 → 12.0 (-j 10 14.3 → 13.7); imports first 11.96 → 11.78.
+- The rest of the suite: unchanged within 0.3% (vuc check 2.149, vuc building C 2.49, vjq 1.93,
+  vjq_big 4.80, bt, nbody, fannkuch, nsieve, mandel, spectral, json, render). vlint runs on several
+  threads and moved 2.02 → 2.05 and 2.02 → 2.35 between rounds. It doesn't use map copies in a hot
+  path, and its numbers are noise.
+
+Lazy bodies alone saved nothing at first: sc_g3 and sc_g4 still walked 115 of the 154 imported
+packages whole. They only paid off once those answers were shared (-j 10, without lazy bodies:
+15.54 G; with them: 15.11 G).
+
+Output checks for every vgolint change:
+- golint/xtools at -j 1, 3 and 10.
+- A generated module of cross-package SA4023/SA5012 cases at -j 1, 2, 3, 4 and 8, with the
+  standard checks and with all of them.
+- x/net, x/text and x/crypto, with standard and with all, at -j 1, 4 and 10, against the output
+  from before.
+- golint/tools/variants.sh at -j 1 to 4.
+
+All the same.
+
+Attack rounds:
+1. Map copies, first version: it set the new map's capacity to its entry count. With one entry,
+   growth (`cap + cap/2`) left the capacity at 1, and the next add wrote past the end. An ASan build
+   of vgolint found it (it segfaulted without ASan). Fixed: the capacity is at least 4. Tests:
+   copies into empty and non-empty maps, one entry and then grown, a source with removals (2250);
+   the borrow check while looping over the destination (2251) and over a frozen map (2252); copies
+   through `var` parameters, returns, closures, recursion and nested map values (2253).
+2. Map copies: struct and enum values, a list element's field as the source, a destination that had
+   entries and lost them all, copies of copies with removals between them, and 3000 keys (2254).
+   Five programs that must be rejected (copies into the map being looped over, into a frozen
+   map, into a field of the source's root) gave the same messages from the old and new compilers.
+   run_quick on map, each, copy, borrow and frozen: 105 passed. An ASan build of vgolint printed
+   the same output with no reports. Nothing found.
+
+The whole targeted suite (run_targeted.sh with the new compiler): 1,392 passed, 0 failed.
+Tried and dropped: finding the end of a `//` comment in vgolint's scanner with `find` instead of a
+byte loop (12.138 → 12.148 G, no gain).
+
+Not checked: the full gate (not run for this batch).
