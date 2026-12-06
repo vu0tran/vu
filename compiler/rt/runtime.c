@@ -1664,6 +1664,12 @@ static inline uint8_t vu_str_at(const vu_str *s, int64_t i, int line) {
         vu_fail(line, "index %lld out of bounds for a string of length %lld", (long long)i, (long long)s->len);
     return s->data[i];
 }
+/* s[i] where the compiler knows i is never negative (nn_names): the one comparison left */
+static inline uint8_t vu_str_atn(const vu_str *s, int64_t i, int line) {
+    if (__builtin_expect(i >= s->len, 0))
+        vu_fail(line, "index %lld out of bounds for a string of length %lld", (long long)i, (long long)s->len);
+    return s->data[i];
+}
 /* Scans 16 bytes a step (scan_plan in the compiler, c4d_scan.vu): a loop whose pass, while a test of
    the bytes it reads holds, only adds 1 to its counter skips those passes 16 at a time. The test is
    computed for 16 positions at once with the C compiler's vector types (SSE2, NEON, or plain 64-bit

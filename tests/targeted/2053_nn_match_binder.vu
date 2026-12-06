@@ -1,0 +1,18 @@
+# attack: a name bound >= 0 by let in one place and by a match arm (any value) in another: the arm's index stays checked for < 0
+# expect: panic index -1 out of bounds for a list of length 3
+type V:
+  At(k: Int)
+  No
+
+fn main():
+  let xs = [10, 20, 30]
+  var s = 0
+  for i in 0..3:
+    let k = i
+    s += xs[k]
+  let vs = [At(1), At(-1), No]
+  for v in vs:
+    match v:
+      At(k): s += xs[k]
+      No: s += 1
+  print("{s}")

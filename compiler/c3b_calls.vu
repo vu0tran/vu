@@ -588,7 +588,13 @@ fn swap_call(var g: G, e: Node) -> CT:
   let jv = tmp(&g)
   let t = tmp(&g)
   let et = ct(g, inner_of(p.ty))
-  return CT("({{ " + ct(g, p.ty) + " *" + lp + " = &" + p.code + "; int64_t " + iv + " = " + i.code + ", " + jv + " = " + j.code + "; if ((uint64_t)" + iv + " >= (uint64_t)" + lp + "->len || (uint64_t)" + jv + " >= (uint64_t)" + lp + "->len) vu_fail({e.line}, \"swap(%lld, %lld) on a list of length %lld\", (long long)" + iv + ", (long long)" + jv + ", (long long)" + lp + "->len); " + et + " " + t + " = " + lp + "->data[" + iv + "]; " + lp + "->data[" + iv + "] = " + lp + "->data[" + jv + "]; " + lp + "->data[" + jv + "] = " + t + "; }})", "~void")
+  # (an index never negative is checked with a signed comparison, which the C compiler can drop under a
+  # test of the same index: nn_names)
+  var ci = "(uint64_t)" + iv + " >= (uint64_t)" + lp + "->len"
+  if nn_expr(g, e.kids[1].kids[0], g.nn): ci = iv + " >= " + lp + "->len"
+  var cj = "(uint64_t)" + jv + " >= (uint64_t)" + lp + "->len"
+  if nn_expr(g, e.kids[2].kids[0], g.nn): cj = jv + " >= " + lp + "->len"
+  return CT("({{ " + ct(g, p.ty) + " *" + lp + " = &" + p.code + "; int64_t " + iv + " = " + i.code + ", " + jv + " = " + j.code + "; if (" + ci + " || " + cj + ") vu_fail({e.line}, \"swap(%lld, %lld) on a list of length %lld\", (long long)" + iv + ", (long long)" + jv + ", (long long)" + lp + "->len); " + et + " " + t + " = " + lp + "->data[" + iv + "]; " + lp + "->data[" + iv + "] = " + lp + "->data[" + jv + "]; " + lp + "->data[" + jv + "] = " + t + "; }})", "~void")
 
 fn truncate_call(var g: G, e: Node) -> CT:
   if nargs_of(e) != 1 or e.kids[1].flag: err(g, e.line, ".truncate takes one Int: how many elements to keep")
