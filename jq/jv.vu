@@ -1058,6 +1058,8 @@ fn perr(var st: St, msg: Str):
 fn skip_ws(var st: St):
   var i = st.pp
   let e = st.pend
+  # (most calls find no whitespace: every whitespace byte is at most ' ')
+  if i >= e or st.b[i] > ' ': return
   while i < e:
     let c = st.b[i]
     if c == ' ' or c == '\t' or c == '\r':
