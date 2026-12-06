@@ -1,0 +1,121 @@
+# Graph search over adjacency lists: BFS levels from several sources, connected components,
+# and Dijkstra with a binary heap of (distance, node) pairs.
+
+type Edge:
+  to: Int
+  w: Int
+
+type Item:
+  d: Int
+  v: Int
+
+fn next(var seed: Int) -> Int:
+  seed = (seed * 1103515245 + 12345) % 2147483648
+  return seed >> 8
+
+fn build(n: Int, m: Int) -> [[Edge]]:
+  var adj: [[Edge]] = []
+  for i in 0..n: adj.push([])
+  var seed = 5
+  for i in 0..m:
+    let a = next(&seed) % n
+    # mostly local edges, some long ones
+    var b = (a + 1 + next(&seed) % 20) % n
+    if i % 10 == 0: b = next(&seed) % n
+    let w = 1 + next(&seed) % 100
+    adj[a].push(Edge(b, w))
+    adj[b].push(Edge(a, w))
+  return adj
+
+fn bfs(adj: [[Edge]], src: Int) -> [Int]:
+  var dist = [-1] * adj.len
+  var queue: [Int] = [src]
+  dist[src] = 0
+  var head = 0
+  while head < queue.len:
+    let u = queue[head]
+    head += 1
+    for e in adj[u]:
+      if dist[e.to] < 0:
+        dist[e.to] = dist[u] + 1
+        queue.push(e.to)
+  return dist
+
+fn push(var h: [Item], it: Item):
+  h.push(it)
+  var i = h.len - 1
+  while i > 0:
+    let p = (i - 1) / 2
+    if h[p].d <= h[i].d: break
+    h.swap(i, p)
+    i = p
+
+fn pop(var h: [Item]) -> Item:
+  let top = h[0]
+  let last = h.pop()
+  if h.len > 0:
+    h[0] = last
+    var i = 0
+    while true:
+      let l = 2 * i + 1
+      if l >= h.len: break
+      var c = l
+      if l + 1 < h.len and h[l + 1].d < h[l].d: c = l + 1
+      if h[i].d <= h[c].d: break
+      h.swap(i, c)
+      i = c
+  return top
+
+fn dijkstra(adj: [[Edge]], src: Int) -> [Int]:
+  var dist = [1 << 60] * adj.len
+  var h: [Item] = []
+  dist[src] = 0
+  push(&h, Item(0, src))
+  while h.len > 0:
+    let it = pop(&h)
+    if it.d > dist[it.v]: continue
+    for e in adj[it.v]:
+      let nd = it.d + e.w
+      if nd < dist[e.to]:
+        dist[e.to] = nd
+        push(&h, Item(nd, e.to))
+  return dist
+
+fn components(adj: [[Edge]]) -> Int:
+  var seen = [false] * adj.len
+  var count = 0
+  var stack: [Int] = []
+  for s in 0..adj.len:
+    if seen[s]: continue
+    count += 1
+    seen[s] = true
+    stack.push(s)
+    while stack.len > 0:
+      let u = stack.pop()
+      for e in adj[u]:
+        if not seen[e.to]:
+          seen[e.to] = true
+          stack.push(e.to)
+  return count
+
+fn main():
+  let n = arg(1, 600000)
+  let adj = build(n, n * 3 / 2)
+  print("components {components(adj)}")
+  var far = 0
+  var sum = 0
+  for s in 0..4:
+    let d = bfs(adj, s * 1000)
+    for x in d:
+      if x > far: far = x
+      if x > 0: sum += x
+  print("bfs max level {far} sum {sum}")
+  var total = 0
+  var reach = 0
+  for s in 0..3:
+    let d = dijkstra(adj, s * 7777)
+    for x in d:
+      if x < 1 << 60:
+        total += x
+        reach += 1
+  print("dijkstra reached {reach} total {total}")

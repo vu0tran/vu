@@ -1,0 +1,125 @@
+# A small stack VM: a program of enum instructions run by a match in a loop. The program
+# computes primes by trial division and a few sums, so the loop runs tens of millions of steps.
+
+type Op:
+  Push(v: Int)
+  Load(slot: Int)
+  Store(slot: Int)
+  Add
+  Sub
+  Mul
+  Mod
+  Lt
+  Eq
+  Jmp(to: Int)
+  Jz(to: Int)
+  Print
+  Halt
+
+fn run(code: [Op], nslots: Int) -> Int:
+  var stack: [Int] = []
+  var slots = [0] * nslots
+  var pc = 0
+  var steps = 0
+  var out = 0
+  while true:
+    steps += 1
+    match code[pc]:
+      Push(v): stack.push(v)
+      Load(s): stack.push(slots[s])
+      Store(s): slots[s] = stack.pop()
+      Add:
+        let b = stack.pop()
+        let a = stack.pop()
+        stack.push(a + b)
+      Sub:
+        let b = stack.pop()
+        let a = stack.pop()
+        stack.push(a - b)
+      Mul:
+        let b = stack.pop()
+        let a = stack.pop()
+        stack.push(a * b)
+      Mod:
+        let b = stack.pop()
+        let a = stack.pop()
+        stack.push(a % b)
+      Lt:
+        let b = stack.pop()
+        let a = stack.pop()
+        stack.push(1 if a < b else 0)
+      Eq:
+        let b = stack.pop()
+        let a = stack.pop()
+        stack.push(1 if a == b else 0)
+      Jmp(t):
+        pc = t
+        continue
+      Jz(t):
+        if stack.pop() == 0:
+          pc = t
+          continue
+      Print: out = (out * 31 + stack.pop()) % 1000000007
+      Halt: break
+    pc += 1
+  print("steps {steps}")
+  return out
+
+fn main():
+  let limit = arg(1, 120000)
+  # slots: 0 n, 1 d, 2 unused, 3 count, 4 limit
+  var code: [Op] = []
+  code.push(Push(limit))  # 0
+  code.push(Store(4))     # 1
+  code.push(Push(2))      # 2
+  code.push(Store(0))     # 3
+  code.push(Load(0))      # 4 outer
+  code.push(Load(4))      # 5
+  code.push(Lt)           # 6
+  code.push(Jz(37))       # 7 -> end
+  code.push(Push(1))      # 8
+  code.push(Store(2))     # 9
+  code.push(Push(2))      # 10
+  code.push(Store(1))     # 11
+  code.push(Load(1))      # 12 inner
+  code.push(Load(1))      # 13
+  code.push(Mul)          # 14
+  code.push(Load(0))      # 15
+  code.push(Push(1))      # 16
+  code.push(Add)          # 17
+  code.push(Lt)           # 18
+  code.push(Jz(29))       # 19 -> after inner
+  code.push(Load(0))      # 20
+  code.push(Load(1))      # 21
+  code.push(Mod)          # 22
+  code.push(Jz(29))       # 23 divisible -> not prime (isprime set below)
+  code.push(Load(1))      # 24
+  code.push(Push(1))      # 25
+  code.push(Add)          # 26
+  code.push(Store(1))     # 27
+  code.push(Jmp(12))      # 28
+  code.push(Load(0))      # 29 after inner: prime iff n < d * d
+  code.push(Load(1))      # 30
+  code.push(Load(1))      # 31
+  code.push(Mul)          # 32
+  code.push(Lt)           # 33
+  code.push(Jz(47))       # 34 composite: next n
+  code.push(Jmp(41))      # 35 prime
+  code.push(Halt)         # 36 (unused)
+  code.push(Load(3))      # 37 end: print count
+  code.push(Print)        # 38
+  code.push(Halt)         # 39
+  code.push(Halt)         # 40
+  code.push(Load(0))      # 41 prime: count += 1, print n
+  code.push(Print)        # 42
+  code.push(Load(3))      # 43
+  code.push(Push(1))      # 44
+  code.push(Add)          # 45
+  code.push(Store(3))     # 46
+  code.push(Load(0))      # 47
+  code.push(Push(1))      # 48
+  code.push(Add)          # 49
+  code.push(Store(0))     # 50
+  code.push(Jmp(4))       # 51
+  let r = run(code, 5)
+  print("result {r}")

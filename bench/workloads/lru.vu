@@ -1,0 +1,84 @@
+# An LRU cache: a map from key to slot, and a doubly linked list of slots kept in lists of
+# indices. Requests follow a skewed pattern; a miss computes the value and may evict.
+
+type Cache:
+  cap: Int
+  slot_of: {Str: Int}
+  keys: [Str]
+  vals: [Str]
+  prev: [Int]
+  next: [Int]
+  head: Int
+  tail: Int
+  hits: Int
+  misses: Int
+
+fn new_cache(cap: Int) -> Cache:
+  return Cache(cap, {}, [], [], [], [], -1, -1, 0, 0)
+
+fn unlink(var c: Cache, i: Int):
+  let p = c.prev[i]
+  let n = c.next[i]
+  if p >= 0: c.next[p] = n
+  else: c.head = n
+  if n >= 0: c.prev[n] = p
+  else: c.tail = p
+
+fn push_front(var c: Cache, i: Int):
+  c.prev[i] = -1
+  c.next[i] = c.head
+  if c.head >= 0: c.prev[c.head] = i
+  c.head = i
+  if c.tail < 0: c.tail = i
+
+fn compute(key: Str) -> Str:
+  var h = 0
+  for i in 0..key.len: h = (h * 131 + int(key[i])) % 1000003
+  return "v{h}:{key.len}"
+
+fn get(var c: Cache, key: Str) -> Str:
+  if key in c.slot_of:
+    let i = c.slot_of[key]
+    c.hits += 1
+    unlink(&c, i)
+    push_front(&c, i)
+    return c.vals[i] + ""
+  c.misses += 1
+  let v = compute(key)
+  if c.keys.len < c.cap:
+    let i = c.keys.len
+    c.keys.push(key)
+    c.vals.push(v + "")
+    c.prev.push(-1)
+    c.next.push(-1)
+    c.slot_of[key] = i
+    push_front(&c, i)
+  else:
+    let i = c.tail
+    unlink(&c, i)
+    c.slot_of.remove(c.keys[i])
+    c.keys[i] = key
+    c.vals[i] = v + ""
+    c.slot_of[key] = i
+    push_front(&c, i)
+  return v
+
+fn rnd(var seed: Int) -> Int:
+  seed = (seed * 1103515245 + 12345) % 2147483648
+  return seed >> 8
+
+fn main():
+  let n = arg(1, 5000000)
+  var c = new_cache(5000)
+  var seed = 9
+  var total = 0
+  for i in 0..n:
+    let r = rnd(&seed) % 100
+    var k = 0
+    if r < 70: k = rnd(&seed) % 4000
+    elif r < 95: k = rnd(&seed) % 40000
+    else: k = rnd(&seed) % 1000000
+    let key = "user:{k}"
+    let v = get(&c, key)
+    total += v.len
+  print("hits {c.hits} misses {c.misses} total {total} size {c.slot_of.len}")
