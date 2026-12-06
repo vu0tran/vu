@@ -2234,7 +2234,10 @@ fn nil_func(var g: tc.Prog, fs: Fs, var e: ssa.E, var ns: NS, o: Int) -> [Int]:
     let ns2 = fx.gr.succ[b].len
     for si in 0..ns2:
       var s2: {Str: Int} = {}
-      for k, v in st: s2[k] = v
+      # (the last edge takes the block's state itself: nothing reads it after)
+      if si == ns2 - 1: swap(&s2, &st)
+      else:
+        for k, v in st: s2[k] = v
       edge_state(&g, fs, &e, &ns, &fx, b, si, &s2, leaf.get(b, -1))
       let key = b * 1048576 + si
       var same = false
