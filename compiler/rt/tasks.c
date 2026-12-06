@@ -510,6 +510,9 @@ static void vu_switch_to(vu_task *t) {
     vu_task *from = vu_cur_task;
     if (t == from) return;
     if (!vu_has_started(t)) __atomic_store_n(&t->started, true, __ATOMIC_RELAXED);
+    /* (a thread's own context only waits for a task to run: switching out of it, a task starts running) */
+    if (from == &vu_base_task) __atomic_add_fetch(&vu_tasks_on, 1, __ATOMIC_RELAXED);
+    else if (t == &vu_base_task) __atomic_sub_fetch(&vu_tasks_on, 1, __ATOMIC_RELAXED);
     bool dying = from == vu_dead;
     from->top = vu_top;
     vu_top = t->top;
