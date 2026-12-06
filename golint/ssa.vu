@@ -232,23 +232,43 @@ fn noreturn_call(var g: tc.Prog, fs: Fs, var e: E, call: Int) -> Bool:
   if not g.pk[pk].std: return body_fact(&g, fs, &e, o, false)
   return errcheck.full_name(&g, fs, o) in e.std_noret
 
+# The answer for a function of another package of the module: worked out from its body (checked once
+# per worker, depbody), or found in g.facts, where every worker puts the answers it works out. An
+# answer depends only on the function (its package's functions are worked out afresh for it, and the
+# packages it calls can't call back: Go has no import cycles), so whichever worker shares it first,
+# it's the one any other would find. (One that read an answer still being worked out, 2, which can't
+# happen with those rules, is kept by its worker only.)
 fn body_fact(var g: tc.Prog, fs: Fs, var e: E, o: Int, pure: Bool) -> Bool:
-  if pure and o in g.body_pure: return g.body_pure[o] == 1
-  if not pure and o in g.body_noret: return g.body_noret[o] == 1
+  if pure and o in g.body_pure:
+    if g.body_pure[o] == 2: g.fact_busy = true
+    return g.body_pure[o] == 1
+  if not pure and o in g.body_noret:
+    if g.body_noret[o] == 2: g.fact_busy = true
+    return g.body_noret[o] == 1
+  let key = ("p" if pure else "n") + errcheck.full_name(&g, fs, o)
+  let known = g.facts.get(key, -1)
+  if known >= 0:
+    if pure: g.body_pure[o] = known
+    else: g.body_noret[o] = known
+    return known == 1
   let obj = depbody.body_func(&g, fs, o)
   if obj < 0: return false
   var child = new_e(g.opkg[obj], [])
   swap(&child.std_pure, &e.std_pure)
   swap(&child.std_noret, &e.std_noret)
+  let busy = g.fact_busy
+  g.fact_busy = false
   var result = false
   if pure:
-    g.body_pure[o] = 0
+    g.body_pure[o] = 2
     result = pure_fn(&g, fs, &child, obj)
-    if result: g.body_pure[o] = 1
+    g.body_pure[o] = 1 if result else 0
   else:
-    g.body_noret[o] = 0
+    g.body_noret[o] = 2
     result = fn_noret(&g, fs, &child, obj)
-    if result: g.body_noret[o] = 1
+    g.body_noret[o] = 1 if result else 0
+  if not g.fact_busy: g.facts.add(key, 1 if result else 0)
+  g.fact_busy = g.fact_busy or busy
   swap(&child.std_pure, &e.std_pure)
   swap(&child.std_noret, &e.std_noret)
   return result

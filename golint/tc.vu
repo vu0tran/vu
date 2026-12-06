@@ -169,6 +169,9 @@ type Prog:
   body_locals: {Int: [Int]} = {}
   body_noret: {Int: Int} = {}
   body_pure: {Int: Int} = {}
+  # (ssa.body_fact's answers, shared by the workers: one found by any worker isn't worked out again)
+  facts: SharedMap[Str, Int] = shared_map()
+  fact_busy: Bool = false   # (an answer still being worked out was read: the ones depending on it aren't shared)
   body_nil: {Int: [Int]} = {}
   # (sc_g3.imported_nil: an imported package's assignments and parents, built once for all its functions)
   nil_pk: {Int: NilPk} = {}
