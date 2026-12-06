@@ -1,0 +1,12 @@
+# attack: small lists freed past a thread's free-list limit after carving and the free-list hand-over were merged: a full list's buffer must go through vu_free_any (the C library's free aborted on a carved one, exit 134), not free
+# expect: output 20025393856
+fn main():
+  var keep: [[Int]] = []
+  for i in 0..200000: keep.push([i])
+  var t = 0
+  for l in keep: t += l[0]
+  keep.truncate(0)
+  var ws: [[Byte]] = []
+  for i in 0..200000: ws.push([byte(i % 256), 1, 2, 3, 4, 5, 6, 7, 8, 9])
+  for w in ws: t += int(w[0])
+  print("{t}")

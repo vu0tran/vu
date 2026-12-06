@@ -7838,6 +7838,12 @@ fn append_fused(var g: G, n: Node, target: Str) -> Bool:
   let root = root_name_node(n.kids[0])
   if root == "" or mentions_name(rhs, root) or has_try(rhs) or has_orelse(rhs): return false
   if rhs.k == "bin" and rhs.op == "+":
+    # (s += a + "...{x}...": every piece of the interpolation put into s too, as for s += "{a}...{x}...")
+    let f = str_fold(&g, rhs)
+    if f.k == "str":
+      append_interp(&g, f, target)
+      return true
+  if rhs.k == "bin" and rhs.op == "+":
     let ops = str_chain(&g, rhs)
     if ops.len < 2: return false
     # (a literal piece is put with its length known to the C compiler, with no temporary)
@@ -7880,24 +7886,28 @@ fn append_fused(var g: G, n: Node, target: Str) -> Bool:
     emit(&g, "{{ vu_str_room(&" + target + ", {text.len}); vu_str_put(&" + target + ", (const uint8_t *)" + cstr(text) + ", {text.len}); }}")
     return true
   if rhs.k == "str" and not all_text(rhs):
-    var sl: [Str] = []
-    for part in rhs.kids:
-      if part.k == "text":
-        sl.push("vu_str_room(&" + target + ", {part.v.len}); vu_str_put(&" + target + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
-        continue
-      let x = part.kids[0]
-      if probe_type(&g, x) == "Str":
-        if part.name != "" or part.name2 != "" or part.op != "" or part.prec != -1:
-          err(g, x.line, "format specs like :8 apply to numbers, not strings")
-        let b = bw_begin(&g, x, "")
-        let r = bw_end(&g, x, b, "({{ vu_str_room(&" + target + ", (" + b.code + ").len); vu_str_put(&" + target + ", (" + b.code + ").data, (" + b.code + ").len); }})", "~void")
-        sl.push(r.code + ";")
-      else:
-        let fo = fmt_one(&g, x, part)
-        sl.push(fmt_cat(target, fo.code, fo.ty))
-    emit(&g, "{{ " + join(sl, " ") + " }}")
+    append_interp(&g, rhs, target)
     return true
   return false
+
+# s += "...{x}...": each piece put into s
+fn append_interp(var g: G, rhs: Node, target: Str):
+  var sl: [Str] = []
+  for part in rhs.kids:
+    if part.k == "text":
+      sl.push("vu_str_room(&" + target + ", {part.v.len}); vu_str_put(&" + target + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
+      continue
+    let x = part.kids[0]
+    if probe_type(&g, x) == "Str":
+      if part.name != "" or part.name2 != "" or part.op != "" or part.prec != -1:
+        err(g, x.line, "format specs like :8 apply to numbers, not strings")
+      let b = bw_begin(&g, x, "")
+      let r = bw_end(&g, x, b, "({{ vu_str_room(&" + target + ", (" + b.code + ").len); vu_str_put(&" + target + ", (" + b.code + ").data, (" + b.code + ").len); }})", "~void")
+      sl.push(r.code + ";")
+    else:
+      let fo = fmt_one(&g, x, part)
+      sl.push(fmt_cat(target, fo.code, fo.ty))
+  emit(&g, "{{ " + join(sl, " ") + " }}")
 
 fn has_orelse(e: Node) -> Bool:
   if e.k == "orelse": return true

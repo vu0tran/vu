@@ -1,0 +1,27 @@
+# attack: strings in every size class and list buffers of many sizes made on par worker threads and dropped on the main thread, far past the per-thread free lists' limits (whole lists handed to the other threads as batches and taken back), round after round, every value checked after its buffer was reused
+# expect: output total 473623004
+fn main():
+  var total = 0
+  for rnd in 0..5:
+    var rows: [[Str]] = []
+    var lists: [[[Int]]] = []
+    for i in 0..32:
+      rows.push([])
+      lists.push([])
+    par for i in 0..32:
+      for j in 0..1500:
+        let n = (i * 7 + j * 13 + rnd) % 300
+        var s = ""
+        for h in 0..n / 2: s += "ab"
+        s += "{j}"
+        rows[i].push(s)
+        var xs: [Int] = []
+        for k in 0..j % 140: xs.push(k + i)
+        lists[i].push(xs)
+    for i in 0..32:
+      for j in 0..rows[i].len:
+        let s = rows[i][j]
+        total = (total + s.len * (j + 1) + int(s[s.len - 1])) % 1000000007
+      for xs in lists[i]:
+        for x in xs: total = (total + x) % 1000000007
+  print("total {total}")

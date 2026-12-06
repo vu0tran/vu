@@ -1,0 +1,24 @@
+# attack: list literals of several element sizes (Int, Str, lists, Float) and closures whose environments escape into a list, made and dropped over and over (their buffers come from and go back to the free lists by the inlined paths), every value read after the buffers were reused
+# expect: output total 66005400
+fn make(a: Int, name: Str) -> fn(Int) -> Int:
+  return own fn(x: Int) => a * x + name.len
+
+fn main():
+  var total = 0
+  for r in 0..300:
+    var fs: [fn(Int) -> Int] = []
+    for k in 0..40:
+      let a = r * 7 + k
+      var name = "n"
+      for j in 0..k % 5: name += "{k % 13}"
+      fs.push(make(a, name))
+    for f in fs:
+      for x in 0..3:
+        total = (total + f(x)) % 1000000007
+    for i in 0..200:
+      let xs = [i, i + 1, i + 2]
+      let ys = ["{i}", "b"]
+      let zs = [[i], [i, i], []]
+      let w = [1.5 * float(i), 2.5]
+      total = (total + xs[0] + xs[1] + xs[2] + ys[0].len + ys[1].len + zs[1].len + int(w[0] + w[1])) % 1000000007
+  print("total {total}")
