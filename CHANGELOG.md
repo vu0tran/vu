@@ -8285,3 +8285,61 @@ values read from other lists; calc's time is mostly allocating its tree nodes. A
 4. Row proofs: rows shorter than the first, a row replaced or pushed to inside the loop, a row
    index that moves in the inner loop, a row chosen by a field, a row index past the end (2007-2010;
    the panics match the compiler before the change). Nothing found. The full gate was not run.
+
+## vgolint, vjq and json profiled again (branch r2v)
+
+Profiled after the previous speed rounds (lent strings, nilness facts per package, byte scans
+through field chains and the rest). What was left, with the general fixes first:
+
+- **Pushes onto a list in a field** (`t.k.push(e)`, `t.a.b.push(e)`) in a counted loop are made
+  room for once and stored in place, as pushes onto a list variable already were, when the loop
+  names the struct nowhere else (nothing else in it can reach the list). Lists in a `for var`
+  element or a map value are left as written.
+- **Copy loops grow their list by doubling.** `for i in a..b: out.push(src[i])`, turned into one
+  memmove, made room for exactly b - a more elements: a copy loop run again and again onto one list
+  (a few elements each time) copied the whole list each time. A loop copying 7 elements 200,000
+  times: 132 M → 43 M instructions.
+- `s += t[a..b]` copies a short slice with two overlapping loads instead of calling memmove (json
+  3.086 → 3.063 G, median of 7).
+- vgolint: the workers share the facts `ssa.body_fact` works out from the bodies of the module's
+  own functions (does it return, is it pure), in a SharedMap keyed by the function's full name. Each
+  worker had worked out, and type-checked bodies for, every one it needed: 18.8 G with 10 workers
+  against 13.4 G with one, most of the difference in `depbody.package_body`. An answer depends only
+  on the function (its package's functions are worked out afresh for each answer, and the packages
+  it calls can't call back: Go has no import cycles), so whichever worker shares it first, it's the
+  one any other would have found; one that read an answer still being worked out (which those rules
+  rule out) stays with its worker. `ast.append` copies a file's tree a column at a time, each column
+  a memmove or a fused push. Computing every fact of a package once its bodies are checked (to save
+  other workers checking them) measured worse (17.9-18.0 G) and was dropped.
+- vjq: `type` gives one of six strings made before the first input, not a new string each call
+  (`numbers` is `select(type == "number")`): vjq_big 5.38 → 4.90 G. A string with escapes is checked
+  for bad UTF-8 only when a raw byte of 128 or more follows its first escape (escapes only make valid
+  sequences, and the bytes before were checked by the scan): 5.57 → 5.37 G. `fed_lines` counts the
+  whole lines of a file in one loop: 4.89 → 4.82 G. Copying the runs between escapes in one move,
+  and skipping indentation 16 bytes at a time, measured worse on these short runs and were dropped.
+
+Measured against 7d298ae3 (instructions retired, median of 5, Apple M1 Max, every output's md5 the
+same): vgolint 18.72 → 16.65 G (-11%), vjq_big 5.58 → 4.83 G (-13.5%), vjq 2.04 → 1.97 G (-3%),
+json 3.05 → 3.06 G in the suite's run (3.086 → 3.063 G interleaved, median of 7), vuc check 2.64 →
+2.60 G, vuc building C 2.95 → 2.92 G, vlint 2.14 → 2.06 G (it varies by about that between runs), the
+benchmarks unchanged. vgolint with one worker: 13.39 → about 13.1 G.
+
+Attack rounds:
+1. Field pushes and copy loops: values, empty and backwards ranges, a var parameter, nested fields,
+   a list that already had room, a copy loop run 200,000 times onto a field and onto a variable, a
+   list copied onto itself, an element that panics midway (2150-2152). Nothing found.
+2. Elements that are structs, Bools (also with `VU_BITS=1`), Bytes and Floats, a let before the
+   push, a recursive struct's field, loops that name the struct elsewhere, `for var` elements, map
+   values, a fused push in a par loop's body, a range too long to make room for (2153, 2154).
+   Nothing found; two mistakes were mine (`by` is a keyword, a hand-computed sum).
+3. vgolint's shared facts: the same output (md5) on x/tools with 1, 3, 7 and 10 workers and
+   `--default=all`, and through the result cache, before and after; repeated runs give the same
+   output. vjq: jq's own tests (721 of 721), `-c .` on the 65 MB document, 3,000 strings mixing
+   escapes, surrogates and bad UTF-8, `type` as keys, under `--seq`, `--stream`, `--run-tests` and
+   `inputs`, and line numbers over several files, long lines, CRLF and standard input, all the same
+   as before. Nothing found.
+
+Found and not fixed: vgolint's output depends on how many workers run on x/tools (a govet
+ifaceassert report in go/callgraph/cha/cha.go:63 appears with `-j 3`, not with 10), in the
+compiler before these changes as after. The full targeted suite passed (1367); the full gate was
+not run.
