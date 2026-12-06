@@ -1,0 +1,67 @@
+# attack: lent strings through views of views, Str parameters, loops with break and early returns, recursion, and a var parameter changed by a nested call
+# expect: output cab cab|w2 w2 w2|beta-3|e,d,c|ok:no|q|gamma
+type T:
+  names: [Str]
+  s: [Int]
+
+fn nm(t: T, n: Int) -> Str:
+  return t.names[t.s[n]] + ""
+
+fn same(s: Str) -> Str:
+  return s
+
+fn word(s: Str, i: Int) -> Str:
+  if i == 0: return s
+  return s[0..i]
+
+fn touch(var t: T):
+  t.names[t.s[0]] = "TOUCHED"
+  t.names.push("x{t.names.len}")
+
+fn find_first(t: T, want: Str) -> Str:
+  for i in 0..t.s.len:
+    let w = nm(t, i)
+    if w.startswith(want): return w
+  return "none"
+
+fn deep(t: T, n: Int) -> Str:
+  if n == 0: return t.names[0]
+  let x = deep(t, n - 1)
+  return x
+
+fn via(var t: T) -> Str:
+  let a = nm(t, 0)
+  touch(&t)
+  return a + ":" + nm(t, t.s.len - 1)
+
+fn main():
+  var t = T(["alpha", "banana", "cab"], [2, 0, 1])
+  let v = nm(t, 0)
+  let w = same(v)
+  t.names[2] = "changed"
+  var out = ["{v} {w}"]
+  var t2 = T(["w2", "y"], [0, 1])
+  let a = same(nm(t2, 0))
+  let b = word(nm(t2, 0), 0)
+  let c = word(a, 0)
+  t2.names[0] = "Q"
+  out.push("{a} {b} {c}")
+  var t3 = T(["alpha", "beta", "gamma"], [0, 1, 2])
+  out.push(find_first(t3, "be") + "-{t3.s.len}")
+  var got: [Str] = []
+  var t4 = T(["c", "d", "e", "f"], [2, 1, 0, 3])
+  for i in 0..t4.s.len:
+    let x = nm(t4, i)
+    if x == "f": break
+    got.push(x)
+    t4.names[t4.s[i]] = "gone"
+  out.push(",".join(got))
+  var t5 = T(["ok", "no"], [0, 1, 1, 1, 1, 1, 1])
+  let r = via(&t5)
+  out.push(r)
+  var t6 = T(["q"], [0])
+  let d = deep(t6, 5)
+  t6.names[0] = "Z"
+  out.push(d)
+  out.push(nm(t3, 2))
+  print("|".join(out))

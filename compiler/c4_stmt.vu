@@ -2094,6 +2094,9 @@ fn s_let(var g: G, n: Node) -> Bool:
     if e.kids[0].kids[0].flag: bit = "true"
     emit(&g, "vu_bits " + bname + " = vu_bits_new(" + cnt.code + ", " + bit + ", {n.line});")
     return false
+  if not n.flag and spare < 0 and (ty == "" or ty == "Str") and e.k == "call" and not (n.id in g.rgn_ok):
+    let roots = vr_roots(&g, e)
+    if roots.len > 0: return vr_let(&g, n, roots)
   var c = CT("", "")
   if not n.flag and (e.k == "name" or e.k == "field" or e.k == "index"):
     let r = gen(&g, e, ty)
@@ -2242,6 +2245,36 @@ fn soft_path_push(var g: G, si: Int, p: Place):
   var sp = "?"
   if p.ok and soft_root(g, p.root) == p.root: sp = soft_path(g, p.root, p.code)
   g.scopes[si].soft_paths.push(sp)
+
+# let x = f(...) where f has a lending copy (vr_roots): x is a view of the string f lends, like let x =
+# s[a..b]: if a variable it may point into (roots) is about to change or be moved while x is in scope,
+# x takes its own copy just before (soft_copy). (What the copy returns instead, a string of its own, is
+# a hidden local, dropped with the scope.)
+fn vr_let(var g: G, n: Node, roots: [Int]) -> Bool:
+  let e = n.kids[0]
+  g.vr_ids[e.id] = true
+  let c = value(&g, e, "Str")
+  g.vr_ids.remove(e.id)
+  if c.ty != "Str": err(g, n.line, "internal: a lent string's call gave a " + tn(c.ty))
+  let hv = tmp(&g)
+  let hvv = new_var(&g, "$" + hv, "Str", hv, "local", true, false, n.line)
+  declare(&g, hvv)
+  emit(&g, "vu_str " + hv + " = " + c.code + ";")
+  let ot = tmp(&g)
+  let ov = new_var(&g, "$" + ot, "Str", ot, "local", true, false, n.line)
+  declare(&g, ov)
+  emit(&g, "vu_str " + ot + " = {{0}};")
+  let vc = var_cname(&g, n.name)
+  let v = new_var(&g, n.name, "Str", vc, "view", false, true, n.line)
+  declare(&g, v)
+  emit(&g, "vu_str *" + vc + " = &" + hv + ";")
+  hc_decl(&g, v)
+  let si = g.scopes.len - 1
+  for r in roots:
+    g.scopes[si].softs.push(v)
+    g.scopes[si].soft_roots.push(soft_root(g, r))
+    g.scopes[si].soft_owns.push(ot)
+  return false
 
 fn bool_c(b: Bool) -> Str:
   if b: return "1"
@@ -2716,13 +2749,20 @@ fn s_return(var g: G, n: Node) -> Bool:
     emit(&g, "return;")
     close(&g)
     return true
-  # return NAME of a local Str: nothing runs after it, so the string moves out (not copied) even from
-  # inside a loop or an inner block, where it isn't the variable's last use by position
-  if n.kids[0].k == "name" and ret == "Str":
-    let rvar = lookup(g, n.kids[0].name)
-    if rvar >= 0 and g.vars[rvar].kind == "local" and g.vars[rvar].ty == "Str": g.ret_mv = rvar
-  let c = stmt_value(&g, n.kids[0], ret)
-  g.ret_mv = -1
+  var lent = ""
+  if g.vr_on and ret == "Str" and not g.fails and g.boxret == "":
+    let x = n.kids[0]
+    if x.k == "bin" and x.op == "+" and x.kids[1].k == "str" and all_text(x.kids[1]) and text_of(x.kids[1]) == "": lent = vr_lend(&g, x.kids[0])
+    else: lent = vr_lend(&g, x)
+  var c = CT(lent, "Str")
+  if lent == "":
+    # return NAME of a local Str: nothing runs after it, so the string moves out (not copied) even from
+    # inside a loop or an inner block, where it isn't the variable's last use by position
+    if n.kids[0].k == "name" and ret == "Str":
+      let rvar = lookup(g, n.kids[0].name)
+      if rvar >= 0 and g.vars[rvar].kind == "local" and g.vars[rvar].ty == "Str": g.ret_mv = rvar
+    c = stmt_value(&g, n.kids[0], ret)
+    g.ret_mv = -1
   let rv = tmp(&g)
   open(&g, "{{")
   emit(&g, ct(g, ret) + " " + rv + " = " + c.code + ";")
@@ -2731,6 +2771,86 @@ fn s_return(var g: G, n: Node) -> Bool:
   elif g.boxret != "": emit(&g, "VU_SLOT_LATE(" + g.boxret + ", vu_bn); *vu_bn = " + rv + "; return vu_bn;")
   else: emit(&g, "return " + rv + ";")
   close(&g)
+  return true
+
+# ---- Lent strings
+# A function returning Str that somewhere returns a string inside one of its parameters (return
+# t.names[i], return p.name + "") copies it there, and a caller that only lends the result to another
+# call (doc(src_of(dp, i))) frees the copy right after. Such a call calls the function's lending copy
+# fn_f__v instead (vr_call_ok, gen_vr_copies), whose returns of a parameter's string give a view of it
+# (cap -1, never freed; static text stays cap 0) and whose other returns are as in f: the caller frees
+# its temporary as before, which does nothing to a view. The view is good while the variables it
+# points into don't change, which vr_call_ok makes sure of for the rest of the outer call.
+
+# The C of a view of the string e reads inside a parameter (not own) of the lending copy being
+# generated, or "" (e isn't such a variable, field or element).
+fn vr_lend(var g: G, e: Node) -> Str:
+  if not vr_syn_place(e): return ""
+  let rn = root_name_node(e)
+  if not (rn in g.vr_params): return ""
+  let v = lookup(g, rn)
+  if v < 0 or g.vars[v].kind != "param": return ""
+  let p = place(&g, e)
+  if not p.ok or p.ty != "Str" or p.bits != "" or p.nlw != "": return ""
+  read_check(g, p, e.line)
+  return "vu_str_lend(&" + p.code + ")"
+
+# A variable, or a field or element of one (by syntax)
+fn vr_syn_place(e: Node) -> Bool:
+  if e.k == "name": return true
+  if e.k == "field" or e.k == "index": return e.kids.len > 0 and vr_syn_place(e.kids[0])
+  return false
+
+# The variables (by base) whose strings call a may lend, when a calls a function with a lending copy
+# (vr_ok) and each argument of a that isn't a plain value is a variable or a part of one; else none.
+fn vr_roots(var g: G, a: Node) -> [Int]:
+  var out: [Int] = []
+  if g.par_on or a.k != "call" or a.kids.len == 0 or a.kids[0].k != "name": return out
+  let f = a.kids[0].name
+  if not (f in g.vr_ok) or lookup(g, f) >= 0: return out
+  if a.kids.len - 1 != g.fns[f].params.len: return out
+  var roots: [Int] = []
+  for k in 1..a.kids.len:
+    if a.kids[k].k != "arg" or a.kids[k].name != "" or a.kids[k].kids.len == 0: return out
+    if is_scalar(g.fns[f].params[k - 1].ty): continue
+    var rn = ""
+    if a.kids[k].kids[0].k == "ref":
+      if a.kids[k].kids[0].kids.len > 0 and vr_syn_place(a.kids[k].kids[0].kids[0]): rn = root_name_node(a.kids[k].kids[0].kids[0])
+    elif vr_syn_place(a.kids[k].kids[0]): rn = root_name_node(a.kids[k].kids[0])
+    if rn == "": return out
+    let v = lookup(g, rn)
+    if v < 0: return out
+    roots.push(base_of(g, v))
+  return roots
+
+# Whether evaluating e may change ('&', push...) one of the variables roots
+fn vr_touches(var g: G, e: Node, roots: [Int]) -> Bool:
+  var m: {Int: Bool} = {}
+  mutated_roots(&g, e, &m)
+  for r, _ in m:
+    if has_int(roots, base_of(g, r)): return true
+  return false
+
+# Whether one of the variables roots has been moved (wholly or maybe)
+fn vr_moved(g: G, roots: [Int]) -> Bool:
+  for v in roots:
+    if g.vars[v].state != "no": return true
+  return false
+
+# Whether argument j of call e, itself a call a, lent to a read-only Str parameter, may call a's lending
+# copy: vr_roots, and no other argument of e changes or moves any of those variables (moves are checked
+# again once every argument is made: call_args).
+fn vr_call_ok(var g: G, e: Node, params: [Param], j: Int, a: Node) -> Bool:
+  let roots = vr_roots(&g, a)
+  if roots.len == 0: return false
+  for k in 1..e.kids.len:
+    if k == j + 1 or e.kids[k].kids.len == 0: continue
+    if vr_touches(&g, e.kids[k].kids[0], roots): return false
+    if k - 1 < params.len and params[k - 1].is_own and not is_scalar(params[k - 1].ty):
+      let rn = root_name_node(e.kids[k].kids[0])
+      if rn != "":
+        let v = lookup(g, rn)
+        if v >= 0 and has_int(roots, base_of(g, v)): return false
   return true
 
 fn loop_exit(var g: G, n: Node, word: Str) -> Bool:

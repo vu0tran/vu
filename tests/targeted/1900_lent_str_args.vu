@@ -1,0 +1,59 @@
+# attack: a call returning a parameter's string, lent to another call (fn_f__v), while another argument changes or moves what it points into
+# expect: output cab|alpha+1|banana:alpha|n3+4|cab/3|cab/6|alpha=2|p:q|banana#3
+type T:
+  names: [Str]
+  s: [Int]
+
+fn nm(t: T, n: Int) -> Str:
+  return t.names[t.s[n]] + ""
+
+fn pick(t: T, n: Int) -> Str:
+  if n >= t.s.len: return "n{n}"
+  return t.names[t.s[n]]
+
+fn grow(var t: T) -> Int:
+  for _ in 0..40: t.names.push("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx{t.names.len}")
+  t.names[t.s[0]] = "changed"
+  return t.names.len - 40 + 3
+
+fn drop_t(own t: T) -> Int:
+  return t.names.len
+
+fn two(a: Str, b: Str) -> Str:
+  return a + ":" + b
+
+fn plus(a: Str, n: Int) -> Str:
+  return a + "+{n}"
+
+fn slash(a: Str, n: Int) -> Str:
+  return a + "/{n}"
+
+fn eq(a: Str, n: Int) -> Str:
+  return a + "={n}"
+
+fn hash(a: Str, n: Int) -> Str:
+  return a + "#{n}"
+
+fn first(s: Str) -> Str:
+  return s
+
+fn main():
+  var t = T(["alpha", "banana", "cab"], [2, 0, 1])
+  var out: [Str] = []
+  out.push(first(nm(t, 0)))
+  out.push(plus(nm(t, 1), 1))
+  out.push(two(pick(t, 2), pick(t, 1)))
+  out.push(plus(pick(t, 3), 4))
+  out.push(slash(nm(t, 0), t.names.len))
+  # another argument changes t after the first is made: the plain call (a copy), or the view would
+  # point into a freed or changed string
+  out.push(slash(nm(t, 0), grow(&t)))
+  t.names[2] = "cab"
+  t.names[0] = "alpha"
+  # another argument moves t into the call, which frees it before reading the first
+  var t2 = T(["alpha", "banana"], [0, 1, 0])
+  out.push(eq(nm(t2, 0), drop_t(t2)))
+  let u = T(["p", "q", "r"], [0, 1, 2])
+  out.push(two(nm(u, 0), nm(u, 1)))
+  out.push(hash(nm(t, 2), t.s.len))
+  print("|".join(out))

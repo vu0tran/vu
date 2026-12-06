@@ -333,6 +333,11 @@ static void vu_out(const void *p, size_t n, bool nl) {
 /* par loops running in the process now (the C runtime's check that an extern call isn't inside one
    asks OpenMP only while one is) */
 VU_G int64_t vu_par_live;
+/* tasks running now (on their threads, not waiting: tasks.c, vu_switch_to). While there are as many
+   as the pool has threads, every core already has work: a loop the compiler made parallel by itself
+   (vu_par_run_auto, vu_red_nch, vu_pm_go) runs as written on its own thread, as its chunks would only
+   take turns with the tasks on the same cores. */
+VU_G int vu_tasks_on;
 #if defined(VU_PAR) && defined(_OPENMP)
 int omp_get_max_threads(void);
 static inline int vu_par_threads(void) { int t = omp_get_max_threads(); return t > 0 ? t : 1; }
@@ -355,6 +360,11 @@ static int vu_par_threads(void) {
 }
 #else
 static inline int vu_par_threads(void) { return 1; }
+#endif
+#if defined(VU_PAR) && !defined(_OPENMP)
+static inline bool vu_par_crowded(void) { return __atomic_load_n(&vu_tasks_on, __ATOMIC_RELAXED) >= vu_par_threads(); }
+#else
+static inline bool vu_par_crowded(void) { return false; }
 #endif
 /* A line in the chunks of an unordered loop or a parallel map (a par loop's body, which other par
    loops leave out: the pool's threads share the loop's frame): written only while no chunk runs on
@@ -1776,6 +1786,8 @@ static vu_str vu_str_dup(const vu_str *s) { vu_str r = {0}; vu_str_cat_bytes(&r,
 /* s + "" (str_op): a copy of s, sharing static text (cap 0), which is never freed, as vu_str_concat
    does, inline instead of through the general concatenation */
 static inline vu_str vu_str_copy(const vu_str *s) { return s->cap == 0 ? *s : vu_str_dup(s); }
+/* s lent (a lending copy's return, gen_vr_copies): a view of its bytes, never freed; static text as it is */
+static inline vu_str vu_str_lend(const vu_str *s) { vu_str r = *s; if (r.cap != 0) r.cap = -1; return r; }
 /* ---- Unicode. Strings are bytes; where characters matter (s.chars(), ord, chr, s.upper()) they're
    read as UTF-8, as Python's decode(errors="replace") reads them: a byte that can't start a character,
    or the cut-off start of one, is one unit, shown as U+FFFD. */
@@ -3172,7 +3184,7 @@ static void vu_par_run_auto(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
        when each catches its own, vu_rt_one, and the loop as written then runs on the caller's thread) */
     lib = vu_lib_jmp != NULL && fn != vu_rt_one;
 #endif
-    if (n == 1 || cnt < 2 || vu_par_inside || lib || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) {
+    if (n == 1 || cnt < 2 || vu_par_inside || lib || vu_par_crowded() || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) {
         fn(ctx, 0, cnt);
         return;
     }
@@ -3325,7 +3337,7 @@ static void vu_par_run_try_ck(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck
 static int64_t vu_red_nch(int64_t a, int64_t b) {
     if (b <= a) return 0;
     int n = vu_par_threads();
-    if (n == 1 || vu_par_inside || vu_red_deep || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) return 1;
+    if (n == 1 || vu_par_inside || vu_red_deep || vu_par_crowded() || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) return 1;
     uint64_t s = (uint64_t)b - (uint64_t)a, c = (uint64_t)n * 16;
     return (int64_t)(s < c ? s : c);
 }
@@ -3362,7 +3374,7 @@ static inline int64_t vu_pm_nch(int64_t a, int64_t b) {
    in an exported function or once a worker is parked; then the rest runs in order, onto the lists. */
 static bool vu_pm_go(int64_t t0, int64_t nch) {
     /* (one chunk left would run on this thread anyway: vu_par_run_auto) */
-    if (nch < 3 || vu_par_threads() == 1 || vu_par_inside || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) return false;
+    if (nch < 3 || vu_par_threads() == 1 || vu_par_inside || vu_par_crowded() || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) return false;
 #ifndef __wasi__
     if (vu_lib_jmp != NULL) return false;
 #endif

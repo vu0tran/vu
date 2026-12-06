@@ -25,7 +25,12 @@ fn package_body(var g: tc.Prog, fs: Fs, dep: Int) -> Int:
   let target = g.cur_target
   var locals: [Int] = []
   swap(&locals, &g.locals)
-  let pi = tc.add_target(&g, fs, path, dir, sources)
+  var pi = -1
+  if files.value.paths.len == sources.len:
+    var paths: [Str] = []
+    for x in files.value.paths: paths.push(x + "")
+    pi = tc.add_target_shared(&g, fs, path, dir, paths, sources)
+  else: pi = tc.add_target(&g, fs, path, dir, sources)
   g.cur_target = target
   swap(&locals, &g.locals)
   g.body_locals[pi] = locals

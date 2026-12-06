@@ -784,6 +784,8 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
     root_line.push(cline)
     ref_v.push(base_of(g, croot))
     ref_arg.push(-1)
+  var vr_js: [Int] = []   # (arguments that call a lending copy, and their line in pre: vr_call_ok)
+  var vr_at: [Int] = []
   var def_idx: [Int] = []
   var def_place: [Place] = []
   var def_line: [Int] = []
@@ -870,7 +872,13 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       codes.push("&" + th)
       continue
     else:
+      # (a call whose string result may be lent: its function's lending copy, vr_call_ok)
+      var vr = pt == "Str" and vr_call_ok(&g, e, params, j, a)
+      if vr: g.vr_ids[a.id] = true
       let r = gen(&g, a, pt)
+      if vr:
+        g.vr_ids.remove(a.id)
+        vr = not r.p.ok and r.code.find("fn_" + a.kids[0].name + "__v(", 0) >= 0
       # a borrowing closure can be passed where a function value is borrowed
       let lent = tkind(g, r.ty) == "lfn" and owned_fn(r.ty) == pt
       if tkind(g, pt) == "iface" and r.ty != pt and implements(g, r.ty, pt):
@@ -933,6 +941,9 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           post.push("VU_RGN_DROP(" + rv + ", " + dc[0..dc.len - 1] + ");")
         else:
           pre.push(ct(g, pt) + " " + tv + " = " + code + ";")
+          if vr:
+            vr_js.push(j)
+            vr_at.push(pre.len - 1)
           if not is_copy(g, pt) and not lent: post.push(drop_code(g, pt, tv))
         if by_value(g, pt): codes.push(tv)
         else: codes.push("&" + tv)
@@ -951,6 +962,11 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       pre.push(ct(g, def_ty[di]) + " " + tv + " = " + mc + ";")
       mc = tv
     codes[def_idx[di]] = mc
+  # (a lent string whose variables another argument moved after all: the plain call, which copies)
+  for q in 0..vr_js.len:
+    let a = e.kids[vr_js[q] + 1].kids[0]
+    let roots = vr_roots(&g, a)
+    if vr_moved(g, roots): pre[vr_at[q]] = pre[vr_at[q]].replace("fn_" + a.kids[0].name + "__v(", "fn_" + a.kids[0].name + "(")
   for i in 0..root_v.len:
     if root_mut[i]:
       var count = 0
@@ -1060,6 +1076,12 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
     return wrap(&g, pre, "(" + ck + g.extern_where[name] + "), fn_" + name + "(" + join(codes, ", ") + "))", post, ret)
   let ks = kspec(&g, name, params, codes, pre)
   if ks != "": return wrap(&g, pre, "fn_" + ks + "(" + join(codes, ", ") + ")", post, ret)
+  if spawn_line == 0 and ret == "Str" and g.vr_ids.get(e.id, false) and g.vr_ok.get(name, false):
+    # (its result is only lent: the copy that lends a parameter's string instead of copying it)
+    if not (name in g.vr_done):
+      g.vr_done[name] = true
+      g.vr_want.push(name + "")
+    return wrap(&g, pre, "fn_" + name + "__v(" + join(codes, ", ") + ")", post, ret)
   return wrap(&g, pre, "fn_" + name + "(" + join(codes, ", ") + ")", post, ret)
 
 # The copy of function name for a call passing [Int]s kept narrow to the parameters in m (made once

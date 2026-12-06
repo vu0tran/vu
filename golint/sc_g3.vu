@@ -2565,6 +2565,15 @@ fn nil_parents(var g: tc.Prog, fs: Fs, pi: Int, roots: [Int], var ns: NS):
           fstack.push(fx0)
           ns.parent[stack[j]] = x
 
+fn nil_pk_swap(var k: tc.NilPk, var ns: NS):
+  swap(&k.rhs, &ns.rhs)
+  swap(&k.xrhs, &ns.xrhs)
+  swap(&k.xstmt, &ns.xstmt)
+  swap(&k.parent, &ns.parent)
+  swap(&k.encl, &ns.encl)
+  swap(&k.outer, &ns.outer)
+  swap(&k.defs, &ns.defs)
+
 fn imported_nil(var g: tc.Prog, fs: Fs, var e: ssa.E, o: Int) -> [Int]:
   if o in g.body_nil:
     var cached: [Int] = []
@@ -2574,18 +2583,28 @@ fn imported_nil(var g: tc.Prog, fs: Fs, var e: ssa.E, o: Int) -> [Int]:
   if obj < 0: return []
   g.body_nil[o] = []
   let pi = g.opkg[obj]
-  var roots: [Int] = []
-  for r in g.pk[pi].roots: roots.push(r)
-  let nodes = vet.preorder(g.pk[pi].t, roots)
   var ns = NS({}, {}, "", false, {}, {}, {}, [], {}, {}, {}, {})
-  nil_defs(g, pi, nodes, &ns)
-  nil_parents(&g, fs, pi, roots, &ns)
+  # (the package's assignments and parents are the same for each of its functions: built once, kept in
+  # g.nil_pk and lent to ns while this one is analysed)
+  let lend = not (pi in g.nil_pk) or not g.nil_pk[pi].busy
+  if lend and pi in g.nil_pk: nil_pk_swap(&g.nil_pk[pi], &ns)
+  else:
+    var roots: [Int] = []
+    for r in g.pk[pi].roots: roots.push(r)
+    let nodes = vet.preorder(g.pk[pi].t, roots)
+    nil_defs(g, pi, nodes, &ns)
+    nil_parents(&g, fs, pi, roots, &ns)
+    if lend: g.nil_pk[pi] = tc.NilPk()
+  if lend: g.nil_pk[pi].busy = true
   var child = ssa.new_e(pi, [])
   swap(&child.std_noret, &e.std_noret)
   swap(&child.std_pure, &e.std_pure)
   let result = nil_func(&g, fs, &child, &ns, obj)
   swap(&child.std_noret, &e.std_noret)
   swap(&child.std_pure, &e.std_pure)
+  if lend:
+    nil_pk_swap(&g.nil_pk[pi], &ns)
+    g.nil_pk[pi].busy = false
   for v in result: g.body_nil[o].push(v)
   return result
 
