@@ -11417,10 +11417,6 @@ fn block(var g: G, b: Node, loop: Bool) -> Bool:
   push_scope(&g, loop)
   return run_block(&g, b)
 
-fn last_names(e: Node, i: Int, want: {Str: Bool}, var last: {Str: Int}):
-  if e.k == "name" and (e.name in want or e.name.startswith("$")): last[e.name] = i
-  for k in e.kids: last_names(k, i, want, &last)
-
 fn count_names(e: Node, want: {Str: Bool}, var counts: {Str: Int}):
   if e.k == "name" and (e.name in want or e.name.startswith("$")): counts[e.name] = counts.get(e.name, 0) + 1
   for k in e.kids: count_names(k, want, &counts)
@@ -11892,10 +11888,16 @@ fn stmts(var g: G, b: Node) -> Bool:
   var div = false
   # (each name's last statement in the block, and its mentions in the current one: whether a Str
   # variable can be moved rather than copied)
+  # (one walk a statement: its counts, kept for when it's generated, give each name's last statement)
   let want = rest_want(g, b)
-  var r = Rest(0, {}, {}, rest_want(g, b))
-  for i in 0..b.kids.len: last_names(b.kids[i], i, want, &r.last)
-  g.rest.push(r)
+  var last: {Str: Int} = {}
+  var all_counts: [{Str: Int}] = []
+  for i in 0..b.kids.len:
+    var counts: {Str: Int} = {}
+    count_names(b.kids[i], want, &counts)
+    for nm, _ in counts: last[nm] = i
+    all_counts.push(counts)
+  g.rest.push(Rest(0, last, {}, want))
   # (a [b] * n the rest of the block only indexes may be kept as bits: see bits_reads and s_let)
   for i in 0..b.kids.len:
     if g.lean: break
@@ -11937,7 +11939,7 @@ fn stmts(var g: G, b: Node) -> Bool:
     g.rest[g.rest.len - 1].idx = i
     if stack_list_ok(&g, b, i): g.stack_lets[st.id] = true
     var counts: {Str: Int} = {}
-    count_names(st, want, &counts)
+    swap(&counts, &all_counts[i])
     g.rest[g.rest.len - 1].cur = counts
     # VU_AT records the line for panic backtraces (quick builds only; nothing in optimized builds).
     # A par loop body runs on several threads at once, so it doesn't write the frame.
