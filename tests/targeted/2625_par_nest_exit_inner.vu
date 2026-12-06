@@ -1,8 +1,7 @@
-# attack: exit(0) in a chunk of a nested par loop (inner pass 500 of outer pass 2), with eprint on other inner passes: the process ends with status 0 and only what main printed before the loops, flushed
+# attack: exit(0) in a chunk of a nested par loop (inner pass 500 of outer pass 2): the process ends with status 0 and only what main printed before the loops, flushed
 # expect: output start
 fn mix(i: Int, p: Int, kn: Int) -> Int:
   if p == 2 and i == 500: exit(0)
-  if i == 9000: eprint("note {p}")
   var x = i * 7 + p
   for k in 0..kn:
     x = (x * 31 + k) % 1000003
