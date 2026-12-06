@@ -8469,3 +8469,12 @@ nothing either way. Attack rounds:
 Not checked: the full gate (not run for this batch). A `--profile` build of vuc hung once (99% CPU)
 on its eighth `check` run in a loop. That build was only for profiling, and the hang wasn't
 investigated or reproduced.
+
+**Literal compares inlined only when optimizing.** Merging the round showed the compiler's debug build
+(`vuc build vuc.vu --debug`) taking 8.8 s instead of 6.6 s, with fewer instructions in vuc itself and
+7% less C: `vu_str_eq_lit` (s == "text"), `vu_copy_small` and `vu_str_cat_slice` were
+`always_inline`, and at -O0, where nothing folds, clang pasted 6330 copies of the literal compare's
+body and their debug information into vuc's C. They are now forced inline only under `__OPTIMIZE__`
+(VU_AINL); the older always_inline helpers (checked arithmetic, narrow lists) are unchanged. The debug
+build: 5.9 s (main before this batch: 7.1 s); instructions retired in release builds unchanged on every
+workload.

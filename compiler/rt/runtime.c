@@ -68,6 +68,15 @@ extern char **environ;
 #define VU_FN static
 #define VU_FNI static inline
 #endif
+/* VU_AINL: small helpers whose arguments are mostly constants at the call (s == "text", short copies),
+   inlined so the C compiler folds them. Only when optimizing: at -O0 (quick and debug builds) nothing
+   folds, and forcing 6000 copies of the body (and their debug information) into the compiler's own C
+   made its debug build's C compile 32% slower. */
+#if defined(__OPTIMIZE__)
+#define VU_AINL inline __attribute__((always_inline))
+#else
+#define VU_AINL inline
+#endif
 VU_G int vu_argc;
 VU_G char **vu_argv;
 /* VU_TL: the per-thread state that every allocation, free and nested drop touches (the free lists,
@@ -1399,7 +1408,7 @@ static void vu_str_reserve_n(vu_str *s, int64_t n, int line) {
 /* n bytes from p to d, a short run without a call: two overlapping loads and stores (every load
    before its store). Most appends to a string are a few bytes (a word, a number, a separator), where
    a call of memcpy costs more than the copy. */
-static inline __attribute__((always_inline)) void vu_copy_small(uint8_t *d, const uint8_t *p, int64_t len) {
+static VU_AINL void vu_copy_small(uint8_t *d, const uint8_t *p, int64_t len) {
     size_t n = (size_t)len;
     if (n <= 16) {
         if (n >= 8) {
@@ -1559,7 +1568,7 @@ static inline uint64_t vu_str_head8(const vu_str *s, int64_t n) {
 }
 /* s == "text": n and the bytes at q are constants, so once inlined this is the length test and one or
    two loads of s compared with numbers the C compiler works out (memcmp for literals over 16 bytes). */
-static inline __attribute__((always_inline)) bool vu_str_eq_lit(const vu_str *a, const char *lit, int64_t n) {
+static VU_AINL bool vu_str_eq_lit(const vu_str *a, const char *lit, int64_t n) {
     if (a->len != n) return false;
     const uint8_t *p = a->data, *q = (const uint8_t *)lit;
     if (n == 0) return true;
@@ -1798,7 +1807,7 @@ static inline vu_str vu_str_slice_view(const vu_str *s, int64_t a, int64_t b, in
 }
 /* s += t[a..b] in one copy, with no temporary string. When t is s itself, growing s moves its bytes,
    so the source is addressed by offset after growing. */
-static inline __attribute__((always_inline)) void vu_str_cat_slice(vu_str *s, const vu_str *t, int64_t a, int64_t b, int line) {
+static VU_AINL void vu_str_cat_slice(vu_str *s, const vu_str *t, int64_t a, int64_t b, int line) {
     if (a < 0 || b < a || b > t->len)
         vu_fail(line, "slice %lld..%lld out of bounds for a string of length %lld", (long long)a, (long long)b, (long long)t->len);
     int64_t n = b - a;
