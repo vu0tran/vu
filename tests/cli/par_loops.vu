@@ -1,0 +1,46 @@
+fn work(x: Int) -> Int:
+  var h = x
+  for k in 0..20: h = (h * 31 + k) % 1000003
+  return h
+
+fn label(x: Int) -> Str:
+  return "n{x % 7}"
+
+fn main():
+  let n = arg(1, 20000)
+  var xs: [Int] = []
+  for i in 0..n: xs.push(i)
+  # a map and a filter
+  var ys: [Int] = []
+  for x in xs:
+    if x % 3 != 0: ys.push(work(x))
+  # elements written at the counter
+  var zs: [Int] = []
+  for i in 0..n: zs.push(0)
+  for i in 0..n: zs[i] = work(i) + 1
+  # a sum, a max
+  var s = 0
+  var m = 0
+  for i in 0..n:
+    s += work(i)
+    m = max(m, work(i + 1))
+  # a search
+  var at = -1
+  for i in 0..n:
+    if work(i) == ys[5]:
+      at = i
+      break
+  # a pipeline (strings built in order)
+  var names: [Str] = []
+  for x in xs: names.push(label(x) + "!")
+  # for var
+  var ws = copy_ints(xs)
+  for var w in ws: w = work(w)
+  var t = 0
+  for w in ws: t += w
+  print("{ys.len} {ys[ys.len - 1]} {zs[n - 1]} {s} {m} {at} {names.len} {names[n - 1]} {t}")
+
+fn copy_ints(xs: [Int]) -> [Int]:
+  var out: [Int] = []
+  for x in xs: out.push(x)
+  return out

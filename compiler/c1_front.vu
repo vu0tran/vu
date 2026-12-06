@@ -29,6 +29,8 @@ type Parser:
   ctx: Ctx
   toks: [Tok]
   i, nid, depth: Int
+  # (no parallel forms of loops: vu check and debug builds, where every loop runs as written, g.pm_off)
+  plain: Bool = false
 
 # ============================================================================ errors
 
@@ -1222,6 +1224,7 @@ fn parse_stmt(var p: Parser) -> Node:
     return w
   if t.k == "kw" and t.v == "for":
     let fl = parse_for(&p)
+    if p.plain: return fl
     let pw = parmap_wrap(&p, fl)
     return par_wrap(&p, pw)
   if t.k == "kw" and t.v == "match": return parse_match(&p)

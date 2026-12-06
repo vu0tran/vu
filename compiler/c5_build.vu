@@ -2469,7 +2469,7 @@ fn norm_path(p: Str) -> Str:
   if body == "": return "."
   return body
 
-fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, var file_caps: [Str]) -> [Node]:
+fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, var file_caps: [Str], plain: Bool) -> [Node]:
   var items: [[Node]] = []
   var mod_names = [""]
   var index: {Str: Int} = {}      # a module's path -> its index
@@ -2478,7 +2478,7 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
   var owners = [-1]                  # each file: the package it's in (-1 the program, -2 std)
   files.push(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json))
   let toks = lex(ctx, src, 0, 0)
-  var p0 = Parser(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), toks, 0, 0, 0)
+  var p0 = Parser(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), toks, 0, 0, 0, plain)
   items.push(parse_program(&p0))
   # A library (export fn and no main) gets an empty main, so it builds like a program.
   var has_main = false
@@ -2488,7 +2488,7 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
     if it.k == "fn" and it.op == "export": has_export = true
   if has_export and not has_main:
     let mtoks = lex(ctx, "fn main():\n  return\n", 0, 0)
-    var pm = Parser(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), mtoks, 0, p0.nid, 0)
+    var pm = Parser(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), mtoks, 0, p0.nid, 0, plain)
     var mi = parse_program(&pm)
     mi[0].v = "(library)"   # (not in vu check --index)
     move_nodes(&mi, &items[0])
@@ -2560,7 +2560,7 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
       mod_names.push(iname + "")
       let mtoks = lex(mctx, msrc, 0, k << 24)
       # node ids must be unique across files: the caches are keyed by them
-      var pm = Parser(Ctx(mctx.path, copy_strs(mctx.lines), mctx.json), mtoks, 0, k << 32, 0)
+      var pm = Parser(Ctx(mctx.path, copy_strs(mctx.lines), mctx.json), mtoks, 0, k << 32, 0, plain)
       items.push(parse_program(&pm))
     fi += 1
   # what each file may receive: everything for the program and std ("std" marks std, which may also
@@ -2667,7 +2667,8 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   if nlines > 16777215: report(ctx, 16777216, "a source file can have at most 16,777,215 lines")
   var files: [Ctx] = []
   var file_caps: [Str] = []
-  var items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps)
+  # (with every parallel map off, the parser makes no parallel forms for the generator to skip)
+  var items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps, pm_off)
   if fj_on: fj_split(&items)
   var g = new_gen(ctx, &files)
   swap(&g.file_caps, &file_caps)
@@ -3775,7 +3776,7 @@ fn pure_cmd(fs: Fs, os: Os, path: Str, verbose: Bool) -> Int:
   var files: [Ctx] = []
   var caps: [Str] = []
   let stdd = std_dir(os)
-  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps)
+  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false)
   write(pure_text(items, files, stdd, verbose))
   return 0
 
@@ -4007,7 +4008,7 @@ fn def_cmd(fs: Fs, os: Os, name: Str, path: Str, dups: Bool) -> Int:
   var files: [Ctx] = []
   var caps: [Str] = []
   let stdd = std_dir(os)
-  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps)
+  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false)
   # (name, where, the definition's first line), in the order found
   var names: [Str] = []
   var wheres: [Str] = []
