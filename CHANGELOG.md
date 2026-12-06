@@ -8989,8 +8989,8 @@ batch (taking them out: 6.92 to 6.88 G) and half the slot's bookkeeping. Its wal
 compared on the loaded machine.
 
 Not done: a cluster of heavy passes among passes a thousand times cheaper is still run by one
-thread when one batch, sized by the cheap passes before it, covers the whole cluster (`par_skew
-cluster` with light passes of 10 steps instead of 1000: 0 splits). Capping a batch at half of what
+thread when one batch, sized by the cheap passes before it, covers the whole cluster (test 2641's
+first version, light passes of 10 steps around 8 of 20,000: no split at 2, 3 or 10 threads). Capping a batch at half of what
 is left would split it, but makes every chunk at least log2(chunk) batches, which `fine` pays
 for in full.
 
