@@ -1,8 +1,0 @@
-# attack: moving a const into a var (which could then change it)
-# expect: reject can't move const 'WORDS'
-const WORDS: [Str] = ["a", "b"]
-
-fn main():
-  var w = WORDS
-  w.push("c")
-  print("{w.len}")

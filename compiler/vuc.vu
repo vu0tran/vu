@@ -23829,7 +23829,7 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
 fn agg_const_expr(g: G, e: Node) -> Bool:
   if e.k == "list" or e.k == "map": return true
   if e.k == "name": return e.name in g.agg_consts
-  if e.k == "call" and e.kids[0].k == "name" and (e.kids[0].name in g.structs or e.kids[0].name in g.variants): return true
+  if e.k == "call" and e.kids[0].k == "name" and (e.kids[0].name in g.structs or e.kids[0].name in g.variants or e.kids[0].name in g.gtype_nodes): return true
   return false
 
 fn agg_kind(g: G, t: Str) -> Bool:
@@ -23883,7 +23883,7 @@ fn agg_bad(g: G, e: Node) -> Node?:
       let b = agg_bad(g, x)
       if b != nil: return b
     return nil
-  if k == "call" and e.kids[0].k == "name" and (e.kids[0].name in g.structs or e.kids[0].name in g.variants):
+  if k == "call" and e.kids[0].k == "name" and (e.kids[0].name in g.structs or e.kids[0].name in g.variants or e.kids[0].name in g.gtype_nodes):
     for i in 1..e.kids.len:
       let a = e.kids[i]
       if a.kids.len == 0: return copy_node(a)
@@ -23916,6 +23916,10 @@ fn agg_const(var g: G, it: Node, cty: Str):
     elif b.k == "str": what = "a string that interpolates"
     elif b.k == "lambda": what = "a closure"
     err(g, it.line, "const '" + disp(name) + "' must be built from constants (literals, other consts, lists, maps, and structs or variants of those), but it uses " + what + "; compute it in a function instead")
+  # (a default it leaves out may name an aggregate const made before it: written out, as in gen_consts)
+  var dkeys: [Str] = []
+  for k, d in g.fdefs: dkeys.push(k + "")
+  for k in dkeys: g.fdefs[k] = agg_expand(g, g.fdefs[k])
   var lines: [Str] = []
   swap(&lines, &g.lines)
   let c = value(&g, e, cty)
@@ -24013,9 +24017,16 @@ fn str_const_expr(g: G, e: Node) -> Bool:
   if e.k == "name": return e.name in g.str_consts
   return false
 
-fn const_refs(e: Node, consts: {Str: Int}, var out: [Int]):
+# (and those the defaults of the structs it builds use: const C = Opts() with tags: [Str] = LETTERS)
+fn const_refs(g: G, e: Node, consts: {Str: Int}, var out: [Int], var built: {Str: Bool}):
   if e.k == "name" and e.name in consts: out.push(consts[e.name])
-  for k in e.kids: const_refs(k, consts, &out)
+  if e.k == "call" and e.kids[0].k == "name" and e.kids[0].name in g.structs and not (e.kids[0].name in built):
+    let sn = e.kids[0].name + ""
+    built[sn] = true
+    for f in g.structs[sn].fields:
+      let key = sn + "." + f.name
+      if key in g.fdefs: const_refs(g, g.fdefs[key], consts, &out, &built)
+  for k in e.kids: const_refs(g, k, consts, &out, &built)
 
 # A constant comes after the constants it uses, wherever (and in whichever module) they are.
 fn visit_const(var g: G, items: [Node], idx: Int, consts: {Str: Int}, var state: {Int: Int}, var order: [Int]):
@@ -24024,7 +24035,8 @@ fn visit_const(var g: G, items: [Node], idx: Int, consts: {Str: Int}, var state:
   if st == 1: err(g, items[idx].line, "constant '" + disp(items[idx].name) + "' depends on itself")
   state[idx] = 1
   var refs: [Int] = []
-  const_refs(items[idx].kids[0], consts, &refs)
+  var built: {Str: Bool} = {}
+  const_refs(g, items[idx].kids[0], consts, &refs, &built)
   for r in refs: visit_const(&g, items, r, consts, &state, &order)
   state[idx] = 2
   order.push(idx)
