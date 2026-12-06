@@ -8155,3 +8155,47 @@ pairs measured +0.4%: not shown to be real or noise), the rest within 0.8%. Atta
    then from Python). jq/test.sh passed after every jq change; vlint's outputs on folders with
    ignore files (exact, upper-case, `--ignore-path`) are the same as before. The full gate and
    vlint's oxprobe were not run.
+
+## Ordinary programs: short strings, interpolations, strip, rows of grids (bench/workloads)
+
+Nine new workloads in `bench/workloads/`, each making its own input and running 0.05 to 0.6 s:
+wordfreq (split, lower, strip, count in a map), sortrecs (parse records, sort by several keys),
+csvroll (CSV lines into per-key running sums), calc (an expression tokenizer, parser and evaluator),
+graph (BFS and Dijkstra on an adjacency list), lru (an LRU cache over a map and a list), vm (a
+bytecode interpreter), hof (map, filter and closures over lists of records) and life (the game of
+life on a wrapping `[[Int]]` grid, plus a flood fill). Profiling them found these, all general:
+
+- Short copies and compares without a call: appends, slices and copies of at most 16 bytes use two
+  overlapping loads (`vu_copy_small`), and `<`, `==` and sorts compare strings under 17 bytes with
+  two big-endian loads, in any buffer. `s += "{n}"` writes an Int's digits straight into s.
+- An interpolation of several pieces (`"{a}:{b}"`, not printed) is built in a 128-byte buffer on
+  the stack and copied out once at its size, not grown piece by piece.
+- One-byte searches (`split` on a one-byte separator, `find`) compare the first 16 bytes at once
+  before calling memchr: most fields are shorter than that.
+- `s.strip()` (and `lstrip`, `rstrip`, with literal chars) is read in place when it is only read:
+  by `lower`, `upper`, `replace`, `find` and the other reading methods, comparisons, `in`, and map
+  lookups. Slices are read in place as map keys too (`m[line[a..b]]`, `m.get(s[..k])`).
+- Indexes into a row of a list of lists (`g[up][(x + w - 1) % w]`, `b.rows[y][...]`) are proven in
+  range once before the loop, as they already were for a list variable, when the loop leaves the row
+  index and the rows alone; otherwise they stay checked.
+
+Measured against 7655d76b (instructions retired, median of 3, Apple M1 Max; every output's md5 the
+same): wordfreq 3.037 → 2.606 G (-14%), sortrecs 3.419 → 2.985 G (-13%), csvroll 3.756 → 3.528 G
+(-6%), calc 5.237 → 5.174 G (-1%), lru 4.363 → 3.998 G (-8%), hof 4.624 → 4.247 G (-8%), life
+2.497 → 1.930 G (-23%, all from the row proofs); graph (2.35 G) and vm (1.74 G) unchanged. The
+benchmark suite: vgolint 20.66 → 20.08-20.33 G, vjq 2.12 → 2.05 G, vuc check 3.82 → 3.80 G, vuc
+building C 4.30 → 4.28 G, the rest within 1% (the counts drifted by about 1% during the session:
+the same binaries measured 3.80 and 3.85 G for vuc check an hour apart). Gaps left: graph's hand-written C
+(same algorithm) runs 1.48 G against Vu's 2.36 G, mostly bounds checks on adjacency lists indexed by
+values read from other lists; calc's time is mostly allocating its tree nodes. Attack rounds:
+1. Short copies: print-buffer boundaries and appends that exactly fill a reserve (2000-2002).
+   Nothing found.
+2. Stack-built interpolations: contents checked against Python, shorter and longer than the 128-byte
+   buffer, in loops and nested (2003, 2004). Nothing found. One-byte searches: split and find on
+   all 256 byte values (2005). Nothing found.
+3. Strip and slice views: a default that changes the root, `&` arguments, map keys, loops (round
+   1); sort keys, while conditions, closures (round 2) (2006). Nothing found; two mistakes were
+   mine (a slice past the end that Python clamps, an interpolated list).
+4. Row proofs: rows shorter than the first, a row replaced or pushed to inside the loop, a row
+   index that moves in the inner loop, a row chosen by a field, a row index past the end (2007-2010;
+   the panics match the compiler before the change). Nothing found. The full gate was not run.
