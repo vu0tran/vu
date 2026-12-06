@@ -7653,8 +7653,10 @@ fn each_split(var g: G, n: Node) -> Bool:
   emit(&g, "int64_t " + pos + " = 0;")
   let before = snapshot(g)
   # (for i, w in s.split(): i counts the pieces)
-  let pix = tmp(&g)
-  if n.name2 != "": open(&g, "for (int64_t " + pix + " = 0;; " + pix + "++) {{")
+  var pix = ""
+  if n.name2 != "":
+    pix = tmp(&g)
+    open(&g, "for (int64_t " + pix + " = 0;; " + pix + "++) {{")
   else: open(&g, "for (;;) {{")
   if root >= 0: g.vars[root].frozen.push(Frz("read", n.line))
   g.loops.push(Loop([], [], false))

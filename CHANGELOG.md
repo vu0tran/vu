@@ -9081,3 +9081,67 @@ namespace, export, no-cycle... on .ts and .tsx files with types holding braces i
 types, comments, mapped types, newline-separated members, `import.meta` and keywords as types, and
 unclosed or broken object types): the output the same as before, one and several threads. vtsc
 (which never parses in lite mode) rebuilt: vtest.sh 815 ok, 0 FAIL.
+
+## Raw strings and for i, x in xs
+
+**Raw strings.** Every Vu string interpolated, so a regex, a Windows path, a JSON document or a piece
+of C needed every brace doubled and every backslash and quote escaped. `r"..."` has no escapes and no
+interpolation: `r"(\w+)@(\w+)\.com"`, `r"C:\new\table"`. It ends at the first `"`; to hold one, put
+`#`s after the `r` and as many after the closing quote, as in Rust: `r#"{"a": [1, "x\n"]}"#` ends at
+the first `"#`. `r"""` is the raw form over several lines, with `"""`'s rules for lines and
+indentation. The lexer turns each raw string into the ordinary literal of the same text (backslashes,
+quotes and braces escaped or doubled), so everything that takes a literal takes a raw one with no
+change elsewhere: `const`s, match arms, `const` parameters (the SQL APIs: a raw string joined with
+run-time text is still refused), `re.compile`, map keys. A raw string inside an interpolation
+(`"{r"}"}"`) and a `"""` inside a one-line raw string are scanned past correctly; `vu fmt`
+prints raw strings as written (`r"""` keeps its `r`). Only one program could read differently: a
+variable named `r` followed, with no space, by a comment that starts with a quote (`r#"...`), which
+is now an unclosed raw string; nothing in the repository does that.
+
+**for i, x in xs.** `for i, x in xs` was an error on a list ("goes through a map's keys and values").
+It now gives each element and its index on lists, slices (`xs[a..b]`: `i` counts from 0, as Python's
+`enumerate(xs[a:b])`), list literals, and the pieces of `s.split()`, `s.chars()` and `s.codes()`
+(still taken one at a time, `i` counting the pieces); `for i, var x` changes elements in place, and
+`_` can stand for either name. A `Str` stays not iterable (as `for b in s` is): the message now says
+`for i in 0..s.len` with `s[i]`, or `s.chars()`. The index is the loop's own C counter, read-only (`i
++= 1` is "loop counter 'i' can't be modified"), and the element is borrowed exactly as in `for x in
+xs`, so the borrow rules are the same (pushing to `xs` inside is refused; moving `x` out is refused).
+
+What the loop optimizations see: a loop over a list of numbers or plain structs whose body doesn't
+name the list was already rewritten into a range loop (`for $x in 0..xs.len: let x = xs[$x]`);
+for `for i, x` the counter is `i` itself, so it's the index loop the program would have written, with
+loop versioning and range proofs (`ys[i]` unchecked when `ys.len >= xs.len` is checked once before
+the loop). A dot product written three ways (200 passes over 1M Floats, instructions retired, M1
+Max): `for i, x in xs` 598.8 M, `for i in 0..xs.len` 600.8 M, `for x in xs` with a counter 601.4 M.
+Lists of plain structs are still split per field (struct-of-arrays) with the index as the rewritten
+loop's counter, list literals stay on the stack, big-map lookups of the elements are still fetched
+ahead. Parallel maps and filters and narrow Int lists don't apply to `for i, x` loops (the parser
+can't tell a list's from a map's two names; `for i in 0..xs.len` gets them), and the passes that look
+at a list loop's element name were checked to use the element, not the index, or to leave the loop
+alone (the JSON-alias walk, the grouped-prefetch walk, a search through an index, the struct-of-arrays
+scan). Two name counters missed a map loop's second name (`ef_decls`, `fr_lets`): fixed, though no
+wrong range came of it in a probe (a sibling `let v = 0` and then `xs[v]` in `for k, v in m` still
+stopped with its index error).
+
+Tests 2740–2759 (raw strings: forms, blocks, literal uses, unclosed ones, const parameters; enumerate:
+lists, `var`, slices and split pieces, borrow and move rejections, a var index, assigning the index,
+a Str, generics, closures, throws, maps beside lists, par loops, struct-of-arrays, rewritten loop
+shapes), and five lexer cases in tests/selfhost (an unclosed raw string and raw block, text after
+`r"""`, two names on a range, a raw string with braces, backslashes, `#` and a variable `r` before a
+comment). The C of every other program (examples, golint, vjq, vknip, vlint, and all 1,025 targeted
+and valid tests that compile) is byte for byte what the compiler before this change made.
+
+Attack rounds: (1) the tests above, with `vu check --checks`, found that list literals and struct
+lists lost their optimizations under `for i, x` (lit_fusable and the struct-of-arrays check refused
+any loop with two names: now allowed; a slice loop or `for var` over a struct list keeps it whole, as
+before); (2) `_` as the index (`for _, x in xs`) failed with
+"unknown name '_'" in the rewritten range loop (and would have in the struct-of-arrays one): it now
+gets a hidden counter; also tried there and fine: `"""` inside a raw string on one line, raw strings in
+an interpolating `"""` block, `own fn` closures capturing `i` and `x` stored and called later, a
+5,000-element [Bool] list read at `i + 1`, a field view, generic `for i, var x` through a var parameter; (3) the
+message for `for var i, x` was reworded so that the old "keys can't be changed" still appears
+(targeted 155 checks it); `for i, x in f()?` and `in (f() else [...])`, `for i, var o` over
+optionals, spawn in the loop, big Int- and Str-key maps looked up from the elements (fetched ahead,
+right sums), debug builds of every new output test, and `vu check --index` (the index and element
+get their types for hover): nothing found.
+Not run: the full gate (the machine was shared), arm64, and TSan beyond the targeted suite's own runs.

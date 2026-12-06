@@ -3098,7 +3098,7 @@ fn parse_for(var p: Parser) -> Node:
   let name = expect_v(&p, "name", "", "")
   var name2 = ""
   if accept_op(&p, ","):
-    if mut: report(p.ctx, t.line, "a map's keys and a list's indexes can't be changed in a loop; to change the values write: for k, var v in m (or for i, var x in xs)")
+    if mut: report(p.ctx, t.line, "a map's keys can't be changed in a loop, nor a list's indexes; to change the values write: for k, var v in m (or for i, var x in xs)")
     if at_kw(p, "var"):
       skip(&p)
       mut = true
@@ -19147,8 +19147,10 @@ fn each_split(var g: G, n: Node) -> Bool:
   emit(&g, "int64_t " + pos + " = 0;")
   let before = snapshot(g)
   # (for i, w in s.split(): i counts the pieces)
-  let pix = tmp(&g)
-  if n.name2 != "": open(&g, "for (int64_t " + pix + " = 0;; " + pix + "++) {{")
+  var pix = ""
+  if n.name2 != "":
+    pix = tmp(&g)
+    open(&g, "for (int64_t " + pix + " = 0;; " + pix + "++) {{")
   else: open(&g, "for (;;) {{")
   if root >= 0: g.vars[root].frozen.push(Frz("read", n.line))
   g.loops.push(Loop([], [], false))
