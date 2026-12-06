@@ -1,0 +1,8 @@
+# attack: a par loop over the whole Int range (2^64 passes, past what a slot's 32-bit bounds count, so split in units of 2^33 passes) whose sixth pass fails an index check: the chunk holding it starts at once and that panic stops the program
+# expect: panic index 5 out of bounds
+fn main():
+  let lo = -9223372036854775807 - 1
+  let hi = 9223372036854775807
+  let small = [1, 2, 3]
+  par for i in lo..=hi:
+    if i == lo + 5: print("{small[i - lo]}")
