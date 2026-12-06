@@ -862,7 +862,11 @@ static vu_str vu_case(const vu_str *s, bool upper) {
     const unsigned char *pool = upper ? vu_upper_pool : vu_lower_pool;
     int64_t n = upper ? VU_NUPPER : VU_NLOWER;
     vu_str r = {0};
-    vu_str_reserve(&r, s->len);
+    if (s->len <= 0) return r;
+    /* (the buffer taken at once, not through vu_str_grow: most strings cased are short words) */
+    int64_t c0 = s->len;
+    r.data = vu_salloc(&c0);
+    r.cap = c0;
     const unsigned char *d = s->data;
     int64_t i = 0;
     while (i < s->len) {

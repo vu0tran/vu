@@ -1858,9 +1858,15 @@ __attribute__((noinline)) static vu_str vu_str_concat(const vu_str *a, const vu_
     if (b->len == 0 && a->cap == 0) return *a;
     if (a->len == 0 && b->cap == 0) return *b;
     vu_str r = {0};
-    vu_str_reserve(&r, a->len + b->len);
-    vu_str_cat_bytes(&r, a->data, a->len);
-    vu_str_cat_bytes(&r, b->data, b->len);
+    if (a->len > INT64_MAX / 2 - b->len) vu_oom();
+    int64_t n = a->len + b->len, c = n;
+    if (n <= 0) return r;
+    /* (the buffer taken at once: room for both, so neither append checks) */
+    r.data = vu_salloc(&c);
+    r.cap = c;
+    vu_copy_small(r.data, a->data, a->len);
+    vu_copy_small(r.data + a->len, b->data, b->len);
+    r.len = n;
     return r;
 }
 /* The first 8 bytes of an owned string's buffer (cap > 0 is the buffer's size: when it's 8 or more, all
@@ -2196,7 +2202,17 @@ __attribute__((noinline, cold)) static void vu_defer(void (*fn)(void *, int64_t)
     if (vu_jobs != vu_jobs_small) { free(vu_jobs); vu_jobs = vu_jobs_small; vu_capjobs = 64; }
 }
 
-static vu_str vu_str_dup(const vu_str *s) { vu_str r = {0}; vu_str_cat_bytes(&r, s->data, s->len); return r; }
+/* (the buffer taken at once, not through vu_str_grow, and short strings copied without a call) */
+static vu_str vu_str_dup(const vu_str *s) {
+    vu_str r = {0};
+    if (s->len <= 0) return r;
+    int64_t c = s->len;
+    r.data = vu_salloc(&c);
+    r.cap = c;
+    vu_copy_small(r.data, s->data, s->len);
+    r.len = s->len;
+    return r;
+}
 /* s + "" (str_op): a copy of s, sharing static text (cap 0), which is never freed, as vu_str_concat
    does, inline instead of through the general concatenation */
 static inline vu_str vu_str_copy(const vu_str *s) { return s->cap == 0 ? *s : vu_str_dup(s); }
