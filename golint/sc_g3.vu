@@ -2307,11 +2307,8 @@ fn in_state(fx: Fx, outs: {Int: {Str: Int}}, b: Int) -> {Str: Int}:
       for k, v in outs[key]: st[k] = v
       first = false
     else:
-      var keys: {Str: Bool} = {}
-      for k, _ in st: keys[k] = true
-      for k, _ in outs[key]: keys[k] = true
-      for k, _ in keys:
-        st[k] = pmerge(st.get(k, 0), outs[key].get(k, 0))
+      # (a key only in st keeps its value: pmerge(v, 0) is v; new keys go in as the outs order has them)
+      for k, v in outs[key]: st[k] = pmerge(st.get(k, 0), v)
   return st
 
 # irutil.IsTrivial, on the syntax: only returns (and panics, and calls of trivial functions) of
