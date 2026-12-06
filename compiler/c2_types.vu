@@ -1609,6 +1609,10 @@ fn inst_name(g: G, n: Str, targs: [Str]) -> Str:
 fn instantiate_type(var g: G, n: Str, targs: [Str], line: Int) -> Str:
   let node = copy_node(g.gtype_nodes[n])
   if targs.len != node.names.len: err(g, line, disp(n) + " takes {node.names.len} type argument(s) (" + join(node.names, ", ") + "), not {targs.len}")
+  if is_digit(n[0]):
+    for a in targs:
+      let ak = tkind(g, a)
+      if ak == "cap" or ak == "void" or ak == "res" or ak == "nil" or ak == "lfn": err(g, line, "a tuple can't hold " + tn(a) + " (an element is a value of its own, as a struct's field is)")
   for a in targs: type_arg_check(&g, a, line)
   check_bounds(g, n, node.ty, node.names, targs, line)
   let inst = inst_name(g, n, targs)

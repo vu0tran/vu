@@ -8925,3 +8925,81 @@ Tried and dropped: vu_copy_small itself up to 32 bytes (above).
 
 Not checked: the full gate (not run for this batch); Linux and arm64, including the memory suite,
 which reads /proc (the new spares keep at most what the existing ones do, VU_SPARE_MAX).
+
+## Tuples and multiple return values (branch worktree-agent-abfd03c909291033a)
+
+`fn f() -> (Int, Str)` used to be rejected, and a function that returned two things needed a
+`type Pair[A, B]` of its own. Now:
+
+```
+fn divmod(a: Int, b: Int) -> (Int, Int):
+  return a / b, a % b                 # or return (a / b, a % b)
+let (q, r) = divmod(17, 5)            # var (q, r) to change them; _ skips one
+let t = divmod(9, 4)                  # t.0, t.1; t.0.1 for nested ones
+var scores: [(Str, Int)] = []         # in lists, maps, optionals, fields, generics, channels
+```
+
+How it's built: a tuple type `(A, B)` is the instance of a generic struct `2tuple[T0, T1]` with fields
+named `0` and `1` (templates for 2 to 16 elements, made by `collect`; a name can't start with a digit,
+so no program can write or redefine one, and nothing had to be reserved). Its type text is
+`2tuple[A, B]`, which the existing generic machinery resolves to an instance, so moves, copies (a tuple
+of plain values is plain), C layout, freeing, optionals kept in place, generics, closures and channels
+needed no new code. `(a, b)` is a call that builds the struct, its type arguments inferred from the
+elements or the expected type; `t.0` is a field read with the field rules (`let v = t.0` of a list is a
+view that freezes `t`). Messages show `(Int, Str)`, never the instance's C name (`disp`, `tn`).
+
+- Both `return a, b` and `return (a, b)`: the first is the multiple-return form people expect from
+  Python and Go, the second is just a tuple value, so it comes free; neither is ambiguous, since a
+  `return` takes one expression.
+- `let (a, b) = e` is parsed into a hidden `let tup__N = e` (a name no program can write) and one
+  `let a = tup__N.0` per name marked as a take. When the hidden let owns the tuple, each take moves its
+  element out (a plain C copy of the field, no copy of the list or string), `_` frees what it skips, and
+  after the last one the tuple counts as moved. When the tuple isn't the function's (a parameter, a
+  struct's field, a loop binding) the hidden let is a view, and each name is the ordinary `let` of its
+  element (a view or a copy), so the rules and messages are the ones a field already has. Because the
+  names are ordinary lets, every pass that looks at a block's declarations sees them. The hidden let is
+  never built in a region (its elements leave it).
+- The lexer reads digits right after a `.` as an element index, so `t.0.1` is two elements, not
+  `t` and the Float `0.1`; `t.01` and `t.0x1` are errors.
+- JSON: a tuple is an array of its elements; reading needs exactly that many.
+- Structs have no `==` and can't be interpolated, so tuples don't either (the task said "if structs
+  support it"; they don't). Not done: nested patterns (`let ((a, b), c)`, an error that says to take it
+  apart in two lets), `for (k, v) in`, assigning to `(a, b)` (an error that suggests `swap`), an `impl`
+  for a tuple type, and tuples as SOA candidates (only struct items are, as with other generic
+  instances).
+
+Tests: targeted 2700 to 2719 (10 output tests, 10 rejects), tests/modules/65_tuples_across (a module's
+tuple types and functions used from main), and eight lexer and parser cases in tests/selfhost
+(`t27_tuple_*`). `vu fmt` prints the new syntax back unchanged and is idempotent on all of them, and
+formatting keeps their C the same (checked as run_fmt.sh does, on these files).
+
+Attack rounds:
+
+1. Misuse, as messages: destructuring an Int or a struct, the wrong number of names, an element past
+   the end, `(nil, 1)`, `(Int,)`, `()`, assigning to a tuple, `t.01`, a frozen tuple pushed to, a moved
+   tuple used again. Found: a missing element said `type 2tuple__G3_Int3_Str has no field '2'` (the C
+   name; the same line printed a generic struct's C name, `Pair__G...`, as the code shows: fixed for both
+   with `tn`); assigning to
+   `(x, y)` gave only the generic "can only assign to a variable" (now says to assign each or use swap).
+2. Behavior under the sanitizers and in release builds: owned lists, strings, maps and optionals moved
+   out of tuples in loops and branches, skipped elements freed, tuples of tuples, tuples in lists, maps,
+   optionals, structs (with defaults) and enum variants, generic functions and structs over tuples,
+   closures over and returning tuples, typed and message errors, a channel of tuples, par and unordered
+   loops. Found: `f() else (nil, "y")` couldn't tell the type of `nil` (the fallback was probed with no
+   expected type before being given the call's; generic structs had it too: `else Pair(nil, "")`);
+   a loop that builds a list of tuples wasn't run as a parallel map (`vu check --checks`: "it calls
+   2tuple"), because the auto-parallel check didn't know a generic struct's construction is pure (so
+   neither was one building a `Pair`, by reading the check); a struct field's default
+   couldn't be a tuple (`size: (Int, Int) = (80, 24)`). All fixed.
+3. Less likely uses: own and var parameters of tuple type, fork-join shaped recursion returning tuples,
+   trees holding tuples (regions), destructuring a loop binding and a list element (views), a Str element
+   moved to an own parameter, a list element popped, Shared, 17 elements, capabilities and borrowing
+   closures in a tuple, tuple map keys, match on a tuple, modules. Found: `(fs, 1)` said "Fs can't be a
+   type argument" (now: "a tuple can't hold Fs"). `from_json` of an object where a tuple was expected
+   said "expected a list" (now "expected an array of 2 elements").
+4. Optional tuple results, function types returning tuples, typed errors with tuple results, a list of
+   300,000 plain tuples read one element at a time (also with `VU_SOA=full`), `.0` on an optional, a list,
+   a Float literal and a struct, and a borrowed element given to an own parameter. Nothing found.
+
+Each output test passed tests/try.sh (ASan, UBSan and LSan clean, the C audited with the gate's warning
+flags); the probes also ran with `vu run --release`. run_quick on `_tuple_` (20 passed).
