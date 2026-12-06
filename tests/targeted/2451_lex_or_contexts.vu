@@ -1,0 +1,39 @@
+# attack: the shared Str comparison of a < b or (a == b and ...) in an if, a while condition, a captured name in a closure, a const, a var parameter changed between calls, and an index operand (not shared)
+# expect: output 5 5 3 4 6 4 4
+const MID = "m"
+
+type P:
+  k: Str
+  v: Int
+
+fn bump(var s: Str, t: Str) -> Bool:
+  let r = s < t or (s == t and s.len > 0)
+  s += "x"
+  return r
+
+fn main():
+  let ws = ["a", "m", "mm", "z", "m", "", "b"]
+  var c1 = 0
+  for w in ws:
+    if w < MID or (w == MID and w.len == 1): c1 += 1
+  var i = 0
+  var c2 = 0
+  while i < ws.len and (ws[i] > "" or (ws[i] == "" and i < 0)):
+    c2 += 1
+    i += 1
+  let pivot = "m"
+  let f = fn(p: P) => p.k > pivot or (pivot == p.k and p.v > 1)
+  var ps: [P] = []
+  for j in 0..ws.len: ps.push(P(k: ws[j] + "", v: j))
+  var c3 = 0
+  for p in ps:
+    if f(p): c3 += 1
+  var s = "m"
+  var c4 = 0
+  for t in ["m", "mx", "mxx", "a", "mxxxx"]:
+    if bump(&s, t): c4 += 1
+  var c5 = 0
+  for j in 0..ws.len - 1:
+    if ws[j] < ws[j + 1] or (ws[j] == ws[j + 1] and j > 100): c5 += 1
+  ps.sort(by: fn(a, b) => a.k < b.k or (a.k == b.k and a.v > b.v))
+  print("{c1} {c2} {c3} {c5} {ps[2].v} {ps[3].v} {c4}")

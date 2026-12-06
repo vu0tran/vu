@@ -1,0 +1,65 @@
+# attack: a < b or (a == b and ...) on Strs shares one vu_str_cmp between the < and the ==: swapped == sides, >, and chains, nested comparators, plain names, an == on other operands, lengths around 8 and 16, empty strings
+# expect: output 783913751 141505892 569910374 714060852 221253
+type In:
+  tag: Str
+type R:
+  a: Str
+  b: Str
+  n: Int
+  i: In
+
+fn next(var seed: Int) -> Int:
+  seed = (seed * 1103515245 + 12345) % 2147483648
+  return seed >> 8
+
+fn lt1(x: R, y: R) -> Bool:
+  return x.a < y.a or (x.a == y.a and x.n < y.n)
+
+fn gt_swapped(x: R, y: R) -> Bool:
+  return x.a > y.a or (y.a == x.a and x.b < y.b)
+
+fn chain(x: R, y: R) -> Bool:
+  return x.i.tag < y.i.tag or x.i.tag == y.i.tag and x.n >= 0 and x.n > y.n
+
+fn names(p: Str, q: Str, k: Int) -> Bool:
+  return p < q or (p == q and k > 0)
+
+fn other(x: R, y: R) -> Bool:
+  # the == compares something else: no sharing
+  return x.a < y.a or (x.b == y.b and x.n < y.n)
+
+fn nested(x: R, y: R) -> Bool:
+  return x.a < y.a or (x.a == y.a and (x.b < y.b or (x.b == y.b and x.n < y.n)))
+
+fn h(rs: [R]) -> Int:
+  var v = 0
+  for i in 0..rs.len:
+    v = (v * 131 + rs[i].n + rs[i].a.len * 7 + rs[i].b.len * 3 + rs[i].i.tag.len) % 1000000007
+  return v
+
+fn main():
+  let ws = ["", "a", "ab", "abc", "b", "ba", "abcdefghijklmnopq", "abcdefghijklmnopr", "zz", "abcdefgh", "abcdefgi", "abcdefghijklmnop"]
+  var seed = 7
+  var rs: [R] = []
+  for i in 0..400:
+    let ia = next(&seed) % ws.len
+    let ib = next(&seed) % ws.len
+    let it = next(&seed) % 4
+    rs.push(R(a: ws[ia] + "", b: ws[ib] + "", n: next(&seed) % 9, i: In(tag: ws[it] + "")))
+  var out = ""
+  rs.sort(by: fn(x, y) => x.a < y.a or (x.a == y.a and x.n < y.n))
+  out += "{h(rs)} "
+  rs.sort(by: fn(x, y) => gt_swapped(x, y))
+  out += "{h(rs)} "
+  rs.sort(by: fn(x, y) => chain(x, y))
+  out += "{h(rs)} "
+  rs.sort(by: fn(x, y) => nested(x, y))
+  out += "{h(rs)} "
+  var c = 0
+  for i in 0..rs.len - 1:
+    if lt1(rs[i], rs[i + 1]): c += 1
+    if other(rs[i], rs[i + 1]): c += 10
+    if names(rs[i].a, rs[i + 1].b, i % 3 - 1): c += 100
+    if names(rs[i].a, rs[i].a, i % 2): c += 1000
+  out += "{c}"
+  print(out)

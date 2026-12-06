@@ -1734,6 +1734,19 @@ static VU_AINL void vu_copy_small(uint8_t *d, const uint8_t *p, int64_t len) {
     }
     memcpy(d, p, n);
 }
+/* vu_copy_small up to 32 bytes (17 to 32: the first and the last 16, overlapping), for the few places
+   that copy whole lines or keys: joining, a stack-built string copied out. (Not in vu_copy_small
+   itself: the bigger body inlined at every append cost lru and calc 2%.) */
+static inline void vu_copy_mid(uint8_t *d, const uint8_t *p, int64_t len) {
+    size_t n = (size_t)len;
+    if (n > 16 && n <= 32) {
+        uint64_t a, b, c, e;
+        memcpy(&a, p, 8); memcpy(&b, p + 8, 8); memcpy(&c, p + n - 16, 8); memcpy(&e, p + n - 8, 8);
+        memcpy(d, &a, 8); memcpy(d + 8, &b, 8); memcpy(d + n - 16, &c, 8); memcpy(d + n - 8, &e, 8);
+        return;
+    }
+    vu_copy_small(d, p, len);
+}
 static inline void vu_str_cat_bytes(vu_str *s, const uint8_t *p, int64_t n) {
     vu_str_reserve(s, n);
     vu_copy_small(s->data + s->len, p, n);
@@ -1768,7 +1781,7 @@ static inline vu_str vu_str_unstack(const vu_str *t) {
     r.data = vu_salloc(&c);
     r.cap = c;
     r.len = t->len;
-    vu_copy_small(r.data, t->data, t->len);
+    vu_copy_mid(r.data, t->data, t->len);
     return r;
 }
 __attribute__((format(printf, 2, 3))) static void vu_str_catf(vu_str *s, const char *fmt, ...) {
@@ -1839,12 +1852,18 @@ static void vu_str_cat_hexw(vu_str *s, unsigned long long u, int64_t w, bool zer
     do { *--p = "0123456789abcdef"[u & 15]; u >>= 4; } while (u);
     vu_str_cat_pad(s, p, (int64_t)(b + sizeof b - p), w, zero);
 }
-static const char *vu_fixed_fast(double v, int prec, char *buf);   /* (pow10.c) */
-/* "%*.*f" / "%0*.*f" */
+static int vu_fixed_fast(double v, int prec, char *buf);   /* (pow10.c) */
+/* "%*.*f" / "%0*.*f". Without a width ({x:.2}), written straight into s (at most 23 bytes with the
+   terminating zero: a sign, 20 digits and the point). */
 static void vu_str_cat_fixed(vu_str *s, double v, int prec, int64_t w, bool zero) {
+    if (w == 0 && isfinite(v)) {
+        vu_str_reserve(s, 24);
+        int n = vu_fixed_fast(v, prec, (char *)s->data + s->len);
+        if (n >= 0) { s->len += n; return; }
+    }
     char b[48];
-    const char *t = isfinite(v) ? vu_fixed_fast(v, prec, b) : NULL;
-    if (t) vu_str_cat_pad(s, t, (int64_t)strlen(t), w, zero);
+    int n = isfinite(v) ? vu_fixed_fast(v, prec, b) : -1;
+    if (n >= 0) vu_str_cat_pad(s, b, n, w, zero);
     else if (zero) vu_str_catf(s, "%0*.*f", (int)w, prec, v);
     else vu_str_catf(s, "%*.*f", (int)w, prec, v);
 }
@@ -2607,7 +2626,7 @@ static vu_str vu_join(const vu_str *sep, const vu_str *items, int64_t n) {
     uint8_t *o = r.data;
     for (int64_t i = 0; i < n; i++) {
         if (i && sep->len) { vu_copy_small(o, sep->data, sep->len); o += sep->len; }
-        if (items[i].len) { vu_copy_small(o, items[i].data, items[i].len); o += items[i].len; }
+        if (items[i].len) { vu_copy_mid(o, items[i].data, items[i].len); o += items[i].len; }
     }
     r.len = total;
     return r;

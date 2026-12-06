@@ -1,0 +1,36 @@
+# attack: {x:.N} without a width written straight into the string: precisions 0 to 17, negatives, -0.0, halves, 1e18 and past 1e19, nan and inf, widths and zero padding (the old path), and appends near a stack buffer's end
+# expect: output 10799 224701830 167 123456.789|-inf|nan|   -1.50|0002.500|-987654.3
+fn main():
+  let xs = [0.0, -0.0, 1.0, -1.5, 2.5, 0.125, 0.375, 1.005, 2.675, 99.995, 123456.789, -987654.321, 1e18, 9.999999e18, 1.5e19, 1e300, 1e-300, 5e-324, 0.1, 0.7, 1.0 / 3.0, -2.0 / 3.0]
+  var h = 0
+  var cnt = 0
+  for x in xs:
+    for p in 0..18:
+      var s = ""
+      if p == 0: s = "{x:.0}"
+      elif p == 1: s = "{x:.1}"
+      elif p == 2: s = "{x:.2}"
+      elif p == 3: s = "{x:.3}"
+      elif p == 4: s = "{x:.4}"
+      elif p == 5: s = "{x:.5}"
+      elif p == 6: s = "{x:.6}"
+      elif p == 7: s = "{x:.7}"
+      elif p == 8: s = "{x:.8}"
+      elif p == 9: s = "{x:.9}"
+      elif p == 10: s = "{x:.10}"
+      elif p == 11: s = "{x:.11}"
+      elif p == 12: s = "{x:.12}"
+      elif p == 13: s = "{x:.13}"
+      elif p == 14: s = "{x:.14}"
+      elif p == 15: s = "{x:.15}"
+      elif p == 16: s = "{x:.16}"
+      else: s = "{x:.17}"
+      cnt += s.len
+      for i in 0..s.len: h = (h * 131 + int(s[i])) % 1000000007
+  let nan = 0.0 / 0.0
+  let inf = 1.0 / 0.0
+  var pad = ""
+  for i in 0..120: pad += "."
+  let t = "{pad}{xs[10]:.3}|{-inf:.2}|{nan:.2}|{xs[3]:8.2}|{xs[4]:08.3}|{xs[11]:.1}"
+  for i in 0..t.len: h = (h * 131 + int(t[i])) % 1000000007
+  print("{cnt} {h} {t.len} {t[120..t.len]}")

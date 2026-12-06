@@ -1,0 +1,31 @@
+# attack: a Str key built on each pass and only counted (m[k] = m.get(k, d) + x) reuses the pass before's buffer: the map must keep its own copies of new keys (short, 16+ and very long keys), Float values and -, a key read after the update, a key also pushed (no reuse), break and continue
+# expect: output 2897 389463089 47827 -5958 2719 ccccccccccccccc! 17
+fn main():
+  let parts = ["a", "bb", "ccccccccccccccc", "dddddddddddddddddddd", "e"]
+  var m: {Str: Int} = {}
+  var fm: {Str: Float} = {}
+  var kept: [Str] = []
+  var total = 0
+  var xs: [Str] = []
+  var x = ""
+  for j in 0..300:
+    xs.push(x + "")
+    x += "x"
+  for i in 0..3000:
+    let k = parts[i % 5] + "/" + parts[(i / 5) % 5] + "{i % 7}"
+    if i % 11 == 3: continue
+    m[k] = m.get(k, 0) + 1
+    total += k.len
+    let w = "w" + parts[(i * 3) % 5]
+    fm[w] = fm.get(w, 0.5) - 0.25
+    let big = xs[i % 300] +"{i % 13}"
+    m[big] = m.get(big, 10) + i
+    let p = parts[i % 3] + "!"
+    m[p] = m.get(p, 0) + 2
+    kept.push(p)
+    if i == 2990: break
+  var h = 0
+  for k, v in m: h = (h * 31 + k.len * 1000 + v) % 1000000007
+  var fs = 0.0
+  for k, v in fm: fs += v * float(k.len)
+  print("{m.len} {h} {total} {fs} {kept.len} {kept[kept.len - 1]} {m["a/a0"]}")

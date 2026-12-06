@@ -8846,3 +8846,82 @@ compiler already scanned that loop 16 bytes a step), and writing is_delim out in
 the delimiter scan could be vectorized (it wasn't; no gain).
 
 Not checked: the full gate (not run for this batch).
+
+## Sort comparators, per-pass buffers for split lists and counted keys, number formatting (bench/workloads, branch r4c)
+
+Profiling csvroll and sortrecs again found these, all general:
+
+- **A Str comparator's `a < b or (a == b and ...)`** (also `>`, the `==` with its sides swapped, a
+  longer `and` chain, and nested comparators) computes `vu_str_cmp` once and keeps its result for
+  the `==` (`lex_or` in c3_expr.vu). `a` and `b` must be names or field chains (`x.dept`, `p.i.tag`);
+  indexes and calls are compared as before. The C compiler couldn't merge the two calls itself.
+- **`let f = line.split(sep)` made on each pass of a loop** takes the loop's spare list buffer
+  (spare_prep), as `var xs: [T] = []` already did: the list of views grew from nothing (several
+  reallocations for five fields) and was freed on every pass. Same rules as the other spares: a list
+  that may be kept past its pass (moved, returned, pushed, captured) doesn't take it.
+- **A Str key only counted in a map** (`m[k] = m.get(k, d) + x`, map_insert's counter_update, which
+  copies a new key into the map) no longer stops `k` from taking the loop's spare buffer
+  (`spare_counter` in c4_stmt.vu). The map must be a variable declared before the loop with Str keys
+  and Int or Float values, and d and x literals or other variables.
+- **Joins and stack-built strings copied out** copy 17 to 32 bytes with four overlapping 8-byte
+  loads instead of calling memcpy (`vu_copy_mid`). Putting the same case in `vu_copy_small`, which is
+  inlined at every append, cost lru 2.4%, calc 1.9% and hof 1.8%, so it's only in those two places.
+- **`{x:.N}` without a width** writes its digits straight into the string: `vu_fixed_fast` returns
+  the length, so there is no strlen and no padding pass.
+
+Measured against origin/vu-faster4 390680a3 (instructions retired, Apple M1 Max, median of 5 for the
+workloads and of 3 for run.sh; every output's md5 the same):
+
+| workload | before (G) | after (G) | change |
+|---|---|---|---|
+| csvroll | 3.190 | 2.586 | -18.9% |
+| sortrecs | 2.613 | 2.421 | -7.3% |
+| calc | 4.618 | 4.616 | 0 |
+| wordfreq | 2.662 | 2.665 | +0.1% |
+| hof | 3.637 | 3.653 | +0.4% |
+| lru | 4.013 | 4.025 | +0.3% |
+
+csvroll step by step: counted keys 3.19 → 3.10, vu_copy_mid 3.10 → 2.99, `{x:.N}` 2.99 → 2.90,
+split lists 2.90 → 2.58. sortrecs: 2.613 → 2.415 from the comparator alone. hof's and lru's C is
+the same but for the runtime (vu_copy_mid in vu_str_unstack, the fixed formatting); their 0.3-0.4%
+is that, or layout, and wasn't looked into further.
+
+The run.sh suite, both compilers building and running the base tree's sources (so vuc check reads
+the same vuc.vu): vuc check 2.011 → 2.011 G, vuc building C 2.351 → 2.340, vgolint 13.887 → 13.890,
+vjq 1.918 → 1.916, vjq_big 4.814 → 4.823, json 2.382 → 2.380, bt, nbody, fannkuch, nsieve, mandel,
+spectral and render within 0.3%. vlint (several threads) read 1.979 → 2.392 in that run and
+1.983/1.972 → 1.980/1.980 in two more of 5 each: noise. Wall times moved within the noise of a
+machine running a test gate (vuc building C 6.34 → 6.49 s in one run). The compiler's own check is
+unchanged: its profile has none of these patterns hot.
+
+Attack rounds:
+1. The comparator: sorts of 400 records by a comparator with strings of 0 to 17 bytes (around the
+   8- and 16-byte paths of vu_str_cmp), `>`, swapped `==`, an `and` chain, a nested comparator, plain
+   names, and an `==` on other operands (no sharing), against Python's sorted (2450). Nothing found.
+2. The comparator in an if, a while condition, a closure capturing a name, a const, a var
+   parameter changed between calls, and index operands (not shared) (2451). Nothing found.
+3. Counted keys: short, 16+ and 300-byte keys, Float values with `-`, continue and break, a key
+   also pushed (not reused), a key read after the update (2452); maps declared inside the loop (one of
+   Str values, where the key may move into the map) and a var parameter (2453). A program that
+   shadowed the map's name inside the loop, meant to fool the map lookup, is rejected by the language
+   (locals can't shadow), so that case can't happen. Nothing found.
+4. vu_copy_mid: every length from 0 to 40 as join items, a 24-byte separator, and interpolations
+   kept in a list (2454). Nothing found.
+5. `{x:.N}`: precisions 0 to 17 on 22 values (-0.0, halves, 1e18, past 1e19, subnormals), nan,
+   -inf, widths and zero padding, and an append right at the end of a 128-byte stack buffer, against
+   Python's format (2455). Nothing found.
+6. Split lists: field counts growing and shrinking from 1 to 40, continue and break, pieces used as
+   map keys and pushed, the split string changed after the split (its pieces copied first), nested
+   loops, and a split list kept in a list of lists (not reused) (2456). Nothing found.
+
+Each test passed tests/try.sh (ASan, UBSan and LSan clean, the C audited). run_quick on sort, cmp,
+compar, str_, lex, order, closure, lambda (180 passed); spare, map, count, key, word, freq (153);
+join, interp, unstack, concat, build_ (16); str_, text, fmt, format (68); float, fmt, format, fixed,
+prec, interp (36); split, spare, view, soft, own_, each, loop (159). Every compiler change rebuilt to
+a fixed point (the compiler's own C uses the split spares and counted keys). The whole targeted suite
+(run_quick.sh _): 1,411 passed, 0 failed.
+
+Tried and dropped: vu_copy_small itself up to 32 bytes (above).
+
+Not checked: the full gate (not run for this batch); Linux and arm64, including the memory suite,
+which reads /proc (the new spares keep at most what the existing ones do, VU_SPARE_MAX).
