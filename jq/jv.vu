@@ -83,9 +83,11 @@ type St:
   numid: Int         # numbers read from literals that print as their double: each has its own
                      # id (in V.k above the kind), as each of jq's literal numbers is its own value
   esc_tab: [Int]     # per byte: 1 when JSON output escapes it (controls, quote, backslash, DEL)
+  p10: [Float]       # 10^0 .. 10^22 (exact doubles)
 
 fn new_store() -> St:
-  var st = St(b: [], so: [], sl: [], knext: [], heads: [0] * 1024, hmask: 1023, nint: 0, ilog: [], ihash: [], av: [], ao: [], an: [], ok: [], ov: [], oo: [], on: [], tv: [], tk: [], tw: [], seen: [], seenat: [], stamp: 1, mb: 0, ms: 0, mav: 0, ma: 0, mok: 0, mo: 0, mil: 0, pp: 0, pend: 0, perr: "", pline: 1, plinestart: 0, depth: 0, out: [], indent: 2, tab: false, sortkeys: false, ascii: false, color: false, colors: [], lit_ok: true, nanv: V(K_NUM, 0.0 / 0.0), oix_at: [], oix: [], mix: 0, maxdepth: 256, keepdups: false, numid: 0, esc_tab: [0] * 256)
+  var st = St(b: [], so: [], sl: [], knext: [], heads: [0] * 1024, hmask: 1023, nint: 0, ilog: [], ihash: [], av: [], ao: [], an: [], ok: [], ov: [], oo: [], on: [], tv: [], tk: [], tw: [], seen: [], seenat: [], stamp: 1, mb: 0, ms: 0, mav: 0, ma: 0, mok: 0, mo: 0, mil: 0, pp: 0, pend: 0, perr: "", pline: 1, plinestart: 0, depth: 0, out: [], indent: 2, tab: false, sortkeys: false, ascii: false, color: false, colors: [], lit_ok: true, nanv: V(K_NUM, 0.0 / 0.0), oix_at: [], oix: [], mix: 0, maxdepth: 256, keepdups: false, numid: 0, esc_tab: [0] * 256, p10: [1.0] * 23)
+  for i in 1..23: st.p10[i] = st.p10[i - 1] * 10.0
   for i in 0..1024: st.heads[i] = -1
   for i in 0..32: st.esc_tab[i] = 1
   st.esc_tab[34] = 1
@@ -1115,14 +1117,6 @@ fn parse_literal(var st: St) -> V:
     return vnull()
   return parse_num_token(&st, s, e)
 
-fn pow10(e: Int) -> Float:
-  var r = 1.0
-  var i = 0
-  while i < e:
-    r *= 10.0
-    i += 1
-  return r
-
 fn lower_at(st: St, i: Int) -> Byte:
   let c = st.b[i]
   if c >= 'A' and c <= 'Z': return c + 32
@@ -1216,10 +1210,12 @@ fn parse_num_token(var st: St, s: Int, e: Int) -> V:
     return vnull()
   var x = 0.0
   let e10 = exp - frac
-  if simple and nd <= 15 and e10 >= -22 and e10 <= 22:
+  if simple and mant <= 9007199254740992 and e10 >= -22 and e10 <= 22:
+    # (Clinger: mant (at most 2^53) and 10^|e10| (at most 10^22) are exact doubles, so one divide or
+    # multiply rounds correctly)
     x = float(mant)
-    if e10 < 0: x = x / pow10(-e10)
-    elif e10 > 0: x = x * pow10(e10)
+    if e10 < 0: x = x / st.p10[-e10]
+    elif e10 > 0: x = x * st.p10[e10]
   elif st.b[ds] >= '0' and st.b[ds] <= '9' and (point_at < 0 or (point_at + 1 < e and st.b[point_at + 1] >= '0' and st.b[point_at + 1] <= '9')):
     # the literal's own bytes are text float() reads as it reads num_text's (digits, a point
     # between digits, an exponent)
@@ -1233,9 +1229,13 @@ fn parse_num_token(var st: St, s: Int, e: Int) -> V:
   # a plain decimal written the way jq would print its double (no exponent, no leading '+' or
   # zeros, no trailing zeros, at most 15 significant digits, not too small): kept as a literal
   # over the input's own bytes, so printing it copies them instead of formatting the double
-  if exp_seen == false and st.b[s] != '+' and nd <= 15 and mant != 0 and point_at > ds and point_at < e - 1 and st.b[e - 1] != '0':
+  # With literals kept, so is any plain decimal that is its own canonical text (plain_canon's 1: no
+  # leading zeros but a single one before the point, digits after the point, a nonzero digit at
+  # most 6 places right of it), whether or not its double prints the same: a K_LIT whose text is the
+  # double's acts as the K_NUM lit_num makes.
+  if exp_seen == false and st.b[s] != '+' and mant != 0 and point_at > ds and point_at < e - 1:
     let lead0 = st.b[ds] == '0'
-    if (not lead0 and true) or (lead0 and point_at == ds + 1 and zeros_after_point <= 3):
+    if (st.lit_ok and (not lead0 or (point_at == ds + 1 and zeros_after_point <= 5))) or (nd <= 15 and st.b[e - 1] != '0' and (not lead0 or (point_at == ds + 1 and zeros_after_point <= 3))):
       return V(K_LIT + (add_span(&st, s, e - s, SF_CLEAN | SF_ASCII) << 4), x)
   if not st.lit_ok: return V(K_NUM, x)
   let c = canon_lit(st, s, e - s, x)
