@@ -48,7 +48,9 @@ __attribute__((noinline)) static void vu_take_chunk_@@X@@(void) {
     }
     pthread_mutex_unlock(&vu_chunks_lock_@@X@@);
 }
-static void vu_give_chunk_@@X@@(void) {
+/* (out of line: inlined into vu_release it made every drop bigger, and the C compiler stopped inlining
+   a type's drop into its list's: 4% more instructions in a parser that builds and drops trees) */
+__attribute__((noinline, cold)) static void vu_give_chunk_@@X@@(void) {
     char *c = (char *)vu_fl_@@X@@.head;
     if (!c) return;
     pthread_mutex_lock(&vu_chunks_lock_@@X@@);
@@ -101,20 +103,20 @@ static inline @@T@@ *vu_slot_@@X@@(void) {
         return q;
     }
 #endif
-#if defined(_OPENMP) || defined(VU_MT)
+#if defined(VU_SEVERAL)
     if (!fl->head && __atomic_load_n(&vu_chunks_@@X@@, __ATOMIC_RELAXED)) vu_take_chunk_@@X@@();
 #endif
     @@T@@ *p = fl->head;
     if (p) {
         VU_UNPOISON(p, VU_NODE_@@X@@);
         memcpy(&fl->head, p, sizeof(void *));
-#if defined(_OPENMP) || defined(VU_MT)
+#if defined(VU_SEVERAL)
         fl->n--;
 #endif
     }
     else {
         p = (@@T@@ *)vu_bump(VU_NODE_@@X@@, _Alignof(@@T@@) > 8 ? _Alignof(@@T@@) : 8);
-#if defined(_OPENMP) || defined(VU_MT)
+#if defined(VU_SEVERAL)
         fl->own++;
 #endif
     }
@@ -134,7 +136,7 @@ static inline void vu_release_@@X@@(@@T@@ *p) {
     memcpy(p, &fl->head, sizeof(void *));
     fl->head = p;
     VU_POISON(p, VU_NODE_@@X@@);   /* any later access to this freed node is reported */
-#if defined(_OPENMP) || defined(VU_MT)
+#if defined(VU_SEVERAL)
     /* nodes made on other threads and freed here (a task receiving values from another thread)
        would pile up on this list: past a limit the list goes to the shared pool */
     if (++fl->n >= 4 * VU_TAKE && fl->n > fl->own) vu_give_chunk_@@X@@();

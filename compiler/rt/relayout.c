@@ -97,7 +97,7 @@ __attribute__((noinline, cold)) static void vu_rl_go_@@X@@(@@T@@ **rootp, uint64
 #ifdef VU_RL_DEBUG
     fprintf(stderr, "vu: relayout of a @@X@@ tree: %llu nodes copied\n", (unsigned long long)k);
 #endif
-#if !defined(VU_MALLOC) && (defined(_OPENMP) || defined(VU_MT))
+#if !defined(VU_MALLOC) && defined(VU_SEVERAL)
     vu_fl_@@X@@.own += (int64_t)k;   /* (carved here, as vu_slot counts them) */
 #endif
 }

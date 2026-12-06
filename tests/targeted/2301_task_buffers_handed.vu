@@ -1,0 +1,31 @@
+# attack: strings of every size class and short lists made by a task on one thread and dropped by a task on another, tens of thousands of them (the freeing thread's lists fill and go to the shared stacks, the making thread takes them back), every value checked
+# expect: output sum 309284
+type Item:
+  s: Str
+  xs: [Int]
+
+fn producer(n: Int, own out: Chan[Item]):
+  for i in 0..n:
+    let k = (i * 37) % 260
+    var s = ""
+    for h in 0..k: s += "q"
+    s += "{i}"
+    var xs: [Int] = []
+    for j in 0..i % 70: xs.push(i % 97 + j)
+    out.send(Item(s, xs))
+
+fn consumer(n: Int, own inp: Chan[Item], own done: Chan[Int]):
+  var sum = 0
+  for i in 0..n:
+    let x = inp.recv() else return
+    var t = 0
+    for v in x.xs: t += v
+    sum = (sum * 31 + x.s.len + int(x.s[x.s.len - 1]) + t) % 1000003
+  done.send(sum)
+
+fn main() throws:
+  let ch: Chan[Item] = chan(64)
+  let done: Chan[Int] = chan(1)
+  spawn consumer(60000, ch.share(), done.share())
+  spawn producer(60000, ch.share())
+  print("sum {done.recv()?}")
