@@ -3742,10 +3742,12 @@ type RepLoop:
   checks: [Str]
   lines: [Int]
 
+# The variables in scope (ids) with each one's state (st: 0 no, 1 yes, 2 maybe; see st_code) and
+# moved_line (ml), side by side
 type Snap:
   ids: [Int]
-  st: {Int: Str}
-  ml: {Int: Int}
+  st: [Int]
+  ml: [Int]
 
 type Loop:
   brk: [Snap]
@@ -5536,50 +5538,72 @@ fn declare(var g: G, v: Int):
 fn push_scope(var g: G, loop: Bool):
   g.scopes.push(Scope({}, [], loop, [], [], [], []))
 
+fn st_code(st: Str) -> Int:
+  if st == "no": return 0
+  if st == "yes": return 1
+  if st == "maybe": return 2
+  panic("vuc: a variable's state is '" + st + "'")
+
+fn st_name(c: Int) -> Str:
+  if c == 0: return "no"
+  if c == 1: return "yes"
+  return "maybe"
+
 fn snapshot(g: G) -> Snap:
-  var s = Snap([], {}, {})
+  var s = Snap([], [], [])
   for sc in g.scopes:
     for v in sc.order:
       s.ids.push(v)
-      s.st[v] = g.vars[v].state + ""
-      s.ml[v] = g.vars[v].moved_line
+      s.st.push(st_code(g.vars[v].state))
+      s.ml.push(g.vars[v].moved_line)
   return s
 
 fn snap_copy(s: Snap) -> Snap:
-  var c = Snap(copy_ints(s.ids), {}, {})
-  for k, v in s.st: c.st[k] = v + ""
-  for k, v in s.ml: c.ml[k] = v
-  return c
+  return Snap(copy_ints(s.ids), copy_ints(s.st), copy_ints(s.ml))
+
+# Where variable v is in s: at i, where it is in the snapshot it's compared with, when the two were
+# taken with the same scopes (nearly always), else wherever it is (-1: not there)
+fn snap_pos(s: Snap, i: Int, v: Int) -> Int:
+  if i < s.ids.len and s.ids[i] == v: return i
+  for j in 0..s.ids.len:
+    if s.ids[j] == v: return j
+  return -1
 
 fn restore(var g: G, s: Snap):
-  for v in s.ids:
-    g.vars[v].state = s.st[v] + ""
-    g.vars[v].moved_line = s.ml[v]
+  for i in 0..s.ids.len:
+    let v = s.ids[i]
+    g.vars[v].state = st_name(s.st[i])
+    g.vars[v].moved_line = s.ml[i]
+
+fn merge_set(var g: G, v: Int, st: Int, ml: Int):
+  if st != 0: g.vars[v].moved_line = ml
+  else: g.vars[v].moved_line = 0
+  g.vars[v].state = st_name(st)
 
 fn merge(var g: G, snaps: [Snap]):
-  for v in snaps[0].ids:
-    var st = ""
-    var first = true
+  for i in 0..snaps[0].ids.len:
+    let v = snaps[0].ids[i]
+    var st = snaps[0].st[i]
+    var ml = snaps[0].ml[i]
     var same = true
-    var ml = 0
-    for sn in snaps:
-      if v in sn.st:
-        if first:
-          st = sn.st[v] + ""
-          first = false
-        elif sn.st[v] != st:
-          same = false
-        if ml == 0 and sn.ml[v] != 0: ml = sn.ml[v]
-    if not same: st = "maybe"
-    if st != "no": g.vars[v].moved_line = ml
-    else: g.vars[v].moved_line = 0
-    g.vars[v].state = st
+    for k in 1..snaps.len:
+      let j = snap_pos(snaps[k], i, v)
+      if j >= 0:
+        if snaps[k].st[j] != st: same = false
+        if ml == 0 and snaps[k].ml[j] != 0: ml = snaps[k].ml[j]
+    if not same: st = 2
+    merge_set(&g, v, st, ml)
 
 fn merge2(var g: G, a: Snap, b: Snap):
-  var ss: [Snap] = []
-  ss.push(snap_copy(a))
-  ss.push(snap_copy(b))
-  merge(&g, ss)
+  for i in 0..a.ids.len:
+    let v = a.ids[i]
+    var st = a.st[i]
+    var ml = a.ml[i]
+    let j = snap_pos(b, i, v)
+    if j >= 0:
+      if b.st[j] != st: st = 2
+      if ml == 0 and b.ml[j] != 0: ml = b.ml[j]
+    merge_set(&g, v, st, ml)
 
 # A local's drop; a let built in a region and never moved (on this path) gives the region back instead.
 fn local_drop(g: G, v: Int) -> Str:
@@ -14580,11 +14604,13 @@ fn has_try(e: Node) -> Bool:
   return false
 
 fn loop_check(var g: G, before: Snap, ends: [Snap]):
-  for v in before.ids:
-    if before.st[v] != "no": continue
+  for i in 0..before.ids.len:
+    let v = before.ids[i]
+    if before.st[i] != 0: continue
     for sn in ends:
-      if v in sn.st and sn.st[v] != "no":
-        err(g, sn.ml[v], "'" + g.vars[v].name + "' is moved inside a loop, so the next pass would use a moved value; move it after the loop, or give it a new value before the loop repeats")
+      let j = snap_pos(sn, i, v)
+      if j >= 0 and sn.st[j] != 0:
+        err(g, sn.ml[j], "'" + g.vars[v].name + "' is moved inside a loop, so the next pass would use a moved value; move it after the loop, or give it a new value before the loop repeats")
 
 fn ends_of(g: G, div: Bool, cont: [Snap]) -> [Snap]:
   var out: [Snap] = []

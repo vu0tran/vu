@@ -3187,11 +3187,13 @@ fn has_try(e: Node) -> Bool:
   return false
 
 fn loop_check(var g: G, before: Snap, ends: [Snap]):
-  for v in before.ids:
-    if before.st[v] != "no": continue
+  for i in 0..before.ids.len:
+    let v = before.ids[i]
+    if before.st[i] != 0: continue
     for sn in ends:
-      if v in sn.st and sn.st[v] != "no":
-        err(g, sn.ml[v], "'" + g.vars[v].name + "' is moved inside a loop, so the next pass would use a moved value; move it after the loop, or give it a new value before the loop repeats")
+      let j = snap_pos(sn, i, v)
+      if j >= 0 and sn.st[j] != 0:
+        err(g, sn.ml[j], "'" + g.vars[v].name + "' is moved inside a loop, so the next pass would use a moved value; move it after the loop, or give it a new value before the loop repeats")
 
 fn ends_of(g: G, div: Bool, cont: [Snap]) -> [Snap]:
   var out: [Snap] = []

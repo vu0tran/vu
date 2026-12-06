@@ -8925,3 +8925,37 @@ Tried and dropped: vu_copy_small itself up to 32 bytes (above).
 
 Not checked: the full gate (not run for this batch); Linux and arm64, including the memory suite,
 which reads /proc (the new spares keep at most what the existing ones do, VU_SPARE_MAX).
+
+## A faster compiler, round 5: variable snapshots as lists, one name walk a block, plain resolution (branch r5c)
+
+Profiling `vuc check vuc.vu` again (xctrace, eight runs merged, inclusive counts) showed three
+kinds of waste in the compiler's own source:
+
+- The variables' states saved at every branch and loop (`snapshot`, `restore`, `merge`, used to find
+  moved values on some path) were two maps keyed by variable, each state a copied Str. A snapshot is
+  now three lists side by side (ids, a state code, the moved line); comparing two snapshots looks at
+  the same position first (they are nearly always taken with the same scopes) and searches only when
+  that misses. `merge2` no longer copies both snapshots to call `merge`.
+- A block's statements were walked twice for their names (`last_names` over the block, then
+  `count_names` again for each statement as it was generated), and the names it follows
+  (`rest_want`) were computed twice. One walk a statement now gives both.
+- Module resolution looked through every scope for every name, even when the name resolves to
+  itself (always, in the main file of a program with no other modules). Such a name is now left
+  alone without the scope lookup, and that main file keeps no scopes.
+
+Measured against a65bca67 (instructions retired, median of 5, Apple M1 Max, a machine shared with
+other sessions): vuc check vuc.vu 1.793 → 1.517 G (-15%), vuc building its own C (debug) 2.101 →
+1.845 G (-12%). Step by step for check (built the same way, each against the one before):
+resolution 1.893 → 1.882, one name walk 1.882 → 1.852, snapshots 1.852 → 1.639. The C is unchanged,
+so the debug build's wall time (mostly clang at -O0) moves only by vuc's own share; on the loaded
+machine it measured 6.7 and 8.0 s, which says nothing either way. Attack rounds:
+1. Old and new compilers on every targeted, reject and valid program (1,458): `vu check` output and
+   exit code, release C and debug C byte for byte the same (1,021 of them produce C). Release, debug
+   C and check output of vuc, vlint, vgolint (multi-module), vjq (multi-module), json and render
+   the same. Nothing found.
+2. Moves on some paths: breaks and continues from inner scopes, if-bindings, match arms, a hoisted
+   `?` in a condition, closures capturing a branch's let, moves in nested loops; check output the
+   same as the old compiler's on each, and two new tests (2457, 2458). run_quick on move, loop,
+   break, continue, match, iflet, own_, shadow, scope and maybe: 180 passed. Nothing found.
+
+Not checked: the full gate (not run for this batch); Linux and arm64.
