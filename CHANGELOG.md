@@ -9589,3 +9589,68 @@ without OpenMP, which is what compiles this code). Every runtime change rebuilt 
 
 Not checked: the full gate (not run for this batch); Linux, arm64 Linux and x86-64 (the slots use
 64-bit compare-and-swap and posix_memalign only); wall times on an idle machine.
+## Nested par loops share the pool (branch vu-par-nested)
+
+A `par for` can't be written inside another, but a par body may call a function that has one, and
+until now that inner loop always ran in order on the thread running the pass (`vu_par_inside`). An
+outer loop with fewer passes than threads (`par for p in 0..3` on 10 cores, each pass a big inner
+loop) used 3 cores. Now (runtime only, `vu_nest_run` in compiler/rt/runtime.c):
+
+- A par loop reached in a chunk of a par loop on Vu's pool takes its chunks from a counter of its
+  own, and before each chunk reads `vu_par_idle`, the count of pool threads waiting for work (workers
+  out of outer chunks, and the outer loop's own thread waiting for them). Once one is idle it
+  publishes the loop on a list (`vu_nests`) and wakes them; they take chunks from the same counter.
+  Help first, publish late: an inner loop started while every thread was busy still gets help in
+  the outer loop's tail, and while all are busy an inner loop costs one atomic add a chunk, as
+  before.
+- The chunks are the ones the loop computed (`cnt / (threads * 16)` passes), each runs whole on one
+  thread, and the publisher, once no chunk is left, takes the loop off the list and waits for the
+  threads still running one of its chunks. Helpers never wait on the loops they help, so nests of any
+  depth (and recursion with a par loop) end.
+- Not inside a chunk that catches its own panic (an unordered loop's, a search's: `vu_ap_jmp`) or in
+  an exported function that can fail (`vu_lib_jmp`): a panic there jumps back on its thread, past the
+  loop's wait, so those inner loops run in order as before. Unordered loops, maps and searches inside
+  a `par for` still run in order (SPEC.md's rule unchanged); a `par for` in an in-order loop that is
+  itself in a pool chunk can still be shared. OpenMP builds are untouched.
+- `vu_par_done` is now broadcast rather than signalled when the last worker finishes (a publisher may
+  wait on it too, for its helpers).
+
+Measured on an Apple M1 Max (10 cores) with other sessions running beside it (load average 20 to 50:
+first while a full test gate ran, then after it ended), so wall times are noisy; instructions retired
+are not. bench/workloads/par_nested.vu (an outer par for of P passes, each a par for of 4000 passes
+of 100,000 steps), median of 5, each run as wall time and CPU (user + sys over wall):
+
+| P | before, during the gate | after, during the gate | before, after it | after, after it | instructions |
+|---|---|---|---|---|---|
+| 2 | 3.04 s, 64% | 0.63 s, 306% | 0.94 s, 197% | 0.28 s, 689% | 8.02 → 8.06 G |
+| 3 | 1.11 s, 250% | 0.47 s, 617% | 1.04 s, 282% | 0.57 s, 512% | 12.03 → 12.04 G |
+| 4 | 1.01 s, 374% | 0.65 s, 592% | 1.06 s, 361% | 0.77 s, 505% | 16.05 → 16.04 G |
+
+Single-level par loops, instructions (median of 5, outputs the same; two runs): mandelbrot 2000
+0.832 → 0.830 G and 0.826 → 0.825 G, nbody 5000000 0.875 → 0.874 G and 0.874 → 0.874 G,
+spectralnorm 1500 0.704 → 0.705 G and 0.701 → 0.701 G. An outer loop of 2000
+passes, each a nested par for of 37 short passes (2623): 0.037 → 0.039 G (publishing in the outer
+loop's tail, thousands of times).
+
+Attack rounds:
+1. A panic in an inner chunk (on a helper or the loop's own thread: that panic, exit 101, the
+   backtrace through the inner and outer functions in a debug build, 2624), exit(0) and eprint in
+   inner chunks (2625), three levels deep (2621), inner loops of 0 to 5 passes (one chunk: in order;
+   a few one-pass chunks: published, 2622), an outer loop of 2000 passes (2623), 13 uneven outer
+   passes (inner loops publishing mid-loop, 2626), recursion with a par for 4 levels deep (2627),
+   chunks allocating Strs and lists freed on other threads (2628), an unordered sum in inner passes
+   (2629), three tasks with nested loops at once (2630), a stack overflow in an inner chunk (2632).
+   Nothing found in the change. On macOS, ThreadSanitizer builds of a stack overflow on the pool
+   never end (2632 and the existing 1183 alike): TSan's, not the pool's.
+2. An unordered loop on the pool whose passes run a par for, one of which panics (the inner loops stay
+   on their chunk's thread and the first failing chunk runs again in order, 2631), an inner loop
+   stepping by 3 and one writing struct fields (2633), VU_THREADS 1, 2, 3 and 64 on every test, 40
+   rounds of 2621/2623/2627/2630 at varying thread counts, ThreadSanitizer at 3 and 16 threads.
+   Nothing found.
+
+Each test ran in a release and a ThreadSanitizer build (`CC=clang ./vu build --tsan`, exit code and
+output checked, no reports); tests/run_mt.sh now includes them. run_quick on par and unordered: 196
+passed, 0 failed; tests/run_lib.sh (par loops in exported functions): 16 passed; tests/try.sh on
+2621 (sanitizers clean, C audited), and the generated C of the pool path (`-DVU_PAR`, no OpenMP)
+audited with gcc-14 -Wall -Wextra: no warnings. Not checked: the full gate, Linux and arm64, and
+wall times on a quiet machine.

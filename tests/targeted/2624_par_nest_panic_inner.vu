@@ -1,0 +1,23 @@
+# attack: a panic in a chunk of a nested par loop (pass 7777 of the inner loop of outer pass 1, which may run on a helper thread): the program stops with that panic and exit 101, and the line after the loops never prints
+# expect: panic bad pass 1 7777
+fn mix(i: Int, p: Int, kn: Int) -> Int:
+  if p == 1 and i == 7777: panic("bad pass {p} {i}")
+  var x = i * 7 + p
+  for k in 0..kn:
+    x = (x * 31 + k) % 1000003
+  return x
+
+fn row_sum(p: Int, n: Int, kn: Int) -> Int:
+  var xs = [0] * n
+  par for i in 0..n:
+    xs[i] = mix(i, p, kn)
+  var s = 0
+  for v in xs:
+    s += v
+  return s
+
+fn main():
+  var out = [0] * 3
+  par for p in 0..3:
+    out[p] = row_sum(p, 20000, 100)
+  print("not reached {out[0]}")

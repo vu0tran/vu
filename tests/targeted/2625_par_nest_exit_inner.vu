@@ -1,0 +1,25 @@
+# attack: exit(0) in a chunk of a nested par loop (inner pass 500 of outer pass 2), with eprint on other inner passes: the process ends with status 0 and only what main printed before the loops, flushed
+# expect: output start
+fn mix(i: Int, p: Int, kn: Int) -> Int:
+  if p == 2 and i == 500: exit(0)
+  if i == 9000: eprint("note {p}")
+  var x = i * 7 + p
+  for k in 0..kn:
+    x = (x * 31 + k) % 1000003
+  return x
+
+fn row_sum(p: Int, n: Int, kn: Int) -> Int:
+  var xs = [0] * n
+  par for i in 0..n:
+    xs[i] = mix(i, p, kn)
+  var s = 0
+  for v in xs:
+    s += v
+  return s
+
+fn main():
+  print("start")
+  var out = [0] * 3
+  par for p in 0..3:
+    out[p] = row_sum(p, 20000, 100)
+  print("not reached {out[0]}")

@@ -1,0 +1,25 @@
+# attack: an outer par for of 13 uneven passes (a few more than most machines' threads), each with a nested par for: inner loops started while every thread is busy run on their thread until one goes idle, then publish their remaining chunks mid-loop; every sum is right
+# expect: output 13651250904
+fn mix(i: Int, p: Int, kn: Int) -> Int:
+  var x = i * 7 + p
+  for k in 0..kn:
+    x = (x * 31 + k) % 1000003
+  return x
+
+fn row_sum(p: Int, n: Int, kn: Int) -> Int:
+  var xs = [0] * n
+  par for i in 0..n:
+    xs[i] = mix(i, p, kn)
+  var s = 0
+  for v in xs:
+    s += v
+  return s
+
+fn main():
+  var out = [0] * 13
+  par for p in 0..13:
+    out[p] = row_sum(p, 1500 + 100 * p, 100)
+  var s = 0
+  for v in out:
+    s += v
+  print("{s}")

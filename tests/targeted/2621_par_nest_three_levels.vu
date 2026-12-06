@@ -1,0 +1,28 @@
+# attack: par loops three deep: an outer par for of 2 passes calls a function whose par for of 3 passes calls one with a par for of 3000; a helper thread running a middle chunk publishes the innermost loop too, and every loop waits only for its own chunks
+# expect: output 8998142045
+fn mix(i: Int, p: Int, kn: Int) -> Int:
+  var x = i * 7 + p
+  for k in 0..kn:
+    x = (x * 31 + k) % 1000003
+  return x
+
+fn row_sum(p: Int, n: Int, kn: Int) -> Int:
+  var xs = [0] * n
+  par for i in 0..n:
+    xs[i] = mix(i, p, kn)
+  var s = 0
+  for v in xs:
+    s += v
+  return s
+
+fn mid(p: Int) -> Int:
+  var ys = [0] * 3
+  par for j in 0..3:
+    ys[j] = row_sum(p * 3 + j, 3000, 200)
+  return ys[0] + ys[1] + ys[2]
+
+fn main():
+  var out = [0] * 2
+  par for p in 0..2:
+    out[p] = mid(p)
+  print("{out[0] + out[1]}")

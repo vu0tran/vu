@@ -1,0 +1,26 @@
+# attack: inner pass 4321 of outer pass 1's nested par loop recurses without end, on whichever thread runs that chunk (a helper or the loop's own): the program stops with the stack overflow panic (exit 101), never a crash, a hang or another message
+# expect: panic stack overflow
+fn down(n: Int) -> Int:
+  return down(n + 1) + 1
+
+fn mix(i: Int, p: Int, kn: Int) -> Int:
+  if p == 1 and i == 4321: return down(0)
+  var x = i * 7 + p
+  for k in 0..kn:
+    x = (x * 31 + k) % 1000003
+  return x
+
+fn row_sum(p: Int, n: Int, kn: Int) -> Int:
+  var xs = [0] * n
+  par for i in 0..n:
+    xs[i] = mix(i, p, kn)
+  var s = 0
+  for v in xs:
+    s += v
+  return s
+
+fn main():
+  var out = [0] * 3
+  par for p in 0..3:
+    out[p] = row_sum(p, 20000, 100)
+  print("not reached {out[0]}")

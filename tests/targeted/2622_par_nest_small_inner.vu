@@ -1,0 +1,22 @@
+# attack: nested par loops of 0, 1, 2, 3, 4 and 5 passes (no chunk, one chunk: in order on its thread, a few one-pass chunks: published) inside an outer par for of 6 passes
+# expect: output 0 569597 487400 1753415 1367633 3330066
+fn mix(i: Int, p: Int, kn: Int) -> Int:
+  var x = i * 7 + p
+  for k in 0..kn:
+    x = (x * 31 + k) % 1000003
+  return x
+
+fn row_sum(p: Int, n: Int, kn: Int) -> Int:
+  var xs = [0] * n
+  par for i in 0..n:
+    xs[i] = mix(i, p, kn)
+  var s = 0
+  for v in xs:
+    s += v
+  return s
+
+fn main():
+  var out = [0] * 6
+  par for p in 0..6:
+    out[p] = row_sum(p, p, 50)
+  print("{out[0]} {out[1]} {out[2]} {out[3]} {out[4]} {out[5]}")
