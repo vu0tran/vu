@@ -1640,19 +1640,24 @@ static inline vu_str vu_str_view(const vu_str *s, int64_t a, int64_t b, int line
     vu_str r = {s->data ? s->data + a : NULL, b - a, -1};
     return r;
 }
-/* s[a..b]: a new string of exactly those bytes */
-static inline vu_str vu_str_slice(const vu_str *s, int64_t a, int64_t b, int line) {
-    if (__builtin_expect(a < 0 || b < a || b > s->len, 0))
-        vu_fail(line, "slice %lld..%lld out of bounds for a string of length %lld", (long long)a, (long long)b, (long long)s->len);
+/* n bytes of s from a (in bounds) as a string of their own: a new buffer of exactly those bytes, or,
+   when s is static text (cap 0: never freed), those bytes where they are, static text too. */
+static inline vu_str vu_str_piece(const vu_str *s, int64_t a, int64_t n) {
     vu_str r = {0};
-    int64_t n = b - a;
     if (n == 0) return r;
+    if (s->cap == 0) { r.data = s->data + a; r.len = n; return r; }
     int64_t c = n;
     r.data = vu_salloc(&c);
     r.len = n;
     r.cap = c;
     vu_copy_small(r.data, s->data + a, n);
     return r;
+}
+/* s[a..b]: a new string of exactly those bytes */
+static inline vu_str vu_str_slice(const vu_str *s, int64_t a, int64_t b, int line) {
+    if (__builtin_expect(a < 0 || b < a || b > s->len, 0))
+        vu_fail(line, "slice %lld..%lld out of bounds for a string of length %lld", (long long)a, (long long)b, (long long)s->len);
+    return vu_str_piece(s, a, b - a);
 }
 /* s = s[a..b], s a variable (the assignment drops its old value): the same check as s[a..b]. When s
    owns its buffer the bytes stay in it, moved to the front (s = s[0..k] only shortens it): no
@@ -2066,8 +2071,7 @@ static bool vu_split_next(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
         if (i >= s->len) { *pos = -1; return false; }
         int64_t j = i;
         while (j < s->len && !vu_is_ws(s->data[j])) j++;
-        *out = (vu_str){0};
-        vu_str_cat_bytes(out, s->data + i, j - i);
+        *out = vu_str_piece(s, i, j - i);
         *pos = j;
         return true;
     }
@@ -2083,8 +2087,7 @@ static bool vu_split_next(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
         j++;
     }
     int64_t end = hit ? j : s->len;
-    *out = (vu_str){0};
-    vu_str_cat_bytes(out, s->data ? s->data + i : NULL, end - i);
+    *out = vu_str_piece(s, i, end - i);
     *pos = hit ? end + sep->len : -1;
     return true;
 }
