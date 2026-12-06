@@ -19,13 +19,14 @@
 # The skippable positions are D, and the loop condition's other conjuncts.
 #
 # What may be tested: and, or, not, and comparisons (== != < <= > >=) between Bytes, each side a read
-# s[i + k] of a Str or [Byte] variable (k an Int literal) or a Byte that is the same on every skipped
-# pass (a literal, a Byte variable, a const). A condition with anything else (a call, a read at an
+# s[i + k] of a Str or [Byte] variable or such a field of a struct variable (p.src[i + k]; k an Int
+# literal) or a Byte that is the same on every skipped pass (a literal, a Byte variable, a const). A condition with anything else (a call, a read at an
 # index that isn't i + k, an Int) makes the positions that reach it unskippable, so a loop whose
 # passes call a function is never changed.
 #
 # Exact behavior: a block is tested only when every position in it satisfies the loop's bounds
-# (i + c < B for each bound; B a variable, a const, a literal or a length, within +-2^60) and every
+# (i + c < B for each bound; B a variable, a const, a literal or a length (of a variable, or of a Str
+# or [Byte] field of one), within +-2^60) and every
 # read in it is inside its string (i + k >= 0, i + 15 + k < s.len), so no skipped pass could have
 # failed: its reads are in range, its comparisons can't fail, and `i += 1` can't overflow. The skipped
 # passes would each have only added 1 to i, so the program sees what it would have; a pass that
@@ -97,19 +98,35 @@ fn scan_operand(g: G, var p: ScanPlan, e: Node) -> Str:
       return "!"
     if e.name in g.consts and g.consts[e.name] == "Byte": return "vu_b16_splat(C_" + e.name + ")"
     return "!"
-  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name":
-    let v = lookup(g, e.kids[0].name)
-    if v < 0 or (g.vars[v].ty != "Str" and g.vars[v].ty != "[Byte]") or g.vars[v].bits or g.vars[v].nlw != "": return "!"
+  if e.k == "index" and e.kids.len == 2 and (e.kids[0].k == "name" or scan_fld(e.kids[0])):
+    # (a Str or [Byte] variable, or such a field of a struct variable, p.src: its root's name is kept
+    # among the bounds' names, so a loop that changes the struct computes the last block each pass)
+    let isf = e.kids[0].k == "field"
+    let rn = e.kids[0].kids[0].name + "" if isf else e.kids[0].name + ""
+    let v = lookup(g, rn)
+    if v < 0: return "!"
+    var key = rn + ""
+    var cseq = ""
+    if isf:
+      if tkind(g, g.vars[v].ty) != "struct" or not (g.vars[v].ty in g.structs): return "!"
+      let ft = struct_field(g, g.vars[v].ty, e.kids[0].name)
+      if (ft != "Str" and ft != "[Byte]") or is_n32(g, g.vars[v].ty, e.kids[0].name): return "!"
+      key = rn + "." + e.kids[0].name
+      cseq = "(" + var_lv(g, v) + ")." + cf(e.kids[0].name)
+    else:
+      if (g.vars[v].ty != "Str" and g.vars[v].ty != "[Byte]") or g.vars[v].bits or g.vars[v].nlw != "": return "!"
+      cseq = var_lv(g, v)
     var ok = false
     let k = scan_off(e.kids[1], p.ctr, &ok)
     if not ok: return "!"
     var si = -1
     for j in 0..p.snames.len:
-      if p.snames[j] == e.kids[0].name: si = j
+      if p.snames[j] == key: si = j
     if si < 0:
       si = p.snames.len
-      p.snames.push(e.kids[0].name + "")
-      p.seqs.push(var_lv(g, v))
+      p.snames.push(key + "")
+      if isf and not has_str(p.bnames, rn): p.bnames.push(rn + "")
+      p.seqs.push(cseq)
       p.smin.push(k)
       p.smax.push(k)
     if k < p.smin[si]: p.smin[si] = k
@@ -120,6 +137,9 @@ fn scan_operand(g: G, var p: ScanPlan, e: Node) -> Str:
     p.loff.push(k)
     return "vu_sl{p.lseq.len - 1}"
   return "!"
+
+fn scan_fld(e: Node) -> Bool:
+  return e.k == "field" and e.kids.len == 1 and e.kids[0].k == "name"
 
 # A condition as a mask in C ("*", "" or a vu_b16), or "!" when it can't be tested 16 at a time.
 fn scan_test(g: G, var p: ScanPlan, e: Node) -> Str:
@@ -242,7 +262,7 @@ fn scan_bound(g: G, e: Node, ctr: Str) -> ScanBound:
 
 fn scan_bname(e: Node) -> Str:
   if e.k == "name": return e.name + ""
-  if e.k == "field" and e.kids.len == 1 and e.kids[0].k == "name": return e.kids[0].name + ""
+  if e.k == "field" and e.kids.len == 1: return scan_bname(e.kids[0])
   return ""
 
 # A bound's B in C: a literal, an Int variable or const, a length; "" if none of these.
@@ -256,6 +276,12 @@ fn scan_base(g: G, be: Node, ctr: Str) -> Str:
   if be.k == "field" and be.name == "len" and be.kids.len == 1 and be.kids[0].k == "name":
     let v = lookup(g, be.kids[0].name)
     if v >= 0 and (g.vars[v].ty == "Str" or tkind(g, g.vars[v].ty) == "list"): return "(" + var_lv(g, v) + ").len"   # (a narrow list or bits: a len too)
+  # (a Str or [Byte] field's length, p.src.len)
+  if be.k == "field" and be.name == "len" and be.kids.len == 1 and scan_fld(be.kids[0]):
+    let v = lookup(g, be.kids[0].kids[0].name)
+    if v >= 0 and tkind(g, g.vars[v].ty) == "struct" and g.vars[v].ty in g.structs:
+      let ft = struct_field(g, g.vars[v].ty, be.kids[0].name)
+      if (ft == "Str" or ft == "[Byte]") and not is_n32(g, g.vars[v].ty, be.kids[0].name): return "((" + var_lv(g, v) + ")." + cf(be.kids[0].name) + ").len"
   return ""
 
 fn scan_conjuncts(e: Node, var out: [Node]):
@@ -345,8 +371,11 @@ fn scan_hoist(var g: G, n: Node, var p: ScanPlan):
   if s.bad or s.count > VMAX_NODES: return
   var names = copy_strs(p.bnames)
   for x in p.snames: names.push(x + "")
+  # (and what the loop writes through a field, p.src = t, which vscan doesn't count: by its root)
+  var wr: {Str: Bool} = {}
+  for c in n.kids: pp_written(c, &wr)
   for x in names:
-    if x in s.changed or x in s.inc or x in s.dec or x in s.decl or x in s.refd: return
+    if x in s.changed or x in s.inc or x in s.dec or x in s.decl or x in s.refd or x in wr: return
   let v = tmp(&g)
   emit(&g, "int64_t " + v + " = " + scan_lim(p) + ";")
   p.limv = v

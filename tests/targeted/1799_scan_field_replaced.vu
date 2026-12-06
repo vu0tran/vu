@@ -1,0 +1,38 @@
+# attack: a scanned field replaced by a shorter string mid-loop (p.src = "short"): the last block's start can't be computed once before the loop, so the next read past the new end stops the program
+# expect: panic index 21 out of bounds for a string of length 5
+type P:
+  src: Str
+  raw: [Byte]
+  pos: Int
+
+fn skip_to(var p: P, c: Byte) -> Int:
+  var i = p.pos
+  let n = p.src.len
+  while i < n:
+    if p.src[i] == c: break
+    i += 1
+  p.pos = i
+  return i
+
+# reads two fields and an offset; the body changes the struct on a pass it doesn't skip
+fn pairs(var p: P) -> Int:
+  var i = 0
+  var hits = 0
+  while i + 1 < p.raw.len:
+    if p.raw[i] == 'a' and p.src[i + 1] == 'b':
+      hits += 1
+      p.src = p.src + "x"
+    i += 1
+  return hits
+
+# the field is replaced mid-loop by a shorter string: reads past it must stop the program as written
+fn shrink(var p: P) -> Int:
+  var i = 0
+  while i < 40:
+    if p.src[i] == 'z': p.src = "short"
+    i += 1
+  return i
+
+fn main():
+  var r = P("aaaaaaaaaaaaaaaaaaaaz........................................................", [], 0)
+  print("{shrink(&r)}")

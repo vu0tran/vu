@@ -8098,3 +8098,15 @@ Attack rounds, and what each found:
 5. The full gate on macOS: as the last one, or better (targeted 1324/1324, run_tile 100/100, the same
    11 differential differences), except run_tools: `vu test` left a debug build's .dSYM folder in
    TMPDIR, since its build no longer takes the path parallel forms took (fixed: rm_tree).
+
+**Byte scans through struct fields.** The 16-bytes-a-step skip (c4d_scan.vu) took reads of a Str or
+[Byte] variable only, so a scanner keeping its text in a struct (`p.src[i]`, the usual shape of a
+parser) ran byte by byte. It now takes a Str or [Byte] field of a struct variable, in reads and in
+bounds (`while i + 1 < p.raw.len`). The last block's start is computed once before the loop only when
+the loop writes nothing through that struct: vscan counted only assignments to names, so the first
+version hoisted it past `p.src = "short"` and tested blocks of the freed string (a panic at index 37
+instead of 21, found by the attack test, 1799; fixed by also taking every root the loop writes,
+pp_written). Measured against the commit before (instructions, median of 3; outputs the same):
+vjq's tests 15.71 → 14.22 G (-9.5%), json 3.95 → 3.82 G (-3.4%), vjq_big -0.8%; the other workloads
+within 0.4%. 1798 (two fields, an offset, a field length bound, the struct changed on passes not
+skipped), 1799 (a field replaced by a shorter string mid-loop).
