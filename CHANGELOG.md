@@ -9108,18 +9108,20 @@ loop) used 3 cores. Now (runtime only, `vu_nest_run` in compiler/rt/runtime.c):
 - `vu_par_done` is now broadcast rather than signalled when the last worker finishes (a publisher may
   wait on it too, for its helpers).
 
-Measured on an Apple M1 Max (10 cores) while a full test gate and other sessions ran beside it (load
-average 30 to 50), so wall times are noisy; instructions retired are not. bench/workloads/par_nested.vu
-(an outer par for of P passes, each a par for of 4000 passes of 100,000 steps), median of 5:
+Measured on an Apple M1 Max (10 cores) with other sessions running beside it (load average 20 to 50:
+first while a full test gate ran, then after it ended), so wall times are noisy; instructions retired
+are not. bench/workloads/par_nested.vu (an outer par for of P passes, each a par for of 4000 passes
+of 100,000 steps), median of 5, each run as wall time and CPU (user + sys over wall):
 
-| P | before: wall, CPU | after: wall, CPU | instructions |
-|---|---|---|---|
-| 2 | 3.04 s, 64% | 0.63 s, 306% | 8.033 → 8.033 G |
-| 3 | 1.11 s, 250% | 0.47 s, 617% | 12.029 → 12.040 G |
-| 4 | 1.01 s, 374% | 0.65 s, 592% | 16.040 → 16.054 G |
+| P | before, during the gate | after, during the gate | before, after it | after, after it | instructions |
+|---|---|---|---|---|---|
+| 2 | 3.04 s, 64% | 0.63 s, 306% | 0.94 s, 197% | 0.28 s, 689% | 8.02 → 8.06 G |
+| 3 | 1.11 s, 250% | 0.47 s, 617% | 1.04 s, 282% | 0.57 s, 512% | 12.03 → 12.04 G |
+| 4 | 1.01 s, 374% | 0.65 s, 592% | 1.06 s, 361% | 0.77 s, 505% | 16.05 → 16.04 G |
 
-Single-level par loops, instructions (median of 5, outputs the same): mandelbrot 2000 0.832 →
-0.830 G, nbody 5000000 0.875 → 0.874 G, spectralnorm 1500 0.704 → 0.705 G. An outer loop of 2000
+Single-level par loops, instructions (median of 5, outputs the same; two runs): mandelbrot 2000
+0.832 → 0.830 G and 0.826 → 0.825 G, nbody 5000000 0.875 → 0.874 G and 0.874 → 0.874 G,
+spectralnorm 1500 0.704 → 0.705 G and 0.701 → 0.701 G. An outer loop of 2000
 passes, each a nested par for of 37 short passes (2623): 0.037 → 0.039 G (publishing in the outer
 loop's tail, thousands of times).
 
