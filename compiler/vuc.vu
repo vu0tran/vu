@@ -25148,7 +25148,9 @@ fn res_stmt(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var st: Node):
 
 fn res_expr(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var e: Node):
   if e.k == "name":
-    # (a name that would stand for itself is left as it is without looking at the scopes)
+    # (a name that would stand for itself is left as it is without looking at the scopes; in a plain
+    # file every name does)
+    if r.plain: return
     if e.name in r.own:
       if r.own[e.name] != e.name and not res_local(r, e.name): e.name = r.own[e.name] + ""
     elif e.name in r.frm:

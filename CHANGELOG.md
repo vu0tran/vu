@@ -8941,18 +8941,20 @@ kinds of waste in the compiler's own source:
   (`rest_want`) were computed twice. One walk a statement now gives both.
 - Module resolution looked through every scope for every name, even when the name resolves to
   itself (always, in the main file of a program with no other modules). Such a name is now left
-  alone without the scope lookup, and that main file keeps no scopes.
+  alone without the scope lookup, and that main file keeps no scopes and looks up no names.
 
 Measured against a65bca67 (instructions retired, median of 5, Apple M1 Max, a machine shared with
 other sessions): vuc check vuc.vu 1.793 → 1.517 G (-15%), vuc building its own C (debug) 2.101 →
-1.845 G (-12%). Step by step for check (built the same way, each against the one before):
-resolution 1.893 → 1.882, one name walk 1.882 → 1.852, snapshots 1.852 → 1.639. The C is unchanged,
+1.845 G (-12%), before the last step below. Step by step for check (built the same way, each against
+the one before): resolution 1.893 → 1.882, one name walk 1.882 → 1.852, snapshots 1.852 → 1.639,
+no name lookups in a plain file 1.624 → 1.611. The C is unchanged,
 so the debug build's wall time (mostly clang at -O0) moves only by vuc's own share; on the loaded
 machine it measured 6.7 and 8.0 s, which says nothing either way. Attack rounds:
 1. Old and new compilers on every targeted, reject and valid program (1,458): `vu check` output and
    exit code, release C and debug C byte for byte the same (1,021 of them produce C). Release, debug
    C and check output of vuc, vlint, vgolint (multi-module), vjq (multi-module), json and render
-   the same. Nothing found.
+   the same; for the last step again (1,022 producing C), and check output and release C of the 54
+   module programs in tests/modules the same. Nothing found.
 2. Moves on some paths: breaks and continues from inner scopes, if-bindings, match arms, a hoisted
    `?` in a condition, closures capturing a branch's let, moves in nested loops; check output the
    same as the old compiler's on each, and two new tests (2457, 2458). run_quick on move, loop,
