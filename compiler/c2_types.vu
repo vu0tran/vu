@@ -208,6 +208,7 @@ type G:
   struct_order: [Str] = []
   tmpn: Int = 0
   par_on: Bool = false
+  ret_mv: Int = -1   # the local Str a `return NAME` is moving out (s_return): moved even when not its last use in the block
   par_var: Str = ""
   par_line: Int = 0
   par_elems: {Int: Int} = {}
@@ -2070,7 +2071,7 @@ fn move_place(var g: G, p: Place, line: Int) -> Str:
     return "vu_str_copy(&" + p.code + ")"
   # A Str variable is moved only where that's its last use (in the block that declared it, not mentioned
   # again there or elsewhere in this statement); anywhere else it's copied, so using it again is fine.
-  if p.ty == "Str" and not str_last_use(g, v):
+  if p.ty == "Str" and not str_last_use(g, v) and not (p.is_name and v == g.ret_mv):
     return "vu_str_copy(&" + p.code + ")"
   if not p.is_name and p.ro:
     err(g, line, "can't move a " + tn(p.ty) + " out of a Shared value: it stays shared. Pass it where it's only read, or build a new value")

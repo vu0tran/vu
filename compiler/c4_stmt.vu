@@ -2706,7 +2706,13 @@ fn s_return(var g: G, n: Node) -> Bool:
     emit(&g, "return;")
     close(&g)
     return true
+  # return NAME of a local Str: nothing runs after it, so the string moves out (not copied) even from
+  # inside a loop or an inner block, where it isn't the variable's last use by position
+  if n.kids[0].k == "name" and ret == "Str":
+    let rvar = lookup(g, n.kids[0].name)
+    if rvar >= 0 and g.vars[rvar].kind == "local" and g.vars[rvar].ty == "Str": g.ret_mv = rvar
   let c = stmt_value(&g, n.kids[0], ret)
+  g.ret_mv = -1
   let rv = tmp(&g)
   open(&g, "{{")
   emit(&g, ct(g, ret) + " " + rv + " = " + c.code + ";")

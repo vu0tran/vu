@@ -3795,6 +3795,7 @@ type G:
   struct_order: [Str] = []
   tmpn: Int = 0
   par_on: Bool = false
+  ret_mv: Int = -1   # the local Str a `return NAME` is moving out (s_return): moved even when not its last use in the block
   par_var: Str = ""
   par_line: Int = 0
   par_elems: {Int: Int} = {}
@@ -5657,7 +5658,7 @@ fn move_place(var g: G, p: Place, line: Int) -> Str:
     return "vu_str_copy(&" + p.code + ")"
   # A Str variable is moved only where that's its last use (in the block that declared it, not mentioned
   # again there or elsewhere in this statement); anywhere else it's copied, so using it again is fine.
-  if p.ty == "Str" and not str_last_use(g, v):
+  if p.ty == "Str" and not str_last_use(g, v) and not (p.is_name and v == g.ret_mv):
     return "vu_str_copy(&" + p.code + ")"
   if not p.is_name and p.ro:
     err(g, line, "can't move a " + tn(p.ty) + " out of a Shared value: it stays shared. Pass it where it's only read, or build a new value")
@@ -13578,7 +13579,13 @@ fn s_return(var g: G, n: Node) -> Bool:
     emit(&g, "return;")
     close(&g)
     return true
+  # return NAME of a local Str: nothing runs after it, so the string moves out (not copied) even from
+  # inside a loop or an inner block, where it isn't the variable's last use by position
+  if n.kids[0].k == "name" and ret == "Str":
+    let rvar = lookup(g, n.kids[0].name)
+    if rvar >= 0 and g.vars[rvar].kind == "local" and g.vars[rvar].ty == "Str": g.ret_mv = rvar
   let c = stmt_value(&g, n.kids[0], ret)
+  g.ret_mv = -1
   let rv = tmp(&g)
   open(&g, "{{")
   emit(&g, ct(g, ret) + " " + rv + " = " + c.code + ";")
