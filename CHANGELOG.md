@@ -8950,3 +8950,29 @@ Together: -j 1 12.33 → 11.48 G (-6.9%), -j 10 14.12 → 12.98 G (-8.1%). Outpu
 `golint/tools/variants.sh` passes, after each change. No compiler or runtime change, so no targeted
 tests or attack rounds; not checked: the 21-repo and x/ module comparisons with golangci-lint
 (`tools/gd.py`, `gox/cmp.py`), and Linux.
+
+### vjq: numbers and the parser's small steps (vjq_big 4.29 → 3.97 G)
+
+All in jq/ (no compiler or runtime change). Per value of an array, measured on generated inputs
+(instructions retired, M1 Max): `true` 442 → 328, an integer 701 → 554, a 16 to 17 digit float
+2983 → 1369, and `..|numbers` on top of parsing 802 → 736.
+
+- `skip_ws` returns at once when the next byte isn't whitespace (most calls: after a value, after a
+  comma in compact input), before setting up its 16-byte scan.
+- A plain decimal that is its own canonical text is kept as a literal over the input's bytes
+  whatever its double prints (a K_LIT whose text is the double's behaves as lit_num's K_NUM: both
+  compare through `lit_text`), so 16 and 17 digit floats no longer format their double to compare
+  it, and the condition comes from what the number scan already knows (no second scan).
+- Clinger's exact case for any mantissa up to 2^53 (it took 15 digits at most), with a table of
+  powers of ten: most 16 digit floats skip `float(str(...))`.
+- Generator natives without value arguments (`select`, `recurse`, `path`) are called directly,
+  not through `gen_args`.
+- A literal's bytes are tested for a digit before the eleven delimiter compares.
+
+vjq_big 4.288 → 3.972 G (-7.4%, 0.53 → 0.50 s), the same output; vjq's tests 1.886 → 1.890 G (noise).
+jq/test.sh: 721 of 721. Checked old against new: 12,528 runs (literal number forms of every kind,
+long and short floats, exponents, overflow, leading zeros, random nested documents with strings
+and escapes, 30 filters including sort, unique, group_by, `==`, tojson, paths, select and
+recurse, each with -c, pretty, --stream, --seq, -r and -n) and 125 runs on malformed input
+(errors and messages): no difference. Tried and dropped: a separate scan over a string's
+printable ASCII run (no change: strings here are about 6 bytes).

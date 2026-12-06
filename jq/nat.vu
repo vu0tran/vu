@@ -122,6 +122,12 @@ fn garg(it: It, n: Int, i: Int) -> V:
 fn call(var it: It, id: Int, n: Int, v: V, p: Int, env: Int, k: Int) -> Int:
   let nd = it.ast.ns[n]
   if id >= NM_MATH1 or it.nkind[id] == 0: return run.nat_args(&it, id, n, nd.c - 1, v, p, env, k, -1)
+  if it.nkind[id] == 1:
+    # a generator without value arguments (select, recurse, path...): gen_args would bind none
+    let start = it.argv.len
+    let s = gen(&it, id, n, v, p, env, k)
+    it.argv.truncate(start)
+    return s
   return run.gen_args(&it, id, n, 0, v, p, env, k, -1)
 
 # ---------------------------------------------------------------- strings
