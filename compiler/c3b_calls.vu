@@ -1985,6 +1985,51 @@ fn split_code(var g: G, rc: Str, sep: Str, line: Int, view: Bool) -> CT:
   let piece = tmp(&g)
   return CT("({{ " + ct(g, lt) + " " + r + " = {{0}}; int64_t " + pos + " = 0; vu_str " + piece + "; while (" + next + "(&(" + rc + "), " + sep + ", &" + pos + ", &" + piece + ", {line})) vu_push_" + mg(g, lt) + "(&" + r + ", " + piece + "); " + r + "; }})", lt)
 
+# Whether e is text fixed when the program is written: a literal, a text const, or those joined with +
+fn fixed_text(g: G, e: Node) -> Bool:
+  if e.k == "str": return all_text(e)
+  if e.k == "bin" and e.op == "+": return fixed_text(g, e.kids[0]) and fixed_text(g, e.kids[1])
+  if e.k == "name" and lookup(g, e.name) < 0 and e.name in g.str_consts: return fixed_text(g, g.str_consts[e.name])
+  return false
+
+# fixed_text's text
+fn fixed_text_of(g: G, e: Node) -> Str:
+  if e.k == "str": return text_of(e)
+  if e.k == "bin": return fixed_text_of(g, e.kids[0]) + fixed_text_of(g, e.kids[1])
+  return fixed_text_of(g, g.str_consts[e.name])
+
+# s.split(sep) and s.split() of fixed text, split here as vu_split_next would at run time (sep "":
+# split on whitespace runs)
+fn split_fixed(t: Str, sep: Str) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  if sep == "":
+    while true:
+      while i < t.len and (t[i] == ' ' or (t[i] >= 9 and t[i] <= 13)): i += 1
+      if i >= t.len: return out
+      var j = i
+      while j < t.len and not (t[j] == ' ' or (t[j] >= 9 and t[j] <= 13)): j += 1
+      out.push(t[i..j])
+      i = j
+  while true:
+    let j = t.find(sep, i)
+    if j < 0:
+      out.push(t[i..t.len])
+      return out
+    out.push(t[i..j])
+    i = j + sep.len
+
+# The list of a fixed text's pieces: copied from a static table of them, each static text in place
+fn split_fixed_code(var g: G, t: Str, sep: Str, line: Int) -> CT:
+  let lt = reg(&g, "[Str]")
+  let ps = split_fixed(t, sep)
+  if ps.len == 0: return CT("((" + ct(g, lt) + "){{0}})", lt)
+  var items: [Str] = []
+  for x in ps: items.push("{{(uint8_t *)" + cstr(x) + ", {x.len}, 0}}")
+  let tb = tmp(&g)
+  let r = tmp(&g)
+  return CT("({{ static const vu_str " + tb + "[] = {{" + join(items, ", ") + "}}; " + ct(g, lt) + " " + r + " = {{0}}; vu_reserve_" + mg(g, lt) + "(&" + r + ", {ps.len}, {line}); memcpy(" + r + ".data, " + tb + ", sizeof " + tb + "); " + r + ".len = {ps.len}; " + r + "; }})", lt)
+
 fn strip_code(name: Str, rc: Str, chars: Str) -> Str:
   var l = "1"
   var r = "1"
@@ -2008,6 +2053,10 @@ fn str_method(var g: G, e: Node) -> CT:
   let na = nargs_of(e)
   if na > 1 or (na == 0 and not optional): err(g, e.line, usage)
   let recv = e.kids[0].kids[0]
+  if name == "split" and fixed_text(g, recv):
+    if na == 0: return split_fixed_code(&g, fixed_text_of(g, recv), "", e.line)
+    let sa = e.kids[1].kids[0]
+    if fixed_text(g, sa) and fixed_text_of(g, sa) != "": return split_fixed_code(&g, fixed_text_of(g, recv), fixed_text_of(g, sa), e.line)
   if name == "startswith" or name == "endswith": slice_view_ok(&g, recv, e)
   let b = bw_begin(&g, recv, "")
   if b.ty != "Str":
