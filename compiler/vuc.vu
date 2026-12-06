@@ -27702,6 +27702,12 @@ fn find_tests(src: Str) -> [TestFn]:
     out.push(TestFn(name + "", caps, find_sub(line, "throws", close_at) >= 0))
   return out
 
+
+# A folder and everything in it (a debug build on macOS leaves the binary's .dSYM folder beside it)
+fn rm_tree(fs: Fs, p: Str):
+  let names = fs.list(p) else []
+  for n in names: rm_tree(fs, p + "/" + n)
+  fs.remove(p) else 0
 fn run_tests_cmd(fs: Fs, os: Os, self_exe: Str, paths: [Str]) -> Int:
   var passed = 0
   var failed = 0
@@ -27743,7 +27749,7 @@ fn run_tests_cmd(fs: Fs, os: Os, self_exe: Str, paths: [Str]) -> Int:
     if rc != 0:
       eprint("vu: " + path + " doesn't compile")
       failed += tests.len
-      fs.remove(work) else 0
+      rm_tree(fs, work)
       continue
     for i in 0..tests.len:
       let t0 = os.clock()
@@ -27755,8 +27761,7 @@ fn run_tests_cmd(fs: Fs, os: Os, self_exe: Str, paths: [Str]) -> Int:
       else:
         failed += 1
         print("FAIL  " + tests[i].name + " (exit {code})")
-    fs.remove(bin) else 0
-    fs.remove(work) else 0
+    rm_tree(fs, work)
   print("{passed} passed, {failed} failed")
   if failed > 0: return 1
   return 0
