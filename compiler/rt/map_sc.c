@@ -349,8 +349,14 @@ static inline __attribute__((always_inline)) int64_t vu_mfindc0_@@M@@(vu_hc *c, 
         }
         return -1;
     }
+    if (c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents) {
+        const ME_@@M@@ *en = &m->ents[c->e];
+        if (vu_mlive_@@M@@(en) && vu_str_eq(&en->key, k)) return c->e;
+    }
     uint64_t at;
-    return vu_mfindh0_@@M@@(m, k, vu_mhashc_@@M@@(m, k, c), &at);
+    int64_t e = vu_mfindh0_@@M@@(m, k, vu_mhashc_@@M@@(m, k, c), &at);
+    if (e >= 0) { c->m = m; c->e = e; }
+    return e;
 }
 static inline @@VC@@ *vu_mfindvc_@@M@@(vu_hc *c, const @@M@@ *m, const @@KC@@ *k) {
     int64_t e = vu_mfindc0_@@M@@(c, m, k);
@@ -376,7 +382,8 @@ static void vu_mputc_@@M@@(vu_hc *c, @@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
     __asm__("" : "+r"(k));
     uint64_t h = 0, at = 0;
     int64_t e;
-    if (m->nidx) { h = vu_mhashc_@@M@@(m, k, c); e = vu_mfindh0_@@M@@(m, k, h, &at); }
+    if (m->nidx && c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents && vu_mlive_@@M@@(&m->ents[c->e]) && vu_str_eq(&m->ents[c->e].key, k)) e = c->e;
+    else if (m->nidx) { h = vu_mhashc_@@M@@(m, k, c); e = vu_mfindh0_@@M@@(m, k, h, &at); }
     else e = vu_mfindc0_@@M@@(c, m, k);
     if (e >= 0) { ME_@@M@@ *en = &m->ents[e]; en->val = v; if (take) drop_Str(k);(void)take; return; }
     e = vu_madd0_@@M@@(m, k, h, at, take);
@@ -392,7 +399,8 @@ static @@VC@@ *vu_mslotc_@@M@@(vu_hc *c, @@M@@ *m, @@KC@@ *k, @@VC@@ d, bool tak
     __asm__("" : "+r"(k));
     uint64_t h = 0, at = 0;
     int64_t e;
-    if (m->nidx) { h = vu_mhashc_@@M@@(m, k, c); e = vu_mfindh0_@@M@@(m, k, h, &at); }
+    if (m->nidx && c->m == (const void *)m && (uint64_t)c->e < (uint64_t)m->nents && vu_mlive_@@M@@(&m->ents[c->e]) && vu_str_eq(&m->ents[c->e].key, k)) e = c->e;
+    else if (m->nidx) { h = vu_mhashc_@@M@@(m, k, c); e = vu_mfindh0_@@M@@(m, k, h, &at); }
     else e = vu_mfindc0_@@M@@(c, m, k);
     if (e >= 0) { if (take) drop_Str(k);(void)take; return &m->ents[e].val; }
     e = vu_madd0_@@M@@(m, k, h, at, take);

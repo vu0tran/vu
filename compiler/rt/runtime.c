@@ -4197,7 +4197,10 @@ static void vu_guard_init(void *top) {
    beats comparing it with each: 16 before, with SipHash) */
 #define VU_SMALL_MAP 8
 /* A Str variable's hash, kept once computed (ok) for its later lookups in maps (vu_mhashc, map_sc.c) */
-typedef struct { uint64_t h; bool ok; } vu_hc;
+/* and the entry it was last found at in a map (m, e): a later lookup in the same map checks that
+   entry's key first (a live entry with an equal key is the one, whatever changed in between), skipping
+   the probe of the index, a likely cache miss in a big map */
+typedef struct { uint64_t h; bool ok; const void *m; int64_t e; } vu_hc;
 /* main runs on a thread with a 256 MB stack (reserved, not committed), so deeply recursive code such
    as parsers and compilers works; recursion past that still stops cleanly with "stack overflow". */
 #define VU_MAIN_STACK ((size_t)256 << 20)
