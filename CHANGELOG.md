@@ -8763,3 +8763,78 @@ Tried and dropped: finding the end of a `//` comment in vgolint's scanner with `
 byte loop (12.138 → 12.148 G, no gain).
 
 Not checked: the full gate (not run for this batch).
+
+## vjq's number literals and intern table, buffers taken at once (branch vu-faster4, r4j)
+
+vjq_big (`vjq -c '[..|numbers]|add'` on a 65 MB document) spent most of its parse on number
+literals, not on strings: a 17-digit fraction (`0.5802282732638497`) cost 6,800 instructions and one
+with an exponent (`1.6933647436740774e+25`) 8,900, against 780 for a six-digit integer. Each went
+through `canon_lit`, which built jq's canonical text in three byte lists and then formatted the
+double (`fmt_num`, three more lists) to compare the two.
+
+- **fmt_num** (jq/jv.vu): when Vu's shortest repr of a double with a fraction has no exponent, it
+  is jq's text already (repr writes plain only with the point at most 3 places left of the first
+  digit and 16 right of it, inside jq's plain range; a fraction means no trailing zeros). Checked
+  against the old function on 600,000 doubles from about 1e-31 to 1e36: all the same.
+- **canon_lit**: a plain decimal that is its own canonical text (`plain_canon`: no '+', no extra
+  leading zeros, a digit after the point, the first nonzero digit at most 6 places right of it) is
+  compared with the double's text in place. One already in canon_lit's scientific form
+  (`d.dddE+n`, or with 'e', which becomes 'E') is kept as it is without formatting the double:
+  canon_lit's scientific text has an 'E' and fmt_num's an 'e', so they never matched anyway.
+- **parse_num_token**: a literal of digits, a point between digits and an exponent goes to
+  `float()` as its own bytes instead of being rebuilt as digits plus `e{exp}` (anything float()
+  refuses still takes the old path, `num_text`).
+- **Intern table**: each interned key keeps its hash (`ihash`, beside `ilog`), so growing the table
+  and undoing a parse don't hash every key again, and the table grows at one key per bucket instead
+  of two (648,814 distinct keys in vjq_big).
+- **Buffers taken at once** (runtime, all programs): `lower()`/`upper()`, string copies
+  (`vu_str_dup`, behind `s + ""` and copies of views) and two-piece concatenation (`vu_str_concat`)
+  take their buffer from `vu_salloc` at its final size and copy short strings inline, instead of
+  growing an empty string through `vu_str_grow`.
+
+Measured against origin/vu-faster4 (390680a3), instructions retired, Apple M1 Max, every output's md5
+the same:
+
+| workload | before | after |
+|---|---|---|
+| vjq_big | 4.787 G | 4.288 G (-10.4%) |
+| wordfreq | 2.665 G | 2.529 G (-5.1%) |
+| lru | 4.023 G | 3.791 G (-5.8%) |
+| calc | 4.625 G | 4.538 G (-1.9%) |
+| vuc check | 1.980 G | 1.903 G (-3.9%) |
+| vuc building C | 2.315 G | 2.237 G (-3.4%) |
+| vjq (jq's tests) | 1.916 G | 1.890 G |
+
+Step by step on vjq_big: the intern table 4.84 → 4.71 G, fmt_num and plain literals in place
+4.71 → 4.64, float() on the literal's bytes 4.64 → 4.60, scientific literals kept 4.60 → 4.30. Per
+literal (300,000 of a kind): 17-digit fractions 6,800 → 3,080 instructions, scientific 8,900 →
+3,080, three-decimal fractions 1,690 → 1,180. The rest of the run.sh suite and bench/workloads
+(csvroll, graph, hof, life, sortrecs, vm, bt, nbody, fannkuch, nsieve, mandel, spectral, json,
+render) are unchanged within 0.6%. vgolint (13.61/13.87/13.80 → 13.88/13.68/13.65 G over three
+runs each) and vlint run on several threads, and their numbers are noise.
+
+Output checks for the vjq changes: jq/test.sh (all 721 of jq's tests pass); 1,200,000 generated
+literals (plain decimals with leading and trailing zeros, signs, 0 to 22 fraction digits; and
+scientific ones with either 'e', signs, leading zeros in the exponent, exponents past the double's
+range) printed with `.`, `tostring`, `tojson` and `.*1` by the old and new vjq: identical. On a dozen
+edge cases both also print what /usr/bin/jq prints, except `9e1234567890123`, which both print as
+`9E+123456789012` (jq: the largest double), as before; several inputs streamed through a pipe in 777-byte
+pieces (undoing parses), keys collected with `keys`: the same as the old vjq and jq.
+
+Attack rounds:
+1. lower()/upper(), copies and concatenation at every length from empty to 70 characters, ASCII
+   and two-byte characters, the results grown afterwards (2400). Nothing found.
+2. The same past the small-buffer classes (a 120,000-byte string), static text on either side,
+   empty pieces, a loop of concatenations each cased again (2401); copies of views (split pieces,
+   strip results, slices) kept in a list and a map while the source is overwritten (2402). Nothing
+   found (one test of mine first used `Str * Int`, which Vu doesn't have).
+3. run_quick on lower, upper, case, concat, copy, carve, dup (34 passed) and on str, interp,
+   split, strip, map (249 passed).
+
+The whole targeted suite (run_targeted.sh with the new compiler): 1,407 passed, 0 failed.
+
+Tried and dropped: a separate scan for runs of spaces in jq's skip_ws (4.30 → 4.37 G: the
+compiler already scanned that loop 16 bytes a step), and writing is_delim out in parse_literal so
+the delimiter scan could be vectorized (it wasn't; no gain).
+
+Not checked: the full gate (not run for this batch).

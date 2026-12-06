@@ -1,0 +1,32 @@
+# attack: the buffer-at-once paths of lower()/upper(), copies and concatenation with strings past the small-buffer classes (a malloc'd buffer), static text on either side, empty pieces, and the results then grown and freed in a loop
+# expect: output 989706 442106609 ok
+fn hb(t: Str, h0: Int) -> Int:
+  var h = h0
+  for i in 0..t.len: h = (h * 31 + int(t[i])) % 1000000007
+  return h
+
+fn main():
+  var big = ""
+  for i in 0..20000: big += "AbC{i % 10}ü"
+  let l = big.lower()
+  let u = big.upper()
+  var total = l.len + u.len
+  var h = hb(l, 1)
+  h = hb(u, h)
+  let c1 = l + ""
+  let c2 = "" + u
+  let c3 = "static" + ""
+  let c4 = "" + ""
+  let both = c1 + c2
+  total += c1.len + c2.len + c3.len + c4.len + both.len
+  h = hb(both, h)
+  h = hb(c3, h)
+  var acc = ""
+  for i in 0..300:
+    let piece = (big[0..i * 6] + "x").upper()
+    acc = (acc + piece[0..1]).lower()
+    total += piece.len
+  total += acc.len
+  h = hb(acc, h)
+  let ok = c4.len == 0 and both.len == 2 * l.len and both.lower() == l + l
+  print("{total} {h} {"ok" if ok else "bad"}")
