@@ -1777,6 +1777,14 @@ fn ev_call(var it: It, n: Int, v: V, p: Int, env: Int, k: Int) -> Int:
   if nd.d == CT_NATIVE:
     if p != -1 and nd.e < it.pfid.len and it.pfid[nd.e] >= 0:
       return call_user(&it, it.pfid[nd.e], it.genv, n, v, p, env, k)
+    if nd.e == it.nid.select:
+      # select(f) with a simple f, as nat.gen runs it, without the calls in between
+      let fnode = it.ast.kids[nd.b]
+      if it.simple[fnode]:
+        let c = sev(&it, fnode, v, env)
+        if it.bad: return bad_status(&it)
+        if truthy(c): return emit(&it, k, v, p)
+        return ST_OK
     return nat.call(&it, nd.e, n, v, p, env, k)
   if nd.d == CT_CLOS:
     let f = up(it, env, nd.e)
@@ -1784,6 +1792,13 @@ fn ev_call(var it: It, n: Int, v: V, p: Int, env: Int, k: Int) -> Int:
     return ev(&it, fr.a, v, p, fr.env, k)
   var fid = nd.e
   var defenv = it.genv
+  if nd.d == CT_STATIC and it.fd_np[fid] == 0 and it.fd_nv[fid] == 0:
+    # a top-level def without parameters (numbers, values, scalars...): its body on the input
+    let base = it.fr.len
+    let body = it.ast.fdefs[fid].body
+    let s = ev(&it, body, v, p, defenv, k)
+    it.fr.truncate(base)
+    return s
   if nd.d == CT_FRAME:
     let f = up(it, env, nd.e)
     fid = it.fr[f].a
