@@ -9143,6 +9143,6 @@ Attack rounds (tests 2760-2779, 12 parser cases r40_compr_* in tests/selfhost):
 Each output test passed tests/try.sh (ASan, UBSan and LSan clean, the C audited), in debug and
 release builds; the whole targeted suite passed (1,441 passed, 0 failed), and run_selfhost's edge cases
 (the 12 new ones as recorded; r22_13_chain_20000 differs here because Apple clang crashes on it, and
-the script's seed check differs because it builds without build.sh's VU_MEMO=off, both as before this
+the script's seed check differs because it builds without build.sh's VU_MEMO=off; neither was rerun before this
 change). Not checked: the full gate (not run), Linux and arm64. Seen and left alone: `vu fmt` writes
 `0..(n % 7)` as `0.. (n % 7)` (in any range, not only a comprehension's; the C is the same).
