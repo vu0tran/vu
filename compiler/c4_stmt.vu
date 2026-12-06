@@ -494,6 +494,7 @@ fn stmts(var g: G, b: Node) -> Bool:
   g.rest.push(r)
   # (a [b] * n the rest of the block only indexes may be kept as bits: see bits_reads and s_let)
   for i in 0..b.kids.len:
+    if g.lean: break
     if b.kids[i].k == "let" and b.kids[i].flag and b.kids[i].ty == "" and bits_init(b.kids[i]):
       var ok = true
       for j in i + 1..b.kids.len:
@@ -515,6 +516,7 @@ fn stmts(var g: G, b: Node) -> Bool:
         if ok: g.nl_ok[b.kids[i].id] = true
   # (a let the rest of the block only reads may be built in a region: see rgn_box and s_let)
   for i in 0..b.kids.len:
+    if g.lean: break
     if b.kids[i].k == "let" and not b.kids[i].flag and b.kids[i].kids.len > 0 and b.kids[i].kids[0].k == "call":
       var ok = true
       for j in i + 1..b.kids.len:
