@@ -1,0 +1,6 @@
+# attack: str([x]) with an Int element is still refused as a list of Bytes would be
+# expect: reject expected Byte, found Int
+fn main():
+  let n = 65
+  let b: Byte = 'a'
+  print(str([b, n]))

@@ -1310,6 +1310,18 @@ fn b_decode(var g: G, e: Node) -> CT:
   let r = tmp(&g)
   return bw_end(&g, a, b, "({{ " + ct(g, rt) + " " + r + " = {{0}}; " + r + ".bad = !vu_" + n + "(&(" + b.code + "), &" + r + ".val, &" + r + ".err); " + r + "; }})", rt)
 
+# A list literal of 1 to 64 Bytes, as C statements storing them, in order, in a new array: [those
+# statements, the array's name, the count]; [] for any other value.
+fn byte_lit_list(var g: G, a: Node) -> [Str]:
+  if a.k != "list" or a.kids.len == 0 or a.kids.len > 64: return []
+  let tb = tmp(&g)
+  var sl = "uint8_t " + tb + "[{a.kids.len}];"
+  for i in 0..a.kids.len:
+    let c = value(&g, a.kids[i], "Byte")
+    if c.ty != "Byte": err(g, a.kids[i].line, "expected Byte, found " + tn(c.ty))
+    sl += " " + tb + "[{i}] = " + c.code + ";"
+  return [sl, tb, "{a.kids.len}"]
+
 fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
   if n == "share": return b_share(&g, e, expect)
   if n == "print": return b_print(&g, e)
@@ -1341,6 +1353,11 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
   if n == "str":
     nargs(g, e, 1, "str")
     let a = e.kids[1].kids[0]
+    # (str([b, ...]) of a few Bytes: the string made from them in a C array, without the list)
+    let bl = byte_lit_list(&g, a)
+    if bl.len == 3:
+      let tv = tmp(&g)
+      return CT("({{ " + bl[0] + " vu_str " + tv + " = {{0}}; vu_str_cat_bytes(&" + tv + ", " + bl[1] + ", " + bl[2] + "); " + tv + "; }})", "Str")
     let lt = reg(&g, "[Byte]")
     let b = bw_begin(&g, a, lt)
     if b.ty != "[Byte]": err(g, e.line, "str() makes a Str from a [Byte] list; put other values in a string with \"{{x}}\"")

@@ -1,0 +1,22 @@
+# attack: str([...]) of Bytes whose elements fail with ?, fall back with else, are if expressions, nested str() calls and a list element read: each computed once, in order, the error passed on
+# expect: output Ab?|err:bad 300|BA|xyz|S
+fn pick(x: Int) -> Byte throws:
+  if x > 255: fail "bad {x}"
+  return byte(x)
+
+fn build(a: Int, b: Int) -> Str throws:
+  let s = str([pick(a)?, byte(98), pick(b) else '?'])
+  return s
+
+fn main():
+  let s = build(65, 999) else "fail"
+  var e = ""
+  match build(300, 1):
+    ok(v): e = v
+    err(m): e = "err:" + m
+  let k = 3
+  let t = str([66 if k > 2 else 67, 65 if k > 5 else 'A'])
+  let xs: [Byte] = ['x', 'y', 'z']
+  let u = str([xs[0], xs[1], xs[2]])
+  let v = str([str([83])[0]])
+  print(s + "|" + e + "|" + t + "|" + u + "|" + v)
