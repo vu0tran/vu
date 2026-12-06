@@ -9058,3 +9058,26 @@ Attack rounds:
 Each test passed tests/try.sh (ASan, UBSan and LSan clean, the C audited). run_quick on sort (24),
 map (107), str/count/lookup/key (175), and the whole targeted suite (1,419 passed, 0 failed). Not checked: the full gate (not run), Linux and arm64, and
 tasks sharing a key's cache (vu_hc is a local of one function, so it never crosses threads).
+
+## vlint's module graph skips plain object types (branch r5l)
+
+The module graph parses every TypeScript file's top level (function bodies are already skipped), and
+on vlint's own cases most of that went into object types: `vtests/distributive-omit-count/a.ts`
+(931 KB of `{ p0: 0; p1: 0; ... }`) was parsed member by member twice, once for its module record
+and once for the lint. An object type or interface body whose members are all `name: T;` /
+`name?: T,` with T a number, a plain string or a name that isn't a keyword (`simple_members`,
+ts/parse.vu, on in the graph's lite parse only) is now stepped over byte by byte. Anything else is
+parsed as before, so a syntax error inside a type still drops the file's record as it did: an
+earlier version that skipped every object type whole (as function bodies are) changed import(default)
+on two files with an error inside a type (`typeof import.meta`, `{ a: import }`), and was dropped.
+
+Measured against origin/main a65bca67 (instructions retired, Apple M1 Max, median of 5 or 7, output
+md5 the same): `vlint --threads 1 vtests probes` 1.83 → 1.70 G; `vlint vtests probes` (run.sh)
+1.919 → 1.801 G.
+
+Checked: `./oxprobe.sh --saved probes/*` (135 the same; oxlint itself isn't installed here),
+batch_test.sh (0 failed), and two attack rounds of import-plugin cases (import/default, named,
+namespace, export, no-cycle... on .ts and .tsx files with types holding braces in strings, template
+types, comments, mapped types, newline-separated members, `import.meta` and keywords as types, and
+unclosed or broken object types): the output the same as before, one and several threads. vtsc
+(which never parses in lite mode) rebuilt: vtest.sh 815 ok, 0 FAIL.
