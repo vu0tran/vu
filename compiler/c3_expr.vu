@@ -811,39 +811,38 @@ fn op_check_desc(fname: Str) -> Str:
 # one signed comparison (vu_atn), which costs what the unsigned one does, but which the C compiler
 # can drop under a test of the same index (`if l >= h.len: break`, `l + 1 < h.len and h[l + 1]...`);
 # the unsigned one it can't, as it doesn't know the index isn't negative.
-type NnDef:
-  name: Str
-  op: Str        # =, +=, ... for an assignment or let; "range" for a range loop's counter
-  e: Node        # the value (a range's start)
-  step: Node     # a range's step (k "" when it has none)
-
 fn nn_names(g: G, body: Node, params: [Param]) -> {Str: Bool}:
   var bad: {Str: Bool} = {}
   for pa in params: bad[pa.name] = true
-  # (a const named like a local is read where the local isn't in scope)
-  for c, t in g.consts: bad[c] = true
-  var defs: [NnDef] = []
-  nn_walk(body, &bad, &defs)
   var nn: {Str: Bool} = {}
-  for d in defs:
-    if not (d.name in bad): nn[d.name] = true
-  var changed = true
-  while changed:
-    changed = false
-    for d in defs:
-      if d.name in nn and not nn_def_ok(g, d, nn):
-        nn.remove(d.name)
-        changed = true
+  var idx = false
+  nn_walk(body, &bad, &nn, &idx)
+  # (no index in the function: nothing to use it for)
+  if nn.len == 0 or not idx: return {}
+  for b, t in bad: nn.remove(b)
+  # (a const named like a local is read where the local isn't in scope)
+  var cs: [Str] = []
+  for n, t in nn:
+    if n in g.consts: cs.push(n)
+  for c in cs: nn.remove(c)
+  # (the values are judged against the names still in; each pass that drops one goes again)
+  var again = true
+  while again and nn.len > 0: again = nn_drop(g, body, &nn)
   return nn
 
-fn nn_walk(e: Node, var bad: {Str: Bool}, var defs: [NnDef]):
+# The names bound by let and range loops or assigned (into nn), and those bound any other way or
+# changed through & or as a method's receiver (into bad).
+fn nn_walk(e: Node, var bad: {Str: Bool}, var nn: {Str: Bool}, var idx: Bool):
   let k = e.k
-  if k == "let" and e.kids.len == 1: defs.push(NnDef(e.name + "", "=", copy_node(e.kids[0]), blank_node()))
-  elif k == "range" and e.kids.len >= 3:
-    var st = blank_node()
-    if e.flag2: st = copy_node(e.kids[2])
-    defs.push(NnDef(e.name + "", "range", copy_node(e.kids[0]), st))
-  elif k == "assign" and e.kids.len == 2 and e.kids[0].k == "name": defs.push(NnDef(e.kids[0].name + "", e.op + "", copy_node(e.kids[1]), blank_node()))
+  if k == "index" or (k == "field" and e.name == "swap"): idx = true
+  # (a value that can't be judged >= 0 rules its name out at once: fewer passes in nn_drop)
+  if k == "let":
+    if e.kids.len == 1 and nn_shape(e.kids[0]): nn[e.name] = true
+    else: bad[e.name] = true
+  elif k == "range": nn[e.name] = true
+  elif k == "assign" and e.kids.len == 2 and e.kids[0].k == "name":
+    if e.op == "%=" or e.op == "&=" or nn_shape(e.kids[1]): nn[e.kids[0].name] = true
+    else: bad[e.kids[0].name] = true
   elif k == "ref" and e.kids.len == 1 and e.kids[0].k == "name": bad[e.kids[0].name] = true
   elif k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len == 1:
     let rn = root_name_node(e.kids[0].kids[0])
@@ -854,13 +853,36 @@ fn nn_walk(e: Node, var bad: {Str: Bool}, var defs: [NnDef]):
     if e.name != "": bad[e.name] = true
     if e.name2 != "": bad[e.name2] = true
     for nm in e.names: bad[nm] = true
-  for c in e.kids: nn_walk(c, &bad, &defs)
+  for c in e.kids: nn_walk(c, &bad, &nn, &idx)
 
-fn nn_def_ok(g: G, d: NnDef, nn: {Str: Bool}) -> Bool:
-  if d.op == "range": return nn_expr(g, d.e, nn) and (d.step.k == "" or nn_expr(g, d.step, nn))
-  if d.op == "=" or d.op == "+=" or d.op == "*=" or d.op == "/=" or d.op == "|=" or d.op == "^=": return nn_expr(g, d.e, nn)
-  # (x % y and x & y keep x's sign when x >= 0)
-  return d.op == "%=" or d.op == "&="
+# Drops from nn each name given a value not known >= 0 (with the names in nn as they are); whether
+# any was dropped.
+fn nn_drop(g: G, e: Node, var nn: {Str: Bool}) -> Bool:
+  var dropped = false
+  let k = e.k
+  if k == "let" and e.name in nn and (e.kids.len != 1 or not nn_expr(g, e.kids[0], nn)):
+    nn.remove(e.name)
+    dropped = true
+  elif k == "range" and e.name in nn and (e.kids.len < 3 or not nn_expr(g, e.kids[0], nn) or (e.flag2 and not nn_expr(g, e.kids[2], nn))):
+    nn.remove(e.name)
+    dropped = true
+  elif k == "assign" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name in nn:
+    let op = e.op
+    var ok = false
+    if op == "=" or op == "+=" or op == "*=" or op == "/=" or op == "|=" or op == "^=": ok = nn_expr(g, e.kids[1], nn)
+    # (x % y and x & y keep x's sign when x >= 0)
+    elif op == "%=" or op == "&=": ok = true
+    if not ok:
+      nn.remove(e.kids[0].name)
+      dropped = true
+  for c in e.kids:
+    if nn_drop(g, c, &nn): dropped = true
+  return dropped
+
+# Whether e is of a kind nn_expr may judge >= 0
+fn nn_shape(e: Node) -> Bool:
+  let k = e.k
+  return k == "int" or k == "name" or k == "bin" or k == "ifx" or k == "call" or (k == "field" and e.name == "len")
 
 fn nn_expr(g: G, e: Node, nn: {Str: Bool}) -> Bool:
   let k = e.k

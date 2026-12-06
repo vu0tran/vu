@@ -240,6 +240,7 @@ type G:
   is_main: Bool = false
   nn: {Str: Bool} = {}      # never-negative Int locals of the function being generated (nn_names)
   len_field: Bool = false   # some struct or enum has a field named len (x.len may then be negative)
+  len_field_known: Bool = false
   main_exit: Bool = false   # the drops being emitted are main's last (the program ends): exit_drop
   sigs: [Str] = []
   bodies: [Str] = []
