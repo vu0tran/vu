@@ -1,0 +1,28 @@
+# attack: par loops of 0, 1, 2, 3, 5 and 7 passes (fewer than the pool's threads), one pass far heavier than the rest: nothing to split below one pass, every pass once, none run twice when a thief and the owner race for the last one
+# expect: output 0/0 586489/1 19313262/2 567735599/3 891632484/5 165380030/7
+fn spin(k: Int, seed: Int) -> Int:
+  var x = seed
+  for _ in 0..k:
+    x = (x *% 6364136223846793005 +% 1442695040888963407) >>> 1
+  return x
+
+fn hsh(xs: [Int]) -> Int:
+  var h = 0
+  for v in xs: h = (h * 31 + v % 1000003) % 1000000007
+  return h
+
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for v in xs: s += v
+  return s
+
+fn run(n: Int, heavy: Int) -> Str:
+  var out = [0] * n
+  var runs = [0] * n
+  par for i in 0..n:
+    out[i] = spin(20000 if i == heavy else 10, i)
+    runs[i] += 1
+  return "{hsh(out)}/{total(runs)}"
+
+fn main():
+  print("{run(0, -1)} {run(1, 0)} {run(2, 1)} {run(3, 0)} {run(5, 4)} {run(7, 6)}")

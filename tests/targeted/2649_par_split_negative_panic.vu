@@ -1,0 +1,23 @@
+# attack: a par loop over negative counters (by 7) whose heavy passes near the end are split off, and whose third-to-last pass fails an index check: the panic names that pass's index
+# expect: panic index 18 out of bounds
+fn spin(k: Int, seed: Int) -> Int:
+  var x = seed
+  for _ in 0..k:
+    x = (x *% 6364136223846793005 +% 1442695040888963407) >>> 1
+  return x
+
+fn hsh(xs: [Int]) -> Int:
+  var h = 0
+  for v in xs: h = (h * 31 + v % 1000003) % 1000000007
+  return h
+
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for v in xs: s += v
+  return s
+
+fn main():
+  let small = [1, 2, 3]
+  par for i in -3000..0 by 7:
+    let v = spin(4000 if i > -100 else 20, -i)
+    if i == -18 and v >= 0: print("{small[-i]}")

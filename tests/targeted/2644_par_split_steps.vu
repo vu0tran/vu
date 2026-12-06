@@ -1,0 +1,33 @@
+# attack: par loops with steps (by 3, by 7 over an inclusive range ending on a pass, by 5 over a range of one pass) and an inclusive range of 997 passes: the passes a split hands over map back to the right counters, each exactly once
+# expect: output 223925266 28277366 1479
+fn spin(k: Int, seed: Int) -> Int:
+  var x = seed
+  for _ in 0..k:
+    x = (x *% 6364136223846793005 +% 1442695040888963407) >>> 1
+  return x
+
+fn hsh(xs: [Int]) -> Int:
+  var h = 0
+  for v in xs: h = (h * 31 + v % 1000003) % 1000000007
+  return h
+
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for v in xs: s += v
+  return s
+
+fn main():
+  let n = 1009
+  var out = [0] * n
+  var runs = [0] * n
+  par for i in 0..n by 3:
+    out[i] = spin(i % 50 * 40, i)
+    runs[i] += 1
+  par for i in 1..=n - 1 by 7:
+    out[i] = out[i] % 1000003 + spin(i % 13 * 100, i) % 1000003
+    runs[i] += 1
+  par for i in 4..=1000:
+    runs[i] += 1
+  par for i in 1008..=1008 by 5:
+    runs[i] += 1
+  print("{hsh(out)} {hsh(runs)} {total(runs)}")

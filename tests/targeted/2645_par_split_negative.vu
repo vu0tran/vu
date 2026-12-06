@@ -1,0 +1,22 @@
+# attack: a par loop over negative counters (inclusive, by 3, ending on its last pass) whose heavy passes near the end are split off: the one pass that prints is the right counter, the inclusive range's last
+# expect: output last -2
+fn spin(k: Int, seed: Int) -> Int:
+  var x = seed
+  for _ in 0..k:
+    x = (x *% 6364136223846793005 +% 1442695040888963407) >>> 1
+  return x
+
+fn hsh(xs: [Int]) -> Int:
+  var h = 0
+  for v in xs: h = (h * 31 + v % 1000003) % 1000000007
+  return h
+
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for v in xs: s += v
+  return s
+
+fn main():
+  par for i in -2999..=-2 by 3:
+    let v = spin(4000 if i > -100 else 20, -i)
+    if i == -2 and v >= 0: print("last {i}")

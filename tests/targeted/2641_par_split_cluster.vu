@@ -1,0 +1,26 @@
+# attack: 8 adjacent passes (inside one chunk) hold two thirds of a par loop's work: threads with nothing left take halves of that chunk's remaining range until each heavy pass can run on its own thread; each pass runs once
+# expect: output 429506920 4000
+fn spin(k: Int, seed: Int) -> Int:
+  var x = seed
+  for _ in 0..k:
+    x = (x *% 6364136223846793005 +% 1442695040888963407) >>> 1
+  return x
+
+fn hsh(xs: [Int]) -> Int:
+  var h = 0
+  for v in xs: h = (h * 31 + v % 1000003) % 1000000007
+  return h
+
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for v in xs: s += v
+  return s
+
+fn main():
+  let n = 4000
+  var out = [0] * n
+  var runs = [0] * n
+  par for i in 0..n:
+    out[i] = spin(1000000 if i >= 2010 and i < 2018 else 1000, i)
+    runs[i] += 1
+  print("{hsh(out)} {total(runs)}")

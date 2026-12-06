@@ -1,0 +1,26 @@
+# attack: 8 adjacent heavy passes in one chunk, the last of them (in the half a thread with nothing left takes) failing an index check at its end: that panic stops the program, exit 101, while the chunk's owner still runs the first heavy passes
+# expect: panic index 2017 out of bounds
+fn spin(k: Int, seed: Int) -> Int:
+  var x = seed
+  for _ in 0..k:
+    x = (x *% 6364136223846793005 +% 1442695040888963407) >>> 1
+  return x
+
+fn hsh(xs: [Int]) -> Int:
+  var h = 0
+  for v in xs: h = (h * 31 + v % 1000003) % 1000000007
+  return h
+
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for v in xs: s += v
+  return s
+
+fn main():
+  let n = 4000
+  let small = [1, 2, 3]
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = spin(1000000 if i >= 2010 and i < 2018 else 1000, i)
+    if i == 2017: out[i] = small[i]
+  print("{hsh(out)}")
