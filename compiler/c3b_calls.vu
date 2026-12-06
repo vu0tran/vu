@@ -2452,7 +2452,7 @@ fn jdec(g: G, t: Str) -> Str:
     # an array of exactly as many elements as the tuple has
     let fs = g.structs[t].fields
     let want = cstr("expected an array of {fs.len} elements")
-    var body = c + " r = {{0}}; int k = 0; if (!vu_jarr_begin(j)) return false; "
+    var body = c + " r = {{0}}; int k = 0; vu_jws(j); if (j->p >= j->end || *j->p != '[') return vu_jfail(j, " + want + "); if (!vu_jarr_begin(j)) return false; "
     for i in 0..fs.len:
       body += "k = vu_jarr_next(j, " + bool_c(i == 0) + "); if (k == 0) {{ vu_jfail(j, " + want + "); goto fail; }} if (k < 0) goto fail; if (!vu_jdec_" + mg(g, fs[i].ty) + "(j, &r." + cf(fs[i].name) + ")) {{ vu_jpath(j, NULL, 0, {i}); goto fail; }} "
     body += "k = vu_jarr_next(j, false); if (k > 0) {{ vu_jfail(j, " + want + "); goto fail; }} if (k < 0) goto fail; *out = r; return true; fail: "

@@ -5606,7 +5606,8 @@ fn field_type(g: G, bt: Str, name: Str, line: Int) -> Str:
   if ft == "":
     var names: [Str] = []
     for f in g.structs[bt].fields: names.push(f.name)
-    err(g, line, "type " + bt + " has no field '" + name + "' (it has: " + join(names, ", ") + ")")
+    if is_tuple_name(bt): err(g, line, "the tuple " + tn(bt) + " has no element ." + name + " (it has ." + join(names, ", .") + ")")
+    err(g, line, "type " + tn(bt) + " has no field '" + name + "' (it has: " + join(names, ", ") + ")")
   return ft
 
 # ============================================================================ output
@@ -5667,7 +5668,7 @@ fn declare(var g: G, v: Int):
     # and variants stay reserved, since a bare variant name is also a value.
     let tkey = g.prefix + name
     if tkey in g.structs or tkey in g.enums or tkey in g.variants or tkey in g.gtype_nodes: err(g, g.vars[v].line, "'" + name + "' is already defined at top level (line {lnum(g.top[tkey])})")
-  if g.index_on and name != "_" and g.vars[v].line >> 24 == 0 and not name.startswith("$"):
+  if g.index_on and name != "_" and g.vars[v].line >> 24 == 0 and not name.startswith("$") and not name.startswith("tup__"):
     g.index.push(IndexEntry("var", name + "", "", "", lnum(g.vars[v].line), 0, tn(g.vars[v].ty), "", []))
   var key = name + ""
   if name == "_": key = g.vars[v].cname + ""
@@ -7681,7 +7682,8 @@ fn g_orelse(var g: G, e: Node, expect: Str) -> CT:
     if t == "~void":
       return CT("({{ " + ct(g, rt) + " " + rv + " = " + cr.code + "; if (" + rv + ".bad) {{ " + drop_err(g, rt, rv) + " " + dstmt + " }} }})", "~void")
     return CT("({{ " + ct(g, rt) + " " + rv + " = " + cr.code + "; if (" + rv + ".bad) {{ " + drop_err(g, rt, rv) + " " + dstmt + " }} " + rv + ".val; }})", t)
-  if expect == "" and d.k == "call" and probe_type(&g, d) == "~void":
+  # (not probed when it builds a generic struct or variant, a tuple too: its types may come from t)
+  if expect == "" and d.k == "call" and not (d.kids[0].k == "name" and (d.kids[0].name in g.gtype_nodes or d.kids[0].name in g.variants)) and probe_type(&g, d) == "~void":
     # call() else log(...): a statement; on failure the other call runs, on success the value is freed
     let dr = gen(&g, d, "")
     let now0 = snapshot(g)
@@ -10973,7 +10975,7 @@ fn jdec(g: G, t: Str) -> Str:
     # an array of exactly as many elements as the tuple has
     let fs = g.structs[t].fields
     let want = cstr("expected an array of {fs.len} elements")
-    var body = c + " r = {{0}}; int k = 0; if (!vu_jarr_begin(j)) return false; "
+    var body = c + " r = {{0}}; int k = 0; vu_jws(j); if (j->p >= j->end || *j->p != '[') return vu_jfail(j, " + want + "); if (!vu_jarr_begin(j)) return false; "
     for i in 0..fs.len:
       body += "k = vu_jarr_next(j, " + bool_c(i == 0) + "); if (k == 0) {{ vu_jfail(j, " + want + "); goto fail; }} if (k < 0) goto fail; if (!vu_jdec_" + mg(g, fs[i].ty) + "(j, &r." + cf(fs[i].name) + ")) {{ vu_jpath(j, NULL, 0, {i}); goto fail; }} "
     body += "k = vu_jarr_next(j, false); if (k > 0) {{ vu_jfail(j, " + want + "); goto fail; }} if (k < 0) goto fail; *out = r; return true; fail: "
@@ -12441,7 +12443,7 @@ fn ap_walk(g: G, e: Node, decls: {Str: Bool}) -> Str:
       if nm in decls or lookup(g, nm) >= 0: return "it calls a function value (" + nm + ")"
       if is_builtin(nm):
         if ap_effect_builtin(nm): return "it calls " + nm + "()"
-      elif not (nm in g.structs or nm in g.variants):
+      elif not (nm in g.structs or nm in g.variants or (nm in g.gtype_nodes and g.gtype_nodes[nm].k == "type")):
         let w = g.ap_fns.get(nm, "not a function it knows")
         if w != "": return "it calls " + nm + " (" + w + ")"
       for i in 1..e.kids.len:
@@ -14109,6 +14111,8 @@ fn s_assign(var g: G, n: Node) -> Bool:
     let sv = lookup(g, target.name)
     if sv >= 0 and sv in g.stack_vars and stack_count(g, rhs) > 0: return stack_assign(&g, n, sv)
   if target.k != "name" and target.k != "field" and target.k != "index":
+    if target.k == "call" and target.kids[0].k == "name" and is_digit(target.kids[0].name[0]):
+      err(g, n.line, "can't assign to a tuple (a, b): assign each variable, or swap two with swap(&a, &b)")
     err(g, n.line, "can only assign to a variable, field, or list element")
   if target.k == "index" and n.op == "=":
     let mt = probe_type(&g, target.kids[0])
@@ -24007,7 +24011,7 @@ fn default_const(g: G, e: Node) -> Bool:
     return true
   # (shared_map() makes a new, empty table for each value built, as {} makes a new map)
   if k == "call" and e.kids[0].k == "name" and e.kids[0].name == "shared_map" and e.kids.len == 1: return true
-  if k == "call" and e.kids[0].k == "name" and (e.kids[0].name in g.structs or e.kids[0].name in g.variants):
+  if k == "call" and e.kids[0].k == "name" and (e.kids[0].name in g.structs or e.kids[0].name in g.variants or is_digit(e.kids[0].name[0])):
     for i in 1..e.kids.len:
       if e.kids[i].kids.len == 0 or not default_const(g, e.kids[i].kids[0]): return false
     return true

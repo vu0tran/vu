@@ -886,7 +886,7 @@ fn ap_walk(g: G, e: Node, decls: {Str: Bool}) -> Str:
       if nm in decls or lookup(g, nm) >= 0: return "it calls a function value (" + nm + ")"
       if is_builtin(nm):
         if ap_effect_builtin(nm): return "it calls " + nm + "()"
-      elif not (nm in g.structs or nm in g.variants):
+      elif not (nm in g.structs or nm in g.variants or (nm in g.gtype_nodes and g.gtype_nodes[nm].k == "type")):
         let w = g.ap_fns.get(nm, "not a function it knows")
         if w != "": return "it calls " + nm + " (" + w + ")"
       for i in 1..e.kids.len:
@@ -2554,6 +2554,8 @@ fn s_assign(var g: G, n: Node) -> Bool:
     let sv = lookup(g, target.name)
     if sv >= 0 and sv in g.stack_vars and stack_count(g, rhs) > 0: return stack_assign(&g, n, sv)
   if target.k != "name" and target.k != "field" and target.k != "index":
+    if target.k == "call" and target.kids[0].k == "name" and is_digit(target.kids[0].name[0]):
+      err(g, n.line, "can't assign to a tuple (a, b): assign each variable, or swap two with swap(&a, &b)")
     err(g, n.line, "can only assign to a variable, field, or list element")
   if target.k == "index" and n.op == "=":
     let mt = probe_type(&g, target.kids[0])
