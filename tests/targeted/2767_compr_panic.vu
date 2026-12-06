@@ -1,0 +1,13 @@
+# attack: a comprehension that is a parallel map panics on many passes in several chunks: the program stops with the first failing pass's message, as the loop in order would
+# expect: panic index 10000 out of bounds for a list of length 10000
+fn work(x: Int) -> Int:
+  var h = x
+  for k in 0..20:
+    h = (h * 31 + k) % 1000003
+  return h
+
+fn main():
+  let xs = [1] * 10000
+  let n = 30000
+  let ys = [work(i) + xs[i / 2] for i in 0..n]
+  print("{ys.len}")

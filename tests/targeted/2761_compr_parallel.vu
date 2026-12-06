@@ -1,0 +1,18 @@
+# attack: comprehensions that are parallel maps and filters (a map of a range, a filter of a list, a map building strings), large enough to go to the pool: the same lists in the same order as in order
+# expect: output 200000 66665 363361564 126459 7581
+fn work(x: Int) -> Int:
+  var h = x
+  for k in 0..50:
+    h = (h * 31 + k) % 1000003
+  return h
+
+fn main():
+  let n = 200000
+  let a = [work(i) for i in 0..n]
+  let b = [work(x) for x in a if x % 3 == 0]
+  let c = ["{x % 97}" for x in b]
+  var s = 0
+  for i in 0..b.len: s = (s * 7 + b[i] + i) % 1000000007
+  var cl = 0
+  for t in c: cl += t.len
+  print("{a.len} {b.len} {s} {cl} {c[0]}{c[c.len - 1]}")

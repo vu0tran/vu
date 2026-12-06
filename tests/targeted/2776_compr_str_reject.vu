@@ -1,0 +1,6 @@
+# attack: a comprehension over a Str, which a for loop can't go through either
+# expect: reject 'for c in ...' needs a list, a map or a range
+fn main():
+  let s = "abc"
+  let ys = [c for c in s]
+  print("{ys.len}")

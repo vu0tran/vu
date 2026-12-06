@@ -3497,7 +3497,9 @@ fn parse_primary(var p: Parser) -> Node:
     while not at_op(p, "]"):
       var x = parse_expr(&p)
       parse_handled(&p, &x)
-      if n.kids.len == 0 and at_kw(p, "for"): return parse_compr(&p, t.line, x, blank_node(), false)
+      if at_kw(p, "for"):
+        if n.kids.len > 0: report(p.ctx, cur_line(p), "a list comprehension has one value before its 'for': [e for x in xs]")
+        return parse_compr(&p, t.line, x, blank_node(), false)
       n.kids.push(x)
       if not accept_op(&p, ","): break
     expect(&p, "op", "]", "")
@@ -11660,7 +11662,13 @@ fn hoist_tries(var g: G, st: Node):
   for t in h.found:
     if t.k == "compr":
       var want = ""
-      if k == "let" and st.ty != "" and st.kids.len > 0 and st.kids[0].id == t.id: want = st.ty + ""
+      # (let fs: [Float] = [1 for x in xs], or return it from a function giving [Float]: the
+      # elements as declared)
+      if (k == "let" or k == "return") and st.kids.len > 0 and st.kids[0].id == t.id:
+        var dt = g.ret + ""
+        if k == "let": dt = st.ty + ""
+        let dk = tkind(g, dt)
+        if (dk == "list" and t.op == "") or (dk == "map" and t.op == "map"): want = dt
       comprs(&g, t, want)
       continue
     g.ntry += 1

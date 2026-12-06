@@ -3497,7 +3497,9 @@ fn parse_primary(var p: Parser) -> Node:
     while not at_op(p, "]"):
       var x = parse_expr(&p)
       parse_handled(&p, &x)
-      if n.kids.len == 0 and at_kw(p, "for"): return parse_compr(&p, t.line, x, blank_node(), false)
+      if at_kw(p, "for"):
+        if n.kids.len > 0: report(p.ctx, cur_line(p), "a list comprehension has one value before its 'for': [e for x in xs]")
+        return parse_compr(&p, t.line, x, blank_node(), false)
       n.kids.push(x)
       if not accept_op(&p, ","): break
     expect(&p, "op", "]", "")

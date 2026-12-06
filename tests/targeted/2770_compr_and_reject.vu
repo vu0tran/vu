@@ -1,0 +1,6 @@
+# attack: a comprehension on the right of and (it would run before the statement even when and skips that side)
+# expect: reject a comprehension can't be used on the right of 'and'
+fn main():
+  let xs = [1, 2]
+  let b = xs.len > 0 and [x for x in xs].len > 1
+  print("{b}")

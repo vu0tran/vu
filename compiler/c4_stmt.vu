@@ -129,7 +129,13 @@ fn hoist_tries(var g: G, st: Node):
   for t in h.found:
     if t.k == "compr":
       var want = ""
-      if k == "let" and st.ty != "" and st.kids.len > 0 and st.kids[0].id == t.id: want = st.ty + ""
+      # (let fs: [Float] = [1 for x in xs], or return it from a function giving [Float]: the
+      # elements as declared)
+      if (k == "let" or k == "return") and st.kids.len > 0 and st.kids[0].id == t.id:
+        var dt = g.ret + ""
+        if k == "let": dt = st.ty + ""
+        let dk = tkind(g, dt)
+        if (dk == "list" and t.op == "") or (dk == "map" and t.op == "map"): want = dt
       comprs(&g, t, want)
       continue
     g.ntry += 1
