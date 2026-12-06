@@ -2125,6 +2125,7 @@ fn needs_pairs(var g: tc.Prog, fs: Fs, sl: Sl, pi: Int, o: Int, i: Int) -> Bool:
 fn sa5012(var g: tc.Prog, fs: Fs, var c: sc.C, var x: X, calls: [Int]):
   let pi = c.pi
   let sl = slice_facts(&g, fs, &x, calls)
+  share_facts(&g, fs, x, sl)
   for n in calls:
     if not live(x, n): continue
     let p = x.par[n]
@@ -2156,6 +2157,28 @@ fn sa5012(var g: tc.Prog, fs: Fs, var c: sc.C, var x: X, calls: [Int]):
       if i < names.len: pname = names[i]
       sc.report(g, &c, args[i], "SA5012", "{label} \"{pname}\" is expected to have even number of elements, but has {ln} elements")
 
+
+# A linted package's facts for its non-test files' functions are the ones needs_pairs would work out
+# for it as an import (its plain variant, keyed by its import path): the same bodies, files in the same
+# order (test files come after them, and no other function calls theirs), so they're shared for the
+# workers that haven't worked them out yet, as needs_pairs shares its own.
+fn share_facts(var g: tc.Prog, fs: Fs, x: X, sl: Sl):
+  let pi = x.pi
+  let path = g.pk[pi].path + ""
+  if g.mod_path == "" or path.endswith("_test") or g.pk[pi].std: return
+  if path != g.mod_path and not path.startswith(g.mod_path + "/"): return
+  if g.facts.get("E" + path, -1) == 1: return
+  for key, _ in sl.facts:
+    let c = key.find(":")
+    if c <= 0: continue
+    let fo = int(key[0..c]) else -1
+    if fo < 0 or fo >= g.opkg.len or g.opkg[fo] != pi: continue
+    let d = g.odecl[fo]
+    if d < 0 or g.pk[pi].t.k[d] != ast.N_FUNCDECL: continue
+    let fi = g.pk[pi].t.file[d]
+    if fi < x.e.tests.len and x.e.tests[fi]: continue
+    g.facts.add("e" + path + "\n" + errcheck.full_name(&g, fs, fo) + key[c..key.len], 1)
+  g.facts.add("E" + path, 1)
 # ---- SA5009: Printf calls whose format doesn't match their arguments
 
 # A verb as staticcheck's printf.ParseVerb gives it: width and precision 0 default, 1 literal,
