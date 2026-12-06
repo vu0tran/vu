@@ -9395,6 +9395,11 @@ fn builtin(var g: G, e: Node, n: Str, expect: Str) -> CT:
   if n == "str":
     nargs(g, e, 1, "str")
     let a = e.kids[1].kids[0]
+    # str([b0, b1, ...]) of Bytes: the string made from them directly, with no list
+    let bl = byte_list_lit(&g, a)
+    if bl.len > 0:
+      let tv0 = tmp(&g)
+      return CT("({{ " + bl[0] + " vu_str " + tv0 + " = {{0}}; vu_str_cat_bytes(&" + tv0 + ", vu_bl, {bl.len - 1}); " + tv0 + "; }})", "Str")
     let lt = reg(&g, "[Byte]")
     let b = bw_begin(&g, a, lt)
     if b.ty != "[Byte]": err(g, e.line, "str() makes a Str from a [Byte] list; put other values in a string with \"{{x}}\"")
@@ -10038,6 +10043,25 @@ fn split_code(var g: G, rc: Str, sep: Str, line: Int, view: Bool) -> CT:
   let pos = tmp(&g)
   let piece = tmp(&g)
   return CT("({{ " + ct(g, lt) + " " + r + " = {{0}}; int64_t " + pos + " = 0; vu_str " + piece + "; while (" + next + "(&(" + rc + "), " + sep + ", &" + pos + ", &" + piece + ", {line})) vu_push_" + mg(g, lt) + "(&" + r + ", " + piece + "); " + r + "; }})", lt)
+
+# A list literal of at most 16 Bytes (Byte values, Byte or Int literals 0..255) as C: first a
+# declaration of them in order, `uint8_t vu_bl[] = {...};`, then one entry per byte; empty when a
+# is anything else
+fn byte_list_lit(var g: G, a: Node) -> [Str]:
+  var out: [Str] = []
+  if a.k != "list" or a.kids.len == 0 or a.kids.len > 16: return out
+  for x in a.kids:
+    let lit = (x.k == "int" and not x.big and x.ival >= 0 and x.ival <= 255) or x.k == "char"
+    if not lit and probe_type(&g, x) != "Byte": return out
+  var cs: [Str] = []
+  for x in a.kids:
+    if x.k == "int": cs.push("{x.ival}")
+    else:
+      let c = value(&g, x, "Byte")
+      cs.push(c.code)
+  out.push("uint8_t vu_bl[] = {{" + join(cs, ", ") + "}};")
+  for c in cs: out.push(c)
+  return out
 
 # Whether e is text fixed when the program is written: a literal, a text const, or those joined with +
 fn fixed_text(g: G, e: Node) -> Bool:
@@ -18644,6 +18668,12 @@ fn append_fused(var g: G, n: Node, target: Str) -> Bool:
       k -= 1
     emit(&g, rc + ";")
     return true
+  if rhs.k == "call" and rhs.kids.len == 2 and rhs.kids[0].k == "name" and rhs.kids[0].name == "str" and lookup(g, "str") < 0 and rhs.kids[1].k == "arg" and rhs.kids[1].name == "":
+    # (s += str([b0, b1, ...]): the bytes put into s, no list or string made)
+    let bl = byte_list_lit(&g, rhs.kids[1].kids[0])
+    if bl.len > 0:
+      emit(&g, "{{ " + bl[0] + " vu_str_room(&" + target + ", {bl.len - 1}); vu_str_put(&" + target + ", vu_bl, {bl.len - 1}); }}")
+      return true
   if rhs.k == "str" and all_text(rhs):
     # (s += "text": put with its length known to the C compiler, no temporary string)
     let text = text_of(rhs)

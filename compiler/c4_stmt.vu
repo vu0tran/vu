@@ -7691,6 +7691,12 @@ fn append_fused(var g: G, n: Node, target: Str) -> Bool:
       k -= 1
     emit(&g, rc + ";")
     return true
+  if rhs.k == "call" and rhs.kids.len == 2 and rhs.kids[0].k == "name" and rhs.kids[0].name == "str" and lookup(g, "str") < 0 and rhs.kids[1].k == "arg" and rhs.kids[1].name == "":
+    # (s += str([b0, b1, ...]): the bytes put into s, no list or string made)
+    let bl = byte_list_lit(&g, rhs.kids[1].kids[0])
+    if bl.len > 0:
+      emit(&g, "{{ " + bl[0] + " vu_str_room(&" + target + ", {bl.len - 1}); vu_str_put(&" + target + ", vu_bl, {bl.len - 1}); }}")
+      return true
   if rhs.k == "str" and all_text(rhs):
     # (s += "text": put with its length known to the C compiler, no temporary string)
     let text = text_of(rhs)

@@ -1,0 +1,49 @@
+# attack: str([b0, b1, ...]) of Bytes made without a list, and s += str([...]) put straight into s: Byte variables, Int and char literals, byte() of Ints, calls with effects (in order), 16 bytes, 17 (a list as before), an empty list, a read of s itself on the right (as before), a struct field and a list element as the target, UTF-8 sequences, and a zero byte
+# expect: output A|BCD|xyz|0123456789abcdef|0123456789abcdefg||hh|f:é€😀|[ok]|3|1,2,3|22
+type T:
+  s: Str
+
+
+fn tick(var log: [Int], k: Int) -> Byte:
+  log.push(k)
+  return byte(48 + k)
+
+fn main():
+  let b: Byte = 66
+  let n = 67
+  var outs: [Str] = []
+  outs.push(str([65]))
+  var s = ""
+  s += str([b, byte(n), 'D'])
+  outs.push(s)
+  outs.push(str(['x', 'y', 'z']))
+  outs.push(str(['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']))
+  var w = ""
+  w += str(['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f', 'g'])
+  outs.push(w)
+  let none: [Byte] = []
+  outs.push(str(none))
+  var h = "h"
+  h += str([h[0]])
+  outs.push(h)
+  var t = T("f:")
+  let cps = [0xE9, 0x20AC, 0x1F600]
+  for cp in cps:
+    if cp < 0x800: t.s += str([byte(0xC0 | (cp >> 6)), byte(0x80 | (cp & 0x3F))])
+    elif cp < 0x10000: t.s += str([byte(0xE0 | (cp >> 12)), byte(0x80 | ((cp >> 6) & 0x3F)), byte(0x80 | (cp & 0x3F))])
+    else: t.s += str([byte(0xF0 | (cp >> 18)), byte(0x80 | ((cp >> 12) & 0x3F)), byte(0x80 | ((cp >> 6) & 0x3F)), byte(0x80 | (cp & 0x3F))])
+  outs.push(t.s)
+  var xs = ["["]
+  xs[0] += str(['o', 'k', ']'])
+  outs.push(xs[0])
+  var log: [Int] = []
+  let z = str([tick(&log, 1), 0, tick(&log, 2)])
+  outs.push("{z.len}")
+  var ls: [Str] = []
+  for k in log: ls.push("{k}")
+  var q = ""
+  q += str([tick(&log, 3)])
+  ls.push("{log[2]}")
+  outs.push(",".join(ls))
+  outs.push("{s.len + w.len + 0 * z.len + 2 * t.s.len / 9}")
+  print("|".join(outs))
