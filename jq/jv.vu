@@ -836,6 +836,10 @@ fn fmt_num(x: Float) -> Str:
   if x == x.trunc() and x < 1e16 and x > -1e16: return "{int(x)}"
   # digits and exponent from the shortest repr
   let r = "{x}"
+  # (without an exponent it's jq's text already: repr writes plain only with the point at most 3
+  # places left of the first digit and at most 16 right of it, inside jq's plain range, and x has a
+  # fraction here, so no trailing zeros)
+  if r.find("e") < 0: return r
   var neg = false
   var digits: [Byte] = []
   var exp = 0
@@ -895,11 +899,51 @@ fn fmt_num(x: Float) -> Str:
     for j in decpt..nd: o.push(d[j])
   return o.take_str()
 
+# 1 when the literal b[off..off+n] is a plain decimal that canon_lit would give back unchanged:
+# an optional '-', digits with no leading zero (or a single 0) before a point, at least one digit
+# after it, no exponent, a digit other than 0, and the first of those at most 6 places right of
+# the point (canon_lit's adjusted exponent >= -6); else 0.
+fn plain_canon(st: St, off: Int, n: Int) -> Int:
+  var i = off
+  let e = off + n
+  if i < e and st.b[i] == '-': i += 1
+  if i >= e or st.b[i] < '0' or st.b[i] > '9': return 0
+  if st.b[i] == '0' and (i + 1 >= e or st.b[i + 1] != '.'): return 0
+  var nz = -1          # the first nonzero digit's place
+  var point = -1
+  var j = i
+  while j < e:
+    let c = st.b[j]
+    if c == '.':
+      if point >= 0: return 0
+      point = j
+    elif c >= '0' and c <= '9':
+      if nz < 0 and c != '0': nz = j
+    else:
+      return 0
+    j += 1
+  if point < 0 or point == e - 1 or nz < 0: return 0
+  if nz > point and nz - point > 6: return 0
+  return 1
+
 # The canonical text jq 1.7 keeps for a number literal (decNumber's to-scientific-string):
 # coefficient digits and exponent, plain when the exponent is <= 0 and the adjusted exponent
 # >= -6, else d.dddE+n. Returns "" when the literal isn't worth keeping (its double prints the
 # same). lit is the literal's bytes in b[off..off+n].
 fn canon_lit(st: St, off: Int, n: Int, x: Float) -> Str:
+  let q = plain_canon(st, off, n)
+  if q != 0:
+    # the literal is its own canonical text: compared with the double's in place
+    let f = fmt_num(x)
+    if f.len == n:
+      var same = true
+      for i in 0..n:
+        if f[i] != st.b[off + i]:
+          same = false
+          break
+      if same: return ""
+    let part = st.b[off..off + n]
+    return str(part)
   var neg = false
   var i = off
   let e = off + n
