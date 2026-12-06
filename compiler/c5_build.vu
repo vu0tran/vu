@@ -1816,6 +1816,8 @@ fn build(var g: G, items: [Node]) -> Str:
   gen_rs_copies(&g, items, &ri)
   check_grants(g, items)
   if g.memo != "": memo_pass(&g, items)
+  # (vu check: every error has been found; the rest only puts the C together)
+  if g.c_off: return ""
   var out: [Str] = []
   if g.uses_tasks: out.push("#define VU_MT 1   /* tasks run on several threads */")
   out.push(rt_runtime())
@@ -4639,7 +4641,10 @@ fn main(fs: Fs, os: Os):
   # (vu check without a report makes no loop copies: they add no errors, and it's 6% quicker on vlint)
   # (nor the parallel forms of loops: checking takes each loop as written, which the forms only copy;
   # a debug build has none either, as it has no parallel recursion: its C compiled quickly matters more)
-  let versioning = os.env("VU_NO_VERSIONING") != "1" and (cmd != "check" or report != "")
+  # (and a debug build (vu run, build --debug) makes no loop copies either: they run as the loop as
+  # written does, and at -O0 they're only more C to compile; the compiler's own --debug build: 8% less
+  # of the front end's work, 10% less C)
+  let versioning = os.env("VU_NO_VERSIONING") != "1" and (cmd != "check" or report != "") and not ((debug or (cmd == "run" and not release)) and not profile)
   # (adaptive memoization by default in an optimized build: memo_auto; VU_MEMO=off for none)
   var memo_c = memo
   if memo == "" and cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and not wasm and not lib and os.env("VU_MEMO") != "off":
