@@ -8110,3 +8110,33 @@ pp_written). Measured against the commit before (instructions, median of 3; outp
 vjq's tests 15.71 → 14.22 G (-9.5%), json 3.95 → 3.82 G (-3.4%), vjq_big -0.8%; the other workloads
 within 0.4%. 1798 (two fields, an offset, a field length bound, the struct changed on passes not
 skipped), 1799 (a field replaced by a shorter string mid-loop).
+
+**Fewer copies of strings, and splits of fixed text at compile time.** A batch of small cuts found by
+profiling json, vjq and vlint. `return NAME` of a local Str moves it out from inside a loop or block
+instead of copying it. Appends reserve room inline (`vu_str_reserve`'s common case at the call, the
+rest in `vu_str_grow`), and `s += "text"` and `s += str([b0, b1, ...])` put their bytes straight into
+s (`str([...])` of at most 16 Bytes no longer builds a list). A `let` view of a struct's Str field is
+copied only when the field it views (or a path containing it) is written, not any field of the
+struct (`let s = p.src` while a tokenizer sets `p.pos`). Pieces of static text (split and slice of a
+const or a literal) are that text in place, and `s.split(sep)` of fixed text is split when compiling,
+into a static table. Searches' and sums' chunk bounds (`vu_red_lo`) use 64-bit arithmetic unless the
+range passes 2^32, not a 128-bit division per chunk. Byte scans (c4d_scan.vu) now take chains of
+fields (`it.st.b[i]`) and spans at a variable start (`s[i + v + k]`, `b[o1 + i] != b[o2 + i]`). In
+jq/: `line_at` counts on from its last answer, a native's id is found in the NATIVES text with one
+search, and `fed_lines` finds a line's end with a scannable loop. In ts/vlint: a folder's ignore files
+are opened only when its listing may hold them (about 2,400 failed opens fewer on vtests + probes).
+Measured against aa0d425d (instructions, median of 3; every output's md5 the same): vjq's tests
+14.28 → 2.11 G (-85%; the static pieces and compile-time splits alone take it 11.95 → 3.39 G, since
+its natives table was split on every lookup), json 3.78 → 3.05 G (-19%), vuc check 4.06 → 3.78 G
+(-7%), vuc building C 4.54 → 4.25 G (-6%), vjq_big 5.93 → 5.58 G (-6%), vlint 2.14 → 2.10 G (within
+its noise: its count includes the kernel's work), vgolint 19.97 → 20.18 G (+1%, threaded, and earlier
+pairs measured +0.4%: not shown to be real or noise), the rest within 0.8%. Attack rounds:
+1. return-move: nested functions, captures, match arms, forced memoization (1850). Nothing found.
+2. Views of other fields: methods, list-field views, element structs (round 1); swap and closures
+   over views (round 2) (1852). Nothing found.
+3. The other changes: each one's tests passed clean under the sanitizers on the first run (1851,
+   1853-1860; 1858 checks `str([300])` still panics, 1860 a span read past its end still stops at the
+   bound). Nothing found; the mistakes were mine (test syntax, one expected value computed by hand,
+   then from Python). jq/test.sh passed after every jq change; vlint's outputs on folders with
+   ignore files (exact, upper-case, `--ignore-path`) are the same as before. The full gate and
+   vlint's oxprobe were not run.
