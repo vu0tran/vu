@@ -8110,3 +8110,44 @@ pp_written). Measured against the commit before (instructions, median of 3; outp
 vjq's tests 15.71 → 14.22 G (-9.5%), json 3.95 → 3.82 G (-3.4%), vjq_big -0.8%; the other workloads
 within 0.4%. 1798 (two fields, an offset, a field length bound, the struct changed on passes not
 skipped), 1799 (a field replaced by a shorter string mid-loop).
+
+**vgolint, 20.2 → 18.6 G.** Four changes, each measured against the one before (instructions, on
+xtools; the output's md5 the same throughout):
+- *Lent strings.* A function that returns one of its parameters' strings (`return t.names[i]`,
+  with or without `+ ""`) gets a second copy, `fn_f__v`, returning a view instead of a copy. A
+  caller uses it where it only reads the result: as an argument, as an operand of `==`, `<` or `+`,
+  or in a `let` (a view that is copied when its owner changes or moves, like other soft views). It
+  falls back to the copying call when another argument changes the owner, when the owner goes to an
+  `own` parameter, or inside a par loop. vgolint -j 1 13.91 → 13.59 G (-2.3%).
+- *vgolint: nilness facts per package.* An imported package's assignments and parents (sc_g3) are
+  built once for the package, not again for every function analyzed in it. -j 1 13.61 → 13.28 G
+  (-2.4%).
+- *vgolint: in-module packages parsed once.* Each worker re-checked these packages' function
+  bodies (depbody) from a fresh parse. The full parse is now kept in the shared tree cache (`full:`
+  keys) and appended. -j 10 19.7 → 18.9 G.
+- *Crowded pool.* Loops the compiler made parallel by itself (vu_par_run_auto, vu_red_nch,
+  vu_pm_go) run in place while running tasks already fill the pool's threads (`vu_tasks_on`,
+  counted where a thread switches into and out of tasks). vgolint's workers are tasks, and the
+  pipelines in their loops only took turns with the other workers on the same cores. -j 10
+  19.0 → 18.8 G, the same as a build with automatic parallel maps turned off. The count costs one
+  atomic add per switch: a channel ping-pong of 1.28 M switches went from 1.045 to 1.056 G (+1%).
+
+Whole suite (run.sh, median of 3, two interleaved runs each): vgolint 20.16/20.19 → 18.66/18.63 G
+(-7.6%). The other workloads moved by under 1% (vlint, json and vuc_c, within run-to-run noise),
+with the same outputs. A smaller try, reserving the body package's tree lists before appending
+(ast.append is 13% of vgolint), saved 0.3% and was dropped.
+
+Attack rounds:
+1. Lent strings, 1900–1902: the owner changed through another argument or a var parameter, moved
+   into an `own` parameter, replaced whole, grown in a loop or captured by a closure while a view
+   lives; views of views, loops with break and early returns, recursion. Nothing found.
+2. Lent strings, 1903: an `own` parameter returned (moved), swap, a map value removed, `Shared`
+   values, a Str parameter reassigned or appended to, a `for var` binding. Nothing found.
+3. Crowded pool, 1904: 24 tasks (more than threads) each running a pipeline, a sum and a filtered
+   push loop, with the same loops outside tasks. Nothing found. Running in place is always allowed
+   (it's what a loop does when the pool is busy), so a wrong count can only cost speed.
+
+Suites: targeted (1333 tests), run_differential (the same 11 differences as before on macOS),
+run_memo, run_tests, run_mt (79 of 80; 754_http_ssrf doesn't build here without OpenSSL headers).
+run_modules and run_json fail on this machine before running anything (ASan's detect_leaks isn't
+supported on macOS). The full gate wasn't run.
