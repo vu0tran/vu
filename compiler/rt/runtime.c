@@ -1852,12 +1852,18 @@ static void vu_str_cat_hexw(vu_str *s, unsigned long long u, int64_t w, bool zer
     do { *--p = "0123456789abcdef"[u & 15]; u >>= 4; } while (u);
     vu_str_cat_pad(s, p, (int64_t)(b + sizeof b - p), w, zero);
 }
-static const char *vu_fixed_fast(double v, int prec, char *buf);   /* (pow10.c) */
-/* "%*.*f" / "%0*.*f" */
+static int vu_fixed_fast(double v, int prec, char *buf);   /* (pow10.c) */
+/* "%*.*f" / "%0*.*f". Without a width ({x:.2}), written straight into s (at most 23 bytes with the
+   terminating zero: a sign, 20 digits and the point). */
 static void vu_str_cat_fixed(vu_str *s, double v, int prec, int64_t w, bool zero) {
+    if (w == 0 && isfinite(v)) {
+        vu_str_reserve(s, 24);
+        int n = vu_fixed_fast(v, prec, (char *)s->data + s->len);
+        if (n >= 0) { s->len += n; return; }
+    }
     char b[48];
-    const char *t = isfinite(v) ? vu_fixed_fast(v, prec, b) : NULL;
-    if (t) vu_str_cat_pad(s, t, (int64_t)strlen(t), w, zero);
+    int n = isfinite(v) ? vu_fixed_fast(v, prec, b) : -1;
+    if (n >= 0) vu_str_cat_pad(s, b, n, w, zero);
     else if (zero) vu_str_catf(s, "%0*.*f", (int)w, prec, v);
     else vu_str_catf(s, "%*.*f", (int)w, prec, v);
 }
