@@ -1,0 +1,25 @@
+# attack: destructuring a tuple the code doesn't own (a parameter, a struct's field) gives views and copies, not moves, so the owner stays whole; var destructuring of plain elements copies them
+# expect: output 3 x 3 | 2 ab | 2 | 11 2 1 2
+type Holder:
+  t: ([Int], Str)
+
+fn look(t: ([Int], Str)) -> Int:
+  let (xs, s) = t
+  return xs.len + s.len - 1
+
+fn main():
+  var out: [Str] = []
+  let h = Holder(([1, 2, 3], "x"))
+  let (xs, s) = h.t
+  out.push("{xs.len} {s} {look(h.t)}")
+  var h2 = Holder(([1, 2], "a"))
+  if true:
+    let (ys, s2) = h2.t
+    out.push("{ys.len} {s2}b")
+  h2.t.0.push(3)
+  out.push("{h2.t.0.len - 1}")
+  let pt = (1, 2)
+  var (x, y) = pt
+  x += 10
+  out.push("{x} {y} {pt.0} {pt.1}")
+  print(" | ".join(out))

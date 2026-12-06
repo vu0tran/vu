@@ -1,0 +1,10 @@
+# attack: var destructuring of a tuple inside a struct would have to move a list out of a field
+# expect: reject can't move a [Int] out of a field or list element
+type H:
+  t: ([Int], Int)
+
+fn main():
+  let h = H(([1], 2))
+  var (xs, n) = h.t
+  xs.push(n)
+  print("{xs.len}")

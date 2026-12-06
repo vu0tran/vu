@@ -1,0 +1,29 @@
+# attack: tuples through generic functions and types: a type parameter that is a tuple, a tuple of type parameters returned, zip, a generic struct holding a tuple, tuple types written with generic instances inside
+# expect: output one 1 | 2 2b | 4 | 9 x | 6
+type Pair[A, B]:
+  first: A
+  second: B
+
+fn swap2[A, B](t: (A, B)) -> (B, A):
+  return (t.1, t.0)
+
+fn zip[A, B](xs: [A], ys: [B]) -> [(A, B)]:
+  var out: [(A, B)] = []
+  for i in 0..min(xs.len, ys.len): out.push((xs[i], ys[i]))
+  return out
+
+fn count[T](xs: [T]) -> Int:
+  return xs.len
+
+fn main():
+  var out: [Str] = []
+  let s = swap2((1, "one"))
+  out.push("{s.0} {s.1}")
+  let ps = zip([1, 2, 3], ["a", "b"])
+  out.push("{ps.len} {ps[1].0}{ps[1].1}")
+  out.push("{count([(1, 2), (3, 4), (5, 6), (7, 8)])}")
+  let p = Pair((9, "x"), [(1, Pair(2, 3))])
+  out.push("{p.first.0} {p.first.1}")
+  let q: (Pair[Int, Int], [Int]) = (Pair(1, 2), [3])
+  out.push("{q.0.first + q.0.second + q.1[0]}")
+  print(" | ".join(out))

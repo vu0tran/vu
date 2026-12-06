@@ -1,0 +1,8 @@
+# attack: destructuring into fewer names than the tuple has elements
+# expect: reject this tuple (Int, Str, Bool) has 3 elements, but the let names 2
+fn f() -> (Int, Str, Bool):
+  return 1, "a", true
+
+fn main():
+  let (a, b) = f()
+  print("{a} {b}")

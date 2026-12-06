@@ -1,0 +1,35 @@
+# attack: tuples in par loops, in a loop the compiler may split across threads (a list of tuples built in order), through a channel to another task, and a list of plain tuples summed field by field
+# expect: output 19999900000 9999950000 | 999000 | 65 | 1250075000
+fn send_all(own ch: Chan[(Int, Str)]):
+  for i in 0..10: ch.send((i, "x" + "{i}"))
+  ch.close()
+
+fn main():
+  var out: [Str] = []
+  var pts: [(Int, Float)] = []
+  for i in 0..200000: pts.push((i, float(i) * 0.5))
+  var s = 0
+  var f = 0.0
+  for i in 0..pts.len:
+    s += pts[i].0
+    f += pts[i].1
+  out.push("{s} {f}")
+  var dbl = [0] * 1000
+  par for i in 0..1000:
+    dbl[i] = pts[i].0 * 2
+  var tot = 0
+  for x in dbl: tot += x
+  out.push("{tot}")
+  let ch: Chan[(Int, Str)] = chan(4)
+  spawn send_all(ch)
+  var got = 0
+  while true:
+    let m = ch.recv() else break
+    got += m.0 + m.1.len
+  out.push("{got}")
+  var named: [(Int, Str)] = []
+  for i in 0..50000: named.push((i, "n{i % 7}"))
+  var l = 0
+  for p in named: l += p.1.len + p.0
+  out.push("{l}")
+  print(" | ".join(out))

@@ -1,0 +1,7 @@
+# attack: a let of a tuple's list element is a view that freezes the tuple: pushing through the tuple while it lives is rejected
+# expect: reject 't' can't be modified while the loop/binding on line 5 is borrowing it
+fn main():
+  var t = ([1], 2)
+  let v = t.0
+  t.0.push(3)
+  print("{v.len}")

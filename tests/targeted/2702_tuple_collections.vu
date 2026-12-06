@@ -1,0 +1,30 @@
+# attack: tuples as list elements, map values and optionals: pushed, indexed, changed in place, sorted by a key, looked up, and an optional tuple unwrapped
+# expect: output 3 b | 3 | 12 | 5 | three | a1 c3 | b=2 true
+fn find(xs: [(Str, Int)], k: Str) -> (Str, Int)?:
+  for x in xs:
+    if x.0 == k: return (x.0 + "", x.1)
+  return nil
+
+fn main():
+  var out: [Str] = []
+  var ps: [(Str, Int)] = []
+  ps.push(("a", 1))
+  ps.push(("b", 2))
+  var total = 0
+  for p in ps: total += p.1
+  out.push("{total} {ps[1].0}")
+  var m: {Str: (Int, Int)} = {}
+  m["x"] = (1, 2)
+  out.push("{m["x"].0 + m["x"].1}")
+  m["x"].1 += 9
+  out.push("{m["x"].0 + m["x"].1}")
+  ps[0].1 += 4
+  out.push("{ps[0].1}")
+  let o: (Int, Str)? = (3, "three")
+  if w = o: out.push(w.1)
+  var s = [("c", 3), ("a", 1), ("b", 2)]
+  s.sort(key: fn(p) => p.0)
+  out.push("{s[0].0}{s[0].1} {s[2].0}{s[2].1}")
+  let n = find(ps, "z")
+  if r = find(ps, "b"): out.push("{r.0}={r.1} {n == nil}")
+  print(" | ".join(out))

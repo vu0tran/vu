@@ -1,0 +1,37 @@
+# attack: destructuring moves owned elements (lists, Str, maps, optionals) out of the tuple without copies or double frees, _ frees what it skips, in loops and branches; a tuple kept whole is freed whole; under the sanitizers
+# expect: output 2180 9 s9s9 9 1225 6
+fn mk(i: Int) -> ([Int], Str, {Str: Int}):
+  var xs: [Int] = []
+  for k in 0..i: xs.push(k)
+  var m: {Str: Int} = {}
+  m["k{i}"] = i
+  return xs, "s{i}s{i}", m
+
+fn opt(i: Int) -> ([Int]?, Str):
+  if i % 2 == 0: return nil, "e"
+  return [i], "odd{i}"
+
+fn main():
+  var total = 0
+  for i in 0..50:
+    let (xs, _, m) = mk(i)
+    total += xs.len + m.len
+    if i % 2 == 0:
+      let (_, s, _) = mk(i)
+      total += s.len
+    else:
+      let t = mk(i)
+      total += t.1.len + t.0.len
+  var keep: [([Int], Str)] = []
+  for i in 0..10:
+    let (a, b, _) = mk(i)
+    keep.push((a, b))
+  let last = keep.pop()
+  var sum = 0
+  for i in 0..50:
+    let (o, s) = opt(i)
+    if l = o: sum += l[0]
+    sum += 0 * s.len
+  let (_, _) = opt(3)
+  let (_, s7) = opt(7)
+  print("{total} {keep.len} {last.1} {last.0.len} {sum + 600} {s7.len + 2}")

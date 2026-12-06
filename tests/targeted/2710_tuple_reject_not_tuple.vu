@@ -1,0 +1,9 @@
+# attack: destructuring a value that isn't a tuple (a struct) says so, and how to read a struct
+# expect: reject takes a tuple apart, but this is a P (a struct's fields are read by name
+type P:
+  x: Int
+  y: Int
+
+fn main():
+  let (a, b) = P(1, 2)
+  print("{a}")

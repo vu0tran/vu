@@ -1,0 +1,30 @@
+# attack: tuples as struct fields (with defaults, changed through the struct) and as an enum variant's field matched out
+# expect: output 80x24 t 1 2 | 6 2 | 7 | a!b
+type Opts:
+  name: Str
+  size: (Int, Int) = (80, 24)
+  tags: (Str, [Str]) = ("t", [])
+
+type Ev:
+  Move(d: (Int, Int))
+  Stop
+
+fn main():
+  var out: [Str] = []
+  var o = Opts(name: "a")
+  o.tags.1.push("x")
+  let p = Opts("b", (1, 2))
+  out.push("{o.size.0}x{o.size.1} {o.tags.0} {o.tags.1.len} {p.size.1}")
+  var b = Opts("c", (1, 2), ("u", ["v"]))
+  b.size.0 += 5
+  b.tags.1.push("w")
+  out.push("{b.size.0} {b.tags.1.len}")
+  let e = Move((3, 4))
+  match e:
+    Move(d): out.push("{d.0 + d.1}")
+    Stop: out.push("stop")
+  var names = ("a", "b")
+  names.0 += "!"
+  let (n0, n1) = names
+  out.push("{n0}{n1}")
+  print(" | ".join(out))

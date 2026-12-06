@@ -1,0 +1,26 @@
+# attack: functions that can fail returning tuples: ? passes the error on, else gives a fallback tuple (its element types from the call, so nil works), match ok/err, and destructuring the result of each
+# expect: output 12 | err want two numbers: x | 30 | 0 y
+fn parse(s: Str) -> (Int, Int) throws:
+  let parts = s.split(",")
+  if parts.len != 2: fail "want two numbers: {s}"
+  return int(parts[0])?, int(parts[1])?
+
+fn run() -> Int throws:
+  let (a, b) = parse("3,4")?
+  let t = parse("1,2,3") else (0, 0)
+  return a * b + t.0 + t.1
+
+fn maybe() -> (Int?, Str) throws:
+  fail "no"
+
+fn main():
+  var out: [Str] = []
+  out.push("{run() else -1}")
+  match parse("x"):
+    ok(v): out.push("{v.0}")
+    err(e): out.push("err {e}")
+  let (c, d) = parse("10,20") else (7, 8)
+  out.push("{c + d}")
+  let (m, s) = maybe() else (nil, "y")
+  out.push("{(m else 0)} {s}")
+  print(" | ".join(out))
