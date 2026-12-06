@@ -1100,7 +1100,8 @@ fn is_delim(c: Byte) -> Bool:
 fn parse_literal(var st: St) -> V:
   let s = st.pp
   var e = s
-  while e < st.pend and not is_delim(st.b[e]): e += 1
+  # (digits, most of a literal's bytes, are told apart from the delimiters first)
+  while e < st.pend and ((st.b[e] >= '0' and st.b[e] <= '9') or not is_delim(st.b[e])): e += 1
   st.pp = e
   let c = st.b[s]
   if c == 't':
