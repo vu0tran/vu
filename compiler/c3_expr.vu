@@ -2196,11 +2196,11 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
     for i in 0..caps.len:
       let oty = g.vars[caps[i]].ty + ""
       if not is_copy(g, oty): drops += drop_code(g, oty, "e->c{i}") + " "
-    g.lam_drops[num] = "static void vu_envdrop{num}(void *p) {{ vu_env{num} *e = (vu_env{num} *)p; " + drops + "vu_lfree(e, VU_DYNSZ(vu_env{num})); }}"
+    g.lam_drops[num] = "static void vu_envdrop{num}(void *p) {{ vu_env{num} *e = (vu_env{num} *)p; " + drops + "vu_lfree_in(e, VU_DYNSZ(vu_env{num})); }}"
     let tv = tmp(&g)
     var sets: [Str] = []
     for i in 0..inits.len: sets.push(tv + "->c{i} = " + inits[i] + ";")
-    return CT("({{ vu_env{num} *" + tv + " = (vu_env{num} *)vu_lalloc(VU_DYNSZ(vu_env{num})); " + join(sets, " ") + " (vu_fn){{" + fnp + ", " + tv + ", vu_envdrop{num}}}; }})", ft)
+    return CT("({{ vu_env{num} *" + tv + " = (vu_env{num} *)vu_lalloc_in(VU_DYNSZ(vu_env{num})); " + join(sets, " ") + " (vu_fn){{" + fnp + ", " + tv + ", vu_envdrop{num}}}; }})", ft)
   g.lam_caps[e.id] = copy_ints(caps)
   return CT("((vu_fn){{" + fnp + ", &(vu_env{num}){{" + join(inits, ", ") + "}}, NULL}})", "<@" + ft[1..ft.len])
 

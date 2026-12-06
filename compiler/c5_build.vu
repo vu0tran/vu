@@ -2224,15 +2224,15 @@ fn build(var g: G, items: [Node]) -> Str:
       out.push("static inline " + lt + " vu_spare_take_" + m + "(" + lt + " *s) {{ " + lt + " r = *s; s->data = NULL; s->len = 0; s->cap = 0; return r; }}")
       var sp_items = ""
       if not is_copy(g, et): sp_items = "vu_dropitems_" + m + "(x->data, x->len); "
-      let put = "static inline void vu_spare_put_" + m + "(" + lt + " *s, " + lt + " *x) {{ if (!x->data) return; " + sp_items + "size_t b = (size_t)x->cap * sizeof(" + ec + "); if (!s->data && (b <= VU_SPARE_MAX || (size_t)x->len * sizeof(" + ec + ") >= b / 4)) {{ s->data = x->data; s->len = 0; s->cap = x->cap; return; }} vu_lfree(x->data, b); }}"
+      let put = "static inline void vu_spare_put_" + m + "(" + lt + " *s, " + lt + " *x) {{ if (!x->data) return; " + sp_items + "size_t b = (size_t)x->cap * sizeof(" + ec + "); if (!s->data && (b <= VU_SPARE_MAX || (size_t)x->len * sizeof(" + ec + ") >= b / 4)) {{ s->data = x->data; s->len = 0; s->cap = x->cap; return; }} vu_lfree_in(x->data, b); }}"
       if is_copy(g, et):
-        out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ vu_lfree(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}")
+        out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ vu_lfree_in(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}")
         out.push(put)
         continue
       out.push("static void vu_dropitems_" + m + "(" + ec + " *d, int64_t n) {{ for (int64_t i = 0; i < n; i++) " + drop_code(g, et, "d[i]") + " }}")
       out.push(put)
       out.push("static void vu_freeitems_" + m + "(void *v, int64_t n) {{ vu_dropitems_" + m + "((" + ec + " *)v, n); free(v); }}")
-      out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfree(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len); }}")
+      out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfree_in(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len); }}")
   for en in g.err_enums: out.push(etext(g, en))
   for jc in json_code(&g): out.push(jc)
   # Everything after the entry points is user code under #line directives, so they come first.

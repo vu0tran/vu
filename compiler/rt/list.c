@@ -54,7 +54,7 @@ static void vu_grow_@@M@@(@@L@@ *l) {
 static inline void vu_litres_@@M@@(@@L@@ *l, int64_t n) {
     int64_t c = sizeof(@@E@@) >= 4 ? 4 : (int64_t)(16 / (sizeof(@@E@@) ? sizeof(@@E@@) : 1));
     while (c < n) c *= 2;
-    l->data = (@@E@@ *)vu_lalloc((size_t)c * sizeof(@@E@@));
+    l->data = (@@E@@ *)vu_lalloc_in((size_t)c * sizeof(@@E@@));
     l->cap = c;
 }
 static void vu_reserve_@@M@@(@@L@@ *l, int64_t n, int line) {

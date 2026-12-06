@@ -1092,13 +1092,21 @@ typedef struct { void *free[5]; int32_t num[5]; } vu_spool;
 VU_FTL(vu_spool, vu_sp)
 static inline int vu_sclass(int64_t c) { return c <= 16 ? 0 : c <= 32 ? 1 : c <= 64 ? 2 : c <= 128 ? 3 : c <= 256 ? 4 : -1; }
 #if defined(VU_SEVERAL) && !defined(VU_MALLOC)
-/* string list k is empty: the spare batch, or one from the shared stack (NULL: none) */
-__attribute__((noinline)) static void *vu_srefill(vu_spool *sp, int k) {
+/* string list k is empty: a buffer from the spare batch, or one from the shared stack, or malloc's (out
+   of line, so the usual path of the inlined vu_salloc is the one-thread one) */
+__attribute__((noinline)) static uint8_t *vu_srefill(vu_spool *sp, int k) {
     void *b = sp->full[k];
     if (b) sp->full[k] = NULL;
     else b = vu_xtake(k);
-    if (b) { sp->free[k] = b; sp->num[k] = VU_SKEEP; }
-    return b;
+    if (!b) {
+        uint8_t *d = (uint8_t *)malloc((size_t)16 << k);
+        if (!d) vu_oom();
+        return d;
+    }
+    VU_UNPOISON(b, (size_t)16 << k);
+    memcpy(&sp->free[k], b, sizeof(void *));
+    sp->num[k] = VU_SKEEP - 1;
+    return (uint8_t *)b;
 }
 /* frees p, of class k, whose list is full: the list becomes the spare batch (a spare already there goes
    to the shared stack) and p starts a new one. (A call the free ends with: called in the middle, it
@@ -1121,15 +1129,15 @@ static inline uint8_t *vu_salloc(int64_t *cap) {
         *cap = (int64_t)16 << k;
         vu_spool *sp = vu_sp_p();
         void *p = sp->free[k];
-#if defined(VU_SEVERAL)
-        if (__builtin_expect(!p, 0)) p = vu_srefill(sp, k);
-#endif
         if (p) {
             VU_UNPOISON(p, (size_t)*cap);
             memcpy(&sp->free[k], p, sizeof(void *));
             sp->num[k]--;
             return (uint8_t *)p;
         }
+#if defined(VU_SEVERAL)
+        return vu_srefill(sp, k);
+#endif
     }
 #endif
     uint8_t *d = (uint8_t *)malloc((size_t)*cap);
@@ -1273,6 +1281,43 @@ __attribute__((noinline)) static void vu_lfree(void *p, size_t b) {
     }
 #endif
     free(p);
+}
+/* vu_lalloc and vu_lfree with their usual case (a buffer on, or room on, this thread's list) inlined,
+   for the sites that run most: a list literal's buffer, a closure's environment and a list type's drop
+   (one per type, so few copies). The rest goes to the out-of-line ones. In calc (bench/workloads), whose
+   parser builds a two-element list for every operator and drops them all, 4.61 -> 4.47 G instructions
+   on one thread. */
+static VU_AINL void *vu_lalloc_in(size_t b) {
+#ifndef VU_MALLOC
+    if (VU_LSIZE(b)) {
+        vu_lpool *lp = vu_lp_p();
+        size_t k = b >> 3;
+        void *p = lp->free[k];
+        if (__builtin_expect(p != NULL, 1)) {
+            VU_UNPOISON(p, b);
+            memcpy(&lp->free[k], p, sizeof(void *));
+            lp->num[k]--;
+            return p;
+        }
+    }
+#endif
+    return vu_lalloc(b);
+}
+static VU_AINL void vu_lfree_in(void *p, size_t b) {
+#ifndef VU_MALLOC
+    if (VU_LSIZE(b) && p) {
+        vu_lpool *lp = vu_lp_p();
+        size_t k = b >> 3;
+        if (__builtin_expect((size_t)lp->num[k] * b < VU_LKEEP, 1)) {
+            memcpy(p, &lp->free[k], sizeof(void *));
+            lp->free[k] = p;
+            lp->num[k]++;
+            VU_POISON(p, b);
+            return;
+        }
+    }
+#endif
+    vu_lfree(p, b);
 }
 /* Regions. A call whose arguments are plain values and whose result, a tree of one node type, is
    only lent to another call (check(make(d))) builds that whole tree while a region is on for its node
