@@ -9879,13 +9879,15 @@ Attack rounds:
 2. Every nested test (2620-2633, 2670-2674) built with VU_NEST_WAKE=0, so every inner loop is shared
    as soon as a thread is idle (the old rule, the path the timing now mostly skips), at 2, 3, 10 and
    64 threads and under ThreadSanitizer at 3, 4 and 16; 2670-2674 and 2600-2610, 2621-2630, 2641, 2650
-   8 rounds each at 2, 3, 4, 7, 10, 16 and 33 threads. Nothing found.
+   8 rounds each at 2, 3, 4, 7, 10, 16 and 33 threads (on the final runtime). Nothing found.
 
 Every test of the three changes (2600-2611, 2620-2633, 2640-2652) and 2670-2674 ran in a release and a
 ThreadSanitizer build (`CC=clang ./vu build --tsan`) at VU_THREADS and OMP_NUM_THREADS 1, 2, 3, 10 and
 64: exit code and output as expected, no reports (2609, 2632 and 1183, stack overflows, in release
 builds only: TSan on macOS never ends on them, as before). tests/run_quick.sh par task chan _fj_
-autopar parmap unordered parred: 306 passed, 0 failed; tests/run_lib.sh: 16 passed; tests/try.sh on
+autopar parmap unordered parred: 306 passed, 0 failed; tests/run_lib.sh: 16 passed; tests/run_mt.sh:
+108 passed, 1 failed (754_http_ssrf: clang can't find openssl/ssl.h for its TSan build here, the same
+with 50889eb2's compiler); tests/try.sh on
 2673, 2674 and 2641 (sanitizers clean, the C audited); the pool's C (`-DVU_PAR`, no OpenMP, release
 and VU_TRACE) with gcc-14 -Wall -Wextra: no warnings from it. Not checked: the full gate (not run for
 this batch), Linux, arm64 and OpenMP builds, and the exported-function half of `vu_par_mine` (as
