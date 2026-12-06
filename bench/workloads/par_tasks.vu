@@ -1,0 +1,43 @@
+# Several tasks, each running a heavy par loop at the same time (mandelbrot rows, the escape counts
+# summed): how well concurrent par loops share Vu's pool. Arguments: tasks (default 4), rows a task
+# (default 1200), loops a task (default 1). Task k's loops are k times as long as task 1's.
+
+fn row(y: Int, n: Int) -> Int:
+  var total = 0
+  let ci = 2.0 * float(y) / float(n) - 1.0
+  for x in 0..n:
+    let cr = 2.0 * float(x) / float(n) - 1.5
+    var zr = 0.0
+    var zi = 0.0
+    var k = 0
+    while k < 200 and zr * zr + zi * zi < 4.0:
+      let t = zr * zr - zi * zi + cr
+      zi = 2.0 * zr * zi + ci
+      zr = t
+      k += 1
+    total += k
+  return total
+
+fn work(own out: Chan[Int], k: Int, n: Int, loops: Int):
+  var s = 0
+  for r in 0..loops:
+    let m = n * k / 2
+    var xs = [0] * m
+    par for i in 0..m:
+      xs[i] = row(i % n, n)
+    for v in xs:
+      s += v
+  out.send(s)
+
+fn main() throws:
+  let a = args()
+  let tasks = (int(a[1]) else 4) if a.len > 1 else 4
+  let n = (int(a[2]) else 1200) if a.len > 2 else 1200
+  let loops = (int(a[3]) else 1) if a.len > 3 else 1
+  let out: Chan[Int] = chan(tasks)
+  for k in 1..=tasks:
+    spawn work(out, k, n, loops)
+  var total = 0
+  for k in 0..tasks:
+    total += out.recv()?
+  print("{total}")

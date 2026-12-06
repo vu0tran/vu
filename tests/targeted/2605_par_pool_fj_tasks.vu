@@ -1,0 +1,48 @@
+# attack: parallel recursion (fork-join on a tree's two links, a session whose job holds threads of the pool until it ends) in main and in two tasks at once, while two more tasks run par loops: one session at a time (the others' calls run in order), the par loops' jobs take the threads the session doesn't hold and get them back when it ends, and every sum is the one in order
+# expect: output 16760040 16760040 16760040 23844400 23844400
+type T:
+  v: Int
+  left: T?
+  right: T?
+
+fn build(d: Int, s: Int) -> T:
+  if d == 0: return T(v: s, left: nil, right: nil)
+  return T(v: s, left: build(d - 1, s * 2 + 1), right: build(d - 1, s * 2 + 2))
+
+fn work(t: T, seed: Int) -> Int:
+  var h = t.v + seed
+  for k in 0..60: h = (h * 1103515245 + 12345) & 2147483647
+  var n = h & 1023
+  if l = t.left: n += work(l, seed)
+  if r = t.right: n += work(r, seed)
+  return n
+
+fn walk(own out: Chan[Int]):
+  let t = build(14, 0)
+  var s = 0
+  for r in 0..4:
+    s = work(t, 5)
+  out.send(s)
+
+fn loops(own out: Chan[Int]):
+  var s = 0
+  for r in 0..40:
+    var xs = [0] * 3000
+    par for i in 0..xs.len:
+      xs[i] = (i * 7 + r) % 400
+    for v in xs:
+      s += v
+  out.send(s)
+
+fn main() throws:
+  let a: Chan[Int] = chan(2)
+  let b: Chan[Int] = chan(2)
+  spawn walk(a)
+  spawn walk(a)
+  spawn loops(b)
+  spawn loops(b)
+  let t = build(14, 0)
+  var mine = 0
+  for r in 0..4:
+    mine = work(t, 5)
+  print("{mine} {a.recv()?} {a.recv()?} {b.recv()?} {b.recv()?}")

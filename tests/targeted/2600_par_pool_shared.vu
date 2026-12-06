@@ -1,0 +1,31 @@
+# attack: four tasks and main each run 30 par loops at the same time (sizes 3000 to 7100 passes, each pass's value a hash of its counter): the loops share the pool (a free thread takes chunks of whichever loop has the fewest threads), so chunks of one loop run on threads another loop's caller started, and every loop's elements are still the ones its passes wrote
+# expect: output 309147242 72639493
+fn fill(own out: Chan[Int], k: Int):
+  var s = 0
+  for r in 0..30:
+    let m = 3000 + k * 1000 + r * 37
+    var xs = [0] * m
+    par for i in 0..m:
+      var h = i * 31 + k * 7 + r
+      for j in 0..20:
+        h = (h * 1103515245 + 12345) & 2147483647
+      xs[i] = h & 1023
+    for v in xs:
+      s += v
+  out.send(s)
+
+fn main() throws:
+  let out: Chan[Int] = chan(4)
+  for k in 0..4:
+    spawn fill(out, k)
+  var mine = 0
+  for r in 0..30:
+    var ys = [0] * 5000
+    par for i in 0..ys.len:
+      ys[i] = (i * i + r) % 977
+    for v in ys:
+      mine += v
+  var t = 0
+  for k in 0..4:
+    t += out.recv()?
+  print("{t} {mine}")

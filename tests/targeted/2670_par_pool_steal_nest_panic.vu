@@ -1,0 +1,38 @@
+# attack: three tasks and main run par loops at once; in task 0's loop 8 adjacent heavy passes sit in one chunk (split, its upper half stolen), each running a nested par loop, and pass 77 of the nested loop of pass 2013 panics, on whichever thread runs it (a thief, a helper of the nested job, a caller helping): the program stops with that panic, exit 101, never a hang or a crash in the other loops
+# expect: panic deep 2013 77 failed
+fn spin(k: Int, seed: Int) -> Int:
+  var x = seed
+  for _ in 0..k:
+    x = (x *% 6364136223846793005 +% 1442695040888963407) >>> 1
+  return x
+
+fn inner(p: Int, n: Int) -> Int:
+  var xs = [0] * n
+  par for i in 0..n:
+    if p == 2013 and i == 77: panic("deep {p} {i} failed")
+    xs[i] = spin(300, i + p)
+  return xs[n - 1]
+
+fn job(own out: Chan[Int], k: Int):
+  let n = 4000
+  var ys = [0] * n
+  par for i in 0..n:
+    if i >= 2010 and i < 2018:
+      ys[i] = inner(i + 10000 * k, 3000)
+    else:
+      ys[i] = spin(1000, i)
+  out.send(ys[0])
+
+fn main() throws:
+  let out: Chan[Int] = chan(3)
+  for k in 0..3:
+    spawn job(out, k)
+  var s = 0
+  for r in 0..50:
+    var zs = [0] * 20000
+    par for i in 0..zs.len:
+      zs[i] = spin(200, i + r)
+    s += zs[r] % 1000
+  for k in 0..3:
+    s += out.recv()?
+  print("not reached {s}")

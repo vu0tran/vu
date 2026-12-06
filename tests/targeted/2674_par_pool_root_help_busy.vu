@@ -1,0 +1,38 @@
+# attack: main's outer par for of 2 passes, each a big nested par loop, while three tasks keep long split par loops on the pool: main's caller, out of its own chunks, helps only the loops nested in its job (not the tasks'), the tasks' loops lose no passes, and every sum is right
+# expect: output 74626
+fn mix(i: Int, p: Int, kn: Int) -> Int:
+  var x = i * 7 + p
+  for k in 0..kn:
+    x = (x * 31 + k) % 1000003
+  return x
+
+fn row_sum(p: Int, n: Int, kn: Int) -> Int:
+  var xs = [0] * n
+  par for i in 0..n:
+    xs[i] = mix(i, p, kn)
+  var s = 0
+  for v in xs:
+    s += v
+  return s
+
+fn busy(own out: Chan[Int], k: Int):
+  var t = 0
+  for r in 0..20:
+    var xs = [0] * 3000
+    par for i in 0..xs.len:
+      xs[i] = mix(i, r + k, 400 if i % 997 == 0 else 20)
+    for v in xs:
+      t = (t + v) % 1000000007
+  out.send(t)
+
+fn main() throws:
+  let out: Chan[Int] = chan(3)
+  for k in 0..3:
+    spawn busy(out, k)
+  var ys = [0] * 2
+  par for p in 0..2:
+    ys[p] = row_sum(p, 20000, 200 if p == 1 else 20)
+  var s = ys[0] + ys[1]
+  for k in 0..3:
+    s = (s + out.recv()?) % 1000000007
+  print("{s}")

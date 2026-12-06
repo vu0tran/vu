@@ -1,0 +1,31 @@
+# attack: a parallel unordered loop whose passes 230001, 150000, 61447 and 200003 panic, run while three tasks keep par loops on the pool: its chunks are a job among theirs, the threads in it leave it as its chunks run out, and the program still stops with pass 61447's panic, the first in order (the loop's caller waits for its own chunks before that one, not for the tasks' loops)
+# expect: panic pass 61447 failed
+fn term(i: Int, bad: [Int]) -> Float:
+  for b in bad:
+    if i == b: panic("pass {i} failed")
+  var x = float(i % 1000) * 0.001 + 0.5
+  for k in 0..12:
+    x = x * 0.75 + 0.125
+  return x
+
+fn spin(own out: Chan[Int], k: Int):
+  var s = 0
+  for r in 0..400:
+    var xs = [0] * 8000
+    par for i in 0..xs.len:
+      var h = i + r + k
+      for j in 0..20:
+        h = (h * 1103515245 + 12345) & 2147483647
+      xs[i] = h & 7
+    s += xs[r]
+  out.send(s)
+
+fn main() throws:
+  let out: Chan[Int] = chan(3)
+  for k in 0..3:
+    spawn spin(out, k)
+  let bad = [230001, 150000, 61447, 200003]
+  var s = 0.0
+  unordered for i in 0..250000:
+    s += term(i, bad)
+  print("not reached {s} {out.recv()?}")

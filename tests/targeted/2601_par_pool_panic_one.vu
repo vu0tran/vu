@@ -1,0 +1,31 @@
+# attack: two par loops share the pool at once (a task's long loops, run 200 times, and main's), and pass 4321 of main's panics on whichever thread takes its chunk, maybe one the task's loop woke: the program stops with that panic, never a hang (main's caller waiting for a chunk that never ends) or a crash in the task's loop
+# expect: panic pass 4321 failed
+fn spin(own out: Chan[Int]):
+  var s = 0
+  for r in 0..200:
+    var xs = [0] * 20000
+    par for i in 0..xs.len:
+      var h = i + r
+      for j in 0..30:
+        h = (h * 1103515245 + 12345) & 2147483647
+      xs[i] = h & 7
+    s += xs[r]
+  out.send(s)
+
+fn main() throws:
+  let out: Chan[Int] = chan(1)
+  spawn spin(out)
+  var t = 0
+  for r in 0..3:
+    var ys = [0] * 4000
+    par for i in 0..ys.len:
+      ys[i] = i * 2
+    t += ys[3999]
+  var zs = [0] * 30000
+  par for i in 0..zs.len:
+    var h = i
+    for j in 0..30:
+      h = (h * 1103515245 + 12345) & 2147483647
+    if i == 4321: panic("pass {i} failed")
+    zs[i] = h
+  print("not reached {t} {zs[5]} {out.recv()?}")

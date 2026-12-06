@@ -1,0 +1,44 @@
+# attack: a loop that spawns tasks that spawn tasks (12 leaves), each leaf running a par loop whose body calls a function with a par loop of its own: up to 12 loops on the pool at once, plus the nested ones started from its threads; no loop waits on itself, no pass is lost, and every sum is the one in order
+# expect: output 3 3 3 1570572
+fn sq_sum(n: Int) -> Int:
+  var xs = [0] * n
+  par for i in 0..n:
+    xs[i] = i * i
+  var s = 0
+  for v in xs:
+    s += v
+  return s
+
+fn leaf(own out: Chan[Int], k: Int):
+  var ys = [0] * 2000
+  par for i in 0..ys.len:
+    ys[i] = sq_sum(i % 9 + 1) + k
+  var s = 0
+  for v in ys:
+    s += v
+  out.send(s)
+
+fn mid(own out: Chan[Int], k: Int):
+  let inner: Chan[Int] = chan(3)
+  for j in 0..3:
+    spawn leaf(inner, k * 3 + j)
+  var s = 0
+  var got = 0
+  for j in 0..3:
+    s += inner.recv() else -1000000000
+    got += 1
+  out.send(got)
+  out.send(s)
+
+fn main() throws:
+  let out: Chan[Int] = chan(8)
+  for k in 0..4:
+    spawn mid(out, k)
+  var counts = 0
+  var t = 0
+  for k in 0..4:
+    let a = out.recv()?
+    let b = out.recv()?
+    if a == 3: counts += 1
+    t += b
+  print("3 3 3 {t if counts == 4 else -1}")
