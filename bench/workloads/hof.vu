@@ -1,0 +1,66 @@
+# Higher-order functions: generic map/filter/fold helpers taking closures, a pipeline of
+# them over orders, and a table of handlers (own closures stored in a list) applied per record.
+
+type Order:
+  id: Int
+  customer: Str
+  amount: Int
+  items: Int
+  express: Bool
+
+fn map_list[T, U](xs: [T], f: fn(T) -> U) -> [U]:
+  var out: [U] = []
+  out.reserve(xs.len)
+  for x in xs: out.push(f(x))
+  return out
+
+fn filter_list[T](xs: [T], keep: fn(T) -> Bool) -> [Int]:
+  var out: [Int] = []
+  for i in 0..xs.len:
+    if keep(xs[i]): out.push(i)
+  return out
+
+fn fold[T](xs: [T], init: Int, f: fn(Int, T) -> Int) -> Int:
+  var acc = init
+  for x in xs: acc = f(acc, x)
+  return acc
+
+fn next(var seed: Int) -> Int:
+  seed = (seed * 1103515245 + 12345) % 2147483648
+  return seed >> 8
+
+fn make_rule(kind: Int, k: Int) -> fn(Order) -> Int:
+  match kind:
+    0: return own fn(o: Order) => o.amount * k / 100
+    1: return own fn(o: Order) => o.items * k
+    2: return own fn(o: Order) => k if o.express else 0
+    _: return own fn(o: Order) => (o.amount + o.items) % (k + 1)
+
+fn main():
+  let n = arg(1, 1000000)
+  let names = ["acme", "globex", "initech", "umbrella", "hooli", "stark", "wayne"]
+  var seed = 21
+  var orders: [Order] = []
+  for i in 0..n:
+    let c = next(&seed) % names.len
+    let amt = 100 + next(&seed) % 10000
+    let it = 1 + next(&seed) % 12
+    let ex = next(&seed) % 4 == 0
+    orders.push(Order(i, names[c], amt, it, ex))
+
+  var rules: [fn(Order) -> Int] = []
+  for k in 0..12: rules.push(make_rule(k % 4, 5 + k))
+
+  var grand = 0
+  for round in 0..8:
+    let threshold = 2000 + round * 500
+    let big = filter_list(orders, fn(o) => o.amount > threshold and o.items > 2)
+    let fees = map_list(orders, fn(o) => o.amount / 10 + (25 if o.express else 0))
+    let total = fold(fees, 0, fn(acc, f) => (acc + f) % 1000000007)
+    let labels = map_list(big, fn(i) => orders[i].customer + "#{orders[i].id}")
+    let lsum = fold(labels, 0, fn(acc, s) => acc + s.len)
+    var rsum = 0
+    for o in orders:
+      for r in rules: rsum += r(o)
+    grand = (grand + total + lsum + big.len + rsum) % 1000000007
+  print("orders {orders.len} grand {grand}")

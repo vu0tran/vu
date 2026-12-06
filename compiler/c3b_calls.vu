@@ -1944,7 +1944,7 @@ fn text_method(var g: G, e: Node) -> CT:
     err(g, e.line, "s.replace(old, new) takes two Str values")
   let recv = e.kids[0].kids[0]
   let tm = e.kids[0].name
-  if tm == "find" or tm == "rfind" or tm == "count" or tm == "is_alpha" or tm == "is_digit" or tm == "is_space" or tm == "is_alnum" or tm == "is_upper" or tm == "is_lower" or tm == "is_decimal" or tm == "char_count" or tm == "is_utf8": slice_view_ok(&g, recv, e)
+  if tm == "find" or tm == "rfind" or tm == "count" or tm == "is_alpha" or tm == "is_digit" or tm == "is_space" or tm == "is_alnum" or tm == "is_upper" or tm == "is_lower" or tm == "is_decimal" or tm == "char_count" or tm == "is_utf8" or tm == "upper" or tm == "lower" or tm == "hex" or tm == "codes" or tm == "normalize" or tm == "replace": slice_view_ok(&g, recv, e)
   let b = bw_begin(&g, recv, "")
   if b.ty != "Str": err(g, e.line, "." + name + "() is a Str method; this is " + tn(b.ty))
   let rc = b.code
@@ -2103,12 +2103,21 @@ fn str_method(var g: G, e: Node) -> CT:
     if na == 0: return split_fixed_code(&g, fixed_text_of(g, recv), "", e.line)
     let sa = e.kids[1].kids[0]
     if fixed_text(g, sa) and fixed_text_of(g, sa) != "": return split_fixed_code(&g, fixed_text_of(g, recv), fixed_text_of(g, sa), e.line)
-  if name == "startswith" or name == "endswith": slice_view_ok(&g, recv, e)
+  let stripping = name == "strip" or name == "lstrip" or name == "rstrip"
+  if name == "startswith" or name == "endswith" or stripping: slice_view_ok(&g, recv, e)
   let b = bw_begin(&g, recv, "")
   if b.ty != "Str":
     if name == "join" and b.ty == "[Str]": err(g, e.line, "join is called on the separator, as in Python: \", \".join(items)")
     err(g, e.line, "." + name + "() is a Str method; this is " + tn(b.ty))
   let rc = b.code
+  # (read where it is, by a method or comparison that only reads it: slice_view_ok; a receiver that
+  # is itself such a view is in the same variable's bytes)
+  if stripping and e.id in g.slice_views and (b.p.ok or is_view_code(b)) and na <= 1:
+    var chars = "NULL"
+    if na == 1:
+      let lt = text_of(e.kids[1].kids[0])
+      chars = "&(vu_str){{(uint8_t *)" + cstr(lt) + ", {lt.len}, 0}}"
+    return bw_end(&g, recv, b, strip_code(name, rc, chars).replace("vu_strip(&(", "vu_strip_view(&("), "Str")
   if na == 0:
     if name == "split":
       let sc = split_code(&g, rc, "NULL", e.line, e.id in g.split_views)
@@ -2930,12 +2939,35 @@ fn split_args(var g: G, e: Node, params: [Param]):
 # ==, < or in: the slice can be read where it is in s, when s is a variable (or a field or element of
 # one) and nothing else in the expression names it (an argument passing it with & could change it
 # while the view points in).
+#
+# s.strip() (lstrip, rstrip; with no argument or a literal one) is read where it is the same way: the
+# bytes of s without the stripped ends, instead of a copy of them (vu_strip_view).
 fn slice_view_ok(var g: G, x: Node, whole: Node):
+  if x.k == "call" and strip_viewable(x):
+    let sroot = root_name_node(x.kids[0].kids[0])
+    if sroot == "" or mentions_except(whole, x.id, sroot): return
+    g.slice_views[x.id] = true
+    return
   if x.k != "slice": return
   let root = root_name_node(x.kids[0])
   if root == "": return
   if mentions_except(whole, x.id, root): return
   g.slice_views[x.id] = true
+
+# A borrowed Str that is a view into a variable's bytes (a slice or strip read where it is), which a
+# view of it may point into as well: dropping it frees nothing.
+fn is_view_code(b: Bw) -> Bool:
+  return b.mode == 3 and (b.gcode.startswith("vu_str_slice_view(") or b.gcode.startswith("vu_strip_view("))
+
+# x is s.strip(), s.lstrip() or s.rstrip(), with no argument or one of literal text
+fn strip_viewable(x: Node) -> Bool:
+  if x.kids.len == 0 or x.kids[0].k != "field": return false
+  let m = x.kids[0].name
+  if m != "strip" and m != "lstrip" and m != "rstrip": return false
+  if x.kids.len == 1: return true
+  if x.kids.len != 2: return false
+  let a = x.kids[1]
+  return a.name == "" and a.kids.len == 1 and a.kids[0].k == "str" and all_text(a.kids[0])
 
 # Whether e names `name` anywhere outside the node with id skip.
 fn mentions_except(e: Node, skip: Int, name: Str) -> Bool:

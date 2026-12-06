@@ -1,0 +1,29 @@
+# attack: Ints written straight into a string's buffer: every digit count from 1 to 19 at both ends of its range, negatives, 0, the smallest Int, appended to empty, static, growing, reused and printed strings
+# expect: output 1083 83 -9223372036854775808|9223372036854775807|0|-1|10|-10|99999|-100000 395544623
+fn h(s: Str) -> Int:
+  var v = 0
+  for i in 0..s.len: v = (v * 31 + int(s[i])) % 1000000007
+  return v
+
+fn main():
+  var vals: [Int] = [0, -1, 1]
+  var p = 1
+  for d in 1..19:
+    p *= 10
+    vals.push(p - 1)
+    vals.push(p)
+    vals.push(p + 1)
+    vals.push(-p + 1)
+    vals.push(-p)
+  vals.push(9223372036854775807)
+  vals.push(-9223372036854775807 - 1)
+  var s = ""
+  for v in vals:
+    s += "{v}"
+    s += ","
+  var keys = 0
+  for v in vals:
+    let k = "k{v}"
+    keys += k.len
+  let lo = -9223372036854775807 - 1
+  print("{s.len} {keys % 100} {lo}|{9223372036854775807}|{0}|{-1}|{10}|{-10}|{99999}|{-100000} {h(s)}")

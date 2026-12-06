@@ -1342,11 +1342,13 @@ static void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {
     return d;
 }
 static vu_str vu_str_lit(const char *p, int64_t n) { vu_str s = { (uint8_t *)p, n, 0 }; return s; }
-/* Room for extra more bytes: the common case (an owned buffer with room) inline at every append,
-   the rest (a first allocation, growing, a borrowed or stack buffer, a bad count) in vu_str_grow. */
+/* Room for extra more bytes: the common case (an owned buffer with room, or a stack buffer with room:
+   cap below -1, a buffer of -cap - 1 bytes, as print's) inline at every append, the rest (a first
+   allocation, growing, a borrowed buffer, a bad count) in vu_str_grow. */
 static void vu_str_grow(vu_str *s, int64_t extra);
 static inline void vu_str_reserve(vu_str *s, int64_t extra) {
     if (__builtin_expect(s->cap > 0 && extra >= 0 && s->len <= s->cap - extra, 1)) return;
+    if (s->cap < -1 && extra >= 0 && s->len <= -s->cap - 1 - extra) return;
     vu_str_grow(s, extra);
 }
 static void vu_str_grow(vu_str *s, int64_t extra) {
@@ -1379,16 +1381,40 @@ static void vu_str_reserve_n(vu_str *s, int64_t n, int line) {
     if (n < 0) vu_fail(line, "reserve(%lld): the count can't be negative", (long long)n);
     vu_str_reserve(s, n);
 }
+/* n bytes from p to d, a short run without a call: two overlapping loads and stores (every load
+   before its store). Most appends to a string are a few bytes (a word, a number, a separator), where
+   a call of memcpy costs more than the copy. */
+static inline __attribute__((always_inline)) void vu_copy_small(uint8_t *d, const uint8_t *p, int64_t len) {
+    size_t n = (size_t)len;
+    if (n <= 16) {
+        if (n >= 8) {
+            uint64_t x, y;
+            memcpy(&x, p, 8); memcpy(&y, p + n - 8, 8);
+            memcpy(d, &x, 8); memcpy(d + n - 8, &y, 8);
+        } else if (n >= 4) {
+            uint32_t x, y;
+            memcpy(&x, p, 4); memcpy(&y, p + n - 4, 4);
+            memcpy(d, &x, 4); memcpy(d + n - 4, &y, 4);
+        } else if (n) {
+            /* (1 to 3 bytes: the first, the middle and the last cover them; not a loop, which the C
+               compiler may turn back into a call of memcpy) */
+            uint8_t x = p[0], y = p[n / 2], z = p[n - 1];
+            d[0] = x; d[n / 2] = y; d[n - 1] = z;
+        }
+        return;
+    }
+    memcpy(d, p, n);
+}
 static inline void vu_str_cat_bytes(vu_str *s, const uint8_t *p, int64_t n) {
     vu_str_reserve(s, n);
-    if (n) memcpy(s->data + s->len, p, (size_t)n);
+    vu_copy_small(s->data + s->len, p, n);
     s->len += n;
 }
 /* s += a + b + ... (append_fused): room for extra more bytes, with the common case (an owned buffer
    with room) inline; then each piece is put with no check of its own. */
 static inline void vu_str_room(vu_str *s, int64_t extra) { vu_str_reserve(s, extra); }
 static inline void vu_str_put(vu_str *s, const uint8_t *p, int64_t n) {
-    if (n) memcpy(s->data + s->len, p, (size_t)n);
+    vu_copy_small(s->data + s->len, p, n);
     s->len += n;
 }
 static inline void vu_str_cat(vu_str *s, const vu_str *t) {
@@ -1400,6 +1426,21 @@ static inline void vu_str_cat(vu_str *s, const vu_str *t) {
         return;
     }
     vu_str_cat_bytes(s, t->data, t->len);
+}
+/* A string built in a buffer on the stack (str_build_to: "{a},{b}" with several pieces), as a string
+   of its own: one buffer of its final size, instead of one for its first piece that then grows. One
+   that outgrew the stack buffer is on the heap already, and is returned as it is. */
+#define VU_BUILD_BUF 128
+static inline vu_str vu_str_unstack(const vu_str *t) {
+    if (t->cap > 0) return *t;
+    vu_str r = {0};
+    if (t->len == 0) return r;
+    int64_t c = t->len;
+    r.data = vu_salloc(&c);
+    r.cap = c;
+    r.len = t->len;
+    vu_copy_small(r.data, t->data, t->len);
+    return r;
 }
 __attribute__((format(printf, 2, 3))) static void vu_str_catf(vu_str *s, const char *fmt, ...) {
     /* usually one pass into a stack buffer; a second only for long output */
@@ -1424,14 +1465,21 @@ static inline char *vu_utoa(char *end, unsigned long long u) {
     else *--p = (char)('0' + u);
     return p;
 }
-/* An integer in decimal, as "%lld" would write it. */
+/* How many decimal digits u has. */
+static inline int vu_ndigits(unsigned long long u) {
+    int n = 1;
+    while (u >= 10000) { u /= 10000; n += 4; }
+    return n + (u >= 10) + (u >= 100) + (u >= 1000);
+}
+/* An integer in decimal, as "%lld" would write it: its digits written straight into s's buffer. */
 static void vu_str_cat_int(vu_str *s, long long v) {
-    char b[24];
-    char *p = b + sizeof b;
     unsigned long long u = v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v;
-    p = vu_utoa(p, u);
+    int64_t n = vu_ndigits(u) + (v < 0);
+    vu_str_reserve(s, n);
+    char *end = (char *)s->data + s->len + n;
+    char *p = vu_utoa(end, u);
     if (v < 0) *--p = '-';
-    vu_str_cat_bytes(s, (const uint8_t *)p, (int64_t)(b + sizeof b - p));
+    s->len += n;
 }
 /* Interpolations with a format spec ({n:8}, {n:04x}, {x:.3}, {b:6}), written as printf would write
    them but without it. Text padded on the left to w: with spaces, or (zero) with zeros after any sign. */
@@ -1514,10 +1562,32 @@ static inline bool vu_str_eq(const vu_str *a, const vu_str *b) {
     }
     return p[0] == q[0] && p[n >> 1] == q[n >> 1] && p[n - 1] == q[n - 1];
 }
+/* The first n bytes (1 to 16) of p as a pair of big-endian numbers that compare as the bytes do
+   (two overlapping loads, as vu_str_eq reads them: the bytes they share are equal by the time the
+   second number is looked at). Only bytes below n are read. */
+static inline uint64_t vu_be64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return __builtin_bswap64(v); }
+static inline uint32_t vu_be32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return __builtin_bswap32(v); }
 static inline int vu_str_cmp(const vu_str *a, const vu_str *b) {
     int64_t n = a->len < b->len ? a->len : b->len;
     int c;
-    if (n > 0 && a->cap >= 8 && b->cap >= 8) {
+    if (n <= 16) {
+        /* short strings, in any buffer, without a call of memcmp */
+        const uint8_t *p = a->data, *q = b->data;
+        uint64_t x = 0, y = 0;
+        if (n >= 8) {
+            x = vu_be64(p); y = vu_be64(q);
+            if (x == y) { x = vu_be64(p + n - 8); y = vu_be64(q + n - 8); }
+        } else if (n >= 4) {
+            x = (uint64_t)vu_be32(p) << 32 | vu_be32(p + n - 4);
+            y = (uint64_t)vu_be32(q) << 32 | vu_be32(q + n - 4);
+        } else if (n > 0) {
+            x = (uint64_t)p[0] << 16 | (uint64_t)p[n >> 1] << 8 | p[n - 1];
+            y = (uint64_t)q[0] << 16 | (uint64_t)q[n >> 1] << 8 | q[n - 1];
+        }
+        if (x != y) return x < y ? -1 : 1;
+        return (a->len > b->len) - (a->len < b->len);
+    }
+    if (a->cap >= 8 && b->cap >= 8) {
         uint64_t x = vu_str_head8(a, n), y = vu_str_head8(b, n);
         if (x != y) return x < y ? -1 : 1;
         c = n > 8 ? memcmp(a->data + 8, b->data + 8, (size_t)(n - 8)) : 0;
@@ -1632,20 +1702,6 @@ static inline int64_t vu_scan_lim(int64_t lim, int64_t b, int64_t sub) {
 static inline int64_t vu_scan_rel(int64_t len, int64_t v) {
     if (v < -((int64_t)1 << 60) || v > ((int64_t)1 << 60)) return -((int64_t)1 << 62);
     return len - v;
-}
-/* n bytes from p to d, a short run without a call: two overlapping loads and stores */
-static inline void vu_copy_small(uint8_t *d, const uint8_t *p, int64_t n) {
-    if (n >= 8 && n <= 16) {
-        uint64_t x, y;
-        memcpy(&x, p, 8); memcpy(&y, p + n - 8, 8);
-        memcpy(d, &x, 8); memcpy(d + n - 8, &y, 8);
-    } else if (n >= 4 && n < 8) {
-        uint32_t x, y;
-        memcpy(&x, p, 4); memcpy(&y, p + n - 4, 4);
-        memcpy(d, &x, 4); memcpy(d + n - 4, &y, 4);
-    } else if (n < 4) {
-        for (int64_t i = 0; i < n; i++) d[i] = p[i];
-    } else memcpy(d, p, (size_t)n);
 }
 /* let x = s[a..b]: those bytes of s, not copied (cap 0: never freed); the compiler has x take a copy
    before s changes */
@@ -1951,6 +2007,18 @@ static const uint8_t vu_byte_rank[256] = {
     54, 103, 159, 143, 131, 125, 139, 92, 132, 55, 81, 56, 82, 83, 57, 151,
     146, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72,
 };
+/* memchr, with the first 16 bytes compared at once without a call: the pieces of a split line, the
+   words between spaces, are mostly short, and a call costs more than such a search. */
+static inline const uint8_t *vu_find_byte(const uint8_t *p, uint8_t c, size_t n) {
+    if (n >= 16) {
+        int k = vu_b16_run((vu_b16)(vu_b16_load(p) != vu_b16_splat(c)));
+        if (k < 16) return p + k;
+        return (const uint8_t *)memchr(p + 16, c, n - 16);
+    }
+    for (size_t i = 0; i < n; i++)
+        if (p[i] == c) return p + i;
+    return NULL;
+}
 /* memmem, faster on the needles programs search for: memchr (vectorized in every C library) finds
    each place the needle's rarest byte (by vu_byte_rank) could be, and one comparison checks the
    needle there. Text where those places keep failing, and needles over 32 bytes, go to the C
@@ -1959,7 +2027,7 @@ static const void *vu_memmem(const void *hay, size_t n, const void *nd, size_t m
     const uint8_t *h = (const uint8_t *)hay, *s = (const uint8_t *)nd;
     if (m == 0) return hay;
     if (m > n) return NULL;
-    if (m == 1) return memchr(h, s[0], n);
+    if (m == 1) return vu_find_byte(h, s[0], n);
     if (m > 32) return memmem(hay, n, nd, m);
     size_t j = 0;
     for (size_t i = 1; i < m; i++) if (vu_byte_rank[s[i]] < vu_byte_rank[s[j]]) j = i;
@@ -1967,7 +2035,7 @@ static const void *vu_memmem(const void *hay, size_t n, const void *nd, size_t m
     const uint8_t *p = h + j, *last = h + (n - m) + j;   /* where the rare byte can be */
     size_t misses = 0;
     while (p <= last) {
-        p = (const uint8_t *)memchr(p, rare, (size_t)(last - p) + 1);
+        p = vu_find_byte(p, rare, (size_t)(last - p) + 1);
         if (!p) return NULL;
         const uint8_t *at = p - j;
         if (at[0] == s[0] && memcmp(at, s, m) == 0) return at;
@@ -2106,10 +2174,10 @@ static bool vu_split_next(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
     int64_t j = i;
     const uint8_t *hit = NULL;
     while (j + sep->len <= s->len) {
-        hit = memchr(s->data + j, sep->data[0], (size_t)(s->len - sep->len - j + 1));
+        hit = vu_find_byte(s->data + j, sep->data[0], (size_t)(s->len - sep->len - j + 1));
         if (!hit) break;
         j = hit - s->data;
-        if (memcmp(hit, sep->data, (size_t)sep->len) == 0) break;
+        if (sep->len == 1 || memcmp(hit, sep->data, (size_t)sep->len) == 0) break;
         hit = NULL;
         j++;
     }
@@ -2136,10 +2204,10 @@ static bool vu_split_view(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
     int64_t j = i;
     const uint8_t *hit = NULL;
     while (j + sep->len <= s->len) {
-        hit = memchr(s->data + j, sep->data[0], (size_t)(s->len - sep->len - j + 1));
+        hit = vu_find_byte(s->data + j, sep->data[0], (size_t)(s->len - sep->len - j + 1));
         if (!hit) break;
         j = hit - s->data;
-        if (memcmp(hit, sep->data, (size_t)sep->len) == 0) break;
+        if (sep->len == 1 || memcmp(hit, sep->data, (size_t)sep->len) == 0) break;
         hit = NULL;
         j++;
     }

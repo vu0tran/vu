@@ -1,0 +1,60 @@
+# Sorting records by several keys: employees by department, then salary (high first), then name;
+# also by a computed key, and grouping the sorted result into per-department summaries.
+
+type Emp:
+  name: Str
+  dept: Str
+  age: Int
+  salary: Int
+  rating: Float
+
+fn next(var seed: Int) -> Int:
+  seed = (seed * 1103515245 + 12345) % 2147483648
+  return seed >> 8
+
+fn make(n: Int) -> [Emp]:
+  let first = ["ann", "bob", "cy", "dee", "eve", "fay", "gus", "hal", "ivy", "jo", "kim", "lee"]
+  let last = ["smith", "jones", "brown", "lee", "patel", "garcia", "kim", "nguyen", "wu"]
+  let depts = ["eng", "ops", "sales", "legal", "hr", "design", "support"]
+  var seed = 1
+  var out: [Emp] = []
+  for i in 0..n:
+    let f = next(&seed) % first.len
+    let l = next(&seed) % last.len
+    let d = next(&seed) % depts.len
+    let age = 20 + next(&seed) % 45
+    let sal = 30000 + (next(&seed) % 1700) * 100
+    let rating = float(next(&seed) % 1000) / 100.0
+    out.push(Emp(name: first[f] + " " + last[l] + " {i % 97}", dept: depts[d], age: age, salary: sal, rating: rating))
+  return out
+
+fn checksum(es: [Emp]) -> Int:
+  var h = 0
+  for i in 0..es.len:
+    h = (h * 31 + es[i].salary + es[i].age * 7 + es[i].name.len) % 1000000007
+  return h
+
+fn main():
+  let n = arg(1, 600000)
+  var es = make(n)
+  es.sort(by: fn(a, b) => a.dept < b.dept or (a.dept == b.dept and (a.salary > b.salary or (a.salary == b.salary and a.name < b.name))))
+  print("by dept/salary/name: {checksum(es)} first {es[0].name} {es[0].dept} {es[0].salary}")
+  es.sort(key: fn(e) => e.age)
+  print("by age: {checksum(es)} first {es[0].name} {es[0].age}")
+  es.sort(by: fn(a, b) => a.rating > b.rating or (a.rating == b.rating and a.age < b.age))
+  print("by rating: {checksum(es)} first {es[0].name} {es[0].rating}")
+  es.sort(key: fn(e) => e.name)
+  print("by name: {checksum(es)} first {es[0].name}")
+  # group by department after sorting
+  es.sort(by: fn(a, b) => a.dept < b.dept)
+  var i = 0
+  while i < es.len:
+    var j = i
+    var total = 0
+    var best = 0.0
+    while j < es.len and es[j].dept == es[i].dept:
+      total += es[j].salary
+      if es[j].rating > best: best = es[j].rating
+      j += 1
+    print("{es[i].dept}: {j - i} people, avg {total / (j - i)}, best {best:.2}")
+    i = j

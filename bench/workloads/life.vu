@@ -1,0 +1,71 @@
+# Conway's game of life on a wrapping grid kept as a list of rows, plus a flood fill that counts the
+# live regions at the end: the index-heavy loops of simulations and grid puzzles.
+
+fn next(var seed: Int) -> Int:
+  seed = (seed * 1103515245 + 12345) % 2147483648
+  return seed >> 8
+
+fn step(g: [[Int]], var out: [[Int]]):
+  let h = g.len
+  let w = g[0].len
+  for y in 0..h:
+    let up = (y + h - 1) % h
+    let down = (y + 1) % h
+    for x in 0..w:
+      let l = (x + w - 1) % w
+      let r = (x + 1) % w
+      let n = g[up][l] + g[up][x] + g[up][r] + g[y][l] + g[y][r] + g[down][l] + g[down][x] + g[down][r]
+      if g[y][x] == 1:
+        out[y][x] = 1 if n == 2 or n == 3 else 0
+      else:
+        out[y][x] = 1 if n == 3 else 0
+
+fn regions(g: [[Int]]) -> Int:
+  let h = g.len
+  let w = g[0].len
+  var seen: [[Bool]] = []
+  for y in 0..h: seen.push([false] * w)
+  var count = 0
+  var stack: [Int] = []
+  for y in 0..h:
+    for x in 0..w:
+      if g[y][x] == 0 or seen[y][x]: continue
+      count += 1
+      seen[y][x] = true
+      stack.push(y * w + x)
+      while stack.len > 0:
+        let p = stack.pop()
+        let py = p / w
+        let px = p % w
+        for d in 0..4:
+          var ny = py
+          var nx = px
+          if d == 0: ny = py - 1
+          elif d == 1: ny = py + 1
+          elif d == 2: nx = px - 1
+          else: nx = px + 1
+          if ny < 0 or ny >= h or nx < 0 or nx >= w: continue
+          if g[ny][nx] == 1 and not seen[ny][nx]:
+            seen[ny][nx] = true
+            stack.push(ny * w + nx)
+  return count
+
+fn main():
+  let size = arg(1, 300)
+  let gens = arg(2, 400)
+  var seed = 17
+  var a: [[Int]] = []
+  var b: [[Int]] = []
+  for y in 0..size:
+    var row: [Int] = []
+    for x in 0..size:
+      row.push(1 if next(&seed) % 3 == 0 else 0)
+    a.push(row)
+    b.push([0] * size)
+  for i in 0..gens:
+    step(a, &b)
+    swap(&a, &b)
+  var alive = 0
+  for row in a:
+    for c in row: alive += c
+  print("alive {alive} regions {regions(a)}")

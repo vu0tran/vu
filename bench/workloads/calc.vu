@@ -1,0 +1,149 @@
+# A tokenizer and a recursive-descent parser for arithmetic with variables, building an AST
+# (an enum), then evaluating it many times with different variable values.
+
+type Tok:
+  TNum(v: Int)
+  TId(name: Str)
+  TOp(c: Byte)
+  TEnd
+
+type Expr:
+  Num(v: Int)
+  Var(slot: Int)
+  Bin(op: Byte, kids: [Expr])
+  Neg(kids: [Expr])
+
+type Parser:
+  toks: [Tok]
+  pos: Int
+  names: [Str]
+
+fn lex(s: Str) -> [Tok]:
+  var out: [Tok] = []
+  var i = 0
+  while i < s.len:
+    let c = s[i]
+    if c == ' ':
+      i += 1
+    elif c >= '0' and c <= '9':
+      var v = 0
+      while i < s.len and s[i] >= '0' and s[i] <= '9':
+        v = v * 10 + int(s[i]) - 48
+        i += 1
+      out.push(TNum(v))
+    elif c >= 'a' and c <= 'z':
+      let st = i
+      while i < s.len and s[i] >= 'a' and s[i] <= 'z': i += 1
+      out.push(TId(s[st..i]))
+    else:
+      out.push(TOp(c))
+      i += 1
+  out.push(TEnd)
+  return out
+
+fn peek_op(p: Parser) -> Byte:
+  match p.toks[p.pos]:
+    TOp(c): return c
+    _: return 0
+
+fn slot(var p: Parser, name: Str) -> Int:
+  for i in 0..p.names.len:
+    if p.names[i] == name: return i
+  p.names.push(name)
+  return p.names.len - 1
+
+fn atom(var p: Parser) -> Expr:
+  let c = peek_op(p)
+  if c == '(':
+    p.pos += 1
+    let e = expr(&p)
+    p.pos += 1
+    return e
+  if c == '-':
+    p.pos += 1
+    return Neg([atom(&p)])
+  var name = ""
+  var num = 0
+  var is_num = false
+  match p.toks[p.pos]:
+    TNum(v):
+      num = v
+      is_num = true
+    TId(n): name = n + ""
+    _: panic("bad token at {p.pos}")
+  p.pos += 1
+  if is_num: return Num(num)
+  return Var(slot(&p, name))
+
+fn term(var p: Parser) -> Expr:
+  var l = atom(&p)
+  while true:
+    let c = peek_op(p)
+    if c != '*' and c != '/' and c != '%': break
+    p.pos += 1
+    let r = atom(&p)
+    l = Bin(c, [l, r])
+  return l
+
+fn expr(var p: Parser) -> Expr:
+  var l = term(&p)
+  while true:
+    let c = peek_op(p)
+    if c != '+' and c != '-': break
+    p.pos += 1
+    let r = term(&p)
+    l = Bin(c, [l, r])
+  return l
+
+fn eval(e: Expr, env: [Int]) -> Int:
+  match e:
+    Num(v): return v
+    Var(s): return env[s]
+    Neg(k): return -eval(k[0], env)
+    Bin(op, k):
+      let a = eval(k[0], env)
+      let b = eval(k[1], env)
+      match op:
+        '+': return (a + b) % 1000003
+        '-': return (a - b) % 1000003
+        '*': return (a * b) % 1000003
+        '/': return a / b if b != 0 else a
+        _: return a % b if b != 0 else a
+
+fn next(var seed: Int) -> Int:
+  seed = (seed * 1103515245 + 12345) % 2147483648
+  return seed >> 8
+
+fn gen(var seed: Int, depth: Int) -> Str:
+  let r = next(&seed) % 10
+  if depth == 0 or r < 2:
+    let k = next(&seed) % 3
+    if k == 0: return "{next(&seed) % 1000}"
+    let names = ["x", "y", "z", "rate", "count", "total"]
+    let i = next(&seed) % names.len
+    return names[i]
+  let ops = "+-*/%+*-"
+  let o = next(&seed) % ops.len
+  let a = gen(&seed, depth - 1)
+  let b = gen(&seed, depth - 1)
+  if r == 9: return "-({a} {str([ops[o]])} {b})"
+  return "({a} {str([ops[o]])} {b})"
+
+fn main():
+  let rounds = arg(1, 300)
+  var seed = 11
+  var srcs: [Str] = []
+  for i in 0..400:
+    srcs.push(gen(&seed, 7))
+  var total = 0
+  var nodes = 0
+  for k in 0..rounds:
+    for s in srcs:
+      let toks = lex(s)
+      nodes += toks.len
+      var p = Parser(toks, 0, [])
+      let e = expr(&p)
+      var env: [Int] = []
+      for j in 0..p.names.len: env.push((k * 7 + j * 13) % 101 + 1)
+      total = (total + eval(e, env)) % 1000000007
+  print("tokens {nodes} total {total}")

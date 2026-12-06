@@ -623,10 +623,19 @@ fn str_build(var g: G, e: Node) -> CT:
 fn str_build_to(var g: G, e: Node, print: Bool) -> CT:
   let tv = tmp(&g)
   var sl: [Str] = []
+  # (a new string of several pieces is built on the stack and copied out once at its final size,
+  # rather than allocated for its first piece and grown: vu_str_unstack)
+  var stacked = false
   if print:
     let sb = tmp(&g)
     sl.push("uint8_t " + sb + "[VU_PRINT_BUF]; vu_str " + tv + " = {{" + sb + ", 0, -VU_PRINT_BUF - 1}};")
-  else: sl.push("vu_str " + tv + " = " + str_seed_take(&g, e) + ";")
+  else:
+    let seed = str_seed_take(&g, e)
+    if seed == "{{0}}" and e.kids.len >= 2:
+      let sb = tmp(&g)
+      sl.push("uint8_t " + sb + "[VU_BUILD_BUF]; vu_str " + tv + " = {{" + sb + ", 0, -VU_BUILD_BUF - 1}};")
+      stacked = true
+    else: sl.push("vu_str " + tv + " = " + seed + ";")
   for part in e.kids:
     if part.k == "text":
       sl.push("vu_str_cat_bytes(&" + tv + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
@@ -642,6 +651,7 @@ fn str_build_to(var g: G, e: Node, print: Bool) -> CT:
       let fo = fmt_one(&g, x, part)
       sl.push(fmt_cat(tv, fo.code, fo.ty))
   if print: return CT("({{ " + join(sl, " ") + " vu_print_tmp(&" + tv + "); }})", "~void")
+  if stacked: return CT("({{ " + join(sl, " ") + " vu_str_unstack(&" + tv + "); }})", "Str")
   return CT("({{ " + join(sl, " ") + " " + tv + "; }})", "Str")
 
 # a + b + c + ...: the operands of a chain of Str +, left to right, when every one is a Str (else
@@ -1084,6 +1094,7 @@ fn g_index(var g: G, e: Node) -> CT:
   if k == "map":
     let key = map_key(t)
     let val = map_val(t)
+    slice_view_ok(&g, e.kids[1], e)
     if not b.p.ok and val == "Str":
       let kb = key_begin(&g, e.kids[1], key)
       let inner = bw_end(&g, e.kids[1], kb, "vu_str_copy(" + mfn(g, "mget", t, e.kids[1]) + "&" + b.code + ", " + key_ptr(g, kb, key) + ", {e.line}))", "Str")
@@ -1252,6 +1263,8 @@ fn map_method(var g: G, e: Node) -> CT:
   let val = map_val(mt)
   if not is_copy(g, val) and val != "Str": err(g, e.line, "m.get(key, default) needs plain values or Str; for " + tn(val) + " values use 'if k in m' and m[k]")
   let key = map_key(mt)
+  # (a key only looked up: a slice or strip of a variable is read where it is)
+  slice_view_ok(&g, e.kids[1].kids[0], e)
   let kb = key_begin(&g, e.kids[1].kids[0], key)
   let d = value(&g, e.kids[2].kids[0], val)
   if val == "Str":
