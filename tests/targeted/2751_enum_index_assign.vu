@@ -1,0 +1,8 @@
+# attack: assigning to the index of for i, var x in xs (to skip elements) is refused like a range counter
+# expect: reject 6: error: loop counter 'i' can't be modified
+fn main():
+  var xs = [1, 2, 3]
+  for i, var x in xs:
+    i += 1
+    x = i
+  print("{xs[0]}")

@@ -5213,6 +5213,9 @@ fn fr_lets(n: Node, var lets: {Str: Node}, var seen: {Str: Int}):
       seen[n.name] = seen.get(n.name, 0) + 1
       if n.k == "let" and not n.flag and n.kids.len == 1 and seen[n.name] == 1: lets[n.name] = copy_node(n.kids[0])
       elif n.name in lets: lets.remove(n.name)
+  if n.k == "each" and n.name2 != "":
+    seen[n.name2] = seen.get(n.name2, 0) + 1
+    if n.name2 in lets: lets.remove(n.name2)
   if n.k == "lambda" and n.kids.len > 0:
     for p in n.kids[0].kids:
       if p.name in lets: lets.remove(p.name)

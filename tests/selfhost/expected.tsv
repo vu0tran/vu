@@ -65,3 +65,8 @@ r26_lonecr.vu	r26_lonecr.vu:1: error: unexpected character U+000D	-
 r27_bom.vu	-	3cbdb7e6ff9b
 r27_nul_digit.vu	-	6d7fce9fee47
 r31_nul_in_error_line.vu	r31_nul_in_error_line.vu:2: error: expected Int, found Str	-
+r40_raw_unclosed.vu	r40_raw_unclosed.vu:2: error: this raw string isn't closed on its line: end it with " (a raw string has no escapes: it ends at the first " followed by as many # as follow its r, so r#"..."# holds a "; text over several lines goes in an r""" string)	-
+r40_raw_block_unclosed.vu	r40_raw_block_unclosed.vu:2: error: this """ string isn't closed: end it with """ on a line of its own, indented where its text starts	-
+r40_raw_after_text.vu	r40_raw_after_text.vu:2: error: the text of a """ string starts on the next line: nothing may follow the opening """	-
+r40_enum_range.vu	r40_enum_range.vu:2: error: a range loop has one counter: for i in a..b	-
+r40_raw_chars.vu	-	586964f85a24

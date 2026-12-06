@@ -1,0 +1,7 @@
+# attack: pushing to the list a for i, x loop goes through, using the index (iterator invalidation) is refused as in for x in xs
+# expect: reject can't be modified while the loop/binding
+fn main():
+  var xs = ["a", "b"]
+  for i, x in xs:
+    if i == 0: xs.push(x + "!")
+  print(xs[0])

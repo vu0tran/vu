@@ -1,0 +1,47 @@
+# attack: for i, var x in xs changes elements in place: numbers, Str replaced and appended to, struct fields and their lists, a list field of a struct, a var parameter, nested for i, var loops; the list is whole and right afterwards
+# expect: output [10, 21, 32, 43] | [10, 24, 38, 52] | a0, B, c2 | 1:[0] 3:[7, 100] 5:[8, 9, 200]  | [0, 1, -1][10, 11, 12, -1] | 1 4.5
+type Cell:
+  v: Int
+  hist: [Int]
+
+type Grid:
+  rows: [[Int]]
+
+fn bump(var xs: [Int], step: Int):
+  for i, var x in xs: x += i * step
+
+fn js(xs: [Int]) -> Str:
+  var s = "["
+  for i, x in xs: s += (", " if i > 0 else "") + "{x}"
+  return s + "]"
+
+fn main():
+  var out: [Str] = []
+  var ns = [1, 2, 3, 4]
+  for i, var n in ns: n = n * 10 + i
+  out.push(js(ns))
+  bump(&ns, 3)
+  out.push(js(ns))
+  var ss = ["a", "b", "c"]
+  for i, var s in ss:
+    if i == 1: s = "B"
+    else: s += "{i}"
+  out.push(", ".join(ss))
+  var cs = [Cell(1, []), Cell(2, [7]), Cell(3, [8, 9])]
+  for i, var c in cs:
+    c.v += i
+    c.hist.push(i * 100)
+  var t = ""
+  for i, c in cs: t += "{c.v}:{js(c.hist)} "
+  out.push(t)
+  var g = Grid([[1, 2], [3, 4, 5]])
+  for r, var row in g.rows:
+    for c, var v in row: v = r * 10 + c
+    row.push(-1)
+  var gs = ""
+  for r, row in g.rows: gs += js(row)
+  out.push(gs)
+  var fl: [Float] = [0.5, 1.5]
+  for i, var f in fl: f *= float(i + 2)
+  out.push("{fl[0]} {fl[1]}")
+  print(" | ".join(out))

@@ -130,7 +130,8 @@ Integer literals become a Float or Byte where one is expected. Other conversions
 String literals are `Str` values and can interpolate: `let msg = "{n} items"`. Escapes are
 `\n \t \r \0 \\ \"`, and Byte literals take the same ones (`'\r'`). An interpolation can hold
 any expression, including other strings, as in Python 3.12: `"{m["k"]} {", ".join(xs)}"`. Every
-Vu string interpolates, so a literal brace is always doubled, inside nested strings too (`{{`).
+Vu string but a raw one (below) interpolates, so a literal brace is always doubled, inside nested
+strings too (`{{`).
 A string that is nothing but one interpolation of a string literal (`"{"x"}"`) is an error: it's
 almost always a brace meant literally (`s.startswith("{") and s.endswith("}")` is one string), and
 the message says to double it. With other text around it (`"a{"\0"}b"`) it's fine.
@@ -149,6 +150,20 @@ let page = """
   <h1 class="title">{title}</h1>
   <p>{n} items</p>
   """                                  # "<h1 class=\"title\">...</h1>\n<p>... items</p>"
+```
+
+A raw string, `r"..."`, has no escapes and no interpolation: its text is exactly what's written, for
+regexes, Windows paths, JSON and C. It ends at the first `"`; to hold a `"`, put `#`s after the `r`
+and as many after the closing quote (`r#"..."#` ends at the first `"#`). `r"""` is the raw form over
+several lines, with the same rules for lines and indentation as `"""`. A raw string is a literal like
+any other (a `const`, a match arm, a `const` parameter's argument).
+
+```
+let pat = re.compile(r"(\w+)@(\w+)\.com")?   # "(\\w+)@(\\w+)\\.com"
+let body = r#"{"name": "vu", "tags": []}"#     # no {{ }} and no \"
+let c = r"""
+  int main(void) { printf("%d\n", 1); }
+  """
 ```
 
 Constants are numbers, `true`/`false`, or text: `const MAX = 64`, `const SCALE = 2.5 * MAX`,
@@ -1293,10 +1308,17 @@ for i in 0..n: ...       # 0 to n-1
 for i in 1..=n by 2: ... # inclusive, step 2
 for x in xs: ...         # read each element
 for var x in xs: ...     # modify each element
+for i, x in xs: ...      # each element and its index (0, 1, ...); for i, var x too
 par for i in 0..n: ...   # iterations run in parallel, on every core (OMP_NUM_THREADS or VU_THREADS: fewer) (see rule 6)
 unordered for i in 0..n: s += x(i)   # its sums may be split and reassociated, its chunks run on threads (Unordered sums, below)
 break / continue / return
 ```
+
+`for i, x in xs` works on lists, slices (`xs[a..b]`: `i` counts from 0, as Python's `enumerate`),
+and the pieces of `s.split()`, `s.chars()` and `s.codes()`; on a map the same form gives keys and
+values. The index is a read-only `Int`, and the loop is the index loop `for i in 0..xs.len` with the
+element borrowed as in `for x in xs` (the list can't change while it runs). A `Str` isn't looped over
+directly: `for i in 0..s.len` with `s[i]` gives its bytes.
 
 `a if c else b` is a value: `a` when `c` is true, else `b`, and only the one chosen is computed
 (`xs[0] if xs.len > 0 else -1` is safe). It works anywhere a value does (`let`, arguments,

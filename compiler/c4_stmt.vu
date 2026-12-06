@@ -4867,6 +4867,7 @@ fn rp_ewrite(var c: RCtx, x: Str, r: IV):
 fn ef_decls(b: Node, var count: {Str: Int}, var inits: {Str: IV}, var lets: {Str: Node}):
   if b.k == "lambda" or b.k == "fnstmt": return
   if b.k == "range" or b.k == "each" or (b.k == "if" and b.flag2): count[b.name] = count.get(b.name, 0) + 1
+  if b.k == "each" and b.name2 != "": count[b.name2] = count.get(b.name2, 0) + 1
   if b.k == "let" and b.kids.len == 1:
     count[b.name] = count.get(b.name, 0) + 1
     if not b.flag: lets[b.name] = copy_node(b.kids[0])
@@ -5707,7 +5708,6 @@ fn vf_prepare(var g: G, items: [Node]):
 fn each_slice(var g: G, n: Node) -> Bool:
   if n.op == "parmap" and pm_as_index(&g, n): return false
   if n.flag: err(g, n.line, "for var x in xs[a..b] would change elements through a view; loop over the indexes instead: for i in a..b: xs[i] = ...")
-  if n.name2 != "": err(g, n.line, "'for " + n.name + ", " + n.name2 + " in ...' goes through a map's keys and values, not a list slice")
   open(&g, "{{")
   let sv = slice_view(&g, n.kids[0], false)
   let t = sv.p.ty + ""
@@ -5725,8 +5725,14 @@ fn each_slice(var g: G, n: Node) -> Bool:
   let et = inner_of(t)
   g.loops.push(Loop([], [], false))
   push_scope(&g, true)
-  let vc = var_cname(&g, n.name)
-  let vv = new_var(&g, n.name, et, vc, "ref", false, true, n.line)
+  # (for i, x in xs[a..b]: i counts from 0, as for any list)
+  var en = n.name
+  if n.name2 != "":
+    en = n.name2
+    let iv = new_var(&g, n.name, "Int", ix, "loop", false, false, n.line)
+    declare(&g, iv)
+  let vc = var_cname(&g, en)
+  let vv = new_var(&g, en, et, vc, "ref", false, true, n.line)
   declare(&g, vv)
   emit(&g, ct(g, et) + " *" + vc + " = &" + lp + "->data[" + ix + "];")
   hc_decl(&g, vv)
@@ -5754,7 +5760,7 @@ fn par_split(g: G, e: Node, counter: Str, auto: Bool, var split: {Str: Bool}):
 # for x in xs over a list of numbers or plain-data structs that the body never names: the range loop
 # for $x in 0..xs.len: let x = xs[$x] ..., which loop versioning can work on (tried sums, range proofs).
 fn each_as_range(var g: G, n: Node) -> Bool:
-  if n.flag or n.name2 != "" or n.kids.len != 2 or n.kids[0].k != "name" or g.par_on: return false
+  if n.flag or n.kids.len != 2 or n.kids[0].k != "name" or g.par_on: return false
   let ln = n.kids[0].name
   let v = lookup(g, ln)
   if v < 0 or tkind(g, g.vars[v].ty) != "list": return false
@@ -5762,8 +5768,11 @@ fn each_as_range(var g: G, n: Node) -> Bool:
   # (numbers, or plain-data structs, which the let copies: what a for-in element is a view of)
   let plain = tkind(g, et) == "struct" and is_copy(g, et)
   if not (et == "Int" or et == "Float" or et == "Bool" or et == "Byte" or plain): return false
-  if names_node(n.kids[1], ln) or names_node(n.kids[1], "$" + n.name): return false
-  let cv = "$" + n.name
+  # (for i, x in xs: the counter is i, the element x)
+  let en = n.name2 if n.name2 != "" else n.name
+  var cv = "$" + en
+  if n.name2 != "" and n.name != "_": cv = n.name + ""
+  if names_node(n.kids[1], ln) or (cv.startswith("$") and names_node(n.kids[1], cv)): return false
   # (the list's type as the first pass saw it: the struct-of-arrays rewrite reads it, c4b_soa.vu)
   if g.ety_on: g.ety[n.kids[0].id] = g.vars[v].ty + ""
   var r = synth_node(&g, "range", n.line)
@@ -5781,7 +5790,7 @@ fn each_as_range(var g: G, n: Node) -> Bool:
   ix.kids.push(lnode)
   ix.kids.push(cnode)
   var lt = synth_node(&g, "let", n.line)
-  lt.name = n.name + ""
+  lt.name = en + ""
   lt.kids.push(ix)
   var body = synth_node(&g, "block", n.kids[1].line)
   body.kids.push(lt)
@@ -5789,7 +5798,7 @@ fn each_as_range(var g: G, n: Node) -> Bool:
   r.kids.push(zero)
   r.kids.push(len)
   r.kids.push(body)
-  g.fn_lets[n.name] = copy_node(r.kids[2].kids[0].kids[0])
+  g.fn_lets[en] = copy_node(r.kids[2].kids[0].kids[0])
   # xs[$x] is always in range (0 <= $x < xs.len, and nothing in the body can resize xs), so it's
   # unchecked in every copy, also when the loop isn't versioned (a closure called in it)
   let ixid = r.kids[2].kids[0].kids[0].id
@@ -5802,7 +5811,7 @@ fn each_as_range(var g: G, n: Node) -> Bool:
   var pf = ""
   var chased: [Node] = []
   chase_calls(g, n.kids[1], &chased)
-  if g.loops.len == 0 and g.vdepth < VMAX_DEPTH and chased.len == 0: pf = each_prefetch(&g, n.kids[1], n.name, et)
+  if g.loops.len == 0 and g.vdepth < VMAX_DEPTH and chased.len == 0: pf = each_prefetch(&g, n.kids[1], en, et)
   if pf == "": s_range(&g, r)
   else:
     # two copies, chosen before the loop by whether a map is big: the one that fetches ahead, and
@@ -5864,7 +5873,7 @@ fn each_as_range(var g: G, n: Node) -> Bool:
     g.ipf_on = ipf_was
     close(&g)
   g.plain_idx.remove(ixid)
-  g.fn_lets.remove(n.name)
+  g.fn_lets.remove(en)
   return true
 
 # ---- independent chases, interleaved (chase_loop)
@@ -6916,7 +6925,7 @@ fn gpf_walk(g: G, e: Node, fld: Str, cnt: Str, lets: {Str: Node}, bad: {Str: Boo
   if e.k == "each" and e.kids.len == 2 and e.kids[0].k == "index":
     let s = gpf_site(g, e.kids[0], "", cnt, lets, bad, &p)
     if s < 0: gpf_walk(g, e.kids[0], "", cnt, lets, bad, d, &p)
-    elif p.kind[s] == 2 and p.zs[s] == "" and d.get(e.name, 0) == 1:
+    elif p.kind[s] == 2 and p.zs[s] == "" and e.name2 == "" and d.get(e.name, 0) == 1:
       # (an inner loop over the inner list, reading zs[w] for its elements w: those fetched too)
       let it = inner_of(inner_of(gpf_ty(g, e.kids[0].kids[0])))
       if it == "Int": gpf_inner(g, e.kids[1], e.name, bad, &p, s)
@@ -7643,7 +7652,10 @@ fn each_split(var g: G, n: Node) -> Bool:
   let pos = tmp(&g)
   emit(&g, "int64_t " + pos + " = 0;")
   let before = snapshot(g)
-  open(&g, "for (;;) {{")
+  # (for i, w in s.split(): i counts the pieces)
+  let pix = tmp(&g)
+  if n.name2 != "": open(&g, "for (int64_t " + pix + " = 0;; " + pix + "++) {{")
+  else: open(&g, "for (;;) {{")
   if root >= 0: g.vars[root].frozen.push(Frz("read", n.line))
   g.loops.push(Loop([], [], false))
   push_scope(&g, true)
@@ -7659,8 +7671,13 @@ fn each_split(var g: G, n: Node) -> Bool:
     else: emit(&g, "vu_str " + pc + "; if (!vu_split_view(&(" + rc + "), " + sep + ", &" + pos + ", &" + pc + ", {n.line})) break;")
     let pv = new_var(&g, "$", "Str", pc, "local", true, false, n.line)
     order_push(&g, pv)
-  let vc = var_cname(&g, n.name)
-  let vv = new_var(&g, n.name, et, vc, "ref", n.flag, true, n.line)
+  var en = n.name
+  if n.name2 != "":
+    en = n.name2
+    let iv = new_var(&g, n.name, "Int", pix, "loop", false, false, n.line)
+    declare(&g, iv)
+  let vc = var_cname(&g, en)
+  let vv = new_var(&g, en, et, vc, "ref", n.flag, true, n.line)
   declare(&g, vv)
   emit(&g, ct(g, et) + " *" + vc + " = &" + pc + ";")
   hc_decl(&g, vv)
@@ -7689,7 +7706,7 @@ const LIT_FUSE_MAX = 256
 # the first pass, as the list's were, so panics and effects keep their order.
 fn lit_fusable(var g: G, n: Node) -> Bool:
   let e = n.kids[0]
-  if e.k != "list" or n.name2 != "" or e.kids.len == 0 or e.kids.len > LIT_FUSE_MAX: return false
+  if e.k != "list" or e.kids.len == 0 or e.kids.len > LIT_FUSE_MAX: return false
   let t = probe_type(&g, e)
   if t == "" or tkind(g, t) != "list": return false
   let et = inner_of(t)
@@ -7728,7 +7745,7 @@ fn s_each(var g: G, n: Node) -> Bool:
   if g.lix.len > 0:
     let lr = lix_each(&g, n)
     if lr > 0: return lr == 2
-  if n.name2 == "" and split_call(&g, n.kids[0]): return each_split(&g, n)
+  if split_call(&g, n.kids[0]): return each_split(&g, n)
   if each_str_pf(&g, n): return false
   if n.kids[0].k == "slice":
     let st0 = probe_type(&g, n.kids[0].kids[0])
@@ -7741,9 +7758,11 @@ fn s_each(var g: G, n: Node) -> Bool:
   let t = r.ty
   let tk = tkind(g, t)
   if tk != "list" and tk != "map":
-    err(g, n.line, "'for " + n.name + " in ...' needs a list, a map or a range like 0..n, but this is " + tn(t))
-  if n.name2 != "" and tk != "map":
-    err(g, n.line, "'for " + n.name + ", " + n.name2 + " in ...' goes through a map's keys and values; this is " + tn(t))
+    var names = n.name
+    if n.name2 != "": names += ", " + n.name2
+    var hint = ""
+    if t == "Str": hint = " (a Str's bytes: for i in 0..s.len with s[i]; its characters: for c in s.chars())"
+    err(g, n.line, "'for " + names + " in ...' needs a list, a map or a range like 0..n, but this is " + tn(t) + hint)
   if tk == "map" and n.flag and n.name2 == "":
     err(g, n.line, "map keys can't be changed in a loop; to change the values write: for k, var v in m")
   let pushed = rep_enter(&g, n.line, "for " + n.name + " in ...")
@@ -7801,7 +7820,7 @@ fn s_each(var g: G, n: Node) -> Bool:
   else: et = inner_of(t)
   g.loops.push(Loop([], [], false))
   push_scope(&g, true)
-  if n.name2 != "":
+  if n.name2 != "" and is_map:
     let kc = var_cname(&g, n.name)
     let kv = new_var(&g, n.name, et, kc, "ref", false, true, n.line)
     declare(&g, kv)
@@ -7813,8 +7832,14 @@ fn s_each(var g: G, n: Node) -> Bool:
     declare(&g, vv)
     emit(&g, ct(g, val) + " *" + vc + " = &" + vref + ";")
   else:
-    let vc = var_cname(&g, n.name)
-    let vv = new_var(&g, n.name, et, vc, "ref", n.flag, true, n.line)
+    # (for i, x in xs: i is the loop's own counter)
+    var en = n.name
+    if n.name2 != "":
+      en = n.name2
+      let iv = new_var(&g, n.name, "Int", ix, "loop", false, false, n.line)
+      declare(&g, iv)
+    let vc = var_cname(&g, en)
+    let vv = new_var(&g, en, et, vc, "ref", n.flag, true, n.line)
     declare(&g, vv)
     if is_map: emit(&g, ct(g, et) + " *" + vc + " = &" + kref + ";")
     elif nlw != "":
@@ -7825,7 +7850,7 @@ fn s_each(var g: G, n: Node) -> Bool:
       emit(&g, ct(g, et) + " *" + vc + " = &" + lp + "->data[" + ix + "];")
       # (a big Str-key map's lookups and inserts of the elements: fetched ahead, each_str_prefetch)
       if et == "Str" and not n.flag and g.loops.len == 1 and not g.par_on:
-        let pm = each_str_prefetch(g, n.kids[1], n.name)
+        let pm = each_str_prefetch(g, n.kids[1], en)
         if pm != "":
           let mv = lookup(g, pm)
           emit(&g, "vu_mpfs_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", " + lp + "->data, " + ix + " + VU_SPF_AHEAD, " + ln + ");")
@@ -8606,7 +8631,7 @@ fn lix_fn_shape(g: G, f: Node, name: Str) -> Str:
   if miss == "": return ""
   var lp = copy_node(b.kids[0])
   if lp.k == "each":
-    if lp.kids[0].k != "name": return ""
+    if lp.kids[0].k != "name" or lp.name2 != "": return ""
     lp = lix_each_range(lp, -1)
   let m = lix_range_match(lp)
   if not m.ok or m.list != info.params[li].name or not lix_is(m.x, info.params[xi].name): return ""

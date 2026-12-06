@@ -1,0 +1,67 @@
+# attack: for i, x in xs over lists of numbers (the index loop form), Str, structs with lists, optionals, nested lists, a field and a call's result, with break, continue and return inside, the index and element captured by a closure, an empty list, _ for the index or the element
+# expect: output 310 | 1 -1 | 0a1.1bb2.2ccc3. | x00t1 z20t2 z21t3  | 0:1 1:nil 2:3  | 311 | 0u1v 0=1.5 1=2.5 | a10,bb11,ccc12 | 0 | 603023
+type P:
+  name: Str
+  tags: [Str]
+
+fn first_neg(xs: [Int]) -> Int:
+  for i, x in xs:
+    if x < 0: return i
+  return -1
+
+fn make() -> [Str]:
+  return ["u", "v"]
+
+type Box:
+  vals: [Float]
+
+fn main():
+  var out: [Str] = []
+  let ns = [5, -3, 8, 0, 13]
+  var acc = 0
+  for i, n in ns:
+    if n == 0: continue
+    if i == 4: break
+    acc += i * 100 + n
+  out.push("{acc}")
+  out.push("{first_neg(ns)} {first_neg([1, 2])}")
+  let ws = ["a", "bb", "ccc"]
+  var s = ""
+  for i, w in ws: s += "{i}{w}{w.len}."
+  out.push(s)
+  let ps = [P("x", ["t1"]), P("y", []), P("z", ["t2", "t3"])]
+  var t = ""
+  for i, p in ps:
+    for j, tg in p.tags: t += "{p.name}{i}{j}{tg} "
+  out.push(t)
+  let os: [Int?] = [1, nil, 3]
+  var o = ""
+  for i, v in os:
+    if x = v: o += "{i}:{x} "
+    else: o += "{i}:nil "
+  out.push(o)
+  let grid = [[1, 2], [3], [], [4, 5, 6]]
+  var g = 0
+  for r, row in grid:
+    for c, v in row: g += (r + 1) * 10 * (c + 1) + v
+  out.push("{g}")
+  var e = ""
+  for i, w in make(): e += "{i}{w}"
+  let bx = Box([1.5, 2.5])
+  for i, f in bx.vals: e += " {i}={f}"
+  out.push(e)
+  var fs: [Str] = []
+  for i, w in ws:
+    let f = fn(k: Int) -> Str => "{w}{i + k}"
+    fs.push(f(10))
+  out.push(",".join(fs))
+  var empty: [Int] = []
+  var hits = 0
+  for i, x in empty: hits += i + x
+  out.push("{hits}")
+  var us = 0
+  for _, x in ns: us += x
+  for i, _ in ws: us += i * 1000
+  for _, w in ws: us += w.len * 100000
+  out.push("{us}")
+  print(" | ".join(out))

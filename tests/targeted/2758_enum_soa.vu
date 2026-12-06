@@ -1,0 +1,38 @@
+# attack: for i, p in ps over a list of a plain struct kept as a list per field: fields only (each read from its own list), the whole element read and passed, i used to index another list and the same list, inside a par loop's rows (no for var and no slice loop: those keep the list whole); --checks shows the list split
+# expect: output 249583.5 752247 999 1498500 192 1125000
+type P:
+  x, y: Float
+  n: Int
+
+fn norm1(p: P) -> Float:
+  return p.x + p.y
+
+fn main():
+  var ps: [P] = []
+  for i in 0..1000: ps.push(P(float(i) * 0.5, float(i % 7), i))
+  var w: [Float] = []
+  for i in 0..1000: w.push(float(i % 3))
+  var a = 0.0
+  for i, p in ps: a += p.x * w[i]
+  var b = 0.0
+  for i, p in ps: b += norm1(p) + float(i)
+  var c = 0
+  for i, p in ps:
+    if i > 0: c += p.n - ps[i - 1].n
+  for i in 0..ps.len:
+    ps[i].n = ps[i].n * 2 + i
+    ps[i].y += 1.0
+  var d = 0
+  for i, p in ps: d += p.n
+  var e = 0.0
+  for i in 10..20: e += ps[i].y * float(i - 10)
+  var rows: [Float] = []
+  for r in 0..8: rows.push(0.0)
+  par for r in 0..8:
+    var s = 0.0
+    for i, p in ps:
+      if p.n % 8 == r: s += p.x
+    rows[r] = s
+  var f = 0.0
+  for i, v in rows: f += v * float(i + 1)
+  print("{a} {b} {c} {d} {e} {f}")

@@ -445,6 +445,10 @@ fn triple_at(line: Str) -> Int:
   while i < line.len:
     let c = line[i]
     if c == '#': return -1
+    if c == 'r' and raw_end(line, i) != -1:
+      i = raw_end(line, i)
+      if i < 0: return -1
+      continue
     if c == '"':
       if i + 3 <= line.len and line[i..i + 3] == "\"\"\"": return i
       let e = scan_string(line, i)
@@ -533,9 +537,13 @@ fn expand_triple(ctx: Ctx, src: Str, base: Int) -> Str:
       if b < w: report(ctx, k + 1 + base, "this line of a \"\"\" string is indented less than its closing \"\"\" (which sets the indentation removed from every line)")
       content.push(t[w..t.len])
     var ok = true
-    let body = block_body("\n".join(content), &ok)
+    # (r""": raw, its text as written)
+    let raw = at > 0 and line[at - 1] == 'r' and (at == 1 or not is_name_char(line[at - 2]))
+    var body = ""
+    if raw: body = raw_plain("\n".join(content))
+    else: body = block_body("\n".join(content), &ok)
     if not ok: report(ctx, i + 1 + base, "an interpolation in a \"\"\" string must close on the line where it opens")
-    out.push(line[0..at] + "\"" + body + "\"" + cl[w + 3..cl.len])
+    out.push(line[0..at - (1 if raw else 0)] + "\"" + body + "\"" + cl[w + 3..cl.len])
     for k in i + 1..close + 1: out.push("")
     i = close + 1
   return "\n".join(out)
@@ -588,7 +596,12 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
       var kind = ""
       var end = pos
       let str_end = scan_string(line, pos) if c == '"' else 0
-      if c == ' ' or c == '\t':
+      let raw_e = raw_end(line, pos) if c == 'r' else -1
+      if raw_e == -2: report(ctx, ln, "this raw string isn't closed on its line: end it with \"" + line[pos + 1..find_byte(line, '"', pos)] + " (a raw string has no escapes: it ends at the first \" followed by as many # as follow its r, so r#\"...\"# holds a \"; text over several lines goes in an r\"\"\" string)")
+      if raw_e > 0:
+        kind = "raw"
+        end = raw_e
+      elif c == ' ' or c == '\t':
         end = pos
         while end < line.len and (line[end] == ' ' or line[end] == '\t'): end += 1
         kind = "ws"
@@ -658,9 +671,15 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
           kind = "op"
       if kind == "":
         report(ctx, ln, "unexpected character " + char_desc(line[pos..min(pos + utf8_len(c), line.len)]))
-      let text = line[pos..end]
+      var text = line[pos..end]
       pos = end
       if kind == "ws" or kind == "comment": continue
+      if kind == "raw":
+        # (the ordinary literal of the same text: raw_plain)
+        var h = 1
+        while text[h] == '#': h += 1
+        text = "\"" + raw_plain(text[h + 1..text.len - h]) + "\""
+        kind = "str"
       if kind == "name" and has_dunder(text): report(ctx, ln, "'" + text + "': names can't contain '__' (Vu uses it to name things from modules)")
       if kind == "name" and is_keyword(text): kind = "kw"
       # par is a keyword only before for (par for i in ...): elsewhere it's a name like any other
@@ -1900,7 +1919,7 @@ fn pm_cant(node: Node, outs: [Str]) -> Str:
   let body = node.kids[node.kids.len - 1]
   if isr and (node.flag or node.flag2): return "it steps with ..= or by"
   if not isr and node.flag: return "it is a for var loop"
-  if not isr and node.name2 != "": return "it goes through a map"
+  if not isr and node.name2 != "": return "it goes through a map, or a list with its indexes"
   if isr and not (pm_simple(node.kids[0]) and pm_simple(node.kids[1])): return "its range has a call or an index"
   if not isr and not pm_chain(node.kids[0]): return "it goes through a value that isn't a variable"
   let why = pm_bad(body)
@@ -3079,7 +3098,7 @@ fn parse_for(var p: Parser) -> Node:
   let name = expect_v(&p, "name", "", "")
   var name2 = ""
   if accept_op(&p, ","):
-    if mut: report(p.ctx, t.line, "a map's keys can't be changed in a loop; to change the values write: for k, var v in m")
+    if mut: report(p.ctx, t.line, "a map's keys and a list's indexes can't be changed in a loop; to change the values write: for k, var v in m (or for i, var x in xs)")
     if at_kw(p, "var"):
       skip(&p)
       mut = true
@@ -3435,6 +3454,47 @@ fn escape_char(c: Byte) -> Int:
   if c == '0': return 0
   return -1
 
+# ---- raw strings: r"C:\dir\{name}", r#"{"a": 1}"#, and r""" over several lines (expand_triple)
+# No escapes and no interpolation: the text is what's written. r"..." ends at the first ", and
+# r#"..."# at the first "# (as many # as opened it), so a raw string holds " with one #. The lexer
+# turns each into the ordinary string literal of the same text (raw_plain), so everything that takes a
+# literal (consts, match arms, SQL, extern names) takes a raw one.
+
+# A raw string at s[i]: one past its end; -1 if none starts there (r""" is the block form, not this);
+# -2 if one starts there but doesn't close on this line.
+fn raw_end(s: Str, i: Int) -> Int:
+  if s[i] != 'r' or (i > 0 and is_name_char(s[i - 1])): return -1
+  var j = i + 1
+  while j < s.len and s[j] == '#': j += 1
+  if j >= s.len or s[j] != '"': return -1
+  let h = j - i - 1
+  if h == 0 and j + 2 < s.len and s[j + 1] == '"' and s[j + 2] == '"': return -1
+  var k = j + 1
+  while k < s.len:
+    if s[k] == '"':
+      var m = 0
+      while m < h and k + 1 + m < s.len and s[k + 1 + m] == '#': m += 1
+      if m == h: return k + 1 + h
+    k += 1
+  return -2
+
+# Raw text as the body of an ordinary string literal of the same text.
+fn raw_plain(t: Str) -> Str:
+  var out: [Byte] = []
+  for i in 0..t.len:
+    let c = t[i]
+    if c == '\\' or c == '"':
+      out.push('\\')
+      out.push(c)
+    elif c == '\n':
+      out.push('\\')
+      out.push('n')
+    elif c == '{' or c == '}':
+      out.push(c)
+      out.push(c)
+    else: out.push(c)
+  return str(out)
+
 # Splits a string literal body into text pieces and {expression:spec} pieces (kids of n).
 # One past the closing quote of the string literal starting at s[i], or -1 if it isn't closed on this
 # line. An interpolation may contain strings of its own, as in Python 3.12: "{m["k"]}".
@@ -3463,6 +3523,9 @@ fn scan_interp(s: Str, from: Int) -> Int:
     if c == '"':
       j = scan_string(s, j)
       if j < 0: return -1
+      continue
+    if c == 'r' and raw_end(s, j) > 0:
+      j = raw_end(s, j)
       continue
     if c == '\'':
       j += 1
@@ -11135,8 +11198,11 @@ fn jz(g: G, n: Node, safe: Bool, var st: Jz):
       if at != "" and tkind(g, at) == "map":
         et = "Str"
         vt = map_val(at)
-      jz_taint(&st, n.name, et)
-      if n.name2 != "": jz_taint(&st, n.name2, vt)
+      # (for i, x in xs: x is the element; a map's key is a Str of its own)
+      if n.name2 != "" and at != "" and tkind(g, at) == "list": jz_taint(&st, n.name2, et)
+      else:
+        jz_taint(&st, n.name, et)
+        if n.name2 != "": jz_taint(&st, n.name2, vt)
     jz_kids(g, n, true, &st)
     return
   if k == "if":
@@ -16295,6 +16361,7 @@ fn rp_ewrite(var c: RCtx, x: Str, r: IV):
 fn ef_decls(b: Node, var count: {Str: Int}, var inits: {Str: IV}, var lets: {Str: Node}):
   if b.k == "lambda" or b.k == "fnstmt": return
   if b.k == "range" or b.k == "each" or (b.k == "if" and b.flag2): count[b.name] = count.get(b.name, 0) + 1
+  if b.k == "each" and b.name2 != "": count[b.name2] = count.get(b.name2, 0) + 1
   if b.k == "let" and b.kids.len == 1:
     count[b.name] = count.get(b.name, 0) + 1
     if not b.flag: lets[b.name] = copy_node(b.kids[0])
@@ -17135,7 +17202,6 @@ fn vf_prepare(var g: G, items: [Node]):
 fn each_slice(var g: G, n: Node) -> Bool:
   if n.op == "parmap" and pm_as_index(&g, n): return false
   if n.flag: err(g, n.line, "for var x in xs[a..b] would change elements through a view; loop over the indexes instead: for i in a..b: xs[i] = ...")
-  if n.name2 != "": err(g, n.line, "'for " + n.name + ", " + n.name2 + " in ...' goes through a map's keys and values, not a list slice")
   open(&g, "{{")
   let sv = slice_view(&g, n.kids[0], false)
   let t = sv.p.ty + ""
@@ -17153,8 +17219,14 @@ fn each_slice(var g: G, n: Node) -> Bool:
   let et = inner_of(t)
   g.loops.push(Loop([], [], false))
   push_scope(&g, true)
-  let vc = var_cname(&g, n.name)
-  let vv = new_var(&g, n.name, et, vc, "ref", false, true, n.line)
+  # (for i, x in xs[a..b]: i counts from 0, as for any list)
+  var en = n.name
+  if n.name2 != "":
+    en = n.name2
+    let iv = new_var(&g, n.name, "Int", ix, "loop", false, false, n.line)
+    declare(&g, iv)
+  let vc = var_cname(&g, en)
+  let vv = new_var(&g, en, et, vc, "ref", false, true, n.line)
   declare(&g, vv)
   emit(&g, ct(g, et) + " *" + vc + " = &" + lp + "->data[" + ix + "];")
   hc_decl(&g, vv)
@@ -17182,7 +17254,7 @@ fn par_split(g: G, e: Node, counter: Str, auto: Bool, var split: {Str: Bool}):
 # for x in xs over a list of numbers or plain-data structs that the body never names: the range loop
 # for $x in 0..xs.len: let x = xs[$x] ..., which loop versioning can work on (tried sums, range proofs).
 fn each_as_range(var g: G, n: Node) -> Bool:
-  if n.flag or n.name2 != "" or n.kids.len != 2 or n.kids[0].k != "name" or g.par_on: return false
+  if n.flag or n.kids.len != 2 or n.kids[0].k != "name" or g.par_on: return false
   let ln = n.kids[0].name
   let v = lookup(g, ln)
   if v < 0 or tkind(g, g.vars[v].ty) != "list": return false
@@ -17190,8 +17262,11 @@ fn each_as_range(var g: G, n: Node) -> Bool:
   # (numbers, or plain-data structs, which the let copies: what a for-in element is a view of)
   let plain = tkind(g, et) == "struct" and is_copy(g, et)
   if not (et == "Int" or et == "Float" or et == "Bool" or et == "Byte" or plain): return false
-  if names_node(n.kids[1], ln) or names_node(n.kids[1], "$" + n.name): return false
-  let cv = "$" + n.name
+  # (for i, x in xs: the counter is i, the element x)
+  let en = n.name2 if n.name2 != "" else n.name
+  var cv = "$" + en
+  if n.name2 != "" and n.name != "_": cv = n.name + ""
+  if names_node(n.kids[1], ln) or (cv.startswith("$") and names_node(n.kids[1], cv)): return false
   # (the list's type as the first pass saw it: the struct-of-arrays rewrite reads it, c4b_soa.vu)
   if g.ety_on: g.ety[n.kids[0].id] = g.vars[v].ty + ""
   var r = synth_node(&g, "range", n.line)
@@ -17209,7 +17284,7 @@ fn each_as_range(var g: G, n: Node) -> Bool:
   ix.kids.push(lnode)
   ix.kids.push(cnode)
   var lt = synth_node(&g, "let", n.line)
-  lt.name = n.name + ""
+  lt.name = en + ""
   lt.kids.push(ix)
   var body = synth_node(&g, "block", n.kids[1].line)
   body.kids.push(lt)
@@ -17217,7 +17292,7 @@ fn each_as_range(var g: G, n: Node) -> Bool:
   r.kids.push(zero)
   r.kids.push(len)
   r.kids.push(body)
-  g.fn_lets[n.name] = copy_node(r.kids[2].kids[0].kids[0])
+  g.fn_lets[en] = copy_node(r.kids[2].kids[0].kids[0])
   # xs[$x] is always in range (0 <= $x < xs.len, and nothing in the body can resize xs), so it's
   # unchecked in every copy, also when the loop isn't versioned (a closure called in it)
   let ixid = r.kids[2].kids[0].kids[0].id
@@ -17230,7 +17305,7 @@ fn each_as_range(var g: G, n: Node) -> Bool:
   var pf = ""
   var chased: [Node] = []
   chase_calls(g, n.kids[1], &chased)
-  if g.loops.len == 0 and g.vdepth < VMAX_DEPTH and chased.len == 0: pf = each_prefetch(&g, n.kids[1], n.name, et)
+  if g.loops.len == 0 and g.vdepth < VMAX_DEPTH and chased.len == 0: pf = each_prefetch(&g, n.kids[1], en, et)
   if pf == "": s_range(&g, r)
   else:
     # two copies, chosen before the loop by whether a map is big: the one that fetches ahead, and
@@ -17292,7 +17367,7 @@ fn each_as_range(var g: G, n: Node) -> Bool:
     g.ipf_on = ipf_was
     close(&g)
   g.plain_idx.remove(ixid)
-  g.fn_lets.remove(n.name)
+  g.fn_lets.remove(en)
   return true
 
 # ---- independent chases, interleaved (chase_loop)
@@ -18344,7 +18419,7 @@ fn gpf_walk(g: G, e: Node, fld: Str, cnt: Str, lets: {Str: Node}, bad: {Str: Boo
   if e.k == "each" and e.kids.len == 2 and e.kids[0].k == "index":
     let s = gpf_site(g, e.kids[0], "", cnt, lets, bad, &p)
     if s < 0: gpf_walk(g, e.kids[0], "", cnt, lets, bad, d, &p)
-    elif p.kind[s] == 2 and p.zs[s] == "" and d.get(e.name, 0) == 1:
+    elif p.kind[s] == 2 and p.zs[s] == "" and e.name2 == "" and d.get(e.name, 0) == 1:
       # (an inner loop over the inner list, reading zs[w] for its elements w: those fetched too)
       let it = inner_of(inner_of(gpf_ty(g, e.kids[0].kids[0])))
       if it == "Int": gpf_inner(g, e.kids[1], e.name, bad, &p, s)
@@ -19071,7 +19146,10 @@ fn each_split(var g: G, n: Node) -> Bool:
   let pos = tmp(&g)
   emit(&g, "int64_t " + pos + " = 0;")
   let before = snapshot(g)
-  open(&g, "for (;;) {{")
+  # (for i, w in s.split(): i counts the pieces)
+  let pix = tmp(&g)
+  if n.name2 != "": open(&g, "for (int64_t " + pix + " = 0;; " + pix + "++) {{")
+  else: open(&g, "for (;;) {{")
   if root >= 0: g.vars[root].frozen.push(Frz("read", n.line))
   g.loops.push(Loop([], [], false))
   push_scope(&g, true)
@@ -19087,8 +19165,13 @@ fn each_split(var g: G, n: Node) -> Bool:
     else: emit(&g, "vu_str " + pc + "; if (!vu_split_view(&(" + rc + "), " + sep + ", &" + pos + ", &" + pc + ", {n.line})) break;")
     let pv = new_var(&g, "$", "Str", pc, "local", true, false, n.line)
     order_push(&g, pv)
-  let vc = var_cname(&g, n.name)
-  let vv = new_var(&g, n.name, et, vc, "ref", n.flag, true, n.line)
+  var en = n.name
+  if n.name2 != "":
+    en = n.name2
+    let iv = new_var(&g, n.name, "Int", pix, "loop", false, false, n.line)
+    declare(&g, iv)
+  let vc = var_cname(&g, en)
+  let vv = new_var(&g, en, et, vc, "ref", n.flag, true, n.line)
   declare(&g, vv)
   emit(&g, ct(g, et) + " *" + vc + " = &" + pc + ";")
   hc_decl(&g, vv)
@@ -19117,7 +19200,7 @@ const LIT_FUSE_MAX = 256
 # the first pass, as the list's were, so panics and effects keep their order.
 fn lit_fusable(var g: G, n: Node) -> Bool:
   let e = n.kids[0]
-  if e.k != "list" or n.name2 != "" or e.kids.len == 0 or e.kids.len > LIT_FUSE_MAX: return false
+  if e.k != "list" or e.kids.len == 0 or e.kids.len > LIT_FUSE_MAX: return false
   let t = probe_type(&g, e)
   if t == "" or tkind(g, t) != "list": return false
   let et = inner_of(t)
@@ -19156,7 +19239,7 @@ fn s_each(var g: G, n: Node) -> Bool:
   if g.lix.len > 0:
     let lr = lix_each(&g, n)
     if lr > 0: return lr == 2
-  if n.name2 == "" and split_call(&g, n.kids[0]): return each_split(&g, n)
+  if split_call(&g, n.kids[0]): return each_split(&g, n)
   if each_str_pf(&g, n): return false
   if n.kids[0].k == "slice":
     let st0 = probe_type(&g, n.kids[0].kids[0])
@@ -19169,9 +19252,11 @@ fn s_each(var g: G, n: Node) -> Bool:
   let t = r.ty
   let tk = tkind(g, t)
   if tk != "list" and tk != "map":
-    err(g, n.line, "'for " + n.name + " in ...' needs a list, a map or a range like 0..n, but this is " + tn(t))
-  if n.name2 != "" and tk != "map":
-    err(g, n.line, "'for " + n.name + ", " + n.name2 + " in ...' goes through a map's keys and values; this is " + tn(t))
+    var names = n.name
+    if n.name2 != "": names += ", " + n.name2
+    var hint = ""
+    if t == "Str": hint = " (a Str's bytes: for i in 0..s.len with s[i]; its characters: for c in s.chars())"
+    err(g, n.line, "'for " + names + " in ...' needs a list, a map or a range like 0..n, but this is " + tn(t) + hint)
   if tk == "map" and n.flag and n.name2 == "":
     err(g, n.line, "map keys can't be changed in a loop; to change the values write: for k, var v in m")
   let pushed = rep_enter(&g, n.line, "for " + n.name + " in ...")
@@ -19229,7 +19314,7 @@ fn s_each(var g: G, n: Node) -> Bool:
   else: et = inner_of(t)
   g.loops.push(Loop([], [], false))
   push_scope(&g, true)
-  if n.name2 != "":
+  if n.name2 != "" and is_map:
     let kc = var_cname(&g, n.name)
     let kv = new_var(&g, n.name, et, kc, "ref", false, true, n.line)
     declare(&g, kv)
@@ -19241,8 +19326,14 @@ fn s_each(var g: G, n: Node) -> Bool:
     declare(&g, vv)
     emit(&g, ct(g, val) + " *" + vc + " = &" + vref + ";")
   else:
-    let vc = var_cname(&g, n.name)
-    let vv = new_var(&g, n.name, et, vc, "ref", n.flag, true, n.line)
+    # (for i, x in xs: i is the loop's own counter)
+    var en = n.name
+    if n.name2 != "":
+      en = n.name2
+      let iv = new_var(&g, n.name, "Int", ix, "loop", false, false, n.line)
+      declare(&g, iv)
+    let vc = var_cname(&g, en)
+    let vv = new_var(&g, en, et, vc, "ref", n.flag, true, n.line)
     declare(&g, vv)
     if is_map: emit(&g, ct(g, et) + " *" + vc + " = &" + kref + ";")
     elif nlw != "":
@@ -19253,7 +19344,7 @@ fn s_each(var g: G, n: Node) -> Bool:
       emit(&g, ct(g, et) + " *" + vc + " = &" + lp + "->data[" + ix + "];")
       # (a big Str-key map's lookups and inserts of the elements: fetched ahead, each_str_prefetch)
       if et == "Str" and not n.flag and g.loops.len == 1 and not g.par_on:
-        let pm = each_str_prefetch(g, n.kids[1], n.name)
+        let pm = each_str_prefetch(g, n.kids[1], en)
         if pm != "":
           let mv = lookup(g, pm)
           emit(&g, "vu_mpfs_" + mg(g, g.vars[mv].ty) + "(&" + var_lv(g, mv) + ", " + lp + "->data, " + ix + " + VU_SPF_AHEAD, " + ln + ");")
@@ -20034,7 +20125,7 @@ fn lix_fn_shape(g: G, f: Node, name: Str) -> Str:
   if miss == "": return ""
   var lp = copy_node(b.kids[0])
   if lp.k == "each":
-    if lp.kids[0].k != "name": return ""
+    if lp.kids[0].k != "name" or lp.name2 != "": return ""
     lp = lix_each_range(lp, -1)
   let m = lix_range_match(lp)
   if not m.ok or m.list != info.params[li].name or not lix_is(m.x, info.params[xi].name): return ""
@@ -20746,7 +20837,8 @@ fn soa_pvars(var s: Soa, n: Node):
     if n.k == "let" and t == "" and n.kids.len > 0: t = s.ety.get(n.kids[0].id, "")
     for q in soa_mentions(s, t): s.pvars[n.name] = q + ""
   if n.k == "each" and n.kids.len > 0:
-    for q in soa_mentions(s, s.ety.get(n.kids[0].id, "")): s.pvars[n.name] = q + ""
+    let en = n.name2 if n.name2 != "" else n.name
+    for q in soa_mentions(s, s.ety.get(n.kids[0].id, "")): s.pvars[en] = q + ""
   for k in n.kids: soa_pvars(&s, k)
 
 fn soa_check(var s: Soa, n: Node, ctx: Str, up: Node):
@@ -20781,7 +20873,7 @@ fn soa_check(var s: Soa, n: Node, ctx: Str, up: Node):
       if gather and ctx == "field": soa_mark(&s, q)
   if n.k == "each":
     let q = soa_of(s, n.kids[0])
-    if q != "" and (n.flag or n.name2 != "" or not soa_simple(n.kids[0])): soa_mark(&s, q)
+    if q != "" and (n.flag or not soa_simple(n.kids[0])): soa_mark(&s, q)
   if n.k == "exprstmt" and n.kids[0].k == "call" and n.kids[0].kids[0].k == "field":
     # e.push(v), e.pop(), e.reserve(n), e.truncate(n) as statements: made per part
     let c = n.kids[0]
@@ -20964,7 +21056,7 @@ fn soa_loops(var s: Soa, n: Node, depth: Int):
     var pushes = false
     if n.k == "each":
       let q = soa_of(s, n.kids[0])
-      if q != "": s.xvars[n.name] = q
+      if q != "": s.xvars[(n.name2 if n.name2 != "" else n.name)] = q
     for k in n.kids: soa_touch(&s, k, &pushes)
     if not pushes:
       var w = 1
@@ -20994,7 +21086,7 @@ fn soa_touch(var s: Soa, n: Node, var pushes: Bool):
   if n.k == "return": return   # (runs once, not on every pass)
   if n.k == "each":
     let q = soa_of(s, n.kids[0])
-    if q != "": s.xvars[n.name] = q
+    if q != "": s.xvars[(n.name2 if n.name2 != "" else n.name)] = q
   if n.k == "field" and n.kids.len > 0 and n.kids[0].k == "index":
     let q = soa_of(s, n.kids[0].kids[0])
     if q != "" and soa_is_field(s, q, n.name):
@@ -21256,12 +21348,13 @@ fn soa_stmt(var s: Soa, st: Node, var out: [Node]):
         let rk = bits[1] + "." + bits[2]
         s.parsub.remove(rk)
       return
-  # for x in e: body
+  # for x in e: body (for i, x in e: i is the counter, x the element)
   if st.k == "each" and soa_of(s, st.kids[0]) != "":
     let p = soa_of(s, st.kids[0])
     let base = soa_expr(&s, st.kids[0], "")
     s.nt += 1
-    let iv = "soa__i{s.nt}"
+    let iv = st.name + "" if st.name2 != "" and st.name != "_" else "soa__i{s.nt}"
+    let en = st.name2 + "" if st.name2 != "" else st.name + ""
     var r = soa_node(&s, "range", ln)
     r.name = iv + ""
     var zero = soa_node(&s, "int", ln)
@@ -21273,21 +21366,21 @@ fn soa_stmt(var s: Soa, st: Node, var out: [Node]):
     lenf.kids.push(soa_field(&s, base, first, ln))
     r.kids.push(lenf)
     var body = soa_node(&s, "block", ln)
-    if soa_only_fields(s, st.kids[1], st.name, p, false):
+    if soa_only_fields(s, st.kids[1], en, p, false):
       # x used only as x.f: each read goes to its part (base.f[i]), so the loop reads only those
-      s.subp[st.name] = p + ""
-      s.subb[st.name] = copy_node(base)
-      s.subi[st.name] = iv + ""
+      s.subp[en] = p + ""
+      s.subb[en] = copy_node(base)
+      s.subi[en] = iv + ""
     else:
       var lt = soa_node(&s, "let", ln)
-      lt.name = st.name + ""
+      lt.name = en + ""
       let ivn = soa_name(&s, iv, ln)
       lt.kids.push(soa_gather(&s, p, base, ivn, ln, true))
       body.kids.push(lt)
     let inner = soa_expr(&s, st.kids[1], "")
     for k in inner.kids: body.kids.push(copy_node(k))
-    if st.name in s.subp:
-      s.subp.remove(st.name)
+    if en in s.subp:
+      s.subp.remove(en)
     r.kids.push(body)
     out.push(r)
     return
@@ -27920,6 +28013,9 @@ fn fr_lets(n: Node, var lets: {Str: Node}, var seen: {Str: Int}):
       seen[n.name] = seen.get(n.name, 0) + 1
       if n.k == "let" and not n.flag and n.kids.len == 1 and seen[n.name] == 1: lets[n.name] = copy_node(n.kids[0])
       elif n.name in lets: lets.remove(n.name)
+  if n.k == "each" and n.name2 != "":
+    seen[n.name2] = seen.get(n.name2, 0) + 1
+    if n.name2 in lets: lets.remove(n.name2)
   if n.k == "lambda" and n.kids.len > 0:
     for p in n.kids[0].kids:
       if p.name in lets: lets.remove(p.name)
@@ -28646,6 +28742,13 @@ fn fmt_tokens(line: Str, start: Int, var depth: Int) -> [FTok]:
       out.push(FTok("num", line[i..j], 0))
       i = j
       continue
+    if c == 'r' and raw_end(line, i) != -1:
+      # (a raw string, as written: r"...", r#"..."#)
+      var e = raw_end(line, i)
+      if e < 0: e = line.len
+      out.push(FTok("str", line[i..e], 0))
+      i = e
+      continue
     if is_name_start(c):
       var j = i
       while j < line.len and is_name_char(line[j]): j += 1
@@ -28767,10 +28870,12 @@ fn fmt_source(src: Str) -> Str:
           break
         k += 1
       if close >= 0:
-        let pre = fmt_tokens(line[0..ta], b0, &depth)
+        # (r""": raw, the r kept against its quotes)
+        let rw = 1 if ta > 0 and line[ta - 1] == 'r' and (ta == 1 or not is_name_char(line[ta - 2])) else 0
+        let pre = fmt_tokens(line[0..ta - rw], b0, &depth)
         var head = fmt_line(pre)
         if head != "" and not head.endswith("(") and not head.endswith("["): head += " "
-        out.push(lead + head + "\"\"\"")
+        out.push(lead + head + ("r" if rw == 1 else "") + "\"\"\"")
         let cl = lines[close].rstrip()
         var w = 0
         while w < cl.len and cl[w] == ' ': w += 1

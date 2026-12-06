@@ -1,0 +1,44 @@
+# attack: for i, x over a slice (i counts from 0, as Python's enumerate of xs[a:b]), an empty slice, slices of Str and struct lists, s.split(sep), s.split(), s.chars() and s.codes() taken piece by piece with continue (the count still steps), and for i, var w over split pieces
+# expect: output 0:12 1:13 2:14  | 0bo1cy2di | 5 | 0=x;2=yy;3=zzz; | 0one1two2three | 0h1é4o | 60602 | p0q1
+type Q:
+  k: Str
+  n: Int
+
+fn main():
+  var out: [Str] = []
+  let xs = [10, 11, 12, 13, 14, 15]
+  var a = ""
+  for i, x in xs[2..5]: a += "{i}:{x} "
+  for i, x in xs[3..3]: a += "never"
+  out.push(a)
+  let names = ["ann", "bo", "cy", "di"]
+  var b = ""
+  for i, nm in names[1..names.len]: b += "{i}{nm}"
+  out.push(b)
+  let qs = [Q("a", 1), Q("b", 2), Q("c", 3)]
+  var c = 0
+  for i, q in qs[0..2]: c += (i + 1) * q.n
+  out.push("{c}")
+  let line = "x,,yy,zzz"
+  var d = ""
+  for i, w in line.split(","):
+    if w == "": continue
+    d += "{i}={w};"
+  out.push(d)
+  var e = ""
+  for i, w in "  one two   three ".split(): e += "{i}{w}"
+  out.push(e)
+  var f = ""
+  for i, ch in "héllo".chars():
+    if ch == "l": continue
+    f += "{i}{ch}"
+  out.push(f)
+  var g = 0
+  for i, cp in "aé中".codes(): g += (i + 1) * cp
+  out.push("{g}")
+  var h = ""
+  for i, var w in "p q".split(" "):
+    w += "{i}"
+    h += w
+  out.push(h)
+  print(" | ".join(out))

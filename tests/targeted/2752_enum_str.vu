@@ -1,0 +1,5 @@
+# attack: for i, b in s over a Str: a Str isn't looped over directly (as for b in s), and the message says how to get its bytes or characters
+# expect: reject 5: error: 'for i, b in ...' needs a list, a map or a range like 0..n, but this is Str (a Str's bytes: for i in 0..s.len with s[i]; its characters: for c in s.chars())
+fn main():
+  let s = "abc"
+  for i, b in s: print("{i}")

@@ -445,6 +445,10 @@ fn triple_at(line: Str) -> Int:
   while i < line.len:
     let c = line[i]
     if c == '#': return -1
+    if c == 'r' and raw_end(line, i) != -1:
+      i = raw_end(line, i)
+      if i < 0: return -1
+      continue
     if c == '"':
       if i + 3 <= line.len and line[i..i + 3] == "\"\"\"": return i
       let e = scan_string(line, i)
@@ -533,9 +537,13 @@ fn expand_triple(ctx: Ctx, src: Str, base: Int) -> Str:
       if b < w: report(ctx, k + 1 + base, "this line of a \"\"\" string is indented less than its closing \"\"\" (which sets the indentation removed from every line)")
       content.push(t[w..t.len])
     var ok = true
-    let body = block_body("\n".join(content), &ok)
+    # (r""": raw, its text as written)
+    let raw = at > 0 and line[at - 1] == 'r' and (at == 1 or not is_name_char(line[at - 2]))
+    var body = ""
+    if raw: body = raw_plain("\n".join(content))
+    else: body = block_body("\n".join(content), &ok)
     if not ok: report(ctx, i + 1 + base, "an interpolation in a \"\"\" string must close on the line where it opens")
-    out.push(line[0..at] + "\"" + body + "\"" + cl[w + 3..cl.len])
+    out.push(line[0..at - (1 if raw else 0)] + "\"" + body + "\"" + cl[w + 3..cl.len])
     for k in i + 1..close + 1: out.push("")
     i = close + 1
   return "\n".join(out)
@@ -588,7 +596,12 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
       var kind = ""
       var end = pos
       let str_end = scan_string(line, pos) if c == '"' else 0
-      if c == ' ' or c == '\t':
+      let raw_e = raw_end(line, pos) if c == 'r' else -1
+      if raw_e == -2: report(ctx, ln, "this raw string isn't closed on its line: end it with \"" + line[pos + 1..find_byte(line, '"', pos)] + " (a raw string has no escapes: it ends at the first \" followed by as many # as follow its r, so r#\"...\"# holds a \"; text over several lines goes in an r\"\"\" string)")
+      if raw_e > 0:
+        kind = "raw"
+        end = raw_e
+      elif c == ' ' or c == '\t':
         end = pos
         while end < line.len and (line[end] == ' ' or line[end] == '\t'): end += 1
         kind = "ws"
@@ -658,9 +671,15 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
           kind = "op"
       if kind == "":
         report(ctx, ln, "unexpected character " + char_desc(line[pos..min(pos + utf8_len(c), line.len)]))
-      let text = line[pos..end]
+      var text = line[pos..end]
       pos = end
       if kind == "ws" or kind == "comment": continue
+      if kind == "raw":
+        # (the ordinary literal of the same text: raw_plain)
+        var h = 1
+        while text[h] == '#': h += 1
+        text = "\"" + raw_plain(text[h + 1..text.len - h]) + "\""
+        kind = "str"
       if kind == "name" and has_dunder(text): report(ctx, ln, "'" + text + "': names can't contain '__' (Vu uses it to name things from modules)")
       if kind == "name" and is_keyword(text): kind = "kw"
       # par is a keyword only before for (par for i in ...): elsewhere it's a name like any other
@@ -1900,7 +1919,7 @@ fn pm_cant(node: Node, outs: [Str]) -> Str:
   let body = node.kids[node.kids.len - 1]
   if isr and (node.flag or node.flag2): return "it steps with ..= or by"
   if not isr and node.flag: return "it is a for var loop"
-  if not isr and node.name2 != "": return "it goes through a map"
+  if not isr and node.name2 != "": return "it goes through a map, or a list with its indexes"
   if isr and not (pm_simple(node.kids[0]) and pm_simple(node.kids[1])): return "its range has a call or an index"
   if not isr and not pm_chain(node.kids[0]): return "it goes through a value that isn't a variable"
   let why = pm_bad(body)
@@ -3079,7 +3098,7 @@ fn parse_for(var p: Parser) -> Node:
   let name = expect_v(&p, "name", "", "")
   var name2 = ""
   if accept_op(&p, ","):
-    if mut: report(p.ctx, t.line, "a map's keys can't be changed in a loop; to change the values write: for k, var v in m")
+    if mut: report(p.ctx, t.line, "a map's keys and a list's indexes can't be changed in a loop; to change the values write: for k, var v in m (or for i, var x in xs)")
     if at_kw(p, "var"):
       skip(&p)
       mut = true
@@ -3435,6 +3454,47 @@ fn escape_char(c: Byte) -> Int:
   if c == '0': return 0
   return -1
 
+# ---- raw strings: r"C:\dir\{name}", r#"{"a": 1}"#, and r""" over several lines (expand_triple)
+# No escapes and no interpolation: the text is what's written. r"..." ends at the first ", and
+# r#"..."# at the first "# (as many # as opened it), so a raw string holds " with one #. The lexer
+# turns each into the ordinary string literal of the same text (raw_plain), so everything that takes a
+# literal (consts, match arms, SQL, extern names) takes a raw one.
+
+# A raw string at s[i]: one past its end; -1 if none starts there (r""" is the block form, not this);
+# -2 if one starts there but doesn't close on this line.
+fn raw_end(s: Str, i: Int) -> Int:
+  if s[i] != 'r' or (i > 0 and is_name_char(s[i - 1])): return -1
+  var j = i + 1
+  while j < s.len and s[j] == '#': j += 1
+  if j >= s.len or s[j] != '"': return -1
+  let h = j - i - 1
+  if h == 0 and j + 2 < s.len and s[j + 1] == '"' and s[j + 2] == '"': return -1
+  var k = j + 1
+  while k < s.len:
+    if s[k] == '"':
+      var m = 0
+      while m < h and k + 1 + m < s.len and s[k + 1 + m] == '#': m += 1
+      if m == h: return k + 1 + h
+    k += 1
+  return -2
+
+# Raw text as the body of an ordinary string literal of the same text.
+fn raw_plain(t: Str) -> Str:
+  var out: [Byte] = []
+  for i in 0..t.len:
+    let c = t[i]
+    if c == '\\' or c == '"':
+      out.push('\\')
+      out.push(c)
+    elif c == '\n':
+      out.push('\\')
+      out.push('n')
+    elif c == '{' or c == '}':
+      out.push(c)
+      out.push(c)
+    else: out.push(c)
+  return str(out)
+
 # Splits a string literal body into text pieces and {expression:spec} pieces (kids of n).
 # One past the closing quote of the string literal starting at s[i], or -1 if it isn't closed on this
 # line. An interpolation may contain strings of its own, as in Python 3.12: "{m["k"]}".
@@ -3463,6 +3523,9 @@ fn scan_interp(s: Str, from: Int) -> Int:
     if c == '"':
       j = scan_string(s, j)
       if j < 0: return -1
+      continue
+    if c == 'r' and raw_end(s, j) > 0:
+      j = raw_end(s, j)
       continue
     if c == '\'':
       j += 1

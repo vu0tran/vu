@@ -2732,8 +2732,11 @@ fn jz(g: G, n: Node, safe: Bool, var st: Jz):
       if at != "" and tkind(g, at) == "map":
         et = "Str"
         vt = map_val(at)
-      jz_taint(&st, n.name, et)
-      if n.name2 != "": jz_taint(&st, n.name2, vt)
+      # (for i, x in xs: x is the element; a map's key is a Str of its own)
+      if n.name2 != "" and at != "" and tkind(g, at) == "list": jz_taint(&st, n.name2, et)
+      else:
+        jz_taint(&st, n.name, et)
+        if n.name2 != "": jz_taint(&st, n.name2, vt)
     jz_kids(g, n, true, &st)
     return
   if k == "if":

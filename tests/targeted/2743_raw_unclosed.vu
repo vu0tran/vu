@@ -1,0 +1,5 @@
+# attack: a raw string with one # that ends at a quote without its #: not closed on its line, said with the closer it needs
+# expect: reject 4: error: this raw string isn't closed on its line: end it with "#
+fn main():
+  let s = r#"say "hi" and {go}"
+  print(s)

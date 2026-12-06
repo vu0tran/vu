@@ -1,0 +1,8 @@
+# attack: moving the element of for i, x in xs (a list of lists) out of the list it borrows from: refused as in for x in xs
+# expect: reject 7: error: can't move 'row'
+fn main():
+  let rows = [[1], [2, 3]]
+  var keep: [[Int]] = []
+  for i, row in rows:
+    if i == 1: keep.push(row)
+  print("{keep.len}")
