@@ -405,6 +405,11 @@ type G:
   field_rng: {Str: [Int]} = {} # "Type.field" -> [lo, hi]: every value an Int field ever holds (field_ranges, c5_build.vu)
   fn_lets: {Str: Node} = {}    # and its lets (declared once): name -> the value
   str_consts: {Str: Node} = {} # const NAME = "text": the literal it stands for, inlined where it's used
+  agg_consts: {Str: Str} = {}  # const NAME = [...] / {...} / Struct(...): its type (a read-only variable of kind const in each function that names it)
+  agg_nodes: {Str: Node} = {}  # (its expression, with the aggregate consts it names written out: what another const's expression gets)
+  agg_lines: {Str: Int} = {}   # (its line)
+  const_decls: [Str] = []      # their C globals
+  const_init: [Str] = []       # the C that builds the aggregate consts, once, before main runs (vu_consts_init)
   # vu check --checks: the checks left on every pass of each loop (rep_check, in c4_stmt.vu)
   rep_on: Bool = false
   rep_mute: Int = 0         # generating a copy that runs only as a fallback: not reported
@@ -1908,18 +1913,31 @@ fn declare(var g: G, v: Int):
   let name = g.vars[v].name
   if name != "_":
     let prev = lookup(g, name)
-    if prev >= 0: err(g, g.vars[v].line, "'" + name + "' is already defined on line {lnum(g.vars[prev].line)}; use a different name")
+    if prev >= 0 and g.vars[prev].kind != "const": err(g, g.vars[v].line, "'" + name + "' is already defined on line {lnum(g.vars[prev].line)}; use a different name")
     # A local may shadow a function, a constant or a built-in (let text = ..., let max = ...); types
     # and variants stay reserved, since a bare variant name is also a value.
     let tkey = g.prefix + name
     if tkey in g.structs or tkey in g.enums or tkey in g.variants or tkey in g.gtype_nodes: err(g, g.vars[v].line, "'" + name + "' is already defined at top level (line {lnum(g.top[tkey])})")
-  if g.index_on and name != "_" and g.vars[v].line >> 24 == 0 and not name.startswith("$"):
+  if g.index_on and name != "_" and g.vars[v].line >> 24 == 0 and not name.startswith("$") and g.vars[v].kind != "const":
     g.index.push(IndexEntry("var", name + "", "", "", lnum(g.vars[v].line), 0, tn(g.vars[v].ty), "", []))
   var key = name + ""
   if name == "_": key = g.vars[v].cname + ""
   let si = g.scopes.len - 1
   g.scopes[si].vars[key] = v
   g.scopes[si].order.push(v)
+
+# The aggregate consts a function's or closure's body names, as read-only variables of kind const (a
+# local may shadow one): C_NAME points at the value, built before main runs (agg_const).
+fn declare_consts(var g: G, body: Node):
+  if g.agg_consts.len == 0: return
+  var ns: {Str: Bool} = {}
+  collect_names(body, &ns)
+  var names: [Str] = []
+  for n, t in g.agg_consts:
+    if n in ns: names.push(n + "")
+  for n in names:
+    let v = new_var(&g, n, g.agg_consts[n] + "", "C_" + n, "const", false, true, g.agg_lines[n])
+    declare(&g, v)
 
 fn push_scope(var g: G, loop: Bool):
   g.scopes.push(Scope({}, [], loop, [], [], [], []))
@@ -2130,6 +2148,7 @@ fn write_check(var g: G, p: Place, line: Int, whole_ok: Bool):
     elif kind == "view": err(g, line, "'" + name + "' is a read-only view into another value (a `let` of a field or element); modify that value directly once this block ends")
     elif kind == "loop": err(g, line, "loop counter '" + name + "' can't be modified")
     elif kind == "capture": err(g, line, "'" + name + "' is captured by this closure, which can only read it; to change state, return the new value, or pass it to a function with a 'var' parameter")
+    elif kind == "const": err(g, line, "'" + name + "' is a const, which can't be changed (every function, on any thread, may be reading it); build a new value from it instead")
     else: err(g, line, "'" + name + "' can't be modified; declare it with 'var' instead of 'let'")
   let nf = g.vars[v].frozen.len
   if nf > 0:
@@ -2171,6 +2190,8 @@ fn move_place(var g: G, p: Place, line: Int) -> Str:
     err(g, line, "can't move '" + g.vars[v].name + "': it's a read-only view into another value (a `let` of a field or element); pass that value itself, or build a new one")
   if g.vars[v].kind == "param":
     err(g, line, "can't move '" + g.vars[v].name + "': this function only borrows it. Declare the parameter 'own " + g.vars[v].name + ": " + tn(g.vars[v].ty) + "' to take ownership, or return or store a new value instead")
+  if g.vars[v].kind == "const":
+    err(g, line, "can't move const '" + g.vars[v].name + "': it stays where it is, for every function to read. Pass it where it's only read, or build a new value from it")
   if g.vars[v].kind == "capture":
     err(g, line, "can't move '" + g.vars[v].name + "' out of this closure: it can be called again, so what it captured stays in it. Build a new value instead")
   if g.vars[v].kind != "local":

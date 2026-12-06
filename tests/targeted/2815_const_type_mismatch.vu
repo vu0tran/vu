@@ -1,0 +1,6 @@
+# attack: a const whose declared type does not match its value
+# expect: reject expected Str, found Int
+const WORDS: [Str] = ["a", 2]
+
+fn main():
+  print("{WORDS.len}")

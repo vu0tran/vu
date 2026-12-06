@@ -1,0 +1,6 @@
+# attack: a const holding closures (not plain data)
+# expect: reject must be built from constants
+const FNS = [fn(x: Int) => x + 1]
+
+fn main():
+  print("{FNS.len}")

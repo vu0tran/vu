@@ -2105,7 +2105,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   var caps: [Int] = []
   for nm in sorted(names):
     let ov = lookup(g, nm)
-    if ov >= 0: caps.push(ov)
+    if ov >= 0 and g.vars[ov].kind != "const": caps.push(ov)
   # generate the body as a function of its own
   var s_lines: [Str] = []
   swap(&s_lines, &g.lines)
@@ -2136,6 +2136,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   let s_ffi = g.ffi_ck
   g.ffi_ck = 0
   push_scope(&g, false)
+  declare_consts(&g, e.kids[1])
   for i in 0..caps.len:
     let cname = g.vars[caps[i]].name + ""
     let cty = g.vars[caps[i]].ty + ""

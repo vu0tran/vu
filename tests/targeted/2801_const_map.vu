@@ -1,0 +1,22 @@
+# attack: map consts (Str and Int keys, list values, a value from another const) read from functions: lookup, in, .get, .len, iteration in insertion order
+# expect: output 1 3 true false -1 4 if=1,else=2,while=3,for=4 9 two 3 x
+const LIMIT = 3
+const KW = {"if": 1, "else": 2, "while": LIMIT, "for": LIMIT + 1}
+const NAMES = {1: "one", 2: "two", 10: "ten"}
+const GROUPS: {Str: [Int]} = {"odd": [1, 3, 5], "even": [2, 4]}
+
+fn code(word: Str) -> Int:
+  return KW.get(word, -1)
+
+fn listing() -> Str:
+  var out = ""
+  for k, v in KW:
+    if out != "": out += ","
+    out += "{k}={v}"
+  return out
+
+fn main():
+  var odd = 0
+  for x in GROUPS["odd"]: odd += x
+  let ks = "x"
+  print("{KW["if"]} {code("while")} {"else" in KW} {"case" in KW} {code("case")} {KW.len} {listing()} {odd} {NAMES[2]} {NAMES.len} {ks}")

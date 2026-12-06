@@ -1,0 +1,25 @@
+# attack: list, map and nested consts read without passing them from a par loop's threads and from tasks on other threads
+# expect: output par 15657 tasks 1231
+const PRIMES = [2, 3, 5, 7, 11, 13]
+const NAMES: [Str] = ["zero", "one", "two"]
+const KW = {"a": 1, "b": 2, "c": 3}
+const TABLE = [[1, 2], [3, 4, 5]]
+
+fn worker(id: Int, own out: Chan[Int]):
+  var s = 0
+  for p in PRIMES: s += p * id
+  s += KW["b"] + TABLE[1][2] + NAMES[id % 3].len
+  out.send(s)
+
+fn main():
+  let n = 1000
+  var res = [0] * n
+  par for i in 0..n:
+    res[i] = PRIMES[i % PRIMES.len] + KW["c"] + TABLE[i % 2].len + NAMES[i % 3].len
+  var t = 0
+  for r in res: t += r
+  let ch: Chan[Int] = chan(8)
+  for i in 0..8: spawn worker(i, ch)
+  var u = 0
+  for i in 0..8: u += ch.recv() else 0
+  print("par {t} tasks {u}")
