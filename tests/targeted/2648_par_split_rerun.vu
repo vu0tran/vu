@@ -1,0 +1,28 @@
+# attack: one par loop run 40 times, cheap passes for 9 runs (its threads' batches grow large) then a run where a few passes are heavy: the batch carried over from the cheap runs shrinks and the heavy run's results are still each pass's own
+# expect: output 156617414
+fn spin(k: Int, seed: Int) -> Int:
+  var x = seed
+  for _ in 0..k:
+    x = (x *% 6364136223846793005 +% 1442695040888963407) >>> 1
+  return x
+
+fn hsh(xs: [Int]) -> Int:
+  var h = 0
+  for v in xs: h = (h * 31 + v % 1000003) % 1000000007
+  return h
+
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for v in xs: s += v
+  return s
+
+fn step(var acc: [Int], r: Int):
+  let heavy = r % 10 == 9
+  par for i in 0..acc.len:
+    if not heavy or i % 97 == 5:
+      acc[i] = (acc[i] + spin(3000 if heavy else 1, i + r)) % 1000003
+
+fn main():
+  var acc = [0] * 2000
+  for r in 0..40: step(&acc, r)
+  print("{hsh(acc)}")

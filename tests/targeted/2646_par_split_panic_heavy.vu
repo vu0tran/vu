@@ -1,0 +1,26 @@
+# attack: the heaviest pass of a par loop (its chunk split while it runs) fails an index check at its end: the program stops with that panic, exit 101, whatever the thieves are running
+# expect: panic index 150 out of bounds
+fn spin(k: Int, seed: Int) -> Int:
+  var x = seed
+  for _ in 0..k:
+    x = (x *% 6364136223846793005 +% 1442695040888963407) >>> 1
+  return x
+
+fn hsh(xs: [Int]) -> Int:
+  var h = 0
+  for v in xs: h = (h * 31 + v % 1000003) % 1000000007
+  return h
+
+fn total(xs: [Int]) -> Int:
+  var s = 0
+  for v in xs: s += v
+  return s
+
+fn main():
+  let n = 300
+  let small = [1, 2, 3]
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = spin(200000 if i == 150 else 50, i)
+    if i == 150: out[i] = small[i]
+  print("{hsh(out)}")
