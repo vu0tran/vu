@@ -108,6 +108,10 @@ type Pk:
   flf: [Int] = []        # per file: which of its lazy files it is (an imported package's), or -1
   etn: {Int: Int} = {}  # an embedded field's identifier -> the type name it names (use[] has the field)
   lkey: Str = ""         # load_pkg's key (an imported package's): which variant it is, for answers shared by the workers
+  # (the target's: vet.walk_pkg's preorder, each node's place in it (or -1) and its subtree's size, for vet.sub)
+  wnodes: [Int] = []
+  wpos: [Int] = []
+  wsize: [Int] = []
 
 type Prog:
   pk: [Pk]

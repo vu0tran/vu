@@ -1564,7 +1564,7 @@ fn stdversion(var g: tc.Prog, fs: Fs, var v: vet.V, p: pkg.Pkg, roots: [Int]):
     let flang = "go1.{fmin}"
     var where = "module"
     if flang != pkgver: where = "file"
-    let fnodes = vet.preorder(g.pk[pi].t, [r])
+    let fnodes = vet.sub(g, pi, r)
     for n in fnodes:
       if g.pk[pi].t.k[n] != ast.N_IDENT: continue
       let o0 = uses(g, pi, n)

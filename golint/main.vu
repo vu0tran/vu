@@ -189,6 +189,7 @@ fn lint_one(fs: Fs, sp: Spec, var g: tc.Prog, var kw: {Str: Int}, gover: Int, c:
     for fi in 0..g.pk[pi].roots.len:
       if not p.gen[fi]: roots2.push(g.pk[pi].roots[fi])
     w = vet.walk_pkg(g.pk[pi].t, roots2)
+    vet.keep_walk(&g, pi, w)
     have_w = true
     if want_vet:
       vet.run(&g, fs, pi, p, &issues, gover, &w)

@@ -1078,7 +1078,7 @@ fn analyze(var g: tc.Prog, fs: Fs, var e: E, f: F, typ: Int, body: Int):
       if f.cblk[ci] in reach: sa4017(&g, fs, &e, f.calls[ci])
 
 fn first_assign(g: tc.Prog, pi: Int, body: Int, o: Int) -> Int:
-  for n in vet.preorder(g.pk[pi].t, [body]):
+  for n in vet.sub(g, pi, body):
     if g.pk[pi].t.k[n] != ast.N_ASSIGN: continue
     for x in its(g, pi, g.pk[pi].t.a[n]):
       if kk(g, pi, x) == ast.N_IDENT and obj(g, pi, x) == o: return n
@@ -1137,7 +1137,7 @@ fn pure_body(var g: tc.Prog, fs: Fs, var e: E, o: Int) -> Bool:
   let lo = g.pk[pi].t.pos[d]
   let hi = g.pk[pi].t.end[d]
   let file = g.pk[pi].t.file[d]
-  let nodes = vet.preorder(g.pk[pi].t, [body])
+  let nodes = vet.sub(g, pi, body)
   var skip: {Int: Bool} = {}
   var work = false
   for n in nodes:
@@ -1203,14 +1203,14 @@ fn run(var g: tc.Prog, fs: Fs, pi: Int, roots: [Int], tests: [Bool]) -> [Rep]:
       let k = kk(g, pi, d)
       if k == ast.N_FUNCDECL and fd(g, pi, d) > 0: fns.push(d)
       elif k == ast.N_GENDECL:
-        for n in vet.preorder(g.pk[pi].t, [d]):
+        for n in vet.sub(g, pi, d):
           if g.pk[pi].t.k[n] == ast.N_FUNCLIT: lits.push(n)
   for d in fns: func_body(&g, fs, &e, d, fa(g, pi, d), fc(g, pi, d), fd(g, pi, d), true)
   # package-level closures (the outermost ones: the rest are built inside them)
   var done: {Int: Bool} = {}
   for n in lits:
     if n in done: continue
-    for m in vet.preorder(g.pk[pi].t, [n]):
+    for m in vet.sub(g, pi, n):
       if g.pk[pi].t.k[m] == ast.N_FUNCLIT: done[m] = true
     func_body(&g, fs, &e, n, -1, fa(g, pi, n), fb(g, pi, n), true)
   swap(&e.std_noret, &g.ssa_noret)

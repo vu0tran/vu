@@ -235,7 +235,7 @@ fn el_type(var g: tc.Prog, fs: Fs, t: Int, depth: Int) -> [Int]:
 
 fn invariant(g: tc.Prog, pi: Int, ko: Int, vo: Int, n: Int) -> Bool:
   if sc.may_side_effect(g, pi, n): return false
-  for x in vet.preorder(g.pk[pi].t, [n]):
+  for x in vet.sub(g, pi, n):
     if sc.k(g, pi, x) == ast.N_IDENT:
       let o = sc.obj_of(g, pi, x)
       if o >= 0 and (o == ko or o == vo): return false
@@ -582,7 +582,7 @@ fn s1032(var g: tc.Prog, fs: Fs, var c: sc.C, p: pkg.Pkg, funcs: [Int]):
     if body <= 0: continue
     var mine: [Int] = []
     var permissible = false
-    for x in vet.preorder(g.pk[pi].t, [body]):
+    for x in vet.sub(g, pi, body):
       if sc.k(g, pi, x) != ast.N_CALL: continue
       if not sc.callee_is(&g, fs, &c, x, "sort.Sort"): continue
       let h = sort_helper(&g, pi, x)
@@ -873,7 +873,7 @@ fn st1019(var g: tc.Prog, var c: sc.C, p: pkg.Pkg):
 # ---- QF1005: math.Pow(x, small constant)
 
 fn has_funclit(g: tc.Prog, pi: Int, n: Int) -> Bool:
-  for x in vet.preorder(g.pk[pi].t, [n]):
+  for x in vet.sub(g, pi, n):
     let kk = sc.k(g, pi, x)
     if kk == ast.N_FUNCLIT or kk == ast.N_FUNCTYPE: return true
   return false

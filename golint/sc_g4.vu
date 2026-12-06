@@ -1350,7 +1350,7 @@ fn sa5000(var g: tc.Prog, fs: Fs, var c: sc.C, var x: X):
 # ---- SA5005: a finalizer that closes over its object
 
 fn refers_in(g: tc.Prog, pi: Int, n: Int, o: Int) -> Bool:
-  for m in vet.preorder(g.pk[pi].t, [n]):
+  for m in vet.sub(g, pi, n):
     if nk(g, pi, m) == ast.N_IDENT and sc.obj_of(g, pi, m) == o: return true
   return false
 

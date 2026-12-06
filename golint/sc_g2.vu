@@ -673,7 +673,7 @@ fn node_reach(g: tc.Prog, cx: Cx, v: Eng, n0: Int) -> Bool:
   var n = n0
   var depth = 0
   while n > 0 and depth < 20:
-    for m in vet.preorder(g.pk[pi].t, [n]):
+    for m in vet.sub(g, pi, n):
       if kk(g, pi, m) != ast.N_IDENT: continue
       let i = v.nodeop.get(m, -1)
       if i >= 0 and v.opb[i] >= 0: return v.opb[i] in v.reach
