@@ -1,0 +1,34 @@
+# attack: str([...]) of Bytes given to an own parameter, returned, stored in a struct and a list, made in a closure, in each pass of a par loop and of a map the optimizer runs on the pool
+# expect: output ab|cd|ef|gh|ij|26|11095
+type Pair:
+  a: Str
+  n: Int
+
+fn keep(own s: Str) -> Str:
+  return s + ""
+
+fn two(x: Byte, y: Byte) -> Str:
+  return str([x, y])
+
+fn tag(i: Int) -> Str:
+  var h = 0
+  for k in 0..i: h += k % 7
+  return str([byte(97 + h % 26)])
+
+fn main():
+  let p = Pair(str(['e', 'f']), 1)
+  var l: [Str] = []
+  l.push(str(['g', 'h']))
+  let mk = fn(b: Byte) => str([b, b + 1])
+  let n = 26
+  var outs: [Str] = []
+  for i in 0..n: outs.push("")
+  par for i in 0..n:
+    outs[i] = str([byte(97 + i)])
+  var tags: [Str] = []
+  for i in 0..100: tags.push(tag(i) + str(['!']))
+  var tot = 0
+  for t in tags: tot += int(t[0]) + t.len
+  var joined = ""
+  for o in outs: joined += o
+  print(keep(str(['a', 'b'])) + "|" + two('c', 'd') + "|" + p.a + "|" + l[0] + "|" + mk('i') + "|{joined.len}|{tot}")

@@ -29,6 +29,8 @@ type Parser:
   ctx: Ctx
   toks: [Tok]
   i, nid, depth: Int
+  # (no parallel forms of loops: vu check and debug builds, where every loop runs as written, g.pm_off)
+  plain: Bool = false
 
 # ============================================================================ errors
 
@@ -237,19 +239,7 @@ fn contains(s: Str, sub: Str) -> Bool:
   return false
 
 fn replace_all(s: Str, old: Str, new_text: Str) -> Str:
-  var out = ""
-  var i = 0
-  var start = 0
-  while i + old.len <= s.len:
-    if s[i] == old[0] and s[i..i + old.len] == old:
-      out += s[start..i]
-      out += new_text
-      i += old.len
-      start = i
-    else:
-      i += 1
-  out += s[start..s.len]
-  return out
+  return s.replace(old, new_text)
 
 # (the built-in: it measures the whole first and copies each piece once, where appending grew the
 # buffer step by step; join was 17% of the front end's time on vlint, whose C is 86 MB)
@@ -299,16 +289,20 @@ fn py_repr(s: Str) -> Str:
 fn cstr(text: Str) -> Str:
   var out = "\""
   out.reserve(text.len + 2)
+  var run = 0   # (the start of the printable characters not yet added: added as one slice)
   for i in 0..text.len:
     let c = text[i]
+    if c >= ' ' and c <= '~' and c != '\\' and c != '"': continue
+    if run < i: out += text[run..i]
+    run = i + 1
     if c == '\\': out += "\\\\"
     elif c == '"': out += "\\\""
     elif c == '\n': out += "\\n"
     elif c == '\t': out += "\\t"
-    elif c >= ' ' and c <= '~': out += str([c])
     else:
       let n = int(c)
       out += "\\" + str([byte(48 + n / 64), byte(48 + n / 8 % 8), byte(48 + n % 8)])
+  if run < text.len: out += text[run..text.len]
   out += "\""
   return out
 
@@ -330,7 +324,7 @@ fn has_int(xs: [Int], x: Int) -> Bool:
 # ============================================================================ lexer
 
 fn is_keyword(s: Str) -> Bool:
-  return s == "fn" or s == "type" or s == "let" or s == "var" or s == "const" or s == "if" or s == "elif" or s == "else" or s == "while" or s == "for" or s == "in" or s == "by" or s == "return" or s == "break" or s == "continue" or s == "and" or s == "or" or s == "not" or s == "true" or s == "false" or s == "nil" or s == "match" or s == "fail" or s == "throws"
+  return s in ["fn", "type", "let", "var", "const", "if", "elif", "else", "while", "for", "in", "by", "return", "break", "continue", "and", "or", "not", "true", "false", "nil", "match", "fail", "throws"]
 
 fn is_digit(c: Byte) -> Bool:
   return c >= '0' and c <= '9'
@@ -412,7 +406,10 @@ fn op_mark(name: Str) -> Int:
 fn has_dunder(s: Str) -> Bool:
   var i = 0
   while i < s.len and s[i] == '_': i += 1
-  return find_sub(s, "__", i) >= 0
+  while i + 1 < s.len:
+    if s[i] == '_' and s[i + 1] == '_': return true
+    i += 1
+  return false
 
 fn find_last(s: Str, sub: Str) -> Int:
   var i = s.len - sub.len
@@ -543,6 +540,23 @@ fn expand_triple(ctx: Ctx, src: Str, base: Int) -> Str:
     i = close + 1
   return "\n".join(out)
 
+# the byte at i, or a space (in no operator) past the end
+fn byte_or_space(s: Str, i: Int) -> Byte:
+  return s[i] if i < s.len else ' '
+
+# the length of the operator at pos (the longest that matches), or 0
+fn op_len(line: Str, pos: Int) -> Int:
+  let c = line[pos]
+  let c1 = byte_or_space(line, pos + 1)
+  let c2 = byte_or_space(line, pos + 2)
+  if c == '>' and c1 == '>' and c2 == '>': return 4 if byte_or_space(line, pos + 3) == '=' else 3
+  if c == '.' and c1 == '.' and c2 == '=': return 3
+  if (c == '+' or c == '-' or c == '*') and c1 == '%': return 3 if c2 == '=' else 2
+  if c1 == '=' and (c == '=' or c == '!' or c == '<' or c == '>' or c == '+' or c == '-' or c == '*' or c == '/' or c == '%' or c == '|' or c == '&' or c == '^'): return 2
+  if (c == '.' and c1 == '.') or (c == '-' and c1 == '>') or (c == '=' and c1 == '>') or (c == '<' and c1 == '<') or (c == '>' and c1 == '>'): return 2
+  if find_byte("-+*/%<>=()[]{{}},:.?&|^", c, 0) >= 0: return 1
+  return 0
+
 fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
   var toks: [Tok] = []
   var indents = [0]
@@ -573,6 +587,7 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
       let c = line[pos]
       var kind = ""
       var end = pos
+      let str_end = scan_string(line, pos) if c == '"' else 0
       if c == ' ' or c == '\t':
         end = pos
         while end < line.len and (line[end] == ' ' or line[end] == '\t'): end += 1
@@ -605,9 +620,9 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
         end = pos
         while end < line.len and is_name_char(line[end]): end += 1
         kind = "name"
-      elif c == '"' and scan_string(line, pos) > 0:
+      elif c == '"' and str_end > 0:
         kind = "str"
-        end = scan_string(line, pos)
+        end = str_end
       elif c == '"':
         # (not closed even letting interpolations hold strings: the plain rule reports what's wrong)
         var j = pos + 1
@@ -637,23 +652,9 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
           kind = "char"
           end = j + 1
       if kind == "":
-        let four = line[pos..min(pos + 4, line.len)]
-        let three = line[pos..min(pos + 3, line.len)]
-        let two = line[pos..min(pos + 2, line.len)]
-        if four == ">>>=":
-          end = pos + 4
-          kind = "op"
-        elif three == "..=" or three == ">>>" or three == "+%=" or three == "-%=" or three == "*%=":
-          end = pos + 3
-          kind = "op"
-        elif two == "+%" or two == "-%" or two == "*%":
-          end = pos + 2
-          kind = "op"
-        elif two == ".." or two == "->" or two == "=>" or two == "<<" or two == ">>" or two == "==" or two == "!=" or two == "<=" or two == ">=" or two == "+=" or two == "-=" or two == "*=" or two == "/=" or two == "%=" or two == "|=" or two == "&=" or two == "^=":
-          end = pos + 2
-          kind = "op"
-        elif find_byte("-+*/%<>=()[]{{}},:.?&|^", c, 0) >= 0:
-          end = pos + 1
+        let n = op_len(line, pos)
+        if n > 0:
+          end = pos + n
           kind = "op"
       if kind == "":
         report(ctx, ln, "unexpected character " + char_desc(line[pos..min(pos + utf8_len(c), line.len)]))
@@ -1222,6 +1223,7 @@ fn parse_stmt(var p: Parser) -> Node:
     return w
   if t.k == "kw" and t.v == "for":
     let fl = parse_for(&p)
+    if p.plain: return fl
     let pw = parmap_wrap(&p, fl)
     return par_wrap(&p, pw)
   if t.k == "kw" and t.v == "match": return parse_match(&p)

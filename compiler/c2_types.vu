@@ -178,6 +178,8 @@ type G:
   ap_notes: {Int: Str} = {}     # vu check --checks: whether the unordered loop on a line runs on threads, and why not
   bits_ok: {Int: Bool} = {}   # var xs = [b] * n whose name the rest of its block only indexes (bits_scan)
   nl_on: Bool = true
+  pads: [Str] = []      # emit's indents, by depth
+  c_off: Bool = false   # vu check: the C is thrown away, so emit leaves out indents and #line lines
   fj_on: Bool = false   # recursive calls on a tree's two links may run at once (fj_find; optimized builds)
   fj_first: {Int: Str} = {}    # the first statement of a fork-join site (fj_find) -> "C type of the node pointer|trampoline"
   fj_main: Bool = false   # making a function in build's own pass (fj_find looks only then)
@@ -1838,13 +1840,22 @@ fn field_type(g: G, bt: Str, name: Str, line: Int) -> Str:
 
 # ============================================================================ output
 
-fn emit(var g: G, line: Str):
-  var pad = ""
-  for i in 0..g.ind: pad += "    "
+fn emit(var g: G, own line: Str):
+  # (vu check throws the C away: only the lines themselves, which some expressions are built from)
+  if g.c_off:
+    g.lines.push(line)
+    return
+  # (the indent of each depth made once: g.pads[d] is 4 * d spaces)
+  while g.pads.len <= g.ind:
+    let d = g.pads.len
+    var pad = ""
+    for i in 0..d: pad += "    "
+    g.pads.push(pad)
   # Every C line gets the Vu line it came from, so gdb, sanitizers and the C compiler point at the
   # Vu source exactly, even for statements that turn into several lines of C.
-  if g.src_line > 0: g.lines.push(pad + "#line {lnum(g.src_line)} " + g.cpaths[g.src_line >> 24])
-  g.lines.push(pad + line)
+  if g.src_line > 0: g.lines.push(g.pads[g.ind] + "#line {lnum(g.src_line)} " + g.cpaths[g.src_line >> 24])
+  if g.ind == 0: g.lines.push(line)
+  else: g.lines.push(g.pads[g.ind] + line)
 
 fn open(var g: G, line: Str):
   emit(&g, line)

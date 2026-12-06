@@ -421,5 +421,18 @@ for mode in 0 1 2; do
 done
 check "run: exit and eprint in a loop on the pool (map, sum, search) take effect as in order" $pe_ok "$pe_why"
 
+# check, run and build --debug parse loops without the parallel forms the optimizer would choose from
+# (every loop runs as written there): the same output as an optimized build that runs them on the
+# pool, and the same error from a loop's body as build gives
+out=$($VU run cli/par_loops.vu 2>&1); want=$($VU run --release cli/par_loops.vu 2>&1)
+[ "$out" = "$want" ] && [ "$out" = "13333 812164 812165 10002199696 999949 8 20000 n0! 10002199696" ]; check "run: loops a release build runs on the pool (map, filter, elements, sum, max, search, for var) give its output" $? "out=[$out] release=[$want]"
+for k in 1 2 3; do
+  case $k in 1) pat='s/ys.push(work(x))/ys.push(work("x"))/' ;; 2) pat='s/zs\[i\] = work(i) + 1/zs[i] = work(i) + "1"/' ;; 3) pat='s/w = work(w)/w = label(w)/' ;; esac
+  sed "$pat" cli/par_loops.vu > "$work/pbad$k.vu"
+  out=$($VU check "$work/pbad$k.vu" 2>&1); rc=$?
+  want=$($VU build "$work/pbad$k.vu" -o "$work/x" 2>&1)
+  [ $rc -eq 1 ] && [ -n "$out" ] && [ "$out" = "$want" ]; check "check: an error in a loop with a parallel form ($k) is build's" $? "rc=$rc out=[$out] build=[$want]"
+done
+
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]

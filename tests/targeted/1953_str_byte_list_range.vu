@@ -1,0 +1,4 @@
+# attack: str([...]) of Byte literals out of range is still refused
+# expect: reject 256 does not fit in a Byte
+fn main():
+  print(str(['a', 256]))
