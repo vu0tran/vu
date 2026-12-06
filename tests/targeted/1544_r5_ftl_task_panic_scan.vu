@@ -17,8 +17,9 @@ fn churn(id: Int, own out: Chan[Int]):
     t += xs.len + slow(i) * (i % 50)
   out.send(t)
 
-fn bad(own go: Chan[Int]):
+fn bad(own go: Chan[Int], own ack: Chan[Int]):
   let k = go.recv() else return
+  ack.send(1)
   for i in 0..20:
     let s = "row-{i}-" + "q"
     var xs: [Int] = []
@@ -34,9 +35,11 @@ fn main() throws:
   for id in 0..10:
     spawn churn(id, out)
   let go: Chan[Int] = chan(1)
-  spawn bad(go)
+  let ack: Chan[Int] = chan(1)
+  spawn bad(go, ack)
   go.send(6)
+  let started = ack.recv()?
   var s = 0
   for id in 0..10:
     s += out.recv()?
-  print("{s}")
+  print("{s + started}")
