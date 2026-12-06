@@ -1285,7 +1285,9 @@ fn agg_const(var g: G, it: Node, cty: Str):
       g.const_decls.push("VU_G " + ec + " const VCd_" + name + "[{elems.len}] VU_GI({{" + join(elems, ", ") + "}});")
       g.const_decls.push("VU_G " + tc + " VC_" + name + " VU_GI({{(" + ec + " *)VCd_" + name + ", {elems.len}, 0}});")
   else:
-    g.const_decls.push("VU_G " + tc + " VC_" + name + ";")
+    # (used: a const that only other consts' values name is written here and never read, and gcc
+    # drops such a static along with the only pointer to what it holds, a leak to LeakSanitizer)
+    g.const_decls.push("#ifdef VU_PART\nVU_G " + tc + " VC_" + name + ";\n#else\nVU_G __attribute__((used)) " + tc + " VC_" + name + ";\n#endif")
     g.const_init.push("    {{")
     for l in lines: g.const_init.push("    " + l)
     g.const_init.push("        VC_" + name + " = " + c.code + ";")

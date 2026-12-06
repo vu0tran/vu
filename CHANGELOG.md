@@ -9267,6 +9267,8 @@ Not checked: the full gate (not run for this batch); Linux and arm64; LeakSaniti
 ASan doesn't support detect_leaks, so try.sh's leak check and run_modules.py, which fails 40 module cases
 here (two checked by hand: the abort is ASan's "detect_leaks is not supported"), couldn't run it; the globals keep what they hold reachable, which is
 why LSan shouldn't report them, but that's reasoned, not run).
+
+CI on Linux found a leak in test 2803 that macOS's sanitizer can't see (it has no leak checker). A const built at start-up and named only by other consts' values (`BIG` there) is written and never read. In a one-file build its global is `static`, so gcc drops it, along with the only pointer to its list. Such globals are now marked `used`. gcc-14 at -O1 keeps `VC_BIG` with the change and dropped it before.
 ## Tuples and multiple return values (branch worktree-agent-abfd03c909291033a)
 
 `fn f() -> (Int, Str)` used to be rejected, and a function that returned two things needed a
