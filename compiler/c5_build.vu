@@ -3852,6 +3852,7 @@ fn without_ext(path: Str) -> Str:
 # Where the first byte of an invalid UTF-8 sequence is, or -1. The same rules as Python's strict
 # decoder (Unicode table 3-7): no overlong forms, no surrogates, nothing above U+10FFFF.
 fn utf8_error(s: Str) -> Int:
+  if s.is_utf8(): return -1
   var i = 0
   while i < s.len:
     let b = s[i]

@@ -1867,8 +1867,18 @@ static int64_t vu_char_count(const vu_str *s) {
     }
     return n;
 }
+/* (ASCII 8 bytes at a time, as vu_char_count reads it) */
 static bool vu_is_utf8(const vu_str *s) {
     for (int64_t i = 0; i < s->len;) {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        if (i + 8 <= s->len) {
+            uint64_t w;
+            memcpy(&w, s->data + i, 8);
+            uint64_t m = w & 0x8080808080808080ULL;
+            if (!m) { i += 8; continue; }
+            i += __builtin_ctzll(m) >> 3;
+        }
+#endif
         size_t k = vu_utf8_len(s->data + i, (size_t)(s->len - i));
         if (!k) return false;
         i += (int64_t)k;

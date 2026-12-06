@@ -239,19 +239,7 @@ fn contains(s: Str, sub: Str) -> Bool:
   return false
 
 fn replace_all(s: Str, old: Str, new_text: Str) -> Str:
-  var out = ""
-  var i = 0
-  var start = 0
-  while i + old.len <= s.len:
-    if s[i] == old[0] and s[i..i + old.len] == old:
-      out += s[start..i]
-      out += new_text
-      i += old.len
-      start = i
-    else:
-      i += 1
-  out += s[start..s.len]
-  return out
+  return s.replace(old, new_text)
 
 # (the built-in: it measures the whole first and copies each piece once, where appending grew the
 # buffer step by step; join was 17% of the front end's time on vlint, whose C is 86 MB)

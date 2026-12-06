@@ -1,0 +1,44 @@
+# attack: s.is_utf8() skips ASCII 8 bytes at a time: a bad or cut-off sequence (overlong, surrogate, past U+10FFFF, a lone continuation) at every offset in and across a word, after a good one, before and after zero bytes, at the very end, and the empty string
+# expect: output 126 126 126 0 0 0 0 0 0 0 0 126 true true
+fn ok(bs: [Byte]) -> Int:
+  return 1 if str(bs).is_utf8() else 0
+
+fn run(p: Int, sq: [Byte], times: Int, q: Int) -> [Byte]:
+  var bs: [Byte] = []
+  for i in 0..p: bs.push('a')
+  for t in 0..times:
+    for b in sq: bs.push(b)
+  for i in 0..q: bs.push('b')
+  return bs
+
+fn main():
+  let seqs: [[Byte]] = [[0xC3, 0xA9], [0xE2, 0x82, 0xAC], [0xF0, 0x9F, 0x98, 0x80], [0x80], [0xC3], [0xE0, 0x80, 0x80], [0xED, 0xA0, 0x80], [0xF4, 0x90, 0x80, 0x80], [0xFF], [0xC0, 0xAF], [0xE2, 0x82]]
+  var out = ""
+  for sq in seqs:
+    var c = 0
+    for p in 0..21:
+      for q in [0, 3, 9]:
+        c += ok(run(p, sq, 1, q)) + ok(run(p, sq, 2, q))
+    out += "{c} "
+  var m = 0
+  for p in 0..21:
+    for r in 0..18:
+      var bs: [Byte] = []
+      for i in 0..p: bs.push('a')
+      bs.push(0xE2)
+      bs.push(0x82)
+      bs.push(0xAC)
+      for i in 0..r: bs.push(0)
+      if r % 3 == 1:
+        bs.push(0xE2)
+        bs.push(0x82)
+      elif r % 3 == 2:
+        bs.push(0xF0)
+        bs.push(0x9F)
+        bs.push(0x98)
+      for i in 0..p % 5: bs.push('a')
+      m += ok(bs)
+  var long: [Byte] = []
+  for i in 0..40: long.push('a')
+  let e: [Byte] = []
+  print(out + "{m} {str(e).is_utf8()} {str(long).is_utf8()}")
