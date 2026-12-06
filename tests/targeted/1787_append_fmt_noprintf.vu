@@ -1,0 +1,13 @@
+# attack: interpolation appended with += (Bool, hex with width and zeros, fixed with width, shortest Float, scientific, padded Int, negative numbers, nan and infinities) written without printf: the same text as Python's format
+# expect: output [0|0.00|     0.000|00000000.0|0.000000e+00|0.000e+00][-0|-0.00|    -0.000|-0000000.0|-0.000000e+00|-0.000e+00][1.5|1.50|     1.500|00000001.5|1.500000e+00|1.500e+00][-2.25|-2.25|    -2.250|-0000002.2|-2.250000e+00|-2.250e+00][1e+21|1000000000000000000000.00|1000000000000000000000.000|1000000000000000000000.0|1.000000e+21|1.000e+21][1e-07|0.00|     0.000|00000000.0|1.000000e-07|1.000e-07][123456.789|123456.79|123456.789|00123456.8|1.234568e+05|1.235e+05][0.30000000000000004|0.30|     0.300|00000000.3|3.000000e-01|3.000e-01]<0|00000000|     0|000000|0><ffffffffffffffff|ffffffffffffffff|    -1|-00001|-1><ff|000000ff|   255|000255|255><fffffffffffff000|fffffffffffff000| -4096|-04096|-4096><7fffffffffffffff|7fffffffffffffff|9223372036854775807|9223372036854775807|9223372036854775807>truefalse  true(inf|-inf|nan|inf)
+fn main():
+  var s = ""
+  let xs = [0.0, -0.0, 1.5, -2.25, 1e21, 1e-7, 123456.789, 0.1 + 0.2]
+  for x in xs: s += "[{x}|{x:.2}|{x:10.3}|{x:010.1}|{x:e}|{x:.3e}]"
+  let ns = [0, -1, 255, -4096, 9223372036854775807]
+  for n in ns: s += "<{n:x}|{n:08x}|{n:6}|{n:06}|{n}>"
+  let b = 3 > 2
+  s += "{b}{not b}{b:6}"
+  let inf = 1e308 * 10.0
+  s += "({inf}|{-inf}|{inf - inf}|{inf:.2})"
+  print(s)

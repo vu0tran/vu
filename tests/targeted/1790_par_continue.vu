@@ -1,0 +1,59 @@
+# attack: loops with continue made parallel (a map, a filter, a sum, writes at the counter, a search) and ranges ending at min(), max(), abs() and an index: the same lists, sums and first hits, in order, as on one thread
+# expect: output 199800 819665298 120001 753878824 10799816 1199962 251627 509723501
+fn work(x: Int) -> Int:
+  var h = x
+  for k in 0..20: h = (h * 31 + k) % 1000003
+  return h
+
+fn main():
+  let n = 300000
+  var xs: [Int] = []
+  for i in 0..n: xs.push(i * 7 % 1000)
+  let lim = [n - 5, 17]
+  # a map with continue
+  var out: [Int] = []
+  for x in xs:
+    if x % 3 == 0: continue
+    out.push(work(x))
+  # a filter with continue in a nested if, the range ending at min()
+  var odd: [Int] = []
+  for i in 0..min(n, lim[0]):
+    let w = work(i)
+    if w % 2 == 0:
+      if i % 5 == 0: continue
+      odd.push(i)
+  # a sum with continue, the range at an index
+  var s = 0
+  for i in 0..lim[0]:
+    if i % 4 == 1: continue
+    s += work(i) % 97
+  # writes at the counter with continue
+  var ys: [Int] = []
+  for i in 0..n: ys.push(-1)
+  for i in 0..max(n - 10, 0):
+    if i % 6 == 0: continue
+    ys[i] = work(i) % 11
+  # a search with continue before the hit
+  var at = -1
+  for i in 0..abs(0 - n):
+    if i % 2 == 0: continue
+    if work(i) == 999999 or (i > 250001 and work(i) % 1000 == 7):
+      at = i
+      break
+  # an inner loop's continue inside a parallel map
+  var inner: [Int] = []
+  for i in 0..n / 10:
+    var c = 0
+    for k in 0..10:
+      if k == i % 10: continue
+      c += work(i + k) % 3
+    inner.push(c)
+  var ysum = 0
+  for y in ys: ysum += y
+  var o = 0
+  for x in out: o = (o * 7 + x) % 1000000007
+  var d = 0
+  for x in odd: d = (d * 7 + x) % 1000000007
+  var q = 0
+  for x in inner: q = (q * 3 + x) % 1000000007
+  print("{out.len} {o} {odd.len} {d} {s} {ysum} {at} {q}")

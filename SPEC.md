@@ -1367,10 +1367,10 @@ body, which must:
 
 - change only variables it declares, and its sums (no `last = i`, `xs[i] = v`, `log.push(x)`,
   `t.add(1)` on a `var` receiver from outside, or `&x` of an outside variable to a `var` parameter);
-- call only built-ins without effects (not `print`, `write`, `eprint`, `exit`, `args`, `arg`,
+- call only built-ins without effects, `eprint` and `exit` (not `print`, `write`, `args`, `arg`,
   `random_bytes`, `chan`, `share`, `memo`, `shared_map`) and functions `vu check --pure` finds pure,
-  pure but may panic, or deterministic but writing a `var` parameter (it's handed one of the body's
-  own), never one that can reach `exit` or `eprint`; not a function value;
+  pure but may panic, `exit` or `eprint`, or deterministic but writing a `var` parameter (it's handed
+  one of the body's own); not a function value;
 - name no handle (`Fs`, `Os`, `Net`, `Chan`, a `SharedMap`, ...) and not write a `Shared` (`.unique`).
 
 Otherwise the chunks run in order on the loop's thread. They do too inside a `par for` (its threads
@@ -1387,10 +1387,16 @@ loops", has the measurements). A panic in a chunk on the pool is caught on its t
 waits for the chunks before the first one that failed (not for later ones, which a loop in order
 never reaches, so a later pass that would run forever doesn't hold it up) and runs that one again on
 its own thread, where it panics with the message and backtrace the loop in order gives. A pass whose
-recursion overflows a pool thread's stack (256 MB, as `main`'s) is handled the same way. Not
+recursion overflows a pool thread's stack (256 MB, as `main`'s) is handled the same way, and so is
+an `exit` or an `eprint` reached in a chunk on the pool: the chunk stops there, before the message
+is written, and runs again in order on the loop's thread, where it takes effect. So the first exit
+in order wins, an earlier pass's panic comes before a later pass's exit, and messages to stderr
+come in order. A chunk that only wrote a message then finishes, and the chunks after it run in order
+on the loop's thread (a loop that warns on many passes runs about as in order). Not
 handled: a pass that overflows the stack of the loop's own thread, while it runs a chunk on the pool,
 reports the stack overflow even when an earlier pass would have panicked; and what a failed chunk
-had allocated isn't freed (the program is stopping).
+had allocated isn't freed (the program is stopping; after a chunk stopped by `eprint` it goes on,
+and it then ends without the leak check).
 
 ### Parallel maps and filters
 
@@ -1407,12 +1413,13 @@ for r in rows:
   else: bad.push(r.id)
 ```
 
-The loop is `for i in a..b` (`a` and `b` names, numbers, fields and `+ - *` of those) or
-`for x in xs` over a list (`xs` a variable or fields of one; not `for var`). Its outputs are lists
+The loop is `for i in a..b` or `for x in xs` over a list (not `for var`). A range end or a list that
+isn't a name, a number or fields of one is computed once before the loop, as the loop computes it
+anyway (one with a `?` or an `else` in it keeps the loop in order). Its outputs are lists
 from outside that it pushes onto in statements (`out.push(v)`) and names nowhere else; its body
 follows the rules for an unordered loop on threads (above: it changes only its own variables, calls
-only pure functions and built-ins without effects, names no handle) and has no `break`, `continue`,
-`return`, `?`, `fail` or closure, and no pure call computed once for the loop (as for an unordered
+only pure functions and built-ins without effects, names no handle) and has no `break`,
+`return`, `?`, `fail` or closure (a `continue` is fine), and no pure call computed once for the loop (as for an unordered
 loop, above). And a pass must do some work: call a function or a method (other
 than its pushes and `min`, `max`, `abs`, `float`, `int`, `byte`, `ord`, `chr`, `sqrt`, `fma`), hold a
 loop, or build a string (an interpolation, or `+` with a literal). A pass of a few operations
@@ -1427,14 +1434,16 @@ run in order onto the outputs. Either way each output gets the same elements in 
 panic stops the program with the first failing pass's message, as an unordered loop's chunks do,
 and the same limits apply (a stack overflow of the loop's own thread while the pool runs, what a
 failed chunk allocated). `vu check --checks` says which loops run on threads and, for a loop that
-pushes onto a list from outside but stays in order, why. Not in this version: a loop whose
-outputs are fields (`s.items.push(x)`), `for i in a..=b` and `by`, a range end with a call or an index, and loops in a
+pushes onto a list from outside but stays in order, why. A debug build (`--debug`, `vu run` without
+`--release`) keeps every such loop as written, as it does the loops of the next section and
+parallel recursion: its C compiles faster. Not in this version: a loop whose
+outputs are fields (`s.items.push(x)`), `for i in a..=b` and `by`, and loops in a
 program whose lists of structs are kept as a list per field, where that rewrite changes the loop.
 
 ### Parallel loops by themselves
 
-Four more kinds of plain loop run on the pool by themselves, with the result, and any panic, exactly
-as in order:
+Four more kinds of plain loop run on the pool by themselves, with the result, and any panic, `exit`
+or `eprint` (handled as a panic, above), exactly as in order:
 
 ```
 for i in 0..n: out[i] = f(i)          # writes elements at its counter

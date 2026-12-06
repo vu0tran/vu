@@ -1,0 +1,87 @@
+# attack: rows of a list of lists read in a loop with their checks hoisted: rows changed inside the loop (assigned, pushed to, through for var, through &), the row index changed, rows by a name minus a literal, Str rows, consts
+# expect: output 4950 9900 9900 1 47 2 4000 2130 69 10 4950 15
+const R = 2
+
+fn grow(var r: [Int]):
+  r.push(100)
+
+fn main():
+  var b: [[Int]] = []
+  for i in 0..5:
+    var row: [Int] = []
+    for j in 0..100: row.push(j * (i + 1))
+    b.push(row)
+  var out: [Int] = []
+  # plain row by an unchanged name
+  var k = 0
+  var s = 0
+  for j in 0..100: s += b[k][j]
+  out.push(s)
+  # row k + 1 and k - 1 (k = 1)
+  k = 1
+  s = 0
+  for j in 0..100: s += b[k + 1][j] - b[k - 1][j] - b[k][j] + b[k][j]
+  out.push(s)
+  # a const row
+  s = 0
+  for j in 0..100: s += b[R][j] * 2 - b[R][j]
+  out.push(s * 2 / 3)
+  # the row replaced by a shorter one inside the loop: must stop at its new end
+  var c = 0
+  for j in 0..100:
+    if j == 1: b[k] = [7]
+    if j < b[k].len: c += 1
+  out.push(c)
+  # the row grown inside the loop through a method
+  var cnt = 0
+  for j in 0..3:
+    b[3].push(j)
+    cnt = b[3].len
+  out.push(cnt - 56)
+  # the index changed in the loop
+  var t = 0
+  k = 0
+  for j in 0..4:
+    t += b[k][j]
+    if j == 1: k = 2
+  out.push(t / 6)
+  # for var over the rows inside an outer loop
+  var u = 0
+  for j in 0..2:
+    for var r in b: r.push(1000)
+    u += b[4][b[4].len - 1] * (j + 1)
+  out.push(u + 1000)
+  # through & to a function
+  var w = 0
+  for j in 0..3:
+    grow(&b[0])
+    w += b[0][100 + j]
+  out.push(w + 30)
+  # Str rows
+  let names = ["alpha", "bravo", "charlie"]
+  var bytes = 0
+  let q = 2
+  for j in 0..names[q].len: bytes += int(names[q][j]) - 97
+  out.push(bytes + 20)
+  # an empty loop with the row index out of range: no access, no panic
+  k = 99
+  var e = 10
+  for j in 0..0: e += b[k][j]
+  out.push(e)
+  # a while loop over a row
+  k = 0
+  var i = 0
+  var ws = 0
+  while i < 100:
+    ws += b[k][i]
+    i += 1
+  out.push(ws)
+  # an invariant plain index
+  let xs = [1, 2, 3, 4, 5]
+  var m = 0
+  let p = 4
+  for j in 0..3: m += xs[p]
+  out.push(m)
+  var o = ""
+  for x in out: o += "{x} "
+  print(o.strip())

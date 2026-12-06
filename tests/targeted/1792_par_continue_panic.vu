@@ -1,0 +1,17 @@
+# attack: a parallel filter with continue whose late pass stops the program: the first failing pass in order, after the continue skipped earlier bad ones
+# expect: panic index 250013 out of bounds for a list of length 250013
+fn work(x: Int) -> Int:
+  var h = x
+  for k in 0..30: h = (h * 31 + k) % 1000003
+  return h
+
+fn main():
+  let n = 300000
+  var xs: [Int] = []
+  for i in 0..250013: xs.push(i)
+  var out: [Int] = []
+  for i in 0..n:
+    if i > 250013 and i % 2 == 0: continue
+    if work(i) % 5 == 9: continue
+    out.push(xs[i] + work(i))
+  print("{out.len}")

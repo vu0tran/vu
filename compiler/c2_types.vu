@@ -154,6 +154,7 @@ type Bw:
 type G:
   ctx: Ctx
   unord_lanes: Bool = false   # proving ranges for the lane copies of an unordered loop (unordered_loop in c1_front.vu)
+  ap_exits: {Str: Bool} = {}   # autopar: functions that can reach exit or eprint (not forked: fj_find)
   ap_fns: {Str: Str} = {}      # autopar (c4_stmt.vu): why each function can't run in a parallel unordered loop ("" when it can)
   ap_varself: {Str: Bool} = {}  # functions and Type.method whose first parameter is var
   ap_methods: {Str: [Str]} = {} # method name -> every Type.method of that name
@@ -2065,11 +2066,11 @@ fn str_copies(g: G, p: Place) -> Bool:
 fn move_place(var g: G, p: Place, line: Int) -> Str:
   let v = p.root
   if p.ty == "Str" and (not p.is_name or g.vars[v].kind != "local" or g.vars[v].frozen.len > 0):
-    return "vu_str_dup(&" + p.code + ")"
+    return "vu_str_copy(&" + p.code + ")"
   # A Str variable is moved only where that's its last use (in the block that declared it, not mentioned
   # again there or elsewhere in this statement); anywhere else it's copied, so using it again is fine.
   if p.ty == "Str" and not str_last_use(g, v):
-    return "vu_str_dup(&" + p.code + ")"
+    return "vu_str_copy(&" + p.code + ")"
   if not p.is_name and p.ro:
     err(g, line, "can't move a " + tn(p.ty) + " out of a Shared value: it stays shared. Pass it where it's only read, or build a new value")
   if not p.is_name:

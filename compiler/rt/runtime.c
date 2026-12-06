@@ -291,6 +291,19 @@ static void vu_oflush(void) {
     VU_OUNLOCK();
 }
 static void vu_oflush_atexit(void) { vu_oflush(); }
+/* In a chunk of a parallel loop (vu_ap_jmp set), exit and eprint jump out as a panic does: the chunk
+   is run again, in order, on the loop's own thread, where they take effect as the loop in order
+   would (a later pass never shows its message first, and an earlier pass's panic comes first). */
+static inline void vu_ap_effect(void) {
+#if defined(VU_PAR) && !defined(_OPENMP)
+    if (vu_ap_jmp) { sigjmp_buf *j = vu_ap_jmp; vu_ap_jmp = NULL; siglongjmp(*j, 1); }
+#endif
+}
+/* (a chunk jumped out of lost what it had allocated: the program then ends without the leak check,
+   vu_exit101) */
+static void vu_lost_end(int rc) {
+    if (__atomic_load_n(&vu_ap_lost, __ATOMIC_RELAXED)) { vu_oflush(); fflush(NULL); _exit(rc & 255); }
+}
 /* n bytes, then (nl) a newline, in one piece */
 static void vu_out(const void *p, size_t n, bool nl) {
     if (!vu_ocap) {
@@ -3836,12 +3849,12 @@ static void vu_prof_start(void) {
     setitimer(ITIMER_PROF, &it, NULL);
 }
 #endif
-static void *vu_main_thread(void *arg) { (void)arg; vu_ftl_fill(); vu_thread_guard(); vu_main_rc = vu_main_fn(); vu_report_lock(); vu_oflush(); exit(vu_main_rc); }
+static void *vu_main_thread(void *arg) { (void)arg; vu_ftl_fill(); vu_thread_guard(); vu_main_rc = vu_main_fn(); vu_report_lock(); vu_oflush(); vu_lost_end(vu_main_rc); exit(vu_main_rc); }
 #if defined(VU_ONE_THREAD) && defined(__linux__)
 #include <ucontext.h>
 #include <sys/mman.h>
 VU_G ucontext_t vu_uc_main, vu_uc_vu;   /* (the start's context and main's, see vu_start) */
-static void vu_main_on_stack(void) { vu_main_rc = vu_main_fn(); vu_report_lock(); vu_oflush(); exit(vu_main_rc); }
+static void vu_main_on_stack(void) { vu_main_rc = vu_main_fn(); vu_report_lock(); vu_oflush(); vu_lost_end(vu_main_rc); exit(vu_main_rc); }
 #endif
 static void vu_seed_init(void);
 static void vu_guard_init(void *top);
@@ -3903,6 +3916,7 @@ static int vu_start(int argc, char **argv, int (*fn)(void), const char *const *f
     }
 #endif
     int rc = fn();   /* no thread available: run on the normal stack */
+    vu_lost_end(rc);
     vu_report_lock();
     return rc;
 }
@@ -4182,8 +4196,9 @@ static vu_str vu_str_from_c(const char *p) {
 }
 /* exit() takes the report lock too: if a par worker panics at the same moment, one of them wins, and
    the output and the exit code agree. */
-__attribute__((noreturn)) static void vu_exit(int64_t code) { vu_report_lock(); vu_oflush(); exit((int)(code & 255)); }
+__attribute__((noreturn)) static void vu_exit(int64_t code) { vu_ap_effect(); vu_report_lock(); vu_oflush(); vu_lost_end((int)code); exit((int)(code & 255)); }
 static void vu_eprint(const uint8_t *p, int64_t n) {
+    vu_ap_effect();
     vu_oflush();
     flockfile(stderr);
     if (n) fwrite_unlocked(p, 1, (size_t)n, stderr);

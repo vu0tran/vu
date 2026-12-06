@@ -1,0 +1,19 @@
+# attack: a parallel map whose range ends at an index past the list's end: the same panic, at the range, before any pass runs
+# expect: panic index 3 out of bounds for a list of length 2
+fn work(x: Int) -> Int:
+  var h = x
+  for k in 0..20: h = (h * 31 + k) % 1000003
+  return h
+
+fn main():
+  let ends = [100000, 200000]
+  var out: [Int] = []
+  for i in 0..ends[1]:
+    if i % 3 == 0: continue
+    out.push(work(i))
+  print("{out.len}")
+  var more: [Int] = []
+  for i in ends[0]..ends[3]:
+    print("never")
+    more.push(work(i))
+  print("{more.len}")

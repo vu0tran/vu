@@ -121,6 +121,12 @@ finds `existing` in the table its kind belongs to, then:
   per-statement instantiation budget or an alias's display name can differ between runs (one
   package measured from 43% to 52% with the same build). Measure with `VTSC_SHARD_STATIC=1
   VLINT_VTSC_CACHE=0`: identical output run to run.
+- A lint worker reuses one tree for its files (`ast.clear_nodes` between them). Every table in
+  `Ast` keyed by node or by file and position must be emptied there: `mod_start`, `deprec`, the
+  decorator tables were not, and a file read what the worker's file before had left, so jsdoc
+  diagnostics came and went with which worker took which file (`vlint probes` gave up to 6
+  outputs in 8 runs; one thread, or a fresh tree a file, gave one). Check with ten runs of
+  `vlint vtests probes | sort | md5`.
 - Warm runs: three caches. `--cache` (`.vlintcache`, lcache) is the plain lint's; the vtsc file
   cache (`$XDG_CACHE_HOME/vlint/vtsc-files`, one JSON a program, `tsprog.check_conf`) keeps each
   program's results, checked by the stat of every path its check read or looked for; the tsconfig

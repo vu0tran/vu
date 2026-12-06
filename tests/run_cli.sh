@@ -117,6 +117,13 @@ out=$($VU check --checks "$work/soa.vu" 2>&1); rc=$?
 [ $rc -eq 0 ] && echo "$out" | grep -q "soa.vu:1: \[P\] lists: a list per field" && ! echo "$out" | grep -q "\[Q\]"
 check "check --checks: names the structs whose lists are a list per field (not one whose loop reads every field)" $? "rc=$rc out=[$out]"
 
+# a list's own push is a built-in, whatever functions named push the program has (one that can exit
+# would keep the loop serial)
+printf 'fn push(var xs: [Int], v: Int):\n  if v < 0: exit(3)\n  xs.push(v)\nfn main():\n  let xs = ["a", "b", "c"]\n  var out: [Str] = []\n  for x in xs: out.push(x + "!")\n  var ys: [Int] = []\n  push(&ys, 1)\n  print("{out.len} {ys.len}")\n' > "$work/pushn.vu"
+out=$($VU check --checks "$work/pushn.vu" 2>&1); rc=$?
+[ $rc -eq 0 ] && echo "$out" | grep -q "a map or filter" && ! echo "$out" | grep -q "calls push"
+check "check --checks: a list's push in a loop is the built-in, not the program's function push" $? "rc=$rc out=[$out]"
+
 # --checks says which loops fetch their map lookups ahead (each_prefetch, c4_stmt.vu): the targeted
 # tests' loops that only look keys up, and none of those that change the map
 out=$($VU check --checks targeted/1082_prefetch_order.vu 2>&1); rc=$?
@@ -195,11 +202,12 @@ out=$($VU check --checks targeted/1465_spare_method_own.vu 2>&1); rc=$?
 [ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'reuses the buffer of the pass before')" -eq 1 ] && echo "$out" | grep -q "'ys' (line 33) reuses the buffer"
 check "check --checks: names the values that reuse the buffer of the pass before (none that may be kept)" $? "rc=$rc out=[$out]"
 # --checks says which unordered loops run their chunks on threads (autopar, c4_stmt.vu) and why the
-# others don't: 1184's eight loops with effects, none on threads; 1185's four that can, the one in a
+# others don't: 1184's seven loops with effects, none on threads, and its eprint loop on threads (a chunk
+# that reaches eprint runs again in order: vu_ap_effect); 1185's four that can, the one in a
 # par loop's rows that can't, and the one nested in a parallel loop's body that can only where that runs in order
 out=$($VU check --checks targeted/1184_autopar_effects_in_order.vu 2>&1); rc=$?
 out2=$($VU check --checks targeted/1185_autopar_nesting.vu 2>&1)
-[ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'runs in order on one thread: it ')" -eq 8 ] && ! echo "$out" | grep -q "run on threads" \
+[ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'runs in order on one thread: it ')" -eq 7 ] && [ "$(echo "$out" | grep -c "run on threads")" -eq 1 ] \
   && [ "$(echo "$out2" | grep -c 'its chunks run on threads')" -eq 4 ] && [ "$(echo "$out2" | grep -c 'unordered for: ')" -eq 5 ] \
   && echo "$out2" | grep -q "1185_autopar_nesting.vu:6: unordered for" && echo "$out2" | grep -q "runs in order on one thread: inside a par loop" \
   && echo "$out2" | grep -q "in order on one thread inside the chunks of a loop that runs on threads"
@@ -354,6 +362,64 @@ check "check: loop versioning costs at most 3 times the front end of the same lo
 printf 'fn clamp(x: Int) -> Int:\n  if x > 1000: exit(3)\n  if x < 0:\n    eprint("warning: negative")\n    return 0\n  var s = 0\n  for i in 0..x: s += 1\n  return s\n\nfn main():\n  let v = 0 - 5\n  var t = 0\n  for i in 0..3: t += clamp(v) + clamp(7)\n  print("{t}")\n' > "$work/warn.vu"
 out=$($VU run "$work/warn.vu" 2>&1 >/dev/null | grep -c 'warning: negative')
 [ "$out" = 3 ]; check "run: a pure-looking call that may warn and go on is made on every pass" $? "warnings: $out"
+
+# exit and eprint in a loop the pool runs (a map, a sum, a search): a chunk that reaches one jumps out
+# as a panic does and runs again in order on the loop's thread (vu_ap_effect), so the first pass's
+# exit in order wins, an earlier pass's panic beats a later exit, and warnings come in order
+cat > "$work/pexit.vu" <<'VU'
+fn work(x: Int) -> Int:
+  var h = x
+  for i in 0..200:
+    h = (h *% 6364136223846793005 +% 1442695040888963407) ^ (h >>> 29)
+  return h & 1023
+
+fn check(xs: [Int], x: Int, a: Int, b: Int, pb: Bool) -> Int:
+  if x == a:
+    eprint("first {x}")
+    exit(7)
+  if x == b:
+    if pb: return xs[x + 300000]
+    eprint("second {x}")
+    exit(5)
+  if x % 40000 == 39999: eprint("warn {x}")
+  return work(x)
+
+fn find_big(xs: [Int], a: Int, b: Int, pb: Bool) -> Int:
+  for x in xs:
+    if check(xs, x, a, b, pb) == 5000: return x
+  return -1
+
+fn main():
+  let mode = arg(1, 0)
+  let a = arg(2, -1)
+  let b = arg(3, -1)
+  let pb = arg(4, 0) == 1
+  var xs: [Int] = []
+  for i in 0..200000: xs.push(i)
+  print("start")
+  if mode == 0:
+    var out: [Int] = []
+    for x in xs: out.push(check(xs, x, a, b, pb))
+    print("{out.len}")
+  elif mode == 1:
+    var t = 0
+    for x in xs: t += check(xs, x, a, b, pb)
+    print("{t}")
+  else: print("{find_big(xs, a, b, pb)}")
+VU
+$VU build "$work/pexit.vu" -o "$work/pexit" >/dev/null 2>&1
+pe_ok=0; pe_why=""
+for mode in 0 1 2; do
+  for i in 1 2 3; do
+    out=$("$work/pexit" $mode 150007 180001 2>"$work/pe.err"); rc=$?
+    [ $rc -eq 7 ] && [ "$out" = "start" ] && [ "$(tr '\n' ' ' < "$work/pe.err")" = "warn 39999 warn 79999 warn 119999 first 150007 " ] || { pe_ok=1; pe_why="mode $mode exit-order: rc=$rc out=[$out] err=[$(head -c 300 "$work/pe.err")]"; }
+    out=$("$work/pexit" $mode 100003 150007 1 2>"$work/pe.err"); rc=$?
+    [ $rc -eq 7 ] && grep -q "^first 100003$" "$work/pe.err" && ! grep -q panic "$work/pe.err" || { pe_ok=1; pe_why="mode $mode exit-before-panic: rc=$rc err=[$(head -c 300 "$work/pe.err")]"; }
+    out=$("$work/pexit" $mode 150007 100003 1 2>"$work/pe.err"); rc=$?
+    [ $rc -eq 101 ] && grep -q "panic: index 400003" "$work/pe.err" && ! grep -q "^first" "$work/pe.err" || { pe_ok=1; pe_why="mode $mode panic-before-exit: rc=$rc err=[$(head -c 300 "$work/pe.err")]"; }
+  done
+done
+check "run: exit and eprint in a loop on the pool (map, sum, search) take effect as in order" $pe_ok "$pe_why"
 
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]

@@ -1,0 +1,31 @@
+# attack: m[k] = m.get(k, d) + amount with one lookup when the amount is any expression without effects: amounts reading the key's list, products, Float maps, Str keys from list elements and fields, and amounts with effects or ? kept as two lookups
+# expect: output 6 8 5 2 21 2 11
+type Row:
+  name: Str
+  n: Int
+
+fn bump(var c: Int) -> Int:
+  c += 1
+  return c
+
+fn val(s: Str) -> Int throws:
+  if s == "": fail "empty"
+  return s.len
+
+fn main() throws:
+  var m: {Str: Int} = {}
+  let f = ["a", "b", "a", "c"]
+  for i in 0..f.len: m[f[i]] = m.get(f[i], 0) + f[i].len * (i + 2)
+  var fm: {Int: Float} = {}
+  for i in 0..6: fm[i % 2] = fm.get(i % 2, 0.5) + float(i) * 0.5
+  let rows = [Row("x", 1), Row("y", 2), Row("x", 3)]
+  var rm: {Str: Int} = {}
+  for r in rows: rm[r.name] = rm.get(r.name, 0) + r.n * 1
+  var calls = 0
+  var em: {Str: Int} = {}
+  for w in f: em[w] = em.get(w, 10) + bump(&calls) * 0
+  var tm: {Str: Int} = {}
+  for w in f:
+    let v = val(w)?
+    tm[w] = tm.get(w, 0) + v
+  print("{m["a"]} {m["b"] + m["c"]} {fm[1]} {rm.len} {rm["x"] * 5 + 1} {tm["a"]} {em["a"] + calls - 3}")

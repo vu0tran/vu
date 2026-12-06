@@ -1,0 +1,12 @@
+# attack: a hoisted row read whose row is too short: the loop runs its checked copy and stops at the same pass, after what it printed
+# expect: panic index 3 out of bounds for a list of length 3
+fn main():
+  var b: [[Int]] = [[1, 2, 3, 4, 5], [6, 7, 8], [9, 10, 11, 12, 13]]
+  var k = 2
+  var s = 0
+  for j in 0..5: s += b[k][j] + b[k - 2][j]
+  print("{s}")
+  k = 1
+  for j in 0..5:
+    s += b[k][j]
+    print("{s}")

@@ -1039,7 +1039,7 @@ fn g_field(var g: G, e: Node) -> CT:
     let ft = field_type(g, t, e.name, e.line)
     if k == "struct": g.fread[t + "." + e.name] = true
     if not b.p.ok and not is_copy(g, t) and ft == "Str":
-      rc = "vu_str_dup(&(" + b.code + ")." + cf(e.name) + ")"
+      rc = "vu_str_copy(&(" + b.code + ")." + cf(e.name) + ")"
     else:
       if not b.p.ok and not is_copy(g, t) and not is_copy(g, ft):
         err(g, e.line, "can't take field '" + e.name + "' out of a temporary " + tn(t) + "; store it in a variable first")
@@ -1068,7 +1068,7 @@ fn g_index(var g: G, e: Node) -> CT:
     let val = map_val(t)
     if not b.p.ok and val == "Str":
       let kb = key_begin(&g, e.kids[1], key)
-      let inner = bw_end(&g, e.kids[1], kb, "vu_str_dup(" + mfn(g, "mget", t, e.kids[1]) + "&" + b.code + ", " + key_ptr(g, kb, key) + ", {e.line}))", "Str")
+      let inner = bw_end(&g, e.kids[1], kb, "vu_str_copy(" + mfn(g, "mget", t, e.kids[1]) + "&" + b.code + ", " + key_ptr(g, kb, key) + ", {e.line}))", "Str")
       return bw_end(&g, e.kids[0], b, inner.code, inner.ty)
     if not b.p.ok and not is_copy(g, val):
       err(g, e.line, "can't take a value out of a temporary map; store the map in a variable first")
@@ -1083,7 +1083,7 @@ fn g_index(var g: G, e: Node) -> CT:
   if not b.p.ok and et == "Str":
     let i = value(&g, e.kids[1], "Int")
     let ep = elem_ptr(&g, e, t, b.code, i.code)
-    return bw_end(&g, e.kids[0], b, "vu_str_dup(" + ep + ")", "Str")
+    return bw_end(&g, e.kids[0], b, "vu_str_copy(" + ep + ")", "Str")
   if not b.p.ok and not is_copy(g, et):
     err(g, e.line, "can't take an element out of a temporary list; store the list in a variable first")
   let i = value(&g, e.kids[1], "Int")
@@ -1240,7 +1240,7 @@ fn map_method(var g: G, e: Node) -> CT:
     # a copy of the value (the map keeps its own), or the default
     let dv = tmp(&g)
     let ev = tmp(&g)
-    let sc = "({{ vu_str " + dv + " = " + d.code + "; vu_str *" + ev + " = " + mfn(g, "mfindv", mt, e.kids[1].kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + "); if (" + ev + ") {{ drop_Str(&" + dv + "); " + dv + " = vu_str_dup(" + ev + "); }} " + dv + "; }})"
+    let sc = "({{ vu_str " + dv + " = " + d.code + "; vu_str *" + ev + " = " + mfn(g, "mfindv", mt, e.kids[1].kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + "); if (" + ev + ") {{ drop_Str(&" + dv + "); " + dv + " = vu_str_copy(" + ev + "); }} " + dv + "; }})"
     let sinner = bw_end(&g, e.kids[1].kids[0], kb, sc, "Str")
     return bw_end(&g, e.kids[0].kids[0], bm, sinner.code, sinner.ty)
   let inner = bw_end(&g, e.kids[1].kids[0], kb, mfn(g, "mgetor", mt, e.kids[1].kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ", " + d.code + ")", val)
@@ -1377,7 +1377,7 @@ fn g_opt_else(var g: G, e: Node, expect: Str) -> CT:
   var free = ""
   var take = "*" + pv
   if r.p.ok and is_copy(g, bt): oc = r.code + ""
-  elif r.p.ok and bt == "Str": take = "vu_str_dup(" + pv + ")"   # a variable or field keeps its text; this is a copy
+  elif r.p.ok and bt == "Str": take = "vu_str_copy(" + pv + ")"   # a variable or field keeps its text; this is a copy
   elif r.p.ok and r.p.is_name:
     oc = move_place(&g, r.p, e.line)   # a whole local variable: moved out, as let would
     free = "vu_release_" + box_name(g, bt) + "(" + pv + ");"

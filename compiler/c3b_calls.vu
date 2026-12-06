@@ -824,7 +824,7 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           elif tkind(g, pt) == "shared": c = "VU_SHUP(" + r.p.code + ")"   # another handle to the same value
           elif tkind(g, pt) == "memo": c = "vu_memo_share(" + r.p.code + ")"   # another handle to the same Memo
           elif tkind(g, pt) == "smap": c = "vu_smap_share(" + r.p.code + ")"   # another handle to the same SharedMap
-          elif pt == "Str" and keep < 0: c = "vu_str_dup(&" + r.p.code + ")"
+          elif pt == "Str" and keep < 0: c = "vu_str_copy(&" + r.p.code + ")"
           else:
             def_idx.push(codes.len)
             def_place.push(copy_place(r.p))
@@ -1674,7 +1674,7 @@ fn minmax_list(var g: G, e: Node, a: Node, n: Str) -> CT:
   var want = "0"
   if n == "max": want = "1"
   let pick = "vu_pick_" + sort_fn(inner_of(t)) + "((" + c + ").data, (" + c + ").len, " + want + ", {e.line})"
-  if inner_of(t) == "Str": return bw_end(&g, a, b, "vu_str_dup(&(" + c + ").data[" + pick + "])", "Str")
+  if inner_of(t) == "Str": return bw_end(&g, a, b, "vu_str_copy(&(" + c + ").data[" + pick + "])", "Str")
   return bw_end(&g, a, b, "(" + c + ").data[" + pick + "]", inner_of(t))
 
 # The reverse: flag of sorted(xs, reverse: b) and xs.sort(reverse: b); "0" when it's left out.
@@ -1837,7 +1837,7 @@ fn b_sorted(var g: G, e: Node) -> CT:
   let et = ct(g, inner_of(t))
   let c = b.code
   var fill = ""
-  if inner_of(t) == "Str": fill = "for (int64_t " + i + " = 0; " + i + " < (" + c + ").len; " + i + "++) " + r + ".data[" + i + "] = vu_str_dup(&(" + c + ").data[" + i + "]);"
+  if inner_of(t) == "Str": fill = "for (int64_t " + i + " = 0; " + i + " < (" + c + ").len; " + i + "++) " + r + ".data[" + i + "] = vu_str_copy(&(" + c + ").data[" + i + "]);"
   else: fill = "if ((" + c + ").len) memcpy(" + r + ".data, (" + c + ").data, (size_t)(" + c + ").len * sizeof(" + et + "));"
   let code = "({{ " + ct(g, t) + " " + r + " = {{0}}; vu_reserve_" + m + "(&" + r + ", (" + c + ").len, {e.line}); " + fill + " " + r + ".len = (" + c + ").len; vu_sort_" + sort_fn(inner_of(t)) + "(" + r + ".data, " + r + ".len, " + rev + "); " + r + "; }})"
   return bw_end(&g, a, b, code, t)
