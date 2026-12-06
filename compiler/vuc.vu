@@ -728,9 +728,29 @@ fn advance(var p: Parser) -> Tok:
   p.i += 1
   return t
 
+# advance without a copy of the token: skip it, or take its line or its text only
+fn skip(var p: Parser):
+  p.i += 1
+
+fn take_line(var p: Parser) -> Int:
+  let ln = p.toks[min(p.i, p.toks.len - 1)].line
+  p.i += 1
+  return ln
+
+fn take_v(var p: Parser) -> Str:
+  let v = peek_v(p, 0)
+  p.i += 1
+  return v
+
 fn expect_tok(var p: Parser, k: Str, v: Str, what: Str) -> Tok:
-  let t = peek(p, 0)
-  if t.k != k or (v != "" and t.v != v):
+  expect(&p, k, v, what)
+  return Tok(k + "", p.toks[min(p.i - 1, p.toks.len - 1)].v + "", p.toks[min(p.i - 1, p.toks.len - 1)].line)
+
+# expect_tok's check alone (the token isn't copied unless it's reported)
+fn expect(var p: Parser, k: Str, v: Str, what: Str):
+  let j = min(p.i, p.toks.len - 1)
+  if p.toks[j].k != k or (v != "" and p.toks[j].v != v):
+    let t = peek(p, 0)
     var want = what
     if want == "":
       if v != "": want = py_repr(v)
@@ -739,7 +759,10 @@ fn expect_tok(var p: Parser, k: Str, v: Str, what: Str) -> Tok:
       else: want = k + ""
     report(p.ctx, t.line, "expected " + want + ", found " + desc(t))
   p.i += 1
-  return t
+
+fn expect_v(var p: Parser, k: Str, v: Str, what: Str) -> Str:
+  expect(&p, k, v, what)
+  return p.toks[min(p.i - 1, p.toks.len - 1)].v + ""
 
 fn accept_op(var p: Parser, v: Str) -> Bool:
   if at_op(p, v):
@@ -761,7 +784,7 @@ fn parse_program(var p: Parser) -> [Node]:
       items.push(it)
     elif at(p, "name") and p.toks[p.i].v == "export" and peek_k(p, 1) == "kw" and peek_v(p, 1) == "fn":
       # export fn: also a plain C function of the same name (vu build --lib)
-      advance(&p)
+      skip(&p)
       var it = parse_fn(&p)
       it.op = "export"
       items.push(it)
@@ -775,21 +798,21 @@ fn parse_program(var p: Parser) -> [Node]:
       let it = parse_impl(&p)
       items.push(it)
     elif at(p, "name") and p.toks[p.i].v == "import" and peek_k(p, 1) == "name":
-      let iln = advance(&p).line
+      let iln = take_line(&p)
       var im = new_node(&p, "import", iln)
-      im.name = expect_tok(&p, "name", "", "").v
-      expect_tok(&p, "NL", "", "")
+      im.name = expect_v(&p, "name", "", "")
+      expect(&p, "NL", "", "")
       items.push(im)
     elif at(p, "name") and p.toks[p.i].v == "from" and peek_k(p, 1) == "name" and peek_k(p, 2) == "name" and peek_v(p, 2) == "import":
       # from geo import area, Point (flag: names given)
-      let fln = advance(&p).line
+      let fln = take_line(&p)
       var im = new_node(&p, "import", fln)
-      im.name = expect_tok(&p, "name", "", "").v
-      advance(&p)
+      im.name = expect_v(&p, "name", "", "")
+      skip(&p)
       im.flag = true
-      im.names.push(expect_tok(&p, "name", "", "").v)
-      while accept_op(&p, ","): im.names.push(expect_tok(&p, "name", "", "").v)
-      expect_tok(&p, "NL", "", "")
+      im.names.push(expect_v(&p, "name", "", ""))
+      while accept_op(&p, ","): im.names.push(expect_v(&p, "name", "", ""))
+      expect(&p, "NL", "", "")
       items.push(im)
     else:
       report(p.ctx, cur_line(p), "expected 'fn', 'type', 'const', 'interface', 'impl', 'import', 'extern' or 'export fn' at top level")
@@ -798,65 +821,65 @@ fn parse_program(var p: Parser) -> [Node]:
 # interface Shape: then indented signatures, each with no body (fn area(s: Self) -> Float). The node:
 # k "iface", name, kids: fn nodes (op "sig") with their params and ret as for parse_fn, and no body.
 fn parse_interface(var p: Parser) -> Node:
-  let ln = advance(&p).line
+  let ln = take_line(&p)
   var n = new_node(&p, "iface", ln)
-  n.name = expect_tok(&p, "name", "", "the interface's name").v
+  n.name = expect_v(&p, "name", "", "the interface's name")
   n.names = parse_type_params(&p)   # interface Store[T]: generic
-  expect_tok(&p, "op", ":", "")
-  expect_tok(&p, "NL", "", "")
-  expect_tok(&p, "INDENT", "", "an indented list of functions (fn area(s: Self) -> Float)")
+  expect(&p, "op", ":", "")
+  expect(&p, "NL", "", "")
+  expect(&p, "INDENT", "", "an indented list of functions (fn area(s: Self) -> Float)")
   while not at(p, "DEDENT"):
     if not at_kw(p, "fn"): report(p.ctx, cur_line(p), "an interface lists functions, each written without a body: fn area(s: Self) -> Float")
-    let fl = advance(&p).line
+    let fl = take_line(&p)
     var f = new_node(&p, "fn", fl)
     f.op = "sig"
-    f.name = expect_tok(&p, "name", "", "").v
+    f.name = expect_v(&p, "name", "", "")
     if at_op(p, "["): report(p.ctx, fl, "an interface's functions can't have type parameters")
-    expect_tok(&p, "op", "(", "")
+    expect(&p, "op", "(", "")
     var ps = new_node(&p, "params", fl)
     ps.kids = typed_names(&p, true, "op", ")", "param")
-    expect_tok(&p, "op", ")", "")
+    expect(&p, "op", ")", "")
     f.ret = "~void"
     if accept_op(&p, "->"): f.ret = parse_type(&p)
     if at_kw(p, "throws"):
-      advance(&p)
+      skip(&p)
       f.flag = true
       if at(p, "name"): f.name2 = parse_type(&p)
     if at_op(p, ":"): report(p.ctx, fl, "a function in an interface has no body here; each type gives its own in an impl block")
-    expect_tok(&p, "NL", "", "")
+    expect(&p, "NL", "", "")
     f.kids.push(ps)
     n.kids.push(f)
-  advance(&p)
+  skip(&p)
   return n
 
 # impl Shape for Circle: then the interface's functions for that type, with bodies. The node: k "impl",
 # name (the interface), ty (the type), kids: the fn nodes.
 fn parse_impl(var p: Parser) -> Node:
-  let ln = advance(&p).line
+  let ln = take_line(&p)
   var n = new_node(&p, "impl", ln)
-  n.name = expect_tok(&p, "name", "", "the interface's name").v
+  n.name = expect_v(&p, "name", "", "the interface's name")
   if at_op(p, ".") and peek_k(p, 1) == "name":
-    advance(&p)
-    n.name += "." + advance(&p).v
+    skip(&p)
+    n.name += "." + take_v(&p)
   if accept_op(&p, "["):
     # impl Store[Int] for IntBox: an instance of a generic interface
     var args: [Str] = []
     while true:
       args.push(parse_type(&p))
       if not accept_op(&p, ","): break
-    expect_tok(&p, "op", "]", "")
+    expect(&p, "op", "]", "")
     n.name += "[" + join(args, ", ") + "]"
   if not at_kw(p, "for"): report(p.ctx, ln, "write impl Interface for Type: (impl Shape for Circle:)")
-  advance(&p)
+  skip(&p)
   n.ty = parse_type(&p)
-  expect_tok(&p, "op", ":", "")
-  expect_tok(&p, "NL", "", "")
-  expect_tok(&p, "INDENT", "", "the interface's functions for " + n.ty)
+  expect(&p, "op", ":", "")
+  expect(&p, "NL", "", "")
+  expect(&p, "INDENT", "", "the interface's functions for " + n.ty)
   while not at(p, "DEDENT"):
     if not at_kw(p, "fn"): report(p.ctx, cur_line(p), "an impl block holds only the interface's functions (fn ...:)")
     let f = parse_fn(&p)
     n.kids.push(f)
-  advance(&p)
+  skip(&p)
   return n
 
 fn lib_char(c: Byte) -> Bool:
@@ -866,23 +889,23 @@ fn lib_char(c: Byte) -> Bool:
 # functions it provides. -> the extern node (v: path, names: libraries), then exttype nodes (name, v: the
 # C function that frees one) and fn nodes with no body (op "extern", v: the C name).
 fn parse_extern(var p: Parser) -> [Node]:
-  let ln = advance(&p).line
+  let ln = take_line(&p)
   let t = advance(&p)
   let path = t.v[1..t.v.len - 1]
   var plain = path.len > 0
   for i in 0..path.len:
     if path[i] == '{' or path[i] == '}' or path[i] == '\\' or path[i] == '"': plain = false
   if not plain: report(p.ctx, t.line, "an extern file name is a plain string, like \"glue.c\"")
-  expect_tok(&p, "op", ":", "")
-  expect_tok(&p, "NL", "", "")
-  expect_tok(&p, "INDENT", "", "an indented list of 'link', 'type' and 'fn' lines")
+  expect(&p, "op", ":", "")
+  expect(&p, "NL", "", "")
+  expect(&p, "INDENT", "", "an indented list of 'link', 'type' and 'fn' lines")
   var out: [Node] = []
   var ex = new_node(&p, "extern", ln)
   ex.v = path
   out.push(ex)
   while not at(p, "DEDENT"):
     if at(p, "name") and p.toks[p.i].v == "link" and peek_k(p, 1) == "str":
-      advance(&p)
+      skip(&p)
       let lt = advance(&p)
       let lib = lt.v[1..lt.v.len - 1]
       var ok = lib.len > 0
@@ -890,40 +913,40 @@ fn parse_extern(var p: Parser) -> [Node]:
         if not lib_char(lib[i]): ok = false
       if not ok: report(p.ctx, lt.line, "a library is named like \"sqlite3\" (it is linked with -lsqlite3)")
       out[0].names.push(lib)
-      expect_tok(&p, "NL", "", "")
+      expect(&p, "NL", "", "")
     elif at_kw(p, "type"):
-      let tl = advance(&p).line
+      let tl = take_line(&p)
       var xt = new_node(&p, "exttype", tl)
-      xt.name = expect_tok(&p, "name", "", "").v
+      xt.name = expect_v(&p, "name", "", "")
       if not (at(p, "name") and p.toks[p.i].v == "drop" and peek_k(p, 1) == "name"):
         report(p.ctx, tl, "an extern type names the C function that frees it: type " + xt.name + " drop " + ascii_lower(xt.name) + "_free")
-      advance(&p)
-      xt.v = advance(&p).v
-      expect_tok(&p, "NL", "", "")
+      skip(&p)
+      xt.v = take_v(&p)
+      expect(&p, "NL", "", "")
       out.push(xt)
     elif at_kw(p, "fn"):
-      let fl = advance(&p).line
+      let fl = take_line(&p)
       var f = new_node(&p, "fn", fl)
-      f.name = expect_tok(&p, "name", "", "").v
+      f.name = expect_v(&p, "name", "", "")
       f.v = f.name + ""
       f.op = "extern"
-      expect_tok(&p, "op", "(", "")
+      expect(&p, "op", "(", "")
       var ps = new_node(&p, "params", fl)
       ps.kids = typed_names(&p, true, "op", ")", "param")
-      expect_tok(&p, "op", ")", "")
+      expect(&p, "op", ")", "")
       f.ret = "~void"
       if accept_op(&p, "->"): f.ret = parse_type(&p)
       if at_kw(p, "throws"):
-        advance(&p)
+        skip(&p)
         f.flag = true
         if at(p, "name"): report(p.ctx, fl, "an extern function fails with a message; it can't name an error type")
       if at_op(p, ":"): report(p.ctx, fl, "an extern function has no body here: its code is in the C file")
-      expect_tok(&p, "NL", "", "")
+      expect(&p, "NL", "", "")
       f.kids.push(ps)
       out.push(f)
     else:
       report(p.ctx, cur_line(p), "an extern block holds 'link \"lib\"', 'type Name drop free_fn' and 'fn' lines")
-  advance(&p)
+  skip(&p)
   return out
 
 fn ascii_lower(s: Str) -> Str:
@@ -935,13 +958,13 @@ fn ascii_lower(s: Str) -> Str:
   return out
 
 fn parse_const(var p: Parser) -> Node:
-  let ln = advance(&p).line
+  let ln = take_line(&p)
   var n = new_node(&p, "const", ln)
-  n.name = expect_tok(&p, "name", "", "").v
-  expect_tok(&p, "op", "=", "")
+  n.name = expect_v(&p, "name", "", "")
+  expect(&p, "op", "=", "")
   let e = parse_expr(&p)
   n.kids.push(e)
-  expect_tok(&p, "NL", "", "")
+  expect(&p, "NL", "", "")
   return n
 
 # `a, b: T, var c: U` -> nodes of kind kind (name, ty, flag = var, line); parameters (allow_var) can
@@ -954,13 +977,13 @@ fn typed_names(var p: Parser, allow_var: Bool, close_k: Str, close_v: Str, kind:
     var is_own = false
     var is_const = false
     if allow_var and at_kw(p, "var"):
-      advance(&p)
+      skip(&p)
       is_var = true
     elif allow_var and at_kw(p, "const"):
-      advance(&p)
+      skip(&p)
       is_const = true
     elif allow_var and at(p, "name") and p.toks[p.i].v == "own" and peek_k(p, 1) == "name":
-      advance(&p)
+      skip(&p)
       is_own = true
     let nt = expect_tok(&p, "name", "", "")
     var item = new_node(&p, kind, nt.line)
@@ -995,13 +1018,13 @@ fn move_nodes(var src: [Node], var dst: [Node]):
   src = []
 
 fn parse_type_decl(var p: Parser) -> Node:
-  let ln = advance(&p).line
-  let name = expect_tok(&p, "name", "", "").v
+  let ln = take_line(&p)
+  let name = expect_v(&p, "name", "", "")
   var bounds: [Str] = []
   let tparams = parse_type_params_b(&p, &bounds)
-  expect_tok(&p, "op", ":", "")
-  expect_tok(&p, "NL", "", "")
-  expect_tok(&p, "INDENT", "", "an indented list of fields")
+  expect(&p, "op", ":", "")
+  expect(&p, "NL", "", "")
+  expect(&p, "INDENT", "", "an indented list of fields")
   if at(p, "name") and (peek_k(p, 1) == "NL" or (peek_k(p, 1) == "op" and peek_v(p, 1) == "(")):
     var en = new_node(&p, "enum", ln)
     en.name = name
@@ -1013,10 +1036,10 @@ fn parse_type_decl(var p: Parser) -> Node:
       vn.name = vt.v
       if accept_op(&p, "("):
         vn.kids = typed_names(&p, false, "op", ")", "field")
-        expect_tok(&p, "op", ")", "")
-      expect_tok(&p, "NL", "", "")
+        expect(&p, "op", ")", "")
+      expect(&p, "NL", "", "")
       en.kids.push(vn)
-    advance(&p)
+    skip(&p)
     return en
   var st = new_node(&p, "type", ln)
   st.name = name
@@ -1025,8 +1048,8 @@ fn parse_type_decl(var p: Parser) -> Node:
   while not at(p, "DEDENT"):
     var fs = typed_names(&p, false, "NL", "", "field")
     move_nodes(&fs, &st.kids)
-    expect_tok(&p, "NL", "", "")
-  advance(&p)
+    expect(&p, "NL", "", "")
+  skip(&p)
   return st
 
 # Types are canonical strings: Int Float Bool Byte Str Fs Net Os, [T], {K: V}, T?, user names, and
@@ -1035,61 +1058,61 @@ fn parse_type(var p: Parser) -> Str:
   var ty = ""
   if at_kw(p, "fn"):
     # a function type: fn(Int, Str) -> Bool, fn(Str) -> Int throws, fn() (returns nothing)
-    let ln = advance(&p).line
-    expect_tok(&p, "op", "(", "")
+    let ln = take_line(&p)
+    expect(&p, "op", "(", "")
     var ps: [Str] = []
     while not at_op(p, ")"):
       # fn(own T): the function takes ownership of that argument (^T in the type text)
       if at(p, "name") and p.toks[p.i].v == "own" and not (peek_k(p, 1) == "op" and (peek_v(p, 1) == "," or peek_v(p, 1) == ")")):
-        advance(&p)
+        skip(&p)
         ps.push("^" + parse_type(&p))
       elif at_kw(p, "var"):
         # fn(var T): the function may change that argument, passed with '&' (&T in the type text)
-        advance(&p)
+        skip(&p)
         ps.push("&" + parse_type(&p))
       else:
         ps.push(parse_type(&p))
       if not accept_op(&p, ","): break
-    expect_tok(&p, "op", ")", "")
+    expect(&p, "op", ")", "")
     var ret = ""
     if accept_op(&p, "->"): ret = parse_type(&p)
     var th = ""
     if at_kw(p, "throws"):
-      advance(&p)
+      skip(&p)
       th = "!"
       if at(p, "name"): report(p.ctx, ln, "a function type fails with a message (throws); typed errors (throws E) are only for named functions")
     return "<" + th + "(" + join(ps, ", ") + ")" + ret + ">"
   if accept_op(&p, "("):
     ty = parse_type(&p)   # (fn(Int) -> Int)? : parentheses group a type
-    expect_tok(&p, "op", ")", "")
+    expect(&p, "op", ")", "")
   elif accept_op(&p, "["):
     let inner = parse_type(&p)
-    expect_tok(&p, "op", "]", "")
+    expect(&p, "op", "]", "")
     ty = "[" + inner + "]"
   elif accept_op(&p, "{{"):
     let k = parse_type(&p)
-    expect_tok(&p, "op", ":", "")
+    expect(&p, "op", ":", "")
     let v = parse_type(&p)
-    expect_tok(&p, "op", "}}", "")
+    expect(&p, "op", "}}", "")
     ty = "{{" + k + ": " + v + "}}"
   else:
-    ty = expect_tok(&p, "name", "", "a type").v
+    ty = expect_v(&p, "name", "", "a type")
     if (ty == "Chan" or ty == "Shared") and at_op(p, "["):
-      advance(&p)
+      skip(&p)
       let inner = parse_type(&p)
-      expect_tok(&p, "op", "]", "")
+      expect(&p, "op", "]", "")
       ty = ty + "[" + inner + "]"
       if accept_op(&p, "?"): ty += "?"
       return ty
     if at_op(p, ".") and peek_k(p, 1) == "name":
-      advance(&p)
-      ty += "." + advance(&p).v   # a type from a module: geo.Point
+      skip(&p)
+      ty += "." + take_v(&p)   # a type from a module: geo.Point
     if at_op(p, "["):
       # a generic type with its type arguments: Pair[Int, Str]
-      advance(&p)
+      skip(&p)
       var targs: [Str] = [parse_type(&p)]
       while accept_op(&p, ","): targs.push(parse_type(&p))
-      expect_tok(&p, "op", "]", "")
+      expect(&p, "op", "]", "")
       ty += "[" + join(targs, ", ") + "]"
   if accept_op(&p, "?"): ty += "?"
   return ty
@@ -1113,27 +1136,27 @@ fn parse_type_params_b(var p: Parser, var bounds: [Str]) -> [Str]:
         let bt = parse_type(&p)
         bounds.push(tk.v + "=" + bt)
       if not accept_op(&p, ","): break
-    expect_tok(&p, "op", "]", "")
+    expect(&p, "op", "]", "")
   return ps
 
 fn parse_fn(var p: Parser) -> Node:
-  let ln = advance(&p).line
+  let ln = take_line(&p)
   var f = new_node(&p, "fn", ln)
   if at(p, "op") and op_word(p.toks[p.i].v) != "":
     # fn +(a: V, b: V) -> V: an operator for a type; its name is made here (users can't write '__')
-    f.name = "__op__" + op_word(advance(&p).v) + "_{f.id}"
-  else: f.name = expect_tok(&p, "name", "", "").v
+    f.name = "__op__" + op_word(take_v(&p)) + "_{f.id}"
+  else: f.name = expect_v(&p, "name", "", "")
   var bounds: [Str] = []
   f.names = parse_type_params_b(&p, &bounds)
   f.ty = join(bounds, ";")   # the bounds on its type parameters: "T=Shape;U=Show"
-  expect_tok(&p, "op", "(", "")
+  expect(&p, "op", "(", "")
   var ps = new_node(&p, "params", ln)
   ps.kids = typed_names(&p, true, "op", ")", "param")
-  expect_tok(&p, "op", ")", "")
+  expect(&p, "op", ")", "")
   f.ret = "~void"
   if accept_op(&p, "->"): f.ret = parse_type(&p)
   if at_kw(p, "throws"):
-    advance(&p)
+    skip(&p)
     f.flag = true
     if at(p, "name"): f.name2 = parse_type(&p)   # throws ParseError: fails with values of that enum
   f.kids.push(ps)
@@ -1147,19 +1170,19 @@ fn parse_fn(var p: Parser) -> Node:
 # flag2 (own), is_par (has a block); kids: the params (each with name and ty, "" if not written), then
 # the body expression or block.
 fn parse_closure(var p: Parser, own: Bool, named: Bool) -> Node:
-  let ln = advance(&p).line
+  let ln = take_line(&p)
   var n = new_node(&p, "lambda", ln)
-  if named: n.name = expect_tok(&p, "name", "", "").v
-  expect_tok(&p, "op", "(", "")
+  if named: n.name = expect_v(&p, "name", "", "")
+  expect(&p, "op", "(", "")
   var ps = new_node(&p, "params", ln)
   while not at_op(p, ")"):
     var var_p = false
     if at_kw(p, "var"):
-      advance(&p)
+      skip(&p)
       var_p = true
     var own_p = false
     if at(p, "name") and p.toks[p.i].v == "own" and peek_k(p, 1) == "name":
-      advance(&p)
+      skip(&p)
       own_p = true
     let nt = expect_tok(&p, "name", "", "a parameter name")
     var pn = new_node(&p, "param", nt.line)
@@ -1170,11 +1193,11 @@ fn parse_closure(var p: Parser, own: Bool, named: Bool) -> Node:
     elif named: report(p.ctx, nt.line, "missing type for '" + nt.v + "' (write '" + nt.v + ": Type')")
     ps.kids.push(pn)
     if not accept_op(&p, ","): break
-  expect_tok(&p, "op", ")", "")
+  expect(&p, "op", ")", "")
   n.kids.push(ps)
   if accept_op(&p, "->"): n.ret = parse_type(&p)
   if at_kw(p, "throws"):
-    advance(&p)
+    skip(&p)
     n.flag = true
     if at(p, "name"): report(p.ctx, ln, "a closure fails with a message (throws); typed errors (throws E) are only for top-level functions")
   n.flag2 = own
@@ -1184,29 +1207,29 @@ fn parse_closure(var p: Parser, own: Bool, named: Bool) -> Node:
     let b = parse_block(&p)
     n.kids.push(b)
     return n
-  expect_tok(&p, "op", "=>", "'=>' and the closure's value (fn(x) => x + 1)")
+  expect(&p, "op", "=>", "'=>' and the closure's value (fn(x) => x + 1)")
   var body = parse_expr(&p)
   parse_handled(&p, &body)
   n.kids.push(body)
   return n
 
 fn parse_block(var p: Parser) -> Node:
-  expect_tok(&p, "op", ":", "")
+  expect(&p, "op", ":", "")
   var b = new_node(&p, "block", cur_line(p))
   p.depth += 1
   if p.depth > 4000: too_deep(p.ctx)
   if at(p, "NL"):
-    advance(&p)
-    expect_tok(&p, "INDENT", "", "an indented block")
+    skip(&p)
+    expect(&p, "INDENT", "", "an indented block")
     while not at(p, "DEDENT"):
       let st = parse_stmt(&p)
       b.kids.push(st)
-    advance(&p)
+    skip(&p)
     p.depth -= 1
     return b
   let st = parse_simple(&p)
   b.kids.push(st)
-  expect_tok(&p, "NL", "", "")
+  expect(&p, "NL", "", "")
   p.depth -= 1
   return b
 
@@ -1214,7 +1237,7 @@ fn parse_stmt(var p: Parser) -> Node:
   let t = peek(p, 0)
   if t.k == "kw" and t.v == "if": return parse_if(&p)
   if t.k == "kw" and t.v == "while":
-    advance(&p)
+    skip(&p)
     var w = new_node(&p, "while", t.line)
     let cond = parse_expr(&p)
     w.kids.push(cond)
@@ -1234,25 +1257,25 @@ fn parse_stmt(var p: Parser) -> Node:
     fs.kids.push(lam)
     return fs
   if t.k == "name" and t.v == "own" and peek_k(p, 1) == "kw" and peek_v(p, 1) == "fn" and peek_k(p, 2) == "name":
-    advance(&p)
+    skip(&p)
     var fs = new_node(&p, "fnstmt", t.line)
     let lam = parse_closure(&p, true, true)
     fs.kids.push(lam)
     return fs
   if t.k == "kw" and t.v == "par":
-    advance(&p)
+    skip(&p)
     if not at_kw(p, "for"): report(p.ctx, t.line, "'par' must be followed by a range loop: par for i in 0..n:")
     var node = parse_for(&p)
     if node.k != "range": report(p.ctx, t.line, "par loops run over a range of indexes: par for i in 0..xs.len:")
     node.is_par = true
     return node
   if t.k == "kw" and t.v == "unordered":
-    advance(&p)
+    skip(&p)
     if not at_kw(p, "for"): report(p.ctx, t.line, "'unordered' must be followed by a range loop: unordered for i in 0..xs.len:")
     let node = parse_for(&p)
     return unordered_loop(&p, node)
   let st = parse_simple(&p)
-  expect_tok(&p, "NL", "", "")
+  expect(&p, "NL", "", "")
   return st
 
 # ---- unordered for: sums the compiler may split (SPEC.md, "Unordered sums")
@@ -2842,12 +2865,12 @@ fn parse_if(var p: Parser) -> Node:
   var n = new_node(&p, "if", t.line)
   var mut = false
   if at_kw(p, "var") and peek_k(p, 1) == "name" and peek_k(p, 2) == "op" and peek_v(p, 2) == "=":
-    advance(&p)
+    skip(&p)
     mut = true
   if at(p, "name") and peek_k(p, 1) == "op" and peek_v(p, 1) == "=":
-    n.name = advance(&p).v
+    n.name = take_v(&p)
     n.flag2 = true
-    advance(&p)
+    skip(&p)
   elif mut:
     report(p.ctx, t.line, "expected 'if var name = optional:'")
   n.flag = mut
@@ -2862,7 +2885,7 @@ fn parse_if(var p: Parser) -> Node:
     eb.kids.push(inner)
     n.kids.push(eb)
   elif at_kw(p, "else"):
-    advance(&p)
+    skip(&p)
     let eb = parse_block(&p)
     n.kids.push(eb)
   return n
@@ -2875,46 +2898,46 @@ fn parse_if(var p: Parser) -> Node:
 fn parse_select(var p: Parser) -> Node:
   let t = advance(&p)
   var n = new_node(&p, "select", t.line)
-  expect_tok(&p, "op", ":", "")
-  expect_tok(&p, "NL", "", "")
-  expect_tok(&p, "INDENT", "", "indented arms, like  let v = ch.recv():  or  timeout 1.0:")
+  expect(&p, "op", ":", "")
+  expect(&p, "NL", "", "")
+  expect(&p, "INDENT", "", "indented arms, like  let v = ch.recv():  or  timeout 1.0:")
   while not at(p, "DEDENT"):
     let at_t = peek(p, 0)
     var arm = new_node(&p, "sarm", at_t.line)
     if at_kw(p, "let"):
-      advance(&p)
-      arm.name = expect_tok(&p, "name", "", "the name for the value received").v
-      expect_tok(&p, "op", "=", "'=' and ch.recv()")
+      skip(&p)
+      arm.name = expect_v(&p, "name", "", "the name for the value received")
+      expect(&p, "op", "=", "'=' and ch.recv()")
       arm.op = "recv"
     elif at_t.k == "name" and at_t.v == "timeout" and not (peek_k(p, 1) == "op" and peek_v(p, 1) == "."):
-      advance(&p)
+      skip(&p)
       arm.op = "timeout"
     let e = parse_expr(&p)
     arm.kids.push(e)
     var guard = blank_node()
     if at_kw(p, "if"):
       # an arm with a condition takes part only when it's true: a.recv() if not a_done:
-      advance(&p)
+      skip(&p)
       guard = parse_expr(&p)
       arm.flag = true
     let body = parse_block(&p)
     arm.kids.push(body)
     if arm.flag: arm.kids.push(guard)
     n.kids.push(arm)
-  advance(&p)
+  skip(&p)
   return n
 
 fn parse_match(var p: Parser) -> Node:
   let t = advance(&p)
   var n = new_node(&p, "match", t.line)
   if at_kw(p, "var"):
-    advance(&p)
+    skip(&p)
     n.flag = true
   let subj = parse_expr(&p)
   n.kids.push(subj)
-  expect_tok(&p, "op", ":", "")
-  expect_tok(&p, "NL", "", "")
-  expect_tok(&p, "INDENT", "", "indented match arms, like  Num(v): ...")
+  expect(&p, "op", ":", "")
+  expect(&p, "NL", "", "")
+  expect(&p, "INDENT", "", "indented match arms, like  Num(v): ...")
   while not at(p, "DEDENT"):
     let k0 = peek_k(p, 0)
     if k0 == "int" or k0 == "str" or k0 == "char" or (k0 == "op" and peek_v(p, 0) == "-"):
@@ -2932,18 +2955,18 @@ fn parse_match(var p: Parser) -> Node:
     var arm = new_node(&p, "arm", pt.line)
     arm.name = pt.v
     if at_op(p, ".") and peek_k(p, 1) == "name":
-      advance(&p)
-      arm.name += "." + advance(&p).v   # a variant of an enum from a module: geo.Circle(r)
+      skip(&p)
+      arm.name += "." + take_v(&p)   # a variant of an enum from a module: geo.Circle(r)
     if accept_op(&p, "("):
       arm.flag = true
       while not at_op(p, ")"):
-        arm.names.push(expect_tok(&p, "name", "", "").v)
+        arm.names.push(expect_v(&p, "name", "", ""))
         if not accept_op(&p, ","): break
-      expect_tok(&p, "op", ")", "")
+      expect(&p, "op", ")", "")
     let body = parse_block(&p)
     arm.kids.push(body)
     n.kids.push(arm)
-  advance(&p)
+  skip(&p)
   return n
 
 # One value of a match arm, as text the checker reads: "i:N" (an Int), "c:N" (a Byte), "s:TEXT" (a
@@ -2951,7 +2974,7 @@ fn parse_match(var p: Parser) -> Node:
 fn match_lit(var p: Parser) -> Str:
   let t = peek(p, 0)
   if t.k == "str":
-    advance(&p)
+    skip(&p)
     var sn = new_node(&p, "str", t.line)
     parse_interp(&p, t.v[1..t.v.len - 1], t.line, &sn)
     if not all_text(sn): report(p.ctx, t.line, "a match arm's text can't interpolate: write the value itself")
@@ -2959,7 +2982,7 @@ fn match_lit(var p: Parser) -> Str:
   let lo = match_num(&p)
   var hi = lo[1..lo.len]
   if at_op(p, "..") or at_op(p, "..="):
-    let incl = advance(&p).v == "..="
+    let incl = take_v(&p) == "..="
     let h = match_num(&p)
     if h[0..1] != lo[0..1]: report(p.ctx, t.line, "a range in a match arm has the same kind of value at both ends (1..5 or 'a'..='z')")
     var hv = int(h[1..h.len]) else 0
@@ -2978,7 +3001,7 @@ fn match_num(var p: Parser) -> Str:
   let t = peek(p, 0)
   var neg = false
   if t.k == "op" and t.v == "-":
-    advance(&p)
+    skip(&p)
     neg = true
   let u = advance(&p)
   if u.k == "char" and not neg:
@@ -3001,11 +3024,11 @@ fn match_num(var p: Parser) -> Str:
 fn parse_handled(var p: Parser, var e: Node):
   if at_kw(p, "if"):
     # a if c else b: an if expression (each value computed only when it's chosen)
-    let il = advance(&p).line
+    let il = take_line(&p)
     var x = new_node(&p, "ifx", il)
     let c = parse_expr(&p)
     if not at_kw(p, "else"): report(p.ctx, il, "an if expression needs a value for when the condition is false: a if c else b")
-    advance(&p)
+    skip(&p)
     var b = parse_expr(&p)
     parse_handled(&p, &b)
     var a = blank_node()
@@ -3016,7 +3039,7 @@ fn parse_handled(var p: Parser, var e: Node):
     swap(&e, &x)
     return
   if at_kw(p, "else"):
-    let ln = advance(&p).line
+    let ln = take_line(&p)
     var o = new_node(&p, "orelse", ln)
     var inner = blank_node()
     swap(&inner, &e)
@@ -3024,7 +3047,7 @@ fn parse_handled(var p: Parser, var e: Node):
     let j = peek(p, 0)
     if j.k == "kw" and (j.v == "return" or j.v == "break" or j.v == "continue" or j.v == "fail"):
       # else return [value] / break / continue / fail value (flag): on failure, leave
-      advance(&p)
+      skip(&p)
       var jn = new_node(&p, j.v, j.line)
       if (j.v == "return" and not at(p, "NL")) or j.v == "fail":
         let rv = parse_expr(&p)
@@ -3036,7 +3059,7 @@ fn parse_handled(var p: Parser, var e: Node):
       if peek_k(p, 0) == "op" and is_assign_op(peek_v(p, 0)):
         # else x = value (or x += value): on failure, assign, and go on (a statement of its own)
         var a = new_node(&p, "assign", ln)
-        a.op = advance(&p).v
+        a.op = take_v(&p)
         a.kids.push(d)
         let rhs = parse_expr(&p)
         a.kids.push(rhs)
@@ -3051,28 +3074,28 @@ fn parse_for(var p: Parser) -> Node:
   let t = advance(&p)
   var mut = false
   if at_kw(p, "var"):
-    advance(&p)
+    skip(&p)
     mut = true
-  let name = expect_tok(&p, "name", "", "").v
+  let name = expect_v(&p, "name", "", "")
   var name2 = ""
   if accept_op(&p, ","):
     if mut: report(p.ctx, t.line, "a map's keys can't be changed in a loop; to change the values write: for k, var v in m")
     if at_kw(p, "var"):
-      advance(&p)
+      skip(&p)
       mut = true
-    name2 = expect_tok(&p, "name", "", "").v
-  expect_tok(&p, "kw", "in", "")
+    name2 = expect_v(&p, "name", "", "")
+  expect(&p, "kw", "in", "")
   let a = parse_expr(&p)
   if at_op(p, "..") or at_op(p, "..="):
     if name2 != "": report(p.ctx, t.line, "a range loop has one counter: for i in a..b")
     var r = new_node(&p, "range", t.line)
     r.name = name
-    r.flag = advance(&p).v == "..="
+    r.flag = take_v(&p) == "..="
     r.kids.push(a)
     let b = parse_expr(&p)
     r.kids.push(b)
     if at_kw(p, "by"):
-      advance(&p)
+      skip(&p)
       r.flag2 = true
       let step = parse_expr(&p)
       r.kids.push(step)
@@ -3095,18 +3118,18 @@ fn is_assign_op(v: Str) -> Bool:
 fn parse_simple(var p: Parser) -> Node:
   let t = peek(p, 0)
   if t.k == "kw" and (t.v == "let" or t.v == "var"):
-    advance(&p)
+    skip(&p)
     var n = new_node(&p, "let", t.line)
-    n.name = expect_tok(&p, "name", "", "").v
+    n.name = expect_v(&p, "name", "", "")
     if accept_op(&p, ":"): n.ty = parse_type(&p)
-    expect_tok(&p, "op", "=", "'=' (variables must be given a value)")
+    expect(&p, "op", "=", "'=' (variables must be given a value)")
     n.flag = t.v == "var"
     var e = parse_expr(&p)
     parse_handled(&p, &e)
     n.kids.push(e)
     return n
   if t.k == "kw" and t.v == "return":
-    advance(&p)
+    skip(&p)
     var n = new_node(&p, "return", t.line)
     if not at(p, "NL"):
       var e = parse_expr(&p)
@@ -3114,16 +3137,16 @@ fn parse_simple(var p: Parser) -> Node:
       n.kids.push(e)
     return n
   if t.k == "kw" and t.v == "fail":
-    advance(&p)
+    skip(&p)
     var n = new_node(&p, "fail", t.line)
     let e = parse_expr(&p)
     n.kids.push(e)
     return n
   if t.k == "kw" and (t.v == "break" or t.v == "continue"):
-    advance(&p)
+    skip(&p)
     return new_node(&p, t.v, t.line)
   if t.k == "name" and t.v == "spawn" and peek_k(p, 1) == "name":
-    advance(&p)
+    skip(&p)
     var n = new_node(&p, "spawn", t.line)
     var e = parse_expr(&p)
     parse_handled(&p, &e)
@@ -3134,7 +3157,7 @@ fn parse_simple(var p: Parser) -> Node:
   var e = parse_expr(&p)
   if peek_k(p, 0) == "op" and is_assign_op(peek_v(p, 0)):
     var n = new_node(&p, "assign", t.line)
-    n.op = advance(&p).v
+    n.op = take_v(&p)
     n.kids.push(e)
     var rhs = parse_expr(&p)
     parse_handled(&p, &rhs)
@@ -3157,7 +3180,7 @@ fn parse_expr(var p: Parser) -> Node:
 fn parse_or(var p: Parser) -> Node:
   var left = parse_and(&p)
   while at_kw(p, "or"):
-    let ln = advance(&p).line
+    let ln = take_line(&p)
     let r = parse_and(&p)
     var nb = new_node(&p, "bin", ln)
     nb.op = "or"
@@ -3169,7 +3192,7 @@ fn parse_or(var p: Parser) -> Node:
 fn parse_and(var p: Parser) -> Node:
   var left = parse_not(&p)
   while at_kw(p, "and"):
-    let ln = advance(&p).line
+    let ln = take_line(&p)
     let r = parse_not(&p)
     var nb = new_node(&p, "bin", ln)
     nb.op = "and"
@@ -3180,7 +3203,7 @@ fn parse_and(var p: Parser) -> Node:
 
 fn parse_not(var p: Parser) -> Node:
   if at_kw(p, "not"):
-    let ln = advance(&p).line
+    let ln = take_line(&p)
     var n = new_node(&p, "un", ln)
     n.op = "not"
     p.depth += 1
@@ -3249,15 +3272,15 @@ fn parse_postfix(var p: Parser) -> Node:
   var e = parse_primary(&p)
   while true:
     if at_op(p, "("):
-      let ln = advance(&p).line
+      let ln = take_line(&p)
       var c = new_node(&p, "call", ln)
       c.kids.push(e)
       while not at_op(p, ")"):
         var an = new_node(&p, "arg", cur_line(p))
         if (at(p, "name") or at_kw(p, "by")) and peek_k(p, 1) == "op" and peek_v(p, 1) == ":":
-          an.name = advance(&p).v
+          an.name = take_v(&p)
           an.flag = true
-          advance(&p)
+          skip(&p)
         if c.kids.len == 2 and c.kids[0].k == "name" and c.kids[0].name == "from_json":
           # from_json(text, Type): the second argument is a type, like [Order] or Int?
           var ta = new_node(&p, "typearg", cur_line(p))
@@ -3271,34 +3294,34 @@ fn parse_postfix(var p: Parser) -> Node:
           an.kids.push(x)
         c.kids.push(an)
         if not accept_op(&p, ","): break
-      expect_tok(&p, "op", ")", "")
+      expect(&p, "op", ")", "")
       e = c
     elif at_op(p, "."):
-      let ln = advance(&p).line
+      let ln = take_line(&p)
       var f = new_node(&p, "field", ln)
-      f.name = expect_tok(&p, "name", "", "").v
+      f.name = expect_v(&p, "name", "", "")
       f.kids.push(e)
       e = f
     elif at_op(p, "["):
-      let ln = advance(&p).line
+      let ln = take_line(&p)
       let i = parse_expr(&p)
       if at_op(p, ".."):
-        advance(&p)
+        skip(&p)
         let hi = parse_expr(&p)
-        expect_tok(&p, "op", "]", "")
+        expect(&p, "op", "]", "")
         var s = new_node(&p, "slice", ln)
         s.kids.push(e)
         s.kids.push(i)
         s.kids.push(hi)
         e = s
         continue
-      expect_tok(&p, "op", "]", "")
+      expect(&p, "op", "]", "")
       var x = new_node(&p, "index", ln)
       x.kids.push(e)
       x.kids.push(i)
       e = x
     elif at_op(p, "?"):
-      let ln = advance(&p).line
+      let ln = take_line(&p)
       var t = new_node(&p, "try", ln)
       t.kids.push(e)
       e = t
@@ -3375,7 +3398,7 @@ fn parse_primary(var p: Parser) -> Node:
   if t.k == "op" and t.v == "(":
     var e = parse_expr(&p)
     parse_handled(&p, &e)
-    expect_tok(&p, "op", ")", "")
+    expect(&p, "op", ")", "")
     return e
   if t.k == "op" and t.v == "[":
     var n = new_node(&p, "list", t.line)
@@ -3384,7 +3407,7 @@ fn parse_primary(var p: Parser) -> Node:
       parse_handled(&p, &x)
       n.kids.push(x)
       if not accept_op(&p, ","): break
-    expect_tok(&p, "op", "]", "")
+    expect(&p, "op", "]", "")
     return n
   if t.k == "op" and t.v == "{{":
     var n = new_node(&p, "map", t.line)
@@ -3392,13 +3415,13 @@ fn parse_primary(var p: Parser) -> Node:
       var pair = new_node(&p, "pair", cur_line(p))
       let k = parse_expr(&p)
       pair.kids.push(k)
-      expect_tok(&p, "op", ":", "")
+      expect(&p, "op", ":", "")
       var v = parse_expr(&p)
       parse_handled(&p, &v)
       pair.kids.push(v)
       n.kids.push(pair)
       if not accept_op(&p, ","): break
-    expect_tok(&p, "op", "}}", "")
+    expect(&p, "op", "}}", "")
     return n
   report(p.ctx, t.line, "expected an expression, found " + desc(t))
   return new_node(&p, "nil", t.line)
@@ -3543,7 +3566,7 @@ fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
       p.i = 0
       var e = parse_expr(&p)
       parse_handled(&p, &e)
-      expect_tok(&p, "NL", "", "'}}'")
+      expect(&p, "NL", "", "'}}'")
       swap(&p.toks, &toks)
       p.i = save_i
       var part = new_node(&p, "part", line)
