@@ -8925,3 +8925,101 @@ Tried and dropped: vu_copy_small itself up to 32 bytes (above).
 
 Not checked: the full gate (not run for this batch); Linux and arm64, including the memory suite,
 which reads /proc (the new spares keep at most what the existing ones do, VU_SPARE_MAX).
+
+## par for: a chunk split after it is taken (bench/workloads/par_skew.vu, branch vu-faster6)
+
+A `par for` hands its passes out in chunks of cnt / (threads * 16) from one counter, and a chunk,
+once taken, ran to its end on that thread. When the work sits in a few passes the thread holding
+their chunk finished long after the rest: in `par_skew cluster` (8 adjacent passes holding half of
+the work, all in one chunk) one thread ran all 8 while the others waited.
+
+Now each thread on the pool publishes what is left of its chunk in a slot of its own (cur and hi
+packed in one 64-bit word, so it changes with one compare-and-swap) and runs it a batch at a time; a
+thread that finds no chunk left takes the upper half of the slot with the most left, instead of
+stopping, and runs that the same way. In the runtime only (`vu_par_split_chunks` in rt/runtime.c):
+the compiler's chunk size and the order chunks are handed out are unchanged.
+
+- **Batches by the clock.** A batch starts at one pass and doubles while it takes under 10 us,
+  halving past 40 us (VU_PAR_BATCH, 20 us), and a thread starts from half its last batch when it ran
+  the same loop last (a loop in a loop doesn't ramp up each time). A pass under a batch's time is
+  claimed with the others (one compare-and-swap on the thread's own cache line a batch, no shared
+  counter a pass, so soa_par's fine-grained case stays as it was); a heavier pass is claimed alone,
+  so what is left after it can move.
+- **Only what's worth moving.** A slot holding less than half its owner's batch (about 10 us of
+  work at its rate) isn't taken, so the end of a fine-grained loop doesn't move a few passes'
+  cache lines between cores.
+- **Units.** Slots count units of u = cnt / 2^31 + 1 passes, so their bounds fit in 32 bits: 1 pass
+  below 2^31 passes, 2^33 for the whole Int range.
+- **Left as they were**: unordered loops' chunks (4096 passes, fixed by the language: their
+  boundaries are part of the sums' order), element loops and reductions on vu_par_run_auto, fork-join
+  jobs (all with no slots, `vu_pj.sl` NULL, whole chunks as before), a par loop that runs on its own
+  thread (nested, one thread, the pool busy), and the OpenMP build. A panic or exit in a pass stops
+  the program as before, whichever thread runs it; nothing waits by spinning (a thread that finds
+  nothing to take returns to the pool).
+
+Measured on the Apple M1 Max (10 cores) **while full test gates of other branches ran** (load
+averages 10 to 90), so the wall times are noisy; instructions retired are steadier. Median of 5
+runs, base = the branch before this change:
+
+| workload | wall before | after | CPU use before | after |
+|---|---|---|---|---|
+| par_skew cluster 2000 1000000 (10 threads) | 3.16 s | 1.24 s | 172% | 448% |
+| par_skew cluster, 4 threads (3 runs each) | 3.30-3.76 s | 1.50-1.96 s | 146-165% | 283-359% |
+| par_skew tri 3000 2000 (pass i costs i) | 2.86 s | 2.43 s | 438% | 511% |
+| par_skew half 2000 1000000 (one pass = half) | 3.24 s | 3.05 s | 171% | 178% |
+
+`half` can't get faster: its one pass is half the work, and the wall time is that pass (the
+thread running it already had little else). `tri` had a tail of about one chunk; with the machine
+this loaded the difference is within the noise, so it isn't claimed.
+
+Instructions (G, median of 5; the loops that don't change get the same count within noise):
+
+| | before | after |
+|---|---|---|
+| mandelbrot 16000 | 52.339 | 52.299 |
+| spectralnorm 5500 | 9.145 | 9.177 |
+| soa_par 4000000 50 (bench/design) | 3.834 | 3.835 |
+| par_skew fine 200000 2000 | 6.817 | 6.899 |
+| par_skew tri / half / cluster | 36.35 / 16.23 / 16.17 | 36.44 / 16.22 / 16.14 |
+| nbody 5000000, fannkuch 10 (no par loop) | 0.877, 1.343 | 0.877, 1.342 |
+
+`fine` (2,000 par loops of 200,000 one-line passes, 160 chunks of about 1 us each a loop) is the
+worst case: +1.2% instructions (7 interleaved runs each), about half of it the two clock reads a
+batch (taking them out: 6.92 to 6.88 G) and half the slot's bookkeeping. Its wall time couldn't be
+compared on the loaded machine.
+
+Not done: a cluster of heavy passes among passes a thousand times cheaper is still run by one
+thread when one batch, sized by the cheap passes before it, covers the whole cluster (`par_skew
+cluster` with light passes of 10 steps instead of 1000: 0 splits). Capping a batch at half of what
+is left would split it, but makes every chunk at least log2(chunk) batches, which `fine` pays
+for in full.
+
+Attack rounds:
+
+1. Targeted tests 2640-2649: one pass half the work (2640), 8 heavy adjacent passes in one chunk
+   (2641), triangular loops heaviest last and first (2642), 0, 1, 2, 3, 5 and 7 passes (2643),
+   steps by 3, 5 and 7 and inclusive ranges (2644), negative counters (2645, 2649), a panic in the
+   heaviest pass (2646), exit(0) from the upper half of a heavy chunk (2647), one loop run 40 times
+   cheap then heavy (2648); each pass also counts its runs, so a pass run twice or never shows. My
+   first versions had 1-pass chunks at 10 threads (nothing to split: a count of steals said 0) and
+   two test mistakes (an Int overflow in 2644, two printed lines in 2645), not findings. Found: gcc
+   -Wextra's missing-field-initializers on the serial path's job (fixed), and the cheap-then-heavy
+   cluster above (a limit, kept).
+2. 2650 (a panic in the half a thief takes), 2651 (the whole Int range: units of 2^33 passes, a
+   panic in pass 5 comes at once), 2652 (2^31 + 5 passes: units of 2); by hand, 2^31 + 5 passes
+   each setting its own byte (all exactly 1) and 2^32 passes by 256; every test at 1, 2, 7, 64 and
+   256 threads and 60 times each at 3, 10 and 16; a --debug build's backtrace from a split pass; a
+   random loop checker (lengths to 6000, steps 1-5, inclusive or not, a run of 1-40 heavy passes
+   anywhere) against the same loop in order, 24 seeds x 40 loops at 2, 5, 10 and 33 threads and
+   under ThreadSanitizer at 2, 4 and 7 (a deliberately broken steal, taking one pass too many, gave
+   12 and 32 errors, so it catches that). Nothing found.
+
+ThreadSanitizer (CC=clang vu build --tsan; this Mac has no Archer, so run_targeted skips it here):
+tests 2640-2652 at 2, 3 and 4 threads, and all 100 targeted tests with a `par for` at 3 threads:
+exit codes and output as expected, no reports (95_deep_recursion_par doesn't overflow under TSan,
+the same with the compiler before this change). run_targeted on every test named `par` (180 passed,
+0 failed); tests/try.sh on par_skew (sanitizers clean, the C audited, also with gcc-14 -Wall -Wextra
+without OpenMP, which is what compiles this code). Every runtime change rebuilt to a fixed point.
+
+Not checked: the full gate (not run for this batch); Linux, arm64 Linux and x86-64 (the slots use
+64-bit compare-and-swap and posix_memalign only); wall times on an idle machine.
