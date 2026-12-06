@@ -170,6 +170,8 @@ type Prog:
   body_noret: {Int: Int} = {}
   body_pure: {Int: Int} = {}
   body_nil: {Int: [Int]} = {}
+  # (sc_g3.imported_nil: an imported package's assignments and parents, built once for all its functions)
+  nil_pk: {Int: NilPk} = {}
   body_even: {Str: Bool} = {}
   print_packages: {Str: Bool} = {}
   print_wrappers: {Str: Int} = {}
@@ -975,6 +977,18 @@ fn methods_of(var g: Prog, fs: Fs, o: Int) -> [Int]:
   if name in g.pk[pi].mbyname:
     for m in g.pk[pi].mbyname[name]: out.push(m)
   return out
+
+# What sc_g3's nilness reads of a whole package (sc_g3.NS's fields of the same names): built once per
+# imported package, lent to each of its functions' analysis
+type NilPk:
+  rhs: {Int: Int} = {}
+  xrhs: {Int: Int} = {}
+  xstmt: {Int: Int} = {}
+  parent: [Int] = []
+  encl: {Int: Int} = {}
+  outer: {Int: Int} = {}
+  defs: {Int: [Int]} = {}
+  busy: Bool = false
 
 # A file's text, or ok false when it can't be read
 type Src:
