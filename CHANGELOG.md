@@ -8110,3 +8110,18 @@ pp_written). Measured against the commit before (instructions, median of 3; outp
 vjq's tests 15.71 → 14.22 G (-9.5%), json 3.95 → 3.82 G (-3.4%), vjq_big -0.8%; the other workloads
 within 0.4%. 1798 (two fields, an offset, a field length bound, the struct changed on passes not
 skipped), 1799 (a field replaced by a shorter string mid-loop).
+
+**Copy loops as one block copy.** `for i in a..b: out.push(src[i])` with plain elements (Int, Float,
+Byte, Bool), src a list of the same type or a Str onto a [Byte], now checks `0 <= a <= b <= src.len`
+once, makes room for `b - a` more in out and copies with one memmove; otherwise (and for lists kept
+narrow or as bits) the loop runs as written, with every check it does, so a range past the end fails
+on the same index with the same message. src may be out itself: only its first len elements are read,
+after the room is made (a self-copy whose range reaches past the old length, which reads elements the
+loop itself pushes, takes the loop as written). a and b are names, numbers, fields and + - * of those.
+vjq's input reading appends each chunk this way: vjq_big 6.67 → 5.94 G (-10.9%, 0.73 → 0.59 s); the
+other workloads within 0.6%. Attack rounds: (1) the first version never fired: the loop's statement
+is wrapped in an expression statement node (my own mistake, not a finding); (2) 1800 (distinct lists
+of four kinds, a self-copy through a struct field within the old length and one past it, a > b,
+a == b, an empty source, a list element's field), 1801 (a range past the end, after an empty range
+with a negative bound), 1802 (a negative start), 1803 (Str sources: a literal, a built string, a view
+s[a..b], a struct field, then one past the end): nothing found.
