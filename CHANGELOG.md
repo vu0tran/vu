@@ -9143,5 +9143,15 @@ message for `for var i, x` was reworded so that the old "keys can't be changed" 
 (targeted 155 checks it); `for i, x in f()?` and `in (f() else [...])`, `for i, var o` over
 optionals, spawn in the loop, big Int- and Str-key maps looked up from the elements (fetched ahead,
 right sums), debug builds of every new output test, and `vu check --index` (the index and element
-get their types for hover): nothing found.
-Not run: the full gate (the machine was shared), arm64, and TSan beyond the targeted suite's own runs.
+get their types for hover): found nothing new; (4) raw consts and `r"""` in an imported module (and
+their error lines there), a generic `for i, x` from another module, `r"...".len` and `.split` on a
+raw string, returning an element or a list built from two indexes out of nested loops, `for i, var sh`
+with `match var` on enum elements: nothing found.
+
+Checked: the targeted tests above and 349 others on loops, slices, splits, literals, strings and the
+struct-of-arrays rewrite (all passed, ThreadSanitizer runs of the par ones included);
+tests/run_fmt.sh (2,713 passed: formatting twice changes nothing, the same C after formatting);
+tests/run_selfhost.sh (fixed point, the seed alone rebuilds it, 71 of 72 edge cases; its two failures
+aren't from this change: r22_13_chain_20000 crashes this machine's clang with the old compiler too, and
+"vuc_seed.c is stale" because the script builds stage 2 without build.sh's `VU_MEMO=off`).
+Not run: the full gate (the machine was shared), arm64, Linux.
