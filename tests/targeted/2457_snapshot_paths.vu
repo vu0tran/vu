@@ -1,0 +1,61 @@
+# attack: moves and new values in branches, if-bindings, continue and closures inside loops: each path's variable states are merged after the branch and checked against the loop's start
+# expect: output 7 1 10
+fn take(own xs: [Int]) -> Int:
+  return xs.len
+
+type P:
+  name: Str
+  tags: [Str]
+
+fn eat(own p: P) -> Int:
+  return p.tags.len
+
+fn first() -> Str:
+  var xs = [1, 2, 3]
+  var t = 0
+  for i in 0..3:
+    if i == 1:
+      t += take(xs)
+      xs = [1]
+    var o: Int? = nil
+    if i > 0: o = i
+    if v = o:
+      let w = [v]
+      t += take(w)
+      if v == 2:
+        t += take(xs)
+        xs = [2]
+        continue
+  t += take(xs)
+  var ys = ["a"]
+  var k = 0
+  while k < 2:
+    k += 1
+    let zs = ys
+    ys = zs
+  return "{t} {ys.len}"
+
+fn second() -> Int:
+  var p = P("a", ["x"])
+  var q = P("b", [])
+  var t = 0
+  var i = 0
+  while i < 4:
+    i += 1
+    let r = P("r", ["{i}"])
+    if i == 2:
+      t += eat(r)
+      continue
+    elif i == 3:
+      q = r
+      if q.name == "r":
+        t += eat(p)
+        p = P("c", [])
+    else:
+      let f = fn(k: Int) => k + r.tags.len
+      t += f(i)
+  t += eat(p) + eat(q)
+  return t
+
+fn main():
+  print(first() + " {second()}")

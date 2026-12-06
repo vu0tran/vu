@@ -1,0 +1,23 @@
+# attack: a move inside an inner loop's branch, reached after inner-scope lets, continue and break, must still be found as a move inside the loop
+# expect: reject 'xs' is moved inside a loop
+fn take(own xs: [Int]) -> Int:
+  return xs.len
+
+fn main():
+  var xs = [1, 2, 3]
+  var t = 0
+  for i in 0..3:
+    let a = [i]
+    if i == 1:
+      let b = [i]
+      if b.len == 1:
+        continue
+      t += take(b)
+    t += take(a)
+    while t < 100:
+      let c = [t]
+      t += take(c)
+      if t > 50:
+        t += take(xs)
+        break
+  print("{t}")

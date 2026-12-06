@@ -2335,6 +2335,9 @@ type Res:
   frm: {Str: Str}
   scopes: [{Str: Bool}]
   modules: {Str: Int}   # every module in the program, imported here or not
+  # the main file of a program with no other modules: every name stands for itself, so the scopes
+  # (only read to tell a local from a module's name) aren't kept
+  plain: Bool = false
 
 fn res_local(r: Res, name: Str) -> Bool:
   for s in r.scopes:
@@ -2382,6 +2385,7 @@ fn res_ty(r: Res, all_own: [{Str: Str}], ctx: Ctx, t: Str, line: Int) -> Str:
   return out
 
 fn res_declare(var r: Res, ctx: Ctx, name: Str, line: Int):
+  if r.plain: return
   if name in r.alias: report(ctx, line, "'" + name + "' is the name of an imported module; use a different name")
   r.scopes[r.scopes.len - 1][name] = true
 
@@ -2448,9 +2452,13 @@ fn res_stmt(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var st: Node):
 
 fn res_expr(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var e: Node):
   if e.k == "name":
-    if not res_local(r, e.name):
-      let k = res_key(r, e.name)
-      if k != "": e.name = k
+    # (a name that would stand for itself is left as it is without looking at the scopes; in a plain
+    # file every name does)
+    if r.plain: return
+    if e.name in r.own:
+      if r.own[e.name] != e.name and not res_local(r, e.name): e.name = r.own[e.name] + ""
+    elif e.name in r.frm:
+      if not res_local(r, e.name): e.name = r.frm[e.name] + ""
     return
   if e.k == "typearg":
     e.ty = res_ty(r, all_own, ctx, e.ty, e.line)
@@ -2701,7 +2709,8 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
         frm[a] = own[m][a] + ""
     var mods: {Str: Int} = {}
     for mk, mv in prefix_of: mods[mk] = index[mv]
-    var r = Res({}, copy_names(own[k]), alias, frm, [], mods)
+    let rplain = k == 0 and alias.len == 0 and frm.len == 0 and mods.len == 0
+    var r = Res({}, copy_names(own[k]), alias, frm, [], mods, rplain)
     res_items(&r, own, fctx, &items[k])
     if k > 0:
       for ii in 0..items[k].len:
