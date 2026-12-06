@@ -1,6 +1,8 @@
-# attack: the two-name form on a list must be rejected with a clear message, not misread
-# expect: reject keys and values
+# attack: the two-name form on a list is enumerate (index, element), not misread as a map's keys and values
+# expect: output 0=1;1=2;
 fn main():
   let xs = [1, 2]
+  var s = ""
   for i, x in xs:
-    print("{x}")
+    s += "{i}={x};"
+  print(s)
