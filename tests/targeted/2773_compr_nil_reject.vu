@@ -1,0 +1,6 @@
+# attack: a comprehension of nil: no element type to build a list of
+# expect: reject can't tell the type of this comprehension's elements
+fn main():
+  let xs = [1, 2]
+  let ys = [nil for x in xs]
+  print("{ys.len}")

@@ -1,0 +1,6 @@
+# attack: a comprehension whose element moves the loop variable out of a list of lists (the for loop's rule: it is bound to part of a value that still owns it)
+# expect: reject can't move 'x'
+fn main():
+  let xs = [[1], [2]]
+  let ys = [x for x in xs]
+  print("{ys.len}")

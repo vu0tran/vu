@@ -668,7 +668,7 @@ fn root_name_node(e: Node) -> Str:
 
 # Variables that evaluating e may change: arguments marked '&' and lists given .push(...) and similar.
 fn mutated_roots(var g: G, e: Node, var out: {Int: Bool}):
-  if e.k == "try" and e.id in g.hoisted: return   # moved before the statement: it has run already
+  if (e.k == "try" or e.k == "compr") and e.id in g.hoisted: return   # moved before the statement: it has run already
   var target = ""
   if e.k == "ref":
     target = root_name_node(e.kids[0])

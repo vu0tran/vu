@@ -1457,6 +1457,40 @@ ask for it: `fma(a, b, c)` is `a * b + c` rounded once (one instruction on most 
 result on every machine).
 Comparisons can't be chained.
 
+### Comprehensions
+
+```
+let ys = [x * 2 for x in xs]                  # a list built by a loop
+let big = [p.name for p in people if p.age > 30]
+let sq = [i * i for i in 0..n by 2]           # ranges as in for: .., ..=, by
+let kv = ["{k}={v}" for k, v in m]            # a map's keys and values
+let pairs = [x * 10 + y for x in 0..3 for y in 0..x if y > 0]   # clauses nest left to right
+let lens = {w: w.len for w in words}          # a map comprehension
+```
+
+A comprehension is the loop you would write, run just before the statement that holds it:
+`[e for x in xs if c]` is `var ys: [T] = []` then `for x in xs: if c: ys.push(e)`, and its value is
+`ys`, moved to where it's used (`{k: v for ...}` assigns `m[k] = v`; a key seen again keeps the last
+value). So everything a loop does applies: it goes through what `for` goes through (lists, slices,
+maps, ranges, `s.chars()` and `s.split(sep)`), it borrows the list as `for x in xs`
+does (an element that would move `x` out of a list of lists, or change the list, is refused as in
+the loop), its counters follow the loop's naming rules (no shadowing a local) and are gone after it,
+a `?` in it fails the function at the first failing pass, and it is a parallel map or filter (below)
+whenever the loop would be one, with room reserved before pushing where the loop gets that. `T` is
+the type of `e` (of `k` and `v`); a `let` with a type, or a `return` from a function whose result is
+a list or map, gives it instead (`let fs: [Float] = [1 for x in xs]`). An element whose type can't be
+told (`nil`, `[]`) needs that annotation; one with no value (a call returning nothing) is an error.
+
+Since it runs before its statement, a comprehension can't be where the statement might not compute
+it: on the right of `and`/`or`, in an `if` expression's value, an `else` fallback, an `elif` or `while`
+condition, a constant or a default; and one that calls functions can't come after a call in the same
+expression (`f(g(), [h(x) for x in xs])` would run `h` before `g`). Name it on a line of its own there.
+
+There is no `xs.map(f)` or `xs.filter(f)`: a comprehension says the same, and as the loop it is, its
+element is computed inline and the loop can run on the pool, where a function taking `f` calls a
+function value on each pass and stays in order. A generic function written in Vu still works as a
+method, with known closures called directly: `fn map[T, U](xs: [T], f: fn(T) -> U) -> [U]`.
+
 ### Unordered sums
 
 A Float sum in order is one long chain of additions, each waiting for the last. To let the CPU
@@ -1539,8 +1573,8 @@ and it then ends without the leak check).
 
 ### Parallel maps and filters
 
-A plain `for` loop that builds lists runs on the thread pool by itself when nothing could tell,
-with the same lists, in the same order, as in order:
+A plain `for` loop that builds lists (a comprehension too: it is such a loop) runs on the thread pool
+by itself when nothing could tell, with the same lists, in the same order, as in order:
 
 ```
 for x in xs: out.push(f(x))           # a map

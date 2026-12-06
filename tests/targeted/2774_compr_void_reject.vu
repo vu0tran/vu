@@ -1,0 +1,9 @@
+# attack: a comprehension whose element calls a function that returns nothing
+# expect: reject this comprehension's value has no value
+fn f(x: Int):
+  print("{x}")
+
+fn main():
+  let xs = [1, 2]
+  let ys = [f(x) for x in xs]
+  print("{ys.len}")

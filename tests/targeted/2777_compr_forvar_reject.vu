@@ -1,0 +1,6 @@
+# attack: a comprehension with for var (it would change the elements it reads)
+# expect: reject a comprehension's loop can't change elements
+fn main():
+  let xs = [1, 2]
+  let ys = [x for var x in xs]
+  print("{ys.len}")

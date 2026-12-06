@@ -3279,6 +3279,98 @@ fn parse_for(var p: Parser) -> Node:
   n.kids.push(body)
   return n
 
+# [e for x in xs if c] (and {k: v for ...}): the loop people write today, kept as a node "compr"
+# (name: its hidden list or map, $cN) whose kids are `var $cN = []` (typed by the checker, comprs in
+# c4_stmt.vu) and the loop that fills it, with any parallel form beside it as for a loop written out:
+#   for x in xs:           (one clause per for, in order, outermost first; an `if c` clause wraps
+#     if c: $cN.push(e)     what follows it; a map's innermost statement is $cN[k] = v)
+# The checker runs both just before the statement holding the comprehension, as for a hoisted '?'.
+fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool) -> Node:
+  var c = new_node(&p, "compr", line)
+  c.name = "$c{c.id}"
+  if is_map: c.op = "map"
+  var heads: [Node] = []
+  while at_kw(p, "for") or (heads.len > 0 and at_kw(p, "if")):
+    let ft = advance(&p)
+    if ft.v == "if":
+      var f = new_node(&p, "if", ft.line)
+      let cnd = parse_expr(&p)
+      f.kids.push(cnd)
+      heads.push(f)
+      continue
+    if at_kw(p, "var"): report(p.ctx, ft.line, "a comprehension's loop can't change elements ('for var'); write the loop out")
+    let name = expect_v(&p, "name", "", "")
+    var name2 = ""
+    if accept_op(&p, ","): name2 = expect_v(&p, "name", "", "")
+    expect(&p, "kw", "in", "")
+    let a = parse_expr(&p)
+    if at_op(p, "..") or at_op(p, "..="):
+      if name2 != "": report(p.ctx, ft.line, "a range loop has one counter: for i in a..b")
+      var r = new_node(&p, "range", ft.line)
+      r.name = name
+      r.flag = take_v(&p) == "..="
+      r.kids.push(a)
+      let b = parse_expr(&p)
+      r.kids.push(b)
+      if at_kw(p, "by"):
+        skip(&p)
+        r.flag2 = true
+        let step = parse_expr(&p)
+        r.kids.push(step)
+      heads.push(r)
+    else:
+      var n = new_node(&p, "each", ft.line)
+      n.name = name
+      n.name2 = name2
+      n.kids.push(a)
+      heads.push(n)
+  if is_map: expect(&p, "op", "}}", "'}}' to end the map comprehension")
+  else: expect(&p, "op", "]", "']' to end the list comprehension")
+  var st = blank_node()
+  if is_map:
+    st = new_node(&p, "assign", line)
+    st.op = "="
+    var ix = new_node(&p, "index", line)
+    var hn = new_node(&p, "name", line)
+    hn.name = c.name + ""
+    ix.kids.push(hn)
+    ix.kids.push(e)
+    st.kids.push(ix)
+    st.kids.push(v)
+  else:
+    st = new_node(&p, "exprstmt", line)
+    var call = new_node(&p, "call", line)
+    var f = new_node(&p, "field", line)
+    f.name = "push"
+    var hn = new_node(&p, "name", line)
+    hn.name = c.name + ""
+    f.kids.push(hn)
+    call.kids.push(f)
+    var arg = new_node(&p, "arg", line)
+    arg.kids.push(e)
+    call.kids.push(arg)
+    st.kids.push(call)
+  var i = heads.len - 1
+  while i >= 0:
+    var b = new_node(&p, "block", heads[i].line)
+    b.kids.push(st)
+    var h = blank_node()
+    swap(&h, &heads[i])
+    h.kids.push(b)
+    st = h
+    i -= 1
+  var lt = new_node(&p, "let", line)
+  lt.name = c.name + ""
+  lt.flag = true
+  if is_map: lt.kids.push(new_node(&p, "map", line))
+  else: lt.kids.push(new_node(&p, "list", line))
+  c.kids.push(lt)
+  if p.plain: c.kids.push(st)
+  else:
+    let pw = parmap_wrap(&p, st)
+    c.kids.push(par_wrap(&p, pw))
+  return c
+
 fn is_assign_op(v: Str) -> Bool:
   return v == "=" or v == "+=" or v == "-=" or v == "*=" or v == "/=" or v == "%=" or v == "&=" or v == "|=" or v == "^=" or v == "+%=" or v == "-%=" or v == "*%=" or v == ">>>="
 
@@ -3688,6 +3780,9 @@ fn parse_primary(var p: Parser) -> Node:
     while not at_op(p, "]"):
       var x = parse_expr(&p)
       parse_handled(&p, &x)
+      if at_kw(p, "for"):
+        if n.kids.len > 0: report(p.ctx, cur_line(p), "a list comprehension has one value before its 'for': [e for x in xs]")
+        return parse_compr(&p, t.line, x, blank_node(), false)
       n.kids.push(x)
       if not accept_op(&p, ","): break
     expect(&p, "op", "]", "")
@@ -3697,10 +3792,11 @@ fn parse_primary(var p: Parser) -> Node:
     while not at_op(p, "}}"):
       var pair = new_node(&p, "pair", cur_line(p))
       let k = parse_expr(&p)
-      pair.kids.push(k)
       expect(&p, "op", ":", "")
       var v = parse_expr(&p)
       parse_handled(&p, &v)
+      if n.kids.len == 0 and at_kw(p, "for"): return parse_compr(&p, t.line, k, v, true)
+      pair.kids.push(k)
       pair.kids.push(v)
       n.kids.push(pair)
       if not accept_op(&p, ","): break

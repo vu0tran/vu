@@ -1,0 +1,16 @@
+# attack: a comprehension that calls functions, inside a call whose earlier argument already called one (running it first would reorder the output)
+# expect: reject this comprehension is inside an expression that already did something before it
+fn g() -> Int:
+  print("g")
+  return 1
+
+fn h(x: Int) -> Int:
+  print("h")
+  return x
+
+fn two(a: Int, b: [Int]) -> Int:
+  return a + b.len
+
+fn main():
+  let xs = [1, 2]
+  print("{two(g(), [h(x) for x in xs])}")

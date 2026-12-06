@@ -1,0 +1,6 @@
+# attack: a comprehension in a while condition (run once before the loop it would not see the list change)
+# expect: reject a comprehension can't be used in a while condition
+fn main():
+  var xs = [1, 2]
+  while [x for x in xs].len < 5: xs.push(1)
+  print("{xs.len}")

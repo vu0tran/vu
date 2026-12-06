@@ -1,0 +1,34 @@
+# attack: a ? inside a comprehension's element and in its filter, in a function that throws: it belongs to the loop (stops it, and the function, at the first failure); the comprehension as a return value and as an argument
+# expect: output [1,22,333] fail:bad digit [3] 0 sum=6
+fn digit(s: Str) -> Int throws:
+  let v = int(s) else fail "bad digit"
+  return v
+
+fn ok(s: Str) -> Bool throws:
+  let v = digit(s)?
+  return v > 2
+
+fn all(ss: [Str]) -> [Int] throws:
+  return [digit(s)? for s in ss]
+
+fn big(ss: [Str]) -> [Int] throws:
+  return [digit(s)? for s in ss if ok(s)?]
+
+fn total(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs: t += x
+  return t
+
+fn sum_all(ss: [Str]) -> Int throws:
+  return total([digit(s)? for s in ss])
+
+fn main():
+  let a = all(["1", "22", "333"]) else [-1]
+  var msg = ""
+  match all(["1", "x", "3"]):
+    ok(v): msg = "ok {v.len}"
+    err(e): msg = "fail:" + e
+  let b = big(["1", "3", "2"]) else [-1]
+  let c = (big([]) else [-1]).len
+  let d = sum_all(["1", "2", "3"]) else -1
+  print(to_json(a) + " " + msg + " " + to_json(b) + " {c} sum={d}")

@@ -9654,3 +9654,67 @@ passed, 0 failed; tests/run_lib.sh (par loops in exported functions): 16 passed;
 2621 (sanitizers clean, C audited), and the generated C of the pool path (`-DVU_PAR`, no OpenMP)
 audited with gcc-14 -Wall -Wextra: no warnings. Not checked: the full gate, Linux and arm64, and
 wall times on a quiet machine.
+## Comprehensions (and why there is no .map/.filter)
+
+`[x * 2 for x in xs]`, `[x for x in xs if x > 1]`, `[i * i for i in 0..n by 2]`, `["{k}={v}" for k,
+v in m]`, nested clauses (`[x * 10 + y for x in 0..3 for y in 0..x if y > 0]`) and map comprehensions
+(`{w: w.len for w in words}`) were parse errors; now they're the loop people write. The parser turns
+one into a node `compr` holding `var $cN = []` and the loop that fills it (`for x in xs: if c:
+$cN.push(e)`, or `$cN[k] = v`), and wraps that loop as it wraps any loop written out (parmap_wrap,
+par_wrap), so the comprehension is a parallel map or filter exactly when the loop would be. The
+checker runs the two just before the statement holding the comprehension, at the same point as a
+hoisted `?` (hoist_tries, c4_stmt.vu: `comprs`), and the comprehension's value is `$cN` moved out.
+The element type comes from probing the element with the loop's counters declared in a throwaway
+scope (`compr_type`); a `let` with a type or a `return` from a function returning a list or map gives
+it instead (`let fs: [Float] = [1 for x in xs]`). Everything else (borrowing the list looped over,
+the for loop's move rules for the element, counters that can't shadow locals, a `?` failing at the
+first failing pass, reserve before pushing, `vu check --checks`) is the loop's own.
+
+Measured: `let ys = [work(x) for x in xs if x % 3 == 0]` and the same three lines written out compile
+to the same C, line for line (6,539 lines each, release build), up to temporary names and the source
+line numbers in `VU_AT`; both are parallel filters.
+
+Where a statement might not compute it (the right of `and`/`or`, an if expression's value, an `else`
+fallback, an `elif` or `while` condition, a const or a field default) a comprehension is refused with
+a hint to name it on a line of its own, as `?` is; and one that calls functions is refused after a
+call in the same expression (it would run first).
+
+**No `.map(f)`/`.filter(f)`.** They can't be cheap where it counts: a function taking `f` calls a
+function value on each pass, and a loop that does is kept in order (`vu check --checks` on a generic
+`fn map[T, U](xs: [T], f: fn(T) -> U) -> [U]`: "kept in order on one thread: it calls a function value
+(f)"), where the comprehension is a parallel map. Rewriting `xs.map(fn(x) => e)` into a comprehension
+would hijack programs that define their own `map` or `filter`, as tests/targeted/428_closure_basics.vu
+and ts/lsupp.vu do (methods are any function
+whose first parameter takes the receiver). Such a generic function written in Vu keeps working as a
+method, with known closures called directly; SPEC says comprehensions are the way.
+
+Attack rounds (tests 2760-2779, 12 parser cases r40_compr_* in tests/selfhost):
+1. Lists, ranges with `by` and `..=`, map keys and values, nested and filtered clauses, map
+   comprehensions, Str fields of structs, generics, closures (an expression body, nested functions,
+   closures as elements), `?` in the element and the filter, typed lets and returns, empty
+   iterables, a panicking parallel comprehension, nested comprehensions as element and as iterable,
+   one inside a loop that is itself a parallel map, misuse (moves, shadowing, `and`, `while`, `elif`,
+   `nil`, void elements, order of calls, Str, `for var`, changing the list). Found: a comprehension
+   as another's element failed ("can't be used here": probing the outer element generated the inner
+   one; a probe now types it without running it, `g.probing`); doubled hints in the refusals; a Str
+   looped over reported "can't tell the type of an empty list" (now the for loop's message); a
+   second element before `for` (`[1, x for x in xs]`) reported "expected ']'" (now says a
+   comprehension has one value).
+2. Fields and slices looped over, a comprehension as the list of a parallel map, `&` arguments in
+   the element, `else return` in the element, `?` and comprehensions in one statement, Int lists kept
+   narrow, a comprehension inside `par for`, `for var`, `match`, repeated map keys, modules, `vu
+   lsp` hover and definition on a comprehension's counter, a generic function moving struct
+   elements. Found: a slice of a list looped over (`[f(x) for x in b.items[10..20000]]`) was typed as
+   a Str (static_type takes every slice for one), so the loop reported "needs a list"; the probe now
+   types a list's slice as the list.
+3. Comprehensions inside sums, searches, unordered loops and pipelines (each loop kind's parallel
+   form copies the body with the comprehension in it), a parallel comprehension under ThreadSanitizer
+   (clang, macOS), fmt of multi-line comprehensions (unchanged, and a second run changes nothing).
+   Nothing found.
+
+Each output test passed tests/try.sh (ASan, UBSan and LSan clean, the C audited), in debug and
+release builds; the whole targeted suite passed (1,441 passed, 0 failed), and run_selfhost's edge cases
+(the 12 new ones as recorded; r22_13_chain_20000 differs here because Apple clang crashes on it, and
+the script's seed check differs because it builds without build.sh's VU_MEMO=off; neither was rerun before this
+change). Not checked: the full gate (not run), Linux and arm64. Seen and left alone: `vu fmt` writes
+`0..(n % 7)` as `0.. (n % 7)` (in any range, not only a comprehension's; the C is the same).

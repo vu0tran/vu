@@ -1,0 +1,6 @@
+# attack: a comprehension whose element changes the list it goes through (the loop borrows it, as a for loop does)
+# expect: reject can't be modified while the loop/binding
+fn main():
+  var xs = [1, 2]
+  let ys = [xs.pop() for x in xs]
+  print("{ys.len}")

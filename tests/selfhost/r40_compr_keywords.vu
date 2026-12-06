@@ -1,0 +1,5 @@
+fn main():
+  let xs = [1, 2, 3]
+  let ys = [x in [2] for x in xs if not (x in [3]) or x == 3]
+  let zs = [x for x in xs if x > 1 and x < 3]
+  print("{ys.len} {ys[1]} {zs.len}")
