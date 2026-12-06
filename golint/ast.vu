@@ -179,10 +179,10 @@ fn reloc(x: Int, base: Int) -> Int:
   return x
 
 fn items(t: Ast, l: Int) -> [Int]:
-  var out: [Int] = []
-  if l < 0: return out
+  if l < 0: return []
   let start = t.a[l]
-  for i in 0..t.b[l]: out.push(t.L[start + i])
+  # (a copy of the slice: one allocation of the right size and a memcpy)
+  var out = t.L[start..start + t.b[l]]
   return out
 
 fn count(t: Ast, l: Int) -> Int:
