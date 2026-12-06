@@ -8963,14 +8963,16 @@ runs, base = the branch before this change:
 
 | workload | wall before | after | CPU use before | after |
 |---|---|---|---|---|
-| par_skew cluster 2000 1000000 (10 threads) | 3.16 s | 1.24 s | 172% | 448% |
+| par_skew cluster 2000 1000000 | 2.98 s | 0.94 s | 184% | 589% |
 | par_skew cluster, 4 threads (3 runs each) | 3.30-3.76 s | 1.50-1.96 s | 146-165% | 283-359% |
-| par_skew tri 3000 2000 (pass i costs i) | 2.86 s | 2.43 s | 438% | 511% |
-| par_skew half 2000 1000000 (one pass = half) | 3.24 s | 3.05 s | 171% | 178% |
+| par_skew tri 3000 2000 (pass i costs i) | 2.63 s | 2.45 s | 474% | 509% |
+| par_skew fine 200000 2000 | 0.23 s | 0.22 s | 404% | 441% |
+| par_skew half 2000 1000000 (one pass = half), 3 runs | 3.24 s | 3.05 s | 171% | 178% |
 
-`half` can't get faster: its one pass is half the work, and the wall time is that pass (the
-thread running it already had little else). `tri` had a tail of about one chunk; with the machine
-this loaded the difference is within the noise, so it isn't claimed.
+(cluster, tri and fine: before and after run in turn, 5 times each, load average 25 to 33.) `half`
+can't get faster: its one pass is half the work, and the wall time is that pass (the thread running
+it already had little else). `tri` had a tail of about one chunk; its 7% is inside this machine's
+noise today, so it isn't claimed.
 
 Instructions (G, median of 5; the loops that don't change get the same count within noise):
 
@@ -8985,8 +8987,8 @@ Instructions (G, median of 5; the loops that don't change get the same count wit
 
 `fine` (2,000 par loops of 200,000 one-line passes, 160 chunks of about 1 us each a loop) is the
 worst case: +1.2% instructions (7 interleaved runs each), about half of it the two clock reads a
-batch (taking them out: 6.92 to 6.88 G) and half the slot's bookkeeping. Its wall time couldn't be
-compared on the loaded machine.
+batch (taking them out: 6.92 to 6.88 G) and half the slot's bookkeeping. Its wall time didn't
+change (above).
 
 Not done: a cluster of heavy passes among passes a thousand times cheaper is still run by one
 thread when one batch, sized by the cheap passes before it, covers the whole cluster (test 2641's
