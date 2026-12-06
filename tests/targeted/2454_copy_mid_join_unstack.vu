@@ -1,0 +1,18 @@
+# attack: joining and stack-built strings copied out copy 17 to 32 bytes with four overlapping loads: every length from 0 to 40, as join items, separators and interpolations kept in a list
+# expect: output 860 1780 933 521924383 ghijklmnopqrstuvwxyz:20 fghijklmnopqrstuvwxyzABCDEFGHIJKL:33
+fn main():
+  let al = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+  var items: [Str] = []
+  for n in 0..41: items.push(al[n % 7..n % 7 + n])
+  var h = 0
+  let doc = "|".join(items)
+  for i in 0..doc.len: h = (h * 131 + int(doc[i])) % 1000000007
+  let doc2 = "<-0123456789abcdefghij->".join(items)
+  for i in 0..doc2.len: h = (h * 131 + int(doc2[i])) % 1000000007
+  var built: [Str] = []
+  for n in 0..41:
+    let s = "{items[n]}:{n}"
+    built.push(s)
+  let doc3 = "".join(built)
+  for i in 0..doc3.len: h = (h * 131 + int(doc3[i])) % 1000000007
+  print("{doc.len} {doc2.len} {doc3.len} {h} {built[20]} {built[33]}")
