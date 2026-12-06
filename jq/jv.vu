@@ -35,6 +35,7 @@ type St:
   hmask: Int
   nint: Int
   ilog: [Int]
+  ihash: [Int]       # each ilog entry's hash_span (grow_heads and undoing need it again)
   av: [V]
   ao: [Int]
   an: [Int]
@@ -84,7 +85,7 @@ type St:
   esc_tab: [Int]     # per byte: 1 when JSON output escapes it (controls, quote, backslash, DEL)
 
 fn new_store() -> St:
-  var st = St(b: [], so: [], sl: [], knext: [], heads: [0] * 1024, hmask: 1023, nint: 0, ilog: [], av: [], ao: [], an: [], ok: [], ov: [], oo: [], on: [], tv: [], tk: [], tw: [], seen: [], seenat: [], stamp: 1, mb: 0, ms: 0, mav: 0, ma: 0, mok: 0, mo: 0, mil: 0, pp: 0, pend: 0, perr: "", pline: 1, plinestart: 0, depth: 0, out: [], indent: 2, tab: false, sortkeys: false, ascii: false, color: false, colors: [], lit_ok: true, nanv: V(K_NUM, 0.0 / 0.0), oix_at: [], oix: [], mix: 0, maxdepth: 256, keepdups: false, numid: 0, esc_tab: [0] * 256)
+  var st = St(b: [], so: [], sl: [], knext: [], heads: [0] * 1024, hmask: 1023, nint: 0, ilog: [], ihash: [], av: [], ao: [], an: [], ok: [], ov: [], oo: [], on: [], tv: [], tk: [], tw: [], seen: [], seenat: [], stamp: 1, mb: 0, ms: 0, mav: 0, ma: 0, mok: 0, mo: 0, mil: 0, pp: 0, pend: 0, perr: "", pline: 1, plinestart: 0, depth: 0, out: [], indent: 2, tab: false, sortkeys: false, ascii: false, color: false, colors: [], lit_ok: true, nanv: V(K_NUM, 0.0 / 0.0), oix_at: [], oix: [], mix: 0, maxdepth: 256, keepdups: false, numid: 0, esc_tab: [0] * 256)
   for i in 0..1024: st.heads[i] = -1
   for i in 0..32: st.esc_tab[i] = 1
   st.esc_tab[34] = 1
@@ -149,11 +150,12 @@ fn undo_to(var st: St, e: [Int]):
   var i = st.ilog.len - 1
   while i >= e[6]:
     let id = st.ilog[i]
-    let h = hash_span(st, st.so[id], st.sl[id] >> SF_SHIFT) & st.hmask
+    let h = st.ihash[i] & st.hmask
     st.heads[h] = st.knext[id]
     st.nint -= 1
     i -= 1
   st.ilog.truncate(e[6])
+  st.ihash.truncate(e[6])
   st.b.truncate(e[0])
   st.so.truncate(e[1])
   st.sl.truncate(e[1])
@@ -176,11 +178,12 @@ fn reset(var st: St):
   var i = st.ilog.len - 1
   while i >= st.mil:
     let id = st.ilog[i]
-    let h = hash_span(st, st.so[id], st.sl[id] >> SF_SHIFT) & st.hmask
+    let h = st.ihash[i] & st.hmask
     st.heads[h] = st.knext[id]
     st.nint -= 1
     i -= 1
   st.ilog.truncate(st.mil)
+  st.ihash.truncate(st.mil)
   st.b.truncate(st.mb)
   st.so.truncate(st.ms)
   st.sl.truncate(st.ms)
@@ -377,14 +380,15 @@ fn grow_heads(var st: St):
   st.hmask = nb - 1
   for q in 0..st.ilog.len:
     let id = st.ilog[q]
-    let h = hash_span(st, st.so[id], st.sl[id] >> SF_SHIFT) & st.hmask
+    let h = st.ihash[q] & st.hmask
     st.knext[id] = st.heads[h]
     st.heads[h] = id
 
 # The canonical id of the string at b[off..off+n], adding it as a new string (over those bytes)
 # when it isn't interned yet.
 fn intern_span(var st: St, off: Int, n: Int, flags: Int) -> Int:
-  let h = hash_span(st, off, n) & st.hmask
+  let hf = hash_span(st, off, n)
+  let h = hf & st.hmask
   var id = st.heads[h]
   while id >= 0:
     if st.sl[id] >> SF_SHIFT == n:
@@ -400,8 +404,9 @@ fn intern_span(var st: St, off: Int, n: Int, flags: Int) -> Int:
   st.knext[nid] = st.heads[h]
   st.heads[h] = nid
   st.ilog.push(nid)
+  st.ihash.push(hf)
   st.nint += 1
-  if st.nint > st.heads.len * 2: grow_heads(&st)
+  if st.nint > st.heads.len: grow_heads(&st)
   return nid
 
 # The canonical (interned) id for string id s.
