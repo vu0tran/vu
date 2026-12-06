@@ -740,6 +740,8 @@ fn build(fs: Fs, ffi: Ffi, files: [Str], shown: [Str], threads: Int, full: Bool,
     else: g.shown[shown[i]] = g.at[files[i]]
   if threads <= 1 or todo.len < 8:
     var rs = new_rs()
+    # (kind_of from the folders' listings, as the workers do: the walk listed the linted folders)
+    rs.rv.lk.push(own fn(p: Str) -> Int => lcache.listed_kind(ffi, p))
     var k = 0
     while k < todo.len:
       let ji = todo[k].idx

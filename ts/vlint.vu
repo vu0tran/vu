@@ -434,12 +434,14 @@ fn config_names() -> [Str]:
   return [".oxlintrc.json", ".oxlintrc.jsonc", "oxlint.config.ts", "oxlint.config.mts"]
 
 # The configuration file in a folder ("" none; "!" more than one)
-fn config_in(fs: Fs, dir: Str) -> Str:
+# (a folder the walk listed answers from its listing: no stat a name)
+fn config_in(fs: Fs, ffi: Ffi, dir: Str) -> Str:
   var found = ""
   var n = 0
   for nm in config_names():
     let p = dir + "/" + nm
-    if fs.exists(p) and not fs.exists(p + "/"):
+    let k = lcache.walked_kind(ffi, p)
+    if k == 1 or (k < 0 and fs.exists(p) and not fs.exists(p + "/")):
       if n == 0: found = p
       n += 1
   if n > 1: return "!" + found
@@ -659,7 +661,7 @@ fn spec_ta(fs: Fs, os: Os, ffi: Ffi, a: Args, o: lout.Opts, root_path: Str, file
           found = seen[d]
           break
         chain.push(d + "")
-        let c = config_in(fs, d)
+        let c = config_in(fs, ffi, d)
         if c.startswith("!"): return none
         if c != "" and c != root_path:
           found = confs.len
@@ -1800,7 +1802,7 @@ fn run(fs: Fs, os: Os, ffi: Ffi, av: [Str], var sk: Sink) -> Int throws:
   else:
     var d = cwd + ""
     while d != "":
-      let c = config_in(fs, d)
+      let c = config_in(fs, ffi, d)
       if c.startswith("!"):
         fail config_error(o, "Failed to parse oxlint configuration file.\n", "Multiple oxlint configuration files found in {d}")
       if c != "":
@@ -1849,7 +1851,7 @@ fn run(fs: Fs, os: Os, ffi: Ffi, av: [Str], var sk: Sink) -> Int throws:
           found = seen[d]
           break
         chain.push(d + "")
-        let c = config_in(fs, d)
+        let c = config_in(fs, ffi, d)
         if c.startswith("!"): fail config_error(o, "Failed to parse oxlint configuration file.\n", "Multiple oxlint configuration files found in {d}")
         if c != "" and c != root_path:
           found = cf.dirs.len
