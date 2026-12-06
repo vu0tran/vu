@@ -1,0 +1,50 @@
+# One task that computes for a long time without waiting, and pairs of tasks that pass a counter back
+# and forth over channels. Usage: tasks_skew [PAIRS] [ROUNDS] [HOG] [FIRST] (FIRST=1: the long task
+# is spawned before the pairs, so the threads in turn give it main's own thread)
+# A task that has started stays on its thread, so a ping-pong task that shares a thread with the
+# long computation can't run until the computation ends, even while other cores are idle; this
+# measures how much of the ping-pong work is held up that way (wall time against CPU time).
+
+fn hog(n: Int, own done: Chan[Int]):
+  var x = 1
+  for i in 0..n:
+    x = x *% 6364136223846793005 +% 1442695040888963407
+    x = x ^ (x >> 29)
+  done.send(x & 1023)
+
+fn ping(rounds: Int, own inbox: Chan[Int], own outbox: Chan[Int], own done: Chan[Int]):
+  var last = 0
+  for r in 0..rounds:
+    outbox.send(r)
+    last = inbox.recv() else return
+  done.send(last)
+
+fn pong(rounds: Int, own inbox: Chan[Int], own outbox: Chan[Int]):
+  for r in 0..rounds:
+    let v = inbox.recv() else return
+    outbox.send(v + 1)
+
+fn main(os: Os) throws:
+  let pairs = arg(1, 4)
+  let rounds = arg(2, 20000)
+  let n = arg(3, 600000000)
+  let first = arg(4, 0)
+  let t0 = os.clock()
+  let pdone: Chan[Int] = chan(pairs + 1)
+  let hdone: Chan[Int] = chan(1)
+  if first == 1: spawn hog(n, hdone.share())
+  for p in 0..pairs:
+    let a: Chan[Int] = chan(1)
+    let b: Chan[Int] = chan(1)
+    spawn pong(rounds, a.share(), b.share())
+    spawn ping(rounds, b, a, pdone.share())
+  if first != 1: spawn hog(n, hdone.share())
+  var total = 0
+  for k in 0..pairs:
+    total += pdone.recv()?
+  let tp = os.clock() - t0
+  total += hdone.recv()?
+  let th = os.clock() - t0
+  # (timings on stderr: stdout stays the same from run to run)
+  eprint("ping-pong done at {tp:.3}s, everything at {th:.3}s")
+  print("{total}")
