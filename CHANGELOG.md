@@ -8285,3 +8285,54 @@ values read from other lists; calc's time is mostly allocating its tree nodes. A
 4. Row proofs: rows shorter than the first, a row replaced or pushed to inside the loop, a row
    index that moves in the inner loop, a row chosen by a field, a row index past the end (2007-2010;
    the panics match the compiler before the change). Nothing found. The full gate was not run.
+
+## A faster compiler: literal compares, the parser's tokens, lean check and debug builds
+
+Profiling `vuc check vuc.vu` and `vuc build vuc.vu --debug --emit-c` (xctrace, and a call counter
+built with `-finstrument-functions`) found these:
+
+- `s == "text"` and `s != "text"`, with the literal on either side, compare the string's length and
+  then its bytes against the literal's bytes as constants (`vu_str_eq_lit`, inlined: one or two
+  loads up to 16 bytes, memcmp past that). No Str is made for the literal. This applies to every
+  program; the compiler's own source has thousands of these compares on token kinds and node kinds.
+- The parser no longer copies a token it only skips, or one where it only reads the line or the
+  text (`skip`, `take_line`, `take_v`, `expect`, `expect_v`).
+- Lean builds: `vu check` (without `--checks`), debug builds and plain `vu run` skip the analyses
+  that only optimizations read: thread_scan, the `*_prepare` passes, field ranges, autopar facts,
+  from_json views, element facts, hash caches, tree sums, bits, narrow lists and regions. Release
+  builds (and `--profile`) run them all, and their C is the same, byte for byte. A debug build's
+  C is about 5% smaller (no specialized copies).
+- Finding a Str's last use in a block (where a copy can become a move) follows only the names that
+  can be in the block's scope, plus the compiler's own `$` names. It used to count every name
+  mentioned anywhere in the block, including field and function names.
+
+Measured against 7d298ae3 (instructions retired, median of 3 to 5 runs, Apple M1 Max; every
+output's md5 the same): vuc check 2.600 → 2.161 G (-17%), vuc building C (debug) 2.932 → 2.459 G
+(-16%). Step by step, for check and building C: literal compares 2.60 → 2.46 and 2.93 → 2.79; the
+parser 2.46 and 2.79 (2.477 → 2.460 for check); lean builds 2.46 → 2.18 and 2.79 → 2.49; last use
+2.18 → 2.16 and 2.49 → 2.46. The rest of the suite: vjq 2.038 → 1.998 G, json, bt, nbody, fannkuch,
+nsieve, mandel, spectral, render and vjq_big within 0.5%. vlint (2.08 → 1.98) and vgolint
+(18.58 → 18.73) run on several threads, and their counts move about 10% between runs, so they show
+nothing either way. Attack rounds:
+1. Literal compares: literals of 0 to 20 bytes (every size class of the loads), copies and views
+   changed at the first, middle and last byte, the literal on the left, `!=`, escapes, a zero byte
+   and UTF-8 (2100); call results, interpolations, pops, chars, slices, concatenations and map
+   values, with side effects counted (2101). run_quick on str, match, eq, cmp and text: 158 passed.
+   Nothing found.
+2. The parser: run_selfhost.sh unchanged (only the two known macOS failures); the C of vuc.vu the
+   same. Nothing found.
+3. Lean builds: `vu check` gave the same output and exit code with the old and new compilers on
+   1,367 targeted programs, and every output test run with `vu run` (a lean debug build) printed
+   what it expects. The release C of every targeted test, example, module program and tool
+   (vlint, vgolint, vjq, vuc) is the same as before. A debug-built vuc checks vuc.vu. Nothing found.
+4. Last use: the first version changed the release C of 8 programs (1666-1668, 487-489, 501, 758):
+   the compiler's own `$t` names (a hoisted `?`), which are declared while the block is generated,
+   weren't followed, so a move became a copy. Fixed by following every `$` name. After that, release
+   and debug C were the same as before for all 1,446 programs, check output the same on 1,367, and
+   there is a new test of last uses in nested blocks, loops, hoisted `?` and `own` arguments (2102).
+   run_quick on move, last, str, own, hoist and try: 296 passed. run_debug.py passed; run_cli.sh
+   passed except the known macOS `--static` failure. Nothing more found.
+
+Not checked: the full gate (not run for this batch). A `--profile` build of vuc hung once (99% CPU)
+on its eighth `check` run in a loop. That build was only for profiling, and the hang wasn't
+investigated or reproduced.
