@@ -1,0 +1,34 @@
+# attack: main returning from inside a match arm, a while and nested blocks, with handles and closures in scope
+# expect: output 10 abc 6 42 nested
+type Op:
+  Add(xs: [Int])
+  Say(s: Str)
+
+fn mk(i: Int) -> Op:
+  if i % 2 == 0: return Add([i, i + 1])
+  return Say("s{i}")
+
+fn main():
+  let sh = share({"a": [1, 2, 3]})
+  let names = ["a", "b", "c"]
+  var acc = ""
+  for n in names: acc += n
+  let f = own fn(x: Int) => x + names.len
+  let results: Chan[Int] = chan(2)
+  results.send(42)
+  var i = 0
+  var total = 0
+  while i < 10:
+    let op = mk(i)
+    match op:
+      Add(xs):
+        total += xs[0]
+        if i == 4:
+          var inner: [[Str]] = [["x"], ["y", "z"]]
+          inner[1].push("w")
+          let got = results.recv() else 0
+          print("{total + 4} {acc} {sh.value["a"].len + f(0)} {got} nested")
+          return
+      Say(s): total += s.len - s.len
+    i += 1
+  print("not reached")

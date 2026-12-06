@@ -303,6 +303,13 @@ fn gen_fn(var g: G, items: [Node], name: Str):
     return
   gen_fn_node(&g, items[ii], name)
 
+# Whether a node, or one inside it, is named len (a generic type's field: nn_expr)
+fn node_names_len(e: Node) -> Bool:
+  if e.name == "len": return true
+  for c in e.kids:
+    if node_names_len(c): return true
+  return false
+
 fn gen_fn_node(var g: G, node: Node, name: Str):
   g.tmpn = 0   # (temporaries are numbered within a function, so a change to one leaves the others' C as it was)
   let params = copy_params(g.fns[name].params)
@@ -377,6 +384,23 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     for b in kb:
       let eq = find_byte(b, '=', 0)
       if b[0..eq] == pa.name: g.known[lookup(g, pa.name)] = b[eq + 1..b.len]
+  # (vu check throws the C away: nn only picks how an index is checked)
+  if not g.c_off:
+    if not g.len_field_known:
+      var lf = false
+      for sn, si in g.structs:
+        for f in si.fields:
+          if f.name == "len": lf = true
+      for en, ei in g.enums:
+        for v in ei.variants:
+          for f in v.fields:
+            if f.name == "len": lf = true
+      # (and generic types, whose uses may first be made while a later function is generated)
+      for tn2, tnode in g.gtype_nodes:
+        if node_names_len(tnode): lf = true
+      g.len_field = lf
+      g.len_field_known = true
+    g.nn = nn_names(g, node.kids[1], params)
   var sig = ""
   if g.is_main:
     sig = "static int vu_main(void)"
@@ -400,11 +424,14 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   let div = stmts(&g, node.kids[1])
   if not div:
     if ret != "~void": err(g, node.line, "function '" + disp(name) + "' must end with a return (it returns " + tn(ret) + ")")
+    g.main_exit = g.is_main
     emit_drops_from(&g, 0)
+    g.main_exit = false
     if g.is_main: emit(&g, "return 0;")
     elif g.fails: emit(&g, "return (" + ct(g, g.rett) + "){{0}};")
   g.src_line = 0
   g.known = {}
+  g.nn = {}
   if g.cur_kbase != "": g.rep_mute -= 1
   g.cur_kbase = ""
   g.sigs.push(sig)

@@ -8364,3 +8364,57 @@ them again), -j 3 14.38 → 14.42 G, -j 10 16.52 → 16.77 G. `golint/tools/vari
 module of both directions (`tools/variants/`, which `go vet` passes) with -j 1 to 4 and fails on any
 finding: the old vgolint fails with -j 1 (two findings), and so did a first version of the fix that
 reused a `p` already loaded under its plain key. The full gate was not run.
+
+## Ordinary programs, round 2: index checks, list headers, exit, lent fields (bench/workloads)
+
+Profiling the nine workloads again found these, all general:
+
+- Indexes known never negative get one signed comparison (`vu_atn`, `vu_str_atn`) instead of the
+  unsigned one. They cost the same, but the C compiler drops the signed one under a test of the same
+  index (`if l >= h.len: break`, `l + 1 < h.len and h[l + 1] ...`), which it can't do for the unsigned
+  one. An index counts when it is built from literals, `.len`, and Int locals bound only by `let`
+  and range loops (and assigned only such values) with `+ * / | ^ % >> & max min`; parameters,
+  consts, names changed through `&` or as a method's receiver, and names bound any other way don't.
+  `.len` doesn't count in a program where some struct or enum (generic ones included) has a field
+  named `len`. `vu check` skips the analysis.
+- A narrow `[Int]`'s out-of-line changes (growing, widening, narrowing past 2^20 elements,
+  `[v] * n`) work on a copy of its header, so the C compiler keeps a local list's length and buffer
+  in registers in the loop around them instead of reloading them after every call.
+- Main's last drops are left out of release builds for values that hold only memory (strings,
+  lists, maps, structs and enums of those): the process exits next. Sanitizer and `--malloc` builds
+  keep them, so leak checks still see every free.
+- A struct literal made only to be lent to a call (`csv_line(Sale(i, regions[r], ...))`) lends its
+  Str fields' bytes from the variables they're read from instead of copying them, when the callee is
+  a Vu function with no `var` or `own` parameters and the arguments contain no `&`, call, closure or
+  method call that could change or free what's lent.
+- A call of `main` is now an error: its C (`fn_main()`) never compiled.
+
+Measured against 7d298ae3 (instructions retired, median of 3, Apple M1 Max; every output's md5 the
+same): graph 2.366 → 1.960 G (-17%), vm 1.741 → 1.542 G (-11%), csvroll 3.533 → 3.487 G (-1.3%),
+sortrecs 2.991 → 2.970 G (-0.7%); calc 5.02-5.19 G both before and after (it runs on threads, and
+varies by 3% from run to run), lru 3.99 → 4.00 G, hof 4.26 → 4.25 G, wordfreq 2.61 G, life 1.900 →
+1.919 G. The life difference doesn't come from the C: the C of every commit in the round, compiled
+the same way, measures 1.922-1.924 G. The benchmark suite: vgolint 18.63 → 18.44 G, bt 1.526 →
+1.515 G, vuc check 2.639 → 2.647 G, vuc building C 2.965 → 3.005 G (+1.3%: it does the analyses
+above), the rest within 0.3%. Attack rounds:
+1. Exit drops: values made in nested scopes and loops, main returning from a match arm, a while
+   and nested blocks, with channels, a Shared value and an own closure in scope (2050, 2052). Found a bug older than the change: a call of `main` made C that
+   didn't compile; it's rejected now (2051). Round 2 found nothing.
+2. Never-negative indexes: a match binder, a const named like a local, a closure parameter, `&`,
+   a method's receiver and `-=`, a range counting down from a negative start, a struct field named
+   `len`, an index one past the end, swap with an index from `find`, and a heap and a scan checked
+   against Python (2053-2061). Nothing found in two rounds. A third round, after the analysis was made
+   cheaper, found a bug in this round's own change: a generic struct's field named `len`, first used
+   in a function generated after another one, didn't count, so an index made from it lost its
+   `i < 0` check and could read before the list (2065). Fixed; the panic matches the compiler before
+   the change.
+3. List headers: pushes past capacity, widening by a push and by a store, narrowing past 2^20
+   elements, `[v] * n`, all in loops with pops (2062). Nothing found.
+4. Lent fields: the callee copying the fields, returning one, keeping one in a list, a map, a struct
+   it returns, a closure or an optional, growing a copy, with the strings lent then replaced so the
+   sanitizers would see a freed one read (2063 and a scratch program); and literals that must keep
+   copying: an `own` parameter, `&` or a method call in another argument, a nested literal, writing
+   through a `Shared` value's `.unique` (rejected: it needs a `var` parameter) (2064). Nothing found
+   in two rounds. My own mistakes in tests (not findings): `by` used as a name, a closure written
+   with `:`, a borrowed struct returned without copying, a hand-computed expected value. The full gate
+   was not run.

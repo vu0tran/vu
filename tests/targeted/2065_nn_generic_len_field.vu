@@ -1,0 +1,18 @@
+# attack: a generic struct's field named len (first used in a later function) can be negative: an index made from it keeps the check that catches i < 0
+# expect: panic out of bounds
+type Span[T]:
+  len: Int
+  v: T
+
+fn first(xs: [Int]) -> Int:
+  return xs[0]
+
+fn pick(xs: [Int]) -> Int:
+  let s = Span(-2, 0)
+  let i = s.len
+  return xs[i]
+
+fn main():
+  let xs = [1, 2, 3]
+  print("{first(xs)}")
+  print("{pick(xs)}")

@@ -3,6 +3,12 @@ static inline @@E@@ *vu_at_@@M@@(@@L@@ *l, int64_t i, int line) {
     if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) vu_oob(i, l->len, line);
     return &l->data[i];
 }
+/* An index the compiler knows is never negative (nn_names): one signed comparison, which the C
+   compiler drops under a test of the same index against the length (if i < xs.len: xs[i]) */
+static inline @@E@@ *vu_atn_@@M@@(@@L@@ *l, int64_t i, int line) {
+    if (__builtin_expect(i >= l->len, 0)) vu_oob(i, l->len, line);
+    return &l->data[i];
+}
 /* A read in a tried loop (vu_vf_add in the runtime): out of range records a failure and reads a zero. */
 /* (const after the element type: for a list of pointers, the pointers are what's const) */
 static inline @@E@@ const *vu_vfat_@@M@@(const @@L@@ *l, int64_t i, uint64_t *f) {

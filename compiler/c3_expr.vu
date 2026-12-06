@@ -802,6 +802,107 @@ fn op_check_desc(fname: Str) -> Str:
   if fname == "vu_shru": return "'>>>' shift amount"
   return fname
 
+# Never-negative Int locals (g.nn, for the function being generated): the names bound only by let and
+# by range loops counting up from a value >= 0, whose every value (the let's, each assignment's) is a
+# literal >= 0, a length, or +, *, /, %, >>, &, max, min or an if expression of such values. Arithmetic
+# that overflows stops the program, so a sum of two such values never wraps below 0. A name passed
+# with &, used as a method's receiver, or bound any other way (a parameter, a for-each or match
+# variable, a closure's parameter) has none. An index known >= 0 is checked against the length with
+# one signed comparison (vu_atn), which costs what the unsigned one does, but which the C compiler
+# can drop under a test of the same index (`if l >= h.len: break`, `l + 1 < h.len and h[l + 1]...`);
+# the unsigned one it can't, as it doesn't know the index isn't negative.
+fn nn_names(g: G, body: Node, params: [Param]) -> {Str: Bool}:
+  var bad: {Str: Bool} = {}
+  for pa in params: bad[pa.name] = true
+  var nn: {Str: Bool} = {}
+  var idx = false
+  nn_walk(body, &bad, &nn, &idx)
+  # (no index in the function: nothing to use it for)
+  if nn.len == 0 or not idx: return {}
+  for b, t in bad: nn.remove(b)
+  # (a const named like a local is read where the local isn't in scope)
+  var cs: [Str] = []
+  for n, t in nn:
+    if n in g.consts: cs.push(n)
+  for c in cs: nn.remove(c)
+  # (the values are judged against the names still in; each pass that drops one goes again)
+  var again = true
+  while again and nn.len > 0: again = nn_drop(g, body, &nn)
+  return nn
+
+# The names bound by let and range loops or assigned (into nn), and those bound any other way or
+# changed through & or as a method's receiver (into bad).
+fn nn_walk(e: Node, var bad: {Str: Bool}, var nn: {Str: Bool}, var idx: Bool):
+  let k = e.k
+  if k == "index" or (k == "field" and e.name == "swap"): idx = true
+  # (a value that can't be judged >= 0 rules its name out at once: fewer passes in nn_drop)
+  if k == "let":
+    if e.kids.len == 1 and nn_shape(e.kids[0]): nn[e.name] = true
+    else: bad[e.name] = true
+  elif k == "range": nn[e.name] = true
+  elif k == "assign" and e.kids.len == 2 and e.kids[0].k == "name":
+    if e.op == "%=" or e.op == "&=" or nn_shape(e.kids[1]): nn[e.kids[0].name] = true
+    else: bad[e.kids[0].name] = true
+  elif k == "ref" and e.kids.len == 1 and e.kids[0].k == "name": bad[e.kids[0].name] = true
+  elif k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len == 1:
+    let rn = root_name_node(e.kids[0].kids[0])
+    if rn != "": bad[rn] = true
+  elif k != "name" and k != "field":
+    # (any other binder: a parameter, for-each, match arm, if-let...; and names that aren't binders,
+    # which only makes this more careful)
+    if e.name != "": bad[e.name] = true
+    if e.name2 != "": bad[e.name2] = true
+    for nm in e.names: bad[nm] = true
+  for c in e.kids: nn_walk(c, &bad, &nn, &idx)
+
+# Drops from nn each name given a value not known >= 0 (with the names in nn as they are); whether
+# any was dropped.
+fn nn_drop(g: G, e: Node, var nn: {Str: Bool}) -> Bool:
+  var dropped = false
+  let k = e.k
+  if k == "let" and e.name in nn and (e.kids.len != 1 or not nn_expr(g, e.kids[0], nn)):
+    nn.remove(e.name)
+    dropped = true
+  elif k == "range" and e.name in nn and (e.kids.len < 3 or not nn_expr(g, e.kids[0], nn) or (e.flag2 and not nn_expr(g, e.kids[2], nn))):
+    nn.remove(e.name)
+    dropped = true
+  elif k == "assign" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name in nn:
+    let op = e.op
+    var ok = false
+    if op == "=" or op == "+=" or op == "*=" or op == "/=" or op == "|=" or op == "^=": ok = nn_expr(g, e.kids[1], nn)
+    # (x % y and x & y keep x's sign when x >= 0)
+    elif op == "%=" or op == "&=": ok = true
+    if not ok:
+      nn.remove(e.kids[0].name)
+      dropped = true
+  for c in e.kids:
+    if nn_drop(g, c, &nn): dropped = true
+  return dropped
+
+# Whether e is of a kind nn_expr may judge >= 0
+fn nn_shape(e: Node) -> Bool:
+  let k = e.k
+  return k == "int" or k == "name" or k == "bin" or k == "ifx" or k == "call" or (k == "field" and e.name == "len")
+
+fn nn_expr(g: G, e: Node, nn: {Str: Bool}) -> Bool:
+  let k = e.k
+  if k == "int": return not e.big and e.ival >= 0
+  if k == "name": return e.name in nn
+  if k == "field": return e.name == "len" and e.kids.len == 1 and not g.len_field
+  if k == "ifx" and e.kids.len == 3: return nn_expr(g, e.kids[1], nn) and nn_expr(g, e.kids[2], nn)
+  if k == "bin" and e.kids.len == 2:
+    let a = nn_expr(g, e.kids[0], nn)
+    let op = e.op
+    if op == "+" or op == "*" or op == "/" or op == "|" or op == "^": return a and nn_expr(g, e.kids[1], nn)
+    if op == "%" or op == ">>" or op == ">>>": return a
+    if op == "&": return a or nn_expr(g, e.kids[1], nn)
+    return false
+  if k == "call" and e.kids.len == 3 and e.kids[0].k == "name" and not (e.kids[0].name in g.fns):
+    let f = e.kids[0].name
+    if f == "max": return nn_expr(g, e.kids[1], nn) or nn_expr(g, e.kids[2], nn)
+    if f == "min": return nn_expr(g, e.kids[1], nn) and nn_expr(g, e.kids[2], nn)
+  return false
+
 # A pointer to element i of list b (C code; mt is the list's type): checked, or unchecked when the loop
 # around it checked the index first (g.plain_idx), or the tried form in a tried loop.
 fn elem_ptr(var g: G, e: Node, mt: Str, b: Str, i: Str) -> Str:
@@ -811,6 +912,7 @@ fn elem_ptr(var g: G, e: Node, mt: Str, b: Str, i: Str) -> Str:
     return "(&(" + b + ").data[" + pi + "])"
   if g.spec: return "vu_vfat_" + mg(g, mt) + "(&" + b + ", " + i + ", " + g.spec_flag + ")"
   rep_check(&g, e.line, "index into " + node_desc(e.kids[0]))
+  if e.kids.len == 2 and nn_expr(g, e.kids[1], g.nn): return "vu_atn_" + mg(g, mt) + "(&" + b + ", " + i + ", {e.line})"
   return "vu_at_" + mg(g, mt) + "(&" + b + ", " + i + ", {e.line})"
 
 fn node_desc(e: Node) -> Str:
@@ -1084,6 +1186,7 @@ fn g_index(var g: G, e: Node) -> CT:
   if t == "Str":
     let i = value(&g, e.kids[1], "Int")
     var sc = "vu_str_at(&" + b.code + ", " + i.code + ", {e.line})"
+    if nn_expr(g, e.kids[1], g.nn): sc = "vu_str_atn(&" + b.code + ", " + i.code + ", {e.line})"
     if e.id in g.plain_idx:   # (checked before the loop: see "loop versioning")
       var at = g.plain_idx[e.id] + ""
       if at == "*": at = i.code + ""
@@ -2349,10 +2452,20 @@ fn field_inits(var g: G, e: Node, name: Str, fields: [Fld]) -> Inits:
         hoist = true
         break
   var res = Inits([], [])
+  # (a literal only lent to a call: its Str fields read from variables lend their bytes, lend_fields_ok)
+  let lend = g.lend_lit != 0 and g.lend_lit == e.id
+  g.lend_lit = 0
   for j in 0..oidx.len:
     let fname = onames[j]
     var c = CT("", "")
-    if oidx[j] >= 0: c = value(&g, e.kids[oidx[j]].kids[0], ftypes[fname])
+    if oidx[j] >= 0 and lend and ftypes[fname] == "Str":
+      let r = gen(&g, e.kids[oidx[j]].kids[0], "Str")
+      if r.p.ok and r.ty == "Str": c = CT("vu_str_lend(&" + r.p.code + ")", "Str")
+      else:
+        var rc = r.code + ""
+        if r.p.ok: rc = move_place(&g, r.p, e.line)
+        c = coerce(g, rc, r.ty, "Str", e.line)
+    elif oidx[j] >= 0: c = value(&g, e.kids[oidx[j]].kids[0], ftypes[fname])
     else:
       let dk = name + "." + fname
       let d = copy_node(g.fdefs[dk])

@@ -588,7 +588,13 @@ fn swap_call(var g: G, e: Node) -> CT:
   let jv = tmp(&g)
   let t = tmp(&g)
   let et = ct(g, inner_of(p.ty))
-  return CT("({{ " + ct(g, p.ty) + " *" + lp + " = &" + p.code + "; int64_t " + iv + " = " + i.code + ", " + jv + " = " + j.code + "; if ((uint64_t)" + iv + " >= (uint64_t)" + lp + "->len || (uint64_t)" + jv + " >= (uint64_t)" + lp + "->len) vu_fail({e.line}, \"swap(%lld, %lld) on a list of length %lld\", (long long)" + iv + ", (long long)" + jv + ", (long long)" + lp + "->len); " + et + " " + t + " = " + lp + "->data[" + iv + "]; " + lp + "->data[" + iv + "] = " + lp + "->data[" + jv + "]; " + lp + "->data[" + jv + "] = " + t + "; }})", "~void")
+  # (an index never negative is checked with a signed comparison, which the C compiler can drop under a
+  # test of the same index: nn_names)
+  var ci = "(uint64_t)" + iv + " >= (uint64_t)" + lp + "->len"
+  if nn_expr(g, e.kids[1].kids[0], g.nn): ci = iv + " >= " + lp + "->len"
+  var cj = "(uint64_t)" + jv + " >= (uint64_t)" + lp + "->len"
+  if nn_expr(g, e.kids[2].kids[0], g.nn): cj = jv + " >= " + lp + "->len"
+  return CT("({{ " + ct(g, p.ty) + " *" + lp + " = &" + p.code + "; int64_t " + iv + " = " + i.code + ", " + jv + " = " + j.code + "; if (" + ci + " || " + cj + ") vu_fail({e.line}, \"swap(%lld, %lld) on a list of length %lld\", (long long)" + iv + ", (long long)" + jv + ", (long long)" + lp + "->len); " + et + " " + t + " = " + lp + "->data[" + iv + "]; " + lp + "->data[" + iv + "] = " + lp + "->data[" + jv + "]; " + lp + "->data[" + jv + "] = " + t + "; }})", "~void")
 
 fn truncate_call(var g: G, e: Node) -> CT:
   if nargs_of(e) != 1 or e.kids[1].flag: err(g, e.line, ".truncate takes one Int: how many elements to keep")
@@ -875,7 +881,9 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       # (a call whose string result may be lent: its function's lending copy, vr_call_ok)
       var vr = pt == "Str" and vr_call_ok(&g, e, params, j, a)
       if vr: g.vr_ids[a.id] = true
+      if lend_fields_ok(g, e, params, a): g.lend_lit = a.id
       let r = gen(&g, a, pt)
+      g.lend_lit = 0
       if vr:
         g.vr_ids.remove(a.id)
         vr = not r.p.ok and r.code.find("fn_" + a.kids[0].name + "__v(", 0) >= 0
@@ -1002,10 +1010,35 @@ fn const_text(g: G, e: Node) -> Bool:
     return e.name in g.str_consts
   return false
 
+# Whether struct literal a, an argument of call e, can lend its Str fields' bytes from the variables
+# they're read from instead of copying them (csv_line(Sale(i, regions[r], ...)): the literal lives only
+# for the call, which borrows every argument and changes nothing: no var or own parameter (an own
+# one could free the string lent), and no '&', call, method call or closure anywhere in the arguments
+# that could change or free what's lent while the call runs. (Only a user function: C could keep the
+# pointer.) The fields' drop then frees nothing (a lent string's cap is -1).
+fn lend_fields_ok(g: G, e: Node, params: [Param], a: Node) -> Bool:
+  if a.k != "call" or a.kids.len == 0 or a.kids[0].k != "name" or not (a.kids[0].name in g.structs): return false
+  if e.kids.len == 0 or e.kids[0].k != "name" or e.kids[0].name in g.extern_fns: return false
+  for pa in params:
+    if pa.is_own or pa.is_var: return false
+  for i in 1..e.kids.len:
+    if not lend_args_plain(e.kids[i], a.id): return false
+  return true
+
+fn lend_args_plain(e: Node, lit: Int) -> Bool:
+  let k = e.k
+  if k == "ref" or k == "lambda" or k == "spawn" or k == "try" or k == "orelse" or k == "match" or k == "fnstmt": return false
+  if k == "call" and e.id != lit: return false
+  for c in e.kids:
+    if not lend_args_plain(c, lit): return false
+  return true
+
 fn call_user(var g: G, e: Node, name: Str, allow_throw: Bool) -> CT:
   return call_user_or_spawn(&g, e, name, allow_throw, 0)
 
 fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_line: Int) -> CT:
+  # (main runs once, as the program starts: its last drops are the program's end, exit_drop)
+  if name == "main": err(g, e.line, "main can't be called: it runs once, when the program starts; move what it does into a function both can call")
   let params = copy_params(g.fns[name].params)
   var ret = g.fns[name].ret + ""
   if g.fns[name].fails:

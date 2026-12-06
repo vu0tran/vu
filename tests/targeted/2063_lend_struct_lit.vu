@@ -1,0 +1,47 @@
+# attack: a struct literal only lent to a call lends its Str fields' bytes (no copies): the callee copying them, returning one (its lending copy), keeping one in a list; locals at their last use, literals, fields, list elements, a string built on the spot
+# expect: output north-widget:3|north|xwidget|south-gizmo:7|[cat, dog]|east-bolt:1|ab-cd:2|15|west|west
+type Sale:
+  region: Str
+  product: Str
+  qty: Int
+
+type Box:
+  s: Sale
+  tag: Str
+
+fn line(s: Sale) -> Str:
+  return "{s.region}-{s.product}:{s.qty}"
+
+fn region_of(s: Sale) -> Str:
+  return s.region
+
+fn keep(var out: [Str], s: Sale):
+  out.push(s.product)
+
+fn total_len(s: Sale, t: Sale) -> Int:
+  return s.region.len + s.product.len + t.region.len + t.product.len
+
+fn main():
+  let regions = ["north", "south", "east", "west"]
+  let products = ["widget", "gizmo", "bolt"]
+  var parts: [Str] = []
+  parts.push(line(Sale(regions[0], products[0], 3)))
+  parts.push(region_of(Sale(regions[0], "x", 1)))
+  let px = "x" + products[0]
+  parts.push(region_of(Sale(px, regions[1], 2)))
+  let r1 = regions[1] + ""
+  let p1 = products[1] + ""
+  parts.push(line(Sale(r1, p1, 7)))
+  var kept: [Str] = []
+  let a1 = "cat"
+  keep(&kept, Sale("r", a1, 0))
+  keep(&kept, Sale("r", "dog", 0))
+  parts.push("[{", ".join(kept)}]")
+  let b = Box(Sale(regions[2], products[2], 1), "t")
+  parts.push(line(Sale(b.s.region, b.s.product, b.s.qty)))
+  parts.push(line(Sale("a" + "b", "c" + "d", 2)))
+  parts.push("{total_len(Sale(regions[3], products[0], 0), Sale(regions[0], "", 0))}")
+  let w = region_of(Sale(regions[3], regions[3], 0))
+  parts.push(w)
+  parts.push(regions[3])
+  print("|".join(parts))

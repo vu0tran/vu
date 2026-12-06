@@ -1,0 +1,15 @@
+# attack: a local let named like a negative const, the const read where the local isn't in scope, as an index
+# expect: panic index -2 out of bounds for a list of length 4
+const K = -2
+
+fn pick(xs: [Int], c: Bool) -> Int:
+  var s = 0
+  if c:
+    let K = 1
+    s += xs[K]
+  s += xs[K]
+  return s
+
+fn main():
+  let xs = [1, 2, 3, 4]
+  print("{pick(xs, true)}")

@@ -1,0 +1,15 @@
+# attack: a counter >= 0 (j += 1 from 0) reading one past the end of a list and of a string: the signed check still fails
+# expect: panic index 3 out of bounds for a string of length 3
+fn main():
+  let xs = [1, 2, 3, 4, 5, 6, 7]
+  var t = 0
+  var j = 0
+  while j < xs.len:
+    t += xs[j]
+    j += 1
+  let s = "abc"
+  var k = 0
+  while k <= s.len:
+    t += int(s[k])
+    k += 1
+  print("{t}")
