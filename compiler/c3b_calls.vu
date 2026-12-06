@@ -796,26 +796,11 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
   var def_place: [Place] = []
   var def_line: [Int] = []
   var def_ty: [Str] = []
-  # (arguments named out of order are evaluated in the order written: np_fill marks each with its place)
-  var ord: [Int] = []
-  var marked = false
-  for j in 0..params.len:
-    ord.push(j)
-    if e.kids[j + 1].ival > 0: marked = true
-  if marked:
-    var keys: [Int] = []
-    for j in 0..params.len:
-      var kv = e.kids[j + 1].ival
-      if kv <= 0: kv = 1000000 + j
-      keys.push(kv)
-    for x in 1..ord.len:
-      var y = x
-      while y > 0 and keys[ord[y - 1]] > keys[ord[y]]:
-        ord.swap(y - 1, y)
-        y -= 1
   for _ in 0..params.len: codes.push("")
-  for oj in ord:
-    let j = oj
+  # (arguments named out of order are evaluated in the order written: written_order)
+  for oj in written_order(e):
+    if oj == 0: continue
+    let j = oj - 1
     let pn = params[j].name
     let pt = params[j].ty
     let a = e.kids[j + 1].kids[0]

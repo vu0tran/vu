@@ -8205,7 +8205,7 @@ fn lam_inline(g: G, e: Node) -> Int:
     let pk = ln.kids[0].kids[i]
     if pk.flag or pk.flag2 or lookup(g, pk.name) >= 0: return -1
     let a = e.kids[i + 1]
-    if a.flag or a.kids.len != 1: return -1
+    if a.flag or a.ival > 0 or a.kids.len != 1: return -1   # (named out of order: call_args keeps the written order)
     let t = g.lam_ptys[num][i]
     if not (t == "Int" or t == "Float" or t == "Bool" or vf_plain(g, t)): return -1
   for i in 0..np:
@@ -9235,26 +9235,11 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
   var def_place: [Place] = []
   var def_line: [Int] = []
   var def_ty: [Str] = []
-  # (arguments named out of order are evaluated in the order written: np_fill marks each with its place)
-  var ord: [Int] = []
-  var marked = false
-  for j in 0..params.len:
-    ord.push(j)
-    if e.kids[j + 1].ival > 0: marked = true
-  if marked:
-    var keys: [Int] = []
-    for j in 0..params.len:
-      var kv = e.kids[j + 1].ival
-      if kv <= 0: kv = 1000000 + j
-      keys.push(kv)
-    for x in 1..ord.len:
-      var y = x
-      while y > 0 and keys[ord[y - 1]] > keys[ord[y]]:
-        ord.swap(y - 1, y)
-        y -= 1
   for _ in 0..params.len: codes.push("")
-  for oj in ord:
-    let j = oj
+  # (arguments named out of order are evaluated in the order written: written_order)
+  for oj in written_order(e):
+    if oj == 0: continue
+    let j = oj - 1
     let pn = params[j].name
     let pt = params[j].ty
     let a = e.kids[j + 1].kids[0]
@@ -11530,6 +11515,26 @@ fn hoist_refuse(g: G, e: Node, where: Str):
   if e.k == "try": err(g, e.line, "'?' can't be used " + where)
   for k in e.kids: hoist_refuse(g, k, where)
 
+# A call's parts in the order they're evaluated: the function, then the arguments as written (np_fill
+# marks arguments named out of parameter order with their written place, in ival).
+fn written_order(c: Node) -> [Int]:
+  var ord: [Int] = []
+  var marked = false
+  for i in 0..c.kids.len:
+    ord.push(i)
+    if i > 0 and c.kids[i].ival > 0: marked = true
+  if not marked: return ord
+  for x in 2..ord.len:
+    var y = x
+    while y > 1 and arg_place(c, ord[y - 1]) > arg_place(c, ord[y]):
+      ord.swap(y - 1, y)
+      y -= 1
+  return ord
+
+fn arg_place(c: Node, i: Int) -> Int:
+  if c.kids[i].ival > 0: return c.kids[i].ival
+  return 1000000 + i
+
 fn hoist_walk(var g: G, e: Node, top: Bool, var h: Hoist):
   if e.k == "lambda": return   # its ? run when it's called, inside its own function
   if e.k == "try":
@@ -11539,7 +11544,7 @@ fn hoist_walk(var g: G, e: Node, top: Bool, var h: Hoist):
     let before = h.effect
     let c = e.kids[0]
     if c.k == "call":
-      for i in 0..c.kids.len: hoist_walk(&g, c.kids[i], false, &h)
+      for i in written_order(c): hoist_walk(&g, c.kids[i], false, &h)
     else: hoist_walk(&g, c, false, &h)
     if top: return
     if before: err(g, e.line, "this '?' is inside an expression that already did something before it (a call to its left); move that part to its own statement first")
@@ -11562,7 +11567,7 @@ fn hoist_walk(var g: G, e: Node, top: Bool, var h: Hoist):
       hoist_refuse(g, e.kids[1].kids[0], "in an 'else " + e.kids[1].k + "' value (it would run even when the call succeeds)")
     return
   if e.k == "call":
-    for i in 0..e.kids.len: hoist_walk(&g, e.kids[i], false, &h)
+    for i in written_order(e): hoist_walk(&g, e.kids[i], false, &h)
     if not (e.kids[0].k == "name" and is_pure_builtin(e.kids[0].name)): h.effect = true
     return
   for k in e.kids: hoist_walk(&g, k, false, &h)

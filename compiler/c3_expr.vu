@@ -2368,7 +2368,7 @@ fn lam_inline(g: G, e: Node) -> Int:
     let pk = ln.kids[0].kids[i]
     if pk.flag or pk.flag2 or lookup(g, pk.name) >= 0: return -1
     let a = e.kids[i + 1]
-    if a.flag or a.kids.len != 1: return -1
+    if a.flag or a.ival > 0 or a.kids.len != 1: return -1   # (named out of order: call_args keeps the written order)
     let t = g.lam_ptys[num][i]
     if not (t == "Int" or t == "Float" or t == "Bool" or vf_plain(g, t)): return -1
   for i in 0..np:
