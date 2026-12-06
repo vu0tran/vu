@@ -1,0 +1,43 @@
+# attack: defaults and named arguments in self-recursive calls (an accumulator, a pure function an optimized build may cache), in calls that can fail (?, else, match), and in spawned calls
+# expect: output 12586269025 1000 924776 | 20 6 -1 err:empty | 10
+fn fib(n: Int, a: Int = 0, b: Int = 1) -> Int:
+  if n == 0: return a
+  return fib(n - 1, b, a + b)
+
+fn count(n: Int, acc: Int = 0) -> Int:
+  if n == 0: return acc
+  return count(n - 1, acc: acc + 1)
+
+fn rec(n: Int, m: Int = 7) -> Int:
+  if n < 2: return n + m
+  return rec(n - 1) + rec(n - 2, m: m)
+
+fn parse(s: Str, base: Int = 10) -> Int throws:
+  if s == "": fail "empty"
+  return s.len * base
+
+fn work(own ch: Chan[Int], n: Int = 3):
+  ch.send(n)
+
+fn both() -> Str throws:
+  let a = parse("ab")?
+  let b = parse(base: 2, s: "abc")?
+  return "{a} {b}"
+
+fn main():
+  var out: [Str] = []
+  out.push("{fib(50)} {count(1000)} {rec(25)}")
+  let ab = both() else "?"
+  let v = parse("") else -1
+  var e = ""
+  match parse(base: 3, s: ""):
+    ok(x): e = "ok:{x}"
+    err(m): e = "err:" + m
+  out.push("{ab} {v} {e}")
+  let ch: Chan[Int] = chan(2)
+  spawn work(ch.share())
+  spawn work(n: 7, ch: ch.share())
+  let x = ch.recv() else 0
+  let y = ch.recv() else 0
+  out.push("{x + y}")
+  print(" | ".join(out))

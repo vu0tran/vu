@@ -52,6 +52,26 @@ fn hoist_refuse(var g: G, e: Node, where: Str):
 fn oc_try(var g: G, e: Node) -> Bool:
   return e.k == "try" and e.op == "?." and e.kids.len == 1 and not throwing_call(&g, e.kids[0])
 
+# A call's parts in the order they're evaluated: the function, then the arguments as written (np_fill
+# marks arguments named out of parameter order with their written place, in ival).
+fn written_order(c: Node) -> [Int]:
+  var ord: [Int] = []
+  var marked = false
+  for i in 0..c.kids.len:
+    ord.push(i)
+    if i > 0 and c.kids[i].ival > 0: marked = true
+  if not marked: return ord
+  for x in 2..ord.len:
+    var y = x
+    while y > 1 and arg_place(c, ord[y - 1]) > arg_place(c, ord[y]):
+      ord.swap(y - 1, y)
+      y -= 1
+  return ord
+
+fn arg_place(c: Node, i: Int) -> Int:
+  if c.kids[i].ival > 0: return c.kids[i].ival
+  return 1000000 + i
+
 fn hoist_walk(var g: G, e: Node, top: Bool, var h: Hoist):
   if e.k == "lambda": return   # its ? run when it's called, inside its own function
   if oc_try(&g, e):
@@ -68,7 +88,7 @@ fn hoist_walk(var g: G, e: Node, top: Bool, var h: Hoist):
     let before = h.effect
     let c = e.kids[0]
     if c.k == "call":
-      for i in 0..c.kids.len: hoist_walk(&g, c.kids[i], false, &h)
+      for i in written_order(c): hoist_walk(&g, c.kids[i], false, &h)
     else: hoist_walk(&g, c, false, &h)
     if top: return
     if before: err(g, e.line, "this '?' is inside an expression that already did something before it (a call to its left); move that part to its own statement first")
@@ -91,7 +111,7 @@ fn hoist_walk(var g: G, e: Node, top: Bool, var h: Hoist):
       hoist_refuse(&g, e.kids[1].kids[0], "in an 'else " + e.kids[1].k + "' value (it would run even when the call succeeds)")
     return
   if e.k == "call":
-    for i in 0..e.kids.len: hoist_walk(&g, e.kids[i], false, &h)
+    for i in written_order(e): hoist_walk(&g, e.kids[i], false, &h)
     if not (e.kids[0].k == "name" and is_pure_builtin(e.kids[0].name)): h.effect = true
     return
   for k in e.kids: hoist_walk(&g, k, false, &h)
@@ -1929,6 +1949,10 @@ fn freeze_caps(var g: G, lam: Node, line: Int):
 # fn name(...): ... inside a function: a closure bound to name, like a let.
 fn s_fnstmt(var g: G, n: Node) -> Bool:
   let lam = n.kids[0]
+  for pn in lam.kids[0].kids:
+    if pn.kids.len > 0:
+      let pt = resolve(&g, pn.ty, pn.line)
+      default_check(&g, pn, lam.name + "()", pt)
   let c = g_lambda(&g, lam, "")
   let cname = var_cname(&g, lam.name)
   let v = new_var(&g, lam.name, c.ty, cname, "local", false, false, n.line)

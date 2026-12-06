@@ -9409,3 +9409,81 @@ compiler before this change differs from its seed the same way). run_tools.py (v
 passed. vu fmt prints the new tests back unchanged (a comment as a block's first line is moved to
 column 0 by vu fmt, as it was before this change). Not checked: the full gate (not run: other gates
 were using the machine), Linux, arm64, vu lsp with the new forms open.
+## Default parameter values and named arguments (branch vu-faster6 + defaults)
+
+`fn f(a: Int, b: Int = 2, c: Str = "x")` gives trailing parameters defaults, and a call can name its
+arguments after the positional ones: `f(1, c: "y")`, `f(c: "z", a: 7)`. Until now the first was a
+parse error and the second "named arguments are only used when creating a struct".
+
+The rules are the struct fields' (SPEC, "Variables and functions"): a default is a constant (a
+literal, a const, `[]`, `{}`, `nil`, or a struct or variant built from those), checked once where
+it's written and made again at each call that leaves it out, so it can't read earlier parameters.
+Once one parameter has a default the rest need one; a `var` parameter can't (the caller passes the
+variable, `f(x: &v)`), `own` and `const` ones can. Arguments are evaluated in the order written, then
+the defaults. Naming works for top-level, generic, nested and extern functions, method syntax
+(`x.f(k: 1)`, the receiver being the first parameter), interface functions (called by name, as a
+method, through an interface value, under a bound; the defaults go in the interface's signature, an
+impl's function can't have them) and `spawn`. A function used as a value has its whole signature, and
+calls through values stay positional (named arguments there say so). Closures can't have defaults.
+Structs keep their rule (all named or all positional).
+
+How: a pass right after module names are resolved (`np_items`, c5_build.vu) walks every function
+body with its scopes and rewrites each call by name of a function it knows (top-level, interface,
+or a nested function in scope) into the plain call: arguments in parameter order, the ones left out
+replaced by copies of their defaults (with fresh ids and the call's line). So purity analysis,
+memoization (`rec(n - 1) + rec(n - 2, m: m)` is still cached), closure specialization, const-parameter
+checks, extern calls, fork-join and the struct-of-arrays pass all see an ordinary call and needed no
+change. `x.f(...)` needs x's type, so `method_call` fills those with the same `np_fill`. An argument
+moved out of written order carries its written place (in its node's `ival`); `call_args` and
+`hoist_tries` (the `?` calls moved ahead of a statement) evaluate in that order (`written_order`), and
+`lam_inline` leaves such calls alone. Defaults' names are resolved in the module that writes them,
+so a module's default can use its private consts.
+
+Fixed on the way: a struct field's default that names a const read a local variable of the same
+name where the struct was built (or failed on its type). Now that's an error naming both, for fields'
+defaults and parameters' ("the default of parameter 'x' (of lim()) uses 'LIM', but a local variable
+here has that name").
+
+Cost: `vuc check compiler/vuc.vu` retired 1.60-1.62 G instructions before and 1.62 G after (two runs
+each, a machine shared with other builds: within noise; the pass is one walk of the tree).
+
+Tests: targeted 2720-2725 (defaults of every kind, written order with effects, moves, `&` and `?`,
+methods and interfaces, generics, nested functions and closures, par loops, recursion and memoizing,
+throws and spawn, corners) and 2726-2739 (unknown, repeated and positional-after-named arguments, a
+missing required one, defaults on var parameters, not trailing, not constant, of the wrong type,
+named arguments through a function value, a default hidden by a local, for fields too, impl
+defaults, a var argument named without `&`); tests/modules/65_defaults_named (private consts and
+variants as defaults, qualified, from-imported and method calls); tests/ffi/47_defaults_named;
+tests/selfhost np_* (8 parser and checker edge cases). 597's expectation changed: named arguments
+reordered with run-time text for a const parameter are now rejected by the const check.
+
+Attack rounds:
+1. Basic calls and every error: a default naming a const that a local hides at the call read the
+   local (an old bug of fields' defaults too). Fixed as above.
+2. Generics, nested functions, interfaces (plain, generic, bounds, values), modules, extern, par
+   loops, spawn, memoizing: naming the receiver of a method call said "given twice: by position and
+   by name"; it now says it's the value the method is called on. Nothing else (my own test mistakes
+   aside).
+3. SoA lists, exported functions, `else`, function values' signatures, locals shadowing a function
+   (lambda parameters, match bindings, loop variables, a fn value), built-in methods named like user
+   functions (`m.get`, `xs.push`, `s.split`), TSan: nothing. Then evaluation order: `f(b: p()?,
+   a: q()?)` ran q first (hoist_tries walked arguments in parameter order). Fixed; reading the code
+   for other evaluators found lam_inline, now skipped for such calls.
+4. `?` and effects in method-syntax calls, struct defaults inside parameter defaults, duplicate
+   parameters, mutual recursion, calls before the definition, coercions in defaults: a hidden name
+   inside a struct a default builds was reported at the declaration, not the call. Copied defaults
+   now carry the call's line, and errors in them add "(in the default of parameter 'i')" (a type
+   parameter's default of the wrong type now points at the call too).
+5. A generic interface's default of type T (right and wrong instance), loops with parallel forms
+   (release builds), generic functions over SoA lists, built-ins and variants with named arguments,
+   `vu fmt` (unchanged and idempotent on messy input): nothing found.
+
+Checked: tests/try.sh on every new program (ASan, UBSan, LSan clean, C audited), the whole targeted
+suite (1,441 passed, 0 failed, before rounds 3-5's fixes; after them the 313 matching named, default,
+own_, struct, method, iface, generic, nested, closure, try_ and the new numbers: 313 passed),
+run_selfhost.sh (the 8 new cases pass; r22_13_chain_20000 fails here because Apple clang crashes on
+its C, with the old compiler too, and "the seed is stale" because the script builds without
+VU_MEMO=off: with it, the compiler's C equals the seed), run_pure, run_memo, run_tests, run_tools
+(lsp, vu test) and run_fmt (2,714 passed) as they are, and run_modules (60 passed) and run_ffi (50 of
+53: the three par-loop checks fail on this Mac with the old compiler too) with leak detection off,
+which macOS's ASan doesn't have. Not checked: the full gate, Linux and arm64, the debugger suite.

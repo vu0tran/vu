@@ -1,0 +1,10 @@
+# attack: a default computed by a call (defaults are constants, like struct fields' defaults)
+# expect: reject the default of parameter 'a' of h() must be a constant
+fn k() -> Int:
+  return 1
+
+fn h(a: Int = k()) -> Int:
+  return a
+
+fn main():
+  print("{h(2)}")

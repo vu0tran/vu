@@ -1,0 +1,21 @@
+# attack: a module's defaults name its own private consts and variants (SCALE, Cm), called from a file with consts of the same names; named arguments to qualified, from-imported and method-syntax calls, and to an interface function
+# expect: output 18 108 2 12 box:2x3 tall=2x3 wide-2x3 8 6 5 1
+import shapes
+from shapes import label, size
+
+const SCALE = 1
+const LABEL = "main"
+
+fn main():
+  let b = shapes.Box(2, 3)
+  let x = shapes.area(b)
+  let y = shapes.area(b, unit: shapes.Inch)
+  let z = shapes.area(scale: 1, unit: shapes.Cm, b: b) / 3
+  let m = b.area(scale: 2)
+  let l1 = label(b)
+  let l2 = label(b, name: "tall", sep: "=")
+  let l3 = b.label(sep: "-", name: "wide")
+  let s1 = size(b)
+  let s2 = b.size(pad: 1)
+  let s3 = shapes.size(pad: 0, s: b)
+  print("{x} {y} {z} {m} {l1} {l2} {l3} {s1} {s2} {s3} {SCALE}")

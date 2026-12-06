@@ -1,0 +1,20 @@
+# attack: defaults and named arguments on extern functions: the C function gets every argument, in its order
+# expect: output 4 2.5 -1 7 9 0
+extern "../glue/t.c":
+  type Box drop box_free
+  fn box_new(ffi: Ffi, id: Int = 7) -> Box
+  fn box_id(ffi: Ffi, b: Box) -> Int
+  fn box_live(ffi: Ffi) -> Int
+  fn add_f(ffi: Ffi, a: Float, b: Float = 1.5) -> Float
+
+fn sum(ffi: Ffi) -> Int:
+  let a = box_new(ffi)
+  let b = box_new(id: 9, ffi: ffi)
+  return box_id(ffi, a) * 1000 + box_id(b: b, ffi: ffi)
+
+fn main(ffi: Ffi):
+  let x = add_f(ffi, 2.5)
+  let y = add_f(b: -1.5, a: 4.0, ffi: ffi)
+  let z = add_f(ffi, b: -2.0, a: 1.0)
+  let s = sum(ffi)
+  print("{x} {y} {z} {s / 1000} {s % 1000} {box_live(ffi)}")

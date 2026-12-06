@@ -797,7 +797,14 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
   var def_place: [Place] = []
   var def_line: [Int] = []
   var def_ty: [Str] = []
-  for j in 0..params.len:
+  for _ in 0..params.len: codes.push("")
+  # (arguments named out of order are evaluated in the order written: written_order)
+  let note0 = g.note + ""
+  for oj in written_order(e):
+    if oj == 0: continue
+    let j = oj - 1
+    g.note = note0 + ""
+    if e.kids[j + 1].op == "default": g.note = " (in the default of parameter '" + e.kids[j + 1].name2 + "')" + note0
     let pn = params[j].name
     let pt = params[j].ty
     let a = e.kids[j + 1].kids[0]
@@ -835,11 +842,10 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           elif tkind(g, pt) == "smap": c = "vu_smap_share(" + r.p.code + ")"   # another handle to the same SharedMap
           elif pt == "Str" and keep < 0: c = "vu_str_copy(&" + r.p.code + ")"
           else:
-            def_idx.push(codes.len)
+            def_idx.push(j)
             def_place.push(copy_place(r.p))
             def_line.push(a.line)
             def_ty.push(pt + "")
-            codes.push("")
             continue
         else:
           let co = coerce(g, r.code, r.ty, pt, a.line)
@@ -876,7 +882,7 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       let tb = tmp(&g)
       let th = tmp(&g)
       pre.push(ct(g, pt[1..pt.len - 1]) + " " + tb + "[{cnt}]; " + rs_call_code(&g, a, tb) + " " + ct(g, lt) + " " + th + " = {{ " + tb + ", {cnt}, {cnt} }};")
-      codes.push("&" + th)
+      codes[j] = "&" + th
       continue
     else:
       # (a call whose string result may be lent: its function's lending copy, vr_call_ok)
@@ -907,7 +913,7 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           if not is_copy(g, r.ty): post.push(drop_code(g, r.ty, tv0))
           if iface_inline(g, pt): pre.push(mg(g, pt) + " " + dvt + " = {{&" + vt_name(g, pt, r.ty) + "}}; *(" + ct(g, r.ty) + " *)(void *)&" + dvt + ".u = " + tv0 + ";")
           else: pre.push(mg(g, pt) + " " + dvt + " = {{(void *)&" + tv0 + ", &" + vt_name(g, pt, r.ty) + "}};")
-        codes.push("&" + dvt)
+        codes[j] = "&" + dvt
         continue
       if r.p.ok:
         if r.ty != pt and not lent: err(g, a.line, "expected " + tn(pt) + ", found " + tn(r.ty))
@@ -954,15 +960,16 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
             vr_js.push(j)
             vr_at.push(pre.len - 1)
           if not is_copy(g, pt) and not lent: post.push(drop_code(g, pt, tv))
-        if by_value(g, pt): codes.push(tv)
-        else: codes.push("&" + tv)
+        if by_value(g, pt): codes[j] = tv
+        else: codes[j] = "&" + tv
         continue
     if hoist:
       let tv = tmp(&g)
       pre.push(cty + " " + tv + " = " + c + ";")
       c = tv
     if j in nla: c = c + ", " + nl_wv(g, lookup(g, a.name))
-    codes.push(c)
+    codes[j] = c
+  g.note = note0
   for di in 0..def_idx.len:
     read_check(g, def_place[di], def_line[di])   # another argument may have moved it meanwhile
     var mc = move_place(&g, def_place[di], def_line[di])

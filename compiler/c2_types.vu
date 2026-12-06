@@ -427,6 +427,8 @@ type G:
   giface_insts: {Str: [Str]} = {}
   uses_norm: Bool = false   # s.normalize(): the normalization tables (rt/norm.c)
   fdefs: {Str: Node} = {}   # "Struct.field" -> the field's default (a constant expression)
+  psigs: {Str: Node} = {}   # a function's or interface function's params node (defaults in kids): method_call's np_fill
+  np_nid: Int = 6000 << 32  # (ids of the defaults method_call copies into calls)
   n32: {Str: Bool} = {}     # "Struct.field" of the fields declared Int32 (stored as int32_t, typed Int)
   known_ents: [Str] = []    # "var|key|cvar": inside `if key in m:`, m[key] is *cvar, found once (if_chain)
   hc_names: {Str: Bool} = {}   # names that are the key of two or more map lookups in the function being made (hc_decl)
@@ -1071,6 +1073,9 @@ fn collect(var g: G, items: [Node]):
         if not have: g.links.push(l + "")
     elif it.k == "exttype": g.exttypes[it.name] = it.v + ""
   for it in items:
+    if it.k == "fn": g.psigs[it.name] = copy_node(it.kids[0])
+    elif it.k == "iface":
+      for sg in it.kids: g.psigs[sg.name] = copy_node(sg.kids[0])
     if it.k == "extern" or it.k == "impl": continue
     define(&g, it.name, it.line)
     if it.k == "iface" and it.names.len > 0:

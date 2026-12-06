@@ -1030,6 +1030,10 @@ fn typed_names(var p: Parser, allow_var: Bool, close_k: Str, close_v: Str, kind:
       if kind == "field" and close_k == "NL" and accept_op(&p, "="):
         let d = parse_expr(&p)
         for var q in pending: q.kids.push(copy_node(d))
+      # a parameter's default (`n: Int = 0`): used when a call leaves the argument out (np_fill)
+      if kind == "param" and accept_op(&p, "="):
+        let d = parse_expr(&p)
+        for var q in pending: q.kids.push(copy_node(d))
       move_nodes(&pending, &items)
     if not accept_op(&p, ","): break
   if pending.len > 0:
@@ -1230,6 +1234,11 @@ fn parse_closure(var p: Parser, own: Bool, named: Bool) -> Node:
     pn.flag = var_p
     if accept_op(&p, ":"): pn.ty = parse_type(&p)
     elif named: report(p.ctx, nt.line, "missing type for '" + nt.v + "' (write '" + nt.v + ": Type')")
+    if at_op(p, "="):
+      if not named: report(p.ctx, nt.line, "a closure's parameters can't have defaults: it's called through a function value, whose arguments are all given (a nested function, fn name(...):, can have them)")
+      skip(&p)
+      let d = parse_expr(&p)
+      pn.kids.push(d)
     ps.kids.push(pn)
     if not accept_op(&p, ","): break
   expect(&p, "op", ")", "")

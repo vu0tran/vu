@@ -1,0 +1,62 @@
+# attack: corners: a variant default, a const parameter's text default, a struct default whose fields have defaults, an own Str passed by name and used again (copied), a local shadowing the default's const in another scope only, defaults copied into a loop's every pass, a name that is a keyword elsewhere, nested calls with named arguments
+# expect: output 2 1 | select 1|select 2 | 1:2:3 | ab ab | 5 1 | 0,1,2 | 33
+const LIM = 5
+
+type Color:
+  Red
+  Blue
+
+type Inner:
+  a: Int = 1
+  b: Int = 2
+
+type Outer:
+  inner: Inner = Inner()
+  c: Int = 3
+
+fn shade(c: Color = Blue) -> Int:
+  match c:
+    Red: return 1
+    Blue: return 2
+
+fn run(const sql: Str = "select 1") -> Str:
+  return sql
+
+fn deep(o: Outer = Outer()) -> Str:
+  return "{o.inner.a}:{o.inner.b}:{o.c}"
+
+fn keep(own s: Str, n: Int = 0) -> Str:
+  return s
+
+fn lim(x: Int = LIM) -> Int:
+  return x
+
+fn grow(xs: [Int] = []) -> [Int]:
+  var ys: [Int] = []
+  for x in xs: ys.push(x)
+  ys.push(ys.len)
+  return ys
+
+fn add(a: Int, b: Int = 0) -> Int:
+  return a + b
+
+fn main():
+  var out: [Str] = []
+  out.push("{shade()} {shade(c: Red)}")
+  out.push(run() + "|" + run(sql: "select 2"))
+  out.push(deep())
+  let s = "ab"
+  let k = keep(n: 1, s: s)
+  out.push("{k} {s}")
+  var inner = 0
+  if true:
+    let LIM = 1
+    inner = LIM
+  out.push("{lim()} {inner}")
+  var seen: [Str] = []
+  for i in 0..3:
+    let g = grow()
+    seen.push("{g.len + i - 1}")
+  out.push(",".join(seen))
+  out.push("{add(add(1, b: add(b: 2, a: 3)), b: add(a: add(4), b: 5) * 3)}")
+  print(" | ".join(out))

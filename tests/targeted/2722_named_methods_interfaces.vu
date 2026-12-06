@@ -1,0 +1,63 @@
+# attack: named arguments and defaults in method-syntax calls (x.f(...), with a var first parameter too), interface functions called by name, as methods, through an interface value, inside a generic function bounded by the interface, and a generic interface
+# expect: output 4 12 4 2 6 | 3 7 6 | 9 | 13 20 113 | 5 105
+interface Shape:
+  fn area(s: Self, scale: Float = 1.0) -> Float
+
+type Sq:
+  side: Float
+
+impl Shape for Sq:
+  fn area(s: Sq, scale: Float) -> Float:
+    return s.side * s.side * scale
+
+interface Store[T]:
+  fn put(s: Self, v: T, times: Int = 1) -> Int
+
+type B:
+  n: Int
+
+impl Store[Int] for B:
+  fn put(s: B, v: Int, times: Int) -> Int:
+    return s.n + v * times
+
+interface Sized:
+  fn size(s: Self, k: Int = 1) -> Int
+
+type Q:
+  n: Int
+
+impl Sized for Q:
+  fn size(s: Q, k: Int) -> Int:
+    return s.n * k
+
+fn total[T: Sized](xs: [T]) -> Int:
+  var t = 0
+  for x in xs: t += x.size() + size(x, k: 2)
+  return t
+
+type Acc:
+  sum: Int
+
+fn add(var a: Acc, v: Int = 1, times: Int = 1):
+  a.sum += v * times
+
+fn show(a: Acc, prefix: Int = 100) -> Int:
+  return prefix + a.sum
+
+fn main():
+  var out: [Str] = []
+  let s = Sq(2.0)
+  let sh: Shape = s
+  out.push("{int(s.area())} {int(s.area(scale: 3.0))} {int(area(s))} {int(sh.area(scale: 0.5))} {int(area(scale: 1.5, s: s))}")
+  let b = B(1)
+  out.push("{b.put(2)} {b.put(v: 2, times: 3)} {put(b, 5)}")
+  out.push("{total([Q(1), Q(2)])}")
+  var a = Acc(0)
+  a.add()
+  a.add(times: 3, v: 4)
+  out.push("{a.sum} {a.show(prefix: 7)} {a.show()}")
+  var c = Acc(0)
+  add(&c, times: 2)
+  add(times: 1, a: &c, v: 3)
+  out.push("{c.sum} {show(prefix: 100, a: c)}")
+  print(" | ".join(out))
