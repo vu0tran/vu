@@ -1,0 +1,10 @@
+# attack: x?.items (a list field) is a view into x, as a field read is: x can't be assigned while the view lives
+# expect: reject can't be modified while the loop/binding
+type Q:
+  items: [Int]
+
+fn main():
+  var q: Q? = Q([1])
+  let v = q?.items
+  q = nil
+  print("{v?.len else 0}")

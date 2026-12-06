@@ -1,0 +1,31 @@
+# attack: while var v = opt (and a condition) changes the optional's value in place on each pass, an if var inside it changes a field of that value, and while-lets nest
+# expect: output 4 121 188 36 3
+type Node:
+  v: Int
+  next: Node?
+
+type Acc:
+  best: Node?
+
+fn main():
+  var acc = Acc(Node(1, Node(10, nil)))
+  var steps = 0
+  while var b = acc.best and b.v < 50:
+    b.v = b.v * 3 + 1
+    let add = b.v
+    if var nx = b.next: nx.v += add
+    steps += 1
+  var out = "{steps}"
+  if b = acc.best:
+    out += " {b.v}"
+    if nx = b.next: out += " {nx.v}"
+  var outer: Node? = Node(2, Node(3, nil))
+  var total = 0
+  var i = 0
+  while o = outer and i < 3:
+    var j = 0
+    while inner = o.next and j < 2:
+      total += inner.v * o.v
+      j += 1
+    i += 1
+  print(out + " {total} {i}")

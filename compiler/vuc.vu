@@ -1239,7 +1239,7 @@ fn parse_stmt(var p: Parser) -> Node:
   if t.k == "kw" and t.v == "if": return parse_if(&p)
   if t.k == "kw" and t.v == "while":
     if peek_k(p, 1) == "name" and peek_k(p, 2) == "op" and peek_v(p, 2) == "=": return parse_while_let(&p)
-    if peek_k(p, 1) == "kw" and peek_v(p, 1) == "var" and peek_k(p, 2) == "name" and peek_k(p, 3) == "op" and peek_v(p, 3) == "=": return parse_while_let(&p)
+    if peek_k(p, 1) == "kw" and peek_v(p, 1) == "var": return parse_while_let(&p)
     skip(&p)
     var w = new_node(&p, "while", t.line)
     let cond = parse_expr(&p)
@@ -5578,7 +5578,7 @@ fn payload(g: G, en: Str, k: Int, ptr: Str) -> Str:
 
 fn field_type(g: G, bt: Str, name: Str, line: Int) -> Str:
   let k = tkind(g, bt)
-  if k == "opt": err(g, line, "this value is a " + tn(bt) + " and may be nil; unwrap it first (if x = ...:) or give a default for nil: (x else default)")
+  if k == "opt": err(g, line, "this value is a " + tn(bt) + " and may be nil; unwrap it first (if x = ...:), give a default for nil: (x else default), or read the field as an optional: x?." + name)
   if k == "list": err(g, line, "lists have .len and .push(x), not ." + name)
   if bt == "Str": err(g, line, "strings have .len, not ." + name)
   if bt == "Os": err(g, line, "Os has the methods .run(args), .output(args), .env(name), .read_stdin(n), .clock(), .time(), .sleep(seconds) and .signals()")
@@ -8601,6 +8601,12 @@ fn oc_gen(var g: G, e: Node, x: Node, call: Bool) -> GR:
       if target in g.fns and g.fns[target].params.len > 0: mut = g.fns[target].params[0].is_var
       elif target in g.gfn_nodes and g.gfn_nodes[target].kids[0].kids.len > 0: mut = g.gfn_nodes[target].kids[0].kids[0].flag
   if mut and r.p.ok: write_check(&g, r.p, line, false)
+  # (all of it is one C expression, ({ ... }), so it runs where the value is read: in a while
+  # condition on every pass, on the right of and/or only when that side is)
+  var outer: [Str] = []
+  swap(&outer, &g.lines)
+  let sind = g.ind
+  g.ind = 0
   var subj = ""
   var owned = ""
   if not r.p.ok:
@@ -8623,10 +8629,8 @@ fn oc_gen(var g: G, e: Node, x: Node, call: Bool) -> GR:
     ip = "&" + subj + ".v"
   # (what's done when x isn't nil, made apart and put inside the if once the value's type is known)
   let res = tmp(&g)
-  var outer: [Str] = []
-  swap(&outer, &g.lines)
-  let sind = g.ind
-  g.ind = sind + 1
+  var head: [Str] = []
+  swap(&head, &g.lines)
   let before = snapshot(g)
   if r.p.ok:
     var mode = "read"
@@ -8689,15 +8693,26 @@ fn oc_gen(var g: G, e: Node, x: Node, call: Bool) -> GR:
   swap(&inner, &g.lines)
   swap(&outer, &g.lines)
   g.ind = sind
-  if rt != "~void": emit(&g, ct(g, rt) + " " + res + " = " + coerce(g, "NULL", "~nil", rt, line).code + ";")
-  open(&g, "if (" + has + ") {{")
-  for l in inner: g.lines.push(l)
-  close(&g)
-  if owned != "": emit(&g, drop_code(g, t, owned))
+  var parts: [Str] = []
+  for l in head: oc_part(&parts, l)
+  if rt != "~void": parts.push(res + " = " + coerce(g, "NULL", "~nil", rt, line).code + ";")
+  parts.push("if (" + has + ") {{")
+  for l in inner: oc_part(&parts, l)
+  parts.push("}}")
+  if owned != "": parts.push(drop_code(g, t, owned))
+  let body = join(parts, " ")
   g.tcache[e.id] = rt + ""
-  if rt == "~void": return GR("", rt, no_place())
-  if view: return GR(res, rt, Place(true, r.p.root, res, rt, false, r.p.ro))
-  return GR(res, rt, no_place())
+  if rt == "~void": return GR("({{ " + body + " }})", rt, no_place())
+  # (the value's variable is declared here, outside: a view points at it after the expression)
+  emit(&g, ct(g, rt) + " " + res + ";")
+  if view:
+    let pc = "(*({{ " + body + " &" + res + "; }}))"
+    return GR(pc, rt, Place(true, r.p.root, pc, rt, false, r.p.ro))
+  return GR("({{ " + body + " " + res + "; }})", rt, no_place())
+
+fn oc_part(var parts: [Str], l: Str):
+  let s = l.strip()
+  if s != "" and not s.startswith("#line"): parts.push(s)
 
 # What x?.name gives is read-only (a copy, or a view): changing something reached through it is an error.
 fn oc_change(g: G, e: Node, line: Int):
@@ -13162,6 +13177,8 @@ fn stmt_value(var g: G, e: Node, expect: Str) -> CT:
   if e.k != "try": return value(&g, e, expect)
   let call = e.kids[0]
   if not throwing_call(&g, call):
+    let st = static_type(&g, call)
+    if st != "" and tkind(g, st) == "opt": err(g, e.line, "'?' passes on the error of a call to a function marked throws, and this is an optional (" + tn(st) + "); to read its field when it isn't nil, write ?. with no space (x?.name)")
     err(g, e.line, "'?' passes on the error of a call to a function marked throws, and this isn't one")
   if not g.fails and g.lam_names.len > 0:
     err(g, e.line, "'?' can only be used inside a closure that can fail: mark it (fn(x: T) -> R throws => ...) or pass it where a function that throws is expected; or handle the error with 'else'")

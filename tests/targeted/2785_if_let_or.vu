@@ -1,0 +1,5 @@
+# attack: a binding combined with or (the binding has no value when the optional is nil) is rejected with a message that says so
+# expect: reject can't be combined with 'or'
+fn main():
+  let o: Int? = 3
+  if v = o or true: print("x")

@@ -2647,6 +2647,12 @@ fn oc_gen(var g: G, e: Node, x: Node, call: Bool) -> GR:
       if target in g.fns and g.fns[target].params.len > 0: mut = g.fns[target].params[0].is_var
       elif target in g.gfn_nodes and g.gfn_nodes[target].kids[0].kids.len > 0: mut = g.gfn_nodes[target].kids[0].kids[0].flag
   if mut and r.p.ok: write_check(&g, r.p, line, false)
+  # (all of it is one C expression, ({ ... }), so it runs where the value is read: in a while
+  # condition on every pass, on the right of and/or only when that side is)
+  var outer: [Str] = []
+  swap(&outer, &g.lines)
+  let sind = g.ind
+  g.ind = 0
   var subj = ""
   var owned = ""
   if not r.p.ok:
@@ -2669,10 +2675,8 @@ fn oc_gen(var g: G, e: Node, x: Node, call: Bool) -> GR:
     ip = "&" + subj + ".v"
   # (what's done when x isn't nil, made apart and put inside the if once the value's type is known)
   let res = tmp(&g)
-  var outer: [Str] = []
-  swap(&outer, &g.lines)
-  let sind = g.ind
-  g.ind = sind + 1
+  var head: [Str] = []
+  swap(&head, &g.lines)
   let before = snapshot(g)
   if r.p.ok:
     var mode = "read"
@@ -2735,15 +2739,26 @@ fn oc_gen(var g: G, e: Node, x: Node, call: Bool) -> GR:
   swap(&inner, &g.lines)
   swap(&outer, &g.lines)
   g.ind = sind
-  if rt != "~void": emit(&g, ct(g, rt) + " " + res + " = " + coerce(g, "NULL", "~nil", rt, line).code + ";")
-  open(&g, "if (" + has + ") {{")
-  for l in inner: g.lines.push(l)
-  close(&g)
-  if owned != "": emit(&g, drop_code(g, t, owned))
+  var parts: [Str] = []
+  for l in head: oc_part(&parts, l)
+  if rt != "~void": parts.push(res + " = " + coerce(g, "NULL", "~nil", rt, line).code + ";")
+  parts.push("if (" + has + ") {{")
+  for l in inner: oc_part(&parts, l)
+  parts.push("}}")
+  if owned != "": parts.push(drop_code(g, t, owned))
+  let body = join(parts, " ")
   g.tcache[e.id] = rt + ""
-  if rt == "~void": return GR("", rt, no_place())
-  if view: return GR(res, rt, Place(true, r.p.root, res, rt, false, r.p.ro))
-  return GR(res, rt, no_place())
+  if rt == "~void": return GR("({{ " + body + " }})", rt, no_place())
+  # (the value's variable is declared here, outside: a view points at it after the expression)
+  emit(&g, ct(g, rt) + " " + res + ";")
+  if view:
+    let pc = "(*({{ " + body + " &" + res + "; }}))"
+    return GR(pc, rt, Place(true, r.p.root, pc, rt, false, r.p.ro))
+  return GR("({{ " + body + " " + res + "; }})", rt, no_place())
+
+fn oc_part(var parts: [Str], l: Str):
+  let s = l.strip()
+  if s != "" and not s.startswith("#line"): parts.push(s)
 
 # What x?.name gives is read-only (a copy, or a view): changing something reached through it is an error.
 fn oc_change(g: G, e: Node, line: Int):

@@ -1239,7 +1239,7 @@ fn parse_stmt(var p: Parser) -> Node:
   if t.k == "kw" and t.v == "if": return parse_if(&p)
   if t.k == "kw" and t.v == "while":
     if peek_k(p, 1) == "name" and peek_k(p, 2) == "op" and peek_v(p, 2) == "=": return parse_while_let(&p)
-    if peek_k(p, 1) == "kw" and peek_v(p, 1) == "var" and peek_k(p, 2) == "name" and peek_k(p, 3) == "op" and peek_v(p, 3) == "=": return parse_while_let(&p)
+    if peek_k(p, 1) == "kw" and peek_v(p, 1) == "var": return parse_while_let(&p)
     skip(&p)
     var w = new_node(&p, "while", t.line)
     let cond = parse_expr(&p)

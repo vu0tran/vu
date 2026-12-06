@@ -1428,6 +1428,8 @@ fn stmt_value(var g: G, e: Node, expect: Str) -> CT:
   if e.k != "try": return value(&g, e, expect)
   let call = e.kids[0]
   if not throwing_call(&g, call):
+    let st = static_type(&g, call)
+    if st != "" and tkind(g, st) == "opt": err(g, e.line, "'?' passes on the error of a call to a function marked throws, and this is an optional (" + tn(st) + "); to read its field when it isn't nil, write ?. with no space (x?.name)")
     err(g, e.line, "'?' passes on the error of a call to a function marked throws, and this isn't one")
   if not g.fails and g.lam_names.len > 0:
     err(g, e.line, "'?' can only be used inside a closure that can fail: mark it (fn(x: T) -> R throws => ...) or pass it where a function that throws is expected; or handle the error with 'else'")

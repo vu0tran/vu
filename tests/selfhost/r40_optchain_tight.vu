@@ -1,0 +1,8 @@
+type Q:
+  n: Int
+  name: Str
+
+fn main():
+  let q: Q? = Q(4, "four")
+  let z: Q? = nil
+  print("{q?.n else 0}{z?.n else 0}" + (q?.name else "") + (z?.name else "-"))

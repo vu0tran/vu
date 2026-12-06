@@ -1,0 +1,11 @@
+# attack: assigning through ?. (the field of something that may be nil) is rejected with a message that says how to change it
+# expect: reject can't change a value read through '?.'
+type Q:
+  items: [Int]
+
+type P:
+  q: Q?
+
+fn main():
+  var p = P(Q([1]))
+  p.q?.items = [2]
