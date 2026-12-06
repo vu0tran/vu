@@ -502,6 +502,9 @@ fn num_add(var it: It, a: V, b: V) -> V:
 
 fn binop(var it: It, op: Int, a: V, b: V) -> V:
   if op == lang.OP_ADD: return num_add(&it, a, b)
+  # (comparisons first: select(type == "...") and the like)
+  if op == lang.OP_EQ: return vbool(jv.veq(it.st, a, b))
+  if op == lang.OP_NE: return vbool(not jv.veq(it.st, a, b))
   let ka = a.k & 15
   let kb = b.k & 15
   let an = ka == K_NUM or ka == K_LIT
@@ -558,8 +561,6 @@ fn binop(var it: It, op: Int, a: V, b: V) -> V:
       if y == -1: return vint(0)
       return vint(dtoi(a.n) % y)
     return type_err2(&it, a, b, "cannot be divided (remainder)")
-  if op == lang.OP_EQ: return vbool(jv.veq(it.st, a, b))
-  if op == lang.OP_NE: return vbool(not jv.veq(it.st, a, b))
   let c = jv.vcmp(it.st, a, b)
   if op == lang.OP_LT: return vbool(c < 0)
   if op == lang.OP_LE: return vbool(c <= 0)
