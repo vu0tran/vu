@@ -1,0 +1,28 @@
+# attack: eight tasks and main each run 400 tiny par loops (17 to 80 passes, a pass a chunk) at once: jobs join and leave the pool's list thousands of times while threads pick among them, wake and park; no loop loses a pass or finishes before its chunks, and none waits for another's
+# expect: output 49908704 4480000
+fn tiny(own out: Chan[Int], k: Int):
+  var s = 0
+  for r in 0..400:
+    let m = 17 + (r * 7 + k) % 64
+    var xs = [0] * m
+    par for i in 0..m:
+      xs[i] = i * k + r
+    for v in xs:
+      s += v
+  out.send(s)
+
+fn main() throws:
+  let out: Chan[Int] = chan(8)
+  for k in 1..=8:
+    spawn tiny(out, k)
+  var mine = 0
+  for r in 0..400:
+    var ys = [0] * 50
+    par for i in 0..ys.len:
+      ys[i] = i + r
+    for v in ys:
+      mine += v
+  var t = 0
+  for k in 0..8:
+    t += out.recv()?
+  print("{t} {mine}")

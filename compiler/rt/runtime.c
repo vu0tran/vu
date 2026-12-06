@@ -3487,18 +3487,22 @@ typedef struct vu_fj_task { void (*fn)(void *); int depth, st, ix; uint64_t c[8]
    runtime instead). A par loop hands the pool a function that runs a chunk of passes (lo to hi) and
    the chunk size; every thread, the caller's included, takes the next chunk from one counter until
    none are left, and the pool's threads park on a condition variable between loops (no spinning:
-   clang's OpenMP runtime spun its way to 70 times the instructions on a fine-grained loop). One par
-   loop uses the pool at a time; another one started meanwhile (from a task on another thread) runs
-   on its own thread, chunk by chunk, which is one of the orders a par loop may run in. */
+   clang's OpenMP runtime spun its way to 70 times the instructions on a fine-grained loop). Par
+   loops started at the same time (from tasks on other threads) share the pool: each is a job on a
+   list, its caller always takes its chunks too, and a thread of the pool that is free takes the job
+   the fewest threads help (then the one with the most chunks left) until its chunks run out. A
+   caller waits only for its own job's chunks. Which thread runs a chunk changes, never the chunks. */
 #if defined(VU_PAR) && !defined(_OPENMP)
 typedef void (*vu_par_fn)(void *, uint64_t, uint64_t);
-typedef struct { vu_par_fn fn; void *ctx; uint64_t cnt, ck, nch, next; int64_t working; uint64_t gen; void *top; } vu_par_job;
+/* working: the pool's threads in the job now (under vu_par_mu); link: the next job on the list */
+typedef struct vu_par_job { vu_par_fn fn; void *ctx; uint64_t cnt, ck, nch, next; int64_t working; struct vu_par_job *link; void *top; } vu_par_job;
 VU_G pthread_mutex_t vu_par_mu VU_GI(PTHREAD_MUTEX_INITIALIZER);
 VU_G pthread_cond_t vu_par_go VU_GI(PTHREAD_COND_INITIALIZER);
 VU_G pthread_cond_t vu_par_done VU_GI(PTHREAD_COND_INITIALIZER);
-VU_G pthread_mutex_t vu_par_busy VU_GI(PTHREAD_MUTEX_INITIALIZER);
-VU_G vu_par_job vu_pj;
+VU_G vu_par_job *vu_par_q;   /* the jobs on the pool, oldest first (under vu_par_mu) */
+VU_G int vu_par_idle;        /* the pool's threads waiting for a job (under vu_par_mu) */
 VU_G int vu_par_started;
+VU_G pthread_once_t vu_par_once VU_GI(PTHREAD_ONCE_INIT);
 VU_G int vu_par_broken;   /* a worker never came back (vu_ap_park): every par loop runs on its own thread */
 static void vu_par_chunks(vu_par_job *j) {
     vu_thread_guard();
@@ -3515,19 +3519,37 @@ static void vu_par_chunks(vu_par_job *j) {
     }
     vu_par_inside = 0;
 }
+/* (under vu_par_mu) the job a free thread of the pool helps with: of those with chunks left, the one
+   the fewest threads help, then the one with the most chunks left; NULL for none */
+static vu_par_job *vu_par_pick(void) {
+    vu_par_job *b = NULL;
+    uint64_t bl = 0;
+    for (vu_par_job *j = vu_par_q; j; j = j->link) {
+        uint64_t nx = __atomic_load_n(&j->next, __ATOMIC_RELAXED);
+        if (nx >= j->nch) continue;
+        uint64_t left = j->nch - nx;
+        if (!b || j->working < b->working || (j->working == b->working && left > bl)) { b = j; bl = left; }
+    }
+    return b;
+}
 static void *vu_par_worker(void *arg) {
     (void)arg;
     vu_ftl_fill();
-    uint64_t seen = 0;
+    pthread_mutex_lock(&vu_par_mu);
     for (;;) {
-        pthread_mutex_lock(&vu_par_mu);
-        while (vu_pj.gen == seen) pthread_cond_wait(&vu_par_go, &vu_par_mu);
-        seen = vu_pj.gen;
+        vu_par_job *j = vu_par_pick();
+        if (!j) {
+            vu_par_idle++;
+            pthread_cond_wait(&vu_par_go, &vu_par_mu);
+            vu_par_idle--;
+            continue;
+        }
+        j->working++;
         pthread_mutex_unlock(&vu_par_mu);
-        vu_par_chunks(&vu_pj);
+        vu_par_chunks(j);
         pthread_mutex_lock(&vu_par_mu);
-        if (--vu_pj.working == 0) pthread_cond_signal(&vu_par_done);
-        pthread_mutex_unlock(&vu_par_mu);
+        /* (j is its caller's until it leaves the list and no thread is in it: not read after this) */
+        if (--j->working == 0) pthread_cond_broadcast(&vu_par_done);
     }
     return NULL;
 }
@@ -3548,32 +3570,50 @@ static void vu_par_start(void) {
         pthread_detach(t);
     }
     pthread_attr_destroy(&at);
-    vu_par_started = 1;
+    __atomic_store_n(&vu_par_started, 1, __ATOMIC_RELEASE);
+}
+/* the pool's threads, started once (by whichever loop comes first) */
+static inline void vu_par_up(void) {
+    if (!__atomic_load_n(&vu_par_started, __ATOMIC_ACQUIRE)) pthread_once(&vu_par_once, vu_par_start);
+}
+/* a job onto the pool's list: free threads wake to help */
+static void vu_par_submit(vu_par_job *j) {
+    vu_par_up();
+    j->working = 0;
+    j->link = NULL;
+    pthread_mutex_lock(&vu_par_mu);
+    vu_par_job **p = &vu_par_q;
+    while (*p) p = &(*p)->link;
+    *p = j;
+    if (vu_par_idle) pthread_cond_broadcast(&vu_par_go);
+    pthread_mutex_unlock(&vu_par_mu);
+}
+/* (under vu_par_mu) the job off the list: no thread joins it from now on */
+static void vu_par_unlink(vu_par_job *j) {
+    for (vu_par_job **p = &vu_par_q; *p; p = &(*p)->link)
+        if (*p == j) { *p = j->link; break; }
+}
+/* the job off the list once its caller took its last chunk, and the threads still in it gone */
+static void vu_par_retire(vu_par_job *j) {
+    pthread_mutex_lock(&vu_par_mu);
+    vu_par_unlink(j);
+    while (j->working > 0) pthread_cond_wait(&vu_par_done, &vu_par_mu);
+    pthread_mutex_unlock(&vu_par_mu);
 }
 static void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top) {
     if (cnt == 0) return;
     uint64_t nch = cnt / ck + (cnt % ck != 0);
     int n = vu_par_threads();
-    if (n == 1 || nch == 1 || vu_par_inside || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED) || pthread_mutex_trylock(&vu_par_busy) != 0) {
-        vu_par_job j = {fn, ctx, cnt, ck, nch, 0, 0, 0, top};
+    vu_par_job j = {fn, ctx, cnt, ck, nch, 0, 0, NULL, top};
+    if (n == 1 || nch == 1 || vu_par_inside || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) {
         int was = vu_par_inside;
         vu_par_chunks(&j);
         vu_par_inside = was;
         return;
     }
-    if (!vu_par_started) vu_par_start();
-    pthread_mutex_lock(&vu_par_mu);
-    vu_pj.fn = fn; vu_pj.ctx = ctx; vu_pj.cnt = cnt; vu_pj.ck = ck; vu_pj.nch = nch; vu_pj.top = top;
-    __atomic_store_n(&vu_pj.next, 0, __ATOMIC_RELAXED);
-    vu_pj.working = __atomic_load_n(&vu_par_n, __ATOMIC_RELAXED) - 1;
-    vu_pj.gen++;
-    pthread_cond_broadcast(&vu_par_go);
-    pthread_mutex_unlock(&vu_par_mu);
-    vu_par_chunks(&vu_pj);
-    pthread_mutex_lock(&vu_par_mu);
-    while (vu_pj.working > 0) pthread_cond_wait(&vu_par_done, &vu_par_mu);
-    pthread_mutex_unlock(&vu_par_mu);
-    pthread_mutex_unlock(&vu_par_busy);
+    vu_par_submit(&j);
+    vu_par_chunks(&j);
+    vu_par_retire(&j);
 }
 /* ---- parallel unordered loops (autopar in the compiler; SPEC.md, "Unordered sums"). The loop's
    chunks (4096 passes each, fixed by the language, so the result doesn't depend on the threads) are
@@ -3646,6 +3686,14 @@ static void vu_ap_park(void) {
     for (;;) pause();
 }
 static void vu_ap_nap(void) { struct timespec ts = {0, 100000}; nanosleep(&ts, NULL); }
+/* (under vu_par_mu) a wait for vu_par_done, timed: a worker parked by a stack overflow can't signal */
+static void vu_ap_wait(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += 10000000;
+    if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+    pthread_cond_timedwait(&vu_par_done, &vu_par_mu, &ts);
+}
 static void vu_rt_one(void *p, uint64_t c0, uint64_t c1);
 /* inside a library's exported function that can fail (a map's chunks then stay off the pool) */
 static inline bool vu_in_lib(void) {
@@ -3670,32 +3718,20 @@ static void vu_par_run_auto(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
     uint64_t t0 = vu_ap_now();
     fn(ctx, 0, 1);
     uint64_t dt = vu_ap_now() - t0;
-    if (dt * (cnt - 1) < (uint64_t)VU_AP_WAKE || pthread_mutex_trylock(&vu_par_busy) != 0) {
+    if (dt * (cnt - 1) < (uint64_t)VU_AP_WAKE) {
         fn(ctx, 1, cnt);
         return;
     }
     uint8_t *st = (uint8_t *)calloc(cnt, 1);
-    if (!st) { pthread_mutex_unlock(&vu_par_busy); fn(ctx, 1, cnt); return; }
+    if (!st) { fn(ctx, 1, cnt); return; }
     st[0] = 1;
     vu_ap_job a = {fn, ctx, cnt, UINT64_MAX, st, 0, pthread_self()};
-    if (!vu_par_started) vu_par_start();
+    vu_par_job pj = {vu_ap_one, &a, cnt - 1, 1, cnt - 1, 0, 0, NULL, top};
+    vu_par_submit(&pj);
+    vu_par_chunks(&pj);
     pthread_mutex_lock(&vu_par_mu);
-    vu_pj.fn = vu_ap_one; vu_pj.ctx = &a; vu_pj.cnt = cnt - 1; vu_pj.ck = 1; vu_pj.nch = cnt - 1; vu_pj.top = top;
-    __atomic_store_n(&vu_pj.next, 0, __ATOMIC_RELAXED);
-    vu_pj.working = __atomic_load_n(&vu_par_n, __ATOMIC_RELAXED) - 1;
-    vu_pj.gen++;
-    pthread_cond_broadcast(&vu_par_go);
-    pthread_mutex_unlock(&vu_par_mu);
-    vu_par_chunks(&vu_pj);
-    pthread_mutex_lock(&vu_par_mu);
-    while (vu_pj.working > 0 && __atomic_load_n(&a.fail, __ATOMIC_ACQUIRE) == UINT64_MAX) {
-        /* (timed: a worker parked by a stack overflow can't signal) */
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 10000000;
-        if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-        pthread_cond_timedwait(&vu_par_done, &vu_par_mu, &ts);
-    }
+    vu_par_unlink(&pj);
+    while (pj.working > 0 && __atomic_load_n(&a.fail, __ATOMIC_ACQUIRE) == UINT64_MAX) vu_ap_wait();
     pthread_mutex_unlock(&vu_par_mu);
     if (__atomic_load_n(&a.fail, __ATOMIC_ACQUIRE) != UINT64_MAX) {
         /* every chunk before the first failing one finishes (one of them may fail too) */
@@ -3714,14 +3750,13 @@ static void vu_par_run_auto(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
             while (!(s = __atomic_load_n(&st[c], __ATOMIC_ACQUIRE))) vu_ap_nap();
             if (s == 2) fn(ctx, c, c + 1);
         }
-        if (__atomic_load_n(&a.parked, __ATOMIC_SEQ_CST)) __atomic_store_n(&vu_par_broken, 1, __ATOMIC_RELAXED);
-        else {
-            pthread_mutex_lock(&vu_par_mu);
-            while (vu_pj.working > 0) pthread_cond_wait(&vu_par_done, &vu_par_mu);
-            pthread_mutex_unlock(&vu_par_mu);
-        }
+        /* (every chunk has run: the threads parked in pj stay there, the others leave it) */
+        int64_t parked = __atomic_load_n(&a.parked, __ATOMIC_SEQ_CST);
+        if (parked) __atomic_store_n(&vu_par_broken, 1, __ATOMIC_RELAXED);
+        pthread_mutex_lock(&vu_par_mu);
+        while (pj.working > parked) vu_ap_wait();
+        pthread_mutex_unlock(&vu_par_mu);
     }
-    pthread_mutex_unlock(&vu_par_busy);
     free(st);
 }
 /* ---- loops that write elements at their counter (parelem_wrap in the compiler; SPEC.md, "Parallel
@@ -3889,6 +3924,8 @@ VU_G int vu_fj_any;     /* a session is on (vu_fj_want looks no further while no
 VU_G int vu_fj_avail;   /* calls on the queue (read without the lock, by threads looking for one) */
 VU_G uint64_t vu_fj_t0; /* when the session started */
 VU_G pthread_mutex_t vu_fj_mu VU_GI(PTHREAD_MUTEX_INITIALIZER);
+VU_G pthread_mutex_t vu_fj_busy VU_GI(PTHREAD_MUTEX_INITIALIZER);   /* one session at a time (its queue is global) */
+VU_G vu_par_job vu_fj_job;   /* the session's job on the pool: its threads taking queued calls */
 VU_G __thread int vu_fj_in;      /* this thread is in a session (its root's caller or a worker) */
 VU_G __thread int vu_fj_depth;   /* forks above the code running on this thread */
 VU_G __thread vu_fj_task vu_fj_rec[VU_FJ_CAP];   /* the calls this thread queued and hasn't joined, then a free one */
@@ -4031,10 +4068,10 @@ static __attribute__((noinline)) int vu_fj_begin(vu_fj_site *s, vu_fj_task *t, v
 #ifndef __wasi__
     if (vu_lib_jmp != NULL) return 0;
 #endif
-    if (vu_par_threads() == 1 || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED) || pthread_mutex_trylock(&vu_par_busy) != 0) return 0;
-    if (!vu_par_started) vu_par_start();
+    if (vu_par_threads() == 1 || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED) || pthread_mutex_trylock(&vu_fj_busy) != 0) return 0;
+    vu_par_up();
     int nw = __atomic_load_n(&vu_par_n, __ATOMIC_RELAXED) - 1;
-    if (nw < 1) { pthread_mutex_unlock(&vu_par_busy); return 0; }
+    if (nw < 1) { pthread_mutex_unlock(&vu_fj_busy); return 0; }
     vu_fj_t0 = vu_ap_now();
     __atomic_store_n(&vu_fj_done, 0, __ATOMIC_RELEASE);
     pthread_mutex_lock(&vu_fj_mu);
@@ -4045,18 +4082,12 @@ static __attribute__((noinline)) int vu_fj_begin(vu_fj_site *s, vu_fj_task *t, v
     vu_fj_depth = 0;
     __atomic_store_n(&vu_fj_any, 1, __ATOMIC_RELAXED);
     vu_fj_push(t, fn);
-    pthread_mutex_lock(&vu_par_mu);
-    vu_pj.fn = vu_fj_worker; vu_pj.ctx = NULL; vu_pj.cnt = (uint64_t)nw; vu_pj.ck = 1; vu_pj.nch = (uint64_t)nw;
+    vu_par_job j = {vu_fj_worker, NULL, (uint64_t)nw, 1, (uint64_t)nw, 0, 0, NULL, NULL};
 #if defined(VU_TRACE)
-    vu_pj.top = vu_top;
-#else
-    vu_pj.top = NULL;
+    j.top = vu_top;
 #endif
-    __atomic_store_n(&vu_pj.next, 0, __ATOMIC_RELAXED);
-    vu_pj.working = nw;
-    vu_pj.gen++;
-    pthread_cond_broadcast(&vu_par_go);
-    pthread_mutex_unlock(&vu_par_mu);
+    vu_fj_job = j;
+    vu_par_submit(&vu_fj_job);
     return 3;
 }
 /* (the record stays this thread's until the end: a call it helps with meanwhile queues above it) */
@@ -4078,14 +4109,12 @@ static __attribute__((noinline)) void vu_fj_join(vu_fj_task *t, int m, vu_fj_sit
     vu_fj_nmine--;
     if (m == 3) {
         __atomic_store_n(&vu_fj_done, 1, __ATOMIC_RELEASE);
-        pthread_mutex_lock(&vu_par_mu);
-        while (vu_pj.working > 0) pthread_cond_wait(&vu_par_done, &vu_par_mu);
-        pthread_mutex_unlock(&vu_par_mu);
+        vu_par_retire(&vu_fj_job);
         vu_fj_in = 0;
         vu_fj_depth = 0;
         __atomic_store_n(&vu_fj_any, 0, __ATOMIC_RELAXED);
         uint64_t dt = vu_ap_now() - vu_fj_t0;
-        pthread_mutex_unlock(&vu_par_busy);
+        pthread_mutex_unlock(&vu_fj_busy);
         /* (not under a timed call that has run long: its later calls fork in sessions of their own) */
         if (dt < (uint64_t)VU_FJ_ON && !vu_fj_tm0) __atomic_store_n(&s->on, 0, __ATOMIC_RELAXED);
     }
