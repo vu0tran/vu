@@ -1076,6 +1076,7 @@ fn g_index(var g: G, e: Node) -> CT:
   if k == "map":
     let key = map_key(t)
     let val = map_val(t)
+    slice_view_ok(&g, e.kids[1], e)
     if not b.p.ok and val == "Str":
       let kb = key_begin(&g, e.kids[1], key)
       let inner = bw_end(&g, e.kids[1], kb, "vu_str_copy(" + mfn(g, "mget", t, e.kids[1]) + "&" + b.code + ", " + key_ptr(g, kb, key) + ", {e.line}))", "Str")
@@ -1244,6 +1245,8 @@ fn map_method(var g: G, e: Node) -> CT:
   let val = map_val(mt)
   if not is_copy(g, val) and val != "Str": err(g, e.line, "m.get(key, default) needs plain values or Str; for " + tn(val) + " values use 'if k in m' and m[k]")
   let key = map_key(mt)
+  # (a key only looked up: a slice or strip of a variable is read where it is)
+  slice_view_ok(&g, e.kids[1].kids[0], e)
   let kb = key_begin(&g, e.kids[1].kids[0], key)
   let d = value(&g, e.kids[2].kids[0], val)
   if val == "Str":
