@@ -2452,10 +2452,20 @@ fn field_inits(var g: G, e: Node, name: Str, fields: [Fld]) -> Inits:
         hoist = true
         break
   var res = Inits([], [])
+  # (a literal only lent to a call: its Str fields read from variables lend their bytes, lend_fields_ok)
+  let lend = g.lend_lit != 0 and g.lend_lit == e.id
+  g.lend_lit = 0
   for j in 0..oidx.len:
     let fname = onames[j]
     var c = CT("", "")
-    if oidx[j] >= 0: c = value(&g, e.kids[oidx[j]].kids[0], ftypes[fname])
+    if oidx[j] >= 0 and lend and ftypes[fname] == "Str":
+      let r = gen(&g, e.kids[oidx[j]].kids[0], "Str")
+      if r.p.ok and r.ty == "Str": c = CT("vu_str_lend(&" + r.p.code + ")", "Str")
+      else:
+        var rc = r.code + ""
+        if r.p.ok: rc = move_place(&g, r.p, e.line)
+        c = coerce(g, rc, r.ty, "Str", e.line)
+    elif oidx[j] >= 0: c = value(&g, e.kids[oidx[j]].kids[0], ftypes[fname])
     else:
       let dk = name + "." + fname
       let d = copy_node(g.fdefs[dk])

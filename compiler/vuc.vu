@@ -3827,6 +3827,7 @@ type G:
   fails: Bool = false
   ret, rett: Str = ""
   is_main: Bool = false
+  lend_lit: Int = 0         # the struct literal being made only to be lent to a call (lend_fields_ok)
   nn: {Str: Bool} = {}      # never-negative Int locals of the function being generated (nn_names)
   len_field: Bool = false   # some struct or enum has a field named len (x.len may then be negative)
   len_field_known: Bool = false
@@ -8215,10 +8216,20 @@ fn field_inits(var g: G, e: Node, name: Str, fields: [Fld]) -> Inits:
         hoist = true
         break
   var res = Inits([], [])
+  # (a literal only lent to a call: its Str fields read from variables lend their bytes, lend_fields_ok)
+  let lend = g.lend_lit != 0 and g.lend_lit == e.id
+  g.lend_lit = 0
   for j in 0..oidx.len:
     let fname = onames[j]
     var c = CT("", "")
-    if oidx[j] >= 0: c = value(&g, e.kids[oidx[j]].kids[0], ftypes[fname])
+    if oidx[j] >= 0 and lend and ftypes[fname] == "Str":
+      let r = gen(&g, e.kids[oidx[j]].kids[0], "Str")
+      if r.p.ok and r.ty == "Str": c = CT("vu_str_lend(&" + r.p.code + ")", "Str")
+      else:
+        var rc = r.code + ""
+        if r.p.ok: rc = move_place(&g, r.p, e.line)
+        c = coerce(g, rc, r.ty, "Str", e.line)
+    elif oidx[j] >= 0: c = value(&g, e.kids[oidx[j]].kids[0], ftypes[fname])
     else:
       let dk = name + "." + fname
       let d = copy_node(g.fdefs[dk])
@@ -9120,7 +9131,9 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       # (a call whose string result may be lent: its function's lending copy, vr_call_ok)
       var vr = pt == "Str" and vr_call_ok(&g, e, params, j, a)
       if vr: g.vr_ids[a.id] = true
+      if lend_fields_ok(g, e, params, a): g.lend_lit = a.id
       let r = gen(&g, a, pt)
+      g.lend_lit = 0
       if vr:
         g.vr_ids.remove(a.id)
         vr = not r.p.ok and r.code.find("fn_" + a.kids[0].name + "__v(", 0) >= 0
@@ -9246,6 +9259,29 @@ fn const_text(g: G, e: Node) -> Bool:
     if v >= 0: return v in g.const_vars
     return e.name in g.str_consts
   return false
+
+# Whether struct literal a, an argument of call e, can lend its Str fields' bytes from the variables
+# they're read from instead of copying them (csv_line(Sale(i, regions[r], ...)): the literal lives only
+# for the call, which borrows every argument and changes nothing: no var or own parameter (an own
+# one could free the string lent), and no '&', call, method call or closure anywhere in the arguments
+# that could change or free what's lent while the call runs. (Only a user function: C could keep the
+# pointer.) The fields' drop then frees nothing (a lent string's cap is -1).
+fn lend_fields_ok(g: G, e: Node, params: [Param], a: Node) -> Bool:
+  if a.k != "call" or a.kids.len == 0 or a.kids[0].k != "name" or not (a.kids[0].name in g.structs): return false
+  if e.kids.len == 0 or e.kids[0].k != "name" or e.kids[0].name in g.extern_fns: return false
+  for pa in params:
+    if pa.is_own or pa.is_var: return false
+  for i in 1..e.kids.len:
+    if not lend_args_plain(e.kids[i], a.id): return false
+  return true
+
+fn lend_args_plain(e: Node, lit: Int) -> Bool:
+  let k = e.k
+  if k == "ref" or k == "lambda" or k == "spawn" or k == "try" or k == "orelse" or k == "match" or k == "fnstmt": return false
+  if k == "call" and e.id != lit: return false
+  for c in e.kids:
+    if not lend_args_plain(c, lit): return false
+  return true
 
 fn call_user(var g: G, e: Node, name: Str, allow_throw: Bool) -> CT:
   return call_user_or_spawn(&g, e, name, allow_throw, 0)

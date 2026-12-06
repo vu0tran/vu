@@ -1,0 +1,36 @@
+# attack: struct literals whose Str fields must stay copies: the same call moving the string into an own parameter, changing the list with & or a method in another argument, a nested literal
+# expect: output alpha|alpha|beta:1|gamma|delta:1|4|eps-zeta:0
+type Rec:
+  name: Str
+  n: Int
+
+type Pair:
+  a: Rec
+  b: Str
+
+fn take(r: Rec, own s: Str) -> Str:
+  let t = s
+  return r.name + "|" + t
+
+fn grow(r: Rec, var xs: [Str]) -> Str:
+  xs.push("more")
+  xs[0] = "replaced"
+  return "{r.name}:{r.n}"
+
+fn show(r: Rec, x: Str) -> Str:
+  return "{r.name}:{r.n}"
+
+fn pair(p: Pair) -> Str:
+  return "{p.a.name}-{p.b}:{p.a.n}"
+
+fn main():
+  var names = ["alpha", "beta", "gamma", "delta"]
+  var out: [Str] = []
+  let nm = names[0] + ""
+  out.push(take(Rec(nm, 0), nm))
+  out.push(grow(Rec(names[1], 1), &names))
+  out.push(names[2])
+  out.push(show(Rec(names[3], 1), names.pop()))
+  out.push("{names.len}")
+  out.push(pair(Pair(Rec("eps", 0), "zeta")))
+  print("|".join(out))
