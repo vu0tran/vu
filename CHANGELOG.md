@@ -8469,3 +8469,112 @@ nothing either way. Attack rounds:
 Not checked: the full gate (not run for this batch). A `--profile` build of vuc hung once (99% CPU)
 on its eighth `check` run in a loop. That build was only for profiling, and the hang wasn't
 investigated or reproduced.
+
+## Allocation from slabs, throwing mains' exit, vlint's walk listings (branch vu-faster3)
+
+Profiling vlint (`vlint vtests probes`) and examples/json found these:
+
+- Short strings' buffers (the 16-256 byte classes) and small lists' (multiples of 8 up to 1,024
+  bytes) are carved from 64 KB slabs when their free list is empty, instead of malloc'd (about 100
+  instructions a call on macOS). The slabs are cut, in order, from one 32 GB reservation made with
+  `MAP_NORESERVE` the first time one is needed, so a carved buffer is told by its address alone.
+  `free` and `realloc` are redirected after the runtime's allocator (`vu_free_any`,
+  `vu_realloc_any`): a carved buffer goes back on a free list of its slab's size, and realloc moves
+  it to malloc'd memory. Every other buffer goes to the C library. A carved buffer is never given back
+  to the system. With several threads, one that a thread's full list can't take goes to a shared list
+  under a mutex, and threads take from that list before they carve more. On one thread, the thread's
+  own list takes it. Carving is off in `--malloc` and sanitizer builds, in WebAssembly, for programs
+  with C glue or exported functions (`VU_NO_CARVE`: C code may free the buffers itself), and when the
+  reservation fails.
+- A `main` that throws skips its last drops too, as one that returns already did (values that hold
+  only memory; sanitizer and `--malloc` builds still free them). Returns inside a lambda in main
+  don't count.
+- examples/json: a string with an escape no longer scans the rest of the string first to size its
+  buffer.
+- vlint: the file walk's folder listings (one `opendir` each, as before) go into the table the
+  module graph's `kind_of` reads. Looking up configuration files (`config_in`) and vtsc's `stat_kind`
+  ask that table first. They use only folders already listed and never list one just to answer.
+  The serial module graph (one thread, or fewer than 8 files) resolves from the listings, as the
+  workers do. On vtests+probes, stats fell from 6,059 to 655 and opendirs from 1,333 to 1,207.
+  The output is identical: md5 6e01feca, `oxprobe --saved` 135/135, vtest.sh and batch_test.
+
+Measured against the branch point, 422d9d7c (instructions retired, median of 5, Apple M1 Max; every
+output's md5 the same):
+
+| workload | before (G) | after (G) | change |
+|---|---|---|---|
+| json | 3.035 | 2.359 | -22% |
+| vuc check | 2.143 | 1.963 | -8.4% |
+| vuc building C | 2.487 | 2.313 | -7.0% |
+| vgolint | 16.784 | 16.645 | |
+
+json fell step by step: 3.07 → 2.84 (exit drops), → 2.72 (json.vu), → 2.36 (carving). vlint went
+from 2.09 to 1.91 G, but half of its count is kernel work and it varies by about 10% between runs,
+so this is the stat counts more than a measurement. vjq, vjq_big, bt and the other benchmarks
+stayed within 0.3%.
+
+On bench/workloads:
+
+| workload | before (G) | after (G) |
+|---|---|---|
+| calc | 4.98 | 4.70 |
+| csvroll | 3.48 | 3.22 |
+| graph | 1.96 | 1.71 |
+| sortrecs | 2.97 | 2.73 |
+| vm | 1.54 | 1.40 |
+| hof | 4.25 | 4.21 |
+| wordfreq | 2.61 | 2.67 (+2.3%) |
+| life | 1.91 | 1.91 |
+| lru | 4.00 | 4.01 |
+
+I compared each program's C built as is with the same C built with `VU_NO_CARVE`:
+
+- csvroll (1.5 M carved buffers) and sortrecs (1.2 M) gained from carving itself.
+- vm carves 7 buffers and wordfreq 7,115, so their changes (-9% and +2%) are the C compiler's
+  inlining. Whether `vu_free_any` is inlined changes how vm's interpreter loop is compiled, and the
+  free-list fallbacks' register saves change wordfreq's. Making the carving paths noinline gave
+  wordfreq back half of its 2% and took all of vm's gain, so the inline version stayed.
+- calc and graph use parallel loops and weren't separated this way.
+
+Not kept:
+
+- Carving in programs with C glue, with `free` and `realloc` redirected in the glue too and
+  `<malloc.h>` included first. It made no difference to vlint: 1.848 G before, 1.861 G after, at
+  the low end of its spread.
+- `malloc_zone_batch_malloc` to fill the free lists: +1.3%.
+
+Attack rounds:
+1. Exit drops in a throwing main: throws from nested blocks, loops, a match arm, and after early
+   returns, with lists, maps, structs and strings live (2350, 2351). The error path is clean under
+   ASan, and the five exit-drop tests pass. Nothing found.
+2. Carving:
+   - Every size class mixed, with growth past 256 and 1,024 bytes, so buffers are realloc'd out of
+     the slabs and freed back into them, with contents checked (2352). Strings taken and grown and
+     lists of every carved size (2353). Instrumentation confirmed both the realloc and the free of
+     carved buffers.
+   - Tasks: four producers whose lists and strings a consumer on another thread frees past its
+     lists' caps (2354). In one run, 462,930 buffers went to the shared lists and 57,056 were carved
+     again from them. Its peak memory is the same as before (about 28 MB), with 18% fewer
+     instructions.
+   - A failed reservation and a reservation of only a few slabs, both forced by editing the C: the
+     output was the same, falling back to malloc.
+   - run_quick on carve, exit_drop, 235*, str_, list_, map_, chan and task: 236 passed.
+     run_json.sh: 109/109 with `detect_leaks=0`, since macOS's LeakSanitizer can't run it.
+   - Nothing found.
+3. vlint's listings: the output is identical on vtests+probes with the default threads and with
+   `--threads 1`, `oxprobe --saved` 135/135, vtest.sh and batch_test. Nothing found.
+
+My own mistakes in tests (not findings):
+- `.copy()` on a list.
+- A slice passed to `str()` without a name.
+- `Str * Int`.
+- A borrow error in an `if x = c` binding.
+- Hand-computed expected values (all replaced by Python's).
+- Loops that the compiler parallelized, which turned off the one-thread build the tests meant to
+  cover.
+
+Not checked:
+- The full gate (not run for this batch).
+- Linux and arm64, including the memory suite, which reads /proc.
+- `run_ffi.py` and ASan's leak checks on macOS.
+- vlint against a live oxlint (not installed; only the saved outputs).
