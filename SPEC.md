@@ -196,6 +196,30 @@ template). Constants are evaluated in the order they use each other, across modu
   run_sql(&db, "delete from t where id = " + id, [])       # error: built at run time
   ```
 
+- **Defaults and named arguments.** Trailing parameters can have a default, and a call can name
+  its arguments after the positional ones, as a struct construction can:
+
+  ```
+  fn render(page: Page, indent: Int = 2, title: Str = "", tags: [Str] = []) -> Str: ...
+  render(p)                         # indent 2, title "", tags [] (each call gets its own list)
+  render(p, 4)
+  render(p, title: "Home")          # positional first, then any named ones, in any order
+  render(title: "Home", page: p)
+  ```
+
+  A default is a constant, by the rule for fields' defaults (a literal, a const, `[]`, `{}`, `nil`,
+  or a struct or variant built from those), checked once where it's written and made again at each
+  call that leaves the argument out; it can't use the earlier parameters. It names consts and types
+  where the function is written (another module's private const works), so a call where a local
+  variable has the name the default uses is an error. Once one parameter has a default, every one
+  after it needs one; a `var` parameter can't have one (the caller passes the variable, `f(x: &v)`),
+  and an `own` or `const` one can (a `const` one's must be text). Arguments are evaluated in the
+  order written, then the defaults. Naming works for every call of a function by name:
+  methods (`x.f(k: 1)`, the receiver being the first parameter), interface functions (the defaults
+  go in the interface's signature, not the impl), generic, nested and extern functions, and `spawn`.
+  A function used as a value has its whole signature (`let h = render` is a `fn(Page, Int, Str,
+  [Str]) -> Str`): calls through a value pass every argument, by position. A closure can't have
+  defaults.
 - **Locals may shadow** a function, a constant or a built-in: `let text = ...` and
   `let max = 10` are fine. Calling the shadowed function in that scope is an error that says
   so. Type and variant names stay reserved.
@@ -408,7 +432,8 @@ fn main():
   throws is handled like any call that can fail: `f(x)?`, `f(x) else d`, `match f(x):`.
 - **Named functions as values**: `let f = double`, `apply(double, 3)`, `util.parse`. A function
   that fails with typed errors (`throws E`) can't be a value; wrap it in a closure. A generic function becomes a value given a type:
-  `let f: fn(Int) -> Int = identity`.
+  `let f: fn(Int) -> Int = identity`. A function with defaults is a value of its whole signature:
+  its defaults and parameter names stay with calls by its name.
 - A closure that captures a capability (`os`, `net`) carries it: whoever holds the closure can
   use that capability through it.
 - Function values can't be compared, printed or converted to JSON. A call through one is an
