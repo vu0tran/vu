@@ -1,0 +1,26 @@
+# attack: a plain enum's arm binds copies: changing the owner in the arm leaves the binding as it was
+# expect: output 1 99 3
+type Tok:
+  Num(v: Int)
+  Pair(a: Int, b: Int)
+  End
+
+fn main():
+  var ts = [Num(1), Pair(2, 3)]
+  var out = ""
+  match ts[0]:
+    Num(v):
+      ts[0] = Num(99)
+      out += "{v}"
+    _: out += "?"
+  match ts[0]:
+    Num(v): out += " {v}"
+    _: out += " ?"
+  var t = ts[1]
+  match t:
+    Pair(_, b):
+      t = End
+      ts.push(t)
+      out += " {b}"
+    _: out += " ?"
+  print(out)

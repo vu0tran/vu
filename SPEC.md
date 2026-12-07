@@ -326,7 +326,10 @@ fn show(t: Token) -> Str:
   is already handled is an error (it would never run). `_` also skips a value: `Num(_):`.
 - Bindings follow the same rules as `if v = opt`: they borrow from the matched value, which
   can't be changed or moved inside the arm. `match var x:` gives write access through the
-  bindings (`Num(v): v += 1`).
+  bindings (`Num(v): v += 1`). An arm that binds nothing may change or move the matched value
+  (`match p.toks[p.i]: RParen: p.i += 1`): the variant was read before it runs. An enum of plain
+  data (copied by `let`) binds copies instead, so its arms may change the matched value too, and
+  the bindings keep the values they had (`match var` still binds the values themselves).
 - Enums whose variants hold no values can be compared with `==` and `!=`; others are
   inspected with `match`.
 - `match` also works on an `Int`, a `Byte` or a `Str`, with arms of literal values, several to an

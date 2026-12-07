@@ -1692,10 +1692,13 @@ fn s_match(var g: G, n: Node) -> Bool:
   if missing.len > 0 and dflt < 0:
     err(g, n.line, "match doesn't handle " + join(missing, ", ") + "; add an arm for each, or a '_' arm")
   if dflt >= 0 and missing.len == 0: err(g, dline, "every variant already has an arm, so '_' would never run")
-  if r.p.ok:
-    var mode = "read"
-    if n.flag: mode = "lock"
-    g.vars[r.p.root].frozen.push(Frz(mode, n.line))
+  # (the matched variable is frozen only in arms that bind something: an arm that binds nothing has
+  # read the tag before it runs and holds nothing of the value, so it may change or move it)
+  var mode = "read"
+  if n.flag: mode = "lock"
+  # (an enum of plain data matched in place without var: its arms bind copies of the values, as
+  # `let v = x` copies such an enum, so no arm freezes it)
+  let copyb = r.p.ok and not n.flag and is_copy(g, t)
   let snap = snapshot(g)
   var ends: [Snap] = []
   var arms: [Int] = []
@@ -1723,7 +1726,9 @@ fn s_match(var g: G, n: Node) -> Bool:
       let b = arm.names[bi]
       if b != "_":
         let cname = var_cname(&g, b)
-        let v = new_var(&g, b, fields[bi].ty, cname, "ref", n.flag, true, arm.line)
+        var v = 0
+        if copyb: v = new_var(&g, b, fields[bi].ty, cname, "bind", false, false, arm.line)
+        else: v = new_var(&g, b, fields[bi].ty, cname, "ref", n.flag, true, arm.line)
         declare(&g, v)
         var at = "&" + payload(g, t, k, sp) + cf(fields[bi].name)
         if pats.len > 1:
@@ -1733,9 +1738,14 @@ fn s_match(var g: G, n: Node) -> Bool:
           while pi >= 0:
             at = sp + "->tag == {ks[pi]} ? " + pat_field(g, t, sp, pats[pi], ks[pi], b) + " : " + at
             pi -= 1
-        emit(&g, ct(g, fields[bi].ty) + " *" + cname + " = " + at + ";")
+        if copyb: emit(&g, ct(g, fields[bi].ty) + " " + cname + " = *(" + at + ");")
+        else: emit(&g, ct(g, fields[bi].ty) + " *" + cname + " = " + at + ";")
       bi += 1
-    if not run_block(&g, arm.kids[0]): ends.push(snapshot(g))
+    let fz = r.p.ok and arm_binds(arm) and not copyb
+    if fz: g.vars[r.p.root].frozen.push(Frz(mode, n.line))
+    let adiv = run_block(&g, arm.kids[0])
+    if fz: g.vars[r.p.root].frozen.pop()
+    if not adiv: ends.push(snapshot(g))
     restore(&g, snap)
     close(&g)
   if dflt >= 0:
@@ -1744,11 +1754,15 @@ fn s_match(var g: G, n: Node) -> Bool:
     if not block(&g, n.kids[dflt].kids[0], false): ends.push(snapshot(g))
     restore(&g, snap)
     close(&g)
-  if r.p.ok: g.vars[r.p.root].frozen.pop()
   let sc = g.scopes.pop()
   emit_drops_scope(&g, sc)
   close(&g)
   return finish_ends(&g, ends)
+
+fn arm_binds(arm: Node) -> Bool:
+  for b in arm.names:
+    if b != "_": return true
+  return false
 
 # The patterns of enum match arm a: itself, then the variants after its first (Green, Blue:), kept after
 # its body as "alt" nodes.

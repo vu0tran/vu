@@ -2201,6 +2201,7 @@ fn write_check(var g: G, p: Place, line: Int, whole_ok: Bool):
     elif kind == "ref": err(g, line, "'" + name + "' is a read-only binding; write 'var " + name + "' in the for/if to modify it")
     elif kind == "view": err(g, line, "'" + name + "' is a read-only view into another value (a `let` of a field or element); modify that value directly once this block ends")
     elif kind == "loop": err(g, line, "loop counter '" + name + "' can't be modified")
+    elif kind == "bind": err(g, line, "'" + name + "' is a read-only binding (a copy: the enum holds plain data); write 'match var' to modify the matched value through it")
     elif kind == "capture": err(g, line, "'" + name + "' is captured by this closure, which can only read it; to change state, return the new value, or pass it to a function with a 'var' parameter")
     elif kind == "const": err(g, line, "'" + name + "' is a const, which can't be changed (every function, on any thread, may be reading it); build a new value from it instead")
     else: err(g, line, "'" + name + "' can't be modified; declare it with 'var' instead of 'let'")

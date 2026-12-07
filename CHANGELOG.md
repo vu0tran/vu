@@ -9994,3 +9994,29 @@ arguments). Attack: 1,600 random (value, spec) pairs over Str, Int, Int's ends, 
 built as a print, a let and `+=`, against Python's `format()`: all equal (one also run under ASan and
 UBSan with the C audited). A second round (struct fields, list elements, a call's Str, a generic `T`
 as Str, Int, Bool and Float, a nested string, Byte, `eprint`, width 1000) found nothing.
+
+## Small syntax: a match doesn't freeze what it matched where it needn't (branch vu-syntax7)
+
+`match p.toks[p.i]:` with an arm `RParen: p.i += 1` was refused ("'p' can't be modified while the
+loop/binding ... is borrowing it"): `s_match` froze the matched place's variable for the whole match.
+Now it freezes it only around the arms that bind something. An arm that binds nothing (or only `_`)
+has had its variant read by the `if (sp->tag == k)` before it runs, and nothing after it reads the
+place again, so it may change, replace or move the value. And when the enum is plain data (copied by
+`let`, `g.enums[t].copy`) and the match isn't `match var`, its arms bind copies of the values (`T v =
+payload.f`, a read-only binding of kind `bind`) instead of pointers into the place, so no arm freezes
+anything: `match xs[0]: Num(v): xs[0] = Num(99)` leaves `v` as it was, as a copy would. For an enum
+that owns something (a Str, a list), an arm that binds still freezes the place (its bindings point
+into it), and `match var` binds the values themselves and locks the place as before.
+
+Every program that compiled before compiles and behaves the same. The C changes only for matches on
+a plain-data enum's place with arms that bind (a copy where a pointer was); the C compiler reads the
+field either way.
+
+Tests 2927 (the parser pattern with `p.i += 1` in binding and binding-free arms, an owning enum
+replaced, a list pushed to and a value moved out in binding-free arms, `match var` popping in a
+binding-free arm), 2928 (an owning enum's binding arm still freezes the list), 2929 (`match var` on a
+plain enum still locks), 2930 (copies keep the old value), 2931 (a copied binding is read-only, with
+its own message). Attack round: a plain struct bound out of a plain enum held in a struct field, the
+field replaced in the arm, the binding captured by a closure, a generic plain enum (`Opt[Int]`) in a
+`var` parameter changed at the matched index, the same generic enum over Str still freezing, `for
+var` elements replaced in the arm: found nothing.
