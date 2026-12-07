@@ -246,6 +246,15 @@ fn body_fact(var g: tc.Prog, fs: Fs, var e: E, o: Int, pure: Bool) -> Bool:
     if g.body_noret[o] == 2: g.fact_busy = true
     return g.body_noret[o] == 1
   let key = ("p" if pure else "n") + errcheck.full_name(&g, fs, o)
+  # (an exported function's answer: in its package's table, worked out once for the run)
+  let nm = g.oname[o]
+  if nm.len > 0 and nm[0] >= 'A' and nm[0] <= 'Z':
+    let t = pk_facts(&g, fs, &e, g.opkg[o])
+    let v = t.value.get(key, -1)
+    if v >= 0:
+      if pure: g.body_pure[o] = v
+      else: g.body_noret[o] = v
+      return v == 1
   let known = g.facts.get(key, -1)
   if known >= 0:
     if pure: g.body_pure[o] = known
@@ -272,6 +281,69 @@ fn body_fact(var g: tc.Prog, fs: Fs, var e: E, o: Int, pure: Bool) -> Bool:
   swap(&child.std_pure, &e.std_pure)
   swap(&child.std_noret, &e.std_noret)
   return result
+
+# The answers (n: never returns, p: pure) for every exported function of package dep (an imported one, not
+# the standard library's), keyed as body_fact keys them: worked out once for the run by the first worker
+# to need one (from the package's bodies, depbody), or by the worker linting the package (publish),
+# whichever comes first; a worker asking while another works them out waits for it, and reads the table
+# in place. (An answer depends only on the function: see body_fact.)
+fn pk_facts(var g: tc.Prog, fs: Fs, var e: E, dep: Int) -> Shared[{Str: Int}]:
+  let path = g.pk[dep].path + ""
+  return g.pfacts.get("F\n" + path) else body_facts(&g, fs, &e, dep)
+
+fn body_facts(var g: tc.Prog, fs: Fs, var e: E, dep: Int) -> {Str: Int}:
+  var out: {Str: Int} = {}
+  let pi = depbody.package_body(&g, fs, dep)
+  if pi < 0: return out
+  # (its files are the package's, in order: the answers are for the ones that aren't tests)
+  var tests: [Bool] = []
+  let dpi = g.pk[dep].dpi
+  for p in g.dps[dpi].value.paths: tests.push(p.endswith("_test.go"))
+  exported_facts(&g, fs, &e, pi, tests, &out)
+  return out
+
+# The answers for linted package pi's exported functions (not its tests'), shared as body_facts's.
+fn publish(var g: tc.Prog, fs: Fs, pi: Int, tests: [Bool]):
+  if g.ssa_noret.len == 0: g.ssa_noret = ssadata.std_noreturn()
+  if g.ssa_pure.len == 0: g.ssa_pure = ssadata.std_pure()
+  var e = new_e(pi, [])
+  swap(&e.std_noret, &g.ssa_noret)
+  swap(&e.std_pure, &g.ssa_pure)
+  let path = g.pk[pi].path + ""
+  let _ = g.pfacts.get("F\n" + path) else target_facts(&g, fs, &e, pi, tests)
+  swap(&e.std_noret, &g.ssa_noret)
+  swap(&e.std_pure, &g.ssa_pure)
+
+fn target_facts(var g: tc.Prog, fs: Fs, var e: E, pi: Int, tests: [Bool]) -> {Str: Int}:
+  var out: {Str: Int} = {}
+  exported_facts(&g, fs, &e, pi, tests, &out)
+  return out
+
+# Each exported function's answers, worked out as body_fact works one out (in an E of its own).
+fn exported_facts(var g: tc.Prog, fs: Fs, var e: E, pi: Int, tests: [Bool], var out: {Str: Int}):
+  for fi in 0..g.pk[pi].roots.len:
+    if fi < tests.len and tests[fi]: continue
+    let root = g.pk[pi].roots[fi]
+    for d in its(g, pi, g.pk[pi].t.c[root]):
+      if kk(g, pi, d) != ast.N_FUNCDECL: continue
+      let o = g.pk[pi].use[fb(g, pi, d)]
+      if o < 0: continue
+      let nm = g.oname[o]
+      if nm.len == 0 or nm[0] < 'A' or nm[0] > 'Z': continue
+      let full = errcheck.full_name(&g, fs, o)
+      for pure in [false, true]:
+        var child = new_e(pi, [])
+        swap(&child.std_pure, &e.std_pure)
+        swap(&child.std_noret, &e.std_noret)
+        let busy = g.fact_busy
+        g.fact_busy = false
+        var r = false
+        if pure: r = pure_fn(&g, fs, &child, o)
+        else: r = fn_noret(&g, fs, &child, o)
+        if not g.fact_busy: out[("p" if pure else "n") + full] = 1 if r else 0
+        g.fact_busy = g.fact_busy or busy
+        swap(&child.std_pure, &e.std_pure)
+        swap(&child.std_noret, &e.std_noret)
 
 fn fn_noret(var g: tc.Prog, fs: Fs, var e: E, o: Int) -> Bool:
   if o in e.noret: return e.noret[o] == 1

@@ -162,6 +162,9 @@ type Prog:
   dsrc: Memo[Str, DepPkg]
   dast: Memo[Str, DepFile]
   mfile: Memo[Str, Src]   # the module's files by relative path, read once (main.stream_lint's runs)
+  # (ssa.pk_facts: an in-module package's exported functions' facts, by import path, worked out once for the
+  # run by the first worker needing one and read in place by the others)
+  pfacts: Memo[Str, {Str: Int}]
   # (staticcheck's stdlib deprecation table, built on first use: sc.sa1019_report)
   depr: {Str: Str} = {}
   # (staticcheck's facts about the standard library, built on first use: ssa.run)
@@ -206,7 +209,7 @@ fn empty_srcs() -> {Str: Str}:
   return {}
 
 fn new_prog(goroot: Str, modcache: Str) -> Prog:
-  var g = Prog([], {}, [], [], [], [], [], [], [], [], [], [], {}, {}, [], {}, [], [], [], [], [], [], {}, {}, {}, 0, 0, 0, goroot + "", modcache + "", "", "", [], [], scan.keywords(), [], -1, -1, [], share(empty_srcs()), memo(), memo(), memo())
+  var g = Prog([], {}, [], [], [], [], [], [], [], [], [], [], {}, {}, [], {}, [], [], [], [], [], [], {}, {}, {}, 0, 0, 0, goroot + "", modcache + "", "", "", [], [], scan.keywords(), [], -1, -1, [], share(empty_srcs()), memo(), memo(), memo(), memo())
   # type 0: invalid; 1..25: basic
   for i in 0..NBASIC:
     g.tk.push(TY_BASIC)

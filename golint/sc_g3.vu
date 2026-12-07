@@ -2765,7 +2765,7 @@ fn call_may_flag0(var g: tc.Prog, fs: Fs, var ns: NS, pi: Int, o: Int, idx: Int)
   let pk = g.opkg[o]
   if pk == pi: return may_never(&g, fs, &ns, pi, o, idx, 0)
   if pk < 0: return false
-  if not g.pk[pk].std: return depbody.body_func(&g, fs, o) >= 0
+  if not g.pk[pk].std: return depbody.has_body(g, o)
   if not (o in ns.stdc):
     let name = errcheck.full_name(&g, fs, o)
     ns.stdc[o] = std_fact(&ns, name)
@@ -2846,7 +2846,7 @@ fn may_never(var g: tc.Prog, fs: Fs, var ns: NS, pi: Int, o: Int, idx: Int, dept
   let pk = g.opkg[o]
   if pk != pi:
     if pk < 0: return false
-    if not g.pk[pk].std: return depbody.body_func(&g, fs, o) >= 0
+    if not g.pk[pk].std: return depbody.has_body(g, o)
     if not (o in ns.stdc):
       let name = errcheck.full_name(&g, fs, o)
       ns.stdc[o] = std_fact(&ns, name)

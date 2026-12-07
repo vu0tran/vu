@@ -10650,3 +10650,84 @@ Not measured: Linux. glibc's malloc gives blocks over its mmap threshold (128 KB
 such blocks are freed) back with munmap and trims the heap's top past M_TRIM_THRESHOLD, so there
 churn could show up as faults where macOS showed none; tests/run_memory.sh reads /proc and so passes
 vacuously here.
+
+## Memo values computed in place: `m.get(key) else value` (branch vu-share10)
+
+**The feature.** `m.get(key) else EXPR`: the first task to ask for `key` runs `EXPR` right where it is,
+as its own code, and the value becomes the key's frozen `Shared` value for every task; a task asking
+meanwhile waits, later ones read it in place. Unlike `m.get(key, fn(k) => ...)`, whose closure can only
+read what it captures, the expression may change the asking task's variables (`m.get(pkg) else
+load(&checker, pkg)`): a worker can work out a shared answer with its own mutable state (a type
+checker's tables, caches) without building a fresh copy of that state for the computation. The key is
+claimed before `EXPR` runs and the Memo's handle is shared for it, so `EXPR` may change the key's
+variable or replace the field that held the Memo. Refused: `else return/break/continue/fail`, `else x =
+v`, a call that stops the program, `?` inside it (each would leave a claimed key with no value and its
+waiters waiting forever), and `m.get(key)` with neither form. The runtime already split a Memo get into
+claim and fill (`vu_memo_claim`/`vu_memo_fill`); the compiler calls them around the expression
+(`memo_else`, c3b_calls.vu), and the "can't wait" and cycle checks hold as for a closure (the cycle
+message now says `m.get(key)`).
+
+**Why this and not a frozen shared base under each worker's tables.** The question was vgolint's
+per-worker cost: at -j 10 each worker builds its own `tc.Prog` and loads imported packages again (on
+x/tools, 2,358 package loads at -j 10 against 933 at -j 1). A list or map over a frozen `Shared` base
+(reads fall through, writes go to an owned layer) needs a base worth sharing, and vgolint's can't be
+made: its type checker is lazy (files parsed, objects typed, expressions cached as a name is first
+needed) and gives objects, types and node ids in the order each worker happens to need them, so two
+workers' tables don't agree on any id, and a base built before the workers start would have to be built
+on one thread (the declaration work is roughly 15-20% of the 9.8 G at -j 1 by time samples, an estimate:
+longer than the whole 0.26 s run at -j 10). Measured instead where the extra instructions go: with the in-module imported
+packages' bodies switched off (a throwaway patch, wrong output), -j 1 ran 7.7 G and -j 10 8.15 G, so of
+the 1.55 G gap about 1.1 G was those bodies (loaded per worker for facts that were already shared per
+function: 266 body loads at -j 10 against 151) and 0.45 G the declarations. The bodies are what a
+shared answer per package fixes, and what stopped vgolint from sharing one per package was that a Memo's
+computation couldn't use the worker's own `tc.Prog`.
+
+**vgolint uses it** (`tc.Prog.pfacts`, one `Memo[Str, {Str: Int}]` for the run):
+- `ssa.pk_facts`: an in-module package's exported functions' never-returns and purity answers (the
+  `n`/`p` facts) as one table, made in place by the first worker that needs one (from the package's
+  bodies, `body_facts`) or by the worker linting that package (`publish`, from the target it has just
+  checked), whichever comes first; the others wait and read the table in place.
+- sc_g4's needs_pairs: the package's slice facts (`E` + `Pk.lkey`) the same way (`pairs_of`, and the
+  linted package's `share_facts`), instead of a marker in a SharedMap that two workers could both miss.
+- `depbody.has_body`: SA4023's two checks of whether a function's body can be found no longer load the
+  package to find out (with the tables in, they were what first loaded 61 body packages at -j 1 and 90
+  at -j 10 on x/tools).
+- Tried and dropped: sc_g3's nilness answers as a table for the whole package (every exported function
+  worked out when one is asked): -j 1 9.66 → 10.3-10.7 G and -j 10 11.07 → 11.55 G, since only a few of
+  each package's functions are ever asked about; and leaving a body package's declarations to be typed as
+  they're needed (-0.08 G at -j 10, within the noise at -j 1, not worth the parity risk).
+
+**Measured** (x/tools, `run --no-cache --no-config --default=standard`, `VGOLINT_DEP_CACHE=0`, M1 Max
+shared with another session; medians of 5 alternated runs; output md5 dbb0d775 for every run):
+
+| -j | before | after | wall before | wall after |
+|---|---|---|---|---|
+| 1 | 9.839 G | 9.634 G (-2.1%) | 1.08 s | 1.02 s |
+| 2 | 10.392 G | 10.293 G (-1.0%) | 0.63 s | 0.63 s |
+| 4 | 10.816 G | 10.619 G (-1.8%) | 0.39 s | 0.38 s |
+| 10 | 11.394 G | 11.051 G (-3.0%) | 0.26 s | 0.25 s |
+
+Body package loads on x/tools: -j 1 151 → 109, -j 10 266 → 167. The goal set for this round (-j 10
+under 10.0 G) wasn't reached: what's left of the gap is the declarations each worker loads (0.45 G) and
+the body packages nilness still loads per worker (86 of the 167 at -j 10; their answers depend on the
+package's variant and only a few functions' are asked for). Same output, at -j 1, 3 and 10, with every
+issue shown, on x/tools, x/net, x/text, x/crypto, x/sys, an older x/tools, tools/variants and
+tools/synth.
+
+**Attack rounds.**
+1. 3300-3318: in place with the caller's state changed, once per key; 8 tasks on several threads over
+   50 keys (each computed once, by whichever task asked first); a par loop; struct values with lists
+   and maps read in place by 6 tasks; the handle's variable (a field, a list element) replaced during
+   the computation (ASan clean); the key's variable changed by it; nested keys (Fibonacci); its own key
+   (reported), two tasks waiting for each other's keys (reported), a sleep inside (reported); rejects for
+   else return, else panic, an assignment, `?`, a moved list used after, a wrong value type, writing the
+   stored value, `.value` off the temporary, and `m.get(key)` alone. Found nothing in the compiler. My
+   own mistakes: headers whose attack line wrapped onto a second line, and two task tests that sent
+   three values per task on one channel (tasks on other threads interleaved them: seen only under
+   --san-pool's timing).
+2. 3319-3322: Str, Byte, Bool and temporary keys, Str and optional values, a borrowed Str as the value
+   (copied), a statement whose handle is dropped (LSan clean), a generic function with the closure form
+   beside it, a par loop whose computation writes a variable from outside (refused), a plain loop the
+   compiler may run on threads. Found nothing.
+3. A typed `let` (`Shared[Int]?`), a `?` in the key, a push of the result, `vu fmt`: nothing.
+ThreadSanitizer (`CC=clang ./vu build --tsan`) on 3301, 3302, 3316 and 3318: no reports.
