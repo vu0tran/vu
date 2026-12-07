@@ -1,6 +1,10 @@
-# attack: comparing two maps with == would compare their internal pointers
-# expect: reject compare
+# attack: comparing two maps with == would compare their internal pointers (now it compares their entries, in any order)
+# expect: output same differ
 fn main():
-  let a = {1: 2}
-  let b = {1: 2}
-  if a == b: print("same")
+  let a = {1: 2, 3: 4}
+  let b = {3: 4, 1: 2}
+  let c = {1: 2, 3: 5}
+  var r = ""
+  if a == b: r += "same"
+  if a != c: r += " differ"
+  print(r)

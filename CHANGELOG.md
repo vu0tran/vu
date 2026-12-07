@@ -9958,7 +9958,9 @@ field, enums by variant then fields. `x in xs` on a list of such values uses the
 compare as Float `==` does (a NaN anywhere makes two values unequal; Python's dataclass `==` would
 say true for the same NaN object, by identity, which Vu has no notion of). Both sides must have one
 type; `Int? == Int` stays an error (tests/targeted/369 as before), and an empty literal takes the
-other side's type (`xs == []`, `[] == xs`).
+other side's type (`xs == []`, `[] == xs`). Two older tests pinned the refusals and now pin the new
+meaning: tests/targeted/134 compares two maps in different orders (equal) and a changed one, and 585
+refuses `in` only on structs that can't be compared (a function field).
 
 A type's own equality: `fn ==(a: T, b: T) -> Bool` (the operator functions' rules: borrowed
 parameters, can't fail), used wherever a T is compared (directly, as a field, an element, a map
