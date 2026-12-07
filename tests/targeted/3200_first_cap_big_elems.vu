@@ -1,0 +1,73 @@
+# attack: lists of big elements (over 128 bytes: 1 first, over 64: 2 first) of every short length, grown by push from empty and from literals of 1 to 5, popped, truncated, sliced, sorted, nested, and a tree whose nodes have 0 to 3 children: the same values as Python computes
+# expect: output 32001
+type Big:
+  a, b, c, d, e, f, g, h: Int
+  s1, s2, s3: Str
+  t, u, v, w, x: Int
+
+type Mid:
+  a, b, c, d, e, f, g, h, i: Int
+
+type Node:
+  name: Str
+  pad1, pad2, pad3, pad4: Str
+  w: Int
+  kids: [Node]
+
+fn mk(i: Int) -> Big:
+  return Big(i, i * 2, i * 3, i * 4, i * 5, i * 6, i * 7, i * 8, "s{i}", "", "t" + "{i % 7}", i, -i, i % 3, i % 5, 1)
+
+fn tree(d: Int, i: Int) -> Node:
+  var n = Node("n{i}", "", "", "", "", i, [])
+  if d > 0:
+    for k in 0..(i % 4):
+      n.kids.push(tree(d - 1, i * 3 + k + 1))
+  return n
+
+fn total(n: Node) -> Int:
+  var s = n.w + n.name.len
+  for k in n.kids: s += total(k)
+  return s
+
+fn main():
+  var sum = 0
+  # lists of every short length, grown by push, then popped and pushed again
+  for n in 0..40:
+    var xs: [Big] = []
+    for i in 0..n: xs.push(mk(i))
+    var ms: [Mid] = []
+    for i in 0..n: ms.push(Mid(i, i, i, i, i, i, i, i, i + 1))
+    if n > 3:
+      let p = xs.pop()
+      sum += p.h + p.s1.len
+      xs.push(mk(n * 10))
+      xs.truncate(n / 2)
+    for x in xs: sum += x.a + x.x + x.s3.len
+    for m in ms: sum += m.i
+    let sl = xs[0..xs.len / 2]
+    sum += sl.len
+  # literals of 1 to 5 elements, then pushes onto them
+  var l1 = [mk(1)]
+  l1.push(mk(2))
+  l1.push(mk(3))
+  var l3 = [mk(4), mk(5), mk(6)]
+  for i in 0..9: l3.push(mk(i))
+  var l5 = [Mid(1, 2, 3, 4, 5, 6, 7, 8, 9), Mid(1, 1, 1, 1, 1, 1, 1, 1, 1), Mid(2, 2, 2, 2, 2, 2, 2, 2, 2), Mid(3, 3, 3, 3, 3, 3, 3, 3, 3), Mid(4, 4, 4, 4, 4, 4, 4, 4, 4)]
+  l5.push(Mid(5, 5, 5, 5, 5, 5, 5, 5, 5))
+  for x in l1: sum += x.b
+  for x in l3: sum += x.c
+  for m in l5: sum += m.a * m.i
+  l3.sort(by: fn(p, q) => p.a > q.a)
+  sum += l3[0].a * 1000 + l3[l3.len - 1].a
+  # a tree of nodes with 0 to 3 children each
+  let t = tree(6, 1)
+  sum += total(t)
+  # lists of lists
+  var ll: [[Big]] = []
+  for i in 0..10:
+    var row: [Big] = []
+    for j in 0..i: row.push(mk(i * j))
+    ll.push(row)
+  for row in ll:
+    for x in row: sum += x.d
+  print("{sum}")

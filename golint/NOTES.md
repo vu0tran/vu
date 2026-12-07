@@ -116,3 +116,26 @@ These read the session's scratch folder (`tools/env.sh` sets `$S` and Go's envir
 | `variants.sh VGOLINT` | `tools/variants/` (an external test importing a package that imports the tested one) with -j 1 to 4: must find nothing |
 
 The x/ modules comparison (`gox/cmp.py`) is in the scratch folder too.
+
+## What more workers cost (measured)
+
+On x/tools (`run --no-cache --no-config --default=standard ./...`, `VGOLINT_DEP_CACHE=0`, M1, medians
+of 5): -j 1 10.10 G instructions, -j 4 11.14 G, -j 10 11.65 G. Running the -j 10 split with its 10
+workers one after another (each given only its own region, main waiting for it: a throwaway patch to
+`stream_lint`) took 11.80 G: the threads themselves cost nothing measurable (no spinning, no malloc or
+Memo contention in instructions; contention shows only as time: sys 0.16 -> 0.28 s). All of it is work
+each worker's own `tc.Prog` repeats: the 10 workers load 2,300-2,380 packages (4.2 M nodes) where the
+one loads 933 (1.44 M nodes), `ast.append` copies 4,306 files' trees instead of 1,476,
+`add_target_shared` (an in-module import's bodies) runs 266 times instead of 151, and the memory
+(1.05 GB against 0.47 GB) costs about 31,000 more page faults, about 7,300 kernel instructions each
+(0.23 G). Of the rest, by time samples: about 40% the in-module imports' bodies for the shared facts
+(`body_fact`, `imported_nil`, `needs_pairs`: answers are shared per function, but loading and checking
+the package they come from isn't, so a worker asking about another function of the same package loads
+it again), 30% the imported packages' declarations (`ensure_file`, `load_pkg`), the rest spread over
+lint_one. Tried and dropped: each worker linting its own region whole in deps-first order (as the
+single worker does) saved 0.15 G at -j 10 but made it 10% slower in wall time; a global deps-first
+order cut into regions saved nothing when the workers run together.
+What would remove it: imported packages checked once for the run into a frozen, shared tree and object
+table the workers read (instead of one copy per worker), or, smaller, an in-module package's facts
+worked out for all its functions at once by the first worker that loads its bodies (a Memo by
+`Pk.lkey`, so the others wait for it rather than load the package again).
