@@ -1,0 +1,72 @@
+# attack: sets as consts, field defaults (each value its own set), var and own parameters, generic parameters, closures, optionals, list and map elements, par loops reading one, comprehensions, and a Str element added and then used again (copied) or not (moved)
+# expect: output 5 true false|1 0|3 2|2|7|true false|1|3|9|3 1|w5 6|ab|4 3
+const VOWELS = {'a', 'e', 'i', 'o', 'u'}
+const KW: Set[Str] = {"if", "else"}
+
+type Doc:
+  name: Str
+  tags: Set[Str] = {}
+  ids: Set[Int] = {1, 2, 3}
+
+fn grow(var s: Set[Str], w: Str):
+  s.add(w)
+
+fn take(own s: Set[Str]) -> Int:
+  return s.len
+
+fn make(n: Int) -> Set[Int]:
+  return {i % 7 for i in 0..n}
+
+fn has_all[T](s: Set[T], xs: [T]) -> Bool:
+  for x in xs:
+    if not (x in s): return false
+  return true
+
+fn main():
+  var n = 0
+  for c in bytes("education"):
+    if c in VOWELS: n += 1
+  var r = "{n} {"if" in KW} {"for" in KW}"
+  var d = Doc("d")
+  var d2 = Doc("e")
+  d.tags.add("x")
+  r += "|{d.tags.len} {d2.tags.len}"
+  grow(&d.tags, "y")
+  grow(&d.tags, "z")
+  d2.ids.remove(1)
+  r += "|{d.tags.len} {d2.ids.len}"
+  r += "|{take({"p", "q"})}"
+  let m = make(100)
+  r += "|{m.len}"
+  let f = fn(x: Int) => x in m
+  r += "|{f(3)} {f(9)}"
+  var opt: Set[Int]? = nil
+  if n > 2: opt = {5}
+  if s = opt: r += "|{s.len}"
+  var ls: [Set[Int]] = [{1}, {2, 3}]
+  ls[1].add(4)
+  r += "|{ls[1].len}"
+  var mp: {Str: Set[Int]} = {}
+  mp["a"] = make(1000) | {100, 200}
+  r += "|{mp["a"].len}"
+  var hits = [0] * 10
+  par for i in 0..10:
+    if i in m and has_all(m, [i]): hits[i] = 1
+  var tot = 0
+  for h in hits: tot += h
+  r += "|{tot - 4} {hits[0]}"
+  var words: Set[Str] = {}
+  var last = ""
+  for i in 0..20:
+    let w = "w{i % 6}"
+    words.add(w)
+    last = w
+  let kept = "w5"
+  words.add(kept)
+  r += "|" + kept + " {words.len}"
+  var ws: Set[Str] = {}
+  ws.add("a" + "b")
+  for w in ws: r += "|" + w
+  let big = {x for x in [1, 2, 3, 4, 2]}
+  r += "|{big.len} {(big - {4}).len}"
+  print(r)

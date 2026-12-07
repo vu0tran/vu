@@ -82,7 +82,7 @@ fn arg_place(c: Node, i: Int) -> Int:
 fn compr_effect(e: Node) -> Bool:
   if e.k == "lambda": return false
   if e.k == "call" and not (e.kids[0].k == "name" and is_pure_builtin(e.kids[0].name)):
-    if not (e.kids[0].k == "field" and e.kids[0].name == "push" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name.startswith("$c")): return true
+    if not (e.kids[0].k == "field" and (e.kids[0].name == "push" or e.kids[0].name == "add") and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name.startswith("$c")): return true
   for k in e.kids:
     if compr_effect(k): return true
   return false
@@ -166,7 +166,7 @@ fn hoist_tries(var g: G, st: Node):
         var dt = g.ret + ""
         if k == "let": dt = st.ty + ""
         let dk = tkind(g, dt)
-        if (dk == "list" and t.op == "") or (dk == "map" and t.op == "map"): want = dt
+        if (dk == "list" and t.op == "") or (dk == "map" and t.op == "map" and not is_set(dt)) or (is_set(dt) and t.op == "set"): want = dt
       comprs(&g, t, want)
       continue
     g.ntry += 1
@@ -193,6 +193,10 @@ fn compr_probe(var g: G, e: Node) -> Str:
 # as it takes to find the type of each value it adds ("" if it can't be known).
 fn compr_type(var g: G, n: Node) -> Str:
   if n.k == "if": return compr_type(&g, n.kids[1].kids[0])
+  if n.k == "exprstmt" and n.kids[0].kids[0].name == "add":
+    let st = compr_probe(&g, n.kids[0].kids[1].kids[0])
+    if st == "": return ""
+    return "{{" + st + ": ~set}}"
   if n.k == "exprstmt": return "[" + compr_probe(&g, n.kids[0].kids[1].kids[0]) + "]"
   if n.k == "assign":
     let kt = compr_probe(&g, n.kids[0].kids[1])
@@ -219,7 +223,7 @@ fn compr_type(var g: G, n: Node) -> Str:
     elif tk == "map":
       names.push(n.name + "")
       tys.push(map_key(t))
-      if n.name2 != "":
+      if n.name2 != "" and not is_set(t):
         names.push(n.name2 + "")
         tys.push(map_val(t))
     else: err(g, n.line, "'for " + n.name + " in ...' needs a list, a map or a range like 0..n, but this is " + tn(t))
@@ -249,7 +253,7 @@ fn comprs(var g: G, e: Node, want: Str):
   lt.name = e.name + ""
   lt.flag = true
   if contains(t, "~void"): err(g, e.line, "this comprehension's value has no value (it calls a function that returns nothing); write the loop out")
-  if t == "" or contains(t, "~") or contains(t, "[]") or contains(t, "{{: ") or contains(t, ": }}"):
+  if t == "" or contains(t.replace(": ~set}}", ""), "~") or contains(t, "[]") or contains(t, "{{: ") or contains(t, ": }}"):
     err(g, e.line, "can't tell the type of this comprehension's elements; give it one: let xs: [T] = [...]")
   lt.ty = t
   lt.kids.push(copy_node(e.kids[0].kids[0]))
@@ -2712,6 +2716,7 @@ fn s_assign(var g: G, n: Node) -> Bool:
     err(g, n.line, "can only assign to a variable, field, or list element")
   if target.k == "index" and n.op == "=":
     let mt = probe_type(&g, target.kids[0])
+    if is_set(mt): err(g, n.line, "a set has no values to assign; add an element with s.add(x)")
     if mt != "" and tkind(g, mt) == "map": return map_insert(&g, n, mt)
   if n.op == "=" and target.k == "name" and rhs.k == "bin" and rhs.op == "+" and probe_type(&g, target) == "Str":
     # s = s + a (+ b ...): s += a (+ b ...), appending in place instead of copying s each time (a loop
@@ -2791,6 +2796,7 @@ fn s_assign(var g: G, n: Node) -> Bool:
     let r = bw_end(&g, rhs, b, "vu_str_cat(&" + p.code + ", &" + b.code + ")", "~void")
     emit(&g, r.code + ";")
     return false
+  if is_set(p.ty): return set_assign(&g, n, p)
   if p.ty != "Int" and p.ty != "Float" and p.ty != "Byte":
     err(g, n.line, "'" + n.op + "' needs a number on the left, not " + tn(p.ty))
   let c = stmt_value(&g, rhs, p.ty)
@@ -2964,6 +2970,33 @@ fn map_insert(var g: G, n: Node, mt: Str) -> Bool:
         return false
   let kr = key_ref(&g, ke, key, n.line)
   emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; " + mfn(g, "mset", mt, ke) + "&" + mp.code + ", " + kr + ", " + tv + ", {n.line}); }}")
+  return false
+
+# s |= t and s -= t: t's elements added to or removed from s in place; s &= t and s ^= t (and |= or -=
+# with s itself on the right) as s = s & t, a new set.
+fn set_assign(var g: G, n: Node, p: Place) -> Bool:
+  let op = n.op[0..n.op.len - 1]
+  if op != "|" and op != "&" and op != "-" and op != "^": err(g, n.line, "sets have '|=', '&=', '-=' and '^=', not '" + n.op + "'")
+  let rhs = n.kids[1]
+  if (op == "&" or op == "^") or mentions_name(rhs, root_name_node(n.kids[0])):
+    var m = copy_node(n)
+    m.op = "="
+    var b = synth_node(&g, "bin", n.line)
+    b.op = op
+    b.kids.push(copy_node(n.kids[0]))
+    b.kids.push(copy_node(rhs))
+    m.kids[1] = b
+    return s_assign(&g, m)
+  let b = bw_begin(&g, rhs, p.ty)
+  if b.ty != p.ty: err(g, n.line, "'" + n.op + "' combines two sets of the same type; this is " + tn(p.ty) + " " + n.op + " " + tn(b.ty))
+  let m = mg(g, p.ty)
+  let pv = tmp(&g)
+  let bv = tmp(&g)
+  var act = "vu_mset_" + m + "(" + pv + ", @K, true, {n.line});"
+  if op == "-": act = "vu_mremove_" + m + "(" + pv + ", @K);"
+  let code = "({{ " + m + " *" + pv + " = &" + p.code + "; const " + m + " *" + bv + " = &(" + b.code + "); " + set_loop(&g, p.ty, bv, act) + " }})"
+  let r = bw_end(&g, rhs, b, code, "~void")
+  emit(&g, r.code + ";")
   return false
 
 fn s_return(var g: G, n: Node) -> Bool:
@@ -7331,10 +7364,16 @@ fn each_str_pf(var g: G, n: Node) -> Bool:
   var maps: [Int] = []
   var names: [Str] = []
   var adds = false
-  for m in found:
+  var adders: {Str: Bool} = {}
+  for f in found:
+    if f.startswith("+"): adders[f[1..f.len]] = true
+  for f in found:
+    var m = f + ""
+    if m.startswith("+"): m = f[1..f.len]
     if has_str(names, m) or m in other or names.len >= 2: continue
     let v = lookup(g, m)
     if v < 0 or tkind(g, g.vars[v].ty) != "map" or map_key(g.vars[v].ty) != "Str": continue
+    if m in adders and not is_set(g.vars[v].ty): continue
     maps.push(v)
     names.push(m + "")
     if m in writes: adds = true
@@ -7471,6 +7510,13 @@ fn spf_scan(e: Node, k: Str, var found: [Str], var writes: {Str: Bool}, var othe
       if not a.flag and a.kids.len == 1 and a.kids[0].k == "name" and a.kids[0].name == k:
         found.push(e.kids[0].kids[0].name + "")
         spf_scan(e.kids[2], k, &found, &writes, &other, false)
+        return
+    # (s.add(k) on a set: an insert, as m[k] = v; "+s" in found: each_str_pf checks that s is a set)
+    if e.k == "call" and e.kids.len == 2 and e.kids[0].k == "field" and e.kids[0].name == "add" and e.kids[0].kids[0].k == "name":
+      let a = e.kids[1]
+      if not a.flag and a.kids.len == 1 and a.kids[0].k == "name" and a.kids[0].name == k:
+        found.push("+" + e.kids[0].kids[0].name)
+        writes[e.kids[0].kids[0].name] = true
         return
   if e.k == "name": other[e.name] = true
   for x in e.kids: spf_scan(x, k, &found, &writes, &other, all)
@@ -7997,6 +8043,8 @@ fn s_each(var g: G, n: Node) -> Bool:
     var hint = ""
     if t == "Str": hint = " (a Str's bytes: for i in 0..s.len with s[i]; its characters: for c in s.chars())"
     err(g, n.line, "'for " + names + " in ...' needs a list, a map or a range like 0..n, but this is " + tn(t) + hint)
+  if is_set(t) and n.flag: err(g, n.line, "a set's elements can't be changed in a loop; build a new set: {{f(x) for x in s}}")
+  if is_set(t) and n.name2 != "": err(g, n.line, "a loop over a set has one variable, its element: for x in s")
   if tk == "map" and n.flag and n.name2 == "":
     err(g, n.line, "map keys can't be changed in a loop; to change the values write: for k, var v in m")
   let pushed = rep_enter(&g, n.line, "for " + n.name + " in ...")

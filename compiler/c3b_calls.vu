@@ -2222,6 +2222,7 @@ fn json_need(var g: G, t: Str, line: Int, var seen: {Str: Bool}, where: Str):
   let k = tkind(g, t)
   if k == "list" or k == "opt":
     json_need(&g, inner_of(t), line, &seen, where)
+  elif is_set(t): json_need(&g, map_key(t), line, &seen, where)   # (a list of its elements)
   elif k == "map":
     if map_key(t) != "Str": err(g, line, "a map becomes a JSON object, whose keys are strings, so its keys must be Str, not " + tn(map_key(t)) + at)
     json_need(&g, map_val(t), line, &seen, where)
@@ -2348,7 +2349,7 @@ fn jchk_need(g: G, t: Str, var out: [Str], var seen: {Str: Bool}):
   seen[t] = true
   out.push(t + "")
   if k == "list" or k == "opt": jchk_need(g, inner_of(t), &out, &seen)
-  elif k == "map": jchk_need(g, map_val(t), &out, &seen)
+  elif k == "map" and not is_set(t): jchk_need(g, map_val(t), &out, &seen)
   elif k == "struct":
     for f in g.structs[t].fields: jchk_need(g, f.ty, &out, &seen)
 
@@ -2357,6 +2358,7 @@ fn jchk(g: G, t: Str) -> Str:
   let m = mg(g, t)
   let k = tkind(g, t)
   let head = "static bool vu_jchk_" + m + "(vu_jp *j) {{ "
+  if is_set(t): return head + "if (!vu_jarr_begin(j)) return false; for (int64_t i = 0;; i++) {{ int k = vu_jarr_next(j, i == 0); if (k == 0) return true; if (k < 0 || !vu_jchk_" + mg(g, map_key(t)) + "(j)) {{ if (k > 0) vu_jpath(j, NULL, 0, i); return false; }} }} }}"
   if k == "list":
     return head + "if (!vu_jarr_begin(j)) return false; for (int64_t i = 0;; i++) {{ int k = vu_jarr_next(j, i == 0); if (k == 0) return true; if (k < 0 || !vu_jchk_" + mg(g, inner_of(t)) + "(j)) {{ if (k > 0) vu_jpath(j, NULL, 0, i); return false; }} }} }}"
   if k == "map":
@@ -2396,6 +2398,12 @@ fn jenc(g: G, t: Str) -> Str:
   let m = mg(g, t)
   let k = tkind(g, t)
   let head = "static void vu_jenc_" + m + "(vu_str *o, " + ct(g, t) + " const *v) {{ "
+  if is_set(t):
+    # a set is a list of its elements, in its order
+    let kt = map_key(t)
+    var get = "const ME_" + m + " *e = vu_ment_" + m + "(v, i); if (!e) continue; const vu_str *kp = &e->key;"
+    if kt != "Str": get = ct(g, kt) + " kv; if (!vu_mentkv_" + m + "(v, i, &kv)) continue; const " + ct(g, kt) + " *kp = &kv;"
+    return head + "vu_jcat(o, \"[\", 1); int64_t n = 0; for (int64_t i = 0; i < v->nents; i++) {{ " + get + " if (n++) vu_jcat(o, \",\", 1); vu_jenc_" + mg(g, kt) + "(o, kp); }} vu_jcat(o, \"]\", 1); }}"
   if k == "list":
     return head + "vu_jcat(o, \"[\", 1); for (int64_t i = 0; i < v->len; i++) {{ if (i) vu_jcat(o, \",\", 1); vu_jenc_" + mg(g, inner_of(t)) + "(o, &v->data[i]); }} vu_jcat(o, \"]\", 1); }}"
   if k == "map":
@@ -2457,6 +2465,10 @@ fn jdec(g: G, t: Str) -> Str:
   let c = ct(g, t)
   let k = tkind(g, t)
   let head = "static bool vu_jdec_" + m + "(vu_jp *j, " + c + " *out) {{ "
+  if is_set(t):
+    # read from a list; an element listed twice is kept once
+    let kt = map_key(t)
+    return head + c + " r = {{0}}; if (!vu_jarr_begin(j)) return false; for (int64_t i = 0;; i++) {{ int k = vu_jarr_next(j, i == 0); if (k == 0) break; " + ct(g, kt) + " x = {{0}}; if (k < 0 || !vu_jdec_" + mg(g, kt) + "(j, &x)) {{ if (k > 0) vu_jpath(j, NULL, 0, i); " + drop_code(g, t, "r") + " return false; }} vu_mtake_" + m + "(&r, &x, true, 0); }} *out = r; return true; }}"
   if k == "list":
     let et = inner_of(t)
     return head + c + " r = {{0}}; if (!vu_jarr_begin(j)) return false; for (int64_t i = 0;; i++) {{ int k = vu_jarr_next(j, i == 0); if (k == 0) break; " + ct(g, et) + " x = {{0}}; if (k < 0 || !vu_jdec_" + mg(g, et) + "(j, &x)) {{ if (k > 0) vu_jpath(j, NULL, 0, i); " + drop_code(g, t, "r") + " return false; }} vu_push_" + m + "(&r, x); }} *out = r; return true; }}"

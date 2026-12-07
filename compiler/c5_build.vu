@@ -1145,7 +1145,7 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
 
 # Whether a const's expression builds a list, map, struct or variant with values (or names such a const).
 fn agg_const_expr(g: G, e: Node) -> Bool:
-  if e.k == "list" or e.k == "map": return true
+  if e.k == "list" or e.k == "map" or e.k == "setlit": return true
   if e.k == "name": return e.name in g.agg_consts
   if e.k == "bin": return agg_const_expr(g, e.kids[0]) or agg_const_expr(g, e.kids[1])   # ([1] + [2], [0] * 256)
   if e.k == "call" and e.kids[0].k == "name" and (e.kids[0].name in g.structs or e.kids[0].name in g.variants or e.kids[0].name in g.gtype_nodes): return true
@@ -1160,7 +1160,7 @@ fn const_type_bad(g: G, t: Str, var seen: {Str: Bool}) -> Str:
   if t in seen: return ""
   seen[t] = true
   let k = tkind(g, t)
-  if is_scalar(t) or k == "str" or t == "Int32": return ""
+  if is_scalar(t) or k == "str" or t == "Int32" or t == "~set": return ""
   if k == "opt" or k == "list": return const_type_bad(g, inner_of(t), &seen)
   if k == "map":
     let kb = const_type_bad(g, map_key(t), &seen)
@@ -1197,7 +1197,7 @@ fn agg_bad(g: G, e: Node) -> Node?:
   if k == "name":
     if e.name in g.consts or e.name in g.variants: return nil
     return copy_node(e)
-  if k == "un" or k == "bin" or k == "list" or k == "pair" or k == "map":
+  if k == "un" or k == "bin" or k == "list" or k == "pair" or k == "map" or k == "setlit":
     for x in e.kids:
       let b = agg_bad(g, x)
       if b != nil: return b
@@ -1335,7 +1335,7 @@ fn default_const(g: G, e: Node) -> Bool:
     for x in e.kids:
       if not default_const(g, x): return false
     return true
-  if k == "map":
+  if k == "map" or k == "setlit":
     for x in e.kids:
       if not default_const(g, x): return false
     return true

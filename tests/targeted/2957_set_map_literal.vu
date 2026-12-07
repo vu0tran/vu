@@ -1,0 +1,5 @@
+# attack: a map literal where a set is expected names both forms
+# expect: reject a Set[Str] is expected here, and this is a map literal
+fn main():
+  let s: Set[Str] = {"a": true}
+  print("{s.len}")

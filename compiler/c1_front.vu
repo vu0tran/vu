@@ -3288,7 +3288,10 @@ fn parse_for(var p: Parser) -> Node:
 fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool) -> Node:
   var c = new_node(&p, "compr", line)
   c.name = "$c{c.id}"
+  # ({x for x in xs}: a set, is_map with no value)
+  let is_set = is_map and v.k == ""
   if is_map: c.op = "map"
+  if is_set: c.op = "set"
   var heads: [Node] = []
   while at_kw(p, "for") or (heads.len > 0 and at_kw(p, "if")):
     let ft = advance(&p)
@@ -3324,10 +3327,11 @@ fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool)
       n.name2 = name2
       n.kids.push(a)
       heads.push(n)
-  if is_map: expect(&p, "op", "}}", "'}}' to end the map comprehension")
+  if is_set: expect(&p, "op", "}}", "'}}' to end the set comprehension")
+  elif is_map: expect(&p, "op", "}}", "'}}' to end the map comprehension")
   else: expect(&p, "op", "]", "']' to end the list comprehension")
   var st = blank_node()
-  if is_map:
+  if is_map and not is_set:
     st = new_node(&p, "assign", line)
     st.op = "="
     var ix = new_node(&p, "index", line)
@@ -3342,6 +3346,7 @@ fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool)
     var call = new_node(&p, "call", line)
     var f = new_node(&p, "field", line)
     f.name = "push"
+    if is_set: f.name = "add"
     var hn = new_node(&p, "name", line)
     hn.name = c.name + ""
     f.kids.push(hn)
@@ -3362,7 +3367,8 @@ fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool)
   var lt = new_node(&p, "let", line)
   lt.name = c.name + ""
   lt.flag = true
-  if is_map: lt.kids.push(new_node(&p, "map", line))
+  if is_set: lt.kids.push(new_node(&p, "setlit", line))
+  elif is_map: lt.kids.push(new_node(&p, "map", line))
   else: lt.kids.push(new_node(&p, "list", line))
   c.kids.push(lt)
   if p.plain: c.kids.push(st)
@@ -3791,7 +3797,13 @@ fn parse_primary(var p: Parser) -> Node:
     var n = new_node(&p, "map", t.line)
     while not at_op(p, "}}"):
       var pair = new_node(&p, "pair", cur_line(p))
-      let k = parse_expr(&p)
+      var k = parse_expr(&p)
+      if n.kids.len == 0 and not at_op(p, ":"):
+        # {a, b, c}: a set literal (braces without colons); {x for x in xs}: a set comprehension
+        parse_handled(&p, &k)
+        if at_kw(p, "for"): return parse_compr(&p, t.line, k, blank_node(), true)
+        return parse_setlit(&p, t.line, k)
+      if not at_op(p, ":"): report(p.ctx, cur_line(p), "this map literal has an element without a ':'; every element of a map literal is k: v (a set literal {{a, b}} has none)")
       expect(&p, "op", ":", "")
       var v = parse_expr(&p)
       parse_handled(&p, &v)
@@ -3804,6 +3816,19 @@ fn parse_primary(var p: Parser) -> Node:
     return n
   report(p.ctx, t.line, "expected an expression, found " + desc(t))
   return new_node(&p, "nil", t.line)
+
+# The rest of a set literal {a, b, c} after its first element.
+fn parse_setlit(var p: Parser, line: Int, own first: Node) -> Node:
+  var n = new_node(&p, "setlit", line)
+  n.kids.push(first)
+  while accept_op(&p, ","):
+    if at_op(p, "}}"): break
+    var x = parse_expr(&p)
+    parse_handled(&p, &x)
+    if at_op(p, ":"): report(p.ctx, cur_line(p), "this set literal {{a, b}} has an element with a ':'; a map literal has one in every element: {{k: v}}")
+    n.kids.push(x)
+  expect(&p, "op", "}}", "'}}' to end the set literal")
+  return n
 
 fn escape_char(c: Byte) -> Int:
   if c == 'n': return 10

@@ -49,6 +49,7 @@ fn main():
 | `[T]` | growable list: `xs.len`, `xs.push(v)`, `xs.pop()` (removes and returns the last element; stops the program if empty), `xs.truncate(n)` (keeps the first n), `xs.copy_within(to, from, n)` (as memmove; plain values only), `xs[i]` (bounds-checked), `xs[a..b]` (a slice, below), `xs.reserve(n)` |
 | `T?` | optional: either a `T` or `nil` (`Int?`, `Str?`, `[T]?`, a struct or enum...; not a capability or another optional). Recursive types must use it (or a list or map). Read it with `if x = opt:`, `opt else default` (see Errors) or `opt?.field` (Control flow). |
 | `{K: V}` | map from Int, Byte, Bool or Str keys to any value (see Maps) |
+| `Set[T]` | set of Int, Byte, Bool or Str elements (see Sets) |
 | `(A, B)` | tuple: two to 16 values, elements `t.0`, `t.1`... (see Tuples, below) |
 | `type Name:` | a struct, fields listed below it (`x, y: Float` declares two fields) |
 | `type Name:` with variants | an enum (see Enums) |
@@ -739,6 +740,30 @@ let squares = {1: 1, 2: 4, 3: 9}
   through a computed key, put the key in a variable first: `let k = s[0..2]`, then `m[k]`.
 - In a `par` loop a map from outside is read-only; a list of maps can be split between
   iterations like any list (`rows[i][k] = v`).
+
+## Sets
+
+```
+var seen: Set[Str] = {}              # empty: typed by where it goes, as {} for maps
+let vowels = {'a', 'e', 'i'}         # a set literal: braces without ':'
+if seen.add(w): print("new " + w)    # .add(x) is true when x wasn't there yet
+seen.remove(w)                       # true when it was
+if c in vowels: ...
+print("{seen.len}")
+for w in seen: print(w)              # insertion order, as maps
+let evens = {x for x in xs if x % 2 == 0}   # a set comprehension
+let both = a & b                     # intersection; a | b union; a - b difference; a ^ b in one only
+seen |= more                         # in place: s |= t, s -= t (and s &= t, s ^= t)
+```
+
+- Elements are Int, Byte, Bool or Str (map keys' types). A set is kept as a map with no values (the
+  same table, hashing, flood protection and dense-key array), so it moves, borrows, copies its Str
+  elements in (or moves a variable's last use) and is read-only in `par` loops exactly as a map is.
+- `a | b` and the other operators make a new set: a's elements in a's order, then b's.
+- JSON: a list of the elements in order; read back from a list, an element listed twice is kept once.
+- `x in {1, 2, 3}` makes no set: it's tested as `x in [1, 2, 3]` is, in place. Inside a string's `{...}`, put a set literal in parentheses
+  (`"{({1, 2}).len}"`), since `{{` is a literal brace. A program's own type named `Set` (or generic
+  `Set[T]`) is used instead of the built-in one.
 
 ## Memory model (why there are no memory bugs)
 

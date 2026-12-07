@@ -9894,3 +9894,56 @@ with 50889eb2's compiler); tests/try.sh on
 and VU_TRACE) with gcc-14 -Wall -Wextra: no warnings from it. Not checked: the full gate (not run for
 this batch), Linux, arm64 and OpenMP builds, and the exported-function half of `vu_par_mine` (as
 before).
+
+## Set[T] (branch vu-types7)
+
+`Set[T]` for Int, Byte, Bool and Str elements: `var seen: Set[Str] = {}`, set literals `{'a', 'e'}`
+(braces without `:`; `{}` stays the empty map or set, typed by where it goes), set comprehensions
+`{x for x in xs if c}`, `s.add(x)` (true when x was new), `s.remove(x)`, `x in s`, `s.len`,
+`for x in s` in insertion order, `a | b`, `a & b`, `a - b`, `a ^ b` (new sets: a's elements in a's
+order, then b's), `s |= t` and `s -= t` in place (`&=`, `^=` and a set combined with itself go
+through the new set), JSON as a list (an element listed twice in the input is kept once), consts,
+field defaults, generics (`fn f[T](s: Set[T])`, unified with the set's element type) and every
+container. Chosen over the proposal's `set(xs)`: a comprehension `{x for x in xs}` says the same
+without a new built-in name (functions named `set` exist in the repo: golint/tc.vu, ts/rc_vref.vu).
+
+How it's kept: the checker's type for `Set[K]` is the map type `{K: ~set}`, `~set` a value type that
+is a `bool` in C, always true (`is_set` in c2_types.vu). So a set is the map template (rt/map_ic.c,
+rt/map_sc.c) instantiated with a bool value, and inherits all of it: hashing and flood protection,
+the dense-key array for Int keys, insertion order, moves, borrows (no add/remove inside `for x in s`),
+read-only use in `par` loops, Str elements copied in or moved at a variable's last use, drops; the
+checker gives sets their own messages and refuses map forms (`s[x]`, `s[x] = v`, `.get`, `for k, v in
+s`, `+`, a map literal where a set is expected and the reverse). Its C type is distinct from
+`{K: Bool}` (`M3_StrSet`), so a program with both instantiates both. `x in {a, b}` is tested as `x in
+[a, b]` (scanned in place, no set built). The Str-key loop that fetches lookups and inserts ahead in
+stages (each_str_pf) takes `s.add(k)` as an insert, as it takes `m[k] = v`; the Int-key insert
+prefetch (ins_prefetch) doesn't yet know `.add`. Programs that use no set compile to the same C as
+before.
+
+Measured (instructions retired, M1 Max, release builds, two runs each; scratch benchmark of 200,000
+Str keys inserted, then 4,000,000 membership tests, which the loop runs in parallel): `Set[Str]` with
+`s.add(k)` and `k in s` 655.6 M / 657.0 M against `{Str: Bool}` with `m[k] = true` and `k in m`
+656.7 M / 656.8 M; inserts alone 117.5 M / 118.4 M against 118.3 M / 118.4 M (before `.add` joined
+each_str_pf the set's inserts took 7 M more, 124 M against 117 M). The membership loops compile to the
+same C up to the type's name. 2,000,000 random Int inserts and lookups: 477-488 M for the set against
+556-562 M for the map (the map's inserts are fetched ahead, which costs instructions; wall time 0.06 s
+both).
+
+Attack rounds (tests 2950-2968, 7 parser cases r41_set_* in tests/selfhost):
+1. Basics against Python's insertion-ordered dict model (2950), 20,000 random operations on Int sets
+   that go from the dense array to hashing and on Str sets, with every operator and in-place form
+   (2951), JSON both ways with errors and paths (2952), consts, defaults, var/own parameters, generics,
+   closures, optionals, lists and maps of sets, par loops reading one, Str elements moved and copied
+   (2953), and the misuses (2954-2967). Found nothing in the compiler (my own test mistakes: a set
+   used after `var s2 = v` moved it, which is the rule; a set literal straight inside a string's
+   `{...}` is a literal brace, now in SPEC).
+2. `a |= a`, `a -= a`, `a &= a`, temporaries from calls as operands and loop iterables, Str elements
+   from fields, slices, list elements and concatenations, a generic struct holding a `Set[T]`,
+   channels of sets, `{}` as an argument, Int extremes, Byte 255, sets of map keys, nested
+   comprehensions, a program's own `type Set:` and generic `type Set[T]` (they take the name),
+   `VU_SPLIT=always`, `--release`, `vu fmt` (unchanged, idempotent) and `vu def`. Nothing found.
+
+Each output test passed tests/try.sh (ASan, UBSan clean, the C audited with the gate's warnings).
+Not checked: LeakSanitizer (macOS has none; every set allocation is owned as a map's is: operands
+are borrowed, temporaries dropped by bw_end, JSON and computed Str elements taken with vu_mtake),
+Linux and arm64, the full gate.

@@ -1,0 +1,15 @@
+# attack: x in {a, b, c} (a set literal tested in place, as a list literal is) for Str, Int and Byte elements, with variables among the elements and duplicates
+# expect: output 3 2 4 true false
+fn main():
+  var vow = 0
+  for c in bytes("sequoia tree"):
+    if c in {'a', 'e', 'i', 'o', 'u', 'a'}: vow += 0
+    if c in {'q', 'r', 't'}: vow += 1
+  var kw = 0
+  for w in "if x else y while".split(" "):
+    if w in {"if", "else", "for", "if"}: kw += 1
+  let k = 7
+  var n = 0
+  for i in 0..10:
+    if i in {1, k, 3, k + 2}: n += 1
+  print("{vow} {kw} {n} {k in {k}} {"" in {"a"}}")
