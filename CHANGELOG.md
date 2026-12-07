@@ -9947,3 +9947,57 @@ Each output test passed tests/try.sh (ASan, UBSan clean, the C audited with the 
 Not checked: LeakSanitizer (macOS has none; every set allocation is owned as a map's is: operands
 are borrowed, temporaries dropped by bw_end, JSON and computed Str elements taken with vu_mtake),
 Linux and arm64, the full gate.
+
+## Structural == and != (branch vu-types7)
+
+`a == b` and `a != b` on lists, maps, sets, optionals, structs, tuples and enums with payloads, at any
+depth, were errors ("can't compare", "compare them with match instead"); now they compare what the
+values hold: lists element by element (lengths first), maps and sets as Python's dicts and sets (the
+same keys, each with an equal value, in any order), optionals nil-aware, structs and tuples field by
+field, enums by variant then fields. `x in xs` on a list of such values uses the same test. Floats
+compare as Float `==` does (a NaN anywhere makes two values unequal; Python's dataclass `==` would
+say true for the same NaN object, by identity, which Vu has no notion of). Both sides must have one
+type; `Int? == Int` stays an error (tests/targeted/369 as before), and an empty literal takes the
+other side's type (`xs == []`, `[] == xs`).
+
+A type's own equality: `fn ==(a: T, b: T) -> Bool` (the operator functions' rules: borrowed
+parameters, can't fail), used wherever a T is compared (directly, as a field, an element, a map
+value, by `in`), with `!=` its opposite. Before, `==` couldn't be defined at all; the user's wins
+over the field-by-field test everywhere. `vu fmt` writes `fn ==(` without a space, as `fn +(`.
+
+How: each type compared gets one C function, `vu_eq_T(const T *a, const T *b)`, registered when a
+comparison needs it (`eq_expr` in c3b_calls.vu) and written with the JSON code (`eq_code`), its
+prototype first, so a recursive type's function calls itself instead of being generated without end.
+Numbers and Bool compare in place, Str with `vu_str_eq`, plain enums by tag (as before), a type with
+`fn ==` through that function. Operands are borrowed (`bw_begin`), never moved; a temporary operand
+(a call's result) is dropped after. What can't be compared is refused with the path to it: `can't
+compare Box values with '!=': Box.b.on is a function value (fn(Int) -> Int), which can't be
+compared; compare the parts you mean, or give Box its own fn ==(a: Box, b: Box) -> Bool` (functions,
+channels, interface values, capabilities, connections, Shared values; "holds" for one inside a list,
+map or optional). The struct-of-arrays rewrite already kept `[P]` unsplit under `==` on the lists;
+`ps[i] == qs[j]` on split lists works too (tested with --release).
+
+Measured (instructions retired, M1 Max, release): two lists of 1,000,000 structs (two Floats, an Int,
+a Str) compared 20 times, an element changed between rounds: `ps == qs` 1,267.2 M / 1,269.8 M,
+the same loop written by hand (`a[i].x != b[i].x or ...`) 1,266.6 M / 1,267.1 M. A 300,000-node linked
+list compares in a loop (the C compiler turns the generated function's tail call into one); a
+left-leaning tree 12,000,000 deep stops with `panic: stack overflow (recursion too deep)`, as deep Vu
+recursion does.
+
+Attack rounds (tests 2970-2980):
+1. 160 random nested values (struct with a list of optionals, a map of lists, a set, an enum with
+   payloads, a recursive optional link; Floats from 0.0, -0.0, 1.5, NaN), every pair compared against
+   Python's dataclasses (2970); each kind and `fn ==` (2971, 2972); the refusals (2973-2979). Found:
+   an `Int? == 3` would have been accepted (the right side typed by the left, so 3 became `Int?`),
+   changing what tests/targeted/369 pins; both sides' types must now match. `[] == xs` failed in the
+   probe of the empty literal ("can't tell the type of an empty list"); empty literals now take the
+   other side's type. The messages for a list of closures read "[fn(Int) -> Int] is a function
+   value"; now "holds".
+2. Recursive enums (boxed variants), maps with struct values in another order, Byte-key and Str-value
+   maps, optional plain enums and structs kept in place, list elements, `in` on enums, generic
+   structs, `fn ==` in generic functions and on fields, a list of structs split into field lists
+   (`VU_SOA=full`). Nothing found.
+
+Each output test passed tests/try.sh (ASan, UBSan clean, the C audited). Not checked: LeakSanitizer
+(macOS), Linux, arm64, the full gate. Analyses that look at `==` as a pure operator (pure calls in
+loops) treat a user's `fn ==` as they already treat a user's `+`: as the operator, not as a call.

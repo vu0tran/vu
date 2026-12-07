@@ -190,7 +190,7 @@ frees as one, and `t.0` follows the rules of a field (`let v = t.0` of a list is
 can't be used after), without copying them; when the tuple isn't the function's to move (a parameter,
 a field: `let (xs, n) = h.pair`), each name is a `let` of its element instead: a view or a copy. A
 tuple's element types come from its values, or from the type expected where it goes (`f() else (nil,
-"")`). Tuples have no `==` and can't be put in a string, as structs can't; JSON writes one as an
+"")`). Tuples compare with `==` element by element and, like structs, can't be put in a string; JSON writes one as an
 array (`[1,"a"]`) and reads exactly as many elements back. Not yet: nested patterns (`let ((a, b), c)`),
 `for (k, v) in ...`, and assigning to `(a, b)` (use `swap(&a, &b)`).
 
@@ -561,13 +561,39 @@ vel += gravity * dt
   three functions; each pair of types has at most one. A number literal operand is a Float when
   only a Float parameter fits (`v * 2`, `2 * v`).
 - At least one operand must be a struct or enum: the operators on numbers and Str can't be
-  redefined. `==`, `<` and the rest aren't operators that can be defined.
+  redefined. `fn ==(a: T, b: T) -> Bool` gives a type its own equality (below); `<` and the rest
+  aren't operators that can be defined.
 - An operator's parameters are borrowed (never `var` or `own`), it returns a value, and it can't
   fail or have type parameters. It's found by its types in any module the program loads, without importing it by name.
 - `xs[i] += v` on a struct reads the place, then assigns it, so the place can't call a function
   (`xs[next()] += v` is an error: put the index in a variable).
 - It's an ordinary call: same code as writing `add(a, b)`, and the same rules for moving and
   borrowing.
+
+**`==` and `!=` compare what values hold**, for lists, maps, sets, optionals, structs, tuples and
+enums at any depth (and `x in xs` uses the same test on a list of them):
+
+```
+P(1, 2) == P(1, 2)                         # true: field by field
+[[1], [2]] == [[1], [2]]                   # element by element, lengths first
+{"a": 1, "b": 2} == {"b": 2, "a": 1}       # true: maps and sets in any order, as in Python
+Add(Num(1), nil) != Num(1)                 # enums: the variant, then its fields
+tree_a == tree_b                           # recursive types too
+
+type Money:
+  cents: Int
+  note: Str
+
+fn ==(a: Money, b: Money) -> Bool: return a.cents == b.cents   # Money's own ==, used everywhere
+```
+
+- A Float compares as Float `==` does: a NaN anywhere makes two values unequal, `-0.0` equals
+  `0.0`. Both sides must have the same type (`Int?` with `Int` is an error: unwrap it first).
+- A type with its own `fn ==` is compared with it wherever it is: directly, as a field, an element or
+  a map value, and `!=` is its opposite. `fn ==` takes two values of one type and returns a Bool.
+- A value that holds a function, channel, interface value, capability, connection or `Shared` value
+  can't be compared; the error names the field (`Btn.on is a function value (fn(Int) -> Int)`).
+- Operands are only read, never moved. No `<` on these types: `sort(key:)` says the order.
 
 ## Errors
 

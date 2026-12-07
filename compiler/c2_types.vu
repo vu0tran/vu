@@ -274,6 +274,10 @@ type G:
   extern_where: {Str: Str} = {} # extern function -> its C name and line, as the par-loop check reports them
   fn_err: {Str: Str} = {} # function -> the enum it fails with (throws E); others fail with messages
   err_enums: [Str] = []
+  eq_types: [Str] = []  # types that == compares field by field (vu_eq_T), and copy() copies (vu_copy_T)
+  eq_set: {Str: Bool} = {}
+  cp_types: [Str] = []
+  cp_set: {Str: Bool} = {}
   jtypes: [Str] = []    # types that to_json / from_json need code for
   jset: {Str: Bool} = {}
   # fields the program reads (Type.field, recorded as reads are generated, and every field of a type
@@ -1228,6 +1232,9 @@ fn collect_op(var g: G, it: Node, params: [Param], ret: Str):
   var word = rest[0..find_byte(rest, '_', 0)]
   let sym = op_sym(word)
   if params.len == 1 and word == "sub": word = "neg"
+  if word == "eq" and (params.len != 2 or params[0].ty != params[1].ty or ret != "Bool"):
+    err(g, it.line, "fn == compares two values of one type and gives a Bool: fn ==(a: T, b: T) -> Bool (and != is its opposite)")
+    return
   if params.len < 1 or params.len > 2 or (params.len == 1 and word != "neg"):
     var also = ""
     if word == "sub": also = ", or one for negation (fn -(a: V))"

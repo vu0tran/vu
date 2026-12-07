@@ -402,6 +402,7 @@ fn op_sym(word: Str) -> Str:
   if word == "sub" or word == "neg": return "-"
   if word == "mul": return "*"
   if word == "div": return "/"
+  if word == "eq": return "=="
   return "%"
 
 # where "__op__" starts in an operator function's name, or -1
@@ -1188,6 +1189,10 @@ fn parse_fn(var p: Parser) -> Node:
   if at(p, "op") and op_word(p.toks[p.i].v) != "":
     # fn +(a: V, b: V) -> V: an operator for a type; its name is made here (users can't write '__')
     f.name = "__op__" + op_word(take_v(&p)) + "_{f.id}"
+  elif at_op(p, "=="):
+    # fn ==(a: V, b: V) -> Bool: a type's own equality, used instead of comparing field by field
+    skip(&p)
+    f.name = "__op__eq_{f.id}"
   else: f.name = expect_v(&p, "name", "", "")
   var bounds: [Str] = []
   f.names = parse_type_params_b(&p, &bounds)

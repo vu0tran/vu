@@ -2450,6 +2450,7 @@ fn build(var g: G, items: [Node]) -> Str:
       out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfree_in(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len); }}")
   for en in g.err_enums: out.push(etext(g, en))
   for jc in json_code(&g): out.push(jc)
+  for ec in eq_code(&g): out.push(ec)
   # Everything after the entry points is user code under #line directives, so they come first.
   out.push("static const char *const vu_file_names[] = {{" + join(g.cpaths, ", ") + "}};")
   if g.fns["main"].fails:

@@ -1,0 +1,20 @@
+# attack: an enum variant holding an interface value can't be compared, named by variant and field
+# expect: reject Ev.Draw.s is an interface value (Shape)
+interface Shape:
+  fn area(s: Self) -> Float
+
+type Sq:
+  w: Float
+
+impl Shape for Sq:
+  fn area(s: Sq) -> Float:
+    return s.w * s.w
+
+type Ev:
+  Quit
+  Draw(s: Shape)
+
+fn main():
+  let a = Draw(Sq(1))
+  let b = Quit
+  print("{a == b}")

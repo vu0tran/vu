@@ -1145,7 +1145,29 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
       # x in xs: whether some element equals x (a scan), for numbers, Bool and Str
       let et = inner_of(bm.ty)
       if not (et == "Int" or et == "Float" or et == "Byte" or et == "Bool" or et == "Str"):
-        err(g, e.line, "'in' on a list compares with ==, so it works on lists of Int, Float, Byte, Bool or Str, not " + tn(bm.ty) + "; write a loop")
+        # (elements compared by what they hold, as == compares them: struct_eq)
+        let ek = tkind(g, et)
+        var eseen: {Str: Bool} = {}
+        if (ek == "list" or ek == "map" or ek == "opt" or ek == "struct" or ek == "enum") and eq_bad(g, et, false, &eseen) == "":
+          let sx = bw_begin(&g, e.kids[0], et)
+          if sx.ty != et: err(g, e.line, "'in' looks for " + a_an(tn(et)) + " in this " + tn(bm.ty) + ", not " + a_an(tn(sx.ty)))
+          let slv = tmp(&g)
+          let sxv = tmp(&g)
+          let sfv = tmp(&g)
+          var px = "&(" + sx.code + ")"
+          var pre = ""
+          if not sx.p.ok and sx.mode == 2:
+            pre = ct(g, et) + " " + sxv + " = " + sx.code + "; "
+            px = "&" + sxv
+          let test = eq_expr(&g, et, "&" + slv + "->data[i]", px)
+          let sscan = "({{ const " + ct(g, bm.ty) + " *" + slv + " = &(" + bm.code + "); " + pre + "bool " + sfv + " = false; for (int64_t i = 0; i < " + slv + "->len; i++) if (" + test + ") {{ " + sfv + " = true; break; }} " + sfv + "; }})"
+          let si = bw_end(&g, e.kids[0], sx, sscan, "Bool")
+          return bw_end(&g, e.kids[1], bm, si.code, si.ty)
+        var why = ""
+        var wseen: {Str: Bool} = {}
+        let wb = eq_bad(g, et, false, &wseen)
+        if wb != "": why = " (" + bad_text(et, wb) + ")"
+        err(g, e.line, "'in' on a list compares with ==, and " + tn(et) + " values can't be compared" + why + "; write a loop")
       let xb = bw_begin(&g, e.kids[0], et)
       if xb.ty != et: err(g, e.line, "'in' looks for " + a_an(tn(et)) + " in this " + tn(bm.ty) + ", not " + a_an(tn(xb.ty)))
       let lv = tmp(&g)
@@ -1179,6 +1201,9 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
   if op == "|" or op == "&" or op == "-" or op == "^":
     let st = probe_type(&g, e.kids[0])
     if is_set(st): return set_op(&g, e, st)
+  if op == "==" or op == "!=":
+    let se = struct_eq(&g, e)
+    if se.ty != "": return se
   if op == "+" and is_set(probe_type(&g, e.kids[0])): err(g, e.line, "sets have no '+'; their union is a | b")
   if g.opfns.len > 0 and op_word(op) != "":
     let f = op_fn(&g, e)

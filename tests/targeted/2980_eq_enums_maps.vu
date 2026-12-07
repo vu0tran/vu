@@ -1,0 +1,36 @@
+# attack: == on recursive enums (boxed variants), maps with struct values in another order, Str-value and Byte-key maps, optional plain enums and structs (kept in place), list elements, 'in' on a list of enums
+# expect: output true false false true false true false false true false true false
+type P:
+  x, y: Int
+
+type Expr:
+  Num(n: Int)
+  Add(l: Expr?, r: Expr?)
+  Neg(e: Expr?)
+  Var(name: Str)
+
+type Color:
+  Red
+  Green
+
+type Row:
+  vals: {Int: P}
+  names: {Str: Str}
+  bs: {Byte: [Int]}
+  c: Color?
+  p: P?
+
+fn main():
+  let e1 = Add(Num(1), Neg(Var("x")))
+  let e2 = Add(Num(1), Neg(Var("x")))
+  let e3 = Add(Num(1), Neg(Var("y")))
+  var r = "{e1 == e2} {e1 == e3} {Neg(Num(2)) == Num(2)}"
+  let a = Row({1: P(1, 2), 2: P(3, 4)}, {"k": "v"}, {'a': [1]}, Green, P(0, 0))
+  let b = Row({2: P(3, 4), 1: P(1, 2)}, {"k": "v"}, {'a': [1]}, Green, P(0, 0))
+  let c = Row({2: P(3, 4), 1: P(1, 2)}, {"k": "v"}, {'a': [1]}, Red, nil)
+  r += " {a == b} {a == c} {a.p == b.p} {c.p == a.p} {a.c == c.c}"
+  var xs = [P(1, 1), P(2, 2), P(1, 1)]
+  r += " {xs[0] == xs[2]} {xs[0] == xs[1]}"
+  let es = [e1, e3]
+  r += " {e2 in es} {Num(5) in es}"
+  print(r)

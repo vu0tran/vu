@@ -402,6 +402,7 @@ fn op_sym(word: Str) -> Str:
   if word == "sub" or word == "neg": return "-"
   if word == "mul": return "*"
   if word == "div": return "/"
+  if word == "eq": return "=="
   return "%"
 
 # where "__op__" starts in an operator function's name, or -1
@@ -1188,6 +1189,10 @@ fn parse_fn(var p: Parser) -> Node:
   if at(p, "op") and op_word(p.toks[p.i].v) != "":
     # fn +(a: V, b: V) -> V: an operator for a type; its name is made here (users can't write '__')
     f.name = "__op__" + op_word(take_v(&p)) + "_{f.id}"
+  elif at_op(p, "=="):
+    # fn ==(a: V, b: V) -> Bool: a type's own equality, used instead of comparing field by field
+    skip(&p)
+    f.name = "__op__eq_{f.id}"
   else: f.name = expect_v(&p, "name", "", "")
   var bounds: [Str] = []
   f.names = parse_type_params_b(&p, &bounds)
@@ -4334,6 +4339,10 @@ type G:
   extern_where: {Str: Str} = {} # extern function -> its C name and line, as the par-loop check reports them
   fn_err: {Str: Str} = {} # function -> the enum it fails with (throws E); others fail with messages
   err_enums: [Str] = []
+  eq_types: [Str] = []  # types that == compares field by field (vu_eq_T), and copy() copies (vu_copy_T)
+  eq_set: {Str: Bool} = {}
+  cp_types: [Str] = []
+  cp_set: {Str: Bool} = {}
   jtypes: [Str] = []    # types that to_json / from_json need code for
   jset: {Str: Bool} = {}
   # fields the program reads (Type.field, recorded as reads are generated, and every field of a type
@@ -5288,6 +5297,9 @@ fn collect_op(var g: G, it: Node, params: [Param], ret: Str):
   var word = rest[0..find_byte(rest, '_', 0)]
   let sym = op_sym(word)
   if params.len == 1 and word == "sub": word = "neg"
+  if word == "eq" and (params.len != 2 or params[0].ty != params[1].ty or ret != "Bool"):
+    err(g, it.line, "fn == compares two values of one type and gives a Bool: fn ==(a: T, b: T) -> Bool (and != is its opposite)")
+    return
   if params.len < 1 or params.len > 2 or (params.len == 1 and word != "neg"):
     var also = ""
     if word == "sub": also = ", or one for negation (fn -(a: V))"
@@ -7487,7 +7499,29 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
       # x in xs: whether some element equals x (a scan), for numbers, Bool and Str
       let et = inner_of(bm.ty)
       if not (et == "Int" or et == "Float" or et == "Byte" or et == "Bool" or et == "Str"):
-        err(g, e.line, "'in' on a list compares with ==, so it works on lists of Int, Float, Byte, Bool or Str, not " + tn(bm.ty) + "; write a loop")
+        # (elements compared by what they hold, as == compares them: struct_eq)
+        let ek = tkind(g, et)
+        var eseen: {Str: Bool} = {}
+        if (ek == "list" or ek == "map" or ek == "opt" or ek == "struct" or ek == "enum") and eq_bad(g, et, false, &eseen) == "":
+          let sx = bw_begin(&g, e.kids[0], et)
+          if sx.ty != et: err(g, e.line, "'in' looks for " + a_an(tn(et)) + " in this " + tn(bm.ty) + ", not " + a_an(tn(sx.ty)))
+          let slv = tmp(&g)
+          let sxv = tmp(&g)
+          let sfv = tmp(&g)
+          var px = "&(" + sx.code + ")"
+          var pre = ""
+          if not sx.p.ok and sx.mode == 2:
+            pre = ct(g, et) + " " + sxv + " = " + sx.code + "; "
+            px = "&" + sxv
+          let test = eq_expr(&g, et, "&" + slv + "->data[i]", px)
+          let sscan = "({{ const " + ct(g, bm.ty) + " *" + slv + " = &(" + bm.code + "); " + pre + "bool " + sfv + " = false; for (int64_t i = 0; i < " + slv + "->len; i++) if (" + test + ") {{ " + sfv + " = true; break; }} " + sfv + "; }})"
+          let si = bw_end(&g, e.kids[0], sx, sscan, "Bool")
+          return bw_end(&g, e.kids[1], bm, si.code, si.ty)
+        var why = ""
+        var wseen: {Str: Bool} = {}
+        let wb = eq_bad(g, et, false, &wseen)
+        if wb != "": why = " (" + bad_text(et, wb) + ")"
+        err(g, e.line, "'in' on a list compares with ==, and " + tn(et) + " values can't be compared" + why + "; write a loop")
       let xb = bw_begin(&g, e.kids[0], et)
       if xb.ty != et: err(g, e.line, "'in' looks for " + a_an(tn(et)) + " in this " + tn(bm.ty) + ", not " + a_an(tn(xb.ty)))
       let lv = tmp(&g)
@@ -7521,6 +7555,9 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
   if op == "|" or op == "&" or op == "-" or op == "^":
     let st = probe_type(&g, e.kids[0])
     if is_set(st): return set_op(&g, e, st)
+  if op == "==" or op == "!=":
+    let se = struct_eq(&g, e)
+    if se.ty != "": return se
   if op == "+" and is_set(probe_type(&g, e.kids[0])): err(g, e.line, "sets have no '+'; their union is a | b")
   if g.opfns.len > 0 and op_word(op) != "":
     let f = op_fn(&g, e)
@@ -12123,6 +12160,183 @@ fn jz_call(g: G, n: Node, var st: Jz):
     for i in 1..n.kids.len: jz_kids(g, n.kids[i], false, &st)
     return
   if jz_mentions(n, st): st.ok = false
+
+# ============================================================================ structural == and copy(x)
+# a == b on lists, maps, sets, optionals, structs, tuples and enums compares what they hold: lists
+# element by element (lengths first), maps and sets as Python's dicts and sets do (the same keys, each
+# with an equal value, in any order), optionals nil-aware, structs field by field, enums by variant and
+# then fields. A struct or enum with its own fn == is compared with that, wherever it is (a field, an
+# element). Each type compared gets one C function, vu_eq_T (eq_code), emitted once, so recursive types
+# call themselves instead of generating without end. Floats compare as Float == does (a NaN anywhere
+# makes two values unequal, as in Python's dataclasses). Operands are only read, never moved.
+
+fn empty_lit(e: Node) -> Bool:
+  return (e.k == "list" or e.k == "map") and e.kids.len == 0
+
+# The user's fn == for t ("" if none).
+fn user_eq(g: G, t: Str) -> Str:
+  let key = "eq|" + t + "|" + t
+  if key in g.opfns: return g.opfns[key] + ""
+  return ""
+
+# Why values of type t can't be compared or copied ("" when they can): the fields that lead to what
+# can't be, a tab, and what it is (".handler\tis a function value (fn(Int))"; "holds" when it's inside
+# a list, map or optional there). For copy (cp), a type's own fn == doesn't matter.
+fn eq_bad(g: G, t: Str, cp: Bool, var seen: {Str: Bool}) -> Str:
+  if t in seen: return ""
+  seen[t] = true
+  if is_scalar(t) or t == "Str" or t == "~set" or t == "~nil" or t == "Int32": return ""
+  let k = tkind(g, t)
+  if k == "list" or k == "opt" or k == "map":
+    var inner = inner_of(t)
+    if k == "map": inner = map_val(t)
+    let b = eq_bad(g, inner, cp, &seen)
+    if b.startswith("\tis "): return "\tholds " + b[4..b.len]
+    return b
+  if k == "struct" or k == "enum":
+    if not cp and user_eq(g, t) != "": return ""
+    if k == "struct":
+      for f in g.structs[t].fields:
+        let b = eq_bad(g, f.ty, cp, &seen)
+        if b != "": return "." + f.name + b
+      return ""
+    for va in g.enums[t].variants:
+      for f in va.fields:
+        let b = eq_bad(g, f.ty, cp, &seen)
+        if b != "": return "." + jname(va.name) + "." + f.name + b
+    return ""
+  if k == "fn" or k == "lfn": return "\tis a function value (" + tn(t) + ")"
+  if k == "chan": return "\tis a channel (" + tn(t) + ")"
+  if k == "shared": return "\tis a Shared value (" + tn(t) + ")"
+  if k == "iface": return "\tis an interface value (" + tn(t) + ")"
+  if k == "cap": return "\tis a capability (" + tn(t) + ")"
+  if k == "ext": return "\tis a " + tn(t) + " (a connection or handle)"
+  return "\tis a " + tn(t)
+
+# eq_bad's answer for type t as words: "Doc.handler is a function value (fn(Int))".
+fn bad_text(t: Str, bad: Str) -> Str:
+  let tab = find_byte(bad, '\t', 0)
+  return tn(t) + bad[0..tab] + " " + bad[tab + 1..bad.len]
+
+# The C test that the values at pointers pa and pb (of type t) are equal; registers t's vu_eq_T.
+fn eq_expr(var g: G, t: Str, pa: Str, pb: Str) -> Str:
+  if is_scalar(t) or t == "~set" or t == "Int32": return "(*(" + pa + ") == *(" + pb + "))"
+  if t == "Str": return "vu_str_eq(" + pa + ", " + pb + ")"
+  let u = user_eq(g, t)
+  if u != "": return "fn_" + u + "((" + ct(g, t) + " *)(" + pa + "), (" + ct(g, t) + " *)(" + pb + "))"
+  if tkind(g, t) == "enum" and enum_plain(g, t): return "((" + pa + ")->tag == (" + pb + ")->tag)"
+  if not (t in g.eq_set):
+    g.eq_set[t] = true
+    g.eq_types.push(t + "")
+  return "vu_eq_" + mg(g, t) + "(" + pa + ", " + pb + ")"
+
+# a == b (or !=) when a's type is compared by what it holds; CT("", "") when it isn't (numbers, Str,
+# Bool, plain enums: their own tests).
+fn struct_eq(var g: G, e: Node) -> CT:
+  # ([] == xs: an empty literal typed by the other side)
+  var lt = ""
+  var rt = ""
+  if not empty_lit(e.kids[0]): lt = probe_type(&g, e.kids[0])
+  if not empty_lit(e.kids[1]): rt = probe_type(&g, e.kids[1])
+  if lt == "": lt = rt + ""
+  let k = tkind(g, lt)
+  if k != "list" and k != "map" and k != "opt" and k != "struct" and k != "enum": return CT("", "")
+  if k == "enum" and enum_plain(g, lt) and user_eq(g, lt) == "": return CT("", "")
+  let op = e.op
+  if user_eq(g, lt) != "":
+    # the type's own fn ==, called as any operator is (!= is its opposite)
+    var c = copy_node(e)
+    c.op = "=="
+    let call = op_call(&g, c, user_eq(g, lt))
+    let r = g_call(&g, call, "")
+    if op == "!=": return CT("(!" + r.code + ")", "Bool")
+    return CT(r.code, r.ty)
+  var seen: {Str: Bool} = {}
+  let bad = eq_bad(g, lt, false, &seen)
+  if bad != "":
+    var hint = ""
+    if (k == "struct" and not is_tuple_name(lt)) or k == "enum": hint = ", or give " + tn(lt) + " its own fn ==(a: " + tn(lt) + ", b: " + tn(lt) + ") -> Bool"
+    err(g, e.line, "can't compare " + tn(lt) + " values with '" + op + "': " + bad_text(lt, bad) + ", which can't be compared; compare the parts you mean" + hint)
+  if rt != "" and rt != lt: err(g, e.line, "can't compare " + tn(lt) + " with " + tn(rt) + " using '" + op + "'")
+  let ab = bw_begin(&g, e.kids[0], lt)
+  let bb = bw_begin(&g, e.kids[1], lt)
+  if bb.ty != ab.ty: err(g, e.line, "can't compare " + tn(ab.ty) + " with " + tn(bb.ty) + " using '" + op + "'")
+  var pre = ""
+  var pa = "&(" + ab.code + ")"
+  var pb = "&(" + bb.code + ")"
+  # (a plain value that isn't a place, as a struct built in the expression: into a variable first)
+  if not ab.p.ok and ab.mode == 2:
+    let tv = tmp(&g)
+    pre += ct(g, lt) + " " + tv + " = " + ab.code + "; "
+    pa = "&" + tv
+  if not bb.p.ok and bb.mode == 2:
+    let tv = tmp(&g)
+    pre += ct(g, lt) + " " + tv + " = " + bb.code + "; "
+    pb = "&" + tv
+  var test = eq_expr(&g, lt, pa, pb)
+  if op == "!=": test = "!" + test
+  let rv = tmp(&g)
+  let code = "({{ " + pre + "bool " + rv + " = " + test + "; " + rv + "; }})"
+  let inner = bw_end(&g, e.kids[1], bb, code, "Bool")
+  return bw_end(&g, e.kids[0], ab, inner.code, "Bool")
+
+# The C loop over the live entries of the map *pv of type t: body with @K the key's pointer and @V the
+# value's.
+fn map_entries(g: G, t: Str, pv: Str, body: Str) -> Str:
+  let m = mg(g, t)
+  if map_key(t) == "Str":
+    return "for (int64_t i = 0; i < " + pv + "->nents; i++) {{ const ME_" + m + " *en = vu_ment_" + m + "(" + pv + ", i); if (!en) continue; " + body.replace("@K", "&en->key").replace("@V", "&en->val") + " }}"
+  let kc = ct(g, map_key(t))
+  return "for (int64_t i = 0; i < " + pv + "->nents; i++) {{ " + kc + " kv; const " + ct(g, map_val(t)) + " *vp = vu_mentkv_" + m + "(" + pv + ", i, &kv); if (!vp) continue; " + body.replace("@K", "&kv").replace("@V", "vp") + " }}"
+
+# vu_eq_T for every type == compares by what it holds (more are added as their fields need them).
+fn eq_code(var g: G) -> [Str]:
+  var protos: [Str] = []
+  var defs: [Str] = []
+  var i = 0
+  while i < g.eq_types.len:
+    let t = g.eq_types[i] + ""
+    i += 1
+    let m = mg(g, t)
+    let c = ct(g, t)
+    let k = tkind(g, t)
+    let head = "static bool vu_eq_" + m + "(const " + c + " *a, const " + c + " *b)"
+    protos.push(head + ";")
+    var body = ""
+    if k == "list":
+      let et = inner_of(t)
+      body = "if (a->len != b->len) return false; for (int64_t i = 0; i < a->len; i++) if (!" + eq_expr(&g, et, "&a->data[i]", "&b->data[i]") + ") return false; return true;"
+    elif is_set(t):
+      body = "if (a->live != b->live) return false; " + map_entries(g, t, "a", "if (!vu_mhas_" + m + "(b, @K)) return false;") + " return true;"
+    elif k == "map":
+      let vt = map_val(t)
+      let ve = eq_expr(&g, vt, "@V", "w")
+      body = "if (a->live != b->live) return false; " + map_entries(g, t, "a", "const " + ct(g, vt) + " *w = vu_mfindv_" + m + "(b, @K); if (!w || !" + ve + ") return false;") + " return true;"
+    elif k == "opt" and opt_inline(g, t):
+      body = "if (a->has != b->has) return false; return !a->has || " + eq_expr(&g, inner_of(t), "&a->v", "&b->v") + ";"
+    elif k == "opt":
+      body = "if (!*a || !*b) return *a == *b; return " + eq_expr(&g, inner_of(t), "*a", "*b") + ";"
+    elif k == "struct":
+      var tests: [Str] = []
+      let fs = copy_flds(g.structs[t].fields)
+      for f in fs: tests.push(eq_expr(&g, f.ty, "&a->" + cf(f.name), "&b->" + cf(f.name)))
+      if tests.len == 0: tests.push("true")
+      body = "(void)a; (void)b; return " + join(tests, " && ") + ";"
+    else:
+      var cases: [Str] = []
+      let nv = g.enums[t].variants.len
+      for vk in 0..nv:
+        let fs = copy_flds(g.enums[t].variants[vk].fields)
+        if fs.len == 0: continue
+        var tests: [Str] = []
+        let pa = payload(g, t, vk, "a")
+        let pb = payload(g, t, vk, "b")
+        for f in fs: tests.push(eq_expr(&g, f.ty, "&" + pa + cf(f.name), "&" + pb + cf(f.name)))
+        cases.push("case {vk}: return " + join(tests, " && ") + ";")
+      body = "if (a->tag != b->tag) return false; switch (a->tag) {{ " + join(cases, " ") + " default: return true; }}"
+    defs.push(head + " {{ " + body + " }}")
+  for d in defs: protos.push(d)
+  return protos
 
 # ============================================================================ generic calls
 
@@ -26363,6 +26577,7 @@ fn build(var g: G, items: [Node]) -> Str:
       out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfree_in(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len); }}")
   for en in g.err_enums: out.push(etext(g, en))
   for jc in json_code(&g): out.push(jc)
+  for ec in eq_code(&g): out.push(ec)
   # Everything after the entry points is user code under #line directives, so they come first.
   out.push("static const char *const vu_file_names[] = {{" + join(g.cpaths, ", ") + "}};")
   if g.fns["main"].fails:
@@ -30386,7 +30601,7 @@ fn fmt_line(toks: [FTok]) -> Str:
     var space = true
     if t.k == "op" and (t.v == "," or t.v == ")" or t.v == "]" or t.v == "}}" or t.v == ":" or t.v == "." or t.v == "?"): space = false
     elif p.k == "op" and (p.v == "(" or p.v == "[" or p.v == "{{" or p.v == "."): space = false
-    elif t.k == "op" and t.v == "(" and p.k == "op" and op_word(p.v) != "" and k >= 2 and toks[k - 2].v == "fn": space = false
+    elif t.k == "op" and t.v == "(" and p.k == "op" and (op_word(p.v) != "" or p.v == "==") and k >= 2 and toks[k - 2].v == "fn": space = false
     elif t.k == "op" and (t.v == "(" or t.v == "[") and p.k == "op" and (p.v == "-" or p.v == "&") and fmt_unary(toks, k - 1): space = false
     elif t.k == "op" and t.v == "(" and (p.k != "name" or not fmt_is_kw(p.v) or p.v == "fn"):
       space = not (p.k == "name" or p.k == "str" or (p.k == "op" and (p.v == ")" or p.v == "]" or p.v == "?")))
