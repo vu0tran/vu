@@ -1,4 +1,4 @@
-# attack: loops that scan 16 bytes a step (c4d_scan.vu) on strings of every length from 0 to 70 with the byte looked for at every position, at none, only at the last, and twice: a while loop stopping at it, a for loop returning it, one of three bytes, a skip while in a set, each from every start; the same index as a loop the scan can't change (its test calls a function)
+# attack: loops that scan 16 bytes a step (c4d_scan.vu) on strings of every length from 0 to 70 with the byte looked for at every position, at none, only at the last, and twice: a while loop stopping at it, a for loop returning it, one of three bytes, a skip while in a set, each from every start; the same index through a one-return Byte predicate (is_z), which the scan substitutes
 # expect: output mismatches 0 sum 9703208
 fn is_z(b: Byte) -> Bool:
   return b == 'z'

@@ -183,11 +183,13 @@ check "check --checks: notes the loops that read [Int]s kept narrow (none for li
 # (whose tests call a function), and none of 1621's loops, which all call one
 out=$($VU check --checks targeted/1610_scan_find_positions.vu 2>&1); rc=$?
 out2=$($VU check --checks targeted/1621_scan_call_in_test.vu 2>&1)
-[ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'skipped 16 at a time, testing s in blocks')" -eq 4 ] \
+# (1610's line 8 tests a one-return Byte predicate, is_z, which the scan substitutes: bp_prepare;
+# 1621's calls have effects, so none of its loops skip)
+[ $rc -eq 0 ] && [ "$(echo "$out" | grep -c 'skipped 16 at a time, testing s in blocks')" -eq 5 ] \
   && echo "$out" | grep -A1 '1610_scan_find_positions.vu:19: for i' | grep -q 'passes that do nothing skipped 16 at a time' \
-  && ! echo "$out" | grep -A1 '1610_scan_find_positions.vu:8: while' | grep -q 'skipped' \
+  && echo "$out" | grep -A1 '1610_scan_find_positions.vu:8: while' | grep -q 'skipped' \
   && ! echo "$out2" | grep -q 'skipped 16'
-check "check --checks: names the loops that skip passes 16 at a time (none whose test calls a function)" $? "rc=$rc out=[$out] out2=[$out2]"
+check "check --checks: names the loops that skip passes 16 at a time (a Byte predicate's too; none whose test calls a function with effects)" $? "rc=$rc out=[$out] out2=[$out2]"
 
 # --checks says which loops run their chases' calls 16 at a time (chase_loop, c4_stmt.vu)
 out=$($VU check --checks targeted/1087_tree_interleave.vu 2>&1); rc=$?
