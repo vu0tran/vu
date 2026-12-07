@@ -1,0 +1,35 @@
+# attack: a type's own fn == wins over field-by-field (directly, as != , inside lists, in generic functions, in 'in'); == on a generic struct; x in xs for struct and list elements; two 300,000-node linked lists compared (the generated test calls itself, no stack overflow)
+# expect: output true true true true false false true false true true false true
+type Node:
+  v: Int
+  next: Node?
+
+type V:
+  x: Int
+  note: Str
+
+fn ==(a: V, b: V) -> Bool:
+  return a.x % 10 == b.x % 10
+
+type Pair[A, B]:
+  a: A
+  b: B
+
+fn same[T](a: T, b: T) -> Bool:
+  return a == b
+
+fn build(n: Int) -> Node?:
+  var head: Node? = nil
+  for i in 0..n: head = Node(i, head)
+  return head
+
+fn main():
+  let a = build(300000)
+  let b = build(300000)
+  var r = "{a == b} {a == build(300000)}"
+  r += " {same(V(1, "p"), V(11, "q"))} {same([V(1, "")], [V(21, "")])} {V(3, "") != V(13, "")} {same(2, 3)}"
+  r += " {V(5, "") in [V(7, ""), V(15, "")]} {V(5, "") in [V(7, "")]}"
+  let ps = [Pair(1, [2]), Pair(3, [4, 5])]
+  r += " {Pair(3, [4, 5]) in ps} {[4, 5] in [[1], [4, 5]]} {Pair(3, [4]) in ps}"
+  r += " {same(Pair("k", V(2, "")), Pair("k", V(12, "x")))}"
+  print(r)

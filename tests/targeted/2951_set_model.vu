@@ -1,0 +1,39 @@
+# attack: random add/remove/in and | & - ^ |= -= on Set[Int] (dense keys first, kept as an array, then sparse ones that hash it) and Set[Str], against a Python model in insertion order
+# expect: output 609872675 4705 362 45 4747
+const M = 1000000007
+
+fn main():
+  var x = 7
+  var s: Set[Int] = {}
+  var t: Set[Str] = {}
+  var o: Set[Int] = {}
+  var h = 0
+  for step in 0..20000:
+    x = (x * 1103515245 + 12345) % 2147483648
+    let op = x % 9
+    var k = (x / 16) % 300
+    if step > 10000: k = (x / 16) % 100000
+    let w = "k{k % 500}"
+    if op <= 2:
+      if s.add(k): h = (h * 31 + 1) % M
+      if t.add(w): h = (h * 31 + 2) % M
+    elif op == 3:
+      if s.remove(k): h = (h * 31 + 3) % M
+      if t.remove(w): h = (h * 31 + 4) % M
+    elif op == 4:
+      if k in s: h = (h * 31 + 5) % M
+      if w in t: h = (h * 31 + 6) % M
+    elif op == 5: o.add(k + 1)
+    elif op == 6 and step % 13 == 0:
+      let u = s & o
+      let v = s ^ o
+      h = (h * 31 + u.len * 7 + v.len) % M
+    elif op == 7 and step % 29 == 0: s -= o
+    elif op == 8 and step % 31 == 0:
+      s |= o
+      o = o - s | {step}
+  for v in s: h = (h * 131 + v) % M
+  for v in t: h = (h * 131 + v.len + int(v[v.len - 1])) % M
+  for v in o: h = (h * 131 + v) % M
+  let all = s | o
+  print("{h} {s.len} {t.len} {o.len} {all.len}")

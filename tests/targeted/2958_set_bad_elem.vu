@@ -1,0 +1,7 @@
+# attack: a set of lists (no hashing for them yet) is rejected where the type is written
+# expect: reject a Set's elements can be Int, Byte, Bool or Str, not [Int]
+fn f(s: Set[[Int]]) -> Int:
+  return s.len
+
+fn main():
+  print("{f({})}")

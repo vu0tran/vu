@@ -1,0 +1,24 @@
+# attack: a copy put into the value it was copied from: xs.push(copy(xs[0])), d.kids.push(copy(d)), d.tags = copy(d.tags), s = s | copy(s), s |= copy(s), m[b] = copy(m[a])
+# expect: output 1 2 2 2 1 2 1 2 1
+type D:
+  tags: [Str]
+  kids: [D]
+
+fn main():
+  var out: [Str] = []
+  var xs = [["a"]]
+  xs.push(copy(xs[0]))
+  xs[1].push("b")
+  var d = D(["t"], [D(["k"], [])])
+  d.tags = copy(d.tags)
+  d.kids.push(copy(d))
+  d.kids[1].tags.push("u")
+  var s: Set[Int] = {1, 2}
+  s = s | copy(s)
+  s |= copy(s)
+  var m: {Str: D} = {}
+  m["a"] = copy(d)
+  m["b"] = copy(m["a"])
+  m["b"].tags.push("v")
+  out.push("{xs[0].len} {xs[1].len} {d.kids.len} {d.kids[1].tags.len} {d.tags.len} {s.len} {m["a"].tags.len} {m["b"].tags.len} {d.kids[1].kids.len}")
+  print(" | ".join(out))

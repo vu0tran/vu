@@ -1,0 +1,6 @@
+# attack: == on a list of channels says the list holds them
+# expect: reject [Chan[Int]] holds a channel (Chan[Int]), which can't be compared
+fn main():
+  let a: Chan[Int] = chan(1)
+  let xs = [a]
+  print("{xs == xs}")

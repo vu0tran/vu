@@ -1,0 +1,6 @@
+# attack: testing a Str in a Set[Int] names the set's element type
+# expect: reject this set has Int elements, not Str
+fn main():
+  var s = {1, 2}
+  if "a" in s: print("?")
+  print("{s.len}")

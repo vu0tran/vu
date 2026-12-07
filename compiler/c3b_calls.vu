@@ -2245,6 +2245,7 @@ fn json_need(var g: G, t: Str, line: Int, var seen: {Str: Bool}, where: Str):
   let k = tkind(g, t)
   if k == "list" or k == "opt":
     json_need(&g, inner_of(t), line, &seen, where)
+  elif is_set(t): json_need(&g, map_key(t), line, &seen, where)   # (a list of its elements)
   elif k == "map":
     if map_key(t) != "Str": err(g, line, "a map becomes a JSON object, whose keys are strings, so its keys must be Str, not " + tn(map_key(t)) + at)
     json_need(&g, map_val(t), line, &seen, where)
@@ -2371,7 +2372,7 @@ fn jchk_need(g: G, t: Str, var out: [Str], var seen: {Str: Bool}):
   seen[t] = true
   out.push(t + "")
   if k == "list" or k == "opt": jchk_need(g, inner_of(t), &out, &seen)
-  elif k == "map": jchk_need(g, map_val(t), &out, &seen)
+  elif k == "map" and not is_set(t): jchk_need(g, map_val(t), &out, &seen)
   elif k == "struct":
     for f in g.structs[t].fields: jchk_need(g, f.ty, &out, &seen)
 
@@ -2380,6 +2381,7 @@ fn jchk(g: G, t: Str) -> Str:
   let m = mg(g, t)
   let k = tkind(g, t)
   let head = "static bool vu_jchk_" + m + "(vu_jp *j) {{ "
+  if is_set(t): return head + "if (!vu_jarr_begin(j)) return false; for (int64_t i = 0;; i++) {{ int k = vu_jarr_next(j, i == 0); if (k == 0) return true; if (k < 0 || !vu_jchk_" + mg(g, map_key(t)) + "(j)) {{ if (k > 0) vu_jpath(j, NULL, 0, i); return false; }} }} }}"
   if k == "list":
     return head + "if (!vu_jarr_begin(j)) return false; for (int64_t i = 0;; i++) {{ int k = vu_jarr_next(j, i == 0); if (k == 0) return true; if (k < 0 || !vu_jchk_" + mg(g, inner_of(t)) + "(j)) {{ if (k > 0) vu_jpath(j, NULL, 0, i); return false; }} }} }}"
   if k == "map":
@@ -2419,6 +2421,12 @@ fn jenc(g: G, t: Str) -> Str:
   let m = mg(g, t)
   let k = tkind(g, t)
   let head = "static void vu_jenc_" + m + "(vu_str *o, " + ct(g, t) + " const *v) {{ "
+  if is_set(t):
+    # a set is a list of its elements, in its order
+    let kt = map_key(t)
+    var get = "const ME_" + m + " *e = vu_ment_" + m + "(v, i); if (!e) continue; const vu_str *kp = &e->key;"
+    if kt != "Str": get = ct(g, kt) + " kv; if (!vu_mentkv_" + m + "(v, i, &kv)) continue; const " + ct(g, kt) + " *kp = &kv;"
+    return head + "vu_jcat(o, \"[\", 1); int64_t n = 0; for (int64_t i = 0; i < v->nents; i++) {{ " + get + " if (n++) vu_jcat(o, \",\", 1); vu_jenc_" + mg(g, kt) + "(o, kp); }} vu_jcat(o, \"]\", 1); }}"
   if k == "list":
     return head + "vu_jcat(o, \"[\", 1); for (int64_t i = 0; i < v->len; i++) {{ if (i) vu_jcat(o, \",\", 1); vu_jenc_" + mg(g, inner_of(t)) + "(o, &v->data[i]); }} vu_jcat(o, \"]\", 1); }}"
   if k == "map":
@@ -2480,6 +2488,10 @@ fn jdec(g: G, t: Str) -> Str:
   let c = ct(g, t)
   let k = tkind(g, t)
   let head = "static bool vu_jdec_" + m + "(vu_jp *j, " + c + " *out) {{ "
+  if is_set(t):
+    # read from a list; an element listed twice is kept once
+    let kt = map_key(t)
+    return head + c + " r = {{0}}; if (!vu_jarr_begin(j)) return false; for (int64_t i = 0;; i++) {{ int k = vu_jarr_next(j, i == 0); if (k == 0) break; " + ct(g, kt) + " x = {{0}}; if (k < 0 || !vu_jdec_" + mg(g, kt) + "(j, &x)) {{ if (k > 0) vu_jpath(j, NULL, 0, i); " + drop_code(g, t, "r") + " return false; }} vu_mtake_" + m + "(&r, &x, true, 0); }} *out = r; return true; }}"
   if k == "list":
     let et = inner_of(t)
     return head + c + " r = {{0}}; if (!vu_jarr_begin(j)) return false; for (int64_t i = 0;; i++) {{ int k = vu_jarr_next(j, i == 0); if (k == 0) break; " + ct(g, et) + " x = {{0}}; if (k < 0 || !vu_jdec_" + mg(g, et) + "(j, &x)) {{ if (k > 0) vu_jpath(j, NULL, 0, i); " + drop_code(g, t, "r") + " return false; }} vu_push_" + m + "(&r, x); }} *out = r; return true; }}"
@@ -2877,6 +2889,276 @@ fn jz_call(g: G, n: Node, var st: Jz):
     for i in 1..n.kids.len: jz_kids(g, n.kids[i], false, &st)
     return
   if jz_mentions(n, st): st.ok = false
+
+# ============================================================================ structural == and copy(x)
+# a == b on lists, maps, sets, optionals, structs, tuples and enums compares what they hold: lists
+# element by element (lengths first), maps and sets as Python's dicts and sets do (the same keys, each
+# with an equal value, in any order), optionals nil-aware, structs field by field, enums by variant and
+# then fields. A struct or enum with its own fn == is compared with that, wherever it is (a field, an
+# element). Each type compared gets one C function, vu_eq_T (eq_code), emitted once, so recursive types
+# call themselves instead of generating without end. Floats compare as Float == does (a NaN anywhere
+# makes two values unequal, as in Python's dataclasses). Operands are only read, never moved.
+
+fn empty_lit(e: Node) -> Bool:
+  return (e.k == "list" or e.k == "map") and e.kids.len == 0
+
+# The user's fn == for t ("" if none).
+fn user_eq(g: G, t: Str) -> Str:
+  let key = "eq|" + t + "|" + t
+  if key in g.opfns: return g.opfns[key] + ""
+  return ""
+
+# Why values of type t can't be compared or copied ("" when they can): the fields that lead to what
+# can't be, a tab, and what it is (".handler\tis a function value (fn(Int))"; "holds" when it's inside
+# a list, map or optional there). For copy (cp), a type's own fn == doesn't matter.
+fn eq_bad(g: G, t: Str, cp: Bool, var seen: {Str: Bool}) -> Str:
+  if t in seen: return ""
+  seen[t] = true
+  if is_scalar(t) or t == "Str" or t == "~set" or t == "~nil" or t == "Int32": return ""
+  let k = tkind(g, t)
+  if k == "list" or k == "opt" or k == "map":
+    var inner = inner_of(t)
+    if k == "map": inner = map_val(t)
+    let b = eq_bad(g, inner, cp, &seen)
+    if b.startswith("\tis "): return "\tholds " + b[4..b.len]
+    return b
+  if k == "struct" or k == "enum":
+    if not cp and user_eq(g, t) != "": return ""
+    if k == "struct":
+      for f in g.structs[t].fields:
+        let b = eq_bad(g, f.ty, cp, &seen)
+        if b != "": return "." + f.name + b
+      return ""
+    for va in g.enums[t].variants:
+      for f in va.fields:
+        let b = eq_bad(g, f.ty, cp, &seen)
+        if b != "": return "." + jname(va.name) + "." + f.name + b
+    return ""
+  if k == "fn" or k == "lfn": return "\tis a function value (" + tn(t) + ")"
+  if k == "chan": return "\tis a channel (" + tn(t) + ")"
+  if k == "shared": return "\tis a Shared value (" + tn(t) + ")"
+  if k == "iface": return "\tis an interface value (" + tn(t) + ")"
+  if k == "cap": return "\tis a capability (" + tn(t) + ")"
+  if k == "ext": return "\tis a " + tn(t) + " (a connection or handle)"
+  return "\tis a " + tn(t)
+
+# eq_bad's answer for type t as words: "Doc.handler is a function value (fn(Int))".
+fn bad_text(t: Str, bad: Str) -> Str:
+  let tab = find_byte(bad, '\t', 0)
+  return tn(t) + bad[0..tab] + " " + bad[tab + 1..bad.len]
+
+# The C test that the values at pointers pa and pb (of type t) are equal; registers t's vu_eq_T.
+fn eq_expr(var g: G, t: Str, pa: Str, pb: Str) -> Str:
+  if is_scalar(t) or t == "~set" or t == "Int32": return "(*(" + pa + ") == *(" + pb + "))"
+  if t == "Str": return "vu_str_eq(" + pa + ", " + pb + ")"
+  let u = user_eq(g, t)
+  if u != "": return "fn_" + u + "((" + ct(g, t) + " *)(" + pa + "), (" + ct(g, t) + " *)(" + pb + "))"
+  if tkind(g, t) == "enum" and enum_plain(g, t): return "((" + pa + ")->tag == (" + pb + ")->tag)"
+  if not (t in g.eq_set):
+    g.eq_set[t] = true
+    g.eq_types.push(t + "")
+  return "vu_eq_" + mg(g, t) + "(" + pa + ", " + pb + ")"
+
+# a == b (or !=) when a's type is compared by what it holds; CT("", "") when it isn't (numbers, Str,
+# Bool, plain enums: their own tests).
+fn struct_eq(var g: G, e: Node) -> CT:
+  # ([] == xs: an empty literal typed by the other side)
+  var lt = ""
+  var rt = ""
+  if not empty_lit(e.kids[0]): lt = probe_type(&g, e.kids[0])
+  if not empty_lit(e.kids[1]): rt = probe_type(&g, e.kids[1])
+  if lt == "": lt = rt + ""
+  let k = tkind(g, lt)
+  if k != "list" and k != "map" and k != "opt" and k != "struct" and k != "enum": return CT("", "")
+  if k == "enum" and enum_plain(g, lt) and user_eq(g, lt) == "": return CT("", "")
+  let op = e.op
+  if user_eq(g, lt) != "":
+    # the type's own fn ==, called as any operator is (!= is its opposite)
+    var c = copy_node(e)
+    c.op = "=="
+    let call = op_call(&g, c, user_eq(g, lt))
+    let r = g_call(&g, call, "")
+    if op == "!=": return CT("(!" + r.code + ")", "Bool")
+    return CT(r.code, r.ty)
+  var seen: {Str: Bool} = {}
+  let bad = eq_bad(g, lt, false, &seen)
+  if bad != "":
+    var hint = ""
+    if (k == "struct" and not is_tuple_name(lt)) or k == "enum": hint = ", or give " + tn(lt) + " its own fn ==(a: " + tn(lt) + ", b: " + tn(lt) + ") -> Bool"
+    err(g, e.line, "can't compare " + tn(lt) + " values with '" + op + "': " + bad_text(lt, bad) + ", which can't be compared; compare the parts you mean" + hint)
+  if rt != "" and rt != lt: err(g, e.line, "can't compare " + tn(lt) + " with " + tn(rt) + " using '" + op + "'")
+  let ab = bw_begin(&g, e.kids[0], lt)
+  let bb = bw_begin(&g, e.kids[1], lt)
+  if bb.ty != ab.ty: err(g, e.line, "can't compare " + tn(ab.ty) + " with " + tn(bb.ty) + " using '" + op + "'")
+  var pre = ""
+  var pa = "&(" + ab.code + ")"
+  var pb = "&(" + bb.code + ")"
+  # (a plain value that isn't a place, as a struct built in the expression: into a variable first)
+  if not ab.p.ok and ab.mode == 2:
+    let tv = tmp(&g)
+    pre += ct(g, lt) + " " + tv + " = " + ab.code + "; "
+    pa = "&" + tv
+  if not bb.p.ok and bb.mode == 2:
+    let tv = tmp(&g)
+    pre += ct(g, lt) + " " + tv + " = " + bb.code + "; "
+    pb = "&" + tv
+  var test = eq_expr(&g, lt, pa, pb)
+  if op == "!=": test = "!" + test
+  let rv = tmp(&g)
+  let code = "({{ " + pre + "bool " + rv + " = " + test + "; " + rv + "; }})"
+  let inner = bw_end(&g, e.kids[1], bb, code, "Bool")
+  return bw_end(&g, e.kids[0], ab, inner.code, "Bool")
+
+# The C loop over the live entries of the map *pv of type t: body with @K the key's pointer and @V the
+# value's.
+fn map_entries(g: G, t: Str, pv: Str, body: Str) -> Str:
+  let m = mg(g, t)
+  if map_key(t) == "Str":
+    return "for (int64_t i = 0; i < " + pv + "->nents; i++) {{ const ME_" + m + " *en = vu_ment_" + m + "(" + pv + ", i); if (!en) continue; " + body.replace("@K", "&en->key").replace("@V", "&en->val") + " }}"
+  let kc = ct(g, map_key(t))
+  return "for (int64_t i = 0; i < " + pv + "->nents; i++) {{ " + kc + " kv; const " + ct(g, map_val(t)) + " *vp = vu_mentkv_" + m + "(" + pv + ", i, &kv); if (!vp) continue; " + body.replace("@K", "&kv").replace("@V", "vp") + " }}"
+
+# vu_eq_T for every type == compares by what it holds (more are added as their fields need them).
+fn eq_code(var g: G) -> [Str]:
+  var protos: [Str] = []
+  var defs: [Str] = []
+  var i = 0
+  while i < g.eq_types.len:
+    let t = g.eq_types[i] + ""
+    i += 1
+    let m = mg(g, t)
+    let c = ct(g, t)
+    let k = tkind(g, t)
+    let head = "static bool vu_eq_" + m + "(const " + c + " *a, const " + c + " *b)"
+    protos.push(head + ";")
+    var body = ""
+    if k == "list":
+      let et = inner_of(t)
+      body = "if (a->len != b->len) return false; for (int64_t i = 0; i < a->len; i++) if (!" + eq_expr(&g, et, "&a->data[i]", "&b->data[i]") + ") return false; return true;"
+    elif is_set(t):
+      body = "if (a->live != b->live) return false; " + map_entries(g, t, "a", "if (!vu_mhas_" + m + "(b, @K)) return false;") + " return true;"
+    elif k == "map":
+      let vt = map_val(t)
+      let ve = eq_expr(&g, vt, "@V", "w")
+      body = "if (a->live != b->live) return false; " + map_entries(g, t, "a", "const " + ct(g, vt) + " *w = vu_mfindv_" + m + "(b, @K); if (!w || !" + ve + ") return false;") + " return true;"
+    elif k == "opt" and opt_inline(g, t):
+      body = "if (a->has != b->has) return false; return !a->has || " + eq_expr(&g, inner_of(t), "&a->v", "&b->v") + ";"
+    elif k == "opt":
+      body = "if (!*a || !*b) return *a == *b; return " + eq_expr(&g, inner_of(t), "*a", "*b") + ";"
+    elif k == "struct":
+      var tests: [Str] = []
+      let fs = copy_flds(g.structs[t].fields)
+      for f in fs: tests.push(eq_expr(&g, f.ty, "&a->" + cf(f.name), "&b->" + cf(f.name)))
+      if tests.len == 0: tests.push("true")
+      body = "(void)a; (void)b; return " + join(tests, " && ") + ";"
+    else:
+      var cases: [Str] = []
+      let nv = g.enums[t].variants.len
+      for vk in 0..nv:
+        let fs = copy_flds(g.enums[t].variants[vk].fields)
+        if fs.len == 0: continue
+        var tests: [Str] = []
+        let pa = payload(g, t, vk, "a")
+        let pb = payload(g, t, vk, "b")
+        for f in fs: tests.push(eq_expr(&g, f.ty, "&" + pa + cf(f.name), "&" + pb + cf(f.name)))
+        cases.push("case {vk}: return " + join(tests, " && ") + ";")
+      body = "if (a->tag != b->tag) return false; switch (a->tag) {{ " + join(cases, " ") + " default: return true; }}"
+    defs.push(head + " {{ " + body + " }}")
+  for d in defs: protos.push(d)
+  return protos
+
+# copy(x): a deep copy of x, which is only read. Values that are copied by assignment anyway (numbers,
+# plain structs and enums) are the value itself; a Str shares the bytes of a literal and copies the
+# rest; everything else gets one C function per type, vu_cp_T (cp_code), as == does. A user function
+# named copy is called instead (the built-in is only what copy means when nothing else is).
+fn b_copy(var g: G, e: Node) -> CT:
+  if any_named(e): err(g, e.line, "copy() doesn't take named arguments")
+  nargs(g, e, 1, "copy")
+  let a = e.kids[1].kids[0]
+  if empty_lit(a): err(g, e.line, "copy() of an empty literal: write the literal itself")
+  let t = probe_type(&g, a)
+  var seen: {Str: Bool} = {}
+  let bad = eq_bad(g, t, true, &seen)
+  if bad.startswith("\tis "): err(g, e.line, "can't copy " + bad[4..bad.len])
+  if bad != "": err(g, e.line, "can't copy " + tn(t) + " values: " + bad_text(t, bad) + ", which can't be copied; copy the parts you mean")
+  if is_copy(g, t): return value(&g, a, t)
+  let b = bw_begin(&g, a, t)
+  # (a value made here, as a call's result, is already a copy no one else has)
+  if b.mode == 3: return CT(b.gcode, b.ty)
+  var pa = "&(" + b.code + ")"
+  var pre = ""
+  if not b.p.ok:
+    let tv = tmp(&g)
+    pre = ct(g, t) + " " + tv + " = " + b.code + "; "
+    pa = "&" + tv
+  let rv = tmp(&g)
+  let code = "({{ " + pre + ct(g, t) + " " + rv + " = " + cp_expr(&g, t, pa) + "; " + rv + "; }})"
+  return bw_end(&g, a, b, code, t)
+
+# The C expression for a fresh copy of the value at pointer pa (of type t); registers t's vu_cp_T.
+fn cp_expr(var g: G, t: Str, pa: Str) -> Str:
+  if is_copy(g, t): return "(*(" + pa + "))"
+  if t == "Str": return "vu_str_copy(" + pa + ")"
+  if not (t in g.cp_set):
+    g.cp_set[t] = true
+    g.cp_types.push(t + "")
+  return "vu_cp_" + mg(g, t) + "(" + pa + ")"
+
+# vu_cp_T for every type copy(x) copies (more are added as their parts need them).
+fn cp_code(var g: G) -> [Str]:
+  var protos: [Str] = []
+  var defs: [Str] = []
+  var i = 0
+  while i < g.cp_types.len:
+    let t = g.cp_types[i] + ""
+    i += 1
+    let m = mg(g, t)
+    let c = ct(g, t)
+    let k = tkind(g, t)
+    let head = "static " + c + " vu_cp_" + m + "(const " + c + " *a)"
+    protos.push(head + ";")
+    var body = ""
+    if k == "list":
+      let et = inner_of(t)
+      if is_copy(g, et): body = "return vu_sub_" + m + "(a, 0, a->len, 0);"
+      else:
+        let ec = ct(g, et)
+        body = c + " r = {{0}}; if (a->len > 0) {{ r.data = (" + ec + " *)vu_lalloc((size_t)a->len * sizeof(" + ec + ")); r.cap = a->len; for (int64_t i = 0; i < a->len; i++) r.data[i] = " + cp_expr(&g, et, "&a->data[i]") + "; r.len = a->len; }} return r;"
+    elif k == "map":
+      let vt = map_val(t)
+      if map_key(t) == "Str" and is_copy(g, vt): body = c + " r = {{0}}; vu_mcopy_" + m + "(&r, a); return r;"
+      else:
+        let ve = cp_expr(&g, vt, "@V")
+        body = c + " r = {{0}}; " + map_entries(g, t, "a", "vu_mset_" + m + "(&r, @K, " + ve + ", 0);") + " return r;"
+    elif k == "opt" and opt_inline(g, t):
+      body = c + " r = *a; if (a->has) r.v = " + cp_expr(&g, inner_of(t), "&a->v") + "; return r;"
+    elif k == "opt":
+      body = "if (!*a) return NULL; return vu_box_" + box_name(g, inner_of(t)) + "(" + cp_expr(&g, inner_of(t), "*a") + ");"
+    elif k == "struct":
+      var sets: [Str] = []
+      let fs = copy_flds(g.structs[t].fields)
+      for f in fs:
+        if not is_copy(g, f.ty): sets.push("r." + cf(f.name) + " = " + cp_expr(&g, f.ty, "&a->" + cf(f.name)) + ";")
+      body = c + " r = *a; " + join(sets, " ") + " return r;"
+    else:
+      var cases: [Str] = []
+      let nv = g.enums[t].variants.len
+      for vk in 0..nv:
+        let fs = copy_flds(g.enums[t].variants[vk].fields)
+        if fs.len == 0: continue
+        var sets: [Str] = []
+        if boxed_key(t, vk) in g.boxed:
+          for f in fs:
+            if not is_copy(g, f.ty): sets.push("x." + cf(f.name) + " = " + cp_expr(&g, f.ty, "&a->u.b{vk}->" + cf(f.name)) + ";")
+          cases.push("case {vk}: if (a->u.b{vk}) {{ T_{vk}_" + t + " x = *a->u.b{vk}; " + join(sets, " ") + " r.u.b{vk} = vu_box_{vk}_" + t + "(x); }} break;")
+        else:
+          for f in fs:
+            if not is_copy(g, f.ty): sets.push("r.u.v{vk}." + cf(f.name) + " = " + cp_expr(&g, f.ty, "&a->u.v{vk}." + cf(f.name)) + ";")
+          if sets.len > 0: cases.push("case {vk}: " + join(sets, " ") + " break;")
+      body = c + " r = *a; switch (a->tag) {{ " + join(cases, " ") + " default: break; }} return r;"
+    defs.push(head + " {{ " + body + " }}")
+  for d in defs: protos.push(d)
+  return protos
 
 # ============================================================================ generic calls
 

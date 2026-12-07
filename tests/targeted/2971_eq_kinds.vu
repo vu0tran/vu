@@ -1,0 +1,69 @@
+# attack: == and != on structs (Float fields: NaN unequal, -0.0 equal to 0.0), Int32 fields, lists, nested lists, maps in any order, sets, recursive optional trees, enums with payloads and plain variants, a type's own fn == (used for a field too), optionals, an empty literal on either side, tuples
+# expect: output true true false true true false true true false true true true true false true false true false true false true true true false true true true true true true false
+type P:
+  x, y: Float
+
+type Item:
+  name: Str
+  tags: [Str]
+  at: P?
+  n: Int32
+
+type Tree:
+  v: Int
+  left: Tree?
+  right: Tree?
+
+type Shape:
+  Dot
+  Circle(r: Float)
+  Poly(pts: [P], name: Str)
+
+type Money:
+  cents: Int
+  note: Str
+
+fn ==(a: Money, b: Money) -> Bool:
+  return a.cents == b.cents
+
+type Wallet:
+  m: Money
+  owner: Str
+
+fn leaf(v: Int) -> Tree:
+  return Tree(v, nil, nil)
+
+fn main():
+  var r = ""
+  r += "{P(1, 2) == P(1, 2)} {P(1, 2) != P(1, 3)}"
+  let nan = 0.0 / 0.0
+  r += " {P(nan, 1) == P(nan, 1)} {P(0.0, 1) == P(-0.0, 1)}"
+  let a = Item("a", ["x", "y"], P(1, 1), 5)
+  let b = Item("a", ["x", "y"], P(1, 1), 5)
+  let c = Item("a", ["x"], nil, 5)
+  r += " {a == b} {a == c} {a != c}"
+  r += " {[1, 2, 3] == [1, 2, 3]} {[1, 2] == [1, 2, 3]} {[[1], [2]] == [[1], [2]]}"
+  let m1 = {"a": [1], "b": [2]}
+  let m2 = {"b": [2], "a": [1]}
+  r += " {m1 == m2} {m1 != {"a": [1]}}"
+  r += " {({1, 2, 3}) == {3, 2, 1}} {({1, 2}) == {1, 3}}"
+  let t1 = Tree(1, leaf(2), Tree(3, leaf(4), nil))
+  let t2 = Tree(1, leaf(2), Tree(3, leaf(4), nil))
+  let t3 = Tree(1, leaf(2), Tree(3, nil, leaf(4)))
+  r += " {t1 == t2} {t1 == t3}"
+  let s1 = Poly([P(0, 0), P(1, 1)], "sq")
+  let s2 = Poly([P(0, 0), P(1, 1)], "sq")
+  r += " {s1 == s2} {Circle(1) == Circle(2)} {Dot == Dot} {Dot == Circle(0)}"
+  r += " {Money(5, "a") == Money(5, "b")} {Money(5, "a") != Money(6, "a")}"
+  r += " {Wallet(Money(5, "a"), "z") == Wallet(Money(5, "b"), "z")}"
+  let o1: [Int]? = [1]
+  let o2: [Int]? = nil
+  r += " {o1 == o2} {o2 == o2}"
+  let i1: Int? = 3
+  let i2: Int? = 3
+  r += " {i1 == i2}"
+  let e: [Int] = []
+  r += " {e == []} {[] == e} {e != [1]}"
+  let tu = (1, "a")
+  r += " {tu == (1, "a")} {tu == (2, "a")}"
+  print(r)

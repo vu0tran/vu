@@ -1,0 +1,19 @@
+# attack: a list of interface values inside a struct can't be copied
+# expect: reject W.shapes holds an interface value (Shape), which can't be copied
+interface Shape:
+  fn area(s: Self) -> Int
+
+type Sq:
+  s: Int
+
+impl Shape for Sq:
+  fn area(s: Sq) -> Int:
+    return s.s
+
+type W:
+  shapes: [Shape]
+
+fn main():
+  let w = W([Sq(1)])
+  let v = copy(w)
+  print("{v.shapes.len}")

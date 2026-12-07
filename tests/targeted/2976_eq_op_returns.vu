@@ -1,0 +1,10 @@
+# attack: fn == returning an Int is refused
+# expect: reject fn == compares two values of one type and gives a Bool
+type V:
+  x: Int
+
+fn ==(a: V, b: V) -> Int:
+  return a.x - b.x
+
+fn main():
+  print("{V(1) == V(1)}")

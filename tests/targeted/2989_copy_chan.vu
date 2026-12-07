@@ -1,0 +1,6 @@
+# attack: a channel can't be copied
+# expect: reject can't copy a channel (Chan[Int])
+fn main():
+  let c: Chan[Int] = chan(1)
+  let d = copy(c)
+  d.send(1)

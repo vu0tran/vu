@@ -1,0 +1,8 @@
+# attack: a tuple holding a set is named as written in messages (Set[Str], not its C name)
+# expect: reject temporary (Set[Str], [Int]); store it in a variable first
+fn g() -> (Set[Str], [Int]):
+  let s: Set[Str] = {"a"}
+  return (s, [2])
+
+fn main():
+  print("{g().1.len}")

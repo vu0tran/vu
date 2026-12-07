@@ -1,0 +1,8 @@
+# attack: a generic user function named copy wins over the built-in
+# expect: output 2
+fn copy[T](x: T) -> [T]:
+  return [x, x]
+
+fn main():
+  let a = copy(3)
+  print("{a.len}")

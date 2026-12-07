@@ -1,0 +1,95 @@
+# attack: copy(x) against Python's deepcopy: 1,000 plain structs copied and changed, maps and Int-key maps with removed entries (the copy keeps the order of what's left), a Str-key map copied then given back a removed key, a set, enums with plain, owned and plain-struct variants, a struct with [Bool] and [struct] fields, a copy of a view (no freeze), copies in a comprehension, a Str literal
+# expect: output 499500 500500 | k1=1,k2=2,k4=4,k5=5,k7=7,k8=8,k10=10,k11=11,k13=13,k14=14,k16=16,k17=17,k19=19, | 10 11 7:1,21:3,35:5,49:7,63:9,77:11,91:13,105:15,119:17,133:19,1000:1, | s00,s11,s22,s33,s55,s66,s77,s88,s99,s440, | 5,9,3,1, | q hi:2 m4 q hi:2 m4 x:0  | true false 1 9 n n! | 1 2 | 2 2 2 | lit
+type Pt:
+  x: Int
+  y: Float
+
+type Rec:
+  flags: [Bool]
+  pts: [Pt]
+  note: Str
+
+type Ev:
+  Quit
+  Say(text: Str, to: [Str])
+  Move(p: Pt)
+
+fn evs(e: Ev) -> Str:
+  match e:
+    Quit: return "q"
+    Say(text, to): return text + ":" + "{to.len}"
+    Move(p): return "m{p.x}"
+
+fn main():
+  var out: [Str] = []
+  # a list of plain structs (a SoA candidate), copied and changed
+  var ps: [Pt] = []
+  for i in 0..1000: ps.push(Pt(i, float(i) / 2.0))
+  var pc = copy(ps)
+  for i in 0..pc.len: pc[i].x += 1
+  var s1 = 0
+  var s2 = 0
+  for p in ps: s1 += p.x
+  for p in pc: s2 += p.x
+  out.push("{s1} {s2}")
+  # maps with holes: copies keep the order of what's left
+  var m: {Str: [Int]} = {}
+  for i in 0..20: m["k{i}"] = [i]
+  for i in 0..20:
+    if i % 3 == 0: m.remove("k{i}")
+  var mc = copy(m)
+  var ks = ""
+  for k, v in mc: ks += k + "=" + "{v[0]},"
+  out.push(ks)
+  var im: {Int: Int} = {}
+  for i in 0..20: im[i * 7] = i
+  for i in 0..10: im.remove(i * 14)
+  var ic = copy(im)
+  ic[1000] = 1
+  var ik = ""
+  for k, v in ic: ik += "{k}:{v},"
+  out.push("{im.len} {ic.len} " + ik)
+  var sm: {Str: Int} = {}
+  for i in 0..10: sm["s{i}"] = i
+  sm.remove("s4")
+  var smc = copy(sm)
+  smc["s4"] = 40
+  var sk = ""
+  for k, v in smc: sk += k + "{v},"
+  out.push(sk)
+  var st: Set[Int] = {5, 1, 9, 3}
+  st.remove(1)
+  var stc = copy(st)
+  stc.add(1)
+  var so = ""
+  for x in stc: so += "{x},"
+  out.push(so)
+  # enums: plain, inline with owned fields, copy-only
+  var es = [Quit, Say("hi", ["a", "b"]), Move(Pt(4, 0.5))]
+  var ec = copy(es)
+  ec.push(Say("x", []))
+  var eo = ""
+  for e in es: eo += evs(e) + " "
+  for e in ec: eo += evs(e) + " "
+  out.push(eo)
+  # struct with a [Bool] field and a list of structs
+  var r = Rec([true, false], [Pt(1, 1.0)], "n")
+  var rc = copy(r)
+  rc.flags[0] = false
+  rc.pts[0].x = 9
+  rc.note += "!"
+  out.push("{r.flags[0]} {rc.flags[0]} {r.pts[0].x} {rc.pts[0].x} {r.note} {rc.note}")
+  # a view: copy doesn't freeze what it copies from
+  var holder = [["a"], ["b"]]
+  let first = holder[0]
+  var fc = copy(first)
+  fc.push("c")
+  out.push("{first.len} {fc.len}")
+  # copies in a comprehension, and of a moved-later value
+  let grid = [[1, 2], [3]]
+  let cs = [copy(row) for row in grid]
+  let taken = grid
+  out.push("{cs.len} {taken.len} {cs[0][1]}")
+  let lit = copy("lit")
+  out.push(lit)
+  print(" | ".join(out))

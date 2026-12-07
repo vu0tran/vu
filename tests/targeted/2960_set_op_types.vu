@@ -1,0 +1,7 @@
+# attack: | on sets of different element types
+# expect: reject '|' combines two sets of the same type; this is Set[Int] | Set[Byte]
+fn main():
+  let a = {1, 2}
+  let b: Set[Byte] = {1}
+  let c = a | b
+  print("{c.len}")

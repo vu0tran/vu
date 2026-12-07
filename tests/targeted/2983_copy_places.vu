@@ -1,0 +1,61 @@
+# attack: copy of a field, a view, a map element, a [Bool] list, a loop variable, a tuple, inside a generic function (Int, [Str], a generic struct), a generic struct of a map of structs, an optional list, three-deep lists; a module (std json) with its own copy function keeps calling it while main gets the built-in
+# expect: output 1 2 2 | 1 2 | true false 100 101 true | 1 2 1 | 1 2 | 3 2 | 2 | 0 1 | {"a":[1,2]} [1,2] | 1 | aab
+import json
+
+type Doc:
+  name: Str
+  tags: [Str]
+
+type Box[T]:
+  v: T
+
+fn dup[T](x: T) -> T:
+  return copy(x)
+
+fn main():
+  var out: [Str] = []
+  var d = Doc("d", ["a"])
+  var t = copy(d.tags)
+  t.push("b")
+  let v = d.tags
+  var w = copy(v)
+  w.push("c")
+  out.push("{d.tags.len} {t.len} {w.len}")
+  var m: {Str: [Int]} = {"k": [1]}
+  var e = copy(m["k"])
+  e.push(2)
+  out.push("{m["k"].len} {e.len}")
+  var bs: [Bool] = []
+  for i in 0..100: bs.push(i % 3 == 0)
+  var bc = copy(bs)
+  bc[0] = false
+  bc.push(true)
+  out.push("{bs[0]} {bc[0]} {bs.len} {bc.len} {bs == bs}")
+  var ls = [Doc("x", ["1"]), Doc("y", [])]
+  var acc: [Doc] = []
+  for x in ls:
+    var c = copy(x)
+    c.tags.push("z")
+    acc.push(c)
+  out.push("{ls[0].tags.len} {acc[0].tags.len} {acc[1].tags.len}")
+  var tp = (1, ["q"])
+  var tc = copy(tp)
+  tc.1.push("r")
+  out.push("{tp.1.len} {tc.1.len}")
+  out.push("{dup(3)} {dup(["a", "b"]).len}")
+  let db = dup(Box([1, 2]))
+  out.push("{db.v.len}")
+  var bx = Box({"a": [Doc("n", [])]})
+  var bq = copy(bx)
+  bq.v["a"][0].tags.push("t")
+  out.push("{bx.v["a"][0].tags.len} {bq.v["a"][0].tags.len}")
+  let j = json.parse("{{\"a\": [1, 2]}}") else json.Null
+  out.push(json.stringify(json.copy(j)) + " " + json.stringify(json.at(j, "a") else json.Null))
+  var o: [Int]? = [1]
+  var oc = copy(o)
+  if x = oc: out.push("{x.len}")
+  var nested: [[[Str]]] = [[["a"]]]
+  var nc = copy(nested)
+  nc[0][0][0] += "b"
+  out.push(nested[0][0][0] + nc[0][0][0])
+  print(" | ".join(out))

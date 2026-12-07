@@ -49,6 +49,7 @@ fn main():
 | `[T]` | growable list: `xs.len`, `xs.push(v)`, `xs.pop()` (removes and returns the last element; stops the program if empty), `xs.truncate(n)` (keeps the first n), `xs.copy_within(to, from, n)` (as memmove; plain values only), `xs[i]` (bounds-checked), `xs[a..b]` (a slice, below), `xs.reserve(n)` |
 | `T?` | optional: either a `T` or `nil` (`Int?`, `Str?`, `[T]?`, a struct or enum...; not a capability or another optional). Recursive types must use it (or a list or map). Read it with `if x = opt:`, `opt else default` (see Errors) or `opt?.field` (Control flow). |
 | `{K: V}` | map from Int, Byte, Bool or Str keys to any value (see Maps) |
+| `Set[T]` | set of Int, Byte, Bool or Str elements (see Sets) |
 | `(A, B)` | tuple: two to 16 values, elements `t.0`, `t.1`... (see Tuples, below) |
 | `type Name:` | a struct, fields listed below it (`x, y: Float` declares two fields) |
 | `type Name:` with variants | an enum (see Enums) |
@@ -193,7 +194,7 @@ frees as one, and `t.0` follows the rules of a field (`let v = t.0` of a list is
 can't be used after), without copying them; when the tuple isn't the function's to move (a parameter,
 a field: `let (xs, n) = h.pair`), each name is a `let` of its element instead: a view or a copy. A
 tuple's element types come from its values, or from the type expected where it goes (`f() else (nil,
-"")`). Tuples have no `==` and can't be put in a string, as structs can't; JSON writes one as an
+"")`). Tuples compare with `==` element by element and, like structs, can't be put in a string; JSON writes one as an
 array (`[1,"a"]`) and reads exactly as many elements back. Not yet: nested patterns (`let ((a, b), c)`),
 `for (k, v) in ...`, and assigning to `(a, b)` (use `swap(&a, &b)`).
 
@@ -578,13 +579,39 @@ vel += gravity * dt
   three functions; each pair of types has at most one. A number literal operand is a Float when
   only a Float parameter fits (`v * 2`, `2 * v`).
 - At least one operand must be a struct or enum: the operators on numbers and Str can't be
-  redefined. `==`, `<` and the rest aren't operators that can be defined.
+  redefined. `fn ==(a: T, b: T) -> Bool` gives a type its own equality (below); `<` and the rest
+  aren't operators that can be defined.
 - An operator's parameters are borrowed (never `var` or `own`), it returns a value, and it can't
   fail or have type parameters. It's found by its types in any module the program loads, without importing it by name.
 - `xs[i] += v` on a struct reads the place, then assigns it, so the place can't call a function
   (`xs[next()] += v` is an error: put the index in a variable).
 - It's an ordinary call: same code as writing `add(a, b)`, and the same rules for moving and
   borrowing.
+
+**`==` and `!=` compare what values hold**, for lists, maps, sets, optionals, structs, tuples and
+enums at any depth (and `x in xs` uses the same test on a list of them):
+
+```
+P(1, 2) == P(1, 2)                         # true: field by field
+[[1], [2]] == [[1], [2]]                   # element by element, lengths first
+{"a": 1, "b": 2} == {"b": 2, "a": 1}       # true: maps and sets in any order, as in Python
+Add(Num(1), nil) != Num(1)                 # enums: the variant, then its fields
+tree_a == tree_b                           # recursive types too
+
+type Money:
+  cents: Int
+  note: Str
+
+fn ==(a: Money, b: Money) -> Bool: return a.cents == b.cents   # Money's own ==, used everywhere
+```
+
+- A Float compares as Float `==` does: a NaN anywhere makes two values unequal, `-0.0` equals
+  `0.0`. Both sides must have the same type (`Int?` with `Int` is an error: unwrap it first).
+- A type with its own `fn ==` is compared with it wherever it is: directly, as a field, an element or
+  a map value, and `!=` is its opposite. `fn ==` takes two values of one type and returns a Bool.
+- A value that holds a function, channel, interface value, capability, connection or `Shared` value
+  can't be compared; the error names the field (`Btn.on is a function value (fn(Int) -> Int)`).
+- Operands are only read, never moved. No `<` on these types: `sort(key:)` says the order.
 
 ## Errors
 
@@ -758,6 +785,30 @@ let squares = {1: 1, 2: 4, 3: 9}
 - In a `par` loop a map from outside is read-only; a list of maps can be split between
   iterations like any list (`rows[i][k] = v`).
 
+## Sets
+
+```
+var seen: Set[Str] = {}              # empty: typed by where it goes, as {} for maps
+let vowels = {'a', 'e', 'i'}         # a set literal: braces without ':'
+if seen.add(w): print("new " + w)    # .add(x) is true when x wasn't there yet
+seen.remove(w)                       # true when it was
+if c in vowels: ...
+print("{seen.len}")
+for w in seen: print(w)              # insertion order, as maps
+let evens = {x for x in xs if x % 2 == 0}   # a set comprehension
+let both = a & b                     # intersection; a | b union; a - b difference; a ^ b in one only
+seen |= more                         # in place: s |= t, s -= t (and s &= t, s ^= t)
+```
+
+- Elements are Int, Byte, Bool or Str (map keys' types). A set is kept as a map with no values (the
+  same table, hashing, flood protection and dense-key array), so it moves, borrows, copies its Str
+  elements in (or moves a variable's last use) and is read-only in `par` loops exactly as a map is.
+- `a | b` and the other operators make a new set: a's elements in a's order, then b's.
+- JSON: a list of the elements in order; read back from a list, an element listed twice is kept once.
+- `x in {1, 2, 3}` makes no set: it's tested as `x in [1, 2, 3]` is, in place. Inside a string's `{...}`, put a set literal in parentheses
+  (`"{({1, 2}).len}"`), since `{{` is a literal brace. A program's own type named `Set` (or generic
+  `Set[T]`) is used instead of the built-in one.
+
 ## Memory model (why there are no memory bugs)
 
 Every value has exactly one owner and is freed automatically when its owner goes out of
@@ -766,7 +817,8 @@ to annotate. The compiler enforces five rules:
 
 1. **Moves.** Assigning a list, an optional, or a struct containing them moves it. Using a
    variable after it was moved is a compile error, including on only some paths and inside
-   loops. Plain-data structs (only Int/Float/Bool fields) are copied instead.
+   loops. Plain-data structs (only Int/Float/Bool fields) are copied instead. To keep using a
+   value and also have one you own, make a deep copy: `var mine = copy(doc)` (Built-ins).
 2. **Borrows can't escape.** A function can read or modify what it's given but can't keep
    it, return it, or move out of it. References can't be stored, so they can't dangle.
 3. **Exclusive mutation.** A value passed as `&x` can't also be passed in another argument
@@ -1807,6 +1859,26 @@ returns all command-line arguments as a `[Str]` (index 0 is the program).
 `swap(&a, &b)` exchanges two values of the same type. Also: `panic("...")`, `sqrt`, `fma`, `abs`,
 `min`, `max` (of two or more numbers, or of a list), `float`, `int`, `byte`, `str`, `bytes`.
 A NaN always prints as `nan`, as in Python.
+
+`copy(x)` is a deep copy of any value: lists, maps, sets, optionals, structs, tuples and enums are
+copied all the way down, so changing the copy never changes `x` (Python's `copy.deepcopy`). `x` is
+only read, never moved or frozen, so `xs.push(copy(xs[0]))` and `d.kids.push(copy(d))` work.
+
+```
+var plan = copy(base)                   # base unchanged by what follows
+plan.steps.push("deploy")
+let snapshot = copy(state.items)        # a field, an element, a view: any value
+```
+
+Values that hold something that can't be copied are rejected, naming the path to it as `==` does:
+a function value, a channel, an interface value, a `Shared` value, a capability or a C handle
+(`can't copy Job values: Job.done is a function value (fn(Int)), which can't be copied`). Plain
+values (numbers, plain-data structs) are the value itself, and a call's result is used as it is
+(nobody else has it). Each type copied gets one C function, so recursive types work (a linked list
+of 3,000,000 nodes copies; one of 30,000,000 stops with "stack overflow"), and the copy costs no
+more than the loop you'd write: 15% fewer instructions than copying 2,000 structs of a Str and a
+`[Int]` by hand. A function of your own named `copy` (or a module's) is called instead of the
+built-in, so `copy` isn't reserved.
 
 A Float has the C math library's functions as methods: `x.sin()`, `cos`, `tan`, `asin`, `acos`,
 `atan`, `sinh`, `cosh`, `tanh`, `exp`, `expm1`, `log` (natural), `log1p`, `log2`, `log10`,

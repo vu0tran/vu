@@ -129,6 +129,7 @@ fn demangle(m: Str) -> Str:
       for q in 1..j: n = n * 10 + int(m[q]) - 48
       let mid = min(j + 1 + n, m.len)
       let a = demangle(m[j + 1..mid])
+      if a != "" and n > 0 and m[mid..m.len] == "Set": return "Set[" + a + "]"
       let b = demangle(m[mid..m.len])
       if a != "" and b != "" and n > 0: return "{{" + a + ": " + b + "}}"
   if m.startswith("FP") or m.startswith("FE"):
@@ -402,6 +403,7 @@ fn op_sym(word: Str) -> Str:
   if word == "sub" or word == "neg": return "-"
   if word == "mul": return "*"
   if word == "div": return "/"
+  if word == "eq": return "=="
   return "%"
 
 # where "__op__" starts in an operator function's name, or -1
@@ -1188,6 +1190,10 @@ fn parse_fn(var p: Parser) -> Node:
   if at(p, "op") and op_word(p.toks[p.i].v) != "":
     # fn +(a: V, b: V) -> V: an operator for a type; its name is made here (users can't write '__')
     f.name = "__op__" + op_word(take_v(&p)) + "_{f.id}"
+  elif at_op(p, "=="):
+    # fn ==(a: V, b: V) -> Bool: a type's own equality, used instead of comparing field by field
+    skip(&p)
+    f.name = "__op__eq_{f.id}"
   else: f.name = expect_v(&p, "name", "", "")
   var bounds: [Str] = []
   f.names = parse_type_params_b(&p, &bounds)
@@ -3305,7 +3311,10 @@ fn parse_for(var p: Parser) -> Node:
 fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool) -> Node:
   var c = new_node(&p, "compr", line)
   c.name = "$c{c.id}"
+  # ({x for x in xs}: a set, is_map with no value)
+  let is_set = is_map and v.k == ""
   if is_map: c.op = "map"
+  if is_set: c.op = "set"
   var heads: [Node] = []
   while at_kw(p, "for") or (heads.len > 0 and at_kw(p, "if")):
     let ft = advance(&p)
@@ -3341,10 +3350,11 @@ fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool)
       n.name2 = name2
       n.kids.push(a)
       heads.push(n)
-  if is_map: expect(&p, "op", "}}", "'}}' to end the map comprehension")
+  if is_set: expect(&p, "op", "}}", "'}}' to end the set comprehension")
+  elif is_map: expect(&p, "op", "}}", "'}}' to end the map comprehension")
   else: expect(&p, "op", "]", "']' to end the list comprehension")
   var st = blank_node()
-  if is_map:
+  if is_map and not is_set:
     st = new_node(&p, "assign", line)
     st.op = "="
     var ix = new_node(&p, "index", line)
@@ -3359,6 +3369,7 @@ fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool)
     var call = new_node(&p, "call", line)
     var f = new_node(&p, "field", line)
     f.name = "push"
+    if is_set: f.name = "add"
     var hn = new_node(&p, "name", line)
     hn.name = c.name + ""
     f.kids.push(hn)
@@ -3379,7 +3390,8 @@ fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool)
   var lt = new_node(&p, "let", line)
   lt.name = c.name + ""
   lt.flag = true
-  if is_map: lt.kids.push(new_node(&p, "map", line))
+  if is_set: lt.kids.push(new_node(&p, "setlit", line))
+  elif is_map: lt.kids.push(new_node(&p, "map", line))
   else: lt.kids.push(new_node(&p, "list", line))
   c.kids.push(lt)
   if p.plain: c.kids.push(st)
@@ -3850,7 +3862,13 @@ fn parse_primary(var p: Parser) -> Node:
     var n = new_node(&p, "map", t.line)
     while not at_op(p, "}}"):
       var pair = new_node(&p, "pair", cur_line(p))
-      let k = parse_expr(&p)
+      var k = parse_expr(&p)
+      if n.kids.len == 0 and not at_op(p, ":"):
+        # {a, b, c}: a set literal (braces without colons); {x for x in xs}: a set comprehension
+        parse_handled(&p, &k)
+        if at_kw(p, "for"): return parse_compr(&p, t.line, k, blank_node(), true)
+        return parse_setlit(&p, t.line, k)
+      if not at_op(p, ":"): report(p.ctx, cur_line(p), "this map literal has an element without a ':'; every element of a map literal is k: v (a set literal {{a, b}} has none)")
       expect(&p, "op", ":", "")
       var v = parse_expr(&p)
       parse_handled(&p, &v)
@@ -3863,6 +3881,19 @@ fn parse_primary(var p: Parser) -> Node:
     return n
   report(p.ctx, t.line, "expected an expression, found " + desc(t))
   return new_node(&p, "nil", t.line)
+
+# The rest of a set literal {a, b, c} after its first element.
+fn parse_setlit(var p: Parser, line: Int, own first: Node) -> Node:
+  var n = new_node(&p, "setlit", line)
+  n.kids.push(first)
+  while accept_op(&p, ","):
+    if at_op(p, "}}"): break
+    var x = parse_expr(&p)
+    parse_handled(&p, &x)
+    if at_op(p, ":"): report(p.ctx, cur_line(p), "this set literal {{a, b}} has an element with a ':'; a map literal has one in every element: {{k: v}}")
+    n.kids.push(x)
+  expect(&p, "op", "}}", "'}}' to end the set literal")
+  return n
 
 fn escape_char(c: Byte) -> Int:
   if c == 'n': return 10
@@ -4381,6 +4412,10 @@ type G:
   extern_where: {Str: Str} = {} # extern function -> its C name and line, as the par-loop check reports them
   fn_err: {Str: Str} = {} # function -> the enum it fails with (throws E); others fail with messages
   err_enums: [Str] = []
+  eq_types: [Str] = []  # types that == compares field by field (vu_eq_T), and copy() copies (vu_copy_T)
+  eq_set: {Str: Bool} = {}
+  cp_types: [Str] = []
+  cp_set: {Str: Bool} = {}
   jtypes: [Str] = []    # types that to_json / from_json need code for
   jset: {Str: Bool} = {}
   # fields the program reads (Type.field, recorded as reads are generated, and every field of a type
@@ -4585,8 +4620,14 @@ fn is_integer(t: Str) -> Bool:
 fn is_map_key(t: Str) -> Bool:
   return t == "Int" or t == "Byte" or t == "Bool" or t == "Str"
 
+# A set, Set[K], is kept as a map from K to the value type "~set" (a bool in C that's always true):
+# "{K: ~set}". So it moves, borrows, frees and hashes as a map does, and only the checker tells it apart.
+fn is_set(t: Str) -> Bool:
+  return t.len > 7 and t[0] == '{' and t.endswith(": ~set}}")
+
 fn tkind(g: G, t: Str) -> Str:
   if t == "Int": return "int"
+  if t == "~set": return "bool"
   if t == "Float": return "float"
   if t == "Bool": return "bool"
   if t == "Byte": return "byte"
@@ -4737,6 +4778,7 @@ fn tn(t: Str) -> Str:
     var es: [Str] = []
     for x in split_targs(t[find_byte(t, '[', 0) + 1..t.len - 1]): es.push(tn(x))
     return "(" + join(es, ", ") + ")"
+  if is_set(t): return "Set[" + tn(map_key(t)) + "]"
   if t[0] == '{':
     let s = map_split(t)
     return "{{" + tn(t[1..s]) + ": " + tn(t[s + 2..t.len - 1]) + "}}"
@@ -4746,7 +4788,7 @@ fn cf(name: Str) -> Str:
   return "f_" + name
 
 fn is_copy(g: G, t: Str) -> Bool:
-  if is_scalar(t) or t == "~nil": return true
+  if is_scalar(t) or t == "~nil" or t == "~set": return true
   let k = tkind(g, t)
   if k == "cap" or k == "lfn": return true
   if k == "enum": return g.enums[t].copy
@@ -4790,6 +4832,7 @@ fn mg(g: G, t: Str) -> Str:
   if t.len > 0 and t[0] == '^': return "W_" + mg(g, t[1..t.len])   # an own parameter of a function type
   if t.len > 0 and t[0] == '&': return "V_" + mg(g, t[1..t.len])   # a var parameter of a function type
   let k = tkind(g, t)
+  if t == "~set": return "Set"
   if k == "int" or k == "float" or k == "bool" or k == "byte" or k == "str": return t
   if k == "cap": return "Cap"
   if k == "ext": return "X_" + t
@@ -4915,6 +4958,13 @@ fn resolve(var g: G, t: Str, line: Int) -> Str:
   if k == "gapp":
     let br = find_byte(t, '[', 0)
     let n = t[0..br]
+    if n == "Set" and not (n in g.gtype_nodes) and not (n in g.giface_nodes):
+      # Set[K]: kept as {K: ~set} (is_set)
+      let sparts = split_targs(t[br + 1..t.len - 1])
+      if sparts.len != 1: err(g, line, "a Set has one type argument, its elements' type: Set[Str]")
+      let skey = resolve(&g, sparts[0], line)
+      if not is_map_key(skey): err(g, line, "a Set's elements can be Int, Byte, Bool or Str, not " + tn(skey))
+      return reg(&g, "{{" + skey + ": ~set}}")
     if n in g.giface_nodes:
       var iargs: [Str] = []
       for part in split_targs(t[br + 1..t.len - 1]): iargs.push(resolve(&g, part, line))
@@ -4989,7 +5039,9 @@ fn resolve(var g: G, t: Str, line: Int) -> Str:
   if k == "map":
     let key = resolve(&g, map_key(t), line)
     let val = resolve(&g, map_val(t), line)
-    if not is_map_key(key): err(g, line, "map keys can be Int, Byte, Bool or Str, not " + tn(key))
+    if not is_map_key(key):
+      if val == "~set": err(g, line, "a Set's elements can be Int, Byte, Bool or Str, not " + tn(key))
+      err(g, line, "map keys can be Int, Byte, Bool or Str, not " + tn(key))
     return reg(&g, "{{" + key + ": " + val + "}}")
   if k == "opt":
     let inner = resolve(&g, inner_of(t), line)
@@ -5318,6 +5370,9 @@ fn collect_op(var g: G, it: Node, params: [Param], ret: Str):
   var word = rest[0..find_byte(rest, '_', 0)]
   let sym = op_sym(word)
   if params.len == 1 and word == "sub": word = "neg"
+  if word == "eq" and (params.len != 2 or params[0].ty != params[1].ty or ret != "Bool"):
+    err(g, it.line, "fn == compares two values of one type and gives a Bool: fn ==(a: T, b: T) -> Bool (and != is its opposite)")
+    return
   if params.len < 1 or params.len > 2 or (params.len == 1 and word != "neg"):
     var also = ""
     if word == "sub": also = ", or one for negation (fn -(a: V))"
@@ -5875,6 +5930,8 @@ fn unify(g: G, syn: Str, actual: Str, tps: [Str], var b: {Str: Str}):
     if ak == "shared": unify(g, syn[7..syn.len - 1], inner_of(actual), tps, &b)
   elif syn.len > 0 and syn[0] == '[':
     if ak == "list": unify(g, syn[1..syn.len - 1], inner_of(actual), tps, &b)
+  elif syn.startswith("Set[") and is_set(actual):
+    unify(g, syn[4..syn.len - 1], map_key(actual), tps, &b)
   elif syn.len > 0 and syn[0] == '{':
     if ak == "map":
       unify(g, map_key(syn), map_key(actual), tps, &b)
@@ -5986,6 +6043,7 @@ fn field_type(g: G, bt: Str, name: Str, line: Int) -> Str:
   if k == "shared":
     if name == "value" or name == "unique": return inner_of(bt)
     err(g, line, "a Shared value has .value (what it holds, read-only), .unique (the same, writable while it's the only handle) and .share() (another handle to it), not ." + name)
+  if is_set(bt): err(g, line, "sets have .len, .add(x) and .remove(x), not ." + name)
   if k == "map": err(g, line, "maps have .len, .get(key, default) and .remove(key), not ." + name)
   if k == "memo": err(g, line, "a Memo has .get(key, compute), .share() and .len(), not ." + name)
   if k == "smap": err(g, line, "a SharedMap has .get(key, default), .add(key, value), .len() and .share(), not ." + name)
@@ -6428,6 +6486,7 @@ fn place_at(var g: G, e: Node) -> Place:
     pure_index(&g, e.kids[1])
     let b = place(&g, e.kids[0])
     if not b.ok or b.ty == "Str": return no_place()
+    if is_set(b.ty): err(g, e.line, "a set can't be indexed; test an element with 'x in s'")
     if tkind(g, b.ty) == "map":
       let kr = key_ref(&g, e.kids[1], map_key(b.ty), e.line)
       if kr == "": return no_place()
@@ -6498,6 +6557,12 @@ fn key_ref(var g: G, e: Node, key: Str, line: Int) -> Str:
 fn key_begin(var g: G, e: Node, key: Str) -> Bw:
   let b = bw_begin(&g, e, key)
   if b.ty != key: err(g, e.line, "this map has " + tn(key) + " keys, not " + tn(b.ty))
+  return b
+
+# key_begin for an element of a set.
+fn elem_begin(var g: G, e: Node, key: Str) -> Bw:
+  let b = bw_begin(&g, e, key)
+  if b.ty != key: err(g, e.line, "this set has " + tn(key) + " elements, not " + tn(b.ty))
   return b
 
 # The C call (up to its next argument) of map lookup f (mget, mhas, mslot...) in a map of type mt
@@ -6703,7 +6768,7 @@ fn static_type_uncached(var g: G, e: Node) -> Str:
   if k == "index":
     let bt = static_type(&g, e.kids[0])
     if bt == "Str": return "Byte"
-    if bt != "" and tkind(g, bt) == "map": return map_val(bt)
+    if bt != "" and tkind(g, bt) == "map" and not is_set(bt): return map_val(bt)
     if bt != "" and tkind(g, bt) == "list": return inner_of(bt)
     return ""
   if k == "call":
@@ -6741,7 +6806,7 @@ fn static_type_uncached(var g: G, e: Node) -> Str:
     if f.k == "field" and f.name == "remove": return "Bool"
     if f.k == "field" and f.name == "get":
       let mt = static_type(&g, f.kids[0])
-      if mt != "" and tkind(g, mt) == "map": return map_val(mt)
+      if mt != "" and tkind(g, mt) == "map" and not is_set(mt): return map_val(mt)
       return ""
   return ""
 
@@ -6791,6 +6856,7 @@ fn gen_kind(var g: G, e: Node, expect: Str) -> CT:
   if k == "slice": return g_slice(&g, e)
   if k == "list": return g_list(&g, e, expect)
   if k == "map": return g_map(&g, e, expect)
+  if k == "setlit": return g_setlit(&g, e, expect)
   if k == "try" and e.op == "?." and not throwing_call(&g, e.kids[0]):
     # (x of x?.name, probed alone, as by method_call: the optional)
     let r = gen(&g, e.kids[0], "")
@@ -7524,6 +7590,13 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
       return bw_end(&g, e.kids[oi], b, "(" + neg + "(" + b.code + ").has)", "Bool")
     return bw_end(&g, e.kids[oi], b, "(" + b.code + " " + op + " NULL)", "Bool")
   if op == "*" and e.kids[0].k == "list": return repeat(&g, e, expect)
+  if op == "in" and e.kids[1].k == "setlit":
+    # (x in {a, b}: the same test as x in [a, b], which is scanned in place, no set made)
+    var le = copy_node(e)
+    var ln = synth_node(&g, "list", e.kids[1].line)
+    for x in e.kids[1].kids: ln.kids.push(copy_node(x))
+    le.kids[1] = ln
+    return g_bin(&g, le, expect)
   if op == "in":
     let lit = in_literals(&g, e)
     if lit.ty != "": return lit
@@ -7541,7 +7614,29 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
       # x in xs: whether some element equals x (a scan), for numbers, Bool and Str
       let et = inner_of(bm.ty)
       if not (et == "Int" or et == "Float" or et == "Byte" or et == "Bool" or et == "Str"):
-        err(g, e.line, "'in' on a list compares with ==, so it works on lists of Int, Float, Byte, Bool or Str, not " + tn(bm.ty) + "; write a loop")
+        # (elements compared by what they hold, as == compares them: struct_eq)
+        let ek = tkind(g, et)
+        var eseen: {Str: Bool} = {}
+        if (ek == "list" or ek == "map" or ek == "opt" or ek == "struct" or ek == "enum") and eq_bad(g, et, false, &eseen) == "":
+          let sx = bw_begin(&g, e.kids[0], et)
+          if sx.ty != et: err(g, e.line, "'in' looks for " + a_an(tn(et)) + " in this " + tn(bm.ty) + ", not " + a_an(tn(sx.ty)))
+          let slv = tmp(&g)
+          let sxv = tmp(&g)
+          let sfv = tmp(&g)
+          var px = "&(" + sx.code + ")"
+          var pre = ""
+          if not sx.p.ok and sx.mode == 2:
+            pre = ct(g, et) + " " + sxv + " = " + sx.code + "; "
+            px = "&" + sxv
+          let test = eq_expr(&g, et, "&" + slv + "->data[i]", px)
+          let sscan = "({{ const " + ct(g, bm.ty) + " *" + slv + " = &(" + bm.code + "); " + pre + "bool " + sfv + " = false; for (int64_t i = 0; i < " + slv + "->len; i++) if (" + test + ") {{ " + sfv + " = true; break; }} " + sfv + "; }})"
+          let si = bw_end(&g, e.kids[0], sx, sscan, "Bool")
+          return bw_end(&g, e.kids[1], bm, si.code, si.ty)
+        var why = ""
+        var wseen: {Str: Bool} = {}
+        let wb = eq_bad(g, et, false, &wseen)
+        if wb != "": why = " (" + bad_text(et, wb) + ")"
+        err(g, e.line, "'in' on a list compares with ==, and " + tn(et) + " values can't be compared" + why + "; write a loop")
       let xb = bw_begin(&g, e.kids[0], et)
       if xb.ty != et: err(g, e.line, "'in' looks for " + a_an(tn(et)) + " in this " + tn(bm.ty) + ", not " + a_an(tn(xb.ty)))
       let lv = tmp(&g)
@@ -7567,9 +7662,18 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
       return bw_end(&g, e.kids[1], bm, li.code, li.ty)
     if tkind(g, bm.ty) != "map": err(g, e.line, "'in' checks whether a key is in a map, an element in a list, or a Str inside a Str; this is " + tn(bm.ty))
     let key = map_key(bm.ty)
-    let kb = key_begin(&g, e.kids[0], key)
+    var kb = Bw(0, "", "", "", "", no_place())
+    if is_set(bm.ty): kb = elem_begin(&g, e.kids[0], key)
+    else: kb = key_begin(&g, e.kids[0], key)
     let inner = bw_end(&g, e.kids[0], kb, mfn(g, "mhas", bm.ty, e.kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ")", "Bool")
     return bw_end(&g, e.kids[1], bm, inner.code, inner.ty)
+  if op == "|" or op == "&" or op == "-" or op == "^":
+    let st = probe_type(&g, e.kids[0])
+    if is_set(st): return set_op(&g, e, st)
+  if op == "==" or op == "!=":
+    let se = struct_eq(&g, e)
+    if se.ty != "": return se
+  if op == "+" and is_set(probe_type(&g, e.kids[0])): err(g, e.line, "sets have no '+'; their union is a | b")
   if g.opfns.len > 0 and op_word(op) != "":
     let f = op_fn(&g, e)
     if f != "":
@@ -7718,6 +7822,7 @@ fn g_index(var g: G, e: Node) -> CT:
     elif g.spec: sc = "vu_vf_str_at(&" + b.code + ", " + i.code + ", " + g.spec_flag + ")"
     else: rep_check(&g, e.line, "index into " + node_desc(e.kids[0]))
     return bw_end(&g, e.kids[0], b, sc, "Byte")
+  if is_set(t): err(g, e.line, "a set can't be indexed; test an element with 'x in s'")
   if k == "map":
     let key = map_key(t)
     let val = map_val(t)
@@ -7843,10 +7948,11 @@ fn g_map(var g: G, e: Node, expect0: Str) -> CT:
   var key = ""
   var val = ""
   if expect != "" and tkind(g, expect) == "map":
+    if is_set(expect) and e.kids.len > 0: err(g, e.line, "a " + tn(expect) + " is expected here, and this is a map literal; a set literal lists its elements without ':': {{a, b}}")
     key = map_key(expect)
     val = map_val(expect)
   elif e.kids.len == 0:
-    err(g, e.line, "can't tell the type of an empty map; write it like: let m: {{Str: Int}} = {{}}")
+    err(g, e.line, "can't tell the type of an empty map or set; write it like: let m: {{Str: Int}} = {{}} or let s: Set[Str] = {{}}")
   else:
     key = probe_type(&g, e.kids[0].kids[0])
     val = probe_type(&g, e.kids[0].kids[1])
@@ -7864,6 +7970,92 @@ fn g_map(var g: G, e: Node, expect0: Str) -> CT:
     sl.push("{{ " + ct(g, val) + " " + vt + " = " + vc.code + "; " + put.code + "; }}")
   return CT("({{ " + m + " " + tv + " = {{0}}; " + join(sl, " ") + " " + tv + "; }})", mt)
 
+# {a, b, c}: a set (a map whose values are all true: is_set).
+fn g_setlit(var g: G, e: Node, expect0: Str) -> CT:
+  var expect = expect0 + ""
+  if expect != "" and tkind(g, expect) == "opt": expect = inner_of(expect)
+  var key = ""
+  if is_set(expect): key = map_key(expect)
+  elif expect != "" and tkind(g, expect) == "map": err(g, e.line, "a " + tn(expect) + " is expected here, and this is a set literal; a map literal has a key and a value in each element: {{k: v}}")
+  elif e.kids.len == 0: err(g, e.line, "can't tell the type of an empty set; write it like: let s: Set[Str] = {{}}")
+  else:
+    key = probe_type(&g, e.kids[0])
+    if not is_map_key(key): err(g, e.line, "a Set's elements can be Int, Byte, Bool or Str, not " + tn(key))
+  let mt = reg(&g, "{{" + key + ": ~set}}")
+  let tv = tmp(&g)
+  let m = mg(g, mt)
+  var sl: [Str] = []
+  for x in e.kids:
+    let kb = elem_begin(&g, x, key)
+    let put = bw_end(&g, x, kb, "vu_mset_" + m + "(&" + tv + ", " + key_ptr(g, kb, key) + ", true, {e.line})", "~void")
+    sl.push(put.code + ";")
+  return CT("({{ " + m + " " + tv + " = {{0}}; " + join(sl, " ") + " " + tv + "; }})", mt)
+
+# s.add(x): true when x wasn't in s (the set's count grew). The key is copied in, or moved when it's a
+# Str variable's last use, as m[k] = v does (map_insert).
+fn set_add(var g: G, e: Node) -> CT:
+  if any_named(e) or nargs_of(e) != 1: err(g, e.line, "s.add(x) takes one element")
+  let p = place(&g, e.kids[0].kids[0])
+  if not p.ok or not is_set(p.ty): err(g, e.line, ".add(x) works on a set stored in a variable")
+  write_check(&g, p, e.line, false)
+  let key = map_key(p.ty)
+  let ke = e.kids[1].kids[0]
+  let m = mg(g, p.ty)
+  let nv = tmp(&g)
+  let mp = tmp(&g)
+  let head = "({{ " + m + " *" + mp + " = &" + p.code + "; int64_t " + nv + " = " + mp + "->live; "
+  let tail = mp + "->live != " + nv + "; }})"
+  if key == "Str" and not place(&g, ke).ok and not (ke.k == "str" and all_text(ke)):
+    let kc = value(&g, ke, "Str")
+    let kv = tmp(&g)
+    return CT(head + "vu_str " + kv + " = " + kc.code + "; vu_mtake_" + m + "(" + mp + ", &" + kv + ", true, {e.line}); " + tail, "Bool")
+  if key == "Str":
+    let kvar = last_use(&g, ke)
+    if kvar >= 0:
+      let kp = place(&g, ke)
+      let kc = move_place(&g, kp, e.line)
+      if not kc.startswith("vu_str_dup(") and not kc.startswith("vu_str_copy("):
+        let kv = tmp(&g)
+        return CT(head + "vu_str " + kv + " = " + kc + "; " + mfn(g, "mtake", p.ty, ke) + mp + ", &" + kv + ", true, {e.line}); " + tail, "Bool")
+  let kb = elem_begin(&g, ke, key)
+  let put = bw_end(&g, ke, kb, mfn(g, "mset", p.ty, ke) + mp + ", " + key_ptr(g, kb, key) + ", true, {e.line})", "~void")
+  return CT(head + put.code + "; " + tail, "Bool")
+
+# The C loop over the elements of the set *pv (of type t), running body with kp, a pointer to each.
+fn set_loop(var g: G, t: Str, pv: Str, body: Str) -> Str:
+  let m = mg(g, t)
+  let ix = tmp(&g)
+  let ep = tmp(&g)
+  let kp = tmp(&g)
+  var get = ""
+  if map_key(t) == "Str": get = "ME_" + m + " *" + ep + " = vu_ment_" + m + "(" + pv + ", " + ix + "); if (!" + ep + ") continue; const vu_str *" + kp + " = &" + ep + "->key;"
+  else:
+    let kc = ct(g, map_key(t))
+    get = kc + " " + kp + "v; bool *" + ep + " = vu_mentkv_" + m + "(" + pv + ", " + ix + ", &" + kp + "v); if (!" + ep + ") continue; const " + kc + " *" + kp + " = &" + kp + "v;"
+  return "for (int64_t " + ix + " = 0; " + ix + " < " + pv + "->nents; " + ix + "++) {{ " + get + " " + body.replace("@K", kp) + " }}"
+
+# a | b (union), a & b (intersection), a - b (difference), a ^ b (in one but not both): a new set, in
+# the order a's elements come, then b's. Both are only read.
+fn set_op(var g: G, e: Node, t: Str) -> CT:
+  let op = e.op
+  let rt = probe_type(&g, e.kids[1])
+  if rt != t: err(g, e.line, "'" + op + "' combines two sets of the same type; this is " + tn(t) + " " + op + " " + tn(rt))
+  let ab = bw_begin(&g, e.kids[0], "")
+  let bb = bw_begin(&g, e.kids[1], t)
+  let m = mg(g, t)
+  let rv = tmp(&g)
+  let av = tmp(&g)
+  let bv = tmp(&g)
+  let put = "vu_mset_" + m + "(&" + rv + ", @K, true, {e.line});"
+  var body = ""
+  if op == "|": body = set_loop(&g, t, av, put) + " " + set_loop(&g, t, bv, put)
+  elif op == "&": body = set_loop(&g, t, av, "if (vu_mhas_" + m + "(" + bv + ", @K)) " + put)
+  elif op == "-": body = set_loop(&g, t, av, "if (!vu_mhas_" + m + "(" + bv + ", @K)) " + put)
+  else: body = set_loop(&g, t, av, "if (!vu_mhas_" + m + "(" + bv + ", @K)) " + put) + " " + set_loop(&g, t, bv, "if (!vu_mhas_" + m + "(" + av + ", @K)) " + put)
+  let code = "({{ " + m + " " + rv + " = {{0}}; const " + m + " *" + av + " = &(" + ab.code + "); const " + m + " *" + bv + " = &(" + bb.code + "); " + body + " " + rv + "; }})"
+  let inner = bw_end(&g, e.kids[1], bb, code, t)
+  return bw_end(&g, e.kids[0], ab, inner.code, t)
+
 fn any_named(e: Node) -> Bool:
   for i in 1..e.kids.len:
     if e.kids[i].flag: return true
@@ -7878,14 +8070,17 @@ fn map_method(var g: G, e: Node) -> CT:
   if name == "remove":
     if nargs_of(e) != 1: err(g, e.line, "m.remove(key) takes one key")
     let p = place(&g, e.kids[0].kids[0])
-    if not p.ok or tkind(g, p.ty) != "map": err(g, e.line, ".remove(key) works on a map stored in a variable")
+    if not p.ok or tkind(g, p.ty) != "map": err(g, e.line, ".remove(key) works on a map or set stored in a variable")
     write_check(&g, p, e.line, false)
     let key = map_key(p.ty)
-    let kb = key_begin(&g, e.kids[1].kids[0], key)
+    var kb = Bw(0, "", "", "", "", no_place())
+    if is_set(p.ty): kb = elem_begin(&g, e.kids[1].kids[0], key)
+    else: kb = key_begin(&g, e.kids[1].kids[0], key)
     return bw_end(&g, e.kids[1].kids[0], kb, mfn(g, "mremove", p.ty, e.kids[1].kids[0]) + "&" + p.code + ", " + key_ptr(g, kb, key) + ")", "Bool")
   if nargs_of(e) != 2: err(g, e.line, "m.get(key, default) takes a key and a default value")
   let bm = bw_begin(&g, e.kids[0].kids[0], "")
   let mt = bm.ty
+  if is_set(mt): err(g, e.line, "sets have no .get(); test an element with 'x in s'")
   if tkind(g, mt) != "map": err(g, e.line, ".get(key, default) works on maps, not " + tn(mt))
   let val = map_val(mt)
   if not is_copy(g, val) and val != "Str": err(g, e.line, "m.get(key, default) needs plain values or Str; for " + tn(val) + " values use 'if k in m' and m[k]")
@@ -8234,7 +8429,7 @@ fn method_call(var g: G, e: Node) -> Node?:
   if rt == "": return nil
   let kd = tkind(g, rt)
   if kd == "cap" or kd == "chan" or kd == "shared" or kd == "memo" or kd == "smap" or kd == "ext" or kd == "fn" or kd == "lfn" or kd == "opt" or kd == "res" or kd == "void" or kd == "nil": return nil
-  if builtin_method(kd, f.name): return nil
+  if builtin_method(kd, f.name) or (f.name == "add" and is_set(rt)): return nil
   if kd == "struct" and struct_field(g, rt, f.name) != "": return nil
   let target = method_fn(g, rt, f)
   if target == "": return nil
@@ -8322,6 +8517,7 @@ fn g_call(var g: G, e: Node, expect: Str) -> CT:
       if tkind(g, mrt) == "memo": return memo_method(&g, e)
       if tkind(g, mrt) == "smap": return smap_method(&g, e)
     if fname == "get" or fname == "remove": return map_method(&g, e)
+    if fname == "add" and is_set(probe_type(&g, f.kids[0])): return set_add(&g, e)
     if fname == "read" or fname == "write": return fs_call(&g, e, false)
     if (fname == "list" or fname == "mkdir" or fname == "exists" or fname == "remove" or fname == "rename") and probe_type(&g, f.kids[0]) == "Fs": return fs_call(&g, e, false)
     let rt = probe_type(&g, f.kids[0])
@@ -8330,6 +8526,7 @@ fn g_call(var g: G, e: Node, expect: Str) -> CT:
     if rt == "Str": err(g, e.line, "Str has no ." + fname + "()" + idiom_hint("Str", fname) + "; its methods are .split(), .join(items), .strip(), .lstrip(), .rstrip(), .startswith(prefix), .endswith(suffix), .upper(), .lower(), .find(sub), .count(sub), .replace(old, new), .chars(), .codes(), .char_count(), .is_utf8() and .hex(), and it has .len")
     if tkind(g, rt) == "list" and idiom_hint("list", fname) != "": err(g, e.line, "lists have no ." + fname + "()" + idiom_hint("list", fname) + "; they have .push(x), .pop(), .truncate(n), .swap(i, j), .copy_within(to, from, n), .sort(), .reserve(n) and .len")
     if tkind(g, rt) == "list": err(g, e.line, "lists have .push(x), .pop(), .truncate(n), .swap(i, j), .copy_within(to, from, n), .sort(), .reserve(n) and .len (and [Byte] lists .read_le(at, n), .read_be(at, n) and .take_str()); there is no ." + fname + "()")
+    if is_set(rt): err(g, e.line, "sets have .add(x), .remove(x) and .len, and the operators | & - ^; there is no ." + fname + "()")
     if tkind(g, rt) == "map" and idiom_hint("map", fname) != "": err(g, e.line, "maps have no ." + fname + "()" + idiom_hint("map", fname) + "; they have .get(key, default), .remove(key) and .len")
     if tkind(g, rt) == "map": err(g, e.line, "maps have .get(key, default), .remove(key) and .len; there is no ." + fname + "()")
     if tkind(g, rt) == "struct":
@@ -8359,6 +8556,7 @@ fn g_call(var g: G, e: Node, expect: Str) -> CT:
   if not as_method: not_shadowed(g, e)
   if lookup(g, n) >= 0 and not as_method: err(g, e.line, "'" + n + "' is a variable, not a function")
   if n == "sorted" and not as_method: return b_sorted(&g, e)
+  if n == "copy" and not as_method and not (n in g.fns) and not (n in g.gfn_nodes): return b_copy(&g, e)
   if is_builtin(n) and not as_method:
     if any_named(e): err(g, e.line, n + "() doesn't take named arguments")
     return builtin(&g, e, n, expect)
@@ -11457,6 +11655,7 @@ fn json_need(var g: G, t: Str, line: Int, var seen: {Str: Bool}, where: Str):
   let k = tkind(g, t)
   if k == "list" or k == "opt":
     json_need(&g, inner_of(t), line, &seen, where)
+  elif is_set(t): json_need(&g, map_key(t), line, &seen, where)   # (a list of its elements)
   elif k == "map":
     if map_key(t) != "Str": err(g, line, "a map becomes a JSON object, whose keys are strings, so its keys must be Str, not " + tn(map_key(t)) + at)
     json_need(&g, map_val(t), line, &seen, where)
@@ -11583,7 +11782,7 @@ fn jchk_need(g: G, t: Str, var out: [Str], var seen: {Str: Bool}):
   seen[t] = true
   out.push(t + "")
   if k == "list" or k == "opt": jchk_need(g, inner_of(t), &out, &seen)
-  elif k == "map": jchk_need(g, map_val(t), &out, &seen)
+  elif k == "map" and not is_set(t): jchk_need(g, map_val(t), &out, &seen)
   elif k == "struct":
     for f in g.structs[t].fields: jchk_need(g, f.ty, &out, &seen)
 
@@ -11592,6 +11791,7 @@ fn jchk(g: G, t: Str) -> Str:
   let m = mg(g, t)
   let k = tkind(g, t)
   let head = "static bool vu_jchk_" + m + "(vu_jp *j) {{ "
+  if is_set(t): return head + "if (!vu_jarr_begin(j)) return false; for (int64_t i = 0;; i++) {{ int k = vu_jarr_next(j, i == 0); if (k == 0) return true; if (k < 0 || !vu_jchk_" + mg(g, map_key(t)) + "(j)) {{ if (k > 0) vu_jpath(j, NULL, 0, i); return false; }} }} }}"
   if k == "list":
     return head + "if (!vu_jarr_begin(j)) return false; for (int64_t i = 0;; i++) {{ int k = vu_jarr_next(j, i == 0); if (k == 0) return true; if (k < 0 || !vu_jchk_" + mg(g, inner_of(t)) + "(j)) {{ if (k > 0) vu_jpath(j, NULL, 0, i); return false; }} }} }}"
   if k == "map":
@@ -11631,6 +11831,12 @@ fn jenc(g: G, t: Str) -> Str:
   let m = mg(g, t)
   let k = tkind(g, t)
   let head = "static void vu_jenc_" + m + "(vu_str *o, " + ct(g, t) + " const *v) {{ "
+  if is_set(t):
+    # a set is a list of its elements, in its order
+    let kt = map_key(t)
+    var get = "const ME_" + m + " *e = vu_ment_" + m + "(v, i); if (!e) continue; const vu_str *kp = &e->key;"
+    if kt != "Str": get = ct(g, kt) + " kv; if (!vu_mentkv_" + m + "(v, i, &kv)) continue; const " + ct(g, kt) + " *kp = &kv;"
+    return head + "vu_jcat(o, \"[\", 1); int64_t n = 0; for (int64_t i = 0; i < v->nents; i++) {{ " + get + " if (n++) vu_jcat(o, \",\", 1); vu_jenc_" + mg(g, kt) + "(o, kp); }} vu_jcat(o, \"]\", 1); }}"
   if k == "list":
     return head + "vu_jcat(o, \"[\", 1); for (int64_t i = 0; i < v->len; i++) {{ if (i) vu_jcat(o, \",\", 1); vu_jenc_" + mg(g, inner_of(t)) + "(o, &v->data[i]); }} vu_jcat(o, \"]\", 1); }}"
   if k == "map":
@@ -11692,6 +11898,10 @@ fn jdec(g: G, t: Str) -> Str:
   let c = ct(g, t)
   let k = tkind(g, t)
   let head = "static bool vu_jdec_" + m + "(vu_jp *j, " + c + " *out) {{ "
+  if is_set(t):
+    # read from a list; an element listed twice is kept once
+    let kt = map_key(t)
+    return head + c + " r = {{0}}; if (!vu_jarr_begin(j)) return false; for (int64_t i = 0;; i++) {{ int k = vu_jarr_next(j, i == 0); if (k == 0) break; " + ct(g, kt) + " x = {{0}}; if (k < 0 || !vu_jdec_" + mg(g, kt) + "(j, &x)) {{ if (k > 0) vu_jpath(j, NULL, 0, i); " + drop_code(g, t, "r") + " return false; }} vu_mtake_" + m + "(&r, &x, true, 0); }} *out = r; return true; }}"
   if k == "list":
     let et = inner_of(t)
     return head + c + " r = {{0}}; if (!vu_jarr_begin(j)) return false; for (int64_t i = 0;; i++) {{ int k = vu_jarr_next(j, i == 0); if (k == 0) break; " + ct(g, et) + " x = {{0}}; if (k < 0 || !vu_jdec_" + mg(g, et) + "(j, &x)) {{ if (k > 0) vu_jpath(j, NULL, 0, i); " + drop_code(g, t, "r") + " return false; }} vu_push_" + m + "(&r, x); }} *out = r; return true; }}"
@@ -12090,6 +12300,276 @@ fn jz_call(g: G, n: Node, var st: Jz):
     return
   if jz_mentions(n, st): st.ok = false
 
+# ============================================================================ structural == and copy(x)
+# a == b on lists, maps, sets, optionals, structs, tuples and enums compares what they hold: lists
+# element by element (lengths first), maps and sets as Python's dicts and sets do (the same keys, each
+# with an equal value, in any order), optionals nil-aware, structs field by field, enums by variant and
+# then fields. A struct or enum with its own fn == is compared with that, wherever it is (a field, an
+# element). Each type compared gets one C function, vu_eq_T (eq_code), emitted once, so recursive types
+# call themselves instead of generating without end. Floats compare as Float == does (a NaN anywhere
+# makes two values unequal, as in Python's dataclasses). Operands are only read, never moved.
+
+fn empty_lit(e: Node) -> Bool:
+  return (e.k == "list" or e.k == "map") and e.kids.len == 0
+
+# The user's fn == for t ("" if none).
+fn user_eq(g: G, t: Str) -> Str:
+  let key = "eq|" + t + "|" + t
+  if key in g.opfns: return g.opfns[key] + ""
+  return ""
+
+# Why values of type t can't be compared or copied ("" when they can): the fields that lead to what
+# can't be, a tab, and what it is (".handler\tis a function value (fn(Int))"; "holds" when it's inside
+# a list, map or optional there). For copy (cp), a type's own fn == doesn't matter.
+fn eq_bad(g: G, t: Str, cp: Bool, var seen: {Str: Bool}) -> Str:
+  if t in seen: return ""
+  seen[t] = true
+  if is_scalar(t) or t == "Str" or t == "~set" or t == "~nil" or t == "Int32": return ""
+  let k = tkind(g, t)
+  if k == "list" or k == "opt" or k == "map":
+    var inner = inner_of(t)
+    if k == "map": inner = map_val(t)
+    let b = eq_bad(g, inner, cp, &seen)
+    if b.startswith("\tis "): return "\tholds " + b[4..b.len]
+    return b
+  if k == "struct" or k == "enum":
+    if not cp and user_eq(g, t) != "": return ""
+    if k == "struct":
+      for f in g.structs[t].fields:
+        let b = eq_bad(g, f.ty, cp, &seen)
+        if b != "": return "." + f.name + b
+      return ""
+    for va in g.enums[t].variants:
+      for f in va.fields:
+        let b = eq_bad(g, f.ty, cp, &seen)
+        if b != "": return "." + jname(va.name) + "." + f.name + b
+    return ""
+  if k == "fn" or k == "lfn": return "\tis a function value (" + tn(t) + ")"
+  if k == "chan": return "\tis a channel (" + tn(t) + ")"
+  if k == "shared": return "\tis a Shared value (" + tn(t) + ")"
+  if k == "iface": return "\tis an interface value (" + tn(t) + ")"
+  if k == "cap": return "\tis a capability (" + tn(t) + ")"
+  if k == "ext": return "\tis a " + tn(t) + " (a connection or handle)"
+  return "\tis a " + tn(t)
+
+# eq_bad's answer for type t as words: "Doc.handler is a function value (fn(Int))".
+fn bad_text(t: Str, bad: Str) -> Str:
+  let tab = find_byte(bad, '\t', 0)
+  return tn(t) + bad[0..tab] + " " + bad[tab + 1..bad.len]
+
+# The C test that the values at pointers pa and pb (of type t) are equal; registers t's vu_eq_T.
+fn eq_expr(var g: G, t: Str, pa: Str, pb: Str) -> Str:
+  if is_scalar(t) or t == "~set" or t == "Int32": return "(*(" + pa + ") == *(" + pb + "))"
+  if t == "Str": return "vu_str_eq(" + pa + ", " + pb + ")"
+  let u = user_eq(g, t)
+  if u != "": return "fn_" + u + "((" + ct(g, t) + " *)(" + pa + "), (" + ct(g, t) + " *)(" + pb + "))"
+  if tkind(g, t) == "enum" and enum_plain(g, t): return "((" + pa + ")->tag == (" + pb + ")->tag)"
+  if not (t in g.eq_set):
+    g.eq_set[t] = true
+    g.eq_types.push(t + "")
+  return "vu_eq_" + mg(g, t) + "(" + pa + ", " + pb + ")"
+
+# a == b (or !=) when a's type is compared by what it holds; CT("", "") when it isn't (numbers, Str,
+# Bool, plain enums: their own tests).
+fn struct_eq(var g: G, e: Node) -> CT:
+  # ([] == xs: an empty literal typed by the other side)
+  var lt = ""
+  var rt = ""
+  if not empty_lit(e.kids[0]): lt = probe_type(&g, e.kids[0])
+  if not empty_lit(e.kids[1]): rt = probe_type(&g, e.kids[1])
+  if lt == "": lt = rt + ""
+  let k = tkind(g, lt)
+  if k != "list" and k != "map" and k != "opt" and k != "struct" and k != "enum": return CT("", "")
+  if k == "enum" and enum_plain(g, lt) and user_eq(g, lt) == "": return CT("", "")
+  let op = e.op
+  if user_eq(g, lt) != "":
+    # the type's own fn ==, called as any operator is (!= is its opposite)
+    var c = copy_node(e)
+    c.op = "=="
+    let call = op_call(&g, c, user_eq(g, lt))
+    let r = g_call(&g, call, "")
+    if op == "!=": return CT("(!" + r.code + ")", "Bool")
+    return CT(r.code, r.ty)
+  var seen: {Str: Bool} = {}
+  let bad = eq_bad(g, lt, false, &seen)
+  if bad != "":
+    var hint = ""
+    if (k == "struct" and not is_tuple_name(lt)) or k == "enum": hint = ", or give " + tn(lt) + " its own fn ==(a: " + tn(lt) + ", b: " + tn(lt) + ") -> Bool"
+    err(g, e.line, "can't compare " + tn(lt) + " values with '" + op + "': " + bad_text(lt, bad) + ", which can't be compared; compare the parts you mean" + hint)
+  if rt != "" and rt != lt: err(g, e.line, "can't compare " + tn(lt) + " with " + tn(rt) + " using '" + op + "'")
+  let ab = bw_begin(&g, e.kids[0], lt)
+  let bb = bw_begin(&g, e.kids[1], lt)
+  if bb.ty != ab.ty: err(g, e.line, "can't compare " + tn(ab.ty) + " with " + tn(bb.ty) + " using '" + op + "'")
+  var pre = ""
+  var pa = "&(" + ab.code + ")"
+  var pb = "&(" + bb.code + ")"
+  # (a plain value that isn't a place, as a struct built in the expression: into a variable first)
+  if not ab.p.ok and ab.mode == 2:
+    let tv = tmp(&g)
+    pre += ct(g, lt) + " " + tv + " = " + ab.code + "; "
+    pa = "&" + tv
+  if not bb.p.ok and bb.mode == 2:
+    let tv = tmp(&g)
+    pre += ct(g, lt) + " " + tv + " = " + bb.code + "; "
+    pb = "&" + tv
+  var test = eq_expr(&g, lt, pa, pb)
+  if op == "!=": test = "!" + test
+  let rv = tmp(&g)
+  let code = "({{ " + pre + "bool " + rv + " = " + test + "; " + rv + "; }})"
+  let inner = bw_end(&g, e.kids[1], bb, code, "Bool")
+  return bw_end(&g, e.kids[0], ab, inner.code, "Bool")
+
+# The C loop over the live entries of the map *pv of type t: body with @K the key's pointer and @V the
+# value's.
+fn map_entries(g: G, t: Str, pv: Str, body: Str) -> Str:
+  let m = mg(g, t)
+  if map_key(t) == "Str":
+    return "for (int64_t i = 0; i < " + pv + "->nents; i++) {{ const ME_" + m + " *en = vu_ment_" + m + "(" + pv + ", i); if (!en) continue; " + body.replace("@K", "&en->key").replace("@V", "&en->val") + " }}"
+  let kc = ct(g, map_key(t))
+  return "for (int64_t i = 0; i < " + pv + "->nents; i++) {{ " + kc + " kv; const " + ct(g, map_val(t)) + " *vp = vu_mentkv_" + m + "(" + pv + ", i, &kv); if (!vp) continue; " + body.replace("@K", "&kv").replace("@V", "vp") + " }}"
+
+# vu_eq_T for every type == compares by what it holds (more are added as their fields need them).
+fn eq_code(var g: G) -> [Str]:
+  var protos: [Str] = []
+  var defs: [Str] = []
+  var i = 0
+  while i < g.eq_types.len:
+    let t = g.eq_types[i] + ""
+    i += 1
+    let m = mg(g, t)
+    let c = ct(g, t)
+    let k = tkind(g, t)
+    let head = "static bool vu_eq_" + m + "(const " + c + " *a, const " + c + " *b)"
+    protos.push(head + ";")
+    var body = ""
+    if k == "list":
+      let et = inner_of(t)
+      body = "if (a->len != b->len) return false; for (int64_t i = 0; i < a->len; i++) if (!" + eq_expr(&g, et, "&a->data[i]", "&b->data[i]") + ") return false; return true;"
+    elif is_set(t):
+      body = "if (a->live != b->live) return false; " + map_entries(g, t, "a", "if (!vu_mhas_" + m + "(b, @K)) return false;") + " return true;"
+    elif k == "map":
+      let vt = map_val(t)
+      let ve = eq_expr(&g, vt, "@V", "w")
+      body = "if (a->live != b->live) return false; " + map_entries(g, t, "a", "const " + ct(g, vt) + " *w = vu_mfindv_" + m + "(b, @K); if (!w || !" + ve + ") return false;") + " return true;"
+    elif k == "opt" and opt_inline(g, t):
+      body = "if (a->has != b->has) return false; return !a->has || " + eq_expr(&g, inner_of(t), "&a->v", "&b->v") + ";"
+    elif k == "opt":
+      body = "if (!*a || !*b) return *a == *b; return " + eq_expr(&g, inner_of(t), "*a", "*b") + ";"
+    elif k == "struct":
+      var tests: [Str] = []
+      let fs = copy_flds(g.structs[t].fields)
+      for f in fs: tests.push(eq_expr(&g, f.ty, "&a->" + cf(f.name), "&b->" + cf(f.name)))
+      if tests.len == 0: tests.push("true")
+      body = "(void)a; (void)b; return " + join(tests, " && ") + ";"
+    else:
+      var cases: [Str] = []
+      let nv = g.enums[t].variants.len
+      for vk in 0..nv:
+        let fs = copy_flds(g.enums[t].variants[vk].fields)
+        if fs.len == 0: continue
+        var tests: [Str] = []
+        let pa = payload(g, t, vk, "a")
+        let pb = payload(g, t, vk, "b")
+        for f in fs: tests.push(eq_expr(&g, f.ty, "&" + pa + cf(f.name), "&" + pb + cf(f.name)))
+        cases.push("case {vk}: return " + join(tests, " && ") + ";")
+      body = "if (a->tag != b->tag) return false; switch (a->tag) {{ " + join(cases, " ") + " default: return true; }}"
+    defs.push(head + " {{ " + body + " }}")
+  for d in defs: protos.push(d)
+  return protos
+
+# copy(x): a deep copy of x, which is only read. Values that are copied by assignment anyway (numbers,
+# plain structs and enums) are the value itself; a Str shares the bytes of a literal and copies the
+# rest; everything else gets one C function per type, vu_cp_T (cp_code), as == does. A user function
+# named copy is called instead (the built-in is only what copy means when nothing else is).
+fn b_copy(var g: G, e: Node) -> CT:
+  if any_named(e): err(g, e.line, "copy() doesn't take named arguments")
+  nargs(g, e, 1, "copy")
+  let a = e.kids[1].kids[0]
+  if empty_lit(a): err(g, e.line, "copy() of an empty literal: write the literal itself")
+  let t = probe_type(&g, a)
+  var seen: {Str: Bool} = {}
+  let bad = eq_bad(g, t, true, &seen)
+  if bad.startswith("\tis "): err(g, e.line, "can't copy " + bad[4..bad.len])
+  if bad != "": err(g, e.line, "can't copy " + tn(t) + " values: " + bad_text(t, bad) + ", which can't be copied; copy the parts you mean")
+  if is_copy(g, t): return value(&g, a, t)
+  let b = bw_begin(&g, a, t)
+  # (a value made here, as a call's result, is already a copy no one else has)
+  if b.mode == 3: return CT(b.gcode, b.ty)
+  var pa = "&(" + b.code + ")"
+  var pre = ""
+  if not b.p.ok:
+    let tv = tmp(&g)
+    pre = ct(g, t) + " " + tv + " = " + b.code + "; "
+    pa = "&" + tv
+  let rv = tmp(&g)
+  let code = "({{ " + pre + ct(g, t) + " " + rv + " = " + cp_expr(&g, t, pa) + "; " + rv + "; }})"
+  return bw_end(&g, a, b, code, t)
+
+# The C expression for a fresh copy of the value at pointer pa (of type t); registers t's vu_cp_T.
+fn cp_expr(var g: G, t: Str, pa: Str) -> Str:
+  if is_copy(g, t): return "(*(" + pa + "))"
+  if t == "Str": return "vu_str_copy(" + pa + ")"
+  if not (t in g.cp_set):
+    g.cp_set[t] = true
+    g.cp_types.push(t + "")
+  return "vu_cp_" + mg(g, t) + "(" + pa + ")"
+
+# vu_cp_T for every type copy(x) copies (more are added as their parts need them).
+fn cp_code(var g: G) -> [Str]:
+  var protos: [Str] = []
+  var defs: [Str] = []
+  var i = 0
+  while i < g.cp_types.len:
+    let t = g.cp_types[i] + ""
+    i += 1
+    let m = mg(g, t)
+    let c = ct(g, t)
+    let k = tkind(g, t)
+    let head = "static " + c + " vu_cp_" + m + "(const " + c + " *a)"
+    protos.push(head + ";")
+    var body = ""
+    if k == "list":
+      let et = inner_of(t)
+      if is_copy(g, et): body = "return vu_sub_" + m + "(a, 0, a->len, 0);"
+      else:
+        let ec = ct(g, et)
+        body = c + " r = {{0}}; if (a->len > 0) {{ r.data = (" + ec + " *)vu_lalloc((size_t)a->len * sizeof(" + ec + ")); r.cap = a->len; for (int64_t i = 0; i < a->len; i++) r.data[i] = " + cp_expr(&g, et, "&a->data[i]") + "; r.len = a->len; }} return r;"
+    elif k == "map":
+      let vt = map_val(t)
+      if map_key(t) == "Str" and is_copy(g, vt): body = c + " r = {{0}}; vu_mcopy_" + m + "(&r, a); return r;"
+      else:
+        let ve = cp_expr(&g, vt, "@V")
+        body = c + " r = {{0}}; " + map_entries(g, t, "a", "vu_mset_" + m + "(&r, @K, " + ve + ", 0);") + " return r;"
+    elif k == "opt" and opt_inline(g, t):
+      body = c + " r = *a; if (a->has) r.v = " + cp_expr(&g, inner_of(t), "&a->v") + "; return r;"
+    elif k == "opt":
+      body = "if (!*a) return NULL; return vu_box_" + box_name(g, inner_of(t)) + "(" + cp_expr(&g, inner_of(t), "*a") + ");"
+    elif k == "struct":
+      var sets: [Str] = []
+      let fs = copy_flds(g.structs[t].fields)
+      for f in fs:
+        if not is_copy(g, f.ty): sets.push("r." + cf(f.name) + " = " + cp_expr(&g, f.ty, "&a->" + cf(f.name)) + ";")
+      body = c + " r = *a; " + join(sets, " ") + " return r;"
+    else:
+      var cases: [Str] = []
+      let nv = g.enums[t].variants.len
+      for vk in 0..nv:
+        let fs = copy_flds(g.enums[t].variants[vk].fields)
+        if fs.len == 0: continue
+        var sets: [Str] = []
+        if boxed_key(t, vk) in g.boxed:
+          for f in fs:
+            if not is_copy(g, f.ty): sets.push("x." + cf(f.name) + " = " + cp_expr(&g, f.ty, "&a->u.b{vk}->" + cf(f.name)) + ";")
+          cases.push("case {vk}: if (a->u.b{vk}) {{ T_{vk}_" + t + " x = *a->u.b{vk}; " + join(sets, " ") + " r.u.b{vk} = vu_box_{vk}_" + t + "(x); }} break;")
+        else:
+          for f in fs:
+            if not is_copy(g, f.ty): sets.push("r.u.v{vk}." + cf(f.name) + " = " + cp_expr(&g, f.ty, "&a->u.v{vk}." + cf(f.name)) + ";")
+          if sets.len > 0: cases.push("case {vk}: " + join(sets, " ") + " break;")
+      body = c + " r = *a; switch (a->tag) {{ " + join(cases, " ") + " default: break; }} return r;"
+    defs.push(head + " {{ " + body + " }}")
+  for d in defs: protos.push(d)
+  return protos
+
 # ============================================================================ generic calls
 
 # An argument's type for inference, or "" when it alone doesn't say (nil, [] or {}).
@@ -12373,7 +12853,7 @@ fn arg_place(c: Node, i: Int) -> Int:
 fn compr_effect(e: Node) -> Bool:
   if e.k == "lambda": return false
   if e.k == "call" and not (e.kids[0].k == "name" and is_pure_builtin(e.kids[0].name)):
-    if not (e.kids[0].k == "field" and e.kids[0].name == "push" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name.startswith("$c")): return true
+    if not (e.kids[0].k == "field" and (e.kids[0].name == "push" or e.kids[0].name == "add") and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name.startswith("$c")): return true
   for k in e.kids:
     if compr_effect(k): return true
   return false
@@ -12457,7 +12937,7 @@ fn hoist_tries(var g: G, st: Node):
         var dt = g.ret + ""
         if k == "let": dt = st.ty + ""
         let dk = tkind(g, dt)
-        if (dk == "list" and t.op == "") or (dk == "map" and t.op == "map"): want = dt
+        if (dk == "list" and t.op == "") or (dk == "map" and t.op == "map" and not is_set(dt)) or (is_set(dt) and t.op == "set"): want = dt
       comprs(&g, t, want)
       continue
     g.ntry += 1
@@ -12484,6 +12964,10 @@ fn compr_probe(var g: G, e: Node) -> Str:
 # as it takes to find the type of each value it adds ("" if it can't be known).
 fn compr_type(var g: G, n: Node) -> Str:
   if n.k == "if": return compr_type(&g, n.kids[1].kids[0])
+  if n.k == "exprstmt" and n.kids[0].kids[0].name == "add":
+    let st = compr_probe(&g, n.kids[0].kids[1].kids[0])
+    if st == "": return ""
+    return "{{" + st + ": ~set}}"
   if n.k == "exprstmt": return "[" + compr_probe(&g, n.kids[0].kids[1].kids[0]) + "]"
   if n.k == "assign":
     let kt = compr_probe(&g, n.kids[0].kids[1])
@@ -12510,7 +12994,7 @@ fn compr_type(var g: G, n: Node) -> Str:
     elif tk == "map":
       names.push(n.name + "")
       tys.push(map_key(t))
-      if n.name2 != "":
+      if n.name2 != "" and not is_set(t):
         names.push(n.name2 + "")
         tys.push(map_val(t))
     else: err(g, n.line, "'for " + n.name + " in ...' needs a list, a map or a range like 0..n, but this is " + tn(t))
@@ -12540,7 +13024,7 @@ fn comprs(var g: G, e: Node, want: Str):
   lt.name = e.name + ""
   lt.flag = true
   if contains(t, "~void"): err(g, e.line, "this comprehension's value has no value (it calls a function that returns nothing); write the loop out")
-  if t == "" or contains(t, "~") or contains(t, "[]") or contains(t, "{{: ") or contains(t, ": }}"):
+  if t == "" or contains(t.replace(": ~set}}", ""), "~") or contains(t, "[]") or contains(t, "{{: ") or contains(t, ": }}"):
     err(g, e.line, "can't tell the type of this comprehension's elements; give it one: let xs: [T] = [...]")
   lt.ty = t
   lt.kids.push(copy_node(e.kids[0].kids[0]))
@@ -15086,6 +15570,7 @@ fn s_assign(var g: G, n: Node) -> Bool:
     err(g, n.line, "can only assign to a variable, field, or list element")
   if target.k == "index" and n.op == "=":
     let mt = probe_type(&g, target.kids[0])
+    if is_set(mt): err(g, n.line, "a set has no values to assign; add an element with s.add(x)")
     if mt != "" and tkind(g, mt) == "map": return map_insert(&g, n, mt)
   if n.op == "=" and target.k == "name" and rhs.k == "bin" and rhs.op == "+" and probe_type(&g, target) == "Str":
     # s = s + a (+ b ...): s += a (+ b ...), appending in place instead of copying s each time (a loop
@@ -15165,6 +15650,7 @@ fn s_assign(var g: G, n: Node) -> Bool:
     let r = bw_end(&g, rhs, b, "vu_str_cat(&" + p.code + ", &" + b.code + ")", "~void")
     emit(&g, r.code + ";")
     return false
+  if is_set(p.ty): return set_assign(&g, n, p)
   if p.ty != "Int" and p.ty != "Float" and p.ty != "Byte":
     err(g, n.line, "'" + n.op + "' needs a number on the left, not " + tn(p.ty))
   let c = stmt_value(&g, rhs, p.ty)
@@ -15338,6 +15824,33 @@ fn map_insert(var g: G, n: Node, mt: Str) -> Bool:
         return false
   let kr = key_ref(&g, ke, key, n.line)
   emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; " + mfn(g, "mset", mt, ke) + "&" + mp.code + ", " + kr + ", " + tv + ", {n.line}); }}")
+  return false
+
+# s |= t and s -= t: t's elements added to or removed from s in place; s &= t and s ^= t (and |= or -=
+# with s itself on the right) as s = s & t, a new set.
+fn set_assign(var g: G, n: Node, p: Place) -> Bool:
+  let op = n.op[0..n.op.len - 1]
+  if op != "|" and op != "&" and op != "-" and op != "^": err(g, n.line, "sets have '|=', '&=', '-=' and '^=', not '" + n.op + "'")
+  let rhs = n.kids[1]
+  if (op == "&" or op == "^") or mentions_name(rhs, root_name_node(n.kids[0])):
+    var m = copy_node(n)
+    m.op = "="
+    var b = synth_node(&g, "bin", n.line)
+    b.op = op
+    b.kids.push(copy_node(n.kids[0]))
+    b.kids.push(copy_node(rhs))
+    m.kids[1] = b
+    return s_assign(&g, m)
+  let b = bw_begin(&g, rhs, p.ty)
+  if b.ty != p.ty: err(g, n.line, "'" + n.op + "' combines two sets of the same type; this is " + tn(p.ty) + " " + n.op + " " + tn(b.ty))
+  let m = mg(g, p.ty)
+  let pv = tmp(&g)
+  let bv = tmp(&g)
+  var act = "vu_mset_" + m + "(" + pv + ", @K, true, {n.line});"
+  if op == "-": act = "vu_mremove_" + m + "(" + pv + ", @K);"
+  let code = "({{ " + m + " *" + pv + " = &" + p.code + "; const " + m + " *" + bv + " = &(" + b.code + "); " + set_loop(&g, p.ty, bv, act) + " }})"
+  let r = bw_end(&g, rhs, b, code, "~void")
+  emit(&g, r.code + ";")
   return false
 
 fn s_return(var g: G, n: Node) -> Bool:
@@ -19768,10 +20281,16 @@ fn each_str_pf(var g: G, n: Node) -> Bool:
   var maps: [Int] = []
   var names: [Str] = []
   var adds = false
-  for m in found:
+  var adders: {Str: Bool} = {}
+  for f in found:
+    if f.startswith("+"): adders[f[1..f.len]] = true
+  for f in found:
+    var m = f + ""
+    if m.startswith("+"): m = f[1..f.len]
     if has_str(names, m) or m in other or names.len >= 2: continue
     let v = lookup(g, m)
     if v < 0 or tkind(g, g.vars[v].ty) != "map" or map_key(g.vars[v].ty) != "Str": continue
+    if m in adders and not is_set(g.vars[v].ty): continue
     maps.push(v)
     names.push(m + "")
     if m in writes: adds = true
@@ -19908,6 +20427,13 @@ fn spf_scan(e: Node, k: Str, var found: [Str], var writes: {Str: Bool}, var othe
       if not a.flag and a.kids.len == 1 and a.kids[0].k == "name" and a.kids[0].name == k:
         found.push(e.kids[0].kids[0].name + "")
         spf_scan(e.kids[2], k, &found, &writes, &other, false)
+        return
+    # (s.add(k) on a set: an insert, as m[k] = v; "+s" in found: each_str_pf checks that s is a set)
+    if e.k == "call" and e.kids.len == 2 and e.kids[0].k == "field" and e.kids[0].name == "add" and e.kids[0].kids[0].k == "name":
+      let a = e.kids[1]
+      if not a.flag and a.kids.len == 1 and a.kids[0].k == "name" and a.kids[0].name == k:
+        found.push("+" + e.kids[0].kids[0].name)
+        writes[e.kids[0].kids[0].name] = true
         return
   if e.k == "name": other[e.name] = true
   for x in e.kids: spf_scan(x, k, &found, &writes, &other, all)
@@ -20434,6 +20960,8 @@ fn s_each(var g: G, n: Node) -> Bool:
     var hint = ""
     if t == "Str": hint = " (a Str's bytes: for i in 0..s.len with s[i]; its characters: for c in s.chars())"
     err(g, n.line, "'for " + names + " in ...' needs a list, a map or a range like 0..n, but this is " + tn(t) + hint)
+  if is_set(t) and n.flag: err(g, n.line, "a set's elements can't be changed in a loop; build a new set: {{f(x) for x in s}}")
+  if is_set(t) and n.name2 != "": err(g, n.line, "a loop over a set has one variable, its element: for x in s")
   if tk == "map" and n.flag and n.name2 == "":
     err(g, n.line, "map keys can't be changed in a loop; to change the values write: for k, var v in m")
   let pushed = rep_enter(&g, n.line, "for " + n.name + " in ...")
@@ -25123,7 +25651,7 @@ fn gen_consts(var g: G, items: [Node]) -> [Str]:
 
 # Whether a const's expression builds a list, map, struct or variant with values (or names such a const).
 fn agg_const_expr(g: G, e: Node) -> Bool:
-  if e.k == "list" or e.k == "map": return true
+  if e.k == "list" or e.k == "map" or e.k == "setlit": return true
   if e.k == "name": return e.name in g.agg_consts
   if e.k == "bin": return agg_const_expr(g, e.kids[0]) or agg_const_expr(g, e.kids[1])   # ([1] + [2], [0] * 256)
   if e.k == "call" and e.kids[0].k == "name" and (e.kids[0].name in g.structs or e.kids[0].name in g.variants or e.kids[0].name in g.gtype_nodes): return true
@@ -25138,7 +25666,7 @@ fn const_type_bad(g: G, t: Str, var seen: {Str: Bool}) -> Str:
   if t in seen: return ""
   seen[t] = true
   let k = tkind(g, t)
-  if is_scalar(t) or k == "str" or t == "Int32": return ""
+  if is_scalar(t) or k == "str" or t == "Int32" or t == "~set": return ""
   if k == "opt" or k == "list": return const_type_bad(g, inner_of(t), &seen)
   if k == "map":
     let kb = const_type_bad(g, map_key(t), &seen)
@@ -25175,7 +25703,7 @@ fn agg_bad(g: G, e: Node) -> Node?:
   if k == "name":
     if e.name in g.consts or e.name in g.variants: return nil
     return copy_node(e)
-  if k == "un" or k == "bin" or k == "list" or k == "pair" or k == "map":
+  if k == "un" or k == "bin" or k == "list" or k == "pair" or k == "map" or k == "setlit":
     for x in e.kids:
       let b = agg_bad(g, x)
       if b != nil: return b
@@ -25313,7 +25841,7 @@ fn default_const(g: G, e: Node) -> Bool:
     for x in e.kids:
       if not default_const(g, x): return false
     return true
-  if k == "map":
+  if k == "map" or k == "setlit":
     for x in e.kids:
       if not default_const(g, x): return false
     return true
@@ -26428,6 +26956,8 @@ fn build(var g: G, items: [Node]) -> Str:
       out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfree_in(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len); }}")
   for en in g.err_enums: out.push(etext(g, en))
   for jc in json_code(&g): out.push(jc)
+  for ec in eq_code(&g): out.push(ec)
+  for cc in cp_code(&g): out.push(cc)
   # Everything after the entry points is user code under #line directives, so they come first.
   out.push("static const char *const vu_file_names[] = {{" + join(g.cpaths, ", ") + "}};")
   if g.fns["main"].fails:
@@ -30451,7 +30981,7 @@ fn fmt_line(toks: [FTok]) -> Str:
     var space = true
     if t.k == "op" and (t.v == "," or t.v == ")" or t.v == "]" or t.v == "}}" or t.v == ":" or t.v == "." or t.v == "?"): space = false
     elif p.k == "op" and (p.v == "(" or p.v == "[" or p.v == "{{" or p.v == "."): space = false
-    elif t.k == "op" and t.v == "(" and p.k == "op" and op_word(p.v) != "" and k >= 2 and toks[k - 2].v == "fn": space = false
+    elif t.k == "op" and t.v == "(" and p.k == "op" and (op_word(p.v) != "" or p.v == "==") and k >= 2 and toks[k - 2].v == "fn": space = false
     elif t.k == "op" and (t.v == "(" or t.v == "[") and p.k == "op" and (p.v == "-" or p.v == "&") and fmt_unary(toks, k - 1): space = false
     elif t.k == "op" and t.v == "(" and (p.k != "name" or not fmt_is_kw(p.v) or p.v == "fn"):
       space = not (p.k == "name" or p.k == "str" or (p.k == "op" and (p.v == ")" or p.v == "]" or p.v == "?")))

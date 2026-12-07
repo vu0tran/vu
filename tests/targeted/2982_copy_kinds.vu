@@ -1,0 +1,69 @@
+# attack: copy of nested lists, a map of lists, a struct holding a list, a map, a plain struct and an optional of itself, a recursive enum through optionals, Int and Str sets, an Int, a plain struct value, a computed Str, a call's result, an Int-key map; the copy changed, the original not (checked against Python)
+# expect: output [[1,2],[3]] [[1,2,9],[3],[7]] | {"a":[1],"b":[2,3]} {"a":[1,5],"b":[2,3],"c":[]} | {"name":"d","tags":["t"],"meta":{"k":[1]},"at":{"x":1,"y":2},"parent":{"name":"p","tags":[],"meta":{},"at":{"x":0,"y":0},"parent":null}} {"name":"d!","tags":["t","u"],"meta":{"k":[1,2]},"at":{"x":5,"y":2},"parent":{"name":"p","tags":[],"meta":{},"at":{"x":0,"y":0},"parent":null}} | 8 8 {"Node":{"l":{"Leaf":{"v":1}},"r":{"Node":{"l":{"Leaf":{"v":2}},"r":null,"label":"xy"}},"label":"abc"}} | 1 2 false | 2 1 | 5 3 hix ["a","b"] | a az true
+type P:
+  x: Int
+  y: Int
+
+type Doc:
+  name: Str
+  tags: [Str]
+  meta: {Str: [Int]}
+  at: P
+  parent: Doc?
+
+type Tree:
+  Leaf(v: Int)
+  Node(l: Tree?, r: Tree?, label: Str)
+
+fn sum(t: Tree?) -> Int:
+  if x = t:
+    match x:
+      Leaf(v): return v
+      Node(l, r, label): return sum(l) + sum(r) + label.len
+  return 0
+
+fn mk() -> [Str]:
+  return ["a", "b"]
+
+fn main():
+  var out: [Str] = []
+  var xs = [[1, 2], [3]]
+  var ys = copy(xs)
+  ys[0].push(9)
+  ys.push([7])
+  out.push(to_json(xs) + " " + to_json(ys))
+  var m: {Str: [Int]} = {"a": [1], "b": [2, 3]}
+  var m2 = copy(m)
+  m2["a"].push(5)
+  m2["c"] = []
+  out.push(to_json(m) + " " + to_json(m2))
+  var d = Doc("d", ["t"], {"k": [1]}, P(1, 2), Doc("p", [], {}, P(0, 0), nil))
+  var d2 = copy(d)
+  d2.name += "!"
+  d2.tags.push("u")
+  d2.meta["k"].push(2)
+  d2.at.x = 5
+  out.push(to_json(d) + " " + to_json(d2))
+  let t: Tree? = Node(Leaf(1), Node(Leaf(2), nil, "xy"), "abc")
+  let t2 = copy(t)
+  out.push("{sum(t)} {sum(t2)} " + to_json(t2))
+  var s: Set[Int] = {0}
+  s.remove(0)
+  s.add(1)
+  var s2 = copy(s)
+  s2.add(2)
+  out.push("{s.len} {s2.len} {s == s2}")
+  var ss: Set[Str] = {"a", "b"}
+  var ss2 = copy(ss)
+  ss2.remove("a")
+  out.push("{ss.len} {ss2.len}")
+  let n = copy(5)
+  let q = copy(P(3, 4))
+  let st = copy("hi" + "x")
+  let fr = copy(mk())
+  out.push("{n} {q.x} {st} " + to_json(fr))
+  var im: {Int: Str} = {1: "a"}
+  var im2 = copy(im)
+  im2[1] += "z"
+  out.push(im[1] + " " + im2[1] + " {copy(xs) == xs}")
+  print(" | ".join(out))

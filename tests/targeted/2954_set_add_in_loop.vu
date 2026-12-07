@@ -1,0 +1,7 @@
+# attack: adding to a set while a loop borrows it (iterator invalidation) is rejected
+# expect: reject can't be modified while the loop/binding
+fn main():
+  var s = {1, 2}
+  for x in s:
+    if x == 1: s.add(3)
+  print("{s.len}")

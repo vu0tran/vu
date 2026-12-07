@@ -1,0 +1,6 @@
+# attack: s.add(x) on a let set is a change, rejected as for any let
+# expect: reject 's' can't be modified; declare it with 'var'
+fn main():
+  let s = {1}
+  s.add(2)
+  print("{s.len}")

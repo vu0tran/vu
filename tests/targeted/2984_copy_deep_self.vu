@@ -1,0 +1,48 @@
+# attack: copy of a 300,000-node linked list (compared with == after), xs[0] = copy(xs[1]) through a var parameter, xs = copy(xs), m[a] = copy(m[b]), copies of empty lists and maps, a tuple holding a set
+# expect: output 299999 299999 -1 true false | 3 2 | 2 1 | 0 1 0 1 | 1 2 1 2
+type Node:
+  v: Int
+  next: Node?
+
+fn build(n: Int) -> Node?:
+  var head: Node? = nil
+  for i in 0..n: head = Node(i, head)
+  return head
+
+fn top(n: Node?) -> Int:
+  if x = n: return x.v
+  return -1
+
+fn grow(var xs: [[Int]]):
+  xs[0] = copy(xs[1])
+  xs[0].push(5)
+
+fn main():
+  var out: [Str] = []
+  let a = build(300000)
+  let b = copy(a)
+  var d = copy(a)
+  d = Node(-1, d)
+  out.push("{top(a)} {top(b)} {top(d)} {a == b} {a == d}")
+  var xs = [[1], [2, 3]]
+  grow(&xs)
+  xs = copy(xs)
+  out.push("{xs[0].len} {xs[1].len}")
+  var m: {Str: [Str]} = {"a": [], "b": ["x"]}
+  m["a"] = copy(m["b"])
+  m["a"].push("y")
+  out.push("{m["a"].len} {m["b"].len}")
+  var empty: [Str] = []
+  var ec = copy(empty)
+  ec.push("z")
+  var em: {Str: [Int]} = {}
+  var emc = copy(em)
+  emc["q"] = [1]
+  out.push("{empty.len} {ec.len} {em.len} {emc.len}")
+  let es: Set[Str] = {"e"}
+  let tp = (es, [1])
+  var tc = copy(tp)
+  tc.1.push(2)
+  tc.0.add("f")
+  out.push("{tp.0.len} {tc.0.len} {tp.1.len} {tc.1.len}")
+  print(" | ".join(out))
