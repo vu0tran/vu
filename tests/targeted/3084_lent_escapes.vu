@@ -1,0 +1,56 @@
+# attack: a let of a lent result returned, stored in a struct, pushed, moved, assigned to the root, then everything mutated
+# expect: output [1,2,9,] [7,4,] [1,8,][3,4,] [3,4,5,] [60,4,]
+type Ast:
+  L: [Int]
+  a: [Int]
+
+type Hold:
+  xs: [Int]
+
+fn items(t: Ast, l: Int) -> [Int]:
+  var o = t.L[t.a[l]..t.a[l] + 2]
+  return o
+
+fn ret1(t: Ast) -> [Int]:
+  let v = items(t, 0)
+  return v
+
+fn ret2(t: Ast) -> Hold:
+  let v = items(t, 1)
+  return Hold(v)
+
+fn many(t: Ast) -> [[Int]]:
+  var out: [[Int]] = []
+  let v = items(t, 0)
+  out.push(v)
+  let w = items(t, 1)
+  let w2 = w
+  out.push(w2)
+  return out
+
+fn put(var t: Ast):
+  let v = items(t, 1)
+  t.L = v
+
+fn tail(t: Ast) -> [Int]:
+  return items(t, 1)
+
+fn show(xs: [Int]) -> Str:
+  var s = "["
+  for x in xs: s = s + "{x},"
+  return s + "]"
+
+fn main():
+  var t = Ast([1, 2, 3, 4], [0, 2])
+  var r = ret1(t)
+  var h = ret2(t)
+  var m = many(t)
+  var u = tail(t)
+  t.L[0] = 50
+  t.L[2] = 60
+  r.push(9)
+  h.xs[0] = 7
+  m[0][1] = 8
+  u.push(5)
+  put(&t)
+  print("{show(r)} {show(h.xs)} {show(m[0])}{show(m[1])} {show(u)} {show(t.L)}")

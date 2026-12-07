@@ -1,0 +1,46 @@
+# attack: lent calls in method syntax with var-receiver methods writing the root, recursion, Shared values and par loops
+# expect: output 1,2,3,3045;30.4.5.3045 150;891 789;789 891 789 891 3 9
+type Ast:
+  L: [Int]
+  a: [Int]
+  n: Int
+
+fn items(t: Ast, l: Int) -> [Int]:
+  var o = t.L[t.a[l]..t.a[l] + 3]
+  return o
+
+fn bump(var t: Ast, v: Int):
+  t.L[t.a[1]] = v
+  t.n += 1
+
+fn more(var t: Ast):
+  t.L.push(t.n)
+
+fn rec(t: Ast, l: Int, d: Int) -> [Int]:
+  if d == 0: return items(t, l)
+  return rec(t, 1 - l, d - 1)
+
+fn sum(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s = s * 10 + x
+  return s
+
+fn main():
+  var t = Ast([1, 2, 3, 4, 5, 6], [0, 2], 0)
+  var o = ""
+  for x in t.items(0):
+    t.bump(x * 10)
+    o = o + "{x},"
+  let v = t.items(1)
+  o = o + "{sum(v)};"
+  for x in t.items(1):
+    t.more()
+    o = o + "{x}."
+  o = o + "{sum(rec(t, 0, 3))} {sum(rec(t, 0, 4))};"
+  let sh = share(Ast([7, 8, 9, 1], [0, 1], 0))
+  o = o + "{sum(items(sh.value, 1))} {sum(sh.value.items(0))};"
+  var tot = [0, 0, 0, 0]
+  par for i in 0..4:
+    tot[i] = sum(items(sh.value, i % 2))
+  o = o + "{tot[0]} {tot[1]} {tot[2]} {tot[3]} {t.n} {t.L.len}"
+  print(o)

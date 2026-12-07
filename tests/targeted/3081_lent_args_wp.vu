@@ -1,0 +1,71 @@
+# attack: lent list arguments next to a var argument whose callee writes (transitively, mutually recursive) the lent path, a disjoint path, or grows it
+# expect: output 3 3 56 234 234 234 7 1000
+type Ast:
+  L: [Int]
+  a: [Int]
+  b: [Int]
+
+type Prog:
+  t: Ast
+  u: Ast
+  log: [Int]
+  n: Int
+
+fn items(t: Ast, l: Int) -> [Int]:
+  if l < 0: return []
+  let s = t.a[l]
+  var o = t.L[s..s + t.b[l]]
+  return o
+
+fn deep(var g: Prog, d: Int):
+  if d == 0:
+    g.t.L[0] = -1
+    g.t.L[1] = -2
+    return
+  g.n += 1
+  deeper(&g, d - 1)
+
+fn deeper(var g: Prog, d: Int):
+  deep(&g, d)
+
+fn sumw(xs: [Int], var g: Prog) -> Int:
+  deep(&g, 3)
+  var s = 0
+  for x in xs: s += x
+  return s
+
+fn sumu(xs: [Int], var g: Prog) -> Int:
+  g.u.L[0] = 1000
+  g.log.push(5)
+  var s = 0
+  for x in xs: s = s * 10 + x
+  return s
+
+fn sumt(var g: Prog, xs: [Int]) -> Int:
+  var s = 0
+  for i in 0..xs.len:
+    g.t = Ast([0, 0, 0, 0], [0, 0], [2, 2])
+    s = s * 10 + xs[i]
+  return s
+
+fn sump(xs: [Int], var g: Prog) -> Int:
+  var s = 0
+  for x in xs:
+    g.t.L.push(x)
+    s = s * 10 + x
+  return s
+
+fn mk() -> Prog:
+  return Prog(Ast([1, 2, 3, 4], [0, 1], [2, 3]), Ast([5, 6, 7], [0, 1], [2, 2]), [], 0)
+
+fn main():
+  var g = mk()
+  let a = sumw(items(g.t, 0), &g)
+  var g2 = mk()
+  let b = sumu(items(g2.u, 0), &g2)
+  let c = sumu(items(g2.t, 1), &g2)
+  var g3 = mk()
+  let d = sumt(&g3, items(g3.t, 1))
+  var g4 = mk()
+  let e = sump(items(g4.t, 1), &g4)
+  print("{a} {g.n} {b} {c} {d} {e} {g4.t.L.len} {g2.u.L[0]}")

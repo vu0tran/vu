@@ -339,6 +339,23 @@ type G:
   vr_on: Bool = false        # making such a copy: a return of a parameter's string lends it
   vr_params: {Str: Bool} = {}   # (its parameters that aren't own)
   vr_ids: {Int: Bool} = {}   # call node ids whose result may be a lent string (vr_call_ok)
+  # Lent lists (see c4_stmt.vu): a function returning a list of plain values whose every return is a
+  # slice of a read-only parameter's list, [], or a call to another such function (vl_prepare)
+  vl_ok: {Str: Bool} = {}
+  vl_lp: {Str: Str} = {}     # name#j -> the path under parameter j its result may point into (soft_path's form)
+  vl_want: [Str] = []        # those whose lending copy is used (fn_f__vl: gen_vl_copies)
+  vl_done: {Str: Bool} = {}
+  vl_on: Bool = false        # making such a copy: its returns of slices are views
+  vl_ids: {Int: Bool} = {}   # call node ids whose result may be lent
+  vl_lets: {Int: Bool} = {}  # let node id -> a lent list (the rest of its block only reads it: vl_reads)
+  vl_params: {Str: Int} = {} # (making a lending copy: its read-only parameters)
+  cond_drops: {Int: Bool} = {}  # hidden locals holding what a lending copy returned: dropped if it has a capacity
+  # What a function may change under each of its var parameters (wp_prepare): name#j -> the paths
+  # (soft_path's form; "" all of it); absent: anything. A call passing &x changes only those under x.
+  wp: {Str: [Str]} = {}
+  wsub: [Str] = []           # (write_check: the paths under the place that change, while wsub_on)
+  wsub_on: Bool = false
+  args_fn: Str = ""          # (the function call_args is making the arguments of, set by call_user)
   stack_n: Int = 0           # the length of the stack list stack_uses_ok is checking
   # buffers reused across a loop's passes (spare_prep): let node id -> the hidden variable before the
   # loop that keeps a buffer between passes; variable index -> that hidden variable (its drop gives
@@ -2073,6 +2090,8 @@ fn local_drop(g: G, v: Int) -> Str:
   # (var_lv: a local map that a loop fetching ahead reaches through a pointer, each_as_range and
   # each_str_pf, is dropped through it when the loop returns)
   let lv = var_lv(g, v)
+  # (a lending copy's result: a view, never freed, has no capacity)
+  if v in g.cond_drops: return "if (" + lv + ".cap) " + drop_code(g, g.vars[v].ty, lv)
   if v in g.spare_of:
     # (a value made fresh on each pass gives its buffer to the loop's spare instead: spare_prep)
     let sp = g.vars[g.spare_of[v]].cname
@@ -2158,28 +2177,93 @@ fn soft_root(g: G, v: Int) -> Int:
 fn soft_copy(var g: G, root: Int):
   soft_copy_at(&g, root, "")
 
-# The fields place code pc names under variable root's value, as C member accesses (".f_src.f_x"),
-# or "?" when it's anything else (an element, a pointer followed, a view of a view): "" is the whole
-# variable.
+# The fields and elements place code pc names under variable root's value, as C member accesses and
+# ".[]" for an element of a list or map (".f_src.f_x", ".f_pk.[].f_t"), or "?" when it's anything else
+# (a pointer followed, a view of a view, C it can't take apart): "" is the whole variable.
 fn soft_path(g: G, root: Int, pc: Str) -> Str:
   if root < 0: return "?"
   let lv = var_lv(g, root)
-  if not pc.startswith(lv): return "?"
-  let rest = pc[lv.len..pc.len]
-  var i = 0
-  while i < rest.len:
-    if i + 3 > rest.len or rest[i] != '.' or rest[i + 1] != 'f' or rest[i + 2] != '_': return "?"
-    i += 3
-    let st = i
-    while i < rest.len and is_name_char(rest[i]): i += 1
-    if i == st: return "?"
-  return rest
+  # (text in the C, as a map's key, could hold anything: brackets, commas)
+  if find_byte(pc, '"', 0) >= 0: return "?"
+  return sp_parse(pc, lv, 0)
+
+fn sp_parse(pc: Str, lv: Str, depth: Int) -> Str:
+  if pc == lv: return ""
+  if depth > 24 or pc.len <= lv.len: return "?"
+  # ... .f_name: a field
+  var k = pc.len
+  while k > 0 and is_name_char(pc[k - 1]): k -= 1
+  if k >= 1 and k + 2 < pc.len and pc[k - 1] == '.' and pc[k] == 'f' and pc[k + 1] == '_':
+    let b = sp_parse(pc[0..k - 1], lv, depth + 1)
+    if b == "?": return "?"
+    return b + pc[k - 1..pc.len]
+  # (*vu_at_L_T(&BASE, i, line)) and the like (vu_atn_, vu_vfat_, a map's vu_mget...): an element
+  if pc.len > 4 and pc[0] == '(' and pc[1] == '*' and pc[pc.len - 1] == ')':
+    let inner = pc[2..pc.len - 1]
+    if inner.startswith("vu_at_") or inner.startswith("vu_atn_") or inner.startswith("vu_vfat_") or inner.startswith("vu_mget"):
+      var i = 0
+      while i < inner.len and is_name_char(inner[i]): i += 1
+      if i + 2 > inner.len or inner[i] != '(' or inner[i + 1] != '&': return "?"
+      let e = sp_arg_end(inner, i + 2)
+      if e < 0: return "?"
+      let b = sp_parse(inner[i + 2..e], lv, depth + 1)
+      if b == "?": return "?"
+      return b + ".[]"
+    # (*(&(BASE).data[i])): an element whose index the loop around it checked
+    if inner.startswith("(&(") and inner.endswith("])"):
+      let e = sp_close(inner, 3)
+      if e < 0 or not inner[e..inner.len].startswith(").data["): return "?"
+      let b = sp_parse(inner[3..e], lv, depth + 1)
+      if b == "?": return "?"
+      return b + ".[]"
+  return "?"
+
+# The end of the C argument starting at i: the first comma outside brackets (-1: none)
+fn sp_arg_end(s: Str, i: Int) -> Int:
+  var d = 0
+  var j = i
+  while j < s.len:
+    let c = s[j]
+    if c == '(' or c == '[' or c == '{': d += 1
+    elif c == ')' or c == ']' or c == '}':
+      if d == 0: return -1
+      d -= 1
+    elif c == ',' and d == 0: return j
+    j += 1
+  return -1
+
+# The ) that closes the bracket opened just before i (-1: none)
+fn sp_close(s: Str, i: Int) -> Int:
+  var d = 0
+  var j = i
+  while j < s.len:
+    let c = s[j]
+    if c == '(' or c == '[' or c == '{': d += 1
+    elif c == ')' or c == ']' or c == '}':
+      if d == 0:
+        if c == ')': return j
+        return -1
+      d -= 1
+    j += 1
+  return -1
 
 # Whether a write under field path w (soft_path; "" the whole variable) can change the string a view
 # under path v points at: unless both are field paths and neither is under the other
+# A lent list's view (vl_hold) has "@" before its path: it points at the list's elements, not at the
+# list itself, so elements added to a list above it (w ending ".+": a push, which moves the elements
+# but keeps what they hold) leave it as it is; only the list at w itself moves.
 fn soft_overlap(v: Str, w: Str) -> Bool:
-  if v == "?" or w == "?": return true
-  return (w + ".").startswith(v + ".") or (v + ".").startswith(w + ".")
+  var vv = v
+  var lent = false
+  if v.startswith("@"):
+    vv = v[1..v.len]
+    lent = true
+  if vv == "?" or w == "?": return true
+  if w.endswith(".+"):
+    let wb = w[0..w.len - 2]
+    if lent: return vv == wb or (wb + ".").startswith(vv + ".")
+    return (wb + ".").startswith(vv + ".") or (vv + ".").startswith(wb + ".")
+  return (w + ".").startswith(vv + ".") or (vv + ".").startswith(w + ".")
 
 # soft_copy for a write to the place under field path w of root: a view of a different field (a
 # tokenizer's `let s = p.src` while it sets p.text and p.pos) keeps pointing where it does
@@ -2191,8 +2275,17 @@ fn soft_copy_at(var g: G, root: Int, w: Str):
       if g.scopes[si].soft_roots[k] == root and soft_overlap(vp, w):
         let vc = g.vars[g.scopes[si].softs[k]].cname + ""
         let own = g.scopes[si].soft_owns[k] + ""
-        if own.startswith("!"): emit(&g, own_views_code(vc, own))
-        else: emit(&g, "if (" + vc + " != &" + own + ") {{ " + own + " = vu_str_dup(" + vc + "); " + vc + " = &" + own + "; }}")
+        emit(&g, soft_copy_code(vc, own))
+
+# The C that gives view vc its own copy (once) in own: a Str's, a lent list's ("#" + own + "|" + the
+# list type's mg: its elements copied, vl_hold), or a [Str] list of views' ("!" + its flag)
+fn soft_copy_code(vc: Str, own: Str) -> Str:
+  if own.startswith("!"): return own_views_code(vc, own)
+  if own.startswith("#"):
+    let bar = find_byte(own, '|', 0)
+    let oc = own[1..bar]
+    return "if (" + vc + " != &" + oc + ") {{ " + oc + " = vu_sub_" + own[bar + 1..own.len] + "(" + vc + ", 0, " + vc + "->len, 0); " + vc + " = &" + oc + "; }}"
+  return "if (" + vc + " != &" + own + ") {{ " + own + " = vu_str_dup(" + vc + "); " + vc + " = &" + own + "; }}"
 
 # A [Str] list of views (let parts = s.split(...)): its pieces copied, once (own is "!" + its flag)
 fn own_views_code(lc: Str, own: Str) -> Str:
@@ -2214,12 +2307,16 @@ fn soft_own_now(var g: G, v: Int):
       if g.scopes[si].softs[k] == v:
         let vc = g.vars[v].cname + ""
         let own = g.scopes[si].soft_owns[k] + ""
-        if own.startswith("!"): emit(&g, own_views_code(vc, own))
-        else: emit(&g, "if (" + vc + " != &" + own + ") {{ " + own + " = vu_str_dup(" + vc + "); " + vc + " = &" + own + "; }}")
+        emit(&g, soft_copy_code(vc, own))
 
 fn write_check(var g: G, p: Place, line: Int, whole_ok: Bool):
   let v = p.root
-  soft_copy_at(&g, v, soft_path(g, v, p.code))
+  let wpath = soft_path(g, v, p.code)
+  if g.wsub_on and wpath != "?":
+    # (&p passed to a function that changes only these paths under it: wp_prepare)
+    let ws = copy_strs(g.wsub)
+    for w in ws: soft_copy_at(&g, v, wpath + w)
+  else: soft_copy_at(&g, v, wpath)
   let name = g.vars[v].name
   if p.ro: err(g, line, "this is part of a Shared value, which can't be changed: tasks on other threads may be reading it at the same time. Build a new value and share that instead")
   if not g.vars[v].mutable:
