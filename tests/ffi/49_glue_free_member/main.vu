@@ -1,0 +1,9 @@
+# attack: glue with a struct member named free and free taken as a function pointer still builds (its program's buffers aren't carved) and runs
+# expect: output 500 rounds, 300 words
+extern "../glue/alloc_ops.c":
+  fn ops_round(ffi: Ffi, n: Int) -> Int
+
+fn main(ffi: Ffi):
+  var words: [Str] = []
+  for i in 0..300: words.push("w{i}")
+  print("{ops_round(ffi, 500)} rounds, {words.len} words")
