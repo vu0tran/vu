@@ -659,6 +659,45 @@ fn vr_prepare(var g: G, items: [Node]):
     for pa in g.fns[it.name].params:
       if not pa.is_own: ps[pa.name] = true
     if ps.len > 0 and vr_returns(it.kids[1], ps): g.vr_ok[it.name] = true
+  # (wrappers: a return of another lending function's call whose arguments that aren't plain values are
+  # parts of this one's parameters, return sc.callee_name(&g, fs, &c, call); grows to a fixed point)
+  var changed = true
+  while changed:
+    changed = false
+    for it in items:
+      if it.k != "fn" or it.op == "extern" or it.op == "sig" or it.kids.len < 2 or it.name == "main": continue
+      if it.name in g.vr_ok or not (it.name in g.fns) or it.name in g.gfn_nodes or g.fns[it.name].fails or g.fns[it.name].ret != "Str": continue
+      var ps: {Str: Bool} = {}
+      for pa in g.fns[it.name].params:
+        if not pa.is_own: ps[pa.name] = true
+      if ps.len > 0 and vr_wraps(g, it.kids[1], ps, it):
+        g.vr_ok[it.name] = true
+        changed = true
+
+fn vr_wraps(g: G, e: Node, ps: {Str: Bool}, f: Node) -> Bool:
+  if e.k == "lambda" or e.k == "fnstmt": return false
+  if e.k == "return" and e.kids.len == 1 and vr_wrap_ok(g, e.kids[0], ps, f): return true
+  for c in e.kids:
+    if vr_wraps(g, c, ps, f): return true
+  return false
+
+# Whether x is a call of a function with a lending copy (vr_ok) whose every argument that isn't a plain
+# value is a parameter of ps or a part of one (or & of one), so the string it may lend is inside them.
+# f: the function being prepared (blank while generating: then lookup says whether a local hides it)
+fn vr_wrap_ok(g: G, x: Node, ps: {Str: Bool}, f: Node) -> Bool:
+  if x.k != "call" or x.kids.len == 0 or x.kids[0].k != "name" or not (x.kids[0].name in g.vr_ok): return false
+  let cn = x.kids[0].name
+  if x.kids.len - 1 != g.fns[cn].params.len: return false
+  if f.kids.len > 0 and names_local(f, cn): return false
+  if f.kids.len == 0 and lookup(g, cn) >= 0: return false
+  for j in 1..x.kids.len:
+    let a = x.kids[j]
+    if a.k != "arg" or a.name != "" or a.kids.len != 1: return false
+    if is_scalar(g.fns[cn].params[j - 1].ty): continue
+    if a.kids[0].k == "ref":
+      if a.kids[0].kids.len == 0 or not vr_syn_place(a.kids[0].kids[0]) or not (root_name_node(a.kids[0].kids[0]) in ps): return false
+    elif not vr_syn_place(a.kids[0]) or not (root_name_node(a.kids[0]) in ps): return false
+  return true
 
 fn vr_returns(e: Node, ps: {Str: Bool}) -> Bool:
   if e.k == "lambda" or e.k == "fnstmt": return false

@@ -1,0 +1,63 @@
+# attack: functions returning another lending function's call get lending copies too: chains of wrappers, recursion, a var parameter changed before the return, a scalar argument computed by a call, compared and let-bound results while the source changes; a call on a local's string (wloc) and a local hiding the function's name (wshadow) must not lend (checked in Python)
+# expect: output 1105201 465 33 renamed8
+type P:
+  name: Str
+  tags: [Str]
+  n: Int
+
+fn nm(p: P, i: Int) -> Str:
+  if i < 0: return "neg{i}"
+  if i < p.tags.len: return p.tags[i]
+  return p.name
+
+fn w1(p: P, i: Int) -> Str:
+  if i > 100: return "big"
+  return nm(p, i)
+
+fn w2(q: P, k: Int) -> Str:
+  return w1(q, k - 1)
+
+fn wloc(p: P, i: Int) -> Str:
+  var t = P(p.name + "-copy", ["x{i}", "y"], 0)
+  return nm(t, i)
+
+fn wvar(var p: P, i: Int) -> Str:
+  p.tags.push("pushed{i}")
+  p.name = "renamed{i}"
+  return nm(p, p.tags.len - 1 if i % 2 == 0 else 99)
+
+fn wrec(p: P, i: Int) -> Str:
+  if i <= 0: return nm(p, 0)
+  return wrec(p, i - 1)
+
+fn wshadow(p: P, i: Int) -> Str:
+  let nm = "local{i}"
+  return nm
+
+fn wnamed(p: P, i: Int) -> Str:
+  return nm(p, idx(p, i))
+
+fn idx(p: P, i: Int) -> Int:
+  return (i * 7 + p.n) % (p.tags.len + 2)
+
+fn main():
+  var p = P("alpha", ["t0", "t1", "t2"], 3)
+  var hits = 0
+  var total = 0
+  for i in -2..8:
+    if w1(p, i) == "t1": hits += 1
+    if w2(p, i) != "alpha": hits += 10
+    if wloc(p, i) == "x0": hits += 100
+    if wrec(p, i) == "t0": hits += 10000
+    if wnamed(p, i) == p.name: hits += 100000
+    if wshadow(p, i) == "local3": hits += 1000000
+    total += w1(p, i).len + w2(p, i + 200).len + wloc(p, i).len + wrec(p, i).len + wshadow(p, i).len + wnamed(p, i).len
+    let v = w1(p, i)
+    p.tags.push("n{i}")
+    p.name = p.name + "!"
+    total += v.len
+    let u = wvar(&p, i)
+    total += u.len
+    if wvar(&p, i + 1) == "renamed{i + 1}": hits += 1000
+    total += (w1(p, 1) + w2(p, 3)).len
+  print("{hits} {total} {p.tags.len} {p.name}")
