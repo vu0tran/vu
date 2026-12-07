@@ -3114,27 +3114,44 @@ fn parse_match(var p: Parser) -> Node:
       while true:
         la.names.push(match_lit(&p))
         if not accept_op(&p, ","): break
+      no_bar(p)
       let lb = parse_block(&p)
       la.kids.push(lb)
       n.kids.push(la)
       continue
-    let pt = expect_tok(&p, "name", "", "a pattern like Num(v), a value like 1 or \"a\", or _")
-    var arm = new_node(&p, "arm", pt.line)
-    arm.name = pt.v
-    if at_op(p, ".") and peek_k(p, 1) == "name":
-      skip(&p)
-      arm.name += "." + take_v(&p)   # a variant of an enum from a module: geo.Circle(r)
-    if accept_op(&p, "("):
-      arm.flag = true
-      while not at_op(p, ")"):
-        arm.names.push(expect_v(&p, "name", "", ""))
-        if not accept_op(&p, ","): break
-      expect(&p, "op", ")", "")
+    var arm = parse_pattern(&p, "arm")
+    # (more variants for the same arm: Green, Blue:  Num(v), Neg(v):  kept as "alt" nodes after the
+    # body, so arm.kids[0] stays the body and arm.names the names it binds)
+    var alts: [Node] = []
+    while accept_op(&p, ","):
+      let al = parse_pattern(&p, "alt")
+      alts.push(al)
+    no_bar(p)
     let body = parse_block(&p)
     arm.kids.push(body)
+    for al in alts: arm.kids.push(copy_node(al))
     n.kids.push(arm)
   skip(&p)
   return n
+
+# One pattern of an enum match arm: Name, Name(a, b), geo.Name(a) or _
+fn parse_pattern(var p: Parser, k: Str) -> Node:
+  let pt = expect_tok(&p, "name", "", "a pattern like Num(v), a value like 1 or \"a\", or _")
+  var arm = new_node(&p, k, pt.line)
+  arm.name = pt.v
+  if at_op(p, ".") and peek_k(p, 1) == "name":
+    skip(&p)
+    arm.name += "." + take_v(&p)   # a variant of an enum from a module: geo.Circle(r)
+  if accept_op(&p, "("):
+    arm.flag = true
+    while not at_op(p, ")"):
+      arm.names.push(expect_v(&p, "name", "", ""))
+      if not accept_op(&p, ","): break
+    expect(&p, "op", ")", "")
+  return arm
+
+fn no_bar(p: Parser):
+  if at_op(p, "|"): report(p.ctx, cur_line(p), "write several values of an arm with commas: 1, 2:  or  Green, Blue:")
 
 # One value of a match arm, as text the checker reads: "i:N" (an Int), "c:N" (a Byte), "s:TEXT" (a
 # Str), "r:LO:HI" or "cr:LO:HI" (a range of Ints or Bytes, both ends included).
@@ -13829,25 +13846,29 @@ fn s_match(var g: G, n: Node) -> Bool:
   var vnames: [Str] = []
   for v in g.enums[t].variants: vnames.push(v.name[prefix.len..v.name.len])
   for ai in 1..n.kids.len:
-    let arm = n.kids[ai]
-    # A qualified arm (geo.Circle) names the module itself.
-    var pname = arm.name + ""
-    if pname != "_":
-      if find_sub(pname, ".", 0) >= 0: pname = replace_all(pname, ".", "__")
-      else: pname = prefix + arm.name
-    if pname == "_":
-      if arm.flag: err(g, arm.line, "'_' matches anything and takes no names")
-      if dflt >= 0: err(g, arm.line, "'_' is already used on line {lnum(dline)}")
-      dflt = ai
-      dline = arm.line
-      continue
-    if not (pname in g.variants and g.variants[pname] == template_of(g, t)):
-      err(g, arm.line, arm.name + " is not a variant of " + disp(t) + " (its variants are: " + join(vnames, ", ") + ")")
-    if pname in seen: err(g, arm.line, arm.name + " is matched twice (also on line {lnum(seen[pname])})")
-    seen[pname] = arm.line
-    let nf = g.enums[t].variants[variant_index(g, t, pname)].fields.len
-    if arm.flag and arm.names.len != nf:
-      err(g, arm.line, arm.name + " holds {nf} value(s), so write " + arm.name + "(...) with {nf} name(s) (use _ for one you don't need)")
+    let pats = arm_pats(n.kids[ai])
+    for pi in 0..pats.len:
+      let arm = pats[pi]
+      # A qualified arm (geo.Circle) names the module itself.
+      var pname = arm.name + ""
+      if pname != "_":
+        if find_sub(pname, ".", 0) >= 0: pname = replace_all(pname, ".", "__")
+        else: pname = prefix + arm.name
+      if pname == "_":
+        if pats.len > 1: err(g, arm.line, "'_' can't be one of an arm's several patterns: it matches anything, so give it an arm of its own, last")
+        if arm.flag: err(g, arm.line, "'_' matches anything and takes no names")
+        if dflt >= 0: err(g, arm.line, "'_' is already used on line {lnum(dline)}")
+        dflt = ai
+        dline = arm.line
+        continue
+      if not (pname in g.variants and g.variants[pname] == template_of(g, t)):
+        err(g, arm.line, arm.name + " is not a variant of " + disp(t) + " (its variants are: " + join(vnames, ", ") + ")")
+      if pname in seen: err(g, arm.line, arm.name + " is matched twice (also on line {lnum(seen[pname])})")
+      seen[pname] = arm.line
+      let nf = g.enums[t].variants[variant_index(g, t, pname)].fields.len
+      if arm.flag and arm.names.len != nf:
+        err(g, arm.line, arm.name + " holds {nf} value(s), so write " + arm.name + "(...) with {nf} name(s) (use _ for one you don't need)")
+    if pats.len > 1: or_names(&g, t, prefix, pats)
   var missing: [Str] = []
   for vn in vnames:
     if not (prefix + vn in seen): missing.push(vn)
@@ -13865,16 +13886,19 @@ fn s_match(var g: G, n: Node) -> Bool:
     if n.kids[ai].name != "_": arms.push(ai)
   for idx in 0..arms.len:
     let arm = n.kids[arms[idx]]
-    var akey = prefix + arm.name
-    if find_sub(arm.name, ".", 0) >= 0: akey = replace_all(arm.name, ".", "__")
-    let k = variant_index(g, t, akey)
+    let pats = arm_pats(arm)
+    var ks: [Int] = []
+    for pat in pats: ks.push(variant_index(g, t, pat_key(prefix, pat.name)))
+    let k = ks[0]
+    var cond = sp + "->tag == {k}"
+    for pi in 1..ks.len: cond = cond + " || " + sp + "->tag == {ks[pi]}"
     let last = idx == arms.len - 1 and dflt < 0
     if idx == 0:
       if last: open(&g, "{{")
-      else: open(&g, "if (" + sp + "->tag == {k}) {{")
+      else: open(&g, "if (" + cond + ") {{")
     else:
       if last: open(&g, "else {{")
-      else: open(&g, "else if (" + sp + "->tag == {k}) {{")
+      else: open(&g, "else if (" + cond + ") {{")
     push_scope(&g, false)
     let fields = copy_flds(g.enums[t].variants[k].fields)
     var bi = 0
@@ -13884,7 +13908,15 @@ fn s_match(var g: G, n: Node) -> Bool:
         let cname = var_cname(&g, b)
         let v = new_var(&g, b, fields[bi].ty, cname, "ref", n.flag, true, arm.line)
         declare(&g, v)
-        emit(&g, ct(g, fields[bi].ty) + " *" + cname + " = &" + payload(g, t, k, sp) + cf(fields[bi].name) + ";")
+        var at = "&" + payload(g, t, k, sp) + cf(fields[bi].name)
+        if pats.len > 1:
+          # (an arm of several variants: the field of whichever variant it is, the last one by default)
+          at = pat_field(g, t, sp, pats[pats.len - 1], ks[pats.len - 1], b)
+          var pi = pats.len - 2
+          while pi >= 0:
+            at = sp + "->tag == {ks[pi]} ? " + pat_field(g, t, sp, pats[pi], ks[pi], b) + " : " + at
+            pi -= 1
+        emit(&g, ct(g, fields[bi].ty) + " *" + cname + " = " + at + ";")
       bi += 1
     if not run_block(&g, arm.kids[0]): ends.push(snapshot(g))
     restore(&g, snap)
@@ -13900,6 +13932,58 @@ fn s_match(var g: G, n: Node) -> Bool:
   emit_drops_scope(&g, sc)
   close(&g)
   return finish_ends(&g, ends)
+
+# The patterns of enum match arm a: itself, then the variants after its first (Green, Blue:), kept after
+# its body as "alt" nodes.
+fn arm_pats(a: Node) -> [Node]:
+  var out: [Node] = [copy_node(a)]
+  for i in 1..a.kids.len:
+    if a.kids[i].k == "alt": out.push(copy_node(a.kids[i]))
+  return out
+
+fn pat_key(prefix: Str, name: Str) -> Str:
+  if find_sub(name, ".", 0) >= 0: return replace_all(name, ".", "__")
+  return prefix + name
+
+# &payload.field for the field pattern pat (variant number k) binds to name b
+fn pat_field(g: G, t: Str, sp: Str, pat: Node, k: Int, b: Str) -> Str:
+  let fields = g.enums[t].variants[k].fields
+  for i in 0..pat.names.len:
+    if pat.names[i] == b and i < fields.len: return "&" + payload(g, t, k, sp) + cf(fields[i].name)
+  return "NULL"
+
+# An arm of several variants binds the same names in each, with the same types.
+fn or_names(var g: G, t: Str, prefix: Str, pats: [Node]):
+  var first: {Str: Str} = {}
+  var firsts: [Str] = []
+  for pi in 0..pats.len:
+    let pat = pats[pi]
+    let key = pat_key(prefix, pat.name)
+    if not (key in g.variants) or pat.name == "_": return
+    let fields = copy_flds(g.enums[t].variants[variant_index(g, t, key)].fields)
+    var got: {Str: Str} = {}
+    var gots: [Str] = []
+    for i in 0..pat.names.len:
+      let b = pat.names[i]
+      if b == "_" or i >= fields.len: continue
+      if b in got: err(g, pat.line, "'" + b + "' is bound twice in " + pat.name)
+      got[b] = fields[i].ty + ""
+      gots.push(b + "")
+    if pi == 0:
+      first = got
+      firsts = gots
+      continue
+    var same = gots.len == firsts.len
+    for b in gots:
+      if not (b in first): same = false
+    if not same:
+      var a = "nothing"
+      if firsts.len > 0: a = join(firsts, ", ")
+      var c = "nothing"
+      if gots.len > 0: c = join(gots, ", ")
+      err(g, pat.line, "each variant of an arm must bind the same names: " + pats[0].name + " binds " + a + ", " + pat.name + " binds " + c + " (give the others an arm of their own)")
+    for b in gots:
+      if first[b] != got[b]: err(g, pat.line, "'" + b + "' is " + tn(first[b]) + " in " + pats[0].name + " but " + tn(got[b]) + " in " + pat.name + ": an arm of several variants binds each name with one type")
 
 # match on an Int, a Byte or a Str, with arms of values (1, 2:  0..10:  'a'..='z':  "add":) and a '_'
 # arm: an if chain, each value compared before any arm runs, so the arms may change the matched
@@ -13934,6 +14018,7 @@ fn match_values(var g: G, n: Node) -> Bool:
     let arm = n.kids[ai]
     if arm.op != "lit":
       if arm.name != "_": err(g, arm.line, disp(arm.name) + " isn't a value: this match's arms are values like 1, 0..10, 'a' or \"text\", and '_' for the rest")
+      if arm_pats(arm).len > 1: err(g, arm.line, "'_' can't be one of an arm's several patterns: it matches anything, so give it an arm of its own, last")
       if arm.flag: err(g, arm.line, "'_' matches anything and takes no names")
       if dflt >= 0: err(g, arm.line, "'_' is already used on line {lnum(dline)}")
       dflt = ai
@@ -14024,6 +14109,7 @@ fn match_result(var g: G, n: Node) -> Bool:
     if pname != "ok" and pname != "err" and pname != "_":
       err(g, arm.line, "a call that can fail is matched with ok(value) and err(message) arms, not " + pname)
     if pname in arms: err(g, arm.line, "'" + pname + "' is matched twice")
+    if arm_pats(arm).len > 1: err(g, arm.line, "ok and err bind different kinds of values, so each takes an arm of its own")
     var want = 1
     if pname == "_" or (pname == "ok" and t == "~void"): want = 0
     if arm.names.len > want: err(g, arm.line, "'" + pname + "' takes {want} name(s)")

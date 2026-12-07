@@ -1,0 +1,15 @@
+# attack: an or-arm's binding borrows the matched list element like any arm's
+# expect: reject 'ts' can't be
+type Tok:
+  Num(v: Int)
+  Neg(v: Int)
+  Word(v: Str)
+  End
+
+fn main():
+  var ts = [Num(1), Neg(2)]
+  match ts[1]:
+    Num(v), Neg(v):
+      ts.push(End)
+      print("{v}")
+    _: print("x")

@@ -3114,27 +3114,44 @@ fn parse_match(var p: Parser) -> Node:
       while true:
         la.names.push(match_lit(&p))
         if not accept_op(&p, ","): break
+      no_bar(p)
       let lb = parse_block(&p)
       la.kids.push(lb)
       n.kids.push(la)
       continue
-    let pt = expect_tok(&p, "name", "", "a pattern like Num(v), a value like 1 or \"a\", or _")
-    var arm = new_node(&p, "arm", pt.line)
-    arm.name = pt.v
-    if at_op(p, ".") and peek_k(p, 1) == "name":
-      skip(&p)
-      arm.name += "." + take_v(&p)   # a variant of an enum from a module: geo.Circle(r)
-    if accept_op(&p, "("):
-      arm.flag = true
-      while not at_op(p, ")"):
-        arm.names.push(expect_v(&p, "name", "", ""))
-        if not accept_op(&p, ","): break
-      expect(&p, "op", ")", "")
+    var arm = parse_pattern(&p, "arm")
+    # (more variants for the same arm: Green, Blue:  Num(v), Neg(v):  kept as "alt" nodes after the
+    # body, so arm.kids[0] stays the body and arm.names the names it binds)
+    var alts: [Node] = []
+    while accept_op(&p, ","):
+      let al = parse_pattern(&p, "alt")
+      alts.push(al)
+    no_bar(p)
     let body = parse_block(&p)
     arm.kids.push(body)
+    for al in alts: arm.kids.push(copy_node(al))
     n.kids.push(arm)
   skip(&p)
   return n
+
+# One pattern of an enum match arm: Name, Name(a, b), geo.Name(a) or _
+fn parse_pattern(var p: Parser, k: Str) -> Node:
+  let pt = expect_tok(&p, "name", "", "a pattern like Num(v), a value like 1 or \"a\", or _")
+  var arm = new_node(&p, k, pt.line)
+  arm.name = pt.v
+  if at_op(p, ".") and peek_k(p, 1) == "name":
+    skip(&p)
+    arm.name += "." + take_v(&p)   # a variant of an enum from a module: geo.Circle(r)
+  if accept_op(&p, "("):
+    arm.flag = true
+    while not at_op(p, ")"):
+      arm.names.push(expect_v(&p, "name", "", ""))
+      if not accept_op(&p, ","): break
+    expect(&p, "op", ")", "")
+  return arm
+
+fn no_bar(p: Parser):
+  if at_op(p, "|"): report(p.ctx, cur_line(p), "write several values of an arm with commas: 1, 2:  or  Green, Blue:")
 
 # One value of a match arm, as text the checker reads: "i:N" (an Int), "c:N" (a Byte), "s:TEXT" (a
 # Str), "r:LO:HI" or "cr:LO:HI" (a range of Ints or Bytes, both ends included).

@@ -1,0 +1,15 @@
+# attack: arm variants binding different names
+# expect: reject each variant of an arm must bind the same names: Num binds v, Neg binds w
+type Tok:
+  Num(v: Int)
+  Neg(v: Int)
+  Word(v: Str)
+  End
+
+fn f(t: Tok) -> Int:
+  match t:
+    Num(v), Neg(w): return v
+    _: return 0
+
+fn main():
+  print("{f(End)}")

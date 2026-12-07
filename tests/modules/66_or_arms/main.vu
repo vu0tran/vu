@@ -1,0 +1,19 @@
+# attack: or-arms with module-qualified variants (geo.A, geo.B) and with variants imported by from
+# expect: output 2 5 7 0 round round
+import geo
+from geo import Circle, Square, Rect, Dot
+
+fn kind(s: geo.Shape) -> Str:
+  match s:
+    geo.Circle(_), geo.Square(_): return "round"
+    geo.Rect(_, _), geo.Dot: return "flat"
+
+fn main():
+  let xs = [geo.Circle(2), Square(5), Rect(7, 1), Dot]
+  var out = ""
+  for s in xs:
+    match s:
+      Circle(r), Square(r): out += "{r} "
+      Rect(w, _): out += "{w} "
+      Dot: out += "{geo.size(s)}"
+  print(out + " " + kind(xs[0]) + " " + kind(xs[1]))

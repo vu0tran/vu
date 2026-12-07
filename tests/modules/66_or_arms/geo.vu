@@ -1,0 +1,11 @@
+type Shape:
+  Circle(r: Int)
+  Square(r: Int)
+  Rect(w: Int, h: Int)
+  Dot
+
+fn size(s: Shape) -> Int:
+  match s:
+    Circle(r), Square(r): return r
+    Rect(w, _): return w
+    Dot: return 0

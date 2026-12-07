@@ -319,6 +319,9 @@ fn show(t: Token) -> Str:
 
 - Variants are created like functions (`Num(1)`, `Word(text: "hi")`) or by name (`End`).
   Variant names are top-level names, so they must be unique in their module.
+- An arm may name several variants, with commas: `Red, Orange: return "warm"`. If they bind
+  values, each binds the same names with the same types, at any position: `Num(v), Pair(_, v):
+  return v`. A `_` is an arm of its own, and `|` isn't used (`End | Num(_)` is an error).
 - `match` must handle every variant or end with a `_:` arm, and a `_` arm when every variant
   is already handled is an error (it would never run). `_` also skips a value: `Num(_):`.
 - Bindings follow the same rules as `if v = opt`: they borrow from the matched value, which

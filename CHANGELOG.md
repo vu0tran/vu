@@ -9938,3 +9938,26 @@ Tests 2903 (18 (a, b, k, inclusive) cases including Int's ends, against Python's
 steps, a comprehension, break and continue, nesting), 2904 (a runtime magnitude of 0 panics), 2905
 (literal 0), 2906 (par), 2907 (a down loop nested in a versioned loop keeps its check and panics at
 index 5).
+
+## Small syntax: several variants to an enum arm (branch vu-syntax7)
+
+Literal arms already took several values (`1, 2, 3:`); enum arms now do too: `Red, Orange: ...`,
+`Num(v), Neg(v), Pair(_, v): return v`. Bindings are allowed when every variant binds the same set
+of names with the same types (positions may differ: each name points into whichever variant the value
+is, `T *v = tag == k1 ? &p1.v : &p2.v`), checked per arm with messages naming both variants ("each
+variant of an arm must bind the same names: Num binds v, Neg binds w", "'v' is Int in Num but Str in
+Word"). The rule is the simplest one that keeps a binding one place with one type, so the arm's body
+is compiled once and borrows as any arm does (`match var` writes through, a list element stays
+frozen). `_` can't be one of several patterns, `|` is reported with the comma form, and `ok`/`err`
+can't share an arm (they bind different kinds of values).
+
+The parser keeps the extra variants as `alt` nodes after the arm's body (c1_front.vu
+`parse_pattern`), so `arm.kids[0]` is still the body and `arm.names` the names it binds for every
+walker that declares, resolves or scans (none needed a change); only `s_match` reads them
+(`arm_pats`, `or_names`, `pat_field` in c4_stmt.vu). Programs without or-arms compile to the same C.
+
+Tests 2908 (fieldless arms, same names at different positions, `match var` writing through, a
+generic enum, a call's result), 2909-2918 (different names, types, a variant twice, `_`, `|`, a
+missing variant and a needless `_` still reported, a name bound on one side only, ok/err, the borrow
+of a list element), tests/modules/66_or_arms (qualified `geo.Circle(_), geo.Square(_)` and variants
+imported with `from`, also with VU_SPLIT=always).
