@@ -10260,4 +10260,5 @@ Attack rounds (tests 2937-2949), each test against the build with `VU_BCE=0`:
 
 Each new test passed tests/try.sh where run (2941, 2945, 2946, 2949: ASan, UBSan clean, the C
 audited) and tests/run_quick.sh with the bounds, hoisting, versioning, SoA and split tests (111
-passed). Not checked: the full gate, Linux, arm64, ThreadSanitizer.
+passed); the whole targeted suite passed (1681). Not checked: the full gate, Linux, arm64,
+ThreadSanitizer.
