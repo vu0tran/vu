@@ -10264,6 +10264,6 @@ Attack rounds:
    Found by reading, before any test failed: glibc's malloc.h declares free and realloc again after
    the macros (would not compile), and a declaration of its own of either; both now turn carving off.
 
-Not checked: Linux (glibc's allocator, `tests/run_memory.sh`'s resident-memory tests), the sanitizer
-half of run_ffi.py (macOS's AddressSanitizer has no leak detection, so those cases fail here before
+The whole targeted suite passed (1,671 tests). Not checked: Linux (glibc's allocator,
+`tests/run_memory.sh`'s resident-memory tests), the sanitizer half of run_ffi.py (macOS's AddressSanitizer has no leak detection, so those cases fail here before
 and after), the full gate.
