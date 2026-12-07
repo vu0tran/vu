@@ -1279,6 +1279,31 @@ __attribute__((noinline)) static void vu_sfree_(uint8_t *p, int64_t cap) {
 #endif
 }
 static inline void drop_Str(vu_str *s) { if (s->cap > 0) vu_sfree_(s->data, s->cap); }
+/* Drops n strings (a list's elements): vu_sfree_'s usual case inline, with the thread's pool looked
+   up once, instead of a call for each. */
+static void vu_sdrop_n(vu_str *d, int64_t n) {
+#ifndef VU_MALLOC
+    vu_spool *sp = vu_sp_p();
+    for (int64_t i = 0; i < n; i++) {
+        int64_t cap = d[i].cap;
+        if (cap <= 0) continue;
+        uint8_t *p = d[i].data;
+        int k = vu_sclass(cap);
+#if defined(VU_SEVERAL)
+        if (k >= 0 && __builtin_expect(sp->num[k] < VU_SKEEP, 1)) {
+#else
+        if (k >= 0) {
+#endif
+            memcpy(p, &sp->free[k], sizeof(void *));
+            sp->free[k] = p;
+            sp->num[k]++;
+            VU_POISON(p, (size_t)cap);
+        } else vu_sfree_(p, cap);
+    }
+#else
+    for (int64_t i = 0; i < n; i++) drop_Str(&d[i]);
+#endif
+}
 /* A buffer kept between the passes of a loop (the compiler's spare_prep): a Str made fresh on each pass
    starts from the buffer the pass before left, and its drop gives the buffer back instead of freeing
    it. A buffer past VU_SPARE_MAX bytes is kept only while at least a quarter of it was used, so one
