@@ -1,0 +1,62 @@
+# attack: {Int: Bool} maps and Set[Int] (dense with 1-byte buckets while keys are under 26 apart on average) with keys spread 1 to 100 apart, from 0, 3, -1000 and 77777: random sets, removes, gets and 'in', a key put back in a map too sparse for idx (hashed instead), set operators in order; and a small map 20 apart out of order with a key put back; checked against a Python model
+# expect: output -1387778221915119946 -5047071579438626047 [180,60,280,0,220,140,20,260,100,240,40]
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn digest(m: {Int: Bool}) -> Int:
+  var h = 0
+  for k, v in m:
+    h = mix(mix(h, k), 1 if v else 2)
+  return h
+
+fn sdigest(s: Set[Int]) -> Int:
+  var h = 0
+  for k in s: h = mix(h, k)
+  return h
+
+fn run(seed: Int, sp: Int, base: Int, n: Int) -> Int:
+  var m: {Int: Bool} = {}
+  var t: Set[Int] = {}
+  var u: Set[Int] = {}
+  var s = seed
+  var h = 0
+  for i in 0..n:
+    s = s *% 6364136223846793005 +% 1442695040888963407
+    let r = (s >> 33) & 2147483647
+    let op = r % 12
+    let k = base + (r / 16) % (sp * (i / 4 + 8))
+    if op < 5:
+      m[k] = r % 3 == 0
+      if t.add(k): h = mix(h, 3)
+    elif op < 7:
+      if m.remove(k): h = mix(h, 1)
+      if t.remove(k): h = mix(h, 4)
+    elif op < 9:
+      h = mix(h, 1 if m.get(k, false) else 0)
+      if k in t: h = mix(h, 6)
+    elif op < 11: u.add(k)
+    else:
+      if k in m: h = mix(h, 1 if m[k] else 9)
+    if i % 89 == 0: h = mix(mix(h, digest(m)), sdigest(t))
+  h = mix(h, sdigest(t | u))
+  h = mix(h, sdigest(t & u))
+  h = mix(h, sdigest(t - u))
+  h = mix(h, sdigest(u ^ t))
+  return mix(mix(h, m.len + t.len * 7 + u.len * 13), digest(m))
+
+fn main():
+  var h = 0
+  for sp in [1, 4, 9, 16, 25, 31, 40, 64, 100]:
+    for base in [0, 3, -1000, 77777]:
+      h = mix(h, run(sp * 31 + base, sp, base, 1500))
+  # a small one printed as JSON, keys 20 apart, out of order
+  var j: {Int: Bool} = {}
+  var js: Set[Int] = {}
+  for i in [9, 3, 14, 0, 11, 7, 1, 13, 5, 12, 2]:
+    j[i * 20] = i % 2 == 0
+    js.add(i * 20)
+  j.remove(140)
+  j[140] = true
+  var jh = 0
+  for k, v in j: jh = mix(mix(jh, k), 1 if v else 0)
+  print("{h} {jh} {to_json(js)}")

@@ -1,6 +1,6 @@
 # An {Int: Int} map of 1000000 ids added in increasing order keeps only its values (rt/map_ic.c,
 # dmode 3): about 8 MB resident, where keys, values and an order list would be about 20 MB. Then one
-# key out of order gives it back its keys and order, and that map must still be right.
+# key out of order gives it back its order (an order list; the buckets stay values), and that map must still be right.
 fn rss_kb(fs: Fs) -> Int:
   let st = fs.read("/proc/self/status") else ""
   for line in st.split("\n"):

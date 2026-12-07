@@ -1,0 +1,35 @@
+# {Int: Bool} maps keep only their values when dense (rt/map_ic.c), a byte a bucket, so keys 20 apart
+# are dense: 1000000 of them, added out of order, take about 25 MB (a hash table of them about 38 MB,
+# buckets of a key and a value 400 MB). Then 1000 keys removed and put back, which a dense map that
+# sparse doesn't do (it would need 80 MB more for idx): it turns hashed. Then an {Int: Int} map with
+# keys 3 apart, out of order: dense, 8 bytes a bucket, about 25 MB.
+fn rss_kb(fs: Fs) -> Int:
+  let st = fs.read("/proc/self/status") else ""
+  for line in st.split("\n"):
+    if line.startswith("VmRSS:"):
+      let parts = line.split()
+      return int(parts[1]) else 0
+  return 0
+
+fn main(fs: Fs):
+  let first = rss_kb(fs)
+  var bad = ""
+  let n = 1000000
+  var m: {Int: Bool} = {}
+  for i in 0..n: m[(i * 7919) % n * 20] = i % 3 == 0
+  let a = rss_kb(fs)
+  if a > first + 60000: bad += "sparse bools: grew from {first} KB to {a} KB; "
+  for i in 0..1000: m.remove(i * 20)
+  for i in 0..1000: m[i * 20] = true
+  let b = rss_kb(fs)
+  if b > a + 50000: bad += "put back: grew from {a} KB to {b} KB; "
+  var t: {Int: Int} = {}
+  for i in 0..n: t[(i * 7919) % n * 3] = i
+  let c = rss_kb(fs)
+  if c > b + 50000: bad += "ints 3 apart: grew from {b} KB to {c} KB; "
+  var cnt = 0
+  for k, v in m:
+    if v: cnt += 1
+  if m.len != n or t.len != n or cnt != 333994 or t[2999997] != 982321: bad += "wrong maps: {m.len} {t.len} {cnt}; "
+  if bad == "": print("ok")
+  else: print(bad)
