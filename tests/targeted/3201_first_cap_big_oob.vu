@@ -1,0 +1,11 @@
+# attack: a list of 136-byte elements holding one (its first buffer is exactly one element): reading index 1 still stops the program with the usual message
+# expect: panic index 1 out of bounds for a list of length 1
+type Big:
+  a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q: Int
+
+fn main():
+  var xs: [Big] = []
+  xs.push(Big(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17))
+  var k = xs.len
+  print("{xs[0].q}")
+  print("{xs[k].a}")

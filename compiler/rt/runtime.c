@@ -45,6 +45,7 @@ static ssize_t getrandom(void *buf, size_t n, unsigned flags) {
 #endif
 #include <dirent.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 extern char **environ;
 /* A split build (quick builds of big programs: vu run compiles the program's functions as several
    C files, in parallel, and keeps each one's object file) includes this runtime in every part.
@@ -1653,6 +1654,14 @@ static __attribute__((noinline, unused)) void vu_gpf_l3(const void *ls, int64_t 
 /* An interface value's payload of type T: a buffer of its size rounded up to 8 bytes, which the free
    lists above keep (a value's drop, in its type's table, frees it with vu_lfree). */
 #define VU_DYNSZ(T) ((sizeof(T) + 7) & ~(size_t)7)
+/* A list's first buffer, in elements (a first push's, and a list literal's, which starts from the same
+   size): 4, at least 16 bytes (a size the free lists keep), but 2 of an element over 64 bytes and 1
+   over 128. Most lists of big structs stay short (the compiler's syntax tree: a node, 256 bytes, has
+   one to three children), and 4 to start held a quarter of a KB to 768 bytes empty in each: checking
+   itself, the compiler held 185 MB of these buffers at once, which took 30% of its resident memory and
+   page faults (290 -> 173 MB, 18,700 -> 11,200 page faults, 2.3% fewer instructions). A list that
+   does grow pays one or two more early doublings, of small buffers. */
+#define VU_CAP0(s) ((s) > 128 ? (int64_t)1 : (s) > 64 ? (int64_t)2 : (s) >= 4 ? (int64_t)4 : (int64_t)(16 / ((s) ? (s) : 1)))
 /* A buffer of nb bytes in place of p (ob bytes, used of them in use, kept): realloc when neither is
    a size the free lists keep. A list's first buffer (p NULL) comes straight from the free lists, with
    their usual case inlined, and buffers moved between them also take and give back inline: before, a
@@ -5135,21 +5144,37 @@ static char *vu_cpath(const vu_str *p, vu_str *err) {
     return s;
 }
 /* File operations fail with an error value (handled with ?, else or match), never a crash. */
+/* fs.read: a regular file's bytes go straight into a buffer of the size fstat gives (one allocation,
+   no copy, a read call or two); past that size (a file that grew), or with no size (a pipe, a
+   device), they're appended in 64 KB pieces. (vgolint read its dependencies' files through a FILE:
+   reads of the FILE's buffer size, each piece copied into a string that doubled past 64 KB.) */
 static bool vu_fs_read(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) {
     (void)fs;
     char *p = vu_cpath(path, err);
     if (!p) return false;
-    FILE *f = fopen(p, "rb");
-    if (!f) { *err = vu_errf("can't read '%.1000s': %s", p, strerror(errno)); free(p); return false; }
+    int fd;
+    do fd = open(p, O_RDONLY | O_CLOEXEC); while (fd < 0 && errno == EINTR);
+    if (fd < 0) { *err = vu_errf("can't read '%.1000s': %s", p, strerror(errno)); free(p); return false; }
     vu_str s = {0};
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && (uint64_t)st.st_size < ((uint64_t)1 << 40))
+        vu_str_reserve(&s, (int64_t)st.st_size);
     uint8_t buf[65536];
-    size_t n;
-    errno = 0;
-    while ((n = fread(buf, 1, sizeof buf, f)) > 0) vu_str_cat_bytes(&s, buf, (int64_t)n);
-    int e = errno;
-    bool bad = ferror(f);
-    fclose(f);
-    if (bad) { *err = vu_errf("can't read '%.1000s': %s", p, strerror(e ? e : EIO)); drop_Str(&s); free(p); return false; }
+    int e = 0;
+    for (;;) {
+        int64_t room = s.cap > 0 ? s.cap - s.len : 0;
+        ssize_t n = room > 0 ? read(fd, s.data + s.len, (size_t)room) : read(fd, buf, sizeof buf);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            e = errno ? errno : EIO;
+            break;
+        }
+        if (n == 0) break;
+        if (room > 0) s.len += n;
+        else vu_str_cat_bytes(&s, buf, (int64_t)n);
+    }
+    close(fd);
+    if (e) { *err = vu_errf("can't read '%.1000s': %s", p, strerror(e)); drop_Str(&s); free(p); return false; }
     free(p);
     *out = s;
     return true;
