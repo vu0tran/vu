@@ -1,0 +1,9 @@
+# attack: an in-place computation that asks for its own key is reported, not a hang
+# expect: panic needs that value itself
+fn f(m: Memo[Int, Int], k: Int) -> Int:
+  let v = m.get(k) else f(m, k) + 1
+  return v.value
+
+fn main():
+  let m: Memo[Int, Int] = memo()
+  print("{f(m, 3)}")

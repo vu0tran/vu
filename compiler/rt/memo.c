@@ -113,7 +113,7 @@ static void *vu_memo_claim(vu_memo *m, const void *k, int64_t klen, void **ent, 
             if (!o) break;
             if (o == &vu_memo_me) {
                 pthread_mutex_unlock(&vu_memo_lock);
-                vu_fail(line, "m.get(key, compute): computing this key's value needs that value itself (the computations wait for each other)");
+                vu_fail(line, "m.get(key): computing this key's value needs that value itself (the computations wait for each other)");
             }
             x = o->waiting;
         }

@@ -1,0 +1,19 @@
+# attack: a plain loop calling a function with an in-place Memo computation (the compiler may run pure loops on threads): results as in order, each key computed once
+# expect: output 2650 50 10
+fn tri(m: Memo[Int, Int], k: Int) -> Int:
+  let v = m.get(k % 10) else slow(k % 10)
+  return v.value
+
+fn slow(k: Int) -> Int:
+  var s = 0
+  for i in 0..20000: s += i % 2
+  return k * k + s - 10000
+
+fn main():
+  let m: Memo[Int, Int] = memo()
+  var out: [Int] = []
+  for _ in 0..50: out.push(0)
+  for i in 0..50: out[i] = tri(m, i) + i
+  var t = 0
+  for x in out: t += x
+  print("{t} {out.len} {m.len()}")

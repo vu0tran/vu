@@ -1,0 +1,15 @@
+# attack: a par loop whose in-place computation changes a variable from outside the loop is refused (the passes run on several threads)
+# expect: reject count
+fn bump(var c: Int, k: Int) -> Int:
+  c += 1
+  return k
+
+fn main():
+  let m: Memo[Int, Int] = memo()
+  var count = 0
+  var out: [Int] = []
+  for _ in 0..100: out.push(0)
+  par for i in 0..100:
+    let v = m.get(i % 7) else bump(&count, i % 7)
+    out[i] = v.value
+  print("{count} {out[99]}")

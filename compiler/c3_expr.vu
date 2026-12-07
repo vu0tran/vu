@@ -1881,6 +1881,7 @@ fn ifx_type(var g: G, e: Node) -> Str:
 
 fn g_orelse(var g: G, e: Node, expect: Str) -> CT:
   let call = e.kids[0]
+  if is_memo_get1(&g, call): return memo_else(&g, e, expect)
   if e.op == "assign" and not throwing_call(&g, call):
     return die_ct(g, e.line, "'else x = value' follows a call that can fail (to set something when it does); for an optional, write: if v = opt: ... else: x = value")
   if not throwing_call(&g, call): return g_opt_else(&g, e, expect)

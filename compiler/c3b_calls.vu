@@ -429,6 +429,7 @@ fn memo_method(var g: G, e: Node) -> CT:
     let sb = bw_begin(&g, ce, "")
     if name == "len": return bw_end(&g, ce, sb, "vu_memo_len(" + sb.code + ")", "Int")
     return bw_end(&g, ce, sb, "vu_memo_share(" + sb.code + ")", sb.ty)
+  if nargs_of(e) == 1: err(g, e.line, "m.get(key) needs the value's computation: m.get(key) else compute(key) (computed right here, by the first task to ask), or m.get(key, fn(k) => compute(k))")
   if nargs_of(e) != 2: err(g, e.line, "m.get(key, compute) takes a key and the function that computes its value, fn(key) -> value")
   g.uses_memo = true
   let b = bw_begin(&g, ce, "")
@@ -457,6 +458,53 @@ fn memo_method(var g: G, e: Node) -> CT:
   let code = "({{ vu_fn " + fv + " = " + r.code + "; void *" + en + " = NULL; vu_sh_" + sm + " *" + pv + " = (vu_sh_" + sm + " *)vu_memo_claim(" + b.code + ", " + kbytes + ", &" + en + ", {e.line}); if (!" + pv + ") {{ " + ct(g, val) + " " + vv + " = vu_call_" + mg(g, ft) + "(" + fv + ", " + karg + "); " + pv + " = vu_shnew_" + sm + "(" + vv + "); vu_memo_fill(" + b.code + ", " + en + ", " + pv + "); }}" + drop + " " + pv + "; }})"
   let inner = bw_end(&g, e.kids[1].kids[0], kb, code, st)
   return bw_end(&g, ce, b, inner.code, inner.ty)
+
+# m.get(key) else value: key's value as m.get(key, compute) gives it, but computed right here when this
+# task is the first to ask: the else's expression runs in place (it may change this task's variables,
+# which a closure can't), and what it gives becomes the value every task gets. The Memo's handle is
+# shared for the computation (so the else may replace the variable that held it) and the key is
+# claimed before it runs (so the else may change the key's variable too).
+fn is_memo_get1(var g: G, e: Node) -> Bool:
+  if e.k != "call" or e.kids.len != 2 or e.kids[0].k != "field" or e.kids[0].name != "get" or e.kids[0].kids.len == 0: return false
+  if e.kids[1].flag: return false
+  let rt = probe_type(&g, e.kids[0].kids[0])
+  return tkind(g, rt) == "memo"
+
+fn memo_else(var g: G, e: Node, expect: Str) -> CT:
+  let call = e.kids[0]
+  let ce = call.kids[0].kids[0]
+  if e.flag or e.op == "assign":
+    return die_ct(g, e.line, "m.get(key) else ... computes key's value when this task is the first to ask: it needs a value (else return, break, continue, fail or an assignment would leave the key with none)")
+  if diverging_call(e.kids[1]):
+    return die_ct(g, e.line, "m.get(key) else ... computes key's value when this task is the first to ask: it needs a value, not a call that stops the program")
+  g.uses_memo = true
+  let b = bw_begin(&g, ce, "")
+  let mi = inner_of(b.ty)
+  let key = map_key(mi)
+  let val = map_val(mi)
+  let st = reg(&g, "Shared[" + val + "]")
+  let sm = mg(g, val)
+  let mh = tmp(&g)
+  let pv = tmp(&g)
+  let en = tmp(&g)
+  let vv = tmp(&g)
+  let kb = key_begin(&g, call.kids[1].kids[0], key)
+  let kp = key_ptr(g, kb, key)
+  var kbytes = "(" + kp + ")->data, (" + kp + ")->len"
+  if key != "Str": kbytes = kp + ", sizeof(" + ct(g, key) + ")"
+  let claim = mh + " = vu_memo_share(" + b.code + "); " + pv + " = (vu_sh_" + sm + " *)vu_memo_claim(" + mh + ", " + kbytes + ", &" + en + ", {e.line})"
+  let ki = bw_end(&g, call.kids[1].kids[0], kb, claim, "~void")
+  let cl = bw_end(&g, ce, b, ki.code, "~void")
+  # (the computation runs only for the first task to ask: a move in it is a maybe, as in any else)
+  let snap = snapshot(g)
+  let d = e.kids[1]
+  let dc = value(&g, d, val)
+  if dc.ty != val: err(g, d.line, "this Memo's values are " + tn(val) + ", not " + tn(dc.ty))
+  shared_check(g, val, e.line)
+  let now = snapshot(g)
+  merge2(&g, snap, now)
+  let code = "({{ vu_memo *" + mh + " = NULL; void *" + en + " = NULL; vu_sh_" + sm + " *" + pv + " = NULL; " + cl.code + "; if (!" + pv + ") {{ " + ct(g, val) + " " + vv + " = " + dc.code + "; " + pv + " = vu_shnew_" + sm + "(" + vv + "); vu_memo_fill(" + mh + ", " + en + ", " + pv + "); }} vu_memo_release(&" + mh + "); " + pv + "; }})"
+  return CT(code, st)
 
 # shared_map(): a new SharedMap; its type comes from where it goes.
 fn b_smap(var g: G, e: Node, expect0: Str) -> CT:

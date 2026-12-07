@@ -1,0 +1,9 @@
+# attack: m.get(key) else return would leave the claimed key with no value (others would wait forever)
+# expect: reject it needs a value
+fn f(m: Memo[Int, Int], k: Int) -> Int:
+  let v = m.get(k) else return 0
+  return v.value
+
+fn main():
+  let m: Memo[Int, Int] = memo()
+  print("{f(m, 1)}")

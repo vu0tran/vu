@@ -1,0 +1,6 @@
+# attack: ? inside the in-place computation would leave the key claimed with no value
+# expect: reject else
+fn main() throws:
+  let m: Memo[Int, Int] = memo()
+  let v = m.get(1) else int("12")?
+  print("{v.value}")
