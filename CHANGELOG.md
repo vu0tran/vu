@@ -10474,3 +10474,109 @@ fewer, vjq unchanged; no program slower. Binaries a little smaller: the compiler
 again; its other two failures here ("vuc_seed.c is stale" and edge case r22_13_chain_20000) fail the
 same way on main (a65bca67), so they aren't this branch's. No targeted test: only the seed compiled
 by that compiler at -O1 shows it, and run_selfhost.sh checks exactly that.
+
+## Faster: tiny functions inlined across split parts, copied lets as views, Byte predicates in scans (branch vu-hot9)
+
+Profiled vgolint again (golint/main.vu, `-j 1`, the default split build; xctrace Time Profiler on a
+binary linked with `-no_deduplicate`). Nothing stood out: the lexer's `next` was about 6%, the type
+checker's `lookup` 1.6%, realloc's copies 1.3%. What was left was many small calls between split
+parts that clang declined to inline, copies of strings that were only read, and scan loops that
+stopped at a helper call. Three changes:
+
+- **Tiny copies always inlined.** `split_link` (c5_build.vu) already copies functions of up to 80
+  lines of C into the parts that call them, as `static inline`. Clang still declined many of them
+  (its limit for `inline` is 325). A copy of at most 30 lines of code (`#line` and `VU_AT` lines not
+  counted; `VU_SPLIT_AI_LINES=N` sets it, 0 turns it off) is now emitted
+  `static inline __attribute__((always_inline))`. This applies only when the copy doesn't call
+  itself, has no `jmp` (a tried call's longjmp), and calls only small functions that call no small
+  functions themselves. Functions in their own part are left to clang. Without the depth test,
+  forcing every copy gave the same -2.3% on vgolint but made the compiler 63% bigger.
+- **`let x = P + ""` is a view.** `let x = P` (P a Str name, field or index chain) was already a
+  soft view: no copy, unless P's root is written while x lives. `let x = P + ""` and `"" + P`, the
+  idiom CLAUDE.md recommends for keeping a copy, now take the same path (`copied_place`, c4_stmt.vu).
+  So the copy happens only when it's needed, at the write, and these lets don't take a spare buffer
+  in loops. The view is now held by value (`vu_str_lend`), not as a pointer into the list. A push
+  onto a list above the view (a callee write path ending `.+`) therefore no longer forces the copy.
+- **Byte predicates in 16-byte scans.** A scan loop's condition may call a function that takes 1 to
+  4 Byte parameters, returns Bool, and is a single `return E`. E is made of the parameters, literals,
+  Byte consts, `not`/`and`/`or` and comparisons (`bp_prepare`, c5_build.vu). The scan substitutes
+  the body for the call (`scan_pred`, c4d_scan.vu), so `while i < n and is_ident(s[i])` is
+  vectorized like the same test written inline. Named or `&` arguments, a function name shadowed by
+  a local, and body names that collide with the loop's own names keep the plain loop.
+
+Measured on an Apple M1 Max with Apple clang 21, instructions retired, median of 7 alternated runs
+against main (c73df659), every output identical (md5):
+
+| program (workload) | main | now |
+|---|---|---|
+| vgolint (xtools, `-j 1`) | 10.10 G | 9.83 G (-2.6%) |
+| vgolint (default threads) | 11.68 G | 11.31 G (-3.2%) |
+| vjq (`--run-tests jq.test`) | 1.836 G | 1.801 G (-1.9%) |
+| vlint (vtests, probes) | 1.803 G | 1.798 G (-0.3%) |
+| json (examples/json) | 2.356 G | 2.354 G (-0.1%) |
+| the compiler checking itself | 2.011 G | 2.012 G (+0.05%, noise) |
+| vjq whole-file filter | 3.863 G | 3.864 G (+0.03%, noise) |
+| binarytrees, nbody, fannkuch, nsieve, mandelbrot, spectralnorm, render | | unchanged (within 0.02%) |
+
+Contributions to vgolint `-j 1`: tiny copies -2.3%, the let views -0.3 to -0.45%. The scan
+predicates gave -1.3% on a benchmark of golint's scanner (its identifier loop is now vectorized)
+and are below noise on the whole program. vjq's gain is the let views.
+
+Each count includes the kernel's instructions. One `open` costs about 110,000 of them here, and
+vgolint opens 2,325 files and 686 folders a run (about 3% of its count). With other sessions running,
+the same binary read 10.07 to 10.41 G. Only alternated runs compare.
+
+The costs are size and compile time, from the tiny copies (split builds only). Binaries: vgolint +4%,
+vlint +3%, the compiler built split 10.88 -> 11.68 MB (+7.4%). Cold build CPU: vgolint +6%, the
+compiler +10%. `compiler/build.sh` emits one C file and isn't split, so the installed compiler and
+the seed don't get the copies.
+
+Measured and not kept:
+- the 20-line limit for tiny copies: -2.0%. 40 lines was no better than 30.
+- `-inline-threshold=500`: vgolint -2.3%, the compiler -5.7%, but the compiler 37% bigger and its
+  build 63% slower.
+- `-inlinehint-threshold=600`: vgolint -2.2%, but the compiler 22% bigger and json +0.36%.
+- functions in their own part also forced inline: vgolint (threads) +0.3%, vlint +0.9%.
+- `vu_mfindx` forced inline: -0.1%.
+- `vu_str_cat` and the string builder's pieces forced inline: the compiler -2.4%, but 20% bigger,
+  and json slower.
+- a two-byte check before the vector loop of a scan: the scanner benchmark +7.6%.
+- `-fomit-frame-pointer`: -0.8%, but macOS on arm64 requires the frame pointer.
+
+What's left, and what wasn't changed: the type checker's `expr1` still copies a string at a let
+view, because a callee of `lookup` swaps a whole element of the list it views (a write to the root).
+Opening files is the program's own cost.
+
+Attack rounds:
+1. Let views (3250, 3251): a copy-let's root changed by callees through `var` parameters. The callees
+   push onto the viewed list, set an element, pop, recurse mutually, swap an element, and grow the
+   list while a view of it is an argument beside `&root`. Also: map values, a Str field, the view
+   passed to an `own` parameter, stored in a list, captured by a closure, the root moved, views in
+   loops whose root grows or is reassigned. Found: the first version still copied in loops (the spare
+   buffer path took these lets before the view did), and it copied at every push onto the viewed
+   list. Fixed: `copy_chain` in `spare_kind`, and views held by value with `@` paths. The tests pass
+   on both versions; these were found by reading the C.
+2. The compiler failed to build itself in a release build:
+   "'small' is split between the threads of the par loop". The bug was already in main: a loop the
+   compiler put on threads itself split every mutable list it named, even one it only read, and then
+   refused the program's later use of that list. `par_split` (c4_stmt.vu) now splits a list in an
+   automatic par loop only if the body writes it: an assignment or `&` target, a method call on it,
+   or `for var`/`if var`/`match var` over it. 3252 is the reduced program; main rejects it in a release build (`vu check` passes it). It is
+   clean under ThreadSanitizer.
+3. Tiny copies (3253): accessors and chains of them, recursion, mutual recursion, a function value,
+   a list passed `var`, and an index panic inside a forced-inline copy (same message and line). Then
+   every targeted output and panic test and example, optimized and split into 40-line parts, against
+   one file (`RUNOPT=--release SPLIT_LINES=40 tests/run_split.sh`: 1,175 programs): all the same. gcc
+   14 (`VU_CDEFS=VU_NO_FTL`) builds vgolint (same output) and the compiler (checks itself) with the
+   copies. Nothing found.
+4. Byte predicates (3254): letter and digit tests in nested scans, `or` of two predicates, `not` of
+   one, a predicate that uses a Byte const while a local in the caller has the const's name (the
+   collision check keeps that loop plain), a local in `main` shadowing the const, a two-parameter
+   predicate over `s[i]` and `s[i + 1]`, UTF-8 bytes, runs longer than a 16-byte block. Expected values
+   from Python. Found: `bp_prepare` first borrowed the checker state while filling it (a compile
+   error in the compiler's own source), so it now collects into a local map. Nothing found in the
+   scans. Not tested: named and `&` arguments (rejected by `scan_pred`, keeping the plain loop).
+
+The whole targeted suite passed (1,691 tests). tests/run_selfhost.sh: "the seed alone builds the
+same compiler" (the seed built by Apple clang at -O1) passes. Its two other failures ("vuc_seed.c is
+stale" and r22_13_chain_20000) also fail on main. Not checked: Linux, the full gate.
