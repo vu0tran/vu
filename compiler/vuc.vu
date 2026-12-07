@@ -4477,6 +4477,23 @@ type G:
   vr_on: Bool = false        # making such a copy: a return of a parameter's string lends it
   vr_params: {Str: Bool} = {}   # (its parameters that aren't own)
   vr_ids: {Int: Bool} = {}   # call node ids whose result may be a lent string (vr_call_ok)
+  # Lent lists (see c4_stmt.vu): a function returning a list of plain values whose every return is a
+  # slice of a read-only parameter's list, [], or a call to another such function (vl_prepare)
+  vl_ok: {Str: Bool} = {}
+  vl_lp: {Str: Str} = {}     # name#j -> the path under parameter j its result may point into (soft_path's form)
+  vl_want: [Str] = []        # those whose lending copy is used (fn_f__vl: gen_vl_copies)
+  vl_done: {Str: Bool} = {}
+  vl_on: Bool = false        # making such a copy: its returns of slices are views
+  vl_ids: {Int: Bool} = {}   # call node ids whose result may be lent
+  vl_lets: {Int: Bool} = {}  # let node id -> a lent list (the rest of its block only reads it: vl_reads)
+  vl_params: {Str: Int} = {} # (making a lending copy: its read-only parameters)
+  cond_drops: {Int: Bool} = {}  # hidden locals holding what a lending copy returned: dropped if it has a capacity
+  # What a function may change under each of its var parameters (wp_prepare): name#j -> the paths
+  # (soft_path's form; "" all of it); absent: anything. A call passing &x changes only those under x.
+  wp: {Str: [Str]} = {}
+  wsub: [Str] = []           # (write_check: the paths under the place that change, while wsub_on)
+  wsub_on: Bool = false
+  args_fn: Str = ""          # (the function call_args is making the arguments of, set by call_user)
   stack_n: Int = 0           # the length of the stack list stack_uses_ok is checking
   # buffers reused across a loop's passes (spare_prep): let node id -> the hidden variable before the
   # loop that keeps a buffer between passes; variable index -> that hidden variable (its drop gives
@@ -6211,6 +6228,8 @@ fn local_drop(g: G, v: Int) -> Str:
   # (var_lv: a local map that a loop fetching ahead reaches through a pointer, each_as_range and
   # each_str_pf, is dropped through it when the loop returns)
   let lv = var_lv(g, v)
+  # (a lending copy's result: a view, never freed, has no capacity)
+  if v in g.cond_drops: return "if (" + lv + ".cap) " + drop_code(g, g.vars[v].ty, lv)
   if v in g.spare_of:
     # (a value made fresh on each pass gives its buffer to the loop's spare instead: spare_prep)
     let sp = g.vars[g.spare_of[v]].cname
@@ -6296,28 +6315,93 @@ fn soft_root(g: G, v: Int) -> Int:
 fn soft_copy(var g: G, root: Int):
   soft_copy_at(&g, root, "")
 
-# The fields place code pc names under variable root's value, as C member accesses (".f_src.f_x"),
-# or "?" when it's anything else (an element, a pointer followed, a view of a view): "" is the whole
-# variable.
+# The fields and elements place code pc names under variable root's value, as C member accesses and
+# ".[]" for an element of a list or map (".f_src.f_x", ".f_pk.[].f_t"), or "?" when it's anything else
+# (a pointer followed, a view of a view, C it can't take apart): "" is the whole variable.
 fn soft_path(g: G, root: Int, pc: Str) -> Str:
   if root < 0: return "?"
   let lv = var_lv(g, root)
-  if not pc.startswith(lv): return "?"
-  let rest = pc[lv.len..pc.len]
-  var i = 0
-  while i < rest.len:
-    if i + 3 > rest.len or rest[i] != '.' or rest[i + 1] != 'f' or rest[i + 2] != '_': return "?"
-    i += 3
-    let st = i
-    while i < rest.len and is_name_char(rest[i]): i += 1
-    if i == st: return "?"
-  return rest
+  # (text in the C, as a map's key, could hold anything: brackets, commas)
+  if find_byte(pc, '"', 0) >= 0: return "?"
+  return sp_parse(pc, lv, 0)
+
+fn sp_parse(pc: Str, lv: Str, depth: Int) -> Str:
+  if pc == lv: return ""
+  if depth > 24 or pc.len <= lv.len: return "?"
+  # ... .f_name: a field
+  var k = pc.len
+  while k > 0 and is_name_char(pc[k - 1]): k -= 1
+  if k >= 1 and k + 2 < pc.len and pc[k - 1] == '.' and pc[k] == 'f' and pc[k + 1] == '_':
+    let b = sp_parse(pc[0..k - 1], lv, depth + 1)
+    if b == "?": return "?"
+    return b + pc[k - 1..pc.len]
+  # (*vu_at_L_T(&BASE, i, line)) and the like (vu_atn_, vu_vfat_, a map's vu_mget...): an element
+  if pc.len > 4 and pc[0] == '(' and pc[1] == '*' and pc[pc.len - 1] == ')':
+    let inner = pc[2..pc.len - 1]
+    if inner.startswith("vu_at_") or inner.startswith("vu_atn_") or inner.startswith("vu_vfat_") or inner.startswith("vu_mget"):
+      var i = 0
+      while i < inner.len and is_name_char(inner[i]): i += 1
+      if i + 2 > inner.len or inner[i] != '(' or inner[i + 1] != '&': return "?"
+      let e = sp_arg_end(inner, i + 2)
+      if e < 0: return "?"
+      let b = sp_parse(inner[i + 2..e], lv, depth + 1)
+      if b == "?": return "?"
+      return b + ".[]"
+    # (*(&(BASE).data[i])): an element whose index the loop around it checked
+    if inner.startswith("(&(") and inner.endswith("])"):
+      let e = sp_close(inner, 3)
+      if e < 0 or not inner[e..inner.len].startswith(").data["): return "?"
+      let b = sp_parse(inner[3..e], lv, depth + 1)
+      if b == "?": return "?"
+      return b + ".[]"
+  return "?"
+
+# The end of the C argument starting at i: the first comma outside brackets (-1: none)
+fn sp_arg_end(s: Str, i: Int) -> Int:
+  var d = 0
+  var j = i
+  while j < s.len:
+    let c = s[j]
+    if c == '(' or c == '[' or c == '{': d += 1
+    elif c == ')' or c == ']' or c == '}':
+      if d == 0: return -1
+      d -= 1
+    elif c == ',' and d == 0: return j
+    j += 1
+  return -1
+
+# The ) that closes the bracket opened just before i (-1: none)
+fn sp_close(s: Str, i: Int) -> Int:
+  var d = 0
+  var j = i
+  while j < s.len:
+    let c = s[j]
+    if c == '(' or c == '[' or c == '{': d += 1
+    elif c == ')' or c == ']' or c == '}':
+      if d == 0:
+        if c == ')': return j
+        return -1
+      d -= 1
+    j += 1
+  return -1
 
 # Whether a write under field path w (soft_path; "" the whole variable) can change the string a view
 # under path v points at: unless both are field paths and neither is under the other
+# A lent list's view (vl_hold) has "@" before its path: it points at the list's elements, not at the
+# list itself, so elements added to a list above it (w ending ".+": a push, which moves the elements
+# but keeps what they hold) leave it as it is; only the list at w itself moves.
 fn soft_overlap(v: Str, w: Str) -> Bool:
-  if v == "?" or w == "?": return true
-  return (w + ".").startswith(v + ".") or (v + ".").startswith(w + ".")
+  var vv = v
+  var lent = false
+  if v.startswith("@"):
+    vv = v[1..v.len]
+    lent = true
+  if vv == "?" or w == "?": return true
+  if w.endswith(".+"):
+    let wb = w[0..w.len - 2]
+    if lent: return vv == wb or (wb + ".").startswith(vv + ".")
+    return (wb + ".").startswith(vv + ".") or (vv + ".").startswith(wb + ".")
+  return (w + ".").startswith(vv + ".") or (vv + ".").startswith(w + ".")
 
 # soft_copy for a write to the place under field path w of root: a view of a different field (a
 # tokenizer's `let s = p.src` while it sets p.text and p.pos) keeps pointing where it does
@@ -6329,8 +6413,17 @@ fn soft_copy_at(var g: G, root: Int, w: Str):
       if g.scopes[si].soft_roots[k] == root and soft_overlap(vp, w):
         let vc = g.vars[g.scopes[si].softs[k]].cname + ""
         let own = g.scopes[si].soft_owns[k] + ""
-        if own.startswith("!"): emit(&g, own_views_code(vc, own))
-        else: emit(&g, "if (" + vc + " != &" + own + ") {{ " + own + " = vu_str_dup(" + vc + "); " + vc + " = &" + own + "; }}")
+        emit(&g, soft_copy_code(vc, own))
+
+# The C that gives view vc its own copy (once) in own: a Str's, a lent list's ("#" + own + "|" + the
+# list type's mg: its elements copied, vl_hold), or a [Str] list of views' ("!" + its flag)
+fn soft_copy_code(vc: Str, own: Str) -> Str:
+  if own.startswith("!"): return own_views_code(vc, own)
+  if own.startswith("#"):
+    let bar = find_byte(own, '|', 0)
+    let oc = own[1..bar]
+    return "if (" + vc + " != &" + oc + ") {{ " + oc + " = vu_sub_" + own[bar + 1..own.len] + "(" + vc + ", 0, " + vc + "->len, 0); " + vc + " = &" + oc + "; }}"
+  return "if (" + vc + " != &" + own + ") {{ " + own + " = vu_str_dup(" + vc + "); " + vc + " = &" + own + "; }}"
 
 # A [Str] list of views (let parts = s.split(...)): its pieces copied, once (own is "!" + its flag)
 fn own_views_code(lc: Str, own: Str) -> Str:
@@ -6352,12 +6445,16 @@ fn soft_own_now(var g: G, v: Int):
       if g.scopes[si].softs[k] == v:
         let vc = g.vars[v].cname + ""
         let own = g.scopes[si].soft_owns[k] + ""
-        if own.startswith("!"): emit(&g, own_views_code(vc, own))
-        else: emit(&g, "if (" + vc + " != &" + own + ") {{ " + own + " = vu_str_dup(" + vc + "); " + vc + " = &" + own + "; }}")
+        emit(&g, soft_copy_code(vc, own))
 
 fn write_check(var g: G, p: Place, line: Int, whole_ok: Bool):
   let v = p.root
-  soft_copy_at(&g, v, soft_path(g, v, p.code))
+  let wpath = soft_path(g, v, p.code)
+  if g.wsub_on and wpath != "?":
+    # (&p passed to a function that changes only these paths under it: wp_prepare)
+    let ws = copy_strs(g.wsub)
+    for w in ws: soft_copy_at(&g, v, wpath + w)
+  else: soft_copy_at(&g, v, wpath)
   let name = g.vars[v].name
   if p.ro: err(g, line, "this is part of a Shared value, which can't be changed: tasks on other threads may be reading it at the same time. Build a new value and share that instead")
   if not g.vars[v].mutable:
@@ -8836,6 +8933,8 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.boxret = ""
   let s_vr = g.vr_on
   g.vr_on = false
+  let s_vl = g.vl_on
+  g.vl_on = false
   var fname = "closure"
   if e.name != "": fname = e.name + ""
   emit(&g, "VU_ENTER(" + cstr(fname) + ");")
@@ -8864,6 +8963,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.is_main = s_main
   g.main_fn = s_main_fn
   g.vr_on = s_vr
+  g.vl_on = s_vl
   g.src_line = s_src
   g.lam_names.pop()
   g.lam_envs_ty.pop()
@@ -10171,6 +10271,8 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
   # A variable passed to an owned parameter is moved after the other arguments are evaluated (so
   # consume(items, items.len) works); to keep that order in C, such calls evaluate every argument
   # into a temporary first.
+  let afn = g.args_fn + ""   # (the function called, when it's one of the program's: wp_prepare)
+  g.args_fn = ""
   let n = params.len
   var moves_name = false
   for j in 0..params.len:
@@ -10266,7 +10368,13 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       let p = place(&g, a.kids[0])
       if not p.ok and a.op == "method": err(g, a.line, pdesc(pn) + " is 'var', so x." + disp(e.kids[0].name) + "() changes x, and x must be a variable, field, or list element (not a value computed on the spot)")
       elif not p.ok: err(g, a.line, "'&' needs a variable, field, or list element")
+      # (only what the function may change under the place: a view of the rest keeps pointing there)
+      let wk = afn + "#{j}"
+      if afn != "" and wk in g.wp:
+        g.wsub = copy_strs(g.wp[wk])
+        g.wsub_on = true
       write_check(&g, p, a.line, false)
+      g.wsub_on = false
       if p.n32 != "": err(g, a.line, n32_ref_msg(p.n32, pdesc(pn) + " is 'var'"))
       if p.ty != pt: err(g, a.line, "expected " + tn(pt) + ", found " + tn(p.ty))
       root_v.push(p.root)
@@ -10298,12 +10406,18 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       # (a call whose string result may be lent: its function's lending copy, vr_call_ok)
       var vr = pt == "Str" and vr_call_ok(&g, e, params, j, a)
       if vr: g.vr_ids[a.id] = true
+      # (a call whose list result may be lent: its function's lending copy; dropped if it has a capacity)
+      var vl = not vr and g.vl_ok.len > 0 and a.k == "call" and tkind(g, pt) == "list" and vl_call_ok(&g, e, params, j, a, afn)
+      if vl: g.vl_ids[a.id] = true
       if lend_fields_ok(g, e, params, a): g.lend_lit = a.id
       let r = gen(&g, a, pt)
       g.lend_lit = 0
       if vr:
         g.vr_ids.remove(a.id)
         vr = not r.p.ok and r.code.find("fn_" + a.kids[0].name + "__v(", 0) >= 0
+      if vl:
+        g.vl_ids.remove(a.id)
+        vl = not r.p.ok and r.code.find("fn_" + a.kids[0].name + "__vl(", 0) >= 0
       # a borrowing closure can be passed where a function value is borrowed
       let lent = tkind(g, r.ty) == "lfn" and owned_fn(r.ty) == pt
       if tkind(g, pt) == "iface" and r.ty != pt and implements(g, r.ty, pt):
@@ -10357,7 +10471,7 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           code = co.code + ""
         let tv = tmp(&g)
         let rb = rgn_box(g, a, pt)
-        if rb != "" and not lent:
+        if rb != "" and not lent and not vl:
           # built in a region of its own, freed all at once after this call (see rgn_box)
           let rv = tmp(&g)
           g.rgn_used[rb] = true
@@ -10369,7 +10483,8 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           if vr:
             vr_js.push(j)
             vr_at.push(pre.len - 1)
-          if not is_copy(g, pt) and not lent: post.push(drop_code(g, pt, tv))
+          if vl: post.push("if (" + tv + ".cap) " + drop_code(g, pt, tv))
+          elif not is_copy(g, pt) and not lent: post.push(drop_code(g, pt, tv))
         if by_value(g, pt): codes[j] = tv
         else: codes[j] = "&" + tv
         continue
@@ -10484,6 +10599,7 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
         let v = lookup(g, a.name)
         if v >= 0 and g.vars[v].nlw != "": nlm[j] = true
   for j, _ in nlm: g.nl_args[j] = true
+  if spawn_line == 0 and not (name in g.extern_fns): g.args_fn = name + ""
   var args = call_args(&g, e, params, -1, 0)
   var pre: [Str] = []
   var post: [Str] = []
@@ -10533,6 +10649,13 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
       g.vr_done[name] = true
       g.vr_want.push(name + "")
     return wrap(&g, pre, "fn_" + name + "__v(" + join(codes, ", ") + ")", post, ret)
+  if spawn_line == 0 and g.vl_ids.get(e.id, false) and g.vl_ok.get(name, false):
+    # (its result is only read while what it lends from stays as it is: the copy that lends a
+    # parameter's list instead of copying it; the caller drops the result only if it has a capacity)
+    if not (name in g.vl_done):
+      g.vl_done[name] = true
+      g.vl_want.push(name + "")
+    return wrap(&g, pre, "fn_" + name + "__vl(" + join(codes, ", ") + ")", post, ret)
   return wrap(&g, pre, "fn_" + name + "(" + join(codes, ", ") + ")", post, ret)
 
 # The copy of function name for a call passing [Int]s kept narrow to the parameters in m (made once
@@ -13448,6 +13571,16 @@ fn stmts(var g: G, b: Node) -> Bool:
           for j in 0..b.kids.len:
             if nl_binds(b.kids[j], f): ok = false
         if ok: g.nl_ok[b.kids[i].id] = true
+  # (a let of a lending function's call the rest of the block only reads may be a lent view: vl_let)
+  if g.vl_ok.len > 0:
+    for i in 0..b.kids.len:
+      let st = b.kids[i]
+      if st.k == "let" and not st.flag and st.op != "take" and st.kids.len == 1 and st.kids[0].k == "call" and st.kids[0].kids.len > 0 and st.kids[0].kids[0].k == "name" and st.kids[0].kids[0].name in g.vl_ok:
+        let rn = vl_root_names(g, st.kids[0])
+        var ok = rn.len > 0
+        for j in i + 1..b.kids.len:
+          if ok and not vl_reads(g, b.kids[j], st.name, rn): ok = false
+        if ok: g.vl_lets[st.id] = true
   # (a let the rest of the block only reads may be built in a region: see rgn_box and s_let)
   for i in 0..b.kids.len:
     if g.lean: break
@@ -15146,6 +15279,7 @@ fn s_let(var g: G, n: Node) -> Bool:
     if e.kids[0].kids[0].flag: bit = "true"
     emit(&g, "vu_bits " + bname + " = vu_bits_new(" + cnt.code + ", " + bit + ", {n.line});")
     return false
+  if n.id in g.vl_lets and vl_let(&g, n): return false
   if not n.flag and spare < 0 and (ty == "" or ty == "Str") and e.k == "call" and not (n.id in g.rgn_ok):
     let roots = vr_roots(&g, e)
     if roots.len > 0: return vr_let(&g, n, roots)
@@ -15887,7 +16021,13 @@ fn s_return(var g: G, n: Node) -> Bool:
     let x = n.kids[0]
     if x.k == "bin" and x.op == "+" and x.kids[1].k == "str" and all_text(x.kids[1]) and text_of(x.kids[1]) == "": lent = vr_lend(&g, x.kids[0])
     else: lent = vr_lend(&g, x)
-  var c = CT(lent, "Str")
+  var lty = "Str"
+  if g.vl_on and lent == "" and tkind(g, ret) == "list" and not g.fails and g.boxret == "":
+    # (a lending copy, gen_vl_copies: a slice is a view of the parameter's list, a lending function's
+    # call its lending copy's)
+    lent = vl_ret_code(&g, n.kids[0], ret)
+    lty = ret + ""
+  var c = CT(lent, lty)
   if lent == "":
     # return NAME of a local Str: nothing runs after it, so the string moves out (not copied) even from
     # inside a loop or an inner block, where it isn't the variable's last use by position
@@ -15905,6 +16045,212 @@ fn s_return(var g: G, n: Node) -> Bool:
   else: emit(&g, "return " + rv + ";")
   close(&g)
   return true
+
+# ---- Lent lists
+# A call of a function with a lending copy (vl_prepare in c5_build.vu) whose result is only read while
+# it lives: the list of a for loop (for x in f(...)), or let x = f(...) when the rest of the block only
+# reads x (vl_reads). It calls fn_f__vl, which may return a view into its arguments (a list with no
+# capacity, never freed) instead of a copy. That view is a soft view of the variables it may point into
+# (vl_roots): just before one of them changes where it may point, or is moved, the view takes its own
+# copy (soft_copy_code), which holds what the copy made at the call would have held then, as nothing
+# had changed it. A loop's element is copied out on each pass, so it stays as it was too.
+
+type VlRoot:
+  root: Int
+  path: Str
+
+# The variables the result of call a may point into, with the path under each (soft_path's form), when
+# a calls a function with a lending copy and each argument where it lends is a variable or a part of one;
+# else none.
+fn vl_roots(var g: G, a: Node) -> [VlRoot]:
+  var out: [VlRoot] = []
+  if g.par_on or g.vl_ok.len == 0 or a.k != "call" or a.kids.len == 0 or a.kids[0].k != "name": return out
+  let f = a.kids[0].name
+  if not (f in g.vl_ok) or lookup(g, f) >= 0 or not (f in g.fns): return out
+  if a.kids.len - 1 != g.fns[f].params.len: return out
+  var rs: [VlRoot] = []
+  for k in 1..a.kids.len:
+    let lk = f + "#{k - 1}"
+    if not (lk in g.vl_lp): continue
+    let x = a.kids[k]
+    if x.k != "arg" or x.name != "" or x.kids.len != 1 or not vr_syn_place(x.kids[0]): return out
+    let v = lookup(g, root_name_node(x.kids[0]))
+    if v < 0: return out
+    var path = "?"
+    if vl_simple(x.kids[0]) and base_of(g, v) == v:
+      let p = place(&g, x.kids[0])
+      if not p.ok: return out
+      if p.root == v:
+        let sp = soft_path(g, v, p.code)
+        if sp != "?": path = sp + g.vl_lp[lk]
+    rs.push(VlRoot(soft_root(g, base_of(g, v)), path))
+  return rs
+
+# A variable, its fields and elements at indexes that are names, numbers or such places themselves
+fn vl_simple(e: Node) -> Bool:
+  if e.k == "name" or e.k == "int": return true
+  if e.k == "field": return e.kids.len == 1 and vl_simple(e.kids[0])
+  if e.k == "index": return e.kids.len == 2 and vl_simple(e.kids[0]) and vl_simple(e.kids[1])
+  return false
+
+# The roots' names (by syntax) of call a's arguments where its function lends
+fn vl_root_names(g: G, a: Node) -> [Str]:
+  var out: [Str] = []
+  if a.k != "call" or a.kids.len == 0 or a.kids[0].k != "name": return out
+  let f = a.kids[0].name
+  for k in 1..a.kids.len:
+    if (f + "#{k - 1}") in g.vl_lp and a.kids[k].kids.len > 0: out.push(root_name_node(a.kids[k].kids[0]))
+  return out
+
+# Whether e only reads list name, so a lent view can stand for it: its length, its elements (not
+# assigned), a loop over it whose body names none of roots (so nothing can change them while the loop
+# holds the list), an argument to a function's borrowed parameter. Anything else (a move, &, a method,
+# a closure, a slice) says no.
+fn vl_reads(g: G, e: Node, name: Str, roots: [Str]) -> Bool:
+  if e.k == "let" and e.op == "take" and mentions(e, name): return false
+  if e.k == "name": return e.name != name
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "ref" or e.k == "slice": return not mentions(e, name)
+  if e.k == "assign" and e.kids.len > 0 and mentions(e.kids[0], name): return false
+  if (e.k == "if" or e.k == "match") and e.flag and e.kids.len > 0 and mentions(e.kids[0], name): return false
+  if e.k == "field" and e.kids.len == 1 and e.kids[0].k == "name" and e.kids[0].name == name: return e.name == "len"
+  if e.k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == name: return vl_reads(g, e.kids[1], name, roots)
+  if e.k == "each" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == name:
+    if e.flag or e.op == "parmap": return false
+    for j in 1..e.kids.len:
+      for r in roots:
+        if mentions(e.kids[j], r): return false
+      if not vl_reads(g, e.kids[j], name, roots): return false
+    return true
+  if e.k == "call" and e.kids.len > 0:
+    let callee = e.kids[0]
+    if callee.k != "name" or not (callee.name in g.fns) or callee.name in g.gfn_nodes:
+      # (a built-in or a method: name itself isn't passed, nor the receiver; reads inside the
+      # arguments are fine, as print("{xs.len}") or out.push(xs[i]))
+      if callee.k != "name" and mentions(callee, name): return false
+      for j in 1..e.kids.len:
+        let a = e.kids[j]
+        if a.kids.len == 0: return not mentions(e, name)
+        if a.kids[0].k == "name" and a.kids[0].name == name: return false
+        if not vl_reads(g, a.kids[0], name, roots): return false
+      return true
+    let ps = g.fns[callee.name].params
+    for j in 1..e.kids.len:
+      let a = e.kids[j]
+      if a.kids.len == 0: return not mentions(e, name)
+      let x = a.kids[0]
+      if x.k == "name" and x.name == name:
+        if j - 1 >= ps.len or ps[j - 1].is_own or ps[j - 1].is_var or a.name != "": return false
+      elif not vl_reads(g, x, name, roots): return false
+    return true
+  for k in e.kids:
+    if not vl_reads(g, k, name, roots): return false
+  return true
+
+# The lent result of call e (a list of type t) in hidden locals: the result (dropped only if it has a
+# capacity) and the copy a soft copy makes, and a view variable named name pointing at the result,
+# declared in the current scope as a soft view of roots. Returns the view's C name.
+fn vl_hold(var g: G, e: Node, t: Str, roots: [VlRoot], name: Str, line: Int) -> Str:
+  g.vl_ids[e.id] = true
+  let c = value(&g, e, t)
+  g.vl_ids.remove(e.id)
+  let hv = tmp(&g)
+  let hvv = new_var(&g, "$" + hv, t, hv, "local", true, false, line)
+  declare(&g, hvv)
+  g.cond_drops[hvv] = true
+  emit(&g, ct(g, t) + " " + hv + " = " + c.code + ";")
+  let ot = tmp(&g)
+  let ov = new_var(&g, "$" + ot, t, ot, "local", true, false, line)
+  declare(&g, ov)
+  emit(&g, ct(g, t) + " " + ot + " = {{0}};")
+  let vc = var_cname(&g, name)
+  let v = new_var(&g, name, t, vc, "view", false, true, line)
+  declare(&g, v)
+  emit(&g, ct(g, t) + " *" + vc + " = &" + hv + ";")
+  let si = g.scopes.len - 1
+  for r in roots:
+    while g.scopes[si].soft_paths.len < g.scopes[si].softs.len: g.scopes[si].soft_paths.push("?")
+    g.scopes[si].softs.push(v)
+    g.scopes[si].soft_roots.push(r.root)
+    g.scopes[si].soft_owns.push("#" + ot + "|" + mg(g, t))
+    g.scopes[si].soft_paths.push("@" + r.path)
+  return vc
+
+# let x = f(...) with a lending copy, the rest of the block only reading x (vl_lets): x is a lent view.
+# false: made as usual.
+fn vl_let(var g: G, n: Node) -> Bool:
+  let e = n.kids[0]
+  let roots = vl_roots(&g, e)
+  if roots.len == 0: return false
+  let t = g.fns[e.kids[0].name].ret + ""
+  if n.ty != "" and resolve(&g, n.ty, n.line) != t: return false
+  vl_hold(&g, e, t, roots, n.name, n.line)
+  return true
+
+# for x in f(...) with a lending copy: over the lent view, each element copied out on its pass.
+fn each_lent(var g: G, n: Node) -> Bool:
+  if n.flag or n.op == "parmap" or g.par_on or n.kids.len != 2: return false
+  let e = n.kids[0]
+  let roots = vl_roots(&g, e)
+  if roots.len == 0: return false
+  let t = g.fns[e.kids[0].name].ret + ""
+  let et = inner_of(t)
+  open(&g, "{{")
+  push_scope(&g, false)
+  let hn = "$" + tmp(&g)
+  let vc = vl_hold(&g, e, t, roots, hn, n.line)
+  let ln = tmp(&g)
+  let ix = tmp(&g)
+  emit(&g, "int64_t " + ln + " = " + vc + "->len;")
+  let pushed = rep_enter(&g, n.line, "for " + n.name + " in ...")
+  let before = snapshot(g)
+  open(&g, "for (int64_t " + ix + " = 0; " + ix + " < " + ln + "; " + ix + "++) {{")
+  g.loops.push(Loop([], [], false))
+  push_scope(&g, true)
+  var en = n.name
+  if n.name2 != "":
+    en = n.name2
+    let iv = new_var(&g, n.name, "Int", ix, "loop", false, false, n.line)
+    declare(&g, iv)
+  let xc = var_cname(&g, en)
+  let xv = tmp(&g)
+  emit(&g, ct(g, et) + " " + xv + " = " + vc + "->data[" + ix + "]; " + ct(g, et) + " *" + xc + " = &" + xv + ";")
+  let vv = new_var(&g, en, et, xc, "ref", false, true, n.line)
+  declare(&g, vv)
+  hc_decl(&g, vv)
+  let div = run_block(&g, n.kids[1])
+  let lpi = g.loops.pop()
+  close(&g)
+  let ends = ends_of(g, div, lpi.cont)
+  loop_check(&g, before, ends)
+  var ms: [Snap] = []
+  ms.push(snap_copy(before))
+  for s in lpi.brk: ms.push(snap_copy(s))
+  merge(&g, ms)
+  rep_leave(&g, pushed)
+  let si = g.scopes.len - 1
+  let order = copy_ints(g.scopes[si].order)
+  var j = order.len - 1
+  while j >= 0:
+    let v = order[j]
+    if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes": emit(&g, local_drop(g, v))
+    j -= 1
+  g.scopes.pop()
+  close(&g)
+  return true
+
+# The C of return x's value in a lending copy (vl_prepare): a view of a read-only parameter's list, a
+# lending function's call whose result may be one, or "" (made as in f: a list of its own)
+fn vl_ret_code(var g: G, x: Node, ret: Str) -> Str:
+  var lp: {Int: Str} = {}
+  if not vl_ret_ok(g, x, g.vl_params, blank_node(), &lp): return ""
+  if x.k == "slice":
+    let sv = slice_view(&g, x, false)
+    if sv.p.ty != ret: return ""
+    return sv.code
+  g.vl_ids[x.id] = true
+  let c = value(&g, x, ret)
+  g.vl_ids.remove(x.id)
+  return c.code
 
 # ---- Lent strings
 # A function returning Str that somewhere returns a string inside one of its parameters (return
@@ -15984,6 +16330,43 @@ fn vr_call_ok(var g: G, e: Node, params: [Param], j: Int, a: Node) -> Bool:
       if rn != "":
         let v = lookup(g, rn)
         if v >= 0 and has_int(roots, base_of(g, v)): return false
+  return true
+
+# Whether argument j of call e (calling afn, "" when not one of the program's functions), itself a call
+# a lent to a read-only list parameter, may call a's lending copy: vl_roots, and no other argument of e
+# changes where the result may point (by what afn may change under a var parameter: wp_prepare) or moves
+# one of those variables.
+fn vl_call_ok(var g: G, e: Node, params: [Param], j: Int, a: Node, afn: Str) -> Bool:
+  let roots = vl_roots(&g, a)
+  if roots.len == 0: return false
+  for k in 1..e.kids.len:
+    if k == j + 1 or e.kids[k].kids.len == 0: continue
+    let x = e.kids[k].kids[0]
+    if x.k == "ref" and x.kids.len == 1 and vl_simple(x.kids[0]):
+      let v = lookup(g, root_name_node(x.kids[0]))
+      if v < 0: return false
+      for r in roots:
+        if r.root == base_of(g, v):
+          let wk = afn + "#{k - 1}"
+          if afn == "" or not (wk in g.wp) or base_of(g, v) != v: return false
+          let p = place(&g, x.kids[0])
+          if not p.ok or p.root != v: return false
+          let bp = soft_path(g, v, p.code)
+          if bp == "?": return false
+          for w in g.wp[wk]:
+            if soft_overlap("@" + r.path, bp + w): return false
+      continue
+    var m: {Int: Bool} = {}
+    mutated_roots(&g, x, &m)
+    for mv, _ in m:
+      for r in roots:
+        if r.root == base_of(g, mv): return false
+    if k - 1 < params.len and params[k - 1].is_own and not is_scalar(params[k - 1].ty):
+      let rn = root_name_node(x)
+      if rn != "":
+        let v = lookup(g, rn)
+        for r in roots:
+          if v >= 0 and r.root == base_of(g, v): return false
   return true
 
 fn loop_exit(var g: G, n: Node, word: Str) -> Bool:
@@ -20944,6 +21327,7 @@ fn s_each(var g: G, n: Node) -> Bool:
     if lr > 0: return lr == 2
   if split_call(&g, n.kids[0]): return each_split(&g, n)
   if each_str_pf(&g, n): return false
+  if n.kids[0].k == "call" and g.vl_ok.len > 0 and each_lent(&g, n): return false
   if n.kids[0].k == "slice":
     let st0 = probe_type(&g, n.kids[0].kids[0])
     if tkind(g, st0) == "list": return each_slice(&g, n)
@@ -25198,6 +25582,306 @@ fn gen_vr_copies(var g: G, items: [Node], var wi: Int):
     g.sigs.push(sig)
     g.bodies.push(body)
 
+# ---- Lent lists (see c4_stmt.vu)
+# A function returning a list of plain values (not failing, not generic) with a return of a slice of a
+# list inside a read-only parameter (return t.items[a..b]; also let x = t.items[a..b] then return x), or
+# of a call of another such function with parts of its read-only parameters where that one lends (a
+# wrapper: return items(g.pk[p].t, l)). Its lending copy fn_f__vl returns views there instead of copies
+# (its other returns as f's), and a caller drops what it returns only when it has a capacity (a view
+# has none).
+fn vl_prepare(var g: G, items: [Node]):
+  var cands: [Int] = []
+  for ii in 0..items.len:
+    let it = items[ii]
+    if it.k != "fn" or it.op == "extern" or it.op == "sig" or it.kids.len < 2 or it.name == "main": continue
+    if not (it.name in g.fns) or it.name in g.gfn_nodes or g.fns[it.name].item != ii or g.fns[it.name].fails: continue
+    let rt = g.fns[it.name].ret
+    if tkind(g, rt) != "list" or not is_copy(g, inner_of(rt)): continue
+    cands.push(ii)
+  var changed = true
+  var rounds = 0
+  while changed and rounds < 20:
+    changed = false
+    rounds += 1
+    for ii in cands:
+      let it = items[ii]
+      let ps = vl_params_of(g, it.name)
+      if ps.len == 0: continue
+      var lp: {Int: Str} = {}
+      var n = 0
+      vl_scan(g, it.kids[1], ps, it, &lp, &n)
+      if n == 0: continue
+      if not (it.name in g.vl_ok):
+        g.vl_ok[it.name] = true
+        changed = true
+      for j, p in lp:
+        let k = it.name + "#{j}"
+        if g.vl_lp.get(k, "?") != p:
+          g.vl_lp[k] = p + ""
+          changed = true
+  if changed:
+    # (no fixed point within the rounds: none lend)
+    g.vl_ok = {}
+    g.vl_lp = {}
+
+# Function name's read-only parameters that aren't plain values: name -> index
+fn vl_params_of(g: G, name: Str) -> {Str: Int}:
+  var ps: {Str: Int} = {}
+  for j in 0..g.fns[name].params.len:
+    let pa = g.fns[name].params[j]
+    if not pa.is_own and not pa.is_var and not is_scalar(pa.ty): ps[pa.name] = j
+  return ps
+
+# The common start of two paths (by parts)
+fn path_common(a: Str, b: Str) -> Str:
+  if a == b: return a + ""
+  var i = 0
+  var last = 0
+  while i < a.len and i < b.len and a[i] == b[i]:
+    i += 1
+    if (i == a.len or a[i] == '.') and (i == b.len or b[i] == '.'): last = i
+  return a[0..last]
+
+fn vl_lend(var lp: {Int: Str}, j: Int, p: Str):
+  if j in lp: lp[j] = path_common(lp[j], p)
+  else: lp[j] = p + ""
+
+# Whether return x of function f, whose read-only parameters are ps, lends one of them (recorded in lp:
+# the path under it); g.vl_ok and g.vl_lp say which calls lend
+fn vl_ret_ok(g: G, x: Node, ps: {Str: Int}, f: Node, var lp: {Int: Str}) -> Bool:
+  if x.k == "slice" and x.kids.len == 3 and vr_syn_place(x.kids[0]) and root_name_node(x.kids[0]) in ps:
+    vl_lend(&lp, ps[root_name_node(x.kids[0])], syn_path(x.kids[0]))
+    return true
+  if x.k == "call" and x.kids.len > 0 and x.kids[0].k == "name" and x.kids[0].name in g.vl_ok:
+    let cn = x.kids[0].name
+    if x.kids.len - 1 != g.fns[cn].params.len: return false
+    # (a local of that name: the call isn't the function's; while generating, lookup says)
+    if f.kids.len > 0 and names_local(f, cn): return false
+    if f.kids.len == 0 and lookup(g, cn) >= 0: return false
+    var mine: {Int: Str} = {}
+    for j in 1..x.kids.len:
+      let a = x.kids[j]
+      if a.k != "arg" or a.name != "" or a.kids.len != 1: return false
+      let k = cn + "#{j - 1}"
+      if k in g.vl_lp:
+        let ax = a.kids[0]
+        if not vr_syn_place(ax) or not (root_name_node(ax) in ps): return false
+        vl_lend(&mine, ps[root_name_node(ax)], syn_path(ax) + g.vl_lp[k])
+    for j, p in mine: vl_lend(&lp, j, p)
+    return true
+  return false
+
+# Whether function f declares name (a parameter, a let or loop variable): a call of name there may not
+# be the function
+fn names_local(f: Node, name: Str) -> Bool:
+  for pa in f.kids[0].kids:
+    if pa.name == name: return true
+  return node_declares(f.kids[1], name)
+
+fn node_declares(e: Node, name: Str) -> Bool:
+  if e.k != "call" and e.k != "name" and e.k != "field" and (e.name == name or e.name2 == name): return true
+  for nm in e.names:
+    if nm == name: return true
+  for k in e.kids:
+    if node_declares(k, name): return true
+  return false
+
+# The return of v made just before by let v = <slice> (vl_rewrite makes it return <slice>), or x itself
+fn vl_ret_expr(blk: Node, i: Int, ps: {Str: Int}) -> Node:
+  let x = blk.kids[i].kids[0]
+  if x.k == "name" and i > 0:
+    let pv = blk.kids[i - 1]
+    if pv.k == "let" and pv.op != "take" and pv.name == x.name and pv.kids.len == 1 and pv.kids[0].k == "slice" and pv.kids[0].kids.len == 3:
+      if vr_syn_place(pv.kids[0].kids[0]) and root_name_node(pv.kids[0].kids[0]) in ps: return copy_node(pv.kids[0])
+  return copy_node(x)
+
+fn vl_scan(g: G, e: Node, ps: {Str: Int}, f: Node, var lp: {Int: Str}, var n: Int):
+  if e.k == "lambda" or e.k == "fnstmt": return
+  for i in 0..e.kids.len:
+    let x = e.kids[i]
+    if x.k == "return":
+      if x.kids.len == 1 and vl_ret_ok(g, vl_ret_expr(e, i, ps), ps, f, &lp): n += 1
+    else: vl_scan(g, x, ps, f, &lp, &n)
+
+# fn_f__vl: f with its returns that lend giving views (vl_on: s_return), and let v = <slice> then return
+# v as return <slice> (vl_rewrite)
+fn gen_vl_copies(var g: G, items: [Node], var wi: Int):
+  while wi < g.vl_want.len:
+    let name = g.vl_want[wi] + ""
+    wi += 1
+    let ps = vl_params_of(g, name)
+    var node = copy_node(items[g.fns[name].item])
+    vl_rewrite(&node.kids[1], ps)
+    g.vl_params = ps
+    g.vl_on = true
+    gen_fn_node(&g, node, name)
+    g.vl_on = false
+    g.vl_params = {}
+    var sig = g.sigs.pop()
+    let body = g.bodies.pop()
+    let head = " fn_" + name + "("
+    let at = sig.find(head)
+    sig = sig[0..at] + " fn_" + name + "__vl(" + sig[at + head.len..sig.len]
+    g.sigs.push(sig)
+    g.bodies.push(body)
+
+fn vl_rewrite(var e: Node, ps: {Str: Int}):
+  if e.k == "lambda" or e.k == "fnstmt": return
+  var nk: [Node] = []
+  var i = 0
+  while i < e.kids.len:
+    if i + 1 < e.kids.len and e.kids[i + 1].k == "return" and e.kids[i + 1].kids.len == 1 and e.kids[i + 1].kids[0].k == "name":
+      let r = vl_ret_expr(e, i + 1, ps)
+      if r.k == "slice":
+        var rn = copy_node(e.kids[i + 1])
+        rn.kids[0] = r
+        nk.push(rn)
+        i += 2
+        continue
+    var k = copy_node(e.kids[i])
+    vl_rewrite(&k, ps)
+    nk.push(k)
+    i += 1
+  swap(&nk, &e.kids)
+
+# ---- What a call may change under a var parameter (wp)
+# For each function of the program with var parameters, the paths under each that its body may change
+# (an assignment's target, a method called on a part, a part passed with & to another function: what
+# that one changes under its parameter, a for/if/match var's subject), found together until nothing
+# changes. A call passing &x then makes a view into x (a soft view, see soft_copy) take its own copy only
+# when one of those paths overlaps the view's. Paths are syntax (".f_a.[]"), so a part reached another
+# way (a Shared value's .value and .unique) ends the path there, and a long one is cut to its first parts.
+fn wp_prepare(var g: G, items: [Node]):
+  var fis: [Int] = []
+  for ii in 0..items.len:
+    let it = items[ii]
+    if it.k != "fn" or it.op == "extern" or it.op == "sig" or it.kids.len < 2: continue
+    if not (it.name in g.fns) or it.name in g.gfn_nodes or g.fns[it.name].item != ii: continue
+    var any = false
+    for j in 0..g.fns[it.name].params.len:
+      if g.fns[it.name].params[j].is_var and not is_scalar(g.fns[it.name].params[j].ty):
+        g.wp[it.name + "#{j}"] = []
+        any = true
+    if any: fis.push(ii)
+  var rounds = 0
+  var changed = true
+  while changed:
+    changed = false
+    rounds += 1
+    if rounds > 40:
+      g.wp = {}
+      return
+    for ii in fis:
+      let it = items[ii]
+      var pm: {Str: Int} = {}
+      for j in 0..g.fns[it.name].params.len:
+        let pa = g.fns[it.name].params[j]
+        if pa.is_var and not is_scalar(pa.ty): pm[pa.name] = j
+      var out: {Str: Bool} = {}
+      wp_walk(g, it.kids[1], pm, &out)
+      for nm, j in pm:
+        let k = it.name + "#{j}"
+        let now = wp_norm(out, j)
+        if not same_strs(now, g.wp[k]):
+          g.wp[k] = now
+          changed = true
+
+fn same_strs(a: [Str], b: [Str]) -> Bool:
+  if a.len != b.len: return false
+  for i in 0..a.len:
+    if a[i] != b[i]: return false
+  return true
+
+# The paths out holds for parameter j ("j|path"), each cut to 6 parts, none under another, sorted; [""]
+# for all of it (also past 256 paths)
+fn wp_norm(out: {Str: Bool}, j: Int) -> [Str]:
+  let pre = "{j}|"
+  var ps: [Str] = []
+  for k, _ in out:
+    if k.startswith(pre):
+      let p = wp_cut(k[pre.len..k.len], 6)
+      if p == "": return [""]
+      ps.push(p)
+  ps.sort()
+  var r: [Str] = []
+  for p in ps:
+    var under = false
+    for q in r:
+      if (p + ".").startswith(q + "."): under = true
+    if not under: r.push(p)
+  if r.len > 256: return [""]
+  return r
+
+# path p's first n parts
+fn wp_cut(p: Str, n: Int) -> Str:
+  var c = 0
+  for i in 0..p.len:
+    if p[i] == '.':
+      c += 1
+      if c > n: return p[0..i]
+  return p
+
+# The path e names under its variable, by syntax: fields (".f_a"), elements of lists and maps (".[]");
+# it stops at anything else (and at a Shared value's .value or .unique, two names for one value)
+fn syn_path(e: Node) -> Str:
+  var chain: [Str] = []
+  var x = copy_node(e)
+  while x.k == "field" or x.k == "index" or x.k == "slice":
+    if x.kids.len == 0: return ""
+    if x.k == "field": chain.push(".f_" + x.name)
+    else: chain.push(".[]")
+    var y = copy_node(x.kids[0])
+    swap(&x, &y)
+  var r = ""
+  var i = chain.len - 1
+  while i >= 0:
+    if chain[i] == ".f_value" or chain[i] == ".f_unique": return r
+    r += chain[i]
+    i -= 1
+  return r
+
+fn wp_add(e: Node, sub: Str, pm: {Str: Int}, var out: {Str: Bool}):
+  let rn = root_name_node(e)
+  if rn == "" or not (rn in pm): return
+  var p = syn_path(e)
+  # (a path cut short stands for everything under it)
+  if p != syn_path_full(e): out["{pm[rn]}|" + p] = true
+  else: out["{pm[rn]}|" + p + sub] = true
+
+# syn_path without the stop at .value and .unique (to tell whether syn_path stopped early)
+fn syn_path_full(e: Node) -> Str:
+  if (e.k == "field" or e.k == "index" or e.k == "slice") and e.kids.len > 0:
+    if e.k == "field": return syn_path_full(e.kids[0]) + ".f_" + e.name
+    return syn_path_full(e.kids[0]) + ".[]"
+  return ""
+
+fn wp_walk(g: G, e: Node, pm: {Str: Int}, var out: {Str: Bool}):
+  if e.k == "lambda" or e.k == "fnstmt": return
+  if e.k == "assign" and e.kids.len > 0: wp_add(e.kids[0], "", pm, &out)
+  if e.k == "ref" and e.kids.len > 0: wp_add(e.kids[0], "", pm, &out)
+  if (e.k == "each" or e.k == "if" or e.k == "match") and e.flag and e.kids.len > 0: wp_add(e.kids[0], "", pm, &out)
+  if e.k == "call" and e.kids.len > 0:
+    let callee = e.kids[0]
+    if callee.k == "field" and callee.kids.len > 0:
+      # a method may change its receiver (a built-in's or one of the program's); a list's push or
+      # reserve only adds elements (".+": what the elements hold stays where it is)
+      var grow = (callee.name == "push" or callee.name == "reserve") and not (callee.name2 in g.fns)
+      if grow: wp_add(callee.kids[0], ".+", pm, &out)
+      else: wp_add(callee.kids[0], "", pm, &out)
+    elif callee.k == "name" and callee.name in g.fns and not (callee.name in g.gfn_nodes) and e.kids.len - 1 == g.fns[callee.name].params.len:
+      for j in 1..e.kids.len:
+        let a = e.kids[j]
+        if a.kids.len > 0 and a.kids[0].k == "ref" and a.kids[0].kids.len > 0:
+          let k = callee.name + "#{j - 1}"
+          if k in g.wp:
+            for w in g.wp[k]: wp_add(a.kids[0].kids[0], w, pm, &out)
+          else: wp_add(a.kids[0].kids[0], "", pm, &out)
+          # (its index expressions, which can't change anything, aren't walked)
+          continue
+        wp_walk(g, a, pm, &out)
+      return
+  for k in e.kids: wp_walk(g, k, pm, &out)
+
 # fn_<name>__vf: name generated as a tried copy (see "loop versioning" in c4_stmt.vu), with the flag as
 # its last parameter. If its C would call anything else, the copy only records a failure.
 fn gen_vf_fn(var g: G, items: [Node], name: Str):
@@ -26578,6 +27262,8 @@ fn build(var g: G, items: [Node]) -> Str:
     nl_prepare(&g, items)
     rs_prepare(&g, items)
     vr_prepare(&g, items)
+    vl_prepare(&g, items)
+    wp_prepare(&g, items)
     field_ranges(&g, items)
   var qi = 0
   while qi < g.fn_queue.len:   # registers types as it goes, and generic instances as they're used
@@ -26607,15 +27293,19 @@ fn build(var g: G, items: [Node]) -> Str:
   var vi = 0
   var ri = 0
   var wi = 0
+  var li = 0
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
+  gen_vl_copies(&g, items, &li)
   gen_tried_copies(&g, items, &vi)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
+  gen_vl_copies(&g, items, &li)
   box_variants(&g, items)
   gen_tried_copies(&g, items, &vi)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
+  gen_vl_copies(&g, items, &li)
   check_grants(g, items)
   if g.memo != "": memo_pass(&g, items)
   # (vu check: every error has been found; the rest only puts the C together)

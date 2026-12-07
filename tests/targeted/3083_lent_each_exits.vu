@@ -1,0 +1,64 @@
+# attack: Float/Byte/Bool lent lists, index loops, return/break/continue out of lent loops, nested lent loops, root replaced mid-loop
+# expect: output 7.5 6 105 33 2|2 0 0|246 200|35 9|
+type Tab:
+  f: [Float]
+  bb: [Byte]
+  ok: [Bool]
+  ix: [Int]
+
+fn fl(t: Tab, a: Int, b: Int) -> [Float]:
+  var o = t.f[a..b]
+  return o
+
+fn bs(t: Tab, a: Int) -> [Byte]:
+  var o = t.bb[a..]
+  return o
+
+fn oks(t: Tab) -> [Bool]:
+  var o = t.ok[0..t.ok.len]
+  return o
+
+fn ixs(t: Tab, a: Int) -> [Int]:
+  if a > 100: return [a]
+  var o = t.ix[a..a + 3]
+  return o
+
+fn find(var t: Tab, want: Int) -> Int:
+  for i, x in ixs(t, 0):
+    t.ix[i + 1] = 0
+    if x == want: return i
+  return -1
+
+fn nest(t: Tab) -> Int:
+  var s = 0
+  for x in ixs(t, 0):
+    for y in ixs(t, 1):
+      if y == 4: break
+      if y == 3: continue
+      s = s * 10 + x * y
+  return s
+
+fn main():
+  var o = ""
+  var t = Tab([1.5, 2.5, 3.5], [104, 105, 33], [true, false, true], [1, 2, 3, 4, 5])
+  var fs = 0.0
+  for x in fl(t, 0, 3):
+    t.f.push(x)
+    fs += x
+  var bt = ""
+  for b in bs(t, 1): bt = bt + "{b} "
+  var n = 0
+  for i, ok in oks(t):
+    if ok: n += i
+  o = o + "{fs} {t.f.len} {bt}{n}" + "|"
+  o = o + "{find(&t, 3)} {t.ix[1]} {t.ix[2]}" + "|"
+  var t2 = Tab([], [], [], [1, 2, 3, 4, 5])
+  o = o + "{nest(t2)} {ixs(t2, 200)[0]}" + "|"
+  var acc = 0
+  for x in ixs(t2, 2):
+    if x == 4:
+      t2 = Tab([], [], [], [9, 9, 9, 9, 9])
+      continue
+    acc = acc * 10 + x
+  o = o + "{acc} {t2.ix[0]}" + "|"
+  print(o)

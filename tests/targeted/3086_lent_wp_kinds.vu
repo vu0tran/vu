@@ -1,0 +1,124 @@
+# attack: write-path analysis: for var, sort, swap, sub-place &g.t / &g.k[0], if var on an optional, default args; lent only where paths are disjoint
+# expect: output 321/321/1031022 321/321/122 321/321/122 321/321/3-52 321/321/32-7 321/321/322 321/321/922 
+type Ast:
+  L: [Int]
+  a: [Int]
+  m: Int?
+
+type Prog:
+  t: Ast
+  k: [Ast]
+  n: Int
+
+fn items(t: Ast, l: Int) -> [Int]:
+  var o = t.L[t.a[l]..t.a[l] + 3]
+  return o
+
+fn inc_all(var g: Prog):
+  for var x in g.t.L: x += 100
+
+fn srt(var t: Ast):
+  t.L.sort()
+
+fn swp(var g: Prog):
+  g.t.L.swap(0, 2)
+
+fn sub(var t: Ast, v: Int):
+  t.L[1] = v
+
+fn via_sub(var g: Prog):
+  sub(&g.t, -5)
+
+fn via_k(var g: Prog):
+  sub(&g.k[0], -7)
+
+fn opt(var g: Prog):
+  g.t.m = 3
+  if var q = g.t.m: q += 1
+
+fn defs(var g: Prog, v: Int = 9):
+  g.t.L[0] = v
+
+fn s0(xs: [Int], var g: Prog) -> Int:
+  inc_all(&g)
+  var s = 0
+  for x in xs: s = s * 10 + x
+  return s
+
+fn s1(xs: [Int], var g: Prog) -> Int:
+  srt(&g.t)
+  var s = 0
+  for x in xs: s = s * 10 + x
+  return s
+
+fn s2(xs: [Int], var g: Prog) -> Int:
+  swp(&g)
+  var s = 0
+  for x in xs: s = s * 10 + x
+  return s
+
+fn s3(xs: [Int], var g: Prog) -> Int:
+  via_sub(&g)
+  var s = 0
+  for x in xs: s = s * 10 + x
+  return s
+
+fn s4(xs: [Int], var g: Prog) -> Int:
+  via_k(&g)
+  var s = 0
+  for x in xs: s = s * 10 + x
+  return s
+
+fn s5(xs: [Int], var g: Prog) -> Int:
+  opt(&g)
+  var s = 0
+  for x in xs: s = s * 10 + x
+  return s
+
+fn s6(xs: [Int], var g: Prog) -> Int:
+  defs(&g)
+  var s = 0
+  for x in xs: s = s * 10 + x
+  return s
+
+fn mk() -> Prog:
+  return Prog(Ast([3, 2, 1, 4], [0, 1], nil), [Ast([3, 2, 1], [0, 0], nil)], 0)
+
+fn main():
+  var o = ""
+  var g0 = mk()
+  let a0 = s0(items(g0.t, 0), &g0)
+  var h0 = mk()
+  let b0 = s0(items(h0.k[0], 0), &h0)
+  o = o + "{a0}/{b0}/{g0.t.L[0]}{g0.t.L[1]}{h0.k[0].L[1]} "
+  var g1 = mk()
+  let a1 = s1(items(g1.t, 0), &g1)
+  var h1 = mk()
+  let b1 = s1(items(h1.k[0], 0), &h1)
+  o = o + "{a1}/{b1}/{g1.t.L[0]}{g1.t.L[1]}{h1.k[0].L[1]} "
+  var g2 = mk()
+  let a2 = s2(items(g2.t, 0), &g2)
+  var h2 = mk()
+  let b2 = s2(items(h2.k[0], 0), &h2)
+  o = o + "{a2}/{b2}/{g2.t.L[0]}{g2.t.L[1]}{h2.k[0].L[1]} "
+  var g3 = mk()
+  let a3 = s3(items(g3.t, 0), &g3)
+  var h3 = mk()
+  let b3 = s3(items(h3.k[0], 0), &h3)
+  o = o + "{a3}/{b3}/{g3.t.L[0]}{g3.t.L[1]}{h3.k[0].L[1]} "
+  var g4 = mk()
+  let a4 = s4(items(g4.t, 0), &g4)
+  var h4 = mk()
+  let b4 = s4(items(h4.k[0], 0), &h4)
+  o = o + "{a4}/{b4}/{g4.t.L[0]}{g4.t.L[1]}{h4.k[0].L[1]} "
+  var g5 = mk()
+  let a5 = s5(items(g5.t, 0), &g5)
+  var h5 = mk()
+  let b5 = s5(items(h5.k[0], 0), &h5)
+  o = o + "{a5}/{b5}/{g5.t.L[0]}{g5.t.L[1]}{h5.k[0].L[1]} "
+  var g6 = mk()
+  let a6 = s6(items(g6.t, 0), &g6)
+  var h6 = mk()
+  let b6 = s6(items(h6.k[0], 0), &h6)
+  o = o + "{a6}/{b6}/{g6.t.L[0]}{g6.t.L[1]}{h6.k[0].L[1]} "
+  print(o)

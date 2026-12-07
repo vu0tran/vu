@@ -1,0 +1,53 @@
+# attack: lent lets through wrappers and mixed returns, root written or moved after, moved into own, closure, and a slice panic inside the lent copy
+# expect: panic slice 1..10 out of bounds for a list of length 5
+type Ast:
+  L: [Int]
+  a: [Int]
+  b: [Int]
+
+fn items(t: Ast, l: Int) -> [Int]:
+  if l < 0: return []
+  let s = t.a[l]
+  var o = t.L[s..s + t.b[l]]
+  return o
+
+fn first(t: Ast, l: Int) -> [Int]:
+  if l == 9: return [42]
+  return items(t, l)
+
+fn wrap(t: Ast, l: Int) -> [Int]:
+  let v = first(t, l)
+  return v
+
+fn sum(xs: [Int]) -> Int:
+  var s = 0
+  for x in xs: s = s * 10 + x
+  return s
+
+fn eat(own xs: [Int]) -> Int:
+  return xs.len
+
+fn main():
+  var t = Ast([1, 2, 3, 4, 5], [0, 2, 1], [2, 3, 9])
+  let a = wrap(t, 1)
+  let b = wrap(t, 9)
+  let c = first(t, 0)
+  print("{a.len} {sum(a)} {b[0]} {sum(c)} {c[c.len - 1]}")
+  let d = items(t, 1)
+  t.L[2] = 70
+  print("{sum(d)} {t.L[2]}")
+  let e = items(t, 0)
+  let moved = t
+  print("{sum(e)} {moved.L.len}")
+  var t2 = Ast([9, 8, 7], [0], [3])
+  let f = items(t2, 0)
+  let h = items(t2, 0)
+  print("{eat(f)} {sum(h)}")
+  let add = fn(x: Int) => sum(items(t2, 0)) + x
+  print("{add(1)}")
+  let k = items(t2, 0)
+  var n = 0
+  for i in 0..k.len: n += k[i]
+  print("{n} {k[1]}")
+  let bad = wrap(moved, 2)
+  print("{bad.len}")

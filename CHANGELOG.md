@@ -10207,3 +10207,51 @@ Attack rounds (tests 2981-2994):
 
 Each output test passed tests/try.sh (ASan, UBSan clean, the C audited). Not checked: LeakSanitizer
 (macOS), Linux, arm64, ThreadSanitizer (copies in tasks), the full gate.
+
+## Lent lists: a slice of a borrowed list returned without a copy (branch vu-copy)
+
+A function that returns a slice of a list it only reads (`var o = t.L[a..b]; return o`, or another
+such function's result, as golint's `items(t, l)` and vlint's `kids` and `list_of` do) used to copy
+the slice into a new list on every call. Now each such function also gets a lending copy,
+`fn_NAME__vl`, that returns a view of the caller's list (no allocation, no memmove), and the caller
+uses it where the result is only read while the list it came from stays as it is:
+
+- a `for x in f(...)` loop and a `let xs = f(...)` that later statements only read (`len`, indexing,
+  loops, borrowed arguments);
+- an argument to a borrowed parameter, when no `var` argument of the same call can write what the
+  view looks at.
+
+What "can write" means comes from a new analysis (`wp_prepare`): for each function and `var`
+parameter, the paths under it the function may write, through its callees, to a fixed point (pushes
+kept apart from other writes: a push to the list holding the view's owner moves the elements, not
+their buffers). When the root is written anyway while a view lives (assigned, moved, pushed to, or
+passed with `&` to something that writes the path), the view takes its own copy first, the way a
+`let x = s.field` Str view already did (soft paths now follow list elements, not only fields). A lent
+result is dropped only when it owns its buffer (`if (x.cap) drop`). Programs see the same values:
+the copy is taken before any write that could change them.
+
+Measured (instructions retired, median of 5 alternated runs, Apple M1 Max, identical output md5s),
+origin/main against this branch: vgolint 12.861 G to 12.739 G (-0.95%; 604 of its 719 calls to
+`items` lend), vjq 1.894 G to 1.836 G (-3.1%), the compiler checking itself 2.002 G to 1.996 G
+(-0.3%), the compiler building itself -0.1%, vlint -0.5% (9 runs; vlint swings between about 1.84 G
+and 2.26 G from run to run on either build, so a 5-run median can land on either mode), examples/
+within ±0.03%. Not kept: re-enabling carving for programs with C glue and larger free-list
+buffers (no gain measured).
+
+Attack rounds (tests 3080-3087):
+1. Loops over lent results while the root is written, grown by 300 pushes (realloc), truncated,
+   replaced, its element replaced or popped (3080); lent arguments beside a `var` argument whose
+   callee writes the same path through mutually recursive functions, a disjoint path, or pushes to
+   it (3081); lets through wrappers and mixed returns (a literal on one path, a view on the other),
+   the root written or moved afterwards, a lent let moved into an `own` parameter, a closure, and a
+   slice panic inside the lending copy with the same message and trace (3082). Nothing found
+   (mistakes of my own: `by` as a field name, `clear()` on a list).
+2. Float, Byte and Bool lists, `for i, x`, return/break/continue out of lent loops, nested lent loops
+   (3083); a lent let returned, stored in a struct, pushed, moved, assigned to the root (3084: none
+   lend, as intended); method syntax with `var`-receiver methods, recursion, `Shared` values and
+   `par` loops (3085); the write-path analysis against `for var`, `sort`, `swap`, `&g.t`, `&g.k[0]`,
+   `if var` on an optional and default arguments, checked to lend exactly where paths are disjoint
+   (3086); pushes to the list owning the lent list inside loops and callees (3087). Nothing found.
+
+The whole targeted suite passed (1676). Each new output test passed tests/try.sh (ASan, UBSan clean,
+the C audited). Not checked: LeakSanitizer (macOS), Linux, arm64, ThreadSanitizer, the full gate.
