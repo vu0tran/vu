@@ -2044,9 +2044,11 @@ of C in its functions) is split: its functions are compiled as several C files, 
 there are cores, and each one's object file is kept (in `~/.cache/vu/parts`), so a rebuild after an
 edit compiles only the part that changed. On a 20,000-line program, an edit and `vu run` takes
 0.64 s (Rust's `cargo run`: 0.70 s), and an optimized rebuild 2.4 s (`cargo build --release`:
-14.0 s; see `bench/rebuild`). An optimized split build doesn't inline a function into a caller in
-another part: functions are grouped by source file, so calls within a module still can be.
-`VU_SPLIT=off` builds one C file; `VU_SPLIT=always` splits any program.
+14.0 s; see `bench/rebuild`). Functions are grouped by source file, and in an optimized split build
+each part gets its own copy of the small functions (up to 80 lines of C) of other parts it calls, so
+they are inlined as in one C file: the split binaries run as fast as one file's (vgolint 0.5% fewer
+instructions, the compiler the same). An edit to such a small function compiles again every part
+that calls it. `VU_SPLIT=off` builds one C file; `VU_SPLIT=always` splits any program.
 
 - **`vu fmt`**: blocks indented 2 spaces per level, one space around binary operators and after
   commas and colons, none inside brackets or before a call's `(`, and runs of blank lines down to

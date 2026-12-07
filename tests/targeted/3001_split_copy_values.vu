@@ -1,0 +1,37 @@
+# attack: small functions a split build copies into its parts, also used as values (passed, kept in a list, returned), recursive and mutually recursive, and closures: the values call the one function, the calls its copy, with the same results
+# expect: output 120 55 true false 9 16 25 7 13 2,4,6
+fn fact(n: Int) -> Int:
+  return 1 if n <= 1 else n * fact(n - 1)
+
+fn fib(n: Int) -> Int:
+  return n if n < 2 else fib(n - 1) + fib(n - 2)
+
+fn is_even(n: Int) -> Bool:
+  return true if n == 0 else is_odd(n - 1)
+
+fn is_odd(n: Int) -> Bool:
+  return false if n == 0 else is_even(n - 1)
+
+fn sq(n: Int) -> Int:
+  return n * n
+
+fn apply(f: fn(Int) -> Int, x: Int) -> Int:
+  return f(x)
+
+fn adder(n: Int) -> fn(Int) -> Int:
+  return own fn(x) => x + n
+
+fn pick() -> fn(Int) -> Int:
+  return sq
+
+fn main():
+  var out = "{fact(5)} {fib(10)} {is_even(10)} {is_odd(10)}"
+  let fs = [sq, pick()]
+  out += " {apply(sq, 3)} {fs[0](4)} {fs[1](5)}"
+  let a = adder(3)
+  out += " {a(4)} {apply(adder(6), 7)}"
+  var xs = [1, 2, 3]
+  var ys: [Int] = []
+  for x in xs: ys.push(apply(adder(x), x))
+  out += " {ys[0]},{ys[1]},{ys[2]}"
+  print(out)

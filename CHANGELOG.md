@@ -10207,3 +10207,72 @@ Attack rounds (tests 2981-2994):
 
 Each output test passed tests/try.sh (ASan, UBSan clean, the C audited). Not checked: LeakSanitizer
 (macOS), Linux, arm64, ThreadSanitizer (copies in tasks), the full gate.
+
+## Split builds inline across their parts (branch vu-split)
+
+An optimized build of a big program (more than about 6,000 lines of C in its functions) is split
+into parts compiled in parallel and cached one by one, but a part couldn't inline a function of
+another part: vgolint built split ran 4.3% more instructions than built as one C file
+(`VU_SPLIT=off`). `split_link` (compiler/c5_build.vu) now arranges the parts before they're compiled:
+
+- a function of up to 80 lines of C is copied, `static inline` and renamed `vu_cp_...`, into every
+  part that calls it (and what those copies call, one level more), and the calls there call the copy;
+  not copied: an extern function's (the glue is in part 0 only), one marked noinline, and one with a
+  static variable that isn't a constant table (a tried loop's "failed once" flag must stay one);
+- a function named only in its own part (and not in the header or glue) is `static` there, so the C
+  compiler can inline it into its one caller and drop it, as in one file;
+- each part declares the functions it names, and the header keeps only the declarations it needs
+  itself. Before, every declaration was in the header, and a par loop's function is declared with
+  parameter names made from node ids: an edit that shifted the nodes of a module changed the header,
+  and so every part was compiled again.
+- quick builds (-O0, `vu run`, `--debug`) get the last two, no copies (nothing is inlined at -O0).
+  `VU_SPLIT_COPY_LINES=N` sets the copies' limit (0: none) and `VU_SPLIT_LINK=off` turns all of it
+  off, for measuring.
+
+Measured on an Apple M1 Max with clang (Apple clang 21), instructions retired, median of 5 alternated
+runs, every output identical (md5); "one" is the same program as one C file:
+
+| program (workload) | split before | split now | one file |
+|---|---|---|---|
+| vgolint (xtools, `-j 1`) | 11.18 G | 10.65 G (-4.8%) | 10.71 G |
+| compiler (`vuc check vuc.vu`) | 2.12 G | 1.99 G (-6.1%) | 1.99 G |
+| vlint (`vtests probes`) | 1.84 G | 1.76 G (-4.4%) | 1.74 G |
+| vtsc (vtests/narrowing) | 0.800 G | 0.776 G (-3.0%) | 0.765 G |
+| vjq (`--run-tests jq.test`) | 1.909 G | 1.898 G (-0.6%) | 1.882 G |
+| fannkuch (the only split example) | 1.335 G | 1.335 G | 1.335 G |
+
+With gcc 14 (Homebrew, on macOS with `VU_CDEFS=VU_NO_FTL`: gcc can't link the macOS thread-local
+fast path in a split build, before this change as after it), vgolint: 12.88 G split before, 12.22 G
+now (-5.1%), 12.58 G as one file (gcc's single file inlines less than the parts with copies do).
+
+Build time (vgolint's 546,000 lines of C, 74 parts, wall on a loaded 10-core machine, so rough):
+cold 12.5-12.8 s before, 14.2 s now (the copies are compiled in every part that calls them); no
+change 1.3 -> 1.5 s (the analysis: about 0.1 s); an edit inside one function 2.0 -> 2.1 s; an edit
+that shifts a module's nodes (adding a string to a list) 12.6 -> 2.1 s (the header no longer
+changes); an edit to a small function called from 24 files (ast.items) 1.8 -> 10.2 s, since each
+part with a copy is compiled again. Limits measured: 40 lines left vlint 1.4% above one file
+(vgolint equal, cold 13.6 s); 150 lines gained 0.3% more on vgolint for cold 15.8 s.
+
+Not taken: ThinLTO (`-flto=thin` through a CC wrapper, with ld64's cache) gave vgolint the one-file
+count (+0.4%) with the same cold build time, but an edit inside one function took 9.0 s to rebuild
+instead of 2.0 (the link redoes the imported modules), it needs the linker's LTO plugin, and gcc's
+`-flto` has no incremental cache before gcc 15. The compiler's own build (`compiler/build.sh`)
+isn't split (it uses `--emit-c`, which builds one file), so it is unchanged; its stage 1 (a
+`--debug` build) is split and gets the static functions and per-part declarations.
+
+Attack rounds:
+1. (on a Python model of the arrangement, before writing it in the compiler) a copy calling a
+   function that had been made static in its own part (undeclared in the copy's part): a function a
+   copyable one calls is never made static; an extern function copied away from the glue it calls
+   (undefined symbols at link): extern functions aren't copied.
+2. the compiler built split with it: functions named other than fn... and vu_lam... (`vu_amw_` memo
+   wrappers, `vu_main`) lost their declarations from the header, since the scan for names only
+   follows those two prefixes: such declarations now stay in the header and those functions aren't
+   touched.
+3. targeted tests 3000-3003 (names like the C functions' in strings, escaped quotes, apostrophes in
+   comments and Byte literals; functions as values, recursion, mutual recursion, closures; a panic
+   inside a copy; a loop's "failed once" flag shared by callers in several parts, a par loop calling a
+   copy), each optimized split into parts of 5 lines against one file: nothing found. Then every
+   targeted output and panic test and example (1157 programs) optimized, in parts of 40 lines,
+   against one file (`RUNOPT=--release SPLIT_LINES=40 tests/run_split.sh`): all the same.
+   `tests/run_split.sh` now also runs 3000-3049 and every 25th such test that way.
