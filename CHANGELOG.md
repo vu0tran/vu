@@ -10474,3 +10474,74 @@ fewer, vjq unchanged; no program slower. Binaries a little smaller: the compiler
 again; its other two failures here ("vuc_seed.c is stale" and edge case r22_13_chain_20000) fail the
 same way on main (a65bca67), so they aren't this branch's. No targeted test: only the seed compiled
 by that compiler at -O1 shows it, and run_selfhost.sh checks exactly that.
+
+## Page faults: where they come from; lists of big elements start smaller (branch vu-par9)
+
+The question: a minor page fault costs about 7,300 kernel instructions on this M1 (a C test that
+touches fresh pages), and `/usr/bin/time -l` counts them in "instructions retired": vgolint on x/tools
+takes 33,700 of them at -j 1 (about 0.25 G of 10.1 G) and 68,000-70,000 at -j 10. Were they allocator
+churn (big blocks given back to the system and faulted in again, maps rehashed into fresh tables,
+lists regrown through fresh mmaps) that the runtime could recycle?
+
+What was measured, on macOS 26 (vgolint -j 1 unless said):
+
+- The faults are the resident memory, nearly one for one: 33,700 faults of 16 KB against a peak RSS of
+  450-470 MB, and 1,700 of them come with starting up (vgolint on an empty folder). At exit, `vmmap`
+  shows malloc's zone 421.9 MB allocated, 415.6 MB resident, 0% fragmentation, plus 28 MB of carving
+  slabs; at -j 10, 900.9 MB allocated, 887.4 MB resident, 73 MB of slabs. There's no allocator slack to
+  take back.
+- Large blocks don't come back as fresh pages: macOS's malloc keeps nearly everything (408 MB of 446 MB
+  in its small regions, 4.7 MB in large ones) and reuses it. An interposed malloc (DYLD_INSERT_LIBRARIES)
+  that caches every freed block of 16 KB, 128 KB or more by size class and serves later mallocs and
+  reallocs from it (12,800 hits) left the faults where they were (33,800-34,600 against 33,900).
+  The program allocates 1.69 GB over the run against 403 MB alive at the peak, and the difference is
+  all recycled.
+- The per-thread free lists don't strand much at -j 10: VU_SKEEP 512 instead of 4096, and VU_LKEEP
+  16 KB, changed nothing beyond the run-to-run spread (68,200 / 69,300 / 68,800 faults, medians of 7).
+- Faulting in batches is barely cheaper: `madvise(MADV_WILLNEED)` on 256 KB to 1 MB ahead of the
+  writes took 5-7% off the cost of a fault; superpages (VM_FLAGS_SUPERPAGE_SIZE_ANY) aren't available
+  on arm64 macOS. Not worth a change.
+- So what's left is the data itself. vgolint's live memory at exit, by where it was allocated: 47% lists
+  sized by `reserve` (the AST columns copied into the shared trees), 27% AST columns grown by push, the
+  rest small. That's the program's, not the runtime's; the -j 10 doubling is the per-worker copies
+  described in golint/NOTES.md ("What more workers cost").
+
+What it found in the compiler: checking itself, its resident memory (293 MB) was 206 MB of carving
+slabs, and a peak of 185 MB of those were 1 KB list buffers: a syntax tree node is 256 bytes, and a
+first push gave its `kids` list room for 4, though most nodes have one to three children. Now a list's
+first buffer (a first push's, or a list literal's, which starts from the same size) holds 4 elements
+as before, at least 16 bytes, but 2 of an element over 64 bytes and 1 over 128 (Rust's Vec starts at 4
+up to 1 KB elements; Go's append starts at one). A list that keeps growing pays one or two more early
+doublings of small buffers. Tried: 2 for over 128 bytes (13,200 faults, 204 MB), 1 for over 64 or
+2 for over 32 (the same as the one kept, within 1%).
+
+`fs.read` reads a regular file into one buffer of the size `fstat` gives (open, fstat, read), instead
+of a FILE's pieces copied into a string that doubled past 64 KB. A file with no size (a pipe, a device,
+Linux's /proc files, which say 0) or one that grew is read in 64 KB pieces as before. The same bytes and
+messages; it measured within noise (vgolint 3 M fewer instructions and 140 fewer faults, the compiler
+the same).
+
+Measured against main (5-7 alternated runs, medians; instructions, page faults, peak RSS; every
+output identical):
+
+| program | before | after |
+|---|---|---|
+| compiler checking itself | 1.783 G, 19,133, 293 MB | 1.746 G (-2.1%), 11,404 (-40%), 176 MB (-40%) |
+| vgolint -j 1 | 10.104 G, 33,737, 449 MB | 10.101 G, 33,681, 448 MB |
+| vgolint -j 10 | 11.679 G, 69,557, 993 MB | 11.661 G, 70,409, 1003 MB (spread: ±1,000 faults) |
+| examples/json (22 MB document) | 1.543 G, 13,345, 206 MB | 1.528 G (-1.0%), 13,213, 204 MB |
+| vjq `[..|numbers]|add` (same file) | 2.673 G, 12,850, 169 MB | 2.671 G, 12,489, 163 MB |
+| vjq `-c .` | 2.109 G | 2.109 G |
+| vlint on ts/vtests | 1.005 G, 3,360, 47 MB | 0.999 G, 3,406, 47 MB |
+| binarytrees, nbody, spectralnorm, nsieve, fannkuch, mandelbrot, render | | unchanged (within 0.1%) |
+
+Attack round 1: lists of 136-byte and 72-byte elements of every length up to 40, grown from empty and
+from literals of 1 to 5, popped, truncated, sliced, sorted and nested, and a tree of 256-byte nodes with
+0 to 3 children (3200, against Python); index 1 of a one-element list of big elements (3201, the usual
+panic); fs.read of files of 0 to 200,001 bytes around the old pieces and the string classes, appended
+to after, a folder, a missing file and /dev/null (3202, against Python, and the same output as main's
+build). Found nothing. The whole targeted suite passed (1,689 tests); tests/run_mt.sh (TSan) 108 of 109, the one failure 754_http_ssrf not building here (no OpenSSL headers for clang), as on main.
+Not measured: Linux. glibc's malloc gives blocks over its mmap threshold (128 KB at first, raised as
+such blocks are freed) back with munmap and trims the heap's top past M_TRIM_THRESHOLD, so there
+churn could show up as faults where macOS showed none; tests/run_memory.sh reads /proc and so passes
+vacuously here.

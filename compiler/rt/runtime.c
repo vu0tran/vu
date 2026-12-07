@@ -1659,7 +1659,7 @@ static __attribute__((noinline, unused)) void vu_gpf_l3(const void *ls, int64_t 
    over 128. Most lists of big structs stay short (the compiler's syntax tree: a node, 256 bytes, has
    one to three children), and 4 to start held a quarter of a KB to 768 bytes empty in each: checking
    itself, the compiler held 185 MB of these buffers at once, which took 30% of its resident memory and
-   page faults (290 -> 173 MB, 18,700 -> 11,200 page faults, 2.3% fewer instructions). A list that
+   page faults (293 -> 176 MB, 19,100 -> 11,400 page faults, 2.1% fewer instructions). A list that
    does grow pays one or two more early doublings, of small buffers. */
 #define VU_CAP0(s) ((s) > 128 ? (int64_t)1 : (s) > 64 ? (int64_t)2 : (s) >= 4 ? (int64_t)4 : (int64_t)(16 / ((s) ? (s) : 1)))
 /* A buffer of nb bytes in place of p (ob bytes, used of them in use, kept): realloc when neither is
