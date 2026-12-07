@@ -10703,3 +10703,57 @@ three were checked in Python. Found nothing. run_quick over par, pipe, autopar, 
 drops, carving and slabs passed (307 tests), tests/run_lib.sh passed, and the whole targeted suite
 passed (1,697 tests). Not measured: Linux, where `__thread` costs no call, so the first two changes
 should matter less there.
+
+Round 2 on the same branch:
+
+- **Lending copies for wrappers.** A function returning Str whose return is another lending function's
+  call, on its own parameters or parts of them (`return sc.callee_name(&g, fs, &c, call)`), now gets
+  a lending copy too. The functions that have one grow to a fixed point, so chains and recursion count.
+  In that copy, the return calls the other function's lending copy. What comes back is a view of the
+  parameters or a string of its own, which the caller frees as before. A call on a local's string, or
+  a local hiding the function's name, doesn't count. The compiler's own C grew by 8% (more lending
+  copies; 718 lending calls against 579), and vgolint's binary by 0.5%. vgolint -j 1: -0.15%. The
+  estimate of 0.5% was too high: most of the copies saved were short. Everything else was unchanged.
+- **Par loops time their first chunk with the counter register.** On Apple silicon, an automatic par
+  loop's decision whether threads pay read `clock_gettime_nsec_np`, which goes through
+  `mach_absolute_time`. Each loop did this twice, and this was 0.6% of vgolint's samples. The runtime
+  now reads CNTVCT_EL0 directly (24 MHz, so ticks * 125 / 3 are ns), and falls back to the call if
+  CNTFRQ_EL0 says otherwise. Only differences of these times are used, and the counter is never 0 (the
+  "none" value). The decisions are the same: a heavy par loop still went parallel (0.34 s real, 0.75 s
+  user, as before). vgolint -j 1 -0.19%, -j 10 -0.29%; the compiler checking itself (split build)
+  -0.48%.
+
+A fresh profile of vgolint -j 1 (5 runs, 5,281 samples), after these changes:
+- realloc is 3.4% of the samples, mostly memmove inside it, from AST columns growing in the parser
+  and `ast.append`. Small blocks can't be grown in place by remapping (looked at in round 1).
+- open is 6.2%, the kernel's cost for 2,327 different files, each opened once. An interposer logging
+  every open, opendir and stat found no file opened twice, only 144 folders listed twice, about 0.2%,
+  which only golint itself could avoid.
+- The lexer (`scan.next`, 5.3%) is already the 16-byte whitespace scan.
+- Map lookups (`tc.lookup`, the Int-keyed maps) come from golint's algorithms.
+
+Measured against main 244f2a0a with everything on the branch (instructions retired, medians of 5-7
+alternated runs, outputs identical):
+
+| program | before | after |
+|---|---|---|
+| vgolint -j 1 | 9.819 G | 9.749 G (-0.71%) |
+| vgolint -j 10 | 11.409 G | 11.283 G (-1.11%) |
+| compiler checking itself (built by build.sh) | 1.762 G | 1.756 G (-0.39%) |
+| compiler checking itself (split --release build) | 1.973 G | 1.927 G (-2.33%) |
+| vjq --run-tests | 1.800 G | 1.794 G (-0.34%) |
+| vlint, vtsc, vjq on a big file, json, the examples | | within noise or up to 0.3% lower |
+
+Attack round 2: wrapper lending (3353): chains of wrappers, recursion, a var parameter changed
+before the return, a scalar argument computed by a call, compared and let-bound results while the
+source changes, and the two cases that must not lend (a local's string, a local hiding the function).
+Lent strings through var-parameter wrappers (3354), held in lets while the list and map they point
+into are replaced, then sliced. Par timing with the counter (3355), a heavy and a light loop. All three
+were checked in Python. The first versions of 3353 and 3354 had mistakes of mine: Python's `%` and
+slicing differ from Vu's, and the main build agreed with the Vu result. After those were fixed, found
+nothing. run_quick over the lending, view and borrowing tests passed (165), and over the par,
+pipeline, fork-join, reduction and parmap tests (286). tests/run_modules.py passed 63 of 63; on macOS
+it needs `detect_leaks=0`, since macOS ASan has no leak detection. Every runnable program built five
+ways (run_differential.sh's checks, run in parallel) printed the same output. The only failures were
+11 TLS programs that clang can't build here (no OpenSSL headers), as on main. The whole targeted suite
+passed (1,700 tests). Not run: tests/run_mt.sh (TSan).
