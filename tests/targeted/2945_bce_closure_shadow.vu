@@ -1,0 +1,26 @@
+# attack: checks made before: a local function value named like a top-level function that changes nothing, called with & inside a loop, and a closure: the call is judged as unknown (it might change what it gets), so reads after it stay checked; the closure's own reads don't use the loop's facts
+# expect: output 184 3 20
+type P:
+  xs: [Int]
+
+fn tick(var p: P):
+  p.xs.push(0)
+
+fn noop(x: Int) -> Int:
+  return x
+
+fn run(var p: P, k: Int) -> Str:
+  var s = 0
+  let get = fn(q: P) => q.xs[k]
+  for i in 0..2:
+    s += p.xs[k] + get(p)
+    tick(&p)
+    s += p.xs[k]
+    p.xs = [p.xs[0], p.xs[1], p.xs[k]]
+  let noop = fn(x: Int) => x * 2
+  s += noop(k)
+  return "{s} {p.xs.len} {p.xs[1]}"
+
+fn main():
+  var p = P([10, 20, 30])
+  print(run(&p, 2))

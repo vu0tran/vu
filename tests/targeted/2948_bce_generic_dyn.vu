@@ -1,0 +1,41 @@
+# attack: checks made before: a generic function with a var parameter that empties its list, and an interface function called on an interface value (each type's own, chosen at run time) that shortens the value's list: reads after either call stay checked
+# expect: panic index 1 out of bounds for a list of length 1
+type A:
+  xs: [Int]
+
+type B:
+  ys: [Int]
+
+interface Trim:
+  fn trim(var s: Self)
+  fn at(s: Self, i: Int) -> Int
+
+impl Trim for A:
+  fn trim(var a: A):
+    a.xs.pop()
+  fn at(a: A, i: Int) -> Int:
+    return a.xs[i]
+
+impl Trim for B:
+  fn trim(var b: B):
+    b.ys = [b.ys[0]]
+  fn at(b: B, i: Int) -> Int:
+    return b.ys[i]
+
+fn reset[T](var xs: [T]):
+  while xs.len > 2: xs.pop()
+
+fn run(var all: [Trim], var nums: [Int]) -> Int:
+  var s = nums[3]
+  reset(&nums)
+  s += nums[1]
+  for j in 0..all.len:
+    s += all[j].at(1)
+    all[j].trim()
+    s += all[j].at(1)
+  return s
+
+fn main():
+  var all: [Trim] = [A([1, 2, 3]), B([4, 5, 6])]
+  var nums = [7, 8, 9, 10]
+  print("{run(&all, &nums)}")

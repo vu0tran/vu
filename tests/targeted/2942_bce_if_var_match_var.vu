@@ -1,0 +1,33 @@
+# attack: checks made before: if var on an optional field and match var on an enum field each change the list behind the binding (not the field named in the read): reads of g.o's and g.e's lists after them are checked again
+# expect: panic index 1 out of bounds for a list of length 1
+type W:
+  xs: [Int]
+
+type E:
+  One(w: W)
+  Two(n: Int)
+
+type G:
+  o: W?
+  e: E
+
+fn run(var g: G) -> Int:
+  var s = 0
+  if var w = g.o:
+    s += w.xs[2]
+    w.xs.pop()
+  if var w = g.o:
+    s += w.xs[1]
+  match var g.e:
+    One(w):
+      s += w.xs[1]
+      w.xs.pop()
+    Two(n): s += n
+  match g.e:
+    One(w): s += w.xs[1]
+    Two(n): s += n
+  return s
+
+fn main():
+  var g = G(W([1, 2, 3]), One(W([4, 5])))
+  print("{run(&g)}")

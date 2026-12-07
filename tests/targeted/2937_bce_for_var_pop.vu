@@ -1,0 +1,16 @@
+# attack: checks made before: p.rows[1][1] is read, then for var r in p.rows pops every row through r (an alias of p.rows's elements), so the second read of p.rows[1][1] must still be checked
+# expect: panic index 1 out of bounds for a list of length 0
+type P:
+  rows: [[Int]]
+
+fn f(var p: P) -> Int:
+  let c = p.rows[1][1]
+  for var r in p.rows:
+    r.pop()
+    r.pop()
+  let d = p.rows[1][1]
+  return c + d
+
+fn main():
+  var p = P([[1, 2], [3, 4]])
+  print("{f(&p)}")

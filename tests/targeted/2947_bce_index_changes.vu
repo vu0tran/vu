@@ -1,0 +1,19 @@
+# attack: checks made before: pushing onto a list keeps what's known about it, but an index variable that changes (k += 1 inside the loop) and a list cut by truncate don't: the read with the new k panics
+# expect: panic index 3 out of bounds for a list of length 3
+fn run(var xs: [Int], start: Int) -> Int:
+  var s = 0
+  var k = start
+  for i in 0..3:
+    s += xs[k]
+    xs.push(i)
+    s += xs[k]
+    if i == 0: k = 0
+    s += xs[k]
+  xs.truncate(3)
+  s += xs[k]
+  k += 3
+  return s + xs[k]
+
+fn main():
+  var xs = [1, 2, 3]
+  print("{run(&xs, 1)}")

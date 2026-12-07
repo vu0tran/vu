@@ -1,0 +1,41 @@
+# attack: loop versioning with copies of the functions a loop calls: rule loops read g.pk[pi].t.k[n] through small accessors, inside and outside nested loops, with pi in range, then with pi past the end on a run whose loop never reaches the read (no panic), and the sums match the plain build
+# expect: output 24 0 24 6
+type T:
+  k: [Int]
+  a: [Int]
+
+type Pk:
+  t: T
+  name: Str
+
+type Prog:
+  pk: [Pk]
+
+fn kd(g: Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.k[n]
+
+fn ch(g: Prog, pi: Int, n: Int) -> Int:
+  return g.pk[pi].t.a[n]
+
+fn below(g: Prog, pi: Int, nodes: [Int], n: Int) -> Int:
+  var s = 0
+  for m in nodes:
+    if m < n: s += kd(g, pi, m)
+  return s
+
+fn rule(g: Prog, pi: Int, nodes: [Int]) -> Int:
+  var s = 0
+  for n in nodes:
+    if kd(g, pi, n) == 2: continue
+    s += kd(g, pi, n) + ch(g, pi, n) + below(g, pi, nodes, n)
+  return s
+
+fn main():
+  var g = Prog([])
+  g.pk.push(Pk(T([1, 2, 3, 4], [4, 3, 2, 1]), "a"))
+  g.pk.push(Pk(T([5, 2, 7], [1, 1, 1]), "b"))
+  let a = rule(g, 0, [0, 1, 2, 3])
+  let b = rule(g, 5, [])
+  let c = rule(g, 0, [3, 2, 1, 0])
+  let d = rule(g, 1, [1, 0])
+  print("{a} {b} {c} {d}")

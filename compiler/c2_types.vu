@@ -371,6 +371,24 @@ type G:
   file_caps: [Str] = []     # each file: "*" (the program), "std" or "pkgname:fs,net" (what a package may get)
   # loop versioning (s_range): see "loop versioning" in c4_stmt.vu
   plain_idx: {Int: Str} = {} # index node id -> its index in C, for reads and writes checked before the loop
+  # checks an earlier statement made (bc_* in c4_stmt.vu): xs[i] checked again with nothing between
+  # that could shorten xs or change i needs no second check
+  bc_on: Bool = true        # off with VU_BCE=0
+  bc_facts: [BcFact] = []
+  bc_seen: {Int: Bool} = {} # index node ids checked (or known in range) in the statement being generated
+  bc_fast: Int = 0
+  bc_sum: {Str: [Str]} = {}   # function -> what it may shorten or replace under its var parameters ("j|steps")
+  bc_fpar: {Str: [Str]} = {}  # function -> its parameters' names (the functions bc_sum knows)
+  bc_want: {Str: [BcFact]} = {}  # function -> the index paths of its parameters it reads (bc_call_copy)
+  bc_vars: [BcVar] = []       # copies of functions that start with facts (fn_<name>__bc<n>)
+  bc_vkeys: {Str: Int} = {}
+  bc_nper: {Str: Int} = {}
+  bc_done: Int = 0
+  bc_entry: [BcFact] = []     # the facts the copy being generated starts with
+  bc_vdone: {Int: Bool} = {}  # loops being versioned (bc_loop)
+  bc_slow: Int = 0            # inside a loop's copy for indexes out of range
+  bc_collect: Bool = false    # bc_summaries: calls give edges, not their callees' summaries
+  bc_locals: {Str: Bool} = {} # every name bound in the function being generated (a local closure shadows a function)
   scan_on: Bool = true      # loops scan 16 bytes a step where they can (c4d_scan.vu); off with VU_SCAN=0
   scan_plans: {Int: ScanPlan} = {}  # range loop node id -> its skip, for loop_copy (c4d_scan.vu)
   tile_mute: Int = 0        # generating a nest's copy as written (tile_loop, c4c_tile.vu): not reordered again

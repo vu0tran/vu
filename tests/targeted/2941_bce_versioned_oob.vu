@@ -1,0 +1,20 @@
+# attack: loop versioning: a loop reads t.k[n] (n fixed, out of range) only on its third pass, after printing on the first two: the copy for in-range indexes is skipped, and the other copy prints the same lines and stops with the same message at the same pass
+# expect: panic index 9 out of bounds for a list of length 4
+type T:
+  k: [Int]
+
+fn kind(t: T, n: Int) -> Int:
+  return t.k[n]
+
+fn run(t: T, n: Int, ws: [Int]) -> Int:
+  var s = 0
+  for w in ws:
+    if w > 2: s += kind(t, n)
+    else: s += w
+    eprint("pass {w} {s}")
+  return s
+
+fn main():
+  let t = T([1, 2, 3, 4])
+  print("{run(t, 2, [1, 2, 3, 4])}")
+  print("{run(t, arg(1, 9), [1, 2, 3, 4])}")

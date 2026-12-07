@@ -655,6 +655,10 @@ fn stmts(var g: G, b: Node) -> Bool:
     for nm, _ in counts: last[nm] = i
     all_counts.push(counts)
   g.rest.push(Rest(0, last, {}, want))
+  # (the facts of checks made before the block: its own end with it, bc_before)
+  var bc_saved: [BcFact] = []
+  if g.bc_on:
+    for f in g.bc_facts: bc_saved.push(bc_copy(f))
   # (a [b] * n the rest of the block only indexes may be kept as bits: see bits_reads and s_let)
   for i in 0..b.kids.len:
     if g.lean: break
@@ -708,6 +712,10 @@ fn stmts(var g: G, b: Node) -> Bool:
     elif not g.par_on: emit(&g, "VU_AT_TOP({st.line});")
     if g.ph_pre.len > 0 and st.id in g.ph_pre and not g.par_on: emit(&g, g.ph_pre[st.id] + "")
     if g.gpf_pre.len > 0 and st.id in g.gpf_pre: emit(&g, g.gpf_pre[st.id] + "")
+    # (statements fused with the next ones (fj_*) neither use the facts of earlier checks nor make any)
+    let fused = g.fj_cur != "" and ((g.fj_first.len > 0 and st.id in g.fj_first) or (g.fj_second.len > 0 and st.id in g.fj_second))
+    if fused: g.bc_facts = []
+    let bk = bc_before(&g, st)
     hoist_tries(&g, st)
     if g.fj_first.len > 0 and st.id in g.fj_first and i + 1 < b.kids.len and g.fj_cur != "" and g.fj_first[st.id].endswith("|l"):
       div = fj_lets(&g, st, b.kids[i + 1], st, false)
@@ -719,11 +727,14 @@ fn stmts(var g: G, b: Node) -> Bool:
     elif g.fj_second.len > 0 and g.fj_cur != "" and st.id in g.fj_second and g.fj_second[st.id] == "|done": div = false
     elif g.fj_second.len > 0 and g.fj_cur != "" and st.id in g.fj_second and g.fj_second[st.id] != "": div = fj_join(&g, st)
     else: div = stmt(&g, st)
+    if fused: g.bc_facts = []
+    else: bc_after(&g, st, bk)
     if g.pf_lets.len > 0 and st.id in g.pf_lets:
       let spec = g.pf_lets[st.id] + ""
       emit_prefetch(&g, spec)
     g.src_line = outer
   g.rest.pop()
+  if g.bc_on: swap(&g.bc_facts, &bc_saved)
   return div
 
 # let a = f(...) and let b = f(...) at a site: var $A = 0 and var $B = 0, the site's two statements
@@ -1514,6 +1525,9 @@ fn stmt(var g: G, n: Node) -> Bool:
       return s_if(&g, m)
     return s_if(&g, n)
   if k == "while" or k == "range" or k == "each":
+    # (a copy with the indexes it reads known in range, when they are: bc_loop)
+    let bv = bc_loop(&g, n)
+    if bv > 0: return bv == 2
     # (buffers kept between passes, declared before the loop and any copies of it: spare_prep. Its
     # lets keep their spares when a copy of the loop comes back here: lix_loop's two copies share them)
     let spares = spare_prep(&g, n)
@@ -2149,6 +2163,13 @@ fn freeze_caps(var g: G, lam: Node, line: Int):
 
 # fn name(...): ... inside a function: a closure bound to name, like a let.
 fn s_fnstmt(var g: G, n: Node) -> Bool:
+  var saved: [BcFact] = []
+  swap(&saved, &g.bc_facts)
+  let r = s_fnstmt_in(&g, n)
+  swap(&saved, &g.bc_facts)
+  return r
+
+fn s_fnstmt_in(var g: G, n: Node) -> Bool:
   let lam = n.kids[0]
   for pn in lam.kids[0].kids:
     if pn.kids.len > 0:
@@ -4108,6 +4129,755 @@ fn loop_copy(var g: G, n: Node, header: Str, cn: Str, decl: Str, var lp: Loop) -
   lp = g.loops.pop()
   close(&g)
   return div
+
+# ============================================================================ checks made before
+# An index checked by an earlier statement (of the same block, or of a block around it) is in range
+# again when nothing since could have made the list shorter or changed the index, and its check is
+# left out. A fact is xs[i], xs a path from a name (fields, and indexes by a name or a literal) and i a
+# name or a literal >= 0. The facts come from the checks a let, an assignment or an expression
+# statement always makes (not those under and/or, an if expression, else, a closure...), once it's
+# generated. Before a statement is generated, the facts it might break anywhere inside it (in its
+# loops' bodies too) are dropped: assigning to the list or anything holding it, calling a method on it
+# other than push and the ones that only read, passing it with &, binding or assigning a name the fact
+# mentions. A block's own facts end with it, and a loop's body starts from the facts before the loop
+# less what the whole loop might break. Functions, closures and tasks start with none, except a
+# function's copies (gen_bc_fn), which start with what their callers know about their parameters.
+# Calls: what a call might break comes from the callee's summary (bc_summaries: the places under its
+# var parameters it may shorten or replace, through the calls it makes, to a fixed point). Where facts
+# are known, a call to a small function that reads an index path of its parameters calls its copy
+# that starts with those facts (bc_call_copy). A loop that calls such a function with paths the loop
+# can't break is versioned (bc_loop): one test before it, then the copy with the facts or the loop as
+# written. VU_BCE=0 in the environment turns all of it off, to measure.
+
+const BC_LOOP_NODES = 150   # bigger loops aren't versioned (on vgolint, 1000 added 2.2 times the C for 1.2 times the gain)
+const BC_FN_NODES = 300     # bigger functions get no copies (their copies were a third of the added C)
+
+type BcFact:
+  root: Str
+  steps: [Str]   # ".f" or "[i]" (i a name or #n)
+  key: Str
+  names: [Str]   # the root and every name an index is
+  ix: Str = ""   # the index (a name or #n)
+
+type BcKill:
+  all: Bool
+  names: {Str: Bool}
+  paths: [[Str]]   # a root, then steps (".f" or "[*]")
+  edges: [Str] = []   # (bc_summaries) "callee|j|root|steps": a place passed to a function's parameter j
+
+fn bc_ix(e: Node, var names: [Str]) -> Str:
+  if e.k == "int" and not e.big and e.ival >= 0: return "#{e.ival}"
+  if e.k == "name":
+    names.push(e.name + "")
+    return e.name + ""
+  return ""
+
+# The path of list expression e: its root name (and steps into steps), or "" when it isn't one.
+fn bc_path(e: Node, var steps: [Str], var names: [Str]) -> Str:
+  if e.k == "name":
+    names.push(e.name + "")
+    return e.name + ""
+  if e.k == "field" and e.kids.len == 1 and e.name != "len":
+    let r = bc_path(e.kids[0], &steps, &names)
+    if r == "": return ""
+    steps.push("." + e.name)
+    return r
+  if e.k == "index" and e.kids.len == 2:
+    let r = bc_path(e.kids[0], &steps, &names)
+    if r == "": return ""
+    let ix = bc_ix(e.kids[1], &names)
+    if ix == "": return ""
+    steps.push("[" + ix + "]")
+    return r
+  return ""
+
+# The fact index e (xs[i]) would be, or one with an empty key.
+fn bc_fact(e: Node) -> BcFact:
+  var f = BcFact("", [], "", [])
+  if e.k != "index" or e.kids.len != 2: return f
+  var steps: [Str] = []
+  var names: [Str] = []
+  let r = bc_path(e.kids[0], &steps, &names)
+  if r == "": return f
+  let ix = bc_ix(e.kids[1], &names)
+  if ix == "": return f
+  var key = r + ""
+  for s in steps: key += s
+  f.key = key + "[" + ix + "]"
+  f.ix = ix + ""
+  f.root = r + ""
+  swap(&f.steps, &steps)
+  swap(&f.names, &names)
+  return f
+
+fn bc_copy(f: BcFact) -> BcFact:
+  return BcFact(f.root + "", copy_strs(f.steps), f.key + "", copy_strs(f.names), f.ix + "")
+
+fn bc_copies(fs: [BcFact]) -> [BcFact]:
+  var out: [BcFact] = []
+  for f in fs: out.push(bc_copy(f))
+  return out
+
+# A fact with its names renamed (m: old -> new; every name must be in m), or one with an empty key.
+fn bc_rename(f: BcFact, m: {Str: Str}) -> BcFact:
+  var bad = BcFact("", [], "", [])
+  if not (f.root in m): return bad
+  var steps: [Str] = []
+  var names: [Str] = [m[f.root] + ""]
+  var key = m[f.root] + ""
+  for st in f.steps:
+    if st.startswith("[") and not st.startswith("[#"):
+      let nm = st[1..st.len - 1]
+      if not (nm in m): return bad
+      steps.push("[" + m[nm] + "]")
+      names.push(m[nm] + "")
+    else: steps.push(st + "")
+    key += steps[steps.len - 1]
+  var ix = f.ix + ""
+  if not ix.startswith("#"):
+    if not (ix in m): return bad
+    ix = m[ix] + ""
+    names.push(ix + "")
+  return BcFact(m[f.root] + "", steps, key + "[" + ix + "]", names, ix)
+
+fn bc_known(g: G, key: Str) -> Bool:
+  for f in g.bc_facts:
+    if f.key == key: return true
+  return false
+
+# Where e (assigned to, passed with & or a method's receiver) is: 1 a path (root and steps into out),
+# 2 a temporary nothing else sees (a call's result, a literal), 0 not known.
+fn bc_where(e: Node, var out: [Str]) -> Int:
+  let k = e.k
+  if k == "name":
+    out.push(e.name + "")
+    return 1
+  if k == "field" and e.kids.len == 1:
+    let r = bc_where(e.kids[0], &out)
+    if r == 1: out.push("." + e.name)
+    return r
+  if k == "index" and e.kids.len == 2:
+    let r = bc_where(e.kids[0], &out)
+    if r == 1: out.push("[*]")
+    return r
+  if k == "call" or k == "str" or k == "text" or k == "list" or k == "int" or k == "float" or k == "map" or k == "setlit": return 2
+  return 0
+
+fn bc_kill_at(e: Node, var k: BcKill):
+  var p: [Str] = []
+  let w = bc_where(e, &p)
+  if w == 0: k.all = true
+  elif w == 1:
+    if p.len == 1: k.names[p[0]] = true
+    k.paths.push(p)
+
+# The methods of lists, maps and strings that never make their receiver shorter or replace it (by
+# name: what a struct's method of the same name may do is judged from its summary, bc_summaries)
+fn bc_safe_builtin(m: Str) -> Bool:
+  return m == "push" or m == "get" or m == "contains" or m == "find" or m == "rfind" or m == "startswith" or m == "endswith" or m == "split" or m == "join" or m == "strip" or m == "copy" or m == "keys" or m == "values" or m == "lower" or m == "upper" or m == "replace" or m == "count" or m == "reserve"
+
+# The places under e (an argument passed to parameter j of f, or f's receiver for j = 0) that f may
+# make shorter or replace, from its summary.
+fn bc_kill_sum(g: G, e: Node, f: Str, j: Int, var k: BcKill):
+  if not (f in g.bc_sum): return
+  var p: [Str] = []
+  let w = bc_where(e, &p)
+  if w == 2: return
+  if g.bc_collect:
+    if w == 0: k.all = true
+    else:
+      var st = ""
+      for t in 1..p.len: st += p[t]
+      k.edges.push(f + "|{j}|" + p[0] + "|" + st)
+    return
+  let pre = "{j}|"
+  for ent in g.bc_sum[f]:
+    if ent.startswith(pre):
+      if w == 0:
+        k.all = true
+        return
+      var q = copy_strs(p)
+      for st in bc_steps(ent[pre.len..ent.len]): q.push(st)
+      if q.len == 1: k.names[q[0]] = true
+      k.paths.push(q)
+
+# "steps" of a summary entry (".f[*].g") as a list
+fn bc_steps(s: Str) -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  while i < s.len:
+    var j = i + 1
+    while j < s.len and s[j] != '.' and s[j] != '[': j += 1
+    out.push(s[i..j])
+    i = j
+  return out
+
+# The parameter of known function f an argument (call kid ai, a named one by its name) is passed to; -1
+# when not known.
+fn bc_param_of(g: G, f: Str, e: Node, ai: Int) -> Int:
+  let a = e.kids[ai]
+  if not (f in g.bc_fpar): return -1
+  let ps = g.bc_fpar[f]
+  if a.flag:
+    for j in 0..ps.len:
+      if ps[j] == a.name: return j
+    return -1
+  if ai - 1 < ps.len: return ai - 1
+  return -1
+
+# What call e might break: through its arguments passed with &, and its receiver.
+fn bc_call_kills(g: G, e: Node, var k: BcKill):
+  let c = e.kids[0]
+  var cands: [Str] = []
+  var off = 0
+  if c.k == "name" and c.name in g.bc_fpar and not (c.name in g.bc_locals): cands.push(c.name + "")
+  elif c.k == "field" and c.kids.len == 1:
+    let m = c.name
+    let recv = c.kids[0]
+    if not bc_safe_builtin(m): bc_kill_at(recv, &k)
+    if m in g.ap_methods:
+      for f in g.ap_methods[m]: cands.push(f + "")
+    if c.name2 != "" and c.name2 in g.bc_fpar: cands.push(c.name2 + "")
+    for f in cands: bc_kill_sum(g, recv, f, 0, &k)
+    off = 1
+  for ai in 1..e.kids.len:
+    let a = e.kids[ai]
+    if a.k == "arg" and a.kids.len == 1 and a.kids[0].k == "ref" and a.kids[0].kids.len == 1:
+      let q = a.kids[0].kids[0]
+      if cands.len == 0 or off == 1: bc_kill_at(q, &k)
+      else:
+        for f in cands:
+          let j = bc_param_of(g, f, e, ai)
+          if j < 0: bc_kill_at(q, &k)
+          else: bc_kill_sum(g, q, f, j, &k)
+
+# What e might break, anywhere inside it.
+fn bc_kills(g: G, e: Node, var k: BcKill):
+  let kd = e.k
+  if kd == "assign" and e.kids.len >= 1: bc_kill_at(e.kids[0], &k)
+  elif kd == "ref" and e.kids.len == 1:
+    # (an argument passed with & is judged by its call, bc_call_kills, and not walked into here)
+    bc_kill_at(e.kids[0], &k)
+  elif kd == "call" and e.kids.len > 0:
+    bc_call_kills(g, e, &k)
+  elif kd != "name" and kd != "field":
+    # (any binder: a let, a loop's variable, a match arm's, a closure's parameter...)
+    if e.name != "": k.names[e.name] = true
+    if e.name2 != "": k.names[e.name2] = true
+    for nm in e.names: k.names[nm] = true
+    # (for var x in xs, if var x = o, match var e: what x points into may change through it)
+    if e.flag and e.kids.len > 0 and (kd == "each" or kd == "match" or kd == "while" or (kd == "if" and e.flag2)): bc_kill_at(e.kids[0], &k)
+  if kd == "call":
+    for c in e.kids:
+      if c.k == "arg" and c.kids.len == 1 and c.kids[0].k == "ref":
+        for cc in c.kids[0].kids: bc_kills(g, cc, &k)
+      else: bc_kills(g, c, &k)
+    return
+  for c in e.kids: bc_kills(g, c, &k)
+
+# ---- summaries: what a call may shorten or replace
+# For each function (by name; impl functions as Type.name), the places under its var parameters it may
+# make shorter or replace, to a fixed point over the calls: "j|" and the steps from parameter j (".f",
+# "[*]"). Found as bc_kills finds them in a statement (assigning, a method other than
+# bc_safe_builtin, for var / if var / match var, passing with & to a function as its summary says or to
+# anything else); a place under a var parameter is kept by its first 8 steps (a shorter place stands
+# for more). Anything not known breaks every var parameter ("j|").
+fn bc_summaries(var g: G, items: [Node]):
+  var names: [Str] = []
+  var at_i: [Int] = []
+  var at_m: [Int] = []
+  for i in 0..items.len:
+    let it = items[i]
+    if it.k == "fn" and it.op != "extern" and it.op != "sig" and it.kids.len >= 2 and it.v != "(library)":
+      names.push(it.name + "")
+      at_i.push(i)
+      at_m.push(-1)
+      var ps: [Str] = []
+      for pa in it.kids[0].kids: ps.push(pa.name + "")
+      g.bc_fpar[it.name] = ps
+    elif it.k == "impl":
+      for mi in 0..it.kids.len:
+        let m = it.kids[mi]
+        if m.k != "fn" or m.kids.len < 2: continue
+        let nm = it.ty + "." + m.name
+        names.push(nm + "")
+        at_i.push(i)
+        at_m.push(mi)
+        var ps: [Str] = []
+        for pa in m.kids[0].kids: ps.push(pa.name + "")
+        g.bc_fpar[nm] = ps
+  for n in names: g.bc_sum[n] = []
+  for x in 0..names.len:
+    if at_m[x] >= 0: continue
+    var pset: {Str: Bool} = {}
+    for pa in items[at_i[x]].kids[0].kids: pset[pa.name] = true
+    var ws: [BcFact] = []
+    var wk: {Str: Bool} = {}
+    bc_want_walk(items[at_i[x]].kids[1], pset, &ws, &wk)
+    # (only small functions get copies: a copy of a big one costs more C than its checks cost time)
+    if ws.len > 0 and node_count(items[at_i[x]].kids[1], 0) <= BC_FN_NODES: g.bc_want[names[x]] = ws
+  # each function's own places (direct) and the places it passes on (edges), from one walk
+  g.bc_collect = true
+  var direct: [[Str]] = []
+  var edges: [[Str]] = []
+  var callers: {Str: [Int]} = {}
+  for x in 0..names.len:
+    var d: [Str] = []
+    var es: [Str] = []
+    if at_m[x] < 0: bc_sum_walk(&g, items[at_i[x]], &d, &es)
+    else: bc_sum_walk(&g, items[at_i[x]].kids[at_m[x]], &d, &es)
+    for ed in es:
+      let cal = ed[0..ed.find("|")]
+      if not (cal in callers): callers[cal] = []
+      if not has_int(callers[cal], x): callers[cal].push(x)
+    direct.push(d)
+    edges.push(es)
+  g.bc_collect = false
+  g.bc_locals = {}
+  # to a fixed point: a function's summary is its own places and, for each place passed on, that place
+  # followed by what the callee's summary says of the parameter
+  var work: [Int] = []
+  var queued: [Bool] = []
+  for x in 0..names.len:
+    work.push(x)
+    queued.push(true)
+  while work.len > 0:
+    let x = work.pop()
+    queued[x] = false
+    var all: [Str] = copy_strs(direct[x])
+    for ed in edges[x]:
+      let ps = ed.split("|")
+      let pre = ps[1] + "|"
+      for ent in g.bc_sum[ps[0]]:
+        if ent.startswith(pre): all.push(ps[2] + "|" + ps[3] + ent[pre.len..ent.len])
+    let red = bc_reduce(all)
+    if join(red, ",") != join(g.bc_sum[names[x]], ","):
+      g.bc_sum[names[x]] = red
+      if names[x] in callers:
+        for c in callers[names[x]]:
+          if not queued[c]:
+            queued[c] = true
+            work.push(c)
+
+# One function's own places under its var parameters ("j|steps") and the places under them it passes
+# on to functions with & ("callee|j|p|steps", p the parameter's index)
+fn bc_sum_walk(var g: G, f: Node, var direct: [Str], var edges: [Str]):
+  var vp: {Str: Int} = {}
+  for j in 0..f.kids[0].kids.len:
+    if f.kids[0].kids[j].flag: vp[f.kids[0].kids[j].name] = j
+  if vp.len == 0: return
+  var locals: {Str: Bool} = {}
+  bc_binders(f.kids[0], &locals)
+  bc_binders(f.kids[1], &locals)
+  swap(&g.bc_locals, &locals)
+  var k = BcKill(false, {}, [])
+  bc_kills(g, f.kids[1], &k)
+  if k.all:
+    for pn, j in vp: direct.push("{j}|")
+  for p in k.paths:
+    if p[0] in vp:
+      var st = ""
+      for t in 1..p.len: st += p[t]
+      direct.push("{vp[p[0]]}|" + st)
+  for ed in k.edges:
+    let ps = ed.split("|")
+    if ps[2] in vp: edges.push(ps[0] + "|" + ps[1] + "|{vp[ps[2]]}|" + ps[3])
+
+# A summary's entries without those another covers ("0|.a" covers "0|.a[*].b"), each cut to its first
+# 4 steps (a shorter place stands for everything under it), sorted; more than 48 for one parameter
+# become the parameter itself ("0|": anything under it)
+fn bc_reduce(xs: [Str]) -> [Str]:
+  var cut: {Str: Bool} = {}
+  for x in xs:
+    let bar = x.find("|")
+    let st = bc_steps(x[bar + 1..x.len])
+    var y = x[0..bar + 1]
+    for t in 0..min(st.len, 4): y += st[t]
+    cut[y] = true
+  var out: [Str] = []
+  var per: {Str: Int} = {}
+  for y, _ in cut:
+    let bar = y.find("|")
+    let st = bc_steps(y[bar + 1..y.len])
+    var pre = y[0..bar + 1]
+    var covered = false
+    for t in 0..st.len:
+      if pre in cut: covered = true
+      pre += st[t]
+    if not covered:
+      out.push(y + "")
+      let j = y[0..bar + 1]
+      per[j] = per.get(j, 0) + 1
+  var big = false
+  for j, n in per:
+    if n > 48: big = true
+  if big:
+    var out2: [Str] = []
+    for y in out:
+      let j = y[0..y.find("|") + 1]
+      if per[j] <= 48: out2.push(y + "")
+    for j, n in per:
+      if n > 48: out2.push(j + "")
+    out2.sort()
+    return out2
+  out.sort()
+  return out
+
+# Every name e binds (and some it doesn't: more is only more careful)
+fn bc_binders(e: Node, var out: {Str: Bool}):
+  if e.k != "name" and e.k != "field":
+    if e.name != "": out[e.name] = true
+    if e.name2 != "": out[e.name2] = true
+    for nm in e.names: out[nm] = true
+  for c in e.kids: bc_binders(c, &out)
+
+# ---- copies of functions that start with facts
+# A call passing a fact's names (its list's root, its indexes) as arguments to a function that indexes
+# the same path from its parameters calls a copy of the function that starts with that fact (made once
+# for each function and set of facts, fn_<name>__bc<n>): the copy leaves those checks out where its
+# own statements haven't broken the facts. And a function whose loops index a path of its parameters
+# (or call such a function with them), which nothing in it might break, starts by testing that each
+# of those indexes is in range, outermost first: if they all are, it runs its copy that starts with
+# them as facts (so the checks in its loops, and in the functions they call, are left out); if not, it
+# goes on as written, checking each index where it's reached.
+
+type BcVar:
+  fname: Str
+  cname: Str
+  facts: [BcFact]
+
+fn bc_all_in(xs: [Str], m: {Str: Bool}) -> Bool:
+  for x in xs:
+    if not (x in m): return false
+  return true
+
+# The facts of a function's own (the index paths of its parameters it reads), for bc_summaries
+fn bc_want_walk(e: Node, pset: {Str: Bool}, var out: [BcFact], var keys: {Str: Bool}):
+  if e.k == "lambda" or e.k == "fnstmt": return
+  if e.k == "index":
+    let f = bc_fact(e)
+    if f.key != "" and not (f.key in keys) and bc_all_in(f.names, pset):
+      keys[f.key] = true
+      out.push(f)
+  for c in e.kids: bc_want_walk(c, pset, &out, &keys)
+
+# Whether calls to function name may go to a copy of it
+fn bc_copy_ok(g: G, name: Str) -> Bool:
+  if not (name in g.bc_want) or not (name in g.fns) or g.fns[name].item < 0: return false
+  return not (name in g.memo_picks) and not (name in g.len_spec) and not (name in g.fj_fns) and not (name in g.extern_fns) and name != "main"
+
+# The copy of function name that starts with facts (sorted, deduplicated here), "" past the limits
+fn bc_variant(var g: G, name: Str, facts: [BcFact]) -> Str:
+  var keys: [Str] = []
+  var at: {Str: Int} = {}
+  for i in 0..facts.len:
+    if not (facts[i].key in at):
+      at[facts[i].key] = i
+      keys.push(facts[i].key + "")
+  keys.sort()
+  let key = name + "|" + join(keys, "|")
+  if key in g.bc_vkeys: return g.bc_vars[g.bc_vkeys[key]].cname + ""
+  if g.bc_vars.len >= 4000 or g.bc_nper.get(name, 0) >= 8: return ""
+  var fs: [BcFact] = []
+  for k in keys: fs.push(bc_copy(facts[at[k]]))
+  let cn = name + "__bc{g.bc_vars.len}"
+  g.bc_vkeys[key] = g.bc_vars.len
+  g.bc_nper[name] = g.bc_nper.get(name, 0) + 1
+  g.bc_vars.push(BcVar(name + "", cn + "", fs))
+  return cn
+
+# The names passed as call e's arguments (a name, or &name), by position: caller's name -> parameter
+fn bc_arg_map(e: Node, ps: [Str]) -> {Str: Str}:
+  var m: {Str: Str} = {}
+  for j in 0..ps.len:
+    if j + 1 >= e.kids.len: break
+    let a = e.kids[j + 1]
+    if a.k != "arg" or a.flag or a.kids.len != 1: break
+    var nm = ""
+    if a.kids[0].k == "name": nm = a.kids[0].name + ""
+    elif a.kids[0].k == "ref" and a.kids[0].kids.len == 1 and a.kids[0].kids[0].k == "name": nm = a.kids[0].kids[0].name + ""
+    if nm != "" and not (nm in m): m[nm] = ps[j] + ""
+  return m
+
+# For call e to function name: its copy starting with the facts known here that it wants, or ""
+fn bc_call_copy(var g: G, e: Node, name: Str) -> Str:
+  if e.kids.len == 0 or e.kids[0].k != "name" or not bc_copy_ok(g, name): return ""
+  let m = bc_arg_map(e, g.bc_fpar[name])
+  if m.len == 0: return ""
+  var wk: {Str: Bool} = {}
+  for w in g.bc_want[name]: wk[w.key] = true
+  var got: [BcFact] = []
+  var gk: {Str: Bool} = {}
+  for f in g.bc_facts:
+    let r = bc_rename(f, m)
+    if r.key != "" and r.key in wk and not (r.key in gk):
+      gk[r.key] = true
+      got.push(r)
+  if got.len == 0: return ""
+  return bc_variant(&g, name, got)
+
+# The facts a loop would use (into out): the index paths it reads, and those the functions it calls
+# read from their parameters, named as the call passes them
+fn bc_hoist_walk(g: G, e: Node, depth: Int, var out: [BcFact], var keys: {Str: Bool}):
+  let k = e.k
+  if k == "lambda" or k == "fnstmt" or k == "spawn": return
+  if depth > 0 and k == "index":
+    let f = bc_fact(e)
+    if f.key != "" and not (f.key in keys):
+      keys[f.key] = false
+      out.push(f)
+  if depth > 0 and k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and bc_copy_ok(g, e.kids[0].name) and not (e.kids[0].name in g.bc_locals):
+    let m = bc_arg_map(e, g.bc_fpar[e.kids[0].name])
+    var inv: {Str: Str} = {}
+    for a, p in m: inv[p] = a + ""
+    if inv.len > 0:
+      for w in g.bc_want[e.kids[0].name]:
+        let r = bc_rename(w, inv)
+        if r.key != "" and not (r.key in keys):
+          keys[r.key] = true   # (true: a function it calls reads it, so a copy of that function can start with it)
+          out.push(r)
+  for c in e.kids: bc_hoist_walk(g, c, depth, &out, &keys)
+
+# The list node a fact's path names
+fn bc_node(var g: G, root: Str, steps: [Str], line: Int) -> Node:
+  var n = synth_node(&g, "name", line)
+  n.name = root + ""
+  for st in steps:
+    if st.startswith("."):
+      var f = synth_node(&g, "field", line)
+      f.name = st[1..st.len]
+      f.kids.push(n)
+      n = f
+    else:
+      var x = synth_node(&g, "index", line)
+      x.kids.push(n)
+      x.kids.push(bc_ix_node(&g, st[1..st.len - 1], line))
+      n = x
+  return n
+
+fn bc_ix_node(var g: G, ix: Str, line: Int) -> Node:
+  if ix.startswith("#"):
+    var i = synth_node(&g, "int", line)
+    i.ival = int(ix[1..ix.len]) else 0
+    return i
+  var n = synth_node(&g, "name", line)
+  n.name = ix + ""
+  return n
+
+# The facts f and every index on its way (a.b[i].c[j]: a.b[i], then a.b[i].c[j])
+fn bc_with_prefixes(f: BcFact, var out: [BcFact], var keys: {Str: Bool}):
+  var steps: [Str] = []
+  var names: [Str] = [f.root + ""]
+  var key = f.root + ""
+  for st in f.steps:
+    if st.startswith("[") :
+      let ix = st[1..st.len - 1]
+      var nm = copy_strs(names)
+      if not ix.startswith("#"): nm.push(ix + "")
+      let k = key + st
+      if not (k in keys):
+        keys[k] = true
+        out.push(BcFact(f.root + "", copy_strs(steps), k + "", nm, ix + ""))
+      if not ix.startswith("#"): names.push(ix + "")
+    steps.push(st + "")
+    key += st
+  if not (f.key in keys):
+    keys[f.key] = true
+    out.push(bc_copy(f))
+
+# The C test that facts (each index on its way among them, outermost first) are in range, with nothing
+# else emitted; "" when one isn't a list reached through struct fields and list elements from a
+# variable, or the test can't be made.
+fn bc_conds(var g: G, facts: [BcFact], line: Int) -> Str:
+  var order: [Int] = []
+  for s in 0..9:
+    for i in 0..facts.len:
+      if facts[i].steps.len == s: order.push(i)
+  if order.len != facts.len: return ""
+  var conds: [Str] = []
+  let mark = g.lines.len
+  let before = snapshot(g)
+  let had = g.bc_facts.len
+  var ok = true
+  for i in order:
+    if ok:
+      let f = facts[i]
+      if lookup(g, f.root) < 0: ok = false
+      for nm in f.names:
+        if lookup(g, nm) < 0 and not nm.startswith("#"): ok = false
+    if ok:
+      let f = facts[i]
+      var t = g.vars[lookup(g, f.root)].ty + ""
+      for st in f.steps:
+        if ok:
+          if st.startswith("."):
+            if tkind(g, t) != "struct" or not (t in g.structs): ok = false
+            else: t = struct_field(g, t, st[1..st.len])
+          else:
+            if tkind(g, t) != "list" or g.vars[lookup(g, f.root)].bits or g.vars[lookup(g, f.root)].nlw != "": ok = false
+            else: t = inner_of(t)
+      if ok and (tkind(g, t) != "list" or t == "[Bool]"): ok = false
+      if ok and f.steps.len == 0 and (g.vars[lookup(g, f.root)].bits or g.vars[lookup(g, f.root)].nlw != ""): ok = false
+      if ok and not f.ix.startswith("#") and g.vars[lookup(g, f.ix)].ty != "Int": ok = false
+      if ok:
+        var ln = synth_node(&g, "field", line)
+        ln.name = "len"
+        let lst = bc_node(&g, f.root, f.steps, line)
+        ln.kids.push(lst)
+        let lc = value(&g, ln, "Int")
+        let ixn = bc_ix_node(&g, f.ix, line)
+        let ic = value(&g, ixn, "Int")
+        conds.push("(uint64_t)(" + ic.code + ") < (uint64_t)(" + lc.code + ")")
+        g.bc_facts.push(bc_copy(f))
+  while g.bc_facts.len > had: g.bc_facts.pop()
+  if g.lines.len != mark:
+    while g.lines.len > mark: g.lines.pop()
+    ok = false
+  restore(&g, before)
+  if not ok or conds.len == 0: return ""
+  return join(conds, " && ")
+
+# A loop that reads index paths it can't break (directly, or through the functions it calls with their
+# names: bc_call_copy), of variables it doesn't bind or change, is generated twice: when a test before
+# it finds them all in range, the copy that starts with them as facts; otherwise the loop as written.
+# (Not again inside the second copy, which runs only when an index is out of range.) Returns 0 when
+# the loop isn't versioned, else 1, or 2 when control never falls through it.
+fn bc_loop(var g: G, n: Node) -> Int:
+  if not g.bc_on or g.spec or g.par_on or g.bc_slow > 0 or n.id in g.bc_vdone or n.is_par: return 0
+  if g.bc_fast > 0 or node_count(n, 0) > BC_LOOP_NODES: return 0
+  var cands: [BcFact] = []
+  var ck: {Str: Bool} = {}
+  bc_hoist_walk(g, n, 1, &cands, &ck)
+  if cands.len == 0: return 0
+  var k = BcKill(false, {}, [])
+  bc_kills(g, n, &k)
+  if k.all: return 0
+  var facts: [BcFact] = []
+  var fk: {Str: Bool} = {}
+  var callee = false
+  for f in cands:
+    if not bc_hit(f, k) and not bc_known(g, f.key):
+      bc_with_prefixes(f, &facts, &fk)
+      if ck[f.key]: callee = true
+  if not callee: return 0
+  var fresh: [BcFact] = []
+  for f in facts:
+    if not bc_known(g, f.key): fresh.push(bc_copy(f))
+  if fresh.len == 0: return 0
+  let cond = bc_conds(&g, fresh, n.line)
+  if cond == "": return 0
+  g.bc_vdone[n.id] = true
+  # (the loop's spares before both copies, which share them: as for lix_loop)
+  let spares = spare_prep(&g, n)
+  let before = snapshot(g)
+  let had = g.bc_facts.len
+  open(&g, "if (" + cond + ") {{   /* (the loop with these indexes in range) */")
+  for f in fresh: g.bc_facts.push(bc_copy(f))
+  g.bc_fast += 1
+  let d = stmt(&g, n)
+  g.bc_fast -= 1
+  while g.bc_facts.len > had: g.bc_facts.pop()
+  close(&g)
+  restore(&g, before)
+  open(&g, "else {{")
+  g.rep_mute += 1
+  g.bc_slow += 1
+  stmt(&g, n)
+  g.bc_slow -= 1
+  g.rep_mute -= 1
+  close(&g)
+  g.bc_vdone.remove(n.id)
+  for id in spares: g.spare_lets.remove(id)
+  if d: return 2
+  return 1
+
+# fn_<cname>: function name's copy that starts with its facts
+fn gen_bc_fn(var g: G, items: [Node], vi: Int):
+  let name = g.bc_vars[vi].fname + ""
+  let cname = g.bc_vars[vi].cname + ""
+  g.bc_entry = bc_copies(g.bc_vars[vi].facts)
+  g.rep_mute += 1
+  gen_fn(&g, items, name)
+  g.rep_mute -= 1
+  g.bc_entry = []
+  var sig = g.sigs.pop()
+  let body = g.bodies.pop()
+  let head = " fn_" + name + "("
+  let at = sig.find(head)
+  if at < 0: return
+  sig = sig[0..at] + " fn_" + cname + "(" + sig[at + head.len..sig.len]
+  g.sigs.push(sig)
+  g.bodies.push(body)
+
+fn bc_hit(f: BcFact, k: BcKill) -> Bool:
+  for n in f.names:
+    if n in k.names: return true
+  for p in k.paths:
+    if p[0] == f.root and p.len - 1 <= f.steps.len:
+      var same = true
+      for j in 1..p.len:
+        if same:
+          let s = f.steps[j - 1]
+          if p[j] == "[*]": same = s.startswith("[")
+          else: same = p[j] == s
+      if same: return true
+  return false
+
+fn bc_drop(var g: G, k: BcKill):
+  if g.bc_facts.len == 0: return
+  if k.all:
+    g.bc_facts = []
+    return
+  var keep: [BcFact] = []
+  var i = 0
+  while i < g.bc_facts.len:
+    if not bc_hit(g.bc_facts[i], k):
+      keep.push(bc_copy(g.bc_facts[i]))
+    i += 1
+  swap(&g.bc_facts, &keep)
+
+# The index nodes e always checks when it runs (into ids)
+fn bc_always(e: Node, var ids: [Int]):
+  let k = e.k
+  if k == "index":
+    ids.push(e.id)
+    for c in e.kids: bc_always(c, &ids)
+  elif k == "bin":
+    if e.op == "and" or e.op == "or":
+      if e.kids.len > 0: bc_always(e.kids[0], &ids)
+    else:
+      for c in e.kids: bc_always(c, &ids)
+  elif k == "field" or k == "call" or k == "arg" or k == "ref" or k == "un" or k == "let" or k == "assign" or k == "exprstmt":
+    for c in e.kids: bc_always(c, &ids)
+
+# Before statement st: drops the facts it might break (returns them, to drop again after it).
+fn bc_before(var g: G, st: Node) -> BcKill:
+  var k = BcKill(false, {}, [])
+  if not g.bc_on: return k
+  bc_kills(g, st, &k)
+  bc_drop(&g, k)
+  g.bc_seen = {}
+  return k
+
+# After statement st: the checks it always made become facts, less what it might break.
+fn bc_after(var g: G, st: Node, k: BcKill):
+  if not g.bc_on: return
+  if not g.spec and (st.k == "let" or st.k == "assign" or st.k == "exprstmt") and g.bc_seen.len > 0:
+    var ids: [Int] = []
+    bc_always(st, &ids)
+    for id in ids:
+      if id in g.bc_seen:
+        let f = bc_fact_of(g, st, id)
+        if f.key != "" and not bc_known(g, f.key): g.bc_facts.push(f)
+  bc_drop(&g, k)
+  g.bc_seen = {}
+
+fn bc_fact_of(g: G, e: Node, id: Int) -> BcFact:
+  if e.id == id: return bc_fact(e)
+  for c in e.kids:
+    let f = bc_fact_of(g, c, id)
+    if f.key != "": return f
+  return BcFact("", [], "", [])
 
 # ============================================================================ loop versioning
 # A loop may be generated more than once, the copy chosen when it runs:

@@ -1,0 +1,23 @@
+# attack: checks made before: a loop reads p.xs[i] and p.ys[k] (k fixed) on every pass, and the function it calls with &p shortens p.ys two calls down (through a helper taking &p.ys), so the read after the call is still checked: the summaries follow the calls
+# expect: panic index 3 out of bounds for a list of length 3
+type P:
+  xs: [Int]
+  ys: [Int]
+
+fn cut(var ys: [Int]):
+  ys.pop()
+
+fn step(var p: P, i: Int):
+  if i == 2: cut(&p.ys)
+
+fn run(var p: P, k: Int) -> Int:
+  var s = 0
+  for i in 0..p.xs.len:
+    s += p.xs[i] + p.ys[k]
+    step(&p, i)
+    s += p.ys[k]
+  return s
+
+fn main():
+  var p = P([1, 2, 3, 4], [10, 20, 30, 40])
+  print("{run(&p, 3)}")

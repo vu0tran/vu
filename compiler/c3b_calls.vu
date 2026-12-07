@@ -1123,6 +1123,10 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
       g.vr_done[name] = true
       g.vr_want.push(name + "")
     return wrap(&g, pre, "fn_" + name + "__v(" + join(codes, ", ") + ")", post, ret)
+  # (a copy that starts with the facts of checks made here: bc_call_copy in c4_stmt.vu)
+  if g.bc_on and not g.spec and spawn_line == 0 and g.bc_facts.len > 0 and name in g.bc_want:
+    let bn = bc_call_copy(&g, e, name)
+    if bn != "": return wrap(&g, pre, "fn_" + bn + "(" + join(codes, ", ") + ")", post, ret)
   return wrap(&g, pre, "fn_" + name + "(" + join(codes, ", ") + ")", post, ret)
 
 # The copy of function name for a call passing [Int]s kept narrow to the parameters in m (made once

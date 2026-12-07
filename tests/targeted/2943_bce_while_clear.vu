@@ -1,0 +1,22 @@
+# attack: loop versioning: a while loop reads st.buf[0] and st.buf[st.top] on every pass while its body pops st.buf and finally empties it (truncate) through a method: nothing about st.buf is taken as known past the change, and the last read panics as before
+# expect: panic index 0 out of bounds for a list of length 0
+type St:
+  buf: [Int]
+  top: Int
+
+fn wipe(var s: St):
+  s.buf.truncate(0)
+
+fn run(var st: St) -> Int:
+  var s = 0
+  var n = 0
+  while n < 5:
+    s += st.buf[0] + st.buf[st.top]
+    if n == 3: st.wipe()
+    elif st.buf.len > 2: st.buf.pop()
+    n += 1
+  return s
+
+fn main():
+  var st = St([1, 2, 3, 4, 5], 1)
+  print("{run(&st)}")

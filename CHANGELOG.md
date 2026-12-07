@@ -10207,3 +10207,57 @@ Attack rounds (tests 2981-2994):
 
 Each output test passed tests/try.sh (ASan, UBSan clean, the C audited). Not checked: LeakSanitizer
 (macOS), Linux, arm64, ThreadSanitizer (copies in tasks), the full gate.
+
+## Bounds checks a list index already passed (branch vu-bce)
+
+An index checked by an earlier statement is in range again when nothing since could have made the
+list shorter or changed the index, so its check is left out (`checks made before` in c4_stmt.vu).
+What a call might break comes from a summary of each function: the places under its `var`
+parameters it may shorten or replace, followed through the calls it makes to a fixed point (for
+`var` aliases, `for var x in xs`, `if var`, `match var` and `while var` break what they bind into;
+methods by name and by UFCS, interface functions by every type's own). Where facts are known, a call
+to a small function (300 nodes or fewer) that indexes a path of its parameters calls a copy of it
+that starts with those facts (`g.pk[pi]` known in the caller makes the copy of `k(g, pi, n)` skip
+that check). A loop of 150 nodes or fewer that calls such a function, with paths the loop can't
+break, is versioned: one test before it, then the copy with the facts, or the loop as written
+(which panics with the same message at the same pass). `VU_BCE=0` turns it all off, to measure.
+
+Measured (instructions retired, Apple M1 Max, medians of 7 alternated runs, the same output md5):
+vgolint on its usual check (`-j 1`) 11.20 G to 11.13 G (-0.66%). The C grows 29.1 MB to 31.3 MB
+(+7.8%), the binary 8.8 MB to 9.2 MB, and a clean build of vgolint takes 23.2 s instead of 21.5 s
+(user time +6%). The compiler checking itself: 2.169 G to 2.165 G (noise). examples/*.vu: five
+compile to the same C; nbody, render and spectralnorm lose a few repeated checks the C compiler had
+already merged (the same instructions, within 0.1%).
+
+What didn't pay, measured on vgolint: the dominance facts alone took 18,907 checks in the C to
+16,603 and 360 M executed checks to 334 M, but saved no instructions (clang already merges them);
+treating calls as breaking nothing (unsound, an upper bound) saved nothing more; versioning loops
+whose checks are all in the loop body (no copied call) cost 28-32% more C for 0.2%; loops up to 1,000 nodes
+gave -0.86% for 2.2 times the added C, and copying functions of any size added another third. Two
+ceilings: removing every check (unsound) is about -10% on a single-unit build, and every check of
+`g.pk[pi]` -2.3%; most of what's left indexes with node ids read from other nodes' fields, which no
+local reasoning proves in range.
+
+Attack rounds (tests 2937-2949), each test against the build with `VU_BCE=0`:
+1. Aliases and changes the facts must see (2937-2945, 2947, 2948): `for var r in p.rows` popping
+   rows, a call two levels down shortening `p.ys` through `&`, a method by name, a free function
+   called as a method, an interface function on a concrete value and on an interface value, a
+   generic function emptying its `var` list, `swap`, assignment to a field, `if var` and
+   `match var` changing the list behind the binding, `truncate` through a method in a while loop,
+   mutual recursion where only the deepest call pops, a local function value named like a
+   top-level one, an index variable changed in the loop. Found, while building it (before any
+   test): a read after `for var r in p.rows: r.pop()` came back unchecked and returned a stale
+   element; the binders of `for var`, `if var`, `match var` and `while var` now break their subject.
+   Also found: the versioned copies declared a loop's spare buffers inside the first copy, so the
+   C failed to compile (undeclared `_t46`); the spares are now made before both copies.
+2. Versioning and copies (2941, 2946, 2949): an out-of-range index reached only on the third pass,
+   a copy that panics on an index it still checks (same message, line and trace), a run where the
+   index is out of range but never read. Nothing found.
+3. Probes (not kept as tests): an index variable changed through `&` by a function, a fact before a
+   while loop that pops, a callee that pops its `var` parameter between two reads, `g.pk[*].t.k`
+   replaced (the fact on `g.pk[pi]` kept, and right), recursion with swapped arguments, an `own`
+   parameter popped in the copy. Nothing found.
+
+Each new test passed tests/try.sh where run (2941, 2945, 2946, 2949: ASan, UBSan clean, the C
+audited) and tests/run_quick.sh with the bounds, hoisting, versioning, SoA and split tests (111
+passed). Not checked: the full gate, Linux, arm64, ThreadSanitizer.

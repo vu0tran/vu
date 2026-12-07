@@ -1,0 +1,32 @@
+# attack: checks made before: a method called on a field (x.f() with a var first parameter, found by its name) clears the list a loop has read before: the read after it must still be checked, for a free function called as a method and for an interface function called on a concrete value
+# expect: panic index 0 out of bounds for a list of length 0
+type Bag:
+  items: [Int]
+
+interface Box:
+  fn empty_out(var b: Self)
+
+impl Box for Bag:
+  fn empty_out(var b: Bag):
+    b.items.truncate(0)
+
+type H:
+  bag: Bag
+  other: [Int]
+
+fn shrink(var b: Bag):
+  b.items.pop()
+
+fn run(var h: H) -> Int:
+  var s = 0
+  for j in 0..3:
+    s += h.bag.items[0] + h.other[j]
+    h.bag.shrink()
+    s += h.bag.items[0]
+    if j == 1: h.bag.empty_out()
+    s += h.bag.items[0]
+  return s
+
+fn main():
+  var h = H(Bag([5, 6, 7, 8]), [1, 2, 3])
+  print("{run(&h)}")

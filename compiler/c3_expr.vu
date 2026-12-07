@@ -1029,7 +1029,14 @@ fn elem_ptr(var g: G, e: Node, mt: Str, b: Str, i: Str) -> Str:
     let pi = g.plain_idx[e.id]
     if pi == "*": return "(&(" + b + ").data[" + i + "])"
     return "(&(" + b + ").data[" + pi + "])"
+  # (checked by an earlier statement, with nothing since that could break it: bc_before in c4_stmt.vu)
+  if g.bc_facts.len > 0:
+    let f = bc_fact(e)
+    if f.key != "" and bc_known(g, f.key):
+      if not g.spec: g.bc_seen[e.id] = true
+      return "(&(" + b + ").data[" + i + "])"
   if g.spec: return "vu_vfat_" + mg(g, mt) + "(&" + b + ", " + i + ", " + g.spec_flag + ")"
+  if g.bc_on: g.bc_seen[e.id] = true
   rep_check(&g, e.line, "index into " + node_desc(e.kids[0]))
   if e.kids.len == 2 and nn_expr(g, e.kids[1], g.nn): return "vu_atn_" + mg(g, mt) + "(&" + b + ", " + i + ", {e.line})"
   return "vu_at_" + mg(g, mt) + "(&" + b + ", " + i + ", {e.line})"
@@ -2252,6 +2259,14 @@ fn g_lambda(var g: G, e: Node, expect: Str) -> CT:
 # the variables (a stack env) and is a borrowing closure (an lfn), which can't outlive them. While a
 # generic call's types are worked out, use_hint gives the parameter types instead of expect.
 fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Bool, use_hint: Bool) -> CT:
+  # (a closure's body starts with no facts of earlier checks: bc_before in c4_stmt.vu)
+  var saved: [BcFact] = []
+  swap(&saved, &g.bc_facts)
+  let r = lambda_code_in(&g, e, expect0, hint_ps, hint_throws, use_hint)
+  swap(&saved, &g.bc_facts)
+  return r
+
+fn lambda_code_in(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Bool, use_hint: Bool) -> CT:
   var expect = expect0 + ""
   if expect != "" and tkind(g, expect) == "opt": expect = inner_of(expect)   # (boxed by coerce)
   var has_exp = false

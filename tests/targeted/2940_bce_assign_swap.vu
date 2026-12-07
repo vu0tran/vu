@@ -1,0 +1,19 @@
+# attack: checks made before: a field replaced by assignment, by swap and through an element of a list of structs: each read after the change is checked again (prints the sums that stay in range, then the out-of-range read panics)
+# expect: panic index 2 out of bounds for a list of length 1
+type Q:
+  a: [Int]
+  b: [Int]
+
+fn sum3(var q: Q) -> Int:
+  var s = q.a[2] + q.b[0]
+  var t = [8]
+  swap(&q.a, &t)
+  s += t[2]
+  s += q.b[2]
+  q.b = [7]
+  s += q.b[0]
+  return s + q.a[2]
+
+fn main():
+  var q = Q([1, 2, 3], [4, 5, 6])
+  print("{sum3(&q)}")

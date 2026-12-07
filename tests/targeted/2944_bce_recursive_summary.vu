@@ -1,0 +1,26 @@
+# attack: summaries to a fixed point: two functions call each other with &p, and only the deepest call shortens p.v, so a loop that reads p.v[i] around a call to the first is checked again after it
+# expect: panic index 2 out of bounds for a list of length 2
+type P:
+  v: [Int]
+  d: Int
+
+fn ping(var p: P, n: Int):
+  if n > 0: pong(&p, n - 1)
+
+fn pong(var p: P, n: Int):
+  if n == 0 and p.d == 1: p.v.pop()
+  else: ping(&p, n)
+
+fn run(var p: P) -> Int:
+  var s = 0
+  for i in 0..3:
+    s += p.v[2]
+    if i == 1:
+      p.d = 1
+      ping(&p, 3)
+    s += p.v[2]
+  return s
+
+fn main():
+  var p = P([1, 2, 3], 0)
+  print("{run(&p)}")
