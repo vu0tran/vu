@@ -3500,6 +3500,7 @@ fn node_count(n: Node, have: Int) -> Int:
 
 fn s_range(var g: G, n: Node) -> Bool:
   if g.rep_on and not n.is_par and n.id != g.cf_skip: pm_note_kept(&g, n)
+  if range_down(n): return s_range_down(&g, n)
   # (a hand-written search of a list with an index: lix_range)
   if g.lix.len > 0:
     let lr = lix_range(&g, n)
@@ -3532,12 +3533,13 @@ fn s_range(var g: G, n: Node) -> Bool:
       var val = 0
       if se.k == "int": val = se.ival
       else: val = 0 - se.kids[0].ival
-      if val <= 0: err(g, n.line, "the 'by' step must be positive")
+      if val == 0: err(g, n.line, "the 'by' step can't be 0")
+      if val < 0: err(g, n.line, "the 'by' step must be positive; to count down, write it with a minus: by -1")
       step = "{val}"
     else:
       step = tmp(&g)
       emit(&g, "int64_t " + step + " = " + sc.code + ";")
-      emit(&g, "if (" + step + " <= 0) vu_fail({n.line}, \"loop step must be positive, got %lld\", (long long)" + step + ");")
+      emit(&g, "if (" + step + " <= 0) vu_fail({n.line}, \"loop step must be positive, got %lld (to count down, write the step with a minus: by -n)\", (long long)" + step + ");")
   let cn = var_cname(&g, n.name)
   # (gathers through an index list, xs[idx[i]], fetched ahead: gpf_plan)
   var gpf_at = -1
@@ -3838,6 +3840,61 @@ fn s_range(var g: G, n: Node) -> Bool:
       div = versioned(&g, n, header, cn, ta, tb, step, before, &lp)
       if sp_ok: g.scan_plans.remove(n.id)
   if gpf_at >= 0: g.gpf_pre.remove(gpf_at)
+  close(&g)
+  let ends = ends_of(g, div, lp.cont)
+  loop_check(&g, before, ends)
+  var ms: [Snap] = []
+  ms.push(snap_copy(before))
+  for s in lp.brk: ms.push(snap_copy(s))
+  merge(&g, ms)
+  rep_leave(&g, pushed)
+  return false
+
+# Whether range loop n counts down: its step is written with a minus (by -1, by -k). The direction is
+# always known when the loop is compiled: a step written without a minus must be positive when the
+# loop starts, one written with a minus negative (each a panic otherwise), so a step of 0 never loops.
+fn range_down(n: Node) -> Bool:
+  return n.k == "range" and n.flag2 and n.kids.len == 4 and n.kids[2].k == "un" and n.kids[2].op == "-"
+
+# for i in a..b by -m: i = a, a - m, ... while i > b (i >= b for ..=). One plain copy: none of the
+# loops' optimizations (versioning, scans, tiles, unrolling, prefetching) is made for it, and every
+# index in it is checked; nothing that reasons about a counter's values takes it for one counting up
+# (rp_block gives its counter (b, a]).
+fn s_range_down(var g: G, n: Node) -> Bool:
+  if n.is_par: err(g, n.line, "a par loop's passes have no order: count up, with a positive step (par for i in b + 1..a + 1)")
+  let a = value(&g, n.kids[0], "Int")
+  let b = value(&g, n.kids[1], "Int")
+  open(&g, "{{")
+  let ta = tmp(&g)
+  let tb = tmp(&g)
+  emit(&g, "int64_t " + ta + " = " + a.code + "; int64_t " + tb + " = " + b.code + ";")
+  var what = "for " + n.name
+  if n.name.startswith("$"): what = "for " + n.name[1..n.name.len] + " in ..."
+  let pushed = rep_enter(&g, n.line, what)
+  let me = n.kids[2].kids[0]
+  let mc = value(&g, me, "Int")
+  var m = ""
+  if me.k == "int" and not me.big:
+    if me.ival == 0: err(g, n.line, "the 'by' step can't be 0")
+    m = "{me.ival}"
+  elif is_lit(me): err(g, n.line, "a step written with a minus counts down, so it must be negative: write by 1 to count up")
+  else:
+    m = tmp(&g)
+    emit(&g, "int64_t " + m + " = " + mc.code + ";")
+    emit(&g, "if (" + m + " <= 0) vu_fail({n.line}, \"loop step must be negative, got %lld (a step written with a minus counts down)\", (long long)(0 - (uint64_t)" + m + "));")
+  let cn = var_cname(&g, n.name)
+  var header = ""
+  if not n.flag:
+    # counted passes, as for a positive step (the counter never steps past b)
+    let k = tmp(&g)
+    let cnt = tmp(&g)
+    header = "for (uint64_t " + k + " = 0, " + cnt + " = " + ta + " > " + tb + " ? ((uint64_t)" + ta + " - (uint64_t)" + tb + " - 1) / (uint64_t)" + m + " + 1 : 0; " + k + " < " + cnt + "; " + k + "++) {{ int64_t " + cn + " = (int64_t)((uint64_t)" + ta + " - " + k + " * (uint64_t)" + m + ");"
+  else:
+    let ok = tmp(&g)
+    header = "for (int64_t " + cn + " = " + ta + ", " + ok + " = 1; " + ok + " && " + cn + " >= " + tb + "; " + ok + " = !__builtin_sub_overflow(" + cn + ", " + m + ", &" + cn + ")) {{"
+  let before = snapshot(g)
+  var lp = Loop([], [], false)
+  let div = loop_copy(&g, n, header, cn, "", &lp)
   close(&g)
   let ends = ends_of(g, div, lp.cont)
   loop_check(&g, before, ends)
@@ -4970,9 +5027,15 @@ fn rp_stmt(g: G, var c: RCtx, s: VScan, st: Node, var env: {Str: IV}, assigned: 
     for x, v in env: benv[x] = iv_copy(v)
     var cr = iv_top()
     if a.ok and b.ok and not (st.name in assigned) and not (st.name in s.changed):
-      var hi = b.hi - 1
-      if st.flag: hi = b.hi
-      if a.lo <= hi: cr = iv_mk(a.lo, hi, a.deps, b.deps)
+      if range_down(st):
+        # (counting down: from a to just above b)
+        var lo = b.lo + 1
+        if st.flag: lo = b.lo
+        if lo <= a.hi: cr = iv_mk(lo, a.hi, a.deps, b.deps)
+      else:
+        var hi = b.hi - 1
+        if st.flag: hi = b.hi
+        if a.lo <= hi: cr = iv_mk(a.lo, hi, a.deps, b.deps)
     benv[st.name] = cr
     rp_block(g, &c, s, st.kids[st.kids.len - 1], &benv, assigned)
     return

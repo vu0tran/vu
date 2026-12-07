@@ -9910,3 +9910,31 @@ may sit on different lines; outside, a line ending in `not` is an error.
 Tests 2900 (lists, maps, substrings, literal lists, generics, a closure, a comprehension filter, a
 `while` condition, `not x not in xs`; expected output from the same program in Python), 2901-2902
 (rejects), selfhost r41_not_newline_in and t41_not_in_bracket_newline.
+
+## Small syntax: counting down with by -k (branch vu-syntax7)
+
+`for i in 10..0 by -1` was an error ("the 'by' step must be positive"). A step written with a minus
+(`by -1`, `by -k`, `by -(a + b)`) now counts down: `i = a, a - k, ...` while `i > b` (`i >= b` for
+`..=`), Python's `range(a, b, -k)`. The direction comes from how the step is written, not from its
+value, so it's always known when the loop is compiled: `by k` must be positive when the loop starts
+and `by -k` must have `k` positive, each a panic otherwise ("loop step must be negative, got 0"), and
+a literal 0 is an error. So no step loops forever, and no optimization ever has to guess a
+direction. The cost: `let s = -1` then `by s` panics instead of counting down (the panic says to
+write `by -n`). Python's rule (the value's sign decides) would have needed every loop with a runtime
+step to be compiled twice, or to lose its versioning, which `for j in i * i..n by i` sieves rely on.
+
+A loop counting down is one plain copy (c4_stmt.vu `s_range_down`): counted passes as for a positive
+step (`cnt = a > b ? ((u64)a - (u64)b - 1) / k + 1 : 0`, `i = a - n * k` in unsigned arithmetic), and
+for `..=` the overflow-checked form the positive `..=` uses, so `mn + 10..=mn by -1` stops at Int's
+minimum. None of the loop optimizations is made for it (versioning, scans, tiles, unrolling, prefetch,
+par): every index is checked. Positive loops compile to the same C as before, except that the panic
+for a runtime step that isn't positive now carries the hint. The interval reasoning that drops index
+checks from an outer loop (`rp_block`) gives a down loop's counter `(b, a]` (it gave every range
+loop `[a, b)`, which a down loop would have broken). `par for ... by -1` is an error (a par loop's
+passes have no order). The non-negative-counter analysis (`nn_drop`) already rejected a counter whose
+step isn't a non-negative expression.
+
+Tests 2903 (18 (a, b, k, inclusive) cases including Int's ends, against Python's range; literal
+steps, a comprehension, break and continue, nesting), 2904 (a runtime magnitude of 0 panics), 2905
+(literal 0), 2906 (par), 2907 (a down loop nested in a versioned loop keeps its check and panics at
+index 5).

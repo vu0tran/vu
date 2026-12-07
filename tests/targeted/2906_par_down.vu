@@ -1,0 +1,7 @@
+# attack: a par loop counting down
+# expect: reject a par loop's passes have no order
+fn main():
+  var xs = [0] * 10
+  par for i in 9..0 by -1:
+    xs[i] = i
+  print("{xs[1]}")

@@ -1401,6 +1401,7 @@ while cond: ...
 while v = opt: ...       # unwrap again on every pass; the loop ends at the first nil
 for i in 0..n: ...       # 0 to n-1
 for i in 1..=n by 2: ... # inclusive, step 2
+for i in n..0 by -1: ... # n down to 1 (n..=0: down to 0)
 for x in xs: ...         # read each element
 for var x in xs: ...     # modify each element
 for i, x in xs: ...      # each element and its index (0, 1, ...); for i, var x too
@@ -1408,6 +1409,13 @@ par for i in 0..n: ...   # iterations run in parallel, on every core (OMP_NUM_TH
 unordered for i in 0..n: s += x(i)   # its sums may be split and reassociated, its chunks run on threads (Unordered sums, below)
 break / continue / return
 ```
+
+A step's sign is part of how it's written, so a loop's direction is known when it's compiled: `by
+k` counts up and `k` must be positive when the loop starts, `by -k` counts down (`i = a, a - k, ...`
+while `i > b`, or `i >= b` for `..=`) and `k` must be positive too. Anything else is a panic ("loop
+step must be positive, got -1"), and a literal 0 an error, so no step loops forever; to count down by
+a step held in a variable, write `by -k`. A loop counting down is compiled as written (its indexes are
+all checked) and can't be a `par` loop.
 
 `for i, x in xs` works on lists, slices (`xs[a..b]`: `i` counts from 0, as Python's `enumerate`),
 and the pieces of `s.split()`, `s.chars()` and `s.codes()`; on a map the same form gives keys and
