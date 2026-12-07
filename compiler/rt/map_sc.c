@@ -338,6 +338,13 @@ static inline __attribute__((always_inline)) uint64_t vu_mhashc_@@M@@(const @@M@
     if (!c->ok) { c->h = vu_fhash(k->data, (size_t)k->len); c->ok = true; }
     return c->h;
 }
+/* (the lookups through a hash cache are inlined, probe and all, wherever they're called: the
+   compiler checking itself 1.2% fewer instructions, vgolint 0.6%, vlint 0.4%, for 9%, 2.6% and 2%
+   bigger binaries; inlining only an empty map's case and the cache's entry kept a fifth of that,
+   CHANGELOG.md) */
+#ifndef VU_MAI
+#define VU_MAI __attribute__((always_inline))
+#endif
 /* (k laundered: inlined with a key let from a literal, gcc 14 followed the literal's 4 bytes into
    vu_str_eq's 8-byte loads, a path the length rules out, and warned -Warray-bounds) */
 static inline __attribute__((always_inline)) int64_t vu_mfindc0_@@M@@(vu_hc *c, const @@M@@ *m, const @@KC@@ *k) {
@@ -358,16 +365,16 @@ static inline __attribute__((always_inline)) int64_t vu_mfindc0_@@M@@(vu_hc *c, 
     if (e >= 0) { c->m = m; c->e = e; }
     return e;
 }
-static inline @@VC@@ *vu_mfindvc_@@M@@(vu_hc *c, const @@M@@ *m, const @@KC@@ *k) {
+static inline VU_MAI @@VC@@ *vu_mfindvc_@@M@@(vu_hc *c, const @@M@@ *m, const @@KC@@ *k) {
     int64_t e = vu_mfindc0_@@M@@(c, m, k);
     return e < 0 ? NULL : &m->ents[e].val;
 }
-static inline @@VC@@ *vu_mgetc_@@M@@(vu_hc *c, @@M@@ *m, const @@KC@@ *k, int line) {
+static inline VU_MAI @@VC@@ *vu_mgetc_@@M@@(vu_hc *c, @@M@@ *m, const @@KC@@ *k, int line) {
     int64_t e = vu_mfindc0_@@M@@(c, m, k);
     if (e < 0) vu_fail(line, "key not found in map");
     return &m->ents[e].val;
 }
-static inline bool vu_mhasc_@@M@@(vu_hc *c, const @@M@@ *m, const @@KC@@ *k) { return vu_mfindc0_@@M@@(c, m, k) >= 0; }
+static inline VU_MAI bool vu_mhasc_@@M@@(vu_hc *c, const @@M@@ *m, const @@KC@@ *k) { return vu_mfindc0_@@M@@(c, m, k) >= 0; }
 static bool vu_mremovec_@@M@@(vu_hc *c, @@M@@ *m, const @@KC@@ *k) {
     int64_t e = vu_mfindc0_@@M@@(c, m, k);
     if (e < 0) return false;
@@ -391,7 +398,7 @@ static void vu_mputc_@@M@@(vu_hc *c, @@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
 }
 static void vu_msetc_@@M@@(vu_hc *c, @@M@@ *m, const @@KC@@ *k, @@VC@@ v, int line) { (void)line; vu_mputc_@@M@@(c, m, (@@KC@@ *)k, v, false); }
 static void vu_mtakec_@@M@@(vu_hc *c, @@M@@ *m, @@KC@@ *k, @@VC@@ v, int line) { (void)line; vu_mputc_@@M@@(c, m, k, v, true); }
-static inline @@VC@@ vu_mgetorc_@@M@@(vu_hc *c, const @@M@@ *m, const @@KC@@ *k, @@VC@@ d) {
+static inline VU_MAI @@VC@@ vu_mgetorc_@@M@@(vu_hc *c, const @@M@@ *m, const @@KC@@ *k, @@VC@@ d) {
     int64_t e = vu_mfindc0_@@M@@(c, m, k);
     return e < 0 ? d : m->ents[e].val;
 }
