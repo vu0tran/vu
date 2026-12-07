@@ -4021,7 +4021,18 @@ VU_G __thread uint64_t vu_ap_c;
 #define VU_AP_WAKE 200000   /* ns of work, at the first chunk's rate, worth waking the pool for (VU_CDEFS=VU_AP_WAKE=N) */
 #endif
 static inline uint64_t vu_ap_now(void) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) && defined(__aarch64__)
+    /* (the counter mach_absolute_time reads, without the call: 24 MHz on Apple silicon, so ticks * 125 / 3
+       are ns. Only differences of these times are used, and 0 stays free as "none": the counter counts
+       from boot, so it is never 0) */
+    uint64_t f, t;
+    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(f));
+    if (__builtin_expect(f == 24000000u, 1)) {
+        __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(t));
+        return t * 125u / 3u;
+    }
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#elif defined(__APPLE__)
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 #else
     struct timespec ts;

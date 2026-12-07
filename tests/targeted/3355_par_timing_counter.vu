@@ -1,0 +1,24 @@
+# attack: par loops time their first pass with the counter register (not clock_gettime) to decide whether threads pay: a heavy loop that goes parallel and a light one that stays in order give the loop's results (checked in Python)
+# expect: output 30546715 10000000000
+fn heavy(n: Int) -> Int:
+  var s = 0
+  for i in 0..n: s = (s * 31 + i) % 1000003
+  return s
+
+fn light(n: Int) -> Int:
+  return n * 2 + 1
+
+fn main():
+  var hs: [Int] = []
+  for i in 0..64: hs.push(0)
+  par for i in 0..64:
+    hs[i] = heavy(2000000 + i)
+  var ls: [Int] = []
+  for i in 0..100000: ls.push(0)
+  par for i in 0..ls.len:
+    ls[i] = light(i)
+  var t = 0
+  for x in hs: t = (t + x) % 1000000007
+  var u = 0
+  for x in ls: u += x
+  print("{t} {u}")
