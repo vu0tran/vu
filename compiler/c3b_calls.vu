@@ -3044,6 +3044,99 @@ fn eq_code(var g: G) -> [Str]:
   for d in defs: protos.push(d)
   return protos
 
+# copy(x): a deep copy of x, which is only read. Values that are copied by assignment anyway (numbers,
+# plain structs and enums) are the value itself; a Str shares the bytes of a literal and copies the
+# rest; everything else gets one C function per type, vu_cp_T (cp_code), as == does. A user function
+# named copy is called instead (the built-in is only what copy means when nothing else is).
+fn b_copy(var g: G, e: Node) -> CT:
+  if any_named(e): err(g, e.line, "copy() doesn't take named arguments")
+  nargs(g, e, 1, "copy")
+  let a = e.kids[1].kids[0]
+  if empty_lit(a): err(g, e.line, "copy() of an empty literal: write the literal itself")
+  let t = probe_type(&g, a)
+  var seen: {Str: Bool} = {}
+  let bad = eq_bad(g, t, true, &seen)
+  if bad.startswith("\tis "): err(g, e.line, "can't copy " + bad[4..bad.len])
+  if bad != "": err(g, e.line, "can't copy " + tn(t) + " values: " + bad_text(t, bad) + ", which can't be copied; copy the parts you mean")
+  if is_copy(g, t): return value(&g, a, t)
+  let b = bw_begin(&g, a, t)
+  # (a value made here, as a call's result, is already a copy no one else has)
+  if b.mode == 3: return CT(b.gcode, b.ty)
+  var pa = "&(" + b.code + ")"
+  var pre = ""
+  if not b.p.ok:
+    let tv = tmp(&g)
+    pre = ct(g, t) + " " + tv + " = " + b.code + "; "
+    pa = "&" + tv
+  let rv = tmp(&g)
+  let code = "({{ " + pre + ct(g, t) + " " + rv + " = " + cp_expr(&g, t, pa) + "; " + rv + "; }})"
+  return bw_end(&g, a, b, code, t)
+
+# The C expression for a fresh copy of the value at pointer pa (of type t); registers t's vu_cp_T.
+fn cp_expr(var g: G, t: Str, pa: Str) -> Str:
+  if is_copy(g, t): return "(*(" + pa + "))"
+  if t == "Str": return "vu_str_copy(" + pa + ")"
+  if not (t in g.cp_set):
+    g.cp_set[t] = true
+    g.cp_types.push(t + "")
+  return "vu_cp_" + mg(g, t) + "(" + pa + ")"
+
+# vu_cp_T for every type copy(x) copies (more are added as their parts need them).
+fn cp_code(var g: G) -> [Str]:
+  var protos: [Str] = []
+  var defs: [Str] = []
+  var i = 0
+  while i < g.cp_types.len:
+    let t = g.cp_types[i] + ""
+    i += 1
+    let m = mg(g, t)
+    let c = ct(g, t)
+    let k = tkind(g, t)
+    let head = "static " + c + " vu_cp_" + m + "(const " + c + " *a)"
+    protos.push(head + ";")
+    var body = ""
+    if k == "list":
+      let et = inner_of(t)
+      if is_copy(g, et): body = "return vu_sub_" + m + "(a, 0, a->len, 0);"
+      else:
+        let ec = ct(g, et)
+        body = c + " r = {{0}}; if (a->len > 0) {{ r.data = (" + ec + " *)vu_lalloc((size_t)a->len * sizeof(" + ec + ")); r.cap = a->len; for (int64_t i = 0; i < a->len; i++) r.data[i] = " + cp_expr(&g, et, "&a->data[i]") + "; r.len = a->len; }} return r;"
+    elif k == "map":
+      let vt = map_val(t)
+      if map_key(t) == "Str" and is_copy(g, vt): body = c + " r = {{0}}; vu_mcopy_" + m + "(&r, a); return r;"
+      else:
+        let ve = cp_expr(&g, vt, "@V")
+        body = c + " r = {{0}}; " + map_entries(g, t, "a", "vu_mset_" + m + "(&r, @K, " + ve + ", 0);") + " return r;"
+    elif k == "opt" and opt_inline(g, t):
+      body = c + " r = *a; if (a->has) r.v = " + cp_expr(&g, inner_of(t), "&a->v") + "; return r;"
+    elif k == "opt":
+      body = "if (!*a) return NULL; return vu_box_" + box_name(g, inner_of(t)) + "(" + cp_expr(&g, inner_of(t), "*a") + ");"
+    elif k == "struct":
+      var sets: [Str] = []
+      let fs = copy_flds(g.structs[t].fields)
+      for f in fs:
+        if not is_copy(g, f.ty): sets.push("r." + cf(f.name) + " = " + cp_expr(&g, f.ty, "&a->" + cf(f.name)) + ";")
+      body = c + " r = *a; " + join(sets, " ") + " return r;"
+    else:
+      var cases: [Str] = []
+      let nv = g.enums[t].variants.len
+      for vk in 0..nv:
+        let fs = copy_flds(g.enums[t].variants[vk].fields)
+        if fs.len == 0: continue
+        var sets: [Str] = []
+        if boxed_key(t, vk) in g.boxed:
+          for f in fs:
+            if not is_copy(g, f.ty): sets.push("x." + cf(f.name) + " = " + cp_expr(&g, f.ty, "&a->u.b{vk}->" + cf(f.name)) + ";")
+          cases.push("case {vk}: if (a->u.b{vk}) {{ T_{vk}_" + t + " x = *a->u.b{vk}; " + join(sets, " ") + " r.u.b{vk} = vu_box_{vk}_" + t + "(x); }} break;")
+        else:
+          for f in fs:
+            if not is_copy(g, f.ty): sets.push("r.u.v{vk}." + cf(f.name) + " = " + cp_expr(&g, f.ty, "&a->u.v{vk}." + cf(f.name)) + ";")
+          if sets.len > 0: cases.push("case {vk}: " + join(sets, " ") + " break;")
+      body = c + " r = *a; switch (a->tag) {{ " + join(cases, " ") + " default: break; }} return r;"
+    defs.push(head + " {{ " + body + " }}")
+  for d in defs: protos.push(d)
+  return protos
+
 # ============================================================================ generic calls
 
 # An argument's type for inference, or "" when it alone doesn't say (nil, [] or {}).

@@ -2087,6 +2087,7 @@ fn g_call(var g: G, e: Node, expect: Str) -> CT:
   if not as_method: not_shadowed(g, e)
   if lookup(g, n) >= 0 and not as_method: err(g, e.line, "'" + n + "' is a variable, not a function")
   if n == "sorted" and not as_method: return b_sorted(&g, e)
+  if n == "copy" and not as_method and not (n in g.fns) and not (n in g.gfn_nodes): return b_copy(&g, e)
   if is_builtin(n) and not as_method:
     if any_named(e): err(g, e.line, n + "() doesn't take named arguments")
     return builtin(&g, e, n, expect)

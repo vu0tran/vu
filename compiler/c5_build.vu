@@ -2451,6 +2451,7 @@ fn build(var g: G, items: [Node]) -> Str:
   for en in g.err_enums: out.push(etext(g, en))
   for jc in json_code(&g): out.push(jc)
   for ec in eq_code(&g): out.push(ec)
+  for cc in cp_code(&g): out.push(cc)
   # Everything after the entry points is user code under #line directives, so they come first.
   out.push("static const char *const vu_file_names[] = {{" + join(g.cpaths, ", ") + "}};")
   if g.fns["main"].fails:

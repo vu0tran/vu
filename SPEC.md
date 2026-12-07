@@ -799,7 +799,8 @@ to annotate. The compiler enforces five rules:
 
 1. **Moves.** Assigning a list, an optional, or a struct containing them moves it. Using a
    variable after it was moved is a compile error, including on only some paths and inside
-   loops. Plain-data structs (only Int/Float/Bool fields) are copied instead.
+   loops. Plain-data structs (only Int/Float/Bool fields) are copied instead. To keep using a
+   value and also have one you own, make a deep copy: `var mine = copy(doc)` (Built-ins).
 2. **Borrows can't escape.** A function can read or modify what it's given but can't keep
    it, return it, or move out of it. References can't be stored, so they can't dangle.
 3. **Exclusive mutation.** A value passed as `&x` can't also be passed in another argument
@@ -1825,6 +1826,26 @@ returns all command-line arguments as a `[Str]` (index 0 is the program).
 `swap(&a, &b)` exchanges two values of the same type. Also: `panic("...")`, `sqrt`, `fma`, `abs`,
 `min`, `max` (of two or more numbers, or of a list), `float`, `int`, `byte`, `str`, `bytes`.
 A NaN always prints as `nan`, as in Python.
+
+`copy(x)` is a deep copy of any value: lists, maps, sets, optionals, structs, tuples and enums are
+copied all the way down, so changing the copy never changes `x` (Python's `copy.deepcopy`). `x` is
+only read, never moved or frozen, so `xs.push(copy(xs[0]))` and `d.kids.push(copy(d))` work.
+
+```
+var plan = copy(base)                   # base unchanged by what follows
+plan.steps.push("deploy")
+let snapshot = copy(state.items)        # a field, an element, a view: any value
+```
+
+Values that hold something that can't be copied are rejected, naming the path to it as `==` does:
+a function value, a channel, an interface value, a `Shared` value, a capability or a C handle
+(`can't copy Job values: Job.done is a function value (fn(Int)), which can't be copied`). Plain
+values (numbers, plain-data structs) are the value itself, and a call's result is used as it is
+(nobody else has it). Each type copied gets one C function, so recursive types work (a linked list
+of 3,000,000 nodes copies; one of 30,000,000 stops with "stack overflow"), and the copy costs no
+more than the loop you'd write: 15% fewer instructions than copying 2,000 structs of a Str and a
+`[Int]` by hand. A function of your own named `copy` (or a module's) is called instead of the
+built-in, so `copy` isn't reserved.
 
 A Float has the C math library's functions as methods: `x.sin()`, `cos`, `tan`, `asin`, `acos`,
 `atan`, `sinh`, `cosh`, `tanh`, `exp`, `expm1`, `log` (natural), `log1p`, `log2`, `log10`,

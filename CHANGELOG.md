@@ -10001,3 +10001,50 @@ Attack rounds (tests 2970-2980):
 Each output test passed tests/try.sh (ASan, UBSan clean, the C audited). Not checked: LeakSanitizer
 (macOS), Linux, arm64, the full gate. Analyses that look at `==` as a pure operator (pure calls in
 loops) treat a user's `fn ==` as they already treat a user's `+`: as the operator, not as a call.
+
+## copy(x): a deep copy (branch vu-types7)
+
+`copy(x)` copies any value all the way down (Python's `copy.deepcopy`): lists, maps, sets,
+optionals, structs, tuples and enums with payloads, at any depth, recursive types included. Before,
+programs wrote a `copy_*` function per type (knip's plugins.vu, std/json.vu's `copy`, the whatwg
+fetch code). `x` is only read (borrowed, never moved or frozen), so `xs.push(copy(xs[0]))`,
+`d.kids.push(copy(d))` and `d.tags = copy(d.tags)` work. What can't be copied is refused with the
+path to it, the same test `==` uses but without a type's own `fn ==` counting: `can't copy H values:
+H.f is a function value (fn(Int) -> Int), which can't be copied; copy the parts you mean`, and
+`can't copy a channel (Chan[Int])` for one at the top. `copy` stays an ordinary name: a function of
+the program's own named `copy` (generic or not, called as `copy(d)` or `d.copy()`) is called instead,
+and so is a module's within that module (std json keeps calling its `copy`, while the main file
+gets the built-in); a local named `copy` is a variable, as before.
+
+How: `b_copy` in c3b_calls.vu. Plain values (numbers, plain-data structs and enums) are the value;
+a call's result or any other value made in the expression is already nobody else's and is used as
+it is; otherwise each type copied gets one C function `vu_cp_T(const T *a)` (`cp_code`, written
+after `eq_code` with prototypes first, so a recursive type's function calls itself). Lists of plain
+values copy with one memcpy (`vu_sub`), Str-key maps of plain values with `vu_mcopy` (entries,
+hashes and index as they are), other maps entry by entry in their order (removed entries left out),
+optionals and boxed enum variants into new boxes, Str with `vu_str_copy` (a literal's bytes shared).
+
+Measured (instructions retired, release): 2,000 structs of a Str and a `[Int]` copied 200 times,
+`copy(rs)` 91.7 M / 89.6 M, the loop written by hand (new list, each Str `+ ""`, each `[Int]`
+pushed) 105.4 M / 107.1 M. A 3,000,000-node linked list copies; 30,000,000 stops with `panic: stack
+overflow (recursion too deep)` (the copy isn't a tail call, unlike `==`).
+
+Attack rounds (tests 2981-2994):
+1. Each kind against Python's deepcopy (2981, 2982): 1,000 plain structs, maps and Int-key maps with
+   removed entries, a Str-key map given back a removed key, sets, enums with plain, owned and
+   plain-struct variants, `[Bool]` and `[struct]` fields, a view, copies in a comprehension; places
+   (2983): a field, a map element, a `[Bool]` list kept as bits, a loop variable, a tuple, generic
+   functions, std json with its own `copy`. Each in plain, `--release`, `VU_SOA=full` and
+   `VU_SPLIT=always` builds, the same output. Nothing found.
+2. Deep uses (2984): a 300,000-node list (3,000,000 by hand), a copy through a `var` parameter,
+   `xs = copy(xs)`, `m[a] = copy(m[b])`, copies of empty lists and maps, a tuple holding a set; user
+   and generic `copy` functions (2986, 2987); the refusals (2988-2990, 2992, 2993). Found (in
+   Set[T], not copy): a tuple or generic type holding a set was named by its C name in messages
+   (`2tuple__G9_M3_StrSet5_L_Int`); `demangle` now reads a set's name, `(Set[Str], [Int])` (2994).
+3. A copy put into what it came from (2985): `xs.push(copy(xs[0]))`, `d.kids.push(copy(d))`,
+   `d.tags = copy(d.tags)`, `s = s | copy(s)`, `s |= copy(s)`; `copy` in a generic function used
+   with a function type (2991, refused at the instance); the cost against the hand-written loop.
+   Nothing found.
+
+Each output test passed tests/try.sh (ASan, UBSan clean, the C audited). Not checked: LeakSanitizer
+(macOS), Linux, arm64, ThreadSanitizer (copies in tasks), the full gate.

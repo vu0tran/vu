@@ -129,6 +129,7 @@ fn demangle(m: Str) -> Str:
       for q in 1..j: n = n * 10 + int(m[q]) - 48
       let mid = min(j + 1 + n, m.len)
       let a = demangle(m[j + 1..mid])
+      if a != "" and n > 0 and m[mid..m.len] == "Set": return "Set[" + a + "]"
       let b = demangle(m[mid..m.len])
       if a != "" and b != "" and n > 0: return "{{" + a + ": " + b + "}}"
   if m.startswith("FP") or m.startswith("FE"):

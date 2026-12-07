@@ -1,0 +1,14 @@
+# attack: a user function named copy wins over the built-in, called as copy(d) and as d.copy()
+# expect: output a' 0 a'
+type Doc:
+  name: Str
+  tags: [Str]
+
+fn copy(d: Doc) -> Doc:
+  return Doc(d.name + "'", [])
+
+fn main():
+  let d = Doc("a", ["x"])
+  let e = copy(d)
+  let f = d.copy()
+  print("{e.name} {e.tags.len} {f.name}")

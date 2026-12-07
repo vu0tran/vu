@@ -1,0 +1,13 @@
+# attack: a struct with a function field can't be copied, named by its field
+# expect: reject can't copy H values: H.f is a function value (fn(Int) -> Int), which can't be copied
+type H:
+  name: Str
+  f: fn(Int) -> Int
+
+fn inc(x: Int) -> Int:
+  return x + 1
+
+fn main():
+  let h = H("a", inc)
+  let k = copy(h)
+  print(k.name)
