@@ -1,0 +1,35 @@
+# attack: lists grown from empty on other threads: in tasks (sent back over a channel and dropped by main, so buffers move between threads' free lists) and in a par loop's passes (built, summed and dropped there)
+# expect: output 14595350 1541225785721981569
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn maker(own out: Chan[[Int]], id: Int, count: Int):
+  for i in 0..count:
+    var xs: [Int] = []
+    for j in 0..(i * 7 + id) % 300: xs.push(j + id)
+    out.send(xs)
+
+fn main():
+  let out: Chan[[Int]] = chan(16)
+  let k = 4
+  let per = 250
+  for id in 0..k: spawn maker(out, id, per)
+  var total = 0
+  for _ in 0..k * per:
+    let xs = out.recv() else break
+    var s = 0
+    for x in xs: s += x
+    total += s + xs.len
+  var sums = [0] * 2000
+  par for i in 0..2000:
+    var ys: [Int] = []
+    var ws: [Str] = []
+    for j in 0..i % 150:
+      ys.push(j * i)
+      if j % 10 == 0: ws.push("w{j}")
+    var s = 0
+    for y in ys: s += y
+    sums[i] = s + ws.len
+  var h = 0
+  for s in sums: h = mix(h, s)
+  print("{total} {h}")

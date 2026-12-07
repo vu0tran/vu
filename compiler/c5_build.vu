@@ -4736,14 +4736,13 @@ fn split_parts(rest: Str, size: Int) -> [Str]:
     if cur != "": parts.push(cur)
   return parts
 
-# What the C includes from extern blocks' C files (and the files those include with quotes, one
-# level down): it isn't in the C, so the build caches' keys add it.
 # Whether a program with C glue can keep carved buffers (rt/runtime.c VU_CARVE): the glue is compiled
 # with the program, after the macros that send free and realloc to the runtime, so its own calls of
 # them handle a carved buffer too. What can't is code compiled apart (a library it links: a buffer
 # handed to it could be freed there), free or realloc named other than in a call (a function pointer
-# handed to a library, a struct member named free), and the C library's functions that reallocate a
-# buffer they're given. Comments and literals in the glue don't count. (vgolint, whose glue frees two
+# handed to a library, a struct member named free), the C library's functions that reallocate a
+# buffer they're given, and a declaration of free or realloc of its own or a header that has one.
+# Comments and literals in the glue don't count. (vgolint, whose glue frees two
 # strings it makes, 0.8% fewer instructions with its buffers carved.)
 fn carve_ok(fs: Fs, g: G, csrc: Str) -> Bool:
   if g.links.len > 0: return false
@@ -4757,7 +4756,8 @@ fn carve_ok(fs: Fs, g: G, csrc: Str) -> Bool:
     if ln.endswith(".c\"") or ln.endswith(".h\""):
       if not glue_all(fs, ln[10..ln.len - 1], 0, &glue): return false
     i = csrc.find("\n#include \"", e)
-  if glue == "": return false
+  # (a header that declares free and realloc again, after the macros: <malloc.h>, <malloc/malloc.h>)
+  if glue == "" or glue.find("malloc.h", 0) >= 0: return false
   # the glue without comments, string and character literals
   var t = ""
   i = 0
@@ -4799,7 +4799,14 @@ fn carve_ok(fs: Fs, g: G, csrc: Str) -> Bool:
       if k >= t.len or t[k] != '(': return false
       var b = j - 1
       while b >= 0 and is_space(t[b]): b -= 1
-      if b >= 0 and (t[b] == '.' or t[b] == '>' or t[b] == '#'): return false
+      if b >= 0 and (t[b] == '.' or t[b] == '>' or t[b] == '#' or t[b] == '*'): return false
+      # (a type or a name before it: a declaration or definition of its own, as void free(void *p);
+      # the words a call can follow are fine)
+      if b >= 0 and is_name_char(t[b]):
+        var a = b
+        while a > 0 and is_name_char(t[a - 1]): a -= 1
+        let pw = t[a..b + 1]
+        if pw != "return" and pw != "else" and pw != "do": return false
       # (#define free(p) or #undef free: the directive's name comes after it)
       var ls = j
       while ls > 0 and t[ls - 1] != '\n': ls -= 1
@@ -4826,6 +4833,8 @@ fn glue_all(fs: Fs, p: Str, depth: Int, var out: Str) -> Bool:
     j = txt.find("#include \"", q)
   return true
 
+# What the C includes from extern blocks' C files (and the files those include with quotes, one
+# level down): it isn't in the C, so the build caches' keys add it.
 fn glue_text(fs: Fs, csrc: Str) -> Str:
   var out = ""
   let end = csrc.find("\n/* vu-parts */\n", 0)

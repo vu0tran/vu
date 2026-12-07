@@ -1102,8 +1102,10 @@ static inline int vu_sclass(int64_t c) { return c <= 16 ? 0 : c <= 32 ? 1 : c <=
    the system: one a thread's full free list can't take (VU_SKEEP, VU_LKEEP) goes to a shared list
    of its size, under vu_cv_mu, which every thread takes from before it carves more, so what's carved
    stays within what was once alive at the same time. On one thread the thread's own list takes it.
-   Off with exported functions or C glue (VU_NO_CARVE: C code may free the buffers, or use free as a
-   name), in --malloc and sanitizer builds (each buffer malloc'd, for the sanitizers), in WebAssembly,
+   Off with exported functions, and with C glue that links a library or names free or realloc other
+   than in a call (VU_NO_CARVE, carve_ok in the compiler: C code compiled apart may free the buffers,
+   and the macros below break free used as a name; the glue's own calls go through them), in --malloc
+   and sanitizer builds (each buffer malloc'd, for the sanitizers), in WebAssembly,
    and when the reservation can't be made. */
 #if !defined(VU_PROF) && !defined(VU_EXIT_FREES) && !defined(VU_WASI) && !defined(VU_NO_CARVE)
 #define VU_CARVE 1
@@ -1655,8 +1657,11 @@ static __attribute__((noinline, unused)) void vu_gpf_l3(const void *ls, int64_t 
    a size the free lists keep. A list's first buffer (p NULL) comes straight from the free lists, with
    their usual case inlined, and buffers moved between them also take and give back inline: before, a
    first push called vu_lalloc and then vu_lfree(NULL), which went on to the C library's free(NULL).
-   (vgolint: 5.3 million such grows, 2.5 million of them first buffers; 1.3% fewer instructions.) */
-static void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {
+   (vgolint: 5.3 million such grows, 2.5 million of them first buffers; 1.3% fewer instructions.)
+   Always inlined, into the grow functions and the maps' own: left to clang, the longer body stopped
+   being inlined, and vjq's whole-file filter ran 1.4% more instructions for it (its grows' callers
+   compiled differently), as it does with the old body made noinline. */
+static inline __attribute__((always_inline)) void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {
 #if !defined(VU_MALLOC) && !defined(VU_LGROW_REALLOC)
     if (!p) return vu_lalloc_in(nb);
     if (VU_LSIZE(nb) || VU_LSIZE(ob)) {
