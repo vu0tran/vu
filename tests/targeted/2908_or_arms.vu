@@ -1,0 +1,57 @@
+# attack: enum arms with several variants: fieldless, same names at other positions, match var writing through, generics, a call's result
+# expect: output warm cool cool warm | 3 -4 9 0 | 13 -8 12 | a b | 2 | 7
+type Color:
+  Red
+  Orange
+  Green
+  Blue
+
+type Tok:
+  Num(v: Int)
+  Neg(v: Int)
+  Pair(a: Int, v: Int)
+  Word(w: Str)
+  End
+
+type Opt[T]:
+  Some(x: T)
+  Also(x: T)
+  Nothing
+
+fn temp(c: Color) -> Str:
+  match c:
+    Red, Orange: return "warm"
+    Green, Blue: return "cool"
+
+fn val(t: Tok) -> Int:
+  match t:
+    Num(v), Pair(_, v): return v
+    Neg(v): return 0 - v
+    Word(_), End: return 0
+
+fn get[T](o: Opt[T], d: T) -> T:
+  match o:
+    Some(x), Also(x): return x
+    Nothing: return d
+
+fn make(i: Int) -> Tok:
+  if i == 0: return Neg(7)
+  return End
+
+fn main():
+  var out = "{temp(Red)} {temp(Green)} {temp(Blue)} {temp(Orange)} |"
+  let ts = [Num(3), Neg(4), Pair(1, 9), Word("x")]
+  for t in ts: out += " {val(t)}"
+  var ws = [Num(3), Neg(8), Pair(5, 2)]
+  for var t in ws:
+    match var t:
+      Num(v), Pair(_, v): v += 10
+      _: out += ""
+  out += " |"
+  for t in ws: out += " {val(t)}"
+  out += " | " + get(Also("a"), "z") + " " + get(Some("b"), "z")
+  out += " | {get(Also(2), 0)}"
+  match make(0):
+    Neg(v), Num(v): out += " | {v}"
+    _: out += " | none"
+  print(out)

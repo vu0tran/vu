@@ -1,0 +1,35 @@
+# attack: 'not in' on lists, maps, substrings, literal lists, in generics, closures and comprehensions
+# expect: output TFTFFT kw 1,5 1 TF T F 3
+fn has_not[T](xs: [T], x: T) -> Bool:
+  return x not in xs
+
+fn b(v: Bool) -> Str:
+  return "T" if v else "F"
+
+fn main():
+  let xs = [1, 2, 3]
+  var m: {Str: Int} = {}
+  m["a"] = 1
+  let s = "hello"
+  var out = b(4 not in xs) + b(2 not in xs) + b("b" not in m) + b("a" not in m) + b("ell" not in s) + b("z" not in s)
+  let w = "if"
+  if w not in ["if", "else"]: out += " no"
+  else: out += " kw"
+  let ys = [1, 2, 5]
+  let zs = [x for x in ys if x not in [2, 3]]
+  out += " {zs[0]},{zs[1]}"
+  var n = 0
+  for x in ys:
+    if x not in xs: n += 1
+  n += 1 if 1 + 1 not in xs else 0
+  out += " {n}"
+  out += " " + b(has_not(["a", "b"], "c")) + b(has_not([1], 1))
+  let f = fn(v: Int) -> Bool => v not in xs
+  out += " " + b(f(9))
+  let c = (not 1 not in
+    xs)
+  out += " " + b(not c)
+  var k = 0
+  while k not in [3, 4]: k += 1
+  out += " {k}"
+  print(out)

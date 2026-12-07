@@ -1,0 +1,18 @@
+# attack: ok and err in one arm
+# expect: reject ok and err bind different kinds of values
+type Tok:
+  Num(v: Int)
+  Neg(v: Int)
+  Word(v: Str)
+  End
+
+fn g(i: Int) -> Int throws:
+  if i < 0: fail "neg"
+  return i
+
+fn f(t: Tok) -> Int:
+  match g(1):
+    ok(v), err(e): return 1
+
+fn main():
+  print("{f(End)}")

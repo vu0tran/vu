@@ -1,0 +1,20 @@
+# attack: Set[Int] add/remove/in/len in insertion order (a removed element added again goes last), and | & - ^ build new sets in a's order then b's
+# expect: output true true false true true false [5,3,9,1,] 4 true false true false [5,9,1,] [5,9,1,3,] [1,2,3,4,5,] [3,4,] [1,2,] [1,2,5,] [5,] 3
+fn show(s: Set[Int]) -> Str:
+  var out = "["
+  for x in s: out += "{x},"
+  return out + "]"
+
+fn main():
+  var s: Set[Int] = {}
+  var r = ""
+  for x in [5, 3, 5, 9, 1, 3]: r += "{s.add(x)} "
+  r += show(s) + " {s.len} {9 in s} {7 in s}"
+  r += " {s.remove(3)} {s.remove(3)} " + show(s)
+  s.add(3)
+  r += " " + show(s)
+  let a = {1, 2, 3, 4}
+  let b = {3, 4, 5}
+  r += " " + show(a | b) + " " + show(a & b) + " " + show(a - b) + " " + show(a ^ b) + " " + show(b - a)
+  r += " {(a & b | b - a).len}"
+  print(r)

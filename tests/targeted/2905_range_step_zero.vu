@@ -1,0 +1,7 @@
+# attack: a literal step of 0, written with a minus
+# expect: reject the 'by' step can't be 0
+fn main():
+  var n = 0
+  for i in 10..0 by -0:
+    n += 1
+  print("{n}")

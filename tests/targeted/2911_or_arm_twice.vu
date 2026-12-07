@@ -1,0 +1,15 @@
+# attack: one variant twice in an or-arm
+# expect: reject End is matched twice
+type Tok:
+  Num(v: Int)
+  Neg(v: Int)
+  Word(v: Str)
+  End
+
+fn f(t: Tok) -> Int:
+  match t:
+    End, End: return 1
+    _: return 0
+
+fn main():
+  print("{f(End)}")

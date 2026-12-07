@@ -1,0 +1,7 @@
+# attack: adding to a set from outside a par loop is a race, rejected
+# expect: reject inside the par loop
+fn main():
+  var s: Set[Int] = {}
+  par for i in 0..10:
+    s.add(i)
+  print("{s.len}")

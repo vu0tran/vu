@@ -1,0 +1,6 @@
+# attack: an open slice keeps its bounds check
+# expect: panic slice 5..3 out of bounds
+fn main():
+  let s = "abc"
+  let i = arg(1, 5)
+  print(s[i..])

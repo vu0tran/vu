@@ -1,0 +1,13 @@
+# attack: == on a struct with a function field names the field path and offers fn ==
+# expect: reject can't compare Box values with '!=': Box.b.on is a function value (fn(Int) -> Int), which can't be compared; compare the parts you mean, or give Box its own fn ==(a: Box, b: Box) -> Bool
+type Btn:
+  label: Str
+  on: fn(Int) -> Int
+
+type Box:
+  b: Btn
+
+fn main():
+  let a = Box(Btn("x", fn(x: Int) => x))
+  let c = Box(Btn("x", fn(x: Int) => x))
+  print("{a != c}")

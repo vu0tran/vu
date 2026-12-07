@@ -1,0 +1,8 @@
+# attack: 'in' on a list of structs holding closures says why they can't be compared
+# expect: reject 'in' on a list compares with ==, and Btn values can't be compared (Btn.on is a function value
+type Btn:
+  on: fn(Int) -> Int
+
+fn main():
+  let xs = [Btn(fn(x: Int) => x)]
+  print("{Btn(fn(x: Int) => x) in xs}")

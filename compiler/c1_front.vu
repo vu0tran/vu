@@ -129,6 +129,7 @@ fn demangle(m: Str) -> Str:
       for q in 1..j: n = n * 10 + int(m[q]) - 48
       let mid = min(j + 1 + n, m.len)
       let a = demangle(m[j + 1..mid])
+      if a != "" and n > 0 and m[mid..m.len] == "Set": return "Set[" + a + "]"
       let b = demangle(m[mid..m.len])
       if a != "" and b != "" and n > 0: return "{{" + a + ": " + b + "}}"
   if m.startswith("FP") or m.startswith("FE"):
@@ -402,6 +403,7 @@ fn op_sym(word: Str) -> Str:
   if word == "sub" or word == "neg": return "-"
   if word == "mul": return "*"
   if word == "div": return "/"
+  if word == "eq": return "=="
   return "%"
 
 # where "__op__" starts in an operator function's name, or -1
@@ -1188,6 +1190,10 @@ fn parse_fn(var p: Parser) -> Node:
   if at(p, "op") and op_word(p.toks[p.i].v) != "":
     # fn +(a: V, b: V) -> V: an operator for a type; its name is made here (users can't write '__')
     f.name = "__op__" + op_word(take_v(&p)) + "_{f.id}"
+  elif at_op(p, "=="):
+    # fn ==(a: V, b: V) -> Bool: a type's own equality, used instead of comparing field by field
+    skip(&p)
+    f.name = "__op__eq_{f.id}"
   else: f.name = expect_v(&p, "name", "", "")
   var bounds: [Str] = []
   f.names = parse_type_params_b(&p, &bounds)
@@ -3114,27 +3120,44 @@ fn parse_match(var p: Parser) -> Node:
       while true:
         la.names.push(match_lit(&p))
         if not accept_op(&p, ","): break
+      no_bar(p)
       let lb = parse_block(&p)
       la.kids.push(lb)
       n.kids.push(la)
       continue
-    let pt = expect_tok(&p, "name", "", "a pattern like Num(v), a value like 1 or \"a\", or _")
-    var arm = new_node(&p, "arm", pt.line)
-    arm.name = pt.v
-    if at_op(p, ".") and peek_k(p, 1) == "name":
-      skip(&p)
-      arm.name += "." + take_v(&p)   # a variant of an enum from a module: geo.Circle(r)
-    if accept_op(&p, "("):
-      arm.flag = true
-      while not at_op(p, ")"):
-        arm.names.push(expect_v(&p, "name", "", ""))
-        if not accept_op(&p, ","): break
-      expect(&p, "op", ")", "")
+    var arm = parse_pattern(&p, "arm")
+    # (more variants for the same arm: Green, Blue:  Num(v), Neg(v):  kept as "alt" nodes after the
+    # body, so arm.kids[0] stays the body and arm.names the names it binds)
+    var alts: [Node] = []
+    while accept_op(&p, ","):
+      let al = parse_pattern(&p, "alt")
+      alts.push(al)
+    no_bar(p)
     let body = parse_block(&p)
     arm.kids.push(body)
+    for al in alts: arm.kids.push(copy_node(al))
     n.kids.push(arm)
   skip(&p)
   return n
+
+# One pattern of an enum match arm: Name, Name(a, b), geo.Name(a) or _
+fn parse_pattern(var p: Parser, k: Str) -> Node:
+  let pt = expect_tok(&p, "name", "", "a pattern like Num(v), a value like 1 or \"a\", or _")
+  var arm = new_node(&p, k, pt.line)
+  arm.name = pt.v
+  if at_op(p, ".") and peek_k(p, 1) == "name":
+    skip(&p)
+    arm.name += "." + take_v(&p)   # a variant of an enum from a module: geo.Circle(r)
+  if accept_op(&p, "("):
+    arm.flag = true
+    while not at_op(p, ")"):
+      arm.names.push(expect_v(&p, "name", "", ""))
+      if not accept_op(&p, ","): break
+    expect(&p, "op", ")", "")
+  return arm
+
+fn no_bar(p: Parser):
+  if at_op(p, "|"): report(p.ctx, cur_line(p), "write several values of an arm with commas: 1, 2:  or  Green, Blue:")
 
 # One value of a match arm, as text the checker reads: "i:N" (an Int), "c:N" (a Byte), "s:TEXT" (a
 # Str), "r:LO:HI" or "cr:LO:HI" (a range of Ints or Bytes, both ends included).
@@ -3288,7 +3311,10 @@ fn parse_for(var p: Parser) -> Node:
 fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool) -> Node:
   var c = new_node(&p, "compr", line)
   c.name = "$c{c.id}"
+  # ({x for x in xs}: a set, is_map with no value)
+  let is_set = is_map and v.k == ""
   if is_map: c.op = "map"
+  if is_set: c.op = "set"
   var heads: [Node] = []
   while at_kw(p, "for") or (heads.len > 0 and at_kw(p, "if")):
     let ft = advance(&p)
@@ -3324,10 +3350,11 @@ fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool)
       n.name2 = name2
       n.kids.push(a)
       heads.push(n)
-  if is_map: expect(&p, "op", "}}", "'}}' to end the map comprehension")
+  if is_set: expect(&p, "op", "}}", "'}}' to end the set comprehension")
+  elif is_map: expect(&p, "op", "}}", "'}}' to end the map comprehension")
   else: expect(&p, "op", "]", "']' to end the list comprehension")
   var st = blank_node()
-  if is_map:
+  if is_map and not is_set:
     st = new_node(&p, "assign", line)
     st.op = "="
     var ix = new_node(&p, "index", line)
@@ -3342,6 +3369,7 @@ fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool)
     var call = new_node(&p, "call", line)
     var f = new_node(&p, "field", line)
     f.name = "push"
+    if is_set: f.name = "add"
     var hn = new_node(&p, "name", line)
     hn.name = c.name + ""
     f.kids.push(hn)
@@ -3362,7 +3390,8 @@ fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool)
   var lt = new_node(&p, "let", line)
   lt.name = c.name + ""
   lt.flag = true
-  if is_map: lt.kids.push(new_node(&p, "map", line))
+  if is_set: lt.kids.push(new_node(&p, "setlit", line))
+  elif is_map: lt.kids.push(new_node(&p, "map", line))
   else: lt.kids.push(new_node(&p, "list", line))
   c.kids.push(lt)
   if p.plain: c.kids.push(st)
@@ -3568,11 +3597,17 @@ fn at_compare(p: Parser) -> Bool:
   if peek_k(p, 0) == "op":
     let v = peek_v(p, 0)
     return v == "==" or v == "!=" or v == "<" or v == ">" or v == "<=" or v == ">="
-  return at_kw(p, "in")
+  return at_kw(p, "in") or at_not_in(p)
+
+# 'a not in b' is 'not (a in b)': the same 'in' node, under a 'not'
+fn at_not_in(p: Parser) -> Bool:
+  return at_kw(p, "not") and peek_k(p, 1) == "kw" and peek_v(p, 1) == "in"
 
 fn parse_cmp(var p: Parser) -> Node:
   var left = parse_binary(&p, 0)
   if at_compare(p):
+    let negate = at_not_in(p)
+    if negate: p.i += 1
     let t = advance(&p)
     let r = parse_binary(&p, 0)
     var nb = new_node(&p, "bin", t.line)
@@ -3580,8 +3615,31 @@ fn parse_cmp(var p: Parser) -> Node:
     nb.kids.push(left)
     nb.kids.push(r)
     left = nb
+    if negate:
+      var nn = new_node(&p, "un", t.line)
+      nn.op = "not"
+      nn.kids.push(left)
+      left = nn
     if at_compare(p): report(p.ctx, t.line, "comparisons can't be chained; use 'and'")
+  elif at_kw(p, "not"): report(p.ctx, cur_line(p), "'not' after a value: write 'x not in xs', or 'not x' before the value")
   return left
+
+# Whether e can be read again for its length without a different value or effects: a name, and fields
+# and elements (indexed by a name or a literal) of one.
+fn slice_base_ok(e: Node) -> Bool:
+  if e.k == "name": return true
+  if e.k == "field" and e.kids.len == 1: return slice_base_ok(e.kids[0])
+  if e.k == "index" and e.kids.len == 2: return slice_base_ok(e.kids[0]) and (e.kids[1].k == "name" or e.kids[1].k == "int")
+  return false
+
+# e again, with new node ids (the checker keys what it learns about a node by its id)
+fn fresh_copy(var p: Parser, e: Node) -> Node:
+  var n = copy_node(e)
+  p.nid += 1
+  n.id = p.nid
+  n.kids = []
+  for k in e.kids: n.kids.push(fresh_copy(&p, k))
+  return n
 
 fn level_has(level: Int, v: Str) -> Bool:
   if level == 0: return v == "|"
@@ -3655,10 +3713,23 @@ fn parse_postfix(var p: Parser) -> Node:
       e = f
     elif at_op(p, "["):
       let ln = take_line(&p)
-      let i = parse_expr(&p)
+      var i = blank_node()
+      # (xs[..n]: from 0)
+      if at_op(p, ".."):
+        i = new_node(&p, "int", ln)
+        if peek_k(p, 1) == "op" and peek_v(p, 1) == "]": report(p.ctx, ln, "a slice of everything is the value itself: write it without [..]")
+      else: i = parse_expr(&p)
       if at_op(p, ".."):
         skip(&p)
-        let hi = parse_expr(&p)
+        var hi = blank_node()
+        if at_op(p, "]"):
+          # (xs[i..]: to the end, xs.len, of a base that can be read twice)
+          if not slice_base_ok(e): report(p.ctx, ln, "a slice to the end (s[i..]) needs a name, a field or an element before it, read twice for its length; put the value in a variable first, or write s[i..s.len]")
+          hi = new_node(&p, "field", ln)
+          hi.name = "len"
+          let base = fresh_copy(&p, e)
+          hi.kids.push(base)
+        else: hi = parse_expr(&p)
         expect(&p, "op", "]", "")
         var s = new_node(&p, "slice", ln)
         s.kids.push(e)
@@ -3791,7 +3862,13 @@ fn parse_primary(var p: Parser) -> Node:
     var n = new_node(&p, "map", t.line)
     while not at_op(p, "}}"):
       var pair = new_node(&p, "pair", cur_line(p))
-      let k = parse_expr(&p)
+      var k = parse_expr(&p)
+      if n.kids.len == 0 and not at_op(p, ":"):
+        # {a, b, c}: a set literal (braces without colons); {x for x in xs}: a set comprehension
+        parse_handled(&p, &k)
+        if at_kw(p, "for"): return parse_compr(&p, t.line, k, blank_node(), true)
+        return parse_setlit(&p, t.line, k)
+      if not at_op(p, ":"): report(p.ctx, cur_line(p), "this map literal has an element without a ':'; every element of a map literal is k: v (a set literal {{a, b}} has none)")
       expect(&p, "op", ":", "")
       var v = parse_expr(&p)
       parse_handled(&p, &v)
@@ -3804,6 +3881,19 @@ fn parse_primary(var p: Parser) -> Node:
     return n
   report(p.ctx, t.line, "expected an expression, found " + desc(t))
   return new_node(&p, "nil", t.line)
+
+# The rest of a set literal {a, b, c} after its first element.
+fn parse_setlit(var p: Parser, line: Int, own first: Node) -> Node:
+  var n = new_node(&p, "setlit", line)
+  n.kids.push(first)
+  while accept_op(&p, ","):
+    if at_op(p, "}}"): break
+    var x = parse_expr(&p)
+    parse_handled(&p, &x)
+    if at_op(p, ":"): report(p.ctx, cur_line(p), "this set literal {{a, b}} has an element with a ':'; a map literal has one in every element: {{k: v}}")
+    n.kids.push(x)
+  expect(&p, "op", "}}", "'}}' to end the set literal")
+  return n
 
 fn escape_char(c: Byte) -> Int:
   if c == 'n': return 10
@@ -3940,11 +4030,22 @@ fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
       var width = ""
       var prec = -1
       var hexa = ""
-      # Python-style format spec after the last ':': 0?\d*(\.\d+)?[xe]?
-      let colon = last_colon(inner)
+      var align = ""
+      # Python-style format spec after the last ':': ([fill]align)?0?\d*(\.\d+)?[xe]?, align one of
+      # < > ^ and fill one ASCII character
+      var colon = last_colon(inner)
+      # (a ':' fill: {x::>8})
+      if colon >= 1 and inner[colon - 1] == ':' and colon + 1 < inner.len and (inner[colon + 1] == '<' or inner[colon + 1] == '>' or inner[colon + 1] == '^'): colon -= 1
       if colon >= 0:
         let spec = inner[colon + 1..inner.len]
         var k = 0
+        var al = ""
+        if spec.len >= 2 and (spec[1] == '<' or spec[1] == '>' or spec[1] == '^') and spec[0] >= ' ' and spec[0] < 127 and spec[0] != '{' and spec[0] != '}':
+          al = spec[1..2] + spec[0..1]
+          k = 2
+        elif spec.len >= 1 and (spec[0] == '<' or spec[0] == '>' or spec[0] == '^'):
+          al = spec[0..1]
+          k = 1
         var z = ""
         if k < spec.len and spec[k] == '0':
           z = "0"
@@ -3967,8 +4068,9 @@ fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
         if okp and k < spec.len and (spec[k] == 'x' or spec[k] == 'e'):
           hx = spec[k..k + 1]
           k += 1
-        if okp and k == spec.len and (z != "" or w != "" or pr != -2 or hx != ""):
+        if okp and k == spec.len and (z != "" or w != "" or pr != -2 or hx != "" or al != ""):
           inner = strip(inner[0..colon])
+          align = al
           zero = z
           width = w
           hexa = hx
@@ -3998,6 +4100,7 @@ fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
       part.name2 = width
       part.prec = prec
       part.op = hexa
+      part.v = align   # "" or the alignment, then any fill: "<", "*^"... ("^*": centered, filled with *)
       n.kids.push(part)
       i = j + 1
     elif c == '}':

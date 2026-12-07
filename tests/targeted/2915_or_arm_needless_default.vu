@@ -1,0 +1,16 @@
+# attack: or-arms covering every variant make '_' needless
+# expect: reject every variant already has an arm, so '_' would never run
+type Tok:
+  Num(v: Int)
+  Neg(v: Int)
+  Word(v: Str)
+  End
+
+fn f(t: Tok) -> Int:
+  match t:
+    Num(_), Neg(_), End: return 1
+    Word(_): return 2
+    _: return 0
+
+fn main():
+  print("{f(End)}")

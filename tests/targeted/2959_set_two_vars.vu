@@ -1,0 +1,5 @@
+# attack: for k, v in s on a set (it has no values) is rejected
+# expect: reject a loop over a set has one variable, its element: for x in s
+fn main():
+  let s = {1, 2}
+  for k, v in s: print("{k}")

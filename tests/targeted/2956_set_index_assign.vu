@@ -1,0 +1,6 @@
+# attack: s[x] = true on a set (a map habit) is rejected with the set's own message
+# expect: reject a set has no values to assign; add an element with s.add(x)
+fn main():
+  var s: Set[Int] = {}
+  s[1] = true
+  print("{s.len}")

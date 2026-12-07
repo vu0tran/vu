@@ -1,0 +1,13 @@
+# attack: an arm binding part of an enum that owns a Str still freezes the matched list
+# expect: reject 'items' can't be modified while
+type Item:
+  Name(s: Str)
+  Gone
+
+fn main():
+  var items = [Name("x"), Gone]
+  match items[0]:
+    Name(s):
+      items.push(Gone)
+      print(s)
+    Gone: print("g")

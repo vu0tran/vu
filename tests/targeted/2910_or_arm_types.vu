@@ -1,0 +1,15 @@
+# attack: arm variants binding one name with two types
+# expect: reject 'v' is Int in Num but Str in Word
+type Tok:
+  Num(v: Int)
+  Neg(v: Int)
+  Word(v: Str)
+  End
+
+fn f(t: Tok) -> Int:
+  match t:
+    Num(v), Word(v): return 1
+    _: return 0
+
+fn main():
+  print("{f(End)}")

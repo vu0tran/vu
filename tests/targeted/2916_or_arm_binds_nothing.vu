@@ -1,0 +1,15 @@
+# attack: one variant binds a name, the other nothing
+# expect: reject Num binds v, End binds nothing
+type Tok:
+  Num(v: Int)
+  Neg(v: Int)
+  Word(v: Str)
+  End
+
+fn f(t: Tok) -> Int:
+  match t:
+    Num(v), End: return v
+    _: return 0
+
+fn main():
+  print("{f(End)}")

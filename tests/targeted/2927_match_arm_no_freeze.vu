@@ -1,0 +1,66 @@
+# attack: a match arm that binds nothing may change or move what it matched (the tag was read first); arms that bind still freeze it
+# expect: output 4 3 [b] done moved 2 y
+type Tok:
+  LParen
+  RParen
+  Num(v: Int)
+
+type Item:
+  Name(s: Str)
+  Gone
+
+type Parser:
+  toks: [Tok]
+  i: Int
+  depth: Int
+
+fn step(var p: Parser) -> Bool:
+  if p.i >= p.toks.len: return false
+  match p.toks[p.i]:
+    LParen:
+      p.depth += 1
+      p.i += 1
+    RParen:
+      p.depth -= 1
+      p.i += 1
+    Num(v):
+      let n = v
+      p.i += 1
+      p.depth += n - n
+  return true
+
+fn consume(own it: Item) -> Str:
+  match it:
+    Name(s): return s
+    Gone: return "gone"
+
+fn main():
+  var p = Parser([LParen, LParen, Num(5), RParen, LParen, RParen, Num(1)], 0, 0)
+  var steps = 0
+  while step(&p):
+    steps += 1
+  var out = "{p.i - 3} {steps - 4}"
+  var it = Name("a")
+  match it:
+    Name(_): it = Name("[b]")
+    Gone: it = Gone
+  match it:
+    Name(s): out += " " + s
+    Gone: out += " none"
+  var items = [Name("x"), Gone]
+  match items[1]:
+    Gone:
+      items.push(Name("y"))
+      out += " done"
+    _: out += " ?"
+  var keep = Name("m")
+  var got = ""
+  match keep:
+    Gone: got = "?"
+    _: got = consume(keep)
+  out += " " + ("moved" if got == "m" else got)
+  match var items[0]:
+    Gone: items.pop()
+    Name(s): s += ""
+  out += " {items.len - 1} " + consume(items.pop())
+  print(out)

@@ -1,0 +1,15 @@
+# attack: '_' as one of several patterns
+# expect: reject '_' can't be one of an arm's several patterns
+type Tok:
+  Num(v: Int)
+  Neg(v: Int)
+  Word(v: Str)
+  End
+
+fn f(t: Tok) -> Int:
+  match t:
+    End: return 1
+    Num(_), _: return 0
+
+fn main():
+  print("{f(End)}")

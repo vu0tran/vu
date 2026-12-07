@@ -82,7 +82,7 @@ fn arg_place(c: Node, i: Int) -> Int:
 fn compr_effect(e: Node) -> Bool:
   if e.k == "lambda": return false
   if e.k == "call" and not (e.kids[0].k == "name" and is_pure_builtin(e.kids[0].name)):
-    if not (e.kids[0].k == "field" and e.kids[0].name == "push" and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name.startswith("$c")): return true
+    if not (e.kids[0].k == "field" and (e.kids[0].name == "push" or e.kids[0].name == "add") and e.kids[0].kids.len == 1 and e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name.startswith("$c")): return true
   for k in e.kids:
     if compr_effect(k): return true
   return false
@@ -166,7 +166,7 @@ fn hoist_tries(var g: G, st: Node):
         var dt = g.ret + ""
         if k == "let": dt = st.ty + ""
         let dk = tkind(g, dt)
-        if (dk == "list" and t.op == "") or (dk == "map" and t.op == "map"): want = dt
+        if (dk == "list" and t.op == "") or (dk == "map" and t.op == "map" and not is_set(dt)) or (is_set(dt) and t.op == "set"): want = dt
       comprs(&g, t, want)
       continue
     g.ntry += 1
@@ -193,6 +193,10 @@ fn compr_probe(var g: G, e: Node) -> Str:
 # as it takes to find the type of each value it adds ("" if it can't be known).
 fn compr_type(var g: G, n: Node) -> Str:
   if n.k == "if": return compr_type(&g, n.kids[1].kids[0])
+  if n.k == "exprstmt" and n.kids[0].kids[0].name == "add":
+    let st = compr_probe(&g, n.kids[0].kids[1].kids[0])
+    if st == "": return ""
+    return "{{" + st + ": ~set}}"
   if n.k == "exprstmt": return "[" + compr_probe(&g, n.kids[0].kids[1].kids[0]) + "]"
   if n.k == "assign":
     let kt = compr_probe(&g, n.kids[0].kids[1])
@@ -219,7 +223,7 @@ fn compr_type(var g: G, n: Node) -> Str:
     elif tk == "map":
       names.push(n.name + "")
       tys.push(map_key(t))
-      if n.name2 != "":
+      if n.name2 != "" and not is_set(t):
         names.push(n.name2 + "")
         tys.push(map_val(t))
     else: err(g, n.line, "'for " + n.name + " in ...' needs a list, a map or a range like 0..n, but this is " + tn(t))
@@ -249,7 +253,7 @@ fn comprs(var g: G, e: Node, want: Str):
   lt.name = e.name + ""
   lt.flag = true
   if contains(t, "~void"): err(g, e.line, "this comprehension's value has no value (it calls a function that returns nothing); write the loop out")
-  if t == "" or contains(t, "~") or contains(t, "[]") or contains(t, "{{: ") or contains(t, ": }}"):
+  if t == "" or contains(t.replace(": ~set}}", ""), "~") or contains(t, "[]") or contains(t, "{{: ") or contains(t, ": }}"):
     err(g, e.line, "can't tell the type of this comprehension's elements; give it one: let xs: [T] = [...]")
   lt.ty = t
   lt.kids.push(copy_node(e.kids[0].kids[0]))
@@ -1663,35 +1667,42 @@ fn s_match(var g: G, n: Node) -> Bool:
   var vnames: [Str] = []
   for v in g.enums[t].variants: vnames.push(v.name[prefix.len..v.name.len])
   for ai in 1..n.kids.len:
-    let arm = n.kids[ai]
-    # A qualified arm (geo.Circle) names the module itself.
-    var pname = arm.name + ""
-    if pname != "_":
-      if find_sub(pname, ".", 0) >= 0: pname = replace_all(pname, ".", "__")
-      else: pname = prefix + arm.name
-    if pname == "_":
-      if arm.flag: err(g, arm.line, "'_' matches anything and takes no names")
-      if dflt >= 0: err(g, arm.line, "'_' is already used on line {lnum(dline)}")
-      dflt = ai
-      dline = arm.line
-      continue
-    if not (pname in g.variants and g.variants[pname] == template_of(g, t)):
-      err(g, arm.line, arm.name + " is not a variant of " + disp(t) + " (its variants are: " + join(vnames, ", ") + ")")
-    if pname in seen: err(g, arm.line, arm.name + " is matched twice (also on line {lnum(seen[pname])})")
-    seen[pname] = arm.line
-    let nf = g.enums[t].variants[variant_index(g, t, pname)].fields.len
-    if arm.flag and arm.names.len != nf:
-      err(g, arm.line, arm.name + " holds {nf} value(s), so write " + arm.name + "(...) with {nf} name(s) (use _ for one you don't need)")
+    let pats = arm_pats(n.kids[ai])
+    for pi in 0..pats.len:
+      let arm = pats[pi]
+      # A qualified arm (geo.Circle) names the module itself.
+      var pname = arm.name + ""
+      if pname != "_":
+        if find_sub(pname, ".", 0) >= 0: pname = replace_all(pname, ".", "__")
+        else: pname = prefix + arm.name
+      if pname == "_":
+        if pats.len > 1: err(g, arm.line, "'_' can't be one of an arm's several patterns: it matches anything, so give it an arm of its own, last")
+        if arm.flag: err(g, arm.line, "'_' matches anything and takes no names")
+        if dflt >= 0: err(g, arm.line, "'_' is already used on line {lnum(dline)}")
+        dflt = ai
+        dline = arm.line
+        continue
+      if not (pname in g.variants and g.variants[pname] == template_of(g, t)):
+        err(g, arm.line, arm.name + " is not a variant of " + disp(t) + " (its variants are: " + join(vnames, ", ") + ")")
+      if pname in seen: err(g, arm.line, arm.name + " is matched twice (also on line {lnum(seen[pname])})")
+      seen[pname] = arm.line
+      let nf = g.enums[t].variants[variant_index(g, t, pname)].fields.len
+      if arm.flag and arm.names.len != nf:
+        err(g, arm.line, arm.name + " holds {nf} value(s), so write " + arm.name + "(...) with {nf} name(s) (use _ for one you don't need)")
+    if pats.len > 1: or_names(&g, t, prefix, pats)
   var missing: [Str] = []
   for vn in vnames:
     if not (prefix + vn in seen): missing.push(vn)
   if missing.len > 0 and dflt < 0:
     err(g, n.line, "match doesn't handle " + join(missing, ", ") + "; add an arm for each, or a '_' arm")
   if dflt >= 0 and missing.len == 0: err(g, dline, "every variant already has an arm, so '_' would never run")
-  if r.p.ok:
-    var mode = "read"
-    if n.flag: mode = "lock"
-    g.vars[r.p.root].frozen.push(Frz(mode, n.line))
+  # (the matched variable is frozen only in arms that bind something: an arm that binds nothing has
+  # read the tag before it runs and holds nothing of the value, so it may change or move it)
+  var mode = "read"
+  if n.flag: mode = "lock"
+  # (an enum of plain data matched in place without var: its arms bind copies of the values, as
+  # `let v = x` copies such an enum, so no arm freezes it)
+  let copyb = r.p.ok and not n.flag and is_copy(g, t)
   let snap = snapshot(g)
   var ends: [Snap] = []
   var arms: [Int] = []
@@ -1699,16 +1710,19 @@ fn s_match(var g: G, n: Node) -> Bool:
     if n.kids[ai].name != "_": arms.push(ai)
   for idx in 0..arms.len:
     let arm = n.kids[arms[idx]]
-    var akey = prefix + arm.name
-    if find_sub(arm.name, ".", 0) >= 0: akey = replace_all(arm.name, ".", "__")
-    let k = variant_index(g, t, akey)
+    let pats = arm_pats(arm)
+    var ks: [Int] = []
+    for pat in pats: ks.push(variant_index(g, t, pat_key(prefix, pat.name)))
+    let k = ks[0]
+    var cond = sp + "->tag == {k}"
+    for pi in 1..ks.len: cond = cond + " || " + sp + "->tag == {ks[pi]}"
     let last = idx == arms.len - 1 and dflt < 0
     if idx == 0:
       if last: open(&g, "{{")
-      else: open(&g, "if (" + sp + "->tag == {k}) {{")
+      else: open(&g, "if (" + cond + ") {{")
     else:
       if last: open(&g, "else {{")
-      else: open(&g, "else if (" + sp + "->tag == {k}) {{")
+      else: open(&g, "else if (" + cond + ") {{")
     push_scope(&g, false)
     let fields = copy_flds(g.enums[t].variants[k].fields)
     var bi = 0
@@ -1716,11 +1730,26 @@ fn s_match(var g: G, n: Node) -> Bool:
       let b = arm.names[bi]
       if b != "_":
         let cname = var_cname(&g, b)
-        let v = new_var(&g, b, fields[bi].ty, cname, "ref", n.flag, true, arm.line)
+        var v = 0
+        if copyb: v = new_var(&g, b, fields[bi].ty, cname, "bind", false, false, arm.line)
+        else: v = new_var(&g, b, fields[bi].ty, cname, "ref", n.flag, true, arm.line)
         declare(&g, v)
-        emit(&g, ct(g, fields[bi].ty) + " *" + cname + " = &" + payload(g, t, k, sp) + cf(fields[bi].name) + ";")
+        var at = "&" + payload(g, t, k, sp) + cf(fields[bi].name)
+        if pats.len > 1:
+          # (an arm of several variants: the field of whichever variant it is, the last one by default)
+          at = pat_field(g, t, sp, pats[pats.len - 1], ks[pats.len - 1], b)
+          var pi = pats.len - 2
+          while pi >= 0:
+            at = sp + "->tag == {ks[pi]} ? " + pat_field(g, t, sp, pats[pi], ks[pi], b) + " : " + at
+            pi -= 1
+        if copyb: emit(&g, ct(g, fields[bi].ty) + " " + cname + " = *(" + at + ");")
+        else: emit(&g, ct(g, fields[bi].ty) + " *" + cname + " = " + at + ";")
       bi += 1
-    if not run_block(&g, arm.kids[0]): ends.push(snapshot(g))
+    let fz = r.p.ok and arm_binds(arm) and not copyb
+    if fz: g.vars[r.p.root].frozen.push(Frz(mode, n.line))
+    let adiv = run_block(&g, arm.kids[0])
+    if fz: g.vars[r.p.root].frozen.pop()
+    if not adiv: ends.push(snapshot(g))
     restore(&g, snap)
     close(&g)
   if dflt >= 0:
@@ -1729,11 +1758,67 @@ fn s_match(var g: G, n: Node) -> Bool:
     if not block(&g, n.kids[dflt].kids[0], false): ends.push(snapshot(g))
     restore(&g, snap)
     close(&g)
-  if r.p.ok: g.vars[r.p.root].frozen.pop()
   let sc = g.scopes.pop()
   emit_drops_scope(&g, sc)
   close(&g)
   return finish_ends(&g, ends)
+
+fn arm_binds(arm: Node) -> Bool:
+  for b in arm.names:
+    if b != "_": return true
+  return false
+
+# The patterns of enum match arm a: itself, then the variants after its first (Green, Blue:), kept after
+# its body as "alt" nodes.
+fn arm_pats(a: Node) -> [Node]:
+  var out: [Node] = [copy_node(a)]
+  for i in 1..a.kids.len:
+    if a.kids[i].k == "alt": out.push(copy_node(a.kids[i]))
+  return out
+
+fn pat_key(prefix: Str, name: Str) -> Str:
+  if find_sub(name, ".", 0) >= 0: return replace_all(name, ".", "__")
+  return prefix + name
+
+# &payload.field for the field pattern pat (variant number k) binds to name b
+fn pat_field(g: G, t: Str, sp: Str, pat: Node, k: Int, b: Str) -> Str:
+  let fields = g.enums[t].variants[k].fields
+  for i in 0..pat.names.len:
+    if pat.names[i] == b and i < fields.len: return "&" + payload(g, t, k, sp) + cf(fields[i].name)
+  return "NULL"
+
+# An arm of several variants binds the same names in each, with the same types.
+fn or_names(var g: G, t: Str, prefix: Str, pats: [Node]):
+  var first: {Str: Str} = {}
+  var firsts: [Str] = []
+  for pi in 0..pats.len:
+    let pat = pats[pi]
+    let key = pat_key(prefix, pat.name)
+    if not (key in g.variants) or pat.name == "_": return
+    let fields = copy_flds(g.enums[t].variants[variant_index(g, t, key)].fields)
+    var got: {Str: Str} = {}
+    var gots: [Str] = []
+    for i in 0..pat.names.len:
+      let b = pat.names[i]
+      if b == "_" or i >= fields.len: continue
+      if b in got: err(g, pat.line, "'" + b + "' is bound twice in " + pat.name)
+      got[b] = fields[i].ty + ""
+      gots.push(b + "")
+    if pi == 0:
+      first = got
+      firsts = gots
+      continue
+    var same = gots.len == firsts.len
+    for b in gots:
+      if not (b in first): same = false
+    if not same:
+      var a = "nothing"
+      if firsts.len > 0: a = join(firsts, ", ")
+      var c = "nothing"
+      if gots.len > 0: c = join(gots, ", ")
+      err(g, pat.line, "each variant of an arm must bind the same names: " + pats[0].name + " binds " + a + ", " + pat.name + " binds " + c + " (give the others an arm of their own)")
+    for b in gots:
+      if first[b] != got[b]: err(g, pat.line, "'" + b + "' is " + tn(first[b]) + " in " + pats[0].name + " but " + tn(got[b]) + " in " + pat.name + ": an arm of several variants binds each name with one type")
 
 # match on an Int, a Byte or a Str, with arms of values (1, 2:  0..10:  'a'..='z':  "add":) and a '_'
 # arm: an if chain, each value compared before any arm runs, so the arms may change the matched
@@ -1768,6 +1853,7 @@ fn match_values(var g: G, n: Node) -> Bool:
     let arm = n.kids[ai]
     if arm.op != "lit":
       if arm.name != "_": err(g, arm.line, disp(arm.name) + " isn't a value: this match's arms are values like 1, 0..10, 'a' or \"text\", and '_' for the rest")
+      if arm_pats(arm).len > 1: err(g, arm.line, "'_' can't be one of an arm's several patterns: it matches anything, so give it an arm of its own, last")
       if arm.flag: err(g, arm.line, "'_' matches anything and takes no names")
       if dflt >= 0: err(g, arm.line, "'_' is already used on line {lnum(dline)}")
       dflt = ai
@@ -1858,6 +1944,7 @@ fn match_result(var g: G, n: Node) -> Bool:
     if pname != "ok" and pname != "err" and pname != "_":
       err(g, arm.line, "a call that can fail is matched with ok(value) and err(message) arms, not " + pname)
     if pname in arms: err(g, arm.line, "'" + pname + "' is matched twice")
+    if arm_pats(arm).len > 1: err(g, arm.line, "ok and err bind different kinds of values, so each takes an arm of its own")
     var want = 1
     if pname == "_" or (pname == "ok" and t == "~void"): want = 0
     if arm.names.len > want: err(g, arm.line, "'" + pname + "' takes {want} name(s)")
@@ -2712,6 +2799,7 @@ fn s_assign(var g: G, n: Node) -> Bool:
     err(g, n.line, "can only assign to a variable, field, or list element")
   if target.k == "index" and n.op == "=":
     let mt = probe_type(&g, target.kids[0])
+    if is_set(mt): err(g, n.line, "a set has no values to assign; add an element with s.add(x)")
     if mt != "" and tkind(g, mt) == "map": return map_insert(&g, n, mt)
   if n.op == "=" and target.k == "name" and rhs.k == "bin" and rhs.op == "+" and probe_type(&g, target) == "Str":
     # s = s + a (+ b ...): s += a (+ b ...), appending in place instead of copying s each time (a loop
@@ -2791,6 +2879,7 @@ fn s_assign(var g: G, n: Node) -> Bool:
     let r = bw_end(&g, rhs, b, "vu_str_cat(&" + p.code + ", &" + b.code + ")", "~void")
     emit(&g, r.code + ";")
     return false
+  if is_set(p.ty): return set_assign(&g, n, p)
   if p.ty != "Int" and p.ty != "Float" and p.ty != "Byte":
     err(g, n.line, "'" + n.op + "' needs a number on the left, not " + tn(p.ty))
   let c = stmt_value(&g, rhs, p.ty)
@@ -2964,6 +3053,33 @@ fn map_insert(var g: G, n: Node, mt: Str) -> Bool:
         return false
   let kr = key_ref(&g, ke, key, n.line)
   emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; " + mfn(g, "mset", mt, ke) + "&" + mp.code + ", " + kr + ", " + tv + ", {n.line}); }}")
+  return false
+
+# s |= t and s -= t: t's elements added to or removed from s in place; s &= t and s ^= t (and |= or -=
+# with s itself on the right) as s = s & t, a new set.
+fn set_assign(var g: G, n: Node, p: Place) -> Bool:
+  let op = n.op[0..n.op.len - 1]
+  if op != "|" and op != "&" and op != "-" and op != "^": err(g, n.line, "sets have '|=', '&=', '-=' and '^=', not '" + n.op + "'")
+  let rhs = n.kids[1]
+  if (op == "&" or op == "^") or mentions_name(rhs, root_name_node(n.kids[0])):
+    var m = copy_node(n)
+    m.op = "="
+    var b = synth_node(&g, "bin", n.line)
+    b.op = op
+    b.kids.push(copy_node(n.kids[0]))
+    b.kids.push(copy_node(rhs))
+    m.kids[1] = b
+    return s_assign(&g, m)
+  let b = bw_begin(&g, rhs, p.ty)
+  if b.ty != p.ty: err(g, n.line, "'" + n.op + "' combines two sets of the same type; this is " + tn(p.ty) + " " + n.op + " " + tn(b.ty))
+  let m = mg(g, p.ty)
+  let pv = tmp(&g)
+  let bv = tmp(&g)
+  var act = "vu_mset_" + m + "(" + pv + ", @K, true, {n.line});"
+  if op == "-": act = "vu_mremove_" + m + "(" + pv + ", @K);"
+  let code = "({{ " + m + " *" + pv + " = &" + p.code + "; const " + m + " *" + bv + " = &(" + b.code + "); " + set_loop(&g, p.ty, bv, act) + " }})"
+  let r = bw_end(&g, rhs, b, code, "~void")
+  emit(&g, r.code + ";")
   return false
 
 fn s_return(var g: G, n: Node) -> Bool:
@@ -3500,6 +3616,7 @@ fn node_count(n: Node, have: Int) -> Int:
 
 fn s_range(var g: G, n: Node) -> Bool:
   if g.rep_on and not n.is_par and n.id != g.cf_skip: pm_note_kept(&g, n)
+  if range_down(n): return s_range_down(&g, n)
   # (a hand-written search of a list with an index: lix_range)
   if g.lix.len > 0:
     let lr = lix_range(&g, n)
@@ -3532,12 +3649,13 @@ fn s_range(var g: G, n: Node) -> Bool:
       var val = 0
       if se.k == "int": val = se.ival
       else: val = 0 - se.kids[0].ival
-      if val <= 0: err(g, n.line, "the 'by' step must be positive")
+      if val == 0: err(g, n.line, "the 'by' step can't be 0")
+      if val < 0: err(g, n.line, "the 'by' step must be positive; to count down, write it with a minus: by -1")
       step = "{val}"
     else:
       step = tmp(&g)
       emit(&g, "int64_t " + step + " = " + sc.code + ";")
-      emit(&g, "if (" + step + " <= 0) vu_fail({n.line}, \"loop step must be positive, got %lld\", (long long)" + step + ");")
+      emit(&g, "if (" + step + " <= 0) vu_fail({n.line}, \"loop step must be positive, got %lld (to count down, write the step with a minus: by -n)\", (long long)" + step + ");")
   let cn = var_cname(&g, n.name)
   # (gathers through an index list, xs[idx[i]], fetched ahead: gpf_plan)
   var gpf_at = -1
@@ -3838,6 +3956,61 @@ fn s_range(var g: G, n: Node) -> Bool:
       div = versioned(&g, n, header, cn, ta, tb, step, before, &lp)
       if sp_ok: g.scan_plans.remove(n.id)
   if gpf_at >= 0: g.gpf_pre.remove(gpf_at)
+  close(&g)
+  let ends = ends_of(g, div, lp.cont)
+  loop_check(&g, before, ends)
+  var ms: [Snap] = []
+  ms.push(snap_copy(before))
+  for s in lp.brk: ms.push(snap_copy(s))
+  merge(&g, ms)
+  rep_leave(&g, pushed)
+  return false
+
+# Whether range loop n counts down: its step is written with a minus (by -1, by -k). The direction is
+# always known when the loop is compiled: a step written without a minus must be positive when the
+# loop starts, one written with a minus negative (each a panic otherwise), so a step of 0 never loops.
+fn range_down(n: Node) -> Bool:
+  return n.k == "range" and n.flag2 and n.kids.len == 4 and n.kids[2].k == "un" and n.kids[2].op == "-"
+
+# for i in a..b by -m: i = a, a - m, ... while i > b (i >= b for ..=). One plain copy: none of the
+# loops' optimizations (versioning, scans, tiles, unrolling, prefetching) is made for it, and every
+# index in it is checked; nothing that reasons about a counter's values takes it for one counting up
+# (rp_block gives its counter (b, a]).
+fn s_range_down(var g: G, n: Node) -> Bool:
+  if n.is_par: err(g, n.line, "a par loop's passes have no order: count up, with a positive step (par for i in b + 1..a + 1)")
+  let a = value(&g, n.kids[0], "Int")
+  let b = value(&g, n.kids[1], "Int")
+  open(&g, "{{")
+  let ta = tmp(&g)
+  let tb = tmp(&g)
+  emit(&g, "int64_t " + ta + " = " + a.code + "; int64_t " + tb + " = " + b.code + ";")
+  var what = "for " + n.name
+  if n.name.startswith("$"): what = "for " + n.name[1..n.name.len] + " in ..."
+  let pushed = rep_enter(&g, n.line, what)
+  let me = n.kids[2].kids[0]
+  let mc = value(&g, me, "Int")
+  var m = ""
+  if me.k == "int" and not me.big:
+    if me.ival == 0: err(g, n.line, "the 'by' step can't be 0")
+    m = "{me.ival}"
+  elif is_lit(me): err(g, n.line, "a step written with a minus counts down, so it must be negative: write by 1 to count up")
+  else:
+    m = tmp(&g)
+    emit(&g, "int64_t " + m + " = " + mc.code + ";")
+    emit(&g, "if (" + m + " <= 0) vu_fail({n.line}, \"loop step must be negative, got %lld (a step written with a minus counts down)\", (long long)(0 - (uint64_t)" + m + "));")
+  let cn = var_cname(&g, n.name)
+  var header = ""
+  if not n.flag:
+    # counted passes, as for a positive step (the counter never steps past b)
+    let k = tmp(&g)
+    let cnt = tmp(&g)
+    header = "for (uint64_t " + k + " = 0, " + cnt + " = " + ta + " > " + tb + " ? ((uint64_t)" + ta + " - (uint64_t)" + tb + " - 1) / (uint64_t)" + m + " + 1 : 0; " + k + " < " + cnt + "; " + k + "++) {{ int64_t " + cn + " = (int64_t)((uint64_t)" + ta + " - " + k + " * (uint64_t)" + m + ");"
+  else:
+    let ok = tmp(&g)
+    header = "for (int64_t " + cn + " = " + ta + ", " + ok + " = 1; " + ok + " && " + cn + " >= " + tb + "; " + ok + " = !__builtin_sub_overflow(" + cn + ", " + m + ", &" + cn + ")) {{"
+  let before = snapshot(g)
+  var lp = Loop([], [], false)
+  let div = loop_copy(&g, n, header, cn, "", &lp)
   close(&g)
   let ends = ends_of(g, div, lp.cont)
   loop_check(&g, before, ends)
@@ -4970,9 +5143,15 @@ fn rp_stmt(g: G, var c: RCtx, s: VScan, st: Node, var env: {Str: IV}, assigned: 
     for x, v in env: benv[x] = iv_copy(v)
     var cr = iv_top()
     if a.ok and b.ok and not (st.name in assigned) and not (st.name in s.changed):
-      var hi = b.hi - 1
-      if st.flag: hi = b.hi
-      if a.lo <= hi: cr = iv_mk(a.lo, hi, a.deps, b.deps)
+      if range_down(st):
+        # (counting down: from a to just above b)
+        var lo = b.lo + 1
+        if st.flag: lo = b.lo
+        if lo <= a.hi: cr = iv_mk(lo, a.hi, a.deps, b.deps)
+      else:
+        var hi = b.hi - 1
+        if st.flag: hi = b.hi
+        if a.lo <= hi: cr = iv_mk(a.lo, hi, a.deps, b.deps)
     benv[st.name] = cr
     rp_block(g, &c, s, st.kids[st.kids.len - 1], &benv, assigned)
     return
@@ -7331,10 +7510,16 @@ fn each_str_pf(var g: G, n: Node) -> Bool:
   var maps: [Int] = []
   var names: [Str] = []
   var adds = false
-  for m in found:
+  var adders: {Str: Bool} = {}
+  for f in found:
+    if f.startswith("+"): adders[f[1..f.len]] = true
+  for f in found:
+    var m = f + ""
+    if m.startswith("+"): m = f[1..f.len]
     if has_str(names, m) or m in other or names.len >= 2: continue
     let v = lookup(g, m)
     if v < 0 or tkind(g, g.vars[v].ty) != "map" or map_key(g.vars[v].ty) != "Str": continue
+    if m in adders and not is_set(g.vars[v].ty): continue
     maps.push(v)
     names.push(m + "")
     if m in writes: adds = true
@@ -7471,6 +7656,13 @@ fn spf_scan(e: Node, k: Str, var found: [Str], var writes: {Str: Bool}, var othe
       if not a.flag and a.kids.len == 1 and a.kids[0].k == "name" and a.kids[0].name == k:
         found.push(e.kids[0].kids[0].name + "")
         spf_scan(e.kids[2], k, &found, &writes, &other, false)
+        return
+    # (s.add(k) on a set: an insert, as m[k] = v; "+s" in found: each_str_pf checks that s is a set)
+    if e.k == "call" and e.kids.len == 2 and e.kids[0].k == "field" and e.kids[0].name == "add" and e.kids[0].kids[0].k == "name":
+      let a = e.kids[1]
+      if not a.flag and a.kids.len == 1 and a.kids[0].k == "name" and a.kids[0].name == k:
+        found.push("+" + e.kids[0].kids[0].name)
+        writes[e.kids[0].kids[0].name] = true
         return
   if e.k == "name": other[e.name] = true
   for x in e.kids: spf_scan(x, k, &found, &writes, &other, all)
@@ -7997,6 +8189,8 @@ fn s_each(var g: G, n: Node) -> Bool:
     var hint = ""
     if t == "Str": hint = " (a Str's bytes: for i in 0..s.len with s[i]; its characters: for c in s.chars())"
     err(g, n.line, "'for " + names + " in ...' needs a list, a map or a range like 0..n, but this is " + tn(t) + hint)
+  if is_set(t) and n.flag: err(g, n.line, "a set's elements can't be changed in a loop; build a new set: {{f(x) for x in s}}")
+  if is_set(t) and n.name2 != "": err(g, n.line, "a loop over a set has one variable, its element: for x in s")
   if tk == "map" and n.flag and n.name2 == "":
     err(g, n.line, "map keys can't be changed in a loop; to change the values write: for k, var v in m")
   let pushed = rep_enter(&g, n.line, "for " + n.name + " in ...")
@@ -8242,9 +8436,10 @@ fn append_interp(var g: G, rhs: Node, target: Str):
       sl.push("vu_str_room(&" + target + ", {part.v.len}); vu_str_put(&" + target + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
       continue
     let x = part.kids[0]
+    if fmt_padded(&g, part):
+      sl.push(fmt_pad_piece(&g, part, target))
+      continue
     if probe_type(&g, x) == "Str":
-      if part.name != "" or part.name2 != "" or part.op != "" or part.prec != -1:
-        err(g, x.line, "format specs like :8 apply to numbers, not strings")
       let b = bw_begin(&g, x, "")
       let r = bw_end(&g, x, b, "({{ vu_str_room(&" + target + ", (" + b.code + ").len); vu_str_put(&" + target + ", (" + b.code + ").data, (" + b.code + ").len); }})", "~void")
       sl.push(r.code + ";")

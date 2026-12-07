@@ -1,0 +1,55 @@
+# attack: alignment, fill and character widths in interpolation, against Python's format()
+# expect: output [ab    ][    ab][  ab   ][**ab**][--héllo--][   中文][hé][___hél][ab000][ab      ][toolong][####][5    ][00-5000][****42][-1234:::][***ff***][7000][''7][\\7][3.14     ][   -2.5   ][   0.500][   true][true   ][**false**][  xyz]
+fn main():
+  var out = ""
+  let v0 = "ab"
+  out += "[{v0:<6}]"
+  let v1 = "ab"
+  out += "[{v1:>6}]"
+  let v2 = "ab"
+  out += "[{v2:^7}]"
+  let v3 = "ab"
+  out += "[{v3:*^6}]"
+  let v4 = "héllo"
+  out += "[{v4:-^9}]"
+  let v5 = "中文"
+  out += "[{v5:>5}]"
+  let v6 = "héllo"
+  out += "[{v6:.2}]"
+  let v7 = "héllo"
+  out += "[{v7:_>6.3}]"
+  let v8 = "ab"
+  out += "[{v8:05}]"
+  let v9 = "ab"
+  out += "[{v9:8}]"
+  let v10 = "toolong"
+  out += "[{v10:<3}]"
+  let v11 = ""
+  out += "[{v11:#^4}]"
+  let v12 = 5
+  out += "[{v12:<5}]"
+  let v13 = -5
+  out += "[{v13:^07}]"
+  let v14 = 42
+  out += "[{v14:*>6}]"
+  let v15 = -1234
+  out += "[{v15::<8}]"
+  let v16 = 255
+  out += "[{v16:*^8x}]"
+  let v17 = 7
+  out += "[{v17:0<4}]"
+  let v18 = 7
+  out += "[{v18:'>3}]"
+  let v19 = 7
+  out += "[{v19:\>3}]"
+  let v20 = 3.14159
+  out += "[{v20:<9.2}]"
+  let v21 = -2.5
+  out += "[{v21:^10.1}]"
+  let v22 = 0.5
+  out += "[{v22:>8.3}]"
+  let b = true
+  out += "[{b:7}][{b:<7}][{not b:*^9}]"
+  let name = "x"
+  out += "[{name + "yz":>5}]"
+  print(out)

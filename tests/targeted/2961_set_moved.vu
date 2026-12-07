@@ -1,0 +1,7 @@
+# attack: a set moves like a map: using it after let t = s is rejected
+# expect: reject 's' was moved on line 5
+fn main():
+  var s = {1, 2}
+  let t = s
+  s.add(3)
+  print("{t.len}")

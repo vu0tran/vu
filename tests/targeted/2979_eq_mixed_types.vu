@@ -1,0 +1,6 @@
+# attack: == between a [Int] and a [Byte] list (or a struct and another) is refused, not converted
+# expect: reject can't compare [Int] with [Byte] using '=='
+fn main():
+  let a = [1, 2]
+  let b: [Byte] = [1, 2]
+  print("{a == b}")

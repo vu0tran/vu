@@ -2342,6 +2342,49 @@ static int64_t vu_char_count(const vu_str *s) {
     }
     return n;
 }
+/* {s:>8}, {s:.3}, {n:*^9}: the text appended to s since byte start cut to prec characters (prec >= 0)
+   and padded with fill to w characters, as char_count() counts them: after it (align '<'), before it
+   ('>') or around it ('^', the odd one after), as Python's format() does. */
+static void vu_str_fmt_at(vu_str *s, int64_t start, int64_t w, int align, int64_t prec, uint8_t fill) {
+    vu_str piece = {s->data + start, s->len - start, -1};
+    if (prec >= 0) {
+        int64_t pos = 0, k = 0;
+        vu_str c;
+        while (k < prec && vu_char_view(&piece, &pos, &c)) k++;
+        s->len = start + pos;
+        piece.len = pos;
+    }
+    if (w <= 0) return;
+    int64_t n = vu_char_count(&piece);
+    if (n >= w) return;
+    int64_t pad = w - n, before = align == '<' ? 0 : align == '>' ? pad : pad / 2, after = pad - before;
+    vu_str_reserve(s, pad);
+    uint8_t *b = s->data + start;
+    int64_t len = s->len - start;
+    if (len) memmove(b + before, b, (size_t)len);
+    if (before) memset(b, fill, (size_t)before);
+    if (after) memset(b + before + len, fill, (size_t)after);
+    s->len += pad;
+}
+/* s.ljust(w), s.rjust(w), s.center(w), with an optional fill of one character: a new Str of at least w
+   characters (Python's: center puts the odd one on the left when w is odd, on the right otherwise) */
+static vu_str vu_str_just(const vu_str *s, int64_t w, int how, const vu_str *fill, int line) {
+    const uint8_t *f = (const uint8_t *)" ";
+    int64_t fl = 1;
+    if (fill) {
+        if (vu_char_count(fill) != 1) vu_fail(line, "the fill character must be exactly one character long, not %lld", (long long)vu_char_count(fill));
+        f = fill->data;
+        fl = fill->len;
+    }
+    int64_t n = vu_char_count(s), pad = w > n ? w - n : 0;
+    int64_t left = how == '<' ? 0 : how == '>' ? pad : pad / 2 + (pad & w & 1);
+    vu_str r = {0};
+    vu_str_reserve(&r, s->len + pad * fl);
+    for (int64_t i = 0; i < left; i++) vu_str_cat_bytes(&r, f, fl);
+    vu_str_cat(&r, s);
+    for (int64_t i = left; i < pad; i++) vu_str_cat_bytes(&r, f, fl);
+    return r;
+}
 /* (ASCII 8 bytes at a time, as vu_char_count reads it) */
 static bool vu_is_utf8(const vu_str *s) {
     for (int64_t i = 0; i < s->len;) {

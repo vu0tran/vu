@@ -1,0 +1,7 @@
+# attack: a slice to the end of a call's result (it would be computed twice)
+# expect: reject a slice to the end (s[i..]) needs a name
+fn f() -> Str:
+  return "abc"
+
+fn main():
+  print(f()[1..])

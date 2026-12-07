@@ -1,0 +1,15 @@
+# attack: or-arms still need every variant
+# expect: reject match doesn't handle Word
+type Tok:
+  Num(v: Int)
+  Neg(v: Int)
+  Word(v: Str)
+  End
+
+fn f(t: Tok) -> Int:
+  match t:
+    Num(_), Neg(_): return 1
+    End: return 0
+
+fn main():
+  print("{f(End)}")

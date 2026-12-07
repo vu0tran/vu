@@ -49,6 +49,7 @@ fn main():
 | `[T]` | growable list: `xs.len`, `xs.push(v)`, `xs.pop()` (removes and returns the last element; stops the program if empty), `xs.truncate(n)` (keeps the first n), `xs.copy_within(to, from, n)` (as memmove; plain values only), `xs[i]` (bounds-checked), `xs[a..b]` (a slice, below), `xs.reserve(n)` |
 | `T?` | optional: either a `T` or `nil` (`Int?`, `Str?`, `[T]?`, a struct or enum...; not a capability or another optional). Recursive types must use it (or a list or map). Read it with `if x = opt:`, `opt else default` (see Errors) or `opt?.field` (Control flow). |
 | `{K: V}` | map from Int, Byte, Bool or Str keys to any value (see Maps) |
+| `Set[T]` | set of Int, Byte, Bool or Str elements (see Sets) |
 | `(A, B)` | tuple: two to 16 values, elements `t.0`, `t.1`... (see Tuples, below) |
 | `type Name:` | a struct, fields listed below it (`x, y: Float` declares two fields) |
 | `type Name:` with variants | an enum (see Enums) |
@@ -57,6 +58,10 @@ fn main():
 A list slice `xs[a..b]` (bounds-checked) reads part of a list without copying it: `let v = xs[1..4]`
 is a read-only view (the list can't change while it lives, as with `let` of a field), and
 `for x in xs[2..n]` loops over the range. `var v = xs[1..4]` makes a copy that's yours to change.
+Either bound may be left out, for a list or a Str: `s[..3]` is `s[0..3]` and `xs[i..]` is
+`xs[i..xs.len]`. The value before `[i..]` is read again for its length, so it must be a name, or a
+field or element of one (indexed by a name or a literal): put a call's result in a variable first.
+`s[..]` is an error (write `s`). There are no negative indexes.
 
 **A list of a plain struct may be kept as lists of its fields.** Nothing in Vu points into a list,
 so how a `[P]` is laid out is the compiler's choice. When `P` has only `Int`, `Float`, `Bool` and
@@ -189,7 +194,7 @@ frees as one, and `t.0` follows the rules of a field (`let v = t.0` of a list is
 can't be used after), without copying them; when the tuple isn't the function's to move (a parameter,
 a field: `let (xs, n) = h.pair`), each name is a `let` of its element instead: a view or a copy. A
 tuple's element types come from its values, or from the type expected where it goes (`f() else (nil,
-"")`). Tuples have no `==` and can't be put in a string, as structs can't; JSON writes one as an
+"")`). Tuples compare with `==` element by element and, like structs, can't be put in a string; JSON writes one as an
 array (`[1,"a"]`) and reads exactly as many elements back. Not yet: nested patterns (`let ((a, b), c)`),
 `for (k, v) in ...`, and assigning to `(a, b)` (use `swap(&a, &b)`).
 
@@ -319,11 +324,17 @@ fn show(t: Token) -> Str:
 
 - Variants are created like functions (`Num(1)`, `Word(text: "hi")`) or by name (`End`).
   Variant names are top-level names, so they must be unique in their module.
+- An arm may name several variants, with commas: `Red, Orange: return "warm"`. If they bind
+  values, each binds the same names with the same types, at any position: `Num(v), Pair(_, v):
+  return v`. A `_` is an arm of its own, and `|` isn't used (`End | Num(_)` is an error).
 - `match` must handle every variant or end with a `_:` arm, and a `_` arm when every variant
   is already handled is an error (it would never run). `_` also skips a value: `Num(_):`.
 - Bindings follow the same rules as `if v = opt`: they borrow from the matched value, which
   can't be changed or moved inside the arm. `match var x:` gives write access through the
-  bindings (`Num(v): v += 1`).
+  bindings (`Num(v): v += 1`). An arm that binds nothing may change or move the matched value
+  (`match p.toks[p.i]: RParen: p.i += 1`): the variant was read before it runs. An enum of plain
+  data (copied by `let`) binds copies instead, so its arms may change the matched value too, and
+  the bindings keep the values they had (`match var` still binds the values themselves).
 - Enums whose variants hold no values can be compared with `==` and `!=`; others are
   inspected with `match`.
 - `match` also works on an `Int`, a `Byte` or a `Str`, with arms of literal values, several to an
@@ -539,6 +550,14 @@ xs.largest(fn(a, b) => a > b)   # generic functions infer from the receiver
 
 ## Operators
 
+`x in xs` asks whether a list holds a value, a map a key, or a Str a substring; `x not in xs` is
+`not (x in xs)`, at the same precedence (a comparison: `a not in b == c` is an error, as any chain).
+
+```
+if k not in seen: seen[k] = true
+if word not in ["if", "else"]: names.push(word)
+```
+
 A program can define `+ - * / %` for its own structs and enums, and `-` alone (negation), with a
 function named by the operator. `v += w` is then `v = v + w`.
 
@@ -560,13 +579,39 @@ vel += gravity * dt
   three functions; each pair of types has at most one. A number literal operand is a Float when
   only a Float parameter fits (`v * 2`, `2 * v`).
 - At least one operand must be a struct or enum: the operators on numbers and Str can't be
-  redefined. `==`, `<` and the rest aren't operators that can be defined.
+  redefined. `fn ==(a: T, b: T) -> Bool` gives a type its own equality (below); `<` and the rest
+  aren't operators that can be defined.
 - An operator's parameters are borrowed (never `var` or `own`), it returns a value, and it can't
   fail or have type parameters. It's found by its types in any module the program loads, without importing it by name.
 - `xs[i] += v` on a struct reads the place, then assigns it, so the place can't call a function
   (`xs[next()] += v` is an error: put the index in a variable).
 - It's an ordinary call: same code as writing `add(a, b)`, and the same rules for moving and
   borrowing.
+
+**`==` and `!=` compare what values hold**, for lists, maps, sets, optionals, structs, tuples and
+enums at any depth (and `x in xs` uses the same test on a list of them):
+
+```
+P(1, 2) == P(1, 2)                         # true: field by field
+[[1], [2]] == [[1], [2]]                   # element by element, lengths first
+{"a": 1, "b": 2} == {"b": 2, "a": 1}       # true: maps and sets in any order, as in Python
+Add(Num(1), nil) != Num(1)                 # enums: the variant, then its fields
+tree_a == tree_b                           # recursive types too
+
+type Money:
+  cents: Int
+  note: Str
+
+fn ==(a: Money, b: Money) -> Bool: return a.cents == b.cents   # Money's own ==, used everywhere
+```
+
+- A Float compares as Float `==` does: a NaN anywhere makes two values unequal, `-0.0` equals
+  `0.0`. Both sides must have the same type (`Int?` with `Int` is an error: unwrap it first).
+- A type with its own `fn ==` is compared with it wherever it is: directly, as a field, an element or
+  a map value, and `!=` is its opposite. `fn ==` takes two values of one type and returns a Bool.
+- A value that holds a function, channel, interface value, capability, connection or `Shared` value
+  can't be compared; the error names the field (`Btn.on is a function value (fn(Int) -> Int)`).
+- Operands are only read, never moved. No `<` on these types: `sort(key:)` says the order.
 
 ## Errors
 
@@ -740,6 +785,30 @@ let squares = {1: 1, 2: 4, 3: 9}
 - In a `par` loop a map from outside is read-only; a list of maps can be split between
   iterations like any list (`rows[i][k] = v`).
 
+## Sets
+
+```
+var seen: Set[Str] = {}              # empty: typed by where it goes, as {} for maps
+let vowels = {'a', 'e', 'i'}         # a set literal: braces without ':'
+if seen.add(w): print("new " + w)    # .add(x) is true when x wasn't there yet
+seen.remove(w)                       # true when it was
+if c in vowels: ...
+print("{seen.len}")
+for w in seen: print(w)              # insertion order, as maps
+let evens = {x for x in xs if x % 2 == 0}   # a set comprehension
+let both = a & b                     # intersection; a | b union; a - b difference; a ^ b in one only
+seen |= more                         # in place: s |= t, s -= t (and s &= t, s ^= t)
+```
+
+- Elements are Int, Byte, Bool or Str (map keys' types). A set is kept as a map with no values (the
+  same table, hashing, flood protection and dense-key array), so it moves, borrows, copies its Str
+  elements in (or moves a variable's last use) and is read-only in `par` loops exactly as a map is.
+- `a | b` and the other operators make a new set: a's elements in a's order, then b's.
+- JSON: a list of the elements in order; read back from a list, an element listed twice is kept once.
+- `x in {1, 2, 3}` makes no set: it's tested as `x in [1, 2, 3]` is, in place. Inside a string's `{...}`, put a set literal in parentheses
+  (`"{({1, 2}).len}"`), since `{{` is a literal brace. A program's own type named `Set` (or generic
+  `Set[T]`) is used instead of the built-in one.
+
 ## Memory model (why there are no memory bugs)
 
 Every value has exactly one owner and is freed automatically when its owner goes out of
@@ -748,7 +817,8 @@ to annotate. The compiler enforces five rules:
 
 1. **Moves.** Assigning a list, an optional, or a struct containing them moves it. Using a
    variable after it was moved is a compile error, including on only some paths and inside
-   loops. Plain-data structs (only Int/Float/Bool fields) are copied instead.
+   loops. Plain-data structs (only Int/Float/Bool fields) are copied instead. To keep using a
+   value and also have one you own, make a deep copy: `var mine = copy(doc)` (Built-ins).
 2. **Borrows can't escape.** A function can read or modify what it's given but can't keep
    it, return it, or move out of it. References can't be stored, so they can't dangle.
 3. **Exclusive mutation.** A value passed as `&x` can't also be passed in another argument
@@ -1393,6 +1463,7 @@ while cond: ...
 while v = opt: ...       # unwrap again on every pass; the loop ends at the first nil
 for i in 0..n: ...       # 0 to n-1
 for i in 1..=n by 2: ... # inclusive, step 2
+for i in n..0 by -1: ... # n down to 1 (n..=0: down to 0)
 for x in xs: ...         # read each element
 for var x in xs: ...     # modify each element
 for i, x in xs: ...      # each element and its index (0, 1, ...); for i, var x too
@@ -1400,6 +1471,13 @@ par for i in 0..n: ...   # iterations run in parallel, on every core (OMP_NUM_TH
 unordered for i in 0..n: s += x(i)   # its sums may be split and reassociated, its chunks run on threads (Unordered sums, below)
 break / continue / return
 ```
+
+A step's sign is part of how it's written, so a loop's direction is known when it's compiled: `by
+k` counts up and `k` must be positive when the loop starts, `by -k` counts down (`i = a, a - k, ...`
+while `i > b`, or `i >= b` for `..=`) and `k` must be positive too. Anything else is a panic ("loop
+step must be positive, got -1"), and a literal 0 an error, so no step loops forever; to count down by
+a step held in a variable, write `by -k`. A loop counting down is compiled as written (its indexes are
+all checked) and can't be a `par` loop.
 
 `for i, x in xs` works on lists, slices (`xs[a..b]`: `i` counts from 0, as Python's `enumerate`),
 and the pieces of `s.split()`, `s.chars()` and `s.codes()`; on a map the same form gives keys and
@@ -1767,6 +1845,13 @@ Format specs follow Python: `{n:8}` width (at most 1000), `{e:.9}` decimals (at 
 `{b:02x}` zero-padded hex, `{e:.3e}` scientific notation (`1.235e+05`; 6 decimals without `.N`,
 for a Float or an Int). A Float without a precision prints as the shortest text that
 reads back as exactly the same number (`0.1`, `1e+21`, `0.30000000000000004`).
+Alignment and fill come before the width, as in Python: `{name:<12}` (left), `{n:>8}` (right),
+`{title:*^30}` (centered, filled with `*`, the odd one after), for a Str, a number or a Bool; a Str
+is left-aligned by default and a number right-aligned, `{s:.10}` keeps a Str's first 10
+characters, and `{n:<05}` or `{s:05}` fills with zeros. The fill is one ASCII character other than
+`{` and `}`. Widths count characters as `char_count()` does (code points, not display columns: `中`
+counts 1). The width is a literal; for a width held in a variable, `s.ljust(w)`, `s.rjust(w)` and
+`s.center(w)` (below).
 `write(x)` outputs a Str or `[Byte]` exactly as is; `eprint(s)` prints a Str and a newline
 to standard error. `exit(code)` ends the program at once with that exit code, flushing
 output first; like `panic`, it never returns, so a function may end with it. `args()`
@@ -1774,6 +1859,26 @@ returns all command-line arguments as a `[Str]` (index 0 is the program).
 `swap(&a, &b)` exchanges two values of the same type. Also: `panic("...")`, `sqrt`, `fma`, `abs`,
 `min`, `max` (of two or more numbers, or of a list), `float`, `int`, `byte`, `str`, `bytes`.
 A NaN always prints as `nan`, as in Python.
+
+`copy(x)` is a deep copy of any value: lists, maps, sets, optionals, structs, tuples and enums are
+copied all the way down, so changing the copy never changes `x` (Python's `copy.deepcopy`). `x` is
+only read, never moved or frozen, so `xs.push(copy(xs[0]))` and `d.kids.push(copy(d))` work.
+
+```
+var plan = copy(base)                   # base unchanged by what follows
+plan.steps.push("deploy")
+let snapshot = copy(state.items)        # a field, an element, a view: any value
+```
+
+Values that hold something that can't be copied are rejected, naming the path to it as `==` does:
+a function value, a channel, an interface value, a `Shared` value, a capability or a C handle
+(`can't copy Job values: Job.done is a function value (fn(Int)), which can't be copied`). Plain
+values (numbers, plain-data structs) are the value itself, and a call's result is used as it is
+(nobody else has it). Each type copied gets one C function, so recursive types work (a linked list
+of 3,000,000 nodes copies; one of 30,000,000 stops with "stack overflow"), and the copy costs no
+more than the loop you'd write: 15% fewer instructions than copying 2,000 structs of a Str and a
+`[Int]` by hand. A function of your own named `copy` (or a module's) is called instead of the
+built-in, so `copy` isn't reserved.
 
 A Float has the C math library's functions as methods: `x.sin()`, `cos`, `tan`, `asin`, `acos`,
 `atan`, `sinh`, `cosh`, `tanh`, `exp`, `expm1`, `log` (natural), `log1p`, `log2`, `log10`,
@@ -1799,6 +1904,7 @@ let parts = line.strip().split(",")     # s.split(sep); s.split() splits on runs
 let csv = ", ".join(parts)              # sep.join(items), items a [Str]
 if name.startswith("vu_"): ...          # also s.endswith(suffix)
 let t = s.strip()                       # also s.lstrip(), s.rstrip(); s.strip("xy") strips those bytes
+let col = name.ljust(w)                 # padded to w characters; also s.rjust(w), s.center(w), s.center(w, "*")
 let ys = sorted(xs)                     # a sorted copy; sorted(xs, reverse: true)
 xs.sort()                               # in place; xs.sort(reverse: true)
 xs.sort(by: fn(a, b) => a.n > b.n)     # any element type: by says whether a goes first (stable)

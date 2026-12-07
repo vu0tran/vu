@@ -1,0 +1,12 @@
+# attack: copy in a generic function used with a function type is rejected at the instance, naming it
+# expect: reject can't copy a function value (fn(Int) -> Int) (in dup[fn(Int) -> Int], used on line 11)
+fn dup[T](x: T) -> T:
+  return copy(x)
+
+fn inc(x: Int) -> Int:
+  return x + 1
+
+fn main():
+  let a = dup([1])
+  let f = dup(inc)
+  print("{a.len} {f(1)}")

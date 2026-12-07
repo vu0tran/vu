@@ -9894,3 +9894,316 @@ with 50889eb2's compiler); tests/try.sh on
 and VU_TRACE) with gcc-14 -Wall -Wextra: no warnings from it. Not checked: the full gate (not run for
 this batch), Linux, arm64 and OpenMP builds, and the exported-function half of `vu_par_mine` (as
 before).
+
+## Small syntax: not in (branch vu-syntax7)
+
+`x not in xs` was a parse error ("expected end of line, found 'not'"), so code wrote `not (x in xs)`.
+The parser now reads `not` followed by `in` after a value as one comparison and builds the same
+node `not (x in xs)` would (`bin in` under `un not`, c1_front.vu `parse_cmp`), so everything after it
+(the inline compare against a literal list, the hash index search, the Str hash reuse, `vu check
+--checks`) sees what it saw before. It sits where `in` sits: a comparison that doesn't chain
+(`a not in b == c` is "comparisons can't be chained"). A `not` after a value without `in` says so
+("'not' after a value: write 'x not in xs', or 'not x' before the value"). `vu fmt` keeps it as
+written (it's token based; `4  not   in xs` becomes `4 not in xs`). Inside brackets, `not` and `in`
+may sit on different lines; outside, a line ending in `not` is an error.
+
+Tests 2900 (lists, maps, substrings, literal lists, generics, a closure, a comprehension filter, a
+`while` condition, `not x not in xs`; expected output from the same program in Python), 2901-2902
+(rejects), selfhost r41_not_newline_in and t41_not_in_bracket_newline.
+
+## Small syntax: counting down with by -k (branch vu-syntax7)
+
+`for i in 10..0 by -1` was an error ("the 'by' step must be positive"). A step written with a minus
+(`by -1`, `by -k`, `by -(a + b)`) now counts down: `i = a, a - k, ...` while `i > b` (`i >= b` for
+`..=`), Python's `range(a, b, -k)`. The direction comes from how the step is written, not from its
+value, so it's always known when the loop is compiled: `by k` must be positive when the loop starts
+and `by -k` must have `k` positive, each a panic otherwise ("loop step must be negative, got 0"), and
+a literal 0 is an error. So no step loops forever, and no optimization ever has to guess a
+direction. The cost: `let s = -1` then `by s` panics instead of counting down (the panic says to
+write `by -n`). Python's rule (the value's sign decides) would have needed every loop with a runtime
+step to be compiled twice, or to lose its versioning, which `for j in i * i..n by i` sieves rely on.
+
+A loop counting down is one plain copy (c4_stmt.vu `s_range_down`): counted passes as for a positive
+step (`cnt = a > b ? ((u64)a - (u64)b - 1) / k + 1 : 0`, `i = a - n * k` in unsigned arithmetic), and
+for `..=` the overflow-checked form the positive `..=` uses, so `mn + 10..=mn by -1` stops at Int's
+minimum. None of the loop optimizations is made for it (versioning, scans, tiles, unrolling, prefetch,
+par): every index is checked. Positive loops compile to the same C as before, except that the panic
+for a runtime step that isn't positive now carries the hint. The interval reasoning that drops index
+checks from an outer loop (`rp_block`) gives a down loop's counter `(b, a]` (it gave every range
+loop `[a, b)`, which a down loop would have broken). `par for ... by -1` is an error (a par loop's
+passes have no order). The non-negative-counter analysis (`nn_drop`) already rejected a counter whose
+step isn't a non-negative expression.
+
+Tests 2903 (18 (a, b, k, inclusive) cases including Int's ends, against Python's range; literal
+steps, a comprehension, break and continue, nesting), 2904 (a runtime magnitude of 0 panics), 2905
+(literal 0), 2906 (par), 2907 (a down loop nested in a versioned loop keeps its check and panics at
+index 5).
+
+## Small syntax: several variants to an enum arm (branch vu-syntax7)
+
+Literal arms already took several values (`1, 2, 3:`); enum arms now do too: `Red, Orange: ...`,
+`Num(v), Neg(v), Pair(_, v): return v`. Bindings are allowed when every variant binds the same set
+of names with the same types (positions may differ: each name points into whichever variant the value
+is, `T *v = tag == k1 ? &p1.v : &p2.v`), checked per arm with messages naming both variants ("each
+variant of an arm must bind the same names: Num binds v, Neg binds w", "'v' is Int in Num but Str in
+Word"). The rule is the simplest one that keeps a binding one place with one type, so the arm's body
+is compiled once and borrows as any arm does (`match var` writes through, a list element stays
+frozen). `_` can't be one of several patterns, `|` is reported with the comma form, and `ok`/`err`
+can't share an arm (they bind different kinds of values).
+
+The parser keeps the extra variants as `alt` nodes after the arm's body (c1_front.vu
+`parse_pattern`), so `arm.kids[0]` is still the body and `arm.names` the names it binds for every
+walker that declares, resolves or scans (none needed a change); only `s_match` reads them
+(`arm_pats`, `or_names`, `pat_field` in c4_stmt.vu). Programs without or-arms compile to the same C.
+
+Tests 2908 (fieldless arms, same names at different positions, `match var` writing through, a
+generic enum, a call's result), 2909-2918 (different names, types, a variant twice, `_`, `|`, a
+missing variant and a needless `_` still reported, a name bound on one side only, ok/err, the borrow
+of a list element), tests/modules/66_or_arms (qualified `geo.Circle(_), geo.Square(_)` and variants
+imported with `from`, also with VU_SPLIT=always).
+
+## Small syntax: aligned interpolation and s.ljust / s.rjust / s.center (branch vu-syntax7)
+
+Format specs took a zero flag, a width, a precision and `x`/`e`, for numbers only (`{s:8}` was "format
+specs like :8 apply to numbers, not strings"). They now take Python's alignment and fill before the
+width, `[[fill]align]0?width(.prec)?[xe]?`: `{name:<12}`, `{n:>8}`, `{title:*^30}`, `{n:0<4}`,
+`{x::>8}` (a `:` fill); a Str takes a width (left-aligned by default), a precision that keeps its first N
+characters (`{s:.10}`), and a zero flag that fills with zeros (`{s:05}` is `ab000`, as Python). A
+number or a Bool with an alignment is written as before without its width, then padded. Widths count
+characters as `char_count()` does (code points; a bad UTF-8 stretch counts once): Python's `format()`
+counts code points too, so the results are Python's for valid text. The fill is one ASCII byte, not
+`{` or `}` (Python takes any character; a byte keeps the padding a memset).
+
+The pieces are appended as before and then padded in place by `vu_str_fmt_at` (rt/runtime.c: cut to
+the precision, count, memmove, fill), in all three ways an interpolation is built (a new Str, a print,
+`s += "..."`), and a `panic("...")` message with an aligned piece goes through the Str path (printf
+can't center). Interpolations without an alignment, and every non-Str value without one, compile to
+the same C as before.
+
+`s.ljust(w)`, `s.rjust(w)` and `s.center(w)` take a width from anywhere (a variable width inside the
+braces, `{x:>{w}}`, wasn't added: the method covers it without nested braces in specs), and an
+optional fill of one character (any character: `"x".ljust(4, "中")`; a fill that isn't one character
+is a panic with Python's message). `center` follows Python's `str.center`, which differs from `^`:
+the odd character goes left when the width is odd.
+
+Tests 2919 (alignments, fills including `:`, `'` and `\`, Str precision and zero fill, non-ASCII,
+numbers, hex, Floats, Bools, an expression; expected from Python's `format()`), 2920 (126 method calls
+over widths -1 to 9, fills, non-ASCII, a slice receiver, a width from `arg()`; expected from Python),
+2921-2926 (a two-character fill panics, `{s:>4x}`, width 1001, a panic message with alignment, wrong
+arguments). Attack rounds: 1. 1,600 random (value, spec) pairs over Str, Int, Int's ends, hex, Float
+and Bool, built as a print, a let and `+=`, against Python's `format()`. Found: a Str with a zero
+flag (`{s:<0.0}`, `{s:05}`) was refused, where Python fills with zeros; it now does, and then all
+1,600 were equal (one program also run under ASan and UBSan with the C audited). Also found writing
+the tests: a `:` fill (`{x::>8}`) read as part of the expression; the parser now takes it. 2. A second round (struct fields, list elements, a call's Str, a generic `T`
+as Str, Int, Bool and Float, a nested string, Byte, `eprint`, width 1000) found nothing.
+
+## Small syntax: a match doesn't freeze what it matched where it needn't (branch vu-syntax7)
+
+`match p.toks[p.i]:` with an arm `RParen: p.i += 1` was refused ("'p' can't be modified while the
+loop/binding ... is borrowing it"): `s_match` froze the matched place's variable for the whole match.
+Now it freezes it only around the arms that bind something. An arm that binds nothing (or only `_`)
+has had its variant read by the `if (sp->tag == k)` before it runs, and nothing after it reads the
+place again, so it may change, replace or move the value. And when the enum is plain data (copied by
+`let`, `g.enums[t].copy`) and the match isn't `match var`, its arms bind copies of the values (`T v =
+payload.f`, a read-only binding of kind `bind`) instead of pointers into the place, so no arm freezes
+anything: `match xs[0]: Num(v): xs[0] = Num(99)` leaves `v` as it was, as a copy would. For an enum
+that owns something (a Str, a list), an arm that binds still freezes the place (its bindings point
+into it), and `match var` binds the values themselves and locks the place as before.
+
+Every program that compiled before compiles and behaves the same. The C changes only for matches on
+a plain-data enum's place with arms that bind (a copy where a pointer was); the C compiler reads the
+field either way.
+
+Tests 2927 (the parser pattern with `p.i += 1` in binding and binding-free arms, an owning enum
+replaced, a list pushed to and a value moved out in binding-free arms, `match var` popping in a
+binding-free arm), 2928 (an owning enum's binding arm still freezes the list), 2929 (`match var` on a
+plain enum still locks), 2930 (copies keep the old value), 2931 (a copied binding is read-only, with
+its own message). Attack round: a plain struct bound out of a plain enum held in a struct field, the
+field replaced in the arm, the binding captured by a closure, a generic plain enum (`Opt[Int]`) in a
+`var` parameter changed at the matched index, the same generic enum over Str still freezing, `for
+var` elements replaced in the arm: found nothing.
+
+## Small syntax: slices with a bound left out (branch vu-syntax7)
+
+`s[..3]`, `s[2..]`, `xs[..n]`, `xs[i..]`, `p.items[1..]`, `ps[i].name[1..]` were parse errors. The
+parser fills the missing bound: an Int 0 for the start, and `base.len` for the end, with the base
+copied under new node ids (`fresh_copy`, c1_front.vu: the checker keys what it learns by node id). So
+`xs[i..]` is exactly `xs[i..xs.len]`, with every rule of a slice (views, freezing, bounds checks,
+`s = s[a..b]` reusing the buffer, `for x in xs[i..]`): the C of a program using them is identical,
+byte for byte, to the same program with the bounds written out (checked on a program with each kind:
+a Str loop trimming `s = s[1..]`, a splitting loop, a generic list, a struct field). Because the base
+is read twice, a slice to the end needs a base that reads the same both times with no effect: a name,
+or fields and elements (indexed by a name or a literal) of one; `f()[1..]` is an error saying to name
+the value first (evaluating it once would have needed a slice node of its own in every place that
+handles slices, for a form that's rare). `s[..]` is an error, and negative indexes stay out
+(`xs[-1]` is still bounds-checked: Python's meaning would hide bugs).
+
+Tests 2932 (Strs, lists, a field of an element, a comprehension, a loop, a copy; expected output from
+the same program in Python), 2933-2936 (`[..]`, a call's result, an open slice past the end panics,
+a view to the end freezes its list), selfhost r41_slice_all and t41_slice_open (a `]` on the next
+line). Attack round (trimming loops, a splitting loop, a generic `[T]`, a field assigned its own
+slice, empty Strs, `s[s.len..]`, VU_SPLIT=always): nothing found.
+
+These six features (branch vu-syntax7) together: the whole targeted suite passed (1,624 passed, 0
+failed, macOS, VU_TARGETED_JOBS=5), `tests/run_fmt.sh` passed (3,031: every file formats to itself and
+compiles to the same C), `tests/run_tools.py` passed (31), and `tests/run_selfhost.sh` gave the 4 new
+cases as recorded, with the two failures it gives on macOS before this branch too (r22_13_chain_20000,
+which Apple clang crashes on, and the seed check, which builds without build.sh's VU_MEMO=off). The
+new output tests also ran as debug builds and with VU_SPLIT=always. Not checked: the full gate,
+Linux (LeakSanitizer; `tests/run_modules.py` needs it, so 66_or_arms ran only through tests/try.sh),
+arm64.
+## Set[T] (branch vu-types7)
+
+`Set[T]` for Int, Byte, Bool and Str elements: `var seen: Set[Str] = {}`, set literals `{'a', 'e'}`
+(braces without `:`; `{}` stays the empty map or set, typed by where it goes), set comprehensions
+`{x for x in xs if c}`, `s.add(x)` (true when x was new), `s.remove(x)`, `x in s`, `s.len`,
+`for x in s` in insertion order, `a | b`, `a & b`, `a - b`, `a ^ b` (new sets: a's elements in a's
+order, then b's), `s |= t` and `s -= t` in place (`&=`, `^=` and a set combined with itself go
+through the new set), JSON as a list (an element listed twice in the input is kept once), consts,
+field defaults, generics (`fn f[T](s: Set[T])`, unified with the set's element type) and every
+container. Chosen over the proposal's `set(xs)`: a comprehension `{x for x in xs}` says the same
+without a new built-in name (functions named `set` exist in the repo: golint/tc.vu, ts/rc_vref.vu).
+
+How it's kept: the checker's type for `Set[K]` is the map type `{K: ~set}`, `~set` a value type that
+is a `bool` in C, always true (`is_set` in c2_types.vu). So a set is the map template (rt/map_ic.c,
+rt/map_sc.c) instantiated with a bool value, and inherits all of it: hashing and flood protection,
+the dense-key array for Int keys, insertion order, moves, borrows (no add/remove inside `for x in s`),
+read-only use in `par` loops, Str elements copied in or moved at a variable's last use, drops; the
+checker gives sets their own messages and refuses map forms (`s[x]`, `s[x] = v`, `.get`, `for k, v in
+s`, `+`, a map literal where a set is expected and the reverse). Its C type is distinct from
+`{K: Bool}` (`M3_StrSet`), so a program with both instantiates both. `x in {a, b}` is tested as `x in
+[a, b]` (scanned in place, no set built). The Str-key loop that fetches lookups and inserts ahead in
+stages (each_str_pf) takes `s.add(k)` as an insert, as it takes `m[k] = v`; the Int-key insert
+prefetch (ins_prefetch) doesn't yet know `.add`. Programs that use no set compile to the same C as
+before.
+
+Measured (instructions retired, M1 Max, release builds, two runs each; scratch benchmark of 200,000
+Str keys inserted, then 4,000,000 membership tests, which the loop runs in parallel): `Set[Str]` with
+`s.add(k)` and `k in s` 655.6 M / 657.0 M against `{Str: Bool}` with `m[k] = true` and `k in m`
+656.7 M / 656.8 M; inserts alone 117.5 M / 118.4 M against 118.3 M / 118.4 M (before `.add` joined
+each_str_pf the set's inserts took 7 M more, 124 M against 117 M). The membership loops compile to the
+same C up to the type's name. 2,000,000 random Int inserts and lookups: 477-488 M for the set against
+556-562 M for the map (the map's inserts are fetched ahead, which costs instructions; wall time 0.06 s
+both).
+
+Attack rounds (tests 2950-2968, 7 parser cases r41_set_* in tests/selfhost):
+1. Basics against Python's insertion-ordered dict model (2950), 20,000 random operations on Int sets
+   that go from the dense array to hashing and on Str sets, with every operator and in-place form
+   (2951), JSON both ways with errors and paths (2952), consts, defaults, var/own parameters, generics,
+   closures, optionals, lists and maps of sets, par loops reading one, Str elements moved and copied
+   (2953), and the misuses (2954-2967). Found nothing in the compiler (my own test mistakes: a set
+   used after `var s2 = v` moved it, which is the rule; a set literal straight inside a string's
+   `{...}` is a literal brace, now in SPEC).
+2. `a |= a`, `a -= a`, `a &= a`, temporaries from calls as operands and loop iterables, Str elements
+   from fields, slices, list elements and concatenations, a generic struct holding a `Set[T]`,
+   channels of sets, `{}` as an argument, Int extremes, Byte 255, sets of map keys, nested
+   comprehensions, a program's own `type Set:` and generic `type Set[T]` (they take the name),
+   `VU_SPLIT=always`, `--release`, `vu fmt` (unchanged, idempotent) and `vu def`. Nothing found.
+
+Each output test passed tests/try.sh (ASan, UBSan clean, the C audited with the gate's warnings).
+Not checked: LeakSanitizer (macOS has none; every set allocation is owned as a map's is: operands
+are borrowed, temporaries dropped by bw_end, JSON and computed Str elements taken with vu_mtake),
+Linux and arm64, the full gate.
+
+## Structural == and != (branch vu-types7)
+
+`a == b` and `a != b` on lists, maps, sets, optionals, structs, tuples and enums with payloads, at any
+depth, were errors ("can't compare", "compare them with match instead"); now they compare what the
+values hold: lists element by element (lengths first), maps and sets as Python's dicts and sets (the
+same keys, each with an equal value, in any order), optionals nil-aware, structs and tuples field by
+field, enums by variant then fields. `x in xs` on a list of such values uses the same test. Floats
+compare as Float `==` does (a NaN anywhere makes two values unequal; Python's dataclass `==` would
+say true for the same NaN object, by identity, which Vu has no notion of). Both sides must have one
+type; `Int? == Int` stays an error (tests/targeted/369 as before), and an empty literal takes the
+other side's type (`xs == []`, `[] == xs`). Two older tests pinned the refusals and now pin the new
+meaning: tests/targeted/134 compares two maps in different orders (equal) and a changed one, and 585
+refuses `in` only on structs that can't be compared (a function field).
+
+A type's own equality: `fn ==(a: T, b: T) -> Bool` (the operator functions' rules: borrowed
+parameters, can't fail), used wherever a T is compared (directly, as a field, an element, a map
+value, by `in`), with `!=` its opposite. Before, `==` couldn't be defined at all; the user's wins
+over the field-by-field test everywhere. `vu fmt` writes `fn ==(` without a space, as `fn +(`.
+
+How: each type compared gets one C function, `vu_eq_T(const T *a, const T *b)`, registered when a
+comparison needs it (`eq_expr` in c3b_calls.vu) and written with the JSON code (`eq_code`), its
+prototype first, so a recursive type's function calls itself instead of being generated without end.
+Numbers and Bool compare in place, Str with `vu_str_eq`, plain enums by tag (as before), a type with
+`fn ==` through that function. Operands are borrowed (`bw_begin`), never moved; a temporary operand
+(a call's result) is dropped after. What can't be compared is refused with the path to it: `can't
+compare Box values with '!=': Box.b.on is a function value (fn(Int) -> Int), which can't be
+compared; compare the parts you mean, or give Box its own fn ==(a: Box, b: Box) -> Bool` (functions,
+channels, interface values, capabilities, connections, Shared values; "holds" for one inside a list,
+map or optional). The struct-of-arrays rewrite already kept `[P]` unsplit under `==` on the lists;
+`ps[i] == qs[j]` on split lists works too (tested with --release).
+
+Measured (instructions retired, M1 Max, release): two lists of 1,000,000 structs (two Floats, an Int,
+a Str) compared 20 times, an element changed between rounds: `ps == qs` 1,267.2 M / 1,269.8 M,
+the same loop written by hand (`a[i].x != b[i].x or ...`) 1,266.6 M / 1,267.1 M. A 300,000-node linked
+list compares in a loop (the C compiler turns the generated function's tail call into one); a
+left-leaning tree 12,000,000 deep stops with `panic: stack overflow (recursion too deep)`, as deep Vu
+recursion does.
+
+Attack rounds (tests 2970-2980):
+1. 160 random nested values (struct with a list of optionals, a map of lists, a set, an enum with
+   payloads, a recursive optional link; Floats from 0.0, -0.0, 1.5, NaN), every pair compared against
+   Python's dataclasses (2970); each kind and `fn ==` (2971, 2972); the refusals (2973-2979). Found:
+   an `Int? == 3` would have been accepted (the right side typed by the left, so 3 became `Int?`),
+   changing what tests/targeted/369 pins; both sides' types must now match. `[] == xs` failed in the
+   probe of the empty literal ("can't tell the type of an empty list"); empty literals now take the
+   other side's type. The messages for a list of closures read "[fn(Int) -> Int] is a function
+   value"; now "holds".
+2. Recursive enums (boxed variants), maps with struct values in another order, Byte-key and Str-value
+   maps, optional plain enums and structs kept in place, list elements, `in` on enums, generic
+   structs, `fn ==` in generic functions and on fields, a list of structs split into field lists
+   (`VU_SOA=full`). Nothing found.
+
+Each output test passed tests/try.sh (ASan, UBSan clean, the C audited). Not checked: LeakSanitizer
+(macOS), Linux, arm64, the full gate. Analyses that look at `==` as a pure operator (pure calls in
+loops) treat a user's `fn ==` as they already treat a user's `+`: as the operator, not as a call.
+
+## copy(x): a deep copy (branch vu-types7)
+
+`copy(x)` copies any value all the way down (Python's `copy.deepcopy`): lists, maps, sets,
+optionals, structs, tuples and enums with payloads, at any depth, recursive types included. Before,
+programs wrote a `copy_*` function per type (knip's plugins.vu, std/json.vu's `copy`, the whatwg
+fetch code). `x` is only read (borrowed, never moved or frozen), so `xs.push(copy(xs[0]))`,
+`d.kids.push(copy(d))` and `d.tags = copy(d.tags)` work. What can't be copied is refused with the
+path to it, the same test `==` uses but without a type's own `fn ==` counting: `can't copy H values:
+H.f is a function value (fn(Int) -> Int), which can't be copied; copy the parts you mean`, and
+`can't copy a channel (Chan[Int])` for one at the top. `copy` stays an ordinary name: a function of
+the program's own named `copy` (generic or not, called as `copy(d)` or `d.copy()`) is called instead,
+and so is a module's within that module (std json keeps calling its `copy`, while the main file
+gets the built-in); a local named `copy` is a variable, as before.
+
+How: `b_copy` in c3b_calls.vu. Plain values (numbers, plain-data structs and enums) are the value;
+a call's result or any other value made in the expression is already nobody else's and is used as
+it is; otherwise each type copied gets one C function `vu_cp_T(const T *a)` (`cp_code`, written
+after `eq_code` with prototypes first, so a recursive type's function calls itself). Lists of plain
+values copy with one memcpy (`vu_sub`), Str-key maps of plain values with `vu_mcopy` (entries,
+hashes and index as they are), other maps entry by entry in their order (removed entries left out),
+optionals and boxed enum variants into new boxes, Str with `vu_str_copy` (a literal's bytes shared).
+
+Measured (instructions retired, release): 2,000 structs of a Str and a `[Int]` copied 200 times,
+`copy(rs)` 91.7 M / 89.6 M, the loop written by hand (new list, each Str `+ ""`, each `[Int]`
+pushed) 105.4 M / 107.1 M. A 3,000,000-node linked list copies; 30,000,000 stops with `panic: stack
+overflow (recursion too deep)` (the copy isn't a tail call, unlike `==`).
+
+Attack rounds (tests 2981-2994):
+1. Each kind against Python's deepcopy (2981, 2982): 1,000 plain structs, maps and Int-key maps with
+   removed entries, a Str-key map given back a removed key, sets, enums with plain, owned and
+   plain-struct variants, `[Bool]` and `[struct]` fields, a view, copies in a comprehension; places
+   (2983): a field, a map element, a `[Bool]` list kept as bits, a loop variable, a tuple, generic
+   functions, std json with its own `copy`. Each in plain, `--release`, `VU_SOA=full` and
+   `VU_SPLIT=always` builds, the same output. Nothing found.
+2. Deep uses (2984): a 300,000-node list (3,000,000 by hand), a copy through a `var` parameter,
+   `xs = copy(xs)`, `m[a] = copy(m[b])`, copies of empty lists and maps, a tuple holding a set; user
+   and generic `copy` functions (2986, 2987); the refusals (2988-2990, 2992, 2993). Found (in
+   Set[T], not copy): a tuple or generic type holding a set was named by its C name in messages
+   (`2tuple__G9_M3_StrSet5_L_Int`); `demangle` now reads a set's name, `(Set[Str], [Int])` (2994).
+3. A copy put into what it came from (2985): `xs.push(copy(xs[0]))`, `d.kids.push(copy(d))`,
+   `d.tags = copy(d.tags)`, `s = s | copy(s)`, `s |= copy(s)`; `copy` in a generic function used
+   with a function type (2991, refused at the instance); the cost against the hand-written loop.
+   Nothing found.
+
+Each output test passed tests/try.sh (ASan, UBSan clean, the C audited). Not checked: LeakSanitizer
+(macOS), Linux, arm64, ThreadSanitizer (copies in tasks), the full gate.

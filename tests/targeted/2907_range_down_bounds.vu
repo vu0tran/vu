@@ -1,0 +1,10 @@
+# attack: a down loop nested in a loop the compiler versions keeps its index checks (its counter is in (b, a])
+# expect: panic index 5 out of bounds
+fn main():
+  let xs = [1, 2, 3, 4, 5]
+  var s = 0
+  for k in 0..4:
+    s += xs[k]
+    for i in k + 2..k - 2 by -1:
+      if i >= 0: s += xs[i]
+  print("{s}")

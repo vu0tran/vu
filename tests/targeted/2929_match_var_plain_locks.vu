@@ -1,0 +1,14 @@
+# attack: match var on a plain enum: a binding arm still locks the owner
+# expect: reject 'ts' can't be modified while
+type Tok:
+  Num(v: Int)
+  End
+
+fn main():
+  var ts = [Num(1), End]
+  match var ts[0]:
+    Num(v):
+      ts.push(End)
+      v += 1
+    End: print("e")
+  print("{ts.len}")

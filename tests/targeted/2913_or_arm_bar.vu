@@ -1,0 +1,15 @@
+# attack: '|' between patterns
+# expect: reject write several values of an arm with commas
+type Tok:
+  Num(v: Int)
+  Neg(v: Int)
+  Word(v: Str)
+  End
+
+fn f(t: Tok) -> Int:
+  match t:
+    End | Num(_): return 1
+    _: return 0
+
+fn main():
+  print("{f(End)}")

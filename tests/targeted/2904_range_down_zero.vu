@@ -1,0 +1,7 @@
+# attack: a runtime step written with a minus that is 0 must panic, not loop forever
+# expect: panic loop step must be negative, got 0
+fn main():
+  var n = 0
+  for i in 10..0 by -arg(1, 0):
+    n += 1
+  print("{n}")

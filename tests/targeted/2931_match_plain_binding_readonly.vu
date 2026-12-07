@@ -1,0 +1,11 @@
+# attack: a copied binding is still read-only
+# expect: reject 'v' is a read-only binding
+type Tok:
+  Num(v: Int)
+  End
+
+fn main():
+  var t = Num(1)
+  match t:
+    Num(v): v += 1
+    End: print("e")

@@ -1,7 +1,10 @@
-# attack: 'in' on a list of structs (no == for them) points to a loop
+# attack: 'in' on a list of structs that can't be compared (a function field) points to a loop
 # expect: reject write a loop
 type P:
   x: Int
+  f: fn(Int) -> Int
+fn inc(x: Int) -> Int:
+  return x + 1
 fn main():
-  let ps = [P(1)]
-  print("{P(1) in ps}")
+  let ps = [P(1, inc)]
+  print("{P(1, inc) in ps}")

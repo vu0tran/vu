@@ -1,0 +1,6 @@
+# attack: not in chained with another comparison
+# expect: reject comparisons can't be chained
+fn main():
+  let xs = [1, 2]
+  let b = 1 not in xs == true
+  print("{b}")

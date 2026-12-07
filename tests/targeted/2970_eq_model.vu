@@ -1,0 +1,85 @@
+# attack: == on random nested values (structs, enums with payloads, lists of optionals, maps of lists, sets, a recursive optional link, Floats with NaN and -0.0) against Python's == on the same dataclasses, every pair of 160 values
+# expect: output 12476 244 883073 676
+type Pt:
+  x: Float
+  tag: Str
+
+type Sh:
+  Empty
+  Circle(r: Float)
+  Poly(pts: [Pt])
+
+type Rec:
+  id: Int
+  vals: [Int?]
+  m: {Str: [Int]}
+  s: Set[Int]
+  sh: Sh
+  nxt: Rec?
+
+type Rng:
+  x: Int
+
+fn next(var r: Rng, n: Int) -> Int:
+  r.x = (r.x * 1103515245 + 12345) % 2147483648
+  return (r.x / 65536) % n
+
+fn flt(var r: Rng) -> Float:
+  let k = next(&r, 4)
+  if k == 0: return 0.0
+  if k == 1: return -0.0
+  if k == 2: return 1.5
+  if next(&r, 3) == 0: return 0.0 / 0.0
+  return 2.5
+
+fn pt(var r: Rng) -> Pt:
+  let x = flt(&r)
+  let t = "a" if next(&r, 2) == 0 else "b"
+  return Pt(x, t)
+
+fn sh(var r: Rng) -> Sh:
+  let k = next(&r, 3)
+  if k == 0: return Empty
+  if k == 1: return Circle(flt(&r))
+  var ps: [Pt] = []
+  for i in 0..next(&r, 2): ps.push(pt(&r))
+  return Poly(ps)
+
+fn rec(var r: Rng, depth: Int) -> Rec:
+  let id = next(&r, 2)
+  var vals: [Int?] = []
+  for i in 0..next(&r, 2):
+    if next(&r, 2) == 0: vals.push(nil)
+    else: vals.push(next(&r, 2))
+  var m: {Str: [Int]} = {}
+  for i in 0..next(&r, 2):
+    let k = "k{next(&r, 2)}"
+    var xs: [Int] = []
+    for j in 0..next(&r, 2): xs.push(next(&r, 2))
+    m[k] = xs
+  var s: Set[Int] = {}
+  for i in 0..next(&r, 3): s.add(next(&r, 3))
+  let h = sh(&r)
+  var nx: Rec? = nil
+  if depth > 0 and next(&r, 3) == 0: nx = rec(&r, depth - 1)
+  return Rec(id, vals, m, s, h, nx)
+
+fn main():
+  var all: [Rec] = []
+  for i in 0..160:
+    var ri = Rng(1000 + (i % 40) * 7919)
+    all.push(rec(&ri, 2))
+  var eq = 0
+  var ne = 0
+  var h = 0
+  for i in 0..all.len:
+    for j in i + 1..all.len:
+      if all[i] == all[j]:
+        eq += 1
+        h = (h * 31 + i * 7 + j) % 1000003
+      if all[i] != all[j]: ne += 1
+  var shs = 0
+  for i in 0..all.len:
+    for j in i + 1..all.len:
+      if all[i].sh == all[j].sh and all[i].s == all[j].s: shs += 1
+  print("{ne} {eq} {h} {shs}")

@@ -1,0 +1,56 @@
+# attack: counting down with by -m (literal and runtime m, .. and ..=, Int's ends), against Python's range
+# expect: output 10:10:1 11:10:0 3:9:3 0:0:0 3:5:1 1:5:5 0:0:0 5:9:1 4:9:0 5:9:1 4:9223372036854775807:9223372036854775798 11:-9223372036854775798:-9223372036854775808 4:9223372036854775807:-4611686018427387905 2:9223372036854775807:0 1:-9223372036854775808:-9223372036854775808 3:2:0 6:5:0 3:0:-2 | 55 30 2,1,0 x
+fn step(v: Int) -> Int:
+  return v + arg(5, 0)
+
+fn show(var out: Str, a: Int, b: Int, m: Int, incl: Bool):
+  var n = 0
+  var first = 0
+  var last = 0
+  if incl:
+    for i in a..=b by -step(m):
+      if n == 0: first = i
+      last = i
+      n += 1
+  else:
+    for i in a..b by -step(m):
+      if n == 0: first = i
+      last = i
+      n += 1
+  out += "{n}:{first}:{last} "
+
+fn main():
+  let mx = 9223372036854775807
+  let mn = -9223372036854775807 - 1
+  var out = ""
+  show(&out, 10, 0, 1, false)
+  show(&out, 10, 0, 1, true)
+  show(&out, 9, 0, 3, false)
+  show(&out, 0, 0, 1, false)
+  show(&out, 5, 0, 2, true)
+  show(&out, 5, 0, 7, true)
+  show(&out, 0, 5, 1, true)
+  show(&out, 9, -1, 2, false)
+  show(&out, 9, 0, 3, true)
+  show(&out, 9, 0, 2, true)
+  show(&out, mx, mx - 10, 3, false)
+  show(&out, mn + 10, mn, 1, true)
+  show(&out, mx, mn, 4611686018427387904, false)
+  show(&out, mx, -1, mx, true)
+  show(&out, mn, mn, 5, true)
+  show(&out, 2, -1, 1, false)
+  show(&out, 5, 0, 1, true)
+  show(&out, 0, -3, 1, false)
+  # literal steps, in a comprehension, with break and continue, nested
+  var s = 0
+  for i in 10..0 by -1: s += i
+  var t = 0
+  for i in 10..=0 by -2: t += i
+  let xs = [i for i in 2..=0 by -1]
+  var hit = ""
+  for i in 20..0 by -1:
+    if i % 2 == 0: continue
+    if i < 15: break
+    for j in i..i - 1 by -1: hit = "x"
+  out += "| {s} {t} {xs[0]},{xs[1]},{xs[2]} {hit}"
+  print(out)

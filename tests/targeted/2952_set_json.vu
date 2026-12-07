@@ -1,0 +1,26 @@
+# attack: a set is a JSON list in its order, read back from a list with duplicates kept once; Set fields, optionals, a bad element and an object instead of a list fail with a path
+# expect: output ["b","a","c"] [3,1,2] {"id":1,"tags":["x","y"],"more":null} 2 true [true,false] [7,8] tags[1]: expected a string at byte 20|expected a list at byte 0
+type Rec:
+  id: Int
+  tags: Set[Str]
+  more: Set[Byte]?
+
+fn main():
+  var s: Set[Str] = {"b", "a"}
+  s.add("c")
+  s.add("a")
+  var r = to_json(s) + " " + to_json({3, 1, 2, 1})
+  let rec = Rec(1, {"x", "y"}, nil)
+  r += " " + to_json(rec)
+  let back = from_json("[\"q\",\"w\",\"q\"]", Set[Str]) else {}
+  r += " {back.len} {"w" in back}"
+  r += " " + to_json({true, false, true})
+  let rb = from_json(r#"{"id":2,"tags":[],"more":[7,8,7]}"#, Rec) else Rec(0, {}, nil)
+  if m = rb.more: r += " " + to_json(m)
+  match from_json(r#"{"id":2,"tags":["a",3]}"#, Rec):
+    ok(v): r += " ok {v.id}"
+    err(e): r += " " + e
+  match from_json(r#"{"a":1}"#, Set[Int]):
+    ok(v): r += " ok {v.len}"
+    err(e): r += "|" + e
+  print(r)

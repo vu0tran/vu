@@ -274,6 +274,10 @@ type G:
   extern_where: {Str: Str} = {} # extern function -> its C name and line, as the par-loop check reports them
   fn_err: {Str: Str} = {} # function -> the enum it fails with (throws E); others fail with messages
   err_enums: [Str] = []
+  eq_types: [Str] = []  # types that == compares field by field (vu_eq_T), and copy() copies (vu_copy_T)
+  eq_set: {Str: Bool} = {}
+  cp_types: [Str] = []
+  cp_set: {Str: Bool} = {}
   jtypes: [Str] = []    # types that to_json / from_json need code for
   jset: {Str: Bool} = {}
   # fields the program reads (Type.field, recorded as reads are generated, and every field of a type
@@ -478,8 +482,14 @@ fn is_integer(t: Str) -> Bool:
 fn is_map_key(t: Str) -> Bool:
   return t == "Int" or t == "Byte" or t == "Bool" or t == "Str"
 
+# A set, Set[K], is kept as a map from K to the value type "~set" (a bool in C that's always true):
+# "{K: ~set}". So it moves, borrows, frees and hashes as a map does, and only the checker tells it apart.
+fn is_set(t: Str) -> Bool:
+  return t.len > 7 and t[0] == '{' and t.endswith(": ~set}}")
+
 fn tkind(g: G, t: Str) -> Str:
   if t == "Int": return "int"
+  if t == "~set": return "bool"
   if t == "Float": return "float"
   if t == "Bool": return "bool"
   if t == "Byte": return "byte"
@@ -630,6 +640,7 @@ fn tn(t: Str) -> Str:
     var es: [Str] = []
     for x in split_targs(t[find_byte(t, '[', 0) + 1..t.len - 1]): es.push(tn(x))
     return "(" + join(es, ", ") + ")"
+  if is_set(t): return "Set[" + tn(map_key(t)) + "]"
   if t[0] == '{':
     let s = map_split(t)
     return "{{" + tn(t[1..s]) + ": " + tn(t[s + 2..t.len - 1]) + "}}"
@@ -639,7 +650,7 @@ fn cf(name: Str) -> Str:
   return "f_" + name
 
 fn is_copy(g: G, t: Str) -> Bool:
-  if is_scalar(t) or t == "~nil": return true
+  if is_scalar(t) or t == "~nil" or t == "~set": return true
   let k = tkind(g, t)
   if k == "cap" or k == "lfn": return true
   if k == "enum": return g.enums[t].copy
@@ -683,6 +694,7 @@ fn mg(g: G, t: Str) -> Str:
   if t.len > 0 and t[0] == '^': return "W_" + mg(g, t[1..t.len])   # an own parameter of a function type
   if t.len > 0 and t[0] == '&': return "V_" + mg(g, t[1..t.len])   # a var parameter of a function type
   let k = tkind(g, t)
+  if t == "~set": return "Set"
   if k == "int" or k == "float" or k == "bool" or k == "byte" or k == "str": return t
   if k == "cap": return "Cap"
   if k == "ext": return "X_" + t
@@ -808,6 +820,13 @@ fn resolve(var g: G, t: Str, line: Int) -> Str:
   if k == "gapp":
     let br = find_byte(t, '[', 0)
     let n = t[0..br]
+    if n == "Set" and not (n in g.gtype_nodes) and not (n in g.giface_nodes):
+      # Set[K]: kept as {K: ~set} (is_set)
+      let sparts = split_targs(t[br + 1..t.len - 1])
+      if sparts.len != 1: err(g, line, "a Set has one type argument, its elements' type: Set[Str]")
+      let skey = resolve(&g, sparts[0], line)
+      if not is_map_key(skey): err(g, line, "a Set's elements can be Int, Byte, Bool or Str, not " + tn(skey))
+      return reg(&g, "{{" + skey + ": ~set}}")
     if n in g.giface_nodes:
       var iargs: [Str] = []
       for part in split_targs(t[br + 1..t.len - 1]): iargs.push(resolve(&g, part, line))
@@ -882,7 +901,9 @@ fn resolve(var g: G, t: Str, line: Int) -> Str:
   if k == "map":
     let key = resolve(&g, map_key(t), line)
     let val = resolve(&g, map_val(t), line)
-    if not is_map_key(key): err(g, line, "map keys can be Int, Byte, Bool or Str, not " + tn(key))
+    if not is_map_key(key):
+      if val == "~set": err(g, line, "a Set's elements can be Int, Byte, Bool or Str, not " + tn(key))
+      err(g, line, "map keys can be Int, Byte, Bool or Str, not " + tn(key))
     return reg(&g, "{{" + key + ": " + val + "}}")
   if k == "opt":
     let inner = resolve(&g, inner_of(t), line)
@@ -1211,6 +1232,9 @@ fn collect_op(var g: G, it: Node, params: [Param], ret: Str):
   var word = rest[0..find_byte(rest, '_', 0)]
   let sym = op_sym(word)
   if params.len == 1 and word == "sub": word = "neg"
+  if word == "eq" and (params.len != 2 or params[0].ty != params[1].ty or ret != "Bool"):
+    err(g, it.line, "fn == compares two values of one type and gives a Bool: fn ==(a: T, b: T) -> Bool (and != is its opposite)")
+    return
   if params.len < 1 or params.len > 2 or (params.len == 1 and word != "neg"):
     var also = ""
     if word == "sub": also = ", or one for negation (fn -(a: V))"
@@ -1768,6 +1792,8 @@ fn unify(g: G, syn: Str, actual: Str, tps: [Str], var b: {Str: Str}):
     if ak == "shared": unify(g, syn[7..syn.len - 1], inner_of(actual), tps, &b)
   elif syn.len > 0 and syn[0] == '[':
     if ak == "list": unify(g, syn[1..syn.len - 1], inner_of(actual), tps, &b)
+  elif syn.startswith("Set[") and is_set(actual):
+    unify(g, syn[4..syn.len - 1], map_key(actual), tps, &b)
   elif syn.len > 0 and syn[0] == '{':
     if ak == "map":
       unify(g, map_key(syn), map_key(actual), tps, &b)
@@ -1879,6 +1905,7 @@ fn field_type(g: G, bt: Str, name: Str, line: Int) -> Str:
   if k == "shared":
     if name == "value" or name == "unique": return inner_of(bt)
     err(g, line, "a Shared value has .value (what it holds, read-only), .unique (the same, writable while it's the only handle) and .share() (another handle to it), not ." + name)
+  if is_set(bt): err(g, line, "sets have .len, .add(x) and .remove(x), not ." + name)
   if k == "map": err(g, line, "maps have .len, .get(key, default) and .remove(key), not ." + name)
   if k == "memo": err(g, line, "a Memo has .get(key, compute), .share() and .len(), not ." + name)
   if k == "smap": err(g, line, "a SharedMap has .get(key, default), .add(key, value), .len() and .share(), not ." + name)
@@ -2201,6 +2228,7 @@ fn write_check(var g: G, p: Place, line: Int, whole_ok: Bool):
     elif kind == "ref": err(g, line, "'" + name + "' is a read-only binding; write 'var " + name + "' in the for/if to modify it")
     elif kind == "view": err(g, line, "'" + name + "' is a read-only view into another value (a `let` of a field or element); modify that value directly once this block ends")
     elif kind == "loop": err(g, line, "loop counter '" + name + "' can't be modified")
+    elif kind == "bind": err(g, line, "'" + name + "' is a read-only binding (a copy: the enum holds plain data); write 'match var' to modify the matched value through it")
     elif kind == "capture": err(g, line, "'" + name + "' is captured by this closure, which can only read it; to change state, return the new value, or pass it to a function with a 'var' parameter")
     elif kind == "const": err(g, line, "'" + name + "' is a const, which can't be changed (every function, on any thread, may be reading it); build a new value from it instead")
     else: err(g, line, "'" + name + "' can't be modified; declare it with 'var' instead of 'let'")
