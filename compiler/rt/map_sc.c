@@ -339,7 +339,7 @@ static inline __attribute__((always_inline)) uint64_t vu_mhashc_@@M@@(const @@M@
     return c->h;
 }
 /* (the lookups through a hash cache are inlined, probe and all, wherever they're called: the
-   compiler checking itself 1.2% fewer instructions, vgolint 0.6%, vlint 0.4%, for 9%, 2.6% and 2%
+   compiler checking itself 1.2% fewer instructions, vgolint 0.6%, vlint 0.1-0.4%, for 9%, 2.6%, 2%
    bigger binaries; inlining only an empty map's case and the cache's entry kept a fifth of that,
    CHANGELOG.md) */
 #ifndef VU_MAI

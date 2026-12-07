@@ -10207,3 +10207,75 @@ Attack rounds (tests 2981-2994):
 
 Each output test passed tests/try.sh (ASan, UBSan clean, the C audited). Not checked: LeakSanitizer
 (macOS), Linux, arm64, ThreadSanitizer (copies in tasks), the full gate.
+
+## Maps: dense buckets of values, lookups inlined (branch vu-maps)
+
+Where the time goes first (vgolint, the Go linter, one worker: 10.70 G instructions; a profile with
+the map functions kept out of line, and counters in its C): about 11% of the time in map code, a
+third of it in `{Str: Int}` scopes looked up through a hash cache, the rest in Int-key maps keyed by
+AST node ids. Those keys are 8 to 30 apart on average and come in no order (more than half of the
+lookups are in maps where over half the inserts come before a larger key), so 20 M of the 25 M Int-key
+lookups went to the hash table (about 27 instructions each, against 7 in a dense map). Growing maps
+(rehashing, turning dense) was under 0.3%: sizing maps ahead by allocation site wouldn't pay here.
+
+What changed (rt/map_ic.c, map_io.c, map_sc.c, map_so.c):
+- A dense `{Int: V}` map's buckets hold only the value: the key is the bucket's number plus `dbase`,
+  as in the values-only layout, so a bucket takes the bytes of a value (half for `{Int: Int}`, a
+  sixteenth for `{Int: Bool}` and `Set[Int]`). Turning a values-only map into the ordered dense one
+  now only builds the order list.
+- How sparse a dense map may be is a byte budget: as many value buckets as fill the bytes of 2
+  buckets of a key and a value, and 4 at least (`vu_dsp`): 4 for `{Int: Int}` and bigger values (as
+  before, at half the memory or less), 26 for `{Int: Bool}` and sets. A budget of 4 (8 for
+  `{Int: Int}`) was 0.15% fewer instructions on vgolint but 0.3% more, and 3% more memory, on the
+  compiler checking itself; 2 is fewer on both. A key put back in a dense map with more buckets than
+  6 times the most keys it held turns the map hashed, instead of adding `idx` (4 bytes a bucket).
+- The Int-key lookups and inserts (`vu_mfindv`, `vu_mgetor`, `vu_mget`, `vu_mhas`, `vu_mset`,
+  `vu_mput`, `vu_mslot`) are always inlined: a dense map's costs no call, a hashed map's one call
+  instead of two (vgolint 0.9% fewer instructions, 1.8% bigger binary).
+- The Str-key lookups through a hash cache (`vu_mgetorc`, `vu_mhasc`, `vu_mgetc`, `vu_mfindvc`) are
+  always inlined, probe and all: the compiler checking itself 1.2% fewer instructions, vgolint 0.6%,
+  vlint 0.1-0.4% (two runs), for binaries 9%, 2.6% and 2% bigger. Inlining only an empty map's case and the cached
+  entry, with a call for the rest, kept about a fifth of that.
+
+Measured (instructions retired, Apple M1 Max, median of 5 alternated runs, the same sources built by
+the compiler before and after, outputs identical):
+
+| program | before | after | |
+|---|---|---|---|
+| vgolint, one worker (RSS) | 10.686 G (450 MB) | 10.501 G (445 MB) | -1.7% |
+| compiler checking itself (RSS) | 1.984 G (291 MB) | 1.954 G (288 MB) | -1.5% |
+| compiler building itself | 2.346 G | 2.319 G | -1.2% |
+| vlint | 2.128 G | 2.126 G | -0.1% |
+| vjq tests (7 runs each) | 1.87809 G | 1.87816 G | 0 |
+| vjq on 40,000 objects | 3.829 G | 3.831 G | 0 |
+| the six examples, json, render | | | binaries unchanged |
+
+(vgolint's RSS varied 446-461 MB between runs of the same binary.) Binaries: the compiler 8.21 to
+9.01 MB (+9.7%), vgolint 6.37 to 6.66 MB (+4.5%), vlint 19.3 to 20.0 MB (+3.6%); vgolint's C took
+about as long to compile (68-71 s user either way).
+
+Tried and left out: the key's own bucket checked before the group probe in a hashed Int-key map (54% of
+vgolint's hashed lookups find their key there): vgolint 0.2-0.3% fewer, but a loop of lookups that
+mostly miss 8% more (3 more instructions a miss). `VU_DMIN` 2 or 4 (small maps dense sooner): vgolint
+1.4% and 0.3% more. One-key `VU_DSPARSE` for every map at 16 or 32: 1.2% and 1.8% fewer on vgolint, at
+7% and 9% more memory.
+
+Not maps, seen on the way: a release build of a program over 6,000 lines of C is split into parts
+compiled apart (`split_build`), which costs vgolint 4.4% more instructions than one C file (11.16 G
+against 10.70 G; `VU_SPLIT=off`): the parts can't inline each other's functions.
+
+Attack rounds (tests 2995-2997, tests/memory/int_map_spread.vu):
+1. Random sets, removes, gets and `in` against Python dict models: `{Int: Int}` with keys 1 to 50
+   apart from 0, 5, -300 and 1,000,000, some given a key 2^40 away (2995); `{Int: Bool}` and
+   `Set[Int]` 1 to 100 apart, with the set operators (2996); `{Int: Str}` and `{Int: [Int]}`
+   overwritten, removed and moved out of the buckets when the map turns hashed (2997). Counters in
+   their C showed every layout reached (hashed, dense, hashed for good after dense). Nothing found.
+2. The map, dense, set, JSON, `==`, `copy`, hash-cache and memo targeted tests (214), and the whole
+   targeted suite. Nothing found.
+3. Memory: 1,000,000 `{Int: Bool}` keys 20 apart (dense: about 25 MB, a table about 38 MB), 1,000 of
+   them removed and put back (hashed, not 80 MB of `idx`), then `{Int: Int}` 3 apart. On macOS the
+   test reads no RSS (it passes without measuring); its peak there was 128 MB before, 131 MB after.
+   Not checked on Linux.
+
+Each new output test passed tests/try.sh (ASan, UBSan clean, the C audited), and built with gcc 14.
+Not checked: LeakSanitizer (macOS), Linux, arm64, the full gate.
