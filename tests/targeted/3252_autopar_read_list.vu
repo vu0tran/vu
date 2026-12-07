@@ -1,0 +1,43 @@
+# attack: a loop the compiler puts on threads reads a var list at another index (small[r]) beside small[c]: only lists it changes are split
+# expect: output 1045
+fn heavy(s: Str) -> Int:
+  var n = 0
+  for ln in s.split("\n"):
+    if ln.startswith("a"): n += 1
+  return n
+
+fn work(texts: [Str], pid: [Int], lim: Int) -> Int:
+  let nc = texts.len
+  var refs: [[Int]] = []
+  var small = [false] * nc
+  var shared = [false] * nc
+  var stamp = 1
+  for c in 0..nc:
+    stamp += 1
+    refs.push([c, (c * 7) % nc])
+    small[c] = c % 3 == 0 and heavy(texts[c]) < 5
+    shared[c] = c % 5 == 0
+  for c in 0..nc:
+    for r in refs[c]:
+      if r != c and (pid[r] != pid[c] or small[c]): shared[r] = true
+  var leaf = [false] * nc
+  var fit = [false] * nc
+  for c in 0..nc:
+    if small[c] and lim > 0 and heavy(texts[c]) <= lim and texts[c].count("a") == 2:
+      fit[c] = true
+      leaf[c] = true
+      for r in refs[c]:
+        if r != c and small[r]: leaf[c] = false
+  var k = 0
+  for c in 0..nc:
+    if leaf[c] and fit[c] and not shared[c]: k += 1
+  return k + stamp
+
+fn main():
+  let n = arg(1, 1000)
+  var texts: [Str] = []
+  var pid: [Int] = []
+  for c in 0..n:
+    texts.push("a\nb\na{c}")
+    pid.push(c % 4)
+  print("{work(texts, pid, 3)}")

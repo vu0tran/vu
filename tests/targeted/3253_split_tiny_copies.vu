@@ -1,0 +1,55 @@
+# attack: small functions always inlined into the parts that copy them (split builds): accessors, chains, recursion, mutual recursion, a function value, and an index panic inside one (same message and line)
+# expect: panic index 50 out of bounds for a list of length 50
+type T:
+  k: [Int]
+  a: [Int]
+  L: [Int]
+
+fn kind(t: T, n: Int) -> Int:
+  return t.k[n]
+
+fn first(t: T, n: Int) -> Int:
+  return t.L[t.a[n]]
+
+fn both(t: T, n: Int) -> Int:
+  return kind(t, n) + first(t, n)
+
+fn depth(n: Int) -> Int:
+  if n <= 0: return 0
+  return 1 + depth(n - 1)
+
+fn ev(n: Int) -> Bool:
+  if n == 0: return true
+  return od(n - 1)
+
+fn od(n: Int) -> Bool:
+  if n == 0: return false
+  return ev(n - 1)
+
+fn push_kids(t: T, n: Int, var st: [Int]):
+  var i = t.a[n]
+  while i >= 0:
+    st.push(t.L[i])
+    i -= 1
+
+fn apply(f: fn(Int) -> Int, x: Int) -> Int:
+  return f(x)
+
+fn twice(x: Int) -> Int:
+  return x * 2
+
+fn main():
+  var t = T([], [], [])
+  for i in 0..50:
+    t.k.push(i * 3)
+    t.a.push(i % 7)
+    t.L.push(100 + i)
+  var s = 0
+  for n in 0..50: s += both(t, n)
+  var st: [Int] = []
+  for n in 0..50: push_kids(t, n, &st)
+  var e = 0
+  for n in 0..20:
+    if ev(n): e += 1
+  print("{s} {st.len} {depth(30)} {e} {apply(twice, 21)}")
+  print("{kind(t, 50 + depth(3) - 3)}")

@@ -5054,6 +5054,7 @@ fn split_parts(rest: Str, size: Int) -> [Str]:
 #     a function's generated parameter names no longer changes the header and every part with it.
 # (No copies in a quick build, -O0, which inlines nothing.) Returns the header, then each part's C.
 const SPLIT_COPY_LINES = 80
+const SPLIT_AI_LINES = 30
 
 # The function a piece of C defines or declares: the first name followed by '(' on its first line.
 fn sp_name(f: Str) -> Str:
@@ -5146,7 +5147,15 @@ fn sp_copyable(f: Str, lines: Int) -> Bool:
     s = f.find("static ", s + 7)
   return true
 
-fn split_link(head: Str, glue: Str, parts: [[Str]], copy_lines: Int) -> [Str]:
+# The lines of function text f that aren't #line or VU_AT lines
+fn sp_code_lines(f: Str) -> Int:
+  var n = 0
+  for ln in f.split("\n"):
+    let t = ln.lstrip()
+    if not t.startswith("#line ") and not t.startswith("VU_AT("): n += 1
+  return n
+
+fn split_link(head: Str, glue: Str, parts: [[Str]], copy_lines: Int, ai_lines: Int) -> [Str]:
   var texts: [Str] = []
   var pid: [Int] = []
   var idx: {Str: Int} = {}
@@ -5192,6 +5201,27 @@ fn split_link(head: Str, glue: Str, parts: [[Str]], copy_lines: Int) -> [Str]:
   for c in 0..nc:
     for r in refs[c]:
       if r != c and (pid[r] != pid[c] or small[c]): shared[r] = true
+  # A copy of at most ai_lines lines of code (#line and VU_AT lines not counted) is always inlined
+  # where it's copied, when it calls no copy but leaf ones (copies that call no copy: no recursion,
+  # which gcc refuses to inline). Left to clang, calls of small accessors in hot loops stayed calls
+  # (vgolint's ast.items, vet.push_child, ssa.its): vgolint 2.3% fewer instructions, for a binary 4%
+  # bigger (the compiler 7%) and 6-10% more time compiling it cold; 20 lines gained 2.0%, 40 no more
+  # than 30, every copy always inlined 2.3% for a compiler 63% bigger (CHANGELOG.md).
+  # (refs[c] has c itself, from its definition: a call of itself names it a second time)
+  var leaf = [false] * nc
+  var fit = [false] * nc
+  for c in 0..nc:
+    if small[c] and ai_lines > 0 and sp_code_lines(texts[c]) <= ai_lines and texts[c].count(sp_name(texts[c]) + "(") == 1 and texts[c].find("jmp", 0) < 0:
+      fit[c] = true
+      leaf[c] = true
+      for r in refs[c]:
+        if r != c and small[r]: leaf[c] = false
+  var tiny = [false] * nc
+  for c in 0..nc:
+    if fit[c]:
+      tiny[c] = true
+      for r in refs[c]:
+        if r != c and small[r] and not leaf[r]: tiny[c] = false
   var out: [Str] = []
   var nh = ""
   for li in 0..hl.len:
@@ -5241,7 +5271,8 @@ fn split_link(head: Str, glue: Str, parts: [[Str]], copy_lines: Int) -> [Str]:
       let pr = proto[r][6..proto[r].len]
       let at = pr.find(nm + "(", 0)
       pre += "static inline " + pr[0..at] + "vu_cp_" + pr[at..pr.len] + "\n"
-      body += "\n/* vu-part */\nstatic inline " + texts[r][6..texts[r].len] + "\n"
+      if tiny[r]: body += "\n/* vu-part */\nstatic inline __attribute__((always_inline)) " + texts[r][6..texts[r].len] + "\n"
+      else: body += "\n/* vu-part */\nstatic inline " + texts[r][6..texts[r].len] + "\n"
     for c in c0..c1:
       if shared[c]: body += "\n/* vu-part */\n" + texts[c] + "\n"
       else: body += "\n/* vu-part */\nstatic " + texts[c][6..texts[c].len] + "\n"
@@ -5429,7 +5460,10 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
     var cl = SPLIT_COPY_LINES
     if not opt: cl = 0
     if os.env("VU_SPLIT_COPY_LINES") != "": cl = int(os.env("VU_SPLIT_COPY_LINES")) else cl
-    let linked = split_link(head, glue, lists, cl)
+    # (VU_SPLIT_AI_LINES: the always-inlined copies' size limit, for measuring; 0 for none)
+    var al = SPLIT_AI_LINES
+    if os.env("VU_SPLIT_AI_LINES") != "": al = int(os.env("VU_SPLIT_AI_LINES")) else al
+    let linked = split_link(head, glue, lists, cl, al)
     head = linked[0] + ""
     part0 = linked[1] + ""
     for k1 in 2..linked.len: parts.push(linked[k1] + "")
