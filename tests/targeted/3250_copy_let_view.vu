@@ -1,0 +1,80 @@
+# attack: let x = s.f + "" as a view: writes to s.f through callees (push to its list, set, pop, recursion, swap), maps, closures, own args, moves
+# expect: output alpha54,betaB!,gamma1,againrec5,kv,againsw,tgtg2,one|one,zz,c:sw,tg2tg2
+type T:
+  names: [Str]
+  m: {Str: Str}
+
+type P:
+  ts: [T]
+  tag: Str
+
+fn grow(var p: P, i: Int, x: Str):
+  for j in 0..50: p.ts[i].names.push(x + "{j}")
+  p.ts.push(T(["new"], {}))
+
+fn setn(var p: P, i: Int, j: Int, s: Str):
+  p.ts[i].names[j] = s + "!"
+
+fn pop_all(var p: P, i: Int):
+  while p.ts[i].names.len > 1: let _ = p.ts[i].names.pop()
+
+fn rec_a(var p: P, n: Int):
+  if n == 0:
+    p.ts[0].names[0] = "rec"
+    return
+  rec_b(&p, n - 1)
+
+fn rec_b(var p: P, n: Int):
+  p.ts[0].names.push("b{n}")
+  rec_a(&p, n)
+
+fn swapper(var p: P):
+  var t = T(["sw"], {})
+  swap(&t, &p.ts[0])
+
+fn keep(own s: Str) -> Str:
+  return s + "|"
+
+fn main():
+  var p = P([T(["alpha", "beta", "gamma", "delta"], {"k": "kv"}), T(["one"], {})], "tg")
+  var out: [Str] = []
+  let a = p.ts[0].names[0] + ""
+  grow(&p, 0, a)
+  out.push(a + "{p.ts[0].names.len}")
+  let b = p.ts[0].names[1] + ""
+  setn(&p, 0, 1, "B")
+  out.push(b + p.ts[0].names[1])
+  let c = "" + p.ts[0].names[2]
+  pop_all(&p, 0)
+  out.push(c + "{p.ts[0].names.len}")
+  p.ts[0].names.push("again")
+  let d = p.ts[0].names[1] + ""
+  rec_a(&p, 3)
+  out.push(d + p.ts[0].names[0] + "{p.ts[0].names.len}")
+  let e = p.ts[0].m["k"] + ""
+  p.ts[0].m["k"] = "kw"
+  p.ts[0].m.remove("k")
+  out.push(e)
+  let f = p.ts[0].names[1] + ""
+  swapper(&p)
+  out.push(f + p.ts[0].names[0])
+  let g = p.tag + ""
+  p.tag += "2"
+  out.push(g + p.tag)
+  let h = p.ts[1].names[0] + ""
+  let kept = keep(h)
+  p.ts[1].names[0] = "zz"
+  out.push(kept + h)
+  var lst: [Str] = []
+  let i2 = p.ts[1].names[0] + ""
+  lst.push(i2)
+  p.ts[1].names.truncate(0)
+  out.push(lst[0])
+  let j = p.ts[0].names[0] + ""
+  let fn1 = fn(x: Str) => x + j
+  p.ts[0].names[0] = "changed"
+  out.push(fn1("c:"))
+  let k = p.tag + ""
+  let moved = p
+  out.push(k + moved.tag)
+  print(",".join(out))

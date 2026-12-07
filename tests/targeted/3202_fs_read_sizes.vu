@@ -1,0 +1,31 @@
+# attack: fs.read (now one read into a buffer of the size fstat gives) of files of 0 to 200,001 bytes around the old 64 KB pieces and the string size classes, appended to after, a folder, a missing file and /dev/null (no size: read in pieces): the same bytes and messages
+# expect: output 0:true:0 1 1:true:1 2 15:true:276537258 16 16:true:354229791 17 17:true:209940221 18 255:true:63253721 256 256:true:87236969 257 257:true:601603126 258 4096:true:994891500 4097 65535:true:892416889 65536 65536:true:138391187 65537 65537:true:993076427 65538 131072:true:666100806 131073 200001:true:609108927 200002 dir: can't read 'D': Is a directory missing: can't read 'D/missing': No such file or directory null 0
+fn main(fs: Fs):
+  let d = fs.temp_dir() else ""
+  var out = ""
+  # sizes around the old 64 KB pieces and the string size classes, each read back whole
+  for n in [0, 1, 15, 16, 17, 255, 256, 257, 4096, 65535, 65536, 65537, 131072, 200001]:
+    var s = ""
+    for i in 0..n: s += str([byte((i * 7 + n) % 251)])
+    let p = d + "/f{n}"
+    fs.write(p, s) else print("write failed")
+    let t = fs.read(p) else "?"
+    var h = 0
+    for b in bytes(t): h = (h * 31 + int(b)) % 1000000007
+    out += "{t.len}:{t == s}:{h} "
+    # read twice into the same variable, then append to what was read
+    var u = fs.read(p) else "?"
+    u += "!"
+    out += "{u.len} "
+  # a folder, a missing file and an empty device: the same messages as before
+  match fs.read(d):
+    ok(t): out += "dir read {t.len} "
+    err(e): out += "dir: {e.replace(d, "D")} "
+  match fs.read(d + "/missing"):
+    ok(t): out += "missing read "
+    err(e): out += "missing: {e.replace(d, "D")} "
+  let z = fs.read("/dev/null") else "?"
+  out += "null {z.len}"
+  for n in [0, 1, 15, 16, 17, 255, 256, 257, 4096, 65535, 65536, 65537, 131072, 200001]: fs.remove(d + "/f{n}") else print("remove failed")
+  fs.remove(d) else print("remove failed")
+  print(out)

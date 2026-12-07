@@ -353,6 +353,7 @@ type G:
   # What a function may change under each of its var parameters (wp_prepare): name#j -> the paths
   # (soft_path's form; "" all of it); absent: anything. A call passing &x changes only those under x.
   wp: {Str: [Str]} = {}
+  bpred: {Str: Node} = {}    # fn f(c: Byte, ...) -> Bool: return <tests of its Bytes>: name -> that expression (bp_prepare)
   wsub: [Str] = []           # (write_check: the paths under the place that change, while wsub_on)
   wsub_on: Bool = false
   args_fn: Str = ""          # (the function call_args is making the arguments of, set by call_user)

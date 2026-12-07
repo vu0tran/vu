@@ -184,6 +184,7 @@ fn scan_test(g: G, var p: ScanPlan, e: Node) -> Str:
     let a = scan_test(g, &p, e.kids[0])
     if a == "!": return "!"
     return sm_not(a)
+  if k == "call": return scan_pred(g, &p, e)
   if k != "bin" or e.kids.len != 2: return "!"
   if e.op == "and" or e.op == "or":
     let a = scan_test(g, &p, e.kids[0])
@@ -201,6 +202,39 @@ fn scan_test(g: G, var p: ScanPlan, e: Node) -> Str:
   # (at least one side read at the counter: a test of loop-invariant Bytes alone isn't worth one)
   if not a.startswith("vu_sl") and not b.startswith("vu_sl"): return "!"
   return "((vu_b16)(" + a + " " + op + " " + b + "))"
+
+# is_letter(s[i]): a call of a function that only tests its Bytes (bp_prepare), tested in place, its
+# parameters standing for the arguments (each a read at the counter or a Byte the same on every pass)
+fn scan_pred(g: G, var p: ScanPlan, e: Node) -> Str:
+  if e.kids.len < 2 or e.kids[0].k != "name" or not (e.kids[0].name in g.bpred): return "!"
+  let fname = e.kids[0].name
+  if lookup(g, fname) >= 0 or not (fname in g.fns): return "!"
+  let ps = g.fns[fname].params
+  if e.kids.len - 1 != ps.len: return "!"
+  var ops: [Str] = []
+  for j in 1..e.kids.len:
+    let a = e.kids[j]
+    if a.k != "arg" or a.name != "" or a.flag or a.kids.len != 1: return "!"
+    let o = scan_operand(g, &p, a.kids[0])
+    if o == "!": return "!"
+    ops.push(o)
+  # (its names are its parameters and Byte consts: none may be a local here, or an alias)
+  var names: [Str] = []
+  bp_names(g.bpred[fname], &names)
+  for nm in names:
+    if nm in p.alias or nm == p.ctr: return "!"
+    var isp = false
+    for pa in ps:
+      if pa.name == nm: isp = true
+    if not isp and lookup(g, nm) >= 0: return "!"
+  for j in 0..ps.len: p.alias[ps[j].name] = ops[j]
+  let r = scan_test(g, &p, g.bpred[fname])
+  for pa in ps: p.alias.remove(pa.name)
+  return r
+
+fn bp_names(e: Node, var out: [Str]):
+  if e.k == "name": out.push(e.name + "")
+  for k in e.kids: bp_names(k, &out)
 
 # The masks while following a body: U (running, not stepped), S (running, stepped once), D (done).
 type ScanFlow:

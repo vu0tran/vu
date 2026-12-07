@@ -10474,3 +10474,179 @@ fewer, vjq unchanged; no program slower. Binaries a little smaller: the compiler
 again; its other two failures here ("vuc_seed.c is stale" and edge case r22_13_chain_20000) fail the
 same way on main (a65bca67), so they aren't this branch's. No targeted test: only the seed compiled
 by that compiler at -O1 shows it, and run_selfhost.sh checks exactly that.
+
+## Faster: tiny functions inlined across split parts, copied lets as views, Byte predicates in scans (branch vu-hot9)
+
+Profiled vgolint again (golint/main.vu, `-j 1`, the default split build; xctrace Time Profiler on a
+binary linked with `-no_deduplicate`). Nothing stood out: the lexer's `next` was about 6%, the type
+checker's `lookup` 1.6%, realloc's copies 1.3%. What was left was many small calls between split
+parts that clang declined to inline, copies of strings that were only read, and scan loops that
+stopped at a helper call. Three changes:
+
+- **Tiny copies always inlined.** `split_link` (c5_build.vu) already copies functions of up to 80
+  lines of C into the parts that call them, as `static inline`. Clang still declined many of them
+  (its limit for `inline` is 325). A copy of at most 30 lines of code (`#line` and `VU_AT` lines not
+  counted; `VU_SPLIT_AI_LINES=N` sets it, 0 turns it off) is now emitted
+  `static inline __attribute__((always_inline))`. This applies only when the copy doesn't call
+  itself, has no `jmp` (a tried call's longjmp), and calls only small functions that call no small
+  functions themselves. Functions in their own part are left to clang. Without the depth test,
+  forcing every copy gave the same -2.3% on vgolint but made the compiler 63% bigger.
+- **`let x = P + ""` is a view.** `let x = P` (P a Str name, field or index chain) was already a
+  soft view: no copy, unless P's root is written while x lives. `let x = P + ""` and `"" + P`, the
+  idiom CLAUDE.md recommends for keeping a copy, now take the same path (`copied_place`, c4_stmt.vu).
+  So the copy happens only when it's needed, at the write, and these lets don't take a spare buffer
+  in loops. The view is now held by value (`vu_str_lend`), not as a pointer into the list. A push
+  onto a list above the view (a callee write path ending `.+`) therefore no longer forces the copy.
+- **Byte predicates in 16-byte scans.** A scan loop's condition may call a function that takes 1 to
+  4 Byte parameters, returns Bool, and is a single `return E`. E is made of the parameters, literals,
+  Byte consts, `not`/`and`/`or` and comparisons (`bp_prepare`, c5_build.vu). The scan substitutes
+  the body for the call (`scan_pred`, c4d_scan.vu), so `while i < n and is_ident(s[i])` is
+  vectorized like the same test written inline. Named or `&` arguments, a function name shadowed by
+  a local, and body names that collide with the loop's own names keep the plain loop.
+
+Measured on an Apple M1 Max with Apple clang 21, instructions retired, median of 7 alternated runs
+against main (c73df659), every output identical (md5):
+
+| program (workload) | main | now |
+|---|---|---|
+| vgolint (xtools, `-j 1`) | 10.10 G | 9.83 G (-2.6%) |
+| vgolint (default threads) | 11.68 G | 11.31 G (-3.2%) |
+| vjq (`--run-tests jq.test`) | 1.836 G | 1.801 G (-1.9%) |
+| vlint (vtests, probes) | 1.803 G | 1.798 G (-0.3%) |
+| json (examples/json) | 2.356 G | 2.354 G (-0.1%) |
+| the compiler checking itself | 2.011 G | 2.012 G (+0.05%, noise) |
+| vjq whole-file filter | 3.863 G | 3.864 G (+0.03%, noise) |
+| binarytrees, nbody, fannkuch, nsieve, mandelbrot, spectralnorm, render | | unchanged (within 0.02%) |
+
+Contributions to vgolint `-j 1`: tiny copies -2.3%, the let views -0.3 to -0.45%. The scan
+predicates gave -1.3% on a benchmark of golint's scanner (its identifier loop is now vectorized)
+and are below noise on the whole program. vjq's gain is the let views.
+
+Each count includes the kernel's instructions. One `open` costs about 110,000 of them here, and
+vgolint opens 2,325 files and 686 folders a run (about 3% of its count). With other sessions running,
+the same binary read 10.07 to 10.41 G. Only alternated runs compare.
+
+The costs are size and compile time, from the tiny copies (split builds only). Binaries: vgolint +4%,
+vlint +3%, the compiler built split 10.88 -> 11.68 MB (+7.4%). Cold build CPU: vgolint +6%, the
+compiler +10%. `compiler/build.sh` emits one C file and isn't split, so the installed compiler and
+the seed don't get the copies.
+
+Measured and not kept:
+- the 20-line limit for tiny copies: -2.0%. 40 lines was no better than 30.
+- `-inline-threshold=500`: vgolint -2.3%, the compiler -5.7%, but the compiler 37% bigger and its
+  build 63% slower.
+- `-inlinehint-threshold=600`: vgolint -2.2%, but the compiler 22% bigger and json +0.36%.
+- functions in their own part also forced inline: vgolint (threads) +0.3%, vlint +0.9%.
+- `vu_mfindx` forced inline: -0.1%.
+- `vu_str_cat` and the string builder's pieces forced inline: the compiler -2.4%, but 20% bigger,
+  and json slower.
+- a two-byte check before the vector loop of a scan: the scanner benchmark +7.6%.
+- `-fomit-frame-pointer`: -0.8%, but macOS on arm64 requires the frame pointer.
+
+What's left, and what wasn't changed: the type checker's `expr1` still copies a string at a let
+view, because a callee of `lookup` swaps a whole element of the list it views (a write to the root).
+Opening files is the program's own cost.
+
+Attack rounds:
+1. Let views (3250, 3251): a copy-let's root changed by callees through `var` parameters. The callees
+   push onto the viewed list, set an element, pop, recurse mutually, swap an element, and grow the
+   list while a view of it is an argument beside `&root`. Also: map values, a Str field, the view
+   passed to an `own` parameter, stored in a list, captured by a closure, the root moved, views in
+   loops whose root grows or is reassigned. Found: the first version still copied in loops (the spare
+   buffer path took these lets before the view did), and it copied at every push onto the viewed
+   list. Fixed: `copy_chain` in `spare_kind`, and views held by value with `@` paths. The tests pass
+   on both versions; these were found by reading the C.
+2. The compiler failed to build itself in a release build:
+   "'small' is split between the threads of the par loop". The bug was already in main: a loop the
+   compiler put on threads itself split every mutable list it named, even one it only read, and then
+   refused the program's later use of that list. `par_split` (c4_stmt.vu) now splits a list in an
+   automatic par loop only if the body writes it: an assignment or `&` target, a method call on it,
+   or `for var`/`if var`/`match var` over it. 3252 is the reduced program; main rejects it in a release build (`vu check` passes it). It is
+   clean under ThreadSanitizer.
+3. Tiny copies (3253): accessors and chains of them, recursion, mutual recursion, a function value,
+   a list passed `var`, and an index panic inside a forced-inline copy (same message and line). Then
+   every targeted output and panic test and example, optimized and split into 40-line parts, against
+   one file (`RUNOPT=--release SPLIT_LINES=40 tests/run_split.sh`: 1,175 programs): all the same. gcc
+   14 (`VU_CDEFS=VU_NO_FTL`) builds vgolint (same output) and the compiler (checks itself) with the
+   copies. Nothing found.
+4. Byte predicates (3254): letter and digit tests in nested scans, `or` of two predicates, `not` of
+   one, a predicate that uses a Byte const while a local in the caller has the const's name (the
+   collision check keeps that loop plain), a local in `main` shadowing the const, a two-parameter
+   predicate over `s[i]` and `s[i + 1]`, UTF-8 bytes, runs longer than a 16-byte block. Expected values
+   from Python. Found: `bp_prepare` first borrowed the checker state while filling it (a compile
+   error in the compiler's own source), so it now collects into a local map. Nothing found in the
+   scans. Not tested: named and `&` arguments (rejected by `scan_pred`, keeping the plain loop).
+
+The whole targeted suite passed (1,691 tests). tests/run_selfhost.sh: "the seed alone builds the
+same compiler" (the seed built by Apple clang at -O1) passes. Its two other failures ("vuc_seed.c is
+stale" and r22_13_chain_20000) also fail on main. Not checked: Linux, the full gate.
+## Page faults: where they come from; lists of big elements start smaller (branch vu-par9)
+
+The question: a minor page fault costs about 7,300 kernel instructions on this M1 (a C test that
+touches fresh pages), and `/usr/bin/time -l` counts them in "instructions retired": vgolint on x/tools
+takes 33,700 of them at -j 1 (about 0.25 G of 10.1 G) and 68,000-70,000 at -j 10. Were they allocator
+churn (big blocks given back to the system and faulted in again, maps rehashed into fresh tables,
+lists regrown through fresh mmaps) that the runtime could recycle?
+
+What was measured, on macOS 26 (vgolint -j 1 unless said):
+
+- The faults are the resident memory, nearly one for one: 33,700 faults of 16 KB against a peak RSS of
+  450-470 MB, and 1,700 of them come with starting up (vgolint on an empty folder). At exit, `vmmap`
+  shows malloc's zone 421.9 MB allocated, 415.6 MB resident, 0% fragmentation, plus 28 MB of carving
+  slabs; at -j 10, 900.9 MB allocated, 887.4 MB resident, 73 MB of slabs. There's no allocator slack to
+  take back.
+- Large blocks don't come back as fresh pages: macOS's malloc keeps nearly everything (408 MB of 446 MB
+  in its small regions, 4.7 MB in large ones) and reuses it. An interposed malloc (DYLD_INSERT_LIBRARIES)
+  that caches every freed block of 16 KB, 128 KB or more by size class and serves later mallocs and
+  reallocs from it (12,800 hits) left the faults where they were (33,800-34,600 against 33,900).
+  The program allocates 1.69 GB over the run against 403 MB alive at the peak, and the difference is
+  all recycled.
+- The per-thread free lists don't strand much at -j 10: VU_SKEEP 512 instead of 4096, and VU_LKEEP
+  16 KB, changed nothing beyond the run-to-run spread (68,200 / 69,300 / 68,800 faults, medians of 7).
+- Faulting in batches is barely cheaper: `madvise(MADV_WILLNEED)` on 256 KB to 1 MB ahead of the
+  writes took 5-7% off the cost of a fault; superpages (VM_FLAGS_SUPERPAGE_SIZE_ANY) aren't available
+  on arm64 macOS. Not worth a change.
+- So what's left is the data itself. vgolint's live memory at exit, by where it was allocated: 47% lists
+  sized by `reserve` (the AST columns copied into the shared trees), 27% AST columns grown by push, the
+  rest small. That's the program's, not the runtime's; the -j 10 doubling is the per-worker copies
+  described in golint/NOTES.md ("What more workers cost").
+
+What it found in the compiler: checking itself, its resident memory (293 MB) was 206 MB of carving
+slabs, and a peak of 185 MB of those were 1 KB list buffers: a syntax tree node is 256 bytes, and a
+first push gave its `kids` list room for 4, though most nodes have one to three children. Now a list's
+first buffer (a first push's, or a list literal's, which starts from the same size) holds 4 elements
+as before, at least 16 bytes, but 2 of an element over 64 bytes and 1 over 128 (Rust's Vec starts at 4
+up to 1 KB elements; Go's append starts at one). A list that keeps growing pays one or two more early
+doublings of small buffers. Tried: 2 for over 128 bytes (13,200 faults, 204 MB), 1 for over 64 or
+2 for over 32 (the same as the one kept, within 1%).
+
+`fs.read` reads a regular file into one buffer of the size `fstat` gives (open, fstat, read), instead
+of a FILE's pieces copied into a string that doubled past 64 KB. A file with no size (a pipe, a device,
+Linux's /proc files, which say 0) or one that grew is read in 64 KB pieces as before. The same bytes and
+messages; it measured within noise (vgolint 3 M fewer instructions and 140 fewer faults, the compiler
+the same).
+
+Measured against main (5-7 alternated runs, medians; instructions, page faults, peak RSS; every
+output identical):
+
+| program | before | after |
+|---|---|---|
+| compiler checking itself | 1.783 G, 19,133, 293 MB | 1.746 G (-2.1%), 11,404 (-40%), 176 MB (-40%) |
+| vgolint -j 1 | 10.104 G, 33,737, 449 MB | 10.101 G, 33,681, 448 MB |
+| vgolint -j 10 | 11.679 G, 69,557, 993 MB | 11.661 G, 70,409, 1003 MB (spread: ±1,000 faults) |
+| examples/json (22 MB document) | 1.543 G, 13,345, 206 MB | 1.528 G (-1.0%), 13,213, 204 MB |
+| vjq `[..|numbers]|add` (same file) | 2.673 G, 12,850, 169 MB | 2.671 G, 12,489, 163 MB |
+| vjq `-c .` | 2.109 G | 2.109 G |
+| vlint on ts/vtests | 1.005 G, 3,360, 47 MB | 0.999 G, 3,406, 47 MB |
+| binarytrees, nbody, spectralnorm, nsieve, fannkuch, mandelbrot, render | | unchanged (within 0.1%) |
+
+Attack round 1: lists of 136-byte and 72-byte elements of every length up to 40, grown from empty and
+from literals of 1 to 5, popped, truncated, sliced, sorted and nested, and a tree of 256-byte nodes with
+0 to 3 children (3200, against Python); index 1 of a one-element list of big elements (3201, the usual
+panic); fs.read of files of 0 to 200,001 bytes around the old pieces and the string classes, appended
+to after, a folder, a missing file and /dev/null (3202, against Python, and the same output as main's
+build). Found nothing. The whole targeted suite passed (1,689 tests); tests/run_mt.sh (TSan) 108 of 109, the one failure 754_http_ssrf not building here (no OpenSSL headers for clang), as on main.
+Not measured: Linux. glibc's malloc gives blocks over its mmap threshold (128 KB at first, raised as
+such blocks are freed) back with munmap and trims the heap's top past M_TRIM_THRESHOLD, so there
+churn could show up as faults where macOS showed none; tests/run_memory.sh reads /proc and so passes
+vacuously here.

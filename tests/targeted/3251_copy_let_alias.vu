@@ -1,0 +1,47 @@
+# attack: string views of elements passed beside &root to callees that overwrite and grow it, views in loops whose root grows and is replaced
+# expect: output first/over,second43,over;second;more;g0;g1;,loclocal,abc,abc0,abc01,a0a0,b0b0,a0x0
+type T:
+  names: [Str]
+
+fn set_then_read(var t: T, x: Str) -> Str:
+  t.names[0] = "over"
+  t.names.push("more")
+  return x + "/" + t.names[0]
+
+fn grow_read(var t: T, x: Str) -> Str:
+  for j in 0..40: t.names.push("g{j}")
+  return x + "{t.names.len}"
+
+fn main():
+  var t = T(["first", "second"])
+  var out: [Str] = []
+  let x = t.names[0] + ""
+  out.push(set_then_read(&t, x))
+  let y = t.names[1] + ""
+  out.push(grow_read(&t, y))
+  var acc = ""
+  for i in 0..5:
+    let z = t.names[i] + ""
+    t.names[i] = z + "#"
+    t.names.push(z)
+    acc += z + ";"
+  out.push(acc)
+  var s = "loc"
+  let w = s + ""
+  s += "al"
+  out.push(w + s)
+  var u = "abc"
+  for i in 0..3:
+    let v = u + ""
+    u = v + "{i}"
+    out.push(v)
+  var tt = [T(["a0"]), T(["b0"])]
+  for k in 0..2:
+    let q = tt[k].names[0] + ""
+    tt[k].names.push(q + "x")
+    tt.push(T([q]))
+    out.push(q + tt[tt.len - 1].names[0])
+  let r = tt[0].names[1] + ""
+  tt = []
+  out.push(r + "{tt.len}")
+  print(",".join(out))
