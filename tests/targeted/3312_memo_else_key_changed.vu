@@ -1,0 +1,12 @@
+# attack: the in-place computation changes the key's own variable: the key was claimed before it ran
+# expect: output 4 abc! 4 1
+fn bump(var name: Str) -> Int:
+  name = name + "!"
+  return name.len
+
+fn main():
+  let m: Memo[Str, Int] = memo()
+  var name = "abc"
+  let v = m.get(name) else bump(&name)
+  let w = m.get("abc") else 0
+  print("{v.value} {name} {w.value} {m.len()}")

@@ -162,6 +162,9 @@ type Prog:
   dsrc: Memo[Str, DepPkg]
   dast: Memo[Str, DepFile]
   mfile: Memo[Str, Src]   # the module's files by relative path, read once (main.stream_lint's runs)
+  # (ssa.pk_facts: an in-module package's exported functions' facts, by import path, worked out once for the
+  # run by the first worker needing one and read in place by the others)
+  pfacts: Memo[Str, {Str: Int}]
   # (staticcheck's stdlib deprecation table, built on first use: sc.sa1019_report)
   depr: {Str: Str} = {}
   # (staticcheck's facts about the standard library, built on first use: ssa.run)
@@ -182,6 +185,9 @@ type Prog:
   facts: SharedMap[Str, Int] = shared_map()
   fact_busy: Bool = false   # (an answer still being worked out was read: the ones depending on it aren't shared)
   body_nil: {Int: [Int]} = {}
+  # (sc_g3.nil_index: for each depbody package, the functions whose bodies assign (=) each name one of its
+  # package-level variables has)
+  nil_glob: {Int: {Str: [Int]}} = {}
   # (sc_g3.imported_nil: an imported package's assignments and parents, built once for all its functions)
   nil_pk: {Int: NilPk} = {}
   body_even: {Str: Bool} = {}
@@ -206,7 +212,7 @@ fn empty_srcs() -> {Str: Str}:
   return {}
 
 fn new_prog(goroot: Str, modcache: Str) -> Prog:
-  var g = Prog([], {}, [], [], [], [], [], [], [], [], [], [], {}, {}, [], {}, [], [], [], [], [], [], {}, {}, {}, 0, 0, 0, goroot + "", modcache + "", "", "", [], [], scan.keywords(), [], -1, -1, [], share(empty_srcs()), memo(), memo(), memo())
+  var g = Prog([], {}, [], [], [], [], [], [], [], [], [], [], {}, {}, [], {}, [], [], [], [], [], [], {}, {}, {}, 0, 0, 0, goroot + "", modcache + "", "", "", [], [], scan.keywords(), [], -1, -1, [], share(empty_srcs()), memo(), memo(), memo(), memo())
   # type 0: invalid; 1..25: basic
   for i in 0..NBASIC:
     g.tk.push(TY_BASIC)
@@ -1080,6 +1086,7 @@ type NilPk:
   outer: {Int: Int} = {}
   defs: {Int: [Int]} = {}
   busy: Bool = false
+  inc: {Int: Bool} = {}   # (the functions whose checked bodies the tables above include: sc_g3.nil_sync)
 
 # A file's text, or ok false when it can't be read
 type Src:

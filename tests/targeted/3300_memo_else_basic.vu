@@ -1,0 +1,23 @@
+# attack: m.get(key) else EXPR computes in place, may change the caller's variables, and runs once per key
+# expect: output 31 31 42 calls=2 log=3,4 len=2 again=42
+type St:
+  calls: Int
+  log: [Int]
+
+fn compute(var s: St, k: Int) -> Int:
+  s.calls += 1
+  s.log.push(k)
+  return k * 10 + s.calls
+
+fn main():
+  let m: Memo[Int, Int] = memo()
+  var s = St(0, [])
+  let a = m.get(3) else compute(&s, 3)
+  let b = m.get(3) else compute(&s, 3)
+  let c = m.get(4) else compute(&s, 4)
+  var log = ""
+  for x in s.log:
+    if log.len > 0: log += ","
+    log += "{x}"
+  let d = m.get(4) else compute(&s, 99)
+  print("{a.value} {b.value} {c.value} calls={s.calls} log={log} len={m.len()} again={d.value}")

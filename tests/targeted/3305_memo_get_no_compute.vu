@@ -1,0 +1,6 @@
+# attack: m.get(key) alone (no else, no compute function) is an error that names both forms
+# expect: reject m.get(key) else compute(key)
+fn main():
+  let m: Memo[Int, Int] = memo()
+  let v = m.get(1)
+  print("{v.value}")

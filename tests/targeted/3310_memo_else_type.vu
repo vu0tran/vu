@@ -1,0 +1,6 @@
+# attack: the in-place computation must give the Memo's value type
+# expect: reject expected Int, found Str
+fn main():
+  let m: Memo[Int, Int] = memo()
+  let v = m.get(1) else "one"
+  print("{v.value}")

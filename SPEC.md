@@ -1154,6 +1154,30 @@ spawn worker(m, "b")
   `recv`, `send` that would wait, `os.sleep`, a select or a network call inside one stops the program
   (`spawn` is fine). It can run `par` loops; their threads can't ask for the key being computed.
 
+**Computed in place: `m.get(key) else value`.** A closure can't change the asking task's variables, so
+a value that needs the task's own state (a worker's type checker, its caches) is computed with `else`:
+
+```
+fn facts_of(var w: Checker, fs: Fs, pkg: Str) -> {Str: Int}: ...   # loads pkg into w, checks it
+
+fn worker(own m: Memo[Str, {Str: Int}], ...):
+  var w = new_checker()
+  ...
+  let f = m.get(pkg) else facts_of(&w, fs, pkg)    # Shared[{Str: Int}], read in place: f.value
+```
+
+- The first task to ask for `key` runs the else's expression right there, as code of its own (it may
+  change the task's variables, pass them with `&`, or ask the Memo for other keys); what it gives
+  becomes key's frozen value, for every task. A task asking while it runs waits; later ones get the
+  value without running anything. The rules of a computation hold (it can't wait, and one that needs
+  its own key stops the program).
+- It must give a value: `else return`, `break`, `continue`, `fail`, an assignment, or a call that stops
+  the program are refused (the key would be left without one, and the tasks waiting for it would wait
+  forever), and so is `?` inside it, as in any `else`.
+- The key is claimed before the expression runs and the Memo's handle is kept for it, so the expression
+  may change the key's variable, or the variable or field that held the Memo.
+- `m.get(key)` alone is an error: give the computation one way or the other.
+
 ### SharedMap: one table several threads add to
 
 ```

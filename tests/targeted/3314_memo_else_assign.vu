@@ -1,0 +1,7 @@
+# attack: m.get(key) else x = value would store nothing for the key
+# expect: reject it needs a value
+fn main():
+  let m: Memo[Int, Int] = memo()
+  var x = 0
+  m.get(1) else x = 2
+  print("{x}")

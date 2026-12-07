@@ -1,0 +1,48 @@
+# attack: struct values with lists and maps, made in place by whichever task asks first, read in place by tasks on other threads (fields, elements, map lookups), while each task's own table keeps growing
+# expect: output ok=6 hits=6x400 own=6x400
+type Tab:
+  name: Str
+  ids: [Int]
+  byn: {Str: Int}
+
+type Mine:
+  seen: {Int: Int}
+  made: Int
+
+fn build(var me: Mine, k: Int) -> Tab:
+  me.made += 1
+  var t = Tab("t{k}", [], {})
+  for i in 0..50:
+    t.ids.push(k * 100 + i)
+    t.byn["n{i}"] = k + i
+  return t
+
+fn worker(own m: Memo[Int, Tab], own id: Int, own out: Chan[Int]):
+  var me = Mine({}, 0)
+  var hits = 0
+  for r in 0..400:
+    let k = (r * 3 + id) % 20
+    let t = m.get(k) else build(&me, k)
+    if t.value.name == "t{k}" and t.value.ids[r % 50] == k * 100 + r % 50 and t.value.byn.get("n{r % 50}", -1) == k + r % 50: hits += 1
+    me.seen[r] = k
+  # (one value per task: sends from tasks on several threads interleave)
+  out.send(hits * 1000000 + me.seen.len * 1000 + me.made)
+
+fn main() throws:
+  let m: Memo[Int, Tab] = memo()
+  let out: Chan[Int] = chan(32)
+  for id in 0..6:
+    spawn worker(m, id, out)
+  var ok = 0
+  var hs: [Int] = []
+  var ss: [Int] = []
+  var made = 0
+  for _ in 0..6:
+    let x = out.recv()?
+    hs.push(x / 1000000)
+    ss.push(x / 1000 % 1000)
+    made += x % 1000
+  for i in 0..6:
+    if hs[i] == 400 and ss[i] == 400: ok += 1
+  let mk = "" if made == 20 else " made={made}"
+  print("ok={ok} hits=6x{hs[0]} own=6x{ss[0]}{mk}")

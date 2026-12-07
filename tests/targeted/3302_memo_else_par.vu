@@ -1,0 +1,18 @@
+# attack: m.get(key) else EXPR in a par loop's body (a pure computation): each key computed once, the loop's result as in order
+# expect: output 4465760625 len=97
+fn cube(k: Int) -> Int:
+  var s = 0
+  for i in 0..2000: s += (i % 3) * 0
+  return k * k * k + s
+
+fn main():
+  let m: Memo[Int, Int] = memo()
+  let n = 20000
+  var out: [Int] = []
+  for _ in 0..n: out.push(0)
+  par for i in 0..n:
+    let v = m.get(i % 97) else cube(i % 97)
+    out[i] = v.value
+  var total = 0
+  for x in out: total += x
+  print("{total} len={m.len()}")
