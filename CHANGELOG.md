@@ -10731,3 +10731,4 @@ tools/synth.
    compiler may run on threads. Found nothing.
 3. A typed `let` (`Shared[Int]?`), a `?` in the key, a push of the result, `vu fmt`: nothing.
 ThreadSanitizer (`CC=clang ./vu build --tsan`) on 3301, 3302, 3316 and 3318: no reports.
+The whole targeted suite (tests/run_targeted.sh): 1717 passed, 0 failed. The gate wasn't run on this branch.
