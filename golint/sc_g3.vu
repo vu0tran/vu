@@ -1737,6 +1737,7 @@ type NS:
   stdc: {Int: Str} = {}    # (std_fact by object)
   maynever: {Int: Bool} = {}
   defs: {Int: [Int]} = {}  # variable -> the identifiers defining it (rhs, xrhs)
+  inc: {Int: Bool} = {}    # (a depbody package's functions whose checked bodies rhs, defs and parent include)
 
 # One function's operations as the IR has them
 type Fx:
@@ -2183,6 +2184,7 @@ fn edge_state(var g: tc.Prog, fs: Fs, var e: ssa.E, var ns: NS, var fx: Fx, b: I
 # impl: a package function's nilness fact
 fn nil_func(var g: tc.Prog, fs: Fs, var e: ssa.E, var ns: NS, o: Int) -> [Int]:
   let pi = e.pi
+  nil_need(&g, fs, &ns, pi, o)
   if o in ns.memo:
     var out: [Int] = []
     for x in ns.memo[o]: out.push(x)
@@ -2314,6 +2316,7 @@ fn in_state(fx: Fx, outs: {Int: {Str: Int}}, b: Int) -> {Str: Int}:
 # irutil.IsTrivial, on the syntax: only returns (and panics, and calls of trivial functions) of
 # constants, globals, empty allocations and their conversions
 fn is_trivial(var g: tc.Prog, fs: Fs, var ns: NS, pi: Int, o: Int) -> Bool:
+  nil_need(&g, fs, &ns, pi, o)
   if g.opkg[o] != pi: return false
   if o in ns.trivial: return ns.trivial[o] == 1
   let d = g.odecl[o]
@@ -2573,6 +2576,7 @@ fn nil_pk_swap(var k: tc.NilPk, var ns: NS):
   swap(&k.encl, &ns.encl)
   swap(&k.outer, &ns.outer)
   swap(&k.defs, &ns.defs)
+  swap(&k.inc, &ns.inc)
 
 fn imported_nil(var g: tc.Prog, fs: Fs, var e: ssa.E, o: Int) -> [Int]:
   if o in g.body_nil:
@@ -2595,18 +2599,23 @@ fn imported_nil(var g: tc.Prog, fs: Fs, var e: ssa.E, o: Int) -> [Int]:
   if obj < 0: return []
   g.body_nil[o] = []
   let pi = g.opkg[obj]
-  tc.check_bodies(&g, fs, pi)
+  # (only the bodies the answer can depend on are checked: its own and those assigning a package-level
+  # variable now, and each function's the analysis reaches as it reaches it: nil_need)
+  nil_bodies(&g, fs, pi, obj)
   var ns = NS({}, {}, "", false, {}, {}, {}, [], {}, {}, {}, {})
   # (the package's assignments and parents are the same for each of its functions: built once, kept in
   # g.nil_pk and lent to ns while this one is analysed)
   let lend = not (pi in g.nil_pk) or not g.nil_pk[pi].busy
-  if lend and pi in g.nil_pk: nil_pk_swap(&g.nil_pk[pi], &ns)
+  if lend and pi in g.nil_pk:
+    nil_pk_swap(&g.nil_pk[pi], &ns)
+    nil_sync(&g, fs, pi, &ns, false)
   else:
     var roots: [Int] = []
     for r in g.pk[pi].roots: roots.push(r)
     let nodes = vet.preorder(g.pk[pi].t, roots)
     nil_defs(g, pi, nodes, &ns)
     nil_parents(&g, fs, pi, roots, &ns)
+    nil_sync(&g, fs, pi, &ns, true)
     if lend: g.nil_pk[pi] = tc.NilPk()
   if lend: g.nil_pk[pi].busy = true
   var child = ssa.new_e(pi, [])
@@ -2622,6 +2631,120 @@ fn imported_nil(var g: tc.Prog, fs: Fs, var e: ssa.E, o: Int) -> [Int]:
   let enc = nil_enc(result)
   if enc >= 0 and g.pk[dep0].lkey.len > 0: g.facts.add(skey, enc)
   return result
+
+# Checks the body of function obj of depbody package pi before its analysis starts. The other bodies
+# of the package are checked as the analysis reaches them: a function's when it's read (nil_need), and
+# those that may assign a package-level variable when the variable's values are (nil_glob_need). The rest
+# stay unchecked, and nothing reads them: their assignments have no objects, so they add no values.
+fn nil_bodies(var g: tc.Prog, fs: Fs, pi: Int, obj: Int):
+  if not (pi in g.body_lazy): return
+  tc.check_body(&g, fs, obj)
+
+# Variable o, whose values are about to be read: if it's a package-level variable of a depbody package
+# pi, every body that assigns (=) to its name, checked and in the tables.
+fn nil_glob_need(var g: tc.Prog, fs: Fs, var ns: NS, pi: Int, o: Int):
+  if not (pi in g.body_lazy) or g.opkg[o] != pi: return
+  let nm = g.oname[o] + ""
+  if g.pk[pi].scope.get(nm, -1) != o: return
+  if not (pi in g.nil_glob): nil_index(&g, pi)
+  if not (nm in g.nil_glob[pi]): return
+  var fns: [Int] = []
+  for f in g.nil_glob[pi][nm]: fns.push(f)
+  for f in fns: nil_need(&g, fs, &ns, pi, f)
+
+# Function o of the package being analysed, about to be read: its body checked, if it's a depbody
+# package's, and the package's tables brought up to date for it.
+fn nil_need(var g: tc.Prog, fs: Fs, var ns: NS, pi: Int, o: Int):
+  if o in ns.inc or not (pi in g.body_lazy) or g.opkg[o] != pi: return
+  tc.check_body(&g, fs, o)
+  nil_more(&g, fs, pi, o, &ns)
+  ns.inc[o] = true
+
+# The tables (built, or kept from an earlier answer) brought up to date for every body of package pi
+# checked since they last were.
+fn nil_sync(var g: tc.Prog, fs: Fs, pi: Int, var ns: NS, built: Bool):
+  var fns: [Int] = []
+  for root in g.pk[pi].roots:
+    for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[root]):
+      if g.pk[pi].t.k[d] != ast.N_FUNCDECL: continue
+      let o = g.pk[pi].use[g.pk[pi].t.b[d]]
+      if o < 0 or o in ns.inc: continue
+      if pi in g.body_lazy and not (o in g.body_done): continue
+      fns.push(o)
+  for o in fns:
+    if not built: nil_more(&g, fs, pi, o, &ns)
+    ns.inc[o] = true
+
+# The package's assignments and parents (built by nil_defs and nil_parents while o's body was unchecked)
+# brought up to date for o's body, checked since: its assignments' objects, its range loops' types.
+fn nil_more(var g: tc.Prog, fs: Fs, pi: Int, o: Int, var ns: NS):
+  let d = g.odecl[o]
+  if d < 0: return
+  let nodes = vet.preorder(g.pk[pi].t, [d])
+  for n in nodes:
+    let nk = sc.k(g, pi, n)
+    var ids: [Int] = []
+    if nk == ast.N_ASSIGN:
+      let tok = g.pk[pi].t.f[n]
+      if tok != T_ASSIGN and tok != T_DEFINE: continue
+      for l in ast.items(g.pk[pi].t, fa(g, pi, n)): ids.push(ul(g, pi, l))
+    elif nk == ast.N_VALUESPEC:
+      for l in ast.items(g.pk[pi].t, fa(g, pi, n)): ids.push(l)
+    for id in ids:
+      if not (id in ns.rhs) and not (id in ns.xrhs): continue
+      let v = sc.obj_of(g, pi, id)
+      if v < 0: continue
+      if v in ns.defs:
+        var seen = false
+        for x in ns.defs[v]:
+          if x == id: seen = true
+        if not seen: ns.defs[v].push(id)
+      else: ns.defs[v] = [id]
+  # (the parents again for this declaration: a range loop over a function's value is known by its type)
+  var stack: [Int] = [d]
+  var fstack: [Int] = [-1]
+  while stack.len > 0:
+    let x = stack.pop()
+    var fx0 = fstack.pop()
+    let xk = sc.k(g, pi, x)
+    if xk == ast.N_BINARY or xk == ast.N_FUNCLIT: ns.encl[x] = fx0
+    if xk == ast.N_FUNCDECL or xk == ast.N_FUNCLIT:
+      fx0 = x
+      if not (x in ns.outer): ns.outer[x] = d
+    if xk == ast.N_RANGE:
+      let rt = vet.ty(g, pi, g.pk[pi].t.c[x])
+      if rt > 0:
+        let ru = tc.under(&g, fs, rt)
+        if ru > 0 and g.tk[ru] == tc.TY_FUNC: fx0 = -2
+    let before = stack.len
+    vet.push_kids(g.pk[pi].t, x, &stack)
+    for j in before..stack.len:
+      fstack.push(fx0)
+      ns.parent[stack[j]] = x
+
+# nil_glob_need's lists for package pi, from its syntax: for each name one of the package's variables has,
+# the functions whose bodies assign (=) to it (shadowed or not).
+fn nil_index(var g: tc.Prog, pi: Int):
+  var vars: {Str: Bool} = {}
+  for nm, o in g.pk[pi].scope:
+    if g.ok[o] == tc.O_VAR: vars[nm] = true
+  var glob: {Str: [Int]} = {}
+  for root in g.pk[pi].roots:
+    for d in ast.items(g.pk[pi].t, g.pk[pi].t.c[root]):
+      if g.pk[pi].t.k[d] != ast.N_FUNCDECL or g.pk[pi].t.d[d] <= 0: continue
+      let o = g.pk[pi].use[g.pk[pi].t.b[d]]
+      if o < 0: continue
+      for n in vet.preorder(g.pk[pi].t, [g.pk[pi].t.d[d]]):
+        if g.pk[pi].t.k[n] != ast.N_ASSIGN or g.pk[pi].t.f[n] != T_ASSIGN: continue
+        for l in ast.items(g.pk[pi].t, g.pk[pi].t.a[n]):
+          let x = ul(g, pi, l)
+          if g.pk[pi].t.k[x] != ast.N_IDENT: continue
+          let nm = sc.nm(g, pi, x)
+          if not (nm in vars): continue
+          if not (nm in glob): glob[nm] = []
+          let fl = glob[nm].len
+          if fl == 0 or glob[nm][fl - 1] != o: glob[nm].push(o)
+  g.nil_glob[pi] = glob
 
 # imported_nil's answer as one Int for g.facts: the values (each under 64) 6 bits each, then the count
 # in 4 bits; -1 (not shared) for more than 9 values
@@ -2862,6 +2985,7 @@ fn may_never(var g: tc.Prog, fs: Fs, var ns: NS, pi: Int, o: Int, idx: Int, dept
   return r
 
 fn may_never0(var g: tc.Prog, fs: Fs, var ns: NS, pi: Int, o: Int, idx: Int, depth: Int) -> Bool:
+  nil_need(&g, fs, &ns, pi, o)
   let d = g.odecl[o]
   if d < 0 or sc.k(g, pi, d) != ast.N_FUNCDECL or g.pk[pi].t.d[d] <= 0: return false
   let sig = tc.obj_type(&g, fs, o)
@@ -2934,6 +3058,7 @@ fn ok_expr(var g: tc.Prog, fs: Fs, var ns: NS, pi: Int, refined: {Int: Bool}, x0
   if g.ok[o] == tc.O_FUNC: return true
   if g.ok[o] != tc.O_VAR: return false
   if o in refined: return true
+  nil_glob_need(&g, fs, &ns, pi, o)
   if not (o in ns.defs): return false
   var ids: [Int] = []
   for id in ns.defs[o]: ids.push(id)

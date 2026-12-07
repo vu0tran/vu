@@ -10732,3 +10732,27 @@ tools/synth.
 3. A typed `let` (`Shared[Int]?`), a `?` in the key, a push of the result, `vu fmt`: nothing.
 ThreadSanitizer (`CC=clang ./vu build --tsan`) on 3301, 3302, 3316 and 3318: no reports.
 The whole targeted suite (tests/run_targeted.sh): 1717 passed, 0 failed. The gate wasn't run on this branch.
+
+**Round 2.** sc_g3's imported nilness (SA4023) no longer checks every body of the package it asks about:
+the asked function's body is checked first, then each function's as the analysis reads it, and every
+body assigning to a package-level variable's name when that variable's values are read (from a syntactic
+index per package). Bodies it alone checks on x/tools: about 2,950 → 126 at -j 1 (the others are checked
+anyway by the noreturn/purity facts and SA5012's pairs, so -j 1 barely moves). Medians of 5 alternated
+runs, same machine, md5 dbb0d775 every run:
+
+| -j | main | round 1 | round 2 | wall (all three) |
+|---|---|---|---|---|
+| 1 | 10.056 G | 9.613 G | 9.579 G | 1.02 / 1.00 / 1.01 s |
+| 2 | 10.358 G | 10.262 G | 10.191 G | 0.61 / 0.60 / 0.59 s |
+| 4 | 10.772 G | 10.585 G | 10.503 G | 0.37 / 0.37 / 0.36 s |
+| 10 | 11.330 G | 11.014 G | 10.911 G | 0.23 / 0.23 / 0.23 s |
+
+Still short of 10.0 G at -j 10. Measured why: the nilness answers cost the same at -j 1 and -j 10 (216
+and 223 analyses, 64 and 72 package loads), so they aren't the repeated work; what -j 10 repeats is
+the exported facts of packages not linted yet (23 loads at -j 1, 71 at -j 10) and the imported
+declarations (0.45 G). Tried and dropped: those facts per function in `g.facts` (+0.13 G at -j 10:
+workers asking at once each work the same answers out). Ids per package, for declarations checked once
+into a frozen shared table, were judged too large for the gain (every id column and the interned types
+are per worker, read everywhere; at most 0.45 G): not built. Same output at -j 1, 3 and 10 with every
+issue shown on x/tools, x/net, x/text, x/crypto, x/sys, an older x/tools, tools/variants and tools/synth.
+No language change this round, so no new targeted tests.

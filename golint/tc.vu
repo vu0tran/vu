@@ -185,6 +185,9 @@ type Prog:
   facts: SharedMap[Str, Int] = shared_map()
   fact_busy: Bool = false   # (an answer still being worked out was read: the ones depending on it aren't shared)
   body_nil: {Int: [Int]} = {}
+  # (sc_g3.nil_index: for each depbody package, the functions whose bodies assign (=) each name one of its
+  # package-level variables has)
+  nil_glob: {Int: {Str: [Int]}} = {}
   # (sc_g3.imported_nil: an imported package's assignments and parents, built once for all its functions)
   nil_pk: {Int: NilPk} = {}
   body_even: {Str: Bool} = {}
@@ -1083,6 +1086,7 @@ type NilPk:
   outer: {Int: Int} = {}
   defs: {Int: [Int]} = {}
   busy: Bool = false
+  inc: {Int: Bool} = {}   # (the functions whose checked bodies the tables above include: sc_g3.nil_sync)
 
 # A file's text, or ok false when it can't be read
 type Src:
