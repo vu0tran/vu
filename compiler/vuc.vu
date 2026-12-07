@@ -4491,6 +4491,7 @@ type G:
   # What a function may change under each of its var parameters (wp_prepare): name#j -> the paths
   # (soft_path's form; "" all of it); absent: anything. A call passing &x changes only those under x.
   wp: {Str: [Str]} = {}
+  bpred: {Str: Node} = {}    # fn f(c: Byte, ...) -> Bool: return <tests of its Bytes>: name -> that expression (bp_prepare)
   wsub: [Str] = []           # (write_check: the paths under the place that change, while wsub_on)
   wsub_on: Bool = false
   args_fn: Str = ""          # (the function call_args is making the arguments of, set by call_user)
@@ -24521,6 +24522,7 @@ fn scan_test(g: G, var p: ScanPlan, e: Node) -> Str:
     let a = scan_test(g, &p, e.kids[0])
     if a == "!": return "!"
     return sm_not(a)
+  if k == "call": return scan_pred(g, &p, e)
   if k != "bin" or e.kids.len != 2: return "!"
   if e.op == "and" or e.op == "or":
     let a = scan_test(g, &p, e.kids[0])
@@ -24538,6 +24540,39 @@ fn scan_test(g: G, var p: ScanPlan, e: Node) -> Str:
   # (at least one side read at the counter: a test of loop-invariant Bytes alone isn't worth one)
   if not a.startswith("vu_sl") and not b.startswith("vu_sl"): return "!"
   return "((vu_b16)(" + a + " " + op + " " + b + "))"
+
+# is_letter(s[i]): a call of a function that only tests its Bytes (bp_prepare), tested in place, its
+# parameters standing for the arguments (each a read at the counter or a Byte the same on every pass)
+fn scan_pred(g: G, var p: ScanPlan, e: Node) -> Str:
+  if e.kids.len < 2 or e.kids[0].k != "name" or not (e.kids[0].name in g.bpred): return "!"
+  let fname = e.kids[0].name
+  if lookup(g, fname) >= 0 or not (fname in g.fns): return "!"
+  let ps = g.fns[fname].params
+  if e.kids.len - 1 != ps.len: return "!"
+  var ops: [Str] = []
+  for j in 1..e.kids.len:
+    let a = e.kids[j]
+    if a.k != "arg" or a.name != "" or a.flag or a.kids.len != 1: return "!"
+    let o = scan_operand(g, &p, a.kids[0])
+    if o == "!": return "!"
+    ops.push(o)
+  # (its names are its parameters and Byte consts: none may be a local here, or an alias)
+  var names: [Str] = []
+  bp_names(g.bpred[fname], &names)
+  for nm in names:
+    if nm in p.alias or nm == p.ctr: return "!"
+    var isp = false
+    for pa in ps:
+      if pa.name == nm: isp = true
+    if not isp and lookup(g, nm) >= 0: return "!"
+  for j in 0..ps.len: p.alias[ps[j].name] = ops[j]
+  let r = scan_test(g, &p, g.bpred[fname])
+  for pa in ps: p.alias.remove(pa.name)
+  return r
+
+fn bp_names(e: Node, var out: [Str]):
+  if e.k == "name": out.push(e.name + "")
+  for k in e.kids: bp_names(k, &out)
 
 # The masks while following a body: U (running, not stepped), S (running, stepped once), D (done).
 type ScanFlow:
@@ -25849,6 +25884,35 @@ fn wp_prepare(var g: G, items: [Node]):
         if not same_strs(now, g.wp[k]):
           g.wp[k] = now
           changed = true
+
+# Functions of Bytes that only test them (fn is_letter(c: Byte) -> Bool: return c >= 'a' and ...): the
+# expression each returns, for the 16-byte scans (scan_test), which test it in place of the call.
+fn bp_prepare(var g: G, items: [Node]):
+  var found: {Str: Node} = {}
+  for name, f in g.fns:
+    if f.item < 0 or name in g.fn_inst or name in g.extern_fns or name in g.gfn_nodes or f.ret != "Bool" or f.fails: continue
+    if f.params.len == 0 or f.params.len > 4: continue
+    let it = items[f.item]
+    if it.k != "fn" or it.op != "" or it.kids.len < 2: continue
+    var ok = true
+    var ps: [Str] = []
+    for pa in f.params:
+      if pa.ty != "Byte" or pa.is_var or pa.is_own: ok = false
+      ps.push(pa.name + "")
+    if not ok: continue
+    let body = it.kids[1]
+    if body.kids.len != 1 or body.kids[0].k != "return" or body.kids[0].kids.len != 1: continue
+    if bp_ok(g, body.kids[0].kids[0], ps): found[name] = copy_node(body.kids[0].kids[0])
+  swap(&g.bpred, &found)
+
+fn bp_ok(g: G, e: Node, ps: [Str]) -> Bool:
+  if e.k == "bool" or e.k == "char": return true
+  if e.k == "int": return not e.big and e.ival >= 0 and e.ival <= 255
+  if e.k == "name": return has_str(ps, e.name) or (e.name in g.consts and g.consts[e.name] == "Byte")
+  if e.k == "un": return e.op == "not" and e.kids.len == 1 and bp_ok(g, e.kids[0], ps)
+  if e.k != "bin" or e.kids.len != 2: return false
+  if e.op != "and" and e.op != "or" and e.op != "==" and e.op != "!=" and e.op != "<" and e.op != "<=" and e.op != ">" and e.op != ">=": return false
+  return bp_ok(g, e.kids[0], ps) and bp_ok(g, e.kids[1], ps)
 
 fn same_strs(a: [Str], b: [Str]) -> Bool:
   if a.len != b.len: return false
@@ -27328,6 +27392,7 @@ fn build(var g: G, items: [Node]) -> Str:
     vr_prepare(&g, items)
     vl_prepare(&g, items)
     wp_prepare(&g, items)
+    bp_prepare(&g, items)
     field_ranges(&g, items)
   var qi = 0
   while qi < g.fn_queue.len:   # registers types as it goes, and generic instances as they're used

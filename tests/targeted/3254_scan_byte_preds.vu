@@ -1,0 +1,61 @@
+# attack: Byte-test functions (is_letter, is_digit, a const, two parameters) called in loops scanned 16 bytes at a time, a local shadowing the const, UTF-8 bytes, runs past a block
+# expect: output 12190 1500 7500 34 4 3
+const SEP: Byte = ','
+
+fn is_letter(c: Byte) -> Bool:
+  return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' or c >= 128
+
+fn is_digit(c: Byte) -> Bool:
+  return c >= '0' and c <= '9'
+
+fn is_sep(c: Byte) -> Bool:
+  return c == SEP or c == ';'
+
+fn same(a: Byte, b: Byte) -> Bool:
+  return a == b
+
+fn words(s: Str) -> Int:
+  let n = s.len
+  var i = 0
+  var w = 0
+  while i < n:
+    if is_letter(s[i]):
+      let st = i
+      i += 1
+      while i < n and (is_letter(s[i]) or is_digit(s[i])): i += 1
+      w += i - st
+    else: i += 1
+  return w
+
+fn seps(s: Str) -> Int:
+  var i = 0
+  var k = 0
+  while i < s.len:
+    while i < s.len and not is_sep(s[i]): i += 1
+    if i < s.len:
+      k += 1
+      i += 1
+  return k
+
+fn seps2(s: Str) -> Int:
+  let SEP = 5
+  var i = 0
+  var k = 0
+  while i < s.len:
+    while i < s.len and not is_sep(s[i]): i += 1
+    if i < s.len:
+      k += SEP
+      i += 1
+  return k
+
+fn run_of(s: Str, at: Int) -> Int:
+  var i = at
+  while i + 1 < s.len and same(s[i], s[i + 1]): i += 1
+  return i - at
+
+fn main():
+  var s = ""
+  for r in 0..300: s += "ab_c{r} 9x,;;  é{r % 7}zz_Y,aaaaaaaaaaaaaaaaaaaaaaaaa;q "
+  var SEP = 3
+  let t = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"
+  print("{words(s)} {seps(s)} {seps2(s)} {run_of(t, 0)} {run_of(t, 30)} {SEP}")
