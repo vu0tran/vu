@@ -9990,9 +9990,11 @@ Tests 2919 (alignments, fills including `:`, `'` and `\`, Str precision and zero
 numbers, hex, Floats, Bools, an expression; expected from Python's `format()`), 2920 (126 method calls
 over widths -1 to 9, fills, non-ASCII, a slice receiver, a width from `arg()`; expected from Python),
 2921-2926 (a two-character fill panics, `{s:>4x}`, width 1001, a panic message with alignment, wrong
-arguments). Attack: 1,600 random (value, spec) pairs over Str, Int, Int's ends, hex, Float and Bool,
-built as a print, a let and `+=`, against Python's `format()`: all equal (one also run under ASan and
-UBSan with the C audited). A second round (struct fields, list elements, a call's Str, a generic `T`
+arguments). Attack rounds: 1. 1,600 random (value, spec) pairs over Str, Int, Int's ends, hex, Float
+and Bool, built as a print, a let and `+=`, against Python's `format()`. Found: a Str with a zero
+flag (`{s:<0.0}`, `{s:05}`) was refused, where Python fills with zeros; it now does, and then all
+1,600 were equal (one program also run under ASan and UBSan with the C audited). Also found writing
+the tests: a `:` fill (`{x::>8}`) read as part of the expression; the parser now takes it. 2. A second round (struct fields, list elements, a call's Str, a generic `T`
 as Str, Int, Bool and Float, a nested string, Byte, `eprint`, width 1000) found nothing.
 
 ## Small syntax: a match doesn't freeze what it matched where it needn't (branch vu-syntax7)
@@ -10041,3 +10043,12 @@ the same program in Python), 2933-2936 (`[..]`, a call's result, an open slice p
 a view to the end freezes its list), selfhost r41_slice_all and t41_slice_open (a `]` on the next
 line). Attack round (trimming loops, a splitting loop, a generic `[T]`, a field assigned its own
 slice, empty Strs, `s[s.len..]`, VU_SPLIT=always): nothing found.
+
+These six features (branch vu-syntax7) together: the whole targeted suite passed (1,624 passed, 0
+failed, macOS, VU_TARGETED_JOBS=5), `tests/run_fmt.sh` passed (3,031: every file formats to itself and
+compiles to the same C), `tests/run_tools.py` passed (31), and `tests/run_selfhost.sh` gave the 4 new
+cases as recorded, with the two failures it gives on macOS before this branch too (r22_13_chain_20000,
+which Apple clang crashes on, and the seed check, which builds without build.sh's VU_MEMO=off). The
+new output tests also ran as debug builds and with VU_SPLIT=always. Not checked: the full gate,
+Linux (LeakSanitizer; `tests/run_modules.py` needs it, so 66_or_arms ran only through tests/try.sh),
+arm64.
