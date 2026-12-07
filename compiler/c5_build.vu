@@ -5041,6 +5041,214 @@ fn split_parts(rest: Str, size: Int) -> [Str]:
     if cur != "": parts.push(cur)
   return parts
 
+# A split build's parts, arranged so that the C compiler inlines across them about as it does in one
+# file (vgolint split: 4.3% more instructions than one file without this, 0.5% fewer with it):
+#   - a function of up to SPLIT_COPY_LINES lines of C (with no state of its own, no glue) is copied,
+#     static inline and renamed vu_cp_..., into every part that calls it, and the calls there call the
+#     copy (one more level for what the copies call), so the C compiler can inline it there;
+#   - a function named only in its own part is static there, so the C compiler can inline it into
+#     its one caller and drop it, as in one file;
+#   - each part declares the functions it names (the header keeps only those it names itself), so a
+#     part's C, and its key in the cache, changes only when what it uses changes: an edit that shifts
+#     a function's generated parameter names no longer changes the header and every part with it.
+# (No copies in a quick build, -O0, which inlines nothing.) Returns the header, then each part's C.
+const SPLIT_COPY_LINES = 80
+
+# The function a piece of C defines or declares: the first name followed by '(' on its first line.
+fn sp_name(f: Str) -> Str:
+  var i = 0
+  let n = f.len
+  while i < n and f[i] != '\n':
+    if is_name_start(f[i]):
+      var j = i + 1
+      while j < n and is_name_char(f[j]): j += 1
+      if j < n and f[j] == '(' and f[i..j] != "__attribute__": return f[i..j]
+      i = j
+    elif is_digit(f[i]):
+      while i < n and is_name_char(f[i]): i += 1
+    else: i += 1
+  return ""
+
+# Where the next name that may be one of the program's functions (fn..., vu_lam...) starts in t at or
+# after from, outside C's strings, characters and comments (t.len when none); it runs to sp_end.
+fn sp_next(t: Str, from: Int) -> Int:
+  var i = from
+  let n = t.len
+  while i < n:
+    let b = t[i]
+    if b == '"' or b == '\'':
+      i += 1
+      while i < n and t[i] != b:
+        if t[i] == '\\': i += 1
+        i += 1
+      i += 1
+    elif b == '/' and i + 1 < n and t[i + 1] == '*':
+      let e = t.find("*/", i + 2)
+      if e < 0: return n
+      i = e + 2
+    elif b == '/' and i + 1 < n and t[i + 1] == '/':
+      let e = t.find("\n", i)
+      if e < 0: return n
+      i = e
+    elif is_name_start(b):
+      if (b == 'f' and i + 2 < n and t[i + 1] == 'n') or (b == 'v' and i + 6 < n and t[i + 1] == 'u' and t[i + 2] == '_' and t[i + 3] == 'l' and t[i + 4] == 'a' and t[i + 5] == 'm'): return i
+      while i < n and is_name_char(t[i]): i += 1
+    elif is_digit(b):
+      while i < n and is_name_char(t[i]): i += 1
+    else: i += 1
+  return n
+
+fn sp_end(t: Str, i: Int) -> Int:
+  var j = i
+  while j < t.len and is_name_char(t[j]): j += 1
+  return j
+
+# The program's functions t names, as indexes into idx, each once (mark holds stamp for those seen).
+fn sp_refs(t: Str, idx: {Str: Int}, var mark: [Int], stamp: Int) -> [Int]:
+  var out: [Int] = []
+  var i = sp_next(t, 0)
+  while i < t.len:
+    let j = sp_end(t, i)
+    let s = t[i..j]
+    if s in idx:
+      let k = idx[s]
+      if mark[k] != stamp:
+        mark[k] = stamp
+        out.push(k)
+    i = sp_next(t, j)
+  return out
+
+# t with each call of a function in ren (its name, then '(') calling vu_cp_NAME instead.
+fn sp_rename(t: Str, ren: {Str: Int}) -> Str:
+  var out = ""
+  var from = 0
+  var i = sp_next(t, 0)
+  while i < t.len:
+    let j = sp_end(t, i)
+    if j < t.len and t[j] == '(' and t[i..j] in ren:
+      out += t[from..i] + "vu_cp_"
+      from = i
+    i = sp_next(t, j)
+  return out + t[from..t.len]
+
+# A function's C that can be copied into other parts: small, with no static variable but constant
+# tables (a loop's "failed once" flag must stay one), not an extern function's (the glue is in part 0
+# only), and inlinable.
+fn sp_copyable(f: Str, lines: Int) -> Bool:
+  if not f.startswith("VU_FN ") or f.find("/* vu-extern */", 0) >= 0: return false
+  let nl = f.find("\n", 0)
+  if nl < 0 or f[0..nl].find("noinline", 0) >= 0: return false
+  if f.count("\n") > lines: return false
+  var s = f.find("static ", 0)
+  while s >= 0:
+    if not f[s + 7..f.len].startswith("const "): return false
+    s = f.find("static ", s + 7)
+  return true
+
+fn split_link(head: Str, glue: Str, parts: [[Str]], copy_lines: Int) -> [Str]:
+  var texts: [Str] = []
+  var pid: [Int] = []
+  var idx: {Str: Int} = {}
+  for p in 0..parts.len:
+    for f in parts[p]:
+      let nm = sp_name(f)
+      texts.push(f + "")
+      pid.push(p)
+      if nm != "" and not (nm in idx): idx[nm] = texts.len - 1
+  let nc = texts.len
+  # the header's declarations of them (one line each), and what else in it (or the glue) names them
+  var proto: [Str] = []
+  for c in 0..nc: proto.push("")
+  var hl = head.split("\n")
+  var hrest = glue + ""
+  var isproto = [false] * hl.len
+  for li in 0..hl.len:
+    let ln = hl[li]
+    if ln.startswith("VU_FN ") and ln.endswith(");"):
+      let nm = sp_name(ln)
+      # (only names sp_next stops at are followed: other declarations stay)
+      if nm in idx and (nm.startswith("fn") or nm.startswith("vu_lam")):
+        let k = idx[nm]
+        if proto[k] == "":
+          proto[k] = ln + ""
+          isproto[li] = true
+          continue
+    hrest += ln + "\n"
+  var mark = [0] * nc
+  var stamp = 1
+  var href = [false] * nc
+  for r in sp_refs(hrest, idx, &mark, stamp): href[r] = true
+  var refs: [[Int]] = []
+  var small = [false] * nc
+  var shared = [false] * nc
+  for c in 0..nc:
+    stamp += 1
+    refs.push(sp_refs(texts[c], idx, &mark, stamp))
+    # (a function sp_next doesn't stop at keeps its declaration in the header, proto[c] "": it stays
+    # as it was)
+    small[c] = proto[c] != "" and sp_copyable(texts[c], copy_lines)
+    shared[c] = href[c] or proto[c] == "" or not texts[c].startswith("VU_FN ")
+  for c in 0..nc:
+    for r in refs[c]:
+      if r != c and (pid[r] != pid[c] or small[c]): shared[r] = true
+  var out: [Str] = []
+  var nh = ""
+  for li in 0..hl.len:
+    if isproto[li]:
+      let k = idx[sp_name(hl[li])]
+      if not href[k]: continue
+    nh += hl[li]
+    if li + 1 < hl.len: nh += "\n"
+  out.push(nh)
+  var seen = [0] * nc
+  var c0 = 0
+  for p in 0..parts.len:
+    stamp += 1
+    var c1 = c0
+    while c1 < nc and pid[c1] == p: c1 += 1
+    # what the part names, with the small functions of other parts it calls (and what those call)
+    var used: [Int] = []
+    var todo: [Int] = []
+    for c in c0..c1:
+      seen[c] = stamp
+      used.push(c)
+      todo.push(c)
+    var need: [Int] = []
+    var t = 0
+    while t < todo.len:
+      let c = todo[t]
+      t += 1
+      for r in refs[c]:
+        if seen[r] != stamp:
+          seen[r] = stamp
+          used.push(r)
+          if small[r]:
+            need.push(r)
+            todo.push(r)
+    used.sort()
+    need.sort()
+    var pre = ""
+    for r in used:
+      if proto[r] == "" or href[r]: continue
+      if shared[r]: pre += proto[r] + "\n"
+      else: pre += "static " + proto[r][6..proto[r].len] + "\n"
+    var ren: {Str: Int} = {}
+    var body = ""
+    for r in need:
+      let nm = sp_name(proto[r])
+      ren[nm] = 1
+      let pr = proto[r][6..proto[r].len]
+      let at = pr.find(nm + "(", 0)
+      pre += "static inline " + pr[0..at] + "vu_cp_" + pr[at..pr.len] + "\n"
+      body += "\n/* vu-part */\nstatic inline " + texts[r][6..texts[r].len] + "\n"
+    for c in c0..c1:
+      if shared[c]: body += "\n/* vu-part */\n" + texts[c] + "\n"
+      else: body += "\n/* vu-part */\nstatic " + texts[c][6..texts[c].len] + "\n"
+    if need.len > 0: body = sp_rename(body, ren)
+    out.push(pre + body)
+    c0 = c1
+  return out
+
 # What the C includes from extern blocks' C files (and the files those include with quotes, one
 # level down): it isn't in the C, so the build caches' keys add it.
 fn glue_text(fs: Fs, csrc: Str) -> Str:
@@ -5091,22 +5299,42 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   # (parts of about 3,000 lines for a quick build, where a rebuild compiles one; 12,000 for an
   # optimized one, where each part's fixed cost is larger: 10% less time than 6,000 on bench/rebuild)
   var size = 12000
+  var opt = true
   for a in cflags:
-    if a == "-O0": size = 3000
+    if a == "-O0":
+      size = 3000
+      opt = false
   # (VU_SPLIT_LINES: the parts' size, for tests that want several parts of a small program)
   let sl = int(os.env("VU_SPLIT_LINES")) else 0
   if sl > 0: size = sl
   # (an extern function's body calls the glue, which part 0 alone includes: it goes in part 0)
-  var part0 = ""
+  var lists: [[Str]] = [[]]
   for p in split_parts(csrc[at + 15..csrc.len], size):
-    var rest = ""
+    var rest: [Str] = []
     for f in p.split("\n/* vu-part */\n"):
       if f.startswith("VU_FNI "): head += f + "\n"
-      elif f.find("/* vu-extern */", 0) >= 0: part0 += "\n/* vu-part */\n" + f
-      elif f != "": rest += "\n/* vu-part */\n" + f
-    if rest != "": parts.push(rest)
+      elif f.find("/* vu-extern */", 0) >= 0: lists[0].push(f + "")
+      elif f != "": rest.push(f + "")
+    if rest.len > 0: lists.push(rest)
   # (part 0's key holds the glue files it includes, which aren't in the C here)
   let glue = glue_text(fs, head)
+  # (the parts arranged for inlining across them: split_link; VU_SPLIT_LINK=off for comparisons)
+  var part0 = ""
+  if os.env("VU_SPLIT_LINK") == "off":
+    for f in lists[0]: part0 += "\n/* vu-part */\n" + f
+    for k1 in 1..lists.len:
+      var rest = ""
+      for f in lists[k1]: rest += "\n/* vu-part */\n" + f
+      parts.push(rest)
+  else:
+    # (VU_SPLIT_COPY_LINES: the copies' size limit, for measuring; 0 for none)
+    var cl = SPLIT_COPY_LINES
+    if not opt: cl = 0
+    if os.env("VU_SPLIT_COPY_LINES") != "": cl = int(os.env("VU_SPLIT_COPY_LINES")) else cl
+    let linked = split_link(head, glue, lists, cl)
+    head = linked[0] + ""
+    part0 = linked[1] + ""
+    for k1 in 2..linked.len: parts.push(linked[k1] + "")
   let ncpu = int((os.output(["getconf", "_NPROCESSORS_ONLN"]) else "1").strip()) else 1
   var home = os.env("XDG_CACHE_HOME")
   if home == "" and os.env("HOME") != "": home = os.env("HOME") + "/.cache"
