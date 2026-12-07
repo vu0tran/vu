@@ -2199,8 +2199,25 @@ fn spare_kind(n: Node) -> Str:
     if not all_text(e): return "strb"
     if n.flag and text_of(e) == "": return "str0"
     return ""
-  if e.k == "bin" and e.op == "+" and plus_text(e): return "strb"
+  if e.k == "bin" and e.op == "+" and plus_text(e):
+    # (let x = s.f + "" is a view instead: copied_place)
+    if not n.flag and copy_chain(e): return ""
+    return "strb"
   return ""
+
+# s.f + "" or "" + s.f, s.f a name, field or element (a chain of them from a name)
+fn copy_chain(e: Node) -> Bool:
+  if e.kids.len != 2: return false
+  var side = -1
+  if empty_text(e.kids[1]): side = 0
+  elif empty_text(e.kids[0]): side = 1
+  if side < 0: return false
+  return name_chain(e.kids[side])
+
+fn name_chain(e: Node) -> Bool:
+  if e.k == "name": return true
+  if e.k == "field" or e.k == "index": return name_chain(e.kids[0])
+  return false
 
 # (a + chain with a string literal among its operands is a Str: Vu adds strings only to strings)
 fn plus_text(e: Node) -> Bool:
@@ -2390,8 +2407,15 @@ fn s_let(var g: G, n: Node) -> Bool:
     let roots = vr_roots(&g, e)
     if roots.len > 0: return vr_let(&g, n, roots)
   var c = CT("", "")
-  if not n.flag and (e.k == "name" or e.k == "field" or e.k == "index"):
-    let r = gen(&g, e, ty)
+  # let x = s.f + "" (the way Vu code copies a string it keeps while s changes): x is a view of s.f, as
+  # with let x = s.f, and takes its own copy only if s.f is about to change while x is in scope
+  # (soft_copy): the same text either way, and most such copies are never needed
+  var pe = -1
+  if not n.flag and spare < 0 and (ty == "" or ty == "Str") and e.k == "bin" and copy_chain(e): pe = copied_place(&g, e)
+  if not n.flag and (e.k == "name" or e.k == "field" or e.k == "index" or pe >= 0):
+    var r = GR("", "", no_place())
+    if pe >= 0: r = gen(&g, e.kids[pe], ty)
+    else: r = gen(&g, e, ty)
     if r.p.ok and r.ty == "Str" and (ty == "" or ty == "Str") and str_copies(g, r.p):
       # let x = a string kept elsewhere (a field, an element, a borrowed variable, or a local used
       # again): x points to it instead of copying it. If what it points into is about to change (or
@@ -2401,16 +2425,22 @@ fn s_let(var g: G, n: Node) -> Bool:
       let ov = new_var(&g, "$" + ot, "Str", ot, "local", true, false, n.line)
       declare(&g, ov)
       emit(&g, "vu_str " + ot + " = {{0}};")
+      # (x holds the string's pointer and length, not where the string is kept: a push onto the list
+      # holding it, or onto any list above, moves the string but not its bytes, so x needs no copy
+      # then: "@", soft_overlap)
+      let hv = tmp(&g)
       let vc = var_cname(&g, n.name)
       let v = new_var(&g, n.name, "Str", vc, "view", false, true, n.line)
       declare(&g, v)
-      emit(&g, "vu_str *" + vc + " = &" + r.p.code + ";")
+      emit(&g, "vu_str " + hv + " = vu_str_lend(&" + r.p.code + "); vu_str *" + vc + " = &" + hv + ";")
       hc_decl(&g, v)
       let si = g.scopes.len - 1
       g.scopes[si].softs.push(v)
       g.scopes[si].soft_roots.push(soft_root(g, r.p.root))
       g.scopes[si].soft_owns.push(ot)
       soft_path_push(&g, si, r.p)
+      let k = g.scopes[si].soft_paths.len - 1
+      if g.scopes[si].soft_paths[k] != "?": g.scopes[si].soft_paths[k] = "@" + g.scopes[si].soft_paths[k]
       return false
     if r.p.ok and not is_copy(g, r.ty) and r.ty != "Str" and (not r.p.is_name or g.vars[r.p.root].kind != "local" or g.vars[r.p.root].frozen.len > 0):
       # The value can't be moved (it's part of something, or borrowed), so `let` names it instead:
@@ -2524,6 +2554,19 @@ fn nl_let(var g: G, n: Node) -> Bool:
     g.spare_of[v] = sv
     spare_note(&g, n)
   return false
+
+# s.f + "" or "" + s.f, where s.f is a string in a variable, a field or an element: the side that's
+# the place (-1: e is something else)
+fn copied_place(var g: G, e: Node) -> Int:
+  if e.op != "+" or e.kids.len != 2: return -1
+  var side = -1
+  if empty_text(e.kids[1]): side = 0
+  elif empty_text(e.kids[0]): side = 1
+  if side < 0: return -1
+  let k = e.kids[side].k
+  if k != "name" and k != "field" and k != "index": return -1
+  if probe_type(&g, e.kids[side]) != "Str" or not place(&g, e.kids[side]).ok: return -1
+  return side
 
 # let x = s[a..b] of a string in a variable (or a field, an element): x is a view of those bytes in s,
 # copying nothing, like let x = s (above). If s is about to change or be moved while x is in scope,
