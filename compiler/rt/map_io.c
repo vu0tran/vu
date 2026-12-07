@@ -53,8 +53,10 @@ struct ME_@@M@@ { @@KC@@ key; @@VC@@ val; };
 #ifndef VU_DMIN
 #define VU_DMIN 8
 #endif
-/* (the lookups and inserts below are inlined wherever they're called: a dense map's then costs no call,
-   and a hashed map's one call, not two; vgolint 0.9% fewer instructions, CHANGELOG.md) */
+/* (the lookups below are inlined wherever they're called: a dense map's then costs no call, and a
+   hashed map's one call, not two; CHANGELOG.md. Not the inserts (mput, mset, mslot): forced into every
+   caller, they made Apple clang 21 at -O1 miscompile a loop in vuc's fn_stmts (IndVarSimplify turned
+   its exit test into `len == 1`, so it ran past the end), as tests/run_selfhost.sh builds the seed) */
 #ifndef VU_MAI
 #define VU_MAI __attribute__((always_inline))
 #endif
@@ -770,7 +772,7 @@ static inline bool vu_mvfresh_@@M@@(@@M@@ *m, uint64_t o, @@KC@@ *k) {
     if (kv < m->dlo) m->dlo = kv;
     return true;
 }
-static inline VU_MAI void vu_mput_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
+static inline void vu_mput_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
     if (m->dmode & 1) {
         uint64_t o = (uint64_t)(int64_t)*k - (uint64_t)m->dbase;
         if (o < (uint64_t)m->nidx) {
@@ -781,7 +783,7 @@ static inline VU_MAI void vu_mput_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take
     }
     vu_mputx_@@M@@(m, k, v, take);
 }
-static inline VU_MAI void vu_mset_@@M@@(@@M@@ *m, const @@KC@@ *k, @@VC@@ v, int line) { (void)line; vu_mput_@@M@@(m, (@@KC@@ *)k, v, false); }
+static inline void vu_mset_@@M@@(@@M@@ *m, const @@KC@@ *k, @@VC@@ v, int line) { (void)line; vu_mput_@@M@@(m, (@@KC@@ *)k, v, false); }
 /* Takes ownership of *k: the map keeps it, or frees it if the key was already there. */
 static inline void vu_mtake_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, int line) { (void)line; vu_mput_@@M@@(m, k, v, true); }
 static inline VU_MAI @@VC@@ *vu_mget_@@M@@(@@M@@ *m, const @@KC@@ *k, int line) {
