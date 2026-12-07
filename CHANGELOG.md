@@ -9894,3 +9894,19 @@ with 50889eb2's compiler); tests/try.sh on
 and VU_TRACE) with gcc-14 -Wall -Wextra: no warnings from it. Not checked: the full gate (not run for
 this batch), Linux, arm64 and OpenMP builds, and the exported-function half of `vu_par_mine` (as
 before).
+
+## Small syntax: not in (branch vu-syntax7)
+
+`x not in xs` was a parse error ("expected end of line, found 'not'"), so code wrote `not (x in xs)`.
+The parser now reads `not` followed by `in` after a value as one comparison and builds the same
+node `not (x in xs)` would (`bin in` under `un not`, c1_front.vu `parse_cmp`), so everything after it
+(the inline compare against a literal list, the hash index search, the Str hash reuse, `vu check
+--checks`) sees what it saw before. It sits where `in` sits: a comparison that doesn't chain
+(`a not in b == c` is "comparisons can't be chained"). A `not` after a value without `in` says so
+("'not' after a value: write 'x not in xs', or 'not x' before the value"). `vu fmt` keeps it as
+written (it's token based; `4  not   in xs` becomes `4 not in xs`). Inside brackets, `not` and `in`
+may sit on different lines; outside, a line ending in `not` is an error.
+
+Tests 2900 (lists, maps, substrings, literal lists, generics, a closure, a comprehension filter, a
+`while` condition, `not x not in xs`; expected output from the same program in Python), 2901-2902
+(rejects), selfhost r41_not_newline_in and t41_not_in_bracket_newline.

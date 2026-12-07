@@ -539,6 +539,14 @@ xs.largest(fn(a, b) => a > b)   # generic functions infer from the receiver
 
 ## Operators
 
+`x in xs` asks whether a list holds a value, a map a key, or a Str a substring; `x not in xs` is
+`not (x in xs)`, at the same precedence (a comparison: `a not in b == c` is an error, as any chain).
+
+```
+if k not in seen: seen[k] = true
+if word not in ["if", "else"]: names.push(word)
+```
+
 A program can define `+ - * / %` for its own structs and enums, and `-` alone (negation), with a
 function named by the operator. `v += w` is then `v = v + w`.
 

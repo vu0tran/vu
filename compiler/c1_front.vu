@@ -3568,11 +3568,17 @@ fn at_compare(p: Parser) -> Bool:
   if peek_k(p, 0) == "op":
     let v = peek_v(p, 0)
     return v == "==" or v == "!=" or v == "<" or v == ">" or v == "<=" or v == ">="
-  return at_kw(p, "in")
+  return at_kw(p, "in") or at_not_in(p)
+
+# 'a not in b' is 'not (a in b)': the same 'in' node, under a 'not'
+fn at_not_in(p: Parser) -> Bool:
+  return at_kw(p, "not") and peek_k(p, 1) == "kw" and peek_v(p, 1) == "in"
 
 fn parse_cmp(var p: Parser) -> Node:
   var left = parse_binary(&p, 0)
   if at_compare(p):
+    let negate = at_not_in(p)
+    if negate: p.i += 1
     let t = advance(&p)
     let r = parse_binary(&p, 0)
     var nb = new_node(&p, "bin", t.line)
@@ -3580,7 +3586,13 @@ fn parse_cmp(var p: Parser) -> Node:
     nb.kids.push(left)
     nb.kids.push(r)
     left = nb
+    if negate:
+      var nn = new_node(&p, "un", t.line)
+      nn.op = "not"
+      nn.kids.push(left)
+      left = nn
     if at_compare(p): report(p.ctx, t.line, "comparisons can't be chained; use 'and'")
+  elif at_kw(p, "not"): report(p.ctx, cur_line(p), "'not' after a value: write 'x not in xs', or 'not x' before the value")
   return left
 
 fn level_has(level: Int, v: Str) -> Bool:
