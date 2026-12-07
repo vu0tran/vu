@@ -1,0 +1,8 @@
+# attack: a program with no list of Strs (vu_sdrop_n unused) and no exported functions (VU_NO_LIB) builds clean under the warning audit
+# expect: output 332833500
+fn main():
+  var xs: [Int] = []
+  for i in 0..1000: xs.push(i * i)
+  var s = 0
+  for x in xs: s += x
+  print("{s}")

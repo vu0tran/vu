@@ -1,0 +1,40 @@
+# attack: lists of Strs dropped with the frees inline (vu_sdrop_n): every string size class and the edges around them, static text, empty strings, split views, slices, concatenations; lists dropped whole, reassigned, popped, kept in a list of lists and in a struct field (checked in Python)
+# expect: output 11541626
+type Bag:
+  name: Str
+  items: [Str]
+
+fn mk(n: Int, c: Str) -> Str:
+  var s = ""
+  for i in 0..n: s += c
+  return s
+
+fn build(r: Int) -> [Str]:
+  var xs: [Str] = []
+  let sizes = [0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 1000, 5000]
+  for n in sizes: xs.push(mk(n + r % 3, "ab"))
+  xs.push("static")
+  xs.push("")
+  let line = "alpha,beta,{r},gamma,delta"
+  for p in line.split(","): xs.push(p)
+  let parts = line.split(",")
+  xs.push(parts[2] + "!")
+  xs.push(xs[3] + xs[4])
+  return xs
+
+fn main():
+  var total = 0
+  var keep: [[Str]] = []
+  for r in 0..300:
+    var xs = build(r)
+    for x in xs: total += x.len
+    if r % 50 == 0: keep.push(build(r + 1))
+    if r % 7 == 0:
+      xs = []
+    while xs.len > 20: total += xs.pop().len
+    var b = Bag("b{r}", build(r * 2))
+    total += b.items.len + b.name.len
+    b.items = build(1)
+    total += b.items[22].len
+  for k in keep: total += k.len + k[20].len
+  print("{total}")

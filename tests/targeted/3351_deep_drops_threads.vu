@@ -1,0 +1,36 @@
+# attack: map trees deeper than the drop-depth limit (the deferred path) built and freed in eight tasks at once, in a par loop and on main, with strings carved on every thread: the drop depth and carve cursors are per thread (checked in Python)
+# expect: output 15243360 1351880 1363890
+type J:
+  Leaf
+  Obj(m: {Str: J})
+
+fn deep(n: Int, tag: Int) -> Int:
+  var cur = Leaf
+  var w = 0
+  for i in 0..n:
+    var m: {Str: J} = {}
+    m["c"] = cur
+    m["k{i % 5}"] = Leaf
+    var s = "{tag}-{i}-"
+    for j in 0..i % 40: s += "x"
+    w += s.len
+    cur = Obj(m)
+  return w
+
+fn work(id: Int, own out: Chan[Int]):
+  var s = 0
+  for r in 0..3: s += deep(20000 + id * 1000, id)
+  out.send(s)
+
+fn main():
+  let out: Chan[Int] = chan(8)
+  for id in 0..8: spawn work(id, out)
+  var total = 0
+  for _ in 0..8: total += out.recv() else 0
+  var sums: [Int] = []
+  for i in 0..16: sums.push(0)
+  par for i in 0..16:
+    sums[i] = deep(3000 + i, 100 + i)
+  var p = 0
+  for v in sums: p += v
+  print("{total} {p} {deep(50000, 7)}")

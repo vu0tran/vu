@@ -10650,3 +10650,56 @@ Not measured: Linux. glibc's malloc gives blocks over its mmap threshold (128 KB
 such blocks are freed) back with munmap and trims the heap's top past M_TRIM_THRESHOLD, so there
 churn could show up as faults where macOS showed none; tests/run_memory.sh reads /proc and so passes
 vacuously here.
+
+## Thread-locals without a call, lean drops of Str lists (branch vu-hot10)
+
+Three runtime changes found by profiling vgolint and the compiler, all automatic, with the same output:
+
+- **Carve cursors and the map drop depth in the per-thread pools.** The cursors of the 64 KB carving
+  slabs (5 string classes, every list size) and the depth counter of nested map drops were `__thread`
+  variables. On macOS each access is a call to `_tlv_get_addr` (about 12 instructions). They now live
+  in the string and list pools, which are already reached through the fast thread-local slot (`VU_FTL`).
+- **Par loops' per-thread state in one FTL, and no library check outside libraries.** The state of
+  automatic par loops (a pipeline's count, the nesting depth, a reduction's failure flag, the jump
+  buffer) was in four `__thread` variables; it is now one struct behind one fast slot. A program with
+  no exported functions is built with `VU_NO_LIB`, so the checks for whether a library call is
+  running (`vu_lib_jmp != NULL`) become constants that the C compiler removes.
+- **A list of Strs is dropped with the frees inline.** `vu_sdrop_n` looks up the thread's string pool
+  once for the whole list and puts each owned buffer back on its class's free list directly. Views,
+  static text and empty strings are skipped as before, and a full free list or a big string takes the
+  old path.
+
+Measured against main 244f2a0a (instructions retired, medians of 5 to 7 alternated runs, every output
+identical; Apple M1 Max):
+
+| program | before | after |
+|---|---|---|
+| vgolint -j 1 | 9.846 G | 9.802 G (-0.45%) |
+| vgolint -j 10 | 11.288 G | 11.245 G (-0.38%) |
+| compiler checking itself (built by build.sh) | 1.757 G | 1.749 G (-0.46%) |
+| compiler checking itself (split --release build) | 1.962 G | 1.924 G (-1.97%) |
+| vjq --run-tests jq.test | 1.801 G | 1.794 G (-0.35%) |
+| examples/json (22 MB document) | 2.309 G | 2.304 G (-0.21%) |
+| vlint on ts/vtests and probes | 1.701 G | 1.693 G (-0.46%; its runs spread 6-30%, so this is noise) |
+| vtsc, vjq on a big file, the benchmark examples | | unchanged (within 0.15%) |
+
+Tried and dropped: `-O2` instead of `-O3` (vgolint +4.2%). Also looked at: vgolint's file system calls
+(about 2,300 opens and 690 directory reads; `openat` and `getdirentries` cost the same in the kernel,
+and skipping the read at end of file would save about 0.08% but changes behavior); realloc copies
+(about 456 MB, mostly lists of 1 to 64 KB, where growth by remapping would fault more than it saves);
+and lending copies for functions that return another lending function's call (an estimated 0.5% on
+vgolint, not done: it needs a fixed point over the call graph and a change to how calls are generated).
+
+Risks: the fast-slot keys in use are now 6 of 16; the pool structs are larger (cursors for every list
+size class); `VU_NO_LIB` depends on the compiler finding the `(exported functions)` marker in the C it
+writes, and tests/run_lib.sh (16 of 16) checks that libraries still catch panics.
+
+Attack round 1: lists of Strs at every string size class and the sizes on each side of it, mixed with
+static text, empty strings, split views, slices and concatenations, dropped whole, reassigned, popped,
+and kept in a list of lists and in a struct field (3350); map trees deeper than the drop-depth limit
+built and freed in eight tasks at once, in a par loop and on main, with strings carved on every thread
+(3351); and a program with no list of Strs and no exported functions under the warning audit (3352). All
+three were checked in Python. Found nothing. run_quick over par, pipe, autopar, fork-join, reductions,
+drops, carving and slabs passed (307 tests), tests/run_lib.sh passed, and the whole targeted suite
+passed (1,697 tests). Not measured: Linux, where `__thread` costs no call, so the first two changes
+should matter less there.
