@@ -1306,7 +1306,7 @@ fn fmt_cat(tv: Str, spec: Str, val: Str) -> Str:
 fn has_str_parts(var g: G, s: Node) -> Bool:
   for part in s.kids:
     if part.k == "part":
-      if probe_type(&g, part.kids[0]) == "Str": return true
+      if part.v != "" or probe_type(&g, part.kids[0]) == "Str": return true
   return false
 
 fn prefixed(xs: [Str], pre: Str) -> Str:
@@ -1922,7 +1922,29 @@ fn b_sorted(var g: G, e: Node) -> CT:
   return bw_end(&g, a, b, code, t)
 
 fn is_str_method(n: Str) -> Bool:
-  return n == "split" or n == "join" or n == "strip" or n == "lstrip" or n == "rstrip" or n == "startswith" or n == "endswith" or is_text_method(n)
+  return n == "split" or n == "join" or n == "strip" or n == "lstrip" or n == "rstrip" or n == "startswith" or n == "endswith" or is_text_method(n) or n == "ljust" or n == "rjust" or n == "center"
+
+# s.ljust(w), s.rjust(w), s.center(w), and with a fill: s.center(w, "*"): Python's
+fn just_method(var g: G, e: Node) -> CT:
+  let name = e.kids[0].name
+  if any_named(e): err(g, e.line, "." + name + "() takes positional arguments")
+  let na = nargs_of(e)
+  if na != 1 and na != 2: err(g, e.line, "s." + name + "(width) takes a width, and optionally a fill character: s." + name + "(width, \"*\")")
+  let recv = e.kids[0].kids[0]
+  slice_view_ok(&g, recv, e)
+  var how = "'c'"
+  if name == "ljust": how = "'<'"
+  if name == "rjust": how = "'>'"
+  let b = bw_begin(&g, recv, "")
+  if b.ty != "Str": err(g, e.line, "." + name + "() is a Str method; this is " + tn(b.ty))
+  let w = value(&g, e.kids[1].kids[0], "Int")
+  if w.ty != "Int": err(g, e.line, "s." + name + "(width) takes an Int width, not " + tn(w.ty))
+  if na == 1: return bw_end(&g, recv, b, "vu_str_just(&(" + b.code + "), " + w.code + ", " + how + ", NULL, {e.line})", "Str")
+  let a2 = e.kids[2].kids[0]
+  let fb = bw_begin(&g, a2, "")
+  if fb.ty != "Str": err(g, e.line, "s." + name + "(width, fill) takes a Str fill of one character, not " + tn(fb.ty))
+  let inner = bw_end(&g, a2, fb, "vu_str_just(&(" + b.code + "), " + w.code + ", " + how + ", &(" + fb.code + "), {e.line})", "Str")
+  return bw_end(&g, recv, b, inner.code, inner.ty)
 
 # s.find(sub, start): as Python's: the first sub at or after byte start (a negative start counts from
 # the end), or -1.
@@ -2143,6 +2165,7 @@ fn strip_code(name: Str, rc: Str, chars: Str) -> Str:
 fn str_method(var g: G, e: Node) -> CT:
   let name = e.kids[0].name
   if is_text_method(name): return text_method(&g, e)
+  if name == "ljust" or name == "rjust" or name == "center": return just_method(&g, e)
   if any_named(e): err(g, e.line, "." + name + "() takes positional arguments")
   var usage = ""
   if name == "split": usage = "s.split() splits on whitespace; s.split(sep) splits on a Str separator"

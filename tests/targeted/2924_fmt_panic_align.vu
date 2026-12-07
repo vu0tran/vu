@@ -1,0 +1,5 @@
+# attack: a panic message with an aligned interpolation
+# expect: panic bad [    5|ab  ]
+fn main():
+  let n = 5
+  panic("bad [{n:>5}|{"ab":<4}]")

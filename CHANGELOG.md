@@ -9961,3 +9961,36 @@ generic enum, a call's result), 2909-2918 (different names, types, a variant twi
 missing variant and a needless `_` still reported, a name bound on one side only, ok/err, the borrow
 of a list element), tests/modules/66_or_arms (qualified `geo.Circle(_), geo.Square(_)` and variants
 imported with `from`, also with VU_SPLIT=always).
+
+## Small syntax: aligned interpolation and s.ljust / s.rjust / s.center (branch vu-syntax7)
+
+Format specs took a zero flag, a width, a precision and `x`/`e`, for numbers only (`{s:8}` was "format
+specs like :8 apply to numbers, not strings"). They now take Python's alignment and fill before the
+width, `[[fill]align]0?width(.prec)?[xe]?`: `{name:<12}`, `{n:>8}`, `{title:*^30}`, `{n:0<4}`,
+`{x::>8}` (a `:` fill); a Str takes a width (left-aligned by default), a precision that keeps its first N
+characters (`{s:.10}`), and a zero flag that fills with zeros (`{s:05}` is `ab000`, as Python). A
+number or a Bool with an alignment is written as before without its width, then padded. Widths count
+characters as `char_count()` does (code points; a bad UTF-8 stretch counts once): Python's `format()`
+counts code points too, so the results are Python's for valid text. The fill is one ASCII byte, not
+`{` or `}` (Python takes any character; a byte keeps the padding a memset).
+
+The pieces are appended as before and then padded in place by `vu_str_fmt_at` (rt/runtime.c: cut to
+the precision, count, memmove, fill), in all three ways an interpolation is built (a new Str, a print,
+`s += "..."`), and a `panic("...")` message with an aligned piece goes through the Str path (printf
+can't center). Interpolations without an alignment, and every non-Str value without one, compile to
+the same C as before.
+
+`s.ljust(w)`, `s.rjust(w)` and `s.center(w)` take a width from anywhere (a variable width inside the
+braces, `{x:>{w}}`, wasn't added: the method covers it without nested braces in specs), and an
+optional fill of one character (any character: `"x".ljust(4, "中")`; a fill that isn't one character
+is a panic with Python's message). `center` follows Python's `str.center`, which differs from `^`:
+the odd character goes left when the width is odd.
+
+Tests 2919 (alignments, fills including `:`, `'` and `\`, Str precision and zero fill, non-ASCII,
+numbers, hex, Floats, Bools, an expression; expected from Python's `format()`), 2920 (126 method calls
+over widths -1 to 9, fills, non-ASCII, a slice receiver, a width from `arg()`; expected from Python),
+2921-2926 (a two-character fill panics, `{s:>4x}`, width 1001, a panic message with alignment, wrong
+arguments). Attack: 1,600 random (value, spec) pairs over Str, Int, Int's ends, hex, Float and Bool,
+built as a print, a let and `+=`, against Python's `format()`: all equal (one also run under ASan and
+UBSan with the C audited). A second round (struct fields, list elements, a call's Str, a generic `T`
+as Str, Int, Bool and Float, a nested string, Byte, `eprint`, width 1000) found nothing.

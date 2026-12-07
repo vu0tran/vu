@@ -663,9 +663,10 @@ fn str_build_to(var g: G, e: Node, print: Bool) -> CT:
       sl.push("vu_str_cat_bytes(&" + tv + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
       continue
     let x = part.kids[0]
+    if fmt_padded(&g, part):
+      sl.push(fmt_pad_piece(&g, part, tv))
+      continue
     if probe_type(&g, x) == "Str":
-      if part.name != "" or part.name2 != "" or part.op != "" or part.prec != -1:
-        err(g, x.line, "format specs like :8 apply to numbers, not strings")
       let b = bw_begin(&g, x, "")
       let r = bw_end(&g, x, b, "vu_str_cat(&" + tv + ", &" + b.code + ")", "~void")
       sl.push(r.code + ";")
@@ -675,6 +676,46 @@ fn str_build_to(var g: G, e: Node, print: Bool) -> CT:
   if print: return CT("({{ " + join(sl, " ") + " vu_print_tmp(&" + tv + "); }})", "~void")
   if stacked: return CT("({{ " + join(sl, " ") + " vu_str_unstack(&" + tv + "); }})", "Str")
   return CT("({{ " + join(sl, " ") + " " + tv + "; }})", "Str")
+
+# Whether interpolation part is aligned or padded by characters (vu_str_fmt_at): a Str with a width or
+# a precision, or anything with an alignment ({s:>8}, {n:*^9}). Other specs are printf's (fmt_one).
+fn fmt_padded(var g: G, part: Node) -> Bool:
+  if part.v != "": return true
+  if part.name2 == "" and part.prec == -1 and part.name == "" and part.op == "": return false
+  return probe_type(&g, part.kids[0]) == "Str"
+
+# The statement appending part to the Str tv, cut and padded by characters: the value is appended as
+# usual (a number without its width), then vu_str_fmt_at pads what was appended in place.
+fn fmt_pad_piece(var g: G, part: Node, tv: Str) -> Str:
+  let x = part.kids[0]
+  var align = "<"
+  var fill = "' '"
+  if part.v != "": align = part.v[0..1]
+  if part.v.len > 1: fill = cchar(part.v[1])
+  # (a 0 before the width fills with zeros unless a fill is given, as Python's {n:<05} and {s:05} do)
+  if part.name != "" and part.v.len < 2: fill = "'0'"
+  let st = tmp(&g)
+  var put = ""
+  var prec = "-1"
+  if probe_type(&g, x) == "Str":
+    if part.op != "": err(g, x.line, "':" + part.op + "' applies to numbers, not to a Str")
+    if part.prec != -1: prec = "{part.prec}"
+    let b = bw_begin(&g, x, "")
+    put = bw_end(&g, x, b, "vu_str_cat(&" + tv + ", &" + b.code + ")", "~void").code + ";"
+  else:
+    if part.v == "": align = ">"
+    var bare = copy_node(part)
+    bare.name = ""
+    bare.name2 = ""
+    let fo = fmt_one(&g, x, bare)
+    put = fmt_cat(tv, fo.code, fo.ty)
+  var w = "0"
+  if part.name2 != "": w = part.name2
+  return "{{ int64_t " + st + " = (" + tv + ").len; " + put + " vu_str_fmt_at(&" + tv + ", " + st + ", " + w + ", '" + align + "', " + prec + ", " + fill + "); }}"
+
+fn cchar(c: Byte) -> Str:
+  if c == '\\' or c == '\'': return "'\\" + chr(int(c)) + "'"
+  return "'" + chr(int(c)) + "'"
 
 # a + b + c + ...: the operands of a chain of Str +, left to right, when every one is a Str (else
 # nothing: the chain is compiled a + at a time, which reports the error).

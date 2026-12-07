@@ -1786,6 +1786,13 @@ Format specs follow Python: `{n:8}` width (at most 1000), `{e:.9}` decimals (at 
 `{b:02x}` zero-padded hex, `{e:.3e}` scientific notation (`1.235e+05`; 6 decimals without `.N`,
 for a Float or an Int). A Float without a precision prints as the shortest text that
 reads back as exactly the same number (`0.1`, `1e+21`, `0.30000000000000004`).
+Alignment and fill come before the width, as in Python: `{name:<12}` (left), `{n:>8}` (right),
+`{title:*^30}` (centered, filled with `*`, the odd one after), for a Str, a number or a Bool; a Str
+is left-aligned by default and a number right-aligned, `{s:.10}` keeps a Str's first 10
+characters, and `{n:<05}` or `{s:05}` fills with zeros. The fill is one ASCII character other than
+`{` and `}`. Widths count characters as `char_count()` does (code points, not display columns: `中`
+counts 1). The width is a literal; for a width held in a variable, `s.ljust(w)`, `s.rjust(w)` and
+`s.center(w)` (below).
 `write(x)` outputs a Str or `[Byte]` exactly as is; `eprint(s)` prints a Str and a newline
 to standard error. `exit(code)` ends the program at once with that exit code, flushing
 output first; like `panic`, it never returns, so a function may end with it. `args()`
@@ -1818,6 +1825,7 @@ let parts = line.strip().split(",")     # s.split(sep); s.split() splits on runs
 let csv = ", ".join(parts)              # sep.join(items), items a [Str]
 if name.startswith("vu_"): ...          # also s.endswith(suffix)
 let t = s.strip()                       # also s.lstrip(), s.rstrip(); s.strip("xy") strips those bytes
+let col = name.ljust(w)                 # padded to w characters; also s.rjust(w), s.center(w), s.center(w, "*")
 let ys = sorted(xs)                     # a sorted copy; sorted(xs, reverse: true)
 xs.sort()                               # in place; xs.sort(reverse: true)
 xs.sort(by: fn(a, b) => a.n > b.n)     # any element type: by says whether a goes first (stable)

@@ -8374,9 +8374,10 @@ fn append_interp(var g: G, rhs: Node, target: Str):
       sl.push("vu_str_room(&" + target + ", {part.v.len}); vu_str_put(&" + target + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
       continue
     let x = part.kids[0]
+    if fmt_padded(&g, part):
+      sl.push(fmt_pad_piece(&g, part, target))
+      continue
     if probe_type(&g, x) == "Str":
-      if part.name != "" or part.name2 != "" or part.op != "" or part.prec != -1:
-        err(g, x.line, "format specs like :8 apply to numbers, not strings")
       let b = bw_begin(&g, x, "")
       let r = bw_end(&g, x, b, "({{ vu_str_room(&" + target + ", (" + b.code + ").len); vu_str_put(&" + target + ", (" + b.code + ").data, (" + b.code + ").len); }})", "~void")
       sl.push(r.code + ";")
