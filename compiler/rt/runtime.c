@@ -234,10 +234,27 @@ static double (*volatile vu_m_copysign)(double, double) = copysign;
 VU_G __thread jmp_buf *vu_lib_jmp;
 VU_G __thread char *vu_lib_msg;
 #endif
+/* Whether this thread is inside such a function. A program with no exported functions (the compiler
+   defines VU_NO_LIB) never is, and asks without reading the thread-local (a call of _tlv_get_addr on
+   macOS), as every pipeline and parallel map site does on each run. */
+#if defined(VU_NO_LIB) || defined(__wasi__)
+#define vu_lib_on() false
+#else
+#define vu_lib_on() (vu_lib_jmp != NULL)
+#endif
 #if defined(VU_PAR) && !defined(_OPENMP)
 /* A parallel unordered loop's chunk catches a panic on its thread (vu_ap_one): the pool then runs the
-   first failing chunk again, in order, so the program stops as the loop in order would. */
-VU_G __thread sigjmp_buf *vu_ap_jmp;
+   first failing chunk again, in order, so the program stops as the loop in order would. That catcher,
+   and the other per-thread state the automatic par loops read at every site (vu_red_nch, vu_red_ok,
+   vu_par_run_pipe: whether this thread runs a chunk, the searches under way, a pipeline's passes), are
+   fields of one VU_FTL: as __thread variables of their own each was a call of _tlv_get_addr on macOS. */
+typedef struct { sigjmp_buf *ap_jmp; int64_t pipe_n; int inside, red_deep; bool red_failed; } vu_pst;
+VU_FTL(vu_pst, vu_ps)
+#define vu_ap_jmp (vu_ps_p()->ap_jmp)
+#define vu_par_inside (vu_ps_p()->inside)   /* this thread is running a par loop's chunk */
+#define vu_red_deep (vu_ps_p()->red_deep)
+#define vu_red_failed (vu_ps_p()->red_failed)
+#define vu_pipe_n (vu_ps_p()->pipe_n)
 #endif
 /* Set once a chunk on the pool has been jumped out of by a panic: what it had allocated (a parallel
    map's lists of its own, say) is lost, and the panic that stops the program then exits without the
@@ -360,7 +377,6 @@ static inline int vu_par_threads(void) { int t = omp_get_max_threads(); return t
 /* Vu's pool for par loops (vu_par_run, below): how many threads, the caller's included, from
    OMP_NUM_THREADS (as with OpenMP), else VU_THREADS, else the cores online */
 VU_G int vu_par_n;
-VU_G __thread int vu_par_inside;   /* this thread is running a par loop's chunk */
 static int vu_par_threads(void) {
     int n = __atomic_load_n(&vu_par_n, __ATOMIC_RELAXED);
     if (n) return n;
@@ -470,7 +486,7 @@ static void vu_report(const char *msg, size_t n, int loc) {
     if (vu_ap_jmp) { sigjmp_buf *j = vu_ap_jmp; vu_ap_jmp = NULL; siglongjmp(*j, 1); }
 #endif
 #ifndef __wasi__
-    if (vu_lib_jmp) {
+    if (vu_lib_on()) {
         char *m = (char *)malloc(n + 8);
         if (m) { memcpy(m, "panic: ", 7); memcpy(m + 7, msg, n); m[n + 7] = 0; }
         vu_lib_msg = m;
@@ -3809,13 +3825,7 @@ static void vu_par_unlink(vu_par_job *j) {
     for (vu_par_job **p = &vu_par_q; *p; p = &(*p)->link)
         if (*p == j) { *p = j->link; break; }
 }
-static inline bool vu_par_in_lib(void) {
-#ifndef __wasi__
-    return vu_lib_jmp != NULL;
-#else
-    return false;
-#endif
-}
+static inline bool vu_par_in_lib(void) { return vu_lib_on(); }
 /* the job off the list once its caller took its last chunk, and the threads still in it gone; the
    caller meanwhile helps the loops nested in its job's chunks, and only those (help: not where a
    panic would jump back on it, past this wait: vu_ap_jmp, vu_lib_jmp) */
@@ -3842,7 +3852,7 @@ static void vu_par_mine(vu_par_job *job) {
     vu_par_job *volatile j = job;
     sigjmp_buf *volatile ap = vu_ap_jmp;
 #ifndef __wasi__
-    jmp_buf *volatile lib = vu_lib_jmp;
+    jmp_buf *volatile lib = vu_lib_on() ? vu_lib_jmp : NULL;
 #else
     void *lib = NULL;
 #endif
@@ -4048,20 +4058,14 @@ static void vu_ap_wait(void) {
 }
 static void vu_rt_one(void *p, uint64_t c0, uint64_t c1);
 /* inside a library's exported function that can fail (a map's chunks then stay off the pool) */
-static inline bool vu_in_lib(void) {
-#ifndef __wasi__
-    return vu_lib_jmp != NULL;
-#else
-    return false;
-#endif
-}
+static inline bool vu_in_lib(void) { return vu_lib_on(); }
 static void vu_par_run_auto(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
     int n = vu_par_threads();
     bool lib = false;
 #ifndef __wasi__
     /* (an exported function: a panic there goes back to its caller, so its chunks run on the pool only
        when each catches its own, vu_rt_one, and the loop as written then runs on the caller's thread) */
-    lib = vu_lib_jmp != NULL && fn != vu_rt_one;
+    lib = vu_lib_on() && fn != vu_rt_one;
 #endif
     if (n == 1 || cnt < 2 || vu_par_inside || lib || vu_par_crowded() || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) {
         fn(ctx, 0, cnt);
@@ -4132,11 +4136,9 @@ static void vu_par_run_auto_ck(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t c
    themselves"): the chunks run by vu_par_run_auto through vu_rt_one, which catches a chunk's panic
    itself and notes it (vu_red_failed, read by parred__ok), so nothing is run again here: the loop as
    written does that, in order, from its start. */
-VU_G __thread bool vu_red_failed;
 typedef struct { vu_par_fn fn; void *ctx; int failed; } vu_rt_job;
 /* (searches' and sums' chunks, and the loop as written that a search runs from its first hit: the
    searches and sums under them run as written, vu_red_nch) */
-VU_G __thread int vu_red_deep;
 static inline int vu_red_enter(void) { return vu_red_deep++; }
 static inline void vu_red_leave(int *was) { vu_red_deep = *was; }
 static void vu_rt_one(void *p, uint64_t c0, uint64_t c1) {
@@ -4175,7 +4177,6 @@ typedef struct { vu_par_fn fn; void *ctx; } vu_sh_job;
 static void vu_sh_one(void *p, uint64_t a, uint64_t b) { vu_sh_job *s = (vu_sh_job *)p; s->fn(s->ctx, a + 1, b + 1); }
 /* a pipeline's passes, set just before its chunks run (parpipe__passes); the nanoseconds a pass's call
    must take for the pipeline to pay */
-VU_G __thread int64_t vu_pipe_n;
 #define VU_PIPE_MIN 15
 static void vu_par_run_pipe(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
     vu_rt_job j = {fn, ctx, 0};
@@ -4243,7 +4244,7 @@ static bool vu_pm_go(int64_t t0, int64_t nch) {
     /* (one chunk left would run on this thread anyway: vu_par_run_auto) */
     if (nch < 3 || vu_par_threads() == 1 || vu_par_inside || vu_par_crowded() || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) return false;
 #ifndef __wasi__
-    if (vu_lib_jmp != NULL) return false;
+    if (vu_lib_on()) return false;
 #endif
     uint64_t dt = vu_ap_now() - (uint64_t)t0;
     return dt * (uint64_t)(nch - 1) >= (uint64_t)VU_AP_WAKE;
@@ -4419,7 +4420,7 @@ static __attribute__((noinline)) int vu_fj_begin(vu_fj_site *s, vu_fj_task *t, v
     if (vu_fj_in) return vu_fj_depth < VU_FJ_DEPTH ? vu_fj_push(t, fn) : 0;
     if (vu_par_inside || vu_ap_jmp != NULL || !__atomic_load_n(&s->on, __ATOMIC_RELAXED)) return 0;
 #ifndef __wasi__
-    if (vu_lib_jmp != NULL) return 0;
+    if (vu_lib_on()) return 0;
 #endif
     if (vu_par_threads() == 1 || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED) || pthread_mutex_trylock(&vu_fj_busy) != 0) return 0;
     vu_par_up();
