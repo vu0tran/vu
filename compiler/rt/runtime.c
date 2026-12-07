@@ -1044,7 +1044,7 @@ typedef struct { uint8_t *data; int64_t len, cap; } vu_str;
 /* (one thread-local, a VU_FTL: the lists and their counts are found with one lookup per allocation or
    free, not two) */
 #if defined(VU_SEVERAL) && !defined(VU_MALLOC)
-typedef struct { void *free[5]; int32_t num[5]; void *full[5]; } vu_spool;
+typedef struct { void *free[5]; int32_t num[5]; void *full[5]; char *cvc[5], *cve[5]; int ddepth; } vu_spool;
 /* Buffers handed between threads. With several threads a buffer is often made on one and freed on
    another (a par loop's workers make the strings and lists the caller then frees), so one thread's list
    for a size filled up while another's stayed empty: a program with tasks called malloc and free for
@@ -1088,7 +1088,7 @@ static void *vu_xtake(int x) {
     return head;
 }
 #else
-typedef struct { void *free[5]; int32_t num[5]; } vu_spool;
+typedef struct { void *free[5]; int32_t num[5]; char *cvc[5], *cve[5]; int ddepth; } vu_spool;
 #endif
 VU_FTL(vu_spool, vu_sp)
 static inline int vu_sclass(int64_t c) { return c <= 16 ? 0 : c <= 32 ? 1 : c <= 64 ? 2 : c <= 128 ? 3 : c <= 256 ? 4 : -1; }
@@ -1122,8 +1122,10 @@ VU_G size_t vu_cv_used;       /* the bytes of it handed out as slabs (0: none, s
 VU_G int vu_cv_failed;
 VU_G pthread_mutex_t vu_cv_mu VU_GI(PTHREAD_MUTEX_INITIALIZER);
 VU_G void *vu_cv_pool[2][1024 / 8 + 1];   /* (several threads) carved buffers no thread's list took, under vu_cv_mu */
-VU_G VU_TL char *vu_cv_cur[2][1024 / 8 + 1];
-VU_G VU_TL char *vu_cv_end[2][1024 / 8 + 1];
+/* (each thread's slab being carved for each size, and its end: cvc and cve in the thread's string
+   pool, vu_spool, and list pool, vu_lpool, which are VU_FTLs. As __thread arrays of their own they
+   cost two calls of _tlv_get_addr a carve on macOS: the compiler checking itself carves about 870,000
+   buffers.) */
 /* (the reservation is made before vu_cv_used leaves 0, and both stay put once set) */
 static inline int vu_cv_in(const void *p) {
     size_t used = __atomic_load_n(&vu_cv_used, __ATOMIC_ACQUIRE);
@@ -1131,7 +1133,7 @@ static inline int vu_cv_in(const void *p) {
 }
 /* a buffer of size bytes for free list k of pool: from the shared list, or a new slab; NULL when the
    reservation can't be made or is used up */
-__attribute__((noinline)) static void *vu_cv_slab(int pool, int k, size_t size) {
+__attribute__((noinline)) static void *vu_cv_slab(char **cur, char **end, int pool, int k, size_t size) {
     void *out = NULL;
     pthread_mutex_lock(&vu_cv_mu);
 #ifdef VU_CV_MT
@@ -1152,20 +1154,20 @@ __attribute__((noinline)) static void *vu_cv_slab(int pool, int k, size_t size) 
         vu_cv_hdr *h = (vu_cv_hdr *)s;
         h->size = (uint32_t)size; h->pool = (uint32_t)pool; h->k = (uint32_t)k;
         __atomic_store_n(&vu_cv_used, vu_cv_used + VU_CV_SLAB, __ATOMIC_RELEASE);
-        vu_cv_cur[pool][k] = s + 16 + size;
-        vu_cv_end[pool][k] = s + VU_CV_SLAB;
+        *cur = s + 16 + size;
+        *end = s + VU_CV_SLAB;
         out = s + 16;
     }
     pthread_mutex_unlock(&vu_cv_mu);
     return out;
 }
-static inline void *vu_cv_new(int pool, int k, size_t size) {
-    char *p = vu_cv_cur[pool][k];
-    if (__builtin_expect(p && (size_t)(vu_cv_end[pool][k] - p) >= size, 1)) {
-        vu_cv_cur[pool][k] = p + size;
+static inline void *vu_cv_new(char **cur, char **end, int pool, int k, size_t size) {
+    char *p = *cur;
+    if (__builtin_expect(p && (size_t)(*end - p) >= size, 1)) {
+        *cur = p + size;
         return p;
     }
-    return vu_cv_slab(pool, k, size);
+    return vu_cv_slab(cur, end, pool, k, size);
 }
 static void vu_free_any(void *p);
 static void *vu_realloc_any(void *p, size_t n);
@@ -1184,7 +1186,7 @@ __attribute__((noinline)) static uint8_t *vu_srefill(vu_spool *sp, int k) {
     else b = vu_xtake(k);
     if (!b) {
 #ifdef VU_CARVE
-        void *c = vu_cv_new(0, k, (size_t)16 << k);
+        void *c = vu_cv_new(&sp->cvc[k], &sp->cve[k], 0, k, (size_t)16 << k);
         if (c) return (uint8_t *)c;
 #endif
         uint8_t *d = (uint8_t *)malloc((size_t)16 << k);
@@ -1226,7 +1228,7 @@ static inline uint8_t *vu_salloc(int64_t *cap) {
 #if defined(VU_SEVERAL)
         return vu_srefill(sp, k);
 #elif defined(VU_CARVE)
-        void *c = vu_cv_new(0, k, (size_t)*cap);
+        void *c = vu_cv_new(&sp->cvc[k], &sp->cve[k], 0, k, (size_t)*cap);
         if (c) return (uint8_t *)c;
 #endif
     }
@@ -1299,9 +1301,9 @@ static inline void vu_spare_put_str(vu_str *s, vu_str *x) {
 #endif
 #endif
 #if defined(VU_SEVERAL) && !defined(VU_MALLOC)
-typedef struct { void *free[VU_LMAX / 8 + 1]; uint32_t num[VU_LMAX / 8 + 1]; void *full[VU_LMAX / 8 + 1]; } vu_lpool;
+typedef struct { void *free[VU_LMAX / 8 + 1]; uint32_t num[VU_LMAX / 8 + 1]; void *full[VU_LMAX / 8 + 1]; char *cvc[VU_LMAX / 8 + 1], *cve[VU_LMAX / 8 + 1]; } vu_lpool;
 #else
-typedef struct { void *free[VU_LMAX / 8 + 1]; uint32_t num[VU_LMAX / 8 + 1]; } vu_lpool;
+typedef struct { void *free[VU_LMAX / 8 + 1]; uint32_t num[VU_LMAX / 8 + 1]; char *cvc[VU_LMAX / 8 + 1], *cve[VU_LMAX / 8 + 1]; } vu_lpool;
 #endif
 VU_FTL(vu_lpool, vu_lp)
 /* (b - 8 < VU_LMAX: 8 <= b <= VU_LMAX, as unsigned) */
@@ -1347,7 +1349,7 @@ __attribute__((noinline)) static void *vu_lalloc(size_t b) {
             return p;
         }
 #ifdef VU_CARVE
-        void *c = b <= 1024 ? vu_cv_new(1, (int)k, b) : NULL;   /* (VU_LMAX may be set higher) */
+        void *c = b <= 1024 ? vu_cv_new(&lp->cvc[k], &lp->cve[k], 1, (int)k, b) : NULL;   /* (VU_LMAX may be set higher) */
         if (c) return c;
 #endif
     }
@@ -2196,7 +2198,10 @@ VU_G VU_TL int vu_draining;
 #else
 #define VU_UNROLL_LEN(n)
 #endif
-VU_G VU_TL int vu_drop_depth;
+/* (the depth of nested map drops, and of the compiler's drops where the stack can't be read: a field of
+   the thread's string pool, a VU_FTL, as a __thread int of its own it cost a call of _tlv_get_addr at
+   every map's drop on macOS) */
+#define vu_drop_depth (vu_sp_p()->ddepth)
 /* The drops the compiler writes (tree nodes, lists of owned values, interface values) measure their
    nesting by the stack instead of counting it: the outermost one notes where the stack may go down to
    (VU_DROP_BYTES below it), and the nested ones only compare the stack pointer with that, so freeing a
