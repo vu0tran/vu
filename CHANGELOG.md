@@ -10394,3 +10394,62 @@ Attack rounds:
    targeted output and panic test and example (1157 programs) optimized, in parts of 40 lines,
    against one file (`RUNOPT=--release SPLIT_LINES=40 tests/run_split.sh`): all the same.
    `tests/run_split.sh` now also runs 3000-3049 and every 25th such test that way.
+## Faster: list growth and allocation (branch vu-grow)
+
+Profiled vgolint (golint/main.vu, `-j 1`, no caches, built with `VU_SPLIT=off`; xctrace Time
+Profiler, and instruction counts read with `thread_selfcounts` around the runtime's growth paths):
+`vu_lgrow` was 6% of its samples, the C library's malloc, free and realloc 6%. Counted: 5.3 million
+grows of small lists (91 instructions each, 4.5% of the run; 2.5 million of them a list's first
+buffer), 106,000 reallocs of big ones (2.2%, most of it the copy, spread over many sites), and 5.2
+million calls of `vu_lfree(NULL, 0)`, each ending in the C library's `free(NULL)`. Three changes:
+
+- A list's first buffer comes straight from the free lists, with their usual case inlined, and a
+  buffer moved from one free list's size to another's takes and gives back inline: before, a first
+  push called `vu_lalloc` and then `vu_lfree(NULL)`. `vu_lgrow` is now always inlined: left to clang,
+  the longer body stopped being inlined, and vjq's whole-file filter then ran 1.4% more instructions
+  (the old body made noinline does the same: its callers compile differently).
+- `vu_lfree` of NULL returns at once (an empty list's drop: 5.2 million times in that run).
+- Programs with C glue keep carved buffers (VU_CARVE, the slabs that replace malloc for small
+  buffers) when the glue only calls free and realloc and links no library (`carve_ok`,
+  c5_build.vu): the glue is compiled after the runtime's macros that send free and realloc to it, so
+  its own calls handle a carved buffer. Carving stays off when the glue links a library, names
+  free or realloc other than in a call (a struct member, a function pointer, a declaration), calls
+  getline, getdelim, reallocf or malloc_size, or includes a malloc.h (glibc's declares free and realloc
+  again, after the macros); comments and literals don't count. vgolint and vjq carve now; vlint's
+  glue includes malloc.h, so it doesn't.
+
+Measured (instructions retired, median of 5 alternated runs, macOS arm64, a machine another session
+loads; outputs compared by md5, all the same): vgolint `-j 1` 10.70 -> 10.39 G (-2.9%), max RSS 469
+-> 467 MB; over perf/run.sh's workloads (default threads): vgolint 12.85 -> 12.27 G (-4.5%), the
+compiler checking itself 1.99 -> 1.97 G (-1.1%), emitting its own C -1.0%, vlint (vtests, probes)
+-0.9%, examples/json printing -0.9%, vjq +0.1% and its whole-file filter +0.1% (run-to-run noise
+is about that), binarytrees +0.07%, nbody, fannkuch, nsieve, mandelbrot, spectralnorm and render
+unchanged; the six benchmarks at their full sizes unchanged within 0.06%.
+
+Measured and not kept: lists past 1 KB growing 4x instead of 2x (-0.3%, max RSS +8%); a capacity
+remembered per push site (a static each push site updates when its lists grow, used for the next
+list's first buffer): capped at 8 times the first capacity -0.3% with RSS +3%, at 256 times +1.4%
+instructions and RSS +50%; a size class computed with clz (no change); `vu_lgrow` out of line with
+the new body (the compiler checking itself -2.5%, but vjq's filter +1.4%), marked cold (vjq -0.25%,
+the compiler -0.1%) or preserve_most (vjq +0.7%). Bulk appends were already one reservation and a
+copy (`for x in b: a.push(x)`, push loops with a known count). Not tried: merging the capacity tests
+of lists pushed together (ast.node's ten pushes), since each test is two instructions of a push.
+
+Attack rounds:
+1. Growth (3130-3132): lists of Bytes, Ints, 24-byte structs and Strs grown from empty to every
+   length up to 200 and past 1 KB, checked at each step and grown again from the buffers that went
+   back; lists dropped empty (never pushed, popped empty, reassigned `[]`), reserved from empty under
+   and over 1 KB, swapped with an empty one, maps of empty lists; lists grown in tasks and dropped by
+   main (buffers moving between threads' free lists) and in par loop passes. Run plain, release,
+   `--san-pool`, under tests/try.sh (ASan, UBSan) and ThreadSanitizer (3132). Nothing found.
+2. Glue and carving (tests/ffi 48, 49, and a release check in run_ffi.py): glue that mallocs, reallocs
+   and frees its own buffers next to the program's carved ones and reallocates a Str the runtime made
+   (release: carved; same output as the sanitizer build); glue with a struct member named free and free
+   taken as a pointer (not carved, builds and runs; carved, its C doesn't compile); SQLite's glue (links
+   a library: not carved); vgolint split (`VU_SPLIT=always`) with every job count, the same output.
+   Found by reading, before any test failed: glibc's malloc.h declares free and realloc again after
+   the macros (would not compile), and a declaration of its own of either; both now turn carving off.
+
+The whole targeted suite passed (1,671 tests). Not checked: Linux (glibc's allocator,
+`tests/run_memory.sh`'s resident-memory tests), the sanitizer half of run_ffi.py (macOS's AddressSanitizer has no leak detection, so those cases fail here before
+and after), the full gate.

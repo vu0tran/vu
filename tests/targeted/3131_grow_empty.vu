@@ -1,0 +1,46 @@
+# attack: lists that are dropped empty (never pushed, emptied by pop, reassigned to []), reserved from empty (under and over 1024 bytes), swapped with an empty one, and lists of lists whose inner lists are mostly empty
+# expect: output -537409057859122029
+type Node:
+  kids: [Int]
+  tags: [Str]
+  name: Str
+
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn build(n: Int) -> [Node]:
+  var out: [Node] = []
+  for i in 0..n:
+    var nd = Node([], [], "n{i}")
+    if i % 5 == 0:
+      for j in 0..i % 13: nd.kids.push(j)
+    if i % 7 == 0: nd.tags.push("t")
+    out.push(nd)
+  return out
+
+fn main():
+  var h = 0
+  for r in 0..40:
+    let ns = build(200 + r)
+    for nd in ns:
+      h = mix(h, nd.kids.len * 3 + nd.tags.len + nd.name.len)
+  for r in 0..50:
+    var a: [Int] = []
+    a.reserve(r * 20)
+    for i in 0..r * 20: a.push(i)
+    var b: [Int] = []
+    swap(&a, &b)
+    h = mix(h, a.len + b.len * 7)
+    while b.len > 0: h = mix(h, b.pop())
+    b.push(r)
+    h = mix(h, b[0] + b.len)
+    b = []
+    h = mix(h, b.len)
+    var m: {Int: [Int]} = {}
+    for i in 0..r: m[i] = []
+    for i in 0..r:
+      if i % 3 == 0: m[i].push(i)
+    var t = 0
+    for k, v in m: t += v.len + k
+    h = mix(h, t)
+  print("{h}")

@@ -1,0 +1,30 @@
+# attack: glue that mallocs, reallocs and frees its own buffers, and reallocates a Str the runtime made, next to the program's small buffers
+# expect: output 3000 kept, 13890 bytes back, 27780 doubled, 1500 lists 6000 ints, cleared 3000
+extern "../glue/keep.c":
+  fn keep_add(ffi: Ffi, s: Str) -> Int
+  fn keep_get(ffi: Ffi, i: Int) -> Str
+  fn keep_twice(ffi: Ffi, s: Str) -> Str
+  fn keep_clear(ffi: Ffi) -> Int
+
+fn main(ffi: Ffi):
+  var names: [Str] = []
+  var lists: [[Int]] = []
+  for i in 0..3000:
+    let s = "n{i}"
+    names.push(s + "")
+    keep_add(ffi, s)
+    if i % 2 == 0:
+      var l: [Int] = []
+      for j in 0..4: l.push(i + j)
+      lists.push(l)
+  var back = 0
+  var doubled = 0
+  for i in 0..3000:
+    let s = keep_get(ffi, i)
+    if s != names[i]: print("mismatch at {i}")
+    back += s.len
+    let d = keep_twice(ffi, s)
+    doubled += d.len
+  var ints = 0
+  for l in lists: ints += l.len
+  print("{names.len} kept, {back} bytes back, {doubled} doubled, {lists.len} lists {ints} ints, cleared {keep_clear(ffi)}")

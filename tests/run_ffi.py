@@ -82,6 +82,23 @@ exe = os.path.join(work, 'release')
 rc, out, err = run(VU + ['build', '--release', 'main.vu', '-o', exe], cwd=os.path.join(D, '03_handles_drop'))
 rc2, out2, err2 = run([exe]) if rc == 0 else (rc, '', err)
 check('release build', rc2 == 0 and out2.strip() == 'live 5 -> 0', out2 + err2)
+# Glue that calls free and realloc only as calls, and links no library, keeps the runtime's carved
+# buffers (release builds: the sanitizer builds above malloc each one); glue that names free any other
+# way doesn't, and still builds.
+def release_c(case, want):
+    cf = os.path.join(work, case + '_rel.c')
+    exe = os.path.join(work, case + '_rel')
+    rc, out, err = run(VU + ['build', '--release', '--emit-c', cf, 'main.vu', '-o', exe], cwd=os.path.join(D, case))
+    rc2, out2, err2 = run([exe]) if rc == 0 else (rc, '', err)
+    carved = rc == 0 and '#define VU_NO_CARVE 1' not in open(cf).read()
+    return rc2 == 0 and out2.strip() == want, carved, out2 + err2
+
+
+ok48, carved48, d48 = release_c('48_glue_carves', '3000 kept, 13890 bytes back, 27780 doubled, 1500 lists 6000 ints, cleared 3000')
+ok49, carved49, d49 = release_c('49_glue_free_member', '500 rounds, 300 words')
+ok01, carved01, d01 = release_c('01_sqlite', '1 ada|2 grace|error: no such table: nope|true')
+check('glue that only calls free and realloc keeps carved buffers; a member or pointer named free, or a linked library, turns them off',
+      ok48 and carved48 and ok49 and not carved49 and ok01 and not carved01, f'{ok48} {carved48} {ok49} {carved49} {carved01} {d48[:200]} {d49[:200]}')
 # The build cache (VU_CACHE) keeps programs that call C too, keyed by their C files as well: the
 # same build again is a copy, and an edit to the glue is built again.
 import shutil
