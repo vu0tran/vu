@@ -10229,9 +10229,10 @@ What changed (rt/map_ic.c, map_io.c, map_sc.c, map_so.c):
   `{Int: Int}`) was 0.15% fewer instructions on vgolint but 0.3% more, and 3% more memory, on the
   compiler checking itself; 2 is fewer on both. A key put back in a dense map with more buckets than
   6 times the most keys it held turns the map hashed, instead of adding `idx` (4 bytes a bucket).
-- The Int-key lookups and inserts (`vu_mfindv`, `vu_mgetor`, `vu_mget`, `vu_mhas`, `vu_mset`,
-  `vu_mput`, `vu_mslot`) are always inlined: a dense map's costs no call, a hashed map's one call
-  instead of two (vgolint 0.9% fewer instructions, 1.8% bigger binary).
+- The Int-key lookups (`vu_mfindv`, `vu_mgetor`, `vu_mget`, `vu_mhas`) are always inlined: a dense
+  map's costs no call, a hashed map's one call instead of two. The inserts (`vu_mset`, `vu_mput`,
+  `vu_mslot`) were too at first (vgolint 0.9% fewer instructions with both, 1.8% bigger binary), but
+  see the fix below.
 - The Str-key lookups through a hash cache (`vu_mgetorc`, `vu_mhasc`, `vu_mgetc`, `vu_mfindvc`) are
   always inlined, probe and all: the compiler checking itself 1.2% fewer instructions, vgolint 0.6%,
   vlint 0.1-0.4% (two runs), for binaries 9%, 2.6% and 2% bigger. Inlining only an empty map's case and the cached
@@ -10453,3 +10454,23 @@ Attack rounds:
 The whole targeted suite passed (1,671 tests). Not checked: Linux (glibc's allocator,
 `tests/run_memory.sh`'s resident-memory tests), the sanitizer half of run_ffi.py (macOS's AddressSanitizer has no leak detection, so those cases fail here before
 and after), the full gate.
+
+Fix, after the gate (tests/run_selfhost.sh): the seed built by Apple clang 21 (clang-2100.4.1.1) at
+`-O1`, as that suite builds it, panicked rebuilding the compiler ("index 2 out of bounds for a list of
+length 2", rc 101); at -O2, and built by Homebrew clang 19 or gcc 14 at -O1, it worked. The cause is
+a miscompile, not the maps' code: bisecting LLVM's passes (`-mllvm -opt-bisect-limit`, 572,529 passes)
+puts it at one IndVarSimplify run on the last loop of `stmts` in c4_stmt.vu. That run turned the loop's
+exit test (`i + 1 == kids.len`) into `kids.len == 1 or div`, so a block of more than one statement
+that doesn't end the function ran on to the index check after its last statement. Nothing in the
+loop is undefined that I could find: the seed built with ASan and UBSan at -O1 rebuilds the compiler
+byte for byte, and taking `restrict` out of the seed didn't help. What exposed it was forcing the
+inserts inline in every caller. Only one call site needed to stay a call (the `{Int: Str}` set in
+`place`) for the panic to go away. So the inserts are plain `static inline` again, and the lookups
+stay forced. Measured, against the branch before the fix (5 alternated runs): the compiler checking
+itself 0.6% fewer instructions, vgolint 0.4% more, vlint 0.3% more, json 0.3% more, the others
+unchanged. Against main: vgolint 2.1% fewer, the compiler 1.2% fewer, vlint 0.4% fewer, json 0.3%
+fewer, vjq unchanged; no program slower. Binaries a little smaller: the compiler 8.97 MB, vgolint
+6.56 MB, vlint 19.7 MB. tests/run_selfhost.sh's "the seed alone builds the same compiler" passes
+again; its other two failures here ("vuc_seed.c is stale" and edge case r22_13_chain_20000) fail the
+same way on main (a65bca67), so they aren't this branch's. No targeted test: only the seed compiled
+by that compiler at -O1 shows it, and run_selfhost.sh checks exactly that.
