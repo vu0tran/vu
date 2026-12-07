@@ -3612,6 +3612,23 @@ fn parse_cmp(var p: Parser) -> Node:
   elif at_kw(p, "not"): report(p.ctx, cur_line(p), "'not' after a value: write 'x not in xs', or 'not x' before the value")
   return left
 
+# Whether e can be read again for its length without a different value or effects: a name, and fields
+# and elements (indexed by a name or a literal) of one.
+fn slice_base_ok(e: Node) -> Bool:
+  if e.k == "name": return true
+  if e.k == "field" and e.kids.len == 1: return slice_base_ok(e.kids[0])
+  if e.k == "index" and e.kids.len == 2: return slice_base_ok(e.kids[0]) and (e.kids[1].k == "name" or e.kids[1].k == "int")
+  return false
+
+# e again, with new node ids (the checker keys what it learns about a node by its id)
+fn fresh_copy(var p: Parser, e: Node) -> Node:
+  var n = copy_node(e)
+  p.nid += 1
+  n.id = p.nid
+  n.kids = []
+  for k in e.kids: n.kids.push(fresh_copy(&p, k))
+  return n
+
 fn level_has(level: Int, v: Str) -> Bool:
   if level == 0: return v == "|"
   if level == 1: return v == "^"
@@ -3684,10 +3701,23 @@ fn parse_postfix(var p: Parser) -> Node:
       e = f
     elif at_op(p, "["):
       let ln = take_line(&p)
-      let i = parse_expr(&p)
+      var i = blank_node()
+      # (xs[..n]: from 0)
+      if at_op(p, ".."):
+        i = new_node(&p, "int", ln)
+        if peek_k(p, 1) == "op" and peek_v(p, 1) == "]": report(p.ctx, ln, "a slice of everything is the value itself: write it without [..]")
+      else: i = parse_expr(&p)
       if at_op(p, ".."):
         skip(&p)
-        let hi = parse_expr(&p)
+        var hi = blank_node()
+        if at_op(p, "]"):
+          # (xs[i..]: to the end, xs.len, of a base that can be read twice)
+          if not slice_base_ok(e): report(p.ctx, ln, "a slice to the end (s[i..]) needs a name, a field or an element before it, read twice for its length; put the value in a variable first, or write s[i..s.len]")
+          hi = new_node(&p, "field", ln)
+          hi.name = "len"
+          let base = fresh_copy(&p, e)
+          hi.kids.push(base)
+        else: hi = parse_expr(&p)
         expect(&p, "op", "]", "")
         var s = new_node(&p, "slice", ln)
         s.kids.push(e)

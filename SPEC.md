@@ -57,6 +57,10 @@ fn main():
 A list slice `xs[a..b]` (bounds-checked) reads part of a list without copying it: `let v = xs[1..4]`
 is a read-only view (the list can't change while it lives, as with `let` of a field), and
 `for x in xs[2..n]` loops over the range. `var v = xs[1..4]` makes a copy that's yours to change.
+Either bound may be left out, for a list or a Str: `s[..3]` is `s[0..3]` and `xs[i..]` is
+`xs[i..xs.len]`. The value before `[i..]` is read again for its length, so it must be a name, or a
+field or element of one (indexed by a name or a literal): put a call's result in a variable first.
+`s[..]` is an error (write `s`). There are no negative indexes.
 
 **A list of a plain struct may be kept as lists of its fields.** Nothing in Vu points into a list,
 so how a `[P]` is laid out is the compiler's choice. When `P` has only `Int`, `Float`, `Bool` and

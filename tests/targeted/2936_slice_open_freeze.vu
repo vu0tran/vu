@@ -1,0 +1,7 @@
+# attack: a view to the end freezes its list like any slice
+# expect: reject 'xs' can't be
+fn main():
+  var xs = [1, 2, 3]
+  let t = xs[1..]
+  xs.push(4)
+  print("{t[0]}")

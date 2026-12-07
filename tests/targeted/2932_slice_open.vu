@@ -1,0 +1,37 @@
+# attack: slices with a bound left out (s[..3], s[2..], xs[..n], xs[i..]) on Strs, lists, fields and elements, in loops and comprehensions
+# expect: output hel|llo|[2, 3, 4]|[1, 2]|4|ob|ann,b|9|7 9|2
+type P:
+  name: Str
+  xs: [Int]
+
+fn total(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs: t += x
+  return t
+
+fn main():
+  let s = "hello"
+  let xs = [1, 2, 3, 4]
+  var out = s[..3] + "|" + s[2..] + "|"
+  let tail = xs[1..]
+  out += "[{tail[0]}, {tail[1]}, {tail[2]}]|"
+  let n = 2
+  let head = xs[..n]
+  out += "[{head[0]}, {head[1]}]|"
+  var c = 0
+  for x in xs[2..]: c += x
+  out += "{c - 3}|"
+  let ps = [P("ann", [5, 4]), P("bob", [7, 9])]
+  let i = 1
+  out += ps[i].name[1..] + "|"
+  let names = [p.name[..1] + p.name[3..] for p in ps]
+  out += ps[0].name[..3] + "," + names[1] + "|"
+  let part = ps[0].xs[..2]
+  out += "{total(part)}|"
+  let a = ps[1].xs[0..]
+  let b = ps[i].xs[i..]
+  out += "{a[0]} {b[0]}|"
+  var ys = xs[2..]
+  ys.push(5)
+  out += "{xs.len - ys.len + 1}"
+  print(out)

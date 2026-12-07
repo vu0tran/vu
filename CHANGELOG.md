@@ -10020,3 +10020,24 @@ its own message). Attack round: a plain struct bound out of a plain enum held in
 field replaced in the arm, the binding captured by a closure, a generic plain enum (`Opt[Int]`) in a
 `var` parameter changed at the matched index, the same generic enum over Str still freezing, `for
 var` elements replaced in the arm: found nothing.
+
+## Small syntax: slices with a bound left out (branch vu-syntax7)
+
+`s[..3]`, `s[2..]`, `xs[..n]`, `xs[i..]`, `p.items[1..]`, `ps[i].name[1..]` were parse errors. The
+parser fills the missing bound: an Int 0 for the start, and `base.len` for the end, with the base
+copied under new node ids (`fresh_copy`, c1_front.vu: the checker keys what it learns by node id). So
+`xs[i..]` is exactly `xs[i..xs.len]`, with every rule of a slice (views, freezing, bounds checks,
+`s = s[a..b]` reusing the buffer, `for x in xs[i..]`): the C of a program using them is identical,
+byte for byte, to the same program with the bounds written out (checked on a program with each kind:
+a Str loop trimming `s = s[1..]`, a splitting loop, a generic list, a struct field). Because the base
+is read twice, a slice to the end needs a base that reads the same both times with no effect: a name,
+or fields and elements (indexed by a name or a literal) of one; `f()[1..]` is an error saying to name
+the value first (evaluating it once would have needed a slice node of its own in every place that
+handles slices, for a form that's rare). `s[..]` is an error, and negative indexes stay out
+(`xs[-1]` is still bounds-checked: Python's meaning would hide bugs).
+
+Tests 2932 (Strs, lists, a field of an element, a comprehension, a loop, a copy; expected output from
+the same program in Python), 2933-2936 (`[..]`, a call's result, an open slice past the end panics,
+a view to the end freezes its list), selfhost r41_slice_all and t41_slice_open (a `]` on the next
+line). Attack round (trimming loops, a splitting loop, a generic `[T]`, a field assigned its own
+slice, empty Strs, `s[s.len..]`, VU_SPLIT=always): nothing found.
