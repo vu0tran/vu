@@ -1,0 +1,32 @@
+# attack: a small function whose loop is tried without overflow checks and remembers (in a static flag) that the try failed once, called from several parts of a split build after the flag is set (it isn't copied: one flag), and a small function that a par loop's body calls
+# expect: output 0 10 0 15 -1 285 285
+fn total(xs: [Int]) -> Int:
+  var t = 0
+  for i in 0..xs.len:
+    t += xs[i]
+  return t
+
+fn sq(n: Int) -> Int:
+  return n * n
+
+fn first(xs: [Int]) -> Int:
+  return total(xs)
+
+fn second(xs: [Int]) -> Int:
+  return total(xs) + 0
+
+fn squares(n: Int) -> Int:
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = sq(i)
+  return total(out)
+
+fn main():
+  let big = [4000000000000000000, -4000000000000000000, 4000000000000000000, -4000000000000000000]
+  let small = [1, 2, 3, 4]
+  var s = "{first(big)} {first(small)} {second(big)} {second([1, 2, 3, 4, 5])}"
+  s += " {total([-1])} {squares(10)}"
+  var t = 0
+  for i in 0..10: t += sq(i)
+  s += " {t}"
+  print(s)

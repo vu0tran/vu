@@ -10,28 +10,36 @@ struct ME_@@M@@ { @@KC@@ key; @@VC@@ val; };
    a long probe vu_hash_int (sip).
 
    Dense (dmode 1): key k is in bucket k - dbase of nidx buckets, so a lookup is a subtraction, a
-   bounds check and a bit test. bits holds two words for each 64 buckets: which hold a key, and which
+   bounds check and a bit test. A bucket holds only the value (ents is an array of values: a key is
+   its bucket's number plus dbase), so it takes the bytes of a value, not of a key and a value: half
+   for {Int: Int}, a sixteenth for {Int: Bool} and sets. bits holds two words for each 64 buckets: which hold a key, and which
    have ever held one. ord lists the buckets in insertion order as in the hashed layout. A bucket gets
    a second entry in ord when its key is removed and put back; from the first time that happens, idx
    says which entry is the live one (idx[b] = its index in ord + 1). Before that each bucket has at
    most one entry, and the entry of a bucket that holds no key is a removed one.
 
    A hashed map (dmode 0) becomes dense when it holds at least VU_DMIN keys and the range they span
-   (max - min) is less than VU_DSPARSE times their count. A rebuild of its table finds the range on
+   (max - min) is less than vu_dsp times their count: as many buckets of a value as fill the bytes of
+   2 buckets of a key and a value, and 4 at least (4 for {Int: Int} and bigger values, as before
+   buckets held only values, at half the bytes or less; 26 for {Int: Bool} and sets). Measured
+   (CHANGELOG.md): the bytes of 4 such buckets (8 for {Int: Int}) were 0.15% fewer instructions on
+   vgolint, but 0.3% more and 3% more memory on the compiler checking itself; 2 is fewer on both. A rebuild of its table finds the range on
    the way (it reads every key), so it knows how many keys there must be before that can hold
    (dnext); when there are that many, vu_mdcheck reads the keys once for the range now, and either
    makes the map dense or sets the next count to look again (a quarter more keys at least). So an
    insert into a sparse map pays one comparison. A dense map tracks its smallest and largest key
    (dlo, dhi) and the most keys it has held (dpeak), and grows its range by half again when a key falls
    outside it; the first key that would make it sparser than the rule allows (range at least
-   VU_DSPARSE times dpeak) turns it back into a hashed map for good (dmode 2), so its buckets never
-   outnumber VU_DSPARSE times (and half again) the most keys it has held: about as much memory as
+   vu_dsp times dpeak) turns it back into a hashed map for good (dmode 2), so its buckets never
+   outnumber vu_dsp times (and half again) the most keys it has held: about as much memory as
    the table it replaces. Measured on bench/lib/intmap (CHANGELOG.md): VU_DSPARSE 8 is 10% fewer
-   instructions there, at up to twice the memory for keys spread that thin.
+   instructions there, at up to twice the memory for keys spread that thin (with keys in the
+   buckets). A bucket whose key is put back needs idx (4 bytes a bucket), so a map with more buckets
+   than 6 times the most keys it has held turns hashed then instead (vu_mdadd).
 
    Values only (dmode 3): a dense map whose keys were all added in increasing order, so that their
-   order is their insertion order. ents holds only the values (vu_mvals: bucket o's is the o-th),
-   there is no order list (ord NULL, cap 0) and no idx, and only the first of each pair of bit words
+   order is their insertion order. ents holds the values as in dmode 1 (vu_mvals: bucket o's is the
+   o-th), but there is no order list (ord NULL, cap 0) and no idx, and only the first of each pair of bit words
    is kept (which buckets hold a key). nents is one past the last bucket that may hold a key: a loop
    goes through the buckets below it (vu_mentkv), and a key whose bucket is at nents or after it
    keeps the order. A map becomes dense this way when the keys in its order list increase and the key
@@ -45,22 +53,41 @@ struct ME_@@M@@ { @@KC@@ key; @@VC@@ val; };
 #ifndef VU_DMIN
 #define VU_DMIN 8
 #endif
-#ifndef VU_DSPARSE
-#define VU_DSPARSE 4
+/* (the lookups below are inlined wherever they're called: a dense map's then costs no call, and a
+   hashed map's one call, not two; CHANGELOG.md. Not the inserts (mput, mset, mslot): forced into every
+   caller, they made Apple clang 21 at -O1 miscompile a loop in vuc's fn_stmts (IndVarSimplify turned
+   its exit test into `len == 1`, so it ran past the end), as tests/run_selfhost.sh builds the seed) */
+#ifndef VU_MAI
+#define VU_MAI __attribute__((always_inline))
 #endif
+/* (dense: how sparse the keys may be, as above; VU_DSPARSE=N in VU_CDEFS sets it for every map,
+   VU_DSP_BUDGET=N the buckets of a key and a value whose bytes the values may fill) */
+#ifndef VU_DSP_BUDGET
+#define VU_DSP_BUDGET 2
+#endif
+#ifndef VU_DSPARSE_MAX
+#define VU_DSPARSE_MAX 32
+#endif
+static inline uint64_t vu_dsp_@@M@@(void) {
+#ifdef VU_DSPARSE
+    return (uint64_t)VU_DSPARSE;
+#else
+    /* (VU_DSP_BUDGET buckets of a key and a value, with their bits, in buckets of a value; x 4 for
+       the bits' quarter byte, and rounded) */
+    uint64_t r = (VU_DSP_BUDGET * (4 * sizeof(ME_@@M@@) + 1) + (4 * sizeof(@@VC@@) + 1) / 2) / (4 * sizeof(@@VC@@) + 1);
+    return r < 4 ? 4 : r > VU_DSPARSE_MAX ? VU_DSPARSE_MAX : r;
+#endif
+}
 static inline uint64_t vu_mhash_@@M@@(const @@M@@ *m, const @@KC@@ *k) { return m->sip ? vu_hash_int((int64_t)*k) : vu_hash_int_fast((int64_t)*k, m->nidx); }   /* (m has a table) */
 static inline bool vu_mkeq_@@M@@(const ME_@@M@@ *en, const @@KC@@ *k, uint64_t h) { (void)h; return en->key == *k;}
 /* (dense: whether bucket o holds a key) */
 static inline bool vu_mdhas_@@M@@(const @@M@@ *m, uint64_t o) { return (m->bits[2 * (o >> 6)] >> (o & 63)) & 1; }
-/* (values only: the values) */
+/* (dense, either layout: the values) */
 static inline @@VC@@ *vu_mvals_@@M@@(const @@M@@ *m) { return (@@VC@@ *)(void *)m->ents; }
 /* (dense, either layout: the place of bucket o's value) */
 static inline @@VC@@ *vu_mdv_@@M@@(const @@M@@ *m, uint64_t o) { return (@@VC@@ *)(void *)(m->dval + o * (uint64_t)m->dstep); }
 /* (dense: dval and dstep, after ents or dmode changed) */
-static inline void vu_mdset_@@M@@(@@M@@ *m) {
-    if (m->dmode == 3) { m->dval = (uint8_t *)(void *)m->ents; m->dstep = (int64_t)sizeof(@@VC@@); }
-    else { m->dval = (uint8_t *)(void *)&m->ents[0].val; m->dstep = (int64_t)sizeof(ME_@@M@@); }
-}
+static inline void vu_mdset_@@M@@(@@M@@ *m) { m->dval = (uint8_t *)(void *)m->ents; m->dstep = (int64_t)sizeof(@@VC@@); }
 /* (values only: dpeak and dhi made exact. A new key's insert leaves them to this, since until a key
    is removed the most keys held is at least live, and the largest key at least the one in bucket
    nents - 1) */
@@ -73,10 +100,14 @@ static inline void vu_mvsync_@@M@@(@@M@@ *m) {
 }
 /* The place of the value in bucket e, in any layout */
 static inline @@VC@@ *vu_mvp_@@M@@(const @@M@@ *m, int64_t e) { return (m->dmode & 1) ? vu_mdv_@@M@@(m, (uint64_t)e) : &m->ents[e].val; }
-/* The ix-th entry in insertion order, or NULL if it was removed (not for the values-only layout) */
+/* (dense, dmode 1: whether the ix-th entry in insertion order is live, not removed) */
+static inline bool vu_mdlive_@@M@@(const @@M@@ *m, int64_t ix) {
+    uint32_t b = m->ord[ix];
+    return vu_mdhas_@@M@@(m, b) && (!m->idx || m->idx[b] == (uint32_t)ix + 1);
+}
+/* The ix-th entry in insertion order, or NULL if it was removed (hashed layouts only) */
 static inline ME_@@M@@ *vu_ment_@@M@@(const @@M@@ *m, int64_t ix) {
     uint32_t b = m->ord[ix];
-    if (m->dmode == 1) return vu_mdhas_@@M@@(m, b) && (!m->idx || m->idx[b] == (uint32_t)ix + 1) ? &m->ents[b] : NULL;
     return (m->ctrl[b] & 0x80) ? NULL : &m->ents[b];
 }
 /* For loops: the place of the ix-th entry's value (ix below nents), and its key in *k; NULL if it was
@@ -86,6 +117,12 @@ static inline @@VC@@ *vu_mentkv_@@M@@(const @@M@@ *m, int64_t ix, @@KC@@ *k) {
         if (!vu_mdhas_@@M@@(m, (uint64_t)ix)) return NULL;
         *k = (@@KC@@)(int64_t)((uint64_t)m->dbase + (uint64_t)ix);
         return &vu_mvals_@@M@@(m)[ix];
+    }
+    if (m->dmode == 1) {
+        if (!vu_mdlive_@@M@@(m, ix)) return NULL;
+        uint32_t b = m->ord[ix];
+        *k = (@@KC@@)(int64_t)((uint64_t)m->dbase + (uint64_t)b);
+        return &vu_mvals_@@M@@(m)[b];
     }
     ME_@@M@@ *en = vu_ment_@@M@@(m, ix);
     if (!en) return NULL;
@@ -135,12 +172,12 @@ static int64_t vu_mfindx_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
     return vu_mfindh_@@M@@(m, k, vu_mhash_@@M@@(m, k));
 }
 /* The bucket holding k, or -1 (a dense map's lookup inline, a hashed one's call) */
-static inline int64_t vu_mfind_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
+static inline VU_MAI int64_t vu_mfind_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
     if (m->dmode & 1) return vu_mdfind_@@M@@(m, (int64_t)*k);
     return vu_mfindx_@@M@@(m, k);
 }
 /* The place of k's value, or NULL (codegen's lookup, for `if k in m:` and the like) */
-static inline @@VC@@ *vu_mfindv_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
+static inline VU_MAI @@VC@@ *vu_mfindv_@@M@@(const @@M@@ *m, const @@KC@@ *k) {
     if (m->dmode & 1) {
         uint64_t o = (uint64_t)(int64_t)*k - (uint64_t)m->dbase;
         return o < (uint64_t)m->nidx && vu_mdhas_@@M@@(m, o) ? vu_mdv_@@M@@(m, o) : NULL;
@@ -258,7 +295,7 @@ static inline void vu_mgrow_@@M@@(@@M@@ *m) {
     m->grow = c < g ? c : g;
 }
 /* (hashed, dmode 0, after its table was rebuilt: the keys can't be dense before there are a
-   VU_DSPARSE-th as many as their range, and 16 of them spread over the order list give a range no
+   vu_dsp-th as many as their range, and 16 of them spread over the order list give a range no
    bigger than theirs; only when those are close enough are all of them read for it) */
 static void vu_mdnext_@@M@@(@@M@@ *m) {
     int64_t j = m->nents;
@@ -269,14 +306,14 @@ static void vu_mdnext_@@M@@(@@M@@ *m) {
             int64_t x = (int64_t)m->ents[m->ord[ix]].key;
             lo = x < lo ? x : lo; hi = x > hi ? x : hi;
         }
-        if ((uint64_t)hi - (uint64_t)lo < VU_DSPARSE * (uint64_t)(j + 1))
+        if ((uint64_t)hi - (uint64_t)lo < vu_dsp_@@M@@() * (uint64_t)(j + 1))
             for (int64_t ix = 0; ix < j; ix++) {
                 int64_t x = (int64_t)m->ents[m->ord[ix]].key;
                 lo = x < lo ? x : lo; hi = x > hi ? x : hi;
             }
         d = (uint64_t)hi - (uint64_t)lo;
     }
-    uint64_t w = d / VU_DSPARSE + 1;
+    uint64_t w = d / vu_dsp_@@M@@() + 1;
     m->dnext = w > VU_DMIN ? (int64_t)w : VU_DMIN;
     vu_mgrow_@@M@@(m);
 }
@@ -370,8 +407,8 @@ static void vu_mroom_@@M@@(@@M@@ *m, bool unused) {
 }
 /* (dense: the bytes of bits for n buckets) */
 static inline size_t vu_mdbits_@@M@@(int64_t n) { return (size_t)((n + 63) >> 6) * 2 * sizeof(uint64_t); }
-/* (dense: the bytes of a bucket) */
-static inline size_t vu_mdbs_@@M@@(const @@M@@ *m) { return m->dmode == 3 ? sizeof(@@VC@@) : sizeof(ME_@@M@@); }
+/* (dense: the bytes of a bucket, a value) */
+static inline size_t vu_mdbs_@@M@@(const @@M@@ *m) { (void)m; return sizeof(@@VC@@); }
 /* (dense: frees the buckets, bits and idx) */
 static void vu_mdfree_@@M@@(@@M@@ *m) {
     vu_lfree(m->ents, (size_t)m->nidx * vu_mdbs_@@M@@(m));
@@ -379,24 +416,17 @@ static void vu_mdfree_@@M@@(@@M@@ *m) {
     if (m->idx) vu_lfree(m->idx, (size_t)m->nidx * sizeof(uint32_t));
     m->ents = NULL; m->bits = NULL; m->idx = NULL;
 }
-/* Values only to dense, for good: keys and an order list, which is the buckets in order (each has at
-   most one entry, so the second bit words are the first) */
+/* Values only to dense, for good: an order list, which is the buckets in order (each has at most one
+   entry, so the second bit words are the first); the buckets stay as they are */
 __attribute__((noinline)) static void vu_mvtoord_@@M@@(@@M@@ *m) {
     vu_mvsync_@@M@@(m);
     int64_t n = m->nidx, c = m->live > 4 ? m->live : 4;
-    @@VC@@ *vals = vu_mvals_@@M@@(m);
-    ME_@@M@@ *bk = (ME_@@M@@ *)vu_lalloc((size_t)n * sizeof(ME_@@M@@));
     uint32_t *ord = (uint32_t *)vu_lalloc((size_t)c * sizeof(uint32_t));
     int64_t j = 0;
-    for (int64_t b = 0; b < m->nents; b++) {
-        if (!vu_mdhas_@@M@@(m, (uint64_t)b)) continue;
-        bk[b].key = (@@KC@@)(int64_t)((uint64_t)m->dbase + (uint64_t)b);
-        bk[b].val = vals[b];
-        ord[j++] = (uint32_t)b;
-    }
+    for (int64_t b = 0; b < m->nents; b++)
+        if (vu_mdhas_@@M@@(m, (uint64_t)b)) ord[j++] = (uint32_t)b;
     for (int64_t w = 0; w < (n + 63) >> 6; w++) m->bits[2 * w + 1] = m->bits[2 * w];
-    vu_lfree(vals, (size_t)n * sizeof(@@VC@@));
-    m->ents = bk; m->ord = ord; m->cap = c; m->nents = j; m->idx = NULL;
+    m->ord = ord; m->cap = c; m->nents = j; m->idx = NULL;
     m->dmode = 1;
     vu_mdset_@@M@@(m);
 }
@@ -441,7 +471,7 @@ __attribute__((noinline)) static void vu_mtodense_@@M@@(@@M@@ *m, int64_t kv) {
         vu_mdset_@@M@@(m);
         return;
     }
-    ME_@@M@@ *bk = (ME_@@M@@ *)vu_lalloc((size_t)n * sizeof(ME_@@M@@));
+    @@VC@@ *bk = (@@VC@@ *)vu_lalloc((size_t)n * sizeof(@@VC@@));
     uint64_t *bits = (uint64_t *)vu_lalloc(vu_mdbits_@@M@@(n));
     memset(bits, 0, vu_mdbits_@@M@@(n));
     int64_t j = 0;
@@ -449,14 +479,14 @@ __attribute__((noinline)) static void vu_mtodense_@@M@@(@@M@@ *m, int64_t kv) {
         uint32_t b = m->ord[ix];
         if (m->ctrl[b] & 0x80) continue;
         uint64_t o = (uint64_t)(int64_t)m->ents[b].key - (uint64_t)base;
-        bk[o] = m->ents[b];
+        bk[o] = m->ents[b].val;
         bits[2 * (o >> 6)] |= (uint64_t)1 << (o & 63);
         bits[2 * (o >> 6) + 1] |= (uint64_t)1 << (o & 63);
         m->ord[j++] = (uint32_t)o;
     }
     vu_lfree(m->ents, (size_t)m->nidx * sizeof(ME_@@M@@));
     vu_lfree(m->ctrl, (size_t)m->nidx + 8);
-    m->ents = bk; m->ctrl = NULL; m->bits = bits; m->idx = NULL;
+    m->ents = (ME_@@M@@ *)(void *)bk; m->ctrl = NULL; m->bits = bits; m->idx = NULL;
     m->nidx = n; m->nents = j; m->grow = 0;
     m->dbase = base;
     m->dmode = 1;
@@ -472,8 +502,8 @@ __attribute__((noinline)) static void vu_mundense_@@M@@(@@M@@ *m) {
     uint8_t *ctrl = (uint8_t *)vu_lalloc((size_t)n + 8);
     memset(ctrl, 0x80, (size_t)n + 8);
     ME_@@M@@ *bk = (ME_@@M@@ *)vu_lalloc((size_t)n * sizeof(ME_@@M@@));
-    ME_@@M@@ *old = m->ents;
-    int64_t on = m->nidx;
+    @@VC@@ *old = vu_mvals_@@M@@(m);
+    int64_t on = m->nidx, obase = m->dbase;
     uint64_t *obits = m->bits;
     uint32_t *oidx = m->idx;
     m->dmode = 2;
@@ -483,14 +513,16 @@ __attribute__((noinline)) static void vu_mundense_@@M@@(@@M@@ *m) {
     for (int64_t ix = 0; ix < m->nents; ix++) {
         uint32_t b = m->ord[ix];
         if (!((obits[2 * (b >> 6)] >> (b & 63)) & 1) || (oidx && oidx[b] != (uint32_t)ix + 1)) continue;
-        uint64_t h = vu_mhash_@@M@@(m, &old[b].key);
+        @@KC@@ key = (@@KC@@)(int64_t)((uint64_t)obase + (uint64_t)b);
+        uint64_t h = vu_mhash_@@M@@(m, &key);
         int64_t gs;
         uint64_t i = vu_mfree_@@M@@(m, h, &gs);
         vu_mset_ctrl_@@M@@(m, i, (uint8_t)(h >> 57));
-        bk[i] = old[b];
+        bk[i].key = key;
+        bk[i].val = old[b];
         m->ord[j++] = (uint32_t)i;
     }
-    vu_lfree(old, (size_t)on * sizeof(ME_@@M@@));
+    vu_lfree(old, (size_t)on * sizeof(@@VC@@));
     vu_lfree(obits, vu_mdbits_@@M@@(on));
     if (oidx) vu_lfree(oidx, (size_t)on * sizeof(uint32_t));
     m->nents = j;
@@ -512,7 +544,7 @@ __attribute__((noinline)) static void vu_mdord_@@M@@(@@M@@ *m) {
     if (m->live * 2 <= m->nents) {
         int64_t j = 0;
         for (int64_t ix = 0; ix < m->nents; ix++) {
-            if (!vu_ment_@@M@@(m, ix)) continue;
+            if (!vu_mdlive_@@M@@(m, ix)) continue;
             uint32_t b = m->ord[ix];
             if (m->idx) m->idx[b] = (uint32_t)j + 1;
             m->ord[j++] = b;
@@ -534,7 +566,7 @@ __attribute__((noinline)) static bool vu_mdgrow_@@M@@(@@M@@ *m, int64_t kv) {
     int64_t lo = kv < m->dlo ? kv : m->dlo, hi = kv > m->dhi ? kv : m->dhi;
     uint64_t d = (uint64_t)hi - (uint64_t)lo, peak = (uint64_t)(m->dpeak > m->live + 1 ? m->dpeak : m->live + 1);
     const uint64_t lim = (uint64_t)1 << 31;
-    if (d >= VU_DSPARSE * peak || d >= lim) { vu_mundense_@@M@@(m); return false; }
+    if (d >= vu_dsp_@@M@@() * peak || d >= lim) { vu_mundense_@@M@@(m); return false; }
     uint64_t slack = (d + 1) / 2, on = (uint64_t)m->nidx, bs = vu_mdbs_@@M@@(m);
     if (kv > m->dhi) {
         uint64_t n = (uint64_t)hi - (uint64_t)m->dbase + 1;   /* (dbase <= dlo) */
@@ -560,8 +592,8 @@ __attribute__((noinline)) static bool vu_mdgrow_@@M@@(@@M@@ *m, int64_t kv) {
     uint64_t delta = (want + 63) & ~(uint64_t)63;
     if (delta > (uint64_t)m->dbase - (uint64_t)INT64_MIN || on + delta > lim) { vu_mundense_@@M@@(m); return false; }
     uint64_t n = on + delta;
-    ME_@@M@@ *bk = (ME_@@M@@ *)vu_lalloc(n * sizeof(ME_@@M@@));
-    memcpy(bk + delta, m->ents, on * sizeof(ME_@@M@@));
+    @@VC@@ *bk = (@@VC@@ *)vu_lalloc(n * sizeof(@@VC@@));
+    memcpy(bk + delta, vu_mvals_@@M@@(m), on * sizeof(@@VC@@));
     uint64_t *bits = (uint64_t *)vu_lalloc(vu_mdbits_@@M@@((int64_t)n));
     memset(bits, 0, vu_mdbits_@@M@@((int64_t)n));
     memcpy(bits + 2 * (delta >> 6), m->bits, vu_mdbits_@@M@@((int64_t)on));
@@ -572,9 +604,9 @@ __attribute__((noinline)) static bool vu_mdgrow_@@M@@(@@M@@ *m, int64_t kv) {
         vu_lfree(m->idx, on * sizeof(uint32_t));
         m->idx = idx;
     }
-    vu_lfree(m->ents, on * sizeof(ME_@@M@@));
+    vu_lfree(m->ents, on * sizeof(@@VC@@));
     vu_lfree(m->bits, vu_mdbits_@@M@@((int64_t)on));
-    m->ents = bk; m->bits = bits;
+    m->ents = (ME_@@M@@ *)(void *)bk; m->bits = bits;
     for (int64_t ix = 0; ix < m->nents; ix++) m->ord[ix] += (uint32_t)delta;
     m->dbase = (int64_t)((uint64_t)m->dbase - delta);
     m->nidx = (int64_t)n;
@@ -619,11 +651,15 @@ __attribute__((noinline)) static int64_t vu_mdadd_@@M@@(@@M@@ *m, @@KC@@ *k) {
     }
     if (m->nents == m->cap) vu_mdord_@@M@@(m);
     uint64_t w = 2 * (o >> 6), bit = (uint64_t)1 << (o & 63);
-    if ((m->bits[w + 1] & bit) && !m->idx) vu_mdidx_@@M@@(m);   /* (a key put back: its bucket gets a second entry) */
+    if ((m->bits[w + 1] & bit) && !m->idx) {   /* (a key put back: its bucket gets a second entry) */
+        /* (idx takes 4 bytes a bucket, more than a small value's: a map with more buckets than the
+           rule allowed when they held keys (4 times the most keys, and half again) turns hashed) */
+        if ((uint64_t)m->nidx > 6 * ((uint64_t)m->dpeak + 1)) { vu_mundense_@@M@@(m); return -1; }
+        vu_mdidx_@@M@@(m);
+    }
     m->bits[w] |= bit;
     m->bits[w + 1] |= bit;
     if (m->idx) m->idx[o] = (uint32_t)m->nents + 1;
-    m->ents[o].key = *k;
     m->ord[m->nents++] = (uint32_t)o;
     m->live++;
     if (m->live > m->dpeak) m->dpeak = m->live;
@@ -645,12 +681,12 @@ __attribute__((noinline)) static void vu_mdcheck_@@M@@(@@M@@ *m, int64_t kv) {
         hi = x > hi ? x : hi;
     }
     uint64_t d = (uint64_t)hi - (uint64_t)lo;
-    if (d < VU_DSPARSE * n && d < ((uint64_t)1 << 30)) {   /* (bucket numbers fit ord's 32 bits) */
+    if (d < vu_dsp_@@M@@() * n && d < ((uint64_t)1 << 30)) {   /* (bucket numbers fit ord's 32 bits) */
         m->dlo = lo; m->dhi = hi; m->dpeak = m->live;
         vu_mtodense_@@M@@(m, kv);
         return;
     }
-    uint64_t w = d / VU_DSPARSE + 1, g = n + n / 4 + 1;
+    uint64_t w = d / vu_dsp_@@M@@() + 1, g = n + n / 4 + 1;
     m->dnext = (int64_t)(w > g ? w : g);
     vu_mgrow_@@M@@(m);
 }
@@ -719,7 +755,6 @@ static inline bool vu_mdfresh_@@M@@(@@M@@ *m, uint64_t o, @@KC@@ *k) {
     bw[0] |= bit;
     bw[1] |= bit;
     if (m->idx) m->idx[o] = (uint32_t)m->nents + 1;
-    m->ents[o].key = *k;
     m->ord[m->nents++] = (uint32_t)o;
     if (++m->live > m->dpeak) m->dpeak = m->live;
     if (kv < m->dlo) m->dlo = kv;
@@ -751,12 +786,12 @@ static inline void vu_mput_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
 static inline void vu_mset_@@M@@(@@M@@ *m, const @@KC@@ *k, @@VC@@ v, int line) { (void)line; vu_mput_@@M@@(m, (@@KC@@ *)k, v, false); }
 /* Takes ownership of *k: the map keeps it, or frees it if the key was already there. */
 static inline void vu_mtake_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, int line) { (void)line; vu_mput_@@M@@(m, k, v, true); }
-static inline @@VC@@ *vu_mget_@@M@@(@@M@@ *m, const @@KC@@ *k, int line) {
+static inline VU_MAI @@VC@@ *vu_mget_@@M@@(@@M@@ *m, const @@KC@@ *k, int line) {
     @@VC@@ *vp = vu_mfindv_@@M@@(m, k);
     if (!vp) vu_fail(line, "key not found in map");
     return vp;
 }
-static inline bool vu_mhas_@@M@@(const @@M@@ *m, const @@KC@@ *k) { return vu_mfind_@@M@@(m, k) >= 0; }
+static inline VU_MAI bool vu_mhas_@@M@@(const @@M@@ *m, const @@KC@@ *k) { return vu_mfind_@@M@@(m, k) >= 0; }
 static inline bool vu_mremove_@@M@@(@@M@@ *m, const @@KC@@ *k) {
     int64_t e = vu_mfind_@@M@@(m, k);
     if (e < 0) return false;
@@ -774,8 +809,8 @@ static inline bool vu_mremove_@@M@@(@@M@@ *m, const @@KC@@ *k) {
     return true;
 }
 static void vu_dropall_@@M@@(@@M@@ *p) {
-    if (p->dmode == 3)
-        for (int64_t b = 0; b < p->nents; b++) {
+    if (p->dmode & 1)   /* (dense: each live key's value is in the bucket whose bit is set) */
+        for (int64_t b = 0, e = p->dmode == 3 ? p->nents : p->nidx; b < e; b++) {
             @@VC@@ *vp = vu_mdhas_@@M@@(p, (uint64_t)b) ? &vu_mvals_@@M@@(p)[b] : NULL;
             if (vp) { drop_@@VM@@(vp);(void)vp; }
         }

@@ -28,8 +28,10 @@ check() {  # name, condition result (0 = ok), detail
 one() {  # a program: the same with and without splitting
   f=$1; d="$2/$(basename "$f" .vu)"; mkdir -p "$d"
   args=$(sed -n '3s/^# args: //p' "$f")
-  (cd "$d" && VU_SPLIT=off timeout 120 "$VU" run "$OLDPWD/$f" $args > off.out 2> off.err; echo $? > off.rc)
-  (cd "$d" && VU_SPLIT=always timeout 120 "$VU" run "$OLDPWD/$f" $args > on.out 2> on.err; echo $? > on.rc)
+  # (RUNOPT=--release: optimized builds, whose parts get copies of the small functions they call,
+  # SPLIT_LINES: VU_SPLIT_LINES for the split one)
+  (cd "$d" && VU_SPLIT=off timeout 120 "$VU" run $RUNOPT "$OLDPWD/$f" $args > off.out 2> off.err; echo $? > off.rc)
+  (cd "$d" && VU_SPLIT=always VU_SPLIT_LINES=$SPLIT_LINES timeout 120 "$VU" run $RUNOPT "$OLDPWD/$f" $args > on.out 2> on.err; echo $? > on.rc)
   # (where a stack overflow happens depends on the frames' sizes, which differ: only its first line)
   same_err=1; cmp -s "$d/off.err" "$d/on.err" && same_err=0
   if head -1 "$d/off.err" | grep -q "stack overflow"; then [ "$(head -1 "$d/off.err")" = "$(head -1 "$d/on.err")" ] && same_err=0; fi
@@ -43,7 +45,7 @@ one() {  # a program: the same with and without splitting
   fi
   if cmp -s "$d/off.out" "$d/on.out" && cmp -s "$d/off.rc" "$d/on.rc" && [ $same_err -eq 0 ]; then echo ok; else echo "FAIL $f rc $(cat "$d/off.rc")/$(cat "$d/on.rc"): $(head -c 300 "$d/off.out" | tr '\n' ' ') // $(head -c 300 "$d/on.out" | tr '\n' ' ') // $(head -2 "$d/on.err" | tr '\n' ' ')"; fi
 }
-export -f one; export VU
+export -f one; export VU RUNOPT SPLIT_LINES
 progs=$(grep -l -E '^# expect: (output|panic) ' targeted/${ONLY:-*}.vu; ls ../examples/*.vu)
 # (programs that need input, a network or timing aren't in the targeted tests' output kind)
 res=$(printf '%s\n' $progs | xargs -P "$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'one {} '"$work/runs")
@@ -51,6 +53,15 @@ n=$(echo "$res" | grep -c '^ok')
 bad=$(echo "$res" | grep '^FAIL')
 [ -z "$bad" ]; check "every program prints the same split and whole ($n programs)" $? "$(echo "$bad" | head -20)"
 echo "split and whole the same: $n programs"
+# optimized, in parts of 40 lines, where a part gets copies of the small functions of other parts it
+# calls (split_link): the tests written for that (3000-3049) and every 25th of the others
+if [ -z "$RUNOPT" ] && [ -z "$ONLY" ]; then
+  oprogs=$(grep -l -E '^# expect: (output|panic) ' targeted/*.vu | awk -F/ '$2 ~ /^30[0-4][0-9]_/ || NR % 25 == 0')
+  res=$(printf '%s\n' $oprogs | RUNOPT=--release SPLIT_LINES=40 xargs -P "$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'one {} '"$work/oruns")
+  n=$(echo "$res" | grep -c '^ok')
+  bad=$(echo "$res" | grep '^FAIL')
+  [ -z "$bad" ] && [ "$n" -ge 40 ]; check "optimized programs in parts of 40 lines print the same split and whole ($n programs)" $? "$(echo "$bad" | head -20)"
+fi
 
 # programs that call C (extern blocks), in parts of 40 lines: the glue is in part 0 only, with the
 # functions that call it, so its own state (a count of live handles, kept by two modules) is the

@@ -1,0 +1,23 @@
+# attack: small functions copied into the parts of a split build that call them, renamed vu_cp_ there: text that looks like their C names in strings (with escaped quotes and apostrophes), Byte literals and comments stays as written, and the calls still call them
+# expect: output fn_twice(3)=6 'fn_twice(' "fn_inc(" don't fn_inc(1)=2 39 34 7
+fn twice(n: Int) -> Int:
+  return n * 2
+
+fn inc(n: Int) -> Int:
+  # a comment that says fn_inc( and don't
+  return n + 1
+
+fn quote() -> Byte:
+  return '\''
+
+fn dq() -> Byte:
+  return '"'
+
+fn label(n: Int) -> Str:
+  return "fn_twice({n})={twice(n)}"
+
+fn main():
+  var out = label(3)
+  out += " 'fn_twice(' \"fn_inc(\" don't fn_inc(1)={inc(1)}"
+  out += " {quote()} {dq()} {inc(twice(3))}"
+  print(out)

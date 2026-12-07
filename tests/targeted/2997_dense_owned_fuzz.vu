@@ -1,0 +1,49 @@
+# attack: {Int: Str} and {Int: [Int]} (owned values in buckets of values only) under random sets that overwrite (the old value freed), removes, reads, a key 2^40 below that makes the map hashed (values moved out of the buckets), keys 1 to 9 apart from 0, -50 and 4000; checked against a Python model (and clean under ASan, tests/try.sh)
+# expect: output -4643739738349778718
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn sh(s: Str) -> Int:
+  var h = s.len
+  for i in 0..s.len: h = mix(h, int(s[i]))
+  return h
+
+fn run(seed: Int, sp: Int, base: Int, n: Int, far: Int) -> Int:
+  var m: {Int: Str} = {}
+  var l: {Int: [Int]} = {}
+  var s = seed
+  var h = 0
+  for i in 0..n:
+    s = s *% 6364136223846793005 +% 1442695040888963407
+    let r = (s >> 33) & 2147483647
+    let op = r % 10
+    var k = base + (r / 16) % (sp * (i / 4 + 8))
+    if far > 0 and i == far: k = base - (1 << 40)
+    if op < 5:
+      m[k] = "v{i}-" + "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"[0..r % 30]
+      if k in l: l[k].push(i)
+      else: l[k] = [i, k]
+    elif op < 7:
+      if m.remove(k): h = mix(h, 1)
+      if l.remove(k): h = mix(h, 2)
+    elif op < 9:
+      h = mix(h, sh(m.get(k, "none")))
+      if k in l: h = mix(h, l[k].len)
+      else: h = mix(h, 0)
+    else:
+      if k in m: h = mix(h, sh(m[k]))
+    if i % 101 == 0:
+      for kk, v in m: h = mix(mix(h, kk), sh(v))
+      for kk, v in l: h = mix(mix(h, kk), v.len)
+  var c: {Int: Str} = {}
+  for kk, v in m: c[kk] = v + "!"
+  for kk, v in c: h = mix(mix(h, kk), sh(v))
+  return mix(h, m.len * 3 + l.len)
+
+fn main():
+  var h = 0
+  for sp in [1, 2, 3, 4, 6, 9]:
+    for base in [0, -50, 4000]:
+      for far in [0, 333]:
+        h = mix(h, run(sp * 101 + base + far, sp, base, 900, far))
+  print("{h}")

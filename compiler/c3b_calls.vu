@@ -761,6 +761,8 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
   # A variable passed to an owned parameter is moved after the other arguments are evaluated (so
   # consume(items, items.len) works); to keep that order in C, such calls evaluate every argument
   # into a temporary first.
+  let afn = g.args_fn + ""   # (the function called, when it's one of the program's: wp_prepare)
+  g.args_fn = ""
   let n = params.len
   var moves_name = false
   for j in 0..params.len:
@@ -856,7 +858,13 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       let p = place(&g, a.kids[0])
       if not p.ok and a.op == "method": err(g, a.line, pdesc(pn) + " is 'var', so x." + disp(e.kids[0].name) + "() changes x, and x must be a variable, field, or list element (not a value computed on the spot)")
       elif not p.ok: err(g, a.line, "'&' needs a variable, field, or list element")
+      # (only what the function may change under the place: a view of the rest keeps pointing there)
+      let wk = afn + "#{j}"
+      if afn != "" and wk in g.wp:
+        g.wsub = copy_strs(g.wp[wk])
+        g.wsub_on = true
       write_check(&g, p, a.line, false)
+      g.wsub_on = false
       if p.n32 != "": err(g, a.line, n32_ref_msg(p.n32, pdesc(pn) + " is 'var'"))
       if p.ty != pt: err(g, a.line, "expected " + tn(pt) + ", found " + tn(p.ty))
       root_v.push(p.root)
@@ -888,12 +896,18 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       # (a call whose string result may be lent: its function's lending copy, vr_call_ok)
       var vr = pt == "Str" and vr_call_ok(&g, e, params, j, a)
       if vr: g.vr_ids[a.id] = true
+      # (a call whose list result may be lent: its function's lending copy; dropped if it has a capacity)
+      var vl = not vr and g.vl_ok.len > 0 and a.k == "call" and tkind(g, pt) == "list" and vl_call_ok(&g, e, params, j, a, afn)
+      if vl: g.vl_ids[a.id] = true
       if lend_fields_ok(g, e, params, a): g.lend_lit = a.id
       let r = gen(&g, a, pt)
       g.lend_lit = 0
       if vr:
         g.vr_ids.remove(a.id)
         vr = not r.p.ok and r.code.find("fn_" + a.kids[0].name + "__v(", 0) >= 0
+      if vl:
+        g.vl_ids.remove(a.id)
+        vl = not r.p.ok and r.code.find("fn_" + a.kids[0].name + "__vl(", 0) >= 0
       # a borrowing closure can be passed where a function value is borrowed
       let lent = tkind(g, r.ty) == "lfn" and owned_fn(r.ty) == pt
       if tkind(g, pt) == "iface" and r.ty != pt and implements(g, r.ty, pt):
@@ -947,7 +961,7 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           code = co.code + ""
         let tv = tmp(&g)
         let rb = rgn_box(g, a, pt)
-        if rb != "" and not lent:
+        if rb != "" and not lent and not vl:
           # built in a region of its own, freed all at once after this call (see rgn_box)
           let rv = tmp(&g)
           g.rgn_used[rb] = true
@@ -959,7 +973,8 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           if vr:
             vr_js.push(j)
             vr_at.push(pre.len - 1)
-          if not is_copy(g, pt) and not lent: post.push(drop_code(g, pt, tv))
+          if vl: post.push("if (" + tv + ".cap) " + drop_code(g, pt, tv))
+          elif not is_copy(g, pt) and not lent: post.push(drop_code(g, pt, tv))
         if by_value(g, pt): codes[j] = tv
         else: codes[j] = "&" + tv
         continue
@@ -1074,6 +1089,7 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
         let v = lookup(g, a.name)
         if v >= 0 and g.vars[v].nlw != "": nlm[j] = true
   for j, _ in nlm: g.nl_args[j] = true
+  if spawn_line == 0 and not (name in g.extern_fns): g.args_fn = name + ""
   var args = call_args(&g, e, params, -1, 0)
   var pre: [Str] = []
   var post: [Str] = []
@@ -1123,6 +1139,13 @@ fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_lin
       g.vr_done[name] = true
       g.vr_want.push(name + "")
     return wrap(&g, pre, "fn_" + name + "__v(" + join(codes, ", ") + ")", post, ret)
+  if spawn_line == 0 and g.vl_ids.get(e.id, false) and g.vl_ok.get(name, false):
+    # (its result is only read while what it lends from stays as it is: the copy that lends a
+    # parameter's list instead of copying it; the caller drops the result only if it has a capacity)
+    if not (name in g.vl_done):
+      g.vl_done[name] = true
+      g.vl_want.push(name + "")
+    return wrap(&g, pre, "fn_" + name + "__vl(" + join(codes, ", ") + ")", post, ret)
   return wrap(&g, pre, "fn_" + name + "(" + join(codes, ", ") + ")", post, ret)
 
 # The copy of function name for a call passing [Int]s kept narrow to the parameters in m (made once

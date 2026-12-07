@@ -2408,6 +2408,8 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.boxret = ""
   let s_vr = g.vr_on
   g.vr_on = false
+  let s_vl = g.vl_on
+  g.vl_on = false
   var fname = "closure"
   if e.name != "": fname = e.name + ""
   emit(&g, "VU_ENTER(" + cstr(fname) + ");")
@@ -2436,6 +2438,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.is_main = s_main
   g.main_fn = s_main_fn
   g.vr_on = s_vr
+  g.vl_on = s_vl
   g.src_line = s_src
   g.lam_names.pop()
   g.lam_envs_ty.pop()

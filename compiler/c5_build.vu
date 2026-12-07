@@ -692,6 +692,306 @@ fn gen_vr_copies(var g: G, items: [Node], var wi: Int):
     g.sigs.push(sig)
     g.bodies.push(body)
 
+# ---- Lent lists (see c4_stmt.vu)
+# A function returning a list of plain values (not failing, not generic) with a return of a slice of a
+# list inside a read-only parameter (return t.items[a..b]; also let x = t.items[a..b] then return x), or
+# of a call of another such function with parts of its read-only parameters where that one lends (a
+# wrapper: return items(g.pk[p].t, l)). Its lending copy fn_f__vl returns views there instead of copies
+# (its other returns as f's), and a caller drops what it returns only when it has a capacity (a view
+# has none).
+fn vl_prepare(var g: G, items: [Node]):
+  var cands: [Int] = []
+  for ii in 0..items.len:
+    let it = items[ii]
+    if it.k != "fn" or it.op == "extern" or it.op == "sig" or it.kids.len < 2 or it.name == "main": continue
+    if not (it.name in g.fns) or it.name in g.gfn_nodes or g.fns[it.name].item != ii or g.fns[it.name].fails: continue
+    let rt = g.fns[it.name].ret
+    if tkind(g, rt) != "list" or not is_copy(g, inner_of(rt)): continue
+    cands.push(ii)
+  var changed = true
+  var rounds = 0
+  while changed and rounds < 20:
+    changed = false
+    rounds += 1
+    for ii in cands:
+      let it = items[ii]
+      let ps = vl_params_of(g, it.name)
+      if ps.len == 0: continue
+      var lp: {Int: Str} = {}
+      var n = 0
+      vl_scan(g, it.kids[1], ps, it, &lp, &n)
+      if n == 0: continue
+      if not (it.name in g.vl_ok):
+        g.vl_ok[it.name] = true
+        changed = true
+      for j, p in lp:
+        let k = it.name + "#{j}"
+        if g.vl_lp.get(k, "?") != p:
+          g.vl_lp[k] = p + ""
+          changed = true
+  if changed:
+    # (no fixed point within the rounds: none lend)
+    g.vl_ok = {}
+    g.vl_lp = {}
+
+# Function name's read-only parameters that aren't plain values: name -> index
+fn vl_params_of(g: G, name: Str) -> {Str: Int}:
+  var ps: {Str: Int} = {}
+  for j in 0..g.fns[name].params.len:
+    let pa = g.fns[name].params[j]
+    if not pa.is_own and not pa.is_var and not is_scalar(pa.ty): ps[pa.name] = j
+  return ps
+
+# The common start of two paths (by parts)
+fn path_common(a: Str, b: Str) -> Str:
+  if a == b: return a + ""
+  var i = 0
+  var last = 0
+  while i < a.len and i < b.len and a[i] == b[i]:
+    i += 1
+    if (i == a.len or a[i] == '.') and (i == b.len or b[i] == '.'): last = i
+  return a[0..last]
+
+fn vl_lend(var lp: {Int: Str}, j: Int, p: Str):
+  if j in lp: lp[j] = path_common(lp[j], p)
+  else: lp[j] = p + ""
+
+# Whether return x of function f, whose read-only parameters are ps, lends one of them (recorded in lp:
+# the path under it); g.vl_ok and g.vl_lp say which calls lend
+fn vl_ret_ok(g: G, x: Node, ps: {Str: Int}, f: Node, var lp: {Int: Str}) -> Bool:
+  if x.k == "slice" and x.kids.len == 3 and vr_syn_place(x.kids[0]) and root_name_node(x.kids[0]) in ps:
+    vl_lend(&lp, ps[root_name_node(x.kids[0])], syn_path(x.kids[0]))
+    return true
+  if x.k == "call" and x.kids.len > 0 and x.kids[0].k == "name" and x.kids[0].name in g.vl_ok:
+    let cn = x.kids[0].name
+    if x.kids.len - 1 != g.fns[cn].params.len: return false
+    # (a local of that name: the call isn't the function's; while generating, lookup says)
+    if f.kids.len > 0 and names_local(f, cn): return false
+    if f.kids.len == 0 and lookup(g, cn) >= 0: return false
+    var mine: {Int: Str} = {}
+    for j in 1..x.kids.len:
+      let a = x.kids[j]
+      if a.k != "arg" or a.name != "" or a.kids.len != 1: return false
+      let k = cn + "#{j - 1}"
+      if k in g.vl_lp:
+        let ax = a.kids[0]
+        if not vr_syn_place(ax) or not (root_name_node(ax) in ps): return false
+        vl_lend(&mine, ps[root_name_node(ax)], syn_path(ax) + g.vl_lp[k])
+    for j, p in mine: vl_lend(&lp, j, p)
+    return true
+  return false
+
+# Whether function f declares name (a parameter, a let or loop variable): a call of name there may not
+# be the function
+fn names_local(f: Node, name: Str) -> Bool:
+  for pa in f.kids[0].kids:
+    if pa.name == name: return true
+  return node_declares(f.kids[1], name)
+
+fn node_declares(e: Node, name: Str) -> Bool:
+  if e.k != "call" and e.k != "name" and e.k != "field" and (e.name == name or e.name2 == name): return true
+  for nm in e.names:
+    if nm == name: return true
+  for k in e.kids:
+    if node_declares(k, name): return true
+  return false
+
+# The return of v made just before by let v = <slice> (vl_rewrite makes it return <slice>), or x itself
+fn vl_ret_expr(blk: Node, i: Int, ps: {Str: Int}) -> Node:
+  let x = blk.kids[i].kids[0]
+  if x.k == "name" and i > 0:
+    let pv = blk.kids[i - 1]
+    if pv.k == "let" and pv.op != "take" and pv.name == x.name and pv.kids.len == 1 and pv.kids[0].k == "slice" and pv.kids[0].kids.len == 3:
+      if vr_syn_place(pv.kids[0].kids[0]) and root_name_node(pv.kids[0].kids[0]) in ps: return copy_node(pv.kids[0])
+  return copy_node(x)
+
+fn vl_scan(g: G, e: Node, ps: {Str: Int}, f: Node, var lp: {Int: Str}, var n: Int):
+  if e.k == "lambda" or e.k == "fnstmt": return
+  for i in 0..e.kids.len:
+    let x = e.kids[i]
+    if x.k == "return":
+      if x.kids.len == 1 and vl_ret_ok(g, vl_ret_expr(e, i, ps), ps, f, &lp): n += 1
+    else: vl_scan(g, x, ps, f, &lp, &n)
+
+# fn_f__vl: f with its returns that lend giving views (vl_on: s_return), and let v = <slice> then return
+# v as return <slice> (vl_rewrite)
+fn gen_vl_copies(var g: G, items: [Node], var wi: Int):
+  while wi < g.vl_want.len:
+    let name = g.vl_want[wi] + ""
+    wi += 1
+    let ps = vl_params_of(g, name)
+    var node = copy_node(items[g.fns[name].item])
+    vl_rewrite(&node.kids[1], ps)
+    g.vl_params = ps
+    g.vl_on = true
+    gen_fn_node(&g, node, name)
+    g.vl_on = false
+    g.vl_params = {}
+    var sig = g.sigs.pop()
+    let body = g.bodies.pop()
+    let head = " fn_" + name + "("
+    let at = sig.find(head)
+    sig = sig[0..at] + " fn_" + name + "__vl(" + sig[at + head.len..sig.len]
+    g.sigs.push(sig)
+    g.bodies.push(body)
+
+fn vl_rewrite(var e: Node, ps: {Str: Int}):
+  if e.k == "lambda" or e.k == "fnstmt": return
+  var nk: [Node] = []
+  var i = 0
+  while i < e.kids.len:
+    if i + 1 < e.kids.len and e.kids[i + 1].k == "return" and e.kids[i + 1].kids.len == 1 and e.kids[i + 1].kids[0].k == "name":
+      let r = vl_ret_expr(e, i + 1, ps)
+      if r.k == "slice":
+        var rn = copy_node(e.kids[i + 1])
+        rn.kids[0] = r
+        nk.push(rn)
+        i += 2
+        continue
+    var k = copy_node(e.kids[i])
+    vl_rewrite(&k, ps)
+    nk.push(k)
+    i += 1
+  swap(&nk, &e.kids)
+
+# ---- What a call may change under a var parameter (wp)
+# For each function of the program with var parameters, the paths under each that its body may change
+# (an assignment's target, a method called on a part, a part passed with & to another function: what
+# that one changes under its parameter, a for/if/match var's subject), found together until nothing
+# changes. A call passing &x then makes a view into x (a soft view, see soft_copy) take its own copy only
+# when one of those paths overlaps the view's. Paths are syntax (".f_a.[]"), so a part reached another
+# way (a Shared value's .value and .unique) ends the path there, and a long one is cut to its first parts.
+fn wp_prepare(var g: G, items: [Node]):
+  var fis: [Int] = []
+  for ii in 0..items.len:
+    let it = items[ii]
+    if it.k != "fn" or it.op == "extern" or it.op == "sig" or it.kids.len < 2: continue
+    if not (it.name in g.fns) or it.name in g.gfn_nodes or g.fns[it.name].item != ii: continue
+    var any = false
+    for j in 0..g.fns[it.name].params.len:
+      if g.fns[it.name].params[j].is_var and not is_scalar(g.fns[it.name].params[j].ty):
+        g.wp[it.name + "#{j}"] = []
+        any = true
+    if any: fis.push(ii)
+  var rounds = 0
+  var changed = true
+  while changed:
+    changed = false
+    rounds += 1
+    if rounds > 40:
+      g.wp = {}
+      return
+    for ii in fis:
+      let it = items[ii]
+      var pm: {Str: Int} = {}
+      for j in 0..g.fns[it.name].params.len:
+        let pa = g.fns[it.name].params[j]
+        if pa.is_var and not is_scalar(pa.ty): pm[pa.name] = j
+      var out: {Str: Bool} = {}
+      wp_walk(g, it.kids[1], pm, &out)
+      for nm, j in pm:
+        let k = it.name + "#{j}"
+        let now = wp_norm(out, j)
+        if not same_strs(now, g.wp[k]):
+          g.wp[k] = now
+          changed = true
+
+fn same_strs(a: [Str], b: [Str]) -> Bool:
+  if a.len != b.len: return false
+  for i in 0..a.len:
+    if a[i] != b[i]: return false
+  return true
+
+# The paths out holds for parameter j ("j|path"), each cut to 6 parts, none under another, sorted; [""]
+# for all of it (also past 256 paths)
+fn wp_norm(out: {Str: Bool}, j: Int) -> [Str]:
+  let pre = "{j}|"
+  var ps: [Str] = []
+  for k, _ in out:
+    if k.startswith(pre):
+      let p = wp_cut(k[pre.len..k.len], 6)
+      if p == "": return [""]
+      ps.push(p)
+  ps.sort()
+  var r: [Str] = []
+  for p in ps:
+    var under = false
+    for q in r:
+      if (p + ".").startswith(q + "."): under = true
+    if not under: r.push(p)
+  if r.len > 256: return [""]
+  return r
+
+# path p's first n parts
+fn wp_cut(p: Str, n: Int) -> Str:
+  var c = 0
+  for i in 0..p.len:
+    if p[i] == '.':
+      c += 1
+      if c > n: return p[0..i]
+  return p
+
+# The path e names under its variable, by syntax: fields (".f_a"), elements of lists and maps (".[]");
+# it stops at anything else (and at a Shared value's .value or .unique, two names for one value)
+fn syn_path(e: Node) -> Str:
+  var chain: [Str] = []
+  var x = copy_node(e)
+  while x.k == "field" or x.k == "index" or x.k == "slice":
+    if x.kids.len == 0: return ""
+    if x.k == "field": chain.push(".f_" + x.name)
+    else: chain.push(".[]")
+    var y = copy_node(x.kids[0])
+    swap(&x, &y)
+  var r = ""
+  var i = chain.len - 1
+  while i >= 0:
+    if chain[i] == ".f_value" or chain[i] == ".f_unique": return r
+    r += chain[i]
+    i -= 1
+  return r
+
+fn wp_add(e: Node, sub: Str, pm: {Str: Int}, var out: {Str: Bool}):
+  let rn = root_name_node(e)
+  if rn == "" or not (rn in pm): return
+  var p = syn_path(e)
+  # (a path cut short stands for everything under it)
+  if p != syn_path_full(e): out["{pm[rn]}|" + p] = true
+  else: out["{pm[rn]}|" + p + sub] = true
+
+# syn_path without the stop at .value and .unique (to tell whether syn_path stopped early)
+fn syn_path_full(e: Node) -> Str:
+  if (e.k == "field" or e.k == "index" or e.k == "slice") and e.kids.len > 0:
+    if e.k == "field": return syn_path_full(e.kids[0]) + ".f_" + e.name
+    return syn_path_full(e.kids[0]) + ".[]"
+  return ""
+
+fn wp_walk(g: G, e: Node, pm: {Str: Int}, var out: {Str: Bool}):
+  if e.k == "lambda" or e.k == "fnstmt": return
+  if e.k == "assign" and e.kids.len > 0: wp_add(e.kids[0], "", pm, &out)
+  if e.k == "ref" and e.kids.len > 0: wp_add(e.kids[0], "", pm, &out)
+  if (e.k == "each" or e.k == "if" or e.k == "match") and e.flag and e.kids.len > 0: wp_add(e.kids[0], "", pm, &out)
+  if e.k == "call" and e.kids.len > 0:
+    let callee = e.kids[0]
+    if callee.k == "field" and callee.kids.len > 0:
+      # a method may change its receiver (a built-in's or one of the program's); a list's push or
+      # reserve only adds elements (".+": what the elements hold stays where it is)
+      var grow = (callee.name == "push" or callee.name == "reserve") and not (callee.name2 in g.fns)
+      if grow: wp_add(callee.kids[0], ".+", pm, &out)
+      else: wp_add(callee.kids[0], "", pm, &out)
+    elif callee.k == "name" and callee.name in g.fns and not (callee.name in g.gfn_nodes) and e.kids.len - 1 == g.fns[callee.name].params.len:
+      for j in 1..e.kids.len:
+        let a = e.kids[j]
+        if a.kids.len > 0 and a.kids[0].k == "ref" and a.kids[0].kids.len > 0:
+          let k = callee.name + "#{j - 1}"
+          if k in g.wp:
+            for w in g.wp[k]: wp_add(a.kids[0].kids[0], w, pm, &out)
+          else: wp_add(a.kids[0].kids[0], "", pm, &out)
+          # (its index expressions, which can't change anything, aren't walked)
+          continue
+        wp_walk(g, a, pm, &out)
+      return
+  for k in e.kids: wp_walk(g, k, pm, &out)
+
 # fn_<name>__vf: name generated as a tried copy (see "loop versioning" in c4_stmt.vu), with the flag as
 # its last parameter. If its C would call anything else, the copy only records a failure.
 fn gen_vf_fn(var g: G, items: [Node], name: Str):
@@ -2072,6 +2372,8 @@ fn build(var g: G, items: [Node]) -> Str:
     nl_prepare(&g, items)
     rs_prepare(&g, items)
     vr_prepare(&g, items)
+    vl_prepare(&g, items)
+    wp_prepare(&g, items)
     field_ranges(&g, items)
   var qi = 0
   while qi < g.fn_queue.len:   # registers types as it goes, and generic instances as they're used
@@ -2101,15 +2403,19 @@ fn build(var g: G, items: [Node]) -> Str:
   var vi = 0
   var ri = 0
   var wi = 0
+  var li = 0
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
+  gen_vl_copies(&g, items, &li)
   gen_tried_copies(&g, items, &vi)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
+  gen_vl_copies(&g, items, &li)
   box_variants(&g, items)
   gen_tried_copies(&g, items, &vi)
   gen_rs_copies(&g, items, &ri)
   gen_vr_copies(&g, items, &wi)
+  gen_vl_copies(&g, items, &li)
   check_grants(g, items)
   if g.memo != "": memo_pass(&g, items)
   # (vu check: every error has been found; the rest only puts the C together)
@@ -3295,8 +3601,9 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   if one_thread(fs, g, csrc): csrc = "#define VU_ONE_THREAD 1   /* Vu code runs on one thread: VU_TL state is static */\n" + csrc
   # (carved buffers, rt/runtime.c VU_CARVE, redirect free and realloc by macro, which C glue's own
   # code, such as a struct member named free, may not survive; and a library's buffers may be freed
-  # by the program that loaded it, or should go back to it)
-  if g.has_extern or csrc.find("\n#line 1 \"(exported functions)\"\n", 0) >= 0: csrc = "#define VU_NO_CARVE 1\n" + csrc
+  # by the program that loaded it, or should go back to it. Glue that only calls free and realloc,
+  # and links no library, keeps carving: carve_ok)
+  if csrc.find("\n#line 1 \"(exported functions)\"\n", 0) >= 0 or (g.has_extern and not carve_ok(fs, g, csrc)): csrc = "#define VU_NO_CARVE 1\n" + csrc
   if g.rep_on:
     var ety: {Int: Str} = {}
     swap(&ety, &g.ety)
@@ -4735,6 +5042,311 @@ fn split_parts(rest: Str, size: Int) -> [Str]:
     if cur != "": parts.push(cur)
   return parts
 
+# A split build's parts, arranged so that the C compiler inlines across them about as it does in one
+# file (vgolint split: 4.3% more instructions than one file without this, 0.5% fewer with it):
+#   - a function of up to SPLIT_COPY_LINES lines of C (with no state of its own, no glue) is copied,
+#     static inline and renamed vu_cp_..., into every part that calls it, and the calls there call the
+#     copy (one more level for what the copies call), so the C compiler can inline it there;
+#   - a function named only in its own part is static there, so the C compiler can inline it into
+#     its one caller and drop it, as in one file;
+#   - each part declares the functions it names (the header keeps only those it names itself), so a
+#     part's C, and its key in the cache, changes only when what it uses changes: an edit that shifts
+#     a function's generated parameter names no longer changes the header and every part with it.
+# (No copies in a quick build, -O0, which inlines nothing.) Returns the header, then each part's C.
+const SPLIT_COPY_LINES = 80
+
+# The function a piece of C defines or declares: the first name followed by '(' on its first line.
+fn sp_name(f: Str) -> Str:
+  var i = 0
+  let n = f.len
+  while i < n and f[i] != '\n':
+    if is_name_start(f[i]):
+      var j = i + 1
+      while j < n and is_name_char(f[j]): j += 1
+      if j < n and f[j] == '(' and f[i..j] != "__attribute__": return f[i..j]
+      i = j
+    elif is_digit(f[i]):
+      while i < n and is_name_char(f[i]): i += 1
+    else: i += 1
+  return ""
+
+# Where the next name that may be one of the program's functions (fn..., vu_lam...) starts in t at or
+# after from, outside C's strings, characters and comments (t.len when none); it runs to sp_end.
+fn sp_next(t: Str, from: Int) -> Int:
+  var i = from
+  let n = t.len
+  while i < n:
+    let b = t[i]
+    if b == '"' or b == '\'':
+      i += 1
+      while i < n and t[i] != b:
+        if t[i] == '\\': i += 1
+        i += 1
+      i += 1
+    elif b == '/' and i + 1 < n and t[i + 1] == '*':
+      let e = t.find("*/", i + 2)
+      if e < 0: return n
+      i = e + 2
+    elif b == '/' and i + 1 < n and t[i + 1] == '/':
+      let e = t.find("\n", i)
+      if e < 0: return n
+      i = e
+    elif is_name_start(b):
+      if (b == 'f' and i + 2 < n and t[i + 1] == 'n') or (b == 'v' and i + 6 < n and t[i + 1] == 'u' and t[i + 2] == '_' and t[i + 3] == 'l' and t[i + 4] == 'a' and t[i + 5] == 'm'): return i
+      while i < n and is_name_char(t[i]): i += 1
+    elif is_digit(b):
+      while i < n and is_name_char(t[i]): i += 1
+    else: i += 1
+  return n
+
+fn sp_end(t: Str, i: Int) -> Int:
+  var j = i
+  while j < t.len and is_name_char(t[j]): j += 1
+  return j
+
+# The program's functions t names, as indexes into idx, each once (mark holds stamp for those seen).
+fn sp_refs(t: Str, idx: {Str: Int}, var mark: [Int], stamp: Int) -> [Int]:
+  var out: [Int] = []
+  var i = sp_next(t, 0)
+  while i < t.len:
+    let j = sp_end(t, i)
+    let s = t[i..j]
+    if s in idx:
+      let k = idx[s]
+      if mark[k] != stamp:
+        mark[k] = stamp
+        out.push(k)
+    i = sp_next(t, j)
+  return out
+
+# t with each call of a function in ren (its name, then '(') calling vu_cp_NAME instead.
+fn sp_rename(t: Str, ren: {Str: Int}) -> Str:
+  var out = ""
+  var from = 0
+  var i = sp_next(t, 0)
+  while i < t.len:
+    let j = sp_end(t, i)
+    if j < t.len and t[j] == '(' and t[i..j] in ren:
+      out += t[from..i] + "vu_cp_"
+      from = i
+    i = sp_next(t, j)
+  return out + t[from..t.len]
+
+# A function's C that can be copied into other parts: small, with no static variable but constant
+# tables (a loop's "failed once" flag must stay one), not an extern function's (the glue is in part 0
+# only), and inlinable.
+fn sp_copyable(f: Str, lines: Int) -> Bool:
+  if not f.startswith("VU_FN ") or f.find("/* vu-extern */", 0) >= 0: return false
+  let nl = f.find("\n", 0)
+  if nl < 0 or f[0..nl].find("noinline", 0) >= 0: return false
+  if f.count("\n") > lines: return false
+  var s = f.find("static ", 0)
+  while s >= 0:
+    if not f[s + 7..f.len].startswith("const "): return false
+    s = f.find("static ", s + 7)
+  return true
+
+fn split_link(head: Str, glue: Str, parts: [[Str]], copy_lines: Int) -> [Str]:
+  var texts: [Str] = []
+  var pid: [Int] = []
+  var idx: {Str: Int} = {}
+  for p in 0..parts.len:
+    for f in parts[p]:
+      let nm = sp_name(f)
+      texts.push(f + "")
+      pid.push(p)
+      if nm != "" and not (nm in idx): idx[nm] = texts.len - 1
+  let nc = texts.len
+  # the header's declarations of them (one line each), and what else in it (or the glue) names them
+  var proto: [Str] = []
+  for c in 0..nc: proto.push("")
+  var hl = head.split("\n")
+  var hrest = glue + ""
+  var isproto = [false] * hl.len
+  for li in 0..hl.len:
+    let ln = hl[li]
+    if ln.startswith("VU_FN ") and ln.endswith(");"):
+      let nm = sp_name(ln)
+      # (only names sp_next stops at are followed: other declarations stay)
+      if nm in idx and (nm.startswith("fn") or nm.startswith("vu_lam")):
+        let k = idx[nm]
+        if proto[k] == "":
+          proto[k] = ln + ""
+          isproto[li] = true
+          continue
+    hrest += ln + "\n"
+  var mark = [0] * nc
+  var stamp = 1
+  var href = [false] * nc
+  for r in sp_refs(hrest, idx, &mark, stamp): href[r] = true
+  var refs: [[Int]] = []
+  var small = [false] * nc
+  var shared = [false] * nc
+  for c in 0..nc:
+    stamp += 1
+    refs.push(sp_refs(texts[c], idx, &mark, stamp))
+    # (a function sp_next doesn't stop at keeps its declaration in the header, proto[c] "": it stays
+    # as it was)
+    small[c] = proto[c] != "" and sp_copyable(texts[c], copy_lines)
+    shared[c] = href[c] or proto[c] == "" or not texts[c].startswith("VU_FN ")
+  for c in 0..nc:
+    for r in refs[c]:
+      if r != c and (pid[r] != pid[c] or small[c]): shared[r] = true
+  var out: [Str] = []
+  var nh = ""
+  for li in 0..hl.len:
+    if isproto[li]:
+      let k = idx[sp_name(hl[li])]
+      if not href[k]: continue
+    nh += hl[li]
+    if li + 1 < hl.len: nh += "\n"
+  out.push(nh)
+  var seen = [0] * nc
+  var c0 = 0
+  for p in 0..parts.len:
+    stamp += 1
+    var c1 = c0
+    while c1 < nc and pid[c1] == p: c1 += 1
+    # what the part names, with the small functions of other parts it calls (and what those call)
+    var used: [Int] = []
+    var todo: [Int] = []
+    for c in c0..c1:
+      seen[c] = stamp
+      used.push(c)
+      todo.push(c)
+    var need: [Int] = []
+    var t = 0
+    while t < todo.len:
+      let c = todo[t]
+      t += 1
+      for r in refs[c]:
+        if seen[r] != stamp:
+          seen[r] = stamp
+          used.push(r)
+          if small[r]:
+            need.push(r)
+            todo.push(r)
+    used.sort()
+    need.sort()
+    var pre = ""
+    for r in used:
+      if proto[r] == "" or href[r]: continue
+      if shared[r]: pre += proto[r] + "\n"
+      else: pre += "static " + proto[r][6..proto[r].len] + "\n"
+    var ren: {Str: Int} = {}
+    var body = ""
+    for r in need:
+      let nm = sp_name(proto[r])
+      ren[nm] = 1
+      let pr = proto[r][6..proto[r].len]
+      let at = pr.find(nm + "(", 0)
+      pre += "static inline " + pr[0..at] + "vu_cp_" + pr[at..pr.len] + "\n"
+      body += "\n/* vu-part */\nstatic inline " + texts[r][6..texts[r].len] + "\n"
+    for c in c0..c1:
+      if shared[c]: body += "\n/* vu-part */\n" + texts[c] + "\n"
+      else: body += "\n/* vu-part */\nstatic " + texts[c][6..texts[c].len] + "\n"
+    if need.len > 0: body = sp_rename(body, ren)
+    out.push(pre + body)
+    c0 = c1
+  return out
+
+# Whether a program with C glue can keep carved buffers (rt/runtime.c VU_CARVE): the glue is compiled
+# with the program, after the macros that send free and realloc to the runtime, so its own calls of
+# them handle a carved buffer too. What can't is code compiled apart (a library it links: a buffer
+# handed to it could be freed there), free or realloc named other than in a call (a function pointer
+# handed to a library, a struct member named free), the C library's functions that reallocate a
+# buffer they're given, and a declaration of free or realloc of its own or a header that has one.
+# Comments and literals in the glue don't count. (vgolint, whose glue frees two
+# strings it makes, 0.8% fewer instructions with its buffers carved.)
+fn carve_ok(fs: Fs, g: G, csrc: Str) -> Bool:
+  if g.links.len > 0: return false
+  var glue = ""
+  let end = csrc.find("\n/* vu-parts */\n", 0)
+  let lim = csrc.len if end < 0 else end
+  var i = csrc.find("\n#include \"", 0)
+  while i >= 0 and i < lim:
+    let e = csrc.find("\n", i + 1)
+    let ln = csrc[i + 1..e]
+    if ln.endswith(".c\"") or ln.endswith(".h\""):
+      if not glue_all(fs, ln[10..ln.len - 1], 0, &glue): return false
+    i = csrc.find("\n#include \"", e)
+  # (a header that declares free and realloc again, after the macros: <malloc.h>, <malloc/malloc.h>)
+  if glue == "" or glue.find("malloc.h", 0) >= 0: return false
+  # the glue without comments, string and character literals
+  var t = ""
+  i = 0
+  var from = 0
+  while i < glue.len:
+    let c = glue[i]
+    if c == '/' and i + 1 < glue.len and glue[i + 1] == '/':
+      t += glue[from..i] + " "
+      while i < glue.len and glue[i] != '\n': i += 1
+      from = i
+    elif c == '/' and i + 1 < glue.len and glue[i + 1] == '*':
+      t += glue[from..i] + " "
+      let e = glue.find("*/", i + 2)
+      i = glue.len if e < 0 else e + 2
+      from = i
+    elif c == '"' or c == '\'':
+      t += glue[from..i] + " "
+      i += 1
+      while i < glue.len and glue[i] != c and glue[i] != '\n':
+        if glue[i] == '\\': i += 1
+        i += 1
+      i += 1
+      from = i
+    else: i += 1
+  if from < glue.len: t += glue[from..glue.len]
+  var j = 0
+  while j < t.len:
+    if not is_name_start(t[j]):
+      j += 1
+      continue
+    var e = j
+    while e < t.len and is_name_char(t[e]): e += 1
+    let w = t[j..e]
+    if w == "getline" or w == "getdelim" or w == "reallocf" or w == "malloc_size" or w == "malloc_usable_size": return false
+    if w == "free" or w == "realloc":
+      # a call: ( next, and no . or -> (a member) or # (a macro line) before it
+      var k = e
+      while k < t.len and is_space(t[k]): k += 1
+      if k >= t.len or t[k] != '(': return false
+      var b = j - 1
+      while b >= 0 and is_space(t[b]): b -= 1
+      if b >= 0 and (t[b] == '.' or t[b] == '>' or t[b] == '#' or t[b] == '*'): return false
+      # (a type or a name before it: a declaration or definition of its own, as void free(void *p);
+      # the words a call can follow are fine)
+      if b >= 0 and is_name_char(t[b]):
+        var a = b
+        while a > 0 and is_name_char(t[a - 1]): a -= 1
+        let pw = t[a..b + 1]
+        if pw != "return" and pw != "else" and pw != "do": return false
+      # (#define free(p) or #undef free: the directive's name comes after it)
+      var ls = j
+      while ls > 0 and t[ls - 1] != '\n': ls -= 1
+      while ls < j and is_space(t[ls]): ls += 1
+      if ls < j and t[ls] == '#': return false
+    j = e
+  return true
+
+# (carve_ok: C file p's text and that of every file it includes with quotes, added to out; false
+# when one can't be read)
+fn glue_all(fs: Fs, p: Str, depth: Int, var out: Str) -> Bool:
+  if depth > 8: return false
+  var txt = ""
+  match fs.read(p):
+    ok(t): txt = t
+    err(e): return false
+  out += txt + "\n"
+  let dir = p[0..find_last(p, "/") + 1]
+  var j = txt.find("#include \"", 0)
+  while j >= 0:
+    let q = txt.find("\"", j + 10)
+    if q < 0: return false
+    if not glue_all(fs, dir + txt[j + 10..q], depth + 1, &out): return false
+    j = txt.find("#include \"", q)
+  return true
+
 # What the C includes from extern blocks' C files (and the files those include with quotes, one
 # level down): it isn't in the C, so the build caches' keys add it.
 fn glue_text(fs: Fs, csrc: Str) -> Str:
@@ -4785,22 +5397,42 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   # (parts of about 3,000 lines for a quick build, where a rebuild compiles one; 12,000 for an
   # optimized one, where each part's fixed cost is larger: 10% less time than 6,000 on bench/rebuild)
   var size = 12000
+  var opt = true
   for a in cflags:
-    if a == "-O0": size = 3000
+    if a == "-O0":
+      size = 3000
+      opt = false
   # (VU_SPLIT_LINES: the parts' size, for tests that want several parts of a small program)
   let sl = int(os.env("VU_SPLIT_LINES")) else 0
   if sl > 0: size = sl
   # (an extern function's body calls the glue, which part 0 alone includes: it goes in part 0)
-  var part0 = ""
+  var lists: [[Str]] = [[]]
   for p in split_parts(csrc[at + 15..csrc.len], size):
-    var rest = ""
+    var rest: [Str] = []
     for f in p.split("\n/* vu-part */\n"):
       if f.startswith("VU_FNI "): head += f + "\n"
-      elif f.find("/* vu-extern */", 0) >= 0: part0 += "\n/* vu-part */\n" + f
-      elif f != "": rest += "\n/* vu-part */\n" + f
-    if rest != "": parts.push(rest)
+      elif f.find("/* vu-extern */", 0) >= 0: lists[0].push(f + "")
+      elif f != "": rest.push(f + "")
+    if rest.len > 0: lists.push(rest)
   # (part 0's key holds the glue files it includes, which aren't in the C here)
   let glue = glue_text(fs, head)
+  # (the parts arranged for inlining across them: split_link; VU_SPLIT_LINK=off for comparisons)
+  var part0 = ""
+  if os.env("VU_SPLIT_LINK") == "off":
+    for f in lists[0]: part0 += "\n/* vu-part */\n" + f
+    for k1 in 1..lists.len:
+      var rest = ""
+      for f in lists[k1]: rest += "\n/* vu-part */\n" + f
+      parts.push(rest)
+  else:
+    # (VU_SPLIT_COPY_LINES: the copies' size limit, for measuring; 0 for none)
+    var cl = SPLIT_COPY_LINES
+    if not opt: cl = 0
+    if os.env("VU_SPLIT_COPY_LINES") != "": cl = int(os.env("VU_SPLIT_COPY_LINES")) else cl
+    let linked = split_link(head, glue, lists, cl)
+    head = linked[0] + ""
+    part0 = linked[1] + ""
+    for k1 in 2..linked.len: parts.push(linked[k1] + "")
   let ncpu = int((os.output(["getconf", "_NPROCESSORS_ONLN"]) else "1").strip()) else 1
   var home = os.env("XDG_CACHE_HOME")
   if home == "" and os.env("HOME") != "": home = os.env("HOME") + "/.cache"

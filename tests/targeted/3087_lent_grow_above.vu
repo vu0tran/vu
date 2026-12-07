@@ -1,0 +1,36 @@
+# attack: pushes to the list holding the lent list's owner (realloc moves elements, buffers stay) inside loops and callees
+# expect: output 2,3,4,15.25.35. 123 1401 4
+type Ast:
+  L: [Int]
+  a: [Int]
+
+type Prog:
+  k: [Ast]
+  n: Int
+
+fn items(t: Ast, l: Int) -> [Int]:
+  var o = t.L[t.a[l]..t.a[l] + 3]
+  return o
+
+fn addk(var g: Prog, m: Int):
+  for i in 0..m: g.k.push(Ast([i, i, i], [0]))
+
+fn s(xs: [Int], var g: Prog) -> Int:
+  addk(&g, 500)
+  var t = 0
+  for x in xs: t = t * 10 + x
+  return t
+
+fn main():
+  var g = Prog([Ast([1, 2, 3, 4], [0, 1])], 0)
+  var o = ""
+  for x in items(g.k[0], 1):
+    addk(&g, 300)
+    g.k[1].L[0] = x
+    o = o + "{x},"
+  let a = s(items(g.k[0], 0), &g)
+  for x in items(g.k[0], 0):
+    g.k.push(Ast([5, 5, 5], [0]))
+    let gone = g.k.pop()
+    o = o + "{x}{gone.L[0]}."
+  print("{o} {a} {g.k.len} {g.k[1].L[0]}")

@@ -1,0 +1,14 @@
+# attack: a small function a split build copies into the part that calls it panics there (an index past the end): the same message as in one C file
+# expect: panic index 5 out of bounds for a list of length 3
+fn at(xs: [Int], i: Int) -> Int:
+  return xs[i]
+
+fn total(xs: [Int], n: Int) -> Int:
+  var t = 0
+  for i in 0..n: t += at(xs, i)
+  return t
+
+fn main():
+  let xs = [1, 2, 3]
+  print("{total(xs, 3)}")
+  print("{at(xs, 5)}")

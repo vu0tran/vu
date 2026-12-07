@@ -10207,3 +10207,270 @@ Attack rounds (tests 2981-2994):
 
 Each output test passed tests/try.sh (ASan, UBSan clean, the C audited). Not checked: LeakSanitizer
 (macOS), Linux, arm64, ThreadSanitizer (copies in tasks), the full gate.
+
+## Maps: dense buckets of values, lookups inlined (branch vu-maps)
+
+Where the time goes first (vgolint, the Go linter, one worker: 10.70 G instructions; a profile with
+the map functions kept out of line, and counters in its C): about 11% of the time in map code, a
+third of it in `{Str: Int}` scopes looked up through a hash cache, the rest in Int-key maps keyed by
+AST node ids. Those keys are 8 to 30 apart on average and come in no order (more than half of the
+lookups are in maps where over half the inserts come before a larger key), so 20 M of the 25 M Int-key
+lookups went to the hash table (about 27 instructions each, against 7 in a dense map). Growing maps
+(rehashing, turning dense) was under 0.3%: sizing maps ahead by allocation site wouldn't pay here.
+
+What changed (rt/map_ic.c, map_io.c, map_sc.c, map_so.c):
+- A dense `{Int: V}` map's buckets hold only the value: the key is the bucket's number plus `dbase`,
+  as in the values-only layout, so a bucket takes the bytes of a value (half for `{Int: Int}`, a
+  sixteenth for `{Int: Bool}` and `Set[Int]`). Turning a values-only map into the ordered dense one
+  now only builds the order list.
+- How sparse a dense map may be is a byte budget: as many value buckets as fill the bytes of 2
+  buckets of a key and a value, and 4 at least (`vu_dsp`): 4 for `{Int: Int}` and bigger values (as
+  before, at half the memory or less), 26 for `{Int: Bool}` and sets. A budget of 4 (8 for
+  `{Int: Int}`) was 0.15% fewer instructions on vgolint but 0.3% more, and 3% more memory, on the
+  compiler checking itself; 2 is fewer on both. A key put back in a dense map with more buckets than
+  6 times the most keys it held turns the map hashed, instead of adding `idx` (4 bytes a bucket).
+- The Int-key lookups (`vu_mfindv`, `vu_mgetor`, `vu_mget`, `vu_mhas`) are always inlined: a dense
+  map's costs no call, a hashed map's one call instead of two. The inserts (`vu_mset`, `vu_mput`,
+  `vu_mslot`) were too at first (vgolint 0.9% fewer instructions with both, 1.8% bigger binary), but
+  see the fix below.
+- The Str-key lookups through a hash cache (`vu_mgetorc`, `vu_mhasc`, `vu_mgetc`, `vu_mfindvc`) are
+  always inlined, probe and all: the compiler checking itself 1.2% fewer instructions, vgolint 0.6%,
+  vlint 0.1-0.4% (two runs), for binaries 9%, 2.6% and 2% bigger. Inlining only an empty map's case and the cached
+  entry, with a call for the rest, kept about a fifth of that.
+
+Measured (instructions retired, Apple M1 Max, median of 5 alternated runs, the same sources built by
+the compiler before and after, outputs identical):
+
+| program | before | after | |
+|---|---|---|---|
+| vgolint, one worker (RSS) | 10.686 G (450 MB) | 10.501 G (445 MB) | -1.7% |
+| compiler checking itself (RSS) | 1.984 G (291 MB) | 1.954 G (288 MB) | -1.5% |
+| compiler building itself | 2.346 G | 2.319 G | -1.2% |
+| vlint | 2.128 G | 2.126 G | -0.1% |
+| vjq tests (7 runs each) | 1.87809 G | 1.87816 G | 0 |
+| vjq on 40,000 objects | 3.829 G | 3.831 G | 0 |
+| the six examples, json, render | | | binaries unchanged |
+
+(vgolint's RSS varied 446-461 MB between runs of the same binary.) Binaries: the compiler 8.21 to
+9.01 MB (+9.7%), vgolint 6.37 to 6.66 MB (+4.5%), vlint 19.3 to 20.0 MB (+3.6%); vgolint's C took
+about as long to compile (68-71 s user either way).
+
+Tried and left out: the key's own bucket checked before the group probe in a hashed Int-key map (54% of
+vgolint's hashed lookups find their key there): vgolint 0.2-0.3% fewer, but a loop of lookups that
+mostly miss 8% more (3 more instructions a miss). `VU_DMIN` 2 or 4 (small maps dense sooner): vgolint
+1.4% and 0.3% more. One-key `VU_DSPARSE` for every map at 16 or 32: 1.2% and 1.8% fewer on vgolint, at
+7% and 9% more memory.
+
+Not maps, seen on the way: a release build of a program over 6,000 lines of C is split into parts
+compiled apart (`split_build`), which costs vgolint 4.4% more instructions than one C file (11.16 G
+against 10.70 G; `VU_SPLIT=off`): the parts can't inline each other's functions.
+
+Attack rounds (tests 2995-2997, tests/memory/int_map_spread.vu):
+1. Random sets, removes, gets and `in` against Python dict models: `{Int: Int}` with keys 1 to 50
+   apart from 0, 5, -300 and 1,000,000, some given a key 2^40 away (2995); `{Int: Bool}` and
+   `Set[Int]` 1 to 100 apart, with the set operators (2996); `{Int: Str}` and `{Int: [Int]}`
+   overwritten, removed and moved out of the buckets when the map turns hashed (2997). Counters in
+   their C showed every layout reached (hashed, dense, hashed for good after dense). Nothing found.
+2. The map, dense, set, JSON, `==`, `copy`, hash-cache and memo targeted tests (214), and the whole
+   targeted suite. Nothing found.
+3. Memory: 1,000,000 `{Int: Bool}` keys 20 apart (dense: about 25 MB, a table about 38 MB), 1,000 of
+   them removed and put back (hashed, not 80 MB of `idx`), then `{Int: Int}` 3 apart. On macOS the
+   test reads no RSS (it passes without measuring); its peak there was 128 MB before, 131 MB after.
+   Not checked on Linux.
+
+Each new output test passed tests/try.sh (ASan, UBSan clean, the C audited), and built with gcc 14.
+Not checked: LeakSanitizer (macOS), Linux, arm64, the full gate.
+## Lent lists: a slice of a borrowed list returned without a copy (branch vu-copy)
+
+A function that returns a slice of a list it only reads (`var o = t.L[a..b]; return o`, or another
+such function's result, as golint's `items(t, l)` and vlint's `kids` and `list_of` do) used to copy
+the slice into a new list on every call. Now each such function also gets a lending copy,
+`fn_NAME__vl`, that returns a view of the caller's list (no allocation, no memmove), and the caller
+uses it where the result is only read while the list it came from stays as it is:
+
+- a `for x in f(...)` loop and a `let xs = f(...)` that later statements only read (`len`, indexing,
+  loops, borrowed arguments);
+- an argument to a borrowed parameter, when no `var` argument of the same call can write what the
+  view looks at.
+
+What "can write" means comes from a new analysis (`wp_prepare`): for each function and `var`
+parameter, the paths under it the function may write, through its callees, to a fixed point (pushes
+kept apart from other writes: a push to the list holding the view's owner moves the elements, not
+their buffers). When the root is written anyway while a view lives (assigned, moved, pushed to, or
+passed with `&` to something that writes the path), the view takes its own copy first, the way a
+`let x = s.field` Str view already did (soft paths now follow list elements, not only fields). A lent
+result is dropped only when it owns its buffer (`if (x.cap) drop`). Programs see the same values:
+the copy is taken before any write that could change them.
+
+Measured (instructions retired, median of 5 alternated runs, Apple M1 Max, identical output md5s),
+origin/main against this branch: vgolint 12.861 G to 12.739 G (-0.95%; 604 of its 719 calls to
+`items` lend), vjq 1.894 G to 1.836 G (-3.1%), the compiler checking itself 2.002 G to 1.996 G
+(-0.3%), the compiler building itself -0.1%, vlint -0.5% (9 runs; vlint swings between about 1.84 G
+and 2.26 G from run to run on either build, so a 5-run median can land on either mode), examples/
+within ±0.03%. Not kept: re-enabling carving for programs with C glue and larger free-list
+buffers (no gain measured).
+
+Attack rounds (tests 3080-3087):
+1. Loops over lent results while the root is written, grown by 300 pushes (realloc), truncated,
+   replaced, its element replaced or popped (3080); lent arguments beside a `var` argument whose
+   callee writes the same path through mutually recursive functions, a disjoint path, or pushes to
+   it (3081); lets through wrappers and mixed returns (a literal on one path, a view on the other),
+   the root written or moved afterwards, a lent let moved into an `own` parameter, a closure, and a
+   slice panic inside the lending copy with the same message and trace (3082). Nothing found
+   (mistakes of my own: `by` as a field name, `clear()` on a list).
+2. Float, Byte and Bool lists, `for i, x`, return/break/continue out of lent loops, nested lent loops
+   (3083); a lent let returned, stored in a struct, pushed, moved, assigned to the root (3084: none
+   lend, as intended); method syntax with `var`-receiver methods, recursion, `Shared` values and
+   `par` loops (3085); the write-path analysis against `for var`, `sort`, `swap`, `&g.t`, `&g.k[0]`,
+   `if var` on an optional and default arguments, checked to lend exactly where paths are disjoint
+   (3086); pushes to the list owning the lent list inside loops and callees (3087). Nothing found.
+
+The whole targeted suite passed (1676). Each new output test passed tests/try.sh (ASan, UBSan clean,
+the C audited). Not checked: LeakSanitizer (macOS), Linux, arm64, ThreadSanitizer, the full gate.
+## Split builds inline across their parts (branch vu-split)
+
+An optimized build of a big program (more than about 6,000 lines of C in its functions) is split
+into parts compiled in parallel and cached one by one, but a part couldn't inline a function of
+another part: vgolint built split ran 4.3% more instructions than built as one C file
+(`VU_SPLIT=off`). `split_link` (compiler/c5_build.vu) now arranges the parts before they're compiled:
+
+- a function of up to 80 lines of C is copied, `static inline` and renamed `vu_cp_...`, into every
+  part that calls it (and what those copies call, one level more), and the calls there call the copy;
+  not copied: an extern function's (the glue is in part 0 only), one marked noinline, and one with a
+  static variable that isn't a constant table (a tried loop's "failed once" flag must stay one);
+- a function named only in its own part (and not in the header or glue) is `static` there, so the C
+  compiler can inline it into its one caller and drop it, as in one file;
+- each part declares the functions it names, and the header keeps only the declarations it needs
+  itself. Before, every declaration was in the header, and a par loop's function is declared with
+  parameter names made from node ids: an edit that shifted the nodes of a module changed the header,
+  and so every part was compiled again.
+- quick builds (-O0, `vu run`, `--debug`) get the last two, no copies (nothing is inlined at -O0).
+  `VU_SPLIT_COPY_LINES=N` sets the copies' limit (0: none) and `VU_SPLIT_LINK=off` turns all of it
+  off, for measuring.
+
+Measured on an Apple M1 Max with clang (Apple clang 21), instructions retired, median of 5 alternated
+runs, every output identical (md5); "one" is the same program as one C file:
+
+| program (workload) | split before | split now | one file |
+|---|---|---|---|
+| vgolint (xtools, `-j 1`) | 11.18 G | 10.65 G (-4.8%) | 10.71 G |
+| compiler (`vuc check vuc.vu`) | 2.12 G | 1.99 G (-6.1%) | 1.99 G |
+| vlint (`vtests probes`) | 1.84 G | 1.76 G (-4.4%) | 1.74 G |
+| vtsc (vtests/narrowing) | 0.800 G | 0.776 G (-3.0%) | 0.765 G |
+| vjq (`--run-tests jq.test`) | 1.909 G | 1.898 G (-0.6%) | 1.882 G |
+| fannkuch (the only split example) | 1.335 G | 1.335 G | 1.335 G |
+
+With gcc 14 (Homebrew, on macOS with `VU_CDEFS=VU_NO_FTL`: gcc can't link the macOS thread-local
+fast path in a split build, before this change as after it), vgolint: 12.88 G split before, 12.22 G
+now (-5.1%), 12.58 G as one file (gcc's single file inlines less than the parts with copies do).
+
+Build time (vgolint's 546,000 lines of C, 74 parts, wall on a loaded 10-core machine, so rough):
+cold 12.5-12.8 s before, 14.2 s now (the copies are compiled in every part that calls them); no
+change 1.3 -> 1.5 s (the analysis: about 0.1 s); an edit inside one function 2.0 -> 2.1 s; an edit
+that shifts a module's nodes (adding a string to a list) 12.6 -> 2.1 s (the header no longer
+changes); an edit to a small function called from 24 files (ast.items) 1.8 -> 10.2 s, since each
+part with a copy is compiled again. Limits measured: 40 lines left vlint 1.4% above one file
+(vgolint equal, cold 13.6 s); 150 lines gained 0.3% more on vgolint for cold 15.8 s.
+
+Not taken: ThinLTO (`-flto=thin` through a CC wrapper, with ld64's cache) gave vgolint the one-file
+count (+0.4%) with the same cold build time, but an edit inside one function took 9.0 s to rebuild
+instead of 2.0 (the link redoes the imported modules), it needs the linker's LTO plugin, and gcc's
+`-flto` has no incremental cache before gcc 15. The compiler's own build (`compiler/build.sh`)
+isn't split (it uses `--emit-c`, which builds one file), so it is unchanged; its stage 1 (a
+`--debug` build) is split and gets the static functions and per-part declarations.
+
+Attack rounds:
+1. (on a Python model of the arrangement, before writing it in the compiler) a copy calling a
+   function that had been made static in its own part (undeclared in the copy's part): a function a
+   copyable one calls is never made static; an extern function copied away from the glue it calls
+   (undefined symbols at link): extern functions aren't copied.
+2. the compiler built split with it: functions named other than fn... and vu_lam... (`vu_amw_` memo
+   wrappers, `vu_main`) lost their declarations from the header, since the scan for names only
+   follows those two prefixes: such declarations now stay in the header and those functions aren't
+   touched.
+3. targeted tests 3000-3003 (names like the C functions' in strings, escaped quotes, apostrophes in
+   comments and Byte literals; functions as values, recursion, mutual recursion, closures; a panic
+   inside a copy; a loop's "failed once" flag shared by callers in several parts, a par loop calling a
+   copy), each optimized split into parts of 5 lines against one file: nothing found. Then every
+   targeted output and panic test and example (1157 programs) optimized, in parts of 40 lines,
+   against one file (`RUNOPT=--release SPLIT_LINES=40 tests/run_split.sh`): all the same.
+   `tests/run_split.sh` now also runs 3000-3049 and every 25th such test that way.
+## Faster: list growth and allocation (branch vu-grow)
+
+Profiled vgolint (golint/main.vu, `-j 1`, no caches, built with `VU_SPLIT=off`; xctrace Time
+Profiler, and instruction counts read with `thread_selfcounts` around the runtime's growth paths):
+`vu_lgrow` was 6% of its samples, the C library's malloc, free and realloc 6%. Counted: 5.3 million
+grows of small lists (91 instructions each, 4.5% of the run; 2.5 million of them a list's first
+buffer), 106,000 reallocs of big ones (2.2%, most of it the copy, spread over many sites), and 5.2
+million calls of `vu_lfree(NULL, 0)`, each ending in the C library's `free(NULL)`. Three changes:
+
+- A list's first buffer comes straight from the free lists, with their usual case inlined, and a
+  buffer moved from one free list's size to another's takes and gives back inline: before, a first
+  push called `vu_lalloc` and then `vu_lfree(NULL)`. `vu_lgrow` is now always inlined: left to clang,
+  the longer body stopped being inlined, and vjq's whole-file filter then ran 1.4% more instructions
+  (the old body made noinline does the same: its callers compile differently).
+- `vu_lfree` of NULL returns at once (an empty list's drop: 5.2 million times in that run).
+- Programs with C glue keep carved buffers (VU_CARVE, the slabs that replace malloc for small
+  buffers) when the glue only calls free and realloc and links no library (`carve_ok`,
+  c5_build.vu): the glue is compiled after the runtime's macros that send free and realloc to it, so
+  its own calls handle a carved buffer. Carving stays off when the glue links a library, names
+  free or realloc other than in a call (a struct member, a function pointer, a declaration), calls
+  getline, getdelim, reallocf or malloc_size, or includes a malloc.h (glibc's declares free and realloc
+  again, after the macros); comments and literals don't count. vgolint and vjq carve now; vlint's
+  glue includes malloc.h, so it doesn't.
+
+Measured (instructions retired, median of 5 alternated runs, macOS arm64, a machine another session
+loads; outputs compared by md5, all the same): vgolint `-j 1` 10.70 -> 10.39 G (-2.9%), max RSS 469
+-> 467 MB; over perf/run.sh's workloads (default threads): vgolint 12.85 -> 12.27 G (-4.5%), the
+compiler checking itself 1.99 -> 1.97 G (-1.1%), emitting its own C -1.0%, vlint (vtests, probes)
+-0.9%, examples/json printing -0.9%, vjq +0.1% and its whole-file filter +0.1% (run-to-run noise
+is about that), binarytrees +0.07%, nbody, fannkuch, nsieve, mandelbrot, spectralnorm and render
+unchanged; the six benchmarks at their full sizes unchanged within 0.06%.
+
+Measured and not kept: lists past 1 KB growing 4x instead of 2x (-0.3%, max RSS +8%); a capacity
+remembered per push site (a static each push site updates when its lists grow, used for the next
+list's first buffer): capped at 8 times the first capacity -0.3% with RSS +3%, at 256 times +1.4%
+instructions and RSS +50%; a size class computed with clz (no change); `vu_lgrow` out of line with
+the new body (the compiler checking itself -2.5%, but vjq's filter +1.4%), marked cold (vjq -0.25%,
+the compiler -0.1%) or preserve_most (vjq +0.7%). Bulk appends were already one reservation and a
+copy (`for x in b: a.push(x)`, push loops with a known count). Not tried: merging the capacity tests
+of lists pushed together (ast.node's ten pushes), since each test is two instructions of a push.
+
+Attack rounds:
+1. Growth (3130-3132): lists of Bytes, Ints, 24-byte structs and Strs grown from empty to every
+   length up to 200 and past 1 KB, checked at each step and grown again from the buffers that went
+   back; lists dropped empty (never pushed, popped empty, reassigned `[]`), reserved from empty under
+   and over 1 KB, swapped with an empty one, maps of empty lists; lists grown in tasks and dropped by
+   main (buffers moving between threads' free lists) and in par loop passes. Run plain, release,
+   `--san-pool`, under tests/try.sh (ASan, UBSan) and ThreadSanitizer (3132). Nothing found.
+2. Glue and carving (tests/ffi 48, 49, and a release check in run_ffi.py): glue that mallocs, reallocs
+   and frees its own buffers next to the program's carved ones and reallocates a Str the runtime made
+   (release: carved; same output as the sanitizer build); glue with a struct member named free and free
+   taken as a pointer (not carved, builds and runs; carved, its C doesn't compile); SQLite's glue (links
+   a library: not carved); vgolint split (`VU_SPLIT=always`) with every job count, the same output.
+   Found by reading, before any test failed: glibc's malloc.h declares free and realloc again after
+   the macros (would not compile), and a declaration of its own of either; both now turn carving off.
+
+The whole targeted suite passed (1,671 tests). Not checked: Linux (glibc's allocator,
+`tests/run_memory.sh`'s resident-memory tests), the sanitizer half of run_ffi.py (macOS's AddressSanitizer has no leak detection, so those cases fail here before
+and after), the full gate.
+
+Fix, after the gate (tests/run_selfhost.sh): the seed built by Apple clang 21 (clang-2100.4.1.1) at
+`-O1`, as that suite builds it, panicked rebuilding the compiler ("index 2 out of bounds for a list of
+length 2", rc 101); at -O2, and built by Homebrew clang 19 or gcc 14 at -O1, it worked. The cause is
+a miscompile, not the maps' code: bisecting LLVM's passes (`-mllvm -opt-bisect-limit`, 572,529 passes)
+puts it at one IndVarSimplify run on the last loop of `stmts` in c4_stmt.vu. That run turned the loop's
+exit test (`i + 1 == kids.len`) into `kids.len == 1 or div`, so a block of more than one statement
+that doesn't end the function ran on to the index check after its last statement. Nothing in the
+loop is undefined that I could find: the seed built with ASan and UBSan at -O1 rebuilds the compiler
+byte for byte, and taking `restrict` out of the seed didn't help. What exposed it was forcing the
+inserts inline in every caller. Only one call site needed to stay a call (the `{Int: Str}` set in
+`place`) for the panic to go away. So the inserts are plain `static inline` again, and the lookups
+stay forced. Measured, against the branch before the fix (5 alternated runs): the compiler checking
+itself 0.6% fewer instructions, vgolint 0.4% more, vlint 0.3% more, json 0.3% more, the others
+unchanged. Against main: vgolint 2.1% fewer, the compiler 1.2% fewer, vlint 0.4% fewer, json 0.3%
+fewer, vjq unchanged; no program slower. Binaries a little smaller: the compiler 8.97 MB, vgolint
+6.56 MB, vlint 19.7 MB. tests/run_selfhost.sh's "the seed alone builds the same compiler" passes
+again; its other two failures here ("vuc_seed.c is stale" and edge case r22_13_chain_20000) fail the
+same way on main (a65bca67), so they aren't this branch's. No targeted test: only the seed compiled
+by that compiler at -O1 shows it, and run_selfhost.sh checks exactly that.

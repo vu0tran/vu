@@ -1102,8 +1102,10 @@ static inline int vu_sclass(int64_t c) { return c <= 16 ? 0 : c <= 32 ? 1 : c <=
    the system: one a thread's full free list can't take (VU_SKEEP, VU_LKEEP) goes to a shared list
    of its size, under vu_cv_mu, which every thread takes from before it carves more, so what's carved
    stays within what was once alive at the same time. On one thread the thread's own list takes it.
-   Off with exported functions or C glue (VU_NO_CARVE: C code may free the buffers, or use free as a
-   name), in --malloc and sanitizer builds (each buffer malloc'd, for the sanitizers), in WebAssembly,
+   Off with exported functions, and with C glue that links a library or names free or realloc other
+   than in a call (VU_NO_CARVE, carve_ok in the compiler: C code compiled apart may free the buffers,
+   and the macros below break free used as a name; the glue's own calls go through them), in --malloc
+   and sanitizer builds (each buffer malloc'd, for the sanitizers), in WebAssembly,
    and when the reservation can't be made. */
 #if !defined(VU_PROF) && !defined(VU_EXIT_FREES) && !defined(VU_WASI) && !defined(VU_NO_CARVE)
 #define VU_CARVE 1
@@ -1353,10 +1355,12 @@ __attribute__((noinline)) static void *vu_lalloc(size_t b) {
     if (!p) vu_oom();
     return p;
 }
-/* Frees a buffer that holds at least b bytes (NULL: nothing). */
+/* Frees a buffer that holds at least b bytes (NULL: nothing, without a call of the C library's free:
+   an empty list's drop comes here, 5.2 million times in a run of vgolint, 1.2% of its instructions). */
 __attribute__((noinline)) static void vu_lfree(void *p, size_t b) {
+    if (!p) return;
 #ifndef VU_MALLOC
-    if (VU_LSIZE(b) && p) {
+    if (VU_LSIZE(b)) {
         vu_lpool *lp = vu_lp_p();
         size_t k = b >> 3;
         if (__builtin_expect((size_t)lp->num[k] * b >= VU_LKEEP, 0)) {
@@ -1458,7 +1462,7 @@ static VU_AINL void vu_lfree_in(void *p, size_t b) {
         }
     }
 #endif
-    vu_lfree(p, b);
+    if (p) vu_lfree(p, b);
 }
 /* Regions. A call whose arguments are plain values and whose result, a tree of one node type, is
    only lent to another call (check(make(d))) builds that whole tree while a region is on for its node
@@ -1650,13 +1654,20 @@ static __attribute__((noinline, unused)) void vu_gpf_l3(const void *ls, int64_t 
    lists above keep (a value's drop, in its type's table, frees it with vu_lfree). */
 #define VU_DYNSZ(T) ((sizeof(T) + 7) & ~(size_t)7)
 /* A buffer of nb bytes in place of p (ob bytes, used of them in use, kept): realloc when neither is
-   a size the free lists keep. */
-static void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {
+   a size the free lists keep. A list's first buffer (p NULL) comes straight from the free lists, with
+   their usual case inlined, and buffers moved between them also take and give back inline: before, a
+   first push called vu_lalloc and then vu_lfree(NULL), which went on to the C library's free(NULL).
+   (vgolint: 5.3 million such grows, 2.5 million of them first buffers; 1.3% fewer instructions.)
+   Always inlined, into the grow functions and the maps' own: left to clang, the longer body stopped
+   being inlined, and vjq's whole-file filter ran 1.4% more instructions for it (its grows' callers
+   compiled differently), as it does with the old body made noinline. */
+static inline __attribute__((always_inline)) void *vu_lgrow(void *p, size_t ob, size_t nb, size_t used) {
 #if !defined(VU_MALLOC) && !defined(VU_LGROW_REALLOC)
-    if (VU_LSIZE(nb) || (p && VU_LSIZE(ob))) {
-        void *d = vu_lalloc(nb);
+    if (!p) return vu_lalloc_in(nb);
+    if (VU_LSIZE(nb) || VU_LSIZE(ob)) {
+        void *d = vu_lalloc_in(nb);
         if (used) memcpy(d, p, used);
-        vu_lfree(p, ob);
+        vu_lfree_in(p, ob);
         return d;
     }
 #endif

@@ -1,0 +1,37 @@
+# attack: lists growing from empty past every free-list size and the 1024-byte limit, for 1-, 8- and 24-byte elements and Strs, each step checked; then emptied, dropped and grown again from the buffers that went back
+# expect: output -133371225350075625
+type Rec:
+  a: Int
+  b: Int
+  c: Int
+
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn round(n: Int, salt: Int) -> Int:
+  var h = salt
+  var bs: [Byte] = []
+  var xs: [Int] = []
+  var rs: [Rec] = []
+  var ss: [Str] = []
+  for i in 0..n:
+    bs.push(byte(i % 251))
+    xs.push(i * 3 + salt)
+    rs.push(Rec(i, -i, i * i))
+    ss.push("s{i % 17}")
+    if i % 37 == 0:
+      h = mix(h, int(bs[i]) + xs[i] + rs[i].c + ss[i].len + bs.len + rs.len)
+  for i in 0..n:
+    h = mix(h, int(bs[i]))
+    h = mix(h, xs[i])
+    h = mix(h, rs[i].a + rs[i].b + rs[i].c)
+    h = mix(h, ss[i].len)
+  return h
+
+fn main():
+  var h = 0
+  # every length from 0 to 200, so each list stops at every capacity on the way
+  for n in 0..200: h = mix(h, round(n, n))
+  # past 1024 bytes for every element size, three times (the buffers of the first go back and come again)
+  for r in 0..3: h = mix(h, round(3000 + r, r))
+  print("{h}")
