@@ -2216,8 +2216,13 @@ fn fj_split(var items: [Node]):
 fn fj_split_b(var b: Node, name: Str, var nid: Int):
   if b.k == "lambda" or b.k == "fnstmt": return
   if b.k == "block":
+    # (each statement moved, not copied: a copy at every level was quadratic in the nesting)
     var out: [Node] = []
-    for st in b.kids:
+    var kids: [Node] = []
+    swap(&kids, &b.kids)
+    for si in 0..kids.len:
+      var st = blank_node()
+      swap(&st, &kids[si])
       var e = blank_node()
       if st.k == "return" and st.kids.len == 1: e = copy_node(st.kids[0])
       elif st.k == "let" and st.kids.len == 1: e = copy_node(st.kids[0])
@@ -2232,10 +2237,10 @@ fn fj_split_b(var b: Node, name: Str, var nid: Int):
         out.push(fj_split_let(an, ca, st.line, &nid))
         if mid.k != "": out.push(fj_split_let(ln, mid, st.line, &nid))
         out.push(fj_split_let(bn, cb, st.line, &nid))
-        var ns = copy_node(st)
+        var ns = st
         ns.kids = [e]
         out.push(ns)
-      else: out.push(copy_node(st))
+      else: out.push(st)
     b.kids = out
   for j in 0..b.kids.len: fj_split_b(&b.kids[j], name, &nid)
 

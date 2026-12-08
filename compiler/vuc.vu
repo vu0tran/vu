@@ -23269,6 +23269,8 @@ fn soa_analyze(var s: Soa, items: [Node], own ety: {Int: Str}, json: [Str], targ
       if t == p or find_sub(t, "[" + p + "]", 0) >= 0 or soa_word(t, p): soa_mark(&s, p)
   for t in json:
     for p in soa_mentions(s, t): soa_mark(&s, p)
+  # (once every candidate is ruled out, the answer is no: marks are never taken back)
+  if soa_all_bad(s): return false
   for it in items:
     if not soa_main_item(it):
       soa_foreign(&s, it)
@@ -23277,13 +23279,20 @@ fn soa_analyze(var s: Soa, items: [Node], own ety: {Int: Str}, json: [Str], targ
     elif it.k == "impl" or it.k == "interface" or it.k == "iface" or it.k == "extern" or it.k == "const": soa_bad_types(&s, it)
     elif it.k == "type" or it.k == "enum": soa_fields_ok(&s, it)
     if it.k == "fn":
+      if soa_all_bad(s): return false
       s.pvars = {}
       soa_pvars(&s, it)
       soa_check(&s, it, "", blank_node())
+  if soa_all_bad(s): return false
   soa_choose(&s, items)
   for p in s.cands:
     if not (p in s.bad): return true
   return false
+
+fn soa_all_bad(s: Soa) -> Bool:
+  for p in s.cands:
+    if not (p in s.bad): return false
+  return true
 
 fn soa_fresh_name(var taken: {Str: Bool}, base: Str) -> Str:
   var n = base + ""
@@ -23408,13 +23417,17 @@ fn soa_check(var s: Soa, n: Node, ctx: Str, up: Node):
     var w: [Str] = []
     soa_par_written(s, n.kids[n.kids.len - 1], &w)
     s.pw = w
+  # (the first kid's context worked out once; the others' is n.k)
   for i in 0..n.kids.len:
+    if i > 0:
+      soa_check(&s, n.kids[i], n.k, n)
+      continue
     var kc = n.k + ""
-    if n.k == "index" and i == 0: kc = "base"
-    if n.k == "field" and n.kids.len > 0 and n.kids[0].k == "index" and i == 0 and soa_is_field_of(s, n): kc = "field_ok"
-    if n.k == "assign" and i == 0 and n.op == "=" and n.kids[0].k == "index": kc = "store"
-    if n.k == "call" and i == 0: kc = "callee"
-    if n.k == "each" and i == 0: kc = "iter"
+    if n.k == "index": kc = "base"
+    if n.k == "field" and n.kids.len > 0 and n.kids[0].k == "index" and soa_is_field_of(s, n): kc = "field_ok"
+    if n.k == "assign" and n.op == "=" and n.kids[0].k == "index": kc = "store"
+    if n.k == "call": kc = "callee"
+    if n.k == "each": kc = "iter"
     soa_check(&s, n.kids[i], kc, n)
   if n.k == "range" and n.is_par:
     s.par -= 1
@@ -27571,8 +27584,13 @@ fn fj_split(var items: [Node]):
 fn fj_split_b(var b: Node, name: Str, var nid: Int):
   if b.k == "lambda" or b.k == "fnstmt": return
   if b.k == "block":
+    # (each statement moved, not copied: a copy at every level was quadratic in the nesting)
     var out: [Node] = []
-    for st in b.kids:
+    var kids: [Node] = []
+    swap(&kids, &b.kids)
+    for si in 0..kids.len:
+      var st = blank_node()
+      swap(&st, &kids[si])
       var e = blank_node()
       if st.k == "return" and st.kids.len == 1: e = copy_node(st.kids[0])
       elif st.k == "let" and st.kids.len == 1: e = copy_node(st.kids[0])
@@ -27587,10 +27605,10 @@ fn fj_split_b(var b: Node, name: Str, var nid: Int):
         out.push(fj_split_let(an, ca, st.line, &nid))
         if mid.k != "": out.push(fj_split_let(ln, mid, st.line, &nid))
         out.push(fj_split_let(bn, cb, st.line, &nid))
-        var ns = copy_node(st)
+        var ns = st
         ns.kids = [e]
         out.push(ns)
-      else: out.push(copy_node(st))
+      else: out.push(st)
     b.kids = out
   for j in 0..b.kids.len: fj_split_b(&b.kids[j], name, &nid)
 
