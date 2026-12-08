@@ -10890,7 +10890,7 @@ general (runtime and codegen); no program's Vu source changed.
   first result in a per-call-site static (claimed with a CAS, published with release/acquire, so tasks
   are safe) and later evaluations copy it. A result over 1 MB (or a [Str] over 4096 items) isn't kept.
   Not used in tried loops (their copy returns what it has when it fails) nor where the result is lent.
-  A call that panics stores nothing, so it panics again the same way. In vjq this caught
+  A call that panics stores nothing (the program stops as before). In vjq this caught
   `bison.ints(TABLE)` per parse, `nat.lookup` with literal names and `names()`.
 
 **Measured** (M1 Max shared with another session; instructions retired, medians of 7 alternated runs,
@@ -10921,12 +10921,16 @@ three filter positions by byte rank (slower), going straight to the vector stage
 (slower on needles with a rare byte).
 
 **Attack rounds.**
-1. 3500-3501: searches over every stage boundary (needles of 1-40 bytes, candidates at the very start
-   and end, overlapping matches, the fallbacks to libc), counts across 255-block sums, folded
-   constants mixed with variables and interpolation. Found nothing.
-2. 3502-3503: once-calls from several tasks at once (TSan: no reports), Str and list results changed
-   by the caller after the copy (the kept value must not change), a call that panics on its first
-   evaluation (panics again, same message). Found nothing in the tests; review found two gaps: a
+1. 3500-3501: find (with a start), count and replace through every memmem stage (a table where the
+   rarest byte is on every entry, runs of one letter with another last byte, needles of 2-70 bytes at
+   the start, middle and last 31 places, starts negative and past the end); folded constants changed
+   afterwards, used as needles, holding braces, quotes, backslashes, newlines and UTF-8, shadowed by a
+   local, mixed with a variable and an interpolation, empty. Found nothing.
+2. 3502-3503: once-calls whose copies are changed (pushed, assigned, appended) without reaching the
+   next call's value, every kept type, a lent slice of a const argument, values over the size limits, a
+   function that prints (not pure: runs every time), calls from eight tasks at once (TSan: no reports),
+   a recursive caller, and a call that panics on a later constant after earlier ones were kept (same
+   panic, same message). Found nothing in the tests; review found two gaps: a
    once-call inside a tried loop could keep the partial result that loop's copy returns on failure,
    and a lent result (`__v`/`__vl` copies) would have been handed out as owned. Both now skip the cache.
 3. The full targeted suite: 1725 passed, 0 failed (before the round-2 guard; 3500-3503 and the
