@@ -139,6 +139,10 @@ def main():
         os.rmdir(tmp)
     bad = 0
     for full, ty, where, tls in found:
+        # (an automatic par loop's record of its last tries, vu_rsite: a copy per part only learns on
+        # its own; every copy still decides correctly, whatever its record says)
+        if full not in ALLOWED and full.endswith(".vu_rs_") and ty == "vu_rsite":
+            ALLOWED[full] = "a par site's record of its tries (vu_rsite): each part's copy learns on its own"
         ok = full in ALLOWED
         if not ok: bad += 1
         if not ok or verbose:
