@@ -12658,6 +12658,8 @@ a default build: same output, same panic message and line.
 - 4312: 4204's shape with the counter starting at a parameter, so `s[i]` keeps `vu_str_at`. Since this
   round, 4204's own counter is known >= 0 and uses `vu_str_atn`, so 4204's header now says so.
 - 4200-4204 pass in plain release and default builds as well as with `--san`.
+- `tests/run_targeted.sh`: 1812 passed, 0 failed. build.sh reaches a fixed point, and the seed builds
+  with plain `cc -O1` (default bracket depth).
 - Every targeted test whose C changed (143 of them, base against new, `--emit-c`) prints the same
   output in a release build with both compilers.
 
