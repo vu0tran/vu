@@ -10864,3 +10864,50 @@ into a frozen shared table, were judged too large for the gain (every id column 
 are per worker, read everywhere; at most 0.45 G): not built. Same output at -j 1, 3 and 10 with every
 issue shown on x/tools, x/net, x/text, x/crypto, x/sys, an older x/tools, tools/variants and tools/synth.
 No language change this round, so no new targeted tests.
+
+## The six benchmarks against C and Rust on Apple clang (branch vu-bench11)
+
+Where Vu stands on this Mac (M1 Max, Apple clang 21, rustc `-C opt-level=3 -C target-cpu=native
+-C codegen-units=1`, C `clang -O3 -mcpu=native`, one thread, instructions retired and wall, outputs
+identical; the machine was shared with another session, so walls are ±10%):
+
+| program | Vu | C | Rust |
+|---|---|---|---|
+| binary-trees 20 (VU_THREADS=1; C with Vu's allocator, bt_pool.c) | 15.1 G, 1.10 s | 13.7 G, 1.80 s (malloc: 128 G, 7.1 s) | |
+| n-body 20M (Rust: the same program with `[Body; 5]`, no LTO) | 3.46 G, 0.47 s | | 6.08 G, 0.70 s |
+| fannkuch-redux 11 | 16.3 G, 2.04 s | 14.5 G, 2.14 s | 13.1 G, 2.21 s |
+| nsieve 13 (before → after) | 2.85 → 2.56 G, 0.62 → 0.61 s | 2.61 G, 0.66-0.76 s | 3.58 G, 0.63 s |
+| mandelbrot 8000 | 13.0 G, 3.46 s | 14.5 G, 3.49 s | |
+| spectral-norm 5000 | 7.5 G, 1.23 s | 11.5 G, 1.19 s | 11.0 G, 1.20 s |
+| render 256 x 256, 32 paths | 10.9 G, 1.19 s | 10.3 G, 1.19 s | 10.3 G |
+
+The README's ideas were already in: n-body's list of five is length-specialized with its loops
+unrolled (round 11, "Length copies' loops unrolled whole"), nsieve's `[Bool]` is bits where bits win
+(Linux; bytes on Apple's chips, where bits measured slower), and fannkuch's flips check `hi < len` once
+per flip, not per swap.
+
+- **Stepped loops' last value in 64 bits.** A loop `for j in a..b by s` whose indexes are checked
+  once before it starts needs the counter's last value, `a + (b - 1 - a) / s * s`. It was computed in
+  128 bits, a `__modti3` call before every such loop: in nsieve, one for every prime (4.4M calls at
+  size 13), about 60 instructions each. The check runs only when the loop runs (a < b, a <= b for
+  `..=`) and s > 0 (checked before), so `b - 1 - a` fits in 64 unsigned bits and the quotient times s
+  doesn't pass it: the division is now the 64-bit one the loop's header already makes for its pass
+  count (the C compiler shares the two). nsieve 13: 2.845 → 2.555 G instructions (-10.2%), below C's
+  2.61 G; its wall is memory-bound (0.62 → 0.61 s). The other seven examples' C is unchanged, and
+  vuc, vlint, vgolint and vjq built by the new compiler are the same binaries byte for byte.
+
+Looked at and not changed (measured on hand-edited C):
+- fannkuch: the 11% more instructions than C are spread over the per-permutation work; the largest
+  single piece, `flips += 1`'s overflow check, is 1.9% of the instructions and no time (2.04 vs 2.07 s).
+  Vu is already ahead of C and Rust in time.
+- render: the sphere loops compile to the same instructions as C's; the 6% is spread thin.
+- gcc-14 on nsieve: a stepped loop written `for (j = a; j < b; j += s)` (the hoisted check making
+  `b + s` safe) is 13% fewer instructions with gcc but no faster, and 72% more with clang, which can't
+  count the passes of that form under `-fwrapv`: the counted form stays.
+
+Attack rounds. 1: targeted 3450 (stepped loops at every start 0-3, length 1-100 and step 1-1000, `..`
+and `..=`, an affine index `xs[i - a]`, a sieve with a stepped outer loop, ranges at the top and bottom
+of Int where `b - a` needs all 64 unsigned bits, against a Python model) and 3451 (a stepped loop whose
+last pass is one past the end still panics there, with the same message): found nothing. 2: the 100
+targeted tests matching step, range, loop and by_: all pass. The whole targeted suite (tests/run_targeted.sh): 1723 passed, 0 failed. The
+gate wasn't run on this branch.
