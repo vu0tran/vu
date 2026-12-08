@@ -19,9 +19,28 @@ fn has_frozen(g: G, v: Int, mode: Str) -> Bool:
     if f.mode == mode: return true
   return false
 
+# Records e's type for the struct-of-arrays rewrite (c4b_soa.vu), which reads only: a type with a
+# candidate's [P] in it, whether a function value's type starts with '<', and whether a name was typed
+# at all. Other types aren't kept (a name's as "", so it still counts as typed): copying every
+# expression's type into the map cost more than the rest of the analysis. An entry is removed rather
+# than left stale, as the type a later pass gives the same node (a generic function's next instance)
+# replaced it before.
+fn ety_put(var g: G, e: Node, t: Str):
+  var keep = t.len > 0 and t[0] == '<'
+  # (a candidate's name in brackets: '[', name characters, ']')
+  var i = find_byte(t, '[', 0)
+  while not keep and i >= 0:
+    var j = i + 1
+    while j < t.len and is_name_char(t[j]): j += 1
+    if j < t.len and t[j] == ']' and j > i + 1 and t[i + 1..j] in g.ety_cands: keep = true
+    i = find_byte(t, '[', j)
+  if keep: g.ety[e.id] = t + ""
+  elif e.k == "name": g.ety[e.id] = ""
+  elif g.ety.len > 0: g.ety.remove(e.id)
+
 fn place(var g: G, e: Node) -> Place:
   let p = place_at(&g, e)
-  if g.ety_on and p.ok: g.ety[e.id] = p.ty + ""
+  if g.ety_on and p.ok: ety_put(&g, e, p.ty)
   return p
 
 fn place_at(var g: G, e: Node) -> Place:
@@ -53,7 +72,9 @@ fn place_at(var g: G, e: Node) -> Place:
     if g.par_on and e.kids[0].k == "name" and e.kids[1].k == "name" and e.kids[1].name == g.par_var:
       let v = lookup(g, e.kids[0].name)
       if v >= 0 and has_frozen(g, v, "part"):
-        if g.ety_on: g.ety[e.kids[0].id] = g.vars[v].ty + ""
+        if g.ety_on:
+          let vt = g.vars[v].ty + ""
+          ety_put(&g, e.kids[0], vt)
         return par_elem(&g, v, e)
     pure_index(&g, e.kids[1])
     let b = place(&g, e.kids[0])
@@ -406,7 +427,7 @@ fn gen(var g: G, e: Node, expect: Str) -> GR:
     return GR(p.code, p.ty, p)
   let r = gen_kind(&g, e, expect)
   if expect == "": g.tcache[e.id] = r.ty + ""
-  if g.ety_on: g.ety[e.id] = r.ty + ""
+  if g.ety_on: ety_put(&g, e, r.ty)
   return GR(r.code, r.ty, no_place())
 
 fn gen_kind(var g: G, e: Node, expect: Str) -> CT:

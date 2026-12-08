@@ -3708,6 +3708,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   g.rep_on = check_report == "on"
   g.index_on = check_report == "index"
   g.ety_on = (soa and soa_any(items)) or check_report == "on"
+  if g.ety_on: g.ety_cands = soa_cand_lists(items)
   g.par_omp = par_omp
   g.pm_off = pm_off
   g.nl_on = nl_on and not lean
