@@ -1,0 +1,112 @@
+# attack: loops whose every pass pushes get their room made first (presize): element, range, ..= and map loops (removed entries), comprehensions, several lists and fields, a list pushed twice a pass, a var parameter, a generic function, nested lists, lengths around every doubling
+# expect: output 48 296278881 3|v0,v7,v3|0,0,7,1,3,2|0,1,2,3 start,1.0,2.0,2.1,3.0,3.1,3.2,4.0,4.1,4.2,4.3,5.0,5.1,5.2,5.3,5.4,6.0,6.1,6.2,6.3,6.4,6.5,7.0,7.1,7.2,7.3,7.4,7.5,7.6,8.0,8.1,8.2,8.3,8.4,8.5,8.6,8.7,9.0,9.1,9.2,9.3,9.4,9.5,9.6,9.7,9.8,10.0,10.1,10.2,10.3,10.4,10.5,10.6,10.7,10.8,10.9,11.0,11.1,11.2,11.3,11.4,11.5,11.6,11.7,11.8,11.9,11.10
+type Cols:
+  ids: [Int]
+  names: [Str]
+  pairs: [Pair]
+
+type Pair:
+  a: Int
+  b: Str
+
+type Outer:
+  c: Cols
+  n: Int
+
+fn ints(xs: [Int]) -> Str:
+  var parts: [Str] = []
+  for x in xs: parts.push("{x}")
+  return ",".join(parts)
+
+fn strs(xs: [Str]) -> Str:
+  return ",".join(xs)
+
+fn sum_pairs(ps: [Pair]) -> Str:
+  var t = 0
+  var s = ""
+  for p in ps:
+    t += p.a
+    s += p.b
+  return "{t}:{s}"
+
+fn grow_from(var out: [Str], xs: [Int]):
+  for x in xs: out.push("g{x}")
+
+fn generic_copy[T](xs: [T]) -> [T]:
+  var out: [T] = []
+  for x in xs: out.push(x)
+  return out
+
+fn main():
+  var all: [Str] = []
+  # element loops of every length around the first buffer and the doublings
+  for n in 0..40:
+    var src: [Int] = []
+    for i in 0..n: src.push(i * 7 % 11)
+    var out: [Str] = []
+    for x in src: out.push("v{x}")
+    var dbl: [Int] = []
+    for i, x in src:
+      dbl.push(x)
+      dbl.push(i)
+    var inc: [Str] = []
+    for i in 0..=n: inc.push("{i}")
+    all.push("{n}|{strs(out)}|{ints(dbl)}|{strs(inc)}")
+  # a list already holding elements, pushed to by loop after loop
+  var acc: [Str] = ["start"]
+  for r in 0..12:
+    for i in 0..r: acc.push("{r}.{i}")
+  all.push(strs(acc))
+  # several lists in fields, one pushed twice a pass
+  var c = Cols([], [], [])
+  for i in 0..9:
+    c.ids.push(i)
+    c.names.push("n{i}")
+    c.ids.push(i * i)
+    c.pairs.push(Pair(i, "p{i}"))
+  all.push(ints(c.ids) + "|" + strs(c.names) + "|" + sum_pairs(c.pairs))
+  # a chain of fields
+  var o = Outer(Cols([5], [], []), 3)
+  for i in 0..o.n:
+    o.c.ids.push(i + 100)
+  all.push(ints(o.c.ids))
+  # maps, with removed entries skipped
+  var m: {Str: Int} = {}
+  for i in 0..30: m["k{i}"] = i
+  for i in 0..30:
+    if i % 3 == 0: m.remove("k{i}")
+  var ks: [Str] = []
+  for k, v in m: ks.push("{k}={v}")
+  all.push(strs(ks))
+  var im: {Int: Int} = {}
+  for i in 0..50: im[i * 3] = i
+  for i in 0..50:
+    if i % 4 == 1: im.remove(i * 3)
+  var iks: [Int] = []
+  for k, _ in im: iks.push(k)
+  all.push(ints(iks))
+  # comprehensions
+  let src2 = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5]
+  let sq = ["{x * x}" for x in src2]
+  let ev = [x for x in src2 if x % 2 == 0]
+  let nest = [x + y for x in src2 for y in [1, 2]]
+  all.push(strs(sq) + "|" + ints(ev) + "|" + ints(nest))
+  # a var parameter and a generic function
+  var gs: [Str] = ["a"]
+  grow_from(&gs, src2)
+  grow_from(&gs, [])
+  all.push(strs(gs) + "|" + strs(generic_copy(sq)) + "|" + ints(generic_copy(src2)))
+  # nested lists
+  var grid: [[Int]] = []
+  for i in 0..6:
+    var row: [Int] = []
+    for j in 0..i: row.push(i * j)
+    grid.push(row)
+  var flat: [Int] = []
+  for row in grid:
+    for v in row: flat.push(v)
+  all.push(ints(flat))
+  var h = 0
+  for s in all:
+    for i in 0..s.len: h = (h * 131 + int(s[i])) % 1000000007
+  print("{all.len} {h} {all[3]} {all[40]}")

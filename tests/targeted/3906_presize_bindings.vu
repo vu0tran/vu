@@ -1,0 +1,58 @@
+# attack: presize on lists reached through bindings: for var elements' fields (one pushed reading its own length: left alone), match var payloads, if var of an optional list, a recursive tree's kids built by a loop of calls, a var parameter pushed to from recursion
+# expect: output a:0,1,8,3,20,45,12,42:a3,a1,a4,a1,a5,a9,a2,a6 / b:7,3,2,12,4,25,54,14,48:x,b3,b1,b4,b1,b5,b9,b2,b6 / c:0,1,8,3,20,45,12,42:c3,c1,c4,c1,c5,c9,c2,c6 / 1,13,11,14,11,15,19,12,16 / dot / 13,11,14,11,15,19,12,16 / 0,-3,-1,-4,-1,-5,-9,-2,-6 / 65:1,3,9,27,81,28,84,10,30,90,31,93,11,33,99,34,102,4,12,36
+type Bin:
+  name: Str
+  out: [Int]
+  tags: [Str]
+
+type Node:
+  v: Int
+  kids: [Node]
+
+type Shape:
+  Poly(pts: [Int])
+  Dot
+
+fn ints(xs: [Int]) -> Str:
+  var parts: [Str] = []
+  for x in xs: parts.push("{x}")
+  return ",".join(parts)
+
+fn tree(d: Int, v: Int) -> Node:
+  var n = Node(v, [])
+  if d == 0: return n
+  for i in 0..d: n.kids.push(tree(d - 1, v * 3 + i))
+  return n
+
+fn walk(n: Node, var acc: [Int]):
+  acc.push(n.v)
+  for k in n.kids: walk(k, &acc)
+
+fn main():
+  let src = [3, 1, 4, 1, 5, 9, 2, 6]
+  var bins = [Bin("a", [], []), Bin("b", [7], ["x"]), Bin("c", [], [])]
+  for var b in bins:
+    for x in src:
+      b.out.push(x * b.out.len)
+      b.tags.push(b.name + "{x}")
+  var shapes = [Poly([1]), Dot, Poly([])]
+  for var s in shapes:
+    match var s:
+      Poly(pts):
+        for x in src: pts.push(x + 10)
+      Dot: continue
+  var maybe: [Int]? = [0]
+  if var m = maybe:
+    for x in src: m.push(-x)
+  var acc: [Int] = []
+  walk(tree(4, 1), &acc)
+  var res: [Str] = []
+  for b in bins: res.push(b.name + ":" + ints(b.out) + ":" + ",".join(b.tags))
+  for s in shapes:
+    match s:
+      Poly(pts): res.push(ints(pts))
+      Dot: res.push("dot")
+  if m = maybe: res.push(ints(m))
+  let head = acc[0..20]
+  res.push("{acc.len}:" + ints(head))
+  print(" / ".join(res))
