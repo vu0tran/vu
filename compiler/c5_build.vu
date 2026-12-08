@@ -482,6 +482,7 @@ fn ffi_reach(var g: G, outside: [Str], nlam: Int):
     if k in g.lam_sigs:
       let nm = c_fn_name(g.lam_sigs[k])
       if nm != "": ids[nm] = nf + k
+  let pats = ref_pats(ids)
   let n = nf + nlam + 1
   var edges: [[Int]] = []
   var reached: [Bool] = []
@@ -494,11 +495,11 @@ fn ffi_reach(var g: G, outside: [Str], nlam: Int):
   for i in 0..n:
     var refs: [Int] = []
     if i < nf:
-      c_refs(g.bodies[i], ids, &refs, &vals)
-      if par_roots(g.bodies[i], ids, &roots): has_par = true
+      c_refs(g.bodies[i], ids, pats, &refs, &vals)
+      if par_roots(g.bodies[i], ids, pats, &roots): has_par = true
     elif i - nf in g.lam_bodies:
-      c_refs(g.lam_bodies[i - nf], ids, &refs, &vals)
-      if par_roots(g.lam_bodies[i - nf], ids, &roots): has_par = true
+      c_refs(g.lam_bodies[i - nf], ids, pats, &refs, &vals)
+      if par_roots(g.lam_bodies[i - nf], ids, pats, &roots): has_par = true
     edges[i] = refs
   if has_par:
     for v in vals: roots.push(v)
@@ -506,7 +507,7 @@ fn ffi_reach(var g: G, outside: [Str], nlam: Int):
       if "{{" in o and not o.startswith("static int vu_main(void)") and not o.startswith("static void vu_se_"):
         var refs: [Int] = []
         var vs: [Int] = []
-        c_refs(o, ids, &refs, &vs)
+        c_refs(o, ids, pats, &refs, &vs)
         for r in refs: roots.push(r)
   var todo = roots
   while todo.len > 0:
@@ -522,7 +523,7 @@ fn ffi_reach(var g: G, outside: [Str], nlam: Int):
 
 # The functions a function's par loops' bodies name (the block after each "#pragma omp parallel"), and
 # whether it has one.
-fn par_roots(text: Str, ids: {Str: Int}, var roots: [Int]) -> Bool:
+fn par_roots(text: Str, ids: {Str: Int}, pats: [Str], var roots: [Int]) -> Bool:
   var at = text.find("#pragma omp parallel", 0)
   if at < 0: return false
   while at >= 0:
@@ -530,7 +531,7 @@ fn par_roots(text: Str, ids: {Str: Int}, var roots: [Int]) -> Bool:
     if a < 0: break
     let e = c_block_end(text, a)
     var vs: [Int] = []
-    c_refs(text[a..e], ids, &roots, &vs)
+    c_refs(text[a..e], ids, pats, &roots, &vs)
     at = text.find("#pragma omp parallel", e)
   return true
 
@@ -555,6 +556,16 @@ fn c_block_end(text: Str, a: Int) -> Int:
   return text.len
 
 # The C name a definition's signature declares (fn_x, vu_lam3), or "".
+# The prefixes of c_refs's names that some name in ids starts with, in c_refs's order
+fn ref_pats(ids: {Str: Int}) -> [Str]:
+  var r: [Str] = []
+  for pat in ["fn_", "fnb_", "vu_lam"]:
+    for nm, _ in ids:
+      if nm.startswith(pat):
+        r.push(pat)
+        break
+  return r
+
 fn c_fn_name(sig: Str) -> Str:
   let p = sig.find("(", 0)
   if p <= 0: return ""
@@ -564,8 +575,10 @@ fn c_fn_name(sig: Str) -> Str:
 
 # The program's functions a piece of C names (refs), and those of them it names other than to call
 # them (vals: used as values).
-fn c_refs(text: Str, ids: {Str: Int}, var refs: [Int], var vals: [Int]):
-  for pat in ["fn_", "fnb_", "vu_lam"]:
+# (pats: the prefixes among "fn_", "fnb_" and "vu_lam" that some name in ids has, ref_pats; a scan for
+# one no name has finds nothing)
+fn c_refs(text: Str, ids: {Str: Int}, pats: [Str], var refs: [Int], var vals: [Int]):
+  for pat in pats:
     var i = text.find(pat, 0)
     while i >= 0:
       var j = i + pat.len
@@ -876,7 +889,7 @@ fn wp_prepare(var g: G, items: [Node]):
   # (each function walked once: the paths its body writes itself, and its calls that pass one of
   # its parameters on to another such function, whose paths the rounds below add as they grow)
   var pms: [{Str: Int}] = []
-  var sts: [{Str: Bool}] = []
+  var sts: [[[Str]]] = []   # each function's own paths for each parameter, cut (wp_cut)
   var dyns: [[WpCall]] = []
   for ii in fis:
     let it = items[ii]
@@ -887,9 +900,24 @@ fn wp_prepare(var g: G, items: [Node]):
     var st: {Str: Bool} = {}
     var dy: [WpCall] = []
     wp_walk(g, it.kids[1], pm, &st, &dy)
+    var per: [[Str]] = []
+    for j in 0..g.fns[it.name].params.len:
+      let pre = "{j}|"
+      var ps: [Str] = []
+      for k, _ in st:
+        if k.startswith(pre): ps.push(wp_cut(k[pre.len..k.len], 6))
+      per.push(ps)
+    # (the same call written many times reads the same paths: one is enough)
+    var seen: {Str: Bool} = {}
+    var dy1: [WpCall] = []
+    for d in dy:
+      let key = "{d.j}|{d.cut}|" + d.p + "|" + d.k
+      if key in seen: continue
+      seen[key] = true
+      dy1.push(WpCall(d.k + "", d.j, d.p + "", d.cut))
     pms.push(pm)
-    sts.push(st)
-    dyns.push(dy)
+    sts.push(per)
+    dyns.push(dy1)
   # (a function is worked out again only when a path list its calls read changed since it last was:
   # the same lists as walking every function each round, in the same rounds)
   var stamp = 0
@@ -913,14 +941,15 @@ fn wp_prepare(var g: G, items: [Node]):
       fst[fi] = stamp
       stamp += 1
       let it = items[fis[fi]]
-      var out = copy(sts[fi])
-      for d in dyns[fi]:
-        for w in g.wp[d.k]:
-          if d.cut: out[d.pre] = true
-          else: out[d.pre + w] = true
       for nm, j in pms[fi]:
+        var ps = copy_strs(sts[fi][j])
+        for d in dyns[fi]:
+          if d.j != j or g.wp[d.k].len == 0: continue
+          if d.cut: ps.push(wp_cut(d.p, 6))
+          else:
+            for w in g.wp[d.k]: ps.push(wp_cut(d.p + w, 6))
         let k = it.name + "#{j}"
-        let now = wp_norm(out, j)
+        let now = wp_norm(ps)
         if not same_strs(now, g.wp[k]):
           g.wp[k] = now
           kst[k] = stamp
@@ -961,16 +990,11 @@ fn same_strs(a: [Str], b: [Str]) -> Bool:
     if a[i] != b[i]: return false
   return true
 
-# The paths out holds for parameter j ("j|path"), each cut to 6 parts, none under another, sorted; [""]
-# for all of it (also past 256 paths)
-fn wp_norm(out: {Str: Bool}, j: Int) -> [Str]:
-  let pre = "{j}|"
-  var ps: [Str] = []
-  for k, _ in out:
-    if k.startswith(pre):
-      let p = wp_cut(k[pre.len..k.len], 6)
-      if p == "": return [""]
-      ps.push(p)
+# A parameter's write paths (cut to 6 parts) as kept: none under another, sorted; [""] for all of it
+# (also past 256 paths)
+fn wp_norm(own ps: [Str]) -> [Str]:
+  for p in ps:
+    if p == "": return [""]
   ps.sort()
   # (sorted, the paths under q come right after it: p is under a path kept only if it's under the
   # last one kept)
@@ -1012,10 +1036,12 @@ fn syn_chain(e: Node, var chain: [Str]) -> Bool:
     else: chain.push(".[]")
   return true
 
-# A call in a function's body that passes &P (P under one of its parameters) to a function with
-# write paths k: each path w of k is written at pre + w (pre alone when the path was cut short: cut)
+# A call in a function's body that passes &P (P at path p under its parameter j) to a function with
+# write paths k: each path w of k is written at p + w (p alone when the path was cut short: cut)
 type WpCall:
-  k, pre: Str
+  k: Str
+  j: Int
+  p: Str
   cut: Bool
 
 fn wp_add(e: Node, sub: Str, pm: {Str: Int}, var out: {Str: Bool}):
@@ -1056,7 +1082,7 @@ fn wp_walk(g: G, e: Node, pm: {Str: Int}, var out: {Str: Bool}, var dyn: [WpCall
             let rn = root_name_node(x)
             if rn != "" and rn in pm:
               let p = syn_path(x)
-              dyn.push(WpCall(k, "{pm[rn]}|" + p, p != syn_path_full(x)))
+              dyn.push(WpCall(k, pm[rn], p + "", p != syn_path_full(x)))
           else: wp_add(a.kids[0].kids[0], "", pm, &out)
           # (its index expressions, which can't change anything, aren't walked)
           continue
@@ -4248,9 +4274,39 @@ fn memo_c_base(g: G, cname: Str) -> Str:
 
 # What in a function's C the AST-level purity can't see, or that has effects a cache would skip.
 fn memo_c_effect(body: Str) -> Bool:
-  for w in ["vu_print", "vu_out(", "vu_write(", "vu_eprint(", "vu_os_", "vu_fs_", "vu_net_", "vu_chan_", "vu_task_", "vu_rand", "vu_sh_", "vu_memo_", "VU_SHUNIQ", "vu_smap", "VU_FFI_CK", "vu_call_", "vu_th_", "vu_lam", "fn_vu_par", "#pragma omp", "vu_par_", "vu_random", "vu_arg", "->vt)", "&vt_"]:
+  for w in ["VU_SHUNIQ", "VU_FFI_CK", "#pragma omp", "->vt)", "&vt_"]:
     if body.find(w, 0) >= 0: return true
+  # (the others start with vu_: one pass over its places, each told apart by what follows: vu_print,
+  # vu_out(, vu_write(, vu_eprint(, vu_os_, vu_fs_, vu_net_, vu_chan_, vu_task_, vu_rand (and
+  # vu_random), vu_sh_, vu_memo_, vu_smap, vu_call_, vu_th_, vu_lam, vu_par_ (fn_vu_par holds vu_par),
+  # vu_arg)
+  var i = body.find("vu_", 0)
+  while i >= 0:
+    let j = i + 3
+    if j < body.len:
+      let c = body[j]
+      if c == 'p' and (has_at(body, j, "print") or has_at(body, j, "par_") or has_at(body, i - 3, "fn_vu_par")): return true
+      if c == 'o' and (has_at(body, j, "out(") or has_at(body, j, "os_")): return true
+      if c == 'w' and has_at(body, j, "write("): return true
+      if c == 'e' and has_at(body, j, "eprint("): return true
+      if c == 'f' and has_at(body, j, "fs_"): return true
+      if c == 'n' and has_at(body, j, "net_"): return true
+      if c == 'c' and (has_at(body, j, "chan_") or has_at(body, j, "call_")): return true
+      if c == 't' and (has_at(body, j, "task_") or has_at(body, j, "th_")): return true
+      if c == 'r' and has_at(body, j, "rand"): return true
+      if c == 's' and (has_at(body, j, "sh_") or has_at(body, j, "smap")): return true
+      if c == 'm' and has_at(body, j, "memo_"): return true
+      if c == 'l' and has_at(body, j, "lam"): return true
+      if c == 'a' and has_at(body, j, "arg"): return true
+    i = body.find("vu_", j)
   return false
+
+# Whether s holds p at byte i
+fn has_at(s: Str, i: Int, p: Str) -> Bool:
+  if i < 0 or i + p.len > s.len: return false
+  for k in 0..p.len:
+    if s[i + k] != p[k]: return false
+  return true
 
 # Why each of the program's plain functions can't be cached ("" when it can): it must be pure by
 # pure_why (or pure but may abort: a panic never returns, so nothing is kept), take only plain values,
@@ -4265,6 +4321,7 @@ fn memo_why(g: G, items: [Node]) -> {Str: Str}:
   for i in 0..g.sigs.len:
     let nm = c_fn_name(g.sigs[i])
     if nm != "": ids[nm] = i
+  let pats = ref_pats(ids)
   var bad: [Bool] = []
   var refs: [[Int]] = []
   for i in 0..g.sigs.len:
@@ -4276,7 +4333,7 @@ fn memo_why(g: G, items: [Node]) -> {Str: Str}:
     if not b: b = memo_c_effect(g.bodies[i])
     var rs: [Int] = []
     var vs: [Int] = []
-    c_refs(g.bodies[i], ids, &rs, &vs)
+    c_refs(g.bodies[i], ids, pats, &rs, &vs)
     if vs.len > 0: b = true   # (a function used as a value)
     bad.push(b)
     refs.push(rs)
