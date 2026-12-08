@@ -12677,5 +12677,6 @@ a default build: same output, same panic message and line.
 
 Not done: the full gate (left to the coordinator), Linux/gcc. The `while` loop shapes the lead listed
 (`while i < n` with `i += 1`, `i + 1 < xs.len` guards, indexes from `find`/enumerate, nested loops over
-one list) weren't changed. Every sample of the checks left there was an index read from data, not a
-counter.
+one list) weren't changed. In a sample of 25 checks left in vgolint, the `while` loops' indexes were
+mostly read from data (`b.gotos[i]`), counted down (`while k >= 0`), or were string scans already
+skipped 16 bytes at a time.
