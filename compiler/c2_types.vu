@@ -255,6 +255,8 @@ type G:
   len_field: Bool = false   # some struct or enum has a field named len (x.len may then be negative)
   len_field_known: Bool = false
   main_exit: Bool = false   # the drops being emitted are main's last (the program ends): exit_drop
+  run_once: Bool = false    # the function being generated runs at most once a process (g.onecall): its last drops too
+  onecall: {Str: Bool} = {} # functions that run at most once a process (onecall_prepare, c5_build.vu)
   sigs: [Str] = []
   bodies: [Str] = []
   src_line: Int = 0 # the Vu line being generated (0: none); every C line is tagged with it via #line

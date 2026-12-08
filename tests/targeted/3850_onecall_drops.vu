@@ -1,0 +1,184 @@
+# attack: functions that run at most once (one call site, in main or another such function, outside loops, closures, tasks) skip freeing memory-only locals as they return; values, early returns in loops, throws, enums, trees and maps stay right, and loops, closures, recursion, function values, comprehensions and x.f() keep their frees
+# expect: output 138|third a after 5|5|99|poly 2 c1p3e|big p4/5|10|3|4|11|4|4|5|9|3
+type Rec:
+  name: Str
+  tags: [Str]
+  kids: [Rec]
+
+type Shape:
+  Circle(r: Int, label: Str)
+  Poly(pts: [Int], label: Str)
+  Empty
+
+type Tree:
+  left, right: Tree?
+
+fn build_rec(n: Int) -> Rec:
+  var r = Rec("r{n}", [], [])
+  for i in 0..n:
+    r.tags.push("t{i}")
+    r.kids.push(Rec("k{i}", ["x{i}", "y{i}"], []))
+  return r
+
+fn summarize(own r: Rec) -> Str:
+  var s = r.name + ":"
+  for t in r.tags: s += t
+  for k in r.kids: s += "/" + k.name + "{k.tags.len}"
+  return s
+
+fn make(d: Int) -> Tree:
+  if d == 0: return Tree(nil, nil)
+  return Tree(make(d - 1), make(d - 1))
+
+fn count(t: Tree) -> Int:
+  var n = 1
+  if l = t.left: n += count(l)
+  if r = t.right: n += count(r)
+  return n
+
+# once: called once from main; holds a tree, a map and lists at its end
+fn phase_one(n: Int) -> Int:
+  let t = make(n)
+  var m: {Str: [Int]} = {}
+  for i in 0..n * 10:
+    let key = "k{i % 7}"
+    if not (key in m): m[key] = []
+    m[key].push(i)
+  var total = count(t)
+  for k, v in m: total += v.len * k.len
+  let r = build_rec(n)
+  return total + summarize(r).len
+
+# once: early return from inside a loop, with locals live
+fn phase_two(words: [Str]) -> Str:
+  var seen: {Str: Int} = {}
+  var out: [Str] = []
+  for w in words:
+    seen[w] = seen.get(w, 0) + 1
+    out.push(w + "!")
+    if seen[w] == 3: return "third {w} after {out.len}"
+  return "none of {out.len}"
+
+# once: throws; the ok path and an error path
+fn phase_three(n: Int) -> [Int] throws:
+  var xs: [Int] = []
+  var names: [Str] = []
+  for i in 0..n:
+    xs.push(i * i)
+    names.push("n{i}")
+  if n > 100: fail "too many: {names.len}"
+  return xs
+
+fn phase_four(n: Int) -> Int throws:
+  var keep: [Str] = ["a", "b"]
+  if n < 0: fail "negative {keep.len}"
+  keep.push("c")
+  return keep.len + n
+
+# once: enum values and a returned struct moved out
+fn phase_five(k: Int) -> Shape:
+  var shapes: [Shape] = [Circle(1, "c"), Poly([1, 2, 3], "p"), Empty]
+  var labels = ""
+  for s in shapes:
+    match s:
+      Circle(r, l): labels += l + "{r}"
+      Poly(p, l): labels += l + "{p.len}"
+      Empty: labels += "e"
+  if k == 0: return Circle(labels.len, labels)
+  return Poly([k, k], labels)
+
+# once, through a once function, in an if branch and a match arm
+fn inner_once(x: Int) -> Str:
+  var parts: [Str] = []
+  for i in 0..x: parts.push("p{i}")
+  return parts[parts.len - 1] + "/" + "{parts.len}"
+
+fn outer_once(x: Int) -> Str:
+  if x > 2:
+    return "big " + inner_once(x)
+  return "small"
+
+# not once: called in a loop
+fn in_loop(i: Int) -> Int:
+  var xs: [Int] = []
+  for j in 0..i: xs.push(j)
+  return xs.len
+
+# not once: called twice
+fn twice(s: Str) -> Int:
+  var parts = s.split(",")
+  return parts.len
+
+# not once: recursive
+fn rec_depth(n: Int) -> Int:
+  var buf: [Int] = [n]
+  if n == 0: return buf.len
+  return rec_depth(n - 1) + buf.len
+
+# not once: called through a closure
+fn via_closure(n: Int) -> Int:
+  var l: [Int] = [n, n]
+  return l.len + n
+
+# not once: passed as a function value
+fn as_value(n: Int) -> Int:
+  var l: [Str] = ["{n}"]
+  return l.len * n
+
+fn apply(f: fn(Int) -> Int, x: Int) -> Int:
+  return f(x)
+
+# not once: in a comprehension
+fn in_compr(n: Int) -> Int:
+  var l: [Int] = [n]
+  return l[0] * 2
+
+# not once: in a while condition
+fn in_cond(n: Int) -> Bool:
+  var l: [Int] = [n]
+  return l[0] < 5
+
+# not once: called from a not-once function only once
+fn from_loop_fn(n: Int) -> Int:
+  var l: [Int] = [n, 1]
+  return l.len
+
+fn loop_caller(n: Int) -> Int:
+  return from_loop_fn(n) + 1
+
+# not once: x.f() form
+fn sz(r: Rec) -> Int:
+  var l: [Str] = [r.name + ""]
+  return l.len + r.tags.len
+
+fn main():
+  var o: [Str] = []
+  o.push("{phase_one(4)}")
+  o.push("{phase_two(["a", "b", "a", "c", "a", "b"])}")
+  let xs = phase_three(5) else [-1]
+  o.push("{xs.len}")
+  o.push("{phase_four(-1) else 99}")
+  match phase_five(2):
+    Circle(r, l): o.push("circle {r} {l}")
+    Poly(p, l): o.push("poly {p.len} {l}")
+    Empty: o.push("empty")
+  o.push("{outer_once(5)}")
+  var t = 0
+  for i in 0..5: t += in_loop(i)
+  o.push("{t}")
+  o.push("{twice("a,b") + twice("c")}")
+  o.push("{rec_depth(3)}")
+  let f = fn(x: Int) -> Int => via_closure(x) + 1
+  o.push("{f(2) + f(3)}")
+  o.push("{apply(as_value, 4)}")
+  let ys = [in_compr(i) for i in 0..4]
+  o.push("{ys.len}")
+  var k = 0
+  while in_cond(k): k += 1
+  o.push("{k}")
+  var acc = 0
+  for i in 0..3: acc += loop_caller(i)
+  o.push("{acc}")
+  let r = build_rec(2)
+  o.push("{r.sz()}")
+  print("|".join(o))

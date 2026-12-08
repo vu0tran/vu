@@ -3153,7 +3153,7 @@ fn s_return(var g: G, n: Node) -> Bool:
   if g.par_on: err(g, n.line, "'return' can't leave the par loop on line {lnum(g.par_line)} early; every iteration runs")
   if n.kids.len == 0:
     if g.ret != "~void": err(g, n.line, "this function must return a " + tn(g.ret))
-    g.main_exit = g.main_fn
+    g.main_exit = g.main_fn or g.run_once
     emit_drops_from(&g, 0)
     g.main_exit = false
     if g.fails: emit(&g, "return (" + ct(g, g.rett) + "){{0}};")
@@ -3208,7 +3208,9 @@ fn s_return(var g: G, n: Node) -> Bool:
   let rv = tmp(&g)
   open(&g, "{{")
   emit(&g, ct(g, ret) + " " + rv + " = " + c.code + ";")
+  g.main_exit = g.run_once
   emit_drops_from(&g, 0)
+  g.main_exit = false
   if g.fails: emit(&g, "return (" + ct(g, g.rett) + "){{.bad = 0, .val = " + rv + "}};")
   elif g.boxret != "": emit(&g, "VU_SLOT_LATE(" + g.boxret + ", vu_bn); *vu_bn = " + rv + "; return vu_bn;")
   else: emit(&g, "return " + rv + ";")

@@ -4393,6 +4393,8 @@ type G:
   len_field: Bool = false   # some struct or enum has a field named len (x.len may then be negative)
   len_field_known: Bool = false
   main_exit: Bool = false   # the drops being emitted are main's last (the program ends): exit_drop
+  run_once: Bool = false    # the function being generated runs at most once a process (g.onecall): its last drops too
+  onecall: {Str: Bool} = {} # functions that run at most once a process (onecall_prepare, c5_build.vu)
   sigs: [Str] = []
   bodies: [Str] = []
   src_line: Int = 0 # the Vu line being generated (0: none); every C line is tagged with it via #line
@@ -8952,12 +8954,14 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   let s_rett = g.rett + ""
   let s_main = g.is_main
   let s_main_fn = g.main_fn
+  let s_run_once = g.run_once
   let s_src = g.src_line
   g.ind = 1
   g.par_on = false
   g.fails = lfails
   g.is_main = false
   g.main_fn = false
+  g.run_once = false
   g.src_line = e.line
   g.lam_names.push(e.name + "")
   # (a par loop in the body reaches the captures through env: s_range passes it to the loop's function)
@@ -9050,6 +9054,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.boxret = s_boxret
   g.is_main = s_main
   g.main_fn = s_main_fn
+  g.run_once = s_run_once
   g.vr_on = s_vr
   g.vl_on = s_vl
   g.src_line = s_src
@@ -16255,7 +16260,7 @@ fn s_return(var g: G, n: Node) -> Bool:
   if g.par_on: err(g, n.line, "'return' can't leave the par loop on line {lnum(g.par_line)} early; every iteration runs")
   if n.kids.len == 0:
     if g.ret != "~void": err(g, n.line, "this function must return a " + tn(g.ret))
-    g.main_exit = g.main_fn
+    g.main_exit = g.main_fn or g.run_once
     emit_drops_from(&g, 0)
     g.main_exit = false
     if g.fails: emit(&g, "return (" + ct(g, g.rett) + "){{0}};")
@@ -16310,7 +16315,9 @@ fn s_return(var g: G, n: Node) -> Bool:
   let rv = tmp(&g)
   open(&g, "{{")
   emit(&g, ct(g, ret) + " " + rv + " = " + c.code + ";")
+  g.main_exit = g.run_once
   emit_drops_from(&g, 0)
+  g.main_exit = false
   if g.fails: emit(&g, "return (" + ct(g, g.rett) + "){{.bad = 0, .val = " + rv + "}};")
   elif g.boxret != "": emit(&g, "VU_SLOT_LATE(" + g.boxret + ", vu_bn); *vu_bn = " + rv + "; return vu_bn;")
   else: emit(&g, "return " + rv + ";")
@@ -25728,6 +25735,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.ret = ret + ""
   g.is_main = name == "main" and not g.fns[name].fails
   g.main_fn = name == "main"
+  g.run_once = name in g.onecall
   g.fn_now = name + ""
   if g.fns[name].fails: g.rett = res_of(g, name, ret)
   else: g.rett = ret + ""
@@ -25820,7 +25828,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   let div = stmts(&g, node.kids[1])
   if not div:
     if ret != "~void": err(g, node.line, "function '" + disp(name) + "' must end with a return (it returns " + tn(ret) + ")")
-    g.main_exit = g.main_fn
+    g.main_exit = g.main_fn or g.run_once
     emit_drops_from(&g, 0)
     g.main_exit = false
     if g.is_main: emit(&g, "return 0;")
@@ -26001,6 +26009,64 @@ fn small_leaf(lines: [Str]) -> Bool:
         if j < t.len and t[j] == '(': return false
       i = t.find("fn_", i + 3)
   return true
+
+# Functions that run at most once a process (g.onecall): a plain function called from exactly one
+# place in the program, in main or in another such function, with nothing around the call that runs it
+# again (a loop, a closure, a task, a select). Their last drops are like main's (exit_drop): a value that
+# holds only memory isn't freed piece by piece when one returns. The compiler checking itself spent 2.4%
+# of its instructions freeing compile_source's syntax tree and tables as it returned. What stays is
+# bounded: each runs once, so at most what its locals held as it returned, once.
+fn onecall_prepare(var g: G, items: [Node]):
+  g.onecall = {}
+  if not ("main" in g.fns) or g.fns["main"].item < 0: return
+  var refs: {Str: Int} = {}
+  var fields: {Str: Bool} = {}
+  for it in items: oc_refs(it, &refs, &fields)
+  var cand: {Str: Bool} = {}
+  for name, f in g.fns:
+    if name == "main" or f.item < 0 or name in g.extern_fns or name in g.fn_inst or name in g.gfn_nodes: continue
+    let it = items[f.item]
+    if it.k != "fn" or it.op != "" or it.names.len > 0 or it.kids.len < 2 or it.name != name: continue
+    if op_mark(name) >= 0 or name.startswith("__") or refs.get(name, 0) != 1: continue
+    # (x.f() can call a free function f: any field or method of the same last name counts as a use)
+    if oc_last(name) in fields: continue
+    cand[name] = true
+  var queue = ["main"]
+  var qi = 0
+  while qi < queue.len:
+    let ii = g.fns[queue[qi]].item
+    qi += 1
+    oc_walk(items[ii].kids[1], cand, &g.onecall, &queue)
+
+# A name's last part (f of geo.f or geo__f)
+fn oc_last(name: Str) -> Str:
+  var i = name.len
+  while i > 0 and is_name_char(name[i - 1]) and not (i >= 2 and name[i - 1] == '_' and name[i - 2] == '_'): i -= 1
+  return name[i..name.len]
+
+# Every name in e, counted (a function's uses: calls, values, defaults, shadowing locals alike), and the
+# last names of fields and methods.
+fn oc_refs(e: Node, var refs: {Str: Int}, var fields: {Str: Bool}):
+  if e.k == "name": refs[e.name] = refs.get(e.name, 0) + 1
+  if e.k == "field":
+    fields[e.name] = true
+    if e.name2 != "":
+      refs[e.name2] = refs.get(e.name2, 0) + 1
+      fields[oc_last(e.name2)] = true
+  for k in e.kids: oc_refs(k, &refs, &fields)
+
+# The calls of candidates in e that run at most once each time e's function runs: e and every node
+# above the call is one that runs its parts at most once.
+fn oc_walk(e: Node, cand: {Str: Bool}, var once: {Str: Bool}, var queue: [Str]):
+  let k = e.k
+  if k == "if":
+    if e.op != "": return
+  elif not (k == "block" or k == "exprstmt" or k == "let" or k == "dlet" or k == "letand" or k == "assign" or k == "ifx" or k == "match" or k == "arm" or k == "call" or k == "arg" or k == "bin" or k == "un" or k == "field" or k == "index" or k == "slice" or k == "list" or k == "map" or k == "setlit" or k == "pair" or k == "str" or k == "part" or k == "return" or k == "fail" or k == "orelse" or k == "try"):
+    return
+  if k == "call" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name in cand and not (e.kids[0].name in once):
+    once[e.kids[0].name] = true
+    queue.push(e.kids[0].name + "")
+  for c in e.kids: oc_walk(c, cand, &once, &queue)
 
 # Small lists returned (SPEC.md, "Lists on the stack"). A function returning [T] (T Int, Float, Byte
 # or Bool) whose every return is a list literal of the same n elements (at most 16) always returns a
@@ -27997,6 +28063,7 @@ fn build(var g: G, items: [Node]) -> Str:
     len_prepare(&g, items)
     nl_prepare(&g, items)
     rs_prepare(&g, items)
+    onecall_prepare(&g, items)
     vr_prepare(&g, items)
     vl_prepare(&g, items)
     wp_prepare(&g, items)
