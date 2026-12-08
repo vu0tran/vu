@@ -1,0 +1,86 @@
+# attack: the 16-byte copy fast path on strings from every kind of source: reserve'd buffers, upper/lower, take_str, JSON, split and chars views, map values, sorted copies; and short copies made and dropped on par loop threads, past a thread's free-list limit
+# expect: output 241038816 272 351971811 512 8256600
+type Item:
+  name: Str
+  tags: [Str]
+
+fn h(acc: Int, s: Str) -> Int:
+  var x = (acc * 31 + s.len) % 1000000007
+  for i in 0..s.len:
+    x = (x * 131 + int(s[i])) % 1000000007
+  return x
+
+fn word(i: Int) -> Str:
+  var s = ""
+  for k in 0..(i % 23):
+    s += chr(97 + (i * 5 + k * 3) % 26)
+  return s
+
+fn main():
+  var acc = 0
+  var keep: [Str] = []
+  # reserve'd buffers: short text in a big buffer
+  for n in 0..20:
+    var s = ""
+    s.reserve(100)
+    s += word(n)
+    keep.push(s + "")
+    s += "-more"
+    keep.push(s + "")
+  # upper and lower: their own buffers
+  for n in 0..25:
+    let w = word(n * 3)
+    keep.push(w.upper() + "")
+    keep.push((w.upper().lower() + "x")[0..w.len])
+  # bytes taken as a string
+  for n in 0..20:
+    var bs: [Byte] = []
+    for k in 0..n: bs.push(byte(65 + k))
+    let t = bs.take_str()
+    keep.push(t + "")
+    if n > 3: keep.push(t[2..n] + "")
+  # JSON strings and their copies
+  let text = "[{{\"name\": \"alpha\", \"tags\": [\"a\", \"bb\", \"exactly16bytes!!\", \"seventeen-bytes!!\"]}}, {{\"name\": \"\\u00e9t\\u00e9 \\u20ac\", \"tags\": []}}]"
+  let items = from_json(text, [Item]) else []
+  for it in items:
+    keep.push(it.name + "")
+    for t in it.tags: keep.push(t + "")
+  # split pieces and characters (views), copied
+  let line = "one two three fourfourfour fifteen-bytes-x sixteen-bytes-xx é€😀"
+  for p in line.split(" "): keep.push(p + "")
+  for c in line.chars(): keep.push(c + "")
+  # map values
+  var m: {Str: Str} = {}
+  for n in 0..30: m["k{n}"] = word(n)
+  for k, v in m: keep.push(v + "")
+  # sorted copies
+  var ws: [Str] = []
+  for n in 0..40: ws.push(word(n * 7))
+  let sorted = sorted(ws)
+  for w in sorted: keep.push(w + "")
+  for s in keep: acc = h(acc, s)
+  # par loop threads: each pass copies short strings, keeps some, drops the rest
+  var rows: [[Str]] = []
+  for i in 0..64: rows.push([])
+  let base = word(14) + ""
+  par for i in 0..64:
+    for k in 0..400:
+      let c = base + ""
+      let d = c[k % 7..k % 7 + 5] + ""
+      if k % 50 == 0: rows[i].push(d + "{i}")
+  var pacc = 0
+  var count = 0
+  for r in rows:
+    for s in r:
+      pacc = h(pacc, s)
+      count += 1
+  # many short copies made on the pool's threads, freed on this one (past its list's limit), then made again
+  var total = 0
+  for round in 0..3:
+    var big: [[Str]] = []
+    for i in 0..8: big.push([])
+    par for i in 0..8:
+      for k in 0..3000: big[i].push(base[k % 9..k % 9 + 5] + "")
+    for b in big:
+      for s in b: total += int(s[0]) + s.len
+  print("{acc} {keep.len} {pacc} {count} {total}")

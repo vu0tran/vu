@@ -11931,3 +11931,160 @@ macOS only, and eprint's change is plain stdio. Group-readable folders of anothe
 supplementary group, ACLs that deny listing a folder its mode bits allow, and sandbox profiles: the
 fast way decides from mode bits alone, so a folder whose ACL denies listing but allows search would
 now be passed through on macOS (as openat2 does on Linux) where the walk stopped with EACCES.
+
+## Round 13F: short strings (branch vu-r13f)
+
+The goal was to make short strings cheap automatically. Rounds 13A and 13B had measured Str copying
+at 5.2% of `vuc check compiler/vuc.vu`, 4.1% of the compiler emitting its C, 2.0% of vgolint and
+2.3% of vjq. The compiler makes 1.89 M Str copies, mostly of 16 bytes or less.
+
+**How Str is used.** A Str is `{data, len, cap}`. cap > 0 means an owned buffer of cap bytes, cap 0
+static text, and a negative cap a view (or a string built on the stack) that is never freed.
+Buffers of up to 256 bytes already come from per-thread free lists by size class, carved from
+slabs. So the "per-thread small-block pool" option exists already. `.data` is read directly in
+about 210 places in the runtime, the list and map templates, about 110 emitter sites, the FFI glue
+(SPEC documents `s->data, s->len` for C), and exported functions. Things that keep a pointer into a
+string's bytes beyond one expression: views (slices, chars, split pieces, lent copies), list
+builders that take over a Str's buffer, spare buffers, and loops that keep `s.data` in a register.
+
+**Counts.** Measured with instrumented builds of the compiler's C and vgolint's C. To count `.data`
+reads, every `X.data` and `X->data` was rewritten into an lvalue that bumps a counter when X is a
+`vu_str`, chosen with `_Generic`. The counts are dynamic, before any hoisting.
+
+| | copies | of at most 8 bytes | at most 15 | at most 22 | `.data` reads |
+|---|---|---|---|---|---|
+| vuc check vuc.vu | 1.69 M | 1.23 M | 1.37 M | 1.42 M | 47.9 M |
+| vgolint -j 1 (x/tools) | 1.85 M | 0.96 M | 1.24 M | 1.38 M | 77.8 M |
+
+The hottest reads in vuc check are `vu_str_eq_lit` (14.1 M), byte indexing (10.5 M), `vu_str_eq`
+(2.3 M) and appends (2.3 M). In a microbenchmark (one thread, release), a short copy and its free
+cost 58 instructions.
+
+**The options.**
+
+- (a) Small-string optimization. To keep `.len` a plain load, the inline bytes can only go in
+  `data`, which holds 8 bytes. 15 bytes would need the fields reordered, which breaks positional
+  initializers and the documented FFI layout. Every `.data` read becomes a load, a compare and a
+  select. The savings are about 94 M instructions in vuc check (5.5%) and 80 M in vgolint (0.8%).
+  The read cost is up to 48 M x 2.5 = 120 M in vuc check and 195 M in vgolint, less where the C
+  compiler hoists it. That nets to about break-even for vuc check and a loss for vgolint. It would
+  also mean changing about 400 C sites and the FFI ABI, and a view of an inline string would dangle
+  whenever its header moved: when a list grows, on `VU_MV`, or when the string moves into a list,
+  map or task. Not done.
+- (c) Copy-on-write. Copies become a count bump and reads don't change. But the count needs an
+  8-byte prefix in the buffer, which moves strings of 9 to 16 bytes into the 32-byte class. Every
+  in-place append needs a uniqueness check, counts must be atomic with threads, and every path that
+  treats a Str buffer as a plain block must learn the prefix: free, grow's realloc, `vu_nl` taking a
+  Str's buffer, spare buffers, `take_str`, `vu_lib_out` and FFI's `vu_str_from`. The gross gain is
+  at most about 4.5% of vuc check and 0.9% of vgolint, before those costs. Not done.
+- (b) Make the existing pool's short path shorter. Done.
+
+**Change: short copies take a 16-byte fast path.** `vu_str_dup` (behind `s + ""` and every copy the
+compiler inserts) now has an inline fast path for copies of 1 to 16 bytes from a buffer whose cap is
+at least 16. It takes a buffer from the 16-byte free list (`vu_spop16`) and copies all 16 bytes with
+one 16-byte load and store. It skips the size-class chain and the length branches of
+`vu_copy_small`. The bytes past the length are the source buffer's own (its cap says so), so the
+copy never reads outside it. Everything else, including views, static text, buffers under 16 bytes
+and lengths over 16, goes through the general copy, now out of line (`vu_str_dup_g`). `vu_str_piece`
+(`s[a..b]` kept as its own string) gets the same path when `a + 16 <= cap`. `--malloc` and
+sanitizer builds, whose buffers are their exact size, never take it. `--san-pool` builds take it,
+with the buffer unpoisoned as before.
+
+In vuc check, the fast path covers 1.20 M of its 1.36 M copies of 1-16 bytes (0.10 M are views,
+0.06 M come from buffers under 16 bytes) and 0.51 M of its 0.79 M kept slices. In the
+microbenchmark a copy and its free went from 58 to 51 instructions.
+
+**Measured.** Instructions retired, median of 5 alternated runs (7 or 9 where stated), on an M1 Max
+shared with another agent. Output md5 was identical everywhere.
+
+The installed compiler (built by build.sh: one thread, no default memoization):
+
+| workload | before | after | |
+|---|---|---|---|
+| vuc check vuc.vu | 1.7099 G | 1.6798 G | -1.76% (another series: -1.85%) |
+| vuc build vuc.vu, emit C only (`CC=true`) | 4.5842 G | 4.5184 G | -1.44% |
+
+Release builds of each workload (`vu build`, as rounds 13A and 13B measured; this vuc has the
+multi-threaded runtime):
+
+| workload | change |
+|---|---|
+| vuc check vuc.vu | -0.65%, -0.57% (7 runs), -0.60% (9 runs), -0.42% |
+| vuc --debug --emit-c | -0.44%, -0.34% |
+| vtsc | -0.17%, -0.21% |
+| vlint 1 thread | -0.08% / +0.01% / -0.14% (7 runs) |
+| vlint --type-aware, 1 thread | +0.05%, +0.35% (7), +0.30% (11), -0.03% (9), +0.17%; its runs spread 0.6% |
+| vgolint -j 1 | -0.03%, +0.05%, -0.05% (7), +0.03% |
+| vjq tests, `-c .`, numbers, group_by, paths | -0.07% to -0.44%; paths +0.16% then -0.02% (7) and -0.06% |
+| binarytrees, nbody, fannkuch, nsieve, mandelbrot, spectralnorm, json, render | within ±0.13%; nsieve +0.21% once, then +0.05% (7) and -0.03% |
+
+vlint --type-aware makes only 9 K fast-path copies but 333 K over 16 bytes. Each of those pays a few
+instructions more for the out-of-line call, at most about 0.08% of its 4.37 G. Its +0.30% series and
+its -0.03% series came from the same two binaries.
+
+The same change gains less in the release build of vuc than in build.sh's. That build runs with
+the multi-threaded runtime (thread-local pool lookups, `VU_SEVERAL`), which by itself costs it 8.9%
+more instructions than the one-thread build: 1.8832 G against 1.7288 G with `VU_MEMO=off`, and
+1.7446 G with `VU_PARMAP=off`.
+
+The binary sizes: vuc 6.04 MB to 6.11 MB, vgolint 8.79 to 8.71 MB.
+
+**Tried and dropped:**
+
+- An inline class-0 fast path in `drop_Str` as well: vuc check -1.51% against -1.71% without it,
+  and a 6% bigger binary (as round 13A found for its version).
+- Leaving the general copy to the C compiler's inlining instead of out of line: vuc check -1.63%
+  (build.sh build) and -0.84% to -1.13% (release build), a 2% bigger binary, and vtsc +0.38% in one
+  series.
+
+**Attack rounds.**
+
+1. tests/targeted/4050_short_copy16 covers:
+   - copies of owned strings of every length from 0 to 40, with the originals changed afterwards;
+   - copies of a buffer shortened by reslicing, so stale bytes sit past its length, then appended to;
+   - slices of a 20-byte string at every start with lengths 0, 1, 5, 15, 16 and 17, across the
+     `a + 16 <= cap` boundary;
+   - zero bytes, and 2-, 3- and 4-byte characters placed across byte 16;
+   - copies kept as struct fields and as map keys that are looked up with rebuilt keys;
+   - copies made on a task's thread and sent back.
+
+   Expected values come from a Python model. The test passed try.sh (ASan and UBSan, the same
+   output, C audit clean), a `--san-pool` build (the fast path under ASan's poisoning) and a TSan
+   build. Found nothing.
+
+2. tests/targeted/4051_short_copy_sources covers copies of strings from every kind of source:
+   - reserved 100-byte buffers holding short text, `upper` and `lower`, `take_str`;
+   - JSON strings (one of exactly 16 bytes, one of 17), split pieces and characters (views), map
+     values, and `sorted`;
+   - par loop threads making and dropping short copies;
+   - 24,000 short copies made on the pool's threads, freed on the main thread (past its free list's
+     limit) and made again, three times.
+
+   Same checks as round 1, TSan with the suite's suppressions. Found nothing.
+
+   tests/targeted/4052_short_slice_oob checks that a short slice kept as a copy still checks its
+   bounds first: it stops with the same message. Found nothing.
+
+3. Suites:
+   - `tests/run_quick.sh` over str, view, slice, map, key, json, copy, piece, dup, utf, chars and
+     split: 429 passed, 0 failed.
+   - tests/run_ffi.py: 28 passed and 28 failed with the old compiler and with the new one, the same
+     tests. They fail because macOS's ASan can't detect leaks. With `detect_leaks=0`: 53 passed and
+     3 failed (09_par, 37_header_par, 46_par_braces_in_strings) with both compilers.
+   - tests/run_json.sh: 38 passed and 71 failed with both (the same leak-detection failures). With
+     `detect_leaks=0`: 109 passed, 0 failed.
+   - tests/run_tools.py: 31 passed.
+   - run_net.py needs Linux's /proc, and run_h2.py and run_ws.py need Python modules this machine
+     lacks, so none of them ran.
+
+   Before the copy path, the hot-path sources were checked for any Str whose cap could be larger
+   than its buffer, which would make the 16-byte read unsafe:
+   - map keys in key arenas are views (cap -1);
+   - strings built on the stack have cap -129;
+   - `take_str`, `vu_str_from`, `vu_case`, spare buffers and `reslice` all keep cap equal to the
+     buffer's size.
+
+   Found nothing.
+
+The gate wasn't run on this branch. Not checked: Linux and x86-64. The fast path is plain C and
+has no `#if` for the platform, but it wasn't measured or run there.
