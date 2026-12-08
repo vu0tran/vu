@@ -18129,6 +18129,8 @@ fn loop_copy(var g: G, n: Node, header: Str, cn: Str, decl: Str, var lp: Loop) -
 # checks, math and other tried copies is thrown away (spec_clean).
 
 const VMAX_NODES = 800          # bodies larger than this aren't copied
+const VSPARSE_MIN = 120         # a body over this many nodes is copied for its hoisted checks only with
+const VSPARSE_PER = 25          # at least one per this many nodes (versioned)
 const VMAX_DEPTH = 3            # versioned loops nested deeper than this aren't (copies double per level)
 const VMAX_OFF = 1099511627776  # xs[i + c] is hoisted for |c| up to 2^40
 
@@ -19735,6 +19737,13 @@ fn versioned(var g: G, n: Node, header: Str, cn: Str, ta: Str, tb: Str, step: St
   g.unord_lanes = n.name.startswith("unordered__t")
   rprove(&g, n, ta, tb, s, &plan)
   g.unord_lanes = ul
+  # (a large body with few hoisted checks isn't copied for them: the copy costs the C compiler about
+  # what the body does, for one check a pass saved in 25 nodes or more. Round 14B's "s40" (over 60
+  # nodes, one per 40) tuned in 14E: s40 lost vjq's gain (run.vu's liveness loop), 120/25 keeps it, and
+  # the cold builds' clang work is below the base's (89db3c71): CHANGELOG, "Round 14E")
+  if not g.spec and plan.pre != "" and s.count > VSPARSE_MIN and plan.ids.len * VSPARSE_PER < s.count:
+    plan.pre = ""
+    plan.ids = {}
   for id, c in plan.always: g.plain_idx[id] = c + ""
   let d = vcopies(&g, n, header, cn, before, plan, s, ta, tb, &lp)
   for id, _ in plan.always: g.plain_idx.remove(id)

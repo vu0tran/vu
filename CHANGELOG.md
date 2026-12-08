@@ -12632,10 +12632,50 @@ all from the one `vu_str_atn` in `quote`. v4 (v3 plus nn_lens) is what shipped. 
 programs' counts move about ±0.5% from run to run with the same binary, because the automatic par
 loops decide by timing. Moves under that are noise.
 
-**Code size.** Every loop newly versioned is generated twice. That makes vgolint's C 6% larger (30.0
+**Code size, before the follow-up below.** Every loop newly versioned is generated twice. That makes vgolint's C 6% larger (30.0
 -> 31.9 MB, mostly large rule functions in sc*.vu that loop over nodes) and its binary 3.4% larger
 (9.05 -> 9.36 MB). vlint's binary is 0.3% larger, vtsc's 0.5%, vuc's 0.15%. No limit on that was
 added: the body-size cap (`VMAX_NODES`) is the same one the loops versioned before already had.
+
+### Follow-up: sparse versioning (round 14B's s40, tuned)
+
+The newly versioned loops cost clang more than they saved at run time (vgolint's cold build +3.3%).
+Round 14B's "s40" had been withdrawn only because it exposed the IndVarSimplify bug, which 14C fixed.
+s40 skips a loop's hoisted copy when its body has over 60 nodes and fewer than one hoisted check per
+40 nodes. It's back now, tuned to **over 120 nodes and fewer than one per 25** (`VSPARSE_MIN` and
+`VSPARSE_PER` in `versioned`, c4_stmt.vu). A tried (vectorizable) copy isn't affected.
+
+Clang's instructions (cc1, G) for a cold split release build (`VU_SPLIT=always`, through 14B's logging
+clang wrapper), as the sum over parts with the largest part in parentheses. vuc.vu is the same source
+for every compiler.
+
+| build | golint | vuc.vu | vtsc | vlint |
+|---|---|---|---|---|
+| base (89db3c71) | 789.5 (33.1) | 952.9 (50.7) | 997.1 (86.3) | 1876.6 (85.2) |
+| 14E without sparse versioning | 815.5 (33.9) | 953.7 (51.7) | 1004.6 (86.3) | 1886.6 (85.7) |
+| s40 (60 nodes, 1 per 40) | 789.0 (33.3) | 926.8 (39.5) | 985.2 (81.5) | 1853.3 (81.7) |
+| s25 (60, 1 per 25) | 774.4 (31.3) | | 983.5 (80.9) | |
+| 120 nodes, 1 per 40 | 795.3 | | | |
+| s40 counting only nodes outside inner loops | 807.4 (33.9) | 937.5 (54.8) | 990.3 (84.5) | 1862.4 (84.6) |
+| **shipped: 120 nodes, 1 per 25** | **785.3 (31.5)** | **925.5 (39.5)** | **984.0 (81.4)** | **1855.2 (81.4)** |
+
+Shipped against base: golint -0.5%, vuc.vu -2.9% (largest part -22%), vtsc -1.3%, vlint -1.1%.
+Binaries: vgolint 9.05 -> 9.00 MB, vuc 11.04 -> 10.83, vtsc 14.69 -> 14.55, vlint 25.89 -> 25.63, vjq
+1.49 -> 1.47. All are smaller than base.
+
+s40 and s25 lost vjq's gain (vjq tests +0.08% / +0.07% against fin's -0.46%, 9 runs). The loop that
+matters is the liveness fixpoint in jq/run.vu (`for c in 1..nc`, three hoisted checks, an inner loop
+in its body). Requiring 120 nodes before the rule applies keeps that loop.
+
+Runtime with the shipped rule, instructions retired, median of 7 alternated runs against base:
+vuc check +0.02%, vtsc -0.73%, vlint -0.09%, vlint --type-aware +0.08% (md5 7d55428c), vgolint
+-0.25% (md5 dbb0d775), vjq tests -0.65%, vjq group_by +0.11%. Every output md5 is unchanged. Seven of
+the eight example binaries are byte-identical to base, and json's +0.39% in that run is noise.
+spectral-norm's binary differs and measured -0.06%.
+
+Checked: vtsc built with `VU_NO_VERSIONING=1` as a split release build doesn't panic on
+ts/vtests/predicates, and its output md5 (c78fdbb7) matches the base's normal build. 4200-4204 and
+4300-4314 give the base compiler's output in plain release builds.
 
 ### Tests
 
