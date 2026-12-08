@@ -1,0 +1,18 @@
+# attack: the loop over a string's bytes with i not known >= 0 (a print in the body), so s[i] is vu_str_at's signed check: covered by vu_len's -2^56 bound
+# expect: output false 3
+fn never(var s: Str) -> Bool:
+  if s.len < 2: return false
+  var r = false
+  for i in 0..s.len:
+    if r: break
+    let c = s[i]
+    if c == 0:
+      s = ""
+      print("cleared")
+    r = c > 200
+  return r
+
+fn main():
+  var s = "ab"
+  for k in 0..args().len: s = s + "c"
+  print("{never(&s)} {s.len}")
