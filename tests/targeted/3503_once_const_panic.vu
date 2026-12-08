@@ -1,0 +1,16 @@
+# attack: a pure function called with constant arguments that panics on the fifth call's argument (the calls before with other constants are kept, each at its own call): the panic still happens, with its message, after the earlier calls' output
+# expect: panic index 7 out of bounds for a list of length 4
+fn pick(s: Str, k: Int) -> Int:
+  var xs: [Int] = []
+  for p in s.split(","): xs.push(int(p) else 0)
+  return xs[k]
+
+fn main():
+  var t = 0
+  for r in 0..10:
+    t += pick("1,2,3,4", 0) + pick("1,2,3,4", 3)
+  write("{t} ")
+  for r in 0..3:
+    t += pick("5,6,7,8", 1)
+    if r == 2: t += pick("1,2,3,4", 7)
+  print("{t}")

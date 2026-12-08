@@ -396,6 +396,7 @@ type G:
   scan_plans: {Int: ScanPlan} = {}  # range loop node id -> its skip, for loop_copy (c4d_scan.vu)
   tile_mute: Int = 0        # generating a nest's copy as written (tile_loop, c4c_tile.vu): not reordered again
   chase_fns: {Str: Node} = {}  # functions a loop may run several calls of at once (chase_prepare, c4_stmt.vu)
+  once_fns: {Str: Bool} = {}   # pure functions whose calls with constant arguments compute once (once_prepare, c3b_calls.vu)
   chase_skip: {Int: Bool} = {} # range loops whose plain copy is being generated (chase_loop)
   rl_fns: {Str: Bool} = {}     # recursive functions whose searches a laid-out tree speeds up (tree_layout, c4_stmt.vu)
   rl_used: {Str: Str} = {}     # node type (box name) -> its link fields, for the relayout code made for it

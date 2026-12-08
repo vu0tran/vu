@@ -2161,6 +2161,11 @@ static inline int vu_b16_run(vu_b16 m) {
     return miss ? __builtin_ctz(miss) : 16;
 }
 static inline int vu_b16_all(vu_b16 m) { return _mm_movemask_epi8((__m128i)m) == 0xFFFF; }
+static inline int vu_b16_none(vu_b16 m) { return _mm_movemask_epi8((__m128i)m) == 0; }
+static inline int64_t vu_b16_sum(vu_b16 m) {   /* the 16 lanes added up */
+    __m128i t = _mm_sad_epu8((__m128i)m, _mm_setzero_si128());
+    return (int64_t)_mm_cvtsi128_si32(t) + (int64_t)_mm_extract_epi16(t, 4);
+}
 #elif defined(__ARM_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #include <arm_neon.h>
 static inline int vu_b16_run(vu_b16 m) {
@@ -2169,11 +2174,23 @@ static inline int vu_b16_run(vu_b16 m) {
     return miss ? __builtin_ctzll(miss) >> 2 : 16;
 }
 static inline int vu_b16_all(vu_b16 m) { return vminvq_u8((uint8x16_t)m) == 0xFF; }
+static inline int vu_b16_none(vu_b16 m) { return vmaxvq_u8((uint8x16_t)m) == 0; }
+static inline int64_t vu_b16_sum(vu_b16 m) { return (int64_t)vaddlvq_u8((uint8x16_t)m); }   /* the 16 lanes added up */
 #else
 static inline int vu_b16_all(vu_b16 m) {
     uint64_t w[2];
     memcpy(w, &m, 16);
     return (w[0] & w[1]) == ~(uint64_t)0;
+}
+static inline int vu_b16_none(vu_b16 m) {
+    uint64_t w[2];
+    memcpy(w, &m, 16);
+    return (w[0] | w[1]) == 0;
+}
+static inline int64_t vu_b16_sum(vu_b16 m) {   /* the 16 lanes added up */
+    int64_t t = 0;
+    for (int k = 0; k < 16; k++) t += m[k];
+    return t;
 }
 static inline int vu_b16_run(vu_b16 m) {
     uint64_t w[2];
@@ -2574,18 +2591,64 @@ static inline const uint8_t *vu_find_byte(const uint8_t *p, uint8_t c, size_t n)
         if (p[i] == c) return p + i;
     return NULL;
 }
+/* p[0..n) == q[0..n) for a needle's candidate place: two overlapping loads a side for 4 to 16 bytes
+   (most needles), memcmp for the rest. */
+static inline bool vu_mem_eq(const uint8_t *p, const uint8_t *q, size_t n) {
+    if (n >= 8 && n <= 16) {
+        uint64_t x0, y0, x1, y1;
+        memcpy(&x0, p, 8); memcpy(&y0, q, 8); memcpy(&x1, p + n - 8, 8); memcpy(&y1, q + n - 8, 8);
+        return ((x0 ^ y0) | (x1 ^ y1)) == 0;
+    }
+    if (n >= 4 && n < 8) {
+        uint32_t x0, y0, x1, y1;
+        memcpy(&x0, p, 4); memcpy(&y0, q, 4); memcpy(&x1, p + n - 4, 4); memcpy(&y1, q + n - 4, 4);
+        return ((x0 ^ y0) | (x1 ^ y1)) == 0;
+    }
+    return memcmp(p, q, n) == 0;
+}
+/* memmem's second stage (vu_memmem, below, when the needle's rarest byte keeps showing up in the
+   wrong places, and for needles over 32 bytes): 16 places at a time, a place is a candidate only if
+   the needle's first, last and rarest bytes are all there (three vector compares, Wojciech Muła's
+   filter), and one comparison checks a candidate. The rarest byte alone fails on text where it is
+   common (" name/0:" in a table of "name/N:" entries: every entry has its '/'); three bytes at their
+   distances rarely all match by chance. If candidates still keep failing (comparisons past about
+   twice the text scanned), the C library's memmem, which is linear, takes the rest. */
+static const void *vu_memmem3(const uint8_t *h, size_t n, const uint8_t *s, size_t m, size_t j, const uint8_t *at) {
+    const uint8_t *last = h + (n - m);   /* the last place the needle can start */
+    const vu_b16 f = vu_b16_splat(s[0]), r = vu_b16_splat(s[j]), l = vu_b16_splat(s[m - 1]);
+    const uint8_t *from = at;
+    size_t misses = 0;
+    while (last - at >= 15) {   /* (the 16 places at..at+15 all start a whole needle) */
+        vu_b16 c = (vu_b16)(vu_b16_load(at) == f) & (vu_b16)(vu_b16_load(at + j) == r)
+                 & (vu_b16)(vu_b16_load(at + m - 1) == l);
+        if (last - at >= 31) {   /* (and 32 at a time while there's room: one test for both) */
+            vu_b16 c2 = (vu_b16)(vu_b16_load(at + 16) == f) & (vu_b16)(vu_b16_load(at + 16 + j) == r)
+                      & (vu_b16)(vu_b16_load(at + 16 + m - 1) == l);
+            if (vu_b16_none(c | c2)) { at += 32; continue; }
+        }
+        int k = vu_b16_run(~c);
+        if (k == 16) { at += 16; continue; }
+        at += k;
+        if (vu_mem_eq(at, s, m)) return at;
+        at++;
+        if (++misses * m > 512 + 2 * (size_t)(at - from)) return memmem(at, n - (size_t)(at - h), s, m);
+    }
+    for (; at <= last; at++)
+        if (at[0] == s[0] && at[m - 1] == s[m - 1] && memcmp(at, s, m) == 0) return at;
+    return NULL;
+}
 /* memmem, faster on the needles programs search for: memchr (vectorized in every C library) finds
    each place the needle's rarest byte (by vu_byte_rank) could be, and one comparison checks the
-   needle there. Text where those places keep failing, and needles over 32 bytes, go to the C
-   library's memmem, which is linear: up to then the comparisons cost at most twice the text scanned. */
+   needle there. Text where those places keep failing (more than one in 64 bytes), and needles over
+   32 bytes, go on to vu_memmem3, which is faster there than a memchr call for each place. */
 static const void *vu_memmem(const void *hay, size_t n, const void *nd, size_t m) {
     const uint8_t *h = (const uint8_t *)hay, *s = (const uint8_t *)nd;
     if (m == 0) return hay;
     if (m > n) return NULL;
     if (m == 1) return vu_find_byte(h, s[0], n);
-    if (m > 32) return memmem(hay, n, nd, m);
     size_t j = 0;
     for (size_t i = 1; i < m; i++) if (vu_byte_rank[s[i]] < vu_byte_rank[s[j]]) j = i;
+    if (m > 32) return vu_memmem3(h, n, s, m, j, h);
     const uint8_t rare = s[j];
     const uint8_t *p = h + j, *last = h + (n - m) + j;   /* where the rare byte can be */
     size_t misses = 0;
@@ -2593,9 +2656,9 @@ static const void *vu_memmem(const void *hay, size_t n, const void *nd, size_t m
         p = vu_find_byte(p, rare, (size_t)(last - p) + 1);
         if (!p) return NULL;
         const uint8_t *at = p - j;
-        if (at[0] == s[0] && memcmp(at, s, m) == 0) return at;
+        if (at[0] == s[0] && vu_mem_eq(at, s, m)) return at;
         p++;
-        if (++misses > 8 + (size_t)(p - h) / 16) return memmem(at + 1, n - (size_t)(at + 1 - h), nd, m);
+        if (++misses > 4 + (size_t)(p - h) / 64) return vu_memmem3(h, n, s, m, j, at + 1);
     }
     return NULL;
 }
@@ -2627,16 +2690,28 @@ static int64_t vu_str_find_from(const vu_str *s, const vu_str *sub, int64_t star
     const void *p = vu_memmem(s->data + start, (size_t)(s->len - start), sub->data, (size_t)sub->len);
     return p ? (int64_t)((const uint8_t *)p - s->data) : -1;
 }
+/* How many bytes c are in p[0..n): 16 at a time, the matches counted in byte lanes (a lane's 0xFF
+   subtracted adds 1) and the lanes added up every 255 blocks, before any can wrap. (The plain loop
+   the C compiler vectorizes widens every lane to 64 bits: several times the instructions.) */
+static int64_t vu_count_byte(const uint8_t *p, int64_t n, uint8_t c) {
+    int64_t total = 0, i = 0;
+    const vu_b16 cv = vu_b16_splat(c);
+    while (n - i >= 16) {
+        int64_t blocks = (n - i) / 16;
+        if (blocks > 255) blocks = 255;
+        vu_b16 acc = vu_b16_splat(0);
+        for (int64_t b = 0; b < blocks; b++, i += 16) acc -= (vu_b16)(vu_b16_load(p + i) == cv);
+        total += vu_b16_sum(acc);
+    }
+    for (; i < n; i++) total += p[i] == c;
+    return total;
+}
 /* s.count(sub): how many times sub appears, not overlapping; for "" one more than the characters,
    as in Python. */
 static int64_t vu_str_count(const vu_str *s, const vu_str *sub) {
     if (sub->len == 0) return vu_char_count(s) + 1;
     int64_t n = 0;
-    if (sub->len == 1) {   /* one byte: a counting loop the C compiler vectorizes */
-        uint8_t c = sub->data[0];
-        for (int64_t i = 0; i < s->len; i++) n += s->data[i] == c;
-        return n;
-    }
+    if (sub->len == 1) return vu_count_byte(s->data, s->len, sub->data[0]);
     for (int64_t i = 0; i + sub->len <= s->len;) {
         const void *p = vu_memmem(s->data + i, (size_t)(s->len - i), sub->data, (size_t)sub->len);
         if (!p) break;
