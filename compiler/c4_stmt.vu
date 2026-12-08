@@ -4749,7 +4749,7 @@ fn vhoist(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> 
     # the counter's last value: b - 1 (b for a..=b), or with a step, the last one it reaches
     var last = "(__int128)" + tb + " - 1"
     if n.flag: last = "(__int128)" + tb
-    if step != "1": last = "((__int128)" + ta + " + (" + last + " - " + ta + ") / " + step + " * " + step + ")"
+    if step != "1": last = step_last(ta, tb, step, n.flag)
     conds.push("(__int128)" + ta + w2 + " + ({lo[key]}) >= 0 && " + last + w2 + " + ({hi[key]}) < (__int128)" + lists[key])
   var empty = ta + " >= " + tb
   if n.flag: empty = ta + " > " + tb
@@ -5836,11 +5836,21 @@ fn vaffine_walk(g: G, n: Node, s: VScan, e: Node, ta: Str, last: Str, var conds:
         plan.ids[e.id] = "*"
   for k in e.kids: vaffine_walk(g, n, s, k, ta, last, &conds, &plan)
 
+# The last value a stepped counter reaches (a..b by step, a..=b by step), as a 128-bit C value, for
+# checks made only when the loop runs at least once (a < b, a <= b for a..=b) and step > 0 (checked
+# before the loop). Then b - a (- 1) fits in 64 unsigned bits and the quotient times the step doesn't
+# pass it, so the division is a 64-bit one, written as the pass count's in the loop's header (which the
+# C compiler shares), not a 128-bit __modti3 call a loop (nsieve: one for every prime).
+fn step_last(ta: Str, tb: Str, step: Str, flag: Bool) -> Str:
+  var d = "((uint64_t)" + tb + " - (uint64_t)" + ta + " - 1)"
+  if flag: d = "((uint64_t)" + tb + " - (uint64_t)" + ta + ")"
+  return "((__int128)" + ta + " + (__int128)(" + d + " / (uint64_t)" + step + " * (uint64_t)" + step + "))"
+
 fn vaffine(g: G, n: Node, ta: Str, tb: Str, step: Str, s: VScan, var plan: VPlan):
   if n.name in s.decl: return
   var last = "((__int128)" + tb + " - 1)"
   if n.flag: last = "(__int128)" + tb
-  if step != "1": last = "((__int128)" + ta + " + (" + last + " - " + ta + ") / " + step + " * " + step + ")"
+  if step != "1": last = step_last(ta, tb, step, n.flag)
   var conds: [Str] = []
   vaffine_walk(g, n, s, n.kids[n.kids.len - 1], "(__int128)" + ta, last, &conds, &plan)
   if conds.len == 0: return
