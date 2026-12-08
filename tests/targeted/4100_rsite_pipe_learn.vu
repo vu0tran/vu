@@ -1,0 +1,20 @@
+# attack: a pipeline's site learns that its few cheap passes never pay and stops trying, then gets 300 slow passes, then few again: every result in order
+# expect: output 785828405
+fn h(i: Int, w: Int) -> Int:
+  var x = i
+  for k in 0..w: x = (x * 31 + k) % 1000003
+  return x
+
+fn run(lo: Int, hi: Int, w: Int) -> Int:
+  var g = 7
+  for i in lo..hi: g = (g * 5 + h(i, w)) % 1000003
+  return g
+
+fn main():
+  var t = 0
+  for r in 0..3000: t = (t * 7 + run(r, r + 2 + r % 5, 1)) % 1000000007
+  t = (t * 7 + run(0, 300, 20000)) % 1000000007
+  for r in 0..3000: t = (t * 7 + run(r, r + r % 9, 2)) % 1000000007
+  t = (t * 7 + run(5, 2005, 3000)) % 1000000007
+  for r in 0..100: t = (t * 7 + run(r, r + 64, 1)) % 1000000007
+  print("{t}")

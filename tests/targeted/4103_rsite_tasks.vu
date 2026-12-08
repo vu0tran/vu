@@ -1,0 +1,35 @@
+# attack: one pipeline site and one sum site used by eight tasks at once (each with its own mix of few cheap passes and many slow ones) and from a par loop's passes: the sites' shared hints change only whether the chunks are tried, never a result
+# expect: output 784860936 777125354
+fn h(i: Int, w: Int) -> Int:
+  var x = i
+  for k in 0..w: x = (x * 31 + k) % 1000003
+  return x
+
+fn run(lo: Int, hi: Int, w: Int) -> Int:
+  var g = 7
+  for i in lo..hi: g = (g * 5 + h(i, w)) % 1000003
+  return g
+
+fn total(lo: Int, hi: Int, w: Int) -> Int:
+  var s = 0
+  for i in lo..hi: s += h(i, w)
+  return s
+
+fn work(own out: Chan[Int], k: Int):
+  var t = k
+  for r in 0..1500:
+    t = (t * 7 + run(r, r + (r + k) % 6, 1) + total(r, r + r % 4, 2)) % 1000000007
+    if r % 500 == 250: t = (t * 7 + run(k, k + 200, 4000) + total(k, k + 300, 2000)) % 1000000007
+  out.send(t)
+
+fn main():
+  let c: Chan[Int] = chan(8)
+  for k in 0..8: spawn work(c, k)
+  var s = 0
+  for k in 0..8: s = (s + (c.recv() else -1)) % 1000000007
+  var ys = [0] * 400
+  par for i in 0..ys.len:
+    ys[i] = run(i, i + i % 50, 30) + total(i, i + 3, 5)
+  var u = 0
+  for v in ys: u = (u * 3 + v) % 1000000007
+  print("{s} {u}")

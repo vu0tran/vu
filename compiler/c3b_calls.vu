@@ -1715,7 +1715,8 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   if n == "parred__nch":
     let a = value(&g, e.kids[1].kids[0], "Int")
     let b = value(&g, e.kids[2].kids[0], "Int")
-    return CT("vu_red_nch(" + a.code + ", " + b.code + ")", "Int")
+    # (each site keeps how its last tries went: rt/runtime.c, vu_red_nch_s)
+    return CT("({{ static vu_rsite vu_rs_; vu_red_nch_s(&vu_rs_, " + a.code + ", " + b.code + "); }})", "Int")
   if n == "parred__lo":
     var cs: [Str] = []
     for i in 1..5: cs.push(value(&g, e.kids[i].kids[0], "Int").code)

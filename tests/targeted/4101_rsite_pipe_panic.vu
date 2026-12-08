@@ -1,0 +1,21 @@
+# attack: a pipeline whose site has stopped trying (thousands of cheap calls) panics on a later call's pass 450 of 600: the prints before it, then that pass's panic
+# expect: panic index 45 out of bounds for a list of length 45
+fn h(xs: [Int], i: Int, w: Int) -> Int:
+  var x = xs[i / 10]
+  for k in 0..w: x = (x * 31 + k) % 1000003
+  return x
+
+fn run(xs: [Int], lo: Int, hi: Int, w: Int) -> Int:
+  var g = 7
+  for i in lo..hi: g = (g * 5 + h(xs, i, w)) % 1000003
+  return g
+
+fn main():
+  let xs = [3] * 45
+  var t = 0
+  for r in 0..4000: t = (t * 7 + run(xs, r % 400, r % 400 + 3, 1)) % 1000000007
+  print("cheap {t}")
+  t = (t * 7 + run(xs, 0, 440, 5000)) % 1000000007
+  print("slow {t}")
+  t = (t * 7 + run(xs, 0, 600, 5000)) % 1000000007
+  print("never {t}")

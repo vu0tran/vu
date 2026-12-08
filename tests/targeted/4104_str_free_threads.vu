@@ -1,0 +1,52 @@
+# attack: short strings of every size class made on task threads and dropped on main (as struct fields, one at a time, and as lists), past a thread's free-list limit, then made again on main from the batches handed over, and the same the other way: every byte as written
+# expect: output 643283980 353494242
+type Rec:
+  a: Str
+  b: Str
+  n: Int
+
+fn word(i: Int) -> Str:
+  let sizes = [3, 15, 16, 17, 31, 33, 64, 65, 120, 129, 200, 256, 257]
+  let n = sizes[i % sizes.len]
+  var s = ""
+  for j in 0..n: s += "abcdefghij"[(i + j) % 10..(i + j) % 10 + 1]
+  return s
+
+fn make(own out: Chan[[Rec]], k: Int):
+  var rs: [Rec] = []
+  for i in 0..6000: rs.push(Rec(word(i + k), word(i * 3 + k), i))
+  out.send(rs)
+
+fn eat(own inp: Chan[[Str]], own out: Chan[Int]):
+  var t = 0
+  while true:
+    let ws = inp.recv() else break
+    for w in ws: t = (t * 31 + w.len + w.count("e")) % 1000000007
+  out.send(t)
+
+fn main():
+  let c: Chan[[Rec]] = chan(4)
+  for k in 0..4: spawn make(c, k)
+  var t = 0
+  for k in 0..4:
+    var rs = c.recv() else []
+    var h = 0
+    for i in 0..rs.len:
+      h = (h * 31 + rs[i].a.count("a") * 7 + rs[i].b.count("j") + rs[i].b.len + rs[i].n) % 1000000007
+      rs[i].a = ""
+    let keep = rs[17].b + "!"
+    h = (h * 31 + keep.len) % 1000000007
+    t = (t + h) % 1000000007   # (the tasks' lists come in any order)
+  var made: [Str] = []
+  for i in 0..20000: made.push(word(i * 7))
+  for w in made: t = (t * 31 + w.len + w.count("c")) % 1000000007
+  let ic: Chan[[Str]] = chan(2)
+  let oc: Chan[Int] = chan(1)
+  spawn eat(ic, oc)
+  for r in 0..5:
+    var ws: [Str] = []
+    for i in 0..5000: ws.push(word(i + r))
+    ic.send(ws)
+  ic.close()
+  let e = oc.recv() else -1
+  print("{t} {e}")
