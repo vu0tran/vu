@@ -10864,3 +10864,73 @@ into a frozen shared table, were judged too large for the gain (every id column 
 are per worker, read everywhere; at most 0.45 G): not built. Same output at -j 1, 3 and 10 with every
 issue shown on x/tools, x/net, x/text, x/crypto, x/sys, an older x/tools, tools/variants and tools/synth.
 No language change this round, so no new targeted tests.
+
+## Faster: building big programs, Str moves at a field's last use (branch vu-self11)
+
+The goal was fewer instructions for the compiler on itself and on big programs, and for the programs it
+builds, with nothing changed in what they do. Profiled with xctrace on `-g` builds of the compiler.
+
+**Building (emitting C) was quadratic in a few places**, none of them in checking:
+- **Write paths** (`wp_prepare`, c5_build.vu: which parts of a `var` argument each function may write)
+  walked every function's body again in every round of its fixed point, and kept each path list
+  unsorted, pruning every path against every other. Now each function is walked once into
+  per-parameter lists of static paths and of calls that pass a parameter on (`WpCall`), a round
+  redoes only the functions whose callees' answers changed (stamps), and `wp_norm` sorts a list and
+  prunes each path against the last one kept (more than 256 paths: the whole parameter, as before).
+  The 40-round bail-out is kept.
+- `c_refs`/`par_roots` take the name patterns once instead of building them per call, and skip
+  prefixes no name has.
+- `memo_c_effect` (whether a function's C does something a memo can't repeat) searched the C text
+  once per runtime prefix (about 20 finds over each function); now one pass over the `vu_`
+  occurrences, choosing by the character after it.
+- `t_nest`/`acc_shape` (tiling) and `parpipe_wrap` reject a loop before copying its nodes, and
+  list-literal ranges are read without a copy (`ef_init`).
+
+The C emitted is identical, byte for byte, for every targeted test and example and for vuc.vu,
+golint, vlint, vtsc and vjq, with memo on and off (checked before each commit).
+
+**Str moves where a copy was made** (c2_types.vu, c4_stmt.vu):
+- A Str field read at its struct's last use (`return p.name`, or passed to an `own` parameter) is moved out
+  (`VU_MV`) instead of copied, when the struct is a plain local not used again, not frozen and not
+  under a soft view of that field (`fld_last_use`, `soft_under`).
+- A Str local of an outer block used for the last time in a branch that returns (`if c: return
+  s + x`) is moved there: the branch runs once and leaves the function, so nothing after it reads the
+  local (`outer_last`; the block's Rest knows its first return, `block_ret`, and whether the current
+  statement is a loop).
+
+Tried and dropped: counting names per field path (to move more fields) cost more checking time than
+it saved; expanding last-use answers to every outer local, not only before a return, the same; one
+scan of a par loop's C into a set of identifiers instead of a `has_word` search per variable (+0.33%
+building golint: the loops' text is short and the set costs more than the searches).
+
+**Measured** (instructions retired, M1 Max shared with other sessions, medians of 5 alternated runs;
+both compilers built by build.sh; `VU_MEMO=off CC=true`, emitting C with `--emit-c`):
+
+| | main | vu-self11 |
+|---|---|---|
+| `vuc check vuc.vu` | 1.759 G | 1.753 G (-0.3%) |
+| build vuc.vu | 16.87 G | 4.98 G (-70.5%) |
+| `check golint/main.vu` | 2.370 G | 2.356 G (-0.6%) |
+| build golint | 13.49 G | 7.15 G (-47.0%) |
+| `check ts/vlint.vu` | 7.334 G | 7.305 G (-0.4%) |
+| build vlint | 39.18 G | 18.72 G (-52.2%) |
+| build vtsc | 62.48 G | 24.35 G (-61.0%) |
+
+The programs built by it: the moves changed a few dozen lines of C in vtsc, vlint, vgolint and the
+compiler, 2 in vjq, and none in examples/. Same output and within noise: vgolint -j 1 on x/tools
+9.866 → 9.874 G (+0.09%, md5 dbb0d775 every run), vtsc on vtests/narrowing 0.698 → 0.696 G, vlint
+`--threads=1 ts golint` 1.683 → 1.680 G, vjq `[..|numbers]|add` on an 18 MB document 3.469 → 3.470 G.
+
+**Attack rounds.**
+1. 3400 (field moves: a view of the field and a copy-let taken before the move, a field of a field,
+   the struct used again later, the same field twice in one statement, a struct made in each pass of
+   a loop and one declared outside it, a closure borrowing the struct, the field moved into a map as
+   key and value, an enum holding the struct, a struct in a list) and 3401 (branch returns: own
+   parameters, the condition naming the local, an elif after, a loop between the declaration and the
+   branch, a match arm, nested ifs, a fail after the move, the local in the return expression itself,
+   a struct field, a break in the branch's loop): outputs computed in Python and the same with the main
+   compiler, ASan/UBSan/LSan clean with try.sh. Found nothing.
+2. The emitted C compared between the old and new compilers for every targeted test and example
+   after each write-path and building change: no differences.
+
+The whole targeted suite (tests/run_targeted.sh): 1723 passed, 0 failed. The gate wasn't run on this branch.
