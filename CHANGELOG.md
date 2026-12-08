@@ -10864,3 +10864,74 @@ into a frozen shared table, were judged too large for the gain (every id column 
 are per worker, read everywhere; at most 0.45 G): not built. Same output at -j 1, 3 and 10 with every
 issue shown on x/tools, x/net, x/text, x/crypto, x/sys, an older x/tools, tools/variants and tools/synth.
 No language change this round, so no new targeted tests.
+
+## Faster: substring search in vectors, constant text folded, pure constant calls kept once (branch vu-tools11)
+
+Profiled vjq and vlint fresh (xctrace Time Profiler on `-Wl,-no_deduplicate` builds). All changes are
+general (runtime and codegen); no program's Vu source changed.
+
+**What changed.**
+- `s.find`/`in`/`replace`/`split` on text (`vu_memmem`, rt/runtime.c): the rarest-byte `memchr` stage
+  now hands over, once it has seen too many false candidates (`4 + offset/64`), to a new vector stage
+  (`vu_memmem3`) that tests the first byte, the rarest byte and the last byte of the needle 16 or 32
+  places at a time (new `vu_b16_none`), checks the few survivors with `vu_mem_eq` (two overlapping 8- or
+  4-byte loads a side for needles of 4-16 bytes, else `memcmp`), and falls back to libc `memmem` only
+  when that also misses too often. Needles over 32 bytes go straight to it. Candidates of the first
+  stage are compared the same way.
+- `s.count(c)` of one byte (`vu_count_byte`): counted in byte lanes, summed every 255 blocks (new
+  `vu_b16_sum`; SSE2 `psadbw`, NEON `vaddlvq_u8`, a portable fallback).
+- `"lit" + CONST + "lit"` where every part is literal text or a text const is folded into one literal
+  at compile time (`str_op`, c3_expr.vu) instead of being built on every evaluation (vjq built
+  `" " + NATIVES + " "` per lookup).
+- Pure calls with constant arguments computed once (`once_prepare`/`once_call`, c3b_calls.vu): in an
+  optimized build, a call to a plain function that the purity analysis passes (or whose only effect is
+  that it may stop the program), returns Str/Int/Float/Bool/Byte or a list of those, does real work (a
+  loop, a call, or a costly Str method), and gets only literals or text consts as arguments, keeps its
+  first result in a per-call-site static (claimed with a CAS, published with release/acquire, so tasks
+  are safe) and later evaluations copy it. A result over 1 MB (or a [Str] over 4096 items) isn't kept.
+  Not used in tried loops (their copy returns what it has when it fails) nor where the result is lent.
+  A call that panics stores nothing, so it panics again the same way. In vjq this caught
+  `bison.ints(TABLE)` per parse, `nat.lookup` with literal names and `names()`.
+
+**Measured** (M1 Max shared with another session; instructions retired, medians of 7 alternated runs,
+output md5 identical for every workload; base = origin/main 1b93b89b):
+
+| workload | before | after |
+|---|---|---|
+| vjq `--run-tests jq.test` | 1.809 G | 0.951 G (-47.4%) |
+| vjq `-c .` (31 MB) / `[..\|numbers]\|add` | 2.124 G / 2.690 G | 2.120 G / 2.688 G (-0.2% / -0.1%) |
+| vjq other filters on records.json (5) | | -0.1 to -0.3% |
+| vlint plain, --threads=1 / default | 2.107 G / 2.163 G | 2.103 G / 2.161 G (-0.2% / -0.1%) |
+| vlint --type-aware, 1 CPU / default | 4.448 G / 4.657 G | 4.446 G / 4.633 G (-0.1% / -0.5%) |
+| vgolint -j 1 (x/tools) | 9.865 G | 9.854 G (-0.1%) |
+| vuc check vuc.vu | 1.931 G | 1.933 G (+0.1%, spread 1-2%) |
+| examples/ (8) | | -0.2 to +0.5% (json +0.5% with a 3.2% spread: noise) |
+
+The vjq-tests gain step by step: memmem's vector stage -13.4%, folding constant text -10.8%, memmem
+tuning -3.8%, byte counting -10.8%, once-calls -19.6%, the two-load candidate compare -1.6%. Also same
+output on jq's man, onig, base64 and optional tests and vjq's cli_test.py (130/130).
+
+**vlint.** Nothing here moves it, and no generic hotspot was found: its counted instructions are
+dominated by kernel work (process spawns, temporary files, opens in its own glue), and its Vu code's
+self time is spread thin over many rules. Note that `/usr/bin/time -l` doesn't count child processes:
+the `--type-aware` workers (`vlint --vtsc-worker`) are not in the vlint numbers above.
+
+**Tried and not kept** (microbenchmarks): unrolling the vector stage to 64 bytes (slower), choosing the
+three filter positions by byte rank (slower), going straight to the vector stage without `memchr` first
+(slower on needles with a rare byte).
+
+**Attack rounds.**
+1. 3500-3501: searches over every stage boundary (needles of 1-40 bytes, candidates at the very start
+   and end, overlapping matches, the fallbacks to libc), counts across 255-block sums, folded
+   constants mixed with variables and interpolation. Found nothing.
+2. 3502-3503: once-calls from several tasks at once (TSan: no reports), Str and list results changed
+   by the caller after the copy (the kept value must not change), a call that panics on its first
+   evaluation (panics again, same message). Found nothing in the tests; review found two gaps: a
+   once-call inside a tried loop could keep the partial result that loop's copy returns on failure,
+   and a lent result (`__v`/`__vl` copies) would have been handed out as owned. Both now skip the cache.
+3. The full targeted suite: 1725 passed, 0 failed (before the round-2 guard; 3500-3503 and the
+   once-call tests rerun after it).
+
+**Risks.** Once-calls trust the purity analysis: a function it wrongly calls pure would now run once.
+Kept values live until the process exits (at most about 1 MB each, one per call site). Checked on
+macOS arm64 only; the SSE2 and portable paths of `vu_b16_none`/`vu_b16_sum` were not run.
