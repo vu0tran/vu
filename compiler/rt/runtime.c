@@ -1970,6 +1970,13 @@ static VU_AINL void vu_copy_small(uint8_t *d, const uint8_t *p, int64_t len) {
     }
     memcpy(d, p, n);
 }
+/* n bytes from p to d where they may overlap (memmove): vu_copy_small's loads all come before its
+   stores, so up to 16 bytes it is a memmove too. (copy_fused's loops, for i in a..b: out.push(src[i]),
+   mostly copy a few bytes: vjq's number and string literals.) */
+static VU_AINL void vu_move_small(void *d, const void *p, size_t n) {
+    if (n <= 16) vu_copy_small((uint8_t *)d, (const uint8_t *)p, (int64_t)n);
+    else memmove(d, p, n);
+}
 /* vu_copy_small up to 32 bytes (17 to 32: the first and the last 16, overlapping), for the few places
    that copy whole lines or keys: joining, a stack-built string copied out. (Not in vu_copy_small
    itself: the bigger body inlined at every append cost lru and calc 2%.) */
@@ -5481,7 +5488,7 @@ static vu_str vu_akey(void **chunks, uint8_t **ap, int64_t *aleft, int64_t *ause
         *aleft = sz;
     }
     vu_str r = {*ap, n, -1};
-    memcpy(*ap, k->data, (size_t)n);
+    vu_copy_mid(*ap, k->data, n);   /* (most keys are short: vgolint, 1.1 million keys of 8 bytes on average) */
     *ap += n; *aleft -= n; *aused += n;
     return r;
 }

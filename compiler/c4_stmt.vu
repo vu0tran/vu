@@ -8962,7 +8962,7 @@ fn cf_push(var g: G, n: Node, st: Node) -> Bool:
   # (room as the pushes would make it: at least doubling when it grows, so a copy loop run again and
   # again onto the same list (a few elements each time) doesn't copy the whole list each time)
   emit(&g, "if (vu_cn > (" + rp.code + ").cap - (" + rp.code + ").len) vu_reserve_" + mg(g, rt_) + "(&" + rp.code + ", vu_cn > (" + rp.code + ").cap ? vu_cn : (" + rp.code + ").cap, {n.line});")
-  emit(&g, "if (vu_cn) memmove((" + rp.code + ").data + (" + rp.code + ").len, (" + mp.code + ").data + " + av + ", (size_t)vu_cn * sizeof(*(" + mp.code + ").data));")
+  emit(&g, "if (vu_cn) vu_move_small((" + rp.code + ").data + (" + rp.code + ").len, (" + mp.code + ").data + " + av + ", (size_t)vu_cn * sizeof(*(" + mp.code + ").data));")
   emit(&g, "(" + rp.code + ").len += vu_cn;")
   close(&g)
   open(&g, "else {{")
