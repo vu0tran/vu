@@ -11272,3 +11272,6 @@ line would have saved only about 3% of the lines; in debug parts, `-g` is 28% of
    (ASan/UBSan/LSan, C audit). Found nothing.
 3. The split parts compared with the previous compiler's with `VU_SPLIT=always` for all 1,737
    targeted tests, and for the big programs release and debug: identical.
+
+The whole targeted suite (tests/run_targeted.sh): 1,742 passed, 0 failed. tests/run_crypto.sh: 602
+passed. The gate wasn't run on this branch.
