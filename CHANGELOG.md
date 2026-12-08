@@ -11524,3 +11524,185 @@ work (`VU_PARMAP=off`), but they are what makes its loops parallel.
 
 The whole targeted suite (tests/run_targeted.sh): 1,746 passed, 0 failed. The gate wasn't run on
 this branch.
+
+## Round 13A: allocation cost (branch vu-r13a)
+
+The goal was to find what share of real programs' work goes to allocating, freeing, drops, Str
+copies and similar bookkeeping, then cut the biggest part automatically, keeping output and
+behavior the same.
+
+**Where the time goes.** Below are the self samples (xctrace Time Profiler, release builds, several
+runs each) for each workload. "Runtime alloc/free" means the runtime's own free lists and carving
+(`vu_salloc`, `vu_sfree_`, `vu_lalloc*`, `vu_lfree_in`, `vu_lgrow`). "C malloc/free" means libmalloc.
+"Drops" means the `drop_*` functions, with their inclusive share in parentheses.
+
+| workload | C malloc/free | runtime alloc/free | drops | Str copy | memmove |
+|---|---|---|---|---|---|
+| vgolint -j 1 (x/tools) | 3.1% | 4.3% | 1.2% (1.7%) | 2.0% | 6.2% |
+| vuc check vuc.vu | 2.7% | 8.5% | 5.8% (8.8%) | 5.2% | 6.3% |
+| vuc build vuc.vu --emit-c | 2.1% | 7.2% | 5.6% (6.4%) | 4.1% | 9.0% |
+| vtsc | 2.5% | 2.9% | 1.6% (2.5%) | 0.7% | 1.8% |
+| vlint (1 thread) | 3.4% | 2.1% | 1.5% | 0.8% | 2.8% |
+| vjq --run-tests | 1.5% | 5.7% | 1.1% | 2.3% | 3.8% |
+
+About half of vgolint's memmove is list growth (realloc and copy on grow). The kernel takes 8.4% of
+vgolint, 6.4% of vtsc and 47.5% of vlint, which reads many small files. Other workloads:
+
+- `vjq -c .` allocates almost nothing (5.7% memmove).
+- The json example spends 4.3% in the runtime allocator.
+- binarytrees already uses regions.
+
+Allocator calls in vgolint -j 1 (counted with an instrumented runtime):
+
+| call | count |
+|---|---|
+| `vu_salloc` | 3.16 M |
+| `vu_sfree_` | 2.66 M |
+| `vu_lalloc` (out of line) | 3.45 M |
+| malloc above 1 KB | 113 K |
+| `vu_lgrow` (small) | 1.71 M |
+| `vu_lgrow` (realloc, mostly 4-16 KB) | 86 K |
+| `vu_str_dup` | 2.32 M |
+| `vu_str_grow` | 0.55 M |
+
+At the measured cycles per call, the allocator itself costs about 5-6% of vgolint's 9.8 G
+instructions. No single path dominates, so faster free lists would gain little.
+
+The compiler has the biggest share. `vuc check` makes:
+
+- 1.89 M `vu_str_dup` calls, 1.57 M of them for 16 bytes or less: token text, `n.name = t.v`, node
+  copies, and the code strings `gen` and `coerce` build.
+- About 2.7 M `vu_salloc` and 2.7 M `vu_sfree_` calls.
+
+One cost is easy to remove. When the work is done, `compile_source` frees the whole AST, the
+checker's maps and the generated code one by one. Skipping those frees with a C patch saved 2.4%.
+`main` already skips its last frees in release builds (`VU_EXIT_DROP`), but `compile_source` is a
+function called from `main`, so its frees ran.
+
+**Change 1: functions that run once, at the end of the process, skip their last frees, as `main`
+does.** `onecall_prepare` (c5_build.vu) finds the functions that run at most once per process and
+only at its end. To qualify, a function must:
+
+- be plain (not generic, not extern, not a method or operator);
+- be referenced exactly once in the program (no function values, no `x.f()` calls under the same
+  name);
+- be reached from `main` only through straight-line code: no loop, comprehension, lambda, spawn,
+  select, or parallel `if` may lie between them;
+- be followed by only light work up to the end of the process (`oc_stmt`, `oc_light_but`). Light
+  work means built-ins, lets, prints, and a `return` or `exit` with nothing heavy in it. It excludes
+  loops, closures, tasks, and calls of the program's own functions or methods. A branch that ends
+  in `exit` or `return` counts as light even when heavy code follows the `if`. The rule applies
+  transitively: a once function's own once callee must be followed only by light work in that
+  function. And the statement holding the call must not call another candidate.
+
+Such a function's drops at its end and at its `return`s are wrapped in `VU_EXIT_DROP`, just like
+`main`'s. Release builds therefore leave those values to process exit. Sanitizer and `--malloc`
+builds keep the frees, so LSan still sees every leak. Lambdas generated inside such a function don't
+inherit the flag.
+
+Because of the tail rule, a `setup()` called once before a server loop or a long computation never
+qualifies, so its data can't stay for the life of the process. (The first version of this change
+didn't have the rule; the coordinator asked for it.)
+
+The rule rules out vuc's `compile_source` in `vu build`, which runs the C compiler afterwards. For
+`vu check`, the compiler's own source now ends the process at the end of `compile_source` (`fin`):
+it writes the report and exits there, before the syntax tree and tables are freed. That moved the
+check path's existing `exit(0)` from `main` into `compile_source`.
+
+**Change 2: Str fields move at their last use.** `let e = r.err`, `x.f = r.name` and passing
+`r.name` to an `own` parameter used to copy the Str. Now the field is moved (`VU_MV`) when all of
+these hold:
+
+- it is the struct local's last use;
+- it is not in a loop the local lives outside of;
+- the struct isn't borrowed or frozen.
+
+A statement that names the struct several times still moves, if each mention is a different field
+path that isn't a prefix of another (`fp_ok`, c4_stmt.vu). An example is `f(r.a, r.b)`. A field
+mentioned twice is copied, and so is a field whose struct is used whole in the same statement.
+Closures and spawns in the statement turn the move off.
+
+**Measured.** Instructions retired, median of 5 alternated runs, release builds, on an M1 Max shared
+with another agent. Output md5 was identical for every workload and every run.
+
+| workload | before | after | |
+|---|---|---|---|
+| vuc check vuc.vu | 1.9471 G | 1.8771 G | -3.59% |
+| vuc build vuc.vu --emit-c | 2.3369 G | 2.3083 G | -1.22% |
+| vtsc | 3.9005 G | 3.8904 G | -0.26% |
+| vlint --type-aware | 4.3665 G | 4.3601 G | -0.15% |
+
+Every other workload moved by 0.04% or less: vgolint (-0.02%), vlint, all four vjq runs,
+binarytrees, nbody, fannkuch, nsieve, mandelbrot, spectralnorm, render and json. vlint (+0.25%) and
+json (+0.12%) came out above that in the 5-run series, but came in at -0.02% and +0.06% when
+measured again with 7 runs. vlint's C differs only in field moves and in `VU_EXIT_DROP`s at the end
+of one function.
+
+vuc emit gains less than it did with the first version of change 1 (-2.89%): `compile_source`'s
+data is now freed before the C compiler runs. Peak RSS didn't change, within run-to-run noise (vuc
+emit 654 MB in both).
+
+**Tried and dropped:**
+
+- Inlining `drop_Str`'s fast path at every call site: no instruction saving, and a 28% bigger binary.
+- A branch-aware version of change 1 that would also cover `load_program`. It was worth about 0.7%,
+  but it needs a path analysis.
+- Free lists above 1 KB: too few calls to matter.
+- Short-string optimization: measured worth up to the 5% Str-copy share, but it changes the layout
+  of every Str. It is not a change for this round.
+
+**Attack rounds.**
+
+1. tests/targeted/3850_onecall_drops covers once functions in a chain, early returns, nested once
+   calls, and a once function returning a Str. It also covers functions that must not qualify:
+   called in a loop, called twice, recursive, used through a closure, used as a value, called in a
+   comprehension or condition, called from a loop's function, and a function sharing its name with
+   a method called as `x.f()`.
+
+   I also added a run_cli check that builds the test with `--emit-c` and lists the functions whose
+   C contains `VU_EXIT_DROP`. It must be exactly the once functions and `vu_main`.
+
+   With the tail rule, the test gained these cases:
+   - a `setup()` followed by a loop in main: not marked;
+   - a once function followed by a call of another function: not marked;
+   - a once function inside a branch that ends in `exit(0)`, with a heavy loop after the `if`: marked;
+   - its own callee, followed by a loop: not marked;
+   - its last callee, in its `return`: marked.
+
+   The earlier phase functions, which are followed by other calls in main, are no longer marked.
+   The expected list is now `fn_last_inner fn_last_phase vu_main`.
+
+   Findings: the check's first version wrongly listed `fn_rec_depth`, because it counted the
+   runtime's `#define` lines as part of the last function. That was a bug in my check, not in the
+   compiler.
+
+2. tests/targeted/3851_field_moves covers moves in a branch, after a loop, into `own` parameters,
+   through a method call, with several fields in one call, and on a failing call. It also covers
+   cases that must copy: inside a loop, a struct frozen by a view, captured by a closure, the same
+   field twice, and the struct used whole in the same statement. The C was read for each case.
+
+   Findings: passing a Str field to an `own` parameter still copied it. The argument code took the
+   `vu_str_copy` path before the move check. Fixed in c3b_calls.vu.
+
+3. Both tests pass try.sh (ASan, UBSan, LSan, and the C audit). `tests/run_quick.sh` passed for:
+   - exit_drop, drop, region, onecall, throw, main_, fail_, early_ret: 52 programs;
+   - move, view, lend, soft, field, own_, borrow, str_, last_use, frozen: 310 programs.
+
+   This round found nothing.
+
+4. After the tail rule:
+   - `tests/run_quick.sh` passed 57 programs for exit_drop, drop, region, onecall, throw, main_,
+     fail_, early_ret, check, 3850 and 3851;
+   - run_cli passed 73, and failed only on `build --static`, which also fails on macOS without this
+     change;
+   - run_tools.py (vu test, vu lsp) passed 31;
+   - `vu check` still exits 0 on a good program and 1 with the error on a bad one;
+   - tests/run_memory.sh passed 9 with 0 failures.
+
+The whole targeted suite (tests/run_targeted.sh) passed 1,748 programs with 0 failures, and
+tests/run_memory.sh passed 9 with 0 failures, both before the tail rule. The gate wasn't run on this
+branch.
+
+Risk: a marked function's last locals stay allocated until process exit, the same as `main`'s. The
+tail rule means only light work can run in that time. That work is built-in calls, which can still
+allocate: a large `fs.read` after the call would add to peak memory.
