@@ -908,11 +908,18 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       elif not p.ok: err(g, a.line, "'&' needs a variable, field, or list element")
       # (only what the function may change under the place: a view of the rest keeps pointing there)
       let wk = afn + "#{j}"
-      if afn != "" and wk in g.wp:
-        g.wsub = copy_strs(g.wp[wk])
+      # (the paths moved into g.wsub for write_check and back, not copied)
+      var wl: [Str] = []
+      let wsub = afn != "" and wk in g.wp
+      if wsub:
+        swap(&wl, &g.wp[wk])
+        swap(&wl, &g.wsub)
         g.wsub_on = true
       write_check(&g, p, a.line, false)
       g.wsub_on = false
+      if wsub:
+        swap(&wl, &g.wsub)
+        swap(&wl, &g.wp[wk])
       if p.n32 != "": err(g, a.line, n32_ref_msg(p.n32, pdesc(pn) + " is 'var'"))
       if p.ty != pt: err(g, a.line, "expected " + tn(pt) + ", found " + tn(p.ty))
       root_v.push(p.root)

@@ -714,6 +714,26 @@ fn op_text(s: Str, a: Int, n: Int) -> Str:
     if c == '?' and d == '.': return "?."
   return ""
 
+const TK_RAW = 1
+const TK_NAME = 2
+const TK_KW = 3
+const TK_INT = 4
+const TK_FLOAT = 5
+const TK_STR = 6
+const TK_CHAR = 7
+const TK_OP = 8
+
+# a token kind's name (Tok.k)
+fn tok_kind(kc: Int) -> Str:
+  match kc:
+    2: return "name"
+    3: return "kw"
+    4: return "int"
+    5: return "float"
+    6: return "str"
+    7: return "char"
+    _: return "op"
+
 fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
   var toks: [Tok] = []
   var indents = [0]
@@ -747,26 +767,31 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
     var pos = b0
     while pos < line.len:
       let c = line[pos]
-      var kind = ""
+      # (the token's kind as a number while it's made, named when it's pushed: tok_kind)
+      var kc = 0
       var end = pos
-      let str_end = scan_string(line, pos) if c == '"' else 0
-      let raw_e = raw_end(line, pos) if c == 'r' else -1
-      if raw_e == -2: report(ctx, ln, "this raw string isn't closed on its line: end it with \"" + line[pos + 1..find_byte(line, '"', pos)] + " (a raw string has no escapes: it ends at the first \" followed by as many # as follow its r, so r#\"...\"# holds a \"; text over several lines goes in an r\"\"\" string)")
+      if c == ' ' or c == '\t':
+        # (white space and comments make no token)
+        pos += 1
+        while pos < line.len and (line[pos] == ' ' or line[pos] == '\t'): pos += 1
+        continue
+      if c == '#': break
+      var raw_e = -1
+      if c == 'r':
+        raw_e = raw_end(line, pos)
+        if raw_e == -2: report(ctx, ln, "this raw string isn't closed on its line: end it with \"" + line[pos + 1..find_byte(line, '"', pos)] + " (a raw string has no escapes: it ends at the first \" followed by as many # as follow its r, so r#\"...\"# holds a \"; text over several lines goes in an r\"\"\" string)")
       if raw_e > 0:
-        kind = "raw"
+        kc = TK_RAW
         end = raw_e
-      elif c == ' ' or c == '\t':
-        end = pos
-        while end < line.len and (line[end] == ' ' or line[end] == '\t'): end += 1
-        kind = "ws"
-      elif c == '#':
-        end = line.len
-        kind = "comment"
+      elif is_name_start(c):
+        end = pos + 1
+        while end < line.len and is_name_char(line[end]): end += 1
+        kc = TK_NAME
       elif is_digit(c) and toks.len > 0 and toks[toks.len - 1].k == "op" and toks[toks.len - 1].v == "." and pos > 0 and line[pos - 1] == '.':
         # a tuple's element after '.': t.0.1 is t.0 then .1, never t and the Float 0.1
         end = pos
         while end < line.len and is_digit(line[end]): end += 1
-        kind = "int"
+        kc = TK_INT
       elif is_digit(c):
         let d1 = digits_run(line, pos)
         var fend = -1
@@ -778,39 +803,37 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
         else:
           fend = exp_end(line, d1)
         if fend >= 0:
-          kind = "float"
+          kc = TK_FLOAT
           end = fend
         elif c == '0' and pos + 1 < line.len and (line[pos + 1] == 'x' or line[pos + 1] == 'X') and hex_start(line, pos + 2):
           # 0[xX]_*[0-9a-fA-F][0-9a-fA-F_]*
           end = pos + 2
           while end < line.len and (is_hex(line[end]) or line[end] == '_'): end += 1
-          kind = "int"
+          kc = TK_INT
         else:
-          kind = "int"
+          kc = TK_INT
           end = d1
-      elif is_name_start(c):
-        end = pos
-        while end < line.len and is_name_char(line[end]): end += 1
-        kind = "name"
-      elif c == '"' and str_end > 0:
-        kind = "str"
-        end = str_end
       elif c == '"':
-        # (not closed even letting interpolations hold strings: the plain rule reports what's wrong)
-        var j = pos + 1
-        var closed = false
-        while j < line.len:
-          if line[j] == '"':
-            closed = true
-            break
-          if line[j] == '\\':
-            if j + 1 >= line.len: break
-            j += utf8_len(line[j + 1]) + 1
-          else:
-            j += 1
-        if closed:
-          kind = "str"
-          end = j + 1
+        let str_end = scan_string(line, pos)
+        if str_end > 0:
+          kc = TK_STR
+          end = str_end
+        else:
+          # (not closed even letting interpolations hold strings: the plain rule reports what's wrong)
+          var j = pos + 1
+          var closed = false
+          while j < line.len:
+            if line[j] == '"':
+              closed = true
+              break
+            if line[j] == '\\':
+              if j + 1 >= line.len: break
+              j += utf8_len(line[j + 1]) + 1
+            else:
+              j += 1
+          if closed:
+            kc = TK_STR
+            end = j + 1
       elif c == '\'':
         # '(?:[^'\\]|\\.)' over characters (a multi-byte character counts as one)
         var j = pos + 1
@@ -821,43 +844,39 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
         else:
           j = -1
         if j > 0 and j < line.len and line[j] == '\'':
-          kind = "char"
+          kc = TK_CHAR
           end = j + 1
-      if kind == "":
+      var text = ""
+      if kc == 0:
         let n = op_len(line, pos)
         if n > 0:
           end = pos + n
-          kind = "op"
-      if kind == "":
+          kc = TK_OP
+          text = op_text(line, pos, n)
+      if kc == 0:
         report(ctx, ln, "unexpected character " + char_desc(line[pos..min(pos + utf8_len(c), line.len)]))
-      if kind == "ws" or kind == "comment":
-        pos = end
-        continue
-      var text = ""
-      if kind == "op": text = op_text(line, pos, end - pos)
-      elif kind == "name":
+      if kc == TK_NAME:
         text = kw_text(line, pos, end - pos)
-        if text != "": kind = "kw"
+        if text != "": kc = TK_KW
       if text == "": text = line[pos..end]
       pos = end
-      if kind == "raw":
+      if kc == TK_RAW:
         # (the ordinary literal of the same text: raw_plain)
         var h = 1
         while text[h] == '#': h += 1
         text = "\"" + raw_plain(text[h + 1..text.len - h]) + "\""
-        kind = "str"
-      if kind == "name" and has_dunder(text): report(ctx, ln, "'" + text + "': names can't contain '__' (Vu uses it to name things from modules)")
-      # par is a keyword only before for (par for i in ...): elsewhere it's a name like any other
-      if kind == "kw" and text == "for" and toks.len > 0 and toks[toks.len - 1].k == "name" and toks[toks.len - 1].v == "par" and toks[toks.len - 1].line == ln:
-        toks[toks.len - 1].k = "kw"
-      # and so is unordered (unordered for i in ...)
-      if kind == "kw" and text == "for" and toks.len > 0 and toks[toks.len - 1].k == "name" and toks[toks.len - 1].v == "unordered" and toks[toks.len - 1].line == ln:
-        toks[toks.len - 1].k = "kw"
-      if kind == "op" and (text == "(" or text == "[" or text == "{{"):
-        depth += 1
-      elif kind == "op" and (text == ")" or text == "]" or text == "}}"):
-        depth = max(0, depth - 1)
-      toks.push(Tok(kind, text, ln))
+        kc = TK_STR
+      if kc == TK_NAME and has_dunder(text): report(ctx, ln, "'" + text + "': names can't contain '__' (Vu uses it to name things from modules)")
+      if kc == TK_KW and text == "for" and toks.len > 0 and toks[toks.len - 1].k == "name" and toks[toks.len - 1].line == ln:
+        # par is a keyword only before for (par for i in ...): elsewhere it's a name like any other
+        if toks[toks.len - 1].v == "par": toks[toks.len - 1].k = "kw"
+        # and so is unordered (unordered for i in ...)
+        if toks[toks.len - 1].v == "unordered": toks[toks.len - 1].k = "kw"
+      if kc == TK_OP and text.len == 1:
+        let o = text[0]
+        if o == '(' or o == '[' or o == '{': depth += 1
+        elif o == ')' or o == ']' or o == '}': depth = max(0, depth - 1)
+      toks.push(Tok(tok_kind(kc), text, ln))
     if depth == 0 and toks.len > 0:
       let lk = toks[toks.len - 1].k
       if lk != "NL" and lk != "INDENT" and lk != "DEDENT": toks.push(Tok("NL", "", ln))

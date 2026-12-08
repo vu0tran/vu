@@ -26,7 +26,10 @@ fn block(var g: G, b: Node, loop: Bool) -> Bool:
 
 fn count_names(e: Node, want: {Str: Bool}, var counts: {Str: Int}):
   if e.k == "name" and (e.name in want or e.name.startswith("$")): counts[e.name] = counts.get(e.name, 0) + 1
-  for k in e.kids: count_names(k, want, &counts)
+  # (a leaf counted here, without a call of its own: in the same order)
+  for k in e.kids:
+    if k.kids.len > 0: count_names(k, want, &counts)
+    elif k.k == "name" and (k.name in want or k.name.startswith("$")): counts[k.name] = counts.get(k.name, 0) + 1
 
 # The names statement st mentions more than once (counts), each time as a different part of the value
 # that no other mention overlaps (r.a and r.b, not r.a and r.a.b, nor r itself): a Str field moved out at
@@ -35,7 +38,11 @@ fn count_names(e: Node, want: {Str: Bool}, var counts: {Str: Int}):
 fn fp_ok(st: Node, counts: {Str: Int}) -> {Str: Bool}:
   var paths: {Str: [Str]} = {}
   var bad: {Str: Bool} = {}
-  fp_walk(st, counts, &paths, &bad)
+  # (only the names mentioned more than once can be in the answer: the walk follows just those)
+  var multi: {Str: Int} = {}
+  for nm, c in counts:
+    if c > 1: multi[nm] = c
+  fp_walk(st, multi, &paths, &bad)
   var ok: {Str: Bool} = {}
   for nm, ps in paths:
     if nm in bad or counts.get(nm, 0) < 2 or ps.len != counts[nm]: continue
@@ -73,7 +80,12 @@ fn fp_walk(e: Node, counts: {Str: Int}, var paths: {Str: [Str]}, var bad: {Str: 
     if not (e.name in paths): paths[e.name] = []
     paths[e.name].push(e.name + "")
     return
-  for k in e.kids: fp_walk(k, counts, &paths, &bad)
+  # (a leaf matters only as a name: looked at here, without a call of its own)
+  for k in e.kids:
+    if k.kids.len > 0: fp_walk(k, counts, &paths, &bad)
+    elif k.k == "name" and k.name in counts:
+      if not (k.name in paths): paths[k.name] = []
+      paths[k.name].push(k.name + "")
 
 # "r.a.b" for a field chain on a counted name r ("" for anything else)
 fn fp_chain(e: Node, counts: {Str: Int}) -> Str:
@@ -3799,7 +3811,9 @@ fn pf_count(e: Node, w: Int, var out: {Str: Int}):
     return
   var w2 = w
   if e.k == "while" or e.k == "each" or e.k == "for": w2 = 2
-  for x in e.kids: pf_count(x, w2, &out)
+  # (a leaf reads no pair)
+  for x in e.kids:
+    if x.kids.len > 0: pf_count(x, w2, &out)
 
 # The type of chain mc from variable rv: a struct field at each step ("" when it isn't one)
 fn pf_type(g: G, rv: Int, mc: Str) -> Str:

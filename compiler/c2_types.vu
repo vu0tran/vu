@@ -2431,7 +2431,11 @@ fn write_check(var g: G, p: Place, line: Int, whole_ok: Bool):
   let wpath = soft_path(g, v, p.code)
   if g.wsub_on and wpath != "?":
     # (&p passed to a function that changes only these paths under it: wp_prepare)
-    soft_copy_paths(&g, v, wpath, copy_strs(g.wsub))
+    # (the paths lent out of g for the call, not copied)
+    var ws: [Str] = []
+    swap(&ws, &g.wsub)
+    soft_copy_paths(&g, v, wpath, ws)
+    swap(&ws, &g.wsub)
   else: soft_copy_at(&g, v, wpath)
   let name = g.vars[v].name
   if p.ro: err(g, line, "this is part of a Shared value, which can't be changed: tasks on other threads may be reading it at the same time. Build a new value and share that instead")

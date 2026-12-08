@@ -714,6 +714,26 @@ fn op_text(s: Str, a: Int, n: Int) -> Str:
     if c == '?' and d == '.': return "?."
   return ""
 
+const TK_RAW = 1
+const TK_NAME = 2
+const TK_KW = 3
+const TK_INT = 4
+const TK_FLOAT = 5
+const TK_STR = 6
+const TK_CHAR = 7
+const TK_OP = 8
+
+# a token kind's name (Tok.k)
+fn tok_kind(kc: Int) -> Str:
+  match kc:
+    2: return "name"
+    3: return "kw"
+    4: return "int"
+    5: return "float"
+    6: return "str"
+    7: return "char"
+    _: return "op"
+
 fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
   var toks: [Tok] = []
   var indents = [0]
@@ -747,26 +767,31 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
     var pos = b0
     while pos < line.len:
       let c = line[pos]
-      var kind = ""
+      # (the token's kind as a number while it's made, named when it's pushed: tok_kind)
+      var kc = 0
       var end = pos
-      let str_end = scan_string(line, pos) if c == '"' else 0
-      let raw_e = raw_end(line, pos) if c == 'r' else -1
-      if raw_e == -2: report(ctx, ln, "this raw string isn't closed on its line: end it with \"" + line[pos + 1..find_byte(line, '"', pos)] + " (a raw string has no escapes: it ends at the first \" followed by as many # as follow its r, so r#\"...\"# holds a \"; text over several lines goes in an r\"\"\" string)")
+      if c == ' ' or c == '\t':
+        # (white space and comments make no token)
+        pos += 1
+        while pos < line.len and (line[pos] == ' ' or line[pos] == '\t'): pos += 1
+        continue
+      if c == '#': break
+      var raw_e = -1
+      if c == 'r':
+        raw_e = raw_end(line, pos)
+        if raw_e == -2: report(ctx, ln, "this raw string isn't closed on its line: end it with \"" + line[pos + 1..find_byte(line, '"', pos)] + " (a raw string has no escapes: it ends at the first \" followed by as many # as follow its r, so r#\"...\"# holds a \"; text over several lines goes in an r\"\"\" string)")
       if raw_e > 0:
-        kind = "raw"
+        kc = TK_RAW
         end = raw_e
-      elif c == ' ' or c == '\t':
-        end = pos
-        while end < line.len and (line[end] == ' ' or line[end] == '\t'): end += 1
-        kind = "ws"
-      elif c == '#':
-        end = line.len
-        kind = "comment"
+      elif is_name_start(c):
+        end = pos + 1
+        while end < line.len and is_name_char(line[end]): end += 1
+        kc = TK_NAME
       elif is_digit(c) and toks.len > 0 and toks[toks.len - 1].k == "op" and toks[toks.len - 1].v == "." and pos > 0 and line[pos - 1] == '.':
         # a tuple's element after '.': t.0.1 is t.0 then .1, never t and the Float 0.1
         end = pos
         while end < line.len and is_digit(line[end]): end += 1
-        kind = "int"
+        kc = TK_INT
       elif is_digit(c):
         let d1 = digits_run(line, pos)
         var fend = -1
@@ -778,39 +803,37 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
         else:
           fend = exp_end(line, d1)
         if fend >= 0:
-          kind = "float"
+          kc = TK_FLOAT
           end = fend
         elif c == '0' and pos + 1 < line.len and (line[pos + 1] == 'x' or line[pos + 1] == 'X') and hex_start(line, pos + 2):
           # 0[xX]_*[0-9a-fA-F][0-9a-fA-F_]*
           end = pos + 2
           while end < line.len and (is_hex(line[end]) or line[end] == '_'): end += 1
-          kind = "int"
+          kc = TK_INT
         else:
-          kind = "int"
+          kc = TK_INT
           end = d1
-      elif is_name_start(c):
-        end = pos
-        while end < line.len and is_name_char(line[end]): end += 1
-        kind = "name"
-      elif c == '"' and str_end > 0:
-        kind = "str"
-        end = str_end
       elif c == '"':
-        # (not closed even letting interpolations hold strings: the plain rule reports what's wrong)
-        var j = pos + 1
-        var closed = false
-        while j < line.len:
-          if line[j] == '"':
-            closed = true
-            break
-          if line[j] == '\\':
-            if j + 1 >= line.len: break
-            j += utf8_len(line[j + 1]) + 1
-          else:
-            j += 1
-        if closed:
-          kind = "str"
-          end = j + 1
+        let str_end = scan_string(line, pos)
+        if str_end > 0:
+          kc = TK_STR
+          end = str_end
+        else:
+          # (not closed even letting interpolations hold strings: the plain rule reports what's wrong)
+          var j = pos + 1
+          var closed = false
+          while j < line.len:
+            if line[j] == '"':
+              closed = true
+              break
+            if line[j] == '\\':
+              if j + 1 >= line.len: break
+              j += utf8_len(line[j + 1]) + 1
+            else:
+              j += 1
+          if closed:
+            kc = TK_STR
+            end = j + 1
       elif c == '\'':
         # '(?:[^'\\]|\\.)' over characters (a multi-byte character counts as one)
         var j = pos + 1
@@ -821,43 +844,39 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
         else:
           j = -1
         if j > 0 and j < line.len and line[j] == '\'':
-          kind = "char"
+          kc = TK_CHAR
           end = j + 1
-      if kind == "":
+      var text = ""
+      if kc == 0:
         let n = op_len(line, pos)
         if n > 0:
           end = pos + n
-          kind = "op"
-      if kind == "":
+          kc = TK_OP
+          text = op_text(line, pos, n)
+      if kc == 0:
         report(ctx, ln, "unexpected character " + char_desc(line[pos..min(pos + utf8_len(c), line.len)]))
-      if kind == "ws" or kind == "comment":
-        pos = end
-        continue
-      var text = ""
-      if kind == "op": text = op_text(line, pos, end - pos)
-      elif kind == "name":
+      if kc == TK_NAME:
         text = kw_text(line, pos, end - pos)
-        if text != "": kind = "kw"
+        if text != "": kc = TK_KW
       if text == "": text = line[pos..end]
       pos = end
-      if kind == "raw":
+      if kc == TK_RAW:
         # (the ordinary literal of the same text: raw_plain)
         var h = 1
         while text[h] == '#': h += 1
         text = "\"" + raw_plain(text[h + 1..text.len - h]) + "\""
-        kind = "str"
-      if kind == "name" and has_dunder(text): report(ctx, ln, "'" + text + "': names can't contain '__' (Vu uses it to name things from modules)")
-      # par is a keyword only before for (par for i in ...): elsewhere it's a name like any other
-      if kind == "kw" and text == "for" and toks.len > 0 and toks[toks.len - 1].k == "name" and toks[toks.len - 1].v == "par" and toks[toks.len - 1].line == ln:
-        toks[toks.len - 1].k = "kw"
-      # and so is unordered (unordered for i in ...)
-      if kind == "kw" and text == "for" and toks.len > 0 and toks[toks.len - 1].k == "name" and toks[toks.len - 1].v == "unordered" and toks[toks.len - 1].line == ln:
-        toks[toks.len - 1].k = "kw"
-      if kind == "op" and (text == "(" or text == "[" or text == "{{"):
-        depth += 1
-      elif kind == "op" and (text == ")" or text == "]" or text == "}}"):
-        depth = max(0, depth - 1)
-      toks.push(Tok(kind, text, ln))
+        kc = TK_STR
+      if kc == TK_NAME and has_dunder(text): report(ctx, ln, "'" + text + "': names can't contain '__' (Vu uses it to name things from modules)")
+      if kc == TK_KW and text == "for" and toks.len > 0 and toks[toks.len - 1].k == "name" and toks[toks.len - 1].line == ln:
+        # par is a keyword only before for (par for i in ...): elsewhere it's a name like any other
+        if toks[toks.len - 1].v == "par": toks[toks.len - 1].k = "kw"
+        # and so is unordered (unordered for i in ...)
+        if toks[toks.len - 1].v == "unordered": toks[toks.len - 1].k = "kw"
+      if kc == TK_OP and text.len == 1:
+        let o = text[0]
+        if o == '(' or o == '[' or o == '{': depth += 1
+        elif o == ')' or o == ']' or o == '}': depth = max(0, depth - 1)
+      toks.push(Tok(tok_kind(kc), text, ln))
     if depth == 0 and toks.len > 0:
       let lk = toks[toks.len - 1].k
       if lk != "NL" and lk != "INDENT" and lk != "DEDENT": toks.push(Tok("NL", "", ln))
@@ -6784,7 +6803,11 @@ fn write_check(var g: G, p: Place, line: Int, whole_ok: Bool):
   let wpath = soft_path(g, v, p.code)
   if g.wsub_on and wpath != "?":
     # (&p passed to a function that changes only these paths under it: wp_prepare)
-    soft_copy_paths(&g, v, wpath, copy_strs(g.wsub))
+    # (the paths lent out of g for the call, not copied)
+    var ws: [Str] = []
+    swap(&ws, &g.wsub)
+    soft_copy_paths(&g, v, wpath, ws)
+    swap(&ws, &g.wsub)
   else: soft_copy_at(&g, v, wpath)
   let name = g.vars[v].name
   if p.ro: err(g, line, "this is part of a Shared value, which can't be changed: tasks on other threads may be reading it at the same time. Build a new value and share that instead")
@@ -10874,11 +10897,18 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       elif not p.ok: err(g, a.line, "'&' needs a variable, field, or list element")
       # (only what the function may change under the place: a view of the rest keeps pointing there)
       let wk = afn + "#{j}"
-      if afn != "" and wk in g.wp:
-        g.wsub = copy_strs(g.wp[wk])
+      # (the paths moved into g.wsub for write_check and back, not copied)
+      var wl: [Str] = []
+      let wsub = afn != "" and wk in g.wp
+      if wsub:
+        swap(&wl, &g.wp[wk])
+        swap(&wl, &g.wsub)
         g.wsub_on = true
       write_check(&g, p, a.line, false)
       g.wsub_on = false
+      if wsub:
+        swap(&wl, &g.wsub)
+        swap(&wl, &g.wp[wk])
       if p.n32 != "": err(g, a.line, n32_ref_msg(p.n32, pdesc(pn) + " is 'var'"))
       if p.ty != pt: err(g, a.line, "expected " + tn(pt) + ", found " + tn(p.ty))
       root_v.push(p.root)
@@ -13496,7 +13526,10 @@ fn block(var g: G, b: Node, loop: Bool) -> Bool:
 
 fn count_names(e: Node, want: {Str: Bool}, var counts: {Str: Int}):
   if e.k == "name" and (e.name in want or e.name.startswith("$")): counts[e.name] = counts.get(e.name, 0) + 1
-  for k in e.kids: count_names(k, want, &counts)
+  # (a leaf counted here, without a call of its own: in the same order)
+  for k in e.kids:
+    if k.kids.len > 0: count_names(k, want, &counts)
+    elif k.k == "name" and (k.name in want or k.name.startswith("$")): counts[k.name] = counts.get(k.name, 0) + 1
 
 # The names statement st mentions more than once (counts), each time as a different part of the value
 # that no other mention overlaps (r.a and r.b, not r.a and r.a.b, nor r itself): a Str field moved out at
@@ -13505,7 +13538,11 @@ fn count_names(e: Node, want: {Str: Bool}, var counts: {Str: Int}):
 fn fp_ok(st: Node, counts: {Str: Int}) -> {Str: Bool}:
   var paths: {Str: [Str]} = {}
   var bad: {Str: Bool} = {}
-  fp_walk(st, counts, &paths, &bad)
+  # (only the names mentioned more than once can be in the answer: the walk follows just those)
+  var multi: {Str: Int} = {}
+  for nm, c in counts:
+    if c > 1: multi[nm] = c
+  fp_walk(st, multi, &paths, &bad)
   var ok: {Str: Bool} = {}
   for nm, ps in paths:
     if nm in bad or counts.get(nm, 0) < 2 or ps.len != counts[nm]: continue
@@ -13543,7 +13580,12 @@ fn fp_walk(e: Node, counts: {Str: Int}, var paths: {Str: [Str]}, var bad: {Str: 
     if not (e.name in paths): paths[e.name] = []
     paths[e.name].push(e.name + "")
     return
-  for k in e.kids: fp_walk(k, counts, &paths, &bad)
+  # (a leaf matters only as a name: looked at here, without a call of its own)
+  for k in e.kids:
+    if k.kids.len > 0: fp_walk(k, counts, &paths, &bad)
+    elif k.k == "name" and k.name in counts:
+      if not (k.name in paths): paths[k.name] = []
+      paths[k.name].push(k.name + "")
 
 # "r.a.b" for a field chain on a counted name r ("" for anything else)
 fn fp_chain(e: Node, counts: {Str: Int}) -> Str:
@@ -17269,7 +17311,9 @@ fn pf_count(e: Node, w: Int, var out: {Str: Int}):
     return
   var w2 = w
   if e.k == "while" or e.k == "each" or e.k == "for": w2 = 2
-  for x in e.kids: pf_count(x, w2, &out)
+  # (a leaf reads no pair)
+  for x in e.kids:
+    if x.kids.len > 0: pf_count(x, w2, &out)
 
 # The type of chain mc from variable rv: a struct field at each step ("" when it isn't one)
 fn pf_type(g: G, rv: Int, mc: Str) -> Str:
@@ -26772,12 +26816,12 @@ fn c_refs(text: Str, ids: {Str: Int}, pats: [Str], var refs: [Int], var vals: [I
       var j = i + pat.len
       if i == 0 or not is_name_char(text[i - 1]):
         while j < text.len and is_name_char(text[j]): j += 1
-        let nm = text[i..j]
-        if nm in ids:
-          refs.push(ids[nm])
+        let id = ids.get(text[i..j], -1)
+        if id >= 0:
+          refs.push(id)
           var k = j
           while k < text.len and text[k] == ' ': k += 1
-          if k >= text.len or text[k] != '(': vals.push(ids[nm])
+          if k >= text.len or text[k] != '(': vals.push(id)
       i = text.find(pat, j)
 
 # A function whose body calls C (VU_FFI_CK) asks at its start whether it runs inside a par loop.
@@ -31737,6 +31781,9 @@ fn sp_next(t: Str, from: Int) -> Int:
   var i = from
   let n = t.len
   while i < n:
+    # (bytes that start nothing it follows, skipped in a run: spaces, operators, punctuation)
+    while i < n and sp_dull(t[i]): i += 1
+    if i >= n: break
     let b = t[i]
     if b == '"' or b == '\'':
       i += 1
@@ -31760,6 +31807,10 @@ fn sp_next(t: Str, from: Int) -> Int:
     else: i += 1
   return n
 
+# not a name's character, a quote or a slash
+fn sp_dull(b: Byte) -> Bool:
+  return (b < '0' and b != '"' and b != '\'' and b != '/') or (b > '9' and b < 'A') or (b > 'Z' and b < 'a' and b != '_') or b > 'z'
+
 fn sp_end(t: Str, i: Int) -> Int:
   var j = i
   while j < t.len and is_name_char(t[j]): j += 1
@@ -31772,9 +31823,9 @@ fn sp_refs(t: Str, idx: {Str: Int}, var mark: [Int], stamp: Int, var calls: [Int
   var i = sp_next(t, 0)
   while i < t.len:
     let j = sp_end(t, i)
-    let s = t[i..j]
-    if s in idx:
-      let k = idx[s]
+    # (one lookup, of the name where it is)
+    let k = idx.get(t[i..j], -1)
+    if k >= 0:
       if mark[k] != stamp:
         mark[k] = stamp
         out.push(k)

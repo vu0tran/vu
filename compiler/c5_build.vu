@@ -613,12 +613,12 @@ fn c_refs(text: Str, ids: {Str: Int}, pats: [Str], var refs: [Int], var vals: [I
       var j = i + pat.len
       if i == 0 or not is_name_char(text[i - 1]):
         while j < text.len and is_name_char(text[j]): j += 1
-        let nm = text[i..j]
-        if nm in ids:
-          refs.push(ids[nm])
+        let id = ids.get(text[i..j], -1)
+        if id >= 0:
+          refs.push(id)
           var k = j
           while k < text.len and text[k] == ' ': k += 1
-          if k >= text.len or text[k] != '(': vals.push(ids[nm])
+          if k >= text.len or text[k] != '(': vals.push(id)
       i = text.find(pat, j)
 
 # A function whose body calls C (VU_FFI_CK) asks at its start whether it runs inside a par loop.
@@ -5578,6 +5578,9 @@ fn sp_next(t: Str, from: Int) -> Int:
   var i = from
   let n = t.len
   while i < n:
+    # (bytes that start nothing it follows, skipped in a run: spaces, operators, punctuation)
+    while i < n and sp_dull(t[i]): i += 1
+    if i >= n: break
     let b = t[i]
     if b == '"' or b == '\'':
       i += 1
@@ -5601,6 +5604,10 @@ fn sp_next(t: Str, from: Int) -> Int:
     else: i += 1
   return n
 
+# not a name's character, a quote or a slash
+fn sp_dull(b: Byte) -> Bool:
+  return (b < '0' and b != '"' and b != '\'' and b != '/') or (b > '9' and b < 'A') or (b > 'Z' and b < 'a' and b != '_') or b > 'z'
+
 fn sp_end(t: Str, i: Int) -> Int:
   var j = i
   while j < t.len and is_name_char(t[j]): j += 1
@@ -5613,9 +5620,9 @@ fn sp_refs(t: Str, idx: {Str: Int}, var mark: [Int], stamp: Int, var calls: [Int
   var i = sp_next(t, 0)
   while i < t.len:
     let j = sp_end(t, i)
-    let s = t[i..j]
-    if s in idx:
-      let k = idx[s]
+    # (one lookup, of the name where it is)
+    let k = idx.get(t[i..j], -1)
+    if k >= 0:
       if mark[k] != stamp:
         mark[k] = stamp
         out.push(k)

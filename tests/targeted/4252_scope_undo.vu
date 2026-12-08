@@ -1,0 +1,32 @@
+# attack: scopes end and their names come back (one live map undone at block end), closures, comprehension variables
+# expect: output 0 2 32 12 13 8 0 100 0 3 9 10 20 21 10
+fn apply(f: fn(Int) -> Int, x: Int) -> Int:
+  return f(x)
+
+fn main():
+  var out = [0]
+  if true:
+    let x = 2
+    out.push(x)
+    let k = 10
+    out.push(apply(fn(a) => a * k + x, 3))
+  if true:
+    let x = 7
+    for j in 5..7:
+      let k = j + x
+      out.push(k)
+    let k = 1
+    out.push(x + k)
+  for j in 0..2:
+    let x = j * 100
+    out.push(x)
+  let ys = [x * 3 for x in 0..4 if x != 2]
+  for y in ys: out.push(y)
+  let pairs = [x * 10 + y for x in 1..3 for y in 0..x]
+  for p in pairs: out.push(p)
+  let x = 9
+  let f = fn(a: Int) => a + x
+  out.push(f(1))
+  var s = ""
+  for v in out: s += "{v} "
+  print(s.strip())
