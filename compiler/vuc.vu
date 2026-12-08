@@ -626,6 +626,114 @@ fn tab_before(s: Str, n: Int) -> Bool:
     if s[i] == '\t': return true
   return false
 
+# the keyword s[a..a + n] spells, as a static string ("": not a keyword): a keyword's token
+# text is never copied out of its line
+fn kw_text(s: Str, a: Int, n: Int) -> Str:
+  let c = s[a]
+  if n == 2:
+    if c == 'f' and s[a..a + 2] == "fn": return "fn"
+    if c == 'i' and s[a..a + 2] == "if": return "if"
+    if c == 'i' and s[a..a + 2] == "in": return "in"
+    if c == 'b' and s[a..a + 2] == "by": return "by"
+    if c == 'o' and s[a..a + 2] == "or": return "or"
+    return ""
+  if n == 3:
+    if c == 'l' and s[a..a + 3] == "let": return "let"
+    if c == 'v' and s[a..a + 3] == "var": return "var"
+    if c == 'f' and s[a..a + 3] == "for": return "for"
+    if c == 'a' and s[a..a + 3] == "and": return "and"
+    if c == 'n' and s[a..a + 3] == "not": return "not"
+    if c == 'n' and s[a..a + 3] == "nil": return "nil"
+    return ""
+  if n == 4:
+    if c == 't' and s[a..a + 4] == "type": return "type"
+    if c == 'e' and s[a..a + 4] == "elif": return "elif"
+    if c == 'e' and s[a..a + 4] == "else": return "else"
+    if c == 't' and s[a..a + 4] == "true": return "true"
+    if c == 'f' and s[a..a + 4] == "fail": return "fail"
+    return ""
+  if n == 5:
+    if c == 'c' and s[a..a + 5] == "const": return "const"
+    if c == 'w' and s[a..a + 5] == "while": return "while"
+    if c == 'b' and s[a..a + 5] == "break": return "break"
+    if c == 'f' and s[a..a + 5] == "false": return "false"
+    if c == 'm' and s[a..a + 5] == "match": return "match"
+    return ""
+  if n == 6:
+    if c == 'r' and s[a..a + 6] == "return": return "return"
+    if c == 't' and s[a..a + 6] == "throws": return "throws"
+    return ""
+  if n == 8:
+    if c == 'c' and s[a..a + 8] == "continue": return "continue"
+    return ""
+  return ""
+
+# the operator s[a..a + n] (op_len), as a static string for the one-byte ones and the commonest
+# two-byte ones ("": any other)
+fn op_text(s: Str, a: Int, n: Int) -> Str:
+  let c = s[a]
+  if n == 1:
+    match c:
+      '-': return "-"
+      '+': return "+"
+      '*': return "*"
+      '/': return "/"
+      '%': return "%"
+      '<': return "<"
+      '>': return ">"
+      '=': return "="
+      '(': return "("
+      ')': return ")"
+      '[': return "["
+      ']': return "]"
+      '{': return "{{"
+      '}': return "}}"
+      ',': return ","
+      ':': return ":"
+      '.': return "."
+      '?': return "?"
+      '&': return "&"
+      '|': return "|"
+      '^': return "^"
+      _: return ""
+  if n == 2:
+    let d = s[a + 1]
+    if c == '=' and d == '=': return "=="
+    if c == '!' and d == '=': return "!="
+    if c == '<' and d == '=': return "<="
+    if c == '>' and d == '=': return ">="
+    if c == '+' and d == '=': return "+="
+    if c == '-' and d == '=': return "-="
+    if c == '*' and d == '=': return "*="
+    if c == '/' and d == '=': return "/="
+    if c == '.' and d == '.': return ".."
+    if c == '-' and d == '>': return "->"
+    if c == '=' and d == '>': return "=>"
+    if c == '<' and d == '<': return "<<"
+    if c == '>' and d == '>': return ">>"
+    if c == '?' and d == '.': return "?."
+  return ""
+
+const TK_RAW = 1
+const TK_NAME = 2
+const TK_KW = 3
+const TK_INT = 4
+const TK_FLOAT = 5
+const TK_STR = 6
+const TK_CHAR = 7
+const TK_OP = 8
+
+# a token kind's name (Tok.k)
+fn tok_kind(kc: Int) -> Str:
+  match kc:
+    2: return "name"
+    3: return "kw"
+    4: return "int"
+    5: return "float"
+    6: return "str"
+    7: return "char"
+    _: return "op"
+
 fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
   var toks: [Tok] = []
   var indents = [0]
@@ -633,6 +741,8 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
   var full = src
   if at_line == 0: full = expand_triple(ctx, src, base)
   var lines = split_lines(full)
+  # (about one token for every 4 to 7 bytes of source)
+  toks.reserve(full.len / 4 + 8)
   for li in 0..lines.len:
     var ln = li + 1 + base
     if at_line > 0: ln = at_line
@@ -657,26 +767,31 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
     var pos = b0
     while pos < line.len:
       let c = line[pos]
-      var kind = ""
+      # (the token's kind as a number while it's made, named when it's pushed: tok_kind)
+      var kc = 0
       var end = pos
-      let str_end = scan_string(line, pos) if c == '"' else 0
-      let raw_e = raw_end(line, pos) if c == 'r' else -1
-      if raw_e == -2: report(ctx, ln, "this raw string isn't closed on its line: end it with \"" + line[pos + 1..find_byte(line, '"', pos)] + " (a raw string has no escapes: it ends at the first \" followed by as many # as follow its r, so r#\"...\"# holds a \"; text over several lines goes in an r\"\"\" string)")
+      if c == ' ' or c == '\t':
+        # (white space and comments make no token)
+        pos += 1
+        while pos < line.len and (line[pos] == ' ' or line[pos] == '\t'): pos += 1
+        continue
+      if c == '#': break
+      var raw_e = -1
+      if c == 'r':
+        raw_e = raw_end(line, pos)
+        if raw_e == -2: report(ctx, ln, "this raw string isn't closed on its line: end it with \"" + line[pos + 1..find_byte(line, '"', pos)] + " (a raw string has no escapes: it ends at the first \" followed by as many # as follow its r, so r#\"...\"# holds a \"; text over several lines goes in an r\"\"\" string)")
       if raw_e > 0:
-        kind = "raw"
+        kc = TK_RAW
         end = raw_e
-      elif c == ' ' or c == '\t':
-        end = pos
-        while end < line.len and (line[end] == ' ' or line[end] == '\t'): end += 1
-        kind = "ws"
-      elif c == '#':
-        end = line.len
-        kind = "comment"
+      elif is_name_start(c):
+        end = pos + 1
+        while end < line.len and is_name_char(line[end]): end += 1
+        kc = TK_NAME
       elif is_digit(c) and toks.len > 0 and toks[toks.len - 1].k == "op" and toks[toks.len - 1].v == "." and pos > 0 and line[pos - 1] == '.':
         # a tuple's element after '.': t.0.1 is t.0 then .1, never t and the Float 0.1
         end = pos
         while end < line.len and is_digit(line[end]): end += 1
-        kind = "int"
+        kc = TK_INT
       elif is_digit(c):
         let d1 = digits_run(line, pos)
         var fend = -1
@@ -688,39 +803,37 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
         else:
           fend = exp_end(line, d1)
         if fend >= 0:
-          kind = "float"
+          kc = TK_FLOAT
           end = fend
         elif c == '0' and pos + 1 < line.len and (line[pos + 1] == 'x' or line[pos + 1] == 'X') and hex_start(line, pos + 2):
           # 0[xX]_*[0-9a-fA-F][0-9a-fA-F_]*
           end = pos + 2
           while end < line.len and (is_hex(line[end]) or line[end] == '_'): end += 1
-          kind = "int"
+          kc = TK_INT
         else:
-          kind = "int"
+          kc = TK_INT
           end = d1
-      elif is_name_start(c):
-        end = pos
-        while end < line.len and is_name_char(line[end]): end += 1
-        kind = "name"
-      elif c == '"' and str_end > 0:
-        kind = "str"
-        end = str_end
       elif c == '"':
-        # (not closed even letting interpolations hold strings: the plain rule reports what's wrong)
-        var j = pos + 1
-        var closed = false
-        while j < line.len:
-          if line[j] == '"':
-            closed = true
-            break
-          if line[j] == '\\':
-            if j + 1 >= line.len: break
-            j += utf8_len(line[j + 1]) + 1
-          else:
-            j += 1
-        if closed:
-          kind = "str"
-          end = j + 1
+        let str_end = scan_string(line, pos)
+        if str_end > 0:
+          kc = TK_STR
+          end = str_end
+        else:
+          # (not closed even letting interpolations hold strings: the plain rule reports what's wrong)
+          var j = pos + 1
+          var closed = false
+          while j < line.len:
+            if line[j] == '"':
+              closed = true
+              break
+            if line[j] == '\\':
+              if j + 1 >= line.len: break
+              j += utf8_len(line[j + 1]) + 1
+            else:
+              j += 1
+          if closed:
+            kc = TK_STR
+            end = j + 1
       elif c == '\'':
         # '(?:[^'\\]|\\.)' over characters (a multi-byte character counts as one)
         var j = pos + 1
@@ -731,39 +844,39 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
         else:
           j = -1
         if j > 0 and j < line.len and line[j] == '\'':
-          kind = "char"
+          kc = TK_CHAR
           end = j + 1
-      if kind == "":
+      var text = ""
+      if kc == 0:
         let n = op_len(line, pos)
         if n > 0:
           end = pos + n
-          kind = "op"
-      if kind == "":
+          kc = TK_OP
+          text = op_text(line, pos, n)
+      if kc == 0:
         report(ctx, ln, "unexpected character " + char_desc(line[pos..min(pos + utf8_len(c), line.len)]))
-      if kind == "ws" or kind == "comment":
-        pos = end
-        continue
-      var text = line[pos..end]
+      if kc == TK_NAME:
+        text = kw_text(line, pos, end - pos)
+        if text != "": kc = TK_KW
+      if text == "": text = line[pos..end]
       pos = end
-      if kind == "raw":
+      if kc == TK_RAW:
         # (the ordinary literal of the same text: raw_plain)
         var h = 1
         while text[h] == '#': h += 1
         text = "\"" + raw_plain(text[h + 1..text.len - h]) + "\""
-        kind = "str"
-      if kind == "name" and has_dunder(text): report(ctx, ln, "'" + text + "': names can't contain '__' (Vu uses it to name things from modules)")
-      if kind == "name" and is_keyword(text): kind = "kw"
-      # par is a keyword only before for (par for i in ...): elsewhere it's a name like any other
-      if kind == "kw" and text == "for" and toks.len > 0 and toks[toks.len - 1].k == "name" and toks[toks.len - 1].v == "par" and toks[toks.len - 1].line == ln:
-        toks[toks.len - 1].k = "kw"
-      # and so is unordered (unordered for i in ...)
-      if kind == "kw" and text == "for" and toks.len > 0 and toks[toks.len - 1].k == "name" and toks[toks.len - 1].v == "unordered" and toks[toks.len - 1].line == ln:
-        toks[toks.len - 1].k = "kw"
-      if kind == "op" and (text == "(" or text == "[" or text == "{{"):
-        depth += 1
-      elif kind == "op" and (text == ")" or text == "]" or text == "}}"):
-        depth = max(0, depth - 1)
-      toks.push(Tok(kind, text, ln))
+        kc = TK_STR
+      if kc == TK_NAME and has_dunder(text): report(ctx, ln, "'" + text + "': names can't contain '__' (Vu uses it to name things from modules)")
+      if kc == TK_KW and text == "for" and toks.len > 0 and toks[toks.len - 1].k == "name" and toks[toks.len - 1].line == ln:
+        # par is a keyword only before for (par for i in ...): elsewhere it's a name like any other
+        if toks[toks.len - 1].v == "par": toks[toks.len - 1].k = "kw"
+        # and so is unordered (unordered for i in ...)
+        if toks[toks.len - 1].v == "unordered": toks[toks.len - 1].k = "kw"
+      if kc == TK_OP and text.len == 1:
+        let o = text[0]
+        if o == '(' or o == '[' or o == '{': depth += 1
+        elif o == ')' or o == ']' or o == '}': depth = max(0, depth - 1)
+      toks.push(Tok(tok_kind(kc), text, ln))
     if depth == 0 and toks.len > 0:
       let lk = toks[toks.len - 1].k
       if lk != "NL" and lk != "INDENT" and lk != "DEDENT": toks.push(Tok("NL", "", ln))
@@ -3722,26 +3835,52 @@ fn fresh_copy(var p: Parser, e: Node) -> Node:
   for k in e.kids: n.kids.push(fresh_copy(&p, k))
   return n
 
-fn level_has(level: Int, v: Str) -> Bool:
-  if level == 0: return v == "|"
-  if level == 1: return v == "^"
-  if level == 2: return v == "&"
-  if level == 3: return v == "<<" or v == ">>" or v == ">>>"
-  if level == 4: return v == "+" or v == "-" or v == "+%" or v == "-%"
-  return v == "*" or v == "/" or v == "%" or v == "*%"
+# The level of the binary operator at p (0 |, 1 ^, 2 &, 3 shifts, 4 + -, 5 * / %), -1 for none.
+fn bin_level(p: Parser) -> Int:
+  let j = min(p.i, p.toks.len - 1)
+  if p.toks[j].k != "op": return -1
+  let n = p.toks[j].v.len
+  let c = p.toks[j].v[0] if n > 0 else ' '
+  if n == 1:
+    match c:
+      '|': return 0
+      '^': return 1
+      '&': return 2
+      '+': return 4
+      '-': return 4
+      '*': return 5
+      '/': return 5
+      '%': return 5
+      _: return -1
+  if p.toks[j].v == "<<" or p.toks[j].v == ">>" or p.toks[j].v == ">>>": return 3
+  if p.toks[j].v == "+%" or p.toks[j].v == "-%": return 4
+  if p.toks[j].v == "*%": return 5
+  return -1
 
+# Binary operators of level `level` and above, all left-associative: precedence climbing, which
+# makes the tree (and its nodes, in the same order) that a recursive descent of one function a level
+# would, with one call an operand instead of six.
 fn parse_binary(var p: Parser, level: Int) -> Node:
-  if level == 6: return parse_unary(&p)
-  var left = parse_binary(&p, level + 1)
-  while pk(p, 0, "op") and level_has(level, p.toks[min(p.i, p.toks.len - 1)].v):
+  let left = parse_unary(&p)
+  return bin_climb(&p, level, left)
+
+fn bin_climb(var p: Parser, lo: Int, own first: Node) -> Node:
+  var left = first
+  var lv = bin_level(p)
+  while lv >= lo:
     let ln = cur_line(p)
     let op = take_v(&p)
-    let r = parse_binary(&p, level + 1)
+    var r = parse_unary(&p)
+    var nx = bin_level(p)
+    while nx > lv:
+      r = bin_climb(&p, lv + 1, r)
+      nx = bin_level(p)
     var nb = new_node(&p, "bin", ln)
     nb.op = op
     nb.kids.push(left)
     nb.kids.push(r)
     left = nb
+    lv = nx
   return left
 
 fn parse_unary(var p: Parser) -> Node:
@@ -3761,6 +3900,7 @@ fn parse_unary(var p: Parser) -> Node:
 fn parse_postfix(var p: Parser) -> Node:
   var e = parse_primary(&p)
   while true:
+    if p.toks[p.i].k != "op": return e
     if at_op(p, "("):
       let ln = take_line(&p)
       var c = new_node(&p, "call", ln)
@@ -3978,6 +4118,15 @@ fn parse_setlit(var p: Parser, line: Int, own first: Node) -> Node:
   expect(&p, "op", "}}", "'}}' to end the set literal")
   return n
 
+# the character escape_char gives, as text
+fn escape_text(c: Int) -> Str:
+  if c == 10: return "\n"
+  if c == 9: return "\t"
+  if c == 13: return "\r"
+  if c == 92: return "\\"
+  if c == 34: return "\""
+  return "\0"
+
 fn escape_char(c: Byte) -> Int:
   if c == 'n': return 10
   if c == 't': return 9
@@ -4077,7 +4226,8 @@ fn scan_interp(s: Str, from: Int) -> Int:
   return -1
 
 fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
-  var buf: [Byte] = []
+  # (the text so far, plain runs copied in one piece)
+  var buf = ""
   var i = 0
   while i < raw.len:
     let c = raw[i]
@@ -4088,11 +4238,11 @@ fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
         var shown = ""
         if i + 1 < raw.len: shown = raw[i + 1..min(i + 1 + utf8_len(raw[i + 1]), raw.len)]
         report(p.ctx, line, "unknown escape '\\" + shown + "' in string")
-      buf.push(byte(nxt))
+      buf += escape_text(nxt)
       i += 2
     elif c == '{':
       if i + 1 < raw.len and raw[i + 1] == '{':
-        buf.push('{')
+        buf += "{{"
         i += 2
         continue
       let j = scan_interp(raw, i + 1) - 1   # the matching '}'
@@ -4164,9 +4314,8 @@ fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
       if inner.len == 0: report(p.ctx, line, "empty '{{}}' in string")
       if buf.len > 0:
         var tx = new_node(&p, "text", line)
-        tx.v = str(buf)
+        swap(&tx.v, &buf)
         n.kids.push(tx)
-        buf = []
       var toks = lex(p.ctx, inner, line, 0)
       for var tk in toks: tk.line = line
       let save_i = p.i
@@ -4188,16 +4337,18 @@ fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
       i = j + 1
     elif c == '}':
       if i + 1 < raw.len and raw[i + 1] == '}':
-        buf.push('}')
+        buf += "}}"
         i += 2
         continue
       report(p.ctx, line, "single '}}' in string (write '}}}}' for a literal brace)")
     else:
-      buf.push(c)
-      i += 1
+      var k = i + 1
+      while k < raw.len and raw[k] != '\\' and raw[k] != '{' and raw[k] != '}': k += 1
+      buf += raw[i..k]
+      i = k
   if buf.len > 0:
     var tx = new_node(&p, "text", line)
-    tx.v = str(buf)
+    swap(&tx.v, &buf)
     n.kids.push(tx)
 
 fn last_colon(s: Str) -> Int:
@@ -4271,6 +4422,10 @@ type Scope:
   soft_roots: [Int]
   soft_owns: [Str]
   soft_paths: [Str] = []   # the fields the view's string is under in its variable (".f_a.f_b"), or "?" (soft_path)
+  # the names declared here, in order, and what g.live held for each before (-1: nothing), put back
+  # when the scope ends (pop_scope)
+  undo_k: [Str] = []
+  undo_v: [Int] = []
 
 type Place:
   ok: Bool
@@ -4694,6 +4849,7 @@ type G:
   pf_ev: [Str] = []         # the C pointer: (VC *)1 not looked up yet, NULL missing, else the entry's value
   pf_vt: [Str] = []         # its C value type
   pf_off: [Int] = []        # > 0: not used (a statement being made may change the map or the key)
+  live: {Str: Int} = {}     # each name's variable in the innermost scope declaring it (lookup, scope_set)
 
 fn new_gen(ctx: Ctx, var files: [Ctx]) -> G:
   var cps: [Str] = []
@@ -6220,12 +6376,31 @@ fn close(var g: G):
 
 # ============================================================================ scopes and ownership state
 
+# (g.live holds each name's variable in the innermost scope that declares it: names are declared only
+# in the innermost scope, so the latest declaration still live is that one)
 fn lookup(g: G, name: Str) -> Int:
-  var i = g.scopes.len - 1
-  while i >= 0:
-    if name in g.scopes[i].vars: return g.scopes[i].vars[name]
-    i -= 1
-  return -1
+  return g.live.get(name, -1)
+
+# The innermost scope ends: the names it declared stand for what they did before.
+fn pop_scope(var g: G):
+  let sc = take_scope(&g)
+
+fn take_scope(var g: G) -> Scope:
+  var sc = g.scopes.pop()
+  var j = sc.undo_k.len - 1
+  while j >= 0:
+    if sc.undo_v[j] < 0: g.live.remove(sc.undo_k[j])
+    else: g.live[sc.undo_k[j]] = sc.undo_v[j]
+    j -= 1
+  return sc
+
+# name stands for variable v in the innermost scope
+fn scope_set(var g: G, name: Str, v: Int):
+  let si = g.scopes.len - 1
+  g.scopes[si].undo_k.push(name + "")
+  g.scopes[si].undo_v.push(g.live.get(name, -1))
+  g.live[name] = v
+  g.scopes[si].vars[name] = v
 
 # user names always start with v_; _ and the hidden variables of hoisted ? ($t1) get temporaries
 fn var_cname(var g: G, name: Str) -> Str:
@@ -6253,9 +6428,8 @@ fn declare(var g: G, v: Int):
     g.index.push(IndexEntry("var", name + "", "", "", lnum(g.vars[v].line), 0, tn(g.vars[v].ty), "", []))
   var key = name + ""
   if name == "_": key = g.vars[v].cname + ""
-  let si = g.scopes.len - 1
-  g.scopes[si].vars[key] = v
-  g.scopes[si].order.push(v)
+  scope_set(&g, key, v)
+  g.scopes[g.scopes.len - 1].order.push(v)
 
 # The aggregate consts a function's or closure's body names, as read-only variables of kind const (a
 # local may shadow one): C_NAME points at the value, built before main runs (agg_const).
@@ -6629,7 +6803,11 @@ fn write_check(var g: G, p: Place, line: Int, whole_ok: Bool):
   let wpath = soft_path(g, v, p.code)
   if g.wsub_on and wpath != "?":
     # (&p passed to a function that changes only these paths under it: wp_prepare)
-    soft_copy_paths(&g, v, wpath, copy_strs(g.wsub))
+    # (the paths lent out of g for the call, not copied)
+    var ws: [Str] = []
+    swap(&ws, &g.wsub)
+    soft_copy_paths(&g, v, wpath, ws)
+    swap(&ws, &g.wsub)
   else: soft_copy_at(&g, v, wpath)
   let name = g.vars[v].name
   if p.ro: err(g, line, "this is part of a Shared value, which can't be changed: tasks on other threads may be reading it at the same time. Build a new value and share that instead")
@@ -7010,10 +7188,12 @@ fn probe_type(var g: G, e: Node) -> Str:
   return r.ty
 
 fn static_type(var g: G, e: Node) -> Str:
-  if not (e.id in g.scache):
-    let t = static_type_uncached(&g, e)
-    g.scache[e.id] = t
-  return g.scache[e.id] + ""
+  # (one lookup when it's known: no type is "\0")
+  let c = g.scache.get(e.id, "\0")
+  if c != "\0": return c
+  let t = static_type_uncached(&g, e)
+  g.scache[e.id] = t + ""
+  return t
 
 # the static type of an arithmetic expression when the program defines operators: the operator
 # function's result when one operand is a struct or enum, "" when that's not known
@@ -9130,6 +9310,8 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   swap(&s_lines, &g.lines)
   var s_scopes: [Scope] = []
   swap(&s_scopes, &g.scopes)
+  var s_live: {Str: Int} = {}
+  swap(&s_live, &g.live)
   var s_loops: [Loop] = []
   swap(&s_loops, &g.loops)
   var s_rest: [Rest] = []
@@ -9242,6 +9424,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.ffi_ck = s_ffi
   swap(&s_lines, &g.lines)
   swap(&s_scopes, &g.scopes)
+  swap(&s_live, &g.live)
   swap(&s_loops, &g.loops)
   swap(&s_rest, &g.rest)
   swap(&s_pfk, &g.pf_key)
@@ -9438,7 +9621,7 @@ fn lam_inline_code(var g: G, e: Node, num: Int) -> CT:
     declare(&g, pv)
   let ret = g.lam_rets[num] + ""
   let b = value(&g, ln.kids[1], ret)
-  g.scopes.pop()
+  pop_scope(&g)
   let rv = tmp(&g)
   return CT("({{ " + decls + ct(g, ret) + " " + rv + " = " + b.code + "; " + rv + "; }})", ret)
 
@@ -9763,7 +9946,7 @@ fn oc_gen(var g: G, e: Node, x: Node, call: Bool) -> GR:
   if rt != "~void":
     reg(&g, rt)
     if code != res: emit(&g, res + " = " + code + ";")
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
   var u = sc.unfreeze.len - 1
   while u >= 0:
@@ -10712,11 +10895,18 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       elif not p.ok: err(g, a.line, "'&' needs a variable, field, or list element")
       # (only what the function may change under the place: a view of the rest keeps pointing there)
       let wk = afn + "#{j}"
-      if afn != "" and wk in g.wp:
-        g.wsub = copy_strs(g.wp[wk])
+      # (the paths moved into g.wsub for write_check and back, not copied)
+      var wl: [Str] = []
+      let wsub = afn != "" and wk in g.wp
+      if wsub:
+        swap(&wl, &g.wp[wk])
+        swap(&wl, &g.wsub)
         g.wsub_on = true
       write_check(&g, p, a.line, false)
       g.wsub_on = false
+      if wsub:
+        swap(&wl, &g.wsub)
+        swap(&wl, &g.wp[wk])
       if p.n32 != "": err(g, a.line, n32_ref_msg(p.n32, pdesc(pn) + " is 'var'"))
       if p.ty != pt: err(g, a.line, "expected " + tn(pt) + ", found " + tn(p.ty))
       root_v.push(p.root)
@@ -13321,7 +13511,7 @@ fn run_block(var g: G, b: Node) -> Bool:
       if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes" and not (v in g.stack_vars):
         emit(&g, local_drop(g, v))
       j -= 1
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   var u = sc.unfreeze.len - 1
   while u >= 0:
     g.vars[sc.unfreeze[u]].frozen.pop()
@@ -13334,7 +13524,10 @@ fn block(var g: G, b: Node, loop: Bool) -> Bool:
 
 fn count_names(e: Node, want: {Str: Bool}, var counts: {Str: Int}):
   if e.k == "name" and (e.name in want or e.name.startswith("$")): counts[e.name] = counts.get(e.name, 0) + 1
-  for k in e.kids: count_names(k, want, &counts)
+  # (a leaf counted here, without a call of its own: in the same order)
+  for k in e.kids:
+    if k.kids.len > 0: count_names(k, want, &counts)
+    elif k.k == "name" and (k.name in want or k.name.startswith("$")): counts[k.name] = counts.get(k.name, 0) + 1
 
 # The names statement st mentions more than once (counts), each time as a different part of the value
 # that no other mention overlaps (r.a and r.b, not r.a and r.a.b, nor r itself): a Str field moved out at
@@ -13343,16 +13536,27 @@ fn count_names(e: Node, want: {Str: Bool}, var counts: {Str: Int}):
 fn fp_ok(st: Node, counts: {Str: Int}) -> {Str: Bool}:
   var paths: {Str: [Str]} = {}
   var bad: {Str: Bool} = {}
-  fp_walk(st, counts, &paths, &bad)
+  # (only the names mentioned more than once can be in the answer: the walk follows just those)
+  var multi: {Str: Int} = {}
+  for nm, c in counts:
+    if c > 1: multi[nm] = c
+  fp_walk(st, multi, &paths, &bad)
   var ok: {Str: Bool} = {}
   for nm, ps in paths:
     if nm in bad or counts.get(nm, 0) < 2 or ps.len != counts[nm]: continue
     var good = true
-    for a in 0..ps.len:
+    var a = 0
+    while good and a < ps.len:
       for b in 0..ps.len:
-        if a != b and (ps[a] == ps[b] or ps[b].startswith(ps[a] + ".")): good = false
+        if a != b and path_under(ps[b], ps[a]): good = false
+      a += 1
     if good: ok[nm] = true
   return ok
+
+# whether field path x is p or a path under it (p.a, p.a.b)
+fn path_under(x: Str, p: Str) -> Bool:
+  if x.len == p.len: return x == p
+  return x.len > p.len and x[p.len] == '.' and x.startswith(p)
 
 fn fp_walk(e: Node, counts: {Str: Int}, var paths: {Str: [Str]}, var bad: {Str: Bool}):
   if e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn":
@@ -13374,7 +13578,12 @@ fn fp_walk(e: Node, counts: {Str: Int}, var paths: {Str: [Str]}, var bad: {Str: 
     if not (e.name in paths): paths[e.name] = []
     paths[e.name].push(e.name + "")
     return
-  for k in e.kids: fp_walk(k, counts, &paths, &bad)
+  # (a leaf matters only as a name: looked at here, without a call of its own)
+  for k in e.kids:
+    if k.kids.len > 0: fp_walk(k, counts, &paths, &bad)
+    elif k.k == "name" and k.name in counts:
+      if not (k.name in paths): paths[k.name] = []
+      paths[k.name].push(k.name + "")
 
 # "r.a.b" for a field chain on a counted name r ("" for anything else)
 fn fp_chain(e: Node, counts: {Str: Int}) -> Str:
@@ -13607,11 +13816,11 @@ fn compr_type(var g: G, n: Node) -> Str:
     if names[j] != "_" and lookup(g, names[j]) < 0:
       let cn = "u" + tmp(&g)
       let v = new_var(&g, names[j], tys[j], cn, "local", false, false, n.line)
-      g.scopes[si].vars[names[j]] = v
+      scope_set(&g, names[j], v)
   let body = n.kids[n.kids.len - 1]
   var r = ""
   if body.kids.len > 0: r = compr_type(&g, body.kids[0])
-  g.scopes.pop()
+  pop_scope(&g)
   return r
 
 # A comprehension, just before the statement holding it: var $cN: T = [] (or {}) and its loop, run as
@@ -14314,7 +14523,7 @@ fn fj_join(var g: G, s2: Node) -> Bool:
   nm.name = "$fj" + res
   add.kids[1] = nm
   stmt(&g, add)
-  g.scopes.pop()
+  pop_scope(&g)
   close(&g)
   # (timed, or under a timed call: in order, with the site's calls, which may fork once it's on)
   open(&g, "else if (" + c[0] + ") {{")
@@ -15185,7 +15394,7 @@ fn s_match(var g: G, n: Node) -> Bool:
     if not block(&g, n.kids[dflt].kids[0], false): ends.push(snapshot(g))
     restore(&g, snap)
     close(&g)
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
   close(&g)
   return finish_ends(&g, ends)
@@ -15347,7 +15556,7 @@ fn match_values(var g: G, n: Node) -> Bool:
   if not block(&g, n.kids[dflt].kids[0], false): ends.push(snapshot(g))
   restore(&g, snap)
   close(&g)
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
   close(&g)
   return finish_ends(&g, ends)
@@ -15410,7 +15619,7 @@ fn match_result(var g: G, n: Node) -> Bool:
     if not run_block(&g, arm.kids[0]): ends.push(snapshot(g))
     restore(&g, snap)
     close(&g)
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
   close(&g)
   return finish_ends(&g, ends)
@@ -15559,7 +15768,7 @@ fn s_select(var g: G, n: Node) -> Bool:
     open(&g, "else {{")
     emit(&g, "vu_fail({n.line}, \"select: no arm went ahead\");")
     close(&g)
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
   close(&g)
   return finish_ends(&g, ends)
@@ -16840,7 +17049,7 @@ fn each_lent(var g: G, n: Node) -> Bool:
     let v = order[j]
     if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes": emit(&g, local_drop(g, v))
     j -= 1
-  g.scopes.pop()
+  pop_scope(&g)
   close(&g)
   return true
 
@@ -17100,7 +17309,9 @@ fn pf_count(e: Node, w: Int, var out: {Str: Int}):
     return
   var w2 = w
   if e.k == "while" or e.k == "each" or e.k == "for": w2 = 2
-  for x in e.kids: pf_count(x, w2, &out)
+  # (a leaf reads no pair)
+  for x in e.kids:
+    if x.kids.len > 0: pf_count(x, w2, &out)
 
 # The type of chain mc from variable rv: a struct field at each step ("" when it isn't one)
 fn pf_type(g: G, rv: Int, mc: Str) -> Str:
@@ -17334,7 +17545,7 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
     if not div: ends.push(snapshot(g))
     restore(&g, snapc)
     close(&g)
-    let sc = g.scopes.pop()
+    let sc = take_scope(&g)
     emit_drops_scope(&g, sc)
     var u = sc.unfreeze.len - 1
     while u >= 0:
@@ -17348,7 +17559,7 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
     merge(&g, [snap_copy(snap), after])
     if okv == "": ends.push(snapshot(g))
     else: else_open(&g, n, &ends, "if (!" + okv + ") {{")
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
   close(&g)
 
@@ -20874,7 +21085,7 @@ fn chase_loop(var g: G, n: Node) -> Bool:
     else:
       let v = value(&g, site.args[i], t)
       emit(&g, sc[i] + " = " + v.code + ";")
-  g.scopes.pop()
+  pop_scope(&g)
   push_scope(&g, false)
   for i in 0..sn.len:
     let sv = new_var(&g, sn[i], st[i], sc[i], "local", i >= np, false, n.line)
@@ -20883,7 +21094,7 @@ fn chase_loop(var g: G, n: Node) -> Bool:
     let vn0 = chase_rename(&g, ch.vinit[i], ren)
     let v = value(&g, vn0, ch.vtys[i])
     emit(&g, sc[np + i] + " = " + v.code + ";")
-  g.scopes.pop()
+  pop_scope(&g)
   emit(&g, on + "[" + j + "] = 1; " + live + "++; " + ip + "++;")
   emit(&g, "if (" + bad + "[" + j + "]) goto " + res + "_end;")
   if pf != "": emit(&g, pf)
@@ -20911,7 +21122,7 @@ fn chase_loop(var g: G, n: Node) -> Bool:
   else:
     let sp0 = chase_rename(&g, ch.step, ren)
     chase_gen(&g, sp0, sn, sc, np, fret, res, hops, bad + "[" + j + "]", pf)
-  g.scopes.pop()
+  pop_scope(&g)
   close(&g)
   g.spec = sspec
   g.spec_flag = sflag
@@ -20933,7 +21144,7 @@ fn chase_loop(var g: G, n: Node) -> Bool:
   g.loops.push(Loop([], [], false))
   block(&g, body, false)
   g.loops.pop()
-  g.scopes.pop()
+  pop_scope(&g)
   emit(&g, q + "++;")
   close(&g)
   g.call_subst.remove(site.call.id)
@@ -20964,7 +21175,7 @@ fn chase_loop(var g: G, n: Node) -> Bool:
   g.chase_skip[n.id] = true
   s_range(&g, r2)
   g.chase_skip.remove(n.id)
-  g.scopes.pop()
+  pop_scope(&g)
   close(&g)
   if g.rep_on and g.rep_mute == 0 and g.reports.len > 0:
     let last = g.reports.len - 1
@@ -21070,7 +21281,7 @@ fn chase_gen(var g: G, s: Node, sn: [Str], sc: [Str], np: Int, rty: Str, res: St
     let bv = new_var(&g, s.name, lt[0..lt.len - 1], bn, "ref", false, true, s.line)
     declare(&g, bv)
     chase_gen(&g, s.kids[1], sn, sc, np, rty, res, hops, flag, pf)
-    g.scopes.pop()
+    pop_scope(&g)
     close(&g)
     open(&g, "else {{")
     chase_gen(&g, s.kids[2], sn, sc, np, rty, res, hops, flag, pf)
@@ -21588,7 +21799,7 @@ fn each_str_pf(var g: G, n: Node) -> Bool:
         t = t.replace("vu_" + f + "_" + mt + "(", "vu_" + f + "p_" + mt + "(" + extra)
       g.lines[j] = t
   close(&g)
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
   close(&g)
   for m in names: rep_note(&g, "lookups in " + m + " fetched ahead in 3 stages")
@@ -22105,7 +22316,7 @@ fn each_split(var g: G, n: Node) -> Bool:
   let lpi = g.loops.pop()
   if root >= 0: g.vars[root].frozen.pop()
   close(&g)
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
   close(&g)
   let ends = ends_of(g, div, lpi.cont)
@@ -22286,7 +22497,7 @@ fn s_each(var g: G, n: Node) -> Bool:
   let lpi = g.loops.pop()
   if root >= 0: g.vars[root].frozen.pop()
   close(&g)
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
   close(&g)
   let ends = ends_of(g, div, lpi.cont)
@@ -23079,7 +23290,7 @@ fn lix_range(var g: G, n: Node) -> Int:
   r.kids.push(copy_node(n.kids[2]))
   let d = s_range(&g, r)
   lix_note(&g, n.line, "a search of " + m.list + ": through its index once that pays")
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
   close(&g)
   if d: return 2
@@ -23868,14 +24079,16 @@ fn soa_analyze(var s: Soa, items: [Node], own ety: {Int: Str}, json: [Str], targ
   if s.cands.len == 0: return false
   # (a candidate is split only for a loop over a list the first pass typed exactly [P] (soa_loops,
   # soa_touch): with no such list anywhere, every candidate is ruled out in the end)
+  # (and so is each candidate with no such list: it's ruled out now, which spares the walks below
+  # when that leaves none)
   var lists: {Str: Bool} = {}
   for p in s.cands: lists["[" + p + "]"] = true
-  var any = false
+  var seen: {Str: Bool} = {}
   for id, t in ety:
-    if t in lists:
-      any = true
-      break
-  if not any: return false
+    if t in lists: seen[t] = true
+  if seen.len == 0: return false
+  for p in copy_strs(s.cands):
+    if not (("[" + p + "]") in seen): soa_mark(&s, p)
   s.ety = ety
   for it in items:
     if it.k == "fn" and it.names.len > 0: s.generic[it.name] = true
@@ -25314,7 +25527,7 @@ fn acc_loop(var g: G, n: Node) -> Bool:
   g.rep_mute = rm
   t_marks_off(&g, t, saved)
   g.loops.pop()
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   var u = sc.unfreeze.len - 1
   while u >= 0:
     g.vars[sc.unfreeze[u]].frozen.pop()
@@ -26335,6 +26548,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     g.hc_names = {}
   else: jview_scan(&g, node, params)
   g.scopes = []
+  g.live = {}
   push_scope(&g, false)
   declare_consts(&g, node.kids[1])
   if not g.lean:
@@ -26600,12 +26814,12 @@ fn c_refs(text: Str, ids: {Str: Int}, pats: [Str], var refs: [Int], var vals: [I
       var j = i + pat.len
       if i == 0 or not is_name_char(text[i - 1]):
         while j < text.len and is_name_char(text[j]): j += 1
-        let nm = text[i..j]
-        if nm in ids:
-          refs.push(ids[nm])
+        let id = ids.get(text[i..j], -1)
+        if id >= 0:
+          refs.push(id)
           var k = j
           while k < text.len and text[k] == ' ': k += 1
-          if k >= text.len or text[k] != '(': vals.push(ids[nm])
+          if k >= text.len or text[k] != '(': vals.push(id)
       i = text.find(pat, j)
 
 # A function whose body calls C (VU_FFI_CK) asks at its start whether it runs inside a par loop.
@@ -27716,6 +27930,7 @@ fn has_call(e: Node) -> Bool:
 fn gen_consts(var g: G, items: [Node]) -> [Str]:
   var out: [Str] = []
   g.scopes = []
+  g.live = {}
   push_scope(&g, false)
   g.loops = []
   g.lines = []
@@ -31564,6 +31779,9 @@ fn sp_next(t: Str, from: Int) -> Int:
   var i = from
   let n = t.len
   while i < n:
+    # (bytes that start nothing it follows, skipped in a run: spaces, operators, punctuation)
+    while i < n and sp_dull(t[i]): i += 1
+    if i >= n: break
     let b = t[i]
     if b == '"' or b == '\'':
       i += 1
@@ -31587,6 +31805,10 @@ fn sp_next(t: Str, from: Int) -> Int:
     else: i += 1
   return n
 
+# not a name's character, a quote or a slash
+fn sp_dull(b: Byte) -> Bool:
+  return (b < '0' and b != '"' and b != '\'' and b != '/') or (b > '9' and b < 'A') or (b > 'Z' and b < 'a' and b != '_') or b > 'z'
+
 fn sp_end(t: Str, i: Int) -> Int:
   var j = i
   while j < t.len and is_name_char(t[j]): j += 1
@@ -31599,9 +31821,9 @@ fn sp_refs(t: Str, idx: {Str: Int}, var mark: [Int], stamp: Int, var calls: [Int
   var i = sp_next(t, 0)
   while i < t.len:
     let j = sp_end(t, i)
-    let s = t[i..j]
-    if s in idx:
-      let k = idx[s]
+    # (one lookup, of the name where it is)
+    let k = idx.get(t[i..j], -1)
+    if k >= 0:
       if mark[k] != stamp:
         mark[k] = stamp
         out.push(k)

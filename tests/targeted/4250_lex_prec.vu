@@ -1,0 +1,22 @@
+# attack: operators at every precedence level (precedence climbing), hex/float/tuple-index tokens, par/unordered as names, raw strings, chars
+# expect: output 31 7 5 -13 1271 182 9 2 97 x"y{z} \n true 8 true true
+fn main():
+  let a = 7
+  let b = 3
+  let x = a + b * 2 - a % b << 1 | 5 & 12 ^ 3
+  let y = a * b + a / b - (a - b) * 2 >> 1
+  let z = 1 | 2 ^ 6 & 3 + 4 * 5
+  let w = -a + b * -2
+  let h = 0x_ff + 0x10 + 1_000
+  let f = 1.5e2 + 2.0 + 3e1
+  let par = 4
+  let unordered = 5
+  var out = [0, 0, 0]
+  par for i in 0..3:
+    out[i] = i * par
+  let t = ((1, 2), 3)
+  let c = 'a'
+  let r = r#"x"y{z}"#
+  let q = r"\n"
+  let ok = a > b and not (a == b) or false
+  print("{x} {y} {z} {w} {h} {f} {par + unordered} {t.0.1} {c} {r} {q} {ok} {out[2]} {a >= 7} {a != b}")

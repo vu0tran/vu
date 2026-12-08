@@ -12533,3 +12533,114 @@ Attack rounds:
 4. **Round 8's seed** (above): found nothing more. Both halves fix it.
 
 Not done: Linux/gcc (no gcc here, and the bug is Apple clang's), the full gate.
+
+## Round 14D: front end and emit speed (branch vu-r14d)
+
+A second pass on the speed of `vu check` and of `vu build`, after Round 13D. The work is measured on
+four programs: the compiler (a frozen copy of vuc.vu), golint/main.vu, ts/vlint.vu and ts/vtsc.vu.
+Each number is instructions retired (`/usr/bin/time -l`), the median of 5 runs, with the old and new
+compiler alternating. Both compilers were built by `build.sh`. The builds run with `CC=true` and
+`VU_MEMO=off`, so they count the compiler's own work and not the C compiler's.
+
+**Profile.** `xctrace` Time Profiler samples resolved to lines with `atos`. The profile of
+`vuc check vuc.vu` was flat: no single function took more than 7%.
+- the lexer: 6.5%
+- `res_expr`: 3.6%
+- string concatenation: 3.5%
+- `count_names`: 3.3%
+- `parse_postfix`: 2.4%
+- token-kind tests: 2.2%
+- the rest: map lookups for names
+
+The emit half was flat too.
+- `s_parmap` took about 20%, inclusive, and `versioned` 12–14%. Both are mostly copies the output needs.
+- A dozen whole-program walks took 1–2% each: `len_literals`, `pure_walk`, `jz_lets`,
+  `ph_calls`, `rl_calls_self`, `oc_refs`, `wp_walk`, `thr_walk`, `nn_walk`, `hc_count`,
+  `unord_decls` and `has_loop`.
+- A build without `--emit-c` takes the split-build path: `split_build`, `sp_refs`, `sha256` and
+  the file writes. That path is about 20% of a cold build of a big program.
+
+**Changes.**
+1. **One lookup per name.**
+   - Scopes now keep a single live map from name to slot, plus an undo list per scope. `pop_scope`
+     and `take_scope` replay the undo list, restoring shadowed values and removing new ones.
+   - `lookup` is a single map get. Before, it walked the scope stack.
+   - Lambdas swap the live map along with their scopes. Comprehension variables go through
+     `scope_set`.
+2. **Binary operators by precedence climbing.** Before, the parser had one recursive level per
+   precedence level for every operand. Now `bin_level` and `bin_climb` handle all levels in one loop.
+   `parse_postfix` returns at once when the next token isn't an operator.
+3. **The lexer.**
+   - Keywords and common operators use static texts (`kw_text`, `op_text`), compared as views
+     with no allocation.
+   - Token kinds are integers while a token is made, and are named only when it is pushed.
+   - The token list is reserved up front.
+   - Interpolated strings copy each plain run at once. Before, they copied one byte at a time.
+4. **Checker details.**
+   - `static_type` does one cache lookup.
+   - `fp_ok` checks pairs of paths with `path_under`, which builds no strings.
+   - `count_names`, `fp_walk` and `pf_count` handle a leaf name inline. `fp_walk` gets only the
+     names counted more than once.
+   - `write_check` and `call_args` lend the write paths with `swap` and no longer copy them.
+   - `soa_analyze` marks a candidate bad from a set of the element types it has seen.
+5. **The split build.**
+   - `sp_next` skips runs of bytes that can't start a reference, in a loop the C compiler
+     vectorizes.
+   - `sp_refs` and `c_refs` look names up by view.
+
+Tried and dropped:
+- Reordering `Node`'s fields: no change in instructions or cycles.
+- A shortcut for `from_json`: every big program uses it.
+- A fast path in `res` for plain names: too small to keep.
+- `sha256`: it already uses the ARMv8 instructions.
+
+`count_names` is still quadratic (2–3 times the node count). Making it linear would need ids that
+change when a copied node's content changes, so it got only constant-factor work.
+
+**Results** (instructions, base = main + Round 14A, median of 5):
+
+| program | check | check --json --index | build --emit-c | build (split) |
+|---|---|---|---|---|
+| vuc.vu | 1.507 G → 1.430 G (−5.1%) | 1.548 G → 1.473 G (−4.9%) | 4.525 G → 4.339 G (−4.1%) | 5.823 G → 5.567 G (−4.4%) |
+| golint | 1.915 G → 1.839 G (−4.0%) | 1.928 G → 1.851 G (−4.0%) | 6.544 G → 6.200 G (−5.3%) | 8.197 G → 7.790 G (−5.0%) |
+| vlint | 5.865 G → 5.575 G (−4.9%) | 5.934 G → 5.657 G (−4.7%) | 16.58 G → 15.38 G (−7.2%) | 20.48 G → 18.95 G (−7.5%) |
+| vtsc | 3.326 G → 3.158 G (−5.1%) | 3.357 G → 3.195 G (−4.8%) | 16.70 G → 15.03 G (−10.0%) | 18.55 G → 16.90 G (−8.9%) |
+
+The first commit (changes 1–3 except integer token kinds, and part of 4) gave most of the check
+saving: −4.6%, −3.8%, −4.4% and −4.7%. Integer token kinds alone gave 0–0.5% on check. Split builds
+vary by ±2–3% from run to run (memory and the kernel); checks vary by ±0.2%.
+
+**Verification.** The output had to stay the same byte for byte, compared with a snapshot taken
+from the starting compiler. The snapshot covers every program in tests/targeted, selfhost, modules,
+memo, net and examples, and the four big programs: 6,853 files in all. For each program it holds:
+- the diagnostics of `check` and of `check --json`
+- `--checks` for the big programs
+- the release C (for the big programs with `VU_PARMAP=off`, plus the `.par.c`) and the debug C
+- `check --json --index`
+
+All of them were identical at each step. `build.sh` reached a fixed point.
+
+**Attack rounds.**
+- Round 1 wrote targeted tests 4250–4253. Each expected value was computed with Python.
+  - 4250: every precedence level, hex, float and tuple-index tokens, `par` and `unordered` used as
+    names, raw strings and characters.
+  - 4251: text runs in interpolation, escapes, doubled braces, strings inside `{...}`, and
+    multi-byte text.
+  - 4252: names coming back when their scope ends, closures, and comprehension variables.
+  - 4253: a block's name is unknown after the block.
+  The compiler had no errors. Three of my own test mistakes are not counted: a `par` loop changing
+  a shared variable, an escape Vu doesn't have, and zsh's `echo` turning `\n` into a newline in a
+  header.
+- The snapshot comparison was the other attack. It found nothing at any step.
+
+**Suites.**
+- `tests/run_targeted.sh`: 1796 passed, 0 failed.
+- `tests/run_tools.py`: 33 passed, 0 failed.
+- `tests/run_selfhost.sh`: 121 of 122 edge cases as expected. The two failures it reports come from
+  the setup, not this round:
+  - It reports the seed as stale. Its stage-1 build runs without `VU_MEMO=off`, which `build.sh`
+    uses, so its C includes the memoization runtime. The same stage built with `VU_MEMO=off`
+    matches `vuc_seed.c` byte for byte.
+  - `r22_13_chain_20000.vu` fails because Apple clang 21 crashes ("Illegal instruction: 4") on the
+    C for the chain. The starting compiler fails the same way, and the emitted C is unchanged
+    (it's in the snapshot).

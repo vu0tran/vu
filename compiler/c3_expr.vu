@@ -264,10 +264,12 @@ fn probe_type(var g: G, e: Node) -> Str:
   return r.ty
 
 fn static_type(var g: G, e: Node) -> Str:
-  if not (e.id in g.scache):
-    let t = static_type_uncached(&g, e)
-    g.scache[e.id] = t
-  return g.scache[e.id] + ""
+  # (one lookup when it's known: no type is "\0")
+  let c = g.scache.get(e.id, "\0")
+  if c != "\0": return c
+  let t = static_type_uncached(&g, e)
+  g.scache[e.id] = t + ""
+  return t
 
 # the static type of an arithmetic expression when the program defines operators: the operator
 # function's result when one operand is a struct or enum, "" when that's not known
@@ -2384,6 +2386,8 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   swap(&s_lines, &g.lines)
   var s_scopes: [Scope] = []
   swap(&s_scopes, &g.scopes)
+  var s_live: {Str: Int} = {}
+  swap(&s_live, &g.live)
   var s_loops: [Loop] = []
   swap(&s_loops, &g.loops)
   var s_rest: [Rest] = []
@@ -2496,6 +2500,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.ffi_ck = s_ffi
   swap(&s_lines, &g.lines)
   swap(&s_scopes, &g.scopes)
+  swap(&s_live, &g.live)
   swap(&s_loops, &g.loops)
   swap(&s_rest, &g.rest)
   swap(&s_pfk, &g.pf_key)
@@ -2692,7 +2697,7 @@ fn lam_inline_code(var g: G, e: Node, num: Int) -> CT:
     declare(&g, pv)
   let ret = g.lam_rets[num] + ""
   let b = value(&g, ln.kids[1], ret)
-  g.scopes.pop()
+  pop_scope(&g)
   let rv = tmp(&g)
   return CT("({{ " + decls + ct(g, ret) + " " + rv + " = " + b.code + "; " + rv + "; }})", ret)
 
@@ -3017,7 +3022,7 @@ fn oc_gen(var g: G, e: Node, x: Node, call: Bool) -> GR:
   if rt != "~void":
     reg(&g, rt)
     if code != res: emit(&g, res + " = " + code + ";")
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
   var u = sc.unfreeze.len - 1
   while u >= 0:

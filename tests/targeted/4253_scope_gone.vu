@@ -1,0 +1,8 @@
+# attack: a name declared in a block is gone after it
+# expect: reject unknown name 'j'
+fn main():
+  let k = 1
+  if k > 0:
+    let j = 2
+    print("{j}")
+  print("{j + k}")
