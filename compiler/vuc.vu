@@ -21877,7 +21877,12 @@ fn append_interp(var g: G, rhs: Node, target: Str):
     let sp = part.k != "text" and not fmt_padded(&g, part) and probe_type(&g, part.kids[0]) == "Str"
     plain.push(sp)
     if part.k != "text" and not sp: all_plain = false
-  if all_plain and rhs.kids.len >= APPEND_PIECES:
+  # (at most APPEND_PIECES_MAX pieces that aren't text: each one's borrow wraps the call in another
+  # ({ ... }), and the seed is compiled without -fbracket-depth, whose default limit is 256)
+  var nvals = 0
+  for part in rhs.kids:
+    if part.k != "text": nvals += 1
+  if all_plain and rhs.kids.len >= APPEND_PIECES and nvals <= APPEND_PIECES_MAX:
     append_pieces(&g, rhs, target)
     return
   var sl: [Str] = []
@@ -21905,6 +21910,7 @@ fn append_interp(var g: G, rhs: Node, target: Str):
 # naming 4 strings) took 2.5 s of clang's time each inline, and as large a table built at run time
 # 1-2.5 s of its code generator's (one basic block of 2,000 stores).
 const APPEND_PIECES = 8
+const APPEND_PIECES_MAX = 64
 
 fn append_pieces(var g: G, rhs: Node, target: Str):
   var bs: [Bw] = []
