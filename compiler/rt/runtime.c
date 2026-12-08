@@ -1857,6 +1857,24 @@ static inline void vu_str_put(vu_str *s, const uint8_t *p, int64_t n) {
     vu_copy_small(s->data + s->len, p, n);
     s->len += n;
 }
+/* s += "...{x}..." of many pieces (append_pieces): d[0..n) each text (p, n bytes) or, with p NULL, the
+   string a[n]; their total reserved once, then each copied */
+typedef struct { const char *p; int64_t n; } vu_tpiece;
+__attribute__((noinline)) VU_ONCE void vu_str_tmpl(vu_str *s, const vu_tpiece *d, int64_t n, const vu_str *const *a);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_str_tmpl(vu_str *s, const vu_tpiece *d, int64_t n, const vu_str *const *a) {
+    int64_t t = 0;
+    for (int64_t i = 0; i < n; i++) t += d[i].p ? d[i].n : a[d[i].n]->len;
+    vu_str_reserve(s, t);
+    for (int64_t i = 0; i < n; i++) {
+        const uint8_t *p = (const uint8_t *)d[i].p;
+        int64_t k = d[i].n;
+        if (!p) { p = a[k]->data; k = a[k]->len; }
+        vu_copy_small(s->data + s->len, p, k);   /* (most pieces are a few bytes: no call of memcpy) */
+        s->len += k;
+    }
+}
+#endif
 static inline void vu_str_cat(vu_str *s, const vu_str *t) {
     if (__builtin_expect(s == t, 0)) {  /* s += s: copy the length first, since growing s moves its bytes */
         int64_t n = s->len;

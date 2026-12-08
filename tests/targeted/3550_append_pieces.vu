@@ -1,0 +1,27 @@
+# attack: s += an interpolation of 8 or more text and Str pieces (one call with a constant table, append_pieces): fields, list items, empty and non-ASCII pieces, calls, repeated places, 7 pieces and a non-Str piece (the inline way), a var parameter's field
+# expect: output 22500 499e7c1849076b8d nmnmnmnmnmnmnm preanmbécdnme3fnmg [] 0 q-<1>w0ab|c|abc|ab-<18>w1ab|c|abc|ab-<36>w2ab|c|abc|ab
+type P:
+  name: Str
+  tags: [Str]
+
+fn word(i: Int) -> Str:
+  return "w{i}"
+
+fn add(var q: P, i: Int):
+  q.name += "{q.tags[0]}<{q.name.len}>{word(i)}{q.tags[1]}|{q.tags[2]}|{q.tags[1] + q.tags[2]}|{q.tags[1]}"
+
+fn main():
+  let p = P("nm", ["", "é", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"])
+  var s = ""
+  for i in 0..300:
+    let w = word(i)
+    s += "<{p.name}>{w}|{p.tags[0]}|{p.tags[1]}|{p.tags[2]}|{word(i * 7)}|{w}{w}{w}|end\n"
+  var t = ""
+  t += "{p.name}{p.name}{p.name}{p.name}{p.name}{p.name}{p.name}"
+  var u = "pre"
+  u += "a{p.name}b{p.tags[1]}c{p.tags[0]}d{p.name}e{3}f{p.name}g"
+  var e = ""
+  e += "{p.tags[0]}{p.tags[0]}{p.tags[0]}{p.tags[0]}{p.tags[0]}{p.tags[0]}{p.tags[0]}{p.tags[0]}"
+  var q = P("q", ["-", "ab", "c"])
+  for i in 0..3: add(&q, i)
+  print("{s.len} {sha256(s).hex()[0..16]} {t} {u} [{e}] {e.len} {q.name}")

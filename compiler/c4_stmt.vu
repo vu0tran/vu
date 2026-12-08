@@ -8773,16 +8773,27 @@ fn append_fused(var g: G, n: Node, target: Str) -> Bool:
 
 # s += "...{x}...": each piece put into s
 fn append_interp(var g: G, rhs: Node, target: Str):
-  var sl: [Str] = []
+  # (which pieces are plain Strs, worked out once: probe_type may compile the piece to find out)
+  var plain: [Bool] = []
+  var all_plain = true
   for part in rhs.kids:
+    let sp = part.k != "text" and not fmt_padded(&g, part) and probe_type(&g, part.kids[0]) == "Str"
+    plain.push(sp)
+    if part.k != "text" and not sp: all_plain = false
+  if all_plain and rhs.kids.len >= APPEND_PIECES:
+    append_pieces(&g, rhs, target)
+    return
+  var sl: [Str] = []
+  for pi in 0..rhs.kids.len:
+    let part = rhs.kids[pi]
     if part.k == "text":
       sl.push("vu_str_room(&" + target + ", {part.v.len}); vu_str_put(&" + target + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
       continue
     let x = part.kids[0]
-    if fmt_padded(&g, part):
+    if not plain[pi] and fmt_padded(&g, part):
       sl.push(fmt_pad_piece(&g, part, target))
       continue
-    if probe_type(&g, x) == "Str":
+    if plain[pi]:
       let b = bw_begin(&g, x, "")
       let r = bw_end(&g, x, b, "({{ vu_str_room(&" + target + ", (" + b.code + ").len); vu_str_put(&" + target + ", (" + b.code + ").data, (" + b.code + ").len); }})", "~void")
       sl.push(r.code + ";")
@@ -8790,6 +8801,60 @@ fn append_interp(var g: G, rhs: Node, target: Str):
       let fo = fmt_one(&g, x, part)
       sl.push(fmt_cat(target, fo.code, fo.ty))
   emit(&g, "{{ " + join(sl, " ") + " }}")
+
+# s += "...{x}..." of at least 8 pieces, every one text or a plain Str (append_interp): one call with the pieces in a
+# constant table (text, or which Str argument) and the distinct Strs in a list, instead of each piece's
+# reserve and copy inline. The compiler's own map templates (map_code_ic: one statement of 490 pieces
+# naming 4 strings) took 2.5 s of clang's time each inline, and as large a table built at run time
+# 1-2.5 s of its code generator's (one basic block of 2,000 stores).
+const APPEND_PIECES = 8
+
+fn append_pieces(var g: G, rhs: Node, target: Str):
+  var bs: [Bw] = []
+  var xs: [Int] = []
+  var ents: [Str] = []
+  var args: [Str] = []
+  var keys: [Str] = []   # (each argument's place, when re-reading it gives the same string: one entry for all)
+  for pi in 0..rhs.kids.len:
+    let part = rhs.kids[pi]
+    if part.k == "text":
+      if part.v.len > 0: ents.push("{{" + cstr(part.v) + ", {part.v.len}}}")
+      continue
+    let b = bw_begin(&g, part.kids[0], "")
+    var key = ""
+    if b.mode == 1: key = "1" + b.gcode
+    elif b.mode == 2: key = "2" + b.code
+    var ai = -1
+    if key != "":
+      for j in 0..keys.len:
+        if ai < 0 and keys[j] == key: ai = j
+    if ai < 0:
+      ai = args.len
+      args.push("&(" + b.code + ")")
+      keys.push(key)
+    ents.push("{{NULL, {ai}}}")
+    bs.push(b)
+    xs.push(pi)
+  if ents.len == 0: return
+  let tab = tmp(&g)
+  var call = "vu_str_tmpl(&" + target + ", " + tab + ", {ents.len}, NULL)"
+  if args.len > 0: call = "vu_str_tmpl(&" + target + ", " + tab + ", {ents.len}, (const vu_str *const[]){{" + join(args, ", ") + "}})"
+  let rc = "({{ static const vu_tpiece " + tab + "[] = {{" + join(ents, ", ") + "}}; " + call + "; }})"
+  # (each borrow's wrapper around the next, as nested bw_end calls make them, but each wrapper's text
+  # made around a mark and the pieces joined once: wrapping the whole each time copied it 200 times)
+  var pre: [Str] = []
+  var post: [Str] = []
+  for k in 0..bs.len:
+    let w = bw_end(&g, rhs.kids[xs[k]].kids[0], bs[k], "\0", "~void").code
+    let at = w.find("\0")
+    pre.push(w[0..at])
+    post.push(w[at + 1..w.len])
+  var tail = ""
+  var k = post.len - 1
+  while k >= 0:
+    tail += post[k]
+    k -= 1
+  emit(&g, join(pre, "") + rc + tail + ";")
 
 fn has_orelse(e: Node) -> Bool:
   if e.k == "orelse": return true

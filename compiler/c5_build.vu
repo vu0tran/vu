@@ -5617,7 +5617,7 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   fs.write(pdir + "/head.h", head) else 0
   var objs: [Str] = []
   var jobs = 0
-  var job_size: [Int] = []   # (each job's C, in bytes, by job number: the biggest start first)
+  var job_size: [Int] = []   # (each job's C, in lines, by job number: the biggest start first)
   # (the header and options, hashed once; with a glue header, which every part includes, its text)
   var hglue = ""
   if head.find(".h\"\n", 0) >= 0: hglue = glue
@@ -5661,10 +5661,12 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
     if i > 0 and pch != "": cmd += "-DVU_PART -include-pch " + shq(pch) + " "
     cmd += "-c " + shq(c) + " -o " + shq(tmp) + " && mv " + shq(tmp) + " " + shq(obj)
     fs.write(pdir + "/job{i}.sh", cmd + "\n") else 0
-    # (part 0 parses the whole header and compiles the runtime's VU_ONCE functions: about a part of a
-    # sixteenth of the header's size)
-    var weight = src.len
-    if i == 0: weight += head.len / 16
+    # (a part's lines foretell its time better than its bytes: 0.86-0.87 against 0.64-0.81 correlated
+    # over the compiler's and vgolint's parts, whose long string literals made bytes overstate some;
+    # part 0 parses the whole header and compiles the runtime's VU_ONCE functions, about a part of a
+    # sixth of the header's lines)
+    var weight = src.count("\n")
+    if i == 0: weight += head.count("\n") / 6
     job_size.push(weight * 1000000 + i)
     jobs += 1
   var rc = 0
