@@ -1,0 +1,162 @@
+# attack: map lookups of one key found once per block (probe fusion): the map rehashed, cleared, swapped, replaced whole and changed through a var call between lookups of the same key, the key changed by += and through &, a loop that removes and re-adds the key, sibling fields written, Str keys with the hash cache, a list value pushed to while other keys go in, a closure reading the entry
+# expect: output 1275178412863 1 301 102 1 201 1
+type E:
+  owner: {Int: Int}
+  log: [Int]
+  names: {Str: Int}
+
+type W:
+  e: E
+  n: Int
+
+fn clear_owner(var e: E):
+  e.owner = {}
+
+fn add_many(var e: E, base: Int):
+  for j in 0..300: e.owner[base + j * 7] = j
+
+fn bump(var x: Int):
+  x += 1
+
+fn t_rehash(var e: E, k: Int) -> Int:
+  var s = 0
+  if k in e.owner:
+    s += e.owner[k]
+    for j in 0..500: e.owner[100000 + j * 13] = j
+    s += e.owner[k]
+    e.owner[k] = e.owner[k] + 1
+    s += e.owner[k]
+  return s
+
+fn t_call(var e: E, k: Int) -> Int:
+  var s = 0
+  if k in e.owner:
+    s += e.owner[k]
+    add_many(&e, 5000)
+    s += e.owner[k] * 2
+    clear_owner(&e)
+    if k in e.owner: s += 1000
+    e.owner[k] = 9
+    s += e.owner[k]
+  return s
+
+fn t_key(m: {Int: Int}, k0: Int) -> Int:
+  var k = k0
+  var s = 0
+  if k in m:
+    s += m[k]
+    k += 1
+    if k in m: s += m[k] * 10
+    bump(&k)
+    if k in m: s += m[k] * 100
+  return s
+
+fn t_loop(var e: E, k: Int) -> Int:
+  var s = 0
+  var i = 0
+  while i < 6:
+    if k in e.owner: s += e.owner[k]
+    e.owner[k] = i * 3
+    if i == 2: e.owner.remove(k)
+    if i == 4: add_many(&e, 70000 + i)
+    s += e.owner.get(k, -1)
+    i += 1
+  return s
+
+fn t_sib(var e: E, k: Int) -> Int:
+  var s = 0
+  if k < 0 or not (k in e.owner): return -1
+  for j in 0..100: e.log.push(j)
+  e.names["x{k}"] = k
+  s += e.owner[k] + e.log.len
+  e.owner[k] += 5
+  s += e.owner[k]
+  return s
+
+fn t_whole(var w: W, k: Int) -> Int:
+  var s = 0
+  if k in w.e.owner:
+    s += w.e.owner[k]
+    w.e = E({k: 77}, [], {})
+    s += w.e.owner[k]
+    w.n += 1
+    s += w.e.owner[k]
+  return s
+
+fn t_str(var e: E, k: Str) -> Int:
+  var s = 0
+  if k in e.names:
+    s += e.names[k]
+    e.names[k + "!"] = 3
+    for j in 0..200: e.names["n{j}"] = j
+    s += e.names[k]
+    e.names[k] += 10
+    s += e.names[k]
+    e.names.remove(k)
+    s += e.names.get(k, -5)
+  return s
+
+fn t_shadow(m: {Int: Int}, k: Int) -> Int:
+  var s = 0
+  if k in m:
+    s += m[k]
+    if true:
+      let j = 2
+      s += m[j] * 1000
+    s += m[k]
+  return s
+
+fn t_swap(var e: E, var o: {Int: Int}, k: Int) -> Int:
+  var s = 0
+  if k in e.owner:
+    s += e.owner[k]
+    swap(&e.owner, &o)
+    s += e.owner.get(k, -100)
+  return s
+
+fn t_lists(var m: {Int: [Int]}, k: Int) -> Int:
+  if not (k in m): m[k] = []
+  m[k].push(4)
+  m[k].push(5)
+  for j in 0..50: m[j + 1000] = [j]
+  m[k].push(len_of(m[k]))
+  var s = 0
+  for x in m[k]: s += x
+  return s
+
+fn len_of(xs: [Int]) -> Int:
+  return xs.len
+
+fn t_closure(m: {Int: Int}, k: Int) -> Int:
+  var s = 0
+  if k in m:
+    let f = fn(j: Int) -> Int => m[k] + j
+    s += f(3) + m[k]
+  return s
+
+fn main():
+  var e = E({}, [], {})
+  for i in 0..40: e.owner[i * 3] = i % 5 + 1
+  var total = t_rehash(&e, 6)
+  total = total * 7 + t_call(&e, 9)
+  var m: {Int: Int} = {}
+  for i in 0..20: m[i] = i * i
+  total = total * 7 + t_key(m, 4)
+  var e2 = E({}, [], {})
+  total = total * 7 + t_loop(&e2, 11)
+  var e3 = E({3: 4}, [1, 2], {})
+  total = total * 7 + t_sib(&e3, 3)
+  total = total * 7 + t_sib(&e3, 5)
+  var w = W(E({8: 1}, [], {}), 0)
+  total = total * 7 + t_whole(&w, 8)
+  var e4 = E({}, [], {"abc": 5})
+  total = total * 7 + t_str(&e4, "abc")
+  total = total * 7 + t_shadow(m, 5)
+  var o: {Int: Int} = {1: 2}
+  var e5 = E({1: 50}, [], {})
+  total = total * 7 + t_swap(&e5, &o, 1)
+  var ml: {Int: [Int]} = {}
+  total = total * 7 + t_lists(&ml, 3)
+  total = total * 7 + t_lists(&ml, 3)
+  total = total * 7 + t_closure(m, 6)
+  print("{total} {e.owner.len} {e2.owner.len} {e3.log.len} {w.n} {e4.names.len} {o.len}")

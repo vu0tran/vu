@@ -66,6 +66,8 @@ fn place_at(var g: G, e: Node) -> Place:
         let want = "{b.root}|" + e.kids[1].name + "|"
         for ke in g.known_ents:
           if ke.startswith(want): return Place(true, b.root, "(*" + ke[want.len..ke.len] + ")", map_val(b.ty), false, b.ro)
+      let pe = pf_ptr(g, e.kids[0], e.kids[1])
+      if pe != "": return Place(true, b.root, "(*({{ if ((uintptr_t)" + pe + " <= 1) " + pe + " = " + mfn(g, "mget", b.ty, e.kids[1]) + "&" + b.code + ", " + kr + ", {e.line}); " + pe + "; }}))", map_val(b.ty), false, b.ro)
       return Place(true, b.root, "(*" + mfn(g, "mget", b.ty, e.kids[1]) + "&" + b.code + ", " + kr + ", {e.line}))", map_val(b.ty), false, b.ro)
     if tkind(g, b.ty) != "list":
       err(g, e.line, "can't index a " + tn(b.ty) + "; only lists, strings and maps can be indexed")
@@ -1242,7 +1244,10 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     var kb = Bw(0, "", "", "", "", no_place())
     if is_set(bm.ty): kb = elem_begin(&g, e.kids[0], key)
     else: kb = key_begin(&g, e.kids[0], key)
-    let inner = bw_end(&g, e.kids[0], kb, mfn(g, "mhas", bm.ty, e.kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ")", "Bool")
+    var probe = mfn(g, "mhas", bm.ty, e.kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ")"
+    let pe = pf_ptr(g, e.kids[1], e.kids[0])
+    if pe != "" and not is_set(bm.ty): probe = "({{ (uintptr_t)" + pe + " > 1 || (" + pe + " = " + mfn(g, "mfindv", bm.ty, e.kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ")) != NULL; }})"
+    let inner = bw_end(&g, e.kids[0], kb, probe, "Bool")
     return bw_end(&g, e.kids[1], bm, inner.code, inner.ty)
   if op == "|" or op == "&" or op == "-" or op == "^":
     let st = probe_type(&g, e.kids[0])
@@ -2338,6 +2343,17 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   swap(&s_loops, &g.loops)
   var s_rest: [Rest] = []
   swap(&s_rest, &g.rest)
+  # (the probe-fusion entries are the enclosing function's: pf_open)
+  var s_pfk: [Str] = []
+  swap(&s_pfk, &g.pf_key)
+  var s_pfn: [Str] = []
+  swap(&s_pfn, &g.pf_names)
+  var s_pfe: [Str] = []
+  swap(&s_pfe, &g.pf_ev)
+  var s_pfv: [Str] = []
+  swap(&s_pfv, &g.pf_vt)
+  var s_pfo: [Int] = []
+  swap(&s_pfo, &g.pf_off)
   let s_ind = g.ind
   let s_par = g.par_on
   let s_fails = g.fails
@@ -2435,6 +2451,11 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   swap(&s_scopes, &g.scopes)
   swap(&s_loops, &g.loops)
   swap(&s_rest, &g.rest)
+  swap(&s_pfk, &g.pf_key)
+  swap(&s_pfn, &g.pf_names)
+  swap(&s_pfe, &g.pf_ev)
+  swap(&s_pfv, &g.pf_vt)
+  swap(&s_pfo, &g.pf_off)
   g.ind = s_ind
   g.par_on = s_par
   g.fails = s_fails

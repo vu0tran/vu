@@ -459,6 +459,13 @@ type G:
   n32: {Str: Bool} = {}     # "Struct.field" of the fields declared Int32 (stored as int32_t, typed Int)
   known_ents: [Str] = []    # "var|key|cvar": inside `if key in m:`, m[key] is *cvar, found once (if_chain)
   hc_names: {Str: Bool} = {}   # names that are the key of two or more map lookups in the function being made (hc_decl)
+  # (probe fusion, pf_* in c4_stmt.vu: the entries of m[k] found once in the rest of a block)
+  pf_on: Bool = true       # (VU_PF=0: off, for measuring)
+  pf_key: [Str] = []        # "rootvar|chain|keyvar"
+  pf_names: [Str] = []      # "root|chain|key" (names, for pf_stmt_w)
+  pf_ev: [Str] = []         # the C pointer: (VC *)1 not looked up yet, NULL missing, else the entry's value
+  pf_vt: [Str] = []         # its C value type
+  pf_off: [Int] = []        # > 0: not used (a statement being made may change the map or the key)
 
 fn new_gen(ctx: Ctx, var files: [Ctx]) -> G:
   var cps: [Str] = []

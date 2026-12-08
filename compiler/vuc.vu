@@ -4597,6 +4597,13 @@ type G:
   n32: {Str: Bool} = {}     # "Struct.field" of the fields declared Int32 (stored as int32_t, typed Int)
   known_ents: [Str] = []    # "var|key|cvar": inside `if key in m:`, m[key] is *cvar, found once (if_chain)
   hc_names: {Str: Bool} = {}   # names that are the key of two or more map lookups in the function being made (hc_decl)
+  # (probe fusion, pf_* in c4_stmt.vu: the entries of m[k] found once in the rest of a block)
+  pf_on: Bool = true       # (VU_PF=0: off, for measuring)
+  pf_key: [Str] = []        # "rootvar|chain|keyvar"
+  pf_names: [Str] = []      # "root|chain|key" (names, for pf_stmt_w)
+  pf_ev: [Str] = []         # the C pointer: (VC *)1 not looked up yet, NULL missing, else the entry's value
+  pf_vt: [Str] = []         # its C value type
+  pf_off: [Int] = []        # > 0: not used (a statement being made may change the map or the key)
 
 fn new_gen(ctx: Ctx, var files: [Ctx]) -> G:
   var cps: [Str] = []
@@ -6651,6 +6658,8 @@ fn place_at(var g: G, e: Node) -> Place:
         let want = "{b.root}|" + e.kids[1].name + "|"
         for ke in g.known_ents:
           if ke.startswith(want): return Place(true, b.root, "(*" + ke[want.len..ke.len] + ")", map_val(b.ty), false, b.ro)
+      let pe = pf_ptr(g, e.kids[0], e.kids[1])
+      if pe != "": return Place(true, b.root, "(*({{ if ((uintptr_t)" + pe + " <= 1) " + pe + " = " + mfn(g, "mget", b.ty, e.kids[1]) + "&" + b.code + ", " + kr + ", {e.line}); " + pe + "; }}))", map_val(b.ty), false, b.ro)
       return Place(true, b.root, "(*" + mfn(g, "mget", b.ty, e.kids[1]) + "&" + b.code + ", " + kr + ", {e.line}))", map_val(b.ty), false, b.ro)
     if tkind(g, b.ty) != "list":
       err(g, e.line, "can't index a " + tn(b.ty) + "; only lists, strings and maps can be indexed")
@@ -7827,7 +7836,10 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
     var kb = Bw(0, "", "", "", "", no_place())
     if is_set(bm.ty): kb = elem_begin(&g, e.kids[0], key)
     else: kb = key_begin(&g, e.kids[0], key)
-    let inner = bw_end(&g, e.kids[0], kb, mfn(g, "mhas", bm.ty, e.kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ")", "Bool")
+    var probe = mfn(g, "mhas", bm.ty, e.kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ")"
+    let pe = pf_ptr(g, e.kids[1], e.kids[0])
+    if pe != "" and not is_set(bm.ty): probe = "({{ (uintptr_t)" + pe + " > 1 || (" + pe + " = " + mfn(g, "mfindv", bm.ty, e.kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ")) != NULL; }})"
+    let inner = bw_end(&g, e.kids[0], kb, probe, "Bool")
     return bw_end(&g, e.kids[1], bm, inner.code, inner.ty)
   if op == "|" or op == "&" or op == "-" or op == "^":
     let st = probe_type(&g, e.kids[0])
@@ -8923,6 +8935,17 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   swap(&s_loops, &g.loops)
   var s_rest: [Rest] = []
   swap(&s_rest, &g.rest)
+  # (the probe-fusion entries are the enclosing function's: pf_open)
+  var s_pfk: [Str] = []
+  swap(&s_pfk, &g.pf_key)
+  var s_pfn: [Str] = []
+  swap(&s_pfn, &g.pf_names)
+  var s_pfe: [Str] = []
+  swap(&s_pfe, &g.pf_ev)
+  var s_pfv: [Str] = []
+  swap(&s_pfv, &g.pf_vt)
+  var s_pfo: [Int] = []
+  swap(&s_pfo, &g.pf_off)
   let s_ind = g.ind
   let s_par = g.par_on
   let s_fails = g.fails
@@ -9020,6 +9043,11 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   swap(&s_scopes, &g.scopes)
   swap(&s_loops, &g.loops)
   swap(&s_rest, &g.rest)
+  swap(&s_pfk, &g.pf_key)
+  swap(&s_pfn, &g.pf_names)
+  swap(&s_pfe, &g.pf_ev)
+  swap(&s_pfv, &g.pf_vt)
+  swap(&s_pfo, &g.pf_off)
   g.ind = s_ind
   g.par_on = s_par
   g.fails = s_fails
@@ -13787,6 +13815,20 @@ fn stmts(var g: G, b: Node) -> Bool:
       for j in i + 1..b.kids.len:
         if ok and not rgn_reads(g, b.kids[j], b.kids[i].name): ok = false
       if ok: g.rgn_ok[b.kids[i].id] = true
+  # (probe fusion: the pairs whose entry opens at each statement, pf_open)
+  let pf_n0 = g.pf_key.len
+  var pf_cs: [{Str: Int}] = []
+  var pf_rem: {Str: Int} = {}
+  if g.pf_on and not g.par_on:
+    var any = false
+    for i in 0..b.kids.len:
+      var c: {Str: Int} = {}
+      pf_count(b.kids[i], 1, &c)
+      for p, n in c:
+        pf_rem[p] = pf_rem.get(p, 0) + n
+        any = true
+      pf_cs.push(c)
+    if not any: pf_cs = []
   for i in 0..b.kids.len:
     let st = b.kids[i]
     if div:
@@ -13811,6 +13853,20 @@ fn stmts(var g: G, b: Node) -> Bool:
     elif not g.par_on: emit(&g, "VU_AT_TOP({st.line});")
     if g.ph_pre.len > 0 and st.id in g.ph_pre and not g.par_on: emit(&g, g.ph_pre[st.id] + "")
     if g.gpf_pre.len > 0 and st.id in g.gpf_pre: emit(&g, g.gpf_pre[st.id] + "")
+    if pf_cs.len > 0:
+      var firsts: [Str] = []
+      for p, n in pf_cs[i]:
+        if pf_rem[p] >= 2: firsts.push(p + "")
+        pf_rem[p] = pf_rem[p] - n
+      if firsts.len > 0: pf_open(&g, st, firsts)
+    # (a statement that may change an entry's map or key: pf_stmt_w)
+    var pfw: [Int] = []
+    if g.pf_key.len > 0 and not g.par_on:
+      for j in 0..g.pf_key.len:
+        let nm = g.pf_names[j].split("|")
+        let w = pf_stmt_w(st, nm[0], nm[1], nm[2])
+        pfw.push(w)
+        if w == 2: g.pf_off[j] += 1
     hoist_tries(&g, st)
     if g.fj_first.len > 0 and st.id in g.fj_first and i + 1 < b.kids.len and g.fj_cur != "" and g.fj_first[st.id].endswith("|l"):
       div = fj_lets(&g, st, b.kids[i + 1], st, false)
@@ -13825,7 +13881,16 @@ fn stmts(var g: G, b: Node) -> Bool:
     if g.pf_lets.len > 0 and st.id in g.pf_lets:
       let spec = g.pf_lets[st.id] + ""
       emit_prefetch(&g, spec)
+    for j in 0..pfw.len:
+      if pfw[j] == 2: g.pf_off[j] -= 1
+      if pfw[j] >= 1 and not div: emit(&g, g.pf_ev[j] + " = (" + g.pf_vt[j] + " *)1;")
     g.src_line = outer
+  while g.pf_key.len > pf_n0:
+    g.pf_key.pop()
+    g.pf_names.pop()
+    g.pf_ev.pop()
+    g.pf_vt.pop()
+    g.pf_off.pop()
   g.rest.pop()
   return div
 
@@ -16702,6 +16767,169 @@ fn only_indexed(e: Node, m: Str, k: Str) -> Bool:
     if not only_indexed(x, m, k): return false
   return true
 
+# ---- Probe fusion
+# The lookups of one key k in one map m (a variable or a field chain of one, k a variable) in the rest
+# of a block: `k in m`, m[k] read or changed in place. When the rest names the pair twice or more
+# (a use inside a loop counts twice), a pointer to the entry's value is kept beside it, (VC *)1 until
+# a lookup fills it (NULL: missing), and each lookup takes the entry from there once it's known:
+# `if o < 0 or not (o in e.owner): return -1` then `e.owner[o]` is one probe, not two. The pointer is
+# always either unknown, missing, or m's entry for k as they are: a statement that may change m (other
+# than m[k] = v, which doesn't move an entry that exists, or a sibling field of the chain) or k makes
+# the lookups in it plain and sets the pointer back to unknown after it (pf_stmt_w); a loop or an
+# expression that may change them is plain throughout. Maps are reached only through their variable
+# (no aliasing, no globals, closures can't change what they capture), so these are all the ways.
+
+# "chain" of e: a variable or a field chain of one ("e.owner"), else ""
+fn pf_chain(e: Node) -> Str:
+  if e.k == "name": return e.name + ""
+  if e.k == "field" and e.kids.len > 0:
+    let b = pf_chain(e.kids[0])
+    if b != "": return b + "." + e.name
+  return ""
+
+fn pf_root(c: Str) -> Str:
+  let d = find_byte(c, '.', 0)
+  if d < 0: return c + ""
+  return c[0..d]
+
+# The pairs e reads ("chain|key" -> uses; w: the weight of one, 2 inside a loop)
+fn pf_count(e: Node, w: Int, var out: {Str: Int}):
+  if e.k == "lambda" or e.k == "fnstmt": return
+  if e.k == "bin" and e.op == "in" and e.kids.len == 2 and e.kids[0].k == "name":
+    let c = pf_chain(e.kids[1])
+    if c != "": out[c + "|" + e.kids[0].name] = out.get(c + "|" + e.kids[0].name, 0) + w
+  if e.k == "index" and e.kids.len == 2 and e.kids[1].k == "name":
+    let c = pf_chain(e.kids[0])
+    if c != "": out[c + "|" + e.kids[1].name] = out.get(c + "|" + e.kids[1].name, 0) + w
+  if e.k == "assign" and e.op == "=" and e.kids.len == 2 and e.kids[0].k == "index":
+    # (m[k] = v: an insert does its own probe; only what's inside the target is read)
+    for x in e.kids[0].kids: pf_count(x, w, &out)
+    pf_count(e.kids[1], w, &out)
+    return
+  var w2 = w
+  if e.k == "while" or e.k == "each" or e.k == "for": w2 = 2
+  for x in e.kids: pf_count(x, w2, &out)
+
+# The type of chain mc from variable rv: a struct field at each step ("" when it isn't one)
+fn pf_type(g: G, rv: Int, mc: Str) -> Str:
+  let fs = mc.split(".")
+  var t = g.vars[rv].ty + ""
+  for j in 1..fs.len:
+    if tkind(g, t) != "struct": return ""
+    t = struct_field(g, t, fs[j])
+    if t == "": return ""
+  return t
+
+# Whether writing target t (an assignment's, a &'s, a method's receiver) may change map chain mc
+# (root r) or key k: t is k, or under r and not a sibling of the chain or inside m[k]'s value
+fn pf_bad_target(t: Node, r: Str, mc: Str, k: Str) -> Bool:
+  let rn = root_name_node(t)
+  if rn == "" or (rn != r and rn != k): return false
+  if rn == k: return true
+  # (the accessors from the root: ".f" fields, "[k]" for an index by name k, "[" any other)
+  var path: [Str] = []
+  pf_path(t, k, &path)
+  let fs = mc.split(".")
+  # (fs[0] is the root)
+  for j in 1..fs.len:
+    if j - 1 >= path.len: return true          # the chain, or a part of it, as a whole
+    if path[j - 1] != "." + fs[j]:
+      return not path[j - 1].startswith(".")   # a sibling field: not the map
+  if path.len < fs.len: return true
+  return path[fs.len - 1] != "[k]"              # m itself, or m[other]
+
+# The accessors of t from its root: ".f" for a field, "[k]" for an index by name k, "[" for another
+fn pf_path(t: Node, k: Str, var out: [Str]):
+  if t.k != "field" and t.k != "index" and t.k != "slice": return
+  pf_path(t.kids[0], k, &out)
+  if t.k == "field": out.push("." + t.name)
+  elif t.k == "index" and t.kids.len == 2 and t.kids[1].k == "name" and t.kids[1].name == k: out.push("[k]")
+  else: out.push("[")
+
+fn pf_ro_method(m: Str) -> Bool:
+  return m in ["get", "keys", "values", "len", "find", "rfind", "startswith", "endswith", "split", "strip", "lstrip", "rstrip", "lower", "upper", "replace", "count", "contains", "bytes", "slice", "ljust", "rjust", "center", "lines", "join"]
+
+# Whether evaluating e may change map chain mc or key k (see pf_bad_target)
+fn pf_w(e: Node, r: Str, mc: Str, k: Str) -> Bool:
+  if (e.k == "assign" or e.k == "ref") and e.kids.len > 0 and pf_bad_target(e.kids[0], r, mc, k): return true
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len > 0:
+    let x = e.kids[0].kids[0]
+    let rn = root_name_node(x)
+    if rn != "" and (rn == r or rn == k):
+      let m = e.kids[0].name
+      let whole = pf_chain(x) == mc or rn == k
+      if pf_bad_target(x, r, mc, k) and not (whole and pf_ro_method(m)): return true
+  if (e.k == "each" or e.k == "if" or e.k == "match") and e.flag and e.kids.len > 0 and pf_bad_target(e.kids[0], r, mc, k): return true
+  if e.k == "let" and e.op == "take": return true
+  for x in e.kids:
+    if pf_w(x, r, mc, k): return true
+  return false
+
+# How statement st may change the pair: 0 not at all; 1 only as its assignment's target, after the
+# value is computed (set the pointer back after it); 2 in some other way (plain lookups in it, then
+# set back). An if's blocks are statements of their own (stmts checks them); only its conditions
+# count here.
+fn pf_stmt_w(st: Node, r: Str, mc: Str, k: Str) -> Int:
+  if st.k == "assign" and st.kids.len == 2:
+    if pf_w(st.kids[1], r, mc, k): return 2
+    for x in st.kids[0].kids:
+      if pf_w(x, r, mc, k): return 2
+    if pf_bad_target(st.kids[0], r, mc, k): return 1
+    return 0
+  if st.k == "if":
+    let c = pf_if_w(st, r, mc, k)
+    if c >= 0: return c
+  return pf_w_or2(st, r, mc, k)
+
+# pf_stmt_w of an if chain whose blocks are blocks (-1 when it isn't such a chain)
+fn pf_if_w(n: Node, r: Str, mc: Str, k: Str) -> Int:
+  if n.k != "if" or n.flag2 or n.op == "parmap" or n.op == "likely" or n.kids.len < 2 or n.kids[1].k != "block": return -1
+  if pf_w(n.kids[0], r, mc, k): return 2
+  if n.kids.len < 3 or n.kids[2].k == "block": return 0
+  return pf_if_w(n.kids[2], r, mc, k)
+
+fn pf_w_or2(st: Node, r: Str, mc: Str, k: Str) -> Int:
+  if pf_w(st, r, mc, k): return 2
+  return 0
+
+# Entries for pairs firsts ("chain|key") that statement st, being made, uses and that it and the rest
+# of its block use twice or more (unless one is open already)
+fn pf_open(var g: G, st: Node, firsts: [Str]):
+  for p in firsts:
+    let bar = find_byte(p, '|', 0)
+    let mc = p[0..bar]
+    let kn = p[bar + 1..p.len]
+    # (not at a statement whose lookups would be plain: a later one may open it)
+    if pf_stmt_w(st, pf_root(mc), mc, kn) == 2: continue
+    let rv = lookup(g, pf_root(mc))
+    let kv = lookup(g, kn)
+    if rv < 0 or kv < 0: continue
+    let key = "{rv}|" + mc + "|{kv}"
+    if key in g.pf_key: continue
+    let mt = pf_type(g, rv, mc)
+    if mt == "" or tkind(g, mt) != "map" or is_set(mt) or map_key(mt) != g.vars[kv].ty: continue
+    let ev = tmp(&g)
+    let vt = ct(g, map_val(mt))
+    emit(&g, vt + " *" + ev + " = (" + vt + " *)1;")
+    g.pf_key.push(key)
+    g.pf_names.push(pf_root(mc) + "|" + mc + "|" + kn)
+    g.pf_ev.push(ev)
+    g.pf_vt.push(vt)
+    g.pf_off.push(0)
+
+# The entry pointer for m[k] (map node me, key node ke), "" when none is kept or it is off here
+fn pf_ptr(g: G, me: Node, ke: Node) -> Str:
+  if g.pf_key.len == 0 or g.par_on or ke.k != "name": return ""
+  let mc = pf_chain(me)
+  if mc == "": return ""
+  let rv = lookup(g, pf_root(mc))
+  let kv = lookup(g, ke.name)
+  if rv < 0 or kv < 0: return ""
+  let key = "{rv}|" + mc + "|{kv}"
+  for i in 0..g.pf_key.len:
+    if g.pf_key[i] == key and g.pf_off[i] == 0: return g.pf_ev[i] + ""
+  return ""
+
 fn if_chain(var g: G, n: Node, var ends: [Snap]):
   if not n.flag2 and in_fusion(&g, n):
     let c = n.kids[0]
@@ -16865,7 +17093,24 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
         hcs.push(v)
         hcn.push(g.vars[v].hc + "")
         g.vars[v].hc = ""
+  # (and so are the probe-fusion entries: an if of op "likely" that changes their maps sets them back
+  # after it, pf_stmt_w)
+  var s_pfk: [Str] = []
+  swap(&s_pfk, &g.pf_key)
+  var s_pfn: [Str] = []
+  swap(&s_pfn, &g.pf_names)
+  var s_pfe: [Str] = []
+  swap(&s_pfe, &g.pf_ev)
+  var s_pfv: [Str] = []
+  swap(&s_pfv, &g.pf_vt)
+  var s_pfo: [Int] = []
+  swap(&s_pfo, &g.pf_off)
   let div = block(&g, n.kids[2], false)
+  swap(&s_pfk, &g.pf_key)
+  swap(&s_pfn, &g.pf_names)
+  swap(&s_pfe, &g.pf_ev)
+  swap(&s_pfv, &g.pf_vt)
+  swap(&s_pfo, &g.pf_off)
   if not div: ends.push(snapshot(g))
   for i in 0..hcs.len: g.vars[hcs[i]].hc = hcn[i] + ""
   g.no_at = sat
@@ -25619,6 +25864,11 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.nl_fn_copies = 0
   g.loops = []
   g.par_on = false
+  g.pf_key = []
+  g.pf_names = []
+  g.pf_ev = []
+  g.pf_vt = []
+  g.pf_off = []
   g.rest = []
   g.fails = g.fns[name].fails
   g.ret = ret + ""
@@ -28970,7 +29220,7 @@ fn copy_names(m: {Str: Str}) -> {Str: Str}:
 # links: the libraries extern blocks need; has_ext: whether the program has extern blocks at all.
 # versions: loops may be generated in several copies (see "loop versioning" in c4_stmt.vu, and
 # c4c_tile.vu's nests); off with VU_NO_VERSIONING=1, which tests use to compare the two.
-fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str, par_omp: Bool, memo: Str, pm_off: Bool, nl_on: Bool, scan_on: Bool, fj_on: Bool, c_off: Bool, lean: Bool) -> Str:
+fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [Str], var has_ext: Bool, stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, versions: Bool, var check_report: Str, soa: Bool, soa_mode: Str, par_omp: Bool, memo: Str, pm_off: Bool, nl_on: Bool, scan_on: Bool, fj_on: Bool, c_off: Bool, lean: Bool, pf_on: Bool) -> Str:
   # Panic locations pack the line into 24 bits (the file into the rest).
   # (a final newline doesn't start another line)
   var nlines = ctx.lines.len
@@ -28997,6 +29247,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   g.lean = lean
   g.fj_on = fj_on
   g.scan_on = scan_on
+  g.pf_on = pf_on and not c_off
   memo_setup(&g, memo)
   if not lean: autopar_info(&g, items)
   collect(&g, items)
@@ -31471,7 +31722,7 @@ fn main(fs: Fs, os: Os):
   # lean: vu check (without --checks) and debug builds, whose C is plain: none of the analyses that only
   # optimizations read (build)
   let lean = (cmd == "check" and report == "") or (cmd != "check" and (debug or (cmd == "run" and not release)) and not profile)
-  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, versioning, &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1", memo_c, os.env("VU_PARMAP") == "off" or (cmd == "check" and report == "") or (cmd != "check" and (debug or (cmd == "run" and not release)) and not profile), os.env("VU_NL") != "0", os.env("VU_SCAN") != "0", cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and not wasm and not lib and os.env("VU_PAR_OMP") != "1" and os.env("VU_FJ") != "0", cmd == "check" and report == "", lean)
+  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, versioning, &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1", memo_c, os.env("VU_PARMAP") == "off" or (cmd == "check" and report == "") or (cmd != "check" and (debug or (cmd == "run" and not release)) and not profile), os.env("VU_NL") != "0", os.env("VU_SCAN") != "0", cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and not wasm and not lib and os.env("VU_PAR_OMP") != "1" and os.env("VU_FJ") != "0", cmd == "check" and report == "", lean, os.env("VU_PF") != "0")
   let t1 = os.clock()
   if cmd == "check":
     # Every error comes from the front end, so stopping here gives the full answer without gcc.
