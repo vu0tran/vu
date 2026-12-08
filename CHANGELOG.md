@@ -12491,3 +12491,15 @@ All of them were identical at each step. `build.sh` reached a fixed point.
   a shared variable, an escape Vu doesn't have, and zsh's `echo` turning `\n` into a newline in a
   header.
 - The snapshot comparison was the other attack. It found nothing at any step.
+
+**Suites.**
+- `tests/run_targeted.sh`: 1796 passed, 0 failed.
+- `tests/run_tools.py`: 33 passed, 0 failed.
+- `tests/run_selfhost.sh`: 121 of 122 edge cases as expected. The two failures it reports come from
+  the setup, not this round:
+  - It reports the seed as stale. Its stage-1 build runs without `VU_MEMO=off`, which `build.sh`
+    uses, so its C includes the memoization runtime. The same stage built with `VU_MEMO=off`
+    matches `vuc_seed.c` byte for byte.
+  - `r22_13_chain_20000.vu` fails because Apple clang 21 crashes ("Illegal instruction: 4") on the
+    C for the chain. The starting compiler fails the same way, and the emitted C is unchanged
+    (it's in the snapshot).
