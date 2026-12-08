@@ -1,0 +1,151 @@
+# attack: Str fields moved out of a dying local struct: several distinct fields in one statement, and fields of an outer local in a branch that returns; a whole mention, an overlapping path, a method call, a closure, a view or a loop in the way keeps the copy, and nothing reads an emptied field
+# expect: output kv1/vv1/1|6|aa:aa|in1+in2/3|ret x1!|after y2 y2|loop z0 z1 z2|frozen p q 2|clos 2 b|meth ab 2|dup dd dd|cnt/4 cc|own e f|sub g h 1|fail m n|last k5
+type Tok:
+  k, v: Str
+  line: Int
+
+type Inner:
+  a, b, c: Str
+
+type Outer:
+  name: Str
+  inner: Inner
+  items: [Str]
+
+type N:
+  x, y: Str
+  n: Int
+
+fn mk(i: Int) -> Tok:
+  return Tok("kv{i}", "vv{i}", i)
+
+fn two(a: Str, b: Str, n: Int) -> Str:
+  return a + "/" + b + "/" + "{n}"
+
+fn cnt(t: Tok) -> Int:
+  return t.k.len + t.v.len
+
+fn both(own a: Str, own b: Str) -> Str:
+  return a + " " + b
+
+fn describe(t: Tok) -> Str:
+  return t.k + t.v
+
+fn apply(f: fn(Int) -> Int, s: Str) -> Str:
+  return "{f(1)} " + s
+
+# several distinct fields of a struct at its last use
+fn s1() -> Str:
+  let t = mk(1)
+  let n = N(t.k, t.v, t.line)
+  return two(n.x, n.y, n.n)
+
+# a field's text and its length: overlapping, so copied
+fn s2() -> Int:
+  let t = Tok("abc", "defg", 0)
+  let n = N(t.v, "{t.v.len}{t.line}", 0)
+  return n.x.len + n.y.len
+
+fn s2b() -> Str:
+  let t = Tok("aa", "b", 0)
+  let n = N(t.k, t.k + "", 1)
+  return n.x + ":" + n.y
+
+# nested chains: two fields of the inner struct moved, a third read
+fn s3() -> Str:
+  let o = Outer("o", Inner("in1", "in2", "in3"), ["i"])
+  let n = N(o.inner.a, o.inner.b, o.inner.c.len)
+  return n.x + "+" + n.y + "/" + "{n.n}"
+
+# an outer local's field moved in a branch that returns; the other path still sees it
+fn s4(c: Bool, i: Int) -> Str:
+  let t = Tok("x{i}", "y{i}", i)
+  if c:
+    let n = N(t.k, "!", 0)
+    return "ret " + n.x + n.y
+  var l: [Str] = []
+  if i > 1:
+    l.push(t.v)
+    return "after " + l[0] + " " + t.v
+  return "none"
+
+# a loop between: no move, every pass sees the field
+fn s5() -> Str:
+  var out = "loop"
+  let t = Tok("z", "w", 0)
+  for i in 0..3:
+    if i == 5: return t.k
+    out += " " + t.k + "{i}"
+  return out
+
+# a view of a field freezes the struct
+fn s6() -> Str:
+  let o = Outer("p", Inner("q", "r", "s"), ["a", "b"])
+  let its = o.items
+  return "frozen " + o.name + " " + o.inner.a + " {its.len}"
+
+# a closure in the statement may take the struct
+fn s7() -> Str:
+  let t = Tok("a", "b", 0)
+  return "clos " + apply(fn(x: Int) -> Int => x + t.k.len, t.v)
+
+# a method call reads the whole struct
+fn s8() -> Str:
+  let t = Tok("a", "b", 0)
+  return "meth " + t.describe() + " {t.k.len + t.v.len}"
+
+# the same field twice
+fn s9() -> Str:
+  let t = Tok("dd", "e", 0)
+  return "dup " + both(t.k, t.k)
+
+# the whole struct borrowed in the same statement: its fields stay
+fn s10() -> Str:
+  let t = Tok("cc", "dd", 0)
+  let n = N(t.k, "{cnt(t)}", 0)
+  return two("cnt", n.y, 0)[0..5] + " " + n.x
+
+# own parameters take two distinct fields
+fn s11() -> Str:
+  let t = Tok("e", "f", 0)
+  return "own " + both(t.k, t.v)
+
+# a substruct moved whole into a call and a field of another substruct
+fn s12() -> Str:
+  let o = Outer("g", Inner("h", "i", "j"), ["k"])
+  return "sub " + both(o.name, o.inner.a) + " {o.items.len}"
+
+fn may_fail(own a: Str, own b: Str) -> Str throws:
+  if a == "": fail "empty"
+  return a + " " + b
+
+# fields moved into a throwing call, in a statement that then passes its error on
+fn s13() -> Str throws:
+  let t = Tok("m", "n", 0)
+  let r = may_fail(t.k, t.v)?
+  return "fail " + r
+
+fn s14(i: Int) -> Str:
+  var t = Tok("k{i}", "v", i)
+  t.v = t.k + ""
+  return "last " + t.v
+
+fn main():
+  var o: [Str] = []
+  o.push(s1())
+  o.push("{s2()}")
+  o.push(s2b())
+  o.push(s3())
+  o.push(s4(true, 1))
+  o.push(s4(false, 2))
+  o.push(s5())
+  o.push(s6())
+  o.push(s7())
+  o.push(s8())
+  o.push(s9())
+  o.push(s10())
+  o.push(s11())
+  o.push(s12())
+  o.push(s13() else "err")
+  o.push(s14(5))
+  print("|".join(o))

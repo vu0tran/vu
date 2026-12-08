@@ -890,7 +890,7 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           elif tkind(g, pt) == "shared": c = "VU_SHUP(" + r.p.code + ")"   # another handle to the same value
           elif tkind(g, pt) == "memo": c = "vu_memo_share(" + r.p.code + ")"   # another handle to the same Memo
           elif tkind(g, pt) == "smap": c = "vu_smap_share(" + r.p.code + ")"   # another handle to the same SharedMap
-          elif pt == "Str" and keep < 0: c = "vu_str_copy(&" + r.p.code + ")"
+          elif pt == "Str" and keep < 0 and not fld_moves(g, r.p): c = "vu_str_copy(&" + r.p.code + ")"
           else:
             def_idx.push(j)
             def_place.push(copy_place(r.p))

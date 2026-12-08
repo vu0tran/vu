@@ -4291,6 +4291,7 @@ type Rest:
   si: Int = -1      # the scope of the block (g.scopes' index)
   ret: Int = -1     # its first statement that returns or fails (-1: none)
   br: Bool = false  # the current statement runs once: not a loop (outer_last)
+  fpok: {Str: Bool} = {}  # names the current statement mentions more than once, each time a different Str field or other part (fp_ok)
 
 # with_borrow, split in two: begin generates the expression, the caller builds its code from b.code,
 # end wraps it (evaluating a place with side effects once, or freeing a temporary afterwards).
@@ -6510,19 +6511,26 @@ fn write_check(var g: G, p: Place, line: Int, whole_ok: Bool):
   if not (p.is_name and whole_ok): read_check(g, p, line)
 
 fn str_last_use(g: G, v: Int) -> Bool:
+  return str_last_use_f(g, v, false)
+
+# (fld: v's Str field is what moves, so other mentions of v in the statement, each of a part that doesn't
+# overlap another, can't see it: fp_ok)
+fn str_last_use_f(g: G, v: Int, fld: Bool) -> Bool:
   if g.rest.len == 0 or g.scopes.len == 0: return false
   let name = g.vars[v].name
   let r = g.rest[g.rest.len - 1]
   if not (name in r.want or name.startswith("$")) or r.last.get(name, -1) > r.idx: return false
-  if r.cur.get(name, 0) > 1: return false
+  if r.cur.get(name, 0) > 1 and not (fld and name in r.fpok): return false
   return g.scopes[g.scopes.len - 1].vars.get(name, -1) == v or outer_last(g, name, v)
 
 # Whether Str local v, declared in a block around the current one, is never used again from here:
 # the current block returns (or fails) at or after this statement, the block's Rest says this is its
 # last mention there (the callers check), and no loop lies between v's block and this one (a move in a
-# loop is refused, even one followed by a return). The return drops what's left and skips v.
+# loop is refused, even one followed by a return). The return drops what's left and skips v. A struct
+# local is asked about only for a Str field moved out of it (fld_last_use): the field is left empty and
+# the return drops the rest.
 fn outer_last(g: G, name: Str, v: Int) -> Bool:
-  if g.vars[v].ty != "Str": return false
+  if g.vars[v].ty != "Str" and tkind(g, g.vars[v].ty) != "struct": return false
   let r = g.rest[g.rest.len - 1]
   if r.ret < r.idx or r.si != g.scopes.len - 1 or not r.br: return false
   var s = g.scopes.len - 1
@@ -6540,7 +6548,7 @@ fn fld_last_use(g: G, p: Place) -> Bool:
   if p.n32 != "" or p.bits != "" or p.nlw != "": return false
   let path = soft_path(g, v, p.code)
   if not path.startswith(".f_") or find_byte(path, '[', 0) >= 0 or p.code != g.vars[v].cname + path: return false
-  return str_last_use(g, v)
+  return str_last_use_f(g, v, true)
 
 # Whether moving place p (a Str) would copy it: it's part of something, borrowed, frozen, or a local
 # that is used again (see move_place)
@@ -6549,13 +6557,16 @@ fn str_copies(g: G, p: Place) -> Bool:
   if not p.is_name or g.vars[v].kind != "local" or g.vars[v].frozen.len > 0: return true
   return not str_last_use(g, v)
 
+# A Str field (or a field of a field) of a local struct at the struct's last use in its block is
+# moved out, not copied: the field is left empty, and the struct's drop frees the rest as before.
+# (Not while a string view may point into it: the view would need its own copy, no cheaper.)
+fn fld_moves(g: G, p: Place) -> Bool:
+  let v = p.root
+  return p.ty == "Str" and not p.is_name and not p.ro and v >= 0 and fld_last_use(g, p) and not soft_under(g, v, soft_path(g, v, p.code))
+
 fn move_place(var g: G, p: Place, line: Int) -> Str:
   let v = p.root
-  # A Str field (or a field of a field) of a local struct at the struct's last use in its block is
-  # moved out, not copied: the field is left empty, and the struct's drop frees the rest as before.
-  # (Not while a string view may point into it: the view would need its own copy, no cheaper.)
-  if p.ty == "Str" and not p.is_name and not p.ro and v >= 0 and fld_last_use(g, p) and not soft_under(g, v, soft_path(g, v, p.code)):
-    return "VU_MV(" + p.code + ")"
+  if fld_moves(g, p): return "VU_MV(" + p.code + ")"
   if p.ty == "Str" and (not p.is_name or g.vars[v].kind != "local" or g.vars[v].frozen.len > 0):
     return "vu_str_copy(&" + p.code + ")"
   # A Str variable is moved only where that's its last use (in the block that declared it, not mentioned
@@ -10493,7 +10504,7 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
           elif tkind(g, pt) == "shared": c = "VU_SHUP(" + r.p.code + ")"   # another handle to the same value
           elif tkind(g, pt) == "memo": c = "vu_memo_share(" + r.p.code + ")"   # another handle to the same Memo
           elif tkind(g, pt) == "smap": c = "vu_smap_share(" + r.p.code + ")"   # another handle to the same SharedMap
-          elif pt == "Str" and keep < 0: c = "vu_str_copy(&" + r.p.code + ")"
+          elif pt == "Str" and keep < 0 and not fld_moves(g, r.p): c = "vu_str_copy(&" + r.p.code + ")"
           else:
             def_idx.push(j)
             def_place.push(copy_place(r.p))
@@ -13135,6 +13146,60 @@ fn count_names(e: Node, want: {Str: Bool}, var counts: {Str: Int}):
   if e.k == "name" and (e.name in want or e.name.startswith("$")): counts[e.name] = counts.get(e.name, 0) + 1
   for k in e.kids: count_names(k, want, &counts)
 
+# The names statement st mentions more than once (counts), each time as a different part of the value
+# that no other mention overlaps (r.a and r.b, not r.a and r.a.b, nor r itself): a Str field moved out at
+# the value's last use (fld_last_use) is then read by no other mention. Not inside a closure or a task,
+# which may take the whole value.
+fn fp_ok(st: Node, counts: {Str: Int}) -> {Str: Bool}:
+  var paths: {Str: [Str]} = {}
+  var bad: {Str: Bool} = {}
+  fp_walk(st, counts, &paths, &bad)
+  var ok: {Str: Bool} = {}
+  for nm, ps in paths:
+    if nm in bad or counts.get(nm, 0) < 2 or ps.len != counts[nm]: continue
+    var good = true
+    for a in 0..ps.len:
+      for b in 0..ps.len:
+        if a != b and (ps[a] == ps[b] or ps[b].startswith(ps[a] + ".")): good = false
+    if good: ok[nm] = true
+  return ok
+
+fn fp_walk(e: Node, counts: {Str: Int}, var paths: {Str: [Str]}, var bad: {Str: Bool}):
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn":
+    fp_bad(e, counts, &bad)
+    return
+  # (a method call reads or changes its receiver whole: r.k.find(x) mentions r.k)
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len > 0:
+    fp_walk(e.kids[0].kids[0], counts, &paths, &bad)
+    for i in 1..e.kids.len: fp_walk(e.kids[i], counts, &paths, &bad)
+    return
+  if e.k == "field":
+    let c = fp_chain(e, counts)
+    if c != "":
+      let nm = c[0..find_byte(c, '.', 0)]
+      if not (nm in paths): paths[nm] = []
+      paths[nm].push(c)
+      return
+  if e.k == "name" and e.name in counts:
+    if not (e.name in paths): paths[e.name] = []
+    paths[e.name].push(e.name + "")
+    return
+  for k in e.kids: fp_walk(k, counts, &paths, &bad)
+
+# "r.a.b" for a field chain on a counted name r ("" for anything else)
+fn fp_chain(e: Node, counts: {Str: Int}) -> Str:
+  if e.k != "field" or e.kids.len == 0: return ""
+  if e.kids[0].k == "name":
+    if e.kids[0].name in counts: return e.kids[0].name + "." + e.name
+    return ""
+  let b = fp_chain(e.kids[0], counts)
+  if b == "": return ""
+  return b + "." + e.name
+
+fn fp_bad(e: Node, counts: {Str: Int}, var bad: {Str: Bool}):
+  if e.k == "name" and e.name in counts: bad[e.name] = true
+  for k in e.kids: fp_bad(k, counts, &bad)
+
 # The names a block's Rest follows (want): those in its scope when it starts, and those its statements
 # declare (more than that: any name a statement has). (Names starting with $ are followed too: the
 # compiler's own, declared as the block is generated; any of them a statement mentions is a name in it.)
@@ -13148,12 +13213,12 @@ fn rest_want(g: G, b: Node) -> {Str: Bool}:
   var want: {Str: Bool} = {}
   if g.scopes.len > 0:
     for nm, _ in g.scopes[g.scopes.len - 1].vars: want[nm] = true
-  # (and, in a block that returns, the owned Str locals of the blocks around it: one may be moved at
-  # its last use before the return, outer_last)
+  # (and, in a block that returns, the owned Str and struct locals of the blocks around it: one, or a Str
+  # field of one, may be moved at its last use before the return, outer_last)
   if block_ret(b) >= 0:
     for si in 0..g.scopes.len - 1:
       for v in g.scopes[si].order:
-        if g.vars[v].ty == "Str" and g.vars[v].kind == "local" and g.vars[v].state == "no": want[g.vars[v].name] = true
+        if (g.vars[v].ty == "Str" or tkind(g, g.vars[v].ty) == "struct") and g.vars[v].kind == "local" and g.vars[v].state == "no": want[g.vars[v].name] = true
   for st in b.kids:
     if st.name != "": want[st.name] = true
     for nm in st.names: want[nm] = true
@@ -13827,6 +13892,11 @@ fn stmts(var g: G, b: Node) -> Bool:
     if stack_list_ok(&g, b, i): g.stack_lets[st.id] = true
     var counts: {Str: Int} = {}
     swap(&counts, &all_counts[i])
+    var multi = false
+    for _, c in counts:
+      if c > 1: multi = true
+    if multi and not g.lean: g.rest[g.rest.len - 1].fpok = fp_ok(st, counts)
+    elif g.rest[g.rest.len - 1].fpok.len > 0: g.rest[g.rest.len - 1].fpok = {}
     g.rest[g.rest.len - 1].cur = counts
     # VU_AT records the line for panic backtraces (quick builds only; nothing in optimized builds).
     # A par loop body runs on several threads at once, so it doesn't write the frame.

@@ -28,6 +28,60 @@ fn count_names(e: Node, want: {Str: Bool}, var counts: {Str: Int}):
   if e.k == "name" and (e.name in want or e.name.startswith("$")): counts[e.name] = counts.get(e.name, 0) + 1
   for k in e.kids: count_names(k, want, &counts)
 
+# The names statement st mentions more than once (counts), each time as a different part of the value
+# that no other mention overlaps (r.a and r.b, not r.a and r.a.b, nor r itself): a Str field moved out at
+# the value's last use (fld_last_use) is then read by no other mention. Not inside a closure or a task,
+# which may take the whole value.
+fn fp_ok(st: Node, counts: {Str: Int}) -> {Str: Bool}:
+  var paths: {Str: [Str]} = {}
+  var bad: {Str: Bool} = {}
+  fp_walk(st, counts, &paths, &bad)
+  var ok: {Str: Bool} = {}
+  for nm, ps in paths:
+    if nm in bad or counts.get(nm, 0) < 2 or ps.len != counts[nm]: continue
+    var good = true
+    for a in 0..ps.len:
+      for b in 0..ps.len:
+        if a != b and (ps[a] == ps[b] or ps[b].startswith(ps[a] + ".")): good = false
+    if good: ok[nm] = true
+  return ok
+
+fn fp_walk(e: Node, counts: {Str: Int}, var paths: {Str: [Str]}, var bad: {Str: Bool}):
+  if e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn":
+    fp_bad(e, counts, &bad)
+    return
+  # (a method call reads or changes its receiver whole: r.k.find(x) mentions r.k)
+  if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len > 0:
+    fp_walk(e.kids[0].kids[0], counts, &paths, &bad)
+    for i in 1..e.kids.len: fp_walk(e.kids[i], counts, &paths, &bad)
+    return
+  if e.k == "field":
+    let c = fp_chain(e, counts)
+    if c != "":
+      let nm = c[0..find_byte(c, '.', 0)]
+      if not (nm in paths): paths[nm] = []
+      paths[nm].push(c)
+      return
+  if e.k == "name" and e.name in counts:
+    if not (e.name in paths): paths[e.name] = []
+    paths[e.name].push(e.name + "")
+    return
+  for k in e.kids: fp_walk(k, counts, &paths, &bad)
+
+# "r.a.b" for a field chain on a counted name r ("" for anything else)
+fn fp_chain(e: Node, counts: {Str: Int}) -> Str:
+  if e.k != "field" or e.kids.len == 0: return ""
+  if e.kids[0].k == "name":
+    if e.kids[0].name in counts: return e.kids[0].name + "." + e.name
+    return ""
+  let b = fp_chain(e.kids[0], counts)
+  if b == "": return ""
+  return b + "." + e.name
+
+fn fp_bad(e: Node, counts: {Str: Int}, var bad: {Str: Bool}):
+  if e.k == "name" and e.name in counts: bad[e.name] = true
+  for k in e.kids: fp_bad(k, counts, &bad)
+
 # The names a block's Rest follows (want): those in its scope when it starts, and those its statements
 # declare (more than that: any name a statement has). (Names starting with $ are followed too: the
 # compiler's own, declared as the block is generated; any of them a statement mentions is a name in it.)
@@ -41,12 +95,12 @@ fn rest_want(g: G, b: Node) -> {Str: Bool}:
   var want: {Str: Bool} = {}
   if g.scopes.len > 0:
     for nm, _ in g.scopes[g.scopes.len - 1].vars: want[nm] = true
-  # (and, in a block that returns, the owned Str locals of the blocks around it: one may be moved at
-  # its last use before the return, outer_last)
+  # (and, in a block that returns, the owned Str and struct locals of the blocks around it: one, or a Str
+  # field of one, may be moved at its last use before the return, outer_last)
   if block_ret(b) >= 0:
     for si in 0..g.scopes.len - 1:
       for v in g.scopes[si].order:
-        if g.vars[v].ty == "Str" and g.vars[v].kind == "local" and g.vars[v].state == "no": want[g.vars[v].name] = true
+        if (g.vars[v].ty == "Str" or tkind(g, g.vars[v].ty) == "struct") and g.vars[v].kind == "local" and g.vars[v].state == "no": want[g.vars[v].name] = true
   for st in b.kids:
     if st.name != "": want[st.name] = true
     for nm in st.names: want[nm] = true
@@ -720,6 +774,11 @@ fn stmts(var g: G, b: Node) -> Bool:
     if stack_list_ok(&g, b, i): g.stack_lets[st.id] = true
     var counts: {Str: Int} = {}
     swap(&counts, &all_counts[i])
+    var multi = false
+    for _, c in counts:
+      if c > 1: multi = true
+    if multi and not g.lean: g.rest[g.rest.len - 1].fpok = fp_ok(st, counts)
+    elif g.rest[g.rest.len - 1].fpok.len > 0: g.rest[g.rest.len - 1].fpok = {}
     g.rest[g.rest.len - 1].cur = counts
     # VU_AT records the line for panic backtraces (quick builds only; nothing in optimized builds).
     # A par loop body runs on several threads at once, so it doesn't write the frame.
