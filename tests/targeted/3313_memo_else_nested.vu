@@ -1,0 +1,14 @@
+# attack: in-place computations that ask for other keys in place (Fibonacci by its two predecessors), each counted once in the caller's own variable
+# expect: output 1548008755920 calls=59 len=61
+fn fib(m: Memo[Int, Int], var calls: Int, n: Int) -> Int:
+  if n < 2: return n
+  calls += 1
+  let a = m.get(n - 1) else fib(m, &calls, n - 1)
+  let b = m.get(n - 2) else fib(m, &calls, n - 2)
+  return a.value + b.value
+
+fn main():
+  let m: Memo[Int, Int] = memo()
+  var calls = 0
+  let r = m.get(60) else fib(m, &calls, 60)
+  print("{r.value} calls={calls} len={m.len()}")

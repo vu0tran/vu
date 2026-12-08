@@ -1,0 +1,7 @@
+# attack: a list moved by the in-place computation is moved only when it runs: using it after is an error
+# expect: reject xs
+fn main():
+  let m: Memo[Int, [Int]] = memo()
+  let xs = [1, 2, 3]
+  let v = m.get(1) else xs
+  print("{v.value.len} {xs.len}")

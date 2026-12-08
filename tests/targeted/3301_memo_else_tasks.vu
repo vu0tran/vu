@@ -1,0 +1,39 @@
+# attack: tasks on several threads ask for the same keys; each key is computed once, in place, by whichever task asks first (with that task's own state), and the others wait for it and read it in place
+# expect: output computed=50 sums=8x41650 lens=8x50
+type W:
+  made: Int
+  scratch: [Int]
+
+fn slow(var w: W, k: Int) -> [Int]:
+  w.made += 1
+  var spin = 0
+  for i in 0..20000: spin = spin +% i * k
+  w.scratch.push(spin)
+  return [k, k * k, spin % 1]
+
+fn worker(own m: Memo[Int, [Int]], own id: Int, own out: Chan[Int]):
+  var w = W(0, [])
+  var sum = 0
+  for i in 0..50:
+    let k = (i * 7 + id * 13) % 50
+    let v = m.get(k) else slow(&w, k)
+    sum += v.value[0] + v.value[1] + v.value[2]
+  # (one value per task: sends from tasks on several threads interleave)
+  out.send(w.made * 1000000000 + sum + 0 * w.scratch.len)
+
+fn main() throws:
+  let m: Memo[Int, [Int]] = memo()
+  let out: Chan[Int] = chan(64)
+  for id in 0..8:
+    spawn worker(m, id, out)
+  var made = 0
+  var sums: [Int] = []
+  for _ in 0..8:
+    let x = out.recv()?
+    made += x / 1000000000
+    sums.push(x % 1000000000)
+  var same = true
+  for s in sums:
+    if s != sums[0]: same = false
+  let s = "8x{sums[0]}" if same else "differ"
+  print("computed={made} sums={s} lens=8x{m.len()}")

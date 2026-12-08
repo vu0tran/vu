@@ -1,0 +1,7 @@
+# attack: the value an in-place computation made is frozen once stored: pushing onto it is refused
+# expect: reject which can't be changed
+fn main():
+  let m: Memo[Int, [Int]] = memo()
+  let v = m.get(1) else [4, 5]
+  v.value.push(6)
+  print("{v.value.len}")

@@ -2780,7 +2780,9 @@ fn build(var g: G, items: [Node]) -> Str:
         out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ vu_lfree_in(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}")
         out.push(put)
         continue
-      out.push("static void vu_dropitems_" + m + "(" + ec + " *d, int64_t n) {{ for (int64_t i = 0; i < n; i++) " + drop_code(g, et, "d[i]") + " }}")
+      # (a list of Strs: vu_sdrop_n, the frees inline with the thread's pool looked up once)
+      if et == "Str": out.push("static void vu_dropitems_" + m + "(" + ec + " *d, int64_t n) {{ vu_sdrop_n(d, n); }}")
+      else: out.push("static void vu_dropitems_" + m + "(" + ec + " *d, int64_t n) {{ for (int64_t i = 0; i < n; i++) " + drop_code(g, et, "d[i]") + " }}")
       out.push(put)
       out.push("static void vu_freeitems_" + m + "(void *v, int64_t n) {{ vu_dropitems_" + m + "((" + ec + " *)v, n); free(v); }}")
       out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfree_in(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len); }}")
@@ -3633,7 +3635,10 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   # code, such as a struct member named free, may not survive; and a library's buffers may be freed
   # by the program that loaded it, or should go back to it. Glue that only calls free and realloc,
   # and links no library, keeps carving: carve_ok)
-  if csrc.find("\n#line 1 \"(exported functions)\"\n", 0) >= 0 or (g.has_extern and not carve_ok(fs, g, csrc)): csrc = "#define VU_NO_CARVE 1\n" + csrc
+  let exports = csrc.find("\n#line 1 \"(exported functions)\"\n", 0) >= 0
+  if exports or (g.has_extern and not carve_ok(fs, g, csrc)): csrc = "#define VU_NO_CARVE 1\n" + csrc
+  # (no exported functions: no thread is ever inside one, rt/runtime.c vu_lib_on)
+  if not exports: csrc = "#define VU_NO_LIB 1\n" + csrc
   if g.rep_on:
     var ety: {Int: Str} = {}
     swap(&ety, &g.ety)

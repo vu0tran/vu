@@ -1,0 +1,21 @@
+# attack: two tasks whose in-place computations wait for each other's keys (a needs b, b needs a) are reported
+# expect: panic needs that value itself
+fn val(m: Memo[Str, Int], k: Str) -> Int:
+  var spin = 0
+  for i in 0..30000000: spin = spin +% i
+  let other = "b" if k == "a" else "a"
+  let v = m.get(other) else val(m, other)
+  return v.value + spin % 2
+
+fn worker(own m: Memo[Str, Int], own done: Chan[Int], own k: Str):
+  let v = m.get(k) else val(m, k)
+  done.send(v.value)
+
+fn main():
+  let m: Memo[Str, Int] = memo()
+  let done: Chan[Int] = chan(4)
+  spawn worker(m, done, "a")
+  spawn worker(m, done, "b")
+  let x = done.recv() else 0
+  let y = done.recv() else 0
+  print("{x + y}")

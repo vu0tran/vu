@@ -1,0 +1,5 @@
+# attack: .value straight off the in-place get (a temporary handle) is refused, as for any Shared value
+# expect: reject read .value through a variable
+fn main():
+  let m: Memo[Int, Int] = memo()
+  print("{(m.get(1) else 5).value}")

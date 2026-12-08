@@ -1,0 +1,6 @@
+# attack: m.get(key) else panic(...) gives no value to store
+# expect: reject not a call that stops the program
+fn main():
+  let m: Memo[Int, Int] = memo()
+  let v = m.get(1) else panic("no")
+  print("{v.value}")

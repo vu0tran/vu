@@ -10650,3 +10650,217 @@ Not measured: Linux. glibc's malloc gives blocks over its mmap threshold (128 KB
 such blocks are freed) back with munmap and trims the heap's top past M_TRIM_THRESHOLD, so there
 churn could show up as faults where macOS showed none; tests/run_memory.sh reads /proc and so passes
 vacuously here.
+
+## Thread-locals without a call, lean drops of Str lists (branch vu-hot10)
+
+Three runtime changes found by profiling vgolint and the compiler, all automatic, with the same output:
+
+- **Carve cursors and the map drop depth in the per-thread pools.** The cursors of the 64 KB carving
+  slabs (5 string classes, every list size) and the depth counter of nested map drops were `__thread`
+  variables. On macOS each access is a call to `_tlv_get_addr` (about 12 instructions). They now live
+  in the string and list pools, which are already reached through the fast thread-local slot (`VU_FTL`).
+- **Par loops' per-thread state in one FTL, and no library check outside libraries.** The state of
+  automatic par loops (a pipeline's count, the nesting depth, a reduction's failure flag, the jump
+  buffer) was in four `__thread` variables; it is now one struct behind one fast slot. A program with
+  no exported functions is built with `VU_NO_LIB`, so the checks for whether a library call is
+  running (`vu_lib_jmp != NULL`) become constants that the C compiler removes.
+- **A list of Strs is dropped with the frees inline.** `vu_sdrop_n` looks up the thread's string pool
+  once for the whole list and puts each owned buffer back on its class's free list directly. Views,
+  static text and empty strings are skipped as before, and a full free list or a big string takes the
+  old path.
+
+Measured against main 244f2a0a (instructions retired, medians of 5 to 7 alternated runs, every output
+identical; Apple M1 Max):
+
+| program | before | after |
+|---|---|---|
+| vgolint -j 1 | 9.846 G | 9.802 G (-0.45%) |
+| vgolint -j 10 | 11.288 G | 11.245 G (-0.38%) |
+| compiler checking itself (built by build.sh) | 1.757 G | 1.749 G (-0.46%) |
+| compiler checking itself (split --release build) | 1.962 G | 1.924 G (-1.97%) |
+| vjq --run-tests jq.test | 1.801 G | 1.794 G (-0.35%) |
+| examples/json (22 MB document) | 2.309 G | 2.304 G (-0.21%) |
+| vlint on ts/vtests and probes | 1.701 G | 1.693 G (-0.46%; its runs spread 6-30%, so this is noise) |
+| vtsc, vjq on a big file, the benchmark examples | | unchanged (within 0.15%) |
+
+Tried and dropped: `-O2` instead of `-O3` (vgolint +4.2%). Also looked at: vgolint's file system calls
+(about 2,300 opens and 690 directory reads; `openat` and `getdirentries` cost the same in the kernel,
+and skipping the read at end of file would save about 0.08% but changes behavior); realloc copies
+(about 456 MB, mostly lists of 1 to 64 KB, where growth by remapping would fault more than it saves);
+and lending copies for functions that return another lending function's call (an estimated 0.5% on
+vgolint, not done: it needs a fixed point over the call graph and a change to how calls are generated).
+
+Risks: the fast-slot keys in use are now 6 of 16; the pool structs are larger (cursors for every list
+size class); `VU_NO_LIB` depends on the compiler finding the `(exported functions)` marker in the C it
+writes, and tests/run_lib.sh (16 of 16) checks that libraries still catch panics.
+
+Attack round 1: lists of Strs at every string size class and the sizes on each side of it, mixed with
+static text, empty strings, split views, slices and concatenations, dropped whole, reassigned, popped,
+and kept in a list of lists and in a struct field (3350); map trees deeper than the drop-depth limit
+built and freed in eight tasks at once, in a par loop and on main, with strings carved on every thread
+(3351); and a program with no list of Strs and no exported functions under the warning audit (3352). All
+three were checked in Python. Found nothing. run_quick over par, pipe, autopar, fork-join, reductions,
+drops, carving and slabs passed (307 tests), tests/run_lib.sh passed, and the whole targeted suite
+passed (1,697 tests). Not measured: Linux, where `__thread` costs no call, so the first two changes
+should matter less there.
+
+Round 2 on the same branch:
+
+- **Lending copies for wrappers.** A function returning Str whose return is another lending function's
+  call, on its own parameters or parts of them (`return sc.callee_name(&g, fs, &c, call)`), now gets
+  a lending copy too. The functions that have one grow to a fixed point, so chains and recursion count.
+  In that copy, the return calls the other function's lending copy. What comes back is a view of the
+  parameters or a string of its own, which the caller frees as before. A call on a local's string, or
+  a local hiding the function's name, doesn't count. The compiler's own C grew by 8% (more lending
+  copies; 718 lending calls against 579), and vgolint's binary by 0.5%. vgolint -j 1: -0.15%. The
+  estimate of 0.5% was too high: most of the copies saved were short. Everything else was unchanged.
+  **Not merged** (reverted when the branch was consolidated, round 10): 0.15% wasn't worth 8% more C
+  in the compiler; its tests 3353 and 3354 went with it.
+- **Par loops time their first chunk with the counter register.** On Apple silicon, an automatic par
+  loop's decision whether threads pay read `clock_gettime_nsec_np`, which goes through
+  `mach_absolute_time`. Each loop did this twice, and this was 0.6% of vgolint's samples. The runtime
+  now reads CNTVCT_EL0 directly (24 MHz, so ticks * 125 / 3 are ns), and falls back to the call if
+  CNTFRQ_EL0 says otherwise. Only differences of these times are used, and the counter is never 0 (the
+  "none" value). The decisions are the same: a heavy par loop still went parallel (0.34 s real, 0.75 s
+  user, as before). vgolint -j 1 -0.19%, -j 10 -0.29%; the compiler checking itself (split build)
+  -0.48%.
+
+A fresh profile of vgolint -j 1 (5 runs, 5,281 samples), after these changes:
+- realloc is 3.4% of the samples, mostly memmove inside it, from AST columns growing in the parser
+  and `ast.append`. Small blocks can't be grown in place by remapping (looked at in round 1).
+- open is 6.2%, the kernel's cost for 2,327 different files, each opened once. An interposer logging
+  every open, opendir and stat found no file opened twice, only 144 folders listed twice, about 0.2%,
+  which only golint itself could avoid.
+- The lexer (`scan.next`, 5.3%) is already the 16-byte whitespace scan.
+- Map lookups (`tc.lookup`, the Int-keyed maps) come from golint's algorithms.
+
+Measured against main 244f2a0a with everything on the branch (instructions retired, medians of 5-7
+alternated runs, outputs identical):
+
+| program | before | after |
+|---|---|---|
+| vgolint -j 1 | 9.819 G | 9.749 G (-0.71%) |
+| vgolint -j 10 | 11.409 G | 11.283 G (-1.11%) |
+| compiler checking itself (built by build.sh) | 1.762 G | 1.756 G (-0.39%) |
+| compiler checking itself (split --release build) | 1.973 G | 1.927 G (-2.33%) |
+| vjq --run-tests | 1.800 G | 1.794 G (-0.34%) |
+| vlint, vtsc, vjq on a big file, json, the examples | | within noise or up to 0.3% lower |
+
+Attack round 2: wrapper lending (3353): chains of wrappers, recursion, a var parameter changed
+before the return, a scalar argument computed by a call, compared and let-bound results while the
+source changes, and the two cases that must not lend (a local's string, a local hiding the function).
+Lent strings through var-parameter wrappers (3354), held in lets while the list and map they point
+into are replaced, then sliced. Par timing with the counter (3355), a heavy and a light loop. All three
+were checked in Python. The first versions of 3353 and 3354 had mistakes of mine: Python's `%` and
+slicing differ from Vu's, and the main build agreed with the Vu result. After those were fixed, found
+nothing. run_quick over the lending, view and borrowing tests passed (165), and over the par,
+pipeline, fork-join, reduction and parmap tests (286). tests/run_modules.py passed 63 of 63; on macOS
+it needs `detect_leaks=0`, since macOS ASan has no leak detection. Every runnable program built five
+ways (run_differential.sh's checks, run in parallel) printed the same output. The only failures were
+11 TLS programs that clang can't build here (no OpenSSL headers), as on main. The whole targeted suite
+passed (1,700 tests). Not run: tests/run_mt.sh (TSan).
+## Memo values computed in place: `m.get(key) else value` (branch vu-share10)
+
+**The feature.** `m.get(key) else EXPR`: the first task to ask for `key` runs `EXPR` right where it is,
+as its own code, and the value becomes the key's frozen `Shared` value for every task; a task asking
+meanwhile waits, later ones read it in place. Unlike `m.get(key, fn(k) => ...)`, whose closure can only
+read what it captures, the expression may change the asking task's variables (`m.get(pkg) else
+load(&checker, pkg)`): a worker can work out a shared answer with its own mutable state (a type
+checker's tables, caches) without building a fresh copy of that state for the computation. The key is
+claimed before `EXPR` runs and the Memo's handle is shared for it, so `EXPR` may change the key's
+variable or replace the field that held the Memo. Refused: `else return/break/continue/fail`, `else x =
+v`, a call that stops the program, `?` inside it (each would leave a claimed key with no value and its
+waiters waiting forever), and `m.get(key)` with neither form. The runtime already split a Memo get into
+claim and fill (`vu_memo_claim`/`vu_memo_fill`); the compiler calls them around the expression
+(`memo_else`, c3b_calls.vu), and the "can't wait" and cycle checks hold as for a closure (the cycle
+message now says `m.get(key)`).
+
+**Why this and not a frozen shared base under each worker's tables.** The question was vgolint's
+per-worker cost: at -j 10 each worker builds its own `tc.Prog` and loads imported packages again (on
+x/tools, 2,358 package loads at -j 10 against 933 at -j 1). A list or map over a frozen `Shared` base
+(reads fall through, writes go to an owned layer) needs a base worth sharing, and vgolint's can't be
+made: its type checker is lazy (files parsed, objects typed, expressions cached as a name is first
+needed) and gives objects, types and node ids in the order each worker happens to need them, so two
+workers' tables don't agree on any id, and a base built before the workers start would have to be built
+on one thread (the declaration work is roughly 15-20% of the 9.8 G at -j 1 by time samples, an estimate:
+longer than the whole 0.26 s run at -j 10). Measured instead where the extra instructions go: with the in-module imported
+packages' bodies switched off (a throwaway patch, wrong output), -j 1 ran 7.7 G and -j 10 8.15 G, so of
+the 1.55 G gap about 1.1 G was those bodies (loaded per worker for facts that were already shared per
+function: 266 body loads at -j 10 against 151) and 0.45 G the declarations. The bodies are what a
+shared answer per package fixes, and what stopped vgolint from sharing one per package was that a Memo's
+computation couldn't use the worker's own `tc.Prog`.
+
+**vgolint uses it** (`tc.Prog.pfacts`, one `Memo[Str, {Str: Int}]` for the run):
+- `ssa.pk_facts`: an in-module package's exported functions' never-returns and purity answers (the
+  `n`/`p` facts) as one table, made in place by the first worker that needs one (from the package's
+  bodies, `body_facts`) or by the worker linting that package (`publish`, from the target it has just
+  checked), whichever comes first; the others wait and read the table in place.
+- sc_g4's needs_pairs: the package's slice facts (`E` + `Pk.lkey`) the same way (`pairs_of`, and the
+  linted package's `share_facts`), instead of a marker in a SharedMap that two workers could both miss.
+- `depbody.has_body`: SA4023's two checks of whether a function's body can be found no longer load the
+  package to find out (with the tables in, they were what first loaded 61 body packages at -j 1 and 90
+  at -j 10 on x/tools).
+- Tried and dropped: sc_g3's nilness answers as a table for the whole package (every exported function
+  worked out when one is asked): -j 1 9.66 → 10.3-10.7 G and -j 10 11.07 → 11.55 G, since only a few of
+  each package's functions are ever asked about; and leaving a body package's declarations to be typed as
+  they're needed (-0.08 G at -j 10, within the noise at -j 1, not worth the parity risk).
+
+**Measured** (x/tools, `run --no-cache --no-config --default=standard`, `VGOLINT_DEP_CACHE=0`, M1 Max
+shared with another session; medians of 5 alternated runs; output md5 dbb0d775 for every run):
+
+| -j | before | after | wall before | wall after |
+|---|---|---|---|---|
+| 1 | 9.839 G | 9.634 G (-2.1%) | 1.08 s | 1.02 s |
+| 2 | 10.392 G | 10.293 G (-1.0%) | 0.63 s | 0.63 s |
+| 4 | 10.816 G | 10.619 G (-1.8%) | 0.39 s | 0.38 s |
+| 10 | 11.394 G | 11.051 G (-3.0%) | 0.26 s | 0.25 s |
+
+Body package loads on x/tools: -j 1 151 → 109, -j 10 266 → 167. The goal set for this round (-j 10
+under 10.0 G) wasn't reached: what's left of the gap is the declarations each worker loads (0.45 G) and
+the body packages nilness still loads per worker (86 of the 167 at -j 10; their answers depend on the
+package's variant and only a few functions' are asked for). Same output, at -j 1, 3 and 10, with every
+issue shown, on x/tools, x/net, x/text, x/crypto, x/sys, an older x/tools, tools/variants and
+tools/synth.
+
+**Attack rounds.**
+1. 3300-3318: in place with the caller's state changed, once per key; 8 tasks on several threads over
+   50 keys (each computed once, by whichever task asked first); a par loop; struct values with lists
+   and maps read in place by 6 tasks; the handle's variable (a field, a list element) replaced during
+   the computation (ASan clean); the key's variable changed by it; nested keys (Fibonacci); its own key
+   (reported), two tasks waiting for each other's keys (reported), a sleep inside (reported); rejects for
+   else return, else panic, an assignment, `?`, a moved list used after, a wrong value type, writing the
+   stored value, `.value` off the temporary, and `m.get(key)` alone. Found nothing in the compiler. My
+   own mistakes: headers whose attack line wrapped onto a second line, and two task tests that sent
+   three values per task on one channel (tasks on other threads interleaved them: seen only under
+   --san-pool's timing).
+2. 3319-3322: Str, Byte, Bool and temporary keys, Str and optional values, a borrowed Str as the value
+   (copied), a statement whose handle is dropped (LSan clean), a generic function with the closure form
+   beside it, a par loop whose computation writes a variable from outside (refused), a plain loop the
+   compiler may run on threads. Found nothing.
+3. A typed `let` (`Shared[Int]?`), a `?` in the key, a push of the result, `vu fmt`: nothing.
+ThreadSanitizer (`CC=clang ./vu build --tsan`) on 3301, 3302, 3316 and 3318: no reports.
+The whole targeted suite (tests/run_targeted.sh): 1717 passed, 0 failed. The gate wasn't run on this branch.
+
+**Round 2.** sc_g3's imported nilness (SA4023) no longer checks every body of the package it asks about:
+the asked function's body is checked first, then each function's as the analysis reads it, and every
+body assigning to a package-level variable's name when that variable's values are read (from a syntactic
+index per package). Bodies it alone checks on x/tools: about 2,950 → 126 at -j 1 (the others are checked
+anyway by the noreturn/purity facts and SA5012's pairs, so -j 1 barely moves). Medians of 5 alternated
+runs, same machine, md5 dbb0d775 every run:
+
+| -j | main | round 1 | round 2 | wall (all three) |
+|---|---|---|---|---|
+| 1 | 10.056 G | 9.613 G | 9.579 G | 1.02 / 1.00 / 1.01 s |
+| 2 | 10.358 G | 10.262 G | 10.191 G | 0.61 / 0.60 / 0.59 s |
+| 4 | 10.772 G | 10.585 G | 10.503 G | 0.37 / 0.37 / 0.36 s |
+| 10 | 11.330 G | 11.014 G | 10.911 G | 0.23 / 0.23 / 0.23 s |
+
+Still short of 10.0 G at -j 10. Measured why: the nilness answers cost the same at -j 1 and -j 10 (216
+and 223 analyses, 64 and 72 package loads), so they aren't the repeated work; what -j 10 repeats is
+the exported facts of packages not linted yet (23 loads at -j 1, 71 at -j 10) and the imported
+declarations (0.45 G). Tried and dropped: those facts per function in `g.facts` (+0.13 G at -j 10:
+workers asking at once each work the same answers out). Ids per package, for declarations checked once
+into a frozen shared table, were judged too large for the gain (every id column and the interned types
+are per worker, read everywhere; at most 0.45 G): not built. Same output at -j 1, 3 and 10 with every
+issue shown on x/tools, x/net, x/text, x/crypto, x/sys, an older x/tools, tools/variants and tools/synth.
+No language change this round, so no new targeted tests.

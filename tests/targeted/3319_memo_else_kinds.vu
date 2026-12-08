@@ -1,0 +1,22 @@
+# attack: in-place computations with Str, Byte and Bool keys (temporary keys too), Str and optional values, a borrowed Str variable as the value (copied: still usable), a statement whose handle is dropped, and let _
+# expect: output abc|abc|x7|none|5|b=2|t=1|len=8
+fn main():
+  let ms: Memo[Int, Str] = memo()
+  let s = "abc"
+  let a = ms.get(1) else s
+  let mk: Memo[Str, Str] = memo()
+  var i = 7
+  let b = mk.get("k{i}") else "x{i}"
+  i += 1
+  let b2 = mk.get("k7") else "never"
+  let mo: Memo[Int, Int?] = memo()
+  let c = mo.get(1) else nil
+  let mb: Memo[Byte, Int] = memo()
+  let d = mb.get('a') else 5
+  let mt: Memo[Bool, Int] = memo()
+  mt.get(true) else 1
+  let _ = mt.get(false) else 2
+  let e = mt.get(false) else 9
+  let f = mt.get(true) else 9
+  let cs = "none" if c.value == nil else "some"
+  print("{a.value}|{s}|{b2.value}|{cs}|{d.value}|b={e.value}|t={f.value}|len={ms.len() + mk.len() + mo.len() + mb.len() + mt.len() + b.value.len}")

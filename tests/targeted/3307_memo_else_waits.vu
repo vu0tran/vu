@@ -1,0 +1,10 @@
+# attack: an in-place computation can't wait (a sleep here): tasks waiting for its value hold their threads
+# expect: panic can't, since tasks waiting
+fn nap(os: Os) -> Int:
+  os.sleep(0.01)
+  return 5
+
+fn main(os: Os):
+  let m: Memo[Int, Int] = memo()
+  let v = m.get(1) else nap(os)
+  print("{v.value}")

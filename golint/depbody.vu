@@ -51,3 +51,13 @@ fn body_func(var g: tc.Prog, fs: Fs, o: Int) -> Int:
   if package_body(&g, fs, dep) < 0: return -1
   let name = errcheck.full_name(&g, fs, o)
   return g.body_funcs.get(name, -1)
+
+# Whether body_func(o) finds o's body, without loading the package: o is a function declared in an
+# in-module package (every function declaration of the package has its body there; one whose files
+# can't be read stops the run when it's loaded).
+fn has_body(g: tc.Prog, o: Int) -> Bool:
+  let dep = g.opkg[o]
+  if dep < 0 or g.odecl[o] < 0 or g.pk[dep].t.k[g.odecl[o]] != ast.N_FUNCDECL: return false
+  if g.pk[dep].std or g.mod_path == "" or g.pk[dep].dpi < 0: return false
+  let path = g.pk[dep].path
+  return path == g.mod_path or path.startswith(g.mod_path + "/")

@@ -1,0 +1,24 @@
+# attack: the in-place computation replaces the variable that held the Memo (its handle is kept for the computation, so the value still lands in the old Memo); the receiver may be a list element too
+# expect: output 10 new=0 n=1 old=1 ms=14,14,1
+type G:
+  m: Memo[Int, Int]
+  n: Int
+
+fn comp(var g: G, k: Int) -> Int:
+  g.m = memo()
+  g.n += 1
+  return k * 2
+
+fn grow(var ms: [Memo[Int, Int]], k: Int) -> Int:
+  ms.truncate(0)
+  return k * 2
+
+fn main():
+  let old: Memo[Int, Int] = memo()
+  var g = G(old.share(), 0)
+  let a = g.m.get(5) else comp(&g, 5)
+  var ms: [Memo[Int, Int]] = [memo()]
+  let keep = ms[0].share()
+  let b = ms[0].get(7) else grow(&ms, 7)
+  let c = keep.get(7) else 99
+  print("{a.value} new={g.m.len()} n={g.n} old={old.len()} ms={b.value},{c.value},{keep.len()}")

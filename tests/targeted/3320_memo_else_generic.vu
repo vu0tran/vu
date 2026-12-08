@@ -1,0 +1,17 @@
+# attack: an in-place computation inside a generic function (the Memo's value type a type parameter), with the closure form beside it for another key
+# expect: output 6 6 [a, a] 2 2
+fn twice[T](m: Memo[Int, [T]], k: Int, x: T, var n: Int) -> Int:
+  n += 1
+  let v = m.get(k) else [x, x]
+  let w = m.get(k + 100, fn(q) => [x])
+  return v.value.len + w.value.len
+
+fn main():
+  let mi: Memo[Int, [Int]] = memo()
+  let ms: Memo[Int, [Str]] = memo()
+  var n = 0
+  let a = twice(mi, 1, 3, &n) * 2
+  let b = twice(mi, 1, 4, &n) * 2
+  let c = twice(ms, 2, "a", &n)
+  let v = ms.get(2) else ["z"]
+  print("{a} {b} [{v.value[0]}, {v.value[1]}] {c - 1} {mi.len()}")
