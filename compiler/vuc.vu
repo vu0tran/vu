@@ -10672,6 +10672,9 @@ fn once_worth(g: G, e: Node) -> Bool:
 
 fn once_call(var g: G, e: Node, name: Str, own r: CT) -> CT:
   if not (name in g.once_fns) or r.ty != g.fns[name].ret: return r
+  # (not in a tried loop, whose copy of the function returns what it has when it fails, nor where the
+  # result is lent: the caller of a lending copy may not drop what comes back)
+  if g.spec or g.vr_ids.get(e.id, false) or g.vl_ids.get(e.id, false): return r
   for j in 0..nargs_of(e):
     let a = e.kids[j + 1].kids[0]
     if not lit_const(g, a) and not fixed_text(g, a): return r
