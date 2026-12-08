@@ -670,7 +670,7 @@ fn acc_loop(var g: G, n: Node) -> Bool:
   g.rep_mute = rm
   t_marks_off(&g, t, saved)
   g.loops.pop()
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   var u = sc.unfreeze.len - 1
   while u >= 0:
     g.vars[sc.unfreeze[u]].frozen.pop()

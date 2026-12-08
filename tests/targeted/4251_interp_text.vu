@@ -1,0 +1,12 @@
+# attack: interpolation text runs, escapes, doubled braces, strings inside {...}, multi-byte text
+# expect: output a{b}cT|\|"q"|8|}|x{y}4|é{} <9><13><0> 30
+fn id(s: Str) -> Str:
+  return s
+
+fn main():
+  let n = 4
+  let s = "a{{b}}c\t|\\|\"q\"|{n * 2}|{id("}}")}|{id("x{{y}}{n}")}|é{{}}\r\0z"
+  var codes = ""
+  for i in 0..s.len:
+    if s[i] < ' ': codes += "<{s[i]}>"
+  print(s[0..s.len - 3].replace("\t", "T") + " " + codes + " {s.len}")

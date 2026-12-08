@@ -1,0 +1,16 @@
+# attack: for i in 0..xs.len with a break first and xs[i] (a signed check on a reloaded length): Apple clang 21 IndVarSimplify ran the loop past the end
+# expect: output false 2
+fn never(var objs: [Int]) -> Bool:
+  if objs.len < 2: return false
+  var r = false
+  for i in 0..objs.len:
+    if r: break
+    let o = objs[i]
+    if o < 0: objs = []
+    r = o > 1000
+  return r
+
+fn main():
+  var objs: [Int] = []
+  for k in 0..args().len + 1: objs.push(k * 7)
+  print("{never(&objs)} {objs.len}")

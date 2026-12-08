@@ -1,0 +1,17 @@
+# attack: the same loop up to m & 1023 (a bound known >= 0 from its bits, not from vu_len): only the unsigned index check avoids it
+# expect: output false 2
+fn never(var objs: [Int], m: Int) -> Bool:
+  let n = m & 1023
+  if n < 2: return false
+  var r = false
+  for i in 0..n:
+    if r: break
+    let o = objs[i]
+    if o < 0: objs = []
+    r = o > 1000
+  return r
+
+fn main():
+  var objs: [Int] = []
+  for k in 0..args().len + 1: objs.push(k * 7)
+  print("{never(&objs, objs.len)} {objs.len}")

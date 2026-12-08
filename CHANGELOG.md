@@ -12093,3 +12093,554 @@ The gate wasn't run on this branch.
 - The `--index` change alters the index's variable entries, as described above; nothing else reads them.
 - Instruction counts move by about 1% with how a binary was linked. The numbers above compare two
   build.sh builds.
+
+## Round 13F: short strings (branch vu-r13f)
+
+The goal was to make short strings cheap automatically. Rounds 13A and 13B had measured Str copying
+at 5.2% of `vuc check compiler/vuc.vu`, 4.1% of the compiler emitting its C, 2.0% of vgolint and
+2.3% of vjq. The compiler makes 1.89 M Str copies, mostly of 16 bytes or less.
+
+**How Str is used.** A Str is `{data, len, cap}`. cap > 0 means an owned buffer of cap bytes, cap 0
+static text, and a negative cap a view (or a string built on the stack) that is never freed.
+Buffers of up to 256 bytes already come from per-thread free lists by size class, carved from
+slabs. So the "per-thread small-block pool" option exists already. `.data` is read directly in
+about 210 places in the runtime, the list and map templates, about 110 emitter sites, the FFI glue
+(SPEC documents `s->data, s->len` for C), and exported functions. Things that keep a pointer into a
+string's bytes beyond one expression: views (slices, chars, split pieces, lent copies), list
+builders that take over a Str's buffer, spare buffers, and loops that keep `s.data` in a register.
+
+**Counts.** Measured with instrumented builds of the compiler's C and vgolint's C. To count `.data`
+reads, every `X.data` and `X->data` was rewritten into an lvalue that bumps a counter when X is a
+`vu_str`, chosen with `_Generic`. The counts are dynamic, before any hoisting.
+
+| | copies | of at most 8 bytes | at most 15 | at most 22 | `.data` reads |
+|---|---|---|---|---|---|
+| vuc check vuc.vu | 1.69 M | 1.23 M | 1.37 M | 1.42 M | 47.9 M |
+| vgolint -j 1 (x/tools) | 1.85 M | 0.96 M | 1.24 M | 1.38 M | 77.8 M |
+
+The hottest reads in vuc check are `vu_str_eq_lit` (14.1 M), byte indexing (10.5 M), `vu_str_eq`
+(2.3 M) and appends (2.3 M). In a microbenchmark (one thread, release), a short copy and its free
+cost 58 instructions.
+
+**The options.**
+
+- (a) Small-string optimization. To keep `.len` a plain load, the inline bytes can only go in
+  `data`, which holds 8 bytes. 15 bytes would need the fields reordered, which breaks positional
+  initializers and the documented FFI layout. Every `.data` read becomes a load, a compare and a
+  select. The savings are about 94 M instructions in vuc check (5.5%) and 80 M in vgolint (0.8%).
+  The read cost is up to 48 M x 2.5 = 120 M in vuc check and 195 M in vgolint, less where the C
+  compiler hoists it. That nets to about break-even for vuc check and a loss for vgolint. It would
+  also mean changing about 400 C sites and the FFI ABI, and a view of an inline string would dangle
+  whenever its header moved: when a list grows, on `VU_MV`, or when the string moves into a list,
+  map or task. Not done.
+- (c) Copy-on-write. Copies become a count bump and reads don't change. But the count needs an
+  8-byte prefix in the buffer, which moves strings of 9 to 16 bytes into the 32-byte class. Every
+  in-place append needs a uniqueness check, counts must be atomic with threads, and every path that
+  treats a Str buffer as a plain block must learn the prefix: free, grow's realloc, `vu_nl` taking a
+  Str's buffer, spare buffers, `take_str`, `vu_lib_out` and FFI's `vu_str_from`. The gross gain is
+  at most about 4.5% of vuc check and 0.9% of vgolint, before those costs. Not done.
+- (b) Make the existing pool's short path shorter. Done.
+
+**Change: short copies take a 16-byte fast path.** `vu_str_dup` (behind `s + ""` and every copy the
+compiler inserts) now has an inline fast path for copies of 1 to 16 bytes from a buffer whose cap is
+at least 16. It takes a buffer from the 16-byte free list (`vu_spop16`) and copies all 16 bytes with
+one 16-byte load and store. It skips the size-class chain and the length branches of
+`vu_copy_small`. The bytes past the length are the source buffer's own (its cap says so), so the
+copy never reads outside it. Everything else, including views, static text, buffers under 16 bytes
+and lengths over 16, goes through the general copy, now out of line (`vu_str_dup_g`). `vu_str_piece`
+(`s[a..b]` kept as its own string) gets the same path when `a + 16 <= cap`. `--malloc` and
+sanitizer builds, whose buffers are their exact size, never take it. `--san-pool` builds take it,
+with the buffer unpoisoned as before.
+
+In vuc check, the fast path covers 1.20 M of its 1.36 M copies of 1-16 bytes (0.10 M are views,
+0.06 M come from buffers under 16 bytes) and 0.51 M of its 0.79 M kept slices. In the
+microbenchmark a copy and its free went from 58 to 51 instructions.
+
+**Measured.** Instructions retired, median of 5 alternated runs (7 or 9 where stated), on an M1 Max
+shared with another agent. Output md5 was identical everywhere.
+
+The installed compiler (built by build.sh: one thread, no default memoization):
+
+| workload | before | after | |
+|---|---|---|---|
+| vuc check vuc.vu | 1.7099 G | 1.6798 G | -1.76% (another series: -1.85%) |
+| vuc build vuc.vu, emit C only (`CC=true`) | 4.5842 G | 4.5184 G | -1.44% |
+
+Release builds of each workload (`vu build`, as rounds 13A and 13B measured; this vuc has the
+multi-threaded runtime):
+
+| workload | change |
+|---|---|
+| vuc check vuc.vu | -0.65%, -0.57% (7 runs), -0.60% (9 runs), -0.42% |
+| vuc --debug --emit-c | -0.44%, -0.34% |
+| vtsc | -0.17%, -0.21% |
+| vlint 1 thread | -0.08% / +0.01% / -0.14% (7 runs) |
+| vlint --type-aware, 1 thread | +0.05%, +0.35% (7), +0.30% (11), -0.03% (9), +0.17%; its runs spread 0.6% |
+| vgolint -j 1 | -0.03%, +0.05%, -0.05% (7), +0.03% |
+| vjq tests, `-c .`, numbers, group_by, paths | -0.07% to -0.44%; paths +0.16% then -0.02% (7) and -0.06% |
+| binarytrees, nbody, fannkuch, nsieve, mandelbrot, spectralnorm, json, render | within ±0.13%; nsieve +0.21% once, then +0.05% (7) and -0.03% |
+
+vlint --type-aware makes only 9 K fast-path copies but 333 K over 16 bytes. Each of those pays a few
+instructions more for the out-of-line call, at most about 0.08% of its 4.37 G. Its +0.30% series and
+its -0.03% series came from the same two binaries.
+
+The same change gains less in the release build of vuc than in build.sh's. That build runs with
+the multi-threaded runtime (thread-local pool lookups, `VU_SEVERAL`), which by itself costs it 8.9%
+more instructions than the one-thread build: 1.8832 G against 1.7288 G with `VU_MEMO=off`, and
+1.7446 G with `VU_PARMAP=off`.
+
+The binary sizes: vuc 6.04 MB to 6.11 MB, vgolint 8.79 to 8.71 MB.
+
+**Tried and dropped:**
+
+- An inline class-0 fast path in `drop_Str` as well: vuc check -1.51% against -1.71% without it,
+  and a 6% bigger binary (as round 13A found for its version).
+- Leaving the general copy to the C compiler's inlining instead of out of line: vuc check -1.63%
+  (build.sh build) and -0.84% to -1.13% (release build), a 2% bigger binary, and vtsc +0.38% in one
+  series.
+
+**Attack rounds.**
+
+1. tests/targeted/4050_short_copy16 covers:
+   - copies of owned strings of every length from 0 to 40, with the originals changed afterwards;
+   - copies of a buffer shortened by reslicing, so stale bytes sit past its length, then appended to;
+   - slices of a 20-byte string at every start with lengths 0, 1, 5, 15, 16 and 17, across the
+     `a + 16 <= cap` boundary;
+   - zero bytes, and 2-, 3- and 4-byte characters placed across byte 16;
+   - copies kept as struct fields and as map keys that are looked up with rebuilt keys;
+   - copies made on a task's thread and sent back.
+
+   Expected values come from a Python model. The test passed try.sh (ASan and UBSan, the same
+   output, C audit clean), a `--san-pool` build (the fast path under ASan's poisoning) and a TSan
+   build. Found nothing.
+
+2. tests/targeted/4051_short_copy_sources covers copies of strings from every kind of source:
+   - reserved 100-byte buffers holding short text, `upper` and `lower`, `take_str`;
+   - JSON strings (one of exactly 16 bytes, one of 17), split pieces and characters (views), map
+     values, and `sorted`;
+   - par loop threads making and dropping short copies;
+   - 24,000 short copies made on the pool's threads, freed on the main thread (past its free list's
+     limit) and made again, three times.
+
+   Same checks as round 1, TSan with the suite's suppressions. Found nothing.
+
+   tests/targeted/4052_short_slice_oob checks that a short slice kept as a copy still checks its
+   bounds first: it stops with the same message. Found nothing.
+
+3. Suites:
+   - `tests/run_quick.sh` over str, view, slice, map, key, json, copy, piece, dup, utf, chars and
+     split: 429 passed, 0 failed.
+   - tests/run_ffi.py: 28 passed and 28 failed with the old compiler and with the new one, the same
+     tests. They fail because macOS's ASan can't detect leaks. With `detect_leaks=0`: 53 passed and
+     3 failed (09_par, 37_header_par, 46_par_braces_in_strings) with both compilers.
+   - tests/run_json.sh: 38 passed and 71 failed with both (the same leak-detection failures). With
+     `detect_leaks=0`: 109 passed, 0 failed.
+   - tests/run_tools.py: 31 passed.
+   - run_net.py needs Linux's /proc, and run_h2.py and run_ws.py need Python modules this machine
+     lacks, so none of them ran.
+
+   Before the copy path, the hot-path sources were checked for any Str whose cap could be larger
+   than its buffer, which would make the 16-byte read unsafe:
+   - map keys in key arenas are views (cap -1);
+   - strings built on the stack have cap -129;
+   - `take_str`, `vu_str_from`, `vu_case`, spare buffers and `reslice` all keep cap equal to the
+     buffer's size.
+
+   Found nothing.
+
+The whole targeted suite (tests/run_targeted.sh) passed 1,779 programs with 0 failures. The gate
+wasn't run on this branch. Not checked: Linux and x86-64. The fast path is plain C and has no `#if`
+for the platform, but it wasn't measured or run there.
+
+## Round 14A: threaded runtime overhead (branch vu-r14a)
+
+`vu build --release` turns on the automatic parallel loops (VU_PARMAP), and with them the
+multi-threaded runtime. On sequential code that runtime cost something. The compiler checking itself
+(`vuc check` on a frozen copy of vuc.vu, the split release build) ran 1.6957 G instructions. The
+same build with `VU_PARMAP=off`, which uses the one-thread runtime, ran 1.5584 G: 8.8% fewer.
+
+**Where it went.** I took the single-file build apart one switch at a time:
+
+| part | instructions (vuc check) |
+|---|---|
+| automatic par loops (code and tries) | about +64 M |
+| pool bookkeeping for several threads (VU_SEVERAL) | about +40 M (strings about 30 M, lists about 7 M, boxes none) |
+| thread-local lookups (VU_FTL) | about +30 M |
+
+Most of the par-loop cost came from pipelines that gave up. A pipeline runs chunk 0 timed. When the
+rest wouldn't pay for the pool, it throws those calls away and the loop as written makes them again.
+The checker's pipelines gave up 67,230 times on every check:
+- 52 k at `fn_snapshot` (a scope's few variables through `st_code`)
+- 8 k at `restore`
+- 3.5 k at `merge`
+- 2.1 k at `loop_check`
+
+Every try also set up the chunks' lists and a catcher for a panic.
+
+The bounded free lists themselves (VU_SKEEP, VU_LKEEP) weren't the cost. The cost was the extra
+work around them: reloading the count, and going to `vu_srefill` for a carve.
+
+**Changes.**
+1. **Par sites remember failed tries.** Each automatic search, sum or pipeline now has a static
+   `vu_rsite` (`parred__nch` emits `vu_red_nch_s(&site, a, b)`). It records the last try's time a
+   pass and how many tries in a row gave up.
+   - After two tries in a row that gave up, a site whose passes at that rate wouldn't reach
+     VU_AP_WAKE / 2 runs the loop as written.
+   - One call in 32 still tries, which keeps the rate current.
+   - A try that used the pool starts the count again.
+   - The result never depends on it: the loop as written is what runs whenever the chunks don't.
+2. **A recursive site never skips.** A site entered again while one of its tries runs is marked
+   recursive (`busy`/`rec`) and always tries. Its passes' cost depends on how deep the data under
+   them goes. The first version of change 1 lacked this, and the attack rounds below found what it
+   broke.
+3. **Freeing strings and lists** (`vu_sfree_`, `vu_lfree`, `vu_lfree_in`) reads a free list's count
+   once. With fast thread-locals, `drop_Str` looks up the pool once and passes it in
+   (`vu_sfree_sp`).
+4. **`vu_salloc` with several threads carves inline.** When there's no spare batch, nothing on the
+   shared stack and room in the slab, it carves without calling `vu_srefill`.
+5. **Fast thread-locals:** the slot is one `ldr x0, [x17, x16]`. The key is kept as a byte offset,
+   which saves an add and an offset load at every lookup.
+
+Tried and dropped: one thread-local for the string and list pools together (`vu_mpool`). vtsc got
+0.4% slower and nothing else gained.
+
+**Numbers.** Instructions retired, median of 5 alternated runs, base = the compiler at the start of
+the round. Every output's md5 was the same.
+
+| workload | base | after | change |
+|---|---|---|---|
+| vuc check (vuc.vu) | 1.6935 G | 1.6220 G | -4.22% |
+| vuc build --debug --emit-c | 2.0216 G | 1.9471 G | -3.68% |
+| vuc build --release --emit-c | 4.8412 G | 4.6815 G | -3.30% |
+| vtsc | 3.8675 G | 3.8337 G | -0.87% |
+| vlint, 1 thread | 2.0841 G | 2.0791 G | -0.24% |
+| vlint, all threads | 2.1612 G | 2.1558 G | -0.25% |
+| vlint --type-aware, 1 thread | 4.3630 G | 4.3647 G | +0.04% |
+| vgolint -j1 (md5 dbb0d775) | 9.5510 G | 9.4047 G | -1.53% |
+| vgolint -j10 | 10.8444 G | 10.7520 G | -0.85% |
+| vjq tests | 0.9425 G | 0.9385 G | -0.43% |
+| binarytrees 17 | 1.5265 G | 1.4955 G | -2.03% |
+| json | 1.5392 G | 1.5353 G | -0.25% |
+| nbody, fannkuch, nsieve, mandelbrot, spectralnorm, render | | | within ±0.02% |
+
+The gap between the release build of vuc check and its one-thread build went from 8.8% to 4.25%
+(1.5473 G one-thread, 1.6131 G release, measured in the same run). What's left, roughly:
+- thread-local lookups: about 25-30 M
+- string bookkeeping for several threads: about 12-17 M
+- lists: about 5 M
+- par-loop code, spread out as code size: about 18 M
+
+**Parallel programs** (wall time, median of 9 alternated runs, base then after):
+
+| workload | base | after |
+|---|---|---|
+| spectralnorm | 0.161 s | 0.157 s |
+| mandelbrot | 0.425 s | 0.423 s |
+| render | 0.220 s | 0.219 s |
+| binarytrees | 0.186 s | 0.184 s |
+| vgolint -j10 | 0.233 s | 0.232 s |
+| vlint | 0.083 s | 0.084 s |
+| vlint --type-aware | 1.601 s | 1.634 s |
+
+CPU time was the same within 1.3%. For vlint --type-aware, 15 more runs in the other order gave
+1.618 s after and 1.641 s base, so the difference is run order, not the change.
+
+A tree walk with a fold pipeline (`x = (x * 3 + weight(k)) % M` over a node's children), trained on
+20,000 small trees and then given one big tree (5^9 nodes):
+
+| build | wall | user |
+|---|---|---|
+| base | 1.15 s | 1.94 s |
+| change 1 alone | 1.6-2.0 s | the same as wall |
+| with change 2 | 1.15 s | 1.94 s |
+
+**Attack rounds.**
+1. tests/targeted/4100–4104:
+   - a pipeline that learns to skip and must still give the same result;
+   - a panic in a skipped pipeline (same message: index 45 of 45);
+   - searches and sums at learning sites;
+   - sites shared by tasks on several threads;
+   - strings freed across threads through the new free path.
+
+   The expected values came from Python models. The tests passed try.sh (ASan, UBSan, LSan, C audit)
+   and release runs. Found nothing.
+2. Parallel wall times, programs written to defeat the hint. Found the tree walk above: the site
+   learned "cheap" on small trees and skipped the big one. Fixed by change 2;
+   tests/targeted/4105_rsite_tree_recursion checks the result.
+3. TSan, 3 runs each, for 4100–4105:
+   - all clean, same output;
+   - 4101 panics with the expected message.
+
+   Found nothing.
+
+**Suites.**
+- `tests/run_quick.sh` over 41, pipe, autopar, par_, find, red, parmap, pool, spawn, task, memo,
+  shared, carve, free and thread: 336 passed, 0 failed.
+- tests/run_lib.sh: 16 passed. This was on the first commit and wasn't rerun after changes 2 and 5.
+- tests/run_mt.sh: 113 passed and 1 failed. The failure was 754_http_ssrf, which doesn't build here
+  because clang on this Mac has no OpenSSL headers.
+
+build.sh reached a fixed point at every commit.
+
+**Risks.**
+- Binaries are 3-4% larger (vuc 10.61 → 11.08 MB, vgolint 8.71 → 9.06 MB, vlint 25.05 → 25.97 MB).
+  The likely cause is the inline carve at every allocation site.
+- A non-recursive callee whose cost depends on its data (a loop over an argument's elements) can
+  learn "cheap" on small data. Then one large call runs in order. Calls after it try again at one in
+  32, and a try that uses the pool clears the hint.
+- The gate wasn't run on this branch. Not checked: Linux and x86-64. The fast thread-local change
+  is macOS arm64 asm, and the rest is plain C.
+
+The whole targeted suite (tests/run_targeted.sh) passed 1,792 programs with 0 failures.
+## Round 14C: the IndVarSimplify bug (branch vu-r14c)
+
+Round 14B found vtsc, built as a split release build with `VU_NO_VERSIONING=1`, panicking with "index 2
+out of bounds for a list of length 2" in `never_inter` (ts/chk.vu:6501), and traced it to Apple clang
+21's IndVarSimplify. The question was whether our C has undefined behavior that the pass exploits, or
+whether LLVM is wrong. **It's an LLVM bug**, and it is the same one round 8 hit in vuc's `stmts`.
+
+**Reduction.** Rebuilding the one part and relinking (as 14B did) reproduced it. A hand-written copy of
+`never_inter` with its callees stubbed out in another file reproduced it on the first try, and manual
+delta took that down to 20 lines. At every step the oracle checked three things: Apple clang -O1 overruns
+the loop; -O0 doesn't; and an -O0 build with `-fsanitize=undefined` (which includes `unreachable` and
+`builtin`) runs clean and prints the right answer. The minimal reproducer:
+
+```c
+/* f.c */                                         /* main.c, built separately */
+#include <stdint.h>                               #include <stdint.h>
+#include <stdbool.h>                              #include <stdbool.h>
+void ext(int64_t *len);                           #include <stdio.h>
+__attribute__((noreturn)) void oob(int64_t i);    #include <stdlib.h>
+bool f(void) {                                    void ext(int64_t *len) { *len = 2; }
+    int64_t len;                                  void oob(int64_t i) { printf("index %lld out of bounds\n", (long long)i); exit(1); }
+    ext(&len);                                    bool f(void);
+    int64_t n = len;                              int main(void) { printf("%d\n", f()); return 0; }
+    __builtin_assume(n >= 0);
+    if (n < 2) return false;
+    bool r = false;
+    for (int64_t i = 0; i < n; i++) {
+        if (r) break;
+        if (i >= len) oob(i);
+        ext(&len);
+        r = len > 1000;
+    }
+    return r;
+}
+```
+
+- **Apple clang 21** (clang-2100.4.1.1), `clang -O1 -c f.c && clang f.o main.c`, prints "index 2 out
+  of bounds". So do -O2, -O3 and -Os, and so do `-fno-builtin`, `-fwrapv` and `-fno-strict-aliasing`.
+- **Correct builds.** -O0 prints 0, and so does `-fsanitize=undefined` with no reports. Homebrew clang
+  19.1.7 prints 0 at -O1 and -O2. (No gcc on this machine.)
+- **The assumption isn't needed for the facts.** `n >= 0` is true, and `n >= 2` follows from the next
+  line anyway. Rewritten as `if (n < 0) return false;` it prints 0, and so it does with the assumption
+  left out. The facts are the same in all three; only the way LLVM learns them differs.
+- **The pass.** IR dumps around IndVarSimplify (`-mllvm -print-before=indvars -print-after=indvars`)
+  show it rewriting the latch's `icmp samesign uge i64 %i.next, %n` (the `i + 1 >= n` merged with
+  `r` into a `select`) to `false`. In vtsc, where `n` isn't a constant there, it became `icmp uge i64
+  1, %len`: the condition's value on the first iteration. None of 14B's `-mllvm` switches turn it off.
+- **What it needs.** All three of these must hold; each variant was checked:
+  - a loop bound the compiler knows is >= 0. That can come from an assumption, or from bits (`len & 1023`
+    or a zero-extended value are bad too). A plain bound is fine.
+  - a `break` at the top of the body, which joins the latch's test. A break at the end is fine, and so is
+    a `return`.
+  - a **signed** `i >= len` exit to a noreturn call, on a length the loop reloads. Unsigned
+    `(uint64_t)i >= (uint64_t)len` is fine, and so is `i > len`. So is a check that returns instead of
+    stopping, or one against `n`. An exit through inline asm and `__builtin_unreachable()` (our VU_JUMP)
+    is bad too.
+- **Upstream.** This matches LLVM issue 180870, "[IndVarSimplify][SCEV] IndVarSimplify incorrectly
+  hoists loop exit condition due to signed wrap", and was looked up after the reduction. In
+  `ScalarEvolution::getLoopInvariantExitCondDuringFirstIterations`, called from IndVarSimplify's
+  `optimizeLoopExitWithUnknownExitCount`, a `samesign` compare was checked partly as signed and partly
+  as unsigned. The compare gets `samesign` only when both sides are known >= 0, and the signed exit
+  supplies the iteration bound that wraps. It was fixed upstream on 2026-02-13 (PR 181171, "[SCEV]
+  Discard samesign when analyzing loop invariant exits", which drops the flag there). Whether a later
+  Apple clang has the fix wasn't checked. This write-up is meant for a report to Apple (Feedback
+  Assistant); nothing was filed.
+
+**Round 8 had the same bug.** Round 8's commit e1a1bfdb said the seed panicked at -O1 on vuc's
+`stmts`. That loop is `for i in 0..b.kids.len: let st = b.kids[i]; if div: ... break`, the same shape:
+a vu_len bound (then assumed >= 0), a signed vu_atn check, and a break joining the latch. Its seed
+(`git show e1a1bfdb^:compiler/vuc_seed.c`), built with Apple clang -O1, still panics rebuilding the
+compiler ("index 2 out of bounds for a list of length 2" at vuc.vu:13460, the `let st = b.kids[i]`).
+Each half of this round's fix, patched into that seed's C alone, makes the seed rebuild the compiler
+byte for byte. The current source with round 8's forced-inline inserts put back doesn't reproduce it
+(the code shape moved on), so this is the only direct check. Forcing the inserts inline again, a
+measured win in round 8, should now be safe, but it wasn't retried here.
+
+**The fix** removes two of the three ingredients from the C we emit. Either one alone fixes every case
+found, but each misses a case the other covers:
+- **vu_len's lower bound is -2^56 instead of 0** (rt/runtime.c). The C compiler still knows `|len| <=
+  2^56`, so `i + j`, `i + 1` and `len - 1` still need no overflow check. It no longer learns that the
+  bound is >= 0, so the latch compare doesn't get `samesign`. This covers loops up to a length whatever
+  the index check is, including vu_str_at's signed check for an index not known >= 0.
+- **vu_atn_ (lists) and vu_str_atn (strings) check unsigned**, like vu_at_, and so do swap's checks for
+  an index known >= 0 (c3b_calls.vu). This covers bounds known >= 0 some other way, such as `m & 1023`,
+  which vu_len doesn't touch.
+- **vu_str_at stays signed**, `i < 0 || i >= s->len`. One unsigned comparison there cost vjq and json
+  0.7% more instructions; `i < 0 || (uint64_t)i >= ...` cost json 1.7%. Its remaining exposure is a
+  loop with a bit-derived bound, a top break, a string index not known >= 0, and a string the loop
+  reassigns. No such program was found.
+
+Variants measured: instructions retired, median of 5 or 7 alternated runs, against the base compiler
+(f77532b3); every output md5 is unchanged.
+- **All unsigned, vu_len unchanged.** vjq +0.7%, json +0.7%, the compiler checking itself +0.5..0.8%,
+  vtsc and vlint +0.3..0.5%.
+- **The same plus a `__builtin_unreachable()` hint that i >= 0.** No better.
+- **Only lists unsigned.** Free, but it leaves the string cases (tests 4202, 4204).
+- **vu_len's lower bound -1 instead of -2^56.** No difference.
+
+Shipped (base -> new, median of 7):
+
+| program | base | new | |
+|---|---|---|---|
+| vuc check vuc.vu | 1.7019 G | 1.7088 G | +0.41% (+0.16..0.24% in three other runs) |
+| vtsc | 3.877 G | 3.864 G | -0.32% (noise: runs spread 1.3%) |
+| vlint, 1 thread | 2.081 G | 2.083 G | +0.07% |
+| vlint --type-aware, 1 thread | 4.368 G | 4.380 G | +0.27%, md5 7d55428c unchanged |
+| vgolint | 9.514 G | 9.528 G | +0.14% (+0.07..0.17% in other runs), md5 dbb0d775 |
+| vjq tests / group_by | 0.9460 / 0.5157 G | 0.9455 / 0.5155 G | -0.05% / -0.04% |
+| json | 1.5198 G | 1.5167 G | -0.21% |
+| render | 0.7100 G | 0.6908 G | -2.70% |
+| binarytrees, n-body, fannkuch, nsieve, mandelbrot, spectral-norm | | | within ±0.05% |
+
+The cost is vu_len's: the compiler checking itself and vgolint run about 0.2% and 0.1% more
+instructions without the length's sign. I couldn't find a way around it: the variant with only the
+unsigned checks was free, but it leaves test 4204 wrong. Per-function instruction counts of vuc's -O3
+assembly with and without the lower bound move 0.16% in total, spread over about 1,100 functions
+(inlining shifts), with no single hot spot.
+
+Checked:
+- **vtsc.** Built split, release, `VU_NO_VERSIONING=1`. With the base compiler it still panics on
+  ts/vtests/predicates; with the new one it doesn't. Its output (md5 c78fdbb7) matches the normal
+  builds, old and new.
+- **Build and tests.** build.sh reaches a fixed point, and the seed builds with plain `cc -O1` (default
+  bracket depth). `tests/run_targeted.sh`: 1788 passed, 0 failed.
+- **Tests 4200-4204** (expectations from Python), all through tests/try.sh (ASan/UBSan clean, C audit
+  clean). With the base compiler, 4200, 4201, 4202 and 4204 panic in a default or `--release` build;
+  4201 panics under `--san` too. run_targeted builds with `--san`, so it catches only 4201 on the old
+  compiler, but run_differential.sh runs every output test in a plain build and would catch all four.
+  4203 (swap) is an attack test that passed before too.
+
+Attack rounds:
+1. **Vu shapes.** The vtsc shape, with `for i in 0..objs.len`, a break first and a reassignment of the
+   list in the body (4200). Found the bug on the base compiler.
+2. **A bound that isn't a length.** The bound `m & 1023` (4201): **found that vu_len's change alone
+   doesn't cover it**, which led to the unsigned list checks.
+3. **Strings.** A string with s.len, nn index (4202). Found that the strings' vu_str_atn needed the same
+   change. Then an index the compiler doesn't mark >= 0 (with a print in the body, nn_names leaves `i` out), so vu_str_at (4204): covered by
+   vu_len. swap (4203) and a string with a start that isn't a literal found nothing.
+4. **Round 8's seed** (above): found nothing more. Both halves fix it.
+
+Not done: Linux/gcc (no gcc here, and the bug is Apple clang's), the full gate.
+
+## Round 14D: front end and emit speed (branch vu-r14d)
+
+A second pass on the speed of `vu check` and of `vu build`, after Round 13D. The work is measured on
+four programs: the compiler (a frozen copy of vuc.vu), golint/main.vu, ts/vlint.vu and ts/vtsc.vu.
+Each number is instructions retired (`/usr/bin/time -l`), the median of 5 runs, with the old and new
+compiler alternating. Both compilers were built by `build.sh`. The builds run with `CC=true` and
+`VU_MEMO=off`, so they count the compiler's own work and not the C compiler's.
+
+**Profile.** `xctrace` Time Profiler samples resolved to lines with `atos`. The profile of
+`vuc check vuc.vu` was flat: no single function took more than 7%.
+- the lexer: 6.5%
+- `res_expr`: 3.6%
+- string concatenation: 3.5%
+- `count_names`: 3.3%
+- `parse_postfix`: 2.4%
+- token-kind tests: 2.2%
+- the rest: map lookups for names
+
+The emit half was flat too.
+- `s_parmap` took about 20%, inclusive, and `versioned` 12–14%. Both are mostly copies the output needs.
+- A dozen whole-program walks took 1–2% each: `len_literals`, `pure_walk`, `jz_lets`,
+  `ph_calls`, `rl_calls_self`, `oc_refs`, `wp_walk`, `thr_walk`, `nn_walk`, `hc_count`,
+  `unord_decls` and `has_loop`.
+- A build without `--emit-c` takes the split-build path: `split_build`, `sp_refs`, `sha256` and
+  the file writes. That path is about 20% of a cold build of a big program.
+
+**Changes.**
+1. **One lookup per name.**
+   - Scopes now keep a single live map from name to slot, plus an undo list per scope. `pop_scope`
+     and `take_scope` replay the undo list, restoring shadowed values and removing new ones.
+   - `lookup` is a single map get. Before, it walked the scope stack.
+   - Lambdas swap the live map along with their scopes. Comprehension variables go through
+     `scope_set`.
+2. **Binary operators by precedence climbing.** Before, the parser had one recursive level per
+   precedence level for every operand. Now `bin_level` and `bin_climb` handle all levels in one loop.
+   `parse_postfix` returns at once when the next token isn't an operator.
+3. **The lexer.**
+   - Keywords and common operators use static texts (`kw_text`, `op_text`), compared as views
+     with no allocation.
+   - Token kinds are integers while a token is made, and are named only when it is pushed.
+   - The token list is reserved up front.
+   - Interpolated strings copy each plain run at once. Before, they copied one byte at a time.
+4. **Checker details.**
+   - `static_type` does one cache lookup.
+   - `fp_ok` checks pairs of paths with `path_under`, which builds no strings.
+   - `count_names`, `fp_walk` and `pf_count` handle a leaf name inline. `fp_walk` gets only the
+     names counted more than once.
+   - `write_check` and `call_args` lend the write paths with `swap` and no longer copy them.
+   - `soa_analyze` marks a candidate bad from a set of the element types it has seen.
+5. **The split build.**
+   - `sp_next` skips runs of bytes that can't start a reference, in a loop the C compiler
+     vectorizes.
+   - `sp_refs` and `c_refs` look names up by view.
+
+Tried and dropped:
+- Reordering `Node`'s fields: no change in instructions or cycles.
+- A shortcut for `from_json`: every big program uses it.
+- A fast path in `res` for plain names: too small to keep.
+- `sha256`: it already uses the ARMv8 instructions.
+
+`count_names` is still quadratic (2–3 times the node count). Making it linear would need ids that
+change when a copied node's content changes, so it got only constant-factor work.
+
+**Results** (instructions, base = main + Round 14A, median of 5):
+
+| program | check | check --json --index | build --emit-c | build (split) |
+|---|---|---|---|---|
+| vuc.vu | 1.507 G → 1.430 G (−5.1%) | 1.548 G → 1.473 G (−4.9%) | 4.525 G → 4.339 G (−4.1%) | 5.823 G → 5.567 G (−4.4%) |
+| golint | 1.915 G → 1.839 G (−4.0%) | 1.928 G → 1.851 G (−4.0%) | 6.544 G → 6.200 G (−5.3%) | 8.197 G → 7.790 G (−5.0%) |
+| vlint | 5.865 G → 5.575 G (−4.9%) | 5.934 G → 5.657 G (−4.7%) | 16.58 G → 15.38 G (−7.2%) | 20.48 G → 18.95 G (−7.5%) |
+| vtsc | 3.326 G → 3.158 G (−5.1%) | 3.357 G → 3.195 G (−4.8%) | 16.70 G → 15.03 G (−10.0%) | 18.55 G → 16.90 G (−8.9%) |
+
+The first commit (changes 1–3 except integer token kinds, and part of 4) gave most of the check
+saving: −4.6%, −3.8%, −4.4% and −4.7%. Integer token kinds alone gave 0–0.5% on check. Split builds
+vary by ±2–3% from run to run (memory and the kernel); checks vary by ±0.2%.
+
+**Verification.** The output had to stay the same byte for byte, compared with a snapshot taken
+from the starting compiler. The snapshot covers every program in tests/targeted, selfhost, modules,
+memo, net and examples, and the four big programs: 6,853 files in all. For each program it holds:
+- the diagnostics of `check` and of `check --json`
+- `--checks` for the big programs
+- the release C (for the big programs with `VU_PARMAP=off`, plus the `.par.c`) and the debug C
+- `check --json --index`
+
+All of them were identical at each step. `build.sh` reached a fixed point.
+
+**Attack rounds.**
+- Round 1 wrote targeted tests 4250–4253. Each expected value was computed with Python.
+  - 4250: every precedence level, hex, float and tuple-index tokens, `par` and `unordered` used as
+    names, raw strings and characters.
+  - 4251: text runs in interpolation, escapes, doubled braces, strings inside `{...}`, and
+    multi-byte text.
+  - 4252: names coming back when their scope ends, closures, and comprehension variables.
+  - 4253: a block's name is unknown after the block.
+  The compiler had no errors. Three of my own test mistakes are not counted: a `par` loop changing
+  a shared variable, an escape Vu doesn't have, and zsh's `echo` turning `\n` into a newline in a
+  header.
+- The snapshot comparison was the other attack. It found nothing at any step.
+
+**Suites.**
+- `tests/run_targeted.sh`: 1796 passed, 0 failed.
+- `tests/run_tools.py`: 33 passed, 0 failed.
+- `tests/run_selfhost.sh`: 121 of 122 edge cases as expected. The two failures it reports come from
+  the setup, not this round:
+  - It reports the seed as stale. Its stage-1 build runs without `VU_MEMO=off`, which `build.sh`
+    uses, so its C includes the memoization runtime. The same stage built with `VU_MEMO=off`
+    matches `vuc_seed.c` byte for byte.
+  - `r22_13_chain_20000.vu` fails because Apple clang 21 crashes ("Illegal instruction: 4") on the
+    C for the chain. The starting compiler fails the same way, and the emitted C is unchanged
+    (it's in the snapshot).

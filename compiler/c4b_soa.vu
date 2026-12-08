@@ -227,14 +227,16 @@ fn soa_analyze(var s: Soa, items: [Node], own ety: {Int: Str}, json: [Str], targ
   if s.cands.len == 0: return false
   # (a candidate is split only for a loop over a list the first pass typed exactly [P] (soa_loops,
   # soa_touch): with no such list anywhere, every candidate is ruled out in the end)
+  # (and so is each candidate with no such list: it's ruled out now, which spares the walks below
+  # when that leaves none)
   var lists: {Str: Bool} = {}
   for p in s.cands: lists["[" + p + "]"] = true
-  var any = false
+  var seen: {Str: Bool} = {}
   for id, t in ety:
-    if t in lists:
-      any = true
-      break
-  if not any: return false
+    if t in lists: seen[t] = true
+  if seen.len == 0: return false
+  for p in copy_strs(s.cands):
+    if not (("[" + p + "]") in seen): soa_mark(&s, p)
   s.ety = ety
   for it in items:
     if it.k == "fn" and it.names.len > 0: s.generic[it.name] = true

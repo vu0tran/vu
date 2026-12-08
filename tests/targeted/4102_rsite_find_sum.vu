@@ -1,0 +1,33 @@
+# attack: searches and sums whose sites learn from thousands of small calls that the pool doesn't pay, then get big ranges with slow passes, then small ones again: the first hits and the sums in order
+# expect: output 876176025
+fn cost(i: Int, w: Int) -> Int:
+  var x = i + 1
+  for k in 0..w: x = (x * 31 + k) % 1000003
+  return x
+
+fn first(lo: Int, hi: Int, w: Int, m: Int) -> Int:
+  for i in lo..hi:
+    if cost(i, w) % m == 0: return i
+  return -1
+
+fn total(lo: Int, hi: Int, w: Int) -> Int:
+  var s = 0
+  for i in lo..hi: s += cost(i, w)
+  return s
+
+fn most(lo: Int, hi: Int, w: Int) -> Int:
+  var m = -1
+  for i in lo..hi: m = max(m, cost(i, w))
+  return m
+
+fn main():
+  var t = 0
+  for r in 0..3000:
+    t = (t * 7 + first(r, r + 2 + r % 6, 1, 3) + total(r, r + r % 7, 1) + most(r, r + 3, 2)) % 1000000007
+  t = (t * 7 + first(0, 4000, 3000, 9973)) % 1000000007
+  t = (t * 7 + total(0, 3000, 3000)) % 1000000007
+  t = (t * 7 + most(0, 3000, 3000)) % 1000000007
+  for r in 0..3000:
+    t = (t * 7 + first(r, r + 9, 2, 5) + total(r, r + 4, 3) + most(r, r + r % 5, 1)) % 1000000007
+  t = (t * 7 + first(0, 4000, 3000, 1000003)) % 1000000007
+  print("{t}")

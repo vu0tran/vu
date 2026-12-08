@@ -636,12 +636,10 @@ fn swap_call(var g: G, e: Node) -> CT:
   let jv = tmp(&g)
   let t = tmp(&g)
   let et = ct(g, inner_of(p.ty))
-  # (an index never negative is checked with a signed comparison, which the C compiler can drop under a
-  # test of the same index: nn_names)
-  var ci = "(uint64_t)" + iv + " >= (uint64_t)" + lp + "->len"
-  if nn_expr(g, e.kids[1].kids[0], g.nn): ci = iv + " >= " + lp + "->len"
-  var cj = "(uint64_t)" + jv + " >= (uint64_t)" + lp + "->len"
-  if nn_expr(g, e.kids[2].kids[0], g.nn): cj = jv + " >= " + lp + "->len"
+  # (unsigned comparisons even for an index never negative: a signed one is what Apple clang 21's
+  # IndVarSimplify miscompiles in some loops; vu_len in the runtime)
+  let ci = "(uint64_t)" + iv + " >= (uint64_t)" + lp + "->len"
+  let cj = "(uint64_t)" + jv + " >= (uint64_t)" + lp + "->len"
   return CT("({{ " + ct(g, p.ty) + " *" + lp + " = &" + p.code + "; int64_t " + iv + " = " + i.code + ", " + jv + " = " + j.code + "; if (" + ci + " || " + cj + ") vu_fail({e.line}, \"swap(%lld, %lld) on a list of length %lld\", (long long)" + iv + ", (long long)" + jv + ", (long long)" + lp + "->len); " + et + " " + t + " = " + lp + "->data[" + iv + "]; " + lp + "->data[" + iv + "] = " + lp + "->data[" + jv + "]; " + lp + "->data[" + jv + "] = " + t + "; }})", "~void")
 
 fn truncate_call(var g: G, e: Node) -> CT:
@@ -908,11 +906,18 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       elif not p.ok: err(g, a.line, "'&' needs a variable, field, or list element")
       # (only what the function may change under the place: a view of the rest keeps pointing there)
       let wk = afn + "#{j}"
-      if afn != "" and wk in g.wp:
-        g.wsub = copy_strs(g.wp[wk])
+      # (the paths moved into g.wsub for write_check and back, not copied)
+      var wl: [Str] = []
+      let wsub = afn != "" and wk in g.wp
+      if wsub:
+        swap(&wl, &g.wp[wk])
+        swap(&wl, &g.wsub)
         g.wsub_on = true
       write_check(&g, p, a.line, false)
       g.wsub_on = false
+      if wsub:
+        swap(&wl, &g.wsub)
+        swap(&wl, &g.wp[wk])
       if p.n32 != "": err(g, a.line, n32_ref_msg(p.n32, pdesc(pn) + " is 'var'"))
       if p.ty != pt: err(g, a.line, "expected " + tn(pt) + ", found " + tn(p.ty))
       root_v.push(p.root)
@@ -1715,7 +1720,8 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
   if n == "parred__nch":
     let a = value(&g, e.kids[1].kids[0], "Int")
     let b = value(&g, e.kids[2].kids[0], "Int")
-    return CT("vu_red_nch(" + a.code + ", " + b.code + ")", "Int")
+    # (each site keeps how its last tries went: rt/runtime.c, vu_red_nch_s)
+    return CT("({{ static vu_rsite vu_rs_; vu_red_nch_s(&vu_rs_, " + a.code + ", " + b.code + "); }})", "Int")
   if n == "parred__lo":
     var cs: [Str] = []
     for i in 1..5: cs.push(value(&g, e.kids[i].kids[0], "Int").code)

@@ -1,0 +1,13 @@
+# attack: a slice of a short owned string kept as its own copy (the 16-byte fast path) still checks its bounds first: past the end stops the program with the same message
+# expect: panic slice 3..17 out of bounds for a string of length 16
+fn make(n: Int) -> Str:
+  var s = ""
+  for i in 0..n: s += chr(97 + i)
+  return s
+
+fn main():
+  let s = make(16)
+  var keep: [Str] = []
+  for b in 3..18:
+    keep.push(s[3..b])
+  print("{keep.len}")
