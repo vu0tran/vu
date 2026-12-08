@@ -8147,7 +8147,8 @@ fn gpf_plan(var g: G, n: Node, cn: Str):
 # loop would on its first pass (a name or fields, nothing that can fail); src is read as the loop
 # reads it.
 fn map_copy(var g: G, n: Node) -> Bool:
-  if n.flag or n.name2 == "" or n.kids.len != 2 or g.par_on: return false
+  # (not for vu check --index: the loop as written declares k and v, which the index lists)
+  if n.flag or n.name2 == "" or n.kids.len != 2 or g.par_on or g.index_on: return false
   let body = n.kids[1]
   if body.k != "block" or body.kids.len != 1: return false
   let a = body.kids[0]
