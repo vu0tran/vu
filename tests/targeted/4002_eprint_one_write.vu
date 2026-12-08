@@ -1,5 +1,5 @@
-# attack: eprint (now a line of up to 4 KB copied out with its newline in one write): empty, short, 4,095, 4,096 and 100,000 bytes, a line with a newline inside and a zero byte, between prints to stdout (flushed first): the same bytes in the same order, read back from a run of this program
-# expect: output 7 lines 108217 bytes 0:out1 2:5 3:4095 4:4096 5:100000 6:1 7:3 8:out2 h=852
+# attack: eprint (now a line of up to 1 KB copied out with its newline in one write): empty, short, 1,023, 1,024, 4,096 and 100,000 bytes, a line with a newline inside and a zero byte, between prints to stdout (flushed first): the same bytes in the same order, read back from a run of this program
+# expect: output 8 lines 106170 bytes 0:out1 2:5 3:1023 4:1024 5:4096 6:100000 7:1 8:3 9:out2 h=31
 fn h(t: Str) -> Int:
   var x = 0
   for b in bytes(t): x = (x * 31 + int(b)) % 1009
@@ -15,7 +15,8 @@ fn main(os: Os) throws:
     print("out1")
     eprint("")
     eprint("short")
-    eprint(rep("x", 4095))
+    eprint(rep("x", 1023))
+    eprint(rep("w", 1024))
     eprint(rep("y", 4096))
     eprint(rep("z", 100000))
     eprint("a\nb\0c")

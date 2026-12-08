@@ -2908,7 +2908,9 @@ let p = d.real("notes")?                   # the absolute path, symlinks resolve
 ```
 
 - Linux uses `openat2` with `RESOLVE_BENEATH` (5.6 and later). Elsewhere, or with `VU_DIR_WALK=1`
-  (for tests), each name is opened in turn and any symlink or `..` is refused.
+  (for tests), each name is opened in turn and any symlink or `..` is refused. macOS gets the same
+  result with one `openat` (`O_NOFOLLOW_ANY`) for a path of plain names whose folders are readable,
+  and walks the rest.
 - Only regular files are read or written: a FIFO or a device is refused. `link_info` describes a
   symlink itself; `info` follows it (inside the folder only). Errors read like Node's:
   `ENOENT: no such file or directory`.

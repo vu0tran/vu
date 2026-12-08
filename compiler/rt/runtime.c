@@ -5535,13 +5535,13 @@ static vu_str vu_str_from_c(const char *p) {
 /* exit() takes the report lock too: if a par worker panics at the same moment, one of them wins, and
    the output and the exit code agree. */
 __attribute__((noreturn)) static void vu_exit(int64_t code) { vu_ap_effect(); vu_report_lock(); vu_oflush(); vu_lost_end((int)code); exit((int)(code & 255)); }
-/* (stderr has no buffer: a line of up to 4 KB goes out with its newline in one write, not two) */
+/* (stderr has no buffer: a line of up to 1 KB goes out with its newline in one write, not two) */
 static void vu_eprint(const uint8_t *p, int64_t n) {
     vu_ap_effect();
     vu_oflush();
     flockfile(stderr);
-    if (n < 4096) {
-        char line[4096];
+    if (n < 1024) {
+        char line[1024];
         if (n) memcpy(line, p, (size_t)n);
         line[n] = '\n';
         fwrite_unlocked(line, 1, (size_t)n + 1, stderr);
@@ -5654,6 +5654,7 @@ static bool vu_fs_read(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) 
         }
         else vu_str_cat_bytes(&s, buf, (int64_t)n);
     }
+    (void)want;
     close(fd);
     if (e) { *err = vu_errf("can't read '%.1000s': %s", p, strerror(e)); drop_Str(&s); free(p); return false; }
     free(p);
