@@ -60,7 +60,9 @@ static inline void vu_mpfs_@@M@@(const @@M@@ *m, const @@KC@@ *ks, int64_t j, in
     uint64_t h = vu_mhash_@@M@@(m, &ks[j]);
     __builtin_prefetch(&m->idx[h & (uint64_t)(m->nidx - 1)]);
 }
-static void vu_mindex_@@M@@(@@M@@ *m, int64_t want) {
+VU_ONCE void vu_mindex_@@M@@(@@M@@ *m, int64_t want);
+#ifndef VU_PART
+VU_ONCE void vu_mindex_@@M@@(@@M@@ *m, int64_t want) {
     int64_t j = 0;
     for (int64_t i = 0; i < m->nents; i++) if (vu_mlive_@@M@@(&m->ents[i])) m->ents[j++] = m->ents[i];
     m->nents = j;
@@ -86,6 +88,7 @@ static void vu_mindex_@@M@@(@@M@@ *m, int64_t want) {
         m->idx[s] = vu_mslot_bits_@@M@@(m, h, i);
     }
 }
+#endif
 static void vu_mbig_@@M@@(@@M@@ *m) {
     for (int64_t i = 0; i < m->nents; i++) {
         ME_@@M@@ *en = &m->ents[i];
@@ -144,7 +147,10 @@ static void vu_mput_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, bool take) {
     e = vu_madd_@@M@@(m, k, h, at, take);
     m->ents[e].val = v;
 }
-static void vu_mset_@@M@@(@@M@@ *m, const @@KC@@ *k, @@VC@@ v, int line) { (void)line; vu_mput_@@M@@(m, (@@KC@@ *)k, v, false); }
+VU_ONCE void vu_mset_@@M@@(@@M@@ *m, const @@KC@@ *k, @@VC@@ v, int line);
+#ifndef VU_PART
+VU_ONCE void vu_mset_@@M@@(@@M@@ *m, const @@KC@@ *k, @@VC@@ v, int line) { (void)line; vu_mput_@@M@@(m, (@@KC@@ *)k, v, false); }
+#endif
 /* Takes ownership of *k: the map keeps it, or frees it if the key was already there. */
 static void vu_mtake_@@M@@(@@M@@ *m, @@KC@@ *k, @@VC@@ v, int line) { (void)line; vu_mput_@@M@@(m, k, v, true); }
 static @@VC@@ *vu_mget_@@M@@(@@M@@ *m, const @@KC@@ *k, int line) {
@@ -166,14 +172,23 @@ static bool vu_mremove_@@M@@(@@M@@ *m, const @@KC@@ *k) {
 static void vu_dropents_@@M@@(ME_@@M@@ *ents, int64_t n) {
     for (int64_t i = 0; i < n; i++) { ME_@@M@@ *en = &ents[i]; if (!vu_mlive_@@M@@(en)) continue; drop_Str(&en->key);drop_@@VM@@(&en->val);}
 }
-static void vu_freeents_@@M@@(void *v, int64_t n) { vu_dropents_@@M@@((ME_@@M@@ *)v, n); free(v); }
-static void vu_freeak_@@M@@(void *v, int64_t n) { (void)n; vu_afree(v); }
-static void drop_@@M@@(@@M@@ *p) {
+VU_ONCE void vu_freeents_@@M@@(void *v, int64_t n);
+#ifndef VU_PART
+VU_ONCE void vu_freeents_@@M@@(void *v, int64_t n) { vu_dropents_@@M@@((ME_@@M@@ *)v, n); free(v); }
+#endif
+VU_ONCE void vu_freeak_@@M@@(void *v, int64_t n);
+#ifndef VU_PART
+VU_ONCE void vu_freeak_@@M@@(void *v, int64_t n) { (void)n; vu_afree(v); }
+#endif
+VU_ONCE void drop_@@M@@(@@M@@ *p);
+#ifndef VU_PART
+VU_ONCE void drop_@@M@@(@@M@@ *p) {
     vu_lfree(p->idx, (size_t)p->nidx * sizeof(uint32_t));
     if (!p->ents) return;
     if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) { vu_drop_depth++; vu_dropents_@@M@@(p->ents, p->nents); vu_lfree(p->ents, (size_t)p->cap * sizeof(ME_@@M@@)); vu_afree(p->ak); vu_drop_depth--; }
     else { vu_defer(vu_freeents_@@M@@, p->ents, p->nents); vu_defer(vu_freeak_@@M@@, p->ak, 0); }
 }
+#endif
 /* Str-key lookups in a loop, fetched ahead in stages (codegen's each_str_pf, c4_stmt.vu). A lookup
    of a Str key misses the cache three times over, each address known only when the miss before it
    is back: the index slot (from the key's hash), the entry (from the slot), and the stored key's

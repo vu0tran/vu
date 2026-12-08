@@ -1,0 +1,13 @@
+# attack: negating the smallest Int in a small function reached by a branch; earlier negations print
+# expect: panic integer overflow
+fn neg(a: Int) -> Int:
+  return -a
+
+fn main():
+  var xs = [5, -7, 0, 9223372036854775807]
+  var t = 0
+  for x in xs:
+    t += neg(x)
+  print("{t}")
+  let m = -9223372036854775807 - 1
+  print("{neg(m)}")

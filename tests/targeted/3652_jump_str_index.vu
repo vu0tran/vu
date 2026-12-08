@@ -1,0 +1,12 @@
+# attack: string indexes in a helper with two checks, the second past the end and then a negative one
+# expect: panic index -1 out of bounds for a string of length 5
+fn pair(s: Str, i: Int, j: Int) -> Int:
+  return int(s[i]) + int(s[j])
+
+fn main():
+  let s = "hello"
+  var t = 0
+  for i in 0..5:
+    t += pair(s, i, 4 - i)
+  print("{t}")
+  print("{pair(s, 0, -1)}")

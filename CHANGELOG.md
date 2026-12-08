@@ -11181,3 +11181,346 @@ Attack rounds:
 Every expected value was computed in Python, and try.sh was clean (ASan/UBSan/LSan, C audit).
 run_quick over the lending, view and borrowing tests passed (103). The whole targeted suite
 (tests/run_targeted.sh): 1,725 passed, 0 failed. The gate wasn't run on this branch.
+
+## Round 12B: runtime speed (branch vu-r12b)
+
+**Failed checks branch to their report (ARM64 release builds).** A small function with two
+bounds or overflow checks, like the accessor `g.pk[pi].t.k[n]`, saved and restored its frame record
+(x29, x30) on every call. It was three of its seven or so instructions. The cause: each failure
+path called a noreturn report (`vu_oob`, `vu_overflow`), and clang can move the save onto the cold
+path only when a function has a single such call. Now the failure paths jump with an inline-asm `b`
+to `vu_oob_j`, `vu_str_oob_j` and `vu_ovf_j` (`VU_OOB`, `VU_SOOB`, `VU_OVF` in `rt/runtime.c`).
+Their arguments go to x0-x2 through 16 bytes taken on the stack. The report never returns, so
+nothing needs the return address, and such functions have no frame. Messages and exit codes are
+unchanged. Debug, profile and sanitizer builds keep the calls (`VU_TRACE`, `VU_MALLOC`, ASan, TSan
+and MSan all turn it off, and so does `VU_NO_JUMP`), so their reports and backtraces don't change.
+
+**The thread-local fallback keeps x30 (macOS).** The slow path of a thread-local lookup
+(`_tlv_get_addr`) used a `blr` inside the inline asm, which clobbered x30. So any function whose only
+call was that lookup needed a frame, for example `drop_L_Int`, a free onto the thread's list. The
+lookup now lives in one out-of-line stub per variable (`_vu_tlvs_NAME`, emitted once, in part 0 of
+a split build). The asm reaches it with a `b` and keeps the way back in x17. The stub saves x17 and
+x30 below the 128 bytes a leaf function may use under sp.
+
+Instructions retired, release builds, the median of 9 alternated runs (5 for the rows marked *),
+with identical output (md5) in every run:
+
+| program | before | after |
+|---|---|---|
+| the compiler checking itself (`vuc check vuc.vu`) | 1.956 G | 1.930 G (-1.32%) |
+| vgolint -j 1 on x/tools | 9.824 G | 9.750 G (-0.75%) |
+| vjq --run-tests jq.test | 0.968 G | 0.961 G (-0.75%) |
+| vlint --threads=1 (vtests, probes) | 2.111 G | 2.102 G (-0.39%) |
+| vlint --type-aware | 4.290 G | 4.282 G (-0.19%) |
+| vtsc, generated modules (gx2) | 3.969 G | 3.951 G (-0.45%) |
+| vtsc -p, a real project | 3.866 G | 3.865 G (-0.01%) |
+| vtsc, the narrowing test | 0.3596 G | 0.3601 G (+0.15%) |
+| vjq on a big file, sums and group_by * | | -0.05%, -0.13% |
+| examples/json | 1.535 G | 1.538 G (+0.17%) |
+| the other five examples * | | -0.18% to +0.14% |
+
+All three measurements put examples/json above its baseline (+0.17% to +0.31%). The first version
+passed the arguments in fixed x0-x2 register variables, which made json +0.27% and moved
+the other programs about as much as the final version. Freeing the registers and moving them
+through the stack reduced json's regression only to +0.17-0.21%. The json example spends its time
+in code that has no such checks, so the remainder is probably layout.
+
+**Tried and dropped.** clang's `preserve_most` on the slow paths that hot code calls (`vu_grow_*`,
+`vu_lalloc`, `vu_lfree`, `vu_sfree_`). It moved callee-saved spills out of callers (vet.push_child,
+13 M calls in a vgolint run, went from four saved pairs to one), but the callees then save every
+register on each call, fast paths included. Results: the compiler checking itself +1.26%, vgolint
++0.19%, vjq +0.33% (vtsc on gx2 -1.04%). The bounds above, measured earlier for vgolint: removing
+every bounds check saves 10.3% and removing every overflow check 0.6%, so the checks' remaining cost
+is the comparisons themselves.
+
+Attack rounds:
+1. 3650: a two-check accessor fails on its second index after 21 good calls. 3651: an outer
+   index fails. 3652: a negative string index. 3653: an overflow in a two-operation function after
+   ten prints and a value at the edge. Built as release, the whole targeted suite with output or
+   panic expectations (1,205) behaved as in sanitizer builds. Found nothing.
+2. 3654: negating Int.min. 3655: a [Bool] list (the bit list's check) read past its end. 3656: an
+   index failure inside a task on another thread. 3657: Int.min / -1 after checked divisions that
+   don't overflow. Found nothing. My own mistake was a `m % -1` line, which is an overflow in Vu and
+   ended the test a line early. The same release run with the final compiler: 1,212 passed, 0 failed.
+Every expected value was computed in Python. try.sh was clean on all eight (ASan/UBSan/LSan, C
+audit). run_quick over jump/oob/overflow/bound/index/panic/range/task/thread/spawn passed 272/272.
+The ELF form was checked with clang `-target aarch64-linux-gnu` (frameless accessor, a JUMP26
+relocation to `vu_oob_j`). gcc on Linux ARM64 wasn't tried here (no cross compiler on this machine;
+CI builds it). The whole targeted suite (tests/run_targeted.sh): 1,744 passed, 0 failed. The gate wasn't run on this branch.
+
+## Round 12D: compiler analyses for runtime speed (branch vu-r12d)
+
+**Probe fusion.** When the rest of a block looks up one key in one map two or more times (`k in m`,
+`m[k]`, through field chains like `g.defs[name]`), the first lookup keeps the entry it found in a
+local pointer and the later ones reuse it. A use inside a loop counts twice. The pointer is set back
+after any statement that may change the map or the key. The exceptions are `m[k] = v` and writes to
+sibling fields, which leave the entry in place. A statement that changes them in some other way (a
+call with the map as a `var` argument, `m.remove`, `m.clear()`, a reassignment, `k += ...`) does its
+own lookups plain. A loop that writes the key opens no entry, and a later statement can still open one.
+Lambdas, cold paths moved out of line (`fn_vu_cold`) and `par` bodies start with no entries. Maps that
+are sets are left out. `VU_PF=0` at compile time turns it off; `vu check` skips it (no C is kept). Debug and sanitizer
+builds use it too, so try.sh's ASan/UBSan runs exercised it.
+
+**View steal and view moves.** `let l = s.f + ""` lends `s.f` and copies it only when `s.f` is
+written. When the write replaces the whole field (`s.f = "..."` from text, another variable or an
+interpolation that doesn't read `s`), exactly one view lends it, and that view is the whole field, not a
+slice, the view now takes the old buffer and the field starts empty. Nothing is copied. At the view's
+last use, a view that owns its buffer is moved out rather than copied.
+
+Instructions retired, release builds, the median of 5 alternated runs, before the round (vu-r12b) and
+after it, with identical output (md5) in every run:
+
+| program | before | after |
+|---|---|---|
+| vgolint -j 1 on x/tools (md5 dbb0d775) | 9.795 G | 9.726 G (-0.70%) |
+| the compiler checking itself (`vuc check vuc.vu`) | 1.951 G | 1.942 G (-0.42%) |
+| vtsc -p, a real project | 3.907 G | 3.894 G (-0.34%) |
+| vlint --threads=1 (vtests, probes) | 2.109 G | 2.104 G (-0.22%) |
+| vtsc, the narrowing test | 0.3602 G | 0.3594 G (-0.21%) |
+| vjq group_by on a big file | 0.5325 G | 0.5311 G (-0.25%) |
+| vlint --type-aware | 4.311 G | 4.313 G (+0.06%) |
+| vjq --run-tests jq.test | 0.9621 G | 0.9623 G (+0.03%) |
+| vtsc, generated modules (gx2), 9 runs | 3.977 G | 3.978 G (+0.00%) |
+| the six examples, examples/json and vjq on numbers | | -0.07% to +0.04% |
+
+vtsc on gx2 isn't steady: in 9 runs of each build, the counts spread from 3.90 G to 4.05 G. One
+5-run median put it at +0.45%. The 9-run medians are base 3.977 G, probe fusion alone 4.009 G and
+the final build 3.978 G, each inside that spread. Measured one step at a time: probe fusion gave
+vgolint -0.52% and vtsc -p -0.77%. The steal and view moves gave the compiler checking itself -0.41%
+(vgolint -0.03%, because the label it lends there is usually empty).
+
+**Tried and dropped.** Fusing `m.get(k, d)` with `k in m`: few such pairs in the workloads.
+Sharing a lookup between index chains (`a[i].f` then `a[i].g`): the bounds checks are most of the
+cost, and the chains differ. Stack buffers for short string arguments: at most about 0.2% in any
+workload. The remaining copies of lent lists and string views happen because a callee's write path
+overlaps the view, for example `ssa.ex` writing `.f_pk.[].f_t`. Telling those apart needs write
+paths that know the index, so they stay copies.
+
+Attack rounds:
+1. 3750: lookups of one key with the map rehashed, cleared, swapped, replaced whole and changed
+   through a `var` call between them, the key changed by `+=` and through `&`, a loop that removes and
+   re-adds the key, sibling fields written, Str keys with the hash cache, a list value pushed to while
+   other keys go in, and a closure reading the entry. 3751: the entry removed through a `var` call
+   before the same key is read again must panic with "key not found". Found one bug, by building the
+   workloads in release: a cold path moved out of line (`fn_vu_cold`) used the entry pointer of the
+   function it came from (undeclared in C). The pf state is now saved and emptied around cold paths
+   and lambdas, and reset per function.
+2. 3752: views whose place is replaced whole. The cases were two views of one place, the place set
+   from the view itself, a loop, a sibling write first, a local, a list element, a write in one branch
+   only, and the view pushed into a list. 3753: stolen views as map keys with the hash cache, swapped back and forth,
+   pushed each pass of a loop, returned from one branch, read in the interpolation that replaces their
+   place. Both passed. Then run_quick over view/soft/lend/steal/take/move/copy/str_ found a real bug in
+   an existing test, 836_str_slice_view: the steal also matched a slice view (its path is the field's
+   path without the `@`), so the slice got the whole old string ("hellozz" for "ellzz"). The steal now
+   needs the view's path to be the whole field's (`@` + path). 3754 covers it: a slice of a field then the
+   field replaced, views of two fields, a whole view next to a slice, a concatenation from the old
+   value. After the fix the quick set passed 226/226.
+Every expected value was computed in Python. try.sh was clean on all five (ASan/UBSan/LSan, C audit).
+The whole targeted suite (tests/run_targeted.sh): 1,749 passed, 0 failed. The gate wasn't run on this branch.
+
+## Round 12E: attacking probe fusion, the jumps to the report and the view steal (branch vu-r12d)
+
+**Probe fusion: a method call counts as a read only when it's the built-in.** pf_w took `m.keys()`,
+`m.values()`, `m.len()`, `m.count()`, `k.find()` and the rest of a list of read-only method names as
+reads of the map or the key, by name alone. But `x.f()` calls the program's own function `f` when no
+built-in of that name exists for x's type, and passes `&x` when its first parameter is `var`
+(method_call). The only built-ins on a map are `get` and `remove`, and an Int key has none. So
+`fn count(var m: {Int: Int})`, which inserts 100 keys, called as `m.count()` between two lookups of
+one key, left the entry pointer in place: the second `m[k]` read freed memory (ASan:
+heap-use-after-free) or gave a wrong value (a quick build printed 103079215209 for 5). `k.find()` with
+`fn find(var x: Int)` changed the key, and the next `m[k]` read the old key's value (22 for 32).
+pf_ro_call now asks what method_call asks: a name on the list is a read only when it's a built-in for
+the receiver's kind (`builtin_method`), or when no function of the program's own has that name
+(`method_fn`). The key's kind is kept with each entry's names (pf_names). vgolint's C is
+byte-for-byte the same as before the fix.
+
+Attack rounds (tests 3800-3803; every expected value was computed in Python):
+1. Probe fusion. These found nothing: a map changed through a struct passed by var and a method
+   with `var self`, a closure and a nested function reading the entry, `m[j] = m[k]` and
+   `m[j] += m[k]` inserting other keys (the value is computed before the insert, checked in the C),
+   values of struct, Str and list kinds rebuilt from the entry 200 times while the map grows, a
+   parallel map and an unordered loop reading the entry (their chunk functions declare entries of
+   their own), and locals that shadow a key (an error in Vu). It found one bug: functions of the
+   program's own named like read-only built-ins (above). 3800 covers `count`, `find`, `keys` with
+   `values`, and `lines` on a field chain. The old compiler printed `70 90194313261 101 | 10 22 | ...`.
+2. Probe fusion again, across value kinds: Bool, Byte, `Int?`, enum, map, Float values and Bool keys,
+   seven maps each grown by 300 inserts while the entry is kept (3801). Jumps to the report: release
+   builds compared with `VU_CDEFS=VU_NO_JUMP=1`, `--debug`, `VU_SPLIT=always` and `--profile` builds
+   of 15 programs: list and string indexes, a string slice, overflow, `%` and `/` by -1 at Int.min,
+   negation, a [Bool] list, a failure in a task on another thread, at depth 100,000 and in deep
+   recursion, in a function with a 16-element list and a long interpolation, through a closure
+   (3803), in a `par for` chunk, an unordered loop and a parallel map on the pool, and in parallel
+   recursion's second call. Every build gave the same message, line and exit code (101). A `--lib`
+   library's exported `throws` functions returned the same errors with and without the jumps, called
+   from a C program and from 8 C threads (whose thread-locals take the `_vu_tlvs_` fallback). The
+   binary branches to `vu_oob_j` (objdump). Found nothing. The view steal: a view of a view, a steal in
+   each pass of a loop and a `while` with `break`, `continue` after the steal, the stolen buffer
+   assigned to another struct's field, a view moved to an own parameter and a map key in later loop
+   passes, steals in a function with a `var` struct (3802). All matched Python, ASan/LSan clean.
+   Found nothing.
+3. A check of a sibling analysis with a similar name list (spare_uses: a loop body's let reusing the
+   last pass's buffer, with `parts.find(&b)` and `xs.count(&b)` calling the program's own functions
+   that keep their `own` argument). It found nothing.
+My own mistake: 3803 first expected index 6, but "hello"[5] is already out of bounds.
+
+Not covered here: gcc on Linux ARM64 (no cross compiler on this machine). A stack overflow's report
+drops what was printed before it when stdout is a pipe (the signal handler can't flush stdout safely).
+That happens in every build, not only with the jumps, so it's left as it is. try.sh was clean on
+3800-3803 (ASan/UBSan/LSan, C audit). run_quick over _pf/map/probe/steal/view/lend/soft/jump/oob/
+overflow/in_ passed 339/339. The whole targeted suite (tests/run_targeted.sh): 1,753 passed, 0
+failed. The gate wasn't run on this branch.
+## Round 12A: compile speed (branch vu-r12a)
+
+The goal was a faster `vu build` with nothing changed in the programs built: fewer instructions in the
+compiler's own work (checking, emitting C, the split build's bookkeeping) and in the C compiler.
+Profiled with `sample` on the compiler building vtsc, vlint, golint and itself.
+
+**Where emitting C went** (the C emitted is identical byte for byte before and after every change):
+- **The struct-of-arrays pass** (c4b_soa.vu) copied the whole program (`copy_node` of every function)
+  to rewrite it, and recorded every expression's type for its analysis. It now rewrites the program's
+  nodes in place (moving statements and kids, `soa_expr_own`), the type record (`ety_put`, c3_expr.vu)
+  keeps only types that name a candidate list (`[P]` found by a bracket scan over the candidates, not
+  a substring search per candidate) or a generic, and the analysis stops as soon as no candidate is
+  left (`soa_all_bad`, checked before the loops, per function and before choosing). vtsc, the one
+  big program where the rewrite applies, still builds twice as before (the first pass is discarded).
+- **Write paths** (`wp_prepare`) work on interned path ids (`WpIn`: each prefix of a dotted path
+  interned once, parents as ids) instead of strings cut and compared in every round; the same rounds,
+  the same cut at 6 parts and the same 256-path give-up, checked by dumping `g.wp` for vtsc, vlint,
+  golint and vuc before and after.
+- **The runtime's templates** (lists, maps, boxes) were Vu interpolations rebuilt for every
+  instantiation; `tools/gen_runtime.vu` now writes them as plain text filled by `rt_fill` (one pass,
+  only an exact `@@NAME@@` replaced).
+- **fj_split** (recursion split into forked halves) copied each level's statements; it moves them.
+
+**Where a split build's own work went** (`vu build` and `vu run` of a big program, before any C is
+compiled):
+- **SHA-256** (each part's C is hashed for its cache key) took a third of it. On a target with the
+  ARMv8 SHA2 instructions (`__ARM_FEATURE_SHA2`: every Apple CPU) the block function uses them
+  (`vsha256hq_u32`, rt/crypto.c); elsewhere the portable code is unchanged. Checked against Python's
+  hashlib on every length 0..300 and 2700 random lengths with random split `add`s, both versions, and
+  by tests/run_crypto.sh (602 passed).
+- **split_link** scanned every part's whole text a second time to rename the calls of the small
+  functions copied into it (`sp_rename`). `sp_refs`, which already scans each function once, now
+  records the offset of each call it sees, and a part's text is spliced from those (`sp_renamed`): a
+  function's text starts and ends outside any string or comment, so scanning it alone finds what
+  scanning the part found. (A first version kept the renamed set as an `[Int]` of stamps: the list
+  was kept narrow and the part loop versioned for it, 11,000 more lines of the compiler's own C. A
+  `[Bool]` reset after each part doesn't.) The parts are identical: compared file by file for the five
+  big programs and the examples, release and debug, and with `VU_SPLIT=always` for all 1,737
+  targeted tests.
+
+**Measured** (instructions retired, M1 Max shared with another agent, medians of 5 alternated runs;
+both compilers built by build.sh; `CC=true`; "emit" is `--emit-c` of the release C, "split" a
+`vu build` with a fresh cache, so its parts' bookkeeping and hashing are counted):
+
+| | main | vu-r12a |
+|---|---|---|
+| check vuc.vu | 1.760 G | 1.758 G (-0.1%) |
+| emit vuc.vu (release / debug) | 4.972 / 1.979 G | 4.335 G (-12.8%) / 1.980 G |
+| split build vuc.vu (release / debug) | 7.870 / 3.371 G | 5.522 G (-29.8%) / 2.746 G (-18.6%) |
+| check golint | 2.351 G | 2.350 G |
+| emit golint (release / debug) | 6.990 / 2.715 G | 6.347 G (-9.2%) / 2.718 G |
+| split build golint (release / debug) | 10.534 / 4.644 G | 7.856 G (-25.4%) / 3.810 G (-18.0%) |
+| check vlint | 7.260 G | 7.258 G |
+| emit vlint (release / debug) | 18.639 / 8.318 G | 15.909 G (-14.6%) / 8.289 G (-0.3%) |
+| split build vlint (release / debug) | 26.989 / 13.663 G | 19.391 G (-28.2%) / 11.230 G (-17.8%) |
+| check vtsc | 4.130 G | 4.132 G |
+| emit vtsc (release / debug) | 24.153 / 4.710 G | 15.118 G (-37.4%) / 4.718 G |
+| split build vtsc (release / debug) | 28.508 / 7.555 G | 16.870 G (-40.8%) / 6.256 G (-17.2%) |
+| nbody (check / emit / build) | 0.020 / 0.042 / 0.043 G | 0.020 / 0.041 / 0.042 G |
+
+The C compiler's part is unchanged for every program but those using SHA-256 (the same C, so the
+same clang work): the compiler's own source changed, so building the compiler got cheaper with it:
+bootstrapping from the seed (`cc -O2 vuc_seed.c`, cc1 instructions) 481.4 → 437.7 G (-9.1%); a cold
+release split build of vuc.vu's C 1,019 → 970 G summed over its parts, the biggest part 76.8 → 52.8 G
+(measured at the fourth commit; the later two changed only the runtime's SHA and split_link).
+
+The programs built: the emitted C is identical for every targeted test, module test, memo and net
+test, the examples and the big programs, except the SHA-256 block function where a program uses it.
+vgolint -j 1 on x/tools 9.818 → 9.802 G (md5 dbb0d775 every run); the six examples' C is identical.
+
+Tried and dropped (measured): not versioning hoisted loops that call user functions cut golint's C by
+7.9% but cost vgolint 0.66% (with a 150-node callee limit: 2.75% less C, +0.12%); -O2 for release
+parts is 18% cheaper for clang but changes the code; compiling small cross-part functions once out of
+line would have saved only about 3% of the lines; in debug parts, `-g` is 28% of clang's time and the
+`#line` directives 4%, but both are what debugging needs.
+
+**Attack rounds.**
+1. After each change, the emitted C (release and debug) compared with the previous compiler's for
+   vuc.vu, golint, vlint, vtsc and the examples, then for every targeted, module, memo and net test;
+   `--checks` output for the big programs; `g.wp` dumps; `vu new` templates. Found nothing (the
+   comparison script's first version flagged reject tests, which write no C: my mistake, fixed).
+2. 3602 (sha256 on every length 0..300, chained, with UTF-8, plus HMAC and PBKDF2), 3603 (struct lists
+   in the shapes the type record drops or keeps: a map of `[P]`, `[[P]]`, a struct field, `[P]?`, a
+   closure over `P`, a second struct `PP`), 3604 (three lists rewritten per field at once, named P, PP
+   and PPx), 3605 (write paths 8 structs deep through var parameters calling each other), 3606 (a
+   function writing more than 256 field paths), 3607 (fork-join splits inside if/else branches and a
+   loop of calls): outputs computed in Python, the C identical to main's compiler, try.sh clean
+   (ASan/UBSan/LSan, C audit). Found nothing.
+3. The split parts compared with the previous compiler's with `VU_SPLIT=always` for all 1,737
+   targeted tests, and for the big programs release and debug: identical.
+
+The whole targeted suite (tests/run_targeted.sh): 1,742 passed, 0 failed. tests/run_crypto.sh: 602
+passed. The gate wasn't run on this branch.
+
+## Round 12C: C compile time (branch vu-r12c)
+
+The goal was less work for the C compiler on a cold `vu build` / `vu build --release`, with no
+program made slower. Measured by running clang's cc1 directly (Apple clang starts it as a child
+process, so timing the driver counts almost nothing), on every part of a split build.
+
+**Where clang's time went.** About 3-5% front end, 56% optimizer, 40% code generation, and a fixed
+79 M instructions per part (an empty part with the precompiled header). Inlining remarks
+(`-Rpass=inline`, `-Rpass-missed=inline`) showed a set of runtime functions that clang never or
+almost never inlines (allocation refills and slow paths, `vu_str_concat`, `vu_str_grow`, SipHash,
+the fork-join and parallel helpers, `vu_nsort`, the list `grow`/`reserve` templates, the Str-key
+map templates' `mset`/`mindex`/free functions, list and Str-key map drops), yet every part of a
+split build compiled and optimized its own static copy of each one it used.
+
+**The change.** Those functions are now declared `VU_ONCE` (rt/runtime.c): in a one-file build
+`static`, exactly as before; in a split build a hidden extern function whose body is inside
+`#ifndef VU_PART`, so only part 0 compiles it and the other parts call it. The compiler does the same
+for what it emits itself (`once_fn`, `drop_once` in c5_build.vu): the drops of lists with owned
+elements and of Str-key maps, `vu_freenode_` and `vu_freeitems_`. The Int-key map `mset` stays
+`static inline`: compiling it once cut golint's clang work by 4.5% more but cost vgolint 0.3%.
+
+**Measured** (cc1 instructions retired summed over the parts of a cold split build, the biggest part
+in parentheses; M1 Max shared with another agent):
+
+| | vu-r12a | vu-r12c |
+|---|---|---|
+| golint --release | 846.4 G (40.7) | 762.5 G (35.4), -9.9% |
+| vuc.vu --release | 967.3 G (54.1) | 910.1 G (53.0), -5.9% |
+| vtsc --release | 1,056.1 G (79.6) | 949.6 G (68.1), -10.1% |
+| vlint --release | 2,025.0 G (78.9) | 1,784.7 G (67.8), -11.9% |
+| golint debug | 152.9 G | 132.9 G, -13.1% |
+
+Part 0 grows (golint release 12.6 → 30.6 G; debug 4.5 → 6.6 G), but it compiles in parallel with
+the others and stays below the biggest part. One-file builds (the examples, small programs) compile
+the same functions as before: the machine code of all eight examples is identical (otool). The
+programs: vgolint -j 1 on x/tools 9.499 → 9.478 G and 9.517 → 9.500 G in two series (medians of 5,
+alternated; md5 dbb0d775 every run).
+
+Tried and dropped (measured on golint, release): `-O2` for parts (-11.6% clang, +2% vgolint);
+copying fewer small functions into parts (`VU_SPLIT_COPY_LINES` 30: -9.7% clang, +3.1% vgolint; 50:
+-6%, +2.9%); 24,000-line parts (-3%, but each rebuild recompiles a bigger part); not versioning loops
+(-7.3% clang, +0.5% vgolint, and worse for numeric code); C99 `inline` (available_externally) for
+`mset` (-1%, +0.4%); merging the parallel-map stage loops (no saving); `-mllvm
+-extra-vectorizer-passes=false` (-1.6%, vgolint unchanged, but it changes the vectorized code of
+programs: not taken without measuring every benchmark); stripping `#line`, unwind tables, the
+outliner and stack checks (each under 1%). The parallel-map wrappers are about 20% of golint's clang
+work (`VU_PARMAP=off`), but they are what makes its loops parallel.
+
+**Attack rounds.**
+1. 3700 (lists of owned elements: drops, grow, reserve, nested lists), 3701 (Str-key and Int-key
+   maps: insert, remove, regrow, drop, nested), 3702 (the runtime's once functions: concat, UTF-8,
+   sort, SipHash, defer, parallel loops, fork-join), 3703 (an overflow panic raised from a part other
+   than part 0): outputs computed in Python, try.sh clean (ASan/UBSan/LSan, C audit with the gate's
+   warnings), and the same output with `VU_SPLIT=always VU_SPLIT_LINES=40 --release` (dozens of
+   parts) as with `VU_SPLIT=off`. Found nothing (one expected value I typed wrong, 9900 for 4950: my
+   mistake).
+2. tests/run_split.sh on a copy: 1,218 programs give the same output split and whole, 22 passed, 0
+   failed. Found nothing.
+
+The whole targeted suite (tests/run_targeted.sh): 1,746 passed, 0 failed. The gate wasn't run on
+this branch.

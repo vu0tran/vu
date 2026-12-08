@@ -1,0 +1,97 @@
+# attack: a string view (let l = f.label + "") whose place is then replaced whole takes the old string instead of a copy, and is moved out at its last use: two views of one place, the place set from the view itself, appended to after, replaced in a loop, a sibling field written first, a local, a list element (copied as before), a write in one branch only, the view pushed into a list
+# expect: output lab1, [], q2|new, newnewx, xvv!, vv!/vv!, vv!,r0,r1,r2,, r3o, abc3zz, n002, , bbc, cc, 3
+type F:
+  label: Str
+  other: Str
+  names: [Str]
+
+fn take(var f: F) -> Str:
+  let l = f.label + ""
+  f.label = ""
+  return l
+
+fn take_keep(var f: F) -> Str:
+  let l = f.label + ""
+  f.label = "new"
+  let r = l + "|" + f.label
+  return r
+
+fn take_two(var f: F) -> Str:
+  let a = f.label + ""
+  let b = f.label + ""
+  f.label = "x"
+  return a + b + f.label
+
+fn take_var(var f: F, s: Str) -> Str:
+  let l = f.label + ""
+  f.label = s
+  f.label += "!"
+  return l + f.label
+
+fn take_self(var f: F) -> Str:
+  let l = f.label + ""
+  f.label = l
+  return l + "/" + f.label
+
+fn take_loop(var f: F) -> Str:
+  var out = ""
+  for i in 0..4:
+    let l = f.label + ""
+    f.label = "r{i}"
+    out += l + ","
+  return out
+
+fn take_sib(var f: F) -> Str:
+  let l = f.label + ""
+  f.other = "o"
+  f.label = ""
+  return l + f.other
+
+fn take_local() -> Str:
+  var s = "abc" + "{3}"
+  let v = s + ""
+  s = "zz"
+  return v + s
+
+fn take_names(var f: F) -> Str:
+  let n0 = f.names[0] + ""
+  f.names[0] = ""
+  return n0 + "{f.names.len}"
+
+fn take_nowrite(var f: F) -> Str:
+  let l = f.label + ""
+  return l
+
+fn take_branch(var f: F, c: Bool) -> Str:
+  let l = f.label + ""
+  if c: f.label = "c"
+  return l + f.label
+
+fn keep(var f: F) -> Int:
+  let l = f.label + ""
+  f.label = ""
+  var xs: [Str] = []
+  xs.push(l)
+  return xs[0].len
+
+fn main():
+  var f = F("lab" + "{1}", "oth", ["n0" + "{0}", "n1"])
+  var out: [Str] = []
+  out.push(take(&f))
+  out.push("[" + f.label + "]")
+  f.label = "q" + "{2}"
+  out.push(take_keep(&f))
+  out.push(take_two(&f))
+  out.push(take_var(&f, "vv"))
+  out.push(take_self(&f))
+  out.push(take_loop(&f))
+  out.push(take_sib(&f))
+  out.push(take_local())
+  out.push(take_names(&f))
+  out.push(take_nowrite(&f))
+  f.label = "bb"
+  out.push(take_branch(&f, true))
+  out.push(take_branch(&f, false))
+  f.label = "kkk"
+  out.push("{keep(&f)}")
+  print(", ".join(out))

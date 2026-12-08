@@ -1,0 +1,23 @@
+# attack: an entry found once (probe fusion) and then removed, by a call through a var parameter, before the same key is read again in the block: the read must stop with the usual message, not use the old entry
+# expect: panic key not found
+type E:
+  owner: {Int: Int}
+  n: Int
+
+fn drop_key(var e: E, k: Int):
+  e.owner.remove(k)
+
+fn f(var e: E, k: Int) -> Int:
+  if not (k in e.owner): return -1
+  var s = e.owner[k]
+  e.n += 1
+  s += e.owner[k]
+  drop_key(&e, k)
+  print("dropped {s}")
+  s += e.owner[k]
+  return s
+
+fn main():
+  var e = E({}, 0)
+  for i in 0..100: e.owner[i] = i
+  print("{f(&e, 7)}")

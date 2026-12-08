@@ -1,0 +1,17 @@
+# attack: a [Bool] list read past its end in a two-index accessor (the bit list's check reached by a branch)
+# expect: panic index 64 out of bounds for a list of length 64
+fn get(bs: [Bool], i: Int, j: Int) -> Bool:
+  return bs[i] and bs[j]
+
+fn main():
+  var bs: [Bool] = []
+  for i in 0..64:
+    bs.push(i % 3 == 0)
+  var n = 0
+  for i in 0..63:
+    if get(bs, i, i + 1):
+      n += 1
+    if get(bs, i, 63 - i):
+      n += 1
+  print("{n}")
+  print("{get(bs, 0, 64)}")

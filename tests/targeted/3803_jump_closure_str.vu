@@ -1,0 +1,12 @@
+# attack: a string index check failing in a helper called through a closure, after good calls (the branch to the report from a frameless leaf)
+# expect: panic index 5 out of bounds for a string of length 5
+fn at(s: Str, i: Int) -> Byte:
+  return s[i]
+
+fn main():
+  let s = "hello"
+  let f = fn(i: Int) -> Byte => at(s, i)
+  var t = 0
+  for i in 0..8:
+    t += int(f(i))
+  print("{t}")

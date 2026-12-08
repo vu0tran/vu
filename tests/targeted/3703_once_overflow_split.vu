@@ -1,0 +1,12 @@
+# attack: integer overflow inside a function of another part of a split build still stops with the same message and line, through vu_overflow now compiled once in part 0
+# expect: panic integer overflow
+fn grow(x: Int, n: Int) -> Int:
+  var v = x
+  for i in 0..n: v = v * 3 + 1
+  return v
+
+fn main():
+  var t = 0
+  for i in 0..5: t += grow(i, 10)
+  print("{t}")
+  print("{grow(1, 60)}")

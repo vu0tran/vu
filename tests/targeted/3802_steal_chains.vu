@@ -1,0 +1,50 @@
+# attack: stolen views read in later loop passes, moved to own parameters and map keys from a loop, a view of a stolen view's place, and a stolen buffer assigned to another field
+# expect: output hello, hello, hello 3 1 1 zzz | ess1 tee2 tee2! | you3 you3you3 you3
+type S:
+  f: Str
+  n: Int
+
+fn take(own x: Str) -> Int:
+  return x.len
+
+fn one() -> Str:
+  var s = S("hel" + "lo", 0)
+  var out: [Str] = []
+  let a = s.f + ""
+  s.f = "x"
+  for i in 0..3:
+    out.push(a)
+  var j = 0
+  let b = s.f + ""
+  s.f = "yy"
+  var n = 0
+  while j < 3:
+    n += take(b)
+    j += 1
+  var m: {Str: Int} = {}
+  let c = s.f + ""
+  s.f = "zzz"
+  for i in 0..2:
+    m[c] = i
+  return ", ".join(out) + " {n} {m.len} {m["yy"]} " + s.f
+
+fn two() -> Str:
+  var s = S("ess" + "1", 0)
+  var t = S("tee" + "2", 0)
+  let a = s.f + ""
+  let b = t.f + ""
+  t.f = "q"
+  s.f = b
+  t.f = s.f + "!"
+  return a + " " + s.f + " " + t.f
+
+fn three() -> Str:
+  var u = S("you" + "3", 0)
+  let c = u.f + ""
+  u.f = "{c}{c}"
+  let d = u.f + ""
+  u.f = c
+  return c + " " + d + " " + u.f
+
+fn main():
+  print(one() + " | " + two() + " | " + three())
