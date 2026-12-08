@@ -1,0 +1,24 @@
+# attack: byte loops over a Str that also slice it, pass it to functions and call its read-only methods (each hoisted now): the same results
+# expect: output 1747 ab/cde//f/ghij 5
+fn count_in(s: Str, c: Byte) -> Int:
+  var n = 0
+  for i in 0..s.len:
+    if s[i] == c: n += 1
+  return n
+
+fn fields(s: Str) -> [Str]:
+  var out: [Str] = []
+  var start = 0
+  for i in 0..s.len:
+    if s[i] == ',':
+      out.push(s[start..i])
+      start = i + 1
+  out.push(s[start..s.len])
+  return out
+
+fn main():
+  var s = "ab,cde,,f,ghij"[0..13 + args().len]
+  var w = 0
+  for i in 0..s.len:
+    w += int(s[i]) * count_in(s, s[i]) + s.find(",")
+  print("{w} {"/".join(fields(s))} {fields(s).len}")

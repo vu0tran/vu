@@ -1,0 +1,26 @@
+# attack: counters running up to s.len now read s[i] with vu_str_at's signed check (s never changed): a search, a sum run in chunks, a loop over another string sharing the counter's name, then a loop up to s.len reading a shorter string t, which must stop on t's length
+# expect: panic index 3 out of bounds for a string of length 3
+fn weight(c: Byte) -> Int:
+  var w = 0
+  for k in 0..int(c) % 5: w += k
+  return w
+
+fn scan(s: Str, t: Str) -> Int:
+  var n = 0
+  for i in 0..s.len:
+    if s[i] == 'z': break
+    n += weight(s[i])
+  var m = 0
+  for j in 0..t.len: m += int(t[j]) * weight(t[j])
+  for q in 1..s.len: m += int(s[q - 1]) - int(s[q])
+  for i in 0..t.len: m += int(t[i])
+  return n * 100000 + m
+
+fn main():
+  var s = "the quick brown fox jumps over the lazy dog"[0..42 + args().len]
+  for k in 0..3: s = s + s
+  let t = "abc"[0..2 + args().len]
+  print("{scan(s, t)} {scan(t, s)}")
+  var n = 0
+  for i in 0..s.len: n += int(t[i])
+  print("{n}")

@@ -1,0 +1,18 @@
+# attack: test 4204's shape with the loop starting at a parameter, so s[i] keeps vu_str_at's signed check (4204's counter is known >= 0 since round 14E): a break first, a reassigned string, a bound of s.len
+# expect: output false 3
+fn never(var s: Str, a: Int) -> Bool:
+  if s.len < 2: return false
+  var r = false
+  for i in a..s.len:
+    if r: break
+    let c = s[i]
+    if c == 0:
+      s = ""
+      print("cleared")
+    r = c > 200
+  return r
+
+fn main():
+  var s = "ab"
+  for k in 0..args().len: s = s + "c"
+  print("{never(&s, args().len - 1)} {s.len}")

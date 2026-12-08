@@ -1,0 +1,16 @@
+# attack: an index from max(a, 0) and min(i, n) (now known >= 0: the arguments were never judged before), and a local closure named max that returns a negative number: s[max(1, 2)] must still stop on index -1
+# expect: panic index -1 out of bounds for a string of length 5
+fn pick(s: Str, a: Int) -> Int:
+  let k = max(a, 0)
+  let j = min(k + 1, s.len - 1)
+  return int(s[k]) + int(s[j]) + int(s[max(a - 9, 0)])
+
+fn bad(s: Str) -> Int:
+  let max = fn(a: Int, b: Int) -> Int => a - b
+  let k = max(1, 2)
+  return int(s[k])
+
+fn main():
+  let s = "hello"[0..4 + args().len]
+  print("{pick(s, -3)} {pick(s, 2)} {pick(s, 4)}")
+  print("{bad(s)}")

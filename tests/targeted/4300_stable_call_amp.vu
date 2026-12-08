@@ -1,0 +1,20 @@
+# attack: a loop over xs that also passes xs to a function by value (now hoisted) and shrinks it with & on a later pass: the read past the new end still stops
+# expect: panic index 4 out of bounds for a list of length 4
+fn total(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs: t += x
+  return t
+
+fn shrink(var xs: [Int]):
+  xs.pop()
+
+fn main():
+  var xs: [Int] = []
+  for k in 0..6 + args().len: xs.push(k * 3)
+  var t = 0
+  for i in 0..xs.len:
+    t += xs[i] + total(xs)
+    if i == 2: shrink(&xs)
+    if i == 2: shrink(&xs)
+    if i == 2: shrink(&xs)
+  print("{t}")

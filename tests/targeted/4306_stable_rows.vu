@@ -1,0 +1,19 @@
+# attack: rows[r][i] with rows passed by value (hoisted now) while rows[r] is popped through the list of lists on pass 1: the read past the row's new end stops
+# expect: panic index 4 out of bounds for a list of length 4
+fn cells(rows: [[Int]]) -> Int:
+  var n = 0
+  for row in rows: n += row.len
+  return n
+
+fn main():
+  var rows: [[Int]] = [[], []]
+  for k in 0..5 + args().len:
+    rows[0].push(k)
+    rows[1].push(k * 2)
+  let r = 1
+  var t = 0
+  for i in 0..rows[r].len:
+    t += rows[r][i] + cells(rows)
+    if i == 1: rows[r].pop()
+    if i == 1: rows[1].pop()
+  print("{t}")
