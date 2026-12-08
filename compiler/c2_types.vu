@@ -380,6 +380,8 @@ type G:
   lex_eq_id: Int = 0
   stack_bytes: Int = 0          # the stack lists' bytes in the function being generated
   stack_budget: Int = 1024      # ... at most (256 in a function that calls itself)
+  self_free: {Int: Bool} = {}   # fn node ids whose body has no name token spelled as the function (load_program)
+  sf_check: Bool = false        # (VU_SF_CHECK=1: self_free checked against the walk, for tests)
   const_int: {Str: Int} = {}    # const NAME = <int literal>: its value (a stack list's length)  # variable index -> a list on the stack: never dropped
   slice_views: {Int: Bool} = {} # s[a..b] node id -> read where it is (slice_view_ok) # split call node id -> its pieces may point into the text (stmts)
   # interfaces: each implementing function is an ordinary function named <interface fn>__impl__<type's
@@ -475,11 +477,13 @@ type G:
 fn new_gen(ctx: Ctx, var files: [Ctx]) -> G:
   var cps: [Str] = []
   for f in files: cps.push(cstr(f.path))
-  var g = new_gen_one(ctx, cps)
+  # (the main file's lines are files[0]'s: g.ctx keeps none of its own, file_of reads them there)
+  var g = new_gen_one(ctx, cps, files.len > 0)
   swap(&g.files, &files)
   return g
 
-fn new_gen_one(ctx: Ctx, own cps: [Str]) -> G:
+fn new_gen_one(ctx: Ctx, own cps: [Str], shared: Bool) -> G:
+  if shared: return G(ctx: Ctx(ctx.path, [], ctx.json), ret: "~void", rett: "~void", cpaths: cps, collecting: true)
   return G(ctx: Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), ret: "~void", rett: "~void", cpaths: cps, collecting: true)
 
 fn copy_place(p: Place) -> Place:
@@ -492,7 +496,20 @@ fn no_place() -> Place:
 fn file_of(g: G, line: Int) -> Ctx:
   let k = line >> 24
   if k > 0 and k < g.files.len: return Ctx(g.files[k].path, copy_strs(g.files[k].lines), g.files[k].json)
+  if g.ctx.lines.len == 0 and g.files.len > 0: return Ctx(g.ctx.path, copy_strs(g.files[0].lines), g.ctx.json)
   return Ctx(g.ctx.path, copy_strs(g.ctx.lines), g.ctx.json)
+
+# file_of's path, and the text of line in it (no copy of the file's lines)
+fn file_path(g: G, line: Int) -> Str:
+  let k = line >> 24
+  if k > 0 and k < g.files.len: return g.files[k].path + ""
+  return g.ctx.path + ""
+
+fn file_src(g: G, line: Int) -> Str:
+  let k = line >> 24
+  if k > 0 and k < g.files.len: return g.files[k].lines[lnum(line) - 1] + ""
+  if g.ctx.lines.len == 0 and g.files.len > 0: return g.files[0].lines[lnum(line) - 1] + ""
+  return g.ctx.lines[lnum(line) - 1] + ""
 
 fn err(g: G, line: Int, msg: Str):
   report(file_of(g, line), line, msg + g.note)

@@ -11931,3 +11931,165 @@ macOS only, and eprint's change is plain stdio. Group-readable folders of anothe
 supplementary group, ACLs that deny listing a folder its mode bits allow, and sandbox profiles: the
 fast way decides from mode bits alone, so a folder whose ACL denies listing but allows search would
 now be passed through on macOS (as openat2 does on Linux) where the walk stopped with EACCES.
+## Round 13D: checker speed (branch vu-r13d)
+
+The goal was to make `vu check`, the front end of `vu build`, and the editor's check on every edit
+faster, keeping every diagnostic (message, line, order) and the emitted C byte for byte the same.
+
+**Where the time went.** The profile used `/usr/bin/sample` on a build that runs the check over and over
+(xctrace couldn't record: another session held the kernel's counters). Self time of `vuc check vuc.vu`
+and `vuc check vlint.vu` was spread thin. These were the largest parts:
+
+- the lexer, 7-8%;
+- `count_names` (which names each statement mentions, walked again for every enclosing block), 3.5-4.5%;
+- module-name resolution, about 4.5% on vuc.vu (a plain file, where every name stands for itself);
+- `parse_binary` and `parse_postfix`, whose lookahead copied tokens;
+- `tkind`, the type caches and `lookup`, 2-3% each;
+- `presize` with nine walks for leaving statements, 1.4%;
+- `str_dup` and memmove, spread over many callers.
+
+`vu check --index`, the check the language server runs on every edit, did much more work than
+`vu check`. It wasn't lean: it ran every optimization analysis and generated the full C, which made it
+2.6-3.1 times the work of a plain check.
+
+**Changes.** None of them is visible from outside, apart from the index entries described in the last item.
+
+- **Parser lookahead.** Lookahead reads tokens in place (`pk`, `pv`) instead of copying them, and binary
+  and comparison operators are recognized without copying the token.
+- **Lexer.**
+  - A line is moved out of the list instead of copied.
+  - `rstrip` runs only when a line ends in white space.
+  - Tabs are found without slicing.
+  - White space and comment tokens are never sliced.
+- **Searching and checking without copies.**
+  - `find_sub` uses memmem.
+  - Default arguments are filled without copying the callee's parameters.
+  - `load_program` reports through the file's own context instead of copying it.
+  - Each file's lines are kept once instead of twice.
+- **`"""` strings expanded in place.** Only lines that contain `"""` are examined, and the text between
+  them is copied in one piece.
+- **Named arguments.** When no function has a default value, only functions called with named arguments
+  are walked. The parser counts both.
+- **Self-recursion.** Self-recursion is found from the tokens of a function's body. This applies to lean
+  builds with memoization off (vu check, debug builds); everything else is unchanged.
+  `VU_SF_CHECK=1` panics if the token classification ever disagrees with the tree walk it replaces.
+  It was run over every test program and the big programs without a panic.
+- **Module resolution.**
+  - A single map of live scopes replaces the stack search.
+  - In a plain file, a type name with no module part is returned as it is.
+- **Small fixes.**
+  - `str_fold` and `drop_leftmost` copy only what they use.
+  - Loop versioning skips its scan when no copy can be made.
+  - `presize` finds leaving statements in one walk.
+- **`vu check --index` runs lean, like `vu check`.** The index and its diagnostics come from the front end.
+  - The diagnostics are identical for every test program.
+  - The index entries for variables are now the front end's view of the file. They used to include
+    variables declared in the optimizer's own copies of loops:
+    - parallel-reduction copies (`parred__LO27`, ...);
+    - unordered-loop copies;
+    - tiled copies;
+    - versioned copies, listed again.
+
+    The language server offered those names in completion.
+  - The map-copy loop rewrite (`for k, v in m: d[k] = v`) is skipped under `--index`. The index therefore
+    lists its `k` and `v`, which it missed whenever no parallel copy happened to declare them.
+  - `vuc.vu`'s `for var q in pending` loop variable is now listed too.
+
+**Numbers.** Instructions retired, median of 5 alternated runs. The comparison is the branch's starting
+compiler and the final one, both from build.sh.
+
+| `vu check` | before | after |
+|---|---|---|
+| the compiler (vuc.vu) | 1.702 G | 1.517 G (-10.9%) |
+| vgolint (golint/main.vu) | 2.227 G | 1.942 G (-12.8%) |
+| vlint (ts/vlint.vu) | 6.929 G | 5.948 G (-14.2%) |
+| vtsc (ts/vtsc.vu) | 3.959 G | 3.379 G (-14.7%) |
+| examples/nbody.vu | 0.0196 G | 0.0191 G (-2.7%) |
+
+| `vu check --json --index` (the language server) | before | after |
+|---|---|---|
+| the compiler | 4.485 G | 1.594 G (-64.5%) |
+| vgolint | 6.197 G | 1.982 G (-68.0%) |
+| vlint | 15.867 G | 6.106 G (-61.5%) |
+| vtsc | 9.223 G | 3.465 G (-62.4%) |
+
+Wall time is in the same direction: vuc check vuc.vu took 0.19 s before and 0.16 s after, and vlint.vu
+0.77 s before and 0.65 s after (single runs on a shared machine).
+
+**Checking that nothing changed.** Each step was compared with a snapshot made by the starting compiler.
+The snapshot covers every program in tests/targeted, tests/selfhost, tests/modules, tests/memo,
+tests/net and examples, and holds for each:
+
+- `vu check` output and exit status;
+- `vu check --json`;
+- the release C (`--emit-c`).
+
+For the four big programs, it also holds `vu check --checks` and the debug C. Every step matched
+byte for byte. The only differences were the new tests, which the starting snapshot doesn't have.
+
+`--index` was compared separately over the same programs:
+
+- The diagnostics and exit statuses match.
+- In 1,296 files, the index matches.
+- In 380 files, it differs only by repeated entries.
+- The rest differ only by the compiler-made names described above, and by the map-copy and
+  `for var` variables the old index missed.
+- In 14 tiled programs, the order changed: the tile copies used to be checked first.
+
+**Attack rounds.**
+1. `"""` strings:
+   - 3950 (several in one file, `"""` in a comment, a string and a Byte before them, text lines that hold
+     `"""` but not at their start, blank lines, a raw one, an empty one, one with more after its closing
+     line);
+   - 3951 (the line numbers of an error after `"""` strings);
+   - 400 generated programs with `"""` strings in random places and indentations, which gave the same
+     check output and C as the starting compiler.
+
+   Found nothing. While I was writing the lexer change, the snapshot caught one of my own mistakes (a tab
+   test that read -1 as "before the indent"). It never reached a commit.
+2. Named arguments and defaults:
+   - 3952 (named arguments with no default anywhere: out of order, mixed with positional ones, in a nested
+     function, a lambda, an impl, struct construction, and a local shadowing a function);
+   - 3953 (the first bad named call in the file is still the one reported);
+   - 3954 (a program whose only defaults are a nested function's).
+
+   Self-recursion:
+   - 3955 (functions that call themselves only inside an interpolation, through a nested lambda, or under
+     another name's text, each with a 512-byte stack list).
+
+   Str chains:
+   - 3956 (Str `+` chains with interpolations at each end and in the middle, `s = s + ...` that appends and
+     that doesn't, and chains inside calls).
+
+   Module scopes:
+   - tests/modules/67_res_scopes (locals that shadow a module's own functions in nested blocks, loops, a
+     lambda's parameter, a match arm and a while body, with each use after the block naming the function
+     again).
+
+   Found nothing.
+3. The language server: two new checks in tests/run_tools.py.
+   - Hover on a map-copy loop's `k` and `v`.
+   - Completion inside a function with a parallel-reduction loop offers its variables and no name
+     containing `__`.
+
+   The starting compiler fails the second: it offered 13 `parred__` names. The branch passes both.
+
+tests/run_tools.py: 33 passed, 0 failed. VU_SF_CHECK=1 over every test program: no panic.
+
+The whole targeted suite (tests/run_targeted.sh): 1,780 passed, 0 failed.
+
+tests/run_selfhost.sh:
+- the fixed point, the compiler with its loops on threads, the seed alone and 121 of the 122 edge cases pass;
+- two checks fail here as before this round:
+  - "vuc_seed.c is stale": the script builds without build.sh's VU_MEMO=off;
+  - r22_13_chain_20000: Apple clang 21 crashes on it, with the starting compiler too.
+
+The gate wasn't run on this branch.
+
+**Risks.**
+- The self-recursion shortcut trusts a token scan. It is used only in lean builds with memoization off,
+  where the result only decides whether a function frees itself, and `VU_SF_CHECK` can verify it.
+- The named-argument shortcut relies on the parser's counts of default values.
+- The `--index` change alters the index's variable entries, as described above; nothing else reads them.
+- Instruction counts move by about 1% with how a binary was linked. The numbers above compare two
+  build.sh builds.

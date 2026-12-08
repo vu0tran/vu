@@ -376,7 +376,11 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   # recursion that fit before must still fit, on main's stack or a task's 8 MB)
   g.stack_bytes = 0
   g.stack_budget = 1024
-  if node.kids.len > 1 and mentions_name(node.kids[1], node.name): g.stack_budget = 256
+  # (a function whose body has no name spelled like its own can't name itself: not walked in a lean
+  # build, where no pass makes functions or renames calls before this)
+  let sf = g.lean and g.memo == "" and node.id in g.self_free
+  if node.kids.len > 1 and not sf and mentions_name(node.kids[1], node.name): g.stack_budget = 256
+  if sf and g.sf_check and node.kids.len > 1 and mentions_name(node.kids[1], node.name): panic("vuc: self_free wrong for " + node.name)
   g.cur_kbase = g.kbase.get(name, "")
   if g.cur_kbase != "": g.rep_mute += 1   # (vu check --checks reports the function once)
   var kb: [Str] = []
@@ -3259,11 +3263,16 @@ type Res:
   # the main file of a program with no other modules: every name stands for itself, so the scopes
   # (only read to tell a local from a module's name) aren't kept
   plain: Bool = false
+  live: {Str: Int} = {}   # each name in scopes: in how many of them (one lookup for res_local)
 
 fn res_local(r: Res, name: Str) -> Bool:
-  for s in r.scopes:
-    if name in s: return true
-  return false
+  return name in r.live
+
+fn res_pop(var r: Res):
+  let sc = r.scopes.pop()
+  for n, _ in sc:
+    if r.live[n] == 1: r.live.remove(n)
+    else: r.live[n] -= 1
 
 fn res_key(r: Res, name: Str) -> Str:
   if name in r.own: return r.own[name] + ""
@@ -3279,6 +3288,8 @@ fn is_builtin_type_name(n: Str) -> Bool:
 # The names in a type (a string like {Str: [geo.Point]}) renamed for this file.
 fn res_ty(r: Res, all_own: [{Str: Str}], ctx: Ctx, t: Str, line: Int) -> Str:
   if t == "" or t[0] == '~': return t
+  # (in a plain file every name stands for itself: only a module's name, before a dot, is looked at)
+  if r.plain and find_byte(t, '.', 0) < 0: return t
   var out = ""
   var i = 0
   while i < t.len:
@@ -3308,12 +3319,13 @@ fn res_ty(r: Res, all_own: [{Str: Str}], ctx: Ctx, t: Str, line: Int) -> Str:
 fn res_declare(var r: Res, ctx: Ctx, name: Str, line: Int):
   if r.plain: return
   if name in r.alias: report(ctx, line, "'" + name + "' is the name of an imported module; use a different name")
+  if not (name in r.scopes[r.scopes.len - 1]): r.live[name] = r.live.get(name, 0) + 1
   r.scopes[r.scopes.len - 1][name] = true
 
 fn res_block(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var b: Node):
   r.scopes.push({})
   for i in 0..b.kids.len: res_stmt(&r, all_own, ctx, &b.kids[i])
-  r.scopes.pop()
+  res_pop(&r)
 
 fn res_stmt(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var st: Node):
   let k = st.k
@@ -3334,7 +3346,7 @@ fn res_stmt(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var st: Node):
     r.scopes.push({})
     if st.flag2: res_declare(&r, ctx, st.name, st.line)
     res_block(&r, all_own, ctx, &st.kids[1])
-    r.scopes.pop()
+    res_pop(&r)
     if st.kids.len > 2: res_block(&r, all_own, ctx, &st.kids[2])
   elif k == "while":
     res_expr(&r, all_own, ctx, &st.kids[0])
@@ -3346,14 +3358,14 @@ fn res_stmt(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var st: Node):
     r.scopes.push({})
     res_declare(&r, ctx, st.name, st.line)
     res_block(&r, all_own, ctx, &st.kids[st.kids.len - 1])
-    r.scopes.pop()
+    res_pop(&r)
   elif k == "each":
     res_expr(&r, all_own, ctx, &st.kids[0])
     r.scopes.push({})
     res_declare(&r, ctx, st.name, st.line)
     if st.name2 != "": res_declare(&r, ctx, st.name2, st.line)
     res_block(&r, all_own, ctx, &st.kids[1])
-    r.scopes.pop()
+    res_pop(&r)
   elif k == "select":
     for ai in 0..st.kids.len:
       res_expr(&r, all_own, ctx, &st.kids[ai].kids[0])
@@ -3361,7 +3373,7 @@ fn res_stmt(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var st: Node):
       r.scopes.push({})
       if st.kids[ai].op == "recv": res_declare(&r, ctx, st.kids[ai].name, st.kids[ai].line)
       res_block(&r, all_own, ctx, &st.kids[ai].kids[1])
-      r.scopes.pop()
+      res_pop(&r)
   elif k == "match":
     res_expr(&r, all_own, ctx, &st.kids[0])
     for ai in 1..st.kids.len:
@@ -3369,7 +3381,7 @@ fn res_stmt(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var st: Node):
       if st.kids[ai].op != "lit":
         for b in st.kids[ai].names: res_declare(&r, ctx, b, st.kids[ai].line)
       res_block(&r, all_own, ctx, &st.kids[ai].kids[0])
-      r.scopes.pop()
+      res_pop(&r)
 
 fn res_expr(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var e: Node):
   if e.k == "name":
@@ -3394,7 +3406,7 @@ fn res_expr(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var e: Node):
     for pn in e.kids[0].kids: res_declare(&r, ctx, pn.name, pn.line)
     if e.is_par: res_block(&r, all_own, ctx, &e.kids[1])
     else: res_expr(&r, all_own, ctx, &e.kids[1])
-    r.scopes.pop()
+    res_pop(&r)
     return
   # x.f(...): the function f this file sees, for when f turns out to be a method (see method_call)
   if e.k == "call" and e.kids[0].k == "field" and not (e.kids[0].kids[0].k == "name" and e.kids[0].kids[0].name in r.alias and not res_local(r, e.kids[0].kids[0].name)):
@@ -3422,9 +3434,11 @@ fn res_fn(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var f: Node):
     if f.kids[0].kids[pi].kids.len > 0: res_expr(&r, all_own, ctx, &f.kids[0].kids[pi].kids[0])
   if f.op == "extern" or f.op == "sig": return
   r.scopes = [{}]
+  r.live = {}
   for pn in f.kids[0].kids: res_declare(&r, ctx, pn.name, pn.line)
   res_block(&r, all_own, ctx, &f.kids[1])
   r.scopes = []
+  r.live = {}
 
 # The bounds on an item's type parameters ("T=Shape;U=geo.Show"), with the interfaces renamed.
 fn res_bounds(r: Res, all_own: [{Str: Str}], ctx: Ctx, bounds: Str, line: Int) -> Str:
@@ -3481,6 +3495,7 @@ type NpScan:
   scopes: [{Str: Int}]     # the locals in scope: -1, or a nested function's index in nest
   nest: [Node]             # nested functions' params nodes
   nid: Int
+  ndef: Int = 0            # how many of them have a default
 
 fn np_report(files: [Ctx], line: Int, msg: Str):
   var fi = line >> 24
@@ -3497,7 +3512,9 @@ fn np_check_params(files: [Ctx], ps: Node, what: Str):
     elif first != "":
       np_report(files, pn.line, "parameter '" + pn.name + "' of " + what + " needs a default too: it comes after '" + first + "', which has one (parameters with defaults go last)")
 
-fn np_items(var items: [Node], files: [Ctx]):
+# (with no default anywhere, only a call with a named argument can change: only the functions that
+# have one are walked)
+fn np_items(var items: [Node], files: [Ctx], ndef: Int, named: {Int: Bool}):
   var s = NpScan({}, [], [], 5000 << 32)
   for it in items:
     if it.k == "fn":
@@ -3512,9 +3529,11 @@ fn np_items(var items: [Node], files: [Ctx]):
         for pn in f.kids[0].kids:
           if pn.kids.len > 0: np_report(files, pn.line, "a function in an impl block can't give defaults: calls go through the interface, so give them in its signature (fn " + f.name + "(...) in interface " + disp(it.name) + ")")
   for ii in 0..items.len:
-    if items[ii].k == "fn" and items[ii].op != "extern": np_fn(&s, files, &items[ii])
+    if items[ii].k == "fn" and items[ii].op != "extern":
+      if ndef > 0 or items[ii].id in named: np_fn(&s, files, &items[ii])
     elif items[ii].k == "impl":
-      for fi in 0..items[ii].kids.len: np_fn(&s, files, &items[ii].kids[fi])
+      for fi in 0..items[ii].kids.len:
+        if ndef > 0 or items[ii].kids[fi].id in named: np_fn(&s, files, &items[ii].kids[fi])
 
 fn np_fn(var s: NpScan, files: [Ctx], var f: Node):
   if f.kids.len < 2: return
@@ -3550,6 +3569,7 @@ fn np_stmt(var s: NpScan, files: [Ctx], var st: Node):
     np_check_params(files, st.kids[0].kids[0], what)
     np_expr(&s, files, &st.kids[0])
     s.nest.push(copy_node(st.kids[0].kids[0]))
+    if np_has_default(st.kids[0].kids[0]): s.ndef += 1
     np_declare(&s, st.kids[0].name, s.nest.len - 1)
   elif k == "if":
     np_expr(&s, files, &st.kids[0])
@@ -3610,16 +3630,21 @@ fn np_expr(var s: NpScan, files: [Ctx], var e: Node):
     return
   for i in 0..e.kids.len: np_expr(&s, files, &e.kids[i])
   if e.k != "call" or e.kids[0].k != "name": return
+  # (a call with no named argument, of a function with no default or with every argument given,
+  # stays as it is, whatever the name stands for: np_fill would leave it)
+  if s.ndef == 0 and not np_named(e):
+    if not (e.kids[0].name in s.sigs): return
+    if np_plain(e, s.sigs[e.kids[0].name]): return
   let n = e.kids[0].name + ""
   let at = np_lookup(s, n)
   if at == -1: return
-  var ps = blank_node()
-  if at >= 0: ps = copy_node(s.nest[at])
-  elif n in s.sigs: ps = copy_node(s.sigs[n])
-  else: return
+  # (the parameters read where they are: np_fill copies the defaults it puts in)
   var nid = s.nid
   var line = 0
-  let msg = np_fill(&e, ps, disp(n) + "()", &nid, &line)
+  var msg = ""
+  if at >= 0: msg = np_fill(&e, s.nest[at], disp(n) + "()", &nid, &line)
+  elif n in s.sigs: msg = np_fill(&e, s.sigs[n], disp(n) + "()", &nid, &line)
+  else: return
   s.nid = nid
   if msg != "": np_report(files, line, msg)
   # (a default names constants and types where the function is written: a local of the same name here
@@ -3630,6 +3655,20 @@ fn np_expr(var s: NpScan, files: [Ctx], var e: Node):
       default_names(a.kids[0], &used)
       for u in used:
         if np_lookup(s, u) != -2: np_report(files, e.line, default_hidden_msg(u, "parameter '" + a.name2 + "'", disp(n) + "()"))
+
+fn np_has_default(ps: Node) -> Bool:
+  for pn in ps.kids:
+    if pn.kids.len > 0: return true
+  return false
+
+fn np_named(c: Node) -> Bool:
+  for i in 1..c.kids.len:
+    if c.kids[i].flag: return true
+  return false
+
+# np_fill's answer for a call with no named argument: nothing to fill
+fn np_plain(c: Node, ps: Node) -> Bool:
+  return c.kids.len - 1 >= ps.kids.len or not np_has_default(ps)
 
 # The names a default uses.
 fn default_names(e: Node, var out: [Str]):
@@ -3749,17 +3788,22 @@ fn norm_path(p: Str) -> Str:
   if body == "": return "."
   return body
 
-fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, var file_caps: [Str], plain: Bool) -> [Node]:
+fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, var file_caps: [Str], plain: Bool, var self_free: {Int: Bool}) -> [Node]:
   var items: [[Node]] = []
   var mod_names = [""]
   var index: {Str: Int} = {}      # a module's path -> its index
   var prefix_of: {Str: Str} = {}  # a module name -> the path of the module that has it
   var imp_map: [{Str: Int}] = [{}]   # each file: the modules its imports name
   var owners = [-1]                  # each file: the package it's in (-1 the program, -2 std)
-  files.push(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json))
   let toks = lex(ctx, src, 0, 0)
   var p0 = Parser(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), toks, 0, 0, 0, plain)
   items.push(parse_program(&p0))
+  var ndef = p0.ndef
+  var named: {Int: Bool} = {}
+  np_note(p0, &named, &self_free)
+  # (the parser's copy of the lines, moved: one copy of a file's lines, not two)
+  files.push(Ctx(ctx.path, [], ctx.json))
+  swap(&files[files.len - 1].lines, &p0.ctx.lines)
   # A library (export fn and no main) gets an empty main, so it builds like a program.
   var has_main = false
   var has_export = false
@@ -3779,10 +3823,9 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
       if items[fi][ii].k != "import" or items[fi][ii].name in imp_map[fi]: continue
       let iname = items[fi][ii].name + ""
       let iline = items[fi][ii].line
-      let fctx = Ctx(files[fi].path, copy_strs(files[fi].lines), files[fi].json)
       let c0 = iname[0]
-      if not ((c0 >= 'a' and c0 <= 'z') or (c0 >= 'A' and c0 <= 'Z')): report(fctx, iline, "a module's name starts with a letter, so '" + iname + "' can't be imported")
-      if iname == main_name and owners[fi] == -1: report(fctx, iline, "'" + iname + "' is the main file, which other files can't import")
+      if not ((c0 >= 'a' and c0 <= 'z') or (c0 >= 'A' and c0 <= 'Z')): report(files[fi], iline, "a module's name starts with a letter, so '" + iname + "' can't be imported")
+      if iname == main_name and owners[fi] == -1: report(files[fi], iline, "'" + iname + "' is the main file, which other files can't import")
       # next to the importing file; else one of its packages (vu.pkg); else the standard library
       let d = dir_of(files[fi].path)
       var mpath = iname + ".vu"
@@ -3800,7 +3843,7 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
           if not fs.exists(mpath):
             var names = pkgs[pi].name + ".vu"
             if iname != pkgs[pi].name: names += " or " + iname + ".vu"
-            report(fctx, iline, "package '" + iname + "' (" + pkgs[pi].source + ") has no " + names + " at its top")
+            report(files[fi], iline, "package '" + iname + "' (" + pkgs[pi].source + ") has no " + names + " at its top")
         else:
           let spath = join_path(stdd, iname + ".vu")
           if fs.exists(spath):
@@ -3808,40 +3851,43 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
             mowner = -2
           else:
             match fs.read(mpath):
-              ok(t): report(fctx, iline, "module '" + iname + "' can't be read")
-              err(e): report(fctx, iline, "module '" + iname + "': " + e)
+              ok(t): report(files[fi], iline, "module '" + iname + "' can't be read")
+              err(e): report(files[fi], iline, "module '" + iname + "': " + e)
       if mpath in index:
         imp_map[fi][iname] = index[mpath]
         continue
       if iname in prefix_of and prefix_of[iname] != mpath:
-        report(fctx, iline, "two different modules are named '" + iname + "' (" + prefix_of[iname] + " and " + mpath + "); rename one, or import a package under another name ('as' in vu.pkg)")
+        report(files[fi], iline, "two different modules are named '" + iname + "' (" + prefix_of[iname] + " and " + mpath + "); rename one, or import a package under another name ('as' in vu.pkg)")
       let k = files.len
-      if k > 127: report(fctx, iline, "a program can have at most 127 modules")
+      if k > 127: report(files[fi], iline, "a program can have at most 127 modules")
       var msrc = ""
       match fs.read(mpath):
         ok(text): msrc = text
-        err(e): report(fctx, iline, "module '" + iname + "': " + e)
+        err(e): report(files[fi], iline, "module '" + iname + "': " + e)
       let bad = utf8_error(msrc)
       if bad >= 0:
         var bl = 1
         for bi in 0..bad:
           if msrc[bi] == '\n': bl += 1
-        report(fctx, iline, "module '" + iname + "' (" + mpath + ") isn't valid UTF-8 text (byte 0x" + hex2(msrc[bad]) + " on line {bl}); save it as UTF-8")
+        report(files[fi], iline, "module '" + iname + "' (" + mpath + ") isn't valid UTF-8 text (byte 0x" + hex2(msrc[bad]) + " on line {bl}); save it as UTF-8")
       msrc = replace_all(msrc, "\r\n", "\n")
       if msrc.len >= 3 and msrc[0] == 0xEF and msrc[1] == 0xBB and msrc[2] == 0xBF: msrc = msrc[3..msrc.len]
-      if too_many_lines(msrc): report(fctx, iline, "module '" + iname + "' has more than 16,777,215 lines")
+      if too_many_lines(msrc): report(files[fi], iline, "module '" + iname + "' has more than 16,777,215 lines")
       index[mpath] = k
       prefix_of[iname] = mpath + ""
       imp_map[fi][iname] = k
       imp_map.push({})
       owners.push(mowner)
       let mctx = Ctx(mpath, split_lines(msrc), ctx.json)
-      files.push(Ctx(mctx.path, copy_strs(mctx.lines), mctx.json))
       mod_names.push(iname + "")
       let mtoks = lex(mctx, msrc, 0, k << 24)
       # node ids must be unique across files: the caches are keyed by them
-      var pm = Parser(Ctx(mctx.path, copy_strs(mctx.lines), mctx.json), mtoks, 0, k << 32, 0, plain)
+      var pm = Parser(mctx, mtoks, 0, k << 32, 0, plain)
       items.push(parse_program(&pm))
+      ndef += pm.ndef
+      np_note(pm, &named, &self_free)
+      files.push(Ctx(pm.ctx.path + "", [], pm.ctx.json))
+      swap(&files[files.len - 1].lines, &pm.ctx.lines)
     fi += 1
   # what each file may receive: everything for the program and std ("std" marks std, which may also
   # make an Ffi to call its own C), the vu.pkg grant for a package
@@ -3875,7 +3921,6 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
           if not (vn.name in table): table[vn.name] = prefix + vn.name
     own.push(table)
   for k in 0..items.len:
-    let fctx = Ctx(files[k].path, copy_strs(files[k].lines), files[k].json)
     var alias: {Str: Int} = {}
     var frm: {Str: Str} = {}
     for imp in items[k]:
@@ -3883,19 +3928,19 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
       var m = k
       if imp.name in imp_map[k]: m = imp_map[k][imp.name]
       if not imp.flag:
-        if imp.name in own[k]: report(fctx, imp.line, "'" + imp.name + "' is both an imported module and a name defined in this file")
+        if imp.name in own[k]: report(files[k], imp.line, "'" + imp.name + "' is both an imported module and a name defined in this file")
         alias[imp.name] = m
         continue
       for a in imp.names:
-        if not (a in own[m]): report(fctx, imp.line, "module '" + imp.name + "' has no '" + a + "'")
-        if a in own[k]: report(fctx, imp.line, "'" + a + "' is already defined in this file")
-        if a in frm and frm[a] != own[m][a]: report(fctx, imp.line, "'" + a + "' is imported from two modules")
+        if not (a in own[m]): report(files[k], imp.line, "module '" + imp.name + "' has no '" + a + "'")
+        if a in own[k]: report(files[k], imp.line, "'" + a + "' is already defined in this file")
+        if a in frm and frm[a] != own[m][a]: report(files[k], imp.line, "'" + a + "' is imported from two modules")
         frm[a] = own[m][a] + ""
     var mods: {Str: Int} = {}
     for mk, mv in prefix_of: mods[mk] = index[mv]
     let rplain = k == 0 and alias.len == 0 and frm.len == 0 and mods.len == 0
     var r = Res({}, copy_names(own[k]), alias, frm, [], mods, rplain)
-    res_items(&r, own, fctx, &items[k])
+    res_items(&r, own, files[k], &items[k])
     if k > 0:
       for ii in 0..items[k].len:
         let ik = items[k][ii].k
@@ -3924,8 +3969,14 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
         var x = blank_node()
         swap(&items[k][ii], &x)
         all.push(x)
-  np_items(&all, files)
+  np_items(&all, files, ndef, named)
   return all
+
+# what a file's parser saw for np_items (named arguments) and gen_fn_node (functions that can't name
+# themselves)
+fn np_note(p: Parser, var named: {Int: Bool}, var self_free: {Int: Bool}):
+  for id in p.named_fns: named[id] = true
+  for id in p.self_free: self_free[id] = true
 
 fn visit_file(deps: [[Int]], k: Int, var seen: [Bool], var order: [Int]):
   if seen[k]: return
@@ -3950,10 +4001,13 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   var files: [Ctx] = []
   var file_caps: [Str] = []
   # (with every parallel map off, the parser makes no parallel forms for the generator to skip)
-  var items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps, pm_off)
+  var self_free: {Int: Bool} = {}
+  var items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps, pm_off, &self_free)
   if fj_on: fj_split(&items)
   var g = new_gen(ctx, &files)
   swap(&g.file_caps, &file_caps)
+  swap(&g.self_free, &self_free)
+  g.sf_check = os.env("VU_SF_CHECK") == "1"
   # (versioned() then makes one copy, and tile_loop none: c4c_tile.vu)
   if not versions:
     g.vdepth = 1000
@@ -5109,7 +5163,8 @@ fn pure_cmd(fs: Fs, os: Os, path: Str, verbose: Bool) -> Int:
   var files: [Ctx] = []
   var caps: [Str] = []
   let stdd = std_dir(os)
-  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false)
+  var self_free: {Int: Bool} = {}
+  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false, &self_free)
   write(pure_text(items, files, stdd, verbose))
   return 0
 
@@ -5342,7 +5397,8 @@ fn def_cmd(fs: Fs, os: Os, name: Str, path: Str, dups: Bool) -> Int:
   var files: [Ctx] = []
   var caps: [Str] = []
   let stdd = std_dir(os)
-  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false)
+  var self_free: {Int: Bool} = {}
+  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false, &self_free)
   # (name, where, the definition's first line), in the order found
   var names: [Str] = []
   var wheres: [Str] = []
@@ -6454,7 +6510,7 @@ fn main(fs: Fs, os: Os):
   # (and a debug build (vu run, build --debug) makes no loop copies either: they run as the loop as
   # written does, and at -O0 they're only more C to compile; the compiler's own --debug build: 8% less
   # of the front end's work, 10% less C)
-  let versioning = os.env("VU_NO_VERSIONING") != "1" and (cmd != "check" or report != "") and not ((debug or (cmd == "run" and not release)) and not profile)
+  let versioning = os.env("VU_NO_VERSIONING") != "1" and (cmd != "check" or (report != "" and report != "index")) and not ((debug or (cmd == "run" and not release)) and not profile)
   # (adaptive memoization by default in an optimized build: memo_auto; VU_MEMO=off for none)
   var memo_c = memo
   if memo == "" and cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and not wasm and not lib and os.env("VU_MEMO") != "off":
@@ -6462,8 +6518,10 @@ fn main(fs: Fs, os: Os):
     if os.env("VU_MEMO_REPORT") == "auto": memo_c = "autoreport"
   # lean: vu check (without --checks) and debug builds, whose C is plain: none of the analyses that only
   # optimizations read (build)
-  let lean = (cmd == "check" and report == "") or (cmd != "check" and (debug or (cmd == "run" and not release)) and not profile)
-  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, versioning, &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1", memo_c, os.env("VU_PARMAP") == "off" or (cmd == "check" and report == "") or (cmd != "check" and (debug or (cmd == "run" and not release)) and not profile), os.env("VU_NL") != "0", os.env("VU_SCAN") != "0", cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and not wasm and not lib and os.env("VU_PAR_OMP") != "1" and os.env("VU_FJ") != "0", cmd == "check" and report == "", lean, os.env("VU_PF") != "0", os, cmd == "check", checks or index or caps, timing, t0)
+  # (vu check --index, the language server's check on every edit, too: the index is the front end's)
+  let plain_check = cmd == "check" and (report == "" or report == "index")
+  let lean = plain_check or (cmd != "check" and (debug or (cmd == "run" and not release)) and not profile)
+  var csrc = compile_source(fs, ctx, src, &uses_par, &links, &has_ext, std_dir(os), pkgs, main_deps, versioning, &report, cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and os.env("VU_SOA") != "off", os.env("VU_SOA"), os.env("VU_PAR_OMP") == "1", memo_c, os.env("VU_PARMAP") == "off" or plain_check or (cmd != "check" and (debug or (cmd == "run" and not release)) and not profile), os.env("VU_NL") != "0", os.env("VU_SCAN") != "0", cmd != "check" and not ((debug or (cmd == "run" and not release)) and not profile) and not wasm and not lib and os.env("VU_PAR_OMP") != "1" and os.env("VU_FJ") != "0", plain_check, lean, os.env("VU_PF") != "0", os, cmd == "check", checks or index or caps, timing, t0)
   let t1 = os.clock()
   # (vu check has ended in compile_source, fin: every error comes from the front end, so stopping
   # there gives the full answer without gcc)

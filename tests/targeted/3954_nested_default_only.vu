@@ -1,0 +1,17 @@
+# attack: the only defaults in the program are a nested function's (every function is walked then): calls leaving them out, naming them out of order, the default naming a const, and top-level calls with named arguments in the same program
+# expect: output 13 31 9 116 2-1
+const BASE = 100
+
+fn pair(x: Int, y: Int) -> Str:
+  return "{x}-{y}"
+
+fn calc() -> [Int]:
+  fn lin(x: Int, m: Int = 3, c: Int = 1) -> Int:
+    return m * x + c
+  fn big(x: Int, c: Int = BASE) -> Int:
+    return x + c
+  return [lin(4), lin(10, c: 1), lin(c: 1, x: 2, m: 4), big(16)]
+
+fn main():
+  let r = calc()
+  print("{r[0]} {r[1]} {r[2]} {r[3]} " + pair(y: 1, x: 2))

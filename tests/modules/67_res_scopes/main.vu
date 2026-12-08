@@ -1,0 +1,6 @@
+# attack: locals that shadow a module's own functions in nested blocks, loops, a lambda's parameter, a match arm and a while body, inside the module (a module's names are renamed unless a local in scope has the name): each use after its block ends names the function again
+# expect: output 2,100,in,loop,tools,4,6,6,arm,tools,w,w,8|tools
+import tools
+
+fn main():
+  print(tools.run(1) + "|" + tools.name())

@@ -150,6 +150,33 @@ c16 = [i['label'] for i in by_id.get(16, {}).get('result') or []]
 check('lsp: completion after a module offers its items', 'manhattan' in c16 and 'Pt' in c16, c16)
 check('lsp: hover on a field shows it', 'items: [Int]' in hv(17), hv(17))
 
+# the index is the front end's view of the file, as `vu check` sees it: a map-copy loop's k and v are
+# listed, and none of the names the optimizer makes for its own copies of a loop (parred__..., tiles)
+src = ('type P:\n'                        # 0
+       '  deps: {Str: Int}\n'                # 1
+       'fn count(ps: [P]) -> Int:\n'         # 2
+       '  var n = 0\n'                       # 3
+       '  for p in ps:\n'                    # 4
+       '    var deps: {Str: Int} = {}\n'     # 5
+       '    for k, v in p.deps: deps[k] = v\n'  # 6
+       '    n += deps.len\n'                 # 7
+       '  return n\n'                        # 8
+       'fn main():\n'                        # 9
+       '  let ps = [P({"a": 1})]\n'          # 10
+       '  print("{count(ps)}")\n')           # 11
+msgs, code, err = lsp([
+    {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}},
+    {'jsonrpc': '2.0', 'method': 'textDocument/didOpen', 'params': {'textDocument': {'uri': uri, 'languageId': 'vu', 'version': 1, 'text': src}}},
+    {'jsonrpc': '2.0', 'id': 20, 'method': 'textDocument/hover', 'params': {'textDocument': td, 'position': pos(6, 8)}},   # k
+    {'jsonrpc': '2.0', 'id': 21, 'method': 'textDocument/hover', 'params': {'textDocument': td, 'position': pos(6, 11)}},  # v
+    {'jsonrpc': '2.0', 'id': 22, 'method': 'textDocument/completion', 'params': {'textDocument': td, 'position': pos(8, 2)}},
+    {'jsonrpc': '2.0', 'method': 'exit'},
+])
+by_id = {m.get('id'): m for m in msgs if 'id' in m}
+check("lsp: hover on a map-copy loop's key and value", 'k: Str' in hv(20) and 'v: Int' in hv(21), (hv(20), hv(21)))
+c22 = [i['label'] for i in by_id.get(22, {}).get('result') or []]
+check("lsp: completion offers the function's variables and no compiler-made names", 'n' in c22 and 'deps' in c22 and not any('__' in c for c in c22), c22)
+
 # an error in a module the open file imports is reported at the top of the file
 open(os.path.join(T, 'helper.vu'), 'w').write('fn h() -> Int:\n  return "x"\n')
 msgs, code, err = lsp([
