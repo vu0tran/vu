@@ -150,6 +150,9 @@ type Rest:
   # or by one of its statements), and the compiler's own ($t1: a hoisted '?'); any other name is never
   # moved (str_last_use), so it isn't counted
   want: {Str: Bool} = {}
+  si: Int = -1      # the scope of the block (g.scopes' index)
+  ret: Int = -1     # its first statement that returns or fails (-1: none)
+  br: Bool = false  # the current statement runs once: not a loop (outer_last)
 
 # with_borrow, split in two: begin generates the expression, the caller builds its code from b.code,
 # end wraps it (evaluating a place with side effects once, or freeing a temporary afterwards).
@@ -393,6 +396,7 @@ type G:
   scan_plans: {Int: ScanPlan} = {}  # range loop node id -> its skip, for loop_copy (c4d_scan.vu)
   tile_mute: Int = 0        # generating a nest's copy as written (tile_loop, c4c_tile.vu): not reordered again
   chase_fns: {Str: Node} = {}  # functions a loop may run several calls of at once (chase_prepare, c4_stmt.vu)
+  once_fns: {Str: Bool} = {}   # pure functions whose calls with constant arguments compute once (once_prepare, c3b_calls.vu)
   chase_skip: {Int: Bool} = {} # range loops whose plain copy is being generated (chase_loop)
   rl_fns: {Str: Bool} = {}     # recursive functions whose searches a laid-out tree speeds up (tree_layout, c4_stmt.vu)
   rl_used: {Str: Str} = {}     # node type (box name) -> its link fields, for the relayout code made for it
@@ -2266,6 +2270,15 @@ fn soft_overlap(v: Str, w: Str) -> Bool:
     return (wb + ".").startswith(vv + ".") or (vv + ".").startswith(wb + ".")
   return (w + ".").startswith(vv + ".") or (vv + ".").startswith(w + ".")
 
+# Whether a string view in scope may point under field path w of root (soft_copy_at would copy it)
+fn soft_under(g: G, root: Int, w: Str) -> Bool:
+  for sc in g.scopes:
+    for k in 0..sc.softs.len:
+      var vp = "?"
+      if k < sc.soft_paths.len: vp = sc.soft_paths[k]
+      if sc.soft_roots[k] == root and soft_overlap(vp, w): return true
+  return false
+
 # soft_copy for a write to the place under field path w of root: a view of a different field (a
 # tokenizer's `let s = p.src` while it sets p.text and p.pos) keeps pointing where it does
 fn soft_copy_at(var g: G, root: Int, w: Str):
@@ -2274,6 +2287,23 @@ fn soft_copy_at(var g: G, root: Int, w: Str):
       var vp = "?"
       if k < g.scopes[si].soft_paths.len: vp = g.scopes[si].soft_paths[k] + ""
       if g.scopes[si].soft_roots[k] == root and soft_overlap(vp, w):
+        let vc = g.vars[g.scopes[si].softs[k]].cname + ""
+        let own = g.scopes[si].soft_owns[k] + ""
+        emit(&g, soft_copy_code(vc, own))
+
+# soft_copy_at for each of the paths wpath + w (w in ws), each view's copy emitted once: a call that
+# changes many paths under the place (a callee's write paths) wrote the same copy once a path, 280
+# times before one call in vgolint (ssa.exported_facts), which made the C compiler 1.3 s slower there
+fn soft_copy_paths(var g: G, root: Int, wpath: Str, ws: [Str]):
+  for si in 0..g.scopes.len:
+    for k in 0..g.scopes[si].softs.len:
+      if g.scopes[si].soft_roots[k] != root: continue
+      var vp = "?"
+      if k < g.scopes[si].soft_paths.len: vp = g.scopes[si].soft_paths[k] + ""
+      var hit = false
+      for w in ws:
+        if not hit and soft_overlap(vp, wpath + w): hit = true
+      if hit:
         let vc = g.vars[g.scopes[si].softs[k]].cname + ""
         let own = g.scopes[si].soft_owns[k] + ""
         emit(&g, soft_copy_code(vc, own))
@@ -2315,8 +2345,7 @@ fn write_check(var g: G, p: Place, line: Int, whole_ok: Bool):
   let wpath = soft_path(g, v, p.code)
   if g.wsub_on and wpath != "?":
     # (&p passed to a function that changes only these paths under it: wp_prepare)
-    let ws = copy_strs(g.wsub)
-    for w in ws: soft_copy_at(&g, v, wpath + w)
+    soft_copy_paths(&g, v, wpath, copy_strs(g.wsub))
   else: soft_copy_at(&g, v, wpath)
   let name = g.vars[v].name
   if p.ro: err(g, line, "this is part of a Shared value, which can't be changed: tasks on other threads may be reading it at the same time. Build a new value and share that instead")
@@ -2342,10 +2371,35 @@ fn write_check(var g: G, p: Place, line: Int, whole_ok: Bool):
 fn str_last_use(g: G, v: Int) -> Bool:
   if g.rest.len == 0 or g.scopes.len == 0: return false
   let name = g.vars[v].name
-  if g.scopes[g.scopes.len - 1].vars.get(name, -1) != v: return false
   let r = g.rest[g.rest.len - 1]
   if not (name in r.want or name.startswith("$")) or r.last.get(name, -1) > r.idx: return false
-  return r.cur.get(name, 0) <= 1
+  if r.cur.get(name, 0) > 1: return false
+  return g.scopes[g.scopes.len - 1].vars.get(name, -1) == v or outer_last(g, name, v)
+
+# Whether Str local v, declared in a block around the current one, is never used again from here:
+# the current block returns (or fails) at or after this statement, the block's Rest says this is its
+# last mention there (the callers check), and no loop lies between v's block and this one (a move in a
+# loop is refused, even one followed by a return). The return drops what's left and skips v.
+fn outer_last(g: G, name: Str, v: Int) -> Bool:
+  if g.vars[v].ty != "Str": return false
+  let r = g.rest[g.rest.len - 1]
+  if r.ret < r.idx or r.si != g.scopes.len - 1 or not r.br: return false
+  var s = g.scopes.len - 1
+  while s >= 0:
+    if g.scopes[s].vars.get(name, -1) == v: return true
+    if g.scopes[s].loop: return false
+    s -= 1
+  return false
+
+# Whether place p, a Str, is a field chain (t.a, t.a.b) of an owned local struct variable that this
+# statement mentions once and its block never again (move_place moves it out)
+fn fld_last_use(g: G, p: Place) -> Bool:
+  let v = p.root
+  if g.vars[v].kind != "local" or g.vars[v].ptr or g.vars[v].frozen.len > 0 or g.vars[v].state != "no" or g.vars[v].rgn != "": return false
+  if p.n32 != "" or p.bits != "" or p.nlw != "": return false
+  let path = soft_path(g, v, p.code)
+  if not path.startswith(".f_") or find_byte(path, '[', 0) >= 0 or p.code != g.vars[v].cname + path: return false
+  return str_last_use(g, v)
 
 # Whether moving place p (a Str) would copy it: it's part of something, borrowed, frozen, or a local
 # that is used again (see move_place)
@@ -2356,6 +2410,11 @@ fn str_copies(g: G, p: Place) -> Bool:
 
 fn move_place(var g: G, p: Place, line: Int) -> Str:
   let v = p.root
+  # A Str field (or a field of a field) of a local struct at the struct's last use in its block is
+  # moved out, not copied: the field is left empty, and the struct's drop frees the rest as before.
+  # (Not while a string view may point into it: the view would need its own copy, no cheaper.)
+  if p.ty == "Str" and not p.is_name and not p.ro and v >= 0 and fld_last_use(g, p) and not soft_under(g, v, soft_path(g, v, p.code)):
+    return "VU_MV(" + p.code + ")"
   if p.ty == "Str" and (not p.is_name or g.vars[v].kind != "local" or g.vars[v].frozen.len > 0):
     return "vu_str_copy(&" + p.code + ")"
   # A Str variable is moved only where that's its last use (in the block that declared it, not mentioned

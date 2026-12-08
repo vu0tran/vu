@@ -2073,6 +2073,9 @@ each part gets its own copy of the small functions (up to 80 lines of C) of othe
 they are inlined as in one C file: the split binaries run as fast as one file's (vgolint 0.5% fewer
 instructions, the compiler the same). An edit to such a small function compiles again every part
 that calls it. `VU_SPLIT=off` builds one C file; `VU_SPLIT=always` splits any program.
+A program built as one file with clang reads the system headers from a precompiled header made once
+per set of C compiler options (in `~/.cache/vu/pch`, at most 8): the same binary, about 0.06 s less per
+build. `VU_SYS_PCH=off` goes without.
 
 - **`vu fmt`**: blocks indented 2 spaces per level, one space around binary operators and after
   commas and colons, none inside brackets or before a call's `(`, and runs of blank lines down to

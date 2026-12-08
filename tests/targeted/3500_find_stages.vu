@@ -1,0 +1,60 @@
+# attack: s.find, s.find(sub, start), s.count and s.replace through vu_memmem's stages: a table of "name/N:v" entries (the rarest byte on every entry), runs of one letter with another last byte, text of five bytes, needles of 2 to 70 bytes found at the start, in the middle, in the last 31 places, changed in their last byte, and starts negative and past the end (checked in Python)
+# expect: output 202261664
+type Rng:
+  s: Int
+
+fn rnd(var r: Rng, n: Int) -> Int:
+  r.s = (r.s * 1103515245 + 12345) % 2147483648
+  return (r.s / 65536) % n
+
+fn word(var r: Rng) -> Str:
+  let letters = "abcdefghijklmnopqrstuvwxyz_"
+  var s = ""
+  let n = 2 + rnd(&r, 12)
+  for i in 0..n:
+    let k = rnd(&r, 27)
+    s += letters[k..k + 1]
+  return s
+
+fn hays(var r: Rng) -> [Str]:
+  var out: [Str] = []
+  var t = ""
+  for i in 0..150: t += word(&r) + "/" + "{rnd(&r, 4)}" + ":v "
+  out.push(t)
+  for k in [15, 16, 17, 31, 32, 33, 64, 100, 300]:
+    var a = ""
+    for i in 0..k: a += "a"
+    out.push(a + "b" + a + "ab")
+  var u = ""
+  for i in 0..2000:
+    let k = rnd(&r, 5)
+    u += " ab/:"[k..k + 1]
+  out.push(u)
+  return out
+
+fn main():
+  var r = Rng(42)
+  var total = 0
+  for h in hays(&r):
+    for q in 0..400:
+      let m = 2 + rnd(&r, 69)
+      var nd = ""
+      if m <= h.len:
+        var at = rnd(&r, h.len - m + 1)
+        if q % 4 == 1: at = h.len - m - rnd(&r, 32 if h.len - m >= 32 else h.len - m + 1)
+        if q % 4 == 2: at = 0
+        nd = h[at..at + m]
+        if q % 8 == 3: nd = nd[0..m - 1] + "z"
+      else:
+        nd = h + "x"
+      if q % 16 == 5: nd = " " + word(&r) + "/" + "{rnd(&r, 4)}" + ":"
+      let st = rnd(&r, h.len + 40) - 20
+      let f1 = h.find(nd)
+      let f2 = h.find(nd, st)
+      let c = h.count(nd)
+      let rl = h.replace(nd, "#").len
+      total = (total * 31 + f1 + 2) % 1000000007
+      total = (total * 31 + f2 + 2) % 1000000007
+      total = (total * 31 + c) % 1000000007
+      total = (total * 31 + rl) % 1000000007
+  print("{total}")

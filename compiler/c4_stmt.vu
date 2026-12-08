@@ -31,10 +31,22 @@ fn count_names(e: Node, want: {Str: Bool}, var counts: {Str: Int}):
 # The names a block's Rest follows (want): those in its scope when it starts, and those its statements
 # declare (more than that: any name a statement has). (Names starting with $ are followed too: the
 # compiler's own, declared as the block is generated; any of them a statement mentions is a name in it.)
+# The first statement of block b that returns or fails (-1: none)
+fn block_ret(b: Node) -> Int:
+  for i in 0..b.kids.len:
+    if b.kids[i].k == "return" or b.kids[i].k == "fail": return i
+  return -1
+
 fn rest_want(g: G, b: Node) -> {Str: Bool}:
   var want: {Str: Bool} = {}
   if g.scopes.len > 0:
     for nm, _ in g.scopes[g.scopes.len - 1].vars: want[nm] = true
+  # (and, in a block that returns, the owned Str locals of the blocks around it: one may be moved at
+  # its last use before the return, outer_last)
+  if block_ret(b) >= 0:
+    for si in 0..g.scopes.len - 1:
+      for v in g.scopes[si].order:
+        if g.vars[v].ty == "Str" and g.vars[v].kind == "local" and g.vars[v].state == "no": want[g.vars[v].name] = true
   for st in b.kids:
     if st.name != "": want[st.name] = true
     for nm in st.names: want[nm] = true
@@ -654,7 +666,7 @@ fn stmts(var g: G, b: Node) -> Bool:
     count_names(b.kids[i], want, &counts)
     for nm, _ in counts: last[nm] = i
     all_counts.push(counts)
-  g.rest.push(Rest(0, last, {}, want))
+  g.rest.push(Rest(0, last, {}, want, g.scopes.len - 1, block_ret(b)))
   # (a [b] * n the rest of the block only indexes may be kept as bits: see bits_reads and s_let)
   for i in 0..b.kids.len:
     if g.lean: break
@@ -704,6 +716,7 @@ fn stmts(var g: G, b: Node) -> Bool:
       if tail: break
       err(g, st.line, "unreachable code (the code before it always returns, breaks, or continues)")
     g.rest[g.rest.len - 1].idx = i
+    g.rest[g.rest.len - 1].br = (st.k == "if" and st.op != "parmap") or st.k == "match" or st.k == "let" or st.k == "assign" or st.k == "exprstmt" or st.k == "return" or st.k == "fail"
     if stack_list_ok(&g, b, i): g.stack_lets[st.id] = true
     var counts: {Str: Int} = {}
     swap(&counts, &all_counts[i])
@@ -1566,9 +1579,9 @@ fn last_use(var g: G, e: Node) -> Int:
   if v < 0: return -1
   if g.vars[v].kind != "local" or g.vars[v].ty != "Str" or g.vars[v].state != "no" or g.vars[v].frozen.len > 0: return -1
   let si = g.scopes.len - 1
-  if g.scopes[si].vars.get(e.name, -1) != v: return -1
   let ri = g.rest.len - 1
   if not (e.name in g.rest[ri].want or e.name.startswith("$")) or g.rest[ri].last.get(e.name, -1) > g.rest[ri].idx: return -1
+  if g.scopes[si].vars.get(e.name, -1) != v and not outer_last(g, e.name, v): return -1
   return v
 
 # The value of a whole statement right-hand side. Handles f(x)?: if the call fails, every live value
@@ -3170,6 +3183,13 @@ fn s_return(var g: G, n: Node) -> Bool:
     let x = n.kids[0]
     if x.k == "bin" and x.op == "+" and x.kids[1].k == "str" and all_text(x.kids[1]) and text_of(x.kids[1]) == "": lent = vr_lend(&g, x.kids[0])
     else: lent = vr_lend(&g, x)
+    if lent == "" and vr_wrap_ok(g, x, g.vr_params, blank_node()):
+      # (another lending function's call on parts of the parameters: its lending copy, whose result is a
+      # view of them or a string of its own, which the caller frees as it would this one's)
+      g.vr_ids[x.id] = true
+      let c = value(&g, x, "Str")
+      g.vr_ids.remove(x.id)
+      lent = c.code
   var lty = "Str"
   if g.vl_on and lent == "" and tkind(g, ret) == "list" and not g.fails and g.boxret == "":
     # (a lending copy, gen_vl_copies: a slice is a view of the parameter's list, a lending function's
@@ -4736,7 +4756,7 @@ fn vhoist(var g: G, n: Node, cn: Str, ta: Str, tb: Str, step: Str, s: VScan) -> 
     # the counter's last value: b - 1 (b for a..=b), or with a step, the last one it reaches
     var last = "(__int128)" + tb + " - 1"
     if n.flag: last = "(__int128)" + tb
-    if step != "1": last = "((__int128)" + ta + " + (" + last + " - " + ta + ") / " + step + " * " + step + ")"
+    if step != "1": last = step_last(ta, tb, step, n.flag)
     conds.push("(__int128)" + ta + w2 + " + ({lo[key]}) >= 0 && " + last + w2 + " + ({hi[key]}) < (__int128)" + lists[key])
   var empty = ta + " >= " + tb
   if n.flag: empty = ta + " > " + tb
@@ -5585,25 +5605,30 @@ fn ef_decls(b: Node, var count: {Str: Int}, var inits: {Str: IV}, var lets: {Str
   if b.k == "let" and b.kids.len == 1:
     count[b.name] = count.get(b.name, 0) + 1
     if not b.flag: lets[b.name] = copy_node(b.kids[0])
-    var e = copy_node(b.kids[0])
-    if e.k == "bin" and e.op == "*" and e.kids.len == 2 and e.kids[0].k == "list": e = copy_node(e.kids[0])
-    if e.k == "list" and (b.ty == "" or b.ty == "[Int]"):
-      var ok = e.kids.len > 0 or b.ty == "[Int]"
-      var lo = RLIM
-      var hi = 0 - RLIM
-      for el in e.kids:
-        var v = 0
-        if el.k == "int" and not el.big: v = el.ival
-        elif el.k == "un" and el.op == "-" and el.kids.len == 1 and el.kids[0].k == "int" and not el.kids[0].big: v = 0 - el.kids[0].ival
-        else: ok = false
-        if v < 0 - RLIM or v > RLIM: ok = false
-        lo = min(lo, v)
-        hi = max(hi, v)
-      if e.kids.len == 0:
-        lo = 0
-        hi = 0
-      if ok: inits[b.name] = IV(true, lo, hi, [])
+    # (the list literal, or the one of [list] * n, read where it is)
+    let e0 = b.kids[0]
+    if e0.k == "bin" and e0.op == "*" and e0.kids.len == 2 and e0.kids[0].k == "list": ef_init(e0.kids[0], b, &inits)
+    else: ef_init(e0, b, &inits)
   for k in b.kids: ef_decls(k, &count, &inits, &lets)
+
+# let b = e, e a list literal of Int literals: the range of its values (ef_decls)
+fn ef_init(e: Node, b: Node, var inits: {Str: IV}):
+  if e.k == "list" and (b.ty == "" or b.ty == "[Int]"):
+    var ok = e.kids.len > 0 or b.ty == "[Int]"
+    var lo = RLIM
+    var hi = 0 - RLIM
+    for el in e.kids:
+      var v = 0
+      if el.k == "int" and not el.big: v = el.ival
+      elif el.k == "un" and el.op == "-" and el.kids.len == 1 and el.kids[0].k == "int" and not el.kids[0].big: v = 0 - el.kids[0].ival
+      else: ok = false
+      if v < 0 - RLIM or v > RLIM: ok = false
+      lo = min(lo, v)
+      hi = max(hi, v)
+    if e.kids.len == 0:
+      lo = 0
+      hi = 0
+    if ok: inits[b.name] = IV(true, lo, hi, [])
 
 # whether b has what the facts can't follow (nested functions, closures, tasks)
 fn ef_bad(b: Node) -> Bool:
@@ -5818,11 +5843,21 @@ fn vaffine_walk(g: G, n: Node, s: VScan, e: Node, ta: Str, last: Str, var conds:
         plan.ids[e.id] = "*"
   for k in e.kids: vaffine_walk(g, n, s, k, ta, last, &conds, &plan)
 
+# The last value a stepped counter reaches (a..b by step, a..=b by step), as a 128-bit C value, for
+# checks made only when the loop runs at least once (a < b, a <= b for a..=b) and step > 0 (checked
+# before the loop). Then b - a (- 1) fits in 64 unsigned bits and the quotient times the step doesn't
+# pass it, so the division is a 64-bit one, written as the pass count's in the loop's header (which the
+# C compiler shares), not a 128-bit __modti3 call a loop (nsieve: one for every prime).
+fn step_last(ta: Str, tb: Str, step: Str, flag: Bool) -> Str:
+  var d = "((uint64_t)" + tb + " - (uint64_t)" + ta + " - 1)"
+  if flag: d = "((uint64_t)" + tb + " - (uint64_t)" + ta + ")"
+  return "((__int128)" + ta + " + (__int128)(" + d + " / (uint64_t)" + step + " * (uint64_t)" + step + "))"
+
 fn vaffine(g: G, n: Node, ta: Str, tb: Str, step: Str, s: VScan, var plan: VPlan):
   if n.name in s.decl: return
   var last = "((__int128)" + tb + " - 1)"
   if n.flag: last = "(__int128)" + tb
-  if step != "1": last = "((__int128)" + ta + " + (" + last + " - " + ta + ") / " + step + " * " + step + ")"
+  if step != "1": last = step_last(ta, tb, step, n.flag)
   var conds: [Str] = []
   vaffine_walk(g, n, s, n.kids[n.kids.len - 1], "(__int128)" + ta, last, &conds, &plan)
   if conds.len == 0: return
@@ -8755,16 +8790,32 @@ fn append_fused(var g: G, n: Node, target: Str) -> Bool:
 
 # s += "...{x}...": each piece put into s
 fn append_interp(var g: G, rhs: Node, target: Str):
-  var sl: [Str] = []
+  # (which pieces are plain Strs, worked out once: probe_type may compile the piece to find out)
+  var plain: [Bool] = []
+  var all_plain = true
   for part in rhs.kids:
+    let sp = part.k != "text" and not fmt_padded(&g, part) and probe_type(&g, part.kids[0]) == "Str"
+    plain.push(sp)
+    if part.k != "text" and not sp: all_plain = false
+  # (at most APPEND_PIECES_MAX pieces that aren't text: each one's borrow wraps the call in another
+  # ({ ... }), and the seed is compiled without -fbracket-depth, whose default limit is 256)
+  var nvals = 0
+  for part in rhs.kids:
+    if part.k != "text": nvals += 1
+  if all_plain and rhs.kids.len >= APPEND_PIECES and nvals <= APPEND_PIECES_MAX:
+    append_pieces(&g, rhs, target)
+    return
+  var sl: [Str] = []
+  for pi in 0..rhs.kids.len:
+    let part = rhs.kids[pi]
     if part.k == "text":
       sl.push("vu_str_room(&" + target + ", {part.v.len}); vu_str_put(&" + target + ", (const uint8_t *)" + cstr(part.v) + ", {part.v.len});")
       continue
     let x = part.kids[0]
-    if fmt_padded(&g, part):
+    if not plain[pi] and fmt_padded(&g, part):
       sl.push(fmt_pad_piece(&g, part, target))
       continue
-    if probe_type(&g, x) == "Str":
+    if plain[pi]:
       let b = bw_begin(&g, x, "")
       let r = bw_end(&g, x, b, "({{ vu_str_room(&" + target + ", (" + b.code + ").len); vu_str_put(&" + target + ", (" + b.code + ").data, (" + b.code + ").len); }})", "~void")
       sl.push(r.code + ";")
@@ -8772,6 +8823,61 @@ fn append_interp(var g: G, rhs: Node, target: Str):
       let fo = fmt_one(&g, x, part)
       sl.push(fmt_cat(target, fo.code, fo.ty))
   emit(&g, "{{ " + join(sl, " ") + " }}")
+
+# s += "...{x}..." of at least 8 pieces, every one text or a plain Str (append_interp): one call with the pieces in a
+# constant table (text, or which Str argument) and the distinct Strs in a list, instead of each piece's
+# reserve and copy inline. The compiler's own map templates (map_code_ic: one statement of 490 pieces
+# naming 4 strings) took 2.5 s of clang's time each inline, and as large a table built at run time
+# 1-2.5 s of its code generator's (one basic block of 2,000 stores).
+const APPEND_PIECES = 8
+const APPEND_PIECES_MAX = 64
+
+fn append_pieces(var g: G, rhs: Node, target: Str):
+  var bs: [Bw] = []
+  var xs: [Int] = []
+  var ents: [Str] = []
+  var args: [Str] = []
+  var keys: [Str] = []   # (each argument's place, when re-reading it gives the same string: one entry for all)
+  for pi in 0..rhs.kids.len:
+    let part = rhs.kids[pi]
+    if part.k == "text":
+      if part.v.len > 0: ents.push("{{" + cstr(part.v) + ", {part.v.len}}}")
+      continue
+    let b = bw_begin(&g, part.kids[0], "")
+    var key = ""
+    if b.mode == 1: key = "1" + b.gcode
+    elif b.mode == 2: key = "2" + b.code
+    var ai = -1
+    if key != "":
+      for j in 0..keys.len:
+        if ai < 0 and keys[j] == key: ai = j
+    if ai < 0:
+      ai = args.len
+      args.push("&(" + b.code + ")")
+      keys.push(key)
+    ents.push("{{NULL, {ai}}}")
+    bs.push(b)
+    xs.push(pi)
+  if ents.len == 0: return
+  let tab = tmp(&g)
+  var call = "vu_str_tmpl(&" + target + ", " + tab + ", {ents.len}, NULL)"
+  if args.len > 0: call = "vu_str_tmpl(&" + target + ", " + tab + ", {ents.len}, (const vu_str *const[]){{" + join(args, ", ") + "}})"
+  let rc = "({{ static const vu_tpiece " + tab + "[] = {{" + join(ents, ", ") + "}}; " + call + "; }})"
+  # (each borrow's wrapper around the next, as nested bw_end calls make them, but each wrapper's text
+  # made around a mark and the pieces joined once: wrapping the whole each time copied it 200 times)
+  var pre: [Str] = []
+  var post: [Str] = []
+  for k in 0..bs.len:
+    let w = bw_end(&g, rhs.kids[xs[k]].kids[0], bs[k], "\0", "~void").code
+    let at = w.find("\0")
+    pre.push(w[0..at])
+    post.push(w[at + 1..w.len])
+  var tail = ""
+  var k = post.len - 1
+  while k >= 0:
+    tail += post[k]
+    k -= 1
+  emit(&g, join(pre, "") + rc + tail + ";")
 
 fn has_orelse(e: Node) -> Bool:
   if e.k == "orelse": return true

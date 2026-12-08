@@ -10864,3 +10864,320 @@ into a frozen shared table, were judged too large for the gain (every id column 
 are per worker, read everywhere; at most 0.45 G): not built. Same output at -j 1, 3 and 10 with every
 issue shown on x/tools, x/net, x/text, x/crypto, x/sys, an older x/tools, tools/variants and tools/synth.
 No language change this round, so no new targeted tests.
+
+## Faster: building big programs, Str moves at a field's last use (branch vu-self11)
+
+The goal was fewer instructions for the compiler on itself and on big programs, and for the programs it
+builds, with nothing changed in what they do. Profiled with xctrace on `-g` builds of the compiler.
+
+**Building (emitting C) was quadratic in a few places**, none of them in checking:
+- **Write paths** (`wp_prepare`, c5_build.vu: which parts of a `var` argument each function may write)
+  walked every function's body again in every round of its fixed point, and kept each path list
+  unsorted, pruning every path against every other. Now each function is walked once into
+  per-parameter lists of static paths and of calls that pass a parameter on (`WpCall`), a round
+  redoes only the functions whose callees' answers changed (stamps), and `wp_norm` sorts a list and
+  prunes each path against the last one kept (more than 256 paths: the whole parameter, as before).
+  The 40-round bail-out is kept.
+- `c_refs`/`par_roots` take the name patterns once instead of building them per call, and skip
+  prefixes no name has.
+- `memo_c_effect` (whether a function's C does something a memo can't repeat) searched the C text
+  once per runtime prefix (about 20 finds over each function); now one pass over the `vu_`
+  occurrences, choosing by the character after it.
+- `t_nest`/`acc_shape` (tiling) and `parpipe_wrap` reject a loop before copying its nodes, and
+  list-literal ranges are read without a copy (`ef_init`).
+
+The C emitted is identical, byte for byte, for every targeted test and example and for vuc.vu,
+golint, vlint, vtsc and vjq, with memo on and off (checked before each commit).
+
+**Str moves where a copy was made** (c2_types.vu, c4_stmt.vu):
+- A Str field read at its struct's last use (`return p.name`, or passed to an `own` parameter) is moved out
+  (`VU_MV`) instead of copied, when the struct is a plain local not used again, not frozen and not
+  under a soft view of that field (`fld_last_use`, `soft_under`).
+- A Str local of an outer block used for the last time in a branch that returns (`if c: return
+  s + x`) is moved there: the branch runs once and leaves the function, so nothing after it reads the
+  local (`outer_last`; the block's Rest knows its first return, `block_ret`, and whether the current
+  statement is a loop).
+
+Tried and dropped: counting names per field path (to move more fields) cost more checking time than
+it saved; expanding last-use answers to every outer local, not only before a return, the same; one
+scan of a par loop's C into a set of identifiers instead of a `has_word` search per variable (+0.33%
+building golint: the loops' text is short and the set costs more than the searches).
+
+**Measured** (instructions retired, M1 Max shared with other sessions, medians of 5 alternated runs;
+both compilers built by build.sh; `VU_MEMO=off CC=true`, emitting C with `--emit-c`):
+
+| | main | vu-self11 |
+|---|---|---|
+| `vuc check vuc.vu` | 1.759 G | 1.753 G (-0.3%) |
+| build vuc.vu | 16.87 G | 4.98 G (-70.5%) |
+| `check golint/main.vu` | 2.370 G | 2.356 G (-0.6%) |
+| build golint | 13.49 G | 7.15 G (-47.0%) |
+| `check ts/vlint.vu` | 7.334 G | 7.305 G (-0.4%) |
+| build vlint | 39.18 G | 18.72 G (-52.2%) |
+| build vtsc | 62.48 G | 24.35 G (-61.0%) |
+
+The programs built by it: the moves changed a few dozen lines of C in vtsc, vlint, vgolint and the
+compiler, 2 in vjq, and none in examples/. Same output and within noise: vgolint -j 1 on x/tools
+9.866 → 9.874 G (+0.09%, md5 dbb0d775 every run), vtsc on vtests/narrowing 0.698 → 0.696 G, vlint
+`--threads=1 ts golint` 1.683 → 1.680 G, vjq `[..|numbers]|add` on an 18 MB document 3.469 → 3.470 G.
+
+**Attack rounds.**
+1. 3400 (field moves: a view of the field and a copy-let taken before the move, a field of a field,
+   the struct used again later, the same field twice in one statement, a struct made in each pass of
+   a loop and one declared outside it, a closure borrowing the struct, the field moved into a map as
+   key and value, an enum holding the struct, a struct in a list) and 3401 (branch returns: own
+   parameters, the condition naming the local, an elif after, a loop between the declaration and the
+   branch, a match arm, nested ifs, a fail after the move, the local in the return expression itself,
+   a struct field, a break in the branch's loop): outputs computed in Python and the same with the main
+   compiler, ASan/UBSan/LSan clean with try.sh. Found nothing.
+2. The emitted C compared between the old and new compilers for every targeted test and example
+   after each write-path and building change: no differences.
+
+The whole targeted suite (tests/run_targeted.sh): 1723 passed, 0 failed. The gate wasn't run on this branch.
+
+## Faster: `vu build` and `vu run` end to end (branch vu-cc11)
+
+After vu-self11 cut the Vu-to-C step, most of a build of a big program was the C compiler. Profiled with
+clang's `-ftime-trace` on every part of the split builds of golint and vlint: about a third of the time
+clang spent on a part went to the runtime's static functions, which every part compiled again, and
+codegen was 38% of the total.
+
+- **The runtime's cold and never-inlined functions are compiled once** (`VU_ONCE`, compiler/rt/runtime.c,
+  map_ic.c, map_io.c, box.c): reports and panics (`vu_fail`, `vu_panic`, `vu_oob`, ...), the par pool and
+  its runners, `vu_npush_slow`, a map's rehash and dense changes, a box type's chunk pool. In a split
+  build their bodies are `#ifndef VU_PART`, so only part 0 compiles them (hidden visibility) and every
+  part calls that copy; in one file they are static, as before, and the machine code is the same.
+  Moving the hot string helpers (`vu_split_view`, number parsing) the same way made vgolint 0.6% slower
+  (they stop being inlined): only cold or noinline functions moved.
+- **A string view's copy before a call is emitted once** (`soft_copy_paths`, c2_types.vu): the guard
+  that copies a soft view when the callee may write what it views was emitted once per write path of
+  the callee, so the same guard could repeat hundreds of times (280 in one function of golint, `ssa.exported_facts`). The
+  compiler's own C: 315,573 lines to 291,995.
+- **`s += "..."` with 8 or more text and Str pieces is one call** (`append_pieces`, c4_stmt.vu;
+  `vu_str_tmpl` in runtime.c): a static const table of `{text, length}` and `{NULL, argument}`
+  entries and the distinct Str arguments, instead of an inline reserve and copy per piece. Fewer
+  pieces, or any piece that isn't text or a plain Str, are appended as before. A first version that
+  built the table at run time saved nothing: clang still compiled a store per entry.
+- Split jobs are ordered by lines of C (part 0 counts the shared header too), not by bytes.
+- **One-file builds with clang take the system headers from a precompiled header** (`sys_pch`,
+  c5_build.vu): the headers the runtime includes, precompiled once per set of C compiler options in
+  `~/.cache/vu/pch` (at most 8, 5 MB each), and given to clang with `-include-pch`; the program's own
+  includes then cost nothing (include guards). Parsing them was 0.07 s of the 0.25 s of an optimized
+  build of nbody. The machine code is the same (otool). A precompiled header clang refuses (clang or the
+  SDK changed) is deleted and the build runs without it; other errors are the C compiler's, as before.
+  gcc and split builds don't use it; `VU_SYS_PCH=off` goes without.
+- **`vu run` moves the binary into its cache** instead of copying it, and runs it from there: macOS checks
+  a new file the first time it runs (0.15-0.25 s here), and the copy was a new file, so the second run
+  of a program paid it again. A cache on another volume still gets a copy.
+
+**Measured** (M1 Max shared with other sessions, so CPU time is the reliable number; cold builds with an
+empty cache, two runs each, which agreed within 2%):
+
+| `vu build` (release, split) | before: wall, CPU | after: wall, CPU |
+|---|---|---|
+| compiler/vuc.vu | 17.8 s, 145.2 s | 15.2 s, 125.5 s (-14%) |
+| golint/main.vu | 15.9 s, 134.6 s | 13.5 s, 113.6 s (-16%) |
+| ts/vtsc.vu | 21.2 s, 163.0 s | 18.9 s, 144.6 s (-11%) |
+| ts/vlint.vu (one run, machine loaded) | 65.4 s, 318.4 s | 61.1 s, 279.4 s (-12%) |
+| examples/nbody.vu (one file) | 0.26 s, 0.31 s | 0.20 s, 0.23 s |
+| `vu run hello.vu`, not cached | 0.44 s, 0.20 s | 0.38 s, 0.14 s |
+| `vu run hello.vu`, second run | 0.17 s | 0.01 s |
+
+Rebuilds after a one-line edit: golint about 6.0 s and vlint about 7.3 s, before and after (the
+front end, 2.6 s for vlint, and the one part that changed). The first one-file build with a new set of
+options also makes the precompiled header (about 0.3 s, once).
+
+The programs built: the same machine code for nsieve, json and vjq (otool, addresses aside), and
+within noise elsewhere (instructions retired, medians of 5, built as one file): vgolint on x/tools
+11.212 → 11.185 G (md5 dbb0d775), vlint 1.711 → 1.707 G, vjq tests 1.785 → 1.785 G, vjq_big 3.826 →
+3.839 G (+0.3%, same code), the compiler checking itself 1.932 → 1.923 G, binarytrees, nbody,
+fannkuch, mandelbrot, spectralnorm and render unchanged, nsieve 0.720 → 0.722 G and json 2.337 →
+2.350 G (same code). vgolint `-j 1`, split: 9.865 → 9.870 G (+0.05%).
+
+**Attack rounds.**
+1. 3550 (template appends: struct fields and list items, empty and non-ASCII pieces, calls, the same
+   place repeated, 7 pieces and a non-Str piece (the inline way), a `var` parameter's field appended to
+   itself) and 3551 (an index out of range inside a piece still panics with the same message): outputs computed
+   in Python, ASan/UBSan/LSan clean with try.sh. Found: the first version rewrapped the borrow
+   wrappers of every piece at each piece (quadratic: +0.6% checking the compiler); fixed.
+2. tests/run_split.sh (every program built split and compared with its one-file build): passed after
+   `VU_ONCE`. The precompiled header: a corrupted one is replaced and the build still succeeds; the
+   sanitizer and audit builds of try.sh use their own.
+
+The whole targeted suite (tests/run_targeted.sh, which now builds through the precompiled header):
+1725 passed, 0 failed. The gate wasn't run on this branch.
+## The six benchmarks against C and Rust on Apple clang (branch vu-bench11)
+
+Where Vu stands on this Mac (M1 Max, Apple clang 21, rustc `-C opt-level=3 -C target-cpu=native
+-C codegen-units=1`, C `clang -O3 -mcpu=native`, one thread, instructions retired and wall, outputs
+identical; the machine was shared with another session, so walls are ±10%):
+
+| program | Vu | C | Rust |
+|---|---|---|---|
+| binary-trees 20 (VU_THREADS=1; C with Vu's allocator, bt_pool.c) | 15.1 G, 1.10 s | 13.7 G, 1.80 s (malloc: 128 G, 7.1 s) | |
+| n-body 20M (Rust: the same program with `[Body; 5]`, no LTO) | 3.46 G, 0.47 s | | 6.08 G, 0.70 s |
+| fannkuch-redux 11 | 16.3 G, 2.04 s | 14.5 G, 2.14 s | 13.1 G, 2.21 s |
+| nsieve 13 (before → after) | 2.85 → 2.56 G, 0.62 → 0.61 s | 2.61 G, 0.66-0.76 s | 3.58 G, 0.63 s |
+| mandelbrot 8000 | 13.0 G, 3.46 s | 14.5 G, 3.49 s | |
+| spectral-norm 5000 | 7.5 G, 1.23 s | 11.5 G, 1.19 s | 11.0 G, 1.20 s |
+| render 256 x 256, 32 paths | 10.9 G, 1.19 s | 10.3 G, 1.19 s | 10.3 G |
+
+The README's ideas were already in: n-body's list of five is length-specialized with its loops
+unrolled (round 11, "Length copies' loops unrolled whole"), nsieve's `[Bool]` is bits where bits win
+(Linux; bytes on Apple's chips, where bits measured slower), and fannkuch's flips check `hi < len` once
+per flip, not per swap.
+
+- **Stepped loops' last value in 64 bits.** A loop `for j in a..b by s` whose indexes are checked
+  once before it starts needs the counter's last value, `a + (b - 1 - a) / s * s`. It was computed in
+  128 bits, a `__modti3` call before every such loop: in nsieve, one for every prime (4.4M calls at
+  size 13), about 60 instructions each. The check runs only when the loop runs (a < b, a <= b for
+  `..=`) and s > 0 (checked before), so `b - 1 - a` fits in 64 unsigned bits and the quotient times s
+  doesn't pass it: the division is now the 64-bit one the loop's header already makes for its pass
+  count (the C compiler shares the two). nsieve 13: 2.845 → 2.555 G instructions (-10.2%), below C's
+  2.61 G; its wall is memory-bound (0.62 → 0.61 s). The other seven examples' C is unchanged, and
+  vuc, vlint, vgolint and vjq built by the new compiler are the same binaries byte for byte.
+
+Looked at and not changed (measured on hand-edited C):
+- fannkuch: the 11% more instructions than C are spread over the per-permutation work; the largest
+  single piece, `flips += 1`'s overflow check, is 1.9% of the instructions and no time (2.04 vs 2.07 s).
+  Vu is already ahead of C and Rust in time.
+- render: the sphere loops compile to the same instructions as C's; the 6% is spread thin.
+- gcc-14 on nsieve: a stepped loop written `for (j = a; j < b; j += s)` (the hoisted check making
+  `b + s` safe) is 13% fewer instructions with gcc but no faster, and 72% more with clang, which can't
+  count the passes of that form under `-fwrapv`: the counted form stays.
+
+Attack rounds. 1: targeted 3450 (stepped loops at every start 0-3, length 1-100 and step 1-1000, `..`
+and `..=`, an affine index `xs[i - a]`, a sieve with a stepped outer loop, ranges at the top and bottom
+of Int where `b - a` needs all 64 unsigned bits, against a Python model) and 3451 (a stepped loop whose
+last pass is one past the end still panics there, with the same message): found nothing. 2: the 100
+targeted tests matching step, range, loop and by_: all pass. The whole targeted suite (tests/run_targeted.sh): 1723 passed, 0 failed. The
+gate wasn't run on this branch.
+## Faster: substring search in vectors, constant text folded, pure constant calls kept once (branch vu-tools11)
+
+Profiled vjq and vlint fresh (xctrace Time Profiler on `-Wl,-no_deduplicate` builds). All changes are
+general (runtime and codegen); no program's Vu source changed.
+
+**What changed.**
+- `s.find`/`in`/`replace`/`split` on text (`vu_memmem`, rt/runtime.c): the rarest-byte `memchr` stage
+  now hands over, once it has seen too many false candidates (`4 + offset/64`), to a new vector stage
+  (`vu_memmem3`) that tests the first byte, the rarest byte and the last byte of the needle 16 or 32
+  places at a time (new `vu_b16_none`), checks the few survivors with `vu_mem_eq` (two overlapping 8- or
+  4-byte loads a side for needles of 4-16 bytes, else `memcmp`), and falls back to libc `memmem` only
+  when that also misses too often. Needles over 32 bytes go straight to it. Candidates of the first
+  stage are compared the same way.
+- `s.count(c)` of one byte (`vu_count_byte`): counted in byte lanes, summed every 255 blocks (new
+  `vu_b16_sum`; SSE2 `psadbw`, NEON `vaddlvq_u8`, a portable fallback).
+- `"lit" + CONST + "lit"` where every part is literal text or a text const is folded into one literal
+  at compile time (`str_op`, c3_expr.vu) instead of being built on every evaluation (vjq built
+  `" " + NATIVES + " "` per lookup).
+- Pure calls with constant arguments computed once (`once_prepare`/`once_call`, c3b_calls.vu): in an
+  optimized build, a call to a plain function that the purity analysis passes (or whose only effect is
+  that it may stop the program), returns Str/Int/Float/Bool/Byte or a list of those, does real work (a
+  loop, a call, or a costly Str method), and gets only literals or text consts as arguments, keeps its
+  first result in a per-call-site static (claimed with a CAS, published with release/acquire, so tasks
+  are safe) and later evaluations copy it. A result over 1 MB (or a [Str] over 4096 items) isn't kept.
+  Not used in tried loops (their copy returns what it has when it fails) nor where the result is lent.
+  A call that panics stores nothing (the program stops as before). In vjq this caught
+  `bison.ints(TABLE)` per parse, `nat.lookup` with literal names and `names()`.
+
+**Measured** (M1 Max shared with another session; instructions retired, medians of 7 alternated runs,
+output md5 identical for every workload; base = origin/main 1b93b89b):
+
+| workload | before | after |
+|---|---|---|
+| vjq `--run-tests jq.test` | 1.809 G | 0.951 G (-47.4%) |
+| vjq `-c .` (31 MB) / `[..\|numbers]\|add` | 2.124 G / 2.690 G | 2.120 G / 2.688 G (-0.2% / -0.1%) |
+| vjq other filters on records.json (5) | | -0.1 to -0.3% |
+| vlint plain, --threads=1 / default | 2.107 G / 2.163 G | 2.103 G / 2.161 G (-0.2% / -0.1%) |
+| vlint --type-aware, 1 CPU / default | 4.448 G / 4.657 G | 4.446 G / 4.633 G (-0.1% / -0.5%) |
+| vgolint -j 1 (x/tools) | 9.865 G | 9.854 G (-0.1%) |
+| vuc check vuc.vu | 1.931 G | 1.933 G (+0.1%, spread 1-2%) |
+| examples/ (8) | | -0.2 to +0.5% (json +0.5% with a 3.2% spread: noise) |
+
+The vjq-tests gain step by step: memmem's vector stage -13.4%, folding constant text -10.8%, memmem
+tuning -3.8%, byte counting -10.8%, once-calls -19.6%, the two-load candidate compare -1.6%. Also same
+output on jq's man, onig, base64 and optional tests and vjq's cli_test.py (130/130).
+
+**vlint.** Nothing here moves it, and no generic hotspot was found: its counted instructions are
+dominated by kernel work (process spawns, temporary files, opens in its own glue), and its Vu code's
+self time is spread thin over many rules. Note that `/usr/bin/time -l` doesn't count child processes:
+the `--type-aware` workers (`vlint --vtsc-worker`) are not in the vlint numbers above.
+
+**Tried and not kept** (microbenchmarks): unrolling the vector stage to 64 bytes (slower), choosing the
+three filter positions by byte rank (slower), going straight to the vector stage without `memchr` first
+(slower on needles with a rare byte).
+
+**Attack rounds.**
+1. 3500-3501: find (with a start), count and replace through every memmem stage (a table where the
+   rarest byte is on every entry, runs of one letter with another last byte, needles of 2-70 bytes at
+   the start, middle and last 31 places, starts negative and past the end); folded constants changed
+   afterwards, used as needles, holding braces, quotes, backslashes, newlines and UTF-8, shadowed by a
+   local, mixed with a variable and an interpolation, empty. Found nothing.
+2. 3502-3503: once-calls whose copies are changed (pushed, assigned, appended) without reaching the
+   next call's value, every kept type, a lent slice of a const argument, values over the size limits, a
+   function that prints (not pure: runs every time), calls from eight tasks at once (TSan: no reports),
+   a recursive caller, and a call that panics on a later constant after earlier ones were kept (same
+   panic, same message). Found nothing in the tests; review found two gaps: a
+   once-call inside a tried loop could keep the partial result that loop's copy returns on failure,
+   and a lent result (`__v`/`__vl` copies) would have been handed out as owned. Both now skip the cache.
+3. The full targeted suite: 1725 passed, 0 failed (before the round-2 guard; 3500-3503 and the
+   once-call tests rerun after it).
+
+**Risks.** Once-calls trust the purity analysis: a function it wrongly calls pure would now run once.
+Kept values live until the process exits (at most about 1 MB each, one per call site). Checked on
+macOS arm64 only; the SSE2 and portable paths of `vu_b16_none`/`vu_b16_sum` were not run.
+## Faster: small Str wrappers lend; where vtsc's time goes (branch vu-tsc11)
+
+**Small wrappers lend.** A function that returns a parameter's string or a field reached through it
+(fn_f__v) now also lends when it is a short wrapper whose returns are either a literal or another
+lending function's call. vtsc's `nm(c, id)` is the shape: `if id < 0: return ""`, then
+`return name_text(c, id)`. This is commit 346370a5's wrapper lending, left out of vu-share10, with a
+size limit added (40 nodes, `VR_WRAP_NODES` in c5_build.vu). A lending copy is a second copy of the
+function. Without the limit, the compiler's own C grew 8% for 0.15% on vgolint. With it, the C grows
+0.75% (vuc_seed.c is 313,589 → 315,928 lines).
+
+Measured against main 1b93b89b on a plain `--release` build (instructions retired, Apple M1 Max,
+medians of 5 alternated runs, outputs identical every run):
+
+| program | before | after |
+|---|---|---|
+| vlint --type-aware (13 type-aware rules, 600 generated modules, caches off) | 5.290 G | 5.216 G (-1.39%) |
+| vtsc -p on the same 600 modules | 3.832 G | 3.797 G (-0.92%) |
+| vtsc, other workloads (generated, a narrowing test, two large vtests) | | -0.01% to -0.39% |
+| vlint (plain), vgolint -j 1, vjq, vjq on a big file, the compiler checking itself | | -0.04% to +0.10% |
+| examples/ | | within ±0.08% |
+
+**Tried and dropped.** Turning carving (VU_CARVE slabs) on for vtsc means taking the `malloc.h`
+includes out of its glue. It measured +0.13% on the 600 modules, +1.08% on the generated workload,
+and -1.35% / -2.55% on the small ones, so it was dropped. Also set aside:
+- Growable lists seeded on the stack: about 0.6% by estimate. It is complex, and tasks run on their
+  own mmap'd stacks, which makes it risky to check at run time whether a pointer is on the stack.
+- Stack buffers for temporary interpolated Str arguments: about 0.3%.
+
+**Where vtsc's own time goes** (xctrace Time Profiler and coverage counts on the 600 modules). These
+costs are vtsc's algorithms, not the compiler's, and ts/ was not changed:
+- Every process spends about 215 M instructions loading the lib .d.ts files: about 123 M reading and
+  parsing them, and 9 M in link_parents. A trivial file costs 213 M in all.
+- `new_mapper` builds a key list on each call and then does `ik_get` followed by `ik_put`: two hashes
+  and two walks, about 200 K calls.
+- `cl_ints` copies C-table rows into new lists: 951 K list allocations per run. That is out of about
+  3.86 M list buffers per run, most of them lists that get returned.
+- The SharedMap lookups in `instantiate1` are memory-bound, at about 130 ns per get.
+- `narrowed` builds `"=" + p` marks and Str keys: 198 K marks lists and 131 K concatenations. It
+  also uses "{s}" Int-to-Str keys in Str-keyed maps.
+- `nm_set`'s 256-entry pages and the growth of `parse.n` nodes cost page faults.
+- Shares of the profile: vtsc's own code 60%, maps 10%, allocation about 4%.
+
+Attack rounds:
+1. 3353 and 3354 (restored from 346370a5). 3600: wrappers through a Shared value as vtsc's `nm` does.
+   Results are compared, kept in lets, passed on and concatenated while the names list grows, is
+   replaced, and the Shared value is re-made. A wrapper over the size limit gives the same strings
+   and gets no lending copy. Found nothing; my own mistake was writing `Shared(t)` for `share(t)`.
+2. 3601: wrappers that lend a parameter's string, called with temporaries (a concatenation, an
+   interpolation, a call's result) and kept in lets after the variable is replaced. Also mutual
+   recursion, a wrapper in a loop condition, and a list element changed afterward. The C uses the
+   lending copies of all four functions. Found nothing; my own mistake was `print(..., end:)`, which
+   Vu doesn't have.
+Every expected value was computed in Python, and try.sh was clean (ASan/UBSan/LSan, C audit).
+run_quick over the lending, view and borrowing tests passed (103). The whole targeted suite
+(tests/run_targeted.sh): 1,725 passed, 0 failed. The gate wasn't run on this branch.

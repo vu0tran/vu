@@ -1,0 +1,96 @@
+# attack: pure functions called with constant arguments are computed once and copied: the copies changed (pushed, assigned, appended) without reaching the next call's value, results of every kept type, a lent slice of a const argument, text joined from consts as the argument, values over the size limits (a 200,000-Int list, 5,000 Strs), a function that prints (not pure: runs every time), calls from eight tasks at once, and a call in a recursive function (checked in Python)
+# expect: output n6;n6;45155520 abcd1 95200
+const TABLE = "3,1,4,1,5,9,2,6,5,3,5"
+const WORDS = "alpha beta gamma delta"
+
+fn ints(s: Str) -> [Int]:
+  var r: [Int] = []
+  for p in s.split(","): r.push(int(p) else -1)
+  return r
+
+fn words(s: Str) -> [Str]:
+  var r: [Str] = []
+  for w in s.split(" "): r.push(w + "!")
+  return r
+
+fn total(s: Str) -> Int:
+  var t = 0
+  for x in ints(s): t += x
+  return t
+
+fn mean(s: Str) -> Float:
+  let xs = ints(s)
+  return float(total(s)) / float(xs.len)
+
+fn has9(s: Str) -> Bool:
+  for x in ints(s):
+    if x == 9: return true
+  return false
+
+fn first_byte(s: Str) -> Byte:
+  for i in 0..s.len:
+    if s[i] != ' ': return s[i]
+  return 0
+
+fn mid(s: Str, a: Int, b: Int) -> Str:
+  var k = a
+  while k < 0: k += 1
+  return s[k..b]
+
+fn big(n: Int) -> [Int]:
+  var r: [Int] = []
+  for i in 0..n: r.push(i * 3 % 7)
+  return r
+
+fn many(n: Int) -> [Str]:
+  var r: [Str] = []
+  for i in 0..n: r.push("w{i % 13}")
+  return r
+
+fn noisy(n: Int) -> Int:
+  var t = 0
+  for i in 0..n: t += i
+  write("n{t};")
+  return t
+
+fn depth(n: Int) -> Int:
+  if n == 0: return total(TABLE)
+  return depth(n - 1) + ints("1,2").len
+
+fn work(id: Int, own out: Chan[Int]):
+  var t = 0
+  for r in 0..200:
+    t += total(TABLE) + ints(TABLE + ",7").len + id
+  out.send(t)
+
+fn main():
+  var acc = 0
+  var txt = ""
+  for r in 0..50:
+    var a = ints(TABLE)
+    a.push(r)
+    a[0] = a[0] + r
+    acc = (acc * 31 + a.len + a[0] + a[a.len - 1]) % 1000000007
+    var w = words(WORDS)
+    w[1] = w[1] + "{r}"
+    w.push("x")
+    acc = (acc * 31 + w[1].len + w.len) % 1000000007
+    var m = mid("abcdef" + TABLE, -2, 4)
+    m += "{r % 3}"
+    txt = m
+    acc = (acc * 31 + total(TABLE) + int(mean(TABLE) * 1000.0)) % 1000000007
+    if has9(TABLE): acc += 1
+    acc = (acc + int(first_byte("  q"))) % 1000000007
+    var b = big(200000)
+    b[r] = -1
+    acc = (acc * 31 + b.len + b[r] + b[r + 1] + b[199999]) % 1000000007
+    var s = many(5000)
+    s[0] = "z"
+    acc = (acc * 31 + s.len + s[0].len + s[4999].len) % 1000000007
+  acc = (acc + noisy(4) + noisy(4)) % 1000000007
+  acc = (acc + depth(5)) % 1000000007
+  let ch: Chan[Int] = chan(8)
+  for id in 0..8: spawn work(id, ch)
+  var sum = 0
+  for i in 0..8: sum += ch.recv() else 0
+  print("{acc} {txt} {sum}")

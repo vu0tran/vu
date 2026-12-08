@@ -2779,15 +2779,15 @@ fn parpipe_wrap(var p: Parser, own node: Node) -> Node:
   let isr = node.k == "range"
   if isr and (node.flag or node.flag2 or not (pm_simple(node.kids[0]) and pm_simple(node.kids[1]))): return node
   if not isr and (node.flag or node.name2 != "" or not pm_chain(node.kids[0])): return node
-  let body = copy_node(node.kids[node.kids.len - 1])
-  if pp_exits(body): return node
+  let bi = node.kids.len - 1   # (the body, read where it is: most loops are refused before it would be copied)
+  if pp_exits(node.kids[bi]): return node
   var bad: {Str: Bool} = {}
-  unord_decls(body, &bad)
-  pp_written(body, &bad)
+  unord_decls(node.kids[bi], &bad)
+  pp_written(node.kids[bi], &bad)
   if node.name in bad: return node
-  let eid = pp_pick(body, node.name, bad)
+  let eid = pp_pick(node.kids[bi], node.name, bad)
   if eid == 0: return node
-  let e = pp_find(body, eid)
+  let e = pp_find(node.kids[bi], eid)
   let line = node.line
   let id = p.nid + 1
   let lo = "parpipe__LO{id}"
@@ -2885,7 +2885,7 @@ fn parpipe_wrap(var p: Parser, own node: Node) -> Node:
   pr_ids(&p, &ix)
   # (each result moved out of V by the one pass it's for, and V's buffer then freed without them)
   let rep = pm_call("parpipe__take", [an(v, line), ix], line)
-  var nb = pp_copy(&p, body, eid, rep)
+  var nb = pp_copy(&p, node.kids[bi], eid, rep)
   if not isr:
     var ks = [aasg("+=", an(kk, line), ai(1, line), line)]
     pr_ids(&p, &ks[0])

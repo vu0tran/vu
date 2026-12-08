@@ -482,6 +482,7 @@ fn ffi_reach(var g: G, outside: [Str], nlam: Int):
     if k in g.lam_sigs:
       let nm = c_fn_name(g.lam_sigs[k])
       if nm != "": ids[nm] = nf + k
+  let pats = ref_pats(ids)
   let n = nf + nlam + 1
   var edges: [[Int]] = []
   var reached: [Bool] = []
@@ -494,11 +495,11 @@ fn ffi_reach(var g: G, outside: [Str], nlam: Int):
   for i in 0..n:
     var refs: [Int] = []
     if i < nf:
-      c_refs(g.bodies[i], ids, &refs, &vals)
-      if par_roots(g.bodies[i], ids, &roots): has_par = true
+      c_refs(g.bodies[i], ids, pats, &refs, &vals)
+      if par_roots(g.bodies[i], ids, pats, &roots): has_par = true
     elif i - nf in g.lam_bodies:
-      c_refs(g.lam_bodies[i - nf], ids, &refs, &vals)
-      if par_roots(g.lam_bodies[i - nf], ids, &roots): has_par = true
+      c_refs(g.lam_bodies[i - nf], ids, pats, &refs, &vals)
+      if par_roots(g.lam_bodies[i - nf], ids, pats, &roots): has_par = true
     edges[i] = refs
   if has_par:
     for v in vals: roots.push(v)
@@ -506,7 +507,7 @@ fn ffi_reach(var g: G, outside: [Str], nlam: Int):
       if "{{" in o and not o.startswith("static int vu_main(void)") and not o.startswith("static void vu_se_"):
         var refs: [Int] = []
         var vs: [Int] = []
-        c_refs(o, ids, &refs, &vs)
+        c_refs(o, ids, pats, &refs, &vs)
         for r in refs: roots.push(r)
   var todo = roots
   while todo.len > 0:
@@ -522,7 +523,7 @@ fn ffi_reach(var g: G, outside: [Str], nlam: Int):
 
 # The functions a function's par loops' bodies name (the block after each "#pragma omp parallel"), and
 # whether it has one.
-fn par_roots(text: Str, ids: {Str: Int}, var roots: [Int]) -> Bool:
+fn par_roots(text: Str, ids: {Str: Int}, pats: [Str], var roots: [Int]) -> Bool:
   var at = text.find("#pragma omp parallel", 0)
   if at < 0: return false
   while at >= 0:
@@ -530,7 +531,7 @@ fn par_roots(text: Str, ids: {Str: Int}, var roots: [Int]) -> Bool:
     if a < 0: break
     let e = c_block_end(text, a)
     var vs: [Int] = []
-    c_refs(text[a..e], ids, &roots, &vs)
+    c_refs(text[a..e], ids, pats, &roots, &vs)
     at = text.find("#pragma omp parallel", e)
   return true
 
@@ -555,6 +556,16 @@ fn c_block_end(text: Str, a: Int) -> Int:
   return text.len
 
 # The C name a definition's signature declares (fn_x, vu_lam3), or "".
+# The prefixes of c_refs's names that some name in ids starts with, in c_refs's order
+fn ref_pats(ids: {Str: Int}) -> [Str]:
+  var r: [Str] = []
+  for pat in ["fn_", "fnb_", "vu_lam"]:
+    for nm, _ in ids:
+      if nm.startswith(pat):
+        r.push(pat)
+        break
+  return r
+
 fn c_fn_name(sig: Str) -> Str:
   let p = sig.find("(", 0)
   if p <= 0: return ""
@@ -564,8 +575,10 @@ fn c_fn_name(sig: Str) -> Str:
 
 # The program's functions a piece of C names (refs), and those of them it names other than to call
 # them (vals: used as values).
-fn c_refs(text: Str, ids: {Str: Int}, var refs: [Int], var vals: [Int]):
-  for pat in ["fn_", "fnb_", "vu_lam"]:
+# (pats: the prefixes among "fn_", "fnb_" and "vu_lam" that some name in ids has, ref_pats; a scan for
+# one no name has finds nothing)
+fn c_refs(text: Str, ids: {Str: Int}, pats: [Str], var refs: [Int], var vals: [Int]):
+  for pat in pats:
     var i = text.find(pat, 0)
     while i >= 0:
       var j = i + pat.len
@@ -659,6 +672,50 @@ fn vr_prepare(var g: G, items: [Node]):
     for pa in g.fns[it.name].params:
       if not pa.is_own: ps[pa.name] = true
     if ps.len > 0 and vr_returns(it.kids[1], ps): g.vr_ok[it.name] = true
+  # (wrappers: a return of another lending function's call whose arguments that aren't plain values are
+  # parts of this one's parameters, return sc.callee_name(&g, fs, &c, call); grows to a fixed point)
+  var changed = true
+  while changed:
+    changed = false
+    for it in items:
+      if it.k != "fn" or it.op == "extern" or it.op == "sig" or it.kids.len < 2 or it.name == "main": continue
+      if it.name in g.vr_ok or not (it.name in g.fns) or it.name in g.gfn_nodes or g.fns[it.name].fails or g.fns[it.name].ret != "Str": continue
+      var ps: {Str: Bool} = {}
+      for pa in g.fns[it.name].params:
+        if not pa.is_own: ps[pa.name] = true
+      # (small functions only: a lending copy is a second copy of the function, and the wrappers that
+      # pay are short, like nm(c, id): `if id < 0: return ""` then `return name_text(c, id)`; big
+      # ones grew the compiler's own C by 8% for 0.15% on vgolint)
+      if ps.len > 0 and node_count(it.kids[1], 0) <= VR_WRAP_NODES and vr_wraps(g, it.kids[1], ps, it):
+        g.vr_ok[it.name] = true
+        changed = true
+
+const VR_WRAP_NODES = 40
+
+fn vr_wraps(g: G, e: Node, ps: {Str: Bool}, f: Node) -> Bool:
+  if e.k == "lambda" or e.k == "fnstmt": return false
+  if e.k == "return" and e.kids.len == 1 and vr_wrap_ok(g, e.kids[0], ps, f): return true
+  for c in e.kids:
+    if vr_wraps(g, c, ps, f): return true
+  return false
+
+# Whether x is a call of a function with a lending copy (vr_ok) whose every argument that isn't a plain
+# value is a parameter of ps or a part of one (or & of one), so the string it may lend is inside them.
+# f: the function being prepared (blank while generating: then lookup says whether a local hides it)
+fn vr_wrap_ok(g: G, x: Node, ps: {Str: Bool}, f: Node) -> Bool:
+  if x.k != "call" or x.kids.len == 0 or x.kids[0].k != "name" or not (x.kids[0].name in g.vr_ok): return false
+  let cn = x.kids[0].name
+  if x.kids.len - 1 != g.fns[cn].params.len: return false
+  if f.kids.len > 0 and names_local(f, cn): return false
+  if f.kids.len == 0 and lookup(g, cn) >= 0: return false
+  for j in 1..x.kids.len:
+    let a = x.kids[j]
+    if a.k != "arg" or a.name != "" or a.kids.len != 1: return false
+    if is_scalar(g.fns[cn].params[j - 1].ty): continue
+    if a.kids[0].k == "ref":
+      if a.kids[0].kids.len == 0 or not vr_syn_place(a.kids[0].kids[0]) or not (root_name_node(a.kids[0].kids[0]) in ps): return false
+    elif not vr_syn_place(a.kids[0]) or not (root_name_node(a.kids[0]) in ps): return false
+  return true
 
 fn vr_returns(e: Node, ps: {Str: Bool}) -> Bool:
   if e.k == "lambda" or e.k == "fnstmt": return false
@@ -873,6 +930,44 @@ fn wp_prepare(var g: G, items: [Node]):
         g.wp[it.name + "#{j}"] = []
         any = true
     if any: fis.push(ii)
+  # (each function walked once: the paths its body writes itself, and its calls that pass one of
+  # its parameters on to another such function, whose paths the rounds below add as they grow)
+  var pms: [{Str: Int}] = []
+  var sts: [[[Str]]] = []   # each function's own paths for each parameter, cut (wp_cut)
+  var dyns: [[WpCall]] = []
+  for ii in fis:
+    let it = items[ii]
+    var pm: {Str: Int} = {}
+    for j in 0..g.fns[it.name].params.len:
+      let pa = g.fns[it.name].params[j]
+      if pa.is_var and not is_scalar(pa.ty): pm[pa.name] = j
+    var st: {Str: Bool} = {}
+    var dy: [WpCall] = []
+    wp_walk(g, it.kids[1], pm, &st, &dy)
+    var per: [[Str]] = []
+    for j in 0..g.fns[it.name].params.len:
+      let pre = "{j}|"
+      var ps: [Str] = []
+      for k, _ in st:
+        if k.startswith(pre): ps.push(wp_cut(k[pre.len..k.len], 6))
+      per.push(ps)
+    # (the same call written many times reads the same paths: one is enough)
+    var seen: {Str: Bool} = {}
+    var dy1: [WpCall] = []
+    for d in dy:
+      let key = "{d.j}|{d.cut}|" + d.p + "|" + d.k
+      if key in seen: continue
+      seen[key] = true
+      dy1.push(WpCall(d.k + "", d.j, d.p + "", d.cut))
+    pms.push(pm)
+    sts.push(per)
+    dyns.push(dy1)
+  # (a function is worked out again only when a path list its calls read changed since it last was:
+  # the same lists as walking every function each round, in the same rounds)
+  var stamp = 0
+  var kst: {Str: Int} = {}
+  var fst: [Int] = []
+  for fi in 0..fis.len: fst.push(-1)
   var rounds = 0
   var changed = true
   while changed:
@@ -881,19 +976,27 @@ fn wp_prepare(var g: G, items: [Node]):
     if rounds > 40:
       g.wp = {}
       return
-    for ii in fis:
-      let it = items[ii]
-      var pm: {Str: Int} = {}
-      for j in 0..g.fns[it.name].params.len:
-        let pa = g.fns[it.name].params[j]
-        if pa.is_var and not is_scalar(pa.ty): pm[pa.name] = j
-      var out: {Str: Bool} = {}
-      wp_walk(g, it.kids[1], pm, &out)
-      for nm, j in pm:
+    for fi in 0..fis.len:
+      if fst[fi] >= 0:
+        var stale = false
+        for d in dyns[fi]:
+          if kst.get(d.k, -1) >= fst[fi]: stale = true
+        if not stale: continue
+      fst[fi] = stamp
+      stamp += 1
+      let it = items[fis[fi]]
+      for nm, j in pms[fi]:
+        var ps = copy_strs(sts[fi][j])
+        for d in dyns[fi]:
+          if d.j != j or g.wp[d.k].len == 0: continue
+          if d.cut: ps.push(wp_cut(d.p, 6))
+          else:
+            for w in g.wp[d.k]: ps.push(wp_cut(d.p + w, 6))
         let k = it.name + "#{j}"
-        let now = wp_norm(out, j)
+        let now = wp_norm(ps)
         if not same_strs(now, g.wp[k]):
           g.wp[k] = now
+          kst[k] = stamp
           changed = true
 
 # Functions of Bytes that only test them (fn is_letter(c: Byte) -> Bool: return c >= 'a' and ...): the
@@ -931,23 +1034,20 @@ fn same_strs(a: [Str], b: [Str]) -> Bool:
     if a[i] != b[i]: return false
   return true
 
-# The paths out holds for parameter j ("j|path"), each cut to 6 parts, none under another, sorted; [""]
-# for all of it (also past 256 paths)
-fn wp_norm(out: {Str: Bool}, j: Int) -> [Str]:
-  let pre = "{j}|"
-  var ps: [Str] = []
-  for k, _ in out:
-    if k.startswith(pre):
-      let p = wp_cut(k[pre.len..k.len], 6)
-      if p == "": return [""]
-      ps.push(p)
+# A parameter's write paths (cut to 6 parts) as kept: none under another, sorted; [""] for all of it
+# (also past 256 paths)
+fn wp_norm(own ps: [Str]) -> [Str]:
+  for p in ps:
+    if p == "": return [""]
   ps.sort()
+  # (sorted, the paths under q come right after it: p is under a path kept only if it's under the
+  # last one kept)
   var r: [Str] = []
   for p in ps:
-    var under = false
-    for q in r:
-      if (p + ".").startswith(q + "."): under = true
-    if not under: r.push(p)
+    if r.len > 0:
+      let q = r[r.len - 1]
+      if p.startswith(q) and (p.len == q.len or p[q.len] == '.'): continue
+    r.push(p)
   if r.len > 256: return [""]
   return r
 
@@ -964,20 +1064,29 @@ fn wp_cut(p: Str, n: Int) -> Str:
 # it stops at anything else (and at a Shared value's .value or .unique, two names for one value)
 fn syn_path(e: Node) -> Str:
   var chain: [Str] = []
-  var x = copy_node(e)
-  while x.k == "field" or x.k == "index" or x.k == "slice":
-    if x.kids.len == 0: return ""
-    if x.k == "field": chain.push(".f_" + x.name)
-    else: chain.push(".[]")
-    var y = copy_node(x.kids[0])
-    swap(&x, &y)
+  if not syn_chain(e, &chain): return ""
   var r = ""
-  var i = chain.len - 1
-  while i >= 0:
-    if chain[i] == ".f_value" or chain[i] == ".f_unique": return r
-    r += chain[i]
-    i -= 1
+  for c in chain:
+    if c == ".f_value" or c == ".f_unique": return r
+    r += c
   return r
+
+# syn_path's parts, from the variable out (false: a field or index with nothing under it)
+fn syn_chain(e: Node, var chain: [Str]) -> Bool:
+  if e.k == "field" or e.k == "index" or e.k == "slice":
+    if e.kids.len == 0: return false
+    if not syn_chain(e.kids[0], &chain): return false
+    if e.k == "field": chain.push(".f_" + e.name)
+    else: chain.push(".[]")
+  return true
+
+# A call in a function's body that passes &P (P at path p under its parameter j) to a function with
+# write paths k: each path w of k is written at p + w (p alone when the path was cut short: cut)
+type WpCall:
+  k: Str
+  j: Int
+  p: Str
+  cut: Bool
 
 fn wp_add(e: Node, sub: Str, pm: {Str: Int}, var out: {Str: Bool}):
   let rn = root_name_node(e)
@@ -994,7 +1103,7 @@ fn syn_path_full(e: Node) -> Str:
     return syn_path_full(e.kids[0]) + ".[]"
   return ""
 
-fn wp_walk(g: G, e: Node, pm: {Str: Int}, var out: {Str: Bool}):
+fn wp_walk(g: G, e: Node, pm: {Str: Int}, var out: {Str: Bool}, var dyn: [WpCall]):
   if e.k == "lambda" or e.k == "fnstmt": return
   if e.k == "assign" and e.kids.len > 0: wp_add(e.kids[0], "", pm, &out)
   if e.k == "ref" and e.kids.len > 0: wp_add(e.kids[0], "", pm, &out)
@@ -1013,13 +1122,17 @@ fn wp_walk(g: G, e: Node, pm: {Str: Int}, var out: {Str: Bool}):
         if a.kids.len > 0 and a.kids[0].k == "ref" and a.kids[0].kids.len > 0:
           let k = callee.name + "#{j - 1}"
           if k in g.wp:
-            for w in g.wp[k]: wp_add(a.kids[0].kids[0], w, pm, &out)
+            let x = a.kids[0].kids[0]
+            let rn = root_name_node(x)
+            if rn != "" and rn in pm:
+              let p = syn_path(x)
+              dyn.push(WpCall(k, pm[rn], p + "", p != syn_path_full(x)))
           else: wp_add(a.kids[0].kids[0], "", pm, &out)
           # (its index expressions, which can't change anything, aren't walked)
           continue
-        wp_walk(g, a, pm, &out)
+        wp_walk(g, a, pm, &out, &dyn)
       return
-  for k in e.kids: wp_walk(g, k, pm, &out)
+  for k in e.kids: wp_walk(g, k, pm, &out, &dyn)
 
 # fn_<name>__vf: name generated as a tried copy (see "loop versioning" in c4_stmt.vu), with the flag as
 # its last parameter. If its C would call anything else, the copy only records a failure.
@@ -2394,6 +2507,7 @@ fn build(var g: G, items: [Node]) -> Str:
   if not g.lean:
     vf_prepare(&g, items)
     chase_prepare(&g, items)
+    once_prepare(&g, items)
     rl_prepare(&g, items)
     lix_prepare(&g, items)
     ph_prepare(&g, items)
@@ -4205,9 +4319,39 @@ fn memo_c_base(g: G, cname: Str) -> Str:
 
 # What in a function's C the AST-level purity can't see, or that has effects a cache would skip.
 fn memo_c_effect(body: Str) -> Bool:
-  for w in ["vu_print", "vu_out(", "vu_write(", "vu_eprint(", "vu_os_", "vu_fs_", "vu_net_", "vu_chan_", "vu_task_", "vu_rand", "vu_sh_", "vu_memo_", "VU_SHUNIQ", "vu_smap", "VU_FFI_CK", "vu_call_", "vu_th_", "vu_lam", "fn_vu_par", "#pragma omp", "vu_par_", "vu_random", "vu_arg", "->vt)", "&vt_"]:
+  for w in ["VU_SHUNIQ", "VU_FFI_CK", "#pragma omp", "->vt)", "&vt_"]:
     if body.find(w, 0) >= 0: return true
+  # (the others start with vu_: one pass over its places, each told apart by what follows: vu_print,
+  # vu_out(, vu_write(, vu_eprint(, vu_os_, vu_fs_, vu_net_, vu_chan_, vu_task_, vu_rand (and
+  # vu_random), vu_sh_, vu_memo_, vu_smap, vu_call_, vu_th_, vu_lam, vu_par_ (fn_vu_par holds vu_par),
+  # vu_arg)
+  var i = body.find("vu_", 0)
+  while i >= 0:
+    let j = i + 3
+    if j < body.len:
+      let c = body[j]
+      if c == 'p' and (has_at(body, j, "print") or has_at(body, j, "par_") or has_at(body, i - 3, "fn_vu_par")): return true
+      if c == 'o' and (has_at(body, j, "out(") or has_at(body, j, "os_")): return true
+      if c == 'w' and has_at(body, j, "write("): return true
+      if c == 'e' and has_at(body, j, "eprint("): return true
+      if c == 'f' and has_at(body, j, "fs_"): return true
+      if c == 'n' and has_at(body, j, "net_"): return true
+      if c == 'c' and (has_at(body, j, "chan_") or has_at(body, j, "call_")): return true
+      if c == 't' and (has_at(body, j, "task_") or has_at(body, j, "th_")): return true
+      if c == 'r' and has_at(body, j, "rand"): return true
+      if c == 's' and (has_at(body, j, "sh_") or has_at(body, j, "smap")): return true
+      if c == 'm' and has_at(body, j, "memo_"): return true
+      if c == 'l' and has_at(body, j, "lam"): return true
+      if c == 'a' and has_at(body, j, "arg"): return true
+    i = body.find("vu_", j)
   return false
+
+# Whether s holds p at byte i
+fn has_at(s: Str, i: Int, p: Str) -> Bool:
+  if i < 0 or i + p.len > s.len: return false
+  for k in 0..p.len:
+    if s[i + k] != p[k]: return false
+  return true
 
 # Why each of the program's plain functions can't be cached ("" when it can): it must be pure by
 # pure_why (or pure but may abort: a panic never returns, so nothing is kept), take only plain values,
@@ -4222,6 +4366,7 @@ fn memo_why(g: G, items: [Node]) -> {Str: Str}:
   for i in 0..g.sigs.len:
     let nm = c_fn_name(g.sigs[i])
     if nm != "": ids[nm] = i
+  let pats = ref_pats(ids)
   var bad: [Bool] = []
   var refs: [[Int]] = []
   for i in 0..g.sigs.len:
@@ -4233,7 +4378,7 @@ fn memo_why(g: G, items: [Node]) -> {Str: Str}:
     if not b: b = memo_c_effect(g.bodies[i])
     var rs: [Int] = []
     var vs: [Int] = []
-    c_refs(g.bodies[i], ids, &rs, &vs)
+    c_refs(g.bodies[i], ids, pats, &rs, &vs)
     if vs.len > 0: b = true   # (a function used as a value)
     bad.push(b)
     refs.push(rs)
@@ -5517,7 +5662,7 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   fs.write(pdir + "/head.h", head) else 0
   var objs: [Str] = []
   var jobs = 0
-  var job_size: [Int] = []   # (each job's C, in bytes, by job number: the biggest start first)
+  var job_size: [Int] = []   # (each job's C, in lines, by job number: the biggest start first)
   # (the header and options, hashed once; with a glue header, which every part includes, its text)
   var hglue = ""
   if head.find(".h\"\n", 0) >= 0: hglue = glue
@@ -5561,7 +5706,13 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
     if i > 0 and pch != "": cmd += "-DVU_PART -include-pch " + shq(pch) + " "
     cmd += "-c " + shq(c) + " -o " + shq(tmp) + " && mv " + shq(tmp) + " " + shq(obj)
     fs.write(pdir + "/job{i}.sh", cmd + "\n") else 0
-    job_size.push(src.len * 1000000 + i)
+    # (a part's lines foretell its time better than its bytes: 0.86-0.87 against 0.64-0.81 correlated
+    # over the compiler's and vgolint's parts, whose long string literals made bytes overstate some;
+    # part 0 parses the whole header and compiles the runtime's VU_ONCE functions, about a part of a
+    # sixth of the header's lines)
+    var weight = src.count("\n")
+    if i == 0: weight += head.count("\n") / 6
+    job_size.push(weight * 1000000 + i)
     jobs += 1
   var rc = 0
   if jobs > 0:
@@ -5628,7 +5779,110 @@ fn remove_dir(fs: Fs, d: Str):
 # The C compiler's run: one file, or the parts of a split build.
 fn run_cc(fs: Fs, os: Os, split: Bool, csrc: Str, path: Str, argl: [Str], cfile: Str, out: Str, work: Str) -> Int:
   if split: return split_build(fs, os, csrc, path, argl, cfile, out, work)
+  # (clang: the system headers every program includes, from a precompiled header kept in the cache)
+  let pch = sys_pch(fs, os, argl, cfile)
+  if pch != "":
+    var a2 = ["sh", "-c", "exec \"$@\" 2>\"$0\"", work + "/pch.err"]
+    for a in argl:
+      if a == cfile:
+        a2.push("-include-pch")
+        a2.push(pch + "")
+      a2.push(a + "")
+    let rc = os.run(a2) else 127
+    let said = fs.read(work + "/pch.err") else ""
+    fs.remove(work + "/pch.err") else 0
+    if rc == 0 or (said.find("precompiled", 0) < 0 and said.find(".pch", 0) < 0):
+      if said != "": eprint(said.rstrip())
+      return rc
+    # (a precompiled header clang won't take, as after the system's headers or clang itself changed:
+    # made again next time; this build goes without)
+    fs.remove(pch) else 0
   return os.run(argl) else 127
+
+# The system headers the runtime includes in every program (runtime.c's first lines, then the vector
+# header and sys/time.h), as a precompiled header for one-file builds with clang: parsing them was 0.07
+# of the 0.25 s of an optimized build of nbody, and 0.06 of 0.16 s at -O0 (vu run). The program's C
+# includes them again, which their include guards skip; the binary is the same. One for each set of
+# C compiler options, in ~/.cache/vu/pch (at most 8). VU_SYS_PCH=off goes without.
+const SYS_PCH_TEXT = """
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <math.h>
+#include <errno.h>
+#include <time.h>
+#ifndef __wasi__
+#include <setjmp.h>
+#endif
+#include <sys/random.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+#include <signal.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <sched.h>
+#ifndef __wasi__
+#include <sys/resource.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#endif
+#include <dirent.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#elif defined(__ARM_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#include <arm_neon.h>
+#endif
+#include <sys/time.h>
+"""
+
+fn sys_pch(fs: Fs, os: Os, argl: [Str], cfile: Str) -> Str:
+  if os.env("VU_SYS_PCH") == "off" or argl.len == 0: return ""
+  let cc0 = argl[0][find_last(argl[0], "/") + 1..argl[0].len]
+  let mac = fs.exists("/System/Library/CoreServices/SystemVersion.plist")
+  if cc0.find("clang", 0) < 0 and not (cc0 == "cc" and mac): return ""
+  var home = os.env("XDG_CACHE_HOME")
+  if home == "" and os.env("HOME") != "": home = os.env("HOME") + "/.cache"
+  if home == "": return ""
+  # (its options: the compile's, without the input, the output and the libraries)
+  var pc: [Str] = []
+  var k = 0
+  while k < argl.len:
+    let a = argl[k]
+    if a == "-o": k += 1
+    elif a != cfile and not a.startswith("-l") and not a.startswith("-L") and not a.startswith("-Wl,") and a != "-static" and a != "-shared" and a != "-dynamiclib": pc.push(a + "")
+    k += 1
+  let dir = home + "/vu/pch"
+  let base = dir + "/" + sha256(join(pc, "\n") + "\n" + SYS_PCH_TEXT).hex()[0..32]
+  let pch = base + ".pch"
+  if fs.exists(pch): return pch
+  fs.mkdir(home + "/vu") else 0
+  fs.mkdir(dir) else 0
+  # (the header stays next to it: clang checks the file a precompiled header was made from)
+  fs.write(base + ".h", SYS_PCH_TEXT) else return ""
+  let tag = random_bytes(6).hex()
+  for a in ["-x", "c-header", base + ".h", "-o", pch + "." + tag]: pc.push(a)
+  if (os.run(pc) else 1) != 0:
+    fs.remove(pch + "." + tag) else 0
+    return ""
+  fs.rename(pch + "." + tag, pch) else return ""
+  # (past 8, the others go: a new set of options is rare, and each is 5 MB)
+  let names = fs.list(dir) else []
+  var n_pch = 0
+  for n in names:
+    if n.endswith(".pch"): n_pch += 1
+  if n_pch > 8:
+    for n in names:
+      if (n.endswith(".pch") or n.endswith(".h")) and not pch.endswith("/" + n) and not (base + ".h").endswith("/" + n): fs.remove(dir + "/" + n) else 0
+  return pch
 
 # The run cache keeps the 64 programs used last, and drops a program whose source file is gone
 # (a program run from a temporary folder).
@@ -6192,13 +6446,31 @@ fn main(fs: Fs, os: Os):
       if rc0 == 0:
         fs.mkdir(rdir) else 0
         let tmpf = slot + "." + random_bytes(8).hex()
-        if (os.run(["cp", out + "", tmpf + ""]) else 1) == 0:
-          fs.rename(tmpf, slot) else 0
+        # (moved into the cache and run from there when it can be, not copied: macOS checks a new file
+        # the first time it runs, 0.15-0.25 s here, and a copy is a new file, checked again on the next
+        # run; the copy is for a cache on another volume)
+        # (-o names a binary to keep: that one stays where it is)
+        var runp = out + ""
+        var moved = false
+        var junk = ""
+        if out.startswith(work + "/"):
+          match fs.rename(out, tmpf):
+            ok: moved = true
+            err(e): moved = false
+        if moved or (os.run(["cp", out + "", tmpf + ""]) else 1) == 0:
+          match fs.rename(tmpf, slot):
+            ok:
+              if moved: runp = slot + ""
+            err(e):
+              if moved:
+                runp = tmpf + ""
+                junk = tmpf + ""
           fs.write(slot + ".key", want + "\n" + abs + "\n{os.time()}") else 0
           prune_run_cache(fs, rdir)
-        var ra = [out + ""]
+        var ra = [runp]
         for pa in prog_args: ra.push(pa)
         code = os.run(ra) else 127
+        if junk != "": fs.remove(junk) else 0
         clean_up(fs, work, temps)
         exit(code)
   if pgo_runs.len > 0:

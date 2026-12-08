@@ -1,0 +1,35 @@
+# attack: literals and text consts joined with + become one literal: the joined value changed afterwards (+=, pushed and popped, a list of them), used as find's needle, in a loop, consts holding braces, quotes, a backslash, a newline and UTF-8, a local hiding a const's name, a chain mixing a const with a variable and with an interpolation, an empty const (checked in Python)
+# expect: output 583362181 local3/ 52 [len/0:v has/1:v keys/0:v {lit} "q" back\slash é漢]v 2
+const TABLE = "len/0:v has/1:v keys/0:v {{lit}} \"q\" back\\slash é漢"
+const SEP = "/"
+const EMPTY = ""
+const NL = "a\nb"
+
+fn pick(name: Str) -> Int:
+  return (" " + TABLE).find(" " + name + SEP)
+
+fn shadow(n: Int) -> Str:
+  let TABLE = "local{n}"
+  return TABLE + SEP + EMPTY
+
+fn main():
+  var total = 0
+  var s = " " + TABLE
+  s += "!"
+  total += s.len * 7
+  var xs: [Str] = []
+  for i in 0..5:
+    var t = SEP + TABLE + SEP
+    t += "{i}"
+    xs.push(t)
+    xs.push(EMPTY + EMPTY)
+    xs.push(NL + SEP + NL)
+  let last = xs.pop()
+  total += last.len
+  for x in xs: total = (total * 31 + x.len) % 1000003
+  total = total * 10 + pick("has") + 2
+  total = total * 10 + pick("keys") + 2
+  total = total * 10 + pick("nope") + 2
+  let w = shadow(3)
+  let v = "v"
+  print("{total} {w} {(TABLE + v).len} {"[" + TABLE + "]{v}"} {(NL + NL).count("\n")}")

@@ -318,7 +318,9 @@ static void vu_mdnext_@@M@@(@@M@@ *m) {
     vu_mgrow_@@M@@(m);
 }
 /* A table of n buckets (a power of 2, at least 8) for the live entries, in their order */
-static void vu_mrehash_@@M@@(@@M@@ *m, int64_t n, bool unused) {
+VU_ONCE void vu_mrehash_@@M@@(@@M@@ *m, int64_t n, bool unused);
+#ifndef VU_PART
+VU_ONCE void vu_mrehash_@@M@@(@@M@@ *m, int64_t n, bool unused) {
     if (n > ((int64_t)1 << 31)) vu_oom();
     uint8_t *ctrl = (uint8_t *)vu_lalloc((size_t)n + 8);
     memset(ctrl, 0x80, (size_t)n + 8);
@@ -399,6 +401,7 @@ static void vu_mrehash_@@M@@(@@M@@ *m, int64_t n, bool unused) {
     m->grow = n - n / 8 - j;
     if (m->dmode == 0) vu_mdnext_@@M@@(m);
 }
+#endif
 /* Room for one more key: a bigger table (or the same size, without its removed buckets) */
 static void vu_mroom_@@M@@(@@M@@ *m, bool unused) {
     int64_t want = (m->live + 1) * 2, n = 8;
@@ -418,7 +421,9 @@ static void vu_mdfree_@@M@@(@@M@@ *m) {
 }
 /* Values only to dense, for good: an order list, which is the buckets in order (each has at most one
    entry, so the second bit words are the first); the buckets stay as they are */
-__attribute__((noinline)) static void vu_mvtoord_@@M@@(@@M@@ *m) {
+__attribute__((noinline)) VU_ONCE void vu_mvtoord_@@M@@(@@M@@ *m);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mvtoord_@@M@@(@@M@@ *m) {
     vu_mvsync_@@M@@(m);
     int64_t n = m->nidx, c = m->live > 4 ? m->live : 4;
     uint32_t *ord = (uint32_t *)vu_lalloc((size_t)c * sizeof(uint32_t));
@@ -430,10 +435,13 @@ __attribute__((noinline)) static void vu_mvtoord_@@M@@(@@M@@ *m) {
     m->dmode = 1;
     vu_mdset_@@M@@(m);
 }
+#endif
 /* Hashed to dense, for the keys in [dlo, dhi]: the order list keeps its buffer, without the removed
    entries; or values only, without it, when the keys increase along it and kv (the key about to be
    added) comes after them. */
-__attribute__((noinline)) static void vu_mtodense_@@M@@(@@M@@ *m, int64_t kv) {
+__attribute__((noinline)) VU_ONCE void vu_mtodense_@@M@@(@@M@@ *m, int64_t kv);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mtodense_@@M@@(@@M@@ *m, int64_t kv) {
     int64_t n = (int64_t)((uint64_t)m->dhi - (uint64_t)m->dlo) + 1;
     int64_t base = m->dlo;
     if (base >= 0 && base <= n / 4) { n += base; base = 0; }   /* (keys from near 0: from 0) */
@@ -493,9 +501,12 @@ __attribute__((noinline)) static void vu_mtodense_@@M@@(@@M@@ *m, int64_t kv) {
     m->dnext = INT64_MAX;
     vu_mdset_@@M@@(m);
 }
+#endif
 /* Dense to hashed, for good: a table for the live entries, in their order (the order list keeps its
    buffer). */
-__attribute__((noinline)) static void vu_mundense_@@M@@(@@M@@ *m) {
+__attribute__((noinline)) VU_ONCE void vu_mundense_@@M@@(@@M@@ *m);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mundense_@@M@@(@@M@@ *m) {
     if (m->dmode == 3) vu_mvtoord_@@M@@(m);
     int64_t want = (m->live + 1) * 2, n = 8;
     while (n < want) n *= 2;
@@ -528,8 +539,11 @@ __attribute__((noinline)) static void vu_mundense_@@M@@(@@M@@ *m) {
     m->nents = j;
     m->grow = n - n / 8 - j;
 }
+#endif
 /* Dense: idx, from the order list (each bucket has one entry in it so far) */
-__attribute__((noinline)) static void vu_mdidx_@@M@@(@@M@@ *m) {
+__attribute__((noinline)) VU_ONCE void vu_mdidx_@@M@@(@@M@@ *m);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mdidx_@@M@@(@@M@@ *m) {
     uint32_t *idx = (uint32_t *)vu_lalloc((size_t)m->nidx * sizeof(uint32_t));
     memset(idx, 0, (size_t)m->nidx * sizeof(uint32_t));
     for (int64_t ix = 0; ix < m->nents; ix++) {
@@ -538,9 +552,12 @@ __attribute__((noinline)) static void vu_mdidx_@@M@@(@@M@@ *m) {
     }
     m->idx = idx;
 }
+#endif
 /* Dense: room in the order list for one more entry: without its removed entries when they are at
    least half of it, else twice as long */
-__attribute__((noinline)) static void vu_mdord_@@M@@(@@M@@ *m) {
+__attribute__((noinline)) VU_ONCE void vu_mdord_@@M@@(@@M@@ *m);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mdord_@@M@@(@@M@@ *m) {
     if (m->live * 2 <= m->nents) {
         int64_t j = 0;
         for (int64_t ix = 0; ix < m->nents; ix++) {
@@ -557,11 +574,14 @@ __attribute__((noinline)) static void vu_mdord_@@M@@(@@M@@ *m) {
     m->ord = (uint32_t *)vu_lgrow(m->ord, (size_t)m->cap * sizeof(uint32_t), (size_t)c * sizeof(uint32_t), (size_t)m->nents * sizeof(uint32_t));
     m->cap = c;
 }
+#endif
 /* Dense: buckets for key kv, outside them, or false (and the map is hashed now) when that would make
    it too sparse. The range grows by half again, upward from dbase or downward to a dbase that keeps
    the buckets' bits in the same place within their words (a values-only map leaves that layout
    first: a key below dbase comes before the ones it holds). */
-__attribute__((noinline)) static bool vu_mdgrow_@@M@@(@@M@@ *m, int64_t kv) {
+__attribute__((noinline)) VU_ONCE bool vu_mdgrow_@@M@@(@@M@@ *m, int64_t kv);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE bool vu_mdgrow_@@M@@(@@M@@ *m, int64_t kv) {
     if (m->dmode == 3) vu_mvsync_@@M@@(m);
     int64_t lo = kv < m->dlo ? kv : m->dlo, hi = kv > m->dhi ? kv : m->dhi;
     uint64_t d = (uint64_t)hi - (uint64_t)lo, peak = (uint64_t)(m->dpeak > m->live + 1 ? m->dpeak : m->live + 1);
@@ -613,6 +633,7 @@ __attribute__((noinline)) static bool vu_mdgrow_@@M@@(@@M@@ *m, int64_t kv) {
     vu_mdset_@@M@@(m);
     return true;
 }
+#endif
 /* Values only: whether no bucket after o holds a key (so a key in o keeps the order); a run of more
    than 1024 buckets isn't read, and counts as holding one */
 static bool vu_mvafter_@@M@@(const @@M@@ *m, uint64_t o) {
@@ -629,7 +650,9 @@ static bool vu_mvafter_@@M@@(const @@M@@ *m, uint64_t o) {
 }
 /* Dense (either layout): a new entry for k (not in the map); returns its bucket, or -1 if the map is
    hashed now. A values-only map stays so if k comes after its keys. */
-__attribute__((noinline)) static int64_t vu_mdadd_@@M@@(@@M@@ *m, @@KC@@ *k) {
+__attribute__((noinline)) VU_ONCE int64_t vu_mdadd_@@M@@(@@M@@ *m, @@KC@@ *k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_mdadd_@@M@@(@@M@@ *m, @@KC@@ *k) {
     int64_t kv = (int64_t)*k;
     uint64_t o = (uint64_t)kv - (uint64_t)m->dbase;
     if (o >= (uint64_t)m->nidx) {
@@ -667,9 +690,12 @@ __attribute__((noinline)) static int64_t vu_mdadd_@@M@@(@@M@@ *m, @@KC@@ *k) {
     if (kv > m->dhi) m->dhi = kv;
     return (int64_t)o;
 }
+#endif
 /* Hashed (dmode 0), with dnext keys after k: dense from now if its keys and k are dense enough, else
    when to look again (at a quarter of their range, and not before a quarter more keys) */
-__attribute__((noinline)) static void vu_mdcheck_@@M@@(@@M@@ *m, int64_t kv) {
+__attribute__((noinline)) VU_ONCE void vu_mdcheck_@@M@@(@@M@@ *m, int64_t kv);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_mdcheck_@@M@@(@@M@@ *m, int64_t kv) {
     uint64_t n = (uint64_t)m->live + 1;
     if (n < VU_DMIN) { m->dnext = VU_DMIN; return; }
     int64_t lo = kv, hi = kv;
@@ -690,6 +716,7 @@ __attribute__((noinline)) static void vu_mdcheck_@@M@@(@@M@@ *m, int64_t kv) {
     m->dnext = (int64_t)(w > g ? w : g);
     vu_mgrow_@@M@@(m);
 }
+#endif
 /* A new entry for k in a hashed map (k not in it, hash h when the map has a table), its key copied or
    (take) taken; returns its bucket (its index in the small array). The map may become dense first
    (dnext is INT64_MAX in the other layouts). */
