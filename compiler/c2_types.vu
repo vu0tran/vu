@@ -2290,6 +2290,23 @@ fn soft_copy_at(var g: G, root: Int, w: Str):
         let own = g.scopes[si].soft_owns[k] + ""
         emit(&g, soft_copy_code(vc, own))
 
+# soft_copy_at for each of the paths wpath + w (w in ws), each view's copy emitted once: a call that
+# changes many paths under the place (a callee's write paths) wrote the same copy once a path, 280
+# times before one call in vgolint (ssa.exported_facts), which made the C compiler 1.3 s slower there
+fn soft_copy_paths(var g: G, root: Int, wpath: Str, ws: [Str]):
+  for si in 0..g.scopes.len:
+    for k in 0..g.scopes[si].softs.len:
+      if g.scopes[si].soft_roots[k] != root: continue
+      var vp = "?"
+      if k < g.scopes[si].soft_paths.len: vp = g.scopes[si].soft_paths[k] + ""
+      var hit = false
+      for w in ws:
+        if not hit and soft_overlap(vp, wpath + w): hit = true
+      if hit:
+        let vc = g.vars[g.scopes[si].softs[k]].cname + ""
+        let own = g.scopes[si].soft_owns[k] + ""
+        emit(&g, soft_copy_code(vc, own))
+
 # The C that gives view vc its own copy (once) in own: a Str's, a lent list's ("#" + own + "|" + the
 # list type's mg: its elements copied, vl_hold), or a [Str] list of views' ("!" + its flag)
 fn soft_copy_code(vc: Str, own: Str) -> Str:
@@ -2327,8 +2344,7 @@ fn write_check(var g: G, p: Place, line: Int, whole_ok: Bool):
   let wpath = soft_path(g, v, p.code)
   if g.wsub_on and wpath != "?":
     # (&p passed to a function that changes only these paths under it: wp_prepare)
-    let ws = copy_strs(g.wsub)
-    for w in ws: soft_copy_at(&g, v, wpath + w)
+    soft_copy_paths(&g, v, wpath, copy_strs(g.wsub))
   else: soft_copy_at(&g, v, wpath)
   let name = g.vars[v].name
   if p.ro: err(g, line, "this is part of a Shared value, which can't be changed: tasks on other threads may be reading it at the same time. Build a new value and share that instead")
