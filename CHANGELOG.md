@@ -12086,5 +12086,6 @@ The binary sizes: vuc 6.04 MB to 6.11 MB, vgolint 8.79 to 8.71 MB.
 
    Found nothing.
 
-The gate wasn't run on this branch. Not checked: Linux and x86-64. The fast path is plain C and
-has no `#if` for the platform, but it wasn't measured or run there.
+The whole targeted suite (tests/run_targeted.sh) passed 1,779 programs with 0 failures. The gate
+wasn't run on this branch. Not checked: Linux and x86-64. The fast path is plain C and has no `#if`
+for the platform, but it wasn't measured or run there.
