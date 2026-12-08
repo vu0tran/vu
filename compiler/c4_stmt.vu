@@ -4483,6 +4483,10 @@ fn s_range(var g: G, n: Node) -> Bool:
       for _, v in g.const_len: lv = max(lv, v)
       header = "VU_UNROLL_LEN({lv}) " + header
     let fl = push_fusable(g, n)
+    # (room for the body's pushes made first, when it isn't the fused loop below: presize)
+    if step == "1" and not (fl != "" and not n.flag):
+      if n.flag: presize(&g, n, body, ta + " <= " + tb + " ? (uint64_t)" + tb + " - (uint64_t)" + ta + " + 1u : 0u")
+      else: presize(&g, n, body, ta + " < " + tb + " ? (uint64_t)" + tb + " - (uint64_t)" + ta + " : 0u")
     if fl != "" and not n.flag and step == "1":
       # for i in a..b: xs.push(e), xs not otherwise named: room for every element made once, and each
       # stored in place (the C compiler can then copy or vectorize it); for more than 2^32 passes the
@@ -8835,6 +8839,9 @@ fn s_each(var g: G, n: Node) -> Bool:
   emit(&g, lct + " *" + lp + " = &" + lst + "; int64_t " + ln + " = " + lp + "->" + cnt + ";")
   # (trees the body searches, laid out for it first when that pays: tree_layout)
   tree_layout(&g, n, "0", ln)
+  # (room for the body's pushes made first: presize; a map's removed entries skip the body)
+  if is_map: presize(&g, n, n.kids[1], "(uint64_t)" + lp + "->live")
+  else: presize(&g, n, n.kids[1], "(uint64_t)" + ln)
   let before = snapshot(g)
   open(&g, "for (int64_t " + ix + " = 0; " + ix + " < " + ln + "; " + ix + "++) {{")
   let ep = tmp(&g)
@@ -10165,3 +10172,80 @@ fn ph_gen(var g: G, e: Node, expect: Str) -> GR:
   var fill = sl[0] + " = 1;"
   if g.spec and g.spec_flag != "": fill = sl[0] + " = !*(" + g.spec_flag + ");"
   return GR("({{ if (__builtin_expect(!" + sl[0] + ", 0)) {{ " + sl[1] + " = " + r.code + "; " + fill + " }} " + sl[1] + "; }})", rt, no_place())
+
+# Loops whose every pass pushes to the same lists (for x in xs: out.push(f(x)), for i in 0..n with
+# pushes, comprehensions without an `if`): room for all the elements made once before the loop, at the
+# capacity the pushes would have reached (VU_PRESIZE: the list's capacity, or a first buffer's,
+# doubled until they fit), so the list ends with the same buffer size, made in one allocation with
+# no copies on the way. Each push is a statement of the body itself (not under an if or in an inner
+# loop); the body has no break, continue, return, ?, fail, closure, nested function or task, so every
+# pass reaches every push; nothing else in the body (nor the loop's header) names the list's variable,
+# which the body doesn't declare again. Lists kept narrow or as bits, and a Shared value's, are left
+# to their pushes. trips is C for the number of passes (uint64_t).
+fn presize(var g: G, n: Node, body: Node, trips: Str):
+  if g.par_on or body.k != "block" or body.kids.len == 0 or body.kids.len > 64: return
+  var keys: [Str] = []
+  var cnts: [Int] = []
+  var at: [Int] = []
+  for i in 0..body.kids.len:
+    let st = body.kids[i]
+    if has_kind(st, "break") or has_kind(st, "continue") or has_kind(st, "return") or has_kind(st, "try") or has_kind(st, "fail") or has_kind(st, "lambda") or has_kind(st, "fnstmt") or has_kind(st, "spawn") or has_kind(st, "select"): return
+    if not pz_push(st): continue
+    let k = pz_key(st.kids[0].kids[0].kids[0])
+    var found = false
+    for j in 0..keys.len:
+      if keys[j] == k:
+        cnts[j] += 1
+        found = true
+    if not found:
+      keys.push(k)
+      cnts.push(1)
+      at.push(i)
+  for j in 0..keys.len:
+    let recv = body.kids[at[j]].kids[0].kids[0].kids[0]
+    let x = root_name_node(recv)
+    if x == "" or n.name == x or n.name2 == x: continue
+    var ok = true
+    for hk in 0..n.kids.len - 1:
+      if pz_names(n.kids[hk], x): ok = false
+    for st in body.kids:
+      if not ok: break
+      if pz_push(st) and root_name_node(st.kids[0].kids[0].kids[0]) == x:
+        if pz_names(st.kids[0].kids[1], x): ok = false
+      elif pz_names(st, x): ok = false
+    if not ok: continue
+    let v = lookup(g, x)
+    if v < 0 or g.vars[v].bits or g.vars[v].frozen.len > 0: continue
+    var cnt = trips
+    if cnts[j] > 1: cnt = "(" + trips + ") * {cnts[j]}u"
+    if g.vars[v].nlw != "":
+      # (an [Int] kept narrow: at its width, VU_NPRESIZE)
+      if recv.k != "name": continue
+      emit(&g, "VU_NPRESIZE(" + var_lv(g, v) + ", " + nl_wv(g, v) + ", " + cnt + ");")
+      rep_note(&g, "room for " + x + "'s pushes made before the loop")
+      continue
+    let lt = chain_ty(g, recv)
+    if lt == "" or tkind(g, lt) != "list": continue
+    let rp = place(&g, recv)
+    if not rp.ok or rp.n32 != "" or rp.ro or rp.nlw != "" or rp.bits != "": continue
+    emit(&g, "VU_PRESIZE(" + rp.code + ", " + cnt + ");")
+    rep_note(&g, "room for " + pz_key(recv) + "'s pushes made before the loop")
+
+# Whether st is a statement R.push(e): R a name or a chain of fields of one, one positional argument.
+fn pz_push(st: Node) -> Bool:
+  if st.k != "exprstmt" or st.kids.len != 1: return false
+  let c = st.kids[0]
+  if c.k != "call" or c.kids.len != 2 or c.kids[0].k != "field" or c.kids[0].name != "push": return false
+  return c.kids[0].kids.len == 1 and cf_chain(c.kids[0].kids[0]) and not c.kids[1].flag and c.kids[1].kids.len == 1 and c.kids[1].name == ""
+
+fn pz_key(e: Node) -> Str:
+  if e.k == "name": return e.name + ""
+  return pz_key(e.kids[0]) + "." + e.name
+
+# Whether any node of e but a field's name carries name x (a use, a declaration, an argument of that
+# name): more than names_node finds, to be sure.
+fn pz_names(e: Node, x: Str) -> Bool:
+  if (e.k != "field" and e.name == x) or e.name2 == x or has_str(e.names, x): return true
+  for k in e.kids:
+    if pz_names(k, x): return true
+  return false

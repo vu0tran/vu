@@ -1,0 +1,46 @@
+# attack: presized lists built in tasks and sent to main, and in a par loop's passes (a function building them, each pass pushing to its own row): buffers made ahead on one thread and freed on another
+# expect: output 397126 5280 4032 21594
+fn build(seed: Int, n: Int) -> [Str]:
+  var out: [Str] = []
+  for i in 0..n: out.push("{seed}-{i * seed % 97}")
+  var more: [Str] = []
+  for s in out: more.push(s + "!")
+  for s in more: out.push(s)
+  return out
+
+fn worker(own jobs: Chan[Int], own results: Chan[[Str]]):
+  while true:
+    let n = jobs.recv() else return
+    results.send(build(n, n % 50))
+
+fn score(xs: [Str]) -> Int:
+  var h = 0
+  for s in xs:
+    for i in 0..s.len: h = (h * 31 + int(s[i])) % 1000003
+  return h
+
+fn main() throws:
+  let jobs: Chan[Int] = chan(16)
+  let results: Chan[[Str]] = chan(128)
+  for i in 0..4:
+    spawn worker(jobs, results)
+  for n in 0..120:
+    jobs.send(n)
+  jobs.close()
+  var total = 0
+  var count = 0
+  for k in 0..120:
+    let r = results.recv()?
+    total = (total + score(r)) % 1000003
+    count += r.len
+  var rows: [[Int]] = []
+  for i in 0..64: rows.push([])
+  par for i in 0..64:
+    let b = build(i, i)
+    for s in b: rows[i].push(s.len)
+  var flat: [Int] = []
+  for r in rows:
+    for v in r: flat.push(v)
+  var fs = 0
+  for v in flat: fs += v
+  print("{total} {count} {flat.len} {fs}")
