@@ -1,5 +1,5 @@
-# attack: functions that run at most once (one call site, in main or another such function, outside loops, closures, tasks) skip freeing memory-only locals as they return; values, early returns in loops, throws, enums, trees and maps stay right, and loops, closures, recursion, function values, comprehensions and x.f() keep their frees
-# expect: output 138|third a after 5|5|99|poly 2 c1p3e|big p4/5|10|3|4|11|4|4|5|9|3
+# attack: functions that run at most once and only at the end of the process (one call site, in main or another such function, outside loops, closures, tasks, followed by nothing but light work up to exit) skip freeing memory-only locals as they return; values, early returns in loops, throws, enums, trees and maps stay right; a once function followed by a loop or by a call of the program's functions keeps its frees (a setup before a long loop), as do loops, closures, recursion, function values, comprehensions and x.f()
+# expect: output 138|third a after 5|5|99|poly 2 c1p3e|big p4/5|10|3|4|11|4|4|5|9|3|18|5|last 3 6 5 m4
 type Rec:
   name: Str
   tags: [Str]
@@ -151,6 +151,44 @@ fn sz(r: Rec) -> Int:
   var l: [Str] = [r.name + ""]
   return l.len + r.tags.len
 
+# not at the end: a loop runs after it in main (a setup before a long computation)
+fn setup(n: Int) -> [Int]:
+  var xs: [Int] = []
+  var names: [Str] = []
+  for i in 0..n:
+    xs.push(i * 3)
+    names.push("s{i}")
+  return xs
+
+# not at the end: a function of the program runs after it
+fn before_call(n: Int) -> Int:
+  var l: [Str] = ["{n}", "x"]
+  return l.len + n
+
+fn after_fn(n: Int) -> Int:
+  return n + 1
+
+# at the end, in a branch that exits (a heavy loop follows the if, but not this branch)
+fn last_phase(n: Int) -> Str:
+  let early = before_last(n)
+  var tags: [Str] = ["t"]
+  var s = 0
+  for i in 0..n:
+    s += i
+    tags.push("u{i}")
+  return "last {early} {s} {tags.len} " + last_inner(n)
+
+# not at the end: a loop follows it in last_phase
+fn before_last(n: Int) -> Int:
+  var l: [Int] = [n, n, n]
+  return l.len
+
+# at the end: last_phase's last call, in its return
+fn last_inner(n: Int) -> Str:
+  var m: {Str: Int} = {}
+  for i in 0..n: m["k{i}"] = i
+  return "m{m.len}"
+
 fn main():
   var o: [Str] = []
   o.push("{phase_one(4)}")
@@ -181,4 +219,15 @@ fn main():
   o.push("{acc}")
   let r = build_rec(2)
   o.push("{r.sz()}")
+  let base = setup(4)
+  var sum = 0
+  for v in base: sum += v
+  o.push("{sum}")
+  let b = before_call(2)
+  o.push("{after_fn(b)}")
+  if o.len > 3:
+    o.push(last_phase(4))
+    print("|".join(o))
+    exit(0)
+  for i in 0..3: o.push("{in_loop(i)}")
   print("|".join(o))

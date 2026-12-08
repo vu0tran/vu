@@ -11392,20 +11392,35 @@ checker's maps and the generated code one by one. Skipping those frees with a C 
 `main` already skips its last frees in release builds (`VU_EXIT_DROP`), but `compile_source` is a
 function called from `main`, so its frees ran.
 
-**Change 1: functions that run at most once skip their last frees, as `main` does.**
-`onecall_prepare` (c5_build.vu) finds the functions that run at most once per process. To qualify,
-a function must:
+**Change 1: functions that run once, at the end of the process, skip their last frees, as `main`
+does.** `onecall_prepare` (c5_build.vu) finds the functions that run at most once per process and
+only at its end. To qualify, a function must:
 
 - be plain (not generic, not extern, not a method or operator);
 - be referenced exactly once in the program (no function values, no `x.f()` calls under the same
   name);
 - be reached from `main` only through straight-line code: no loop, comprehension, lambda, spawn,
-  select, or parallel `if` may lie between them.
+  select, or parallel `if` may lie between them;
+- be followed by only light work up to the end of the process (`oc_stmt`, `oc_light_but`). Light
+  work means built-ins, lets, prints, and a `return` or `exit` with nothing heavy in it. It excludes
+  loops, closures, tasks, and calls of the program's own functions or methods. A branch that ends
+  in `exit` or `return` counts as light even when heavy code follows the `if`. The rule applies
+  transitively: a once function's own once callee must be followed only by light work in that
+  function. And the statement holding the call must not call another candidate.
 
 Such a function's drops at its end and at its `return`s are wrapped in `VU_EXIT_DROP`, just like
 `main`'s. Release builds therefore leave those values to process exit. Sanitizer and `--malloc`
 builds keep the frees, so LSan still sees every leak. Lambdas generated inside such a function don't
 inherit the flag.
+
+Because of the tail rule, a `setup()` called once before a server loop or a long computation never
+qualifies, so its data can't stay for the life of the process. (The first version of this change
+didn't have the rule; the coordinator asked for it.)
+
+The rule rules out vuc's `compile_source` in `vu build`, which runs the C compiler afterwards. For
+`vu check`, the compiler's own source now ends the process at the end of `compile_source` (`fin`):
+it writes the report and exits there, before the syntax tree and tables are freed. That moved the
+check path's existing `exit(0)` from `main` into `compile_source`.
 
 **Change 2: Str fields move at their last use.** `let e = r.err`, `x.f = r.name` and passing
 `r.name` to an `own` parameter used to copy the Str. Now the field is moved (`VU_MV`) when all of
@@ -11425,23 +11440,20 @@ with another agent. Output md5 was identical for every workload and every run.
 
 | workload | before | after | |
 |---|---|---|---|
-| vuc check vuc.vu | 1.9413 G | 1.8727 G | -3.53% |
-| vuc build vuc.vu --emit-c | 2.3694 G | 2.3009 G | -2.89% |
-| vlint --type-aware | 4.4202 G | 4.4014 G | -0.43% |
-| json | | | -0.25% |
-| vtsc | 3.8868 G | 3.8931 G | +0.16% |
-| vjq --run-tests | | | +0.18% |
-| vjq group_by | 0.5079 G | 0.5085 G | +0.12% |
+| vuc check vuc.vu | 1.9471 G | 1.8771 G | -3.59% |
+| vuc build vuc.vu --emit-c | 2.3369 G | 2.3083 G | -1.22% |
+| vtsc | 3.9005 G | 3.8904 G | -0.26% |
+| vlint --type-aware | 4.3665 G | 4.3601 G | -0.15% |
 
-Every other workload moved by 0.10% or less: vgolint (+0.01%), vlint, vjq `.` and `[..|numbers]`,
-binarytrees, nbody, fannkuch, nsieve, mandelbrot, spectralnorm and render.
+Every other workload moved by 0.04% or less: vgolint (-0.02%), vlint, all four vjq runs,
+binarytrees, nbody, fannkuch, nsieve, mandelbrot, spectralnorm, render and json. vlint (+0.25%) and
+json (+0.12%) came out above that in the 5-run series, but came in at -0.02% and +0.06% when
+measured again with 7 runs. vlint's C differs only in field moves and in `VU_EXIT_DROP`s at the end
+of one function.
 
-vtsc and vjq aren't slower in any way that matters. The C changes between before and after are
-four field moves and three `VU_EXIT_DROP`s, all on error paths, so their +0.1-0.2% is code layout.
-Change 1 alone gave vuc check -2.49% and vuc emit -1.90%.
-
-Peak RSS didn't change, within run-to-run noise. vuc emit measured 651 MB before, and 651-667 MB
-after across runs.
+vuc emit gains less than it did with the first version of change 1 (-2.89%): `compile_source`'s
+data is now freed before the C compiler runs. Peak RSS didn't change, within run-to-run noise (vuc
+emit 654 MB in both).
 
 **Tried and dropped:**
 
@@ -11463,6 +11475,16 @@ after across runs.
    I also added a run_cli check that builds the test with `--emit-c` and lists the functions whose
    C contains `VU_EXIT_DROP`. It must be exactly the once functions and `vu_main`.
 
+   With the tail rule, the test gained these cases:
+   - a `setup()` followed by a loop in main: not marked;
+   - a once function followed by a call of another function: not marked;
+   - a once function inside a branch that ends in `exit(0)`, with a heavy loop after the `if`: marked;
+   - its own callee, followed by a loop: not marked;
+   - its last callee, in its `return`: marked.
+
+   The earlier phase functions, which are followed by other calls in main, are no longer marked.
+   The expected list is now `fn_last_inner fn_last_phase vu_main`.
+
    Findings: the check's first version wrongly listed `fn_rec_depth`, because it counted the
    runtime's `#define` lines as part of the last function. That was a bug in my check, not in the
    compiler.
@@ -11481,9 +11503,19 @@ after across runs.
 
    This round found nothing.
 
-The whole targeted suite (tests/run_targeted.sh) passed 1,748 programs with 0 failures, and
-tests/run_memory.sh passed 9 with 0 failures. The gate wasn't run on this branch.
+4. After the tail rule:
+   - `tests/run_quick.sh` passed 57 programs for exit_drop, drop, region, onecall, throw, main_,
+     fail_, early_ret, check, 3850 and 3851;
+   - run_cli passed 73, and failed only on `build --static`, which also fails on macOS without this
+     change;
+   - run_tools.py (vu test, vu lsp) passed 31;
+   - `vu check` still exits 0 on a good program and 1 with the error on a bad one;
+   - tests/run_memory.sh passed 9 with 0 failures.
 
-Risk: when a once function returns, its last locals stay allocated until process exit, the same as
-`main`'s. If `main` keeps allocating heavily after calling one, peak memory can be higher than
-before by up to that function's final live data. No measured workload showed it.
+The whole targeted suite (tests/run_targeted.sh) passed 1,748 programs with 0 failures, and
+tests/run_memory.sh passed 9 with 0 failures, both before the tail rule. The gate wasn't run on this
+branch.
+
+Risk: a marked function's last locals stay allocated until process exit, the same as `main`'s. The
+tail rule means only light work can run in that time. That work is built-in calls, which can still
+allocate: a large `fs.read` after the call would add to peak memory.
