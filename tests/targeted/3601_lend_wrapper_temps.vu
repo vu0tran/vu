@@ -1,0 +1,45 @@
+# attack: wrappers lending a parameter's string (not a field): called with temporaries (a concatenation, an interpolation, a call's result) kept in lets past the statement, with a variable that is then replaced, through mutual recursion, a wrapper in a loop condition, and a list element changed after (checked in Python)
+# expect: output abX|yy|lit|q7|w7 5 lit:cd 3 hello!|hello 30
+fn first(a: Str, b: Str) -> Str:
+  if a.len >= b.len: return a
+  return b
+
+fn pick(a: Str, b: Str, f: Bool) -> Str:
+  if f: return "lit"
+  return first(a, b)
+
+fn even(s: Str, n: Int) -> Str:
+  if n == 0: return s
+  return odd(s, n - 1)
+
+fn odd(s: Str, n: Int) -> Str:
+  if n == 0: return "odd"
+  return even(s, n - 1)
+
+fn mk(n: Int) -> Str:
+  return "w{n}"
+
+fn main():
+  var x = "X"
+  let a = pick("ab" + x, "y", false)
+  x = "longer string"
+  let b = pick("", "yy", false)
+  let c = pick(x, x, true)
+  let d = pick("q{3 + 4}", "", false)
+  let e = pick(mk(7), "", false)
+  var out = "{a}|{b}|{c}|{d}|{e} "
+  var n = 0
+  var names = ["cd", "e"]
+  while pick(names[0], names[1], false).len > 1 and n < 5:
+    n += 1
+  let f = pick(names[0], names[1], n > 9)
+  names[0] = "zzzz"
+  out = out + "{n} {pick("", "", true)}:{f} "
+  var s = "hello"
+  let g = even(s + "!", 4)
+  let h = even(s, 2)
+  s = "bye"
+  out = out + "{odd(s, 1).len} {g}|{h} "
+  var tot = 0
+  for i in 0..6: tot += even(mk(i), i % 4).len + pick(mk(i), "", i % 2 == 0).len
+  print(out + "{tot}")
