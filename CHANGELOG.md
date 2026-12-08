@@ -12093,3 +12093,67 @@ The gate wasn't run on this branch.
 - The `--index` change alters the index's variable entries, as described above; nothing else reads them.
 - Instruction counts move by about 1% with how a binary was linked. The numbers above compare two
   build.sh builds.
+
+## Round 14B: less C (branch vu-r14b)
+
+The goal: cut clang's work on cold release split builds without slowing the programs. **Nothing shipped.**
+The one change that helped exposed a wrong-code bug in a vtsc build, so it was taken out. This section
+records the measurements, so later rounds can skip the dead ends.
+
+Setup. The clang instructions are cc1's, summed over every part of a cold split release build, with
+the largest part listed too. They were measured by a wrapper around clang. Per-function costs come from
+aggregating `-ftime-trace` across all the parts. Runtimes are instructions retired, median of 5
+alternated runs.
+
+| build (G instr.) | golint | vuc.vu | vtsc | vlint |
+|---|---|---|---|---|
+| base (vu-faster13) | 791.6 (max 35.2) | 944.3 (max 55.3) | 981.9 (max 85.5) | 1843.0 (max 85.1) |
+| sparse versioning (s40, withdrawn) | 770.7 (34.8) | 914.4 (38.1) | 971.9 (81.8) | 1821.6 (81.8) |
+| no loop versioning at all (VU_NO_VERSIONING=1, for reference) | 736.1 (30.3) | 857.1 (51.4) | 931.0 (88.2) | — |
+
+Where clang's time goes (golint):
+- 40% is in the per-function optimizer: user functions 72%, `fn_vu_par#` 10%, runtime 9% and
+  `fn_vu_cold#` 7%.
+- No single function takes more than 1.4%.
+- Functions compiled in more than one part (runtime templates, `vu_cp_` copies) take 15.5%, but most of
+  them are inlined or dropped in all but one part.
+
+Ideas tried and rejected:
+- **One loop for chunk 0 and the rest of a parallel map.** Making `pm_form` run both through one loop
+  copy *raised* clang's work: golint went to 806.7 G (+1.9%) and vuc.vu to 957.1 G (+1.4%), though vuc's
+  largest part fell from 55.3 to 43.1 G. Adding a no-unroll pragma to that loop changed nothing (806.4 /
+  956.5). The fewer call sites lead clang to inline more.
+- **Cold or optsize for functions that run once (`main`-only callers) and error paths.** The eligible
+  functions account for 0.0–0.2% of function time in all four programs, so it wasn't built further.
+- **Deduplicating identical bodies.** golint's 209,532 lines hold 6,049 duplicate lines (2.9%), mostly
+  `fn_vu_par#` bodies and per-type list and map templates that clang already merges or drops. Merging
+  them in the source raises inlining in the same way the parallel-map change did.
+- **Selective loop versioning (s40).** The versioned copies are 4.4–6.1% of the C lines. s40 skipped the
+  copy for a body of over 60 nodes with fewer than one hoisted check per 40 nodes. It saved 1–3% of
+  clang's sum (golint -2.6%, vuc.vu -3.2%, vtsc -1.0%, vlint -1.2%) and cut vuc's largest part by 31%.
+  - Runtime was within noise: vuc check +0.2%, vtsc -0.3%, vlint -0.1%, vgolint -0.06% (md5 dbb0d775
+    unchanged), vjq +0.5% / 0.0% / -0.3%. The six examples were byte-identical binaries.
+  - The vlint type-aware run (`vlintta1`) changed output: md5 7d55428c became d0d6bd09, and 128 more
+    files went untyped. Its vtsc panicked with "index 2 out of bounds for a list of length 2" at
+    `ts/chk.vu:6501` (`never_inter`). Withdrawn.
+
+The wrong-code bug. s40 doesn't cause it; it only changes the code shape enough to expose it:
+- **Reproduces on base.** It reproduces with the base compiler too, when vtsc is built with
+  `VU_NO_VERSIONING=1` as a split release build. The program is correct when built with sanitizers.
+- **The pass.** Bisected with `-opt-bisect-limit` and a semantic oracle: rebuild the one part, relink,
+  run `ts/vtests/predicates`. Apple clang 21's IndVarSimplify rewrites the latch of `never_inter`'s
+  outer loop `for i in 0..objs.len` from a test on `i+1` to `icmp uge i64 1, len`. The loop then runs
+  past the end, and `objs[i]` panics.
+- **Flags.** -O1, -O2 and -O3 are all bad, and so are -fno-strict-aliasing, -fno-finite-loops and
+  -fno-builtin. These LLVM options don't help either: `-indvars-predicate-loops=false`,
+  `-replexitval=never`, `-indvars-widen-indvars=false`, `-disable-lftr`,
+  `-enable-constraint-elimination=false`. Neither does removing `restrict` from `v_c`, or removing the
+  inline-asm jump to the report.
+- **What makes it go away.** Replacing the checked `objs[i]` with a plain load fixes it. Inside the
+  inner `pts` loop, the `all_opt`, `uniform` and `unit` tests are each needed for the bug; the `never`
+  test and the `_t4` probes are not.
+- **Status.** A minimal standalone C reproducer wasn't found. It is not known whether this is an LLVM
+  bug or undefined behavior in the emitted C that IndVars exploits.
+
+Risks: none from this round's code, since nothing changed. The latent bug remains. Any change to how
+loops are emitted can expose it again, so check vtsc output (`vlintta1` md5) after loop-shape changes.
