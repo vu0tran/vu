@@ -11316,4 +11316,4 @@ Attack rounds:
    field replaced, views of two fields, a whole view next to a slice, a concatenation from the old
    value. After the fix the quick set passed 226/226.
 Every expected value was computed in Python. try.sh was clean on all five (ASan/UBSan/LSan, C audit).
-The gate wasn't run on this branch.
+The whole targeted suite (tests/run_targeted.sh): 1,749 passed, 0 failed. The gate wasn't run on this branch.
