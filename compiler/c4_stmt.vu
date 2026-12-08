@@ -2877,6 +2877,25 @@ fn drop_leftmost(e: Node, name: Str) -> Node:
   r.kids[0] = inner
   return r
 
+# Whether e, assigned to a Str place under root, is text, another Str variable, or an interpolation
+# of text and other variables (it can't read the place, fail or stop the program while it's computed)
+fn steal_ok(g: G, e: Node, root: Int) -> Bool:
+  if e.k == "str":
+    # (text, and interpolations of other Int, Byte, Bool or Str variables and of number literals)
+    for x in e.kids:
+      if x.k == "part":
+        let y = x.kids[0]
+        if y.k == "name":
+          let v = lookup(g, y.name)
+          if v < 0 or v == root or not (g.vars[v].ty == "Str" or g.vars[v].ty == "Int" or g.vars[v].ty == "Byte" or g.vars[v].ty == "Bool"): return false
+        elif y.k != "int": return false
+      elif x.k != "text": return false
+    return true
+  if e.k == "name":
+    let v = lookup(g, e.name)
+    return v >= 0 and v != root and g.vars[v].ty == "Str"
+  return false
+
 fn s_assign(var g: G, n: Node) -> Bool:
   let target = n.kids[0]
   let rhs = n.kids[1]
@@ -2937,7 +2956,10 @@ fn s_assign(var g: G, n: Node) -> Bool:
       err(g, n.line, "to change part of a map value, put the key in a variable first: let k = ...; m[k].x = ...")
     oc_change(g, target, n.line)
     err(g, n.line, "can't assign to this (constants can't change)")
+  # (a Str replaced by text or another variable: a view of it may take the old string, soft_copy_at)
+  if n.op == "=" and p.ty == "Str" and p.nlw == "" and p.bits == "" and p.n32 == "" and not p.ro and steal_ok(g, rhs, p.root): g.steal = p.code + ""
   write_check(&g, p, n.line, n.op == "=")
+  g.steal = ""
   if p.nlw != "": return nl_assign(&g, n, p)
   if p.bits != "":
     if n.op != "=": err(g, n.line, "'" + n.op + "' needs a number on the left, not Bool")

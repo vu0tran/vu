@@ -1,0 +1,47 @@
+# attack: a steal must not apply to slice views or views of a field's part: slice of a field then the field replaced, views of two fields, a view of a whole field next to a slice of it, and a concatenation built from the old value
+# expect: output ellzz [pad]q a;b;cw whole/wh/r abcdefxy
+type T:
+  s: Str
+  n: Int
+
+fn slice_then(var t: T) -> Str:
+  let k = t.s[1..4]
+  t.s = "zz"
+  return k + t.s
+
+fn strip_then(var t: T) -> Str:
+  let k = t.s.strip()
+  t.s = "q"
+  return "[" + k + "]" + t.s
+
+fn split_then(var t: T) -> Str:
+  let parts = t.s.split(",")
+  t.s = "w"
+  return ";".join(parts) + t.s
+
+fn both(var t: T) -> Str:
+  let whole = t.s + ""
+  let part = t.s[0..2]
+  t.s = "r"
+  return whole + "/" + part + "/" + t.s
+
+fn copy_and_slice_local() -> Str:
+  var s = "abcdef" + ""
+  let a = s + ""
+  s = "x{a.len}"
+  let b = s[0..1]
+  s = "y"
+  return a + b + s
+
+fn main():
+  var t = T("hello" + "", 0)
+  var out: [Str] = []
+  out.push(slice_then(&t))
+  t.s = "  pad  " + ""
+  out.push(strip_then(&t))
+  t.s = "a,b,c" + ""
+  out.push(split_then(&t))
+  t.s = "whole" + ""
+  out.push(both(&t))
+  out.push(copy_and_slice_local())
+  print(" ".join(out))

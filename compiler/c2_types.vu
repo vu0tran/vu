@@ -461,6 +461,7 @@ type G:
   hc_names: {Str: Bool} = {}   # names that are the key of two or more map lookups in the function being made (hc_decl)
   # (probe fusion, pf_* in c4_stmt.vu: the entries of m[k] found once in the rest of a block)
   pf_on: Bool = true       # (VU_PF=0: off, for measuring)
+  steal: Str = ""           # (s_assign: a Str place being replaced whole, for soft_copy_at)
   pf_key: [Str] = []        # "rootvar|chain|keyvar"
   pf_names: [Str] = []      # "root|chain|key" (names, for pf_stmt_w)
   pf_ev: [Str] = []         # the C pointer: (VC *)1 not looked up yet, NULL missing, else the entry's value
@@ -2286,9 +2287,43 @@ fn soft_under(g: G, root: Int, w: Str) -> Bool:
       if sc.soft_roots[k] == root and soft_overlap(vp, w): return true
   return false
 
+# The plain Str that view v takes for its own when its source changes ("" if it's no such view)
+fn soft_own_of(g: G, v: Int) -> Str:
+  var own = ""
+  for sc in g.scopes:
+    for k in 0..sc.softs.len:
+      if sc.softs[k] == v:
+        let o = sc.soft_owns[k]
+        if o.startswith("!") or o.startswith("#") or (own != "" and own != o): return ""
+        own = o + ""
+  return own
+
 # soft_copy for a write to the place under field path w of root: a view of a different field (a
 # tokenizer's `let s = p.src` while it sets p.text and p.pos) keeps pointing where it does
 fn soft_copy_at(var g: G, root: Int, w: Str):
+  # (a Str place replaced whole by a value that can't read it or fail, `f.label = ""` after `let l =
+  # f.label + ""`: its one view takes the old string itself, not a copy, and the place is left empty
+  # for the assignment, which then drops nothing: g.steal is the place's C. Only a view of all of it,
+  # "@" + w: a slice's view, s[a..b], is a part)
+  if g.steal != "" and w != "?" and find_byte(w, '[', 0) < 0:
+    var n = 0
+    var at_s = -1
+    var at_k = -1
+    for si in 0..g.scopes.len:
+      for k in 0..g.scopes[si].softs.len:
+        var vp = "?"
+        if k < g.scopes[si].soft_paths.len: vp = g.scopes[si].soft_paths[k] + ""
+        if g.scopes[si].soft_roots[k] == root and soft_overlap(vp, w):
+          n += 1
+          if vp == "@" + w:
+            at_s = si
+            at_k = k
+    if n == 1 and at_s >= 0:
+      let own = g.scopes[at_s].soft_owns[at_k] + ""
+      if not own.startswith("!") and not own.startswith("#"):
+        let vc = g.vars[g.scopes[at_s].softs[at_k]].cname + ""
+        emit(&g, "if (" + vc + " != &" + own + ") {{ " + own + " = " + g.steal + "; " + g.steal + " = (vu_str){{0}}; " + vc + " = &" + own + "; }}")
+        return
   for si in 0..g.scopes.len:
     for k in 0..g.scopes[si].softs.len:
       var vp = "?"
@@ -2422,6 +2457,11 @@ fn move_place(var g: G, p: Place, line: Int) -> Str:
   # (Not while a string view may point into it: the view would need its own copy, no cheaper.)
   if p.ty == "Str" and not p.is_name and not p.ro and v >= 0 and fld_last_use(g, p) and not soft_under(g, v, soft_path(g, v, p.code)):
     return "VU_MV(" + p.code + ")"
+  # A string view (let l = s.f + "") at its last use: the string it took for its own, if it took one
+  # (a write to s.f made it), moved; else copied as before.
+  if p.ty == "Str" and p.is_name and v >= 0 and g.vars[v].kind == "view" and g.vars[v].frozen.len == 0 and str_last_use(g, v):
+    let own = soft_own_of(g, v)
+    if own != "": return "(" + g.vars[v].cname + " == &" + own + " ? VU_MV(" + own + ") : vu_str_copy(" + g.vars[v].cname + "))"
   if p.ty == "Str" and (not p.is_name or g.vars[v].kind != "local" or g.vars[v].frozen.len > 0):
     return "vu_str_copy(&" + p.code + ")"
   # A Str variable is moved only where that's its last use (in the block that declared it, not mentioned

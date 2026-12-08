@@ -1,0 +1,65 @@
+# attack: views that take the replaced string (steal) used as map keys with a hash cache, swapped back and forth, pushed into a list each pass of a loop, returned from one branch, read in the interpolation that replaces their place, and a local view of a local
+# expect: output start a b a c b a-6-a 9 h4 CC C1 1!6 | start=1,a=2,b=2,c=1 | a,h0,h1,h2,h3 | 6
+type P:
+  tok: Str
+  pos: Int
+  keys: {Str: Int}
+  hist: [Str]
+
+fn next_tok(var p: P, w: Str) -> Str:
+  let old = p.tok + ""
+  p.tok = w
+  p.pos += 1
+  if old in p.keys: p.keys[old] += 1
+  else: p.keys[old] = 1
+  return old
+
+fn swap_twice(var p: P) -> Str:
+  let a = p.tok + ""
+  p.tok = "{p.pos}"
+  let b = p.tok + ""
+  p.tok = a
+  return a + "-" + b + "-" + p.tok
+
+fn hist_keep(var p: P) -> Int:
+  var n = 0
+  for i in 0..5:
+    let t = p.tok + ""
+    p.tok = "h{i}"
+    p.hist.push(t)
+    n += t.len
+  return n
+
+fn cond_take(var p: P, c: Bool) -> Str:
+  let t = p.tok + ""
+  if c:
+    p.tok = "C"
+    return t
+  return t + p.tok
+
+fn view_then_read(var p: P) -> Str:
+  let t = p.tok + ""
+  p.tok = "{t.len}"
+  return t + p.tok
+
+fn whole(var q: P) -> Str:
+  var s = q.tok + "!"
+  let v = s + ""
+  s = "{q.pos}"
+  q.tok = s
+  return v + s
+
+fn main():
+  var p = P("start" + "", 0, {}, [])
+  var out: [Str] = []
+  for w in "a b a c b a".split(" "):
+    out.push(next_tok(&p, w + ""))
+  out.push(swap_twice(&p))
+  out.push("{hist_keep(&p)}")
+  out.push(cond_take(&p, true))
+  out.push(cond_take(&p, false))
+  out.push(view_then_read(&p))
+  out.push(whole(&p))
+  var ks: [Str] = []
+  for k, v in p.keys: ks.push("{k}={v}")
+  print(" ".join(out) + " | " + ",".join(ks) + " | " + ",".join(p.hist) + " | " + p.tok)
