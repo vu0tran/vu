@@ -10934,3 +10934,75 @@ compiler, 2 in vjq, and none in examples/. Same output and within noise: vgolint
    after each write-path and building change: no differences.
 
 The whole targeted suite (tests/run_targeted.sh): 1723 passed, 0 failed. The gate wasn't run on this branch.
+
+## Faster: `vu build` and `vu run` end to end (branch vu-cc11)
+
+After vu-self11 cut the Vu-to-C step, most of a build of a big program was the C compiler. Profiled with
+clang's `-ftime-trace` on every part of the split builds of golint and vlint: about a third of the time
+clang spent on a part went to the runtime's static functions, which every part compiled again, and
+codegen was 38% of the total.
+
+- **The runtime's cold and never-inlined functions are compiled once** (`VU_ONCE`, compiler/rt/runtime.c,
+  map_ic.c, map_io.c, box.c): reports and panics (`vu_fail`, `vu_panic`, `vu_oob`, ...), the par pool and
+  its runners, `vu_npush_slow`, a map's rehash and dense changes, a box type's chunk pool. In a split
+  build their bodies are `#ifndef VU_PART`, so only part 0 compiles them (hidden visibility) and every
+  part calls that copy; in one file they are static, as before, and the machine code is the same.
+  Moving the hot string helpers (`vu_split_view`, number parsing) the same way made vgolint 0.6% slower
+  (they stop being inlined): only cold or noinline functions moved.
+- **A string view's copy before a call is emitted once** (`soft_copy_paths`, c2_types.vu): the guard
+  that copies a soft view when the callee may write what it views was emitted once per write path of
+  the callee, so the same guard could repeat hundreds of times (280 in one function of golint, `ssa.exported_facts`). The
+  compiler's own C: 315,573 lines to 291,995.
+- **`s += "..."` with 8 or more text and Str pieces is one call** (`append_pieces`, c4_stmt.vu;
+  `vu_str_tmpl` in runtime.c): a static const table of `{text, length}` and `{NULL, argument}`
+  entries and the distinct Str arguments, instead of an inline reserve and copy per piece. Fewer
+  pieces, or any piece that isn't text or a plain Str, are appended as before. A first version that
+  built the table at run time saved nothing: clang still compiled a store per entry.
+- Split jobs are ordered by lines of C (part 0 counts the shared header too), not by bytes.
+- **One-file builds with clang take the system headers from a precompiled header** (`sys_pch`,
+  c5_build.vu): the headers the runtime includes, precompiled once per set of C compiler options in
+  `~/.cache/vu/pch` (at most 8, 5 MB each), and given to clang with `-include-pch`; the program's own
+  includes then cost nothing (include guards). Parsing them was 0.07 s of the 0.25 s of an optimized
+  build of nbody. The machine code is the same (otool). A precompiled header clang refuses (clang or the
+  SDK changed) is deleted and the build runs without it; other errors are the C compiler's, as before.
+  gcc and split builds don't use it; `VU_SYS_PCH=off` goes without.
+- **`vu run` moves the binary into its cache** instead of copying it, and runs it from there: macOS checks
+  a new file the first time it runs (0.15-0.25 s here), and the copy was a new file, so the second run
+  of a program paid it again. A cache on another volume still gets a copy.
+
+**Measured** (M1 Max shared with other sessions, so CPU time is the reliable number; cold builds with an
+empty cache, two runs each, which agreed within 2%):
+
+| `vu build` (release, split) | before: wall, CPU | after: wall, CPU |
+|---|---|---|
+| compiler/vuc.vu | 17.8 s, 145.2 s | 15.2 s, 125.5 s (-14%) |
+| golint/main.vu | 15.9 s, 134.6 s | 13.5 s, 113.6 s (-16%) |
+| ts/vtsc.vu | 21.2 s, 163.0 s | 18.9 s, 144.6 s (-11%) |
+| ts/vlint.vu (one run, machine loaded) | 65.4 s, 318.4 s | 61.1 s, 279.4 s (-12%) |
+| examples/nbody.vu (one file) | 0.26 s, 0.31 s | 0.20 s, 0.23 s |
+| `vu run hello.vu`, not cached | 0.44 s, 0.20 s | 0.38 s, 0.14 s |
+| `vu run hello.vu`, second run | 0.17 s | 0.01 s |
+
+Rebuilds after a one-line edit: golint about 6.0 s and vlint about 7.3 s, before and after (the
+front end, 2.6 s for vlint, and the one part that changed). The first one-file build with a new set of
+options also makes the precompiled header (about 0.3 s, once).
+
+The programs built: the same machine code for nsieve, json and vjq (otool, addresses aside), and
+within noise elsewhere (instructions retired, medians of 5, built as one file): vgolint on x/tools
+11.212 → 11.185 G (md5 dbb0d775), vlint 1.711 → 1.707 G, vjq tests 1.785 → 1.785 G, vjq_big 3.826 →
+3.839 G (+0.3%, same code), the compiler checking itself 1.932 → 1.923 G, binarytrees, nbody,
+fannkuch, mandelbrot, spectralnorm and render unchanged, nsieve 0.720 → 0.722 G and json 2.337 →
+2.350 G (same code). vgolint `-j 1`, split: 9.865 → 9.870 G (+0.05%).
+
+**Attack rounds.**
+1. 3550 (template appends: struct fields and list items, empty and non-ASCII pieces, calls, the same
+   place repeated, 7 pieces and a non-Str piece (the inline way), a `var` parameter's field appended to
+   itself) and 3551 (an index out of range inside a piece still panics with the same message): outputs computed
+   in Python, ASan/UBSan/LSan clean with try.sh. Found: the first version rewrapped the borrow
+   wrappers of every piece at each piece (quadratic: +0.6% checking the compiler); fixed.
+2. tests/run_split.sh (every program built split and compared with its one-file build): passed after
+   `VU_ONCE`. The precompiled header: a corrupted one is replaced and the build still succeeds; the
+   sanitizer and audit builds of try.sh use their own.
+
+The whole targeted suite (tests/run_targeted.sh, which now builds through the precompiled header):
+1725 passed, 0 failed. The gate wasn't run on this branch.
