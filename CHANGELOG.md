@@ -11524,3 +11524,106 @@ work (`VU_PARMAP=off`), but they are what makes its loops parallel.
 
 The whole targeted suite (tests/run_targeted.sh): 1,746 passed, 0 failed. The gate wasn't run on
 this branch.
+
+## Round 13B: list growth (branch vu-r13b)
+
+Round 13A put memmove at 6.2% of vgolint's time samples (about half of it list growth), 6.3% of
+`vuc check` and 9.0% of the compiler emitting its own C. Those are time samples; this round measured
+where the copies come from, and what they cost in instructions.
+
+**Where the copies come from.** Counted with an interposed `memcpy`/`memmove`/`realloc`
+(DYLD_INSERT_LIBRARIES, callers symbolized from a `-g` build's dSYM) and a runtime patched to count
+`vu_lgrow`'s copies by call site (vgolint -j 1 on x/tools, release, unsplit):
+
+- 5.97 M calls of `memcpy`/`memmove` from the program, 874 MB. Of the bytes, 408 MB are the C
+  library's `realloc` moving lists past 1 KB (82,600 reallocs, 4.9 KB on average: below 64 KB macOS's
+  allocator moves every realloc to another size class; from 64 KB up it mostly grows in place,
+  measured with a C loop), 104 MB small lists' grows (`vu_lgrow`'s copy, 913,000 calls), 81 MB
+  `vu_str_dup`, the rest small: 1.1 M Str map keys of 8 bytes on average copied into a map's arena
+  (`vu_akey`), 1.2 M list slices copied (`var part = xs[a..b]`, 13 bytes on average).
+- 1.79 M list grows that copy (by push site: the AST's ten columns in `ast.node`, `ssa.op`'s seven,
+  `for x in g.pk[pi].imps[fi]: imps.push(x)`, `for o, _ in fx.vals: vs.push(o)`, ...).
+- In instructions this is small: about 1.4% of vgolint's (some 15 instructions a call plus the bytes
+  at 16-32 a instruction); the time share is bigger because the big copies miss the cache. The
+  compiler checking itself: 1.31 M calls, 229 MB, mostly Str copies of 100-300 bytes (`vu_str_dup`,
+  `vu_str_cat`, `vu_join`), 348,000 list grows.
+
+**Change 1: presize.** A loop whose every pass pushes to a list now makes the list's room before it
+starts: `for x in xs`, `for i, x in xs`, `for k, v in m` (the map's live count: removed entries skip
+the body), `for i in a..b` and `a..=b`, and so comprehensions without an `if`. Each push must be a
+statement of the body itself (not under an `if` or in an inner loop), the body has no `break`,
+`continue`, `return`, `?`, `fail`, closure, nested function, `spawn` or `select`, and nothing else in
+the body or the loop's header names the list's variable (not even a declaration or an argument of the
+same name). A list pushed k times a pass gets k times the passes. Several lists pushed in one body
+each get theirs (`ssa`-style columns, and struct-of-arrays columns). `VU_PRESIZE` (rt/runtime.c)
+doubles the list's capacity, or a first buffer's (`VU_CAP0`), until the elements fit: the same
+capacity the pushes would have reached, so the list ends with the same buffer size, made in one
+allocation with no copies on the way, and peak memory doesn't change. A loop stopped early by a panic
+is the exception: its list then holds room it never used; lists that would pass `VU_PRESIZE_MAX` (64
+MB) are left to their pushes, so a loop of 2^40 passes that panics at its sixth still panics with the
+index message and doesn't run out of memory first. `[Int]` lists kept narrow get `VU_NPRESIZE`, at
+their width, and only below `VU_NL_MIN` (past it the pushes look at the values to narrow the list).
+Range loops already fused (`for i in a..b: xs.push(e)` of plain values) and copy loops keep their own
+reservation. Lists kept as bits, in a `Shared` value, or reached through an index aren't presized.
+
+vgolint's copying grows 1.79 M -> 1.25 M (bytes 625 -> 501 MB), the compiler checking itself 348,000
+-> 181,000. What's left in vgolint is builders that push one element per call into columns (`ast.node`,
+`ssa.op`, `nb`), where no loop knows the count.
+
+**Change 2: small copies inline.** `vu_move_small` copies up to 16 bytes with loads before stores (so
+it is a memmove too) for the fused copy loops (`for i in a..b: out.push(src[i])`, vjq's literals:
+47,000 of 1 byte and 117,000 of 22 in its tests), and `vu_akey` copies keys up to 32 bytes with
+`vu_copy_mid`. Tried and left out: list slices copied with `vu_copy_mid` (`vu_sub`): vgolint +0.3%
+(the bigger body changed how clang compiled its callers).
+
+After both, vgolint's calls of `memcpy`/`memmove` are 4.32 M (from 5.97 M), 744 MB (from 874), realloc
+copies 347 MB (from 408), and memmove's share of its time samples 5.06% (from 5.83%; xctrace, 5 runs
+each, about 4,800 samples).
+
+**Measured** (instructions retired, medians of 7 alternated runs against the branch's start, macOS
+arm64 shared with another agent's gate; every output the same by md5):
+
+| program | before | after |
+|---|---|---|
+| vgolint -j 1 (x/tools) | 9.642 G | 9.545 G (-1.01%) |
+| vjq -c . (22 MB) | 2.110 G | 2.092 G (-0.88%) |
+| vjq's tests | 0.948 G | 0.944 G (-0.38%) |
+| vjq `[..|numbers]|add` | 2.677 G | 2.669 G (-0.32%) |
+| vlint --type-aware, 1 thread | 4.376 G | 4.363 G (-0.28%) |
+| vlint, 1 thread | 2.092 G | 2.087 G (-0.23%) |
+| the compiler checking itself | 1.935 G | 1.931 G (-0.17%) |
+| the compiler emitting its C | 2.415 G | 2.413 G (-0.07%) |
+| vtsc | 3.862 G | 3.865 G (+0.09%; its runs spread ±0.5%) |
+| vjq group_by, paths; json; the seven examples | | within ±0.05% |
+
+Peak memory (maximum RSS) the same within run-to-run spread (vgolint 409 MB both; vtsc 270-291 MB in
+both builds).
+
+**Attack rounds.**
+1. 3900 (element, range, `..=` and map loops with removed entries, comprehensions with and without
+   `if`, several lists and fields, a list pushed twice a pass, a var parameter, a generic function,
+   nested lists, every length 0-40 around the doublings), 3901 (2^40 passes pushing two lists,
+   panicking at the sixth: the index panic, 47 MB peak as before), 3902 (shapes presize must leave
+   alone: `for var` elements pushed, a push reading its own list, two lists reading each other, pushes
+   under `if`, after `continue`, before `break`, an inner `while` with `break`, `?` failing part way,
+   the struct replaced in the body, a closure), 3903 (lists built in tasks and sent to main, and in a
+   par loop's passes; also under ThreadSanitizer), 3904 (narrow lists carried past VU_NL_MIN, widening
+   values after room was made narrow, nested loops). Expected values from Python, the same output as
+   the branch's starting compiler, try.sh clean (ASan/UBSan/LSan, C audit). Found nothing. While
+   writing them I found the first version left out a list whose loop header named a field of the same
+   name (`for x in g.pk[pi].imps[fi]: imps.push(x)`: the check for other uses counted field names);
+   now a field's name doesn't count. My own test mistakes (a deadlocking channel size, syntax) aren't
+   counted.
+2. 3905 (elements of every kind: optionals, owned closures, maps, enums with payloads, sets, tuples,
+   lists of lists, a plain struct split into struct-of-arrays columns, each column presized), 3906
+   (lists reached through `for var`, `match var`, `if var`, a recursive tree's kids, a var parameter
+   from recursion), 3907 (fused copies of every length to 40 from a Str, between lists and from a list
+   into itself; Str map keys of every length to 300); 3900, 3904, 3905 and 3907 also built split into
+   40-line parts (`VU_SPLIT=always`), the same output. Found nothing.
+
+tests/run_quick.sh over the targeted tests about pushes, growth, narrow lists, struct-of-arrays,
+comprehensions, fused and copy loops, maps and keys: 165 and 190 passed, 0 failed.
+
+The whole targeted suite (tests/run_targeted.sh): 1,771 passed, 0 failed. tests/run_memory.sh: 9
+passed, but it reads resident memory from /proc, so on this Mac it passes without measuring; Linux
+(glibc's allocator) wasn't checked. The gate wasn't run on this branch.
