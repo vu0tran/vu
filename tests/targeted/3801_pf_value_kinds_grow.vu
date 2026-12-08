@@ -1,0 +1,46 @@
+# attack: entries of seven maps (Bool, Byte, optional, enum, map, Bool-key and Float values) kept across 300 inserts of other keys that grow each map
+# expect: output true 5 12 1.5 A6 true 6 12 301 405 151 1.5 320 256 320
+type E:
+  A(x: Int)
+  B(s: Str)
+
+fn main():
+  var mb: {Int: Bool} = {}
+  var my: {Byte: Int} = {}
+  var mo: {Int: Int?} = {}
+  var me: {Int: E} = {}
+  var mm: {Int: {Int: Int}} = {}
+  var bk: {Bool: Str} = {}
+  var mf: {Int: Float} = {}
+  for i in 0..20:
+    mb[i] = i % 3 == 0
+    my[byte(i + 65)] = i
+    mo[i] = (i * 2) if i % 2 == 0 else nil
+    me[i] = A(i) if i % 2 == 0 else B("s{i}")
+    mm[i] = {i: i}
+    mf[i] = float(i) / 4.0
+  bk[true] = "t"
+  let k = 6
+  let bb = byte(70)
+  let tk = true
+  var out = ""
+  if k in mb and k in mo and k in me and k in mm and bb in my and tk in bk and k in mf:
+    out = out + "{mb[k]} {my[bb]} {mo[k] else -1} {mf[k]} "
+    for j in 100..400:
+      mb[j] = mb[k]
+      my[byte(j % 256)] = my[bb] + 1
+      mo[j] = (mo[k] else 0)
+      mf[j] = mf[k] + 1.0
+      mm[k][j] = mm[k][k] + j
+      mm[j + 1000] = {1: mm[k].len}
+      bk[j % 2 == 0] = bk[tk] + "x"
+      var nx = 0
+      match me[k]:
+        A(x): nx = x + j
+        B(s): nx = s.len
+      me[j] = A(nx)
+    match me[k]:
+      A(x): out = out + "A{x} "
+      B(s): out = out + "B" + s + " "
+    out = out + "{mb[k]} {my[bb]} {mo[k] else -1} {mm[k].len} {mm[k][399]} {bk[tk].len} {mf[k]} {mb.len} {my.len} {mm.len}"
+  print(out)
