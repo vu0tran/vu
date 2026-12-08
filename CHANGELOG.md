@@ -12675,7 +12675,8 @@ spectral-norm's binary differs and measured -0.06%.
 
 Checked: vtsc built with `VU_NO_VERSIONING=1` as a split release build doesn't panic on
 ts/vtests/predicates, and its output md5 (c78fdbb7) matches the base's normal build. 4200-4204 and
-4300-4314 give the base compiler's output in plain release builds.
+4300-4314 give the base compiler's output in plain release builds. `tests/run_targeted.sh` after the
+follow-up: 1812 passed, 0 failed.
 
 ### Tests
 
