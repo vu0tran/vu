@@ -626,6 +626,94 @@ fn tab_before(s: Str, n: Int) -> Bool:
     if s[i] == '\t': return true
   return false
 
+# the keyword s[a..a + n] spells, as a static string ("": not a keyword): a keyword's token
+# text is never copied out of its line
+fn kw_text(s: Str, a: Int, n: Int) -> Str:
+  let c = s[a]
+  if n == 2:
+    if c == 'f' and s[a..a + 2] == "fn": return "fn"
+    if c == 'i' and s[a..a + 2] == "if": return "if"
+    if c == 'i' and s[a..a + 2] == "in": return "in"
+    if c == 'b' and s[a..a + 2] == "by": return "by"
+    if c == 'o' and s[a..a + 2] == "or": return "or"
+    return ""
+  if n == 3:
+    if c == 'l' and s[a..a + 3] == "let": return "let"
+    if c == 'v' and s[a..a + 3] == "var": return "var"
+    if c == 'f' and s[a..a + 3] == "for": return "for"
+    if c == 'a' and s[a..a + 3] == "and": return "and"
+    if c == 'n' and s[a..a + 3] == "not": return "not"
+    if c == 'n' and s[a..a + 3] == "nil": return "nil"
+    return ""
+  if n == 4:
+    if c == 't' and s[a..a + 4] == "type": return "type"
+    if c == 'e' and s[a..a + 4] == "elif": return "elif"
+    if c == 'e' and s[a..a + 4] == "else": return "else"
+    if c == 't' and s[a..a + 4] == "true": return "true"
+    if c == 'f' and s[a..a + 4] == "fail": return "fail"
+    return ""
+  if n == 5:
+    if c == 'c' and s[a..a + 5] == "const": return "const"
+    if c == 'w' and s[a..a + 5] == "while": return "while"
+    if c == 'b' and s[a..a + 5] == "break": return "break"
+    if c == 'f' and s[a..a + 5] == "false": return "false"
+    if c == 'm' and s[a..a + 5] == "match": return "match"
+    return ""
+  if n == 6:
+    if c == 'r' and s[a..a + 6] == "return": return "return"
+    if c == 't' and s[a..a + 6] == "throws": return "throws"
+    return ""
+  if n == 8:
+    if c == 'c' and s[a..a + 8] == "continue": return "continue"
+    return ""
+  return ""
+
+# the operator s[a..a + n] (op_len), as a static string for the one-byte ones and the commonest
+# two-byte ones ("": any other)
+fn op_text(s: Str, a: Int, n: Int) -> Str:
+  let c = s[a]
+  if n == 1:
+    match c:
+      '-': return "-"
+      '+': return "+"
+      '*': return "*"
+      '/': return "/"
+      '%': return "%"
+      '<': return "<"
+      '>': return ">"
+      '=': return "="
+      '(': return "("
+      ')': return ")"
+      '[': return "["
+      ']': return "]"
+      '{': return "{{"
+      '}': return "}}"
+      ',': return ","
+      ':': return ":"
+      '.': return "."
+      '?': return "?"
+      '&': return "&"
+      '|': return "|"
+      '^': return "^"
+      _: return ""
+  if n == 2:
+    let d = s[a + 1]
+    if c == '=' and d == '=': return "=="
+    if c == '!' and d == '=': return "!="
+    if c == '<' and d == '=': return "<="
+    if c == '>' and d == '=': return ">="
+    if c == '+' and d == '=': return "+="
+    if c == '-' and d == '=': return "-="
+    if c == '*' and d == '=': return "*="
+    if c == '/' and d == '=': return "/="
+    if c == '.' and d == '.': return ".."
+    if c == '-' and d == '>': return "->"
+    if c == '=' and d == '>': return "=>"
+    if c == '<' and d == '<': return "<<"
+    if c == '>' and d == '>': return ">>"
+    if c == '?' and d == '.': return "?."
+  return ""
+
 fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
   var toks: [Tok] = []
   var indents = [0]
@@ -633,6 +721,8 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
   var full = src
   if at_line == 0: full = expand_triple(ctx, src, base)
   var lines = split_lines(full)
+  # (about one token for every 4 to 7 bytes of source)
+  toks.reserve(full.len / 4 + 8)
   for li in 0..lines.len:
     var ln = li + 1 + base
     if at_line > 0: ln = at_line
@@ -743,7 +833,12 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
       if kind == "ws" or kind == "comment":
         pos = end
         continue
-      var text = line[pos..end]
+      var text = ""
+      if kind == "op": text = op_text(line, pos, end - pos)
+      elif kind == "name":
+        text = kw_text(line, pos, end - pos)
+        if text != "": kind = "kw"
+      if text == "": text = line[pos..end]
       pos = end
       if kind == "raw":
         # (the ordinary literal of the same text: raw_plain)
@@ -752,7 +847,6 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
         text = "\"" + raw_plain(text[h + 1..text.len - h]) + "\""
         kind = "str"
       if kind == "name" and has_dunder(text): report(ctx, ln, "'" + text + "': names can't contain '__' (Vu uses it to name things from modules)")
-      if kind == "name" and is_keyword(text): kind = "kw"
       # par is a keyword only before for (par for i in ...): elsewhere it's a name like any other
       if kind == "kw" and text == "for" and toks.len > 0 and toks[toks.len - 1].k == "name" and toks[toks.len - 1].v == "par" and toks[toks.len - 1].line == ln:
         toks[toks.len - 1].k = "kw"
@@ -3722,26 +3816,52 @@ fn fresh_copy(var p: Parser, e: Node) -> Node:
   for k in e.kids: n.kids.push(fresh_copy(&p, k))
   return n
 
-fn level_has(level: Int, v: Str) -> Bool:
-  if level == 0: return v == "|"
-  if level == 1: return v == "^"
-  if level == 2: return v == "&"
-  if level == 3: return v == "<<" or v == ">>" or v == ">>>"
-  if level == 4: return v == "+" or v == "-" or v == "+%" or v == "-%"
-  return v == "*" or v == "/" or v == "%" or v == "*%"
+# The level of the binary operator at p (0 |, 1 ^, 2 &, 3 shifts, 4 + -, 5 * / %), -1 for none.
+fn bin_level(p: Parser) -> Int:
+  let j = min(p.i, p.toks.len - 1)
+  if p.toks[j].k != "op": return -1
+  let n = p.toks[j].v.len
+  let c = p.toks[j].v[0] if n > 0 else ' '
+  if n == 1:
+    match c:
+      '|': return 0
+      '^': return 1
+      '&': return 2
+      '+': return 4
+      '-': return 4
+      '*': return 5
+      '/': return 5
+      '%': return 5
+      _: return -1
+  if p.toks[j].v == "<<" or p.toks[j].v == ">>" or p.toks[j].v == ">>>": return 3
+  if p.toks[j].v == "+%" or p.toks[j].v == "-%": return 4
+  if p.toks[j].v == "*%": return 5
+  return -1
 
+# Binary operators of level `level` and above, all left-associative: precedence climbing, which
+# makes the tree (and its nodes, in the same order) that a recursive descent of one function a level
+# would, with one call an operand instead of six.
 fn parse_binary(var p: Parser, level: Int) -> Node:
-  if level == 6: return parse_unary(&p)
-  var left = parse_binary(&p, level + 1)
-  while pk(p, 0, "op") and level_has(level, p.toks[min(p.i, p.toks.len - 1)].v):
+  let left = parse_unary(&p)
+  return bin_climb(&p, level, left)
+
+fn bin_climb(var p: Parser, lo: Int, own first: Node) -> Node:
+  var left = first
+  var lv = bin_level(p)
+  while lv >= lo:
     let ln = cur_line(p)
     let op = take_v(&p)
-    let r = parse_binary(&p, level + 1)
+    var r = parse_unary(&p)
+    var nx = bin_level(p)
+    while nx > lv:
+      r = bin_climb(&p, lv + 1, r)
+      nx = bin_level(p)
     var nb = new_node(&p, "bin", ln)
     nb.op = op
     nb.kids.push(left)
     nb.kids.push(r)
     left = nb
+    lv = nx
   return left
 
 fn parse_unary(var p: Parser) -> Node:
@@ -3761,6 +3881,7 @@ fn parse_unary(var p: Parser) -> Node:
 fn parse_postfix(var p: Parser) -> Node:
   var e = parse_primary(&p)
   while true:
+    if p.toks[p.i].k != "op": return e
     if at_op(p, "("):
       let ln = take_line(&p)
       var c = new_node(&p, "call", ln)
@@ -3978,6 +4099,15 @@ fn parse_setlit(var p: Parser, line: Int, own first: Node) -> Node:
   expect(&p, "op", "}}", "'}}' to end the set literal")
   return n
 
+# the character escape_char gives, as text
+fn escape_text(c: Int) -> Str:
+  if c == 10: return "\n"
+  if c == 9: return "\t"
+  if c == 13: return "\r"
+  if c == 92: return "\\"
+  if c == 34: return "\""
+  return "\0"
+
 fn escape_char(c: Byte) -> Int:
   if c == 'n': return 10
   if c == 't': return 9
@@ -4077,7 +4207,8 @@ fn scan_interp(s: Str, from: Int) -> Int:
   return -1
 
 fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
-  var buf: [Byte] = []
+  # (the text so far, plain runs copied in one piece)
+  var buf = ""
   var i = 0
   while i < raw.len:
     let c = raw[i]
@@ -4088,11 +4219,11 @@ fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
         var shown = ""
         if i + 1 < raw.len: shown = raw[i + 1..min(i + 1 + utf8_len(raw[i + 1]), raw.len)]
         report(p.ctx, line, "unknown escape '\\" + shown + "' in string")
-      buf.push(byte(nxt))
+      buf += escape_text(nxt)
       i += 2
     elif c == '{':
       if i + 1 < raw.len and raw[i + 1] == '{':
-        buf.push('{')
+        buf += "{{"
         i += 2
         continue
       let j = scan_interp(raw, i + 1) - 1   # the matching '}'
@@ -4164,9 +4295,8 @@ fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
       if inner.len == 0: report(p.ctx, line, "empty '{{}}' in string")
       if buf.len > 0:
         var tx = new_node(&p, "text", line)
-        tx.v = str(buf)
+        swap(&tx.v, &buf)
         n.kids.push(tx)
-        buf = []
       var toks = lex(p.ctx, inner, line, 0)
       for var tk in toks: tk.line = line
       let save_i = p.i
@@ -4188,16 +4318,18 @@ fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
       i = j + 1
     elif c == '}':
       if i + 1 < raw.len and raw[i + 1] == '}':
-        buf.push('}')
+        buf += "}}"
         i += 2
         continue
       report(p.ctx, line, "single '}}' in string (write '}}}}' for a literal brace)")
     else:
-      buf.push(c)
-      i += 1
+      var k = i + 1
+      while k < raw.len and raw[k] != '\\' and raw[k] != '{' and raw[k] != '}': k += 1
+      buf += raw[i..k]
+      i = k
   if buf.len > 0:
     var tx = new_node(&p, "text", line)
-    tx.v = str(buf)
+    swap(&tx.v, &buf)
     n.kids.push(tx)
 
 fn last_colon(s: Str) -> Int:

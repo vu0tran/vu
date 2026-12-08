@@ -13,7 +13,7 @@ fn run_block(var g: G, b: Node) -> Bool:
       if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes" and not (v in g.stack_vars):
         emit(&g, local_drop(g, v))
       j -= 1
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   var u = sc.unfreeze.len - 1
   while u >= 0:
     g.vars[sc.unfreeze[u]].frozen.pop()
@@ -40,11 +40,18 @@ fn fp_ok(st: Node, counts: {Str: Int}) -> {Str: Bool}:
   for nm, ps in paths:
     if nm in bad or counts.get(nm, 0) < 2 or ps.len != counts[nm]: continue
     var good = true
-    for a in 0..ps.len:
+    var a = 0
+    while good and a < ps.len:
       for b in 0..ps.len:
-        if a != b and (ps[a] == ps[b] or ps[b].startswith(ps[a] + ".")): good = false
+        if a != b and path_under(ps[b], ps[a]): good = false
+      a += 1
     if good: ok[nm] = true
   return ok
+
+# whether field path x is p or a path under it (p.a, p.a.b)
+fn path_under(x: Str, p: Str) -> Bool:
+  if x.len == p.len: return x == p
+  return x.len > p.len and x[p.len] == '.' and x.startswith(p)
 
 fn fp_walk(e: Node, counts: {Str: Int}, var paths: {Str: [Str]}, var bad: {Str: Bool}):
   if e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn":
@@ -299,11 +306,11 @@ fn compr_type(var g: G, n: Node) -> Str:
     if names[j] != "_" and lookup(g, names[j]) < 0:
       let cn = "u" + tmp(&g)
       let v = new_var(&g, names[j], tys[j], cn, "local", false, false, n.line)
-      g.scopes[si].vars[names[j]] = v
+      scope_set(&g, names[j], v)
   let body = n.kids[n.kids.len - 1]
   var r = ""
   if body.kids.len > 0: r = compr_type(&g, body.kids[0])
-  g.scopes.pop()
+  pop_scope(&g)
   return r
 
 # A comprehension, just before the statement holding it: var $cN: T = [] (or {}) and its loop, run as
@@ -1006,7 +1013,7 @@ fn fj_join(var g: G, s2: Node) -> Bool:
   nm.name = "$fj" + res
   add.kids[1] = nm
   stmt(&g, add)
-  g.scopes.pop()
+  pop_scope(&g)
   close(&g)
   # (timed, or under a timed call: in order, with the site's calls, which may fork once it's on)
   open(&g, "else if (" + c[0] + ") {{")
@@ -1877,7 +1884,7 @@ fn s_match(var g: G, n: Node) -> Bool:
     if not block(&g, n.kids[dflt].kids[0], false): ends.push(snapshot(g))
     restore(&g, snap)
     close(&g)
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
   close(&g)
   return finish_ends(&g, ends)
@@ -2039,7 +2046,7 @@ fn match_values(var g: G, n: Node) -> Bool:
   if not block(&g, n.kids[dflt].kids[0], false): ends.push(snapshot(g))
   restore(&g, snap)
   close(&g)
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
   close(&g)
   return finish_ends(&g, ends)
@@ -2102,7 +2109,7 @@ fn match_result(var g: G, n: Node) -> Bool:
     if not run_block(&g, arm.kids[0]): ends.push(snapshot(g))
     restore(&g, snap)
     close(&g)
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
   close(&g)
   return finish_ends(&g, ends)
@@ -2251,7 +2258,7 @@ fn s_select(var g: G, n: Node) -> Bool:
     open(&g, "else {{")
     emit(&g, "vu_fail({n.line}, \"select: no arm went ahead\");")
     close(&g)
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
   close(&g)
   return finish_ends(&g, ends)
@@ -3532,7 +3539,7 @@ fn each_lent(var g: G, n: Node) -> Bool:
     let v = order[j]
     if g.vars[v].kind == "local" and not is_copy(g, g.vars[v].ty) and g.vars[v].state != "yes": emit(&g, local_drop(g, v))
     j -= 1
-  g.scopes.pop()
+  pop_scope(&g)
   close(&g)
   return true
 
@@ -4026,7 +4033,7 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
     if not div: ends.push(snapshot(g))
     restore(&g, snapc)
     close(&g)
-    let sc = g.scopes.pop()
+    let sc = take_scope(&g)
     emit_drops_scope(&g, sc)
     var u = sc.unfreeze.len - 1
     while u >= 0:
@@ -4040,7 +4047,7 @@ fn if_chain(var g: G, n: Node, var ends: [Snap]):
     merge(&g, [snap_copy(snap), after])
     if okv == "": ends.push(snapshot(g))
     else: else_open(&g, n, &ends, "if (!" + okv + ") {{")
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
   close(&g)
 
@@ -7566,7 +7573,7 @@ fn chase_loop(var g: G, n: Node) -> Bool:
     else:
       let v = value(&g, site.args[i], t)
       emit(&g, sc[i] + " = " + v.code + ";")
-  g.scopes.pop()
+  pop_scope(&g)
   push_scope(&g, false)
   for i in 0..sn.len:
     let sv = new_var(&g, sn[i], st[i], sc[i], "local", i >= np, false, n.line)
@@ -7575,7 +7582,7 @@ fn chase_loop(var g: G, n: Node) -> Bool:
     let vn0 = chase_rename(&g, ch.vinit[i], ren)
     let v = value(&g, vn0, ch.vtys[i])
     emit(&g, sc[np + i] + " = " + v.code + ";")
-  g.scopes.pop()
+  pop_scope(&g)
   emit(&g, on + "[" + j + "] = 1; " + live + "++; " + ip + "++;")
   emit(&g, "if (" + bad + "[" + j + "]) goto " + res + "_end;")
   if pf != "": emit(&g, pf)
@@ -7603,7 +7610,7 @@ fn chase_loop(var g: G, n: Node) -> Bool:
   else:
     let sp0 = chase_rename(&g, ch.step, ren)
     chase_gen(&g, sp0, sn, sc, np, fret, res, hops, bad + "[" + j + "]", pf)
-  g.scopes.pop()
+  pop_scope(&g)
   close(&g)
   g.spec = sspec
   g.spec_flag = sflag
@@ -7625,7 +7632,7 @@ fn chase_loop(var g: G, n: Node) -> Bool:
   g.loops.push(Loop([], [], false))
   block(&g, body, false)
   g.loops.pop()
-  g.scopes.pop()
+  pop_scope(&g)
   emit(&g, q + "++;")
   close(&g)
   g.call_subst.remove(site.call.id)
@@ -7656,7 +7663,7 @@ fn chase_loop(var g: G, n: Node) -> Bool:
   g.chase_skip[n.id] = true
   s_range(&g, r2)
   g.chase_skip.remove(n.id)
-  g.scopes.pop()
+  pop_scope(&g)
   close(&g)
   if g.rep_on and g.rep_mute == 0 and g.reports.len > 0:
     let last = g.reports.len - 1
@@ -7762,7 +7769,7 @@ fn chase_gen(var g: G, s: Node, sn: [Str], sc: [Str], np: Int, rty: Str, res: St
     let bv = new_var(&g, s.name, lt[0..lt.len - 1], bn, "ref", false, true, s.line)
     declare(&g, bv)
     chase_gen(&g, s.kids[1], sn, sc, np, rty, res, hops, flag, pf)
-    g.scopes.pop()
+    pop_scope(&g)
     close(&g)
     open(&g, "else {{")
     chase_gen(&g, s.kids[2], sn, sc, np, rty, res, hops, flag, pf)
@@ -8280,7 +8287,7 @@ fn each_str_pf(var g: G, n: Node) -> Bool:
         t = t.replace("vu_" + f + "_" + mt + "(", "vu_" + f + "p_" + mt + "(" + extra)
       g.lines[j] = t
   close(&g)
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
   close(&g)
   for m in names: rep_note(&g, "lookups in " + m + " fetched ahead in 3 stages")
@@ -8797,7 +8804,7 @@ fn each_split(var g: G, n: Node) -> Bool:
   let lpi = g.loops.pop()
   if root >= 0: g.vars[root].frozen.pop()
   close(&g)
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
   close(&g)
   let ends = ends_of(g, div, lpi.cont)
@@ -8978,7 +8985,7 @@ fn s_each(var g: G, n: Node) -> Bool:
   let lpi = g.loops.pop()
   if root >= 0: g.vars[root].frozen.pop()
   close(&g)
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
   close(&g)
   let ends = ends_of(g, div, lpi.cont)
@@ -9771,7 +9778,7 @@ fn lix_range(var g: G, n: Node) -> Int:
   r.kids.push(copy_node(n.kids[2]))
   let d = s_range(&g, r)
   lix_note(&g, n.line, "a search of " + m.list + ": through its index once that pays")
-  let sc = g.scopes.pop()
+  let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
   close(&g)
   if d: return 2

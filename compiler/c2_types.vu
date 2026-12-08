@@ -50,6 +50,10 @@ type Scope:
   soft_roots: [Int]
   soft_owns: [Str]
   soft_paths: [Str] = []   # the fields the view's string is under in its variable (".f_a.f_b"), or "?" (soft_path)
+  # the names declared here, in order, and what g.live held for each before (-1: nothing), put back
+  # when the scope ends (pop_scope)
+  undo_k: [Str] = []
+  undo_v: [Int] = []
 
 type Place:
   ok: Bool
@@ -473,6 +477,7 @@ type G:
   pf_ev: [Str] = []         # the C pointer: (VC *)1 not looked up yet, NULL missing, else the entry's value
   pf_vt: [Str] = []         # its C value type
   pf_off: [Int] = []        # > 0: not used (a statement being made may change the map or the key)
+  live: {Str: Int} = {}     # each name's variable in the innermost scope declaring it (lookup, scope_set)
 
 fn new_gen(ctx: Ctx, var files: [Ctx]) -> G:
   var cps: [Str] = []
@@ -1999,12 +2004,31 @@ fn close(var g: G):
 
 # ============================================================================ scopes and ownership state
 
+# (g.live holds each name's variable in the innermost scope that declares it: names are declared only
+# in the innermost scope, so the latest declaration still live is that one)
 fn lookup(g: G, name: Str) -> Int:
-  var i = g.scopes.len - 1
-  while i >= 0:
-    if name in g.scopes[i].vars: return g.scopes[i].vars[name]
-    i -= 1
-  return -1
+  return g.live.get(name, -1)
+
+# The innermost scope ends: the names it declared stand for what they did before.
+fn pop_scope(var g: G):
+  let sc = take_scope(&g)
+
+fn take_scope(var g: G) -> Scope:
+  var sc = g.scopes.pop()
+  var j = sc.undo_k.len - 1
+  while j >= 0:
+    if sc.undo_v[j] < 0: g.live.remove(sc.undo_k[j])
+    else: g.live[sc.undo_k[j]] = sc.undo_v[j]
+    j -= 1
+  return sc
+
+# name stands for variable v in the innermost scope
+fn scope_set(var g: G, name: Str, v: Int):
+  let si = g.scopes.len - 1
+  g.scopes[si].undo_k.push(name + "")
+  g.scopes[si].undo_v.push(g.live.get(name, -1))
+  g.live[name] = v
+  g.scopes[si].vars[name] = v
 
 # user names always start with v_; _ and the hidden variables of hoisted ? ($t1) get temporaries
 fn var_cname(var g: G, name: Str) -> Str:
@@ -2032,9 +2056,8 @@ fn declare(var g: G, v: Int):
     g.index.push(IndexEntry("var", name + "", "", "", lnum(g.vars[v].line), 0, tn(g.vars[v].ty), "", []))
   var key = name + ""
   if name == "_": key = g.vars[v].cname + ""
-  let si = g.scopes.len - 1
-  g.scopes[si].vars[key] = v
-  g.scopes[si].order.push(v)
+  scope_set(&g, key, v)
+  g.scopes[g.scopes.len - 1].order.push(v)
 
 # The aggregate consts a function's or closure's body names, as read-only variables of kind const (a
 # local may shadow one): C_NAME points at the value, built before main runs (agg_const).

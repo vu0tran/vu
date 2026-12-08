@@ -347,6 +347,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
     g.hc_names = {}
   else: jview_scan(&g, node, params)
   g.scopes = []
+  g.live = {}
   push_scope(&g, false)
   declare_consts(&g, node.kids[1])
   if not g.lean:
@@ -1728,6 +1729,7 @@ fn has_call(e: Node) -> Bool:
 fn gen_consts(var g: G, items: [Node]) -> [Str]:
   var out: [Str] = []
   g.scopes = []
+  g.live = {}
   push_scope(&g, false)
   g.loops = []
   g.lines = []
