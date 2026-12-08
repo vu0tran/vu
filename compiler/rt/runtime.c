@@ -2109,6 +2109,10 @@ static inline int vu_b16_run(vu_b16 m) {
 }
 static inline int vu_b16_all(vu_b16 m) { return _mm_movemask_epi8((__m128i)m) == 0xFFFF; }
 static inline int vu_b16_none(vu_b16 m) { return _mm_movemask_epi8((__m128i)m) == 0; }
+static inline int64_t vu_b16_sum(vu_b16 m) {   /* the 16 lanes added up */
+    __m128i t = _mm_sad_epu8((__m128i)m, _mm_setzero_si128());
+    return (int64_t)_mm_cvtsi128_si32(t) + (int64_t)_mm_extract_epi16(t, 4);
+}
 #elif defined(__ARM_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #include <arm_neon.h>
 static inline int vu_b16_run(vu_b16 m) {
@@ -2118,6 +2122,7 @@ static inline int vu_b16_run(vu_b16 m) {
 }
 static inline int vu_b16_all(vu_b16 m) { return vminvq_u8((uint8x16_t)m) == 0xFF; }
 static inline int vu_b16_none(vu_b16 m) { return vmaxvq_u8((uint8x16_t)m) == 0; }
+static inline int64_t vu_b16_sum(vu_b16 m) { return (int64_t)vaddlvq_u8((uint8x16_t)m); }   /* the 16 lanes added up */
 #else
 static inline int vu_b16_all(vu_b16 m) {
     uint64_t w[2];
@@ -2128,6 +2133,11 @@ static inline int vu_b16_none(vu_b16 m) {
     uint64_t w[2];
     memcpy(w, &m, 16);
     return (w[0] | w[1]) == 0;
+}
+static inline int64_t vu_b16_sum(vu_b16 m) {   /* the 16 lanes added up */
+    int64_t t = 0;
+    for (int k = 0; k < 16; k++) t += m[k];
+    return t;
 }
 static inline int vu_b16_run(vu_b16 m) {
     uint64_t w[2];
@@ -2612,16 +2622,28 @@ static int64_t vu_str_find_from(const vu_str *s, const vu_str *sub, int64_t star
     const void *p = vu_memmem(s->data + start, (size_t)(s->len - start), sub->data, (size_t)sub->len);
     return p ? (int64_t)((const uint8_t *)p - s->data) : -1;
 }
+/* How many bytes c are in p[0..n): 16 at a time, the matches counted in byte lanes (a lane's 0xFF
+   subtracted adds 1) and the lanes added up every 255 blocks, before any can wrap. (The plain loop
+   the C compiler vectorizes widens every lane to 64 bits: several times the instructions.) */
+static int64_t vu_count_byte(const uint8_t *p, int64_t n, uint8_t c) {
+    int64_t total = 0, i = 0;
+    const vu_b16 cv = vu_b16_splat(c);
+    while (n - i >= 16) {
+        int64_t blocks = (n - i) / 16;
+        if (blocks > 255) blocks = 255;
+        vu_b16 acc = vu_b16_splat(0);
+        for (int64_t b = 0; b < blocks; b++, i += 16) acc -= (vu_b16)(vu_b16_load(p + i) == cv);
+        total += vu_b16_sum(acc);
+    }
+    for (; i < n; i++) total += p[i] == c;
+    return total;
+}
 /* s.count(sub): how many times sub appears, not overlapping; for "" one more than the characters,
    as in Python. */
 static int64_t vu_str_count(const vu_str *s, const vu_str *sub) {
     if (sub->len == 0) return vu_char_count(s) + 1;
     int64_t n = 0;
-    if (sub->len == 1) {   /* one byte: a counting loop the C compiler vectorizes */
-        uint8_t c = sub->data[0];
-        for (int64_t i = 0; i < s->len; i++) n += s->data[i] == c;
-        return n;
-    }
+    if (sub->len == 1) return vu_count_byte(s->data, s->len, sub->data[0]);
     for (int64_t i = 0; i + sub->len <= s->len;) {
         const void *p = vu_memmem(s->data + i, (size_t)(s->len - i), sub->data, (size_t)sub->len);
         if (!p) break;

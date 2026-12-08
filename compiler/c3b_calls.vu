@@ -1105,7 +1105,76 @@ fn lend_args_plain(e: Node, lit: Int) -> Bool:
   return true
 
 fn call_user(var g: G, e: Node, name: Str, allow_throw: Bool) -> CT:
-  return call_user_or_spawn(&g, e, name, allow_throw, 0)
+  let r = call_user_or_spawn(&g, e, name, allow_throw, 0)
+  return once_call(&g, e, name, r)
+
+# ---- calls computed once: a pure function called with constant arguments (literals, consts, text
+# joined from them) gives the same value every time, so the first call's value is kept, at the call,
+# and later calls get a copy of it (ints(TABLE) in a function run for every input parsed: the table
+# parsed once). Pure as `vu check --pure` says (pw_false), aborting allowed: a call that panics or
+# exits never reaches the keeping, and does the same every time. Only functions with a loop or a call
+# in them (a smaller one is worth less than the check, and the C compiler folds it), returning a
+# number, Bool, Byte, plain struct or enum, Str, a list of those or a list of Strs; a value over 1 MB
+# (a list's elements, a Str's bytes) or a list of over 4,096 Strs is never kept. Threads: the first to
+# finish keeps it (a compare-and-swap), the others compute their own until it's there.
+fn once_prepare(var g: G, items: [Node]):
+  if g.pw_false.len == 0 or g.index_on or g.spec: return
+  var found: [Str] = []
+  for name, f in g.fns:
+    if name == "main" or f.item < 0 or f.fails or name in g.extern_fns or name in g.fn_inst: continue
+    let it = items[f.item]
+    if it.op == "extern" or it.k != "fn" or it.kids.len < 2: continue
+    let w = g.pw_false.get(name, "?")
+    if w != "" and not w.startswith("aborts"): continue
+    if not once_ret_ok(g, f.ret): continue
+    if once_worth(g, it.kids[1]): found.push(name + "")
+  for name in found: g.once_fns[name] = true
+
+fn once_ret_ok(g: G, t: Str) -> Bool:
+  if t == "Str" or t == "Int" or t == "Float" or t == "Bool" or t == "Byte": return true
+  if tkind(g, t) == "list":
+    let el = inner_of(t)
+    return el == "Str" or el == "Int" or el == "Float" or el == "Bool" or el == "Byte"
+  return false
+
+# A loop somewhere in a function's body, a call to a function of the program, or a call of a Str
+# method that goes over the string (not chr(1) alone: kept, it would cost a copy for nothing).
+fn once_worth(g: G, e: Node) -> Bool:
+  if e.k == "while" or e.k == "for" or e.k == "compr": return true
+  if e.k == "call" and e.kids.len > 0:
+    let f = e.kids[0]
+    if f.k == "name" and (f.name in g.fns or f.name in g.gfn_nodes): return true
+    if f.k == "field":
+      let m = f.name
+      if m == "split" or m == "replace" or m == "join" or m == "find" or m == "rfind" or m == "count" or m == "upper" or m == "lower" or m == "chars" or m == "codes" or m == "char_count" or m == "is_utf8" or m == "hex": return true
+      if f.name2 != "" and f.name2 in g.fns: return true
+  for k in e.kids:
+    if once_worth(g, k): return true
+  return false
+
+fn once_call(var g: G, e: Node, name: Str, own r: CT) -> CT:
+  if not (name in g.once_fns) or r.ty != g.fns[name].ret: return r
+  for j in 0..nargs_of(e):
+    let a = e.kids[j + 1].kids[0]
+    if not lit_const(g, a) and not fixed_text(g, a): return r
+  let t = r.ty + ""
+  let cty = ct(g, t)
+  let st = tmp(&g)
+  let sv = tmp(&g)
+  let rv = tmp(&g)
+  let z = tmp(&g)
+  var big = ""
+  if t == "Str": big = rv + ".len > (1 << 20)"
+  elif tkind(g, t) == "list" and inner_of(t) == "Str": big = rv + ".len > 4096"
+  elif tkind(g, t) == "list": big = "(uint64_t)" + rv + ".len > (1u << 20) / sizeof(" + rv + ".data[0])"
+  var keep = sv + " = " + cp_expr(&g, t, "&" + rv) + "; __atomic_store_n(&" + st + ", 2, __ATOMIC_RELEASE);"
+  if big != "": keep = "if (" + big + ") __atomic_store_n(&" + st + ", 3, __ATOMIC_RELAXED); else {{ " + keep + " }}"
+  var code = "({{ static int " + st + "; static " + cty + " " + sv + "; " + cty + " " + rv + "; "
+  code += "if (__atomic_load_n(&" + st + ", __ATOMIC_ACQUIRE) == 2) " + rv + " = " + cp_expr(&g, t, "&" + sv) + "; "
+  code += "else {{ " + rv + " = " + r.code + "; int " + z + " = 0; "
+  code += "if (__atomic_compare_exchange_n(&" + st + ", &" + z + ", 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {{ " + keep + " }} }} "
+  code += rv + "; }})"
+  return CT(code, t)
 
 fn call_user_or_spawn(var g: G, e: Node, name: Str, allow_throw: Bool, spawn_line: Int) -> CT:
   # (main runs once, as the program starts: its last drops are the program's end, exit_drop)
