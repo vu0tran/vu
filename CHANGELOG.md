@@ -12892,7 +12892,7 @@ cold release build of vuc.vu) started last, at 12.8 s.
 
 A `par for` in the compiler means the compiler itself is built with `-DVU_PAR` and loses
 `VU_ONE_THREAD`. Its per-thread state is thread-local again, which on arm64 macOS is the inline TSD
-read of round 14A, not plain statics. That costs instructions everywhere (minimum of 3 runs, instructions
+read (VU_FTL), not plain statics. That costs instructions everywhere (minimum of 3 runs, instructions
 retired):
 
 | run | before | after | change |
