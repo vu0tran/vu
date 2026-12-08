@@ -12958,6 +12958,18 @@ Two measurements that don't depend on the load as much:
     closure. Both run the same with `VU_SPLIT=always VU_SPLIT_LINES=40` (11 parts) and `VU_SPLIT=off`,
     in debug and release.
 
+- **Suites.**
+  - run_targeted.sh: 1818 passed, 0 failed.
+  - run_selfhost.sh: fixed point, threaded compiler, seed up to date, seed rebuild all ok; 121 of 122
+    edge cases. The one that isn't is r22_13_chain_20000: this machine's Apple clang crashes on it,
+    with the old compiler too.
+  - run_split.sh: 21 passed, 1 failed. The failure is "no static state in the header the parts
+    include": vgolint's `fn_sc_g1__lookup_name__rs` is a tried copy (VU_FNI) in the header, and has a
+    static `vu_rsite`, the par site's record of its tries from round 14A. The old compiler's C has the
+    same static and fails the same way, so it isn't from this round. Each part keeping its own record
+    only changes the par site's guesses, not results. But split_state.py's list should allow it, or the
+    tried copies should take the site from part 0.
+
 ### Attack rounds
 
 1. The seed didn't compile: `vu_par_run` was undeclared without `-DVU_PAR`. Fixed with the fallback
