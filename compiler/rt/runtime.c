@@ -2538,6 +2538,21 @@ static inline const uint8_t *vu_find_byte(const uint8_t *p, uint8_t c, size_t n)
         if (p[i] == c) return p + i;
     return NULL;
 }
+/* p[0..n) == q[0..n) for a needle's candidate place: two overlapping loads a side for 4 to 16 bytes
+   (most needles), memcmp for the rest. */
+static inline bool vu_mem_eq(const uint8_t *p, const uint8_t *q, size_t n) {
+    if (n >= 8 && n <= 16) {
+        uint64_t x0, y0, x1, y1;
+        memcpy(&x0, p, 8); memcpy(&y0, q, 8); memcpy(&x1, p + n - 8, 8); memcpy(&y1, q + n - 8, 8);
+        return ((x0 ^ y0) | (x1 ^ y1)) == 0;
+    }
+    if (n >= 4 && n < 8) {
+        uint32_t x0, y0, x1, y1;
+        memcpy(&x0, p, 4); memcpy(&y0, q, 4); memcpy(&x1, p + n - 4, 4); memcpy(&y1, q + n - 4, 4);
+        return ((x0 ^ y0) | (x1 ^ y1)) == 0;
+    }
+    return memcmp(p, q, n) == 0;
+}
 /* memmem's second stage (vu_memmem, below, when the needle's rarest byte keeps showing up in the
    wrong places, and for needles over 32 bytes): 16 places at a time, a place is a candidate only if
    the needle's first, last and rarest bytes are all there (three vector compares, Wojciech Muła's
@@ -2561,7 +2576,7 @@ static const void *vu_memmem3(const uint8_t *h, size_t n, const uint8_t *s, size
         int k = vu_b16_run(~c);
         if (k == 16) { at += 16; continue; }
         at += k;
-        if (memcmp(at, s, m) == 0) return at;
+        if (vu_mem_eq(at, s, m)) return at;
         at++;
         if (++misses * m > 512 + 2 * (size_t)(at - from)) return memmem(at, n - (size_t)(at - h), s, m);
     }
@@ -2588,7 +2603,7 @@ static const void *vu_memmem(const void *hay, size_t n, const void *nd, size_t m
         p = vu_find_byte(p, rare, (size_t)(last - p) + 1);
         if (!p) return NULL;
         const uint8_t *at = p - j;
-        if (at[0] == s[0] && memcmp(at, s, m) == 0) return at;
+        if (at[0] == s[0] && vu_mem_eq(at, s, m)) return at;
         p++;
         if (++misses > 4 + (size_t)(p - h) / 64) return vu_memmem3(h, n, s, m, j, at + 1);
     }
