@@ -1,0 +1,29 @@
+# attack: strings lent through wrappers with var parameters (outer -> full -> get), held in lets while the list and map they point into are replaced and the list changed inside the call, then sliced: each let must take its own copy first (checked in Python)
+# expect: output aaab,m0mo,Mo1oz,zz3m,m3mr,Mre4n,n5-m,m6mo,M
+type Db:
+  names: [Str]
+  alias: {Int: Str}
+
+fn get(d: Db, i: Int) -> Str:
+  if i in d.alias: return d.alias[i]
+  return d.names[i % d.names.len]
+
+fn full(var d: Db, i: Int) -> Str:
+  if i == 3: d.names[0] = "zz{i}"
+  return get(d, i)
+
+fn outer(var d: Db, i: Int) -> Str:
+  return full(&d, i)
+
+fn main():
+  var d = Db(["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbb", "cccccccccccccccccccccccccccccccccccccc"], {})
+  d.alias[5] = "alias-five-long-enough-to-be-heap-xxxxxxxxxxxxxxx"
+  var out = ""
+  for i in 0..8:
+    let v = outer(&d, i)
+    let w = full(&d, i + 1)
+    d.names = ["n{i}-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "m{i}mm", "o{i}oo"]
+    d.alias[5] = "re{i}-yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+    out = out + v[0..3] + w[0..1] + ","
+    if outer(&d, i) == "m{i}mm": out = out + "M"
+  print(out)

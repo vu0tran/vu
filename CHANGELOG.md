@@ -11126,3 +11126,58 @@ three filter positions by byte rank (slower), going straight to the vector stage
 **Risks.** Once-calls trust the purity analysis: a function it wrongly calls pure would now run once.
 Kept values live until the process exits (at most about 1 MB each, one per call site). Checked on
 macOS arm64 only; the SSE2 and portable paths of `vu_b16_none`/`vu_b16_sum` were not run.
+## Faster: small Str wrappers lend; where vtsc's time goes (branch vu-tsc11)
+
+**Small wrappers lend.** A function that returns a parameter's string or a field reached through it
+(fn_f__v) now also lends when it is a short wrapper whose returns are either a literal or another
+lending function's call. vtsc's `nm(c, id)` is the shape: `if id < 0: return ""`, then
+`return name_text(c, id)`. This is commit 346370a5's wrapper lending, left out of vu-share10, with a
+size limit added (40 nodes, `VR_WRAP_NODES` in c5_build.vu). A lending copy is a second copy of the
+function. Without the limit, the compiler's own C grew 8% for 0.15% on vgolint. With it, the C grows
+0.75% (vuc_seed.c is 313,589 → 315,928 lines).
+
+Measured against main 1b93b89b on a plain `--release` build (instructions retired, Apple M1 Max,
+medians of 5 alternated runs, outputs identical every run):
+
+| program | before | after |
+|---|---|---|
+| vlint --type-aware (13 type-aware rules, 600 generated modules, caches off) | 5.290 G | 5.216 G (-1.39%) |
+| vtsc -p on the same 600 modules | 3.832 G | 3.797 G (-0.92%) |
+| vtsc, other workloads (generated, a narrowing test, two large vtests) | | -0.01% to -0.39% |
+| vlint (plain), vgolint -j 1, vjq, vjq on a big file, the compiler checking itself | | -0.04% to +0.10% |
+| examples/ | | within ±0.08% |
+
+**Tried and dropped.** Turning carving (VU_CARVE slabs) on for vtsc means taking the `malloc.h`
+includes out of its glue. It measured +0.13% on the 600 modules, +1.08% on the generated workload,
+and -1.35% / -2.55% on the small ones, so it was dropped. Also set aside:
+- Growable lists seeded on the stack: about 0.6% by estimate. It is complex, and tasks run on their
+  own mmap'd stacks, which makes it risky to check at run time whether a pointer is on the stack.
+- Stack buffers for temporary interpolated Str arguments: about 0.3%.
+
+**Where vtsc's own time goes** (xctrace Time Profiler and coverage counts on the 600 modules). These
+costs are vtsc's algorithms, not the compiler's, and ts/ was not changed:
+- Every process spends about 215 M instructions loading the lib .d.ts files: about 123 M reading and
+  parsing them, and 9 M in link_parents. A trivial file costs 213 M in all.
+- `new_mapper` builds a key list on each call and then does `ik_get` followed by `ik_put`: two hashes
+  and two walks, about 200 K calls.
+- `cl_ints` copies C-table rows into new lists: 951 K list allocations per run. That is out of about
+  3.86 M list buffers per run, most of them lists that get returned.
+- The SharedMap lookups in `instantiate1` are memory-bound, at about 130 ns per get.
+- `narrowed` builds `"=" + p` marks and Str keys: 198 K marks lists and 131 K concatenations. It
+  also uses "{s}" Int-to-Str keys in Str-keyed maps.
+- `nm_set`'s 256-entry pages and the growth of `parse.n` nodes cost page faults.
+- Shares of the profile: vtsc's own code 60%, maps 10%, allocation about 4%.
+
+Attack rounds:
+1. 3353 and 3354 (restored from 346370a5). 3600: wrappers through a Shared value as vtsc's `nm` does.
+   Results are compared, kept in lets, passed on and concatenated while the names list grows, is
+   replaced, and the Shared value is re-made. A wrapper over the size limit gives the same strings
+   and gets no lending copy. Found nothing; my own mistake was writing `Shared(t)` for `share(t)`.
+2. 3601: wrappers that lend a parameter's string, called with temporaries (a concatenation, an
+   interpolation, a call's result) and kept in lets after the variable is replaced. Also mutual
+   recursion, a wrapper in a loop condition, and a list element changed afterward. The C uses the
+   lending copies of all four functions. Found nothing; my own mistake was `print(..., end:)`, which
+   Vu doesn't have.
+Every expected value was computed in Python, and try.sh was clean (ASan/UBSan/LSan, C audit).
+run_quick over the lending, view and borrowing tests passed (103). The whole targeted suite
+(tests/run_targeted.sh): 1,725 passed, 0 failed. The gate wasn't run on this branch.

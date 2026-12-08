@@ -1,0 +1,64 @@
+# attack: small Str wrappers lend (a literal on one path, another lending function's call on the other, through a Shared value as vtsc's nm does); results compared, kept in lets, passed on and concatenated while the names list grows, is replaced, and the Shared value is re-made; a wrapper over the size limit gives the same strings (checked in Python)
+# expect: output 8 neg|a|b|c 12 bcdefgh 1 zz9 big:b 72
+type Ast:
+  names: [Str]
+
+type C:
+  t: Shared[Ast]
+  base: Int
+
+fn name_text(c: C, id: Int) -> Str:
+  if id >= c.base: return "-"
+  return c.t.value.names[id]
+
+fn nm(c: C, id: Int) -> Str:
+  if id < 0: return "neg"
+  return name_text(c, id)
+
+fn nm2(c: C, id: Int) -> Str:
+  return nm(c, id)
+
+fn big(c: C, id: Int) -> Str:
+  # (well past the size where a wrapper gets a lending copy)
+  var n = 0
+  for i in 0..3:
+    if i == id: n += 1
+    if i * 2 == id: n += 2
+    if i * 3 == id: n += 3
+    if i * 4 == id: n += 4
+    if i * 5 == id: n += 5
+  if n > 100: return "never"
+  return nm(c, id)
+
+fn count_a(s: Str) -> Int:
+  var n = 0
+  for i in 0..s.len:
+    if s[i] == 'a': n += 1
+  return n
+
+fn main():
+  var t = Ast(["a", "b", "c"])
+  var c = C(share(t), 3)
+  var hits = 0
+  for i in -1..5:
+    if nm(c, i) == "a" or nm2(c, i) == "b": hits += 1
+    if nm(c, i) != "-": hits += 1
+  hits += count_a(nm(c, 0)) + count_a(nm2(c, 0))
+  var parts: [Str] = []
+  for i in -1..3:
+    let s = nm(c, i)
+    parts.push(s)
+  # (the names replaced: lets made after see the new list)
+  var t2 = Ast([])
+  for i in 0..12: t2.names.push("{"abcdefghijkl"[i..i + 1]}")
+  c = C(share(t2), 12)
+  var acc = ""
+  for i in 1..8: acc = acc + nm2(c, i)
+  let k = nm(c, 11)
+  var t3 = Ast(["zz{9}"])
+  c.t = share(t3)
+  c.base = 1
+  let z = nm(c, 0)
+  var tot = 0
+  for i in 0..20: tot += big(c, i % 3 - 1).len + nm(c, i - 1).len
+  print("{hits} {"|".join(parts)} {c.base + 11} {acc} {k.len} {z} big:{big(C(share(Ast(["a", "b"])), 2), 1)} {tot}")
