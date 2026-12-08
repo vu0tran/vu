@@ -3170,6 +3170,13 @@ fn s_return(var g: G, n: Node) -> Bool:
     let x = n.kids[0]
     if x.k == "bin" and x.op == "+" and x.kids[1].k == "str" and all_text(x.kids[1]) and text_of(x.kids[1]) == "": lent = vr_lend(&g, x.kids[0])
     else: lent = vr_lend(&g, x)
+    if lent == "" and vr_wrap_ok(g, x, g.vr_params, blank_node()):
+      # (another lending function's call on parts of the parameters: its lending copy, whose result is a
+      # view of them or a string of its own, which the caller frees as it would this one's)
+      g.vr_ids[x.id] = true
+      let c = value(&g, x, "Str")
+      g.vr_ids.remove(x.id)
+      lent = c.code
   var lty = "Str"
   if g.vl_on and lent == "" and tkind(g, ret) == "list" and not g.fails and g.boxret == "":
     # (a lending copy, gen_vl_copies: a slice is a view of the parameter's list, a lending function's
