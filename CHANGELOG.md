@@ -11247,3 +11247,72 @@ audit). run_quick over jump/oob/overflow/bound/index/panic/range/task/thread/spa
 The ELF form was checked with clang `-target aarch64-linux-gnu` (frameless accessor, a JUMP26
 relocation to `vu_oob_j`). gcc on Linux ARM64 wasn't tried here (no cross compiler on this machine;
 CI builds it). The whole targeted suite (tests/run_targeted.sh): 1,744 passed, 0 failed. The gate wasn't run on this branch.
+
+## Round 12D: compiler analyses for runtime speed (branch vu-r12d)
+
+**Probe fusion.** When the rest of a block looks up one key in one map two or more times (`k in m`,
+`m[k]`, through field chains like `g.defs[name]`), the first lookup keeps the entry it found in a
+local pointer and the later ones reuse it. A use inside a loop counts twice. The pointer is set back
+after any statement that may change the map or the key. The exceptions are `m[k] = v` and writes to
+sibling fields, which leave the entry in place. A statement that changes them in some other way (a
+call with the map as a `var` argument, `m.remove`, `m.clear()`, a reassignment, `k += ...`) does its
+own lookups plain. A loop that writes the key opens no entry, and a later statement can still open one.
+Lambdas, cold paths moved out of line (`fn_vu_cold`) and `par` bodies start with no entries. Maps that
+are sets are left out. `VU_PF=0` turns it off (debug builds have it off), and so does `-O0`.
+
+**View steal and view moves.** `let l = s.f + ""` lends `s.f` and copies it only when `s.f` is
+written. When the write replaces the whole field (`s.f = "..."` from text, another variable or an
+interpolation that doesn't read `s`), exactly one view lends it, and that view is the whole field, not a
+slice, the view now takes the old buffer and the field starts empty. Nothing is copied. At the view's
+last use, a view that owns its buffer is moved out rather than copied.
+
+Instructions retired, release builds, the median of 5 alternated runs, before the round (vu-r12b) and
+after it, with identical output (md5) in every run:
+
+| program | before | after |
+|---|---|---|
+| vgolint -j 1 on x/tools (md5 dbb0d775) | 9.795 G | 9.726 G (-0.70%) |
+| the compiler checking itself (`vuc check vuc.vu`) | 1.951 G | 1.942 G (-0.42%) |
+| vtsc -p, a real project | 3.907 G | 3.894 G (-0.34%) |
+| vlint --threads=1 (vtests, probes) | 2.109 G | 2.104 G (-0.22%) |
+| vtsc, the narrowing test | 0.3602 G | 0.3594 G (-0.21%) |
+| vjq group_by on a big file | 0.5325 G | 0.5311 G (-0.25%) |
+| vlint --type-aware | 4.311 G | 4.313 G (+0.06%) |
+| vjq --run-tests jq.test | 0.9621 G | 0.9623 G (+0.03%) |
+| vtsc, generated modules (gx2), 9 runs | 3.977 G | 3.978 G (+0.00%) |
+| the six examples, examples/json and vjq on numbers | | -0.07% to +0.04% |
+
+vtsc on gx2 isn't steady: in 9 runs of each build, the counts spread from 3.90 G to 4.05 G. One
+5-run median put it at +0.45%. The 9-run medians are base 3.977 G, probe fusion alone 4.009 G and
+the final build 3.978 G, each inside that spread. Measured one step at a time: probe fusion gave
+vgolint -0.52% and vtsc -p -0.77%. The steal and view moves gave the compiler checking itself -0.41%
+(vgolint -0.03%, because the label it lends there is usually empty).
+
+**Tried and dropped.** Fusing `m.get(k, d)` with `k in m`: few such pairs in the workloads.
+Sharing a lookup between index chains (`a[i].f` then `a[i].g`): the bounds checks are most of the
+cost, and the chains differ. Stack buffers for short string arguments: at most about 0.2% in any
+workload. The remaining copies of lent lists and string views happen because a callee's write path
+overlaps the view, for example `ssa.ex` writing `.f_pk.[].f_t`. Telling those apart needs write
+paths that know the index, so they stay copies.
+
+Attack rounds:
+1. 3750: lookups of one key with the map rehashed, cleared, swapped, replaced whole and changed
+   through a `var` call between them, the key changed by `+=` and through `&`, a loop that removes and
+   re-adds the key, sibling fields written, Str keys with the hash cache, a list value pushed to while
+   other keys go in, and a closure reading the entry. 3751: the entry removed through a `var` call
+   before the same key is read again must panic with "key not found". Found one bug, by building the
+   workloads in release: a cold path moved out of line (`fn_vu_cold`) used the entry pointer of the
+   function it came from (undeclared in C). The pf state is now saved and emptied around cold paths
+   and lambdas, and reset per function.
+2. 3752: views whose place is replaced whole. The cases were two views of one place, the place set
+   from the view itself, a loop, a sibling write first, a local, a list element, a write in one branch
+   only, and the view pushed into a list. 3753: stolen views as map keys with the hash cache, swapped back and forth,
+   pushed each pass of a loop, returned from one branch, read in the interpolation that replaces their
+   place. Both passed. Then run_quick over view/soft/lend/steal/take/move/copy/str_ found a real bug in
+   an existing test, 836_str_slice_view: the steal also matched a slice view (its path is the field's
+   path without the `@`), so the slice got the whole old string ("hellozz" for "ellzz"). The steal now
+   needs the view's path to be the whole field's (`@` + path). 3754 covers it: a slice of a field then the
+   field replaced, views of two fields, a whole view next to a slice, a concatenation from the old
+   value. After the fix the quick set passed 226/226.
+Every expected value was computed in Python. try.sh was clean on all five (ASan/UBSan/LSan, C audit).
+The gate wasn't run on this branch.
