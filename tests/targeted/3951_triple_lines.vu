@@ -1,0 +1,16 @@
+# attack: line numbers after """ strings expanded in place (the lines they took stay, blank)
+# expect: reject 16: error: unknown name 'nope'
+fn main():
+  let a = """
+    one
+    "two" """
+    """
+  let b = r"""
+    {raw}
+    """
+  # """ in a comment
+  let c = """
+
+    three
+    """
+  print(a + b + c + nope)

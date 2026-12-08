@@ -31,6 +31,12 @@ type Parser:
   i, nid, depth: Int
   # (no parallel forms of loops: vu check and debug builds, where every loop runs as written, g.pm_off)
   plain: Bool = false
+  # (for np_items: how many parameters have defaults, how many arguments are named, and the functions
+  # with a named argument; and the functions whose body has no name token spelled as their own name)
+  ndef: Int = 0
+  named: Int = 0
+  named_fns: [Int] = []
+  self_free: [Int] = []
 
 # ============================================================================ errors
 
@@ -614,6 +620,12 @@ fn op_len(line: Str, pos: Int) -> Int:
   if find_byte("-+*/%<>=()[]{{}},:.?&|^", c, 0) >= 0: return 1
   return 0
 
+# whether s[0..n] holds a tab
+fn tab_before(s: Str, n: Int) -> Bool:
+  for i in 0..n:
+    if s[i] == '\t': return true
+  return false
+
 fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
   var toks: [Tok] = []
   var indents = [0]
@@ -632,8 +644,7 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
     while b0 < line.len and (line[b0] == ' ' or line[b0] == '\t'): b0 += 1
     if depth == 0:
       if b0 == line.len or line[b0] == '#': continue
-      let tab = find_byte(line, '\t', 0)
-      if tab >= 0 and tab < b0: report(ctx, ln, "indent with spaces, not tabs")
+      if tab_before(line, b0): report(ctx, ln, "indent with spaces, not tabs")
       let ind = b0
       if ind > indents[indents.len - 1]:
         indents.push(ind)
@@ -729,9 +740,11 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
           kind = "op"
       if kind == "":
         report(ctx, ln, "unexpected character " + char_desc(line[pos..min(pos + utf8_len(c), line.len)]))
+      if kind == "ws" or kind == "comment":
+        pos = end
+        continue
       var text = line[pos..end]
       pos = end
-      if kind == "ws" or kind == "comment": continue
       if kind == "raw":
         # (the ordinary literal of the same text: raw_plain)
         var h = 1
@@ -1086,6 +1099,7 @@ fn typed_names(var p: Parser, allow_var: Bool, close_k: Str, close_v: Str, kind:
         for var q in pending: q.kids.push(copy_node(d))
       # a parameter's default (`n: Int = 0`): used when a call leaves the argument out (np_fill)
       if kind == "param" and accept_op(&p, "="):
+        p.ndef += 1
         let d = parse_expr(&p)
         for var q in pending: q.kids.push(copy_node(d))
       move_nodes(&pending, &items)
@@ -1261,9 +1275,21 @@ fn parse_fn(var p: Parser) -> Node:
     f.flag = true
     if at(p, "name"): f.name2 = parse_type(&p)   # throws ParseError: fails with values of that enum
   f.kids.push(ps)
+  let named0 = p.named
+  let body0 = p.i
   let body = parse_block(&p)
   f.kids.push(body)
+  if p.named > named0: p.named_fns.push(f.id)
+  if not f.name.startswith("__op__") and not names_tok(p, body0, f.name): p.self_free.push(f.id)
   return f
+
+# whether a name token in p.toks[a..p.i] is spelled name, or a string's text holds it (an
+# interpolation's tokens are lexed when the string is parsed)
+fn names_tok(p: Parser, a: Int, name: Str) -> Bool:
+  for i in a..p.i:
+    if p.toks[i].k == "name" and p.toks[i].v == name: return true
+    if p.toks[i].k == "str" and p.toks[i].v.find(name) >= 0: return true
+  return false
 
 # After 'fn' (or 'own fn'): a closure. As an expression, fn(x: Int) -> Int => x * k (parameter and
 # return types can be left out when the context says them); as a statement (named), a nested function
@@ -1295,6 +1321,7 @@ fn parse_closure(var p: Parser, own: Bool, named: Bool) -> Node:
     if at_op(p, "="):
       if not named: report(p.ctx, nt.line, "a closure's parameters can't have defaults: it's called through a function value, whose arguments are all given (a nested function, fn name(...):, can have them)")
       skip(&p)
+      p.ndef += 1
       let d = parse_expr(&p)
       pn.kids.push(d)
     ps.kids.push(pn)
@@ -3743,6 +3770,7 @@ fn parse_postfix(var p: Parser) -> Node:
         if (at(p, "name") or at_kw(p, "by")) and pk(p, 1, "op") and pv(p, 1, ":"):
           an.name = take_v(&p)
           an.flag = true
+          p.named += 1
           skip(&p)
         if c.kids.len == 2 and c.kids[0].k == "name" and c.kids[0].name == "from_json":
           # from_json(text, Type): the second argument is a type, like [Order] or Int?

@@ -1,0 +1,34 @@
+# attack: chains of Str + with and without interpolations at each end and in the middle (folded into one interpolation only when one is), s = s + ... that appends (the leftmost is s) and that doesn't (s further right, or a field), chains of one piece, chains inside calls and interpolations, and a chain whose last piece is a call
+# expect: output a-b-c|x1y2z|1xyz|xyz3|abc|s:start-1-two-3|t:2-start|abc+d|r:q7|n=3|[ab2c]
+type R:
+  q: Str
+
+fn two() -> Str:
+  return "two"
+
+fn main():
+  let a = "a"
+  let b = "b"
+  let c = "c"
+  let n = 1
+  var out: [Str] = []
+  out.push(a + "-" + b + "-" + c)
+  out.push("x{n}" + "y{n + 1}" + "z")
+  out.push("{n}" + "x" + "y" + "z")
+  out.push("x" + "y" + "z" + "{n + 2}")
+  out.push(a + b + c)
+  var s = "start"
+  s = s + "-{n}" + "-" + two() + "-" + "{3}"
+  out.push("s:" + s)
+  var t = "start"
+  t = "{n + 1}" + "-" + t
+  out.push("t:" + t)
+  var u = a + b
+  u = u + c + "+" + "d"
+  out.push(u)
+  var r = R("q")
+  r.q = r.q + "{7}"
+  out.push("r:" + r.q)
+  out.push("n={(a + b + c).len}")
+  out.push("[" + a + b + "{n + 1}" + c + "]")
+  print("|".join(out))

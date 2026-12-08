@@ -1,0 +1,37 @@
+# attack: named arguments in a program with no default anywhere (only the functions holding a named argument are walked to put them in order): out of order, mixed with positional ones, in a nested function's call, in a lambda in a function, in an impl's call, a struct built with named fields, a local shadowing a function name
+# expect: output 7-3 9-1 2-8 sub=4 n=5 k=6 p=1/2 [x] 12
+type P:
+  a, b: Int
+
+interface Show:
+  fn show(s: Self, pre: Str) -> Str
+
+impl Show for P:
+  fn show(s: P, pre: Str) -> Str:
+    return pre + "{s.a}/{s.b}"
+
+fn pair(x: Int, y: Int) -> Str:
+  return "{x}-{y}"
+
+fn sub(a: Int, b: Int) -> Int:
+  return a - b
+
+fn walk() -> Str:
+  fn inner(k: Int, n: Int) -> Str:
+    return "n={n} k={k}"
+  return inner(n: 5, k: 6)
+
+fn main():
+  var out: [Str] = []
+  out.push(pair(7, y: 3))
+  out.push(pair(y: 1, x: 9))
+  out.push(pair(x: 2, y: 8))
+  let f = fn(z: Int) -> Int => sub(b: z, a: 10)
+  out.push("sub={f(6)}")
+  out.push(walk())
+  let r = pair(y: 1, x: 2)
+  let p = P(b: 2, a: 1)
+  out.push(p.show(pre: "p="))
+  let sub = "[x]"
+  out.push(sub)
+  print(" ".join(out) + " {r.len * 4}")

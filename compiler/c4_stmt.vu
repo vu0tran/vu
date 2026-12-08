@@ -2925,6 +2925,8 @@ fn calls_any(e: Node) -> Bool:
 # A chain name + a + b ... without its leftmost operand when that's the name (a + b ...), else a node
 # whose k is ""
 fn drop_leftmost(e: Node, name: Str) -> Node:
+  # (nothing copied when the chain doesn't start with the name)
+  if not leftmost_is(e, name): return blank_node()
   var none = copy_node(e)
   none.k = ""
   if e.k != "bin" or e.op != "+": return none
@@ -2935,6 +2937,13 @@ fn drop_leftmost(e: Node, name: Str) -> Node:
   var r = copy_node(e)
   r.kids[0] = inner
   return r
+
+# whether drop_leftmost finds the name at the left end of e's chain of +
+fn leftmost_is(e: Node, name: Str) -> Bool:
+  if e.k != "bin" or e.op != "+": return false
+  let l = e.kids[0]
+  if l.k == "name" and l.name == name: return true
+  return leftmost_is(l, name)
 
 # Whether e, assigned to a Str place under root, is text, another Str variable, or an interpolation
 # of text and other variables (it can't read the place, fail or stop the program while it's computed)
@@ -6330,6 +6339,8 @@ fn has_kind(e: Node, k: Str) -> Bool:
 
 # Generates the range loop n (its bounds already in ta and tb), in as many copies as help (see above).
 fn versioned(var g: G, n: Node, header: Str, cn: Str, ta: Str, tb: Str, step: Str, before: Snap, var lp: Loop) -> Bool:
+  # (too deep for copies, as in vu check and debug builds: the body isn't scanned)
+  if g.vdepth >= VMAX_DEPTH and not g.spec: return loop_copy(&g, n, header, cn, "", &lp)
   var s = VScan(0, false, {}, {}, [], [], {}, {}, {}, [], {})
   for c in n.kids[n.kids.len - 1].kids: vscan(c, n.name, 0, &s)
   # (a call of a function value, p(x), is versioned like a call of any function: it can't change the

@@ -1,0 +1,36 @@
+# attack: functions that call themselves only inside an interpolation, through a nested lambda or under another name's text (a recursive function keeps its stack lists within a smaller budget, so the check that it names itself must see these), beside one that never does, each with a 512-byte list
+# expect: output 3:2:1:0 6 120 64 64
+fn down(n: Int) -> Str:
+  var xs = [0] * 64
+  xs[0] = n
+  if n == 0: return "0"
+  return "{xs[0]}:{down(n - 1)}"
+
+fn tri(n: Int) -> Int:
+  var xs = [0] * 64
+  xs[63] = n
+  let g = fn(k: Int) -> Int => tri(k)
+  if n == 0: return 0
+  return xs[63] + g(n - 1)
+
+fn fact(n: Int) -> Int:
+  var xs = [1] * 64
+  xs[1] = n
+  if n <= 1: return 1
+  let s = "{fact(n - 1)}"
+  return xs[1] * (int(s) else 0)
+
+fn flat() -> Int:
+  var xs = [1] * 64
+  var t = 0
+  for x in xs: t += x
+  return t
+
+fn flat2() -> Int:
+  var xs = [2] * 32
+  var t = 0
+  for x in xs: t += x
+  return t
+
+fn main():
+  print(down(3) + " {tri(3)} {fact(5)} {flat()} {flat2()}")
