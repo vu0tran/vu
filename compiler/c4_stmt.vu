@@ -4704,7 +4704,7 @@ fn rep_text(g: G, skip: Str) -> Str:
   var keys: [Str] = []
   var texts: {Str: Str} = {}
   for r in g.reports:
-    let path = file_of(g, r.line).path
+    let path = file_path(g, r.line)
     if skip != "" and path.startswith(skip): continue
     var what = r.what + ""
     if what.startswith("for unordered__t"): what = "unordered for"   # (the 8 partials' loop: unordered_loop)

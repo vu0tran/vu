@@ -3613,13 +3613,13 @@ fn np_expr(var s: NpScan, files: [Ctx], var e: Node):
   let n = e.kids[0].name + ""
   let at = np_lookup(s, n)
   if at == -1: return
-  var ps = blank_node()
-  if at >= 0: ps = copy_node(s.nest[at])
-  elif n in s.sigs: ps = copy_node(s.sigs[n])
-  else: return
+  # (the parameters read where they are: np_fill copies the defaults it puts in)
   var nid = s.nid
   var line = 0
-  let msg = np_fill(&e, ps, disp(n) + "()", &nid, &line)
+  var msg = ""
+  if at >= 0: msg = np_fill(&e, s.nest[at], disp(n) + "()", &nid, &line)
+  elif n in s.sigs: msg = np_fill(&e, s.sigs[n], disp(n) + "()", &nid, &line)
+  else: return
   s.nid = nid
   if msg != "": np_report(files, line, msg)
   # (a default names constants and types where the function is written: a local of the same name here
@@ -3779,10 +3779,9 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
       if items[fi][ii].k != "import" or items[fi][ii].name in imp_map[fi]: continue
       let iname = items[fi][ii].name + ""
       let iline = items[fi][ii].line
-      let fctx = Ctx(files[fi].path, copy_strs(files[fi].lines), files[fi].json)
       let c0 = iname[0]
-      if not ((c0 >= 'a' and c0 <= 'z') or (c0 >= 'A' and c0 <= 'Z')): report(fctx, iline, "a module's name starts with a letter, so '" + iname + "' can't be imported")
-      if iname == main_name and owners[fi] == -1: report(fctx, iline, "'" + iname + "' is the main file, which other files can't import")
+      if not ((c0 >= 'a' and c0 <= 'z') or (c0 >= 'A' and c0 <= 'Z')): report(files[fi], iline, "a module's name starts with a letter, so '" + iname + "' can't be imported")
+      if iname == main_name and owners[fi] == -1: report(files[fi], iline, "'" + iname + "' is the main file, which other files can't import")
       # next to the importing file; else one of its packages (vu.pkg); else the standard library
       let d = dir_of(files[fi].path)
       var mpath = iname + ".vu"
@@ -3800,7 +3799,7 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
           if not fs.exists(mpath):
             var names = pkgs[pi].name + ".vu"
             if iname != pkgs[pi].name: names += " or " + iname + ".vu"
-            report(fctx, iline, "package '" + iname + "' (" + pkgs[pi].source + ") has no " + names + " at its top")
+            report(files[fi], iline, "package '" + iname + "' (" + pkgs[pi].source + ") has no " + names + " at its top")
         else:
           let spath = join_path(stdd, iname + ".vu")
           if fs.exists(spath):
@@ -3808,28 +3807,28 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
             mowner = -2
           else:
             match fs.read(mpath):
-              ok(t): report(fctx, iline, "module '" + iname + "' can't be read")
-              err(e): report(fctx, iline, "module '" + iname + "': " + e)
+              ok(t): report(files[fi], iline, "module '" + iname + "' can't be read")
+              err(e): report(files[fi], iline, "module '" + iname + "': " + e)
       if mpath in index:
         imp_map[fi][iname] = index[mpath]
         continue
       if iname in prefix_of and prefix_of[iname] != mpath:
-        report(fctx, iline, "two different modules are named '" + iname + "' (" + prefix_of[iname] + " and " + mpath + "); rename one, or import a package under another name ('as' in vu.pkg)")
+        report(files[fi], iline, "two different modules are named '" + iname + "' (" + prefix_of[iname] + " and " + mpath + "); rename one, or import a package under another name ('as' in vu.pkg)")
       let k = files.len
-      if k > 127: report(fctx, iline, "a program can have at most 127 modules")
+      if k > 127: report(files[fi], iline, "a program can have at most 127 modules")
       var msrc = ""
       match fs.read(mpath):
         ok(text): msrc = text
-        err(e): report(fctx, iline, "module '" + iname + "': " + e)
+        err(e): report(files[fi], iline, "module '" + iname + "': " + e)
       let bad = utf8_error(msrc)
       if bad >= 0:
         var bl = 1
         for bi in 0..bad:
           if msrc[bi] == '\n': bl += 1
-        report(fctx, iline, "module '" + iname + "' (" + mpath + ") isn't valid UTF-8 text (byte 0x" + hex2(msrc[bad]) + " on line {bl}); save it as UTF-8")
+        report(files[fi], iline, "module '" + iname + "' (" + mpath + ") isn't valid UTF-8 text (byte 0x" + hex2(msrc[bad]) + " on line {bl}); save it as UTF-8")
       msrc = replace_all(msrc, "\r\n", "\n")
       if msrc.len >= 3 and msrc[0] == 0xEF and msrc[1] == 0xBB and msrc[2] == 0xBF: msrc = msrc[3..msrc.len]
-      if too_many_lines(msrc): report(fctx, iline, "module '" + iname + "' has more than 16,777,215 lines")
+      if too_many_lines(msrc): report(files[fi], iline, "module '" + iname + "' has more than 16,777,215 lines")
       index[mpath] = k
       prefix_of[iname] = mpath + ""
       imp_map[fi][iname] = k
@@ -3840,7 +3839,7 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
       mod_names.push(iname + "")
       let mtoks = lex(mctx, msrc, 0, k << 24)
       # node ids must be unique across files: the caches are keyed by them
-      var pm = Parser(Ctx(mctx.path, copy_strs(mctx.lines), mctx.json), mtoks, 0, k << 32, 0, plain)
+      var pm = Parser(mctx, mtoks, 0, k << 32, 0, plain)
       items.push(parse_program(&pm))
     fi += 1
   # what each file may receive: everything for the program and std ("std" marks std, which may also
@@ -3875,7 +3874,6 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
           if not (vn.name in table): table[vn.name] = prefix + vn.name
     own.push(table)
   for k in 0..items.len:
-    let fctx = Ctx(files[k].path, copy_strs(files[k].lines), files[k].json)
     var alias: {Str: Int} = {}
     var frm: {Str: Str} = {}
     for imp in items[k]:
@@ -3883,19 +3881,19 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
       var m = k
       if imp.name in imp_map[k]: m = imp_map[k][imp.name]
       if not imp.flag:
-        if imp.name in own[k]: report(fctx, imp.line, "'" + imp.name + "' is both an imported module and a name defined in this file")
+        if imp.name in own[k]: report(files[k], imp.line, "'" + imp.name + "' is both an imported module and a name defined in this file")
         alias[imp.name] = m
         continue
       for a in imp.names:
-        if not (a in own[m]): report(fctx, imp.line, "module '" + imp.name + "' has no '" + a + "'")
-        if a in own[k]: report(fctx, imp.line, "'" + a + "' is already defined in this file")
-        if a in frm and frm[a] != own[m][a]: report(fctx, imp.line, "'" + a + "' is imported from two modules")
+        if not (a in own[m]): report(files[k], imp.line, "module '" + imp.name + "' has no '" + a + "'")
+        if a in own[k]: report(files[k], imp.line, "'" + a + "' is already defined in this file")
+        if a in frm and frm[a] != own[m][a]: report(files[k], imp.line, "'" + a + "' is imported from two modules")
         frm[a] = own[m][a] + ""
     var mods: {Str: Int} = {}
     for mk, mv in prefix_of: mods[mk] = index[mv]
     let rplain = k == 0 and alias.len == 0 and frm.len == 0 and mods.len == 0
     var r = Res({}, copy_names(own[k]), alias, frm, [], mods, rplain)
-    res_items(&r, own, fctx, &items[k])
+    res_items(&r, own, files[k], &items[k])
     if k > 0:
       for ii in 0..items[k].len:
         let ik = items[k][ii].k

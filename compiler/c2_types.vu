@@ -494,6 +494,17 @@ fn file_of(g: G, line: Int) -> Ctx:
   if k > 0 and k < g.files.len: return Ctx(g.files[k].path, copy_strs(g.files[k].lines), g.files[k].json)
   return Ctx(g.ctx.path, copy_strs(g.ctx.lines), g.ctx.json)
 
+# file_of's path, and the text of line in it (no copy of the file's lines)
+fn file_path(g: G, line: Int) -> Str:
+  let k = line >> 24
+  if k > 0 and k < g.files.len: return g.files[k].path + ""
+  return g.ctx.path + ""
+
+fn file_src(g: G, line: Int) -> Str:
+  let k = line >> 24
+  if k > 0 and k < g.files.len: return g.files[k].lines[lnum(line) - 1] + ""
+  return g.ctx.lines[lnum(line) - 1] + ""
+
 fn err(g: G, line: Int, msg: Str):
   report(file_of(g, line), line, msg + g.note)
 

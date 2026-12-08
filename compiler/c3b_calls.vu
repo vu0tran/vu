@@ -1783,8 +1783,7 @@ fn b_assert(var g: G, e: Node) -> CT:
     if b.ty != "Str": err(g, e.line, "assert's message is a Str")
     let inner = bw_end(&g, a, b, "vu_panic({e.line}, (const char *)(" + b.code + ").data, (" + b.code + ").len)", "~void")
     return CT("do {{ if (__builtin_expect(!(" + c.code + "), 0)) {{ " + inner.code + "; }} }} while (0)", "~void")
-  let fc = file_of(g, e.line)
-  let src = fc.lines[lnum(e.line) - 1].strip()
+  let src = file_src(g, e.line).strip()
   return CT("do {{ if (__builtin_expect(!(" + c.code + "), 0)) vu_fail({e.line}, \"assertion failed: %s\", " + cstr(src) + "); }} while (0)", "~void")
 
 fn b_panic(var g: G, e: Node) -> CT:
