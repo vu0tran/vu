@@ -12533,3 +12533,149 @@ Attack rounds:
 4. **Round 8's seed** (above): found nothing more. Both halves fix it.
 
 Not done: Linux/gcc (no gcc here, and the bug is Apple clang's), the full gate.
+
+## Round 14E: known-non-negative indexes (branch vu-r14e)
+
+The lead from 14C was that `nn_names` (the Int locals known >= 0) drops a range counter when the body
+makes a call. **It doesn't, quite.** The print in test 4204 made the loop a search, a top `if ...:
+break` with work after it, and parfind_wrap adds copies of such a loop run in chunks on threads. Those
+copies use the same counter name and start at `parred__lo(LO, HI, C, NCH)` and at `ST`, which is set
+from `PH[D]`. nn_names judges a name across the whole function, so `i` was dropped in the loop as
+written too. The same goes for every sum cut into chunks (parred) and every search (parfind). Its
+weight is small, though. Since 14C, `vu_atn_` and `vu_at_` are the same code (one unsigned
+comparison), so nn decides only a string's check: `vu_str_atn` (one unsigned comparison) or
+`vu_str_at` (`i < 0 || i >= len`, signed).
+
+Index checks in the emitted C (base, from the release builds' C):
+
+| program | vu_str_at | vu_str_atn | vu_at_ | vu_atn_ |
+|---|---|---|---|---|
+| vgolint | 657 | 525 | 16,324 | 2,562 |
+| vlint | 1,750 | 549 | 24,533 | 6,160 |
+| vtsc | 1,074 | 133 | 12,114 | 2,821 |
+| vuc | 309 | 323 | 3,534 | 5,865 |
+| vjq | 262 | 98 | 1,650 | 596 |
+
+Checks left on every pass of a loop (`vu check --checks`, all loops, counted statically) are mostly
+lookups by data: `g.pk[pi].t.k[n]` with n a node id read from another list. Only a range loop's
+counter plus a constant can be checked once before the loop. In vgolint, 402 of the 5,302 index checks
+left are on such indexes, and every one sampled was blocked the same way: the loop also used the list
+(or the struct whose field it is) some other way. It passed the list to a function, sliced it, or read
+another field of the struct (`resolve_file(p.t, &r, p.roots[fi])`, `out.push(s[start..i])`). Loop
+versioning counted any use of the name as a possible resize.
+
+### Changes
+
+- **Lists resized only where they visibly can be** (c4_stmt.vu, `vmut`). For `stable_list`, a list,
+  or the struct holding `p.xs`, now changes length only where the loop assigns it, passes it with `&`,
+  or calls a method on it. That covers the name itself or a chain of fields of it (`xs = ...`,
+  `&p.xs`, `p.xs.push(...)`, `p.drop()` with `var` self). Through an index only an element changes,
+  and rows are still handled by `rowuse`. Every other use only reads: an argument (a call can't change
+  what it isn't given with `&`; there are no globals; closures can't change what they capture), a
+  slice, or another field. Moves can't hide a resize: the checker rejects moving a variable inside a
+  loop unless it gets a new value first, and that assignment counts.
+  **Strings keep the old rule** (any use other than `s[...]` and `s.len`). Their byte loops gained
+  nothing from a hoisted copy, because the checks are cheap and the 16-byte scans skip most passes.
+  json's `quote`, called for every string, ran **+0.75%** more instructions with two copies (variant
+  v1 against v2s below).
+- **nn_expr reads call arguments** (c3_expr.vu). A call's arguments are `arg` nodes, so `max(a, 0)`
+  and `min(i, n)` were never judged >= 0, although the comment said they were. A local closure named
+  `max` or `min` turns that off (`" shadow"`, test 4310). `parred__lo(LO, ...)` is now >= 0 when LO is,
+  and so is a search's `PH[D]` when LO and HI are. A loop's counter stays known >= 0 when the loop
+  also has chunk copies.
+- **A counter up to its own string's length uses `vu_str_at`** (`nn_lens`). Making 4204's `i` known
+  >= 0 sent json's `quote` from `vu_str_at` to `vu_str_atn`, and json ran **+0.6..0.7%** more
+  instructions (v3). Since 14C, `vu_len` no longer tells the C compiler that a length is >= 0, so it
+  can't drop the unsigned `(uint64_t)i >= (uint64_t)len` under the loop's own `i < s.len`. It can drop
+  the signed pair. So for `for i in a..s.len` (no step, s a name, and every loop with that counter
+  name running up to the same s), where the function never assigns s, passes it with `&` or calls a
+  method on it, `s[i]` keeps `vu_str_at`. That is the shape 14C reasoned about: a bound read through
+  `vu_len`, which isn't known >= 0, and a string the loop doesn't reload. Every other index known >= 0
+  keeps `vu_str_atn`. Both are complete checks with the same message, so misjudging nn can cost only
+  speed, never safety.
+
+Counts (`vu check --checks`, the same sources, base -> new):
+
+| program | index checks on every pass | all checks on every pass | loops with a hoisted copy |
+|---|---|---|---|
+| vuc | 1,359 -> 1,301 | 2,215 -> 2,159 | 545 -> 570 |
+| vlint | 7,525 -> 7,401 | 11,313 -> 11,186 | 1,277 -> 1,329 |
+| vgolint | 5,302 -> 5,026 | 6,992 -> 6,710 | 615 -> 691 |
+| vtsc | 3,577 -> 3,497 | 5,652 -> 5,571 | 646 -> 679 |
+| vjq | 772 -> 755 | 1,772 -> 1,755 | 179 -> 187 |
+| json | 5 -> 5 | 32 -> 32 | 1 -> 1 |
+
+String checks in the C, base -> new: vgolint `vu_str_at` 657 -> 691 and `vu_str_atn` 525 -> 493;
+vlint 1,750 -> 1,858 and 549 -> 441; vtsc 1,074 -> 1,104 and 133 -> 103; vjq 262 -> 286 and 98 -> 74;
+vuc 309 -> 308 and 323 -> 324; json unchanged (6, 0).
+
+### Measured
+
+Instructions retired, median of 7 alternated runs against the base (89db3c71). Every output md5 is
+unchanged: vgolint dbb0d775, vlint --type-aware 7d55428c.
+
+| program | base | new | |
+|---|---|---|---|
+| vuc check vuc.vu | 1.6392 G | 1.6376 G | -0.10% |
+| vtsc | 3.8517 G | 3.8506 G | -0.03% (15 runs; the runs spread 1.3%, and earlier medians ranged -0.7..+0.4%) |
+| vlint, 1 thread | 2.0838 G | 2.0813 G | -0.12% (15 runs) |
+| vlint --type-aware, 1 thread | 4.4314 G | 4.4306 G | -0.02% |
+| vgolint | 9.4456 G | 9.4159 G | -0.31% (-0.17..-0.25% in four earlier runs) |
+| vjq tests | 0.9436 G | 0.9349 G | -0.92% (-0.48..-0.68% in three earlier runs) |
+| vjq group_by | 0.5146 G | 0.5134 G | -0.24% |
+| json | 1.5258 G | 1.5246 G | -0.08% (11 runs) |
+| binarytrees, n-body, fannkuch, nsieve, mandelbrot, spectral-norm, render | | | within ±0.15% |
+
+Variants (median of 5): v1 (lists and strings relaxed) gave json +0.52..0.75%. v2s (lists only) gave
+json +0.06%, vjq -0.48%, vgolint -0.25%. v3 (v2s plus the nn fixes) put json back at +0.62..0.71%,
+all from the one `vu_str_atn` in `quote`. v4 (v3 plus nn_lens) is what shipped. The threaded
+programs' counts move about ±0.5% from run to run with the same binary, because the automatic par
+loops decide by timing. Moves under that are noise.
+
+**Code size.** Every loop newly versioned is generated twice. That makes vgolint's C 6% larger (30.0
+-> 31.9 MB, mostly large rule functions in sc*.vu that loop over nodes) and its binary 3.4% larger
+(9.05 -> 9.36 MB). vlint's binary is 0.3% larger, vtsc's 0.5%, vuc's 0.15%. No limit on that was
+added: the body-size cap (`VMAX_NODES`) is the same one the loops versioned before already had.
+
+### Tests
+
+4300-4314. Expectations came from Python models, and each test ran through tests/try.sh (ASan/UBSan
+clean, C audit clean). Each was also compared with the base compiler in a plain `--release` build and
+a default build: same output, same panic message and line.
+- 4300, 4302, 4304, 4305, 4306, 4314: a list (or string) also passed by value, sliced or read through
+  other fields, then resized by `&`, a method with `var` self, assignment, `swap`, a row's pop, or an
+  `own fn` closure called with `&` from an inner loop. The read past the new end still stops.
+- 4301: four ways of changing `p.xs` (method, `pop`, assignment, `&p.xs`), with the results from a
+  Python model.
+- 4303: byte loops that slice and pass their string. Same results.
+- 4307, 4308, 4309: off by one at both ends in newly hoisted loops (`xs[i + 1]` on the last pass,
+  `xs[i - 1]` from 0, a bound of `xs.len + 1`, a start of -1). The check before the loop fails, and the
+  checked copy stops on the right pass.
+- 4310: `max`/`min` indexes, and a local closure named `max` returning -1.
+- 4311, 4313: searches and chunked sums over a string's bytes. A search over a string the body
+  shortens (the 14C shape: break first, reassigned string) still stops. 4313 also has a loop up to
+  `s.len` that reads a shorter `t`.
+- 4312: 4204's shape with the counter starting at a parameter, so `s[i]` keeps `vu_str_at`. Since this
+  round, 4204's own counter is known >= 0 and uses `vu_str_atn`, so 4204's header now says so.
+- 4200-4204 pass in plain release and default builds as well as with `--san`.
+- Every targeted test whose C changed (143 of them, base against new, `--emit-c`) prints the same
+  output in a release build with both compilers.
+
+### Attack rounds
+
+1. **Mutation through other routes** (4300, 4302, 4304, 4305, 4306). Found nothing: each resize is
+   seen, and the loop keeps its checks. I also tried `f(&xs, xs)`, moving `xs` to an `own` parameter
+   inside the loop, and moving a field out. The checker rejects all three, so none can hide a resize.
+2. **Ends and negative indexes** (4307-4309). Found nothing.
+3. **Strings.** Found the json cost of hoisting string loops (+0.75%), which led to strings keeping
+   the old rule. Then found the cost of `vu_str_atn` under a length bound after 14C (+0.6..0.7%),
+   which led to nn_lens.
+4. **nn.** Found that `max`/`min` were never judged (the `arg` wrapper), and that a closure named
+   `max` would be judged once they were (4310, guarded). The parfind and parred copies (4311, 4313)
+   found nothing more.
+5. **Inner loops and closures** (4314). Found nothing.
+
+Not done: the full gate (left to the coordinator), Linux/gcc. The `while` loop shapes the lead listed
+(`while i < n` with `i += 1`, `i + 1 < xs.len` guards, indexes from `find`/enumerate, nested loops over
+one list) weren't changed. Every sample of the checks left there was an index read from data, not a
+counter.
