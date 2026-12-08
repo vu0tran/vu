@@ -11808,3 +11808,126 @@ comprehensions, fused and copy loops, maps and keys: 165 and 190 passed, 0 faile
 The whole targeted suite (tests/run_targeted.sh): 1,771 passed, 0 failed. tests/run_memory.sh: 9
 passed, but it reads resident memory from /proc, so on this Mac it passes without measuring; Linux
 (glibc's allocator) wasn't checked. The gate wasn't run on this branch.
+
+## Round 13E: file-system cost (branch vu-r13e)
+
+The goal was to make programs that read many files faster through the runtime and the standard
+library, automatically. Round 13A had measured vlint spending 47.5% of its time in the kernel.
+
+**Where the time goes.** Syscalls were counted and timed per call with an interposer
+(`DYLD_INSERT_LIBRARIES`, wall time in each libc call; `sample` and `xctrace` can't see the kernel
+here, and dtruss needs root). Times are on this M1 Max, warm caches, shared with another agent.
+
+| workload | files | calls a file | the kernel's share |
+|---|---|---|---|
+| vlint, 1 thread, 74 JS packages (`-c {}` `--disable-nested-config`) | 38,328 files, 5,860 folders | open, fstat, read, read (0), close | 1.0 s of 3.6 s: open 0.67-0.75 s (17-19 us each), opendir 0.07-0.11 s, getdirentries 0.035 s, read 0.075 s, fstat 0.028 s, close 0.015 s |
+| vlint, all threads, the same | the same | the same | 3.2-3.5 s of system time in 0.92 s: open 3.0 s of it (78 us each, contending) |
+| vknip, a generated 60-package monorepo | 18,790 opens | open, fstat, reads, close (its own C) | 1.8-2.7 s of system time in 0.57 s: open 1.54 s (82 us each) |
+| vgolint -j 1 (x/tools) | 2,327 opens, 686 folders | the same as vlint | 0.12-0.24 s of about 1 s |
+
+What a call costs here (microbenchmarks, 20,000 to 1,000,000 calls): open and close of `/dev/null`
+7.4 us, of a source file 11-17 us, a failed open 0.7-1.3 us, stat 0.8-2 us, fstat 0.36 us, a read at
+the end of a file 0.36 us, getppid 0.11 us. So nearly all the cost is in the successful opens, and
+every successful open pays at least 7.4 us, whatever the path, the flags (`O_NOFOLLOW`,
+`O_NONBLOCK`, `O_EVTONLY`) or whether it's relative to an open folder (`openat`: no gain). Opens on
+several threads contend: 4 threads 3.6 us of wall time an open, 8 threads 9.7 us. Nothing in the
+runtime can make an open cheaper; it can make fewer calls.
+
+**Change 1: fs.read makes 4 calls a file on macOS, not 5.** The buffer fstat sizes gets a byte to
+spare, and a read that stops short at exactly fstat's size is the end, as the read returning 0 after
+it would have said (a regular file's read stops short only at its end). A file that grew since fstat
+fills the spare byte and is read on as before; one that shrank reads short of the size and goes on to
+the read that returns 0. `dir.read` does the same, and reads straight into a buffer of fstat's size
+instead of 64 KB pieces appended to a growing string. Linux keeps the last read: its pseudo-files'
+sizes say little, and a call there costs a tenth of what it does on macOS.
+
+**Change 2: eprint writes a line in one call.** stderr has no buffer, so the text and its newline were
+two writes (1.1 us a line to /dev/null, 3.4 to a file); a line under 1 KB is now copied with its
+newline into a buffer on the stack and written once (0.58 and 1.9 us). Longer lines are written as
+before.
+
+**Change 3: std/dir opens a path in one openat on macOS.** Without openat2, `dir` walked a path one
+name at a time, opening each folder on the way: `d.read("a/b/c/d.txt")` was four opens. On macOS a
+path of plain names (no empty, `.` or `..` name, none too long, trailing slashes dropped as the walk
+drops them) is now opened with one `openat(O_NOFOLLOW_ANY)`, which refuses a symlink anywhere on the
+path as the kernel resolves it, so nothing outside the folder is reachable, as before. The walk
+opened each folder for reading, so a folder that can be searched but not listed stopped it (EACCES);
+each folder on the way is checked first with a stat (0.8 us) against its permission bits, for the
+class the process is in (owner, group, others; a supplementary group counts as unsure). A creating
+open (`save`) opens its folder that way and the last name in it as the walk does. Any other path,
+and any failure, goes to the walk, which does what it always did and gives its error.
+`VU_DIR_WALK=1` turns this off, as it turns openat2 off on Linux. (`faccessat` would ask the kernel,
+ACLs too, but cost 6 us, as much as the opens saved.)
+
+**Measured** (median of 7 alternated runs, [min-max], the same stdout by md5 in every run):
+
+| workload | before | after |
+|---|---|---|
+| dir.read of 20,000 files 5 folders deep (wall) | 1.020 s [1.02-1.05] | 0.400 s [0.40-0.41] (-61%) |
+| the same, instructions | 12.70 G | 4.70 G (-63%) |
+| 5,000 `dir.save`s and `dir.read`s 6 folders deep (one run each, wall) | 0.92 s, 60,026 opens | 0.47 s, 15,025 opens |
+| fs.read of 38,053 files (wall) | 0.670 s [0.66-0.69] | 0.650 s [0.65-0.67] (-3.0%) |
+| the same, instructions | 8.066 G | 7.936 G (-1.6%) |
+| vlint, 1 thread, 38,328 files (wall) | 3.420 s [3.39-3.66] | 3.380 s [3.37-3.90] (-1.2%) |
+| the same, system time / instructions | 0.92 s / 37.83 G | 0.90 s / 37.69 G (-0.4%) |
+| vlint, all threads (wall; instructions) | 0.95 s; 38.27 G | 0.95 s; 38.13 G (-0.4%) |
+| vknip on the generated monorepo (wall; instructions) | 0.57 s; 11.84 G | 0.57 s; 11.77 G (-0.6%) |
+| vgolint -j 1 (x/tools; instructions) | 9.258 G | 9.254 G (-0.0%) |
+| the compiler checking itself (5 runs, both built the same way) | 1.8665 G | 1.8682 G (noise) |
+
+The examples' C differs from before only in `vu_fs_read` and `vu_eprint`. vlint and vgolint read
+their files with fs.read and list folders with their own C (readdir, d_type), and vknip reads with
+its own C, so the runtime's changes reach them only through fs.read.
+
+**Tried and dropped:**
+
+- Listing folders with getattrlistbulk instead of readdir: 22-31 us a folder against 18.
+- Dropping fstat (reading into a growing buffer): the size is what lets a read into a buffer of the
+  right size end the file; without it the read returning 0 is needed again, and a copy.
+- A cap on concurrent opens, as vlint and vknip spend most of their system time in contending opens:
+  on 10 threads that read 38,053 files with 46 us of work each, a condition variable capping opens
+  at 1, 2 or 4 took 0.95-2.4 s against 0.85 s uncapped (system time 1.5-2.1 s against 2.9-3.2), and a
+  spin with sched_yield raised system time (3.3-5.8 s). The CPU it saves isn't worth the wall time.
+- mmap for large files: a Vu Str owns malloc'd memory, and the copy read makes is 75 ms of 227 MB
+  in vlint's 3.4 s.
+- `openat` relative to an open folder for fs.read: no gain (19.1 against 18.9 us a file).
+
+**Attack rounds.**
+
+1. Targeted tests 4000 (fs.read of a FIFO with a writer, symlinks to a file and to a folder, a file
+   rewritten shorter, longer, empty, 1 and 4,096 bytes, /dev/null), 4001 (dir paths several folders
+   deep: doubled slashes, `.`, trailing slashes, a missing or non-folder name midway, a name too
+   long, 0 to 70,001 bytes, save and mkdir deep; also run with `VU_DIR_WALK=1`, the same) and 4002
+   (eprint of 0, 5, 1,023, 1,024, 4,096 and 100,000 bytes, a newline and a zero byte inside, between
+   prints, read back from a run of the program). Expected values from Python; try.sh clean
+   (ASan/UBSan/LSan, C audit). The existing fs and dir tests (3202 among them: sizes 0 to 200,001)
+   pass. Found nothing in the runtime; the first dir version was slower than the walk, as
+   `O_NOFOLLOW | O_NOFOLLOW_ANY` together is EINVAL on macOS and every path fell back (found by
+   counting openat calls, not by a test: the results were right).
+2. Differential, old against new and fast against `VU_DIR_WALK=1`: 37 paths times 4 operations
+   (symlinks to inside, outside and absolute targets, `..`, a FIFO, a `--x` and a `000` folder, an
+   unreadable file, names of 300 bytes, sizes 0 to 1,000,001), the same output; 150 random trees of
+   40 entries (folders, files, symlinks, FIFOs; folder modes 000, 100, 300, 311, 351, 355, 511, 711,
+   755; unreadable files) with their paths varied (`//`, `./`, `/.`, trailing `/`, `/..`, a missing
+   name), read, list, info, link_info and real on 10,491 paths, and 120 more with save, save to a
+   new name and mkdir on 8,366: no difference. Paths of 1,000 to 2,100 bytes around PATH_MAX (the
+   fast way leaves those over 1,023 to the walk): the same. Found nothing.
+3. Races: a folder on the path and its parent swapped for symlinks to a folder outside, as fast as
+   Python can, during 100,000 reads: errors and the right file, never the outside file (fast way and
+   walk both). A file appended to and truncated during 8,000 fs.reads (release and sanitizer builds):
+   every read a whole run of lines, as before. `fs.read("/dev/stdin")` from a file (fstat's size; the
+   offset shared, so short of it after `os.read_stdin(3)`), a pipe and /dev/null: the same as before.
+   Found nothing.
+
+tests/run_quick.sh over fs, dir, eprint and read tests: 95 passed, 0 failed. tests/run_cli.sh: 73
+passed, 1 failed (`build --static`, which macOS can't link, as before). tests/run_mcp.sh (the MCP
+filesystem server on std/dir, plain and sanitizer builds, three seeds of 300 rounds against the
+reference Node server, its reference installed by the script with npm): 986 answers the same in
+each of the six runs. The whole targeted suite (tests/run_targeted.sh): 1,776 passed, 0 failed. The
+gate wasn't run on this branch.
+
+Not checked: Linux. Its fs.read path is unchanged (`#if defined(__APPLE__)`), std/dir's fast way is
+macOS only, and eprint's change is plain stdio. Group-readable folders of another owner through a
+supplementary group, ACLs that deny listing a folder its mode bits allow, and sandbox profiles: the
+fast way decides from mode bits alone, so a folder whose ACL denies listing but allows search would
+now be passed through on macOS (as openat2 does on Linux) where the walk stopped with EACCES.
