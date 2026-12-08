@@ -258,6 +258,8 @@ fn t_bound(g: G, e: Node, names: [Str], depth: Int) -> Bool:
 
 # The nest starting at n, if it is one this can generate: 2 or 3 range loops, one assignment.
 fn t_nest(g: G, n: Node, var t: TNest) -> Bool:
+  # (not a nest of two loops or more: false, as below, without copying the loop first)
+  if n.k != "range" or n.kids.len != 3 or n.kids[2].kids.len != 1 or n.kids[2].kids[0].k != "range": return false
   var cur = copy_node(n)
   while true:
     if cur.k != "range" or cur.flag or cur.flag2 or cur.is_par or cur.kids.len != 3: return false
@@ -524,7 +526,7 @@ type TAcc3:
 
 fn acc_shape(g: G, n: Node, var t: TNest, var a: TAcc3) -> Bool:
   if n.k != "range" or n.flag or n.flag2 or n.is_par or n.kids.len != 3: return false
-  if n.kids[2].kids.len != 1: return false
+  if n.kids[2].kids.len != 1 or n.kids[2].kids[0].k != "range": return false
   let l1 = copy_node(n.kids[2].kids[0])
   if l1.k != "range" or l1.flag or l1.flag2 or l1.is_par or l1.kids.len != 3 or l1.kids[2].kids.len != 3: return false
   let s0 = copy_node(l1.kids[2].kids[0])

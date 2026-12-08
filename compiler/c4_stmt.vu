@@ -5598,25 +5598,30 @@ fn ef_decls(b: Node, var count: {Str: Int}, var inits: {Str: IV}, var lets: {Str
   if b.k == "let" and b.kids.len == 1:
     count[b.name] = count.get(b.name, 0) + 1
     if not b.flag: lets[b.name] = copy_node(b.kids[0])
-    var e = copy_node(b.kids[0])
-    if e.k == "bin" and e.op == "*" and e.kids.len == 2 and e.kids[0].k == "list": e = copy_node(e.kids[0])
-    if e.k == "list" and (b.ty == "" or b.ty == "[Int]"):
-      var ok = e.kids.len > 0 or b.ty == "[Int]"
-      var lo = RLIM
-      var hi = 0 - RLIM
-      for el in e.kids:
-        var v = 0
-        if el.k == "int" and not el.big: v = el.ival
-        elif el.k == "un" and el.op == "-" and el.kids.len == 1 and el.kids[0].k == "int" and not el.kids[0].big: v = 0 - el.kids[0].ival
-        else: ok = false
-        if v < 0 - RLIM or v > RLIM: ok = false
-        lo = min(lo, v)
-        hi = max(hi, v)
-      if e.kids.len == 0:
-        lo = 0
-        hi = 0
-      if ok: inits[b.name] = IV(true, lo, hi, [])
+    # (the list literal, or the one of [list] * n, read where it is)
+    let e0 = b.kids[0]
+    if e0.k == "bin" and e0.op == "*" and e0.kids.len == 2 and e0.kids[0].k == "list": ef_init(e0.kids[0], b, &inits)
+    else: ef_init(e0, b, &inits)
   for k in b.kids: ef_decls(k, &count, &inits, &lets)
+
+# let b = e, e a list literal of Int literals: the range of its values (ef_decls)
+fn ef_init(e: Node, b: Node, var inits: {Str: IV}):
+  if e.k == "list" and (b.ty == "" or b.ty == "[Int]"):
+    var ok = e.kids.len > 0 or b.ty == "[Int]"
+    var lo = RLIM
+    var hi = 0 - RLIM
+    for el in e.kids:
+      var v = 0
+      if el.k == "int" and not el.big: v = el.ival
+      elif el.k == "un" and el.op == "-" and el.kids.len == 1 and el.kids[0].k == "int" and not el.kids[0].big: v = 0 - el.kids[0].ival
+      else: ok = false
+      if v < 0 - RLIM or v > RLIM: ok = false
+      lo = min(lo, v)
+      hi = max(hi, v)
+    if e.kids.len == 0:
+      lo = 0
+      hi = 0
+    if ok: inits[b.name] = IV(true, lo, hi, [])
 
 # whether b has what the facts can't follow (nested functions, closures, tasks)
 fn ef_bad(b: Node) -> Bool:
