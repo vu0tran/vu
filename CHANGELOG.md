@@ -12251,3 +12251,142 @@ The binary sizes: vuc 6.04 MB to 6.11 MB, vgolint 8.79 to 8.71 MB.
 The whole targeted suite (tests/run_targeted.sh) passed 1,779 programs with 0 failures. The gate
 wasn't run on this branch. Not checked: Linux and x86-64. The fast path is plain C and has no `#if`
 for the platform, but it wasn't measured or run there.
+
+## Round 14A: threaded runtime overhead (branch vu-r14a)
+
+`vu build --release` turns on the automatic parallel loops (VU_PARMAP), and with them the
+multi-threaded runtime. On sequential code that runtime cost something. The compiler checking itself
+(`vuc check` on a frozen copy of vuc.vu, the split release build) ran 1.6957 G instructions. The
+same build with `VU_PARMAP=off`, which uses the one-thread runtime, ran 1.5584 G: 8.8% fewer.
+
+**Where it went.** I took the single-file build apart one switch at a time:
+
+| part | instructions (vuc check) |
+|---|---|
+| automatic par loops (code and tries) | about +64 M |
+| pool bookkeeping for several threads (VU_SEVERAL) | about +40 M (strings about 30 M, lists about 7 M, boxes none) |
+| thread-local lookups (VU_FTL) | about +30 M |
+
+Most of the par-loop cost came from pipelines that gave up. A pipeline runs chunk 0 timed. When the
+rest wouldn't pay for the pool, it throws those calls away and the loop as written makes them again.
+The checker's pipelines gave up 67,230 times on every check:
+- 52 k at `fn_snapshot` (a scope's few variables through `st_code`)
+- 8 k at `restore`
+- 3.5 k at `merge`
+- 2.1 k at `loop_check`
+
+Every try also set up the chunks' lists and a catcher for a panic.
+
+The bounded free lists themselves (VU_SKEEP, VU_LKEEP) weren't the cost. The cost was the extra
+work around them: reloading the count, and going to `vu_srefill` for a carve.
+
+**Changes.**
+1. **Par sites remember failed tries.** Each automatic search, sum or pipeline now has a static
+   `vu_rsite` (`parred__nch` emits `vu_red_nch_s(&site, a, b)`). It records the last try's time a
+   pass and how many tries in a row gave up.
+   - After two tries in a row that gave up, a site whose passes at that rate wouldn't reach
+     VU_AP_WAKE / 2 runs the loop as written.
+   - One call in 32 still tries, which keeps the rate current.
+   - A try that used the pool starts the count again.
+   - The result never depends on it: the loop as written is what runs whenever the chunks don't.
+2. **A recursive site never skips.** A site entered again while one of its tries runs is marked
+   recursive (`busy`/`rec`) and always tries. Its passes' cost depends on how deep the data under
+   them goes. The first version of change 1 lacked this, and the attack rounds below found what it
+   broke.
+3. **Freeing strings and lists** (`vu_sfree_`, `vu_lfree`, `vu_lfree_in`) reads a free list's count
+   once. With fast thread-locals, `drop_Str` looks up the pool once and passes it in
+   (`vu_sfree_sp`).
+4. **`vu_salloc` with several threads carves inline.** When there's no spare batch, nothing on the
+   shared stack and room in the slab, it carves without calling `vu_srefill`.
+5. **Fast thread-locals:** the slot is one `ldr x0, [x17, x16]`. The key is kept as a byte offset,
+   which saves an add and an offset load at every lookup.
+
+Tried and dropped: one thread-local for the string and list pools together (`vu_mpool`). vtsc got
+0.4% slower and nothing else gained.
+
+**Numbers.** Instructions retired, median of 5 alternated runs, base = the compiler at the start of
+the round. Every output's md5 was the same.
+
+| workload | base | after | change |
+|---|---|---|---|
+| vuc check (vuc.vu) | 1.6935 G | 1.6220 G | -4.22% |
+| vuc build --debug --emit-c | 2.0216 G | 1.9471 G | -3.68% |
+| vuc build --release --emit-c | 4.8412 G | 4.6815 G | -3.30% |
+| vtsc | 3.8675 G | 3.8337 G | -0.87% |
+| vlint, 1 thread | 2.0841 G | 2.0791 G | -0.24% |
+| vlint, all threads | 2.1612 G | 2.1558 G | -0.25% |
+| vlint --type-aware, 1 thread | 4.3630 G | 4.3647 G | +0.04% |
+| vgolint -j1 (md5 dbb0d775) | 9.5510 G | 9.4047 G | -1.53% |
+| vgolint -j10 | 10.8444 G | 10.7520 G | -0.85% |
+| vjq tests | 0.9425 G | 0.9385 G | -0.43% |
+| binarytrees 17 | 1.5265 G | 1.4955 G | -2.03% |
+| json | 1.5392 G | 1.5353 G | -0.25% |
+| nbody, fannkuch, nsieve, mandelbrot, spectralnorm, render | | | within ±0.02% |
+
+The gap between the release build of vuc check and its one-thread build went from 8.8% to 4.25%
+(1.5473 G one-thread, 1.6131 G release, measured in the same run). What's left, roughly:
+- thread-local lookups: about 25-30 M
+- string bookkeeping for several threads: about 12-17 M
+- lists: about 5 M
+- par-loop code, spread out as code size: about 18 M
+
+**Parallel programs** (wall time, median of 9 alternated runs, base then after):
+
+| workload | base | after |
+|---|---|---|
+| spectralnorm | 0.161 s | 0.157 s |
+| mandelbrot | 0.425 s | 0.423 s |
+| render | 0.220 s | 0.219 s |
+| binarytrees | 0.186 s | 0.184 s |
+| vgolint -j10 | 0.233 s | 0.232 s |
+| vlint | 0.083 s | 0.084 s |
+| vlint --type-aware | 1.601 s | 1.634 s |
+
+CPU time was the same within 1.3%. For vlint --type-aware, 15 more runs in the other order gave
+1.618 s after and 1.641 s base, so the difference is run order, not the change.
+
+A tree walk with a fold pipeline (`x = (x * 3 + weight(k)) % M` over a node's children), trained on
+20,000 small trees and then given one big tree (5^9 nodes):
+
+| build | wall | user |
+|---|---|---|
+| base | 1.15 s | 1.94 s |
+| change 1 alone | 1.6-2.0 s | the same as wall |
+| with change 2 | 1.15 s | 1.94 s |
+
+**Attack rounds.**
+1. tests/targeted/4100–4104:
+   - a pipeline that learns to skip and must still give the same result;
+   - a panic in a skipped pipeline (same message: index 45 of 45);
+   - searches and sums at learning sites;
+   - sites shared by tasks on several threads;
+   - strings freed across threads through the new free path.
+
+   The expected values came from Python models. The tests passed try.sh (ASan, UBSan, LSan, C audit)
+   and release runs. Found nothing.
+2. Parallel wall times, programs written to defeat the hint. Found the tree walk above: the site
+   learned "cheap" on small trees and skipped the big one. Fixed by change 2;
+   tests/targeted/4105_rsite_tree_recursion checks the result.
+3. TSan, 3 runs each, for 4100–4105:
+   - all clean, same output;
+   - 4101 panics with the expected message.
+
+   Found nothing.
+
+**Suites.**
+- `tests/run_quick.sh` over 41, pipe, autopar, par_, find, red, parmap, pool, spawn, task, memo,
+  shared, carve, free and thread: 336 passed, 0 failed.
+- tests/run_lib.sh: 16 passed. This was on the first commit and wasn't rerun after changes 2 and 5.
+- tests/run_mt.sh: 113 passed and 1 failed. The failure was 754_http_ssrf, which doesn't build here
+  because clang on this Mac has no OpenSSL headers.
+
+build.sh reached a fixed point at every commit.
+
+**Risks.**
+- Binaries are 3-4% larger (vuc 10.61 → 11.08 MB, vgolint 8.71 → 9.06 MB, vlint 25.05 → 25.97 MB).
+  The likely cause is the inline carve at every allocation site.
+- A non-recursive callee whose cost depends on its data (a loop over an argument's elements) can
+  learn "cheap" on small data. Then one large call runs in order. Calls after it try again at one in
+  32, and a try that uses the pool clears the hint.
+- The gate wasn't run on this branch. Not checked: Linux and x86-64. The fast thread-local change
+  is macOS arm64 asm, and the rest is plain C.
