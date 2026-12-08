@@ -1,0 +1,16 @@
+# attack: xs[i] with xs passed by value in the body (hoisted now) and swap(&xs, &ys) with a shorter ys on pass 2: the read past the new end stops
+# expect: panic index 3 out of bounds for a list of length 3
+fn sum(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs: t += x
+  return t
+
+fn main():
+  var xs: [Int] = []
+  var ys = [7, 8, 9]
+  for k in 0..6 + args().len: xs.push(k)
+  var t = 0
+  for i in 0..xs.len:
+    t += xs[i] * sum(xs)
+    if i == 2: swap(&xs, &ys)
+  print("{t}")

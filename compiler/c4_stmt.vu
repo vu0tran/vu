@@ -4786,7 +4786,7 @@ type VScan:
   count: Int
   bad: Bool            # something never generated twice (closures, nested functions, spawn, match, par loops)
   decl: {Str: Bool}    # names declared in the body
-  other: {Str: Bool}   # names used other than as xs[...], xs.len or for x in xs
+  other: {Str: Bool}   # names that may change length: assigned, passed with & or given a method call (vmut)
   callees: [Str]
   idx: [VIdx]
   inc: {Str: Int}      # how many `x += 1` statements there are for x (outside inner loops)
@@ -4794,6 +4794,7 @@ type VScan:
   changed: {Str: Bool} # names assigned otherwise, passed with &, or stepped inside an inner loop
   accs: [VAcc]         # every assignment to a name
   refd: {Str: Bool}    # names passed with &
+  used: {Str: Bool} = {}     # names used at all other than as xs[...], xs.len or for x in xs
   rowuse: {Str: Bool} = {}   # lists of lists (or of Str) a row of which is used other than as xs[r][...] or xs[r].len
   inner: {Int: Int} = {}     # xs[r][i]'s node -> xs[r]'s node, for the rows list_key names
 
@@ -4900,8 +4901,21 @@ fn vscan(e: Node, lv: Str, depth: Int, var s: VScan):
     s.rowuse[e.kids[0].name] = true
     for i in 1..e.kids.len: vscan(e.kids[i], lv, d, &s)
     return
-  if k == "name": s.other[e.name] = true
+  # (a list or Str changes length only where it is assigned, passed with &, or a method's receiver,
+  # itself or through fields: xs = ..., &p.xs, p.xs.push(...); through an index only an element
+  # changes, which rowuse covers for rows. Every other use reads it: an argument (a call can't change
+  # what it isn't given with &, and there are no globals or closures that change what they capture),
+  # a slice, a field read)
+  if k == "name": s.used[e.name] = true
+  if (k == "assign" or k == "ref") and e.kids.len > 0: vmut(e.kids[0], &s)
+  if k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len == 1: vmut(e.kids[0].kids[0], &s)
   for c in e.kids: vscan(c, lv, d, &s)
+
+# Marks the variable that assigning e, or passing it with &, or calling a method on it may resize
+# (s.other): e's root when e is the name or a chain of fields of it.
+fn vmut(e: Node, var s: VScan):
+  if e.k == "name": s.other[e.name] = true
+  elif e.k == "field" and e.kids.len == 1: vmut(e.kids[0], &s)
 
 type VPlan:
   pre: Str             # C: every hoisted index is in range on every pass ("" for none)
@@ -4962,8 +4976,8 @@ fn list_lv(g: G, key: Str) -> Str:
   return "(" + var_lv(g, lookup(g, key[0..d])) + ")." + cf(key[d + 1..key.len])
 
 # Whether list name can't change length in the loop scanned into s (so its length can be read once).
-# p.xs: when p is a struct variable the loop names only as p.xs[...] and p.xs.len (any other use of p
-# is in s.other).
+# p.xs: when p is a struct variable the loop doesn't assign, pass with & or call a method on (vmut),
+# itself or a field of it.
 fn stable_list(g: G, s: VScan, name: Str) -> Bool:
   let rk = row_key(name)
   if rk.ok:
@@ -4985,6 +4999,10 @@ fn stable_list(g: G, s: VScan, name: Str) -> Bool:
     return ft != "" and tkind(g, ft) == "list"
   if name in s.other or name in s.decl: return false
   let v = lookup(g, name)
+  # (a Str still may not be used other than as s[...] and s.len: its byte loops gained nothing from
+  # the hoisted copy (their checks are cheap, and scans skip most passes), and json's quote, called
+  # for every string, ran 0.75% more instructions with two copies)
+  if v >= 0 and g.vars[v].ty == "Str" and name in s.used: return false
   return v >= 0 and (tkind(g, g.vars[v].ty) == "list" or g.vars[v].ty == "Str") and not has_frozen(g, v, "part")
 
 # For a range loop: xs[lv + c] (in range on every pass when the first and largest counter values are:

@@ -253,6 +253,7 @@ type G:
   main_fn: Bool = false     # the function being generated is main (failing or not; is_main: not): exit_drop
   lend_lit: Int = 0         # the struct literal being made only to be lent to a call (lend_fields_ok)
   nn: {Str: Bool} = {}      # never-negative Int locals of the function being generated (nn_names)
+  nn_len: {Str: Str} = {}   # range counters i of `for i in a..s.len` over a Str s the function never changes -> s (nn_lens)
   len_field: Bool = false   # some struct or enum has a field named len (x.len may then be negative)
   len_field_known: Bool = false
   main_exit: Bool = false   # the drops being emitted are main's last (the program ends): exit_drop

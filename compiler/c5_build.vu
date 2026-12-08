@@ -438,6 +438,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
       g.len_field = lf
       g.len_field_known = true
     g.nn = nn_names(g, node.kids[1], params)
+    g.nn_len = nn_lens(node.kids[1], g.nn)
   var sig = ""
   if g.is_main:
     sig = "static int vu_main(void)"
@@ -470,6 +471,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.src_line = 0
   g.known = {}
   g.nn = {}
+  g.nn_len = {}
   if g.cur_kbase != "": g.rep_mute -= 1
   g.cur_kbase = ""
   g.sigs.push(sig)

@@ -1,0 +1,15 @@
+# attack: a byte loop over s that passes s to a function and slices it (hoisted now) and reassigns s to a shorter string on pass 4: the next read stops with the string's message
+# expect: panic index 5 out of bounds for a string of length 3
+fn count_in(s: Str, c: Byte) -> Int:
+  var n = 0
+  for i in 0..s.len:
+    if s[i] == c: n += 1
+  return n
+
+fn main():
+  var s = "ab,cde,,f,ghij"[0..13 + args().len]
+  var w = 0
+  for i in 0..s.len:
+    w += int(s[i]) * count_in(s, s[i]) + s[0..1].len
+    if i == 4: s = s[0..3]
+  print("{w}")

@@ -4474,6 +4474,7 @@ type G:
   main_fn: Bool = false     # the function being generated is main (failing or not; is_main: not): exit_drop
   lend_lit: Int = 0         # the struct literal being made only to be lent to a call (lend_fields_ok)
   nn: {Str: Bool} = {}      # never-negative Int locals of the function being generated (nn_names)
+  nn_len: {Str: Str} = {}   # range counters i of `for i in a..s.len` over a Str s the function never changes -> s (nn_lens)
   len_field: Bool = false   # some struct or enum has a field named len (x.len may then be negative)
   len_field_known: Bool = false
   main_exit: Bool = false   # the drops being emitted are main's last (the program ends): exit_drop
@@ -7724,10 +7725,10 @@ fn op_check_desc(fname: Str) -> Str:
 # literal >= 0, a length, or +, *, /, %, >>, &, max, min or an if expression of such values. Arithmetic
 # that overflows stops the program, so a sum of two such values never wraps below 0. A name passed
 # with &, used as a method's receiver, or bound any other way (a parameter, a for-each or match
-# variable, a closure's parameter) has none. An index known >= 0 is checked against the length with
-# one signed comparison (vu_atn), which costs what the unsigned one does, but which the C compiler
-# can drop under a test of the same index (`if l >= h.len: break`, `l + 1 < h.len and h[l + 1]...`);
-# the unsigned one it can't, as it doesn't know the index isn't negative.
+# variable, a closure's parameter) has none. Since round 14C every list index is checked with one
+# unsigned comparison (vu_atn_ and vu_at_ are the same), so this picks only a string's check: one
+# unsigned comparison (vu_str_atn) for an index known >= 0 instead of two signed ones (vu_str_at), but
+# vu_str_at for a counter up to the string's own length (nn_lens).
 fn nn_names(g: G, body: Node, params: [Param]) -> {Str: Bool}:
   var bad: {Str: Bool} = {}
   for pa in params: bad[pa.name] = true
@@ -7736,6 +7737,9 @@ fn nn_names(g: G, body: Node, params: [Param]) -> {Str: Bool}:
   nn_walk(body, &bad, &nn, &idx)
   # (no index in the function: nothing to use it for)
   if nn.len == 0 or not idx: return {}
+  # (a local named max or min, a closure, is what max(a, b) calls there: " shadow", a name no local has,
+  # tells nn_expr)
+  let shadow = "max" in bad or "min" in bad or "max" in nn or "min" in nn
   for b, t in bad: nn.remove(b)
   # (a const named like a local is read where the local isn't in scope)
   var cs: [Str] = []
@@ -7744,6 +7748,7 @@ fn nn_names(g: G, body: Node, params: [Param]) -> {Str: Bool}:
   for c in cs: nn.remove(c)
   # (the values are judged against the names still in; each pass that drops one goes again)
   var again = true
+  if shadow: nn[" shadow"] = true
   while again and nn.len > 0: again = nn_drop(g, body, &nn)
   return nn
 
@@ -7772,6 +7777,36 @@ fn nn_walk(e: Node, var bad: {Str: Bool}, var nn: {Str: Bool}, var idx: Bool):
     for nm in e.names: bad[nm] = true
   for c in e.kids: nn_walk(c, &bad, &nn, &idx)
 
+# The counters in nn of range loops `for i in a..s.len` (no step, s a name) whose every loop runs up to
+# the same s, where the function never assigns s, passes it with & or calls a method on it: i -> s.
+# (A chunk of the loop run on a thread, up to a bound the compiler made, doesn't count.)
+fn nn_lens(body: Node, nn: {Str: Bool}) -> {Str: Str}:
+  var lens: {Str: Str} = {}
+  var changed: {Str: Bool} = {}
+  nn_lwalk(body, &lens, &changed)
+  var out: {Str: Str} = {}
+  for i, s in lens:
+    if s != "" and i in nn and not (s in changed): out[i] = s + ""
+  return out
+
+fn nn_lwalk(e: Node, var lens: {Str: Str}, var changed: {Str: Bool}):
+  let k = e.k
+  if k == "range" and e.kids.len >= 3:
+    let b = e.kids[1]
+    var s = ""
+    if b.k == "field" and b.name == "len" and b.kids.len == 1 and b.kids[0].k == "name" and not e.flag and not e.flag2: s = b.kids[0].name + ""
+    let synth = b.k == "name" and b.name.find("__") >= 0
+    if not synth:
+      if not (e.name in lens): lens[e.name] = s
+      elif lens[e.name] != s: lens[e.name] = ""
+  if (k == "assign" or k == "ref") and e.kids.len > 0:
+    let r = root_name_node(e.kids[0])
+    if r != "": changed[r] = true
+  if k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len == 1:
+    let r = root_name_node(e.kids[0].kids[0])
+    if r != "": changed[r] = true
+  for c in e.kids: nn_lwalk(c, &lens, &changed)
+
 # Drops from nn each name given a value not known >= 0 (with the names in nn as they are); whether
 # any was dropped.
 fn nn_drop(g: G, e: Node, var nn: {Str: Bool}) -> Bool:
@@ -7799,10 +7834,12 @@ fn nn_drop(g: G, e: Node, var nn: {Str: Bool}) -> Bool:
 # Whether e is of a kind nn_expr may judge >= 0
 fn nn_shape(e: Node) -> Bool:
   let k = e.k
-  return k == "int" or k == "name" or k == "bin" or k == "ifx" or k == "call" or (k == "field" and e.name == "len")
+  return k == "int" or k == "name" or k == "bin" or k == "ifx" or k == "call" or (k == "field" and e.name == "len") or (k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name.startswith("parfind__PH"))
 
 fn nn_expr(g: G, e: Node, nn: {Str: Bool}) -> Bool:
   let k = e.k
+  # (a call's arguments are wrapped in arg nodes; a named one, f(x: 1), isn't judged)
+  if k == "arg": return e.name == "" and e.kids.len == 1 and nn_expr(g, e.kids[0], nn)
   if k == "int": return not e.big and e.ival >= 0
   if k == "name": return e.name in nn
   if k == "field": return e.name == "len" and e.kids.len == 1 and not g.len_field
@@ -7814,10 +7851,18 @@ fn nn_expr(g: G, e: Node, nn: {Str: Bool}) -> Bool:
     if op == "%" or op == ">>" or op == ">>>": return a
     if op == "&": return a or nn_expr(g, e.kids[1], nn)
     return false
-  if k == "call" and e.kids.len == 3 and e.kids[0].k == "name" and not (e.kids[0].name in g.fns):
+  if k == "call" and e.kids.len == 3 and e.kids[0].k == "name" and not (e.kids[0].name in g.fns) and not (" shadow" in nn):
     let f = e.kids[0].name
     if f == "max": return nn_expr(g, e.kids[1], nn) or nn_expr(g, e.kids[2], nn)
     if f == "min": return nn_expr(g, e.kids[1], nn) and nn_expr(g, e.kids[2], nn)
+  # The chunks of a search or sum run on threads (parfind_wrap, parred_wrap in c1_front.vu; user names
+  # can't hold "__"): parred__lo(LO, HI, C, NCH), chunk C's first pass, is between LO and HI; a search's
+  # PH[D], the first pass a chunk found, is a pass's value or HI. Without these the loop's counter,
+  # whose copies start there, wasn't known >= 0 in the loop as written either (strings' s[i]).
+  if k == "call" and e.kids.len == 5 and e.kids[0].k == "name" and e.kids[0].name == "parred__lo": return nn_expr(g, e.kids[1], nn)
+  if k == "index" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name.startswith("parfind__PH"):
+    let id = e.kids[0].name[11..e.kids[0].name.len]
+    return "parfind__LO" + id in nn and "parfind__HI" + id in nn
   return false
 
 # A pointer to element i of list b (C code; mt is the list's type): checked, or unchecked when the loop
@@ -8187,7 +8232,12 @@ fn g_index(var g: G, e: Node) -> CT:
   if t == "Str":
     let i = value(&g, e.kids[1], "Int")
     var sc = "vu_str_at(&" + b.code + ", " + i.code + ", {e.line})"
-    if nn_expr(g, e.kids[1], g.nn): sc = "vu_str_atn(&" + b.code + ", " + i.code + ", {e.line})"
+    # (an index known >= 0 is checked with one unsigned comparison, except a counter running up to
+    # the length of the string it reads, unchanged: vu_str_at's signed comparisons are dropped under
+    # the loop's own i < s.len, the unsigned one isn't (vu_len no longer tells the C compiler that a
+    # length is >= 0: CHANGELOG, "Round 14E"))
+    if nn_expr(g, e.kids[1], g.nn) and not (e.kids[1].k == "name" and e.kids[0].k == "name" and g.nn_len.get(e.kids[1].name, "") == e.kids[0].name):
+      sc = "vu_str_atn(&" + b.code + ", " + i.code + ", {e.line})"
     if e.id in g.plain_idx:   # (checked before the loop: see "loop versioning")
       var at = g.plain_idx[e.id] + ""
       if at == "*": at = i.code + ""
@@ -18094,7 +18144,7 @@ type VScan:
   count: Int
   bad: Bool            # something never generated twice (closures, nested functions, spawn, match, par loops)
   decl: {Str: Bool}    # names declared in the body
-  other: {Str: Bool}   # names used other than as xs[...], xs.len or for x in xs
+  other: {Str: Bool}   # names that may change length: assigned, passed with & or given a method call (vmut)
   callees: [Str]
   idx: [VIdx]
   inc: {Str: Int}      # how many `x += 1` statements there are for x (outside inner loops)
@@ -18102,6 +18152,7 @@ type VScan:
   changed: {Str: Bool} # names assigned otherwise, passed with &, or stepped inside an inner loop
   accs: [VAcc]         # every assignment to a name
   refd: {Str: Bool}    # names passed with &
+  used: {Str: Bool} = {}     # names used at all other than as xs[...], xs.len or for x in xs
   rowuse: {Str: Bool} = {}   # lists of lists (or of Str) a row of which is used other than as xs[r][...] or xs[r].len
   inner: {Int: Int} = {}     # xs[r][i]'s node -> xs[r]'s node, for the rows list_key names
 
@@ -18208,8 +18259,21 @@ fn vscan(e: Node, lv: Str, depth: Int, var s: VScan):
     s.rowuse[e.kids[0].name] = true
     for i in 1..e.kids.len: vscan(e.kids[i], lv, d, &s)
     return
-  if k == "name": s.other[e.name] = true
+  # (a list or Str changes length only where it is assigned, passed with &, or a method's receiver,
+  # itself or through fields: xs = ..., &p.xs, p.xs.push(...); through an index only an element
+  # changes, which rowuse covers for rows. Every other use reads it: an argument (a call can't change
+  # what it isn't given with &, and there are no globals or closures that change what they capture),
+  # a slice, a field read)
+  if k == "name": s.used[e.name] = true
+  if (k == "assign" or k == "ref") and e.kids.len > 0: vmut(e.kids[0], &s)
+  if k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len == 1: vmut(e.kids[0].kids[0], &s)
   for c in e.kids: vscan(c, lv, d, &s)
+
+# Marks the variable that assigning e, or passing it with &, or calling a method on it may resize
+# (s.other): e's root when e is the name or a chain of fields of it.
+fn vmut(e: Node, var s: VScan):
+  if e.k == "name": s.other[e.name] = true
+  elif e.k == "field" and e.kids.len == 1: vmut(e.kids[0], &s)
 
 type VPlan:
   pre: Str             # C: every hoisted index is in range on every pass ("" for none)
@@ -18270,8 +18334,8 @@ fn list_lv(g: G, key: Str) -> Str:
   return "(" + var_lv(g, lookup(g, key[0..d])) + ")." + cf(key[d + 1..key.len])
 
 # Whether list name can't change length in the loop scanned into s (so its length can be read once).
-# p.xs: when p is a struct variable the loop names only as p.xs[...] and p.xs.len (any other use of p
-# is in s.other).
+# p.xs: when p is a struct variable the loop doesn't assign, pass with & or call a method on (vmut),
+# itself or a field of it.
 fn stable_list(g: G, s: VScan, name: Str) -> Bool:
   let rk = row_key(name)
   if rk.ok:
@@ -18293,6 +18357,10 @@ fn stable_list(g: G, s: VScan, name: Str) -> Bool:
     return ft != "" and tkind(g, ft) == "list"
   if name in s.other or name in s.decl: return false
   let v = lookup(g, name)
+  # (a Str still may not be used other than as s[...] and s.len: its byte loops gained nothing from
+  # the hoisted copy (their checks are cheap, and scans skip most passes), and json's quote, called
+  # for every string, ran 0.75% more instructions with two copies)
+  if v >= 0 and g.vars[v].ty == "Str" and name in s.used: return false
   return v >= 0 and (tkind(g, g.vars[v].ty) == "list" or g.vars[v].ty == "Str") and not has_frozen(g, v, "part")
 
 # For a range loop: xs[lv + c] (in range on every pass when the first and largest counter values are:
@@ -26426,6 +26494,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
       g.len_field = lf
       g.len_field_known = true
     g.nn = nn_names(g, node.kids[1], params)
+    g.nn_len = nn_lens(node.kids[1], g.nn)
   var sig = ""
   if g.is_main:
     sig = "static int vu_main(void)"
@@ -26458,6 +26527,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.src_line = 0
   g.known = {}
   g.nn = {}
+  g.nn_len = {}
   if g.cur_kbase != "": g.rep_mute -= 1
   g.cur_kbase = ""
   g.sigs.push(sig)
