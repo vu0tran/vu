@@ -12833,3 +12833,144 @@ Not done: the full gate (left to the coordinator), Linux/gcc. The `while` loop s
 one list) weren't changed. In a sample of 25 checks left in vgolint, the `while` loops' indexes were
 mostly read from data (`b.gotos[i]`), counted down (`while k >= 0`), or were string scans already
 skipped 16 bytes at a time.
+
+## Round 15A: parallel emit (branch vu-r15a)
+
+The goal was the wall time of `vu build`, `vu build --release` and `vu run` on big programs, by doing
+independent per-function work in parallel. The first step was to list the state that `gen_fn` and the
+analyses change, because that decides what can run on the pool at all.
+
+### What gen_fn shares
+
+`gen_fn` can't run on the pool without changing the output. The checker's state `G` (c2_types.vu)
+holds things that depend on the order functions are generated in:
+
+- the order of `types`/`typeset`, which is the order of the typedefs in the C;
+- the numbering of closures (`lam_ids`, `vu_lam<n>`) and the counters `npar`, `ncold`, `nvf`,
+  `split_tabs` and `nl_n`;
+- the work queue and generic instances: `fn_queue`, `fn_inst`, `inst_nodes`, `gcache`;
+- what generation asks for later: `kspecs`, `rs_want`, `vr_want`, `vl_want`, `vf_fns`, `nc_fns`;
+- the caches keyed by node id (`tcache`, `scache`, `ecache`) and the synthesized nodes, which take
+  negative ids in order.
+
+On top of that, `report()` exits at the first error, so the first error printed would depend on the
+threads. Only `tmpn` is per function. Parsing modules in parallel is blocked the same way: the lexer
+and the parser report errors with `report()`. Making any of this parallel and byte-identical means
+generating into per-function buffers and renumbering afterwards. That is a large change with a large
+risk, so this round leaves it alone and takes what runs after `build()`, where the work is pure.
+
+The profile pointed the same way. The split build's preparation (finding the functions, grouping them
+into parts, copying small functions into the parts that call them, hashing and writing each part) took
+about 0.48 s for vlint, plus 0.14 s to write the whole C file, which a split build never reads. The
+precompiled header (0.3–0.45 s) was built before any part started. Part 0 (the runtime, 5.7 s in a
+cold release build of vuc.vu) started last, at 12.8 s.
+
+### Changes (c5_build.vu)
+
+- **Part 0 starts first.** Part 0 includes `head.h` itself, so it doesn't wait for the precompiled
+  header: the driver starts it in the background, then builds the pch, then runs the other parts through
+  `xargs -P`. When there is no pch to build, job 0 is first in the order. The pch command is a script
+  of its own (`pch.sh`). If it fails it removes its output, and each part's script checks for the pch
+  and falls back to `-include head.h`. That fallback was tested with a wrapper compiler that fails the
+  pch, and a failing part still fails the build (tested the same way).
+- **The parts are scanned, linked, hashed and written on the par pool.**
+  - `split_link` scans each function's references (`sp_scan`, one `par for` over the functions).
+  - It builds each part's text (`sp_part`, one `par for` over the parts). Each part gets the slices
+    `starts`/`ends`, because a par loop body can't read `xs[i + 1]`.
+  - `sp_job` hashes, checks the cache, and writes `p<i>.c` and `job<i>.sh` for each part, again in one
+    `par for`. A write error comes back in the result and is reported after the loop.
+  - Texts are moved, not copied, through `split_parts` and `split_link`.
+- **The whole C isn't written for a split build.** `main` now decides on splitting before the write.
+  `build()` returns the lines, and `compile_source` joins them once.
+- **The seed and one-thread builds still work.** A program with `par for` loops whose C is built
+  without `-DVU_PAR` (the seed, built with plain `cc` and no pthread) gets a small sequential
+  `vu_par_run`. It is emitted after the runtime, under `#if !defined(VU_PAR) && !defined(_OPENMP)`.
+  So the seed builds, and gives the same parts, as the release compiler. `VU_THREADS=1` runs every par
+  loop on one thread (the sequential mode), and its output is identical too.
+
+### Cost
+
+A `par for` in the compiler means the compiler itself is built with `-DVU_PAR` and loses
+`VU_ONE_THREAD`. Its per-thread state is thread-local again, which on arm64 macOS is the inline TSD
+read of round 14A, not plain statics. That costs instructions everywhere (minimum of 3 runs, instructions
+retired):
+
+| run | before | after | change |
+|---|---|---|---|
+| `check vuc.vu` | 1,439M | 1,489M | +3.4% |
+| C of vuc.vu (`build --emit-c`, CC=true) | 4,333M | 4,409M | +1.7% |
+| `check nbody.vu` | 19.1M | 19.7M | +3.2% |
+| C of nbody.vu | 39.26M | 39.30M | +0.1% |
+| `check json.vu` | 24.9M | 25.7M | +3.1% |
+
+About 15 ms on a check of vuc.vu, and well under a millisecond for a small program. Small programs
+start no threads: they don't split, and the par loops run only in a split build.
+
+### Measured
+
+The machine was shared with other sessions all round (load 5 to 90), so cold-build wall times are
+noisy. These are the cleanest runs (3 rounds, before and after alternated, load 5–20 for most rows),
+medians:
+
+| cold build | before (s) | after (s) |
+|---|---|---|
+| vuc.vu release | 15.28 | 14.85 |
+| vtsc release | 19.54 | 16.90 |
+| vlint release | 30.58 | 30.62 |
+| vuc.vu debug | 2.68 | 2.52 |
+| vgolint debug | 3.13 | 3.14 |
+| vtsc debug | 4.42 | 4.25 |
+| vlint debug | 8.76 | 8.47 |
+
+The vgolint release build ran 12.7 s before and 12.4–13.5 s after, too noisy to call. Total CPU didn't
+change. A second set of 3 rounds at load 20–90 was dominated by noise: single builds swung from 3 to
+5 s, and from 19 to 91 s, for the same compiler.
+
+Two measurements that don't depend on the load as much:
+
+- **The compiler's own share of a split build** (`--time`'s "C compiler" line, with a fake `cc` that
+  only writes its output): vuc.vu 0.265 → 0.178 s, vlint 0.856 → 0.59 s. For vlint, the preparation
+  is 335 ms with the par loops on one thread and 148 ms on the pool.
+- **A rebuild with nothing changed** (every part cached; median of 5, alternated, load around 25):
+
+  | build | before (s) | after (s) |
+  |---|---|---|
+  | vlint debug | 1.23 | 1.05 |
+  | vuc.vu debug | 0.36 | 0.30 |
+  | vlint release | 2.63 | 2.36 |
+
+### Verification
+
+- **Same output.** Check output and release C were snapshotted for every program in tests/targeted,
+  selfhost, modules, memo, net and examples: 5,505 files. The only difference is the fallback
+  `vu_par_run` block, in the C of the 522 programs that use par loops. The split parts for vuc.vu,
+  vgolint, vtsc and vlint, release and debug, have the same contents with the seed, with
+  `VU_THREADS=1` and with the default. Their cache keys differ from the old compiler's only in the par
+  programs, because the block is in the header. `check`, `--checks` and `--json --index` give the same
+  output for the four programs.
+- **TSan.** The compiler built with `CC=clang ./vu build --tsan`, run on vgolint (3 times, release and
+  debug), vlint and vuc.vu: no reports. TSan was active: a wrong suppressions path made it exit
+  before running.
+- build.sh reached its fixed point. Bracket nesting in vuc_seed.c is 253 (it was 257).
+- New tests:
+  - 4350: strings that look like the split markers (`/* vu-parts */`, `#line`, `VU_FNI`) in a program.
+  - 4351: a generated program cut into many parts, with chains of calls across parts, a par loop and a
+    closure. Both run the same with `VU_SPLIT=always VU_SPLIT_LINES=40` (11 parts) and `VU_SPLIT=off`,
+    in debug and release.
+
+### Attack rounds
+
+1. The seed didn't compile: `vu_par_run` was undeclared without `-DVU_PAR`. Fixed with the fallback
+   block above.
+2. The first part-cache comparison said "same" while comparing 0 files. The script now requires at
+   least one file. Then the cache keys of par-using programs differed. The cause was the fallback
+   block; the contents, compared with the block removed, are identical.
+3. Marker-like strings, many tiny parts, a failing pch, a failing part, one thread, the seed, TSan:
+   nothing found.
+
+Not done:
+
+- `gen_fn` and the per-function analyses on the pool. The shared state above makes them a renumbering
+  project.
+- `soa_check`'s walk over functions could run in batches, about 3% of vlint's front end.
+- Linux/gcc wasn't measured. The full gate was left to the coordinator.
