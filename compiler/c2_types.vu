@@ -278,6 +278,7 @@ type G:
   ext_paths: [Str] = [] # the C files of extern blocks, in order, each once
   links: [Str] = []     # their libraries, each once
   has_extern: Bool = false
+  exports: Bool = false   # some function is exported (export fn): build's C has their wrappers
   exttypes: {Str: Str} = {} # extern handle type -> the C function that frees one
   extern_fns: {Str: Bool} = {}
   ffi_ck: Int = 0  # the extern calls the function being generated makes (VU_FFI_CK)
