@@ -3,10 +3,12 @@ static inline @@E@@ *vu_at_@@M@@(@@L@@ *l, int64_t i, int line) {
     if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
     return &l->data[i];
 }
-/* An index the compiler knows is never negative (nn_names): one signed comparison, which the C
-   compiler drops under a test of the same index against the length (if i < xs.len: xs[i]) */
+/* An index the compiler knows is never negative (nn_names). Checked unsigned all the same, like vu_at_:
+   a signed i >= l->len (once chosen so the C compiler could drop it under `if i < xs.len`) is the
+   shape Apple clang 21 miscompiles in a loop up to a bound known >= 0 whose body starts with a break
+   (vu_len in the runtime; CHANGELOG "Round 14C"). Measured: no program slower for it. */
 static inline @@E@@ *vu_atn_@@M@@(@@L@@ *l, int64_t i, int line) {
-    if (__builtin_expect(i >= l->len, 0)) VU_OOB(i, l->len, line);
+    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
     return &l->data[i];
 }
 /* A read in a tried loop (vu_vf_add in the runtime): out of range records a failure and reads a zero. */

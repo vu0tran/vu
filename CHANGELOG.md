@@ -12093,3 +12093,145 @@ The gate wasn't run on this branch.
 - The `--index` change alters the index's variable entries, as described above; nothing else reads them.
 - Instruction counts move by about 1% with how a binary was linked. The numbers above compare two
   build.sh builds.
+
+## Round 14C: the IndVarSimplify bug (branch vu-r14c)
+
+Round 14B found vtsc, built as a split release build with `VU_NO_VERSIONING=1`, panicking with "index 2
+out of bounds for a list of length 2" in `never_inter` (ts/chk.vu:6501), and traced it to Apple clang
+21's IndVarSimplify. The question was whether our C has undefined behavior that the pass exploits, or
+whether LLVM is wrong. **It's an LLVM bug**, and it is the same one round 8 hit in vuc's `stmts`.
+
+**Reduction.** Rebuilding the one part and relinking (as 14B did) reproduced it. A hand-written copy of
+`never_inter` with its callees stubbed out in another file reproduced it on the first try, and manual
+delta took that down to 20 lines. At every step the oracle checked three things: Apple clang -O1 overruns
+the loop; -O0 doesn't; and an -O0 build with `-fsanitize=undefined` (which includes `unreachable` and
+`builtin`) runs clean and prints the right answer. The minimal reproducer:
+
+```c
+/* f.c */                                         /* main.c, built separately */
+#include <stdint.h>                               #include <stdint.h>
+#include <stdbool.h>                              #include <stdbool.h>
+void ext(int64_t *len);                           #include <stdio.h>
+__attribute__((noreturn)) void oob(int64_t i);    #include <stdlib.h>
+bool f(void) {                                    void ext(int64_t *len) { *len = 2; }
+    int64_t len;                                  void oob(int64_t i) { printf("index %lld out of bounds\n", (long long)i); exit(1); }
+    ext(&len);                                    bool f(void);
+    int64_t n = len;                              int main(void) { printf("%d\n", f()); return 0; }
+    __builtin_assume(n >= 0);
+    if (n < 2) return false;
+    bool r = false;
+    for (int64_t i = 0; i < n; i++) {
+        if (r) break;
+        if (i >= len) oob(i);
+        ext(&len);
+        r = len > 1000;
+    }
+    return r;
+}
+```
+
+- **Apple clang 21** (clang-2100.4.1.1), `clang -O1 -c f.c && clang f.o main.c`, prints "index 2 out
+  of bounds". So do -O2, -O3 and -Os, and so do `-fno-builtin`, `-fwrapv` and `-fno-strict-aliasing`.
+- **Correct builds.** -O0 prints 0, and so does `-fsanitize=undefined` with no reports. Homebrew clang
+  19.1.7 prints 0 at -O1 and -O2. (No gcc on this machine.)
+- **The assumption isn't needed for the facts.** `n >= 0` is true, and `n >= 2` follows from the next
+  line anyway. Rewritten as `if (n < 0) return false;` it prints 0, and so it does with the assumption
+  left out. The facts are the same in all three; only the way LLVM learns them differs.
+- **The pass.** IR dumps around IndVarSimplify (`-mllvm -print-before=indvars -print-after=indvars`)
+  show it rewriting the latch's `icmp samesign uge i64 %i.next, %n` (the `i + 1 >= n` merged with
+  `r` into a `select`) to `false`. In vtsc, where `n` isn't a constant there, it became `icmp uge i64
+  1, %len`: the condition's value on the first iteration. None of 14B's `-mllvm` switches turn it off.
+- **What it needs.** All three of these must hold; each variant was checked:
+  - a loop bound the compiler knows is >= 0. That can come from an assumption, or from bits (`len & 1023`
+    or a zero-extended value are bad too). A plain bound is fine.
+  - a `break` at the top of the body, which joins the latch's test. A break at the end is fine, and so is
+    a `return`.
+  - a **signed** `i >= len` exit to a noreturn call, on a length the loop reloads. Unsigned
+    `(uint64_t)i >= (uint64_t)len` is fine, and so is `i > len`. So is a check that returns instead of
+    stopping, or one against `n`. An exit through inline asm and `__builtin_unreachable()` (our VU_JUMP)
+    is bad too.
+- **Upstream.** This matches LLVM issue 180870, "[IndVarSimplify][SCEV] IndVarSimplify incorrectly
+  hoists loop exit condition due to signed wrap", and was looked up after the reduction. In
+  `ScalarEvolution::getLoopInvariantExitCondDuringFirstIterations`, called from IndVarSimplify's
+  `optimizeLoopExitWithUnknownExitCount`, a `samesign` compare was checked partly as signed and partly
+  as unsigned. The compare gets `samesign` only when both sides are known >= 0, and the signed exit
+  supplies the iteration bound that wraps. It was fixed upstream on 2026-02-13 (PR 181171, "[SCEV]
+  Discard samesign when analyzing loop invariant exits", which drops the flag there). Whether a later
+  Apple clang has the fix wasn't checked. This write-up is meant for a report to Apple (Feedback
+  Assistant); nothing was filed.
+
+**Round 8 had the same bug.** Round 8's commit e1a1bfdb said the seed panicked at -O1 on vuc's
+`stmts`. That loop is `for i in 0..b.kids.len: let st = b.kids[i]; if div: ... break`, the same shape:
+a vu_len bound (then assumed >= 0), a signed vu_atn check, and a break joining the latch. Its seed
+(`git show e1a1bfdb^:compiler/vuc_seed.c`), built with Apple clang -O1, still panics rebuilding the
+compiler ("index 2 out of bounds for a list of length 2" at vuc.vu:13460, the `let st = b.kids[i]`).
+Each half of this round's fix, patched into that seed's C alone, makes the seed rebuild the compiler
+byte for byte. The current source with round 8's forced-inline inserts put back doesn't reproduce it
+(the code shape moved on), so this is the only direct check. Forcing the inserts inline again, a
+measured win in round 8, should now be safe, but it wasn't retried here.
+
+**The fix** removes two of the three ingredients from the C we emit. Either one alone fixes every case
+found, but each misses a case the other covers:
+- **vu_len's lower bound is -2^56 instead of 0** (rt/runtime.c). The C compiler still knows `|len| <=
+  2^56`, so `i + j`, `i + 1` and `len - 1` still need no overflow check. It no longer learns that the
+  bound is >= 0, so the latch compare doesn't get `samesign`. This covers loops up to a length whatever
+  the index check is, including vu_str_at's signed check for an index not known >= 0.
+- **vu_atn_ (lists) and vu_str_atn (strings) check unsigned**, like vu_at_, and so do swap's checks for
+  an index known >= 0 (c3b_calls.vu). This covers bounds known >= 0 some other way, such as `m & 1023`,
+  which vu_len doesn't touch.
+- **vu_str_at stays signed**, `i < 0 || i >= s->len`. One unsigned comparison there cost vjq and json
+  0.7% more instructions; `i < 0 || (uint64_t)i >= ...` cost json 1.7%. Its remaining exposure is a
+  loop with a bit-derived bound, a top break, a string index not known >= 0, and a string the loop
+  reassigns. No such program was found.
+
+Variants measured: instructions retired, median of 5 or 7 alternated runs, against the base compiler
+(f77532b3); every output md5 is unchanged.
+- **All unsigned, vu_len unchanged.** vjq +0.7%, json +0.7%, the compiler checking itself +0.5..0.8%,
+  vtsc and vlint +0.3..0.5%.
+- **The same plus a `__builtin_unreachable()` hint that i >= 0.** No better.
+- **Only lists unsigned.** Free, but it leaves the string cases (tests 4202, 4204).
+- **vu_len's lower bound -1 instead of -2^56.** No difference.
+
+Shipped (base -> new, median of 7):
+
+| program | base | new | |
+|---|---|---|---|
+| vuc check vuc.vu | 1.7019 G | 1.7088 G | +0.41% (+0.16..0.24% in three other runs) |
+| vtsc | 3.877 G | 3.864 G | -0.32% (noise: runs spread 1.3%) |
+| vlint, 1 thread | 2.081 G | 2.083 G | +0.07% |
+| vlint --type-aware, 1 thread | 4.368 G | 4.380 G | +0.27%, md5 7d55428c unchanged |
+| vgolint | 9.514 G | 9.528 G | +0.14% (+0.07..0.17% in other runs), md5 dbb0d775 |
+| vjq tests / group_by | 0.9460 / 0.5157 G | 0.9455 / 0.5155 G | -0.05% / -0.04% |
+| json | 1.5198 G | 1.5167 G | -0.21% |
+| render | 0.7100 G | 0.6908 G | -2.70% |
+| binarytrees, n-body, fannkuch, nsieve, mandelbrot, spectral-norm | | | within ±0.05% |
+
+The cost is vu_len's: the compiler checking itself and vgolint run about 0.2% and 0.1% more
+instructions without the length's sign. I couldn't find a way around it: the variant with only the
+unsigned checks was free, but it leaves test 4204 wrong. Per-function instruction counts of vuc's -O3
+assembly with and without the lower bound move 0.16% in total, spread over about 1,100 functions
+(inlining shifts), with no single hot spot.
+
+Checked:
+- **vtsc.** Built split, release, `VU_NO_VERSIONING=1`. With the base compiler it still panics on
+  ts/vtests/predicates; with the new one it doesn't. Its output (md5 c78fdbb7) matches the normal
+  builds, old and new.
+- **Build and tests.** build.sh reaches a fixed point, and the seed builds with plain `cc -O1` (default
+  bracket depth). `tests/run_targeted.sh`: 1788 passed, 0 failed.
+- **Tests 4200-4204** (expectations from Python), all through tests/try.sh (ASan/UBSan clean, C audit
+  clean). With the base compiler, 4200, 4201, 4202 and 4204 panic in a default or `--release` build;
+  4201 panics under `--san` too. run_targeted builds with `--san`, so it catches only 4201 on the old
+  compiler, but run_differential.sh runs every output test in a plain build and would catch all four.
+  4203 (swap) is an attack test that passed before too.
+
+Attack rounds:
+1. **Vu shapes.** The vtsc shape, with `for i in 0..objs.len`, a break first and a reassignment of the
+   list in the body (4200). Found the bug on the base compiler.
+2. **A bound that isn't a length.** The bound `m & 1023` (4201): **found that vu_len's change alone
+   doesn't cover it**, which led to the unsigned list checks.
+3. **Strings.** A string with s.len, nn index (4202). Found that the strings' vu_str_atn needed the same
+   change. Then an index the compiler doesn't mark >= 0 (with a print in the body, nn_names leaves `i` out), so vu_str_at (4204): covered by
+   vu_len. swap (4203) and a string with a start that isn't a literal found nothing.
+4. **Round 8's seed** (above): found nothing more. Both halves fix it.
+
+Not done: Linux/gcc (no gcc here, and the bug is Apple clang's), the full gate.

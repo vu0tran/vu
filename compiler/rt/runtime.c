@@ -681,9 +681,20 @@ __attribute__((noreturn, cold, noinline)) VU_ONCE void vu_oom(void) { fputs("out
 #endif
 /* A string's or list's length, read by the program. Lengths are kept by the runtime and can't
    exceed what memory holds, so telling the C compiler so lets it drop overflow checks on index
-   arithmetic like i + j or i + 1 (spectral-norm: 18% faster). */
+   arithmetic like i + j, i + 1 or len - 1 (spectral-norm: 18% faster).
+   The lower bound is -2^56, not 0, on purpose: Apple clang 21 (clang-2100.4.1.1) miscompiles a loop
+   whose bound it knows is >= 0, if the loop's body starts with a break (`if c: break`, which joins the
+   latch's test) and it has a signed index check that stops the program (vu_str_at's i >= s->len):
+   IndVarSimplify replaces the latch's `i + 1 >= n` with its first iteration's value, `1 >= n`, and the
+   loop runs past the end. That is LLVM's bug 180870 (getLoopInvariantExitCondDuringFirstIterations
+   mixing the signed and unsigned readings of a `samesign` compare; fixed upstream in Feb 2026, PR
+   181171), and the compare gets `samesign` only when both sides are known >= 0. -2^56 keeps every
+   overflow check it drops (i + j and len - 1 stay far from 2^63) without telling it the bound's sign.
+   (The checks of lists' indexes, and of strings' never-negative ones, are unsigned for the same
+   reason, which also covers bounds known >= 0 some other way, like n & 1023.) CHANGELOG.md, "Round
+   14C: the IndVarSimplify bug"; tests/targeted/4200-4205. */
 static inline int64_t vu_len(int64_t n) {
-    if (n < 0 || n > ((int64_t)1 << 56)) __builtin_unreachable();
+    if (n < -((int64_t)1 << 56) || n > ((int64_t)1 << 56)) __builtin_unreachable();
     return n;
 }
 /* Integer arithmetic is checked: overflow stops the program instead of silently wrapping. */
@@ -2283,13 +2294,16 @@ static inline uint8_t vu_vf_str_at(const vu_str *s, int64_t i, uint64_t *f) {
 }
 static inline uint8_t vu_str_at(const vu_str *s, int64_t i, int line) {
     /* Two signed comparisons rather than one unsigned: a loop condition like i < s.len then
-       removes the second, leaving only i < 0. */
+       removes the second, leaving only i < 0. (Kept signed although that is the shape Apple clang 21
+       can miscompile (vu_len above): one unsigned comparison cost vjq and json 0.7% more instructions,
+       and loops up to a length, where it showed, are covered by vu_len's bounds.) */
     if (__builtin_expect(i < 0 || i >= s->len, 0)) VU_SOOB(i, s->len, line);
     return s->data[i];
 }
-/* s[i] where the compiler knows i is never negative (nn_names): the one comparison left */
+/* s[i] where the compiler knows i is never negative (nn_names): one unsigned comparison (a signed one
+   is the shape Apple clang 21 miscompiles: vu_len above) */
 static inline uint8_t vu_str_atn(const vu_str *s, int64_t i, int line) {
-    if (__builtin_expect(i >= s->len, 0)) VU_SOOB(i, s->len, line);
+    if (__builtin_expect((uint64_t)i >= (uint64_t)s->len, 0)) VU_SOOB(i, s->len, line);
     return s->data[i];
 }
 /* Scans 16 bytes a step (scan_plan in the compiler, c4d_scan.vu): a loop whose pass, while a test of
