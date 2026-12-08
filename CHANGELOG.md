@@ -11275,3 +11275,65 @@ line would have saved only about 3% of the lines; in debug parts, `-g` is 28% of
 
 The whole targeted suite (tests/run_targeted.sh): 1,742 passed, 0 failed. tests/run_crypto.sh: 602
 passed. The gate wasn't run on this branch.
+
+## Round 12C: C compile time (branch vu-r12c)
+
+The goal was less work for the C compiler on a cold `vu build` / `vu build --release`, with no
+program made slower. Measured by running clang's cc1 directly (Apple clang starts it as a child
+process, so timing the driver counts almost nothing), on every part of a split build.
+
+**Where clang's time went.** About 3-5% front end, 56% optimizer, 40% code generation, and a fixed
+79 M instructions per part (an empty part with the precompiled header). Inlining remarks
+(`-Rpass=inline`, `-Rpass-missed=inline`) showed a set of runtime functions that clang never or
+almost never inlines (allocation refills and slow paths, `vu_str_concat`, `vu_str_grow`, SipHash,
+the fork-join and parallel helpers, `vu_nsort`, the list `grow`/`reserve` templates, the Str-key
+map templates' `mset`/`mindex`/free functions, list and Str-key map drops), yet every part of a
+split build compiled and optimized its own static copy of each one it used.
+
+**The change.** Those functions are now declared `VU_ONCE` (rt/runtime.c): in a one-file build
+`static`, exactly as before; in a split build a hidden extern function whose body is inside
+`#ifndef VU_PART`, so only part 0 compiles it and the other parts call it. The compiler does the same
+for what it emits itself (`once_fn`, `drop_once` in c5_build.vu): the drops of lists with owned
+elements and of Str-key maps, `vu_freenode_` and `vu_freeitems_`. The Int-key map `mset` stays
+`static inline`: compiling it once cut golint's clang work by 4.5% more but cost vgolint 0.3%.
+
+**Measured** (cc1 instructions retired summed over the parts of a cold split build, the biggest part
+in parentheses; M1 Max shared with another agent):
+
+| | vu-r12a | vu-r12c |
+|---|---|---|
+| golint --release | 846.4 G (40.7) | 762.5 G (35.4), -9.9% |
+| vuc.vu --release | 967.3 G (54.1) | 910.1 G (53.0), -5.9% |
+| vtsc --release | 1,056.1 G (79.6) | 949.6 G (68.1), -10.1% |
+| vlint --release | 2,025.0 G (78.9) | 1,784.7 G (67.8), -11.9% |
+| golint debug | 152.9 G | 132.9 G, -13.1% |
+
+Part 0 grows (golint release 12.6 → 30.6 G; debug 4.5 → 6.6 G), but it compiles in parallel with
+the others and stays below the biggest part. One-file builds (the examples, small programs) compile
+the same functions as before: the machine code of all eight examples is identical (otool). The
+programs: vgolint -j 1 on x/tools 9.499 → 9.478 G and 9.517 → 9.500 G in two series (medians of 5,
+alternated; md5 dbb0d775 every run).
+
+Tried and dropped (measured on golint, release): `-O2` for parts (-11.6% clang, +2% vgolint);
+copying fewer small functions into parts (`VU_SPLIT_COPY_LINES` 30: -9.7% clang, +3.1% vgolint; 50:
+-6%, +2.9%); 24,000-line parts (-3%, but each rebuild recompiles a bigger part); not versioning loops
+(-7.3% clang, +0.5% vgolint, and worse for numeric code); C99 `inline` (available_externally) for
+`mset` (-1%, +0.4%); merging the parallel-map stage loops (no saving); `-mllvm
+-extra-vectorizer-passes=false` (-1.6%, vgolint unchanged, but it changes the vectorized code of
+programs: not taken without measuring every benchmark); stripping `#line`, unwind tables, the
+outliner and stack checks (each under 1%). The parallel-map wrappers are about 20% of golint's clang
+work (`VU_PARMAP=off`), but they are what makes its loops parallel.
+
+**Attack rounds.**
+1. 3700 (lists of owned elements: drops, grow, reserve, nested lists), 3701 (Str-key and Int-key
+   maps: insert, remove, regrow, drop, nested), 3702 (the runtime's once functions: concat, UTF-8,
+   sort, SipHash, defer, parallel loops, fork-join), 3703 (an overflow panic raised from a part other
+   than part 0): outputs computed in Python, try.sh clean (ASan/UBSan/LSan, C audit with the gate's
+   warnings), and the same output with `VU_SPLIT=always VU_SPLIT_LINES=40 --release` (dozens of
+   parts) as with `VU_SPLIT=off`. Found nothing (one expected value I typed wrong, 9900 for 4950: my
+   mistake).
+2. tests/run_split.sh on a copy: 1,218 programs give the same output split and whole, 22 passed, 0
+   failed. Found nothing.
+
+The whole targeted suite (tests/run_targeted.sh): 1,746 passed, 0 failed. The gate wasn't run on
+this branch.
