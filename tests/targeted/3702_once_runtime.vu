@@ -1,0 +1,41 @@
+# attack: the runtime's never-inlined helpers a split build now compiles once (string concat and growth, join, UTF-8 decoding, substring search, siphash for Str keys, errors from fs, sorting numbers), called from many functions and from tasks' threads
+# expect: output 3000 5000 1798 30 120 7 3 27 45 ok
+fn cat_all(n: Int) -> Str:
+  var s = ""
+  for i in 0..n: s = s + "ab" + "{i % 10}"
+  return s
+
+fn words(n: Int) -> [Str]:
+  var ws: [Str] = []
+  for i in 0..n: ws.push("w{i % 10}")
+  return ws
+
+fn rep(t: Str, n: Int) -> Str:
+  var r = ""
+  for i in 0..n: r += t
+  return r
+
+fn count_chars(s: Str) -> Int:
+  var n = 0
+  for c in s.codes(): n += 1
+  return n
+
+fn main(fs: Fs):
+  let s = cat_all(1000)
+  let joined = ", ".join(words(450))
+  var u = ""
+  for i in 0..30: u += "é"
+  let long = rep("x", 5000) + "needle" + rep("y", 100)
+  let at = long.find("needle")
+  var keys: {Str: Int} = {}
+  for i in 0..120: keys[rep("k", i % 7 + 1) + "{i}"] = i
+  var xs: [Int] = [5, 3, 9, 1, 7, 2, 8]
+  xs.sort()
+  var ys: [Float] = [3.5, 1.5, 2.5]
+  ys.sort()
+  var e = ""
+  match fs.read("/nonexistent/dir/file.txt"):
+    ok(t): e = "read?"
+    err(m): e = "ok" if m.find("can't read") >= 0 else m
+  let mid = s.find("ab9ab0")
+  print("{s.len} {at} {joined.len} {count_chars(u)} {keys.len} {xs.len} {ys.len} {mid} {words(45).len} {e}")

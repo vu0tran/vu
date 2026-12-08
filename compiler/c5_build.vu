@@ -54,6 +54,24 @@ fn gen_extern(var g: G, items: [Node], name: Str):
     lines.push("    return r;")
   g.bodies.push(join(lines, "\n"))
 
+# A runtime function a split build compiles once, in part 0 (VU_ONCE in compiler/rt/runtime.c): one the C
+# compiler (almost) never inlines, so every part that called it compiled its own copy. (In one file it is
+# static, as before.) sig is its declaration without the storage class, body its statements.
+fn once_fn(sig: Str, body: Str) -> Str:
+  return "VU_ONCE " + sig + ";\n#ifndef VU_PART\nVU_ONCE " + sig + " {{ " + body + " }}\n#endif"
+
+fn static_fn(sig: Str, body: Str) -> Str:
+  return "static " + sig + " {{ " + body + " }}"
+
+# Whether type t's drop is compiled once (once_fn): a list whose elements need dropping, or a map with
+# Str keys (rt/map_so.c and map_sc.c, whose drop is VU_ONCE). In the split builds of golint, clang
+# inlined such a list's drop at 30 of its 2,900 calls and such a map's at 36 of 635 (drop_L_Int, a
+# list of Ints, at two in three, and an Int-keyed map's at 421 of 489: those stay static).
+fn drop_once(g: G, t: Str) -> Bool:
+  let tk = tkind(g, t)
+  if tk == "map": return map_key(t) == "Str"
+  return tk == "list" and not is_copy(g, inner_of(t))
+
 # A type that holds itself through an optional box (type Tree: left, right: Tree?) is dropped by two
 # functions calling each other: drop_S_Tree drops its fields with drop_O_S_Tree, which drops the boxed
 # Tree with drop_S_Tree. clang doesn't inline along such a cycle (gcc does, a few levels deep), so the
@@ -2810,7 +2828,9 @@ fn build(var g: G, items: [Node]) -> Str:
     elif not g.enums[n].copy: owned_enums.push(n)
   for n in owned: out.push("static void drop_S_" + n + "(T_" + n + " *p);")
   for n in owned_enums: out.push("static void drop_E_" + n + "(T_" + n + " *p);")
-  for t in g.types: out.push("static void drop_" + mg(g, t) + "(" + ct(g, t) + " *p);")
+  for t in g.types:
+    if drop_once(g, t): out.push("VU_ONCE void drop_" + mg(g, t) + "(" + ct(g, t) + " *p);")
+    else: out.push("static void drop_" + mg(g, t) + "(" + ct(g, t) + " *p);")
   for t in g.types:
     if tkind(g, t) == "fn":
       # a call through a function value of this type: the C function cast back to its real type
@@ -2974,7 +2994,7 @@ fn build(var g: G, items: [Node]) -> Str:
       let tx = ct(g, it)
       var inner = ""
       if not is_copy(g, it): inner = "drop_" + mg(g, it) + "(q); "
-      out.push("static void vu_freenode_" + m + "(void *v, int64_t n) {{ (void)n; " + tx + " *q = (" + tx + " *)v; " + inner + "vu_release_" + x + "(q); }}")
+      out.push(once_fn("void vu_freenode_" + m + "(void *v, int64_t n)", "(void)n; " + tx + " *q = (" + tx + " *)v; " + inner + "vu_release_" + x + "(q);"))
       out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; VU_NEST({{ " + inner + "vu_release_" + x + "(q); }}, vu_freenode_" + m + ", q, 0); }}")
     else:
       let et = inner_of(t)
@@ -2995,8 +3015,11 @@ fn build(var g: G, items: [Node]) -> Str:
       if et == "Str": out.push("static void vu_dropitems_" + m + "(" + ec + " *d, int64_t n) {{ vu_sdrop_n(d, n); }}")
       else: out.push("static void vu_dropitems_" + m + "(" + ec + " *d, int64_t n) {{ for (int64_t i = 0; i < n; i++) " + drop_code(g, et, "d[i]") + " }}")
       out.push(put)
-      out.push("static void vu_freeitems_" + m + "(void *v, int64_t n) {{ vu_dropitems_" + m + "((" + ec + " *)v, n); free(v); }}")
-      out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfree_in(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len); }}")
+      out.push(once_fn("void vu_freeitems_" + m + "(void *v, int64_t n)", "vu_dropitems_" + m + "((" + ec + " *)v, n); free(v);"))
+      let dsig = "void drop_" + m + "(" + ct(g, t) + " *p)"
+      let dbody = "if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfree_in(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len);"
+      if drop_once(g, t): out.push(once_fn(dsig, dbody))
+      else: out.push(static_fn(dsig, dbody))
   for en in g.err_enums: out.push(etext(g, en))
   for jc in json_code(&g): out.push(jc)
   for ec in eq_code(&g): out.push(ec)

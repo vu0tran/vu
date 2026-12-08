@@ -24,18 +24,24 @@ static char *vu_cstr(const vu_str *s) {
     p[s->len] = 0;
     return p;
 }
-__attribute__((noreturn, cold, noinline)) static void vu_ffi_in_par(const char *fn, int line) {
+__attribute__((noreturn, cold, noinline)) VU_ONCE void vu_ffi_in_par(const char *fn, int line);
+#ifndef VU_PART
+__attribute__((noreturn, cold, noinline)) VU_ONCE void vu_ffi_in_par(const char *fn, int line) {
     char m[300];
     int n = snprintf(m, sizeof m, "%.200s() is C code, which can't be called inside a par loop", fn);
     vu_panic(line, m, n);
 }
+#endif
 /* A call in a par loop's own body: asked each time. */
 static inline void vu_ffi_here(const char *fn, int line) {
     if (vu_in_par()) vu_ffi_in_par(fn, line);
 }
 /* Any other call: its function asked once, at its start (OpenMP only while some par loop runs), since
    whether a frame runs inside a par loop doesn't change while it runs. */
-__attribute__((noinline)) static bool vu_ffi_par_slow(void) { return vu_in_par(); }
+__attribute__((noinline)) VU_ONCE bool vu_ffi_par_slow(void);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE bool vu_ffi_par_slow(void) { return vu_in_par(); }
+#endif
 static inline bool vu_ffi_par_entry(void) {
     return __atomic_load_n(&vu_par_live, __ATOMIC_RELAXED) != 0 && vu_ffi_par_slow();
 }
