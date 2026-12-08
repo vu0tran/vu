@@ -5734,7 +5734,110 @@ fn remove_dir(fs: Fs, d: Str):
 # The C compiler's run: one file, or the parts of a split build.
 fn run_cc(fs: Fs, os: Os, split: Bool, csrc: Str, path: Str, argl: [Str], cfile: Str, out: Str, work: Str) -> Int:
   if split: return split_build(fs, os, csrc, path, argl, cfile, out, work)
+  # (clang: the system headers every program includes, from a precompiled header kept in the cache)
+  let pch = sys_pch(fs, os, argl, cfile)
+  if pch != "":
+    var a2 = ["sh", "-c", "exec \"$@\" 2>\"$0\"", work + "/pch.err"]
+    for a in argl:
+      if a == cfile:
+        a2.push("-include-pch")
+        a2.push(pch + "")
+      a2.push(a + "")
+    let rc = os.run(a2) else 127
+    let said = fs.read(work + "/pch.err") else ""
+    fs.remove(work + "/pch.err") else 0
+    if rc == 0 or (said.find("precompiled", 0) < 0 and said.find(".pch", 0) < 0):
+      if said != "": eprint(said.rstrip())
+      return rc
+    # (a precompiled header clang won't take, as after the system's headers or clang itself changed:
+    # made again next time; this build goes without)
+    fs.remove(pch) else 0
   return os.run(argl) else 127
+
+# The system headers the runtime includes in every program (runtime.c's first lines, then the vector
+# header and sys/time.h), as a precompiled header for one-file builds with clang: parsing them was 0.07
+# of the 0.25 s of an optimized build of nbody, and 0.06 of 0.16 s at -O0 (vu run). The program's C
+# includes them again, which their include guards skip; the binary is the same. One for each set of
+# C compiler options, in ~/.cache/vu/pch (at most 8). VU_SYS_PCH=off goes without.
+const SYS_PCH_TEXT = """
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <math.h>
+#include <errno.h>
+#include <time.h>
+#ifndef __wasi__
+#include <setjmp.h>
+#endif
+#include <sys/random.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+#include <signal.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <sched.h>
+#ifndef __wasi__
+#include <sys/resource.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#endif
+#include <dirent.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#elif defined(__ARM_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#include <arm_neon.h>
+#endif
+#include <sys/time.h>
+"""
+
+fn sys_pch(fs: Fs, os: Os, argl: [Str], cfile: Str) -> Str:
+  if os.env("VU_SYS_PCH") == "off" or argl.len == 0: return ""
+  let cc0 = argl[0][find_last(argl[0], "/") + 1..argl[0].len]
+  let mac = fs.exists("/System/Library/CoreServices/SystemVersion.plist")
+  if cc0.find("clang", 0) < 0 and not (cc0 == "cc" and mac): return ""
+  var home = os.env("XDG_CACHE_HOME")
+  if home == "" and os.env("HOME") != "": home = os.env("HOME") + "/.cache"
+  if home == "": return ""
+  # (its options: the compile's, without the input, the output and the libraries)
+  var pc: [Str] = []
+  var k = 0
+  while k < argl.len:
+    let a = argl[k]
+    if a == "-o": k += 1
+    elif a != cfile and not a.startswith("-l") and not a.startswith("-L") and not a.startswith("-Wl,") and a != "-static" and a != "-shared" and a != "-dynamiclib": pc.push(a + "")
+    k += 1
+  let dir = home + "/vu/pch"
+  let base = dir + "/" + sha256(join(pc, "\n") + "\n" + SYS_PCH_TEXT).hex()[0..32]
+  let pch = base + ".pch"
+  if fs.exists(pch): return pch
+  fs.mkdir(home + "/vu") else 0
+  fs.mkdir(dir) else 0
+  # (the header stays next to it: clang checks the file a precompiled header was made from)
+  fs.write(base + ".h", SYS_PCH_TEXT) else return ""
+  let tag = random_bytes(6).hex()
+  for a in ["-x", "c-header", base + ".h", "-o", pch + "." + tag]: pc.push(a)
+  if (os.run(pc) else 1) != 0:
+    fs.remove(pch + "." + tag) else 0
+    return ""
+  fs.rename(pch + "." + tag, pch) else return ""
+  # (past 8, the others go: a new set of options is rare, and each is 5 MB)
+  let names = fs.list(dir) else []
+  var n_pch = 0
+  for n in names:
+    if n.endswith(".pch"): n_pch += 1
+  if n_pch > 8:
+    for n in names:
+      if (n.endswith(".pch") or n.endswith(".h")) and not pch.endswith("/" + n) and not (base + ".h").endswith("/" + n): fs.remove(dir + "/" + n) else 0
+  return pch
 
 # The run cache keeps the 64 programs used last, and drops a program whose source file is gone
 # (a program run from a temporary folder).
@@ -6298,13 +6401,31 @@ fn main(fs: Fs, os: Os):
       if rc0 == 0:
         fs.mkdir(rdir) else 0
         let tmpf = slot + "." + random_bytes(8).hex()
-        if (os.run(["cp", out + "", tmpf + ""]) else 1) == 0:
-          fs.rename(tmpf, slot) else 0
+        # (moved into the cache and run from there when it can be, not copied: macOS checks a new file
+        # the first time it runs, 0.15-0.25 s here, and a copy is a new file, checked again on the next
+        # run; the copy is for a cache on another volume)
+        # (-o names a binary to keep: that one stays where it is)
+        var runp = out + ""
+        var moved = false
+        var junk = ""
+        if out.startswith(work + "/"):
+          match fs.rename(out, tmpf):
+            ok: moved = true
+            err(e): moved = false
+        if moved or (os.run(["cp", out + "", tmpf + ""]) else 1) == 0:
+          match fs.rename(tmpf, slot):
+            ok:
+              if moved: runp = slot + ""
+            err(e):
+              if moved:
+                runp = tmpf + ""
+                junk = tmpf + ""
           fs.write(slot + ".key", want + "\n" + abs + "\n{os.time()}") else 0
           prune_run_cache(fs, rdir)
-        var ra = [out + ""]
+        var ra = [runp]
         for pa in prog_args: ra.push(pa)
         code = os.run(ra) else 127
+        if junk != "": fs.remove(junk) else 0
         clean_up(fs, work, temps)
         exit(code)
   if pgo_runs.len > 0:
