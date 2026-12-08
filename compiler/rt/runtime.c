@@ -109,7 +109,7 @@ VU_G char **vu_argv;
    _tlv_get_addr (12 instructions, two of them branches through registers). On arm64 macOS each
    thread also keeps the variable's address in a pthread key, and name##_p() reads that key's slot
    straight from the thread's own table (TPIDRRO_EL0: what pthread_getspecific itself reads), inline:
-   six instructions, no call. The key is made, and the slot's layout checked (set, then read back), by
+   seven instructions, no call. The key is made, and the slot's layout checked (set, then read back), by
    a constructor before main; the threads the runtime starts fill their slots first thing
    (vu_ftl_fill). When the slot is empty (a thread started by C code, or once its pthread keys'
    destructors have run as it ends), or the check failed (name##_i is 0), the same asm falls back to
@@ -179,10 +179,11 @@ __attribute__((unused)) static void vu_ftl_fill(void) {
         vu_ftl_tab[vu_ftl_n].k = k; \
         vu_ftl_tab[vu_ftl_n++].addr = name##_addr; \
         pthread_setspecific(k, &name##_v); \
-        __atomic_store_n(&name##_i, (uintptr_t)k + 1, __ATOMIC_RELEASE); \
+        if (k != 0) __atomic_store_n(&name##_i, (uintptr_t)k * sizeof(void *), __ATOMIC_RELEASE); \
     }
 #endif
-/* (name##_i: the key + 1 once it's made and checked, 0 before or if the check failed. The fallback
+/* (name##_i: the key's slot as a byte offset in the table (key * 8) once it's made and checked, so the
+   slot is one load with a register offset; 0 before, if the check failed, or for a key 0. The fallback
    is the code clang writes for a thread-local: _tlv_get_addr keeps every register but x0, x16, x17.
    It runs 128 bytes below the stack pointer, in case a compiler ever kept something in a red zone
    there in a function it thinks makes no calls.) */
@@ -198,8 +199,7 @@ __attribute__((unused)) static void vu_ftl_fill(void) {
                 "cbz x16, 1f\n\t" \
                 "mrs x17, TPIDRRO_EL0\n\t" \
                 "and x17, x17, #0xfffffffffffffff8\n\t" \
-                "add x17, x17, x16, lsl #3\n\t" \
-                "ldur x0, [x17, #-8]\n\t" \
+                "ldr x0, [x17, x16]\n\t" \
                 "cbnz x0, 2f\n" \
                 "1:\n\t" \
                 "adr x17, 2f\n\t" \
