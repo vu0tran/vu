@@ -5661,7 +5661,11 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
     if i > 0 and pch != "": cmd += "-DVU_PART -include-pch " + shq(pch) + " "
     cmd += "-c " + shq(c) + " -o " + shq(tmp) + " && mv " + shq(tmp) + " " + shq(obj)
     fs.write(pdir + "/job{i}.sh", cmd + "\n") else 0
-    job_size.push(src.len * 1000000 + i)
+    # (part 0 parses the whole header and compiles the runtime's VU_ONCE functions: about a part of a
+    # sixteenth of the header's size)
+    var weight = src.len
+    if i == 0: weight += head.len / 16
+    job_size.push(weight * 1000000 + i)
     jobs += 1
   var rc = 0
   if jobs > 0:

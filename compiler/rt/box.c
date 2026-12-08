@@ -15,7 +15,9 @@ VU_G void *vu_chunks_@@X@@;
 VU_G pthread_mutex_t vu_chunks_lock_@@X@@ VU_GI(PTHREAD_MUTEX_INITIALIZER);
 /* Takes up to VU_TAKE nodes from the first chunk (the rest of it stays shared), so that threads
    share a big list instead of one of them taking all of it. */
-__attribute__((noinline)) static void vu_take_chunk_@@X@@(void) {
+__attribute__((noinline)) VU_ONCE void vu_take_chunk_@@X@@(void);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_take_chunk_@@X@@(void) {
     pthread_mutex_lock(&vu_chunks_lock_@@X@@);
     char *c = (char *)vu_chunks_@@X@@;
     if (c) {
@@ -48,9 +50,12 @@ __attribute__((noinline)) static void vu_take_chunk_@@X@@(void) {
     }
     pthread_mutex_unlock(&vu_chunks_lock_@@X@@);
 }
+#endif
 /* (out of line: inlined into vu_release it made every drop bigger, and the C compiler stopped inlining
    a type's drop into its list's: 4% more instructions in a parser that builds and drops trees) */
-__attribute__((noinline, cold)) static void vu_give_chunk_@@X@@(void) {
+__attribute__((noinline, cold)) VU_ONCE void vu_give_chunk_@@X@@(void);
+#ifndef VU_PART
+__attribute__((noinline, cold)) VU_ONCE void vu_give_chunk_@@X@@(void) {
     char *c = (char *)vu_fl_@@X@@.head;
     if (!c) return;
     pthread_mutex_lock(&vu_chunks_lock_@@X@@);
@@ -63,6 +68,7 @@ __attribute__((noinline, cold)) static void vu_give_chunk_@@X@@(void) {
     vu_fl_@@X@@.head = NULL;
     vu_fl_@@X@@.n = 0;
 }
+#endif
 VU_G vu_pool vu_pool_@@X@@ VU_GI({ vu_give_chunk_@@X@@, NULL });
 #ifndef VU_PART
 __attribute__((constructor)) static void vu_pool_init_@@X@@(void) { vu_pool_@@X@@.next = vu_pools; vu_pools = &vu_pool_@@X@@; }

@@ -52,22 +52,30 @@ extern char **environ;
    VU_PART0 is the part that holds the runtime's state (VU_G) and main; the other parts (VU_PART) see
    that state through extern declarations, and the program's functions (VU_FN) are shared between
    all of them. The tried copies of functions (VU_FNI, small and meant to be inlined into the loops
-   that call them) are in the header, so every part has its own. A program built as one file has static state and static functions. */
+   that call them) are in the header, so every part has its own. A program built as one file has static state and static functions.
+   VU_ONCE marks the runtime's functions that are never inlined or that run only on slow paths (panic
+   reports, the par pool, a map's rehash and its dense changes, a box type's shared pool): a split build
+   compiles them once, in part 0 (their bodies are #ifndef VU_PART), and every part calls that copy,
+   instead of each part compiling its own (vgolint: a fifth of each part's C compiler time went to
+   the runtime's static functions). In one file they are static, as before. */
 #if defined(VU_PART)
 #define VU_G extern __attribute__((visibility("hidden")))
 #define VU_GI(...)
 #define VU_FN __attribute__((visibility("hidden")))
 #define VU_FNI static inline
+#define VU_ONCE __attribute__((visibility("hidden")))
 #elif defined(VU_PART0)
 #define VU_G __attribute__((visibility("hidden")))
 #define VU_GI(...) = __VA_ARGS__
 #define VU_FN __attribute__((visibility("hidden")))
 #define VU_FNI static inline
+#define VU_ONCE __attribute__((visibility("hidden")))
 #else
 #define VU_G static
 #define VU_GI(...) = __VA_ARGS__
 #define VU_FN static
 #define VU_FNI static inline
+#define VU_ONCE static
 #endif
 /* VU_AINL: small helpers whose arguments are mostly constants at the call (s == "text", short copies),
    inlined so the C compiler folds them. Only when optimizing: at -O0 (quick and debug builds) nothing
@@ -377,7 +385,9 @@ static inline int vu_par_threads(void) { int t = omp_get_max_threads(); return t
 /* Vu's pool for par loops (vu_par_run, below): how many threads, the caller's included, from
    OMP_NUM_THREADS (as with OpenMP), else VU_THREADS, else the cores online */
 VU_G int vu_par_n;
-static int vu_par_threads(void) {
+VU_ONCE int vu_par_threads(void);
+#ifndef VU_PART
+VU_ONCE int vu_par_threads(void) {
     int n = __atomic_load_n(&vu_par_n, __ATOMIC_RELAXED);
     if (n) return n;
     const char *e = getenv("OMP_NUM_THREADS");
@@ -389,6 +399,7 @@ static int vu_par_threads(void) {
     __atomic_store_n(&vu_par_n, (int)v, __ATOMIC_RELAXED);
     return (int)v;
 }
+#endif
 #else
 static inline int vu_par_threads(void) { return 1; }
 #endif
@@ -421,12 +432,15 @@ static void vu_pput(const char *s, size_t n) {
     }
 }
 static void vu_pstr(const char *s) { vu_pput(s, strlen(s)); }
-static void vu_pint(long long v) {
+VU_ONCE void vu_pint(long long v);
+#ifndef VU_PART
+VU_ONCE void vu_pint(long long v) {
     char t[24]; int i = 24; unsigned long long u = v < 0 ? 0ull - (unsigned long long)v : (unsigned long long)v;
     do { t[--i] = (char)('0' + u % 10); u /= 10; } while (u);
     if (v < 0) t[--i] = '-';
     vu_pput(t + i, (size_t)(24 - i));
 }
+#endif
 /* Length of the valid UTF-8 sequence at s (Unicode table 3-7), or 0 if it isn't one. */
 static size_t vu_utf8_len(const unsigned char *s, size_t n) {
     unsigned char b = s[0], lo = 0x80, hi = 0xBF;
@@ -446,7 +460,9 @@ static size_t vu_utf8_len(const unsigned char *s, size_t n) {
     return k + 1;
 }
 /* A JSON string. Strings are bytes, but JSON must be UTF-8: invalid bytes become U+FFFD. */
-static void vu_pjson(const char *s, size_t n) {
+VU_ONCE void vu_pjson(const char *s, size_t n);
+#ifndef VU_PART
+VU_ONCE void vu_pjson(const char *s, size_t n) {
     static const char hex[] = "0123456789abcdef";
     const unsigned char *u = (const unsigned char *)s;
     vu_pput("\"", 1);
@@ -461,18 +477,22 @@ static void vu_pjson(const char *s, size_t n) {
     }
     vu_pput("\"", 1);
 }
+#endif
 static const char *vu_file_of(int loc) { return vu_files ? vu_files[loc >> 24] : "?"; }
 static void vu_ploc(int loc) { vu_pstr(vu_file_of(loc)); vu_pput(":", 1); vu_pint(loc & 0xFFFFFF); }
 /* One report at a time. A thread that panics while another is reporting waits for the process to
    exit; the thread already reporting (re-entered by a signal) carries on. */
 VU_G uintptr_t vu_reporter;
 VU_G __thread char vu_tid;   /* its address identifies the thread */
-static void vu_report_lock(void) {
+VU_ONCE void vu_report_lock(void);
+#ifndef VU_PART
+VU_ONCE void vu_report_lock(void) {
     uintptr_t me = (uintptr_t)&vu_tid, expected = 0;
     if (__atomic_compare_exchange_n(&vu_reporter, &expected, me, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     if (expected == me) return;
     for (;;) pause();
 }
+#endif
 #define VU_MAX_TRACE 12
 /* Calls with the same function and line in a row (deep recursion) are reported once, with a count. */
 static vu_frame *vu_run_end(vu_frame *g, int loc, long long *times) {
@@ -481,7 +501,9 @@ static vu_frame *vu_run_end(vu_frame *g, int loc, long long *times) {
     return g;
 }
 /* panic: <msg>, then "at file:line in fn" and one "called from" line per caller. */
-static void vu_report(const char *msg, size_t n, int loc) {
+VU_ONCE void vu_report(const char *msg, size_t n, int loc);
+#ifndef VU_PART
+VU_ONCE void vu_report(const char *msg, size_t n, int loc) {
 #if defined(VU_PAR) && !defined(_OPENMP)
     if (vu_ap_jmp) { sigjmp_buf *j = vu_ap_jmp; vu_ap_jmp = NULL; siglongjmp(*j, 1); }
 #endif
@@ -548,7 +570,10 @@ static void vu_report(const char *msg, size_t n, int loc) {
     }
     vu_pflush();
 }
-__attribute__((noreturn, cold, noinline)) static void vu_fail(int line, const char *fmt, ...) {
+#endif
+__attribute__((noreturn, cold, noinline)) VU_ONCE void vu_fail(int line, const char *fmt, ...);
+#ifndef VU_PART
+__attribute__((noreturn, cold, noinline)) VU_ONCE void vu_fail(int line, const char *fmt, ...) {
     va_list ap;
     char small[512];
     vu_oflush();
@@ -563,14 +588,20 @@ __attribute__((noreturn, cold, noinline)) static void vu_fail(int line, const ch
     vu_report(big, (size_t)n, line);
     vu_exit101();
 }
+#endif
 /* panic(msg): the message exactly, zero bytes included, up to 1,000,000 bytes. */
-__attribute__((noreturn, cold, noinline)) static void vu_panic(int line, const char *msg, int64_t n) {
+__attribute__((noreturn, cold, noinline)) VU_ONCE void vu_panic(int line, const char *msg, int64_t n);
+#ifndef VU_PART
+__attribute__((noreturn, cold, noinline)) VU_ONCE void vu_panic(int line, const char *msg, int64_t n) {
     vu_oflush();
     vu_report(msg, (size_t)(n > 1000000 ? 1000000 : n), line);
     vu_exit101();
 }
+#endif
 /* main returned an error instead of handling it. */
-static int vu_uncaught(const char *msg, size_t n) {
+VU_ONCE int vu_uncaught(const char *msg, size_t n);
+#ifndef VU_PART
+VU_ONCE int vu_uncaught(const char *msg, size_t n) {
     vu_oflush();
     vu_report_lock();
     if (vu_json) { vu_pstr("{\"type\": \"error\", \"message\": "); vu_pjson(msg, n); vu_pstr("}\n"); }
@@ -578,9 +609,13 @@ static int vu_uncaught(const char *msg, size_t n) {
     vu_pflush();
     return 1;
 }
-__attribute__((noreturn, cold, noinline)) static void vu_oob(int64_t i, int64_t n, int line) {
+#endif
+__attribute__((noreturn, cold, noinline)) VU_ONCE void vu_oob(int64_t i, int64_t n, int line);
+#ifndef VU_PART
+__attribute__((noreturn, cold, noinline)) VU_ONCE void vu_oob(int64_t i, int64_t n, int line) {
     vu_fail(line, "index %lld out of bounds for a list of length %lld", (long long)i, (long long)n);
 }
+#endif
 __attribute__((noreturn, cold, noinline)) static void vu_oom(void) { fputs("out of memory\n", stderr); exit(102); }
 /* A string's or list's length, read by the program. Lengths are kept by the runtime and can't
    exceed what memory holds, so telling the C compiler so lets it drop overflow checks on index
@@ -3105,7 +3140,9 @@ static unsigned vu_nl_span(const int64_t *s, int64_t n) {
 }
 /* A push that doesn't fit: the value, or the buffer. A list at 8 bytes growing to VU_NL_MIN elements
    is looked at here, once: if every value (and v) fits in fewer bytes, it goes on that narrow. */
-__attribute__((noinline)) static unsigned vu_npush_slow(vu_nl *l, unsigned w, int64_t v) {
+__attribute__((noinline)) VU_ONCE unsigned vu_npush_slow(vu_nl *l, unsigned w, int64_t v);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE unsigned vu_npush_slow(vu_nl *l, unsigned w, int64_t v) {
     if (!vu_nfits(v, w)) w = vu_nl_widen(l, w, vu_nl_need(v));
     if (l->len == l->cap) {
         unsigned b = VU_NLB(w);
@@ -3133,6 +3170,7 @@ __attribute__((noinline)) static unsigned vu_npush_slow(vu_nl *l, unsigned w, in
     vu_nput(l->p, w, l->len++, v);
     return w;
 }
+#endif
 static inline __attribute__((always_inline)) unsigned vu_npush(vu_nl *l, unsigned w, int64_t v) {
     if (__builtin_expect(l->len < l->cap && vu_nfits(v, w), 1)) {
         vu_nput(l->p, w, l->len++, v);
@@ -3675,7 +3713,9 @@ static inline uint64_t vu_par_spare(vu_par_slot *s, uint64_t *rp) {
     return n * 2 > __atomic_load_n(&s->g, __ATOMIC_RELAXED) ? n : 0;
 }
 /* a thread with no chunk left: the upper half of what is left in the fullest slot, into its own */
-static bool vu_par_steal(vu_par_job *j, vu_par_slot *my) {
+VU_ONCE bool vu_par_steal(vu_par_job *j, vu_par_slot *my);
+#ifndef VU_PART
+VU_ONCE bool vu_par_steal(vu_par_job *j, vu_par_slot *my) {
     for (;;) {
         vu_par_slot *best = NULL;
         uint64_t br = 0, bn = 0;
@@ -3691,8 +3731,11 @@ static bool vu_par_steal(vu_par_job *j, vu_par_slot *my) {
         }
     }
 }
+#endif
 /* (a thread's part of a par for on the pool, when its chunks can be split: j->sl) */
-static void vu_par_split_chunks(vu_par_job *j) {
+VU_ONCE void vu_par_split_chunks(vu_par_job *j);
+#ifndef VU_PART
+VU_ONCE void vu_par_split_chunks(vu_par_job *j) {
     uint64_t cku = j->ck / j->u > 0 ? j->ck / j->u : 1;
     if (vu_par_me >= j->nsl) {   /* (no slot: whole chunks) */
         for (;;) {
@@ -3726,7 +3769,10 @@ static void vu_par_split_chunks(vu_par_job *j) {
         }
     }
 }
-static void vu_par_chunks(vu_par_job *j) {
+#endif
+VU_ONCE void vu_par_chunks(vu_par_job *j);
+#ifndef VU_PART
+VU_ONCE void vu_par_chunks(vu_par_job *j) {
     vu_thread_guard();
 #if defined(VU_TRACE)
     vu_top = (vu_frame *)j->top;
@@ -3748,9 +3794,12 @@ static void vu_par_chunks(vu_par_job *j) {
     vu_par_nest = nest;
     vu_par_inside = 0;
 }
+#endif
 /* (under vu_par_mu) the chunks left in j for a thread joining it: 1 when none is but a slot has
    passes worth taking */
-static uint64_t vu_par_left(vu_par_job *j) {
+VU_ONCE uint64_t vu_par_left(vu_par_job *j);
+#ifndef VU_PART
+VU_ONCE uint64_t vu_par_left(vu_par_job *j) {
     uint64_t nx = __atomic_load_n(&j->next, __ATOMIC_RELAXED);
     if (nx < j->nch) return j->nch - nx;
     for (int i = 0; i < j->nsl; i++) {
@@ -3759,10 +3808,13 @@ static uint64_t vu_par_left(vu_par_job *j) {
     }
     return 0;
 }
+#endif
 /* (under vu_par_mu) the job a free thread helps with: of those with something left (and nested in
    root, unless it is NULL), the one the fewest threads help, then the one with the most chunks left;
    NULL for none */
-static vu_par_job *vu_par_pick(vu_par_job *root) {
+VU_ONCE vu_par_job *vu_par_pick(vu_par_job *root);
+#ifndef VU_PART
+VU_ONCE vu_par_job *vu_par_pick(vu_par_job *root) {
     vu_par_job *b = NULL;
     uint64_t bl = 0;
     for (vu_par_job *j = vu_par_q; j; j = j->link) {
@@ -3773,9 +3825,12 @@ static vu_par_job *vu_par_pick(vu_par_job *root) {
     }
     return b;
 }
+#endif
 /* (under vu_par_mu, which it lets go of meanwhile) an idle thread runs h's chunks until nothing in it
    is left. It never waits on h, so loops nested in loops to any depth end. */
-static void vu_par_help(vu_par_job *h) {
+VU_ONCE void vu_par_help(vu_par_job *h);
+#ifndef VU_PART
+VU_ONCE void vu_par_help(vu_par_job *h) {
     h->working++;
     __atomic_sub_fetch(&vu_par_idle, 1, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&vu_par_mu);
@@ -3793,7 +3848,10 @@ static void vu_par_help(vu_par_job *h) {
     /* (h is its caller's once it is off the list and no thread is in it: not read after this) */
     if (--h->working == 0) pthread_cond_broadcast(&vu_par_done);
 }
-static void *vu_par_worker(void *arg) {
+#endif
+VU_ONCE void *vu_par_worker(void *arg);
+#ifndef VU_PART
+VU_ONCE void *vu_par_worker(void *arg) {
     vu_par_me = (int)(intptr_t)arg;
     vu_ftl_fill();
     pthread_mutex_lock(&vu_par_mu);
@@ -3807,10 +3865,13 @@ static void *vu_par_worker(void *arg) {
     }
     return NULL;
 }
+#endif
 /* a child of fork has none of the pool's threads: its loops run in order (a library in a Python that
    forks, as multiprocessing does) */
 static void vu_par_forked(void) { __atomic_store_n(&vu_par_broken, 1, __ATOMIC_RELAXED); }
-static void vu_par_start(void) {
+VU_ONCE void vu_par_start(void);
+#ifndef VU_PART
+VU_ONCE void vu_par_start(void) {
     pthread_atfork(NULL, NULL, vu_par_forked);
     pthread_attr_t at;
     pthread_attr_init(&at);
@@ -3826,35 +3887,47 @@ static void vu_par_start(void) {
     pthread_attr_destroy(&at);
     __atomic_store_n(&vu_par_started, 1, __ATOMIC_RELEASE);
 }
+#endif
 /* the pool's threads, started once (by whichever loop comes first) */
 static inline void vu_par_up(void) {
     if (!__atomic_load_n(&vu_par_started, __ATOMIC_ACQUIRE)) pthread_once(&vu_par_once, vu_par_start);
 }
 /* (under vu_par_mu) a job onto the pool's list: free threads wake to help, and for a nested job the
    callers waiting for their own job too (one of them may be its root's) */
-static void vu_par_link(vu_par_job *j) {
+VU_ONCE void vu_par_link(vu_par_job *j);
+#ifndef VU_PART
+VU_ONCE void vu_par_link(vu_par_job *j) {
     vu_par_job **p = &vu_par_q;
     while (*p) p = &(*p)->link;
     *p = j;
     if (vu_par_wwait) pthread_cond_broadcast(&vu_par_go);
     if (j->root != j && vu_par_cwait) pthread_cond_broadcast(&vu_par_done);
 }
-static void vu_par_submit(vu_par_job *j) {
+#endif
+VU_ONCE void vu_par_submit(vu_par_job *j);
+#ifndef VU_PART
+VU_ONCE void vu_par_submit(vu_par_job *j) {
     vu_par_up();
     pthread_mutex_lock(&vu_par_mu);
     vu_par_link(j);
     pthread_mutex_unlock(&vu_par_mu);
 }
+#endif
 /* (under vu_par_mu) the job off the list: no thread joins it from now on */
-static void vu_par_unlink(vu_par_job *j) {
+VU_ONCE void vu_par_unlink(vu_par_job *j);
+#ifndef VU_PART
+VU_ONCE void vu_par_unlink(vu_par_job *j) {
     for (vu_par_job **p = &vu_par_q; *p; p = &(*p)->link)
         if (*p == j) { *p = j->link; break; }
 }
+#endif
 static inline bool vu_par_in_lib(void) { return vu_lib_on(); }
 /* the job off the list once its caller took its last chunk, and the threads still in it gone; the
    caller meanwhile helps the loops nested in its job's chunks, and only those (help: not where a
    panic would jump back on it, past this wait: vu_ap_jmp, vu_lib_jmp) */
-static void vu_par_retire(vu_par_job *j, bool help) {
+VU_ONCE void vu_par_retire(vu_par_job *j, bool help);
+#ifndef VU_PART
+VU_ONCE void vu_par_retire(vu_par_job *j, bool help) {
     pthread_mutex_lock(&vu_par_mu);
     vu_par_unlink(j);
     if (j->working > 0) {
@@ -3868,6 +3941,7 @@ static void vu_par_retire(vu_par_job *j, bool help) {
     }
     pthread_mutex_unlock(&vu_par_mu);
 }
+#endif
 /* The caller's own chunks of a job on the pool. A panic, exit or eprint that jumps out of one, to a
    catcher further up this thread (a chunk's, vu_ap_jmp, as in the first chunk of an Int sum that runs
    here, or an exported function's, vu_lib_jmp), first stops the job's chunks, takes it off the list
@@ -3931,7 +4005,9 @@ static void vu_par_mine(vu_par_job *job) {
 #ifndef VU_NEST_WAKE
 #define VU_NEST_WAKE 50000   /* ns of a nested loop's chunks left, at its last chunk's rate, worth sharing them for */
 #endif
-static void vu_nest_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, uint64_t nch, void *top) {
+VU_ONCE void vu_nest_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, uint64_t nch, void *top);
+#ifndef VU_PART
+VU_ONCE void vu_nest_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, uint64_t nch, void *top) {
     vu_par_job h;
     vu_par_job_init(&h, fn, ctx, cnt, ck, nch, top);
     h.nest = 1;
@@ -3965,7 +4041,10 @@ static void vu_nest_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, uint
     }
     if (pub) vu_par_retire(&h, false);
 }
-static void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top) {
+#endif
+VU_ONCE void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top);
+#ifndef VU_PART
+VU_ONCE void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top) {
     if (cnt == 0) return;
     uint64_t nch = cnt / ck + (cnt % ck != 0);
     int n = vu_par_threads();
@@ -4002,6 +4081,7 @@ static void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void 
     vu_par_retire(&j, vu_ap_jmp == NULL && !vu_par_in_lib());
     free(sl);
 }
+#endif
 /* ---- parallel unordered loops (autopar in the compiler; SPEC.md, "Unordered sums"). The loop's
    chunks (4096 passes each, fixed by the language, so the result doesn't depend on the threads) are
    the pool's units: each runs on whichever thread takes it, and a panic in one is caught there
@@ -4045,7 +4125,9 @@ static void vu_ap_failed(vu_ap_job *a, uint64_t c) {
     while (c < f && !__atomic_compare_exchange_n(&a->fail, &f, c, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
     __atomic_store_n(&a->st[c], 2, __ATOMIC_RELEASE);
 }
-static void vu_ap_one(void *p, uint64_t c, uint64_t hi) {
+VU_ONCE void vu_ap_one(void *p, uint64_t c, uint64_t hi);
+#ifndef VU_PART
+VU_ONCE void vu_ap_one(void *p, uint64_t c, uint64_t hi) {
     (void)hi;
     vu_ap_job *a = (vu_ap_job *)p;
     c += 1;   /* (chunk 0 ran first, timed) */
@@ -4074,8 +4156,11 @@ static void vu_ap_one(void *p, uint64_t c, uint64_t hi) {
     vu_ap_cur = NULL;
     __atomic_store_n(&a->st[c], 1, __ATOMIC_RELEASE);
 }
+#endif
 /* (in the stack-overflow handler, on a worker: note the chunk as failed and never return) */
-static void vu_ap_park(void) {
+VU_ONCE void vu_ap_park(void);
+#ifndef VU_PART
+VU_ONCE void vu_ap_park(void) {
     vu_ap_job *a = vu_ap_cur;
     vu_ap_cur = NULL;
     vu_ap_jmp = NULL;
@@ -4083,19 +4168,25 @@ static void vu_ap_park(void) {
     vu_ap_failed(a, vu_ap_c);
     for (;;) pause();
 }
+#endif
 static void vu_ap_nap(void) { struct timespec ts = {0, 100000}; nanosleep(&ts, NULL); }
 /* (under vu_par_mu) a wait for vu_par_done, timed: a worker parked by a stack overflow can't signal */
-static void vu_ap_wait(void) {
+VU_ONCE void vu_ap_wait(void);
+#ifndef VU_PART
+VU_ONCE void vu_ap_wait(void) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     ts.tv_nsec += 10000000;
     if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
     pthread_cond_timedwait(&vu_par_done, &vu_par_mu, &ts);
 }
-static void vu_rt_one(void *p, uint64_t c0, uint64_t c1);
+#endif
+VU_ONCE void vu_rt_one(void *p, uint64_t c0, uint64_t c1);
 /* inside a library's exported function that can fail (a map's chunks then stay off the pool) */
 static inline bool vu_in_lib(void) { return vu_lib_on(); }
-static void vu_par_run_auto(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
+VU_ONCE void vu_par_run_auto(vu_par_fn fn, void *ctx, uint64_t cnt, void *top);
+#ifndef VU_PART
+VU_ONCE void vu_par_run_auto(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
     int n = vu_par_threads();
     bool lib = false;
 #ifndef __wasi__
@@ -4152,22 +4243,29 @@ static void vu_par_run_auto(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
     }
     free(st);
 }
+#endif
 /* ---- loops that write elements at their counter (parelem_wrap in the compiler; SPEC.md, "Parallel
    loops by themselves"): vu_par_run_auto over chunks of ck passes, the par loop's chunks. Unlike an
    unordered loop's, these chunks change nothing but which thread runs a pass: the passes are
    independent and each writes only its own elements, so ck can follow the threads. */
 typedef struct { vu_par_fn fn; void *ctx; uint64_t cnt, ck; } vu_ck_job;
-static void vu_ck_one(void *p, uint64_t c0, uint64_t c1) {
+VU_ONCE void vu_ck_one(void *p, uint64_t c0, uint64_t c1);
+#ifndef VU_PART
+VU_ONCE void vu_ck_one(void *p, uint64_t c0, uint64_t c1) {
     vu_ck_job *j = (vu_ck_job *)p;
     uint64_t lo = c0 * j->ck, hi = c1 * j->ck;
     if (hi > j->cnt || hi < lo) hi = j->cnt;
     j->fn(j->ctx, lo, hi);
 }
-static void vu_par_run_auto_ck(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top) {
+#endif
+VU_ONCE void vu_par_run_auto_ck(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top);
+#ifndef VU_PART
+VU_ONCE void vu_par_run_auto_ck(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top) {
     if (ck < 1) ck = 1;
     vu_ck_job j = {fn, ctx, cnt, ck};
     vu_par_run_auto(vu_ck_one, &j, cnt / ck + (cnt % ck != 0), top);
 }
+#endif
 /* ---- Int sums, counts, mins and maxes (parred_wrap in the compiler; SPEC.md, "Parallel loops by
    themselves"): the chunks run by vu_par_run_auto through vu_rt_one, which catches a chunk's panic
    itself and notes it (vu_red_failed, read by parred__ok), so nothing is run again here: the loop as
@@ -4177,7 +4275,9 @@ typedef struct { vu_par_fn fn; void *ctx; int failed; } vu_rt_job;
    searches and sums under them run as written, vu_red_nch) */
 static inline int vu_red_enter(void) { return vu_red_deep++; }
 static inline void vu_red_leave(int *was) { vu_red_deep = *was; }
-static void vu_rt_one(void *p, uint64_t c0, uint64_t c1) {
+VU_ONCE void vu_rt_one(void *p, uint64_t c0, uint64_t c1);
+#ifndef VU_PART
+VU_ONCE void vu_rt_one(void *p, uint64_t c0, uint64_t c1) {
     vu_rt_job *j = (vu_rt_job *)p;
     if (__atomic_load_n(&j->failed, __ATOMIC_ACQUIRE)) return;
     sigjmp_buf jb;
@@ -4202,11 +4302,15 @@ static void vu_rt_one(void *p, uint64_t c0, uint64_t c1) {
     vu_red_deep = deep;
     vu_ap_jmp = prev;
 }
-static void vu_par_run_try(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
+#endif
+VU_ONCE void vu_par_run_try(vu_par_fn fn, void *ctx, uint64_t cnt, void *top);
+#ifndef VU_PART
+VU_ONCE void vu_par_run_try(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
     vu_rt_job j = {fn, ctx, 0};
     vu_par_run_auto(vu_rt_one, &j, cnt, top);
     if (__atomic_load_n(&j.failed, __ATOMIC_ACQUIRE)) vu_red_failed = true;
 }
+#endif
 /* a pipeline's calls (s_parpipe): chunk 0 here, timed; when the rest wouldn't take VU_AP_WAKE, or a
    chunk panics, it gives up (vu_red_failed: the loop as written, which makes the calls itself) */
 typedef struct { vu_par_fn fn; void *ctx; } vu_sh_job;
@@ -4214,7 +4318,9 @@ static void vu_sh_one(void *p, uint64_t a, uint64_t b) { vu_sh_job *s = (vu_sh_j
 /* a pipeline's passes, set just before its chunks run (parpipe__passes); the nanoseconds a pass's call
    must take for the pipeline to pay */
 #define VU_PIPE_MIN 15
-static void vu_par_run_pipe(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
+VU_ONCE void vu_par_run_pipe(vu_par_fn fn, void *ctx, uint64_t cnt, void *top);
+#ifndef VU_PART
+VU_ONCE void vu_par_run_pipe(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
     vu_rt_job j = {fn, ctx, 0};
     uint64_t np = vu_pipe_n > 0 ? (uint64_t)vu_pipe_n : cnt;
     uint64_t t0 = vu_ap_now();
@@ -4229,14 +4335,18 @@ static void vu_par_run_pipe(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
     vu_par_run_auto(vu_rt_one, &j2, cnt - 1, top);
     if (__atomic_load_n(&j2.failed, __ATOMIC_ACQUIRE)) vu_red_failed = true;
 }
+#endif
 /* an element loop that reads what it writes (s_parelem): chunks of ck passes, a panic caught and noted */
-static void vu_par_run_try_ck(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top) {
+VU_ONCE void vu_par_run_try_ck(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top);
+#ifndef VU_PART
+VU_ONCE void vu_par_run_try_ck(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top) {
     if (ck < 1) ck = 1;
     vu_ck_job c = {fn, ctx, cnt, ck};
     vu_rt_job j = {vu_ck_one, &c, 0};
     vu_par_run_auto(vu_rt_one, &j, cnt / ck + (cnt % ck != 0), top);
     if (__atomic_load_n(&j.failed, __ATOMIC_ACQUIRE)) vu_red_failed = true;
 }
+#endif
 /* the chunks: 16 a thread, at most one a pass; 1 (the loop as written) where the pool can't help */
 static int64_t vu_red_nch(int64_t a, int64_t b) {
     if (b <= a) return 0;
