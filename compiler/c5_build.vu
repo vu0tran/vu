@@ -873,6 +873,29 @@ fn wp_prepare(var g: G, items: [Node]):
         g.wp[it.name + "#{j}"] = []
         any = true
     if any: fis.push(ii)
+  # (each function walked once: the paths its body writes itself, and its calls that pass one of
+  # its parameters on to another such function, whose paths the rounds below add as they grow)
+  var pms: [{Str: Int}] = []
+  var sts: [{Str: Bool}] = []
+  var dyns: [[WpCall]] = []
+  for ii in fis:
+    let it = items[ii]
+    var pm: {Str: Int} = {}
+    for j in 0..g.fns[it.name].params.len:
+      let pa = g.fns[it.name].params[j]
+      if pa.is_var and not is_scalar(pa.ty): pm[pa.name] = j
+    var st: {Str: Bool} = {}
+    var dy: [WpCall] = []
+    wp_walk(g, it.kids[1], pm, &st, &dy)
+    pms.push(pm)
+    sts.push(st)
+    dyns.push(dy)
+  # (a function is worked out again only when a path list its calls read changed since it last was:
+  # the same lists as walking every function each round, in the same rounds)
+  var stamp = 0
+  var kst: {Str: Int} = {}
+  var fst: [Int] = []
+  for fi in 0..fis.len: fst.push(-1)
   var rounds = 0
   var changed = true
   while changed:
@@ -881,19 +904,26 @@ fn wp_prepare(var g: G, items: [Node]):
     if rounds > 40:
       g.wp = {}
       return
-    for ii in fis:
-      let it = items[ii]
-      var pm: {Str: Int} = {}
-      for j in 0..g.fns[it.name].params.len:
-        let pa = g.fns[it.name].params[j]
-        if pa.is_var and not is_scalar(pa.ty): pm[pa.name] = j
-      var out: {Str: Bool} = {}
-      wp_walk(g, it.kids[1], pm, &out)
-      for nm, j in pm:
+    for fi in 0..fis.len:
+      if fst[fi] >= 0:
+        var stale = false
+        for d in dyns[fi]:
+          if kst.get(d.k, -1) >= fst[fi]: stale = true
+        if not stale: continue
+      fst[fi] = stamp
+      stamp += 1
+      let it = items[fis[fi]]
+      var out = copy(sts[fi])
+      for d in dyns[fi]:
+        for w in g.wp[d.k]:
+          if d.cut: out[d.pre] = true
+          else: out[d.pre + w] = true
+      for nm, j in pms[fi]:
         let k = it.name + "#{j}"
         let now = wp_norm(out, j)
         if not same_strs(now, g.wp[k]):
           g.wp[k] = now
+          kst[k] = stamp
           changed = true
 
 # Functions of Bytes that only test them (fn is_letter(c: Byte) -> Bool: return c >= 'a' and ...): the
@@ -942,12 +972,14 @@ fn wp_norm(out: {Str: Bool}, j: Int) -> [Str]:
       if p == "": return [""]
       ps.push(p)
   ps.sort()
+  # (sorted, the paths under q come right after it: p is under a path kept only if it's under the
+  # last one kept)
   var r: [Str] = []
   for p in ps:
-    var under = false
-    for q in r:
-      if (p + ".").startswith(q + "."): under = true
-    if not under: r.push(p)
+    if r.len > 0:
+      let q = r[r.len - 1]
+      if p.startswith(q) and (p.len == q.len or p[q.len] == '.'): continue
+    r.push(p)
   if r.len > 256: return [""]
   return r
 
@@ -964,20 +996,27 @@ fn wp_cut(p: Str, n: Int) -> Str:
 # it stops at anything else (and at a Shared value's .value or .unique, two names for one value)
 fn syn_path(e: Node) -> Str:
   var chain: [Str] = []
-  var x = copy_node(e)
-  while x.k == "field" or x.k == "index" or x.k == "slice":
-    if x.kids.len == 0: return ""
-    if x.k == "field": chain.push(".f_" + x.name)
-    else: chain.push(".[]")
-    var y = copy_node(x.kids[0])
-    swap(&x, &y)
+  if not syn_chain(e, &chain): return ""
   var r = ""
-  var i = chain.len - 1
-  while i >= 0:
-    if chain[i] == ".f_value" or chain[i] == ".f_unique": return r
-    r += chain[i]
-    i -= 1
+  for c in chain:
+    if c == ".f_value" or c == ".f_unique": return r
+    r += c
   return r
+
+# syn_path's parts, from the variable out (false: a field or index with nothing under it)
+fn syn_chain(e: Node, var chain: [Str]) -> Bool:
+  if e.k == "field" or e.k == "index" or e.k == "slice":
+    if e.kids.len == 0: return false
+    if not syn_chain(e.kids[0], &chain): return false
+    if e.k == "field": chain.push(".f_" + e.name)
+    else: chain.push(".[]")
+  return true
+
+# A call in a function's body that passes &P (P under one of its parameters) to a function with
+# write paths k: each path w of k is written at pre + w (pre alone when the path was cut short: cut)
+type WpCall:
+  k, pre: Str
+  cut: Bool
 
 fn wp_add(e: Node, sub: Str, pm: {Str: Int}, var out: {Str: Bool}):
   let rn = root_name_node(e)
@@ -994,7 +1033,7 @@ fn syn_path_full(e: Node) -> Str:
     return syn_path_full(e.kids[0]) + ".[]"
   return ""
 
-fn wp_walk(g: G, e: Node, pm: {Str: Int}, var out: {Str: Bool}):
+fn wp_walk(g: G, e: Node, pm: {Str: Int}, var out: {Str: Bool}, var dyn: [WpCall]):
   if e.k == "lambda" or e.k == "fnstmt": return
   if e.k == "assign" and e.kids.len > 0: wp_add(e.kids[0], "", pm, &out)
   if e.k == "ref" and e.kids.len > 0: wp_add(e.kids[0], "", pm, &out)
@@ -1013,13 +1052,17 @@ fn wp_walk(g: G, e: Node, pm: {Str: Int}, var out: {Str: Bool}):
         if a.kids.len > 0 and a.kids[0].k == "ref" and a.kids[0].kids.len > 0:
           let k = callee.name + "#{j - 1}"
           if k in g.wp:
-            for w in g.wp[k]: wp_add(a.kids[0].kids[0], w, pm, &out)
+            let x = a.kids[0].kids[0]
+            let rn = root_name_node(x)
+            if rn != "" and rn in pm:
+              let p = syn_path(x)
+              dyn.push(WpCall(k, "{pm[rn]}|" + p, p != syn_path_full(x)))
           else: wp_add(a.kids[0].kids[0], "", pm, &out)
           # (its index expressions, which can't change anything, aren't walked)
           continue
-        wp_walk(g, a, pm, &out)
+        wp_walk(g, a, pm, &out, &dyn)
       return
-  for k in e.kids: wp_walk(g, k, pm, &out)
+  for k in e.kids: wp_walk(g, k, pm, &out, &dyn)
 
 # fn_<name>__vf: name generated as a tried copy (see "loop versioning" in c4_stmt.vu), with the flag as
 # its last parameter. If its C would call anything else, the copy only records a failure.

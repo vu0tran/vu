@@ -31,10 +31,22 @@ fn count_names(e: Node, want: {Str: Bool}, var counts: {Str: Int}):
 # The names a block's Rest follows (want): those in its scope when it starts, and those its statements
 # declare (more than that: any name a statement has). (Names starting with $ are followed too: the
 # compiler's own, declared as the block is generated; any of them a statement mentions is a name in it.)
+# The first statement of block b that returns or fails (-1: none)
+fn block_ret(b: Node) -> Int:
+  for i in 0..b.kids.len:
+    if b.kids[i].k == "return" or b.kids[i].k == "fail": return i
+  return -1
+
 fn rest_want(g: G, b: Node) -> {Str: Bool}:
   var want: {Str: Bool} = {}
   if g.scopes.len > 0:
     for nm, _ in g.scopes[g.scopes.len - 1].vars: want[nm] = true
+  # (and, in a block that returns, the owned Str locals of the blocks around it: one may be moved at
+  # its last use before the return, outer_last)
+  if block_ret(b) >= 0:
+    for si in 0..g.scopes.len - 1:
+      for v in g.scopes[si].order:
+        if g.vars[v].ty == "Str" and g.vars[v].kind == "local" and g.vars[v].state == "no": want[g.vars[v].name] = true
   for st in b.kids:
     if st.name != "": want[st.name] = true
     for nm in st.names: want[nm] = true
@@ -654,7 +666,7 @@ fn stmts(var g: G, b: Node) -> Bool:
     count_names(b.kids[i], want, &counts)
     for nm, _ in counts: last[nm] = i
     all_counts.push(counts)
-  g.rest.push(Rest(0, last, {}, want))
+  g.rest.push(Rest(0, last, {}, want, g.scopes.len - 1, block_ret(b)))
   # (a [b] * n the rest of the block only indexes may be kept as bits: see bits_reads and s_let)
   for i in 0..b.kids.len:
     if g.lean: break
@@ -704,6 +716,7 @@ fn stmts(var g: G, b: Node) -> Bool:
       if tail: break
       err(g, st.line, "unreachable code (the code before it always returns, breaks, or continues)")
     g.rest[g.rest.len - 1].idx = i
+    g.rest[g.rest.len - 1].br = (st.k == "if" and st.op != "parmap") or st.k == "match" or st.k == "let" or st.k == "assign" or st.k == "exprstmt" or st.k == "return" or st.k == "fail"
     if stack_list_ok(&g, b, i): g.stack_lets[st.id] = true
     var counts: {Str: Int} = {}
     swap(&counts, &all_counts[i])
@@ -1566,9 +1579,9 @@ fn last_use(var g: G, e: Node) -> Int:
   if v < 0: return -1
   if g.vars[v].kind != "local" or g.vars[v].ty != "Str" or g.vars[v].state != "no" or g.vars[v].frozen.len > 0: return -1
   let si = g.scopes.len - 1
-  if g.scopes[si].vars.get(e.name, -1) != v: return -1
   let ri = g.rest.len - 1
   if not (e.name in g.rest[ri].want or e.name.startswith("$")) or g.rest[ri].last.get(e.name, -1) > g.rest[ri].idx: return -1
+  if g.scopes[si].vars.get(e.name, -1) != v and not outer_last(g, e.name, v): return -1
   return v
 
 # The value of a whole statement right-hand side. Handles f(x)?: if the call fails, every live value

@@ -1,0 +1,131 @@
+# attack: a Str field of a local struct moved at the struct's last use (views of it, field chains, loops, closures, maps)
+# expect: output v1|v1 v2 v2! v w3,x,v w3? in4,in4# v5+ k5/v5 v6:v6,k6 v7-changed v0,v1,v2 v9v9@ v2,v2 k11=v11 k13,v12
+type Tok:
+  k, v: Str
+  line: Int
+
+type In:
+  s: Str
+  n: Int
+
+type Out:
+  t: Tok
+  inner: In
+  tag: Str
+
+type Bag:
+  op: Str
+  xs: [Str]
+
+fn mk(i: Int) -> Tok:
+  return Tok("k{i}", "v{i}", i)
+
+fn mko(i: Int) -> Out:
+  return Out(mk(i), In("in{i}", i * 2), "tag{i}")
+
+fn first_word(s: Str) -> Str:
+  let sp = s.find(" ")
+  if sp < 0: return s
+  return s[0..sp]
+
+fn describe(t: Tok) -> Str:
+  return t.k + "/" + t.v
+
+# the field moved at the struct's last use
+fn a1(i: Int) -> Str:
+  let t = mk(i)
+  var b = Bag("", [])
+  b.op = t.v
+  return b.op + "|" + b.op
+
+# a view of the field taken before the move keeps its text
+fn a2(i: Int) -> Str:
+  let t = mk(i)
+  let w = t.v
+  var b = Bag("", [])
+  b.op = t.v
+  b.op += "!"
+  return w + " " + b.op
+
+# a copy-let of the field (a view under the hood)
+fn a3(i: Int) -> Str:
+  let t = Tok("x y{i}", "v w{i}", i)
+  let w = t.v + ""
+  let fw = first_word(t.k)
+  var out: [Str] = []
+  out.push(t.v)
+  out[0] += "?"
+  return w + "," + fw + "," + out[0]
+
+# a field of a field
+fn a4(i: Int) -> Str:
+  let o = mko(i)
+  let w = o.inner.s
+  var out: [Str] = []
+  out.push(o.inner.s)
+  out[0] += "#"
+  return w + "," + out[0]
+
+# the struct used again later: no move
+fn a5(i: Int) -> Str:
+  let t = mk(i)
+  var out: [Str] = []
+  out.push(t.v)
+  out[0] += "+"
+  return out[0] + " " + describe(t)
+
+# the same field twice in one statement
+fn a6(i: Int) -> Str:
+  let t = mk(i)
+  let b = Bag(t.v, [t.v, t.k])
+  return b.op + ":" + ",".join(b.xs)
+
+# returning a field of a local
+fn a7(i: Int) -> Str:
+  var t = mk(i)
+  t.v += "-changed"
+  return t.v
+
+# in a loop: the struct is made each pass
+fn a8(n: Int) -> Str:
+  var out: [Str] = []
+  for i in 0..n:
+    let t = mk(i)
+    out.push(t.v)
+  return ",".join(out)
+
+# a closure that borrows the struct
+fn a9(i: Int) -> Str:
+  let t = mk(i)
+  let f = fn() => t.v + "@"
+  var out: [Str] = []
+  out.push(t.v)
+  return out[0] + f()
+
+# a struct declared outside the loop: copies inside it
+fn a10(n: Int) -> Str:
+  let t = mk(n)
+  var out: [Str] = []
+  for i in 0..n:
+    out.push(t.v)
+  return ",".join(out)
+
+# moved into a map as a key and as a value
+fn a11(i: Int) -> Str:
+  let t = mk(i)
+  var m: {Str: Str} = {}
+  m[t.k] = t.v
+  var ks: [Str] = []
+  for k, v in m: ks.push(k + "=" + v)
+  return ",".join(ks)
+
+# a match on an enum holding the struct, and a struct in a list
+fn a12(i: Int) -> Str:
+  var ts = [mk(i), mk(i + 1)]
+  let t = ts.pop()
+  var out: [Str] = []
+  out.push(t.k)
+  return out[0] + "," + ts[0].v
+
+fn main():
+  print("{a1(1)} {a2(2)} {a3(3)} {a4(4)} {a5(5)} {a6(6)} {a7(7)} {a8(3)} {a9(9)} {a10(2)} {a11(11)} {a12(12)}")
