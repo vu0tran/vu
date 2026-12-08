@@ -1,0 +1,44 @@
+# attack: stepped range loops (a..b by s, a..=b by s) whose index checks use the last value, now found with a 64-bit division: every start, length and step near the ends, bounds near the Int limits
+# expect: output 38071395 50
+fn fill(n: Int, a: Int, b: Int, st: Int, incl: Bool) -> Int:
+  var xs = [0] * n
+  var s = 0
+  if incl:
+    for i in a..=b by st:
+      xs[i] = xs[i] + i
+      s += xs[i] * 3 + xs[i - a] 
+  else:
+    for i in a..b by st:
+      xs[i] += 1
+      s += xs[i] + xs[i - a]
+  return s
+
+fn bools(m: Int, st: Int) -> Int:
+  var f = [true] * m
+  var c = 0
+  for i in 1..m by st:
+    if f[i]: c += 1
+    for j in i + i..m by i:
+      f[j] = false
+  return c
+
+fn main():
+  var t = 0
+  for n in [1, 2, 3, 7, 10, 64, 65, 100]:
+    for a in 0..4:
+      for st in [1, 2, 3, 5, 7, 64, 1000]:
+        if a < n:
+          t = t * 31 % 1000000007 + fill(n, a, n, st, false)
+          t = t * 31 % 1000000007 + fill(n, a, n - 1, st, true)
+  t = t * 31 % 1000000007 + bools(1000, 1) + bools(1000, 3)
+  # big bounds: the loop runs zero or one time, the index check uses the last value
+  var hits = 0
+  let big = 9223372036854775807
+  for i in big - 10..big by 4:
+    hits += i % 7
+  for i in big - 10..=big by 5:
+    hits += i % 11
+  let lo = -9223372036854775807 - 1
+  for i in lo..lo + 20 by 6:
+    hits += (i - lo) % 13
+  print("{t} {hits}")

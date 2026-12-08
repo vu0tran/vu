@@ -1,0 +1,14 @@
+# attack: a stepped loop whose last pass indexes one past the end still panics at that index (the hoisted check fails and the checked copy runs)
+# expect: panic index 11 out of bounds for a list of length 10
+fn main():
+  var xs = [0] * 10
+  var s = 0
+  for i in 1..11 by 5:
+    xs[i] += 1
+  for i in 0..=9 by 3:
+    s += xs[i]
+  let n = arg(1, 12)
+  for i in 1..n by 5:
+    s += xs[i]
+    xs[i] = s
+  print("{s}")
