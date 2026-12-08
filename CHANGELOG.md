@@ -12139,7 +12139,7 @@ Ideas tried and rejected:
 
 The wrong-code bug. s40 doesn't cause it; it only changes the code shape enough to expose it:
 - **Reproduces on base.** It reproduces with the base compiler too, when vtsc is built with
-  `VU_NO_VERSIONING=1` as a split release build. The program is correct when built with sanitizers.
+  `VU_NO_VERSIONING=1` as a split release build.
 - **The pass.** Bisected with `-opt-bisect-limit` and a semantic oracle: rebuild the one part, relink,
   run `ts/vtests/predicates`. Apple clang 21's IndVarSimplify rewrites the latch of `never_inter`'s
   outer loop `for i in 0..objs.len` from a test on `i+1` to `icmp uge i64 1, len`. The loop then runs
