@@ -1,0 +1,59 @@
+# attack: three struct lists rewritten as lists per field at once, named P, PP and PPx (bracket scans for [P] must not match [PP] or [PPx]), with op-assigns across them and a generic count with closures
+# expect: output 1305 30160 543.750 16 4 8.75 88
+type P:
+  x: Float
+  n: Int
+  y, z: Float
+  ok: Bool
+
+type PP:
+  a: Int
+  b: Int
+  c, d: Int
+  e: Byte
+
+type PPx:
+  a: Int
+  w: Float
+  u, v: Float
+
+fn sum_n(ps: [P]) -> Int:
+  var t = 0
+  for i in 0..ps.len:
+    t += ps[i].n
+  return t
+
+fn sum_pp(qs: [PP]) -> Int:
+  var t = 0
+  for q in qs:
+    t += q.a * q.b
+  return t
+
+fn wsum(rs: [PPx]) -> Float:
+  var t = 0.0
+  for i in 0..rs.len:
+    t += rs[i].w * float(rs[i].a)
+  return t
+
+fn count[T](xs: [T], ok: fn(T) -> Bool) -> Int:
+  var c = 0
+  for x in xs:
+    if ok(x): c += 1
+  return c
+
+fn main():
+  var ps: [P] = []
+  var qs: [PP] = []
+  var rs: [PPx] = []
+  for i in 0..30:
+    ps.push(P(float(i) * 0.25, i * 3, 1.0, 2.0, i % 2 == 0))
+    qs.push(PP(i, 30 - i, i, 0, byte(i)))
+    rs.push(PPx(i % 7, float(i) / 4.0, 0.5, 0.25))
+  for i in 0..ps.len:
+    ps[i].x += float(qs[i].a)
+    qs[i].b += ps[i].n
+    rs[i].a += qs[i].b % 5
+  let lim = 40
+  let c = count(ps, fn(p) => p.n > lim)
+  let d = count(rs, fn(r) => r.a == 3)
+  print("{sum_n(ps)} {sum_pp(qs)} {wsum(rs):.3} {c} {d} {ps[7].x:.2} {qs[29].b}")

@@ -5384,7 +5384,8 @@ fn sp_end(t: Str, i: Int) -> Int:
   return j
 
 # The program's functions t names, as indexes into idx, each once (mark holds stamp for those seen).
-fn sp_refs(t: Str, idx: {Str: Int}, var mark: [Int], stamp: Int) -> [Int]:
+# calls gets the calls among them (the name, then '('): its offset in t and its index, in pairs.
+fn sp_refs(t: Str, idx: {Str: Int}, var mark: [Int], stamp: Int, var calls: [Int]) -> [Int]:
   var out: [Int] = []
   var i = sp_next(t, 0)
   while i < t.len:
@@ -5395,21 +5396,27 @@ fn sp_refs(t: Str, idx: {Str: Int}, var mark: [Int], stamp: Int) -> [Int]:
       if mark[k] != stamp:
         mark[k] = stamp
         out.push(k)
+      if j < t.len and t[j] == '(':
+        calls.push(i)
+        calls.push(k)
     i = sp_next(t, j)
   return out
 
-# t with each call of a function in ren (its name, then '(') calling vu_cp_NAME instead.
-fn sp_rename(t: Str, ren: {Str: Int}) -> Str:
+# t[from..t.len] with each call in calls (sp_refs's pairs for t) of a function whose ren is true
+# calling vu_cp_NAME instead (a function's text ends outside any string or comment, so what sp_refs
+# found scanning it alone is what scanning the whole part would find).
+fn sp_renamed(t: Str, from: Int, calls: [Int], ren: [Bool]) -> Str:
   var out = ""
-  var from = 0
-  var i = sp_next(t, 0)
-  while i < t.len:
-    let j = sp_end(t, i)
-    if j < t.len and t[j] == '(' and t[i..j] in ren:
-      out += t[from..i] + "vu_cp_"
-      from = i
-    i = sp_next(t, j)
-  return out + t[from..t.len]
+  var at = from
+  var q = 0
+  while q < calls.len:
+    let i = calls[q]
+    if i >= from and ren[calls[q + 1]]:
+      out += t[at..i] + "vu_cp_"
+      at = i
+    q += 2
+  if at == from: return t[from..t.len]
+  return out + t[at..t.len]
 
 # A function's C that can be copied into other parts: small, with no static variable but constant
 # tables (a loop's "failed once" flag must stay one), not an extern function's (the glue is in part 0
@@ -5465,13 +5472,17 @@ fn split_link(head: Str, glue: Str, parts: [[Str]], copy_lines: Int, ai_lines: I
   var mark = [0] * nc
   var stamp = 1
   var href = [false] * nc
-  for r in sp_refs(hrest, idx, &mark, stamp): href[r] = true
+  var hcalls: [Int] = []
+  for r in sp_refs(hrest, idx, &mark, stamp, &hcalls): href[r] = true
   var refs: [[Int]] = []
+  var calls: [[Int]] = []
   var small = [false] * nc
   var shared = [false] * nc
   for c in 0..nc:
     stamp += 1
-    refs.push(sp_refs(texts[c], idx, &mark, stamp))
+    var cc: [Int] = []
+    refs.push(sp_refs(texts[c], idx, &mark, stamp, &cc))
+    calls.push(cc)
     # (a function sp_next doesn't stop at keeps its declaration in the header, proto[c] "": it stays
     # as it was)
     small[c] = proto[c] != "" and sp_copyable(texts[c], copy_lines)
@@ -5510,6 +5521,7 @@ fn split_link(head: Str, glue: Str, parts: [[Str]], copy_lines: Int, ai_lines: I
     if li + 1 < hl.len: nh += "\n"
   out.push(nh)
   var seen = [0] * nc
+  var ren = [false] * nc
   var c0 = 0
   for p in 0..parts.len:
     stamp += 1
@@ -5541,20 +5553,19 @@ fn split_link(head: Str, glue: Str, parts: [[Str]], copy_lines: Int, ai_lines: I
       if proto[r] == "" or href[r]: continue
       if shared[r]: pre += proto[r] + "\n"
       else: pre += "static " + proto[r][6..proto[r].len] + "\n"
-    var ren: {Str: Int} = {}
     var body = ""
+    for r in need: ren[r] = true
     for r in need:
       let nm = sp_name(proto[r])
-      ren[nm] = 1
       let pr = proto[r][6..proto[r].len]
       let at = pr.find(nm + "(", 0)
       pre += "static inline " + pr[0..at] + "vu_cp_" + pr[at..pr.len] + "\n"
-      if tiny[r]: body += "\n/* vu-part */\nstatic inline __attribute__((always_inline)) " + texts[r][6..texts[r].len] + "\n"
-      else: body += "\n/* vu-part */\nstatic inline " + texts[r][6..texts[r].len] + "\n"
+      if tiny[r]: body += "\n/* vu-part */\nstatic inline __attribute__((always_inline)) " + sp_renamed(texts[r], 6, calls[r], ren) + "\n"
+      else: body += "\n/* vu-part */\nstatic inline " + sp_renamed(texts[r], 6, calls[r], ren) + "\n"
     for c in c0..c1:
-      if shared[c]: body += "\n/* vu-part */\n" + texts[c] + "\n"
-      else: body += "\n/* vu-part */\nstatic " + texts[c][6..texts[c].len] + "\n"
-    if need.len > 0: body = sp_rename(body, ren)
+      if shared[c]: body += "\n/* vu-part */\n" + sp_renamed(texts[c], 0, calls[c], ren) + "\n"
+      else: body += "\n/* vu-part */\nstatic " + sp_renamed(texts[c], 6, calls[c], ren) + "\n"
+    for r in need: ren[r] = false
     out.push(pre + body)
     c0 = c1
   return out
