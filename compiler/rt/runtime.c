@@ -675,7 +675,10 @@ __attribute__((noreturn, cold, noinline, used)) VU_ONCE void vu_ovf_j(int64_t li
 #define VU_SOOB(i, n, line) vu_fail(line, "index %lld out of bounds for a string of length %lld", (long long)(i), (long long)(n))
 #define VU_OVF(line) vu_overflow(line)
 #endif
-__attribute__((noreturn, cold, noinline)) static void vu_oom(void) { fputs("out of memory\n", stderr); exit(102); }
+__attribute__((noreturn, cold, noinline)) VU_ONCE void vu_oom(void);
+#ifndef VU_PART
+__attribute__((noreturn, cold, noinline)) VU_ONCE void vu_oom(void) { fputs("out of memory\n", stderr); exit(102); }
+#endif
 /* A string's or list's length, read by the program. Lengths are kept by the runtime and can't
    exceed what memory holds, so telling the C compiler so lets it drop overflow checks on index
    arithmetic like i + j or i + 1 (spectral-norm: 18% faster). */
@@ -684,7 +687,10 @@ static inline int64_t vu_len(int64_t n) {
     return n;
 }
 /* Integer arithmetic is checked: overflow stops the program instead of silently wrapping. */
-__attribute__((noreturn, cold, noinline)) static void vu_overflow(int line) { vu_fail(line, "integer overflow"); }
+__attribute__((noreturn, cold, noinline)) VU_ONCE void vu_overflow(int line);
+#ifndef VU_PART
+__attribute__((noreturn, cold, noinline)) VU_ONCE void vu_overflow(int line) { vu_fail(line, "integer overflow"); }
+#endif
 /* The block an unordered loop's chunks' code, moved into a function of its own (cold_else in the
    compiler), gets the variables it names in: the thread's own when they fit (the function copies them
    out on entry and the sums back on its way out, so one called inside it can reuse it), else the heap.
@@ -700,7 +706,9 @@ static inline void vu_cold_unbox(char *p) { if (p != vu_cold_buf) free(p); }
 /* An unordered loop's chunks' results added in its fixed tree (SPEC.md, "Unordered sums"): adjacent
    pairs, level by level, an odd one out moving up a level as it is; in place, n >= 1. (Out of line:
    written as Vu, it was copied with every copy of the loop around the unordered loop.) */
-__attribute__((noinline)) static double vu_ap_tree_f(double *p, int64_t n) {
+__attribute__((noinline)) VU_ONCE double vu_ap_tree_f(double *p, int64_t n);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE double vu_ap_tree_f(double *p, int64_t n) {
     while (n > 1) {
         int64_t h = n / 2;
         for (int64_t k = 0; k < h; k++) p[k] = p[2 * k] + p[2 * k + 1];
@@ -709,7 +717,10 @@ __attribute__((noinline)) static double vu_ap_tree_f(double *p, int64_t n) {
     }
     return p[0];
 }
-__attribute__((noinline)) static int64_t vu_ap_tree_i(int64_t *p, int64_t n, int line) {
+#endif
+__attribute__((noinline)) VU_ONCE int64_t vu_ap_tree_i(int64_t *p, int64_t n, int line);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE int64_t vu_ap_tree_i(int64_t *p, int64_t n, int line) {
     while (n > 1) {
         int64_t h = n / 2;
         for (int64_t k = 0; k < h; k++) if (__builtin_add_overflow(p[2 * k], p[2 * k + 1], &p[k])) vu_overflow(line);
@@ -718,6 +729,7 @@ __attribute__((noinline)) static int64_t vu_ap_tree_i(int64_t *p, int64_t n, int
     }
     return p[0];
 }
+#endif
 /* (always inline: in a big function gcc may call it instead) */
 static inline __attribute__((always_inline)) int64_t vu_add(int64_t a, int64_t b, int line) {
     /* With a constant step (i += 1) the check is a plain comparison, which the C compiler can prove
@@ -850,7 +862,9 @@ static __attribute__((unused)) void vu_tune_caches(uint64_t *l2, uint64_t *llc) 
     if (!*l2) *l2 = VU_TUNE_REF;
     if (*llc < *l2) *llc = *l2;
 }
-static __attribute__((noinline, cold, unused)) void vu_tune_init(void) {
+VU_ONCE __attribute__((noinline, cold, unused)) void vu_tune_init(void);
+#ifndef VU_PART
+VU_ONCE __attribute__((noinline, cold, unused)) void vu_tune_init(void) {
     int s = 0;
     if (!__atomic_compare_exchange_n(&vu_tune_state, &s, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {
         /* (another thread is reading the caches: a few microseconds) */
@@ -899,6 +913,7 @@ static __attribute__((noinline, cold, unused)) void vu_tune_init(void) {
     for (int i = 0; i < VU_T_N; i++) vu_tune_v[i] = v[i] ? v[i] : 1;
     __atomic_store_n(&vu_tune_state, 2, __ATOMIC_RELEASE);
 }
+#endif
 /* (a threshold: the first call on a thread may read the caches) */
 static inline __attribute__((unused)) uint64_t vu_tune(int k) {
     if (__builtin_expect(__atomic_load_n(&vu_tune_state, __ATOMIC_ACQUIRE) != 2, 0)) vu_tune_init();
@@ -1076,7 +1091,10 @@ static const char *vu_shortest(double v, char *buf) {
 }
 /* printf prints a NaN with its sign bit set as "-nan"; Python prints every NaN as "nan". */
 static inline double vu_nan_plain(double v) { return isnan(v) ? __builtin_nan("") : v; }
-static void *vu_malloc(size_t n) { void *p = malloc(n); if (!p) vu_oom(); return p; }
+VU_ONCE void *vu_malloc(size_t n);
+#ifndef VU_PART
+VU_ONCE void *vu_malloc(size_t n) { void *p = malloc(n); if (!p) vu_oom(); return p; }
+#endif
 #if defined(__SANITIZE_ADDRESS__) && !defined(VU_MALLOC)
 #include <sanitizer/asan_interface.h>
 #define VU_POISON(p, n) ASAN_POISON_MEMORY_REGION((p), (n))
@@ -1174,7 +1192,9 @@ typedef struct { void *free[5]; int32_t num[5]; void *full[5]; char *cvc[5], *cv
 VU_G pthread_mutex_t vu_xmu VU_GI(PTHREAD_MUTEX_INITIALIZER);
 VU_G void *vu_xs[5 + 1024 / 8 + 1];   /* the 5 string classes, then list buffers by size / 8 (VU_LMAX at most 1024 here) */
 /* hands a full list (its first buffer) to stack x */
-__attribute__((noinline)) static void vu_xgive(int x, void *head) {
+__attribute__((noinline)) VU_ONCE void vu_xgive(int x, void *head);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_xgive(int x, void *head) {
     pthread_mutex_lock(&vu_xmu);
     VU_UNPOISON((char *)head + sizeof(void *), sizeof(void *));
     memcpy((char *)head + sizeof(void *), &vu_xs[x], sizeof(void *));
@@ -1182,6 +1202,7 @@ __attribute__((noinline)) static void vu_xgive(int x, void *head) {
     __atomic_store_n(&vu_xs[x], head, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&vu_xmu);
 }
+#endif
 /* takes a batch from stack x (NULL: none waiting) */
 static void *vu_xtake(int x) {
     if (!__atomic_load_n(&vu_xs[x], __ATOMIC_RELAXED)) return NULL;
@@ -1243,7 +1264,9 @@ static inline int vu_cv_in(const void *p) {
 }
 /* a buffer of size bytes for free list k of pool: from the shared list, or a new slab; NULL when the
    reservation can't be made or is used up */
-__attribute__((noinline)) static void *vu_cv_slab(char **cur, char **end, int pool, int k, size_t size) {
+__attribute__((noinline)) VU_ONCE void *vu_cv_slab(char **cur, char **end, int pool, int k, size_t size);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void *vu_cv_slab(char **cur, char **end, int pool, int k, size_t size) {
     void *out = NULL;
     pthread_mutex_lock(&vu_cv_mu);
 #ifdef VU_CV_MT
@@ -1271,6 +1294,7 @@ __attribute__((noinline)) static void *vu_cv_slab(char **cur, char **end, int po
     pthread_mutex_unlock(&vu_cv_mu);
     return out;
 }
+#endif
 static inline void *vu_cv_new(char **cur, char **end, int pool, int k, size_t size) {
     char *p = *cur;
     if (__builtin_expect(p && (size_t)(*end - p) >= size, 1)) {
@@ -1290,7 +1314,9 @@ static void *vu_realloc_any(void *p, size_t n);
 #if defined(VU_SEVERAL) && !defined(VU_MALLOC)
 /* string list k is empty: a buffer from the spare batch, or one from the shared stack, or malloc's (out
    of line, so the usual path of the inlined vu_salloc is the one-thread one) */
-__attribute__((noinline)) static uint8_t *vu_srefill(vu_spool *sp, int k) {
+__attribute__((noinline)) VU_ONCE uint8_t *vu_srefill(vu_spool *sp, int k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE uint8_t *vu_srefill(vu_spool *sp, int k) {
     void *b = sp->full[k];
     if (b) sp->full[k] = NULL;
     else b = vu_xtake(k);
@@ -1308,10 +1334,13 @@ __attribute__((noinline)) static uint8_t *vu_srefill(vu_spool *sp, int k) {
     sp->num[k] = VU_SKEEP - 1;
     return (uint8_t *)b;
 }
+#endif
 /* frees p, of class k, whose list is full: the list becomes the spare batch (a spare already there goes
    to the shared stack) and p starts a new one. (A call the free ends with: called in the middle, it
    made vu_sfree_ save registers on every free.) */
-__attribute__((noinline)) static void vu_sfree_full(uint8_t *p, int k) {
+__attribute__((noinline)) VU_ONCE void vu_sfree_full(uint8_t *p, int k);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_sfree_full(uint8_t *p, int k) {
     vu_spool *sp = vu_sp_p();
     if (sp->full[k]) vu_xgive(k, sp->full[k]);
     sp->full[k] = sp->free[k];
@@ -1320,6 +1349,7 @@ __attribute__((noinline)) static void vu_sfree_full(uint8_t *p, int k) {
     sp->num[k] = 1;
     VU_POISON(p, (size_t)16 << k);
 }
+#endif
 #endif
 /* A buffer of at least *cap bytes; *cap becomes its real size. */
 static inline uint8_t *vu_salloc(int64_t *cap) {
@@ -1349,7 +1379,9 @@ static inline uint8_t *vu_salloc(int64_t *cap) {
 }
 /* (not inlined: a program frees strings in many places, and the C compiler spent a third of its time on
    a string-building function's copies of this; the call costs a few instructions per free) */
-__attribute__((noinline)) static void vu_sfree_(uint8_t *p, int64_t cap) {
+__attribute__((noinline)) VU_ONCE void vu_sfree_(uint8_t *p, int64_t cap);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_sfree_(uint8_t *p, int64_t cap) {
 #ifndef VU_MALLOC
     int k = vu_sclass(cap);
     vu_spool *sp = vu_sp_p();
@@ -1372,6 +1404,7 @@ __attribute__((noinline)) static void vu_sfree_(uint8_t *p, int64_t cap) {
     free(p);
 #endif
 }
+#endif
 static inline void drop_Str(vu_str *s) { if (s->cap > 0) vu_sfree_(s->data, s->cap); }
 /* Drops n strings (a list's elements): vu_sfree_'s usual case inline, with the thread's pool looked
    up once, instead of a call for each. */
@@ -1448,7 +1481,9 @@ VU_FTL(vu_lpool, vu_lp)
 #if defined(VU_SEVERAL) && !defined(VU_MALLOC)
 /* (as vu_srefill and vu_sfree_full, for list buffers of b bytes; sizes under 16 bytes or over 1024 aren't
    handed over: past VU_LKEEP they're freed) */
-__attribute__((noinline)) static void *vu_lrefill(vu_lpool *lp, size_t k, size_t b) {
+__attribute__((noinline)) VU_ONCE void *vu_lrefill(vu_lpool *lp, size_t k, size_t b);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void *vu_lrefill(vu_lpool *lp, size_t k, size_t b) {
     if (b < 16 || b > 1024) return NULL;
     void *p = lp->full[k];
     if (p) lp->full[k] = NULL;
@@ -1456,7 +1491,10 @@ __attribute__((noinline)) static void *vu_lrefill(vu_lpool *lp, size_t k, size_t
     if (p) { lp->free[k] = p; lp->num[k] = (uint32_t)VU_LFULL(b); }
     return p;
 }
-__attribute__((noinline)) static void vu_lfree_full(void *p, size_t b) {
+#endif
+__attribute__((noinline)) VU_ONCE void vu_lfree_full(void *p, size_t b);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_lfree_full(void *p, size_t b) {
     if (b < 16 || b > 1024) { free(p); return; }
     vu_lpool *lp = vu_lp_p();
     size_t k = b >> 3;
@@ -1468,7 +1506,10 @@ __attribute__((noinline)) static void vu_lfree_full(void *p, size_t b) {
     VU_POISON(p, b);
 }
 #endif
-__attribute__((noinline)) static void *vu_lalloc(size_t b) {
+#endif
+__attribute__((noinline)) VU_ONCE void *vu_lalloc(size_t b);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void *vu_lalloc(size_t b) {
 #ifndef VU_MALLOC
     if (VU_LSIZE(b)) {
         vu_lpool *lp = vu_lp_p();
@@ -1493,9 +1534,12 @@ __attribute__((noinline)) static void *vu_lalloc(size_t b) {
     if (!p) vu_oom();
     return p;
 }
+#endif
 /* Frees a buffer that holds at least b bytes (NULL: nothing, without a call of the C library's free:
    an empty list's drop comes here, 5.2 million times in a run of vgolint, 1.2% of its instructions). */
-__attribute__((noinline)) static void vu_lfree(void *p, size_t b) {
+__attribute__((noinline)) VU_ONCE void vu_lfree(void *p, size_t b);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_lfree(void *p, size_t b) {
     if (!p) return;
 #ifndef VU_MALLOC
     if (VU_LSIZE(b)) {
@@ -1524,6 +1568,7 @@ __attribute__((noinline)) static void vu_lfree(void *p, size_t b) {
     free(p);
 #endif
 }
+#endif
 #ifdef VU_CARVE
 /* free for any buffer: a carved one goes on a free list of its slab's size (never to the C library):
    on one thread its own; with several, the shared one (a thread's own full list sent it here) */
@@ -1618,7 +1663,9 @@ static VU_AINL void vu_lfree_in(void *p, size_t b) {
 typedef struct { char *cur, *end; void *chunks, *free; int on; } vu_rgn;
 /* A chunk with room for at least need bytes: its first word links the region's chunks, its second
    says its size, and nodes start 16 bytes in. */
-__attribute__((noinline)) static void vu_rgn_more(char **cur, char **end, void **chunks, size_t need) {
+__attribute__((noinline)) VU_ONCE void vu_rgn_more(char **cur, char **end, void **chunks, size_t need);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_rgn_more(char **cur, char **end, void **chunks, size_t need) {
     char *c;
     size_t sz = VU_RCHUNK;
     if (need + 16 > sz) { sz = need + 16; c = (char *)vu_malloc(sz); }
@@ -1630,6 +1677,7 @@ __attribute__((noinline)) static void vu_rgn_more(char **cur, char **end, void *
     *cur = c + 16;
     *end = c + sz;
 }
+#endif
 /* The lent value's drop: its region's chunks back to the spare list (bigger ones to free). */
 static void vu_rgn_free(vu_rgn *r) {
     char *c = (char *)r->chunks;
@@ -1768,12 +1816,15 @@ static void vu_bits_free(vu_bits *b) { free(b->data); b->data = NULL; }
 /* (a function of its own: written inline, the loop in the body made a small graph's search 18% slower
    with the prefetches off, bench/gather/NOTES.md; inner lists of Ints, whose header is vu_gpf_hdr) */
 typedef struct { const int64_t *data; int64_t len, cap; } vu_gpf_hdr;
-static __attribute__((noinline, unused)) void vu_gpf_l3(const void *ls, int64_t n, uint64_t j, const void *z, int sh, size_t sz) {
+VU_ONCE __attribute__((noinline, unused)) void vu_gpf_l3(const void *ls, int64_t n, uint64_t j, const void *z, int sh, size_t sz);
+#ifndef VU_PART
+VU_ONCE __attribute__((noinline, unused)) void vu_gpf_l3(const void *ls, int64_t n, uint64_t j, const void *z, int sh, size_t sz) {
     if (j >= (uint64_t)n) return;
     const vu_gpf_hdr *h = (const vu_gpf_hdr *)ls + j;
     int64_t m = h->len < 8 ? h->len : 8;
     for (int64_t q = 0; q < m; q++) __builtin_prefetch((const void *)((uintptr_t)z + ((uintptr_t)h->data[q] >> sh) * sz));
 }
+#endif
 #define VU_GPF_L3(l, j, z) vu_gpf_l3((l).data, (l).len, (uint64_t)(j), (z).data, 0, sizeof(*(z).data))
 #ifdef VU_BITS
 #define VU_GPF_L3B(l, j, b) vu_gpf_l3((l).data, (l).len, (uint64_t)(j), (b).data, 6, 8)
@@ -1831,13 +1882,15 @@ static vu_str vu_str_lit(const char *p, int64_t n) { vu_str s = { (uint8_t *)p, 
 /* Room for extra more bytes: the common case (an owned buffer with room, or a stack buffer with room:
    cap below -1, a buffer of -cap - 1 bytes, as print's) inline at every append, the rest (a first
    allocation, growing, a borrowed buffer, a bad count) in vu_str_grow. */
-static void vu_str_grow(vu_str *s, int64_t extra);
+VU_ONCE void vu_str_grow(vu_str *s, int64_t extra);
 static inline void vu_str_reserve(vu_str *s, int64_t extra) {
     if (__builtin_expect(s->cap > 0 && extra >= 0 && s->len <= s->cap - extra, 1)) return;
     if (s->cap < -1 && extra >= 0 && s->len <= -s->cap - 1 - extra) return;
     vu_str_grow(s, extra);
 }
-static void vu_str_grow(vu_str *s, int64_t extra) {
+VU_ONCE void vu_str_grow(vu_str *s, int64_t extra);
+#ifndef VU_PART
+VU_ONCE void vu_str_grow(vu_str *s, int64_t extra) {
     if (extra < 0 || s->len > INT64_MAX / 2 - extra) vu_oom();
     int64_t need = s->len + extra;
     /* (cap below -1: a buffer of -cap - 1 bytes that isn't the string's to free, as print's on the stack) */
@@ -1863,6 +1916,7 @@ static void vu_str_grow(vu_str *s, int64_t extra) {
     s->data = d;
     s->cap = c;
 }
+#endif
 static void vu_str_reserve_n(vu_str *s, int64_t n, int line) {
     if (n < 0) vu_fail(line, "reserve(%lld): the count can't be negative", (long long)n);
     vu_str_reserve(s, n);
@@ -2047,7 +2101,9 @@ static void vu_str_cat_sci(vu_str *s, double v, int prec, int64_t w, bool zero) 
     if (zero) vu_str_catf(s, "%0*.*e", (int)w, prec, v);
     else vu_str_catf(s, "%*.*e", (int)w, prec, v);
 }
-__attribute__((noinline)) static vu_str vu_str_concat(const vu_str *a, const vu_str *b) {
+__attribute__((noinline)) VU_ONCE vu_str vu_str_concat(const vu_str *a, const vu_str *b);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE vu_str vu_str_concat(const vu_str *a, const vu_str *b) {
     /* static text (cap 0) plus nothing is the same static text: no copy (s + "" copies a Str) */
     if (b->len == 0 && a->cap == 0) return *a;
     if (a->len == 0 && b->cap == 0) return *b;
@@ -2063,6 +2119,7 @@ __attribute__((noinline)) static vu_str vu_str_concat(const vu_str *a, const vu_
     r.len = n;
     return r;
 }
+#endif
 /* The first 8 bytes of an owned string's buffer (cap > 0 is the buffer's size: when it's 8 or more, all
    8 can be read, past len too), as a big-endian number with the bytes from n on cleared. */
 static inline uint64_t vu_str_head8(const vu_str *s, int64_t n) {
@@ -2396,7 +2453,9 @@ VU_G VU_TL int vu_draining;
     if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) { vu_drop_depth++; body; vu_drop_depth--; } \
     else vu_defer(fn, p, n); } while (0)
 #endif
-__attribute__((noinline, cold)) static void vu_defer(void (*fn)(void *, int64_t), void *p, int64_t n) {
+__attribute__((noinline, cold)) VU_ONCE void vu_defer(void (*fn)(void *, int64_t), void *p, int64_t n);
+#ifndef VU_PART
+__attribute__((noinline, cold)) VU_ONCE void vu_defer(void (*fn)(void *, int64_t), void *p, int64_t n) {
     if (!vu_jobs) { vu_jobs = vu_jobs_small; vu_capjobs = 64; }
     if (vu_njobs == vu_capjobs) {
         if (vu_capjobs > INT64_MAX / 2 / (int64_t)sizeof(vu_job)) vu_oom();
@@ -2413,6 +2472,7 @@ __attribute__((noinline, cold)) static void vu_defer(void (*fn)(void *, int64_t)
     vu_draining = 0;
     if (vu_jobs != vu_jobs_small) { free(vu_jobs); vu_jobs = vu_jobs_small; vu_capjobs = 64; }
 }
+#endif
 
 /* (the buffer taken at once, not through vu_str_grow, and short strings copied without a call) */
 static vu_str vu_str_dup(const vu_str *s) {
@@ -2436,7 +2496,9 @@ static inline vu_str vu_str_lend(const vu_str *s) { vu_str r = *s; if (r.cap != 
 /* The character at s (its code point in *cp, or -1 for an invalid unit) and how many bytes it takes. */
 /* (not inlined: inlined into a call on a short literal, gcc can't see that vu_utf8_len kept k below n,
    and warns that s[3] may be past the literal's end) */
-__attribute__((noinline)) static size_t vu_utf8_next(const unsigned char *s, size_t n, int32_t *cp) {
+__attribute__((noinline)) VU_ONCE size_t vu_utf8_next(const unsigned char *s, size_t n, int32_t *cp);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE size_t vu_utf8_next(const unsigned char *s, size_t n, int32_t *cp) {
     size_t k = vu_utf8_len(s, n);
     unsigned char b = s[0];
     if (k) {
@@ -2464,6 +2526,7 @@ __attribute__((noinline)) static size_t vu_utf8_next(const unsigned char *s, siz
     }
     return i;
 }
+#endif
 /* s.chars(): the next character from *pos, as its own string. */
 static bool vu_char_next(const vu_str *s, int64_t *pos, vu_str *out) {
     if (*pos >= s->len) return false;
@@ -2670,7 +2733,9 @@ static inline bool vu_mem_eq(const uint8_t *p, const uint8_t *q, size_t n) {
    common (" name/0:" in a table of "name/N:" entries: every entry has its '/'); three bytes at their
    distances rarely all match by chance. If candidates still keep failing (comparisons past about
    twice the text scanned), the C library's memmem, which is linear, takes the rest. */
-static const void *vu_memmem3(const uint8_t *h, size_t n, const uint8_t *s, size_t m, size_t j, const uint8_t *at) {
+VU_ONCE const void *vu_memmem3(const uint8_t *h, size_t n, const uint8_t *s, size_t m, size_t j, const uint8_t *at);
+#ifndef VU_PART
+VU_ONCE const void *vu_memmem3(const uint8_t *h, size_t n, const uint8_t *s, size_t m, size_t j, const uint8_t *at) {
     const uint8_t *last = h + (n - m);   /* the last place the needle can start */
     const vu_b16 f = vu_b16_splat(s[0]), r = vu_b16_splat(s[j]), l = vu_b16_splat(s[m - 1]);
     const uint8_t *from = at;
@@ -2694,6 +2759,7 @@ static const void *vu_memmem3(const uint8_t *h, size_t n, const uint8_t *s, size
         if (at[0] == s[0] && at[m - 1] == s[m - 1] && memcmp(at, s, m) == 0) return at;
     return NULL;
 }
+#endif
 /* memmem, faster on the needles programs search for: memchr (vectorized in every C library) finds
    each place the needle's rarest byte (by vu_byte_rank) could be, and one comparison checks the
    needle there. Text where those places keep failing (more than one in 64 bytes), and needles over
@@ -2906,7 +2972,9 @@ static bool vu_split_view(const vu_str *s, const vu_str *sep, int64_t *pos, vu_s
 static void vu_own_strs(vu_str *a, int64_t n) {
     for (int64_t i = 0; i < n; i++) if (a[i].cap < 0) a[i] = vu_str_dup(&a[i]);
 }
-static vu_str vu_join(const vu_str *sep, const vu_str *items, int64_t n) {
+VU_ONCE vu_str vu_join(const vu_str *sep, const vu_str *items, int64_t n);
+#ifndef VU_PART
+VU_ONCE vu_str vu_join(const vu_str *sep, const vu_str *items, int64_t n) {
     vu_str r = {0};
     int64_t total = 0;
     for (int64_t i = 0; i < n; i++) {
@@ -2925,6 +2993,7 @@ static vu_str vu_join(const vu_str *sep, const vu_str *items, int64_t n) {
     r.len = total;
     return r;
 }
+#endif
 /* ---- sorting. Every sort is stable (equal elements keep their order, with rev too, as in Python's
    sorted(reverse=True)); Floats sort NaN after every number (before them with rev).
    Numbers (and sort(key:) by a number) sort by a radix sort: each value becomes a 64-bit key that
@@ -3023,7 +3092,9 @@ static bool vu_kpar_ok(void) {
 #endif
     return true;
 }
-static void vu_kpar(vu_kfn fn, void *ctx, int64_t np) {
+VU_ONCE void vu_kpar(vu_kfn fn, void *ctx, int64_t np);
+#ifndef VU_PART
+VU_ONCE void vu_kpar(vu_kfn fn, void *ctx, int64_t np) {
     if (np <= 1 || !vu_kpar_ok() || pthread_mutex_trylock(&vu_k_busy) != 0) {
         for (int64_t p = 0; p < np; p++) fn(ctx, p);
         return;
@@ -3054,11 +3125,15 @@ static void vu_kpar(vu_kfn fn, void *ctx, int64_t np) {
     pthread_mutex_unlock(&vu_k_mu);
     pthread_mutex_unlock(&vu_k_busy);
 }
+#endif
 #else
 static bool vu_kpar_ok(void) { return false; }
 static int vu_kthreads(void) { return 1; }
 typedef void (*vu_kfn)(void *, int64_t);
-static void vu_kpar(vu_kfn fn, void *ctx, int64_t np) { for (int64_t p = 0; p < np; p++) fn(ctx, p); }
+VU_ONCE void vu_kpar(vu_kfn fn, void *ctx, int64_t np);
+#ifndef VU_PART
+VU_ONCE void vu_kpar(vu_kfn fn, void *ctx, int64_t np) { for (int64_t p = 0; p < np; p++) fn(ctx, p); }
+#endif
 #endif
 /* An LSD radix sort's passes over parts of the list (VU_PSORT_MIN elements and more, when kernels can
    run on threads): each part counts its keys' byte, the counts give every part where each byte's
@@ -3247,7 +3322,9 @@ static inline int64_t vu_vf_nget(const vu_nl *l, unsigned w, int64_t i, uint64_t
     return in ? vu_nat(l->p, w, i) : 0;
 }
 /* The list at width to (wider than w), every element copied; its new width. */
-__attribute__((noinline)) static unsigned vu_nl_widen(vu_nl *l, unsigned w, unsigned to) {
+__attribute__((noinline)) VU_ONCE unsigned vu_nl_widen(vu_nl *l, unsigned w, unsigned to);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE unsigned vu_nl_widen(vu_nl *l, unsigned w, unsigned to) {
     unsigned b = VU_NLB(w);
     if (l->cap) {
         /* (room for half as many again as it holds, not all its capacity: a list narrowed in its own
@@ -3263,6 +3340,7 @@ __attribute__((noinline)) static unsigned vu_nl_widen(vu_nl *l, unsigned w, unsi
     }
     return to >= 3 ? 4 : to;
 }
+#endif
 /* The calls out of line below that change a list's header get a copy of it, put back after: the
    list's own address is then never passed out of the function using it (the fast paths are inlined),
    so the C compiler can keep its length, buffer and capacity in registers, and knows its element
@@ -3352,12 +3430,15 @@ static inline __attribute__((always_inline)) unsigned vu_npushk(vu_nl *l, unsign
 }
 /* In a loop's copy for 8-byte elements (nl_versions): a push as a list's, never narrowing; the list is
    looked at after the loop (vu_nl_settle). */
-__attribute__((noinline)) static void vu_nl_grow_w(vu_nl *l) {
+__attribute__((noinline)) VU_ONCE void vu_nl_grow_w(vu_nl *l);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE void vu_nl_grow_w(vu_nl *l) {
     if (l->cap > (int64_t)(PTRDIFF_MAX / 8 / 2)) vu_oom();
     int64_t c = l->cap ? l->cap * 2 : 4;
     l->p = vu_lgrow(l->p, (size_t)l->cap * 8, (size_t)c * 8, (size_t)l->len * 8);
     l->cap = c;
 }
+#endif
 static inline __attribute__((always_inline)) void vu_npush_w(vu_nl *l, int64_t v) {
     if (__builtin_expect(l->len == l->cap, 0)) (void)VU_NL_OUT(l, (vu_nl_grow_w(&vu_lc_), 0u));
     ((int64_t *)l->p)[l->len++] = v;
@@ -3365,7 +3446,9 @@ static inline __attribute__((always_inline)) void vu_npush_w(vu_nl *l, int64_t v
 /* A list at 8 bytes that has VU_NL_MIN elements, looked at once: narrowed if every value allows it,
    in its own buffer (element i moves down to i << w, over elements already moved), so the memory
    it takes never grows. */
-__attribute__((noinline)) static unsigned vu_nl_look(vu_nl *l) {
+__attribute__((noinline)) VU_ONCE unsigned vu_nl_look(vu_nl *l);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE unsigned vu_nl_look(vu_nl *l) {
     int64_t *s = (int64_t *)l->p;
     unsigned nw = vu_nl_span(s, l->len);
     if (nw >= 3) return 4;
@@ -3381,6 +3464,7 @@ __attribute__((noinline)) static unsigned vu_nl_look(vu_nl *l) {
     l->cap = (l->cap << 3) >> nw;
     return nw;
 }
+#endif
 static inline unsigned vu_nl_settle(vu_nl *l, unsigned w) {
     return w == 3 && l->len >= VU_NL_MIN ? VU_NL_OUT(l, vu_nl_look(&vu_lc_)) : w;
 }
@@ -3437,7 +3521,9 @@ static inline uint64_t vu_key_n32(int32_t x) { return (uint32_t)x ^ 0x80000000u;
 VU_SORT_FN(vu_sort_n8, int8_t, VU_LT_NUM, vu_key_n8, 1)
 VU_SORT_FN(vu_sort_n16, int16_t, VU_LT_NUM, vu_key_n16, 2)
 VU_SORT_FN(vu_sort_n32, int32_t, VU_LT_NUM, vu_key_n32, 4)
-static void vu_nsort(vu_nl *l, unsigned w, bool rev) {
+VU_ONCE void vu_nsort(vu_nl *l, unsigned w, bool rev);
+#ifndef VU_PART
+VU_ONCE void vu_nsort(vu_nl *l, unsigned w, bool rev) {
     switch (w) {
     case 0: vu_sort_n8((int8_t *)l->p, l->len, rev); break;
     case 1: vu_sort_n16((int16_t *)l->p, l->len, rev); break;
@@ -3445,6 +3531,7 @@ static void vu_nsort(vu_nl *l, unsigned w, bool rev) {
     default: vu_sort_i64((int64_t *)l->p, l->len, rev); break;
     }
 }
+#endif
 /* A key and the index of its element (sorting strings and sort(key:)). */
 typedef struct { uint64_t k; int64_t i; } vu_kix;
 static inline uint64_t vu_kix_key(vu_kix x) { return x.k; }
@@ -3754,7 +3841,9 @@ VU_FTL(vu_thr, vu_th)
 #define vu_t_hi (vu_th_p()->hi)
 #define vu_t_alt (vu_th_p()->alt)
 #define vu_t_guarded (vu_th_p()->guarded)
-__attribute__((cold, noinline)) static void vu_thread_guard_slow(void) {
+__attribute__((cold, noinline)) VU_ONCE void vu_thread_guard_slow(void);
+#ifndef VU_PART
+__attribute__((cold, noinline)) VU_ONCE void vu_thread_guard_slow(void) {
     vu_t_guarded = true;
 #ifndef VU_WASI
     pthread_attr_t at;
@@ -3780,6 +3869,7 @@ __attribute__((cold, noinline)) static void vu_thread_guard_slow(void) {
     sigaltstack(&ss, NULL);
 #endif
 }
+#endif
 /* Each type of tree node has a free list per thread. Nodes built on one thread and freed on another
    (par loops) would pile up on the freeing thread's list while the building thread carves new ones,
    so at the start of every par loop each thread hands its free lists to a shared pool, and a thread
@@ -4712,7 +4802,9 @@ static inline vu_fj_task *vu_fj_slot(void) {
 }
 /* 0: run the second call in order; 1: queued; 3: queued, and this call started the session (vu_fj_join
    ends it) */
-static __attribute__((noinline)) int vu_fj_begin(vu_fj_site *s, vu_fj_task *t, void (*fn)(void *)) {
+VU_ONCE __attribute__((noinline)) int vu_fj_begin(vu_fj_site *s, vu_fj_task *t, void (*fn)(void *));
+#ifndef VU_PART
+VU_ONCE __attribute__((noinline)) int vu_fj_begin(vu_fj_site *s, vu_fj_task *t, void (*fn)(void *)) {
     if (vu_fj_in) return vu_fj_depth < VU_FJ_DEPTH ? vu_fj_push(t, fn) : 0;
     if (vu_par_inside || vu_ap_jmp != NULL || !__atomic_load_n(&s->on, __ATOMIC_RELAXED)) return 0;
 #ifndef __wasi__
@@ -4740,8 +4832,11 @@ static __attribute__((noinline)) int vu_fj_begin(vu_fj_site *s, vu_fj_task *t, v
     vu_par_submit(&vu_fj_job);
     return 3;
 }
+#endif
 /* (the record stays this thread's until the end: a call it helps with meanwhile queues above it) */
-static __attribute__((noinline)) void vu_fj_join(vu_fj_task *t, int m, vu_fj_site *s) {
+VU_ONCE __attribute__((noinline)) void vu_fj_join(vu_fj_task *t, int m, vu_fj_site *s);
+#ifndef VU_PART
+VU_ONCE __attribute__((noinline)) void vu_fj_join(vu_fj_task *t, int m, vu_fj_site *s) {
     bool mine = false;
     pthread_mutex_lock(&vu_fj_mu);
     if (__atomic_load_n(&t->st, __ATOMIC_RELAXED) == 0) { vu_fj_take(t); mine = true; }
@@ -4769,6 +4864,7 @@ static __attribute__((noinline)) void vu_fj_join(vu_fj_task *t, int m, vu_fj_sit
         if (dt < (uint64_t)VU_FJ_ON && !vu_fj_tm0) __atomic_store_n(&s->on, 0, __ATOMIC_RELAXED);
     }
 }
+#endif
 static void vu_fj_timed(vu_fj_site *s, uint64_t t0) {
     if (vu_ap_now() - t0 >= (uint64_t)VU_FJ_ON) __atomic_store_n(&s->on, 1, __ATOMIC_RELAXED);
     if (vu_fj_tm0 == t0) vu_fj_tm0 = 0;
@@ -5118,7 +5214,9 @@ static void vu_seed_init(void) {
 #define VU_SIPROUND do { v0 += v1; v1 = VU_ROTL(v1, 13); v1 ^= v0; v0 = VU_ROTL(v0, 32); v2 += v3; \
     v3 = VU_ROTL(v3, 16); v3 ^= v2; v0 += v3; v3 = VU_ROTL(v3, 21); v3 ^= v0; v2 += v1; v1 = VU_ROTL(v1, 17); \
     v1 ^= v2; v2 = VU_ROTL(v2, 32); } while (0)
-static uint64_t vu_siphash(const uint8_t *in, size_t len) {
+VU_ONCE uint64_t vu_siphash(const uint8_t *in, size_t len);
+#ifndef VU_PART
+VU_ONCE uint64_t vu_siphash(const uint8_t *in, size_t len) {
     static const uint8_t empty[1];
     if (!in) in = empty;
     uint64_t v0 = 0x736f6d6570736575ULL ^ vu_sip_k0, v1 = 0x646f72616e646f6dULL ^ vu_sip_k1;
@@ -5139,6 +5237,7 @@ static uint64_t vu_siphash(const uint8_t *in, size_t len) {
     v2 ^= 0xff; VU_SIPROUND; VU_SIPROUND; VU_SIPROUND;
     return v0 ^ v1 ^ v2 ^ v3;
 }
+#endif
 /* Int keys: a keyed multiply-and-fold (wyhash's mum, twice), as Go's maps hash integers: a tenth
    of SipHash's cost, still keyed by the per-run random key. */
 #ifdef __SIZEOF_INT128__
@@ -5393,7 +5492,9 @@ static void vu_eprint(const uint8_t *p, int64_t n) {
     putc_unlocked('\n', stderr);
     funlockfile(stderr);
 }
-static vu_str vu_errf(const char *fmt, ...) {
+VU_ONCE vu_str vu_errf(const char *fmt, ...);
+#ifndef VU_PART
+VU_ONCE vu_str vu_errf(const char *fmt, ...) {
     char buf[1200];
     va_list ap;
     va_start(ap, fmt);
@@ -5403,6 +5504,7 @@ static vu_str vu_errf(const char *fmt, ...) {
     if (n > 0) vu_str_cat_bytes(&r, (const uint8_t *)buf, n < (int)sizeof buf ? n : (int)sizeof buf - 1);
     return r;
 }
+#endif
 /* float(s) and int(s): the whole string must be a number written the plain way (no spaces, no hex,
    no "inf"/"nan"). Conversion is exact (strtod rounds correctly). */
 static bool vu_parse_int(const vu_str *s, int64_t *out, vu_str *err) {

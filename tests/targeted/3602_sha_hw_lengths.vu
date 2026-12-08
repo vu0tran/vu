@@ -1,0 +1,16 @@
+# attack: sha256 on every length 0..300 (partial blocks, split adds, UTF-8) with the ARMv8 rounds, chained, plus HMAC and PBKDF2 (expected from Python's hashlib)
+# expect: output f06de1dde3e2e88ed865290b 11b67fd41a7b176d 0e0fceb52069aea6
+fn main():
+  var acc = ""
+  var s = ""
+  var n = 0
+  while n < 300:
+    let d = sha256(s).hex()
+    acc = sha256(acc + d).hex()
+    s = s + "{n % 10}"
+    if n % 7 == 3:
+      s = s + "é"
+    n += 1
+  let h = hmac_sha256(s, acc).hex()
+  let p = pbkdf2_sha256(acc, s, 50).hex()
+  print("{acc[0..24]} {h[0..16]} {p[0..16]}")

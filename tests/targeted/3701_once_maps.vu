@@ -1,0 +1,52 @@
+# attack: Str-keyed maps' drop, set and rehash, Int-keyed maps' dropall and freemap, compiled once in part 0 of a split build: maps that grow past several rehashes, maps of lists and of maps, maps in structs, maps replaced and dropped deep inside lists
+# expect: output 20000 6 19900 3 85 4950 4950 12 5050
+type Index:
+  by_name: {Str: [Str]}
+  counts: {Int: Int}
+
+fn fill(n: Int) -> {Str: Int}:
+  var m: {Str: Int} = {}
+  for i in 0..n: m["key{i}"] = i
+  return m
+
+fn index(n: Int) -> Index:
+  var ix = Index({}, {})
+  for i in 0..n:
+    let k = "g{i % 6}"
+    if not (k in ix.by_name): ix.by_name[k] = []
+    ix.by_name[k].push("v{i}")
+    ix.counts[i % 3] = ix.counts.get(i % 3, 0) + 1
+  return ix
+
+fn main():
+  var m = fill(20000)
+  var hits = 0
+  for i in 0..20000:
+    if m.get("key{i}", -1) == i: hits += 1
+  let ix = index(200)
+  var names = 0
+  for k, v in ix.by_name: names += v.len
+  var s = 0
+  for i in 0..200: s += i
+  var nest: {Str: {Str: Str}} = {}
+  for i in 0..85:
+    var inner: {Str: Str} = {}
+    for j in 0..i % 5: inner["{j}"] = "x"
+    nest["n{i}"] = inner
+  var lm: [{Int: Str}] = []
+  for i in 0..100:
+    var im: {Int: Str} = {}
+    for j in 0..i: im[j] = "{j}"
+    lm.push(im)
+  var tot = 0
+  for x in lm: tot += x.len
+  m = fill(100)
+  var sm = 0
+  for k, v in m: sm += v
+  var t2: {Str: Bool} = {}
+  for i in 0..12: t2["b{i}"] = i % 2 == 0
+  var ss: {Str: Str} = {}
+  for i in 0..101: ss["{i}"] = "{i}"
+  var sv = 0
+  for k, v in ss: sv += int(v) else 0
+  print("{hits} {ix.by_name.len} {s} {ix.counts.len} {nest.len} {tot / 1} {sm} {t2.len} {sv}")

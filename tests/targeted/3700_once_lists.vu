@@ -1,0 +1,43 @@
+# attack: split builds compile the lists' grow, reserve, freeitems and owned-element drops once, in part 0 (VU_ONCE): lists of structs with list fields, lists of lists of Str, reserve then push, a list replaced while full
+# expect: output 698396 41745 299995
+type Item:
+  name: Str
+  tags: [Str]
+  n: Int
+
+fn make(i: Int) -> Item:
+  var tags: [Str] = []
+  for j in 0..i % 4: tags.push("t{j}")
+  return Item("item{i}", tags, i)
+
+fn build(n: Int) -> [Item]:
+  var out: [Item] = []
+  out.reserve(3)
+  for i in 0..n: out.push(make(i))
+  return out
+
+fn nested(n: Int) -> [[Str]]:
+  var rows: [[Str]] = []
+  for i in 0..n:
+    var row: [Str] = []
+    row.reserve(i % 5)
+    for j in 0..i % 7: row.push("{i}.{j}")
+    rows.push(row)
+  return rows
+
+fn main():
+  var total = 0
+  var chars = 0
+  for round in 0..30:
+    let items = build(200 + round)
+    for it in items:
+      total += it.n + it.tags.len
+      chars += it.name.len
+    var rows = nested(150 + round)
+    rows = nested(10)
+    for r in rows: total += r.len
+  var big: [Int] = []
+  for i in 0..100000: big.push(i % 7)
+  var s = 0
+  for x in big: s += x
+  print("{total} {chars} {s}")

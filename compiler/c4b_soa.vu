@@ -113,10 +113,20 @@ fn soa_mark(var s: Soa, p: Str):
   if p != "": s.bad[p] = true
 
 # Every candidate whose [P] text t mentions.
+# (the names in brackets found first, '[', name characters, ']': most types name none, and a program
+# can have dozens of candidates)
 fn soa_mentions(s: Soa, t: Str) -> [Str]:
   var out: [Str] = []
+  var hit: {Str: Bool} = {}
+  var i = find_byte(t, '[', 0)
+  while i >= 0:
+    var j = i + 1
+    while j < t.len and is_name_char(t[j]): j += 1
+    if j < t.len and t[j] == ']' and j > i + 1 and t[i + 1..j] in s.flds: hit[t[i + 1..j]] = true
+    i = find_byte(t, '[', j)
+  if hit.len == 0: return out
   for p in s.cands:
-    if find_sub(t, "[" + p + "]", 0) >= 0 or find_sub(t, "[" + p + "]?", 0) >= 0: out.push(p + "")
+    if p in hit: out.push(p + "")
   return out
 
 fn soa_is_field(s: Soa, p: Str, f: Str) -> Bool:
@@ -132,16 +142,19 @@ fn soa_fsize(t: Str) -> Int:
 
 # The rewritten program, or [] when no struct's lists are split. ety: the first pass's expression
 # types; json: the types it made JSON code for; targs: every generic instance's type arguments.
-fn soa_rewrite(items: [Node], own ety: {Int: Str}, json: [Str], targs: [Str], mode: Str) -> [Node]:
+# (when it rewrites, it takes items' nodes, leaving blanks: the caller doesn't read them again)
+fn soa_rewrite(var items: [Node], own ety: {Int: Str}, json: [Str], targs: [Str], mode: Str) -> [Node]:
   var s = soa_new()
   s.mode = mode + ""
   if not soa_analyze(&s, items, ety, json, targs): return []
   var out: [Node] = []
-  for it in items:
+  for k in 0..items.len:
+    var it = blank_node()
+    swap(&it, &items[k])
     if not soa_main_item(it):
-      out.push(copy_node(it))
+      out.push(it)
       continue
-    var c = soa_expr(&s, it, "")
+    var c = soa_expr_own(&s, it, "")
     soa_types(&s, &c)
     out.push(c)
   for p in copy_strs(s.cands):
@@ -165,6 +178,17 @@ fn soa_report(items: [Node], own ety: {Int: Str}, json: [Str], targs: [Str], pat
   return out
 
 # Whether the program has a plain struct at all (else the first pass needn't record types).
+# Each struct soa_analyze takes as a candidate (ety_put keeps the types that mention one).
+fn soa_cand_lists(items: [Node]) -> {Str: Bool}:
+  var out: {Str: Bool} = {}
+  for it in items:
+    if it.k != "type" or not soa_main_item(it) or it.names.len > 0 or it.kids.len == 0: continue
+    var ok = true
+    for f in it.kids:
+      if f.ty != "Int" and f.ty != "Float" and f.ty != "Bool" and f.ty != "Byte": ok = false
+    if ok: out[it.name] = true
+  return out
+
 fn soa_any(items: [Node]) -> Bool:
   for it in items:
     if it.k != "type" or not soa_main_item(it) or it.names.len > 0 or it.kids.len == 0: continue
@@ -201,6 +225,16 @@ fn soa_analyze(var s: Soa, items: [Node], own ety: {Int: Str}, json: [Str], targ
       if f == cp: cp = "soa_cold_"
     s.cpart[it.name] = cp
   if s.cands.len == 0: return false
+  # (a candidate is split only for a loop over a list the first pass typed exactly [P] (soa_loops,
+  # soa_touch): with no such list anywhere, every candidate is ruled out in the end)
+  var lists: {Str: Bool} = {}
+  for p in s.cands: lists["[" + p + "]"] = true
+  var any = false
+  for id, t in ety:
+    if t in lists:
+      any = true
+      break
+  if not any: return false
   s.ety = ety
   for it in items:
     if it.k == "fn" and it.names.len > 0: s.generic[it.name] = true
@@ -214,6 +248,8 @@ fn soa_analyze(var s: Soa, items: [Node], own ety: {Int: Str}, json: [Str], targ
       if t == p or find_sub(t, "[" + p + "]", 0) >= 0 or soa_word(t, p): soa_mark(&s, p)
   for t in json:
     for p in soa_mentions(s, t): soa_mark(&s, p)
+  # (once every candidate is ruled out, the answer is no: marks are never taken back)
+  if soa_all_bad(s): return false
   for it in items:
     if not soa_main_item(it):
       soa_foreign(&s, it)
@@ -222,13 +258,20 @@ fn soa_analyze(var s: Soa, items: [Node], own ety: {Int: Str}, json: [Str], targ
     elif it.k == "impl" or it.k == "interface" or it.k == "iface" or it.k == "extern" or it.k == "const": soa_bad_types(&s, it)
     elif it.k == "type" or it.k == "enum": soa_fields_ok(&s, it)
     if it.k == "fn":
+      if soa_all_bad(s): return false
       s.pvars = {}
       soa_pvars(&s, it)
       soa_check(&s, it, "", blank_node())
+  if soa_all_bad(s): return false
   soa_choose(&s, items)
   for p in s.cands:
     if not (p in s.bad): return true
   return false
+
+fn soa_all_bad(s: Soa) -> Bool:
+  for p in s.cands:
+    if not (p in s.bad): return false
+  return true
 
 fn soa_fresh_name(var taken: {Str: Bool}, base: Str) -> Str:
   var n = base + ""
@@ -353,13 +396,17 @@ fn soa_check(var s: Soa, n: Node, ctx: Str, up: Node):
     var w: [Str] = []
     soa_par_written(s, n.kids[n.kids.len - 1], &w)
     s.pw = w
+  # (the first kid's context worked out once; the others' is n.k)
   for i in 0..n.kids.len:
+    if i > 0:
+      soa_check(&s, n.kids[i], n.k, n)
+      continue
     var kc = n.k + ""
-    if n.k == "index" and i == 0: kc = "base"
-    if n.k == "field" and n.kids.len > 0 and n.kids[0].k == "index" and i == 0 and soa_is_field_of(s, n): kc = "field_ok"
-    if n.k == "assign" and i == 0 and n.op == "=" and n.kids[0].k == "index": kc = "store"
-    if n.k == "call" and i == 0: kc = "callee"
-    if n.k == "each" and i == 0: kc = "iter"
+    if n.k == "index": kc = "base"
+    if n.k == "field" and n.kids.len > 0 and n.kids[0].k == "index" and soa_is_field_of(s, n): kc = "field_ok"
+    if n.k == "assign" and n.op == "=" and n.kids[0].k == "index": kc = "store"
+    if n.k == "call": kc = "callee"
+    if n.k == "each": kc = "iter"
     soa_check(&s, n.kids[i], kc, n)
   if n.k == "range" and n.is_par:
     s.par -= 1
@@ -513,7 +560,11 @@ fn soa_loops(var s: Soa, n: Node, depth: Int):
       var br = ""
       if soa_branchy(n.kids[n.kids.len - 1]) >= 2: br = "|b"
       if n.k == "range" and n.is_par: br = "|p"
+      # (the candidates the loop touched, from s.touch's keys "P|f", in s.cands' order)
+      var tp: {Str: Bool} = {}
+      for key, _ in s.touch: tp[key[0..find_byte(key, '|', 0)]] = true
       for p in copy_strs(s.cands):
+        if not (p in tp): continue
         var used: [Str] = []
         for f in copy_strs(s.flds[p]):
           if (p + "|" + f) in s.touch: used.push(f + "")
@@ -574,8 +625,9 @@ fn soa_type_text(s: Soa, t: Str) -> Str:
   return out
 
 fn soa_types(var s: Soa, var n: Node):
-  n.ty = soa_type_text(s, n.ty)
-  n.ret = soa_type_text(s, n.ret)
+  # (a type with no list in it is left as it is)
+  if find_byte(n.ty, '[', 0) >= 0: n.ty = soa_type_text(s, n.ty)
+  if find_byte(n.ret, '[', 0) >= 0: n.ret = soa_type_text(s, n.ret)
   for i in 0..n.kids.len: soa_types(&s, &n.kids[i])
 
 # type P_soa: x: [Float] = [] ... soa_cold: [P_cold] = []
@@ -698,14 +750,19 @@ fn soa_temp(var s: Soa, prefix: Str, value: Node, line: Int) -> Node:
   return lt
 
 # Rewrites the statements of a block (one may become several).
+# (each statement is moved out of the block and rewritten in place: copying each subtree at every
+# level made the rewrite quadratic in the depth, 13% of building vtsc)
 fn soa_block(var s: Soa, var b: Node):
   var out: [Node] = []
   var kids: [Node] = []
   swap(&kids, &b.kids)
-  for st in kids: soa_stmt(&s, st, &out)
+  for k in 0..kids.len:
+    var st = blank_node()
+    swap(&st, &kids[k])
+    soa_stmt(&s, st, &out)
   b.kids = out
 
-fn soa_stmt(var s: Soa, st: Node, var out: [Node]):
+fn soa_stmt(var s: Soa, own st: Node, var out: [Node]):
   let ln = st.line
   # a parallel map: kept when the rewrite leaves its loop as written alone, else that loop rewritten
   if st.k == "if" and st.op == "parmap":
@@ -826,14 +883,14 @@ fn soa_stmt(var s: Soa, st: Node, var out: [Node]):
       let ivn = soa_name(&s, iv, ln)
       lt.kids.push(soa_gather(&s, p, base, ivn, ln, true))
       body.kids.push(lt)
-    let inner = soa_expr(&s, st.kids[1], "")
-    for k in inner.kids: body.kids.push(copy_node(k))
+    var inner = soa_expr(&s, st.kids[1], "")
+    move_nodes(&inner.kids, &body.kids)
     if en in s.subp:
       s.subp.remove(en)
     r.kids.push(body)
     out.push(r)
     return
-  out.push(soa_expr(&s, st, ""))
+  out.push(soa_expr_own(&s, st, ""))
 
 # Whether name x appears in n only as x.f, f one of P's fields (not inside a closure, never declared
 # again).
@@ -849,7 +906,11 @@ fn soa_only_fields(s: Soa, n: Node, x: Str, p: Str, in_lambda: Bool) -> Bool:
 
 # Any node, statements included (blocks inside are rewritten as blocks).
 fn soa_expr(var s: Soa, n0: Node, ctx: Str) -> Node:
-  var n = copy_node(n0)
+  return soa_expr_own(&s, copy_node(n0), ctx)
+
+# soa_expr on a node it may change in place
+fn soa_expr_own(var s: Soa, own n0: Node, ctx: Str) -> Node:
+  var n = n0
   if n.k == "block":
     soa_block(&s, &n)
     return n
@@ -895,8 +956,9 @@ fn soa_expr(var s: Soa, n0: Node, ctx: Str) -> Node:
         n.kids[0] = soa_call(&s, sn, [], n.line)
         return n
   for i in 0..n.kids.len:
-    let k = copy_node(n.kids[i])
-    n.kids[i] = soa_expr(&s, k, "")
+    var k = blank_node()
+    swap(&k, &n.kids[i])
+    n.kids[i] = soa_expr_own(&s, k, "")
   return n
 
 # Whether a and b are the same code (ids aside).

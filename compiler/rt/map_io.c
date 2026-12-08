@@ -835,7 +835,9 @@ static inline bool vu_mremove_@@M@@(@@M@@ *m, const @@KC@@ *k) {
     m->live--;
     return true;
 }
-static void vu_dropall_@@M@@(@@M@@ *p) {
+VU_ONCE void vu_dropall_@@M@@(@@M@@ *p);
+#ifndef VU_PART
+VU_ONCE void vu_dropall_@@M@@(@@M@@ *p) {
     if (p->dmode & 1)   /* (dense: each live key's value is in the bucket whose bit is set) */
         for (int64_t b = 0, e = p->dmode == 3 ? p->nents : p->nidx; b < e; b++) {
             @@VC@@ *vp = vu_mdhas_@@M@@(p, (uint64_t)b) ? &vu_mvals_@@M@@(p)[b] : NULL;
@@ -853,7 +855,11 @@ static void vu_dropall_@@M@@(@@M@@ *p) {
     }
     vu_lfree(p->ord, (size_t)p->cap * sizeof(uint32_t));
 }
-static void vu_freemap_@@M@@(void *v, int64_t n) { (void)n; vu_dropall_@@M@@((@@M@@ *)v); free(v); }
+#endif
+VU_ONCE void vu_freemap_@@M@@(void *v, int64_t n);
+#ifndef VU_PART
+VU_ONCE void vu_freemap_@@M@@(void *v, int64_t n) { (void)n; vu_dropall_@@M@@((@@M@@ *)v); free(v); }
+#endif
 static void drop_@@M@@(@@M@@ *p) {
     if (!p->ents) return;
     if (__builtin_expect(vu_drop_depth < VU_MAX_DROP_DEPTH, 1)) { vu_drop_depth++; vu_dropall_@@M@@(p); vu_drop_depth--; }

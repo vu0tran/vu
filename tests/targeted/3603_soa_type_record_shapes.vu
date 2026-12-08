@@ -1,0 +1,61 @@
+# attack: struct lists in the shapes the SoA pass's type record now drops or keeps (a map of [P], [[P]], a struct field, [P]?, a closure over P, a second struct PP whose name extends P's)
+# expect: output 570 8740 1440 1063 63 9 9 -1 8.75
+type P:
+  x: Float
+  n: Int
+
+type PP:
+  a: Int
+  b: Int
+
+type Box:
+  ps: [P]
+  tag: Str
+
+fn sum_n(ps: [P]) -> Int:
+  var t = 0
+  for i in 0..ps.len:
+    t += ps[i].n
+  return t
+
+fn sum_pp(qs: [PP]) -> Int:
+  var t = 0
+  for q in qs:
+    t += q.a * q.b
+  return t
+
+fn first(ps: [P]?) -> Int:
+  if l = ps:
+    return l[0].n if l.len > 0 else -2
+  return -1
+
+fn main():
+  var ps: [P] = []
+  var qs: [PP] = []
+  for i in 0..20:
+    ps.push(P(float(i) * 0.25, i * 3))
+    qs.push(PP(i, 20 - i))
+  for i in 0..ps.len:
+    ps[i].x += float(qs[i].a)
+    qs[i].b += ps[i].n
+  var groups: {Int: [P]} = {}
+  for p in ps:
+    let k = p.n % 4
+    if not (k in groups): groups[k] = []
+    groups[k].push(p)
+  var a5 = ps[0..5]
+  var b4 = ps[5..9]
+  var nest: [[P]] = [a5, b4]
+  nest[1][0].n = 1000
+  var b2 = ps[10..12]
+  let bx = Box(b2, "b")
+  let f = fn(p: P) -> Bool => p.n > 30
+  var c = 0
+  for p in ps:
+    if f(p): c += 1
+  var o1 = ps[3..4]
+  let o: [P]? = o1
+  var gs = 0
+  for k in 0..4:
+    gs += sum_n(groups[k]) * (k + 1)
+  print("{sum_n(ps)} {sum_pp(qs)} {gs} {sum_n(nest[1])} {sum_n(bx.ps)} {c} {first(o)} {first(nil)} {ps[7].x:.2}")

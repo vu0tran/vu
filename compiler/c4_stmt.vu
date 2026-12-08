@@ -6792,7 +6792,9 @@ fn each_as_range(var g: G, n: Node) -> Bool:
   if n.name2 != "" and n.name != "_": cv = n.name + ""
   if names_node(n.kids[1], ln) or (cv.startswith("$") and names_node(n.kids[1], cv)): return false
   # (the list's type as the first pass saw it: the struct-of-arrays rewrite reads it, c4b_soa.vu)
-  if g.ety_on: g.ety[n.kids[0].id] = g.vars[v].ty + ""
+  if g.ety_on:
+    let vt = g.vars[v].ty + ""
+    ety_put(&g, n.kids[0], vt)
   var r = synth_node(&g, "range", n.line)
   r.name = cv
   var zero = synth_node(&g, "int", n.line)

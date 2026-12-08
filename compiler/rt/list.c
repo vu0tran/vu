@@ -41,13 +41,16 @@ static @@L@@ vu_sub_@@M@@(const @@L@@ *l, int64_t a, int64_t b, int line) {
    test marked unlikely, it measured 7% slower in nsieve and 8-13% in bench/mem recs, which makes
    many short lists; fasta is 17% better with it out of line, but still 21% better than before the
    push was inlined) */
-static void vu_grow_@@M@@(@@L@@ *l) {
+VU_ONCE void vu_grow_@@M@@(@@L@@ *l);
+#ifndef VU_PART
+VU_ONCE void vu_grow_@@M@@(@@L@@ *l) {
     if (l->cap > (int64_t)(PTRDIFF_MAX / sizeof(@@E@@) / 2)) vu_oom();
     int64_t c = l->cap ? l->cap * 2 : VU_CAP0(sizeof(@@E@@));
     @@E@@ *d = (@@E@@ *)vu_lgrow(l->data, (size_t)l->cap * sizeof(@@E@@), (size_t)c * sizeof(@@E@@), (size_t)l->len * sizeof(@@E@@));
     l->data = d;
     l->cap = c;
 }
+#endif
 /* A list literal's buffer (the list is empty): the capacity pushes would have reached, so the same
    sizes come from the free lists, but in one allocation. */
 static inline void vu_litres_@@M@@(@@L@@ *l, int64_t n) {
@@ -56,7 +59,9 @@ static inline void vu_litres_@@M@@(@@L@@ *l, int64_t n) {
     l->data = (@@E@@ *)vu_lalloc_in((size_t)c * sizeof(@@E@@));
     l->cap = c;
 }
-static void vu_reserve_@@M@@(@@L@@ *l, int64_t n, int line) {
+VU_ONCE void vu_reserve_@@M@@(@@L@@ *l, int64_t n, int line);
+#ifndef VU_PART
+VU_ONCE void vu_reserve_@@M@@(@@L@@ *l, int64_t n, int line) {
     if (n < 0) vu_fail(line, "reserve(%lld): the count can't be negative", (long long)n);
     if (n <= l->cap - l->len) return;
     if (n > (int64_t)(PTRDIFF_MAX / sizeof(@@E@@)) - l->len) vu_oom();
@@ -65,6 +70,7 @@ static void vu_reserve_@@M@@(@@L@@ *l, int64_t n, int line) {
     l->data = d;
     l->cap = c;
 }
+#endif
 static inline @@E@@ vu_pop_@@M@@(@@L@@ *l, int line) {
     if (__builtin_expect(l->len == 0, 0)) vu_fail(line, "pop() from an empty list");
     return l->data[--l->len];

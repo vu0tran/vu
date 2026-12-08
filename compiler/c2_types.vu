@@ -329,6 +329,7 @@ type G:
   fn_now: Str = ""          # the function being generated (gen_fn_node)
   ety_on: Bool = false      # record every expression's type in ety (for the struct-of-arrays rewrite)
   ety: {Int: Str} = {}
+  ety_cands: {Str: Bool} = {}   # the structs the rewrite could split (ety_put keeps only what it reads)
   split_views: {Int: Bool} = {}
   stack_lets: {Int: Bool} = {}  # let/var node id -> its list lives on the stack (stack_list_ok)
   stack_vars: {Int: Bool} = {}

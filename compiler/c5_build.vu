@@ -54,6 +54,24 @@ fn gen_extern(var g: G, items: [Node], name: Str):
     lines.push("    return r;")
   g.bodies.push(join(lines, "\n"))
 
+# A runtime function a split build compiles once, in part 0 (VU_ONCE in compiler/rt/runtime.c): one the C
+# compiler (almost) never inlines, so every part that called it compiled its own copy. (In one file it is
+# static, as before.) sig is its declaration without the storage class, body its statements.
+fn once_fn(sig: Str, body: Str) -> Str:
+  return "VU_ONCE " + sig + ";\n#ifndef VU_PART\nVU_ONCE " + sig + " {{ " + body + " }}\n#endif"
+
+fn static_fn(sig: Str, body: Str) -> Str:
+  return "static " + sig + " {{ " + body + " }}"
+
+# Whether type t's drop is compiled once (once_fn): a list whose elements need dropping, or a map with
+# Str keys (rt/map_so.c and map_sc.c, whose drop is VU_ONCE). In the split builds of golint, clang
+# inlined such a list's drop at 30 of its 2,900 calls and such a map's at 36 of 635 (drop_L_Int, a
+# list of Ints, at two in three, and an Int-keyed map's at 421 of 489: those stay static).
+fn drop_once(g: G, t: Str) -> Bool:
+  let tk = tkind(g, t)
+  if tk == "map": return map_key(t) == "Str"
+  return tk == "list" and not is_copy(g, inner_of(t))
+
 # A type that holds itself through an optional box (type Tree: left, right: Tree?) is dropped by two
 # functions calling each other: drop_S_Tree drops its fields with drop_O_S_Tree, which drops the boxed
 # Tree with drop_S_Tree. clang doesn't inline along such a cycle (gcc does, a few levels deep), so the
@@ -969,6 +987,38 @@ fn wp_prepare(var g: G, items: [Node]):
     dyns.push(dy1)
   # (a function is worked out again only when a path list its calls read changed since it last was:
   # the same lists as walking every function each round, in the same rounds)
+  # (paths are interned (WpIn): a round works on ids, a call's paths under a callee's are made once
+  # (comp), and a list is pruned with a stamp per id against the paths it is under, so only the paths
+  # kept become text, sorted: wp_norm's lists, without making, sorting and pruning millions of strings)
+  var tab = WpIn({}, [], [])
+  let whole = wp_id(&tab, "")
+  var stids: [[[Int]]] = []
+  for fi in 0..fis.len:
+    var per: [[Int]] = []
+    for ps in sts[fi]:
+      var ids: [Int] = []
+      for q in ps: ids.push(wp_id(&tab, q))
+      per.push(ids)
+    stids.push(per)
+  var pstr: [Str] = []
+  var pidx: {Str: Int} = {}
+  var dpid: [[Int]] = []
+  var dcut: [[Int]] = []
+  for fi in 0..fis.len:
+    var a: [Int] = []
+    var b: [Int] = []
+    for d in dyns[fi]:
+      if not (d.p in pidx):
+        pidx[d.p] = pstr.len
+        pstr.push(d.p + "")
+      a.push(pidx[d.p])
+      b.push(wp_id(&tab, wp_cut(d.p, 6)) if d.cut else -1)
+    dpid.push(a)
+    dcut.push(b)
+  var comp: {Int: Int} = {}
+  var wpi: {Str: [Int]} = {}
+  var mk: [Int] = []
+  var cur = 0
   var stamp = 0
   var kst: {Str: Int} = {}
   var fst: [Int] = []
@@ -991,18 +1041,78 @@ fn wp_prepare(var g: G, items: [Node]):
       stamp += 1
       let it = items[fis[fi]]
       for nm, j in pms[fi]:
-        var ps = copy_strs(sts[fi][j])
-        for d in dyns[fi]:
-          if d.j != j or g.wp[d.k].len == 0: continue
-          if d.cut: ps.push(wp_cut(d.p, 6))
+        cur += 1
+        var mem: [Int] = []
+        for id in stids[fi][j]:
+          while mk.len <= id: mk.push(0)
+          if mk[id] != cur:
+            mk[id] = cur
+            mem.push(id)
+        for di in 0..dyns[fi].len:
+          let d = dyns[fi][di]
+          if d.j != j or not (d.k in wpi) or wpi[d.k].len == 0: continue
+          if d.cut:
+            let id = dcut[fi][di]
+            while mk.len <= id: mk.push(0)
+            if mk[id] != cur:
+              mk[id] = cur
+              mem.push(id)
+            continue
+          let pi = dpid[fi][di]
+          for w in wpi[d.k]:
+            var id = w
+            if pstr[pi] != "":
+              let key = (pi << 32) + w
+              if key in comp: id = comp[key]
+              else:
+                id = wp_id(&tab, wp_cut(pstr[pi] + tab.strs[w], 6))
+                comp[key] = id
+            while mk.len <= id: mk.push(0)
+            if mk[id] != cur:
+              mk[id] = cur
+              mem.push(id)
+        # (wp_norm: all of it when "" is there, else the paths under no other, past 256 all of it)
+        var now: [Str] = []
+        var nowi: [Int] = []
+        if mem.len > 0:
+          var all = mk.len > whole and mk[whole] == cur
+          if not all:
+            for id in mem:
+              var under = false
+              for u in tab.ups[id]:
+                if mk[u] == cur: under = true
+              if not under: now.push(tab.strs[id] + "")
+            if now.len > 256: all = true
+          if all:
+            now = [""]
+            nowi = [whole]
           else:
-            for w in g.wp[d.k]: ps.push(wp_cut(d.p + w, 6))
+            now.sort()
+            for q in now: nowi.push(tab.ids[q])
         let k = it.name + "#{j}"
-        let now = wp_norm(ps)
         if not same_strs(now, g.wp[k]):
           g.wp[k] = now
+          wpi[k] = nowi
           kst[k] = stamp
           changed = true
+
+# Write paths interned (wp_prepare): each path's id, its text, and the ids of the paths it is under
+# (its prefixes that end before a '.', "" aside)
+type WpIn:
+  ids: {Str: Int}
+  strs: [Str]
+  ups: [[Int]]
+
+fn wp_id(var t: WpIn, p: Str) -> Int:
+  if p in t.ids: return t.ids[p]
+  var ups: [Int] = []
+  for i in 1..p.len:
+    if p[i] == '.': ups.push(wp_id(&t, p[0..i]))
+  let id = t.strs.len
+  t.ids[p] = id
+  t.strs.push(p + "")
+  t.ups.push(ups)
+  return id
 
 # Functions of Bytes that only test them (fn is_letter(c: Byte) -> Bool: return c >= 'a' and ...): the
 # expression each returns, for the 16-byte scans (scan_test), which test it in place of the call.
@@ -2129,8 +2239,13 @@ fn fj_split(var items: [Node]):
 fn fj_split_b(var b: Node, name: Str, var nid: Int):
   if b.k == "lambda" or b.k == "fnstmt": return
   if b.k == "block":
+    # (each statement moved, not copied: a copy at every level was quadratic in the nesting)
     var out: [Node] = []
-    for st in b.kids:
+    var kids: [Node] = []
+    swap(&kids, &b.kids)
+    for si in 0..kids.len:
+      var st = blank_node()
+      swap(&st, &kids[si])
       var e = blank_node()
       if st.k == "return" and st.kids.len == 1: e = copy_node(st.kids[0])
       elif st.k == "let" and st.kids.len == 1: e = copy_node(st.kids[0])
@@ -2145,10 +2260,10 @@ fn fj_split_b(var b: Node, name: Str, var nid: Int):
         out.push(fj_split_let(an, ca, st.line, &nid))
         if mid.k != "": out.push(fj_split_let(ln, mid, st.line, &nid))
         out.push(fj_split_let(bn, cb, st.line, &nid))
-        var ns = copy_node(st)
+        var ns = st
         ns.kids = [e]
         out.push(ns)
-      else: out.push(copy_node(st))
+      else: out.push(st)
     b.kids = out
   for j in 0..b.kids.len: fj_split_b(&b.kids[j], name, &nid)
 
@@ -2718,7 +2833,9 @@ fn build(var g: G, items: [Node]) -> Str:
     elif not g.enums[n].copy: owned_enums.push(n)
   for n in owned: out.push("static void drop_S_" + n + "(T_" + n + " *p);")
   for n in owned_enums: out.push("static void drop_E_" + n + "(T_" + n + " *p);")
-  for t in g.types: out.push("static void drop_" + mg(g, t) + "(" + ct(g, t) + " *p);")
+  for t in g.types:
+    if drop_once(g, t): out.push("VU_ONCE void drop_" + mg(g, t) + "(" + ct(g, t) + " *p);")
+    else: out.push("static void drop_" + mg(g, t) + "(" + ct(g, t) + " *p);")
   for t in g.types:
     if tkind(g, t) == "fn":
       # a call through a function value of this type: the C function cast back to its real type
@@ -2882,7 +2999,7 @@ fn build(var g: G, items: [Node]) -> Str:
       let tx = ct(g, it)
       var inner = ""
       if not is_copy(g, it): inner = "drop_" + mg(g, it) + "(q); "
-      out.push("static void vu_freenode_" + m + "(void *v, int64_t n) {{ (void)n; " + tx + " *q = (" + tx + " *)v; " + inner + "vu_release_" + x + "(q); }}")
+      out.push(once_fn("void vu_freenode_" + m + "(void *v, int64_t n)", "(void)n; " + tx + " *q = (" + tx + " *)v; " + inner + "vu_release_" + x + "(q);"))
       out.push("static void drop_" + m + "(" + tx + " **p) {{ " + tx + " *q = *p; if (!q) return; VU_NEST({{ " + inner + "vu_release_" + x + "(q); }}, vu_freenode_" + m + ", q, 0); }}")
     else:
       let et = inner_of(t)
@@ -2903,8 +3020,11 @@ fn build(var g: G, items: [Node]) -> Str:
       if et == "Str": out.push("static void vu_dropitems_" + m + "(" + ec + " *d, int64_t n) {{ vu_sdrop_n(d, n); }}")
       else: out.push("static void vu_dropitems_" + m + "(" + ec + " *d, int64_t n) {{ for (int64_t i = 0; i < n; i++) " + drop_code(g, et, "d[i]") + " }}")
       out.push(put)
-      out.push("static void vu_freeitems_" + m + "(void *v, int64_t n) {{ vu_dropitems_" + m + "((" + ec + " *)v, n); free(v); }}")
-      out.push("static void drop_" + m + "(" + ct(g, t) + " *p) {{ if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfree_in(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len); }}")
+      out.push(once_fn("void vu_freeitems_" + m + "(void *v, int64_t n)", "vu_dropitems_" + m + "((" + ec + " *)v, n); free(v);"))
+      let dsig = "void drop_" + m + "(" + ct(g, t) + " *p)"
+      let dbody = "if (!p->data) return; VU_NEST({{ vu_dropitems_" + m + "(p->data, p->len); vu_lfree_in(p->data, (size_t)p->cap * sizeof(" + ec + ")); }}, vu_freeitems_" + m + ", p->data, p->len);"
+      if drop_once(g, t): out.push(once_fn(dsig, dbody))
+      else: out.push(static_fn(dsig, dbody))
   for en in g.err_enums: out.push(etext(g, en))
   for jc in json_code(&g): out.push(jc)
   for ec in eq_code(&g): out.push(ec)
@@ -3713,6 +3833,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   g.rep_on = check_report == "on"
   g.index_on = check_report == "index"
   g.ety_on = (soa and soa_any(items)) or check_report == "on"
+  if g.ety_on: g.ety_cands = soa_cand_lists(items)
   g.par_omp = par_omp
   g.pm_off = pm_off
   g.nl_on = nl_on and not lean
@@ -3731,10 +3852,10 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
     var ety: {Int: Str} = {}
     swap(&ety, &g.ety)
     var targs = inst_args(g)
-    let mono = soa_mono(g, items, &targs)
+    var mono = soa_mono(g, items, &targs)
     var items2: [Node] = []
-    if mono.len > 0: items2 = soa_rewrite(mono, ety, copy_strs(g.jtypes), targs, soa_mode)
-    else: items2 = soa_rewrite(items, ety, copy_strs(g.jtypes), targs, soa_mode)
+    if mono.len > 0: items2 = soa_rewrite(&mono, ety, copy_strs(g.jtypes), targs, soa_mode)
+    else: items2 = soa_rewrite(&items, ety, copy_strs(g.jtypes), targs, soa_mode)
     if items2.len > 0:
       var files2: [Ctx] = []
       for f in g.files: files2.push(Ctx(f.path + "", copy_strs(f.lines), f.json))
@@ -5292,7 +5413,8 @@ fn sp_end(t: Str, i: Int) -> Int:
   return j
 
 # The program's functions t names, as indexes into idx, each once (mark holds stamp for those seen).
-fn sp_refs(t: Str, idx: {Str: Int}, var mark: [Int], stamp: Int) -> [Int]:
+# calls gets the calls among them (the name, then '('): its offset in t and its index, in pairs.
+fn sp_refs(t: Str, idx: {Str: Int}, var mark: [Int], stamp: Int, var calls: [Int]) -> [Int]:
   var out: [Int] = []
   var i = sp_next(t, 0)
   while i < t.len:
@@ -5303,21 +5425,27 @@ fn sp_refs(t: Str, idx: {Str: Int}, var mark: [Int], stamp: Int) -> [Int]:
       if mark[k] != stamp:
         mark[k] = stamp
         out.push(k)
+      if j < t.len and t[j] == '(':
+        calls.push(i)
+        calls.push(k)
     i = sp_next(t, j)
   return out
 
-# t with each call of a function in ren (its name, then '(') calling vu_cp_NAME instead.
-fn sp_rename(t: Str, ren: {Str: Int}) -> Str:
+# t[from..t.len] with each call in calls (sp_refs's pairs for t) of a function whose ren is true
+# calling vu_cp_NAME instead (a function's text ends outside any string or comment, so what sp_refs
+# found scanning it alone is what scanning the whole part would find).
+fn sp_renamed(t: Str, from: Int, calls: [Int], ren: [Bool]) -> Str:
   var out = ""
-  var from = 0
-  var i = sp_next(t, 0)
-  while i < t.len:
-    let j = sp_end(t, i)
-    if j < t.len and t[j] == '(' and t[i..j] in ren:
-      out += t[from..i] + "vu_cp_"
-      from = i
-    i = sp_next(t, j)
-  return out + t[from..t.len]
+  var at = from
+  var q = 0
+  while q < calls.len:
+    let i = calls[q]
+    if i >= from and ren[calls[q + 1]]:
+      out += t[at..i] + "vu_cp_"
+      at = i
+    q += 2
+  if at == from: return t[from..t.len]
+  return out + t[at..t.len]
 
 # A function's C that can be copied into other parts: small, with no static variable but constant
 # tables (a loop's "failed once" flag must stay one), not an extern function's (the glue is in part 0
@@ -5373,13 +5501,17 @@ fn split_link(head: Str, glue: Str, parts: [[Str]], copy_lines: Int, ai_lines: I
   var mark = [0] * nc
   var stamp = 1
   var href = [false] * nc
-  for r in sp_refs(hrest, idx, &mark, stamp): href[r] = true
+  var hcalls: [Int] = []
+  for r in sp_refs(hrest, idx, &mark, stamp, &hcalls): href[r] = true
   var refs: [[Int]] = []
+  var calls: [[Int]] = []
   var small = [false] * nc
   var shared = [false] * nc
   for c in 0..nc:
     stamp += 1
-    refs.push(sp_refs(texts[c], idx, &mark, stamp))
+    var cc: [Int] = []
+    refs.push(sp_refs(texts[c], idx, &mark, stamp, &cc))
+    calls.push(cc)
     # (a function sp_next doesn't stop at keeps its declaration in the header, proto[c] "": it stays
     # as it was)
     small[c] = proto[c] != "" and sp_copyable(texts[c], copy_lines)
@@ -5418,6 +5550,7 @@ fn split_link(head: Str, glue: Str, parts: [[Str]], copy_lines: Int, ai_lines: I
     if li + 1 < hl.len: nh += "\n"
   out.push(nh)
   var seen = [0] * nc
+  var ren = [false] * nc
   var c0 = 0
   for p in 0..parts.len:
     stamp += 1
@@ -5449,20 +5582,19 @@ fn split_link(head: Str, glue: Str, parts: [[Str]], copy_lines: Int, ai_lines: I
       if proto[r] == "" or href[r]: continue
       if shared[r]: pre += proto[r] + "\n"
       else: pre += "static " + proto[r][6..proto[r].len] + "\n"
-    var ren: {Str: Int} = {}
     var body = ""
+    for r in need: ren[r] = true
     for r in need:
       let nm = sp_name(proto[r])
-      ren[nm] = 1
       let pr = proto[r][6..proto[r].len]
       let at = pr.find(nm + "(", 0)
       pre += "static inline " + pr[0..at] + "vu_cp_" + pr[at..pr.len] + "\n"
-      if tiny[r]: body += "\n/* vu-part */\nstatic inline __attribute__((always_inline)) " + texts[r][6..texts[r].len] + "\n"
-      else: body += "\n/* vu-part */\nstatic inline " + texts[r][6..texts[r].len] + "\n"
+      if tiny[r]: body += "\n/* vu-part */\nstatic inline __attribute__((always_inline)) " + sp_renamed(texts[r], 6, calls[r], ren) + "\n"
+      else: body += "\n/* vu-part */\nstatic inline " + sp_renamed(texts[r], 6, calls[r], ren) + "\n"
     for c in c0..c1:
-      if shared[c]: body += "\n/* vu-part */\n" + texts[c] + "\n"
-      else: body += "\n/* vu-part */\nstatic " + texts[c][6..texts[c].len] + "\n"
-    if need.len > 0: body = sp_rename(body, ren)
+      if shared[c]: body += "\n/* vu-part */\n" + sp_renamed(texts[c], 0, calls[c], ren) + "\n"
+      else: body += "\n/* vu-part */\nstatic " + sp_renamed(texts[c], 6, calls[c], ren) + "\n"
+    for r in need: ren[r] = false
     out.push(pre + body)
     c0 = c1
   return out

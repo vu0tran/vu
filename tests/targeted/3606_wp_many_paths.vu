@@ -1,0 +1,349 @@
+# attack: a function writing 257+ distinct field paths of its var parameter (the write-path sets give up past 256 and count it as writing all of it), called from another writing one more
+# expect: output 146175 1138 -718
+type In:
+  f0: Int
+  f1: Int
+  f2: Int
+  f3: Int
+  f4: Int
+  f5: Int
+  f6: Int
+  f7: Int
+  f8: Int
+  f9: Int
+
+type Out:
+  g0: In
+  g1: In
+  g2: In
+  g3: In
+  g4: In
+  g5: In
+  g6: In
+  g7: In
+  g8: In
+  g9: In
+  g10: In
+  g11: In
+  g12: In
+  g13: In
+  g14: In
+  g15: In
+  g16: In
+  g17: In
+  g18: In
+  g19: In
+  g20: In
+  g21: In
+  g22: In
+  g23: In
+  g24: In
+  g25: In
+  g26: In
+  g27: In
+  g28: In
+  g29: In
+
+fn mk(a: Int) -> In:
+  return In(a + 0, a + 1, a + 2, a + 3, a + 4, a + 5, a + 6, a + 7, a + 8, a + 9)
+
+fn touch_all(var o: Out, n: Int):
+  o.g0.f0 += n * 1
+  o.g0.f1 += n * 2
+  o.g0.f2 += n * 3
+  o.g0.f4 += n * 5
+  o.g0.f5 += n * 6
+  o.g0.f6 += n * 7
+  o.g0.f7 += n * 8
+  o.g0.f8 += n * 9
+  o.g0.f9 += n * 10
+  o.g1.f1 += n * 2
+  o.g1.f2 += n * 3
+  o.g1.f3 += n * 4
+  o.g1.f4 += n * 5
+  o.g1.f5 += n * 6
+  o.g1.f6 += n * 7
+  o.g1.f8 += n * 9
+  o.g1.f9 += n * 10
+  o.g2.f0 += n * 1
+  o.g2.f1 += n * 2
+  o.g2.f2 += n * 3
+  o.g2.f3 += n * 4
+  o.g2.f5 += n * 6
+  o.g2.f6 += n * 7
+  o.g2.f7 += n * 8
+  o.g2.f8 += n * 9
+  o.g2.f9 += n * 10
+  o.g3.f0 += n * 1
+  o.g3.f2 += n * 3
+  o.g3.f3 += n * 4
+  o.g3.f4 += n * 5
+  o.g3.f5 += n * 6
+  o.g3.f6 += n * 7
+  o.g3.f7 += n * 8
+  o.g3.f9 += n * 10
+  o.g4.f0 += n * 1
+  o.g4.f1 += n * 2
+  o.g4.f2 += n * 3
+  o.g4.f3 += n * 4
+  o.g4.f4 += n * 5
+  o.g4.f6 += n * 7
+  o.g4.f7 += n * 8
+  o.g4.f8 += n * 9
+  o.g4.f9 += n * 10
+  o.g5.f0 += n * 1
+  o.g5.f1 += n * 2
+  o.g5.f3 += n * 4
+  o.g5.f4 += n * 5
+  o.g5.f5 += n * 6
+  o.g5.f6 += n * 7
+  o.g5.f7 += n * 8
+  o.g5.f8 += n * 9
+  o.g6.f0 += n * 1
+  o.g6.f1 += n * 2
+  o.g6.f2 += n * 3
+  o.g6.f3 += n * 4
+  o.g6.f4 += n * 5
+  o.g6.f5 += n * 6
+  o.g6.f7 += n * 8
+  o.g6.f8 += n * 9
+  o.g6.f9 += n * 10
+  o.g7.f0 += n * 1
+  o.g7.f1 += n * 2
+  o.g7.f2 += n * 3
+  o.g7.f4 += n * 5
+  o.g7.f5 += n * 6
+  o.g7.f6 += n * 7
+  o.g7.f7 += n * 8
+  o.g7.f8 += n * 9
+  o.g7.f9 += n * 10
+  o.g8.f1 += n * 2
+  o.g8.f2 += n * 3
+  o.g8.f3 += n * 4
+  o.g8.f4 += n * 5
+  o.g8.f5 += n * 6
+  o.g8.f6 += n * 7
+  o.g8.f8 += n * 9
+  o.g8.f9 += n * 10
+  o.g9.f0 += n * 1
+  o.g9.f1 += n * 2
+  o.g9.f2 += n * 3
+  o.g9.f3 += n * 4
+  o.g9.f5 += n * 6
+  o.g9.f6 += n * 7
+  o.g9.f7 += n * 8
+  o.g9.f8 += n * 9
+  o.g9.f9 += n * 10
+  o.g10.f0 += n * 1
+  o.g10.f2 += n * 3
+  o.g10.f3 += n * 4
+  o.g10.f4 += n * 5
+  o.g10.f5 += n * 6
+  o.g10.f6 += n * 7
+  o.g10.f7 += n * 8
+  o.g10.f9 += n * 10
+  o.g11.f0 += n * 1
+  o.g11.f1 += n * 2
+  o.g11.f2 += n * 3
+  o.g11.f3 += n * 4
+  o.g11.f4 += n * 5
+  o.g11.f6 += n * 7
+  o.g11.f7 += n * 8
+  o.g11.f8 += n * 9
+  o.g11.f9 += n * 10
+  o.g12.f0 += n * 1
+  o.g12.f1 += n * 2
+  o.g12.f3 += n * 4
+  o.g12.f4 += n * 5
+  o.g12.f5 += n * 6
+  o.g12.f6 += n * 7
+  o.g12.f7 += n * 8
+  o.g12.f8 += n * 9
+  o.g13.f0 += n * 1
+  o.g13.f1 += n * 2
+  o.g13.f2 += n * 3
+  o.g13.f3 += n * 4
+  o.g13.f4 += n * 5
+  o.g13.f5 += n * 6
+  o.g13.f7 += n * 8
+  o.g13.f8 += n * 9
+  o.g13.f9 += n * 10
+  o.g14.f0 += n * 1
+  o.g14.f1 += n * 2
+  o.g14.f2 += n * 3
+  o.g14.f4 += n * 5
+  o.g14.f5 += n * 6
+  o.g14.f6 += n * 7
+  o.g14.f7 += n * 8
+  o.g14.f8 += n * 9
+  o.g14.f9 += n * 10
+  o.g15.f1 += n * 2
+  o.g15.f2 += n * 3
+  o.g15.f3 += n * 4
+  o.g15.f4 += n * 5
+  o.g15.f5 += n * 6
+  o.g15.f6 += n * 7
+  o.g15.f8 += n * 9
+  o.g15.f9 += n * 10
+  o.g16.f0 += n * 1
+  o.g16.f1 += n * 2
+  o.g16.f2 += n * 3
+  o.g16.f3 += n * 4
+  o.g16.f5 += n * 6
+  o.g16.f6 += n * 7
+  o.g16.f7 += n * 8
+  o.g16.f8 += n * 9
+  o.g16.f9 += n * 10
+  o.g17.f0 += n * 1
+  o.g17.f2 += n * 3
+  o.g17.f3 += n * 4
+  o.g17.f4 += n * 5
+  o.g17.f5 += n * 6
+  o.g17.f6 += n * 7
+  o.g17.f7 += n * 8
+  o.g17.f9 += n * 10
+  o.g18.f0 += n * 1
+  o.g18.f1 += n * 2
+  o.g18.f2 += n * 3
+  o.g18.f3 += n * 4
+  o.g18.f4 += n * 5
+  o.g18.f6 += n * 7
+  o.g18.f7 += n * 8
+  o.g18.f8 += n * 9
+  o.g18.f9 += n * 10
+  o.g19.f0 += n * 1
+  o.g19.f1 += n * 2
+  o.g19.f3 += n * 4
+  o.g19.f4 += n * 5
+  o.g19.f5 += n * 6
+  o.g19.f6 += n * 7
+  o.g19.f7 += n * 8
+  o.g19.f8 += n * 9
+  o.g20.f0 += n * 1
+  o.g20.f1 += n * 2
+  o.g20.f2 += n * 3
+  o.g20.f3 += n * 4
+  o.g20.f4 += n * 5
+  o.g20.f5 += n * 6
+  o.g20.f7 += n * 8
+  o.g20.f8 += n * 9
+  o.g20.f9 += n * 10
+  o.g21.f0 += n * 1
+  o.g21.f1 += n * 2
+  o.g21.f2 += n * 3
+  o.g21.f4 += n * 5
+  o.g21.f5 += n * 6
+  o.g21.f6 += n * 7
+  o.g21.f7 += n * 8
+  o.g21.f8 += n * 9
+  o.g21.f9 += n * 10
+  o.g22.f1 += n * 2
+  o.g22.f2 += n * 3
+  o.g22.f3 += n * 4
+  o.g22.f4 += n * 5
+  o.g22.f5 += n * 6
+  o.g22.f6 += n * 7
+  o.g22.f8 += n * 9
+  o.g22.f9 += n * 10
+  o.g23.f0 += n * 1
+  o.g23.f1 += n * 2
+  o.g23.f2 += n * 3
+  o.g23.f3 += n * 4
+  o.g23.f5 += n * 6
+  o.g23.f6 += n * 7
+  o.g23.f7 += n * 8
+  o.g23.f8 += n * 9
+  o.g23.f9 += n * 10
+  o.g24.f0 += n * 1
+  o.g24.f2 += n * 3
+  o.g24.f3 += n * 4
+  o.g24.f4 += n * 5
+  o.g24.f5 += n * 6
+  o.g24.f6 += n * 7
+  o.g24.f7 += n * 8
+  o.g24.f9 += n * 10
+  o.g25.f0 += n * 1
+  o.g25.f1 += n * 2
+  o.g25.f2 += n * 3
+  o.g25.f3 += n * 4
+  o.g25.f4 += n * 5
+  o.g25.f6 += n * 7
+  o.g25.f7 += n * 8
+  o.g25.f8 += n * 9
+  o.g25.f9 += n * 10
+  o.g26.f0 += n * 1
+  o.g26.f1 += n * 2
+  o.g26.f3 += n * 4
+  o.g26.f4 += n * 5
+  o.g26.f5 += n * 6
+  o.g26.f6 += n * 7
+  o.g26.f7 += n * 8
+  o.g26.f8 += n * 9
+  o.g27.f0 += n * 1
+  o.g27.f1 += n * 2
+  o.g27.f2 += n * 3
+  o.g27.f3 += n * 4
+  o.g27.f4 += n * 5
+  o.g27.f5 += n * 6
+  o.g27.f7 += n * 8
+  o.g27.f8 += n * 9
+  o.g27.f9 += n * 10
+  o.g28.f0 += n * 1
+  o.g28.f1 += n * 2
+  o.g28.f2 += n * 3
+  o.g28.f4 += n * 5
+  o.g28.f5 += n * 6
+  o.g28.f6 += n * 7
+  o.g28.f7 += n * 8
+  o.g28.f8 += n * 9
+  o.g28.f9 += n * 10
+  o.g29.f1 += n * 2
+  o.g29.f2 += n * 3
+  o.g29.f3 += n * 4
+  o.g29.f4 += n * 5
+  o.g29.f5 += n * 6
+  o.g29.f6 += n * 7
+  o.g29.f8 += n * 9
+  o.g29.f9 += n * 10
+
+fn touch_some(var o: Out, n: Int):
+  o.g3.f4 -= n
+  touch_all(&o, n % 5)
+
+fn main():
+  var o = Out(mk(0), mk(1), mk(2), mk(3), mk(4), mk(5), mk(6), mk(7), mk(8), mk(9), mk(10), mk(11), mk(12), mk(13), mk(14), mk(15), mk(16), mk(17), mk(18), mk(19), mk(20), mk(21), mk(22), mk(23), mk(24), mk(25), mk(26), mk(27), mk(28), mk(29))
+  for n in 0..50:
+    touch_some(&o, n)
+  var t = 0
+  let g = o.g29.f9 + o.g0.f0
+  t += o.g0.f0 + o.g0.f1 + o.g0.f2 + o.g0.f3 + o.g0.f4 + o.g0.f5 + o.g0.f6 + o.g0.f7 + o.g0.f8 + o.g0.f9
+  t += o.g1.f0 + o.g1.f1 + o.g1.f2 + o.g1.f3 + o.g1.f4 + o.g1.f5 + o.g1.f6 + o.g1.f7 + o.g1.f8 + o.g1.f9
+  t += o.g2.f0 + o.g2.f1 + o.g2.f2 + o.g2.f3 + o.g2.f4 + o.g2.f5 + o.g2.f6 + o.g2.f7 + o.g2.f8 + o.g2.f9
+  t += o.g3.f0 + o.g3.f1 + o.g3.f2 + o.g3.f3 + o.g3.f4 + o.g3.f5 + o.g3.f6 + o.g3.f7 + o.g3.f8 + o.g3.f9
+  t += o.g4.f0 + o.g4.f1 + o.g4.f2 + o.g4.f3 + o.g4.f4 + o.g4.f5 + o.g4.f6 + o.g4.f7 + o.g4.f8 + o.g4.f9
+  t += o.g5.f0 + o.g5.f1 + o.g5.f2 + o.g5.f3 + o.g5.f4 + o.g5.f5 + o.g5.f6 + o.g5.f7 + o.g5.f8 + o.g5.f9
+  t += o.g6.f0 + o.g6.f1 + o.g6.f2 + o.g6.f3 + o.g6.f4 + o.g6.f5 + o.g6.f6 + o.g6.f7 + o.g6.f8 + o.g6.f9
+  t += o.g7.f0 + o.g7.f1 + o.g7.f2 + o.g7.f3 + o.g7.f4 + o.g7.f5 + o.g7.f6 + o.g7.f7 + o.g7.f8 + o.g7.f9
+  t += o.g8.f0 + o.g8.f1 + o.g8.f2 + o.g8.f3 + o.g8.f4 + o.g8.f5 + o.g8.f6 + o.g8.f7 + o.g8.f8 + o.g8.f9
+  t += o.g9.f0 + o.g9.f1 + o.g9.f2 + o.g9.f3 + o.g9.f4 + o.g9.f5 + o.g9.f6 + o.g9.f7 + o.g9.f8 + o.g9.f9
+  t += o.g10.f0 + o.g10.f1 + o.g10.f2 + o.g10.f3 + o.g10.f4 + o.g10.f5 + o.g10.f6 + o.g10.f7 + o.g10.f8 + o.g10.f9
+  t += o.g11.f0 + o.g11.f1 + o.g11.f2 + o.g11.f3 + o.g11.f4 + o.g11.f5 + o.g11.f6 + o.g11.f7 + o.g11.f8 + o.g11.f9
+  t += o.g12.f0 + o.g12.f1 + o.g12.f2 + o.g12.f3 + o.g12.f4 + o.g12.f5 + o.g12.f6 + o.g12.f7 + o.g12.f8 + o.g12.f9
+  t += o.g13.f0 + o.g13.f1 + o.g13.f2 + o.g13.f3 + o.g13.f4 + o.g13.f5 + o.g13.f6 + o.g13.f7 + o.g13.f8 + o.g13.f9
+  t += o.g14.f0 + o.g14.f1 + o.g14.f2 + o.g14.f3 + o.g14.f4 + o.g14.f5 + o.g14.f6 + o.g14.f7 + o.g14.f8 + o.g14.f9
+  t += o.g15.f0 + o.g15.f1 + o.g15.f2 + o.g15.f3 + o.g15.f4 + o.g15.f5 + o.g15.f6 + o.g15.f7 + o.g15.f8 + o.g15.f9
+  t += o.g16.f0 + o.g16.f1 + o.g16.f2 + o.g16.f3 + o.g16.f4 + o.g16.f5 + o.g16.f6 + o.g16.f7 + o.g16.f8 + o.g16.f9
+  t += o.g17.f0 + o.g17.f1 + o.g17.f2 + o.g17.f3 + o.g17.f4 + o.g17.f5 + o.g17.f6 + o.g17.f7 + o.g17.f8 + o.g17.f9
+  t += o.g18.f0 + o.g18.f1 + o.g18.f2 + o.g18.f3 + o.g18.f4 + o.g18.f5 + o.g18.f6 + o.g18.f7 + o.g18.f8 + o.g18.f9
+  t += o.g19.f0 + o.g19.f1 + o.g19.f2 + o.g19.f3 + o.g19.f4 + o.g19.f5 + o.g19.f6 + o.g19.f7 + o.g19.f8 + o.g19.f9
+  t += o.g20.f0 + o.g20.f1 + o.g20.f2 + o.g20.f3 + o.g20.f4 + o.g20.f5 + o.g20.f6 + o.g20.f7 + o.g20.f8 + o.g20.f9
+  t += o.g21.f0 + o.g21.f1 + o.g21.f2 + o.g21.f3 + o.g21.f4 + o.g21.f5 + o.g21.f6 + o.g21.f7 + o.g21.f8 + o.g21.f9
+  t += o.g22.f0 + o.g22.f1 + o.g22.f2 + o.g22.f3 + o.g22.f4 + o.g22.f5 + o.g22.f6 + o.g22.f7 + o.g22.f8 + o.g22.f9
+  t += o.g23.f0 + o.g23.f1 + o.g23.f2 + o.g23.f3 + o.g23.f4 + o.g23.f5 + o.g23.f6 + o.g23.f7 + o.g23.f8 + o.g23.f9
+  t += o.g24.f0 + o.g24.f1 + o.g24.f2 + o.g24.f3 + o.g24.f4 + o.g24.f5 + o.g24.f6 + o.g24.f7 + o.g24.f8 + o.g24.f9
+  t += o.g25.f0 + o.g25.f1 + o.g25.f2 + o.g25.f3 + o.g25.f4 + o.g25.f5 + o.g25.f6 + o.g25.f7 + o.g25.f8 + o.g25.f9
+  t += o.g26.f0 + o.g26.f1 + o.g26.f2 + o.g26.f3 + o.g26.f4 + o.g26.f5 + o.g26.f6 + o.g26.f7 + o.g26.f8 + o.g26.f9
+  t += o.g27.f0 + o.g27.f1 + o.g27.f2 + o.g27.f3 + o.g27.f4 + o.g27.f5 + o.g27.f6 + o.g27.f7 + o.g27.f8 + o.g27.f9
+  t += o.g28.f0 + o.g28.f1 + o.g28.f2 + o.g28.f3 + o.g28.f4 + o.g28.f5 + o.g28.f6 + o.g28.f7 + o.g28.f8 + o.g28.f9
+  t += o.g29.f0 + o.g29.f1 + o.g29.f2 + o.g29.f3 + o.g29.f4 + o.g29.f5 + o.g29.f6 + o.g29.f7 + o.g29.f8 + o.g29.f9
+  print("{t} {g} {o.g3.f4}")
