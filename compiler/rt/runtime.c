@@ -276,7 +276,7 @@ VU_G __thread char *vu_lib_msg;
    fields of one VU_FTL: as __thread variables of their own each was a call of _tlv_get_addr on macOS. */
 /* (site: the vu_rsite of the search, sum or pipeline whose chunks are about to run, set by vu_red_nch_s
    when it answers more than one chunk and taken by vu_par_run_try or vu_par_run_pipe) */
-typedef struct { uint32_t pp16, quits, skips; } vu_rsite;
+typedef struct { uint32_t pp16, quits, skips, busy; bool rec; } vu_rsite;
 typedef struct { sigjmp_buf *ap_jmp; int64_t pipe_n, site_np; int inside, red_deep; bool red_failed; vu_rsite *site; } vu_pst;
 VU_FTL(vu_pst, vu_ps)
 #define vu_ap_jmp (vu_ps_p()->ap_jmp)
@@ -4690,8 +4690,10 @@ VU_ONCE void vu_rt_one(void *p, uint64_t c0, uint64_t c1) {
    this many of them (b - a) would not take VU_AP_WAKE / 2 ns at the last try's rate runs as written
    (1, without a try), but for one call in 32, which tries again and keeps the rate current. A try that
    used the pool starts the count again. The result never depends on it: the loop as written is what
-   runs whenever the chunks don't. (Relaxed atomics: a site's calls on several threads at once only
-   share the hint.) */
+   runs whenever the chunks don't. A site entered again while one of its tries runs (busy: a recursive
+   call, as a tree's walk) never runs as written on the hint (rec): its passes' cost depends on how deep
+   the data under them goes, so a rate learned on small trees says nothing of the next one. (Relaxed
+   atomics: a site's calls on several threads at once only share the hint.) */
 static inline void vu_rsite_note(vu_rsite *s, bool used, uint64_t dt, uint64_t cnt, int64_t np) {
     if (used) { __atomic_store_n(&s->quits, 0, __ATOMIC_RELAXED); return; }
     unsigned __int128 pp = np > 0 ? (unsigned __int128)dt * 16 * cnt / (uint64_t)np : 0;
@@ -4708,7 +4710,9 @@ VU_ONCE void vu_par_run_try(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
     ps->site = NULL;
     vu_rt_job j = {fn, ctx, 0};
     uint64_t dt = 0;
+    if (s) __atomic_fetch_add(&s->busy, 1, __ATOMIC_RELAXED);
     int how = vu_par_run_auto_t(vu_rt_one, &j, cnt, top, &dt);
+    if (s) __atomic_fetch_sub(&s->busy, 1, __ATOMIC_RELAXED);
     if (__atomic_load_n(&j.failed, __ATOMIC_ACQUIRE)) vu_red_failed = true;
     else if (s && how) vu_rsite_note(s, how == 2, dt, cnt, np);
 }
@@ -4728,9 +4732,11 @@ VU_ONCE void vu_par_run_pipe(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
     ps->site = NULL;
     vu_rt_job j = {fn, ctx, 0};
     uint64_t np = ps->pipe_n > 0 ? (uint64_t)ps->pipe_n : cnt;
+    if (s) __atomic_fetch_add(&s->busy, 1, __ATOMIC_RELAXED);
     uint64_t t0 = vu_ap_now();
     vu_rt_one(&j, 0, 1);
     uint64_t dt = vu_ap_now() - t0;
+    if (s) __atomic_fetch_sub(&s->busy, 1, __ATOMIC_RELAXED);
     /* chunk 0 has about np / cnt passes: under VU_PIPE_MIN a pass, storing each result and reading it
        back in the loop costs about what running the calls on other threads saves */
     bool cheap = (unsigned __int128)dt * cnt < (unsigned __int128)np * VU_PIPE_MIN;
@@ -4769,9 +4775,10 @@ static int64_t vu_red_nch(int64_t a, int64_t b) {
 static inline int64_t vu_red_nch_s(vu_rsite *s, int64_t a, int64_t b) {
     /* (no pass or one: what vu_red_nch would answer, before it looks at the threads) */
     if (b <= a) return 0;
+    if (__builtin_expect(__atomic_load_n(&s->busy, __ATOMIC_RELAXED) != 0, 0)) __atomic_store_n(&s->rec, true, __ATOMIC_RELAXED);
     uint64_t np = (uint64_t)b - (uint64_t)a;
     if (np == 1) return 1;
-    if (__atomic_load_n(&s->quits, __ATOMIC_RELAXED) >= 2 &&
+    if (__atomic_load_n(&s->quits, __ATOMIC_RELAXED) >= 2 && !__atomic_load_n(&s->rec, __ATOMIC_RELAXED) &&
         (unsigned __int128)__atomic_load_n(&s->pp16, __ATOMIC_RELAXED) * np < (unsigned __int128)VU_AP_WAKE * 8) {
         uint32_t k = __atomic_load_n(&s->skips, __ATOMIC_RELAXED) + 1;
         __atomic_store_n(&s->skips, k, __ATOMIC_RELAXED);

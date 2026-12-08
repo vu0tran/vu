@@ -1,0 +1,25 @@
+# attack: a recursive tree walk whose fold pipeline gave up on 3000 small trees must still try the pool for a big one (a site entered again during its try never runs as written on the learned rate), same result
+# expect: output 327730
+type T:
+  v: Int
+  kids: [T]
+
+fn build(d: Int, w: Int, s: Int) -> T:
+  var ks: [T] = []
+  if d > 0:
+    for i in 0..w: ks.push(build(d - 1, w, s * 7 + i))
+  return T(s % 1000, ks)
+
+fn weight(t: T) -> Int:
+  var x = t.v
+  for k in 0..50: x = (x * 31 + k) % 1000003
+  for k in t.kids: x = (x * 3 + weight(k)) % 1000003
+  return x
+
+fn main():
+  var t = 0
+  let small = build(2, 3, 1)
+  for r in 0..3000: t = (t * 7 + weight(small)) % 1000003
+  let big = build(7, 5, 2)
+  t = (t * 7 + weight(big)) % 1000003
+  print("{t}")
