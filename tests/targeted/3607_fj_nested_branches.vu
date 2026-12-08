@@ -1,0 +1,35 @@
+# attack: recursion split into forked halves at several nesting levels (calls inside if/else branches, a loop of calls, a plain pair), each level's statements moved rather than copied by fj_split
+# expect: output 207265830 75459 4784
+fn walk(xs: [Int], lo: Int, hi: Int, depth: Int) -> Int:
+  if hi - lo < 64:
+    var s = 0
+    for i in lo..hi: s += xs[i] % 97
+    return s
+  let mid = (lo + hi) / 2
+  if depth % 3 == 0:
+    let a = walk(xs, lo, mid, depth + 1)
+    var b = 0
+    if a % 2 == 0:
+      b = walk(xs, mid, hi, depth + 1) * 2
+    else:
+      let q = (mid + hi) / 2
+      b = walk(xs, mid, q, depth + 2) + walk(xs, q, hi, depth + 2)
+    return (a + b) % 1000000007
+  elif depth % 3 == 1:
+    var t = 0
+    for k in 0..2:
+      let l = lo + (hi - lo) * k / 2
+      let h = lo + (hi - lo) * (k + 1) / 2
+      t += walk(xs, l, h, depth + 1)
+    return t % 1000000007
+  let x = walk(xs, lo, mid, depth + 1)
+  let y = walk(xs, mid, hi, depth + 1)
+  return (x * 31 + y) % 1000000007
+
+fn main():
+  var xs: [Int] = []
+  var x = 777
+  for i in 0..200000:
+    x = (x * 1103515245 + 12345) % 2147483648
+    xs.push(x)
+  print("{walk(xs, 0, xs.len, 0)} {walk(xs, 1000, 1100, 2)} {walk(xs, 0, 64, 0)}")
