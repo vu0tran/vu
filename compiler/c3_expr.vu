@@ -768,6 +768,28 @@ fn str_chain_into(var g: G, e: Node, k: Str, var ops: [Node]) -> Bool:
   ops.push(copy_node(e.kids[1]))
   return true
 
+# str_chain_into's walk without the copies: how many times it went down the left spine (-1: not a
+# chain of Strs), and in any whether a piece is an interpolation
+fn str_chain_probe(var g: G, e: Node, k: Str, var any: Bool) -> Int:
+  if probe_type(&g, e.kids[1]) != "Str": return -1
+  let l = e.kids[0]
+  var levels = 0
+  if l.k == k and l.op == "+" and probe_type(&g, l.kids[0]) == "Str":
+    levels = str_chain_probe(&g, l, k, &any)
+    if levels < 0: return -1
+    levels += 1
+  else:
+    if probe_type(&g, l) != "Str": return -1
+    if l.k == "str" and not all_text(l): any = true
+  if e.kids[1].k == "str" and not all_text(e.kids[1]): any = true
+  return levels
+
+# str_chain_into's pieces, for a chain str_chain_probe went levels down
+fn str_chain_copy(e: Node, levels: Int, var ops: [Node]):
+  if levels > 0: str_chain_copy(e.kids[0], levels - 1, &ops)
+  else: ops.push(copy_node(e.kids[0]))
+  ops.push(copy_node(e.kids[1]))
+
 # A string being built starts empty, or from a loop's spare buffer when it's the value of a let that
 # takes one (s_let sets str_seed for that expression only).
 fn str_seed_take(var g: G, e: Node) -> Str:
@@ -785,11 +807,13 @@ fn str_seed_take(var g: G, e: Node) -> Str:
 # buffer (str_seed) still goes to it.
 fn str_fold(var g: G, e: Node) -> Node:
   var none = synth_node(&g, "", e.line)
-  let ops = str_chain(&g, e)
+  # (the chain's types probed first, as str_chain does, and its pieces copied only when one is an
+  # interpolation)
   var any = false
-  for x in ops:
-    if x.k == "str" and not all_text(x): any = true
-  if not any: return none
+  let levels = str_chain_probe(&g, e, e.k, &any)
+  if levels < 0 or not any: return none
+  var ops: [Node] = []
+  str_chain_copy(e, levels, &ops)
   var s = synth_node(&g, "str", e.line)
   s.id = e.id
   for x in ops:
@@ -2382,12 +2406,14 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   let s_rett = g.rett + ""
   let s_main = g.is_main
   let s_main_fn = g.main_fn
+  let s_run_once = g.run_once
   let s_src = g.src_line
   g.ind = 1
   g.par_on = false
   g.fails = lfails
   g.is_main = false
   g.main_fn = false
+  g.run_once = false
   g.src_line = e.line
   g.lam_names.push(e.name + "")
   # (a par loop in the body reaches the captures through env: s_range passes it to the loop's function)
@@ -2485,6 +2511,7 @@ fn lambda_code(var g: G, e: Node, expect0: Str, hint_ps: [Str], hint_throws: Boo
   g.boxret = s_boxret
   g.is_main = s_main
   g.main_fn = s_main_fn
+  g.run_once = s_run_once
   g.vr_on = s_vr
   g.vl_on = s_vl
   g.src_line = s_src

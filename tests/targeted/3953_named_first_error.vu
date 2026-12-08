@@ -1,0 +1,18 @@
+# attack: with no default anywhere, the functions with named arguments are the only ones walked to order them: the first wrong one in the file is still the one reported (a nested function's call after a plain function, then a top-level call that would be wrong too)
+# expect: reject 12: error: inner() has no parameter 'q' (its parameters: a, b)
+fn plain(x: Int) -> Int:
+  return x + 1
+
+fn ok(a: Int, b: Int) -> Int:
+  return a - b
+
+fn first() -> Int:
+  fn inner(a: Int, b: Int) -> Int:
+    return a * b
+  return inner(a: 1, q: 2) + ok(b: 1, a: 2)
+
+fn second() -> Int:
+  return ok(a: 1, c: 2)
+
+fn main():
+  print("{plain(1) + first() + second()}")

@@ -15,7 +15,8 @@
 #   print(d.path)                             # the folder's real path, as opened
 #
 # Linux uses openat2(RESOLVE_BENEATH); elsewhere each name is opened in turn and any symlink or ".."
-# is refused. Only regular files are read or written (a FIFO or a device is refused). Errors read
+# is refused (macOS opens a path of plain names in one openat with O_NOFOLLOW_ANY, to the same
+# effect, and walks the rest). Only regular files are read or written (a FIFO or a device is refused). Errors read
 # like Node's: "ENOENT: no such file or directory".
 
 extern "dir_glue.c":

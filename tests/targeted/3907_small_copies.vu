@@ -1,0 +1,38 @@
+# attack: fused copy loops (for i in a..b: out.push(src[i])) of every length up to 40 now copied inline up to 16 bytes: from a Str into a [Byte], between lists, and from a list into itself; Str map keys of every length to 300 copied into the map's arena inline up to 32 bytes
+# expect: output 820 976070822 820 858426474 823 323386110 551 586956345 473448801
+fn h(xs: [Int]) -> Int:
+  var t = 7
+  for x in xs: t = (t * 131 + x) % 1000000007
+  return t
+
+fn hb(xs: [Byte]) -> Int:
+  var t = 7
+  for x in xs: t = (t * 131 + int(x)) % 1000000007
+  return t
+
+fn main():
+  var alpha = ""
+  for i in 0..300: alpha += chr(97 + i * 7 % 26)
+  # copies of every length up to 40 from a Str into a [Byte], from a list into another, and from a list into itself
+  var bs: [Byte] = []
+  var src: [Int] = []
+  for i in 0..60: src.push(i * i - 30)
+  var own: [Int] = [1, 2, 3]
+  var ints: [Int] = []
+  for n in 0..41:
+    for i in 0..n: bs.push(alpha[i])
+    for i in 3..3 + n: ints.push(src[i])
+    let m = own.len
+    let k = n if n < m else m
+    for i in 0..k: own.push(own[i])
+  # map keys of every length around the inline copies (16, 32) and the arena's limit (256)
+  var m: {Str: Int} = {}
+  for n in 0..300:
+    m[alpha[0..n]] = n
+    m[alpha[n % 7..n]] = n * 2
+  var t = 0
+  for n in 0..300:
+    t = (t * 31 + m.get(alpha[0..n], -1)) % 1000000007
+  var ks = 0
+  for k, v in m: ks = (ks * 7 + k.len + v) % 1000000007
+  print("{bs.len} {hb(bs)} {ints.len} {h(ints)} {own.len} {h(own)} {m.len} {t} {ks}")

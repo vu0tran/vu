@@ -1,0 +1,49 @@
+# attack: dir paths several folders deep (on macOS now one openat with O_NOFOLLOW_ANY after a stat of each folder on the way, instead of an open of each): doubled slashes, ".", a trailing slash, a missing or non-folder name midway, a name too long, files of 0 to 70,001 bytes, save, mkdir; the same results as the walk
+# expect: output R:4:3079404 L!ENOTDIR I:file | R:4:3079404 L!ENOTDIR I:file | R:4:3079404 L!ENOTDIR I:file | R!EISDIR L:1 I:dir | R!EISDIR L:1 I:dir | R!ENOENT L!ENOENT I!ENOENT | R!ENOTDIR L!ENOTDIR I!ENOTDIR | R:0:0 L!ENOTDIR I:file | R:3:115029 L!ENOTDIR I:file | R!ENAMETOOLONG L!ENAMETOOLONG I!ENAMETOOLONG | R!ENOTDIR L!ENOTDIR I!ENOTDIR | R:70001:998468827 L!ENOTDIR I:file | R:70001:998468827 L!ENOTDIR I:file | save:5000 | mk:ok:0
+import dir
+
+fn h(t: Str) -> Int:
+  var x = 0
+  for b in bytes(t): x = (x * 31 + int(b)) % 1000000007
+  return x
+
+fn code(e: Str) -> Str:
+  let k = e.find(":")
+  if k < 0: return e
+  return e[0..k]
+
+fn main(fs: Fs) throws:
+  let tmp = fs.temp_dir()?
+  let d = dir.open(fs, tmp)?
+  d.mkdir("a/b/c/d")?
+  d.save("a/b/c/d/f.txt", "deep")?
+  d.save("a/top.txt", "top")?
+  d.save("a/b/mid.txt", "")?
+  var big = ""
+  for i in 0..70001: big += str([byte(97 + (i * 7) % 26)])
+  d.save("a/b/c/big.txt", big)?
+  var long = ""
+  for i in 0..300: long += "n"
+  let paths = ["a/b/c/d/f.txt", "a//b/c/d/f.txt", "a/./b/c/d/f.txt", "a/b/c/d/", "a/b/c/d", "a/b/x/d/f.txt", "a/top.txt/b", "a/b/mid.txt", "./a/top.txt", "a/" + long + "/f", "a/b/c/d/f.txt/x", "a/b/c/big.txt", "a///b//c/big.txt"]
+  var out: [Str] = []
+  for p in paths:
+    var r: [Str] = []
+    match d.read(p):
+      ok(t): r.push("R:{t.len}:{h(t)}")
+      err(e): r.push("R!" + code(e))
+    match d.list(p):
+      ok(es): r.push("L:{es.len}")
+      err(e): r.push("L!" + code(e))
+    match d.info(p):
+      ok(i): r.push("I:" + i.kind)
+      err(e): r.push("I!" + code(e))
+    out.push(" ".join(r))
+  var x = ""
+  for i in 0..5000: x += "x"
+  d.save("a/b/c/d/s.txt", x)?
+  let back = d.read("a/b/c/d/s.txt")?
+  out.push("save:{back.len}")
+  d.mkdir("a/b/c/d/e/f")?
+  let es = d.list("a/b/c/d/e/f")?
+  out.push("mk:ok:{es.len}")
+  print(" | ".join(out))

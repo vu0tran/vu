@@ -1878,6 +1878,31 @@ static inline __attribute__((always_inline)) void *vu_lgrow(void *p, size_t ob, 
     if (!d) vu_oom();
     return d;
 }
+/* Room for n more pushes to list L, made before a loop whose every pass pushes (presize in
+   c4_stmt.vu), at the capacity the pushes would have reached: L's capacity, or a first buffer's
+   (VU_CAP0), doubled until they fit. The list ends with the buffer size it would have had, made in one
+   allocation instead of one a doubling, each copying the elements so far. A list that would pass
+   VU_PRESIZE_MAX bytes is left to its pushes (a loop stopped early by a panic then never asked for
+   memory its pushes wouldn't have). */
+#ifndef VU_PRESIZE_MAX
+#define VU_PRESIZE_MAX ((uint64_t)1 << 26)
+#endif
+#define VU_PRESIZE(L, n) do { __typeof__(&(L)) vu_pl_ = &(L); uint64_t vu_pn_ = (uint64_t)(n); \
+    if ((uint64_t)(vu_pl_->cap - vu_pl_->len) < vu_pn_) \
+        vu_pl_->data = (__typeof__(vu_pl_->data))vu_presize(vu_pl_->data, vu_pl_->len, &vu_pl_->cap, sizeof(*vu_pl_->data), vu_pn_); } while (0)
+VU_ONCE void *vu_presize(void *p, int64_t len, int64_t *cap, size_t es, uint64_t n);
+#ifndef VU_PART
+VU_ONCE void *vu_presize(void *p, int64_t len, int64_t *cap, size_t es, uint64_t n) {
+    uint64_t lim = es ? VU_PRESIZE_MAX / es : 0;
+    if (n > lim || (uint64_t)len > lim - n) return p;
+    uint64_t need = (uint64_t)len + n;
+    int64_t c = *cap ? *cap : VU_CAP0(es);
+    while ((uint64_t)c < need) c *= 2;
+    void *d = vu_lgrow(p, (size_t)*cap * es, (size_t)c * es, (size_t)len * es);
+    *cap = c;
+    return d;
+}
+#endif
 static vu_str vu_str_lit(const char *p, int64_t n) { vu_str s = { (uint8_t *)p, n, 0 }; return s; }
 /* Room for extra more bytes: the common case (an owned buffer with room, or a stack buffer with room:
    cap below -1, a buffer of -cap - 1 bytes, as print's) inline at every append, the rest (a first
@@ -1944,6 +1969,13 @@ static VU_AINL void vu_copy_small(uint8_t *d, const uint8_t *p, int64_t len) {
         return;
     }
     memcpy(d, p, n);
+}
+/* n bytes from p to d where they may overlap (memmove): vu_copy_small's loads all come before its
+   stores, so up to 16 bytes it is a memmove too. (copy_fused's loops, for i in a..b: out.push(src[i]),
+   mostly copy a few bytes: vjq's number and string literals.) */
+static VU_AINL void vu_move_small(void *d, const void *p, size_t n) {
+    if (n <= 16) vu_copy_small((uint8_t *)d, (const uint8_t *)p, (int64_t)n);
+    else memmove(d, p, n);
 }
 /* vu_copy_small up to 32 bytes (17 to 32: the first and the last 16, overlapping), for the few places
    that copy whole lines or keys: joining, a stack-built string copied out. (Not in vu_copy_small
@@ -3463,6 +3495,25 @@ __attribute__((noinline)) VU_ONCE unsigned vu_nl_look(vu_nl *l) {
        a growing peak over repeated builds on macOS, its freed big blocks kept for reuse) */
     l->cap = (l->cap << 3) >> nw;
     return nw;
+}
+#endif
+/* VU_PRESIZE for an [Int] kept narrow, at its width w (VU_NL_OUT: the list's address isn't passed
+   out), growing as vu_npush_slow would; a list at 8 bytes that would reach VU_NL_MIN, where pushes
+   look at its values to narrow it, is left to them. */
+#define VU_NPRESIZE(L, w, n) do { uint64_t vu_pn_ = (uint64_t)(n); \
+    if ((uint64_t)((L).cap - (L).len) < vu_pn_) (void)VU_NL_OUT(&(L), (vu_npresize(&vu_lc_, (w), vu_pn_), 0u)); } while (0)
+VU_ONCE void vu_npresize(vu_nl *l, unsigned w, uint64_t n);
+#ifndef VU_PART
+VU_ONCE void vu_npresize(vu_nl *l, unsigned w, uint64_t n) {
+    unsigned b = VU_NLB(w);
+    uint64_t lim = VU_PRESIZE_MAX >> b;
+    if (n > lim || (uint64_t)l->len > lim - n) return;
+    uint64_t need = (uint64_t)l->len + n;
+    int64_t c = l->cap ? l->cap : (b >= 2 ? 4 : (int64_t)16 >> b);
+    while ((uint64_t)c < need) c *= 2;
+    if (w == 3 && c >= VU_NL_MIN) return;
+    l->p = vu_lgrow(l->p, (size_t)l->cap << b, (size_t)c << b, (size_t)l->len << b);
+    l->cap = c;
 }
 #endif
 static inline unsigned vu_nl_settle(vu_nl *l, unsigned w) {
@@ -5437,7 +5488,7 @@ static vu_str vu_akey(void **chunks, uint8_t **ap, int64_t *aleft, int64_t *ause
         *aleft = sz;
     }
     vu_str r = {*ap, n, -1};
-    memcpy(*ap, k->data, (size_t)n);
+    vu_copy_mid(*ap, k->data, n);   /* (most keys are short: vgolint, 1.1 million keys of 8 bytes on average) */
     *ap += n; *aleft -= n; *aused += n;
     return r;
 }
@@ -5484,12 +5535,20 @@ static vu_str vu_str_from_c(const char *p) {
 /* exit() takes the report lock too: if a par worker panics at the same moment, one of them wins, and
    the output and the exit code agree. */
 __attribute__((noreturn)) static void vu_exit(int64_t code) { vu_ap_effect(); vu_report_lock(); vu_oflush(); vu_lost_end((int)code); exit((int)(code & 255)); }
+/* (stderr has no buffer: a line of up to 1 KB goes out with its newline in one write, not two) */
 static void vu_eprint(const uint8_t *p, int64_t n) {
     vu_ap_effect();
     vu_oflush();
     flockfile(stderr);
-    if (n) fwrite_unlocked(p, 1, (size_t)n, stderr);
-    putc_unlocked('\n', stderr);
+    if (n < 1024) {
+        char line[1024];
+        if (n) memcpy(line, p, (size_t)n);
+        line[n] = '\n';
+        fwrite_unlocked(line, 1, (size_t)n + 1, stderr);
+    } else {
+        fwrite_unlocked(p, 1, (size_t)n, stderr);
+        putc_unlocked('\n', stderr);
+    }
     funlockfile(stderr);
 }
 VU_ONCE vu_str vu_errf(const char *fmt, ...);
@@ -5551,7 +5610,13 @@ static char *vu_cpath(const vu_str *p, vu_str *err) {
 /* fs.read: a regular file's bytes go straight into a buffer of the size fstat gives (one allocation,
    no copy, a read call or two); past that size (a file that grew), or with no size (a pipe, a
    device), they're appended in 64 KB pieces. (vgolint read its dependencies' files through a FILE:
-   reads of the FILE's buffer size, each piece copied into a string that doubled past 64 KB.) */
+   reads of the FILE's buffer size, each piece copied into a string that doubled past 64 KB.)
+   On macOS the buffer has a byte to spare, and a read that stops short at exactly fstat's size is
+   the end, as the read returning 0 after it would say (a regular file's read stops short only at
+   its end): open, fstat, read, close, 4 calls a file instead of 5. A file that grew since fstat
+   fills the spare byte and is read on to its end as before; one that shrank reads short of the
+   size and goes on to the read that returns 0. Linux keeps that last read (its pseudo-files'
+   sizes say little; and a call there costs a tenth of what it does on macOS). */
 static bool vu_fs_read(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) {
     (void)fs;
     char *p = vu_cpath(path, err);
@@ -5561,8 +5626,15 @@ static bool vu_fs_read(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) 
     if (fd < 0) { *err = vu_errf("can't read '%.1000s': %s", p, strerror(errno)); free(p); return false; }
     vu_str s = {0};
     struct stat st;
-    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && (uint64_t)st.st_size < ((uint64_t)1 << 40))
-        vu_str_reserve(&s, (int64_t)st.st_size);
+    int64_t want = -1;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && (uint64_t)st.st_size < ((uint64_t)1 << 40)) {
+        want = (int64_t)st.st_size;
+#if defined(__APPLE__)
+        vu_str_reserve(&s, want + 1);
+#else
+        vu_str_reserve(&s, want);
+#endif
+    }
     uint8_t buf[65536];
     int e = 0;
     for (;;) {
@@ -5574,9 +5646,15 @@ static bool vu_fs_read(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) 
             break;
         }
         if (n == 0) break;
-        if (room > 0) s.len += n;
+        if (room > 0) {
+            s.len += n;
+#if defined(__APPLE__)
+            if (s.len == want && n < room) break;
+#endif
+        }
         else vu_str_cat_bytes(&s, buf, (int64_t)n);
     }
+    (void)want;
     close(fd);
     if (e) { *err = vu_errf("can't read '%.1000s': %s", p, strerror(e)); drop_Str(&s); free(p); return false; }
     free(p);

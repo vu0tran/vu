@@ -1,0 +1,59 @@
+# attack: presize on lists of every kind of element: optionals, owned closures (not presized: a closure in the body), maps, enums with payloads, sets, tuples, lists of lists, and a plain struct the struct-of-arrays rewrite may split into columns
+# expect: output 48 234 234 e,n0,wt3,n8,e,wt9,n2,e,n4,n6,n10,e,n12 35 591 s0s1s2s3s4s5s6s7s8s9s10s11s12 a5b5a0b0a3b3a8b8a1b1a9b9a2b2a7b7a4b4a6b6a10b10a11b11a12b12 999500 1999000
+type Tok:
+  Num(value: Int)
+  Word(text: Str)
+  End
+
+type P:
+  x: Float
+  y: Float
+  k: Int
+
+fn show(t: Tok) -> Str:
+  match t:
+    Num(v): return "n{v}"
+    Word(w): return "w" + w
+    End: return "e"
+
+fn main():
+  let src = [5, 0, 3, 8, 1, 9, 2, 7, 4, 6, 10, 11, 12]
+  var opts: [Int?] = []
+  for x in src: opts.push(x if x % 3 != 0 else nil)
+  var fns: [fn(Int) -> Int] = []
+  for x in src: fns.push(own fn(y: Int) => y * x)
+  var maps: [{Str: Int}] = []
+  for x in src: maps.push({"k": x, "d": x * 2})
+  var toks: [Tok] = []
+  for x in src: toks.push(Num(x) if x % 2 == 0 else (Word("t{x}") if x % 3 == 0 else End))
+  var sets: [Set[Int]] = []
+  for x in src: sets.push({x, x + 1, x % 4})
+  var tups: [(Str, Int)] = []
+  for i, x in src: tups.push(("s{i}", x * i))
+  var lls: [[Str]] = []
+  for x in src: lls.push(["a{x}", "b{x}"])
+  var ps: [P] = []
+  for i in 0..2000: ps.push(P(float(i) * 0.5, float(i % 7), i))
+  var sx = 0.0
+  for i in 0..ps.len: sx += ps[i].x
+  var sk = 0
+  for p in ps: sk += p.k
+  var tot = 0
+  for o in opts:
+    if v = o: tot += v
+  var ft = 0
+  for f in fns: ft += f(3)
+  var mt = 0
+  for m in maps: mt += m["k"] + m["d"]
+  var ts: [Str] = []
+  for t in toks: ts.push(show(t))
+  var st = 0
+  for s in sets: st += s.len
+  var tt = 0
+  var tn = ""
+  for t in tups:
+    tt += t.1
+    tn += t.0
+  var ls = ""
+  for l in lls: ls += l[0] + l[1]
+  print("{tot} {ft} {mt} {",".join(ts)} {st} {tt} {tn} {ls} {sx} {sk}")

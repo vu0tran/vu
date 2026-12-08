@@ -1,0 +1,41 @@
+# attack: """ strings expanded in place: several in one file, quotes in a comment, a string and a Byte before them, text lines holding """ not at their start, blank lines, a raw one, an empty one, one with more after its closing line
+# expect: output [a|  b|c "{x}" """ here] [1 + 2 = 3] [raw {x} \n] [] [x||y] [q"""] [L]
+fn tag(s: Str) -> Str:
+  return "[" + s.replace("\n", "|") + "]"
+
+fn main():
+  let x = 5
+  var out: [Str] = []
+  # a comment with """ in it, and a string with two quotes: "" and a Byte '"'
+  let q = '"'
+  let s0 = "a \"\" b"
+  let a = """
+    a
+      b
+    c "{{x}}" """ here
+    """
+  out.push(tag(a))
+  let b = """
+    1 + 2 = {1 + 2}
+    """
+  out.push(tag(b))
+  let c = r"""
+    raw {x} \n
+    """
+  out.push(tag(c))
+  let d = """
+    """
+  out.push(tag(d))
+  let e = """
+    x
+
+    y
+    """ + ""
+  out.push(tag(e))
+  let f = """
+    q"""
+    """
+  out.push(tag(f))
+  let h = "L" if s0.len == 6 and q == '"' else "?"
+  out.push(tag(h))
+  print(" ".join(out))

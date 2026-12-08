@@ -1,0 +1,45 @@
+# attack: fs.read (on macOS now no read after the one that stops at fstat's size): a FIFO with a writer (no size: pieces until the end), symlinks to a file and to a folder, a file rewritten shorter, longer and empty between reads, sizes 1 and 4096 exactly, /dev/null: the same bytes and messages
+# expect: output fifo:hello fifo sym:5:hello symdir:Is a directory shrink:3:abc grow:70000:true empty:0 one:1:z page:4096:true null:0
+fn main(fs: Fs, os: Os) throws:
+  let d = fs.temp_dir()?
+  var out: [Str] = []
+  let _ = os.run(["mkfifo", d + "/p"])?
+  let _ = os.run(["sh", "-c", "printf 'hello fifo' > '" + d + "/p' &"])?
+  let f = fs.read(d + "/p") else "?"
+  out.push("fifo:" + f)
+  fs.write(d + "/a.txt", "hello")?
+  fs.mkdir(d + "/sub")?
+  let _ = os.run(["ln", "-s", "a.txt", d + "/l"])?
+  let _ = os.run(["ln", "-s", "sub", d + "/ld"])?
+  let s = fs.read(d + "/l") else "?"
+  out.push("sym:{s.len}:" + s)
+  match fs.read(d + "/ld"):
+    ok(t): out.push("symdir read {t.len}")
+    err(e): out.push("symdir:" + e[e.rfind(": ") + 2..e.len])
+  fs.write(d + "/a.txt", "abcdefghij")?
+  let _ = fs.read(d + "/a.txt")?
+  fs.write(d + "/a.txt", "abc")?
+  let t = fs.read(d + "/a.txt")?
+  out.push("shrink:{t.len}:" + t)
+  var big = ""
+  for i in 0..70000: big += "q"
+  fs.write(d + "/a.txt", big)?
+  let g = fs.read(d + "/a.txt")?
+  out.push("grow:{g.len}:{g == big}")
+  fs.write(d + "/a.txt", "")?
+  let z = fs.read(d + "/a.txt")?
+  out.push("empty:{z.len}")
+  fs.write(d + "/a.txt", "z")?
+  let o = fs.read(d + "/a.txt")?
+  out.push("one:{o.len}:" + o)
+  var pg = ""
+  for i in 0..4096: pg += str([byte(i % 200 + 32)])
+  fs.write(d + "/a.txt", pg)?
+  let q = fs.read(d + "/a.txt")?
+  out.push("page:{q.len}:{q == pg}")
+  let n = fs.read("/dev/null")?
+  out.push("null:{n.len}")
+  for x in ["p", "a.txt", "l", "ld"]: fs.remove(d + "/" + x)?
+  fs.remove(d + "/sub")?
+  fs.remove(d)?
+  print(" ".join(out))

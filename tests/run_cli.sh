@@ -436,5 +436,21 @@ for k in 1 2 3; do
   [ $rc -eq 1 ] && [ -n "$out" ] && [ "$out" = "$want" ]; check "check: an error in a loop with a parallel form ($k) is build's" $? "rc=$rc out=[$out] build=[$want]"
 done
 
+# functions that run at most once, at the end of the process (onecall_prepare in c5_build.vu), skip
+# their last frees, as main does; a once function followed by a loop (setup) or by a call of the
+# program's functions keeps them, and so does a function called in a loop, twice, recursively, through
+# a closure or a function value, in a comprehension or a while condition, from a function called in a
+# loop, or as x.f()
+$VU build targeted/3850_onecall_drops.vu -o "$work/oc" --emit-c "$work/oc.c" >/dev/null 2>&1
+out=$(python3 -c '
+import re, sys, bisect
+s = open(sys.argv[1]).read()
+heads = [(m.start(), m.group(1)) for m in re.finditer(r"\n(?:VU_FN |static )[^\n;]*?\b(fn_\w+|vu_main)\(", s)]
+pos = [h[0] for h in heads]
+idx = [bisect.bisect_right(pos, m.start()) - 1 for m in re.finditer(r"VU_EXIT_DROP\(", s)]
+print(" ".join(sorted({heads[i][1] for i in idx if i >= 0})))
+' "$work/oc.c" 2>&1)
+[ "$out" = "fn_last_inner fn_last_phase vu_main" ]; check "build: only functions that run at most once, at the end, skip their last frees" $? "out=[$out]"
+
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]

@@ -1,0 +1,19 @@
+# attack: a loop of 2^40 passes whose every pass pushes, stopped by an index panic at its sixth pass: no room is asked for ahead of the pushes past VU_PRESIZE_MAX, so the panic is the index's, not running out of memory
+# expect: panic index 5 out of bounds for a list of length 5
+type Big:
+  a: Int
+  b: Int
+  c: Str
+
+fn main():
+  let xs = [1, 2, 3, 4, 5]
+  var small: [Int] = []
+  for i in 0..1000: small.push(i)
+  var total = 0
+  for x in small: total += x
+  var out: [Big] = []
+  var names: [Str] = []
+  for i in 0..(1 << 40):
+    names.push("n{i}")
+    out.push(Big(xs[i], i, "x"))
+  print("unreachable {total} {out.len} {names.len}")

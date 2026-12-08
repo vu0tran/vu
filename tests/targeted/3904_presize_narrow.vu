@@ -1,0 +1,29 @@
+# attack: presize on [Int] lists kept narrow: loops that carry a list past VU_NL_MIN (where pushes look at its values to narrow it, so no room is made ahead), widening values pushed after room was made at a narrower width, a narrowed list looped over into others, nested loops and two pushes a pass
+# expect: output 1200000 113251382 1500000 789331219 1200000 240331551 1500110 39338050 116660520 137276471 2547638
+fn h(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs: t = (t * 31 + x) % 1000000007
+  return t
+
+fn main():
+  var a: [Int] = []
+  for i in 0..600000: a.push(i % 100)
+  for i in 0..600000: a.push(i % 100 - 50)
+  var b: [Int] = []
+  for i in 0..1500000: b.push(i % 7)
+  var c: [Int] = []
+  for x in a: c.push(x * 1000000000000)
+  var d: [Int] = []
+  for i in 0..100: d.push(i)
+  for i in 0..10: d.push(i << 40)
+  for x in b: d.push(x - 3)
+  var e: [Int] = []
+  for i in 0..5:
+    for j in 0..i: e.push(i * j)
+  var f: [Int] = []
+  for x in e:
+    f.push(x)
+    f.push(-x)
+  var g: [Int] = []
+  for k, _ in {3: 1, 300: 2, 70000: 3, 5000000000: 4}: g.push(k)
+  print("{a.len} {h(a)} {b.len} {h(b)} {c.len} {h(c)} {d.len} {h(d)} {h(e)} {h(f)} {h(g)}")

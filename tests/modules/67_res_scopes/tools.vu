@@ -1,0 +1,30 @@
+fn twice(x: Int) -> Int:
+  return x * 2
+
+fn name() -> Str:
+  return "tools"
+
+fn run(n: Int) -> Str:
+  var out: [Str] = []
+  out.push("{twice(n)}")
+  if n > 0:
+    let twice = 100
+    out.push("{twice}")
+    for name in ["in", "loop"]:
+      out.push(name)
+    out.push(name())
+  out.push("{twice(n + 1)}")
+  let f = fn(twice: Int) -> Int => twice + 1
+  out.push("{f(5)}")
+  out.push("{twice(3)}")
+  match n:
+    1:
+      let name = "arm"
+      out.push(name)
+    _: out.push("other")
+  out.push(name())
+  while out.len < 12:
+    let twice = "w"
+    out.push(twice)
+  out.push("{twice(4)}")
+  return ",".join(out)

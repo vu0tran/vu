@@ -11524,3 +11524,572 @@ work (`VU_PARMAP=off`), but they are what makes its loops parallel.
 
 The whole targeted suite (tests/run_targeted.sh): 1,746 passed, 0 failed. The gate wasn't run on
 this branch.
+
+## Round 13A: allocation cost (branch vu-r13a)
+
+The goal was to find what share of real programs' work goes to allocating, freeing, drops, Str
+copies and similar bookkeeping, then cut the biggest part automatically, keeping output and
+behavior the same.
+
+**Where the time goes.** Below are the self samples (xctrace Time Profiler, release builds, several
+runs each) for each workload. "Runtime alloc/free" means the runtime's own free lists and carving
+(`vu_salloc`, `vu_sfree_`, `vu_lalloc*`, `vu_lfree_in`, `vu_lgrow`). "C malloc/free" means libmalloc.
+"Drops" means the `drop_*` functions, with their inclusive share in parentheses.
+
+| workload | C malloc/free | runtime alloc/free | drops | Str copy | memmove |
+|---|---|---|---|---|---|
+| vgolint -j 1 (x/tools) | 3.1% | 4.3% | 1.2% (1.7%) | 2.0% | 6.2% |
+| vuc check vuc.vu | 2.7% | 8.5% | 5.8% (8.8%) | 5.2% | 6.3% |
+| vuc build vuc.vu --emit-c | 2.1% | 7.2% | 5.6% (6.4%) | 4.1% | 9.0% |
+| vtsc | 2.5% | 2.9% | 1.6% (2.5%) | 0.7% | 1.8% |
+| vlint (1 thread) | 3.4% | 2.1% | 1.5% | 0.8% | 2.8% |
+| vjq --run-tests | 1.5% | 5.7% | 1.1% | 2.3% | 3.8% |
+
+About half of vgolint's memmove is list growth (realloc and copy on grow). The kernel takes 8.4% of
+vgolint, 6.4% of vtsc and 47.5% of vlint, which reads many small files. Other workloads:
+
+- `vjq -c .` allocates almost nothing (5.7% memmove).
+- The json example spends 4.3% in the runtime allocator.
+- binarytrees already uses regions.
+
+Allocator calls in vgolint -j 1 (counted with an instrumented runtime):
+
+| call | count |
+|---|---|
+| `vu_salloc` | 3.16 M |
+| `vu_sfree_` | 2.66 M |
+| `vu_lalloc` (out of line) | 3.45 M |
+| malloc above 1 KB | 113 K |
+| `vu_lgrow` (small) | 1.71 M |
+| `vu_lgrow` (realloc, mostly 4-16 KB) | 86 K |
+| `vu_str_dup` | 2.32 M |
+| `vu_str_grow` | 0.55 M |
+
+At the measured cycles per call, the allocator itself costs about 5-6% of vgolint's 9.8 G
+instructions. No single path dominates, so faster free lists would gain little.
+
+The compiler has the biggest share. `vuc check` makes:
+
+- 1.89 M `vu_str_dup` calls, 1.57 M of them for 16 bytes or less: token text, `n.name = t.v`, node
+  copies, and the code strings `gen` and `coerce` build.
+- About 2.7 M `vu_salloc` and 2.7 M `vu_sfree_` calls.
+
+One cost is easy to remove. When the work is done, `compile_source` frees the whole AST, the
+checker's maps and the generated code one by one. Skipping those frees with a C patch saved 2.4%.
+`main` already skips its last frees in release builds (`VU_EXIT_DROP`), but `compile_source` is a
+function called from `main`, so its frees ran.
+
+**Change 1: functions that run once, at the end of the process, skip their last frees, as `main`
+does.** `onecall_prepare` (c5_build.vu) finds the functions that run at most once per process and
+only at its end. To qualify, a function must:
+
+- be plain (not generic, not extern, not a method or operator);
+- be referenced exactly once in the program (no function values, no `x.f()` calls under the same
+  name);
+- be reached from `main` only through straight-line code: no loop, comprehension, lambda, spawn,
+  select, or parallel `if` may lie between them;
+- be followed by only light work up to the end of the process (`oc_stmt`, `oc_light_but`). Light
+  work means built-ins, lets, prints, and a `return` or `exit` with nothing heavy in it. It excludes
+  loops, closures, tasks, and calls of the program's own functions or methods. A branch that ends
+  in `exit` or `return` counts as light even when heavy code follows the `if`. The rule applies
+  transitively: a once function's own once callee must be followed only by light work in that
+  function. And the statement holding the call must not call another candidate.
+
+Such a function's drops at its end and at its `return`s are wrapped in `VU_EXIT_DROP`, just like
+`main`'s. Release builds therefore leave those values to process exit. Sanitizer and `--malloc`
+builds keep the frees, so LSan still sees every leak. Lambdas generated inside such a function don't
+inherit the flag.
+
+Because of the tail rule, a `setup()` called once before a server loop or a long computation never
+qualifies, so its data can't stay for the life of the process. (The first version of this change
+didn't have the rule; the coordinator asked for it.)
+
+The rule rules out vuc's `compile_source` in `vu build`, which runs the C compiler afterwards. For
+`vu check`, the compiler's own source now ends the process at the end of `compile_source` (`fin`):
+it writes the report and exits there, before the syntax tree and tables are freed. That moved the
+check path's existing `exit(0)` from `main` into `compile_source`.
+
+**Change 2: Str fields move at their last use.** `let e = r.err`, `x.f = r.name` and passing
+`r.name` to an `own` parameter used to copy the Str. Now the field is moved (`VU_MV`) when all of
+these hold:
+
+- it is the struct local's last use;
+- it is not in a loop the local lives outside of;
+- the struct isn't borrowed or frozen.
+
+A statement that names the struct several times still moves, if each mention is a different field
+path that isn't a prefix of another (`fp_ok`, c4_stmt.vu). An example is `f(r.a, r.b)`. A field
+mentioned twice is copied, and so is a field whose struct is used whole in the same statement.
+Closures and spawns in the statement turn the move off.
+
+**Measured.** Instructions retired, median of 5 alternated runs, release builds, on an M1 Max shared
+with another agent. Output md5 was identical for every workload and every run.
+
+| workload | before | after | |
+|---|---|---|---|
+| vuc check vuc.vu | 1.9471 G | 1.8771 G | -3.59% |
+| vuc build vuc.vu --emit-c | 2.3369 G | 2.3083 G | -1.22% |
+| vtsc | 3.9005 G | 3.8904 G | -0.26% |
+| vlint --type-aware | 4.3665 G | 4.3601 G | -0.15% |
+
+Every other workload moved by 0.04% or less: vgolint (-0.02%), vlint, all four vjq runs,
+binarytrees, nbody, fannkuch, nsieve, mandelbrot, spectralnorm, render and json. vlint (+0.25%) and
+json (+0.12%) came out above that in the 5-run series, but came in at -0.02% and +0.06% when
+measured again with 7 runs. vlint's C differs only in field moves and in `VU_EXIT_DROP`s at the end
+of one function.
+
+vuc emit gains less than it did with the first version of change 1 (-2.89%): `compile_source`'s
+data is now freed before the C compiler runs. Peak RSS didn't change, within run-to-run noise (vuc
+emit 654 MB in both).
+
+**Tried and dropped:**
+
+- Inlining `drop_Str`'s fast path at every call site: no instruction saving, and a 28% bigger binary.
+- A branch-aware version of change 1 that would also cover `load_program`. It was worth about 0.7%,
+  but it needs a path analysis.
+- Free lists above 1 KB: too few calls to matter.
+- Short-string optimization: measured worth up to the 5% Str-copy share, but it changes the layout
+  of every Str. It is not a change for this round.
+
+**Attack rounds.**
+
+1. tests/targeted/3850_onecall_drops covers once functions in a chain, early returns, nested once
+   calls, and a once function returning a Str. It also covers functions that must not qualify:
+   called in a loop, called twice, recursive, used through a closure, used as a value, called in a
+   comprehension or condition, called from a loop's function, and a function sharing its name with
+   a method called as `x.f()`.
+
+   I also added a run_cli check that builds the test with `--emit-c` and lists the functions whose
+   C contains `VU_EXIT_DROP`. It must be exactly the once functions and `vu_main`.
+
+   With the tail rule, the test gained these cases:
+   - a `setup()` followed by a loop in main: not marked;
+   - a once function followed by a call of another function: not marked;
+   - a once function inside a branch that ends in `exit(0)`, with a heavy loop after the `if`: marked;
+   - its own callee, followed by a loop: not marked;
+   - its last callee, in its `return`: marked.
+
+   The earlier phase functions, which are followed by other calls in main, are no longer marked.
+   The expected list is now `fn_last_inner fn_last_phase vu_main`.
+
+   Findings: the check's first version wrongly listed `fn_rec_depth`, because it counted the
+   runtime's `#define` lines as part of the last function. That was a bug in my check, not in the
+   compiler.
+
+2. tests/targeted/3851_field_moves covers moves in a branch, after a loop, into `own` parameters,
+   through a method call, with several fields in one call, and on a failing call. It also covers
+   cases that must copy: inside a loop, a struct frozen by a view, captured by a closure, the same
+   field twice, and the struct used whole in the same statement. The C was read for each case.
+
+   Findings: passing a Str field to an `own` parameter still copied it. The argument code took the
+   `vu_str_copy` path before the move check. Fixed in c3b_calls.vu.
+
+3. Both tests pass try.sh (ASan, UBSan, LSan, and the C audit). `tests/run_quick.sh` passed for:
+   - exit_drop, drop, region, onecall, throw, main_, fail_, early_ret: 52 programs;
+   - move, view, lend, soft, field, own_, borrow, str_, last_use, frozen: 310 programs.
+
+   This round found nothing.
+
+4. After the tail rule:
+   - `tests/run_quick.sh` passed 57 programs for exit_drop, drop, region, onecall, throw, main_,
+     fail_, early_ret, check, 3850 and 3851;
+   - run_cli passed 73, and failed only on `build --static`, which also fails on macOS without this
+     change;
+   - run_tools.py (vu test, vu lsp) passed 31;
+   - `vu check` still exits 0 on a good program and 1 with the error on a bad one;
+   - tests/run_memory.sh passed 9 with 0 failures.
+
+The whole targeted suite (tests/run_targeted.sh) passed 1,748 programs with 0 failures, and
+tests/run_memory.sh passed 9 with 0 failures, both before the tail rule. The gate wasn't run on this
+branch.
+
+Risk: a marked function's last locals stay allocated until process exit, the same as `main`'s. The
+tail rule means only light work can run in that time. That work is built-in calls, which can still
+allocate: a large `fs.read` after the call would add to peak memory.
+## Round 13B: list growth (branch vu-r13b)
+
+Round 13A put memmove at 6.2% of vgolint's time samples (about half of it list growth), 6.3% of
+`vuc check` and 9.0% of the compiler emitting its own C. Those are time samples; this round measured
+where the copies come from, and what they cost in instructions.
+
+**Where the copies come from.** Counted with an interposed `memcpy`/`memmove`/`realloc`
+(DYLD_INSERT_LIBRARIES, callers symbolized from a `-g` build's dSYM) and a runtime patched to count
+`vu_lgrow`'s copies by call site (vgolint -j 1 on x/tools, release, unsplit):
+
+- 5.97 M calls of `memcpy`/`memmove` from the program, 874 MB. Of the bytes, 408 MB are the C
+  library's `realloc` moving lists past 1 KB (82,600 reallocs, 4.9 KB on average: below 64 KB macOS's
+  allocator moves every realloc to another size class; from 64 KB up it mostly grows in place,
+  measured with a C loop), 104 MB small lists' grows (`vu_lgrow`'s copy, 913,000 calls), 81 MB
+  `vu_str_dup`, the rest small: 1.1 M Str map keys of 8 bytes on average copied into a map's arena
+  (`vu_akey`), 1.2 M list slices copied (`var part = xs[a..b]`, 13 bytes on average).
+- 1.79 M list grows that copy (by push site: the AST's ten columns in `ast.node`, `ssa.op`'s seven,
+  `for x in g.pk[pi].imps[fi]: imps.push(x)`, `for o, _ in fx.vals: vs.push(o)`, ...).
+- In instructions this is small: about 1.4% of vgolint's (some 15 instructions a call plus the bytes
+  at 16-32 a instruction); the time share is bigger because the big copies miss the cache. The
+  compiler checking itself: 1.31 M calls, 229 MB, mostly Str copies of 100-300 bytes (`vu_str_dup`,
+  `vu_str_cat`, `vu_join`), 348,000 list grows.
+
+**Change 1: presize.** A loop whose every pass pushes to a list now makes the list's room before it
+starts: `for x in xs`, `for i, x in xs`, `for k, v in m` (the map's live count: removed entries skip
+the body), `for i in a..b` and `a..=b`, and so comprehensions without an `if`. Each push must be a
+statement of the body itself (not under an `if` or in an inner loop), the body has no `break`,
+`continue`, `return`, `?`, `fail`, closure, nested function, `spawn` or `select`, and nothing else in
+the body or the loop's header names the list's variable (not even a declaration or an argument of the
+same name). A list pushed k times a pass gets k times the passes. Several lists pushed in one body
+each get theirs (`ssa`-style columns, and struct-of-arrays columns). `VU_PRESIZE` (rt/runtime.c)
+doubles the list's capacity, or a first buffer's (`VU_CAP0`), until the elements fit: the same
+capacity the pushes would have reached, so the list ends with the same buffer size, made in one
+allocation with no copies on the way, and peak memory doesn't change. A loop stopped early by a panic
+is the exception: its list then holds room it never used; lists that would pass `VU_PRESIZE_MAX` (64
+MB) are left to their pushes, so a loop of 2^40 passes that panics at its sixth still panics with the
+index message and doesn't run out of memory first. `[Int]` lists kept narrow get `VU_NPRESIZE`, at
+their width, and only below `VU_NL_MIN` (past it the pushes look at the values to narrow the list).
+Range loops already fused (`for i in a..b: xs.push(e)` of plain values) and copy loops keep their own
+reservation. Lists kept as bits, in a `Shared` value, or reached through an index aren't presized.
+
+vgolint's copying grows 1.79 M -> 1.25 M (bytes 625 -> 501 MB), the compiler checking itself 348,000
+-> 181,000. What's left in vgolint is builders that push one element per call into columns (`ast.node`,
+`ssa.op`, `nb`), where no loop knows the count.
+
+**Change 2: small copies inline.** `vu_move_small` copies up to 16 bytes with loads before stores (so
+it is a memmove too) for the fused copy loops (`for i in a..b: out.push(src[i])`, vjq's literals:
+47,000 of 1 byte and 117,000 of 22 in its tests), and `vu_akey` copies keys up to 32 bytes with
+`vu_copy_mid`. Tried and left out: list slices copied with `vu_copy_mid` (`vu_sub`): vgolint +0.3%
+(the bigger body changed how clang compiled its callers).
+
+After both, vgolint's calls of `memcpy`/`memmove` are 4.32 M (from 5.97 M), 744 MB (from 874), realloc
+copies 347 MB (from 408), and memmove's share of its time samples 5.06% (from 5.83%; xctrace, 5 runs
+each, about 4,800 samples).
+
+**Measured** (instructions retired, medians of 7 alternated runs against the branch's start, macOS
+arm64 shared with another agent's gate; every output the same by md5):
+
+| program | before | after |
+|---|---|---|
+| vgolint -j 1 (x/tools) | 9.642 G | 9.545 G (-1.01%) |
+| vjq -c . (22 MB) | 2.110 G | 2.092 G (-0.88%) |
+| vjq's tests | 0.948 G | 0.944 G (-0.38%) |
+| vjq `[..|numbers]|add` | 2.677 G | 2.669 G (-0.32%) |
+| vlint --type-aware, 1 thread | 4.376 G | 4.363 G (-0.28%) |
+| vlint, 1 thread | 2.092 G | 2.087 G (-0.23%) |
+| the compiler checking itself | 1.935 G | 1.931 G (-0.17%) |
+| the compiler emitting its C | 2.415 G | 2.413 G (-0.07%) |
+| vtsc | 3.862 G | 3.865 G (+0.09%; its runs spread ±0.5%) |
+| vjq group_by, paths; json; the seven examples | | within ±0.05% |
+
+Peak memory (maximum RSS) the same within run-to-run spread (vgolint 409 MB both; vtsc 270-291 MB in
+both builds).
+
+**Attack rounds.**
+1. 3900 (element, range, `..=` and map loops with removed entries, comprehensions with and without
+   `if`, several lists and fields, a list pushed twice a pass, a var parameter, a generic function,
+   nested lists, every length 0-40 around the doublings), 3901 (2^40 passes pushing two lists,
+   panicking at the sixth: the index panic, 47 MB peak as before), 3902 (shapes presize must leave
+   alone: `for var` elements pushed, a push reading its own list, two lists reading each other, pushes
+   under `if`, after `continue`, before `break`, an inner `while` with `break`, `?` failing part way,
+   the struct replaced in the body, a closure), 3903 (lists built in tasks and sent to main, and in a
+   par loop's passes; also under ThreadSanitizer), 3904 (narrow lists carried past VU_NL_MIN, widening
+   values after room was made narrow, nested loops). Expected values from Python, the same output as
+   the branch's starting compiler, try.sh clean (ASan/UBSan/LSan, C audit). Found nothing. While
+   writing them I found the first version left out a list whose loop header named a field of the same
+   name (`for x in g.pk[pi].imps[fi]: imps.push(x)`: the check for other uses counted field names);
+   now a field's name doesn't count. My own test mistakes (a deadlocking channel size, syntax) aren't
+   counted.
+2. 3905 (elements of every kind: optionals, owned closures, maps, enums with payloads, sets, tuples,
+   lists of lists, a plain struct split into struct-of-arrays columns, each column presized), 3906
+   (lists reached through `for var`, `match var`, `if var`, a recursive tree's kids, a var parameter
+   from recursion), 3907 (fused copies of every length to 40 from a Str, between lists and from a list
+   into itself; Str map keys of every length to 300); 3900, 3904, 3905 and 3907 also built split into
+   40-line parts (`VU_SPLIT=always`), the same output. Found nothing.
+
+tests/run_quick.sh over the targeted tests about pushes, growth, narrow lists, struct-of-arrays,
+comprehensions, fused and copy loops, maps and keys: 165 and 190 passed, 0 failed.
+
+The whole targeted suite (tests/run_targeted.sh): 1,771 passed, 0 failed. tests/run_memory.sh: 9
+passed, but it reads resident memory from /proc, so on this Mac it passes without measuring; Linux
+(glibc's allocator) wasn't checked. The gate wasn't run on this branch.
+
+## Round 13E: file-system cost (branch vu-r13e)
+
+The goal was to make programs that read many files faster through the runtime and the standard
+library, automatically. Round 13A had measured vlint spending 47.5% of its time in the kernel.
+
+**Where the time goes.** Syscalls were counted and timed per call with an interposer
+(`DYLD_INSERT_LIBRARIES`, wall time in each libc call; `sample` and `xctrace` can't see the kernel
+here, and dtruss needs root). Times are on this M1 Max, warm caches, shared with another agent.
+
+| workload | files | calls a file | the kernel's share |
+|---|---|---|---|
+| vlint, 1 thread, 74 JS packages (`-c {}` `--disable-nested-config`) | 38,328 files, 5,860 folders | open, fstat, read, read (0), close | 1.0 s of 3.6 s: open 0.67-0.75 s (17-19 us each), opendir 0.07-0.11 s, getdirentries 0.035 s, read 0.075 s, fstat 0.028 s, close 0.015 s |
+| vlint, all threads, the same | the same | the same | 3.2-3.5 s of system time in 0.92 s: open 3.0 s of it (78 us each, contending) |
+| vknip, a generated 60-package monorepo | 18,790 opens | open, fstat, reads, close (its own C) | 1.8-2.7 s of system time in 0.57 s: open 1.54 s (82 us each) |
+| vgolint -j 1 (x/tools) | 2,327 opens, 686 folders | the same as vlint | 0.12-0.24 s of about 1 s |
+
+What a call costs here (microbenchmarks, 20,000 to 1,000,000 calls): open and close of `/dev/null`
+7.4 us, of a source file 11-17 us, a failed open 0.7-1.3 us, stat 0.8-2 us, fstat 0.36 us, a read at
+the end of a file 0.36 us, getppid 0.11 us. So nearly all the cost is in the successful opens, and
+every successful open pays at least 7.4 us, whatever the path, the flags (`O_NOFOLLOW`,
+`O_NONBLOCK`, `O_EVTONLY`) or whether it's relative to an open folder (`openat`: no gain). Opens on
+several threads contend: 4 threads 3.6 us of wall time an open, 8 threads 9.7 us. Nothing in the
+runtime can make an open cheaper; it can make fewer calls.
+
+**Change 1: fs.read makes 4 calls a file on macOS, not 5.** The buffer fstat sizes gets a byte to
+spare, and a read that stops short at exactly fstat's size is the end, as the read returning 0 after
+it would have said (a regular file's read stops short only at its end). A file that grew since fstat
+fills the spare byte and is read on as before; one that shrank reads short of the size and goes on to
+the read that returns 0. `dir.read` does the same, and reads straight into a buffer of fstat's size
+instead of 64 KB pieces appended to a growing string. Linux keeps the last read: its pseudo-files'
+sizes say little, and a call there costs a tenth of what it does on macOS.
+
+**Change 2: eprint writes a line in one call.** stderr has no buffer, so the text and its newline were
+two writes (1.1 us a line to /dev/null, 3.4 to a file); a line under 1 KB is now copied with its
+newline into a buffer on the stack and written once (0.58 and 1.9 us). Longer lines are written as
+before.
+
+**Change 3: std/dir opens a path in one openat on macOS.** Without openat2, `dir` walked a path one
+name at a time, opening each folder on the way: `d.read("a/b/c/d.txt")` was four opens. On macOS a
+path of plain names (no empty, `.` or `..` name, none too long, trailing slashes dropped as the walk
+drops them) is now opened with one `openat(O_NOFOLLOW_ANY)`, which refuses a symlink anywhere on the
+path as the kernel resolves it, so nothing outside the folder is reachable, as before. The walk
+opened each folder for reading, so a folder that can be searched but not listed stopped it (EACCES);
+each folder on the way is checked first with a stat (0.8 us) against its permission bits, for the
+class the process is in (owner, group, others; a supplementary group counts as unsure). A creating
+open (`save`) opens its folder that way and the last name in it as the walk does. Any other path,
+and any failure, goes to the walk, which does what it always did and gives its error.
+`VU_DIR_WALK=1` turns this off, as it turns openat2 off on Linux. (`faccessat` would ask the kernel,
+ACLs too, but cost 6 us, as much as the opens saved.)
+
+**Measured** (median of 7 alternated runs, [min-max], the same stdout by md5 in every run):
+
+| workload | before | after |
+|---|---|---|
+| dir.read of 20,000 files 5 folders deep (wall) | 1.020 s [1.02-1.05] | 0.400 s [0.40-0.41] (-61%) |
+| the same, instructions | 12.70 G | 4.70 G (-63%) |
+| 5,000 `dir.save`s and `dir.read`s 6 folders deep (one run each, wall) | 0.92 s, 60,026 opens | 0.47 s, 15,025 opens |
+| fs.read of 38,053 files (wall) | 0.670 s [0.66-0.69] | 0.650 s [0.65-0.67] (-3.0%) |
+| the same, instructions | 8.066 G | 7.936 G (-1.6%) |
+| vlint, 1 thread, 38,328 files (wall) | 3.420 s [3.39-3.66] | 3.380 s [3.37-3.90] (-1.2%) |
+| the same, system time / instructions | 0.92 s / 37.83 G | 0.90 s / 37.69 G (-0.4%) |
+| vlint, all threads (wall; instructions) | 0.95 s; 38.27 G | 0.95 s; 38.13 G (-0.4%) |
+| vknip on the generated monorepo (wall; instructions) | 0.57 s; 11.84 G | 0.57 s; 11.77 G (-0.6%) |
+| vgolint -j 1 (x/tools; instructions) | 9.258 G | 9.254 G (-0.0%) |
+| the compiler checking itself (5 runs, both built the same way) | 1.8665 G | 1.8682 G (noise) |
+
+The examples' C differs from before only in `vu_fs_read` and `vu_eprint`. vlint and vgolint read
+their files with fs.read and list folders with their own C (readdir, d_type), and vknip reads with
+its own C, so the runtime's changes reach them only through fs.read.
+
+**Tried and dropped:**
+
+- Listing folders with getattrlistbulk instead of readdir: 22-31 us a folder against 18.
+- Dropping fstat (reading into a growing buffer): the size is what lets a read into a buffer of the
+  right size end the file; without it the read returning 0 is needed again, and a copy.
+- A cap on concurrent opens, as vlint and vknip spend most of their system time in contending opens:
+  on 10 threads that read 38,053 files with 46 us of work each, a condition variable capping opens
+  at 1, 2 or 4 took 0.95-2.4 s against 0.85 s uncapped (system time 1.5-2.1 s against 2.9-3.2), and a
+  spin with sched_yield raised system time (3.3-5.8 s). The CPU it saves isn't worth the wall time.
+- mmap for large files: a Vu Str owns malloc'd memory, and the copy read makes is 75 ms of 227 MB
+  in vlint's 3.4 s.
+- `openat` relative to an open folder for fs.read: no gain (19.1 against 18.9 us a file).
+
+**Attack rounds.**
+
+1. Targeted tests 4000 (fs.read of a FIFO with a writer, symlinks to a file and to a folder, a file
+   rewritten shorter, longer, empty, 1 and 4,096 bytes, /dev/null), 4001 (dir paths several folders
+   deep: doubled slashes, `.`, trailing slashes, a missing or non-folder name midway, a name too
+   long, 0 to 70,001 bytes, save and mkdir deep; also run with `VU_DIR_WALK=1`, the same) and 4002
+   (eprint of 0, 5, 1,023, 1,024, 4,096 and 100,000 bytes, a newline and a zero byte inside, between
+   prints, read back from a run of the program). Expected values from Python; try.sh clean
+   (ASan/UBSan/LSan, C audit). The existing fs and dir tests (3202 among them: sizes 0 to 200,001)
+   pass. Found nothing in the runtime; the first dir version was slower than the walk, as
+   `O_NOFOLLOW | O_NOFOLLOW_ANY` together is EINVAL on macOS and every path fell back (found by
+   counting openat calls, not by a test: the results were right).
+2. Differential, old against new and fast against `VU_DIR_WALK=1`: 37 paths times 4 operations
+   (symlinks to inside, outside and absolute targets, `..`, a FIFO, a `--x` and a `000` folder, an
+   unreadable file, names of 300 bytes, sizes 0 to 1,000,001), the same output; 150 random trees of
+   40 entries (folders, files, symlinks, FIFOs; folder modes 000, 100, 300, 311, 351, 355, 511, 711,
+   755; unreadable files) with their paths varied (`//`, `./`, `/.`, trailing `/`, `/..`, a missing
+   name), read, list, info, link_info and real on 10,491 paths, and 120 more with save, save to a
+   new name and mkdir on 8,366: no difference. Paths of 1,000 to 2,100 bytes around PATH_MAX (the
+   fast way leaves those over 1,023 to the walk): the same. Found nothing.
+3. Races: a folder on the path and its parent swapped for symlinks to a folder outside, as fast as
+   Python can, during 100,000 reads: errors and the right file, never the outside file (fast way and
+   walk both). A file appended to and truncated during 8,000 fs.reads (release and sanitizer builds):
+   every read a whole run of lines, as before. `fs.read("/dev/stdin")` from a file (fstat's size; the
+   offset shared, so short of it after `os.read_stdin(3)`), a pipe and /dev/null: the same as before.
+   Found nothing.
+
+tests/run_quick.sh over fs, dir, eprint and read tests: 95 passed, 0 failed. tests/run_cli.sh: 73
+passed, 1 failed (`build --static`, which macOS can't link, as before). tests/run_mcp.sh (the MCP
+filesystem server on std/dir, plain and sanitizer builds, three seeds of 300 rounds against the
+reference Node server, its reference installed by the script with npm): 986 answers the same in
+each of the six runs. The whole targeted suite (tests/run_targeted.sh): 1,776 passed, 0 failed. The
+gate wasn't run on this branch.
+
+Not checked: Linux. Its fs.read path is unchanged (`#if defined(__APPLE__)`), std/dir's fast way is
+macOS only, and eprint's change is plain stdio. Group-readable folders of another owner through a
+supplementary group, ACLs that deny listing a folder its mode bits allow, and sandbox profiles: the
+fast way decides from mode bits alone, so a folder whose ACL denies listing but allows search would
+now be passed through on macOS (as openat2 does on Linux) where the walk stopped with EACCES.
+## Round 13D: checker speed (branch vu-r13d)
+
+The goal was to make `vu check`, the front end of `vu build`, and the editor's check on every edit
+faster, keeping every diagnostic (message, line, order) and the emitted C byte for byte the same.
+
+**Where the time went.** The profile used `/usr/bin/sample` on a build that runs the check over and over
+(xctrace couldn't record: another session held the kernel's counters). Self time of `vuc check vuc.vu`
+and `vuc check vlint.vu` was spread thin. These were the largest parts:
+
+- the lexer, 7-8%;
+- `count_names` (which names each statement mentions, walked again for every enclosing block), 3.5-4.5%;
+- module-name resolution, about 4.5% on vuc.vu (a plain file, where every name stands for itself);
+- `parse_binary` and `parse_postfix`, whose lookahead copied tokens;
+- `tkind`, the type caches and `lookup`, 2-3% each;
+- `presize` with nine walks for leaving statements, 1.4%;
+- `str_dup` and memmove, spread over many callers.
+
+`vu check --index`, the check the language server runs on every edit, did much more work than
+`vu check`. It wasn't lean: it ran every optimization analysis and generated the full C, which made it
+2.6-3.1 times the work of a plain check.
+
+**Changes.** None of them is visible from outside, apart from the index entries described in the last item.
+
+- **Parser lookahead.** Lookahead reads tokens in place (`pk`, `pv`) instead of copying them, and binary
+  and comparison operators are recognized without copying the token.
+- **Lexer.**
+  - A line is moved out of the list instead of copied.
+  - `rstrip` runs only when a line ends in white space.
+  - Tabs are found without slicing.
+  - White space and comment tokens are never sliced.
+- **Searching and checking without copies.**
+  - `find_sub` uses memmem.
+  - Default arguments are filled without copying the callee's parameters.
+  - `load_program` reports through the file's own context instead of copying it.
+  - Each file's lines are kept once instead of twice.
+- **`"""` strings expanded in place.** Only lines that contain `"""` are examined, and the text between
+  them is copied in one piece.
+- **Named arguments.** When no function has a default value, only functions called with named arguments
+  are walked. The parser counts both.
+- **Self-recursion.** Self-recursion is found from the tokens of a function's body. This applies to lean
+  builds with memoization off (vu check, debug builds); everything else is unchanged.
+  `VU_SF_CHECK=1` panics if the token classification ever disagrees with the tree walk it replaces.
+  It was run over every test program and the big programs without a panic.
+- **Module resolution.**
+  - A single map of live scopes replaces the stack search.
+  - In a plain file, a type name with no module part is returned as it is.
+- **Small fixes.**
+  - `str_fold` and `drop_leftmost` copy only what they use.
+  - Loop versioning skips its scan when no copy can be made.
+  - `presize` finds leaving statements in one walk.
+- **`vu check --index` runs lean, like `vu check`.** The index and its diagnostics come from the front end.
+  - The diagnostics are identical for every test program.
+  - The index entries for variables are now the front end's view of the file. They used to include
+    variables declared in the optimizer's own copies of loops:
+    - parallel-reduction copies (`parred__LO27`, ...);
+    - unordered-loop copies;
+    - tiled copies;
+    - versioned copies, listed again.
+
+    The language server offered those names in completion.
+  - The map-copy loop rewrite (`for k, v in m: d[k] = v`) is skipped under `--index`. The index therefore
+    lists its `k` and `v`, which it missed whenever no parallel copy happened to declare them.
+  - `vuc.vu`'s `for var q in pending` loop variable is now listed too.
+
+**Numbers.** Instructions retired, median of 5 alternated runs. The comparison is the branch's starting
+compiler and the final one, both from build.sh.
+
+| `vu check` | before | after |
+|---|---|---|
+| the compiler (vuc.vu) | 1.702 G | 1.517 G (-10.9%) |
+| vgolint (golint/main.vu) | 2.227 G | 1.942 G (-12.8%) |
+| vlint (ts/vlint.vu) | 6.929 G | 5.948 G (-14.2%) |
+| vtsc (ts/vtsc.vu) | 3.959 G | 3.379 G (-14.7%) |
+| examples/nbody.vu | 0.0196 G | 0.0191 G (-2.7%) |
+
+| `vu check --json --index` (the language server) | before | after |
+|---|---|---|
+| the compiler | 4.485 G | 1.594 G (-64.5%) |
+| vgolint | 6.197 G | 1.982 G (-68.0%) |
+| vlint | 15.867 G | 6.106 G (-61.5%) |
+| vtsc | 9.223 G | 3.465 G (-62.4%) |
+
+Wall time is in the same direction: vuc check vuc.vu took 0.19 s before and 0.16 s after, and vlint.vu
+0.77 s before and 0.65 s after (single runs on a shared machine).
+
+**Checking that nothing changed.** Each step was compared with a snapshot made by the starting compiler.
+The snapshot covers every program in tests/targeted, tests/selfhost, tests/modules, tests/memo,
+tests/net and examples, and holds for each:
+
+- `vu check` output and exit status;
+- `vu check --json`;
+- the release C (`--emit-c`).
+
+For the four big programs, it also holds `vu check --checks` and the debug C. Every step matched
+byte for byte. The only differences were the new tests, which the starting snapshot doesn't have.
+
+`--index` was compared separately over the same programs:
+
+- The diagnostics and exit statuses match.
+- In 1,296 files, the index matches.
+- In 380 files, it differs only by repeated entries.
+- The rest differ only by the compiler-made names described above, and by the map-copy and
+  `for var` variables the old index missed.
+- In 14 tiled programs, the order changed: the tile copies used to be checked first.
+
+**Attack rounds.**
+1. `"""` strings:
+   - 3950 (several in one file, `"""` in a comment, a string and a Byte before them, text lines that hold
+     `"""` but not at their start, blank lines, a raw one, an empty one, one with more after its closing
+     line);
+   - 3951 (the line numbers of an error after `"""` strings);
+   - 400 generated programs with `"""` strings in random places and indentations, which gave the same
+     check output and C as the starting compiler.
+
+   Found nothing. While I was writing the lexer change, the snapshot caught one of my own mistakes (a tab
+   test that read -1 as "before the indent"). It never reached a commit.
+2. Named arguments and defaults:
+   - 3952 (named arguments with no default anywhere: out of order, mixed with positional ones, in a nested
+     function, a lambda, an impl, struct construction, and a local shadowing a function);
+   - 3953 (the first bad named call in the file is still the one reported);
+   - 3954 (a program whose only defaults are a nested function's).
+
+   Self-recursion:
+   - 3955 (functions that call themselves only inside an interpolation, through a nested lambda, or under
+     another name's text, each with a 512-byte stack list).
+
+   Str chains:
+   - 3956 (Str `+` chains with interpolations at each end and in the middle, `s = s + ...` that appends and
+     that doesn't, and chains inside calls).
+
+   Module scopes:
+   - tests/modules/67_res_scopes (locals that shadow a module's own functions in nested blocks, loops, a
+     lambda's parameter, a match arm and a while body, with each use after the block naming the function
+     again).
+
+   Found nothing.
+3. The language server: two new checks in tests/run_tools.py.
+   - Hover on a map-copy loop's `k` and `v`.
+   - Completion inside a function with a parallel-reduction loop offers its variables and no name
+     containing `__`.
+
+   The starting compiler fails the second: it offered 13 `parred__` names. The branch passes both.
+
+tests/run_tools.py: 33 passed, 0 failed. VU_SF_CHECK=1 over every test program: no panic.
+
+The whole targeted suite (tests/run_targeted.sh): 1,780 passed, 0 failed.
+
+tests/run_selfhost.sh:
+- the fixed point, the compiler with its loops on threads, the seed alone and 121 of the 122 edge cases pass;
+- two checks fail here as before this round:
+  - "vuc_seed.c is stale": the script builds without build.sh's VU_MEMO=off;
+  - r22_13_chain_20000: Apple clang 21 crashes on it, with the starting compiler too.
+
+The gate wasn't run on this branch.
+
+**Risks.**
+- The self-recursion shortcut trusts a token scan. It is used only in lean builds with memoization off,
+  where the result only decides whether a function frees itself, and `VU_SF_CHECK` can verify it.
+- The named-argument shortcut relies on the parser's counts of default values.
+- The `--index` change alters the index's variable entries, as described above; nothing else reads them.
+- Instruction counts move by about 1% with how a binary was linked. The numbers above compare two
+  build.sh builds.
