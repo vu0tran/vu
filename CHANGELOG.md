@@ -11181,3 +11181,69 @@ Attack rounds:
 Every expected value was computed in Python, and try.sh was clean (ASan/UBSan/LSan, C audit).
 run_quick over the lending, view and borrowing tests passed (103). The whole targeted suite
 (tests/run_targeted.sh): 1,725 passed, 0 failed. The gate wasn't run on this branch.
+
+## Round 12B: runtime speed (branch vu-r12b)
+
+**Failed checks branch to their report (ARM64 release builds).** A small function with two
+bounds or overflow checks, like the accessor `g.pk[pi].t.k[n]`, saved and restored its frame record
+(x29, x30) on every call. It was three of its seven or so instructions. The cause: each failure
+path called a noreturn report (`vu_oob`, `vu_overflow`), and clang can move the save onto the cold
+path only when a function has a single such call. Now the failure paths jump with an inline-asm `b`
+to `vu_oob_j`, `vu_str_oob_j` and `vu_ovf_j` (`VU_OOB`, `VU_SOOB`, `VU_OVF` in `rt/runtime.c`).
+Their arguments go to x0-x2 through 16 bytes taken on the stack. The report never returns, so
+nothing needs the return address, and such functions have no frame. Messages and exit codes are
+unchanged. Debug, profile and sanitizer builds keep the calls (`VU_TRACE`, `VU_MALLOC`, ASan, TSan
+and MSan all turn it off, and so does `VU_NO_JUMP`), so their reports and backtraces don't change.
+
+**The thread-local fallback keeps x30 (macOS).** The slow path of a thread-local lookup
+(`_tlv_get_addr`) used a `blr` inside the inline asm, which clobbered x30. So any function whose only
+call was that lookup needed a frame, for example `drop_L_Int`, a free onto the thread's list. The
+lookup now lives in one out-of-line stub per variable (`_vu_tlvs_NAME`, emitted once, in part 0 of
+a split build). The asm reaches it with a `b` and keeps the way back in x17. The stub saves x17 and
+x30 below the 128 bytes a leaf function may use under sp.
+
+Instructions retired, release builds, the median of 9 alternated runs (5 for the rows marked *),
+with identical output (md5) in every run:
+
+| program | before | after |
+|---|---|---|
+| the compiler checking itself (`vuc check vuc.vu`) | 1.956 G | 1.930 G (-1.32%) |
+| vgolint -j 1 on x/tools | 9.824 G | 9.750 G (-0.75%) |
+| vjq --run-tests jq.test | 0.968 G | 0.961 G (-0.75%) |
+| vlint --threads=1 (vtests, probes) | 2.111 G | 2.102 G (-0.39%) |
+| vlint --type-aware | 4.290 G | 4.282 G (-0.19%) |
+| vtsc, generated modules (gx2) | 3.969 G | 3.951 G (-0.45%) |
+| vtsc -p, a real project | 3.866 G | 3.865 G (-0.01%) |
+| vtsc, the narrowing test | 0.3596 G | 0.3601 G (+0.15%) |
+| vjq on a big file, sums and group_by * | | -0.05%, -0.13% |
+| examples/json | 1.535 G | 1.538 G (+0.17%) |
+| the other five examples * | | -0.18% to +0.14% |
+
+All three measurements put examples/json above its baseline (+0.17% to +0.31%). The first version
+passed the arguments in fixed x0-x2 register variables, which made json +0.27% and moved
+the other programs about as much as the final version. Freeing the registers and moving them
+through the stack reduced json's regression only to +0.17-0.21%. The json example spends its time
+in code that has no such checks, so the remainder is probably layout.
+
+**Tried and dropped.** clang's `preserve_most` on the slow paths that hot code calls (`vu_grow_*`,
+`vu_lalloc`, `vu_lfree`, `vu_sfree_`). It moved callee-saved spills out of callers (vet.push_child,
+13 M calls in a vgolint run, went from four saved pairs to one), but the callees then save every
+register on each call, fast paths included. Results: the compiler checking itself +1.26%, vgolint
++0.19%, vjq +0.33% (vtsc on gx2 -1.04%). The bounds above, measured earlier for vgolint: removing
+every bounds check saves 10.3% and removing every overflow check 0.6%, so the checks' remaining cost
+is the comparisons themselves.
+
+Attack rounds:
+1. 3650: a two-check accessor fails on its second index after 21 good calls. 3651: an outer
+   index fails. 3652: a negative string index. 3653: an overflow in a two-operation function after
+   ten prints and a value at the edge. Built as release, the whole targeted suite with output or
+   panic expectations (1,205) behaved as in sanitizer builds. Found nothing.
+2. 3654: negating Int.min. 3655: a [Bool] list (the bit list's check) read past its end. 3656: an
+   index failure inside a task on another thread. 3657: Int.min / -1 after checked divisions that
+   don't overflow. Found nothing. My own mistake was a `m % -1` line, which is an overflow in Vu and
+   ended the test a line early. The same release run with the final compiler: 1,212 passed, 0 failed.
+Every expected value was computed in Python. try.sh was clean on all eight (ASan/UBSan/LSan, C
+audit). run_quick over jump/oob/overflow/bound/index/panic/range/task/thread/spawn passed 272/272.
+The ELF form was checked with clang `-target aarch64-linux-gnu` (frameless accessor, a JUMP26
+relocation to `vu_oob_j`). gcc on Linux ARM64 wasn't tried here (no cross compiler on this machine;
+CI builds it). The whole targeted suite (tests/run_targeted.sh): 1,744 passed, 0 failed. The gate wasn't run on this branch.
