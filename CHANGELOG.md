@@ -11181,3 +11181,94 @@ Attack rounds:
 Every expected value was computed in Python, and try.sh was clean (ASan/UBSan/LSan, C audit).
 run_quick over the lending, view and borrowing tests passed (103). The whole targeted suite
 (tests/run_targeted.sh): 1,725 passed, 0 failed. The gate wasn't run on this branch.
+
+## Round 12A: compile speed (branch vu-r12a)
+
+The goal was a faster `vu build` with nothing changed in the programs built: fewer instructions in the
+compiler's own work (checking, emitting C, the split build's bookkeeping) and in the C compiler.
+Profiled with `sample` on the compiler building vtsc, vlint, golint and itself.
+
+**Where emitting C went** (the C emitted is identical byte for byte before and after every change):
+- **The struct-of-arrays pass** (c4b_soa.vu) copied the whole program (`copy_node` of every function)
+  to rewrite it, and recorded every expression's type for its analysis. It now rewrites the program's
+  nodes in place (moving statements and kids, `soa_expr_own`), the type record (`ety_put`, c3_expr.vu)
+  keeps only types that name a candidate list (`[P]` found by a bracket scan over the candidates, not
+  a substring search per candidate) or a generic, and the analysis stops as soon as no candidate is
+  left (`soa_all_bad`, checked before the loops, per function and before choosing). vtsc, the one
+  big program where the rewrite applies, still builds twice as before (the first pass is discarded).
+- **Write paths** (`wp_prepare`) work on interned path ids (`WpIn`: each prefix of a dotted path
+  interned once, parents as ids) instead of strings cut and compared in every round; the same rounds,
+  the same cut at 6 parts and the same 256-path give-up, checked by dumping `g.wp` for vtsc, vlint,
+  golint and vuc before and after.
+- **The runtime's templates** (lists, maps, boxes) were Vu interpolations rebuilt for every
+  instantiation; `tools/gen_runtime.vu` now writes them as plain text filled by `rt_fill` (one pass,
+  only an exact `@@NAME@@` replaced).
+- **fj_split** (recursion split into forked halves) copied each level's statements; it moves them.
+
+**Where a split build's own work went** (`vu build` and `vu run` of a big program, before any C is
+compiled):
+- **SHA-256** (each part's C is hashed for its cache key) took a third of it. On a target with the
+  ARMv8 SHA2 instructions (`__ARM_FEATURE_SHA2`: every Apple CPU) the block function uses them
+  (`vsha256hq_u32`, rt/crypto.c); elsewhere the portable code is unchanged. Checked against Python's
+  hashlib on every length 0..300 and 2700 random lengths with random split `add`s, both versions, and
+  by tests/run_crypto.sh (602 passed).
+- **split_link** scanned every part's whole text a second time to rename the calls of the small
+  functions copied into it (`sp_rename`). `sp_refs`, which already scans each function once, now
+  records the offset of each call it sees, and a part's text is spliced from those (`sp_renamed`): a
+  function's text starts and ends outside any string or comment, so scanning it alone finds what
+  scanning the part found. (A first version kept the renamed set as an `[Int]` of stamps: the list
+  was kept narrow and the part loop versioned for it, 11,000 more lines of the compiler's own C. A
+  `[Bool]` reset after each part doesn't.) The parts are identical: compared file by file for the five
+  big programs and the examples, release and debug, and with `VU_SPLIT=always` for all 1,737
+  targeted tests.
+
+**Measured** (instructions retired, M1 Max shared with another agent, medians of 5 alternated runs;
+both compilers built by build.sh; `CC=true`; "emit" is `--emit-c` of the release C, "split" a
+`vu build` with a fresh cache, so its parts' bookkeeping and hashing are counted):
+
+| | main | vu-r12a |
+|---|---|---|
+| check vuc.vu | 1.760 G | 1.758 G (-0.1%) |
+| emit vuc.vu (release / debug) | 4.972 / 1.979 G | 4.335 G (-12.8%) / 1.980 G |
+| split build vuc.vu (release / debug) | 7.870 / 3.371 G | 5.522 G (-29.8%) / 2.746 G (-18.6%) |
+| check golint | 2.351 G | 2.350 G |
+| emit golint (release / debug) | 6.990 / 2.715 G | 6.347 G (-9.2%) / 2.718 G |
+| split build golint (release / debug) | 10.534 / 4.644 G | 7.856 G (-25.4%) / 3.810 G (-18.0%) |
+| check vlint | 7.260 G | 7.258 G |
+| emit vlint (release / debug) | 18.639 / 8.318 G | 15.909 G (-14.6%) / 8.289 G (-0.3%) |
+| split build vlint (release / debug) | 26.989 / 13.663 G | 19.391 G (-28.2%) / 11.230 G (-17.8%) |
+| check vtsc | 4.130 G | 4.132 G |
+| emit vtsc (release / debug) | 24.153 / 4.710 G | 15.118 G (-37.4%) / 4.718 G |
+| split build vtsc (release / debug) | 28.508 / 7.555 G | 16.870 G (-40.8%) / 6.256 G (-17.2%) |
+| nbody (check / emit / build) | 0.020 / 0.042 / 0.043 G | 0.020 / 0.041 / 0.042 G |
+
+The C compiler's part is unchanged for every program but those using SHA-256 (the same C, so the
+same clang work): the compiler's own source changed, so building the compiler got cheaper with it:
+bootstrapping from the seed (`cc -O2 vuc_seed.c`, cc1 instructions) 481.4 → 437.7 G (-9.1%); a cold
+release split build of vuc.vu's C 1,019 → 970 G summed over its parts, the biggest part 76.8 → 52.8 G
+(measured at the fourth commit; the later two changed only the runtime's SHA and split_link).
+
+The programs built: the emitted C is identical for every targeted test, module test, memo and net
+test, the examples and the big programs, except the SHA-256 block function where a program uses it.
+vgolint -j 1 on x/tools 9.818 → 9.802 G (md5 dbb0d775 every run); the six examples' C is identical.
+
+Tried and dropped (measured): not versioning hoisted loops that call user functions cut golint's C by
+7.9% but cost vgolint 0.66% (with a 150-node callee limit: 2.75% less C, +0.12%); -O2 for release
+parts is 18% cheaper for clang but changes the code; compiling small cross-part functions once out of
+line would have saved only about 3% of the lines; in debug parts, `-g` is 28% of clang's time and the
+`#line` directives 4%, but both are what debugging needs.
+
+**Attack rounds.**
+1. After each change, the emitted C (release and debug) compared with the previous compiler's for
+   vuc.vu, golint, vlint, vtsc and the examples, then for every targeted, module, memo and net test;
+   `--checks` output for the big programs; `g.wp` dumps; `vu new` templates. Found nothing (the
+   comparison script's first version flagged reject tests, which write no C: my mistake, fixed).
+2. 3602 (sha256 on every length 0..300, chained, with UTF-8, plus HMAC and PBKDF2), 3603 (struct lists
+   in the shapes the type record drops or keeps: a map of `[P]`, `[[P]]`, a struct field, `[P]?`, a
+   closure over `P`, a second struct `PP`), 3604 (three lists rewritten per field at once, named P, PP
+   and PPx), 3605 (write paths 8 structs deep through var parameters calling each other), 3606 (a
+   function writing more than 256 field paths), 3607 (fork-join splits inside if/else branches and a
+   loop of calls): outputs computed in Python, the C identical to main's compiler, try.sh clean
+   (ASan/UBSan/LSan, C audit). Found nothing.
+3. The split parts compared with the previous compiler's with `VU_SPLIT=always` for all 1,737
+   targeted tests, and for the big programs release and debug: identical.
