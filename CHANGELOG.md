@@ -11317,3 +11317,55 @@ Attack rounds:
    value. After the fix the quick set passed 226/226.
 Every expected value was computed in Python. try.sh was clean on all five (ASan/UBSan/LSan, C audit).
 The whole targeted suite (tests/run_targeted.sh): 1,749 passed, 0 failed. The gate wasn't run on this branch.
+
+## Round 12E: attacking probe fusion, the jumps to the report and the view steal (branch vu-r12d)
+
+**Probe fusion: a method call counts as a read only when it's the built-in.** pf_w took `m.keys()`,
+`m.values()`, `m.len()`, `m.count()`, `k.find()` and the rest of a list of read-only method names as
+reads of the map or the key, by name alone. But `x.f()` calls the program's own function `f` when no
+built-in of that name exists for x's type, and passes `&x` when its first parameter is `var`
+(method_call). The only built-ins on a map are `get` and `remove`, and an Int key has none. So
+`fn count(var m: {Int: Int})`, which inserts 100 keys, called as `m.count()` between two lookups of
+one key, left the entry pointer in place: the second `m[k]` read freed memory (ASan:
+heap-use-after-free) or gave a wrong value (a quick build printed 103079215209 for 5). `k.find()` with
+`fn find(var x: Int)` changed the key, and the next `m[k]` read the old key's value (22 for 32).
+pf_ro_call now asks what method_call asks: a name on the list is a read only when it's a built-in for
+the receiver's kind (`builtin_method`), or when no function of the program's own has that name
+(`method_fn`). The key's kind is kept with each entry's names (pf_names). vgolint's C is
+byte-for-byte the same as before the fix.
+
+Attack rounds (tests 3800-3803; every expected value was computed in Python):
+1. Probe fusion. These found nothing: a map changed through a struct passed by var and a method
+   with `var self`, a closure and a nested function reading the entry, `m[j] = m[k]` and
+   `m[j] += m[k]` inserting other keys (the value is computed before the insert, checked in the C),
+   values of struct, Str and list kinds rebuilt from the entry 200 times while the map grows, a
+   parallel map and an unordered loop reading the entry (their chunk functions declare entries of
+   their own), and locals that shadow a key (an error in Vu). It found one bug: functions of the
+   program's own named like read-only built-ins (above). 3800 covers `count`, `find`, `keys` with
+   `values`, and `lines` on a field chain. The old compiler printed `70 90194313261 101 | 10 22 | ...`.
+2. Probe fusion again, across value kinds: Bool, Byte, `Int?`, enum, map, Float values and Bool keys,
+   seven maps each grown by 300 inserts while the entry is kept (3801). Jumps to the report: release
+   builds compared with `VU_CDEFS=VU_NO_JUMP=1`, `--debug`, `VU_SPLIT=always` and `--profile` builds
+   of 15 programs: list and string indexes, a string slice, overflow, `%` and `/` by -1 at Int.min,
+   negation, a [Bool] list, a failure in a task on another thread, at depth 100,000 and in deep
+   recursion, in a function with a 16-element list and a long interpolation, through a closure
+   (3803), in a `par for` chunk, an unordered loop and a parallel map on the pool, and in parallel
+   recursion's second call. Every build gave the same message, line and exit code (101). A `--lib`
+   library's exported `throws` functions returned the same errors with and without the jumps, called
+   from a C program and from 8 C threads (whose thread-locals take the `_vu_tlvs_` fallback). The
+   binary branches to `vu_oob_j` (objdump). Found nothing. The view steal: a view of a view, a steal in
+   each pass of a loop and a `while` with `break`, `continue` after the steal, the stolen buffer
+   assigned to another struct's field, a view moved to an own parameter and a map key in later loop
+   passes, steals in a function with a `var` struct (3802). All matched Python, ASan/LSan clean.
+   Found nothing.
+3. A check of a sibling analysis with a similar name list (spare_uses: a loop body's let reusing the
+   last pass's buffer, with `parts.find(&b)` and `xs.count(&b)` calling the program's own functions
+   that keep their `own` argument). It found nothing.
+My own mistake: 3803 first expected index 6, but "hello"[5] is already out of bounds.
+
+Not covered here: gcc on Linux ARM64 (no cross compiler on this machine). A stack overflow's report
+drops what was printed before it when stdout is a pipe (the signal handler can't flush stdout safely).
+That happens in every build, not only with the jumps, so it's left as it is. try.sh was clean on
+3800-3803 (ASan/UBSan/LSan, C audit). run_quick over _pf/map/probe/steal/view/lend/soft/jump/oob/
+overflow/in_ passed 339/339. The whole targeted suite (tests/run_targeted.sh): 1,753 passed, 0
+failed. The gate wasn't run on this branch.
