@@ -11258,7 +11258,8 @@ sibling fields, which leave the entry in place. A statement that changes them in
 call with the map as a `var` argument, `m.remove`, `m.clear()`, a reassignment, `k += ...`) does its
 own lookups plain. A loop that writes the key opens no entry, and a later statement can still open one.
 Lambdas, cold paths moved out of line (`fn_vu_cold`) and `par` bodies start with no entries. Maps that
-are sets are left out. `VU_PF=0` turns it off (debug builds have it off), and so does `-O0`.
+are sets are left out. `VU_PF=0` at compile time turns it off; `vu check` skips it (no C is kept). Debug and sanitizer
+builds use it too, so try.sh's ASan/UBSan runs exercised it.
 
 **View steal and view moves.** `let l = s.f + ""` lends `s.f` and copies it only when `s.f` is
 written. When the write replaces the whole field (`s.f = "..."` from text, another variable or an
