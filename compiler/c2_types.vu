@@ -463,7 +463,7 @@ type G:
   pf_on: Bool = true       # (VU_PF=0: off, for measuring)
   steal: Str = ""           # (s_assign: a Str place being replaced whole, for soft_copy_at)
   pf_key: [Str] = []        # "rootvar|chain|keyvar"
-  pf_names: [Str] = []      # "root|chain|key" (names, for pf_stmt_w)
+  pf_names: [Str] = []      # "root|chain|key|kind" (names and the key's kind, for pf_stmt_w)
   pf_ev: [Str] = []         # the C pointer: (VC *)1 not looked up yet, NULL missing, else the entry's value
   pf_vt: [Str] = []         # its C value type
   pf_off: [Int] = []        # > 0: not used (a statement being made may change the map or the key)

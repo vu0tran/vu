@@ -4601,7 +4601,7 @@ type G:
   pf_on: Bool = true       # (VU_PF=0: off, for measuring)
   steal: Str = ""           # (s_assign: a Str place being replaced whole, for soft_copy_at)
   pf_key: [Str] = []        # "rootvar|chain|keyvar"
-  pf_names: [Str] = []      # "root|chain|key" (names, for pf_stmt_w)
+  pf_names: [Str] = []      # "root|chain|key|kind" (names and the key's kind, for pf_stmt_w)
   pf_ev: [Str] = []         # the C pointer: (VC *)1 not looked up yet, NULL missing, else the entry's value
   pf_vt: [Str] = []         # its C value type
   pf_off: [Int] = []        # > 0: not used (a statement being made may change the map or the key)
@@ -13904,7 +13904,7 @@ fn stmts(var g: G, b: Node) -> Bool:
     if g.pf_key.len > 0 and not g.par_on:
       for j in 0..g.pf_key.len:
         let nm = g.pf_names[j].split("|")
-        let w = pf_stmt_w(st, nm[0], nm[1], nm[2])
+        let w = pf_stmt_w(g, st, nm[0], nm[1], nm[2], nm[3])
         pfw.push(w)
         if w == 2: g.pf_off[j] += 1
     hoist_tries(&g, st)
@@ -16911,47 +16911,55 @@ fn pf_path(t: Node, k: Str, var out: [Str]):
 fn pf_ro_method(m: Str) -> Bool:
   return m in ["get", "keys", "values", "len", "find", "rfind", "startswith", "endswith", "split", "strip", "lstrip", "rstrip", "lower", "upper", "replace", "count", "contains", "bytes", "slice", "ljust", "rjust", "center", "lines", "join"]
 
-# Whether evaluating e may change map chain mc or key k (see pf_bad_target)
-fn pf_w(e: Node, r: Str, mc: Str, k: Str) -> Bool:
+# Whether x.f(...) (callee f, x of kind kd) only reads x: a built-in that reads, not a function of the
+# program's own of that name (m.keys(), k.find() call one with a var first parameter: method_call)
+fn pf_ro_call(g: G, f: Node, kd: Str) -> Bool:
+  if not pf_ro_method(f.name): return false
+  if builtin_method(kd, f.name): return true
+  return method_fn(g, "", f) == ""
+
+# Whether evaluating e may change map chain mc or key k (see pf_bad_target; kd: the key's kind)
+fn pf_w(g: G, e: Node, r: Str, mc: Str, k: Str, kd: Str) -> Bool:
   if (e.k == "assign" or e.k == "ref") and e.kids.len > 0 and pf_bad_target(e.kids[0], r, mc, k): return true
   if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len > 0:
     let x = e.kids[0].kids[0]
     let rn = root_name_node(x)
     if rn != "" and (rn == r or rn == k):
-      let m = e.kids[0].name
-      let whole = pf_chain(x) == mc or rn == k
-      if pf_bad_target(x, r, mc, k) and not (whole and pf_ro_method(m)): return true
+      var ro = false
+      if pf_chain(x) == mc: ro = pf_ro_call(g, e.kids[0], "map")
+      elif x.k == "name" and rn == k: ro = pf_ro_call(g, e.kids[0], kd)
+      if pf_bad_target(x, r, mc, k) and not ro: return true
   if (e.k == "each" or e.k == "if" or e.k == "match") and e.flag and e.kids.len > 0 and pf_bad_target(e.kids[0], r, mc, k): return true
   if e.k == "let" and e.op == "take": return true
   for x in e.kids:
-    if pf_w(x, r, mc, k): return true
+    if pf_w(g, x, r, mc, k, kd): return true
   return false
 
 # How statement st may change the pair: 0 not at all; 1 only as its assignment's target, after the
 # value is computed (set the pointer back after it); 2 in some other way (plain lookups in it, then
 # set back). An if's blocks are statements of their own (stmts checks them); only its conditions
 # count here.
-fn pf_stmt_w(st: Node, r: Str, mc: Str, k: Str) -> Int:
+fn pf_stmt_w(g: G, st: Node, r: Str, mc: Str, k: Str, kd: Str) -> Int:
   if st.k == "assign" and st.kids.len == 2:
-    if pf_w(st.kids[1], r, mc, k): return 2
+    if pf_w(g, st.kids[1], r, mc, k, kd): return 2
     for x in st.kids[0].kids:
-      if pf_w(x, r, mc, k): return 2
+      if pf_w(g, x, r, mc, k, kd): return 2
     if pf_bad_target(st.kids[0], r, mc, k): return 1
     return 0
   if st.k == "if":
-    let c = pf_if_w(st, r, mc, k)
+    let c = pf_if_w(g, st, r, mc, k, kd)
     if c >= 0: return c
-  return pf_w_or2(st, r, mc, k)
+  return pf_w_or2(g, st, r, mc, k, kd)
 
 # pf_stmt_w of an if chain whose blocks are blocks (-1 when it isn't such a chain)
-fn pf_if_w(n: Node, r: Str, mc: Str, k: Str) -> Int:
+fn pf_if_w(g: G, n: Node, r: Str, mc: Str, k: Str, kd: Str) -> Int:
   if n.k != "if" or n.flag2 or n.op == "parmap" or n.op == "likely" or n.kids.len < 2 or n.kids[1].k != "block": return -1
-  if pf_w(n.kids[0], r, mc, k): return 2
+  if pf_w(g, n.kids[0], r, mc, k, kd): return 2
   if n.kids.len < 3 or n.kids[2].k == "block": return 0
-  return pf_if_w(n.kids[2], r, mc, k)
+  return pf_if_w(g, n.kids[2], r, mc, k, kd)
 
-fn pf_w_or2(st: Node, r: Str, mc: Str, k: Str) -> Int:
-  if pf_w(st, r, mc, k): return 2
+fn pf_w_or2(g: G, st: Node, r: Str, mc: Str, k: Str, kd: Str) -> Int:
+  if pf_w(g, st, r, mc, k, kd): return 2
   return 0
 
 # Entries for pairs firsts ("chain|key") that statement st, being made, uses and that it and the rest
@@ -16961,11 +16969,12 @@ fn pf_open(var g: G, st: Node, firsts: [Str]):
     let bar = find_byte(p, '|', 0)
     let mc = p[0..bar]
     let kn = p[bar + 1..p.len]
-    # (not at a statement whose lookups would be plain: a later one may open it)
-    if pf_stmt_w(st, pf_root(mc), mc, kn) == 2: continue
     let rv = lookup(g, pf_root(mc))
     let kv = lookup(g, kn)
     if rv < 0 or kv < 0: continue
+    let kd = tkind(g, g.vars[kv].ty)
+    # (not at a statement whose lookups would be plain: a later one may open it)
+    if pf_stmt_w(g, st, pf_root(mc), mc, kn, kd) == 2: continue
     let key = "{rv}|" + mc + "|{kv}"
     if key in g.pf_key: continue
     let mt = pf_type(g, rv, mc)
@@ -16974,7 +16983,7 @@ fn pf_open(var g: G, st: Node, firsts: [Str]):
     let vt = ct(g, map_val(mt))
     emit(&g, vt + " *" + ev + " = (" + vt + " *)1;")
     g.pf_key.push(key)
-    g.pf_names.push(pf_root(mc) + "|" + mc + "|" + kn)
+    g.pf_names.push(pf_root(mc) + "|" + mc + "|" + kn + "|" + kd)
     g.pf_ev.push(ev)
     g.pf_vt.push(vt)
     g.pf_off.push(0)

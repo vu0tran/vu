@@ -1,0 +1,84 @@
+# attack: functions of the program's own named like read-only built-ins (count, find, keys, values) take the map or the key by var between two lookups of one key
+# expect: output 70 5 101 | 10 32 | 1 67 131 | 3 50 2
+fn count(var m: {Int: Int}) -> Int:
+  for i in 0..100:
+    m[i + 1000] = i
+  m[7] = 5
+  return m.len
+
+fn find(var x: Int) -> Int:
+  x += 1
+  return x
+
+fn keys(var m: {Str: Int}) -> Int:
+  for i in 0..64:
+    m["n{i}"] = i
+  return m.len
+
+fn values(var m: {Str: Int}) -> Int:
+  m.remove("a")
+  return m.len
+
+type G:
+  m: {Int: Int}
+  n: Int
+
+fn lines(var m: {Int: Int}) -> Int:
+  for i in 0..40:
+    m[i + 500] = i
+  m[1] = 50
+  return 2
+
+fn one() -> Str:
+  var m: {Int: Int} = {}
+  let k = 7
+  m[k] = 70
+  var a = 0
+  var b = 0
+  var n = 0
+  if k in m:
+    a = m[k]
+    n = m.count()
+    b = m[k]
+  return "{a} {b} {n}"
+
+fn two() -> Str:
+  var m: {Int: Int} = {1: 10, 2: 20}
+  var k = 1
+  var a = 0
+  var t = 0
+  if k in m:
+    a = m[k]
+    let z = k.find()
+    t = a + m[k] + z
+  return "{a} {t}"
+
+fn three() -> Str:
+  var m: {Str: Int} = {"a": 1}
+  let k = "a"
+  var t = 0
+  var s = ""
+  if k in m:
+    t += m[k]
+    s = s + "{t} "
+    t += m.keys()
+    t += m[k]
+    s = s + "{t} "
+    t += m.values()
+    if k in m:
+      t += 1000
+  return s + "{t}"
+
+fn four() -> Str:
+  var g = G({1: 3}, 0)
+  let k = 1
+  var a = 0
+  var b = 0
+  if k in g.m:
+    a = g.m[k]
+    g.n = g.m.lines()
+    b = g.m[k]
+  return "{a} {b} {g.n}"
+
+fn main():
+  print(one() + " | " + two() + " | " + three() + " | " + four())
