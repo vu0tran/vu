@@ -14,6 +14,27 @@ static const uint32_t vu_sha_k[64] = {
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 };
 #define VU_ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
+/* With the ARMv8 SHA-256 instructions (every Apple CPU): the same rounds, four at a time, about 8x faster
+   (split builds hash every part's C for their cache keys: 0.3 s of vlint's). */
+#include <arm_neon.h>
+static void vu_sha_block(vu_sha *c, const uint8_t *p) {
+    uint32x4_t s0 = vld1q_u32(c->h), s1 = vld1q_u32(c->h + 4);
+    const uint32x4_t a0 = s0, a1 = s1;
+    uint32x4_t m[4];
+    for (int i = 0; i < 4; i++) m[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16 * i)));
+    for (int i = 0; i < 16; i++) {
+        uint32x4_t wk = vaddq_u32(m[i & 3], vld1q_u32(vu_sha_k + 4 * i));
+        uint32x4_t t = s0;
+        s0 = vsha256hq_u32(s0, s1, wk);
+        s1 = vsha256h2q_u32(s1, t, wk);
+        /* (the next four words of the schedule, W[4i+16..4i+19], in the slot just used) */
+        if (i < 12) m[i & 3] = vsha256su1q_u32(vsha256su0q_u32(m[i & 3], m[(i + 1) & 3]), m[(i + 2) & 3], m[(i + 3) & 3]);
+    }
+    vst1q_u32(c->h, vaddq_u32(s0, a0));
+    vst1q_u32(c->h + 4, vaddq_u32(s1, a1));
+}
+#else
 static void vu_sha_block(vu_sha *c, const uint8_t *p) {
     uint32_t w[64];
     for (int i = 0; i < 16; i++) w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
@@ -30,6 +51,7 @@ static void vu_sha_block(vu_sha *c, const uint8_t *p) {
     }
     c->h[0] += a; c->h[1] += b; c->h[2] += cc; c->h[3] += d; c->h[4] += e; c->h[5] += f; c->h[6] += g; c->h[7] += h;
 }
+#endif
 static void vu_sha_init(vu_sha *c) {
     static const uint32_t iv[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
     memcpy(c->h, iv, sizeof iv);
