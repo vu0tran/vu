@@ -23570,7 +23570,7 @@ fn presize(var g: G, n: Node, body: Node, trips: Str):
   var at: [Int] = []
   for i in 0..body.kids.len:
     let st = body.kids[i]
-    if has_kind(st, "break") or has_kind(st, "continue") or has_kind(st, "return") or has_kind(st, "try") or has_kind(st, "fail") or has_kind(st, "lambda") or has_kind(st, "fnstmt") or has_kind(st, "spawn") or has_kind(st, "select"): return
+    if pz_leaves(st): return
     if not pz_push(st): continue
     let k = pz_key(st.kids[0].kids[0].kids[0])
     var found = false
@@ -23611,6 +23611,15 @@ fn presize(var g: G, n: Node, body: Node, trips: Str):
     if not rp.ok or rp.n32 != "" or rp.ro or rp.nlw != "" or rp.bits != "": continue
     emit(&g, "VU_PRESIZE(" + rp.code + ", " + cnt + ");")
     rep_note(&g, "room for " + pz_key(recv) + "'s pushes made before the loop")
+
+# Whether a node of e is a break, continue, return, try, fail, lambda, nested function, spawn or
+# select (one walk for presize)
+fn pz_leaves(e: Node) -> Bool:
+  let k = e.k
+  if k == "break" or k == "continue" or k == "return" or k == "try" or k == "fail" or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select": return true
+  for c in e.kids:
+    if pz_leaves(c): return true
+  return false
 
 # Whether st is a statement R.push(e): R a name or a chain of fields of one, one positional argument.
 fn pz_push(st: Node) -> Bool:
@@ -29267,6 +29276,8 @@ fn is_builtin_type_name(n: Str) -> Bool:
 # The names in a type (a string like {Str: [geo.Point]}) renamed for this file.
 fn res_ty(r: Res, all_own: [{Str: Str}], ctx: Ctx, t: Str, line: Int) -> Str:
   if t == "" or t[0] == '~': return t
+  # (in a plain file every name stands for itself: only a module's name, before a dot, is looked at)
+  if r.plain and find_byte(t, '.', 0) < 0: return t
   var out = ""
   var i = 0
   while i < t.len:

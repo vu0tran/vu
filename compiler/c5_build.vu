@@ -3288,6 +3288,8 @@ fn is_builtin_type_name(n: Str) -> Bool:
 # The names in a type (a string like {Str: [geo.Point]}) renamed for this file.
 fn res_ty(r: Res, all_own: [{Str: Str}], ctx: Ctx, t: Str, line: Int) -> Str:
   if t == "" or t[0] == '~': return t
+  # (in a plain file every name stands for itself: only a module's name, before a dot, is looked at)
+  if r.plain and find_byte(t, '.', 0) < 0: return t
   var out = ""
   var i = 0
   while i < t.len:
