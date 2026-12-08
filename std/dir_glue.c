@@ -104,6 +104,78 @@ struct vdir_how { uint64_t flags, mode, resolve; };
 #define VDIR_NO_MAGICLINKS 0x02
 #endif
 
+/* (O_NOFOLLOW_ANY is macOS 11's: asked at run time with clang, or known from the target with others) */
+#if defined(__APPLE__) && defined(O_NOFOLLOW_ANY) && (defined(__clang__) || (defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) && __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 110000))
+#define VDIR_FAST 1
+#endif
+#ifdef VDIR_FAST
+/* macOS: the walk opens every folder on the way, and an open costs 8 to 15 us there (a stat about
+   1), so "a/b/c.txt" took three. A path of plain names (no "", "." or ".." name, none too long;
+   trailing slashes dropped, as the walk drops them) is opened in one openat with O_NOFOLLOW_ANY,
+   which refuses a symlink anywhere on it as the kernel resolves it. The walk opens each folder on
+   the way for reading, so a folder that can be searched but not read stops it (EACCES): each folder
+   on the way is checked readable first, from its permission bits (vdir_readable). A creating open
+   opens the folder the fast way and the last name in it as the walk does. Any path or failure the
+   fast way doesn't take goes to the walk, which then does what it always did and says why. VU_DIR_WALK=1 turns the fast way off (as it turns openat2 off on Linux).
+   -1: not taken. */
+/* Whether the permission bits let this process read (list) the folder: yes only when they say so
+   for whichever class it's in (owner, group, others); anything unsure (a supplementary group) is
+   no, and the walk decides. (faccessat would ask the kernel, ACLs too, but costs 6 us, as much as
+   the open it saves; a stat costs 0.8.) */
+static bool vdir_readable(const struct stat *st) {
+    if (st->st_uid == geteuid()) return (st->st_mode & S_IRUSR) != 0;
+    if (st->st_gid == getegid()) return (st->st_mode & S_IRGRP) != 0;
+    return (st->st_mode & S_IRGRP) && (st->st_mode & S_IROTH);
+}
+static int vdir_fast(int root, const char *rel, int flags, mode_t mode) {
+    static int off = -1;
+    if (__atomic_load_n(&off, __ATOMIC_RELAXED) < 0) {
+        const char *w = getenv("VU_DIR_WALK");
+        __atomic_store_n(&off, w && w[0] == '1' ? 1 : 0, __ATOMIC_RELAXED);
+    }
+    if (__atomic_load_n(&off, __ATOMIC_RELAXED)) return -1;
+    size_t n = strlen(rel);
+    while (n > 0 && rel[n - 1] == '/') n--;
+    if (n == 0 || n >= PATH_MAX) return -1;
+    char p[PATH_MAX];
+    memcpy(p, rel, n);
+    p[n] = 0;
+    for (size_t a = 0; a < n;) {
+        size_t b = a;
+        while (b < n && p[b] != '/') b++;
+        size_t len = b - a;
+        if (len == 0 || len > NAME_MAX) return -1;
+        if (p[a] == '.' && (len == 1 || (len == 2 && p[a + 1] == '.'))) return -1;
+        if (b < n) {
+            p[b] = 0;
+            struct stat st;
+            int rc = fstatat(root, p, &st, AT_SYMLINK_NOFOLLOW);
+            p[b] = '/';
+            if (rc != 0 || !S_ISDIR(st.st_mode) || !vdir_readable(&st)) return -1;
+        }
+        a = b + 1;
+    }
+#ifdef __clang__
+    if (!__builtin_available(macOS 11.0, *)) return -1;
+#endif
+    if (flags & O_CREAT) {
+        /* creating: the folder it goes in, opened the fast way, then the walk's last step in it (a
+           failed create makes nothing, and the walk does it again and says why) */
+        char *slash = strrchr(p, '/');
+        if (!slash) return -1;
+        *slash = 0;
+        int pfd = openat(root, p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
+        if (pfd < 0) return -1;
+        int fd = openat(pfd, slash + 1, flags | O_NOFOLLOW | O_CLOEXEC, mode);
+        close(pfd);
+        return fd >= 0 ? fd : -1;
+    }
+    /* (O_NOFOLLOW_ANY covers the last name too, and with O_NOFOLLOW besides it's EINVAL) */
+    int fd = openat(root, p, (flags & ~O_NOFOLLOW) | O_NOFOLLOW_ANY | O_CLOEXEC, mode);
+    return fd >= 0 ? fd : -1;
+}
+#endif
+
 /* An open file descriptor for rel inside d (O_PATH-like flags allowed on Linux), or -1 with errno. */
 static int vdir_at(vdir *d, const char *rel, int flags, mode_t mode) {
     if (!*rel) rel = ".";
@@ -132,6 +204,10 @@ static int vdir_at(vdir *d, const char *rel, int flags, mode_t mode) {
 #endif
 #ifdef O_PATH
     if (flags & O_PATH) flags = (flags & ~O_PATH) | O_RDONLY;   /* the walk opens for reading instead */
+#endif
+#ifdef VDIR_FAST
+    int fast = vdir_fast(d->fd, rel, flags, mode);
+    if (fast >= 0) return fast;
 #endif
     return vdir_walk(d->fd, rel, flags, mode);
 }
@@ -179,11 +255,12 @@ static vu_str vdir_path(void *h) { return vu_str_from_c(((vdir *)h)->path); }
 
 /* Only regular files are read or written: a FIFO would block forever, a device is never wanted.
    Opened with O_NONBLOCK so opening a FIFO doesn't block either, then checked. */
-static int vdir_regular(vdir *d, const char *rel, int flags, mode_t mode, vu_str *err) {
+static int vdir_regular(vdir *d, const char *rel, int flags, mode_t mode, vu_str *err, int64_t *size) {
     int fd = vdir_at(d, rel, flags | O_NONBLOCK, mode);
     if (fd < 0) { *err = vdir_err(errno); return -1; }
     struct stat st;
     if (fstat(fd, &st) != 0) { *err = vdir_err(errno); close(fd); return -1; }
+    if (size) *size = (int64_t)st.st_size;
     if (!S_ISREG(st.st_mode)) {
         close(fd);
         *err = S_ISDIR(st.st_mode) ? vdir_err(EISDIR) : vu_errf("EINVAL: not a regular file");
@@ -197,17 +274,33 @@ static int vdir_regular(vdir *d, const char *rel, int flags, mode_t mode, vu_str
 static bool vdir_read(void *h, const vu_str *rel, vu_str *out, vu_str *err) {
     char *r = vdir_rel(rel, err);
     if (!r) return false;
-    int fd = vdir_regular((vdir *)h, r, O_RDONLY, 0, err);
+    int64_t want = -1;
+    int fd = vdir_regular((vdir *)h, r, O_RDONLY, 0, err, &want);
     free(r);
     if (fd < 0) return false;
+    /* (as fs.read: straight into a buffer of fstat's size, with a byte to spare on macOS, where a read
+       that stops short at exactly that size is the end; past it, or with no size, 64 KB pieces) */
     vu_str s = {0};
+    if (want > 0 && want < ((int64_t)1 << 40)) {
+#if defined(__APPLE__)
+        vu_str_reserve(&s, want + 1);
+#else
+        vu_str_reserve(&s, want);
+#endif
+    } else want = -1;
     uint8_t buf[65536];
     for (;;) {
-        ssize_t k = read(fd, buf, sizeof buf);
+        int64_t room = s.cap > 0 ? s.cap - s.len : 0;
+        ssize_t k = room > 0 ? read(fd, s.data + s.len, (size_t)room) : read(fd, buf, sizeof buf);
         if (k < 0 && errno == EINTR) continue;
         if (k < 0) { *err = vdir_err(errno); drop_Str(&s); close(fd); return false; }
         if (k == 0) break;
-        vu_str_cat_bytes(&s, buf, k);
+        if (room > 0) {
+            s.len += k;
+#if defined(__APPLE__)
+            if (s.len == want && k < room) break;
+#endif
+        } else vu_str_cat_bytes(&s, buf, k);
     }
     close(fd);
     *out = s;
@@ -220,7 +313,7 @@ static bool vdir_read(void *h, const vu_str *rel, vu_str *out, vu_str *err) {
 static bool vdir_write(void *h, const vu_str *rel, const vu_str *data, vu_str *err) {
     char *r = vdir_rel(rel, err);
     if (!r) return false;
-    int fd = vdir_regular((vdir *)h, r, O_WRONLY | O_CREAT | O_NOFOLLOW, 0666, err);
+    int fd = vdir_regular((vdir *)h, r, O_WRONLY | O_CREAT | O_NOFOLLOW, 0666, err, NULL);
     free(r);
     if (fd < 0) return false;
     if (ftruncate(fd, 0) != 0) { *err = vdir_err(errno); close(fd); return false; }

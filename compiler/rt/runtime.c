@@ -5535,12 +5535,20 @@ static vu_str vu_str_from_c(const char *p) {
 /* exit() takes the report lock too: if a par worker panics at the same moment, one of them wins, and
    the output and the exit code agree. */
 __attribute__((noreturn)) static void vu_exit(int64_t code) { vu_ap_effect(); vu_report_lock(); vu_oflush(); vu_lost_end((int)code); exit((int)(code & 255)); }
+/* (stderr has no buffer: a line of up to 4 KB goes out with its newline in one write, not two) */
 static void vu_eprint(const uint8_t *p, int64_t n) {
     vu_ap_effect();
     vu_oflush();
     flockfile(stderr);
-    if (n) fwrite_unlocked(p, 1, (size_t)n, stderr);
-    putc_unlocked('\n', stderr);
+    if (n < 4096) {
+        char line[4096];
+        if (n) memcpy(line, p, (size_t)n);
+        line[n] = '\n';
+        fwrite_unlocked(line, 1, (size_t)n + 1, stderr);
+    } else {
+        fwrite_unlocked(p, 1, (size_t)n, stderr);
+        putc_unlocked('\n', stderr);
+    }
     funlockfile(stderr);
 }
 VU_ONCE vu_str vu_errf(const char *fmt, ...);
@@ -5602,7 +5610,13 @@ static char *vu_cpath(const vu_str *p, vu_str *err) {
 /* fs.read: a regular file's bytes go straight into a buffer of the size fstat gives (one allocation,
    no copy, a read call or two); past that size (a file that grew), or with no size (a pipe, a
    device), they're appended in 64 KB pieces. (vgolint read its dependencies' files through a FILE:
-   reads of the FILE's buffer size, each piece copied into a string that doubled past 64 KB.) */
+   reads of the FILE's buffer size, each piece copied into a string that doubled past 64 KB.)
+   On macOS the buffer has a byte to spare, and a read that stops short at exactly fstat's size is
+   the end, as the read returning 0 after it would say (a regular file's read stops short only at
+   its end): open, fstat, read, close, 4 calls a file instead of 5. A file that grew since fstat
+   fills the spare byte and is read on to its end as before; one that shrank reads short of the
+   size and goes on to the read that returns 0. Linux keeps that last read (its pseudo-files'
+   sizes say little; and a call there costs a tenth of what it does on macOS). */
 static bool vu_fs_read(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) {
     (void)fs;
     char *p = vu_cpath(path, err);
@@ -5612,8 +5626,15 @@ static bool vu_fs_read(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) 
     if (fd < 0) { *err = vu_errf("can't read '%.1000s': %s", p, strerror(errno)); free(p); return false; }
     vu_str s = {0};
     struct stat st;
-    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && (uint64_t)st.st_size < ((uint64_t)1 << 40))
-        vu_str_reserve(&s, (int64_t)st.st_size);
+    int64_t want = -1;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && (uint64_t)st.st_size < ((uint64_t)1 << 40)) {
+        want = (int64_t)st.st_size;
+#if defined(__APPLE__)
+        vu_str_reserve(&s, want + 1);
+#else
+        vu_str_reserve(&s, want);
+#endif
+    }
     uint8_t buf[65536];
     int e = 0;
     for (;;) {
@@ -5625,7 +5646,12 @@ static bool vu_fs_read(vu_cap fs, const vu_str *path, vu_str *out, vu_str *err) 
             break;
         }
         if (n == 0) break;
-        if (room > 0) s.len += n;
+        if (room > 0) {
+            s.len += n;
+#if defined(__APPLE__)
+            if (s.len == want && n < room) break;
+#endif
+        }
         else vu_str_cat_bytes(&s, buf, (int64_t)n);
     }
     close(fd);

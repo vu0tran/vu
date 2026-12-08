@@ -1,0 +1,31 @@
+# attack: eprint (now a line of up to 4 KB copied out with its newline in one write): empty, short, 4,095, 4,096 and 100,000 bytes, a line with a newline inside and a zero byte, between prints to stdout (flushed first): the same bytes in the same order, read back from a run of this program
+# expect: output 7 lines 108217 bytes 0:out1 2:5 3:4095 4:4096 5:100000 6:1 7:3 8:out2 h=852
+fn h(t: Str) -> Int:
+  var x = 0
+  for b in bytes(t): x = (x * 31 + int(b)) % 1009
+  return x
+
+fn rep(c: Str, n: Int) -> Str:
+  var s = ""
+  for i in 0..n: s += c
+  return s
+
+fn main(os: Os) throws:
+  if arg(1, "") == "child":
+    print("out1")
+    eprint("")
+    eprint("short")
+    eprint(rep("x", 4095))
+    eprint(rep("y", 4096))
+    eprint(rep("z", 100000))
+    eprint("a\nb\0c")
+    print("out2")
+    return
+  let all = os.output([args()[0], "child"])?
+  let lines = all.split("\n")
+  var out = "{all.count("\n") - 2} lines {all.len} bytes"
+  for i in 0..lines.len:
+    let l = lines[i]
+    if l == "": continue
+    out += " {i}:" + (l if l.startswith("out") else "{l.len}")
+  print(out + " h={h(all)}")
