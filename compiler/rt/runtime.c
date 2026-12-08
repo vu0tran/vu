@@ -1377,6 +1377,24 @@ static inline uint8_t *vu_salloc(int64_t *cap) {
     if (!d) vu_oom();
     return d;
 }
+/* A 16-byte string buffer from the thread's list, or NULL (the list is empty: vu_salloc's way then).
+   For a short string copied from a buffer that has at least 16 bytes of its own from where the copy
+   starts (a cap of 16 or more): all 16 are copied, without the branches on the length that
+   vu_copy_small takes. (Never in --malloc and sanitizer builds, whose buffers are their exact size.) */
+static VU_AINL uint8_t *vu_spop16(void) {
+#ifndef VU_MALLOC
+    vu_spool *sp = vu_sp_p();
+    void *p = sp->free[0];
+    if (__builtin_expect(p != NULL, 1)) {
+        VU_UNPOISON(p, 16);
+        memcpy(&sp->free[0], p, sizeof(void *));
+        sp->num[0]--;
+    }
+    return (uint8_t *)p;
+#else
+    return NULL;
+#endif
+}
 /* (not inlined: a program frees strings in many places, and the C compiler spent a third of its time on
    a string-building function's copies of this; the call costs a few instructions per free) */
 __attribute__((noinline)) VU_ONCE void vu_sfree_(uint8_t *p, int64_t cap);
@@ -2377,6 +2395,14 @@ static inline vu_str vu_str_piece(const vu_str *s, int64_t a, int64_t n) {
     vu_str r = {0};
     if (n == 0) return r;
     if (s->cap == 0) { r.data = s->data + a; r.len = n; return r; }
+    if (n <= 16 && s->cap >= a + 16) {   /* (16 bytes from a are s's own: copied whole) */
+        uint8_t *p = vu_spop16();
+        if (__builtin_expect(p != NULL, 1)) {
+            memcpy(p, s->data + a, 16);
+            r.data = p; r.len = n; r.cap = 16;
+            return r;
+        }
+    }
     int64_t c = n;
     r.data = vu_salloc(&c);
     r.len = n;
@@ -2506,8 +2532,14 @@ __attribute__((noinline, cold)) VU_ONCE void vu_defer(void (*fn)(void *, int64_t
 }
 #endif
 
-/* (the buffer taken at once, not through vu_str_grow, and short strings copied without a call) */
-static vu_str vu_str_dup(const vu_str *s) {
+/* A copy of s in a buffer of its own. A copy of 1 to 16 bytes from a buffer of at least 16 (most
+   copies the compiler makes checking itself: token text, names) is inline: a buffer from the 16-byte
+   list and the 16 bytes copied whole (vu_spop16). Anything else is the general copy, out of line (the
+   buffer taken at once, not through vu_str_grow). (Round 13F: the compiler checking itself 1.8% fewer
+   instructions; an inline fast path in drop_Str as well measured worse, and a 6% bigger binary.) */
+__attribute__((noinline)) VU_ONCE vu_str vu_str_dup_g(const vu_str *s);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE vu_str vu_str_dup_g(const vu_str *s) {
     vu_str r = {0};
     if (s->len <= 0) return r;
     int64_t c = s->len;
@@ -2516,6 +2548,17 @@ static vu_str vu_str_dup(const vu_str *s) {
     vu_copy_small(r.data, s->data, s->len);
     r.len = s->len;
     return r;
+}
+#endif
+static VU_AINL vu_str vu_str_dup(const vu_str *s) {
+    if ((uint64_t)s->len - 1 < 16 && s->cap >= 16) {
+        uint8_t *p = vu_spop16();
+        if (__builtin_expect(p != NULL, 1)) {
+            memcpy(p, s->data, 16);
+            return (vu_str){p, s->len, 16};
+        }
+    }
+    return vu_str_dup_g(s);
 }
 /* s + "" (str_op): a copy of s, sharing static text (cap 0), which is never freed, as vu_str_concat
    does, inline instead of through the general concatenation */

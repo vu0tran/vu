@@ -1,0 +1,91 @@
+# attack: short Str copies (1-16 bytes) from owned buffers take a 16-byte fast path; lengths around 16, stale bytes past len, zero bytes, UTF-8 across byte 16, slices near the buffer's end, copies kept in lists, maps, struct fields and across tasks
+# expect: output 414820590 190 59888847 41 126 60
+type Rec:
+  name: Str
+  tag: Str
+
+fn h(acc: Int, s: Str) -> Int:
+  var x = (acc * 31 + s.len) % 1000000007
+  for i in 0..s.len:
+    x = (x * 131 + int(s[i])) % 1000000007
+  return x
+
+fn mk(n: Int, salt: Int) -> Str:
+  var s = ""
+  for i in 0..n:
+    s += chr(97 + (i * 7 + salt) % 26)
+  return s
+
+fn worker(own inbox: Chan[Str], own outbox: Chan[Str]):
+  while true:
+    let s = inbox.recv() else return
+    var c = s + ""
+    c += "|"
+    outbox.send(c + "")
+
+fn main():
+  var acc = 0
+  # 1. copies of owned strings of every length 0..40; the originals change afterwards
+  var orig: [Str] = []
+  var copies: [Str] = []
+  for n in 0..41:
+    orig.push(mk(n, n))
+  for i in 0..orig.len:
+    copies.push(orig[i] + "")
+  for i in 0..orig.len:
+    orig[i] += "#tail"
+  for c in copies: acc = h(acc, c)
+  for o in orig: acc = h(acc, o)
+  # 2. a shortened buffer keeps stale bytes past its length: the copy must not show them
+  for k in 0..20:
+    var s = mk(30, k)
+    s = s[0..k]
+    var c = s + ""
+    c += "!"
+    acc = h(acc, c)
+    acc = h(acc, s)
+  # 3. slices of an owned string at every start, near the end of its buffer
+  let src = mk(20, 3)
+  var pieces: [Str] = []
+  for a in 0..21:
+    for k in [0, 1, 5, 15, 16, 17]:
+      let b = a + k if a + k <= 20 else 20
+      pieces.push(src[a..b])
+  for p in pieces: acc = h(acc, p)
+  # 4. zero bytes and multi-byte characters across byte 16
+  var odd: [Str] = []
+  for pre in 12..18:
+    for t in ["é", "€", "😀", chr(0), chr(0) + "z"]:
+      var s = mk(pre, pre)
+      s += t
+      odd.push(s + "")
+      let cut = s[pre - 1..s.len]
+      odd.push(cut + "")
+  for o in odd:
+    acc = h(acc, o)
+    acc = (acc * 7 + o.chars().len) % 1000000007
+  # 5. copies as struct fields and map keys, looked up with keys built again
+  var recs: [Rec] = []
+  var m: {Str: Int} = {}
+  for n in 1..20:
+    let s = mk(n, 11)
+    recs.push(Rec(s + "", (s + "")[0..n / 2]))
+    m[s + ""] = n
+  var found = 0
+  for n in 1..20:
+    let k = mk(n, 11)
+    if k in m: found += m[k]
+  for r in recs:
+    acc = h(acc, r.name)
+    acc = h(acc, r.tag)
+  # 6. across tasks: copied on another thread, sent back
+  let inbox: Chan[Str] = chan(8)
+  let outbox: Chan[Str] = chan(8)
+  spawn worker(inbox, outbox)
+  var back = 0
+  for n in 0..30:
+    inbox.send(mk(n, 5))
+    let r = outbox.recv() else ""
+    back = h(back, r)
+  inbox.close()
+  print("{acc} {found} {back} {copies.len} {pieces.len} {odd.len}")
