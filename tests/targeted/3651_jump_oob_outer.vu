@@ -1,0 +1,15 @@
+# attack: the outer index of a two-check accessor out of range (the first of its two failure branches)
+# expect: panic index 2 out of bounds for a list of length 2
+type P:
+  k: [Int]
+
+type G:
+  ps: [P]
+
+fn k(g: G, pi: Int, n: Int) -> Int:
+  return g.ps[pi].k[n]
+
+fn main():
+  let g = G([P([1, 2, 3]), P([4, 5, 6])])
+  print("{k(g, 1, 2)}")
+  print("{k(g, 2, 0)}")

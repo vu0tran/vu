@@ -1,0 +1,9 @@
+# attack: Int.min / -1 and a multiply that overflows, after checked arithmetic that doesn't
+# expect: panic integer overflow
+fn q(a: Int, b: Int) -> Int:
+  return a / b + a % b
+
+fn main():
+  let m = -9223372036854775807 - 1
+  print("{q(100, 7)} {q(-100, 7)} {q(m, 2)} {q(m, 1)}")
+  print("{q(m, -1)}")

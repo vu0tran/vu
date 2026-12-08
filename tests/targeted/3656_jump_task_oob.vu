@@ -1,0 +1,22 @@
+# attack: an index check failing inside a task on another thread (thread-local state, the branch to the report)
+# expect: panic index 10 out of bounds for a list of length 10
+fn worker(own jobs: Chan[Int], own results: Chan[Int]):
+  var xs: [Int] = []
+  for i in 0..10:
+    xs.push(i * i)
+  while true:
+    let n = jobs.recv() else return
+    results.send(xs[n])
+
+fn main() throws:
+  let jobs: Chan[Int] = chan(16)
+  let results: Chan[Int] = chan(16)
+  spawn worker(jobs, results)
+  var t = 0
+  for n in 0..10:
+    jobs.send(n)
+    t += results.recv()?
+  print("{t}")
+  jobs.send(10)
+  t += results.recv()?
+  print("{t}")

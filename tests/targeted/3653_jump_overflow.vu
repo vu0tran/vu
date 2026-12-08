@@ -1,0 +1,12 @@
+# attack: integer overflow in a small function with two checked operations; the output printed before the panic is kept
+# expect: panic integer overflow
+fn f(a: Int, b: Int) -> Int:
+  return a * 2 + b
+
+fn main():
+  var x = 1
+  for i in 0..10:
+    x = f(x, i)
+    print("{x}")
+  print("{f(4611686018427387903, 1)}")
+  print("{f(4611686018427387904, 0)}")

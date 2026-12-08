@@ -140,6 +140,27 @@ VU_G int vu_ftl_n;
 __attribute__((unused)) static void vu_ftl_fill(void) {
     for (int j = 0; j < vu_ftl_n; j++) pthread_setspecific(vu_ftl_tab[j].k, vu_ftl_tab[j].addr());
 }
+/* (the fallback's lookup, out of line: reached by a branch with the way back in x17, it keeps x30 and
+   x17 on the stack around _tlv_get_addr, below the 128 bytes a function that makes no calls may use
+   under the stack pointer. So the asm clobbers no x30, and a function whose only call would be this
+   lookup (drop_L_Int: a free onto the thread's list) needs no frame record of its own: two
+   instructions fewer on every call. Defined once, in part 0 of a split build.) */
+#if defined(VU_PART)
+#define VU_FTL_STUB(name)
+#else
+#define VU_FTL_STUB(name) \
+    __asm__(".section __TEXT,__text,regular,pure_instructions\n\t.p2align 2\n\t.private_extern _vu_tlvs_" #name "\n" \
+            "_vu_tlvs_" #name ":\n\t" \
+            "sub sp, sp, #144\n\t" \
+            "stp x17, x30, [sp]\n\t" \
+            "adrp x0, _" #name "_v@TLVPPAGE\n\t" \
+            "ldr x0, [x0, _" #name "_v@TLVPPAGEOFF]\n\t" \
+            "ldr x16, [x0]\n\t" \
+            "blr x16\n\t" \
+            "ldp x17, x30, [sp]\n\t" \
+            "add sp, sp, #144\n\t" \
+            "br x17\n");
+#endif
 #if defined(VU_PART)
 #define VU_FTL_CTOR(name)
 #define VU_FTL_USED
@@ -169,6 +190,7 @@ __attribute__((unused)) static void vu_ftl_fill(void) {
     VU_G __thread T name##_v __asm__("_" #name "_v") VU_FTL_USED; \
     VU_G uintptr_t name##_i __asm__("_" #name "_i") VU_FTL_USED; \
     VU_FTL_CTOR(name) \
+    VU_FTL_STUB(name) \
     __attribute__((always_inline, unused)) static inline T *name##_p(void) { \
         register void *p __asm__("x0"); \
         __asm__("adrp x16, _" #name "_i@PAGE\n\t" \
@@ -180,14 +202,10 @@ __attribute__((unused)) static void vu_ftl_fill(void) {
                 "ldur x0, [x17, #-8]\n\t" \
                 "cbnz x0, 2f\n" \
                 "1:\n\t" \
-                "adrp x0, _" #name "_v@TLVPPAGE\n\t" \
-                "ldr x0, [x0, _" #name "_v@TLVPPAGEOFF]\n\t" \
-                "ldr x16, [x0]\n\t" \
-                "sub sp, sp, #128\n\t" \
-                "blr x16\n\t" \
-                "add sp, sp, #128\n" \
+                "adr x17, 2f\n\t" \
+                "b _vu_tlvs_" #name "\n" \
                 "2:" \
-                : "=r"(p) : : "x16", "x17", "x30", "cc"); \
+                : "=r"(p) : : "x16", "x17", "cc"); \
         return (T *)p; \
     }
 #else
@@ -616,6 +634,47 @@ __attribute__((noreturn, cold, noinline)) VU_ONCE void vu_oob(int64_t i, int64_t
     vu_fail(line, "index %lld out of bounds for a list of length %lld", (long long)i, (long long)n);
 }
 #endif
+/* A failed check's report reached by a branch, not a call (VU_JUMP: release builds on ARM64). A call
+   needs the function's frame record (x29, x30) saved first, and the C compiler can move that save onto
+   the failure path only when the function has one such path: an accessor with two checks
+   (g.pk[pi].t.k[n]) saved and restored it on every call, three instructions of its seven or so. A
+   branch (an inline asm `b`, the arguments in x0-x2) leaves such a function without a frame; the
+   report never returns, so nothing needs the return address. vu_fail prints the same message.
+   (Not in debug, profile or sanitizer builds, which keep every frame for the debugger and the
+   sanitizers' reports; VU_NO_JUMP turns it off.) */
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#define VU_NO_JUMP 1
+#endif
+#endif
+#if defined(__aarch64__) && !defined(VU_TRACE) && !defined(VU_MALLOC) && !defined(VU_NO_JUMP) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#define VU_JUMP 1
+#endif
+#ifdef VU_JUMP
+__attribute__((noreturn, cold, noinline, used)) VU_ONCE void vu_oob_j(int64_t i, int64_t n, int64_t line) __asm__("vu_oob_j");
+__attribute__((noreturn, cold, noinline, used)) VU_ONCE void vu_str_oob_j(int64_t i, int64_t n, int64_t line) __asm__("vu_str_oob_j");
+__attribute__((noreturn, cold, noinline, used)) VU_ONCE void vu_ovf_j(int64_t line) __asm__("vu_ovf_j");
+#ifndef VU_PART
+__attribute__((noreturn, cold, noinline, used)) VU_ONCE void vu_oob_j(int64_t i, int64_t n, int64_t line) { vu_oob(i, n, (int)line); }
+__attribute__((noreturn, cold, noinline, used)) VU_ONCE void vu_str_oob_j(int64_t i, int64_t n, int64_t line) {
+    vu_fail((int)line, "index %lld out of bounds for a string of length %lld", (long long)i, (long long)n);
+}
+__attribute__((noreturn, cold, noinline, used)) VU_ONCE void vu_ovf_j(int64_t line) { vu_fail((int)line, "integer overflow"); }
+#endif
+/* (in any registers: the asm moves them into x0-x2 through 16 bytes it takes on the stack, never given
+   back since nothing returns; the "memory" clobber keeps the stores made before the check, a print's
+   buffer say) */
+#define VU_JMP3(sym, a, b, c) do { __asm__ volatile("stp %0, %1, [sp, #-16]!\n\tmov x2, %2\n\tldp x0, x1, [sp]\n\tb " sym \
+    :: "r"((int64_t)(a)), "r"((int64_t)(b)), "r"((int64_t)(c)) : "memory"); __builtin_unreachable(); } while (0)
+#define VU_JMP1(sym, a) do { __asm__ volatile("mov x0, %0\n\tb " sym :: "r"((int64_t)(a)) : "memory"); __builtin_unreachable(); } while (0)
+#define VU_OOB(i, n, line) VU_JMP3("vu_oob_j", i, n, line)
+#define VU_SOOB(i, n, line) VU_JMP3("vu_str_oob_j", i, n, line)
+#define VU_OVF(line) VU_JMP1("vu_ovf_j", line)
+#else
+#define VU_OOB(i, n, line) vu_oob(i, n, line)
+#define VU_SOOB(i, n, line) vu_fail(line, "index %lld out of bounds for a string of length %lld", (long long)(i), (long long)(n))
+#define VU_OVF(line) vu_overflow(line)
+#endif
 __attribute__((noreturn, cold, noinline)) static void vu_oom(void) { fputs("out of memory\n", stderr); exit(102); }
 /* A string's or list's length, read by the program. Lengths are kept by the runtime and can't
    exceed what memory holds, so telling the C compiler so lets it drop overflow checks on index
@@ -663,28 +722,28 @@ __attribute__((noinline)) static int64_t vu_ap_tree_i(int64_t *p, int64_t n, int
 static inline __attribute__((always_inline)) int64_t vu_add(int64_t a, int64_t b, int line) {
     /* With a constant step (i += 1) the check is a plain comparison, which the C compiler can prove
        false from a loop condition like i < n and remove. */
-    if (__builtin_constant_p(b) && b >= 0) { if (__builtin_expect(a > INT64_MAX - b, 0)) vu_overflow(line); return a + b; }
-    if (__builtin_constant_p(b) && b < 0) { if (__builtin_expect(a < INT64_MIN - b, 0)) vu_overflow(line); return a + b; }
-    int64_t r; if (__builtin_expect(__builtin_add_overflow(a, b, &r), 0)) vu_overflow(line); return r;
+    if (__builtin_constant_p(b) && b >= 0) { if (__builtin_expect(a > INT64_MAX - b, 0)) VU_OVF(line); return a + b; }
+    if (__builtin_constant_p(b) && b < 0) { if (__builtin_expect(a < INT64_MIN - b, 0)) VU_OVF(line); return a + b; }
+    int64_t r; if (__builtin_expect(__builtin_add_overflow(a, b, &r), 0)) VU_OVF(line); return r;
 }
 static inline __attribute__((always_inline)) int64_t vu_sub(int64_t a, int64_t b, int line) {
-    int64_t r; if (__builtin_expect(__builtin_sub_overflow(a, b, &r), 0)) vu_overflow(line); return r;
+    int64_t r; if (__builtin_expect(__builtin_sub_overflow(a, b, &r), 0)) VU_OVF(line); return r;
 }
 static inline __attribute__((always_inline)) int64_t vu_mul(int64_t a, int64_t b, int line) {
-    int64_t r; if (__builtin_expect(__builtin_mul_overflow(a, b, &r), 0)) vu_overflow(line); return r;
+    int64_t r; if (__builtin_expect(__builtin_mul_overflow(a, b, &r), 0)) VU_OVF(line); return r;
 }
 static inline __attribute__((always_inline)) int64_t vu_neg(int64_t a, int line) {
-    if (__builtin_expect(a == INT64_MIN, 0)) vu_overflow(line);
+    if (__builtin_expect(a == INT64_MIN, 0)) VU_OVF(line);
     return -a;
 }
 static inline __attribute__((always_inline)) int64_t vu_div(int64_t a, int64_t b, int line) {
     if (__builtin_expect(b == 0, 0)) vu_fail(line, "division by zero");
-    if (__builtin_expect(b == -1 && a == INT64_MIN, 0)) vu_overflow(line);
+    if (__builtin_expect(b == -1 && a == INT64_MIN, 0)) VU_OVF(line);
     return a / b;
 }
 static inline __attribute__((always_inline)) int64_t vu_mod(int64_t a, int64_t b, int line) {
     if (__builtin_expect(b == 0, 0)) vu_fail(line, "division by zero");
-    if (__builtin_expect(b == -1 && a == INT64_MIN, 0)) vu_overflow(line);
+    if (__builtin_expect(b == -1 && a == INT64_MIN, 0)) VU_OVF(line);
     return b == -1 ? 0 : a % b;
 }
 /* For the copy of a key's computation that a loop runs ahead of itself to fetch its inserts early
@@ -1631,11 +1690,11 @@ static vu_bits vu_bits_new(int64_t n, bool v, int line) {
 }
 #endif
 static inline bool vu_bits_get(const vu_bits *b, int64_t i, int line) {
-    if (__builtin_expect((uint64_t)i >= (uint64_t)b->len, 0)) vu_oob(i, b->len, line);
+    if (__builtin_expect((uint64_t)i >= (uint64_t)b->len, 0)) VU_OOB(i, b->len, line);
     return VU_BITS_GET(*b, i);
 }
 static inline void vu_bits_set(vu_bits *b, int64_t i, int line, bool v) {
-    if (__builtin_expect((uint64_t)i >= (uint64_t)b->len, 0)) vu_oob(i, b->len, line);
+    if (__builtin_expect((uint64_t)i >= (uint64_t)b->len, 0)) VU_OOB(i, b->len, line);
     VU_BITS_SET(*b, i, v);
 }
 /* (a tried loop's read: out of range records a failure and reads false) */
@@ -2136,14 +2195,12 @@ static inline uint8_t vu_vf_str_at(const vu_str *s, int64_t i, uint64_t *f) {
 static inline uint8_t vu_str_at(const vu_str *s, int64_t i, int line) {
     /* Two signed comparisons rather than one unsigned: a loop condition like i < s.len then
        removes the second, leaving only i < 0. */
-    if (__builtin_expect(i < 0 || i >= s->len, 0))
-        vu_fail(line, "index %lld out of bounds for a string of length %lld", (long long)i, (long long)s->len);
+    if (__builtin_expect(i < 0 || i >= s->len, 0)) VU_SOOB(i, s->len, line);
     return s->data[i];
 }
 /* s[i] where the compiler knows i is never negative (nn_names): the one comparison left */
 static inline uint8_t vu_str_atn(const vu_str *s, int64_t i, int line) {
-    if (__builtin_expect(i >= s->len, 0))
-        vu_fail(line, "index %lld out of bounds for a string of length %lld", (long long)i, (long long)s->len);
+    if (__builtin_expect(i >= s->len, 0)) VU_SOOB(i, s->len, line);
     return s->data[i];
 }
 /* Scans 16 bytes a step (scan_plan in the compiler, c4d_scan.vu): a loop whose pass, while a test of
@@ -3180,7 +3237,7 @@ static inline __attribute__((always_inline)) bool vu_nfits(int64_t v, unsigned w
 /* (an insert fetched ahead reading a key in one: ins_prefetch, as vu_pf_at) */
 static inline uint64_t vu_pf_atn(const void *p, unsigned w, int64_t n, uint64_t i) { return i < (uint64_t)n ? (uint64_t)vu_nat(p, w, (int64_t)i) : 0; }
 static inline int64_t vu_nget(const vu_nl *l, unsigned w, int64_t i, int line) {
-    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) vu_oob(i, l->len, line);
+    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
     return vu_nat(l->p, w, i);
 }
 /* (a tried loop's read: out of range records a failure and reads a zero) */
@@ -3218,7 +3275,7 @@ static inline unsigned vu_nset_u(vu_nl *l, unsigned w, int64_t i, int64_t v) {
     return w;
 }
 static inline unsigned vu_nset(vu_nl *l, unsigned w, int64_t i, int64_t v, int line) {
-    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) vu_oob(i, l->len, line);
+    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
     return vu_nset_u(l, w, i, v);
 }
 /* The fewest bytes that hold all of n 8-byte values (3: 8): stops at the first block that needs 8. */
@@ -3278,7 +3335,7 @@ static inline __attribute__((always_inline)) int64_t vu_natk(const void *p, unsi
     return __builtin_expect(w == k, 1) ? vu_nat(p, k, i) : vu_nat(p, w, i);
 }
 static inline __attribute__((always_inline)) int64_t vu_ngetk(const vu_nl *l, unsigned w, unsigned k, int64_t i, int line) {
-    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) vu_oob(i, l->len, line);
+    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
     return vu_natk(l->p, w, k, i);
 }
 static inline __attribute__((always_inline)) unsigned vu_nsetk_u(vu_nl *l, unsigned w, unsigned k, int64_t i, int64_t v) {
@@ -3286,7 +3343,7 @@ static inline __attribute__((always_inline)) unsigned vu_nsetk_u(vu_nl *l, unsig
     return vu_nset_u(l, w, i, v);
 }
 static inline __attribute__((always_inline)) unsigned vu_nsetk(vu_nl *l, unsigned w, unsigned k, int64_t i, int64_t v, int line) {
-    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) vu_oob(i, l->len, line);
+    if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
     return vu_nsetk_u(l, w, k, i, v);
 }
 static inline __attribute__((always_inline)) unsigned vu_npushk(vu_nl *l, unsigned w, unsigned k, int64_t v) {
