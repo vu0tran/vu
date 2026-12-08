@@ -781,6 +781,11 @@ fn str_fold(var g: G, e: Node) -> Node:
 # Str + Str (a new string) and string comparisons, without taking ownership of either side.
 fn str_op(var g: G, e: Node) -> CT:
   let seeded = g.str_seed != "" and e.id == g.str_seed_id
+  if e.op == "+" and not seeded and fixed_text(g, e):
+    # literals and text consts joined with +: one literal, joined here (" " + TABLE in a function
+    # called often allocated and copied the whole table each time)
+    let text = fixed_text_of(g, e)
+    return CT("vu_str_lit(" + cstr(text) + ", {text.len})", "Str")
   if e.op == "+":
     let f = str_fold(&g, e)
     if f.k == "str": return str_build_to(&g, f, false)

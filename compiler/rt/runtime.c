@@ -2108,6 +2108,7 @@ static inline int vu_b16_run(vu_b16 m) {
     return miss ? __builtin_ctz(miss) : 16;
 }
 static inline int vu_b16_all(vu_b16 m) { return _mm_movemask_epi8((__m128i)m) == 0xFFFF; }
+static inline int vu_b16_none(vu_b16 m) { return _mm_movemask_epi8((__m128i)m) == 0; }
 #elif defined(__ARM_NEON) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #include <arm_neon.h>
 static inline int vu_b16_run(vu_b16 m) {
@@ -2116,11 +2117,17 @@ static inline int vu_b16_run(vu_b16 m) {
     return miss ? __builtin_ctzll(miss) >> 2 : 16;
 }
 static inline int vu_b16_all(vu_b16 m) { return vminvq_u8((uint8x16_t)m) == 0xFF; }
+static inline int vu_b16_none(vu_b16 m) { return vmaxvq_u8((uint8x16_t)m) == 0; }
 #else
 static inline int vu_b16_all(vu_b16 m) {
     uint64_t w[2];
     memcpy(w, &m, 16);
     return (w[0] & w[1]) == ~(uint64_t)0;
+}
+static inline int vu_b16_none(vu_b16 m) {
+    uint64_t w[2];
+    memcpy(w, &m, 16);
+    return (w[0] | w[1]) == 0;
 }
 static inline int vu_b16_run(vu_b16 m) {
     uint64_t w[2];
@@ -2521,18 +2528,49 @@ static inline const uint8_t *vu_find_byte(const uint8_t *p, uint8_t c, size_t n)
         if (p[i] == c) return p + i;
     return NULL;
 }
+/* memmem's second stage (vu_memmem, below, when the needle's rarest byte keeps showing up in the
+   wrong places, and for needles over 32 bytes): 16 places at a time, a place is a candidate only if
+   the needle's first, last and rarest bytes are all there (three vector compares, Wojciech Muła's
+   filter), and one comparison checks a candidate. The rarest byte alone fails on text where it is
+   common (" name/0:" in a table of "name/N:" entries: every entry has its '/'); three bytes at their
+   distances rarely all match by chance. If candidates still keep failing (comparisons past about
+   twice the text scanned), the C library's memmem, which is linear, takes the rest. */
+static const void *vu_memmem3(const uint8_t *h, size_t n, const uint8_t *s, size_t m, size_t j, const uint8_t *at) {
+    const uint8_t *last = h + (n - m);   /* the last place the needle can start */
+    const vu_b16 f = vu_b16_splat(s[0]), r = vu_b16_splat(s[j]), l = vu_b16_splat(s[m - 1]);
+    const uint8_t *from = at;
+    size_t misses = 0;
+    while (last - at >= 15) {   /* (the 16 places at..at+15 all start a whole needle) */
+        vu_b16 c = (vu_b16)(vu_b16_load(at) == f) & (vu_b16)(vu_b16_load(at + j) == r)
+                 & (vu_b16)(vu_b16_load(at + m - 1) == l);
+        if (last - at >= 31) {   /* (and 32 at a time while there's room: one test for both) */
+            vu_b16 c2 = (vu_b16)(vu_b16_load(at + 16) == f) & (vu_b16)(vu_b16_load(at + 16 + j) == r)
+                      & (vu_b16)(vu_b16_load(at + 16 + m - 1) == l);
+            if (vu_b16_none(c | c2)) { at += 32; continue; }
+        }
+        int k = vu_b16_run(~c);
+        if (k == 16) { at += 16; continue; }
+        at += k;
+        if (memcmp(at, s, m) == 0) return at;
+        at++;
+        if (++misses * m > 512 + 2 * (size_t)(at - from)) return memmem(at, n - (size_t)(at - h), s, m);
+    }
+    for (; at <= last; at++)
+        if (at[0] == s[0] && at[m - 1] == s[m - 1] && memcmp(at, s, m) == 0) return at;
+    return NULL;
+}
 /* memmem, faster on the needles programs search for: memchr (vectorized in every C library) finds
    each place the needle's rarest byte (by vu_byte_rank) could be, and one comparison checks the
-   needle there. Text where those places keep failing, and needles over 32 bytes, go to the C
-   library's memmem, which is linear: up to then the comparisons cost at most twice the text scanned. */
+   needle there. Text where those places keep failing (more than one in 64 bytes), and needles over
+   32 bytes, go on to vu_memmem3, which is faster there than a memchr call for each place. */
 static const void *vu_memmem(const void *hay, size_t n, const void *nd, size_t m) {
     const uint8_t *h = (const uint8_t *)hay, *s = (const uint8_t *)nd;
     if (m == 0) return hay;
     if (m > n) return NULL;
     if (m == 1) return vu_find_byte(h, s[0], n);
-    if (m > 32) return memmem(hay, n, nd, m);
     size_t j = 0;
     for (size_t i = 1; i < m; i++) if (vu_byte_rank[s[i]] < vu_byte_rank[s[j]]) j = i;
+    if (m > 32) return vu_memmem3(h, n, s, m, j, h);
     const uint8_t rare = s[j];
     const uint8_t *p = h + j, *last = h + (n - m) + j;   /* where the rare byte can be */
     size_t misses = 0;
@@ -2542,7 +2580,7 @@ static const void *vu_memmem(const void *hay, size_t n, const void *nd, size_t m
         const uint8_t *at = p - j;
         if (at[0] == s[0] && memcmp(at, s, m) == 0) return at;
         p++;
-        if (++misses > 8 + (size_t)(p - h) / 16) return memmem(at + 1, n - (size_t)(at + 1 - h), nd, m);
+        if (++misses > 4 + (size_t)(p - h) / 64) return vu_memmem3(h, n, s, m, j, at + 1);
     }
     return NULL;
 }
