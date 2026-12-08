@@ -142,16 +142,19 @@ fn soa_fsize(t: Str) -> Int:
 
 # The rewritten program, or [] when no struct's lists are split. ety: the first pass's expression
 # types; json: the types it made JSON code for; targs: every generic instance's type arguments.
-fn soa_rewrite(items: [Node], own ety: {Int: Str}, json: [Str], targs: [Str], mode: Str) -> [Node]:
+# (when it rewrites, it takes items' nodes, leaving blanks: the caller doesn't read them again)
+fn soa_rewrite(var items: [Node], own ety: {Int: Str}, json: [Str], targs: [Str], mode: Str) -> [Node]:
   var s = soa_new()
   s.mode = mode + ""
   if not soa_analyze(&s, items, ety, json, targs): return []
   var out: [Node] = []
-  for it in items:
+  for k in 0..items.len:
+    var it = blank_node()
+    swap(&it, &items[k])
     if not soa_main_item(it):
-      out.push(copy_node(it))
+      out.push(it)
       continue
-    var c = soa_expr(&s, it, "")
+    var c = soa_expr_own(&s, it, "")
     soa_types(&s, &c)
     out.push(c)
   for p in copy_strs(s.cands):
@@ -609,8 +612,9 @@ fn soa_type_text(s: Soa, t: Str) -> Str:
   return out
 
 fn soa_types(var s: Soa, var n: Node):
-  n.ty = soa_type_text(s, n.ty)
-  n.ret = soa_type_text(s, n.ret)
+  # (a type with no list in it is left as it is)
+  if find_byte(n.ty, '[', 0) >= 0: n.ty = soa_type_text(s, n.ty)
+  if find_byte(n.ret, '[', 0) >= 0: n.ret = soa_type_text(s, n.ret)
   for i in 0..n.kids.len: soa_types(&s, &n.kids[i])
 
 # type P_soa: x: [Float] = [] ... soa_cold: [P_cold] = []

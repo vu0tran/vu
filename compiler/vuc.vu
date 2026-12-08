@@ -23163,16 +23163,19 @@ fn soa_fsize(t: Str) -> Int:
 
 # The rewritten program, or [] when no struct's lists are split. ety: the first pass's expression
 # types; json: the types it made JSON code for; targs: every generic instance's type arguments.
-fn soa_rewrite(items: [Node], own ety: {Int: Str}, json: [Str], targs: [Str], mode: Str) -> [Node]:
+# (when it rewrites, it takes items' nodes, leaving blanks: the caller doesn't read them again)
+fn soa_rewrite(var items: [Node], own ety: {Int: Str}, json: [Str], targs: [Str], mode: Str) -> [Node]:
   var s = soa_new()
   s.mode = mode + ""
   if not soa_analyze(&s, items, ety, json, targs): return []
   var out: [Node] = []
-  for it in items:
+  for k in 0..items.len:
+    var it = blank_node()
+    swap(&it, &items[k])
     if not soa_main_item(it):
-      out.push(copy_node(it))
+      out.push(it)
       continue
-    var c = soa_expr(&s, it, "")
+    var c = soa_expr_own(&s, it, "")
     soa_types(&s, &c)
     out.push(c)
   for p in copy_strs(s.cands):
@@ -23630,8 +23633,9 @@ fn soa_type_text(s: Soa, t: Str) -> Str:
   return out
 
 fn soa_types(var s: Soa, var n: Node):
-  n.ty = soa_type_text(s, n.ty)
-  n.ret = soa_type_text(s, n.ret)
+  # (a type with no list in it is left as it is)
+  if find_byte(n.ty, '[', 0) >= 0: n.ty = soa_type_text(s, n.ty)
+  if find_byte(n.ret, '[', 0) >= 0: n.ret = soa_type_text(s, n.ret)
   for i in 0..n.kids.len: soa_types(&s, &n.kids[i])
 
 # type P_soa: x: [Float] = [] ... soa_cold: [P_cold] = []
@@ -26315,6 +26319,38 @@ fn wp_prepare(var g: G, items: [Node]):
     dyns.push(dy1)
   # (a function is worked out again only when a path list its calls read changed since it last was:
   # the same lists as walking every function each round, in the same rounds)
+  # (paths are interned (WpIn): a round works on ids, a call's paths under a callee's are made once
+  # (comp), and a list is pruned with a stamp per id against the paths it is under, so only the paths
+  # kept become text, sorted: wp_norm's lists, without making, sorting and pruning millions of strings)
+  var tab = WpIn({}, [], [])
+  let whole = wp_id(&tab, "")
+  var stids: [[[Int]]] = []
+  for fi in 0..fis.len:
+    var per: [[Int]] = []
+    for ps in sts[fi]:
+      var ids: [Int] = []
+      for q in ps: ids.push(wp_id(&tab, q))
+      per.push(ids)
+    stids.push(per)
+  var pstr: [Str] = []
+  var pidx: {Str: Int} = {}
+  var dpid: [[Int]] = []
+  var dcut: [[Int]] = []
+  for fi in 0..fis.len:
+    var a: [Int] = []
+    var b: [Int] = []
+    for d in dyns[fi]:
+      if not (d.p in pidx):
+        pidx[d.p] = pstr.len
+        pstr.push(d.p + "")
+      a.push(pidx[d.p])
+      b.push(wp_id(&tab, wp_cut(d.p, 6)) if d.cut else -1)
+    dpid.push(a)
+    dcut.push(b)
+  var comp: {Int: Int} = {}
+  var wpi: {Str: [Int]} = {}
+  var mk: [Int] = []
+  var cur = 0
   var stamp = 0
   var kst: {Str: Int} = {}
   var fst: [Int] = []
@@ -26337,18 +26373,78 @@ fn wp_prepare(var g: G, items: [Node]):
       stamp += 1
       let it = items[fis[fi]]
       for nm, j in pms[fi]:
-        var ps = copy_strs(sts[fi][j])
-        for d in dyns[fi]:
-          if d.j != j or g.wp[d.k].len == 0: continue
-          if d.cut: ps.push(wp_cut(d.p, 6))
+        cur += 1
+        var mem: [Int] = []
+        for id in stids[fi][j]:
+          while mk.len <= id: mk.push(0)
+          if mk[id] != cur:
+            mk[id] = cur
+            mem.push(id)
+        for di in 0..dyns[fi].len:
+          let d = dyns[fi][di]
+          if d.j != j or not (d.k in wpi) or wpi[d.k].len == 0: continue
+          if d.cut:
+            let id = dcut[fi][di]
+            while mk.len <= id: mk.push(0)
+            if mk[id] != cur:
+              mk[id] = cur
+              mem.push(id)
+            continue
+          let pi = dpid[fi][di]
+          for w in wpi[d.k]:
+            var id = w
+            if pstr[pi] != "":
+              let key = (pi << 32) + w
+              if key in comp: id = comp[key]
+              else:
+                id = wp_id(&tab, wp_cut(pstr[pi] + tab.strs[w], 6))
+                comp[key] = id
+            while mk.len <= id: mk.push(0)
+            if mk[id] != cur:
+              mk[id] = cur
+              mem.push(id)
+        # (wp_norm: all of it when "" is there, else the paths under no other, past 256 all of it)
+        var now: [Str] = []
+        var nowi: [Int] = []
+        if mem.len > 0:
+          var all = mk.len > whole and mk[whole] == cur
+          if not all:
+            for id in mem:
+              var under = false
+              for u in tab.ups[id]:
+                if mk[u] == cur: under = true
+              if not under: now.push(tab.strs[id] + "")
+            if now.len > 256: all = true
+          if all:
+            now = [""]
+            nowi = [whole]
           else:
-            for w in g.wp[d.k]: ps.push(wp_cut(d.p + w, 6))
+            now.sort()
+            for q in now: nowi.push(tab.ids[q])
         let k = it.name + "#{j}"
-        let now = wp_norm(ps)
         if not same_strs(now, g.wp[k]):
           g.wp[k] = now
+          wpi[k] = nowi
           kst[k] = stamp
           changed = true
+
+# Write paths interned (wp_prepare): each path's id, its text, and the ids of the paths it is under
+# (its prefixes that end before a '.', "" aside)
+type WpIn:
+  ids: {Str: Int}
+  strs: [Str]
+  ups: [[Int]]
+
+fn wp_id(var t: WpIn, p: Str) -> Int:
+  if p in t.ids: return t.ids[p]
+  var ups: [Int] = []
+  for i in 1..p.len:
+    if p[i] == '.': ups.push(wp_id(&t, p[0..i]))
+  let id = t.strs.len
+  t.ids[p] = id
+  t.strs.push(p + "")
+  t.ups.push(ups)
+  return id
 
 # Functions of Bytes that only test them (fn is_letter(c: Byte) -> Bool: return c >= 'a' and ...): the
 # expression each returns, for the 16-byte scans (scan_test), which test it in place of the call.
@@ -29077,10 +29173,10 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
     var ety: {Int: Str} = {}
     swap(&ety, &g.ety)
     var targs = inst_args(g)
-    let mono = soa_mono(g, items, &targs)
+    var mono = soa_mono(g, items, &targs)
     var items2: [Node] = []
-    if mono.len > 0: items2 = soa_rewrite(mono, ety, copy_strs(g.jtypes), targs, soa_mode)
-    else: items2 = soa_rewrite(items, ety, copy_strs(g.jtypes), targs, soa_mode)
+    if mono.len > 0: items2 = soa_rewrite(&mono, ety, copy_strs(g.jtypes), targs, soa_mode)
+    else: items2 = soa_rewrite(&items, ety, copy_strs(g.jtypes), targs, soa_mode)
     if items2.len > 0:
       var files2: [Ctx] = []
       for f in g.files: files2.push(Ctx(f.path + "", copy_strs(f.lines), f.json))
