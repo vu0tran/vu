@@ -15865,3 +15865,69 @@ Attack rounds:
    stderr and exit code under both compilers. run_quick on split/build/slice/oob/while/json/quote/
    scan (192 passed) and _so_/_gd_/_lt_/index/range/loop/str_/overflow/bounds (250 passed). try.sh
    on the new tests: sanitizers clean, same output, no C warnings.
+
+## Round 22R: a kept `vu run` without three process starts (branch vu-r22r)
+
+Measured end to end on this M1 Max (wall, the machine shared; `examples/json.vu` as the medium
+program, a two-line hello, `tests/tools/calc_test.vu` for `vu test`; the cache in a scratch
+`XDG_CACHE_HOME`):
+
+| command | wall |
+|---|---|
+| `vu check json.vu` | 15-18 ms |
+| `vu run hello.vu`, binary kept (the common case for scripts) | 20 ms |
+| `vu run json.vu`, binary kept | 22.5 ms |
+| `vu run hello.vu`, nothing kept (precompiled header kept) | 0.36-0.39 s |
+| `vu run hello.vu`, empty cache (makes the precompiled header too) | 0.50 s |
+| `vu run json.vu` after an edit | 0.41 s |
+| `vu build --debug json.vu` | 0.19 s |
+| `vu build json.vu` (optimized) | 0.57 s |
+| `vu test calc_test.vu` (6 tests) | 0.42 s |
+
+A one-line edit that only adds a comment doesn't change the C, so `vu run` still finds its binary.
+
+**Where the first run goes.** Of the 0.37 s of a hello that isn't kept, 0.12 s is the front end,
+clang and the link (`vu build --debug`: 0.12 s), and 0.24 s is macOS checking the new binary the first
+time it runs: a two-line C program built with `cc` pays 0.14-0.25 s at its first run and 0.00 after,
+and a copy pays again, as does a `dlopen`ed library that's new. That's most of a first `vu run` and of
+`vu test`, and Vu can't avoid it; it isn't charged for terminals listed under Privacy & Security >
+Developer Tools. (Writing the new binary over a file that was already checked, keeping its inode,
+skips the check here, but that is going around a system security check, so it isn't done.)
+
+**Where a kept run goes** (loops of 100 runs; the loop alone 1.7-2.1 ms a run): `vuc check hello.vu`
+3.3 ms, running the kept binary 2.6 ms, and the rest process starts: the `./vu` script's
+`$(cd "$(dirname "$0")" && pwd)` (a subshell and `dirname`, 3-4 ms), `sh -c "command -v clang"` to
+choose clang for a quick build (4-5 ms), `pwd` for a relative path's slot (about 4 ms) and `uname -sm`
+for the x28 register (about 2 ms).
+
+**Changed.**
+- `./vu` takes its folder from `$0` with `${0%/*}` (made absolute with the shell's `$PWD`, which the
+  shell checks against the current folder when it starts); `$0` without a slash still uses `dirname`.
+- `on_path` (c5_build.vu) looks for clang in `$PATH`'s folders with `fs.exists` instead of starting a
+  shell; an entry that's a folder is skipped. It can't tell an executable file from another one, where
+  `command -v` can (a non-executable file named clang on PATH would now be taken). No PATH: the shell,
+  as before. The choice, the flags and so the run cache's keys are the same (checked: the same key
+  for hello from the old and the new compiler).
+
+**Numbers** (loops of 100, alternated, three rounds each; wall, since what's saved is process starts):
+
+| | before | after |
+|---|---|---|
+| `vu run hello.vu`, kept | 20.0-20.7 ms | **12.8-12.9 ms** (-36%) |
+| `vu run json.vu`, kept | 22.4-23.2 ms | **15.0-15.7 ms** (-33%) |
+| `vu check json.vu` (t.sh, 7 runs, median) | 18 ms | 14 ms |
+| `vu run hello.vu`, nothing kept / `vu build --debug json.vu` / `vu test` | 0.39 s / 0.195 s / 0.44 s | 0.39 s / 0.193 s / 0.44 s (noise) |
+
+Not done: the `pwd` (Vu has no `os.cwd()`; `$PWD` from the environment can be stale when a parent
+such as Python's `subprocess` changes folder, and a wrong slot could let two programs share one) and
+`uname` (the target can differ from the compiler's own under Rosetta). Together about 6 ms more.
+
+**Checks.** tests/run_cli.sh with five new checks (the script found by an absolute path, a relative
+path from another folder, and with a stale `PWD=/`, each importing std; a quick build without CC
+uses the first clang on PATH, through a stand-in that logs; a folder named clang on PATH is skipped):
+78 passed, 1 failed, the same failure as before the change (`build --static`: macOS has no static
+libc). tests/run_tools.py (vu test, vu lsp) 33/33. run_quick (module, run_, cache) 8/8.
+tests/run_modules.py: the same 41 passed and 44 failed as the old compiler (the failures are
+`detect_leaks`, which macOS's AddressSanitizer doesn't have). Edge cases compared with the old
+compiler (no PATH, PATH without clang, an empty PATH entry, a folder named clang): the same results.
+The gate wasn't run.

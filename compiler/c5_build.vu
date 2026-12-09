@@ -6452,6 +6452,20 @@ fn fail_early(path: Str, json: Bool, line: Int, msg: Str):
   elif line > 0: eprint(path + ":{line}: error: " + msg)
   else: eprint("vu: " + msg)
 
+# Whether a program named NAME is in a folder of $PATH (an empty entry is the current folder), as
+# `command -v` finds it, without starting a shell (that was 4-5 ms of a kept `vu run`'s 22). Any
+# entry that isn't a folder counts (it can't tell an executable file). No PATH: the shell's default.
+fn on_path(fs: Fs, os: Os, name: Str) -> Bool:
+  let path = os.env("PATH")
+  if path == "": return (os.output(["sh", "-c", "command -v \"$0\"", name]) else "").strip() != ""
+  for d in path.split(":"):
+    var p = name + ""
+    if d != "": p = d + "/" + name
+    if fs.exists(p):
+      match fs.list(p):
+        ok(xs): continue
+        err(e): return true
+  return false
 
 # The CPU a -march=native build is made for, for the keys of kept binaries and objects: a binary
 # made on one machine can stop with "illegal instruction" on another (a cloud VM moved to a newer
@@ -8160,7 +8174,7 @@ fn main(fs: Fs, os: Os):
     # A quick build uses clang when it's there: it compiles Vu's C at -O0 about 3 times as fast as
     # gcc (bench/rebuild). (Not for par loops, whose OpenMP clang may lack, or the sanitizers.)
     if quick and not uses_par and not san and not san_pool and not tsan and not wasm and not lib:
-      if nesting(csrc) < 200 and (os.output(["sh", "-c", "command -v clang"]) else "").strip() != "": cc = "clang"
+      if nesting(csrc) < 200 and on_path(fs, os, "clang"): cc = "clang"
   var argl = [cc, "-std=gnu11", "-fwrapv", "-fno-math-errno", "-fno-trapping-math", "-ffp-contract=off", "-w"]
   # clang stops at 256 nested brackets, which a long chain of operators passes (a + b + ... in
   # 20,000 terms: tests/selfhost/r22_13); macOS's cc is clang. (Past a few thousand, clang's parser

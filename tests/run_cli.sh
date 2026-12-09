@@ -452,5 +452,27 @@ print(" ".join(sorted({heads[i][1] for i in idx if i >= 0})))
 ' "$work/oc.c" 2>&1)
 [ "$out" = "fn_last_inner fn_last_phase vu_main" ]; check "build: only functions that run at most once, at the end, skip their last frees" $? "out=[$out]"
 
+# The ./vu script finds compiler/vuc from $0 without a subshell (absolute, relative, from another folder,
+# with a stale PWD from the parent process): the standard library is found each way
+printf 'import data\nfn main():\n  print("{data.popcount(255)}")\n' > "$work/std.vu"
+vu_abs=$(cd .. && pwd)/vu
+for how in abs rel stale; do
+  case $how in
+    abs) out=$(cd "$work" && "$vu_abs" run std.vu 2>&1) ;;
+    rel) out=$(cd .. && ./vu run "$work/std.vu" 2>&1) ;;
+    stale) out=$(cd .. && PWD=/ ./vu run "$work/std.vu" 2>&1) ;;
+  esac
+  [ "$out" = "8" ]; check "the vu script finds the compiler and std ($how)" $? "out=[$out]"
+done
+# A quick build without CC uses the first clang on PATH (found without a shell), skipping a folder named clang
+if command -v clang >/dev/null 2>&1; then
+  mkdir -p "$work/p1/clang" "$work/p2"
+  printf '#!/bin/sh\necho "$*" >> "%s/clang.log"\nexec %s "$@"\n' "$work" "$(command -v clang)" > "$work/p2/clang"; chmod +x "$work/p2/clang"
+  : > "$work/clang.log"; out=$(env -u CC PATH="$work/p1:$work/p2:$PATH" VU_RUN_CACHE=off $VU run "$work/ok.vu" 2>&1)
+  [ "$out" = "42" ] && grep -q -- '-O0' "$work/clang.log"; check "run: a quick build without CC uses clang from PATH" $? "out=[$out] log=$(cat "$work/clang.log")"
+  out=$(env -u CC PATH="$work/p1:/usr/bin:/bin" VU_RUN_CACHE=off $VU run "$work/ok.vu" 2>&1)
+  [ "$out" = "42" ]; check "run: a folder named clang on PATH isn't taken for clang" $? "out=[$out]"
+fi
+
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]
