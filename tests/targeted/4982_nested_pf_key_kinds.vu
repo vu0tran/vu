@@ -1,0 +1,71 @@
+# attack: nested-map probe fusion in a generic function (Int and Str keys, the inner map grown by a generic var call, the index reassigned), and with Byte, Str and Bool index variables changed by &, +=, = and not
+# expect: output 717 921 386872757
+fn fill[K](var mm: {K: Int}, ks: [K]):
+  for x in ks:
+    mm[x] = 1
+
+fn walk[K](var m: {K: {K: Int}}, n0: K, k: K, extra: [K]) -> Int:
+  var n = n0
+  var acc = 0
+  if n in m:
+    if k in m[n]:
+      acc += m[n][k]
+      fill(&m[n], extra)
+      acc += m[n][k] * 2
+      m[n][k] += 5
+      acc += m[n][k]
+      n = k
+      if n in m and k in m[n]:
+        acc += m[n][k] * 100
+  return acc
+
+fn main1() -> Str:
+  var a: {Int: {Int: Int}} = {1: {2: 3}, 2: {2: 7}}
+  var ex: [Int] = []
+  for i in 100..400: ex.push(i)
+  let r1 = walk(&a, 1, 2, ex)
+  var b: {Str: {Str: Int}} = {"x": {"y": 4}, "y": {"y": 9}}
+  var es: [Str] = []
+  for i in 0..300: es.push("e{i}")
+  return "{r1} {walk(&b, "x", "y", es)}"
+
+fn shift(var p: Byte):
+  p += 1
+
+fn main2() -> Str:
+  var m: {Byte: {Str: Int}} = {0: {"a": 1}, 1: {"a": 2}, 2: {"a": 3}}
+  var p: Byte = 0
+  var s = "a"
+  var acc = 0
+  if p in m and s in m[p]:
+    acc = acc * 7 + m[p][s]
+    shift(&p)
+    acc = acc * 7 + m[p][s]
+    p += 1
+    acc = acc * 7 + m[p][s]
+    p = 1
+    acc = acc * 7 + m[p][s]
+    s += "b"
+    m[p][s] = 40
+    acc = acc * 7 + m[p][s]
+    s = "a"
+    for z in 0..300: m[p]["z{z}"] = z
+    acc = acc * 7 + m[p][s]
+    m[p][s] += 1
+    acc = acc * 7 + m[p][s]
+  var w: {Str: {Bool: Int}} = {"q": {true: 5}}
+  var ws = "q"
+  var wi = true
+  if ws in w and wi in w[ws]:
+    acc = acc * 7 + w[ws][wi]
+    ws = ws + ""
+    acc = acc * 7 + w[ws][wi]
+    wi = not wi
+    w[ws][wi] = 9
+    acc = acc * 7 + w[ws][wi]
+    wi = not wi
+    acc = acc * 7 + w[ws][wi]
+  return "{acc % 1000000007}"
+
+fn main():
+  print(main1() + " " + main2())

@@ -14469,3 +14469,66 @@ wrong code):**
   stack`: 99 passed. One run had 4853_split_line_kinds report index 6 instead of 3: its par loop
   reads out of range in every chunk past index 2, and which chunk reports first depends on timing;
   it passed on the next run, and 6 more runs of each build (before and after) all reported index 3.
+
+## Round 19A: attacking Round 18D's probe fusion through map entries (branch vu-r19a)
+
+An adversarial round on 18D (`pf_chain` through `m[n]` steps, `pf_live` fresh entries). One bug
+found and fixed; it was older than 18D, and 18D's chains turned some of its wrong values into
+use-after-free.
+
+**The bug: an elif's condition didn't count.** `pf_if_w` (how an if statement may change a fused
+pair) looked at the first condition and then at `kids[2]` only when it was another `if`; but the
+parser makes `elif` an else *block* holding the next if, and `else_open` makes that if in place with
+`if_chain`, not as a statement of the block, so `stmts` never checked its condition either. So in
+
+    if n in sm and acc > 5: ...
+    elif pick(&n) > 1: acc = sm[n].len
+
+the entry for `sm[n]` opened at the if statement was used in the elif's block for the old `n`.
+With 18D's chains (`t3[n][n]` kept while `elif poke3(&t3, j)` grew `t3[1]`), ASan reported a
+heap-use-after-free. The fix: `pf_if_w` follows an elif (an else block of one `if` with `elif_`)
+into its condition, so a pair an elif condition may change is off for the whole if statement (and
+the elif's block opens a fresh entry, `pf_live`). The base before 18D gave wrong output for the
+same programs (`m2`: 12 for 22; 4984: seven of fifteen values wrong); Str hash caches were already right.
+
+Instructions (bench/run.py, 3 runs, r18d against this branch, every output's md5 the same): vtsc
+-0.22%, vlint1 -0.09%, vgolint -0.03%, vjq +0.06% (noise). binarytrees, json and the compiler are
+byte-identical.
+
+### Attack rounds
+
+Two random program generators (scratch `gen.py`, `gen2.py`): eight functions each, nested
+`if`/`while`/`for` blocks (conditions that change the index or key through `&`, grow or replace
+maps through `var` calls, early `continue`/`break`), reads guarded by `in` tests (`m[n][k]`,
+`.get`, `.len`, if expressions, `+=`), and writes of every kind the analysis knows: the index or
+key reassigned or changed through `&`, `m[j][k] = v` with `j` often equal to `n`, `m[n]` replaced,
+`m.remove`, inner `remove`, `swap(&m[n], &t)`, growth by callees and loops at either level, a
+struct field write and a `var` call on the struct; gen2 adds `Shared` struct fields written through
+`.unique` (in place and by `var` calls in conditions), three-level maps, struct-valued entries
+(`sm[n].names[k]` with sibling fields and a method that grows the inner map) and `match`. Each
+program was built with and without fusion (`VU_PF=0`) and the outputs and exit codes compared,
+under ASan/UBSan (`--san`) and in release.
+
+1. 118 gen programs (Int and Str keys) and 60 gen2 under ASan, 120 in release; hand tests: a
+   generic function (Int and Str keys, the inner map grown by a generic `var` call), a `while`
+   whose condition changes the index and grows the inner map with fresh entries reopened in the body
+   and in an `if` whose condition does the same (the C checked: the fresh pointers are declared in
+   the block, per pass), fork-join (not taken for maps). Nothing found.
+2. A `par for` reading nested entries next to fused pairs, a `Shared` nested map read in spawned
+   tasks (also under TSan), a nested `fn` and a lambda inside a fused block. Nothing found. Ruled
+   out by the language, checked: shadowing an index (`'k' is already defined`), aliasing through
+   `for k, var v in m` (exclusive access), writing `.unique` through a read-only parameter.
+3. Byte, Str and Bool index variables changed through `&`, `+=`, `=`, `not`. Nothing found.
+4. 350 more programs (seeds 101-250): four differed, gen2_104, 159 and 224 (wrong values) and 155
+   (heap-use-after-free in `vu_mfindv`). Reduced (a line-deleting reducer) to the elif above. Fixed;
+   4984 covers it (the key, a nested map's index, the inner map grown and replaced, an `elif v = opt`
+   binding, an elif with `?`, a Str key; the base before 18D got seven of fifteen values wrong).
+5. With elifs added to gen too: 445 programs (202 gen and 121 gen2 under ASan, 122 in release)
+   with the fix, all the same as `VU_PF=0`; the 18D compiler fails gen_303 of them, so the generator
+   reaches the bug. Nothing found.
+
+Tests 4980 (Shared, three levels, struct values), 4981 (fresh entries in loops and ifs whose
+conditions change the pair, a nested fn and a lambda), 4982 (generic, key kinds), 4983 (par and
+spawn), 4984 (elif conditions); expected values from Python models (4983's par and spawn sums too).
+`run_quick.sh map probe fusion nested _pf pf_ entry 496 497 498 499 elif`: 183 passed. The gate
+wasn't run on this branch.
