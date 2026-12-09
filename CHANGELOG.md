@@ -15505,3 +15505,46 @@ largest callers are `count_names_f` 1.13%, `lookup` 1.11% (417K calls), `oc_refs
 with Int callee ids built to a fixed point and gave -0.3% (median of 9), with identical C; a cache in `lookup`
 could give at most about 0.4%. Neither was kept. Instruction counts of one binary varied up to about 1%
 between batches here, so differences under 0.5% need 9 or more runs.
+
+## Round 22M: Node's rare fields out of line (branch vu-r22m, measured, nothing changed)
+
+Round 22H estimated that cutting Node from 256 to 192 bytes might save about 5% instructions and 8%
+cycles on the compiler's release emit of `bench/inputs/vuc_frozen.vu`. Measured here first.
+
+**How often each field is set**, counted by a walk over every node at the start and end of `build`
+(release emit of vuc_frozen.vu; the same at both points): 470,525 nodes; `name` 190,313, `kids`
+285,462, `op` 62,439, `v` 23,476, bools (any) 11,778, `ival` 9,207, `ty` 5,904, `name2` 4,238,
+`ret` 1,845, `names` 921, `prec` 17 (not -1). `vu check` of the same file: 323,225 nodes, the same
+order. So `name2`, `ret` and `names` (24 bytes each) are set on under 1% of nodes, and `ival` and
+`prec` on 2%.
+
+**The potential, hand-patched in the compiler's own release C** (r22c source, Apple clang 21,
+`-O3 -mcpu=native -DVU_PAR`; the compiler then emitting vuc_frozen.vu, `VU_THREADS=1 CC=true`):
+Node's `f_ret` renamed with clang's diagnostics as the guide (68 sites; eight structs have an `f_ret`),
+then the moved fields put in a `struct T_NodeX` reached by one pointer in Node, every access through
+a `#define f_name2 f_x->name2` macro, the 18 constructors through a helper that allocates the side
+struct from a never-freed per-thread bump arena (the cheapest form: every node gets one), and the drop
+freeing its strings. Variants: name2, ret, names moved (Node 192 bytes, "p3"); also ival and prec,
+padded to 192 ("p5L"). The emitted C was identical in all of them (release and debug, md5).
+
+| release emit | instructions | cycles (median) | cycles (min) |
+|---|---|---|---|
+| batch 1, 9 runs: as it is / p3 | 4.047 / 4.127 G (+2.0%) | 1.701 / 1.622 G (-4.7%) | 1.676 / 1.614 G (-3.7%) |
+| batch 2, 9 runs: as it is / p3 / p5L | 4.206 / 4.321 / 4.304 G | 2.033 / 1.843 / 1.927 G | 1.697 / 1.650 / 1.642 G (-2.7 / -3.2%) |
+| batch 3, 11 runs: as it is / p3 / p5L | 4.204 / 4.320 (+2.8%) / 4.336 G (+3.1%) | 1.801 / 1.762 (-2.2%) / 1.766 G (-2.0%) | 1.786 / 1.731 (-3.1%) / 1.720 G (-3.7%) |
+
+`vu check` (9 runs, two batches): instructions +1.3 to +1.4%, cycles -1.7 to -2.8%. Debug emit (7
+runs): instructions +1.5%, cycles -0.6 to -1.7%. Batches 2 and 3 ran with a load average of 50-80
+(other agents' clang builds); even the instruction counts moved between batches (4.05 vs 4.20 G for
+the same binary), so only the differences within a batch mean anything.
+
+**Verdict: doesn't pay.** The smaller Node saves 2-5% cycles on release emit (about 3% at the
+minimum), 2-3% on check and about 1% on debug, but even this cheapest form costs 2-3% more
+instructions (the allocation per node and the extra load on every access). A real version in the
+compiler's source would cost more than the patch: a side struct created on first write needs a nil
+test on every read and getters that copy the Str (`n.x?.name2 else ""`), or, created eagerly, a
+pool allocation and free per node and a bounds check per access (`n.xs[0].name2`, a one-element list,
+since a non-optional struct field is stored inline); and about 400 field uses to rewrite, with
+`ret` and `names` shared with other structs (FnInfo, Sig, TNest, PureScan...). Under the ~3% cycles
+this round asked for once that is counted; not attempted. The scripts (field counts, the clang-guided
+rename, the patch) are in the session scratchpad, not the repository.
