@@ -15548,3 +15548,40 @@ since a non-optional struct field is stored inline); and about 400 field uses to
 `ret` and `names` shared with other structs (FnInfo, Sig, TNest, PureScan...). Under the ~3% cycles
 this round asked for once that is counted; not attempted. The scripts (field counts, the clang-guided
 rename, the patch) are in the session scratchpad, not the repository.
+
+## Round 22N: `vu check` by phase (branch vu-r22n, measured, nothing changed)
+
+`vu check` of the four big programs, by phase rather than by function. Base: vu-faster22 at 06687e4b,
+compiler from build.sh; `VU_THREADS=1` instructions 5.54 G (ts/vlint.vu), 3.11 G (ts/vtsc.vu), 1.82 G
+(golint/main.vu), 1.49 G (compiler/vuc.vu); default threads the same within 1-2%, wall 0.52, 0.29,
+0.17, 0.16 s. Phase times from a scratch vuc with clocks around load_program, collect and build (and
+counters in it, so a little slower than the real one), ms, one thread / default threads:
+
+| | load (lex, parse, resolve) | collect | build |
+|---|---|---|---|
+| ts/vlint.vu | 235 / 97-130 | 9 | 455 / 470 |
+| ts/vtsc.vu | 124 / 65 | 3 | 240 |
+| golint/main.vu | (not split) / 29 | 2 | 155 |
+| compiler/vuc.vu (one file) | 56 / 56 | 2 | 117 |
+
+xctrace (vlint, one thread, 3 runs, 1,898 samples): build 62% (gen_fn_node 61%), load 36% (parsing
+25%, resolution 7.5%), collect 1.5%. **No phase redoes work:** a counting vuc found every function
+generated once (vlint 6,258 gen_fn_node calls, 6,258 names), statements generated once (125,067 `stmt`
+calls for 124,026 ids; the repeats are loop copies and if-chains), expressions 3% more than once
+(494,596 `gen` calls, 480,031 ids: `probe_type` on `==` operands), each module parsed and resolved
+once, `ct` 0.9% and `tkind` 3.1% inclusive. The largest repeated walk is `count_names`: its visits are
+2.2-2.4 times the nodes of the functions' bodies (vlint 2.52 M visits, 1.12 M nodes), since each
+block walks its statements and every block inside them; with its whole cost about 4% (Round 20B), the
+repeated part is about 2%, before the cost of keeping per-node summaries. Nothing reached the 3% this
+round asked for, so nothing changed.
+
+**Where wall time could still go, measured:** with threads, load is parallel per module but the
+largest file is its critical path: ts/chk.vu (22,241 lines) is 39 of vlint's 97 ms of load and 31 of
+vtsc's 65; compiler/vuc.vu, one file, is lexed (15 ms) and parsed (30 ms) on one thread. A file's
+tokens split at its top-level `fn`s and the parts parsed on the pool could save about 20 ms of
+vlint's 520 ms wall (4%), 15 of vtsc's 290 (5%) and 25 of vuc.vu's 155 (15%), with instructions about
+the same. It needs node ids renumbered after the parts are parsed (ids are sequential per file;
+`$cN` and `__op__X_N` names carry absolute ids, the parallel forms' names are relative to the
+function) and a fallback to the parse in order when a part finds an error; larger than a fast round.
+The serial gaps between waves (reading the files, `utf8_error`, `too_many_lines`, which splits every
+module into lines only to count them) are about 12 ms of vlint's load.
