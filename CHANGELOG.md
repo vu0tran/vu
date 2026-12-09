@@ -14103,3 +14103,72 @@ Now a program's folder is stamped when its build starts as well as when it ends,
 a folder stamped in the last 10 minutes. Checked by hand: in a cache with 20 old folders and 3 stamped a
 minute earlier, one split build removed only the 4 oldest, kept the 3 recent ones and its own, and the
 program ran correctly.
+
+## Round 18C: the struct-of-arrays pass's first build stops before the C (branch vu-r18c)
+
+A fast round, following 18B. When a program has a plain struct, `compile_source` builds it once to
+record every expression's type (`ety`) and each parallel map's pick (`pm_pick`), rewrites it with
+lists of that struct kept as a list per field, and builds the rewritten program again. The first
+build's C was put together and thrown away whenever the rewrite applied (vtsc).
+
+**The change.** `build` now stops where `vu check` stops (after every function, copy and check, before
+the C is put together) when the rewrite may follow (`g.c_later`), and the rest of it is `build_c`.
+`compile_source` calls `build_c` on the first build's state only when the rewrite comes back empty.
+Nothing between the two reads what `build_c` would have changed: the rewrite takes `ety` out of `g`,
+reads `fn_inst`, `inst_of`, `gcache` and `jtypes`, and leaves `items` as it was when it returns
+nothing.
+
+Release emit, instructions retired (`CC=true VU_THREADS=1 VU_MEMO=off vuc build --release P --emit-c`),
+the median of 3 alternated runs, against 66f58682 built by build.sh:
+
+| program | before | after | wall |
+|---|---|---|---|
+| ts/vtsc.vu | 15.29G | 15.09G (-1.3%) | 2.19 s -> 2.17 s |
+| ts/vlint.vu | 15.25G | 15.27G (noise: runs spread 0.5%) | 2.21 s -> 2.21 s |
+| golint/main.vu | 6.34G | 6.33G | 0.90 s -> 0.87 s |
+| compiler/vuc.vu | 4.41G | 4.41G | 0.83 s -> 0.88 s (noise) |
+
+Only vtsc's rewrite applies of the four, so only vtsc gains. The wall times were taken while another
+agent loaded the machine.
+
+**What was measured and not done.** The goal was a first build that computes the same `ety` and
+`pm_pick` without generating the full C. The first build is about 7.5G of vtsc's 15.3G. Measured
+with experiment switches on that build only (vtsc, each saving against the full first build):
+
+- not putting the C together (this change): 0.2G;
+- emit without indents and `#line` lines, as `vu check` does: another 0.24G;
+- no loop versioning or tiling in it (`vdepth`, `tile_mute` at 1000): about 1.1G;
+- the parallel map's other copies left out: under 0.1G;
+- the function copies left out (tried, `rs`, `vr`, `vl`, box variants): 0.35G.
+
+The rest, about 6G, is the checker itself: the generator is the checker, and its time is spread
+over the whole of `gen` with no hot spot in the profile. The copies can't be left out with the
+same results. A parallel map's pick is the last visit's (later copies overwrite it). That visit's
+answer depends on `par_on` (the chunk function's copy), `vdepth` (each_prefetch in `alone_why`),
+`tile_mute` and `spec` (`tile_would`). A skipped copy also skips the tried copies of the functions it
+calls. `soa_mono` also returns nothing if any call the first build resolved to a renamed instance,
+synthesized copies included, isn't in the items. Lean emit could be exact (the line scans skip
+`#line` already), but then a rewrite that comes back empty needs a second full build, as vlint,
+golint and vuc.vu would (their rewrites are empty). Nothing tells beforehand which programs those
+are, because the rewrite's first test is whether some expression has type `[P]`.
+
+The next lever in the same place is the rewrite itself: `soa_rewrite` (`soa_fn_marks` on the pool,
+`soa_choose`, `soa_expr_own`) is about 6.6% of vtsc's emit samples.
+
+### Verification
+
+- The final C is byte-identical to 66f58682's (built by build.sh), release and debug, with the same
+  output and exit code, for every program in tests/targeted, tests/memo and tests/modules (1,933
+  programs; 16 of them are split by the rewrite), tests/ffi, examples, tests/net, tests/memory and
+  tests/json (90), and for vtsc, vlint, golint/main.vu and compiler/vuc.vu. A `--lib` build of a
+  program with a plain struct gives the same C too. `check --checks` gives the same output for the
+  four big programs.
+- build.sh reached its fixed point. Bracket nesting in vuc_seed.c is 103, outside strings, comments
+  and preprocessor lines, as before.
+- `tests/run_quick.sh soa 4940 4941 1123_gather 3905_presize parmap`: 42 passed.
+- New tests: 4940 (a plain struct's lists left whole after the rewrite looked at them: JSON, a sort
+  by key, a generic function, consts, a closure; the C is put together after the empty rewrite) and
+  4941 (a split struct beside consts, JSON and a closure: the rewritten program's C, with its own
+  constants).
+- Attack round: `--lib` with exports and a plain struct, FFI glue programs (extern blocks, the
+  `chead` path) and the JSON programs all gave the same C. It found nothing.

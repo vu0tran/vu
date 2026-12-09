@@ -3454,7 +3454,7 @@ fn build(var g: G, items: [Node]) -> [Str]:
   # (the analyses only optimizations read: none in a lean build, whose C is plain; each map they fill
   # left empty means the plain form everywhere, and a function with no entry in g.thr may start threads)
   if not g.lean: thread_scan(&g, items)
-  let consts = gen_consts(&g, items)
+  var consts = gen_consts(&g, items)
   if not g.lean:
     vf_prepare(&g, items)
     chase_prepare(&g, items)
@@ -3527,8 +3527,16 @@ fn build(var g: G, items: [Node]) -> [Str]:
   gen_vl_copies(&g, items, &li)
   check_grants(g, items)
   if g.memo != "": memo_pass(&g, items)
-  # (vu check: every error has been found; the rest only puts the C together)
-  if g.c_off: return []
+  # (vu check: every error has been found; the rest only puts the C together. c_later: the program
+  # may be rewritten and generated again (the struct-of-arrays pass in compile_source), which then
+  # puts this C together only if it isn't)
+  if g.c_off or g.c_later:
+    swap(&g.consts_c, &consts)
+    return []
+  return build_c(&g, items, consts)
+
+# The C file from what build generated (its functions, types, constants: consts).
+fn build_c(var g: G, items: [Node], consts: [Str]) -> [Str]:
   var out: [Str] = []
   if g.uses_tasks: out.push("#define VU_MT 1   /* tasks run on several threads */")
   out.push(rt_runtime())
@@ -4931,6 +4939,8 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   memo_setup(&g, memo)
   if not lean: autopar_info(&g, items)
   collect(&g, items)
+  # (the C is put together after the rewrite below, only if there is none: Round 18C)
+  g.c_later = soa and check_report == "" and g.ety_on
   var clines = build(&g, items)
   # lists of plain structs kept as a list per field (c4b_soa.vu): the program as written has passed
   # every check above; the rewritten one is checked and generated again
@@ -4959,6 +4969,11 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       collect(&g2, items2)
       clines = build(&g2, items2)
       swap(&g, &g2)
+  if g.c_later:
+    g.c_later = false
+    var consts: [Str] = []
+    swap(&consts, &g.consts_c)
+    clines = build_c(&g, items, consts)
   # (the defines before the C, and the C joined once: vlint's is 70 MB, and each define put in front
   # of the joined text copied it all again)
   # (the C up to the functions, where extern blocks' glue is included, for one_thread and carve_ok)

@@ -1,0 +1,25 @@
+# attack: a plain struct whose lists the struct-of-arrays pass looks at and then leaves alone (JSON of the list, a sort, a generic function over it), with consts, a closure and a parallel map: the C is put together after the rewrite comes back empty (Round 18C), as before
+# expect: output [{"x":3,"y":1},{"x":1,"y":2},{"x":2,"y":3}] 6 NAME 21 [2,4,6] 7
+const NAME = "NAME"
+const K = 7
+type P:
+  x, y: Int
+
+fn total[T](xs: [T], f: fn(T) -> Int) -> Int:
+  var s = 0
+  for v in xs: s += f(v)
+  return s
+
+fn main():
+  var ps: [P] = []
+  ps.push(P(3, 1))
+  ps.push(P(1, 2))
+  ps.push(P(2, 3))
+  var sx = 0
+  for i in 0..ps.len: sx += ps[i].x
+  let j = to_json(ps)
+  ps.sort(key: fn(p: P) => p.y)
+  let t = total(ps, fn(p: P) => p.x * p.y)
+  var ds: [Int] = []
+  for v in [1, 2, 3]: ds.push(v * 2)
+  print("{j} {sx} {NAME} {t + 10} {to_json(ds)} {K}")

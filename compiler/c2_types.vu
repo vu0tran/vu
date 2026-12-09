@@ -197,6 +197,8 @@ type G:
   nl_on: Bool = true
   pads: [Str] = []      # emit's indents, by depth
   c_off: Bool = false   # vu check: the C is thrown away, so emit leaves out indents and #line lines
+  c_later: Bool = false # build stops before putting the C together, which build_c does later (compile_source)
+  consts_c: [Str] = []  # (build's constants then, for build_c)
   lean: Bool = false    # vu check and debug builds: no analyses only optimizations read (build, compile_source)
   fj_on: Bool = false   # recursive calls on a tree's two links may run at once (fj_find; optimized builds)
   fj_first: {Int: Str} = {}    # the first statement of a fork-join site (fj_find) -> "C type of the node pointer|trampoline"

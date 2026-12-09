@@ -1,0 +1,21 @@
+# attack: a struct whose lists are split, beside consts, a JSON type, a closure and a struct left whole: the rewritten program's C is the one put together, with its own constants (Round 18C)
+# expect: output 30 4950 hi {"a":1,"b":"q"} 12 300
+const MSG = "hi"
+const SCALE = 3
+type P:
+  x, y, z: Int
+type Q:
+  a: Int
+  b: Str
+
+fn main():
+  var ps: [P] = []
+  for i in 0..100:
+    ps.push(P(i, i * 2, 1))
+  var sx = 0
+  for i in 0..ps.len: sx += ps[i].x
+  var sz = 0
+  for i in 0..ps.len: sz += ps[i].z
+  let f = fn(v: Int) => v * SCALE
+  let q = Q(1, "q")
+  print("{f(10)} {sx} {MSG} {to_json(q)} {f(4)} {f(sz)}")
