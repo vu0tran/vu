@@ -2114,7 +2114,9 @@ fn find_from(var g: G, e: Node) -> CT:
   if ab.ty != "Str": err(g, e.line, "s.find(sub, start) takes a Str and an Int, not " + tn(ab.ty))
   let st = value(&g, e.kids[2].kids[0], "Int")
   if st.ty != "Int": err(g, e.line, "s.find(sub, start): start is an Int, not " + tn(st.ty))
-  let inner = bw_end(&g, a1, ab, "vu_str_find_from(&(" + b.code + "), &(" + ab.code + "), " + st.code + ")", "Int")
+  var call = "vu_str_find_from(&(" + b.code + "), &(" + ab.code + "), " + st.code + ")"
+  if long_fixed(g, recv): call = find_ix_code(&g, b.code, ab.code, st.code)
+  let inner = bw_end(&g, a1, ab, call, "Int")
   return bw_end(&g, recv, b, inner.code, inner.ty)
 
 # s.is_alpha() and the rest: Unicode character classes, as Python's str methods have them.
@@ -2225,7 +2227,9 @@ fn text_method(var g: G, e: Node) -> CT:
     let inner = bw_end(&g, a1, ab, "vu_str_normalize(&(" + rc + "), &(" + ab.code + "), {e.line})", "Str")
     return bw_end(&g, recv, b, inner.code, inner.ty)
   if want == 1:
-    let inner = bw_end(&g, a1, ab, "vu_str_" + name + "(&(" + rc + "), &(" + ab.code + "))", "Int")
+    var call = "vu_str_" + name + "(&(" + rc + "), &(" + ab.code + "))"
+    if name == "find" and long_fixed(g, recv): call = find_ix_code(&g, rc, ab.code, "0")
+    let inner = bw_end(&g, a1, ab, call, "Int")
     return bw_end(&g, recv, b, inner.code, inner.ty)
   let a2 = e.kids[2].kids[0]
   let ab2 = bw_begin(&g, a2, "")
@@ -2268,6 +2272,18 @@ fn fixed_text(g: G, e: Node) -> Bool:
   if e.k == "bin" and e.op == "+": return fixed_text(g, e.kids[0]) and fixed_text(g, e.kids[1])
   if e.k == "name" and lookup(g, e.name) < 0 and e.name in g.str_consts: return fixed_text(g, g.str_consts[e.name])
   return false
+
+# Whether e is fixed text (literals and text consts joined with +) of 1024 bytes or more: s.find(sub) on
+# it, and sub in it, search an index of the text built at the call's first run (vu_str_find_ix, a table
+# of where each three bytes start), not the whole text. (nat.lookup in vjq looked names up in a table
+# of 3 KB written as one string; the search was 12% of its run of jq's tests.)
+fn long_fixed(g: G, e: Node) -> Bool:
+  return fixed_text(g, e) and fixed_text_of(g, e).len >= 1024
+
+# vu_str_find_ix's call, with the call's own index (a static: built once, kept for the program's run)
+fn find_ix_code(var g: G, rc: Str, sub: Str, start: Str) -> Str:
+  let t = tmp(&g)
+  return "({{ static vu_tix " + t + "; vu_str_find_ix(&(" + rc + "), &(" + sub + "), " + start + ", &" + t + "); }})"
 
 # fixed_text's text
 fn fixed_text_of(g: G, e: Node) -> Str:

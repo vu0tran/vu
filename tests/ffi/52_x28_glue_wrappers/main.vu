@@ -1,0 +1,20 @@
+# attack: glue that starts threads with vu_thread_create, registers an exit function with vu_atexit, and hands VU_CALLBACK functions to libc's qsort and to code that puts its own value in x28, each making and dropping Vu strings, from tasks and between par loops: the program keeps VU_FTL_X28 (wrap_mode 1 on macOS arm64) and every result is right
+# expect: output 1 76553712 893659275 bcefhiknooqrtuwx 0 exit function ran with its own strings, done
+extern "../glue/wrapcb.c":
+  fn wrap_mode(ffi: Ffi) -> Int
+  fn thread_sum(ffi: Ffi, n: Int) -> Int
+  fn foreign_call(ffi: Ffi, k: Int) -> Int
+  fn sorted_text(ffi: Ffi, s: Str) -> Str
+  fn at_end(ffi: Ffi) -> Int
+
+fn job(ffi: Ffi, own out: Chan[Int], k: Int):
+  out.send(foreign_call(ffi, k))
+
+fn main(ffi: Ffi):
+  var xs = [0] * 1000
+  par for i in 0..xs.len: xs[i] = i % 3
+  let c: Chan[Int] = chan(8)
+  for k in 100..108: spawn job(ffi, c, k)
+  var t = 0
+  for k in 0..8: t = (t + (c.recv() else 0)) % 1000000007
+  write("{wrap_mode(ffi)} {thread_sum(ffi, 8)} {t} {sorted_text(ffi, "thequickbrownfox")} {at_end(ffi)} ")

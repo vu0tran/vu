@@ -6590,13 +6590,133 @@ fn glue_all(fs: Fs, p: Str, depth: Int, var out: Str) -> Bool:
 # code not built with -ffixed-x28 may hold anything in x28 when it calls one, and a callback that made
 # a Vu string would read the thread's pools through it. Callbacks read and found to touch no thread
 # state are let through: std/dir_glue.c's qsort comparator (strcmp only) and ts/lcache_glue.c's
-# dl_iterate_phdr walker (Linux only, reads memory into a buffer).)
+# dl_iterate_phdr walker (Linux only, reads memory into a buffer).
+# The runtime's wrappers for glue (rt/ffi.c) set x28 for what they run: threads started with
+# vu_thread_create and exit functions given to vu_atexit (their calls are taken out of the text before
+# the words are searched), and functions written with VU_CALLBACK. Glue that names a way of handing a
+# function to C code (a sort or walker, dlopen, a callback) is let through when every function it
+# defines and uses other than by calling it (its address taken: given to a library, stored, cast) is
+# a VU_CALLBACK one (glue_fns_wrapped).)
 fn x28_glue_ok(fs: Fs, csrc: Str) -> Bool:
-  var glue = glue_text(fs, csrc)
+  return x28_glue_text_ok(glue_text(fs, csrc))
+
+fn x28_glue_text_ok(text: Str) -> Bool:
+  var glue = text + ""
   for ok in ["qsort(es, n, sizeof(vdir_ent), vdir_ent_cmp)", "static int vl_note_cb("]:
     glue = glue.replace(ok, "")
-  for w in ["pthread_create", "thrd_create", "tss_create", "call_once", "#pragma omp", "omp_", "dispatch_", "signal(", "sigaction", "sigev", "atexit", "at_quick_exit", "on_exit", "pthread_key_create", "pthread_once", "pthread_atfork", "pthread_cleanup_push", "makecontext", "swapcontext", "setcontext", "x28", "dlopen", "constructor", "destructor", "qsort", "bsearch", "heapsort", "mergesort", "radixsort", "tsearch", "tfind", "tdelete", "twalk", "scandir(", "nftw", "ftw(", "fts_open", "glob(", "^(", "Block_", "objc", "@import", "@interface", "CFRunLoop", "callback", "_cb(", "set_verify", "zalloc", "sqlite3_create_function", "sqlite3_exec", "sqlite3_busy_handler", "sqlite3_update_hook"]:
+  glue = strip_calls(glue, "vu_thread_create")
+  glue = strip_calls(glue, "vu_atexit").replace("vu_atexit", "")
+  for w in ["pthread_create", "thrd_create", "tss_create", "call_once", "#pragma omp", "omp_", "dispatch_", "signal(", "sigaction", "sigev", "atexit", "at_quick_exit", "on_exit", "pthread_key_create", "pthread_once", "pthread_atfork", "pthread_cleanup_push", "makecontext", "swapcontext", "setcontext", "x28", "constructor", "destructor", "^(", "Block_", "objc", "@import", "@interface", "CFRunLoop", "set_verify", "zalloc", "sqlite3_create_function", "sqlite3_exec", "sqlite3_busy_handler", "sqlite3_update_hook"]:
     if glue.find(w, 0) >= 0: return false
+  for w in ["dlopen", "qsort", "bsearch", "heapsort", "mergesort", "radixsort", "tsearch", "tfind", "tdelete", "twalk", "scandir(", "nftw", "ftw(", "fts_open", "glob(", "callback", "_cb("]:
+    if glue.find(w, 0) >= 0: return glue_fns_wrapped(glue)
+  return true
+
+# (text with every call of the function named taken out, from its name to its closing parenthesis)
+fn strip_calls(text: Str, name: Str) -> Str:
+  var out = ""
+  var from = 0
+  var i = text.find(name + "(", 0)
+  while i >= 0:
+    if i > 0 and is_ident(text[i - 1]):
+      i = text.find(name + "(", i + 1)
+      continue
+    var j = i + name.len + 1
+    var depth = 1
+    while j < text.len and depth > 0:
+      if text[j] == '(': depth += 1
+      elif text[j] == ')': depth -= 1
+      j += 1
+    if depth > 0: break
+    out += text[from..i]
+    from = j
+    i = text.find(name + "(", j)
+  return out + text[from..text.len]
+
+# (C text without its comments, and with its string and character literals emptied)
+fn c_code_only(t: Str) -> Str:
+  var out = ""
+  var i = 0
+  var from = 0
+  while i < t.len:
+    let c = t[i]
+    if c == '/' and i + 1 < t.len and t[i + 1] == '*':
+      out += t[from..i] + " "
+      let e = t.find("*/", i + 2)
+      i = t.len if e < 0 else e + 2
+      from = i
+    elif c == '/' and i + 1 < t.len and t[i + 1] == '/':
+      out += t[from..i]
+      let e = t.find("\n", i + 2)
+      i = t.len if e < 0 else e
+      from = i
+    elif c == '"' or c == 39:
+      out += t[from..i + 1]
+      i += 1
+      while i < t.len and t[i] != c and t[i] != '\n':
+        if t[i] == '\\': i += 1
+        i += 1
+      if i > t.len: i = t.len
+      from = i
+      if i < t.len: i += 1
+    else: i += 1
+  return out + t[from..t.len]
+
+# (whether every function the glue defines, other than with VU_CALLBACK, is only ever called: its name
+# followed by '(' wherever it appears. A function's address given to a library, stored or cast would
+# be called by code that may hold anything in x28.)
+fn glue_fns_wrapped(glue: Str) -> Bool:
+  let code = c_code_only(glue)
+  var names: [Str] = []
+  for ln in code.split("\n"):
+    if ln.len == 0 or not ((ln[0] >= 'a' and ln[0] <= 'z') or (ln[0] >= 'A' and ln[0] <= 'Z') or ln[0] == '_'): continue
+    # (the name before the line's first parenthesis, past any __attribute__((...)))
+    var p = ln.find("(", 0)
+    var nm = ""
+    while p > 0:
+      var e = p
+      while e > 0 and ln[e - 1] == ' ': e -= 1
+      var b = e
+      while b > 0 and is_ident(ln[b - 1]): b -= 1
+      nm = ln[b..e]
+      # (a pointer to a function declared, as `int (*f)(int)`, defines none)
+      if p + 1 < ln.len and ln[p + 1] == '*': nm = ""
+      if nm != "__attribute__": break
+      var depth = 1
+      var j = p + 1
+      while j < ln.len and depth > 0:
+        if ln[j] == '(': depth += 1
+        elif ln[j] == ')': depth -= 1
+        j += 1
+      nm = ""
+      p = ln.find("(", j)
+    if nm == "" or nm == "VU_CALLBACK" or nm == "VU_CALLBACK_VOID": continue
+    if nm in ["int", "char", "void", "long", "short", "unsigned", "signed", "double", "float", "bool", "static", "const", "struct", "union", "enum", "typedef", "return", "if", "while", "for", "switch", "sizeof", "extern", "inline", "defined"]: continue
+    names.push(nm)
+  # (the runtime's functions too: one handed to a library as a value, as `qsort(p, n, 1, cmp_fn)` or
+  # `.alloc = vu_alloc`, would run with the library's x28)
+  for pre in ["vu_", "drop_"]:
+    var i = code.find(pre, 0)
+    while i >= 0:
+      var e = i
+      while e < code.len and is_ident(code[e]): e += 1
+      if not (i > 0 and is_ident(code[i - 1])) and code[i..e] != "vu_str":
+        var a = i
+        while a > 0 and (code[a - 1] == ' ' or code[a - 1] == '\n' or code[a - 1] == '\t'): a -= 1
+        var k = e
+        while k < code.len and (code[k] == ' ' or code[k] == '\n' or code[k] == '\t'): k += 1
+        if a > 0 and k < code.len and (code[a - 1] == ',' or code[a - 1] == '(' or code[a - 1] == '=' or code[a - 1] == '{' or code[a - 1] == '&') and (code[k] == ',' or code[k] == ')' or code[k] == ';' or code[k] == '}'):
+          if not (code[a - 1] == '(' and a >= 7 and code[a - 7..a - 1] == "sizeof"): return false
+      i = code.find(pre, e)
+  for nm in names:
+    var i = code.find(nm, 0)
+    while i >= 0:
+      let e = i + nm.len
+      if not ((i > 0 and is_ident(code[i - 1])) or (e < code.len and is_ident(code[e]))):
+        var k = e
+        while k < code.len and (code[k] == ' ' or code[k] == '\n' or code[k] == '\t'): k += 1
+        if k >= code.len or code[k] != '(': return false
+      i = code.find(nm, e)
   return true
 
 fn glue_text(fs: Fs, csrc: Str) -> Str:

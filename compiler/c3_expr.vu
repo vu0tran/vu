@@ -1296,7 +1296,9 @@ fn g_bin(var g: G, e: Node, expect: Str) -> CT:
       # sub in s: whether s contains sub
       let sb = bw_begin(&g, e.kids[0], "")
       if sb.ty != "Str": err(g, e.line, "'in' on a Str checks for a Str inside it, not " + tn(sb.ty))
-      let si = bw_end(&g, e.kids[0], sb, "(vu_str_find(&(" + bm.code + "), &(" + sb.code + ")) >= 0)", "Bool")
+      var call = "vu_str_find(&(" + bm.code + "), &(" + sb.code + "))"
+      if long_fixed(g, e.kids[1]): call = find_ix_code(&g, bm.code, sb.code, "0")
+      let si = bw_end(&g, e.kids[0], sb, "(" + call + " >= 0)", "Bool")
       return bw_end(&g, e.kids[1], bm, si.code, si.ty)
     if tkind(g, bm.ty) == "list":
       # x in xs: whether some element equals x (a scan), for numbers, Bool and Str

@@ -342,7 +342,9 @@ int64_t vjq_re_search(void *p, const vu_str *s, int64_t start, int64_t *out, int
     return 1;
 }
 
-static int name_iter(const OnigUChar *name, const OnigUChar *name_end, int ngroups, int *groups, OnigRegex reg, void *arg) {
+/* (Oniguruma calls it, and it makes Vu strings: a VU_CALLBACK, rt/ffi.c) */
+VU_CALLBACK(static, int, name_iter, (const OnigUChar *name, const OnigUChar *name_end, int ngroups, int *groups, OnigRegex reg, void *arg),
+            (name, name_end, ngroups, groups, reg, arg)) {
     (void)reg;
     vu_str *acc = arg;
     for (int i = 0; i < ngroups; i++) {
