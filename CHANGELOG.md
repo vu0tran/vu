@@ -12942,6 +12942,7 @@ threads didn't regress: vgolint -j10 took 0.32 s before and 0.31 s after, and vl
 - run_mt (TSan, 3 rounds each): 113 passed. The one failure, 754_http_ssrf, doesn't build here
   (no openssl headers for clang).
 - build.sh reaches its fixed point (303,251 lines of C).
+- tests/run_targeted.sh on the committed tree: 1822 passed, 0 failed.
 
 **Risks.**
 - Extern C that calls back into Vu from a thread it made itself, or from a handler it registered,
