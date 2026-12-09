@@ -15781,3 +15781,87 @@ as a module and as a search entry, a file as a search folder (ENOTDIR), `~/.jq` 
 and as a folder with `main.jq`, HOME a link and a file, `get_search_list` and `modulemeta` through a
 link: 196/196 the same as jq, before and after. A search folder without read permission (mode 000,
 not committed: git keeps no mode 000) also the same. Found nothing.
+## Round 22O: ConstraintElimination off for big programs, with two more facts (branch vu-r22o)
+
+Round 22I found clang's ConstraintElimination pass 6-7% of a cold release build's clang time; Round
+22L's loop facts fixed vknip's loss without it, but the json example still ran 0.8-0.95% slower. The
+asm of json with and without the pass (Apple clang 21) showed what was left: the `end <= len` half of
+`out += p.src[start..p.pos]` in `text` (after `if p.pos >= n: fail`, n = `p.src.len`), and in `quote`
+the `start >= 0` and `start <= i` tests of `s[start..i]` (`start = i + 1` on an earlier pass) and of
+the tail `s[start..s.len]`. A patched C file with those as `__builtin_unreachable` hints compiled
+without the pass to the same `text` and a shorter `quote` than with it. Data.json has 1.49M strings
+and 4.1M backslashes, about 2 checks each: the 15-19M instructions (0.7-0.8%) json had lost.
+
+**Route 1, the compiler proves them** (c3_expr.vu, release builds; marks as slice bits in `g.lt_ids`):
+
+- **Guards that leave** (`gd_*`): after `if P >= N:` (or `N <= P`, or either side of an `or`) whose
+  block always leaves (break, continue, return, fail), with P a variable or a chain of fields and N
+  `Y.len` or a name bound by `let n = Y.len`, `P < Y.len` holds in the statements that follow in the
+  same block (if/else branches joined) until one may change P or Y: an assignment to either, to a
+  field of either or to what holds them, a `&` of those, a method called on them, a closure, a task.
+  A statement that may change anything gets no marks (a hoisted `?` runs before the rest). Loop
+  bodies start with nothing known. The roots are bound once and in no closure. `Y[a..P]` there gets
+  its end hinted (`lt_hi`, as 22L's).
+- **A start that trails a range's counter** (`so_*`): `var st = c` and later in the same block `for
+  i in a..b:` (c, a literals, 0 <= c <= a; the loop as written inside a parallel form's wrapper
+  counts, its copies' assignments too), every assignment to st in the function `st = i + 1` in that
+  loop, no `&st`: `0 <= st <= i` at the top of each pass until st is set. `s[st..i]` gets
+  `if (st < 0 || st > i) __builtin_unreachable()` (`lt_lo`). After the loop, when c is 0, the loop
+  runs to `X.len` and nothing in it resizes X, `0 <= st <= X.len` too: `X[st..X.len]` in the
+  statements that follow until one sets st or may resize X.
+- Hints go on `s[a..b]` values, `out += s[a..b]` and `let v = s[a..b]` views (vu_str_view: the
+  `let w = p.src[start..p.pos]` of a word scanner wasn't covered by 22L either).
+
+**Route 2, the pass off where it pays** (c5_build.vu): `-mllvm -enable-constraint-elimination=false`
+for release builds with clang (the name has "clang", or macOS's `cc`) of programs of 6,000 or more
+lines of C past the header (those a build splits, or would split: the same count with `--emit-c` or
+`--pgo`). Small programs keep the pass: their builds are short, and json, a one-file build, still ran
+0.1-0.25% slower without it (4 series of 21 runs) with no check left: the asm of `quote` differs only
+in where clang rematerializes three vector constants (on the per-escape path instead of after the
+calls), which hinting or calling an unchecked append (tried on the C by hand) didn't change. `VU_CE=1`
+keeps the pass everywhere, `VU_CE=0` turns it off everywhere. Not counting unproven loop checks per
+part: with the facts, no big program lost run time with the pass off in every part, so there was
+nothing to keep it for. The option exists since clang 13 (Homebrew's llvm@19 takes it too; Linux's
+clang 18 not tried here); gcc builds are unchanged.
+
+Cold release builds (empty cache; cc1 instructions with `-fintegrated-cc1` through a logging `CC`,
+summed over the parts, biggest part in parentheses; 22I's cold.sh), the new compiler with `VU_CE=1`
+against without:
+
+| program | with the pass | without | |
+|---|---|---|---|
+| vgolint | 732.4 G (32.4) | 682.9 G (29.9) | -6.76% |
+| vtsc | 944.9 G (89.3) | 888.2 G (81.5) | -6.00% |
+| vknip | 942.9 G (73.3) | 883.4 G (66.9) | -6.31% |
+| vlint | 1,752.0 G (89.1) | 1,649.6 G (81.6) | -5.84% |
+| the compiler (vuc.vu) | 845.5 G (42.9) | 796.3 G (41.7) | -5.82% |
+
+Run time, instructions retired (bench/run.py against base-f22, origin/vu-faster22; same md5s
+everywhere; M1 Max shared with another agent): vuc_check +0.04%, vtsc +0.09% (+0.08% in a first
+series), vknip +0.10% (-0.02%), vlint1 +0.04% (+0.02%), vgolint +0.01% (-0.05%), vjq +0.01%
+(+0.02%), 5 runs each; vucb -0.40%, +0.24%, +0.24% in three series (11 runs of the same two binaries
+alternated by hand: -0.29%: it varies by about 1% run to run); vjq_dot -0.08%, +0.28%, +0.01% (21
+runs each); fannkuch **-0.72%** (it is past 6,000 lines with its par runtime: the pass is off), bt
+-0.06%, nbody, nsieve, mandel, spectral, render within 0.03%; json (pass on) +0.01% and +0.10% in two
+series of 21. With the pass off in json too it was +0.11%, +0.25%, +0.17%, +0.21%.
+
+Attack rounds:
+
+1. Tests 5413-5425: a guarded field changed before the slice, the string field set shorter in a
+   branch, a stale `let n = s.len` after s was set shorter, a `&p` call between, guards that don't
+   leave (and an `and` guard), a guard on one string and a slice of another (and of another struct),
+   a guard before a loop that moves the index; a start set to `i + 2`, a start set before an outer
+   loop, a start read after it was set in the same pass, a start that begins past the range's
+   start, a start given with `&`; and scanners where the facts apply (a quoter with interpolation, a
+   splitter, a word parser over a struct). Every panic test stops at the same line with the same
+   message as the old compiler (release builds, stdout, stderr and exit compared). Found no wrong
+   mark; found two missed ones: `let w = p.src[a..p.pos]` views weren't hinted (fixed), and quote's
+   loop inside a parallel form's wrapper got no start fact (the wrapper is now looked through).
+2. The asm of json showed `quote`'s tail `s[start..s.len]` still checked: the after-loop fact added.
+   Tests 5426-5428 (the string set shorter before a second tail slice, a tail slice of another
+   string than the loop's, tails after break/continue/empty strings): same results; found nothing.
+3. 22C's old-vs-new method over tests/targeted: 9 of 1,393 programs' release C changed (the new
+   tests, 22L's scanners, the std json module's quote); all 9 built and ran with the same stdout,
+   stderr and exit code under both compilers. run_quick on split/build/slice/oob/while/json/quote/
+   scan (192 passed) and _so_/_gd_/_lt_/index/range/loop/str_/overflow/bounds (250 passed). try.sh
+   on the new tests: sanitizers clean, same output, no C warnings.

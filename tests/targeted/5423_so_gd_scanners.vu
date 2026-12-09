@@ -1,0 +1,53 @@
+# attack: scanners whose slices get both facts (a quoter with interpolation, a splitter, a parser over a struct with guards that leave): same results
+# expect: output "a\"b\\c\u0001d""x;y"z"<ab><><c><def>[one][two][ three.four]
+type Sc:
+  src: Str
+  pos: Int
+
+fn quote(s: Str) -> Str:
+  var out = "\""
+  var start = 0
+  for i in 0..s.len:
+    let c = s[i]
+    if c == '"' or c == '\\' or c < 32:
+      out += s[start..i]
+      if c == '"': out += "\\\""
+      elif c == '\\': out += "\\\\"
+      else: out += "\\u{int(c):04x}"
+      start = i + 1
+      continue
+    if c == ';': break
+  out += s[start..s.len]
+  return out + "\""
+
+fn split(s: Str) -> Str:
+  var parts = ""
+  var start = 0
+  for i in 0..s.len:
+    if s[i] == ',':
+      parts += "<" + s[start..i] + ">"
+      start = i + 1
+  return parts + "<" + s[start..s.len] + ">"
+
+fn word(var p: Sc) -> Str:
+  let start = p.pos
+  while true:
+    var i = p.pos
+    let n = p.src.len
+    while i < n and p.src[i] != ' ':
+      i += 1
+    p.pos = i
+    if p.pos >= n or p.src[p.pos] == '.':
+      let w = p.src[start..p.pos]
+      p.pos = n
+      return w
+    let w = p.src[start..p.pos]
+    p.pos += 1
+    if w.len > 0: return w
+
+fn main():
+  var out = quote("a\"b\\c{str([1])}d") + quote("x;y\"z") + split("ab,,c,def")
+  var p = Sc("one two  three.four", 0)
+  while p.pos < p.src.len:
+    out += "[" + word(&p) + "]"
+  print(out)

@@ -1,0 +1,15 @@
+# attack: tail slices after loops whose start trails the counter (a break, a continue, an empty string, a loop over an empty range): same results
+# expect: output [ab][cd]<ef>[ab]<cd!ef gh><>[][][]<><x>
+fn tail(s: Str, stop: Byte) -> Str:
+  var out = ""
+  var start = 0
+  for i in 0..s.len:
+    if s[i] == stop: break
+    if s[i] == ' ':
+      out += "[" + s[start..i] + "]"
+      start = i + 1
+      continue
+  return out + "<" + s[start..s.len] + ">"
+
+fn main():
+  print(tail("ab cd ef", '!') + tail("ab cd!ef gh", '!') + tail("", ' ') + tail("   ", '!') + tail("x", 'x'))

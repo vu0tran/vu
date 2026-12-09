@@ -1,0 +1,13 @@
+# attack: a guard that leaves shows p.pos < p.src.len, then p.pos grows before the slice: the slice check stays
+# expect: panic slice 0..12 out of bounds for a string of length 5
+type P:
+  src: Str
+  pos: Int
+
+fn main():
+  var p = P("hello", 2)
+  let n = p.src.len
+  if p.pos >= n: return
+  print(p.src[0..p.pos])
+  p.pos += 10
+  print(p.src[0..p.pos])

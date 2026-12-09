@@ -5053,7 +5053,7 @@ type G:
   lend_lit: Int = 0         # the struct literal being made only to be lent to a call (lend_fields_ok)
   nn: {Str: Bool} = {}      # never-negative Int locals of the function being generated (nn_names)
   nn_len: {Str: Str} = {}   # range counters i of `for i in a..s.len` over a Str s the function never changes -> s (nn_lens)
-  lt_ids: {Int: Int} = {}   # facts of `while i < X.len` and `for i in a..X.len` (lt_facts): node id -> 1 X[i] in range, 2 i += c cannot overflow, 3 X[a..i] has i <= X.len
+  lt_ids: {Int: Int} = {}   # facts of `while i < X.len` and `for i in a..X.len` (lt_facts): node id -> 1 X[i] in range, 2 i += c cannot overflow; a slice's bits: 4 its end <= X.len, 8 0 <= its start <= its end (Round 22O: guards, so_find)
   len_field: Bool = false   # some struct or enum has a field named len (x.len may then be negative)
   len_field_known: Bool = false
   main_exit: Bool = false   # the drops being emitted are main's last (the program ends): exit_drop
@@ -8518,20 +8518,36 @@ fn nn_drop(g: G, e: Node, var nn: {Str: Bool}) -> Bool:
 # it). There:
 #   1  X[i] is in range when i is also never negative (lt_nonneg): read without a check
 #   2  i += 1 can't overflow (i < X.len <= the largest Int, whatever X.len is)
-#   3  X[a..i] has i <= X.len: that half of the slice's check is dropped (the rest stays)
+#   4  X[a..i] has i <= X.len: that half of the slice's check is dropped (the rest stays); a slice's
+#      marks are bits (8: gd_* and so_* below)
 # The parts of the condition after its first are evaluated with i < X.len too. Nothing here can remove
 # a check that could fail: each mark is a consequence of the test the loop itself just made.
 fn lt_facts(g: G, body: Node, params: [Param]) -> {Int: Int}:
   var out: {Int: Int} = {}
-  if not lt_has_loop(body): return out
+  let loops = lt_has_loop(body)
+  let slices = lt_has_slice(body)
+  if not loops and not slices: return out
   var binds: {Str: Int} = {}
   var lets: {Str: Bool} = {}
   var lam: {Str: Bool} = {}
   for pa in params: binds[pa.name] = binds.get(pa.name, 0) + 1
   lt_binds(body, &binds, &lets, &lam, false)
-  let nn = lt_nonneg(g, body, binds, lets)
-  lt_find(g, body, binds, lam, nn, &out)
+  if loops:
+    let nn = lt_nonneg(g, body, binds, lets)
+    lt_find(g, body, binds, lam, nn, &out)
+  if slices:
+    # (Round 22O: the guards before a slice, and a slice's start that trails a range loop's counter)
+    var f: {Str: Str} = {}
+    var l: {Str: Str} = {}
+    if body.k == "block": gd_block(body, binds, lam, &f, &l, &out)
+    if loops: so_find(body, body, binds, lam, &out)
   return out
+
+fn lt_has_slice(e: Node) -> Bool:
+  if e.k == "slice": return true
+  for c in e.kids:
+    if lt_has_slice(c): return true
+  return false
 
 fn lt_has_loop(e: Node) -> Bool:
   if e.k == "while" or e.k == "range": return true
@@ -8715,7 +8731,7 @@ fn lt_mark(e: Node, iv: Str, xv: Str, pos: Bool, var out: {Int: Int}):
   let k = e.k
   if k == "lambda" or k == "fnstmt": return
   if k == "index" and e.kids.len == 2 and pos and e.kids[0].k == "name" and e.kids[0].name == xv and e.kids[1].k == "name" and e.kids[1].name == iv: out[e.id] = 1
-  if k == "slice" and e.kids.len == 3 and e.kids[0].k == "name" and e.kids[0].name == xv and e.kids[2].k == "name" and e.kids[2].name == iv: out[e.id] = 3
+  if k == "slice" and e.kids.len == 3 and e.kids[0].k == "name" and e.kids[0].name == xv and e.kids[2].k == "name" and e.kids[2].name == iv: out[e.id] = out.get(e.id, 0) | 4
   for c in e.kids: lt_mark(c, iv, xv, pos, &out)
 
 # st: 1 where i < X.len holds, 0 where it may not, 2 where the code can't be reached. Returns the state
@@ -8754,6 +8770,287 @@ fn lt_stmt(s: Node, iv: Str, xv: Str, pos: Bool, st: Int, var out: {Int: Int}) -
   if st == 1: lt_mark(s, iv, xv, pos, &out)
   if k == "return" or k == "fail": return 2
   return st
+
+# ---- Guard facts (Round 22O): what a guard that leaves proves about a slice's end
+# After `if P >= N: ...` whose block always leaves (break, continue, return or fail), with P a variable
+# or a chain of fields (p.pos) and N either Y.len or a name bound by `let n = Y.len` (Y a variable or a
+# chain of fields), P < Y.len holds in the statements that follow in the same block until one that may
+# change P or Y (an assignment to either, to a field of either or to what holds them, a & of any of
+# those, a method called on them, a closure, a task). A Y[a..P] there is marked 4 (its end is in range,
+# as lt_hi tells the C compiler). The names at the roots are bound once and named in no closure. A
+# statement that may change anything gets no marks (its parts could run in another order: a hoisted
+# `?` runs first), and loops' bodies start with nothing known. f: P's path -> Y's path; l: n -> Y's path.
+fn gd_path(e: Node) -> Str:
+  if e.k == "name": return e.name + ""
+  if e.k == "field" and e.kids.len == 1 and e.name != "":
+    let b = gd_path(e.kids[0])
+    if b != "": return b + "." + e.name
+  return ""
+
+fn gd_root(p: Str) -> Str:
+  let d = p.find(".")
+  if d < 0: return p
+  return p[0..d]
+
+# whether a change to path a can change path b (or the other way): one holds the other
+fn gd_rel(a: Str, b: Str) -> Bool:
+  if a == b: return true
+  if a.len < b.len: return b.startswith(a) and b[a.len] == '.'
+  return a.startswith(b) and a[b.len] == '.'
+
+# what a write to t changes: the path of the place, or of the variable holding it ("*": anything)
+fn gd_target(e: Node) -> Str:
+  if (e.k == "index" or e.k == "slice") and e.kids.len > 0: return gd_target(e.kids[0])
+  let p = gd_path(e)
+  if p != "": return p
+  let r = root_name_node(e)
+  if r != "": return r
+  return "*"
+
+# the places evaluating e may change
+fn gd_changes(e: Node, var out: [Str]):
+  let k = e.k
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select":
+    out.push("*")
+    return
+  if k == "assign" and e.kids.len > 0: out.push(gd_target(e.kids[0]))
+  if k == "ref" and e.kids.len == 1: out.push(gd_target(e.kids[0]))
+  if k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len == 1: out.push(gd_target(e.kids[0].kids[0]))
+  for c in e.kids: gd_changes(c, &out)
+
+fn gd_kill(ch: [Str], var f: {Str: Str}, var l: {Str: Str}):
+  for c in ch:
+    if c == "*":
+      f = {}
+      l = {}
+      return
+    var fd: [Str] = []
+    for p, y in f:
+      if gd_rel(c, p) or gd_rel(c, y): fd.push(p)
+    for p in fd: f.remove(p)
+    var ld: [Str] = []
+    for n, y in l:
+      if gd_rel(c, n) or gd_rel(c, y): ld.push(n)
+    for n in ld: l.remove(n)
+
+fn gd_ok_path(p: Str, binds: {Str: Int}, lam: {Str: Bool}) -> Bool:
+  if p == "": return false
+  let r = gd_root(p)
+  return binds.get(r, 0) == 1 and not (r in lam) and r.find("__") < 0
+
+fn gd_copy(m: {Str: Str}) -> {Str: Str}:
+  var o: {Str: Str} = {}
+  for a, b in m: o[a] = b + ""
+  return o
+
+# what's known after both branches (each true or unreachable)
+fn gd_meet(a: {Str: Str}, b: {Str: Str}) -> {Str: Str}:
+  var o: {Str: Str} = {}
+  for x, y in a:
+    if b.get(x, "") == y: o[x] = y + ""
+  return o
+
+# Returns whether the end of the block can be reached.
+fn gd_block(b: Node, binds: {Str: Int}, lam: {Str: Bool}, var f: {Str: Str}, var l: {Str: Str}, var out: {Int: Int}) -> Bool:
+  if b.k != "block": return gd_stmt(b, binds, lam, &f, &l, &out)
+  for s in b.kids:
+    if not gd_stmt(s, binds, lam, &f, &l, &out): return false
+  return true
+
+# (each block inside e, walked with nothing known)
+fn gd_inner(e: Node, binds: {Str: Int}, lam: {Str: Bool}, var out: {Int: Int}):
+  if e.k == "lambda" or e.k == "fnstmt": return
+  if e.k == "block":
+    var f: {Str: Str} = {}
+    var l: {Str: Str} = {}
+    gd_block(e, binds, lam, &f, &l, &out)
+    return
+  for c in e.kids: gd_inner(c, binds, lam, &out)
+
+fn gd_stmt(s: Node, binds: {Str: Int}, lam: {Str: Bool}, var f: {Str: Str}, var l: {Str: Str}, var out: {Int: Int}) -> Bool:
+  let k = s.k
+  if k == "break" or k == "continue": return false
+  var ch: [Str] = []
+  if k == "if" and not s.flag2 and (s.kids.len == 2 or s.kids.len == 3):
+    gd_changes(s.kids[0], &ch)
+    if ch.len > 0:
+      gd_kill(ch, &f, &l)
+    elif f.len > 0:
+      gd_mark(s.kids[0], f, &out)
+    var f1 = gd_copy(f)
+    var l1 = gd_copy(l)
+    let r1 = gd_block(s.kids[1], binds, lam, &f1, &l1, &out)
+    if s.kids.len == 3:
+      var f2 = gd_copy(f)
+      var l2 = gd_copy(l)
+      let r2 = gd_block(s.kids[2], binds, lam, &f2, &l2, &out)
+      if not r1 and not r2: return false
+      if not r1:
+        f = f2
+        l = l2
+      elif not r2:
+        f = f1
+        l = l1
+      else:
+        f = gd_meet(f1, f2)
+        l = gd_meet(l1, l2)
+      return true
+    if r1:
+      f = gd_meet(f, f1)
+      l = gd_meet(l, l1)
+    elif ch.len == 0:
+      gd_guard(s.kids[0], binds, lam, &f, l)
+    return true
+  gd_changes(s, &ch)
+  if k == "while" or k == "range" or k == "each" or k == "match" or k == "if":
+    gd_inner(s, binds, lam, &out)
+    gd_kill(ch, &f, &l)
+    return true
+  if k == "assign" and s.kids.len == 2:
+    var rc: [Str] = []
+    gd_changes(s.kids[1], &rc)
+    for c in s.kids[0].kids: gd_changes(c, &rc)
+    if rc.len == 0 and f.len > 0: gd_mark(s.kids[1], f, &out)
+  elif ch.len == 0 and f.len > 0:
+    gd_mark(s, f, &out)
+  gd_kill(ch, &f, &l)
+  if k == "let":
+    if s.name in l: l.remove(s.name)
+    if s.names.len > 0: l = {}
+    if not s.flag and s.kids.len == 1 and binds.get(s.name, 0) >= 1:
+      let v = s.kids[0]
+      if v.k == "field" and v.name == "len" and v.kids.len == 1:
+        let y = gd_path(v.kids[0])
+        if gd_ok_path(y, binds, lam): l[s.name] = y
+  if k == "return" or k == "fail": return false
+  gd_inner(s, binds, lam, &out)
+  return true
+
+# A condition that was false: P >= N (or N <= P), or each side of an `or`, gives P < Y.len.
+fn gd_guard(c: Node, binds: {Str: Int}, lam: {Str: Bool}, var f: {Str: Str}, l: {Str: Str}):
+  if c.k != "bin" or c.kids.len != 2: return
+  if c.op == "or":
+    gd_guard(c.kids[0], binds, lam, &f, l)
+    gd_guard(c.kids[1], binds, lam, &f, l)
+    return
+  if c.op != ">=" and c.op != "<=": return
+  let pi = 0 if c.op == ">=" else 1
+  let p = gd_path(c.kids[pi])
+  if not gd_ok_path(p, binds, lam): return
+  let ne = c.kids[1 - pi]
+  var y = ""
+  if ne.k == "name" and ne.name in l: y = l[ne.name] + ""
+  elif ne.k == "field" and ne.name == "len" and ne.kids.len == 1: y = gd_path(ne.kids[0])
+  if not gd_ok_path(y, binds, lam) or gd_rel(p, y): return
+  f[p] = y
+
+# Marks Y[a..P] in e for each P -> Y known
+fn gd_mark(e: Node, f: {Str: Str}, var out: {Int: Int}):
+  let k = e.k
+  if k == "lambda" or k == "fnstmt": return
+  if k == "slice" and e.kids.len == 3:
+    let p = gd_path(e.kids[2])
+    if p != "" and p in f and f[p] == gd_path(e.kids[0]): out[e.id] = out.get(e.id, 0) | 4
+  for c in e.kids: gd_mark(c, f, &out)
+
+# ---- A slice's start that trails a range loop's counter (Round 22O)
+# `var st = c` and then, in the same block, `for i in a..b:` with c and a Int literals, 0 <= c <= a,
+# where every assignment to st in the function is `st = i + 1` in that loop's body (st bound once,
+# named in no closure, never given with &): at the top of each pass 0 <= st <= i (st is c, or the
+# last pass's i + 1), and so until st is set in the pass. A s[st..i] there is marked 8 (lt_lo).
+fn so_find(fbody: Node, e: Node, binds: {Str: Int}, lam: {Str: Bool}, var out: {Int: Int}):
+  let k = e.k
+  if k == "lambda" or k == "fnstmt": return
+  if k == "block":
+    for j in 0..e.kids.len:
+      let d = e.kids[j]
+      if d.k == "let" and d.flag and d.kids.len == 1 and d.kids[0].k == "int" and not d.kids[0].big and d.kids[0].ival >= 0 and binds.get(d.name, 0) == 1 and not (d.name in lam) and d.name.find("__") < 0:
+        let st = d.name + ""
+        for wi in j + 1..e.kids.len:
+          let w = e.kids[wi]
+          # (a loop the parallel forms wrapped: the loop as written is the first in the wrapper, and the
+          # copies beside it count as the same loop's assignments; only one of the two is compiled)
+          if w.k == "if" and w.op == "parmap" and w.kids.len == 3 and w.kids[1].k == "block" and w.kids[1].kids.len == 1: so_try(fbody, e, wi, w.kids[1].kids[0], st, d.kids[0].ival, binds, lam, &out)
+          else: so_try(fbody, e, wi, w, st, d.kids[0].ival, binds, lam, &out)
+  for c in e.kids: so_find(fbody, c, binds, lam, &out)
+
+# r: the loop (w = blk.kids[wi], r or its wrapper). After a loop `for i in a..X.len` whose st started at
+# 0 (X a variable bound once that nothing in the loop resizes), 0 <= st <= X.len holds too (st is 0 or
+# some i + 1 with i < X.len) in the statements that follow, until one sets st or may resize X: there
+# X[st..X.len] is marked 8 as well.
+fn so_try(fbody: Node, blk: Node, wi: Int, r: Node, st: Str, c0: Int, binds: {Str: Int}, lam: {Str: Bool}, var out: {Int: Int}):
+  let w = blk.kids[wi]
+  if r.k == "range" and r.kids.len == 3 and not r.flag and not r.flag2 and not r.is_par and r.kids[0].k == "int" and not r.kids[0].big and r.kids[0].ival >= c0 and r.name != st:
+    var inner: {Str: Int} = {}
+    var il: {Str: Bool} = {}
+    var ic: {Str: Bool} = {}
+    lt_binds(r.kids[2], &inner, &il, &ic, false)
+    let iv = r.name + ""
+    let all = so_sets(fbody, st, iv)
+    if inner.get(iv, 0) == 0 and inner.get(st, 0) == 0 and all >= 0 and so_sets(w, st, iv) == all:
+      so_block(r.kids[2], st, iv, 1, &out)
+      let b = r.kids[1]
+      if c0 == 0 and b.k == "field" and b.name == "len" and b.kids.len == 1 and b.kids[0].k == "name":
+        let xv = b.kids[0].name + ""
+        if xv != st and xv != iv and binds.get(xv, 0) == 1 and not (xv in lam) and xv.find("__") < 0 and not lt_resizes(w, xv):
+          for t in blk.kids[wi + 1..blk.kids.len]:
+            if lt_assigns(t, st) or lt_resizes(t, xv): return
+            so_mark_end(t, st, xv, &out)
+            if t.k == "break" or t.k == "continue" or t.k == "return" or t.k == "fail": return
+
+fn so_mark_end(e: Node, st: Str, xv: Str, var out: {Int: Int}):
+  let k = e.k
+  if k == "lambda" or k == "fnstmt": return
+  if k == "slice" and e.kids.len == 3 and e.kids[0].k == "name" and e.kids[0].name == xv and e.kids[1].k == "name" and e.kids[1].name == st:
+    let h = e.kids[2]
+    if h.k == "field" and h.name == "len" and h.kids.len == 1 and h.kids[0].k == "name" and h.kids[0].name == xv: out[e.id] = out.get(e.id, 0) | 8
+  for c in e.kids: so_mark_end(c, st, xv, &out)
+
+# How many assignments to st in e are `st = iv + 1` (-1 when another kind of change is there)
+fn so_sets(e: Node, st: Str, iv: Str) -> Int:
+  let k = e.k
+  var n = 0
+  if k == "assign" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name == st:
+    let r = e.kids[1]
+    if e.op != "=" or r.k != "bin" or r.op != "+" or r.kids.len != 2 or r.kids[0].k != "name" or r.kids[0].name != iv or r.kids[1].k != "int" or r.kids[1].big or r.kids[1].ival != 1: return -1
+    n = 1
+  if k == "ref" and e.kids.len == 1 and root_name_node(e.kids[0]) == st: return -1
+  for c in e.kids:
+    let m = so_sets(c, st, iv)
+    if m < 0: return -1
+    n += m
+  return n
+
+# st: 1 where 0 <= st <= iv holds, 0 where it may not, 2 unreachable (as lt_block)
+fn so_block(b: Node, st: Str, iv: Str, s0: Int, var out: {Int: Int}) -> Int:
+  if b.k != "block": return so_stmt(b, st, iv, s0, &out)
+  var s = s0
+  for x in b.kids: s = so_stmt(x, st, iv, s, &out)
+  return s
+
+fn so_stmt(s: Node, st: Str, iv: Str, s0: Int, var out: {Int: Int}) -> Int:
+  if s0 == 2: return 2
+  let k = s.k
+  if k == "break" or k == "continue": return 2
+  if k == "block": return so_block(s, st, iv, s0, &out)
+  if k == "if" and not s.flag2 and (s.kids.len == 2 or s.kids.len == 3) and s.kids[1].k == "block" and not lt_assigns(s.kids[0], st):
+    if s0 == 1: so_mark(s.kids[0], st, iv, &out)
+    let a = so_block(s.kids[1], st, iv, s0, &out)
+    var b = s0
+    if s.kids.len == 3: b = so_block(s.kids[2], st, iv, s0, &out)
+    return lt_join(a, b)
+  if lt_assigns(s, st):
+    if k == "assign" and s.kids.len == 2 and s.kids[0].k == "name" and s.kids[0].name == st and not lt_assigns(s.kids[1], st) and s0 == 1: so_mark(s.kids[1], st, iv, &out)
+    return 0
+  if s0 == 1: so_mark(s, st, iv, &out)
+  if k == "return" or k == "fail": return 2
+  return s0
+
+fn so_mark(e: Node, st: Str, iv: Str, var out: {Int: Int}):
+  let k = e.k
+  if k == "lambda" or k == "fnstmt": return
+  if k == "slice" and e.kids.len == 3 and e.kids[1].k == "name" and e.kids[1].name == st and e.kids[2].k == "name" and e.kids[2].name == iv: out[e.id] = out.get(e.id, 0) | 8
+  for c in e.kids: so_mark(c, st, iv, &out)
 
 # Whether e is of a kind nn_expr may judge >= 0
 fn nn_shape(e: Node) -> Bool:
@@ -9214,14 +9511,22 @@ fn g_slice(var g: G, e: Node) -> CT:
   let hc = lt_hi(&g, e, b.code, hi.code)
   var f = "vu_str_slice"
   if e.id in g.slice_views and b.p.ok: f = "vu_str_slice_view"
-  return bw_end(&g, e.kids[0], b, f + "(&" + b.code + ", " + lo.code + ", " + hc + ", {lnc(e.line)})", "Str")
+  let lc = lt_lo(&g, e, lo.code, hi.code)
+  return bw_end(&g, e.kids[0], b, f + "(&" + b.code + ", " + lc + ", " + hc + ", {lnc(e.line)})", "Str")
 
 # The end of s[a..i] where the loop's test showed i <= s.len (lt_facts): told to the C compiler, which
 # then drops that half of the slice's check
 fn lt_hi(var g: G, e: Node, bcode: Str, hi: Str) -> Str:
-  if g.lt_ids.get(e.id, 0) != 3: return hi
+  if (g.lt_ids.get(e.id, 0) & 4) == 0: return hi
   let tv = tmp(&g)
   return "({{ int64_t " + tv + " = " + hi + "; if (" + tv + " > (" + bcode + ").len) __builtin_unreachable(); " + tv + "; }})"
+
+# The start of s[st..i] where 0 <= st <= i is known (so_find): told to the C compiler (lo and hi are
+# names, so reading them again changes nothing)
+fn lt_lo(var g: G, e: Node, lo: Str, hi: Str) -> Str:
+  if (g.lt_ids.get(e.id, 0) & 8) == 0: return lo
+  let tv = tmp(&g)
+  return "({{ int64_t " + tv + " = " + lo + "; if (" + tv + " < 0 || " + tv + " > (" + hi + ")) __builtin_unreachable(); " + tv + "; }})"
 
 # An element of a list literal that is known when the program is built and can't fail: a number,
 # Byte, Bool or text literal, a const, or a minus sign on a number literal.
@@ -17154,7 +17459,9 @@ fn str_slice_let(var g: G, n: Node) -> Bool:
     let lo = value(&g, e.kids[1], "Int")
     let hi = value(&g, e.kids[2], "Int")
     if lo.ty != "Int" or hi.ty != "Int": err(g, e.line, "a slice's bounds are Ints")
-    emit(&g, "vu_str " + hv + " = vu_str_view(&" + b.code + ", " + lo.code + ", " + hi.code + ", {lnc(e.line)});")
+    let hc = lt_hi(&g, e, b.code, hi.code)
+    let lc = lt_lo(&g, e, lo.code, hi.code)
+    emit(&g, "vu_str " + hv + " = vu_str_view(&" + b.code + ", " + lc + ", " + hc + ", {lnc(e.line)});")
   let ot = tmp(&g)
   let ov = new_var(&g, "$" + ot, "Str", ot, "local", true, false, n.line)
   declare(&g, ov)
@@ -17529,7 +17836,8 @@ fn s_assign(var g: G, n: Node) -> Bool:
       let lo = value(&g, rhs.kids[1], "Int")
       let hi = value(&g, rhs.kids[2], "Int")
       let hc = lt_hi(&g, rhs, b.code, hi.code)
-      let r = bw_end(&g, rhs.kids[0], b, "vu_str_cat_slice(&" + p.code + ", &" + b.code + ", " + lo.code + ", " + hc + ", {lnc(n.line)})", "~void")
+      let lc = lt_lo(&g, rhs, lo.code, hi.code)
+      let r = bw_end(&g, rhs.kids[0], b, "vu_str_cat_slice(&" + p.code + ", &" + b.code + ", " + lc + ", " + hc + ", {lnc(n.line)})", "~void")
       emit(&g, r.code + ";")
       return false
     if append_fused(&g, n, p.code): return false
@@ -35619,6 +35927,21 @@ fn main(fs: Fs, os: Os):
     if is_clang and x86_host(os):
       argl.push("-mllvm")
       argl.push("-force-ordered-reductions")
+    # clang's ConstraintElimination pass is off for big programs (Round 22O; those a quick build splits:
+    # 6,000 lines of C past the header): 6-7% of their optimized build's clang time, and what it proved
+    # in Vu's C (a loop's index in range, a slice's ends) the compiler now proves itself (lt_facts in
+    # c3_expr.vu), so none of them ran slower without it. Small programs keep it: their builds are short,
+    # and the json example ran 0.1-0.25% slower without it (its quote loop laid out differently, no
+    # check left). The option is clang's since version 13 (gcc has no -mllvm). VU_CE=1 keeps the pass
+    # in every program, VU_CE=0 turns it off in every program.
+    if is_clang and os.env("VU_CE") != "1":
+      var big = split or os.env("VU_CE") == "0"
+      if not big:
+        let pat = csrc.find("\n/* vu-parts */\n", 0)
+        big = pat >= 0 and csrc[pat..csrc.len].count("\n") >= 6000
+      if big:
+        argl.push("-mllvm")
+        argl.push("-enable-constraint-elimination=false")
     # VU_MARCH picks the CPU to optimize for (default native); empty for a cross compiler (CC=aarch64-linux-gnu-gcc)
     var march = "native"
     if os.env("VU_MARCH") != "" or os.env("CC").endswith("-gcc"): march = os.env("VU_MARCH")

@@ -8238,6 +8238,21 @@ fn main(fs: Fs, os: Os):
     if is_clang and x86_host(os):
       argl.push("-mllvm")
       argl.push("-force-ordered-reductions")
+    # clang's ConstraintElimination pass is off for big programs (Round 22O; those a quick build splits:
+    # 6,000 lines of C past the header): 6-7% of their optimized build's clang time, and what it proved
+    # in Vu's C (a loop's index in range, a slice's ends) the compiler now proves itself (lt_facts in
+    # c3_expr.vu), so none of them ran slower without it. Small programs keep it: their builds are short,
+    # and the json example ran 0.1-0.25% slower without it (its quote loop laid out differently, no
+    # check left). The option is clang's since version 13 (gcc has no -mllvm). VU_CE=1 keeps the pass
+    # in every program, VU_CE=0 turns it off in every program.
+    if is_clang and os.env("VU_CE") != "1":
+      var big = split or os.env("VU_CE") == "0"
+      if not big:
+        let pat = csrc.find("\n/* vu-parts */\n", 0)
+        big = pat >= 0 and csrc[pat..csrc.len].count("\n") >= 6000
+      if big:
+        argl.push("-mllvm")
+        argl.push("-enable-constraint-elimination=false")
     # VU_MARCH picks the CPU to optimize for (default native); empty for a cross compiler (CC=aarch64-linux-gnu-gcc)
     var march = "native"
     if os.env("VU_MARCH") != "" or os.env("CC").endswith("-gcc"): march = os.env("VU_MARCH")
