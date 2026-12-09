@@ -2691,6 +2691,9 @@ static VU_AINL vu_str vu_str_dup(const vu_str *s) {
 static inline vu_str vu_str_copy(const vu_str *s) { return s->cap == 0 ? *s : vu_str_dup(s); }
 /* s lent (a lending copy's return, gen_vr_copies): a view of its bytes, never freed; static text as it is */
 static inline vu_str vu_str_lend(const vu_str *s) { vu_str r = *s; if (r.cap != 0) r.cap = -1; return r; }
+/* m.get(k, d)'s value lent where the result is only read (vr_get_roots): vu_str_lend, under a name
+   the compiler finds in the code it made (vr_mark) */
+static inline vu_str vu_str_lend_get(const vu_str *s) { return vu_str_lend(s); }
 /* ---- Unicode. Strings are bytes; where characters matter (s.chars(), ord, chr, s.upper()) they're
    read as UTF-8, as Python's decode(errors="replace") reads them: a byte that can't start a character,
    or the cut-off start of one, is one unit, shown as U+FFFD. */

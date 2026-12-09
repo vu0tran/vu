@@ -2765,6 +2765,7 @@ fn vr_let(var g: G, n: Node, roots: [Int]) -> Bool:
   emit(&g, "vu_str " + ot + " = {{0}};")
   let vc = var_cname(&g, n.name)
   let v = new_var(&g, n.name, "Str", vc, "view", false, true, n.line)
+  g.vars[v].vrh = hv + ""
   declare(&g, v)
   emit(&g, "vu_str *" + vc + " = &" + hv + ";")
   hc_decl(&g, v)
@@ -3348,7 +3349,8 @@ fn s_return(var g: G, n: Node) -> Bool:
     # inside a loop or an inner block, where it isn't the variable's last use by position
     if n.kids[0].k == "name" and ret == "Str":
       let rvar = lookup(g, n.kids[0].name)
-      if rvar >= 0 and g.vars[rvar].kind == "local" and g.vars[rvar].ty == "Str": g.ret_mv = rvar
+      # (a string view's own copy, or a lent call's string of its own, moves out the same way: move_place)
+      if rvar >= 0 and (g.vars[rvar].kind == "local" or g.vars[rvar].kind == "view") and g.vars[rvar].ty == "Str": g.ret_mv = rvar
     c = stmt_value(&g, n.kids[0], ret)
     g.ret_mv = -1
   let rv = tmp(&g)
@@ -3601,6 +3603,7 @@ fn vr_syn_place(e: Node) -> Bool:
 # (vr_ok) and each argument of a that isn't a plain value is a variable or a part of one; else none.
 fn vr_roots(var g: G, a: Node) -> [Int]:
   var out: [Int] = []
+  if not g.par_on and a.k == "call" and a.kids.len == 3 and a.kids[0].k == "field" and a.kids[0].name == "get": return vr_get_roots(&g, a)
   if g.par_on or a.k != "call" or a.kids.len == 0 or a.kids[0].k != "name": return out
   let f = a.kids[0].name
   if not (f in g.vr_ok) or lookup(g, f) >= 0: return out
@@ -3618,6 +3621,35 @@ fn vr_roots(var g: G, a: Node) -> [Int]:
     if v < 0: return out
     roots.push(base_of(g, v))
   return roots
+
+# m.get(k, d) of a map of Str values in a variable (or a part of one) lends the value it finds
+# (vu_str_lend_get, map_method) where its result is only read, as a lending copy's call does: the
+# map's variable is the root. (The key and the default are made before the lookup; a default is the
+# result's own string.)
+fn vr_get_roots(var g: G, a: Node) -> [Int]:
+  var out: [Int] = []
+  let m = a.kids[0].kids[0]
+  if a.kids[0].kids.len != 1 or not vr_syn_place(m): return out
+  for k in 1..3:
+    if a.kids[k].k != "arg" or a.kids[k].name != "" or a.kids[k].flag or a.kids[k].kids.len == 0: return out
+  let mt = probe_type(&g, m)
+  if mt == "" or tkind(g, mt) != "map" or is_set(mt) or map_val(mt) != "Str": return out
+  let rn = root_name_node(m)
+  if rn == "": return out
+  let v = lookup(g, rn)
+  if v < 0: return out
+  out.push(base_of(g, v))
+  return out
+
+# The text of a lending call's code that lends (vr_mark), and what makes it the plain call again
+# (vr_plain): a function's lending copy, or m.get's lend (vr_get_roots)
+fn vr_mark(a: Node) -> Str:
+  if a.kids[0].k == "field": return "vu_str_lend_get("
+  return "fn_" + a.kids[0].name + "__v("
+
+fn vr_plain(a: Node) -> Str:
+  if a.kids[0].k == "field": return "vu_str_copy("
+  return "fn_" + a.kids[0].name + "("
 
 # Whether evaluating e may change ('&', push...) one of the variables roots
 fn vr_touches(var g: G, e: Node, roots: [Int]) -> Bool:

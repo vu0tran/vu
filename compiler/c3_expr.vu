@@ -534,11 +534,10 @@ fn vr_bw_begin(var g: G, e: Node, other: Node) -> Bw:
   return b
 
 fn vr_bw_check(var g: G, e: Node, var b: Bw):
-  if b.mode != 3 or e.k != "call" or e.kids.len == 0 or e.kids[0].k != "name": return
-  let f = e.kids[0].name
-  if b.gcode.find("fn_" + f + "__v(", 0) < 0: return
+  if b.mode != 3 or e.k != "call" or e.kids.len == 0 or (e.kids[0].k != "name" and e.kids[0].k != "field"): return
+  if b.gcode.find(vr_mark(e), 0) < 0: return
   let roots = vr_roots(&g, e)
-  if vr_moved(g, roots): b.gcode = b.gcode.replace("fn_" + f + "__v(", "fn_" + f + "(")
+  if vr_moved(g, roots): b.gcode = b.gcode.replace(vr_mark(e), vr_plain(e))
 
 fn bw_end(var g: G, e: Node, b: Bw, rc: Str, rt: Str) -> CT:
   if b.mode == 1:
@@ -1771,7 +1770,10 @@ fn map_method(var g: G, e: Node) -> CT:
     # a copy of the value (the map keeps its own), or the default
     let dv = tmp(&g)
     let ev = tmp(&g)
-    let sc = "({{ vu_str " + dv + " = " + d.code + "; vu_str *" + ev + " = " + mfn(g, "mfindv", mt, e.kids[1].kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + "); if (" + ev + ") {{ drop_Str(&" + dv + "); " + dv + " = vu_str_copy(" + ev + "); }} " + dv + "; }})"
+    # (lent where the result is only read: vr_get_roots)
+    var cp = "vu_str_copy("
+    if e.id in g.vr_ids: cp = "vu_str_lend_get("
+    let sc = "({{ vu_str " + dv + " = " + d.code + "; vu_str *" + ev + " = " + mfn(g, "mfindv", mt, e.kids[1].kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + "); if (" + ev + ") {{ drop_Str(&" + dv + "); " + dv + " = " + cp + ev + "); }} " + dv + "; }})"
     let sinner = bw_end(&g, e.kids[1].kids[0], kb, sc, "Str")
     return bw_end(&g, e.kids[0].kids[0], bm, sinner.code, sinner.ty)
   let inner = bw_end(&g, e.kids[1].kids[0], kb, mfn(g, "mgetor", mt, e.kids[1].kids[0]) + "&" + bm.code + ", " + key_ptr(g, kb, key) + ", " + d.code + ")", val)

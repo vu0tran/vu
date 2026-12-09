@@ -25,6 +25,7 @@ type Var:
   bits: Bool = false   # a [Bool] kept as bits (vu_bits: see bits_ok)
   hc: Str = ""   # a Str that can't change, a key of two or more lookups: its hash cache's C variable (hc_decl)
   nlw: Str = ""   # an [Int] kept narrow (vu_nl: see nl_ok): the C variable holding its width
+  vrh: Str = ""   # a view of a lent call's result (vr_let): the hidden local holding that result
 
 # What the language server knows about a name: a top-level item (k: fn, type, enum, const, iface,
 # variant), or a variable (k: var; sig is its type; line its declaration).
@@ -2383,7 +2384,7 @@ fn soft_copy_at(var g: G, root: Int, w: Str):
       if g.scopes[si].soft_roots[k] == root and soft_overlap(vp, w):
         let vc = g.vars[g.scopes[si].softs[k]].cname + ""
         let own = g.scopes[si].soft_owns[k] + ""
-        emit(&g, soft_copy_code(vc, own))
+        emit(&g, soft_copy_code(vc, own, g.vars[g.scopes[si].softs[k]].vrh))
 
 # soft_copy_at for each of the paths wpath + w (w in ws), each view's copy emitted once: a call that
 # changes many paths under the place (a callee's write paths) wrote the same copy once a path, 280
@@ -2400,16 +2401,20 @@ fn soft_copy_paths(var g: G, root: Int, wpath: Str, ws: [Str]):
       if hit:
         let vc = g.vars[g.scopes[si].softs[k]].cname + ""
         let own = g.scopes[si].soft_owns[k] + ""
-        emit(&g, soft_copy_code(vc, own))
+        emit(&g, soft_copy_code(vc, own, g.vars[g.scopes[si].softs[k]].vrh))
 
 # The C that gives view vc its own copy (once) in own: a Str's, a lent list's ("#" + own + "|" + the
-# list type's mg: its elements copied, vl_hold), or a [Str] list of views' ("!" + its flag)
-fn soft_copy_code(vc: Str, own: Str) -> Str:
+# list type's mg: its elements copied, vl_hold), or a [Str] list of views' ("!" + its flag). hv: a
+# lent call's hidden result (vr_let), which needs no copy when the call made a string of its own (or
+# gave static text).
+fn soft_copy_code(vc: Str, own: Str, hv: Str) -> Str:
   if own.startswith("!"): return own_views_code(vc, own)
   if own.startswith("#"):
     let bar = find_byte(own, '|', 0)
     let oc = own[1..bar]
     return "if (" + vc + " != &" + oc + ") {{ " + oc + " = vu_sub_" + own[bar + 1..own.len] + "(" + vc + ", 0, " + vc + "->len, 0); " + vc + " = &" + oc + "; }}"
+  # (a lent string has a negative cap: one of its own, or static text, needs no copy)
+  if hv != "": return "if (" + vc + " != &" + own + " && (" + vc + " != &" + hv + " || " + hv + ".cap < 0)) {{ " + own + " = vu_str_dup(" + vc + "); " + vc + " = &" + own + "; }}"
   return "if (" + vc + " != &" + own + ") {{ " + own + " = vu_str_dup(" + vc + "); " + vc + " = &" + own + "; }}"
 
 # A [Str] list of views (let parts = s.split(...)): its pieces copied, once (own is "!" + its flag)
@@ -2432,7 +2437,7 @@ fn soft_own_now(var g: G, v: Int):
       if g.scopes[si].softs[k] == v:
         let vc = g.vars[v].cname + ""
         let own = g.scopes[si].soft_owns[k] + ""
-        emit(&g, soft_copy_code(vc, own))
+        emit(&g, soft_copy_code(vc, own, g.vars[v].vrh))
 
 fn write_check(var g: G, p: Place, line: Int, whole_ok: Bool):
   let v = p.root
@@ -2525,9 +2530,14 @@ fn move_place(var g: G, p: Place, line: Int) -> Str:
   if fld_moves(g, p): return "VU_MV(" + p.code + ")"
   # A string view (let l = s.f + "") at its last use: the string it took for its own, if it took one
   # (a write to s.f made it), moved; else copied as before.
-  if p.ty == "Str" and p.is_name and v >= 0 and g.vars[v].kind == "view" and g.vars[v].frozen.len == 0 and str_last_use(g, v):
+  if p.ty == "Str" and p.is_name and v >= 0 and g.vars[v].kind == "view" and g.vars[v].frozen.len == 0 and (str_last_use(g, v) or v == g.ret_mv):
     let own = soft_own_of(g, v)
-    if own != "": return "(" + g.vars[v].cname + " == &" + own + " ? VU_MV(" + own + ") : vu_str_copy(" + g.vars[v].cname + "))"
+    let vc = g.vars[v].cname
+    # (a view of a lent call's result, vr_let: when the call made a string of its own, that string is
+    # moved out of its hidden local, which then drops nothing; a lent one is copied)
+    let h = g.vars[v].vrh
+    if own != "" and h != "": return "(" + vc + " == &" + own + " ? VU_MV(" + own + ") : " + vc + " == &" + h + " && " + h + ".cap > 0 ? VU_MV(" + h + ") : vu_str_copy(" + vc + "))"
+    if own != "": return "(" + vc + " == &" + own + " ? VU_MV(" + own + ") : vu_str_copy(" + vc + "))"
   if p.ty == "Str" and (not p.is_name or g.vars[v].kind != "local" or g.vars[v].frozen.len > 0):
     return "vu_str_copy(&" + p.code + ")"
   # A Str variable is moved only where that's its last use (in the block that declared it, not mentioned
