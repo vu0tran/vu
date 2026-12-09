@@ -14412,3 +14412,60 @@ the debugger). A struct change, or a new type, changes the header and every part
 functions are hot has them in their own part (calls into them aren't inlined across parts): its
 speed can differ from a cold build's until more than 8 functions change or the compiler changes
 (`VU_SPLIT_HOT=off` turns the hot part off).
+
+## Round 19B: the struct-of-arrays pass leaves quiet functions alone (branch vu-r19b)
+
+A fast round, following 18C (`soa_rewrite` was about 6.6% of vtsc's release emit samples). The
+profile (`/usr/bin/sample`, 1 ms) showed no quadratic part: the cost was spread over five walks of
+every function (`soa_pvars`, `soa_check`, `soa_loops`/`soa_touch`, `soa_expr_own`, `soa_types`),
+each comparing node kinds as strings at every node, with `copy_node` and string building beside.
+
+**The change.** `soa_analyze` first asks of each function whether any of its nodes has a type that
+mentions a candidate's list (`[P]` in the first pass's type, `ety`, or in a written `ty` or `ret`:
+`soa_rel`, one map lookup and a byte scan per node, on the par pool like the walks). A function with
+none is quiet: every walk acts only on such a node (`soa_of`, `soa_mentions`, `pvars` and `xvars`
+all come from one), so it gives no marks and no loops and the rewrite returns it as it was. Quiet
+functions are left out of `soa_fn_marks`, `soa_choose`'s loops and the rewrite (`Soa.quiet`, by
+item index). This also pays when the rewrite comes back empty after the walks (vlint, golint).
+
+Release emit, instructions retired (`CC=true VU_THREADS=1 VU_MEMO=off vuc build --release P
+--emit-c`), the median of 3 alternated runs, against 052552fd built by build.sh:
+
+| program | before | after |
+|---|---|---|
+| ts/vtsc.vu | 15.12G | 14.52G (-4.0%) |
+| ts/vlint.vu | 15.27G | 14.95G (-2.1%) |
+| golint/main.vu | 6.38G | 6.27G (-1.8%) |
+| compiler/vuc.vu | 4.49G | 4.49G (no plain struct: the pass doesn't run) |
+
+Not looked at: whether the rewritten program's second build repeats work of the first that is
+provably unchanged (quiet functions are the obvious candidate, but their C depends on the whole
+program's state, such as the types and names the rewrite adds, so it was left alone).
+
+**Attack round (it found two bugs, both older than this round; each made the build fail, never
+wrong code):**
+
+- `make(k).len` of a `[P]` call result, in a statement or a closure: `soa_ok_in` let `.len`
+  through for any value, and the rewrite made `make(k).x.len`, a field taken out of a temporary
+  (rejected). `.len` now keeps P's lists whole unless its base is written without calls
+  (`soa_simple`), as `for x in e` already did. Test 5001.
+- A list literal of P kept on the stack (`let w = [P(...), P(...)]`, `stack_let`): the first pass
+  didn't record the literal's type, so the literal didn't rule P out, and `w[1].y` was rewritten to
+  `w.y[1]` on a list that stayed whole. `stack_let` now records it (`ety_put`), and P's lists stay
+  whole as for any literal with elements. Test 5002.
+- 5000: quiet functions beside ones whose only `[P]` is a return type, a parameter, a closure's
+  value or a single element: the split is still made and the output is right.
+
+### Verification
+
+- The emitted C is byte-identical to 052552fd's, release and `--debug`, for every program in
+  tests/targeted, tests/memo and tests/modules (1,945 programs; 24 have struct-of-arrays output),
+  and for vtsc, vlint, golint/main.vu and compiler/vuc.vu (the new source, built by both). The two
+  fixes change only programs whose build failed before. `check --checks` gives the same output for
+  the four programs, and `VU_SOA=full` and `VU_SOA=hotcold` give the same C for vtsc.
+- build.sh reached its fixed point; bracket nesting in vuc_seed.c is 113 (outside strings,
+  comments and preprocessor lines).
+- `tests/run_quick.sh soa 5000_ 5001_ 5002_ 4940 4941 1123_gather 3905_presize parmap split_
+  stack`: 99 passed. One run had 4853_split_line_kinds report index 6 instead of 3: its par loop
+  reads out of range in every chunk past index 2, and which chunk reports first depends on timing;
+  it passed on the next run, and 6 more runs of each build (before and after) all reported index 3.

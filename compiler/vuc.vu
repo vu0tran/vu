@@ -23473,6 +23473,8 @@ fn stack_let(var g: G, n: Node, ty: Str) -> Bool:
   let cnt = stack_count(g, e)
   let bytes = cnt * csize(g, et)
   if cnt <= 0 or bytes > 1024 or g.stack_bytes + bytes > g.stack_budget: return false
+  # (the literal's type as the first pass saw it: the struct-of-arrays rewrite reads it, c4b_soa.vu)
+  if g.ety_on: ety_put(&g, e, "[" + et + "]")
   g.stack_bytes += bytes
   let lt = reg(&g, "[" + et + "]")
   let ec = ct(g, et)
@@ -24503,6 +24505,7 @@ type Soa:
   subi: {Str: Str} = {}   # ... -> the index variable
   generic: {Str: Bool} = {} # the generic functions' names
   parsub: {Str: Str} = {} # in a par loop's body: "e.part" -> the variable that part is swapped into  # [P] nodes the statement around them makes allowed (e.push(v) as a statement)
+  quiet: {Int: Bool} = {} # item index -> true for a function that mentions no candidate's list (soa_rel)
 
 # A function's walk (soa_check), on its own: the candidates it rules out (marks), and its state.
 # (soa_of, on the walk, reads Soa.bad as it was before the functions were walked: a mark rules out only
@@ -24607,7 +24610,7 @@ fn soa_rewrite(var items: [Node], own ety: {Int: Str}, json: [Str], targs: [Str]
   for k in 0..items.len:
     var it = blank_node()
     swap(&it, &items[k])
-    if not soa_main_item(it):
+    if not soa_main_item(it) or k in s.quiet:
       out.push(it)
       continue
     var c = soa_expr_own(&s, it, "")
@@ -24720,19 +24723,50 @@ fn soa_analyze(var s: Soa, items: [Node], own ety: {Int: Str}, json: [Str], targ
     if it.k == "fn": fis.push(ii)
   if soa_all_bad(s): return false
   # each function's walk (soa_fn_marks), on the par pool for PAR_MIN functions or more
+  # (a quiet function, one with no node whose type mentions a candidate's list (soa_rel), is left out
+  # of every walk and of the rewrite: each of them acts only on such a node)
+  var rel: [Bool] = []
+  for i in 0..fis.len: rel.push(false)
+  if fis.len < PAR_MIN:
+    for i in 0..fis.len: rel[i] = soa_rel(s, items[fis[i]])
+  else:
+    par for i in 0..fis.len:
+      rel[i] = soa_rel(s, items[fis[i]])
+  for i in 0..fis.len:
+    if not rel[i]: s.quiet[fis[i]] = true
   var ms: [[Str]] = []
   for i in 0..fis.len: ms.push([])
   if fis.len < PAR_MIN:
-    for i in 0..fis.len: ms[i] = soa_fn_marks(s, items[fis[i]])
+    for i in 0..fis.len:
+      if rel[i]: ms[i] = soa_fn_marks(s, items[fis[i]])
   else:
     par for i in 0..fis.len:
-      ms[i] = soa_fn_marks(s, items[fis[i]])
+      if rel[i]: ms[i] = soa_fn_marks(s, items[fis[i]])
   for i in 0..fis.len:
     for p in ms[i]: soa_mark(&s, p)
   if soa_all_bad(s): return false
   soa_choose(&s, items)
   for p in s.cands:
     if not (p in s.bad): return true
+  return false
+
+# Whether some node of n has a type (from the first pass, or written: ty, ret) that mentions a
+# candidate's list ([P] in it): soa_check, soa_loops, soa_expr_own and soa_types act only on such nodes
+# (soa_of, soa_mentions, pvars and xvars all come from one).
+fn soa_rel(s: Soa, n: Node) -> Bool:
+  if soa_hits(s, s.ety.get(n.id, "")) or soa_hits(s, n.ty) or soa_hits(s, n.ret): return true
+  for k in n.kids:
+    if soa_rel(s, k): return true
+  return false
+
+# Whether type text t mentions a candidate's list (soa_mentions has one).
+fn soa_hits(s: Soa, t: Str) -> Bool:
+  var i = find_byte(t, '[', 0)
+  while i >= 0:
+    var j = i + 1
+    while j < t.len and is_name_char(t[j]): j += 1
+    if j < t.len and t[j] == ']' and j > i + 1 and t[i + 1..j] in s.flds: return true
+    i = find_byte(t, '[', j)
   return false
 
 fn soa_fn_marks(s: Soa, it: Node) -> [Str]:
@@ -24898,7 +24932,8 @@ fn soa_ok_in(s: Soa, w: SoaW, n: Node, ctx: Str, up: Node) -> Bool:
   if n.id in w.okid: return true
   if ctx == "base": return true                                  # e[i] (checked at the index)
   if ctx == "iter": return soa_simple(n)                         # for x in e
-  if ctx == "field": return up.name == "len" or soa_list_method(up.name) == 0   # e.len, user methods
+  # e.len (e.x.len: e written without calls, as a field can't be taken out of a temporary), user methods
+  if ctx == "field": return soa_simple(n) if up.name == "len" else soa_list_method(up.name) == 0
   if ctx == "callee": return false
   if ctx == "let" or ctx == "return" or ctx == "assign" or ctx == "list" or ctx == "map" or ctx == "pair" or ctx == "try" or ctx == "orelse" or ctx == "fail" or ctx == "lambda" or ctx == "spawn" or ctx == "ref": return true
   if ctx == "arg": return true                                    # (the call's callee is checked below)
@@ -24918,7 +24953,7 @@ fn soa_choose(var s: Soa, items: [Node]):
   # entries in order
   var fis: [Int] = []
   for ii in 0..items.len:
-    if items[ii].k == "fn" and soa_main_item(items[ii]): fis.push(ii)
+    if items[ii].k == "fn" and soa_main_item(items[ii]) and not (ii in s.quiet): fis.push(ii)
   var rs: [SoaL] = []
   for i in 0..fis.len: rs.push(SoaL())
   if fis.len < PAR_MIN:
