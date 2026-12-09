@@ -1,0 +1,20 @@
+# attack: stores in a loop's copy that guessed a width (1 byte) after the list widened in the same loop (the general store, out of line on a copy of the header): widened again from there to 2, 4 and 8 bytes, at the front, the end and the middle, with reads of earlier elements and the length after each, and a second list read and stored in the same loop
+# expect: output 7099893758 6200000053030055501 200 -40000 3000000000 -200000000000000000 40 3
+fn main():
+  let n = 1 << 20
+  var xs = [0] * n
+  var ys = [3] * n
+  var s = 0
+  for i in 0..n:
+    var v = i % 50
+    if i == 1000: v = 200
+    if i == 2000: v = -40000
+    if i == 3000: v = 3000000000
+    if i == n - 1: v = -200000000000000000
+    xs[i] = v
+    ys[n - 1 - i] = ys[n - 1 - i] + xs[i / 2]
+    if i % 1000 == 0: s += xs[i] + xs[i / 3] + xs.len
+  var t = 0
+  for i in 0..n:
+    t = t ^ (xs[i] * 31 + ys[i])
+  print("{s} {t} {xs[1000]} {xs[2000]} {xs[3000]} {xs[n - 1]} {ys[0]} {ys[n - 1]}")

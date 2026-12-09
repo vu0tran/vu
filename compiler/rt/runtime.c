@@ -3663,12 +3663,12 @@ static inline __attribute__((always_inline)) bool vu_nfits(int64_t v, unsigned w
 }
 /* (an insert fetched ahead reading a key in one: ins_prefetch, as vu_pf_at) */
 static inline uint64_t vu_pf_atn(const void *p, unsigned w, int64_t n, uint64_t i) { return i < (uint64_t)n ? (uint64_t)vu_nat(p, w, (int64_t)i) : 0; }
-static inline int64_t vu_nget(const vu_nl *l, unsigned w, int64_t i, int line) {
+static inline __attribute__((always_inline)) int64_t vu_nget(const vu_nl *l, unsigned w, int64_t i, int line) {
     if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
     return vu_nat(l->p, w, i);
 }
 /* (a tried loop's read: out of range records a failure and reads a zero) */
-static inline int64_t vu_vf_nget(const vu_nl *l, unsigned w, int64_t i, uint64_t *f) {
+static inline __attribute__((always_inline)) int64_t vu_vf_nget(const vu_nl *l, unsigned w, int64_t i, uint64_t *f) {
     int in = (uint64_t)i < (uint64_t)l->len;
     *f |= (uint64_t)!in;
     return in ? vu_nat(l->p, w, i) : 0;
@@ -3697,14 +3697,17 @@ __attribute__((noinline)) VU_ONCE unsigned vu_nl_widen(vu_nl *l, unsigned w, uns
    list's own address is then never passed out of the function using it (the fast paths are inlined),
    so the C compiler can keep its length, buffer and capacity in registers, and knows its element
    stores don't change them. A stack machine's pushes and pops on a local [Int]: 11% fewer
-   instructions (bench/workloads/vm.vu). */
+   instructions (bench/workloads/vm.vu). The fast paths are always inlined: clang left vu_nset_u out
+   of line in a big function's rarely run copies (fannkuch's main has one per width of its three
+   lists), and one call taking a list's address keeps that list in memory everywhere in the function
+   (fannkuch: 7.5% fewer instructions with them inlined). */
 #define VU_NL_OUT(l, call) ({ vu_nl vu_lc_ = *(l); unsigned vu_lr_ = call; *(l) = vu_lc_; vu_lr_; })
-static inline unsigned vu_nset_u(vu_nl *l, unsigned w, int64_t i, int64_t v) {
+static inline __attribute__((always_inline)) unsigned vu_nset_u(vu_nl *l, unsigned w, int64_t i, int64_t v) {
     if (__builtin_expect(!vu_nfits(v, w), 0)) w = VU_NL_OUT(l, vu_nl_widen(&vu_lc_, w, vu_nl_need(v)));
     vu_nput(l->p, w, i, v);
     return w;
 }
-static inline unsigned vu_nset(vu_nl *l, unsigned w, int64_t i, int64_t v, int line) {
+static inline __attribute__((always_inline)) unsigned vu_nset(vu_nl *l, unsigned w, int64_t i, int64_t v, int line) {
     if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
     return vu_nset_u(l, w, i, v);
 }
@@ -3758,6 +3761,17 @@ static inline __attribute__((always_inline)) unsigned vu_npush(vu_nl *l, unsigne
     }
     return VU_NL_OUT(l, vu_npush_slow(&vu_lc_, w, v));
 }
+/* A store at a width not known where it is written, out of line on a copy of the header (VU_NL_OUT):
+   the general way of vu_nsetk_u below, taken only after a list was widened in the loop. Inlining
+   vu_nset_u there instead doubled the C compiler's time on fannkuch (1.4 -> 2.9 s), for nothing. */
+__attribute__((noinline)) VU_ONCE unsigned vu_nset_slow(vu_nl *l, unsigned w, int64_t i, int64_t v);
+#ifndef VU_PART
+__attribute__((noinline)) VU_ONCE unsigned vu_nset_slow(vu_nl *l, unsigned w, int64_t i, int64_t v) {
+    if (!vu_nfits(v, w)) w = vu_nl_widen(l, w, vu_nl_need(v));
+    vu_nput(l->p, w, i, v);
+    return w;
+}
+#endif
 /* In a loop's copy that guesses width k for a list it changes (nl_versions, k a constant there): k's
    way while the list still has width k (one test, which a widening store or push makes fail for the
    rest of the loop), else the general one. */
@@ -3770,7 +3784,7 @@ static inline __attribute__((always_inline)) int64_t vu_ngetk(const vu_nl *l, un
 }
 static inline __attribute__((always_inline)) unsigned vu_nsetk_u(vu_nl *l, unsigned w, unsigned k, int64_t i, int64_t v) {
     if (__builtin_expect(w == k && vu_nfits(v, k), 1)) { vu_nput(l->p, k, i, v); return k; }
-    return vu_nset_u(l, w, i, v);
+    return VU_NL_OUT(l, vu_nset_slow(&vu_lc_, w, i, v));
 }
 static inline __attribute__((always_inline)) unsigned vu_nsetk(vu_nl *l, unsigned w, unsigned k, int64_t i, int64_t v, int line) {
     if (__builtin_expect((uint64_t)i >= (uint64_t)l->len, 0)) VU_OOB(i, l->len, line);
@@ -3836,12 +3850,12 @@ VU_ONCE void vu_npresize(vu_nl *l, unsigned w, uint64_t n) {
     l->cap = c;
 }
 #endif
-static inline unsigned vu_nl_settle(vu_nl *l, unsigned w) {
+static inline __attribute__((always_inline)) unsigned vu_nl_settle(vu_nl *l, unsigned w) {
     return w == 3 && l->len >= VU_NL_MIN ? VU_NL_OUT(l, vu_nl_look(&vu_lc_)) : w;
 }
 /* [v] * n: as narrow as v allows when n is at least VU_NL_MIN (the checks and messages are a list's). */
 static unsigned vu_nrep_(vu_nl *l, int64_t v, int64_t n, int line);
-static inline unsigned vu_nrep(vu_nl *l, int64_t v, int64_t n, int line) { return VU_NL_OUT(l, vu_nrep_(&vu_lc_, v, n, line)); }
+static inline __attribute__((always_inline)) unsigned vu_nrep(vu_nl *l, int64_t v, int64_t n, int line) { return VU_NL_OUT(l, vu_nrep_(&vu_lc_, v, n, line)); }
 static unsigned vu_nrep_(vu_nl *l, int64_t v, int64_t n, int line) {
     l->p = NULL;
     l->len = l->cap = 0;
@@ -3857,7 +3871,7 @@ static unsigned vu_nrep_(vu_nl *l, int64_t v, int64_t n, int line) {
     return w;
 }
 /* xs.pop() and xs.reserve(n): as a list's (the same checks and messages), at the list's width */
-static inline int64_t vu_npop(vu_nl *l, unsigned w, int line) {
+static inline __attribute__((always_inline)) int64_t vu_npop(vu_nl *l, unsigned w, int line) {
     if (__builtin_expect(l->len == 0, 0)) vu_fail(line, "pop() from an empty list");
     return vu_nat(l->p, w, --l->len);
 }
@@ -3870,7 +3884,7 @@ static void vu_nreserve(vu_nl *l, unsigned w, int64_t n, int line) {
     l->p = vu_lgrow(l->p, (size_t)l->cap << b, (size_t)c << b, (size_t)l->len << b);
     l->cap = c;
 }
-static inline void vu_nl_free(vu_nl *l, unsigned w) { vu_lfree(l->p, (size_t)l->cap << VU_NLB(w)); }
+static inline __attribute__((always_inline)) void vu_nl_free(vu_nl *l, unsigned w) { vu_lfree(l->p, (size_t)l->cap << VU_NLB(w)); }
 /* The drop of a narrow list made fresh on each pass of a loop (spare_prep and nl_let in c4_stmt.vu):
    its buffer goes back to the loop's spare, an [Int]'s (data, cap in 8-byte elements), when its bytes
    are a whole number of those and it is kept as a list's would be (vu_spare_put_*: at most
