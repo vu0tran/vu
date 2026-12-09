@@ -14072,7 +14072,7 @@ The vtsc numbers below are with `VU_THREADS=1`.
 | workload | base (2749843b) | new | |
 |---|---|---|---|
 | vtsc (VU_THREADS=1, median of 5) | 5.1752G | 5.1443G | -0.60% |
-| vtsc (hand-patched C, 5 fixed seeds) | 5.3071G | 5.2870G | -0.38% |
+| vtsc (hand-patched C, seeds 2 and 3) | 5.3016G | 5.2851G | -0.31% |
 | vuc_check | 1.4654G | 1.4590G | -0.44% (noise range) |
 | vlint1 | 2.0694G | 2.0684G | -0.05% |
 | vgolint | 9.2285G | 9.2258G | -0.03% |
