@@ -14619,3 +14619,55 @@ Tests: 5060 (grown, shrunk, refilled, copied, moved into a struct, cleared and r
 dense to hashed, list and map values, Byte and Bool keys) and 5061 (300,000 keys, past the pool,
 through the prefetching loop), expectations from a Python model; both clean under try.sh's
 sanitizers; run_quick on map, dense and set_ (154 tests) passes. Attack round 1 found nothing.
+## Round 20D: attacking split builds' line encoding (17D) and one-block map tables (20A) (branch vu-r20d)
+
+An adversarial round. One real bug found and fixed (older than both rounds, in split and one-file
+builds' precompiled headers); nothing found in 17D's line encoding or hot part, or in 20A's tables.
+
+**The bug: a precompiled header from another clang at the same path broke every build.** The parts'
+precompiled header (`parts/<slot>/head-<key>.pch`) and the system headers' one (`vu/pch`) are keyed
+by the options and the text, not the compiler's version. After clang at the same path changed (an
+Xcode update; reproduced with a wrapper switching Apple clang 21 and Homebrew clang), a split rebuild
+that compiled any part failed with "vu: internal error: the C compiler rejected the generated code"
+("PCH file uses a newer PCH format that cannot be read"), and so did a one-file build: its fallback
+looked for "precompiled" or ".pch" in clang's message, and this one names neither. Now a part's job
+that clang refuses the precompiled header for compiles with the header as it is and removes the
+precompiled one (the next build makes it again), and the one-file fallback recognizes any message
+naming a PCH, "precompiled" or an "AST file" (`pch_refused`). Junk in place of a precompiled header
+behaves the same (clang: "input is not a PCH file"): `tests/run_split.sh` now checks that a split
+rebuild and a one-file build work with junk there and that the split one's is made again. Asking the
+compiler its version on every build (a process each time) was the alternative; not taken.
+
+### Attack rounds
+
+1. 17D, edit sequences (`scratchpad/r20d/a/seq1.py`): a two-module program with panics in a
+   module's function, a closure returned by a hot function and called from a cold one, a par loop's
+   body, a generic instance, a division, deep recursion and a missing map key, each run split
+   (VU_SPLIT=always, parts of 40 lines, one cache kept across steps) and whole, plain and `--json`,
+   after each of 17 steps: lines added, a value changed (the output must change: stale objects), a
+   rename, two functions swapped, a hot function deleted, a function made generic and back, a
+   function moved between modules, a struct field added while functions were hot, more than 8
+   functions edited, back to the start. Quick, `--release` and `--debug`: the same output, panic
+   lines, JSON and backtraces every time. Also a function of 5,200 lines with panics at offsets
+   4094-4097 and 5000, `vu test` failure lines after edits, `--profile` lines, a task's panic and a
+   deadlock's line (plain and `--json`). Found the precompiled header bug above while changing the
+   C compiler between builds (the "build flags" attack).
+2. 17D, random edit sequences (`rnd.py`, 5 seeds of 12-15 steps: 14 functions of five kinds,
+   closures, par loops, generics, map lookups, in two modules; random pads, values, moves between
+   modules, swaps, renames, kind changes, 10 at once; random part sizes 20-300 lines; three random
+   panics per step), quick, `--release` and `--debug`; two compilers (17D's and this one) alternating
+   on one cache across 7 edits; 6 concurrent builds of the same program in one cache, quick and
+   optimized, after each of 4 edits. Nothing found.
+3. 20A: `{Int: Odd}` (24-byte struct of Byte, Int, Byte), `{Int: Tiny}` (one Byte), `{Int: Big}`
+   (Str, list, map, Float, struct), `{Int: Float}`, `{Int: {Int: Int}}`, `{Byte: Odd}`,
+   `{Bool: Big}`, grown, shrunk, cleared and replaced 6,000 times; dense to hashed and back with
+   struct and list values over 40 sizes; `Set[Int]` and `Set[Byte]` (50,000 operations); maps made
+   in par loop bodies and in tasks, sent over a channel and grown and freed on the main thread
+   (TSan: `CC=clang vu build --tsan`, the binary has the TSan runtime, 3 runs clean). Every one the
+   same as a Python model, clean under ASan/UBSan/LSan (try.sh), no C warnings. Nothing found.
+
+Tests 5120 (odd-sized and nested values, Byte and Bool keys) and 5121 (par loops and tasks),
+expectations from Python models. `run_quick.sh split 485 5060 5061 pch 5120 5121`: all pass.
+`tests/run_split.sh`: 27 passed, 0 failed (1,348 programs the same split and whole; its "no static
+state" check, which failed in 17D's run, passes now). build.sh reaches its fixed point. The gate
+wasn't run.

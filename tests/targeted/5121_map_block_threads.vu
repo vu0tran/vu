@@ -1,0 +1,52 @@
+# attack: one-block Int-key map tables made and freed in par loop bodies, maps of maps there, and maps made in tasks sent over a channel and grown and freed on the main thread (Python model)
+# expect: output 1957855594303952846 4801641444201676090
+type Odd:
+  a: Byte
+  b: Int
+  c: Byte
+
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn make(seed: Int, n: Int) -> {Int: Odd}:
+  var m: {Int: Odd} = {}
+  for i in 0..n:
+    let k = (i * 7919 + seed * 31) % 100003
+    m[k] = Odd(a: byte(i % 256), b: i + seed, c: byte(seed % 256))
+    if i % 3 == 0: m.remove((i / 2 * 7919 + seed * 31) % 100003)
+  return m
+
+fn dig(m: {Int: Odd}) -> Int:
+  var h = m.len
+  for k, v in m: h = mix(mix(mix(mix(h, k), int(v.a)), v.b), int(v.c))
+  return h
+
+fn worker(id: Int, own ch: Chan[{Int: Odd}]):
+  for r in 0..5:
+    ch.send(make(id * 10 + r, 50 + id * 40 + r * 13))
+
+fn main() throws:
+  var res: [Int] = []
+  for i in 0..64: res.push(0)
+  par for i in 0..64:
+    var m = make(i, i * 9)
+    var mm: {Int: {Int: Int}} = {}
+    for k, v in m:
+      if not (k % 5 in mm): mm[k % 5] = {}
+      mm[k % 5][k] = v.b
+    var t = dig(m)
+    for a, b in mm:
+      for c, d in b: t = mix(mix(t, c), d)
+    res[i] = t
+  var h = 0
+  for x in res: h = mix(h, x)
+  let ch: Chan[{Int: Odd}] = chan(2)
+  for id in 0..4:
+    spawn worker(id, ch)
+  var tot = 0
+  for j in 0..20:
+    var m = ch.recv()?
+    tot = tot +% dig(m)
+    m[999999] = Odd(a: byte(1), b: 2, c: byte(3))
+    tot = tot +% m.len
+  print("{h} {tot}")

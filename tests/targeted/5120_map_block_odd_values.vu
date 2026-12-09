@@ -1,0 +1,85 @@
+# attack: one-block Int-key map tables with odd-sized, one-byte, nested-map and owned struct values, Float values, Byte and Bool keys, maps of maps; grown, shrunk, cleared and replaced (Python model)
+# expect: output 13 -1248639776683645317 1658 8491699740018662351 1658 336887184527309875 551 -6457298677326386334 2 5777699296477559887 256 -1770739479252733164 2 1000014000057000077
+type Odd:
+  a: Byte
+  b: Int
+  c: Byte
+
+type Tiny:
+  a: Byte
+
+type Big:
+  s: Str
+  xs: [Int]
+  m: {Int: Int}
+  f: Float
+  t: Tiny
+
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn next(s: Int) -> Int:
+  return s *% 6364136223846793005 +% 1442695040888963407
+
+fn main():
+  var out = ""
+  var s = 11
+  var mo: {Int: Odd} = {}
+  var mt: {Int: Tiny} = {}
+  var mb: {Int: Big} = {}
+  var mf: {Int: Float} = {}
+  var mm: {Int: {Int: Int}} = {}
+  var bym: {Byte: Odd} = {}
+  var bl: {Bool: Big} = {}
+  for i in 0..6000:
+    s = next(s)
+    let r = (s >>> 33) % 1000
+    let k = ((s >>> 20) % 3000) * 31 - 4000
+    if r < 600:
+      mo[k] = Odd(a: byte((k + 4000) % 200 + 20), b: k * 3, c: byte(i % 250))
+      mt[k] = Tiny(a: byte(i % 256))
+      mf[k] = float(k) / 4.0
+      if (k + 4000) % 3 == 0:
+        mb[k] = Big(s: "s{k}", xs: [k, i], m: {k: i, i: k}, f: float(i), t: Tiny(a: byte((k + 4000) % 7 + 1)))
+      if (k + 4000) % 5 == 0:
+        if not ((k + 4000) % 40 in mm): mm[(k + 4000) % 40] = {}
+        mm[(k + 4000) % 40][k] = i
+      bym[byte(i % 256)] = Odd(a: byte(i % 3), b: i, c: byte(i % 5))
+      bl[i % 2 == 0] = Big(s: "b{i}", xs: [i], m: {i: i}, f: 0.5, t: Tiny(a: byte(1)))
+    elif r < 900:
+      mo.remove(k)
+      mt.remove(k)
+      mf.remove(k)
+      mb.remove(k)
+      if (k + 4000) % 40 in mm: mm[(k + 4000) % 40].remove(k)
+    else:
+      if i % 7 == 0:
+        mo = {}
+        mm = {}
+  var h = 0
+  for k, v in mo: h = mix(mix(mix(mix(h, k), int(v.a)), v.b), int(v.c))
+  out += "{mo.len} {h} "
+  h = 0
+  for k, v in mt: h = mix(mix(h, k), int(v.a))
+  out += "{mt.len} {h} "
+  h = 0
+  for k, v in mf: h = mix(mix(h, k), int(v * 8.0))
+  out += "{mf.len} {h} "
+  h = 0
+  for k, v in mb:
+    h = mix(mix(mix(h, k), v.s.len), int(v.t.a))
+    for x in v.xs: h = mix(h, x)
+    for a, b in v.m: h = mix(mix(h, a), b)
+  out += "{mb.len} {h} "
+  h = 0
+  for k, v in mm:
+    h = mix(h, k)
+    for a, b in v: h = mix(mix(h, a), b)
+  out += "{mm.len} {h} "
+  h = 0
+  for k, v in bym: h = mix(mix(mix(mix(h, int(k)), int(v.a)), v.b), int(v.c))
+  out += "{bym.len} {h} "
+  h = 0
+  for k, v in bl: h = mix(mix(h, 1 if k else 0), v.s.len)
+  out += "{bl.len} {h}"
+  print(out)
