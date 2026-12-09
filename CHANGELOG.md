@@ -14591,3 +14591,31 @@ flatter still (106 CPU s, largest part 4.0 s, largest function 3,243 lines of a 
 So no lever on cold code pays: the compile time is spread over warm user functions. Round 12C's
 measurements (`-O2` parts, fewer copies, no loop versioning) remain the known trade-offs, each
 costing vgolint 0.5-3%.
+## Round 20A: an Int-key map's control bytes and buckets in one block (branch vu-r20a)
+
+A fast round on Round 19C's finding that a third of vgolint's Int-key lookup samples wait on the
+map. The map header is held by value (in a struct or a local), 144 bytes; a hashed lookup reads
+dmode and sip (bytes 136-137), nidx, ctrl and ents (bytes 0-63), then the control bytes, then the
+bucket: the control bytes (n + 8) and the buckets were two blocks of the pool, in different size
+classes, so a small table's probe touched two unrelated lines after the header.
+
+- **One block** (rt/map_io.c, map_ic.c: `vu_mtalloc`): the control bytes first, the buckets right
+  after them (aligned to the entry), allocated and freed together (`vu_mtbytes`). Every hashed
+  table is made in `vu_mrehash` and `vu_mundense` and freed in the four places that freed both;
+  dense layouts are unchanged. One allocation and one free fewer a rehash.
+- **Header order** (c5_build.vu): the fields a lookup reads (dmode, sip, nidx, ctrl, ents, and the
+  dense layouts' dbase, bits, dval, dstep) are the first 64 bytes; the rest after. Same size.
+
+Measured (bench/run.py, instructions, base df7edd0a, 5 alternated runs, the same md5): vgolint
+9.2359 G to 9.2063 G (-0.32%, ranges apart), vtsc 5.4996 G to 5.4788 G (-0.38%, ranges apart),
+vgolint -j 10 -0.20%, vuc_check +0.02%; 3 runs: vlint1 -0.11%, vjq +0.02%, bt +0.03%, json
++0.07% (noise). The header reorder alone was -0.06% to -0.28% on vgolint (within noise). Cycles
+(`cycles elapsed`, noisy with another agent on the machine, about ±1.5%): vgolint -0.37% and
+-0.82% (medians of 7 and 9), vtsc -1.67% (7); vuc_check +2.0% in two runs of 7 and 9 but +0.45%
+in 21, with overlapping ranges: no clear change. Peak memory: vgolint 407-413 MB before, 414-416
+MB after; vuc check 180 MB to 177 MB; tests/run_memory.sh passes.
+
+Tests: 5060 (grown, shrunk, refilled, copied, moved into a struct, cleared and rebuilt 2000 times,
+dense to hashed, list and map values, Byte and Bool keys) and 5061 (300,000 keys, past the pool,
+through the prefetching loop), expectations from a Python model; both clean under try.sh's
+sanitizers; run_quick on map, dense and set_ (154 tests) passes. Attack round 1 found nothing.

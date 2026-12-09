@@ -1,0 +1,120 @@
+# attack: Int-key maps with control bytes and buckets in one block: grown through every table size, shrunk, refilled, copied, moved into a struct, cleared and rebuilt 2000 times, dense to hashed, list and map values, Byte and Bool keys
+# expect: output 5135311038884389891 895 3966 -788374655192869160 -6806960428291223440 -6806960428291223440 -8418900216428115971 4268 -3590158692295851443 0 0 1000011000028 8324368710463002848 1918438091522071376 -2167511801196527400 17 16 -6464499759104952225 2000013000024
+type Box:
+  name: Str
+  m: {Int: Str}
+
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn next(s: Int) -> Int:
+  return s *% 6364136223846793005 +% 1442695040888963407
+
+fn dig(m: {Int: Str}) -> Int:
+  var h = m.len
+  for k, v in m:
+    h = mix(mix(h, k), v.len)
+  return h
+
+fn digf(m: {Int: Float}) -> Int:
+  var h = m.len
+  for k, v in m:
+    h = mix(mix(h, k), int(v * 4.0))
+  return h
+
+fn digl(m: {Int: [Int]}) -> Int:
+  var h = m.len
+  for k, v in m:
+    h = mix(h, k)
+    for x in v: h = mix(h, x)
+  return h
+
+fn build(n: Int, seed0: Int) -> {Int: Str}:
+  var m: {Int: Str} = {}
+  var s = seed0
+  for i in 0..n:
+    s = next(s)
+    let k = ((s >>> 33) % 100000) * 7919 - 300000
+    m[k] = "v{i % 13}"
+  return m
+
+fn main():
+  var out = ""
+  # grow through every table size, sparse keys (hashed), owned values
+  var m = build(5000, 1)
+  out += "{dig(m)} "
+  # shrink: remove most keys, then put some back (they go to the end)
+  var s = 7
+  var removed = 0
+  for i in 0..20000:
+    s = next(s)
+    let k = ((s >>> 33) % 100000) * 7919 - 300000
+    if m.remove(k): removed += 1
+  out += "{removed} {m.len} {dig(m)} "
+  for i in 0..300:
+    m[i * 1000003] = "x{i}"
+  out += "{dig(m)} "
+  # copy, change the copy, the original is the same
+  var c = copy(m)
+  for k in m:
+    c[k] = "changed"
+  c[42] = "new"
+  out += "{dig(m)} {dig(c)} "
+  # move into a struct and out
+  var b = Box(name: "b", m: c)
+  b.m[43] = "n2"
+  let moved = b.m.len
+  out += "{moved} "
+  # clear and refill, many times (small tables freed and made again)
+  var h = 0
+  for r in 0..2000:
+    var t: {Int: Str} = {}
+    for j in 0..(r % 40):
+      t[(j * 2654435761 +% r) % 1000003] = "t"
+    if r % 3 == 0: t.remove((r % 1000003))
+    h = mix(h, dig(t))
+  out += "{h} "
+  m = {}
+  out += "{m.len} {dig(m)} "
+  m[5] = "five"
+  out += "{dig(m)} "
+  # dense keys, then a far key: dense to hashed
+  var d: {Int: Float} = {}
+  for i in 0..100: d[i] = float(i) * 0.5
+  d[1000000000] = 2.25
+  for i in 0..50: d.remove(i * 2)
+  out += "{digf(d)} "
+  # list values, maps of maps
+  var l: {Int: [Int]} = {}
+  for i in 0..500:
+    let k = (i *% 40503) % 65521
+    if not (k in l): l[k] = []
+    l[k].push(i)
+  out += "{digl(l)} "
+  var mm: {Int: {Int: Int}} = {}
+  for i in 0..200:
+    let k = i % 17 * 99991
+    if not (k in mm): mm[k] = {}
+    mm[k][i * 7777] = i
+  var hm = 0
+  for k, v in mm:
+    hm = mix(hm, k)
+    for k2, v2 in v: hm = mix(mix(hm, k2), v2)
+  var mc = copy(mm)
+  mc.remove(0)
+  out += "{hm} {mm.len} {mc.len} "
+  # Byte and Bool keys
+  var bm: {Byte: Int} = {}
+  for i in 0..1000: bm[byte((i * 37) % 251)] = i
+  bm.remove(byte(3))
+  var hb = 0
+  for k, v in bm: hb = mix(mix(hb, int(k)), v)
+  var tf: {Bool: Int} = {}
+  tf[true] = 1
+  tf[false] = 2
+  tf.remove(true)
+  tf[true] = 3
+  var ht = 0
+  for k, v in tf: ht = mix(mix(ht, 1 if k else 0), v)
+  out += "{hb} {ht}"
+  print(out)
