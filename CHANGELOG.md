@@ -15136,3 +15136,45 @@ only an end of the program (a panic or exit) can skip that wait. The same for an
 failure, and in parallel recursion for a probe that passes. A rerun on a worker has the worker's
 stack: a recursion that overflows it there but not on the main thread panics where the loop in order
 wouldn't (as 20G's reruns).
+
+## Round 22E: vlint's module record cache written without a rename when a package has no file (branch vu-r22e)
+
+A profile of the bench's vlint1 (`vlint --threads=1 vtests probes`, the bench's cache folder empty
+on every run; 12 Time Profiler runs, 2,300 samples) put half the samples in the kernel: opening
+2,611 files, listing 1,202 folders, and `lmod.save_cache` (5.3% of the samples) writing 69 package
+files of module records. On this machine those calls are dear in instructions retired (which counts
+the kernel's): measured with C loops, open+close of a file 118 K instructions, a folder listed
+(opendir, readdir, closedir) 223 K, a stat 12 K, a file created 560 K, a 2 KB write 160 K, a rename
+680 K. The opens and listings are each made once (every linted file is read once, `take_text`), and
+the user-space rest is flat (the scanner's `next` about 7% of samples, its table reads already
+without checks in the machine code), so the one call that could go was the rename: `save_cache`
+wrote each package's file to a temporary name and renamed it, 1.4 M instructions a file.
+
+Now a package whose file the run didn't find (`load_pkgc` read no lines) is written in place with
+`O_CREAT|O_EXCL` (`lcache.write_new`, glue `vl_write_new` in lcache_glue.c; a failed write removes
+the file). If the file exists by then (another vlint wrote it) the old way is taken: a temporary
+file and a rename. A reader of a part-written file (a concurrent vlint, or one after a crash) sees
+whole lines and misses on the cut one: `load_pkgc` skips a line without a tab, and a cut stat or
+JSON never matches or parses, so the file is re-parsed, and the next save rewrites the package's
+file whole.
+
+**Numbers** (bench/run.py, instructions retired, median of 5 for vlint1 and 3 for the others; md5
+of the output the same):
+
+| workload | base-r21 | 22E | change |
+|---|---|---|---|
+| vlint1 (6e01feca) | 2.0809 G | 2.0277 G | -2.56% |
+| vlint, all threads | 2.1642 G | 2.1093 G | -2.54% |
+| vlint --type-aware, 1 thread | 4.3670 G | 4.3613 G | -0.13% (noise) |
+
+Only vlint changed (the compiler and runtime didn't), so the other programs weren't rebuilt. A run
+with the cache already written writes nothing, before and after: the gain is a first run's (or one
+after vlint is rebuilt, whose cache folder is new).
+
+**Checks.** The cache files written are byte for byte the base's (diff of the modrec folders), and a
+second run on them prints the same. A package file cut in the middle of a line and another left
+empty: the output is the same and both files are rewritten as before (the empty one through the
+rename). Five rounds of two vlint processes (one thread and all threads) on one empty cache folder at
+once, then a third run: the same output from all three, 69 files the same as a lone run's, no
+temporary files left. run_quick (fs_, ffi): 10 passed. Not measured on Linux, where a rename is
+cheap; the write saved there is one rename a package.

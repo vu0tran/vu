@@ -609,6 +609,31 @@ vu_str vl_read_text(const vu_str *path, int64_t *ok, int64_t n) {
   return s;
 }
 
+// data written to a new file at path (O_EXCL): 1 written whole; 0 when path exists already or the
+// write failed (a part-written file is removed). The module record cache writes a package's file
+// this way when it had none: a rename costs about as much as the create and the write together
+// on macOS (about 0.7 M instructions each, measured), and a reader of a part-written file sees
+// whole lines and misses (lmod.load_pkgc: a cut last line never parses or matches).
+#include <fcntl.h>
+int64_t vl_write_new(const vu_str *path, const vu_str *data) {
+  char *p = vu_cstr(path);
+  if (!p) return 0;
+  int fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+  if (fd < 0) { free(p); return 0; }
+  const uint8_t *d = (const uint8_t *)data->data;
+  int64_t n = data->len, off = 0;
+  while (off < n) {
+    ssize_t k = write(fd, d + off, (size_t)(n - off));
+    if (k < 0) { if (errno == EINTR) continue; break; }
+    off += k;
+  }
+  int ok = off == n;
+  if (close(fd) != 0) ok = 0;
+  if (!ok) unlink(p);
+  free(p);
+  return ok;
+}
+
 // ---- folders' listings, shared by the module graph's workers (vl_lkind, vl_llink)
 // A stat costs about as much as listing a small folder, and resolving a request looks at up to 17
 // paths of one folder, most of them not there. A folder asked about VL_LIST_AFTER times is listed,

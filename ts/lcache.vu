@@ -41,6 +41,7 @@ extern "lcache_glue.c":
   fn vl_sis_link(ffi: Ffi, path: Str) -> Bool
   fn vl_srealpath(ffi: Ffi, path: Str) -> Str
   fn vl_read_text(ffi: Ffi, path: Str, var ok: [Int]) -> Str
+  fn vl_write_new(ffi: Ffi, path: Str, data: Str) -> Int
   fn vl_lkind(ffi: Ffi, path: Str) -> Int
   fn vl_wkind(ffi: Ffi, path: Str) -> Int
   fn vl_llink(ffi: Ffi, path: Str) -> Int
@@ -398,6 +399,11 @@ fn stat_kind(ffi: Ffi, path: Str) -> Int:
   return vl_skind(ffi, path)
 
 # A file's text, read through ffi (for code with no Fs); "\0" when it can't be read.
+# data written to a new file at path: false when path exists already, or the write failed (nothing
+# left behind)
+fn write_new(ffi: Ffi, path: Str, data: Str) -> Bool:
+  return vl_write_new(ffi, path, data) == 1
+
 fn read_text(ffi: Ffi, path: Str) -> Str:
   var ok = [0]
   let s = vl_read_text(ffi, path, &ok)

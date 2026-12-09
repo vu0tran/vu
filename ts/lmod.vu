@@ -553,8 +553,12 @@ fn save_cache(fs: Fs, ffi: Ffi, cdir: Str, pcm: Memo[Str, PkgC], fresh: {Str: [S
     for k, x in lines: out.push(k + "\t" + x)
     out.sort()
     let f = cache_file(cdir, root)
+    let text = "\n".join(out) + "\n"
+    # (a package with no file yet: written in place, without the rename; a concurrent reader of
+    # the part-written file sees whole lines and misses)
+    if v.value.lines.len == 0 and lcache.write_new(ffi, f, text): continue
     let tmp = f + ".tmp{lcache.now_ns(ffi)}"
-    fs.write(tmp, "\n".join(out) + "\n") else continue
+    fs.write(tmp, text) else continue
     fs.rename(tmp, f) else 0
 
 # What each request of a record resolves to (its real path, "" none), into rq_path
