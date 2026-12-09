@@ -14874,8 +14874,10 @@ exact for sums, a sum's chunk starts from `parred__s0` (0, or in that run the su
 own before chunk 0, the chunk before's after it), so an overflow comes at the pass and line where the
 loop in order overflows (5203, 5207: the running sum overflows before the failing pass, though no
 chunk's own sum does), and a chunk's absolute sum no longer panics (`vu_red_aadd` saturates, and the
-sums then don't fit, so the loop runs as written, as before when it overflowed). What doesn't stop the
-program there leaves the result to the loop as written, as before: a search's hit before the failing
+sums then don't fit, so the loop runs as written, as before when it overflowed). They also run when every
+thread left the chunks before the grace, and when the chunks ran in order on the caller, so the loop as
+written, which may make its calls on the pool as a pipeline, never starts a later pass first. What
+doesn't stop the program there leaves the result to the loop as written, as before: a search's hit before the failing
 chunk (`vu_find_hit` notes it), an `eprint` (it jumps back, so its line is written once, by the loop as
 written), or no failure at all (a chunk's own sum overflowing where the loop's doesn't: 5204).
 
@@ -14917,6 +14919,20 @@ Attack rounds:
   a list that returns from its function; both hang on the old runtime): found nothing. TSan (2, 4, 10
   threads, 3 runs each of 5200, 5204, 5205, 5206, 1711, 5181): no reports. run_quick on par, panic,
   sum, search, fj, autopar, find, red_, count, _max, _min, 520, tree, rec: 439 passed.
+- Round 3 (Linux CI, a diagnostic branch: 5200-5208, 1182, 1711, 5180, 5181, release, ASan and TSan
+  builds, 4 programs at a time on the runner's 4 cores, gdb stacks of a run still going at 60 s): 5200,
+  5202 and 5207 hung about 1 run in 20 on x86-64 and ARM64, release builds too. The stacks: the loop
+  as written was running as a pipeline (the sum's calls on the pool), a worker in pass 180000. On a
+  crowded runner every thread had left the sum's chunks before the grace, none having started the
+  chunk of pass 180000, so no rerun in order ran; the loop as written then made its calls on the pool,
+  and a worker took that pass. Now, after a failure, the chunks up to the failing one always run again
+  in order before the loop as written (on the caller, once every thread has left), and also when the
+  sum ran in order on the caller (its chunks then run one at a time, so the failing one is known:
+  `vu_rt_job.fc`). 5209 (a pass that panics at once) checks that path; it didn't hang on the old
+  runtime here either (the pipeline's threads didn't reach the later pass before the failure). TSan
+  on Linux also reports a race in `vu_oflush` between two threads panicking at once in 1711 and 5181
+  (7 of 12 runs); the runtime before this round reports it as often (7 of 12 each), so it is not this
+  round's (`vu_oflush`, called from `vu_fail` on both threads). Not fixed here.
 
 Not fixed (documented in SPEC.md): a pipeline's calls (`vu_par_run_pipe`) and an element loop that
 reads what it writes (`vu_par_run_try_ck`) still wait for every chunk after a failure: the loop as

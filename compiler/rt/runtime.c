@@ -4685,7 +4685,7 @@ VU_ONCE void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void
 /* (cc: the chunk the caller is running, 0 for none; rr: who runs the failing chunk again, in order:
    0 no one yet, 1 a worker is (vu_ap_rerun), 2 it passed there, 3 the caller; rt: the chunks are a
    search's, sum's or pipeline's, each catching its own panic, vu_rt_one, whose job rt is) */
-typedef struct { vu_par_fn fn; void *ctx; int failed, det; } vu_rt_job;
+typedef struct { vu_par_fn fn; void *ctx; int failed, det; uint64_t fc; } vu_rt_job;   /* (fc: the failing chunk, when the chunks ran one at a time) */
 typedef struct { vu_par_fn fn; void *ctx; uint64_t cnt, fail; uint8_t *st; int64_t parked; pthread_t caller; uint64_t cc; int rr; vu_rt_job *rt; } vu_ap_job;
 VU_G __thread vu_ap_job *vu_ap_cur;   /* a worker's chunk of a parallel unordered loop, for vu_ap_park */
 VU_G __thread uint64_t vu_ap_c;
@@ -4915,8 +4915,11 @@ VU_ONCE int vu_par_run_auto_t(vu_par_fn fn, void *ctx, uint64_t cnt, void *top, 
        when each catches its own, vu_rt_one, and the loop as written then runs on the caller's thread) */
     lib = vu_lib_on() && fn != vu_rt_one;
 #endif
+    /* (a try's chunks in order: one at a time, so a failing one is known, for vu_par_run_try's det) */
+    bool one = fn == vu_rt_one && ((vu_rt_job *)ctx)->det;
     if (n == 1 || cnt < 2 || vu_par_inside || lib || vu_par_crowded() || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) {
-        fn(ctx, 0, cnt);
+        if (one) for (uint64_t c = 0; c < cnt && !__atomic_load_n(&((vu_rt_job *)ctx)->failed, __ATOMIC_ACQUIRE); c++) fn(ctx, c, c + 1);
+        else fn(ctx, 0, cnt);
         return 0;
     }
     uint64_t t0 = vu_ap_now();
@@ -4924,7 +4927,8 @@ VU_ONCE int vu_par_run_auto_t(vu_par_fn fn, void *ctx, uint64_t cnt, void *top, 
     uint64_t dt = vu_ap_now() - t0;
     *dtp = dt;
     if (dt * (cnt - 1) < (uint64_t)VU_AP_WAKE) {
-        fn(ctx, 1, cnt);
+        if (one) for (uint64_t c = 1; c < cnt && !__atomic_load_n(&((vu_rt_job *)ctx)->failed, __ATOMIC_ACQUIRE); c++) fn(ctx, c, c + 1);
+        else fn(ctx, 1, cnt);
         return 1;
     }
     uint8_t *st = (uint8_t *)calloc(cnt, 1);
@@ -4960,6 +4964,14 @@ VU_ONCE int vu_par_run_auto_t(vu_par_fn fn, void *ctx, uint64_t cnt, void *top, 
             vu_ap_wait();
         }
         pthread_mutex_unlock(&vu_par_mu);
+        /* (every thread left before the grace: the chunks up to the failing one run again here all the
+           same, so the loop as written, which may make its calls on the pool (a pipeline), doesn't
+           start a later pass that never ends, which this job's chunks skipped) */
+        uint64_t m;
+        if (!tried && vu_ap_settled(&a, &m)) {
+            int z = 0;
+            if (__atomic_compare_exchange_n(&a.rr, &z, 3, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) vu_rt_det(&a, m);
+        }
         if (__atomic_load_n(&a.parked, __ATOMIC_SEQ_CST)) __atomic_store_n(&vu_par_broken, 1, __ATOMIC_RELAXED);
     }
     else if (__atomic_load_n(&a.fail, __ATOMIC_ACQUIRE) != UINT64_MAX) {
@@ -5035,6 +5047,7 @@ VU_ONCE void vu_rt_one(void *p, uint64_t c0, uint64_t c1) {
         vu_top = top;
 #endif
         __atomic_store_n(&vu_ap_lost, 1, __ATOMIC_RELAXED);
+        j->fc = c0;
         __atomic_store_n(&j->failed, 1, __ATOMIC_RELEASE);
         vu_ps_p()->rt_caught = true;
         return;
@@ -5078,7 +5091,13 @@ VU_ONCE void vu_par_run_try(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
     if (s) __atomic_fetch_add(&s->busy, 1, __ATOMIC_RELAXED);
     int how = vu_par_run_auto_t(vu_rt_one, &j, cnt, top, &dt);
     if (s) __atomic_fetch_sub(&s->busy, 1, __ATOMIC_RELAXED);
-    if (__atomic_load_n(&j.failed, __ATOMIC_ACQUIRE)) vu_red_failed = true;
+    if (__atomic_load_n(&j.failed, __ATOMIC_ACQUIRE)) {
+        /* (in order, here: chunk fc failed. The chunks up to it run again as the loop as written would
+           (vu_rt_det): its panic is the loop's, and the loop as written, which may make its calls on
+           the pool (a pipeline), won't wait behind a later pass that never ends) */
+        if (how < 2) { vu_ap_job a = {0}; a.rt = &j; vu_rt_det(&a, j.fc); }
+        vu_red_failed = true;
+    }
     else if (s && how) vu_rsite_note(s, how == 2, dt, cnt, np);
 }
 #endif
