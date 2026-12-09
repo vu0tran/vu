@@ -15742,3 +15742,42 @@ r22_13_chain_20000, whose clang (Apple clang 21) crashes with an illegal instruc
 with the base compiler too. run_modules: the 12 new cases and every generated case pass; the 44
 tests/modules programs fail here only because macOS ASan has no leak detection (the suite is for the
 gate's Linux).
+
+## Round 22Q: vjq looks for modules with stat before realpath (branch vu-r22q)
+
+A fast round. Profiled the bench's vtsc (`--jobs 1`, VU_THREADS=1, 800 Time Profiler samples) and
+vjq (`-L modules --run-tests jq.test`, 8 runs, 540 samples), base b6c4bdec (Round 22P), ranked by
+self time with system calls. vtsc is as flat as Round 20F found it: `open`+`read` of its 3,000 files
+16% (one open, fstat, read and close a file, already minimal), Int-key map probes about 10% (folded
+into `<deduplicated_symbol>`, misses on the header), the scanner and checker spread under 2% a
+function; no runtime helper or emitted pattern over 1%. In vjq the compile of each test dominates
+(parsing the builtins 41%, resolving them 18%, as jq does per test), the lexer's code already
+vectorized; but 7.2% of the samples were in `getattrlist`, under `realpath` in `mods.find_lib`.
+Counted: 1,427 realpath calls for 447 tests, three per compile: every program looks for `~/.jq`
+(`load_home`), and find_lib resolved each of its three candidates (`X.jq`, `X/jq/main.jq`,
+`X/X.jq`) before stat said it isn't there. macOS's realpath makes a getattrlist call per folder.
+
+Now find_lib stats each candidate as written and resolves only the one found. stat follows links as
+the kernel does when realpath's result is opened, so the verdict (found, ENOENT, another errno) is
+the same; a path realpath can't resolve was stat'ed as written before too. Measured potential (the
+change itself, built by hand first): the same.
+
+**Numbers** (bench/run.py, instructions retired, median of 5; only vjq changed, no compiler or
+runtime change, so the other programs weren't rebuilt):
+
+| workload | base-f22p | 22Q | change |
+|---|---|---|---|
+| vjq (6af58a27) | 0.8126 G | 0.7618 G | -6.25% |
+| vjq_dot (a0d9342f, no module) | 3.1179 G | 3.1187 G | +0.03% (noise, 7 runs; spread 3.10-3.24) |
+
+A program with no imports saves its three `~/.jq` realpaths (a few hundred thousand instructions on
+this Mac), within vjq_dot's noise.
+
+**Checks.** jq/test.sh: jq.test 447/447, man 224/224, onig 40/40, base64 7/7, optional 3/3. The
+module differential test against jq 1.7.1 (tools/mod_test.py): 172/172 before and after. Attack
+round 1 (cases added to tests/mods/cases.txt, 24, with new fixtures): a search folder that is a
+symlink, `lnk/../real` and `deep/x/up/..` through a link, a module that is a link, a dangling link
+as a module and as a search entry, a file as a search folder (ENOTDIR), `~/.jq` as a link to a file
+and as a folder with `main.jq`, HOME a link and a file, `get_search_list` and `modulemeta` through a
+link: 196/196 the same as jq, before and after. A search folder without read permission (mode 000,
+not committed: git keeps no mode 000) also the same. Found nothing.
