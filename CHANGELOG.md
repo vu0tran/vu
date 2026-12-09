@@ -14469,3 +14469,36 @@ wrong code):**
   stack`: 99 passed. One run had 4853_split_line_kinds report index 6 instead of 3: its par loop
   reads out of range in every chunk past index 2, and which chunk reports first depends on timing;
   it passed on the next run, and 6 more runs of each build (before and after) all reported index 3.
+
+## Round 19D: where clang's time goes on cold release builds (branch vu-r19d, no change kept)
+
+The goal was less C-compiler CPU on cold `vu build --release` of the big programs by compiling code
+the compiler knows is cold for size (`__attribute__((cold))`, `minsize`, -O1). Measured with a
+logging `CC` wrapper (each part's C and its user+sys time) and `-ftime-trace` on every part of vtsc
+(scratchpad r19d: `wrap/clang`, `agg.py`, `once.py`); M1 Max shared with another agent.
+
+**Where it goes (vtsc, 70 parts, 131 CPU s; clang is all of it).** Front end 5 s (the precompiled
+header works), optimizer 66 s (42 s in the per-function simplification run by the inliner), code
+generation 46 s. Per function it's flat: the biggest is `tsprog.run_libs` at 2.8 s of optimizer
+time, then `lvtsc.plan_lint` 1.1 s, and nothing else above 0.61 s. By kind: user functions 31.5 s of
+the 42 s, map templates 1.8 s, par loop bodies 1.7 s, the outlined cold blocks (`fn_vu_cold_*`,
+cold_else) 1.7 s, deep copies 1.4 s, JSON decoders 0.6 s, drops 0.2 s. No inlining hotspot: of
+6,850 inlinings in the biggest part, the most frequent callee is `drop_Str` (925). vgolint is
+flatter still (106 CPU s, largest part 4.0 s, largest function 3,243 lines of a template string).
+
+**What was measured.**
+- `cold` on every `fn_vu_cold_*` (40 parts of vtsc): 112.5 → 112.4 CPU s compiling the parts,
+  within noise. Dropped.
+- Functions that run a bounded number of times (every call outside a loop, from main or another
+  such function, not recursive; a rough analysis of the C): 4 functions in vtsc, 0.13 s of
+  optimizer time. vtsc's big drivers don't qualify (`run_libs` calls itself to retry, `run_all` and
+  others are called from loops too). Nothing to gain.
+- The one outlier is `run_libs` (8,309 lines of C in one function, superlinear: its 11,800-line
+  part takes 9.4 s, against about 2.7 s for a typical 7,000-line part, and it is the build's critical
+  path, 12 s of 18 s wall). Marked `cold` by hand its part takes 7.7 s, `minsize` 5.7 s, but the
+  compiler has no sound reason to call it cold, and size alone would also catch hot checker functions
+  (`bind.instantiate1`, 4,525 lines; `rel.rel0`, 2,763). Not taken.
+
+So no lever on cold code pays: the compile time is spread over warm user functions. Round 12C's
+measurements (`-O2` parts, fewer copies, no loop versioning) remain the known trade-offs, each
+costing vgolint 0.5-3%.
