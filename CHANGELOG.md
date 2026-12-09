@@ -14591,3 +14591,45 @@ flatter still (106 CPU s, largest part 4.0 s, largest function 3,243 lines of a 
 So no lever on cold code pays: the compile time is spread over warm user functions. Round 12C's
 measurements (`-O2` parts, fewer copies, no loop versioning) remain the known trade-offs, each
 costing vgolint 0.5-3%.
+
+## Round 20C: a shorter parse chain for expressions (branch vu-r20c)
+
+Round 20B found parsing about a quarter of `vu check`. Measured here (a vuc that parses each module
+twice, minus one that lexes twice): on vlint.vu the lexer is about 0.57 G and the parser about
+0.99 G of 5.6 G; on vtsc.vu 0.38 and 0.56 of 3.17. A Node is 256 bytes, and every function on the
+way down from `parse_expr` returns one by value: a plain operand came back through nine calls
+(`parse_expr`, `parse_or`, `parse_and`, `parse_not`, `parse_cmp`, `parse_binary`, `bin_climb`,
+`parse_unary`, `parse_postfix`), each a frame and a 256-byte copy (two in `parse_postfix`, which
+clang doesn't merge). A Time Profiler run on a vuc parsing vlint ten times showed no single hot spot
+in `parse_postfix` beyond those copies, its prologue and the token loads.
+
+**Changed** (c1_front.vu only, the same trees with the same node ids): the `or` level is in
+`parse_expr` (`parse_or` is gone); `parse_and` calls `parse_cmp` itself when there's no `not`;
+`parse_cmp` calls `parse_postfix` itself when there's no prefix `-` or `&` (`at_unary`), and calls
+`bin_climb` only when a binary operator follows (also in `parse_binary`). A plain operand now comes
+back through four calls.
+
+| `VU_THREADS=1 vu check`, median of 3 | before | after | |
+|---|---|---|---|
+| bench/inputs/vuc_frozen.vu | 1.4625 G | 1.4456 G | -1.2% |
+| ts/vtsc.vu | 3.1789 G | 3.1482 G | -1.0% |
+| ts/vlint.vu | 5.6140 G | 5.5678 G | -0.8% |
+| golint/main.vu | 1.8483 G | 1.8322 G | -0.9% |
+
+build.sh: 69.9 and 60.8 s before, 64.7 and 64.0 s after, alternated on a machine shared with
+another agent: no difference that wall time can show (the compile is mostly clang's). Identical output: `check` output and the emitted C (release and debug) of
+vtsc, vlint, golint/main.vu and vuc.vu, byte for byte; `check` of all 1,873 tests/targeted files,
+the tests/modules programs and the tests/selfhost cases, the same with both compilers. Parse errors
+on the changed paths (chained comparisons, `not` after a value, a missing operand after `-`, `not`,
+`+`, `or`, 5,000 nested `-`, `not`, parentheses) are the same, and 3,990 nested parentheses and
+1,990 nested `not (...)` still check. run_selfhost.sh: 121 of 122 as expected; the one that isn't,
+r22_13_chain_20000, crashes Apple clang 21 with both compilers (the same C), so its output differs
+from the expected (Linux) one by the crash report's temporary paths. run_quick on parse_, slice_,
+unary, chain, deep, nest_, prec, not_in and the new test: 90 passed.
+
+**Attack round.** One round: 5100_parse_levels (prefix operators, `not`, `not in`, every binary
+level, an if expression and indexing with negated operands) and the error and nesting cases above,
+compared with the old compiler. Found nothing.
+
+What's left: the parser is still 256-byte Nodes returned by value; the statement levels
+(`parse_simple`, `parse_if_as`) and `parse_postfix`'s double copy on return were not changed.
