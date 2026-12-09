@@ -15426,3 +15426,46 @@ lists `./x`, loading lists `x` again): about 0.05 G (0.55%) to save. Page reclai
   (87.5% of blank runs in x/tools' Go source are one byte long): vgolint +0.51% (9.0411 to 9.0865 G,
   ranges apart), vlint1 +0.41%. The scalar pass that then takes the one byte, plus the block test
   redone at the next position, costs as much as the block did. Dropped.
+## Round 22I: clang's ConstraintElimination pass on split builds (branch vu-r22i, measured, nothing kept)
+
+Where clang's CPU goes on a cold `vu build --release` (empty cache: `XDG_CACHE_HOME` pointed at a
+scratch folder; cc1 instructions with `-fintegrated-cc1` through a logging `CC` wrapper, summed over
+the parts; `-ftime-trace` on every part; Apple clang 21, M1 Max shared with other agents). vgolint:
+734 G over 76 jobs, the biggest part 32 G, so flat as Round 19D found. Of 110 s in clang, the front
+end is 5 s, the optimizer 63 s (InstCombine 11.5, GVN 5.9, ConstraintElimination 5.8, the inliner's
+own work 4.2), code generation 41 s.
+
+- **Functions emitted but never called:** none. Every extern function in the parts is referenced; 2
+  static ones (25 lines) aren't, and clang never emits those.
+- **The same static function compiled in several parts** (the header's map, list and runtime
+  templates, measured as each one's optimizer and code-generation time beyond its first copy): 13.5 s
+  in all (12%), but nearly all of it is functions clang inlines somewhere. Those it inlined at under
+  10% of their call sites (the candidates for `VU_ONCE`) add up to 4.0 s (3.7%), and 1.6 s of that is
+  the Int-key `mset`s that Round 12C kept inline on purpose (vgolint +0.3% when compiled once); the
+  never-inlined ones, 0.8 s. Under 3% left: not pursued.
+- **ConstraintElimination off** (`-mllvm -enable-constraint-elimination=false`): the one big lever.
+  Cold release builds, cc1 instructions summed (biggest part):
+
+  | program | with the pass | without | |
+  |---|---|---|---|
+  | vgolint | 734.0 G (32.4) | 683.9 G (29.9) | -6.8% |
+  | vtsc | 945.8 G (90.3) | 888.6 G (81.4) | -6.0% |
+  | vknip | 942.6 G (73.1) | 881.1 G (64.5) | -6.5% |
+  | vlint | 1,752.1 G (88.8) | 1,648.5 G (81.1) | -5.9% |
+
+  At run time (bench/run.py, base-r21 against the flag on every split build; same md5s): vuc_check
+  +0.09%, vucb +0.12%, vtsc +0.11%, vlint1 +0.05%, vgolint +0.09%, vjq +0.21%, vjq_dot -0.30%,
+  fannkuch 0.00% (5 runs each), the other examples within 0.1%. But vknip ran +0.52% on one thread
+  (7 alternated runs, medians 932.9 M → 937.8 M; +0.15 to +0.64% in four bench series), and the json
+  example, a one-file build, +0.98% (7 runs on one thread). Bisected by parts (the flag in some
+  parts only): all of vknip's loss is in one part, `report.table`/`report.width` and their parallel
+  chunks: a `while i < s.len` scan that reads `s[i]` and moves `i` by `i += 1` or `i = e` after
+  `if e > 0`. Only ConstraintElimination proves `0 <= i < len` there (and that `n += 1`, `i += 1`
+  can't overflow), so without it those index and overflow checks stay. json's parser is the same
+  shape. Not kept: both are over the 0.2% bar, and the shape is common in Vu's scanners. Raising
+  the pass's cap instead (`-constraint-elimination-max-rows=20`, default 500) saved only 2.6% of
+  vknip's build.
+
+What would let it go: the compiler proving those loops' indexes itself (a `while` counter that
+starts at 0 or more, only grows, and is compared with `len` before each read), which would also help
+gcc builds. Not done here; nothing in the compiler changed.
