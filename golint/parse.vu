@@ -849,6 +849,21 @@ fn composite(var p: Parser, typ_: Int, pos: Int) -> Int:
   let c = ast.node(&p.t, ast.N_COMPOSITE, pos, pos, p.file)
   p.t.a[c] = typ_
   let lb = p.sc.ts
+  # (an imported package's declarations (skip): a literal with its type written gets no elements, as the
+  # type alone gives its value's type; the type checker and the linters never read an imported package's
+  # values. [...]T keeps them: they give its length. Package-level tables (unicode's, x/tools'
+  # internal/stdlib's) were most of the nodes every worker copied: -22% at -j 10 on x/tools)
+  if p.skip and typ_ >= 0 and p.sc.tok == T_LBRACE and not (p.t.k[typ_] == ast.N_ARRAYTYPE and p.t.a[typ_] >= 0 and p.t.k[p.t.a[typ_]] == ast.N_ELLIPSIS):
+    var depth = 0
+    while p.sc.tok != T_EOF:
+      if p.sc.tok == T_LBRACE: depth += 1
+      elif p.sc.tok == T_RBRACE:
+        depth -= 1
+        if depth == 0: break
+      next(&p)
+    p.t.b[c] = lst(&p, [], lb)
+    expect(&p, T_RBRACE)
+    return fin(&p, c)
   expect(&p, T_LBRACE)
   p.lev += 1
   var elts: [Int] = []
