@@ -1,0 +1,23 @@
+# attack: C glue that makes and frees Vu strings (echo) called from tasks on every thread and between par loops: the glue is compiled with the program's flags, so with VU_FTL_X28 it leaves x28 alone and its strings come from each thread's own pool
+# expect: output 8 255120
+extern "../glue/t.c":
+  fn echo(ffi: Ffi, s: Str) -> Str
+  fn str_len(ffi: Ffi, s: Str) -> Int
+
+fn job(ffi: Ffi, own out: Chan[Int], k: Int):
+  var t = 0
+  for i in 0..3000:
+    let e = echo(ffi, "word{i}-{k}")
+    t += str_len(ffi, e + "!")
+  out.send(t)
+
+fn main(ffi: Ffi):
+  var xs = [0] * 1000
+  par for i in 0..xs.len: xs[i] = i % 3
+  let c: Chan[Int] = chan(8)
+  for k in 0..8: spawn job(ffi, c, k)
+  var t = 0
+  for k in 0..8: t += c.recv() else 0
+  var ys = [0] * 1000
+  par for i in 0..ys.len: ys[i] = xs[i] + 1
+  print("8 {t + ys[999] - 1}")

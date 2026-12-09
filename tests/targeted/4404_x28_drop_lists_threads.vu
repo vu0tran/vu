@@ -1,0 +1,51 @@
+# attack: lists of structs holding strings (static text, empty, short and long buffers) and lists, lists of lists and of optional boxes, dropped whole (each element's free finding its thread's pools through x28 with VU_FTL_X28) on main, in tasks and in par loop passes, then rebuilt from the freed buffers: every value as written
+# expect: output 718180528 437609441 587787682 731640016 227954845
+type Tok:
+  k: Str
+  v: Str
+  pos: [Int]
+
+type Box:
+  t: Tok
+  more: [Tok]
+
+fn tok(i: Int) -> Tok:
+  var v = ""
+  if i % 3 == 1: v = "w{i}"
+  if i % 3 == 2:
+    for j in 0..(i % 70): v += "long-"
+    v += "{i}"
+  var pos: [Int] = []
+  for j in 0..(i % 5): pos.push(i + j)
+  return Tok("kw" if i % 2 == 0 else "id{i % 11}", v, pos)
+
+fn score(ts: [Tok]) -> Int:
+  var h = 0
+  for t in ts: h = (h * 31 + t.k.len * 7 + t.v.len + t.pos.len) % 1000000007
+  return h
+
+fn build(n: Int, k: Int) -> Int:
+  var h = 0
+  for r in 0..6:
+    var ts: [Tok] = []
+    for i in 0..n: ts.push(tok(i + k + r))
+    var ll: [[Int]] = []
+    for i in 0..(n / 4): ll.push([i, k, r])
+    var bs: [Box?] = []
+    for i in 0..(n / 8):
+      if i % 3 == 0: bs.push(nil)
+      else: bs.push(Box(tok(i), [tok(i + 1), tok(i + 2)]))
+    h = (h * 31 + score(ts) + ll.len + bs.len) % 1000000007
+  return h
+
+fn job(own out: Chan[Int], k: Int):
+  out.send(build(600, k))
+
+fn main():
+  let c: Chan[Int] = chan(4)
+  for k in 0..4: spawn job(c, k)
+  var got = [0] * 4
+  var sum = 0
+  for k in 0..4: sum = (sum + (c.recv() else 0)) % 1000000007
+  par for i in 0..got.len: got[i] = build(300 + i, i + 10)
+  print("{sum} {got[0]} {got[1]} {got[2]} {got[3]}")

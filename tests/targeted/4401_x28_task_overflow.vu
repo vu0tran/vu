@@ -1,0 +1,26 @@
+# attack: a task's recursion overflows its stack while other tasks allocate strings and a par loop has run: the SIGSEGV handler, entered on a task thread with whatever x28 the fault left, sets the thread's own (VU_FTL_X28) before it reads the task's stack bounds, and reports the overflow
+# expect: panic stack overflow
+fn down(n: Int, s: Str) -> Int:
+  return down(n + 1, s) + s.len
+
+fn churn(own out: Chan[Int], k: Int):
+  var t = 0
+  for i in 0..2000:
+    let w = "x{i}y{k}"
+    t += w.len
+  out.send(t)
+
+fn deep(own out: Chan[Int]):
+  out.send(down(0, "abc"))
+
+fn main():
+  var xs = [0] * 5000
+  par for i in 0..xs.len: xs[i] = i * 3 % 7
+  let c: Chan[Int] = chan(4)
+  for k in 0..4: spawn churn(c, k)
+  var t = 0
+  for k in 0..4: t += c.recv() else 0
+  print("churned {t} {xs[4999]}")
+  spawn deep(c)
+  let v = c.recv() else -1
+  print("never {v}")
