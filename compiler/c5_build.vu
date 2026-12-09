@@ -7617,7 +7617,13 @@ fn sp_job(fs: Fs, i: Int, src: Str, hkey: Str, glue: Str, slot: Str, pdir: Str, 
   let tmp = obj + "." + tag
   let io = "-c " + shq(c) + " -o " + shq(tmp)
   var cmd = cmd0 + io
-  if i > 0 and pch != "": cmd = "if [ -f " + shq(pch) + " ]; then " + cmd0 + "-DVU_PART -include-pch " + shq(pch) + " " + io + "; else " + cmd0 + "-DVU_PART -include " + shq(pdir + "/head.h") + " " + io + "; fi"
+  if i > 0 and pch != "":
+    # (a precompiled header clang won't take, made by another version of it at the same path (an Xcode
+    # update; its key doesn't hold the version): this part takes the header as it is, and the precompiled
+    # one goes, to be made again by the next build: pch_refused)
+    let inc = cmd0 + "-DVU_PART -include " + shq(pdir + "/head.h") + " " + io
+    let er = shq(pdir + "/p{i}.err")
+    cmd = "if [ -f " + shq(pch) + " ]; then " + cmd0 + "-DVU_PART -include-pch " + shq(pch) + " " + io + " 2>" + er + "; r=$?; if [ $r -ne 0 ] && grep -qiE 'pch|precompiled|ast file' " + er + "; then rm -f " + shq(pch) + "; " + inc + "; r=$?; else cat " + er + " >&2; fi; else " + inc + "; r=$?; fi; [ $r -eq 0 ]"
   cmd += " && mv " + shq(tmp) + " " + shq(obj)
   fs.write(pdir + "/job{i}.sh", cmd + "\n") else 0
   return SpJob(obj, src.count("\n"))
@@ -7667,13 +7673,23 @@ fn run_cc(fs: Fs, os: Os, split: Bool, csrc: Str, path: Str, argl: [Str], cfile:
     let rc = os.run(a2) else 127
     let said = fs.read(work + "/pch.err") else ""
     fs.remove(work + "/pch.err") else 0
-    if rc == 0 or (said.find("precompiled", 0) < 0 and said.find(".pch", 0) < 0):
+    if rc == 0 or not pch_refused(said):
       if said != "": eprint(said.rstrip())
       return rc
     # (a precompiled header clang won't take, as after the system's headers or clang itself changed:
     # made again next time; this build goes without)
     fs.remove(pch) else 0
   return os.run(argl) else 127
+
+# Whether the C compiler's errors (said) say it won't take a precompiled header: one made by another
+# version of clang ("PCH file uses a newer PCH format that cannot be read", "... was built from a
+# different branch"), or after the headers it was made from changed. The precompiled headers' keys
+# hold the options and the text, not the compiler's version (asking it costs a process on every
+# build): after clang at the same path changes (an Xcode update), the build goes without them and
+# removes them, and the next one makes them again.
+fn pch_refused(said: Str) -> Bool:
+  let s = said.lower()
+  return s.find("pch", 0) >= 0 or s.find("precompiled", 0) >= 0 or s.find("ast file", 0) >= 0
 
 # The system headers the runtime includes in every program (runtime.c's first lines, then the vector
 # header and sys/time.h), as a precompiled header for one-file builds with clang: parsing them was 0.07
