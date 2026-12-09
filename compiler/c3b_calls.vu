@@ -2177,6 +2177,7 @@ fn text_method(var g: G, e: Node) -> CT:
     err(g, e.line, "s.replace(old, new) takes two Str values")
   let recv = e.kids[0].kids[0]
   let tm = e.kids[0].name
+  if name == "count" and recv.k == "slice" and long_fixed(g, recv.kids[0]) and fixed_text(g, e.kids[1].kids[0]) and fixed_text_of(g, e.kids[1].kids[0]).len == 1: return count_rank(&g, e, recv)
   if tm == "find" or tm == "rfind" or tm == "count" or tm == "is_alpha" or tm == "is_digit" or tm == "is_space" or tm == "is_alnum" or tm == "is_upper" or tm == "is_lower" or tm == "is_decimal" or tm == "char_count" or tm == "is_utf8" or tm == "upper" or tm == "lower" or tm == "hex" or tm == "codes" or tm == "normalize" or tm == "replace": slice_view_ok(&g, recv, e)
   let b = bw_begin(&g, recv, "")
   if b.ty != "Str": err(g, e.line, "." + name + "() is a Str method; this is " + tn(b.ty))
@@ -2284,6 +2285,24 @@ fn long_fixed(g: G, e: Node) -> Bool:
 fn find_ix_code(var g: G, rc: Str, sub: Str, start: Str) -> Str:
   let t = tmp(&g)
   return "({{ static vu_tix " + t + "; vu_str_find_ix(&(" + rc + "), &(" + sub + "), " + start + ", &" + t + "); }})"
+
+# K[a..b].count(c), K fixed text of 1024 bytes or more and c one byte of fixed text: the slice checked
+# as s[a..b] checks it, and the count read from a table of the counts before every 64th byte, built at
+# the call's first run (vu_count_rank), instead of a scan of the slice. (nat.lookup's
+# `NATIVES[0..at].count(" ")`, an entry's place in the table, came after every search.)
+fn count_rank(var g: G, e: Node, recv: Node) -> CT:
+  pure_index(&g, recv.kids[1])
+  pure_index(&g, recv.kids[2])
+  let lo = value(&g, recv.kids[1], "Int")
+  let hi = value(&g, recv.kids[2], "Int")
+  let text = fixed_text_of(g, recv.kids[0])
+  let c = fixed_text_of(g, e.kids[1].kids[0])
+  let k = tmp(&g)
+  let a = tmp(&g)
+  let b = tmp(&g)
+  let s = tmp(&g)
+  let r = tmp(&g)
+  return CT("({{ vu_str " + k + " = vu_str_lit(" + cstr(text) + ", {text.len}); int64_t " + a + " = " + lo.code + ", " + b + " = " + hi.code + "; vu_str " + s + " = vu_str_slice(&" + k + ", " + a + ", " + b + ", {recv.line}); drop_Str(&" + s + "); static vu_rank " + r + "; vu_count_rank(&" + k + ", " + a + ", " + b + ", {int(c[0])}, &" + r + "); }})", "Int")
 
 # fixed_text's text
 fn fixed_text_of(g: G, e: Node) -> Str:

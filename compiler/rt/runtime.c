@@ -3086,6 +3086,41 @@ static int64_t vu_count_byte(const uint8_t *p, int64_t n, uint8_t c) {
     for (; i < n; i++) total += p[i] == c;
     return total;
 }
+/* K[a..b].count(c) where K is fixed text of 1024 bytes or more and c one byte (count_rank in the
+   compiler), after the slice's own check: the counts of c before every 64th byte of K, built at the
+   call's first run and kept (each call has its own), make it two lookups and two counts of under 64
+   bytes, whatever the slice's length. Short slices, and a thread that finds another building the
+   table, count the bytes as before. */
+typedef struct { int st; uint32_t *tab; } vu_rank;   /* st: 0 none, 1 building, 2 ready */
+VU_ONCE void vu_rank_build(vu_rank *r, const uint8_t *p, int64_t n, uint8_t c);
+#ifndef VU_PART
+VU_ONCE void vu_rank_build(vu_rank *r, const uint8_t *p, int64_t n, uint8_t c) {
+    int st = 0;
+    if (n > (int64_t)UINT32_MAX) return;
+    if (!__atomic_compare_exchange_n(&r->st, &st, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    size_t nb = (size_t)(n >> 6) + 1;
+    uint32_t *tab = (uint32_t *)malloc(nb * sizeof *tab);
+    if (!tab) return;   /* (st stays 1: counted as before) */
+    uint32_t t = 0;
+    for (size_t k = 0; k < nb; k++) {
+        tab[k] = t;
+        int64_t from = (int64_t)k << 6, len = n - from < 64 ? n - from : 64;
+        if (len > 0) t += (uint32_t)vu_count_byte(p + from, len, c);
+    }
+    r->tab = tab;
+    __atomic_store_n(&r->st, 2, __ATOMIC_RELEASE);
+}
+#endif
+__attribute__((unused)) static int64_t vu_count_rank(const vu_str *k, int64_t a, int64_t b, uint8_t c, vu_rank *r) {
+    if (b - a <= 128) return vu_count_byte(k->data + a, b - a, c);
+    if (__atomic_load_n(&r->st, __ATOMIC_ACQUIRE) != 2) {
+        vu_rank_build(r, k->data, k->len, c);
+        if (__atomic_load_n(&r->st, __ATOMIC_ACQUIRE) != 2) return vu_count_byte(k->data + a, b - a, c);
+    }
+    int64_t ra = r->tab[a >> 6] + vu_count_byte(k->data + (a & ~(int64_t)63), a & 63, c);
+    int64_t rb = r->tab[b >> 6] + vu_count_byte(k->data + (b & ~(int64_t)63), b & 63, c);
+    return rb - ra;
+}
 /* s.count(sub): how many times sub appears, not overlapping; for "" one more than the characters,
    as in Python. */
 static int64_t vu_str_count(const vu_str *s, const vu_str *sub) {

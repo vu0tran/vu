@@ -1,0 +1,30 @@
+# attack: K[a..b].count(c) on fixed text of 1024 bytes or more (vu_count_rank: counts before every 64th byte, built at the call's first run): empty slices at both ends, slices inside one 64-byte block and across blocks, short ones counted directly, a multibyte text and a two-byte needle (counted as before), from a loop and from tasks
+# expect: output 850560101 850560101
+const T = ":bac:/baa/ :xa:aé:/ : aécba :/ céééxaéa:xx:é::c/cxxb bb/aaééxc //é:b x c x  /x é/éécbbxbé: aaxb c/x:é /bxc baxa/cé:ccé// x x/éxx//xx /cbé/ébx:bc/:::bxccééac::aééé  x cb::éaabc:aééc é éébbx:x:éc éaéé/a/aacx:éc/xab xx/b xaca:xéacb:éab :xb:x/ca//acxxxx cabb éacééa  /a: ab x:b:x/bbc:x:ééx  : :c:éac /b/xc baé/é:b::  acbébc/c:é:céc/a b/ébab babc/c b::é b: :xxax////ba//c/bx:béa   :cacééé:: é xé éaébaaacéé  ba/éx: :b:aé/ /c/bbxéxccbaca:xé/aébx:: /:é/c// / xécx xx:a  caxxééaacb/ é:a:c :/a c:ab a/éxb  c /éx:éaxcb::: :: é/éa:ac/ca /éxxé  é/c/xéba accéé:abéb/ aé: céccéca / a /x:// /acc bb :/cxé/béé aé/ ba éécxbba/caéé é é/cccx///c:x:://ébb  é ax:b /a/aa:éé:é b/bbé ccxb/:x /éb /x/: :b: x b/abcééaxbxaéabc:cxaxbxb:  cac/abbé béaaéx /:écaa:ccc/ cx: bb  : :b: xxxéé acaab:/xxé cacxcbab:b bbac:éx b éca/bcb xaé:x x:écbbx:/://ab ba/béx:a:ééacééab béab:xcacbx xcabxéaé:éc/bé  c bé:// b:cxéxcb :xxc/ac/:axéabx bé/abc/ ccxccb//: bbcxc/é ab xé/éxc:é: bax : cb//xac baxb :éb :b /a:::b/x/é:/ céaxaxxcb/::/a:ébéxc: :::éxbc  éca cbx /:: c/x/céccaxé éé//ba/é abéb :c:/b:/x:aaé /céé ééb//éacécca :x / /b /b/xx xxb/bé xéxab aaxébb: éx/:cccx/bé//é/ b: xxxxbé axca:cxxcb x:cbé:abéx:a b//:ba:bb/bbaéa  :bcb/ :/:éé/x /bc/:/xc:c/bbaca/ a ééacé///:::xé é/b/xé:xéxéb éc/bb ca /: é/x/béxaéb:/:ba/ xxx:/é:éax::bxbéé: ::/ xb   cb aa/a axx : /: :éé//:  xa c  / b:ac :  x:/éc/ éx:/xacaxbxéacxx: :x/cabébcccé:/b cé /bcca cc :ca//éxa:a:::é  ax:/xc:  a/b /a/c:a aaxb/caa  bxbéééécx x //xxbé/   ccéccaaa:: xac:xaccéb:  éaéé// /xx/c:a: :"
+
+fn sums(ab: [Int]) -> Int:
+  var tot = 0
+  var i = 0
+  while i < ab.len:
+    let a = ab[i]
+    let b = ab[i + 1]
+    tot = (tot * 1009 + T[a..b].count(" ") * 3 + T[a..b].count("x") + T[a..b].count("é")) % 1000000007
+    i += 2
+  return tot
+
+fn job(own out: Chan[Int], own ab: [Int]):
+  out.send(sums(ab))
+
+fn main():
+  let ab = [0, 1703, 0, 0, 1703, 1703, 0, 1, 63, 64, 64, 128, 1, 1499, 100, 229, 127, 300, 0, 1702, 5, 133, 640, 641, 940, 988, 1503, 1536, 389, 508, 753, 824, 391, 675, 558, 1682, 163, 1020, 522, 1255, 28, 342, 344, 741, 1357, 1483, 1205, 1694, 1027, 1404, 1052, 1409, 498, 924, 1410, 1471, 1383, 1418, 1261, 1354, 137, 1036, 1063, 1644, 1377, 1504, 300, 1046, 1345, 1428, 116, 659, 694, 700, 837, 1470, 673, 1412, 1324, 1604, 1681, 1688, 975, 1492, 79, 251, 858, 1584, 809, 1061, 1314, 1417, 388, 1429, 321, 965, 172, 1525, 1487, 1523, 1298, 1643, 929, 1101, 764, 1394, 210, 955, 1277, 1379, 769, 771, 703, 1632, 1278, 1443, 1232, 1253, 336, 646, 1012, 1072, 72, 1469, 1141, 1390, 535, 568, 759, 900, 472, 1512, 736, 887, 412, 755, 1026, 1103, 758, 1013, 939, 1145, 690, 1185]
+  let c: Chan[Int] = chan(4)
+  for k in 0..4:
+    var cp: [Int] = []
+    for x in ab: cp.push(x)
+    spawn job(c, cp)
+  var same = 0
+  for k in 0..4:
+    if (c.recv() else -1) == sums(ab): same += 1
+  let t = sums(ab)
+  if same == 4: print("{t} {t}")
+  else: print("tasks disagree")
