@@ -1,0 +1,58 @@
+# attack: fresh fused entries opened inside blocks whose enclosing statement turned the pair off: a while whose condition changes the index through & and grows the inner map, if conditions doing the same; a nested fn and a lambda inside a fused block
+# expect: output 2127 1 201 74
+fn adv(var n: Int) -> Bool:
+  n = (n + 1) % 3
+  return true
+
+fn grow(var m: {Int: {Int: Int}}, x: Int) -> Bool:
+  if x in m:
+    for z in 0..200: m[x][z + 1000] = z
+  return true
+
+fn main1() -> Str:
+  var m: {Int: {Int: Int}} = {0: {5: 1}, 1: {5: 10}, 2: {5: 100}}
+  var n = 0
+  let k = 5
+  var acc = 0
+  var w = 0
+  while w < 9 and k in m[n] and adv(&n) and k in m[n]:
+    w += 1
+    acc += m[n][k]
+    m[n][k] += 1
+    if grow(&m, n) and k in m[n]:
+      acc += m[n][k] * 3
+      m[n][k] += 1
+    acc += m[n][k]
+  if k in m[n]:
+    acc += m[n][k]
+    if adv(&n):
+      acc += m[n][k] * 7
+      if grow(&m, n):
+        acc += m[n][k] * 11
+      acc += m[n][k]
+    acc += m[n][k]
+  return "{acc} {n} {m[0].len}"
+
+fn main2() -> Str:
+  var m: {Int: {Int: Int}} = {1: {2: 3}, 2: {2: 5}}
+  var n = 1
+  let k = 2
+  var acc = 0
+  if n in m and k in m[n]:
+    acc += m[n][k]
+    fn helper(x: Int) -> Int:
+      var mm: {Int: {Int: Int}} = {x: {x: x}}
+      if x in mm and x in mm[x]:
+        return mm[x][x] + mm[x][x]
+      return 0
+    acc += m[n][k] + helper(4)
+    for z in 100..300: m[n][z] = z
+    acc += m[n][k]
+    n = 2
+    acc += m[n][k] * 10
+    let f = fn(y: Int) -> Int => y + 1
+    acc += m[n][k] + f(1)
+  return "{acc}"
+
+fn main():
+  print(main1() + " " + main2())

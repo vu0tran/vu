@@ -1,0 +1,83 @@
+# attack: an elif's condition changes a fused pair (the key through &, the index of a nested map through &, the inner map grown or replaced by a var call, an elif binding an optional, an elif with ?, a Str key): the elif is made in place by if_chain, so its condition must count for the if statement
+# expect: output 11 1 12 12 24 1011 201 1011 77 78 17 12 77 77 22
+fn setk(var x: Int, v: Int) -> Bool:
+  x = v
+  return true
+
+fn sets(var x: Str, v: Str) -> Bool:
+  x = v
+  return true
+
+fn grow(var m: {Int: {Int: Int}}, x: Int) -> Bool:
+  for z in 0..200: m[x][z + 100] = z
+  m[x][1] += 1000
+  return true
+
+fn drop(var m: {Int: {Int: Int}}, x: Int) -> Int:
+  m[x] = {1: 77}
+  return 0
+
+fn opt_n(var x: Int) -> Int?:
+  x = 2
+  return 5
+
+fn parse(var x: Int) -> Int throws:
+  x = 3
+  if x < 0: fail "neg"
+  return 1
+
+fn run() -> Str throws:
+  var out: [Str] = []
+  var m: {Int: {Int: Int}} = {0: {1: 10}, 1: {1: 11}, 2: {1: 12}, 3: {1: 13}}
+  var n = 0
+  let k = 1
+  # (the key of the outer map changed by the first elif's condition)
+  if n in m and k > 5:
+    out.push("no")
+  elif setk(&n, 1):
+    out.push("{m[n][k]} {m[n].len} {m[n][k] + n}")
+  # (the second elif changes it, the first doesn't)
+  n = 0
+  if k in m[n] and n > 0:
+    out.push("no")
+  elif n > 9:
+    out.push("no")
+  elif setk(&n, 2) and k in m[n]:
+    out.push("{m[n][k]} {m[n][k] * 2}")
+  else:
+    out.push("{m[n][k]}")
+  # (the inner map grown and changed by an elif's condition)
+  n = 1
+  if k in m[n] and m[n][k] < 0:
+    out.push("no")
+  elif grow(&m, n):
+    out.push("{m[n][k]} {m[n].len} {m[n][k]}")
+  # (the inner map replaced in an elif's condition)
+  n = 3
+  if k in m[n] and m[n][k] < 0:
+    out.push("no")
+  elif drop(&m, n) == 0:
+    out.push("{m[n][k]} {m[n][k] + 1}")
+  # (an elif binding an optional, changing the key)
+  n = 0
+  if k in m[n] and m[n][k] < 0:
+    out.push("no")
+  elif v = opt_n(&n):
+    out.push("{m[n][k] + v} {m[n][k]}")
+  # (an elif with ?)
+  n = 0
+  if k in m[n] and m[n][k] < 0:
+    out.push("no")
+  elif parse(&n)? == 1:
+    out.push("{m[n][k]} {m[n][k]}")
+  # (a Str key changed by an elif)
+  var sm: {Str: Int} = {"a": 1, "zz": 2}
+  var s = "a"
+  if s in sm and sm[s] > 5:
+    out.push("no")
+  elif sets(&s, "zz"):
+    out.push("{sm[s] * 10 + sm.get(s, 7)}")
+  return " ".join(out)
+
+fn main():
+  print(run() else "failed")

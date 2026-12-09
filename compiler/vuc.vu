@@ -17900,8 +17900,13 @@ fn pf_stmt_w(g: G, st: Node, r: Str, mc: Str, k: Str, kd: Str) -> Int:
 fn pf_if_w(g: G, n: Node, r: Str, mc: Str, k: Str, kd: Str) -> Int:
   if n.k != "if" or n.flag2 or n.op == "parmap" or n.op == "likely" or n.kids.len < 2 or n.kids[1].k != "block": return -1
   if pf_w(g, n.kids[0], r, mc, k, kd): return 2
-  if n.kids.len < 3 or n.kids[2].k == "block": return 0
-  return pf_if_w(g, n.kids[2], r, mc, k, kd)
+  if n.kids.len < 3: return 0
+  # (an elif is an else block holding the next if, which else_open makes in place with if_chain, not
+  # as a statement of that block: its condition is this statement's)
+  let e = n.kids[2]
+  if e.k == "block" and e.kids.len == 1 and e.kids[0].k == "if" and e.kids[0].elif_: return pf_if_w(g, e.kids[0], r, mc, k, kd)
+  if e.k == "block": return 0
+  return pf_if_w(g, e, r, mc, k, kd)
 
 fn pf_w_or2(g: G, st: Node, r: Str, mc: Str, k: Str, kd: Str) -> Int:
   if pf_w(g, st, r, mc, k, kd): return 2
