@@ -15030,6 +15030,28 @@ help from the language: a list that starts as a frozen shared prefix and grows p
 either part, pushes to the private one), so a frozen base Prog could be extended by every worker
 without copying. Details in golint/NOTES.md.
 
+## Round 22B: pipelines' chunks without the push loop's fallback over 2^32 passes (measured, not done)
+
+21F's suggested next step: refuse (or run in order) pipelines over 2^32 passes so that the chunks'
+fused push loop (`for i in clo..chi: q.push(f(i))`, room made once) could drop its second copy, the
+plain loop with `vu_push` kept for over 2^32 passes. Measured first by hand: every release build's C
+(through a CC wrapper) with that test made `if (1)` in each pipeline chunk function, so clang drops
+the fallback, then __text compared with vu-faster21's (builds are deterministic: a rebuild matched it
+byte for byte). The wrapper changed 20 chunk loops in vknip, 18 in vlint and 7 each in vgolint and vtsc:
+
+| program | __text before | without the fallback | change |
+|---|---|---|---|
+| vknip | 8,795,136 | 8,787,232 | -0.09% |
+| vgolint | 6,244,284 | 6,236,348 | -0.13% |
+| vtsc | 7,750,424 | 7,748,888 | -0.02% |
+| vlint | 14,693,828 | 14,688,068 | -0.04% |
+
+The fallback is small because clang doesn't inline the callee into it a second time: it is a call and
+a `vu_push` (vgolint's largest saving is 956 bytes, `printer.intersperse_comments`'s chunk; vknip's
+5,324 bytes, `extract.ffind`'s). Far under the 2% that would pay for a run-time check and a new
+behavior at the boundary, so nothing was changed in the compiler. Cold build time wasn't measured (the
+size change bounds it). What makes a pipeline big is the callee inlined into its chunk once, which
+this can't remove.
 ## Round 21F: pipelines compiled once more, and vjq's split parts (tried, not kept)
 
 Branch vu-r21f (3cea95e1) made each pipeline a single loop that falls back to the call in order inside
