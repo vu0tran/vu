@@ -1,0 +1,30 @@
+type V:
+  x, y: Int
+
+fn first() -> Int:
+  return 1
+
+fn +(a: V, b: V) -> V:
+  return V(a.x + b.x, a.y + b.y)
+
+fn ==(a: V, b: V) -> Bool:
+  return a.x == b.x
+
+fn sq(xs: [Int]) -> [Int]:
+  return [x * x for x in xs if x % 2 == 1]
+
+fn keys(n: Int) -> {Int: Int}:
+  return {i: i * 3 for i in 0..n}
+
+fn named(a: Int, b: Int = 10, c: Int = 20) -> Int:
+  return a + b * c
+
+fn fact(n: Int) -> Int:
+  return 1 if n <= 1 else n * fact(n - 1)
+
+fn pair(n: Int) -> (Int, Str):
+  return (n, "n{n}")
+
+fn main():
+  let v = V(1, 2) + V(3, 4)
+  print("{v.x} {v.y} {v == V(4, 0)} {sq([1, 2, 3, 4, 5])[2]} {keys(3)[2]} {named(1, c: 2)} {fact(5)} {pair(3).1}")

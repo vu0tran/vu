@@ -15659,3 +15659,86 @@ the same. It needs node ids renumbered after the parts are parsed (ids are seque
 function) and a fallback to the parse in order when a part finds an error; larger than a fast round.
 The serial gaps between waves (reading the files, `utf8_error`, `too_many_lines`, which splits every
 module into lines only to count them) are about 12 ms of vlint's load.
+
+## Round 22P: a big file lexed and parsed in parts on the pool (branch vu-r22p)
+
+Round 22N found the largest file the critical path of `vu check`'s load: ts/chk.vu (22,241 lines)
+is 39 of vlint's 97 ms of load, and compiler/vuc.vu (35,000 lines, one file) is lexed and parsed on
+one thread. Now a file of 3,000 lines or more is cut into parts of at least 1,500 lines
+(`SPLIT_PART`), each starting at a line that starts with `fn `, and the parts are lexed and parsed on
+the par pool; the tokens, nodes, ids, emitted C and diagnostics are the ones the lexer and parser in
+order make.
+
+- **Lexing (`lex_parts`).** `"""` strings are expanded first, on the whole file, as before (they then
+  take one line, and their other lines are blank). A line at column 0 outside brackets closes every
+  block, so a part that ends outside brackets leaves the lexer in the state the next part starts in:
+  each part but the last must end so (checked after the parts are lexed); its closing DEDENTs and its
+  EOF carry the line of the cut, where the lexer in order puts those DEDENTs. A part that ends inside
+  brackets (a `fn` line inside an open call) or found an error has the whole file lexed again in
+  order, which reports the error.
+- **Parsing (`parse_split`).** Every part after the first starts with a top-level `fn`, which sets
+  `fbase`, so the names counted from it (the parallel forms', `tup__N`) come out the same; its node
+  ids count from 0 and are then moved up by the ids of the parts before it (`renum_node`), with the
+  two kinds of names that hold an absolute id: `$cN` (a comprehension's list) and `__op__X_N` (an
+  operator's function), and the ids `named_fns` and `self_free` keep. A part that finds an error (parts
+  are parsed quietly) has the tokens joined again and the file parsed in order, which reports it.
+- A big module inside a wave (parse_mods' `par for`) is split too: its inner `par for` runs on the
+  thread parsing the module, and the pool's idle threads take its parts once the wave's other files
+  are done.
+- `VU_PARSE=split` (for tests) cuts every file before every line starting with `fn `, lexes and parses
+  every file in order as well, and panics if the tokens or any field of any node differ.
+- **Found on the way (a bug since Round 16's parallel parse):** a tuple type of one element or more
+  than 16 (`(Int,)`) was reported by `tuple_ty` directly, even from a quiet parse on the pool: a module
+  with one, in a wave after a module with an earlier parse error, was reported first (on one thread
+  too). It now goes through `perr`.
+
+**Measured** (macOS, 10 cores; base: vu-faster22 at 37a99174, built as build.sh builds; the
+machine shared with another agent, so 11 alternated runs, median and min, wall ms):
+
+| `vuc check` | base median / min | new median / min | |
+|---|---|---|---|
+| ts/vlint.vu | 541 / 529 | 508 / 498 | -6.1% / -5.9% |
+| ts/vtsc.vu | 288 / 285 | 278 / 262 | -3.4% / -7.9% |
+| golint/main.vu | 169 / 164 | 164 / 160 | -3.1% / -2.9% |
+| compiler/vuc.vu | 172 / 169 | 146 / 142 | -14.6% / -15.9% |
+
+Two earlier series of 11 gave vlint -5.5%/-6.1%, vtsc -7.2%/-8.2%, golint -2.9%/-3.1%, vuc.vu
+-11.9%/-16.5% (medians). Release emit (`build --release --emit-c`, `CC=true`), the same way: vlint
+-7.2% median / -2.7% min (noisy), vtsc -4.3% / -4.5%, golint -2.3% / -2.5%, vuc.vu -9.6% / -10.4%.
+A first version that split the token list after lexing (moving every token into its part) and lexed
+on one thread gained less (vuc.vu -7.7%) for 2.5-3.6% more instructions; cutting in the lexer moves
+no token.
+
+Instructions retired (`vuc check`, two runs each): one thread +0.5% (vlint), +1.0% (vtsc), +0.4%
+(golint), +0.9% (vuc.vu); default threads +1.1%, +1.1%, +0.5%, +2.7% (the pool's threads waiting for
+parts; the renumbering walk is about 1.5% of vuc.vu's one-thread count, measured by doing it twice).
+
+**Same results.** The C of vlint, vtsc, golint and vuc.vu (release emit) is byte-identical from the
+base compiler, the new one, and the new one with `VU_PARSE=split`. Over tests/targeted (1,914 files),
+tests/modules (59) and tests/selfhost (136): `vuc check`'s stdout, stderr and exit code identical
+from the base compiler, the new one and the new one with `VU_PARSE=split` (no panic from its
+comparison). The compiler builds itself to a fixed point.
+
+**Attack rounds.**
+1. Errors at and around cuts, as selfhost edge cases (p22_01-14, also run with `VU_PARSE=split` by
+   run_selfhost.sh now): a bracket open over a `fn` line, a closure's `fn (x: Int) =>` at column 0
+   inside a call, a `"""` string holding `fn` lines, an unclosed `"""`, top-level code between fns, a
+   parse error on the line before a cut and on a cut line, a tab after a parse error, a bad dedent,
+   comments with `fn` at column 0, export fn and const between fns, an unclosed parenthesis at the end,
+   blank lines between DEDENTs; and operators, comprehensions, named defaults, recursion and tuples in
+   later parts (ids and names renumbered). Found nothing in the split; `VU_PARSE=split` over
+   tests/targeted found the tuple-type report (2714_tuple_reject_one: the message printed without its
+   source line, reported from a part).
+2. Big files by default (run_modules.py, 12 cases: a 4,800-line file and 4,800-line modules, checked
+   as built, with `VU_PARSE=split`, `par` and `VU_THREADS=1`): the program runs; errors before, on and
+   after cuts, over cuts in brackets, a lexer error after a parse error, a parse error in a big module
+   before a later module's, and the tuple type error after an earlier error in the same file and in a
+   later module. Found the tuple type bug again in the base compiler (m2's tuple error reported
+   before m1's parse error, on one thread too); fixed. Round 3 (the whole comparison again after the
+   fix): nothing.
+
+run_quick (tuple, compr, parse, unordered, named, op_: 125 tests) passed. run_selfhost: everything but
+r22_13_chain_20000, whose clang (Apple clang 21) crashes with an illegal instruction on this machine
+with the base compiler too. run_modules: the 12 new cases and every generated case pass; the 44
+tests/modules programs fail here only because macOS ASan has no leak detection (the suite is for the
+gate's Linux).

@@ -775,17 +775,94 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
 # (quiet: an error isn't reported (the process would stop), and the result is [], which a file's tokens
 # never are: they end with EOF)
 fn lex_q(ctx: Ctx, src: Str, at_line: Int, base: Int, quiet: Bool) -> [Tok]:
-  var toks: [Tok] = []
-  var indents = [0]
-  var depth = 0
   var full = src
   if at_line == 0:
     var bad = false
     full = expand_triple(ctx, src, base, quiet, &bad)
     if bad: return []
   var lines = split_lines(full)
+  var dep = 0
+  return lex_lines(ctx, &lines, at_line, base, quiet, 0, full.len, &dep)
+
+# A big file's tokens in parts, for parse_split: its lines (after expand_triple) are split before a
+# line that starts with "fn " once the part so far has `part` lines or more (and the rest part / 2),
+# and the parts lexed on the par pool, quietly. A line at column 0 outside brackets closes every
+# block, so a part that ends outside brackets leaves the lexer as the next part starts it: each part
+# but the last must end so (the line before its cut isn't inside brackets), and its closing DEDENTs
+# and its EOF are on the cut's line, where the lexer in order puts those DEDENTs. The parts before the
+# last are pushed onto done, the last returned. When a part found an error or ends inside brackets,
+# the file is lexed in order instead, unsplit (which reports the error). check (VU_PARSE=split): the
+# tokens compared with the lexer's in order.
+fn lex_parts(ctx: Ctx, src: Str, base: Int, quiet: Bool, part: Int, check: Bool, var done: [[Tok]]) -> [Tok]:
+  if part <= 0: return lex_q(ctx, src, 0, base, quiet)
+  var bad = false
+  let full = expand_triple(ctx, src, base, quiet, &bad)
+  if bad: return []
+  var lines = split_lines(full)
+  var cuts: [Int] = []
+  if lines.len >= 2 * part:
+    var last = 0
+    for li in 0..lines.len:
+      if li - last >= part and lines.len - li >= part / 2 and lines[li].startswith("fn "):
+        cuts.push(li)
+        last = li
+  var dep = 0
+  if cuts.len == 0: return lex_lines(ctx, &lines, 0, base, quiet, 0, full.len, &dep)
+  var chunks: [[Str]] = []
+  var bases: [Int] = []
+  var ends: [Int] = []
+  var res: [[Tok]] = []
+  for j in 0..cuts.len + 1:
+    let a = 0 if j == 0 else cuts[j - 1]
+    let b = lines.len if j == cuts.len else cuts[j]
+    var c: [Str] = []
+    c.reserve(b - a)
+    for li in a..b:
+      c.push("")
+      swap(&c[c.len - 1], &lines[li])
+    chunks.push(c)
+    bases.push(base + a)
+    ends.push(0 if j == cuts.len else base + b + 1)
+    res.push([])
+  var deps = [0] * chunks.len
+  let per = full.len / chunks.len
+  par for j in 0..chunks.len:
+    res[j] = lex_lines(ctx, &chunks[j], 0, bases[j], true, ends[j], per, &deps[j])
+  var ok = true
+  for j in 0..res.len:
+    if res[j].len == 0 or (j < res.len - 1 and deps[j] != 0): ok = false
+  if check:
+    var rl = split_lines(full)
+    var rd = 0
+    let rt = lex_lines(ctx, &rl, 0, base, true, 0, full.len, &rd)
+    if ok:
+      var k = 0
+      for j in 0..res.len:
+        let e = res[j].len - (1 if j < res.len - 1 else 0)
+        for i in 0..e:
+          if k >= rt.len or rt[k].k != res[j][i].k or rt[k].v != res[j][i].v or rt[k].line != res[j][i].line: panic("vuc: the split lex of " + ctx.path + " differs from the lex in order at token {k}")
+          k += 1
+      if k != rt.len: panic("vuc: the split lex of " + ctx.path + " has {k} tokens, the lex in order {rt.len}")
+  if not ok:
+    var ls = split_lines(full)
+    return lex_lines(ctx, &ls, 0, base, quiet, 0, full.len, &dep)
+  for j in 0..res.len - 1:
+    var t: [Tok] = []
+    swap(&t, &res[j])
+    done.push(t)
+  var t: [Tok] = []
+  swap(&t, &res[res.len - 1])
+  return t
+
+# The tokens of lines (moved out of the list), numbered from base + 1 (or all at_line); end_line (if not
+# 0): the line of the closing DEDENTs and the EOF; nbytes: about the text's length; depth_out: the
+# brackets still open at the end.
+fn lex_lines(ctx: Ctx, var lines: [Str], at_line: Int, base: Int, quiet: Bool, end_line: Int, nbytes: Int, var depth_out: Int) -> [Tok]:
+  var toks: [Tok] = []
+  var indents = [0]
+  var depth = 0
   # (about one token for every 4 to 7 bytes of source)
-  toks.reserve(full.len / 4 + 8)
+  toks.reserve(nbytes / 4 + 8)
   for li in 0..lines.len:
     var ln = li + 1 + base
     if at_line > 0: ln = at_line
@@ -932,8 +1009,10 @@ fn lex_q(ctx: Ctx, src: Str, at_line: Int, base: Int, quiet: Bool) -> [Tok]:
     if depth == 0 and toks.len > 0:
       let lk = toks[toks.len - 1].k
       if lk != "NL" and lk != "INDENT" and lk != "DEDENT": toks.push(Tok("NL", "", ln))
+  depth_out = depth
   var last_line = base + lines.len
   if at_line > 0: last_line = at_line
+  if end_line > 0: last_line = end_line
   if toks.len > 0:
     let lk = toks[toks.len - 1].k
     if lk != "NL" and lk != "INDENT" and lk != "DEDENT": toks.push(Tok("NL", "", last_line))
@@ -1096,6 +1175,122 @@ fn parse_program(var p: Parser) -> [Node]:
       perr(&p, cur_line(p), "expected 'fn', 'type', 'const', 'interface', 'impl', 'import', 'extern' or 'export fn' at top level")
       return []
   return items
+
+# ---------------------------------------------------------------------------- a big file's parse, split
+# A big file's tokens are split by the lexer (lex_parts) where a top-level `fn` starts (the first token
+# of a line at indentation 0, outside brackets), and the parts are parsed on the par pool, quietly
+# (Parser.quiet). A part's items are the ones the parse in order makes from the same tokens: the parse
+# of a top-level item never looks past the end of its last line (its NL, then the DEDENTs that close
+# its blocks). Each part after the first counts its node ids from 0, and its fn sets fbase as in order
+# (every part starts with a fn), so the names counted from fbase are the same; its ids are then moved up
+# by the ids the parts before it made, with the two kinds of names that hold an absolute id ($cN, a
+# comprehension's list, and __op__X_N, an operator's function). When any part finds an error, the
+# tokens are joined again and the file parsed in order, which reports it (or, quiet, marks the parse
+# dead) as before. VU_PARSE=split splits every file at every top-level fn and checks the result against
+# the parse in order (for tests).
+const SPLIT_PART = 1500
+
+# heads: the parts before the last (lex_parts), whose tokens are p.toks.
+fn parse_split(var p: Parser, var heads: [[Tok]], check: Bool) -> [Node]:
+  if heads.len == 0: return parse_program(&p)
+  var parts: [Parser] = []
+  for j in 0..heads.len + 1:
+    var t: [Tok] = []
+    if j < heads.len: swap(&t, &heads[j])
+    else: swap(&t, &p.toks)
+    var q = Parser(Ctx(p.ctx.path + "", [], p.ctx.json), t, 0, 0, p.depth, p.plain)
+    q.quiet = true
+    if j == 0:
+      q.nid = p.nid
+      q.fbase = p.fbase
+    parts.push(q)
+  # (VU_PARSE=split: the parse in order, of a copy of the tokens, to compare with)
+  var ref_items: [Node] = []
+  var rp = Parser(Ctx("", [], false), [], 0, 0, 0, false)
+  if check:
+    rp = Parser(Ctx(p.ctx.path + "", [], p.ctx.json), join_toks(&parts, true), p.i, p.nid, p.depth, p.plain)
+    rp.quiet = true
+    rp.fbase = p.fbase
+    ref_items = parse_program(&rp)
+  var its: [[Node]] = []
+  for j in 0..parts.len: its.push([])
+  par for j in 0..parts.len:
+    its[j] = parse_program(&parts[j])
+  var bad = false
+  for j in 0..parts.len:
+    if parts[j].dead: bad = true
+  if bad:
+    # (the tokens joined again, and the file parsed in order: that reports the error)
+    p.toks = join_toks(&parts, false)
+    let r = parse_program(&p)
+    if check and (p.dead != rp.dead or items_fp(r) != items_fp(ref_items)): panic("vuc: the split parse of " + p.ctx.path + " fell back to a parse in order unlike the reference")
+    return r
+  var offs = [0] * parts.len
+  for j in 1..parts.len:
+    offs[j] = parts[j - 1].nid + offs[j - 1]
+  par for j in 1..parts.len:
+    renum_nodes(&its[j], offs[j])
+  var out: [Node] = []
+  for j in 0..parts.len:
+    move_nodes(&its[j], &out)
+    p.ndef += parts[j].ndef
+    p.named += parts[j].named
+    for id in parts[j].named_fns: p.named_fns.push(id + offs[j])
+    for id in parts[j].self_free: p.self_free.push(id + offs[j])
+  let last = parts.len - 1
+  p.nid = parts[last].nid + offs[last]
+  p.fbase = parts[last].fbase + offs[last]
+  p.depth = parts[last].depth
+  swap(&p.toks, &parts[last].toks)
+  p.i = p.toks.len - 1
+  if check:
+    if rp.dead: panic("vuc: the split parse of " + p.ctx.path + " found no error where the parse in order did")
+    if items_fp(out) != items_fp(ref_items) or p.nid != rp.nid or p.ndef != rp.ndef or p.named != rp.named or p.fbase != rp.fbase or p.named_fns != rp.named_fns or p.self_free != rp.self_free:
+      panic("vuc: the split parse of " + p.ctx.path + " differs from the parse in order")
+  return out
+
+# The parts' tokens as one list, as the lexer makes it unsplit (each part but the last ends with an
+# EOF of its own): moved, or copied.
+fn join_toks(var parts: [Parser], copy: Bool) -> [Tok]:
+  var n = 0
+  for q in parts: n += q.toks.len
+  var out: [Tok] = []
+  out.reserve(n)
+  for j in 0..parts.len:
+    var e = parts[j].toks.len
+    if j < parts.len - 1: e -= 1
+    for i in 0..e:
+      if copy: out.push(Tok(parts[j].toks[i].k + "", parts[j].toks[i].v + "", parts[j].toks[i].line))
+      else:
+        out.push(Tok("", "", 0))
+        swap(&out[out.len - 1], &parts[j].toks[i])
+  return out
+
+# A part's node ids moved up by off (0 is a placeholder's, kept), with the names that hold one.
+fn renum_nodes(var ns: [Node], off: Int):
+  for var n in ns: renum_node(&n, off)
+
+fn renum_node(var n: Node, off: Int):
+  if n.id > 0: n.id += off
+  if n.name.len > 2 and n.name[0] == '$' and n.name[1] == 'c' and is_digit(n.name[2]):
+    n.name = "$c{(int(n.name[2..n.name.len]) else 0) + off}"
+  elif n.k == "fn" and n.name.startswith("__op__"):
+    var u = n.name.len - 1
+    while u > 0 and n.name[u] != '_': u -= 1
+    n.name = n.name[0..u + 1] + "{(int(n.name[u + 1..n.name.len]) else 0) + off}"
+  for var c in n.kids: renum_node(&c, off)
+
+# The items as text, every field of every node (VU_PARSE=split's comparison).
+fn items_fp(ns: [Node]) -> Str:
+  var out = ""
+  for n in ns: node_fp(n, &out)
+  return out
+
+fn node_fp(n: Node, var out: Str):
+  out += "({n.k}|{n.line}|{n.id}|{n.name}|{n.name2}|{n.op}|{n.v}|{n.ty}|{n.ret}|{n.ival}|{n.prec}|{n.big}{n.flag}{n.flag2}{n.elif_}{n.is_par}|"
+  for s in n.names: out += s + ","
+  for c in n.kids: node_fp(c, &out)
+  out += ")"
 
 # interface Shape: then indented signatures, each with no body (fn area(s: Self) -> Float). The node:
 # k "iface", name, kids: fn nodes (op "sig") with their params and ret as for parse_fn, and no body.
@@ -1400,6 +1595,11 @@ fn parse_type(var p: Parser) -> Str:
       while not p.dead and accept_op(&p, ","):
         if at_op(p, ")"): break
         parts.push(parse_type(&p))
+      # (through perr: a quiet parse on the pool must not report)
+      let te = tuple_err(parts.len)
+      if te != "":
+        perr(&p, tl, te)
+        return ""
       ty = tuple_ty(p.ctx, tl, parts)
     expect(&p, "op", ")", "")
   elif accept_op(&p, "["):
@@ -3805,9 +4005,15 @@ fn parse_simple(var p: Parser) -> Node:
 const TUPLE_MAX = 16
 
 fn tuple_ty(ctx: Ctx, line: Int, parts: [Str]) -> Str:
-  if parts.len < 2: report(ctx, line, "a tuple type has at least two elements, like (Int, Str); (T) is just T")
-  if parts.len > TUPLE_MAX: report(ctx, line, "a tuple has at most {TUPLE_MAX} elements; use a struct, whose fields have names")
+  let te = tuple_err(parts.len)
+  if te != "": report(ctx, line, te)
   return "{parts.len}tuple[" + join(parts, ", ") + "]"
+
+# what's wrong with a tuple type of n elements ("": nothing)
+fn tuple_err(n: Int) -> Str:
+  if n < 2: return "a tuple type has at least two elements, like (Int, Str); (T) is just T"
+  if n > TUPLE_MAX: return "a tuple has at most {TUPLE_MAX} elements; use a struct, whose fields have names"
+  return ""
 
 # Whether type text or a type's name is a tuple's: "2tuple[Int, Str]" or the instance "2tuple__G...".
 fn is_tuple_name(t: Str) -> Bool:
@@ -31734,15 +31940,16 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
   if pmode == 2:
     # (VU_PARSE=check: the main file's quiet parse, thrown away; if it found an error, the parse in
     # order reports it, and the process stops before the panic)
-    let q = parse_mod(ctx.path, src, 0, ctx.json, plain, true)
+    let q = parse_mod(ctx.path, src, 0, ctx.json, plain, true, pmode)
     if q.dead:
       let qt = lex(ctx, src, 0, 0)
       var qp = Parser(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), qt, 0, 0, 0, plain)
       let qi = parse_program(&qp)
       panic("vuc: a quiet parse of " + ctx.path + " found an error the parse in order didn't ({qi.len} items)")
-  let toks = lex(ctx, src, 0, 0)
+  var heads: [[Tok]] = []
+  let toks = lex_parts(ctx, src, 0, false, split_part(pmode), pmode == 3, &heads)
   var p0 = Parser(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), toks, 0, 0, 0, plain)
-  items.push(parse_program(&p0))
+  items.push(parse_split(&p0, &heads, pmode == 3))
   var ndef = p0.ndef
   var named: {Int: Bool} = {}
   np_note(p0, &named, &self_free)
@@ -32009,32 +32216,37 @@ fn parse_mods(paths: [Str], srcs: [Str], k0: Int, json: Bool, plain: Bool, pmode
     nl += count_lines(srcs[j])
   if pmode == 2:
     for j in 0..paths.len:
-      let q = parse_mod(paths[j], srcs[j], k0 + j, json, plain, true)
-      res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false)
+      let q = parse_mod(paths[j], srcs[j], k0 + j, json, plain, true, pmode)
+      res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false, pmode)
       if q.dead: panic("vuc: a quiet parse of " + paths[j] + " found an error the parse in order didn't")
     return res
   if pmode == 0 and (paths.len < 2 or nl < PARSE_PAR_MIN):
-    for j in 0..paths.len: res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false)
+    for j in 0..paths.len: res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false, pmode)
     return res
   par for j in 0..paths.len:
-    res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, true)
+    res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, true, pmode)
   for j in 0..paths.len:
     if res[j].dead:
-      res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false)
+      res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false, pmode)
       panic("vuc: the parse in order of " + paths[j] + " found no error where the quiet one did")
   return res
 
 fn count_lines(s: Str) -> Int:
   return s.count("\n")
 
-fn parse_mod(path: Str, src: Str, k: Int, json: Bool, plain: Bool, quiet: Bool) -> ModParse:
+# (the lines a part of a split file has at least: lex_parts; VU_PARSE=split splits at every fn)
+fn split_part(pmode: Int) -> Int:
+  return 1 if pmode == 3 else SPLIT_PART
+
+fn parse_mod(path: Str, src: Str, k: Int, json: Bool, plain: Bool, quiet: Bool, pmode: Int) -> ModParse:
   let mctx = Ctx(path + "", split_lines(src), json)
-  let mtoks = lex_q(mctx, src, 0, k << 24, quiet)
+  var heads: [[Tok]] = []
+  let mtoks = lex_parts(mctx, src, k << 24, quiet, split_part(pmode), pmode == 3, &heads)
   if mtoks.len == 0: return ModParse([], 0, [], [], [], true)
   # node ids must be unique across files: the caches are keyed by them
   var pm = Parser(mctx, mtoks, 0, k << 32, 0, plain)
   pm.quiet = quiet
-  var r = ModParse(parse_program(&pm), pm.ndef, [], [], [])
+  var r = ModParse(parse_split(&pm, &heads, pmode == 3), pm.ndef, [], [], [])
   r.dead = pm.dead
   swap(&r.named_fns, &pm.named_fns)
   swap(&r.self_free, &pm.self_free)
@@ -32096,7 +32308,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   var self_free: {Int: Bool} = {}
   # (VU_PARSE, for tests: "par" parses every wave of modules on the pool, "check" checks quiet parses)
   let pv = os.env("VU_PARSE")
-  let pmode = 1 if pv == "par" else (2 if pv == "check" else 0)
+  let pmode = 1 if pv == "par" else (2 if pv == "check" else (3 if pv == "split" else 0))
   var items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps, pm_off, &self_free, pmode)
   if fj_on: fj_split(&items)
   var g = new_gen(ctx, &files)

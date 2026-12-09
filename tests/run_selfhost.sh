@@ -28,13 +28,17 @@ VU_MEMO=off VU_PARMAP=off CC=true "$work/seed" build vuc.vu -o "$work/s4" --emit
 if cmp -s "$work/2.c" "$work/4.c"; then echo "ok   the seed alone builds the same compiler"; else echo "FAIL the seed doesn't rebuild the compiler"; fail=1; fi
 pass=0; bad=0
 cd ../tests/selfhost
+# (and again with every file lexed and parsed in parts, split before every top-level fn and checked
+# against the lexer and parser in order: VU_PARSE=split, Round 22P)
+for pmode in "" split; do
 while IFS=$'\t' read -r f want sum; do
-  got=$("$work/s2" check "$f" 2>&1 | head -1)
+  got=$(VU_PARSE=$pmode "$work/s2" check "$f" 2>&1 | head -1)
   gsum=-
-  [ -z "$got" ] && got=- && gsum=$("$work/s2" run "$f" 2>&1 | md5sum | cut -c1-12)
-  if [ "$got" = "$want" ] && [ "$gsum" = "$sum" ]; then pass=$((pass+1)); else bad=$((bad+1)); echo "FAIL $f: [$got] $gsum, expected [$want] $sum"; fi
+  [ -z "$got" ] && got=- && gsum=$(VU_PARSE=$pmode "$work/s2" run "$f" 2>&1 | md5sum | cut -c1-12)
+  if [ "$got" = "$want" ] && [ "$gsum" = "$sum" ]; then pass=$((pass+1)); else bad=$((bad+1)); echo "FAIL $f${pmode:+ (VU_PARSE=$pmode)}: [$got] $gsum, expected [$want] $sum"; fi
 done < expected.tsv
-echo "     $pass edge cases as expected, $bad not"
+done
+echo "     $pass edge cases as expected (twice: VU_PARSE=split), $bad not"
 [ $bad -eq 0 ] || fail=1
 [ $fail -eq 0 ] && echo "PASS" || echo "FAIL"
 exit $fail

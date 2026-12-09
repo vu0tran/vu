@@ -1,0 +1,11 @@
+fn twice(f: fn(Int) -> Int, x: Int) -> Int:
+  return f(f(x))
+
+fn main():
+  let r = twice(
+fn (x: Int) => x + 1
+, 5)
+  print("{r}")
+
+fn after() -> Int:
+  return 1
