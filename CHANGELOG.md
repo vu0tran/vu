@@ -14223,3 +14223,371 @@ runtime header. A split build includes that header in every part, and so does a 
 would have kept its own table of 8 exit functions. Part 0 now defines the table and the other parts declare
 it `extern`, as `vu_oom` already was. run_split: 22 passed, 0 failed (it was 21/1); ffi: every failure is
 macOS ASan's "detect_leaks is not supported", as before.
+
+## Round 18D: probe fusion through map entries (branch vu-r18d)
+
+A fast round. Target: vtsc's nested `locals[n][name]` (ts/bind.vu:2153, `if name in
+c.bd.value.locals[n]: return c.bd.value.locals[n][name]`) and `rel_cache` (ts/rel.vu:39). Looked at
+the C first: `rel_cache.get(key, -1)` is already one probe with nothing to fuse; Str keys already
+keep their hash across the lookups of one variable (`vu_hc`), and no lookup copies or retains the
+inner map (it's reached by pointer). What a hit at bind.vu:2153 did cost was four probes: the outer
+`locals[n]` twice and the inner `[name]` twice. Two reasons:
+
+- **An entry turned off outside no longer blocks a fresh one inside.** The pair `locals|n` was
+  opened at `if is_scope(c, n):`, and the inner `if not is_file or file_is_module(&c, n):` may change
+  `c` in its condition, so the entry was off for that whole statement, its block included, and
+  `pf_open` wouldn't open the pair again because its key existed. Now a block opens a fresh entry
+  when the existing one is off (`pf_live`): the block's statements all run after the condition that
+  changed the pair, and the fresh pointer is declared in the block's C scope.
+- **Chains go through map entries by a variable.** `pf_chain` now takes `m[n]` steps (a map indexed
+  by a variable): `name in c.bd.value.locals[n]` then `c.bd.value.locals[n][name]` keep the inner
+  entry's pointer too. Such a chain is changed by anything that changes its prefix as before, and
+  also by any write to an index variable (`n = ...`, `&n`, a method call on it), and by a write
+  through the chain's map at another index (`m[j] = ...` may be `m[n]`; only sibling fields are safe).
+  Pair keys name variables by number (`pf_key_of`). Only map steps (`pf_type`): a list index isn't one.
+
+A hit at bind.vu:2153 is now one outer and one inner probe. vtsc's C: 94 more lines (more pointers
+kept); the compiler's own C 284 lines changed; json and binarytrees byte-identical.
+
+| workload | base (99046cfd) | new | |
+|---|---|---|---|
+| vtsc | 5.5209G | 5.4953G | -0.46% (7 runs; -0.27% and -0.31% in two earlier sets) |
+| vuc_check | 1.4716G | 1.4704G | -0.08% (noise) |
+| vjq | 0.8073G | 0.8073G | 0.00% |
+| vgolint | 9.2709G | 9.2608G | -0.11% (5 runs) |
+| vlint1 | 2.0755G | 2.0750G | -0.02% (5 runs) |
+| binarytrees, json | | | +0.05%, +0.45%: same C, noise from the shared machine |
+
+(bench/run.py; every output's md5 is the base's.) With only the first change, vtsc was -0.20%
+against base-fb2dedc6.
+
+### Attack rounds
+
+1. 4960 (a Shared field's nested map walked up a scope chain with a call changing the struct before
+   each scope; misses, empty inner maps, `.get` defaults), 4961 (between reads: k inserted into
+   `m[n]`, `m[n]` replaced, k removed, an insert into the outer map, n reassigned and changed through
+   `&`, an alias of n as the index, in-place updates in a loop, inner growth by a callee and a loop,
+   `swap(&m[n], ...)`, `m` reassigned), 4962 (Str keys with hash caches, entries reopened inside a
+   `while` and an `if` whose conditions change the struct through `&`), 4963 (a missing outer key
+   still panics at the same line after fused hits and misses). Expected values from Python models;
+   every test's C keeps more fused pointers than the base's (1→2, 1→10, 0→2, 0→2). Nothing found.
+2. 4964 (chains through a struct field of a map's value, `m[s].names[k]`: a sibling field written,
+   the Str index changed by `+=` and `=`, `m[s]` replaced, a `for` variable as the index, an index
+   reassigned in a loop). Nothing found. `run_quick.sh map probe fusion nested _pf entry 496`: 160
+   passed.
+## Round 17D: edit-rebuild latency (branch vu-r17d)
+
+The loop measured: edit one function of a big program, then `vu run` (quick), `vu build --debug` or
+`vu build` (optimized) again. Programs: the compiler (compiler/vuc.vu), vgolint, vlint and vtsc.
+Every build is split (parts of about 1,700 lines of C in quick and debug builds, 7,000 optimized),
+and each part's object file is kept, keyed by the part's C.
+
+**What an edit invalidated, before.** Measured by diffing the parts of two builds
+(`scratchpad/r17d/why.py`):
+
+- *A line added inside a function*: every function below it in that file passes different line
+  numbers to the runtime (`vu_add(a, b, 15672)`), so every part after it was compiled again (the
+  compiler, quick: 73 parts of 75).
+- *A function added*: the same, plus the parts were cut at a running count of lines from the start of
+  each file, so every later cut moved.
+- *A value changed inside a function* (optimized): 36 parts of 36. Names the compiler makes from
+  parser node ids (`parred__T…`, `tup__…`) and from global counters (par loop functions, tried loops'
+  flags, closures `vu_lam<n>`) shifted for every function after the edit.
+- *A string literal changed*: 1 part (no shift), already fine.
+- *A struct changed*: the header holds the types, so every part (unchanged by this round).
+- Optimized builds only: the tried copies (`VU_FNI`, 250 in vlint) lived in the header, so an edit
+  to one of them, or one above it, changed every part.
+
+**Changes.**
+
+- Lines the C passes to the runtime are written `VU_L(n)` (`lnc` in c1_front.vu; `#define VU_L(n) n`
+  in the runtime, so a build as one C file is unchanged). In a split build, `sp_lines` rewrites each
+  one, from the function's first `#line` on, as `-(1 + key * 4096 + offset)`: key is 19 bits of a
+  hash of the function's name (a second name with the same hash hashes again with another seed, in
+  name order), offset is from the function's first line. A table part of its own (`vu_lb_t`, sorted
+  by key, with `vu_lb_find`) gives the base; the runtime decodes a negative line only when it
+  reports one (`vu_loc`: panics, JSON panics, backtraces, the profiler). Still a constant in the C:
+  the first version read each function's base from a global (`vu_lb_NAME + k`), and vgolint ran 1.4%
+  more instructions (a register kept for it around loops). `#line` directives are dropped from the
+  parts of builds without `-g` (they change nothing in the object, only the key). A `--debug` build
+  keeps them, so there a line shift still compiles the parts below it.
+- Generated names are numbered within their function: parser ids relative to the function
+  (`p.fbase`), and par loop functions, tried loops' flags and variants, split tables and closures
+  named `<kind>_<function>_<k>` (`fname_seq`); copies of one function generated under the same name
+  (`vl`, `rs`, kspec) get `name__2`, `name__3`.
+- The functions edited lately (`sp_hot`: at most 8, with at most a quarter of a part's lines) go in a
+  part of their own, the last, and count where they were with the lines they had before the edit
+  (0 if new), so no cut moves. The record is `parts/<slot>/hot` (each function's name, a sum of its
+  C without line numbers, its lines), keyed by the options and the compiler. Editing the same
+  function again compiles that one small part. More than 8 functions changed: the layout as cold.
+- Cuts stay at a running count (tried: content-defined cuts at a hash of each function's name; an
+  added function moved 1.00-1.06 cuts, but the grouping differed and cold-built vgolint ran 1.16% more
+  instructions; with the old cuts +0.05%). A build with no hot record has exactly the old layout.
+- Tried copies (`VU_FNI`) moved from the header into the parts that call them (as the small
+  functions' copies are), their declarations too.
+- Parts' declarations and copies are in name order, not position order, so a function moving to the
+  hot part leaves the other parts' C as it was.
+- Two folds of the backtrace (`vu_run_end`) compare the lines decoded and the names' text: a
+  function's two C versions (`fn_boom`, `fnb_boom`) have different keys for one line.
+- `vu_lb_find`'s fallback (builds as one C file) is weak and hidden: exported, dyld looked for other
+  definitions at every start, 1.7 million instructions on macOS (nbody +0.2%).
+
+**Numbers** (`scratchpad/r17d/matrix.sh`: median of 3 builds; walls on a shared machine with load
+averages 25-50 during the runs, CPU seconds and parts are steadier; "before" is the branch's base
+compiler). Parts = objects compiled. `line` adds lines at the top of a function near the start of
+the file, `fn` adds a function there, `value` changes a number inside one; the second and later
+edits of the same function are the hot case (value: 1 part).
+
+| program | build | cold before → after | no change | value | line | fn |
+|---|---|---|---|---|---|---|
+| compiler | quick | 2.75 s, 75 parts → 2.85 s, 76 | 0.71 → 0.77 s | 0.76 s, 1 → 0.83 s, 1 | 2.37 s, 73 → 0.91 s, 3 | 2.26 s, 73 → 0.90 s, 3 |
+| compiler | debug | 3.00 s, 75 → 3.15 s, 76 | 0.32 → 0.35 s | 0.49 s, 1 → 0.51 s, 1 | 2.77 s, 73 → 2.87 s, 74 | 2.75 s, 73 → 2.73 s, 75 |
+| compiler | optimized | 16.2 s, 116 s CPU, 36 → 14.3 s, 117 s CPU, 37 | 0.68 → 0.68 s | 47.7 s, 36 → 0.98 s, 2 (then 1) | 46.5 s, 36 → 4.6 s, 3 | 16.2 s, 36 → 4.6 s, 3 |
+| vgolint | quick | 3.00 s, 128 → 3.25 s, 129 | 0.67 → 1.46 s* | | 0.87 s, 7 → 0.89 s, 2 | 0.86 s, 7 → 0.76 s, 2 |
+| vgolint | debug | 3.61 s, 128 → 3.56 s, 129 | 0.36 → 0.38 s | | 0.61 s, 7 → 0.62 s, 8 | 0.59 s, 7 → 0.63 s, 9 |
+| vgolint | optimized | 16.2 s, 106 s CPU, 76 → 14-20 s, 107 s CPU, 77 | 0.79 → 0.87 s | | 10.0 s, 70 s CPU, 34 → 1.19 s, 1.8 s CPU, 2 | 10.3 s, 34 → 1.20 s, 2 |
+| vlint | quick | 7.78 s, 321 → 8.25 s, 322 | 1.38 → 1.44 s | 1.53 s, 1 → 1.55 s, 1 | 1.50 s, 5 → 1.54 s, 2 | 1.49 s, 5 → 1.53 s, 2 |
+| vlint | debug | 9.41 s, 321 → 9.23 s, 322 | 0.93 → 0.94 s | 1.05 s, 1 → 1.07 s, 1 | 1.11 s, 5 → 1.10 s, 6 | 1.11 s, 5 → 1.10 s, 7 |
+| vlint | optimized | 31.9 s, 251 s CPU, 156 → 29.6 s, 249 s CPU, 157 | 1.77 → 1.87 s | 2.80 s, 1 → 2.19 s, 1 | 4.76 s, 10.9 s CPU, 4 → 2.14 s, 3.8 s CPU, 2 | 4.83 s, 4 → 2.12 s, 2 |
+| vtsc | quick | 4.24 s, 158 → 4.32 s, 159 | 0.89 → 0.93 s | 1.17 s, 1 → 1.05 s, 1 | 1.02 s, 5 → 1.07 s, 3 | 1.04 s, 5 → 3.05 s*, 2 |
+| vtsc | debug | 4.84 s, 158 → 4.44 s, 159 | 0.54 → 0.54 s | 0.66 s, 1 → 0.67 s, 1 | 0.68 s, 5 → 0.71 s, 6 | 0.67 s, 5 → 0.71 s, 7 |
+| vtsc | optimized | 29.8 s, 137 s CPU, 67 → 17.0 s, 135 s CPU, 68 | 2.50 → 1.79 s | 8.0 s, 1 → 2.14 s, 1 | 6.9 s, 11.7 s CPU, 4 → 2.13 s, 3.3 s CPU, 2 | 7.7 s, 4 → 2.13 s, 2 |
+
+\* load spikes (that row's CPU: 0.76 s and 1.21 s, as before). Line edits deeper in the compiler
+(`line_mid`): quick 38 parts, 1.75 s → 3 parts, 0.91 s; optimized 33 parts, 15.0 s → 4 parts, 1.8 s.
+A field added to a struct (`Tok`): every part, before and after (quick 2.7 s, optimized 14 s). The
+first edit of a function costs 1-2 parts more than the later ones: it moves to the hot part, and the
+parts it leaves change too (a function it calls may stop being static there). In the optimized
+compiler, a line shift also compiles the part that builds the checker's state struct, whose fields'
+defaults keep their lines as numbers.
+
+**Generated programs** (`bench/run.py`, instructions retired, median of 3, against the same base
+compiler built into `bench/bin/r17d-base`): every workload's output is the same (vgolint md5
+dbb0d775); differences within ±0.36% (vgolint -0.03%, vgolint10 +0.28%, vjq -0.02%, vjq_dot +0.01%
+after the weak-symbol fix, vtsc -0.06%, vlint +0.27%, vknip -0.31%, the compiler +0.15%, the six
+examples -0.04% to +0.06%).
+
+**Attack rounds.**
+
+1. Release builds of programs with par loops (the targeted subset under `VU_SPLIT=always`): found
+   duplicate C definitions `fn_vu_par1_tn_t` (a thunk's `_t` suffix met another function's name; then
+   copies of one function generated under the same name). Fixed: the counter last, `name__N` for
+   copies. build.sh missed both (only split optimized builds of programs with autopar reach them).
+2. The hot part across a sequence of edits (`scratchpad/r17d/hot/attack.py`: 15 steps on test 4852,
+   edits, a deleted function, an added one, a rename, 12 functions at once, back to the start; quick
+   and optimized): every step the same output as one C file; a repeated edit 1 part. Found: adding a
+   function reset the hot record (its key held the header); the first hot edit compiled 5 parts (the
+   moved function's lines left the count). Fixed both.
+3. Lines: found that lines from outside a function (a struct field's default, a default argument)
+   made it change on edits between the two (golint `tc.new_pk`: -583 → -585), and that a par loop's
+   body has `#line` only for the loop's first line (the compiler: 29 parts on a line shift). Fixed:
+   lines from the function's first `#line` on, below 4096. Found 18 name-hash collisions in the
+   compiler (one, `pure_index`, copied into 9 parts, kept absolute lines): fixed with rehashing.
+4. Speed: found the global base read (+1.4% vgolint), content-defined cuts (+1.16% vgolint) and the
+   exported weak function (+1.7 M instructions per start). All three fixed or reverted, above.
+5. run_split.sh: found that 842 (a recursive function with a boxed-return twin) folded its backtrace
+   differently split (`(3 times in a row)` and one more line): the two C functions have different
+   keys for one line. Fixed in `vu_run_end`. Then nothing new.
+
+**Verification.** `tests/run_split.sh`: 1,320 programs the same split and whole, optimized rebuilds
+of the compiler after a line shift 4 parts (4.7 s, cold 14.3 s), the same function again 1 part
+(1.0 s), a function added 3 parts; it fails one check, "no static state in the header" for
+`vu_atx_fn`/`vu_atx_n`/`vu_atexit.tr` from Round 17B's `ffi.c`, which fails the same with the base
+compiler (not this round's). Targeted tests matching par, split, _vf, tried, cold, soa, unordered,
+memo, lam, closure, 485, fn_value, panic, line (451): all pass, default and `VU_SPLIT=always
+VU_SPLIT_LINES=40`. `tests/run_debug.sh`: 37 passed. 4850-4854 and 842, split and whole, quick and
+optimized: the same output and panic lines (100 sampled panic tests too, on the first version of the
+line encoding, the global base). build.sh reaches its fixed point; the
+seed's deepest bracket nesting is 113. The full targeted suite and the gate weren't run (the gate
+runs once per batch).
+
+**Tests.** 4850 (`VU_L`-like text in strings), 4851 (a panic five calls deep, functions far apart),
+4852 (24 functions with par forms, tuples, closures, generic par loops: per-function names), 4853
+(a panic in a par loop's body below its first line, field defaults), 4854 (two names with the same
+line key). `tests/run_split.sh` measures optimized rebuilds of the compiler after three edits.
+
+**Limits.** A `--debug` build still compiles the parts below a line shift (`#line` must be real for
+the debugger). A struct change, or a new type, changes the header and every part. Functions over
+4,096 lines of offset, and lines from above a function, stay absolute. An optimized build made while
+functions are hot has them in their own part (calls into them aren't inlined across parts): its
+speed can differ from a cold build's until more than 8 functions change or the compiler changes
+(`VU_SPLIT_HOT=off` turns the hot part off).
+
+## Round 19B: the struct-of-arrays pass leaves quiet functions alone (branch vu-r19b)
+
+A fast round, following 18C (`soa_rewrite` was about 6.6% of vtsc's release emit samples). The
+profile (`/usr/bin/sample`, 1 ms) showed no quadratic part: the cost was spread over five walks of
+every function (`soa_pvars`, `soa_check`, `soa_loops`/`soa_touch`, `soa_expr_own`, `soa_types`),
+each comparing node kinds as strings at every node, with `copy_node` and string building beside.
+
+**The change.** `soa_analyze` first asks of each function whether any of its nodes has a type that
+mentions a candidate's list (`[P]` in the first pass's type, `ety`, or in a written `ty` or `ret`:
+`soa_rel`, one map lookup and a byte scan per node, on the par pool like the walks). A function with
+none is quiet: every walk acts only on such a node (`soa_of`, `soa_mentions`, `pvars` and `xvars`
+all come from one), so it gives no marks and no loops and the rewrite returns it as it was. Quiet
+functions are left out of `soa_fn_marks`, `soa_choose`'s loops and the rewrite (`Soa.quiet`, by
+item index). This also pays when the rewrite comes back empty after the walks (vlint, golint).
+
+Release emit, instructions retired (`CC=true VU_THREADS=1 VU_MEMO=off vuc build --release P
+--emit-c`), the median of 3 alternated runs, against 052552fd built by build.sh:
+
+| program | before | after |
+|---|---|---|
+| ts/vtsc.vu | 15.12G | 14.52G (-4.0%) |
+| ts/vlint.vu | 15.27G | 14.95G (-2.1%) |
+| golint/main.vu | 6.38G | 6.27G (-1.8%) |
+| compiler/vuc.vu | 4.49G | 4.49G (no plain struct: the pass doesn't run) |
+
+Not looked at: whether the rewritten program's second build repeats work of the first that is
+provably unchanged (quiet functions are the obvious candidate, but their C depends on the whole
+program's state, such as the types and names the rewrite adds, so it was left alone).
+
+**Attack round (it found two bugs, both older than this round; each made the build fail, never
+wrong code):**
+
+- `make(k).len` of a `[P]` call result, in a statement or a closure: `soa_ok_in` let `.len`
+  through for any value, and the rewrite made `make(k).x.len`, a field taken out of a temporary
+  (rejected). `.len` now keeps P's lists whole unless its base is written without calls
+  (`soa_simple`), as `for x in e` already did. Test 5001.
+- A list literal of P kept on the stack (`let w = [P(...), P(...)]`, `stack_let`): the first pass
+  didn't record the literal's type, so the literal didn't rule P out, and `w[1].y` was rewritten to
+  `w.y[1]` on a list that stayed whole. `stack_let` now records it (`ety_put`), and P's lists stay
+  whole as for any literal with elements. Test 5002.
+- 5000: quiet functions beside ones whose only `[P]` is a return type, a parameter, a closure's
+  value or a single element: the split is still made and the output is right.
+
+### Verification
+
+- The emitted C is byte-identical to 052552fd's, release and `--debug`, for every program in
+  tests/targeted, tests/memo and tests/modules (1,945 programs; 24 have struct-of-arrays output),
+  and for vtsc, vlint, golint/main.vu and compiler/vuc.vu (the new source, built by both). The two
+  fixes change only programs whose build failed before. `check --checks` gives the same output for
+  the four programs, and `VU_SOA=full` and `VU_SOA=hotcold` give the same C for vtsc.
+- build.sh reached its fixed point; bracket nesting in vuc_seed.c is 113 (outside strings,
+  comments and preprocessor lines).
+- `tests/run_quick.sh soa 5000_ 5001_ 5002_ 4940 4941 1123_gather 3905_presize parmap split_
+  stack`: 99 passed. One run had 4853_split_line_kinds report index 6 instead of 3: its par loop
+  reads out of range in every chunk past index 2, and which chunk reports first depends on timing;
+  it passed on the next run, and 6 more runs of each build (before and after) all reported index 3.
+
+## Round 19A: attacking Round 18D's probe fusion through map entries (branch vu-r19a)
+
+An adversarial round on 18D (`pf_chain` through `m[n]` steps, `pf_live` fresh entries). One bug
+found and fixed; it was older than 18D, and 18D's chains turned some of its wrong values into
+use-after-free.
+
+**The bug: an elif's condition didn't count.** `pf_if_w` (how an if statement may change a fused
+pair) looked at the first condition and then at `kids[2]` only when it was another `if`; but the
+parser makes `elif` an else *block* holding the next if, and `else_open` makes that if in place with
+`if_chain`, not as a statement of the block, so `stmts` never checked its condition either. So in
+
+    if n in sm and acc > 5: ...
+    elif pick(&n) > 1: acc = sm[n].len
+
+the entry for `sm[n]` opened at the if statement was used in the elif's block for the old `n`.
+With 18D's chains (`t3[n][n]` kept while `elif poke3(&t3, j)` grew `t3[1]`), ASan reported a
+heap-use-after-free. The fix: `pf_if_w` follows an elif (an else block of one `if` with `elif_`)
+into its condition, so a pair an elif condition may change is off for the whole if statement (and
+the elif's block opens a fresh entry, `pf_live`). The base before 18D gave wrong output for the
+same programs (`m2`: 12 for 22; 4984: seven of fifteen values wrong); Str hash caches were already right.
+
+Instructions (bench/run.py, 3 runs, r18d against this branch, every output's md5 the same): vtsc
+-0.22%, vlint1 -0.09%, vgolint -0.03%, vjq +0.06% (noise). binarytrees, json and the compiler are
+byte-identical.
+
+### Attack rounds
+
+Two random program generators (scratch `gen.py`, `gen2.py`): eight functions each, nested
+`if`/`while`/`for` blocks (conditions that change the index or key through `&`, grow or replace
+maps through `var` calls, early `continue`/`break`), reads guarded by `in` tests (`m[n][k]`,
+`.get`, `.len`, if expressions, `+=`), and writes of every kind the analysis knows: the index or
+key reassigned or changed through `&`, `m[j][k] = v` with `j` often equal to `n`, `m[n]` replaced,
+`m.remove`, inner `remove`, `swap(&m[n], &t)`, growth by callees and loops at either level, a
+struct field write and a `var` call on the struct; gen2 adds `Shared` struct fields written through
+`.unique` (in place and by `var` calls in conditions), three-level maps, struct-valued entries
+(`sm[n].names[k]` with sibling fields and a method that grows the inner map) and `match`. Each
+program was built with and without fusion (`VU_PF=0`) and the outputs and exit codes compared,
+under ASan/UBSan (`--san`) and in release.
+
+1. 118 gen programs (Int and Str keys) and 60 gen2 under ASan, 120 in release; hand tests: a
+   generic function (Int and Str keys, the inner map grown by a generic `var` call), a `while`
+   whose condition changes the index and grows the inner map with fresh entries reopened in the body
+   and in an `if` whose condition does the same (the C checked: the fresh pointers are declared in
+   the block, per pass), fork-join (not taken for maps). Nothing found.
+2. A `par for` reading nested entries next to fused pairs, a `Shared` nested map read in spawned
+   tasks (also under TSan), a nested `fn` and a lambda inside a fused block. Nothing found. Ruled
+   out by the language, checked: shadowing an index (`'k' is already defined`), aliasing through
+   `for k, var v in m` (exclusive access), writing `.unique` through a read-only parameter.
+3. Byte, Str and Bool index variables changed through `&`, `+=`, `=`, `not`. Nothing found.
+4. 350 more programs (seeds 101-250): four differed, gen2_104, 159 and 224 (wrong values) and 155
+   (heap-use-after-free in `vu_mfindv`). Reduced (a line-deleting reducer) to the elif above. Fixed;
+   4984 covers it (the key, a nested map's index, the inner map grown and replaced, an `elif v = opt`
+   binding, an elif with `?`, a Str key; the base before 18D got seven of fifteen values wrong).
+5. With elifs added to gen too: 445 programs (202 gen and 121 gen2 under ASan, 122 in release)
+   with the fix, all the same as `VU_PF=0`; the 18D compiler fails gen_303 of them, so the generator
+   reaches the bug. Nothing found.
+
+Tests 4980 (Shared, three levels, struct values), 4981 (fresh entries in loops and ifs whose
+conditions change the pair, a nested fn and a lambda), 4982 (generic, key kinds), 4983 (par and
+spawn), 4984 (elif conditions); expected values from Python models (4983's par and spawn sums too).
+`run_quick.sh map probe fusion nested _pf pf_ entry 496 497 498 499 elif`: 183 passed. The gate
+wasn't run on this branch.
+## Round 19C: where vgolint -j 1 spends its time, by runtime pattern (branch vu-r19c, measured, nothing changed)
+
+A fast round. Profiled the base (a0d42282) vgolint on the bench workload (`run --no-cache --no-config
+--default=standard -j 1 ./...` in perf/xtools, md5 dbb0d775) with `sample` at 1 ms, 8 runs, about
+5,800 samples of the linting thread. The profile is flat: vgolint's own functions take about 62% of
+the samples, the largest of them `scan.next` at 4.4% (its whitespace and comment loops already go
+16 bytes at a time through the scan pass). By runtime pattern (functions folded together by the linker
+were mapped back with `nm`):
+
+- Int-key map lookups (`vu_mfindx_*`, all value types): about 5.7%. About 43% of those samples are on
+  the first instruction, the load of the map's `nidx`: a cache miss on the map's header, not
+  instructions. The probe itself is about 35 instructions (hash, one control-byte group, the key).
+- List growth (`vu_grow_*`, `vu_reserve_*`, with `vu_lgrow` inline): about 4%, plus realloc's memmove
+  for big buffers (about 1.3%, AST columns and `ast.append`, as an earlier profile found).
+- String copies (`vu_str_dup_g`): about 1.2%, spread over 30 call sites, none above 0.25%.
+- Int sets made dense as they grow (`vu_mset_M3_IntBool` with `vu_mdgrow`'s realloc): about 1.7%,
+  mostly vgolint's `seen` sets of block numbers in `ssa.func_body` and `ssa.lift`.
+
+The one compiler pattern found: a lending function's call used as a map key only read (`full_name(&g,
+fs, o) in e.std_noret`, in `ssa.noreturn_call`, its hottest `vu_str_dup_g` caller) calls the plain
+function, which copies the cached name out, where `==` on the same call already calls the lending copy
+(`vr_bw_begin`). Measured first by hand-patching the C (the 3 such sites in vgolint's C changed to the
+`__v` copy, both binaries built from the same C with the same flags): 9.5279 G before, 9.5336 G after
+(+0.06%, 5 alternated runs, noise), the same output. Not worth the compiler change.
+
+Nothing here is a single construct that pays: the two biggest runtime costs are a cache miss and list
+growth that earlier rounds already made inline and allocation-light (`vu_lgrow`).
+## Round 19D: where clang's time goes on cold release builds (branch vu-r19d, no change kept)
+
+The goal was less C-compiler CPU on cold `vu build --release` of the big programs by compiling code
+the compiler knows is cold for size (`__attribute__((cold))`, `minsize`, -O1). Measured with a
+logging `CC` wrapper (each part's C and its user+sys time) and `-ftime-trace` on every part of vtsc
+(scratchpad r19d: `wrap/clang`, `agg.py`, `once.py`); M1 Max shared with another agent.
+
+**Where it goes (vtsc, 70 parts, 131 CPU s; clang is all of it).** Front end 5 s (the precompiled
+header works), optimizer 66 s (42 s in the per-function simplification run by the inliner), code
+generation 46 s. Per function it's flat: the biggest is `tsprog.run_libs` at 2.8 s of optimizer
+time, then `lvtsc.plan_lint` 1.1 s, and nothing else above 0.61 s. By kind: user functions 31.5 s of
+the 42 s, map templates 1.8 s, par loop bodies 1.7 s, the outlined cold blocks (`fn_vu_cold_*`,
+cold_else) 1.7 s, deep copies 1.4 s, JSON decoders 0.6 s, drops 0.2 s. No inlining hotspot: of
+6,850 inlinings in the biggest part, the most frequent callee is `drop_Str` (925). vgolint is
+flatter still (106 CPU s, largest part 4.0 s, largest function 3,243 lines of a template string).
+
+**What was measured.**
+- `cold` on every `fn_vu_cold_*` (40 parts of vtsc): 112.5 → 112.4 CPU s compiling the parts,
+  within noise. Dropped.
+- Functions that run a bounded number of times (every call outside a loop, from main or another
+  such function, not recursive; a rough analysis of the C): 4 functions in vtsc, 0.13 s of
+  optimizer time. vtsc's big drivers don't qualify (`run_libs` calls itself to retry, `run_all` and
+  others are called from loops too). Nothing to gain.
+- The one outlier is `run_libs` (8,309 lines of C in one function, superlinear: its 11,800-line
+  part takes 9.4 s, against about 2.7 s for a typical 7,000-line part, and it is the build's critical
+  path, 12 s of 18 s wall). Marked `cold` by hand its part takes 7.7 s, `minsize` 5.7 s, but the
+  compiler has no sound reason to call it cold, and size alone would also catch hot checker functions
+  (`bind.instantiate1`, 4,525 lines; `rel.rel0`, 2,763). Not taken.
+
+So no lever on cold code pays: the compile time is spread over warm user functions. Round 12C's
+measurements (`-O2` parts, fewer copies, no loop versioning) remain the known trade-offs, each
+costing vgolint 0.5-3%.

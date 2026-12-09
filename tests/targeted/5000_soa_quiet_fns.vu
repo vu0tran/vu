@@ -1,0 +1,37 @@
+# attack: functions that mention a split struct's list only in a return type, a lambda's typed let, a parameter or as a single element sit beside quiet ones (no [P] anywhere): the quiet ones are left out of the walks and the rewrite, the others still rewritten (Round 19B)
+# expect: output 4950 9900 3 7 9 5 2 1
+type P:
+  x, y, z: Int
+
+fn one(p: P) -> Int:
+  return p.x + p.y + p.z
+
+fn quiet(n: Int) -> Int:
+  var t = 0
+  for i in 0..n: t += i % 3
+  return t
+
+fn make(n: Int) -> [P]:
+  var ps: [P] = []
+  for i in 0..n: ps.push(P(i, i * 2, 1))
+  return ps
+
+fn lam() -> Int:
+  let f = fn(k: Int) => total(make(k))
+  return f(5)
+
+fn total(qs: [P]) -> Int:
+  var t = 0
+  for q in qs: t += q.z
+  return t
+
+fn main():
+  let ps = make(100)
+  var sx = 0
+  for i in 0..ps.len: sx += ps[i].x
+  var sy = 0
+  for i in 0..ps.len: sy += ps[i].y
+  var small: [P] = []
+  small.push(P(1, 1, 1))
+  small.push(P(2, 2, 3))
+  print("{sx} {sy} {one(small[0])} {one(small[1])} {quiet(10)} {lam()} {total(ps) - 98} {ps[1].z}")

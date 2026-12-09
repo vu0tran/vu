@@ -1,0 +1,85 @@
+# attack: probe fusion through nested map entries: a Shared struct's map written through .unique (in place, by a var call in an if condition and a while condition, replaced, removed from), a three-level map grown at every level and replaced and removed from, struct-valued map entries with sibling fields and a method that grows the inner map
+# expect: output 356629 4 3
+type B:
+  a: {Int: {Int: Int}}
+
+type C:
+  bd: Shared[B]
+  tag: Int
+
+type Ent:
+  names: {Int: Int}
+  cnt: Int
+
+fn touch(var e: Ent, base: Int):
+  e.cnt += 1
+  for z in 0..60: e.names[base + z] = z
+
+fn poke(var c: C, x: Int) -> Bool:
+  c.tag += 1
+  if x in c.bd.value.a:
+    for z in 0..60: c.bd.unique.a[x][z + 100] = z
+    return true
+  c.bd.unique.a[x] = {1: 1}
+  return false
+
+fn grow3(var t: {Int: {Int: {Int: Int}}}, x: Int):
+  for z in 0..40: t[x][z + 50] = {z: z}
+
+fn main():
+  var acc = 0
+  var c = C(share(B({0: {1: 10, 2: 20}, 1: {1: 11}})), 0)
+  var n = 0
+  var k = 1
+  if n in c.bd.value.a and k in c.bd.value.a[n]:
+    acc = (acc * 31 + c.bd.value.a[n][k]) % 1000003
+    c.bd.unique.a[n][k] += 5
+    acc = (acc * 31 + c.bd.value.a[n][k]) % 1000003
+    if poke(&c, n) and k in c.bd.value.a[n]:
+      acc = (acc * 31 + c.bd.value.a[n][k] + c.bd.value.a[n].len) % 1000003
+      c.tag += 1
+      acc = (acc * 31 + c.bd.value.a[n][k] + c.tag) % 1000003
+    c.bd.unique.a[n] = {k: 7}
+    acc = (acc * 31 + c.bd.value.a[n][k]) % 1000003
+    n = 1
+    acc = (acc * 31 + c.bd.value.a[n][k]) % 1000003
+    var w = 0
+    while w < 3 and poke(&c, n + w):
+      w += 1
+      if k in c.bd.value.a[n]:
+        acc = (acc * 31 + c.bd.value.a[n][k]) % 1000003
+        c.bd.unique.a[n].remove(k)
+        acc = (acc * 31 + c.bd.value.a[n].get(k, 99)) % 1000003
+  var t3: {Int: {Int: {Int: Int}}} = {0: {0: {0: 1, 1: 2}, 1: {1: 3}}, 1: {1: {1: 4}}}
+  var j = 0
+  n = 0
+  k = 1
+  if n in t3 and j in t3[n] and k in t3[n][j]:
+    acc = (acc * 31 + t3[n][j][k]) % 1000003
+    grow3(&t3, n)
+    acc = (acc * 31 + t3[n][j][k]) % 1000003
+    t3[n][j][k] += 3
+    acc = (acc * 31 + t3[n][j][k]) % 1000003
+    j = 1
+    acc = (acc * 31 + t3[n][j][k]) % 1000003
+    t3[n][j] = {k: 9}
+    acc = (acc * 31 + t3[n][j][k]) % 1000003
+    n = 1
+    acc = (acc * 31 + t3[n][j][k]) % 1000003
+    for z in 0..30: t3[z + 10] = {}
+    acc = (acc * 31 + t3[n][j][k]) % 1000003
+    t3.remove(0)
+    acc = (acc * 31 + t3[n][j][k] + t3.len) % 1000003
+  var sm: {Int: Ent} = {0: Ent({1: 5}, 0), 1: Ent({1: 6}, 0)}
+  n = 0
+  if n in sm and k in sm[n].names:
+    acc = (acc * 31 + sm[n].names[k]) % 1000003
+    sm[n].cnt += 1
+    acc = (acc * 31 + sm[n].names[k] + sm[n].cnt) % 1000003
+    sm[n].touch(200)
+    acc = (acc * 31 + sm[n].names[k] + sm[n].cnt) % 1000003
+    for z in 0..40: sm[z + 10] = Ent({z: z}, z)
+    acc = (acc * 31 + sm[n].names[k]) % 1000003
+    sm[n] = Ent({k: 8}, 3)
+    acc = (acc * 31 + sm[n].names[k] + sm[n].cnt) % 1000003
+  print("{acc} {c.tag} {c.bd.value.a.len}")

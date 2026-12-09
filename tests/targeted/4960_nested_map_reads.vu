@@ -1,0 +1,49 @@
+# attack: nested map reads m[n][k] with the inner entry found once (probe fusion through a map entry by a variable): a Shared field's {Int: {Int: Int}} walked up a scope chain with a call that may change the struct before each scope, keys missing in the inner map, an inner map that is empty or missing, .get defaults and in tests in one block
+# expect: output 3646536 340 0 -1 -1 0 -1 -1 0 -1 -1 0 -1 -1 4000 -1 -1 4000 -1 -1 34 -15 -15 -7
+type Bnd:
+  locals: {Int: {Int: Int}}
+  parent: [Int]
+
+type C:
+  bd: Shared[Bnd]
+  hits: Int
+
+fn touch(var c: C, n: Int) -> Bool:
+  c.hits += 1
+  return n % 3 != 2
+
+fn look(var c: C, at: Int, name: Int) -> Int:
+  var n = at
+  while n >= 0:
+    if touch(&c, n):
+      if name in c.bd.value.locals[n]: return c.bd.value.locals[n][name]
+      if (name + 1) in c.bd.value.locals[n]: return c.bd.value.locals[n][name + 1] * 100
+    n = c.bd.value.parent[n]
+  return -1
+
+fn getor(m: {Int: {Int: Int}}, n: Int, k: Int) -> Int:
+  if not (n in m): return -7
+  let a = m[n].get(k, -2)
+  let b = (k in m[n])
+  return a * 10 + (1 if b else 0) + m[n].get(k, 5)
+
+fn main():
+  var b = Bnd({}, [-1, 0, 1, 2, 3, 4])
+  for i in 0..6:
+    var inner: {Int: Int} = {}
+    for j in 0..i + 2:
+      if (i + j) % 2 == 0: inner[j * 3] = i * 1000 + j
+    b.locals[i] = inner
+  var c = C(share(b), 0)
+  var total = 0
+  var out: [Str] = []
+  for at in 0..6:
+    for name in 0..20:
+      let r = look(&c, at, name)
+      total += r
+      if name % 7 == 0: out.push("{r}")
+  var m: {Int: {Int: Int}} = {}
+  m[1] = {2: 3, 4: 5}
+  m[2] = {}
+  out.push("{getor(m, 1, 2)} {getor(m, 1, 9)} {getor(m, 2, 2)} {getor(m, 3, 2)}")
+  print("{total} {c.hits} " + " ".join(out))

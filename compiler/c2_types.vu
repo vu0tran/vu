@@ -237,6 +237,15 @@ type G:
   par_elems: {Int: Int} = {}
   par_omp: Bool = false     # par loops as OpenMP regions (VU_PAR_OMP=1), not Vu's pool
   npar: Int = 0             # par loop bodies made functions so far (fn_vu_par<n>)
+  # (the function being generated, and how many names it has made for the C it moves out of itself or
+  # keeps static: fn_vu_par_<name>_<k>, fn_vu_cold_<name>_<k>, vu_vf_<name>_<k>, vu_split_tab_<name>_<k>;
+  # numbered within the function, so that an edit to one function leaves the others' C, and the split
+  # build's parts that hold them, as they were: named for the whole program, a par loop added to the
+  # first function renamed every later one, and every part that names them was compiled again)
+  fcur: Str = ""
+  fseq: Int = 0
+  lam_sfx: {Int: Str} = {}  # closure n -> the tail of its C names (fname_seq)
+  fgen: {Str: Int} = {}   # (how many times each function was generated: copies (__vl, __K...) are generated under its name)
   par_ok: Str = ""          # the C flag: every owned list holds every index the loop gives
   par_owned: {Int: Int} = {} # in a par loop's body: list variable -> the line of its first xs[i] (checked once, before the loop)
   uses_par, uses_float_parse, uses_tasks, uses_memo, uses_smap: Bool = false
@@ -1664,7 +1673,7 @@ fn fn_sig(var g: G, it: Node, name: Str) -> Sig:
   if it.op == "extern":
     check_extern(g, it, params, ret)
     g.extern_fns[name] = true
-    g.extern_where[name] = cstr(it.v) + ", {it.line}"
+    g.extern_where[name] = cstr(it.v) + ", {lnc(it.line)}"
   if it.op == "export": check_export(g, it, name, params, ret)
   if it.name2 != "":
     let et = resolve(&g, it.name2, it.line)
@@ -2000,6 +2009,14 @@ fn field_type(g: G, bt: Str, name: Str, line: Int) -> Str:
   return ft
 
 # ============================================================================ output
+
+# A name's tail for C a function makes of its own (G.fcur): _<function>_<k>, k counted within the
+# function, or _<k> with the program-wide count outside any function. (The digits last: names made
+# from it by adding a tail that isn't digits, as a par loop's thunk's _t, never meet another's.)
+fn fname_seq(var g: G) -> Str:
+  g.fseq += 1
+  if g.fcur == "": return "_{g.npar + g.ncold + g.nvf + g.split_tabs + g.lam_ids.len}"
+  return "_" + g.fcur + "_{g.fseq}"
 
 fn emit(var g: G, own line: Str):
   # (vu check throws the C away: only the lines themselves, which some expressions are built from)

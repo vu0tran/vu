@@ -1,0 +1,35 @@
+# attack: fused entries through a struct field of a map's value (m[s].names[k]): a sibling field written, the inner map updated in place, the Str index changed by += and =, m[s] replaced, a for loop's variable as the index, an index reassigned inside a loop
+# expect: output 2 2 5 7 true false true 2 false -1 a7 17 b- 10 c2 12 12 true 17 17 true 10 10 true 12
+type Sc:
+  names: {Str: Int}
+  hits: Int
+
+fn main():
+  var m: {Str: Sc} = {}
+  for s in ["a", "b", "c"]: m[s] = Sc({s: 1, "q": 2}, 0)
+  var out: [Str] = []
+  var s = "a"
+  let k = "q"
+  if k in m[s].names: out.push("{m[s].names[k]}")
+  m[s].hits = 5
+  out.push("{m[s].names[k]} {m[s].hits}")
+  m[s].names[k] = 7
+  out.push("{m[s].names[k]} {k in m[s].names}")
+  s += ""
+  s = s + "x"
+  out.push("{s in m}")
+  s = "b"
+  out.push("{k in m[s].names} {m[s].names[k]}")
+  m[s] = Sc({}, 1)
+  out.push("{k in m[s].names} {m[s].names.get(k, -1)}")
+  for t in ["a", "b", "c"]:
+    if k in m[t].names: out.push("{t}{m[t].names[k]}")
+    else: out.push("{t}-")
+    m[t].names[k] = m[t].names.get(k, 0) + 10
+    out.push("{m[t].names[k]}")
+  var u = "c"
+  for i in 0..3:
+    out.push("{m[u].names[k]}")
+    u = ["a", "b", "c"][i]
+    out.push("{k in m[u].names} {m[u].names[k]}")
+  print(" ".join(out))

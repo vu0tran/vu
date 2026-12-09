@@ -2081,7 +2081,12 @@ edit compiles only the part that changed. On a 20,000-line program, an edit and 
 each part gets its own copy of the small functions (up to 80 lines of C) of other parts it calls, so
 they are inlined as in one C file: the split binaries run as fast as one file's (vgolint 0.5% fewer
 instructions, the compiler the same). An edit to such a small function compiles again every part
-that calls it. `VU_SPLIT=off` builds one C file; `VU_SPLIT=always` splits any program.
+that calls it. Lines added or removed in one function don't change the C of the functions below it
+(the line numbers they pass to the runtime are offsets from their own start, looked up in a small
+table of their own when a panic reports one), except in a `--debug` build, whose debug information
+needs every function's real lines. The functions edited lately (up to 8) go in a small part of their
+own, so editing the same function again compiles only that part. `VU_SPLIT=off` builds one C file;
+`VU_SPLIT=always` splits any program.
 A program built as one file with clang reads the system headers from a precompiled header made once
 per set of C compiler options (in `~/.cache/vu/pch`, at most 8): the same binary, about 0.06 s less per
 build. `VU_SYS_PCH=off` goes without.

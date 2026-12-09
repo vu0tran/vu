@@ -863,9 +863,9 @@ fn stmts(var g: G, b: Node) -> Bool:
     let outer = g.src_line
     g.src_line = st.line
     if g.ipf_pre.len > 0 and st.id in g.ipf_pre: ipf_emit(&g, st.id)
-    if not g.par_on and not g.no_at: emit(&g, "VU_AT({st.line});")
-    elif g.par_on and g.par_auto: emit(&g, "VU_AT_PAR({st.line});")
-    elif not g.par_on: emit(&g, "VU_AT_TOP({st.line});")
+    if not g.par_on and not g.no_at: emit(&g, "VU_AT({lnc(st.line)});")
+    elif g.par_on and g.par_auto: emit(&g, "VU_AT_PAR({lnc(st.line)});")
+    elif not g.par_on: emit(&g, "VU_AT_TOP({lnc(st.line)});")
     if g.ph_pre.len > 0 and st.id in g.ph_pre and not g.par_on: emit(&g, g.ph_pre[st.id] + "")
     if g.gpf_pre.len > 0 and st.id in g.gpf_pre: emit(&g, g.gpf_pre[st.id] + "")
     if pf_cs.len > 0:
@@ -2283,7 +2283,7 @@ fn s_select(var g: G, n: Node) -> Bool:
   # an arm whose condition is false sits out
   for ai in 0..n.kids.len:
     if guards[ai] != "" and slot[ai] >= 0: emit(&g, "if (!" + guards[ai] + ") " + arr + "[{slot[ai]}].kind = VU_SEL_OFF;")
-  emit(&g, "int " + which + " = vu_select(" + arr + ", {nsel}, " + timeout_code + ", {n.line});")
+  emit(&g, "int " + which + " = vu_select(" + arr + ", {nsel}, " + timeout_code + ", {lnc(n.line)});")
   let snap = snapshot(g)
   var ends: [Snap] = []
   for ai in 0..n.kids.len:
@@ -2315,7 +2315,7 @@ fn s_select(var g: G, n: Node) -> Bool:
     close(&g)
   if timeout_arm < 0:
     open(&g, "else {{")
-    emit(&g, "vu_fail({n.line}, \"select: no arm went ahead\");")
+    emit(&g, "vu_fail({lnc(n.line)}, \"select: no arm went ahead\");")
     close(&g)
   let sc = take_scope(&g)
   emit_drops_scope(&g, sc)
@@ -2575,7 +2575,7 @@ fn s_let(var g: G, n: Node) -> Bool:
     g.vars[bv].bits = true
     var bit = "false"
     if e.kids[0].kids[0].flag: bit = "true"
-    emit(&g, "vu_bits " + bname + " = vu_bits_new(" + cnt.code + ", " + bit + ", {n.line});")
+    emit(&g, "vu_bits " + bname + " = vu_bits_new(" + cnt.code + ", " + bit + ", {lnc(n.line)});")
     return false
   if n.id in g.vl_lets and vl_let(&g, n): return false
   if not n.flag and spare < 0 and (ty == "" or ty == "Str") and e.k == "call" and not (n.id in g.rgn_ok):
@@ -2720,7 +2720,7 @@ fn nl_let(var g: G, n: Node) -> Bool:
   else:
     let x = value(&g, e.kids[0].kids[0], "Int")
     let cnt = value(&g, e.kids[1], "Int")
-    emit(&g, "vu_nl " + cname + "; unsigned " + w + " = vu_nrep(&" + cname + ", " + x.code + ", " + cnt.code + ", {n.line});")
+    emit(&g, "vu_nl " + cname + "; unsigned " + w + " = vu_nrep(&" + cname + ", " + x.code + ", " + cnt.code + ", {lnc(n.line)});")
   let v = new_var(&g, n.name, "[Int]", cname, "local", true, false, n.line)
   declare(&g, v)
   g.vars[v].nlw = w
@@ -2768,7 +2768,7 @@ fn str_slice_let(var g: G, n: Node) -> Bool:
     let lo = value(&g, e.kids[1], "Int")
     let hi = value(&g, e.kids[2], "Int")
     if lo.ty != "Int" or hi.ty != "Int": err(g, e.line, "a slice's bounds are Ints")
-    emit(&g, "vu_str " + hv + " = vu_str_view(&" + b.code + ", " + lo.code + ", " + hi.code + ", {e.line});")
+    emit(&g, "vu_str " + hv + " = vu_str_view(&" + b.code + ", " + lo.code + ", " + hi.code + ", {lnc(e.line)});")
   let ot = tmp(&g)
   let ov = new_var(&g, "$" + ot, "Str", ot, "local", true, false, n.line)
   declare(&g, ov)
@@ -2868,7 +2868,7 @@ fn split_let(var g: G, n: Node) -> Bool:
     if lookup(g, g.vars[sv].name) == sv and g.vars[sv].ty == lt:
       spare = sv
       init = "vu_spare_take_" + mg(g, lt) + "(&" + g.vars[sv].cname + ")"
-  emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ int64_t " + pos + " = 0; vu_str " + piece + "; while (vu_split_view(&(" + b.code + "), " + sep + ", &" + pos + ", &" + piece + ", {n.line})) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
+  emit(&g, ct(g, lt) + " " + cname + " = " + init + "; {{ int64_t " + pos + " = 0; vu_str " + piece + "; while (vu_split_view(&(" + b.code + "), " + sep + ", &" + pos + ", &" + piece + ", {lnc(n.line)})) vu_push_" + mg(g, lt) + "(&" + cname + ", " + piece + "); }}")
   let v = new_var(&g, n.name, lt, cname, "local", false, false, n.line)
   declare(&g, v)
   if spare >= 0:
@@ -2897,7 +2897,7 @@ fn slice_view(var g: G, e: Node, copy: Bool) -> SliceV:
   if lo.ty != "Int" or hi.ty != "Int": err(g, e.line, "a slice's bounds are Ints")
   var f = "vu_view_"
   if copy: f = "vu_sub_"
-  return SliceV(copy_place(b), f + mg(g, b.ty) + "(&" + b.code + ", " + lo.code + ", " + hi.code + ", {e.line})")
+  return SliceV(copy_place(b), f + mg(g, b.ty) + "(&" + b.code + ", " + lo.code + ", " + hi.code + ", {lnc(e.line)})")
 
 # let part = xs[a..b]: a read-only view (nothing copied; xs is frozen while it lives), and
 # var part = xs[a..b]: a copy, for lists of plain values.
@@ -3089,7 +3089,7 @@ fn s_assign(var g: G, n: Node) -> Bool:
       pure_index(&g, rhs.kids[2])
       let lo = value(&g, rhs.kids[1], "Int")
       let hi = value(&g, rhs.kids[2], "Int")
-      let r = bw_end(&g, rhs.kids[0], b, "vu_str_reslice(&" + b.code + ", " + lo.code + ", " + hi.code + ", {n.line})", "~void")
+      let r = bw_end(&g, rhs.kids[0], b, "vu_str_reslice(&" + b.code + ", " + lo.code + ", " + hi.code + ", {lnc(n.line)})", "~void")
       emit(&g, r.code + ";")
       g.vars[p.root].state = "no"
       g.vars[p.root].moved_line = 0
@@ -3142,7 +3142,7 @@ fn s_assign(var g: G, n: Node) -> Bool:
       pure_index(&g, rhs.kids[2])
       let lo = value(&g, rhs.kids[1], "Int")
       let hi = value(&g, rhs.kids[2], "Int")
-      let r = bw_end(&g, rhs.kids[0], b, "vu_str_cat_slice(&" + p.code + ", &" + b.code + ", " + lo.code + ", " + hi.code + ", {n.line})", "~void")
+      let r = bw_end(&g, rhs.kids[0], b, "vu_str_cat_slice(&" + p.code + ", &" + b.code + ", " + lo.code + ", " + hi.code + ", {lnc(n.line)})", "~void")
       emit(&g, r.code + ";")
       return false
     if append_fused(&g, n, p.code): return false
@@ -3167,7 +3167,7 @@ fn s_assign(var g: G, n: Node) -> Bool:
     else: w = "(uint8_t)(*" + pp + " " + op[0..1] + " " + tv + ")"
     if op == ">>>":
       let sv = n32_wrap(&g, p, "(int64_t)((uint64_t)(int64_t)*" + pp + " >> " + tv + ")", n.line)
-      emit(&g, "{{ " + vty + " " + tv + " = " + c.code + "; " + ty + " *" + pp + " = &" + p.code + "; if ((uint64_t)" + tv + " > 63) vu_fail({n.line}, \"shift by %lld\", (long long)" + tv + "); *" + pp + " = " + sv + "; }}")
+      emit(&g, "{{ " + vty + " " + tv + " = " + c.code + "; " + ty + " *" + pp + " = &" + p.code + "; if ((uint64_t)" + tv + " > 63) vu_fail({lnc(n.line)}, \"shift by %lld\", (long long)" + tv + "); *" + pp + " = " + sv + "; }}")
     else:
       let sv = n32_wrap(&g, p, w, n.line)
       emit(&g, "{{ " + vty + " " + tv + " = " + c.code + "; " + ty + " *" + pp + " = &" + p.code + "; *" + pp + " = " + sv + "; }}")
@@ -3217,19 +3217,19 @@ fn nl_assign(var g: G, n: Node, p: Place) -> Bool:
   var setu = asg + "vu_nset" + sfx + "_u(&" + p.nll + ", " + wk + ", " + ti + ", "
   if n.op == "=":
     var set = setu
-    if not p.nlu: set = asg + "vu_nset" + sfx + "(&" + p.nll + ", " + wk + ", " + ti + ", " + tv + ", {n.line});"
+    if not p.nlu: set = asg + "vu_nset" + sfx + "(&" + p.nll + ", " + wk + ", " + ti + ", " + tv + ", {lnc(n.line)});"
     else: set = setu + tv + ");"
     emit(&g, "{{ int64_t " + tv + " = " + c.code + "; int64_t " + ti + " = " + p.nli + "; " + set + " }}")
     return false
   let op = n.op[0..n.op.len - 1]
   var old = "vu_nat" + sfx + "(" + p.nll + ".p, " + wk + ", " + ti + ")"
-  if not p.nlu: old = "vu_nget" + sfx + "(&" + p.nll + ", " + wk + ", " + ti + ", {n.line})"
+  if not p.nlu: old = "vu_nget" + sfx + "(&" + p.nll + ", " + wk + ", " + ti + ", {lnc(n.line)})"
   let ov = tmp(&g)
   var nv = ""
   var pre = ""
   if op == "+%" or op == "-%" or op == "*%": nv = "(int64_t)((uint64_t)" + ov + " " + op[0..1] + " (uint64_t)" + tv + ")"
   elif op == ">>>":
-    pre = "if ((uint64_t)" + tv + " > 63) vu_fail({n.line}, \"shift by %lld\", (long long)" + tv + "); "
+    pre = "if ((uint64_t)" + tv + " > 63) vu_fail({lnc(n.line)}, \"shift by %lld\", (long long)" + tv + "); "
     nv = "(int64_t)((uint64_t)" + ov + " >> " + tv + ")"
   else:
     let fname = int_op(op)
@@ -3242,7 +3242,7 @@ fn nl_assign(var g: G, n: Node, p: Place) -> Bool:
 fn n32_wrap(var g: G, p: Place, code: Str, line: Int) -> Str:
   if p.n32 == "": return code
   rep_check(&g, line, "store into Int32 " + p.n32)
-  return "vu_i32(" + code + ", {line}, " + cstr(p.n32) + ")"
+  return "vu_i32(" + code + ", {lnc(line)}, " + cstr(p.n32) + ")"
 
 # Is n `m[k] = m.get(k, d) + x` (or `- x`) on a map variable of Int or Float values, with the same
 # key both times (a variable, text, a literal, or a list element or field of those) and d and x
@@ -3311,7 +3311,7 @@ fn map_insert(var g: G, n: Node, mt: Str) -> Bool:
   if key == "Str" and not place(&g, ke).ok and not (ke.k == "str" and all_text(ke)):
     let kc = value(&g, ke, "Str")
     let kv = tmp(&g)
-    emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; vu_str " + kv + " = " + kc.code + "; vu_mtake_" + mg(g, mt) + "(&" + mp.code + ", &" + kv + ", " + tv + ", {n.line}); }}")
+    emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; vu_str " + kv + " = " + kc.code + "; vu_mtake_" + mg(g, mt) + "(&" + mp.code + ", &" + kv + ", " + tv + ", {lnc(n.line)}); }}")
     return false
   if key == "Str":
     let kvar = last_use(&g, ke)
@@ -3321,10 +3321,10 @@ fn map_insert(var g: G, n: Node, mt: Str) -> Bool:
       # (a key that must be copied anyway is copied by the map, and only when it's new)
       if not kc.startswith("vu_str_dup(") and not kc.startswith("vu_str_copy("):
         let kv = tmp(&g)
-        emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; vu_str " + kv + " = " + kc + "; " + mfn(g, "mtake", mt, ke) + "&" + mp.code + ", &" + kv + ", " + tv + ", {n.line}); }}")
+        emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; vu_str " + kv + " = " + kc + "; " + mfn(g, "mtake", mt, ke) + "&" + mp.code + ", &" + kv + ", " + tv + ", {lnc(n.line)}); }}")
         return false
   let kr = key_ref(&g, ke, key, n.line)
-  emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; " + mfn(g, "mset", mt, ke) + "&" + mp.code + ", " + kr + ", " + tv + ", {n.line}); }}")
+  emit(&g, "{{ " + ct(g, val) + " " + tv + " = " + c.code + "; " + mfn(g, "mset", mt, ke) + "&" + mp.code + ", " + kr + ", " + tv + ", {lnc(n.line)}); }}")
   return false
 
 # s |= t and s -= t: t's elements added to or removed from s in place; s &= t and s ^= t (and |= or -=
@@ -3347,7 +3347,7 @@ fn set_assign(var g: G, n: Node, p: Place) -> Bool:
   let m = mg(g, p.ty)
   let pv = tmp(&g)
   let bv = tmp(&g)
-  var act = "vu_mset_" + m + "(" + pv + ", @K, true, {n.line});"
+  var act = "vu_mset_" + m + "(" + pv + ", @K, true, {lnc(n.line)});"
   if op == "-": act = "vu_mremove_" + m + "(" + pv + ", @K);"
   let code = "({{ " + m + " *" + pv + " = &" + p.code + "; const " + m + " *" + bv + " = &(" + b.code + "); " + set_loop(&g, p.ty, bv, act) + " }})"
   let r = bw_end(&g, rhs, b, code, "~void")
@@ -3872,18 +3872,55 @@ fn only_indexed(e: Node, m: Str, k: Str) -> Bool:
 # expression that may change them is plain throughout. Maps are reached only through their variable
 # (no aliasing, no globals, closures can't change what they capture), so these are all the ways.
 
-# "chain" of e: a variable or a field chain of one ("e.owner"), else ""
+# "chain" of e: a variable, then fields and map entries by a variable ("e.owner", "c.locals[n]":
+# `name in c.locals[n]` then `c.locals[n][name]` find the inner entry once), else ""
 fn pf_chain(e: Node) -> Str:
   if e.k == "name": return e.name + ""
   if e.k == "field" and e.kids.len > 0:
     let b = pf_chain(e.kids[0])
     if b != "": return b + "." + e.name
+  if e.k == "index" and e.kids.len == 2 and e.kids[1].k == "name":
+    let b = pf_chain(e.kids[0])
+    if b != "": return b + "[" + e.kids[1].name + "]"
   return ""
 
 fn pf_root(c: Str) -> Str:
-  let d = find_byte(c, '.', 0)
-  if d < 0: return c + ""
-  return c[0..d]
+  for i in 0..c.len:
+    if c[i] == '.' or c[i] == '[': return c[0..i]
+  return c + ""
+
+# The steps of chain c after its root: ".f" for a field, "[n]" for the entry of variable n
+fn pf_steps(c: Str) -> [Str]:
+  var out: [Str] = []
+  var i = pf_root(c).len
+  while i < c.len:
+    var j = i + 1
+    while j < c.len and c[j] != '.' and c[j] != '[': j += 1
+    out.push(c[i..j])
+    i = j
+  return out
+
+# The variables chain c indexes its maps by
+fn pf_ivars(c: Str) -> [Str]:
+  var out: [Str] = []
+  for s in pf_steps(c):
+    if s.startswith("["): out.push(s[1..s.len - 1])
+  return out
+
+# The key of pair (chain mc, key variable kn) in pf_key: its variables by number, as a name may be
+# declared again in an inner block ("" when one isn't a variable here)
+fn pf_key_of(g: G, mc: Str, kn: Str) -> Str:
+  let rv = lookup(g, pf_root(mc))
+  let kv = lookup(g, kn)
+  if rv < 0 or kv < 0: return ""
+  var key = "{rv}|"
+  for s in pf_steps(mc):
+    if s.startswith("["):
+      let iv = lookup(g, s[1..s.len - 1])
+      if iv < 0: return ""
+      key = key + "[{iv}]"
+    else: key = key + s
+  return key + "|{kv}"
 
 # The pairs e reads ("chain|key" -> uses; w: the weight of one, 2 inside a loop)
 fn pf_count(e: Node, w: Int, var out: {Str: Int}):
@@ -3908,14 +3945,20 @@ fn pf_count(e: Node, w: Int, var out: {Str: Int}):
 # The type of chain mc from variable rv: a struct field at each step, or a Shared value's .value
 # ("" when it isn't one)
 fn pf_type(g: G, rv: Int, mc: Str) -> Str:
-  let fs = mc.split(".")
   var t = g.vars[rv].ty + ""
-  for j in 1..fs.len:
-    if tkind(g, t) == "shared" and fs[j] == "value":
+  for st in pf_steps(mc):
+    if st.startswith("["):
+      # (a map's entry by a variable of its key type)
+      let iv = lookup(g, st[1..st.len - 1])
+      if iv < 0 or tkind(g, t) != "map" or is_set(t) or map_key(t) != g.vars[iv].ty: return ""
+      t = map_val(t)
+      continue
+    let f = st[1..st.len]
+    if tkind(g, t) == "shared" and f == "value":
       t = inner_of(t)
       continue
     if tkind(g, t) != "struct": return ""
-    t = struct_field(g, t, fs[j])
+    t = struct_field(g, t, f)
     if t == "": return ""
   return t
 
@@ -3923,26 +3966,29 @@ fn pf_type(g: G, rv: Int, mc: Str) -> Str:
 # (root r) or key k: t is k, or under r and not a sibling of the chain or inside m[k]'s value
 fn pf_bad_target(t: Node, r: Str, mc: Str, k: Str) -> Bool:
   let rn = root_name_node(t)
-  if rn == "" or (rn != r and rn != k): return false
-  if rn == k: return true
-  # (the accessors from the root: ".f" fields, "[k]" for an index by name k, "[" any other)
+  if rn == "": return false
+  # (the key, or a variable the chain indexes a map by)
+  if rn == k or rn in pf_ivars(mc): return true
+  if rn != r: return false
+  # (the accessors from the root: ".f" fields, "[n]" for an index by name n, "[" any other)
   var path: [Str] = []
-  pf_path(t, k, &path)
-  let fs = mc.split(".")
-  # (fs[0] is the root; a Shared value's .unique is its .value, writable)
-  for j in 1..fs.len:
-    if j - 1 >= path.len: return true          # the chain, or a part of it, as a whole
-    if path[j - 1] != "." + fs[j] and not (fs[j] == "value" and path[j - 1] == ".unique"):
-      return not path[j - 1].startswith(".")   # a sibling field: not the map
-  if path.len < fs.len: return true
-  return path[fs.len - 1] != "[k]"              # m itself, or m[other]
+  pf_path(t, &path)
+  let fs = pf_steps(mc)
+  # (a Shared value's .unique is its .value, writable)
+  for j in 0..fs.len:
+    if j >= path.len: return true              # the chain, or a part of it, as a whole
+    if path[j] != fs[j] and not (fs[j] == ".value" and path[j] == ".unique"):
+      # (a sibling field: not the map; an entry by another name or expression may be the same one)
+      return not (path[j].startswith(".") and fs[j].startswith("."))
+  if path.len <= fs.len: return true
+  return path[fs.len] != "[" + k + "]"         # m itself, or m[other]
 
-# The accessors of t from its root: ".f" for a field, "[k]" for an index by name k, "[" for another
-fn pf_path(t: Node, k: Str, var out: [Str]):
+# The accessors of t from its root: ".f" for a field, "[n]" for an index by name n, "[" for another
+fn pf_path(t: Node, var out: [Str]):
   if t.k != "field" and t.k != "index" and t.k != "slice": return
-  pf_path(t.kids[0], k, &out)
+  pf_path(t.kids[0], &out)
   if t.k == "field": out.push("." + t.name)
-  elif t.k == "index" and t.kids.len == 2 and t.kids[1].k == "name" and t.kids[1].name == k: out.push("[k]")
+  elif t.k == "index" and t.kids.len == 2 and t.kids[1].k == "name": out.push("[" + t.kids[1].name + "]")
   else: out.push("[")
 
 fn pf_ro_method(m: Str) -> Bool:
@@ -3961,7 +4007,7 @@ fn pf_w(g: G, e: Node, r: Str, mc: Str, k: Str, kd: Str) -> Bool:
   if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len > 0:
     let x = e.kids[0].kids[0]
     let rn = root_name_node(x)
-    if rn != "" and (rn == r or rn == k):
+    if rn != "" and (rn == r or rn == k or rn in pf_ivars(mc)):
       var ro = false
       if pf_chain(x) == mc: ro = pf_ro_call(g, e.kids[0], "map")
       elif x.k == "name" and rn == k: ro = pf_ro_call(g, e.kids[0], kd)
@@ -3992,8 +4038,13 @@ fn pf_stmt_w(g: G, st: Node, r: Str, mc: Str, k: Str, kd: Str) -> Int:
 fn pf_if_w(g: G, n: Node, r: Str, mc: Str, k: Str, kd: Str) -> Int:
   if n.k != "if" or n.flag2 or n.op == "parmap" or n.op == "likely" or n.kids.len < 2 or n.kids[1].k != "block": return -1
   if pf_w(g, n.kids[0], r, mc, k, kd): return 2
-  if n.kids.len < 3 or n.kids[2].k == "block": return 0
-  return pf_if_w(g, n.kids[2], r, mc, k, kd)
+  if n.kids.len < 3: return 0
+  # (an elif is an else block holding the next if, which else_open makes in place with if_chain, not
+  # as a statement of that block: its condition is this statement's)
+  let e = n.kids[2]
+  if e.k == "block" and e.kids.len == 1 and e.kids[0].k == "if" and e.kids[0].elif_: return pf_if_w(g, e.kids[0], r, mc, k, kd)
+  if e.k == "block": return 0
+  return pf_if_w(g, e, r, mc, k, kd)
 
 fn pf_w_or2(g: G, st: Node, r: Str, mc: Str, k: Str, kd: Str) -> Int:
   if pf_w(g, st, r, mc, k, kd): return 2
@@ -4012,8 +4063,11 @@ fn pf_open(var g: G, st: Node, firsts: [Str]):
     let kd = tkind(g, g.vars[kv].ty)
     # (not at a statement whose lookups would be plain: a later one may open it)
     if pf_stmt_w(g, st, pf_root(mc), mc, kn, kd) == 2: continue
-    let key = "{rv}|" + mc + "|{kv}"
-    if key in g.pf_key: continue
+    let key = pf_key_of(g, mc, kn)
+    if key == "": continue
+    # (one open already and on: kept; one an enclosing statement turned off (it may change the pair
+    # while it runs) doesn't stop a fresh one for this block, whose statements come after that change)
+    if pf_live(g, key): continue
     let mt = pf_type(g, rv, mc)
     if mt == "" or tkind(g, mt) != "map" or is_set(mt) or map_key(mt) != g.vars[kv].ty: continue
     let ev = tmp(&g)
@@ -4025,15 +4079,18 @@ fn pf_open(var g: G, st: Node, firsts: [Str]):
     g.pf_vt.push(vt)
     g.pf_off.push(0)
 
+fn pf_live(g: G, key: Str) -> Bool:
+  for i in 0..g.pf_key.len:
+    if g.pf_key[i] == key and g.pf_off[i] == 0: return true
+  return false
+
 # The entry pointer for m[k] (map node me, key node ke), "" when none is kept or it is off here
 fn pf_ptr(g: G, me: Node, ke: Node) -> Str:
   if g.pf_key.len == 0 or g.par_on or ke.k != "name": return ""
   let mc = pf_chain(me)
   if mc == "": return ""
-  let rv = lookup(g, pf_root(mc))
-  let kv = lookup(g, ke.name)
-  if rv < 0 or kv < 0: return ""
-  let key = "{rv}|" + mc + "|{kv}"
+  let key = pf_key_of(g, mc, ke.name)
+  if key == "": return ""
   for i in 0..g.pf_key.len:
     if g.pf_key[i] == key and g.pf_off[i] == 0: return g.pf_ev[i] + ""
   return ""
@@ -4274,7 +4331,7 @@ fn cold_else(var g: G, n: Node, var ends: [Snap]):
         backs.push("memcpy(" + src + ", " + cb + " + " + off + ", sizeof(" + base + "));")
       off = off + " + sizeof(" + base + ")"
   g.ncold += 1
-  let fname = "fn_vu_cold{g.ncold}"
+  let fname = "fn_vu_cold" + fname_seq(&g)
   g.sigs.push("static __attribute__((noinline)) void " + fname + "(char *vu_cb)")
   g.bodies.push(join(pre, "\n") + "\n" + join(defs, "\n") + "\n" + text + "\n" + join(undefs, "\n") + "\n" + join(post, "\n"))
   emit(&g, "char *" + cb + " = vu_cold_box(" + off + ");")
@@ -4411,7 +4468,7 @@ fn s_range(var g: G, n: Node) -> Bool:
     else:
       step = tmp(&g)
       emit(&g, "int64_t " + step + " = " + sc.code + ";")
-      emit(&g, "if (" + step + " <= 0) vu_fail({n.line}, \"loop step must be positive, got %lld (to count down, write the step with a minus: by -n)\", (long long)" + step + ");")
+      emit(&g, "if (" + step + " <= 0) vu_fail({lnc(n.line)}, \"loop step must be positive, got %lld (to count down, write the step with a minus: by -n)\", (long long)" + step + ");")
   let cn = var_cname(&g, n.name)
   # (gathers through an index list, xs[idx[i]], fetched ahead: gpf_plan)
   var gpf_at = -1
@@ -4527,7 +4584,7 @@ fn s_range(var g: G, n: Node) -> Bool:
     g.ind = sind
     let text = join(wlines, "\n")
     g.npar += 1
-    let wf = "fn_vu_par{g.npar}"
+    let wf = "fn_vu_par" + fname_seq(&g)
     var ps: [Str] = []
     var tys: [Str] = []
     var args: [Str] = []
@@ -4688,10 +4745,10 @@ fn s_range(var g: G, n: Node) -> Bool:
       emit(&g, "uint64_t " + trips + " = " + ta + " < " + tb + " ? (uint64_t)" + tb + " - (uint64_t)" + ta + " : 0;")
       open(&g, "if (" + trips + " <= 4294967296u) {{")
       if recv.k == "name" and g.vars[lookup(g, fl)].nlw != "":
-        emit(&g, "if ((uint64_t)((" + lv + ").cap - (" + lv + ").len) < " + trips + ") vu_nreserve(&" + lv + ", 3, (int64_t)" + trips + " > (" + lv + ").cap ? (int64_t)" + trips + " : (" + lv + ").cap, {n.line});")
+        emit(&g, "if ((uint64_t)((" + lv + ").cap - (" + lv + ").len) < " + trips + ") vu_nreserve(&" + lv + ", 3, (int64_t)" + trips + " > (" + lv + ").cap ? (int64_t)" + trips + " : (" + lv + ").cap, {lnc(n.line)});")
         emit(&g, "int64_t *" + dv + " = (int64_t *)(" + lv + ").p + (" + lv + ").len;")
       else:
-        emit(&g, "if ((uint64_t)((" + lv + ").cap - (" + lv + ").len) < " + trips + ") vu_reserve_" + mg(g, lt) + "(&" + lv + ", (int64_t)" + trips + " > (" + lv + ").cap ? (int64_t)" + trips + " : (" + lv + ").cap, {n.line});")
+        emit(&g, "if ((uint64_t)((" + lv + ").cap - (" + lv + ").len) < " + trips + ") vu_reserve_" + mg(g, lt) + "(&" + lv + ", (int64_t)" + trips + " > (" + lv + ").cap ? (int64_t)" + trips + " : (" + lv + ").cap, {lnc(n.line)});")
         emit(&g, ct(g, inner_of(lt)) + " *" + dv + " = (" + lv + ").data + (" + lv + ").len;")
       let pb = n.kids[n.kids.len - 1]
       let pid = pb.kids[push_at(pb)].kids[0].id
@@ -4757,7 +4814,7 @@ fn s_range_down(var g: G, n: Node) -> Bool:
   else:
     m = tmp(&g)
     emit(&g, "int64_t " + m + " = " + mc.code + ";")
-    emit(&g, "if (" + m + " <= 0) vu_fail({n.line}, \"loop step must be negative, got %lld (a step written with a minus counts down)\", (long long)(0 - (uint64_t)" + m + "));")
+    emit(&g, "if (" + m + " <= 0) vu_fail({lnc(n.line)}, \"loop step must be negative, got %lld (a step written with a minus counts down)\", (long long)(0 - (uint64_t)" + m + "));")
   let cn = var_cname(&g, n.name)
   var header = ""
   if not n.flag:
@@ -6562,8 +6619,9 @@ fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s
   g.vdepth += 1
   if spec:
     g.nvf += 1
-    let fv = "vu_vf{g.nvf}"
-    let bad = "vu_vfbad{g.nvf}"
+    let vk = fname_seq(&g)
+    let fv = "vu_vf" + vk
+    let bad = "vu_vfbad" + vk
     let start = g.lines.len
     emit(&g, "static int " + bad + ";   /* this loop failed once: don't try it again */")
     emit(&g, "uint64_t " + fv + " = 0;")
@@ -6587,7 +6645,7 @@ fn vcopies(var g: G, n: Node, header: Str, cn: Str, before: Snap, plan: VPlan, s
         if a.name == name and not (a.id in plan.ids):
           tracked = true
       if not tracked: continue
-      let mx = "vu_vf_mx{g.nvf}_{mxs.len}"
+      let mx = "vu_vfmx{mxs.len}" + vk
       emit(&g, "uint64_t " + mx + " = 0;")
       mxs.push(mx)
       for a in s.accs:
@@ -8933,7 +8991,7 @@ fn each_split(var g: G, n: Node) -> Bool:
   else:
     # (a piece is a view, which dropping leaves alone, unless a for var loop puts a new Str there)
     if kind == "chars": emit(&g, "vu_str " + pc + "; if (!vu_char_view(&(" + rc + "), &" + pos + ", &" + pc + ")) break;")
-    else: emit(&g, "vu_str " + pc + "; if (!vu_split_view(&(" + rc + "), " + sep + ", &" + pos + ", &" + pc + ", {n.line})) break;")
+    else: emit(&g, "vu_str " + pc + "; if (!vu_split_view(&(" + rc + "), " + sep + ", &" + pos + ", &" + pc + ", {lnc(n.line)})) break;")
     let pv = new_var(&g, "$", "Str", pc, "local", true, false, n.line)
     order_push(&g, pv)
   var en = n.name
@@ -9187,7 +9245,7 @@ fn cf_push(var g: G, n: Node, st: Node) -> Bool:
   emit(&g, "int64_t vu_cn = " + bv + " - " + av + ";")
   # (room as the pushes would make it: at least doubling when it grows, so a copy loop run again and
   # again onto the same list (a few elements each time) doesn't copy the whole list each time)
-  emit(&g, "if (vu_cn > (" + rp.code + ").cap - (" + rp.code + ").len) vu_reserve_" + mg(g, rt_) + "(&" + rp.code + ", vu_cn > (" + rp.code + ").cap ? vu_cn : (" + rp.code + ").cap, {n.line});")
+  emit(&g, "if (vu_cn > (" + rp.code + ").cap - (" + rp.code + ").len) vu_reserve_" + mg(g, rt_) + "(&" + rp.code + ", vu_cn > (" + rp.code + ").cap ? vu_cn : (" + rp.code + ").cap, {lnc(n.line)});")
   emit(&g, "if (vu_cn) vu_move_small((" + rp.code + ").data + (" + rp.code + ").len, (" + mp.code + ").data + " + av + ", (size_t)vu_cn * sizeof(*(" + mp.code + ").data));")
   emit(&g, "(" + rp.code + ").len += vu_cn;")
   close(&g)
@@ -9525,6 +9583,8 @@ fn stack_let(var g: G, n: Node, ty: Str) -> Bool:
   let cnt = stack_count(g, e)
   let bytes = cnt * csize(g, et)
   if cnt <= 0 or bytes > 1024 or g.stack_bytes + bytes > g.stack_budget: return false
+  # (the literal's type as the first pass saw it: the struct-of-arrays rewrite reads it, c4b_soa.vu)
+  if g.ety_on: ety_put(&g, e, "[" + et + "]")
   g.stack_bytes += bytes
   let lt = reg(&g, "[" + et + "]")
   let ec = ct(g, et)

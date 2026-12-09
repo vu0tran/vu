@@ -1,0 +1,40 @@
+# attack: nested-map pairs fused around a par loop (whose body reads nested entries plainly, on several threads) and read through a Shared handle in spawned tasks
+# expect: output 307 114512 1830
+fn work(own sm: Shared[{Int: {Int: Int}}], n: Int, k: Int, own ch: Chan[Int]):
+  var t = 0
+  if n in sm.value and k in sm.value[n]:
+    t += sm.value[n][k]
+    t += sm.value[n][k] * 2
+  ch.send(t)
+
+fn main() throws:
+  var m: {Int: {Int: Int}} = {}
+  for a in 0..8:
+    m[a] = {}
+    for b in 0..50: m[a][b] = a * 100 + b
+  let n = 3
+  let k = 7
+  var pre = ""
+  var out: [Int] = []
+  for i in 0..64: out.push(0)
+  if n in m and k in m[n]:
+    let base = m[n][k]
+    par for i in 0..64:
+      var t = 0
+      let a = i % 8
+      let b = i % 50
+      if a in m and b in m[a]:
+        t += m[a][b]
+        t += m[a][b] * 3
+      out[i] = t + base
+    pre = "{m[n][k]}"
+  var tot = 0
+  for x in out: tot += x
+  pre = pre + " {tot}"
+  let sm = share(m)
+  let ch: Chan[Int] = chan(4)
+  for z in 0..4:
+    spawn work(sm, z, z + 1, ch)
+  var s2 = 0
+  for z in 0..4: s2 += ch.recv()?
+  print(pre + " {s2}")

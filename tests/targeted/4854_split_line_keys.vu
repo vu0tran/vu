@@ -1,0 +1,18 @@
+# attack: two functions whose names hash to the same key for their lines (k483 and k639: sp_lkey 516677), each failing on an offset of its own: the later name takes another key, and a panic in either reports its own line, split and whole (run_split.sh)
+# expect: panic index 9 out of bounds for a list of length 2
+fn k483(xs: [Int], i: Int) -> Int:
+  var t = 0
+  for x in xs: t += x
+  if i > 100: return xs[i - 100]
+  return t + i
+
+fn k639(xs: [Int], i: Int) -> Int:
+  var t = 1
+  for x in xs: t *= x + 1
+  let u = t + i
+  return xs[i] + u
+
+fn main():
+  let xs = [4, 5]
+  print("{k483(xs, 101)} {k483(xs, 3)} {k639(xs, 1)}")
+  print("{k639(xs, 9)}")

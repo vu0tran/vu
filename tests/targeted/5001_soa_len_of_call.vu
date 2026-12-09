@@ -1,0 +1,17 @@
+# attack: .len of a [P] that is a call's result (in a statement or a closure): the rewrite would take a part out of a temporary (make(k).x.len, rejected), so P's lists stay whole; before Round 19B the build failed
+# expect: output 4950 4 6
+type P:
+  x, y, z: Int
+
+fn make(n: Int) -> [P]:
+  var ps: [P] = []
+  for i in 0..n: ps.push(P(i, i * 2, 1))
+  return ps
+
+fn main():
+  let ps = make(100)
+  var sx = 0
+  for i in 0..ps.len: sx += ps[i].x
+  let n = make(4).len
+  let f = fn(k: Int) => make(k).len
+  print("{sx} {n} {f(6)}")

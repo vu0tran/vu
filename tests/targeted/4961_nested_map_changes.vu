@@ -1,0 +1,53 @@
+# attack: m[n][k] fused while the block changes things between reads: an insert of k into m[n], m[n] replaced, k removed, an insert into the outer map, n reassigned and changed through &, an alias of n used as the index, a loop of in-place updates, inner growth by a callee and by a loop (rehash), swap of m[n], m reassigned whole
+# expect: output false true 1 2 true true false -1 false -3 true 9 14 40 true false 6 40 41 43 43 51 49 43 251 false -9 43 77 43 5 true
+fn bump(var x: Int):
+  x += 1
+
+fn grow(var m: {Int: {Int: Int}}, n: Int):
+  for j in 0..50: m[n][j + 1000] = j
+
+fn mut(var m: {Int: {Int: Int}}, n0: Int, k: Int) -> Str:
+  var n = n0
+  var log: [Str] = []
+  log.push("{k in m[n]}")
+  m[n][k] = 1
+  log.push("{k in m[n]} {m[n][k]}")
+  m[n] = {k: 2}
+  log.push("{m[n][k]} {k in m[n]}")
+  let gone = m[n].remove(k)
+  log.push("{gone} {k in m[n]} {m[n].get(k, -1)}")
+  m[n + 1] = {k: 9}
+  log.push("{k in m[n]} {m[n].get(k, -3)}")
+  n = n + 1
+  log.push("{k in m[n]} {m[n][k]}")
+  m[n][k] += 5
+  log.push("{m[n][k]}")
+  let n2 = n
+  m[n2][k] = 40
+  log.push("{m[n][k]} {k in m[n]}")
+  bump(&n)
+  log.push("{n in m} {n}")
+  n = n - 1
+  for i in 0..3:
+    m[n][k] = m[n][k] + i
+    log.push("{m[n][k]}")
+  grow(&m, n)
+  log.push("{m[n][k]} {m[n].len} {m[n][1049]}")
+  for j in 0..200: m[n][j + 2000] = j
+  log.push("{m[n][k]} {m[n].len}")
+  if k in m[n]:
+    let n1 = n - 1
+    log.push("{k in m[n1]} {m[n1].get(k, -9)}")
+  log.push("{m[n][k]}")
+  var other: {Int: Int} = {k: 77}
+  swap(&m[n], &other)
+  log.push("{m[n][k]} {other[k]}")
+  m = {}
+  m[n] = {k: 5}
+  log.push("{m[n][k]} {k in m[n]}")
+  return " ".join(log)
+
+fn main():
+  var m: {Int: {Int: Int}} = {}
+  m[4] = {}
+  print(mut(&m, 4, 7))

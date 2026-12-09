@@ -1,0 +1,36 @@
+# attack: Str-key nested maps (hash cache) read twice inside a block whose enclosing while condition and if condition change the struct through & (the block opens fresh entries each time): in-place updates, misses, entries replaced between iterations
+# expect: output a.x=0 0 a.y=0 0 a.z1:-1 a.z3:-1 a.z5:-1 b.x:-1 b.y:-1 b.z1=1 10 b.z3:-1 b.z5:-1 c.x=2 20 c.y=4 40 c.z1:-1 c.z3:-1 c.z5:-1 d.x:-1 d.y:-1 d.z1=100 1000 d.z3=3 30 d.z5:-1 a.x=4 40 a.y=8 80 a.z1:-1 a.z3:-1 a.z5:-1 b.x:-1 b.y:-1 b.z1=10 100 b.z3:-1 b.z5=5 50 40 80
+type S:
+  tab: {Str: {Str: Int}}
+  order: [Str]
+
+fn step(var s: S, var i: Int) -> Bool:
+  i += 1
+  if i >= s.order.len: return false
+  let o = s.order[i]
+  if i % 2 == 0: s.tab[o] = {"x": i, "y": i * 2}
+  else: s.tab[o]["z" + "{i}"] = i
+  return true
+
+fn walk(var s: S, keys: [Str]) -> Str:
+  var i = -1
+  var out: [Str] = []
+  while step(&s, &i):
+    let o = s.order[i]
+    for k in keys:
+      if k in s.tab[o]:
+        out.push("{o}.{k}={s.tab[o][k]}")
+        s.tab[o][k] = s.tab[o][k] * 10
+        out.push("{s.tab[o][k]}")
+      else: out.push("{o}.{k}:{s.tab[o].get(k, -1)}")
+  if step(&s, &i) or true:
+    let o = s.order[0]
+    let k = "x"
+    if k in s.tab[o]: out.push("{s.tab[o][k]}")
+    if "y" in s.tab[o]: out.push("{s.tab[o]["y"]}")
+  return " ".join(out)
+
+fn main():
+  var s = S({}, ["a", "b", "c", "d", "a", "b"])
+  for o in ["a", "b", "c", "d"]: s.tab[o] = {"z1": 100}
+  print(walk(&s, ["x", "y", "z1", "z3", "z5"]))
