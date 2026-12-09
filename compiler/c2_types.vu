@@ -361,6 +361,7 @@ type G:
   oc_base: {Str: Str} = {}   # copy -> the function it copies
   oc_live: Bool = false      # (while build's queue runs: a copy asked for later would never be made)
   oc_off: Bool = false       # (VU_OC=0)
+  wp_dump: Str = ""          # (VU_WPDUMP=prefix: the write paths of the functions whose names start with it, to stderr)
   fr_off: Bool = false       # (VU_FLD_REST=0: fld_rest_last off)
   # Lent lists (see c4_stmt.vu): a function returning a list of plain values whose every return is a
   # slice of a read-only parameter's list, [], or a call to another such function (vl_prepare)
@@ -376,6 +377,9 @@ type G:
   # What a function may change under each of its var parameters (wp_prepare): name#j -> the paths
   # (soft_path's form; "" all of it); absent: anything. A call passing &x changes only those under x.
   wp: {Str: [Str]} = {}
+  # Functions that put an own parameter, unchanged, at one path of what they return on every return
+  # (wo_prepare: fn parser(own t: Ast, ...) -> P: var p = P(t, ...) ... return p): name#j -> the path
+  wo: {Str: Str} = {}
   bpred: {Str: Node} = {}    # fn f(c: Byte, ...) -> Bool: return <tests of its Bytes>: name -> that expression (bp_prepare)
   wsub: [Str] = []           # (write_check: the paths under the place that change, while wsub_on)
   wsub_on: Bool = false

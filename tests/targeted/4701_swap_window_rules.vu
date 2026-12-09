@@ -1,0 +1,332 @@
+# attack: swap windows' rules: a '?' failure between the swaps, a callee replacing the value, windows in a loop, a struct literal with named fields, a placement through two constructors, a constructor that writes the value it keeps, the local filled itself, the local passed whole to a read-only parameter, constant and local indexes, a map element taken out while the map grows
+# expect: output 0:pkg0-name1-long-enough-to-be-on-the-heap!5|5,3;pkg0-name2-long-enough-to-be-on-the-heap|pkg0-name2-long-enough-to-be-on-the-heap?5;1:pkg0-name1-long-enough-to-be-on-the-heap!0|0,3;pkg0-name2-long-enough-to-be-on-the-heap|pkg0-name2-long-enough-to-be-on-the-heap?0;2:pkg0-name1-long-enough-to-be-on-the-heap!0|0,3;pkg0-name2-long-enough-to-be-on-the-heap|pkg0-name2-long-enough-to-be-on-the-heap?0;3:pkg0-name1-long-enough-to-be-on-the-heap!123|123,3;pkg0-name2-long-enough-to-be-on-the-heap|pkg0-name2-long-enough-to-be-on-the-heap?123;4:pkg0-name1-long-enough-to-be-on-the-heap!43|43,3;pkg0-name2-long-enough-to-be-on-the-heap|pkg0-name2-long-enough-to-be-on-the-heap?43;5:pkg0-name1-long-enough-to-be-on-the-heap!43|43,3;pkg0-name2-long-enough-to-be-on-the-heap|pkg0-name2-long-enough-to-be-on-the-heap?43;6:pkg0-name1-long-enough-to-be-on-the-heap!44|44,3;pkg0-name2-long-enough-to-be-on-the-heap|pkg0-name2-long-enough-to-be-on-the-heap?44;7:pkg0-name1-long-enough-to-be-on-the-heap!43|43,3;pkg0-name2-long-enough-to-be-on-the-heap|pkg0-name2-long-enough-to-be-on-the-heap?43;8:pkg0-name1-long-enough-to-be-on-the-heap!46|46,3;pkg0-name2-long-enough-to-be-on-the-heap|pkg0-name2-long-enough-to-be-on-the-heap?46;9:pkg0-name1-long-enough-to-be-on-the-heap!43|43,3;pkg0-name2-long-enough-to-be-on-the-heap|pkg0-name2-long-enough-to-be-on-the-heap?43;10:pkg0-name1-long-enough-to-be-on-the-heap!43|43,3;pkg0-name2-long-enough-to-be-on-the-heap|pkg0-name2-long-enough-to-be-on-the-heap?43;map1-name1-long-enough-to-be-on-the-heap!43,42
+type Ast:
+  names: [Str]
+  k: [Int]
+
+type Pk:
+  t: Ast
+  label: Str
+
+type Prog:
+  pk: [Pk]
+  m: {Str: Pk}
+
+type Parser:
+  t: Ast
+  pos: Int
+
+fn new_ast() -> Ast:
+  return Ast([], [])
+
+fn parser(own t: Ast, pos: Int) -> Parser:
+  var p = Parser(t, pos)
+  p.pos += 1
+  return p
+
+# a summary through another constructor
+fn parser2(own t: Ast) -> Parser:
+  return parser(t, 1)
+
+# writes under the value after placing it: no summary
+fn parser_push(own t: Ast) -> Parser:
+  var p = Parser(t, 0)
+  p.t.names.push("pushed-by-ctor-long-enough-to-be-on-the-heap")
+  return p
+
+fn fill(var p: Parser, n: Int):
+  for i in 0..n:
+    p.t.names.push("added-{i}-{p.pos}-long-enough-to-be-on-the-heap")
+    p.t.k.push(i)
+
+fn reset(var p: Parser):
+  p.t = new_ast()
+
+fn need(n: Int) -> Int throws:
+  if n > 3: fail "too big: {n}"
+  return n
+
+fn peek_names(t: Ast) -> Int:
+  return t.names.len
+
+# a '?' between the swaps
+fn add_try(var g: Prog, pi: Int, n: Int) throws:
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  var ps = parser(t, 7)
+  fill(&ps, n)
+  let x = need(n)?
+  ps.pos = x
+  swap(&ps.t, &g.pk[pi].t)
+
+fn add_try_h(var g: Prog, pi: Int, n: Int):
+  add_try(&g, pi, n) else return
+
+# a callee replacing the value in the window
+fn add_reset(var g: Prog, pi: Int, n: Int):
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  var ps = parser(t, 7)
+  fill(&ps, n)
+  reset(&ps)
+  swap(&ps.t, &g.pk[pi].t)
+
+# windows in a loop's body
+fn add_loop(var g: Prog, pi: Int, n: Int):
+  for r in 0..3:
+    var t = new_ast()
+    swap(&t, &g.pk[pi].t)
+    var ps = parser(t, r)
+    fill(&ps, n)
+    swap(&ps.t, &g.pk[pi].t)
+
+# a struct literal with named fields
+fn add_named(var g: Prog, pi: Int, n: Int):
+  var t = new_ast()
+  swap(&g.pk[pi].t, &t)
+  var ps = Parser(pos: 3, t: t)
+  fill(&ps, n)
+  swap(&g.pk[pi].t, &ps.t)
+
+fn add_chain(var g: Prog, pi: Int, n: Int):
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  var ps = parser2(t)
+  fill(&ps, n)
+  swap(&ps.t, &g.pk[pi].t)
+
+fn add_ctorpush(var g: Prog, pi: Int, n: Int):
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  var ps = parser_push(t)
+  fill(&ps, n)
+  swap(&ps.t, &g.pk[pi].t)
+
+# the local itself filled, then put back, with no parser
+fn add_bare(var g: Prog, pi: Int, n: Int):
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  for i in 0..n: t.names.push("bare-{i}-long-enough-to-be-on-the-heap")
+  swap(&t, &g.pk[pi].t)
+
+# the local passed whole to a read-only parameter in the window
+fn add_ro(var g: Prog, pi: Int, n: Int):
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  let c = peek_names(t)
+  for i in 0..n + c: t.names.push("ro-{i}-long-enough-to-be-on-the-heap")
+  swap(&t, &g.pk[pi].t)
+
+# a constant index
+fn add_const(var g: Prog, n: Int):
+  var t = new_ast()
+  swap(&t, &g.pk[0].t)
+  var ps = parser(t, 2)
+  fill(&ps, n)
+  swap(&ps.t, &g.pk[0].t)
+
+# an index that is a local, not a parameter
+fn add_local_idx(var g: Prog, n: Int):
+  let pi = n - n
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  var ps = parser(t, 2)
+  fill(&ps, n)
+  swap(&ps.t, &g.pk[pi].t)
+
+# a map element taken out while the map grows (and rehashes) in the window
+fn add_map(var g: Prog, key: Str, n: Int):
+  var t = new_ast()
+  swap(&t, &g.m[key].t)
+  var ps = parser(t, 4)
+  for i in 0..n: g.m["extra-{i}"] = Pk(new_ast(), "x{i}")
+  fill(&ps, n)
+  swap(&ps.t, &g.m[key].t)
+
+fn m0(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  add_try_h(&g, 0, 2)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+fn l0(var g: Prog, name: Str) -> Str:
+  add_try_h(&g, 0, 2)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+fn m1(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  add_try_h(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+fn l1(var g: Prog, name: Str) -> Str:
+  add_try_h(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+fn m2(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  add_reset(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+fn l2(var g: Prog, name: Str) -> Str:
+  add_reset(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+fn m3(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  add_loop(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+fn l3(var g: Prog, name: Str) -> Str:
+  add_loop(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+fn m4(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  add_named(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+fn l4(var g: Prog, name: Str) -> Str:
+  add_named(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+fn m5(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  add_chain(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+fn l5(var g: Prog, name: Str) -> Str:
+  add_chain(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+fn m6(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  add_ctorpush(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+fn l6(var g: Prog, name: Str) -> Str:
+  add_ctorpush(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+fn m7(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  add_bare(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+fn l7(var g: Prog, name: Str) -> Str:
+  add_bare(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+fn m8(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  add_ro(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+fn l8(var g: Prog, name: Str) -> Str:
+  add_ro(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+fn m9(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  add_const(&g, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+fn l9(var g: Prog, name: Str) -> Str:
+  add_const(&g, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+fn m10(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  add_local_idx(&g, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+fn l10(var g: Prog, name: Str) -> Str:
+  add_local_idx(&g, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+fn mmap(var g: Prog) -> Str:
+  let nm = g.m["k1"].t.names[1] + ""
+  add_map(&g, "k1", 40)
+  return nm + "!" + "{g.m["k1"].t.names.len},{g.m.len}"
+
+fn mk_prog() -> Prog:
+  var g = Prog([], {})
+  for p in 0..2:
+    var a = new_ast()
+    for i in 0..3: a.names.push("pkg{p}-name{i}-long-enough-to-be-on-the-heap")
+    g.pk.push(Pk(a, "p{p}"))
+  for p in 0..2:
+    var a = new_ast()
+    for i in 0..3: a.names.push("map{p}-name{i}-long-enough-to-be-on-the-heap")
+    g.m["k{p}"] = Pk(a, "m{p}")
+  return g
+
+fn main():
+  var out: [Str] = []
+  var g0 = mk_prog()
+  out.push("0:" + m0(&g0) + "|" + "{g0.pk[0].t.names.len},{g0.pk[1].t.names.len}")
+  var h0 = mk_prog()
+  let v0 = h0.pk[0].t.names[2] + ""
+  let r0 = l0(&h0, v0)
+  out.push(v0 + "|" + r0)
+  var g1 = mk_prog()
+  out.push("1:" + m1(&g1) + "|" + "{g1.pk[0].t.names.len},{g1.pk[1].t.names.len}")
+  var h1 = mk_prog()
+  let v1 = h1.pk[0].t.names[2] + ""
+  let r1 = l1(&h1, v1)
+  out.push(v1 + "|" + r1)
+  var g2 = mk_prog()
+  out.push("2:" + m2(&g2) + "|" + "{g2.pk[0].t.names.len},{g2.pk[1].t.names.len}")
+  var h2 = mk_prog()
+  let v2 = h2.pk[0].t.names[2] + ""
+  let r2 = l2(&h2, v2)
+  out.push(v2 + "|" + r2)
+  var g3 = mk_prog()
+  out.push("3:" + m3(&g3) + "|" + "{g3.pk[0].t.names.len},{g3.pk[1].t.names.len}")
+  var h3 = mk_prog()
+  let v3 = h3.pk[0].t.names[2] + ""
+  let r3 = l3(&h3, v3)
+  out.push(v3 + "|" + r3)
+  var g4 = mk_prog()
+  out.push("4:" + m4(&g4) + "|" + "{g4.pk[0].t.names.len},{g4.pk[1].t.names.len}")
+  var h4 = mk_prog()
+  let v4 = h4.pk[0].t.names[2] + ""
+  let r4 = l4(&h4, v4)
+  out.push(v4 + "|" + r4)
+  var g5 = mk_prog()
+  out.push("5:" + m5(&g5) + "|" + "{g5.pk[0].t.names.len},{g5.pk[1].t.names.len}")
+  var h5 = mk_prog()
+  let v5 = h5.pk[0].t.names[2] + ""
+  let r5 = l5(&h5, v5)
+  out.push(v5 + "|" + r5)
+  var g6 = mk_prog()
+  out.push("6:" + m6(&g6) + "|" + "{g6.pk[0].t.names.len},{g6.pk[1].t.names.len}")
+  var h6 = mk_prog()
+  let v6 = h6.pk[0].t.names[2] + ""
+  let r6 = l6(&h6, v6)
+  out.push(v6 + "|" + r6)
+  var g7 = mk_prog()
+  out.push("7:" + m7(&g7) + "|" + "{g7.pk[0].t.names.len},{g7.pk[1].t.names.len}")
+  var h7 = mk_prog()
+  let v7 = h7.pk[0].t.names[2] + ""
+  let r7 = l7(&h7, v7)
+  out.push(v7 + "|" + r7)
+  var g8 = mk_prog()
+  out.push("8:" + m8(&g8) + "|" + "{g8.pk[0].t.names.len},{g8.pk[1].t.names.len}")
+  var h8 = mk_prog()
+  let v8 = h8.pk[0].t.names[2] + ""
+  let r8 = l8(&h8, v8)
+  out.push(v8 + "|" + r8)
+  var g9 = mk_prog()
+  out.push("9:" + m9(&g9) + "|" + "{g9.pk[0].t.names.len},{g9.pk[1].t.names.len}")
+  var h9 = mk_prog()
+  let v9 = h9.pk[0].t.names[2] + ""
+  let r9 = l9(&h9, v9)
+  out.push(v9 + "|" + r9)
+  var g10 = mk_prog()
+  out.push("10:" + m10(&g10) + "|" + "{g10.pk[0].t.names.len},{g10.pk[1].t.names.len}")
+  var h10 = mk_prog()
+  let v10 = h10.pk[0].t.names[2] + ""
+  let r10 = l10(&h10, v10)
+  out.push(v10 + "|" + r10)
+  var gm = mk_prog()
+  out.push(mmap(&gm))
+  print(";".join(out))

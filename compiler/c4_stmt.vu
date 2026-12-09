@@ -3056,7 +3056,18 @@ fn s_assign(var g: G, n: Node) -> Bool:
   if target.k == "index" and n.op == "=":
     let mt = probe_type(&g, target.kids[0])
     if is_set(mt): err(g, n.line, "a set has no values to assign; add an element with s.add(x)")
-    if mt != "" and tkind(g, mt) == "map": return map_insert(&g, n, mt)
+    if mt != "" and tkind(g, mt) == "map":
+      # m[k] = m[k] + x (- or *, Int or Float values, x a literal or a variable): m[k] += x, one lookup
+      # for the value's place instead of a read and an insert. Both read m[k] first (a missing key
+      # stops the program the same way), and x can't fail or change anything.
+      if rhs.k == "bin" and (rhs.op == "+" or rhs.op == "-" or rhs.op == "*") and rhs.kids.len == 2 and same_key(rhs.kids[0], target) and (map_val(mt) == "Int" or map_val(mt) == "Float") and plain_operand(rhs.kids[1], root_name_node(target.kids[0])) and not (rhs.kids[1].k == "name" and lookup(g, rhs.kids[1].name) < 0):
+        let mp = place(&g, target.kids[0])
+        if mp.ok and not mp.ro and mp.root >= 0 and g.vars[mp.root].mutable and g.vars[mp.root].frozen.len == 0:
+          var m = copy_node(n)
+          m.op = rhs.op + "="
+          m.kids[1] = copy_node(rhs.kids[1])
+          return s_assign(&g, m)
+      return map_insert(&g, n, mt)
   if n.op == "=" and target.k == "name" and rhs.k == "bin" and rhs.op == "+" and probe_type(&g, target) == "Str":
     # s = s + a (+ b ...): s += a (+ b ...), appending in place instead of copying s each time (a loop
     # of s = s + x was quadratic); only when the rest doesn't mention s
@@ -3892,11 +3903,15 @@ fn pf_count(e: Node, w: Int, var out: {Str: Int}):
   for x in e.kids:
     if x.kids.len > 0: pf_count(x, w2, &out)
 
-# The type of chain mc from variable rv: a struct field at each step ("" when it isn't one)
+# The type of chain mc from variable rv: a struct field at each step, or a Shared value's .value
+# ("" when it isn't one)
 fn pf_type(g: G, rv: Int, mc: Str) -> Str:
   let fs = mc.split(".")
   var t = g.vars[rv].ty + ""
   for j in 1..fs.len:
+    if tkind(g, t) == "shared" and fs[j] == "value":
+      t = inner_of(t)
+      continue
     if tkind(g, t) != "struct": return ""
     t = struct_field(g, t, fs[j])
     if t == "": return ""
@@ -3912,10 +3927,10 @@ fn pf_bad_target(t: Node, r: Str, mc: Str, k: Str) -> Bool:
   var path: [Str] = []
   pf_path(t, k, &path)
   let fs = mc.split(".")
-  # (fs[0] is the root)
+  # (fs[0] is the root; a Shared value's .unique is its .value, writable)
   for j in 1..fs.len:
     if j - 1 >= path.len: return true          # the chain, or a part of it, as a whole
-    if path[j - 1] != "." + fs[j]:
+    if path[j - 1] != "." + fs[j] and not (fs[j] == "value" and path[j - 1] == ".unique"):
       return not path[j - 1].startswith(".")   # a sibling field: not the map
   if path.len < fs.len: return true
   return path[fs.len - 1] != "[k]"              # m itself, or m[other]

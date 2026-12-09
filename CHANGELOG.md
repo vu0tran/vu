@@ -13757,3 +13757,103 @@ were measured before the `from_json` fix, which only turns moves back into copie
 All new tests pass try.sh (sanitizers clean, same output, no C warnings) and match the base compiler
 and `vu run`. build.sh reached its fixed point; the seed compiles with `-fbracket-depth=245`. The
 full gate wasn't run (left to the coordinator); Linux/gcc wasn't measured.
+
+## Round 17A: restored-by-the-end write paths, one lookup for map updates (branch vu-r17a)
+
+Two targets: Round 16D's unfinished target 3 (vgolint's tc.vu:1989 soft copies) and vtsc's Int-key
+maps.
+
+### Target 1: fields swapped out and back ("restored by the end of the call")
+
+16D's guess was that `add_src` only parks `g.pk[pi].t` in a temporary. It doesn't: while the field
+is swapped out, `add_src` appends to the parked AST (`ensure_file` → `add_parsed` → `ast.append` on
+the same package). What makes the copy at tc.vu:1989 unnecessary is that the view there is a lent
+by-value header (`@` paths, `vu_str_lend`): a push to a list above it doesn't overlap (Round 16D's
+`soft_overlap`). So the summary has to say *what* happens to the field during the window, not that
+nothing does.
+
+- **Swap windows (`wn_*`, c5_build.vu).** In a function body, `swap(&P, &A)` where P is a place
+  rooted in a parameter with stable indices (read-only parameters or int literals) and A a local,
+  followed at the same block level by `swap(&P, &A)` (either order) that puts it back, with no
+  return, `fail`, `break`, `continue` or `?` in between. The statements between are walked
+  (`wn_walk`): every write through A (or through a local A moved into: `let b = A` into a struct
+  literal or an `own` parameter whose placement `wo_prepare` proved) becomes a path under P
+  (`.+` for push/reserve), and calls passing `&A.x` become new `WpCall` entries (`sub`, with the
+  place they're rebased to) resolved in the fixed point. The two swaps themselves add nothing.
+  Anything else (A read whole, a lambda mentioning A, a cut path, a reassignment) gives up, and
+  the function keeps the whole-place write it always had.
+- **`own` parameter placement (`wo_prepare`).** For an `own` struct parameter returned at the end
+  inside a struct literal field (the only return), where it ends up: `name#j -> .f_field`. Used
+  only by the swap windows.
+- `VU_WPDUMP=prefix` prints the write paths (and placements) of functions whose name starts with
+  prefix to stderr (debugging).
+
+vgolint (instrumented build, every `vu_str_copy`/`vu_str_dup` counted): tc.vu dups 596,930 →
+150,461; all copies 1,807,494 → 1,361,025. Instructions: -0.37% (5 runs), -0.52% for vgolint10.
+
+### Target 2: vtsc's Int-key maps
+
+Counted with an instrumented build (every map call by Vu line and op, 3000-file gx run, --jobs 1):
+10.37 M Int-key map operations and 1.57 M `SharedMap` operations. The biggest are memo-style
+caches read once or twice per call (`bind.vu:2153` nested `locals[n][name]`, 775 k; `rel.vu:39`
+`rel_cache.get`, 770 k; `tyops.vu:19` `tcache.get` on a SharedMap, 1.38 M), where the cost is the
+hash and the cache miss of a big table, not double lookups or growth. The double lookups that were
+there come from two patterns the compiler didn't fuse:
+
+- **`m[k] = m[k] OP x`** (`+ - *`, Int or Float values, x a literal or a variable that isn't the
+  map) compiles as `m[k] OP= x`: one lookup for the value's place instead of a read and an insert.
+  Both read `m[k]` first, so a missing key stops the program at the same line. In a run of probe-fused
+  statements the place is the fused one (three updates of `m[k]` in a row: one lookup).
+- **Probe fusion through `Shared[T].value`**: `if k in c.bd.value.m: ... c.bd.value.m[k]` was two
+  lookups (pf_type wanted a struct field at each step); `.value` now counts as a step, and a write
+  through `.unique` to the same chain ends the fusion like any write.
+
+vtsc's Int-key map operations: 10.37 M → 9.81 M (-5.4%: `bind.vu:2928` 631 k → 316 k,
+`chk.vu:6470` 215 k → 0, `chk.vu:5652` 109 k → 0 ...). Instructions: -0.74% in the full table below
+(5 runs; in two earlier 5- and 9-run comparisons of target 2 alone, +0.30% and -0.25%: vtsc's
+noise on this loaded machine is about ±0.5%, so the gain is real in op counts and small in
+instructions). Not done: a cheaper hash or a per-thread cache in front of SharedMap reads
+(`tcache`'s 1.38 M gets) and the nested `locals[n][name]` (the outer lookup on a map of maps
+dominates); both would need runtime changes measured on more than vtsc.
+
+### Measurements (instructions retired, median of 5 alternated runs, base = main + 15C/16A–16D)
+
+| workload | base | new | |
+|---|---|---|---|
+| vuc check | 1.4590G | 1.4590G | +0.00% |
+| vuc_c | 1.7443G | 1.7460G | +0.10% |
+| vucb | 4.2290G | 4.2277G | -0.03% |
+| vtsc | 5.6916G | 5.6493G | -0.74% |
+| vknip | 1.1370G | 1.1359G | -0.09% |
+| vlint1 | 2.0870G | 2.0875G | +0.03% |
+| vlint | 2.1646G | 2.1614G | -0.15% |
+| vlint type-aware (7d55428c) | 4.3218G | 4.3185G | -0.08% |
+| vgolint (dbb0d775) | 9.2637G | 9.2296G | -0.37% |
+| vgolint10 | 10.5943G | 10.5390G | -0.52% |
+| vjq | 0.9325G | 0.9324G | -0.01% |
+| vjq_dot | 3.0925G | 3.0912G | -0.04% |
+| binarytrees, nbody, fannkuch, nsieve, mandelbrot, spectralnorm, render | | | -0.05% to +0.00% |
+| json | 2.3359G | 2.3304G | -0.23% |
+
+Every output's md5 is the same as the base's; the old compiler's source compiles to the same C
+with both builds of vuc.
+
+### Attack rounds
+
+1. 4700_swap_window_views, 4701_swap_window_rules, 4702_swap_window_more: callees that swap back
+   on some paths only, early returns and `?` failures between the swaps, a view read after the
+   call, recursion, the field replaced by an equal-content value, pushes through the parked value
+   and through a moved-into struct. The write summaries (checked with `VU_WPDUMP`) are precise only
+   in the positive cases and whole in every negative one. Nothing found in the compiler; my own
+   mistakes: `out.join(";")` (Vu joins on the separator) and an index past the end after a reset
+   in my test.
+2. 4703_map_update_one_lookup, 4704_map_update_missing, 4705_shared_probe_tasks: chained
+   `m[k] = m[k] OP x` on Int and Float maps with negative, extreme and 2^32-strided keys, x reading
+   the map or calling a function (not rewritten), a missing key (still panics at its line), Shared
+   probes with `.unique` writes, removal and reassignment between them, and six tasks reading a
+   Shared table and a SharedMap memo (TSan clean, 3 runs). Nothing found.
+
+All new tests pass try.sh (sanitizers clean, same output, no C warnings); tests 4200–4204 pass in
+plain release builds; `run_quick.sh` on map/view/soft/swap/probe/memo/shared/smap/counter/unique/
+own/write patterns: 367 passed. build.sh reached its fixed point. The full gate wasn't run (one was
+running elsewhere); Linux/gcc wasn't measured.

@@ -4928,6 +4928,7 @@ type G:
   oc_base: {Str: Str} = {}   # copy -> the function it copies
   oc_live: Bool = false      # (while build's queue runs: a copy asked for later would never be made)
   oc_off: Bool = false       # (VU_OC=0)
+  wp_dump: Str = ""          # (VU_WPDUMP=prefix: the write paths of the functions whose names start with it, to stderr)
   fr_off: Bool = false       # (VU_FLD_REST=0: fld_rest_last off)
   # Lent lists (see c4_stmt.vu): a function returning a list of plain values whose every return is a
   # slice of a read-only parameter's list, [], or a call to another such function (vl_prepare)
@@ -4943,6 +4944,9 @@ type G:
   # What a function may change under each of its var parameters (wp_prepare): name#j -> the paths
   # (soft_path's form; "" all of it); absent: anything. A call passing &x changes only those under x.
   wp: {Str: [Str]} = {}
+  # Functions that put an own parameter, unchanged, at one path of what they return on every return
+  # (wo_prepare: fn parser(own t: Ast, ...) -> P: var p = P(t, ...) ... return p): name#j -> the path
+  wo: {Str: Str} = {}
   bpred: {Str: Node} = {}    # fn f(c: Byte, ...) -> Bool: return <tests of its Bytes>: name -> that expression (bp_prepare)
   wsub: [Str] = []           # (write_check: the paths under the place that change, while wsub_on)
   wsub_on: Bool = false
@@ -16874,7 +16878,18 @@ fn s_assign(var g: G, n: Node) -> Bool:
   if target.k == "index" and n.op == "=":
     let mt = probe_type(&g, target.kids[0])
     if is_set(mt): err(g, n.line, "a set has no values to assign; add an element with s.add(x)")
-    if mt != "" and tkind(g, mt) == "map": return map_insert(&g, n, mt)
+    if mt != "" and tkind(g, mt) == "map":
+      # m[k] = m[k] + x (- or *, Int or Float values, x a literal or a variable): m[k] += x, one lookup
+      # for the value's place instead of a read and an insert. Both read m[k] first (a missing key
+      # stops the program the same way), and x can't fail or change anything.
+      if rhs.k == "bin" and (rhs.op == "+" or rhs.op == "-" or rhs.op == "*") and rhs.kids.len == 2 and same_key(rhs.kids[0], target) and (map_val(mt) == "Int" or map_val(mt) == "Float") and plain_operand(rhs.kids[1], root_name_node(target.kids[0])) and not (rhs.kids[1].k == "name" and lookup(g, rhs.kids[1].name) < 0):
+        let mp = place(&g, target.kids[0])
+        if mp.ok and not mp.ro and mp.root >= 0 and g.vars[mp.root].mutable and g.vars[mp.root].frozen.len == 0:
+          var m = copy_node(n)
+          m.op = rhs.op + "="
+          m.kids[1] = copy_node(rhs.kids[1])
+          return s_assign(&g, m)
+      return map_insert(&g, n, mt)
   if n.op == "=" and target.k == "name" and rhs.k == "bin" and rhs.op == "+" and probe_type(&g, target) == "Str":
     # s = s + a (+ b ...): s += a (+ b ...), appending in place instead of copying s each time (a loop
     # of s = s + x was quadratic); only when the rest doesn't mention s
@@ -17710,11 +17725,15 @@ fn pf_count(e: Node, w: Int, var out: {Str: Int}):
   for x in e.kids:
     if x.kids.len > 0: pf_count(x, w2, &out)
 
-# The type of chain mc from variable rv: a struct field at each step ("" when it isn't one)
+# The type of chain mc from variable rv: a struct field at each step, or a Shared value's .value
+# ("" when it isn't one)
 fn pf_type(g: G, rv: Int, mc: Str) -> Str:
   let fs = mc.split(".")
   var t = g.vars[rv].ty + ""
   for j in 1..fs.len:
+    if tkind(g, t) == "shared" and fs[j] == "value":
+      t = inner_of(t)
+      continue
     if tkind(g, t) != "struct": return ""
     t = struct_field(g, t, fs[j])
     if t == "": return ""
@@ -17730,10 +17749,10 @@ fn pf_bad_target(t: Node, r: Str, mc: Str, k: Str) -> Bool:
   var path: [Str] = []
   pf_path(t, k, &path)
   let fs = mc.split(".")
-  # (fs[0] is the root)
+  # (fs[0] is the root; a Shared value's .unique is its .value, writable)
   for j in 1..fs.len:
     if j - 1 >= path.len: return true          # the chain, or a part of it, as a whole
-    if path[j - 1] != "." + fs[j]:
+    if path[j - 1] != "." + fs[j] and not (fs[j] == "value" and path[j - 1] == ".unique"):
       return not path[j - 1].startswith(".")   # a sibling field: not the map
   if path.len < fs.len: return true
   return path[fs.len - 1] != "[k]"              # m itself, or m[other]
@@ -28121,6 +28140,7 @@ fn vl_rewrite(var e: Node, ps: {Str: Int}):
 # when one of those paths overlaps the view's. Paths are syntax (".f_a.[]"), so a part reached another
 # way (a Shared value's .value and .unique) ends the path there, and a long one is cut to its first parts.
 fn wp_prepare(var g: G, items: [Node]):
+  wo_prepare(&g, items)
   var fis: [Int] = []
   for ii in 0..items.len:
     let it = items[ii]
@@ -28178,10 +28198,12 @@ fn wp_prepare(var g: G, items: [Node]):
     var a: [Int] = []
     var b: [Int] = []
     for d in dyns[fi]:
-      if not (d.p in pidx):
-        pidx[d.p] = pstr.len
+      # (a window's call: its own entry, since what a callee's path becomes depends on ap and lp too)
+      let pk = (d.p + "|" + d.ap + "|" + d.lp) if d.sub else d.p + ""
+      if not (pk in pidx):
+        pidx[pk] = pstr.len
         pstr.push(d.p + "")
-      a.push(pidx[d.p])
+      a.push(pidx[pk])
       b.push(wp_id(&tab, wp_cut(d.p, 6)) if d.cut else -1)
     dpid.push(a)
     dcut.push(b)
@@ -28221,6 +28243,23 @@ fn wp_prepare(var g: G, items: [Node]):
         for di in 0..dyns[fi].len:
           let d = dyns[fi][di]
           if d.j != j or not (d.k in wpi) or wpi[d.k].len == 0: continue
+          if d.sub:
+            let pi = dpid[fi][di]
+            for w in wpi[d.k]:
+              let key = (pi << 32) + w
+              var id = -1
+              if key in comp: id = comp[key]
+              else:
+                let rel = wp_rel(d.ap + tab.strs[w], d.lp)
+                if rel == "#": id = wp_id(&tab, wp_cut(d.p, 6))
+                elif rel != "": id = wp_id(&tab, wp_cut(d.p + rel, 6))
+                comp[key] = id
+              if id < 0: continue
+              while mk.len <= id: mk.push(0)
+              if mk[id] != cur:
+                mk[id] = cur
+                mem.push(id)
+            continue
           if d.cut:
             let id = dcut[fi][di]
             while mk.len <= id: mk.push(0)
@@ -28280,7 +28319,9 @@ fn wp_one(g: G, it: Node) -> WpOne:
     if pa.is_var and not is_scalar(pa.ty): pm[pa.name] = j
   var st: {Str: Bool} = {}
   var dy: [WpCall] = []
-  wp_walk(g, it.kids[1], pm, &st, &dy)
+  var skip: {Int: Bool} = {}
+  if pm.len > 0: wn_scan(g, it.kids[1], pm, g.fns[it.name].params, &skip, &st, &dy)
+  wp_walk(g, it.kids[1], pm, skip, &st, &dy)
   var per: [[Str]] = []
   for j in 0..g.fns[it.name].params.len:
     let pre = "{j}|"
@@ -28292,10 +28333,10 @@ fn wp_one(g: G, it: Node) -> WpOne:
   var seen: {Str: Bool} = {}
   var dy1: [WpCall] = []
   for d in dy:
-    let key = "{d.j}|{d.cut}|" + d.p + "|" + d.k
+    let key = "{d.j}|{d.cut}|{d.sub}|" + d.p + "|" + d.k + "|" + d.ap + "|" + d.lp
     if key in seen: continue
     seen[key] = true
-    dy1.push(WpCall(d.k + "", d.j, d.p + "", d.cut))
+    dy1.push(WpCall(d.k + "", d.j, d.p + "", d.cut, d.sub, d.ap + "", d.lp + ""))
   return WpOne(pm, per, dy1)
 
 # Write paths interned (wp_prepare): each path's id, its text, and the ids of the paths it is under
@@ -28399,11 +28440,17 @@ fn syn_chain(e: Node, var chain: [Str]) -> Bool:
 
 # A call in a function's body that passes &P (P at path p under its parameter j) to a function with
 # write paths k: each path w of k is written at p + w (p alone when the path was cut short: cut)
+# sub: the call passes &X (at path ap under a local) while X's local holds, at path lp, the value that a
+# swap took out of the parameter at p and puts back (wn_scan): only the callee's paths under lp, moved
+# to p, count, and all of p when one is lp or above it.
 type WpCall:
   k: Str
   j: Int
   p: Str
   cut: Bool
+  sub: Bool
+  ap: Str
+  lp: Str
 
 fn wp_add(e: Node, sub: Str, pm: {Str: Int}, var out: {Str: Bool}):
   let rn = root_name_node(e)
@@ -28420,8 +28467,11 @@ fn syn_path_full(e: Node) -> Str:
     return syn_path_full(e.kids[0]) + ".[]"
   return ""
 
-fn wp_walk(g: G, e: Node, pm: {Str: Int}, var out: {Str: Bool}, var dyn: [WpCall]):
+fn wp_walk(g: G, e: Node, pm: {Str: Int}, skip: {Int: Bool}, var out: {Str: Bool}, var dyn: [WpCall]):
   if e.k == "lambda" or e.k == "fnstmt": return
+  # (a swap that takes a parameter's part out, or puts it back, in a window wn_scan proved: what the
+  # window changes under it is already in out and dyn)
+  if e.k == "call" and e.id in skip: return
   if e.k == "assign" and e.kids.len > 0: wp_add(e.kids[0], "", pm, &out)
   if e.k == "ref" and e.kids.len > 0: wp_add(e.kids[0], "", pm, &out)
   if (e.k == "each" or e.k == "if" or e.k == "match") and e.flag and e.kids.len > 0: wp_add(e.kids[0], "", pm, &out)
@@ -28443,13 +28493,279 @@ fn wp_walk(g: G, e: Node, pm: {Str: Int}, var out: {Str: Bool}, var dyn: [WpCall
             let rn = root_name_node(x)
             if rn != "" and rn in pm:
               let p = syn_path(x)
-              dyn.push(WpCall(k, pm[rn], p + "", p != syn_path_full(x)))
+              dyn.push(WpCall(k, pm[rn], p + "", p != syn_path_full(x), false, "", ""))
           else: wp_add(a.kids[0].kids[0], "", pm, &out)
           # (its index expressions, which can't change anything, aren't walked)
           continue
-        wp_walk(g, a, pm, &out, &dyn)
+        wp_walk(g, a, pm, skip, &out, &dyn)
       return
-  for k in e.kids: wp_walk(g, k, pm, &out, &dyn)
+  for k in e.kids: wp_walk(g, k, pm, skip, &out, &dyn)
+
+# ---- Restored by the end of the call (swap windows)
+# A function that takes a part of a var parameter out with a swap and puts it back with another
+# (golint's add_src: swap(&t, &g.pk[pi].t), the parser fills t, swap(&ps.t, &g.pk[pi].t)) leaves the
+# value it took where it was: a view into it (a string view holds the bytes, not where the string is
+# kept) stays valid, so the part counts as changed only where the window changes the value itself
+# (the parser pushing nodes onto ps.t). wn_scan proves such windows, in one block:
+# - a swap of P, a part of a var parameter whose indexes are read-only parameters or numbers (the same
+#   place wherever it's written), with a local that isn't a parameter;
+# - statements that follow the value: moved whole into a struct literal, or into a function that puts
+#   that own parameter at one path of what it returns (wo), as `let` or `var` of a new local;
+# - a swap of the same P with the place now holding the value (the swap that puts it back).
+# In between: no return, fail, '?', break or continue (the locals holding the value would be dropped,
+# freeing what a caller's view points at), no mention of the local holding it as a whole but those
+# (it could move), and no write to the place holding it or above it. Writes under it count, moved to
+# P (and a call passing &X under that local counts the callee's paths under the value: WpCall.sub).
+# A panic frees nothing: it ends the program, or the exported call, and the views die with it.
+# Writes that make P name another element (a list's remove, a map's insert) are writes above P that
+# the function's paths keep as before.
+
+# How write path full (under a local) relates to lp, where under that local the value is: "" not at
+# all, "#" lp itself or above it (the value may be replaced or moved), else the path under the value
+fn wp_rel(full: Str, lp: Str) -> Str:
+  if full == lp or full == "": return "#"
+  if (lp + ".").startswith(full + "."): return "#"
+  if full.startswith(lp + "."): return full[lp.len..full.len]
+  return ""
+
+# P's text when every index in it is a read-only parameter (ro) or a number: the same place wherever
+# the function writes it ("" otherwise)
+fn wn_sig(e: Node, ro: {Str: Bool}) -> Str:
+  if e.k == "name": return e.name + ""
+  if e.k == "field" and e.op == "" and e.kids.len == 1:
+    let b = wn_sig(e.kids[0], ro)
+    if b == "": return ""
+    return b + "." + e.name
+  if e.k == "index" and e.kids.len == 2:
+    let b = wn_sig(e.kids[0], ro)
+    if b == "": return ""
+    let x = e.kids[1]
+    if x.k == "int" and not x.big: return b + "[{x.ival}]"
+    if x.k == "name" and x.name in ro: return b + "[" + x.name + "]"
+  return ""
+
+# Whether statement s is swap(&a, &b) (the built-in)
+fn wn_is_swap(g: G, s: Node) -> Bool:
+  if s.k != "exprstmt" or s.kids.len != 1 or "swap" in g.fns: return false
+  let c = s.kids[0]
+  if c.k != "call" or c.kids.len != 3 or c.kids[0].k != "name" or c.kids[0].name != "swap": return false
+  for i in 1..3:
+    let a = c.kids[i]
+    if a.k != "arg" or a.flag or a.kids.len != 1 or a.kids[0].k != "ref" or a.kids[0].kids.len != 1: return false
+  return true
+
+# How many times e mentions name r (a closure's body too)
+fn wn_count(e: Node, r: Str) -> Int:
+  var n = 0
+  if e.k == "name" and e.name == r: n = 1
+  for c in e.kids: n += wn_count(c, r)
+  return n
+
+# Whether e may leave the block it's in early (a closure's or nested function's own returns aside)
+fn wn_exits(e: Node) -> Bool:
+  let k = e.k
+  if k == "lambda" or k == "fnstmt": return false
+  if k == "return" or k == "fail" or k == "break" or k == "continue" or k == "try": return true
+  for c in e.kids:
+    if wn_exits(c): return true
+  return false
+
+# The path under the new local that `let y = e` puts local r at, when e moves r whole into a struct
+# literal or into a function's own parameter it keeps at one path (wo); "" otherwise
+fn wn_move_e(g: G, e: Node, r: Str) -> Str:
+  if e.k != "call" or e.kids.len < 2 or e.kids[0].k != "name": return ""
+  if wn_count(e, r) != 1 or wn_exits(e): return ""
+  let fname = e.kids[0].name
+  for i in 1..e.kids.len:
+    let a = e.kids[i]
+    if a.k == "arg" and a.kids.len == 1 and a.kids[0].k == "name" and a.kids[0].name == r:
+      if fname in g.structs and not (fname in g.fns):
+        let fs = g.structs[fname].fields
+        var fi = i - 1
+        if a.flag:
+          fi = -1
+          for q in 0..fs.len:
+            if fs[q].name == a.name: fi = q
+        if fi < 0 or fi >= fs.len: return ""
+        return ".f_" + fs[fi].name
+      let key = fname + "#{i - 1}"
+      if not a.flag and fname in g.fns and e.kids.len - 1 == g.fns[fname].params.len and key in g.wo: return g.wo[key] + ""
+      return ""
+  return ""
+
+fn wn_move(g: G, s: Node, r: Str) -> Str:
+  if s.k != "let" or s.kids.len != 1 or s.name == "" or s.name == r: return ""
+  return wn_move_e(g, s.kids[0], r)
+
+# A write to place x (sub: ".+" for a push) while the value is at lp under local r: false when it may
+# replace or move the value; a write under it goes in rels (refused when strict)
+fn wn_put(x: Node, sub: Str, r: Str, lp: Str, strict: Bool, var rels: [Str]) -> Bool:
+  if root_name_node(x) != r: return true
+  let sp = syn_path(x)
+  var full = sp + sub
+  # (a path cut short stands for everything under it)
+  if sp != syn_path_full(x): full = sp + ""
+  let rel = wp_rel(full, lp)
+  if rel == "#": return false
+  if rel != "":
+    if strict: return false
+    rels.push(rel)
+  return true
+
+# wn_walk over the index expressions of place x
+fn wn_idx(g: G, x: Node, r: Str, lp: Str, strict: Bool, var rels: [Str], var subs: [WpCall]) -> Bool:
+  if (x.k == "field" or x.k == "index" or x.k == "slice") and x.kids.len > 0:
+    for i in 1..x.kids.len:
+      if not wn_walk(g, x.kids[i], r, lp, strict, &rels, &subs): return false
+    return wn_idx(g, x.kids[0], r, lp, strict, &rels, &subs)
+  return true
+
+# Whether statement or expression e keeps the value where it is, at lp under local r (wn_scan's rules);
+# the writes under it go in rels and subs. strict: none allowed (wo_one).
+fn wn_walk(g: G, e: Node, r: Str, lp: Str, strict: Bool, var rels: [Str], var subs: [WpCall]) -> Bool:
+  let k = e.k
+  if k == "return" or k == "fail" or k == "break" or k == "continue" or k == "try": return false
+  if k == "lambda" or k == "fnstmt": return wn_count(e, r) == 0
+  if k == "let" and e.name == r: return false
+  if k == "name": return e.name != r
+  if (k == "field" or k == "index" or k == "slice") and root_name_node(e) == r: return wn_idx(g, e, r, lp, strict, &rels, &subs)
+  if (k == "assign" or k == "ref") and e.kids.len > 0:
+    if not wn_put(e.kids[0], "", r, lp, strict, &rels): return false
+  if (k == "each" or k == "if" or k == "match") and e.flag and e.kids.len > 0:
+    if not wn_put(e.kids[0], "", r, lp, strict, &rels): return false
+  if k == "call" and e.kids.len > 0:
+    let callee = e.kids[0]
+    if callee.k == "field" and callee.kids.len > 0 and root_name_node(callee.kids[0]) == r:
+      # (a method may change its receiver; a list's push or reserve only adds elements)
+      let grow = (callee.name == "push" or callee.name == "reserve") and not (callee.name2 in g.fns)
+      if not wn_put(callee.kids[0], ".+" if grow else "", r, lp, strict, &rels): return false
+      if not wn_idx(g, callee.kids[0], r, lp, strict, &rels, &subs): return false
+      for i in 1..e.kids.len:
+        if not wn_walk(g, e.kids[i], r, lp, strict, &rels, &subs): return false
+      return true
+    if callee.k == "name" and callee.name in g.fns and not (callee.name in g.gfn_nodes) and e.kids.len - 1 == g.fns[callee.name].params.len:
+      for j in 1..e.kids.len:
+        let a = e.kids[j]
+        if a.kids.len > 0 and a.kids[0].k == "ref" and a.kids[0].kids.len > 0 and root_name_node(a.kids[0].kids[0]) == r:
+          let x = a.kids[0].kids[0]
+          let key = callee.name + "#{j - 1}"
+          let ap = syn_path(x)
+          if key in g.wp and ap == syn_path_full(x):
+            # (the callee's paths under x: those under the value count, later, as they grow)
+            if wp_rel(ap, lp) != "":
+              if strict: return false
+              subs.push(WpCall(key, 0, "", false, true, ap, lp + ""))
+          elif not wn_put(x, "", r, lp, strict, &rels): return false
+          if not wn_idx(g, x, r, lp, strict, &rels, &subs): return false
+          continue
+        if not wn_walk(g, a, r, lp, strict, &rels, &subs): return false
+      return true
+  if k == "ref" and e.kids.len > 0 and root_name_node(e.kids[0]) == r: return wn_idx(g, e.kids[0], r, lp, strict, &rels, &subs)
+  for c in e.kids:
+    if not wn_walk(g, c, r, lp, strict, &rels, &subs): return false
+  return true
+
+# The windows in every block of e (wn_scan's rules): the swaps that open and close each go in skip,
+# what each changes under its parameter in out ("j|path") and dyn
+fn wn_scan(g: G, e: Node, pm: {Str: Int}, params: [Param], var skip: {Int: Bool}, var out: {Str: Bool}, var dyn: [WpCall]):
+  if e.k == "lambda" or e.k == "fnstmt": return
+  if e.k == "block": wn_list(g, e.kids, pm, params, &skip, &out, &dyn)
+  for c in e.kids: wn_scan(g, c, pm, params, &skip, &out, &dyn)
+
+fn wn_list(g: G, ss: [Node], pm: {Str: Int}, params: [Param], var skip: {Int: Bool}, var out: {Str: Bool}, var dyn: [WpCall]):
+  var ro: {Str: Bool} = {}
+  var pnames: {Str: Bool} = {}
+  for pa in params:
+    pnames[pa.name] = true
+    if not pa.is_var: ro[pa.name] = true
+  for i in 0..ss.len:
+    if not wn_is_swap(g, ss[i]): continue
+    let c = ss[i].kids[0]
+    # (which side is the parameter's part P, which the local)
+    var ps = -1
+    for side in 0..2:
+      let x = c.kids[1 + side].kids[0].kids[0]
+      let y = c.kids[2 - side].kids[0].kids[0]
+      if x.k != "name" and y.k == "name" and root_name_node(x) in pm and not (y.name in pnames) and wn_sig(x, ro) != "" and syn_path(x) == syn_path_full(x): ps = side
+    if ps < 0: continue
+    let px = c.kids[1 + ps].kids[0].kids[0]
+    let sig = wn_sig(px, ro)
+    let p = syn_path(px)
+    let j = pm[root_name_node(px)]
+    var r = c.kids[2 - ps].kids[0].kids[0].name + ""
+    var lp = ""
+    var rels: [Str] = []
+    var subs: [WpCall] = []
+    var ok = true
+    var end = -1
+    var k = i + 1
+    while ok and end < 0 and k < ss.len:
+      let s = ss[k]
+      var back = 0
+      if wn_is_swap(g, s):
+        if wn_sig(s.kids[0].kids[1].kids[0].kids[0], ro) == sig: back = 2
+        elif wn_sig(s.kids[0].kids[2].kids[0].kids[0], ro) == sig: back = 1
+      if back > 0:
+        # (the swap that puts it back: its other place must hold the value)
+        let xo = s.kids[0].kids[back].kids[0].kids[0]
+        if root_name_node(xo) == r and syn_path(xo) == lp and syn_path_full(xo) == lp: end = k
+        else: ok = false
+      else:
+        let q = wn_move(g, s, r)
+        if q != "":
+          r = s.name + ""
+          lp = q + lp
+        else: ok = wn_walk(g, s, r, lp, false, &rels, &subs)
+      k += 1
+    if not ok or end < 0: continue
+    skip[c.id] = true
+    skip[ss[end].kids[0].id] = true
+    for rel in rels: out["{j}|" + p + rel] = true
+    for d in subs: dyn.push(WpCall(d.k + "", j, p + "", false, true, d.ap + "", d.lp + ""))
+
+# Own parameters a function puts, unchanged, at one path of what it returns, on every return (g.wo)
+fn wo_prepare(var g: G, items: [Node]):
+  var rounds = 0
+  var changed = true
+  while changed and rounds < 4:
+    changed = false
+    rounds += 1
+    for ii in 0..items.len:
+      let it = items[ii]
+      if it.k != "fn" or it.op == "extern" or it.op == "sig" or it.kids.len < 2: continue
+      if not (it.name in g.fns) or it.name in g.gfn_nodes or it.name in g.fn_inst or g.fns[it.name].item != ii or g.fns[it.name].fails: continue
+      for j in 0..g.fns[it.name].params.len:
+        let key = it.name + "#{j}"
+        if not g.fns[it.name].params[j].is_own or is_scalar(g.fns[it.name].params[j].ty) or key in g.wo: continue
+        let q = wo_one(g, it.kids[1], g.fns[it.name].params[j].name)
+        if q != "":
+          g.wo[key] = q
+          changed = true
+
+# Where body puts own parameter t in what it returns: its last statement is its only return, of a
+# struct literal or call taking t (wn_move_e), or of a local that one made, with nothing between that
+# writes or moves t's place there or leaves early ("" otherwise)
+fn wo_one(g: G, body: Node, t: Str) -> Str:
+  if body.k != "block" or body.kids.len == 0: return ""
+  let n = body.kids.len
+  let last = body.kids[n - 1]
+  if last.k != "return" or last.kids.len != 1: return ""
+  var i0 = -1
+  for i in 0..n:
+    if i0 < 0 and wn_count(body.kids[i], t) > 0: i0 = i
+  if i0 < 0: return ""
+  for i in 0..n:
+    if i < n - 1 and wn_exits(body.kids[i]): return ""
+  if i0 == n - 1: return wn_move_e(g, last.kids[0], t)
+  let q = wn_move(g, body.kids[i0], t)
+  if q == "": return ""
+  let r = body.kids[i0].name + ""
+  var rels: [Str] = []
+  var subs: [WpCall] = []
+  for i in i0 + 1..n - 1:
+    if not wn_walk(g, body.kids[i], r, q, true, &rels, &subs): return ""
+  if last.kids[0].k != "name" or last.kids[0].name != r: return ""
+  return q
 
 # fn_<name>__vf: name generated as a tried copy (see "loop versioning" in c4_stmt.vu), with the flag as
 # its last parameter. If its C would call anything else, the copy only records a failure.
@@ -29875,6 +30191,11 @@ fn build(var g: G, items: [Node]) -> [Str]:
     if (g.memo == "" or g.memo == "auto") and not g.oc_off: oc_prepare(&g, items)
     vl_prepare(&g, items)
     wp_prepare(&g, items)
+    if g.wp_dump != "":
+      for k, ws in g.wp:
+        if k.startswith(g.wp_dump): eprint("WP " + k + " " + " ".join(ws))
+      for k, q in g.wo:
+        if k.startswith(g.wp_dump): eprint("WO " + k + " " + q)
     bp_prepare(&g, items)
     field_ranges(&g, items)
   if not g.lean: pre_scan(&g, items)
@@ -31310,6 +31631,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   # (VU_OC=0: no copies taking consumed parameters 'own'; VU_FLD_REST=0: a Str field moves only at its
   # struct's last use: to measure)
   g.oc_off = os.env("VU_OC") == "0"
+  g.wp_dump = os.env("VU_WPDUMP")
   g.fr_off = os.env("VU_FLD_REST") == "0"
   # (versioned() then makes one copy, and tile_loop none: c4c_tile.vu)
   if not versions:

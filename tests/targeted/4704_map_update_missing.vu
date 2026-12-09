@@ -1,0 +1,9 @@
+# attack: m[k] = m[k] + x on a missing key still stops the program (read before the update), after a present-key update
+# expect: panic key not found in map
+fn main():
+  var m: {Int: Int} = {5: 1}
+  var n = 9223372036854775806
+  m[5] = m[5] + 1
+  print("{m[5]}")
+  m[n + 1] = 1
+  m[n] = m[n] + n

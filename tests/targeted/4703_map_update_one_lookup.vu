@@ -1,0 +1,74 @@
+# attack: m[k] = m[k] OP x as one lookup (Int/Float, chained ops, negative/huge/colliding-stride keys, x reading the map or calling); Shared .value probe fusion with .unique writes and reassignment between probes
+# expect: output 782827587 183.125 99942 432
+type Tab:
+  gt: {Int: Int}
+  fl: {Int: Float}
+
+type Ctx:
+  bd: Shared[Tab]
+
+fn bump(var m: {Int: Int}, k: Int, x: Int):
+  m[k] = m[k] + x
+  m[k] = m[k] * 3
+  m[k] = m[k] - x
+
+fn side(var n: Int) -> Int:
+  n += 1
+  return n
+
+fn look(c: Ctx, k: Int) -> Int:
+  var r = -1
+  if k in c.bd.value.gt:
+    r = c.bd.value.gt[k]
+  return r
+
+fn main():
+  var m: {Int: Int} = {}
+  var keys: [Int] = [0, -1, 9223372036854775807, -9223372036854775807 - 1, 1 << 40, 2 << 40, 3 << 40, -(1 << 62)]
+  for i in 0..200:
+    keys.push(i * (1 << 32))
+  for k in keys:
+    m[k] = 0
+  var acc = 0
+  for r in 0..3:
+    for j in 0..keys.len:
+      let k = keys[j]
+      bump(&m, k, j + r)
+      m[k] = m[k] + m[keys[0]] % 7
+      var n = 0
+      m[k] = m[k] + side(&n)
+      acc = (acc * 31 + m[k]) % 1000000007
+  let out1 = "{acc}"
+  var t = Tab({}, {})
+  for k in keys:
+    t.fl[k] = 0.5
+  for j in 0..keys.len:
+    let k = keys[j]
+    t.fl[k] = t.fl[k] * 1.5
+    t.fl[k] = t.fl[k] + 0.25
+    t.fl[k] = t.fl[k] - 0.125
+  var fs = 0.0
+  for k in keys:
+    fs = fs + t.fl[k]
+  let out2 = "{fs}"
+  for k in keys:
+    t.gt[k] = k % 1000
+  var c = Ctx(share(t))
+  var s = 0
+  for k in keys:
+    s = (s + look(c, k) + look(c, k % 999983 + 5)) % 1000000007
+  let out3 = "{s}"
+  var u = 0
+  for k in keys:
+    if k in c.bd.value.gt:
+      c.bd.unique.gt[k] = 5
+      u = u + c.bd.value.gt[k]
+    if k in c.bd.value.gt:
+      c.bd.unique.gt.remove(k)
+      u = u + (c.bd.value.gt.get(k, 11))
+    if k in c.bd.value.gt:
+      u = u + 1000
+    c = Ctx(share(Tab({k: 2}, {})))
+    if k in c.bd.value.gt:
+      u = u + c.bd.value.gt[k]
+  print(out1 + " " + out2 + " " + out3 + " {u}")

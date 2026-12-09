@@ -1,0 +1,221 @@
+# attack: swap windows, round 2: a callee filling or replacing the value's own place (&ps.t), the local swapped with another local in the window, the value put in one field and taken back from another, a generic callee on the value's list, the view read inside the window after the pushes, writes to the placeholder in the window and to the place after it
+# expect: output 0:pkg0-name1-long-enough-to-be-on-the-heap!43|43,3|pkg0-name1-long-enough-to-be-on-the-heap;pkg0-name1-long-enough-to-be-on-the-heap|pkg0-name1-long-enough-to-be-on-the-heap?43;1:pkg0-name1-long-enough-to-be-on-the-heap!0|0,3|-;pkg0-name1-long-enough-to-be-on-the-heap|pkg0-name1-long-enough-to-be-on-the-heap?0;2:pkg0-name1-long-enough-to-be-on-the-heap!40|40,3|t-1-long-enough-to-be-on-the-heap;pkg0-name1-long-enough-to-be-on-the-heap|pkg0-name1-long-enough-to-be-on-the-heap?40;3:pkg0-name1-long-enough-to-be-on-the-heap!40|40,3|t-1-long-enough-to-be-on-the-heap;pkg0-name1-long-enough-to-be-on-the-heap|pkg0-name1-long-enough-to-be-on-the-heap?40;4:pkg0-name1-long-enough-to-be-on-the-heap!43|43,3|pkg0-name1-long-enough-to-be-on-the-heap;pkg0-name1-long-enough-to-be-on-the-heap|pkg0-name1-long-enough-to-be-on-the-heap?43;5:pkg0-name1-long-enough-to-be-on-the-heap!43|43,3|pkg0-name1-long-enough-to-be-on-the-heap;pkg0-name1-long-enough-to-be-on-the-heap|pkg0-name1-long-enough-to-be-on-the-heap?43;6:pkg0-name1-long-enough-to-be-on-the-heap!43|43,3|replaced-long-enough-to-be-on-the-heap;pkg0-name1-long-enough-to-be-on-the-heap|pkg0-name1-long-enough-to-be-on-the-heap?43;pkg0-name1-long-enough-to-be-on-the-heap~43|pkg0-name1-long-enough-to-be-on-the-heap
+type Ast:
+  names: [Str]
+  k: [Int]
+
+type Pk:
+  t: Ast
+  label: Str
+
+type Prog:
+  pk: [Pk]
+
+type Parser:
+  t: Ast
+  pos: Int
+
+type Two:
+  a: Ast
+  b: Ast
+
+fn new_ast() -> Ast:
+  return Ast([], [])
+
+fn parser(own t: Ast, pos: Int) -> Parser:
+  var p = Parser(t, pos)
+  p.pos += 1
+  return p
+
+fn fill_t(var t: Ast, n: Int):
+  for i in 0..n: t.names.push("t-{i}-long-enough-to-be-on-the-heap")
+
+fn clear_t(var t: Ast, n: Int):
+  if n > 0: t = new_ast()
+
+fn gen_fill[T](var xs: [T], x: T, n: Int):
+  for i in 0..n: xs.push(x)
+
+# a callee filling the value's own place (&ps.t)
+fn b0(var g: Prog, pi: Int, n: Int):
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  var ps = parser(t, 1)
+  fill_t(&ps.t, n)
+  swap(&ps.t, &g.pk[pi].t)
+
+# a callee replacing the value's own place
+fn b1(var g: Prog, pi: Int, n: Int):
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  var ps = parser(t, 1)
+  clear_t(&ps.t, n)
+  swap(&ps.t, &g.pk[pi].t)
+
+# the local swapped with another local in the window
+fn b2(var g: Prog, pi: Int, n: Int):
+  var t = new_ast()
+  var u = new_ast()
+  fill_t(&u, n)
+  swap(&t, &g.pk[pi].t)
+  swap(&t, &u)
+  swap(&t, &g.pk[pi].t)
+
+# put in one field, put back from another
+fn b3(var g: Prog, pi: Int, n: Int):
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  var w = Two(t, new_ast())
+  fill_t(&w.b, n)
+  swap(&w.b, &g.pk[pi].t)
+
+# a generic callee on the value's list
+fn b4(var g: Prog, pi: Int, n: Int):
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  var ps = parser(t, 1)
+  gen_fill(&ps.t.names, "gen-long-enough-to-be-on-the-heap-{n}", n)
+  swap(&ps.t, &g.pk[pi].t)
+
+# the name read inside the window, after the pushes
+fn b5(var g: Prog, pi: Int, name: Str, n: Int) -> Str:
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  var ps = parser(t, 1)
+  fill_t(&ps.t, n)
+  let s = name + "~" + "{ps.t.names.len}"
+  swap(&ps.t, &g.pk[pi].t)
+  return s
+
+# a write to the place after the window (an element replaced), and to the placeholder in it
+fn b6(var g: Prog, pi: Int, n: Int):
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  var ps = parser(t, 1)
+  g.pk[pi].t.names.push("placeholder-long-enough-to-be-on-the-heap")
+  fill_t(&ps.t, n)
+  swap(&ps.t, &g.pk[pi].t)
+  g.pk[pi].t.names[1] = "replaced-long-enough-to-be-on-the-heap"
+
+fn m0(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  b0(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+fn l0(var g: Prog, name: Str) -> Str:
+  b0(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+fn m1(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  b1(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+fn l1(var g: Prog, name: Str) -> Str:
+  b1(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+fn m2(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  b2(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+fn l2(var g: Prog, name: Str) -> Str:
+  b2(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+fn m3(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  b3(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+fn l3(var g: Prog, name: Str) -> Str:
+  b3(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+fn m4(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  b4(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+fn l4(var g: Prog, name: Str) -> Str:
+  b4(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+fn m5(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  let _x = b5(&g, 0, nm, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+fn l5(var g: Prog, name: Str) -> Str:
+  let _x = b5(&g, 0, "fixed-long-enough-to-be-on-the-heap", 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+fn m6(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  b6(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+fn l6(var g: Prog, name: Str) -> Str:
+  b6(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+fn second(t: Ast) -> Str:
+  return (t.names[1] + "") if t.names.len > 1 else "-"
+
+fn mk_prog() -> Prog:
+  var g = Prog([])
+  for p in 0..2:
+    var a = new_ast()
+    for i in 0..3: a.names.push("pkg{p}-name{i}-long-enough-to-be-on-the-heap")
+    g.pk.push(Pk(a, "p{p}"))
+  return g
+
+fn main():
+  var out: [Str] = []
+  var g0 = mk_prog()
+  out.push("0:" + m0(&g0) + "|" + "{g0.pk[0].t.names.len},{g0.pk[1].t.names.len}" + "|" + second(g0.pk[0].t))
+  var h0 = mk_prog()
+  let v0 = h0.pk[0].t.names[1] + ""
+  let r0 = l0(&h0, v0)
+  out.push(v0 + "|" + r0)
+  var g1 = mk_prog()
+  out.push("1:" + m1(&g1) + "|" + "{g1.pk[0].t.names.len},{g1.pk[1].t.names.len}" + "|" + second(g1.pk[0].t))
+  var h1 = mk_prog()
+  let v1 = h1.pk[0].t.names[1] + ""
+  let r1 = l1(&h1, v1)
+  out.push(v1 + "|" + r1)
+  var g2 = mk_prog()
+  out.push("2:" + m2(&g2) + "|" + "{g2.pk[0].t.names.len},{g2.pk[1].t.names.len}" + "|" + second(g2.pk[0].t))
+  var h2 = mk_prog()
+  let v2 = h2.pk[0].t.names[1] + ""
+  let r2 = l2(&h2, v2)
+  out.push(v2 + "|" + r2)
+  var g3 = mk_prog()
+  out.push("3:" + m3(&g3) + "|" + "{g3.pk[0].t.names.len},{g3.pk[1].t.names.len}" + "|" + second(g3.pk[0].t))
+  var h3 = mk_prog()
+  let v3 = h3.pk[0].t.names[1] + ""
+  let r3 = l3(&h3, v3)
+  out.push(v3 + "|" + r3)
+  var g4 = mk_prog()
+  out.push("4:" + m4(&g4) + "|" + "{g4.pk[0].t.names.len},{g4.pk[1].t.names.len}" + "|" + second(g4.pk[0].t))
+  var h4 = mk_prog()
+  let v4 = h4.pk[0].t.names[1] + ""
+  let r4 = l4(&h4, v4)
+  out.push(v4 + "|" + r4)
+  var g5 = mk_prog()
+  out.push("5:" + m5(&g5) + "|" + "{g5.pk[0].t.names.len},{g5.pk[1].t.names.len}" + "|" + second(g5.pk[0].t))
+  var h5 = mk_prog()
+  let v5 = h5.pk[0].t.names[1] + ""
+  let r5 = l5(&h5, v5)
+  out.push(v5 + "|" + r5)
+  var g6 = mk_prog()
+  out.push("6:" + m6(&g6) + "|" + "{g6.pk[0].t.names.len},{g6.pk[1].t.names.len}" + "|" + second(g6.pk[0].t))
+  var h6 = mk_prog()
+  let v6 = h6.pk[0].t.names[1] + ""
+  let r6 = l6(&h6, v6)
+  out.push(v6 + "|" + r6)
+  var g9 = mk_prog()
+  let n9 = g9.pk[0].t.names[1] + ""
+  out.push(b5(&g9, 0, n9, 40) + "|" + n9)
+  print(";".join(out))

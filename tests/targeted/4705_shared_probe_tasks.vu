@@ -1,0 +1,39 @@
+# attack: tasks on six threads reading a Shared table through fused probes and a SharedMap memo (get then add) with huge negative keys, plus per-task counters updated by m[k] = m[k] OP x
+# expect: output -1432430078 4099
+type Tab:
+  gt: {Int: Int}
+
+type Ctx:
+  bd: Shared[Tab]
+
+fn look(c: Ctx, k: Int) -> Int:
+  if k in c.bd.value.gt:
+    return c.bd.value.gt[k]
+  return -1
+
+fn worker(own c: Ctx, own memo: SharedMap[Int, Int], w: Int, own out: Chan[Int]):
+  var cnt: {Int: Int} = {}
+  var s = 0
+  for i in 0..20000:
+    let k = ((i * 7919 + w * 104729) % 4099 - 2049) * 1099511627776
+    var v = memo.get(k, -7)
+    if v == -7:
+      v = memo.add(k, look(c, k) + look(c, k + 1))
+    s = (s + v) % 1000000007
+    cnt[k % 5] = cnt.get(k % 5, 0) + 1
+    cnt[k % 5] = cnt[k % 5] * 1 + 0
+  for r in -4..5:
+    s = (s * 31 + cnt.get(r, 0)) % 1000000007
+  out.send(s)
+
+fn main() throws:
+  var t = Tab({})
+  for j in -3000..3000:
+    t.gt[j * 1099511627776] = j * 3
+  let c = Ctx(share(t))
+  let memo: SharedMap[Int, Int] = shared_map()
+  let out: Chan[Int] = chan(8)
+  for w in 0..6: spawn worker(Ctx(c.bd.share()), memo.share(), w, out)
+  var tot = 0
+  for w in 0..6: tot += out.recv()?
+  print("{tot} {memo.len()}")
