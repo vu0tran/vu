@@ -15469,3 +15469,30 @@ own work 4.2), code generation 41 s.
 What would let it go: the compiler proving those loops' indexes itself (a `while` counter that
 starts at 0 or more, only grows, and is compared with `len` before each read), which would also help
 gcc builds. Not done here; nothing in the compiler changed.
+## Round 22J: pool buffers aligned to cache lines (branch vu-r22j, measured, nothing changed)
+
+Round 22H found Node (256 bytes) starting anywhere in a cache line: a list's buffer up to 1,024 bytes
+is carved from a 64 KB slab right after its 16-byte header, so every buffer of a size that is a
+multiple of 64 sits at 16 mod 64. Measured here by hand-patching the compiler's own release C (r21
+source, Apple clang 21, `-O3 -mcpu=native -DVU_PAR`), the compiler then emitting
+`bench/inputs/vuc_frozen.vu` (`VU_THREADS=1 CC=true`), alternated runs, medians; the emitted C
+identical in every variant. This machine's `hw.cachelinesize` is 128.
+
+Variants: the slab's first buffer at offset 64 when the size is a multiple of 64 (c64); at 128 when it
+is a multiple of 128 (c128); c64 plus `vu_bump` (boxes) aligning 64-multiple sizes to 64 (b64). A
+counter on the `[Node]` grow and first-buffer sites confirmed the patch: 397,404 of the 405,685 Node
+buffers moved from 16 mod 128 to 64 (c64) or 0 (c128); the other 8,279 are malloc'd (over 1,024 bytes,
+already 512-aligned by macOS's allocator). No Node is boxed.
+
+| release emit, 2 x 9 runs | instructions | cycles | peak RSS |
+|---|---|---|---|
+| as it is | 4.191 / 4.161 G | 1.831 / 1.875 G | 286 MB |
+| c64 | 4.191 / 4.164 G | 1.835 / 1.899 G | 284 MB |
+| c128 | 4.192 / 4.167 G | 1.836 / 1.875 G | 285 MB |
+| b64 | 4.179 / 4.169 G | 1.834 / 1.878 G | 283 MB |
+
+`vu check` of the same file (7 runs): 0.545 G cycles as it is, 0.544 c128, 0.534 b64 (-2%, inside the
+noise of a machine shared with another agent's clang builds: min cycles 0.527 / 0.531 / 0.531).
+Nothing moved beyond about 1% either way, so the line-aligned starts don't pay: Round 22H's size slope
+is about how many bytes the walks touch, not where a node starts. The bench set wasn't run (the
+change can't move instructions, and the compiler emit was the case it was meant for).
