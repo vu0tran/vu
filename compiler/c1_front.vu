@@ -3908,11 +3908,8 @@ fn parse_expr(var p: Parser) -> Node:
   if p.depth > 4000:
     perr_deep(&p)
     return blank_node()
-  let e = parse_or(&p)
-  p.depth -= 1
-  return e
-
-fn parse_or(var p: Parser) -> Node:
+  # (the 'or' level here, not in a function of its own: a value parsed comes back through one call
+  # fewer, each a copy of the Node)
   var left = parse_and(&p)
   while not p.dead and at_kw(p, "or"):
     let ln = take_line(&p)
@@ -3922,10 +3919,12 @@ fn parse_or(var p: Parser) -> Node:
     nb.kids.push(left)
     nb.kids.push(r)
     left = nb
+  p.depth -= 1
   return left
 
 fn parse_and(var p: Parser) -> Node:
-  var left = parse_not(&p)
+  # (parse_cmp called here when there's no 'not': one call fewer, each a copy of the Node)
+  var left = parse_not(&p) if at_kw(p, "not") else parse_cmp(&p)
   while not p.dead and at_kw(p, "and"):
     let ln = take_line(&p)
     let r = parse_not(&p)
@@ -3963,7 +3962,10 @@ fn at_not_in(p: Parser) -> Bool:
   return at_kw(p, "not") and pk(p, 1, "kw") and pv(p, 1, "in")
 
 fn parse_cmp(var p: Parser) -> Node:
-  var left = parse_binary(&p, 0)
+  # (parse_binary(&p, 0), with parse_postfix called here for an operand with no prefix operator: two
+  # calls fewer, each a copy of the Node)
+  var left = parse_postfix(&p) if not at_unary(p) else parse_unary(&p)
+  if bin_level(p) >= 0: left = bin_climb(&p, 0, left)
   if at_compare(p):
     let negate = at_not_in(p)
     if negate: p.i += 1
@@ -4031,8 +4033,10 @@ fn bin_level(p: Parser) -> Int:
 # makes the tree (and its nodes, in the same order) that a recursive descent of one function a level
 # would, with one call an operand instead of six.
 fn parse_binary(var p: Parser, level: Int) -> Node:
-  let left = parse_unary(&p)
-  return bin_climb(&p, level, left)
+  var left = parse_unary(&p)
+  # (an operand with no operator after it, the common case, isn't passed through bin_climb)
+  if bin_level(p) >= level: left = bin_climb(&p, level, left)
+  return left
 
 fn bin_climb(var p: Parser, lo: Int, own first: Node) -> Node:
   var left = first
@@ -4053,9 +4057,12 @@ fn bin_climb(var p: Parser, lo: Int, own first: Node) -> Node:
     lv = nx
   return left
 
+fn at_unary(p: Parser) -> Bool:
+  return at_op(p, "-") or at_op(p, "&")
+
 fn parse_unary(var p: Parser) -> Node:
   if p.dead: return blank_node()
-  if at_op(p, "-") or at_op(p, "&"):
+  if at_unary(p):
     let t = advance(&p)
     var n = new_node(&p, "un", t.line)
     if t.v == "&": n.k = "ref"
