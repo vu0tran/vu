@@ -1379,26 +1379,16 @@ fn s_parfind(var g: G, n: Node) -> Bool:
 
 # ---- pipelines (parpipe_wrap in c1_front.vu): the loop as written, or a pure call of each pass
 # (n.v: its node's id) computed first for every pass in chunks, then the loop with its results, in
-# order; the loop as written when a chunk panicked or the first showed the rest wouldn't pay.
+# order; the call made in that loop, in order, when a chunk panicked or the first showed the rest
+# wouldn't pay (Round 21F: one loop, not a second one as written beside it).
 fn s_parpipe(var g: G, n: Node) -> Bool:
   var why = pp_why(&g, n)
   if n.id in g.pm_prev and why == "" and not g.pm_prev[n.id]: why = "?"
   g.pm_pick[n.id] = why == ""
   if why != "": return stmts(&g, n.kids[1])
   pm_note(&g, n.line, "a pipeline: " + n.name + "() for every pass first, in chunks on the pool when the first shows the rest would take over 0.2 ms, then the loop in order with the results")
-  var blk = synth_node(&g, "block", n.line)
-  for st in n.kids[2].kids: blk.kids.push(copy_node(st))
-  var nk = synth_node(&g, "if", n.line)
-  var nt = synth_node(&g, "un", n.line)
-  nt.op = "not"
-  var okn = synth_node(&g, "name", n.line)
-  okn.name = n.kids[2].kids[3].name + ""
-  nt.kids.push(okn)
-  nk.kids.push(nt)
-  nk.kids.push(copy_node(n.kids[1]))
-  blk.kids.push(nk)
   open(&g, "{{")
-  let div = block(&g, blk, false)
+  let div = block(&g, n.kids[2], false)
   close(&g)
   return div
 

@@ -1,0 +1,23 @@
+# attack: a pipeline over few passes (one chunk: the call made in the loop, in order) many times; on the 400th call its third pass fails: the prints of the passes before it come first
+# expect: panic index 7 out of bounds for a list of length 3
+fn h(xs: [Int], i: Int) -> Int:
+  var x = i
+  if i == 7: x = xs[i]
+  for k in 0..50: x = (x * 31 + k) % 1000003
+  return x
+
+fn run(xs: [Int], lo: Int) -> Int:
+  var s = 0
+  for i in lo..lo + 3:
+    let v = h(xs, i)
+    if lo == 5: print("pass {i}")
+    s = (s * 3 + v) % 1000000007
+  return s
+
+fn main():
+  let xs = [1, 2, 3]
+  var t = 0
+  for r in 0..400: t = (t + run(xs, 100 + r)) % 1000000007
+  print("{t}")
+  t = (t + run(xs, 5)) % 1000000007
+  print("{t}")

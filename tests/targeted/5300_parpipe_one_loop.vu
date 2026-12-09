@@ -1,0 +1,61 @@
+# attack: a pipeline's loop is compiled once: results from the chunks when they ran, else the call in order (small and big ranges and lists, Str and struct results moved out, a continue before the call, a list's K counter, a Str field moved out after the loop's own reads)
+# expect: output 1342 718 215 x5 3577 x5 1648 q2! 9 1386 q9! 30000 0  0
+type P:
+  a: Int
+  b: Str
+
+fn h(i: Int) -> Int:
+  var x = i
+  for k in 0..40: x = (x * 31 + k) % 1000003
+  return x
+
+fn mk(i: Int) -> P:
+  let x = h(i)
+  return P(x % 1000, "q{x % 13}")
+
+fn lab(i: Int) -> Str:
+  return "x{h(i) % 7}"
+
+fn run(n: Int) -> Str:
+  var t = 0
+  for i in 0..n:
+    let p = mk(i)
+    t = (t * 3 + p.a + p.b.len) % 10007
+  var last = ""
+  var cnt = 0
+  for i in 0..n:
+    let s = lab(i)
+    if i % 2 == 1: continue
+    if s == "x5":
+      cnt += 1
+      last = s
+  return "{t} {cnt} {last}"
+
+fn over(xs: [Int]) -> Str:
+  var acc = 0
+  var lastb = ""
+  for x in xs:
+    let p = mk(x)
+    acc = (acc * 3 + p.a + p.b.len) % 9973
+    if p.a % 10 == 3: lastb = p.b + "!"
+  return "{acc} {lastb} {xs.len}"
+
+fn main():
+  var out: [Str] = []
+  var tot = 0
+  for r in 0..200:
+    let s = run(r % 7 + 1)
+    tot += s.len
+  out.push("{tot}")
+  out.push(run(3000))
+  let big = run(50000)
+  out.push(big.split(" ")[1] + "")
+  out.push(big.split(" ")[2] + "")
+  var xs: [Int] = []
+  for i in 0..9: xs.push(i * 3)
+  out.push(over(xs))
+  var ys: [Int] = []
+  for i in 0..30000: ys.push(i * 7 + 1)
+  out.push(over(ys))
+  out.push(over([]))
+  print(" ".join(out))

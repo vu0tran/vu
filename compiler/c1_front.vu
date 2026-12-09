@@ -2988,8 +2988,8 @@ fn parfind_wrap(var p: Parser, own node: Node, fi: Int) -> Node:
 #       par for C in 0..NCH (op "pipe"): Q = []; for i in C's passes: Q.push(E); PS[C] = Q
 #       if OK: OK = parred__ok()
 #       if OK: parpipe__join(V, PS)
-#     if OK: <the loop with E as V[its pass's index]>
-#     (then, s_parpipe: if not OK: <the loop as written>)
+#     <the loop with E as (V[its pass's index] if OK else E)>   (one loop: the chunks' results, or
+#     if OK: parpipe__forget(V)                                   E in order when they didn't run)
 fn pp_exits(e: Node) -> Bool:
   let k = e.k
   if k == "break" or k == "return" or k == "fail" or k == "try" or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or (k == "orelse" and e.flag): return true
@@ -3171,34 +3171,42 @@ fn parpipe_wrap(var p: Parser, own node: Node) -> Node:
   gb.kids.push(jn)
   go.kids.push(gb)
   outer.push(go)
-  # (the loop with the results: E as V[i - LO], or for a list V[K], K counted along, each moved out)
-  var fin = anode("if", line)
-  fin.kids.push(an(ok, line))
-  var fb2 = anode("block", line)
+  # (the loop, once: E as V[i - LO], or for a list V[K], K counted along, each moved out, when the
+  # chunks ran; else E as written, made in order, so a panic is the earliest pass's, after the prints
+  # of the passes before it. Round 21F: this was two loops, one with the results and one as written.)
+  var fin: [Node] = []
   var ix = blank_node()
   if isr: ix = ab("-", an(node.name, line), an(lo, line), line)
   else:
-    fb2.kids.push(alet(kk, true, ai(-1, line), line))
+    fin.push(alet(kk, true, ai(-1, line), line))
     ix = an(kk, line)
   pr_ids(&p, &ix)
   # (each result moved out of V by the one pass it's for, and V's buffer then freed without them)
-  let rep = pm_call("parpipe__take", [an(v, line), ix], line)
+  var rep = anode("ifx", line)
+  rep.kids.push(an(ok, line))
+  rep.kids.push(pm_call("parpipe__take", [an(v, line), ix], line))
+  rep.kids.push(pm_copy(&p, e, [], [], false))
+  pr_ids(&p, &rep)
   var nb = pp_copy(&p, node.kids[bi], eid, rep)
   if not isr:
     var ks = [aasg("+=", an(kk, line), ai(1, line), line)]
     pr_ids(&p, &ks[0])
     for x in nb.kids: ks.push(copy_node(x))
     nb.kids = ks
-  if isr: fb2.kids.push(pm_loop(node, an(lo, line), an(hi, line), nb))
+  if isr: fin.push(pm_loop(node, an(lo, line), an(hi, line), nb))
   else:
     var el = copy_node(node)
     el.kids[el.kids.len - 1] = nb
-    fb2.kids.push(el)
-  var fg = anode("exprstmt", line)
-  fg.kids.push(pm_call("parpipe__forget", [an(v, line)], line))
-  fb2.kids.push(fg)
-  fin.kids.push(fb2)
-  outer.push(fin)
+    fin.push(el)
+  var fg = anode("if", line)
+  fg.kids.push(an(ok, line))
+  var fgb = anode("block", line)
+  var fgs = anode("exprstmt", line)
+  fgs.kids.push(pm_call("parpipe__forget", [an(v, line)], line))
+  fgb.kids.push(fgs)
+  fg.kids.push(fgb)
+  fin.push(fg)
+  for x in fin: outer.push(copy_node(x))
   var par = anode("block", line)
   move_nodes(&outer, &par.kids)
   pr_ids(&p, &par)

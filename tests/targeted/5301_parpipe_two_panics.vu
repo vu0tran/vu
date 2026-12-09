@@ -1,0 +1,16 @@
+# attack: a pipeline over a list whose call fails at two passes in different chunks (5000 and 70000): the loop, run in order, panics with the earlier one's message
+# expect: panic index 5000 out of bounds for a list of length 3
+fn h(xs: [Int], i: Int) -> Int:
+  var x = i
+  if i == 5000 or i == 70000: x = xs[i]
+  for k in 0..200: x = (x * 31 + k) % 1000003
+  return x
+
+fn main():
+  let xs = [1, 2, 3]
+  var ys: [Int] = []
+  for i in 0..100000: ys.push(i)
+  var s = 0
+  for y in ys:
+    s = (s * 3 + h(xs, y)) % 1000000007
+  print("{s}")
