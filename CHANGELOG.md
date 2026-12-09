@@ -14619,3 +14619,29 @@ Tests: 5060 (grown, shrunk, refilled, copied, moved into a struct, cleared and r
 dense to hashed, list and map values, Byte and Bool keys) and 5061 (300,000 keys, past the pool,
 through the prefetching loop), expectations from a Python model; both clean under try.sh's
 sanitizers; run_quick on map, dense and set_ (154 tests) passes. Attack round 1 found nothing.
+## Round 20F: where vtsc --jobs 1 spends its time (branch vu-r20f, measured, nothing changed)
+
+A fast round. Profiled vtsc on the bench workload (`--jobs 1`, VU_THREADS=1, gx, md5 3280f65b), base
+c413e9dc (round 20A), with `sample` at 1 ms, 8 runs, about 3,400 samples of the checking thread
+(folded functions mapped back with `nm`; the hot path is `run_libs` -> `check_file`). The profile is
+flat; by pattern:
+
+- The single hottest spot (about 8%) is vtsc's own C, not the compiler's: ts/ctab.h `ct_cover`'s
+  compare-and-swap loop (split out by clang as a cold function and folded, so it shows as
+  `<deduplicated_symbol>`). With the slack 0 (serial) every new row of a column raises its length
+  by one with a `casl`. Measured by hand (5 alternated runs, the same md5): a plain release store
+  when the slack is 0: instructions -0.97% (bench/run.py, 3 runs) and cycles -2.7% (medians); an
+  atomic max (`__atomic_fetch_max`, `ldsmaxl`, safe with several writers): instructions -1.1% but
+  cycles unchanged (the atomic itself is the cost). Not kept: the plain store is only correct with
+  one writer, and slack 0 doesn't mean that (vlint's background checker, ctab_stress, and
+  VTSC_CT_SLACK=0 all write with the slack 0); a real fix needs vtsc to say when it is serial.
+- Int-key map lookups and inserts (`vu_mfindx`, `vu_msetp`, `vu_mrehash`, all value types): about
+  13%, mostly `rel.assignable`'s relation cache (a lookup, then two stores of the same key) and
+  `chk.missing_prop`'s counts. Inside `vu_mfindx` the samples sit on the first instruction (the
+  header's cache miss), not the probe, as round 19C found for vgolint.
+- Strings built (`vu_str_cat_int`, `vu_str_grow`, `vu_str_concat`, `vu_str_dup_g`): about 2.6%,
+  spread; list growth (`vu_reserve`, `vu_nl_grow_w`, `vu_lalloc`): about 2.3%, from `reserve`
+  calls that are already exact; malloc about 1.5%; munmap of the tables at the end 0.7%.
+
+No compiler or runtime pattern among these is a single construct a fast round can make cheaper:
+the map costs are misses on maps earlier rounds already tuned, and the rest is under 1% each.
