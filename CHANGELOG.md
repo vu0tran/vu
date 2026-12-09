@@ -14917,3 +14917,46 @@ string, so that's small beside the passes), and holds them twice at the join, as
   compr, autopar, par_, spare_, 1904, 528: 163 passed. One round of attacks; it found nothing.
 - Not done: pipelines (`pp`, 0.33 MB of vknip) compile their loop three times; the split copies'
   limits could be tuned per program, but each cut measured cost vgolint 2.4% or more.
+
+## Round 21F: pipelines compile their loop once (branch vu-r21f)
+
+A pipeline (parpipe_wrap) was the loop with the chunks' results and, beside it, the loop as written for
+when the chunks didn't run (one chunk, a chunk panicked, or the first showed the rest wouldn't pay): its
+body compiled twice, and the call a third time in the chunks' function. Now there is one loop, whose
+call reads `V[i - LO] if OK else <the call>`: with no results it makes the call in order, as the loop as
+written did, so a panic is the earliest pass's, after every print of the passes before it. The chunks'
+function is unchanged.
+
+- `__text` (bench builds, release, against 9702dc13 = Round 21E): vknip 8.79 → 8.75 MB (-0.5%), vgolint
+  6.24 → 6.12 (-1.8%), vtsc 7.75 → 7.74 (-0.1%), vlint 14.69 → 14.64 (-0.3%), vuc (vuc_frozen) 7.49 →
+  7.43 (-0.8%), vjq 1.01 → 1.00 (-1.1%).
+- Smaller than hoped: built with `VU_PARMAP_OFF=pp`, vknip is 8.38 MB, so pipelines still cost 0.37 MB, and the
+  copy removed here was only 0.04 MB of that. The rest is the chunks' functions (0.19 MB: the call is
+  inlined into each, and each has it twice, the fused append's loop and its fallback for over 2^32
+  passes) and callees no longer inlined everywhere (0.17 MB: functions such as `export_origins` that
+  exist only with pipelines on). Not done: a pipeline could refuse ranges over 2^32 passes (OK false)
+  so its chunk's push loop needs no fallback; that halves the chunk functions.
+- Instructions (bench/run.py, 5 runs, against 9702dc13, every md5 the same): vuc_check +0.08%, vtsc
+  +0.10%, vknip +0.16% (3 runs: -0.24%), vlint1 +0.17%, vgolint +0.24% (3 runs: +0.33%; the fastest runs
+  9.227 vs 9.262 G), vjq -0.02%, bt +0.01%, json -0.01%. vgolint's +0.24% looks real: each pass of a
+  pipeline's loop now tests OK, where the two loops tested it once.
+- Cold release builds, CPU seconds (empty cache, one run each, a loaded machine): vknip 130.7 → 129.7,
+  vgolint 99.3 → 97.1, vtsc 129.4 → 129.5.
+- Tests: 5300 (small and big ranges and lists, Str and struct results moved out, a continue after the
+  call, a list's counter; a function with pipelines called 200 times with 1-7 passes), 5301 (a list
+  pipeline whose call fails at passes 5000 and 70000: 5000's message), 5302 (three passes, one chunk,
+  the third failing on the 401st call: the prints of the passes before it first). Each through try.sh
+  (sanitizers clean, C audit clean), 5300 and 5301 under TSan (linked, no reports), 5301-5302's
+  output the same as 21E's compiler's; run_quick on pipe, rsite, parmap, autopar, par_, split, 530:
+  175 passed. Attack round 1 found nothing in the change; my first build had also cut the as-written
+  fallback out of `s_parred` (a text replacement that matched both functions: 7 failures, sums' results
+  wrong), which the run caught and is not counted as a finding.
+- vjq's split-build +0.64% (Round 21E): tried a general fix, a function called by one other function
+  only and too big to copy moved into its caller's part (followed along chains; not extern, tried copies
+  or callers that are copied). Beside this round's pipelines it lost: `__text` vtsc +2.3%, vlint +2.8%,
+  vknip +0.5%, vgolint +0.4%, vjq +0.2%; instructions (5 runs, same md5s) vlint1 +0.53%, json +0.33%,
+  vgolint +0.10%, vknip -0.53%, vjq +0.01%; and a cold `--debug` split build (VU_SPLIT=always, VU_SPLIT_LINES=40) of
+  5302 failed in the C compiler (not chased). Dropped: vjq's +0.64% against 6d208bb9 stands. The
+  general cause stays as 21E described it: parts are cut by lines in source order, so a callee too big
+  to copy (run.obj_room, 130 lines of C with its #line lines) lands apart from its caller wherever a cut
+  falls; moving such callees changes many other programs' inlining, mostly for the worse.
