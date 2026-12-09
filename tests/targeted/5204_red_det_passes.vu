@@ -1,0 +1,34 @@
+# attack: chunks run again in order that pass there: a sum whose chunk overflows on its own (passes 70000 and 70001 add 2^62 each after a start of -2^62, which the loop in order adds without overflow), and a search whose hit (pass 70000) comes before a chunk that panics (pass 90000), each with pass 70000 slow and pass 180000 slower, on another thread: the loops as written give the results in order
+# expect: output 4611686143602285773 70000
+fn slow(n: Int) -> Int:
+  var y = 1
+  for k in 0..n: y = (y * 3 + 1) % 1000003
+  return y
+
+fn big(i: Int) -> Int:
+  if i == 70000 or i == 70001:
+    if slow(40000000) < 0: return 0
+    return 4611686018427387904
+  if i == 180000 and slow(150000000) < 0: return 0
+  var x = i % 1000
+  for k in 0..12:
+    x = (x * 3 + 1) % 1000003
+  return x
+
+fn probe(i: Int) -> Int:
+  if i == 70000:
+    if slow(40000000) < 0: return 0
+    return -5
+  if i == 90000: panic("pass {i} is past the hit")
+  return big(i)
+
+fn main():
+  var s = -4611686018427387904
+  for i in 0..250000:
+    s += big(i)
+  var found = -1
+  for i in 0..250000:
+    if probe(i) == -5:
+      found = i
+      break
+  print("{s} {found}")

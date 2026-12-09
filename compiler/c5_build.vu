@@ -4941,6 +4941,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   if g.ety_on: g.ety_cands = soa_cand_lists(items)
   g.par_omp = par_omp
   g.pm_off = pm_off
+  g.pm_offk = os.env("VU_PARMAP_OFF")
   g.nl_on = nl_on and not lean
   g.c_off = c_off
   g.lean = lean
@@ -4969,6 +4970,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       var g2 = new_gen(ctx, &files2)
       g2.file_caps = copy_strs(g.file_caps)
       g2.pm_off = g.pm_off
+      g2.pm_offk = g.pm_offk + ""
       g2.oc_off = g.oc_off
       g2.fr_off = g.fr_off
       swap(&g2.pm_prev, &g.pm_pick)   # (each parallel map as the first pass picked it: s_parmap)

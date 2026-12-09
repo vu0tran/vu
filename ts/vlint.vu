@@ -34,6 +34,7 @@ import lvtsc
 import tsprog
 import trules
 import limpl
+import types
 
 const HELP = """
   Usage: [-c=<./.oxlintrc.json>] [PATH]...
@@ -2264,6 +2265,8 @@ fn run_main(fs: Fs, os: Os, ffi: Ffi, av: [Str], var sk: Sink) -> Int:
       return 1
 
 fn main(fs: Fs, os: Os, ffi: Ffi) throws:
+  # (as in vtsc.main: ctab.h ct_cover)
+  types.ct_one_writer(ffi)
   let av = args()
   if av[0] == "vtsc" or av[0].endswith("/vtsc"):
     vtsc.main(fs, os, ffi)?

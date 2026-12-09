@@ -14854,3 +14854,285 @@ Attack rounds:
   loop as written runs again only after every thread has left the job (sumslow in the scratchpad:
   5 runs of 5 with 2 and 4 threads). In order it stops at the panic. The fix needs those reruns not to
   wait for later chunks; left for a round of its own.
+
+## Round 21E: where release binaries' machine code went, and parallel maps compiled twice, not four times (branch vu-r21e)
+
+Release binaries' `__text` roughly doubled between 197466e9 (Dec 4) and 926bc476 (Dec 8). Bisected by
+building vknip from knip's sources as of 197466e9 with each merge's compiler (its `vuc_seed.c`, its std):
+
+| compiler at | vknip `__text` | what came in |
+|---|---|---|
+| 197466e9 | 5.45 MB | |
+| 052ed9e7 (#16) / 94214614 (#17) / dd721514 (#18) | 6.10 / 6.10 / 6.23 MB | |
+| ea7dfc66 (#19, vu-faster) | 8.43 MB | parallel maps through any list or range, with continue |
+| e9d8d55c .. 6f1a82fe (#23-#25) | 8.69-8.70 MB | |
+| c73df659 (#26, vu-faster8) | 10.93 MB | split builds inline across parts (small functions copied into callers' parts), map lookups inlined |
+| 244f2a0a (#27) / 1b93b89b (#28) | 12.81 / 12.64 MB | tiny split copies always inlined |
+| f5e10110 (#29) | 12.06 MB | |
+| 2dd5dd23 (#32) / 926bc476 | 10.39 / 10.30 MB | runtime's cold functions once, in part 0 |
+
+At 6d208bb9 (current knip sources: 10.50 MB), per symbol (`nm -n` gaps): 2.11 MB in `fn_vu_cold_*`
+and 1.57 MB in `fn_vu_par_*`, nearly all from parallel maps. Attributed with switches (vknip / vgolint /
+vtsc `__text`, MB; instructions against the base, 3 runs each, outputs identical):
+
+| build | vknip | vgolint | vtsc | instructions |
+|---|---|---|---|---|
+| base | 10.50 | 6.68 | 8.06 | |
+| `VU_SPLIT=off` (one C file) | 7.96 | 5.22 | 5.70 | vgolint +2.66%, vtsc +1.20%, vknip +0.16% |
+| `VU_SPLIT_COPY_LINES=0` (no copies across parts) | 7.46 | 5.71 | 6.24 | vgolint +6.51%, vtsc +2.98%, vknip +0.59% |
+| `VU_SPLIT_COPY_LINES=40` | 8.46 | 6.21 | 7.10 | vgolint +2.81%, vtsc +0.49% |
+| `VU_SPLIT_AI_LINES=0` (no always-inlined copies) | 8.39 | 6.23 | 7.33 | vgolint +2.37%, vtsc +0.53%, vknip +0.90% |
+| copies `static`, not `static inline` (a test switch, dropped) | 10.49 | 6.68 | 8.06 | (no size change: not run) |
+| `VU_PARMAP=off` | 6.52 | 5.25 | 7.26 | vknip -0.70%, vgolint -0.06%, vtsc +0.10% (one thread: the maps' value is wall time on several) |
+| `VU_PARMAP_OFF=pm` (parallel maps only) | 7.03 | 5.59 | | |
+| `VU_PARMAP_OFF=pp` / `pf` / `pr` / `pe` | 10.17 / 10.51 / 10.49 / 10.49 | 6.26 / 6.58 / 6.69 / 6.68 | | |
+
+The split builds' copies pay for their size (2.4-6.5% of vgolint's instructions), so they stay. The parallel maps
+were a third of vknip: each site compiled its body four times: as written (a loop of one chunk),
+chunk 0 in place and timed, the rest in order when the pool wasn't worth it (both in the `fn_vu_cold`
+function), and the chunks' function. Now the cold part hands every chunk, chunk 0 too, to the chunks'
+function through `vu_par_run_auto`, which already runs chunk 0 in place, timed, and the rest on the pool
+or in order; each chunk pushes onto a list of its own and the lists are moved onto the outputs in
+order (`parpipe__join`). The body is compiled twice. A loop of more than 4096 passes kept on one thread
+now moves its outputs once more (pm_work already requires each pass to call something, loop or build a
+string, so that's small beside the passes), and holds them twice at the join, as the pool's path always did.
+
+- `__text` (bench builds, release): vknip 10.50 → 8.79 MB (-16.2%), vgolint 6.68 → 6.24 (-6.7%), vtsc
+  8.06 → 7.75 (-3.9%), vlint 15.54 → 14.69 (-5.4%), vuc (bench's vuc_frozen, maps on) 8.17 → 7.49
+  (-8.3%), vjq 1.06 → 1.01. The installed compiler is built with `VU_PARMAP=off`: unchanged.
+- Cold release build, CPU seconds (empty cache, a loaded machine): vknip 150.0 → 128.0, vgolint 105.1 →
+  99.1, vtsc 134.1 → 129.6.
+- Instructions (bench/run.py, 3 runs, every md5 the same): vuc_check +0.12%, vucb +0.28% (7 runs),
+  vtsc +0.01%, vknip +0.11%, vlint1 -0.05%, vgolint +0.17%, vjq +0.64% (7 runs), vjq_dot -0.40%, bt
+  -0.39%, json -0.20% (7 runs), nbody, fannkuch, nsieve, mandel, spectral, render within 0.13%. vjq's
+  +0.64% is where split parts' boundaries fall (the smaller cold functions move them: `run__obj_room`
+  stays a call in `run__set_key`); built as one C file (`VU_SPLIT=off`) the two compilers' vjq differ
+  by -0.12%.
+- `VU_PARMAP_OFF=pm,pe,pr,pf,pp,al` (new, for measuring): those kinds of parallel loop run as written
+  (`al`: every kind but maps, through alone_why).
+- Tests: 5280 (chunk edges 4096/4097/8192/8193/12289, outputs already holding items, two outputs, structs
+  with Str fields, an inner map), 5281 (passes 4095 and 4096, the last of chunk 0 and the first of chunk 1,
+  both fail: 4095's message), 5282 (a map run onto one list again and again with 1, 2 and 3 chunks).
+  Each through try.sh (sanitizers clean, C audit clean) and TSan (no reports); run_quick on parmap,
+  compr, autopar, par_, spare_, 1904, 528: 163 passed. One round of attacks; it found nothing.
+- Not done: pipelines (`pp`, 0.33 MB of vknip) compile their loop three times; the split copies'
+  limits could be tuned per program, but each cut measured cost vgolint 2.4% or more.
+## Round 21B: a column's length raised without a compare-and-swap when it has one writer (branch vu-r21b)
+
+A fast round on 20F's hottest spot: ts/ctab.h `ct_cover` raised a column's length with a `casl` loop
+at every new row, even serial. Now `ct_mw` (one Int for the program, `VU_G`) says whether a column
+may have two writers at once; at 0 the raise is a plain release store. It starts with a high bit set
+("not said": every raise a compare-and-swap, as before), which `ct_one_writer` clears: vtsc's and
+vlint's mains call it, since the only columns several threads write there are a checker's while its
+workers run (`types.worker_checker`), and tsprog brackets that phase with `ct_shared_begin`/`end`
+(an atomic count, so concurrent programs in one vlint process pair up). Why it is safe (C11): at 0
+every column's writers follow one another in happens-before order (one thread, or a checker handed
+over through a channel), so the length loaded before the store is the latest and no other raise
+can come between and be lowered; a phase's workers are spawned after its increment, so they read
+it or a later value, which stays above 0 until the phase's end, after the workers are done. A
+`ct_worker` outside a phase panics, so a new threaded phase can't forget the bracket.
+ctab_stress (which says nothing, so keeps the compare-and-swap) has `CTAB_STRESS_SAID=1`: the
+program said, its tasks' phase bracketed, and rows made after it by one task.
+
+Measured (bench/run.py, base 6d208bb9, md5s unchanged: vtsc 3280f65b, vlint1 6e01feca, vlintta1
+7d55428c): instructions vtsc -0.15%, vlint1 0.00%, vlintta1 +0.32% and +0.22% (5 runs each,
+inside its range); cycles (r20a/runcyc.py, 9 alternated runs, the machine loaded by another
+session): vtsc -3.37% and -3.22% (medians), vlintta1 +0.34% (inside its range).
+
+Checked: ts/vtest.sh 815 ok, output byte-identical to base's; `vlint vtests probes` and
+`vlint --type-aware vtests probes` (default threads, 3 runs each) the same md5 as base; vtsc on the
+bench's 3,000 files with VTSC_THREADS=8 and VTSC_CT_SLACK 0 and 63 (5 runs each), stdout as serial.
+TSan (CC=clang `vu build --tsan`, the tsan runtime linked): ctab_stress both modes clean, `ok`;
+vtsc on the 3,000 files with VTSC_THREADS=4 (the threaded phase ran: TPHASE threads 4), with the
+slack 63 and 0: no reports, stdout md5 as serial. vlint not under TSan (its par loops need OpenMP,
+as before). The stress test catches the mistake this guards against: a copy that says one writer
+but doesn't bracket the tasks panics `ct_at: index out of range` in 5 of 5 runs (also in a
+`VU_SPLIT=always` build, so the flag is one for all the parts; split_state.py: 0 statics not allowed).
+## Round 21C: vgolint -j 10's serial start (branch vu-r21c)
+
+A fast round on where vgolint -j 10 loses parallel efficiency (the bench workload: `run --no-cache
+--no-config --default=standard ./...` in perf/xtools, md5 dbb0d775; another agent kept the load
+at 19-36 on the 10-core M1 Max throughout, so wall times are medians of alternated runs).
+
+**Where it goes (VGOLINT_T timeline, base 6d208bb9, -j 10, 0.25 s wall).** 34 ms from main to
+run_lint, almost all of it `go list -e -f ... runtime` (the build context, about 30 ms alone); then
+7 ms walking the folders and 10 ms more `go env GOROOT GOMODCACHE`, one after the other, before any
+worker starts (56 ms in all, 22% of the run); then the 10 workers, 0.18-0.20 s each, finishing
+within 16 ms of one another (stealing keeps them balanced); the tail after them is under 1 ms.
+The +1.1 G instructions of -j 10 over -j 1 are the duplicate loading NOTES.md already measured (2,991
+imported files added to the workers' own `tc.Prog`s against 895 for one worker, 44 MB of source
+against 11 MB, the same 683 distinct files): sharing type-checked packages between workers is a
+redesign, not a round. So the change is the serial start.
+
+**The change (golint/main.vu).** `go env` (only asked when GOROOT or GOMODCACHE isn't set) and
+`go list` run as two tasks at once (`go_output`), and main walks the patterns' folders
+(`arg_roots`, `walk_roots`, moved out of run_lint) while they run; run_lint takes the folders,
+GOROOT and GOMODCACHE from main. A fix run (`issues.fix`) still walks in run_lint, after its
+rewrites. The workers now start as run_lint begins (0 ms after it, from 23 ms).
+
+Measured (wall, alternated, load about 20): -j 10 270.3 to 248.9 ms (-7.9%, medians of 21; ranges
+261-281 and 234-268), -j 4 392.0 to 372.6 ms (-5.0%, 11), -j 1 1068 to 1057 ms (7, within
+noise). Instructions (bench/run.py, 5 runs): vgolint +0.06%, vgolint10 -0.25% (noise). Output the
+same: md5 dbb0d775 at every -j; base and new compared on stdout, stderr and exit code for a missing
+pattern (with and without /...), a folder with no Go files, overlapping and repeated patterns,
+VU_THREADS=1, GOROOT or GOMODCACHE set, GOOS=linux, a PATH without go, and an `issues.fix` run
+(rewritten files the same); `tools/variants.sh` passes. ThreadSanitizer (`CC=clang`) build: no
+reports at -j 10, 4 and 1, on variants.sh and on the fix run (no Archer on macOS).
+
+What's left of the serial start is `go list` itself (about 30 ms: the go command found on PATH
+switching to the module's toolchain). Caching the build context would have to key on everything
+that changes it (the go binary, GO* environment, go.mod's toolchain line, go env's file); not done.
+
+## Round 21D: vgolint's workers copy less of the imported packages (branch vu-r21d)
+
+The goal was sharing imported packages' type-checked results between vgolint's workers (-j 10 does
+about 1.2 G more instructions than -j 1 on the bench workload, `run --no-cache --no-config
+--default=standard ./...` in perf/xtools, md5 dbb0d775). Load from another agent was 13-21 throughout.
+
+**Where the gap is.** Time samples (`--profile`, -j 1 against -j 10): parsing the imported files is
+shared already (the `dast` Memo); what each worker repeats per imported file is copying its tree into
+its own `tc.Prog` (`add_parsed`/`ast.append`: 24 samples at -j 1, 86 at -j 10), while checking its
+declarations repeats little (`collect_file` 0 to 8 samples); the rest is the in-module bodies and facts
+NOTES.md describes. A throwaway patch appending every imported file twice cost +0.04 G at -j 1 and
++0.27 G at -j 10: the copies' cost is mostly the memory they touch (page reclaims 28,700 at -j 1 and
+59,700 at -j 10; `instructions retired` counts the kernel's). And the trees copied were largely
+package-level tables: x/tools' internal/stdlib manifest (740 KB of composite literal, copied by 5
+workers), unicode's tables, the like.
+
+**The change (golint/parse.vu).** An imported package's files are parsed for their declarations
+(`skip`); now a composite literal whose type is written keeps no elements there either (its type is
+the literal's type; nothing reads an imported package's values; `[...]T` keeps them, as they give its
+length). The imported packages' disk cache format is `vgolint-dep4` (its trees changed). The 10
+workers' trees: 3.22 M to 2.52 M nodes.
+
+Measured: instructions (bench/run.py, 5 runs) -j 1 9.177 to 9.024 G (-1.67%), -j 10 10.423 to
+10.041 G (-3.66%), ranges apart; with the imported packages' cache on and warm (what a user's second
+run does; 3 runs) -j 1 8.42 to 8.30 G, -j 10 10.28 to 9.83 G, and the cache 41 to 33 MB. Wall
+(alternated medians, load about 15): -j 10 254.6 to 243.7 ms (-4.3%, 21 each), -j 4 370.3 to
+360.9 ms (-2.5%, 11), -j 1 1070 to 1067 ms (7, within noise).
+
+Checked: output byte-identical to 21C's binary (stdout, stderr, exit code) at -j 1 and -j 10, with
+`--default=standard` and `--default=all`, on x/tools and eight modules from the module cache (x/crypto,
+x/net, x/exp, x/mod, x/image, zap, fx, BurntSushi/toml: about 60,000 issue lines), and on a module
+written for it (an imported package's `[...]T`, `[N]T`, keyed, nested, generic, anonymous-struct, map
+and pointer literals, read through `len`, selectors, calls and ranges); md5 dbb0d775 at -j 1, 4 and
+10; `tools/variants.sh` passes; with the disk cache, cold and warm runs give the same output.
+ThreadSanitizer (`CC=clang`, checked active): no reports at -j 1, 4, 10, on variants.sh and on cold and
+warm cached runs. Tried and dropped: skipping function literals' bodies in imported trees as well
+(within the noise).
+
+**Not done: sharing the checked declarations.** Every object, type and node id is a worker-global Int,
+so a shared table needs ids every worker agrees on. The way that keeps them, a base `tc.Prog` built
+once and deep-copied into each worker, needs the base before the workers start (serially, after `go
+list`), can't know which files the workers will want before they read their imports, and the copy
+costs each worker the memory it touches, which is most of what the duplication costs now. What would
+help from the language: a list that starts as a frozen shared prefix and grows privately (reads go to
+either part, pushes to the private one), so a frozen base Prog could be extended by every worker
+without copying. Details in golint/NOTES.md.
+
+## Round 21F: pipelines compiled once more, and vjq's split parts (tried, not kept)
+
+Branch vu-r21f (3cea95e1) made each pipeline a single loop that falls back to the call in order inside
+it, instead of keeping a second copy of the loop as written. It saved little code (__text: vknip -0.5%,
+vgolint -1.8%, vtsc -0.1%, vlint -0.3%) because most of a pipeline's size is its chunks' function and
+the callees inlined there, and it cost vgolint +0.24% instructions (5 runs; each pass now tests whether
+the chunks ran). Not merged: speed over half a percent of size. The next step, if size matters again:
+refuse pipelines over 2^32 passes so the chunks' push loop needs no fallback (about half of their size).
+
+It also looked at vjq's +0.64% in split builds after 21E: parts are cut by line count in source order,
+and `run.obj_room` (130 lines with its #line lines, over the 80-line copy limit) lands in another part
+than its only caller `run.set_key`. Moving every function with one caller into that caller's part grew
+vtsc's code 2.3% and vlint's 2.8% and cost vlint1 +0.53% and json +0.33%, so it was dropped too; vjq's
++0.64% stands.
+## Round 21A: panics behind a pass that never ends, in sums, searches and parallel recursion (branch vu-r21a)
+
+20G left one hang (its "not fixed" part): an Int sum or search run on the pool (`vu_par_run_try`,
+chunks through `vu_rt_one`) whose failing pass is slow while another thread takes a later chunk that
+never ends. Its chunks catch their own panics, and the loop as written, which stops at the panic, ran
+only once every thread had left the job. sumslow (20G's scratch program) hung 5 of 5 times with 2 and
+4 threads. The same class turned up in parallel recursion (`n += f(lo, mid); n += f(mid, hi)`): a
+leaf that panics slowly, a later leaf that never ends.
+
+**Sums, counts, mins, maxes and searches.** A chunk's failure is now noted as the job's (`fail`, as
+for unordered loops), and once a thread has stayed in a chunk for `VU_DET_GRACE` (10 ms) after the
+failure, with every chunk before the failing one finished, the chunks up to the failing one run
+again, in order, on a free thread (`vu_rt_det`): the caller in its wait, or, when the caller itself
+is in a later chunk, the worker that caught the failure (`vu_rt_watch`, as 20G's `vu_ap_rerun`).
+The chunks are pure; a panic or exit there stops the program as the loop in order would. To make that
+exact for sums, a sum's chunk starts from `parred__s0` (0, or in that run the sum so far: the loop's
+own before chunk 0, the chunk before's after it), so an overflow comes at the pass and line where the
+loop in order overflows (5203, 5207: the running sum overflows before the failing pass, though no
+chunk's own sum does), and a chunk's absolute sum no longer panics (`vu_red_aadd` saturates, and the
+sums then don't fit, so the loop runs as written, as before when it overflowed). They also run when every
+thread left the chunks before the grace, and when the chunks ran in order on the caller, so the loop as
+written, which may make its calls on the pool as a pipeline, never starts a later pass first. What
+doesn't stop the program there leaves the result to the loop as written, as before: a search's hit before the failing
+chunk (`vu_find_hit` notes it), an `eprint` (it jumps back, so its line is written once, by the loop as
+written), or no failure at all (a chunk's own sum overflowing where the loop's doesn't: 5204).
+
+**Parallel recursion.** Three things held the failed call up. (1) The thread that caught a queued
+call's panic waited for the calls the abandoned frames had queued and another thread was running
+before it marked the call failed; one later in order might never end. Now those no thread took are
+taken back (st 5), the others keep their records, the failure is marked first, and they are waited
+for after (`vu_fj_abandon`, marked `joined -1`: no one will wait for them). (2) A caller waiting for
+a call helped by running any deeper queued call, so it could run one that the failed call had queued,
+later in order, and never come back. Now it helps only with calls queued under the one it waits for
+(`parent`, `vu_fj_under`). (3) A caller stuck that way, or waiting inside a queued call of its own:
+after 10 ms the thread that caught the failure follows the waiting callers (`joined`, `jrec`) up to one
+waiting on a thread that runs no queued call (everything before it in order has run) and runs that call
+again there, uncaught (`vu_fj_rerun`): the failed call itself, its result then the caller's, or an
+outer one still running elsewhere, as a probe whose result is thrown away and whose `eprint` jumps back
+(`vu_fj_probe`). Its panic or exit stops the program as in order.
+
+Measured (macOS, M1 Max, release builds, `timeout`): the old runtime hangs on 5200-5203, 5207 and
+5208 with 2, 4 and 10 threads, and on 5205 with 10; the new one gives the panic of the loop in order
+every time (each run 3+ times at 2, 4 and 10 threads, plus 1 thread for the expected output). 5205
+with the later leaf 200 after the failing one, at 10 threads: the old runtime hung 4 of 4 runs; with
+(1) and (3) 1 of 3, then 5 of 8 with the probes; with `joined -1` 4 of 10; with (2) 0 of 10. The
+final sweep (later leaf 8 to 20,000 after the failing one, 2, 4 and 10 threads, 54 runs): no hang. The `--debug` backtraces of 5200 and 5205 are the same at 1, 2, 4 and 10
+threads. Speed: the default bench set against base-6d208bb9 (3 runs) moved -0.16% to +0.07%
+(instructions); a parallel sum/max/search program and a parallel recursion of 2.6 M leaves at 4
+threads: the same instructions and wall time within noise, the same output.
+
+Attack rounds:
+- Round 1 (5200-5206, `exit(7)` and `eprint` in the slow pass by hand, ASan via try.sh, TSan at 2, 4
+  and 10 threads, `--debug`): sums, max/count, searches and the overflow-first sum pass. 5205 (parallel
+  recursion) still hung at 10 threads: found (1), (2), (3) above in turn, from `sample` stacks and a
+  print of the waiting chain (a record failed with no caller ever coming: one the abandoned frames
+  had queued, now `joined -1`). TSan then reported a race between `vu_fj_join` writing `jrec` and
+  the watcher reading it on a record being reused (1711 at 4 and 10 threads): the chain is now read
+  with atomics, a probe's arguments copied only while the call still runs and still waited for,
+  and its result slot left to its runner. gcc -Wclobbered on `vu_fj_rerun`: the probe moved to a
+  function of its own.
+- Round 2 (5207: two sums, one with `-=` overflowing first in order, and a count; 5208: a search over
+  a list that returns from its function; both hang on the old runtime): found nothing. TSan (2, 4, 10
+  threads, 3 runs each of 5200, 5204, 5205, 5206, 1711, 5181): no reports. run_quick on par, panic,
+  sum, search, fj, autopar, find, red_, count, _max, _min, 520, tree, rec: 439 passed.
+- Round 3 (Linux CI, a diagnostic branch: 5200-5208, 1182, 1711, 5180, 5181, release, ASan and TSan
+  builds, 4 programs at a time on the runner's 4 cores, gdb stacks of a run still going at 60 s): 5200,
+  5202 and 5207 hung about 1 run in 20 on x86-64 and ARM64, release builds too. The stacks: the loop
+  as written was running as a pipeline (the sum's calls on the pool), a worker in pass 180000. On a
+  crowded runner every thread had left the sum's chunks before the grace, none having started the
+  chunk of pass 180000, so no rerun in order ran; the loop as written then made its calls on the pool,
+  and a worker took that pass. Now, after a failure, the chunks up to the failing one always run again
+  in order before the loop as written (on the caller, once every thread has left), and also when the
+  sum ran in order on the caller (its chunks then run one at a time, so the failing one is known:
+  `vu_rt_job.fc`). 5209 (a pass that panics at once) checks that path; it didn't hang on the old
+  runtime here either (the pipeline's threads didn't reach the later pass before the failure). The
+  same CI loop after the fix (5200, 5201, 5202, 5207, 5209; 60 release and 30 ASan runs of each, on
+  x86-64 and ARM64): no hang in 900 runs. run_quick on the same patterns: 442 passed. TSan
+  on Linux also reports a race in `vu_oflush` between two threads panicking at once in 1711 and 5181
+  (7 of 12 runs); the runtime before this round reports it as often (7 of 12 each), so it is not this
+  round's (`vu_oflush`, called from `vu_fail` on both threads). Not fixed here.
+
+Not fixed (documented in SPEC.md): a pipeline's calls (`vu_par_run_pipe`) and an element loop that
+reads what it writes (`vu_par_run_try_ck`) still wait for every chunk after a failure: the loop as
+written does what the pipeline's chunks don't (prints, pushes, other statements that may panic first),
+and an element loop's chunks change their outputs, so running their chunks again isn't the loop in
+order (a pipeline version of sumslow, xpipe in the scratchpad, still hangs with 2 and 4 threads). A
+search whose hit comes before a pass that never ends, with no panic at all (findslow in the scratchpad),
+hangs too: the caller can't leave a job whose chunks still read its lists and write its results, so
+only an end of the program (a panic or exit) can skip that wait. The same for an `eprint` before the
+failure, and in parallel recursion for a probe that passes. A rerun on a worker has the worker's
+stack: a recursion that overflows it there but not on the main thread panics where the loop in order
+wouldn't (as 20G's reruns).

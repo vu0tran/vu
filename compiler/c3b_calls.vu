@@ -1735,6 +1735,15 @@ fn pm_builtin(var g: G, e: Node, n: Str) -> CT:
     var cs: [Str] = []
     for i in 1..5: cs.push(value(&g, e.kids[i].kids[0], "Int").code)
     return CT("vu_red_lo(" + join(cs, ", ") + ")", "Int")
+  if n == "parred__s0":
+    let s = value(&g, e.kids[1].kids[0], "Int")
+    let pp = place(&g, e.kids[2].kids[0])
+    let cv = value(&g, e.kids[3].kids[0], "Int")
+    return CT("vu_red_s0(" + s.code + ", (" + pp.code + ").data, " + cv.code + ")", "Int")
+  if n == "parred__aadd":
+    let a = value(&g, e.kids[1].kids[0], "Int")
+    let t = value(&g, e.kids[2].kids[0], "Int")
+    return CT("vu_red_aadd(" + a.code + ", " + t.code + ")", "Int")
   if n == "parred__fits":
     let s = value(&g, e.kids[1].kids[0], "Int")
     let pp = place(&g, e.kids[2].kids[0])

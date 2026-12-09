@@ -1,0 +1,16 @@
+# attack: a parallel map whose last pass of chunk 0 (4095) and first pass of chunk 1 (4096) both fail an index check, chunk 0 now run through the chunks' function (Round 21E): the program stops with pass 4095's message, as in order
+# expect: panic index 4095 out of bounds for a list of length 2
+fn heavy(x: Int) -> Int:
+  var h = x
+  for k in 0..20:
+    h = (h * 31 + k) % 999983
+  return h
+
+fn main():
+  let small = [5, 6]
+  var out: [Int] = []
+  for i in 0..20000:
+    var j = 0
+    if i == 4095 or i == 4096 or i == 19999: j = i
+    out.push(small[j] + heavy(i))
+  print("not reached {out.len}")

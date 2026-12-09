@@ -188,6 +188,7 @@ type G:
   ncold: Int = 0               # blocks moved out of their function so far (fn_vu_cold<n>)
   cf_skip: Int = 0             # the loop copy_fused is generating as written (its fallback)
   split_tabs: Int = 0          # static tables of fixed text's pieces made so far (split_fixed_code: each its own name)
+  pm_offk: Str = ""             # VU_PARMAP_OFF=pm,pe,pr,pf,pp,al: those kinds of parallel loop run as written (for measuring their code size)
   pm_off: Bool = false          # VU_PARMAP=off: every parallel map runs as written (for measuring)
   pm_pick: {Int: Bool} = {}     # s_parmap: each parallel map's wrapper id -> whether its chunks were compiled
   pm_prev: {Int: Bool} = {}     # ... as the first pass picked them (the struct-of-arrays pass follows it)
@@ -1086,7 +1087,7 @@ fn is_builtin(n: Str) -> Bool:
 
 # (a parallel map's pieces: parmap_wrap in c1_front.vu, pm_builtin in c3b_calls.vu)
 fn is_pm_builtin(n: Str) -> Bool:
-  return n == "parpipe__empty" or n == "parmap__lib" or n == "parpipe__passes" or n == "parpipe__take" or n == "parpipe__forget" or n == "parfind__deep" or n == "parfind__past" or n == "parfind__hit" or n == "parelem__snap" or n == "parelem__back" or n == "parred__nch" or n == "parred__lo" or n == "parred__fits" or n == "parred__ok" or n == "parmap__nch" or n == "parmap__now" or n == "parmap__go" or n == "parmap__parts" or n == "parmap__empty" or n == "parmap__join" or n == "parpipe__join"
+  return n == "parpipe__empty" or n == "parmap__lib" or n == "parpipe__passes" or n == "parpipe__take" or n == "parpipe__forget" or n == "parfind__deep" or n == "parfind__past" or n == "parfind__hit" or n == "parelem__snap" or n == "parelem__back" or n == "parred__nch" or n == "parred__lo" or n == "parred__fits" or n == "parred__s0" or n == "parred__aadd" or n == "parred__ok" or n == "parmap__nch" or n == "parmap__now" or n == "parmap__go" or n == "parmap__parts" or n == "parmap__empty" or n == "parmap__join" or n == "parpipe__join"
 
 fn is_crypto_builtin(n: Str) -> Bool:
   return n == "sha256" or n == "sha1" or n == "hmac_sha256" or n == "pbkdf2_sha256" or n == "random_bytes" or n == "b64encode" or n == "b64decode" or n == "from_hex"

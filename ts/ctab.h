@@ -122,6 +122,25 @@ static inline int64_t ct_len0(const int64_t *p) { return __atomic_load_n(&p[-2],
 // reader's bounds check reads) then changes once in 64 rows, not at every row each thread makes. An
 // entry past the end then reads 0, as one never written does.
 static inline void ct_slack(int64_t n) { ct_slack_n = n; }
+// Whether a column may have several writers at once: 0 when every column has one writer at a time,
+// so ct_cover raises a length with a plain (release) store instead of a compare-and-swap (round 21B:
+// -2.7% cycles serial). A program says so once (ct_one_writer: vtsc and vlint, whose only columns
+// written by several threads are a checker's while its workers run, types.worker_checker), and each
+// such phase is bracketed by ct_shared_begin/end; until a program says so (ctab_stress, anything
+// else), CT_MW_UNSAID stays set and every raise is a compare-and-swap. Why the store is safe at 0: a
+// column's writers then follow one another in happens-before order (one thread, or a checker handed
+// to another task through a channel), so the length read before the store is the latest, and no
+// other thread's raise can fall between the load and the store and be lowered by it. A phase's
+// workers are spawned after its begin (and its own thread made the increment), so each of them reads
+// it or a later value, never 0 while the phase lasts (other phases' begins and ends are paired);
+// its end comes after the workers are done (their raises happen before it).
+#define CT_MW_UNSAID ((int64_t)1 << 40)
+VU_G int64_t ct_mw VU_GI(CT_MW_UNSAID);
+static inline void ct_one_writer(void) { __atomic_fetch_and(&ct_mw, ~CT_MW_UNSAID, __ATOMIC_SEQ_CST); }
+static inline void ct_shared_begin(void) { __atomic_fetch_add(&ct_mw, 1, __ATOMIC_SEQ_CST); }
+static inline void ct_shared_end(void) {
+  if (__atomic_fetch_sub(&ct_mw, 1, __ATOMIC_SEQ_CST) <= 0) vu_panic(0, "ct_shared_end: no phase began", 29);
+}
 // the column's length raised to at least n (a row of its group written: ct_put, cl_init)
 static inline void ct_cover(int64_t *p, int64_t n) {
   int64_t l = __atomic_load_n(&p[-2], __ATOMIC_RELAXED);
@@ -129,6 +148,10 @@ static inline void ct_cover(int64_t *p, int64_t n) {
   int64_t m = (n + ct_slack_n) & ~ct_slack_n;
   if (m > CT_MAX) m = CT_MAX;
   if (m < n) m = n;
+  if (__atomic_load_n(&ct_mw, __ATOMIC_RELAXED) == 0) {
+    __atomic_store_n(&p[-2], m, __ATOMIC_RELEASE);
+    return;
+  }
   while (l < n && !__atomic_compare_exchange_n(&p[-2], &l, m, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
   }
 }
@@ -200,6 +223,8 @@ VU_G int64_t *ct_wk[CT_NW];
 static inline void ct_worker(void *mine, int64_t k) {
   int64_t *p = mine;
   if ((uint64_t)k >= CT_NW) vu_panic(0, "ct_worker: too many workers", 27);
+  // (workers write the checker's columns together: only inside ct_shared_begin/end)
+  if (__atomic_load_n(&ct_mw, __ATOMIC_SEQ_CST) == 0) vu_panic(0, "ct_worker: not in a shared phase (ct_shared_begin)", 50);
   p[-3] = k;
   p[-4] = 0;
   __atomic_store_n(&ct_wk[k], p, __ATOMIC_SEQ_CST);

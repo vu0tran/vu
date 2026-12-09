@@ -2703,7 +2703,9 @@ fn run_libs(fs: Fs, os: Os, ffi: Ffi, files: [Str], dir: Str, target: Str, pg: P
     go_now.close()
     var stores: [types.Store] = []
     var wk: [WRes] = []
-    # (the columns' lengths raised 64 rows at a time while the threads write them: ctab.h ct_cover)
+    # (the checker's columns written by several threads from here: ctab.h ct_shared_begin; their
+    # lengths raised 64 rows at a time while they do: ct_cover)
+    types.ct_shared_begin(ffi)
     types.ct_slack(ffi, int(os.env("VTSC_CT_SLACK")) else 63)
     # (each checker's number, for the claims of objects' fills: ctab.h ct_claim)
     types.ct_worker(ffi, c.ho_mine, 0)
@@ -2765,6 +2767,7 @@ fn run_libs(fs: Fs, os: Os, ffi: Ffi, files: [Str], dir: Str, target: Str, pg: P
         for q2 in 0..w0.rbad.len: eprint("RULEWHY {names[w0.rbad[q2]]}: {w0.why[q2]}")
     types.ct_slack(ffi, 0)
     types.ct_workers_done(ffi)
+    types.ct_shared_end(ffi)
     merge_workers(&c, &wk, work, &out)
     wk = []
     swap(&srcs, &ss.unique)

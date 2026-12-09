@@ -1,0 +1,16 @@
+# attack: an Int sum run in parallel whose pass 70000 panics at once, so every thread leaves the sum's chunks before any reaches pass 180000, which runs for hours; the loop as written, which makes its calls on the pool as a pipeline, must not start that pass: the chunks up to the failing one run again in order first, and the program stops with pass 70000's panic
+# expect: panic pass 70000 failed
+fn term(i: Int) -> Int:
+  if i == 70000: panic("pass {i} failed")
+  var x = i % 1000
+  var steps = 400
+  if i == 180000: steps = 1000000000000
+  for k in 0..steps:
+    x = (x * 3 + 1) % 1000003
+  return x
+
+fn main():
+  var s = 0
+  for i in 0..250000:
+    s += term(i)
+  print("not reached {s}")

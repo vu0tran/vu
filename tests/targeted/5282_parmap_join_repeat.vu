@@ -1,0 +1,14 @@
+# attack: a parallel map run again and again onto one list that keeps what earlier runs pushed (counts of 1, 4097 and 9000 passes, so one chunk, two and three), the chunks joined after the items already there each time (Round 21E: chunk 0 joined too, not pushed in place); the sums and positions against the Python model
+# expect: output 26196 4097 v4096 v8999 v0 97789774
+fn lab(i: Int) -> Str:
+  return "v{i}"
+
+fn add(var acc: [Str], k: Int):
+  for i in 0..k: acc.push(lab(i))
+
+fn main():
+  var acc: [Str] = []
+  for k in [1, 4097, 9000, 1, 4097, 9000]: add(&acc, k)
+  var s = 0
+  for i in 0..acc.len: s += (int(acc[i][1..acc[i].len]) else 0) * (i % 3)
+  print("{acc.len} {acc.len - 22099} {acc[4097]} {acc[13097]} {acc[13098]} {s}")

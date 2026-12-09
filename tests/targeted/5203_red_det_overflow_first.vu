@@ -1,0 +1,19 @@
+# attack: an Int sum starting near the top whose running total overflows at pass 3 in order, before pass 70000 panics (slowly) and while pass 180000 runs for hours on another thread: no chunk's own sum overflows, so only the chunks run again in order from the sum as it was find the overflow, which comes first, as in order
+# expect: panic integer overflow
+fn term(i: Int) -> Int:
+  if i == 70000:
+    var y = 1
+    for k in 0..100000000: y = (y * 3 + 1) % 1000003
+    if y >= 0: panic("pass {i} failed")
+  var x = i % 1000
+  var steps = 12
+  if i == 180000: steps = 1000000000000
+  for k in 0..steps:
+    x = (x * 3 + 1) % 1000003
+  return x + 1
+
+fn main():
+  var s = 9223372036854000000
+  for i in 0..250000:
+    s += term(i)
+  print("not reached {s}")

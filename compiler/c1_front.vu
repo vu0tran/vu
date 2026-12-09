@@ -2072,23 +2072,21 @@ fn unordered_loop(var p: Parser, node: Node) -> Node:
 #   else:                                         (the parallel form)
 #     let NCH = parmap__nch(a, b)                 (0..xs.len for xs: the chunks; 1 for a huge span)
 #     if NCH <= 1: for i in a..b: B               (op "likely": a loop of one chunk runs as written)
-#     else:
+#     else:                                       (a function of its own: cold_else in c4_stmt.vu)
 #       let LO = a
 #       let HI = b
-#       let HS = LO + PM_CH
-#       let T0 = parmap__now()
-#       for i in LO..HS: B'                       (chunk 0 in place, onto the outputs, timed:)
-#       if parmap__go(T0, NCH):                   (the others would take over 0.2 ms at its rate)
-#         var P = parmap__parts(out, NCH)         ([[T]]: a list a chunk, one per output)
-#         par for C in 1..NCH:                    (parmap__c...: vu_par_run_auto, as autopar's chunks)
-#           let CLO = LO + C * PM_CH
-#           var CHI = HI
-#           if HI - CLO > PM_CH: CHI = CLO + PM_CH
-#           var Q = parmap__empty(out)
-#           for i in CLO..CHI: B' with out renamed Q
-#           P[C] = Q
-#         parmap__join(out, P)                    (moved onto out in order, P left empty)
-#       else: for i in HS..HI: B'                 (the rest in order)
+#       var P = parmap__parts(out, NCH)           ([[T]]: a list a chunk, one per output)
+#       par for C in 0..NCH:                      (parmap__c...: vu_par_run_auto, as autopar's chunks:
+#         let CLO = LO + C * PM_CH                 chunk 0 in place, timed, then the others on the pool
+#         var CHI = HI                             when they'd take over 0.2 ms at its rate, else in
+#         if HI - CLO > PM_CH: CHI = CLO + PM_CH   order on this thread)
+#         var Q = parmap__empty(out)
+#         for i in CLO..CHI: B' with out renamed Q
+#         P[C] = Q
+#       parpipe__join(out, P)                     (moved onto out in order, P left empty)
+# (Round 21E: chunk 0 and the rest in order were two more copies of B' here, in place, beside the
+# chunks' function: a site's body was compiled four times, a third of vknip's machine code. Now the
+# chunks' function runs them all, so B is compiled twice: as written and as a chunk.)
 # (B': B with any loop inside it of the same kind left as written, so copies don't multiply. For xs,
 # each loop is `for x in xs[lo..hi]`, a view, which binds x as `for x in xs` does.)
 const PM_CH = 4096
@@ -2314,8 +2312,6 @@ fn pm_form(var p: Parser, node: Node, outs: [Str], pre: [Node]) -> Node:
   let nch = "parmap__NCH{id}"
   let lo = "parmap__LO{id}"
   let hi = "parmap__HI{id}"
-  let hs = "parmap__HS{id}"
-  let t0 = "parmap__T{id}"
   let c = "parmap__c{id}"
   let clo = "parmap__CLO{id}"
   let chi = "parmap__CHI{id}"
@@ -2349,18 +2345,12 @@ fn pm_form(var p: Parser, node: Node, outs: [Str], pre: [Node]) -> Node:
   var eb = anode("block", line)
   eb.kids.push(alet(lo, false, a0, line))
   eb.kids.push(alet(hi, false, b0, line))
-  eb.kids.push(alet(hs, false, ab("+", an(lo, line), ai(PM_CH, line), line), line))
-  eb.kids.push(alet(t0, false, pm_call("parmap__now", [], line), line))
-  eb.kids.push(pm_loop(node, an(lo, line), an(hs, line), stripped))
-  var go = anode("if", line)
-  go.kids.push(pm_call("parmap__go", [an(t0, line), an(nch, line)], line))
-  var gb = anode("block", line)
   for j in 0..outs.len:
-    gb.kids.push(alet(ps[j], true, pm_call("parmap__parts", [an(outs[j], line), an(nch, line)], line), line))
+    eb.kids.push(alet(ps[j], true, pm_call("parmap__parts", [an(outs[j], line), an(nch, line)], line), line))
   var pl = anode("range", line)
   pl.name = c
   pl.is_par = true
-  pl.kids.push(ai(1, line))
+  pl.kids.push(ai(0, line))
   pl.kids.push(an(nch, line))
   var pb = anode("block", line)
   pb.kids.push(alet(clo, false, ab("+", an(lo, line), ab("*", an(c, line), ai(PM_CH, line), line), line), line))
@@ -2378,16 +2368,11 @@ fn pm_form(var p: Parser, node: Node, outs: [Str], pre: [Node]) -> Node:
   for j in 0..outs.len:
     pb.kids.push(aasg("=", aidx(ps[j], an(c, line), line), an(qs[j], line), line))
   pl.kids.push(pb)
-  gb.kids.push(pl)
+  eb.kids.push(pl)
   for j in 0..outs.len:
     var js = anode("exprstmt", line)
-    js.kids.push(pm_call("parmap__join", [an(outs[j], line), an(ps[j], line)], line))
-    gb.kids.push(js)
-  go.kids.push(gb)
-  var rest = anode("block", line)
-  rest.kids.push(pm_loop(node, an(hs, line), an(hi, line), stripped))
-  go.kids.push(rest)
-  eb.kids.push(go)
+    js.kids.push(pm_call("parpipe__join", [an(outs[j], line), an(ps[j], line)], line))
+    eb.kids.push(js)
   sel.kids.push(eb)
   outer.push(sel)
   var pf = anode("block", line)
@@ -2607,8 +2592,8 @@ fn parelem_wrap(var p: Parser, own node: Node, outs: [Str]) -> Node:
 #         var PM = [m] * NCH                        (each min or max)
 #         par for C in 0..NCH:                      (op "try": a panic caught, not run again)
 #           let CLO = parred__lo(LO, HI, C, NCH); let CHI = parred__lo(LO, HI, C + 1, NCH)
-#           var S = 0; var A = 0; var M = m
-#           for i in CLO..CHI: B'               (s += e: let T = e; S += T; A += abs(T); m = max(m, e): M = max(M, e))
+#           var S = parred__s0(s, PS, C); var A = 0; var M = m   (S: 0, but the sum so far in vu_rt_det)
+#           for i in CLO..CHI: B'               (s += e: let T = e; S += T; A = parred__aadd(A, T); m = max(m, e): M = max(M, e))
 #           PS[C] = S; PA[C] = A; PM[C] = M
 #         if OK: OK = parred__ok()              (no chunk panicked, and the pool ran them)
 #         if OK: OK = parred__fits(s, PA)        (each sum)
@@ -2669,10 +2654,12 @@ fn pr_copy(var p: Parser, e: Node, accs: [Str], ss: [Str], as_: [Str]) -> Node:
         let n1 = unord_name(&p, ss[at], line)
         let n2 = unord_name(&p, t, line)
         ks.push(unord_assign(&p, e.op, n1, n2, line))
+        # (the absolute sum never panics: parred__aadd saturates, and the sums then don't fit)
         let n3 = unord_name(&p, as_[at], line)
+        let n3b = unord_name(&p, as_[at], line)
         let n4 = unord_name(&p, t, line)
-        let ab1 = pr_call(&p, "abs", [n4], line)
-        ks.push(unord_assign(&p, "+=", n3, ab1, line))
+        let ab1 = pr_call(&p, "parred__aadd", [n3b, n4], line)
+        ks.push(unord_assign(&p, "=", n3, ab1, line))
         return unord_scope(&p, ks, line)
       let other = pr_copy(&p, e.kids[1].kids[2].kids[0], accs, ss, as_)
       let m1 = unord_name(&p, ss[at], line)
@@ -2746,7 +2733,9 @@ fn parred_wrap(var p: Parser, own node: Node, accs: [Str], kinds: [Str]) -> Node
   pb.kids.push(alet(chi, false, pm_call("parred__lo", [an(lo, line), an(hi, line), ab("+", an(c, line), ai(1, line), line), an(nch, line)], line), line))
   for j in 0..accs.len:
     if kinds[j] == "+":
-      pb.kids.push(alet(ss[j], true, ai(0, line), line))
+      # (0; when the runtime runs the chunks again in order, parred__s0 gives the sum so far:
+      # vu_rt_det, the loop as written up to a panic)
+      pb.kids.push(alet(ss[j], true, pm_call("parred__s0", [an(accs[j], line), an(ps[j], line), an(c, line)], line), line))
       pb.kids.push(alet(as_[j], true, ai(0, line), line))
     else: pb.kids.push(alet(ss[j], true, an(accs[j], line), line))
   let b2 = pr_copy(&p, body, accs, ss, as_)

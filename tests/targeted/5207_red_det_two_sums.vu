@@ -1,0 +1,24 @@
+# attack: two Int sums in one loop (one with -=) and a count, the second sum starting near the bottom so that it overflows in order at pass 39942, before pass 70000 panics (slowly) and while pass 180000 runs for hours on another thread: each sum's chunks run again in order from its own sum so far, and the overflow, at the -= line, comes first, as in order
+# expect: panic integer overflow
+fn term(i: Int) -> Int:
+  if i == 70000:
+    var y = 1
+    for k in 0..100000000: y = (y * 3 + 1) % 1000003
+    if y >= 0: panic("pass {i} failed")
+  var x = i % 1000
+  var steps = 12
+  if i == 180000: steps = 1000000000000
+  for k in 0..steps:
+    x = (x * 3 + 1) % 1000003
+  return x + 1
+
+fn main():
+  var a = 0
+  var b = -9223372036854775807 + 20000000000
+  var n = 0
+  for i in 0..250000:
+    let t = term(i)
+    a += t
+    b -= t
+    if t > 500000: n += 1
+  print("not reached {a} {b} {n}")
