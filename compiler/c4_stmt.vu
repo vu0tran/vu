@@ -9578,6 +9578,8 @@ fn stack_let(var g: G, n: Node, ty: Str) -> Bool:
   let cnt = stack_count(g, e)
   let bytes = cnt * csize(g, et)
   if cnt <= 0 or bytes > 1024 or g.stack_bytes + bytes > g.stack_budget: return false
+  # (the literal's type as the first pass saw it: the struct-of-arrays rewrite reads it, c4b_soa.vu)
+  if g.ety_on: ety_put(&g, e, "[" + et + "]")
   g.stack_bytes += bytes
   let lt = reg(&g, "[" + et + "]")
   let ec = ct(g, et)

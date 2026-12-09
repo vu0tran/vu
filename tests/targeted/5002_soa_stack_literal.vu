@@ -1,0 +1,15 @@
+# attack: a list literal of a struct kept on the stack (let w = [P(...), ...], stack_let) beside a loop that would split P: the first pass now records the literal's type, so P's lists stay whole (before Round 19B the rewrite read w[0].y as w.y[0] and the build failed)
+# expect: output 4950 3 2 3 2
+type P:
+  x, y, z: Int
+
+fn main():
+  var ps: [P] = []
+  for i in 0..100: ps.push(P(i, i * 2, 1))
+  var sx = 0
+  for i in 0..ps.len: sx += ps[i].x
+  let small = [P(1, 1, 1), P(2, 3, 3)]
+  let rep = [P(2, 2, 2)] * 3
+  var t = 0
+  for q in rep: t += q.x
+  print("{sx} {small[1].y} {small.len} {rep.len} {t / 3}")
