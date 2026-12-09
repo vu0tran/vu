@@ -1,0 +1,15 @@
+# attack: a bound of xs.len + 1 in a loop that also passes xs to a function and slices it (hoisted now): every pass before the last prints, then the read past the end stops
+# expect: panic index 6 out of bounds for a list of length 6
+fn sum(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs: t += x
+  return t
+
+fn main():
+  var xs: [Int] = []
+  for k in 0..5 + args().len: xs.push(k * k + 1)
+  var t = 0
+  for i in 0..xs.len + 1:
+    let part = xs[0..i]
+    t += xs[i] * sum(part)
+    print("{t}")

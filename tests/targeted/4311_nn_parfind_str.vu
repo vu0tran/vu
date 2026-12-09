@@ -1,0 +1,30 @@
+# attack: a search over a string's bytes (a loop whose top statement is if ...: break, run in chunks on threads when it's worth it), its counter now known >= 0 in the loop as written: the first match, no match, and a body that shortens the string first (the read past its new end stops)
+# expect: panic index 3 out of bounds for a string of length 3
+fn weight(c: Byte) -> Int:
+  var w = 0
+  for k in 0..int(c) % 7: w += k
+  return w
+
+fn first(s: Str, c: Byte) -> Int:
+  var at = -1
+  var t = 0
+  for i in 0..s.len:
+    if s[i] == c:
+      at = i
+      break
+    t += weight(s[i])
+  return at * 1000 + t
+
+fn cut(var s: Str, c: Byte) -> Int:
+  var t = 0
+  for i in 0..s.len:
+    if s[i] == c: break
+    t += weight(s[i])
+    if i == 2: s = s[0..3]
+  return t
+
+fn main():
+  var s = "abcdefghijklmnopqrstuvwxyz"[0..25 + args().len]
+  for k in 0..4: s = s + s
+  print("{first(s, 'q')} {first(s, '#')} {first(s, 'a')}")
+  print("{cut(&s, '#')}")

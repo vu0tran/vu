@@ -1,0 +1,20 @@
+# attack: p.xs[i] read with p passed by value and its other fields read in the body (hoisted now), while a method with var self empties p.xs on pass 3: the next read stops
+# expect: panic index 4 out of bounds for a list of length 0
+type P:
+  xs: [Int]
+  k: Int
+
+fn clear_all(var p: P):
+  p.xs = []
+
+fn weight(p: P) -> Int:
+  return p.k * 2
+
+fn main():
+  var p = P([], 3)
+  for k in 0..8 + args().len: p.xs.push(k)
+  var t = 0
+  for i in 0..p.xs.len:
+    t += p.xs[i] + weight(p) + p.k
+    if i == 3: p.clear_all()
+  print("{t}")

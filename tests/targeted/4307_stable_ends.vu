@@ -1,0 +1,34 @@
+# attack: loops that pass xs to a function and slice it (hoisted now) with indexes one past either end: i + 1 up to the last pass, i - 1 from 0, a bound of xs.len + 1, a start of -1 (each its own run, chosen by the argument count); the in-range ones give the same sums
+# expect: panic index -1 out of bounds for a list of length 6
+fn sum(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs: t += x
+  return t
+
+fn ok(xs: [Int]) -> Int:
+  var t = 0
+  for i in 0..xs.len - 1:
+    let part = xs[0..i]
+    t += xs[i + 1] * sum(part)
+  for i in 1..xs.len: t += xs[i - 1] + sum(xs)
+  for i in 0..xs.len:
+    let part = xs[0..i]
+    t += xs[i] * part.len
+  return t
+
+fn bad(xs: [Int], m: Int) -> Int:
+  var t = 0
+  if m == 0:
+    for i in 0..xs.len: t += xs[i + 1] * sum(xs)
+  if m == 1:
+    for i in 0..xs.len: t += xs[i - 1] * sum(xs)
+  if m == 2:
+    for i in 0..xs.len + 1: t += xs[i] * sum(xs)
+  for i in -1..xs.len: t += xs[i] * sum(xs)
+  return t
+
+fn main():
+  var xs: [Int] = []
+  for k in 0..5 + args().len: xs.push(k * k + 1)
+  print("{ok(xs)}")
+  print("{bad(xs, 9)}")

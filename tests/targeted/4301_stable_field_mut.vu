@@ -1,0 +1,37 @@
+# attack: p.xs[i] in a loop that reads p's other fields and passes p by value (hoisted now), then changes p.xs's length four ways: a method with var self, p.xs.pop(), p.xs = ..., and &p.xs: each still stops at the first read past the end
+# expect: output 36 36|36 36|15 15|28 28|stop
+type P:
+  xs: [Int]
+  name: Str
+  k: Int
+
+fn drop_one(var p: P):
+  p.xs.pop()
+
+fn peek(p: P) -> Int:
+  return p.k + p.xs.len
+
+fn cut(var xs: [Int]):
+  xs.pop()
+  xs.pop()
+
+fn run(mode: Int) -> Str:
+  var p = P([], "p", 1)
+  for k in 0..10: p.xs.push(k)
+  var t = 0
+  var n = 0
+  for i in 0..p.xs.len:
+    t += p.xs[i] + p.k + p.name.len - 2
+    n += peek(p) - p.xs.len - 1
+    if i == 5 and mode == 0: drop_one(&p)
+    if i == 5 and mode == 1: p.xs.pop()
+    if i == 5 and mode == 2: p.xs = [1, 2, 3]
+    if i == 5 and mode == 3: cut(&p.xs)
+    if i + 1 >= p.xs.len: return "{t} {t + n}"
+  return "full {t}"
+
+fn main():
+  var out: [Str] = []
+  for m in 0..4: out.push(run(m))
+  out.push("stop")
+  print("|".join(out))

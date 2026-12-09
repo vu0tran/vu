@@ -439,6 +439,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
       g.len_field = lf
       g.len_field_known = true
     g.nn = nn_names(g, node.kids[1], params)
+    g.nn_len = nn_lens(node.kids[1], g.nn)
   var sig = ""
   if g.is_main:
     sig = "static int vu_main(void)"
@@ -471,6 +472,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.src_line = 0
   g.known = {}
   g.nn = {}
+  g.nn_len = {}
   if g.cur_kbase != "": g.rep_mute -= 1
   g.cur_kbase = ""
   g.sigs.push(sig)
@@ -2752,7 +2754,9 @@ fn unbox_calls(s: Str, pat: Str, rep: Str) -> Str:
       at = i + pat.len
   return out + s[at..s.len]
 
-fn build(var g: G, items: [Node]) -> Str:
+# The program's C, a line (or a function's whole text) an element, with an empty last one (joined with
+# newlines, the text ends with one); none for vu check, which throws the C away.
+fn build(var g: G, items: [Node]) -> [Str]:
   # (the analyses only optimizations read: none in a lean build, whose C is plain; each map they fill
   # left empty means the plain form everywhere, and a function with no entry in g.thr may start threads)
   if not g.lean: thread_scan(&g, items)
@@ -2817,10 +2821,13 @@ fn build(var g: G, items: [Node]) -> Str:
   check_grants(g, items)
   if g.memo != "": memo_pass(&g, items)
   # (vu check: every error has been found; the rest only puts the C together)
-  if g.c_off: return ""
+  if g.c_off: return []
   var out: [Str] = []
   if g.uses_tasks: out.push("#define VU_MT 1   /* tasks run on several threads */")
   out.push(rt_runtime())
+  # (a par for in C built without Vu's pool, -DVU_PAR, as bootstrap.sh builds the compiler's own seed
+  # with a plain cc command: its chunks run in order on the calling thread)
+  if g.uses_par and not g.par_omp: out.push("#if !defined(VU_PAR) && !defined(_OPENMP)\ntypedef void (*vu_par_fn)(void *, uint64_t, uint64_t);\nstatic inline void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top) {{ (void)top; if (ck == 0) ck = 1; for (uint64_t lo = 0; lo < cnt; lo += ck) fn(ctx, lo, cnt - lo > ck ? lo + ck : cnt); }}\n#endif")
   if g.uses_case: out.push(rt_case())
   if g.uses_norm: out.push(rt_norm())
   if g.uses_crypto: out.push(rt_crypto())
@@ -3188,10 +3195,14 @@ fn build(var g: G, items: [Node]) -> Str:
   ffi_reach(&g, out, nlam)
   # (a split build compiles what follows in parts: each function's definition starts with a marker)
   out.push("/* vu-parts */")
+  # (each body moved, not copied: nothing reads them after this)
   for i in 0..g.sigs.len:
     out.push("/* vu-part */")
     out.push(vis(g.sigs[i]) + " {{")
-    if g.bodies[i] != "": out.push(g.bodies[i])
+    if g.bodies[i] != "":
+      var b = ""
+      swap(&b, &g.bodies[i])
+      out.push(b)
     out.push("}}")
   for k in 1..nlam + 1:
     if k in g.lam_sigs:
@@ -3207,6 +3218,7 @@ fn build(var g: G, items: [Node]) -> Str:
       let pc = export_code(g, fname)
       heads.push(pc[0] + ";")
       wraps.push(pc[1] + "")
+  g.exports = wraps.len > 0
   if wraps.len > 0:
     out.push("#line 1 \"(exported functions)\"")
     out.push("static vu_str vu_lib_in(const char *p, int64_t n) {{ if (!p) n = 0; else if (n < 0) n = (int64_t)strlen(p); vu_str s = {{ (uint8_t *)p, n, 0 }}; return s; }}")
@@ -3214,7 +3226,8 @@ fn build(var g: G, items: [Node]) -> Str:
     for w in wraps: out.push(w)
     out.push("/* vu-lib-header\n" + join(heads, "\n") + "\nvu-lib-header */")
   twin_drops(&out)
-  return join(out, "\n") + "\n"
+  out.push("")
+  return out
 
 # ============================================================================ driver
 
@@ -4029,7 +4042,7 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   memo_setup(&g, memo)
   if not lean: autopar_info(&g, items)
   collect(&g, items)
-  var csrc = build(&g, items)
+  var clines = build(&g, items)
   # lists of plain structs kept as a list per field (c4b_soa.vu): the program as written has passed
   # every check above; the rewritten one is checked and generated again
   if soa and check_report == "":
@@ -4053,17 +4066,34 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
       memo_setup(&g2, memo)
       autopar_info(&g2, items2)
       collect(&g2, items2)
-      csrc = build(&g2, items2)
+      clines = build(&g2, items2)
       swap(&g, &g2)
-  if one_thread(fs, g, csrc): csrc = "#define VU_ONE_THREAD 1   /* Vu code runs on one thread: VU_TL state is static */\n" + csrc
+  # (the defines before the C, and the C joined once: vlint's is 70 MB, and each define put in front
+  # of the joined text copied it all again)
+  # (the C up to the functions, where extern blocks' glue is included, for one_thread and carve_ok)
+  var chead = ""
+  if g.has_extern:
+    var ph: [Str] = []
+    for ln in clines:
+      ph.push(ln + "")
+      if ln == "/* vu-parts */": break
+    chead = join(ph, "\n") + "\n"
+  var cpre: [Str] = []
+  let exports = g.exports
+  # (no exported functions: no thread is ever inside one, rt/runtime.c vu_lib_on)
+  if not exports: cpre.push("#define VU_NO_LIB 1")
   # (carved buffers, rt/runtime.c VU_CARVE, redirect free and realloc by macro, which C glue's own
   # code, such as a struct member named free, may not survive; and a library's buffers may be freed
   # by the program that loaded it, or should go back to it. Glue that only calls free and realloc,
   # and links no library, keeps carving: carve_ok)
-  let exports = csrc.find("\n#line 1 \"(exported functions)\"\n", 0) >= 0
-  if exports or (g.has_extern and not carve_ok(fs, g, csrc)): csrc = "#define VU_NO_CARVE 1\n" + csrc
-  # (no exported functions: no thread is ever inside one, rt/runtime.c vu_lib_on)
-  if not exports: csrc = "#define VU_NO_LIB 1\n" + csrc
+  if exports or (g.has_extern and not carve_ok(fs, g, chead)): cpre.push("#define VU_NO_CARVE 1")
+  if one_thread(fs, g, chead): cpre.push("#define VU_ONE_THREAD 1   /* Vu code runs on one thread: VU_TL state is static */")
+  if clines.len == 0: clines.push("")
+  for i in 0..clines.len:
+    var ln = ""
+    swap(&ln, &clines[i])
+    cpre.push(ln)
+  var csrc = join(cpre, "\n")
   if g.rep_on:
     var ety: {Int: Str} = {}
     swap(&ety, &g.ety)
@@ -4214,11 +4244,12 @@ fn inst_args(g: G) -> [Str]:
 # (VU_TL: free lists, drop depth, shadow stack) can be plain statics: no tasks or par loops, no
 # exported functions (C code could call them from any thread), and no C glue that starts threads
 # (it could call the runtime from them).
-fn one_thread(fs: Fs, g: G, csrc: Str) -> Bool:
+# (chead: the C before the functions, when there's extern glue)
+fn one_thread(fs: Fs, g: G, chead: Str) -> Bool:
   if g.uses_tasks or g.uses_par: return false
-  if csrc.find("\n#line 1 \"(exported functions)\"\n", 0) >= 0: return false
+  if g.exports: return false
   if g.has_extern:
-    let glue = glue_text(fs, csrc)
+    let glue = glue_text(fs, chead)
     for w in ["pthread", "thrd_", "#pragma omp", "omp_", "dispatch_", "fork", "signal", "sigaction"]:
       if glue.find(w, 0) >= 0: return false
   return true
@@ -5504,15 +5535,22 @@ fn nesting(c: Str) -> Int:
 fn shq(s: Str) -> Str:
   return "'" + s.replace("'", "'\\''") + "'"
 
-# The parts of a split build: the program's functions (after the line /* vu-parts */, each behind a
+# The parts of a split build: the program's functions (csrc after the line /* vu-parts */, each behind a
 # line /* vu-part */: a whole line, so never inside a C string), grouped by the source file their
 # first #line names, in order, and cut into parts of about 6,000 lines of C (on bench/rebuild,
 # 3,000 made the first build 18% slower and a rebuild 13% faster). A change to one function then
 # changes only its part's C.
-fn split_parts(rest: Str, size: Int) -> [Str]:
-  var keys: [Str] = []
-  var groups: [Str] = []
-  for f in rest.split("\n/* vu-part */\n"):
+fn split_parts(csrc: Str, size: Int) -> [[Str]]:
+  # (each function's text, as the part's C has it: followed by a newline)
+  # (the whole C split, its pieces read in place, and the first, the C before the functions, skipped)
+  var gidx: {Str: Int} = {}
+  var groups: [[Str]] = []
+  var glines: [[Int]] = []
+  var first = true
+  for f in csrc.split("\n/* vu-part */\n"):
+    if first:
+      first = false
+      continue
     if f.strip() == "": continue
     var key = ""
     let li = f.find("#line ", 0)
@@ -5520,27 +5558,29 @@ fn split_parts(rest: Str, size: Int) -> [Str]:
       let q = f.find("\"", li)
       let nl = f.find("\n", li)
       if q >= 0 and (nl < 0 or q < nl): key = f[q..nl]
-    var k = -1
-    for j in 0..keys.len:
-      if keys[j] == key: k = j
+    var k = gidx.get(key, -1)
     if k < 0:
-      keys.push(key)
-      groups.push("")
-      k = keys.len - 1
-    groups[k] += "\n/* vu-part */\n" + f
-  var parts: [Str] = []
-  for g in groups:
-    var cur = ""
+      k = groups.len
+      gidx[key] = k
+      groups.push([])
+      glines.push([])
+    glines[k].push(f.count("\n"))
+    groups[k].push(f + "\n")
+  var parts: [[Str]] = []
+  for k in 0..groups.len:
+    var cur: [Str] = []
     var n = 0
-    for f in g.split("\n/* vu-part */\n"):
-      if f == "": continue
-      cur += "\n/* vu-part */\n" + f + "\n"
-      n += f.count("\n")
+    for j in 0..groups[k].len:
+      var f = ""
+      swap(&f, &groups[k][j])
+      cur.push(f)
+      n += glines[k][j]
       if n >= size:
-        parts.push(cur)
-        cur = ""
+        var done: [Str] = []
+        swap(&done, &cur)
+        parts.push(done)
         n = 0
-    if cur != "": parts.push(cur)
+    if cur.len > 0: parts.push(cur)
   return parts
 
 # A split build's parts, arranged so that the C compiler inlines across them about as it does in one
@@ -5613,27 +5653,8 @@ fn sp_end(t: Str, i: Int) -> Int:
   while j < t.len and is_name_char(t[j]): j += 1
   return j
 
-# The program's functions t names, as indexes into idx, each once (mark holds stamp for those seen).
-# calls gets the calls among them (the name, then '('): its offset in t and its index, in pairs.
-fn sp_refs(t: Str, idx: {Str: Int}, var mark: [Int], stamp: Int, var calls: [Int]) -> [Int]:
-  var out: [Int] = []
-  var i = sp_next(t, 0)
-  while i < t.len:
-    let j = sp_end(t, i)
-    # (one lookup, of the name where it is)
-    let k = idx.get(t[i..j], -1)
-    if k >= 0:
-      if mark[k] != stamp:
-        mark[k] = stamp
-        out.push(k)
-      if j < t.len and t[j] == '(':
-        calls.push(i)
-        calls.push(k)
-    i = sp_next(t, j)
-  return out
-
-# t[from..t.len] with each call in calls (sp_refs's pairs for t) of a function whose ren is true
-# calling vu_cp_NAME instead (a function's text ends outside any string or comment, so what sp_refs
+# t[from..t.len] with each call in calls (sp_scan's pairs for t) of a function whose ren is true
+# calling vu_cp_NAME instead (a function's text ends outside any string or comment, so what sp_scan
 # found scanning it alone is what scanning the whole part would find).
 fn sp_renamed(t: Str, from: Int, calls: [Int], ren: [Bool]) -> Str:
   var out = ""
@@ -5670,14 +5691,16 @@ fn sp_code_lines(f: Str) -> Int:
     if not t.startswith("#line ") and not t.startswith("VU_AT("): n += 1
   return n
 
-fn split_link(head: Str, glue: Str, parts: [[Str]], copy_lines: Int, ai_lines: Int) -> [Str]:
+fn split_link(head: Str, glue: Str, own parts: [[Str]], copy_lines: Int, ai_lines: Int) -> [Str]:
   var texts: [Str] = []
   var pid: [Int] = []
   var idx: {Str: Int} = {}
   for p in 0..parts.len:
-    for f in parts[p]:
+    for j in 0..parts[p].len:
+      var f = ""
+      swap(&f, &parts[p][j])
       let nm = sp_name(f)
-      texts.push(f + "")
+      texts.push(f)
       pid.push(p)
       if nm != "" and not (nm in idx): idx[nm] = texts.len - 1
   let nc = texts.len
@@ -5699,23 +5722,30 @@ fn split_link(head: Str, glue: Str, parts: [[Str]], copy_lines: Int, ai_lines: I
           isproto[li] = true
           continue
     hrest += ln + "\n"
-  var mark = [0] * nc
-  var stamp = 1
   var href = [false] * nc
-  var hcalls: [Int] = []
-  for r in sp_refs(hrest, idx, &mark, stamp, &hcalls): href[r] = true
+  let hscan = sp_scan(hrest, idx, false, 0, 0)
+  for r in hscan.refs: href[r] = true
+  # (each function's text scanned alone, on the par pool's threads: sp_scan)
+  var scans: [SpScan] = []
+  for c in 0..nc: scans.push(SpScan([], [], false, false))
+  par for c in 0..nc:
+    # (a function sp_next doesn't stop at keeps its declaration in the header, proto[c] "": it stays
+    # as it was)
+    scans[c] = sp_scan(texts[c], idx, proto[c] != "", copy_lines, ai_lines)
   var refs: [[Int]] = []
   var calls: [[Int]] = []
   var small = [false] * nc
   var shared = [false] * nc
+  var fit = [false] * nc
   for c in 0..nc:
-    stamp += 1
+    var rr: [Int] = []
+    swap(&rr, &scans[c].refs)
+    refs.push(rr)
     var cc: [Int] = []
-    refs.push(sp_refs(texts[c], idx, &mark, stamp, &cc))
+    swap(&cc, &scans[c].calls)
     calls.push(cc)
-    # (a function sp_next doesn't stop at keeps its declaration in the header, proto[c] "": it stays
-    # as it was)
-    small[c] = proto[c] != "" and sp_copyable(texts[c], copy_lines)
+    small[c] = scans[c].small
+    fit[c] = scans[c].fit
     shared[c] = href[c] or proto[c] == "" or not texts[c].startswith("VU_FN ")
   for c in 0..nc:
     for r in refs[c]:
@@ -5728,10 +5758,8 @@ fn split_link(head: Str, glue: Str, parts: [[Str]], copy_lines: Int, ai_lines: I
   # than 30, every copy always inlined 2.3% for a compiler 63% bigger (CHANGELOG.md).
   # (refs[c] has c itself, from its definition: a call of itself names it a second time)
   var leaf = [false] * nc
-  var fit = [false] * nc
   for c in 0..nc:
-    if small[c] and ai_lines > 0 and sp_code_lines(texts[c]) <= ai_lines and texts[c].count(sp_name(texts[c]) + "(") == 1 and texts[c].find("jmp", 0) < 0:
-      fit[c] = true
+    if fit[c]:
       leaf[c] = true
       for r in refs[c]:
         if r != c and small[r]: leaf[c] = false
@@ -5750,55 +5778,101 @@ fn split_link(head: Str, glue: Str, parts: [[Str]], copy_lines: Int, ai_lines: I
     nh += hl[li]
     if li + 1 < hl.len: nh += "\n"
   out.push(nh)
-  var seen = [0] * nc
-  var ren = [false] * nc
+  # (each part's C made on the par pool's threads: sp_part)
+  var starts = [0] * parts.len
+  var ends = [0] * parts.len
   var c0 = 0
   for p in 0..parts.len:
-    stamp += 1
-    var c1 = c0
-    while c1 < nc and pid[c1] == p: c1 += 1
-    # what the part names, with the small functions of other parts it calls (and what those call)
-    var used: [Int] = []
-    var todo: [Int] = []
-    for c in c0..c1:
-      seen[c] = stamp
-      used.push(c)
-      todo.push(c)
-    var need: [Int] = []
-    var t = 0
-    while t < todo.len:
-      let c = todo[t]
-      t += 1
-      for r in refs[c]:
-        if seen[r] != stamp:
-          seen[r] = stamp
-          used.push(r)
-          if small[r]:
-            need.push(r)
-            todo.push(r)
-    used.sort()
-    need.sort()
-    var pre = ""
-    for r in used:
-      if proto[r] == "" or href[r]: continue
-      if shared[r]: pre += proto[r] + "\n"
-      else: pre += "static " + proto[r][6..proto[r].len] + "\n"
-    var body = ""
-    for r in need: ren[r] = true
-    for r in need:
-      let nm = sp_name(proto[r])
-      let pr = proto[r][6..proto[r].len]
-      let at = pr.find(nm + "(", 0)
-      pre += "static inline " + pr[0..at] + "vu_cp_" + pr[at..pr.len] + "\n"
-      if tiny[r]: body += "\n/* vu-part */\nstatic inline __attribute__((always_inline)) " + sp_renamed(texts[r], 6, calls[r], ren) + "\n"
-      else: body += "\n/* vu-part */\nstatic inline " + sp_renamed(texts[r], 6, calls[r], ren) + "\n"
-    for c in c0..c1:
-      if shared[c]: body += "\n/* vu-part */\n" + sp_renamed(texts[c], 0, calls[c], ren) + "\n"
-      else: body += "\n/* vu-part */\nstatic " + sp_renamed(texts[c], 6, calls[c], ren) + "\n"
-    for r in need: ren[r] = false
-    out.push(pre + body)
-    c0 = c1
+    starts[p] = c0
+    while c0 < nc and pid[c0] == p: c0 += 1
+    ends[p] = c0
+  var texts_out: [Str] = []
+  for p in 0..parts.len: texts_out.push("")
+  par for p in 0..parts.len:
+    texts_out[p] = sp_part(starts[p], ends[p], texts, refs, calls, proto, href, shared, small, tiny)
+  for p in 0..parts.len:
+    var t = ""
+    swap(&t, &texts_out[p])
+    out.push(t)
   return out
+
+# What split_link needs of one function's text t, found from t alone (so each function is scanned on
+# its own, on any thread): the program's functions it names (indexes into idx, each once, in the order
+# first named), the calls among them (the name, then '(': its offset in t and its index, in pairs),
+# whether it's small enough to copy into the parts that call it (sp_copyable, when it has a
+# declaration in the header, decl), and whether it's small enough to be always inlined there
+# (ai_lines).
+type SpScan:
+  refs: [Int]
+  calls: [Int]
+  small: Bool
+  fit: Bool
+
+fn sp_scan(t: Str, idx: {Str: Int}, decl: Bool, copy_lines: Int, ai_lines: Int) -> SpScan:
+  var out = SpScan([], [], false, false)
+  var seen: {Int: Bool} = {}
+  var i = sp_next(t, 0)
+  while i < t.len:
+    let j = sp_end(t, i)
+    # (one lookup, of the name where it is)
+    let k = idx.get(t[i..j], -1)
+    if k >= 0:
+      if not (k in seen):
+        seen[k] = true
+        out.refs.push(k)
+      if j < t.len and t[j] == '(':
+        out.calls.push(i)
+        out.calls.push(k)
+    i = sp_next(t, j)
+  out.small = decl and sp_copyable(t, copy_lines)
+  out.fit = out.small and ai_lines > 0 and sp_code_lines(t) <= ai_lines and t.count(sp_name(t) + "(") == 1 and t.find("jmp", 0) < 0
+  return out
+
+# The C of the part holding functions c0..c1 (split_link): what it names, with the small functions of
+# other parts it calls (and what those call) copied in.
+fn sp_part(c0: Int, c1: Int, texts: [Str], refs: [[Int]], calls: [[Int]], proto: [Str], href: [Bool], shared: [Bool], small: [Bool], tiny: [Bool]) -> Str:
+  let nc = texts.len
+  var seen = [false] * nc
+  var ren = [false] * nc
+  # what the part names, with the small functions of other parts it calls (and what those call)
+  var used: [Int] = []
+  var todo: [Int] = []
+  for c in c0..c1:
+    seen[c] = true
+    used.push(c)
+    todo.push(c)
+  var need: [Int] = []
+  var t = 0
+  while t < todo.len:
+    let c = todo[t]
+    t += 1
+    for r in refs[c]:
+      if not seen[r]:
+        seen[r] = true
+        used.push(r)
+        if small[r]:
+          need.push(r)
+          todo.push(r)
+  used.sort()
+  need.sort()
+  var pre = ""
+  for r in used:
+    if proto[r] == "" or href[r]: continue
+    if shared[r]: pre += proto[r] + "\n"
+    else: pre += "static " + proto[r][6..proto[r].len] + "\n"
+  var body = ""
+  for r in need: ren[r] = true
+  for r in need:
+    let nm = sp_name(proto[r])
+    let pr = proto[r][6..proto[r].len]
+    let at = pr.find(nm + "(", 0)
+    pre += "static inline " + pr[0..at] + "vu_cp_" + pr[at..pr.len] + "\n"
+    if tiny[r]: body += "\n/* vu-part */\nstatic inline __attribute__((always_inline)) " + sp_renamed(texts[r], 6, calls[r], ren) + "\n"
+    else: body += "\n/* vu-part */\nstatic inline " + sp_renamed(texts[r], 6, calls[r], ren) + "\n"
+  for c in c0..c1:
+    if shared[c]: body += "\n/* vu-part */\n" + sp_renamed(texts[c], 0, calls[c], ren) + "\n"
+    else: body += "\n/* vu-part */\nstatic " + sp_renamed(texts[c], 6, calls[c], ren) + "\n"
+  return pre + body
 
 # Whether a program with C glue can keep carved buffers (rt/runtime.c VU_CARVE): the glue is compiled
 # with the program, after the macros that send free and realloc to the runtime, so its own calls of
@@ -5957,12 +6031,15 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   if sl > 0: size = sl
   # (an extern function's body calls the glue, which part 0 alone includes: it goes in part 0)
   var lists: [[Str]] = [[]]
-  for p in split_parts(csrc[at + 15..csrc.len], size):
+  var cut = split_parts(csrc, size)
+  for ck in 0..cut.len:
     var rest: [Str] = []
-    for f in p.split("\n/* vu-part */\n"):
+    for j in 0..cut[ck].len:
+      var f = ""
+      swap(&f, &cut[ck][j])
       if f.startswith("VU_FNI "): head += f + "\n"
-      elif f.find("/* vu-extern */", 0) >= 0: lists[0].push(f + "")
-      elif f != "": rest.push(f + "")
+      elif f.find("/* vu-extern */", 0) >= 0: lists[0].push(f)
+      else: rest.push(f)
     if rest.len > 0: lists.push(rest)
   # (part 0's key holds the glue files it includes, which aren't in the C here)
   let glue = glue_text(fs, head)
@@ -6008,9 +6085,12 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   let hkey = sha256(fkey + "\n" + head + hglue).hex() + "\n"
   let tag = random_bytes(6).hex()
   # clang: the header compiled once (a precompiled header, kept with the parts) for every part but
-  # part 0, instead of parsed by each
+  # part 0, instead of parsed by each. Made, when it isn't kept yet, by the jobs' driver below while
+  # part 0 (which includes the header itself) already compiles; a part's job takes the header as it
+  # is (-include) if it couldn't be made. Either way the part's C and its object are the same.
   let cc0 = cflags[0][find_last(cflags[0], "/") + 1..cflags[0].len]
   var pch = ""
+  var pch_job = false
   # (macOS's cc is clang too: an optimized split build of vtsc took 7% less CPU time with the header)
   let is_clang = cc0.find("clang", 0) >= 0 or (cc0 == "cc" and fs.exists("/System/Library/CoreServices/SystemVersion.plist"))
   if is_clang and parts.len > 0:
@@ -6020,51 +6100,65 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
       let ph = slot + "/head-" + hkey[0..24] + ".h"
       fs.write(ph, head) else 0
       # (without libraries: macOS's OpenMP flags name -lomp, which clang would take as a second input)
-      var pc: [Str] = []
+      var pc = ""
       for a in cflags:
-        if not a.startswith("-l") and not a.startswith("-L"): pc.push(a + "")
-      for a in ["-DVU_PART", "-x", "c-header", ph, "-o", pch + "." + tag]: pc.push(a)
-      if (os.run(pc) else 1) == 0: fs.rename(pch + "." + tag, pch) else 0
-      else:
-        fs.remove(pch + "." + tag) else 0
-        pch = ""
-  for i in 0..parts.len + 1:
+        if not a.startswith("-l") and not a.startswith("-L"): pc += shq(a) + " "
+      let ptmp = pch + "." + tag
+      pc += "-DVU_PART -x c-header " + shq(ph) + " -o " + shq(ptmp) + " && mv " + shq(ptmp) + " " + shq(pch) + " || rm -f " + shq(ptmp)
+      fs.write(pdir + "/pch.sh", pc + "\n") else 0
+      pch_job = true
+  var cmd0 = ""
+  for a in cflags: cmd0 += shq(a) + " "
+  # (each part hashed, and written with its job when it isn't kept, on the par pool's threads: sp_job)
+  var made: [SpJob] = []
+  for i in 0..parts.len + 1: made.push(SpJob("", 0))
+  par for i in 0..parts.len + 1:
     var src = "#define VU_PART0 1\n#include \"head.h\"\n" + part0
     if i > 0 and pch != "": src = "/* after the precompiled header */\n" + parts[i - 1]
     elif i > 0: src = "#define VU_PART 1\n#include \"head.h\"\n" + parts[i - 1]
-    var kin = hkey + src
-    if i == 0: kin += glue
-    let obj = slot + "/" + sha256(kin).hex()[0..40] + ".o"
-    objs.push(obj)
-    if fs.exists(obj): continue
-    let c = pdir + "/p{i}.c"
-    fs.write(c, src) else 0
-    var cmd = ""
-    for a in cflags: cmd += shq(a) + " "
-    let tmp = obj + "." + tag
-    if i > 0 and pch != "": cmd += "-DVU_PART -include-pch " + shq(pch) + " "
-    cmd += "-c " + shq(c) + " -o " + shq(tmp) + " && mv " + shq(tmp) + " " + shq(obj)
-    fs.write(pdir + "/job{i}.sh", cmd + "\n") else 0
+    made[i] = sp_job(fs, i, src, hkey, glue, slot, pdir, tag, cmd0, pch)
+  for i in 0..parts.len + 1:
+    if made[i].err != "":
+      # (the whole C isn't written first in a split build: a temporary folder that's full shows here)
+      eprint("vu: " + made[i].err)
+      remove_dir(fs, pdir)
+      fs.remove(work) else 0
+      exit(3)
+  var job0 = false
+  for i in 0..parts.len + 1:
+    objs.push(made[i].obj + "")
+    if made[i].lines < 0: continue
+    if i == 0:
+      job0 = true
+      continue
     # (a part's lines foretell its time better than its bytes: 0.86-0.87 against 0.64-0.81 correlated
-    # over the compiler's and vgolint's parts, whose long string literals made bytes overstate some;
-    # part 0 parses the whole header and compiles the runtime's VU_ONCE functions, about a part of a
-    # sixth of the header's lines)
-    var weight = src.count("\n")
-    if i == 0: weight += head.count("\n") / 6
-    job_size.push(weight * 1000000 + i)
+    # over the compiler's and vgolint's parts, whose long string literals made bytes overstate some)
+    job_size.push(made[i].lines * 1000000 + i)
     jobs += 1
   var rc = 0
-  if jobs > 0:
+  if jobs > 0 or job0:
     # (the biggest parts first: a big part started last, after the pool had drained the small ones, was
     # alone at the end, as vlint's 26,000-line part was 14 s into a 23 s build)
+    # (part 0 before them all: it parses the whole header and compiles the runtime's VU_ONCE
+    # functions, which no count of its lines foretold; ordered by its lines and a sixth of the
+    # header's, it started last in a cold build of the compiler, alone for its last 1.5 s of 4.
+    # It doesn't need the precompiled header, so it compiles while that's made)
     job_size.sort()
     var list = ""
+    if job0 and not pch_job: list += pdir + "/job0.sh\n"
     var k2 = job_size.len - 1
     while k2 >= 0:
       list += pdir + "/job{job_size[k2] % 1000000}.sh\n"
       k2 -= 1
     fs.write(pdir + "/order", list) else 0
-    rc = os.run(["sh", "-c", "xargs -P {max(ncpu, 1)} -n 1 sh < \"$0/order\"", pdir]) else 127
+    var drive = "r=0; "
+    if pch_job:
+      if job0: drive += "sh \"$0/job0.sh\" & p0=$!; "
+      drive += "sh \"$0/pch.sh\"; "
+    drive += "if [ -s \"$0/order\" ]; then xargs -P {max(ncpu, 1)} -n 1 sh < \"$0/order\" || r=1; fi; "
+    if pch_job and job0: drive += "wait $p0 || r=1; "
+    drive += "exit $r"
+    rc = os.run(["sh", "-c", drive, pdir]) else 127
   if rc == 0:
     var link = copy_strs(cflags)
     for o in objs: link.push(o)
@@ -6087,6 +6181,34 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   fs.write(slot + "/info", abs + "\n{os.time()}") else 0
   if fresh: prune_parts(fs, home + "/vu/parts")
   return rc
+
+# Part i of a split build (split_build): its object file in the cache, named by the hash of what it's
+# made from, and when that isn't there yet, its C (src) and the job compiling it written to pdir, with
+# its lines (-1: kept, nothing to compile). With a precompiled header (pch), part i > 0 takes it, or the
+# header itself if it couldn't be made.
+type SpJob:
+  obj: Str
+  lines: Int
+  err: Str = ""
+
+fn sp_job(fs: Fs, i: Int, src: Str, hkey: Str, glue: Str, slot: Str, pdir: Str, tag: Str, cmd0: Str, pch: Str) -> SpJob:
+  var kin = hkey + src
+  if i == 0: kin += glue
+  let obj = slot + "/" + sha256(kin).hex()[0..40] + ".o"
+  if fs.exists(obj): return SpJob(obj, -1)
+  let c = pdir + "/p{i}.c"
+  var werr = ""
+  match fs.write(c, src):
+    ok: werr = ""
+    err(e): werr = e + ""
+  if werr != "": return SpJob(obj, -1, werr)
+  let tmp = obj + "." + tag
+  let io = "-c " + shq(c) + " -o " + shq(tmp)
+  var cmd = cmd0 + io
+  if i > 0 and pch != "": cmd = "if [ -f " + shq(pch) + " ]; then " + cmd0 + "-DVU_PART -include-pch " + shq(pch) + " " + io + "; else " + cmd0 + "-DVU_PART -include " + shq(pdir + "/head.h") + " " + io + "; fi"
+  cmd += " && mv " + shq(tmp) + " " + shq(obj)
+  fs.write(pdir + "/job{i}.sh", cmd + "\n") else 0
+  return SpJob(obj, src.count("\n"))
 
 # The split builds' folders: the 16 programs built last, and none whose source file is gone.
 fn prune_parts(fs: Fs, dir: Str):
@@ -6570,10 +6692,19 @@ fn main(fs: Fs, os: Os):
   var temps: [Str] = []
   if emit_c == "": temps.push(cfile + "")
   if out.startswith(work + "/"): temps.push(out + "")
+  # A quick build of a big program is split: its functions are compiled in parts, in parallel, and
+  # each part is kept (see split_build). VU_SPLIT=always splits any program, VU_SPLIT=off none.
+  var split = false
+  let smode = os.env("VU_SPLIT")
+  if not lib and not wasm and emit_c == "" and not san and not san_pool and not tsan and not profile and pgo_runs.len == 0 and memo == "" and smode != "off":
+    let pat = csrc.find("\n/* vu-parts */\n", 0)
+    if pat >= 0 and (smode == "always" or csrc[pat..csrc.len].count("\n") >= 6000): split = true
+  # (a split build writes its parts, not the whole C: vlint's is 70 MB, 0.14 s to write)
   var write_err = ""
-  match fs.write(cfile, csrc):
-    ok: write_err = ""
-    err(e): write_err = e + ""
+  if not split:
+    match fs.write(cfile, csrc):
+      ok: write_err = ""
+      err(e): write_err = e + ""
   if write_err != "":
     eprint("vu: " + write_err)
     clean_up(fs, work, temps)
@@ -6743,13 +6874,6 @@ fn main(fs: Fs, os: Os):
         eprint("vu: " + e)
         clean_up(fs, work, temps)
         exit(3)
-  # A quick build of a big program is split: its functions are compiled in parts, in parallel, and
-  # each part is kept (see split_build). VU_SPLIT=always splits any program, VU_SPLIT=off none.
-  var split = false
-  let smode = os.env("VU_SPLIT")
-  if not lib and not wasm and emit_c == "" and not san and not san_pool and not tsan and not profile and pgo_runs.len == 0 and memo == "" and smode != "off":
-    let pat = csrc.find("\n/* vu-parts */\n", 0)
-    if pat >= 0 and (smode == "always" or csrc[pat..csrc.len].count("\n") >= 6000): split = true
   # VU_CACHE=dir keeps each binary under the SHA-256 of everything it's made from (the C, the C
   # compiler's command and version, and the extern blocks' C files it includes), so building the same
   # program the same way again is a copy.

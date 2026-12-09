@@ -1,0 +1,19 @@
+# attack: xs[i] with xs also read by a call (hoisted when nothing resizes it), resized from an inner loop through a closure taking it with &: the read past the new end stops
+# expect: panic index 7 out of bounds for a list of length 7
+fn sum(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs: t += x
+  return t
+
+fn main():
+  var xs: [Int] = []
+  for k in 0..8 + args().len: xs.push(k)
+  let cut = own fn(var v: [Int]) => v.pop()
+  var t = 0
+  for i in 0..xs.len:
+    t += xs[i] + sum(xs)
+    var j = 0
+    while j < 2:
+      if i == 4: cut(&xs)
+      j += 1
+  print("{t}")

@@ -1,0 +1,100 @@
+# attack: a split build in many parts (each part's functions scanned, linked and hashed on the par pool, part 0 compiled while the precompiled header is made): chains of small functions calling into other parts, mutual recursion, functions used as values, a par loop and closures give what one file gives
+# expect: output 253788008 25 42 42 822489
+fn s0(x: Int) -> Int:
+  return s1(x * 3 % 1000003 + 0)
+
+fn s1(x: Int) -> Int:
+  return s2(x * 3 % 1000003 + 1)
+
+fn s2(x: Int) -> Int:
+  return s3(x * 3 % 1000003 + 2)
+
+fn s3(x: Int) -> Int:
+  return s4(x * 3 % 1000003 + 3)
+
+fn s4(x: Int) -> Int:
+  return s5(x * 3 % 1000003 + 4)
+
+fn s5(x: Int) -> Int:
+  return s6(x * 3 % 1000003 + 5)
+
+fn s6(x: Int) -> Int:
+  return s7(x * 3 % 1000003 + 6)
+
+fn s7(x: Int) -> Int:
+  return s8(x * 3 % 1000003 + 7)
+
+fn s8(x: Int) -> Int:
+  return s9(x * 3 % 1000003 + 8)
+
+fn s9(x: Int) -> Int:
+  return s10(x * 3 % 1000003 + 9)
+
+fn s10(x: Int) -> Int:
+  return s11(x * 3 % 1000003 + 10)
+
+fn s11(x: Int) -> Int:
+  return s12(x * 3 % 1000003 + 11)
+
+fn s12(x: Int) -> Int:
+  return s13(x * 3 % 1000003 + 12)
+
+fn s13(x: Int) -> Int:
+  return s14(x * 3 % 1000003 + 13)
+
+fn s14(x: Int) -> Int:
+  return s15(x * 3 % 1000003 + 14)
+
+fn s15(x: Int) -> Int:
+  return s16(x * 3 % 1000003 + 15)
+
+fn s16(x: Int) -> Int:
+  return s17(x * 3 % 1000003 + 16)
+
+fn s17(x: Int) -> Int:
+  return s18(x * 3 % 1000003 + 17)
+
+fn s18(x: Int) -> Int:
+  return s19(x * 3 % 1000003 + 18)
+
+fn s19(x: Int) -> Int:
+  return s20(x * 3 % 1000003 + 19)
+
+fn s20(x: Int) -> Int:
+  return s21(x * 3 % 1000003 + 20)
+
+fn s21(x: Int) -> Int:
+  return s22(x * 3 % 1000003 + 21)
+
+fn s22(x: Int) -> Int:
+  return s23(x * 3 % 1000003 + 22)
+
+fn s23(x: Int) -> Int:
+  return x + 23
+
+fn ev(n: Int) -> Bool:
+  if n == 0: return true
+  return od(n - 1)
+
+fn od(n: Int) -> Bool:
+  if n == 0: return false
+  return ev(n - 1)
+
+fn apply(f: fn(Int) -> Int, x: Int) -> Int:
+  return f(x)
+
+fn tw(x: Int) -> Int:
+  return x * 2
+
+fn main():
+  var xs = [0] * 64
+  par for i in 0..64:
+    xs[i] = s0(i)
+  var t = 0
+  for v in xs: t = (t * 31 + v) % 1000000007
+  var c = 0
+  for k in 0..50:
+    if ev(k): c += 1
+  let k = 7
+  let add = fn(x: Int) => x + k
+  print("{t} {c} {apply(tw, 21)} {apply(add, 35)} {s5(1)}")
