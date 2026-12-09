@@ -14917,3 +14917,34 @@ string, so that's small beside the passes), and holds them twice at the join, as
   compr, autopar, par_, spare_, 1904, 528: 163 passed. One round of attacks; it found nothing.
 - Not done: pipelines (`pp`, 0.33 MB of vknip) compile their loop three times; the split copies'
   limits could be tuned per program, but each cut measured cost vgolint 2.4% or more.
+## Round 21B: a column's length raised without a compare-and-swap when it has one writer (branch vu-r21b)
+
+A fast round on 20F's hottest spot: ts/ctab.h `ct_cover` raised a column's length with a `casl` loop
+at every new row, even serial. Now `ct_mw` (one Int for the program, `VU_G`) says whether a column
+may have two writers at once; at 0 the raise is a plain release store. It starts with a high bit set
+("not said": every raise a compare-and-swap, as before), which `ct_one_writer` clears: vtsc's and
+vlint's mains call it, since the only columns several threads write there are a checker's while its
+workers run (`types.worker_checker`), and tsprog brackets that phase with `ct_shared_begin`/`end`
+(an atomic count, so concurrent programs in one vlint process pair up). Why it is safe (C11): at 0
+every column's writers follow one another in happens-before order (one thread, or a checker handed
+over through a channel), so the length loaded before the store is the latest and no other raise
+can come between and be lowered; a phase's workers are spawned after its increment, so they read
+it or a later value, which stays above 0 until the phase's end, after the workers are done. A
+`ct_worker` outside a phase panics, so a new threaded phase can't forget the bracket.
+ctab_stress (which says nothing, so keeps the compare-and-swap) has `CTAB_STRESS_SAID=1`: the
+program said, its tasks' phase bracketed, and rows made after it by one task.
+
+Measured (bench/run.py, base 6d208bb9, md5s unchanged: vtsc 3280f65b, vlint1 6e01feca, vlintta1
+7d55428c): instructions vtsc -0.15%, vlint1 0.00%, vlintta1 +0.32% and +0.22% (5 runs each,
+inside its range); cycles (r20a/runcyc.py, 9 alternated runs, the machine loaded by another
+session): vtsc -3.37% and -3.22% (medians), vlintta1 +0.34% (inside its range).
+
+Checked: ts/vtest.sh 815 ok, output byte-identical to base's; `vlint vtests probes` and
+`vlint --type-aware vtests probes` (default threads, 3 runs each) the same md5 as base; vtsc on the
+bench's 3,000 files with VTSC_THREADS=8 and VTSC_CT_SLACK 0 and 63 (5 runs each), stdout as serial.
+TSan (CC=clang `vu build --tsan`, the tsan runtime linked): ctab_stress both modes clean, `ok`;
+vtsc on the 3,000 files with VTSC_THREADS=4 (the threaded phase ran: TPHASE threads 4), with the
+slack 63 and 0: no reports, stdout md5 as serial. vlint not under TSan (its par loops need OpenMP,
+as before). The stress test catches the mistake this guards against: a copy that says one writer
+but doesn't bracket the tasks panics `ct_at: index out of range` in 5 of 5 runs (also in a
+`VU_SPLIT=always` build, so the flag is one for all the parts; split_state.py: 0 statics not allowed).

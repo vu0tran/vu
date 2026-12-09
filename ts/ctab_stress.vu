@@ -21,6 +21,9 @@ extern "ctab.h":
   fn ct_publish(ffi: Ffi, t: Tab, i: Int, v: Int) -> Int
   fn ct_addr(ffi: Ffi, t: Tab) -> Int
   fn ct_view(ffi: Ffi, a: Int) -> Tab
+  fn ct_one_writer(ffi: Ffi)
+  fn ct_shared_begin(ffi: Ffi)
+  fn ct_shared_end(ffi: Ffi)
   fn cx_has(ffi: Ffi, t: Tab, k: Int) -> Bool
   fn cx_get(ffi: Ffi, t: Tab, k: Int, d: Int) -> Int
   fn cx_put(ffi: Ffi, t: Tab, k: Int, v: Int)
@@ -150,7 +153,7 @@ fn worker(ffi: Ffi, own addrs: [Int], k: Int, own out: Chan[[Int]]):
   for x in rows: r.push(x)
   out.send(r)
 
-fn main(ffi: Ffi) throws:
+fn main(os: Os, ffi: Ffi) throws:
   let st = cs_new(ffi)
   let ik = ik_new(ffi, st)
   let ns = ns_new(ffi, st)
@@ -166,11 +169,18 @@ fn main(ffi: Ffi) throws:
   let klp = ckl_new(ffi, st)
   for j in 0..KEYS: ct_put(ffi, pub, j, -1)
   let addrs = [ik_addr(ffi, ik), ns_addr(ffi, ns), ph_addr(ffi, ph), ct_addr(ffi, pub), cg_addr(ffi, grp), ct_addr(ffi, col), cl_addr(ffi, lst), ct_addr(ffi, cx), cl_addr(ffi, kl), cl_addr(ffi, rl), ct_addr(ffi, cxp), cl_addr(ffi, klp)]
+  # (CTAB_STRESS_SAID=1: as vtsc does, one writer a column said for the program and the tasks'
+  # phase marked shared, so the lengths before and after it are raised by plain stores: ct_cover)
+  let said = os.env("CTAB_STRESS_SAID") == "1"
+  if said:
+    ct_one_writer(ffi)
+    ct_shared_begin(ffi)
   let out: Chan[[Int]] = chan(TASKS)
   for k in 0..TASKS:
     spawn worker(ffi, types_copy(addrs), k, out)
   var all: [[Int]] = []
   for _k in 0..TASKS: all.push(out.recv()?)
+  if said: ct_shared_end(ffi)
   # (each key's answer: the first task's that asked for it; a task whose step shares a factor with
   # KEYS asks for some keys only)
   var want: [Int] = []
@@ -222,6 +232,11 @@ fn main(ffi: Ffi) throws:
     let key = cl_at(ffi, rl, rr, 0) * ROUNDS + cl_at(ffi, rl, rr, 1)
     if cl_len(ffi, rl, rr) != 2 or key in rseen: bad.push("cl_row {rr}")
     rseen[key] = true
+  # (rows made after the tasks, by this task alone)
+  for q in 0..1000:
+    let r = cg_rows(ffi, grp, 2)
+    ct_put(ffi, col, r + 1, q)
+    if ct_at(ffi, col, r + 1) != q: bad.push("serial row {r}")
   if bad.len == 0: print("ok")
   else:
     print("{bad.len} differ")

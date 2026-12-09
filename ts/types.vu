@@ -24,6 +24,9 @@ extern "ctab.h":
   fn ct_new(ffi: Ffi, st: Store) -> Tab
   fn ct_put(ffi: Ffi, t: Tab, r: Int, v: Int)
   fn ct_slack(ffi: Ffi, n: Int)
+  fn ct_one_writer(ffi: Ffi)
+  fn ct_shared_begin(ffi: Ffi)
+  fn ct_shared_end(ffi: Ffi)
   fn ct_worker(ffi: Ffi, mine: Tab, k: Int)
   fn ct_workers_done(ffi: Ffi)
   fn ct_now_us(ffi: Ffi) -> Int

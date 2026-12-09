@@ -1340,6 +1340,10 @@ determinism runs, `tsan_vt.sh`, `inv.sh` one invocation forked against threaded,
   (`ct_slack`), and the length lives in a cache line of its own: the check phase -5% on 8 threads
   (6.95 against 7.33 s, two runs each); rows taken 64 at a time per thread on top gained nothing
   measurable and was dropped. Serial: the same instructions (the slack is 0 then).
+  Later (round 21B) a raise is a plain release store instead when no column can have two writers
+  at once: vtsc and vlint say so at the start (`types.ct_one_writer`), and the threaded phase is
+  bracketed by `ct_shared_begin`/`ct_shared_end` (`ct_worker` panics outside one); a program that
+  says nothing (ctab_stress by default) keeps the compare-and-swap. vtsc serial: cycles -3.2%.
 - Determinism (step 5): after the claims, `dgate.sh` (each run's output, its "N of M files
   checked, K linted" lines and its NOLINT lines against that idx's serial run): idx 31, 52, 86, 59 at
   1, 2, 4 and 8 threads, 6 rounds each: 96 of 96 the same; before that 13 of 13 (idx 59 on 8 x5, idx

@@ -16,8 +16,12 @@ import trules
 import lvtsc
 import lconf
 import bind
+import types
 
 fn main(fs: Fs, os: Os, ffi: Ffi) throws:
+  # (a checker's columns are written by several threads only while its workers run, inside
+  # ct_shared_begin/end: ctab.h ct_cover)
+  types.ct_one_writer(ffi)
   var files: [Str] = []
   var dir = ""
   var timing = false
