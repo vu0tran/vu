@@ -369,8 +369,21 @@ VU_FTL(vu_pst, vu_ps)
    map's lists of its own, say) is lost, and the panic that stops the program then exits without the
    leak check (LeakSanitizer's, at exit), which would report it and change the exit code from 101. */
 VU_G int vu_ap_lost;
+/* the thread that is reporting a panic or ending the process (vu_report_lock), 0 for none */
+VU_G uintptr_t vu_reporter;
+/* A chunk about to be jumped out of (a panic, exit or eprint caught by vu_ap_jmp) notes the memory as
+   lost first, then looks whether the process is already ending; if it is, the thread waits for the
+   end instead, its frames (and what they hold) left as they are. The thread that ends the process
+   takes vu_reporter first, then reads vu_ap_lost (both seq_cst): so either it sees the loss and skips
+   the leak check, or the chunk sees it ending and never jumps. Without this a worker's panic could
+   jump just after the panic on the loop's thread had read vu_ap_lost as 0, and LeakSanitizer, at the
+   exit, reported what the abandoned frames held (CHANGELOG, Round 20G). */
+static inline void vu_ap_lose(void) {
+    __atomic_store_n(&vu_ap_lost, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&vu_reporter, __ATOMIC_SEQ_CST)) for (;;) pause();
+}
 __attribute__((noreturn)) static void vu_exit101(void) {
-    if (__atomic_load_n(&vu_ap_lost, __ATOMIC_RELAXED)) { fflush(NULL); _exit(101); }
+    if (__atomic_load_n(&vu_ap_lost, __ATOMIC_SEQ_CST)) { fflush(NULL); _exit(101); }
     exit(101);
 }
 #if defined(VU_TRACE) && defined(VU_PROF)
@@ -437,13 +450,13 @@ VU_X28_VOID(static, vu_oflush_atexit, (void), ()) { vu_oflush(); }
    would (a later pass never shows its message first, and an earlier pass's panic comes first). */
 static inline void vu_ap_effect(void) {
 #if defined(VU_PAR) && !defined(_OPENMP)
-    if (vu_ap_jmp) { sigjmp_buf *j = vu_ap_jmp; vu_ap_jmp = NULL; siglongjmp(*j, 1); }
+    if (vu_ap_jmp) { vu_ap_lose(); sigjmp_buf *j = vu_ap_jmp; vu_ap_jmp = NULL; siglongjmp(*j, 1); }
 #endif
 }
 /* (a chunk jumped out of lost what it had allocated: the program then ends without the leak check,
    vu_exit101) */
 static void vu_lost_end(int rc) {
-    if (__atomic_load_n(&vu_ap_lost, __ATOMIC_RELAXED)) { vu_oflush(); fflush(NULL); _exit(rc & 255); }
+    if (__atomic_load_n(&vu_ap_lost, __ATOMIC_SEQ_CST)) { vu_oflush(); fflush(NULL); _exit(rc & 255); }
 }
 /* n bytes, then (nl) a newline, in one piece */
 static void vu_out(const void *p, size_t n, bool nl) {
@@ -598,14 +611,13 @@ static int vu_loc(int loc) { return loc < 0 ? vu_lb_find(loc) : loc; }
 static const char *vu_file_of(int loc) { loc = vu_loc(loc); return vu_files ? vu_files[loc >> 24] : "?"; }
 static void vu_ploc(int loc) { loc = vu_loc(loc); vu_pstr(vu_file_of(loc)); vu_pput(":", 1); vu_pint(loc & 0xFFFFFF); }
 /* One report at a time. A thread that panics while another is reporting waits for the process to
-   exit; the thread already reporting (re-entered by a signal) carries on. */
-VU_G uintptr_t vu_reporter;
+   exit; the thread already reporting (re-entered by a signal) carries on. (vu_reporter: above) */
 VU_G __thread char vu_tid;   /* its address identifies the thread */
 VU_ONCE void vu_report_lock(void);
 #ifndef VU_PART
 VU_ONCE void vu_report_lock(void) {
     uintptr_t me = (uintptr_t)&vu_tid, expected = 0;
-    if (__atomic_compare_exchange_n(&vu_reporter, &expected, me, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_compare_exchange_n(&vu_reporter, &expected, me, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
     if (expected == me) return;
     for (;;) pause();
 }
@@ -624,7 +636,7 @@ VU_ONCE void vu_report(const char *msg, size_t n, int loc);
 #ifndef VU_PART
 VU_ONCE void vu_report(const char *msg, size_t n, int loc) {
 #if defined(VU_PAR) && !defined(_OPENMP)
-    if (vu_ap_jmp) { sigjmp_buf *j = vu_ap_jmp; vu_ap_jmp = NULL; siglongjmp(*j, 1); }
+    if (vu_ap_jmp) { vu_ap_lose(); sigjmp_buf *j = vu_ap_jmp; vu_ap_jmp = NULL; siglongjmp(*j, 1); }
 #endif
 #ifndef __wasi__
     if (vu_lib_on()) {
@@ -4662,7 +4674,9 @@ VU_ONCE void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void
    loop's own function) runs on the caller's thread, timed, and the pool is woken for the others only if they would take longer than VU_AP_WAKE ns at that rate (waking 9 threads and waiting
    for them cost about 40 us on a loaded M1 Max; the measured break-even was 100-200 us of work:
    CHANGELOG.md, "Parallel unordered loops"). */
-typedef struct { vu_par_fn fn; void *ctx; uint64_t cnt, fail; uint8_t *st; int64_t parked; pthread_t caller; } vu_ap_job;
+/* (cc: the chunk the caller is running, 0 for none; rr: who runs the failing chunk again, in order:
+   0 no one yet, 1 a worker is (vu_ap_rerun), 2 it passed there, 3 the caller) */
+typedef struct { vu_par_fn fn; void *ctx; uint64_t cnt, fail; uint8_t *st; int64_t parked; pthread_t caller; uint64_t cc; int rr; } vu_ap_job;
 VU_G __thread vu_ap_job *vu_ap_cur;   /* a worker's chunk of a parallel unordered loop, for vu_ap_park */
 VU_G __thread uint64_t vu_ap_c;
 #ifndef VU_AP_WAKE
@@ -4690,8 +4704,42 @@ static inline uint64_t vu_ap_now(void) {
 }
 static void vu_ap_failed(vu_ap_job *a, uint64_t c) {
     uint64_t f = __atomic_load_n(&a->fail, __ATOMIC_RELAXED);
-    while (c < f && !__atomic_compare_exchange_n(&a->fail, &f, c, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+    while (c < f && !__atomic_compare_exchange_n(&a->fail, &f, c, 1, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {}
     __atomic_store_n(&a->st[c], 2, __ATOMIC_RELEASE);
+}
+static void vu_ap_nap(void) { struct timespec ts = {0, 100000}; nanosleep(&ts, NULL); }
+/* whether every chunk before the first failing one has finished (m: that one); then no chunk can fail
+   before it any more */
+static bool vu_ap_settled(vu_ap_job *a, uint64_t *mp) {
+    uint64_t m = __atomic_load_n(&a->fail, __ATOMIC_ACQUIRE);
+    uint64_t c = 0;
+    while (c < m && __atomic_load_n(&a->st[c], __ATOMIC_ACQUIRE)) c++;
+    *mp = m;
+    return c == m && m == __atomic_load_n(&a->fail, __ATOMIC_ACQUIRE);
+}
+/* A worker caught a chunk's panic while the caller runs a later chunk, which a loop in order would
+   never have reached and which may not end (a pass that runs for hours): the caller can't be called
+   back from it, so this worker runs the failing chunk again in its place, uncaught, once every chunk
+   before it has finished: its panic stops the program as the loop in order would. If it passes (an
+   exit or eprint that jumped out of the chunk the first time), the caller goes on after it (rr 2).
+   The caller, back from its chunk, does the same itself unless a worker has begun (rr). */
+static void vu_ap_rerun(vu_ap_job *a) {
+    for (;;) {
+        if (__atomic_load_n(&a->rr, __ATOMIC_ACQUIRE)) return;
+        uint64_t m;
+        bool done = vu_ap_settled(a, &m);
+        /* (seq_cst, after the store of fail: the caller stores cc before it reads fail, so either it
+           sees this failure and skips its chunk, or this sees its chunk) */
+        if (__atomic_load_n(&a->cc, __ATOMIC_SEQ_CST) <= m) return;
+        if (done) {
+            int z = 0;
+            if (!__atomic_compare_exchange_n(&a->rr, &z, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+            a->fn(a->ctx, m, m + 1);   /* (its panic stops the program here) */
+            __atomic_store_n(&a->rr, 2, __ATOMIC_RELEASE);
+            return;
+        }
+        vu_ap_nap();
+    }
 }
 VU_ONCE void vu_ap_one(void *p, uint64_t c, uint64_t hi);
 #ifndef VU_PART
@@ -4699,7 +4747,13 @@ VU_ONCE void vu_ap_one(void *p, uint64_t c, uint64_t hi) {
     (void)hi;
     vu_ap_job *a = (vu_ap_job *)p;
     c += 1;   /* (chunk 0 ran first, timed) */
-    if (c > __atomic_load_n(&a->fail, __ATOMIC_ACQUIRE)) { __atomic_store_n(&a->st[c], 2, __ATOMIC_RELEASE); return; }
+    bool mine = pthread_equal(pthread_self(), a->caller);
+    if (mine) __atomic_store_n(&a->cc, c, __ATOMIC_SEQ_CST);   /* (before fail is read: vu_ap_rerun) */
+    if (c > __atomic_load_n(&a->fail, __ATOMIC_SEQ_CST)) {
+        if (mine) __atomic_store_n(&a->cc, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&a->st[c], 2, __ATOMIC_RELEASE);
+        return;
+    }
     sigjmp_buf jb;
 #if defined(VU_TRACE)
     vu_frame *top = vu_top;
@@ -4711,17 +4765,20 @@ VU_ONCE void vu_ap_one(void *p, uint64_t c, uint64_t hi) {
 #endif
         vu_ap_cur = NULL;
         vu_ap_failed(a, c);
+        if (mine) __atomic_store_n(&a->cc, 0, __ATOMIC_RELEASE);
         pthread_mutex_lock(&vu_par_mu);
         pthread_cond_broadcast(&vu_par_done);
         pthread_mutex_unlock(&vu_par_mu);
+        if (!mine) vu_ap_rerun(a);
         return;
     }
     vu_ap_c = c;
-    vu_ap_cur = pthread_equal(pthread_self(), a->caller) ? NULL : a;
+    vu_ap_cur = mine ? NULL : a;
     vu_ap_jmp = &jb;
     a->fn(a->ctx, c, c + 1);
     vu_ap_jmp = NULL;
     vu_ap_cur = NULL;
+    if (mine) __atomic_store_n(&a->cc, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&a->st[c], 1, __ATOMIC_RELEASE);
 }
 #endif
@@ -4737,7 +4794,6 @@ VU_ONCE void vu_ap_park(void) {
     for (;;) pause();
 }
 #endif
-static void vu_ap_nap(void) { struct timespec ts = {0, 100000}; nanosleep(&ts, NULL); }
 /* (under vu_par_mu) a wait for vu_par_done, timed: a worker parked by a stack overflow can't signal */
 VU_ONCE void vu_ap_wait(void);
 #ifndef VU_PART
@@ -4784,7 +4840,7 @@ VU_ONCE int vu_par_run_auto_t(vu_par_fn fn, void *ctx, uint64_t cnt, void *top, 
     uint8_t *st = (uint8_t *)calloc(cnt, 1);
     if (!st) { fn(ctx, 1, cnt); return 1; }
     st[0] = 1;
-    vu_ap_job a = {fn, ctx, cnt, UINT64_MAX, st, 0, pthread_self()};
+    vu_ap_job a = {fn, ctx, cnt, UINT64_MAX, st, 0, pthread_self(), 0, 0};
     vu_par_job pj;
     vu_par_job_init(&pj, vu_ap_one, &a, cnt - 1, 1, cnt - 1, top);
     vu_par_submit(&pj);
@@ -4795,15 +4851,12 @@ VU_ONCE int vu_par_run_auto_t(vu_par_fn fn, void *ctx, uint64_t cnt, void *top, 
     pthread_mutex_unlock(&vu_par_mu);
     if (__atomic_load_n(&a.fail, __ATOMIC_ACQUIRE) != UINT64_MAX) {
         /* every chunk before the first failing one finishes (one of them may fail too) */
-        for (;;) {
-            uint64_t m = __atomic_load_n(&a.fail, __ATOMIC_ACQUIRE);
-            uint64_t c = 0;
-            while (c < m && __atomic_load_n(&st[c], __ATOMIC_ACQUIRE)) c++;
-            if (c == m && m == __atomic_load_n(&a.fail, __ATOMIC_ACQUIRE)) break;
-            vu_ap_nap();
-        }
-        uint64_t m = __atomic_load_n(&a.fail, __ATOMIC_ACQUIRE);
-        fn(ctx, m, m + 1);   /* its panic stops the program, as in order */
+        uint64_t m;
+        while (!vu_ap_settled(&a, &m)) vu_ap_nap();
+        int z = 0;
+        if (__atomic_compare_exchange_n(&a.rr, &z, 3, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            fn(ctx, m, m + 1);   /* its panic stops the program, as in order */
+        else while (__atomic_load_n(&a.rr, __ATOMIC_ACQUIRE) == 1) vu_ap_nap();   /* a worker's (vu_ap_rerun) */
         /* It passed: what failed was a worker's own (its stack). The chunks after it, in order. */
         for (uint64_t c = m + 1; c < cnt; c++) {
             uint8_t s;
