@@ -12944,6 +12944,61 @@ threads didn't regress: vgolint -j10 took 0.32 s before and 0.31 s after, and vl
 - build.sh reaches its fixed point (303,251 lines of C).
 - tests/run_targeted.sh on the committed tree: 1822 passed, 0 failed.
 
+**Audit: callbacks from code not built with -ffixed-x28.** Inside libc, libSystem, OpenSSL or any
+library, x28 is an ordinary callee-saved register: it is restored on return, but while the library runs
+it may hold the library's own value, including when the library calls back into the program. Every
+place where a function goes to a library to be called later, in `compiler/rt/*.c`, `std/*_glue.c` and
+the code the compiler emits:
+
+| callback | called by | status |
+|---|---|---|
+| vu_worker, vu_sig_thread, vu_dns_thread, vu_k_worker, vu_par_worker, vu_main_thread | pthread_create | `VU_X28_FN`: sets x28 |
+| vu_start | main, from dyld | `VU_X28_FN` |
+| vu_segv (SIGSEGV/SIGBUS) | the kernel; ASan's and TSan's handlers | `VU_X28_VOID` |
+| vu_oflush_atexit, vu_at_dump | exit (atexit) | `VU_X28_VOID` |
+| vu_am_thread_end | pthread key destructor | `VU_X28_VOID` |
+| vu_sig_handler (os.signals) | the kernel | touches no thread state: write() to a pipe |
+| vu_par_start, vu_am_key_init, vu_tls_init | pthread_once | touch no thread state: getenv/sysconf, pthread_create of wrapped functions, pthread_key_create, OpenSSL setup |
+| vu_par_forked | pthread_atfork | one atomic store to a global |
+| vu_cmp_str (fs.list) | qsort | memcmp only |
+| vdir_ent_cmp (std/dir_glue.c) | qsort | strcmp only |
+| vu_bio_read/write/ctrl/create, vu_alpn_pick, vu_alpn_free | OpenSSL | send/recv, errno, free. TLS programs link -lssl, which turns X28 off anyway |
+| `__attribute__((constructor))` FTL slots and box pools | dyld, before main | store addresses into globals; no lookup |
+| vu_prof_cmp*, vu_prof_report, SIGPROF | qsort, atexit, the kernel | only with --profile, which turns X28 off |
+| `__lsan_default_suppressions` | LeakSanitizer | returns a constant string |
+
+- The generated code hands nothing to a library: sorts with a comparator or key are the runtime's own
+  merge sort, and Vu functions can't be passed to C.
+- zlib (std/zlib.vu) is Vu, with no allocator callbacks. sqlite and any `link`ed library turn X28 off.
+- No system or Homebrew OpenSSL header uses x28 in inline asm. The SDK names it only in comments and
+  thread-state structs. A clobber of a fixed register would be a compile error, not silent.
+- Objective-C and C++ can't reach the program: frameworks and libraries come only through `link`, which
+  turns X28 off, and extern files are compiled as C.
+
+One gap was found and fixed: **user glue's own callbacks.** Glue that passes a comparator to qsort
+(or a walker to nftw, a block to dispatch, and so on) gets it called by libc with libc's x28. If that
+callback makes a Vu string, it reads the pools through a wrong x28. `x28_glue_ok` now also refuses glue
+that names any of these:
+- sorts and searches: qsort, bsearch, heapsort, mergesort, radixsort, tsearch/tfind/tdelete/twalk;
+- walkers: scandir(, nftw, ftw(, fts_open, glob(;
+- threads and once-calls: tss_create, call_once, sigev, on_exit, pthread_cleanup_push;
+- constructors, destructors, blocks (`^(`, Block_), objc, @import, @interface, CFRunLoop;
+- generic callback names: callback, `_cb(`, set_verify, zalloc;
+- sqlite3 callback registrations.
+
+Two audited callbacks are let through by their exact text: dir_glue's qsort call, and lcache_glue's
+`vl_note_cb` (Linux-only dl_iterate_phdr walker, no Vu calls). vgolint, vtsc and vuc keep the mode;
+vlint and vjq stay off as before.
+
+New tests:
+- targeted 4406: fs.list (libc qsort with the runtime's comparator) and sorts by closure and by key,
+  in 8 tasks between par loops; built with X28.
+- tests/ffi/51_x28_glue_qsort: glue whose qsort comparator makes and drops Vu strings, called from
+  tasks; built without X28, and every result right.
+
+run_ffi (detect_leaks=0): 55 passed, the same 3 pre-existing macOS failures. build.sh fixed point:
+303,565 lines.
+
 **Risks.**
 - Extern C that calls back into Vu from a thread it made itself, or from a handler it registered,
   would find x28 not set. `x28_glue_ok` is a text heuristic against that. Glue that does it

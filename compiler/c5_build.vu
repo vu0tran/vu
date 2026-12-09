@@ -5902,11 +5902,17 @@ fn glue_all(fs: Fs, p: Str, depth: Int, var out: Str) -> Bool:
 # What the C includes from extern blocks' C files (and the files those include with quotes, one
 # level down): it isn't in the C, so the build caches' keys add it.
 # (whether a program's extern C code can live with x28 kept for the runtime: it starts no threads, sets
-# no signal handlers or atexit functions, switches no contexts and names no x28 itself, so the program's
-# own code reaches it only from the runtime's threads)
+# no signal handlers or atexit functions, switches no contexts, names no x28 itself, and hands no
+# function to a C library to call (a sort's comparator, a directory walker's, a constructor, a block):
+# code not built with -ffixed-x28 may hold anything in x28 when it calls one, and a callback that made
+# a Vu string would read the thread's pools through it. Callbacks read and found to touch no thread
+# state are let through: std/dir_glue.c's qsort comparator (strcmp only) and ts/lcache_glue.c's
+# dl_iterate_phdr walker (Linux only, reads memory into a buffer).)
 fn x28_glue_ok(fs: Fs, csrc: Str) -> Bool:
-  let glue = glue_text(fs, csrc)
-  for w in ["pthread_create", "thrd_create", "#pragma omp", "omp_", "dispatch_", "signal(", "sigaction", "atexit", "at_quick_exit", "pthread_key_create", "pthread_once", "pthread_atfork", "makecontext", "swapcontext", "setcontext", "x28", "dlopen"]:
+  var glue = glue_text(fs, csrc)
+  for ok in ["qsort(es, n, sizeof(vdir_ent), vdir_ent_cmp)", "static int vl_note_cb("]:
+    glue = glue.replace(ok, "")
+  for w in ["pthread_create", "thrd_create", "tss_create", "call_once", "#pragma omp", "omp_", "dispatch_", "signal(", "sigaction", "sigev", "atexit", "at_quick_exit", "on_exit", "pthread_key_create", "pthread_once", "pthread_atfork", "pthread_cleanup_push", "makecontext", "swapcontext", "setcontext", "x28", "dlopen", "constructor", "destructor", "qsort", "bsearch", "heapsort", "mergesort", "radixsort", "tsearch", "tfind", "tdelete", "twalk", "scandir(", "nftw", "ftw(", "fts_open", "glob(", "^(", "Block_", "objc", "@import", "@interface", "CFRunLoop", "callback", "_cb(", "set_verify", "zalloc", "sqlite3_create_function", "sqlite3_exec", "sqlite3_busy_handler", "sqlite3_update_hook"]:
     if glue.find(w, 0) >= 0: return false
   return true
 

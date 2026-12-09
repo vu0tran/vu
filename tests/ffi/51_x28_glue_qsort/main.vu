@@ -1,0 +1,20 @@
+# attack: glue whose qsort comparator makes and drops Vu strings, called from tasks on every thread: libc calls the comparator with its own x28, so the program is built without VU_FTL_X28 (x28_glue_ok) and every sort is right
+# expect: output 939112837 aaabnn 0
+extern "../glue/sortcb.c":
+  fn sorted_bytes(ffi: Ffi, s: Str) -> Str
+
+fn job(ffi: Ffi, own out: Chan[Int], k: Int):
+  var h = k
+  for i in 0..300:
+    let s = sorted_bytes(ffi, "zyx{i * 7919 % 1000}qpo{k}")
+    h = (h * 31 + s.count("0") + s.find("p", 0) * 3 + s.len) % 1000000007
+  out.send(h)
+
+fn main(ffi: Ffi):
+  var xs = [0] * 1000
+  par for i in 0..xs.len: xs[i] = i % 3
+  let c: Chan[Int] = chan(8)
+  for k in 0..8: spawn job(ffi, c, k)
+  var t = 0
+  for k in 0..8: t = (t + (c.recv() else 0)) % 1000000007
+  print("{t} {sorted_bytes(ffi, "banana")} {xs[999]}")

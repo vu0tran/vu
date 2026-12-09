@@ -1,0 +1,32 @@
+# attack: fs.list (its names sorted by libc's qsort, whose comparator is runtime code called from code not built with -ffixed-x28) and sorts by a closure and by a key, in 8 tasks at once and between par loops: the comparator touches no thread-local, and every list comes back the same
+# expect: output 8 478450592 f0z 4
+fn job(fs: Fs, own out: Chan[Int], own dir: Str, k: Int):
+  var h = k
+  for r in 0..40:
+    let names = fs.list(dir) else []
+    var xs: [Str] = []
+    for n in names: xs.push(n + "{r % 3}")
+    xs.sort(by: fn(a, b) => a.len > b.len or (a.len == b.len and a < b))
+    var ys: [Str] = []
+    for n in names: ys.push(n + "")
+    ys.sort(key: fn(s) => s.len * 1000 + s.count("7"))
+    h = (h * 31 + names.len + xs[0].len + ys[ys.len - 1].len + names[r].len) % 1000000007
+  out.send(h)
+
+fn main(fs: Fs) throws:
+  let dir = fs.temp_dir()?
+  for i in 0..300:
+    let pad = "z" if i % 2 == 0 else "aa"
+    fs.write("{dir}/f{(i * 7919) % 1000}{pad}", "x")?
+  fs.mkdir("{dir}/sub")?
+  var a = [0] * 1000
+  par for i in 0..a.len: a[i] = i % 5
+  let c: Chan[Int] = chan(8)
+  for k in 0..8: spawn job(fs, c, dir, k)
+  var t = 0
+  for k in 0..8: t = (t + (c.recv() else 0)) % 1000000007
+  let first = (fs.list(dir) else [""])[0]
+  let all = fs.list(dir) else []
+  for n in all: fs.remove("{dir}/{n}")?
+  fs.remove(dir)?
+  print("8 {t} {first} {a[999]}")
