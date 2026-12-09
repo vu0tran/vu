@@ -1,0 +1,14 @@
+# attack: xs[i + 1] on the last pass of a loop that also passes xs to a function (hoisted now): the check before the loop fails, so the checked copy runs the passes before and stops on the right one
+# expect: panic index 6 out of bounds for a list of length 6
+fn sum(xs: [Int]) -> Int:
+  var t = 0
+  for x in xs: t += x
+  return t
+
+fn main():
+  var xs: [Int] = []
+  for k in 0..5 + args().len: xs.push(k * k + 1)
+  var t = 0
+  for i in 0..xs.len:
+    t += xs[i + 1] * sum(xs)
+    print("{t}")

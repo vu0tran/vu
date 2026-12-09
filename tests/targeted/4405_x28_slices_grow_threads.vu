@@ -1,0 +1,37 @@
+# attack: slices of 1 to 300 bytes from static text and from owned strings (a 16-byte copy, a buffer of each size class, past the classes), strings grown by appends across every class boundary, and lists grown past the free lists' largest size, in tasks and par loop passes: each buffer taken and freed in its thread's own pool (vu_str_piece, vu_str_grow, vu_lgrow), every byte as written
+# expect: output 209373538
+fn mix(k: Int) -> Int:
+  let lit = "The quick brown fox jumps over the lazy dog, then naps in the sun for a while; meanwhile the cat counts sheep backwards from nine hundred and ninety-nine, which takes quite some time indeed, and the dog wakes up. 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!?"
+  var own = ""
+  for i in 0..4: own += lit
+  var h = k
+  for a in 0..40:
+    for n in [1, 5, 15, 16, 17, 31, 32, 33, 64, 65, 128, 129, 200, 256, 257, 300]:
+      let s1 = lit[a..a + n % 237]
+      let s2 = own[a + k..a + k + n]
+      h = (h * 31 + s1.len + s1.count("e") + s2.count("o") + s2[0..1].len) % 1000000007
+  var g = ""
+  for i in 0..600:
+    g += "ab"[i % 2..i % 2 + 1]
+    if i % 37 == 0: h = (h * 31 + g.len + g.count("a")) % 1000000007
+  var xs: [Int] = []
+  var ys: [Str] = []
+  for i in 0..500:
+    xs.push(i * k)
+    ys.push("y{i}")
+  h = (h * 31 + xs.len + xs[499] + ys[250].len) % 1000000007
+  return h
+
+fn job(own out: Chan[Int], k: Int):
+  out.send(mix(k))
+
+fn main():
+  let c: Chan[Int] = chan(4)
+  for k in 0..4: spawn job(c, k)
+  var s = 0
+  for k in 0..4: s = (s + (c.recv() else 0)) % 1000000007
+  var got = [0] * 6
+  par for i in 0..got.len: got[i] = mix(i + 4)
+  var t = s
+  for v in got: t = (t * 31 + v) % 1000000007
+  print("{t}")

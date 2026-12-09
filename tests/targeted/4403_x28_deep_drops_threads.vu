@@ -1,0 +1,33 @@
+# attack: long chains of boxed nodes with strings and lists in them, built and dropped inside tasks on several threads and in a par loop's passes, so drops nest past the depth limit and are deferred, with the depth count in each thread's own string pool (reached through x28 with VU_FTL_X28)
+# expect: output 6 1200042 40
+type Node:
+  name: Str
+  vals: [Int]
+  next: Node?
+
+fn chain(n: Int, k: Int) -> Node?:
+  var head: Node? = nil
+  for i in 0..n:
+    head = Node("n{i % 97}k{k}", [i, k], head)
+  return head
+
+fn walk(h: Node?) -> Int:
+  if c = h:
+    if d = c.next: return c.vals[0] + d.vals[0] + c.name.len + d.name.len
+    return c.vals[0]
+  return 0
+
+fn job(own out: Chan[Int], k: Int):
+  let h = chain(100000, k)
+  out.send(walk(h))
+
+fn main():
+  let c: Chan[Int] = chan(6)
+  for k in 0..6: spawn job(c, k)
+  var t = 0
+  for k in 0..6: t += c.recv() else 0
+  var lens = [0] * 4
+  par for i in 0..lens.len:
+    let h = chain(20000 + i, i)
+    lens[i] = walk(h) % 1000
+  print("6 {t} {lens[0] + lens[1] + lens[2] + lens[3]}")

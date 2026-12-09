@@ -1,0 +1,31 @@
+# attack: a split build cuts the C at its /* vu-part */ lines, groups functions by their first #line, puts /* vu-extern */ functions in part 0 and VU_FNI ones in the header, and decides on exported functions without looking at the text: strings and names that look like those markers move and cut nothing
+# expect: output 15 2 /* vu-parts */ /* vu-extern */ 32 32 37 42 #line 1 "(exported functions)" VU_FNI
+fn vu_part(n: Int) -> Int:
+  return n + 1
+
+fn vu_parts() -> Str:
+  return "/* vu-parts */"
+
+fn line_marker() -> Str:
+  return "\n/* vu-part */\n"
+
+fn extern_marker() -> Str:
+  return "/* vu-extern */"
+
+fn fni() -> Str:
+  return "VU_FNI static inline int f(void)"
+
+fn exported() -> Str:
+  return "\n#line 1 \"(exported functions)\"\n"
+
+fn includes() -> Str:
+  return "\n#include \"head.h\"\n#define VU_PART 1\n"
+
+fn main():
+  let m = line_marker()
+  var n = 0
+  for b in bytes(m):
+    if b == '\n': n += 1
+  var out = "{m.len} {n} " + vu_parts() + " " + extern_marker() + " {fni().len} {exported().len} {includes().len} {vu_part(41)}"
+  out += " " + exported().strip() + " " + fni()[0..6]
+  print(out)

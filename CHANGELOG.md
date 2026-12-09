@@ -12644,3 +12644,516 @@ All of them were identical at each step. `build.sh` reached a fixed point.
   - `r22_13_chain_20000.vu` fails because Apple clang 21 crashes ("Illegal instruction: 4") on the
     C for the chain. The starting compiler fails the same way, and the emitted C is unchanged
     (it's in the snapshot).
+## Round 14E: known-non-negative indexes (branch vu-r14e)
+
+The lead from 14C was that `nn_names` (the Int locals known >= 0) drops a range counter when the body
+makes a call. **It doesn't, quite.** The print in test 4204 made the loop a search, a top `if ...:
+break` with work after it, and parfind_wrap adds copies of such a loop run in chunks on threads. Those
+copies use the same counter name and start at `parred__lo(LO, HI, C, NCH)` and at `ST`, which is set
+from `PH[D]`. nn_names judges a name across the whole function, so `i` was dropped in the loop as
+written too. The same goes for every sum cut into chunks (parred) and every search (parfind). Its
+weight is small, though. Since 14C, `vu_atn_` and `vu_at_` are the same code (one unsigned
+comparison), so nn decides only a string's check: `vu_str_atn` (one unsigned comparison) or
+`vu_str_at` (`i < 0 || i >= len`, signed).
+
+Index checks in the emitted C (base, from the release builds' C):
+
+| program | vu_str_at | vu_str_atn | vu_at_ | vu_atn_ |
+|---|---|---|---|---|
+| vgolint | 657 | 525 | 16,324 | 2,562 |
+| vlint | 1,750 | 549 | 24,533 | 6,160 |
+| vtsc | 1,074 | 133 | 12,114 | 2,821 |
+| vuc | 309 | 323 | 3,534 | 5,865 |
+| vjq | 262 | 98 | 1,650 | 596 |
+
+Checks left on every pass of a loop (`vu check --checks`, all loops, counted statically) are mostly
+lookups by data: `g.pk[pi].t.k[n]` with n a node id read from another list. Only a range loop's
+counter plus a constant can be checked once before the loop. In vgolint, 402 of the 5,302 index checks
+left are on such indexes, and every one sampled was blocked the same way: the loop also used the list
+(or the struct whose field it is) some other way. It passed the list to a function, sliced it, or read
+another field of the struct (`resolve_file(p.t, &r, p.roots[fi])`, `out.push(s[start..i])`). Loop
+versioning counted any use of the name as a possible resize.
+
+### Changes
+
+- **Lists resized only where they visibly can be** (c4_stmt.vu, `vmut`). For `stable_list`, a list,
+  or the struct holding `p.xs`, now changes length only where the loop assigns it, passes it with `&`,
+  or calls a method on it. That covers the name itself or a chain of fields of it (`xs = ...`,
+  `&p.xs`, `p.xs.push(...)`, `p.drop()` with `var` self). Through an index only an element changes,
+  and rows are still handled by `rowuse`. Every other use only reads: an argument (a call can't change
+  what it isn't given with `&`; there are no globals; closures can't change what they capture), a
+  slice, or another field. Moves can't hide a resize: the checker rejects moving a variable inside a
+  loop unless it gets a new value first, and that assignment counts.
+  **Strings keep the old rule** (any use other than `s[...]` and `s.len`). Their byte loops gained
+  nothing from a hoisted copy, because the checks are cheap and the 16-byte scans skip most passes.
+  json's `quote`, called for every string, ran **+0.75%** more instructions with two copies (variant
+  v1 against v2s below).
+- **nn_expr reads call arguments** (c3_expr.vu). A call's arguments are `arg` nodes, so `max(a, 0)`
+  and `min(i, n)` were never judged >= 0, although the comment said they were. A local closure named
+  `max` or `min` turns that off (`" shadow"`, test 4310). `parred__lo(LO, ...)` is now >= 0 when LO is,
+  and so is a search's `PH[D]` when LO and HI are. A loop's counter stays known >= 0 when the loop
+  also has chunk copies.
+- **A counter up to its own string's length uses `vu_str_at`** (`nn_lens`). Making 4204's `i` known
+  >= 0 sent json's `quote` from `vu_str_at` to `vu_str_atn`, and json ran **+0.6..0.7%** more
+  instructions (v3). Since 14C, `vu_len` no longer tells the C compiler that a length is >= 0, so it
+  can't drop the unsigned `(uint64_t)i >= (uint64_t)len` under the loop's own `i < s.len`. It can drop
+  the signed pair. So for `for i in a..s.len` (no step, s a name, and every loop with that counter
+  name running up to the same s), where the function never assigns s, passes it with `&` or calls a
+  method on it, `s[i]` keeps `vu_str_at`. That is the shape 14C reasoned about: a bound read through
+  `vu_len`, which isn't known >= 0, and a string the loop doesn't reload. Every other index known >= 0
+  keeps `vu_str_atn`. Both are complete checks with the same message, so misjudging nn can cost only
+  speed, never safety.
+
+Counts (`vu check --checks`, the same sources, base -> new):
+
+| program | index checks on every pass | all checks on every pass | loops with a hoisted copy |
+|---|---|---|---|
+| vuc | 1,359 -> 1,301 | 2,215 -> 2,159 | 545 -> 570 |
+| vlint | 7,525 -> 7,401 | 11,313 -> 11,186 | 1,277 -> 1,329 |
+| vgolint | 5,302 -> 5,026 | 6,992 -> 6,710 | 615 -> 691 |
+| vtsc | 3,577 -> 3,497 | 5,652 -> 5,571 | 646 -> 679 |
+| vjq | 772 -> 755 | 1,772 -> 1,755 | 179 -> 187 |
+| json | 5 -> 5 | 32 -> 32 | 1 -> 1 |
+
+String checks in the C, base -> new: vgolint `vu_str_at` 657 -> 691 and `vu_str_atn` 525 -> 493;
+vlint 1,750 -> 1,858 and 549 -> 441; vtsc 1,074 -> 1,104 and 133 -> 103; vjq 262 -> 286 and 98 -> 74;
+vuc 309 -> 308 and 323 -> 324; json unchanged (6, 0).
+
+### Measured
+
+Instructions retired, median of 7 alternated runs against the base (89db3c71). Every output md5 is
+unchanged: vgolint dbb0d775, vlint --type-aware 7d55428c.
+
+| program | base | new | |
+|---|---|---|---|
+| vuc check vuc.vu | 1.6392 G | 1.6376 G | -0.10% |
+| vtsc | 3.8517 G | 3.8506 G | -0.03% (15 runs; the runs spread 1.3%, and earlier medians ranged -0.7..+0.4%) |
+| vlint, 1 thread | 2.0838 G | 2.0813 G | -0.12% (15 runs) |
+| vlint --type-aware, 1 thread | 4.4314 G | 4.4306 G | -0.02% |
+| vgolint | 9.4456 G | 9.4159 G | -0.31% (-0.17..-0.25% in four earlier runs) |
+| vjq tests | 0.9436 G | 0.9349 G | -0.92% (-0.48..-0.68% in three earlier runs) |
+| vjq group_by | 0.5146 G | 0.5134 G | -0.24% |
+| json | 1.5258 G | 1.5246 G | -0.08% (11 runs) |
+| binarytrees, n-body, fannkuch, nsieve, mandelbrot, spectral-norm, render | | | within ±0.15% |
+
+Variants (median of 5): v1 (lists and strings relaxed) gave json +0.52..0.75%. v2s (lists only) gave
+json +0.06%, vjq -0.48%, vgolint -0.25%. v3 (v2s plus the nn fixes) put json back at +0.62..0.71%,
+all from the one `vu_str_atn` in `quote`. v4 (v3 plus nn_lens) is what shipped. The threaded
+programs' counts move about ±0.5% from run to run with the same binary, because the automatic par
+loops decide by timing. Moves under that are noise.
+
+**Code size, before the follow-up below.** Every loop newly versioned is generated twice. That makes vgolint's C 6% larger (30.0
+-> 31.9 MB, mostly large rule functions in sc*.vu that loop over nodes) and its binary 3.4% larger
+(9.05 -> 9.36 MB). vlint's binary is 0.3% larger, vtsc's 0.5%, vuc's 0.15%. No limit on that was
+added: the body-size cap (`VMAX_NODES`) is the same one the loops versioned before already had.
+
+### Follow-up: sparse versioning (round 14B's s40, tuned)
+
+The newly versioned loops cost clang more than they saved at run time (vgolint's cold build +3.3%).
+Round 14B's "s40" had been withdrawn only because it exposed the IndVarSimplify bug, which 14C fixed.
+s40 skips a loop's hoisted copy when its body has over 60 nodes and fewer than one hoisted check per
+40 nodes. It's back now, tuned to **over 120 nodes and fewer than one per 25** (`VSPARSE_MIN` and
+`VSPARSE_PER` in `versioned`, c4_stmt.vu). A tried (vectorizable) copy isn't affected.
+
+Clang's instructions (cc1, G) for a cold split release build (`VU_SPLIT=always`, through 14B's logging
+clang wrapper), as the sum over parts with the largest part in parentheses. vuc.vu is the same source
+for every compiler.
+
+| build | golint | vuc.vu | vtsc | vlint |
+|---|---|---|---|---|
+| base (89db3c71) | 789.5 (33.1) | 952.9 (50.7) | 997.1 (86.3) | 1876.6 (85.2) |
+| 14E without sparse versioning | 815.5 (33.9) | 953.7 (51.7) | 1004.6 (86.3) | 1886.6 (85.7) |
+| s40 (60 nodes, 1 per 40) | 789.0 (33.3) | 926.8 (39.5) | 985.2 (81.5) | 1853.3 (81.7) |
+| s25 (60, 1 per 25) | 774.4 (31.3) | | 983.5 (80.9) | |
+| 120 nodes, 1 per 40 | 795.3 | | | |
+| s40 counting only nodes outside inner loops | 807.4 (33.9) | 937.5 (54.8) | 990.3 (84.5) | 1862.4 (84.6) |
+| **shipped: 120 nodes, 1 per 25** | **785.3 (31.5)** | **925.5 (39.5)** | **984.0 (81.4)** | **1855.2 (81.4)** |
+
+Shipped against base: golint -0.5%, vuc.vu -2.9% (largest part -22%), vtsc -1.3%, vlint -1.1%.
+Binaries: vgolint 9.05 -> 9.00 MB, vuc 11.04 -> 10.83, vtsc 14.69 -> 14.55, vlint 25.89 -> 25.63, vjq
+1.49 -> 1.47. All are smaller than base.
+
+s40 and s25 lost vjq's gain (vjq tests +0.08% / +0.07% against fin's -0.46%, 9 runs). The loop that
+matters is the liveness fixpoint in jq/run.vu (`for c in 1..nc`, three hoisted checks, an inner loop
+in its body). Requiring 120 nodes before the rule applies keeps that loop.
+
+Runtime with the shipped rule, instructions retired, median of 7 alternated runs against base:
+vuc check +0.02%, vtsc -0.73%, vlint -0.09%, vlint --type-aware +0.08% (md5 7d55428c), vgolint
+-0.25% (md5 dbb0d775), vjq tests -0.65%, vjq group_by +0.11%. Every output md5 is unchanged. Seven of
+the eight example binaries are byte-identical to base, and json's +0.39% in that run is noise.
+spectral-norm's binary differs and measured -0.06%.
+
+Checked: vtsc built with `VU_NO_VERSIONING=1` as a split release build doesn't panic on
+ts/vtests/predicates, and its output md5 (c78fdbb7) matches the base's normal build. 4200-4204 and
+4300-4314 give the base compiler's output in plain release builds. `tests/run_targeted.sh` after the
+follow-up: 1812 passed, 0 failed.
+
+### Tests
+
+4300-4314. Expectations came from Python models, and each test ran through tests/try.sh (ASan/UBSan
+clean, C audit clean). Each was also compared with the base compiler in a plain `--release` build and
+a default build: same output, same panic message and line.
+- 4300, 4302, 4304, 4305, 4306, 4314: a list (or string) also passed by value, sliced or read through
+  other fields, then resized by `&`, a method with `var` self, assignment, `swap`, a row's pop, or an
+  `own fn` closure called with `&` from an inner loop. The read past the new end still stops.
+- 4301: four ways of changing `p.xs` (method, `pop`, assignment, `&p.xs`), with the results from a
+  Python model.
+- 4303: byte loops that slice and pass their string. Same results.
+- 4307, 4308, 4309: off by one at both ends in newly hoisted loops (`xs[i + 1]` on the last pass,
+  `xs[i - 1]` from 0, a bound of `xs.len + 1`, a start of -1). The check before the loop fails, and the
+  checked copy stops on the right pass.
+- 4310: `max`/`min` indexes, and a local closure named `max` returning -1.
+- 4311, 4313: searches and chunked sums over a string's bytes. A search over a string the body
+  shortens (the 14C shape: break first, reassigned string) still stops. 4313 also has a loop up to
+  `s.len` that reads a shorter `t`.
+- 4312: 4204's shape with the counter starting at a parameter, so `s[i]` keeps `vu_str_at`. Since this
+  round, 4204's own counter is known >= 0 and uses `vu_str_atn`, so 4204's header now says so.
+- 4200-4204 pass in plain release and default builds as well as with `--san`.
+- `tests/run_targeted.sh`: 1812 passed, 0 failed. build.sh reaches a fixed point, and the seed builds
+  with plain `cc -O1` (default bracket depth).
+- Every targeted test whose C changed (143 of them, base against new, `--emit-c`) prints the same
+  output in a release build with both compilers.
+
+### Attack rounds
+
+1. **Mutation through other routes** (4300, 4302, 4304, 4305, 4306). Found nothing: each resize is
+   seen, and the loop keeps its checks. I also tried `f(&xs, xs)`, moving `xs` to an `own` parameter
+   inside the loop, and moving a field out. The checker rejects all three, so none can hide a resize.
+2. **Ends and negative indexes** (4307-4309). Found nothing.
+3. **Strings.** Found the json cost of hoisting string loops (+0.75%), which led to strings keeping
+   the old rule. Then found the cost of `vu_str_atn` under a length bound after 14C (+0.6..0.7%),
+   which led to nn_lens.
+4. **nn.** Found that `max`/`min` were never judged (the `arg` wrapper), and that a closure named
+   `max` would be judged once they were (4310, guarded). The parfind and parred copies (4311, 4313)
+   found nothing more.
+5. **Inner loops and closures** (4314). Found nothing.
+
+Not done: the full gate (left to the coordinator), Linux/gcc. The `while` loop shapes the lead listed
+(`while i < n` with `i += 1`, `i + 1 < xs.len` guards, indexes from `find`/enumerate, nested loops over
+one list) weren't changed. In a sample of 25 checks left in vgolint, the `while` loops' indexes were
+mostly read from data (`b.gotos[i]`), counted down (`while k >= 0`), or were string scans already
+skipped 16 bytes at a time.
+
+## Round 15A: parallel emit (branch vu-r15a)
+
+The goal was the wall time of `vu build`, `vu build --release` and `vu run` on big programs, by doing
+independent per-function work in parallel. The first step was to list the state that `gen_fn` and the
+analyses change, because that decides what can run on the pool at all.
+
+### What gen_fn shares
+
+`gen_fn` can't run on the pool without changing the output. The checker's state `G` (c2_types.vu)
+holds things that depend on the order functions are generated in:
+
+- the order of `types`/`typeset`, which is the order of the typedefs in the C;
+- the numbering of closures (`lam_ids`, `vu_lam<n>`) and the counters `npar`, `ncold`, `nvf`,
+  `split_tabs` and `nl_n`;
+- the work queue and generic instances: `fn_queue`, `fn_inst`, `inst_nodes`, `gcache`;
+- what generation asks for later: `kspecs`, `rs_want`, `vr_want`, `vl_want`, `vf_fns`, `nc_fns`;
+- the caches keyed by node id (`tcache`, `scache`, `ecache`) and the synthesized nodes, which take
+  negative ids in order.
+
+On top of that, `report()` exits at the first error, so the first error printed would depend on the
+threads. Only `tmpn` is per function. Parsing modules in parallel is blocked the same way: the lexer
+and the parser report errors with `report()`. Making any of this parallel and byte-identical means
+generating into per-function buffers and renumbering afterwards. That is a large change with a large
+risk, so this round leaves it alone and takes what runs after `build()`, where the work is pure.
+
+The profile pointed the same way. The split build's preparation (finding the functions, grouping them
+into parts, copying small functions into the parts that call them, hashing and writing each part) took
+about 0.48 s for vlint, plus 0.14 s to write the whole C file, which a split build never reads. The
+precompiled header (0.3–0.45 s) was built before any part started. Part 0 (the runtime, 5.7 s in a
+cold release build of vuc.vu) started last, at 12.8 s.
+
+### Changes (c5_build.vu)
+
+- **Part 0 starts first.** Part 0 includes `head.h` itself, so it doesn't wait for the precompiled
+  header: the driver starts it in the background, then builds the pch, then runs the other parts through
+  `xargs -P`. When there is no pch to build, job 0 is first in the order. The pch command is a script
+  of its own (`pch.sh`). If it fails it removes its output, and each part's script checks for the pch
+  and falls back to `-include head.h`. That fallback was tested with a wrapper compiler that fails the
+  pch, and a failing part still fails the build (tested the same way).
+- **The parts are scanned, linked, hashed and written on the par pool.**
+  - `split_link` scans each function's references (`sp_scan`, one `par for` over the functions).
+  - It builds each part's text (`sp_part`, one `par for` over the parts). Each part gets the slices
+    `starts`/`ends`, because a par loop body can't read `xs[i + 1]`.
+  - `sp_job` hashes, checks the cache, and writes `p<i>.c` and `job<i>.sh` for each part, again in one
+    `par for`. A write error comes back in the result and is reported after the loop.
+  - Texts are moved, not copied, through `split_parts` and `split_link`.
+- **The whole C isn't written for a split build.** `main` now decides on splitting before the write.
+  `build()` returns the lines, and `compile_source` joins them once.
+- **The seed and one-thread builds still work.** A program with `par for` loops whose C is built
+  without `-DVU_PAR` (the seed, built with plain `cc` and no pthread) gets a small sequential
+  `vu_par_run`. It is emitted after the runtime, under `#if !defined(VU_PAR) && !defined(_OPENMP)`.
+  So the seed builds, and gives the same parts, as the release compiler. `VU_THREADS=1` runs every par
+  loop on one thread (the sequential mode), and its output is identical too.
+
+### Cost
+
+A `par for` in the compiler means the compiler itself is built with `-DVU_PAR` and loses
+`VU_ONE_THREAD`. Its per-thread state is thread-local again, which on arm64 macOS is the inline TSD
+read (VU_FTL), not plain statics. That costs instructions everywhere (minimum of 3 runs, instructions
+retired):
+
+| run | before | after | change |
+|---|---|---|---|
+| `check vuc.vu` | 1,439M | 1,489M | +3.4% |
+| C of vuc.vu (`build --emit-c`, CC=true) | 4,333M | 4,409M | +1.7% |
+| `check nbody.vu` | 19.1M | 19.7M | +3.2% |
+| C of nbody.vu | 39.26M | 39.30M | +0.1% |
+| `check json.vu` | 24.9M | 25.7M | +3.1% |
+
+About 15 ms on a check of vuc.vu, and well under a millisecond for a small program. Small programs
+start no threads: they don't split, and the par loops run only in a split build.
+
+### Measured
+
+The machine was shared with other sessions all round (load 5 to 90), so cold-build wall times are
+noisy. These are the cleanest runs (3 rounds, before and after alternated, load 5–20 for most rows),
+medians:
+
+| cold build | before (s) | after (s) |
+|---|---|---|
+| vuc.vu release | 15.28 | 14.85 |
+| vtsc release | 19.54 | 16.90 |
+| vlint release | 30.58 | 30.62 |
+| vuc.vu debug | 2.68 | 2.52 |
+| vgolint debug | 3.13 | 3.14 |
+| vtsc debug | 4.42 | 4.25 |
+| vlint debug | 8.76 | 8.47 |
+
+The vgolint release build ran 12.7 s before and 12.4–13.5 s after, too noisy to call. Total CPU didn't
+change. A second set of 3 rounds at load 20–90 was dominated by noise: single builds swung from 3 to
+5 s, and from 19 to 91 s, for the same compiler.
+
+Two measurements that don't depend on the load as much:
+
+- **The compiler's own share of a split build** (`--time`'s "C compiler" line, with a fake `cc` that
+  only writes its output): vuc.vu 0.265 → 0.178 s, vlint 0.856 → 0.59 s. For vlint, the preparation
+  is 335 ms with the par loops on one thread and 148 ms on the pool.
+- **A rebuild with nothing changed** (every part cached; median of 5, alternated, load around 25):
+
+  | build | before (s) | after (s) |
+  |---|---|---|
+  | vlint debug | 1.23 | 1.05 |
+  | vuc.vu debug | 0.36 | 0.30 |
+  | vlint release | 2.63 | 2.36 |
+
+### Verification
+
+- **Same output.** Check output and release C were snapshotted for every program in tests/targeted,
+  selfhost, modules, memo, net and examples: 5,505 files. The only difference is the fallback
+  `vu_par_run` block, in the C of the 522 programs that use par loops. The split parts for vuc.vu,
+  vgolint, vtsc and vlint, release and debug, have the same contents with the seed, with
+  `VU_THREADS=1` and with the default. Their cache keys differ from the old compiler's only in the par
+  programs, because the block is in the header. `check`, `--checks` and `--json --index` give the same
+  output for the four programs.
+- **TSan.** The compiler built with `CC=clang ./vu build --tsan`, run on vgolint (3 times, release and
+  debug), vlint and vuc.vu: no reports. TSan was active: a wrong suppressions path made it exit
+  before running.
+- build.sh reached its fixed point. Bracket nesting in vuc_seed.c is 253 (it was 257).
+- New tests:
+  - 4350: strings that look like the split markers (`/* vu-parts */`, `#line`, `VU_FNI`) in a program.
+  - 4351: a generated program cut into many parts, with chains of calls across parts, a par loop and a
+    closure. Both run the same with `VU_SPLIT=always VU_SPLIT_LINES=40` (11 parts) and `VU_SPLIT=off`,
+    in debug and release.
+
+- **Suites.**
+  - run_targeted.sh: 1818 passed, 0 failed.
+  - run_selfhost.sh: fixed point, threaded compiler, seed up to date, seed rebuild all ok; 121 of 122
+    edge cases. The one that isn't is r22_13_chain_20000: this machine's Apple clang crashes on it,
+    with the old compiler too.
+  - run_split.sh: 21 passed, 1 failed. The failure is "no static state in the header the parts
+    include": vgolint's `fn_sc_g1__lookup_name__rs` is a tried copy (VU_FNI) in the header, and has a
+    static `vu_rsite`, the par site's record of its tries from round 14A. The old compiler's C has the
+    same static and fails the same way, so it isn't from this round. Each part keeping its own record
+    only changes the par site's guesses, not results. But split_state.py's list should allow it, or the
+    tried copies should take the site from part 0.
+
+### Attack rounds
+
+1. The seed didn't compile: `vu_par_run` was undeclared without `-DVU_PAR`. Fixed with the fallback
+   block above.
+2. The first part-cache comparison said "same" while comparing 0 files. The script now requires at
+   least one file. Then the cache keys of par-using programs differed. The cause was the fallback
+   block; the contents, compared with the block removed, are identical.
+3. Marker-like strings, many tiny parts, a failing pch, a failing part, one thread, the seed, TSan:
+   nothing found.
+
+Not done:
+
+- `gen_fn` and the per-function analyses on the pool. The shared state above makes them a renumbering
+  project.
+- `soa_check`'s walk over functions could run in batches, about 3% of vlint's front end.
+- Linux/gcc wasn't measured. The full gate was left to the coordinator.
+## Round 15B: threaded runtime overhead, continued (branch vu-r15b)
+
+After round 14A, the compiler checking itself (`vuc check` on a frozen copy of vuc.vu, release build)
+still ran 3.9% more instructions with the multi-threaded runtime than with the one-thread runtime
+(1.5183 G against 1.4594 G).
+
+**Where it went.** I added a counter at every thread-local lookup and every call. One check made 6.46
+million lookups (4.73 M of the string pool `vu_sp`, 1.58 M of the list pool `vu_lp`, 130 k of the
+task `vu_tl`). On macOS arm64 each one is the seven instructions of the TPIDRRO_EL0 way. That makes
+about 45 M instructions, most of the gap.
+- About 2.8 M lookups were in runtime helpers: `vu_str_piece`, `vu_str_grow`, `vu_str_dup_g`, a
+  list's grow (two per call: the new buffer and the old one's free), `vu_presize`, `vu_lalloc`, concat.
+- About 1 M were in generated drops. A list's drop looks the pool up again for every element:
+  `drop_L_S_Tok` made 165 k lookups in 757 calls.
+- The rest were repeated lookups inside user functions. The C compiler reuses a lookup only where one
+  dominates the other, and never hoists one out of a branch.
+
+Upper bounds: making every lookup cost one load took 2.6% off; turning off the several-thread pool
+bookkeeping (VU_SEVERAL) as well took off another 0.55%.
+
+**Change: x28 holds the thread's table (VU_FTL_X28).**
+- On macOS arm64 with clang, `vu build` compiles a program on several threads with `-ffixed-x28
+  -DVU_X28`. The C compiler then never uses register x28. On every thread that runs Vu code, x28
+  points at that thread's table of its thread-local variables' addresses (`vu_x28t`), so a lookup
+  is one load: `ldr [x28, #slot*8]`.
+- Every way in from outside sets x28 and puts the caller's value back on the way out (`VU_X28_FN`,
+  `VU_X28_VOID`). These are: `vu_start` (main), the runtime's thread functions (task workers, par
+  pool, parmap pool, signal and DNS threads, main's big-stack thread), the SIGSEGV handler, the
+  atexit flush, and the auto-memo thread-end and dump hooks. The body is a separate noinline
+  function, so none of its lookups is placed before x28 is set.
+- The task switch no longer saves or loads x28. A started task never moves to another thread, so
+  its thread's table stays the same.
+- When it's on:
+  - the C compiler is `cc` or a clang;
+  - not `--lib`, no linked C library, not `--profile`, not OpenMP;
+  - no exported functions; not the one-thread runtime;
+  - `uname -sm` is `Darwin arm64`.
+  - Extern C files are allowed when their text names none of pthread_create, thrd_create, OpenMP,
+    dispatch_, signal(, sigaction, atexit, at_quick_exit, pthread_key_create, pthread_once,
+    pthread_atfork, makecontext/swapcontext/setcontext, x28, or dlopen (`x28_glue_ok` in
+    c5_build.vu). The glue is compiled with the program's flags, so it leaves x28 alone too. This
+    admits vgolint and vtsc. vlint's QuickJS glue starts threads, and vjq's Oniguruma calls back
+    into Vu through dlopen'd code, so both stay on the old way.
+  - `VU_X28=0` turns it off.
+- In the runtime, `#if` checks `VU_X28`, `__APPLE__` and `__aarch64__` together. C built by hand,
+  Linux and Intel take the TPIDRRO_EL0 or `__thread` way as before.
+- Bug found while measuring: the first check for the one-thread runtime searched the whole C for
+  `#define VU_ONE_THREAD 1` and found it in a string inside the compiler's own C, so the compiler was
+  never built this way. It now searches only above `/* generated by vu */`.
+
+**Measured** (instructions retired, median of 5 alternated runs, outputs identical by md5; base is
+main plus rounds 14A/C/D/E):
+
+| program | base | 15B | change |
+|---|---|---|---|
+| vuc check (release) | 1.5263 G | 1.4876 G | -2.54% |
+| vuc check (build.sh build) | 1.8966 G | 1.8611 G | -1.87% |
+| vuc build of itself | 4.4961 G | 4.4289 G | -1.49% |
+| vtsc --jobs 1 | 3.8378 G | 3.7848 G | -1.38% |
+| vgolint -j1 (dbb0d775) | 9.4436 G | 9.3143 G | -1.37% |
+| vgolint -j10 | 10.7833 G | 10.5999 G | -1.70% |
+| binarytrees | 1.4952 G | 1.2831 G | -14.19% |
+| vlint, vlint type-aware (7d55428c), vjq | | | within ±0.4% (not X28; same code) |
+| nbody, fannkuch, nsieve, mandelbrot, spectralnorm, render | | | within ±0.2% |
+| examples/json | 1.6013 G | 1.6172 G | +0.99%: noise. One-thread, machine code identical (otool); direct runs of the two binaries vary ±0.5% each way |
+
+The release vuc check is now about 1.9% above the one-thread runtime, down from 3.9%. Wall time on all
+threads didn't regress: vgolint -j10 took 0.32 s before and 0.31 s after, and vlint on all threads
+0.14 s before and 0.13 s after (medians of 5).
+
+**Tried and dropped.**
+- *Passing the pool to runtime helpers.* `vu_salloc_sp`, `vu_spop16_sp`, and one lookup shared by a
+  string's grow, `vu_str_piece` and a list's grow. Also, before a list's elements are dropped, the
+  pools looked up once and pinned with an empty asm (`VU_POOLS_HERE`), so the conditional lookups
+  in the loop are dominated and reused.
+  - With X28 they gained nothing over X28 alone.
+  - On the old way (vlint, vjq) they cost more: vjq `.` +2.1%, vlint type-aware +1.3%. The extra
+    lookup is paid on paths that never needed it.
+  - All reverted.
+- *An unconditional lookup at the top of `drop_Str` and `vu_lfree_in`*: 1.1% worse.
+- *Plain statics for the pools while only one thread runs*: abandoned. `vuc check` really does run
+  par chunks on several threads.
+
+**Tests.**
+- Targeted 4400–4405:
+  - 64 tasks taken by whichever thread is idle;
+  - a task's stack overflow (the SIGSEGV handler on a task thread);
+  - `exit` with buffered output (the atexit flush);
+  - chains of boxes deep enough to defer drops, on several threads;
+  - lists of structs, lists and optional boxes dropped on main, in tasks and in par passes;
+  - slices and grows across every size class, on threads.
+- tests/ffi/50_x28_tasks_glue: extern C that makes Vu strings, called from tasks on every thread
+  and between par loops; the program is built with X28.
+- try.sh: every new test clean under ASan/UBSan/LSan, and the C has no warnings.
+- Every targeted test, built as a plain release build with the X28 compiler: 1280 passed. One
+  failed: 1531_ftl_task_panic_after_wait exits 0 about one run in 10. That is flaky on base too
+  (2 in 20 runs with the base compiler, 3 in 20 with the new one): the panicking task's channel
+  send can lose the race with main's end.
+- run_quick over par, task, spawn, memo, shared, pool, thread, free and more: 440 passed before the
+  helper experiments were reverted, and 370 passed (x28 par task spawn memo shared pool thread free)
+  on the final tree.
+- run_lib, where a --lib (never X28) is called from 1 and 8 C threads: 16 passed.
+- run_ffi on macOS with `detect_leaks=0` (macOS ASan has no LeakSanitizer): 54 passed. Three failed,
+  09_par, 37_header_par and 46_par_braces_in_strings: the par-loop C check doesn't fire on this Mac,
+  and the base compiler does the same.
+- run_mt (TSan, 3 rounds each): 113 passed. The one failure, 754_http_ssrf, doesn't build here
+  (no openssl headers for clang).
+- build.sh reaches its fixed point (303,251 lines of C).
+- tests/run_targeted.sh on the committed tree: 1822 passed, 0 failed.
+
+**Audit: callbacks from code not built with -ffixed-x28.** Inside libc, libSystem, OpenSSL or any
+library, x28 is an ordinary callee-saved register: it is restored on return, but while the library runs
+it may hold the library's own value, including when the library calls back into the program. Every
+place where a function goes to a library to be called later, in `compiler/rt/*.c`, `std/*_glue.c` and
+the code the compiler emits:
+
+| callback | called by | status |
+|---|---|---|
+| vu_worker, vu_sig_thread, vu_dns_thread, vu_k_worker, vu_par_worker, vu_main_thread | pthread_create | `VU_X28_FN`: sets x28 |
+| vu_start | main, from dyld | `VU_X28_FN` |
+| vu_segv (SIGSEGV/SIGBUS) | the kernel; ASan's and TSan's handlers | `VU_X28_VOID` |
+| vu_oflush_atexit, vu_at_dump | exit (atexit) | `VU_X28_VOID` |
+| vu_am_thread_end | pthread key destructor | `VU_X28_VOID` |
+| vu_sig_handler (os.signals) | the kernel | touches no thread state: write() to a pipe |
+| vu_par_start, vu_am_key_init, vu_tls_init | pthread_once | touch no thread state: getenv/sysconf, pthread_create of wrapped functions, pthread_key_create, OpenSSL setup |
+| vu_par_forked | pthread_atfork | one atomic store to a global |
+| vu_cmp_str (fs.list) | qsort | memcmp only |
+| vdir_ent_cmp (std/dir_glue.c) | qsort | strcmp only |
+| vu_bio_read/write/ctrl/create, vu_alpn_pick, vu_alpn_free | OpenSSL | send/recv, errno, free. TLS programs link -lssl, which turns X28 off anyway |
+| `__attribute__((constructor))` FTL slots and box pools | dyld, before main | store addresses into globals; no lookup |
+| vu_prof_cmp*, vu_prof_report, SIGPROF | qsort, atexit, the kernel | only with --profile, which turns X28 off |
+| `__lsan_default_suppressions` | LeakSanitizer | returns a constant string |
+
+- The generated code hands nothing to a library: sorts with a comparator or key are the runtime's own
+  merge sort, and Vu functions can't be passed to C.
+- zlib (std/zlib.vu) is Vu, with no allocator callbacks. sqlite and any `link`ed library turn X28 off.
+- No system or Homebrew OpenSSL header uses x28 in inline asm. The SDK names it only in comments and
+  thread-state structs. A clobber of a fixed register would be a compile error, not silent.
+- Objective-C and C++ can't reach the program: frameworks and libraries come only through `link`, which
+  turns X28 off, and extern files are compiled as C.
+
+One gap was found and fixed: **user glue's own callbacks.** Glue that passes a comparator to qsort
+(or a walker to nftw, a block to dispatch, and so on) gets it called by libc with libc's x28. If that
+callback makes a Vu string, it reads the pools through a wrong x28. `x28_glue_ok` now also refuses glue
+that names any of these:
+- sorts and searches: qsort, bsearch, heapsort, mergesort, radixsort, tsearch/tfind/tdelete/twalk;
+- walkers: scandir(, nftw, ftw(, fts_open, glob(;
+- threads and once-calls: tss_create, call_once, sigev, on_exit, pthread_cleanup_push;
+- constructors, destructors, blocks (`^(`, Block_), objc, @import, @interface, CFRunLoop;
+- generic callback names: callback, `_cb(`, set_verify, zalloc;
+- sqlite3 callback registrations.
+
+Two audited callbacks are let through by their exact text: dir_glue's qsort call, and lcache_glue's
+`vl_note_cb` (Linux-only dl_iterate_phdr walker, no Vu calls). vgolint, vtsc and vuc keep the mode;
+vlint and vjq stay off as before.
+
+New tests:
+- targeted 4406: fs.list (libc qsort with the runtime's comparator) and sorts by closure and by key,
+  in 8 tasks between par loops; built with X28.
+- tests/ffi/51_x28_glue_qsort: glue whose qsort comparator makes and drops Vu strings, called from
+  tasks; built without X28, and every result right.
+
+run_ffi (detect_leaks=0): 55 passed, the same 3 pre-existing macOS failures. build.sh fixed point:
+303,565 lines.
+
+**Risks.**
+- Extern C that calls back into Vu from a thread it made itself, or from a handler it registered,
+  would find x28 not set. `x28_glue_ok` is a text heuristic against that. Glue that does it
+  through a name not in the list (a library that starts threads inside) would break. Such a
+  program can set `VU_X28=0`.
+- Linux wasn't tested; X28 is never on there.

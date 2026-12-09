@@ -100,7 +100,7 @@ struct vu_am_reg { void *c; void (*drop)(void *); vu_am_reg *next; };
 VU_G pthread_key_t vu_am_key;
 VU_G pthread_once_t vu_am_once VU_GI(PTHREAD_ONCE_INIT);
 VU_G VU_TL vu_am_reg *vu_am_regs;
-static void vu_am_thread_end(void *p) {
+VU_X28_VOID(static, vu_am_thread_end, (void *p), (p)) {
     for (vu_am_reg *r = (vu_am_reg *)p, *nx; r; r = nx) {
         nx = r->next;
         if (r->c) r->drop(r->c);
@@ -190,7 +190,7 @@ static vu_at_stat *vu_at_all;
 static uint64_t vu_at_tick;   /* what reading the clock costs */
 static VU_TL uint64_t vu_at_over;   /* this thread's time spent instrumenting, so far */
 static VU_TL uint64_t vu_at_ncall;  /* this thread's instrumented calls, so far */
-static void vu_at_dump(void) {
+VU_X28_VOID(static, vu_at_dump, (void), ()) {
     const char *path = getenv("VU_MEMO_PROFILE");
     if (!path || !*path) path = "vu-memo.profile";
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
