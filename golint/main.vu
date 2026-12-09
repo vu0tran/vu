@@ -1508,7 +1508,23 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
   # (the build context, as golangci-lint's loader gets it from the go command: GOOS, GOARCH, cgo, the
   # tool tags (GOEXPERIMENT's, on by default or not, and the GOARCH level) and the release tags; the
   # environment's GOOS and friends override as they do for go)
-  let bc = (os.output(["go", "list", "-e", "-f", "{{{{context.GOOS}}}} {{{{context.GOARCH}}}} {{{{context.CgoEnabled}}}} {{{{join context.ToolTags \",\"}}}} {{{{join context.ReleaseTags \",\"}}}}", "runtime"]) else "").strip().split(" ")
+  # (GOROOT and GOMODCACHE, when the environment doesn't give them, asked of the go command while
+  # it lists the build context: two processes at once instead of one after the other)
+  var goroot = os.env("GOROOT")
+  var modcache = os.env("GOMODCACHE")
+  let gech: Chan[Str] = chan(1)
+  let ask_env = goroot.len == 0 or modcache.len == 0
+  if ask_env: spawn go_output(os, ["go", "env", "GOROOT", "GOMODCACHE"], gech)
+  let bcch: Chan[Str] = chan(1)
+  spawn go_output(os, ["go", "list", "-e", "-f", "{{{{context.GOOS}}}} {{{{context.GOARCH}}}} {{{{context.CgoEnabled}}}} {{{{join context.ToolTags \",\"}}}} {{{{join context.ReleaseTags \",\"}}}}", "runtime"], bcch)
+  # (the patterns' folders listed meanwhile; which of their files build needs the context)
+  var pre: [load.Dir] = []
+  if not fix:
+    var roots: [Str] = []
+    var recs: [Bool] = []
+    arg_roots(o, &roots, &recs)
+    pre = walk_roots(fs, roots, recs)
+  let bc = (bcch.recv() else "").strip().split(" ")
   if strict and bc.len < 5: fail "go list did not return a build context"
   if bc.len >= 5 and bc[0].len > 0:
     c.build_tags.push("@goos=" + bc[0])
@@ -1525,10 +1541,24 @@ fn main(fs: Fs, os: Os, ffi: Ffi) throws:
         if v > gmax: gmax = v
     if gmax > 0: c.build_tags.push("@gover={gmax}")
   let shc = share(c)
+  # as golangci-lint finds them: from the go command on PATH (setup-go, Homebrew, a GOPATH of its own)
+  if ask_env:
+    let ge = (gech.recv() else "").split("\n")
+    if goroot.len == 0 and ge.len >= 1: goroot = ge[0].strip()
+    if modcache.len == 0 and ge.len >= 2: modcache = ge[1].strip()
+  if goroot.len == 0: goroot = "/usr/local/go"
+  if modcache.len == 0:
+    var gp = os.env("GOPATH")
+    if gp.find(":") >= 0: gp = gp[0..gp.find(":")]
+    if gp.len == 0: gp = os.env("HOME") + "/go"
+    modcache = gp + "/pkg/mod"
   if fix:
     # A successful rewrite returns for a fresh compiler and lint pass.
-    run_lint(fs, os, ffi, o, shc.share(), package_args, strict, true)?
-  run_lint(fs, os, ffi, o, shc, package_args, strict, false)?
+    run_lint(fs, os, ffi, o, shc.share(), package_args, strict, true, goroot, modcache, [], false)?
+  run_lint(fs, os, ffi, o, shc, package_args, strict, false, goroot, modcache, pre, not fix)?
+
+fn go_output(os: Os, own cmd: [Str], own result: Chan[Str]):
+  result.send(os.output(cmd) else "")
 
 fn compile_packages(os: Os, own args: [Str], own result: Chan[Int]):
   let status = os.run(args) else 3
@@ -1538,15 +1568,8 @@ fn require_compiled(result: Chan[Int]) throws:
   let status = result.recv()?
   if status != 0: exit(status)
 
-fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package_args: [Str], strict: Bool, fix: Bool) throws:
-  let c = shc.value
-  # (VGOLINT_T=1: each phase's time on stderr, and each package that takes over 0.3 s)
-  let tm = os.env("VGOLINT_T") == "1"
-  let t0 = os.clock()
-  if tm: eprint("T run_lint at {os.time()}")
-  # packages
-  var roots: [Str] = []
-  var recs: [Bool] = []
+# The folders the patterns name (roots) and whether each takes the folders under it too.
+fn arg_roots(o: Opts, var roots: [Str], var recs: [Bool]):
   for a in o.args:
     var r = a + ""
     # (as go list reads a pattern: ./x is the package in x, ./x/... every package under it too)
@@ -1560,6 +1583,35 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   if roots.len == 0:
     roots.push(".")
     recs.push(true)
+
+# The patterns' folders, listed on 4 threads (in the patterns' order; a package named twice, or
+# under two patterns, once).
+fn walk_roots(fs: Fs, roots: [Str], recs: [Bool]) -> [load.Dir]:
+  var dirs: [load.Dir] = []
+  var walked: {Str: Bool} = {}
+  let nr = roots.len
+  var wparts: [[load.Dir]] = []
+  for _ in 0..4: wparts.push([])
+  par for q in 0..4: walk_chunk(fs, roots, recs, q, nr, &wparts[q])
+  for q in 0..4:
+    for di in 0..wparts[q].len:
+      if wparts[q][di].path in walked: continue
+      walked[wparts[q][di].path + ""] = true
+      var d = load.Dir("", [])
+      swap(&d, &wparts[q][di])
+      dirs.push(d)
+  return dirs
+
+fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package_args: [Str], strict: Bool, fix: Bool, goroot: Str, modcache: Str, own pre: [load.Dir], walked: Bool) throws:
+  let c = shc.value
+  # (VGOLINT_T=1: each phase's time on stderr, and each package that takes over 0.3 s)
+  let tm = os.env("VGOLINT_T") == "1"
+  let t0 = os.clock()
+  if tm: eprint("T run_lint at {os.time()}")
+  # packages
+  var roots: [Str] = []
+  var recs: [Bool] = []
+  arg_roots(o, &roots, &recs)
   for r in roots:
     if not fs.exists(r):
       print("0 issues.")
@@ -1622,21 +1674,11 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
     hash_feed(&h, gs)
     hash_feed(&h, doc.dump(c.d, c.d.root))
     hash_feed(&h, c.cwd + "\n" + c.base + "\n" + ",".join(c.enabled) + "\n" + ",".join(roots))
+  # (walked by main while the go command gave the build context; a fix run walks again: its
+  # rewrites came first)
   var dirs: [load.Dir] = []
-  var walked: {Str: Bool} = {}
-  # (the patterns' folders listed on 4 threads, as the files are read: then in the patterns' order)
-  let nr = roots.len
-  var wparts: [[load.Dir]] = []
-  for _ in 0..4: wparts.push([])
-  par for q in 0..4: walk_chunk(fs, roots, recs, q, nr, &wparts[q])
-  for q in 0..4:
-    # (a package named twice, or under two patterns, is linted once)
-    for di in 0..wparts[q].len:
-      if wparts[q][di].path in walked: continue
-      walked[wparts[q][di].path + ""] = true
-      var d = load.Dir("", [])
-      swap(&d, &wparts[q][di])
-      dirs.push(d)
+  swap(&dirs, &pre)
+  if not walked: dirs = walk_roots(fs, roots, recs)
   if tm: eprint("T walked: {os.clock() - t0}")
   # (with tests off, a folder of tests alone is still a package go list loads, with nothing to lint)
   var test_pkg = false
@@ -1652,19 +1694,6 @@ fn run_lint(fs: Fs, os: Os, ffi: Ffi, o: Opts, own shc: Shared[cfg.Cfg], package
   if use_cache and modpath != "":
     rmods.push(modpath + "")
     rdirs.push(".")
-  var goroot = os.env("GOROOT")
-  var modcache = os.env("GOMODCACHE")
-  # as golangci-lint finds them: from the go command on PATH (setup-go, Homebrew, a GOPATH of its own)
-  if goroot.len == 0 or modcache.len == 0:
-    let ge = (os.output(["go", "env", "GOROOT", "GOMODCACHE"]) else "").split("\n")
-    if goroot.len == 0 and ge.len >= 1: goroot = ge[0].strip()
-    if modcache.len == 0 and ge.len >= 2: modcache = ge[1].strip()
-  if goroot.len == 0: goroot = "/usr/local/go"
-  if modcache.len == 0:
-    var gp = os.env("GOPATH")
-    if gp.find(":") >= 0: gp = gp[0..gp.find(":")]
-    if gp.len == 0: gp = os.env("HOME") + "/go"
-    modcache = gp + "/pkg/mod"
   if use_cache:
     hash_feed(&h, goroot + "\n" + modcache)
     let gv = fs.read(goroot + "/VERSION") else ""

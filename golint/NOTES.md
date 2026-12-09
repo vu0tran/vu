@@ -12,7 +12,7 @@ this file says where things are. Keep it current when you move things.
 
 | file | what |
 |---|---|
-| `main.vu` | the CLI, `run`/`linters`/`config`/`cache` commands, workers, the per-package result cache (`spec_keys`: a package's key covers its sources and the lib hashes of its in-module imports; entries `p<key>` in the `vgolint3` format with a counts line) |
+| `main.vu` | the CLI (`go list`'s build context and `go env` asked as two tasks while main walks the folders: `go_output`, `walk_roots`), `run`/`linters`/`config`/`cache` commands, workers, the per-package result cache (`spec_keys`: a package's key covers its sources and the lib hashes of its in-module imports; entries `p<key>` in the `vgolint3` format with a counts line) |
 | `cfg.vu`, `doc.vu`, `rx.vu` | golangci-lint's config file (YAML/TOML/JSON into one tree), Go regexps |
 | `load.vu`, `pkg.vu` | finding packages as `go list ./...` does; a package's files and issues |
 | `scan.vu`, `parse.vu`, `ast.vu`, `resolve.vu` | the Go scanner, parser, flat tree, go/parser's object resolution |
