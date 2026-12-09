@@ -357,7 +357,8 @@ VU_G __thread char *vu_lib_msg;
 /* (site: the vu_rsite of the search, sum or pipeline whose chunks are about to run, set by vu_red_nch_s
    when it answers more than one chunk and taken by vu_par_run_try or vu_par_run_pipe) */
 typedef struct { uint32_t pp16, quits, skips, busy; bool rec; } vu_rsite;
-typedef struct { sigjmp_buf *ap_jmp; int64_t pipe_n, site_np; int inside, red_deep; bool red_failed; vu_rsite *site; } vu_pst;
+/* (det, det_hit, det_jmp, rt_caught: vu_rt_det and vu_rt_one, below) */
+typedef struct { sigjmp_buf *ap_jmp, *det_jmp; int64_t pipe_n, site_np; int inside, red_deep; bool red_failed, det, det_hit, rt_caught; vu_rsite *site; } vu_pst;
 VU_FTL(vu_pst, vu_ps)
 #define vu_ap_jmp (vu_ps_p()->ap_jmp)
 #define vu_par_inside (vu_ps_p()->inside)   /* this thread is running a par loop's chunk */
@@ -4228,7 +4229,13 @@ static inline void vu_thread_guard(void) {
 }
 /* a fork-join site's state and a queued call (vu_fj_begin) */
 typedef struct { uint64_t on, n; } vu_fj_site;
-typedef struct vu_fj_task { void (*fn)(void *); int depth, st, ix; uint64_t c[8]; } vu_fj_task;   /* c: the result, then the arguments */
+/* c: the result, then the arguments; st: 0 queued, 1 running (or taken back by its caller), 2 done,
+   3 failed (caught), 4 being run again (vu_fj_join, vu_fj_rerun), 5 abandoned (taken back after a
+   panic, never run); joined: -1 abandoned (vu_fj_abandon), its caller waits for it (1, or 2 inside a queued call of its own, jrec,
+   or one whose panic is caught otherwise, jrec NULL; 3 in vu_fj_rerun's run of a call still running
+   elsewhere), at frame jtop (VU_TRACE); parent: the queued call this one was queued in (NULL: on a
+   thread running no queued call) */
+typedef struct vu_fj_task { void (*fn)(void *); int depth, st, ix, joined; void *jtop; struct vu_fj_task *jrec, *parent; uint64_t c[8]; } vu_fj_task;
 /* ---- par loops on Vu's own pool of threads (a program built with OpenMP, VU_PAR_OMP=1, uses its
    runtime instead). A par loop hands the pool a function that runs a chunk of passes (lo to hi) and
    the chunk size, and becomes a job on a list (vu_par_q, under vu_par_mu). Its caller always takes
@@ -4676,8 +4683,10 @@ VU_ONCE void vu_par_run(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void
    for them cost about 40 us on a loaded M1 Max; the measured break-even was 100-200 us of work:
    CHANGELOG.md, "Parallel unordered loops"). */
 /* (cc: the chunk the caller is running, 0 for none; rr: who runs the failing chunk again, in order:
-   0 no one yet, 1 a worker is (vu_ap_rerun), 2 it passed there, 3 the caller) */
-typedef struct { vu_par_fn fn; void *ctx; uint64_t cnt, fail; uint8_t *st; int64_t parked; pthread_t caller; uint64_t cc; int rr; } vu_ap_job;
+   0 no one yet, 1 a worker is (vu_ap_rerun), 2 it passed there, 3 the caller; rt: the chunks are a
+   search's, sum's or pipeline's, each catching its own panic, vu_rt_one, whose job rt is) */
+typedef struct { vu_par_fn fn; void *ctx; int failed, det; uint64_t fc; } vu_rt_job;   /* (fc: the failing chunk, when the chunks ran one at a time) */
+typedef struct { vu_par_fn fn; void *ctx; uint64_t cnt, fail; uint8_t *st; int64_t parked; pthread_t caller; uint64_t cc; int rr; vu_rt_job *rt; } vu_ap_job;
 VU_G __thread vu_ap_job *vu_ap_cur;   /* a worker's chunk of a parallel unordered loop, for vu_ap_park */
 VU_G __thread uint64_t vu_ap_c;
 #ifndef VU_AP_WAKE
@@ -4742,6 +4751,75 @@ static void vu_ap_rerun(vu_ap_job *a) {
         vu_ap_nap();
     }
 }
+/* A search's or sum's chunks (vu_par_run_try) that failed: the loop as written runs again from its
+   start, on the caller's thread, once every thread has left the job. A thread still in a chunk the loop
+   in order never reaches (after the first failing one) may not leave it for hours, nor the caller, if
+   it is in one. So once one has been in such a chunk for VU_DET_GRACE ns after the failure, a thread
+   that can (the caller in its wait, or the worker that caught the failure while the caller is in a
+   later chunk) runs the chunks up to the failing one again, in order, as the loop as written would
+   (vu_rt_det): their panic or exit stops the program as in order. The chunks are pure; a sum's chunk
+   then starts from the sum so far (parred__s0, vu_red_s0), adding as the loop as written adds, so an
+   overflow comes where it would; its absolute sum can't panic (vu_red_aadd). What doesn't stop the
+   program there leaves the result to the loop as written, as before: a search's hit before the failing
+   chunk, an eprint (it jumps out here, so its line is written once, by the loop as written), or no
+   failure at all (a worker's stack, or a chunk's sum overflowing where the loop's doesn't). */
+#ifndef VU_DET_GRACE
+#define VU_DET_GRACE 10000000
+#endif
+static void vu_rt_det(vu_ap_job *a, uint64_t m) {
+    vu_rt_job *j = a->rt;
+    vu_pst *ps = vu_ps_p();
+    sigjmp_buf *volatile ap = ps->ap_jmp, *volatile odj = ps->det_jmp;
+    volatile int inside = ps->inside, deep = ps->red_deep;
+    vu_ap_job *volatile cur = vu_ap_cur;
+#if defined(VU_TRACE)
+    vu_frame *volatile top = vu_top;
+#endif
+    sigjmp_buf jb;
+    if (!sigsetjmp(jb, 0)) {
+        ps->ap_jmp = NULL;   /* (a panic or exit here is the program's) */
+        ps->det_jmp = &jb;   /* (an eprint jumps back) */
+        ps->det = true;
+        ps->det_hit = false;
+        ps->inside = 1;
+        ps->red_deep = deep + 1;
+        vu_ap_cur = NULL;
+        for (uint64_t c = 0; c <= m && !ps->det_hit; c++) j->fn(j->ctx, c, c + 1);
+    }
+    ps = vu_ps_p();
+#if defined(VU_TRACE)
+    vu_top = top;
+#endif
+    ps->ap_jmp = ap;
+    ps->det_jmp = odj;
+    ps->det = false;
+    ps->det_hit = false;
+    ps->inside = inside;
+    ps->red_deep = deep;
+    vu_ap_cur = cur;
+}
+/* (a worker that caught chunk c's failure: while the caller is in a later chunk, waits, then runs
+   vu_rt_det in its place) */
+static void vu_rt_watch(vu_ap_job *a) {
+    uint64_t t0 = vu_ap_now();
+    for (;;) {
+        if (__atomic_load_n(&a->rr, __ATOMIC_ACQUIRE)) return;
+        uint64_t m = __atomic_load_n(&a->fail, __ATOMIC_SEQ_CST);
+        /* (seq_cst, after the store of fail: as vu_ap_rerun) */
+        if (__atomic_load_n(&a->cc, __ATOMIC_SEQ_CST) <= m) return;
+        uint64_t m2;
+        /* (every chunk before the failing one finished: none still writes the chunks' sums vu_rt_det
+           writes; one that never finishes would stop the loop in order too) */
+        if (vu_ap_now() - t0 >= (uint64_t)VU_DET_GRACE && vu_ap_settled(a, &m2) && m2 == m) {
+            int z = 0;
+            if (!__atomic_compare_exchange_n(&a->rr, &z, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+            vu_rt_det(a, m);
+            __atomic_store_n(&a->rr, 2, __ATOMIC_RELEASE);
+            return;
+        }
+        vu_ap_nap();
+    }
+}
 VU_ONCE void vu_ap_one(void *p, uint64_t c, uint64_t hi);
 #ifndef VU_PART
 VU_ONCE void vu_ap_one(void *p, uint64_t c, uint64_t hi) {
@@ -4779,6 +4857,17 @@ VU_ONCE void vu_ap_one(void *p, uint64_t c, uint64_t hi) {
     a->fn(a->ctx, c, c + 1);
     vu_ap_jmp = NULL;
     vu_ap_cur = NULL;
+    if (a->rt && vu_ps_p()->rt_caught) {
+        /* (vu_rt_one caught the chunk's panic: noted as this job's failure, for vu_rt_det) */
+        vu_ps_p()->rt_caught = false;
+        vu_ap_failed(a, c);
+        if (mine) __atomic_store_n(&a->cc, 0, __ATOMIC_RELEASE);
+        pthread_mutex_lock(&vu_par_mu);
+        pthread_cond_broadcast(&vu_par_done);
+        pthread_mutex_unlock(&vu_par_mu);
+        if (!mine && a->rt->det) vu_rt_watch(a);
+        return;
+    }
     if (mine) __atomic_store_n(&a->cc, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&a->st[c], 1, __ATOMIC_RELEASE);
 }
@@ -4826,8 +4915,11 @@ VU_ONCE int vu_par_run_auto_t(vu_par_fn fn, void *ctx, uint64_t cnt, void *top, 
        when each catches its own, vu_rt_one, and the loop as written then runs on the caller's thread) */
     lib = vu_lib_on() && fn != vu_rt_one;
 #endif
+    /* (a try's chunks in order: one at a time, so a failing one is known, for vu_par_run_try's det) */
+    bool one = fn == vu_rt_one && ((vu_rt_job *)ctx)->det;
     if (n == 1 || cnt < 2 || vu_par_inside || lib || vu_par_crowded() || __atomic_load_n(&vu_par_broken, __ATOMIC_RELAXED)) {
-        fn(ctx, 0, cnt);
+        if (one) for (uint64_t c = 0; c < cnt && !__atomic_load_n(&((vu_rt_job *)ctx)->failed, __ATOMIC_ACQUIRE); c++) fn(ctx, c, c + 1);
+        else fn(ctx, 0, cnt);
         return 0;
     }
     uint64_t t0 = vu_ap_now();
@@ -4835,13 +4927,14 @@ VU_ONCE int vu_par_run_auto_t(vu_par_fn fn, void *ctx, uint64_t cnt, void *top, 
     uint64_t dt = vu_ap_now() - t0;
     *dtp = dt;
     if (dt * (cnt - 1) < (uint64_t)VU_AP_WAKE) {
-        fn(ctx, 1, cnt);
+        if (one) for (uint64_t c = 1; c < cnt && !__atomic_load_n(&((vu_rt_job *)ctx)->failed, __ATOMIC_ACQUIRE); c++) fn(ctx, c, c + 1);
+        else fn(ctx, 1, cnt);
         return 1;
     }
     uint8_t *st = (uint8_t *)calloc(cnt, 1);
     if (!st) { fn(ctx, 1, cnt); return 1; }
     st[0] = 1;
-    vu_ap_job a = {fn, ctx, cnt, UINT64_MAX, st, 0, pthread_self(), 0, 0};
+    vu_ap_job a = {fn, ctx, cnt, UINT64_MAX, st, 0, pthread_self(), 0, 0, fn == vu_rt_one ? (vu_rt_job *)ctx : NULL};
     vu_par_job pj;
     vu_par_job_init(&pj, vu_ap_one, &a, cnt - 1, 1, cnt - 1, top);
     vu_par_submit(&pj);
@@ -4850,7 +4943,38 @@ VU_ONCE int vu_par_run_auto_t(vu_par_fn fn, void *ctx, uint64_t cnt, void *top, 
     vu_par_unlink(&pj);
     while (pj.working > 0 && __atomic_load_n(&a.fail, __ATOMIC_ACQUIRE) == UINT64_MAX) vu_ap_wait();
     pthread_mutex_unlock(&vu_par_mu);
-    if (__atomic_load_n(&a.fail, __ATOMIC_ACQUIRE) != UINT64_MAX) {
+    if (a.rt && __atomic_load_n(&a.fail, __ATOMIC_ACQUIRE) != UINT64_MAX) {
+        /* A search's, sum's or pipeline's chunk failed (or a worker parked in one): the loop as written
+           runs (rt->failed) once every thread has left the job; if one stays in a chunk for
+           VU_DET_GRACE, the chunks up to the failing one run again here, in order (vu_rt_det) */
+        __atomic_store_n(&a.rt->failed, 1, __ATOMIC_RELEASE);
+        uint64_t t0 = vu_ap_now();
+        bool tried = !a.rt->det;
+        pthread_mutex_lock(&vu_par_mu);
+        while (pj.working > __atomic_load_n(&a.parked, __ATOMIC_SEQ_CST)) {
+            uint64_t m;
+            if (!tried && vu_ap_now() - t0 >= (uint64_t)VU_DET_GRACE && vu_ap_settled(&a, &m)) {
+                tried = true;
+                pthread_mutex_unlock(&vu_par_mu);
+                int z = 0;
+                if (__atomic_compare_exchange_n(&a.rr, &z, 3, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) vu_rt_det(&a, m);
+                pthread_mutex_lock(&vu_par_mu);
+                continue;
+            }
+            vu_ap_wait();
+        }
+        pthread_mutex_unlock(&vu_par_mu);
+        /* (every thread left before the grace: the chunks up to the failing one run again here all the
+           same, so the loop as written, which may make its calls on the pool (a pipeline), doesn't
+           start a later pass that never ends, which this job's chunks skipped) */
+        uint64_t m;
+        if (!tried && vu_ap_settled(&a, &m)) {
+            int z = 0;
+            if (__atomic_compare_exchange_n(&a.rr, &z, 3, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) vu_rt_det(&a, m);
+        }
+        if (__atomic_load_n(&a.parked, __ATOMIC_SEQ_CST)) __atomic_store_n(&vu_par_broken, 1, __ATOMIC_RELAXED);
+    }
+    else if (__atomic_load_n(&a.fail, __ATOMIC_ACQUIRE) != UINT64_MAX) {
         /* every chunk before the first failing one finishes (one of them may fail too) */
         uint64_t m;
         while (!vu_ap_settled(&a, &m)) vu_ap_nap();
@@ -4900,8 +5024,7 @@ VU_ONCE void vu_par_run_auto_ck(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t 
 /* ---- Int sums, counts, mins and maxes (parred_wrap in the compiler; SPEC.md, "Parallel loops by
    themselves"): the chunks run by vu_par_run_auto through vu_rt_one, which catches a chunk's panic
    itself and notes it (vu_red_failed, read by parred__ok), so nothing is run again here: the loop as
-   written does that, in order, from its start. */
-typedef struct { vu_par_fn fn; void *ctx; int failed; } vu_rt_job;
+   written does that, in order, from its start (but see vu_rt_det). (vu_rt_job: above) */
 /* (searches' and sums' chunks, and the loop as written that a search runs from its first hit: the
    searches and sums under them run as written, vu_red_nch) */
 static inline int vu_red_enter(void) { return vu_red_deep++; }
@@ -4924,7 +5047,9 @@ VU_ONCE void vu_rt_one(void *p, uint64_t c0, uint64_t c1) {
         vu_top = top;
 #endif
         __atomic_store_n(&vu_ap_lost, 1, __ATOMIC_RELAXED);
+        j->fc = c0;
         __atomic_store_n(&j->failed, 1, __ATOMIC_RELEASE);
+        vu_ps_p()->rt_caught = true;
         return;
     }
     vu_ap_jmp = &jb;
@@ -4961,12 +5086,18 @@ VU_ONCE void vu_par_run_try(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
     vu_rsite *s = ps->site;
     int64_t np = ps->site_np;
     ps->site = NULL;
-    vu_rt_job j = {fn, ctx, 0};
+    vu_rt_job j = {fn, ctx, 0, 1};   /* (det: vu_rt_det may run its chunks again, in order) */
     uint64_t dt = 0;
     if (s) __atomic_fetch_add(&s->busy, 1, __ATOMIC_RELAXED);
     int how = vu_par_run_auto_t(vu_rt_one, &j, cnt, top, &dt);
     if (s) __atomic_fetch_sub(&s->busy, 1, __ATOMIC_RELAXED);
-    if (__atomic_load_n(&j.failed, __ATOMIC_ACQUIRE)) vu_red_failed = true;
+    if (__atomic_load_n(&j.failed, __ATOMIC_ACQUIRE)) {
+        /* (in order, here: chunk fc failed. The chunks up to it run again as the loop as written would
+           (vu_rt_det): its panic is the loop's, and the loop as written, which may make its calls on
+           the pool (a pipeline), won't wait behind a later pass that never ends) */
+        if (how < 2) { vu_ap_job a = {0}; a.rt = &j; vu_rt_det(&a, j.fc); }
+        vu_red_failed = true;
+    }
     else if (s && how) vu_rsite_note(s, how == 2, dt, cnt, np);
 }
 #endif
@@ -4983,7 +5114,7 @@ VU_ONCE void vu_par_run_pipe(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
     vu_pst *ps = vu_ps_p();
     vu_rsite *s = ps->site;
     ps->site = NULL;
-    vu_rt_job j = {fn, ctx, 0};
+    vu_rt_job j = {fn, ctx, 0, 0};
     uint64_t np = ps->pipe_n > 0 ? (uint64_t)ps->pipe_n : cnt;
     if (s) __atomic_fetch_add(&s->busy, 1, __ATOMIC_RELAXED);
     uint64_t t0 = vu_ap_now();
@@ -5001,7 +5132,7 @@ VU_ONCE void vu_par_run_pipe(vu_par_fn fn, void *ctx, uint64_t cnt, void *top) {
     }
     if (s) vu_rsite_note(s, true, dt, cnt, (int64_t)np);
     vu_sh_job sh = {fn, ctx};
-    vu_rt_job j2 = {vu_sh_one, &sh, 0};
+    vu_rt_job j2 = {vu_sh_one, &sh, 0, 0};
     vu_par_run_auto(vu_rt_one, &j2, cnt - 1, top);
     if (__atomic_load_n(&j2.failed, __ATOMIC_ACQUIRE)) vu_red_failed = true;
 }
@@ -5012,7 +5143,7 @@ VU_ONCE void vu_par_run_try_ck(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t c
 VU_ONCE void vu_par_run_try_ck(vu_par_fn fn, void *ctx, uint64_t cnt, uint64_t ck, void *top) {
     if (ck < 1) ck = 1;
     vu_ck_job c = {fn, ctx, cnt, ck};
-    vu_rt_job j = {vu_ck_one, &c, 0};
+    vu_rt_job j = {vu_ck_one, &c, 0, 0};
     vu_par_run_auto(vu_rt_one, &j, cnt / ck + (cnt % ck != 0), top);
     if (__atomic_load_n(&j.failed, __ATOMIC_ACQUIRE)) vu_red_failed = true;
 }
@@ -5057,9 +5188,22 @@ static bool vu_red_fits(int64_t s, const int64_t *pa, int64_t n) {
     for (int64_t i = 0; i < n; i++) t += (uint64_t)pa[i];
     return t <= (unsigned __int128)INT64_MAX;
 }
+/* a sum's chunk c's start: 0, or in vu_rt_det (the chunks again, in order) the sum so far: the
+   loop's own s before chunk 0, the chunk before's sum after it */
+static inline int64_t vu_red_s0(int64_t s, const int64_t *ps, int64_t c) {
+    if (__builtin_expect(!vu_ps_p()->det, 1)) return 0;
+    return c ? ps[c - 1] : s;
+}
+/* a chunk's absolute sum plus |t|, never a panic: past INT64_MAX it stays at -1, which as a uint64_t
+   (vu_red_fits) can't fit */
+static inline int64_t vu_red_aadd(int64_t a, int64_t t) {
+    uint64_t u = t < 0 ? 0 - (uint64_t)t : (uint64_t)t, r = (uint64_t)a + u;
+    return (a < 0 || r > (uint64_t)INT64_MAX) ? -1 : (int64_t)r;
+}
 static inline bool vu_red_ok(void) { bool f = vu_red_failed; vu_red_failed = false; return !f; }
 /* a search's chunk c found its first pass (parfind_wrap): *best becomes the lowest chunk that has */
 static inline void vu_find_hit(int64_t *best, int64_t c) {
+    vu_ps_p()->det_hit = true;   /* (vu_rt_det stops at it) */
     int64_t cur = __atomic_load_n(best, __ATOMIC_RELAXED);
     while (c < cur && !__atomic_compare_exchange_n(best, &cur, c, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
 }
@@ -5138,14 +5282,21 @@ static void vu_fj_take(vu_fj_task *t) {
     __atomic_store_n(&t->st, 1, __ATOMIC_RELAXED);
     __atomic_sub_fetch(&vu_fj_avail, 1, __ATOMIC_RELAXED);
 }
-/* a queued call deeper than `above` (the shallowest: the most work), taken off the queue */
-static vu_fj_task *vu_fj_steal(int above) {
+/* whether o was queued under a (in a call a queued, or deeper) */
+static bool vu_fj_under(vu_fj_task *o, vu_fj_task *a) {
+    for (int h = 0; o && h < VU_FJ_CAP; h++) { o = o->parent; if (o == a) return true; }
+    return false;
+}
+/* a queued call deeper than `above` (the shallowest: the most work), taken off the queue; with `in`,
+   one queued under it only: a thread waiting for a call helps with that call's own, never with a call
+   after it in order, which may not end when that call fails (vu_fj_rerun) */
+static vu_fj_task *vu_fj_steal(int above, vu_fj_task *in) {
     vu_fj_task *t = NULL;
     if (__atomic_load_n(&vu_fj_avail, __ATOMIC_RELAXED) == 0) return NULL;
     pthread_mutex_lock(&vu_fj_mu);
     for (int i = 0; i < vu_fj_top; i++) {
         vu_fj_task *o = vu_fj_q[i];
-        if (o && o->depth > above && (!t || o->depth < t->depth)) t = o;
+        if (o && o->depth > above && (!t || o->depth < t->depth) && (!in || vu_fj_under(o, in))) t = o;
     }
     if (t) vu_fj_take(t);
     pthread_mutex_unlock(&vu_fj_mu);
@@ -5155,9 +5306,117 @@ static void vu_fj_exec(vu_fj_task *t);
 static void vu_fj_wait(vu_fj_task *t, int help) {
     int k = 0;
     while (__atomic_load_n(&t->st, __ATOMIC_ACQUIRE) < 2) {
-        vu_fj_task *o = help ? vu_fj_steal(t->depth) : NULL;
+        vu_fj_task *o = help ? vu_fj_steal(t->depth, t) : NULL;
         if (o) { vu_fj_exec(o); k = 0; }
         else vu_fj_pause(&k);
+    }
+}
+VU_G __thread vu_fj_task *vu_fj_cur;   /* the queued call this thread runs (vu_fj_exec), NULL for none */
+/* After a jump out of frames that queued calls (this thread's records above nm): those no thread took
+   are taken back (5: never run); one another thread runs keeps its record, and those under it, until
+   it ends (vu_fj_exec waits for them, after the failure is noted: they are later in order than the
+   failing pass, and may not end) */
+static void vu_fj_abandon(int nm) {
+    int keep = nm;
+    for (int i = vu_fj_nmine - 1; i >= nm; i--) {
+        vu_fj_task *o = &vu_fj_rec[i];
+        bool mine = false;
+        pthread_mutex_lock(&vu_fj_mu);
+        if (__atomic_load_n(&o->st, __ATOMIC_RELAXED) == 0) { vu_fj_take(o); mine = true; }
+        pthread_mutex_unlock(&vu_fj_mu);
+        if (mine) __atomic_store_n(&o->st, 5, __ATOMIC_RELAXED);
+        else {
+            /* (no one will wait for it: if it fails, vu_fj_rerun has nothing to do) */
+            __atomic_store_n(&o->joined, -1, __ATOMIC_SEQ_CST);
+            if (keep == nm && __atomic_load_n(&o->st, __ATOMIC_ACQUIRE) == 1) keep = i + 1;
+        }
+    }
+    vu_fj_nmine = keep;
+}
+VU_G __thread int vu_fj_det;           /* in vu_fj_rerun's run of a call still running elsewhere */
+/* A queued call whose first run failed (st 3) while its caller waits for it but isn't back to run it
+   again in order (vu_fj_join): the caller may be running a call it took while it waited, a deeper one
+   the failed call queued, which the calls in order never reach and which may not end. After
+   VU_DET_GRACE the thread that caught the failure looks for the call that is waited for on a thread
+   not in a queued call of its own (joined 1), through the queued calls the callers are in (jrec):
+   everything before that call in order has run. If it is the failed call itself, it runs it again in its
+   caller's place, uncaught, with its caller's frames above (VU_TRACE): its panic or exit stops the
+   program as in order; if it passes (an eprint jumped out the first time), its result is the caller's
+   (st 2). If it is an outer call, still running elsewhere (or one waited for in such a run, joined 3),
+   it runs that one again too, to stop the program as in order, but an eprint jumps back here and a
+   result is thrown away: what doesn't stop the program is left to the callers when they come back,
+   as before. (The chain read while the failed
+   call is still 3: then each caller on it is still waiting where it was.) */
+/* (vu_fj_rerun's run of x, with its arguments in c: an eprint jumps back) */
+static __attribute__((noinline)) void vu_fj_probe(vu_fj_task *x, uint64_t *c) {
+    vu_pst *ps = vu_ps_p();
+    int nm = vu_fj_nmine, od = vu_fj_det;
+    sigjmp_buf *odj = ps->det_jmp;
+    sigjmp_buf jb;
+    if (sigsetjmp(jb, 0)) vu_fj_abandon(nm);
+    else {
+        ps->det_jmp = &jb;
+        vu_fj_det = 1;
+#if defined(VU_TRACE)
+        vu_top = (vu_frame *)__atomic_load_n(&x->jtop, __ATOMIC_RELAXED);
+#endif
+        x->fn(c);   /* (the result here is thrown away) */
+    }
+    vu_ps_p()->det_jmp = odj;
+    vu_fj_det = od;
+}
+static void vu_fj_rerun(vu_fj_task *t) {
+    uint64_t t0 = 0;
+    int k = 0;
+    for (;;) {
+        if (__atomic_load_n(&t->st, __ATOMIC_ACQUIRE) != 3) return;
+        vu_fj_task *x = t;
+        int hops = 0, j = 0;
+        while (x && (j = __atomic_load_n(&x->joined, __ATOMIC_ACQUIRE)) == 2 && hops++ < VU_FJ_CAP) x = __atomic_load_n(&x->jrec, __ATOMIC_RELAXED);
+        if (j == -1) return;   /* (abandoned: vu_fj_abandon) */
+        if (j != 1 && j != 3) x = NULL;   /* (not waited for yet, or in a call whose panic is caught otherwise) */
+        bool probe = x && (x != t || j == 3);
+        if (x && !t0) t0 = vu_ap_now();
+        if (x && vu_ap_now() - t0 >= (uint64_t)VU_DET_GRACE) {
+            /* (a call to run again whose caller waits uncaught: everything before it in order has run,
+               whichever call the chain led to. Each caller on it stays where it is while it is stuck
+               and the failed call is 3; a chain read as one moved is read again) */
+            uint64_t c[8] = {0};
+            if (probe) {
+                int want = x == t ? 3 : 1;   /* (still failed, or still running) */
+                if (__atomic_load_n(&x->st, __ATOMIC_ACQUIRE) != want) { vu_fj_pause(&k); continue; }
+                for (int i = 1; i < 8; i++) c[i] = __atomic_load_n(&x->c[i], __ATOMIC_RELAXED);   /* (its arguments: the result slot is its runner's) */
+                if (__atomic_load_n(&x->st, __ATOMIC_ACQUIRE) != want || __atomic_load_n(&x->joined, __ATOMIC_ACQUIRE) != j) { vu_fj_pause(&k); continue; }
+            }
+            if (!probe) {
+                int three = 3;
+                if (!__atomic_compare_exchange_n(&t->st, &three, 4, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+            } else if (__atomic_load_n(&t->st, __ATOMIC_ACQUIRE) != 3) return;
+            sigjmp_buf *prev = vu_ap_jmp;
+            int d = vu_fj_depth;
+            vu_fj_task *cur = vu_fj_cur;
+#if defined(VU_TRACE)
+            vu_frame *top = vu_top;
+#endif
+            vu_ap_jmp = NULL;
+            vu_fj_depth = x->depth;
+            vu_fj_cur = NULL;
+            if (!probe) {
+#if defined(VU_TRACE)
+                vu_top = (vu_frame *)__atomic_load_n(&t->jtop, __ATOMIC_RELAXED);
+#endif
+                t->fn(t->c);   /* (its panic stops the program here) */
+            } else vu_fj_probe(x, c);
+#if defined(VU_TRACE)
+            vu_top = top;
+#endif
+            vu_fj_cur = cur;
+            vu_fj_depth = d;
+            vu_ap_jmp = prev;
+            if (!probe) __atomic_store_n(&t->st, 2, __ATOMIC_RELEASE);
+            return;
+        }
+        vu_fj_pause(&k);
     }
 }
 /* a queued call run by another thread than its caller's: a panic is caught and noted */
@@ -5168,28 +5427,32 @@ static void vu_fj_exec(vu_fj_task *t) {
 #if defined(VU_TRACE)
     vu_frame *top = vu_top;
 #endif
+    vu_fj_task *cur = vu_fj_cur;
     if (sigsetjmp(jb, 0)) {
         vu_ap_jmp = prev;
+        vu_fj_cur = cur;
 #if defined(VU_TRACE)
         vu_top = top;
 #endif
-        /* (calls the abandoned frames queued: taken back, or waited for) */
-        while (vu_fj_nmine > nm) {
-            vu_fj_task *o = &vu_fj_rec[--vu_fj_nmine];
-            bool mine = false;
-            pthread_mutex_lock(&vu_fj_mu);
-            if (__atomic_load_n(&o->st, __ATOMIC_RELAXED) == 0) { vu_fj_take(o); mine = true; }
-            pthread_mutex_unlock(&vu_fj_mu);
-            if (!mine) vu_fj_wait(o, 0);
-        }
+        /* (the calls the abandoned frames queued: vu_fj_abandon; waited for only after the failure
+           is noted and dealt with, CHANGELOG, Round 21A) */
+        vu_fj_abandon(nm);
         vu_fj_depth = d;
         __atomic_store_n(&vu_ap_lost, 1, __ATOMIC_RELAXED);
-        __atomic_store_n(&t->st, 3, __ATOMIC_RELEASE);
+        __atomic_store_n(&t->st, 3, __ATOMIC_SEQ_CST);
+        vu_fj_rerun(t);
+        for (int i = vu_fj_nmine - 1; i >= nm; i--) {
+            int k = 0;
+            while (__atomic_load_n(&vu_fj_rec[i].st, __ATOMIC_ACQUIRE) == 1) vu_fj_pause(&k);
+        }
+        vu_fj_nmine = nm;
         return;
     }
     vu_ap_jmp = &jb;
     vu_fj_depth = t->depth;
+    vu_fj_cur = t;
     t->fn(t->c);
+    vu_fj_cur = cur;
     vu_ap_jmp = prev;
     vu_fj_depth = d;
     __atomic_store_n(&t->st, 2, __ATOMIC_RELEASE);
@@ -5199,7 +5462,7 @@ static void vu_fj_worker(void *ctx, uint64_t lo, uint64_t hi) {
     vu_fj_in = 1;
     int k = 0;
     while (!__atomic_load_n(&vu_fj_done, __ATOMIC_ACQUIRE)) {
-        vu_fj_task *t = vu_fj_steal(0);
+        vu_fj_task *t = vu_fj_steal(0, NULL);
         if (t) { vu_fj_exec(t); k = 0; }
         else vu_fj_pause(&k);
     }
@@ -5207,6 +5470,8 @@ static void vu_fj_worker(void *ctx, uint64_t lo, uint64_t hi) {
 }
 static int vu_fj_push(vu_fj_task *t, void (*fn)(void *)) {
     t->fn = fn; t->depth = vu_fj_depth + 1;
+    t->parent = vu_fj_cur;
+    __atomic_store_n(&t->joined, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&t->st, 0, __ATOMIC_RELAXED);
     pthread_mutex_lock(&vu_fj_mu);
     int i = 0;
@@ -5296,8 +5561,15 @@ VU_ONCE __attribute__((noinline)) void vu_fj_join(vu_fj_task *t, int m, vu_fj_si
         __atomic_store_n(&t->st, 2, __ATOMIC_RELAXED);
         t->fn(t->c);
     } else {
+#if defined(VU_TRACE)
+        __atomic_store_n(&t->jtop, (void *)vu_top, __ATOMIC_RELAXED);
+#endif
+        __atomic_store_n(&t->jrec, vu_fj_cur, __ATOMIC_RELAXED);
+        __atomic_store_n(&t->joined, vu_fj_det ? 3 : vu_ap_jmp ? 2 : 1, __ATOMIC_SEQ_CST);
         vu_fj_wait(t, 1);
-        if (__atomic_load_n(&t->st, __ATOMIC_ACQUIRE) == 3) t->fn(t->c);   /* its panic, in order */
+        int three = 3;
+        if (__atomic_compare_exchange_n(&t->st, &three, 4, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) t->fn(t->c);   /* its panic, in order */
+        else { int k = 0; while (__atomic_load_n(&t->st, __ATOMIC_ACQUIRE) == 4) vu_fj_pause(&k); }   /* (vu_fj_rerun) */
     }
     vu_fj_depth--;
     vu_fj_nmine--;
@@ -5940,6 +6212,10 @@ static vu_str vu_str_from_c(const char *p) {
 __attribute__((noreturn)) static void vu_exit(int64_t code) { vu_ap_effect(); vu_report_lock(); vu_oflush(); vu_lost_end((int)code); exit((int)(code & 255)); }
 /* (stderr has no buffer: a line of up to 1 KB goes out with its newline in one write, not two) */
 static void vu_eprint(const uint8_t *p, int64_t n) {
+#if defined(VU_PAR) && !defined(_OPENMP)
+    /* (in vu_rt_det: the loop as written writes it) */
+    if (vu_ps_p()->det_jmp) { vu_ap_lose(); siglongjmp(*vu_ps_p()->det_jmp, 1); }
+#endif
     vu_ap_effect();
     vu_oflush();
     flockfile(stderr);

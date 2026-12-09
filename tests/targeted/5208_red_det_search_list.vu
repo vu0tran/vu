@@ -1,0 +1,23 @@
+# attack: a search over a list that returns from its function, whose condition panics at element 70000 after running a while, while another thread takes the chunk of element 180000, which runs for hours: the chunks up to the failing one run again in order, and the program stops with element 70000's panic
+# expect: panic element 70000 failed
+fn term(v: Int) -> Int:
+  if v == 70000:
+    var y = 1
+    for k in 0..100000000: y = (y * 3 + 1) % 1000003
+    if y >= 0: panic("element {v} failed")
+  var x = v % 1000
+  var steps = 12
+  if v == 180000: steps = 1000000000000
+  for k in 0..steps:
+    x = (x * 3 + 1) % 1000003
+  return x
+
+fn first_negative(xs: [Int]) -> Int:
+  for x in xs:
+    if term(x) < 0: return x
+  return -1
+
+fn main():
+  var xs: [Int] = []
+  for i in 0..250000: xs.push(i)
+  print("not reached {first_negative(xs)}")
