@@ -2495,9 +2495,10 @@ fn str_last_use_f(g: G, v: Int, fld: Bool) -> Bool:
   let r = g.rest[g.rest.len - 1]
   if not (name in r.want or name.startswith("$")) or r.last.get(name, -1) > r.idx: return false
   if r.cur.get(name, 0) > 1 and not (fld and name in r.fpok): return false
-  # (a field left empty has no moved state for a loop to check: not in a while's condition, which runs
-  # again, nor any statement that may)
-  if fld and not r.br: return false
+  # (not in a while's condition, which runs again, nor any statement that may: a field left empty has
+  # no moved state for a loop to check, and a moved local would be refused there, though a Str used
+  # again is copied)
+  if not r.br: return false
   return g.scopes[g.scopes.len - 1].vars.get(name, -1) == v or outer_last(g, name, v)
 
 # Whether Str local v, declared in a block around the current one, is never used again from here:

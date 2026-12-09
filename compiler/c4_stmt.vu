@@ -1741,6 +1741,8 @@ fn last_use(var g: G, e: Node) -> Int:
   let si = g.scopes.len - 1
   let ri = g.rest.len - 1
   if not (e.name in g.rest[ri].want or e.name.startswith("$")) or g.rest[ri].last.get(e.name, -1) > g.rest[ri].idx: return -1
+  # (a statement that runs once: a while's condition runs again, where a Str used again is copied)
+  if not g.rest[ri].br: return -1
   if g.scopes[si].vars.get(e.name, -1) != v and not outer_last(g, e.name, v): return -1
   return v
 
