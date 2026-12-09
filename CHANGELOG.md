@@ -14854,3 +14854,66 @@ Attack rounds:
   loop as written runs again only after every thread has left the job (sumslow in the scratchpad:
   5 runs of 5 with 2 and 4 threads). In order it stops at the panic. The fix needs those reruns not to
   wait for later chunks; left for a round of its own.
+
+## Round 21E: where release binaries' machine code went, and parallel maps compiled twice, not four times (branch vu-r21e)
+
+Release binaries' `__text` roughly doubled between 197466e9 (Dec 4) and 926bc476 (Dec 8). Bisected by
+building vknip from knip's sources as of 197466e9 with each merge's compiler (its `vuc_seed.c`, its std):
+
+| compiler at | vknip `__text` | what came in |
+|---|---|---|
+| 197466e9 | 5.45 MB | |
+| 052ed9e7 (#16) / 94214614 (#17) / dd721514 (#18) | 6.10 / 6.10 / 6.23 MB | |
+| ea7dfc66 (#19, vu-faster) | 8.43 MB | parallel maps through any list or range, with continue |
+| e9d8d55c .. 6f1a82fe (#23-#25) | 8.69-8.70 MB | |
+| c73df659 (#26, vu-faster8) | 10.93 MB | split builds inline across parts (small functions copied into callers' parts), map lookups inlined |
+| 244f2a0a (#27) / 1b93b89b (#28) | 12.81 / 12.64 MB | tiny split copies always inlined |
+| f5e10110 (#29) | 12.06 MB | |
+| 2dd5dd23 (#32) / 926bc476 | 10.39 / 10.30 MB | runtime's cold functions once, in part 0 |
+
+At 6d208bb9 (current knip sources: 10.50 MB), per symbol (`nm -n` gaps): 2.11 MB in `fn_vu_cold_*`
+and 1.57 MB in `fn_vu_par_*`, nearly all from parallel maps. Attributed with switches (vknip / vgolint /
+vtsc `__text`, MB; instructions against the base, 3 runs each, outputs identical):
+
+| build | vknip | vgolint | vtsc | instructions |
+|---|---|---|---|---|
+| base | 10.50 | 6.68 | 8.06 | |
+| `VU_SPLIT=off` (one C file) | 7.96 | 5.22 | 5.70 | vgolint +2.66%, vtsc +1.20%, vknip +0.16% |
+| `VU_SPLIT_COPY_LINES=0` (no copies across parts) | 7.46 | 5.71 | 6.24 | vgolint +6.51%, vtsc +2.98%, vknip +0.59% |
+| `VU_SPLIT_COPY_LINES=40` | 8.46 | 6.21 | 7.10 | vgolint +2.81%, vtsc +0.49% |
+| `VU_SPLIT_AI_LINES=0` (no always-inlined copies) | 8.39 | 6.23 | 7.33 | vgolint +2.37%, vtsc +0.53%, vknip +0.90% |
+| copies `static`, not `static inline` (a test switch, dropped) | 10.49 | 6.68 | 8.06 | (no size change: not run) |
+| `VU_PARMAP=off` | 6.52 | 5.25 | 7.26 | vknip -0.70%, vgolint -0.06%, vtsc +0.10% (one thread: the maps' value is wall time on several) |
+| `VU_PARMAP_OFF=pm` (parallel maps only) | 7.03 | 5.59 | | |
+| `VU_PARMAP_OFF=pp` / `pf` / `pr` / `pe` | 10.17 / 10.51 / 10.49 / 10.49 | 6.26 / 6.58 / 6.69 / 6.68 | | |
+
+The split builds' copies pay for their size (2.4-6.5% of vgolint's instructions), so they stay. The parallel maps
+were a third of vknip: each site compiled its body four times: as written (a loop of one chunk),
+chunk 0 in place and timed, the rest in order when the pool wasn't worth it (both in the `fn_vu_cold`
+function), and the chunks' function. Now the cold part hands every chunk, chunk 0 too, to the chunks'
+function through `vu_par_run_auto`, which already runs chunk 0 in place, timed, and the rest on the pool
+or in order; each chunk pushes onto a list of its own and the lists are moved onto the outputs in
+order (`parpipe__join`). The body is compiled twice. A loop of more than 4096 passes kept on one thread
+now moves its outputs once more (pm_work already requires each pass to call something, loop or build a
+string, so that's small beside the passes), and holds them twice at the join, as the pool's path always did.
+
+- `__text` (bench builds, release): vknip 10.50 → 8.79 MB (-16.2%), vgolint 6.68 → 6.24 (-6.7%), vtsc
+  8.06 → 7.75 (-3.9%), vlint 15.54 → 14.69 (-5.4%), vuc (bench's vuc_frozen, maps on) 8.17 → 7.49
+  (-8.3%), vjq 1.06 → 1.01. The installed compiler is built with `VU_PARMAP=off`: unchanged.
+- Cold release build, CPU seconds (empty cache, a loaded machine): vknip 150.0 → 128.0, vgolint 105.1 →
+  99.1, vtsc 134.1 → 129.6.
+- Instructions (bench/run.py, 3 runs, every md5 the same): vuc_check +0.12%, vucb +0.28% (7 runs),
+  vtsc +0.01%, vknip +0.11%, vlint1 -0.05%, vgolint +0.17%, vjq +0.64% (7 runs), vjq_dot -0.40%, bt
+  -0.39%, json -0.20% (7 runs), nbody, fannkuch, nsieve, mandel, spectral, render within 0.13%. vjq's
+  +0.64% is where split parts' boundaries fall (the smaller cold functions move them: `run__obj_room`
+  stays a call in `run__set_key`); built as one C file (`VU_SPLIT=off`) the two compilers' vjq differ
+  by -0.12%.
+- `VU_PARMAP_OFF=pm,pe,pr,pf,pp,al` (new, for measuring): those kinds of parallel loop run as written
+  (`al`: every kind but maps, through alone_why).
+- Tests: 5280 (chunk edges 4096/4097/8192/8193/12289, outputs already holding items, two outputs, structs
+  with Str fields, an inner map), 5281 (passes 4095 and 4096, the last of chunk 0 and the first of chunk 1,
+  both fail: 4095's message), 5282 (a map run onto one list again and again with 1, 2 and 3 chunks).
+  Each through try.sh (sanitizers clean, C audit clean) and TSan (no reports); run_quick on parmap,
+  compr, autopar, par_, spare_, 1904, 528: 163 passed. One round of attacks; it found nothing.
+- Not done: pipelines (`pp`, 0.33 MB of vknip) compile their loop three times; the split copies'
+  limits could be tuned per program, but each cut measured cost vgolint 2.4% or more.

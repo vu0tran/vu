@@ -1,0 +1,46 @@
+# attack: parallel maps whose chunk 0 now runs through the chunks' function (Round 21E): pass counts at the chunk edges (4096, 4097, 8192, 8193, 12289), outputs that already hold items (appended after them, in order), two outputs from one loop (a map and a filter), a list of structs with Str fields, and an inner map inside the body; each against the Python model
+# expect: output 4096 4097 8192 8193 12289 | 12292 1 2 3 v12288 | 9000 1286 4500 8991 | 5000 r4999 25018890 | 3000 4950
+type Row:
+  name: Str
+  n: Int
+
+fn lab(i: Int) -> Str:
+  return "v{i}"
+
+fn count(k: Int) -> Int:
+  var out: [Str] = []
+  for i in 0..k: out.push(lab(i))
+  return out.len
+
+fn main():
+  var res: [Str] = []
+  res.push("{count(4096)} {count(4097)} {count(8192)} {count(8193)} {count(12289)}")
+  var pre: [Str] = ["1", "2", "3"]
+  for i in 0..12289: pre.push(lab(i))
+  res.push("{pre.len} {pre[0]} {pre[1]} {pre[2]} {pre[12291]}")
+  var sq: [Int] = []
+  var odd: [Int] = []
+  for i in 0..9000:
+    let s = lab(i)
+    sq.push(s.len + i)
+    if i % 7 == 3: odd.push(i)
+  res.push("{sq.len} {odd.len} {sq[4495]} {odd[1284]}")
+  var rows: [Row] = []
+  for i in 0..5000: rows.push(Row(name: "r{i}", n: i * 2))
+  var names: [Str] = []
+  var tot: [Int] = []
+  for r in rows:
+    names.push(r.name + "")
+    tot.push(r.n + int(r.name.len))
+  var t = 0
+  for x in tot: t += x
+  res.push("{names.len} {names[4999]} {t}")
+  var outer: [Int] = []
+  for i in 0..3000:
+    var inner: [Str] = []
+    for j in 0..(i % 100): inner.push(lab(j))
+    outer.push(inner.len)
+  var o = 0
+  for x in outer: o += x
+  res.push("{outer.len} {o / 30}")
+  print(" | ".join(res))

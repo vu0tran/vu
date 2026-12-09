@@ -1712,11 +1712,11 @@ loop, or build a string (an interpolation, or `+` with a literal). A pass of a f
 (`out.push(x * 3 + 1)`) is bound by memory, so threads don't pay, and a program whose loops are all
 like that keeps its Vu code on one thread (where the runtime's per-thread state can be plain statics,
 faster on macOS). The passes are cut into chunks of 4096, as an unordered loop's:
-a loop of at most 4096 passes runs as written. Otherwise chunk 0 runs in place, timed, onto the
-outputs; if at least two are left and they would take more than 0.2 ms at its rate (and the program has more than one
+a loop of at most 4096 passes runs as written. Otherwise each chunk pushes onto lists of its own,
+which are then moved onto the outputs in chunk order: chunk 0 runs first, on the loop's thread,
+timed; if the others would take more than 0.2 ms at its rate (and the program has more than one
 thread, isn't in a `par` loop's chunk, an exported function or an OpenMP build), they run on the
-pool, each onto lists of its own, which are then moved onto the outputs in chunk order; else they
-run in order onto the outputs. Either way each output gets the same elements in the same order. A
+pool, else in order on the loop's thread. Either way each output gets the same elements in the same order. A
 panic stops the program with the first failing pass's message, as an unordered loop's chunks do,
 and the same limits apply (a stack overflow of the loop's own thread while the pool runs, what a
 failed chunk allocated). `vu check --checks` says which loops run on threads and, for a loop that

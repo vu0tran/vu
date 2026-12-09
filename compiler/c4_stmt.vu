@@ -1403,6 +1403,7 @@ fn s_parpipe(var g: G, n: Node) -> Bool:
   return div
 
 fn pp_why(var g: G, n: Node) -> Str:
+  if g.pm_offk.find("pp", 0) >= 0: return "VU_PARMAP_OFF"
   if n.kids.len < 3 or n.ret == "": return "?"
   if g.par_on: return "inside a par loop"
   if g.par_omp: return "par loops are OpenMP's here"
@@ -1490,6 +1491,7 @@ fn fn_calls(e: Node, f: Str) -> Bool:
   return false
 
 fn pf_why(var g: G, n: Node) -> Str:
+  if g.pm_offk.find("pf", 0) >= 0: return "VU_PARMAP_OFF"
   if n.v != "": return n.v + ""
   if n.kids.len < 3: return "?"
   if g.par_on: return "inside a par loop"
@@ -1519,6 +1521,7 @@ fn pm_loop_of(lp: Node) -> Node:
   return copy_node(lp)
 
 fn pr_why(var g: G, n: Node) -> Str:
+  if g.pm_offk.find("pr", 0) >= 0: return "VU_PARMAP_OFF"
   if n.v != "": return n.v + ""
   if n.kids.len < 3: return "?"
   if g.par_on: return "inside a par loop"
@@ -1547,6 +1550,7 @@ fn pr_why(var g: G, n: Node) -> Str:
 # (tile_loop), searches through an index (lix_loop), calls of tree or list searches interleaved
 # (chase_loop), lookups in big Int-key maps fetched ahead (each_prefetch); "" if none
 fn alone_why(var g: G, lp: Node) -> Str:
+  if g.pm_offk.find("al", 0) >= 0: return "VU_PARMAP_OFF"
   var names: [Str] = []
   nl_names(lp, &names)
   for nm in names:
@@ -1572,6 +1576,7 @@ fn alone_why(var g: G, lp: Node) -> Str:
   return ""
 
 fn pe_why(var g: G, n: Node) -> Str:
+  if g.pm_offk.find("pe", 0) >= 0: return "VU_PARMAP_OFF"
   if n.v != "": return n.v + ""
   if n.kids.len < 3: return "?"
   if g.par_on: return "inside a par loop"
@@ -1649,6 +1654,7 @@ fn pm_note(var g: G, line: Int, note: Str):
   g.pm_notes[line] = note + ""
 
 fn pm_why(var g: G, n: Node) -> Str:
+  if g.pm_offk.find("pm", 0) >= 0: return "VU_PARMAP_OFF"
   if n.v != "": return n.v + ""
   if n.kids.len < 3: return "?"
   if g.par_on: return "inside a par loop"
