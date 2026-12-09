@@ -14217,3 +14217,9 @@ read as inclusive and self counts per function.
   A first build without loop copies would keep `ety`, but `pm_pick` depends on `vdepth` and
   `tile_would` (`pm_why`), so the first build's decisions would have to stay the same. If the
   rewrite came back empty, the program would need a full build again. That is left for another round.
+
+The gate for rounds 17–18 found that 17B's `vu_atexit` table (`vu_atx_fn`, `vu_atx_n`) was static in the
+runtime header. A split build includes that header in every part, and so does a glue header, so each part
+would have kept its own table of 8 exit functions. Part 0 now defines the table and the other parts declare
+it `extern`, as `vu_oom` already was. run_split: 22 passed, 0 failed (it was 21/1); ffi: every failure is
+macOS ASan's "detect_leaks is not supported", as before.

@@ -84,12 +84,19 @@ __attribute__((unused)) static int vu_thread_create(pthread_t *t, const pthread_
     return rc;
 }
 #endif
-static void (*vu_atx_fn[8])(void);
-static int vu_atx_n;
+/* (one table for the whole program: a glue header is in every part of a split build, so its parts share
+   the table part 0 defines) */
+#ifdef VU_PART
+extern void (*vu_atx_fn[8])(void);
+extern int vu_atx_n;
+#else
+__attribute__((visibility("hidden"))) void (*vu_atx_fn[8])(void);
+__attribute__((visibility("hidden"))) int vu_atx_n;
+#endif
 #define VU_ATX(k) VU_X28_VOID(static, vu_atx##k, (void), ()) { vu_atx_fn[k](); }
 VU_ATX(0) VU_ATX(1) VU_ATX(2) VU_ATX(3) VU_ATX(4) VU_ATX(5) VU_ATX(6) VU_ATX(7)
 __attribute__((unused)) static int vu_atexit(void (*fn)(void)) {
-    static void (*const tr[8])(void) = {vu_atx0, vu_atx1, vu_atx2, vu_atx3, vu_atx4, vu_atx5, vu_atx6, vu_atx7};
+    void (*const tr[8])(void) = {vu_atx0, vu_atx1, vu_atx2, vu_atx3, vu_atx4, vu_atx5, vu_atx6, vu_atx7};
     int k = __atomic_fetch_add(&vu_atx_n, 1, __ATOMIC_RELAXED);
     if (k >= 8) return -1;
     vu_atx_fn[k] = fn;
