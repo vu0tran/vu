@@ -14483,7 +14483,7 @@ were mapped back with `nm`):
   the first instruction, the load of the map's `nidx`: a cache miss on the map's header, not
   instructions. The probe itself is about 35 instructions (hash, one control-byte group, the key).
 - List growth (`vu_grow_*`, `vu_reserve_*`, with `vu_lgrow` inline): about 4%, plus realloc's memmove
-  for big buffers (about 1.3%, AST columns and `ast.append`, as round 9 found).
+  for big buffers (about 1.3%, AST columns and `ast.append`, as an earlier profile found).
 - String copies (`vu_str_dup_g`): about 1.2%, spread over 30 call sites, none above 0.25%.
 - Int sets made dense as they grow (`vu_mset_M3_IntBool` with `vu_mdgrow`'s realloc): about 1.7%,
   mostly vgolint's `seen` sets of block numbers in `ssa.func_body` and `ssa.lift`.
@@ -14496,4 +14496,4 @@ function, which copies the cached name out, where `==` on the same call already 
 (+0.06%, 5 alternated runs, noise), the same output. Not worth the compiler change.
 
 Nothing here is a single construct that pays: the two biggest runtime costs are a cache miss and list
-growth that rounds 9 and 13 already made inline and allocation-light.
+growth that earlier rounds already made inline and allocation-light (`vu_lgrow`).
