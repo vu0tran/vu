@@ -37,6 +37,13 @@ type Parser:
   named: Int = 0
   named_fns: [Int] = []
   self_free: [Int] = []
+  # (a module parsed on the par pool, load_program's parse_mods: an error isn't reported (report stops
+  # the process) but marks the parse dead, and the parse winds down: every loop and recursive descent
+  # stops, the current token is the end of the file (p.i at most there), and the function that found it
+  # returns a placeholder. A dead parse's result is thrown away and the file parsed again in order,
+  # quiet off, which reports the error)
+  quiet: Bool = false
+  dead: Bool = false
 
 # ============================================================================ errors
 
@@ -514,7 +521,8 @@ fn block_body(t: Str, var ok: Bool) -> Str:
       i += 1
   return out
 
-fn expand_triple(ctx: Ctx, src: Str, base: Int) -> Str:
+# (quiet: an error isn't reported but sets bad, and the result is "")
+fn expand_triple(ctx: Ctx, src: Str, base: Int, quiet: Bool, var bad: Bool) -> Str:
   var q = src.find("\"\"\"", 0)
   if q < 0: return src
   # (only a line holding a """ can open one, and only a line starting with spaces and """ can close
@@ -536,7 +544,11 @@ fn expand_triple(ctx: Ctx, src: Str, base: Int) -> Str:
       q = src.find("\"\"\"", le)
       continue
     let i = li
-    if rstrip(line[at + 3..line.len]) != "": report(ctx, i + 1 + base, "the text of a \"\"\" string starts on the next line: nothing may follow the opening \"\"\"")
+    if rstrip(line[at + 3..line.len]) != "":
+      if quiet:
+        bad = true
+        return ""
+      report(ctx, i + 1 + base, "the text of a \"\"\" string starts on the next line: nothing may follow the opening \"\"\"")
     # the closing line: the first after this one that starts with spaces and """
     var cq = src.find("\"\"\"", le)
     var cs = -1
@@ -546,7 +558,11 @@ fn expand_triple(ctx: Ctx, src: Str, base: Int) -> Str:
         cs = s0
         break
       cq = src.find("\"\"\"", cq + 1)
-    if cs < 0: report(ctx, i + 1 + base, "this \"\"\" string isn't closed: end it with \"\"\" on a line of its own, indented where its text starts")
+    if cs < 0:
+      if quiet:
+        bad = true
+        return ""
+      report(ctx, i + 1 + base, "this \"\"\" string isn't closed: end it with \"\"\" on a line of its own, indented where its text starts")
     var ce = find_byte(src, '\n', cs)
     if ce < 0: ce = src.len
     let cl = src[cs..ce]
@@ -564,7 +580,11 @@ fn expand_triple(ctx: Ctx, src: Str, base: Int) -> Str:
         continue
       var b = 0
       while b < w and b < t.len and t[b] == ' ': b += 1
-      if b < w: report(ctx, k + 1 + base, "this line of a \"\"\" string is indented less than its closing \"\"\" (which sets the indentation removed from every line)")
+      if b < w:
+        if quiet:
+          bad = true
+          return ""
+        report(ctx, k + 1 + base, "this line of a \"\"\" string is indented less than its closing \"\"\" (which sets the indentation removed from every line)")
       content.push(t[w..t.len])
     var ok = true
     # (r""": raw, its text as written)
@@ -572,7 +592,11 @@ fn expand_triple(ctx: Ctx, src: Str, base: Int) -> Str:
     var body = ""
     if raw: body = raw_plain("\n".join(content))
     else: body = block_body("\n".join(content), &ok)
-    if not ok: report(ctx, i + 1 + base, "an interpolation in a \"\"\" string must close on the line where it opens")
+    if not ok:
+      if quiet:
+        bad = true
+        return ""
+      report(ctx, i + 1 + base, "an interpolation in a \"\"\" string must close on the line where it opens")
     out.push(src[pos..qs])
     out.push(line[0..at - (1 if raw else 0)] + "\"" + body + "\"" + cl[w + 3..cl.len])
     # (the lines the string took stay, blank, so line numbers stay the same)
@@ -735,11 +759,19 @@ fn tok_kind(kc: Int) -> Str:
     _: return "op"
 
 fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
+  return lex_q(ctx, src, at_line, base, false)
+
+# (quiet: an error isn't reported (the process would stop), and the result is [], which a file's tokens
+# never are: they end with EOF)
+fn lex_q(ctx: Ctx, src: Str, at_line: Int, base: Int, quiet: Bool) -> [Tok]:
   var toks: [Tok] = []
   var indents = [0]
   var depth = 0
   var full = src
-  if at_line == 0: full = expand_triple(ctx, src, base)
+  if at_line == 0:
+    var bad = false
+    full = expand_triple(ctx, src, base, quiet, &bad)
+    if bad: return []
   var lines = split_lines(full)
   # (about one token for every 4 to 7 bytes of source)
   toks.reserve(full.len / 4 + 8)
@@ -754,7 +786,9 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
     while b0 < line.len and (line[b0] == ' ' or line[b0] == '\t'): b0 += 1
     if depth == 0:
       if b0 == line.len or line[b0] == '#': continue
-      if tab_before(line, b0): report(ctx, ln, "indent with spaces, not tabs")
+      if tab_before(line, b0):
+        if quiet: return []
+        report(ctx, ln, "indent with spaces, not tabs")
       let ind = b0
       if ind > indents[indents.len - 1]:
         indents.push(ind)
@@ -763,7 +797,9 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
         while ind < indents[indents.len - 1]:
           indents.pop()
           toks.push(Tok("DEDENT", "", ln))
-        if ind != indents[indents.len - 1]: report(ctx, ln, "indentation does not line up with any enclosing block")
+        if ind != indents[indents.len - 1]:
+          if quiet: return []
+          report(ctx, ln, "indentation does not line up with any enclosing block")
     var pos = b0
     while pos < line.len:
       let c = line[pos]
@@ -779,7 +815,9 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
       var raw_e = -1
       if c == 'r':
         raw_e = raw_end(line, pos)
-        if raw_e == -2: report(ctx, ln, "this raw string isn't closed on its line: end it with \"" + line[pos + 1..find_byte(line, '"', pos)] + " (a raw string has no escapes: it ends at the first \" followed by as many # as follow its r, so r#\"...\"# holds a \"; text over several lines goes in an r\"\"\" string)")
+        if raw_e == -2:
+          if quiet: return []
+          report(ctx, ln, "this raw string isn't closed on its line: end it with \"" + line[pos + 1..find_byte(line, '"', pos)] + " (a raw string has no escapes: it ends at the first \" followed by as many # as follow its r, so r#\"...\"# holds a \"; text over several lines goes in an r\"\"\" string)")
       if raw_e > 0:
         kc = TK_RAW
         end = raw_e
@@ -854,6 +892,7 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
           kc = TK_OP
           text = op_text(line, pos, n)
       if kc == 0:
+        if quiet: return []
         report(ctx, ln, "unexpected character " + char_desc(line[pos..min(pos + utf8_len(c), line.len)]))
       if kc == TK_NAME:
         text = kw_text(line, pos, end - pos)
@@ -866,7 +905,9 @@ fn lex(ctx: Ctx, src: Str, at_line: Int, base: Int) -> [Tok]:
         while text[h] == '#': h += 1
         text = "\"" + raw_plain(text[h + 1..text.len - h]) + "\""
         kc = TK_STR
-      if kc == TK_NAME and has_dunder(text): report(ctx, ln, "'" + text + "': names can't contain '__' (Vu uses it to name things from modules)")
+      if kc == TK_NAME and has_dunder(text):
+        if quiet: return []
+        report(ctx, ln, "'" + text + "': names can't contain '__' (Vu uses it to name things from modules)")
       if kc == TK_KW and text == "for" and toks.len > 0 and toks[toks.len - 1].k == "name" and toks[toks.len - 1].line == ln:
         # par is a keyword only before for (par for i in ...): elsewhere it's a name like any other
         if toks[toks.len - 1].v == "par": toks[toks.len - 1].k = "kw"
@@ -900,6 +941,18 @@ fn desc(t: Tok) -> Str:
 
 # ============================================================================ parser
 
+# An error the parser found: reported (the process stops), or in a quiet parse, the parse marked dead
+# (Parser.quiet). Every call is followed by a return, which only a quiet parse reaches.
+fn perr(var p: Parser, where: Int, msg: Str):
+  if not p.quiet: report(p.ctx, where, msg)
+  p.dead = true
+  p.i = p.toks.len - 1
+
+fn perr_deep(var p: Parser):
+  if not p.quiet: too_deep(p.ctx)
+  p.dead = true
+  p.i = p.toks.len - 1
+
 fn new_node(var p: Parser, k: Str, line: Int) -> Node:
   p.nid += 1
   return Node(k, line, p.nid, "", "", "", "", "", "", 0, -1, false, false, false, false, false, [], [])
@@ -921,17 +974,20 @@ fn peek_k(p: Parser, o: Int) -> Str:
 fn peek_v(p: Parser, o: Int) -> Str:
   return p.toks[min(p.i + o, p.toks.len - 1)].v + ""
 
+# (p.i at most the end of the file's token, even in a dead parse, which may skip past it: min)
 fn at(p: Parser, k: Str) -> Bool:
-  return p.toks[p.i].k == k
+  return p.toks[min(p.i, p.toks.len - 1)].k == k
 
 fn at_op(p: Parser, v: Str) -> Bool:
-  return p.toks[p.i].k == "op" and p.toks[p.i].v == v
+  let j = min(p.i, p.toks.len - 1)
+  return p.toks[j].k == "op" and p.toks[j].v == v
 
 fn at_kw(p: Parser, v: Str) -> Bool:
-  return p.toks[p.i].k == "kw" and p.toks[p.i].v == v
+  let j = min(p.i, p.toks.len - 1)
+  return p.toks[j].k == "kw" and p.toks[j].v == v
 
 fn cur_line(p: Parser) -> Int:
-  return p.toks[p.i].line
+  return p.toks[min(p.i, p.toks.len - 1)].line
 
 fn advance(var p: Parser) -> Tok:
   let t = peek(p, 0)
@@ -967,7 +1023,8 @@ fn expect(var p: Parser, k: Str, v: Str, what: Str):
       elif k == "NL": want = "end of line"
       elif k == "name": want = "a name"
       else: want = k + ""
-    report(p.ctx, t.line, "expected " + want + ", found " + desc(t))
+    perr(&p, t.line, "expected " + want + ", found " + desc(t))
+    return
   p.i += 1
 
 fn expect_v(var p: Parser, k: Str, v: Str, what: Str) -> Str:
@@ -982,7 +1039,7 @@ fn accept_op(var p: Parser, v: Str) -> Bool:
 
 fn parse_program(var p: Parser) -> [Node]:
   var items: [Node] = []
-  while not at(p, "EOF"):
+  while not p.dead and not at(p, "EOF"):
     if at_kw(p, "fn"):
       let it = parse_fn(&p)
       items.push(it)
@@ -992,28 +1049,28 @@ fn parse_program(var p: Parser) -> [Node]:
     elif at_kw(p, "const"):
       let it = parse_const(&p)
       items.push(it)
-    elif at(p, "name") and p.toks[p.i].v == "export" and pk(p, 1, "kw") and pv(p, 1, "fn"):
+    elif at(p, "name") and pv(p, 0, "export") and pk(p, 1, "kw") and pv(p, 1, "fn"):
       # export fn: also a plain C function of the same name (vu build --lib)
       skip(&p)
       var it = parse_fn(&p)
       it.op = "export"
       items.push(it)
-    elif at(p, "name") and p.toks[p.i].v == "extern" and pk(p, 1, "str"):
+    elif at(p, "name") and pv(p, 0, "extern") and pk(p, 1, "str"):
       var ext = parse_extern(&p)
       move_nodes(&ext, &items)
-    elif at(p, "name") and p.toks[p.i].v == "interface" and pk(p, 1, "name"):
+    elif at(p, "name") and pv(p, 0, "interface") and pk(p, 1, "name"):
       let it = parse_interface(&p)
       items.push(it)
-    elif at(p, "name") and p.toks[p.i].v == "impl" and pk(p, 1, "name"):
+    elif at(p, "name") and pv(p, 0, "impl") and pk(p, 1, "name"):
       let it = parse_impl(&p)
       items.push(it)
-    elif at(p, "name") and p.toks[p.i].v == "import" and pk(p, 1, "name"):
+    elif at(p, "name") and pv(p, 0, "import") and pk(p, 1, "name"):
       let iln = take_line(&p)
       var im = new_node(&p, "import", iln)
       im.name = expect_v(&p, "name", "", "")
       expect(&p, "NL", "", "")
       items.push(im)
-    elif at(p, "name") and p.toks[p.i].v == "from" and pk(p, 1, "name") and pk(p, 2, "name") and pv(p, 2, "import"):
+    elif at(p, "name") and pv(p, 0, "from") and pk(p, 1, "name") and pk(p, 2, "name") and pv(p, 2, "import"):
       # from geo import area, Point (flag: names given)
       let fln = take_line(&p)
       var im = new_node(&p, "import", fln)
@@ -1021,11 +1078,12 @@ fn parse_program(var p: Parser) -> [Node]:
       skip(&p)
       im.flag = true
       im.names.push(expect_v(&p, "name", "", ""))
-      while accept_op(&p, ","): im.names.push(expect_v(&p, "name", "", ""))
+      while not p.dead and accept_op(&p, ","): im.names.push(expect_v(&p, "name", "", ""))
       expect(&p, "NL", "", "")
       items.push(im)
     else:
-      report(p.ctx, cur_line(p), "expected 'fn', 'type', 'const', 'interface', 'impl', 'import', 'extern' or 'export fn' at top level")
+      perr(&p, cur_line(p), "expected 'fn', 'type', 'const', 'interface', 'impl', 'import', 'extern' or 'export fn' at top level")
+      return []
   return items
 
 # interface Shape: then indented signatures, each with no body (fn area(s: Self) -> Float). The node:
@@ -1038,13 +1096,17 @@ fn parse_interface(var p: Parser) -> Node:
   expect(&p, "op", ":", "")
   expect(&p, "NL", "", "")
   expect(&p, "INDENT", "", "an indented list of functions (fn area(s: Self) -> Float)")
-  while not at(p, "DEDENT"):
-    if not at_kw(p, "fn"): report(p.ctx, cur_line(p), "an interface lists functions, each written without a body: fn area(s: Self) -> Float")
+  while not p.dead and not at(p, "DEDENT"):
+    if not at_kw(p, "fn"):
+      perr(&p, cur_line(p), "an interface lists functions, each written without a body: fn area(s: Self) -> Float")
+      return blank_node()
     let fl = take_line(&p)
     var f = new_node(&p, "fn", fl)
     f.op = "sig"
     f.name = expect_v(&p, "name", "", "")
-    if at_op(p, "["): report(p.ctx, fl, "an interface's functions can't have type parameters")
+    if at_op(p, "["):
+      perr(&p, fl, "an interface's functions can't have type parameters")
+      return blank_node()
     expect(&p, "op", "(", "")
     var ps = new_node(&p, "params", fl)
     ps.kids = typed_names(&p, true, "op", ")", "param")
@@ -1055,7 +1117,9 @@ fn parse_interface(var p: Parser) -> Node:
       skip(&p)
       f.flag = true
       if at(p, "name"): f.name2 = parse_type(&p)
-    if at_op(p, ":"): report(p.ctx, fl, "a function in an interface has no body here; each type gives its own in an impl block")
+    if at_op(p, ":"):
+      perr(&p, fl, "a function in an interface has no body here; each type gives its own in an impl block")
+      return blank_node()
     expect(&p, "NL", "", "")
     f.kids.push(ps)
     n.kids.push(f)
@@ -1074,19 +1138,23 @@ fn parse_impl(var p: Parser) -> Node:
   if accept_op(&p, "["):
     # impl Store[Int] for IntBox: an instance of a generic interface
     var args: [Str] = []
-    while true:
+    while not p.dead:
       args.push(parse_type(&p))
       if not accept_op(&p, ","): break
     expect(&p, "op", "]", "")
     n.name += "[" + join(args, ", ") + "]"
-  if not at_kw(p, "for"): report(p.ctx, ln, "write impl Interface for Type: (impl Shape for Circle:)")
+  if not at_kw(p, "for"):
+    perr(&p, ln, "write impl Interface for Type: (impl Shape for Circle:)")
+    return blank_node()
   skip(&p)
   n.ty = parse_type(&p)
   expect(&p, "op", ":", "")
   expect(&p, "NL", "", "")
   expect(&p, "INDENT", "", "the interface's functions for " + n.ty)
-  while not at(p, "DEDENT"):
-    if not at_kw(p, "fn"): report(p.ctx, cur_line(p), "an impl block holds only the interface's functions (fn ...:)")
+  while not p.dead and not at(p, "DEDENT"):
+    if not at_kw(p, "fn"):
+      perr(&p, cur_line(p), "an impl block holds only the interface's functions (fn ...:)")
+      return blank_node()
     let f = parse_fn(&p)
     n.kids.push(f)
   skip(&p)
@@ -1105,7 +1173,9 @@ fn parse_extern(var p: Parser) -> [Node]:
   var plain = path.len > 0
   for i in 0..path.len:
     if path[i] == '{' or path[i] == '}' or path[i] == '\\' or path[i] == '"': plain = false
-  if not plain: report(p.ctx, t.line, "an extern file name is a plain string, like \"glue.c\"")
+  if not plain:
+    perr(&p, t.line, "an extern file name is a plain string, like \"glue.c\"")
+    return []
   expect(&p, "op", ":", "")
   expect(&p, "NL", "", "")
   expect(&p, "INDENT", "", "an indented list of 'link', 'type' and 'fn' lines")
@@ -1113,23 +1183,26 @@ fn parse_extern(var p: Parser) -> [Node]:
   var ex = new_node(&p, "extern", ln)
   ex.v = path
   out.push(ex)
-  while not at(p, "DEDENT"):
-    if at(p, "name") and p.toks[p.i].v == "link" and pk(p, 1, "str"):
+  while not p.dead and not at(p, "DEDENT"):
+    if at(p, "name") and pv(p, 0, "link") and pk(p, 1, "str"):
       skip(&p)
       let lt = advance(&p)
       let lib = lt.v[1..lt.v.len - 1]
       var ok = lib.len > 0
       for i in 0..lib.len:
         if not lib_char(lib[i]): ok = false
-      if not ok: report(p.ctx, lt.line, "a library is named like \"sqlite3\" (it is linked with -lsqlite3)")
+      if not ok:
+        perr(&p, lt.line, "a library is named like \"sqlite3\" (it is linked with -lsqlite3)")
+        return []
       out[0].names.push(lib)
       expect(&p, "NL", "", "")
     elif at_kw(p, "type"):
       let tl = take_line(&p)
       var xt = new_node(&p, "exttype", tl)
       xt.name = expect_v(&p, "name", "", "")
-      if not (at(p, "name") and p.toks[p.i].v == "drop" and pk(p, 1, "name")):
-        report(p.ctx, tl, "an extern type names the C function that frees it: type " + xt.name + " drop " + ascii_lower(xt.name) + "_free")
+      if not (at(p, "name") and pv(p, 0, "drop") and pk(p, 1, "name")):
+        perr(&p, tl, "an extern type names the C function that frees it: type " + xt.name + " drop " + ascii_lower(xt.name) + "_free")
+        return []
       skip(&p)
       xt.v = take_v(&p)
       expect(&p, "NL", "", "")
@@ -1149,13 +1222,18 @@ fn parse_extern(var p: Parser) -> [Node]:
       if at_kw(p, "throws"):
         skip(&p)
         f.flag = true
-        if at(p, "name"): report(p.ctx, fl, "an extern function fails with a message; it can't name an error type")
-      if at_op(p, ":"): report(p.ctx, fl, "an extern function has no body here: its code is in the C file")
+        if at(p, "name"):
+          perr(&p, fl, "an extern function fails with a message; it can't name an error type")
+          return []
+      if at_op(p, ":"):
+        perr(&p, fl, "an extern function has no body here: its code is in the C file")
+        return []
       expect(&p, "NL", "", "")
       f.kids.push(ps)
       out.push(f)
     else:
-      report(p.ctx, cur_line(p), "an extern block holds 'link \"lib\"', 'type Name drop free_fn' and 'fn' lines")
+      perr(&p, cur_line(p), "an extern block holds 'link \"lib\"', 'type Name drop free_fn' and 'fn' lines")
+      return []
   skip(&p)
   return out
 
@@ -1183,7 +1261,7 @@ fn parse_const(var p: Parser) -> Node:
 fn typed_names(var p: Parser, allow_var: Bool, close_k: Str, close_v: Str, kind: Str) -> [Node]:
   var items: [Node] = []
   var pending: [Node] = []
-  while not (at(p, close_k) and (close_v == "" or p.toks[p.i].v == close_v)):
+  while not p.dead and (not (at(p, close_k) and (close_v == "" or pv(p, 0, close_v)))):
     var is_var = false
     var is_own = false
     var is_const = false
@@ -1193,7 +1271,7 @@ fn typed_names(var p: Parser, allow_var: Bool, close_k: Str, close_v: Str, kind:
     elif allow_var and at_kw(p, "const"):
       skip(&p)
       is_const = true
-    elif allow_var and at(p, "name") and p.toks[p.i].v == "own" and pk(p, 1, "name"):
+    elif allow_var and at(p, "name") and pv(p, 0, "own") and pk(p, 1, "name"):
       skip(&p)
       is_own = true
     let nt = expect_tok(&p, "name", "", "")
@@ -1219,7 +1297,8 @@ fn typed_names(var p: Parser, allow_var: Bool, close_k: Str, close_v: Str, kind:
     if not accept_op(&p, ","): break
   if pending.len > 0:
     let last = pending.len - 1
-    report(p.ctx, pending[last].line, "missing type for '" + pending[last].name + "' (write '" + pending[last].name + ": Type')")
+    perr(&p, pending[last].line, "missing type for '" + pending[last].name + "' (write '" + pending[last].name + ": Type')")
+    return []
   return items
 
 fn blank_node() -> Node:
@@ -1246,7 +1325,7 @@ fn parse_type_decl(var p: Parser) -> Node:
     en.name = name
     en.names = copy_strs(tparams)
     en.ty = join(bounds, ";")
-    while not at(p, "DEDENT"):
+    while not p.dead and not at(p, "DEDENT"):
       let vt = expect_tok(&p, "name", "", "a variant name")
       var vn = new_node(&p, "variant", vt.line)
       vn.name = vt.v
@@ -1261,7 +1340,7 @@ fn parse_type_decl(var p: Parser) -> Node:
   st.name = name
   st.names = copy_strs(tparams)
   st.ty = join(bounds, ";")
-  while not at(p, "DEDENT"):
+  while not p.dead and not at(p, "DEDENT"):
     var fs = typed_names(&p, false, "NL", "", "field")
     move_nodes(&fs, &st.kids)
     expect(&p, "NL", "", "")
@@ -1271,15 +1350,16 @@ fn parse_type_decl(var p: Parser) -> Node:
 # Types are canonical strings: Int Float Bool Byte Str Fs Net Os, [T], {K: V}, T?, user names, and
 # function types <(A, B)R> (<!(A)R> if it throws; R is left out for one that returns nothing).
 fn parse_type(var p: Parser) -> Str:
+  if p.dead: return ""
   var ty = ""
   if at_kw(p, "fn"):
     # a function type: fn(Int, Str) -> Bool, fn(Str) -> Int throws, fn() (returns nothing)
     let ln = take_line(&p)
     expect(&p, "op", "(", "")
     var ps: [Str] = []
-    while not at_op(p, ")"):
+    while not p.dead and not at_op(p, ")"):
       # fn(own T): the function takes ownership of that argument (^T in the type text)
-      if at(p, "name") and p.toks[p.i].v == "own" and not (pk(p, 1, "op") and (pv(p, 1, ",") or pv(p, 1, ")"))):
+      if at(p, "name") and pv(p, 0, "own") and not (pk(p, 1, "op") and (pv(p, 1, ",") or pv(p, 1, ")"))):
         skip(&p)
         ps.push("^" + parse_type(&p))
       elif at_kw(p, "var"):
@@ -1296,7 +1376,9 @@ fn parse_type(var p: Parser) -> Str:
     if at_kw(p, "throws"):
       skip(&p)
       th = "!"
-      if at(p, "name"): report(p.ctx, ln, "a function type fails with a message (throws); typed errors (throws E) are only for named functions")
+      if at(p, "name"):
+        perr(&p, ln, "a function type fails with a message (throws); typed errors (throws E) are only for named functions")
+        return ""
     return "<" + th + "(" + join(ps, ", ") + ")" + ret + ">"
   if accept_op(&p, "("):
     ty = parse_type(&p)   # (fn(Int) -> Int)? : parentheses group a type
@@ -1304,7 +1386,7 @@ fn parse_type(var p: Parser) -> Str:
       # a tuple type (Int, Str): kept as the instance of a generic struct, "2tuple[Int, Str]"
       let tl = cur_line(p)
       var parts: [Str] = [ty]
-      while accept_op(&p, ","):
+      while not p.dead and accept_op(&p, ","):
         if at_op(p, ")"): break
         parts.push(parse_type(&p))
       ty = tuple_ty(p.ctx, tl, parts)
@@ -1335,7 +1417,7 @@ fn parse_type(var p: Parser) -> Str:
       # a generic type with its type arguments: Pair[Int, Str]
       skip(&p)
       var targs: [Str] = [parse_type(&p)]
-      while accept_op(&p, ","): targs.push(parse_type(&p))
+      while not p.dead and accept_op(&p, ","): targs.push(parse_type(&p))
       expect(&p, "op", "]", "")
       ty += "[" + join(targs, ", ") + "]"
   if accept_op(&p, "?"): ty += "?"
@@ -1351,10 +1433,12 @@ fn parse_type_params(var p: Parser) -> [Str]:
 fn parse_type_params_b(var p: Parser, var bounds: [Str]) -> [Str]:
   var ps: [Str] = []
   if accept_op(&p, "["):
-    while true:
+    while not p.dead:
       let tk = expect_tok(&p, "name", "", "a type parameter name")
       for x in ps:
-        if x == tk.v: report(p.ctx, tk.line, "type parameter '" + tk.v + "' is listed twice")
+        if x == tk.v:
+          perr(&p, tk.line, "type parameter '" + tk.v + "' is listed twice")
+          return []
       ps.push(tk.v + "")
       if accept_op(&p, ":"):
         let bt = parse_type(&p)
@@ -1366,7 +1450,7 @@ fn parse_type_params_b(var p: Parser, var bounds: [Str]) -> [Str]:
 fn parse_fn(var p: Parser) -> Node:
   let ln = take_line(&p)
   var f = new_node(&p, "fn", ln)
-  if at(p, "op") and op_word(p.toks[p.i].v) != "":
+  if at(p, "op") and op_word(p.toks[min(p.i, p.toks.len - 1)].v) != "":
     # fn +(a: V, b: V) -> V: an operator for a type; its name is made here (users can't write '__')
     f.name = "__op__" + op_word(take_v(&p)) + "_{f.id}"
   elif at_op(p, "=="):
@@ -1399,7 +1483,7 @@ fn parse_fn(var p: Parser) -> Node:
 # whether a name token in p.toks[a..p.i] is spelled name, or a string's text holds it (an
 # interpolation's tokens are lexed when the string is parsed)
 fn names_tok(p: Parser, a: Int, name: Str) -> Bool:
-  for i in a..p.i:
+  for i in a..min(p.i, p.toks.len):
     if p.toks[i].k == "name" and p.toks[i].v == name: return true
     if p.toks[i].k == "str" and p.toks[i].v.find(name) >= 0: return true
   return false
@@ -1415,13 +1499,13 @@ fn parse_closure(var p: Parser, own: Bool, named: Bool) -> Node:
   if named: n.name = expect_v(&p, "name", "", "")
   expect(&p, "op", "(", "")
   var ps = new_node(&p, "params", ln)
-  while not at_op(p, ")"):
+  while not p.dead and not at_op(p, ")"):
     var var_p = false
     if at_kw(p, "var"):
       skip(&p)
       var_p = true
     var own_p = false
-    if at(p, "name") and p.toks[p.i].v == "own" and pk(p, 1, "name"):
+    if at(p, "name") and pv(p, 0, "own") and pk(p, 1, "name"):
       skip(&p)
       own_p = true
     let nt = expect_tok(&p, "name", "", "a parameter name")
@@ -1430,9 +1514,13 @@ fn parse_closure(var p: Parser, own: Bool, named: Bool) -> Node:
     pn.flag2 = own_p
     pn.flag = var_p
     if accept_op(&p, ":"): pn.ty = parse_type(&p)
-    elif named: report(p.ctx, nt.line, "missing type for '" + nt.v + "' (write '" + nt.v + ": Type')")
+    elif named:
+      perr(&p, nt.line, "missing type for '" + nt.v + "' (write '" + nt.v + ": Type')")
+      return blank_node()
     if at_op(p, "="):
-      if not named: report(p.ctx, nt.line, "a closure's parameters can't have defaults: it's called through a function value, whose arguments are all given (a nested function, fn name(...):, can have them)")
+      if not named:
+        perr(&p, nt.line, "a closure's parameters can't have defaults: it's called through a function value, whose arguments are all given (a nested function, fn name(...):, can have them)")
+        return blank_node()
       skip(&p)
       p.ndef += 1
       let d = parse_expr(&p)
@@ -1445,7 +1533,9 @@ fn parse_closure(var p: Parser, own: Bool, named: Bool) -> Node:
   if at_kw(p, "throws"):
     skip(&p)
     n.flag = true
-    if at(p, "name"): report(p.ctx, ln, "a closure fails with a message (throws); typed errors (throws E) are only for top-level functions")
+    if at(p, "name"):
+      perr(&p, ln, "a closure fails with a message (throws); typed errors (throws E) are only for top-level functions")
+      return blank_node()
   n.flag2 = own
   if named:
     if n.ret == "": n.ret = "~void"
@@ -1460,14 +1550,17 @@ fn parse_closure(var p: Parser, own: Bool, named: Bool) -> Node:
   return n
 
 fn parse_block(var p: Parser) -> Node:
+  if p.dead: return blank_node()
   expect(&p, "op", ":", "")
   var b = new_node(&p, "block", cur_line(p))
   p.depth += 1
-  if p.depth > 4000: too_deep(p.ctx)
+  if p.depth > 4000:
+    perr_deep(&p)
+    return blank_node()
   if at(p, "NL"):
     skip(&p)
     expect(&p, "INDENT", "", "an indented block")
-    while not at(p, "DEDENT"):
+    while not p.dead and not at(p, "DEDENT"):
       var st = parse_stmt(&p)
       if st.k == "dlet": move_nodes(&st.kids, &b.kids)   # let (a, b) = ...: its lets (parse_destructure)
       else: b.kids.push(st)
@@ -1482,6 +1575,7 @@ fn parse_block(var p: Parser) -> Node:
   return b
 
 fn parse_stmt(var p: Parser) -> Node:
+  if p.dead: return blank_node()
   let t = peek(p, 0)
   if t.k == "kw" and t.v == "if": return parse_if(&p)
   if t.k == "kw" and t.v == "while":
@@ -1496,7 +1590,7 @@ fn parse_stmt(var p: Parser) -> Node:
     return w
   if t.k == "kw" and t.v == "for":
     let fl = parse_for(&p)
-    if p.plain: return fl
+    if p.plain or p.dead: return fl
     let pw = parmap_wrap(&p, fl)
     return par_wrap(&p, pw)
   if t.k == "kw" and t.v == "match": return parse_match(&p)
@@ -1514,15 +1608,22 @@ fn parse_stmt(var p: Parser) -> Node:
     return fs
   if t.k == "kw" and t.v == "par":
     skip(&p)
-    if not at_kw(p, "for"): report(p.ctx, t.line, "'par' must be followed by a range loop: par for i in 0..n:")
+    if not at_kw(p, "for"):
+      perr(&p, t.line, "'par' must be followed by a range loop: par for i in 0..n:")
+      return blank_node()
     var node = parse_for(&p)
-    if node.k != "range": report(p.ctx, t.line, "par loops run over a range of indexes: par for i in 0..xs.len:")
+    if node.k != "range":
+      perr(&p, t.line, "par loops run over a range of indexes: par for i in 0..xs.len:")
+      return blank_node()
     node.is_par = true
     return node
   if t.k == "kw" and t.v == "unordered":
     skip(&p)
-    if not at_kw(p, "for"): report(p.ctx, t.line, "'unordered' must be followed by a range loop: unordered for i in 0..xs.len:")
+    if not at_kw(p, "for"):
+      perr(&p, t.line, "'unordered' must be followed by a range loop: unordered for i in 0..xs.len:")
+      return blank_node()
     let node = parse_for(&p)
+    if p.dead: return node
     return unordered_loop(&p, node)
   let st = parse_simple(&p)
   expect(&p, "NL", "", "")
@@ -1561,7 +1662,7 @@ fn unord_decls(e: Node, var d: {Str: Bool}):
   for x in e.kids: unord_decls(x, &d)
 
 # The sums: names changed by += or -= that the body doesn't declare. Reports what the rewrite can't keep.
-fn unord_scan(p: Parser, e: Node, lv: Str, decls: {Str: Bool}, var accs: [Str]):
+fn unord_scan(var p: Parser, e: Node, lv: Str, decls: {Str: Bool}, var accs: [Str]):
   let k = e.k
   # (x?.name's try is optional chaining, unless x is a call that can fail: told apart by the checker)
   if k == "break" or k == "continue" or k == "return" or k == "fail" or (k == "try" and e.op != "?.") or k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select" or (k == "range" and e.is_par and not e.name.startswith("unordered__c") and not e.name.startswith("parmap__c") and e.op == "") or (k == "orelse" and e.flag):
@@ -1571,20 +1672,22 @@ fn unord_scan(p: Parser, e: Node, lv: Str, decls: {Str: Bool}, var accs: [Str]):
     elif k == "lambda": what = "a closure"
     elif k == "range": what = "par for"
     elif k == "orelse": what = "else " + e.kids[1].k
-    report(p.ctx, e.line, "an unordered loop's body runs to its end on every pass: it can't contain " + what)
+    perr(&p, e.line, "an unordered loop's body runs to its end on every pass: it can't contain " + what)
+    return
   if k == "assign" and (e.op == "+=" or e.op == "-=") and e.kids[0].k == "name":
     let nm = e.kids[0].name
     if nm != lv and not (nm in decls) and not has_str(accs, nm): accs.push(nm + "")
-  for x in e.kids: unord_scan(p, x, lv, decls, &accs)
+  for x in e.kids: unord_scan(&p, x, lv, decls, &accs)
 
 # Every mention of a sum must be the target of += or -=.
-fn unord_uses(p: Parser, e: Node, accs: [Str]):
+fn unord_uses(var p: Parser, e: Node, accs: [Str]):
   if e.k == "assign" and (e.op == "+=" or e.op == "-=") and e.kids[0].k == "name" and has_str(accs, e.kids[0].name):
-    unord_uses(p, e.kids[1], accs)
+    unord_uses(&p, e.kids[1], accs)
     return
   if e.k == "name" and has_str(accs, e.name):
-    report(p.ctx, e.line, "'" + e.name + "' is a sum of this unordered loop: it can only be added to (" + e.name + " += e or " + e.name + " -= e), not read or changed otherwise in the loop")
-  for x in e.kids: unord_uses(p, x, accs)
+    perr(&p, e.line, "'" + e.name + "' is a sum of this unordered loop: it can only be added to (" + e.name + " += e or " + e.name + " -= e), not read or changed otherwise in the loop")
+    return
+  for x in e.kids: unord_uses(&p, x, accs)
 
 # A copy of e with new ids, the counter lv replaced by rep (when rep isn't blank) and each sum
 # accs[j] renamed to news[j].
@@ -1839,16 +1942,22 @@ fn azero(sum: Str, line: Int) -> Node:
 
 fn unordered_loop(var p: Parser, node: Node) -> Node:
   let line = node.line
-  if node.k != "range": report(p.ctx, line, "unordered loops run over a range of indexes: unordered for i in 0..xs.len:")
-  if node.flag or node.flag2: report(p.ctx, line, "an unordered loop runs over a plain range, a..b (no ..= or 'by')")
+  if node.k != "range":
+    perr(&p, line, "unordered loops run over a range of indexes: unordered for i in 0..xs.len:")
+    return blank_node()
+  if node.flag or node.flag2:
+    perr(&p, line, "an unordered loop runs over a plain range, a..b (no ..= or 'by')")
+    return blank_node()
   let lv = node.name + ""
   let body = node.kids[node.kids.len - 1]
   var decls: {Str: Bool} = {}
   unord_decls(body, &decls)
   var accs: [Str] = []
-  unord_scan(p, body, lv, decls, &accs)
-  if accs.len == 0: report(p.ctx, line, "an unordered loop needs a sum to split: a variable from outside the loop changed only by += or -= (s += xs[i])")
-  unord_uses(p, body, accs)
+  unord_scan(&p, body, lv, decls, &accs)
+  if accs.len == 0:
+    perr(&p, line, "an unordered loop needs a sum to split: a variable from outside the loop changed only by += or -= (s += xs[i])")
+    return blank_node()
+  unord_uses(&p, body, accs)
   let id = p.nid + 1
   let lo = "unordered__LO{id}"
   let hi = "unordered__HI{id}"
@@ -3140,7 +3249,9 @@ fn parse_if_as(var p: Parser, w: Bool) -> Node:
   let t = advance(&p)
   var n = new_node(&p, "if", t.line)
   if not at_binding(p):
-    if at_kw(p, "var"): report(p.ctx, t.line, "expected '" + t.v + " var name = optional:'")
+    if at_kw(p, "var"):
+      perr(&p, t.line, "expected '" + t.v + " var name = optional:'")
+      return blank_node()
     let cond = parse_expr(&p)
     n.kids.push(cond)
     let body = parse_block(&p)
@@ -3154,7 +3265,7 @@ fn parse_if_as(var p: Parser, w: Bool) -> Node:
   var has: [Bool] = []
   var cur = blank_node()
   var hc = false
-  while true:
+  while not p.dead:
     var bm = false
     if at_kw(p, "var"):
       skip(&p)
@@ -3171,7 +3282,9 @@ fn parse_if_as(var p: Parser, w: Bool) -> Node:
       let o = parse_not(&p)
       opts.push(o)
     else:
-      if bm: report(p.ctx, t.line, "expected 'var name = optional' after 'and'")
+      if bm:
+        perr(&p, t.line, "expected 'var name = optional' after 'and'")
+        return blank_node()
       var c = parse_not(&p)
       if hc:
         var nb = new_node(&p, "bin", c.line)
@@ -3187,11 +3300,8 @@ fn parse_if_as(var p: Parser, w: Bool) -> Node:
   conds.push(cur)
   has.push(hc)
   if at_kw(p, "or"):
-    report(p.ctx, t.line, "'" + t.v + " " + names[0] + " = ...' can't be combined with 'or' (when the optional is nil, " + names[0] + " has no value for the other side); use 'and', or an elif, or a default: (opt else value)")
-    while at_kw(p, "or"):
-      skip(&p)
-      let rest = parse_and(&p)
-      if rest.k == "": break
+    perr(&p, t.line, "'" + t.v + " " + names[0] + " = ...' can't be combined with 'or' (when the optional is nil, " + names[0] + " has no value for the other side); use 'and', or an elif, or a default: (opt else value)")
+    return blank_node()
   var inner = parse_block(&p)
   var gi = names.len - 1
   while gi >= 0:
@@ -3222,7 +3332,8 @@ fn parse_if_as(var p: Parser, w: Bool) -> Node:
     gi -= 1
   if not w:
     if names.len > 1 and (at_kw(p, "elif") or at_kw(p, "else")):
-      report(p.ctx, t.line, "an if with several bindings can't have an elif or else (it would also be the else of the bindings after the first): nest the ifs, or bind one value")
+      perr(&p, t.line, "an if with several bindings can't have an elif or else (it would also be the else of the bindings after the first): nest the ifs, or bind one value")
+      return blank_node()
     parse_else(&p, &n)
   return n
 
@@ -3266,7 +3377,7 @@ fn parse_select(var p: Parser) -> Node:
   expect(&p, "op", ":", "")
   expect(&p, "NL", "", "")
   expect(&p, "INDENT", "", "indented arms, like  let v = ch.recv():  or  timeout 1.0:")
-  while not at(p, "DEDENT"):
+  while not p.dead and not at(p, "DEDENT"):
     let at_t = peek(p, 0)
     var arm = new_node(&p, "sarm", at_t.line)
     if at_kw(p, "let"):
@@ -3303,16 +3414,16 @@ fn parse_match(var p: Parser) -> Node:
   expect(&p, "op", ":", "")
   expect(&p, "NL", "", "")
   expect(&p, "INDENT", "", "indented match arms, like  Num(v): ...")
-  while not at(p, "DEDENT"):
+  while not p.dead and not at(p, "DEDENT"):
     let k0 = peek_k(p, 0)
     if k0 == "int" or k0 == "str" or k0 == "char" or (k0 == "op" and pv(p, 0, "-")):
       # an arm of values: 1, 2:  "a":  0..10:  'a'..='z':  (match on an Int, Byte or Str)
       var la = new_node(&p, "arm", peek(p, 0).line)
       la.op = "lit"
-      while true:
+      while not p.dead:
         la.names.push(match_lit(&p))
         if not accept_op(&p, ","): break
-      no_bar(p)
+      no_bar(&p)
       let lb = parse_block(&p)
       la.kids.push(lb)
       n.kids.push(la)
@@ -3321,10 +3432,10 @@ fn parse_match(var p: Parser) -> Node:
     # (more variants for the same arm: Green, Blue:  Num(v), Neg(v):  kept as "alt" nodes after the
     # body, so arm.kids[0] stays the body and arm.names the names it binds)
     var alts: [Node] = []
-    while accept_op(&p, ","):
+    while not p.dead and accept_op(&p, ","):
       let al = parse_pattern(&p, "alt")
       alts.push(al)
-    no_bar(p)
+    no_bar(&p)
     let body = parse_block(&p)
     arm.kids.push(body)
     for al in alts: arm.kids.push(copy_node(al))
@@ -3342,14 +3453,16 @@ fn parse_pattern(var p: Parser, k: Str) -> Node:
     arm.name += "." + take_v(&p)   # a variant of an enum from a module: geo.Circle(r)
   if accept_op(&p, "("):
     arm.flag = true
-    while not at_op(p, ")"):
+    while not p.dead and not at_op(p, ")"):
       arm.names.push(expect_v(&p, "name", "", ""))
       if not accept_op(&p, ","): break
     expect(&p, "op", ")", "")
   return arm
 
-fn no_bar(p: Parser):
-  if at_op(p, "|"): report(p.ctx, cur_line(p), "write several values of an arm with commas: 1, 2:  or  Green, Blue:")
+fn no_bar(var p: Parser):
+  if at_op(p, "|"):
+    perr(&p, cur_line(p), "write several values of an arm with commas: 1, 2:  or  Green, Blue:")
+    return
 
 # One value of a match arm, as text the checker reads: "i:N" (an Int), "c:N" (a Byte), "s:TEXT" (a
 # Str), "r:LO:HI" or "cr:LO:HI" (a range of Ints or Bytes, both ends included).
@@ -3359,18 +3472,26 @@ fn match_lit(var p: Parser) -> Str:
     skip(&p)
     var sn = new_node(&p, "str", t.line)
     parse_interp(&p, t.v[1..t.v.len - 1], t.line, &sn)
-    if not all_text(sn): report(p.ctx, t.line, "a match arm's text can't interpolate: write the value itself")
+    if not all_text(sn):
+      perr(&p, t.line, "a match arm's text can't interpolate: write the value itself")
+      return ""
     return "s:" + text_of(sn)
   let lo = match_num(&p)
   var hi = lo[1..lo.len]
   if at_op(p, "..") or at_op(p, "..="):
     let incl = take_v(&p) == "..="
     let h = match_num(&p)
-    if h[0..1] != lo[0..1]: report(p.ctx, t.line, "a range in a match arm has the same kind of value at both ends (1..5 or 'a'..='z')")
+    if h[0..1] != lo[0..1]:
+      perr(&p, t.line, "a range in a match arm has the same kind of value at both ends (1..5 or 'a'..='z')")
+      return ""
     var hv = int(h[1..h.len]) else 0
-    if not incl and h == lo: report(p.ctx, t.line, "this range holds no values: its end isn't included (..= includes it)")
+    if not incl and h == lo:
+      perr(&p, t.line, "this range holds no values: its end isn't included (..= includes it)")
+      return ""
     if not incl:
-      if hv == -9223372036854775807 - 1: report(p.ctx, t.line, "this range holds no values")
+      if hv == -9223372036854775807 - 1:
+        perr(&p, t.line, "this range holds no values")
+        return ""
       else: hv -= 1
     var kind = "r:"
     if lo[0..1] == "c": kind = "cr:"
@@ -3391,11 +3512,14 @@ fn match_num(var p: Parser) -> Str:
     let c = parse_primary(&p)
     return "c{c.ival}"
   if u.k != "int":
-    report(p.ctx, u.line, "expected a value like 1, -1, 'a' or \"text\" in a match arm, found '" + u.v + "'")
+    perr(&p, u.line, "expected a value like 1, -1, 'a' or \"text\" in a match arm, found '" + u.v + "'")
+    return ""
     return "i0"
   var n = new_node(&p, "int", u.line)
   int_literal(u.v, &n)
-  if n.big and not (neg and replace_all(u.v, "_", "") == "9223372036854775808"): report(p.ctx, u.line, u.v + " is too large for an Int")
+  if n.big and not (neg and replace_all(u.v, "_", "") == "9223372036854775808"):
+    perr(&p, u.line, u.v + " is too large for an Int")
+    return ""
   if neg:
     if n.big: return "i-9223372036854775808"
     return "i-{n.ival}"
@@ -3409,7 +3533,9 @@ fn parse_handled(var p: Parser, var e: Node):
     let il = take_line(&p)
     var x = new_node(&p, "ifx", il)
     let c = parse_expr(&p)
-    if not at_kw(p, "else"): report(p.ctx, il, "an if expression needs a value for when the condition is false: a if c else b")
+    if not at_kw(p, "else"):
+      perr(&p, il, "an if expression needs a value for when the condition is false: a if c else b")
+      return
     skip(&p)
     var b = parse_expr(&p)
     parse_handled(&p, &b)
@@ -3449,7 +3575,9 @@ fn parse_handled(var p: Parser, var e: Node):
         o.op = "assign"
       else:
         o.kids.push(d)
-        if at_kw(p, "if"): report(p.ctx, ln, "an 'else' fallback before an if expression's 'if' needs parentheses: (f(x) else d) if c else b")
+        if at_kw(p, "if"):
+          perr(&p, ln, "an 'else' fallback before an if expression's 'if' needs parentheses: (f(x) else d) if c else b")
+          return
     swap(&e, &o)
 
 fn parse_for(var p: Parser) -> Node:
@@ -3461,7 +3589,9 @@ fn parse_for(var p: Parser) -> Node:
   let name = expect_v(&p, "name", "", "")
   var name2 = ""
   if accept_op(&p, ","):
-    if mut: report(p.ctx, t.line, "a map's keys can't be changed in a loop, nor a list's indexes; to change the values write: for k, var v in m (or for i, var x in xs)")
+    if mut:
+      perr(&p, t.line, "a map's keys can't be changed in a loop, nor a list's indexes; to change the values write: for k, var v in m (or for i, var x in xs)")
+      return blank_node()
     if at_kw(p, "var"):
       skip(&p)
       mut = true
@@ -3469,7 +3599,9 @@ fn parse_for(var p: Parser) -> Node:
   expect(&p, "kw", "in", "")
   let a = parse_expr(&p)
   if at_op(p, "..") or at_op(p, "..="):
-    if name2 != "": report(p.ctx, t.line, "a range loop has one counter: for i in a..b")
+    if name2 != "":
+      perr(&p, t.line, "a range loop has one counter: for i in a..b")
+      return blank_node()
     var r = new_node(&p, "range", t.line)
     r.name = name
     r.flag = take_v(&p) == "..="
@@ -3481,7 +3613,9 @@ fn parse_for(var p: Parser) -> Node:
       r.flag2 = true
       let step = parse_expr(&p)
       r.kids.push(step)
-    if mut: report(p.ctx, t.line, "a range loop counter can't be 'var'")
+    if mut:
+      perr(&p, t.line, "a range loop counter can't be 'var'")
+      return blank_node()
     let body = parse_block(&p)
     r.kids.push(body)
     return r
@@ -3508,7 +3642,7 @@ fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool)
   if is_map: c.op = "map"
   if is_set: c.op = "set"
   var heads: [Node] = []
-  while at_kw(p, "for") or (heads.len > 0 and at_kw(p, "if")):
+  while not p.dead and (at_kw(p, "for") or (heads.len > 0 and at_kw(p, "if"))):
     let ft = advance(&p)
     if ft.v == "if":
       var f = new_node(&p, "if", ft.line)
@@ -3516,14 +3650,18 @@ fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool)
       f.kids.push(cnd)
       heads.push(f)
       continue
-    if at_kw(p, "var"): report(p.ctx, ft.line, "a comprehension's loop can't change elements ('for var'); write the loop out")
+    if at_kw(p, "var"):
+      perr(&p, ft.line, "a comprehension's loop can't change elements ('for var'); write the loop out")
+      return blank_node()
     let name = expect_v(&p, "name", "", "")
     var name2 = ""
     if accept_op(&p, ","): name2 = expect_v(&p, "name", "", "")
     expect(&p, "kw", "in", "")
     let a = parse_expr(&p)
     if at_op(p, "..") or at_op(p, "..="):
-      if name2 != "": report(p.ctx, ft.line, "a range loop has one counter: for i in a..b")
+      if name2 != "":
+        perr(&p, ft.line, "a range loop has one counter: for i in a..b")
+        return blank_node()
       var r = new_node(&p, "range", ft.line)
       r.name = name
       r.flag = take_v(&p) == "..="
@@ -3586,7 +3724,7 @@ fn parse_compr(var p: Parser, line: Int, own e: Node, own v: Node, is_map: Bool)
   elif is_map: lt.kids.push(new_node(&p, "map", line))
   else: lt.kids.push(new_node(&p, "list", line))
   c.kids.push(lt)
-  if p.plain: c.kids.push(st)
+  if p.plain or p.dead: c.kids.push(st)
   else:
     let pw = parmap_wrap(&p, st)
     c.kids.push(par_wrap(&p, pw))
@@ -3619,7 +3757,7 @@ fn parse_simple(var p: Parser) -> Node:
       if at_op(p, ","):
         # return a, b: one tuple (a, b)
         var elems: [Node] = [e]
-        while accept_op(&p, ","):
+        while not p.dead and accept_op(&p, ","):
           var x = parse_expr(&p)
           parse_handled(&p, &x)
           elems.push(x)
@@ -3644,7 +3782,8 @@ fn parse_simple(var p: Parser) -> Node:
     n.kids.push(e)
     return n
   if t.k == "kw" and (t.v == "if" or t.v == "while" or t.v == "for" or t.v == "elif" or t.v == "else" or t.v == "match" or t.v == "par" or t.v == "unordered"):
-    report(p.ctx, t.line, "'" + t.v + "' must start its own line")
+    perr(&p, t.line, "'" + t.v + "' must start its own line")
+    return blank_node()
   var e = parse_expr(&p)
   if pk(p, 0, "op") and is_assign_op(p.toks[min(p.i, p.toks.len - 1)].v):
     var n = new_node(&p, "assign", t.line)
@@ -3679,12 +3818,16 @@ fn tuple_index(var p: Parser) -> Str:
   var ok = tk.v.len > 0 and not (tk.v.len > 1 and tk.v[0] == '0')
   for c in bytes(tk.v):
     if not is_digit(c): ok = false
-  if not ok: report(p.ctx, tk.line, "a tuple's elements are t.0, t.1, ...: '" + tk.v + "' isn't one")
+  if not ok:
+    perr(&p, tk.line, "a tuple's elements are t.0, t.1, ...: '" + tk.v + "' isn't one")
+    return ""
   return tk.v + ""
 
 # (a, b, ...) as the call 2tuple(a, b, ...), which makes the struct (its types from the elements').
 fn tuple_value(var p: Parser, line: Int, var elems: [Node]) -> Node:
-  if elems.len > TUPLE_MAX: report(p.ctx, line, "a tuple has at most {TUPLE_MAX} elements; use a struct, whose fields have names")
+  if elems.len > TUPLE_MAX:
+    perr(&p, line, "a tuple has at most {TUPLE_MAX} elements; use a struct, whose fields have names")
+    return blank_node()
   var c = new_node(&p, "call", line)
   var callee = new_node(&p, "name", line)
   callee.name = "{elems.len}tuple"
@@ -3705,15 +3848,21 @@ fn parse_destructure(var p: Parser) -> Node:
   let t = advance(&p)
   skip(&p)
   var names: [Str] = []
-  while true:
-    if at_op(p, "("): report(p.ctx, cur_line(p), "a destructuring let takes names, not nested tuples: name the inner tuple, then take it apart in a second let")
+  while not p.dead:
+    if at_op(p, "("):
+      perr(&p, cur_line(p), "a destructuring let takes names, not nested tuples: name the inner tuple, then take it apart in a second let")
+      return blank_node()
     let nm = expect_v(&p, "name", "", "a name (or _ to skip an element)")
-    if nm != "_" and has_str(names, nm): report(p.ctx, t.line, "'" + nm + "' is named twice in this let")
+    if nm != "_" and has_str(names, nm):
+      perr(&p, t.line, "'" + nm + "' is named twice in this let")
+      return blank_node()
     names.push(nm)
     if not accept_op(&p, ","): break
     if at_op(p, ")"): break
   expect(&p, "op", ")", "")
-  if names.len < 2: report(p.ctx, t.line, "let (a, b) = ... takes a tuple apart into two or more names; for one value, write: " + t.v + " " + names[0] + " = ...")
+  if names.len < 2:
+    perr(&p, t.line, "let (a, b) = ... takes a tuple apart into two or more names; for one value, write: " + t.v + " " + names[0] + " = ...")
+    return blank_node()
   var d = new_node(&p, "dlet", t.line)
   var h = new_node(&p, "let", t.line)
   h.name = "tup__{h.id}"
@@ -3742,15 +3891,18 @@ fn parse_destructure(var p: Parser) -> Node:
 # ---- expressions, lowest to highest precedence
 
 fn parse_expr(var p: Parser) -> Node:
+  if p.dead: return blank_node()
   p.depth += 1
-  if p.depth > 4000: too_deep(p.ctx)
+  if p.depth > 4000:
+    perr_deep(&p)
+    return blank_node()
   let e = parse_or(&p)
   p.depth -= 1
   return e
 
 fn parse_or(var p: Parser) -> Node:
   var left = parse_and(&p)
-  while at_kw(p, "or"):
+  while not p.dead and at_kw(p, "or"):
     let ln = take_line(&p)
     let r = parse_and(&p)
     var nb = new_node(&p, "bin", ln)
@@ -3762,7 +3914,7 @@ fn parse_or(var p: Parser) -> Node:
 
 fn parse_and(var p: Parser) -> Node:
   var left = parse_not(&p)
-  while at_kw(p, "and"):
+  while not p.dead and at_kw(p, "and"):
     let ln = take_line(&p)
     let r = parse_not(&p)
     var nb = new_node(&p, "bin", ln)
@@ -3778,7 +3930,9 @@ fn parse_not(var p: Parser) -> Node:
     var n = new_node(&p, "un", ln)
     n.op = "not"
     p.depth += 1
-    if p.depth > 4000: too_deep(p.ctx)
+    if p.depth > 4000:
+      perr_deep(&p)
+      return blank_node()
     let e = parse_not(&p)
     p.depth -= 1
     n.kids.push(e)
@@ -3814,8 +3968,12 @@ fn parse_cmp(var p: Parser) -> Node:
       nn.op = "not"
       nn.kids.push(left)
       left = nn
-    if at_compare(p): report(p.ctx, ln, "comparisons can't be chained; use 'and'")
-  elif at_kw(p, "not"): report(p.ctx, cur_line(p), "'not' after a value: write 'x not in xs', or 'not x' before the value")
+    if at_compare(p):
+      perr(&p, ln, "comparisons can't be chained; use 'and'")
+      return blank_node()
+  elif at_kw(p, "not"):
+    perr(&p, cur_line(p), "'not' after a value: write 'x not in xs', or 'not x' before the value")
+    return blank_node()
   return left
 
 # Whether e can be read again for its length without a different value or effects: a name, and fields
@@ -3867,12 +4025,12 @@ fn parse_binary(var p: Parser, level: Int) -> Node:
 fn bin_climb(var p: Parser, lo: Int, own first: Node) -> Node:
   var left = first
   var lv = bin_level(p)
-  while lv >= lo:
+  while not p.dead and lv >= lo:
     let ln = cur_line(p)
     let op = take_v(&p)
     var r = parse_unary(&p)
     var nx = bin_level(p)
-    while nx > lv:
+    while not p.dead and nx > lv:
       r = bin_climb(&p, lv + 1, r)
       nx = bin_level(p)
     var nb = new_node(&p, "bin", ln)
@@ -3884,13 +4042,16 @@ fn bin_climb(var p: Parser, lo: Int, own first: Node) -> Node:
   return left
 
 fn parse_unary(var p: Parser) -> Node:
+  if p.dead: return blank_node()
   if at_op(p, "-") or at_op(p, "&"):
     let t = advance(&p)
     var n = new_node(&p, "un", t.line)
     if t.v == "&": n.k = "ref"
     n.op = t.v
     p.depth += 1
-    if p.depth > 4000: too_deep(p.ctx)
+    if p.depth > 4000:
+      perr_deep(&p)
+      return blank_node()
     let e = parse_unary(&p)
     p.depth -= 1
     n.kids.push(e)
@@ -3899,13 +4060,13 @@ fn parse_unary(var p: Parser) -> Node:
 
 fn parse_postfix(var p: Parser) -> Node:
   var e = parse_primary(&p)
-  while true:
-    if p.toks[p.i].k != "op": return e
+  while not p.dead:
+    if p.toks[min(p.i, p.toks.len - 1)].k != "op": return e
     if at_op(p, "("):
       let ln = take_line(&p)
       var c = new_node(&p, "call", ln)
       c.kids.push(e)
-      while not at_op(p, ")"):
+      while not p.dead and not at_op(p, ")"):
         var an = new_node(&p, "arg", cur_line(p))
         if (at(p, "name") or at_kw(p, "by")) and pk(p, 1, "op") and pv(p, 1, ":"):
           an.name = take_v(&p)
@@ -3940,14 +4101,18 @@ fn parse_postfix(var p: Parser) -> Node:
       # (xs[..n]: from 0)
       if at_op(p, ".."):
         i = new_node(&p, "int", ln)
-        if pk(p, 1, "op") and pv(p, 1, "]"): report(p.ctx, ln, "a slice of everything is the value itself: write it without [..]")
+        if pk(p, 1, "op") and pv(p, 1, "]"):
+          perr(&p, ln, "a slice of everything is the value itself: write it without [..]")
+          return blank_node()
       else: i = parse_expr(&p)
       if at_op(p, ".."):
         skip(&p)
         var hi = blank_node()
         if at_op(p, "]"):
           # (xs[i..]: to the end, xs.len, of a base that can be read twice)
-          if not slice_base_ok(e): report(p.ctx, ln, "a slice to the end (s[i..]) needs a name, a field or an element before it, read twice for its length; put the value in a variable first, or write s[i..s.len]")
+          if not slice_base_ok(e):
+            perr(&p, ln, "a slice to the end (s[i..]) needs a name, a field or an element before it, read twice for its length; put the value in a variable first, or write s[i..s.len]")
+            return blank_node()
           hi = new_node(&p, "field", ln)
           hi.name = "len"
           let base = fresh_copy(&p, e)
@@ -3985,6 +4150,7 @@ fn parse_postfix(var p: Parser) -> Node:
       e = f
     else:
       return e
+  return e
 
 # The value of an int literal; big = true when it doesn't fit in an Int (an error later).
 fn int_literal(text: Str, var n: Node):
@@ -4009,6 +4175,7 @@ fn int_literal(text: Str, var n: Node):
   n.big = big
 
 fn parse_primary(var p: Parser) -> Node:
+  if p.dead: return blank_node()
   let t = advance(&p)
   if t.k == "int":
     var n = new_node(&p, "int", t.line)
@@ -4036,7 +4203,9 @@ fn parse_primary(var p: Parser) -> Node:
       elif rest == "0": ch = 0
     elif body.len == 1 and body[0] < 128:
       ch = int(body[0])
-    if ch < 0: report(p.ctx, t.line, t.v + " isn't a single ASCII character (Byte literals are like 'a', '\\n', '\\'')")
+    if ch < 0:
+      perr(&p, t.line, t.v + " isn't a single ASCII character (Byte literals are like 'a', '\\n', '\\'')")
+      return blank_node()
     var n = new_node(&p, "char", t.line)
     n.ival = ch
     return n
@@ -4054,13 +4223,15 @@ fn parse_primary(var p: Parser) -> Node:
     return n
   if t.k == "kw" and t.v == "nil": return new_node(&p, "nil", t.line)
   if t.k == "op" and t.v == "(":
-    if at_op(p, ")"): report(p.ctx, t.line, "() isn't a value: a tuple has at least two elements, like (a, b)")
+    if at_op(p, ")"):
+      perr(&p, t.line, "() isn't a value: a tuple has at least two elements, like (a, b)")
+      return blank_node()
     var e = parse_expr(&p)
     parse_handled(&p, &e)
     if at_op(p, ","):
       # a tuple (a, b): a call that builds the generic struct "2tuple" (tuple_ty)
       var elems: [Node] = [e]
-      while accept_op(&p, ","):
+      while not p.dead and accept_op(&p, ","):
         if at_op(p, ")"): break
         var x = parse_expr(&p)
         parse_handled(&p, &x)
@@ -4071,11 +4242,13 @@ fn parse_primary(var p: Parser) -> Node:
     return e
   if t.k == "op" and t.v == "[":
     var n = new_node(&p, "list", t.line)
-    while not at_op(p, "]"):
+    while not p.dead and not at_op(p, "]"):
       var x = parse_expr(&p)
       parse_handled(&p, &x)
       if at_kw(p, "for"):
-        if n.kids.len > 0: report(p.ctx, cur_line(p), "a list comprehension has one value before its 'for': [e for x in xs]")
+        if n.kids.len > 0:
+          perr(&p, cur_line(p), "a list comprehension has one value before its 'for': [e for x in xs]")
+          return blank_node()
         return parse_compr(&p, t.line, x, blank_node(), false)
       n.kids.push(x)
       if not accept_op(&p, ","): break
@@ -4083,7 +4256,7 @@ fn parse_primary(var p: Parser) -> Node:
     return n
   if t.k == "op" and t.v == "{{":
     var n = new_node(&p, "map", t.line)
-    while not at_op(p, "}}"):
+    while not p.dead and not at_op(p, "}}"):
       var pair = new_node(&p, "pair", cur_line(p))
       var k = parse_expr(&p)
       if n.kids.len == 0 and not at_op(p, ":"):
@@ -4091,7 +4264,9 @@ fn parse_primary(var p: Parser) -> Node:
         parse_handled(&p, &k)
         if at_kw(p, "for"): return parse_compr(&p, t.line, k, blank_node(), true)
         return parse_setlit(&p, t.line, k)
-      if not at_op(p, ":"): report(p.ctx, cur_line(p), "this map literal has an element without a ':'; every element of a map literal is k: v (a set literal {{a, b}} has none)")
+      if not at_op(p, ":"):
+        perr(&p, cur_line(p), "this map literal has an element without a ':'; every element of a map literal is k: v (a set literal {{a, b}} has none)")
+        return blank_node()
       expect(&p, "op", ":", "")
       var v = parse_expr(&p)
       parse_handled(&p, &v)
@@ -4102,18 +4277,21 @@ fn parse_primary(var p: Parser) -> Node:
       if not accept_op(&p, ","): break
     expect(&p, "op", "}}", "")
     return n
-  report(p.ctx, t.line, "expected an expression, found " + desc(t))
+  perr(&p, t.line, "expected an expression, found " + desc(t))
+  return blank_node()
   return new_node(&p, "nil", t.line)
 
 # The rest of a set literal {a, b, c} after its first element.
 fn parse_setlit(var p: Parser, line: Int, own first: Node) -> Node:
   var n = new_node(&p, "setlit", line)
   n.kids.push(first)
-  while accept_op(&p, ","):
+  while not p.dead and accept_op(&p, ","):
     if at_op(p, "}}"): break
     var x = parse_expr(&p)
     parse_handled(&p, &x)
-    if at_op(p, ":"): report(p.ctx, cur_line(p), "this set literal {{a, b}} has an element with a ':'; a map literal has one in every element: {{k: v}}")
+    if at_op(p, ":"):
+      perr(&p, cur_line(p), "this set literal {{a, b}} has an element with a ':'; a map literal has one in every element: {{k: v}}")
+      return blank_node()
     n.kids.push(x)
   expect(&p, "op", "}}", "'}}' to end the set literal")
   return n
@@ -4229,7 +4407,7 @@ fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
   # (the text so far, plain runs copied in one piece)
   var buf = ""
   var i = 0
-  while i < raw.len:
+  while not p.dead and i < raw.len:
     let c = raw[i]
     if c == '\\':
       var nxt = -1
@@ -4237,7 +4415,8 @@ fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
       if nxt < 0:
         var shown = ""
         if i + 1 < raw.len: shown = raw[i + 1..min(i + 1 + utf8_len(raw[i + 1]), raw.len)]
-        report(p.ctx, line, "unknown escape '\\" + shown + "' in string")
+        perr(&p, line, "unknown escape '\\" + shown + "' in string")
+        return
       buf += escape_text(nxt)
       i += 2
     elif c == '{':
@@ -4246,7 +4425,9 @@ fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
         i += 2
         continue
       let j = scan_interp(raw, i + 1) - 1   # the matching '}'
-      if j < 0: report(p.ctx, line, "unclosed '{{' in string (write '{{{{' for a literal brace)")
+      if j < 0:
+        perr(&p, line, "unclosed '{{' in string (write '{{{{' for a literal brace)")
+        return
       var inner = strip(raw[i + 1..j])
       # "{") and s.endswith("}") is one string interpolating the string ") and s.endswith(": a brace
       # meant literally. A string that is nothing but one interpolation of a string literal gains
@@ -4258,7 +4439,8 @@ fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
           if inner[q] == '\\': q += 1
           q += 1
       if i == 0 and j == raw.len - 1 and inner.len >= 2 and inner[0] == '"' and q == inner.len - 1:
-        report(p.ctx, line, "this '{{' starts an interpolation of just a string, so it's a brace meant literally: write '{{{{' for '{{' and '}}}}' for '}}' (\"{{{{\" is a one-brace string)")
+        perr(&p, line, "this '{{' starts an interpolation of just a string, so it's a brace meant literally: write '{{{{' for '{{' and '}}}}' for '}}' (\"{{{{\" is a one-brace string)")
+        return
       var zero = ""
       var width = ""
       var prec = -1
@@ -4309,14 +4491,23 @@ fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
           hexa = hx
           if pr != -2: prec = small_number(prs)
           if width != "" and small_number(width) > 1000:
-            report(p.ctx, line, "format width " + width + " is too large (at most 1000)")
-          if prec > 100: report(p.ctx, line, "format precision " + strip_zeros(prs) + " is too large (at most 100)")
-      if inner.len == 0: report(p.ctx, line, "empty '{{}}' in string")
+            perr(&p, line, "format width " + width + " is too large (at most 1000)")
+            return
+          if prec > 100:
+            perr(&p, line, "format precision " + strip_zeros(prs) + " is too large (at most 100)")
+            return
+      if inner.len == 0:
+        perr(&p, line, "empty '{{}}' in string")
+        return
       if buf.len > 0:
         var tx = new_node(&p, "text", line)
         swap(&tx.v, &buf)
         n.kids.push(tx)
-      var toks = lex(p.ctx, inner, line, 0)
+      var toks = lex_q(p.ctx, inner, line, 0, p.quiet)
+      if toks.len == 0:
+        p.dead = true
+        p.i = p.toks.len - 1
+        return
       for var tk in toks: tk.line = line
       let save_i = p.i
       swap(&p.toks, &toks)
@@ -4326,6 +4517,9 @@ fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
       expect(&p, "NL", "", "'}}'")
       swap(&p.toks, &toks)
       p.i = save_i
+      if p.dead:
+        p.i = p.toks.len - 1
+        return
       var part = new_node(&p, "part", line)
       part.kids.push(e)
       part.name = zero
@@ -4340,7 +4534,8 @@ fn parse_interp(var p: Parser, raw: Str, line: Int, var n: Node):
         buf += "}}"
         i += 2
         continue
-      report(p.ctx, line, "single '}}' in string (write '}}}}' for a literal brace)")
+      perr(&p, line, "single '}}' in string (write '}}}}' for a literal brace)")
+      return
     else:
       var k = i + 1
       while k < raw.len and raw[k] != '\\' and raw[k] != '{' and raw[k] != '}': k += 1
@@ -24050,23 +24245,31 @@ type Soa:
   cname: {Str: Str}       # P -> its cold struct (P_cold)
   cpart: {Str: Str}       # P -> the list struct's field holding the cold part (soa_cold)
   fns: {Str: Bool}        # the program's functions, structs, variants: callees a [P] may go to
-  touch: {Str: Int}       # while measuring a loop: "P|field" -> 1
   cost_aos: {Str: Int}    # P -> what its loops cost as one list
   loops: {Str: [Str]}     # P -> each loop's weight and fields: "w|f1,f2"
-  par: Int = 0            # inside a par loop's body
   nid: Int = 0            # ids for the nodes the rewrite makes (negative, below the checker's own)
   nt: Int = 0             # temporaries made (soa__t<n>, soa__i<n>)
-  xvars: {Str: Str} = {}  # while measuring: a for loop's variable over a [P] -> P
   mode: Str = ""          # VU_SOA: "full" or "hotcold" forces that layout where the rewrite is possible
-  pvars: {Str: Str} = {}  # in the function being checked: a variable whose type has [P] in it -> P
-  okid: {Int: Bool} = {}
   subp: {Str: Str} = {}   # while rewriting a for loop's body: its variable -> P, when only x.f is used
   subb: {Str: Node} = {}  # ... -> the list it goes through
   subi: {Str: Str} = {}   # ... -> the index variable
-  pctr: Str = ""          # the counter of the par loop being checked
-  pw: [Str] = []          # the split lists its body writes elements of
   generic: {Str: Bool} = {} # the generic functions' names
   parsub: {Str: Str} = {} # in a par loop's body: "e.part" -> the variable that part is swapped into  # [P] nodes the statement around them makes allowed (e.push(v) as a statement)
+
+# A function's walk (soa_check), on its own: the candidates it rules out (marks), and its state.
+# (soa_of, on the walk, reads Soa.bad as it was before the functions were walked: a mark rules out only
+# the candidate whose [P] the node has, so the candidates every function's walk rules out together are
+# the same whether or not a walk sees the marks of those before it, and each walk can run on its own)
+type SoaW:
+  marks: {Str: Bool} = {}
+  okid: {Int: Bool} = {}  # [P] nodes the statement around them makes allowed (e.push(v) as a statement)
+  par: Int = 0            # inside a par loop's body
+  pctr: Str = ""          # the counter of the par loop being checked
+  pw: [Str] = []          # the split lists its body writes elements of
+  pvars: {Str: Str} = {}  # a variable whose type has [P] in it -> P
+
+fn soa_wmark(var w: SoaW, p: Str):
+  if p != "": w.marks[p] = true
 
 # Every file's items take part: load_program has already given every name and type its full name
 # (geo__P, [geo__P]) wherever it's written, so the rewrite sees one program.
@@ -24204,7 +24407,7 @@ fn soa_any(items: [Node]) -> Bool:
   return false
 
 fn soa_new() -> Soa:
-  return Soa([], {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})
+  return Soa([], {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})
 
 # Which candidates are split, and how; whether any is.
 fn soa_analyze(var s: Soa, items: [Node], own ety: {Int: Str}, json: [Str], targs: [Str]) -> Bool:
@@ -24257,23 +24460,41 @@ fn soa_analyze(var s: Soa, items: [Node], own ety: {Int: Str}, json: [Str], targ
     for p in soa_mentions(s, t): soa_mark(&s, p)
   # (once every candidate is ruled out, the answer is no: marks are never taken back)
   if soa_all_bad(s): return false
-  for it in items:
+  var fis: [Int] = []
+  for ii in 0..items.len:
+    let it = items[ii]
     if not soa_main_item(it):
       soa_foreign(&s, it)
       continue
     if it.k == "fn" and (it.op == "extern" or it.op == "export"): soa_bad_types(&s, it)
     elif it.k == "impl" or it.k == "interface" or it.k == "iface" or it.k == "extern" or it.k == "const": soa_bad_types(&s, it)
     elif it.k == "type" or it.k == "enum": soa_fields_ok(&s, it)
-    if it.k == "fn":
-      if soa_all_bad(s): return false
-      s.pvars = {}
-      soa_pvars(&s, it)
-      soa_check(&s, it, "", blank_node())
+    if it.k == "fn": fis.push(ii)
+  if soa_all_bad(s): return false
+  # each function's walk (soa_fn_marks), on the par pool for PAR_MIN functions or more
+  var ms: [[Str]] = []
+  for i in 0..fis.len: ms.push([])
+  if fis.len < PAR_MIN:
+    for i in 0..fis.len: ms[i] = soa_fn_marks(s, items[fis[i]])
+  else:
+    par for i in 0..fis.len:
+      ms[i] = soa_fn_marks(s, items[fis[i]])
+  for i in 0..fis.len:
+    for p in ms[i]: soa_mark(&s, p)
   if soa_all_bad(s): return false
   soa_choose(&s, items)
   for p in s.cands:
     if not (p in s.bad): return true
   return false
+
+fn soa_fn_marks(s: Soa, it: Node) -> [Str]:
+  var w = SoaW()
+  soa_pvars(s, &w, it)
+  soa_check(s, &w, it, "", blank_node())
+  var out: [Str] = []
+  for p in s.cands:
+    if p in w.marks: out.push(p + "")
+  return out
 
 fn soa_all_bad(s: Soa) -> Bool:
   for p in s.cands:
@@ -24327,35 +24548,35 @@ fn soa_fields_ok(var s: Soa, it: Node):
 # The variables a function declares whose type has a [P] in it (parameters, typed lets, lets of such a
 # value, loop variables over a list of them): any use of one that the first pass didn't type (code
 # it generated another way) rules P out, as the rewrite would miss it.
-fn soa_pvars(var s: Soa, n: Node):
+fn soa_pvars(s: Soa, var w: SoaW, n: Node):
   if n.k == "if" and n.op == "parmap":
-    soa_pvars(&s, n.kids[1])
+    soa_pvars(s, &w, n.kids[1])
     return
   if n.k == "param" or n.k == "let":
     var t = n.ty + ""
     if n.k == "let" and t == "" and n.kids.len > 0: t = s.ety.get(n.kids[0].id, "")
-    for q in soa_mentions(s, t): s.pvars[n.name] = q + ""
+    for q in soa_mentions(s, t): w.pvars[n.name] = q + ""
   if n.k == "each" and n.kids.len > 0:
     let en = n.name2 if n.name2 != "" else n.name
-    for q in soa_mentions(s, s.ety.get(n.kids[0].id, "")): s.pvars[en] = q + ""
-  for k in n.kids: soa_pvars(&s, k)
+    for q in soa_mentions(s, s.ety.get(n.kids[0].id, "")): w.pvars[en] = q + ""
+  for k in n.kids: soa_pvars(s, &w, k)
 
-fn soa_check(var s: Soa, n: Node, ctx: Str, up: Node):
+fn soa_check(s: Soa, var w: SoaW, n: Node, ctx: Str, up: Node):
   # (a parallel map, parmap_wrap in c1_front.vu: judged by its loop as written, which the first pass
   # typed whichever form it compiled; soa_stmt keeps the parallel form only where the rewrite leaves
   # that loop as it is)
   if n.k == "if" and n.op == "parmap":
-    soa_check(&s, n.kids[1], "if", n)
+    soa_check(s, &w, n.kids[1], "if", n)
     return
-  if n.k == "name" and n.name in s.pvars and not (n.id in s.ety): soa_mark(&s, s.pvars[n.name] + "")
+  if n.k == "name" and n.name in w.pvars and not (n.id in s.ety): soa_wmark(&w, w.pvars[n.name] + "")
   # a generic function made a value at a type with [P] in it (its instance isn't one of the copies)
   if n.k == "name" and n.name in s.generic and ctx != "callee":
-    for q in soa_mentions(s, s.ety.get(n.id, "")): soa_mark(&s, q)
+    for q in soa_mentions(s, s.ety.get(n.id, "")): soa_wmark(&w, q)
   let p = soa_of(s, n)
-  if p != "" and not soa_ok_in(s, n, ctx, up): soa_mark(&s, p)
+  if p != "" and not soa_ok_in(s, w, n, ctx, up): soa_wmark(&w, p)
   # a list literal making a [P] with elements, or [v] * n
-  if p != "" and n.k == "list" and n.kids.len > 0: soa_mark(&s, p)
-  if n.k == "bin" and p != "": soa_mark(&s, p)
+  if p != "" and n.k == "list" and n.kids.len > 0: soa_wmark(&w, p)
+  if n.k == "bin" and p != "": soa_wmark(&w, p)
   if n.k == "index":
     let q = soa_of(s, n.kids[0])
     if q != "":
@@ -24363,50 +24584,50 @@ fn soa_check(var s: Soa, n: Node, ctx: Str, up: Node):
       var gather = true
       if ctx == "field" and soa_is_field(s, q, up.name): gather = false
       if ctx == "store": gather = false
-      if ctx == "ref" or ctx == "field": soa_mark(&s, q)   # (&ps[i], or a method called on an element)
-      if not soa_simple(n.kids[0]) or not soa_simple(n.kids[1]): soa_mark(&s, q)
+      if ctx == "ref" or ctx == "field": soa_wmark(&w, q)   # (&ps[i], or a method called on an element)
+      if not soa_simple(n.kids[0]) or not soa_simple(n.kids[1]): soa_wmark(&w, q)
       # in a par loop: e a variable indexed by the loop's counter (each part is then swapped out
       # into a variable of its own for the loop, which rule 6 lets each iteration own an element of)
       # (a list the body only reads is an outside value, read at any index)
-      if s.par > 0 and (n.kids[0].k != "name" or has_str(s.pw, n.kids[0].name)) and (n.kids[0].k != "name" or n.kids[1].k != "name" or n.kids[1].name != s.pctr): soa_mark(&s, q)
-      if gather and ctx == "field": soa_mark(&s, q)
+      if w.par > 0 and (n.kids[0].k != "name" or has_str(w.pw, n.kids[0].name)) and (n.kids[0].k != "name" or n.kids[1].k != "name" or n.kids[1].name != w.pctr): soa_wmark(&w, q)
+      if gather and ctx == "field": soa_wmark(&w, q)
   if n.k == "each":
     let q = soa_of(s, n.kids[0])
-    if q != "" and (n.flag or not soa_simple(n.kids[0])): soa_mark(&s, q)
+    if q != "" and (n.flag or not soa_simple(n.kids[0])): soa_wmark(&w, q)
   if n.k == "exprstmt" and n.kids[0].k == "call" and n.kids[0].kids[0].k == "field":
     # e.push(v), e.pop(), e.reserve(n), e.truncate(n) as statements: made per part
     let c = n.kids[0]
     let r = c.kids[0].kids[0]
     let q = soa_of(s, r)
     if q != "" and soa_list_method(c.kids[0].name) == 1:
-      s.okid[r.id] = true
-      if not soa_simple(r): soa_mark(&s, q)
+      w.okid[r.id] = true
+      if not soa_simple(r): soa_wmark(&w, q)
       for i in 1..c.kids.len:
-        if c.kids[i].name != "": soa_mark(&s, q)
+        if c.kids[i].name != "": soa_wmark(&w, q)
   if n.k == "call":
     let f = n.kids[0]
     if f.k == "field":
       let q = soa_of(s, f.kids[0])
-      if q != "" and soa_list_method(f.name) == 2: soa_mark(&s, q)
+      if q != "" and soa_list_method(f.name) == 2: soa_wmark(&w, q)
     if f.k == "name" and not (f.name in s.fns) and not s.ety.get(f.id, "").startswith("<") and f.name != "swap" and f.name != "share":
       # a built-in function given a value with [P] in its type reads what's in it
       for i in 1..n.kids.len:
         if n.kids[i].kids.len > 0:
-          for q in soa_mentions(s, s.ety.get(n.kids[i].kids[0].id, "")): soa_mark(&s, q)
+          for q in soa_mentions(s, s.ety.get(n.kids[i].kids[0].id, "")): soa_wmark(&w, q)
   var saved_ctr = ""
   var saved_pw: [Str] = []
   if n.k == "range" and n.is_par:
-    s.par += 1
-    saved_ctr = s.pctr + ""
-    s.pctr = n.name + ""
-    saved_pw = copy_strs(s.pw)
-    var w: [Str] = []
-    soa_par_written(s, n.kids[n.kids.len - 1], &w)
-    s.pw = w
+    w.par += 1
+    saved_ctr = w.pctr + ""
+    w.pctr = n.name + ""
+    saved_pw = copy_strs(w.pw)
+    var pw: [Str] = []
+    soa_par_written(s, n.kids[n.kids.len - 1], &pw)
+    w.pw = pw
   # (the first kid's context worked out once; the others' is n.k)
   for i in 0..n.kids.len:
     if i > 0:
-      soa_check(&s, n.kids[i], n.k, n)
+      soa_check(s, &w, n.kids[i], n.k, n)
       continue
     var kc = n.k + ""
     if n.k == "index": kc = "base"
@@ -24414,19 +24635,19 @@ fn soa_check(var s: Soa, n: Node, ctx: Str, up: Node):
     if n.k == "assign" and n.op == "=" and n.kids[0].k == "index": kc = "store"
     if n.k == "call": kc = "callee"
     if n.k == "each": kc = "iter"
-    soa_check(&s, n.kids[i], kc, n)
+    soa_check(s, &w, n.kids[i], kc, n)
   if n.k == "range" and n.is_par:
-    s.par -= 1
-    s.pctr = saved_ctr
-    s.pw = saved_pw
+    w.par -= 1
+    w.pctr = saved_ctr
+    w.pw = saved_pw
 
 fn soa_is_field_of(s: Soa, f: Node) -> Bool:
   let q = soa_of(s, f.kids[0].kids[0])
   return q != "" and soa_is_field(s, q, f.name)
 
 # Whether a [P] value n may stand where it is (ctx: the kind of node holding it, up: that node).
-fn soa_ok_in(s: Soa, n: Node, ctx: Str, up: Node) -> Bool:
-  if n.id in s.okid: return true
+fn soa_ok_in(s: Soa, w: SoaW, n: Node, ctx: Str, up: Node) -> Bool:
+  if n.id in w.okid: return true
   if ctx == "base": return true                                  # e[i] (checked at the index)
   if ctx == "iter": return soa_simple(n)                         # for x in e
   if ctx == "field": return up.name == "len" or soa_list_method(up.name) == 0   # e.len, user methods
@@ -24445,8 +24666,23 @@ fn soa_list_method(m: Str) -> Int:
 
 fn soa_choose(var s: Soa, items: [Node]):
   s.loops = {}
-  for it in items:
-    if it.k == "fn" and soa_main_item(it): soa_loops(&s, it, 0)
+  # each function's loops (soa_fn_loops), on the par pool for PAR_MIN functions or more, then their
+  # entries in order
+  var fis: [Int] = []
+  for ii in 0..items.len:
+    if items[ii].k == "fn" and soa_main_item(items[ii]): fis.push(ii)
+  var rs: [SoaL] = []
+  for i in 0..fis.len: rs.push(SoaL())
+  if fis.len < PAR_MIN:
+    for i in 0..fis.len: rs[i] = soa_fn_loops(s, items[fis[i]])
+  else:
+    par for i in 0..fis.len:
+      rs[i] = soa_fn_loops(s, items[fis[i]])
+  for i in 0..fis.len:
+    for j in 0..rs[i].ps.len:
+      let p = rs[i].ps[j]
+      if not (p in s.loops): s.loops[p] = []
+      s.loops[p].push(rs[i].ls[j] + "")
   for p in copy_strs(s.cands):
     if p in s.bad: continue
     let fs = copy_strs(s.flds[p])
@@ -24548,71 +24784,82 @@ fn soa_branchy(n: Node) -> Int:
 
 # Each loop's weight and the fields of each P it reads per element (a loop that pushes to a [P], as
 # one filling it, isn't counted).
-fn soa_loops(var s: Soa, n: Node, depth: Int):
+# A function's loops measured (soa_choose), on its own: each loop's entry for s.loops, in order, with
+# its candidate (ps[i] gets ls[i]), and the walk's state.
+type SoaL:
+  ps: [Str] = []
+  ls: [Str] = []
+  touch: {Str: Int} = {}   # while measuring a loop: "P|field" -> 1
+  xvars: {Str: Str} = {}   # while measuring: a for loop's variable over a [P] -> P
+
+fn soa_fn_loops(s: Soa, it: Node) -> SoaL:
+  var w = SoaL()
+  soa_loops(s, &w, it, 0)
+  return w
+
+fn soa_loops(s: Soa, var w: SoaL, n: Node, depth: Int):
   if n.k == "if" and n.op == "parmap":
-    soa_loops(&s, n.kids[1], depth)
+    soa_loops(s, &w, n.kids[1], depth)
     return
   var d = depth
   if n.k == "range" or n.k == "each" or n.k == "while":
-    s.touch = {}
-    s.xvars = {}
+    w.touch = {}
+    w.xvars = {}
     var pushes = false
     if n.k == "each":
       let q = soa_of(s, n.kids[0])
-      if q != "": s.xvars[(n.name2 if n.name2 != "" else n.name)] = q
-    for k in n.kids: soa_touch(&s, k, &pushes)
+      if q != "": w.xvars[(n.name2 if n.name2 != "" else n.name)] = q
+    for k in n.kids: soa_touch(s, &w, k, &pushes)
     if not pushes:
-      var w = 1
-      for i in 0..depth: w *= 4
+      var wt = 1
+      for i in 0..depth: wt *= 4
       var br = ""
       if soa_branchy(n.kids[n.kids.len - 1]) >= 2: br = "|b"
       if n.k == "range" and n.is_par: br = "|p"
-      # (the candidates the loop touched, from s.touch's keys "P|f", in s.cands' order)
+      # (the candidates the loop touched, from w.touch's keys "P|f", in s.cands' order)
       var tp: {Str: Bool} = {}
-      for key, _ in s.touch: tp[key[0..find_byte(key, '|', 0)]] = true
+      for key, _ in w.touch: tp[key[0..find_byte(key, '|', 0)]] = true
       for p in copy_strs(s.cands):
         if not (p in tp): continue
         var used: [Str] = []
         for f in copy_strs(s.flds[p]):
-          if (p + "|" + f) in s.touch: used.push(f + "")
+          if (p + "|" + f) in w.touch: used.push(f + "")
         if used.len > 0:
-          var l: [Str] = []
-          if p in s.loops: l = copy_strs(s.loops[p])
-          l.push("{w}|" + ",".join(used) + br)
-          s.loops[p] = l
+          w.ps.push(p + "")
+          w.ls.push("{wt}|" + ",".join(used) + br)
     d += 1
-  for k in n.kids: soa_loops(&s, k, d)
+  for k in n.kids: soa_loops(s, &w, k, d)
 
-fn soa_all_fields(var s: Soa, p: Str):
-  for f in copy_strs(s.flds[p]): s.touch[p + "|" + f] = 1
+fn soa_all_fields(s: Soa, var w: SoaL, p: Str):
+  for f in copy_strs(s.flds[p]): w.touch[p + "|" + f] = 1
 
-fn soa_touch(var s: Soa, n: Node, var pushes: Bool):
+fn soa_touch(s: Soa, var w: SoaL, n: Node, var pushes: Bool):
   if n.k == "if" and n.op == "parmap":
-    soa_touch(&s, n.kids[1], &pushes)
+    soa_touch(s, &w, n.kids[1], &pushes)
     return
   if n.k == "return": return   # (runs once, not on every pass)
   if n.k == "each":
     let q = soa_of(s, n.kids[0])
-    if q != "": s.xvars[(n.name2 if n.name2 != "" else n.name)] = q
+    if q != "": w.xvars[(n.name2 if n.name2 != "" else n.name)] = q
   if n.k == "field" and n.kids.len > 0 and n.kids[0].k == "index":
     let q = soa_of(s, n.kids[0].kids[0])
     if q != "" and soa_is_field(s, q, n.name):
-      s.touch[q + "|" + n.name] = 1
-      soa_touch(&s, n.kids[0].kids[1], &pushes)
+      w.touch[q + "|" + n.name] = 1
+      soa_touch(s, &w, n.kids[0].kids[1], &pushes)
       return
-  if n.k == "field" and n.kids.len > 0 and n.kids[0].k == "name" and n.kids[0].name in s.xvars:
-    let q = s.xvars[n.kids[0].name] + ""
+  if n.k == "field" and n.kids.len > 0 and n.kids[0].k == "name" and n.kids[0].name in w.xvars:
+    let q = w.xvars[n.kids[0].name] + ""
     if soa_is_field(s, q, n.name):
-      s.touch[q + "|" + n.name] = 1
+      w.touch[q + "|" + n.name] = 1
       return
   if n.k == "index":
     let q = soa_of(s, n.kids[0])
-    if q != "": soa_all_fields(&s, q)
-  if n.k == "name" and n.name in s.xvars:
-    let q = s.xvars[n.name] + ""
-    soa_all_fields(&s, q)
+    if q != "": soa_all_fields(s, &w, q)
+  if n.k == "name" and n.name in w.xvars:
+    let q = w.xvars[n.name] + ""
+    soa_all_fields(s, &w, q)
   if n.k == "call" and n.kids[0].k == "field" and n.kids[0].name == "push" and soa_of(s, n.kids[0].kids[0]) != "": pushes = true
-  for k in n.kids: soa_touch(&s, k, &pushes)
+  for k in n.kids: soa_touch(s, &w, k, &pushes)
 
 # ---- the rewrite
 
@@ -29915,6 +30162,9 @@ type Res:
   # (only read to tell a local from a module's name) aren't kept
   plain: Bool = false
   live: {Str: Int} = {}   # each name in scopes: in how many of them (one lookup for res_local)
+  # (quiet, on the par pool: an error isn't reported but sets bad, and resolution goes on: res_mods)
+  quiet: Bool = false
+  bad: Bool = false
 
 fn res_local(r: Res, name: Str) -> Bool:
   return name in r.live
@@ -29937,7 +30187,7 @@ fn is_builtin_type_name(n: Str) -> Bool:
   return n == "Int" or n == "Float" or n == "Bool" or n == "Byte" or n == "Str" or n == "Fs" or n == "Net" or n == "Os" or n == "Ffi" or n == "Conn" or n == "Listener" or n == "Chan"
 
 # The names in a type (a string like {Str: [geo.Point]}) renamed for this file.
-fn res_ty(r: Res, all_own: [{Str: Str}], ctx: Ctx, t: Str, line: Int) -> Str:
+fn res_ty(var r: Res, all_own: [{Str: Str}], ctx: Ctx, t: Str, line: Int) -> Str:
   if t == "" or t[0] == '~': return t
   # (in a plain file every name stands for itself: only a module's name, before a dot, is looked at)
   if r.plain and find_byte(t, '.', 0) < 0: return t
@@ -29956,9 +30206,17 @@ fn res_ty(r: Res, all_own: [{Str: Str}], ctx: Ctx, t: Str, line: Int) -> Str:
     if dot >= 0:
       let mod = n[0..dot]
       let nm = n[dot + 1..n.len]
-      if not (mod in r.alias): report(ctx, line, "unknown module '" + mod + "' (write 'import " + mod + "' at the top of the file)")
+      if not (mod in r.alias):
+        if not r.quiet: report(ctx, line, "unknown module '" + mod + "' (write 'import " + mod + "' at the top of the file)")
+        r.bad = true
+        out += n
+        continue
       let mi = r.alias[mod]
-      if not (nm in all_own[mi]): report(ctx, line, "module '" + mod + "' has no '" + nm + "'")
+      if not (nm in all_own[mi]):
+        if not r.quiet: report(ctx, line, "module '" + mod + "' has no '" + nm + "'")
+        r.bad = true
+        out += n
+        continue
       out += all_own[mi][nm]
     elif is_builtin_type_name(n) or n in r.tps: out += n
     else:
@@ -29969,7 +30227,9 @@ fn res_ty(r: Res, all_own: [{Str: Str}], ctx: Ctx, t: Str, line: Int) -> Str:
 
 fn res_declare(var r: Res, ctx: Ctx, name: Str, line: Int):
   if r.plain: return
-  if name in r.alias: report(ctx, line, "'" + name + "' is the name of an imported module; use a different name")
+  if name in r.alias:
+    if not r.quiet: report(ctx, line, "'" + name + "' is the name of an imported module; use a different name")
+    r.bad = true
   if not (name in r.scopes[r.scopes.len - 1]): r.live[name] = r.live.get(name, 0) + 1
   r.scopes[r.scopes.len - 1][name] = true
 
@@ -29981,7 +30241,7 @@ fn res_block(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var b: Node):
 fn res_stmt(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var st: Node):
   let k = st.k
   if k == "let":
-    st.ty = res_ty(r, all_own, ctx, st.ty, st.line)
+    st.ty = res_ty(&r, all_own, ctx, st.ty, st.line)
     res_expr(&r, all_own, ctx, &st.kids[0])
     res_declare(&r, ctx, st.name, st.line)
   elif k == "exprstmt" or k == "return" or k == "fail" or k == "spawn":
@@ -30045,12 +30305,12 @@ fn res_expr(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var e: Node):
       if not res_local(r, e.name): e.name = r.frm[e.name] + ""
     return
   if e.k == "typearg":
-    e.ty = res_ty(r, all_own, ctx, e.ty, e.line)
+    e.ty = res_ty(&r, all_own, ctx, e.ty, e.line)
     return
   if e.k == "lambda":
     for pi in 0..e.kids[0].kids.len:
-      e.kids[0].kids[pi].ty = res_ty(r, all_own, ctx, e.kids[0].kids[pi].ty, e.kids[0].kids[pi].line)
-    e.ret = res_ty(r, all_own, ctx, e.ret, e.line)
+      e.kids[0].kids[pi].ty = res_ty(&r, all_own, ctx, e.kids[0].kids[pi].ty, e.kids[0].kids[pi].line)
+    e.ret = res_ty(&r, all_own, ctx, e.ret, e.line)
     for pi in 0..e.kids[0].kids.len:
       if e.kids[0].kids[pi].kids.len > 0: res_expr(&r, all_own, ctx, &e.kids[0].kids[pi].kids[0])
     r.scopes.push({})
@@ -30065,21 +30325,25 @@ fn res_expr(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var e: Node):
   if e.k == "field" and e.kids[0].k == "name" and e.kids[0].name in r.alias and not res_local(r, e.kids[0].name):
     let base = e.kids[0].name + ""
     let mi = r.alias[base]
-    if not (e.name in all_own[mi]): report(ctx, e.line, "module '" + base + "' has no '" + e.name + "'")
+    if not (e.name in all_own[mi]):
+      if not r.quiet: report(ctx, e.line, "module '" + base + "' has no '" + e.name + "'")
+      r.bad = true
+      return
     e.k = "name"
     e.name = all_own[mi][e.name] + ""
     e.kids = []
     return
   if e.k == "field" and e.kids[0].k == "name" and e.kids[0].name in r.modules and not res_local(r, e.kids[0].name) and res_key(r, e.kids[0].name) == "":
-    report(ctx, e.line, "module '" + e.kids[0].name + "' isn't imported in this file; add 'import " + e.kids[0].name + "' at the top")
+    if not r.quiet: report(ctx, e.line, "module '" + e.kids[0].name + "' isn't imported in this file; add 'import " + e.kids[0].name + "' at the top")
+    r.bad = true
   for i in 0..e.kids.len: res_expr(&r, all_own, ctx, &e.kids[i])
 
 # A function's types and body (an interface's signatures have no body; nor do extern functions).
 fn res_fn(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var f: Node):
   for pi in 0..f.kids[0].kids.len:
-    f.kids[0].kids[pi].ty = res_ty(r, all_own, ctx, f.kids[0].kids[pi].ty, f.kids[0].kids[pi].line)
-  f.ret = res_ty(r, all_own, ctx, f.ret, f.line)
-  if f.name2 != "": f.name2 = res_ty(r, all_own, ctx, f.name2, f.line)
+    f.kids[0].kids[pi].ty = res_ty(&r, all_own, ctx, f.kids[0].kids[pi].ty, f.kids[0].kids[pi].line)
+  f.ret = res_ty(&r, all_own, ctx, f.ret, f.line)
+  if f.name2 != "": f.name2 = res_ty(&r, all_own, ctx, f.name2, f.line)
   # (parameters' defaults: constants, named where the function is written)
   for pi in 0..f.kids[0].kids.len:
     if f.kids[0].kids[pi].kids.len > 0: res_expr(&r, all_own, ctx, &f.kids[0].kids[pi].kids[0])
@@ -30092,12 +30356,12 @@ fn res_fn(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var f: Node):
   r.live = {}
 
 # The bounds on an item's type parameters ("T=Shape;U=geo.Show"), with the interfaces renamed.
-fn res_bounds(r: Res, all_own: [{Str: Str}], ctx: Ctx, bounds: Str, line: Int) -> Str:
+fn res_bounds(var r: Res, all_own: [{Str: Str}], ctx: Ctx, bounds: Str, line: Int) -> Str:
   if bounds == "": return ""
   var out: [Str] = []
   for part in bounds.split(";"):
     let eq = find_byte(part, '=', 0)
-    out.push(part[0..eq + 1] + res_ty(r, all_own, ctx, part[eq + 1..part.len], line))
+    out.push(part[0..eq + 1] + res_ty(&r, all_own, ctx, part[eq + 1..part.len], line))
   return join(out, ";")
 
 fn res_items(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var its: [Node]):
@@ -30107,7 +30371,7 @@ fn res_items(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var its: [Node]):
     for tp in its[ii].names:
       if k == "fn" or k == "type" or k == "enum": r.tps[tp] = true
     if (k == "fn" or k == "type" or k == "enum") and its[ii].names.len > 0:
-      its[ii].ty = res_bounds(r, all_own, ctx, its[ii].ty, its[ii].line)
+      its[ii].ty = res_bounds(&r, all_own, ctx, its[ii].ty, its[ii].line)
     if k == "fn":
       res_fn(&r, all_own, ctx, &its[ii])
     elif k == "iface":
@@ -30115,21 +30379,21 @@ fn res_items(var r: Res, all_own: [{Str: Str}], ctx: Ctx, var its: [Node]):
       for tp in its[ii].names: r.tps[tp] = true
       for fi in 0..its[ii].kids.len: res_fn(&r, all_own, ctx, &its[ii].kids[fi])
     elif k == "impl":
-      its[ii].name = res_ty(r, all_own, ctx, its[ii].name, its[ii].line)
-      its[ii].ty = res_ty(r, all_own, ctx, its[ii].ty, its[ii].line)
+      its[ii].name = res_ty(&r, all_own, ctx, its[ii].name, its[ii].line)
+      its[ii].ty = res_ty(&r, all_own, ctx, its[ii].ty, its[ii].line)
       for fi in 0..its[ii].kids.len:
         r.tps = {}
         res_fn(&r, all_own, ctx, &its[ii].kids[fi])
     elif k == "type":
       for fi in 0..its[ii].kids.len:
-        its[ii].kids[fi].ty = res_ty(r, all_own, ctx, its[ii].kids[fi].ty, its[ii].kids[fi].line)
+        its[ii].kids[fi].ty = res_ty(&r, all_own, ctx, its[ii].kids[fi].ty, its[ii].kids[fi].line)
         if its[ii].kids[fi].kids.len > 0: res_expr(&r, all_own, ctx, &its[ii].kids[fi].kids[0])
     elif k == "enum":
       for vi in 0..its[ii].kids.len:
         for fi in 0..its[ii].kids[vi].kids.len:
-          its[ii].kids[vi].kids[fi].ty = res_ty(r, all_own, ctx, its[ii].kids[vi].kids[fi].ty, its[ii].kids[vi].kids[fi].line)
+          its[ii].kids[vi].kids[fi].ty = res_ty(&r, all_own, ctx, its[ii].kids[vi].kids[fi].ty, its[ii].kids[vi].kids[fi].line)
     elif k == "const":
-      if its[ii].ty != "": its[ii].ty = res_ty(r, all_own, ctx, its[ii].ty, its[ii].line)
+      if its[ii].ty != "": its[ii].ty = res_ty(&r, all_own, ctx, its[ii].ty, its[ii].line)
       res_expr(&r, all_own, ctx, &its[ii].kids[0])
 
 # ============================================================================ defaults and named arguments
@@ -30439,13 +30703,22 @@ fn norm_path(p: Str) -> Str:
   if body == "": return "."
   return body
 
-fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, var file_caps: [Str], plain: Bool, var self_free: {Int: Bool}) -> [Node]:
+fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [Pkg], main_deps: {Str: Int}, var file_caps: [Str], plain: Bool, var self_free: {Int: Bool}, pmode: Int) -> [Node]:
   var items: [[Node]] = []
   var mod_names = [""]
   var index: {Str: Int} = {}      # a module's path -> its index
   var prefix_of: {Str: Str} = {}  # a module name -> the path of the module that has it
   var imp_map: [{Str: Int}] = [{}]   # each file: the modules its imports name
   var owners = [-1]                  # each file: the package it's in (-1 the program, -2 std)
+  if pmode == 2:
+    # (VU_PARSE=check: the main file's quiet parse, thrown away; if it found an error, the parse in
+    # order reports it, and the process stops before the panic)
+    let q = parse_mod(ctx.path, src, 0, ctx.json, plain, true)
+    if q.dead:
+      let qt = lex(ctx, src, 0, 0)
+      var qp = Parser(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), qt, 0, 0, 0, plain)
+      let qi = parse_program(&qp)
+      panic("vuc: a quiet parse of " + ctx.path + " found an error the parse in order didn't ({qi.len} items)")
   let toks = lex(ctx, src, 0, 0)
   var p0 = Parser(Ctx(ctx.path, copy_strs(ctx.lines), ctx.json), toks, 0, 0, 0, plain)
   items.push(parse_program(&p0))
@@ -30468,78 +30741,116 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
     mi[0].v = "(library)"   # (not in vu check --index)
     move_nodes(&mi, &items[0])
   let main_name = stem_of(ctx.path)
+  # The modules, found a wave at a time: the imports of the files parsed so far are followed in order
+  # (new files read, numbered and checked as they're found), then the new files are lexed and parsed,
+  # on the par pool when there's enough of them (parse_mods). The first error is the one a walk in
+  # order (each file parsed as soon as it's found) would report: the walk stops at its first error
+  # (derr), the files found before it are parsed, a parse error among them is reported first (in the
+  # files' order: parse_mods), and then the walk's.
   var fi = 0
+  var pend_path: [Str] = []
+  var pend_src: [Str] = []
   while fi < items.len:
-    for ii in 0..items[fi].len:
-      if items[fi][ii].k != "import" or items[fi][ii].name in imp_map[fi]: continue
-      let iname = items[fi][ii].name + ""
-      let iline = items[fi][ii].line
-      let c0 = iname[0]
-      if not ((c0 >= 'a' and c0 <= 'z') or (c0 >= 'A' and c0 <= 'Z')): report(files[fi], iline, "a module's name starts with a letter, so '" + iname + "' can't be imported")
-      if iname == main_name and owners[fi] == -1: report(files[fi], iline, "'" + iname + "' is the main file, which other files can't import")
-      # next to the importing file; else one of its packages (vu.pkg); else the standard library
-      let d = dir_of(files[fi].path)
-      var mpath = iname + ".vu"
-      if d != "": mpath = join_path(d, iname + ".vu")
-      var mowner = owners[fi]
-      if not fs.exists(mpath):
-        var pi = -1
-        if owners[fi] == -1 and iname in main_deps: pi = main_deps[iname]
-        if owners[fi] >= 0 and iname in pkgs[owners[fi]].deps: pi = pkgs[owners[fi]].deps[iname]
-        if pi >= 0:
-          # the package's file is named after it (pg.vu in .../pg), or after the name it's imported as
-          mpath = join_path(pkgs[pi].dir, pkgs[pi].name + ".vu")
-          if not fs.exists(mpath) and iname != pkgs[pi].name: mpath = join_path(pkgs[pi].dir, iname + ".vu")
-          mowner = pi
-          if not fs.exists(mpath):
-            var names = pkgs[pi].name + ".vu"
-            if iname != pkgs[pi].name: names += " or " + iname + ".vu"
-            report(files[fi], iline, "package '" + iname + "' (" + pkgs[pi].source + ") has no " + names + " at its top")
-        else:
-          let spath = join_path(stdd, iname + ".vu")
-          if fs.exists(spath):
-            mpath = spath
-            mowner = -2
+    var derr_f = -1
+    var derr_line = 0
+    var derr_msg = ""
+    while fi < items.len and derr_f < 0:
+      for ii in 0..items[fi].len:
+        if items[fi][ii].k != "import" or items[fi][ii].name in imp_map[fi]: continue
+        let iname = items[fi][ii].name + ""
+        let iline = items[fi][ii].line
+        derr_line = iline
+        let c0 = iname[0]
+        if not ((c0 >= 'a' and c0 <= 'z') or (c0 >= 'A' and c0 <= 'Z')):
+          derr_msg = "a module's name starts with a letter, so '" + iname + "' can't be imported"
+          break
+        if iname == main_name and owners[fi] == -1:
+          derr_msg = "'" + iname + "' is the main file, which other files can't import"
+          break
+        # next to the importing file; else one of its packages (vu.pkg); else the standard library
+        let d = dir_of(files[fi].path)
+        var mpath = iname + ".vu"
+        if d != "": mpath = join_path(d, iname + ".vu")
+        var mowner = owners[fi]
+        if not fs.exists(mpath):
+          var pi = -1
+          if owners[fi] == -1 and iname in main_deps: pi = main_deps[iname]
+          if owners[fi] >= 0 and iname in pkgs[owners[fi]].deps: pi = pkgs[owners[fi]].deps[iname]
+          if pi >= 0:
+            # the package's file is named after it (pg.vu in .../pg), or after the name it's imported as
+            mpath = join_path(pkgs[pi].dir, pkgs[pi].name + ".vu")
+            if not fs.exists(mpath) and iname != pkgs[pi].name: mpath = join_path(pkgs[pi].dir, iname + ".vu")
+            mowner = pi
+            if not fs.exists(mpath):
+              var names = pkgs[pi].name + ".vu"
+              if iname != pkgs[pi].name: names += " or " + iname + ".vu"
+              derr_msg = "package '" + iname + "' (" + pkgs[pi].source + ") has no " + names + " at its top"
+              break
           else:
-            match fs.read(mpath):
-              ok(t): report(files[fi], iline, "module '" + iname + "' can't be read")
-              err(e): report(files[fi], iline, "module '" + iname + "': " + e)
-      if mpath in index:
-        imp_map[fi][iname] = index[mpath]
-        continue
-      if iname in prefix_of and prefix_of[iname] != mpath:
-        report(files[fi], iline, "two different modules are named '" + iname + "' (" + prefix_of[iname] + " and " + mpath + "); rename one, or import a package under another name ('as' in vu.pkg)")
-      let k = files.len
-      if k > 127: report(files[fi], iline, "a program can have at most 127 modules")
-      var msrc = ""
-      match fs.read(mpath):
-        ok(text): msrc = text
-        err(e): report(files[fi], iline, "module '" + iname + "': " + e)
-      let bad = utf8_error(msrc)
-      if bad >= 0:
-        var bl = 1
-        for bi in 0..bad:
-          if msrc[bi] == '\n': bl += 1
-        report(files[fi], iline, "module '" + iname + "' (" + mpath + ") isn't valid UTF-8 text (byte 0x" + hex2(msrc[bad]) + " on line {bl}); save it as UTF-8")
-      msrc = replace_all(msrc, "\r\n", "\n")
-      if msrc.len >= 3 and msrc[0] == 0xEF and msrc[1] == 0xBB and msrc[2] == 0xBF: msrc = msrc[3..msrc.len]
-      if too_many_lines(msrc): report(files[fi], iline, "module '" + iname + "' has more than 16,777,215 lines")
-      index[mpath] = k
-      prefix_of[iname] = mpath + ""
-      imp_map[fi][iname] = k
-      imp_map.push({})
-      owners.push(mowner)
-      let mctx = Ctx(mpath, split_lines(msrc), ctx.json)
-      mod_names.push(iname + "")
-      let mtoks = lex(mctx, msrc, 0, k << 24)
-      # node ids must be unique across files: the caches are keyed by them
-      var pm = Parser(mctx, mtoks, 0, k << 32, 0, plain)
-      items.push(parse_program(&pm))
-      ndef += pm.ndef
-      np_note(pm, &named, &self_free)
-      files.push(Ctx(pm.ctx.path + "", [], pm.ctx.json))
-      swap(&files[files.len - 1].lines, &pm.ctx.lines)
-    fi += 1
+            let spath = join_path(stdd, iname + ".vu")
+            if fs.exists(spath):
+              mpath = spath
+              mowner = -2
+            else:
+              match fs.read(mpath):
+                ok(t): derr_msg = "module '" + iname + "' can't be read"
+                err(e): derr_msg = "module '" + iname + "': " + e
+              break
+        if mpath in index:
+          imp_map[fi][iname] = index[mpath]
+          continue
+        if iname in prefix_of and prefix_of[iname] != mpath:
+          derr_msg = "two different modules are named '" + iname + "' (" + prefix_of[iname] + " and " + mpath + "); rename one, or import a package under another name ('as' in vu.pkg)"
+          break
+        let k = items.len + pend_path.len
+        if k > 127:
+          derr_msg = "a program can have at most 127 modules"
+          break
+        var msrc = ""
+        var rerr = ""
+        match fs.read(mpath):
+          ok(text): msrc = text
+          err(e): rerr = "module '" + iname + "': " + e
+        if rerr != "":
+          derr_msg = rerr
+          break
+        let bad = utf8_error(msrc)
+        if bad >= 0:
+          var bl = 1
+          for bi in 0..bad:
+            if msrc[bi] == '\n': bl += 1
+          derr_msg = "module '" + iname + "' (" + mpath + ") isn't valid UTF-8 text (byte 0x" + hex2(msrc[bad]) + " on line {bl}); save it as UTF-8"
+          break
+        msrc = replace_all(msrc, "\r\n", "\n")
+        if msrc.len >= 3 and msrc[0] == 0xEF and msrc[1] == 0xBB and msrc[2] == 0xBF: msrc = msrc[3..msrc.len]
+        if too_many_lines(msrc):
+          derr_msg = "module '" + iname + "' has more than 16,777,215 lines"
+          break
+        index[mpath] = k
+        prefix_of[iname] = mpath + ""
+        imp_map[fi][iname] = k
+        imp_map.push({})
+        owners.push(mowner)
+        mod_names.push(iname + "")
+        pend_path.push(mpath + "")
+        pend_src.push(msrc)
+      if derr_msg != "": derr_f = fi
+      else: fi += 1
+    if pend_path.len > 0:
+      let k0 = items.len
+      var got = parse_mods(pend_path, pend_src, k0, ctx.json, plain, pmode)
+      for j in 0..got.len:
+        var its: [Node] = []
+        swap(&its, &got[j].items)
+        items.push(its)
+        ndef += got[j].ndef
+        for id in got[j].named_fns: named[id] = true
+        for id in got[j].self_free: self_free[id] = true
+        files.push(Ctx(pend_path[j] + "", [], ctx.json))
+        swap(&files[files.len - 1].lines, &got[j].lines)
+      pend_path = []
+      pend_src = []
+    if derr_f >= 0: report(files[derr_f], derr_line, derr_msg)
   # what each file may receive: everything for the program and std ("std" marks std, which may also
   # make an Ffi to call its own C), the vu.pkg grant for a package
   for o in owners:
@@ -30571,6 +30882,13 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
         for vn in items[k][ii].kids:
           if not (vn.name in table): table[vn.name] = prefix + vn.name
     own.push(table)
+  # Each file's imports checked, in order, up to the first error (ierr_k); the files before it resolved
+  # (res_items), on the par pool when they're big enough (res_mods); then the import error is reported.
+  # That's the first error a walk in order (each file checked and resolved before the next) reports.
+  var rs: [Res] = []
+  var ierr_k = items.len
+  var ierr_line = 0
+  var ierr_msg = ""
   for k in 0..items.len:
     var alias: {Str: Int} = {}
     var frm: {Str: Str} = {}
@@ -30578,28 +30896,42 @@ fn load_program(fs: Fs, ctx: Ctx, src: Str, var files: [Ctx], stdd: Str, pkgs: [
       if imp.k != "import": continue
       var m = k
       if imp.name in imp_map[k]: m = imp_map[k][imp.name]
+      ierr_line = imp.line
       if not imp.flag:
-        if imp.name in own[k]: report(files[k], imp.line, "'" + imp.name + "' is both an imported module and a name defined in this file")
+        if imp.name in own[k]:
+          ierr_msg = "'" + imp.name + "' is both an imported module and a name defined in this file"
+          break
         alias[imp.name] = m
         continue
       for a in imp.names:
-        if not (a in own[m]): report(files[k], imp.line, "module '" + imp.name + "' has no '" + a + "'")
-        if a in own[k]: report(files[k], imp.line, "'" + a + "' is already defined in this file")
-        if a in frm and frm[a] != own[m][a]: report(files[k], imp.line, "'" + a + "' is imported from two modules")
+        if not (a in own[m]):
+          ierr_msg = "module '" + imp.name + "' has no '" + a + "'"
+          break
+        if a in own[k]:
+          ierr_msg = "'" + a + "' is already defined in this file"
+          break
+        if a in frm and frm[a] != own[m][a]:
+          ierr_msg = "'" + a + "' is imported from two modules"
+          break
         frm[a] = own[m][a] + ""
+      if ierr_msg != "": break
+    if ierr_msg != "":
+      ierr_k = k
+      break
     var mods: {Str: Int} = {}
     for mk, mv in prefix_of: mods[mk] = index[mv]
     let rplain = k == 0 and alias.len == 0 and frm.len == 0 and mods.len == 0
-    var r = Res({}, copy_names(own[k]), alias, frm, [], mods, rplain)
-    res_items(&r, own, files[k], &items[k])
-    if k > 0:
-      for ii in 0..items[k].len:
-        let ik = items[k][ii].k
-        if ik == "fn" or ik == "type" or ik == "enum" or ik == "const" or ik == "exttype" or ik == "iface": items[k][ii].name = own[k][items[k][ii].name] + ""
-        if ik == "iface":
-          for si in 0..items[k][ii].kids.len: items[k][ii].kids[si].name = own[k][items[k][ii].kids[si].name] + ""
-        if ik == "enum":
-          for vi in 0..items[k][ii].kids.len: items[k][ii].kids[vi].name = own[k][items[k][ii].kids[vi].name] + ""
+    rs.push(Res({}, copy_names(own[k]), alias, frm, [], mods, rplain))
+  res_mods(&rs, own, files, &items, pmode)
+  if ierr_k < items.len: report(files[ierr_k], ierr_line, ierr_msg)
+  for k in 1..items.len:
+    for ii in 0..items[k].len:
+      let ik = items[k][ii].k
+      if ik == "fn" or ik == "type" or ik == "enum" or ik == "const" or ik == "exttype" or ik == "iface": items[k][ii].name = own[k][items[k][ii].name] + ""
+      if ik == "iface":
+        for si in 0..items[k][ii].kids.len: items[k][ii].kids[si].name = own[k][items[k][ii].kids[si].name] + ""
+      if ik == "enum":
+        for vi in 0..items[k][ii].kids.len: items[k][ii].kids[vi].name = own[k][items[k][ii].kids[vi].name] + ""
   # Each file after the files it imports (depth first from the main file), so a constant or type from
   # a module is known by the time the code importing it is checked.
   var deps: [[Int]] = []
@@ -30629,6 +30961,94 @@ fn np_note(p: Parser, var named: {Int: Bool}, var self_free: {Int: Bool}):
   for id in p.named_fns: named[id] = true
   for id in p.self_free: self_free[id] = true
 
+# A module's file lexed and parsed (load_program): its items, what np_items and gen_fn_node read from
+# its parser, and its lines; dead: a quiet parse found an error (Parser.quiet).
+type ModParse:
+  items: [Node]
+  ndef: Int
+  named_fns: [Int]
+  self_free: [Int]
+  lines: [Str]
+  dead: Bool = false
+
+# (a wave with fewer lines than this is parsed on the calling thread: small programs start no threads)
+const PARSE_PAR_MIN = 4000
+
+# The files paths[j] (module k0 + j), each lexed and parsed with node ids from (k0 + j) << 32 and
+# lines numbered from (k0 + j) << 24, as load_program would one at a time. With PARSE_PAR_MIN lines
+# or more, on the par pool, quietly (Parser.quiet): then the first file whose parse found an error
+# (in the list's order, as files parsed one at a time would stop at) is parsed again, in order, which
+# reports it. pmode (VU_PARSE, for tests): 1 the pool for any number of files, 2 a quiet parse of every
+# file first, on this thread, checked against the parse in order.
+fn parse_mods(paths: [Str], srcs: [Str], k0: Int, json: Bool, plain: Bool, pmode: Int) -> [ModParse]:
+  var res: [ModParse] = []
+  var nl = 0
+  for j in 0..paths.len:
+    res.push(ModParse([], 0, [], [], []))
+    nl += count_lines(srcs[j])
+  if pmode == 2:
+    for j in 0..paths.len:
+      let q = parse_mod(paths[j], srcs[j], k0 + j, json, plain, true)
+      res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false)
+      if q.dead: panic("vuc: a quiet parse of " + paths[j] + " found an error the parse in order didn't")
+    return res
+  if pmode == 0 and (paths.len < 2 or nl < PARSE_PAR_MIN):
+    for j in 0..paths.len: res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false)
+    return res
+  par for j in 0..paths.len:
+    res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, true)
+  for j in 0..paths.len:
+    if res[j].dead:
+      res[j] = parse_mod(paths[j], srcs[j], k0 + j, json, plain, false)
+      panic("vuc: the parse in order of " + paths[j] + " found no error where the quiet one did")
+  return res
+
+fn count_lines(s: Str) -> Int:
+  return s.count("\n")
+
+fn parse_mod(path: Str, src: Str, k: Int, json: Bool, plain: Bool, quiet: Bool) -> ModParse:
+  let mctx = Ctx(path + "", split_lines(src), json)
+  let mtoks = lex_q(mctx, src, 0, k << 24, quiet)
+  if mtoks.len == 0: return ModParse([], 0, [], [], [], true)
+  # node ids must be unique across files: the caches are keyed by them
+  var pm = Parser(mctx, mtoks, 0, k << 32, 0, plain)
+  pm.quiet = quiet
+  var r = ModParse(parse_program(&pm), pm.ndef, [], [], [])
+  r.dead = pm.dead
+  swap(&r.named_fns, &pm.named_fns)
+  swap(&r.self_free, &pm.self_free)
+  swap(&r.lines, &pm.ctx.lines)
+  return r
+
+# The names in files 0..rs.len resolved (res_items, with rs[k] for file k): on the par pool when they
+# have PARSE_PAR_MIN lines or more (or pmode 1, VU_PARSE=par), quietly (Res.quiet); then the first
+# file (in order) whose resolution found an error is resolved again in order, which reports it. Its
+# items may be resolved in part by then, which changes nothing: a name resolved once is resolved to
+# itself again (a module's names have its prefix, and a name in a file can't contain "__").
+fn res_mods(var rs: [Res], own: [{Str: Str}], files: [Ctx], var items: [[Node]], pmode: Int):
+  var nl = 0
+  for k in 0..rs.len: nl += files[k].lines.len
+  if (pmode != 1 and nl < PARSE_PAR_MIN) or rs.len < 2:
+    for k in 0..rs.len: res_items(&rs[k], own, files[k], &items[k])
+    return
+  var bad = [false] * rs.len
+  par for k in 0..rs.len:
+    bad[k] = res_quiet(&rs[k], own, files[k], &items[k])
+  for k in 0..rs.len:
+    if bad[k]:
+      rs[k].quiet = false
+      rs[k].bad = false
+      rs[k].tps = {}
+      rs[k].scopes = []
+      rs[k].live = {}
+      res_items(&rs[k], own, files[k], &items[k])
+      panic("vuc: resolving " + files[k].path + " in order found no error where the quiet pass did")
+
+fn res_quiet(var r: Res, own: [{Str: Str}], ctx: Ctx, var its: [Node]) -> Bool:
+  r.quiet = true
+  res_items(&r, own, ctx, &its)
+  return r.bad
+
 fn visit_file(deps: [[Int]], k: Int, var seen: [Bool], var order: [Int]):
   if seen[k]: return
   seen[k] = true
@@ -30653,7 +31073,10 @@ fn compile_source(fs: Fs, ctx: Ctx, src: Str, var uses_par: Bool, var links: [St
   var file_caps: [Str] = []
   # (with every parallel map off, the parser makes no parallel forms for the generator to skip)
   var self_free: {Int: Bool} = {}
-  var items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps, pm_off, &self_free)
+  # (VU_PARSE, for tests: "par" parses every wave of modules on the pool, "check" checks quiet parses)
+  let pv = os.env("VU_PARSE")
+  let pmode = 1 if pv == "par" else (2 if pv == "check" else 0)
+  var items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &file_caps, pm_off, &self_free, pmode)
   if fj_on: fj_split(&items)
   var g = new_gen(ctx, &files)
   swap(&g.file_caps, &file_caps)
@@ -31855,7 +32278,7 @@ fn pure_cmd(fs: Fs, os: Os, path: Str, verbose: Bool) -> Int:
   var caps: [Str] = []
   let stdd = std_dir(os)
   var self_free: {Int: Bool} = {}
-  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false, &self_free)
+  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false, &self_free, 0)
   write(pure_text(items, files, stdd, verbose))
   return 0
 
@@ -32089,7 +32512,7 @@ fn def_cmd(fs: Fs, os: Os, name: Str, path: Str, dups: Bool) -> Int:
   var caps: [Str] = []
   let stdd = std_dir(os)
   var self_free: {Int: Bool} = {}
-  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false, &self_free)
+  let items = load_program(fs, ctx, src, &files, stdd, pkgs, main_deps, &caps, false, &self_free, 0)
   # (name, where, the definition's first line), in the order found
   var names: [Str] = []
   var wheres: [Str] = []
