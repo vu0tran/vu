@@ -1,0 +1,521 @@
+# attack: 60 functions, so a release build runs the whole-program passes' walks on the par pool (write paths of var parameters passed on, threads reached through calls, list literals of structs, a function called once from main, eprint): results put together in order, the program runs as before
+# expect: output 2088 54 161616161616
+type Acc:
+  n: Int
+  xs: [Int]
+  name: Str
+
+type Pt:
+  x, y: Int
+
+fn w0(var a: Acc, v: Int):
+  a.n += v
+  a.xs.push(v * 0)
+  if v > 0:
+    w5(&a, v - 1)
+
+fn w1(var a: Acc, v: Int):
+  a.name = a.name + "1"
+  a.n += v + 1
+
+fn w2(var a: Acc, v: Int):
+  var ys = [0] * 8
+  par for i in 0..8:
+    ys[i] = i * v
+  var s = 0
+  for y in ys:
+    s += y
+  a.n += s
+
+fn w3(var a: Acc, v: Int):
+  let ps = [Pt(1, 2), Pt(3, 4), Pt(v, 3)]
+  var s = 0
+  for p in ps:
+    s += p.x * p.y
+  a.n += sq3(s % 7)
+
+fn sq3(x: Int) -> Int:
+  var s = 0
+  for i in 0..x:
+    s += i
+  return s + x * x
+
+fn w4(var a: Acc, v: Int):
+  if v < 0:
+    eprint("negative")
+  a.n += v * 2
+
+fn w5(var a: Acc, v: Int):
+  a.n += v
+  a.xs.push(v * 5)
+  if v > 0:
+    w10(&a, v - 1)
+
+fn w6(var a: Acc, v: Int):
+  a.name = a.name + "6"
+  a.n += v + 6
+
+fn w7(var a: Acc, v: Int):
+  var ys = [0] * 8
+  par for i in 0..8:
+    ys[i] = i * v
+  var s = 0
+  for y in ys:
+    s += y
+  a.n += s
+
+fn w8(var a: Acc, v: Int):
+  let ps = [Pt(1, 2), Pt(3, 4), Pt(v, 8)]
+  var s = 0
+  for p in ps:
+    s += p.x * p.y
+  a.n += sq8(s % 7)
+
+fn sq8(x: Int) -> Int:
+  var s = 0
+  for i in 0..x:
+    s += i
+  return s + x * x
+
+fn w9(var a: Acc, v: Int):
+  if v < 0:
+    eprint("negative")
+  a.n += v * 2
+
+fn w10(var a: Acc, v: Int):
+  a.n += v
+  a.xs.push(v * 10)
+  if v > 0:
+    w15(&a, v - 1)
+
+fn w11(var a: Acc, v: Int):
+  a.name = a.name + "1"
+  a.n += v + 11
+
+fn w12(var a: Acc, v: Int):
+  var ys = [0] * 8
+  par for i in 0..8:
+    ys[i] = i * v
+  var s = 0
+  for y in ys:
+    s += y
+  a.n += s
+
+fn w13(var a: Acc, v: Int):
+  let ps = [Pt(1, 2), Pt(3, 4), Pt(v, 13)]
+  var s = 0
+  for p in ps:
+    s += p.x * p.y
+  a.n += sq13(s % 7)
+
+fn sq13(x: Int) -> Int:
+  var s = 0
+  for i in 0..x:
+    s += i
+  return s + x * x
+
+fn w14(var a: Acc, v: Int):
+  if v < 0:
+    eprint("negative")
+  a.n += v * 2
+
+fn w15(var a: Acc, v: Int):
+  a.n += v
+  a.xs.push(v * 15)
+  if v > 0:
+    w20(&a, v - 1)
+
+fn w16(var a: Acc, v: Int):
+  a.name = a.name + "6"
+  a.n += v + 16
+
+fn w17(var a: Acc, v: Int):
+  var ys = [0] * 8
+  par for i in 0..8:
+    ys[i] = i * v
+  var s = 0
+  for y in ys:
+    s += y
+  a.n += s
+
+fn w18(var a: Acc, v: Int):
+  let ps = [Pt(1, 2), Pt(3, 4), Pt(v, 18)]
+  var s = 0
+  for p in ps:
+    s += p.x * p.y
+  a.n += sq18(s % 7)
+
+fn sq18(x: Int) -> Int:
+  var s = 0
+  for i in 0..x:
+    s += i
+  return s + x * x
+
+fn w19(var a: Acc, v: Int):
+  if v < 0:
+    eprint("negative")
+  a.n += v * 2
+
+fn w20(var a: Acc, v: Int):
+  a.n += v
+  a.xs.push(v * 20)
+  if v > 0:
+    w25(&a, v - 1)
+
+fn w21(var a: Acc, v: Int):
+  a.name = a.name + "1"
+  a.n += v + 21
+
+fn w22(var a: Acc, v: Int):
+  var ys = [0] * 8
+  par for i in 0..8:
+    ys[i] = i * v
+  var s = 0
+  for y in ys:
+    s += y
+  a.n += s
+
+fn w23(var a: Acc, v: Int):
+  let ps = [Pt(1, 2), Pt(3, 4), Pt(v, 23)]
+  var s = 0
+  for p in ps:
+    s += p.x * p.y
+  a.n += sq23(s % 7)
+
+fn sq23(x: Int) -> Int:
+  var s = 0
+  for i in 0..x:
+    s += i
+  return s + x * x
+
+fn w24(var a: Acc, v: Int):
+  if v < 0:
+    eprint("negative")
+  a.n += v * 2
+
+fn w25(var a: Acc, v: Int):
+  a.n += v
+  a.xs.push(v * 25)
+  if v > 0:
+    w30(&a, v - 1)
+
+fn w26(var a: Acc, v: Int):
+  a.name = a.name + "6"
+  a.n += v + 26
+
+fn w27(var a: Acc, v: Int):
+  var ys = [0] * 8
+  par for i in 0..8:
+    ys[i] = i * v
+  var s = 0
+  for y in ys:
+    s += y
+  a.n += s
+
+fn w28(var a: Acc, v: Int):
+  let ps = [Pt(1, 2), Pt(3, 4), Pt(v, 28)]
+  var s = 0
+  for p in ps:
+    s += p.x * p.y
+  a.n += sq28(s % 7)
+
+fn sq28(x: Int) -> Int:
+  var s = 0
+  for i in 0..x:
+    s += i
+  return s + x * x
+
+fn w29(var a: Acc, v: Int):
+  if v < 0:
+    eprint("negative")
+  a.n += v * 2
+
+fn w30(var a: Acc, v: Int):
+  a.n += v
+  a.xs.push(v * 30)
+  if v > 0:
+    w35(&a, v - 1)
+
+fn w31(var a: Acc, v: Int):
+  a.name = a.name + "1"
+  a.n += v + 31
+
+fn w32(var a: Acc, v: Int):
+  var ys = [0] * 8
+  par for i in 0..8:
+    ys[i] = i * v
+  var s = 0
+  for y in ys:
+    s += y
+  a.n += s
+
+fn w33(var a: Acc, v: Int):
+  let ps = [Pt(1, 2), Pt(3, 4), Pt(v, 33)]
+  var s = 0
+  for p in ps:
+    s += p.x * p.y
+  a.n += sq33(s % 7)
+
+fn sq33(x: Int) -> Int:
+  var s = 0
+  for i in 0..x:
+    s += i
+  return s + x * x
+
+fn w34(var a: Acc, v: Int):
+  if v < 0:
+    eprint("negative")
+  a.n += v * 2
+
+fn w35(var a: Acc, v: Int):
+  a.n += v
+  a.xs.push(v * 35)
+  if v > 0:
+    w40(&a, v - 1)
+
+fn w36(var a: Acc, v: Int):
+  a.name = a.name + "6"
+  a.n += v + 36
+
+fn w37(var a: Acc, v: Int):
+  var ys = [0] * 8
+  par for i in 0..8:
+    ys[i] = i * v
+  var s = 0
+  for y in ys:
+    s += y
+  a.n += s
+
+fn w38(var a: Acc, v: Int):
+  let ps = [Pt(1, 2), Pt(3, 4), Pt(v, 38)]
+  var s = 0
+  for p in ps:
+    s += p.x * p.y
+  a.n += sq38(s % 7)
+
+fn sq38(x: Int) -> Int:
+  var s = 0
+  for i in 0..x:
+    s += i
+  return s + x * x
+
+fn w39(var a: Acc, v: Int):
+  if v < 0:
+    eprint("negative")
+  a.n += v * 2
+
+fn w40(var a: Acc, v: Int):
+  a.n += v
+  a.xs.push(v * 40)
+  if v > 0:
+    w45(&a, v - 1)
+
+fn w41(var a: Acc, v: Int):
+  a.name = a.name + "1"
+  a.n += v + 41
+
+fn w42(var a: Acc, v: Int):
+  var ys = [0] * 8
+  par for i in 0..8:
+    ys[i] = i * v
+  var s = 0
+  for y in ys:
+    s += y
+  a.n += s
+
+fn w43(var a: Acc, v: Int):
+  let ps = [Pt(1, 2), Pt(3, 4), Pt(v, 43)]
+  var s = 0
+  for p in ps:
+    s += p.x * p.y
+  a.n += sq43(s % 7)
+
+fn sq43(x: Int) -> Int:
+  var s = 0
+  for i in 0..x:
+    s += i
+  return s + x * x
+
+fn w44(var a: Acc, v: Int):
+  if v < 0:
+    eprint("negative")
+  a.n += v * 2
+
+fn w45(var a: Acc, v: Int):
+  a.n += v
+  a.xs.push(v * 45)
+  if v > 0:
+    w50(&a, v - 1)
+
+fn w46(var a: Acc, v: Int):
+  a.name = a.name + "6"
+  a.n += v + 46
+
+fn w47(var a: Acc, v: Int):
+  var ys = [0] * 8
+  par for i in 0..8:
+    ys[i] = i * v
+  var s = 0
+  for y in ys:
+    s += y
+  a.n += s
+
+fn w48(var a: Acc, v: Int):
+  let ps = [Pt(1, 2), Pt(3, 4), Pt(v, 48)]
+  var s = 0
+  for p in ps:
+    s += p.x * p.y
+  a.n += sq48(s % 7)
+
+fn sq48(x: Int) -> Int:
+  var s = 0
+  for i in 0..x:
+    s += i
+  return s + x * x
+
+fn w49(var a: Acc, v: Int):
+  if v < 0:
+    eprint("negative")
+  a.n += v * 2
+
+fn w50(var a: Acc, v: Int):
+  a.n += v
+  a.xs.push(v * 50)
+  if v > 0:
+    w55(&a, v - 1)
+
+fn w51(var a: Acc, v: Int):
+  a.name = a.name + "1"
+  a.n += v + 51
+
+fn w52(var a: Acc, v: Int):
+  var ys = [0] * 8
+  par for i in 0..8:
+    ys[i] = i * v
+  var s = 0
+  for y in ys:
+    s += y
+  a.n += s
+
+fn w53(var a: Acc, v: Int):
+  let ps = [Pt(1, 2), Pt(3, 4), Pt(v, 53)]
+  var s = 0
+  for p in ps:
+    s += p.x * p.y
+  a.n += sq53(s % 7)
+
+fn sq53(x: Int) -> Int:
+  var s = 0
+  for i in 0..x:
+    s += i
+  return s + x * x
+
+fn w54(var a: Acc, v: Int):
+  if v < 0:
+    eprint("negative")
+  a.n += v * 2
+
+fn w55(var a: Acc, v: Int):
+  a.n += v
+  a.xs.push(v * 55)
+  if v > 0:
+    w0(&a, v - 1)
+
+fn w56(var a: Acc, v: Int):
+  a.name = a.name + "6"
+  a.n += v + 56
+
+fn w57(var a: Acc, v: Int):
+  var ys = [0] * 8
+  par for i in 0..8:
+    ys[i] = i * v
+  var s = 0
+  for y in ys:
+    s += y
+  a.n += s
+
+fn w58(var a: Acc, v: Int):
+  let ps = [Pt(1, 2), Pt(3, 4), Pt(v, 58)]
+  var s = 0
+  for p in ps:
+    s += p.x * p.y
+  a.n += sq58(s % 7)
+
+fn sq58(x: Int) -> Int:
+  var s = 0
+  for i in 0..x:
+    s += i
+  return s + x * x
+
+fn w59(var a: Acc, v: Int):
+  if v < 0:
+    eprint("negative")
+  a.n += v * 2
+
+fn setup() -> Acc:
+  return Acc(0, [], "")
+
+fn main():
+  var a = setup()
+  w0(&a, 0)
+  w1(&a, 1)
+  w2(&a, 2)
+  w3(&a, 3)
+  w4(&a, 4)
+  w5(&a, 5)
+  w6(&a, 6)
+  w7(&a, 7)
+  w8(&a, 8)
+  w9(&a, 0)
+  w10(&a, 1)
+  w11(&a, 2)
+  w12(&a, 3)
+  w13(&a, 4)
+  w14(&a, 5)
+  w15(&a, 6)
+  w16(&a, 7)
+  w17(&a, 8)
+  w18(&a, 0)
+  w19(&a, 1)
+  w20(&a, 2)
+  w21(&a, 3)
+  w22(&a, 4)
+  w23(&a, 5)
+  w24(&a, 6)
+  w25(&a, 7)
+  w26(&a, 8)
+  w27(&a, 0)
+  w28(&a, 1)
+  w29(&a, 2)
+  w30(&a, 3)
+  w31(&a, 4)
+  w32(&a, 5)
+  w33(&a, 6)
+  w34(&a, 7)
+  w35(&a, 8)
+  w36(&a, 0)
+  w37(&a, 1)
+  w38(&a, 2)
+  w39(&a, 3)
+  w40(&a, 4)
+  w41(&a, 5)
+  w42(&a, 6)
+  w43(&a, 7)
+  w44(&a, 8)
+  w45(&a, 0)
+  w46(&a, 1)
+  w47(&a, 2)
+  w48(&a, 3)
+  w49(&a, 4)
+  w50(&a, 5)
+  w51(&a, 6)
+  w52(&a, 7)
+  w53(&a, 8)
+  w54(&a, 0)
+  w55(&a, 1)
+  w56(&a, 2)
+  w57(&a, 3)
+  w58(&a, 4)
+  w59(&a, 5)
+  print("{a.n} {a.xs.len} " + a.name)
+

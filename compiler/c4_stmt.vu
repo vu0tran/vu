@@ -5918,15 +5918,26 @@ fn rp_narrow(g: G, var c: RCtx, s: VScan, cond: Node, truth: Bool, var env: {Str
 fn elem_facts(var g: G, b: Node):
   g.elem_iv = {}
   g.fn_lets = {}
+  var iv: {Str: IV} = {}
+  var lets: {Str: Node} = {}
+  ef_compute(g, b, &iv, &lets)
+  swap(&g.elem_iv, &iv)
+  swap(&g.fn_lets, &lets)
+
+# (elem_facts's work, into iv and lets. It runs with g.elem_iv empty and, at the start of a function,
+# no names in scope but the aggregate consts the body names: for a body that names none, the range
+# proofs read only g's consts, functions and field ranges, so it may run on any thread before the
+# function is generated: pre_scan in c5_build.vu)
+fn ef_compute(g: G, b: Node, var iv: {Str: IV}, var lets: {Str: Node}):
   var count: {Str: Int} = {}
   var inits: {Str: IV} = {}
-  ef_decls(b, &count, &inits, &g.fn_lets)
+  ef_decls(b, &count, &inits, &lets)
   var drop: [Str] = []
   for x, k in count:
     if k != 1: drop.push(x + "")
   for x in drop:
     inits.remove(x)
-    g.fn_lets.remove(x)
+    lets.remove(x)
   if inits.len == 0 or ef_bad(b): return
   var s = VScan(0, false, {}, {}, [], [], {}, {}, {}, [], {})
   var c = RCtx(1, false, "", 0, 0, [], {}, {}, {}, [], 0, 0, [], {}, {}, {}, {}, {}, {}, {}, {}, [], true, {}, {})
@@ -5934,10 +5945,10 @@ fn elem_facts(var g: G, b: Node):
   rp_assigned(b, &assigned)
   var env: {Str: IV} = {}
   rp_block(g, &c, s, b, &env, assigned)
-  for x, iv in inits:
-    if not iv.ok or ef_killed(b, x): continue
-    var lo = iv.lo
-    var hi = iv.hi
+  for x, xv in inits:
+    if not xv.ok or ef_killed(b, x): continue
+    var lo = xv.lo
+    var hi = xv.hi
     var ok = true
     if x in c.ewrites:
       let w = c.ewrites[x]
@@ -5945,7 +5956,7 @@ fn elem_facts(var g: G, b: Node):
       else:
         lo = min(lo, w.lo)
         hi = max(hi, w.hi)
-    if ok: g.elem_iv[x] = IV(true, lo, hi, [])
+    if ok: iv[x] = IV(true, lo, hi, [])
 
 fn rp_ewrite(var c: RCtx, x: Str, r: IV):
   if x in c.ewrites:
@@ -9999,25 +10010,32 @@ fn ph_eprint(items: [Node]) -> {Str: Bool}:
   var direct: [Bool] = []
   var calls: [[Str]] = []
   var methods: {Str: [Str]} = {}
-  for it in items:
+  # (the functions and methods, item and kid; each body walked on its own, on the par pool's threads
+  # when there are many)
+  var tis: [Int] = []
+  var tms: [Int] = []
+  for ii in 0..items.len:
+    let it = items[ii]
     if it.k == "fn" and it.kids.len >= 2:
-      var cs: [Str] = []
-      var d = false
-      ph_calls(it.kids[1], &cs, &d)
+      tis.push(ii)
+      tms.push(-1)
       names.push(it.name + "")
-      direct.push(d)
-      calls.push(cs)
     elif it.k == "impl":
-      for m in it.kids:
+      for mi in 0..it.kids.len:
+        let m = it.kids[mi]
         if m.k != "fn" or m.kids.len < 2: continue
-        var cs: [Str] = []
-        var d = false
-        ph_calls(m.kids[1], &cs, &d)
+        tis.push(ii)
+        tms.push(mi)
         names.push(it.ty + "." + m.name)
-        direct.push(d)
-        calls.push(cs)
         if not (m.name in methods): methods[m.name] = []
         methods[m.name].push(it.ty + "." + m.name)
+  direct = [false] * tis.len
+  for t in 0..tis.len: calls.push([])
+  if tis.len < PAR_MIN:
+    for t in 0..tis.len: direct[t] = ph_calls_of(items, tis[t], tms[t], &calls[t])
+  else:
+    par for t in 0..tis.len:
+      direct[t] = ph_calls_of(items, tis[t], tms[t], &calls[t])
   var idx: {Str: Int} = {}
   for i in 0..names.len: idx[names[i]] = i
   var changed = true
@@ -10040,6 +10058,13 @@ fn ph_eprint(items: [Node]) -> {Str: Bool}:
   var out: {Str: Bool} = {}
   for i in 0..names.len: out[names[i]] = direct[i]
   return out
+
+# ph_calls of item ii's body (mi -1), or of its kid mi's (a method): whether it calls eprint
+fn ph_calls_of(items: [Node], ii: Int, mi: Int, var out: [Str]) -> Bool:
+  var d = false
+  if mi < 0: ph_calls(items[ii].kids[1], &out, &d)
+  else: ph_calls(items[ii].kids[mi].kids[1], &out, &d)
+  return d
 
 fn ph_calls(e: Node, var out: [Str], var ep: Bool):
   if e.k == "call" and e.kids.len > 0:

@@ -1,0 +1,612 @@
+# attack: 70 functions, so a release build works out each body's facts (element ranges, never-negative Ints, map keys looked up twice, from_json lets, self-calls with stack lists, an aggregate const) on the par pool before generating it: the program must run as with the facts found in place
+# expect: output 34835
+type P:
+  a: Int
+  b: Str
+
+const TAB = [10, 20, 30, 40]
+
+fn f0(n: Int) -> Int:
+  let t = [3, 1, 4, 1, 5, 9, 2, 6]
+  var s = 0
+  for i in 0..n:
+    s += t[i % 8] * 1
+  return s
+
+fn f1(n: Int) -> Int:
+  let w = "ab"
+  var s = 0
+  var i = 0
+  while i < w.len:
+    s += int(w[i])
+    i += 1
+  for j in 0..w.len:
+    s += int(w[j]) * 2
+  return s + n * 1
+
+fn f2(n: Int) -> Int:
+  var m: {Str: Int} = {}
+  var s = 0
+  for i in 0..n:
+    let key = "k{i % 3}"
+    m[key] = m.get(key, 0) + i
+    if key in m:
+      s += m[key]
+  return s + 2
+
+fn f3(n: Int) -> Int:
+  let p = from_json("{{\"a\": 3, \"b\": \"x3\"}}", P) else P(0, "")
+  return p.a + p.b.len + n
+
+fn f4(n: Int) -> Int:
+  if n <= 0:
+    return 4
+  let xs = [n, n + 1, n + 2]
+  return xs[0] + xs[2] + f4(n - 1)
+
+fn f5(n: Int) -> Int:
+  let t = [7, 8, 9]
+  var s = 0
+  for i in 0..n:
+    s += TAB[i % 4] + t[i % 3]
+  return s
+
+fn f6(n: Int) -> Int:
+  var xs = [1, 2, 3]
+  xs.push(n)
+  var s = 0
+  for x in xs:
+    s += x * 6
+  return s
+
+fn f7(n: Int) -> Int:
+  let t = [3, 1, 4, 1, 5, 9, 2, 6]
+  var s = 0
+  for i in 0..n:
+    s += t[i % 8] * 8
+  return s
+
+fn f8(n: Int) -> Int:
+  let w = "abcdefghi"
+  var s = 0
+  var i = 0
+  while i < w.len:
+    s += int(w[i])
+    i += 1
+  for j in 0..w.len:
+    s += int(w[j]) * 2
+  return s + n * 8
+
+fn f9(n: Int) -> Int:
+  var m: {Str: Int} = {}
+  var s = 0
+  for i in 0..n:
+    let key = "k{i % 3}"
+    m[key] = m.get(key, 0) + i
+    if key in m:
+      s += m[key]
+  return s + 9
+
+fn f10(n: Int) -> Int:
+  let p = from_json("{{\"a\": 10, \"b\": \"x10\"}}", P) else P(0, "")
+  return p.a + p.b.len + n
+
+fn f11(n: Int) -> Int:
+  if n <= 0:
+    return 11
+  let xs = [n, n + 1, n + 2]
+  return xs[0] + xs[2] + f11(n - 1)
+
+fn f12(n: Int) -> Int:
+  let t = [7, 8, 9]
+  var s = 0
+  for i in 0..n:
+    s += TAB[i % 4] + t[i % 3]
+  return s
+
+fn f13(n: Int) -> Int:
+  var xs = [1, 2, 3]
+  xs.push(n)
+  var s = 0
+  for x in xs:
+    s += x * 13
+  return s
+
+fn f14(n: Int) -> Int:
+  let t = [3, 1, 4, 1, 5, 9, 2, 6]
+  var s = 0
+  for i in 0..n:
+    s += t[i % 8] * 15
+  return s
+
+fn f15(n: Int) -> Int:
+  let w = "abcdef"
+  var s = 0
+  var i = 0
+  while i < w.len:
+    s += int(w[i])
+    i += 1
+  for j in 0..w.len:
+    s += int(w[j]) * 2
+  return s + n * 15
+
+fn f16(n: Int) -> Int:
+  var m: {Str: Int} = {}
+  var s = 0
+  for i in 0..n:
+    let key = "k{i % 3}"
+    m[key] = m.get(key, 0) + i
+    if key in m:
+      s += m[key]
+  return s + 16
+
+fn f17(n: Int) -> Int:
+  let p = from_json("{{\"a\": 17, \"b\": \"x17\"}}", P) else P(0, "")
+  return p.a + p.b.len + n
+
+fn f18(n: Int) -> Int:
+  if n <= 0:
+    return 18
+  let xs = [n, n + 1, n + 2]
+  return xs[0] + xs[2] + f18(n - 1)
+
+fn f19(n: Int) -> Int:
+  let t = [7, 8, 9]
+  var s = 0
+  for i in 0..n:
+    s += TAB[i % 4] + t[i % 3]
+  return s
+
+fn f20(n: Int) -> Int:
+  var xs = [1, 2, 3]
+  xs.push(n)
+  var s = 0
+  for x in xs:
+    s += x * 20
+  return s
+
+fn f21(n: Int) -> Int:
+  let t = [3, 1, 4, 1, 5, 9, 2, 6]
+  var s = 0
+  for i in 0..n:
+    s += t[i % 8] * 22
+  return s
+
+fn f22(n: Int) -> Int:
+  let w = "abc"
+  var s = 0
+  var i = 0
+  while i < w.len:
+    s += int(w[i])
+    i += 1
+  for j in 0..w.len:
+    s += int(w[j]) * 2
+  return s + n * 22
+
+fn f23(n: Int) -> Int:
+  var m: {Str: Int} = {}
+  var s = 0
+  for i in 0..n:
+    let key = "k{i % 3}"
+    m[key] = m.get(key, 0) + i
+    if key in m:
+      s += m[key]
+  return s + 23
+
+fn f24(n: Int) -> Int:
+  let p = from_json("{{\"a\": 24, \"b\": \"x24\"}}", P) else P(0, "")
+  return p.a + p.b.len + n
+
+fn f25(n: Int) -> Int:
+  if n <= 0:
+    return 25
+  let xs = [n, n + 1, n + 2]
+  return xs[0] + xs[2] + f25(n - 1)
+
+fn f26(n: Int) -> Int:
+  let t = [7, 8, 9]
+  var s = 0
+  for i in 0..n:
+    s += TAB[i % 4] + t[i % 3]
+  return s
+
+fn f27(n: Int) -> Int:
+  var xs = [1, 2, 3]
+  xs.push(n)
+  var s = 0
+  for x in xs:
+    s += x * 27
+  return s
+
+fn f28(n: Int) -> Int:
+  let t = [3, 1, 4, 1, 5, 9, 2, 6]
+  var s = 0
+  for i in 0..n:
+    s += t[i % 8] * 29
+  return s
+
+fn f29(n: Int) -> Int:
+  let w = "abcdefghij"
+  var s = 0
+  var i = 0
+  while i < w.len:
+    s += int(w[i])
+    i += 1
+  for j in 0..w.len:
+    s += int(w[j]) * 2
+  return s + n * 29
+
+fn f30(n: Int) -> Int:
+  var m: {Str: Int} = {}
+  var s = 0
+  for i in 0..n:
+    let key = "k{i % 3}"
+    m[key] = m.get(key, 0) + i
+    if key in m:
+      s += m[key]
+  return s + 30
+
+fn f31(n: Int) -> Int:
+  let p = from_json("{{\"a\": 31, \"b\": \"x31\"}}", P) else P(0, "")
+  return p.a + p.b.len + n
+
+fn f32(n: Int) -> Int:
+  if n <= 0:
+    return 32
+  let xs = [n, n + 1, n + 2]
+  return xs[0] + xs[2] + f32(n - 1)
+
+fn f33(n: Int) -> Int:
+  let t = [7, 8, 9]
+  var s = 0
+  for i in 0..n:
+    s += TAB[i % 4] + t[i % 3]
+  return s
+
+fn f34(n: Int) -> Int:
+  var xs = [1, 2, 3]
+  xs.push(n)
+  var s = 0
+  for x in xs:
+    s += x * 34
+  return s
+
+fn f35(n: Int) -> Int:
+  let t = [3, 1, 4, 1, 5, 9, 2, 6]
+  var s = 0
+  for i in 0..n:
+    s += t[i % 8] * 36
+  return s
+
+fn f36(n: Int) -> Int:
+  let w = "abcdefg"
+  var s = 0
+  var i = 0
+  while i < w.len:
+    s += int(w[i])
+    i += 1
+  for j in 0..w.len:
+    s += int(w[j]) * 2
+  return s + n * 36
+
+fn f37(n: Int) -> Int:
+  var m: {Str: Int} = {}
+  var s = 0
+  for i in 0..n:
+    let key = "k{i % 3}"
+    m[key] = m.get(key, 0) + i
+    if key in m:
+      s += m[key]
+  return s + 37
+
+fn f38(n: Int) -> Int:
+  let p = from_json("{{\"a\": 38, \"b\": \"x38\"}}", P) else P(0, "")
+  return p.a + p.b.len + n
+
+fn f39(n: Int) -> Int:
+  if n <= 0:
+    return 39
+  let xs = [n, n + 1, n + 2]
+  return xs[0] + xs[2] + f39(n - 1)
+
+fn f40(n: Int) -> Int:
+  let t = [7, 8, 9]
+  var s = 0
+  for i in 0..n:
+    s += TAB[i % 4] + t[i % 3]
+  return s
+
+fn f41(n: Int) -> Int:
+  var xs = [1, 2, 3]
+  xs.push(n)
+  var s = 0
+  for x in xs:
+    s += x * 41
+  return s
+
+fn f42(n: Int) -> Int:
+  let t = [3, 1, 4, 1, 5, 9, 2, 6]
+  var s = 0
+  for i in 0..n:
+    s += t[i % 8] * 43
+  return s
+
+fn f43(n: Int) -> Int:
+  let w = "abcd"
+  var s = 0
+  var i = 0
+  while i < w.len:
+    s += int(w[i])
+    i += 1
+  for j in 0..w.len:
+    s += int(w[j]) * 2
+  return s + n * 43
+
+fn f44(n: Int) -> Int:
+  var m: {Str: Int} = {}
+  var s = 0
+  for i in 0..n:
+    let key = "k{i % 3}"
+    m[key] = m.get(key, 0) + i
+    if key in m:
+      s += m[key]
+  return s + 44
+
+fn f45(n: Int) -> Int:
+  let p = from_json("{{\"a\": 45, \"b\": \"x45\"}}", P) else P(0, "")
+  return p.a + p.b.len + n
+
+fn f46(n: Int) -> Int:
+  if n <= 0:
+    return 46
+  let xs = [n, n + 1, n + 2]
+  return xs[0] + xs[2] + f46(n - 1)
+
+fn f47(n: Int) -> Int:
+  let t = [7, 8, 9]
+  var s = 0
+  for i in 0..n:
+    s += TAB[i % 4] + t[i % 3]
+  return s
+
+fn f48(n: Int) -> Int:
+  var xs = [1, 2, 3]
+  xs.push(n)
+  var s = 0
+  for x in xs:
+    s += x * 48
+  return s
+
+fn f49(n: Int) -> Int:
+  let t = [3, 1, 4, 1, 5, 9, 2, 6]
+  var s = 0
+  for i in 0..n:
+    s += t[i % 8] * 50
+  return s
+
+fn f50(n: Int) -> Int:
+  let w = "a"
+  var s = 0
+  var i = 0
+  while i < w.len:
+    s += int(w[i])
+    i += 1
+  for j in 0..w.len:
+    s += int(w[j]) * 2
+  return s + n * 50
+
+fn f51(n: Int) -> Int:
+  var m: {Str: Int} = {}
+  var s = 0
+  for i in 0..n:
+    let key = "k{i % 3}"
+    m[key] = m.get(key, 0) + i
+    if key in m:
+      s += m[key]
+  return s + 51
+
+fn f52(n: Int) -> Int:
+  let p = from_json("{{\"a\": 52, \"b\": \"x52\"}}", P) else P(0, "")
+  return p.a + p.b.len + n
+
+fn f53(n: Int) -> Int:
+  if n <= 0:
+    return 53
+  let xs = [n, n + 1, n + 2]
+  return xs[0] + xs[2] + f53(n - 1)
+
+fn f54(n: Int) -> Int:
+  let t = [7, 8, 9]
+  var s = 0
+  for i in 0..n:
+    s += TAB[i % 4] + t[i % 3]
+  return s
+
+fn f55(n: Int) -> Int:
+  var xs = [1, 2, 3]
+  xs.push(n)
+  var s = 0
+  for x in xs:
+    s += x * 55
+  return s
+
+fn f56(n: Int) -> Int:
+  let t = [3, 1, 4, 1, 5, 9, 2, 6]
+  var s = 0
+  for i in 0..n:
+    s += t[i % 8] * 57
+  return s
+
+fn f57(n: Int) -> Int:
+  let w = "abcdefgh"
+  var s = 0
+  var i = 0
+  while i < w.len:
+    s += int(w[i])
+    i += 1
+  for j in 0..w.len:
+    s += int(w[j]) * 2
+  return s + n * 57
+
+fn f58(n: Int) -> Int:
+  var m: {Str: Int} = {}
+  var s = 0
+  for i in 0..n:
+    let key = "k{i % 3}"
+    m[key] = m.get(key, 0) + i
+    if key in m:
+      s += m[key]
+  return s + 58
+
+fn f59(n: Int) -> Int:
+  let p = from_json("{{\"a\": 59, \"b\": \"x59\"}}", P) else P(0, "")
+  return p.a + p.b.len + n
+
+fn f60(n: Int) -> Int:
+  if n <= 0:
+    return 60
+  let xs = [n, n + 1, n + 2]
+  return xs[0] + xs[2] + f60(n - 1)
+
+fn f61(n: Int) -> Int:
+  let t = [7, 8, 9]
+  var s = 0
+  for i in 0..n:
+    s += TAB[i % 4] + t[i % 3]
+  return s
+
+fn f62(n: Int) -> Int:
+  var xs = [1, 2, 3]
+  xs.push(n)
+  var s = 0
+  for x in xs:
+    s += x * 62
+  return s
+
+fn f63(n: Int) -> Int:
+  let t = [3, 1, 4, 1, 5, 9, 2, 6]
+  var s = 0
+  for i in 0..n:
+    s += t[i % 8] * 64
+  return s
+
+fn f64(n: Int) -> Int:
+  let w = "abcde"
+  var s = 0
+  var i = 0
+  while i < w.len:
+    s += int(w[i])
+    i += 1
+  for j in 0..w.len:
+    s += int(w[j]) * 2
+  return s + n * 64
+
+fn f65(n: Int) -> Int:
+  var m: {Str: Int} = {}
+  var s = 0
+  for i in 0..n:
+    let key = "k{i % 3}"
+    m[key] = m.get(key, 0) + i
+    if key in m:
+      s += m[key]
+  return s + 65
+
+fn f66(n: Int) -> Int:
+  let p = from_json("{{\"a\": 66, \"b\": \"x66\"}}", P) else P(0, "")
+  return p.a + p.b.len + n
+
+fn f67(n: Int) -> Int:
+  if n <= 0:
+    return 67
+  let xs = [n, n + 1, n + 2]
+  return xs[0] + xs[2] + f67(n - 1)
+
+fn f68(n: Int) -> Int:
+  let t = [7, 8, 9]
+  var s = 0
+  for i in 0..n:
+    s += TAB[i % 4] + t[i % 3]
+  return s
+
+fn f69(n: Int) -> Int:
+  var xs = [1, 2, 3]
+  xs.push(n)
+  var s = 0
+  for x in xs:
+    s += x * 69
+  return s
+
+fn main():
+  var s = 0
+  s += f0(5)
+  s += f1(6)
+  s += f2(7)
+  s += f3(8)
+  s += f4(5)
+  s += f5(6)
+  s += f6(7)
+  s += f7(8)
+  s += f8(5)
+  s += f9(6)
+  s += f10(7)
+  s += f11(8)
+  s += f12(5)
+  s += f13(6)
+  s += f14(7)
+  s += f15(8)
+  s += f16(5)
+  s += f17(6)
+  s += f18(7)
+  s += f19(8)
+  s += f20(5)
+  s += f21(6)
+  s += f22(7)
+  s += f23(8)
+  s += f24(5)
+  s += f25(6)
+  s += f26(7)
+  s += f27(8)
+  s += f28(5)
+  s += f29(6)
+  s += f30(7)
+  s += f31(8)
+  s += f32(5)
+  s += f33(6)
+  s += f34(7)
+  s += f35(8)
+  s += f36(5)
+  s += f37(6)
+  s += f38(7)
+  s += f39(8)
+  s += f40(5)
+  s += f41(6)
+  s += f42(7)
+  s += f43(8)
+  s += f44(5)
+  s += f45(6)
+  s += f46(7)
+  s += f47(8)
+  s += f48(5)
+  s += f49(6)
+  s += f50(7)
+  s += f51(8)
+  s += f52(5)
+  s += f53(6)
+  s += f54(7)
+  s += f55(8)
+  s += f56(5)
+  s += f57(6)
+  s += f58(7)
+  s += f59(8)
+  s += f60(5)
+  s += f61(6)
+  s += f62(7)
+  s += f63(8)
+  s += f64(5)
+  s += f65(6)
+  s += f66(7)
+  s += f67(8)
+  s += f68(5)
+  s += f69(6)
+  print("{s}")
+
