@@ -4847,6 +4847,7 @@ type G:
   lend_lit: Int = 0         # the struct literal being made only to be lent to a call (lend_fields_ok)
   nn: {Str: Bool} = {}      # never-negative Int locals of the function being generated (nn_names)
   nn_len: {Str: Str} = {}   # range counters i of `for i in a..s.len` over a Str s the function never changes -> s (nn_lens)
+  lt_ids: {Int: Int} = {}   # facts of `while i < X.len` and `for i in a..X.len` (lt_facts): node id -> 1 X[i] in range, 2 i += c cannot overflow, 3 X[a..i] has i <= X.len
   len_field: Bool = false   # some struct or enum has a field named len (x.len may then be negative)
   len_field_known: Bool = false
   main_exit: Bool = false   # the drops being emitted are main's last (the program ends): exit_drop
@@ -8302,6 +8303,252 @@ fn nn_drop(g: G, e: Node, var nn: {Str: Bool}) -> Bool:
     if nn_drop(g, c, &nn): dropped = true
   return dropped
 
+# ---- Loop index facts (Round 22L): what the loop's own test proves
+# In `while i < X.len:` (or `while i < X.len and ...:`) and `for i in a..X.len:`, where X is a local or
+# a parameter the loop never resizes (no assignment to X but to its elements, no &X, no method called
+# on it, not named in a closure) and i is bound once in the function and named in no closure, i < X.len
+# holds wherever i hasn't been assigned since the test: along the body, statement by statement, until
+# an assignment to i (a branch that ends in break, continue, return or fail doesn't reach the code after
+# it). There:
+#   1  X[i] is in range when i is also never negative (lt_nonneg): read without a check
+#   2  i += 1 can't overflow (i < X.len <= the largest Int, whatever X.len is)
+#   3  X[a..i] has i <= X.len: that half of the slice's check is dropped (the rest stays)
+# The parts of the condition after its first are evaluated with i < X.len too. Nothing here can remove
+# a check that could fail: each mark is a consequence of the test the loop itself just made.
+fn lt_facts(g: G, body: Node, params: [Param]) -> {Int: Int}:
+  var out: {Int: Int} = {}
+  if not lt_has_loop(body): return out
+  var binds: {Str: Int} = {}
+  var lets: {Str: Bool} = {}
+  var lam: {Str: Bool} = {}
+  for pa in params: binds[pa.name] = binds.get(pa.name, 0) + 1
+  lt_binds(body, &binds, &lets, &lam, false)
+  let nn = lt_nonneg(g, body, binds, lets)
+  lt_find(g, body, binds, lam, nn, &out)
+  return out
+
+fn lt_has_loop(e: Node) -> Bool:
+  if e.k == "while" or e.k == "range": return true
+  for c in e.kids:
+    if lt_has_loop(c): return true
+  return false
+
+# binds: how many times each name is bound (every node naming something that isn't a use counts:
+# more is only more careful); lets: names bound by let (immutable); lam: names used in closures
+fn lt_binds(e: Node, var binds: {Str: Int}, var lets: {Str: Bool}, var lam: {Str: Bool}, inlam: Bool):
+  let k = e.k
+  let il = inlam or k == "lambda" or k == "fnstmt"
+  if il and k == "name": lam[e.name] = true
+  if k == "let" and not e.flag: lets[e.name] = true
+  if k != "name" and k != "field" and k != "arg":
+    if e.name != "": binds[e.name] = binds.get(e.name, 0) + 1
+    if e.name2 != "": binds[e.name2] = binds.get(e.name2, 0) + 1
+    for nm in e.names: binds[nm] = binds.get(nm, 0) + 1
+  for c in e.kids: lt_binds(c, &binds, &lets, &lam, il)
+
+# The names bound once, by let, var or a range loop, whose every value is >= 0 (as nn_names judges them,
+# and also `i = e` inside `if e > 0:` or `if e >= 0:` for an e bound once by let). Arithmetic that
+# overflows stops the program, so no value wraps below 0.
+fn lt_nonneg(g: G, body: Node, binds: {Str: Int}, lets: {Str: Bool}) -> {Str: Bool}:
+  var cand: {Str: Bool} = {}
+  var bad: {Str: Bool} = {}
+  lt_cands(body, binds, &cand, &bad)
+  for b, t in bad: cand.remove(b)
+  var cs: [Str] = []
+  for n, t in cand:
+    if n in g.consts: cs.push(n)
+  for c in cs: cand.remove(c)
+  if cand.len == 0: return cand
+  if "max" in binds or "min" in binds: cand[" shadow"] = true
+  var again = true
+  while again and cand.len > 0:
+    let gs: {Str: Bool} = {}
+    again = lt_drop(g, body, &cand, gs, binds, lets)
+  return cand
+
+fn lt_cands(e: Node, binds: {Str: Int}, var cand: {Str: Bool}, var bad: {Str: Bool}):
+  let k = e.k
+  if (k == "let" or k == "range") and binds.get(e.name, 0) == 1: cand[e.name] = true
+  elif k == "ref" and e.kids.len == 1 and e.kids[0].k == "name": bad[e.kids[0].name] = true
+  elif k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len == 1:
+    let rn = root_name_node(e.kids[0].kids[0])
+    if rn != "": bad[rn] = true
+  elif k == "assign" and e.kids.len == 2 and e.kids[0].k != "name":
+    let rn = root_name_node(e.kids[0])
+    if rn != "": bad[rn] = true
+  for c in e.kids: lt_cands(c, binds, &cand, &bad)
+
+fn lt_ok_val(g: G, e: Node, cand: {Str: Bool}, gs: {Str: Bool}) -> Bool:
+  if e.k == "name" and e.name in gs: return true
+  return nn_expr(g, e, cand)
+
+fn lt_drop(g: G, e: Node, var cand: {Str: Bool}, gs: {Str: Bool}, binds: {Str: Int}, lets: {Str: Bool}) -> Bool:
+  var dropped = false
+  let k = e.k
+  if k == "let" and e.name in cand and (e.kids.len != 1 or not lt_ok_val(g, e.kids[0], cand, gs)):
+    cand.remove(e.name)
+    dropped = true
+  elif k == "range" and e.name in cand and (e.kids.len < 3 or not nn_expr(g, e.kids[0], cand) or (e.flag2 and not nn_expr(g, e.kids[2], cand))):
+    cand.remove(e.name)
+    dropped = true
+  elif k == "assign" and e.kids.len == 2 and e.kids[0].k == "name" and e.kids[0].name in cand:
+    let op = e.op
+    var ok = false
+    if op == "=" or op == "+=" or op == "*=" or op == "/=" or op == "|=" or op == "^=": ok = lt_ok_val(g, e.kids[1], cand, gs)
+    elif op == "%=" or op == "&=": ok = true
+    if not ok:
+      cand.remove(e.kids[0].name)
+      dropped = true
+  if k == "if" and not e.flag2 and e.kids.len >= 2:
+    # (the then-block knows the names its condition tests > 0 or >= 0)
+    var g2: {Str: Bool} = {}
+    for n, t in gs: g2[n] = true
+    lt_guards(e.kids[0], binds, lets, &g2)
+    for ci in 0..e.kids.len:
+      if ci == 1:
+        if lt_drop(g, e.kids[ci], &cand, g2, binds, lets): dropped = true
+      elif lt_drop(g, e.kids[ci], &cand, gs, binds, lets): dropped = true
+    return dropped
+  for c in e.kids:
+    if lt_drop(g, c, &cand, gs, binds, lets): dropped = true
+  return dropped
+
+# names n (bound once, by let) that a condition true here shows >= 0: n > c or n >= c (c an Int
+# literal >= 0), and those of each side of an `and`
+fn lt_guards(c: Node, binds: {Str: Int}, lets: {Str: Bool}, var gs: {Str: Bool}):
+  if c.k != "bin" or c.kids.len != 2: return
+  if c.op == "and":
+    lt_guards(c.kids[0], binds, lets, &gs)
+    lt_guards(c.kids[1], binds, lets, &gs)
+    return
+  if (c.op == ">" or c.op == ">=") and c.kids[0].k == "name" and c.kids[1].k == "int" and not c.kids[1].big and c.kids[1].ival >= 0:
+    let n = c.kids[0].name
+    if n in lets and binds.get(n, 0) == 1: gs[n] = true
+
+# Finds the loops (not inside closures) and marks what each one's test proves.
+fn lt_find(g: G, e: Node, binds: {Str: Int}, lam: {Str: Bool}, nn: {Str: Bool}, var out: {Int: Int}):
+  let k = e.k
+  if k == "lambda" or k == "fnstmt": return
+  if k == "while" and e.kids.len == 2:
+    let iv = lt_test_var(e.kids[0])
+    let xv = lt_test_len(e.kids[0])
+    if iv != "" and xv != "" and lt_ok_loop(e, iv, xv, binds, lam):
+      let pos = iv in nn
+      lt_cond(e.kids[0], iv, xv, pos, &out)
+      lt_block(e.kids[1], iv, xv, pos, 1, &out)
+  if k == "range" and e.kids.len == 3 and not e.flag and not e.flag2 and not e.is_par:
+    let b = e.kids[1]
+    if b.k == "field" and b.name == "len" and b.kids.len == 1 and b.kids[0].k == "name":
+      let xv = b.kids[0].name + ""
+      # (a range's counter is its own variable: the body must not bind the name again, and it is >= 0
+      # when its start is; the same loop may appear twice, as the parallel forms copy loops)
+      var inner: {Str: Int} = {}
+      var il: {Str: Bool} = {}
+      var ic: {Str: Bool} = {}
+      lt_binds(e.kids[2], &inner, &il, &ic, false)
+      let iv = e.name + ""
+      if iv != xv and iv.find("__") < 0 and xv.find("__") < 0 and binds.get(xv, 0) == 1 and not (xv in lam) and not (iv in lam) and inner.get(iv, 0) == 0 and not lt_resizes(e, xv):
+        let pos = nn_expr(g, e.kids[0], nn)
+        lt_block(e.kids[2], iv, xv, pos, 1, &out)
+  for c in e.kids: lt_find(g, c, binds, lam, nn, &out)
+
+# (of the condition's first part: i < X.len)
+fn lt_test_var(t: Node) -> Str:
+  if t.k == "bin" and t.op == "and" and t.kids.len == 2: return lt_test_var(t.kids[0])
+  if t.k == "bin" and t.op == "<" and t.kids.len == 2 and t.kids[0].k == "name": return t.kids[0].name + ""
+  return ""
+
+fn lt_test_len(t: Node) -> Str:
+  if t.k == "bin" and t.op == "and" and t.kids.len == 2: return lt_test_len(t.kids[0])
+  if t.k == "bin" and t.op == "<" and t.kids.len == 2:
+    let b = t.kids[1]
+    if b.k == "field" and b.name == "len" and b.kids.len == 1 and b.kids[0].k == "name": return b.kids[0].name + ""
+  return ""
+
+# i and X each bound once in the function, neither named in a closure, distinct, and X not resized in
+# the loop (an assignment to an element of X is allowed; any other assignment, &X, a method called on X
+# or on anything in it is not)
+fn lt_ok_loop(loop: Node, iv: Str, xv: Str, binds: {Str: Int}, lam: {Str: Bool}) -> Bool:
+  if iv == xv or iv.find("__") >= 0 or xv.find("__") >= 0: return false
+  if binds.get(iv, 0) != 1 or binds.get(xv, 0) != 1: return false
+  if iv in lam or xv in lam: return false
+  return not lt_resizes(loop, xv)
+
+fn lt_resizes(e: Node, xv: Str) -> Bool:
+  let k = e.k
+  if k == "assign" and e.kids.len == 2:
+    let t = e.kids[0]
+    if t.k == "name" and t.name == xv: return true
+    if t.k != "index" or t.kids.len != 2 or t.kids[0].k != "name":
+      if root_name_node(t) == xv: return true
+  if k == "ref" and e.kids.len == 1 and root_name_node(e.kids[0]) == xv: return true
+  if k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len == 1 and root_name_node(e.kids[0].kids[0]) == xv: return true
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select": return true
+  for c in e.kids:
+    if lt_resizes(c, xv): return true
+  return false
+
+# Whether e assigns i anywhere (or holds something this doesn't follow)
+fn lt_assigns(e: Node, iv: Str) -> Bool:
+  let k = e.k
+  if k == "assign" and e.kids.len > 0 and e.kids[0].k == "name" and e.kids[0].name == iv: return true
+  if k == "ref" and e.kids.len == 1 and root_name_node(e.kids[0]) == iv: return true
+  if k == "lambda" or k == "fnstmt" or k == "spawn" or k == "select": return true
+  for c in e.kids:
+    if lt_assigns(c, iv): return true
+  return false
+
+# The condition: every part after the first runs once the first (i < X.len) holds.
+fn lt_cond(c: Node, iv: Str, xv: Str, pos: Bool, var out: {Int: Int}):
+  if c.k == "bin" and c.op == "and" and c.kids.len == 2:
+    lt_cond(c.kids[0], iv, xv, pos, &out)
+    lt_mark(c.kids[1], iv, xv, pos, &out)
+
+# Marks X[i] and X[a..i] in e (where i < X.len holds all through e)
+fn lt_mark(e: Node, iv: Str, xv: Str, pos: Bool, var out: {Int: Int}):
+  let k = e.k
+  if k == "lambda" or k == "fnstmt": return
+  if k == "index" and e.kids.len == 2 and pos and e.kids[0].k == "name" and e.kids[0].name == xv and e.kids[1].k == "name" and e.kids[1].name == iv: out[e.id] = 1
+  if k == "slice" and e.kids.len == 3 and e.kids[0].k == "name" and e.kids[0].name == xv and e.kids[2].k == "name" and e.kids[2].name == iv: out[e.id] = 3
+  for c in e.kids: lt_mark(c, iv, xv, pos, &out)
+
+# st: 1 where i < X.len holds, 0 where it may not, 2 where the code can't be reached. Returns the state
+# after the block.
+fn lt_block(b: Node, iv: Str, xv: Str, pos: Bool, st0: Int, var out: {Int: Int}) -> Int:
+  if b.k != "block": return lt_stmt(b, iv, xv, pos, st0, &out)
+  var st = st0
+  for s in b.kids: st = lt_stmt(s, iv, xv, pos, st, &out)
+  return st
+
+fn lt_join(a: Int, b: Int) -> Int:
+  if a == 2: return b
+  if b == 2: return a
+  return min(a, b)
+
+fn lt_stmt(s: Node, iv: Str, xv: Str, pos: Bool, st: Int, var out: {Int: Int}) -> Int:
+  if st == 2: return 2
+  let k = s.k
+  if k == "break" or k == "continue": return 2
+  if k == "block": return lt_block(s, iv, xv, pos, st, &out)
+  if k == "if" and not s.flag2 and (s.kids.len == 2 or s.kids.len == 3) and s.kids[1].k == "block" and not lt_assigns(s.kids[0], iv):
+    if st == 1: lt_mark(s.kids[0], iv, xv, pos, &out)
+    let a = lt_block(s.kids[1], iv, xv, pos, st, &out)
+    var b = st
+    if s.kids.len == 3: b = lt_block(s.kids[2], iv, xv, pos, st, &out)
+    return lt_join(a, b)
+  if lt_assigns(s, iv):
+    # (i += c with c small, right after the test: the one assignment followed)
+    if k == "assign" and s.kids.len == 2 and s.kids[0].k == "name" and s.kids[0].name == iv and not lt_assigns(s.kids[1], iv):
+      if st == 1:
+        lt_mark(s.kids[1], iv, xv, pos, &out)
+        let r = s.kids[1]
+        if s.op == "+=" and r.k == "int" and not r.big and r.ival == 1: out[s.id] = 2
+    return 0
+  # (i doesn't change in s: the state after it is the state before, or unreachable)
+  if st == 1: lt_mark(s, iv, xv, pos, &out)
+  if k == "return" or k == "fail": return 2
+  return st
+
 # Whether e is of a kind nn_expr may judge >= 0
 fn nn_shape(e: Node) -> Bool:
   let k = e.k
@@ -8344,6 +8591,7 @@ fn elem_ptr(var g: G, e: Node, mt: Str, b: Str, i: Str) -> Str:
     if pi == "*": return "(&(" + b + ").data[" + i + "])"
     return "(&(" + b + ").data[" + pi + "])"
   if g.spec: return "vu_vfat_" + mg(g, mt) + "(&" + b + ", " + i + ", " + g.spec_flag + ")"
+  if g.lt_ids.get(e.id, 0) == 1: return "(&(" + b + ").data[" + i + "])"   # (in range: lt_facts)
   rep_check(&g, e.line, "index into " + node_desc(e.kids[0]))
   if e.kids.len == 2 and nn_expr(g, e.kids[1], g.nn): return "vu_atn_" + mg(g, mt) + "(&" + b + ", " + i + ", {lnc(e.line)})"
   return "vu_at_" + mg(g, mt) + "(&" + b + ", " + i + ", {lnc(e.line)})"
@@ -8716,6 +8964,7 @@ fn g_index(var g: G, e: Node) -> CT:
       if at == "*": at = i.code + ""
       sc = "((" + b.code + ").data[" + at + "])"
     elif g.spec: sc = "vu_vf_str_at(&" + b.code + ", " + i.code + ", " + g.spec_flag + ")"
+    elif g.lt_ids.get(e.id, 0) == 1: sc = "((" + b.code + ").data[" + i.code + "])"   # (in range: lt_facts)
     else: rep_check(&g, e.line, "index into " + node_desc(e.kids[0]))
     return bw_end(&g, e.kids[0], b, sc, "Byte")
   if is_set(t): err(g, e.line, "a set can't be indexed; test an element with 'x in s'")
@@ -8756,9 +9005,17 @@ fn g_slice(var g: G, e: Node) -> CT:
   pure_index(&g, e.kids[2])
   let lo = value(&g, e.kids[1], "Int")
   let hi = value(&g, e.kids[2], "Int")
+  let hc = lt_hi(&g, e, b.code, hi.code)
   var f = "vu_str_slice"
   if e.id in g.slice_views and b.p.ok: f = "vu_str_slice_view"
-  return bw_end(&g, e.kids[0], b, f + "(&" + b.code + ", " + lo.code + ", " + hi.code + ", {lnc(e.line)})", "Str")
+  return bw_end(&g, e.kids[0], b, f + "(&" + b.code + ", " + lo.code + ", " + hc + ", {lnc(e.line)})", "Str")
+
+# The end of s[a..i] where the loop's test showed i <= s.len (lt_facts): told to the C compiler, which
+# then drops that half of the slice's check
+fn lt_hi(var g: G, e: Node, bcode: Str, hi: Str) -> Str:
+  if g.lt_ids.get(e.id, 0) != 3: return hi
+  let tv = tmp(&g)
+  return "({{ int64_t " + tv + " = " + hi + "; if (" + tv + " > (" + bcode + ").len) __builtin_unreachable(); " + tv + "; }})"
 
 # An element of a list literal that is known when the program is built and can't fail: a number,
 # Byte, Bool or text literal, a const, or a minus sign on a number literal.
@@ -17065,7 +17322,8 @@ fn s_assign(var g: G, n: Node) -> Bool:
       pure_index(&g, rhs.kids[2])
       let lo = value(&g, rhs.kids[1], "Int")
       let hi = value(&g, rhs.kids[2], "Int")
-      let r = bw_end(&g, rhs.kids[0], b, "vu_str_cat_slice(&" + p.code + ", &" + b.code + ", " + lo.code + ", " + hi.code + ", {lnc(n.line)})", "~void")
+      let hc = lt_hi(&g, rhs, b.code, hi.code)
+      let r = bw_end(&g, rhs.kids[0], b, "vu_str_cat_slice(&" + p.code + ", &" + b.code + ", " + lo.code + ", " + hc + ", {lnc(n.line)})", "~void")
       emit(&g, r.code + ";")
       return false
     if append_fused(&g, n, p.code): return false
@@ -17098,7 +17356,7 @@ fn s_assign(var g: G, n: Node) -> Bool:
   var fname = ""
   if p.ty == "Int": fname = int_op(op)
   elif p.ty == "Byte": fname = byte_op(op)
-  if fname != "" and p.ty == "Int" and n.id in g.plain_idx and (op == "+" or op == "-"):
+  if fname != "" and p.ty == "Int" and (n.id in g.plain_idx or g.lt_ids.get(n.id, 0) == 2) and (op == "+" or op == "-"):
     # an accumulator the loop around it checked once (see vaccum)
     let sv = n32_wrap(&g, p, "*" + pp + " " + op + " " + tv, n.line)
     emit(&g, "{{ " + vty + " " + tv + " = " + c.code + "; " + ty + " *" + pp + " = &" + p.code + "; *" + pp + " = " + sv + "; }}")
@@ -27556,6 +27814,8 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
       g.nn_len = nn_lens(node.kids[1], g.nn)
       if pi >= 0 and g.pre_check and g.pre[pi].nn_ok and g.pre[pi].lenf == g.len_field:
         if not same_bmap(g.nn, g.pre[pi].nn) or not same_smap(g.nn_len, g.pre[pi].nn_len): panic("vuc: pre_scan's nn wrong for " + name)
+    # (what each while and range loop's own test proves about its index: lt_facts in c3_expr.vu)
+    if not g.lean: g.lt_ids = lt_facts(g, node.kids[1], params)
   var sig = ""
   if g.is_main:
     sig = "static int vu_main(void)"
@@ -27589,6 +27849,7 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   g.known = {}
   g.nn = {}
   g.nn_len = {}
+  g.lt_ids = {}
   if g.cur_kbase != "": g.rep_mute -= 1
   g.cur_kbase = ""
   g.sigs.push(sig)
