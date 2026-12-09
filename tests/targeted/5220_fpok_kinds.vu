@@ -1,0 +1,53 @@
+# attack: fp_ok follows only names fp_may keeps: struct locals whose Str fields move at their last use, next to params, consts shadowed by a local, match bindings, loop names and closures in the same statement
+# expect: output ab|cd|ab|xy:3|pq|k1-k1|z|mn|uv|Q5|ab
+type P:
+  a: Str
+  b: Str
+  n: Int
+
+type E:
+  One(p: P)
+  Two
+
+const w = 3
+
+fn two(x: Str, y: Str) -> Str:
+  return x + y
+
+fn par_twice(p: P, q: P) -> Str:
+  return two(p.a, p.a) if p.n > 99 else two(q.a, q.b)
+
+fn mk(a: Str, b: Str) -> P:
+  return P(a + "", b + "", 1)
+
+fn keep(own p: P) -> Str:
+  return p.a + p.b
+
+fn main():
+  var out: [Str] = []
+  let s = mk("a", "b")
+  out.push(two(s.a, s.b))
+  let t = mk("c", "d")
+  let u = mk("x", "y")
+  out.push(par_twice(t, t))
+  out.push(par_twice(s, s))
+  let w = mk("x", "y")
+  out.push(two(w.a, w.b) + ":{3}")
+  let e = One(mk("p", "q"))
+  match e:
+    One(p): out.push(two(p.a, p.b))
+    Two: out.push("?")
+  let k = mk("k1", "k2")
+  let f = fn(x: Str) => x + "-" + k.a
+  out.push(f(k.a))
+  var z = "z"
+  for i in 0..1: z = z + ""
+  out.push(z)
+  let m = mk("m", "n")
+  out.push(m.a + m.b)
+  out.push(keep(u) if false else keep(mk("u", "v")))
+  let q = mk("Q", "R")
+  out.push(q.a + "{q.n + 4}")
+  let r = mk("a", "b")
+  out.push(r.a + r.b if r.a.len + r.b.len == 2 else "?")
+  print("|".join(out))
