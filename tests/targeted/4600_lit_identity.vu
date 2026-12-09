@@ -1,0 +1,79 @@
+# attack: strings that hold literals compared however they were built: static text, pieces of a static literal equal to another literal (same bytes, different address), runtime-built text, copies, own params changed after a copy, map keys, the empty string, escapes, NUL and UTF-8
+# expect: output 1111111111111111111111 4 caz3 0000
+type N:
+  k: Str
+  v: Int
+
+fn kind_of(i: Int) -> Str:
+  if i == 0: return "name"
+  if i == 1: return "text"
+  return "call"
+
+fn bump(own s: Str) -> Str:
+  s += "!"
+  return s
+
+fn same(a: Str, b: Str) -> Bool:
+  return a == b
+
+fn main():
+  var r = ""
+  let sig = "fn(Str, Int) -> Str"
+  let piece = sig[3..6]
+  r += "1" if piece == "Str" else "0"
+  r += "1" if "Str" == piece else "0"
+  let lit = "Str"
+  r += "1" if same(piece, lit) else "0"
+  let built = "S" + "tr"
+  r += "1" if built == "Str" else "0"
+  r += "1" if same(built, lit) else "0"
+  var parts = "a,name,b".split(",")
+  r += "1" if parts[1] == "name" else "0"
+  var ns: [N] = []
+  for i in 0..3: ns.push(N(k: kind_of(i), v: i))
+  ns.push(N(k: "na" + "me", v: 10))
+  ns.push(N(k: sig[0..2] + "", v: 20))
+  var t = 0
+  for n in ns:
+    if n.k == "name": t += 1
+    elif n.k == "fn": t += 100
+  r += "1" if t == 102 else "0"
+  let c = bump(lit)
+  r += "1" if c == "Str!" else "0"
+  r += "1" if lit == "Str" else "0"
+  var m: {Str: Int} = {}
+  m["name"] = 1
+  m[built] = 2
+  m["na" + "me"] = 3
+  r += "1" if m.len == 2 else "0"
+  r += "1" if (m.get("name", 0)) == 3 else "0"
+  r += "1" if (m.get(piece, 0)) == 2 else "0"
+  let e = ""
+  let e2 = sig[4..4]
+  r += "1" if e == "" else "0"
+  r += "1" if e2 == "" else "0"
+  r += "1" if same(e, e2) else "0"
+  let esc = "a\tb\"{{c}}"
+  r += "1" if esc == "a" + "\t" + "b\"" + "{{c}}" else "0"
+  let z = "x\0y"
+  r += "1" if z.len == 3 and z == "x" + "\0" + "y" else "0"
+  r += "1" if z != "x\0z" else "0"
+  let u = "héllo, 世界"
+  r += "1" if u == "hé" + "llo, " + "世界" else "0"
+  r += "1" if u[0..3] == "hé" else "0"
+  var w = "text"
+  let w0 = w
+  w += "s"
+  r += "1" if w0 == "text" and w == "texts" else "0"
+  var chs = 0
+  for ch in "abcab".chars():
+    if ch == "a": chs += 1
+  r += "1" if chs == 2 else "0"
+  var x = "caz"
+  x += "3"
+  var f = ""
+  f += "1" if x == "caz" else "0"
+  f += "1" if piece == "Int" else "0"
+  f += "1" if built != "Str" else "0"
+  f += "1" if e2 == "x" else "0"
+  print("{r} {t % 98} {x} {f}")
