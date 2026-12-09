@@ -14591,3 +14591,266 @@ flatter still (106 CPU s, largest part 4.0 s, largest function 3,243 lines of a 
 So no lever on cold code pays: the compile time is spread over warm user functions. Round 12C's
 measurements (`-O2` parts, fewer copies, no loop versioning) remain the known trade-offs, each
 costing vgolint 0.5-3%.
+## Round 20A: an Int-key map's control bytes and buckets in one block (branch vu-r20a)
+
+A fast round on Round 19C's finding that a third of vgolint's Int-key lookup samples wait on the
+map. The map header is held by value (in a struct or a local), 144 bytes; a hashed lookup reads
+dmode and sip (bytes 136-137), nidx, ctrl and ents (bytes 0-63), then the control bytes, then the
+bucket: the control bytes (n + 8) and the buckets were two blocks of the pool, in different size
+classes, so a small table's probe touched two unrelated lines after the header.
+
+- **One block** (rt/map_io.c, map_ic.c: `vu_mtalloc`): the control bytes first, the buckets right
+  after them (aligned to the entry), allocated and freed together (`vu_mtbytes`). Every hashed
+  table is made in `vu_mrehash` and `vu_mundense` and freed in the four places that freed both;
+  dense layouts are unchanged. One allocation and one free fewer a rehash.
+- **Header order** (c5_build.vu): the fields a lookup reads (dmode, sip, nidx, ctrl, ents, and the
+  dense layouts' dbase, bits, dval, dstep) are the first 64 bytes; the rest after. Same size.
+
+Measured (bench/run.py, instructions, base df7edd0a, 5 alternated runs, the same md5): vgolint
+9.2359 G to 9.2063 G (-0.32%, ranges apart), vtsc 5.4996 G to 5.4788 G (-0.38%, ranges apart),
+vgolint -j 10 -0.20%, vuc_check +0.02%; 3 runs: vlint1 -0.11%, vjq +0.02%, bt +0.03%, json
++0.07% (noise). The header reorder alone was -0.06% to -0.28% on vgolint (within noise). Cycles
+(`cycles elapsed`, noisy with another agent on the machine, about ±1.5%): vgolint -0.37% and
+-0.82% (medians of 7 and 9), vtsc -1.67% (7); vuc_check +2.0% in two runs of 7 and 9 but +0.45%
+in 21, with overlapping ranges: no clear change. Peak memory: vgolint 407-413 MB before, 414-416
+MB after; vuc check 180 MB to 177 MB; tests/run_memory.sh passes.
+
+Tests: 5060 (grown, shrunk, refilled, copied, moved into a struct, cleared and rebuilt 2000 times,
+dense to hashed, list and map values, Byte and Bool keys) and 5061 (300,000 keys, past the pool,
+through the prefetching loop), expectations from a Python model; both clean under try.sh's
+sanitizers; run_quick on map, dense and set_ (154 tests) passes. Attack round 1 found nothing.
+## Round 20D: attacking split builds' line encoding (17D) and one-block map tables (20A) (branch vu-r20d)
+
+An adversarial round. One real bug found and fixed (older than both rounds, in split and one-file
+builds' precompiled headers); nothing found in 17D's line encoding or hot part, or in 20A's tables.
+
+**The bug: a precompiled header from another clang at the same path broke every build.** The parts'
+precompiled header (`parts/<slot>/head-<key>.pch`) and the system headers' one (`vu/pch`) are keyed
+by the options and the text, not the compiler's version. After clang at the same path changed (an
+Xcode update; reproduced with a wrapper switching Apple clang 21 and Homebrew clang), a split rebuild
+that compiled any part failed with "vu: internal error: the C compiler rejected the generated code"
+("PCH file uses a newer PCH format that cannot be read"), and so did a one-file build: its fallback
+looked for "precompiled" or ".pch" in clang's message, and this one names neither. Now a part's job
+that clang refuses the precompiled header for compiles with the header as it is and removes the
+precompiled one (the next build makes it again), and the one-file fallback recognizes any message
+naming a PCH, "precompiled" or an "AST file" (`pch_refused`). Junk in place of a precompiled header
+behaves the same (clang: "input is not a PCH file"): `tests/run_split.sh` now checks that a split
+rebuild and a one-file build work with junk there and that the split one's is made again. Asking the
+compiler its version on every build (a process each time) was the alternative; not taken.
+
+### Attack rounds
+
+1. 17D, edit sequences (`scratchpad/r20d/a/seq1.py`): a two-module program with panics in a
+   module's function, a closure returned by a hot function and called from a cold one, a par loop's
+   body, a generic instance, a division, deep recursion and a missing map key, each run split
+   (VU_SPLIT=always, parts of 40 lines, one cache kept across steps) and whole, plain and `--json`,
+   after each of 17 steps: lines added, a value changed (the output must change: stale objects), a
+   rename, two functions swapped, a hot function deleted, a function made generic and back, a
+   function moved between modules, a struct field added while functions were hot, more than 8
+   functions edited, back to the start. Quick, `--release` and `--debug`: the same output, panic
+   lines, JSON and backtraces every time. Also a function of 5,200 lines with panics at offsets
+   4094-4097 and 5000, `vu test` failure lines after edits, `--profile` lines, a task's panic and a
+   deadlock's line (plain and `--json`). Found the precompiled header bug above while changing the
+   C compiler between builds (the "build flags" attack).
+2. 17D, random edit sequences (`rnd.py`, 5 seeds of 12-15 steps: 14 functions of five kinds,
+   closures, par loops, generics, map lookups, in two modules; random pads, values, moves between
+   modules, swaps, renames, kind changes, 10 at once; random part sizes 20-300 lines; three random
+   panics per step), quick, `--release` and `--debug`; two compilers (17D's and this one) alternating
+   on one cache across 7 edits; 6 concurrent builds of the same program in one cache, quick and
+   optimized, after each of 4 edits. Nothing found.
+3. 20A: `{Int: Odd}` (24-byte struct of Byte, Int, Byte), `{Int: Tiny}` (one Byte), `{Int: Big}`
+   (Str, list, map, Float, struct), `{Int: Float}`, `{Int: {Int: Int}}`, `{Byte: Odd}`,
+   `{Bool: Big}`, grown, shrunk, cleared and replaced 6,000 times; dense to hashed and back with
+   struct and list values over 40 sizes; `Set[Int]` and `Set[Byte]` (50,000 operations); maps made
+   in par loop bodies and in tasks, sent over a channel and grown and freed on the main thread
+   (TSan: `CC=clang vu build --tsan`, the binary has the TSan runtime, 3 runs clean). Every one the
+   same as a Python model, clean under ASan/UBSan/LSan (try.sh), no C warnings. Nothing found.
+
+Tests 5120 (odd-sized and nested values, Byte and Bool keys) and 5121 (par loops and tasks),
+expectations from Python models. `run_quick.sh split 485 5060 5061 pch 5120 5121`: all pass.
+`tests/run_split.sh`: 27 passed, 0 failed (1,348 programs the same split and whole; its "no static
+state" check, which failed in 17D's run, passes now). build.sh reaches its fixed point. The gate
+wasn't run.
+
+## Round 20C: a shorter parse chain for expressions (branch vu-r20c)
+
+Round 20B found parsing about a quarter of `vu check`. Measured here (a vuc that parses each module
+twice, minus one that lexes twice): on vlint.vu the lexer is about 0.57 G and the parser about
+0.99 G of 5.6 G; on vtsc.vu 0.38 and 0.56 of 3.17. A Node is 256 bytes, and every function on the
+way down from `parse_expr` returns one by value: a plain operand came back through nine calls
+(`parse_expr`, `parse_or`, `parse_and`, `parse_not`, `parse_cmp`, `parse_binary`, `bin_climb`,
+`parse_unary`, `parse_postfix`), each a frame and a 256-byte copy (two in `parse_postfix`, which
+clang doesn't merge). A Time Profiler run on a vuc parsing vlint ten times showed no single hot spot
+in `parse_postfix` beyond those copies, its prologue and the token loads.
+
+**Changed** (c1_front.vu only, the same trees with the same node ids): the `or` level is in
+`parse_expr` (`parse_or` is gone); `parse_and` calls `parse_cmp` itself when there's no `not`;
+`parse_cmp` calls `parse_postfix` itself when there's no prefix `-` or `&` (`at_unary`), and calls
+`bin_climb` only when a binary operator follows (also in `parse_binary`). A plain operand now comes
+back through four calls.
+
+| `VU_THREADS=1 vu check`, median of 3 | before | after | |
+|---|---|---|---|
+| bench/inputs/vuc_frozen.vu | 1.4625 G | 1.4456 G | -1.2% |
+| ts/vtsc.vu | 3.1789 G | 3.1482 G | -1.0% |
+| ts/vlint.vu | 5.6140 G | 5.5678 G | -0.8% |
+| golint/main.vu | 1.8483 G | 1.8322 G | -0.9% |
+
+build.sh: 69.9 and 60.8 s before, 64.7 and 64.0 s after, alternated on a machine shared with
+another agent: no difference that wall time can show (the compile is mostly clang's). Identical output: `check` output and the emitted C (release and debug) of
+vtsc, vlint, golint/main.vu and vuc.vu, byte for byte; `check` of all 1,873 tests/targeted files,
+the tests/modules programs and the tests/selfhost cases, the same with both compilers. Parse errors
+on the changed paths (chained comparisons, `not` after a value, a missing operand after `-`, `not`,
+`+`, `or`, 5,000 nested `-`, `not`, parentheses) are the same, and 3,990 nested parentheses and
+1,990 nested `not (...)` still check. run_selfhost.sh: 121 of 122 as expected; the one that isn't,
+r22_13_chain_20000, crashes Apple clang 21 with both compilers (the same C), so its output differs
+from the expected (Linux) one by the crash report's temporary paths. run_quick on parse_, slice_,
+unary, chain, deep, nest_, prec, not_in and the new test: 90 passed.
+
+**Attack round.** One round: 5100_parse_levels (prefix operators, `not`, `not in`, every binary
+level, an if expression and indexing with negated operands) and the error and nesting cases above,
+compared with the old compiler. Found nothing.
+
+What's left: the parser is still 256-byte Nodes returned by value; the statement levels
+(`parse_simple`, `parse_if_as`) and `parse_postfix`'s double copy on return were not changed.
+
+## Round 20B: where `vu check` spends its time (branch vu-r20b, no change kept)
+
+The goal was a cheaper `vu check` (what the language server runs on every edit), output and every
+diagnostic unchanged. Measured on an M1 Max shared with another agent: instructions retired, the
+build.sh compiler at df7edd0a (scratchpad r20b: `m.sh`, `mk.sh`, `prof.py`, `callers.py`).
+
+| `vu check` | VU_THREADS=1 | default threads (wall, instructions) |
+|---|---|---|
+| bench/inputs/vuc_frozen.vu | 1.451 G | 0.16 s, 1.457 G |
+| ts/vtsc.vu | 3.143 G | 0.29 s, 3.217 G |
+| ts/vlint.vu | 5.585 G | 0.52 s, 5.665 G |
+| golint/main.vu | 1.832 G | 0.17 s, 1.891 G |
+
+**Where it goes (xctrace Time Profiler on vlint.vu, one thread, 662 samples; folded symbols resolved
+with `nm`).** Parsing 25% (it runs on the pool with more threads), module resolution 8.5%, and
+generation 60%: `vu check` still generates every function's C, and the checks are interleaved with it.
+Self time is flat. The largest single items are the hash maps' Str-key lookups, about 8% together
+(spread over `count_names`, `res_expr`, `declare`, `static_type`, ...), the lexer 4.5%,
+`parse_postfix` 4.5% (it moves whole Nodes), `count_names` 4-5% inclusive, string building in
+`g_bin`/`join` 3-4%, `tkind` 3%, `probe_type` (a throwaway generation of each `==` operand) 2%.
+
+**Tried.**
+- `count_names` (the names each statement mentions, walked again for every enclosing block): its
+  cost measured by calling it twice. That adds 3.7-4.1% (vuc 1.463 -> 1.520 G, vtsc 3.155 -> 3.282,
+  vlint 5.586 -> 5.794, vgolint 1.835 -> 1.914), so all of it is worth at most that, and saving only
+  the walks repeated for nested blocks is worth less. A 61-bit mask of the wanted names, ruling out
+  most names before the map lookup, changed nothing measurable (vuc +0.3%, vtsc +0.1%,
+  vlint -0.1%, vgolint -0.1%): the walk itself is the cost, not the lookups. Walking each statement
+  once for every block needs a per-node summary of the names under it, and statements are rewritten
+  in place (hoisted tries) between the outer block's walk and the inner one's, so a summary kept from
+  the outer walk could be stale. Not done in a fast round for at most 3%.
+
+**Nothing kept.** No single avoidable cost is above about 4%. What would pay is structural:
+`vu check` not building C text it throws away (generation is 60% of the work and its strings and
+lines a good part of that), or generating functions on the pool. Both are larger than one round.
+## Round 20E: returning large structs by value (branch vu-r20e, measured, nothing kept)
+
+Round 20C saw a 256-byte Node copied on return. Measured on the compiler's own C (Apple clang 21,
+`-O3`, the build's flags), before changing the compiler:
+
+- **How much is returned by value.** A vuc counting every call of a function that returns a struct
+  (by size): `vu check ts/vlint.vu` returns 1.78 GB of structs in 9.8 M calls (`new_node` 1.17 M,
+  `place`/`place_at` 0.69 M each at 208 bytes, `gen` 0.49 M, the parse chain 0.35-0.42 M per level).
+  Copied once each, that is about 111 M instructions (2% of 5.56 G): the ceiling for any change here.
+- **Return the local directly** (`return v_e;` with the drops before it, instead of
+  `T _t = VU_MV(v_e); drops; return _t;`), hand-patched into all 515 such returns: no change beyond
+  noise (median of 5, `VU_THREADS=1 vu check`: 1.4492 -> 1.4466, 3.1482 -> 3.1497, 5.5651 -> 5.5606,
+  1.8338 -> 1.8317 G). clang already removes the temporary and the dead memset; in a small test it
+  even builds a returned local in the caller's slot.
+- **Why one copy stays in `parse_postfix`.** `v_e` is reassigned in the loop (from `v_c`, `v_f`...),
+  so clang keeps it in the frame and copies it to the return slot (16 `ldp`/`stp` of q registers).
+  One return point (`goto` to a single `return v_e;`) didn't remove it. Aliasing `v_e` to an out
+  pointer (the body as an inline function taking `T_Node *restrict`) only moved the copy: then
+  `*out = parse_primary(...)` goes through a temporary, since C returns a struct only into a fresh
+  local. Removing the copies needs an out-pointer calling convention for functions that return large
+  structs (every call site, function values, generics, closures, memoized and lending copies), for
+  at most the 2% above and likely under 1% in practice. Not attempted in this round.
+## Round 20F: where vtsc --jobs 1 spends its time (branch vu-r20f, measured, nothing changed)
+
+A fast round. Profiled vtsc on the bench workload (`--jobs 1`, VU_THREADS=1, gx, md5 3280f65b), base
+c413e9dc (round 20A), with `sample` at 1 ms, 8 runs, about 3,400 samples of the checking thread
+(folded functions mapped back with `nm`; the hot path is `run_libs` -> `check_file`). The profile is
+flat; by pattern:
+
+- The single hottest spot (about 8%) is vtsc's own C, not the compiler's: ts/ctab.h `ct_cover`'s
+  compare-and-swap loop (split out by clang as a cold function and folded, so it shows as
+  `<deduplicated_symbol>`). With the slack 0 (serial) every new row of a column raises its length
+  by one with a `casl`. Measured by hand (5 alternated runs, the same md5): a plain release store
+  when the slack is 0: instructions -0.97% (bench/run.py, 3 runs) and cycles -2.7% (medians); an
+  atomic max (`__atomic_fetch_max`, `ldsmaxl`, safe with several writers): instructions -1.1% but
+  cycles unchanged (the atomic itself is the cost). Not kept: the plain store is only correct with
+  one writer, and slack 0 doesn't mean that (vlint's background checker, ctab_stress, and
+  VTSC_CT_SLACK=0 all write with the slack 0); a real fix needs vtsc to say when it is serial.
+- Int-key map lookups and inserts (`vu_mfindx`, `vu_msetp`, `vu_mrehash`, all value types): about
+  13%, mostly `rel.assignable`'s relation cache (a lookup, then two stores of the same key) and
+  `chk.missing_prop`'s counts. Inside `vu_mfindx` the samples sit on the first instruction (the
+  header's cache miss), not the probe, as round 19C found for vgolint.
+- Strings built (`vu_str_cat_int`, `vu_str_grow`, `vu_str_concat`, `vu_str_dup_g`): about 2.6%,
+  spread; list growth (`vu_reserve`, `vu_nl_grow_w`, `vu_lalloc`): about 2.3%, from `reserve`
+  calls that are already exact; malloc about 1.5%; munmap of the tables at the end 0.7%.
+
+No compiler or runtime pattern among these is a single construct a fast round can make cheaper:
+the map costs are misses on maps earlier rounds already tuned, and the rest is under 1% each.
+
+## Round 20G: two flaky panics in parallel work (branch vu-r20g)
+
+Three panic tests failed now and then in CI's `core (ubuntu-24.04)` job, never locally:
+1711_fj_panic_order and 4652_oc_panic_par with exit 1 instead of 101 (the panic's line right, so
+something reported after it), 1182_autopar_hang_after_panic with a timeout. The CI log kept only the
+panic's line. A diagnostic branch (vu-r20g-diag) ran the `--san` builds in loops on ubuntu-24.04,
+12 at a time on the runner's 4 cores, printing everything a bad run wrote; macOS never showed either
+(5,000 runs of each, ASan and TSan: Apple's clang has no LeakSanitizer, and the second bug needs a
+thread delayed by milliseconds).
+
+**Found: LeakSanitizer at a panic's exit, after a worker's panic jumped (1711).** The report:
+`Direct leak of 32 byte(s)`, the list literal `[1, 2]` of line 13, allocated on a pool thread in
+`vu_fj_exec`. The calls in order fail first on the loop's own thread, which reported, read
+`vu_ap_lost` as 0 and called `exit(101)`; a queued call on another thread failed a moment later,
+was caught (`siglongjmp` out of its frames), and set `vu_ap_lost` too late: the leak check at the
+exit found the list its abandoned frames held. Now a chunk about to be jumped out of
+(`vu_ap_lose`, in `vu_report` and `vu_ap_effect`) stores `vu_ap_lost` and then reads
+`vu_reporter`; the thread that ends the process takes `vu_reporter` and then reads `vu_ap_lost`
+(seq_cst on both sides). Either the ending thread sees the loss and exits without the leak check,
+as before, or the chunk sees the end coming and waits for it with its frames intact (not when it is
+the ending thread itself: an exit function's loop).
+
+**Found: the loop's own thread stuck in a chunk a loop in order never reaches (1182).** A parallel
+unordered loop's caller takes chunks too. When the failing pass's thread is delayed (a loaded
+machine, or a pass that runs a while before it panics), the caller can take pass 180000's chunk
+(10^12 steps) before the failure is noted, and only the caller ran the failing chunk again, so the
+program hung. With the failing pass made slow (5180_ap_caller_stuck_after_panic) it hung every time
+with 2 threads. Now the caller notes the chunk it runs (`cc`, stored before it reads `fail`), and a
+worker that catches a chunk's panic while the caller is in a later chunk waits for the chunks before
+the failing one and runs it again itself, uncaught (`vu_ap_rerun`): its panic stops the program.
+If it passes there (an exit or eprint that jumped out the first time), the caller, when back, goes
+on after it (`rr`: whoever claims it first runs it, the other waits).
+
+**Not found: 4652.** Its panic is on main, after a `par for` of four passes; no worker panics, so
+neither bug above applies. 7,200 runs of the old runtime's `--san` build on the CI runner and 1,200
+of the new one never failed. What reported after the panic stays unknown. To see it next time,
+`run_targeted.sh` now shows a panic test's first sanitizer line (and where it points) before the
+panic's line.
+
+Measured on the CI runner (ubuntu-24.04, gcc, `--san`, 2 x 300 runs each, VU_THREADS 2-8, 12
+programs at once), bad runs old → new: 1711 13 → 0 (each an LSan leak report), 5181 (a variant
+whose right half's last leaves all fail, near the moment the left half fails) 84 → 0, 1182 7 → 0
+(timeouts), 4652 0 → 0; 5180 3 of 6 → 0 of 20.
+
+Attack rounds:
+- Round 1 (new tests 5180-5182, on macOS, release, `--san`, `--debug`, TSan, 2-8 threads): two
+  failing passes, the earlier one slow, with the caller in the long chunk: the earlier one's panic.
+  `exit(7)` in the slow pass: exit code 7. `eprint` in the slow pass with the caller in a 0.6 s
+  chunk: the worker's rerun passed (seen with a print in the emitted C), the note written once, the
+  loop's result the same as on one thread. The `--debug` backtrace of 5180 is the one on one thread.
+  TSan: no reports. Found nothing.
+- Not fixed, found on the way: an Int sum or search (`vu_par_run_try`, chunks through `vu_rt_one`)
+  whose failing pass is slow while another thread runs a later pass that never ends hangs, since the
+  loop as written runs again only after every thread has left the job (sumslow in the scratchpad:
+  5 runs of 5 with 2 and 4 threads). In order it stops at the panic. The fix needs those reruns not to
+  wait for later chunks; left for a round of its own.

@@ -179,5 +179,22 @@ VU_SPLIT=always VU_SPLIT_LINES=40 "$VU" build targeted/1777_auto_memo.vu -o "$wo
 o2=$("$work/am" 2>&1)
 [ $rc -eq 0 ] && [ "$o1" = "$o2" ] && grep -q "vu_amw_" <("$VU" build targeted/1777_auto_memo.vu --emit-c /dev/stdout -o "$work/am2" 2>/dev/null)
 check "functions cached by default split into parts" $? "rc=$rc [$o1] [$o2] $(head -3 "$work/am.e")"
+# precompiled headers clang won't take (made by another clang at the same path, as after an Xcode
+# update: their keys don't hold its version; here, junk in their place): a split rebuild and a one-file
+# build still work, and the split one's is made again by the next build
+mkdir -p "$work/pc"; printf 'fn f(x: Int) -> Int:\n  return x * 7 + 1\n\nfn g(x: Int) -> Int:\n  return x + 2\n\nfn main():\n  print("{f(3)} {g(1)}")\n' > "$work/pc/main.vu"
+rm -rf "$XDG_CACHE_HOME"
+if command -v clang >/dev/null; then
+  (cd "$work/pc" && CC=clang VU_SPLIT=always VU_SPLIT_LINES=4 "$VU" run main.vu >/dev/null 2>&1 && CC=clang VU_SPLIT=off "$VU" run main.vu >/dev/null 2>&1)
+  for f in "$XDG_CACHE_HOME"/vu/parts/*/head-*.pch "$XDG_CACHE_HOME"/vu/pch/*.pch; do echo junk > "$f"; done
+  edit "$work/pc/main.vu" "  return x * 7 + 1" "  return x * 7 + 2"
+  p1=$(cd "$work/pc" && CC=clang VU_SPLIT=always VU_SPLIT_LINES=4 "$VU" run main.vu 2>&1)
+  p2=$(cd "$work/pc" && CC=clang VU_SPLIT=off "$VU" run main.vu 2>&1)
+  edit "$work/pc/main.vu" "  return x * 7 + 2" "  return x * 7 + 3"
+  p3=$(cd "$work/pc" && CC=clang VU_SPLIT=always VU_SPLIT_LINES=4 "$VU" run main.vu 2>&1)
+  ls "$XDG_CACHE_HOME"/vu/parts/*/head-*.pch >/dev/null 2>&1 && ! grep -q junk "$XDG_CACHE_HOME"/vu/parts/*/head-*.pch
+  pok=$?
+  [ "$p1" = "23 3" ] && [ "$p2" = "23 3" ] && [ "$p3" = "24 3" ] && [ $pok -eq 0 ]; check "builds go without a precompiled header clang won't take, and make it again" $? "[$p1] [$p2] [$p3] pch remade: $pok"
+fi
 echo "$pass passed, $fail failed"
 [ $fail -eq 0 ]

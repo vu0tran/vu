@@ -1,0 +1,32 @@
+# attack: a 300,000-key hashed Int map (its table past the pool, from malloc) looked up through the prefetching loop, half removed and a quarter put back
+# expect: output 300000 -3934304565578723920 2273671163367907515
+fn mix(h: Int, x: Int) -> Int:
+  return h *% 1000003 +% x
+
+fn main():
+  var m: {Int: Int} = {}
+  var keys: [Int] = []
+  for i in 0..300000:
+    let k = (i *% 2862933555777941757 +% 3037000493) >>> 20
+    keys.push(k)
+    m[k] = i
+  # lookups of a list's keys one after another (the prefetching loop), hits and misses
+  var h = 0
+  var hits = 0
+  for k in keys:
+    if k in m: hits += 1
+    h = mix(h, m.get(k, -1))
+  for k in keys:
+    h = mix(h, m.get(k +% 1, -1))
+  # remove every other key, then put half of them back
+  var j = 0
+  for k in keys:
+    if j % 2 == 0: m.remove(k)
+    j += 1
+  j = 0
+  for k in keys:
+    if j % 4 == 0: m[k] = -j
+    j += 1
+  var h2 = m.len
+  for k, v in m: h2 = mix(mix(h2, k), v)
+  print("{hits} {h} {h2}")

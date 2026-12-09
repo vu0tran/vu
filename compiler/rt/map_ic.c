@@ -79,6 +79,17 @@ static inline uint64_t vu_dsp_@@M@@(void) {
 #endif
 }
 static inline uint64_t vu_mhash_@@M@@(const @@M@@ *m, const @@KC@@ *k) { return m->sip ? vu_hash_int((int64_t)*k) : vu_hash_int_fast((int64_t)*k, m->nidx); }   /* (m has a table) */
+/* (hashed: the control bytes and the buckets are one allocation, the bytes first and the buckets
+   right after them, so a small table's probe reads its control bytes and its key from neighbouring
+   lines, not from two blocks of the pool: vu_mtoff is where the buckets start, vu_mtbytes the size) */
+static inline size_t vu_mtoff_@@M@@(int64_t n) { size_t a = _Alignof(ME_@@M@@) > 8 ? _Alignof(ME_@@M@@) : 8; return ((size_t)n + 8 + a - 1) & ~(a - 1); }
+static inline size_t vu_mtbytes_@@M@@(int64_t n) { return vu_mtoff_@@M@@(n) + (size_t)n * sizeof(ME_@@M@@); }
+static inline uint8_t *vu_mtalloc_@@M@@(int64_t n, ME_@@M@@ **bk) {
+    uint8_t *ctrl = (uint8_t *)vu_lalloc(vu_mtbytes_@@M@@(n));
+    memset(ctrl, 0x80, (size_t)n + 8);
+    *bk = (ME_@@M@@ *)(void *)(ctrl + vu_mtoff_@@M@@(n));
+    return ctrl;
+}
 static inline bool vu_mkeq_@@M@@(const ME_@@M@@ *en, const @@KC@@ *k, uint64_t h) { (void)h; return en->key == *k;}
 /* (dense: whether bucket o holds a key) */
 static inline bool vu_mdhas_@@M@@(const @@M@@ *m, uint64_t o) { return (m->bits[2 * (o >> 6)] >> (o & 63)) & 1; }
@@ -322,9 +333,8 @@ VU_ONCE void vu_mrehash_@@M@@(@@M@@ *m, int64_t n, bool unused);
 #ifndef VU_PART
 VU_ONCE void vu_mrehash_@@M@@(@@M@@ *m, int64_t n, bool unused) {
     if (n > ((int64_t)1 << 31)) vu_oom();
-    uint8_t *ctrl = (uint8_t *)vu_lalloc((size_t)n + 8);
-    memset(ctrl, 0x80, (size_t)n + 8);
-    ME_@@M@@ *bk = (ME_@@M@@ *)vu_lalloc((size_t)n * sizeof(ME_@@M@@));
+    ME_@@M@@ *bk;
+    uint8_t *ctrl = vu_mtalloc_@@M@@(n, &bk);
     int64_t oc = m->cap;
     ME_@@M@@ *old = m->ents;
     uint8_t *octrl = m->ctrl;
@@ -394,8 +404,7 @@ VU_ONCE void vu_mrehash_@@M@@(@@M@@ *m, int64_t n, bool unused) {
             ord[j++] = (uint32_t)i;
         }
     }
-    vu_lfree(old, (size_t)on * sizeof(ME_@@M@@));
-    vu_lfree(octrl, (size_t)on + 8);
+    vu_lfree(octrl, vu_mtbytes_@@M@@(on));
     (void)oc;
     m->nents = j;
     m->grow = n - n / 8 - j;
@@ -468,8 +477,7 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_@@M@@(@@M@@ *m, int64_t kv) {
             vbits[2 * (o >> 6)] |= (uint64_t)1 << (o & 63);
             top = (int64_t)o + 1;
         }
-        vu_lfree(m->ents, (size_t)m->nidx * sizeof(ME_@@M@@));
-        vu_lfree(m->ctrl, (size_t)m->nidx + 8);
+        vu_lfree(m->ctrl, vu_mtbytes_@@M@@(m->nidx));
         vu_lfree(m->ord, (size_t)m->cap * sizeof(uint32_t));
         m->ents = (ME_@@M@@ *)(void *)vals; m->ctrl = NULL; m->bits = vbits; m->idx = NULL; m->ord = NULL; m->cap = 0;
         m->nidx = n; m->nents = top; m->grow = 0;
@@ -492,8 +500,7 @@ __attribute__((noinline)) VU_ONCE void vu_mtodense_@@M@@(@@M@@ *m, int64_t kv) {
         bits[2 * (o >> 6) + 1] |= (uint64_t)1 << (o & 63);
         m->ord[j++] = (uint32_t)o;
     }
-    vu_lfree(m->ents, (size_t)m->nidx * sizeof(ME_@@M@@));
-    vu_lfree(m->ctrl, (size_t)m->nidx + 8);
+    vu_lfree(m->ctrl, vu_mtbytes_@@M@@(m->nidx));
     m->ents = (ME_@@M@@ *)(void *)bk; m->ctrl = NULL; m->bits = bits; m->idx = NULL;
     m->nidx = n; m->nents = j; m->grow = 0;
     m->dbase = base;
@@ -510,9 +517,8 @@ __attribute__((noinline)) VU_ONCE void vu_mundense_@@M@@(@@M@@ *m) {
     if (m->dmode == 3) vu_mvtoord_@@M@@(m);
     int64_t want = (m->live + 1) * 2, n = 8;
     while (n < want) n *= 2;
-    uint8_t *ctrl = (uint8_t *)vu_lalloc((size_t)n + 8);
-    memset(ctrl, 0x80, (size_t)n + 8);
-    ME_@@M@@ *bk = (ME_@@M@@ *)vu_lalloc((size_t)n * sizeof(ME_@@M@@));
+    ME_@@M@@ *bk;
+    uint8_t *ctrl = vu_mtalloc_@@M@@(n, &bk);
     @@VC@@ *old = vu_mvals_@@M@@(m);
     int64_t on = m->nidx, obase = m->dbase;
     uint64_t *obits = m->bits;
@@ -896,8 +902,7 @@ VU_ONCE void vu_dropall_@@M@@(@@M@@ *p) {
         }
     if (p->dmode & 1) vu_mdfree_@@M@@(p);
     else {
-        vu_lfree(p->ents, (size_t)p->nidx * sizeof(ME_@@M@@));
-        vu_lfree(p->ctrl, (size_t)p->nidx + 8);
+        vu_lfree(p->ctrl, vu_mtbytes_@@M@@(p->nidx));
     }
     vu_lfree(p->ord, (size_t)p->cap * sizeof(uint32_t));
 }

@@ -1,0 +1,19 @@
+# attack: a parallel unordered loop whose pass 70000 runs a while before it panics, while the loop's own thread takes the chunk of pass 180000, which runs for hours (a loop in order never reaches it): a worker runs the failing chunk again in the caller's place, so the program stops with pass 70000's panic instead of hanging
+# expect: panic pass 70000 failed
+fn term(i: Int) -> Float:
+  var x = float(i % 1000) * 0.001 + 0.5
+  if i == 70000:
+    for k in 0..200000000:
+      x = x * 0.75 + 0.125
+    if x > 0.0: panic("pass {i} failed")
+  var steps = 12
+  if i == 180000: steps = 1000000000000
+  for k in 0..steps:
+    x = x * 0.75 + 0.125
+  return x
+
+fn main():
+  var s = 0.0
+  unordered for i in 0..250000:
+    s += term(i)
+  print("not reached {s}")
