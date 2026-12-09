@@ -14854,3 +14854,37 @@ Attack rounds:
   loop as written runs again only after every thread has left the job (sumslow in the scratchpad:
   5 runs of 5 with 2 and 4 threads). In order it stops at the panic. The fix needs those reruns not to
   wait for later chunks; left for a round of its own.
+## Round 21C: vgolint -j 10's serial start (branch vu-r21c)
+
+A fast round on where vgolint -j 10 loses parallel efficiency (the bench workload: `run --no-cache
+--no-config --default=standard ./...` in perf/xtools, md5 dbb0d775; another agent kept the load
+at 19-36 on the 10-core M1 Max throughout, so wall times are medians of alternated runs).
+
+**Where it goes (VGOLINT_T timeline, base 6d208bb9, -j 10, 0.25 s wall).** 34 ms from main to
+run_lint, almost all of it `go list -e -f ... runtime` (the build context, about 30 ms alone); then
+7 ms walking the folders and 10 ms more `go env GOROOT GOMODCACHE`, one after the other, before any
+worker starts (56 ms in all, 22% of the run); then the 10 workers, 0.18-0.20 s each, finishing
+within 16 ms of one another (stealing keeps them balanced); the tail after them is under 1 ms.
+The +1.1 G instructions of -j 10 over -j 1 are the duplicate loading NOTES.md already measured (2,991
+imported files added to the workers' own `tc.Prog`s against 895 for one worker, 44 MB of source
+against 11 MB, the same 683 distinct files): sharing type-checked packages between workers is a
+redesign, not a round. So the change is the serial start.
+
+**The change (golint/main.vu).** `go env` (only asked when GOROOT or GOMODCACHE isn't set) and
+`go list` run as two tasks at once (`go_output`), and main walks the patterns' folders
+(`arg_roots`, `walk_roots`, moved out of run_lint) while they run; run_lint takes the folders,
+GOROOT and GOMODCACHE from main. A fix run (`issues.fix`) still walks in run_lint, after its
+rewrites. The workers now start as run_lint begins (0 ms after it, from 23 ms).
+
+Measured (wall, alternated, load about 20): -j 10 270.3 to 248.9 ms (-7.9%, medians of 21; ranges
+261-281 and 234-268), -j 4 392.0 to 372.6 ms (-5.0%, 11), -j 1 1068 to 1057 ms (7, within
+noise). Instructions (bench/run.py, 5 runs): vgolint +0.06%, vgolint10 -0.25% (noise). Output the
+same: md5 dbb0d775 at every -j; base and new compared on stdout, stderr and exit code for a missing
+pattern (with and without /...), a folder with no Go files, overlapping and repeated patterns,
+VU_THREADS=1, GOROOT or GOMODCACHE set, GOOS=linux, a PATH without go, and an `issues.fix` run
+(rewritten files the same); `tools/variants.sh` passes. ThreadSanitizer (`CC=clang`) build: no
+reports at -j 10, 4 and 1, on variants.sh and on the fix run (no Archer on macOS).
+
+What's left of the serial start is `go list` itself (about 30 ms: the go command found on PATH
+switching to the module's toolchain). Caching the build context would have to key on everything
+that changes it (the go binary, GO* environment, go.mod's toolchain line, go env's file); not done.
