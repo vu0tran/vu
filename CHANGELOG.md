@@ -15159,6 +15159,33 @@ failure, and in parallel recursion for a probe that passes. A rerun on a worker 
 stack: a recursion that overflows it there but not on the main thread panics where the loop in order
 wouldn't (as 20G's reruns).
 
+## Round 22H: Node's field order and size (branch vu-r22h, measured, nothing changed)
+
+Round 22F put most of the `e.k == "..."` samples on the first touch of a node. Measured here by
+hand-editing the `struct T_Node` of the compiler's own release C (r22c source, Apple clang 21,
+`-O3 -mcpu=native -DVU_PAR`), the compiler then emitting `bench/inputs/vuc_frozen.vu`
+(`VU_THREADS=1 CC=true`), alternated runs, medians; the emitted C identical in every variant.
+Node is 256 bytes: seven Strs and two lists of 24, four Ints, five Bools; `k` at 0, `kids` at 200.
+
+| variant (release emit, 9 runs) | instructions | cycles |
+|---|---|---|
+| as it is | 4.051 G | 1.698 G |
+| k, line, id, kids in the first 64 bytes | 4.052 G | 1.680 G (-1.0%) |
+| k, kids, id, line first, then name, the Ints and Bools, rarer Strs last | 4.056 G | 1.722 G (+1.4%) |
+
+`vu check` (7 runs) and a debug emit (5 runs) of the same file: both orders within -0.2% to +1.6%
+cycles of the current one. List storage comes from the size-class pools, 16-byte aligned, so a node
+starts anywhere in a cache line and spans four or five lines whatever the order: the order moves
+cycles by about 1%, both ways, under the 2% this round asked for.
+
+Size (7 runs each): 64 bytes of padding (320) cost +4.8% instructions and +8% cycles, 256 bytes
+(512) +8.5% and +23%; `line` and `prec` as Int32 (248 bytes, no field removed) +4% cycles with
+instructions unchanged, as Round 22F's 264 was. So size matters, but only a cut to a multiple of 64
+could pay: 192 bytes needs about three Str or list fields out of Node (name2, ret and names are set
+together on functions and parallel loops, so they can't share storage), which is a side table read
+at hundreds of sites in the compiler, and node copies would have to keep it in step. Not attempted;
+the +64-byte slope suggests at most about 5% instructions and 8% cycles for it.
+
 ## Round 22C: the field-path walk only for names it can be asked about (branch vu-r22c)
 
 A fast round on the compiler's own work in release emit (`CC=true VU_THREADS=1 vuc build --release
