@@ -1,4 +1,4 @@
-# attack: lines a split build writes as a function's key and an offset, looked up when reported: a panic in a par loop's body three lines below the loop (its function has #line only for the loop's first line), in a function that builds a struct with field defaults written far above it; the same report split and whole (run_split.sh), and in JSON
+# attack: lines a split build writes as a function's key and an offset, looked up when reported: a panic in a par loop's body three lines below the loop (its function has #line only for the loop's first line), in a function that builds a struct with field defaults written far above it; the same report split and whole (run_split.sh), and in JSON (only i == 3 is out of range, so every chunk reports the same index)
 # expect: panic index 3 out of bounds for a list of length 3
 type Cfg:
   xs: [Int] = [1, 2, 3]
@@ -15,7 +15,7 @@ fn chunked(n: Int, ys: [Int]) -> Int:
   par for i in 0..n:
     let a = i * 2
     let b = a + 1
-    out[i] = a + b + ys[i]
+    out[i] = a + b + ys[(i if i <= 3 else 0)]
   var t = 0
   for v in out: t += v
   return t
