@@ -1,0 +1,12 @@
+# attack: the start set before an outer loop, so the inner loop's second run begins with start past its counter: the slice check stays
+# expect: panic slice 3..1 out of bounds for a string of length 5
+fn main():
+  let s = "ab,cd"
+  var out = ""
+  var start = 0
+  for k in 0..2:
+    for i in 0..s.len:
+      if s[i] == ',' or s[i] == 'b':
+        out += s[start..i]
+        start = i + 1
+  print(out)

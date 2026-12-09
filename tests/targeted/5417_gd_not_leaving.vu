@@ -1,0 +1,12 @@
+# attack: guards that don't leave, an `and` guard (false does not mean i < len), an else that leaves on the other test: the slice checks stay
+# expect: panic slice 0..7 out of bounds for a string of length 5
+fn f(s: Str, i: Int, flag: Bool) -> Str:
+  if i >= s.len: print("past")
+  if i >= s.len and flag: return "a"
+  if i < s.len: print("in")
+  else: print("out")
+  return s[0..i]
+
+fn main():
+  print(f("hello", 3, true))
+  print(f("hello", 7, false))

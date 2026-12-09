@@ -2790,7 +2790,9 @@ fn str_slice_let(var g: G, n: Node) -> Bool:
     let lo = value(&g, e.kids[1], "Int")
     let hi = value(&g, e.kids[2], "Int")
     if lo.ty != "Int" or hi.ty != "Int": err(g, e.line, "a slice's bounds are Ints")
-    emit(&g, "vu_str " + hv + " = vu_str_view(&" + b.code + ", " + lo.code + ", " + hi.code + ", {lnc(e.line)});")
+    let hc = lt_hi(&g, e, b.code, hi.code)
+    let lc = lt_lo(&g, e, lo.code, hi.code)
+    emit(&g, "vu_str " + hv + " = vu_str_view(&" + b.code + ", " + lc + ", " + hc + ", {lnc(e.line)});")
   let ot = tmp(&g)
   let ov = new_var(&g, "$" + ot, "Str", ot, "local", true, false, n.line)
   declare(&g, ov)
@@ -3165,7 +3167,8 @@ fn s_assign(var g: G, n: Node) -> Bool:
       let lo = value(&g, rhs.kids[1], "Int")
       let hi = value(&g, rhs.kids[2], "Int")
       let hc = lt_hi(&g, rhs, b.code, hi.code)
-      let r = bw_end(&g, rhs.kids[0], b, "vu_str_cat_slice(&" + p.code + ", &" + b.code + ", " + lo.code + ", " + hc + ", {lnc(n.line)})", "~void")
+      let lc = lt_lo(&g, rhs, lo.code, hi.code)
+      let r = bw_end(&g, rhs.kids[0], b, "vu_str_cat_slice(&" + p.code + ", &" + b.code + ", " + lc + ", " + hc + ", {lnc(n.line)})", "~void")
       emit(&g, r.code + ";")
       return false
     if append_fused(&g, n, p.code): return false

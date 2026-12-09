@@ -1,0 +1,9 @@
+# attack: n = s.len taken, s set shorter, then the guard tests i against the stale n: the slice check stays
+# expect: panic slice 0..3 out of bounds for a string of length 2
+fn main():
+  var s = "hello"
+  var i = 3
+  let n = s.len
+  s = "ab"
+  if i >= n: return
+  print(s[0..i])

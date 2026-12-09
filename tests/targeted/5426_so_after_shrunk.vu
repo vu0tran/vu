@@ -1,0 +1,14 @@
+# attack: after a loop whose slice start trails its counter, the string is set shorter before the tail slice s[start..s.len]: the slice check stays
+# expect: panic slice 4..2 out of bounds for a string of length 2
+fn main():
+  var s = "ab,cd"
+  var out = ""
+  var start = 0
+  for i in 0..s.len:
+    if s[i] == ',' or s[i] == 'c':
+      out += s[start..i]
+      start = i + 1
+  out += s[start..s.len]
+  s = "xy"
+  out += s[start..s.len]
+  print(out)
