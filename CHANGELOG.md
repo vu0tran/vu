@@ -13436,8 +13436,9 @@ the C compiler.
   mutated at random (a character or line deleted, duplicated, swapped, truncated, a token or brackets
   inserted, indentation changed: 9,000 single files checked with `VU_PARSE=check`, 3,000 multi-module
   programs with one or two mutated files under `VU_PARSE=par`), compared with the base compiler's output
-  and exit code: identical in every case, no panic and no hang. A quarter of them had syntax errors, the
-  rest type errors or none.
+  and exit code: identical in every case, no panic and no hang (6,000 single and 1,500 multi-module ones ran on an
+  earlier build with only the parallel parse; the rest on the final compiler). About a third had
+  lexer or parser errors, the rest type errors or none.
 - build.sh reached its fixed point; the seed compiles with `-fbracket-depth=254`.
 - New tests:
   - 4550: 64 functions over lists of three plain structs (one split, one ruled out by the 4th function,
