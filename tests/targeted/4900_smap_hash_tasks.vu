@@ -1,0 +1,37 @@
+# attack: six tasks adding and reading one SharedMap[Int, Int] at once (vu_hash_int's precomputed keys): keys differing only in their high bits, negatives, 0 and the extremes; every read sees the one value its key has
+# expect: output 21023 21021 0 0 808 -807
+fn key(i: Int) -> Int:
+  let j = i % 4000
+  if i < 4000: return j << 50
+  if i < 8000: return -(j << 40) - 1
+  if i < 12000: return j * 1000003
+  if i < 16000: return (j << 54) + 7
+  if i < 20000: return -(j * 65536)
+  return j * 2 + 1
+
+fn worker(own m: SharedMap[Int, Int], w: Int, own out: Chan[Int]):
+  var bad = 0
+  for r in 0..24000:
+    let i = (r + w * 4001) % 24000
+    let k = key(i)
+    let v = m.add(k, k % 1000 + 1)
+    if v != k % 1000 + 1: bad += 1
+    if m.get(k, -1) != k % 1000 + 1: bad += 1
+    if m.get(key((i + 7) % 24000), -1) not in [-1, key((i + 7) % 24000) % 1000 + 1]: bad += 1
+  out.send(bad)
+
+fn main() throws:
+  let m: SharedMap[Int, Int] = shared_map()
+  for k in [0, 9223372036854775807, -9223372036854775807 - 1, -1, 1]:
+    m.add(k, k % 1000 + 1)
+  let again = m.add(9223372036854775807, 9)
+  let out: Chan[Int] = chan(8)
+  for w in 0..6: spawn worker(m.share(), w, out)
+  var bad = 0
+  for w in 0..6: bad += out.recv()?
+  var seen: {Int: Bool} = {}
+  for i in 0..24000: seen[key(i)] = true
+  var s = 0
+  for i in 0..24000:
+    s += m.get(key(i), -100000) - (key(i) % 1000 + 1)
+  print("{m.len()} {seen.len} {bad} {s} {again} {m.get(-9223372036854775807 - 1, 0)}")

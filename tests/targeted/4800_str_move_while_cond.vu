@@ -1,0 +1,70 @@
+# attack: a Str local at its last use in a while condition (which runs again): passed to a consumed parameter's own copy (oc), s + "" into an own parameter, a struct literal, an explicit own parameter, a field of a struct; each must copy, not move (they were refused as moves inside a loop, or failed only in vu build)
+# expect: output 3 3 3 3 3 3 44,44,44 3 4 44
+type T:
+  a: Str
+  b: Str
+
+type R:
+  code: Str
+  ty: Str
+
+fn big(i: Int) -> Str:
+  return "str-{i}-long-enough-to-be-on-the-heap-for-sure"
+
+fn mk(a: Str, b: Str) -> T:
+  return T(a, b)
+
+fn kl(a: Str) -> Int:
+  let t = T(a, "")
+  return t.a.len
+
+fn take(own s: Str) -> Int:
+  return s.len
+
+fn main():
+  var out: [Str] = []
+  let s1 = big(1)
+  var n = 0
+  while kl(s1) > n and n < 3:
+    n += 1
+  out.push("{n}")
+  let s2 = big(2)
+  n = 0
+  while n < 3 and mk(s2, "x").a.len > 10:
+    n += 1
+  out.push("{n}")
+  let s3 = big(3)
+  n = 0
+  while n < 3 and take(s3 + "") > 10:
+    n += 1
+  out.push("{n}")
+  let r4 = R(big(4), big(40))
+  n = 0
+  while n < 3 and take(r4.code + "") > 10:
+    n += 1
+  out.push("{n}")
+  let s5 = big(5)
+  n = 0
+  while n < 3 and T(s5, "").a.len > 10:
+    n += 1
+  out.push("{n}")
+  let s6 = big(6)
+  n = 0
+  while take(s6) > 10 and n < 3:
+    n += 1
+  out.push("{n}")
+  let s7 = big(7)
+  let xs = [take(s7 + "") for i in 0..3]
+  out.push("{xs[0]},{xs[1]},{xs[2]}")
+  let r8 = R(big(8), big(80))
+  n = 0
+  while n < 3 and mk(r8.code, "y").a.len > 10:
+    n += 1
+  out.push("{n}")
+  let s9 = big(9)
+  var t = 0
+  for i in 0..kl(s9) / 10:
+    t += 1
+  out.push("{t}")
+  out.push("{s9.len}")
+  print(" ".join(out))

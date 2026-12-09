@@ -1,0 +1,66 @@
+# attack: lent m.get values: the map changed by a var call in the same call's later argument, through a struct passed by &, stored in a struct before the map changes, passed to an own parameter, nested maps replaced and grown, returned from functions (read-only and var maps), the map moved away
+# expect: output value-1-long-enough-to-be-on-the-heap-for-sure/value-77-long-enough-to-be-on-the-heap-for-sure;value-1-long-enough-to-be-on-the-heap-for-sure/value-78-long-enough-to-be-on-the-heap-for-sure;value-3-long-enough-to-be-on-the-heap-for-suredzvalue-3-long-enough-to-be-on-the-heap-for-sure;value-4-long-enough-to-be-on-the-heap-for-sure!;value-4-long-enough-to-be-on-the-heap-for-sure;value-2-long-enough-to-be-on-the-heap-for-sure;new;value-5-long-enough-to-be-on-the-heap-for-sure;value-5-long-enough-to-be-on-the-heap-for-sure;value-6-long-enough-to-be-on-the-heap-for-sure1
+type H:
+  m: {Str: Str}
+  mm: {Str: {Str: Str}}
+
+type P:
+  a: Str
+  b: Str
+
+fn big(i: Int) -> Str:
+  return "value-{i}-long-enough-to-be-on-the-heap-for-sure"
+
+fn upd(var h: H, s: Str) -> Str:
+  h.m["a"] = big(77)
+  h.mm = {}
+  return s + "/" + h.m["a"]
+
+fn upd2(s: Str, var h: H) -> Str:
+  h.m["a"] = big(78)
+  return s + "/" + h.m["a"]
+
+fn take(own s: Str) -> Str:
+  return s + "!"
+
+fn ret_lent(m: {Str: Str}) -> Str:
+  let x = m.get("a", "")
+  return x
+
+fn ret_lent2(var m: {Str: Str}) -> Str:
+  let x = m.get("a", "")
+  m["a"] = "replaced"
+  return x
+
+fn main():
+  var out: [Str] = []
+  var h = H({"a": big(1)}, {"o": {"i": big(2)}})
+  out.push(upd(&h, h.m.get("a", "")))
+  h.m["a"] = big(1)
+  out.push(upd2(h.m.get("a", ""), &h))
+  h.m["a"] = big(3)
+  let x = h.m.get("a", "")
+  let p = P(x, h.m.get("zz", "dz"))
+  h.m["a"] = "gone"
+  out.push(p.a + p.b + x)
+  h.m["a"] = big(4)
+  let y = h.m.get("a", "")
+  out.push(take(y))
+  h.m["a"] = "gone"
+  out.push(y)
+  h.mm["o"] = {"i": big(2)}
+  let z = h.mm["o"].get("i", "")
+  h.mm["o"] = {"i": "new"}
+  out.push(z)
+  let z2 = h.mm["o"].get("i", "")
+  for i in 0..50: h.mm["k{i}"] = {"i": big(i)}
+  h.mm.remove("o")
+  out.push(z2)
+  var m: {Str: Str} = {"a": big(5)}
+  out.push(ret_lent(m))
+  out.push(ret_lent2(&m))
+  var ms: {Str: Str} = {"a": big(6)}
+  let w = ms.get("a", "")
+  let moved = ms
+  out.push(w + "{moved.len}")
+  print(";".join(out))

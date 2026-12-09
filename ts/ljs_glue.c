@@ -4,7 +4,7 @@
    share the processes (one process for each two cores by default, see vl_node_setup): a thread
    writes its request without waiting for the others' answers, so the next file is already there
    when the process finishes one, and reads its answer when its turn comes (the process answers in
-   the order it was asked: tickets). A thread of the process's own (vl_reader, a plain pthread) reads
+   the order it was asked: tickets). A thread of the process's own (vl_reader, a C thread: vu_thread_create) reads
    the answers as they come and keeps each until its asker takes it. (The askers used to read them
    in turn, the holder of the current ticket reading next; but the linting threads are tasks,
    several to an OS thread at times, and a task waiting for its turn blocked its thread and could
@@ -152,7 +152,7 @@ static void vl_stop_all(void) {
         if (vlw[i].pid >= 0 && vlw[i].in >= 0) { close(vlw[i].in); vlw[i].in = -1; }
     for (int i = 0; i < VL_MAXW; i++) vl_stop(&vlw[i]);
 }
-static void vl_atexit(void) { vl_stop_all(); }
+static void vl_at_end(void) { vl_stop_all(); }
 
 static void vl_init_once(void) {
     if (vl_inited) return;
@@ -169,7 +169,7 @@ static void vl_init_once(void) {
         vlw[i].sent_at = NULL; vlw[i].scap = 0; vlw[i].last_ans = 0; vlw[i].nlint = vlw[i].wserved = 0; vlw[i].wbusy = 0;
         vlw[i].psent = 0;
     }
-    atexit(vl_atexit);
+    vu_atexit(vl_at_end);   /* (rt/ffi.c) */
     const char *t = getenv("VLINT_JS_TIMEOUT");
     if (t && *t) { long v = atol(t); vl_timeout_ms = v > 0 ? (int)(v > 86400 ? 86400000 : v * 1000) : -1; }
     const char *d = getenv("VLINT_JS_DEBUG");
@@ -548,7 +548,7 @@ static bool vl_start(vl_worker *w) {
     pthread_mutex_lock(&w->rmu);
     ra->gen = w->gen;
     pthread_mutex_unlock(&w->rmu);
-    if (pthread_create(&w->reader, NULL, vl_reader, ra) != 0) { free(ra); vl_stop(w); return false; }
+    if (vu_thread_create(&w->reader, NULL, vl_reader, ra) != 0) { free(ra); vl_stop(w); return false; }
     w->has_reader = 1;
     return true;
 }

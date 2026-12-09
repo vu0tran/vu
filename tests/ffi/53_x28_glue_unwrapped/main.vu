@@ -1,0 +1,20 @@
+# attack: glue that loads a library with dlopen and hands it a comparator that makes Vu strings without VU_CALLBACK, called from tasks and between par loops: the program isn't built with VU_FTL_X28 (plain_mode 1) and every sort is right
+# expect: output 1 bcefhiknooqrtuwx 8
+extern "../glue/wrapneg.c":
+  fn plain_mode(ffi: Ffi) -> Int
+  fn sorted_loaded(ffi: Ffi, s: Str) -> Str
+
+fn job(ffi: Ffi, own out: Chan[Int], k: Int):
+  var ok = 1
+  for i in 0..50:
+    if sorted_loaded(ffi, "thequickbrownfox") != "bcefhiknooqrtuwx": ok = 0
+  out.send(ok)
+
+fn main(ffi: Ffi):
+  var xs = [0] * 1000
+  par for i in 0..xs.len: xs[i] = i % 3
+  let c: Chan[Int] = chan(8)
+  for k in 0..8: spawn job(ffi, c, k)
+  var t = 0
+  for k in 0..8: t += c.recv() else 0
+  print("{plain_mode(ffi)} {sorted_loaded(ffi, "thequickbrownfox")} {t}")

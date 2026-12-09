@@ -1,0 +1,144 @@
+# attack: a Str field moved out where its struct is used again but never whole nor that field: views, closures made before, later reads in branches, loops, while conditions (which run again), for headers, comprehensions, reassignment, own parameters
+# expect: output code1-long-enough-to-be-on-the-heap+ ty1-also-long-enough-for-the-heap 1;code2-long-enough-to-be-on-the-heapty2-also-long-enough-for-the-heap[code2-long-enough-to-be-on-the-heap|ty2-also-long-enough-for-the-heap|2|b2-long-enough-for-the-heap-xx|c2-long-enough-for-the-heap-xx];code3-long-enough-to-be-on-the-heapcode3-long-enough-to-be-on-the-heapty3-also-long-enough-for-the-heap;code4-long-enough-to-be-on-the-heapty4-also-long-enough-for-the-heapcode4-long-enough-to-be-on-the-heap/;code5-long-enough-to-be-on-the-heap0code5-long-enough-to-be-on-the-heap1code5-long-enough-to-be-on-the-heap2ty5-also-long-enough-for-the-heap;3 ty6-also-long-enough-for-the-heap;b7-long-enough-for-the-heap-xxty7-also-long-enough-for-the-heapc7-long-enough-for-the-heap-xx7;code8-long-enough-to-be-on-the-heapcode80-long-enough-to-be-on-the-heap;code9-long-enough-to-be-on-the-heap!changed9;code10-long-enough-to-be-on-the-heapty10-also-long-enough-for-the-heapcode10-long-enough-to-be-on-the-heap;36[code11-long-enough-to-be-on-the-heap|ty11-also-long-enough-for-the-heap|11|b11-long-enough-for-the-heap-xx|c11-long-enough-for-the-heap-xx];code12-long-enough-to-be-on-the-heapb12-long-enough-for-the-heap-xx;code13-long-enough-to-be-on-the-heap!ty13-also-long-enough-for-the-heap;code13-long-enough-to-be-on-the-heapty13-also-long-enough-for-the-heap;36ty14-also-long-enough-for-the-heap;36;114ty16-also-long-enough-for-the-heap;363636ty17-also-long-enough-for-the-heap
+type In:
+  b: Str
+  c: Str
+
+type R:
+  code: Str
+  ty: Str
+  n: Int
+  inner: In
+
+fn mk(i: Int) -> R:
+  return R("code{i}-long-enough-to-be-on-the-heap", "ty{i}-also-long-enough-for-the-heap", i, In("b{i}-long-enough-for-the-heap-xx", "c{i}-long-enough-for-the-heap-xx"))
+
+fn show(r: R) -> Str:
+  return "[" + r.code + "|" + r.ty + "|{r.n}|" + r.inner.b + "|" + r.inner.c + "]"
+
+fn eat(own s: Str) -> Int:
+  return s.len
+
+fn eat2(own s: Str, k: Int) -> Bool:
+  return s.len > k
+
+fn keep(own s: Str) -> Str:
+  return s + "!"
+
+fn t1() -> Str:
+  let r = mk(1)
+  var code = r.code + ""
+  code += "+"
+  return code + " " + r.ty + " {r.n}"
+
+fn t2() -> Str:
+  let r = mk(2)
+  let code = r.code + ""
+  let a = code + r.ty
+  return a + show(r)
+
+fn t3() -> Str:
+  let r = mk(3)
+  var code = r.code + ""
+  let x = r.ty + ""
+  if r.n > 1:
+    code += r.code
+  return code + x
+
+fn t4() -> Str:
+  let r = mk(4)
+  let f = fn() -> Str => r.code + "/"
+  var code = r.code + ""
+  code += r.ty
+  return code + f()
+
+fn t5() -> Str:
+  var out = ""
+  let r = mk(5)
+  for i in 0..3:
+    let c = r.code + ""
+    out += c + "{i}"
+  return out + r.ty
+
+fn t6() -> Str:
+  let r = mk(6)
+  var n = 0
+  while eat2(r.code, n) and n < 3:
+    n += 1
+  return "{n} " + r.ty
+
+fn t7() -> Str:
+  let r = mk(7)
+  let b = r.inner.b + ""
+  let t = r.ty + ""
+  return b + t + r.inner.c + "{r.n}"
+
+fn t8() -> Str:
+  var r = mk(8)
+  var code = r.code + ""
+  r = mk(80)
+  code += r.code
+  return code
+
+fn t9() -> Str:
+  var r = mk(9)
+  let code = keep(r.code)
+  r.ty = "changed"
+  return code + r.ty + "{r.n}"
+
+fn t10() -> Str:
+  let r = mk(10)
+  var code = r.code + ""
+  let g = fn() -> Str => r.ty + r.code
+  return code + g()
+
+fn t11() -> Str:
+  let r = mk(11)
+  let n = eat(r.code)
+  let s = show(r)
+  return "{n}" + s
+
+fn t12() -> Str:
+  let r = mk(12)
+  var code = r.code + ""
+  if r.n > 100:
+    return "no"
+  let m = r.inner
+  return code + m.b
+
+fn t13(k: Int) -> Str:
+  let r = mk(13)
+  if k > 0:
+    let code = keep(r.code)
+    return code + r.ty
+  return r.code + r.ty
+
+fn t14() -> Str:
+  let r = mk(14)
+  var n = 0
+  while eat2(r.code, n) and n < 40:
+    n += 1
+  return "{n}" + r.ty
+
+fn t15() -> Str:
+  let r = mk(15)
+  var n = 0
+  while eat2(r.code, n) and n < 40:
+    n += 1
+  return "{n}"
+
+fn t16() -> Str:
+  let r = mk(16)
+  var t = 0
+  for c in [1, 2, 3]:
+    t += eat(r.code) + c
+  return "{t}" + r.ty
+
+fn t17() -> Str:
+  let r = mk(17)
+  let xs = [eat(r.code) for i in 0..3]
+  return "{xs[0]}{xs[1]}{xs[2]}" + r.ty
+
+fn main():
+  let out = [t1(), t2(), t3(), t4(), t5(), t6(), t7(), t8(), t9(), t10(), t11(), t12(), t13(1), t13(0), t14(), t15(), t16(), t17()]
+  print(";".join(out))

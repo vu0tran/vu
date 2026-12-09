@@ -1,0 +1,305 @@
+# attack: a part of a var parameter swapped out, filled through a parser that keeps it (an own parameter placed at .t), and swapped back (restored by the end of the call): string views held across the call and passed into it, read after the window pushed 40 names; and the windows that must not count as restored: an early return, a swap back on some paths only, the value replaced by an equal one, renamed or popped names, put back at another index, a constructor that may return another value, the parser moved, recursion
+# expect: output 0:pkg0-name1-long-enough-to-be-on-the-heap!43|43,3;pkg0-name2-long-enough-to-be-on-the-heap|pkg0-name2-long-enough-to-be-on-the-heap?43;1:pkg0-name1-long-enough-to-be-on-the-heap!0|0,3;pkg0-name2-long-enough-to-be-on-the-heap|pkg0-name2-long-enough-to-be-on-the-heap?0;2:pkg0-name1-long-enough-to-be-on-the-heap!0|0,3;pkg0-name2-long-enough-to-be-on-the-heap|pkg0-name2-long-enough-to-be-on-the-heap?0;3:pkg0-name1-long-enough-to-be-on-the-heap!43|43,3;pkg0-name2-long-enough-to-be-on-the-heap|pkg0-name2-long-enough-to-be-on-the-heap?43;4:pkg0-name1-long-enough-to-be-on-the-heap!43|43,3;pkg0-name2-long-enough-to-be-on-the-heap|pkg0-name2-long-enough-to-be-on-the-heap?43;5:pkg0-name1-long-enough-to-be-on-the-heap!40|40,3;pkg0-name2-long-enough-to-be-on-the-heap|pkg0-name2-long-enough-to-be-on-the-heap?40;6:pkg0-name1-long-enough-to-be-on-the-heap!0|0,43;pkg0-name2-long-enough-to-be-on-the-heap|pkg0-name2-long-enough-to-be-on-the-heap?0;7:pkg0-name1-long-enough-to-be-on-the-heap!43|43,3;pkg0-name2-long-enough-to-be-on-the-heap|pkg0-name2-long-enough-to-be-on-the-heap?43;8:pkg0-name1-long-enough-to-be-on-the-heap!43|43,3;pkg0-name2-long-enough-to-be-on-the-heap|pkg0-name2-long-enough-to-be-on-the-heap?43;9:pkg0-name1-long-enough-to-be-on-the-heap!5|5,3;pkg0-name2-long-enough-to-be-on-the-heap|pkg0-name2-long-enough-to-be-on-the-heap?5
+type Ast:
+  names: [Str]
+  k: [Int]
+
+type Pk:
+  t: Ast
+  label: Str
+
+type Prog:
+  pk: [Pk]
+  log: [Str]
+
+type Parser:
+  t: Ast
+  pos: Int
+
+fn new_ast() -> Ast:
+  return Ast([], [])
+
+fn parser(own t: Ast, pos: Int) -> Parser:
+  var p = Parser(t, pos)
+  p.pos += 1
+  return p
+
+# a constructor that may return something else: no placement summary
+fn parser_maybe(own t: Ast, n: Int) -> Parser:
+  if n < 0: return Parser(new_ast(), 0)
+  return Parser(t, n)
+
+fn fill(var p: Parser, n: Int):
+  for i in 0..n:
+    p.t.names.push("added-{i}-{p.pos}-long-enough-to-be-on-the-heap")
+    p.t.k.push(i)
+
+# the window: taken out, filled through the parser, put back
+fn add(var g: Prog, pi: Int, n: Int):
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  var ps = parser(t, 7)
+  fill(&ps, n)
+  swap(&ps.t, &g.pk[pi].t)
+
+# an early return between the swaps: the value is dropped, the place keeps the empty one
+fn add_ret(var g: Prog, pi: Int, n: Int):
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  var ps = parser(t, 7)
+  fill(&ps, n)
+  if n > 3: return
+  swap(&ps.t, &g.pk[pi].t)
+
+# put back on some paths only
+fn add_some(var g: Prog, pi: Int, n: Int):
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  var ps = parser(t, 7)
+  fill(&ps, n)
+  if n < 3: swap(&ps.t, &g.pk[pi].t)
+
+# replaced by a value of equal content before the swap back
+fn add_equal(var g: Prog, pi: Int, n: Int):
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  var ps = parser(t, 7)
+  var c = new_ast()
+  for x in ps.t.names: c.names.push(x + "")
+  ps.t = c
+  fill(&ps, n)
+  swap(&ps.t, &g.pk[pi].t)
+
+# the first name changed in the window
+fn add_rename(var g: Prog, pi: Int, n: Int):
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  var ps = parser(t, 7)
+  ps.t.names[0] = "renamed-{n}-long-enough-to-be-on-the-heap"
+  fill(&ps, n)
+  swap(&ps.t, &g.pk[pi].t)
+
+# names popped in the window
+fn add_pop(var g: Prog, pi: Int, n: Int):
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  var ps = parser(t, 7)
+  while ps.t.names.len > 0: ps.t.names.pop()
+  fill(&ps, n)
+  swap(&ps.t, &g.pk[pi].t)
+
+# put back into another package's place
+fn add_other(var g: Prog, pi: Int, pj: Int, n: Int):
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  var ps = parser(t, 7)
+  fill(&ps, n)
+  swap(&ps.t, &g.pk[pj].t)
+
+# a constructor without a placement summary
+fn add_maybe(var g: Prog, pi: Int, n: Int):
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  var ps = parser_maybe(t, n - 10)
+  fill(&ps, n)
+  swap(&ps.t, &g.pk[pi].t)
+
+# the parser moved to another local before the swap back
+fn add_moved(var g: Prog, pi: Int, n: Int):
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  var ps = parser(t, 7)
+  fill(&ps, n)
+  var q = ps
+  swap(&q.t, &g.pk[pi].t)
+
+# recursion inside the window (the same place, deeper)
+fn add_rec(var g: Prog, pi: Int, n: Int):
+  var t = new_ast()
+  swap(&t, &g.pk[pi].t)
+  var ps = parser(t, n)
+  if n > 0: add_rec(&g, pi, n - 1)
+  fill(&ps, 2)
+  swap(&ps.t, &g.pk[pi].t)
+
+# a view held across the call, read after it
+fn m0(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  add(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+# the view passed to a function that makes the call, read there after it
+fn l0(var g: Prog, name: Str) -> Str:
+  add(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+# a view held across the call, read after it
+fn m1(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  add_ret(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+# the view passed to a function that makes the call, read there after it
+fn l1(var g: Prog, name: Str) -> Str:
+  add_ret(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+# a view held across the call, read after it
+fn m2(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  add_some(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+# the view passed to a function that makes the call, read there after it
+fn l2(var g: Prog, name: Str) -> Str:
+  add_some(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+# a view held across the call, read after it
+fn m3(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  add_equal(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+# the view passed to a function that makes the call, read there after it
+fn l3(var g: Prog, name: Str) -> Str:
+  add_equal(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+# a view held across the call, read after it
+fn m4(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  add_rename(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+# the view passed to a function that makes the call, read there after it
+fn l4(var g: Prog, name: Str) -> Str:
+  add_rename(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+# a view held across the call, read after it
+fn m5(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  add_pop(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+# the view passed to a function that makes the call, read there after it
+fn l5(var g: Prog, name: Str) -> Str:
+  add_pop(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+# a view held across the call, read after it
+fn m6(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  add_other(&g, 0, 1, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+# the view passed to a function that makes the call, read there after it
+fn l6(var g: Prog, name: Str) -> Str:
+  add_other(&g, 0, 1, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+# a view held across the call, read after it
+fn m7(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  add_maybe(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+# the view passed to a function that makes the call, read there after it
+fn l7(var g: Prog, name: Str) -> Str:
+  add_maybe(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+# a view held across the call, read after it
+fn m8(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  add_moved(&g, 0, 40)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+# the view passed to a function that makes the call, read there after it
+fn l8(var g: Prog, name: Str) -> Str:
+  add_moved(&g, 0, 40)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+# a view held across the call, read after it
+fn m9(var g: Prog) -> Str:
+  let nm = g.pk[0].t.names[1] + ""
+  add_rec(&g, 0, 3)
+  return nm + "!" + "{g.pk[0].t.names.len}"
+
+# the view passed to a function that makes the call, read there after it
+fn l9(var g: Prog, name: Str) -> Str:
+  add_rec(&g, 0, 3)
+  return name + "?" + "{g.pk[0].t.names.len}"
+
+fn mk_prog() -> Prog:
+  var g = Prog([], [])
+  for p in 0..2:
+    var a = new_ast()
+    for i in 0..3: a.names.push("pkg{p}-name{i}-long-enough-to-be-on-the-heap")
+    g.pk.push(Pk(a, "p{p}"))
+  return g
+
+fn main():
+  var out: [Str] = []
+  var g0 = mk_prog()
+  out.push("0:" + m0(&g0) + "|" + "{g0.pk[0].t.names.len},{g0.pk[1].t.names.len}")
+  var h0 = mk_prog()
+  let v0 = h0.pk[0].t.names[2] + ""
+  let r0 = l0(&h0, v0)
+  out.push(v0 + "|" + r0)
+  var g1 = mk_prog()
+  out.push("1:" + m1(&g1) + "|" + "{g1.pk[0].t.names.len},{g1.pk[1].t.names.len}")
+  var h1 = mk_prog()
+  let v1 = h1.pk[0].t.names[2] + ""
+  let r1 = l1(&h1, v1)
+  out.push(v1 + "|" + r1)
+  var g2 = mk_prog()
+  out.push("2:" + m2(&g2) + "|" + "{g2.pk[0].t.names.len},{g2.pk[1].t.names.len}")
+  var h2 = mk_prog()
+  let v2 = h2.pk[0].t.names[2] + ""
+  let r2 = l2(&h2, v2)
+  out.push(v2 + "|" + r2)
+  var g3 = mk_prog()
+  out.push("3:" + m3(&g3) + "|" + "{g3.pk[0].t.names.len},{g3.pk[1].t.names.len}")
+  var h3 = mk_prog()
+  let v3 = h3.pk[0].t.names[2] + ""
+  let r3 = l3(&h3, v3)
+  out.push(v3 + "|" + r3)
+  var g4 = mk_prog()
+  out.push("4:" + m4(&g4) + "|" + "{g4.pk[0].t.names.len},{g4.pk[1].t.names.len}")
+  var h4 = mk_prog()
+  let v4 = h4.pk[0].t.names[2] + ""
+  let r4 = l4(&h4, v4)
+  out.push(v4 + "|" + r4)
+  var g5 = mk_prog()
+  out.push("5:" + m5(&g5) + "|" + "{g5.pk[0].t.names.len},{g5.pk[1].t.names.len}")
+  var h5 = mk_prog()
+  let v5 = h5.pk[0].t.names[2] + ""
+  let r5 = l5(&h5, v5)
+  out.push(v5 + "|" + r5)
+  var g6 = mk_prog()
+  out.push("6:" + m6(&g6) + "|" + "{g6.pk[0].t.names.len},{g6.pk[1].t.names.len}")
+  var h6 = mk_prog()
+  let v6 = h6.pk[0].t.names[2] + ""
+  let r6 = l6(&h6, v6)
+  out.push(v6 + "|" + r6)
+  var g7 = mk_prog()
+  out.push("7:" + m7(&g7) + "|" + "{g7.pk[0].t.names.len},{g7.pk[1].t.names.len}")
+  var h7 = mk_prog()
+  let v7 = h7.pk[0].t.names[2] + ""
+  let r7 = l7(&h7, v7)
+  out.push(v7 + "|" + r7)
+  var g8 = mk_prog()
+  out.push("8:" + m8(&g8) + "|" + "{g8.pk[0].t.names.len},{g8.pk[1].t.names.len}")
+  var h8 = mk_prog()
+  let v8 = h8.pk[0].t.names[2] + ""
+  let r8 = l8(&h8, v8)
+  out.push(v8 + "|" + r8)
+  var g9 = mk_prog()
+  out.push("9:" + m9(&g9) + "|" + "{g9.pk[0].t.names.len},{g9.pk[1].t.names.len}")
+  var h9 = mk_prog()
+  let v9 = h9.pk[0].t.names[2] + ""
+  let r9 = l9(&h9, v9)
+  out.push(v9 + "|" + r9)
+  print(";".join(out))

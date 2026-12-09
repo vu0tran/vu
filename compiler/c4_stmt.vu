@@ -31,6 +31,26 @@ fn count_names(e: Node, want: {Str: Bool}, var counts: {Str: Int}):
     if k.kids.len > 0: count_names(k, want, &counts)
     elif k.k == "name" and (k.name in want or k.name.startswith("$")): counts[k.name] = counts.get(k.name, 0) + 1
 
+# count_names, and in fc the mentions of a counted name that are the root of a field chain (r.f, r.f.g,
+# r.f.m(...)), outside a closure or task: fc[r] how many, fc["r.f"] how many under its first field r.f
+# (a method called on r itself, r.m(...), reads it whole). stmts keeps for each name the last statement
+# that mentions it whole, and for each r.f the last that mentions it (Rest.flast): a Str field no later
+# statement mentions moves out at its last use even when the struct is used again (fld_rest_last).
+# fw: the names followed so (struct locals, and the names the block declares: fld_want)
+fn count_names_f(e: Node, want: {Str: Bool}, fw: {Str: Bool}, var counts: {Str: Int}, var fc: {Str: Int}, lam: Bool):
+  if e.k == "name" and (e.name in want or e.name.startswith("$")): counts[e.name] = counts.get(e.name, 0) + 1
+  let lam2 = lam or e.k == "lambda" or e.k == "fnstmt" or e.k == "spawn"
+  for i in 0..e.kids.len:
+    let k = e.kids[i]
+    if k.kids.len > 0:
+      if k.k == "field" and k.kids[0].k == "name" and k.kids[0].name in fw and not lam2 and not (e.k == "call" and i == 0):
+        let rn = k.kids[0].name
+        fc[rn] = fc.get(rn, 0) + 1
+        let fk = rn + "." + k.name
+        fc[fk] = fc.get(fk, 0) + 1
+      count_names_f(k, want, fw, &counts, &fc, lam2)
+    elif k.k == "name" and (k.name in want or k.name.startswith("$")): counts[k.name] = counts.get(k.name, 0) + 1
+
 # The names statement st mentions more than once (counts), each time as a different part of the value
 # that no other mention overlaps (r.a and r.b, not r.a and r.a.b, nor r itself): a Str field moved out at
 # the value's last use (fld_last_use) is then read by no other mention. Not inside a closure or a task,
@@ -109,6 +129,20 @@ fn block_ret(b: Node) -> Int:
   for i in 0..b.kids.len:
     if b.kids[i].k == "return" or b.kids[i].k == "fail": return i
   return -1
+
+# The names of want whose Str fields fld_rest_last may move: those block b declares, and the owned
+# struct locals in scope
+fn fld_want(g: G, b: Node, want: {Str: Bool}) -> {Str: Bool}:
+  var fw: {Str: Bool} = {}
+  for st in b.kids:
+    if st.name != "" and st.name in want: fw[st.name] = true
+    for nm in st.names:
+      if nm in want: fw[nm] = true
+  for nm, _ in want:
+    if nm in fw: continue
+    let v = lookup(g, nm)
+    if v >= 0 and g.vars[v].kind == "local" and tkind(g, g.vars[v].ty) == "struct": fw[nm] = true
+  return fw
 
 fn rest_want(g: G, b: Node) -> {Str: Bool}:
   var want: {Str: Bool} = {}
@@ -734,12 +768,23 @@ fn stmts(var g: G, b: Node) -> Bool:
   let want = rest_want(g, b)
   var last: {Str: Int} = {}
   var all_counts: [{Str: Int}] = []
+  var flast: {Str: Int} = {}
+  var fw: {Str: Bool} = {}
+  if not g.lean and not g.fr_off: fw = fld_want(g, b, want)
   for i in 0..b.kids.len:
     var counts: {Str: Int} = {}
-    count_names(b.kids[i], want, &counts)
+    if fw.len == 0: count_names(b.kids[i], want, &counts)
+    else:
+      var fc: {Str: Int} = {}
+      count_names_f(b.kids[i], want, fw, &counts, &fc, false)
+      for nm, c in counts:
+        if c > fc.get(nm, 0): flast[nm] = i
+      for fk, _ in fc:
+        if find_byte(fk, '.', 0) >= 0: flast[fk] = i
     for nm, _ in counts: last[nm] = i
     all_counts.push(counts)
   g.rest.push(Rest(0, last, {}, want, g.scopes.len - 1, block_ret(b)))
+  swap(&flast, &g.rest[g.rest.len - 1].flast)
   # (a [b] * n the rest of the block only indexes may be kept as bits: see bits_reads and s_let)
   for i in 0..b.kids.len:
     if g.lean: break
@@ -803,7 +848,7 @@ fn stmts(var g: G, b: Node) -> Bool:
       if tail: break
       err(g, st.line, "unreachable code (the code before it always returns, breaks, or continues)")
     g.rest[g.rest.len - 1].idx = i
-    g.rest[g.rest.len - 1].br = (st.k == "if" and st.op != "parmap") or st.k == "match" or st.k == "let" or st.k == "assign" or st.k == "exprstmt" or st.k == "return" or st.k == "fail"
+    g.rest[g.rest.len - 1].br = (st.k == "if" and st.op != "parmap") or st.k == "match" or st.k == "let" or st.k == "assign" or st.k == "exprstmt" or st.k == "return" or st.k == "fail" or st.k == "dlet" or st.k == "spawn"
     if stack_list_ok(&g, b, i): g.stack_lets[st.id] = true
     var counts: {Str: Int} = {}
     swap(&counts, &all_counts[i])
@@ -1696,6 +1741,8 @@ fn last_use(var g: G, e: Node) -> Int:
   let si = g.scopes.len - 1
   let ri = g.rest.len - 1
   if not (e.name in g.rest[ri].want or e.name.startswith("$")) or g.rest[ri].last.get(e.name, -1) > g.rest[ri].idx: return -1
+  # (a statement that runs once: a while's condition runs again, where a Str used again is copied)
+  if not g.rest[ri].br: return -1
   if g.scopes[si].vars.get(e.name, -1) != v and not outer_last(g, e.name, v): return -1
   return v
 
@@ -2544,7 +2591,7 @@ fn s_let(var g: G, n: Node) -> Bool:
     var r = GR("", "", no_place())
     if pe >= 0: r = gen(&g, e.kids[pe], ty)
     else: r = gen(&g, e, ty)
-    if r.p.ok and r.ty == "Str" and (ty == "" or ty == "Str") and str_copies(g, r.p):
+    if r.p.ok and r.ty == "Str" and (ty == "" or ty == "Str") and str_copies(g, r.p) and not (pe >= 0 and g.jview.len == 0 and fld_moves(g, r.p)):
       # let x = a string kept elsewhere (a field, an element, a borrowed variable, or a local used
       # again): x points to it instead of copying it. If what it points into is about to change (or
       # be moved) while x is in scope, x takes its own copy just before (soft_copy); a hidden local
@@ -3011,7 +3058,18 @@ fn s_assign(var g: G, n: Node) -> Bool:
   if target.k == "index" and n.op == "=":
     let mt = probe_type(&g, target.kids[0])
     if is_set(mt): err(g, n.line, "a set has no values to assign; add an element with s.add(x)")
-    if mt != "" and tkind(g, mt) == "map": return map_insert(&g, n, mt)
+    if mt != "" and tkind(g, mt) == "map":
+      # m[k] = m[k] + x (- or *, Int or Float values, x a literal or a variable): m[k] += x, one lookup
+      # for the value's place instead of a read and an insert. Both read m[k] first (a missing key
+      # stops the program the same way), and x can't fail or change anything.
+      if rhs.k == "bin" and (rhs.op == "+" or rhs.op == "-" or rhs.op == "*") and rhs.kids.len == 2 and same_key(rhs.kids[0], target) and (map_val(mt) == "Int" or map_val(mt) == "Float") and plain_operand(rhs.kids[1], root_name_node(target.kids[0])) and not (rhs.kids[1].k == "name" and lookup(g, rhs.kids[1].name) < 0):
+        let mp = place(&g, target.kids[0])
+        if mp.ok and not mp.ro and mp.root >= 0 and g.vars[mp.root].mutable and g.vars[mp.root].frozen.len == 0:
+          var m = copy_node(n)
+          m.op = rhs.op + "="
+          m.kids[1] = copy_node(rhs.kids[1])
+          return s_assign(&g, m)
+      return map_insert(&g, n, mt)
   if n.op == "=" and target.k == "name" and rhs.k == "bin" and rhs.op == "+" and probe_type(&g, target) == "Str":
     # s = s + a (+ b ...): s += a (+ b ...), appending in place instead of copying s each time (a loop
     # of s = s + x was quadratic); only when the rest doesn't mention s
@@ -3847,11 +3905,15 @@ fn pf_count(e: Node, w: Int, var out: {Str: Int}):
   for x in e.kids:
     if x.kids.len > 0: pf_count(x, w2, &out)
 
-# The type of chain mc from variable rv: a struct field at each step ("" when it isn't one)
+# The type of chain mc from variable rv: a struct field at each step, or a Shared value's .value
+# ("" when it isn't one)
 fn pf_type(g: G, rv: Int, mc: Str) -> Str:
   let fs = mc.split(".")
   var t = g.vars[rv].ty + ""
   for j in 1..fs.len:
+    if tkind(g, t) == "shared" and fs[j] == "value":
+      t = inner_of(t)
+      continue
     if tkind(g, t) != "struct": return ""
     t = struct_field(g, t, fs[j])
     if t == "": return ""
@@ -3867,10 +3929,10 @@ fn pf_bad_target(t: Node, r: Str, mc: Str, k: Str) -> Bool:
   var path: [Str] = []
   pf_path(t, k, &path)
   let fs = mc.split(".")
-  # (fs[0] is the root)
+  # (fs[0] is the root; a Shared value's .unique is its .value, writable)
   for j in 1..fs.len:
     if j - 1 >= path.len: return true          # the chain, or a part of it, as a whole
-    if path[j - 1] != "." + fs[j]:
+    if path[j - 1] != "." + fs[j] and not (fs[j] == "value" and path[j - 1] == ".unique"):
       return not path[j - 1].startswith(".")   # a sibling field: not the map
   if path.len < fs.len: return true
   return path[fs.len - 1] != "[k]"              # m itself, or m[other]

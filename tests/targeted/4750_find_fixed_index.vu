@@ -1,0 +1,117 @@
+# attack: s.find(sub), s.find(sub, start) and `sub in s` on fixed text of 1024 bytes or more (vu_str_find_ix: an index of the text built at the call's first run): needles of 0 to 3 bytes, the whole text and longer, at both ends, starts past either end and negative, a text of one repeated pair (every place in one bucket), a text just under the size, from a function called many times and from tasks at once
+# expect: output 693646070 1 6 -1 -1 3 1398 0 -1 0 -1 693646070
+const T = "sort_by_x/1:g2 ltrimstr/3:v1 join_impl/0:g3 startswith_x/1:g0 select/3:v1 debug_impl/2:v0 utf8bytelength/0:g0 last/2:v0 select_x/2:g2 group_by/3:g2 type/0:v1 unique_impl/1:v1 last/0:g2 error/1:v3 env_x/0:v0 ascii_x/0:v3 setpath/3:v2 limit_impl/3:v1 error/1:v0 utf8bytelength_impl/0:v2 flatten/2:v1 error/0:v2 sort_by/3:g0 sort_by_x/3:v2 del/2:g3 explode_x/3:g1 env/1:g0 getpath/3:g0 has_x/3:v2 max/2:g0 debug/2:v2 not/3:v3 del_x/1:v3 select/2:v3 getpath_x/3:v2 select/2:g3 add/0:g1 debug_impl/1:v2 debug_x/0:v1 with_entries/1:v1 type_x/2:g2 with_entries/2:v1 tostring_impl/3:g0 select/0:g3 implode_x/3:g3 first_impl/2:g2 length_impl/2:v0 any/0:v3 range_x/2:g2 keys_x/1:g3 ascii/3:g3 select/3:v1 unique_impl/2:g1 keys/1:g0 contains_impl/0:v3 to_entries/1:g1 max/2:g2 first_x/2:g1 del/1:v0 from_entries/0:v3 split/3:g3 rtrimstr/2:g1 getpath/2:v2 join_impl/0:v1 length_x/3:v2 contains_x/0:g3 error/1:g0 has_x/1:v2 unique_impl/2:g2 length_x/1:g0 path/0:g3 length_x/2:v1 all_x/2:v2 max_x/3:g0 with_entries/3:v1 type/2:v3 range/2:g3 has/3:g0 split/2:v0 join_x/3:v3 has_impl/3:v3 range/1:v2 length_x/3:g1 startswith_impl/0:g1 length_x/0:g0 first_impl/1:v1 all/2:g0 max_impl/2:g1 with_entries/1:v1 startswith/1:g2 length/2:g0 add_x/0:v0 env_impl/0:v1 ascii/1:g3 limit/0:v1 limit/1:g2 any_impl/1:g3 env/3:g0 contains_x/3:v1 ltrimstr/1:g2 unique/3:v3 ascii_x/3:v3 env_x/1:v0 ascii/3:v0 range/3:v1 ltrimstr/0:g1 from_entries/1:g1 split/0:v3 debug_x/2:v2 setpath_impl/0:g2 has_impl/0:v2 range/0:g0 ascii_impl/3:v2 type/0:g2 split/0:v1 contains/2:g1 all/2:g1 last_x/3:v0 type/2:g0 flatten_x/2:v1 rtrimstr/1:v2 last/1:v0 contains_x/0:g0 ltrimstr_x/1:g0 type_impl/2:g3 map_x/1:v2 type/3:g0 join/1:g1 not/3:v1 input/2:v2 map/3:g1 has_x/2:g2 type_impl/3:v1 env_impl/3:v3 input_x/0:g3 env/1:g3 explode_impl/3:v0 setpath/3:v3 length/1:v3 min/1:g1 explode_impl/3:v2 explode_x/0:g3 map_x/2:v3 last/0:g1 last/0:v0 env/1:v2 split_impl/0:g1 ascii_x/1:g3 max_impl/3:g2 implode_x/3:g1 del_impl/0:v1 halt_x/2:v2 ascii_impl/2:v2 contains_x/2:g2 setpath_impl/0:v0 halt/3:v2 max/1:v0 contains/3:g2 range_x/2:v0 all_x/3:v0 utf8bytelength/2:g1 error_x/0:v1 has/1:g3 endswith/3:v3 type/2:v0 min_x/2:v0 del_x/3:g3 keys/1:v1 endswith_impl/1:g0 rtrimstr_x/0:v3 utf8bytelength/2:v1 type_impl/1:v0 type_impl/1:v0 length/1:v1 utf8bytelength_impl/0:v2 select_x/0:g1 ltrimstr/1:g2 ascii_x/3:g1 length/2:g0 limit_x/3:g2 endswith_impl/2:v2 type/2:v2 range_impl/1:g3 path/3:v1 with_entries_impl/1:v0 range_x/1:g2 keys_impl/2:g2 implode_x/2:g3 last/0:v2 type/3:g1 to_entries/1:g0 range/1:v0 first/1:g3 max/3:g0 sort_by_x/3:v2 any/1:g3 tostring_x/0:v2 not_impl/3:g3 explode/3:g1 to_entries/1:g3 select/0:g3 tostring_impl/2:v0 keys_x/2:v3 flatten_impl/0:v1 map_impl/0:v0 getpath_impl/3:g0 startswith_impl/1:v2 debug/1:v0 explode_impl/1:v0 unique_x/0:g2 length_x/3:g3 utf8bytelength_x/1:v1 limit/0:v1 unique_x/0:v1 contains_x/2:v3 from_entries/0:g1 explode/1:v2 input_x/2:v0 range_impl/1:v2 ltrimstr_x/0:v3 max_x/3:v2 ascii/0:v3 tostring/3:g2 last_x/1:g2"
+const HALF = "sort_by_x/1:g2 ltrimstr/3:v1 join_impl/0:g3 startswith_x/1:g0 select/3:v1 debug_impl/2:v0 utf8bytelength/0:g0 last/2:v0 select_x/2:g2 group_by/3:g2 type/0:v1 unique_impl/1:v1 last/0:g2 error/1:v3 env_x/0:v0 ascii_x/0:v3 setpath/3:v2 limit_impl/3:v1 error/1:v0 utf8bytelength_impl/0:v2 flatten/2:v1 error/0:v2 sort_by/3:g0 sort_by_x/3:v2 del/2:g3 explode_x/3:g1 env/1:g0 getpath/3:g0 has_x/3:v2 max/2:g0 debug/2:v2 not/3:v3 del_x/1:v3 select/2:v3 getpath_x/3:v2 select/2:g3 add/0:g1 debug_impl/1:v2 debug_x/0:v1 with_entries/1:v1 type_x/2:g2 with_entries/2:v1 tostring_impl/3:g0 select/0:g3 implode_x/3:g3 first_impl/2:g2 length_impl/2:v0 any/0:v3 range_x/2:g2 keys_x/1:g3 ascii/3:g3 select/3:v1 unique_impl/2:g1 keys/1:g0 contains_impl/0:v3 to_entries/1:g1 max/2:g2 first_x/2:g1 del/1:v0 from_entries/0:v3 split/3:g3 rtrimstr/2:g1 getpath/2:v2 join_impl/0:v1 length_x/3:v2 contains_x/0:g3 error/1:g0 has_x/1:v2 unique_impl/2:g2 length_x/1:g0 path/0:g3 length_x/2:v1 all_x/2:v2 max_x/3:g0 with_entries/3:v1 type/2:v3 range/2:g3 has/3:g0 split/2:v0 join_x/3:v3 has_impl/3:v3 range/1:v2 length_x/3:g1 startswith_impl/0:g1 length_x/0:g0 first_impl/1:v1 all/2:g0 max_impl/2:g1 with_entries/1:v1 startswith/1:g2 length/2:g0 add_x/0:v0 env_impl/0:v1 ascii/1:g3 limit/0:v1 limit/1:g2 any_impl/1:g3 env/3:g0 contains_x/3:v1 ltrimstr/1:g2 unique/3:v3 ascii_x/3:v3 env_x/1:v0 ascii/3:v0 range/3:v1 ltrimstr/0:g1 from_entries/1:g1 split/0:v3 debug_x/2:v2 setpath_impl/0:g2 has_impl/0:v2 range/0:g0 ascii_impl/3:v"
+const R = "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab"
+const E = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+
+fn look(n: Str, st: Int) -> Int:
+  return T.find(n, st)
+
+fn mix(needles: [Str]) -> Int:
+  var total = 0
+  for i in 0..needles.len:
+    let n = needles[i]
+    let a = T.find(n)
+    let b = look(n, i * 37 % 3200)
+    let c = (HALF + "2 type/0:g2 split/0:v1 contains/2:g1 all/2:g1 last_x/3:v0 type/2:g0 flatten_x/2:v1 rtrimstr/1:v2 last/1:v0 contains_x/0:g0 ltrimstr_x/1:g0 type_impl/2:g3 map_x/1:v2 type/3:g0 join/1:g1 not/3:v1 input/2:v2 map/3:g1 has_x/2:g2 type_impl/3:v1 env_impl/3:v3 input_x/0:g3 env/1:g3 explode_impl/3:v0 setpath/3:v3 length/1:v3 min/1:g1 explode_impl/3:v2 explode_x/0:g3 map_x/2:v3 last/0:g1 last/0:v0 env/1:v2 split_impl/0:g1 ascii_x/1:g3 max_impl/3:g2 implode_x/3:g1 del_impl/0:v1 halt_x/2:v2 ascii_impl/2:v2 contains_x/2:g2 setpath_impl/0:v0 halt/3:v2 max/1:v0 contains/3:g2 range_x/2:v0 all_x/3:v0 utf8bytelength/2:g1 error_x/0:v1 has/1:g3 endswith/3:v3 type/2:v0 min_x/2:v0 del_x/3:g3 keys/1:v1 endswith_impl/1:g0 rtrimstr_x/0:v3 utf8bytelength/2:v1 type_impl/1:v0 type_impl/1:v0 length/1:v1 utf8bytelength_impl/0:v2 select_x/0:g1 ltrimstr/1:g2 ascii_x/3:g1 length/2:g0 limit_x/3:g2 endswith_impl/2:v2 type/2:v2 range_impl/1:g3 path/3:v1 with_entries_impl/1:v0 range_x/1:g2 keys_impl/2:g2 implode_x/2:g3 last/0:v2 type/3:g1 to_entries/1:g0 range/1:v0 first/1:g3 max/3:g0 sort_by_x/3:v2 any/1:g3 tostring_x/0:v2 not_impl/3:g3 explode/3:g1 to_entries/1:g3 select/0:g3 tostring_impl/2:v0 keys_x/2:v3 flatten_impl/0:v1 map_impl/0:v0 getpath_impl/3:g0 startswith_impl/1:v2 debug/1:v0 explode_impl/1:v0 unique_x/0:g2 length_x/3:g3 utf8bytelength_x/1:v1 limit/0:v1 unique_x/0:v1 contains_x/2:v3 from_entries/0:g1 explode/1:v2 input_x/2:v0 range_impl/1:v2 ltrimstr_x/0:v3 max_x/3:v2 ascii/0:v3 tostring/3:g2 last_x/1:g2").find(n, -(i * 11 + 1))
+    var d = 0
+    if n in T: d = 1
+    total = (total * 131 + (a + 2) * 7 + (b + 2) * 3 + (c + 2) + d) % 1000000007
+  for st in [0, 1, -1, -3000, 3200, 3006, 3007, -3011]:
+    total = (total * 131 + T.find(" map/", st) + 2 + T.find("", st) + 2) % 1000000007
+  return total
+
+fn job(own out: Chan[Int], own needles: [Str]):
+  out.send(mix(needles))
+
+fn main():
+  var needles: [Str] = []
+  needles.push(" map/2:")
+  needles.push(" endswith/2:")
+  needles.push(" not/1:")
+  needles.push(" ltrimstr/2:")
+  needles.push(" last/3:")
+  needles.push(" utf8bytelength/1:")
+  needles.push(" type/1:")
+  needles.push(" env/1:")
+  needles.push(" debug/2:")
+  needles.push(" ascii/2:")
+  needles.push(" utf8bytelength/0:")
+  needles.push(" split/1:")
+  needles.push(" group_by/1:")
+  needles.push(" sort_by/1:")
+  needles.push(" first/0:")
+  needles.push(" to_entries/1:")
+  needles.push(" debug/2:")
+  needles.push(" sort_by/2:")
+  needles.push(" with_entries/3:")
+  needles.push(" rtrimstr/2:")
+  needles.push(" length/3:")
+  needles.push(" length/1:")
+  needles.push(" flatten/3:")
+  needles.push(" utf8bytelength/0:")
+  needles.push(" unique/1:")
+  needles.push(" implode/0:")
+  needles.push(" tostring/1:")
+  needles.push(" rtrimstr/0:")
+  needles.push(" keys/3:")
+  needles.push(" range/2:")
+  needles.push(" last/1:")
+  needles.push(" startswith/3:")
+  needles.push(" env/2:")
+  needles.push(" halt/0:")
+  needles.push(" any/3:")
+  needles.push(" from_entries/3:")
+  needles.push(" getpath/3:")
+  needles.push(" endswith/3:")
+  needles.push(" error/1:")
+  needles.push(" max/2:")
+  needles.push(" select/1:")
+  needles.push(" with_entries/3:")
+  needles.push(" all/2:")
+  needles.push(" debug/1:")
+  needles.push(" select/1:")
+  needles.push(" any/0:")
+  needles.push(" startswith/2:")
+  needles.push(" split/3:")
+  needles.push(" select/2:")
+  needles.push(" endswith/3:")
+  needles.push(" sort_by/3:")
+  needles.push(" error/3:")
+  needles.push(" select/3:")
+  needles.push(" startswith/3:")
+  needles.push(" del/1:")
+  needles.push(" to_entries/2:")
+  needles.push(" explode/2:")
+  needles.push(" min/1:")
+  needles.push(" startswith/1:")
+  needles.push(" with_entries/2:")
+  needles.push("")
+  needles.push("l")
+  needles.push("le")
+  needles.push("len")
+  needles.push("length")
+  needles.push("sort_by_x/1:g2 ltrimstr/3:v1 join_impl/0")
+  needles.push("0:v3 tostring/3:g2 last_x/1:g2")
+  needles.push(":g2")
+  needles.push("g2")
+  needles.push("sort_by_x/1:g2 ltrimstr/3:v1 join_impl/0:g3 startswith_x/1:g0 select/3:v1 debug_impl/2:v0 utf8bytelength/0:g0 last/2:v0 select_x/2:g2 group_by/3:g2 type/0:v1 unique_impl/1:v1 last/0:g2 error/1:v3 env_x/0:v0 ascii_x/0:v3 setpath/3:v2 limit_impl/3:v1 error/1:v0 utf8bytelength_impl/0:v2 flatten/2:v1 error/0:v2 sort_by/3:g0 sort_by_x/3:v2 del/2:g3 explode_x/3:g1 env/1:g0 getpath/3:g0 has_x/3:v2 max/2:g0 debug/2:v2 not/3:v3 del_x/1:v3 select/2:v3 getpath_x/3:v2 select/2:g3 add/0:g1 debug_impl/1:v2 debug_x/0:v1 with_entries/1:v1 type_x/2:g2 with_entries/2:v1 tostring_impl/3:g0 select/0:g3 implode_x/3:g3 first_impl/2:g2 length_impl/2:v0 any/0:v3 range_x/2:g2 keys_x/1:g3 ascii/3:g3 select/3:v1 unique_impl/2:g1 keys/1:g0 contains_impl/0:v3 to_entries/1:g1 max/2:g2 first_x/2:g1 del/1:v0 from_entries/0:v3 split/3:g3 rtrimstr/2:g1 getpath/2:v2 join_impl/0:v1 length_x/3:v2 contains_x/0:g3 error/1:g0 has_x/1:v2 unique_impl/2:g2 length_x/1:g0 path/0:g3 length_x/2:v1 all_x/2:v2 max_x/3:g0 with_entries/3:v1 type/2:v3 range/2:g3 has/3:g0 split/2:v0 join_x/3:v3 has_impl/3:v3 range/1:v2 length_x/3:g1 startswith_impl/0:g1 length_x/0:g0 first_impl/1:v1 all/2:g0 max_impl/2:g1 with_entries/1:v1 startswith/1:g2 length/2:g0 add_x/0:v0 env_impl/0:v1 ascii/1:g3 limit/0:v1 limit/1:g2 any_impl/1:g3 env/3:g0 contains_x/3:v1 ltrimstr/1:g2 unique/3:v3 ascii_x/3:v3 env_x/1:v0 ascii/3:v0 range/3:v1 ltrimstr/0:g1 from_entries/1:g1 split/0:v3 debug_x/2:v2 setpath_impl/0:g2 has_impl/0:v2 range/0:g0 ascii_impl/3:v2 type/0:g2 split/0:v1 contains/2:g1 all/2:g1 last_x/3:v0 type/2:g0 flatten_x/2:v1 rtrimstr/1:v2 last/1:v0 contains_x/0:g0 ltrimstr_x/1:g0 type_impl/2:g3 map_x/1:v2 type/3:g0 join/1:g1 not/3:v1 input/2:v2 map/3:g1 has_x/2:g2 type_impl/3:v1 env_impl/3:v3 input_x/0:g3 env/1:g3 explode_impl/3:v0 setpath/3:v3 length/1:v3 min/1:g1 explode_impl/3:v2 explode_x/0:g3 map_x/2:v3 last/0:g1 last/0:v0 env/1:v2 split_impl/0:g1 ascii_x/1:g3 max_impl/3:g2 implode_x/3:g1 del_impl/0:v1 halt_x/2:v2 ascii_impl/2:v2 contains_x/2:g2 setpath_impl/0:v0 halt/3:v2 max/1:v0 contains/3:g2 range_x/2:v0 all_x/3:v0 utf8bytelength/2:g1 error_x/0:v1 has/1:g3 endswith/3:v3 type/2:v0 min_x/2:v0 del_x/3:g3 keys/1:v1 endswith_impl/1:g0 rtrimstr_x/0:v3 utf8bytelength/2:v1 type_impl/1:v0 type_impl/1:v0 length/1:v1 utf8bytelength_impl/0:v2 select_x/0:g1 ltrimstr/1:g2 ascii_x/3:g1 length/2:g0 limit_x/3:g2 endswith_impl/2:v2 type/2:v2 range_impl/1:g3 path/3:v1 with_entries_impl/1:v0 range_x/1:g2 keys_impl/2:g2 implode_x/2:g3 last/0:v2 type/3:g1 to_entries/1:g0 range/1:v0 first/1:g3 max/3:g0 sort_by_x/3:v2 any/1:g3 tostring_x/0:v2 not_impl/3:g3 explode/3:g1 to_entries/1:g3 select/0:g3 tostring_impl/2:v0 keys_x/2:v3 flatten_impl/0:v1 map_impl/0:v0 getpath_impl/3:g0 startswith_impl/1:v2 debug/1:v0 explode_impl/1:v0 unique_x/0:g2 length_x/3:g3 utf8bytelength_x/1:v1 limit/0:v1 unique_x/0:v1 contains_x/2:v3 from_entries/0:g1 explode/1:v2 input_x/2:v0 range_impl/1:v2 ltrimstr_x/0:v3 max_x/3:v2 ascii/0:v3 tostring/3:g2 last_x/1:g2")
+  needles.push("sort_by_x/1:g2 ltrimstr/3:v1 join_impl/0:g3 startswith_x/1:g0 select/3:v1 debug_impl/2:v0 utf8bytelength/0:g0 last/2:v0 select_x/2:g2 group_by/3:g2 type/0:v1 unique_impl/1:v1 last/0:g2 error/1:v3 env_x/0:v0 ascii_x/0:v3 setpath/3:v2 limit_impl/3:v1 error/1:v0 utf8bytelength_impl/0:v2 flatten/2:v1 error/0:v2 sort_by/3:g0 sort_by_x/3:v2 del/2:g3 explode_x/3:g1 env/1:g0 getpath/3:g0 has_x/3:v2 max/2:g0 debug/2:v2 not/3:v3 del_x/1:v3 select/2:v3 getpath_x/3:v2 select/2:g3 add/0:g1 debug_impl/1:v2 debug_x/0:v1 with_entries/1:v1 type_x/2:g2 with_entries/2:v1 tostring_impl/3:g0 select/0:g3 implode_x/3:g3 first_impl/2:g2 length_impl/2:v0 any/0:v3 range_x/2:g2 keys_x/1:g3 ascii/3:g3 select/3:v1 unique_impl/2:g1 keys/1:g0 contains_impl/0:v3 to_entries/1:g1 max/2:g2 first_x/2:g1 del/1:v0 from_entries/0:v3 split/3:g3 rtrimstr/2:g1 getpath/2:v2 join_impl/0:v1 length_x/3:v2 contains_x/0:g3 error/1:g0 has_x/1:v2 unique_impl/2:g2 length_x/1:g0 path/0:g3 length_x/2:v1 all_x/2:v2 max_x/3:g0 with_entries/3:v1 type/2:v3 range/2:g3 has/3:g0 split/2:v0 join_x/3:v3 has_impl/3:v3 range/1:v2 length_x/3:g1 startswith_impl/0:g1 length_x/0:g0 first_impl/1:v1 all/2:g0 max_impl/2:g1 with_entries/1:v1 startswith/1:g2 length/2:g0 add_x/0:v0 env_impl/0:v1 ascii/1:g3 limit/0:v1 limit/1:g2 any_impl/1:g3 env/3:g0 contains_x/3:v1 ltrimstr/1:g2 unique/3:v3 ascii_x/3:v3 env_x/1:v0 ascii/3:v0 range/3:v1 ltrimstr/0:g1 from_entries/1:g1 split/0:v3 debug_x/2:v2 setpath_impl/0:g2 has_impl/0:v2 range/0:g0 ascii_impl/3:v2 type/0:g2 split/0:v1 contains/2:g1 all/2:g1 last_x/3:v0 type/2:g0 flatten_x/2:v1 rtrimstr/1:v2 last/1:v0 contains_x/0:g0 ltrimstr_x/1:g0 type_impl/2:g3 map_x/1:v2 type/3:g0 join/1:g1 not/3:v1 input/2:v2 map/3:g1 has_x/2:g2 type_impl/3:v1 env_impl/3:v3 input_x/0:g3 env/1:g3 explode_impl/3:v0 setpath/3:v3 length/1:v3 min/1:g1 explode_impl/3:v2 explode_x/0:g3 map_x/2:v3 last/0:g1 last/0:v0 env/1:v2 split_impl/0:g1 ascii_x/1:g3 max_impl/3:g2 implode_x/3:g1 del_impl/0:v1 halt_x/2:v2 ascii_impl/2:v2 contains_x/2:g2 setpath_impl/0:v0 halt/3:v2 max/1:v0 contains/3:g2 range_x/2:v0 all_x/3:v0 utf8bytelength/2:g1 error_x/0:v1 has/1:g3 endswith/3:v3 type/2:v0 min_x/2:v0 del_x/3:g3 keys/1:v1 endswith_impl/1:g0 rtrimstr_x/0:v3 utf8bytelength/2:v1 type_impl/1:v0 type_impl/1:v0 length/1:v1 utf8bytelength_impl/0:v2 select_x/0:g1 ltrimstr/1:g2 ascii_x/3:g1 length/2:g0 limit_x/3:g2 endswith_impl/2:v2 type/2:v2 range_impl/1:g3 path/3:v1 with_entries_impl/1:v0 range_x/1:g2 keys_impl/2:g2 implode_x/2:g3 last/0:v2 type/3:g1 to_entries/1:g0 range/1:v0 first/1:g3 max/3:g0 sort_by_x/3:v2 any/1:g3 tostring_x/0:v2 not_impl/3:g3 explode/3:g1 to_entries/1:g3 select/0:g3 tostring_impl/2:v0 keys_x/2:v3 flatten_impl/0:v1 map_impl/0:v0 getpath_impl/3:g0 startswith_impl/1:v2 debug/1:v0 explode_impl/1:v0 unique_x/0:g2 length_x/3:g3 utf8bytelength_x/1:v1 limit/0:v1 unique_x/0:v1 contains_x/2:v3 from_entries/0:g1 explode/1:v2 input_x/2:v0 range_impl/1:v2 ltrimstr_x/0:v3 max_x/3:v2 ascii/0:v3 tostring/3:g2 last_x/1:g2z")
+  needles.push("zzz")
+  needles.push(" nothere/0:")
+  needles.push("ngt")
+  needles.push("2 type/0:g2 split/0:v1 contains/2:g1 all/2:g1 last_x/3:v0 type/2:g0 flatten_x/2:v1 rtrimstr/1:v2 las")
+  let c: Chan[Int] = chan(8)
+  for k in 0..6:
+    var cp: [Str] = []
+    for x in needles: cp.push(x + "")
+    spawn job(c, cp)
+  var same = 0
+  for k in 0..6:
+    if (c.recv() else -1) == mix(needles): same += 1
+  let rr = "{R.find("bab")} {R.find("abab", 5)} {R.find("aba", 1397)} {R.find("abc")} {R.find("babababababababababababababababababababababababababababababababababababababababababababababababababa", 3)} {R.find("ab", 1398)}"
+  let ee = "{E.find("xxx")} {E.find("xxxy")} {E.find("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")} {E.find("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")}"
+  let t = mix(needles)
+  if same == 6: print("{t} {rr} {ee} {t}")
+  else: print("tasks disagree")

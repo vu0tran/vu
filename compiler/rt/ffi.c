@@ -53,4 +53,52 @@ __attribute__((noreturn)) static void vu_ffi_null(const char *fn, int line) {
     char m[300];
     int n = snprintf(m, sizeof m, "%.200s() returned no handle (NULL) without reporting an error", fn);
     vu_panic(line, m, n);
+}/* Glue whose code C calls back: a thread it starts, a function run at exit, or a function it hands to
+   a library (a sort's comparator, a callback of a library it loads with dlopen). On macOS arm64 a
+   program may keep each thread's table of thread-locals in register x28 (VU_FTL_X28 in runtime.c), and
+   code not built with -ffixed-x28 (libc, a loaded library) may hold anything there when it calls the
+   glue. These set x28 for the code they run and give the caller's back after; elsewhere they are the
+   plain call. vu build keeps the x28 mode for a program whose glue starts threads and registers exit
+   functions only through them, and hands a library only functions written with VU_CALLBACK
+   (x28_glue_ok in c5_build.vu).
+   - vu_thread_create(&t, attr, fn, arg): pthread_create, with fn run with x28 set.
+   - vu_atexit(fn): atexit, with fn run with x28 set (at most 8 such functions; -1 past that).
+   - VU_CALLBACK(static, int, name, (int a, void *p), (a, p)) { ...body... }, and VU_CALLBACK_VOID(static,
+     name, (params), (args)) for none: a function that sets x28 around its body. */
+#define VU_CALLBACK(L, R, name, params, args) VU_X28_FN(L, R, name, params, args)
+#define VU_CALLBACK_VOID(L, name, params, args) VU_X28_VOID(L, name, params, args)
+#ifndef __wasi__
+typedef struct { void *(*fn)(void *); void *arg; } vu_gthr;
+VU_X28_FN(static, void *, vu_gthr_main, (void *p), (p)) {
+    vu_gthr t = *(vu_gthr *)p;
+    free(p);
+    return t.fn(t.arg);
+}
+__attribute__((unused)) static int vu_thread_create(pthread_t *t, const pthread_attr_t *attr, void *(*fn)(void *), void *arg) {
+    vu_gthr *g = (vu_gthr *)malloc(sizeof *g);
+    if (!g) return ENOMEM;
+    g->fn = fn;
+    g->arg = arg;
+    int rc = pthread_create(t, attr, vu_gthr_main, g);
+    if (rc != 0) free(g);
+    return rc;
+}
+#endif
+/* (one table for the whole program: a glue header is in every part of a split build, so its parts share
+   the table part 0 defines) */
+#ifdef VU_PART
+extern void (*vu_atx_fn[8])(void);
+extern int vu_atx_n;
+#else
+__attribute__((visibility("hidden"))) void (*vu_atx_fn[8])(void);
+__attribute__((visibility("hidden"))) int vu_atx_n;
+#endif
+#define VU_ATX(k) VU_X28_VOID(static, vu_atx##k, (void), ()) { vu_atx_fn[k](); }
+VU_ATX(0) VU_ATX(1) VU_ATX(2) VU_ATX(3) VU_ATX(4) VU_ATX(5) VU_ATX(6) VU_ATX(7)
+__attribute__((unused)) static int vu_atexit(void (*fn)(void)) {
+    void (*const tr[8])(void) = {vu_atx0, vu_atx1, vu_atx2, vu_atx3, vu_atx4, vu_atx5, vu_atx6, vu_atx7};
+    int k = __atomic_fetch_add(&vu_atx_n, 1, __ATOMIC_RELAXED);
+    if (k >= 8) return -1;
+    vu_atx_fn[k] = fn;
+    return atexit(tr[k]);
 }

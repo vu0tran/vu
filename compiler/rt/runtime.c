@@ -3017,6 +3017,59 @@ static int64_t vu_str_find_from(const vu_str *s, const vu_str *sub, int64_t star
     const void *p = vu_memmem(s->data + start, (size_t)(s->len - start), sub->data, (size_t)sub->len);
     return p ? (int64_t)((const uint8_t *)p - s->data) : -1;
 }
+/* s.find(sub[, start]) and `sub in s` where s is fixed text of 1024 bytes or more (long_fixed in the
+   compiler: literals and text consts joined with +, the same bytes on every run of the call): an index
+   of the text, built at the call's first run and kept (each call has its own, a static), gives the places
+   where the needle's first three bytes could be: a table of every place in the text by the hash of the
+   three bytes there, in order, so the first place that matches is the answer. A text searched for many
+   names (vjq's table of natives, " name/N:") is then a handful of comparisons instead of a scan of the
+   whole text. Needles under 3 bytes, a bucket of more than 64 places (a text of one repeated byte), and
+   a thread that finds another building the index search the text as before. */
+typedef struct { int st; uint32_t bits; uint32_t *off; uint32_t *pos; } vu_tix;   /* st: 0 none, 1 building, 2 ready */
+static inline uint32_t vu_tix_h(const uint8_t *p, uint32_t bits) {
+    uint32_t k = (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16;
+    return (k * 2654435761u) >> (32 - bits);
+}
+VU_ONCE void vu_tix_build(vu_tix *ix, const uint8_t *h, int64_t n);
+#ifndef VU_PART
+VU_ONCE void vu_tix_build(vu_tix *ix, const uint8_t *h, int64_t n) {
+    int st = 0;
+    if (n < 3 || n > (int64_t)UINT32_MAX) return;
+    if (!__atomic_compare_exchange_n(&ix->st, &st, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    uint32_t bits = 8;
+    while (bits < 16 && ((int64_t)1 << bits) < n / 2) bits++;
+    size_t nb = (size_t)1 << bits, np = (size_t)n - 2;
+    uint32_t *off = (uint32_t *)calloc(nb + 1, sizeof *off), *pos = (uint32_t *)malloc(np * sizeof *pos);
+    uint32_t *cur = (uint32_t *)malloc(nb * sizeof *cur);
+    if (!off || !pos || !cur) { free(off); free(pos); free(cur); return; }   /* (st stays 1: searched as before) */
+    for (size_t i = 0; i < np; i++) off[vu_tix_h(h + i, bits) + 1]++;
+    for (size_t b = 0; b < nb; b++) off[b + 1] += off[b];
+    memcpy(cur, off, nb * sizeof *cur);
+    for (size_t i = 0; i < np; i++) pos[cur[vu_tix_h(h + i, bits)]++] = (uint32_t)i;
+    free(cur);
+    ix->bits = bits; ix->off = off; ix->pos = pos;
+    __atomic_store_n(&ix->st, 2, __ATOMIC_RELEASE);
+}
+#endif
+__attribute__((unused)) static int64_t vu_str_find_ix(const vu_str *s, const vu_str *sub, int64_t start, vu_tix *ix) {
+    int64_t n = s->len, m = sub->len;
+    if (start < 0) { start += n; if (start < 0) start = 0; }
+    if (m < 3 || start > n || m > n - start) return vu_str_find_from(s, sub, start);
+    if (__atomic_load_n(&ix->st, __ATOMIC_ACQUIRE) != 2) {
+        vu_tix_build(ix, s->data, n);
+        if (__atomic_load_n(&ix->st, __ATOMIC_ACQUIRE) != 2) return vu_str_find_from(s, sub, start);
+    }
+    uint32_t b = vu_tix_h(sub->data, ix->bits);
+    const uint32_t *p = ix->pos + ix->off[b], *e = ix->pos + ix->off[b + 1];
+    if (e - p > 64) return vu_str_find_from(s, sub, start);
+    for (; p < e; p++) {
+        int64_t at = (int64_t)*p;
+        if (at < start) continue;
+        if (at > n - m) break;
+        if (vu_mem_eq(s->data + at, sub->data, (size_t)m)) return at;
+    }
+    return -1;
+}
 /* How many bytes c are in p[0..n): 16 at a time, the matches counted in byte lanes (a lane's 0xFF
    subtracted adds 1) and the lanes added up every 255 blocks, before any can wrap. (The plain loop
    the C compiler vectorizes widens every lane to 64 bits: several times the instructions.) */
@@ -3032,6 +3085,41 @@ static int64_t vu_count_byte(const uint8_t *p, int64_t n, uint8_t c) {
     }
     for (; i < n; i++) total += p[i] == c;
     return total;
+}
+/* K[a..b].count(c) where K is fixed text of 1024 bytes or more and c one byte (count_rank in the
+   compiler), after the slice's own check: the counts of c before every 64th byte of K, built at the
+   call's first run and kept (each call has its own), make it two lookups and two counts of under 64
+   bytes, whatever the slice's length. Short slices, and a thread that finds another building the
+   table, count the bytes as before. */
+typedef struct { int st; uint32_t *tab; } vu_rank;   /* st: 0 none, 1 building, 2 ready */
+VU_ONCE void vu_rank_build(vu_rank *r, const uint8_t *p, int64_t n, uint8_t c);
+#ifndef VU_PART
+VU_ONCE void vu_rank_build(vu_rank *r, const uint8_t *p, int64_t n, uint8_t c) {
+    int st = 0;
+    if (n > (int64_t)UINT32_MAX) return;
+    if (!__atomic_compare_exchange_n(&r->st, &st, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    size_t nb = (size_t)(n >> 6) + 1;
+    uint32_t *tab = (uint32_t *)malloc(nb * sizeof *tab);
+    if (!tab) return;   /* (st stays 1: counted as before) */
+    uint32_t t = 0;
+    for (size_t k = 0; k < nb; k++) {
+        tab[k] = t;
+        int64_t from = (int64_t)k << 6, len = n - from < 64 ? n - from : 64;
+        if (len > 0) t += (uint32_t)vu_count_byte(p + from, len, c);
+    }
+    r->tab = tab;
+    __atomic_store_n(&r->st, 2, __ATOMIC_RELEASE);
+}
+#endif
+__attribute__((unused)) static int64_t vu_count_rank(const vu_str *k, int64_t a, int64_t b, uint8_t c, vu_rank *r) {
+    if (b - a <= 128) return vu_count_byte(k->data + a, b - a, c);
+    if (__atomic_load_n(&r->st, __ATOMIC_ACQUIRE) != 2) {
+        vu_rank_build(r, k->data, k->len, c);
+        if (__atomic_load_n(&r->st, __ATOMIC_ACQUIRE) != 2) return vu_count_byte(k->data + a, b - a, c);
+    }
+    int64_t ra = r->tab[a >> 6] + vu_count_byte(k->data + (a & ~(int64_t)63), a & 63, c);
+    int64_t rb = r->tab[b >> 6] + vu_count_byte(k->data + (b & ~(int64_t)63), b & 63, c);
+    return rb - ra;
 }
 /* s.count(sub): how many times sub appears, not overlapping; for "" one more than the characters,
    as in Python. */
@@ -4050,6 +4138,9 @@ VU_PICK_FN(vu_pick_str, vu_str, VU_LT_STR)
 /* Map hashing: SipHash-1-3 with a random key per run, so an attacker who controls the keys can't
    make them all collide (hash flooding). Iteration order is insertion order, so it doesn't leak. */
 VU_G uint64_t vu_sip_k0, vu_sip_k1;
+/* vu_hash_int's four words, each the per-run key xored with its constant, made once by vu_seed_init:
+   computing them in every hash cost 16 instructions of constants on arm64 (vtsc's SharedMap reads). */
+VU_G uint64_t vu_hk[4];
 /* Deep recursion runs into the guard page below the stack. Like Rust, catch that on a separate
    signal stack and stop with a clear message (exit 101) instead of dying from a bare signal. */
 VU_G uintptr_t vu_stack_top, vu_stack_size;
@@ -5499,6 +5590,10 @@ static void vu_seed_init(void) {
     if (getrandom(k, sizeof k, 0) != (ssize_t)sizeof k) { k[0] = (uint64_t)time(NULL); k[1] = (uint64_t)(uintptr_t)&k; }
     vu_sip_k0 = k[0];
     vu_sip_k1 = k[1];
+    vu_hk[0] = k[0] ^ 0xa0761d6478bd642fULL;
+    vu_hk[1] = k[1] ^ 0xe7037ed1a0b428dbULL;
+    vu_hk[2] = 0x8ebc6af09c88c6e3ULL;
+    vu_hk[3] = k[0] ^ 0x589965cc75374cc3ULL;
 }
 #define VU_ROTL(x, b) (uint64_t)(((x) << (b)) | ((x) >> (64 - (b))))
 #define VU_SIPROUND do { v0 += v1; v1 = VU_ROTL(v1, 13); v1 ^= v0; v0 = VU_ROTL(v0, 32); v2 += v3; \
@@ -5533,8 +5628,8 @@ VU_ONCE uint64_t vu_siphash(const uint8_t *in, size_t len) {
 #ifdef __SIZEOF_INT128__
 static inline uint64_t vu_mum(uint64_t a, uint64_t b) { __uint128_t p = (__uint128_t)a * b; return (uint64_t)p ^ (uint64_t)(p >> 64); }
 static inline uint64_t vu_hash_int(int64_t v) {
-    uint64_t h = vu_mum((uint64_t)v ^ vu_sip_k0 ^ 0xa0761d6478bd642fULL, vu_sip_k1 ^ 0xe7037ed1a0b428dbULL);
-    return vu_mum(h ^ 0x8ebc6af09c88c6e3ULL, vu_sip_k0 ^ 0x589965cc75374cc3ULL);
+    uint64_t h = vu_mum((uint64_t)v ^ vu_hk[0], vu_hk[1]);
+    return vu_mum(h ^ vu_hk[2], vu_hk[3]);
 }
 #else
 static inline uint64_t vu_hash_int(int64_t v) { return vu_siphash((const uint8_t *)&v, 8); }

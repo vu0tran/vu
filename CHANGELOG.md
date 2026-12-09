@@ -13666,3 +13666,560 @@ one program. I didn't implement it.
 
 It passed try.sh (run, sanitizers, C audit), a `VU_SPLIT=always VU_SPLIT_LINES=200` build, and
 run_targeted.sh.
+
+## Round 16D: fewer string copies (branch vu-r16d)
+
+Three targets from Round 16A's copy counts: Str parameters that a function keeps (clones taking
+them `own`), Str fields moved at their own last use, and narrower write sets for soft views before
+calls.
+
+### Changes
+
+- **Consumed Str parameters (`fn_f__O<bits>`).** `oc_prepare` (c5_build.vu) finds the read-only
+  Str parameters a function keeps: returned, put in a struct, enum value or list literal, assigned,
+  `var x = p`, pushed or inserted, passed to an `own` parameter or on to another such function
+  (a fixed point of up to 10 rounds). A call whose argument for one of them can move (a local at its
+  last use, a field that moves, a call, a `+` or an interpolated string) calls a copy of the
+  function taking those parameters `own`, so the kept string is the caller's, not a new copy. Only
+  small functions (at most 400 nodes: copies of the big ones cost more C than they save), not
+  generic, failing, `main`, memo-shaped ones (left to memo), functions with closure parameters, or
+  calls made while probing, specializing, in a `par` loop or spawn, or with named or default
+  arguments. `VU_OC=0` turns it off.
+- **A Str field moves at its own last use.** `Rest.flast` (filled by `count_names_f` in `stmts`)
+  records the last statement that mentions each name whole and each `r.f`; `fld_last_use` now also
+  moves `r.f` where `r` is used later only through other fields. Tracked only for struct locals
+  and names declared in the block (`fld_want`), so the compiler's own check doesn't pay for the
+  bookkeeping elsewhere. `VU_FLD_REST=0` turns it off.
+- `s + ""` of a local at its last use, or of a field that moves, moves instead of copying; `let x =
+  r.f + ""` moves instead of making a soft view when the field moves.
+- **Bug fixed (from Round 13A):** a field passed to an `own` parameter in a `while` condition
+  (`while eat(r.code, n)`) was moved on the first pass and empty on the next (the program printed 1
+  where 3 was right). Field moves now need a statement that runs once (`Rest.br`).
+- None of the new moves happen in a function where `from_json` may make views of its text
+  (`jview_scan` proves those safe taking `x + ""` and borrowing callees as copies; caught by
+  1667_uf_views_kept in round 2).
+
+**Target 3 (narrower write sets) was not done.** vgolint's tc.vu:1989 (321k dups) copies because
+`lookup(&g, ...)`'s write paths include `.f_pk.[].f_t`: `add_src` does `swap(&t, &g.pk[pi].t)`
+and swaps back, which a write-path analysis can't prove leaves it unchanged. Doing it soundly
+needs a "restored by the end of the call" proof; I left it.
+
+### Copy counts (instrumented builds: every `vu_str_copy`/`vu_str_dup` counted by Vu line)
+
+| program | before | after | |
+|---|---|---|---|
+| vuc check (old_vuc.vu) | 1,270,598 | 1,056,992 | -16.8% |
+| vtsc (gx) | 1,708,050 | 1,643,952 | -3.8% |
+| vlint type-aware (vtests) | 169,420 | 160,502 | -5.3% |
+| vgolint (xtools) | 1,808,271 | 1,807,494 | -0.04% |
+
+vuc's `coerce` and `value` copies (93.5k and 69k) are gone. vtsc's top site (types.vu:180,
+851k) and vgolint's (tc.vu:1989) are not consumed parameters.
+
+### Instructions retired (median of 5 alternated runs, macOS arm64, identical md5 outputs)
+
+`n6` is this round, `n6fr` the same compiler with `VU_OC=0` (field moves only).
+
+| workload | base | n6 | n6fr |
+|---|---|---|---|
+| vuc check | 1.4820G | -1.77% | -0.63% |
+| vuc check + C | 1.7540G | -1.49% | -0.75% |
+| vuc build --emit-c | 4.2649G | -1.01% | -0.28% |
+| vtsc | 5.6602G | +0.25% | +0.36% |
+| vknip | 1.1189G | +0.08% | +0.37% |
+| vlint / vlint 1 thread | 2.1144G / 2.0534G | -0.10% / -0.03% | -0.32% / -0.03% |
+| vlint type-aware | 4.3089G | -0.04% | -0.01% |
+| vgolint / 10 threads | 9.2844G / 10.5955G | +0.03% / -0.14% | -0.01% / -0.43% |
+| vjq / vjq dot | 0.9327G / 3.1074G | +0.18% / -0.09% | +0.17% / -0.17% |
+| binarytrees, nbody, fannkuch, nsieve, mandelbrot, spectralnorm, json, render | | within ±0.05% | within ±0.08% |
+
+vtsc, vknip and vjq move within their run-to-run ranges (vtsc's is ±1%; 7-run repeats gave -0.40%).
+The one place vjq's C changed is a single `vu_str_copy` turned into a move. The compiler's own C
+grew from 307,326 to 314,281 lines (89 clones, 6,024 lines); with no size limit it was 333,944
+lines (143 clones) for about 0.2% more on vuc build, so the limit stays. The vjq and json numbers
+were measured before the `from_json` fix, which only turns moves back into copies.
+
+### Attack rounds
+
+- Round 1 (4650 field moves across statements, 4651 consumed parameters, 4652 a panic in a `par`
+  loop through a clone, 4653 the struct used whole after a field's last mention): found the
+  `while`-condition field move (pre-existing, Round 13A), fixed.
+- Round 2 (4654: a soft view of a field made before the field moves, a slice view passed beside the
+  moved local, recursion through the clone, arguments with effects in order, `&` and `swap` of
+  another field after a move; plus the targeted tests matching move, view, lend, soft, own_, str_,
+  field, drop, borrow, json, memo, spec, closure and more): 1667_uf_views_kept crashed, since a
+  field holding a `from_json` view was moved into a list. Fixed (no new moves where views may
+  exist); 4655 covers it (a copy with `+ ""` into a let, a var and a push, a borrowing callee that
+  keeps it, a let view passed on).
+- Round 3 (581 matching targeted tests after the fix, 4200–4204 in plain release builds, the full
+  targeted suite, 1836 passed and 0 failed): nothing found.
+
+All new tests pass try.sh (sanitizers clean, same output, no C warnings) and match the base compiler
+and `vu run`. build.sh reached its fixed point; the seed compiles with `-fbracket-depth=245`. The
+full gate wasn't run (left to the coordinator); Linux/gcc wasn't measured.
+
+## Round 17A: restored-by-the-end write paths, one lookup for map updates (branch vu-r17a)
+
+Two targets: Round 16D's unfinished target 3 (vgolint's tc.vu:1989 soft copies) and vtsc's Int-key
+maps.
+
+### Target 1: fields swapped out and back ("restored by the end of the call")
+
+16D's guess was that `add_src` only parks `g.pk[pi].t` in a temporary. It doesn't: while the field
+is swapped out, `add_src` appends to the parked AST (`ensure_file` → `add_parsed` → `ast.append` on
+the same package). What makes the copy at tc.vu:1989 unnecessary is that the view there is a lent
+by-value header (`@` paths, `vu_str_lend`): a push to a list above it doesn't overlap (Round 16D's
+`soft_overlap`). So the summary has to say *what* happens to the field during the window, not that
+nothing does.
+
+- **Swap windows (`wn_*`, c5_build.vu).** In a function body, `swap(&P, &A)` where P is a place
+  rooted in a parameter with stable indices (read-only parameters or int literals) and A a local,
+  followed at the same block level by `swap(&P, &A)` (either order) that puts it back, with no
+  return, `fail`, `break`, `continue` or `?` in between. The statements between are walked
+  (`wn_walk`): every write through A (or through a local A moved into: `let b = A` into a struct
+  literal or an `own` parameter whose placement `wo_prepare` proved) becomes a path under P
+  (`.+` for push/reserve), and calls passing `&A.x` become new `WpCall` entries (`sub`, with the
+  place they're rebased to) resolved in the fixed point. The two swaps themselves add nothing.
+  Anything else (A read whole, a lambda mentioning A, a cut path, a reassignment) gives up, and
+  the function keeps the whole-place write it always had.
+- **`own` parameter placement (`wo_prepare`).** For an `own` struct parameter returned at the end
+  inside a struct literal field (the only return), where it ends up: `name#j -> .f_field`. Used
+  only by the swap windows.
+- `VU_WPDUMP=prefix` prints the write paths (and placements) of functions whose name starts with
+  prefix to stderr (debugging).
+
+vgolint (instrumented build, every `vu_str_copy`/`vu_str_dup` counted): tc.vu dups 596,930 →
+150,461; all copies 1,807,494 → 1,361,025. Instructions: -0.37% (5 runs), -0.52% for vgolint10.
+
+### Target 2: vtsc's Int-key maps
+
+Counted with an instrumented build (every map call by Vu line and op, 3000-file gx run, --jobs 1):
+10.37 M Int-key map operations and 1.57 M `SharedMap` operations. The biggest are memo-style
+caches read once or twice per call (`bind.vu:2153` nested `locals[n][name]`, 775 k; `rel.vu:39`
+`rel_cache.get`, 770 k; `tyops.vu:19` `tcache.get` on a SharedMap, 1.38 M), where the cost is the
+hash and the cache miss of a big table, not double lookups or growth. The double lookups that were
+there come from two patterns the compiler didn't fuse:
+
+- **`m[k] = m[k] OP x`** (`+ - *`, Int or Float values, x a literal or a variable that isn't the
+  map) compiles as `m[k] OP= x`: one lookup for the value's place instead of a read and an insert.
+  Both read `m[k]` first, so a missing key stops the program at the same line. In a run of probe-fused
+  statements the place is the fused one (three updates of `m[k]` in a row: one lookup).
+- **Probe fusion through `Shared[T].value`**: `if k in c.bd.value.m: ... c.bd.value.m[k]` was two
+  lookups (pf_type wanted a struct field at each step); `.value` now counts as a step, and a write
+  through `.unique` to the same chain ends the fusion like any write.
+
+vtsc's Int-key map operations: 10.37 M → 9.81 M (-5.4%: `bind.vu:2928` 631 k → 316 k,
+`chk.vu:6470` 215 k → 0, `chk.vu:5652` 109 k → 0 ...). Instructions: -0.74% in the full table below
+(5 runs; in two earlier 5- and 9-run comparisons of target 2 alone, +0.30% and -0.25%: vtsc's
+noise on this loaded machine is about ±0.5%, so the gain is real in op counts and small in
+instructions). Not done: a cheaper hash or a per-thread cache in front of SharedMap reads
+(`tcache`'s 1.38 M gets) and the nested `locals[n][name]` (the outer lookup on a map of maps
+dominates); both would need runtime changes measured on more than vtsc.
+
+### Measurements (instructions retired, median of 5 alternated runs, base = main + 15C/16A–16D)
+
+| workload | base | new | |
+|---|---|---|---|
+| vuc check | 1.4590G | 1.4590G | +0.00% |
+| vuc_c | 1.7443G | 1.7460G | +0.10% |
+| vucb | 4.2290G | 4.2277G | -0.03% |
+| vtsc | 5.6916G | 5.6493G | -0.74% |
+| vknip | 1.1370G | 1.1359G | -0.09% |
+| vlint1 | 2.0870G | 2.0875G | +0.03% |
+| vlint | 2.1646G | 2.1614G | -0.15% |
+| vlint type-aware (7d55428c) | 4.3218G | 4.3185G | -0.08% |
+| vgolint (dbb0d775) | 9.2637G | 9.2296G | -0.37% |
+| vgolint10 | 10.5943G | 10.5390G | -0.52% |
+| vjq | 0.9325G | 0.9324G | -0.01% |
+| vjq_dot | 3.0925G | 3.0912G | -0.04% |
+| binarytrees, nbody, fannkuch, nsieve, mandelbrot, spectralnorm, render | | | -0.05% to +0.00% |
+| json | 2.3359G | 2.3304G | -0.23% |
+
+Every output's md5 is the same as the base's; the old compiler's source compiles to the same C
+with both builds of vuc.
+
+### Attack rounds
+
+1. 4700_swap_window_views, 4701_swap_window_rules, 4702_swap_window_more: callees that swap back
+   on some paths only, early returns and `?` failures between the swaps, a view read after the
+   call, recursion, the field replaced by an equal-content value, pushes through the parked value
+   and through a moved-into struct. The write summaries (checked with `VU_WPDUMP`) are precise only
+   in the positive cases and whole in every negative one. Nothing found in the compiler; my own
+   mistakes: `out.join(";")` (Vu joins on the separator) and an index past the end after a reset
+   in my test.
+2. 4703_map_update_one_lookup, 4704_map_update_missing, 4705_shared_probe_tasks: chained
+   `m[k] = m[k] OP x` on Int and Float maps with negative, extreme and 2^32-strided keys, x reading
+   the map or calling a function (not rewritten), a missing key (still panics at its line), Shared
+   probes with `.unique` writes, removal and reassignment between them, and six tasks reading a
+   Shared table and a SharedMap memo (TSan clean, 3 runs). Nothing found.
+
+All new tests pass try.sh (sanitizers clean, same output, no C warnings); tests 4200–4204 pass in
+plain release builds; `run_quick.sh` on map/view/soft/swap/probe/memo/shared/smap/counter/unique/
+own/write patterns: 367 passed. build.sh reached its fixed point. The full gate wasn't run (one was
+running elsewhere); Linux/gcc wasn't measured.
+
+## Round 17C: attacking 16A, 16B, 16D and 17A (branch vu-r17c)
+
+An adversarial round against lent `m.get` values (16A), the parallel parse and resolution (16B),
+consumed-parameter copies and per-field last use (16D), and swap windows and map-update fusion (17A).
+Every program was compared against `VU_OC=0`, `VU_FLD_REST=0`, `VU_PF=0` and all three together, and
+run under ASan/UBSan (scratch harness; the new tests also under `try.sh`).
+
+### Bug found and fixed
+
+- **A Str local at its last use in a `while` condition was moved, and the condition runs again.**
+  16D's consumed-parameter copies made it visible: `while n < 3 and mk(s, "x").a.len > 10` passed
+  `vu check` but `vu build` refused it ("'s' is moved inside a loop"), since the call chose
+  `fn_mk__O1` and moved `s`. 16D's `s + ""` move did the same in `vu check` itself
+  (`while n < 3 and take(s + "") > 10`), and a struct literal (`T(s, "")`) or an explicit `own`
+  parameter there was refused before 16D too, though SPEC.md says a Str used again is copied.
+  `last_use` and `str_last_use_f` now need a statement that runs once (`Rest.br`), as 16D's field
+  moves already did; `spawn` statements count as running once, so Str moves into tasks are as
+  before. Tests 4800 (each form in a while condition, a comprehension, a `for` header) and 4803
+  (moves into spawned tasks, destructuring). SPEC.md says a `while` condition is a use again.
+
+### Attack rounds
+
+1. Views next to moves (split pieces, slices and `strip` of a field or local kept while it moves into
+   an own copy), consumed parameters with odd bodies (used twice, after keeping, in loops, closures,
+   if expressions, early returns, match, nested functions, recursion), lent gets (the map changed,
+   grown, cleared, moved, swapped, replaced, a nested map grown, the default a temporary or a local
+   changed later, closures, gets in `==` and as arguments with a `&` call of the same map to the
+   right), swap windows whose parked value is replaced through callees (`reset(&ps)`,
+   `reset_ast(&ps.t)`, a swap inside a callee, recursion, `truncate`, `sort`, element swaps),
+   `m[k] = m[k] OP x` with keys that print and overflow, and 540 generated multi-module programs
+   with lexer and parser errors in random files (`VU_THREADS=1`, default, `VU_PARSE=par`,
+   `VU_PARSE=check`, `VU_PARSE=par VU_THREADS=3`: identical) plus deep nesting at the 4,000 limit
+   and 120,000-line modules: **found the while-condition move** (fixed above). My own mistakes:
+   `[""] * 64` (only plain values repeat), a map `.clear()`, enum variants written `E.One`.
+2. Field moves on bindings that are views (match payloads of let, var and own values, `if x = opt`,
+   loop elements, map values), closures made before the move and called after, `x.f(...)` method
+   calls with moved receivers, parallel loops and spawns with field moves (TSan too), consumed
+   copies requested from 300 functions emitted on the pool (C identical for `VU_THREADS` 1, 3 and
+   default), early returns through `?` after moves, generics and structs in lists and maps, Shared
+   probe fusion with the handle replaced, swapped or written through `.unique` between, 600 more
+   multi-module fuzz programs with errors in main too and import trees, and 640 generated programs
+   mixing Str locals, struct fields, consumed copies, views, closures, loops, while conditions and
+   lent gets (ASan, and output equal to `VU_OC=0 VU_FLD_REST=0`): nothing found. 4801 and 4802 keep
+   the binding and lent-get cases.
+3. After the fix: vr_let views of a field next to a move of it, consumed copies across modules,
+   400 fuzz programs with resolution errors (missing names, `from` imports, duplicate functions and
+   imports, qualified types), the spawn and destructuring moves: one regression of my own fix found
+   (a Str moved into `spawn` became a copy, since spawn wasn't in `Rest.br`'s list; fixed in the
+   same round, 4803).
+4. Swap windows with the value placed by a constructor two calls deep, named arguments out of order,
+   put back from another field, called twice with different indexes (write paths checked with
+   `VU_WPDUMP`: precise where restored, whole where replaced), and 240 generated programs on the
+   final compiler: nothing found.
+
+Checks: build.sh reached its fixed point after each fix; `run_quick.sh` on move, while, str_, own,
+oc_, fld, loop, last, spawn, task, mt_ and 480 patterns (317 passed, the new tests included). The
+whole targeted suite and the full gate weren't run (left to the coordinator's gate); Linux/gcc wasn't
+checked.
+## Round 17B: vlint and vjq (branch vu-r17b)
+
+**x28 for glue that starts threads, registers exit functions or hands out callbacks.** Round 15B kept
+each thread's table of thread-locals in x28 (macOS arm64, `-ffixed-x28`), but only for programs whose
+glue couldn't call into Vu from a thread or callback it set up itself: vlint (its reader thread and
+its atexit function) and vjq (Oniguruma calling back `name_iter`, which makes Vu strings) were left
+out. `compiler/rt/ffi.c` (included in every program with extern blocks) now gives glue three
+wrappers, each of which sets x28 on the way in and restores it on the way out (`VU_X28_FN` /
+`VU_X28_VOID`, as the runtime's own threads do):
+
+- `vu_thread_create(&t, attr, fn, arg)`: `pthread_create` with `fn` run through a wrapped trampoline
+  (the pair is malloc'd and freed by the new thread, or at once when the thread can't start).
+- `vu_atexit(fn)`: `atexit` through one of 8 wrapped trampolines (-1 past 8).
+- `VU_CALLBACK(static, R, name, (params), (args)) { ... }` and `VU_CALLBACK_VOID(...)`: a function a
+  C library calls (a qsort comparator, an iterator), defined wrapped.
+
+`x28_glue_ok` (c5_build.vu) now reads the glue with comments and string literals stripped of
+meaning: calls of `vu_thread_create` and `vu_atexit` are removed first; words that can never be made
+safe from the text (`pthread_create`, `atexit`, `signal(`, `sigaction`, `pthread_key_create`,
+`pthread_once`, blocks, `constructor`, OpenMP, GCD, sqlite3 hooks, `x28`, ...) still turn the mode
+off; words that hand out a function to call later (`dlopen`, `qsort`, `bsearch`, `scandir(`, `nftw`,
+`glob(`, `callback`, `_cb(`, ...) are accepted only when every function the glue defines at column
+0 is called wherever it is named (never taken as a value) unless it is a `VU_CALLBACK`, and no
+runtime function (`vu_*`, `drop_*`) is passed as a value. vlint's glue now uses `vu_thread_create`
+and `vu_atexit`, vjq's `name_iter` is a `VU_CALLBACK`: both build with `-ffixed-x28` (checked in the
+compile lines).
+
+**Audit: every path from C into vlint's and vjq's code.**
+
+| program | callback | called by | status |
+|---|---|---|---|
+| vlint | `vl_reader` (ts/ljs_glue.c) | its own thread | `vu_thread_create`: x28 set; reads pipes, locks mutexes, malloc: no Vu calls |
+| vlint | `vl_at_end` (ljs_glue.c) | exit | `vu_atexit`: x28 set; close, kill, waitpid, pthread_join only |
+| vlint | posix_spawn of the helper process | | no callback |
+| vlint | `vl_note_cb` (ts/lcache_glue.c) | dl_iterate_phdr (Linux only) | exact-text exception from 15B: no Vu calls |
+| vlint | `vl_fork` (lcache_glue.c) | | the child keeps the parent's registers and thread-local addresses |
+| vlint | ts/ctab.h | | no callbacks |
+| vlint | QuickJS | | no longer in the program (the 15B note is out of date) |
+| vjq | `name_iter` (jq/glue.c) | dlopen'd Oniguruma's `onig_foreach_name` | `VU_CALLBACK`: x28 set; makes Vu strings |
+| vjq | `onig_new`, `onig_search`, `onig_free`, `onig_region_*` | called from Vu | no callbacks |
+| vjq | dlopen of libonig | the library's own initializers | run before any Vu code is called from them; touch no Vu state |
+| vjq | std/stdio_glue.c | | no callbacks |
+
+A negative experiment: `tests/ffi/glue/wrapcb.c` with its callback not wrapped and the mode forced on
+crashes (SIGSEGV: the foreign caller puts 64 in x28); wrapped, the result is right.
+
+**vjq's NATIVES lookup.** `nat.lookup` searched a ~4 KB text const of native names with
+`NATIVES.find("|" + name + "/" + arity + "|")`, then took the entry's number with
+`NATIVES[0..at].count(" ")`. Two automatic changes, both for fixed text (literals and text consts
+joined with `+`) of 1024 bytes or more:
+- `K.find(sub)`, `K.find(sub, start)` and `sub in K`: `vu_str_find_ix` with a trigram index of K
+  built at the call's first run (one per call site, a `static`, built under a compare-and-swap; a
+  thread that finds it being built searches as before). Needles under 3 bytes, buckets of more than
+  64 places, and a failed allocation search the text as before. Results are the same as
+  `vu_str_find_from`'s, starts normalized the same way.
+- `K[a..b].count(c)`, c one byte of fixed text: the slice is checked exactly as before (same panic
+  and line), then the count comes from a table of the counts before every 64th byte
+  (`vu_count_rank`), slices of 128 bytes or less counted directly.
+
+**vlint's scanner (`vu_str_at`, 5.5% of vlint -threads=1).** The hot reads are `sc.src[sc.i]`
+guarded by `sc.i < sc.n` (scan.vu 769, 1084, 1098, 1106; `name_end` and the other versioned loops
+already have no checks). On a scanner benchmark, prototypes gave: no checks at all -5.6%; reads of
+`sc.n` written as `sc.src.len` -3.9%; checks against n -3.5%; unsigned checks at those sites +1.5%
+(worse). The compiler can't drop the checks: `n == src.len` isn't an invariant of the struct
+(parse.vu 532 sets `p.sc.n = end` in `parse_type_at`, and 522 swaps `p.sc.src`), so there's nothing
+to prove, and hoisting would need the field to be unaliased across calls in the loop body. Not
+implemented; the measurements are kept here for a later round.
+
+**Numbers** (instructions retired, median of 5 alternated runs, outputs identical by md5; n2 is the
+compiler with the wrappers and the find index, n3 adds `vu_count_rank`, which only vjq uses):
+
+| program | base | 17B | change |
+|---|---|---|---|
+| vjq --run-tests (6af58a27) | 0.9362 G | 0.8115 G (n3) | -13.32% |
+| vjq dot (a0d9342f) | 3.1058 G | 3.1036 G (n3) | -0.07% |
+| vlint -threads=1 (6e01feca) | 2.0851 G | 2.0732 G (n3) | -0.57% |
+| vlint, all threads | 2.1643 G | 2.1557 G | -0.40% |
+| vlint type-aware, 1 thread (7d55428c) | 4.3103 G | 4.3067 G | -0.08% (7 runs) |
+| vgolint -j1 (dbb0d775) | 9.2622 G | 9.2633 G | +0.01% (7 runs) |
+| vgolint -j10 | 10.5646 G | 10.5206 G | -0.42% |
+| vtsc | 5.7213 G | 5.6888 G | -0.57% |
+| vknip | 1.1372 G | 1.1364 G | -0.07% |
+| vuc check (release) | 1.4442 G | 1.4444 G | +0.01% |
+| vuc check (build.sh build) | 1.7194 G | 1.7190 G | -0.02% (7 runs) |
+| vuc build of itself | 4.2211 G | 4.2202 G | -0.02% |
+| binarytrees / nbody / fannkuch | 1.2800 / 0.8837 / 1.3462 G | 1.2796 / 0.8837 / 1.3462 G | 0.00% |
+| nsieve / mandelbrot / spectralnorm | 0.6513 / 0.8354 / 0.7144 G | 0.6514 / 0.8354 / 0.7143 G | 0.00% |
+| json / render | 2.3007 / 0.6920 G | 2.3002 / 0.6920 G | 0.00% |
+
+vlint on all threads, wall time (vtests + probes, median of 7): 0.080 s both.
+
+**Attack rounds.**
+1. The heuristic, on hand-written glue (hx/a1–a10): wrapped threads and exit functions, a wrapped
+   comparator, an unwrapped one, function names in comments and strings, `__attribute__`s, a
+   function-pointer variable declared at column 0. Found: such a declarator
+   (`static int64_t (*f)(...)`) was collected as a function named `int64_t` (fixed: lines with `(*`
+   are skipped). The words `atexit` and `x28` in my own comments and file names turned the mode off
+   (test mistakes, reworded).
+2. The heuristic, on runtime functions handed to C (hx/b1–b3): `qsort(..., vu_cmp_bytes)` and
+   `.f = drop_Str` with dlopen were accepted. Found and fixed: a `vu_`/`drop_` name used as a value
+   (between `,(={&` and `,);}`, outside `sizeof(`) turns the mode off.
+3. Programs: ffi 52 (8 tasks and a par loop calling glue threads, a foreign caller with garbage in
+   x28, a wrapped qsort comparator, an exit function making strings) and 53 (an unwrapped comparator
+   through dlopen'd qsort: built without the mode, right results); targeted 4750–4753 (find on fixed
+   text: starts, ends, missing needles, 1023/1024 bytes, multibyte text, a four-letter alphabet so
+   buckets pass 64 places, tasks and a par loop; count on slices of fixed text: empty slices at both
+   ends, inside and across 64-byte blocks, a two-byte needle, out-of-range slices). Found nothing in
+   the compiler; TSan found a race in test 53's own glue (a plain static loaded by several tasks; a
+   test mistake, now an atomic).
+4. 4751–4753 written after 3: nothing found.
+
+**Tests.** try.sh on 4750–4753: right output, sanitizers clean, no C warnings; release builds right.
+4200–4204 pass in plain release builds. ffi 52 and 53 under TSan (3 runs each): no reports.
+run_ffi (detect_leaks=0): 57 passed, the same 3 pre-existing macOS failures as the base (09_par,
+37_header_par, 46_par_braces_in_strings). run_quick (find, x28, str_, _in_, contains, memo, task,
+420, 4750): 251 passed. tests/run_mt.sh (ROUNDS=2, TSan without Archer: no par-in-task OMP tool on macOS): 115 passed, 1 failed (754_http_ssrf doesn't build from that directory with the base compiler either: `import http`). tests/run_targeted.sh on the committed tree: 1842 passed, 0 failed. build.sh reached its fixed point (319,789 lines
+of C); the seed compiles with `-fbracket-depth=255`. The full gate wasn't run (left to the
+coordinator); Linux/gcc wasn't measured.
+
+**Risks.**
+- `x28_glue_ok` is still a reading of the text, not a proof: glue that hides a function pointer
+  behind a macro, a cast through an integer, or a table built in another file it doesn't include could
+  get past it. The words that hand out callbacks are a list; a library API not on it (and not named
+  `*callback*`/`*_cb`) taking an unwrapped function is not caught.
+- `vu_atexit` has 8 slots; a 9th returns -1 (the glue must check it).
+- The find index keeps one table per call site for the program's life (about 4n + 4·2^bits bytes for
+  n bytes of text); the count table n/16 bytes.
+
+## Round 18A: SharedMap reads, the Int hash's keys made once (branch vu-r18a)
+
+Target: vtsc's SharedMap reads (`tcache` at ts/tyops.vu:19 and the other `SharedMap[Int, Int]`
+caches). Measured first (an instrumented vtsc, 3000-file gx run, --jobs 1): 1.50 M `get` and 67 k
+`add` with Int keys, 66 k `get` and 34 k `add` with Str keys, 2.95 slots probed per read (linear
+probing at up to 3/4 load: about what that load gives). A SharedMap read already takes no lock
+(one acquire load of the shard's array, then acquire loads of the hash words while probing), so
+there's no locking to remove, and a per-thread cache in front would cost about as much as the probe
+it saves. What a read did spend was the hash: `vu_hash_int` xored the per-run key with four 64-bit
+constants on every call, and on arm64 each constant is four instructions (`mov` + 3 `movk`), 16 of
+the hash's ~40.
+
+- **The keys are made once.** `vu_seed_init` computes the four words (`vu_hk[4]`: each key xored
+  with its constant) and `vu_hash_int` uses them. Every hash value is the same as before (same
+  keying, same hash-flooding resistance); it applies to every user of `vu_hash_int` (SharedMap Int
+  keys, and Int-key maps once they switch to it after long probes).
+- Tried and not kept: a one-multiply hash for SharedMap Int keys (`(k ^ key) * 2^64/phi`, folded):
+  -0.65% on vtsc, but keys that differ only in their top bits all land in one shard at one slot
+  whatever the random key is, and a lock-free table has no cheap way to switch hashes the way
+  Int-key maps do. Not safe.
+
+Measuring note: the bench harness runs vtsc without `VU_THREADS=1`, and its instruction counts
+then vary by up to ±4% (idle pool threads); with `VU_THREADS=1` they're stable to about 0.1%.
+The vtsc numbers below are with `VU_THREADS=1`.
+
+| workload | base (2749843b) | new | |
+|---|---|---|---|
+| vtsc (VU_THREADS=1, median of 5) | 5.1752G | 5.1443G | -0.60% |
+| vtsc (hand-patched C, seeds 2 and 3) | 5.3016G | 5.2851G | -0.31% |
+| vuc_check | 1.4654G | 1.4590G | -0.44% (noise range) |
+| vlint1 | 2.0694G | 2.0684G | -0.05% |
+| vgolint | 9.2285G | 9.2258G | -0.03% |
+| vjq | 0.8065G | 0.8066G | +0.00% |
+| binarytrees | 1.2806G | 1.2811G | +0.04% |
+| json | 2.3373G | 2.3268G | -0.45% (noise range) |
+
+(bench/run.py, 5 alternated runs unless noted.) Every output's md5 is the base's.
+
+### Attack rounds
+
+1. 4900_smap_hash_tasks: six tasks adding and reading one `SharedMap[Int, Int]` at once, with keys
+   differing only in their high bits (`j << 50`, `j << 54` wrapping), negatives, 0, -1 and both
+   extremes; every read must see the single value its key has (expected values from a Python
+   model). Passed, also under TSan (`CC=clang ./vu build --tsan`, `__tsan_init` linked; 787, 788,
+   789 and 4705 also clean under TSan). `run_quick.sh smap shared map memo task`: 237 passed.
+   Nothing found.
+
+## Round 18: the part cache no longer prunes a folder a build is using
+
+Two `vu build`s of different programs at the same time could break each other. A split build keeps the parts
+of the 16 programs built last, and each program's folder got its time stamp only when its build ended.
+A second build pruning the cache could therefore remove the folder of a build still compiling into it:
+the C compiler then failed with "unable to rename temporary ... No such file or directory". This happened
+to the benchmark harness, which builds 14 programs at once while another agent builds.
+
+Now a program's folder is stamped when its build starts as well as when it ends, and pruning never removes
+a folder stamped in the last 10 minutes. Checked by hand: in a cache with 20 old folders and 3 stamped a
+minute earlier, one split build removed only the 4 oldest, kept the 3 recent ones and its own, and the
+program ran correctly.
+
+## Round 18C: the struct-of-arrays pass's first build stops before the C (branch vu-r18c)
+
+A fast round, following 18B. When a program has a plain struct, `compile_source` builds it once to
+record every expression's type (`ety`) and each parallel map's pick (`pm_pick`), rewrites it with
+lists of that struct kept as a list per field, and builds the rewritten program again. The first
+build's C was put together and thrown away whenever the rewrite applied (vtsc).
+
+**The change.** `build` now stops where `vu check` stops (after every function, copy and check, before
+the C is put together) when the rewrite may follow (`g.c_later`), and the rest of it is `build_c`.
+`compile_source` calls `build_c` on the first build's state only when the rewrite comes back empty.
+Nothing between the two reads what `build_c` would have changed: the rewrite takes `ety` out of `g`,
+reads `fn_inst`, `inst_of`, `gcache` and `jtypes`, and leaves `items` as it was when it returns
+nothing.
+
+Release emit, instructions retired (`CC=true VU_THREADS=1 VU_MEMO=off vuc build --release P --emit-c`),
+the median of 3 alternated runs, against 66f58682 built by build.sh:
+
+| program | before | after | wall |
+|---|---|---|---|
+| ts/vtsc.vu | 15.29G | 15.09G (-1.3%) | 2.19 s -> 2.17 s |
+| ts/vlint.vu | 15.25G | 15.27G (noise: runs spread 0.5%) | 2.21 s -> 2.21 s |
+| golint/main.vu | 6.34G | 6.33G | 0.90 s -> 0.87 s |
+| compiler/vuc.vu | 4.41G | 4.41G | 0.83 s -> 0.88 s (noise) |
+
+Only vtsc's rewrite applies of the four, so only vtsc gains. The wall times were taken while another
+agent loaded the machine.
+
+**What was measured and not done.** The goal was a first build that computes the same `ety` and
+`pm_pick` without generating the full C. The first build is about 7.5G of vtsc's 15.3G. Measured
+with experiment switches on that build only (vtsc, each saving against the full first build):
+
+- not putting the C together (this change): 0.2G;
+- emit without indents and `#line` lines, as `vu check` does: another 0.24G;
+- no loop versioning or tiling in it (`vdepth`, `tile_mute` at 1000): about 1.1G;
+- the parallel map's other copies left out: under 0.1G;
+- the function copies left out (tried, `rs`, `vr`, `vl`, box variants): 0.35G.
+
+The rest, about 6G, is the checker itself: the generator is the checker, and its time is spread
+over the whole of `gen` with no hot spot in the profile. The copies can't be left out with the
+same results. A parallel map's pick is the last visit's (later copies overwrite it). That visit's
+answer depends on `par_on` (the chunk function's copy), `vdepth` (each_prefetch in `alone_why`),
+`tile_mute` and `spec` (`tile_would`). A skipped copy also skips the tried copies of the functions it
+calls. `soa_mono` also returns nothing if any call the first build resolved to a renamed instance,
+synthesized copies included, isn't in the items. Lean emit could be exact (the line scans skip
+`#line` already), but then a rewrite that comes back empty needs a second full build, as vlint,
+golint and vuc.vu would (their rewrites are empty). Nothing tells beforehand which programs those
+are, because the rewrite's first test is whether some expression has type `[P]`.
+
+The next lever in the same place is the rewrite itself: `soa_rewrite` (`soa_fn_marks` on the pool,
+`soa_choose`, `soa_expr_own`) is about 6.6% of vtsc's emit samples.
+
+### Verification
+
+- The final C is byte-identical to 66f58682's (built by build.sh), release and debug, with the same
+  output and exit code, for every program in tests/targeted, tests/memo and tests/modules (1,933
+  programs; 16 of them are split by the rewrite), tests/ffi, examples, tests/net, tests/memory and
+  tests/json (90), and for vtsc, vlint, golint/main.vu and compiler/vuc.vu. A `--lib` build of a
+  program with a plain struct gives the same C too. `check --checks` gives the same output for the
+  four big programs.
+- build.sh reached its fixed point. Bracket nesting in vuc_seed.c is 103, outside strings, comments
+  and preprocessor lines, as before.
+- `tests/run_quick.sh soa 4940 4941 1123_gather 3905_presize parmap`: 42 passed.
+- New tests: 4940 (a plain struct's lists left whole after the rewrite looked at them: JSON, a sort
+  by key, a generic function, consts, a closure; the C is put together after the empty rewrite) and
+  4941 (a split struct beside consts, JSON and a closure: the rewritten program's C, with its own
+  constants).
+- Attack round: `--lib` with exports and a plain struct, FFI glue programs (extern blocks, the
+  `chead` path) and the JSON programs all gave the same C. It found nothing.
+## Round 18B: what s_parmap costs in release emit (branch vu-r18b, measured, nothing changed)
+
+A fast round. The goal was cheaper release C emission, starting with `s_parmap` (Round 14D: about
+20% of emit, inclusive). It ended with measurements and no change to the compiler.
+
+The measurements are instructions retired for `CC=true VU_THREADS=1 VU_MEMO=off vuc build --release
+P --emit-c`, one run each, with the compiler at fb2dedc6. The profiles are `/usr/bin/sample` at 1 ms,
+read as inclusive and self counts per function.
+
+| program | default | VU_PARMAP=off | VU_NO_VERSIONING=1 | VU_SOA=off |
+|---|---|---|---|---|
+| ts/vtsc.vu | 15.78G | 12.49G (-21%) | 14.33G (-9%) | 8.58G (-46%) |
+| ts/vlint.vu | 15.86G | 12.35G (-22%) | 14.51G (-9%) | 14.97G (-6%) |
+| golint/main.vu | 6.55G | 4.89G (-25%) | 5.48G (-16%) | 6.23G (-5%) |
+| vuc_frozen.vu | 4.44G | 2.85G (-36%) | 4.06G (-9%) | 4.38G (-2%) |
+
+- **The time inside `s_parmap` is emission the output needs.** Each map or filter's loop body is
+  generated four times:
+  - the one-chunk path;
+  - chunk 0 and the rest, both in the cold function;
+  - the chunk function on the pool.
+  
+  The copies differ in more than names. They use different `VU_AT`, `VU_AT_TOP` and `VU_AT_PAR`
+  markers. Temporaries are numbered by emission order. The chunk function is generated with
+  `par_on`, and the cold function with `no_at` and `chunk_keys`. Each copy versions its own inner
+  loops.
+  
+  Inside `s_parmap`, most samples are `s_range`, then `versioned` and `loop_copy`. That is the
+  copies' own code. `copy_node` of the parallel form is about 0.6% of vtsc's emit, and
+  `cold_else`'s and the par loop's `has_word` scans are 0.5–1.5%. Neither is worth a change.
+- **Generating the body once and instantiating its text** would need temporaries renumbered, and
+  proof that nothing in the body depends on `par_on`, cold mode or the versioning state. The most it
+  could save is most of the VU_PARMAP=off difference (21–36%). That is not a fast-round change, and
+  it was not tried.
+- **`versioned`** copies differ by design (`plain_idx`, `spec`). Its analysis, mostly `rprove`, is
+  about 3.5% of emit. Inner loops are analyzed again in every outer copy, but the results hold C
+  temporary names (`ta`, `tb`, guards), so they can't be memoized by node.
+- **The bigger lever is vtsc's struct-of-arrays pass.** vtsc builds the whole program twice: once
+  to collect element types (`ety`), then again for the rewritten program. The first build's C is
+  thrown away. In the vtsc profile the first `build` call is 36% of the samples, and VU_SOA=off
+  takes 46% off its emit. vlint, golint and vuc build once.
+  
+  A first build without loop copies would keep `ety`, but `pm_pick` depends on `vdepth` and
+  `tile_would` (`pm_why`), so the first build's decisions would have to stay the same. If the
+  rewrite came back empty, the program would need a full build again. That is left for another round.
+
+The gate for rounds 17–18 found that 17B's `vu_atexit` table (`vu_atx_fn`, `vu_atx_n`) was static in the
+runtime header. A split build includes that header in every part, and so does a glue header, so each part
+would have kept its own table of 8 exit functions. Part 0 now defines the table and the other parts declare
+it `extern`, as `vu_oom` already was. run_split: 22 passed, 0 failed (it was 21/1); ffi: every failure is
+macOS ASan's "detect_leaks is not supported", as before.

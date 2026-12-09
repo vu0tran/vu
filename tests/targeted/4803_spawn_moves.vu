@@ -1,0 +1,29 @@
+# attack: Str locals and fields at their last use moved into spawned tasks (a spawn runs once: it moves, as before) and into destructuring lets, next to a field read again after the spawn
+# expect: output 516 s-5-long-enough-to-be-on-the-heap-for-sure!42 s-6-long-enough-to-be-on-the-heap-for-sure!42s-7-long-enough-to-be-on-the-heap-for-sure
+type R:
+  code: Str
+  ty: Str
+
+fn big(i: Int) -> Str:
+  return "s-{i}-long-enough-to-be-on-the-heap-for-sure"
+
+fn work(own c: Chan[Str], own s: Str, own t: Str):
+  c.send(s + t)
+
+fn two(s: Str) -> (Str, Int):
+  return (s + "!", s.len)
+
+fn main() throws:
+  let c: Chan[Str] = chan(16)
+  for j in 0..4:
+    let r = R(big(j), big(j + 10))
+    let s = big(j + 20)
+    spawn work(c, s, r.code)
+    spawn work(c, r.ty, "x")
+  var tot = 0
+  for j in 0..8: tot += c.recv()?.len
+  let s2 = big(5)
+  let (a, n) = two(s2)
+  let r3 = R(big(6), big(7))
+  let (b, m) = two(r3.code)
+  print("{tot} " + a + "{n} " + b + "{m}" + r3.ty)

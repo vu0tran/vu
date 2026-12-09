@@ -1,0 +1,85 @@
+# attack: a Str field moved out at its own last use, then the struct moved, returned, passed own, pushed, a generic struct passed whole, a variant built from another field, a field assigned after the move, and an assignment (not a let) taking the field
+# expect: output code1-long-enough-for-the-heapcode1-long-enough-for-the-heap;code2-long-enough-for-the-heapty2-long-enough-for-the-heap;code3-long-enough-for-the-heapcode3-long-enough-for-the-heapty3-long-enough-for-the-heap;gname-long-enough-for-the-heap-xgname-long-enough-for-the-heap-x5;gname5-long-enough-for-the-heap-x5;code6-long-enough-for-the-heapty6-long-enough-for-the-heap7;code7-long-enough-for-the-heapnew;code9-long-enough-for-the-heapcode9-long-enough-for-the-heap;code10-long-enough-for-the-heapty10-long-enough-for-the-heap10
+type R:
+  code: Str
+  ty: Str
+  n: Int
+
+type G[X]:
+  name: Str
+  v: X
+
+type K:
+  A(s: Str)
+  B(n: Int)
+
+fn mk(i: Int) -> R:
+  return R("code{i}-long-enough-for-the-heap", "ty{i}-long-enough-for-the-heap", i)
+
+fn take(own r: R) -> Str:
+  return r.code + r.ty
+
+fn gname[X](g: G[X]) -> Str:
+  return g.name
+
+fn t1() -> Str:
+  let r = mk(1)
+  let c = r.code + ""
+  let r2 = r
+  return c + r2.code
+
+fn t2() -> R:
+  let r = mk(2)
+  let c = r.code + ""
+  if c.len > 100:
+    return mk(0)
+  return r
+
+fn t3() -> Str:
+  let r = mk(3)
+  let c = r.code + ""
+  return c + take(r)
+
+fn t4() -> Str:
+  let g = G("gname-long-enough-for-the-heap-x", 5)
+  let c = g.name + ""
+  return c + gname(g) + "{g.v}"
+
+fn t5() -> Str:
+  let g = G("gname5-long-enough-for-the-heap-x", 5)
+  let c = g.name + ""
+  return c + "{g.v}"
+
+fn t6() -> Str:
+  let r = mk(6)
+  let c = r.code + ""
+  fn inner(x: Int) -> Int:
+    return x + 1
+  let k = A(r.ty)
+  match k:
+    A(s): return c + s + "{inner(r.n)}"
+    B(n): return "b"
+
+fn t7() -> Str:
+  var r = mk(7)
+  var c = r.code + ""
+  r.code = "new"
+  return c + r.code
+
+fn t8() -> Str:
+  var rs = [mk(8), mk(80)]
+  let r = mk(9)
+  let c = r.code + ""
+  rs.push(r)
+  return c + rs[2].code
+
+fn t9() -> Str:
+  let r = mk(10)
+  var c = ""
+  c = r.code + ""
+  let d = r.ty + ""
+  return c + d + "{r.n}"
+
+fn main():
+  let a = t2()
+  print(";".join([t1(), a.code + a.ty, t3(), t4(), t5(), t6(), t7(), t8(), t9()]))

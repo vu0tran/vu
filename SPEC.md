@@ -249,8 +249,8 @@ channels or `Shared` values), and its parts are literals, other constants, and s
   add(&lx, t)                     # t is moved; using it again is an error
   ```
 
-  A `Str` variable that is used again (later, or elsewhere in the same statement) is copied
-  instead of moved. The move happens after the other arguments are evaluated, so
+  A `Str` variable that is used again (later, elsewhere in the same statement, or in a `while`
+  condition, which runs again) is copied instead of moved. The move happens after the other arguments are evaluated, so
   `consume(items, items.len)` works; borrowing the same variable in another argument is an
   error. `own` is only special before a parameter name. `swap(&a, &b)` exchanges two owned
   values of the same type without copying either.
@@ -1286,6 +1286,15 @@ elsewhere it's an ordinary name.)
 C code is outside Vu's checks: the glue must not keep a borrowed `vu_str` or list pointer after the
 call, write past a list's count,
 free a borrowed handle, or return a handle that is still owned elsewhere.
+
+Glue that runs code later, outside a call from Vu, goes through the runtime's wrappers whenever that
+code can reach Vu's runtime (makes a string, frees one): `vu_thread_create(&t, attr, fn, arg)` in place
+of `pthread_create`, `vu_atexit(fn)` (up to 8; -1 after) in place of `atexit`, and
+`VU_CALLBACK(static, R, name, (params), (args)) { ... }` (or `VU_CALLBACK_VOID(static, name, (params),
+(args))`) to define a function a C library calls back, such as a qsort comparator. On macOS arm64 a
+program keeps each thread's runtime state in a register only when its glue uses no other way to start
+threads, register exit or signal functions, or hand out function pointers; other glue still works,
+without that mode.
 
 ## Libraries for C and Python
 
