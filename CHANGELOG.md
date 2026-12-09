@@ -14295,7 +14295,7 @@ With 18D's chains (`t3[n][n]` kept while `elif poke3(&t3, j)` grew `t3[1]`), ASa
 heap-use-after-free. The fix: `pf_if_w` follows an elif (an else block of one `if` with `elif_`)
 into its condition, so a pair an elif condition may change is off for the whole if statement (and
 the elif's block opens a fresh entry, `pf_live`). The base before 18D gave wrong output for the
-same programs (`m2`: 12 for 22; 4984: five values wrong); Str hash caches were already right.
+same programs (`m2`: 12 for 22; 4984: seven of fifteen values wrong); Str hash caches were already right.
 
 Instructions (bench/run.py, 3 runs, r18d against this branch, every output's md5 the same): vtsc
 -0.22%, vlint1 -0.09%, vgolint -0.03%, vjq +0.06% (noise). binarytrees, json and the compiler are
@@ -14328,7 +14328,7 @@ under ASan/UBSan (`--san`) and in release.
 4. 350 more programs (seeds 101-250): four differed, gen2_104, 159 and 224 (wrong values) and 155
    (heap-use-after-free in `vu_mfindv`). Reduced (a line-deleting reducer) to the elif above. Fixed;
    4984 covers it (the key, a nested map's index, the inner map grown and replaced, an `elif v = opt`
-   binding, an elif with `?`, a Str key; the base before 18D got five of fifteen values wrong).
+   binding, an elif with `?`, a Str key; the base before 18D got seven of fifteen values wrong).
 5. With elifs added to gen too: 445 programs (202 gen and 121 gen2 under ASan, 122 in release)
    with the fix, all the same as `VU_PF=0`; the 18D compiler fails gen_303 of them, so the generator
    reaches the bug. Nothing found.
