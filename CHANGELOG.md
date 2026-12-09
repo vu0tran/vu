@@ -15136,3 +15136,28 @@ only an end of the program (a panic or exit) can skip that wait. The same for an
 failure, and in parallel recursion for a probe that passes. A rerun on a worker has the worker's
 stack: a recursion that overflows it there but not on the main thread panics where the loop in order
 wouldn't (as 20G's reruns).
+
+## Round 22G: vgolint -j 1's system calls, tree growth and short blank runs (branch vu-r22g, measured, nothing changed)
+
+A fast round on the bench's vgolint workload (`run --no-cache --no-config --default=standard -j 1
+./...` in perf/xtools, md5 dbb0d775, about 9.05 G instructions). Time Profiler, 6 runs, 6,018 samples:
+flat as Round 19C found; the largest are `scan.next` 5.3%, `__open` 5.1% (from `vu_fs_read`), memmove
+5.0% (realloc and `vu_str_dup_g`), opendir's open 1.9%; Int-key map lookups about 3.3%, list growth
+(`vu_grow_L_Int`, mostly the parser's AST columns) 2.6% inclusive, `vu_mset_M3_IntBool` 2.7%.
+
+**System calls** (counted with a DYLD interpose library): 2,327 opens (one read each, 21 MB), 686 folder
+listings, 15 stats. Measured with C loops on the same paths: open+close 134 K instructions a file (an
+`openat` from the folder's descriptor is no cheaper: path lookup is about 15 K, a stat), a listing about
+190 K. So opens are about 0.31 G (3.4%) and listings about 0.13 G; every file is opened once except 31
+files whose build constraints are read twice, and 259 of the 686 listings repeat a folder (the walk
+lists `./x`, loading lists `x` again): about 0.05 G (0.55%) to save. Page reclaims (26,100, about
+0.19 G) are the peak footprint touched once, not churn. Nothing here reaches 1.5%.
+
+**Tried:**
+- The AST columns reserved up front for a parsed file (`parse_src`: src.len / 30 nodes, `parse_full`:
+  src.len / 6, from measured densities of 33.7 and 6.2 bytes a node): -0.06% (noise). Growth copies
+  are memmove, cheap in instructions.
+- The scan pass (c4d_scan.vu) entering its 16-byte blocks only when the first two positions hold
+  (87.5% of blank runs in x/tools' Go source are one byte long): vgolint +0.51% (9.0411 to 9.0865 G,
+  ranges apart), vlint1 +0.41%. The scalar pass that then takes the one byte, plus the block test
+  redone at the next position, costs as much as the block did. Dropped.
