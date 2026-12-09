@@ -13857,3 +13857,62 @@ All new tests pass try.sh (sanitizers clean, same output, no C warnings); tests 
 plain release builds; `run_quick.sh` on map/view/soft/swap/probe/memo/shared/smap/counter/unique/
 own/write patterns: 367 passed. build.sh reached its fixed point. The full gate wasn't run (one was
 running elsewhere); Linux/gcc wasn't measured.
+
+## Round 17C: attacking 16A, 16B, 16D and 17A (branch vu-r17c)
+
+An adversarial round against lent `m.get` values (16A), the parallel parse and resolution (16B),
+consumed-parameter copies and per-field last use (16D), and swap windows and map-update fusion (17A).
+Every program was compared against `VU_OC=0`, `VU_FLD_REST=0`, `VU_PF=0` and all three together, and
+run under ASan/UBSan (scratch harness; the new tests also under `try.sh`).
+
+### Bug found and fixed
+
+- **A Str local at its last use in a `while` condition was moved, and the condition runs again.**
+  16D's consumed-parameter copies made it visible: `while n < 3 and mk(s, "x").a.len > 10` passed
+  `vu check` but `vu build` refused it ("'s' is moved inside a loop"), since the call chose
+  `fn_mk__O1` and moved `s`. 16D's `s + ""` move did the same in `vu check` itself
+  (`while n < 3 and take(s + "") > 10`), and a struct literal (`T(s, "")`) or an explicit `own`
+  parameter there was refused before 16D too, though SPEC.md says a Str used again is copied.
+  `last_use` and `str_last_use_f` now need a statement that runs once (`Rest.br`), as 16D's field
+  moves already did; `spawn` statements count as running once, so Str moves into tasks are as
+  before. Tests 4800 (each form in a while condition, a comprehension, a `for` header) and 4803
+  (moves into spawned tasks, destructuring). SPEC.md says a `while` condition is a use again.
+
+### Attack rounds
+
+1. Views next to moves (split pieces, slices and `strip` of a field or local kept while it moves into
+   an own copy), consumed parameters with odd bodies (used twice, after keeping, in loops, closures,
+   if expressions, early returns, match, nested functions, recursion), lent gets (the map changed,
+   grown, cleared, moved, swapped, replaced, a nested map grown, the default a temporary or a local
+   changed later, closures, gets in `==` and as arguments with a `&` call of the same map to the
+   right), swap windows whose parked value is replaced through callees (`reset(&ps)`,
+   `reset_ast(&ps.t)`, a swap inside a callee, recursion, `truncate`, `sort`, element swaps),
+   `m[k] = m[k] OP x` with keys that print and overflow, and 540 generated multi-module programs
+   with lexer and parser errors in random files (`VU_THREADS=1`, default, `VU_PARSE=par`,
+   `VU_PARSE=check`, `VU_PARSE=par VU_THREADS=3`: identical) plus deep nesting at the 4,000 limit
+   and 120,000-line modules: **found the while-condition move** (fixed above). My own mistakes:
+   `[""] * 64` (only plain values repeat), a map `.clear()`, enum variants written `E.One`.
+2. Field moves on bindings that are views (match payloads of let, var and own values, `if x = opt`,
+   loop elements, map values), closures made before the move and called after, `x.f(...)` method
+   calls with moved receivers, parallel loops and spawns with field moves (TSan too), consumed
+   copies requested from 300 functions emitted on the pool (C identical for `VU_THREADS` 1, 3 and
+   default), early returns through `?` after moves, generics and structs in lists and maps, Shared
+   probe fusion with the handle replaced, swapped or written through `.unique` between, 600 more
+   multi-module fuzz programs with errors in main too and import trees, and 640 generated programs
+   mixing Str locals, struct fields, consumed copies, views, closures, loops, while conditions and
+   lent gets (ASan, and output equal to `VU_OC=0 VU_FLD_REST=0`): nothing found. 4801 and 4802 keep
+   the binding and lent-get cases.
+3. After the fix: vr_let views of a field next to a move of it, consumed copies across modules,
+   400 fuzz programs with resolution errors (missing names, `from` imports, duplicate functions and
+   imports, qualified types), the spawn and destructuring moves: one regression of my own fix found
+   (a Str moved into `spawn` became a copy, since spawn wasn't in `Rest.br`'s list; fixed in the
+   same round, 4803).
+4. Swap windows with the value placed by a constructor two calls deep, named arguments out of order,
+   put back from another field, called twice with different indexes (write paths checked with
+   `VU_WPDUMP`: precise where restored, whole where replaced), and 240 generated programs on the
+   final compiler: nothing found.
+
+Checks: build.sh reached its fixed point after each fix; `run_quick.sh` on move, while, str_, own,
+oc_, fld, loop, last, spawn, task, mt_ and 480 patterns (317 passed, the new tests included). The
+whole targeted suite and the full gate weren't run (left to the coordinator's gate); Linux/gcc wasn't
+checked.

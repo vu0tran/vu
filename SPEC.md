@@ -249,8 +249,8 @@ channels or `Shared` values), and its parts are literals, other constants, and s
   add(&lx, t)                     # t is moved; using it again is an error
   ```
 
-  A `Str` variable that is used again (later, or elsewhere in the same statement) is copied
-  instead of moved. The move happens after the other arguments are evaluated, so
+  A `Str` variable that is used again (later, elsewhere in the same statement, or in a `while`
+  condition, which runs again) is copied instead of moved. The move happens after the other arguments are evaluated, so
   `consume(items, items.len)` works; borrowing the same variable in another argument is an
   error. `own` is only special before a parameter name. `swap(&a, &b)` exchanges two owned
   values of the same type without copying either.
