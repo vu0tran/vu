@@ -505,6 +505,15 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   let pi = g.pre_cur
   g.pre_cur = -1
   g.tmpn = 0   # (temporaries are numbered within a function, so a change to one leaves the others' C as it was)
+  # (and the names it makes for C of its own: fname_seq)
+  let s_fcur = g.fcur
+  let s_fseq = g.fseq
+  # (a copy of a function, generated under its name, numbered after it: name__2; no name has a '__' and
+  # digits)
+  let ng = g.fgen.get(name, 0) + 1
+  g.fgen[name] = ng
+  g.fcur = name + ("" if ng == 1 else "__{ng}")
+  g.fseq = 0
   let params = copy_params(g.fns[name].params)
   let ret = g.fns[name].ret
   g.lines = []
@@ -670,6 +679,8 @@ fn gen_fn_node(var g: G, node: Node, name: Str):
   swap(&body, &g.lines)
   if g.ffi_ck > 0: g.ffi_marks += ffi_entry(&body)
   g.ffi_ck = s_ffi
+  g.fcur = s_fcur
+  g.fseq = s_fseq
   if small_leaf(body):
     for bi in 0..body.len:
       let at = body[bi].find("VU_ENTER(")
@@ -6151,12 +6162,15 @@ fn shq(s: Str) -> Str:
 # first #line names, in order, and cut into parts of about 6,000 lines of C (on bench/rebuild,
 # 3,000 made the first build 18% slower and a rebuild 13% faster). A change to one function then
 # changes only its part's C.
-fn split_parts(csrc: Str, size: Int) -> [[Str]]:
+fn split_parts(csrc: Str, size: Int, hot: {Str: Int}) -> [[Str]]:
   # (each function's text, as the part's C has it: followed by a newline)
   # (the whole C split, its pieces read in place, and the first, the C before the functions, skipped)
+  # (the functions in hot, edited lately (sp_hot), in a part of their own, the last)
   var gidx: {Str: Int} = {}
   var groups: [[Str]] = []
   var glines: [[Int]] = []
+  var hotp: [Str] = []
+  var counted: {Str: Bool} = {}
   var first = true
   for f in csrc.split("\n/* vu-part */\n"):
     if first:
@@ -6177,6 +6191,13 @@ fn split_parts(csrc: Str, size: Int) -> [[Str]]:
       glines.push([])
     glines[k].push(f.count("\n"))
     groups[k].push(f + "\n")
+  # A part ends where its functions' lines reach the size. A function edited lately (in hot) goes in
+  # the last part, and counts here with the lines it had before it was edited (0 if it's new), so that
+  # every cut stays where the build before put it, and the parts after it as they were, with their
+  # kept objects. (Cuts decided by the functions themselves, a hash of each one's name, moved
+  # only the cuts next to an edit too, but grouped the functions otherwise, and vgolint, built cold,
+  # ran 1.2% more instructions: kept as they were, a build with nothing edited lately is the same as
+  # before.)
   var parts: [[Str]] = []
   for k in 0..groups.len:
     var cur: [Str] = []
@@ -6184,15 +6205,131 @@ fn split_parts(csrc: Str, size: Int) -> [[Str]]:
     for j in 0..groups[k].len:
       var f = ""
       swap(&f, &groups[k][j])
-      cur.push(f)
-      n += glines[k][j]
+      var fl = glines[k][j]
+      if hot.len > 0 and sp_movable(f):
+        let nm = sp_name(f)
+        if nm in hot:
+          fl = 0 if nm in counted else hot[nm]   # (once, for a name with several pieces)
+          counted[nm] = true
+          hotp.push(f)
+        else: cur.push(f)
+      else: cur.push(f)
+      n += fl
       if n >= size:
-        var done: [Str] = []
-        swap(&done, &cur)
-        parts.push(done)
+        if cur.len > 0:
+          var done: [Str] = []
+          swap(&done, &cur)
+          parts.push(done)
         n = 0
     if cur.len > 0: parts.push(cur)
+  if hotp.len > 0: parts.push(hotp)
   return parts
+
+# Whether a function's C may go in the part of the functions edited lately: not a tried copy (the
+# header's) or an extern function's (part 0's).
+fn sp_movable(f: Str) -> Bool:
+  return not f.startswith("VU_FNI ") and f.find("/* vu-extern */", 0) < 0
+
+# The functions edited lately, in a part of their own (split_parts' last), so that editing one function
+# again and again compiles that part alone, a few hundred lines, not the 3,000 (12,000 optimized) of the
+# part it was in. A function is edited when its C (without its line numbers) isn't what the last build
+# of this program had: each build keeps every function's sum in the parts' folder (hot), with the
+# options' and the compiler's sum. One edited the first time leaves its part, which is compiled again
+# without it, as it would be with it; it stays in the part of its own while it's edited, and while the
+# part holds at most a quarter of a part's lines and SP_HOT_FNS functions (past that it holds only
+# those edited this time). A new compiler, other options, or more than SP_HOT_FNS functions changed at
+# once (as a checkout makes) send them all back to their parts: a build after that is laid out as a
+# first build is.
+# (VU_SPLIT_HOT=off: none)
+const SP_HOT_FNS = 8
+
+type SpSum:
+  name: Str
+  sum: Str
+  lines: Int
+
+# Each function's name, sum and lines (name "" for one that can't move: sp_movable), on the pool.
+fn sp_sums(csrc: Str) -> [SpSum]:
+  let fs = csrc.split("\n/* vu-part */\n")
+  var out: [SpSum] = []
+  for i in 0..fs.len: out.push(SpSum("", "", 0))
+  par for i in 1..fs.len:
+    out[i] = sp_sum(fs[i])
+  return out
+
+fn sp_sum(f: Str) -> SpSum:
+  if f.strip() == "" or not sp_movable(f): return SpSum("", "", 0)
+  # (without the #line directives and the numbers in VU_L(...), which an edit above it shifts)
+  let t = sp_nolines(f)
+  var norm = ""
+  var at = 0
+  var i = t.find("VU_L(", 0)
+  while i >= 0:
+    var j = i + 5
+    while j < t.len and is_digit(t[j]): j += 1
+    norm += t[at..i + 5]
+    at = j
+    i = t.find("VU_L(", j)
+  norm += t[at..t.len]
+  return SpSum(sp_name(f), sha256(norm).hex()[0..20], f.count("\n"))
+
+fn sp_hot(fs: Fs, slot: Str, id: Str, sums: [SpSum], size: Int) -> {Str: Int}:
+  var hot: {Str: Int} = {}
+  let st = fs.read(slot + "/hot") else return hot
+  let ls = st.split("\n")
+  if ls.len < 1 or ls[0] != id: return hot
+  # (each line: name, sum, lines, and for one in the last part a * before the name and the lines it
+  # counts as in split_parts)
+  var prev: {Str: Str} = {}
+  var plines: {Str: Int} = {}
+  var was: {Str: Int} = {}
+  for i in 1..ls.len:
+    let w = ls[i].split(" ")
+    if w.len < 3: continue
+    var nm = w[0] + ""
+    if nm.startswith("*") and w.len == 4:
+      nm = nm[1..nm.len]
+      was[nm] = int(w[3]) else 0
+    prev[nm] = w[1] + ""
+    plines[nm] = int(w[2]) else 0
+  var changed: {Str: Bool} = {}
+  var lines: {Str: Int} = {}
+  for s in sums:
+    if s.name == "": continue
+    lines[s.name] = lines.get(s.name, 0) + s.lines
+    if prev.get(s.name, "") != s.sum: changed[s.name] = true
+  if changed.len > SP_HOT_FNS: return hot
+  var n = 0
+  for nm, _ in changed:
+    hot[nm] = was[nm] if nm in was else plines.get(nm, 0)
+    n += lines[nm]
+  var m = n
+  var all = changed.len
+  for nm, _ in was:
+    if nm in lines and not (nm in changed):
+      m += lines[nm]
+      all += 1
+  if n > size / 4: return {}
+  if m <= size / 4 and all <= SP_HOT_FNS:
+    for nm, c in was:
+      if nm in lines and not (nm in changed): hot[nm] = c
+  return hot
+
+# (sp_hot's record of this build, kept in the parts' folder: the options' and compiler's sum, then each
+# function's name, sum and lines (as split_parts counts them), the name marked * and followed by the
+# lines it counts as when it's in the last part)
+fn sp_hot_record(id: Str, sums: [SpSum], hot: {Str: Int}) -> Str:
+  var out = id + "\n"
+  var lines: {Str: Int} = {}
+  for s in sums:
+    if s.name != "": lines[s.name] = lines.get(s.name, 0) + s.lines
+  var seen: {Str: Bool} = {}
+  for s in sums:
+    if s.name == "" or s.name in seen: continue
+    seen[s.name] = true
+    if s.name in hot: out += "*" + s.name + " " + s.sum + " {lines[s.name]} {hot[s.name]}\n"
+    else: out += s.name + " " + s.sum + " {lines[s.name]}\n"
+  return out
 
 # A split build's parts, arranged so that the C compiler inlines across them about as it does in one
 # file (vgolint split: 4.3% more instructions than one file without this, 0.5% fewer with it):
@@ -6302,10 +6439,11 @@ fn sp_code_lines(f: Str) -> Int:
     if not t.startswith("#line ") and not t.startswith("VU_AT("): n += 1
   return n
 
-fn split_link(head: Str, glue: Str, own parts: [[Str]], copy_lines: Int, ai_lines: Int) -> [Str]:
+fn split_link(head: Str, glue: Str, own parts: [[Str]], own fnis: [Str], copy_lines: Int, ai_lines: Int, rel: Bool) -> [Str]:
   var texts: [Str] = []
   var pid: [Int] = []
   var idx: {Str: Int} = {}
+  var nms: [Str] = []
   for p in 0..parts.len:
     for j in 0..parts[p].len:
       var f = ""
@@ -6313,8 +6451,54 @@ fn split_link(head: Str, glue: Str, own parts: [[Str]], copy_lines: Int, ai_line
       let nm = sp_name(f)
       texts.push(f)
       pid.push(p)
+      nms.push(nm + "")
       if nm != "" and not (nm in idx): idx[nm] = texts.len - 1
+  # The tried copies (VU_FNI, static inline, called from the loops tried with their checks deferred) in
+  # no part of their own: each part that calls one (or a copy in it does) has it, as it has the copies
+  # of small functions, but under its own name. In the header, where they were, an edit to one of
+  # them, or above one, changed the header, and every part was compiled again (vlint has 250).
+  var fni = [false] * texts.len
+  for j in 0..fnis.len:
+    var f = ""
+    swap(&f, &fnis[j])
+    let nm = sp_name(f)
+    texts.push(f)
+    pid.push(parts.len)
+    nms.push(nm + "")
+    fni.push(true)
+    if nm != "" and not (nm in idx): idx[nm] = texts.len - 1
   let nc = texts.len
+  # (rel: each function's lines relative to a base of its own, kept in the table of bases, the last
+  # text returned: sp_lines; on the par pool's threads)
+  var bases = [-1] * nc
+  var keys = [0] * nc
+  if rel:
+    # (each function's key is a hash of its name, so that it stays as it was when others come and go;
+    # two names with the same hash: the one later in name order hashes again, with another seed, until
+    # its key is free)
+    var named = [false] * nc
+    var order: [Int] = []
+    for c in 0..nc:
+      named[c] = nms[c] != "" and idx.get(nms[c], -1) == c
+      if named[c]: order.push(c)
+    order.sort(key: fn(c) => nms[c])
+    var taken: {Int: Bool} = {}
+    for c in order:
+      var seed = 0
+      var k = sp_lkey(nms[c], 0)
+      while k in taken:
+        seed += 1
+        k = sp_lkey(nms[c], seed)
+      taken[k] = true
+      keys[c] = k
+    var relt: [SpLines] = []
+    for c in 0..nc: relt.push(SpLines("", -1))
+    par for c in 0..nc:
+      if named[c]: relt[c] = sp_lines(texts[c], keys[c])
+    for c in 0..nc:
+      if relt[c].base >= 0:
+        swap(&texts[c], &relt[c].text)
+        bases[c] = relt[c].base
   # the header's declarations of them (one line each), and what else in it (or the glue) names them
   var proto: [Str] = []
   for c in 0..nc: proto.push("")
@@ -6323,7 +6507,7 @@ fn split_link(head: Str, glue: Str, own parts: [[Str]], copy_lines: Int, ai_line
   var isproto = [false] * hl.len
   for li in 0..hl.len:
     let ln = hl[li]
-    if ln.startswith("VU_FN ") and ln.endswith(");"):
+    if (ln.startswith("VU_FN ") or ln.startswith("VU_FNI ")) and ln.endswith(");"):
       let nm = sp_name(ln)
       # (only names sp_next stops at are followed: other declarations stay)
       if nm in idx and (nm.startswith("fn") or nm.startswith("vu_lam")):
@@ -6400,12 +6584,126 @@ fn split_link(head: Str, glue: Str, own parts: [[Str]], copy_lines: Int, ai_line
   var texts_out: [Str] = []
   for p in 0..parts.len: texts_out.push("")
   par for p in 0..parts.len:
-    texts_out[p] = sp_part(starts[p], ends[p], texts, refs, calls, proto, href, shared, small, tiny)
+    texts_out[p] = sp_part(starts[p], ends[p], texts, nms, refs, calls, proto, href, shared, small, tiny, fni)
   for p in 0..parts.len:
     var t = ""
     swap(&t, &texts_out[p])
     out.push(t)
+  if rel:
+    # (in the order of the names: a function moved to another part leaves the table as it was)
+    # (in the order of the keys, which vu_lb_find searches: a function moved to another part leaves the
+    # table as it was)
+    var ks: [Int] = []
+    var kb: {Int: Int} = {}
+    for c in 0..nc:
+      if bases[c] >= 0:
+        ks.push(keys[c])
+        kb[keys[c]] = bases[c]
+    ks.sort()
+    var tab = "/* the functions' line bases (sp_lines): key, base */\nstatic const int vu_lb_t[] = {{"
+    for k in ks: tab += "{k}, {kb[k]},\n"
+    tab += "0, 0}};\n"
+    tab += "__attribute__((visibility(\"hidden\"))) int vu_lb_find(int l) {{ int x = -(l + 1), k = x >> 12, a = 0, b = {ks.len}; while (a < b) {{ int m = (a + b) / 2; if (vu_lb_t[2 * m] < k) a = m + 1; else b = m; }} return a < {ks.len} && vu_lb_t[2 * a] == k ? vu_lb_t[2 * a + 1] + (x & 4095) : 0; }}\n"
+    out.push(tab)
   return out
+
+# A function's text t with each line number it passes to the runtime, VU_L(n) (lnc), written as a number
+# that says which function (key: sp_lkey of its name) and how far into it, -(1 + key * 4096 + offset), the
+# runtime finding the function's first line in the table of bases (split_link's last text, a part of its
+# own) when it reports one (vu_loc). An edit that shifts the lines of a function leaves its C as it was,
+# and only the table changes. Still a constant in the C, as the line was: a base read from memory (tried
+# first) kept a register for it around loops and cost vgolint 1.4% more instructions. Only lines from
+# its first #line on (a line from above it, a field's default or a default argument, stays as it is),
+# and offsets under 4096. VU_L in C's strings, characters and comments is left alone. base -1 (and
+# no text) when nothing changed.
+type SpLines:
+  text: Str
+  base: Int
+
+fn sp_lines(t: Str, key: Int) -> SpLines:
+  if t.find("VU_L(", 0) < 0: return SpLines("", -1)
+  let nl = t.find("\n", 0)
+  if nl < 1: return SpLines("", -1)
+  var out = ""
+  # The lines of the function itself move with it: a line from above it (a field's default value, a
+  # default argument) stays a number, or an edit between that place and the function would change it.
+  # (Either is right: this only decides what an edit leaves alone. A par loop's body has #line only for
+  # the loop's first line, so every line past its first #line counts. A #line further in may be lower:
+  # a field's default value written where the struct is.)
+  var lo = -1
+  let k = t.find("#line ", 0)
+  if k < 0: return SpLines("", -1)
+  var d = k + 6
+  while d < t.len and is_digit(t[d]):
+    lo = (0 if lo < 0 else lo * 10) + int(t[d]) - 48
+    d += 1
+  if lo < 0: return SpLines("", -1)
+  var at = 0
+  var base = -1
+  var i = nl + 1
+  let n = t.len
+  while i < n:
+    while i < n and sp_dull(t[i]): i += 1
+    if i >= n: break
+    let b = t[i]
+    if b == '"' or b == '\'':
+      i += 1
+      while i < n and t[i] != b:
+        if t[i] == '\\': i += 1
+        i += 1
+      i += 1
+    elif b == '/' and i + 1 < n and t[i + 1] == '*':
+      let e = t.find("*/", i + 2)
+      if e < 0: break
+      i = e + 2
+    elif b == '/' and i + 1 < n and t[i + 1] == '/':
+      let e = t.find("\n", i)
+      if e < 0: break
+      i = e
+    elif b == 'V' and i + 5 < n and t[i + 1] == 'U' and t[i + 2] == '_' and t[i + 3] == 'L' and t[i + 4] == '(':
+      var j = i + 5
+      var v = 0
+      while j < n and is_digit(t[j]):
+        v = v * 10 + int(t[j]) - 48
+        j += 1
+      let ln = v & 16777215
+      if base < 0 and ln >= lo and ln - lo < 4096: base = (v >> 24 << 24) + lo
+      if j > i + 5 and j < n and t[j] == ')' and base >= 0 and v >= base and v - base < 4096:
+        out += t[at..i] + "({-(1 + key * 4096 + v - base)})"
+        at = j + 1
+        i = at
+      else: i = j
+    elif is_name_start(b) or is_digit(b):
+      while i < n and is_name_char(t[i]): i += 1
+    else: i += 1
+  if base < 0: return SpLines("", -1)
+  return SpLines(out + t[at..n], base)
+
+# sp_lines's key for the function named nm: 19 bits of the FNV-1a hash of its name (from a basis moved by seed) (a line passed to the
+# runtime as -(1 + key * 4096 + offset) fits in a C int).
+fn sp_lkey(nm: Str, seed: Int) -> Int:
+  var h = (2166136261 + seed * 40503) & 4294967295
+  for i in 0..nm.len: h = ((h ^ int(nm[i])) * 16777619) & 4294967295
+  return (h ^ (h >> 19)) & 524287
+
+# A part's C without its #line directives, for a build without debugging information, where they
+# change nothing in the object but the C, and with it the part's key: an edit that shifts the lines
+# below it would compile again every part those lines are in.
+fn sp_nolines(t: Str) -> Str:
+  var i = t.find("#line ", 0)
+  if i < 0: return t + ""
+  var out = ""
+  var at = 0
+  while i >= 0:
+    var ls = i
+    while ls > 0 and t[ls - 1] == ' ': ls -= 1
+    let e = t.find("\n", i)
+    if (ls == 0 or t[ls - 1] == '\n') and e >= 0:
+      out += t[at..ls]
+      at = e + 1
+      i = t.find("#line ", at)
+    else: i = t.find("#line ", i + 6)
+  return out + t[at..t.len]
 
 # What split_link needs of one function's text t, found from t alone (so each function is scanned on
 # its own, on any thread): the program's functions it names (indexes into idx, each once, in the order
@@ -6441,7 +6739,7 @@ fn sp_scan(t: Str, idx: {Str: Int}, decl: Bool, copy_lines: Int, ai_lines: Int) 
 
 # The C of the part holding functions c0..c1 (split_link): what it names, with the small functions of
 # other parts it calls (and what those call) copied in.
-fn sp_part(c0: Int, c1: Int, texts: [Str], refs: [[Int]], calls: [[Int]], proto: [Str], href: [Bool], shared: [Bool], small: [Bool], tiny: [Bool]) -> Str:
+fn sp_part(c0: Int, c1: Int, texts: [Str], nms: [Str], refs: [[Int]], calls: [[Int]], proto: [Str], href: [Bool], shared: [Bool], small: [Bool], tiny: [Bool], fni: [Bool]) -> Str:
   let nc = texts.len
   var seen = [false] * nc
   var ren = [false] * nc
@@ -6453,6 +6751,7 @@ fn sp_part(c0: Int, c1: Int, texts: [Str], refs: [[Int]], calls: [[Int]], proto:
     used.push(c)
     todo.push(c)
   var need: [Int] = []
+  var fneed: [Int] = []
   var t = 0
   while t < todo.len:
     let c = todo[t]
@@ -6464,8 +6763,14 @@ fn sp_part(c0: Int, c1: Int, texts: [Str], refs: [[Int]], calls: [[Int]], proto:
         if small[r]:
           need.push(r)
           todo.push(r)
-  used.sort()
-  need.sort()
+        elif fni[r]:
+          fneed.push(r)
+          todo.push(r)
+  # (in the order of their names, not of where they are: a function moved to another part, as one
+  # edited lately is (sp_hot), leaves the declarations and copies of the parts that name it as they were)
+  used.sort(key: fn(r) => nms[r])
+  need.sort(key: fn(r) => nms[r])
+  fneed.sort(key: fn(r) => nms[r])
   var pre = ""
   for r in used:
     if proto[r] == "" or href[r]: continue
@@ -6480,6 +6785,8 @@ fn sp_part(c0: Int, c1: Int, texts: [Str], refs: [[Int]], calls: [[Int]], proto:
     pre += "static inline " + pr[0..at] + "vu_cp_" + pr[at..pr.len] + "\n"
     if tiny[r]: body += "\n/* vu-part */\nstatic inline __attribute__((always_inline)) " + sp_renamed(texts[r], 6, calls[r], ren) + "\n"
     else: body += "\n/* vu-part */\nstatic inline " + sp_renamed(texts[r], 6, calls[r], ren) + "\n"
+  # (the tried copies as they are: declared in the header, static inline)
+  for r in fneed: body += "\n/* vu-part */\n" + texts[r] + "\n"
   for c in c0..c1:
     if shared[c]: body += "\n/* vu-part */\n" + sp_renamed(texts[c], 0, calls[c], ren) + "\n"
     else: body += "\n/* vu-part */\nstatic " + sp_renamed(texts[c], 6, calls[c], ren) + "\n"
@@ -6775,15 +7082,39 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   # (VU_SPLIT_LINES: the parts' size, for tests that want several parts of a small program)
   let sl = int(os.env("VU_SPLIT_LINES")) else 0
   if sl > 0: size = sl
+  var home = os.env("XDG_CACHE_HOME")
+  if home == "" and os.env("HOME") != "": home = os.env("HOME") + "/.cache"
+  var abs = path + ""
+  if not abs.startswith("/"): abs = (os.output(["pwd"]) else "").strip() + "/" + path
+  let fkey = join(cflags, "\n") + "\n" + cpu_key(fs, os, cflags)
+  var slot = work + "/objects"
+  if home != "": slot = home + "/vu/parts/" + sha256(abs + "\n" + fkey).hex()[0..32]
+  # (the functions edited lately in a part of their own: sp_hot)
+  var hot: {Str: Int} = {}
+  var sums: [SpSum] = []
+  var hot_id = ""
+  if home != "" and os.env("VU_SPLIT_HOT") != "off":
+    var exe = args()[0] + ""
+    if exe.len == 0 or exe[0] != '/': exe = os.env("PWD") + "/" + exe
+    let me = fs.read(exe) else ""
+    hot_id = sha256(fkey + "\n" + sha256(me).hex()).hex()[0..32]
+    sums = sp_sums(csrc)
+    hot = sp_hot(fs, slot, hot_id, sums, size)
   # (an extern function's body calls the glue, which part 0 alone includes: it goes in part 0)
   var lists: [[Str]] = [[]]
-  var cut = split_parts(csrc, size)
+  var cut = split_parts(csrc, size, hot)
+  # (the tried copies, VU_FNI, static inline: in each part that calls them (split_link), or in the header
+  # for every part when the parts aren't linked)
+  let linking = os.env("VU_SPLIT_LINK") != "off"
+  var fnis: [Str] = []
   for ck in 0..cut.len:
     var rest: [Str] = []
     for j in 0..cut[ck].len:
       var f = ""
       swap(&f, &cut[ck][j])
-      if f.startswith("VU_FNI "): head += f + "\n"
+      if f.startswith("VU_FNI "):
+        if linking: fnis.push(f)
+        else: head += f + "\n"
       elif f.find("/* vu-extern */", 0) >= 0: lists[0].push(f)
       else: rest.push(f)
     if rest.len > 0: lists.push(rest)
@@ -6791,6 +7122,7 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   let glue = glue_text(fs, head)
   # (the parts arranged for inlining across them: split_link; VU_SPLIT_LINK=off for comparisons)
   var part0 = ""
+  var tab = ""   # (the functions' line bases, sp_lines: a part of its own, the last)
   if os.env("VU_SPLIT_LINK") == "off":
     for f in lists[0]: part0 += "\n/* vu-part */\n" + f
     for k1 in 1..lists.len:
@@ -6805,18 +7137,17 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
     # (VU_SPLIT_AI_LINES: the always-inlined copies' size limit, for measuring; 0 for none)
     var al = SPLIT_AI_LINES
     if os.env("VU_SPLIT_AI_LINES") != "": al = int(os.env("VU_SPLIT_AI_LINES")) else al
-    let linked = split_link(head, glue, lists, cl, al)
+    # (VU_SPLIT_REL=off: the line numbers as they are, each function's C changed by any edit above it)
+    let rel = os.env("VU_SPLIT_REL") != "off"
+    let linked = split_link(head, glue, lists, fnis, cl, al, rel)
     head = linked[0] + ""
     part0 = linked[1] + ""
-    for k1 in 2..linked.len: parts.push(linked[k1] + "")
+    var nl = linked.len
+    if rel:
+      nl -= 1
+      tab = linked[nl] + ""
+    for k1 in 2..nl: parts.push(linked[k1] + "")
   let ncpu = int((os.output(["getconf", "_NPROCESSORS_ONLN"]) else "1").strip()) else 1
-  var home = os.env("XDG_CACHE_HOME")
-  if home == "" and os.env("HOME") != "": home = os.env("HOME") + "/.cache"
-  var abs = path + ""
-  if not abs.startswith("/"): abs = (os.output(["pwd"]) else "").strip() + "/" + path
-  let fkey = join(cflags, "\n") + "\n" + cpu_key(fs, os, cflags)
-  var slot = work + "/objects"
-  if home != "": slot = home + "/vu/parts/" + sha256(abs + "\n" + fkey).hex()[0..32]
   let fresh = not fs.exists(slot)
   fs.mkdir(slot) else 0
   let pdir = work + "/parts"
@@ -6858,12 +7189,25 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   # (each part hashed, and written with its job when it isn't kept, on the par pool's threads: sp_job)
   var made: [SpJob] = []
   for i in 0..parts.len + 1: made.push(SpJob("", 0))
-  par for i in 0..parts.len + 1:
-    var src = "#define VU_PART0 1\n#include \"head.h\"\n" + part0
-    if i > 0 and pch != "": src = "/* after the precompiled header */\n" + parts[i - 1]
-    elif i > 0: src = "#define VU_PART 1\n#include \"head.h\"\n" + parts[i - 1]
-    made[i] = sp_job(fs, i, src, hkey, glue, slot, pdir, tag, cmd0, pch)
-  for i in 0..parts.len + 1:
+  # (without debugging information, -g, the #line directives change nothing in an object: sp_nolines)
+  var dbg = false
+  for a in cflags:
+    if a.startswith("-g"): dbg = true
+  # (the table of line bases, which needs nothing from the header, compiled alone)
+  let itab = parts.len + 1
+  if tab != "":
+    parts.push(tab)
+    made.push(SpJob("", 0))
+  par for i in 0..made.len:
+    if i == itab:
+      made[i] = sp_job(fs, i, "/* the functions' line bases */\n" + parts[i - 1], hkey, glue, slot, pdir, tag, cmd0, "")
+    else:
+      var src = "#define VU_PART0 1\n#include \"head.h\"\n" + part0
+      if i > 0 and pch != "": src = "/* after the precompiled header */\n" + parts[i - 1]
+      elif i > 0: src = "#define VU_PART 1\n#include \"head.h\"\n" + parts[i - 1]
+      if not dbg: src = sp_nolines(src)
+      made[i] = sp_job(fs, i, src, hkey, glue, slot, pdir, tag, cmd0, pch)
+  for i in 0..made.len:
     if made[i].err != "":
       # (the whole C isn't written first in a split build: a temporary folder that's full shows here)
       eprint("vu: " + made[i].err)
@@ -6871,7 +7215,7 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
       fs.remove(work) else 0
       exit(3)
   var job0 = false
-  for i in 0..parts.len + 1:
+  for i in 0..made.len:
     objs.push(made[i].obj + "")
     if made[i].lines < 0: continue
     if i == 0:
@@ -6920,11 +7264,12 @@ fn split_build(fs: Fs, os: Os, csrc: Str, path: Str, argl: [Str], cfile: Str, ou
   let have = fs.list(slot) else []
   if have.len > 2 * objs.len + 8:
     for n in have:
-      var used = n == "info" or (pch != "" and (pch.endswith("/" + n) or (pch[0..pch.len - 4] + ".h").endswith("/" + n)))
+      var used = n == "info" or n == "hot" or (pch != "" and (pch.endswith("/" + n) or (pch[0..pch.len - 4] + ".h").endswith("/" + n)))
       for o in objs:
         if o.endswith("/" + n): used = true
       if not used: fs.remove(slot + "/" + n) else 0
   fs.write(slot + "/info", abs + "\n{os.time()}") else 0
+  if hot_id != "" and rc == 0: fs.write(slot + "/hot", sp_hot_record(hot_id, sums, hot)) else 0
   if fresh: prune_parts(fs, home + "/vu/parts")
   return rc
 

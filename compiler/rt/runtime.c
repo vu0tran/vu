@@ -2,6 +2,9 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+/* A line number the program's C passes to the runtime: the number itself. (A split build writes a
+   function's lines as a base kept apart plus an offset: see sp_lines in c5_build.vu.) */
+#define VU_L(n) n
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -583,8 +586,17 @@ VU_ONCE void vu_pjson(const char *s, size_t n) {
     vu_pput("\"", 1);
 }
 #endif
-static const char *vu_file_of(int loc) { return vu_files ? vu_files[loc >> 24] : "?"; }
-static void vu_ploc(int loc) { vu_pstr(vu_file_of(loc)); vu_pput(":", 1); vu_pint(loc & 0xFFFFFF); }
+/* A line a split build passed as a function's key and an offset (negative: sp_lines in c5_build.vu), as
+   the line: the build's table of bases has a vu_lb_find; without one (a build as one C file, which
+   passes no such line) this weak one. Hidden, both: an exported weak function makes dyld look for
+   others of its name in every library at each start (1.7 million instructions on macOS). */
+__attribute__((visibility("hidden"))) int vu_lb_find(int loc);
+#ifndef VU_PART
+__attribute__((weak, visibility("hidden"), cold, noinline)) int vu_lb_find(int loc) { (void)loc; return 0; }
+#endif
+static int vu_loc(int loc) { return loc < 0 ? vu_lb_find(loc) : loc; }
+static const char *vu_file_of(int loc) { loc = vu_loc(loc); return vu_files ? vu_files[loc >> 24] : "?"; }
+static void vu_ploc(int loc) { loc = vu_loc(loc); vu_pstr(vu_file_of(loc)); vu_pput(":", 1); vu_pint(loc & 0xFFFFFF); }
 /* One report at a time. A thread that panics while another is reporting waits for the process to
    exit; the thread already reporting (re-entered by a signal) carries on. */
 VU_G uintptr_t vu_reporter;
@@ -602,7 +614,9 @@ VU_ONCE void vu_report_lock(void) {
 /* Calls with the same function and line in a row (deep recursion) are reported once, with a count. */
 static vu_frame *vu_run_end(vu_frame *g, int loc, long long *times) {
     *times = 1;
-    while (g->prev && g->prev->name == g->name && g->prev->loc == loc) { g = g->prev; (*times)++; }
+    /* (by the names' text and the lines as numbers: a split build may give one function's two C
+       versions (fn_, fnb_) different keys for the same line (vu_loc), in different parts) */
+    while (g->prev && (g->prev->name == g->name || strcmp(g->prev->name, g->name) == 0) && vu_loc(g->prev->loc) == vu_loc(loc)) { g = g->prev; (*times)++; }
     return g;
 }
 /* panic: <msg>, then "at file:line in fn" and one "called from" line per caller. */
@@ -629,7 +643,7 @@ VU_ONCE void vu_report(const char *msg, size_t n, int loc) {
     long long more = 0, times;
     if (vu_json) {
         vu_pstr("{\"type\": \"panic\", \"message\": "); vu_pjson(msg, n);
-        if (loc) { vu_pstr(", \"file\": "); vu_pjson(vu_file_of(loc), strlen(vu_file_of(loc))); vu_pstr(", \"line\": "); vu_pint(loc & 0xFFFFFF); }
+        if (loc) { vu_pstr(", \"file\": "); vu_pjson(vu_file_of(loc), strlen(vu_file_of(loc))); vu_pstr(", \"line\": "); vu_pint(vu_loc(loc) & 0xFFFFFF); }
         vu_pstr(", \"backtrace\": [");
         for (vu_frame *g = f; g; g = g->prev) {
             int l = g == f ? loc : g->loc;
@@ -638,7 +652,7 @@ VU_ONCE void vu_report(const char *msg, size_t n, int loc) {
             if (shown++) vu_pstr(", ");
             vu_pstr("{\"function\": "); vu_pjson(g->name, strlen(g->name));
             vu_pstr(", \"file\": "); vu_pjson(vu_file_of(l), strlen(vu_file_of(l)));
-            vu_pstr(", \"line\": "); vu_pint(l & 0xFFFFFF);
+            vu_pstr(", \"line\": "); vu_pint(vu_loc(l) & 0xFFFFFF);
             if (times > 1) { vu_pstr(", \"times\": "); vu_pint(times); }
             vu_pstr("}");
             g = e;
@@ -5379,7 +5393,7 @@ static void vu_prof_tick(int sig) {
     if (i >= 0) {
         vu_pf *row = vu_prof_rows + (size_t)i * VU_PROF_DEPTH;
         int d = 0;
-        for (vu_frame *f = vu_top; f && d < VU_PROF_DEPTH; f = f->prev) { row[d].name = f->name; row[d].loc = f->loc; d++; }
+        for (vu_frame *f = vu_top; f && d < VU_PROF_DEPTH; f = f->prev) { row[d].name = f->name; row[d].loc = vu_loc(f->loc); d++; }
         vu_prof_depth[i] = (unsigned char)d;
     }
     errno = saved;
@@ -5396,6 +5410,7 @@ static vu_pent *vu_prof_slot(vu_pent *t, size_t cap, const char *name, int loc) 
     return NULL;
 }
 static void vu_prof_where(char *out, size_t n, int loc) {
+    loc = vu_loc(loc);
     int fi = (loc >> 24) & 255, line = loc & 0xFFFFFF;
     const char *file = vu_files && vu_files[fi] ? vu_files[fi] : "?";
     const char *slash = strrchr(file, '/');

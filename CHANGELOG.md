@@ -13885,3 +13885,141 @@ coordinator); Linux/gcc wasn't measured.
 - `vu_atexit` has 8 slots; a 9th returns -1 (the glue must check it).
 - The find index keeps one table per call site for the program's life (about 4n + 4·2^bits bytes for
   n bytes of text); the count table n/16 bytes.
+
+## Round 17D: edit-rebuild latency (branch vu-r17d)
+
+The loop measured: edit one function of a big program, then `vu run` (quick), `vu build --debug` or
+`vu build` (optimized) again. Programs: the compiler (compiler/vuc.vu), vgolint, vlint and vtsc.
+Every build is split (parts of about 1,700 lines of C in quick and debug builds, 7,000 optimized),
+and each part's object file is kept, keyed by the part's C.
+
+**What an edit invalidated, before.** Measured by diffing the parts of two builds
+(`scratchpad/r17d/why.py`):
+
+- *A line added inside a function*: every function below it in that file passes different line
+  numbers to the runtime (`vu_add(a, b, 15672)`), so every part after it was compiled again (the
+  compiler, quick: 73 parts of 75).
+- *A function added*: the same, plus the parts were cut at a running count of lines from the start of
+  each file, so every later cut moved.
+- *A value changed inside a function* (optimized): 36 parts of 36. Names the compiler makes from
+  parser node ids (`parred__T…`, `tup__…`) and from global counters (par loop functions, tried loops'
+  flags, closures `vu_lam<n>`) shifted for every function after the edit.
+- *A string literal changed*: 1 part (no shift), already fine.
+- *A struct changed*: the header holds the types, so every part (unchanged by this round).
+- Optimized builds only: the tried copies (`VU_FNI`, 250 in vlint) lived in the header, so an edit
+  to one of them, or one above it, changed every part.
+
+**Changes.**
+
+- Lines the C passes to the runtime are written `VU_L(n)` (`lnc` in c1_front.vu; `#define VU_L(n) n`
+  in the runtime, so a build as one C file is unchanged). In a split build, `sp_lines` rewrites each
+  one, from the function's first `#line` on, as `-(1 + key * 4096 + offset)`: key is 19 bits of a
+  hash of the function's name (a second name with the same hash hashes again with another seed, in
+  name order), offset is from the function's first line. A table part of its own (`vu_lb_t`, sorted
+  by key, with `vu_lb_find`) gives the base; the runtime decodes a negative line only when it
+  reports one (`vu_loc`: panics, JSON panics, backtraces, the profiler). Still a constant in the C:
+  the first version read each function's base from a global (`vu_lb_NAME + k`), and vgolint ran 1.4%
+  more instructions (a register kept for it around loops). `#line` directives are dropped from the
+  parts of builds without `-g` (they change nothing in the object, only the key). A `--debug` build
+  keeps them, so there a line shift still compiles the parts below it.
+- Generated names are numbered within their function: parser ids relative to the function
+  (`p.fbase`), and par loop functions, tried loops' flags and variants, split tables and closures
+  named `<kind>_<function>_<k>` (`fname_seq`); copies of one function generated under the same name
+  (`vl`, `rs`, kspec) get `name__2`, `name__3`.
+- The functions edited lately (`sp_hot`: at most 8, with at most a quarter of a part's lines) go in a
+  part of their own, the last, and count where they were with the lines they had before the edit
+  (0 if new), so no cut moves. The record is `parts/<slot>/hot` (each function's name, a sum of its
+  C without line numbers, its lines), keyed by the options and the compiler. Editing the same
+  function again compiles that one small part. More than 8 functions changed: the layout as cold.
+- Cuts stay at a running count (tried: content-defined cuts at a hash of each function's name; an
+  added function moved 1.00-1.06 cuts, but the grouping differed and cold-built vgolint ran 1.16% more
+  instructions; with the old cuts +0.05%). A build with no hot record has exactly the old layout.
+- Tried copies (`VU_FNI`) moved from the header into the parts that call them (as the small
+  functions' copies are), their declarations too.
+- Parts' declarations and copies are in name order, not position order, so a function moving to the
+  hot part leaves the other parts' C as it was.
+- Two folds of the backtrace (`vu_run_end`) compare the lines decoded and the names' text: a
+  function's two C versions (`fn_boom`, `fnb_boom`) have different keys for one line.
+- `vu_lb_find`'s fallback (builds as one C file) is weak and hidden: exported, dyld looked for other
+  definitions at every start, 1.7 million instructions on macOS (nbody +0.2%).
+
+**Numbers** (`scratchpad/r17d/matrix.sh`: median of 3 builds; walls on a shared machine with load
+averages 25-50 during the runs, CPU seconds and parts are steadier; "before" is the branch's base
+compiler). Parts = objects compiled. `line` adds lines at the top of a function near the start of
+the file, `fn` adds a function there, `value` changes a number inside one; the second and later
+edits of the same function are the hot case (value: 1 part).
+
+| program | build | cold before → after | no change | value | line | fn |
+|---|---|---|---|---|---|---|
+| compiler | quick | 2.75 s, 75 parts → 2.85 s, 76 | 0.71 → 0.77 s | 0.76 s, 1 → 0.83 s, 1 | 2.37 s, 73 → 0.91 s, 3 | 2.26 s, 73 → 0.90 s, 3 |
+| compiler | debug | 3.00 s, 75 → 3.15 s, 76 | 0.32 → 0.35 s | 0.49 s, 1 → 0.51 s, 1 | 2.77 s, 73 → 2.87 s, 74 | 2.75 s, 73 → 2.73 s, 75 |
+| compiler | optimized | 16.2 s, 116 s CPU, 36 → 14.3 s, 117 s CPU, 37 | 0.68 → 0.68 s | 47.7 s, 36 → 0.98 s, 2 (then 1) | 46.5 s, 36 → 4.6 s, 3 | 16.2 s, 36 → 4.6 s, 3 |
+| vgolint | quick | 3.00 s, 128 → 3.25 s, 129 | 0.67 → 1.46 s* | | 0.87 s, 7 → 0.89 s, 2 | 0.86 s, 7 → 0.76 s, 2 |
+| vgolint | debug | 3.61 s, 128 → 3.56 s, 129 | 0.36 → 0.38 s | | 0.61 s, 7 → 0.62 s, 8 | 0.59 s, 7 → 0.63 s, 9 |
+| vgolint | optimized | 16.2 s, 106 s CPU, 76 → 14-20 s, 107 s CPU, 77 | 0.79 → 0.87 s | | 10.0 s, 70 s CPU, 34 → 1.19 s, 1.8 s CPU, 2 | 10.3 s, 34 → 1.20 s, 2 |
+| vlint | quick | 7.78 s, 321 → 8.25 s, 322 | 1.38 → 1.44 s | 1.53 s, 1 → 1.55 s, 1 | 1.50 s, 5 → 1.54 s, 2 | 1.49 s, 5 → 1.53 s, 2 |
+| vlint | debug | 9.41 s, 321 → 9.23 s, 322 | 0.93 → 0.94 s | 1.05 s, 1 → 1.07 s, 1 | 1.11 s, 5 → 1.10 s, 6 | 1.11 s, 5 → 1.10 s, 7 |
+| vlint | optimized | 31.9 s, 251 s CPU, 156 → 29.6 s, 249 s CPU, 157 | 1.77 → 1.87 s | 2.80 s, 1 → 2.19 s, 1 | 4.76 s, 10.9 s CPU, 4 → 2.14 s, 3.8 s CPU, 2 | 4.83 s, 4 → 2.12 s, 2 |
+| vtsc | quick | 4.24 s, 158 → 4.32 s, 159 | 0.89 → 0.93 s | 1.17 s, 1 → 1.05 s, 1 | 1.02 s, 5 → 1.07 s, 3 | 1.04 s, 5 → 3.05 s*, 2 |
+| vtsc | debug | 4.84 s, 158 → 4.44 s, 159 | 0.54 → 0.54 s | 0.66 s, 1 → 0.67 s, 1 | 0.68 s, 5 → 0.71 s, 6 | 0.67 s, 5 → 0.71 s, 7 |
+| vtsc | optimized | 29.8 s, 137 s CPU, 67 → 17.0 s, 135 s CPU, 68 | 2.50 → 1.79 s | 8.0 s, 1 → 2.14 s, 1 | 6.9 s, 11.7 s CPU, 4 → 2.13 s, 3.3 s CPU, 2 | 7.7 s, 4 → 2.13 s, 2 |
+
+\* load spikes (that row's CPU: 0.76 s and 1.21 s, as before). Line edits deeper in the compiler
+(`line_mid`): quick 38 parts, 1.75 s → 3 parts, 0.91 s; optimized 33 parts, 15.0 s → 4 parts, 1.8 s.
+A field added to a struct (`Tok`): every part, before and after (quick 2.7 s, optimized 14 s). The
+first edit of a function costs 1-2 parts more than the later ones: it moves to the hot part, and the
+parts it leaves change too (a function it calls may stop being static there). In the optimized
+compiler, a line shift also compiles the part that builds the checker's state struct, whose fields'
+defaults keep their lines as numbers.
+
+**Generated programs** (`bench/run.py`, instructions retired, median of 3, against the same base
+compiler built into `bench/bin/r17d-base`): every workload's output is the same (vgolint md5
+dbb0d775); differences within ±0.36% (vgolint -0.03%, vgolint10 +0.28%, vjq -0.02%, vjq_dot +0.01%
+after the weak-symbol fix, vtsc -0.06%, vlint +0.27%, vknip -0.31%, the compiler +0.15%, the six
+examples -0.04% to +0.06%).
+
+**Attack rounds.**
+
+1. Release builds of programs with par loops (the targeted subset under `VU_SPLIT=always`): found
+   duplicate C definitions `fn_vu_par1_tn_t` (a thunk's `_t` suffix met another function's name; then
+   copies of one function generated under the same name). Fixed: the counter last, `name__N` for
+   copies. build.sh missed both (only split optimized builds of programs with autopar reach them).
+2. The hot part across a sequence of edits (`scratchpad/r17d/hot/attack.py`: 15 steps on test 4852,
+   edits, a deleted function, an added one, a rename, 12 functions at once, back to the start; quick
+   and optimized): every step the same output as one C file; a repeated edit 1 part. Found: adding a
+   function reset the hot record (its key held the header); the first hot edit compiled 5 parts (the
+   moved function's lines left the count). Fixed both.
+3. Lines: found that lines from outside a function (a struct field's default, a default argument)
+   made it change on edits between the two (golint `tc.new_pk`: -583 → -585), and that a par loop's
+   body has `#line` only for the loop's first line (the compiler: 29 parts on a line shift). Fixed:
+   lines from the function's first `#line` on, below 4096. Found 18 name-hash collisions in the
+   compiler (one, `pure_index`, copied into 9 parts, kept absolute lines): fixed with rehashing.
+4. Speed: found the global base read (+1.4% vgolint), content-defined cuts (+1.16% vgolint) and the
+   exported weak function (+1.7 M instructions per start). All three fixed or reverted, above.
+5. run_split.sh: found that 842 (a recursive function with a boxed-return twin) folded its backtrace
+   differently split (`(3 times in a row)` and one more line): the two C functions have different
+   keys for one line. Fixed in `vu_run_end`. Then nothing new.
+
+**Verification.** `tests/run_split.sh`: 1,320 programs the same split and whole, optimized rebuilds
+of the compiler after a line shift 4 parts (4.7 s, cold 14.3 s), the same function again 1 part
+(1.0 s), a function added 3 parts; it fails one check, "no static state in the header" for
+`vu_atx_fn`/`vu_atx_n`/`vu_atexit.tr` from Round 17B's `ffi.c`, which fails the same with the base
+compiler (not this round's). Targeted tests matching par, split, _vf, tried, cold, soa, unordered,
+memo, lam, closure, 485, fn_value, panic, line (451): all pass, default and `VU_SPLIT=always
+VU_SPLIT_LINES=40`. `tests/run_debug.sh`: 37 passed. 4850-4854 and 842, split and whole, quick and
+optimized: the same output and panic lines (100 sampled panic tests too, on the first version of the
+line encoding, the global base). build.sh reaches its fixed point; the
+seed's deepest bracket nesting is 113. The full targeted suite and the gate weren't run (the gate
+runs once per batch).
+
+**Tests.** 4850 (`VU_L`-like text in strings), 4851 (a panic five calls deep, functions far apart),
+4852 (24 functions with par forms, tuples, closures, generic par loops: per-function names), 4853
+(a panic in a par loop's body below its first line, field defaults), 4854 (two names with the same
+line key). `tests/run_split.sh` measures optimized rebuilds of the compiler after three edits.
+
+**Limits.** A `--debug` build still compiles the parts below a line shift (`#line` must be real for
+the debugger). A struct change, or a new type, changes the header and every part. Functions over
+4,096 lines of offset, and lines from above a function, stay absolute. An optimized build made while
+functions are hot has them in their own part (calls into them aren't inlined across parts): its
+speed can differ from a cold build's until more than 8 functions change or the compiler changes
+(`VU_SPLIT_HOT=off` turns the hot part off).
