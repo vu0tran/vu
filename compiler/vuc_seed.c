@@ -136677,7 +136677,7 @@ VU_FN bool fn_stmts(T_G *restrict v_g, T_Node *restrict v_b) {
             #line 14674 "vuc.vu"
             VU_AT(14674);
             #line 14674 "vuc.vu"
-            (*vu_at_L_S_Rest(&(*v_g).f_rest, ((int64_t)vu_len(((*v_g).f_rest).len) - 1), 14674)).f_br = ((((((((vu_str_eq_lit(&(*v_st).f_k, "if", 2)) && (!vu_str_eq_lit(&(*v_st).f_op, "parmap", 6))) || (vu_str_eq_lit(&(*v_st).f_k, "match", 5))) || (vu_str_eq_lit(&(*v_st).f_k, "let", 3))) || (vu_str_eq_lit(&(*v_st).f_k, "assign", 6))) || (vu_str_eq_lit(&(*v_st).f_k, "exprstmt", 8))) || (vu_str_eq_lit(&(*v_st).f_k, "return", 6))) || (vu_str_eq_lit(&(*v_st).f_k, "fail", 4)));
+            (*vu_at_L_S_Rest(&(*v_g).f_rest, ((int64_t)vu_len(((*v_g).f_rest).len) - 1), 14674)).f_br = ((((((((((vu_str_eq_lit(&(*v_st).f_k, "if", 2)) && (!vu_str_eq_lit(&(*v_st).f_op, "parmap", 6))) || (vu_str_eq_lit(&(*v_st).f_k, "match", 5))) || (vu_str_eq_lit(&(*v_st).f_k, "let", 3))) || (vu_str_eq_lit(&(*v_st).f_k, "assign", 6))) || (vu_str_eq_lit(&(*v_st).f_k, "exprstmt", 8))) || (vu_str_eq_lit(&(*v_st).f_k, "return", 6))) || (vu_str_eq_lit(&(*v_st).f_k, "fail", 4))) || (vu_str_eq_lit(&(*v_st).f_k, "dlet", 4))) || (vu_str_eq_lit(&(*v_st).f_k, "spawn", 5)));
             #line 14675 "vuc.vu"
             VU_AT(14675);
             #line 14675 "vuc.vu"

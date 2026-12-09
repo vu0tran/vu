@@ -1,0 +1,95 @@
+# attack: field moves and consumed-parameter copies on bindings that are views of something else: enum payloads bound by match (twice, on a var and an own value), optionals bound by if, borrowed loop elements, map values; the bound value is read again afterwards
+# expect: output s-1-long-enough-to-be-on-the-heap-for-sure#s-10-long-enough-to-be-on-the-heap-for-sure|s-11-long-enough-to-be-on-the-heap-for-sure;s-2-long-enough-to-be-on-the-heap-for-sure#s-20-long-enough-to-be-on-the-heap-for-sure|s-2-long-enough-to-be-on-the-heap-for-sure;s-3-long-enough-to-be-on-the-heap-for-sures-30-long-enough-to-be-on-the-heap-for-sure|s-3-long-enough-to-be-on-the-heap-for-sure;s-4-long-enough-to-be-on-the-heap-for-sure|s-4-long-enough-to-be-on-the-heap-for-sures-40-long-enough-to-be-on-the-heap-for-sure;s-5-long-enough-to-be-on-the-heap-for-sure#s-50-long-enough-to-be-on-the-heap-for-sure|s-5-long-enough-to-be-on-the-heap-for-sure;s-6-long-enough-to-be-on-the-heap-for-sures-60-long-enough-to-be-on-the-heap-for-sure;s-7-long-enough-to-be-on-the-heap-for-sure#s-70-long-enough-to-be-on-the-heap-for-sure
+type R:
+  code: Str
+  ty: Str
+
+type E:
+  One(r: R)
+  Two(n: Int)
+
+type W:
+  opt: R?
+  rs: [R]
+
+fn keep(own s: Str) -> Str:
+  return s + "#"
+
+fn mk(a: Str, b: Str) -> R:
+  return R(a, b)
+
+fn big(i: Int) -> Str:
+  return "s-{i}-long-enough-to-be-on-the-heap-for-sure"
+
+fn t1() -> Str:
+  var e = One(R(big(1), big(10)))
+  var out = ""
+  match e:
+    One(r):
+      let k = keep(r.code)
+      out = k + r.ty
+    Two(n): out = "two"
+  e = Two(3)
+  e = One(R(big(11), big(12)))
+  match e:
+    One(r): out += "|" + r.code
+    Two(n): out += "two"
+  return out
+
+fn t2() -> Str:
+  var w = W(R(big(2), big(20)), [])
+  var out = ""
+  if r = w.opt:
+    let k = keep(r.code)
+    out = k + r.ty
+  w.rs.push(R("a", "b"))
+  if r = w.opt:
+    out += "|" + r.code
+  return out
+
+fn t3() -> Str:
+  var w = W(nil, [R(big(3), big(30))])
+  var out = ""
+  for r in w.rs:
+    let t = mk(r.code, "x")
+    out += t.code + r.ty
+  w.rs.push(R("a", "b"))
+  out += "|" + w.rs[0].code
+  return out
+
+fn t4(own e: E) -> Str:
+  var out = ""
+  match e:
+    One(r):
+      let t = mk(r.code, r.ty)
+      out = t.code
+    Two(n): out = "two"
+  match e:
+    One(r): out += "|" + r.code + r.ty
+    Two(n): out += "two"
+  return out
+
+fn t5(own w: W) -> Str:
+  var out = ""
+  if r = w.opt:
+    let c = keep(r.code)
+    out = c + r.ty
+  if r = w.opt:
+    out += "|" + r.code
+  return out
+
+fn t6(own e: E) -> Str:
+  match e:
+    One(r):
+      let t = mk(r.code, "y")
+      return t.code + r.ty
+    Two(n): return "two"
+
+fn t7(own w: W) -> Str:
+  if r = w.opt:
+    let c = keep(r.code)
+    return c + r.ty
+  return "none"
+
+fn main():
+  print(";".join([t1(), t2(), t3(), t4(One(R(big(4), big(40)))), t5(W(R(big(5), big(50)), [])), t6(One(R(big(6), big(60)))), t7(W(R(big(7), big(70)), []))]))
