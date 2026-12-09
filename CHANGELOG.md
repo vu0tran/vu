@@ -15029,3 +15029,18 @@ costs each worker the memory it touches, which is most of what the duplication c
 help from the language: a list that starts as a frozen shared prefix and grows privately (reads go to
 either part, pushes to the private one), so a frozen base Prog could be extended by every worker
 without copying. Details in golint/NOTES.md.
+
+## Round 21F: pipelines compiled once more, and vjq's split parts (tried, not kept)
+
+Branch vu-r21f (3cea95e1) made each pipeline a single loop that falls back to the call in order inside
+it, instead of keeping a second copy of the loop as written. It saved little code (__text: vknip -0.5%,
+vgolint -1.8%, vtsc -0.1%, vlint -0.3%) because most of a pipeline's size is its chunks' function and
+the callees inlined there, and it cost vgolint +0.24% instructions (5 runs; each pass now tests whether
+the chunks ran). Not merged: speed over half a percent of size. The next step, if size matters again:
+refuse pipelines over 2^32 passes so the chunks' push loop needs no fallback (about half of their size).
+
+It also looked at vjq's +0.64% in split builds after 21E: parts are cut by line count in source order,
+and `run.obj_room` (130 lines with its #line lines, over the 80-line copy limit) lands in another part
+than its only caller `run.set_key`. Moving every function with one caller into that caller's part grew
+vtsc's code 2.3% and vlint's 2.8% and cost vlint1 +0.53% and json +0.33%, so it was dropped too; vjq's
++0.64% stands.
