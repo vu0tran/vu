@@ -13101,6 +13101,12 @@ What's left on the main thread for vtsc (sampled): `gen_fn_node` about two third
     reached through calls, list literals of structs, a function called once from main, eprint).
   Expected outputs computed by a Python model of each generated program.
 
+- **Suites.**
+  - run_targeted.sh: 1821 passed, 0 failed.
+  - run_selfhost.sh: fixed point, threaded compiler, seed up to date, seed rebuild all ok; 121 of 122
+    edge cases. The one that isn't is r22_13_chain_20000, which this machine's Apple clang crashes on
+    with the old compiler too (Rounds 14D and 15A).
+
 ### Attack rounds
 
 1. The first build gave different C for vgolint, vlint and vtsc (`vu_atn_` for `vu_at_`), and
