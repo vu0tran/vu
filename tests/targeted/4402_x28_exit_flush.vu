@@ -1,0 +1,20 @@
+# attack: a program with tasks and a par loop prints into its output buffer and ends with exit(0), called from main: the buffer is written by the atexit function, which C's exit calls with whatever x28 it left (VU_FTL_X28 sets the thread's own around it), and the line comes out once
+# expect: output done 4 3998000 2999
+fn sum(own out: Chan[Int], k: Int):
+  var t = 0
+  for i in 0..2000: t += i * (k % 2)
+  out.send(t)
+
+fn finish(t: Int, n: Int, last: Int):
+  print("done {n} {t} {last}")
+  exit(0)
+
+fn main():
+  var xs = [0] * 3000
+  par for i in 0..xs.len: xs[i] = i
+  let c: Chan[Int] = chan(4)
+  for k in 0..4: spawn sum(c, k)
+  var t = 0
+  for k in 0..4: t += c.recv() else 0
+  finish(t, 4, xs[2999])
+  print("not reached")

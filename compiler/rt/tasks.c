@@ -481,18 +481,27 @@ __attribute__((naked, noinline)) static void vu_ctx_switch(void **from, void *to
 #define VU_SW_HEAD ".hidden " VU_SW_SYM "\n.type " VU_SW_SYM ", %function\n"
 #endif
 void vu_ctx_switch_a64(void **from, void *to);
+/* (with VU_FTL_X28, x28 stays as it is: it points at the thread's own table, the same for every task
+   on the thread, and a new task's frame, all zeros, would otherwise set it to 0) */
+#ifdef VU_FTL_X28
+#define VU_SW_X28_SAVE "str x27, [sp, #64]\n"
+#define VU_SW_X28_LOAD "ldr x27, [sp, #64]\n"
+#else
+#define VU_SW_X28_SAVE "stp x27, x28, [sp, #64]\n"
+#define VU_SW_X28_LOAD "ldp x27, x28, [sp, #64]\n"
+#endif
 #ifndef VU_PART   /* (a split build defines it once, in part 0) */
 __asm__(
     ".text\n.p2align 4\n.globl " VU_SW_SYM "\n" VU_SW_HEAD VU_SW_SYM ":\n"
     "sub sp, sp, #176\n"
     "stp x19, x20, [sp, #0]\nstp x21, x22, [sp, #16]\nstp x23, x24, [sp, #32]\n"
-    "stp x25, x26, [sp, #48]\nstp x27, x28, [sp, #64]\nstp x29, x30, [sp, #80]\n"
+    "stp x25, x26, [sp, #48]\n" VU_SW_X28_SAVE "stp x29, x30, [sp, #80]\n"
     "stp d8, d9, [sp, #96]\nstp d10, d11, [sp, #112]\nstp d12, d13, [sp, #128]\nstp d14, d15, [sp, #144]\n"
     "mrs x9, fpcr\nstr x9, [sp, #160]\n"
     "mov x9, sp\nstr x9, [x0]\nmov sp, x1\n"
     "ldr x9, [sp, #160]\nmsr fpcr, x9\n"
     "ldp x19, x20, [sp, #0]\nldp x21, x22, [sp, #16]\nldp x23, x24, [sp, #32]\n"
-    "ldp x25, x26, [sp, #48]\nldp x27, x28, [sp, #64]\nldp x29, x30, [sp, #80]\n"
+    "ldp x25, x26, [sp, #48]\n" VU_SW_X28_LOAD "ldp x29, x30, [sp, #80]\n"
     "ldp d8, d9, [sp, #96]\nldp d10, d11, [sp, #112]\nldp d12, d13, [sp, #128]\nldp d14, d15, [sp, #144]\n"
     "add sp, sp, #176\nret\n");
 #endif
@@ -752,7 +761,7 @@ static void vu_task_boot(void) {
     t->entry(t->arg);
     vu_task_exit();
 }
-static void *vu_worker(void *p) {
+VU_X28_FN(static, void *, vu_worker, (void *p), (p)) {
     vu_ftl_fill();
     vu_thread_tasks((vu_loop *)p);
     vu_base_task.wait_kind = VU_W_SLEEP;   /* never woken: this thread's own context only waits */
@@ -1046,7 +1055,7 @@ static void vu_sig_handler(int sig) {
     if (write(vu_sig_pipe[1], &b, 1) < 0) { /* the pipe is full: signals are already waiting */ }
     errno = e;
 }
-static void *vu_sig_thread(void *p) {
+VU_X28_FN(static, void *, vu_sig_thread, (void *p), (p)) {
     (void)p;
     vu_ftl_fill();
     for (;;) {
@@ -1298,7 +1307,7 @@ static void vu_dns_free(vu_dns *d) {
     free(d->host);
     free(d);
 }
-static void *vu_dns_thread(void *p) {
+VU_X28_FN(static, void *, vu_dns_thread, (void *p), (p)) {
     vu_dns *d = (vu_dns *)p;
     vu_ftl_fill();
     struct addrinfo hints;

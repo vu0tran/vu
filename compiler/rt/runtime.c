@@ -122,7 +122,65 @@ VU_G char **vu_argv;
    body runs as a function of its own on each thread.
    Elsewhere (Linux: an executable's thread-locals are one instruction away; x86-64 macOS) and in
    programs on one thread (VU_TL is static), name##_p() is the variable's address. */
-#if defined(__APPLE__) && defined(__aarch64__) && !defined(VU_NO_FTL) && \
+/* (each VU_FTL's slot in the table x28 points at, with VU_FTL_X28 below) */
+#define VU_FTLX_vu_ps 0
+#define VU_FTLX_vu_bm 1
+#define VU_FTLX_vu_sp 2
+#define VU_FTLX_vu_lp 3
+#define VU_FTLX_vu_th 4
+#define VU_FTLX_vu_sch 5
+#define VU_FTLX_vu_tl 6
+#define VU_FTLX_N 8
+#if defined(__APPLE__) && defined(__aarch64__) && defined(VU_X28) && !defined(VU_NO_FTL) && \
+    !defined(VU_PROF) && !defined(_OPENMP) && !(defined(VU_ONE_THREAD) && !defined(VU_MT))
+/* VU_FTL_X28: macOS arm64, when vu build passes -ffixed-x28 -DVU_X28 (a program with tasks or par
+   loops and no exported functions or C code of its own, so every thread that runs Vu code is one the
+   runtime started; never with OpenMP or --profile). The C compiler leaves register x28 alone in the
+   whole program, and on every thread that runs Vu code it points at that thread's table of its VU_FTL
+   variables' addresses (vu_x28t). name##_p() is one load, [x28, #slot], which the C compiler keeps
+   for the rest of a function as it does the asm of the TPIDRRO_EL0 way below. That way took seven
+   instructions, and was taken again on each path of a function that frees strings on several, and in
+   every runtime helper (a list's grow, a string's copy): the compiler checking itself made 6.5 million
+   lookups, about 40 M instructions, most of what several threads cost it (CHANGELOG, Round 15B).
+   Code the C compiler built hands x28 back as it found it (a callee-saved register), but code that
+   calls into the program may have anything there. So each way in from outside sets x28 first and puts
+   the caller's back on the way out (VU_X28_IN, VU_X28_OUT): main (vu_start), the runtime's thread
+   functions, the SIGSEGV handler, the atexit functions and the per-thread caches' destructor. A task
+   switch leaves x28 alone: a task that has started never moves to another thread (vu_steal), so x28
+   holds the same table before and after. Without -DVU_X28 (C built by hand, a cross compiler) the C
+   takes the TPIDRRO_EL0 way. */
+#define VU_FTL_ON 1
+#define VU_FTL_X28 1
+VU_G void *(*vu_x28a[VU_FTLX_N])(void);   /* each VU_FTL's address on the calling thread (its constructor's) */
+VU_G __thread void *vu_x28t[VU_FTLX_N];   /* this thread's addresses: x28 points here */
+/* (sets this thread's table and points x28 at it; out of line, so that no lookup of the function that
+   calls it is placed before it) */
+__attribute__((noinline, unused)) static void vu_ftl_fill(void) {
+    for (int j = 0; j < VU_FTLX_N; j++) if (vu_x28a[j]) vu_x28t[j] = vu_x28a[j]();
+    void *t = vu_x28t;
+    __asm__ volatile("mov x28, %0" : : "r"(t) : "memory");
+}
+static inline uintptr_t vu_x28_get(void) { uintptr_t v; __asm__ volatile("mov %0, x28" : "=r"(v)); return v; }
+static inline void vu_x28_put(uintptr_t v) { __asm__ volatile("mov x28, %0" : : "r"(v) : "memory"); }
+#define VU_X28_IN uintptr_t vu_x28_old = vu_x28_get(); vu_ftl_fill();
+#define VU_X28_OUT vu_x28_put(vu_x28_old);
+#if defined(VU_PART)
+#define VU_FTL_CTOR(name)
+#else
+#define VU_FTL_CTOR(name) \
+    static void *name##_addr(void) { return &name##_v; } \
+    __attribute__((constructor)) static void name##_ctor(void) { vu_x28a[VU_FTLX_##name] = name##_addr; }
+#endif
+#define VU_FTL(T, name) \
+    VU_G __thread T name##_v; \
+    _Static_assert(VU_FTLX_##name < VU_FTLX_N, "a VU_FTL's slot"); \
+    VU_FTL_CTOR(name) \
+    __attribute__((always_inline, unused)) static inline T *name##_p(void) { \
+        void *p; \
+        __asm__("ldr %0, [x28, #%c1]" : "=r"(p) : "i"(VU_FTLX_##name * 8)); \
+        return (T *)p; \
+    }
+#elif defined(__APPLE__) && defined(__aarch64__) && !defined(VU_NO_FTL) && \
     !(defined(VU_ONE_THREAD) && !defined(VU_MT) && !defined(_OPENMP) && !defined(VU_PROF))
 #define VU_FTL_ON 1
 /* (the constructor's check: read every time) */
@@ -213,6 +271,25 @@ __attribute__((unused)) static void vu_ftl_fill(void) {
 #define VU_FTL(T, name) \
     VU_G VU_TL T name##_v; \
     __attribute__((always_inline, unused)) static inline T *name##_p(void) { return &name##_v; }
+#endif
+#ifndef VU_FTL_X28
+#define VU_X28_IN
+#define VU_X28_OUT
+#endif
+/* A function C code calls into: main's vu_start, a thread's function, a signal handler, an atexit
+   function. With VU_FTL_X28 the body is a function of its own (out of line, so none of its lookups is
+   placed before x28 is set), and the function named sets x28 around it. VU_X28_FN for a result of type
+   R, VU_X28_VOID for none: VU_X28_FN(static, int, f, (int a, int b), (a, b)) { ...body... } */
+#ifdef VU_FTL_X28
+#define VU_X28_FN(L, R, name, params, args) static R name##_b params; \
+    L R name params { VU_X28_IN R vu_r_ = name##_b args; VU_X28_OUT return vu_r_; } \
+    __attribute__((noinline)) static R name##_b params
+#define VU_X28_VOID(L, name, params, args) static void name##_b params; \
+    L void name params { VU_X28_IN name##_b args; VU_X28_OUT } \
+    __attribute__((noinline)) static void name##_b params
+#else
+#define VU_X28_FN(L, R, name, params, args) L R name params
+#define VU_X28_VOID(L, name, params, args) L void name params
 #endif
 /* Where a panic happened. A location is (file index << 24) | line; vu_files names the files.
    Quick builds (vu run, --debug) define VU_TRACE: every function then keeps a frame on a per-thread
@@ -351,7 +428,7 @@ static void vu_oflush(void) {
     fflush(stdout);
     VU_OUNLOCK();
 }
-static void vu_oflush_atexit(void) { vu_oflush(); }
+VU_X28_VOID(static, vu_oflush_atexit, (void), ()) { vu_oflush(); }
 /* In a chunk of a parallel loop (vu_ap_jmp set), exit and eprint jump out as a panic does: the chunk
    is run again, in order, on the loop's own thread, where they take effect as the loop in order
    would (a later pass never shows its message first, and an earlier pass's panic comes first). */
@@ -3190,7 +3267,7 @@ static void vu_k_take(vu_kjob *j) {
         }
     }
 }
-static void *vu_k_worker(void *unused) {
+VU_X28_FN(static, void *, vu_k_worker, (void *unused), (unused)) {
     (void)unused;
     uint64_t seen = 0;
     for (;;) {
@@ -4234,7 +4311,7 @@ VU_ONCE void vu_par_help(vu_par_job *h) {
 #endif
 VU_ONCE void *vu_par_worker(void *arg);
 #ifndef VU_PART
-VU_ONCE void *vu_par_worker(void *arg) {
+VU_X28_FN(VU_ONCE, void *, vu_par_worker, (void *arg), (arg)) {
     vu_par_me = (int)(intptr_t)arg;
     vu_ftl_fill();
     pthread_mutex_lock(&vu_par_mu);
@@ -5115,7 +5192,7 @@ VU_G struct sigaction vu_asan_segv, vu_asan_bus;   /* AddressSanitizer's handler
 const char *__lsan_default_suppressions(void);
 __attribute__((used)) const char *__lsan_default_suppressions(void) { return "leak:__res_context_send\n"; }
 #endif
-static void vu_segv(int sig, siginfo_t *si, void *ctx) {
+VU_X28_VOID(static, vu_segv, (int sig, siginfo_t *si, void *ctx), (sig, si, ctx)) {
     (void)sig; (void)ctx;
     uintptr_t a = (uintptr_t)si->si_addr;
     static const char over[] = "stack overflow (recursion too deep)";
@@ -5343,7 +5420,7 @@ static void vu_prof_start(void) {
     setitimer(ITIMER_PROF, &it, NULL);
 }
 #endif
-static void *vu_main_thread(void *arg) { (void)arg; vu_ftl_fill(); vu_thread_guard(); vu_main_rc = vu_main_fn(); vu_report_lock(); vu_oflush(); vu_lost_end(vu_main_rc); exit(vu_main_rc); }
+VU_X28_FN(static, void *, vu_main_thread, (void *arg), (arg)) { (void)arg; vu_ftl_fill(); vu_thread_guard(); vu_main_rc = vu_main_fn(); vu_report_lock(); vu_oflush(); vu_lost_end(vu_main_rc); exit(vu_main_rc); }
 #if defined(VU_ONE_THREAD) && defined(__linux__)
 #include <ucontext.h>
 #include <sys/mman.h>
@@ -5352,7 +5429,7 @@ static void vu_main_on_stack(void) { vu_main_rc = vu_main_fn(); vu_report_lock()
 #endif
 static void vu_seed_init(void);
 static void vu_guard_init(void *top);
-static int vu_start(int argc, char **argv, int (*fn)(void), const char *const *files) {
+VU_X28_FN(static, int, vu_start, (int argc, char **argv, int (*fn)(void), const char *const *files), (argc, argv, fn, files)) {
     vu_argc = argc;
     vu_argv = argv;
     vu_files = files;
