@@ -957,7 +957,7 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
       g.lend_lit = 0
       if vr:
         g.vr_ids.remove(a.id)
-        vr = not r.p.ok and r.code.find("fn_" + a.kids[0].name + "__v(", 0) >= 0
+        vr = not r.p.ok and r.code.find(vr_mark(a), 0) >= 0
       if vl:
         g.vl_ids.remove(a.id)
         vl = not r.p.ok and r.code.find("fn_" + a.kids[0].name + "__vl(", 0) >= 0
@@ -1050,7 +1050,7 @@ fn call_args(var g: G, e: Node, params: [Param], croot: Int, cline: Int) -> Args
   for q in 0..vr_js.len:
     let a = e.kids[vr_js[q] + 1].kids[0]
     let roots = vr_roots(&g, a)
-    if vr_moved(g, roots): pre[vr_at[q]] = pre[vr_at[q]].replace("fn_" + a.kids[0].name + "__v(", "fn_" + a.kids[0].name + "(")
+    if vr_moved(g, roots): pre[vr_at[q]] = pre[vr_at[q]].replace(vr_mark(a), vr_plain(a))
   for i in 0..root_v.len:
     if root_mut[i]:
       var count = 0

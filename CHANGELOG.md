@@ -13157,3 +13157,512 @@ run_ffi (detect_leaks=0): 55 passed, the same 3 pre-existing macOS failures. bui
   through a name not in the list (a library that starts threads inside) would break. Such a
   program can set `VU_X28=0`.
 - Linux wasn't tested; X28 is never on there.
+
+## Round 15C: functions' analyses on the pool (branch vu-r15c)
+
+The goal was the wall time of the emit phase (`build()`: about 4.1 G instructions for vuc.vu, 6.1 G for
+vgolint, 15 G for vlint and vtsc, all on one thread) by generating functions' C on the par pool, with
+output byte-identical to the one-thread compiler. The design pass concluded that `gen_fn` itself can't
+go on the pool in this round; what did go is everything per-function that runs before or around it.
+
+### Why gen_fn stays on one thread (measured)
+
+A compiler instrumented to fingerprint every field of `G` (a list's or map's length, a scalar's value)
+before and after each entry of build's queue found 95 fields that change across function boundaries
+in vtsc (2,803 entries). Besides the scratch fields reset at a function's start, they are:
+
+- output: `sigs`, `bodies`, and the closures' `lam_*` tables;
+- caches keyed by node id, written by almost every function: `tcache` (2,655 of 2,803), `ecache`,
+  `scache`, `ety`, `pm_pick`, `rgn_ok`, `cond_drops`, `nl_ok`, `vl_lets`, `spare_of`, `slice_views`,
+  `plain_idx`, `gpf_pre`, `stack_vars`, `stack_lets`, `hoisted`;
+- counters that name C: `npar`, `ncold`, `nvf`, `nl_n`, `split_tabs`, `ntry`, closure numbers,
+  `kspecs` (`__K<n>`), `nc_fns` (`__nc<k>`), and `synth`, the negative node ids that key the caches;
+- decisions that depend on what earlier functions did: the program-wide budget of 64 narrow-list loop
+  copies (`nl_prog_copies`), `g.nl_n > 0` in `call_user` (a call is generated differently once any
+  `[Int]` was kept narrow anywhere earlier), the lazy `vf_state`, the first requester naming and
+  queueing a copy (`kspecs`, `nc_keys`, `rs_done`, `vr_done`, `vl_done`), copies reusing closure
+  numbers, `types`/`typeset`/`struct_order` order, `fn_queue`/`fn_inst`/`inst_nodes` (an instance's
+  `FnInfo.item` is its index), `fread`, `jset`, `spawned`, `uses_*`, `ffi_marks`;
+- map values changed in place (`g.fns[...]`), which the fingerprint doesn't even see.
+
+Copies of `G` per worker with an ordered merge would need a merge rule for each of these, a log of
+every map write (Vu maps can't be iterated "since"), renumbering of every counter-made name wherever it
+lands with no decision taken on the text in between, and a check-and-redo for the order-dependent
+decisions, which needs the main `G` in the exact sequential state at the redo. Copying `G` per worker
+and merging the caches alone would cost much of what the pool saves on vuc.vu (0.56 s of emit).
+
+### Changes (c5_build.vu, c4_stmt.vu, c2_types.vu)
+
+Work that reads only a function's body and what build's preparations left in `g` now runs in `par for`
+loops, each result in its own list element, put together in the original order afterwards, so the
+output doesn't depend on the threads. A pass over fewer than 48 functions (`PAR_MIN`) runs on the
+calling thread: small programs start no threads. Lean builds (`vu check`, debug builds) run none of
+these analyses, so they are unchanged.
+
+- **pre_scan.** Before build's queue is generated, the facts `gen_fn_node` works out from each plain
+  function's body (not instances, externs or copies) are found on the pool: whether a let reads
+  from_json (`jz_any`, `jview_scan`'s first walk), whether the body names the function (its stack
+  budget), map keys looked up twice (`hc_names_of`), element ranges and lets (`elem_facts`, now
+  `ef_compute` into locals), and never-negative Ints (`nn_names`, `nn_lens`). `gen_fn_node` takes them
+  (moved, not copied) when build's queue generates that function; copies and instances work them out in
+  place as before.
+  - `elem_facts`' range proofs run at depth 0 and look names up, which at a function's start find only
+    the aggregate consts its body names: a body that names one works its facts out in place.
+  - `nn_expr` reads `g.len_field`, which `gen_fn_node` computes lazily: pre_scan sets it from the
+    same data (`len_field_of`) and keeps the value with the facts; if it differs when the function is
+    generated, nn is worked out in place. The same for the unordered loops' lane flag.
+  - `VU_PRE_CHECK=1` works every fact out in place too and panics on any difference (for tests).
+- **The whole-program passes' walks:** `wp_prepare`'s per-function walk, cut and dedupe (`wp_one`; its
+  rounds stay sequential), `thread_scan`'s `thr_walk`, `len_prepare`'s `len_literals`,
+  `onecall_prepare`'s `oc_refs` (per item, counts added: only counts and membership are read),
+  `ph_eprint`'s `ph_calls`, `pure_scan`'s `pure_one` and `ffi_reach`'s scan of each body
+  (`ffi_scan`; the roots and values concatenated in body order).
+
+### Measured
+
+Instructions retired and CPU include the pool's threads. The machine was shared all round (load 3–15,
+and up to 47 during the cold builds). Median of 7 alternated runs (5 for the rebuilds and lean runs),
+`VU_MEMO=off`, `CC=true` where the C compiler isn't measured; the base is Round 15A's source built
+the same way.
+
+| emit (`build --release --emit-c`) | base real | new real | base CPU | new CPU | instructions |
+|---|---|---|---|---|---|
+| vuc.vu | 0.60 s | 0.50 s (−17%) | 0.58 s | 0.62 s | 4.145 → 4.169 G |
+| vgolint | 0.84 s | 0.73 s (−13%) | 0.83 s | 0.89 s | 6.117 → 6.173 G |
+| vlint | 2.11 s | 1.81 s (−14%) | 2.10 s | 2.26 s | 14.87 → 14.98 G |
+| vtsc | 2.11 s | 1.73 s (−18%) | 2.09 s | 2.28 s | 14.98 → 15.05 G |
+
+| rebuild, every part cached (real C compiler) | base | new |
+|---|---|---|
+| vuc.vu release | 0.73 s | 0.64 s |
+| vlint release | 2.37 s | 2.06 s |
+| vtsc release | 2.27 s | 1.88 s |
+
+- Cold release builds (fresh part cache, 3 alternated runs): vuc.vu 18.9–19.7 s before, 19.2–19.9 s
+  after; vtsc 26.2–30.0 s before, 23.4–28.4 s after. The saving (0.1–0.4 s) is inside the noise of a
+  clang-bound build on a loaded machine: not measurable here.
+- Unchanged, as expected for lean runs: `check vuc.vu` 1.499 → 1.495 G (0.17 s both), `check vlint`
+  5.749 → 5.744 G, debug emit of vlint 7.078 → 7.077 G and vgolint 2.362 → 2.365 G; nbody's check
+  and release emit run no par loop.
+- The CPU cost is 0.04–0.19 s per big emit: the pool's threads waiting for work.
+
+What's left on the main thread for vtsc (sampled): `gen_fn_node` about two thirds of the emit,
+`soa_rewrite` 8%, `wp_prepare`'s rounds 6%, `load_program` 3%, `autopar_info` 3%.
+
+### Verification
+
+- **Same output, four ways.** For every program in tests/targeted, selfhost, modules, memo, net and
+  examples (2,047 programs): the md5 of `check`'s output and exit code, of the release and debug C,
+  and of both builds' messages. The same with the Round 15A compiler (built from its seed), the new
+  compiler, the new compiler with `VU_THREADS=1`, the new seed built with plain `cc` (no `-DVU_PAR`:
+  the par loops run in order through the fallback `vu_par_run`) and the new compiler with
+  `VU_PRE_CHECK=1`: identical, all 2,047. For vuc.vu, vgolint, vlint and vtsc: release C, debug C,
+  `check`, `check --checks` and `check --json --index`, identical in the same five ways.
+- **Nondeterminism.** Each big program's release C built 10 times with the default thread count and
+  `VU_THREADS` 2, 3 and 16 mixed: one md5 each, equal to the base's.
+- **TSan.** The compiler built with `CC=clang ./vu build --tsan compiler/vuc.vu`, run on vuc.vu,
+  vgolint, vlint and vtsc (release twice, debug once each): no reports, and the same C. TSan was
+  active: a missing suppressions file made it abort before running.
+- build.sh reached its fixed point; the seed compiles with `-fbracket-depth=254`.
+- New tests:
+  - 4450: 70 functions of the kinds pre_scan works on (element ranges, never-negative Ints on
+    strings, map keys looked up twice, from_json lets, self-calls with stack lists, an aggregate const).
+  - 4451: the same with a struct field named len.
+  - 4452: 60 functions for the whole-program walks (var parameters passing parts on, par loops
+    reached through calls, list literals of structs, a function called once from main, eprint).
+  Expected outputs computed by a Python model of each generated program.
+
+- **Suites.**
+  - run_targeted.sh: 1821 passed, 0 failed.
+  - run_selfhost.sh: fixed point, threaded compiler, seed up to date, seed rebuild all ok; 121 of 122
+    edge cases. The one that isn't is r22_13_chain_20000, which this machine's Apple clang crashes on
+    with the old compiler too (Rounds 14D and 15A).
+
+### Attack rounds
+
+1. The first build gave different C for vgolint, vlint and vtsc (`vu_atn_` for `vu_at_`), and
+   `VU_PRE_CHECK=1` panicked ("nn wrong for scan__scanner"): `nn_expr` read `g.len_field`, which isn't
+   computed until the first function is generated, so pre_scan judged `.len` with it false. Fixed by
+   setting it from `len_field_of` before the scan and checking it at use.
+2. The five-way snapshot of 2,047 programs and the big four, the repeated runs, mixed thread counts and
+   TSan: nothing found.
+3. My own mistake, not counted: 4452's first generator recursed forever (in its Python model too).
+
+Not done:
+
+- `gen_fn` on the pool (above). A smaller step that might pay: `vu check` alone, whose output for a
+  correct program is empty, so a parallel run over copies of `G` would need only the verdict, with a
+  sequential rerun when any worker finds an error.
+- `soa_analyze`/`soa_check` (6–8% of vlint's and vtsc's emit): `soa_check` mutates the whole `Soa`,
+  including the expression-type map, so it needs a read-only part split out first.
+- `wp_prepare`'s rounds: each round's later functions see the round's earlier updates.
+- Parsing modules in parallel: the lexer and parser stop the process at the first error (`report`).
+- Linux/gcc wasn't measured. The full gate was left to the coordinator.
+
+## Round 16A: fresh profiles, lent map lookups (branch vu-r16a)
+
+### Profile
+
+I profiled release builds with `-g` (xctrace CPU Profiler, frames resolved to Vu lines with `atos -i`).
+Every profile is flat and mostly memory-bound. The table gives self time by construct, as a share of
+cycles:
+
+| construct | vgolint | vlint | vlint type-aware | vtsc | vknip | vjq | vuc check |
+|---|---|---|---|---|---|---|---|
+| the program's own functions | 68% | 65% | 60% | 56% | 38% | 69% | 52% |
+| string runtime (copy, dup, eq, at, concat) | 4.8% | 6.6% | 7.9% | 16.8% | 12.9% | 4% | 20.8% |
+| memmove/memcpy | 5% | 4.4% | 4.1% | 1.6% | 11% | 4.3% | 4% |
+| map lookups | 4.6% | 0.7% | 1.7% | 8.1% | 3.9% | — | 6.9% |
+
+The most-sampled innermost functions:
+
+| program | functions |
+|---|---|
+| vgolint | `vu_at_L_Int` 6.2%, `vu_push_L_Int` 3.2% |
+| vlint | `vu_str_at` 4.7–6.9% (the scanner) |
+| vuc | `vu_str_eq_lit` 10.5%: mostly the first touch of a node (`e.k == "name"`); clang already turns the chains of literals into switches |
+| vtsc | a CAS loop in its own `ctab.h` (7%) and Int-key memo maps (`rel_cache`, about 10%) |
+| vjq | `nat.lookup`'s find in the NATIVES text (14.5%; memmem is already SIMD) |
+| vknip | `vu_sp_p` (12.9%, mostly sampling skid) and string copies in its report |
+
+String copies counted per Vu line (an instrumented build of the emitted C):
+
+| program | copies | bytes | top sites |
+|---|---|---|---|
+| vuc check | 1.42M | 30 MB | the `scache.get` read of `static_type`; coerce's `return CT(code, t)` (93k); `var code = r.code + ""` (69k) |
+| vgolint | 1.82M | 89 MB | soft copies before calls whose write paths are wide (tc.vu:1989, 321k); `t.names.push(x + "")` (207k) |
+| vlint type-aware | 392k | 30 MB | 220k of them from one line: lvtsc.vu:735 `pl.gk.get(f, "") != g`, a copy of the found value for a comparison, in a quadratic loop |
+
+The construct behind copies in several programs: `m.get(k, d)` on a map of Str values copies the value
+it finds even where the result is only read. A view of a lent call's result (`let s = f(...)`, vr_let)
+was also copied before writes and at its last use, even when the call had made a string of its own.
+
+### Changes
+
+- **Lent `m.get(k, d)`** (`vr_get_roots`, c4_stmt.vu). `m.get(k, d)` on a map of Str values in a
+  variable, or in a part of one, is now a lending call for the three contexts where functions' lending
+  copies already worked:
+  - `==`/`!=` operands;
+  - an argument to a read-only Str parameter;
+  - `let x = m.get(...)`, which becomes a soft view rooted at the map's variable.
+
+  The found value is lent (`vu_str_lend_get`, which is `vu_str_lend`) instead of copied. When the
+  root changes or moves while the view lives, the existing fallbacks apply: `vr_bw_check`, the
+  call-argument recheck, and the view's soft copy. Those fallbacks now name the lending text through
+  `vr_mark`/`vr_plain` instead of only `fn_f__v(`. Sets, maps of other values, and `par` bodies are
+  left as they were.
+- **A lent call's own string is not copied.** A vr_let view now records its hidden result (`Var.vrh`).
+  - Before a write to its roots, the soft copy is skipped when that result's cap is >= 0: the
+    result is a string of its own or static text, so no write can change it.
+  - At the view's last use, and at `return x` (`ret_mv` now covers views), the result moves out with
+    `VU_MV` instead of being copied when its cap is > 0.
+
+### Measured
+
+Instructions retired (median of 5 alternated runs, base = the branch before this round). Every output
+was identical (md5).
+
+| workload | base | new | change |
+|---|---|---|---|
+| vtsc (3000 files) | 5.731G | 5.676G | -0.96% |
+| vlint type-aware (1 thread) | 4.361G | 4.339G | -0.50% |
+| vgolint (10 threads) | 10.607G | 10.563G | -0.42% |
+| vuc check vuc.vu | 1.480G | 1.476G | -0.23% |
+| vuc build vuc.vu | 4.266G | 4.258G | -0.20% |
+| vlint, vgolint (1 thread), vknip, vjq, the eight benchmarks | | | within ±0.1% |
+
+- String copies in `vuc check` fell from 1.417M to 1.269M (-10.5%).
+- vlint's emitted C has 45 lent lookups.
+- The result is small, as the flat profiles predicted: string copies are 1–3% of cycles in most of these
+  programs.
+
+### Attack rounds
+
+1. **Round 1** — `tests/targeted/4500_get_lend.vu`:
+   - lent `get` under `==`/`!=`, as a read-only argument, and as let views;
+   - the map changed, entries removed, a callee writing through `var`, the map replaced, and the map
+     swapped away and moved into an `own` parameter while views live;
+   - views returned from functions;
+   - a lookup whose key comes from another lookup, in a loop that rewrites the map.
+
+   No compiler bugs. Two test mistakes of mine: a map field can't be moved, so the test uses `swap`.
+2. **Round 2** — `tests/targeted/4501_get_lend_more.vu`:
+   - a view returned from inside a loop;
+   - a list element's map, with the list grown and the element replaced;
+   - a key read from the same map, with the map then reset;
+   - closures;
+   - a view retaken on every pass of a loop that grows the map.
+
+   No compiler bugs. My mistakes were closure syntax and a nonexistent `.clear()`.
+
+Checks run:
+- Both tests pass `try.sh`: ASan/UBSan clean and no C warnings.
+- `run_quick.sh get view lend soft _vr steal str_ map_ move ret`: 312 passed.
+- Tests 4200–4204 pass in plain release builds.
+- `build.sh` reaches a fixed point.
+
+### Not done (next best ideas)
+
+- **Own-parameter specialization.** Clone a function whose Str parameter is consumed (stored or
+  returned) with that parameter `own` (`fn_X__o`), and call the clone where the argument is a local at
+  its last use. That is vuc's coerce `return CT(code, t)` and `GR(p.code, ...)`, about 190k copies
+  together.
+- **Field-granular last use across statements.** `var code = r.code + ""` when `r` is used later but
+  `r.code` never again (69k copies in vuc).
+- **Narrower write paths for soft views before calls.** vgolint's tc.vu:1989 makes 321k soft copies,
+  because `lookup(&g, ...)` is assumed to write every part of `g`.
+- **A last-use move for `m.get`** where its result is consumed, and Int-key memo maps in vtsc.
+
+The full gate wasn't run (left to the coordinator). Linux/gcc wasn't measured.
+## Round 16B: more of the compiler on the pool (branch vu-r16b)
+
+The goal was the wall time of `vu check` (the language server's check), `vu build`, `vu build
+--release` and `vu run` on big programs. Round 15C left the emit's per-function work on the pool;
+what was still on one thread was measured first (instrumented compiler, `check`, milliseconds):
+
+| | vuc.vu | vgolint | vlint | vtsc |
+|---|---|---|---|---|
+| lex | 14 | 14 | 48 | 28 |
+| parse | 29 | 34 | 103 | 58 |
+| resolve module names (`res_items`) | 7 | 14 | 44 | 23 |
+| check (`build`, lean) | 102 | 128 | 378 | 208 |
+
+vuc.vu is one file of 35,000 lines; the other three are 31–94 modules. In a release build of vlint
+(sampled), `gen_fn_node` was 68% of the main thread, `soa_analyze` 8% (`soa_check` and then
+`soa_loops`), `wp_prepare`'s rounds 3.6%.
+
+### Modules parsed in parallel, with the first error the same
+
+Lexing and parsing are per file, and each module's node ids (`k << 32`) and lines (`k << 24`) were
+already its own. What stood in the way was `report`, which prints and stops the process: two threads
+finding errors would print in either order, and a walk in order would have stopped at a different one.
+
+- **Waves.** `load_program` finds modules a wave at a time: it follows the imports of the files parsed
+  so far, in order (each new file read, numbered and checked as before), then lexes and parses the new
+  files together (`parse_mods`), then follows their imports. The numbering is the walk's (a file's
+  imports are followed in file order, which is the breadth-first order the walk in order gave), so ids,
+  lines and the files' order are unchanged.
+- **The walk's errors are kept, not reported, until the wave is parsed.** The walk stops at its first
+  error (a bad module name, a file that can't be read, invalid UTF-8, two modules of one name, the
+  128th module...), keeping its message; the files it found before that error are parsed, a parse error
+  among them is reported first, and then the walk's. That's the order a walk that parses each file as
+  soon as it's found reports in.
+- **Quiet parses.** On the pool a file is parsed quietly (`Parser.quiet`): an error isn't reported but
+  marks the parse dead, and the parse winds down. Every error site (`perr`, 72 of them, and the
+  lexer's and `"""` expansion's) returns at once; every loop over tokens and the recursive descents
+  (`parse_stmt`, `parse_expr`, `parse_block`, `parse_type`, `parse_unary`, `parse_primary`) stop on a
+  dead parse; the token reads (`at`, `at_op`, `at_kw`, `cur_line`) are clamped at the end of the file;
+  the parser's rewrites of loops (parallel forms, `unordered`) are skipped. A dead parse's result is
+  thrown away: the first file in the wave's order whose quiet parse died is parsed again on the calling
+  thread, as before, and that reports its error exactly as a parse in order does. (If it didn't, the
+  compiler panics rather than go on.)
+- **Names resolved in parallel too.** Each file's imports are checked in order up to the first error
+  (kept, as above); the files before it are resolved together (`res_mods`, quiet: `Res.quiet` marks an
+  error and resolution goes on), the first file whose resolution found an error is resolved again in
+  order, which reports it, and then the import error is. Resolving a file again after a quiet pass that
+  resolved part of it gives the same first error: a name resolved once resolves to itself again (a
+  module's names carry its prefix, and names in a file can't contain `__`), and the declarations the
+  checks look at aren't changed by resolution.
+- **Small programs start no threads.** A wave (or the resolution) runs on the pool only with two files
+  or more and 4,000 lines or more (`PARSE_PAR_MIN`); otherwise it runs on the calling thread, not
+  quietly, as before. A one-file program has no waves at all.
+- `VU_PARSE=par` puts every wave on the pool; `VU_PARSE=check` parses every file (the main file too)
+  quietly first and panics if the quiet parse found an error the parse in order didn't (for tests).
+
+### soa_analyze's walks on the pool
+
+`soa_check` changed the whole `Soa` (the expression-type map included). Its per-function state now
+lives in a `SoaW` of its own (the candidates the walk rules out, the `okid` nodes, the par-loop state,
+the function's `[P]` variables), and the walk only reads `Soa`. Each function's walk (`soa_fn_marks`)
+runs on the pool (48 functions or more), and the marks are added in order afterwards. A function's walk
+reads `Soa.bad` as it was before the functions were walked, not with the earlier functions' marks; that
+changes nothing: a mark rules out only the candidate whose `[P]` the node has (`soa_of` returns that
+candidate or nothing), so the union of every function's marks is the same either way, and the `okid`
+nodes are a function's own. The struct and enum checks that don't read `Soa.bad` (`soa_foreign`,
+`soa_bad_types`, `soa_fields_ok`) run first. The same for `soa_choose`'s `soa_loops`: each function's
+loop entries are found on their own (`SoaL`) and added to `Soa.loops` in function order.
+
+### Not done
+
+- **Checking function bodies in parallel for `vu check`** (two thirds of a check). It's blocked by the
+  same thing parsing was, but over the whole checker: an error is `report`, which stops the process
+  from deep inside `gen`, and the checker has no quiet mode to unwind with. The parser's quiet mode
+  took 72 error sites, 33 loops and six entry guards in 3,400 lines, checked by thousands of mutated
+  programs; the checker and generator are 25,000 lines whose functions index the tree assuming it was
+  checked. On top of that each worker would need its own copy of `G` (Round 15C lists the 95 fields
+  that change from one function to the next), and some errors depend on what earlier functions did.
+  What would make it possible is unwinding: a pass of a `par for` that panics or exits caught on its
+  thread and run again in order, as the parallel unordered loops and element loops already do
+  (`vu_ap_jmp`). For explicit `par for` loops that would be a change to the language's semantics
+  (and to the C of every program with one), so it wasn't made here.
+- `wp_prepare`'s rounds (3.6%): a fixpoint where each round's later functions see its earlier updates.
+- vuc.vu, a single file, gets nothing from waves; parsing it in parts would need node ids that don't
+  depend on the parts (ids appear in generated names, `parelem__OK<id>`).
+
+### Measured
+
+The machine was shared (load 2–7). Wall: median of 15–21 alternated runs (`perf_counter`); CPU and
+instructions: median of 7–11 (`/usr/bin/time -l`), the pool's threads included. Base: main + Rounds
+15A, 15B and 15C, built by build.sh.
+
+| `vu check` | base | new | CPU | instructions |
+|---|---|---|---|---|
+| vuc.vu | 0.169 s | 0.169 s | 0.15 → 0.15 s | 1.464 → 1.478 G |
+| vgolint | 0.213 s | 0.171 s (−20%) | 0.20 → 0.25 s | 1.839 → 1.901 G |
+| vlint | 0.626 s | 0.507 s (−19%) | 0.61 → 0.71 s | 5.583 → 5.702 G |
+| vtsc | 0.336 s | 0.282 s (−16%) | 0.33 → 0.37 s | 3.147 → 3.237 G |
+| vlint `--json --index` (the language server) | 0.623 s | 0.510 s (−18%) | | |
+
+| emit (`--emit-c`, `CC=true`, `VU_MEMO=off`) | release base | release new | debug base | debug new |
+|---|---|---|---|---|
+| vuc.vu | 0.48 s | 0.48 s | | |
+| vgolint | 0.68 s | 0.59 s (−13%) | 0.26 s | 0.22 s (−15%) |
+| vlint | 1.66 s | 1.41 s (−15%) | 0.76 s | 0.64 s (−16%) |
+| vtsc | 1.54 s | 1.43 s (−7%) | 0.42 s | 0.37 s (−12%) |
+
+| rebuild, every part cached (real C compiler) | base | new |
+|---|---|---|
+| vuc.vu `--release` | 0.59 s | 0.59 s |
+| vgolint `--release` | 0.80 s | 0.71 s |
+| vlint `--release` | 1.90 s | 1.65 s |
+| vtsc `--release` | 1.94 s | 1.80 s |
+| vlint (`vu build`) | 2.16 s | 1.84 s |
+
+Instructions go up 1–3% (the pool's threads waiting, the quiet parse's checks); vuc.vu's check, with
+no modules, pays 1% for the parser's clamps and dead checks. Debug emit is what `vu run` does before
+the C compiler.
+
+### Verification
+
+- **Same output, six ways.** For every program in tests/targeted, selfhost, modules, memo, net and
+  examples (2,054): the md5 of `check`'s output and exit code, of `check --json`'s, of the release and
+  debug C, and of both builds' messages. The base compiler, the new compiler, the new compiler with
+  `VU_THREADS=1`, with `VU_PARSE=par`, the new seed built with plain `cc` (the par loops in order), and
+  (check and `--json` only) `VU_PARSE=check`: identical, all 2,054. For vuc.vu, vgolint, vlint and
+  vtsc: release C, debug C, `check`, `check --checks` and `check --json --index`, identical the same
+  ways.
+- **Nondeterminism.** The big four's release C, `check` and `check --checks`, 10 times each with the
+  default thread count and `VU_THREADS` 2, 3, 4 and 16 mixed: one md5 each, equal to the base's. The
+  error cases below, 5 more times with `VU_THREADS` 2, 3 and 16.
+- **TSan.** The compiler built with `CC=clang ./vu build --tsan`, run on the big four (check and release
+  emit, default, `VU_PARSE=par`, `VU_THREADS=3`) and on the error cases below: no reports, the same C.
+  TSan was active: a missing suppressions file made it abort before running.
+- **Quiet parses against mutated programs.** Every program above and every module of the big programs,
+  mutated at random (a character or line deleted, duplicated, swapped, truncated, a token or brackets
+  inserted, indentation changed: 9,000 single files checked with `VU_PARSE=check`, 3,000 multi-module
+  programs with one or two mutated files under `VU_PARSE=par`), compared with the base compiler's output
+  and exit code: identical in every case, no panic and no hang (6,000 single and 1,500 multi-module ones ran on an
+  earlier build with only the parallel parse; the rest on the final compiler). About a third had
+  lexer or parser errors, the rest type errors or none.
+- build.sh reached its fixed point; the seed compiles with `-fbracket-depth=254`.
+- New tests:
+  - 4550: 64 functions over lists of three plain structs (one split, one ruled out by the 4th function,
+    one by the 60th), so `soa_analyze`'s walks run on the pool. Expected values from a Python model.
+  - tests/run_modules.py: nine generated programs of six modules (about 8,000 lines) parsed and
+    resolved on the pool: one that runs, and errors in several files (parse errors in two modules; a
+    lexer error after a parse error; a parse error in the first wave before a bad import in the second;
+    a bad import in main before a module with a parse error, and the other way round; resolution errors
+    in two modules; a resolution error before another file's import error, and the other way round).
+    Each is checked as built, with `VU_PARSE=par` and with `VU_THREADS=1`: the same message, the first
+    a walk in order reports (the base compiler reports the same).
+
+## Round 16C: strings that hold literals (branch vu-r16c; measured, not adopted)
+
+The idea: many Str values only ever hold string literals (node kinds, token kinds, type tags). If every
+literal were one static object program-wide, `s == "lit"` could answer from the pointer: equal pointers
+mean equal, and when `s` is known to be an interned literal, different pointers mean different. A
+stronger version would keep a field that only ever holds literals as a small integer id. I measured
+both before writing any compiler code. Neither pays, so the compiler is unchanged.
+
+### What already holds
+
+- **Copies of literals.** Copying a literal is already free. A literal is `{data, len, cap 0}`, and
+  `vu_str_copy` returns cap-0 text as it is, with no malloc.
+- **Shared literal data.** The literal's bytes are a C string literal. The C compiler merges equal
+  literals within a file, so in a one-file build `n.k == "name"` usually compares the same address
+  the node holds.
+
+### Counts
+
+Every `vu_str_eq_lit` call was classified by an instrumented build of each program's C (one-file
+builds, `VU_SPLIT=off`). Categories:
+
+- `cap0 same ptr`: static text at the literal's own address;
+- `cap0 other ptr`: static text, same length, another address;
+- `owned`: any other cap, same length;
+- `len differs`: the compare stops at the length.
+
+| program | calls | len differs | cap0 same ptr (equal) | cap0 other ptr: equal / not | owned: equal / not |
+|---|---|---|---|---|---|
+| vuc check vuc.vu | 30.32M | 19.61M | 5.36M | 3,991 / 4.05M | 0.32M / 0.97M |
+| vjq (jq.test) | 6.80M | 4.32M | 1.75M | 144k / 492k | 22k / 67k |
+| vlint (1 thread) | 4.78M | 3.76M | 204k | 4,065 / 1,902 | 392k / 418k |
+| vlint type-aware | 2.35M | 1.43M | 648k | 74k / 2,980 | 75k / 116k |
+| vgolint -j 1 | 4.74M | 4.22M | 55k | 170 / 7,351 | 60k / 395k |
+| vtsc | 3.43M | 3.03M | 272k | 471 / 62k | 42k / 19k |
+| vknip | 0.91M | 0.78M | 77k | 844 / 16k | 23k / 12k |
+
+- Only vuc makes enough of these calls to matter: 30M compares against 1.51 G instructions. The
+  other programs make 1–7M against 2–11 G.
+- Two thirds of vuc's compares stop at the length test (three instructions), which no representation
+  makes cheaper.
+- The compares about 1.8 cycles each (10.5% of 530M cycles in round 16A's profile, over 30M calls).
+  They are already cheap; there are just many of them.
+
+**Cap 0 does not mean "a literal".** Some static text has the same bytes as a literal at another
+address: pieces of static text keep cap 0 (`vu_str_piece` of `"fn(Str, Int) -> Str"` gives `"Str"`
+inside it). In vuc check there are 3,991 such compares, mostly `Str`, `Int`, `~void` and `Byte` cut
+out of the built-ins' signature strings.
+
+I tried "pointer differs and cap 0 ⇒ not equal" in vuc's C. vuc then failed to check itself, with
+a panic at vuc.vu:4958. So "decided by pointer" would need a cap marker of its own for interned
+literals, and every `cap == 0` test in the runtime and the emitted C would have to accept it.
+
+### Variant (a)+(b), measured on vuc's own C
+
+Each variant is a patched `vu_str_eq_lit` in the emitted C of vuc. I checked a frozen vuc.vu,
+median of 5 alternated runs. The emitted C of vuc.vu was identical for all of them (md5).
+
+| variant | instructions | cycles |
+|---|---|---|
+| (b1) `data == lit` ⇒ equal, before the bytes | +1.08% | -0.12% (noise) |
+| (b2) ideal: also "cap 0 and other pointer ⇒ not equal"; pieces of static text made views (cap -1) so it is correct, against the same build without the shortcut | +0.73% | +1.63% |
+| (b2) against the unpatched build | +0.81% | +3.67% |
+
+Comparing pointers costs more than comparing bytes:
+
+- Each literal's address takes two instructions to form (adrp+add on ARM64). The bytes it replaces
+  are one or two loads from static data already in L1, against immediates.
+- The pointer tests break clang's switch over a chain of literals: it switches on the length, then
+  on the loaded bytes.
+
+### Variant (c), estimated
+
+Variant (c) keeps a field that only ever holds literals as an integer id, so `==` is an integer
+compare. It saves nothing on the 19.6M compares that stop at the length. On the 10.7M same-length
+compares it saves about 5 instructions each: about 54M instructions, 3.6% of vuc check. That is
+an upper bound, if every compared field qualified. For vjq it is about 0.6%, and below 0.2% for the
+rest.
+
+vuc's hot field (`Node.k`) reaches its values through parameters (`anode(k, line)`), returns
+(`tok_kind`), `+ ""` copies and token lists. So the analysis would have to be interprocedural, and
+the field's representation would change everywhere a Str goes: string methods, map keys, Str
+parameters, views, JSON, printing, FFI. That is a large and risky change for at most about 2–3% in
+one program. I didn't implement it.
+
+### Tests
+
+`tests/targeted/4600_lit_identity.vu` pins what any later attempt must keep:
+
+- a piece of a static literal equal to another literal (same bytes, different address), on either
+  side and through a Str parameter;
+- runtime-built and split text equal to literals, and struct fields from literals, calls and
+  concatenations;
+- an `own` parameter changed after taking a literal;
+- map keys from literals, pieces and built text;
+- empty strings from a literal and from an empty piece;
+- escapes, NUL and UTF-8;
+- a literal kept while its variable is appended to, and characters.
+
+It passed try.sh (run, sanitizers, C audit), a `VU_SPLIT=always VU_SPLIT_LINES=200` build, and
+run_targeted.sh.

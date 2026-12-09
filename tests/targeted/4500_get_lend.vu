@@ -1,0 +1,72 @@
+# attack: m.get(k, d) of Str values lent where only read (==, a read-only argument, let views), with the map changed, replaced, swapped away and moved while views live; views returned
+# expect: output 142 5,3,0 apple|berry|changed|v7|new def142|new|1 alpha beta! none:c! alpha overwritten d talphaoverwrittend k1k2k0k20k0zz3k0
+type Box:
+  m: {Str: Str}
+  tag: Str
+
+fn bump(var m: {Str: Str}, k: Str):
+  m[k] = m.get(k, "") + "+"
+  for i in 0..50: m["fill{i}"] = "v{i}"
+
+fn eat(own m: {Str: Str}) -> Int:
+  return m.len
+
+fn width(s: Str) -> Int:
+  return s.len
+
+fn first(b: Box, k: Str) -> Str:
+  let v = b.m.get(k, "none:" + k)
+  if v.startswith("a"): return v
+  return v + "!"
+
+fn grab(var b: Box, k: Str) -> Str:
+  let v = b.m.get(k, "d")
+  b.m[k] = "overwritten"
+  b.m.remove("x")
+  b.tag = b.tag + v
+  return v
+
+fn main():
+  var b = Box({"x": "apple", "y": "berry", "z": ""}, "")
+  var out: [Str] = []
+  # comparisons
+  var hits = 0
+  for k in ["x", "y", "z", "w", "x"]:
+    if b.m.get(k, "") == "apple": hits += 1
+    if b.m.get(k, "?") != "?": hits += 10
+    if "berry" == b.m.get(k, "-"): hits += 100
+  out.push("{hits}")
+  # read-only parameter
+  out.push("{width(b.m.get("y", "zz"))},{width(b.m.get("q", "zzz"))},{width(b.m.get("z", "zzzz"))}")
+  # a view, then the map changes in every way
+  let v1 = b.m.get("x", "dx")
+  b.m["x"] = "changed"
+  let v2 = b.m.get("y", "dy")
+  b.m.remove("y")
+  let v3 = b.m.get("x", "d3")
+  bump(&b.m, "x")
+  let v4 = b.m.get("fill7", "d4")
+  b.m = {"x": "new"}
+  out.push(v1 + "|" + v2 + "|" + v3 + "|" + v4 + "|" + b.m["x"])
+  # a default kept, the map moved away
+  var mm: {Str: Str} = {}
+  swap(&mm, &b.m)
+  let v5 = mm.get("nope", "def{hits}")
+  let v6 = mm.get("x", "dd")
+  let n = eat(mm)
+  out.push(v5 + "|" + v6 + "|{n}")
+  # returns of views
+  var c = Box({"a": "alpha", "b": "beta"}, "t")
+  out.push(first(c, "a") + " " + first(c, "b") + " " + first(c, "c"))
+  out.push(grab(&c, "a") + " " + grab(&c, "a") + " " + grab(&c, "k") + " " + c.tag)
+  # a key from another lookup, in a loop that changes the map
+  var m: {Str: Str} = {"k0": "k1", "k1": "k2", "k2": "k0"}
+  var cur = "k0"
+  var trail = ""
+  for i in 0..7:
+    let nx = m.get(cur, "k0")
+    trail += nx
+    m[cur] = m.get(nx, "zz") + "{i}"
+    cur = nx
+  out.push(trail)
+  print(" ".join(out))

@@ -1,0 +1,58 @@
+# attack: lent m.get views: a return from inside a loop, a list element's map with the list changed, a key read from the same map, closures, views retaken in a growing loop
+# expect: output two1none yzzr end0 3 12 3 keepown-y0 abcd aa0123456789012a01234567890123456789012345a012345678901234567890123456789012345678
+type Row:
+  m: {Str: Str}
+
+fn pick(rows: [Row], k: Str) -> Str:
+  for r in rows:
+    let v = r.m.get(k, "")
+    if v != "": return v
+  return "none"
+
+fn lend_or_own(m: {Str: Str}, k: Str) -> Str:
+  return m.get(k, "own-" + k)
+
+fn longest(m: {Str: Str}, keys: [Str]) -> Str:
+  var best = ""
+  for k in keys:
+    let v = m.get(k, "")
+    if v.len > best.len: best = v
+  return best
+
+fn main():
+  var rows = [Row({"a": "1"}), Row({"b": "two"}), Row({"a": "x", "b": "y"})]
+  var out: [Str] = []
+  out.push(pick(rows, "b") + pick(rows, "a") + pick(rows, "c"))
+  # a view of a list element's map, then the list changes
+  let v = rows[2].m.get("b", "?")
+  rows[2].m["b"] = "zz"
+  rows.push(Row({}))
+  rows[0] = Row({"q": "r"})
+  out.push(v + rows[2].m["b"] + rows[0].m.get("q", "-"))
+  # a key read from the same map
+  var m: {Str: Str} = {"start": "mid", "mid": "end", "end": "start"}
+  let w = m.get(m.get("start", ""), "dd")
+  m = {}
+  out.push(w + "{m.len}")
+  # a closure reads the map; the view lives across its calls
+  var cm: {Str: Str} = {"k": "val"}
+  let f = fn(s: Str) => s.len
+  let cv = cm.get("k", "")
+  cm["k"] = "longer value"
+  out.push("{f(cv)} {f(cm.get("k", ""))} {f(cm.get("nope", "abc"))}")
+  # the returned string is its own or a copy, used after the map goes
+  var mm: {Str: Str} = {"x": "keep"}
+  let r1 = lend_or_own(mm, "x")
+  let r2 = lend_or_own(mm, "y")
+  mm = {}
+  out.push(r1 + r2 + "{mm.len}")
+  out.push(longest({"p": "ab", "q": "abcd", "r": "abc"}, ["p", "q", "r", "s"]))
+  # in a loop, the view taken again on every pass while the map grows
+  var acc = ""
+  var g: {Str: Str} = {"0": "a"}
+  for i in 0..40:
+    let cur = g.get("{i}", "z")
+    g["{i + 1}"] = cur + "{i % 10}"
+    if i % 13 == 0: acc += cur
+  out.push(acc)
+  print(" ".join(out))
