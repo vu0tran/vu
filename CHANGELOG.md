@@ -13757,3 +13757,131 @@ were measured before the `from_json` fix, which only turns moves back into copie
 All new tests pass try.sh (sanitizers clean, same output, no C warnings) and match the base compiler
 and `vu run`. build.sh reached its fixed point; the seed compiles with `-fbracket-depth=245`. The
 full gate wasn't run (left to the coordinator); Linux/gcc wasn't measured.
+
+## Round 17B: vlint and vjq (branch vu-r17b)
+
+**x28 for glue that starts threads, registers exit functions or hands out callbacks.** Round 15B kept
+each thread's table of thread-locals in x28 (macOS arm64, `-ffixed-x28`), but only for programs whose
+glue couldn't call into Vu from a thread or callback it set up itself: vlint (its reader thread and
+its atexit function) and vjq (Oniguruma calling back `name_iter`, which makes Vu strings) were left
+out. `compiler/rt/ffi.c` (included in every program with extern blocks) now gives glue three
+wrappers, each of which sets x28 on the way in and restores it on the way out (`VU_X28_FN` /
+`VU_X28_VOID`, as the runtime's own threads do):
+
+- `vu_thread_create(&t, attr, fn, arg)`: `pthread_create` with `fn` run through a wrapped trampoline
+  (the pair is malloc'd and freed by the new thread, or at once when the thread can't start).
+- `vu_atexit(fn)`: `atexit` through one of 8 wrapped trampolines (-1 past 8).
+- `VU_CALLBACK(static, R, name, (params), (args)) { ... }` and `VU_CALLBACK_VOID(...)`: a function a
+  C library calls (a qsort comparator, an iterator), defined wrapped.
+
+`x28_glue_ok` (c5_build.vu) now reads the glue with comments and string literals stripped of
+meaning: calls of `vu_thread_create` and `vu_atexit` are removed first; words that can never be made
+safe from the text (`pthread_create`, `atexit`, `signal(`, `sigaction`, `pthread_key_create`,
+`pthread_once`, blocks, `constructor`, OpenMP, GCD, sqlite3 hooks, `x28`, ...) still turn the mode
+off; words that hand out a function to call later (`dlopen`, `qsort`, `bsearch`, `scandir(`, `nftw`,
+`glob(`, `callback`, `_cb(`, ...) are accepted only when every function the glue defines at column
+0 is called wherever it is named (never taken as a value) unless it is a `VU_CALLBACK`, and no
+runtime function (`vu_*`, `drop_*`) is passed as a value. vlint's glue now uses `vu_thread_create`
+and `vu_atexit`, vjq's `name_iter` is a `VU_CALLBACK`: both build with `-ffixed-x28` (checked in the
+compile lines).
+
+**Audit: every path from C into vlint's and vjq's code.**
+
+| program | callback | called by | status |
+|---|---|---|---|
+| vlint | `vl_reader` (ts/ljs_glue.c) | its own thread | `vu_thread_create`: x28 set; reads pipes, locks mutexes, malloc: no Vu calls |
+| vlint | `vl_at_end` (ljs_glue.c) | exit | `vu_atexit`: x28 set; close, kill, waitpid, pthread_join only |
+| vlint | posix_spawn of the helper process | | no callback |
+| vlint | `vl_note_cb` (ts/lcache_glue.c) | dl_iterate_phdr (Linux only) | exact-text exception from 15B: no Vu calls |
+| vlint | `vl_fork` (lcache_glue.c) | | the child keeps the parent's registers and thread-local addresses |
+| vlint | ts/ctab.h | | no callbacks |
+| vlint | QuickJS | | no longer in the program (the 15B note is out of date) |
+| vjq | `name_iter` (jq/glue.c) | dlopen'd Oniguruma's `onig_foreach_name` | `VU_CALLBACK`: x28 set; makes Vu strings |
+| vjq | `onig_new`, `onig_search`, `onig_free`, `onig_region_*` | called from Vu | no callbacks |
+| vjq | dlopen of libonig | the library's own initializers | run before any Vu code is called from them; touch no Vu state |
+| vjq | std/stdio_glue.c | | no callbacks |
+
+A negative experiment: `tests/ffi/glue/wrapcb.c` with its callback not wrapped and the mode forced on
+crashes (SIGSEGV: the foreign caller puts 64 in x28); wrapped, the result is right.
+
+**vjq's NATIVES lookup.** `nat.lookup` searched a ~4 KB text const of native names with
+`NATIVES.find("|" + name + "/" + arity + "|")`, then took the entry's number with
+`NATIVES[0..at].count(" ")`. Two automatic changes, both for fixed text (literals and text consts
+joined with `+`) of 1024 bytes or more:
+- `K.find(sub)`, `K.find(sub, start)` and `sub in K`: `vu_str_find_ix` with a trigram index of K
+  built at the call's first run (one per call site, a `static`, built under a compare-and-swap; a
+  thread that finds it being built searches as before). Needles under 3 bytes, buckets of more than
+  64 places, and a failed allocation search the text as before. Results are the same as
+  `vu_str_find_from`'s, starts normalized the same way.
+- `K[a..b].count(c)`, c one byte of fixed text: the slice is checked exactly as before (same panic
+  and line), then the count comes from a table of the counts before every 64th byte
+  (`vu_count_rank`), slices of 128 bytes or less counted directly.
+
+**vlint's scanner (`vu_str_at`, 5.5% of vlint -threads=1).** The hot reads are `sc.src[sc.i]`
+guarded by `sc.i < sc.n` (scan.vu 769, 1084, 1098, 1106; `name_end` and the other versioned loops
+already have no checks). On a scanner benchmark, prototypes gave: no checks at all -5.6%; reads of
+`sc.n` written as `sc.src.len` -3.9%; checks against n -3.5%; unsigned checks at those sites +1.5%
+(worse). The compiler can't drop the checks: `n == src.len` isn't an invariant of the struct
+(parse.vu 532 sets `p.sc.n = end` in `parse_type_at`, and 522 swaps `p.sc.src`), so there's nothing
+to prove, and hoisting would need the field to be unaliased across calls in the loop body. Not
+implemented; the measurements are kept here for a later round.
+
+**Numbers** (instructions retired, median of 5 alternated runs, outputs identical by md5; n2 is the
+compiler with the wrappers and the find index, n3 adds `vu_count_rank`, which only vjq uses):
+
+| program | base | 17B | change |
+|---|---|---|---|
+| vjq --run-tests (6af58a27) | 0.9362 G | 0.8115 G (n3) | -13.32% |
+| vjq dot (a0d9342f) | 3.1058 G | 3.1036 G (n3) | -0.07% |
+| vlint -threads=1 (6e01feca) | 2.0851 G | 2.0732 G (n3) | -0.57% |
+| vlint, all threads | 2.1643 G | 2.1557 G | -0.40% |
+| vlint type-aware, 1 thread (7d55428c) | 4.3103 G | 4.3067 G | -0.08% (7 runs) |
+| vgolint -j1 (dbb0d775) | 9.2622 G | 9.2633 G | +0.01% (7 runs) |
+| vgolint -j10 | 10.5646 G | 10.5206 G | -0.42% |
+| vtsc | 5.7213 G | 5.6888 G | -0.57% |
+| vknip | 1.1372 G | 1.1364 G | -0.07% |
+| vuc check (release) | 1.4442 G | 1.4444 G | +0.01% |
+| vuc check (build.sh build) | 1.7194 G | 1.7190 G | -0.02% (7 runs) |
+| vuc build of itself | 4.2211 G | 4.2202 G | -0.02% |
+| binarytrees / nbody / fannkuch | 1.2800 / 0.8837 / 1.3462 G | 1.2796 / 0.8837 / 1.3462 G | 0.00% |
+| nsieve / mandelbrot / spectralnorm | 0.6513 / 0.8354 / 0.7144 G | 0.6514 / 0.8354 / 0.7143 G | 0.00% |
+| json / render | 2.3007 / 0.6920 G | 2.3002 / 0.6920 G | 0.00% |
+
+vlint on all threads, wall time (vtests + probes, median of 7): 0.080 s both.
+
+**Attack rounds.**
+1. The heuristic, on hand-written glue (hx/a1–a10): wrapped threads and exit functions, a wrapped
+   comparator, an unwrapped one, function names in comments and strings, `__attribute__`s, a
+   function-pointer variable declared at column 0. Found: such a declarator
+   (`static int64_t (*f)(...)`) was collected as a function named `int64_t` (fixed: lines with `(*`
+   are skipped). The words `atexit` and `x28` in my own comments and file names turned the mode off
+   (test mistakes, reworded).
+2. The heuristic, on runtime functions handed to C (hx/b1–b3): `qsort(..., vu_cmp_bytes)` and
+   `.f = drop_Str` with dlopen were accepted. Found and fixed: a `vu_`/`drop_` name used as a value
+   (between `,(={&` and `,);}`, outside `sizeof(`) turns the mode off.
+3. Programs: ffi 52 (8 tasks and a par loop calling glue threads, a foreign caller with garbage in
+   x28, a wrapped qsort comparator, an exit function making strings) and 53 (an unwrapped comparator
+   through dlopen'd qsort: built without the mode, right results); targeted 4750–4753 (find on fixed
+   text: starts, ends, missing needles, 1023/1024 bytes, multibyte text, a four-letter alphabet so
+   buckets pass 64 places, tasks and a par loop; count on slices of fixed text: empty slices at both
+   ends, inside and across 64-byte blocks, a two-byte needle, out-of-range slices). Found nothing in
+   the compiler; TSan found a race in test 53's own glue (a plain static loaded by several tasks; a
+   test mistake, now an atomic).
+4. 4751–4753 written after 3: nothing found.
+
+**Tests.** try.sh on 4750–4753: right output, sanitizers clean, no C warnings; release builds right.
+4200–4204 pass in plain release builds. ffi 52 and 53 under TSan (3 runs each): no reports.
+run_ffi (detect_leaks=0): 57 passed, the same 3 pre-existing macOS failures as the base (09_par,
+37_header_par, 46_par_braces_in_strings). run_quick (find, x28, str_, _in_, contains, memo, task,
+420, 4750): 251 passed. tests/run_mt.sh (ROUNDS=2, TSan without Archer: no par-in-task OMP tool on macOS): 115 passed, 1 failed (754_http_ssrf doesn't build from that directory with the base compiler either: `import http`). tests/run_targeted.sh on the committed tree: 1842 passed, 0 failed. build.sh reached its fixed point (319,789 lines
+of C); the seed compiles with `-fbracket-depth=255`. The full gate wasn't run (left to the
+coordinator); Linux/gcc wasn't measured.
+
+**Risks.**
+- `x28_glue_ok` is still a reading of the text, not a proof: glue that hides a function pointer
+  behind a macro, a cast through an integer, or a table built in another file it doesn't include could
+  get past it. The words that hand out callbacks are a list; a library API not on it (and not named
+  `*callback*`/`*_cb`) taking an unwrapped function is not caught.
+- `vu_atexit` has 8 slots; a 9th returns -1 (the glue must check it).
+- The find index keeps one table per call site for the program's life (about 4n + 4·2^bits bytes for
+  n bytes of text); the count table n/16 bytes.

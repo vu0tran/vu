@@ -1287,6 +1287,15 @@ C code is outside Vu's checks: the glue must not keep a borrowed `vu_str` or lis
 call, write past a list's count,
 free a borrowed handle, or return a handle that is still owned elsewhere.
 
+Glue that runs code later, outside a call from Vu, goes through the runtime's wrappers whenever that
+code can reach Vu's runtime (makes a string, frees one): `vu_thread_create(&t, attr, fn, arg)` in place
+of `pthread_create`, `vu_atexit(fn)` (up to 8; -1 after) in place of `atexit`, and
+`VU_CALLBACK(static, R, name, (params), (args)) { ... }` (or `VU_CALLBACK_VOID(static, name, (params),
+(args))`) to define a function a C library calls back, such as a qsort comparator. On macOS arm64 a
+program keeps each thread's runtime state in a register only when its glue uses no other way to start
+threads, register exit or signal functions, or hand out function pointers; other glue still works,
+without that mode.
+
 ## Libraries for C and Python
 
 `export fn` makes a function a plain C function of the same name too, and `vu build --lib` builds
