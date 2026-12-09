@@ -14090,3 +14090,49 @@ The vtsc numbers below are with `VU_THREADS=1`.
    model). Passed, also under TSan (`CC=clang ./vu build --tsan`, `__tsan_init` linked; 787, 788,
    789 and 4705 also clean under TSan). `run_quick.sh smap shared map memo task`: 237 passed.
    Nothing found.
+
+## Round 18B: what s_parmap costs in release emit (branch vu-r18b, measured, nothing changed)
+
+A fast round. The goal was cheaper release C emission, starting with `s_parmap` (Round 14D: about
+20% of emit, inclusive). It ended with measurements and no change to the compiler.
+
+The measurements are instructions retired for `CC=true VU_THREADS=1 VU_MEMO=off vuc build --release
+P --emit-c`, one run each, with the compiler at fb2dedc6. The profiles are `/usr/bin/sample` at 1 ms,
+read as inclusive and self counts per function.
+
+| program | default | VU_PARMAP=off | VU_NO_VERSIONING=1 | VU_SOA=off |
+|---|---|---|---|---|
+| ts/vtsc.vu | 15.78G | 12.49G (-21%) | 14.33G (-9%) | 8.58G (-46%) |
+| ts/vlint.vu | 15.86G | 12.35G (-22%) | 14.51G (-9%) | 14.97G (-6%) |
+| golint/main.vu | 6.55G | 4.89G (-25%) | 5.48G (-16%) | 6.23G (-5%) |
+| vuc_frozen.vu | 4.44G | 2.85G (-36%) | 4.06G (-9%) | 4.38G (-2%) |
+
+- **The time inside `s_parmap` is emission the output needs.** Each map or filter's loop body is
+  generated four times:
+  - the one-chunk path;
+  - chunk 0 and the rest, both in the cold function;
+  - the chunk function on the pool.
+  
+  The copies differ in more than names. They use different `VU_AT`, `VU_AT_TOP` and `VU_AT_PAR`
+  markers. Temporaries are numbered by emission order. The chunk function is generated with
+  `par_on`, and the cold function with `no_at` and `chunk_keys`. Each copy versions its own inner
+  loops.
+  
+  Inside `s_parmap`, most samples are `s_range`, then `versioned` and `loop_copy`. That is the
+  copies' own code. `copy_node` of the parallel form is about 0.6% of vtsc's emit, and
+  `cold_else`'s and the par loop's `has_word` scans are 0.5–1.5%. Neither is worth a change.
+- **Generating the body once and instantiating its text** would need temporaries renumbered, and
+  proof that nothing in the body depends on `par_on`, cold mode or the versioning state. The most it
+  could save is most of the VU_PARMAP=off difference (21–36%). That is not a fast-round change, and
+  it was not tried.
+- **`versioned`** copies differ by design (`plain_idx`, `spec`). Its analysis, mostly `rprove`, is
+  about 3.5% of emit. Inner loops are analyzed again in every outer copy, but the results hold C
+  temporary names (`ta`, `tb`, guards), so they can't be memoized by node.
+- **The bigger lever is vtsc's struct-of-arrays pass.** vtsc builds the whole program twice: once
+  to collect element types (`ety`), then again for the rewritten program. The first build's C is
+  thrown away. In the vtsc profile the first `build` call is 36% of the samples, and VU_SOA=off
+  takes 46% off its emit. vlint, golint and vuc build once.
+  
+  A first build without loop copies would keep `ety`, but `pm_pick` depends on `vdepth` and
+  `tile_would` (`pm_why`), so the first build's decisions would have to stay the same. If the
+  rewrite came back empty, the program would need a full build again. That is left for another round.
