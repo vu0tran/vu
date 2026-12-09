@@ -13565,3 +13565,104 @@ the C compiler.
     in two modules; a resolution error before another file's import error, and the other way round).
     Each is checked as built, with `VU_PARSE=par` and with `VU_THREADS=1`: the same message, the first
     a walk in order reports (the base compiler reports the same).
+
+## Round 16C: strings that hold literals (branch vu-r16c; measured, not adopted)
+
+The idea: many Str values only ever hold string literals (node kinds, token kinds, type tags). If every
+literal were one static object program-wide, `s == "lit"` could answer from the pointer: equal pointers
+mean equal, and when `s` is known to be an interned literal, different pointers mean different. A
+stronger version would keep a field that only ever holds literals as a small integer id. I measured
+both before writing any compiler code. Neither pays, so the compiler is unchanged.
+
+### What already holds
+
+- **Copies of literals.** Copying a literal is already free. A literal is `{data, len, cap 0}`, and
+  `vu_str_copy` returns cap-0 text as it is, with no malloc.
+- **Shared literal data.** The literal's bytes are a C string literal. The C compiler merges equal
+  literals within a file, so in a one-file build `n.k == "name"` usually compares the same address
+  the node holds.
+
+### Counts
+
+Every `vu_str_eq_lit` call was classified by an instrumented build of each program's C (one-file
+builds, `VU_SPLIT=off`). Categories:
+
+- `cap0 same ptr`: static text at the literal's own address;
+- `cap0 other ptr`: static text, same length, another address;
+- `owned`: any other cap, same length;
+- `len differs`: the compare stops at the length.
+
+| program | calls | len differs | cap0 same ptr (equal) | cap0 other ptr: equal / not | owned: equal / not |
+|---|---|---|---|---|---|
+| vuc check vuc.vu | 30.32M | 19.61M | 5.36M | 3,991 / 4.05M | 0.32M / 0.97M |
+| vjq (jq.test) | 6.80M | 4.32M | 1.75M | 144k / 492k | 22k / 67k |
+| vlint (1 thread) | 4.78M | 3.76M | 204k | 4,065 / 1,902 | 392k / 418k |
+| vlint type-aware | 2.35M | 1.43M | 648k | 74k / 2,980 | 75k / 116k |
+| vgolint -j 1 | 4.74M | 4.22M | 55k | 170 / 7,351 | 60k / 395k |
+| vtsc | 3.43M | 3.03M | 272k | 471 / 62k | 42k / 19k |
+| vknip | 0.91M | 0.78M | 77k | 844 / 16k | 23k / 12k |
+
+- Only vuc makes enough of these calls to matter: 30M compares against 1.51 G instructions. The
+  other programs make 1–7M against 2–11 G.
+- Two thirds of vuc's compares stop at the length test (three instructions), which no representation
+  makes cheaper.
+- The compares about 1.8 cycles each (10.5% of 530M cycles in round 16A's profile, over 30M calls).
+  They are already cheap; there are just many of them.
+
+**Cap 0 does not mean "a literal".** Some static text has the same bytes as a literal at another
+address: pieces of static text keep cap 0 (`vu_str_piece` of `"fn(Str, Int) -> Str"` gives `"Str"`
+inside it). In vuc check there are 3,991 such compares, mostly `Str`, `Int`, `~void` and `Byte` cut
+out of the built-ins' signature strings.
+
+I tried "pointer differs and cap 0 ⇒ not equal" in vuc's C. vuc then failed to check itself, with
+a panic at vuc.vu:4958. So "decided by pointer" would need a cap marker of its own for interned
+literals, and every `cap == 0` test in the runtime and the emitted C would have to accept it.
+
+### Variant (a)+(b), measured on vuc's own C
+
+Each variant is a patched `vu_str_eq_lit` in the emitted C of vuc. I checked a frozen vuc.vu,
+median of 5 alternated runs. The emitted C of vuc.vu was identical for all of them (md5).
+
+| variant | instructions | cycles |
+|---|---|---|
+| (b1) `data == lit` ⇒ equal, before the bytes | +1.08% | -0.12% (noise) |
+| (b2) ideal: also "cap 0 and other pointer ⇒ not equal"; pieces of static text made views (cap -1) so it is correct, against the same build without the shortcut | +0.73% | +1.63% |
+| (b2) against the unpatched build | +0.81% | +3.67% |
+
+Comparing pointers costs more than comparing bytes:
+
+- Each literal's address takes two instructions to form (adrp+add on ARM64). The bytes it replaces
+  are one or two loads from static data already in L1, against immediates.
+- The pointer tests break clang's switch over a chain of literals: it switches on the length, then
+  on the loaded bytes.
+
+### Variant (c), estimated
+
+Variant (c) keeps a field that only ever holds literals as an integer id, so `==` is an integer
+compare. It saves nothing on the 19.6M compares that stop at the length. On the 10.7M same-length
+compares it saves about 5 instructions each: about 54M instructions, 3.6% of vuc check. That is
+an upper bound, if every compared field qualified. For vjq it is about 0.6%, and below 0.2% for the
+rest.
+
+vuc's hot field (`Node.k`) reaches its values through parameters (`anode(k, line)`), returns
+(`tok_kind`), `+ ""` copies and token lists. So the analysis would have to be interprocedural, and
+the field's representation would change everywhere a Str goes: string methods, map keys, Str
+parameters, views, JSON, printing, FFI. That is a large and risky change for at most about 2–3% in
+one program. I didn't implement it.
+
+### Tests
+
+`tests/targeted/4600_lit_identity.vu` pins what any later attempt must keep:
+
+- a piece of a static literal equal to another literal (same bytes, different address), on either
+  side and through a Str parameter;
+- runtime-built and split text equal to literals, and struct fields from literals, calls and
+  concatenations;
+- an `own` parameter changed after taking a literal;
+- map keys from literals, pieces and built text;
+- empty strings from a literal and from an empty piece;
+- escapes, NUL and UTF-8;
+- a literal kept while its variable is appended to, and characters.
+
+It passed try.sh (run, sanitizers, C audit), a `VU_SPLIT=always VU_SPLIT_LINES=200` build, and
+run_targeted.sh.
