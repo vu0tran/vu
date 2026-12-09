@@ -44,6 +44,10 @@ type Parser:
   # quiet off, which reports the error)
   quiet: Bool = false
   dead: Bool = false
+  # (the last node id before the function being parsed: the names the parallel forms of its loops make
+  # (parmap__LO<k>...) count from it, so that an edit above the function, which shifts the ids of the
+  # nodes below it, leaves its C as it was: a split build compiles only what the edit changed)
+  fbase: Int = 0
 
 # ============================================================================ errors
 
@@ -63,6 +67,13 @@ fn json_str(s: Str) -> Str:
 # A line number also says which file it is in: (file index << 24) | line, the main file being 0.
 fn lnum(line: Int) -> Int:
   return line & 16777215
+
+# A line number as the generated C passes it to the runtime (a check's report, VU_AT): VU_L(line),
+# which the header defines as the number itself. A split build rewrites them per function, relative
+# to a base kept in a table of its own (sp_lines), so that lines shifted by an edit above a function
+# leave its C, and its kept object, as they were.
+fn lnc(line: Int) -> Str:
+  return "VU_L({line})"
 
 # A name as it's written in the program: geo__area is geo.area.
 # Only names from modules start with a letter and contain '__', and the first '__' ends the module's
@@ -1448,6 +1459,7 @@ fn parse_type_params_b(var p: Parser, var bounds: [Str]) -> [Str]:
   return ps
 
 fn parse_fn(var p: Parser) -> Node:
+  p.fbase = p.nid
   let ln = take_line(&p)
   var f = new_node(&p, "fn", ln)
   if at(p, "op") and op_word(p.toks[min(p.i, p.toks.len - 1)].v) != "":
@@ -1784,7 +1796,7 @@ fn unord_zero(var p: Parser, sum: Str, line: Int) -> Node:
 # The 8 partials of one run of passes lo..hi (lo_e and hi_e: evaluated once), sums accs: the rewrite
 # described above. The tail loop takes body's own ids (a caller using one body twice copies it first).
 fn unord_lanes(var p: Parser, lo_e: Node, hi_e: Node, lv: Str, body: Node, accs: [Str], line: Int) -> Node:
-  let id = p.nid + 1
+  let id = p.nid + 1 - p.fbase
   let lo = "unordered__lo{id}"
   let hi = "unordered__hi{id}"
   let m = "unordered__m{id}"
@@ -1958,7 +1970,7 @@ fn unordered_loop(var p: Parser, node: Node) -> Node:
     perr(&p, line, "an unordered loop needs a sum to split: a variable from outside the loop changed only by += or -= (s += xs[i])")
     return blank_node()
   unord_uses(&p, body, accs)
-  let id = p.nid + 1
+  let id = p.nid + 1 - p.fbase
   let lo = "unordered__LO{id}"
   let hi = "unordered__HI{id}"
   let nch = "unordered__NCH{id}"
@@ -2201,7 +2213,7 @@ fn parmap_wrap(var p: Parser, own node: Node) -> Node:
   # with other ends (0..ast.count(t, n)): in the parallel form, the value or the ends in variables
   # first, each computed once, and the loop through those (its one-chunk form too: pm_form's cold).
   var pre: [Node] = []
-  let pnode = pm_bound(node, p.nid + 1, &pre)
+  let pnode = pm_bound(node, p.nid + 1 - p.fbase, &pre)
   if pm_cant(pnode, outs) != "": return node
   var w = new_node(&p, "if", line)
   w.op = "parmap"
@@ -2298,7 +2310,7 @@ fn pm_form(var p: Parser, node: Node, outs: [Str], pre: [Node]) -> Node:
   let isr = node.k == "range"
   let line = node.line
   let body = node.kids[node.kids.len - 1]
-  let id = p.nid + 1
+  let id = p.nid + 1 - p.fbase
   let nch = "parmap__NCH{id}"
   let lo = "parmap__LO{id}"
   let hi = "parmap__HI{id}"
@@ -2536,7 +2548,7 @@ fn parelem_wrap(var p: Parser, own node: Node, outs: [Str]) -> Node:
   r.kids.push(copy_node(node.kids[1]))
   r.kids.push(pm_copy(&p, node.kids[node.kids.len - 1], [], [], true))
   var par = anode("block", line)
-  let id = p.nid + 1
+  let id = p.nid + 1 - p.fbase
   let ok = "parelem__OK{id}"
   if rmw:
     # (it reads what it writes: each output copied aside first; a panic in any chunk (caught) puts
@@ -2650,7 +2662,7 @@ fn pr_copy(var p: Parser, e: Node, accs: [Str], ss: [Str], as_: [Str]) -> Node:
     if at >= 0:
       let line = e.line
       if kd == "+":
-        let t = "parred__T{p.nid + 1}"
+        let t = "parred__T{p.nid + 1 - p.fbase}"
         var ks: [Node] = []
         let v1 = pr_copy(&p, e.kids[1], accs, ss, as_)
         ks.push(unord_let(&p, t, false, v1, line))
@@ -2680,7 +2692,7 @@ fn parred_wrap(var p: Parser, own node: Node, accs: [Str], kinds: [Str]) -> Node
   let body = copy_node(node.kids[node.kids.len - 1])
   if pm_bad(body) != "" or pr_uses(body, accs) != "" or not pm_work(body, []): return node
   let line = node.line
-  let id = p.nid + 1
+  let id = p.nid + 1 - p.fbase
   let lo = "parred__LO{id}"
   let hi = "parred__HI{id}"
   let nch = "parred__NCH{id}"
@@ -2841,7 +2853,7 @@ fn pf_find_at(node: Node) -> Int:
 fn parfind_wrap(var p: Parser, own node: Node, fi: Int) -> Node:
   let isr = node.k == "range"
   let line = node.line
-  let id = p.nid + 1
+  let id = p.nid + 1 - p.fbase
   let lo = "parfind__LO{id}"
   let hi = "parfind__HI{id}"
   let nch = "parfind__NCH{id}"
@@ -3090,7 +3102,7 @@ fn parpipe_wrap(var p: Parser, own node: Node) -> Node:
   if eid == 0: return node
   let e = pp_find(node.kids[bi], eid)
   let line = node.line
-  let id = p.nid + 1
+  let id = p.nid + 1 - p.fbase
   let lo = "parpipe__LO{id}"
   let hi = "parpipe__HI{id}"
   let nch = "parpipe__NCH{id}"
@@ -3865,7 +3877,7 @@ fn parse_destructure(var p: Parser) -> Node:
     return blank_node()
   var d = new_node(&p, "dlet", t.line)
   var h = new_node(&p, "let", t.line)
-  h.name = "tup__{h.id}"
+  h.name = "tup__{h.id - p.fbase}"
   if accept_op(&p, ":"): h.ty = parse_type(&p)
   expect(&p, "op", "=", "'=' (variables must be given a value)")
   var e = parse_expr(&p)

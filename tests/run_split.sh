@@ -114,9 +114,40 @@ r=$(python3 split_state.py "$work/st/main.vu" 2>&1); rc=$?
 "$VU" build "$src" --emit-c "$work/b.c" -o "$work/vuc3" >/dev/null 2>&1
 cmp -s "$work/a.c" "$work/b.c"; check "the split-built compiler writes the same C as the installed one" $? "$(diff "$work/a.c" "$work/b.c" | head -5)"
 # optimized builds are split too: the compiler built that way writes the same C
-VU_SPLIT=always "$VU" build "$src" -o "$work/vuc5" 2>"$work/e5"; rc=$?
+# (built from a copy of its source, which the edits below change)
+mkdir -p "$work/c3"; cp "$src" "$work/c3/vuc.vu"
+s=$(now); VU_SPLIT=always "$VU" build "$work/c3/vuc.vu" -o "$work/vuc5" 2>"$work/e5"; rc=$?; t5=$(since $s)
+oslot=$(ls -td "$XDG_CACHE_HOME"/vu/parts/*/ | head -1)  # (its parts, before vuc5 makes others)
 "$work/vuc5" build "$src" --emit-c "$work/c.c" -o "$work/vuc6" >/dev/null 2>&1
 [ $rc -eq 0 ] && cmp -s "$work/c.c" "$work/b.c"; check "an optimized split build of the compiler writes the same C" $? "rc=$rc $(head -3 "$work/e5") $(diff "$work/c.c" "$work/b.c" | head -5)"
+# optimized rebuilds after edits (in the copy), counting the objects made: lines added at the top of a
+# function near the start of the file, which shift the lines of every function below it, compile the
+# part the function was in, the part of the functions edited lately (it goes there, still counted where
+# it was, so no cut moves), the table of line bases (each function's lines are its key and an offset)
+# and the part that builds the checker's state (its fields' default values, written below the edit,
+# keep their lines as numbers); editing that function again compiles only the part of the functions
+# edited lately; a function added above it, the same few; the C of a rebuilt compiler is the same
+nobj() { ls "$oslot" | grep -c '\.o$'; }
+orebuild() {  # name, the most parts it may compile
+  local n0 t; n0=$(nobj); s=$(now); VU_SPLIT=always "$VU" build "$work/c3/vuc.vu" -o "$work/vuc7" 2>"$work/e7"; rc=$?; t=$(since $s)
+  local n=$(( $(nobj) - n0 )); echo "the compiler, optimized: $1: $n parts, $t s (cold $t5 s)"
+  [ $rc -eq 0 ] && [ $n -le $2 ]; check "an optimized rebuild after $1 compiles at most $2 parts" $? "rc=$rc, $n parts $(head -3 "$work/e7")"
+}
+lq="fn lex_q(ctx: Ctx, src: Str, at_line: Int, base: Int, quiet: Bool) -> [Tok]:"
+edit "$work/c3/vuc.vu" "$lq" "$lq
+  var unused_a = 1
+  unused_a += 1
+  unused_a += 2"
+orebuild "lines added near the start" 4
+edit "$work/c3/vuc.vu" "  unused_a += 2" "  unused_a += 3"
+orebuild "the same function edited again" 1
+edit "$work/c3/vuc.vu" "$lq" "fn unused_fn(a: Int) -> Int:
+  return a * 3
+
+$lq"
+orebuild "a function added near the start" 4
+"$work/vuc7" build "$src" --emit-c "$work/d.c" -o "$work/vuc8" >/dev/null 2>&1
+cmp -s "$work/d.c" "$work/b.c"; check "the compiler rebuilt after the edits writes the same C" $? "$(diff "$work/d.c" "$work/b.c" | head -5)"
 # and every example, optimized, prints the same split and whole
 for f in ../examples/*.vu; do
   a=$(sed -n '3s/^# args: //p' "$f")

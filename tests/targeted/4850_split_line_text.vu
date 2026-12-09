@@ -1,0 +1,18 @@
+# attack: text that looks like what a split build rewrites or drops (VU_L(7), a base vu_lb_..., #line directives on lines of their own, the markers) in strings, multi-line strings and interpolations, kept as written, and an index check's line taken from a function's base in a split build
+# expect: output VU_L(7) (vu_lb_fn_main + 3) |#line 12 "x.vu"| /* vu-part */ VU_L() VU_L(12a) 3 [VU_L(1)] 8
+fn pick(xs: [Int], i: Int) -> Int:
+  return xs[i]
+
+fn shown(n: Int) -> Str:
+  return "[VU_L({n})]"
+
+fn main():
+  let a = "VU_L(7)"
+  let b = "(vu_lb_fn_main + 3)"
+  let c = """
+#line 12 "x.vu"
+"""
+  let d = "/* vu-part */"
+  let e = "VU_L() VU_L(12a)"
+  let xs = [1, 2, 3]
+  print(a + " " + b + " |" + c.strip() + "| " + d + " " + e + " {pick(xs, 2)} " + shown(1) + " {"VU_L(9)".len + 1}")

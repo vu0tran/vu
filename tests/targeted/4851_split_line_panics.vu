@@ -1,0 +1,29 @@
+# attack: a panic five calls deep, after checks of other kinds passed in each caller (an index, a slice, an overflow guard, a division, a map lookup), the functions far apart in the file: the message and every line of the backtrace the same in a split build, where each function's lines are its base plus an offset
+# expect: panic integer overflow
+fn step5(x: Int) -> Int:
+  let big = 9223372036854775807 - 3
+  return big + x
+
+fn step4(m: {Str: Int}, x: Int) -> Int:
+  let v = m["k"]
+  return step5(v + x)
+
+fn step3(s: Str, x: Int) -> Int:
+  let t = s[1..3]
+  var m: {Str: Int} = {}
+  m["k"] = t.len
+  return step4(m, x)
+
+fn step2(xs: [Int], x: Int) -> Int:
+  let y = xs[x] / 2
+  return step3("hello", y + 1)
+
+fn step1(x: Int) -> Int:
+  var xs: [Int] = []
+  for i in 0..10: xs.push(i * 3)
+  let r = step2(xs, x)
+  return r
+
+fn main():
+  print("{step1(1)}")
+  print("{step1(2)}")

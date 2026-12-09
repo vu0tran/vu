@@ -1,0 +1,645 @@
+# attack: 24 functions, each with a parallel comprehension (map and filter), an unordered sum, a par loop writing elements, a tuple taken apart, a closure and a nested function, and a generic function with a par loop instantiated twice: the C names these make (par loop functions, tried loops' flags, the parser's parallel forms' variables, tuples) are numbered within each function, and copies of a function generated under its name are told apart; split and whole the same
+# expect: output 285577781 2248500 2249250
+fn work0(x: Int) -> Int:
+  var h = x + 0
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair0(n: Int) -> (Int, Int):
+  return n / 1, n % 2
+
+fn f0(n: Int) -> Int:
+  let a = [work0(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair0(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 0]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work1(x: Int) -> Int:
+  var h = x + 1
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair1(n: Int) -> (Int, Int):
+  return n / 2, n % 3
+
+fn f1(n: Int) -> Int:
+  let a = [work1(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair1(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 1]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work2(x: Int) -> Int:
+  var h = x + 2
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair2(n: Int) -> (Int, Int):
+  return n / 3, n % 4
+
+fn f2(n: Int) -> Int:
+  let a = [work2(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair2(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 2]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work3(x: Int) -> Int:
+  var h = x + 3
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair3(n: Int) -> (Int, Int):
+  return n / 4, n % 5
+
+fn f3(n: Int) -> Int:
+  let a = [work3(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair3(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 0]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work4(x: Int) -> Int:
+  var h = x + 4
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair4(n: Int) -> (Int, Int):
+  return n / 5, n % 6
+
+fn f4(n: Int) -> Int:
+  let a = [work4(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair4(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 1]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work5(x: Int) -> Int:
+  var h = x + 5
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair5(n: Int) -> (Int, Int):
+  return n / 6, n % 7
+
+fn f5(n: Int) -> Int:
+  let a = [work5(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair5(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 2]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work6(x: Int) -> Int:
+  var h = x + 6
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair6(n: Int) -> (Int, Int):
+  return n / 7, n % 8
+
+fn f6(n: Int) -> Int:
+  let a = [work6(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair6(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 0]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work7(x: Int) -> Int:
+  var h = x + 7
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair7(n: Int) -> (Int, Int):
+  return n / 8, n % 9
+
+fn f7(n: Int) -> Int:
+  let a = [work7(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair7(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 1]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work8(x: Int) -> Int:
+  var h = x + 8
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair8(n: Int) -> (Int, Int):
+  return n / 9, n % 10
+
+fn f8(n: Int) -> Int:
+  let a = [work8(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair8(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 2]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work9(x: Int) -> Int:
+  var h = x + 9
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair9(n: Int) -> (Int, Int):
+  return n / 10, n % 11
+
+fn f9(n: Int) -> Int:
+  let a = [work9(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair9(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 0]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work10(x: Int) -> Int:
+  var h = x + 10
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair10(n: Int) -> (Int, Int):
+  return n / 11, n % 12
+
+fn f10(n: Int) -> Int:
+  let a = [work10(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair10(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 1]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work11(x: Int) -> Int:
+  var h = x + 11
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair11(n: Int) -> (Int, Int):
+  return n / 12, n % 13
+
+fn f11(n: Int) -> Int:
+  let a = [work11(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair11(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 2]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work12(x: Int) -> Int:
+  var h = x + 12
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair12(n: Int) -> (Int, Int):
+  return n / 13, n % 14
+
+fn f12(n: Int) -> Int:
+  let a = [work12(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair12(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 0]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work13(x: Int) -> Int:
+  var h = x + 13
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair13(n: Int) -> (Int, Int):
+  return n / 14, n % 15
+
+fn f13(n: Int) -> Int:
+  let a = [work13(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair13(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 1]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work14(x: Int) -> Int:
+  var h = x + 14
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair14(n: Int) -> (Int, Int):
+  return n / 15, n % 16
+
+fn f14(n: Int) -> Int:
+  let a = [work14(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair14(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 2]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work15(x: Int) -> Int:
+  var h = x + 15
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair15(n: Int) -> (Int, Int):
+  return n / 16, n % 17
+
+fn f15(n: Int) -> Int:
+  let a = [work15(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair15(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 0]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work16(x: Int) -> Int:
+  var h = x + 16
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair16(n: Int) -> (Int, Int):
+  return n / 17, n % 18
+
+fn f16(n: Int) -> Int:
+  let a = [work16(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair16(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 1]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work17(x: Int) -> Int:
+  var h = x + 17
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair17(n: Int) -> (Int, Int):
+  return n / 18, n % 19
+
+fn f17(n: Int) -> Int:
+  let a = [work17(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair17(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 2]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work18(x: Int) -> Int:
+  var h = x + 18
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair18(n: Int) -> (Int, Int):
+  return n / 19, n % 20
+
+fn f18(n: Int) -> Int:
+  let a = [work18(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair18(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 0]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work19(x: Int) -> Int:
+  var h = x + 19
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair19(n: Int) -> (Int, Int):
+  return n / 20, n % 21
+
+fn f19(n: Int) -> Int:
+  let a = [work19(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair19(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 1]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work20(x: Int) -> Int:
+  var h = x + 20
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair20(n: Int) -> (Int, Int):
+  return n / 21, n % 22
+
+fn f20(n: Int) -> Int:
+  let a = [work20(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair20(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 2]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work21(x: Int) -> Int:
+  var h = x + 21
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair21(n: Int) -> (Int, Int):
+  return n / 22, n % 23
+
+fn f21(n: Int) -> Int:
+  let a = [work21(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair21(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 0]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work22(x: Int) -> Int:
+  var h = x + 22
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair22(n: Int) -> (Int, Int):
+  return n / 23, n % 24
+
+fn f22(n: Int) -> Int:
+  let a = [work22(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair22(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 1]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn work23(x: Int) -> Int:
+  var h = x + 23
+  for j in 0..20:
+    h = (h * 31 + j) % 1000003
+  return h
+
+fn pair23(n: Int) -> (Int, Int):
+  return n / 24, n % 25
+
+fn f23(n: Int) -> Int:
+  let a = [work23(i) for i in 0..n]
+  var s = 0
+  unordered for i in 0..n: s += a[i] % 1000
+  var out = [0] * n
+  par for i in 0..n:
+    out[i] = a[i] % 7
+  let (p, q) = pair23(n)
+  let add = fn(x: Int) -> Int => x + p
+  fn twice(x: Int) -> Int:
+    return x
+  var t = 0
+  for x in out: t += x
+  let b = [x for x in a if x % 3 == 2]
+  return (s + t + add(twice(q)) + b.len) % 1000000007
+
+fn half_sum[T](xs: [T], h: fn(T) -> T) -> T:
+  var out = [xs[0]] * xs.len
+  par for i in 0..xs.len:
+    out[i] = h(xs[i])
+  var s = out[0]
+  for i in 1..out.len: s = s + out[i]
+  return s
+
+fn main():
+  var total = 0
+  let n = 3000
+  total = (total * 31 + f0(n)) % 1000000007
+  total = (total * 31 + f1(n)) % 1000000007
+  total = (total * 31 + f2(n)) % 1000000007
+  total = (total * 31 + f3(n)) % 1000000007
+  total = (total * 31 + f4(n)) % 1000000007
+  total = (total * 31 + f5(n)) % 1000000007
+  total = (total * 31 + f6(n)) % 1000000007
+  total = (total * 31 + f7(n)) % 1000000007
+  total = (total * 31 + f8(n)) % 1000000007
+  total = (total * 31 + f9(n)) % 1000000007
+  total = (total * 31 + f10(n)) % 1000000007
+  total = (total * 31 + f11(n)) % 1000000007
+  total = (total * 31 + f12(n)) % 1000000007
+  total = (total * 31 + f13(n)) % 1000000007
+  total = (total * 31 + f14(n)) % 1000000007
+  total = (total * 31 + f15(n)) % 1000000007
+  total = (total * 31 + f16(n)) % 1000000007
+  total = (total * 31 + f17(n)) % 1000000007
+  total = (total * 31 + f18(n)) % 1000000007
+  total = (total * 31 + f19(n)) % 1000000007
+  total = (total * 31 + f20(n)) % 1000000007
+  total = (total * 31 + f21(n)) % 1000000007
+  total = (total * 31 + f22(n)) % 1000000007
+  total = (total * 31 + f23(n)) % 1000000007
+  var xs: [Int] = []
+  var fs: [Float] = []
+  for i in 0..n:
+    xs.push(i)
+    fs.push(float(i))
+  let gi = half_sum(xs, fn(x: Int) -> Int => x / 2)
+  let gf = half_sum(fs, fn(x: Float) -> Float => x * 0.5)
+  print("{total} {gi} {int(gf)}")

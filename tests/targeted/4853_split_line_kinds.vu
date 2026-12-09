@@ -1,0 +1,30 @@
+# attack: lines a split build writes as a function's key and an offset, looked up when reported: a panic in a par loop's body three lines below the loop (its function has #line only for the loop's first line), in a function that builds a struct with field defaults written far above it; the same report split and whole (run_split.sh), and in JSON
+# expect: panic index 3 out of bounds for a list of length 3
+type Cfg:
+  xs: [Int] = [1, 2, 3]
+  pick: Int = 7
+
+fn far_filler(a: Int) -> Int:
+  var s = a
+  for i in 0..10:
+    s += i * 3
+  return s
+
+fn chunked(n: Int, ys: [Int]) -> Int:
+  var out = [0] * n
+  par for i in 0..n:
+    let a = i * 2
+    let b = a + 1
+    out[i] = a + b + ys[i]
+  var t = 0
+  for v in out: t += v
+  return t
+
+fn build(k: Int) -> Int:
+  let c = Cfg()
+  let total = chunked(k, c.xs) + far_filler(k)
+  print("{total}")
+  return c.xs[c.pick]
+
+fn main():
+  print("{build(1000)}")
