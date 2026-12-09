@@ -1,0 +1,19 @@
+# attack: an Int sum run in parallel whose pass 70000 runs a while before it panics, while another thread (the loop's own or a worker) takes the chunk of pass 180000, which runs for hours (the loop in order never reaches it): the chunks up to the failing one run again in order, so the program stops with pass 70000's panic instead of hanging
+# expect: panic pass 70000 failed
+fn term(i: Int) -> Int:
+  if i == 70000:
+    var y = 1
+    for k in 0..100000000: y = (y * 3 + 1) % 1000003
+    if y >= 0: panic("pass {i} failed")
+  var x = i % 1000
+  var steps = 12
+  if i == 180000: steps = 1000000000000
+  for k in 0..steps:
+    x = (x * 3 + 1) % 1000003
+  return x
+
+fn main():
+  var s = 0
+  for i in 0..250000:
+    s += term(i)
+  print("not reached {s}")

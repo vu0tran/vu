@@ -1772,6 +1772,14 @@ chunks, or inside the pass it runs again, run as written. When a chunk panics th
 written from its start, so a panic before the first hit stops the program as in order and one after
 it never happens.
 
+A chunk the loop in order would never reach (after a failing pass) may already be running on another
+thread when the failure is seen. For sums, counts, mins, maxes and searches, once such a chunk has
+held the loop up for 10 ms, a free thread runs the chunks up to the failing one again, in order (a
+sum's chunks from the sum so far), so a panic or `exit` there stops the program as in order even if
+that later pass never ends. What doesn't stop the program there (a search's hit before the failure,
+an `eprint`), and a failure in a pipeline or in an element loop that reads what it writes, still wait
+for the later pass to end: one that never ends holds the loop up where the loop in order goes on.
+
 **Pipelines.** Any other loop (`for i in a..b`, or `for x in xs` over a list, with no `break`,
 `return` or `try`) whose statements, before any one with a `continue` in it, make a call of a pure
 function on every pass, with arguments that mention the loop's variable and nothing the loop changes
@@ -1821,7 +1829,10 @@ arithmetic, none of which can panic. The tree can't change while `t` is borrowed
 so the calls reach separate nodes: the result is the same as in order. Panics come out as in order
 too: a call on another thread that panics is caught there, and run again on the caller's thread when
 the calls in order would reach it; it panics there with the same message. A panic in the first call
-comes first, as it would in order.
+comes first, as it would in order. A thread waiting for a call helps only with the calls queued under
+it, and a call later in order than a failed one, still running, doesn't hold up the panic: after
+10 ms the failed call (or the outermost call still waited for whose caller isn't itself a queued call)
+runs again in order on the thread that caught the failure.
 
 A function whose parameters (at most 7) are all Int, Float or Bool, with no tree, does the same for two
 statements in a row `n += f(a...)`:

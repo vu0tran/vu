@@ -1,0 +1,25 @@
+# attack: parallel recursion whose leaf 40000 runs a while and then writes a note with eprint (a queued call's eprint jumps out and the call runs again in order), while leaf 40200, later in order, runs 0.7 s: the result is the one in order (and the note, on stderr, is written once: checked by hand)
+# expect: output sum 32536778304
+fn slow(n: Int) -> Int:
+  var y = 1
+  for k in 0..n: y = (y * 3 + 1) % 1000003
+  return y
+
+fn leaf(i: Int) -> Int:
+  var x = i % 1000
+  if i == 40000 and slow(60000000) >= 0: eprint("note {i}")
+  if i == 40200 and slow(150000000) < 0: return 0
+  for k in 0..200:
+    x = (x * 3 + 1) % 1000003
+  return x
+
+fn count(lo: Int, hi: Int) -> Int:
+  if hi - lo == 1: return leaf(lo)
+  let mid = (lo + hi) / 2
+  var n = 0
+  n += count(lo, mid)
+  n += count(mid, hi)
+  return n
+
+fn main():
+  print("sum {count(0, 65536)}")

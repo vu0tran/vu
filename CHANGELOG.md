@@ -14854,3 +14854,78 @@ Attack rounds:
   loop as written runs again only after every thread has left the job (sumslow in the scratchpad:
   5 runs of 5 with 2 and 4 threads). In order it stops at the panic. The fix needs those reruns not to
   wait for later chunks; left for a round of its own.
+
+## Round 21A: panics behind a pass that never ends, in sums, searches and parallel recursion (branch vu-r21a)
+
+20G left one hang (its "not fixed" part): an Int sum or search run on the pool (`vu_par_run_try`,
+chunks through `vu_rt_one`) whose failing pass is slow while another thread takes a later chunk that
+never ends. Its chunks catch their own panics, and the loop as written, which stops at the panic, ran
+only once every thread had left the job. sumslow (20G's scratch program) hung 5 of 5 times with 2 and
+4 threads. The same class turned up in parallel recursion (`n += f(lo, mid); n += f(mid, hi)`): a
+leaf that panics slowly, a later leaf that never ends.
+
+**Sums, counts, mins, maxes and searches.** A chunk's failure is now noted as the job's (`fail`, as
+for unordered loops), and once a thread has stayed in a chunk for `VU_DET_GRACE` (10 ms) after the
+failure, with every chunk before the failing one finished, the chunks up to the failing one run
+again, in order, on a free thread (`vu_rt_det`): the caller in its wait, or, when the caller itself
+is in a later chunk, the worker that caught the failure (`vu_rt_watch`, as 20G's `vu_ap_rerun`).
+The chunks are pure; a panic or exit there stops the program as the loop in order would. To make that
+exact for sums, a sum's chunk starts from `parred__s0` (0, or in that run the sum so far: the loop's
+own before chunk 0, the chunk before's after it), so an overflow comes at the pass and line where the
+loop in order overflows (5203, 5207: the running sum overflows before the failing pass, though no
+chunk's own sum does), and a chunk's absolute sum no longer panics (`vu_red_aadd` saturates, and the
+sums then don't fit, so the loop runs as written, as before when it overflowed). What doesn't stop the
+program there leaves the result to the loop as written, as before: a search's hit before the failing
+chunk (`vu_find_hit` notes it), an `eprint` (it jumps back, so its line is written once, by the loop as
+written), or no failure at all (a chunk's own sum overflowing where the loop's doesn't: 5204).
+
+**Parallel recursion.** Three things held the failed call up. (1) The thread that caught a queued
+call's panic waited for the calls the abandoned frames had queued and another thread was running
+before it marked the call failed; one later in order might never end. Now those no thread took are
+taken back (st 5), the others keep their records, the failure is marked first, and they are waited
+for after (`vu_fj_abandon`, marked `joined -1`: no one will wait for them). (2) A caller waiting for
+a call helped by running any deeper queued call, so it could run one that the failed call had queued,
+later in order, and never come back. Now it helps only with calls queued under the one it waits for
+(`parent`, `vu_fj_under`). (3) A caller stuck that way, or waiting inside a queued call of its own:
+after 10 ms the thread that caught the failure follows the waiting callers (`joined`, `jrec`) up to one
+waiting on a thread that runs no queued call (everything before it in order has run) and runs that call
+again there, uncaught (`vu_fj_rerun`): the failed call itself, its result then the caller's, or an
+outer one still running elsewhere, as a probe whose result is thrown away and whose `eprint` jumps back
+(`vu_fj_probe`). Its panic or exit stops the program as in order.
+
+Measured (macOS, M1 Max, release builds, `timeout`): the old runtime hangs on 5200-5203, 5207 and
+5208 with 2, 4 and 10 threads, and on 5205 with 10; the new one gives the panic of the loop in order
+every time (each run 3+ times at 2, 4 and 10 threads, plus 1 thread for the expected output). 5205
+with the later leaf 200 after the failing one, at 10 threads: the old runtime hung 4 of 4 runs; with
+(1) and (3) 1 of 3, then 5 of 8 with the probes; with `joined -1` 4 of 10; with (2) 0 of 10. The
+final sweep (later leaf 8 to 20,000 after the failing one, 2, 4 and 10 threads, 54 runs): no hang. The `--debug` backtraces of 5200 and 5205 are the same at 1, 2, 4 and 10
+threads. Speed: the default bench set against base-6d208bb9 (3 runs) moved -0.16% to +0.07%
+(instructions); a parallel sum/max/search program and a parallel recursion of 2.6 M leaves at 4
+threads: the same instructions and wall time within noise, the same output.
+
+Attack rounds:
+- Round 1 (5200-5206, `exit(7)` and `eprint` in the slow pass by hand, ASan via try.sh, TSan at 2, 4
+  and 10 threads, `--debug`): sums, max/count, searches and the overflow-first sum pass. 5205 (parallel
+  recursion) still hung at 10 threads: found (1), (2), (3) above in turn, from `sample` stacks and a
+  print of the waiting chain (a record failed with no caller ever coming: one the abandoned frames
+  had queued, now `joined -1`). TSan then reported a race between `vu_fj_join` writing `jrec` and
+  the watcher reading it on a record being reused (1711 at 4 and 10 threads): the chain is now read
+  with atomics, a probe's arguments copied only while the call still runs and still waited for,
+  and its result slot left to its runner. gcc -Wclobbered on `vu_fj_rerun`: the probe moved to a
+  function of its own.
+- Round 2 (5207: two sums, one with `-=` overflowing first in order, and a count; 5208: a search over
+  a list that returns from its function; both hang on the old runtime): found nothing. TSan (2, 4, 10
+  threads, 3 runs each of 5200, 5204, 5205, 5206, 1711, 5181): no reports. run_quick on par, panic,
+  sum, search, fj, autopar, find, red_, count, _max, _min, 520, tree, rec: 439 passed.
+
+Not fixed (documented in SPEC.md): a pipeline's calls (`vu_par_run_pipe`) and an element loop that
+reads what it writes (`vu_par_run_try_ck`) still wait for every chunk after a failure: the loop as
+written does what the pipeline's chunks don't (prints, pushes, other statements that may panic first),
+and an element loop's chunks change their outputs, so running their chunks again isn't the loop in
+order (a pipeline version of sumslow, xpipe in the scratchpad, still hangs with 2 and 4 threads). A
+search whose hit comes before a pass that never ends, with no panic at all (findslow in the scratchpad),
+hangs too: the caller can't leave a job whose chunks still read its lists and write its results, so
+only an end of the program (a panic or exit) can skip that wait. The same for an `eprint` before the
+failure, and in parallel recursion for a probe that passes. A rerun on a worker has the worker's
+stack: a recursion that overflows it there but not on the main thread panics where the loop in order
+wouldn't (as 20G's reruns).

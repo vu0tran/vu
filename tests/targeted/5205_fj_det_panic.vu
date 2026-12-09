@@ -1,0 +1,24 @@
+# attack: parallel recursion (n += count(lo, mid); n += count(mid, hi)) whose leaf 40000 runs a while before it panics while leaf 40200, later in order, runs for hours: the threads waiting for the failed call (or helping with the calls it queued) no longer wait for the later leaf, and the failed call runs again in order where its caller waits, so the program stops with leaf 40000's panic instead of hanging
+# expect: panic leaf 40000 failed
+fn leaf(i: Int) -> Int:
+  var x = i % 1000
+  var steps = 200
+  if i == 40000:
+    var y = 1
+    for k in 0..60000000: y = (y * 3 + 1) % 1000003
+    if y >= 0: panic("leaf {i} failed")
+  if i == 40200: steps = 1000000000000
+  for k in 0..steps:
+    x = (x * 3 + 1) % 1000003
+  return x
+
+fn count(lo: Int, hi: Int) -> Int:
+  if hi - lo == 1: return leaf(lo)
+  let mid = (lo + hi) / 2
+  var n = 0
+  n += count(lo, mid)
+  n += count(mid, hi)
+  return n
+
+fn main():
+  print("not reached {count(0, 65536)}")

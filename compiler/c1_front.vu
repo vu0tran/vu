@@ -2607,8 +2607,8 @@ fn parelem_wrap(var p: Parser, own node: Node, outs: [Str]) -> Node:
 #         var PM = [m] * NCH                        (each min or max)
 #         par for C in 0..NCH:                      (op "try": a panic caught, not run again)
 #           let CLO = parred__lo(LO, HI, C, NCH); let CHI = parred__lo(LO, HI, C + 1, NCH)
-#           var S = 0; var A = 0; var M = m
-#           for i in CLO..CHI: B'               (s += e: let T = e; S += T; A += abs(T); m = max(m, e): M = max(M, e))
+#           var S = parred__s0(s, PS, C); var A = 0; var M = m   (S: 0, but the sum so far in vu_rt_det)
+#           for i in CLO..CHI: B'               (s += e: let T = e; S += T; A = parred__aadd(A, T); m = max(m, e): M = max(M, e))
 #           PS[C] = S; PA[C] = A; PM[C] = M
 #         if OK: OK = parred__ok()              (no chunk panicked, and the pool ran them)
 #         if OK: OK = parred__fits(s, PA)        (each sum)
@@ -2669,10 +2669,12 @@ fn pr_copy(var p: Parser, e: Node, accs: [Str], ss: [Str], as_: [Str]) -> Node:
         let n1 = unord_name(&p, ss[at], line)
         let n2 = unord_name(&p, t, line)
         ks.push(unord_assign(&p, e.op, n1, n2, line))
+        # (the absolute sum never panics: parred__aadd saturates, and the sums then don't fit)
         let n3 = unord_name(&p, as_[at], line)
+        let n3b = unord_name(&p, as_[at], line)
         let n4 = unord_name(&p, t, line)
-        let ab1 = pr_call(&p, "abs", [n4], line)
-        ks.push(unord_assign(&p, "+=", n3, ab1, line))
+        let ab1 = pr_call(&p, "parred__aadd", [n3b, n4], line)
+        ks.push(unord_assign(&p, "=", n3, ab1, line))
         return unord_scope(&p, ks, line)
       let other = pr_copy(&p, e.kids[1].kids[2].kids[0], accs, ss, as_)
       let m1 = unord_name(&p, ss[at], line)
@@ -2746,7 +2748,9 @@ fn parred_wrap(var p: Parser, own node: Node, accs: [Str], kinds: [Str]) -> Node
   pb.kids.push(alet(chi, false, pm_call("parred__lo", [an(lo, line), an(hi, line), ab("+", an(c, line), ai(1, line), line), an(nch, line)], line), line))
   for j in 0..accs.len:
     if kinds[j] == "+":
-      pb.kids.push(alet(ss[j], true, ai(0, line), line))
+      # (0; when the runtime runs the chunks again in order, parred__s0 gives the sum so far:
+      # vu_rt_det, the loop as written up to a panic)
+      pb.kids.push(alet(ss[j], true, pm_call("parred__s0", [an(accs[j], line), an(ps[j], line), an(c, line)], line), line))
       pb.kids.push(alet(as_[j], true, ai(0, line), line))
     else: pb.kids.push(alet(ss[j], true, an(accs[j], line), line))
   let b2 = pr_copy(&p, body, accs, ss, as_)

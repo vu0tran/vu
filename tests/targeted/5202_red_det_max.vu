@@ -1,0 +1,22 @@
+# attack: an Int max and a count run in parallel whose pass 70000 runs a while before it panics, while another thread takes the chunk of pass 180000, which runs for hours: the chunks up to the failing one run again in order, and the program stops with pass 70000's panic
+# expect: panic pass 70000 failed
+fn term(i: Int) -> Int:
+  if i == 70000:
+    var y = 1
+    for k in 0..100000000: y = (y * 3 + 1) % 1000003
+    if y >= 0: panic("pass {i} failed")
+  var x = i % 1000
+  var steps = 12
+  if i == 180000: steps = 1000000000000
+  for k in 0..steps:
+    x = (x * 3 + 1) % 1000003
+  return x
+
+fn main():
+  var best = 0
+  var n = 0
+  for i in 0..250000:
+    let t = term(i)
+    best = max(best, t)
+    if t > 500000: n += 1
+  print("not reached {best} {n}")
