@@ -14532,3 +14532,30 @@ conditions change the pair, a nested fn and a lambda), 4982 (generic, key kinds)
 spawn), 4984 (elif conditions); expected values from Python models (4983's par and spawn sums too).
 `run_quick.sh map probe fusion nested _pf pf_ entry 496 497 498 499 elif`: 183 passed. The gate
 wasn't run on this branch.
+## Round 19C: where vgolint -j 1 spends its time, by runtime pattern (branch vu-r19c, measured, nothing changed)
+
+A fast round. Profiled the base (a0d42282) vgolint on the bench workload (`run --no-cache --no-config
+--default=standard -j 1 ./...` in perf/xtools, md5 dbb0d775) with `sample` at 1 ms, 8 runs, about
+5,800 samples of the linting thread. The profile is flat: vgolint's own functions take about 62% of
+the samples, the largest of them `scan.next` at 4.4% (its whitespace and comment loops already go
+16 bytes at a time through the scan pass). By runtime pattern (functions folded together by the linker
+were mapped back with `nm`):
+
+- Int-key map lookups (`vu_mfindx_*`, all value types): about 5.7%. About 43% of those samples are on
+  the first instruction, the load of the map's `nidx`: a cache miss on the map's header, not
+  instructions. The probe itself is about 35 instructions (hash, one control-byte group, the key).
+- List growth (`vu_grow_*`, `vu_reserve_*`, with `vu_lgrow` inline): about 4%, plus realloc's memmove
+  for big buffers (about 1.3%, AST columns and `ast.append`, as an earlier profile found).
+- String copies (`vu_str_dup_g`): about 1.2%, spread over 30 call sites, none above 0.25%.
+- Int sets made dense as they grow (`vu_mset_M3_IntBool` with `vu_mdgrow`'s realloc): about 1.7%,
+  mostly vgolint's `seen` sets of block numbers in `ssa.func_body` and `ssa.lift`.
+
+The one compiler pattern found: a lending function's call used as a map key only read (`full_name(&g,
+fs, o) in e.std_noret`, in `ssa.noreturn_call`, its hottest `vu_str_dup_g` caller) calls the plain
+function, which copies the cached name out, where `==` on the same call already calls the lending copy
+(`vr_bw_begin`). Measured first by hand-patching the C (the 3 such sites in vgolint's C changed to the
+`__v` copy, both binaries built from the same C with the same flags): 9.5279 G before, 9.5336 G after
+(+0.06%, 5 alternated runs, noise), the same output. Not worth the compiler change.
+
+Nothing here is a single construct that pays: the two biggest runtime costs are a cache miss and list
+growth that earlier rounds already made inline and allocation-light (`vu_lgrow`).
