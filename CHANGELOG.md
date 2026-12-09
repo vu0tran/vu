@@ -14713,3 +14713,39 @@ compared with the old compiler. Found nothing.
 
 What's left: the parser is still 256-byte Nodes returned by value; the statement levels
 (`parse_simple`, `parse_if_as`) and `parse_postfix`'s double copy on return were not changed.
+
+## Round 20B: where `vu check` spends its time (branch vu-r20b, no change kept)
+
+The goal was a cheaper `vu check` (what the language server runs on every edit), output and every
+diagnostic unchanged. Measured on an M1 Max shared with another agent: instructions retired, the
+build.sh compiler at df7edd0a (scratchpad r20b: `m.sh`, `mk.sh`, `prof.py`, `callers.py`).
+
+| `vu check` | VU_THREADS=1 | default threads (wall, instructions) |
+|---|---|---|
+| bench/inputs/vuc_frozen.vu | 1.451 G | 0.16 s, 1.457 G |
+| ts/vtsc.vu | 3.143 G | 0.29 s, 3.217 G |
+| ts/vlint.vu | 5.585 G | 0.52 s, 5.665 G |
+| golint/main.vu | 1.832 G | 0.17 s, 1.891 G |
+
+**Where it goes (xctrace Time Profiler on vlint.vu, one thread, 662 samples; folded symbols resolved
+with `nm`).** Parsing 25% (it runs on the pool with more threads), module resolution 8.5%, and
+generation 60%: `vu check` still generates every function's C, and the checks are interleaved with it.
+Self time is flat. The largest single items are the hash maps' Str-key lookups, about 8% together
+(spread over `count_names`, `res_expr`, `declare`, `static_type`, ...), the lexer 4.5%,
+`parse_postfix` 4.5% (it moves whole Nodes), `count_names` 4-5% inclusive, string building in
+`g_bin`/`join` 3-4%, `tkind` 3%, `probe_type` (a throwaway generation of each `==` operand) 2%.
+
+**Tried.**
+- `count_names` (the names each statement mentions, walked again for every enclosing block): its
+  cost measured by calling it twice. That adds 3.7-4.1% (vuc 1.463 -> 1.520 G, vtsc 3.155 -> 3.282,
+  vlint 5.586 -> 5.794, vgolint 1.835 -> 1.914), so all of it is worth at most that, and saving only
+  the walks repeated for nested blocks is worth less. A 61-bit mask of the wanted names, ruling out
+  most names before the map lookup, changed nothing measurable (vuc +0.3%, vtsc +0.1%,
+  vlint -0.1%, vgolint -0.1%): the walk itself is the cost, not the lookups. Walking each statement
+  once for every block needs a per-node summary of the names under it, and statements are rewritten
+  in place (hoisted tries) between the outer block's walk and the inner one's, so a summary kept from
+  the outer walk could be stale. Not done in a fast round for at most 3%.
+
+**Nothing kept.** No single avoidable cost is above about 4%. What would pay is structural:
+`vu check` not building C text it throws away (generation is 60% of the work and its strings and
+lines a good part of that), or generating functions on the pool. Both are larger than one round.
