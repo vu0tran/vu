@@ -14633,3 +14633,26 @@ compared with the old compiler. Found nothing.
 
 What's left: the parser is still 256-byte Nodes returned by value; the statement levels
 (`parse_simple`, `parse_if_as`) and `parse_postfix`'s double copy on return were not changed.
+
+## Round 20E: returning large structs by value (branch vu-r20e, measured, nothing kept)
+
+Round 20C saw a 256-byte Node copied on return. Measured on the compiler's own C (Apple clang 21,
+`-O3`, the build's flags), before changing the compiler:
+
+- **How much is returned by value.** A vuc counting every call of a function that returns a struct
+  (by size): `vu check ts/vlint.vu` returns 1.78 GB of structs in 9.8 M calls (`new_node` 1.17 M,
+  `place`/`place_at` 0.69 M each at 208 bytes, `gen` 0.49 M, the parse chain 0.35-0.42 M per level).
+  Copied once each, that is about 111 M instructions (2% of 5.56 G): the ceiling for any change here.
+- **Return the local directly** (`return v_e;` with the drops before it, instead of
+  `T _t = VU_MV(v_e); drops; return _t;`), hand-patched into all 515 such returns: no change beyond
+  noise (median of 5, `VU_THREADS=1 vu check`: 1.4492 -> 1.4466, 3.1482 -> 3.1497, 5.5651 -> 5.5606,
+  1.8338 -> 1.8317 G). clang already removes the temporary and the dead memset; in a small test it
+  even builds a returned local in the caller's slot.
+- **Why one copy stays in `parse_postfix`.** `v_e` is reassigned in the loop (from `v_c`, `v_f`...),
+  so clang keeps it in the frame and copies it to the return slot (16 `ldp`/`stp` of q registers).
+  One return point (`goto` to a single `return v_e;`) didn't remove it. Aliasing `v_e` to an out
+  pointer (the body as an inline function taking `T_Node *restrict`) only moved the copy: then
+  `*out = parse_primary(...)` goes through a temporary, since C returns a struct only into a fresh
+  local. Removing the copies needs an out-pointer calling convention for functions that return large
+  structs (every call site, function values, generics, closures, memoized and lending copies), for
+  at most the 2% above and likely under 1% in practice. Not attempted in this round.
