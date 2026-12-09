@@ -14929,7 +14929,9 @@ Attack rounds:
   in order before the loop as written (on the caller, once every thread has left), and also when the
   sum ran in order on the caller (its chunks then run one at a time, so the failing one is known:
   `vu_rt_job.fc`). 5209 (a pass that panics at once) checks that path; it didn't hang on the old
-  runtime here either (the pipeline's threads didn't reach the later pass before the failure). TSan
+  runtime here either (the pipeline's threads didn't reach the later pass before the failure). The
+  same CI loop after the fix (5200, 5201, 5202, 5207, 5209; 60 release and 30 ASan runs of each, on
+  x86-64 and ARM64): no hang in 900 runs. run_quick on the same patterns: 442 passed. TSan
   on Linux also reports a race in `vu_oflush` between two threads panicking at once in 1711 and 5181
   (7 of 12 runs); the runtime before this round reports it as often (7 of 12 each), so it is not this
   round's (`vu_oflush`, called from `vu_fail` on both threads). Not fixed here.
