@@ -13298,3 +13298,119 @@ Not done:
 - `wp_prepare`'s rounds: each round's later functions see the round's earlier updates.
 - Parsing modules in parallel: the lexer and parser stop the process at the first error (`report`).
 - Linux/gcc wasn't measured. The full gate was left to the coordinator.
+
+## Round 16A: fresh profiles, lent map lookups (branch vu-r16a)
+
+### Profile
+
+I profiled release builds with `-g` (xctrace CPU Profiler, frames resolved to Vu lines with `atos -i`).
+Every profile is flat and mostly memory-bound. The table gives self time by construct, as a share of
+cycles:
+
+| construct | vgolint | vlint | vlint type-aware | vtsc | vknip | vjq | vuc check |
+|---|---|---|---|---|---|---|---|
+| the program's own functions | 68% | 65% | 60% | 56% | 38% | 69% | 52% |
+| string runtime (copy, dup, eq, at, concat) | 4.8% | 6.6% | 7.9% | 16.8% | 12.9% | 4% | 20.8% |
+| memmove/memcpy | 5% | 4.4% | 4.1% | 1.6% | 11% | 4.3% | 4% |
+| map lookups | 4.6% | 0.7% | 1.7% | 8.1% | 3.9% | — | 6.9% |
+
+The most-sampled innermost functions:
+
+| program | functions |
+|---|---|
+| vgolint | `vu_at_L_Int` 6.2%, `vu_push_L_Int` 3.2% |
+| vlint | `vu_str_at` 4.7–6.9% (the scanner) |
+| vuc | `vu_str_eq_lit` 10.5%: mostly the first touch of a node (`e.k == "name"`); clang already turns the chains of literals into switches |
+| vtsc | a CAS loop in its own `ctab.h` (7%) and Int-key memo maps (`rel_cache`, about 10%) |
+| vjq | `nat.lookup`'s find in the NATIVES text (14.5%; memmem is already SIMD) |
+| vknip | `vu_sp_p` (12.9%, mostly sampling skid) and string copies in its report |
+
+String copies counted per Vu line (an instrumented build of the emitted C):
+
+| program | copies | bytes | top sites |
+|---|---|---|---|
+| vuc check | 1.42M | 30 MB | the `scache.get` read of `static_type`; coerce's `return CT(code, t)` (93k); `var code = r.code + ""` (69k) |
+| vgolint | 1.82M | 89 MB | soft copies before calls whose write paths are wide (tc.vu:1989, 321k); `t.names.push(x + "")` (207k) |
+| vlint type-aware | 392k | 30 MB | 220k of them from one line: lvtsc.vu:735 `pl.gk.get(f, "") != g`, a copy of the found value for a comparison, in a quadratic loop |
+
+The construct behind copies in several programs: `m.get(k, d)` on a map of Str values copies the value
+it finds even where the result is only read. A view of a lent call's result (`let s = f(...)`, vr_let)
+was also copied before writes and at its last use, even when the call had made a string of its own.
+
+### Changes
+
+- **Lent `m.get(k, d)`** (`vr_get_roots`, c4_stmt.vu). `m.get(k, d)` on a map of Str values in a
+  variable, or in a part of one, is now a lending call for the three contexts where functions' lending
+  copies already worked:
+  - `==`/`!=` operands;
+  - an argument to a read-only Str parameter;
+  - `let x = m.get(...)`, which becomes a soft view rooted at the map's variable.
+
+  The found value is lent (`vu_str_lend_get`, which is `vu_str_lend`) instead of copied. When the
+  root changes or moves while the view lives, the existing fallbacks apply: `vr_bw_check`, the
+  call-argument recheck, and the view's soft copy. Those fallbacks now name the lending text through
+  `vr_mark`/`vr_plain` instead of only `fn_f__v(`. Sets, maps of other values, and `par` bodies are
+  left as they were.
+- **A lent call's own string is not copied.** A vr_let view now records its hidden result (`Var.vrh`).
+  - Before a write to its roots, the soft copy is skipped when that result's cap is >= 0: the
+    result is a string of its own or static text, so no write can change it.
+  - At the view's last use, and at `return x` (`ret_mv` now covers views), the result moves out with
+    `VU_MV` instead of being copied when its cap is > 0.
+
+### Measured
+
+Instructions retired (median of 5 alternated runs, base = the branch before this round). Every output
+was identical (md5).
+
+| workload | base | new | change |
+|---|---|---|---|
+| vtsc (3000 files) | 5.731G | 5.676G | -0.96% |
+| vlint type-aware (1 thread) | 4.361G | 4.339G | -0.50% |
+| vgolint (10 threads) | 10.607G | 10.563G | -0.42% |
+| vuc check vuc.vu | 1.480G | 1.476G | -0.23% |
+| vuc build vuc.vu | 4.266G | 4.258G | -0.20% |
+| vlint, vgolint (1 thread), vknip, vjq, the eight benchmarks | | | within ±0.1% |
+
+- String copies in `vuc check` fell from 1.417M to 1.269M (-10.5%).
+- vlint's emitted C has 45 lent lookups.
+- The result is small, as the flat profiles predicted: string copies are 1–3% of cycles in most of these
+  programs.
+
+### Attack rounds
+
+1. **Round 1** — `tests/targeted/4500_get_lend.vu`:
+   - lent `get` under `==`/`!=`, as a read-only argument, and as let views;
+   - the map changed, entries removed, a callee writing through `var`, the map replaced, and the map
+     swapped away and moved into an `own` parameter while views live;
+   - views returned from functions;
+   - a lookup whose key comes from another lookup, in a loop that rewrites the map.
+
+   No compiler bugs. Two test mistakes of mine: a map field can't be moved, so the test uses `swap`.
+2. **Round 2** — `tests/targeted/4501_get_lend_more.vu`:
+   - a view returned from inside a loop;
+   - a list element's map, with the list grown and the element replaced;
+   - a key read from the same map, with the map then reset;
+   - closures;
+   - a view retaken on every pass of a loop that grows the map.
+
+   No compiler bugs. My mistakes were closure syntax and a nonexistent `.clear()`.
+
+Checks run:
+- Both tests pass `try.sh`: ASan/UBSan clean and no C warnings.
+- `run_quick.sh get view lend soft _vr steal str_ map_ move ret`: 312 passed.
+- Tests 4200–4204 pass in plain release builds.
+- `build.sh` reaches a fixed point.
+
+### Not done (next best ideas)
+
+- **Own-parameter specialization.** Clone a function whose Str parameter is consumed (stored or
+  returned) with that parameter `own` (`fn_X__o`), and call the clone where the argument is a local at
+  its last use. That is vuc's coerce `return CT(code, t)` and `GR(p.code, ...)`, about 190k copies
+  together.
+- **Field-granular last use across statements.** `var code = r.code + ""` when `r` is used later but
+  `r.code` never again (69k copies in vuc).
+- **Narrower write paths for soft views before calls.** vgolint's tc.vu:1989 makes 321k soft copies,
+  because `lookup(&g, ...)` is assumed to write every part of `g`.
+- **A last-use move for `m.get`** where its result is consumed, and Int-key memo maps in vtsc.
+
+The full gate wasn't run (left to the coordinator). Linux/gcc wasn't measured.
