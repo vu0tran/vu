@@ -15136,3 +15136,52 @@ only an end of the program (a panic or exit) can skip that wait. The same for an
 failure, and in parallel recursion for a probe that passes. A rerun on a worker has the worker's
 stack: a recursion that overflows it there but not on the main thread panics where the loop in order
 wouldn't (as 20G's reruns).
+
+## Round 22C: the field-path walk only for names it can be asked about (branch vu-r22c)
+
+A fast round on the compiler's own work in release emit (`CC=true VU_THREADS=1 vuc build --release
+P --emit-c`). Profiles (xctrace Time Profiler on the r21 compiler emitting vuc_frozen.vu, folded
+symbols resolved with `nm`; and `vu build --profile` of the compiler, 6 runs) are flat: Str-key map
+operations about 12.6% of samples together, spread over dozens of callers; about ten whole-tree walks
+of 1-2% each (`jz_any`, `fr_from_json`, `len_literals`, `pure_walk`, `ph_calls`, `oc_refs`,
+`thr_walk`: each about 530 K calls, one per node); `count_names` 3.8%. Potentials measured on the
+emitted C by running one analysis twice (instructions, median of 3): `fp_ok` +2.8%, `pf_count` (probe
+fusion's per-statement counts) +2.1%, `ety_put` +0.5%, `jz_any` +0.2%.
+
+**Changed** (c4_stmt.vu): `stmts` runs `fp_ok` for every statement that mentions some name more than
+once, and `fp_ok` walks the whole statement (nested blocks included, which their own `stmts` walk
+again) to find which of those names are mentioned each time as a different field path. Its answer
+(`Rest.fpok`) is only read by `fld_last_use` and `fld_rest_last`, for an owned local struct whose Str
+field moves out. Now a name is followed only when `fp_may` says it can be asked about: not when it
+names a parameter, binding, capture, view or loop variable, or a local Int, Str, Bool, Float, Byte,
+list or map. A name in scope names the same variable for the whole statement (`declare` refuses a
+second one, except over a const), the variables' kind and type never change after `new_var`, and the
+answer for one name doesn't depend on the others in the walk; names not in scope yet (hoisted `$`
+names, names declared inside the statement) and consts are still followed. With no name left, the
+walk is skipped. In the compiler's own source most repeated names are parameters (`g`, `n`, `e`).
+
+| release emit, `VU_THREADS=1`, median of 3 | before | after | |
+|---|---|---|---|
+| ts/vtsc.vu | 13.796 G | 13.430 G | -2.6% |
+| ts/vlint.vu | 14.286 G | 13.967 G | -2.2% |
+| golint/main.vu | 5.882 G | 5.809 G | -1.2% |
+| compiler/vuc.vu (r21) | 4.189 G | 4.090 G | -2.4% |
+| bench/inputs/vuc_frozen.vu | 4.011 G | 3.937 G | -1.9% |
+
+Before and after are the r21 and the new vuc.vu built by the same compiler (VU_PARMAP=off,
+VU_MEMO=off, as build.sh does). With default threads, vuc_frozen.vu: about 4.07 G -> 3.97 G (3 runs;
+wall time too noisy on a shared machine to show it). `vu check` and debug builds are unchanged
+(`fp_ok` doesn't run in lean mode): vuc_frozen check 1.423 -> 1.424 G, debug emit within 0.3% on all
+four.
+
+Identical output: the release C and the stderr of all 1,894 tests/targeted programs (the ones that are
+refused included), the 59 tests/modules programs, examples/*.vu, and vtsc, vlint, golint/main.vu and
+vuc.vu, byte for byte, old compiler against new. **Attack round:** 5220_fpok_kinds (Str fields of
+struct locals moved at their last use in statements that also mention parameters twice, a local
+shadowing a const, a match binding, a closure's capture, a loop variable, an `own` argument);
+try.sh clean; its C equals the old compiler's. Found nothing. run_quick on fld_, str_move,
+last_use, field_move, fpok, move_: 32 passed.
+
+Not done: `pf_count` (+2.1% when doubled) walks every statement for probe-fusion pairs whether or not
+the block has any; a cheap test for "no `in` or index by a name below" needs a per-node summary that
+the in-place statement rewrites (hoisted tries) would have to keep current.
