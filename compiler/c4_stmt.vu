@@ -3872,18 +3872,55 @@ fn only_indexed(e: Node, m: Str, k: Str) -> Bool:
 # expression that may change them is plain throughout. Maps are reached only through their variable
 # (no aliasing, no globals, closures can't change what they capture), so these are all the ways.
 
-# "chain" of e: a variable or a field chain of one ("e.owner"), else ""
+# "chain" of e: a variable, then fields and map entries by a variable ("e.owner", "c.locals[n]":
+# `name in c.locals[n]` then `c.locals[n][name]` find the inner entry once), else ""
 fn pf_chain(e: Node) -> Str:
   if e.k == "name": return e.name + ""
   if e.k == "field" and e.kids.len > 0:
     let b = pf_chain(e.kids[0])
     if b != "": return b + "." + e.name
+  if e.k == "index" and e.kids.len == 2 and e.kids[1].k == "name":
+    let b = pf_chain(e.kids[0])
+    if b != "": return b + "[" + e.kids[1].name + "]"
   return ""
 
 fn pf_root(c: Str) -> Str:
-  let d = find_byte(c, '.', 0)
-  if d < 0: return c + ""
-  return c[0..d]
+  for i in 0..c.len:
+    if c[i] == '.' or c[i] == '[': return c[0..i]
+  return c + ""
+
+# The steps of chain c after its root: ".f" for a field, "[n]" for the entry of variable n
+fn pf_steps(c: Str) -> [Str]:
+  var out: [Str] = []
+  var i = pf_root(c).len
+  while i < c.len:
+    var j = i + 1
+    while j < c.len and c[j] != '.' and c[j] != '[': j += 1
+    out.push(c[i..j])
+    i = j
+  return out
+
+# The variables chain c indexes its maps by
+fn pf_ivars(c: Str) -> [Str]:
+  var out: [Str] = []
+  for s in pf_steps(c):
+    if s.startswith("["): out.push(s[1..s.len - 1])
+  return out
+
+# The key of pair (chain mc, key variable kn) in pf_key: its variables by number, as a name may be
+# declared again in an inner block ("" when one isn't a variable here)
+fn pf_key_of(g: G, mc: Str, kn: Str) -> Str:
+  let rv = lookup(g, pf_root(mc))
+  let kv = lookup(g, kn)
+  if rv < 0 or kv < 0: return ""
+  var key = "{rv}|"
+  for s in pf_steps(mc):
+    if s.startswith("["):
+      let iv = lookup(g, s[1..s.len - 1])
+      if iv < 0: return ""
+      key = key + "[{iv}]"
+    else: key = key + s
+  return key + "|{kv}"
 
 # The pairs e reads ("chain|key" -> uses; w: the weight of one, 2 inside a loop)
 fn pf_count(e: Node, w: Int, var out: {Str: Int}):
@@ -3908,14 +3945,20 @@ fn pf_count(e: Node, w: Int, var out: {Str: Int}):
 # The type of chain mc from variable rv: a struct field at each step, or a Shared value's .value
 # ("" when it isn't one)
 fn pf_type(g: G, rv: Int, mc: Str) -> Str:
-  let fs = mc.split(".")
   var t = g.vars[rv].ty + ""
-  for j in 1..fs.len:
-    if tkind(g, t) == "shared" and fs[j] == "value":
+  for st in pf_steps(mc):
+    if st.startswith("["):
+      # (a map's entry by a variable of its key type)
+      let iv = lookup(g, st[1..st.len - 1])
+      if iv < 0 or tkind(g, t) != "map" or is_set(t) or map_key(t) != g.vars[iv].ty: return ""
+      t = map_val(t)
+      continue
+    let f = st[1..st.len]
+    if tkind(g, t) == "shared" and f == "value":
       t = inner_of(t)
       continue
     if tkind(g, t) != "struct": return ""
-    t = struct_field(g, t, fs[j])
+    t = struct_field(g, t, f)
     if t == "": return ""
   return t
 
@@ -3923,26 +3966,29 @@ fn pf_type(g: G, rv: Int, mc: Str) -> Str:
 # (root r) or key k: t is k, or under r and not a sibling of the chain or inside m[k]'s value
 fn pf_bad_target(t: Node, r: Str, mc: Str, k: Str) -> Bool:
   let rn = root_name_node(t)
-  if rn == "" or (rn != r and rn != k): return false
-  if rn == k: return true
-  # (the accessors from the root: ".f" fields, "[k]" for an index by name k, "[" any other)
+  if rn == "": return false
+  # (the key, or a variable the chain indexes a map by)
+  if rn == k or rn in pf_ivars(mc): return true
+  if rn != r: return false
+  # (the accessors from the root: ".f" fields, "[n]" for an index by name n, "[" any other)
   var path: [Str] = []
-  pf_path(t, k, &path)
-  let fs = mc.split(".")
-  # (fs[0] is the root; a Shared value's .unique is its .value, writable)
-  for j in 1..fs.len:
-    if j - 1 >= path.len: return true          # the chain, or a part of it, as a whole
-    if path[j - 1] != "." + fs[j] and not (fs[j] == "value" and path[j - 1] == ".unique"):
-      return not path[j - 1].startswith(".")   # a sibling field: not the map
-  if path.len < fs.len: return true
-  return path[fs.len - 1] != "[k]"              # m itself, or m[other]
+  pf_path(t, &path)
+  let fs = pf_steps(mc)
+  # (a Shared value's .unique is its .value, writable)
+  for j in 0..fs.len:
+    if j >= path.len: return true              # the chain, or a part of it, as a whole
+    if path[j] != fs[j] and not (fs[j] == ".value" and path[j] == ".unique"):
+      # (a sibling field: not the map; an entry by another name or expression may be the same one)
+      return not (path[j].startswith(".") and fs[j].startswith("."))
+  if path.len <= fs.len: return true
+  return path[fs.len] != "[" + k + "]"         # m itself, or m[other]
 
-# The accessors of t from its root: ".f" for a field, "[k]" for an index by name k, "[" for another
-fn pf_path(t: Node, k: Str, var out: [Str]):
+# The accessors of t from its root: ".f" for a field, "[n]" for an index by name n, "[" for another
+fn pf_path(t: Node, var out: [Str]):
   if t.k != "field" and t.k != "index" and t.k != "slice": return
-  pf_path(t.kids[0], k, &out)
+  pf_path(t.kids[0], &out)
   if t.k == "field": out.push("." + t.name)
-  elif t.k == "index" and t.kids.len == 2 and t.kids[1].k == "name" and t.kids[1].name == k: out.push("[k]")
+  elif t.k == "index" and t.kids.len == 2 and t.kids[1].k == "name": out.push("[" + t.kids[1].name + "]")
   else: out.push("[")
 
 fn pf_ro_method(m: Str) -> Bool:
@@ -3961,7 +4007,7 @@ fn pf_w(g: G, e: Node, r: Str, mc: Str, k: Str, kd: Str) -> Bool:
   if e.k == "call" and e.kids.len > 0 and e.kids[0].k == "field" and e.kids[0].kids.len > 0:
     let x = e.kids[0].kids[0]
     let rn = root_name_node(x)
-    if rn != "" and (rn == r or rn == k):
+    if rn != "" and (rn == r or rn == k or rn in pf_ivars(mc)):
       var ro = false
       if pf_chain(x) == mc: ro = pf_ro_call(g, e.kids[0], "map")
       elif x.k == "name" and rn == k: ro = pf_ro_call(g, e.kids[0], kd)
@@ -4012,8 +4058,11 @@ fn pf_open(var g: G, st: Node, firsts: [Str]):
     let kd = tkind(g, g.vars[kv].ty)
     # (not at a statement whose lookups would be plain: a later one may open it)
     if pf_stmt_w(g, st, pf_root(mc), mc, kn, kd) == 2: continue
-    let key = "{rv}|" + mc + "|{kv}"
-    if key in g.pf_key: continue
+    let key = pf_key_of(g, mc, kn)
+    if key == "": continue
+    # (one open already and on: kept; one an enclosing statement turned off (it may change the pair
+    # while it runs) doesn't stop a fresh one for this block, whose statements come after that change)
+    if pf_live(g, key): continue
     let mt = pf_type(g, rv, mc)
     if mt == "" or tkind(g, mt) != "map" or is_set(mt) or map_key(mt) != g.vars[kv].ty: continue
     let ev = tmp(&g)
@@ -4025,15 +4074,18 @@ fn pf_open(var g: G, st: Node, firsts: [Str]):
     g.pf_vt.push(vt)
     g.pf_off.push(0)
 
+fn pf_live(g: G, key: Str) -> Bool:
+  for i in 0..g.pf_key.len:
+    if g.pf_key[i] == key and g.pf_off[i] == 0: return true
+  return false
+
 # The entry pointer for m[k] (map node me, key node ke), "" when none is kept or it is off here
 fn pf_ptr(g: G, me: Node, ke: Node) -> Str:
   if g.pf_key.len == 0 or g.par_on or ke.k != "name": return ""
   let mc = pf_chain(me)
   if mc == "": return ""
-  let rv = lookup(g, pf_root(mc))
-  let kv = lookup(g, ke.name)
-  if rv < 0 or kv < 0: return ""
-  let key = "{rv}|" + mc + "|{kv}"
+  let key = pf_key_of(g, mc, ke.name)
+  if key == "": return ""
   for i in 0..g.pf_key.len:
     if g.pf_key[i] == key and g.pf_off[i] == 0: return g.pf_ev[i] + ""
   return ""

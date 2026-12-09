@@ -14223,3 +14223,55 @@ runtime header. A split build includes that header in every part, and so does a 
 would have kept its own table of 8 exit functions. Part 0 now defines the table and the other parts declare
 it `extern`, as `vu_oom` already was. run_split: 22 passed, 0 failed (it was 21/1); ffi: every failure is
 macOS ASan's "detect_leaks is not supported", as before.
+
+## Round 18D: probe fusion through map entries (branch vu-r18d)
+
+A fast round. Target: vtsc's nested `locals[n][name]` (ts/bind.vu:2153, `if name in
+c.bd.value.locals[n]: return c.bd.value.locals[n][name]`) and `rel_cache` (ts/rel.vu:39). Looked at
+the C first: `rel_cache.get(key, -1)` is already one probe with nothing to fuse; Str keys already
+keep their hash across the lookups of one variable (`vu_hc`), and no lookup copies or retains the
+inner map (it's reached by pointer). What a hit at bind.vu:2153 did cost was four probes: the outer
+`locals[n]` twice and the inner `[name]` twice. Two reasons:
+
+- **An entry turned off outside no longer blocks a fresh one inside.** The pair `locals|n` was
+  opened at `if is_scope(c, n):`, and the inner `if not is_file or file_is_module(&c, n):` may change
+  `c` in its condition, so the entry was off for that whole statement, its block included, and
+  `pf_open` wouldn't open the pair again because its key existed. Now a block opens a fresh entry
+  when the existing one is off (`pf_live`): the block's statements all run after the condition that
+  changed the pair, and the fresh pointer is declared in the block's C scope.
+- **Chains go through map entries by a variable.** `pf_chain` now takes `m[n]` steps (a map indexed
+  by a variable): `name in c.bd.value.locals[n]` then `c.bd.value.locals[n][name]` keep the inner
+  entry's pointer too. Such a chain is changed by anything that changes its prefix as before, and
+  also by any write to an index variable (`n = ...`, `&n`, a method call on it), and by a write
+  through the chain's map at another index (`m[j] = ...` may be `m[n]`; only sibling fields are safe).
+  Pair keys name variables by number (`pf_key_of`). Only map steps (`pf_type`): a list index isn't one.
+
+A hit at bind.vu:2153 is now one outer and one inner probe. vtsc's C: 94 more lines (more pointers
+kept); the compiler's own C 284 lines changed; json and binarytrees byte-identical.
+
+| workload | base (99046cfd) | new | |
+|---|---|---|---|
+| vtsc | 5.5209G | 5.4953G | -0.46% (7 runs; -0.27% and -0.31% in two earlier sets) |
+| vuc_check | 1.4716G | 1.4704G | -0.08% (noise) |
+| vjq | 0.8073G | 0.8073G | 0.00% |
+| vgolint | 9.2709G | 9.2608G | -0.11% (5 runs) |
+| vlint1 | 2.0755G | 2.0750G | -0.02% (5 runs) |
+| binarytrees, json | | | +0.05%, +0.45%: same C, noise from the shared machine |
+
+(bench/run.py; every output's md5 is the base's.) With only the first change, vtsc was -0.20%
+against base-fb2dedc6.
+
+### Attack rounds
+
+1. 4960 (a Shared field's nested map walked up a scope chain with a call changing the struct before
+   each scope; misses, empty inner maps, `.get` defaults), 4961 (between reads: k inserted into
+   `m[n]`, `m[n]` replaced, k removed, an insert into the outer map, n reassigned and changed through
+   `&`, an alias of n as the index, in-place updates in a loop, inner growth by a callee and a loop,
+   `swap(&m[n], ...)`, `m` reassigned), 4962 (Str keys with hash caches, entries reopened inside a
+   `while` and an `if` whose conditions change the struct through `&`), 4963 (a missing outer key
+   still panics at the same line after fused hits and misses). Expected values from Python models;
+   every test's C keeps more fused pointers than the base's (1→2, 1→10, 0→2, 0→2). Nothing found.
+2. 4964 (chains through a struct field of a map's value, `m[s].names[k]`: a sibling field written,
+   the Str index changed by `+=` and `=`, `m[s]` replaced, a `for` variable as the index, an index
+   reassigned in a loop). Nothing found. `run_quick.sh map probe fusion nested _pf entry 496`: 160
+   passed.

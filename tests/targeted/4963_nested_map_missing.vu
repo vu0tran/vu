@@ -1,0 +1,16 @@
+# attack: a fused nested read whose outer key is missing still panics where it did (first unguarded m[n]), after fused hits and misses on other keys
+# expect: panic key not found in map
+fn f(m: {Int: {Int: Int}}, n: Int, k: Int) -> Int:
+  var t = 0
+  if n in m:
+    if k in m[n]: t += m[n][k]
+  t += m[n].get(k, 0)
+  if k in m[n]: t += m[n][k]
+  return t
+
+fn main():
+  var m: {Int: {Int: Int}} = {}
+  m[1] = {2: 3}
+  m[5] = {}
+  eprint("{f(m, 1, 2)} {f(m, 1, 4)} {f(m, 5, 2)}")
+  print("{f(m, 9, 2)}")
