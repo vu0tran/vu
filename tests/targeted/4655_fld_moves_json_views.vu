@@ -1,0 +1,54 @@
+# attack: from_json's strings as views (jview_scan) next to the new moves: a field copied with + "" into a let, a var, a push, passed to a borrowing callee that keeps it (its own copy would take the view), a let view of a field passed on: every kept string must be its own copy
+# expect: output doc-0-plain-long-enough-for-heap,doc-0-plain-long-enough-for-heap,0,doc-0-plain-long-enough-for-heap,0,doc-0-plain-long-enough-for-heap,0,doc-0-plain-long-enough-for-heap,doc-0-plain-long-enough-for-heap,doc-1-plain-long-enough-for-heap,doc-1-plain-long-enough-for-heap,1,doc-1-plain-long-enough-for-heap,1,doc-1-plain-long-enough-for-heap,1,doc-1-plain-long-enough-for-heap,doc-1-plain-long-enough-for-heap,doc-2-plain-long-enough-for-heap,doc-2-plain-long-enough-for-heap,2,doc-2-plain-long-enough-for-heap,2,doc-2-plain-long-enough-for-heap,2,doc-2-plain-long-enough-for-heap,doc-2-plain-long-enough-for-heap
+type Doc:
+  id: Str
+  n: Int
+
+fn f1(text: Str) -> Str throws:
+  let d = from_json(text, Doc)?
+  let x = d.id + ""
+  return x
+
+fn f2(text: Str, var out: [Str]) throws:
+  let d = from_json(text, Doc)?
+  var x = d.id + ""
+  out.push(x)
+  out.push("{d.n}")
+
+fn f3(text: Str, var out: [Str]) throws:
+  let d = from_json(text, Doc)?
+  out.push(d.id + "")
+  out.push("{d.n}")
+
+fn stash(s: Str, var out: [Str]):
+  out.push(s)
+
+fn f4(text: Str, var out: [Str]) throws:
+  let d = from_json(text, Doc)?
+  stash(d.id, &out)
+  out.push("{d.n}")
+
+fn f5(text: Str, var out: [Str]) throws:
+  let d = from_json(text, Doc)?
+  stash(d.id, &out)
+
+fn f6(text: Str, var out: [Str]) throws:
+  let d = from_json(text, Doc)?
+  let x = d.id
+  stash(x, &out)
+
+fn doc(i: Int) -> Str:
+  return "{{\"id\": \"doc-{i}-plain-long-enough-for-heap\", \"n\": {i}}}"
+
+fn main() throws:
+  var pushed: [Str] = []
+  for i in 0..3:
+    pushed.push(f1(doc(i) + " ")?)
+    f2(doc(i) + " ", &pushed)?
+    f3(doc(i) + " ", &pushed)?
+    f4(doc(i) + " ", &pushed)?
+    f5(doc(i) + " ", &pushed)?
+    f6(doc(i) + " ", &pushed)?
+    var junk: [Str] = []
+    for j in 0..20: junk.push("{{\"id\": \"XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\", \"n\": {j}}}" + " ")
+  print(",".join(pushed))

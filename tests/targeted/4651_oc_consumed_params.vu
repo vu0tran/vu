@@ -1,0 +1,128 @@
+# attack: consumed Str parameters: calls of the copy taking them own with locals at their last use, fields at their struct's last use and made strings; arguments used again, twice in a call, in loops, branches, closures, var parameters, recursion, mutual recursion, methods, generics, defaults
+# expect: output one-0-long-enough-for-the-heapb0;two-1-long-enough-for-the-heaptwo-1-long-enough-for-the-heaptwo-1-long-enough-for-the-heap;three-2|three-2;four-3!X0;x1four-3;x2four-3;four-3;five-7;five-7;six-9-long-enough-for-the-heap30;seven-10,liteight-10;nine-11.;ten-12.;g13xxx,g13xx,g13x,g13;pioioi;eleven-15ELEVEN-15;twelve-16;thirteen-17thirteen-17z;fourteen-18dd;xyx
+type T:
+  a: Str
+  b: Str
+
+type Box:
+  items: [Str]
+  name: Str
+
+fn mk(a: Str, b: Str) -> T:
+  return T(a, b)
+
+fn pick(a: Str, b: Str, k: Int) -> T:
+  if k > 0: return T(a, b)
+  return T(b + "!", a.upper())
+
+fn wrap(a: Str) -> T:
+  return mk(a, "w")
+
+fn add(var bx: Box, s: Str):
+  bx.items.push(s)
+
+fn named(var bx: Box, s: Str):
+  bx.name = s
+
+fn keep(s: Str) -> Str:
+  var k = s + ""
+  k += "."
+  return k
+
+fn twice(s: Str, t: Str) -> Str:
+  return s + "|" + t
+
+fn grow(s: Str, n: Int) -> [Str]:
+  if n == 0: return [s]
+  var r = grow(s + "x", n - 1)
+  r.push(s)
+  return r
+
+fn ping(s: Str, n: Int) -> Str:
+  if n == 0: return s
+  return pong(s + "i", n - 1)
+
+fn pong(s: Str, n: Int) -> Str:
+  if n == 0: return s
+  return ping(s + "o", n - 1)
+
+fn shout(s: Str) -> T:
+  return T(s, s.upper())
+
+fn first[X](x: X, s: Str) -> Str:
+  return s
+
+fn both(s: Str, t: Str) -> T:
+  let x = T(s, t)
+  return T(x.a + s, x.b)
+
+fn deflt(s: Str, t: Str = "dd") -> T:
+  return T(s, t)
+
+fn main():
+  var out: [Str] = []
+  # a local at its last use, a field at its struct's last use, made strings
+  let s1 = "one-{out.len}-long-enough-for-the-heap"
+  let t1 = mk(s1, "b{out.len}")
+  out.push(t1.a + t1.b)
+  # used again afterwards: borrowed, not moved
+  let s2 = "two-{out.len}-long-enough-for-the-heap"
+  let t2 = mk(s2, s2)
+  out.push(t2.a + t2.b + s2)
+  # the same variable twice in a call
+  let s3 = "three-{out.len}"
+  out.push(twice(s3, s3))
+  # in a loop: moved each pass only when declared inside it
+  let s4 = "four-{out.len}"
+  for i in 0..3:
+    let x = "x{i}"
+    let t = pick(x, s4, i)
+    out.push(t.a + t.b)
+  out.push(s4)
+  # in a branch that returns or not, the variable used in the other branch
+  let s5 = "five-{out.len}"
+  if out.len > 3:
+    out.push(wrap(s5).a)
+  else:
+    out.push(s5)
+  out.push(s5)
+  # a closure capturing the variable, called after the call
+  let s6 = "six-{out.len}-long-enough-for-the-heap"
+  let h = fn() -> Int => s6.len
+  let t6 = mk(s6, "c")
+  out.push(t6.a + "{h()}")
+  # var parameters and a pushed / assigned consumed parameter
+  var bx = Box([], "")
+  let s7 = "seven-{out.len}"
+  add(&bx, s7)
+  let s8 = "eight-{out.len}"
+  named(&bx, s8)
+  bx.add("lit")
+  out.push(",".join(bx.items) + bx.name)
+  # var x = p + ""
+  let s9 = "nine-{out.len}"
+  out.push(keep(s9))
+  out.push(keep("ten-{out.len}"))
+  # recursion and mutual recursion
+  let g = grow("g{out.len}", 3)
+  out.push(",".join(g))
+  out.push(ping("p", 5))
+  # methods
+  let s11 = "eleven-{out.len}"
+  let t11 = s11.shout()
+  out.push(t11.a + t11.b)
+  # generic
+  let s12 = "twelve-{out.len}"
+  out.push(first(3, s12))
+  # read again inside the copy
+  let s13 = "thirteen-{out.len}"
+  let t13 = both(s13, "z")
+  out.push(t13.a + t13.b)
+  # defaults
+  let s14 = "fourteen-{out.len}"
+  let t14 = deflt(s14)
+  out.push(t14.a + t14.b)
+  let st = mk("x", "y")
+  let t15 = mk(st.a, st.b)
+  out.push(t15.a + t15.b + st.a)
+  print(";".join(out))

@@ -5,6 +5,11 @@ fn all_text(e: Node) -> Bool:
     if k.k != "text": return false
   return true
 
+# a field chain on a name: r.f, r.f.g
+fn fld_chain(e: Node) -> Bool:
+  if e.k != "field" or e.kids.len == 0: return false
+  return e.kids[0].k == "name" or fld_chain(e.kids[0])
+
 # the literal ""
 fn empty_text(e: Node) -> Bool:
   return e.k == "str" and all_text(e) and text_of(e) == ""
@@ -862,6 +867,20 @@ fn str_op(var g: G, e: Node) -> CT:
     if empty_text(e.kids[1]): side = 0
     elif empty_text(e.kids[0]): side = 1
     if side >= 0 and probe_type(&g, e.kids[side]) == "Str":
+      # (a local at its last use, mentioned once in the statement: moved, as move_place does)
+      # (not where from_json may have made views, jview_scan: its rules take x + "" for a copy)
+      let sx = e.kids[side]
+      if sx.k == "name" and g.jview.len == 0 and g.rest.len > 0 and last_use(&g, sx) >= 0 and g.rest[g.rest.len - 1].cur.get(sx.name, 0) <= 1:
+        let sp = place(&g, sx)
+        if sp.ok and sp.ty == "Str":
+          read_check(g, sp, e.line)
+          return CT(move_place(&g, sp, e.line), "Str")
+      # (a field of a local struct that its block never reads again: moved out, fld_moves)
+      if fld_chain(e.kids[side]) and g.jview.len == 0:
+        let fp = place(&g, e.kids[side])
+        if fp.ok and fld_moves(g, fp):
+          read_check(g, fp, e.line)
+          return CT(move_place(&g, fp, e.line), "Str")
       let b = vr_bw_begin(&g, e.kids[side], e.kids[1 - side])
       return bw_end(&g, e.kids[side], b, "vu_str_copy(&" + b.code + ")", "Str")
   if e.op == "==" or e.op == "!=":

@@ -13666,3 +13666,94 @@ one program. I didn't implement it.
 
 It passed try.sh (run, sanitizers, C audit), a `VU_SPLIT=always VU_SPLIT_LINES=200` build, and
 run_targeted.sh.
+
+## Round 16D: fewer string copies (branch vu-r16d)
+
+Three targets from Round 16A's copy counts: Str parameters that a function keeps (clones taking
+them `own`), Str fields moved at their own last use, and narrower write sets for soft views before
+calls.
+
+### Changes
+
+- **Consumed Str parameters (`fn_f__O<bits>`).** `oc_prepare` (c5_build.vu) finds the read-only
+  Str parameters a function keeps: returned, put in a struct, enum value or list literal, assigned,
+  `var x = p`, pushed or inserted, passed to an `own` parameter or on to another such function
+  (a fixed point of up to 10 rounds). A call whose argument for one of them can move (a local at its
+  last use, a field that moves, a call, a `+` or an interpolated string) calls a copy of the
+  function taking those parameters `own`, so the kept string is the caller's, not a new copy. Only
+  small functions (at most 400 nodes: copies of the big ones cost more C than they save), not
+  generic, failing, `main`, memo-shaped ones (left to memo), functions with closure parameters, or
+  calls made while probing, specializing, in a `par` loop or spawn, or with named or default
+  arguments. `VU_OC=0` turns it off.
+- **A Str field moves at its own last use.** `Rest.flast` (filled by `count_names_f` in `stmts`)
+  records the last statement that mentions each name whole and each `r.f`; `fld_last_use` now also
+  moves `r.f` where `r` is used later only through other fields. Tracked only for struct locals
+  and names declared in the block (`fld_want`), so the compiler's own check doesn't pay for the
+  bookkeeping elsewhere. `VU_FLD_REST=0` turns it off.
+- `s + ""` of a local at its last use, or of a field that moves, moves instead of copying; `let x =
+  r.f + ""` moves instead of making a soft view when the field moves.
+- **Bug fixed (from Round 13A):** a field passed to an `own` parameter in a `while` condition
+  (`while eat(r.code, n)`) was moved on the first pass and empty on the next (the program printed 1
+  where 3 was right). Field moves now need a statement that runs once (`Rest.br`).
+- None of the new moves happen in a function where `from_json` may make views of its text
+  (`jview_scan` proves those safe taking `x + ""` and borrowing callees as copies; caught by
+  1667_uf_views_kept in round 2).
+
+**Target 3 (narrower write sets) was not done.** vgolint's tc.vu:1989 (321k dups) copies because
+`lookup(&g, ...)`'s write paths include `.f_pk.[].f_t`: `add_src` does `swap(&t, &g.pk[pi].t)`
+and swaps back, which a write-path analysis can't prove leaves it unchanged. Doing it soundly
+needs a "restored by the end of the call" proof; I left it.
+
+### Copy counts (instrumented builds: every `vu_str_copy`/`vu_str_dup` counted by Vu line)
+
+| program | before | after | |
+|---|---|---|---|
+| vuc check (old_vuc.vu) | 1,270,598 | 1,056,992 | -16.8% |
+| vtsc (gx) | 1,708,050 | 1,643,952 | -3.8% |
+| vlint type-aware (vtests) | 169,420 | 160,502 | -5.3% |
+| vgolint (xtools) | 1,808,271 | 1,807,494 | -0.04% |
+
+vuc's `coerce` and `value` copies (93.5k and 69k) are gone. vtsc's top site (types.vu:180,
+851k) and vgolint's (tc.vu:1989) are not consumed parameters.
+
+### Instructions retired (median of 5 alternated runs, macOS arm64, identical md5 outputs)
+
+`n6` is this round, `n6fr` the same compiler with `VU_OC=0` (field moves only).
+
+| workload | base | n6 | n6fr |
+|---|---|---|---|
+| vuc check | 1.4820G | -1.77% | -0.63% |
+| vuc check + C | 1.7540G | -1.49% | -0.75% |
+| vuc build --emit-c | 4.2649G | -1.01% | -0.28% |
+| vtsc | 5.6602G | +0.25% | +0.36% |
+| vknip | 1.1189G | +0.08% | +0.37% |
+| vlint / vlint 1 thread | 2.1144G / 2.0534G | -0.10% / -0.03% | -0.32% / -0.03% |
+| vlint type-aware | 4.3089G | -0.04% | -0.01% |
+| vgolint / 10 threads | 9.2844G / 10.5955G | +0.03% / -0.14% | -0.01% / -0.43% |
+| vjq / vjq dot | 0.9327G / 3.1074G | +0.18% / -0.09% | +0.17% / -0.17% |
+| binarytrees, nbody, fannkuch, nsieve, mandelbrot, spectralnorm, json, render | | within ±0.05% | within ±0.08% |
+
+vtsc, vknip and vjq move within their run-to-run ranges (vtsc's is ±1%; 7-run repeats gave -0.40%).
+The one place vjq's C changed is a single `vu_str_copy` turned into a move. The compiler's own C
+grew from 307,326 to 314,281 lines (89 clones, 6,024 lines); with no size limit it was 333,944
+lines (143 clones) for about 0.2% more on vuc build, so the limit stays. The vjq and json numbers
+were measured before the `from_json` fix, which only turns moves back into copies.
+
+### Attack rounds
+
+- Round 1 (4650 field moves across statements, 4651 consumed parameters, 4652 a panic in a `par`
+  loop through a clone, 4653 the struct used whole after a field's last mention): found the
+  `while`-condition field move (pre-existing, Round 13A), fixed.
+- Round 2 (4654: a soft view of a field made before the field moves, a slice view passed beside the
+  moved local, recursion through the clone, arguments with effects in order, `&` and `swap` of
+  another field after a move; plus the targeted tests matching move, view, lend, soft, own_, str_,
+  field, drop, borrow, json, memo, spec, closure and more): 1667_uf_views_kept crashed, since a
+  field holding a `from_json` view was moved into a list. Fixed (no new moves where views may
+  exist); 4655 covers it (a copy with `+ ""` into a let, a var and a push, a borrowing callee that
+  keeps it, a let view passed on).
+- Round 3 (581 matching targeted tests after the fix, 4200–4204 in plain release builds, the full
+  targeted suite, 1836 passed and 0 failed): nothing found.
+
+All new tests pass try.sh (sanitizers clean, same output, no C warnings) and match the base compiler
+and `vu run`. build.sh reached its fixed point; the seed compiles with `-fbracket-depth=245`. The
+full gate wasn't run (left to the coordinator); Linux/gcc wasn't measured.

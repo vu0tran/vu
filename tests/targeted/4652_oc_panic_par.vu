@@ -1,0 +1,44 @@
+# attack: consumed Str parameters with a function value, a closure capturing the parameter, a failing function, a par loop's body, and a panic in the copy after the argument moved in (the same message, the same line)
+# expect: panic index 3 out of bounds for a list of length 2
+type T:
+  a: Str
+  b: Str
+
+fn mk(a: Str, b: Str) -> T:
+  return T(a, b)
+
+fn cap(a: Str, k: Int) -> T:
+  let f = fn() -> Str => a + "{k}"
+  return T(a, f())
+
+fn safe(a: Str, k: Int) -> T throws:
+  if k < 0: fail "neg"
+  return T(a, "ok")
+
+fn idx(a: Str, i: Int) -> T:
+  let xs = [10, 20]
+  let t = T(a, "{xs[i]}")
+  return t
+
+fn main():
+  var out: [Str] = []
+  let fv = mk
+  let s1 = "fv-{out.len}"
+  out.push(fv(s1, "x").a + s1)
+  let s2 = "cap-{out.len}"
+  let t2 = cap(s2, 7)
+  out.push(t2.a + t2.b)
+  let s3 = "safe-{out.len}"
+  let t3 = safe(s3, 1) else T("e", "e")
+  out.push(t3.a + t3.b)
+  let s4 = "safe-{out.len}"
+  let t4 = safe(s4, -1) else T("e", "e")
+  out.push(t4.a + t4.b)
+  var parts = ["", "", "", ""]
+  par for i in 0..4:
+    parts[i] = mk("p{i}", "q").a
+  out.push(",".join(parts))
+  let s5 = "last-{out.len}"
+  print(";".join(out))
+  let t5 = idx(s5, 3)
+  print(t5.a)
